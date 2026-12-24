@@ -5,16 +5,21 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+
+_WRAPPER_LOCK = threading.Lock()
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "benchmarks"
@@ -237,17 +242,27 @@ def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -
     )
 
 
+def _write_exec_script_if_changed(path: Path, content: str) -> None:
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return
+        except OSError:
+            pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.chmod(0o755)
+    os.replace(tmp, path)
+
+
 def _cross_cc_wrapper_dir(build_root: Path, zig_target: str, extra_flags: str = "") -> Path:
     bin_dir = build_root / f".{zig_target}-bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    cc_path = bin_dir / "cc"
-    cxx_path = bin_dir / "c++"
-    zig_bin = ZIG
+    zig_bin = shlex.quote(ZIG)
     extra = f" {extra_flags}" if extra_flags else ""
-    cc_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" cc -target {zig_target}{extra} "$@"\n', encoding="utf-8")
-    cxx_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" c++ -target {zig_target}{extra} "$@"\n', encoding="utf-8")
-    cc_path.chmod(0o755)
-    cxx_path.chmod(0o755)
+    with _WRAPPER_LOCK:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        _write_exec_script_if_changed(bin_dir / "cc", f'#!/bin/sh\nexec {zig_bin} cc -target {zig_target}{extra} "$@"\n')
+        _write_exec_script_if_changed(bin_dir / "c++", f'#!/bin/sh\nexec {zig_bin} c++ -target {zig_target}{extra} "$@"\n')
     return bin_dir
 
 
@@ -372,18 +387,18 @@ def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
         extra_flags = "-mcpu=apple_m1" if target == "macos-aarch64" else ""
         bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, zig_target, extra_flags)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home")
+        env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home" / suite_id)
     else:
         bin_dir = BUILD_DIR / ".x86-64-v3-bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        cc_wrap = bin_dir / "cc"
-        cxx_wrap = bin_dir / "c++"
-        cc_wrap.write_text('#!/bin/sh\nexec /usr/bin/cc -march=x86-64-v3 "$@"\n', encoding="utf-8")
-        cxx_wrap.write_text('#!/bin/sh\nexec /usr/bin/c++ -march=x86-64-v3 "$@"\n', encoding="utf-8")
-        cc_wrap.chmod(0o755)
-        cxx_wrap.chmod(0o755)
+        cc_bin = shutil.which(CLANG) or CLANG
+        cxx_guess = "clang++" if "clang" in Path(cc_bin).name else "g++"
+        cxx_bin = shutil.which(cxx_guess) or shutil.which("c++") or cc_bin
+        with _WRAPPER_LOCK:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            _write_exec_script_if_changed(bin_dir / "cc", f'#!/bin/sh\nexec {shlex.quote(cc_bin)} -march=x86-64-v3 "$@"\n')
+            _write_exec_script_if_changed(bin_dir / "c++", f'#!/bin/sh\nexec {shlex.quote(cxx_bin)} -march=x86-64-v3 "$@"\n')
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        env["GOOSE_HOME"] = str(BUILD_DIR / ".goose-home-v3")
+        env["GOOSE_HOME"] = str(BUILD_DIR / ".goose-home-v3" / suite_id)
     t0 = time.perf_counter()
     proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     ms = (time.perf_counter() - t0) * 1000.0
@@ -752,8 +767,8 @@ def generate_markdown(data: dict) -> str:
     # Summary geomeans relative to C
     lines.append("## Executive Summary (Geometric Mean Relative to C = 1.00x, lower is faster)")
     lines.append("")
-    lines.append("| Scope | Cases | " + " | ".join(LANG_LABELS[l] for l in ALL_LANGS) + " |")
-    lines.append("| --- | ---: | " + " | ".join("---:" for _ in ALL_LANGS) + " |")
+    lines.append("| Scope | Cases | " + " | ".join(LANG_LABELS[l] for l in langs) + " |")
+    lines.append("| --- | ---: | " + " | ".join("---:" for _ in langs) + " |")
 
     def add_geomean_row(label: str, keys: list[tuple[str, str, str]]):
         ratios = {l: [] for l in langs}
@@ -770,7 +785,7 @@ def generate_markdown(data: dict) -> str:
                     ratios[l].append(row[l]["median_ns"] / c_ns)
         if c_valid == 0:
             return
-        cols = [f"{geomean(ratios[l]):.2f}x" if l in ratios and ratios[l] else "—" for l in ALL_LANGS]
+        cols = [f"{geomean(ratios[l]):.2f}x" if l in ratios and ratios[l] else "—" for l in langs]
         lines.append(f"| {label} | {c_valid} | " + " | ".join(cols) + " |")
 
     add_geomean_row("**All benchmarks**", order)
@@ -784,13 +799,13 @@ def generate_markdown(data: dict) -> str:
         "",
         "## Build Speed & Static Binary Size",
         "",
-        "| Suite | " + " | ".join(f"{LANG_LABELS[l]} Build / Size" for l in ALL_LANGS) + " |",
-        "| --- | " + " | ".join("---" for _ in ALL_LANGS) + " |",
+        "| Suite | " + " | ".join(f"{LANG_LABELS[l]} Build / Size" for l in langs) + " |",
+        "| --- | " + " | ".join("---" for _ in langs) + " |",
     ])
     for suite in suites:
         sid = suite["id"]
         cells = []
-        for l in ALL_LANGS:
+        for l in langs:
             b = data["builds"].get(l, {}).get(sid)
             if b:
                 cells.append(f"{b['compile_ms']:.0f} ms / {b['binary_bytes'] / 1024:.1f} KiB")
@@ -818,9 +833,20 @@ def generate_markdown(data: dict) -> str:
         ])
         for _, name, variant in suite_keys:
             row = table[(sid, name, variant)]
-            d_ns = row.get("dew", {}).get("median_ns", 0)
+            d_entry = row.get("dew")
+            d_ns = d_entry.get("median_ns", 0) if d_entry else 0
+            d_chk = d_entry.get("checksum") if d_entry else None
             time_cells = [fmt_time(row.get(l, {}).get("median_ns", 0)) if row.get(l, {}).get("median_ns", 0) else "—" for l in col_langs]
-            ratio_cells = [f"{d_ns / row[l]['median_ns']:.2f}x" if (d_ns and row.get(l, {}).get("median_ns", 0)) else "—" for l in comp_langs]
+            ratio_cells = []
+            for l in comp_langs:
+                l_entry = row.get(l)
+                l_ns = l_entry.get("median_ns", 0) if l_entry else 0
+                if not (d_ns and l_ns):
+                    ratio_cells.append("—")
+                elif d_chk != l_entry.get("checksum"):
+                    ratio_cells.append("chk!")
+                else:
+                    ratio_cells.append(f"{d_ns / l_ns:.2f}x")
             lines.append(f"| `{name}` | `{variant}` | {' | '.join(time_cells)} | {' | '.join(ratio_cells)} |")
 
     # Checksum status
@@ -1015,7 +1041,7 @@ for (const sp of speedups) {{
 
 // Dewdrop closest ratios to C
 const closest = order
-  .filter(k => table[k].langs.c && table[k].langs.dew)
+  .filter(k => table[k].langs.c && table[k].langs.dew && table[k].langs.dew.checksum === table[k].langs.c.checksum)
   .map(k => ({{ label: table[k].name + (table[k].variant === 'optimized' ? ' (opt)' : table[k].variant === 'stdlib' ? ' (std)' : ' (id)'), ratio: table[k].langs.dew.median_ns / table[k].langs.c.median_ns }}))
   .sort((a,b) => a.ratio - b.ratio)
   .slice(0, 10);
@@ -1100,13 +1126,23 @@ run_pinned() {{
     "$@"
 }}
 WORK="${{TMPDIR:-/tmp}}/dewdrop-corpus"
-OLD_GOV=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_governor 2>/dev/null || echo schedutil)
+GOV_SAVE="$WORK/_saved_govs"
+: > "$GOV_SAVE"
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    if [ -r "$g" ] && [ -w "$g" ]; then
+        printf '%s\t%s\n' "$g" "$(cat "$g" 2>/dev/null)" >> "$GOV_SAVE"
+    fi
+done
 cleanup() {{
-    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo "$OLD_GOV" > "$g" 2>/dev/null || true; done
+    if [ -f "$GOV_SAVE" ]; then
+        while IFS='	' read -r _g _v; do
+            [ -n "$_g" ] && [ -n "$_v" ] && [ -w "$_g" ] && printf '%s\n' "$_v" > "$_g" 2>/dev/null || true
+        done < "$GOV_SAVE"
+    fi
     rm -rf "$WORK"
 }}
 trap cleanup EXIT
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true; done
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && printf '%s\n' performance > "$g" 2>/dev/null || true; done
 MODEL=$(lscpu 2>/dev/null | grep -E "Model name:" | tail -n 1 | cut -d: -f2- | xargs || grep -m1 -E "uarch|model name|Hardware|isa" /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs || uname -m)
 FREQ=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_cur_freq 2>/dev/null || cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/cpuinfo_max_freq 2>/dev/null || echo n/a)
 echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
@@ -1379,7 +1415,7 @@ def main():
     goose_version = get_tool_version([GOOSE, "--version"])
     faun_version = get_tool_version([FAUN, "--version"]) if "faun" in selected_langs else "unknown"
     blood_version = get_tool_version([BLOOD, "--version"]) if "blood" in selected_langs else "unknown"
-    ultra_version = "ultralang v0.83.0" if "ultra" in selected_langs else "unknown"
+    ultra_version = get_tool_version([ULTRAC, "--version"]) if "ultra" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1412,6 +1448,50 @@ def main():
     host_compile_ms: dict[tuple[str, str], float] = {}
     is_remote_macos = args.target == "macos-aarch64" and bool(args.remote)
 
+    def _build_one(suite: dict, lang: str) -> tuple[str, str, Path, float, int]:
+        sid = suite["id"]
+        if lang == "c":
+            exe, ms, sz = build_c(sid, args.target)
+        elif lang == "rust":
+            exe, ms, sz = build_rust(sid, args.target)
+        elif lang == "zig":
+            exe, ms, sz = build_zig(sid, args.target)
+        elif lang == "goose":
+            exe, ms, sz = build_goose(sid, args.target)
+        elif lang == "faun":
+            exe, ms, sz = build_faun(sid, args.target)
+        elif lang == "blood":
+            exe, ms, sz = build_blood(sid, args.target)
+        elif lang == "ultra":
+            exe, ms, sz = build_ultra(sid, args.target)
+        elif lang == "dew_cc":
+            exe, ms, sz = build_dew_cc(sid, args.target)
+        else:
+            exe, ms, sz = build_dew(sid, suite["dew_stdlib"], args.target)
+        return sid, lang, exe, ms, sz
+
+    build_jobs: list[tuple[dict, str]] = []
+    for suite in selected_suites:
+        for lang in selected_langs:
+            if is_remote_macos and lang in ("rust", "blood"):
+                continue
+            build_jobs.append((suite, lang))
+
+    build_results: dict[tuple[str, str], tuple[Path, float, int]] = {}
+    build_errors: dict[tuple[str, str], Exception] = {}
+    build_workers = min(8, os.cpu_count() or 2)
+    with ThreadPoolExecutor(max_workers=build_workers) as pool:
+        futs = [
+            (suite["id"], lang, pool.submit(_build_one, suite, lang))
+            for suite, lang in build_jobs
+        ]
+        for sid, lang, fut in futs:
+            try:
+                _, _, exe, ms, sz = fut.result()
+                build_results[(lang, sid)] = (exe, ms, sz)
+            except Exception as exc:
+                build_errors[(lang, sid)] = exc
+
     for suite in selected_suites:
         sid = suite["id"]
         print(f"\n=== Building suite: {sid} ({suite['title']}) [target={args.target}] ===", flush=True)
@@ -1419,33 +1499,15 @@ def main():
             if is_remote_macos and lang in ("rust", "blood"):
                 print(f"  [DEFER] {lang:6s}: will compile natively on {args.remote}", flush=True)
                 continue
-            try:
-                if lang == "c":
-                    exe, ms, sz = build_c(sid, args.target)
-                elif lang == "rust":
-                    exe, ms, sz = build_rust(sid, args.target)
-                elif lang == "zig":
-                    exe, ms, sz = build_zig(sid, args.target)
-                elif lang == "goose":
-                    exe, ms, sz = build_goose(sid, args.target)
-                elif lang == "faun":
-                    exe, ms, sz = build_faun(sid, args.target)
-                elif lang == "blood":
-                    exe, ms, sz = build_blood(sid, args.target)
-                elif lang == "ultra":
-                    exe, ms, sz = build_ultra(sid, args.target)
-                elif lang == "dew_cc":
-                    exe, ms, sz = build_dew_cc(sid, args.target)
-                else:
-                    exe, ms, sz = build_dew(sid, suite["dew_stdlib"], args.target)
-                binaries[(lang, sid)] = exe
-                host_compile_ms[(lang, sid)] = ms
-                results["builds"][lang][sid] = {"compile_ms": round(ms, 2), "binary_bytes": sz}
-                sz_str = f"{sz / 1024:7.1f} KiB" if sz > 0 else "  (objects)"
-                print(f"  [OK] {lang:6s}: {ms:7.1f} ms | {sz_str} -> {exe.relative_to(ROOT)}", flush=True)
-            except Exception as exc:
-                print(f"  [FAIL] {lang:6s}: {exc}", file=sys.stderr, flush=True)
+            if (lang, sid) in build_errors:
+                print(f"  [FAIL] {lang:6s}: {build_errors[(lang, sid)]}", file=sys.stderr, flush=True)
                 sys.exit(1)
+            exe, ms, sz = build_results[(lang, sid)]
+            binaries[(lang, sid)] = exe
+            host_compile_ms[(lang, sid)] = ms
+            results["builds"][lang][sid] = {"compile_ms": round(ms, 2), "binary_bytes": sz}
+            sz_str = f"{sz / 1024:7.1f} KiB" if sz > 0 else "  (objects)"
+            print(f"  [OK] {lang:6s}: {ms:7.1f} ms | {sz_str} -> {exe.relative_to(ROOT)}", flush=True)
 
     if args.build_only:
         print("\nBuild-only succeeded.")

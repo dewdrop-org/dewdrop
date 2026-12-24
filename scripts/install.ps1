@@ -216,17 +216,18 @@ try {
         & git clone --depth 1 "https://github.com/$Repo.git" $repoDir
         if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
 
-        Write-Step "Building self-hosted Dewdrop compiler (windows-x86_64)"
+        $targetArch = $platform -replace '^[^-]+-', ''
+        Write-Step "Building self-hosted Dewdrop compiler ($platform)"
         Push-Location $repoDir
         try {
-            $env:SELF_HOST_PLATFORM = "windows-x86_64"
+            $env:SELF_HOST_PLATFORM = $platform
             & just self-host
             if ($LASTEXITCODE -ne 0) { throw "just self-host failed" }
             & just dewlink dew dewtest dewbench dewdis
             if ($LASTEXITCODE -ne 0) { throw "building native Windows tools failed" }
-            & build/dew.exe build --no-auto-stdlib --target=x86_64 --os=windows -o build/dewfmt.exe '@tooling/fmt/sources_portable.txt'
+            & build/dew.exe build --no-auto-stdlib "--target=$targetArch" --os=windows -o build/dewfmt.exe '@tooling/fmt/sources_portable.txt'
             if ($LASTEXITCODE -ne 0) { throw "building native Windows dewfmt failed" }
-            $archivePath = Join-Path $tempRoot "dewdrop-windows-x86_64.zip"
+            $archivePath = Join-Path $tempRoot "dewdrop-$platform.zip"
             & python scripts/package_release.py build/dewdrop-dew.exe $archivePath --windows --native-cli build/dew.exe --allow-missing-dewpkg
             if ($LASTEXITCODE -ne 0) { throw "package_release.py failed" }
         } finally {
@@ -255,7 +256,10 @@ try {
             $expected = $null
             if ($asset.ChecksumUrl) {
                 try {
-                    $candidate = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
+                    $shaFile = Join-Path $tempRoot "$($asset.Name).sha256"
+                    Invoke-WebRequest -Uri $asset.ChecksumUrl -OutFile $shaFile -UseBasicParsing
+                    $shaText = [System.IO.File]::ReadAllText($shaFile, [System.Text.Encoding]::UTF8)
+                    $candidate = ($shaText.Trim() -split "\s+")[0].Trim()
                     if ($candidate -match '^[0-9a-fA-F]{64}$') {
                         $expected = $candidate
                     }
@@ -264,7 +268,9 @@ try {
                 }
             }
             if (-not $expected -and $asset.SumsUrl) {
-                $sumsText = Invoke-RestMethod -Uri $asset.SumsUrl -UseBasicParsing
+                $sumsFile = Join-Path $tempRoot "SHA256SUMS.txt"
+                Invoke-WebRequest -Uri $asset.SumsUrl -OutFile $sumsFile -UseBasicParsing
+                $sumsText = [System.IO.File]::ReadAllText($sumsFile, [System.Text.Encoding]::UTF8)
                 foreach ($line in ($sumsText -split "`r?`n")) {
                     $parts = $line.Trim() -split "\s+"
                     if ($parts.Length -ge 2 -and ($parts[1] -eq $asset.Name -or $parts[1] -eq ("*" + $asset.Name))) {

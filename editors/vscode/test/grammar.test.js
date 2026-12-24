@@ -707,21 +707,21 @@ async function runTests() {
   // 8. Types: valid scalars (including I8/U16/I16/USize/ISize) & 128/256-bit vectors vs unsupported scalars (F16, I128, U128)
   {
     const lines = tokenizeLines(dewGrammar, [
-      'fn types(a: U8, b: I8, c: U16, d: I16, e: I32, f: U32, g: I64, h: U64, i: USize, j: ISize, k: F32, l: F64, m: Bool, s: String) -> Unit {}',
-      'fn lower(a: u8, b: i8, c: u16, d: i16, e: i32, f: u32, g: i64, h: u64, i: usize, j: isize, k: f32, l: f64, m: bool, s: string) -> Unit {}',
+      'fn types(a: U8, b: I8, c: U16, d: I16, e: I32, f: U32, g: I64, h: U64, i: USize, j: ISize, k: F16, l: F32, m: F64, n: Bool, s: String) -> Unit {}',
+      'fn lower(a: u8, b: i8, c: u16, d: i16, e: i32, f: u32, g: i64, h: u64, i: usize, j: isize, k: f16, l: f32, m: f64, n: bool, s: string) -> Unit {}',
       'fn simd(a: V128, b: I8x16, c: U8x16, d: I16x8, e: U16x8, f: F16x8, g: F32x4, h: F64x2, w: U8x32, x: I32x8, y: U32x8, z: U64x4, q: F64x4) -> i32x4 {}',
-      'fn non_scalars(a: F16, b: f16, c: I128, d: U128, e: i128, f: u128) -> U32 { 0 }',
+      'fn non_scalars(c: I128, d: U128, e: i128, f: u128) -> U32 { 0 }',
     ], vsctm);
-    for (const t of ['U8', 'I8', 'U16', 'I16', 'I32', 'U32', 'I64', 'U64', 'USize', 'ISize', 'F32', 'F64', 'Bool', 'String', 'Unit']) {
+    for (const t of ['U8', 'I8', 'U16', 'I16', 'I32', 'U32', 'I64', 'U64', 'USize', 'ISize', 'F16', 'F32', 'F64', 'Bool', 'String', 'Unit']) {
       assertHasScope(lines[0], t, 'support.type.primitive.dew');
     }
-    for (const t of ['u8', 'i8', 'u16', 'i16', 'i32', 'u32', 'i64', 'u64', 'usize', 'isize', 'f32', 'f64', 'bool', 'string']) {
+    for (const t of ['u8', 'i8', 'u16', 'i16', 'i32', 'u32', 'i64', 'u64', 'usize', 'isize', 'f16', 'f32', 'f64', 'bool', 'string']) {
       assertHasScope(lines[1], t, 'support.type.primitive.dew');
     }
     for (const t of ['V128', 'I8x16', 'U8x16', 'I16x8', 'U16x8', 'F16x8', 'F32x4', 'F64x2', 'U8x32', 'I32x8', 'U32x8', 'U64x4', 'F64x4', 'i32x4']) {
       assertHasScope(lines[2], t, 'support.type.vector.dew');
     }
-    for (const fake of ['F16', 'f16', 'I128', 'U128', 'i128', 'u128']) {
+    for (const fake of ['I128', 'U128', 'i128', 'u128']) {
       assertLacksScope(lines[3], fake, 'support.type');
     }
   }
@@ -1082,6 +1082,38 @@ async function runTests() {
     assertHasScope(negRes[9], 'pub', 'storage.modifier.dew');
     assertHasScope(negRes[9], 'fn', 'keyword.declaration.function.dew');
     assertHasScope(negRes[9], 'after_unclosed', 'entity.name.function.dew');
+
+    // Wave 4C: F16/f16 primitive & float suffix, generic constraints, and tightened generic lookahead.
+    const w4cLines = [
+      'let h: F16 = 1.5f16;',
+      'let h2: f16 = 2f16;',
+      'let h3 = 1e-2f16;',
+      'fn sort<T: ord>(xs: &Array<T>) -> Unit {}',
+      'struct Table<K: eq + hash, V: default> { n: U32 }',
+      'if MAX<n && MIN>0 { return 1; }',
+      'if MAX < n && MIN > 0 { return 2; }',
+      'let p: Pair<U32, &Array<U8>> = x;',
+    ];
+    const w4cRes = tokenizeLines(dewGrammar, w4cLines, vsctm);
+    assertHasScope(w4cRes[0], 'F16', 'support.type.primitive.dew');
+    assertHasScope(w4cRes[0], 'f16', 'storage.type.numeric.dew');
+    assertHasScope(w4cRes[1], 'f16', 'support.type.primitive.dew');
+    assertHasScope(w4cRes[1], 'f16', 'storage.type.numeric.dew', 1);
+    assertHasScope(w4cRes[2], 'f16', 'storage.type.numeric.dew');
+    assertHasScope(w4cRes[3], 'T', 'entity.name.type.parameter.dew');
+    assertHasScope(w4cRes[3], ':', 'punctuation.separator.colon.dew');
+    assertHasScope(w4cRes[3], 'ord', 'constant.language.impl.dew');
+    assertHasScope(w4cRes[4], 'K', 'entity.name.type.parameter.dew');
+    assertHasScope(w4cRes[4], 'eq', 'constant.language.impl.dew');
+    assertHasScope(w4cRes[4], '+', 'keyword.operator.arithmetic.dew');
+    assertHasScope(w4cRes[4], 'hash', 'constant.language.impl.dew');
+    assertHasScope(w4cRes[4], 'V', 'entity.name.type.parameter.dew');
+    assertHasScope(w4cRes[4], 'default', 'constant.language.impl.dew');
+    assertLacksScope(w4cRes[5], 'MAX', 'meta.generic.arguments.dew');
+    assertLacksScope(w4cRes[5], 'n', 'meta.generic.arguments.dew');
+    assertLacksScope(w4cRes[6], 'MAX', 'meta.generic.arguments.dew');
+    assertHasScope(w4cRes[7], 'Pair', 'meta.generic.arguments.dew');
+    assertHasScope(w4cRes[7], 'U32', 'support.type.primitive.dew');
   }
 
   console.log(

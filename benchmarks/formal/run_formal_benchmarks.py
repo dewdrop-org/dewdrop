@@ -4,7 +4,7 @@
 Mirrors `benchmarks/run_benchmarks.py`: measures cold verification wall-clock time
 (median, min, max) and peak RSS (MiB via `/usr/bin/time -f %M`) across 10 exact-equivalent
 formal verification benchmarks (9 positive + 1 negative refutation) plus optional
-full 98-file `self_host/` compiler verification.
+full `self_host/` compiler verification.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -221,10 +222,10 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     cid = case["id"]
     if lang == "dew":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
-        return [bin_path, "--prove-only", str(src)], src
+        return [bin_path, "--prove-only", "--prove-strict", str(src)], src
     if lang == "dew_cli":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
-        return [bin_path, "prove", "--no-auto-stdlib", str(src)], src
+        return [bin_path, "prove", "--prove-strict", "--no-auto-stdlib", str(src)], src
     if lang == "dafny":
         src = FORMAL_DIR / "dafny" / f"{cid}.dfy"
         return [bin_path, "verify", "--verification-time-limit", "30", str(src)], src
@@ -260,7 +261,11 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
     if lang == "dafny":
         if expect_pass:
             return rc == 0 and "0 errors" in combined
-        return rc != 0 and ("might not hold" in combined or "assertion might not hold" in combined or "postcondition could not be proved" in combined or "Error:" in combined)
+        return rc != 0 and (
+            "might not hold" in combined
+            or "could not be proved" in combined
+            or "assertion violation" in combined
+        )
     if lang == "verus":
         if expect_pass:
             return rc == 0 and "0 errors" in combined
@@ -272,14 +277,29 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
     if lang == "lean":
         if expect_pass:
             return rc == 0
-        return rc != 0 and "error:" in combined
+        return rc != 0 and "error:" in combined and any(
+            tok in combined for tok in ("omega", "could not prove", "unsolved goals", "type mismatch", "tactic")
+        )
     if lang == "kani":
         if expect_pass:
-            return rc == 0
-        return rc != 0 and "FAILED" in combined
+            return rc == 0 and ("VERIFICATION:- SUCCESSFUL" in combined or "Complete - 0 failed" in combined)
+        return rc != 0 and ("VERIFICATION:- FAILED" in combined or "Failed Checks:" in combined)
     if lang == "frama_c":
-        proved_all = rc == 0 and ("Failed" not in combined and "Unknown" not in combined and "Timeout" not in combined)
-        return proved_all if expect_pass else (not proved_all)
+        m = re.search(r"Proved goals:\s*(\d+)\s*/\s*(\d+)", combined)
+        if not m:
+            return False
+        proved, total = int(m.group(1)), int(m.group(2))
+        if total <= 0:
+            return False
+        if expect_pass:
+            return (
+                rc == 0
+                and proved == total
+                and "Failed" not in combined
+                and "Unknown" not in combined
+                and "Timeout" not in combined
+            )
+        return proved < total and ("Failed" in combined or "Unknown" in combined or "Timeout" in combined)
     return (rc == 0) if expect_pass else (rc != 0)
 
 
@@ -357,15 +377,22 @@ def measure_command(
         return {"status": "timeout", "timeout_s": timeout_s}
 
 
-def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int, env: dict[str, str]) -> dict:
+def load_self_host_sources() -> list[str]:
     manifest = ROOT / "self_host" / "sources.txt"
-    srcs = [
+    return [
         str(ROOT / "self_host" / line.strip())
-        for line in manifest.read_text().splitlines()
+        for line in manifest.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
-    dummy_case = {"id": "self_host_98_files", "expect_pass": True}
-    return measure_command([bin_path, "--prove-only", "--prove-strict"] + srcs, "dew", dummy_case, runs=runs, warmup=warmup, timeout_s=60, env=env)
+
+
+def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int, env: dict[str, str]) -> dict:
+    srcs = load_self_host_sources()
+    n_files = len(srcs)
+    dummy_case = {"id": f"self_host_{n_files}_files", "expect_pass": True}
+    res = measure_command([bin_path, "--prove-only", "--prove-strict"] + srcs, "dew", dummy_case, runs=runs, warmup=warmup, timeout_s=60, env=env)
+    res["file_count"] = n_files
+    return res
 
 
 def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:
@@ -433,16 +460,17 @@ def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:
 
     if results.get("self_host_prove_only"):
         sh = results["self_host_prove_only"]
-        lines.append("## Scale Benchmark: Full `self_host/` Compiler (98 files, ~189k LOC, 0 `assume`s)")
+        n_files = sh.get("file_count") or len(load_self_host_sources())
+        lines.append(f"## Scale Benchmark: Full `self_host/` Compiler ({n_files} files, 0 `assume`s)")
         lines.append("")
         if sh["status"] == "ok":
             rss_s = f", peak RSS **{sh['rss_mib']:.2f} MiB**" if sh.get("rss_mib") is not None else ""
             lines.append(
-                f"- `dewdrop-dew --prove-only` (98 files, zero emitted bytes): "
+                f"- `dewdrop-dew --prove-only --prove-strict` ({n_files} files, zero emitted bytes): "
                 f"**{sh['median_ms']:.2f} ms** median (min {sh['min_ms']:.2f} ms, max {sh['max_ms']:.2f} ms){rss_s}"
             )
         else:
-            lines.append(f"- `dewdrop-dew --prove-only`: `{sh['status']}`")
+            lines.append(f"- `dewdrop-dew --prove-only --prove-strict`: `{sh['status']}`")
         lines.append("")
     return "\n".join(lines)
 
@@ -454,7 +482,7 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=7, help="measured runs per case (default: 7)")
     ap.add_argument("--warmup", type=int, default=1, help="warmup runs per case (default: 1)")
     ap.add_argument("--timeout", type=int, default=60, help="per-run timeout in seconds (default: 60)")
-    ap.add_argument("--include-self-host", action="store_true", help="also benchmark full 98-file self_host --prove-only")
+    ap.add_argument("--include-self-host", action="store_true", help="also benchmark full self_host --prove-only --prove-strict")
     ap.add_argument("--report", action="store_true", help="write benchmarks/formal/RESULTS.md and build/benchmarks/formal/results.json")
     ap.add_argument("--list", action="store_true", help="list benchmarks and detected toolchains, then exit")
     args = ap.parse_args()
@@ -514,14 +542,16 @@ def main() -> int:
 
     sh_result = None
     if args.include_self_host and tools["dew"]["bin"]:
-        print("\n=== Full self_host/ compiler (98 files, --prove-only) ===")
+        n_files = len(load_self_host_sources())
+        sh_label = f"self_host_{n_files}_files"
+        print(f"\n=== Full self_host/ compiler ({n_files} files, --prove-only --prove-strict) ===")
         sh_result = measure_self_host_prove_only(tools["dew"]["bin"], runs=max(3, min(args.runs, 5)), warmup=1, env=run_env)
         if sh_result["status"] == "ok":
             rss_s = f"  RSS={sh_result['rss_mib']:5.2f} MiB" if sh_result.get("rss_mib") is not None else ""
-            print(f"  {'self_host_98_files':<26} median={sh_result['median_ms']:7.2f} ms (min={sh_result['min_ms']:6.2f}, max={sh_result['max_ms']:.2f}){rss_s}")
+            print(f"  {sh_label:<26} median={sh_result['median_ms']:7.2f} ms (min={sh_result['min_ms']:6.2f}, max={sh_result['max_ms']:.2f}){rss_s}")
         else:
             any_fail = True
-            print(f"  self_host_98_files FAILED: {sh_result}")
+            print(f"  {sh_label} FAILED: {sh_result}")
 
     payload = {
         "host": {

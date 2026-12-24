@@ -16,6 +16,8 @@ const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const MOD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const manifestCache = new Map();
+const scanCacheByEngine = new WeakMap();
+const MAX_SCAN_CACHE = 1024;
 let activeScannerEngine = null;
 
 export function setStdlibScannerEngine(engine) {
@@ -209,6 +211,32 @@ export function scanDewSource(text, engine = activeScannerEngine) {
   return scanDewSourceWasm(text, engine);
 }
 
+function scanDewSourceWasmCached(file, engine) {
+  const cacheId = file.uri || file.fsPath || null;
+  if (cacheId && typeof file.key === 'string' && file.key.length > 0 && engine && typeof engine === 'object') {
+    let cache = scanCacheByEngine.get(engine);
+    if (!cache) {
+      cache = new Map();
+      scanCacheByEngine.set(engine, cache);
+    }
+    const cached = cache.get(cacheId);
+    if (cached && cached.key === file.key) {
+      cache.delete(cacheId);
+      cache.set(cacheId, cached);
+      return cached.result;
+    }
+    const result = scanDewSourceWasm(file.text, engine);
+    if (cache.has(cacheId)) cache.delete(cacheId);
+    cache.set(cacheId, { key: file.key, result });
+    if (cache.size > MAX_SCAN_CACHE) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+    }
+    return result;
+  }
+  return scanDewSourceWasm(file.text, engine);
+}
+
 function nearestDewJson(startDir) {
   if (!startDir) return null;
   let cur = path.resolve(startDir);
@@ -368,7 +396,7 @@ export function resolveStdlibFiles(
     let anyFreestanding = false;
     for (const f of userFiles) {
       if (!f.text) continue;
-      const { decls, refs, isFreestanding } = scanDewSourceWasm(f.text, engine);
+      const { decls, refs, isFreestanding } = scanDewSourceWasmCached(f, engine);
       for (const d of decls) {
         userDecls.add(d);
         occupiedDecls.add(d);

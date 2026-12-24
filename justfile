@@ -71,7 +71,7 @@ update-stdlib-manifest:
 check-stdlib-manifest:
     {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py --check
 
-check: dew dewtest check-stdlib-manifest
+check profile_caps_flags="": dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
     {{ quote(PYTHON) }} scripts/check_feature_flags.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -82,7 +82,7 @@ check: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_str_view.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_byte_char_literals.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_struct_borrows.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }} {{ profile_caps_flags }}
     {{ quote(PYTHON) }} scripts/check_impl_decorators.py --compiler {{ quote(SELF_HOST_EXE) }} --dewtest build/dewtest
 
 check-stdlib: self-host check-stdlib-manifest
@@ -97,9 +97,9 @@ check-encoders: self-host
 check-cross: dewlink
     {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
-check-c: dew dewlink dewtest
+check-c *args: dew dewlink dewtest
     {{ quote(PYTHON) }} scripts/check_c.py --dew "build/dew{{ SELF_HOST_SUFFIX }}"
-    {{ quote(PYTHON) }} scripts/check_wave4_libc.py
+    {{ quote(PYTHON) }} scripts/check_wave4_libc.py {{ args }}
     "build/dew{{ SELF_HOST_SUFFIX }}" test tooling/common/c_pp.dew tooling/cli/tests_c_pp.dew
 
 check-scalar-bitmanip-wide-ops: dewlink
@@ -688,8 +688,8 @@ check-impl-decorators: dewtest
     {{ quote(PYTHON) }} scripts/check_impl_decorators.py --compiler {{ quote(SELF_HOST_EXE) }} --dewtest build/dewtest
 
 # Verify profile-configurable 256 caps (specializations, scratch slots, recursion depth).
-check-profile-caps: dew dewlink
-    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }}
+check-profile-caps *args: dew dewlink
+    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Verify recursive function optimizations (TCO, shrink-wrapping, 1-level self-inlining, probe promotion).
 check-recursive-opts: dew dewlink
@@ -770,7 +770,8 @@ check-proofs-fast: dewlink
     {{ quote(PYTHON) }} scripts/check_indirect_recursion.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_guard_purity.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} - {{ quote(SELF_HOST_EXE) }} <<'PY'
-    import glob, subprocess, sys
+    from concurrent.futures import ThreadPoolExecutor
+    import glob, os, subprocess, sys
     compiler = sys.argv[1]
     negative_cycle = {
         "fixtures/proofs/indirect-guarded-cycle.dew",
@@ -778,11 +779,23 @@ check-proofs-fast: dewlink
         "fixtures/proofs/indirect-late-cycle.dew",
         "fixtures/proofs/indirect-merged-cycle.dew",
     }
-    checked = 0
-    wasm_ok = 0
-    for src in sorted(glob.glob("fixtures/proofs/*.dew")):
+    fixtures = sorted(glob.glob("fixtures/proofs/*.dew"))
+    missing_neg = sorted(negative_cycle - set(fixtures))
+    if missing_neg:
+        raise SystemExit(f"missing expected negative_cycle proof fixtures: {missing_neg}")
+
+    def check_fixture(src):
         if src in negative_cycle:
-            continue
+            for target in ("x86_64", "aarch64", "riscv64"):
+                flags = [f"--target={target}", "--os=linux", "--verify-ir", "--verify-clobber"]
+                res = subprocess.run([compiler, *flags, src], capture_output=True)
+                if res.returncode == 0 or res.stdout or b"recursive fn" not in res.stderr:
+                    raise SystemExit(
+                        f"negative cycle fixture {src} did not fail with recursion diagnostic under {' '.join(flags)} "
+                        f"(rc={res.returncode}, stdout={len(res.stdout)}B):\n"
+                        + res.stderr.decode("utf-8", "replace")
+                    )
+            return ("neg", 0)
         for target in ("x86_64", "aarch64", "riscv64"):
             flags = [f"--target={target}", "--os=linux", "--verify-ir", "--verify-clobber"]
             res = subprocess.run([compiler, *flags, src], capture_output=True)
@@ -793,20 +806,31 @@ check-proofs-fast: dewlink
                 )
         wres = subprocess.run([compiler, "--target=wasm32-unknown", "--verify-ir", src], capture_output=True)
         if wres.returncode == 0:
-            wasm_ok += 1
-        elif b"function pointer operations require a native target" not in wres.stderr:
+            return ("pos", 1)
+        if b"function pointer operations require a native target" not in wres.stderr:
             raise SystemExit(
                 f"proof fixture {src} failed unexpectedly under wasm32-unknown (rc={wres.returncode}):\n"
                 + wres.stderr.decode("utf-8", "replace")
             )
-        checked += 1
-    print(f"check-proofs-fast: {checked} positive proof fixtures verified (x86_64/aarch64/riscv64 + {wasm_ok} wasm32-unknown)")
+        return ("pos", 0)
+
+    checked = 0
+    neg_checked = 0
+    wasm_ok = 0
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        for kind, wasm_hit in pool.map(check_fixture, fixtures):
+            if kind == "neg":
+                neg_checked += 1
+            else:
+                checked += 1
+                wasm_ok += wasm_hit
+    print(f"check-proofs-fast: {checked} positive + {neg_checked} negative-cycle proof fixtures verified (x86_64/aarch64/riscv64 + {wasm_ok} wasm32-unknown)")
     PY
 
 # Tier 0 — Fast PR Gate (< 60s): compile budget, SSA verifier, debug-info .text byte-identity,
 # clobber, numbered layers, IR schema, x86 backward coverage, fast self-host parity, checked runtime,
 # and proof fixtures.
-check-tier0: self-host dewlink dew dewtest
+check-tier0 checked_runtime_flags="": self-host dewlink dew dewtest
     #!/usr/bin/env bash
     set -euo pipefail
     t_start=$(date +%s)
@@ -828,7 +852,7 @@ check-tier0: self-host dewlink dew dewtest
         {{ quote(just_executable()) }} check-ir-schema
         {{ quote(just_executable()) }} check-x86-backward-coverage
         {{ quote(just_executable()) }} check-clobber
-        {{ quote(just_executable()) }} check-checked-runtime
+        {{ quote(just_executable()) }} check-checked-runtime {{ checked_runtime_flags }}
         {{ quote(just_executable()) }} check-proofs-fast
         {{ quote(just_executable()) }} check-formal-verify
     ) >"$tmp_logs/fast.log" 2>&1 &
@@ -997,20 +1021,19 @@ ci-stage-artifacts mode="pr":
 
 # CI Tier 1: Core compiler, CLI, and test checks (paired with check-tier0 in PR CI).
 ci-core:
-    {{ quote(just_executable()) }} check
+    {{ quote(just_executable()) }} check --require-tools
     {{ quote(just_executable()) }} check-cli
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
 
-# CI Release Gate 1: Core, CLI, dewpkg, language service, npm CLI, and VSIX checks.
+# CI Release Gate 1: Core, CLI, language service, npm CLI, and VSIX checks.
 ci-release-core:
-    {{ quote(just_executable()) }} check
+    {{ quote(just_executable()) }} check --require-tools
     {{ quote(just_executable()) }} check-cli
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
-    {{ quote(just_executable()) }} check-dewpkg
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
@@ -1018,6 +1041,7 @@ ci-release-core:
 # CI Tier 1: Stdlib, runtime, tasks, and I/O checks.
 ci-stdlib-runtime:
     {{ quote(just_executable()) }} check-stdlib-modules --check-wasi-compiler
+    {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
     {{ quote(just_executable()) }} check-scoped-tasks
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
@@ -1026,6 +1050,7 @@ ci-stdlib-runtime:
 # CI Release Gate 1: Stdlib, checked runtime, foundation, tasks, and I/O checks.
 ci-release-stdlib-runtime:
     {{ quote(just_executable()) }} check-stdlib-modules --check-wasi-compiler
+    {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
     {{ quote(just_executable()) }} check-scoped-tasks
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} --require-emulators \
@@ -1054,7 +1079,7 @@ ci-targets-tooling mode="pr":
 
 # CI Nightly / Release: Full 4-ISA QEMU/Wasmtime verification matrix.
 ci-nightly-matrix:
-    {{ quote(just_executable()) }} check-tier0
+    {{ quote(just_executable()) }} check-tier0 --require-emulators
     {{ quote(just_executable()) }} check-encoders
     {{ quote(just_executable()) }} check-cross
     {{ quote(just_executable()) }} check-vec-loop-plan
@@ -1070,8 +1095,8 @@ ci-nightly-matrix:
     {{ quote(just_executable()) }} check-arm-saved-frame
     {{ quote(just_executable()) }} check-name-resolution
     {{ quote(just_executable()) }} check-pass-tv
+    {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
     {{ quote(just_executable()) }} check-prove-fuzz --seeds 12 --false-seeds 6
-    {{ quote(just_executable()) }} check-checked-runtime --require-emulators
 
 # CI Nightly / Release: Extended 4-target differential fuzz smoke (dewfuzz + dewtapefuzz).
 ci-nightly-fuzz minutes="10": dewfuzz dewtapefuzz

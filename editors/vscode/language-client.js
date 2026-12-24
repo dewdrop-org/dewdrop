@@ -71,7 +71,9 @@ class DewLspClient {
     this.child = null;
     this.nextId = 1;
     this.pending = new Map();
-    this.buffer = Buffer.alloc(0);
+    this._chunks = [];
+    this._bufferedBytes = 0;
+    this._pendingLength = -1;
     this.ready = false;
     this.readyPromise = null;
   }
@@ -137,21 +139,33 @@ class DewLspClient {
   async stop() {
     this.diagnostics.clear();
     this.ready = false;
-    if (!this.child) {
+    const child = this.child;
+    if (!child) {
       this.readyPromise = null;
       return;
     }
+    let timer = null;
     try {
-      await this.request('shutdown', null);
+      await Promise.race([
+        this.request('shutdown', null),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('LSP shutdown timed out')), 1500);
+        }),
+      ]);
       this.notify('exit', null);
     } catch {
-      // Ignore shutdown error and terminate child
+      // Ignore shutdown error/timeout and terminate child
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
-    if (this.child && this.child.exitCode === null) {
-      this.child.kill();
+    if (child.exitCode === null) {
+      child.kill();
     }
     this.child = null;
     this.readyPromise = null;
+    this._chunks = [];
+    this._bufferedBytes = 0;
+    this._pendingLength = -1;
   }
 
   _write(payload) {
@@ -182,21 +196,45 @@ class DewLspClient {
   }
 
   _onData(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
+    if (!chunk || chunk.length === 0) return;
+    this._chunks.push(chunk);
+    this._bufferedBytes += chunk.length;
     for (;;) {
-      const headerEnd = this.buffer.indexOf('\r\n\r\n');
-      if (headerEnd < 0) break;
-      const header = this.buffer.subarray(0, headerEnd).toString('ascii');
-      const match = /Content-Length:\s*(\d+)/i.exec(header);
-      if (!match) {
-        this.buffer = this.buffer.subarray(headerEnd + 4);
-        continue;
+      if (this._pendingLength < 0) {
+        const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._bufferedBytes);
+        const headerEnd = buf.indexOf('\r\n\r\n');
+        if (headerEnd < 0) {
+          this._chunks = [buf];
+          break;
+        }
+        const header = buf.subarray(0, headerEnd).toString('ascii');
+        const rest = buf.subarray(headerEnd + 4);
+        this._chunks = rest.length > 0 ? [rest] : [];
+        this._bufferedBytes = rest.length;
+        const match = /Content-Length:\s*(\d+)/i.exec(header);
+        if (!match) {
+          continue;
+        }
+        const len = Number(match[1]);
+        if (!Number.isSafeInteger(len) || len < 0) {
+          continue;
+        }
+        this._pendingLength = len;
       }
-      const len = Number(match[1]);
-      const start = headerEnd + 4;
-      if (this.buffer.length < start + len) break;
-      const raw = this.buffer.subarray(start, start + len).toString('utf8');
-      this.buffer = this.buffer.subarray(start + len);
+      if (this._bufferedBytes < this._pendingLength) break;
+      const combined = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._bufferedBytes);
+      const len = this._pendingLength;
+      this._pendingLength = -1;
+      const raw = combined.subarray(0, len).toString('utf8');
+      const tail = combined.subarray(len);
+      if (tail.length === 0) {
+        this._chunks = [];
+        this._bufferedBytes = 0;
+      } else {
+        const kept = combined.byteLength > 65536 && tail.length * 4 < combined.byteLength ? Buffer.from(tail) : tail;
+        this._chunks = [kept];
+        this._bufferedBytes = kept.length;
+      }
       let msg;
       try {
         msg = JSON.parse(raw);

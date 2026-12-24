@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { applyContentChanges } from '../server/lsp.mjs';
+import { applyFormatPlan } from '../server/dew-metadata.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -2500,7 +2502,33 @@ async function testPhase6LeanProofInfoviewLsp() {
   }
 }
 
+function testWave4cUnitRegressions() {
+  // Inverted applyContentChanges ranges must normalize [lo, hi] instead of duplicating text.
+  const invertedSingle = applyContentChanges('abcdef', [
+    {
+      range: { start: { line: 0, character: 4 }, end: { line: 0, character: 2 } },
+      text: 'XY',
+    },
+  ]);
+  assert.equal(invertedSingle, 'abXYef');
+
+  const invertedMultiLine = applyContentChanges('line0\nline1\nline2', [
+    {
+      range: { start: { line: 2, character: 2 }, end: { line: 0, character: 4 } },
+      text: '!',
+    },
+  ]);
+  assert.equal(invertedMultiLine, 'line!ne2');
+
+  // Inverted or out-of-bounds spans in applyFormatPlan must not throw RangeError.
+  const invPlan = applyFormatPlan('hello world', new Uint32Array([5, 2, 0, 5]));
+  assert.equal(invPlan.text, 'hello');
+  const oobPlan = applyFormatPlan('abc', new Uint32Array([0, 99, 1, 3]));
+  assert.equal(oobPlan.text, 'bc');
+}
+
 async function main() {
+  testWave4cUnitRegressions();
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
   await testDirectWasmModule();
   await testLspStdioServer();

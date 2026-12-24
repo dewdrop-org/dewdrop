@@ -539,7 +539,9 @@ export function applyContentChanges(text, changes) {
     } else {
       const start = utf16PositionToOffset(current, change.range.start);
       const end = utf16PositionToOffset(current, change.range.end);
-      current = current.slice(0, start) + change.text + current.slice(end);
+      const lo = Math.min(start, end);
+      const hi = Math.max(start, end);
+      current = current.slice(0, lo) + change.text + current.slice(hi);
     }
   }
   return current;
@@ -578,6 +580,7 @@ export function createLanguageService(dew, notify = () => {}) {
   let workspaceRootUri = null;
 
   const dirCache = new Map();
+  const negativeManifestCache = new Map();
   const fileCache = new Map();
   const cachedProofNotes = new Map(); // normalized file:// URI -> Map<line0, string[]>
 
@@ -747,6 +750,10 @@ export function createLanguageService(dew, notify = () => {}) {
         return uris;
       }
     }
+    const cachedNeg = negativeManifestCache.get(normTarget);
+    if (cachedNeg && (now - cachedNeg.scannedAt) < FS_CACHE_TTL_MS) {
+      return cachedNeg.uris;
+    }
 
     const uris = [];
     const seen = new Set();
@@ -807,6 +814,8 @@ export function createLanguageService(dew, notify = () => {}) {
     addPath(resolvedTarget);
     if (!sawSourcesTxt) {
       dirCache.set(dir, { uris, uriSet: seen, scannedAt: now, fromManifest: false });
+    } else {
+      negativeManifestCache.set(normTarget, { dir, uris, scannedAt: now });
     }
     return uris;
   }
@@ -852,19 +861,11 @@ export function createLanguageService(dew, notify = () => {}) {
         }
       }
     }
+    const now = Date.now();
     const filesForStdlib = uris.map((u) => {
       const p = uriToFsPath(u);
-      let text = '';
-      if (openDocs.has(u)) {
-        text = openDocs.get(u).text;
-      } else if (p) {
-        try {
-          text = fs.readFileSync(p, 'utf8');
-        } catch {
-          text = '';
-        }
-      }
-      return { fsPath: p, text };
+      const rec = getDocRecord(u, now);
+      return { uri: u, key: rec.key, fsPath: p, text: rec.text };
     });
     const extraStdlib = resolveStdlibFiles(filesForStdlib, {
       targetFsPath: null,
@@ -881,18 +882,27 @@ export function createLanguageService(dew, notify = () => {}) {
   let nextDocGen = 1;
   let workspaceSymbolsCache = null;
 
-  function invalidateCacheForUri(uri) {
-    const fsPath = uriToFsPath(uri);
-    if (fsPath) {
-      dirCache.delete(path.dirname(path.resolve(fsPath)));
-    }
-    fileCache.delete(uri);
-    workspaceSymbolsCache = null;
+  function evictProjectCacheForUri(uri) {
     for (const [key, entry] of projectCache.entries()) {
       if (entry.uris.includes(uri)) {
         projectCache.delete(key);
       }
     }
+  }
+
+  function invalidateCacheForUri(uri) {
+    negativeManifestCache.delete(uri);
+    const fsPath = uriToFsPath(uri);
+    if (fsPath) {
+      const dir = path.dirname(path.resolve(fsPath));
+      dirCache.delete(dir);
+      for (const [k, v] of negativeManifestCache.entries()) {
+        if (v.dir === dir) negativeManifestCache.delete(k);
+      }
+    }
+    fileCache.delete(uri);
+    workspaceSymbolsCache = null;
+    evictProjectCacheForUri(uri);
   }
 
   function cacheGetProject(cacheKey) {
@@ -963,7 +973,7 @@ export function createLanguageService(dew, notify = () => {}) {
     }
     const wsDir = workspaceRootUri ? uriToFsPath(workspaceRootUri) : null;
     const stdlibPaths = resolveStdlibFiles(
-      baseUris.map((u, i) => ({ fsPath: uriToFsPath(u), text: baseRecords[i].text })),
+      baseUris.map((u, i) => ({ uri: u, key: baseRecords[i].key, fsPath: uriToFsPath(u), text: baseRecords[i].text })),
       {
         targetFsPath: uriToFsPath(normTarget),
         workspaceDir: wsDir,
@@ -1379,7 +1389,7 @@ export function createLanguageService(dew, notify = () => {}) {
         try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
         entries.sort((a, b) => a.name.localeCompare(b.name));
         for (const ent of entries) {
-          if (ent.name === '.git' || ent.name === 'build' || ent.name === 'node_modules' || ent.name === 'target') continue;
+          if (SKIP_DIRS.has(ent.name)) continue;
           const full = path.join(cur, ent.name);
           if (ent.isDirectory()) {
             stack.push(full);
@@ -1842,6 +1852,7 @@ export function createLanguageService(dew, notify = () => {}) {
         const sigUnchanged = oldSigHash !== null && newSigHash !== null && oldSigHash === newSigHash;
         cachedProofNotes.delete(uri);
         workspaceSymbolsCache = null;
+        evictProjectCacheForUri(uri);
         const buf = Buffer.from(updated, 'utf8');
         openDocs.set(uri, {
           gen: nextDocGen++,
@@ -2070,23 +2081,63 @@ export async function startStdioServer(explicitModulePath) {
     send({ jsonrpc: '2.0', method, params });
   });
 
-  let buffer = Buffer.alloc(0);
+  const MAX_CONTENT_LENGTH = 64 * 1024 * 1024;
+  const MAX_HEADER_BYTES = 16 * 1024;
+  let chunks = [];
+  let bufferedBytes = 0;
+  let pendingLength = -1;
+  let framingFailed = false;
   process.stdin.on('data', (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
+    if (framingFailed || !chunk || chunk.length === 0) return;
+    chunks.push(chunk);
+    bufferedBytes += chunk.length;
     for (;;) {
-      const headerEnd = buffer.indexOf('\r\n\r\n');
-      if (headerEnd < 0) break;
-      const headerText = buffer.subarray(0, headerEnd).toString('ascii');
-      const match = /Content-Length:\s*(\d+)/i.exec(headerText);
-      if (!match) {
-        buffer = buffer.subarray(headerEnd + 4);
-        continue;
+      if (pendingLength < 0) {
+        const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+        const headerEnd = buf.indexOf('\r\n\r\n');
+        if (headerEnd < 0) {
+          if (buf.length > MAX_HEADER_BYTES) {
+            chunks = [];
+            bufferedBytes = 0;
+            framingFailed = true;
+            send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'LSP header exceeds maximum size' } });
+            return;
+          }
+          chunks = [buf];
+          break;
+        }
+        const headerText = buf.subarray(0, headerEnd).toString('ascii');
+        const rest = buf.subarray(headerEnd + 4);
+        chunks = rest.length > 0 ? [rest] : [];
+        bufferedBytes = rest.length;
+        const match = /Content-Length:\s*(\d+)/i.exec(headerText);
+        if (!match) {
+          continue;
+        }
+        const contentLength = Number(match[1]);
+        if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > MAX_CONTENT_LENGTH) {
+          chunks = [];
+          bufferedBytes = 0;
+          framingFailed = true;
+          send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Content-Length exceeds maximum allowed size' } });
+          return;
+        }
+        pendingLength = contentLength;
       }
-      const contentLength = Number(match[1]);
-      const messageStart = headerEnd + 4;
-      if (buffer.length < messageStart + contentLength) break;
-      const bodyText = buffer.subarray(messageStart, messageStart + contentLength).toString('utf8');
-      buffer = buffer.subarray(messageStart + contentLength);
+      if (bufferedBytes < pendingLength) break;
+      const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+      const contentLength = pendingLength;
+      pendingLength = -1;
+      const bodyText = combined.subarray(0, contentLength).toString('utf8');
+      const tail = combined.subarray(contentLength);
+      if (tail.length === 0) {
+        chunks = [];
+        bufferedBytes = 0;
+      } else {
+        const kept = combined.byteLength > 65536 && tail.length * 4 < combined.byteLength ? Buffer.from(tail) : tail;
+        chunks = [kept];
+        bufferedBytes = kept.length;
+      }
       let msg;
       try {
         msg = JSON.parse(bodyText);

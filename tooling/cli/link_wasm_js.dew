@@ -590,15 +590,68 @@ fn lwj_parse_abi(payload: &Array<U8>, tab: &Array<U32>) -> Bool {
         tab.push(type_tmp[k]);
         k = k + 1u32;
     }
+    // Build O(1) open-addressing hash table for tid -> type index at tab[14..15].
+    var tcap = 16u32;
+    while tcap < 1048576u32 && type_count < 524288u32 && tcap <= type_count * 2u32 {
+        tcap = tcap << 1u32;
+    }
+    let tht_off = tab.length;
+    tab[14u32] = tht_off;
+    tab[15u32] = tcap;
+    k = 0u32;
+    while k < tcap {
+        invariant k <= tcap
+        decreases tcap - k
+        tab.push(4294967295u32);
+        k = k + 1u32;
+    }
+    let tmask = tcap - 1u32;
+    let tbase = tab[6u32];
+    k = 0u32;
+    while k < type_count {
+        invariant k <= type_count
+        decreases type_count - k
+        let tid_k = tab[tbase + k * 7u32];
+        var slot = ((tid_k ^ 2166136261u32) * 2654435761u32) & tmask;
+        var probes = 0u32;
+        while probes < tcap {
+            invariant probes <= tcap
+            decreases tcap - probes
+            if tab[tht_off + slot] == 4294967295u32 {
+                tab[tht_off + slot] = k;
+                break;
+            }
+            slot = (slot + 1u32) & tmask;
+            probes = probes + 1u32;
+        }
+        k = k + 1u32;
+    }
     tab[7u32] = uses_floats;
     tab[8u32] = helpers_mask;
     true
 }
 
-// Lookup type table index for tid; returns 0xffffffff if scalar or not found.
+// Lookup type table index for tid in O(1); returns 0xffffffff if scalar or not found.
 fn lwj_find_type(tab: &Array<U32>, tid: U32) -> U32 {
     let cnt = tab[5u32];
     let base = tab[6u32];
+    let tht_off = tab[14u32];
+    let tcap = tab[15u32];
+    if tcap > 0u32 && (tcap & (tcap - 1u32)) == 0u32 && tht_off + tcap <= tab.length {
+        let mask = tcap - 1u32;
+        var slot = ((tid ^ 2166136261u32) * 2654435761u32) & mask;
+        var probes = 0u32;
+        while probes < tcap {
+            invariant probes <= tcap
+            decreases tcap - probes
+            let idx = tab[tht_off + slot];
+            if idx == 4294967295u32 { return 4294967295u32; }
+            if idx < cnt && tab[base + idx * 7u32] == tid { return idx; }
+            slot = (slot + 1u32) & mask;
+            probes = probes + 1u32;
+        }
+        return 4294967295u32;
+    }
     var i = 0u32;
     while i < cnt {
         invariant i <= cnt
@@ -621,6 +674,250 @@ fn lwj_is_aggregate(tab: &Array<U32>, tid: U32) -> Bool {
 // Name assignment (TS type names, top-level export names, import groups, param names)
 // ============================================================================
 
+local fn lwj_hash_bytes(buf: &Array<U8>, start: U32, len: U32) -> U32 {
+    var h = 2166136261u32;
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        h = (h ^ u32_from_u8(buf[start + i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    h
+}
+
+local fn lwj_pack_slice_eq(packed: &Array<U8>, off: U32, needle: &Array<U8>) -> Bool {
+    let nlen = needle.length;
+    var i = 0u32;
+    while i < nlen {
+        invariant i <= nlen
+        decreases nlen - i
+        if off + i >= packed.length || packed[off + i] != needle[i] { return false; }
+        i = i + 1u32;
+    }
+    off + nlen >= packed.length || packed[off + nlen] == 0u8
+}
+
+local fn lwj_pack_ht_grow(packed: &Array<U8>, ht: &Array<U32>) -> Unit {
+    let old_cap = ht.length;
+    let new_cap = if old_cap == 0u32 { 64u32 } else { old_cap * 2u32 };
+    let fresh: Array<U32> = [];
+    var i = 0u32;
+    while i < new_cap {
+        invariant i <= new_cap
+        decreases new_cap - i
+        fresh.push(0u32);
+        i = i + 1u32;
+    }
+    let mask = new_cap - 1u32;
+    let plen = packed.length;
+    var p = 0u32;
+    while p < plen {
+        let s = p;
+        while p < plen && packed[p] != 0u8 { p = p + 1u32; }
+        let len = p - s;
+        var slot = lwj_hash_bytes(packed, s, len) & mask;
+        while fresh[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        fresh[slot] = s + 1u32;
+        if p < plen { p = p + 1u32; }
+    }
+    let _ = ht.truncate(0u32);
+    i = 0u32;
+    while i < new_cap {
+        invariant i <= new_cap
+        decreases new_cap - i
+        ht.push(fresh[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn lwj_pack_ht_contains(packed: &Array<U8>, ht: &Array<U32>, needle: &Array<U8>) -> Bool {
+    let cap = ht.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
+    var slot = lwj_hash_bytes(needle, 0u32, needle.length) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let ent = ht[slot];
+        if ent == 0u32 { return false; }
+        if lwj_pack_slice_eq(packed, ent - 1u32, needle) { return true; }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    false
+}
+
+local fn lwj_pack_ht_insert(packed: &Array<U8>, ht: &Array<U32>, cnt_box: &Array<U32>, item: &Array<U8>) -> Unit {
+    if ht.length == 0u32 || (cnt_box[0u32] + 1u32) * 2u32 >= ht.length {
+        lwj_pack_ht_grow(packed, ht);
+    }
+    let cap = ht.length;
+    let mask = cap - 1u32;
+    var slot = lwj_hash_bytes(item, 0u32, item.length) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let ent = ht[slot];
+        if ent == 0u32 {
+            let off = packed.length;
+            let _ = cli_pack_push_bytes(packed, item);
+            ht[slot] = off + 1u32;
+            cnt_box[0u32] = cnt_box[0u32] + 1u32;
+            return;
+        }
+        if lwj_pack_slice_eq(packed, ent - 1u32, item) { return; }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+}
+
+local fn lwj_pack_ht_build(packed: &Array<U8>, ht: &Array<U32>) -> Unit {
+    let n = cli_pack_count(packed);
+    var cap = 16u32;
+    while cap < 1048576u32 && n < 524288u32 && cap <= n * 2u32 {
+        cap = cap << 1u32;
+    }
+    let _ = ht.truncate(0u32);
+    var i = 0u32;
+    while i < cap {
+        invariant i <= cap
+        decreases cap - i
+        ht.push(0u32);
+        i = i + 1u32;
+    }
+    let mask = cap - 1u32;
+    let plen = packed.length;
+    var p = 0u32;
+    while p < plen {
+        let s = p;
+        while p < plen && packed[p] != 0u8 { p = p + 1u32; }
+        let len = p - s;
+        var slot = lwj_hash_bytes(packed, s, len) & mask;
+        while ht[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        ht[slot] = s + 1u32;
+        if p < plen { p = p + 1u32; }
+    }
+}
+
+local fn lwj_base_ht_insert_one(
+    bases: &Array<U8>,
+    base_offs: &Array<U32>,
+    base_lens: &Array<U32>,
+    bht_idx: &Array<U32>,
+    bht_cnt: &Array<U32>,
+    ti: U32
+) -> Unit {
+    let bcap = bht_idx.length;
+    if bcap == 0u32 { return; }
+    let bmask = bcap - 1u32;
+    let bo = base_offs[ti];
+    let bl = base_lens[ti];
+    var slot = lwj_hash_bytes(bases, bo, bl) & bmask;
+    var probes = 0u32;
+    while probes < bcap {
+        invariant probes <= bcap
+        decreases bcap - probes
+        let rep = bht_idx[slot];
+        if rep == 4294967295u32 {
+            bht_idx[slot] = ti;
+            bht_cnt[slot] = 1u32;
+            return;
+        }
+        if base_lens[rep] == bl {
+            let ro = base_offs[rep];
+            var eq = true;
+            var k = 0u32;
+            while k < bl {
+                invariant k <= bl
+                decreases bl - k
+                if bases[ro + k] != bases[bo + k] { eq = false; break; }
+                k = k + 1u32;
+            }
+            if eq {
+                bht_cnt[slot] = bht_cnt[slot] + 1u32;
+                return;
+            }
+        }
+        slot = (slot + 1u32) & bmask;
+        probes = probes + 1u32;
+    }
+}
+
+local fn lwj_base_ht_build(
+    bases: &Array<U8>,
+    base_offs: &Array<U32>,
+    base_lens: &Array<U32>,
+    bht_idx: &Array<U32>,
+    bht_cnt: &Array<U32>
+) -> U32 {
+    let tcnt = base_offs.length;
+    var bcap = 16u32;
+    while bcap < 1048576u32 && tcnt < 524288u32 && bcap <= tcnt * 2u32 {
+        bcap = bcap << 1u32;
+    }
+    var bi = 0u32;
+    while bi < bcap {
+        invariant bi <= bcap
+        decreases bcap - bi
+        bht_idx.push(4294967295u32);
+        bht_cnt.push(0u32);
+        bi = bi + 1u32;
+    }
+    var ti = 0u32;
+    while ti < tcnt {
+        invariant ti <= tcnt
+        decreases tcnt - ti
+        lwj_base_ht_insert_one(bases, base_offs, base_lens, bht_idx, bht_cnt, ti);
+        ti = ti + 1u32;
+    }
+    bcap
+}
+
+local fn lwj_base_ht_lookup(
+    bases: &Array<U8>,
+    base_offs: &Array<U32>,
+    base_lens: &Array<U32>,
+    bht_idx: &Array<U32>,
+    bht_cnt: &Array<U32>,
+    ti: U32
+) -> U32 {
+    let bcap = bht_idx.length;
+    if bcap == 0u32 { return 0u32; }
+    let bmask = bcap - 1u32;
+    let bo = base_offs[ti];
+    let bl = base_lens[ti];
+    var slot = lwj_hash_bytes(bases, bo, bl) & bmask;
+    var probes = 0u32;
+    while probes < bcap {
+        invariant probes <= bcap
+        decreases bcap - probes
+        let rep = bht_idx[slot];
+        if rep == 4294967295u32 { return 0u32; }
+        if base_lens[rep] == bl {
+            let ro = base_offs[rep];
+            var eq = true;
+            var k = 0u32;
+            while k < bl {
+                invariant k <= bl
+                decreases bl - k
+                if bases[ro + k] != bases[bo + k] { eq = false; break; }
+                k = k + 1u32;
+            }
+            if eq { return bht_cnt[slot]; }
+        }
+        slot = (slot + 1u32) & bmask;
+        probes = probes + 1u32;
+    }
+    0u32
+}
+
 fn lwj_assign_names_and_groups(
     payload: &Array<U8>,
     tab: &Array<U32>,
@@ -629,10 +926,12 @@ fn lwj_assign_names_and_groups(
     ts_pool: &Array<U8>,
     prov_ns: &Array<U8>
 ) -> Unit {
-    // 1. Assign TS type names for struct/enum types.
+    // 1. Assign TS type names for struct/enum types (O(T) base-count + hash set).
     let tcnt = tab[5u32];
     let tbase = tab[6u32];
     let bases: Array<U8> = [];
+    let base_offs: Array<U32> = [];
+    let base_lens: Array<U32> = [];
     let cur: Array<U8> = [];
     var ti = 0u32;
     while ti < tcnt {
@@ -644,38 +943,37 @@ fn lwj_assign_names_and_groups(
         if kind == 4u32 || kind == 5u32 {
             lwj_make_js_ident(payload, tab[off + 2u32], tab[off + 3u32], 1u32, &cur);
         }
+        base_offs.push(bases.length);
+        base_lens.push(cur.length);
         let _ = cli_pack_push_bytes(&bases, &cur);
         ti = ti + 1u32;
     }
 
+    let bht_idx: Array<U32> = [];
+    let bht_cnt: Array<U32> = [];
+    let _ = lwj_base_ht_build(&bases, &base_offs, &base_lens, &bht_idx, &bht_cnt);
+
     let used: Array<U8> = [];
+    let used_ht: Array<U32> = [];
+    let used_cnt: Array<U32> = [0u32];
     let ts_off = tab.length;
     tab[9u32] = ts_off;
     let cand: Array<U8> = [];
     let other: Array<U8> = [];
-    ti = 0u32;
-    while ti < tcnt {
-        invariant ti <= tcnt
-        decreases tcnt - ti
-        let off = tbase + ti * 7u32;
+    var ti3 = 0u32;
+    while ti3 < tcnt {
+        invariant ti3 <= tcnt
+        decreases tcnt - ti3
+        let off = tbase + ti3 * 7u32;
         let kind = tab[off + 1u32];
         if kind == 4u32 || kind == 5u32 {
+            let bo = base_offs[ti3];
+            let bl = base_lens[ti3];
             cli_buf_clear(&cur);
-            let _ = cli_pack_get(&bases, ti, &cur);
-            // Count occurrences of this base across all types.
-            var occ = 0u32;
-            var j = 0u32;
-            while j < tcnt {
-                invariant j <= tcnt
-                decreases tcnt - j
-                cli_buf_clear(&other);
-                if cli_pack_get(&bases, j, &other) && cli_buf_eq(&cur, &other) {
-                    occ = occ + 1u32;
-                }
-                j = j + 1u32;
-            }
+            let _ = cli_buf_append_slice(&cur, &bases, bo, bo + bl);
+            let occ = lwj_base_ht_lookup(&bases, &base_offs, &base_lens, &bht_idx, &bht_cnt, ti3);
             cli_buf_clear(&cand);
-            if occ == 1u32 && !lwj_is_ts_type_reserved(&cur) && !cli_pack_contains(&used, &cur) {
+            if occ == 1u32 && !lwj_is_ts_type_reserved(&cur) && !lwj_pack_ht_contains(&used, &used_ht, &cur) {
                 let _ = cli_buf_append(&cand, &cur);
             } else {
                 var num = 1u32;
@@ -684,11 +982,11 @@ fn lwj_assign_names_and_groups(
                     let _ = cli_buf_append(&cand, &cur);
                     cand.push(b'_');
                     let _ = append_u32_decimal(&cand, num);
-                    if !lwj_is_ts_type_reserved(&cand) && !cli_pack_contains(&used, &cand) { break; }
+                    if !lwj_is_ts_type_reserved(&cand) && !lwj_pack_ht_contains(&used, &used_ht, &cand) { break; }
                     num = num + 1u32;
                 }
             }
-            let _ = cli_pack_push_bytes(&used, &cand);
+            lwj_pack_ht_insert(&used, &used_ht, &used_cnt, &cand);
             let s = ts_pool.length;
             let _ = cli_buf_append(ts_pool, &cand);
             tab.push(s);
@@ -697,11 +995,13 @@ fn lwj_assign_names_and_groups(
             tab.push(0u32);
             tab.push(0u32);
         }
-        ti = ti + 1u32;
+        ti3 = ti3 + 1u32;
     }
 
-    // 2. Assign top-level export names.
+    // 2. Assign top-level export names (O(E) via hash set).
     cli_buf_clear(&used);
+    let _ = used_ht.truncate(0u32);
+    used_cnt[0u32] = 0u32;
     let ecnt = tab[1u32];
     let ebase = tab[2u32];
     let top_off = tab.length;
@@ -716,14 +1016,14 @@ fn lwj_assign_names_and_groups(
         cli_buf_clear(&cand);
         let _ = cli_buf_append(&cand, &cur);
         var idx = 2u32;
-        while lwj_is_top_level_reserved(&cand) || cli_pack_contains(&used, &cand) {
+        while lwj_is_top_level_reserved(&cand) || lwj_pack_ht_contains(&used, &used_ht, &cand) {
             cli_buf_clear(&cand);
             let _ = cli_buf_append(&cand, &cur);
             cand.push(b'_');
             let _ = append_u32_decimal(&cand, idx);
             idx = idx + 1u32;
         }
-        let _ = cli_pack_push_bytes(&used, &cand);
+        lwj_pack_ht_insert(&used, &used_ht, &used_cnt, &cand);
         let s = ts_pool.length;
         let _ = cli_buf_append(ts_pool, &cand);
         tab.push(s);
@@ -731,8 +1031,12 @@ fn lwj_assign_names_and_groups(
         ei = ei + 1u32;
     }
 
-    // 3. Build ordered unique import groups and classify static vs dynamic.
+    // 3. Build ordered unique import groups and classify static vs dynamic (O(I) via hash sets).
     cli_buf_clear(&used);
+    let _ = used_ht.truncate(0u32);
+    used_cnt[0u32] = 0u32;
+    let prov_ht: Array<U32> = [];
+    lwj_pack_ht_build(prov_ns, &prov_ht);
     let icnt = tab[3u32];
     let ibase = tab[4u32];
     let grp_off = tab.length;
@@ -749,8 +1053,8 @@ fn lwj_assign_names_and_groups(
         let me = tab[off + 1u32];
         cli_buf_clear(&cur);
         let _ = cli_buf_append_slice(&cur, payload, ms, me);
-        if !cli_pack_contains(prov_ns, &cur) && !cli_pack_contains(&used, &cur) {
-            let _ = cli_pack_push_bytes(&used, &cur);
+        if !lwj_pack_ht_contains(prov_ns, &prov_ht, &cur) && !lwj_pack_ht_contains(&used, &used_ht, &cur) {
+            lwj_pack_ht_insert(&used, &used_ht, &used_cnt, &cur);
             var is_static = 0u32;
             var spec_s = 0u32;
             var spec_e = 0u32;
