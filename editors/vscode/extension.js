@@ -540,10 +540,10 @@ function activate(extension) {
     },
     async resolveDebugConfigurationWithSubstitutedVariables(folder, config) {
       try {
-        if (!config.program || config.program.endsWith('.o')) {
+        if (!config.program || /\.(o|obj)$/i.test(config.program)) {
           throw new Error('Select the path to a linked native Dew executable in the program setting.');
         }
-        if (config.program.endsWith('.wasm')) {
+        if (/\.wasm$/i.test(config.program)) {
           throw new Error('Debugging .wasm binaries is not supported. Build and debug a native Dew executable with dewbug.');
         }
         config.program = workspacePath(folder, config.program);
@@ -782,8 +782,8 @@ function activate(extension) {
     }
     try {
       const frame = await session.customRequest('dewdrop/selectTask', { taskId });
-      if (frame.source?.path) {
-        const row = Math.max(0, frame.line - 1);
+      if (frame?.source?.path) {
+        const row = Math.max(0, (Number(frame.line) || 1) - 1);
         await vscode.window.showTextDocument(vscode.Uri.file(frame.source.path), {
           selection: new vscode.Range(row, 0, row, 0), preserveFocus: true,
         });

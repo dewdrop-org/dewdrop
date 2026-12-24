@@ -47,7 +47,7 @@ def check_zero_dd_copy(compiler: Path) -> int:
             f"Cannot audit dd_copy calls in {compiler}: binary appears stripped or lacks function symbols "
             f"(found {len(raw_symbols)} non-section symbol(s)); pass an unstripped compiler binary"
         )
-    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*<?(?:_|__wrap_|__real_)?dd_copy>?")
+    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*(?:<|[\s,])(?:_|__wrap_|__real_)?dd_copy(?=@|>|\+|\s|$)")
     hits = [line.strip() for line in dis.splitlines() if call_re.search(line)]
     if hits:
         sample = "\n  ".join(hits[:10])
@@ -55,33 +55,23 @@ def check_zero_dd_copy(compiler: Path) -> int:
     return 0
 
 
-def _run_with_wait4(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    capture_out: bool,
-) -> tuple[bytes, bytes, float | None]:
-    with tempfile.TemporaryFile() as stderr_f, (
-        tempfile.TemporaryFile() if capture_out else open(os.devnull, "wb")
-    ) as stdout_f:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout_f, stderr=stderr_f)
-        _, status, rusage = os.wait4(proc.pid, 0)
-        returncode = os.waitstatus_to_exitcode(status)
-        proc.returncode = returncode
-        stderr_f.seek(0)
-        err_bytes = stderr_f.read()
-        out_bytes = b""
-        if capture_out:
-            stdout_f.seek(0)
-            out_bytes = stdout_f.read()
-        if returncode != 0:
-            raise subprocess.CalledProcessError(returncode, cmd, output=out_bytes, stderr=err_bytes)
-        maxrss = getattr(rusage, "ru_maxrss", 0)
-        if maxrss <= 0:
-            return out_bytes, err_bytes, None
-        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
-        return out_bytes, err_bytes, maxrss / divisor
+def _build_measure_helper(tmp_dir: Path) -> Path | None:
+    """Compile scripts/measure_process.c into a small native helper binary to avoid Python RSS pollution."""
+    src = ROOT / "scripts" / "measure_process.c"
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not src.is_file() or not cc:
+        return None
+    out = tmp_dir / "measure_process"
+    res = subprocess.run(
+        [cc, "-O2", str(src), "-o", str(out)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if res.returncode != 0 or not out.is_file():
+        return None
+    return out
 
 
 def measure_compile(
@@ -93,6 +83,7 @@ def measure_compile(
     samples: int,
     *,
     allow_no_rss: bool = False,
+    measure_helper: Path | None = None,
 ) -> tuple[float, float, float, float, bytes]:
     env = os.environ.copy()
     if workers_env is None:
@@ -106,39 +97,39 @@ def measure_compile(
         probe = subprocess.run([time_bin, "-f", "RSS=%M", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         use_gnu_time = probe.returncode == 0 and "RSS=" in probe.stderr
 
-    use_wait4 = (not use_gnu_time) and hasattr(os, "wait4")
-    if not use_gnu_time and not use_wait4 and not allow_no_rss:
-        raise AssertionError(
-            "Peak RSS measurement unavailable: GNU `time -f RSS=%M` not found and os.wait4 is unsupported "
-            "(install GNU time or pass --allow-no-rss to skip RSS budget checks)"
-        )
+    owned_tmp: tempfile.TemporaryDirectory[str] | None = None
+    helper_bin = measure_helper
+    if not use_gnu_time and helper_bin is None:
+        owned_tmp = tempfile.TemporaryDirectory(prefix="dewdrop-measure-")
+        helper_bin = _build_measure_helper(Path(owned_tmp.name))
 
-    totals: list[float] = []
-    analyzes: list[float] = []
-    emits: list[float] = []
-    rss_mib: list[float] = []
-    last_out = b""
-
-    base_cmd = [str(compiler), f"--target={target}", f"--os={os_name}", "--time-passes", *sources]
-    cmd = [time_bin, "-f", "RSS=%M", *base_cmd] if use_gnu_time else base_cmd
-
-    for idx in range(samples):
-        capture_out = idx == 0
-        if use_wait4:
-            out_bytes, err_bytes, sample_rss = _run_with_wait4(
-                cmd, cwd=ROOT, env=env, capture_out=capture_out
+    try:
+        use_helper = (not use_gnu_time) and (helper_bin is not None)
+        if not use_gnu_time and not use_helper and not allow_no_rss:
+            raise AssertionError(
+                "Peak RSS measurement unavailable: GNU `time -f RSS=%M` not found and compiling "
+                "scripts/measure_process.c failed (install GNU time or a C compiler, or pass "
+                "--allow-no-rss to skip RSS budget checks)"
             )
-            if capture_out:
-                last_out = out_bytes
-            err = err_bytes.decode("utf-8", errors="replace")
-            if sample_rss is None:
-                if not allow_no_rss:
-                    raise AssertionError(
-                        "os.wait4 returned non-positive ru_maxrss; install GNU time or pass --allow-no-rss"
-                    )
-            else:
-                rss_mib.append(sample_rss)
+
+        totals: list[float] = []
+        analyzes: list[float] = []
+        emits: list[float] = []
+        rss_mib: list[float] = []
+        last_out = b""
+
+        base_cmd = [str(compiler), f"--target={target}", f"--os={os_name}", "--time-passes", *sources]
+        if use_gnu_time:
+            assert time_bin is not None
+            cmd = [time_bin, "-f", "RSS=%M", *base_cmd]
+        elif use_helper:
+            assert helper_bin is not None
+            cmd = [str(helper_bin), *base_cmd]
         else:
+            cmd = base_cmd
+
+        for idx in range(samples):
+            capture_out = idx == 0
             proc = subprocess.run(
                 cmd,
                 cwd=ROOT,
@@ -155,24 +146,39 @@ def measure_compile(
                 if not m_rss:
                     raise AssertionError(f"Missing RSS= output from {time_bin}:\n{err}")
                 rss_mib.append(int(m_rss.group(1)) / 1024.0)
+            elif use_helper:
+                m_meas = re.search(r"measured\s+(\d+)\s+(\d+)", err)
+                if not m_meas:
+                    raise AssertionError(f"Missing `measured <ns> <bytes>` output from {helper_bin}:\n{err}")
+                rss_bytes = int(m_meas.group(2))
+                if rss_bytes <= 0:
+                    if not allow_no_rss:
+                        raise AssertionError(
+                            "measure_process returned non-positive RSS; install GNU time or pass --allow-no-rss"
+                        )
+                else:
+                    rss_mib.append(rss_bytes / (1024.0 * 1024.0))
 
-        m_tot = re.search(r"total:\s+([\d.]+)\s+ms", err)
-        m_an = re.search(r"analyze:\s+([\d.]+)\s+ms", err)
-        m_em = re.search(r"emit:\s+([\d.]+)\s+ms", err)
-        if not (m_tot and m_an and m_em):
-            raise AssertionError(f"Missing --time-passes output:\n{err}")
-        totals.append(float(m_tot.group(1)))
-        analyzes.append(float(m_an.group(1)))
-        emits.append(float(m_em.group(1)))
+            m_tot = re.search(r"total:\s+([\d.]+)\s+ms", err)
+            m_an = re.search(r"analyze:\s+([\d.]+)\s+ms", err)
+            m_em = re.search(r"emit:\s+([\d.]+)\s+ms", err)
+            if not (m_tot and m_an and m_em):
+                raise AssertionError(f"Missing --time-passes output:\n{err}")
+            totals.append(float(m_tot.group(1)))
+            analyzes.append(float(m_an.group(1)))
+            emits.append(float(m_em.group(1)))
 
-    med_rss = statistics.median(rss_mib) if rss_mib else -1.0
-    return (
-        statistics.median(totals),
-        statistics.median(analyzes),
-        statistics.median(emits),
-        med_rss,
-        last_out,
-    )
+        med_rss = statistics.median(rss_mib) if rss_mib else -1.0
+        return (
+            statistics.median(totals),
+            statistics.median(analyzes),
+            statistics.median(emits),
+            med_rss,
+            last_out,
+        )
+    finally:
+        if owned_tmp is not None:
+            owned_tmp.cleanup()
 
 
 def main() -> int:
@@ -188,7 +194,7 @@ def main() -> int:
     parser.add_argument(
         "--allow-no-rss",
         action="store_true",
-        help="allow skipping peak RSS budget checks when GNU time and os.wait4 RSS measurement are unavailable",
+        help="allow skipping peak RSS budget checks when GNU time and scripts/measure_process.c are unavailable",
     )
     args = parser.parse_args()
 
@@ -199,12 +205,28 @@ def main() -> int:
     sources = load_self_host_sources()
     dd_copy_sites = check_zero_dd_copy(compiler)
 
-    t1_tot, t1_an, t1_em, rss_1t, out_1t = measure_compile(
-        compiler, sources, args.target, args.os_name, "0", args.samples, allow_no_rss=args.allow_no_rss
-    )
-    tp_tot, tp_an, tp_em, rss_par, out_par = measure_compile(
-        compiler, sources, args.target, args.os_name, None, args.samples, allow_no_rss=args.allow_no_rss
-    )
+    with tempfile.TemporaryDirectory(prefix="dewdrop-measure-") as tmp_dir:
+        helper_bin = _build_measure_helper(Path(tmp_dir))
+        t1_tot, t1_an, t1_em, rss_1t, out_1t = measure_compile(
+            compiler,
+            sources,
+            args.target,
+            args.os_name,
+            "0",
+            args.samples,
+            allow_no_rss=args.allow_no_rss,
+            measure_helper=helper_bin,
+        )
+        tp_tot, tp_an, tp_em, rss_par, out_par = measure_compile(
+            compiler,
+            sources,
+            args.target,
+            args.os_name,
+            None,
+            args.samples,
+            allow_no_rss=args.allow_no_rss,
+            measure_helper=helper_bin,
+        )
 
     if out_1t != out_par:
         raise AssertionError(

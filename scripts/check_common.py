@@ -1,0 +1,105 @@
+"""Shared pure-Python helpers for Dewdrop verification scripts."""
+
+from __future__ import annotations
+
+
+def strip_comments_and_strings(source: str) -> str:
+    """Replace Dew comments and string/char literals with spaces, preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+        elif ch == '"' or (
+            ch in ("b", "w")
+            and nxt == '"'
+            and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+        ):
+            if ch in ("b", "w"):
+                out.append("  ")
+                i += 2
+            else:
+                out.append(" ")
+                i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if source[i + 1] == "\n" else " ")
+                    i += 2
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+        elif ch == "'" or (
+            ch == "b"
+            and nxt == "'"
+            and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+        ):
+            if ch == "b":
+                out.append("  ")
+                i += 2
+            else:
+                out.append(" ")
+                i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if source[i + 1] == "\n" else " ")
+                    i += 2
+                elif c == "'":
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def extract_elf64_section(data: bytes, target_name: bytes) -> bytes:
+    """Extract raw bytes of a named section from a 64-bit little-endian ELF object."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise AssertionError("expected 64-bit little-endian ELF object")
+    e_shoff = int.from_bytes(data[40:48], "little")
+    e_shentsize = int.from_bytes(data[58:60], "little")
+    e_shnum = int.from_bytes(data[60:62], "little")
+    e_shstrndx = int.from_bytes(data[62:64], "little")
+    str_hdr = e_shoff + e_shstrndx * e_shentsize
+    str_off = int.from_bytes(data[str_hdr + 24 : str_hdr + 32], "little")
+    str_size = int.from_bytes(data[str_hdr + 32 : str_hdr + 40], "little")
+    shstr = data[str_off : str_off + str_size]
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name = int.from_bytes(data[off : off + 4], "little")
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name:end] if end >= 0 else shstr[sh_name:]
+        if name == target_name:
+            sec_off = int.from_bytes(data[off + 24 : off + 32], "little")
+            sec_size = int.from_bytes(data[off + 32 : off + 40], "little")
+            return data[sec_off : sec_off + sec_size]
+    raise AssertionError(f"ELF section {target_name!r} not found")

@@ -3864,7 +3864,7 @@ fn parse_body(row: U32, module: Words, nesting: U32, tape: Words, facts: U32) ->
     let limit = module[row + 5];
     let start = module[row + 4];
     if fs_sret { tape[4] = value_node(tape, 1, 0, 0, result_type); }
-    else if returns_via_sret(module, result_type) { tape[4] = value_node(tape, 1, arity, 0, result_type); }
+    else if fn_uses_sret(module, row) { tape[4] = value_node(tape, 1, arity, 0, result_type); }
     if checked_entry != 0 {
         let guarded_res = parse_guard_header_checked(tape, module, row, checked_entry, nesting);
         if u32_high(guarded_res) == U32_MAX { return guarded_res; }
@@ -4007,6 +4007,8 @@ const COMPACT_BARRIER_RUN_WORDS: U32 = 35
 
 fn cached_link_mask(op: U32) -> U32 {
     returns(r => r <= 126u32)
+    if op == OP_RETURN { return 6u32; }
+    if op == OP_CALL_RESULT { return 2u32; }
     if op < 64u32 {
         let bit = 1u64 << u32_pair(op, 0u32);
         if (NORM_LINK_MASK2_LOW & bit) != 0u64 { return 2u32; }
@@ -4998,7 +5000,7 @@ fn erase_newtypes(module: Words, tape: Words) -> Unit {
         if op == OP_REBRAND { tape[row] = OP_ALIAS; }
         if op == OP_DEBUG && tape[row + 1] == 8 {
             let ty = tape[row + 5];
-            if is_newtype(module, ty) || is_niche_zero_type(module, ty) {
+            if is_newtype(module, ty) || is_niche_zero_type(module, ty) || is_unit_enum_type(module, ty) {
                 tape[row + 5] = repr_type(module, ty);
             } else if ty >= TY_GEN_ARRAY_BASE && ty < TY_TUPLE_BASE {
                 let elem = array_element_in(module, ty);
@@ -5011,7 +5013,7 @@ fn erase_newtypes(module: Words, tape: Words) -> Unit {
             op == OP_OBJECT_LOAD || op == OP_PARAM_U8 || op == OP_OBJECT_COPY || op == OP_PHI || op == OP_RUNTIME_CALL ||
             op == OP_BLACK_BOX || op == OP_OBJECT_SLICE || op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE || op == OP_REBRAND || native_effect_op(op) {
             let ty = tape[row + 6];
-            if is_newtype(module, ty) || is_niche_zero_type(module, ty) {
+            if is_newtype(module, ty) || is_niche_zero_type(module, ty) || is_unit_enum_type(module, ty) {
                 tape[row + 6] = repr_type(module, ty);
             } else if ty >= TY_GEN_ARRAY_BASE && ty < TY_TUPLE_BASE {
                 let elem = array_element_in(module, ty);
@@ -5113,6 +5115,15 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32, 
     }
     if total && !preserve { record_total_leaf(tape, module, row, result_node); }
     if !preserve {
+        if (module[row + MOD_FN_BODY_FLAGS] & 64) != 0 && !(proof_enabled(module) && pside_buf.length != 0u32) {
+            if x86_sroa_local_structs(tape, result_node) {
+                sroa_cleanup_empty_scratch_marks(tape);
+                let _ = canonicalize_nodes(tape, module, target);
+                result_node = unalias(tape, result_node);
+                x86_elim_dead_struct_stores(tape, result_node);
+                result_node = normalize_tape_with_proof(tape, result_node, dbg, &pside_buf);
+            }
+        }
         let tend = tape.length;
         if (module[row + MOD_FN_BODY_FLAGS] & 64) != 0 {
             var has_alloc = false;
@@ -5258,7 +5269,8 @@ fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool, ret_owned_a
                         if entry_only { return false; }
                         all_live = false;
                     }
-                } else if all_live && (op == OP_OBJECT_ALLOC || op == OP_CALL_INDIRECT || op == OP_MEM_BULK) {
+                } else if all_live && ((op == OP_OBJECT_ALLOC && ((tape[at + 1] & 512) != 0 || (tape[at + 1] & 511) > SROA_MAX_WORDS)) ||
+                    op == OP_CALL_INDIRECT || op == OP_MEM_BULK) {
                     return true;
                 } else if all_live && op == OP_RUNTIME_CALL {
                     let svc = tape[at + 1] & RUNTIME_SVC_MASK;
@@ -5291,12 +5303,16 @@ fn has_non_inline_call(tape: Words, module: Words, entry_only: Bool, ret_owned_a
 }
 
 fn could_be_native_inline(tape: Words, module: Words, row: U32) -> Bool {
-    if module[row + MOD_FN_KIND] == MOD_KIND_EXTERN || (module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0 ||
+    let target = module[module_info(module) + MOD_INFO_TARGET];
+    let allow_exposed_inline = (target & TARGET_ARCH_MASK) != 0 && !freestanding_module(module) && row >= module[0];
+    if module[row + MOD_FN_KIND] == MOD_KIND_EXTERN ||
+        ((module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0 && !allow_exposed_inline) ||
         recursive_function(module, row) || is_variadic_fn(module, row) { return false; }
     let arity = module[row + MOD_FN_ARITY];
     if arity > 10 { return false; }
     prove arity <= 10u32;
     let ret_ty = repr_type(module, module[row + MOD_FN_RETURN_TYPE]);
+    if fn_uses_multi_ret(module, row) { return false; }
     if is_aggregate_repr(module, ret_ty) && !is_inline_aggregate_repr(module, ret_ty) { return false; }
     if (module[row + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) == 0 {
         var ordinal = 0u32;
@@ -5753,6 +5769,15 @@ fn finish_par_one_job(module: Words, j_wid: U64, orig_idx: U32, code_all: Words,
     }
     let dist_buf: Array<U32> = [];
     var no_xmm = 0u32;
+    if (flags & 64) != 0 {
+        if x86_sroa_local_structs(tape, result_node) {
+            sroa_cleanup_empty_scratch_marks(tape);
+            let _ = canonicalize_nodes(tape, module, target);
+            result_node = unalias(tape, result_node);
+            x86_elim_dead_struct_stores(tape, result_node);
+            result_node = normalize_tape(tape, result_node);
+        }
+    }
     let tend = tape.length;
     if (flags & 64) != 0 {
         var has_alloc = false;

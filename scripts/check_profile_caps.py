@@ -523,10 +523,20 @@ def check_linker_sync_and_mismatch(compiler, td):
     print("PASS: .dew.caps / dew.caps auto-adoption & strict mismatch rejection")
 
 
-def check_per_hart_freestanding_caps(compiler, td):
+def check_per_hart_freestanding_caps(compiler, td, *, require_tools=False):
     clang = shutil.which("clang") or shutil.which("gcc")
     lld = shutil.which("ld.lld") or shutil.which("lld")
     if not clang or not lld:
+        if require_tools:
+            missing = []
+            if not clang:
+                missing.append("clang/gcc")
+            if not lld:
+                missing.append("ld.lld/lld")
+            raise AssertionError(
+                f"per-hart freestanding cap execution requires {' and '.join(missing)} "
+                f"(--require-tools was passed)"
+            )
         print("SKIP: per-hart freestanding cap execution (clang/lld unavailable)")
         return
     lld_cmd = [lld, "-flavor", "gnu"] if Path(lld).name == "lld" else [lld]
@@ -670,6 +680,11 @@ _start:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    parser.add_argument(
+        "--require-tools",
+        action="store_true",
+        help="fail loudly if clang/gcc or ld.lld/lld is unavailable instead of skipping per-hart freestanding checks",
+    )
     args = parser.parse_args()
     compiler = args.compiler.resolve()
 
@@ -681,7 +696,7 @@ def main():
         check_max_recursion_depth(compiler, td)
         check_max_scratch_slots(compiler, td)
         check_linker_sync_and_mismatch(compiler, td)
-        check_per_hart_freestanding_caps(compiler, td)
+        check_per_hart_freestanding_caps(compiler, td, require_tools=args.require_tools)
     print("All profile-configurable cap checks passed.")
 
 

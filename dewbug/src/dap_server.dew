@@ -588,6 +588,12 @@ fn dap_handles_put(
     next_id
 }
 
+local fn dap_bsearch_mid(lo: U32, hi: U32) -> U32 {
+    requires lo < hi
+    returns(m => m >= lo && m < hi)
+    lo + ((hi - lo) >> 1u32)
+}
+
 fn dap_handles_get(
     state: &Array<U32>,
     sess_u32: &Array<U32>,
@@ -599,10 +605,14 @@ fn dap_handles_get(
     if id == 0u32 { return 1u32; }
     let active = state[DAP_ST_HANDLE_ACTIVE];
     let epoch = state[DAP_ST_HANDLE_EPOCH];
-    var i = 0u32;
-    while i < active {
-        let base = DAP_U32_HENTRIES_OFF + i * 4u32;
-        if sess_u32[base] == id {
+    var lo = 0u32;
+    var hi = active;
+    while lo < hi {
+        prove lo < hi
+        let mid = dap_bsearch_mid(lo, hi);
+        let base = DAP_U32_HENTRIES_OFF + mid * 4u32;
+        let cur_id = sess_u32[base];
+        if cur_id == id {
             if sess_u32[base + 1u32] != epoch || sess_u32[base + 2u32] != want_kind {
                 return 2u32;
             }
@@ -610,7 +620,11 @@ fn dap_handles_get(
             else { out_val.push(sess_u32[base + 3u32]); }
             return 0u32;
         }
-        i = i + 1u32;
+        if cur_id < id {
+            lo = mid + 1u32;
+        } else {
+            hi = mid;
+        }
     }
     1u32
 }
@@ -936,7 +950,12 @@ pub fn dap_emit_response(
     bytes_append_string(&pkt, ",\"success\":");
     if meta.ok { bytes_append_string(&pkt, "true"); } else { bytes_append_string(&pkt, "false"); }
     bytes_append_string(&pkt, ",\"command\":");
-    dap_push_json_slice(&pkt, payload, meta.cmd_s, meta.cmd_e);
+    let cmd_unesc: Array<U8> = [];
+    if ll_dap_unescape_command(payload, meta.cmd_s, meta.cmd_e, &cmd_unesc) {
+        json_quote(&cmd_unesc, &pkt);
+    } else {
+        dap_push_json_slice(&pkt, payload, meta.cmd_s, meta.cmd_e);
+    }
     if !meta.ok && msg.len > 0u32 {
         bytes_append_string(&pkt, ",\"message\":\"");
         bytes_append_string(&pkt, msg);
@@ -1015,9 +1034,16 @@ fn dap_load_debug_tables(
     let line_found = line_s.found;
     if line_found {
         prove line_found
-        state[DAP_ST_LINE_OFF] = line_s.offset;
-        state[DAP_ST_LINE_SIZE] = line_s.size;
-        ll_dwarf_decode_lines(elf, line_s.offset, line_s.size, &files, &rows);
+        let lerr = ll_dwarf_decode_lines(elf, line_s.offset, line_s.size, &files, &rows);
+        if lerr == 0u32 {
+            state[DAP_ST_LINE_OFF] = line_s.offset;
+            state[DAP_ST_LINE_SIZE] = line_s.size;
+        } else {
+            ll_clear_u32(&files);
+            ll_clear_u32(&rows);
+            state[DAP_ST_LINE_OFF] = 0u32;
+            state[DAP_ST_LINE_SIZE] = 0u32;
+        }
     }
     if loc_s.found { state[DAP_ST_LOC_OFF] = loc_s.offset; state[DAP_ST_LOC_SIZE] = loc_s.size; }
     if rng_s.found { state[DAP_ST_RNG_OFF] = rng_s.offset; state[DAP_ST_RNG_SIZE] = rng_s.size; }
@@ -1046,7 +1072,13 @@ fn dap_load_debug_tables(
             line_off: state[DAP_ST_LINE_OFF]
             line_size: state[DAP_ST_LINE_SIZE]
         };
-        let _ = ll_dwarf_decode_info(elf, isecs, &fns, &vars, &types, &inlines);
+        let ierr = ll_dwarf_decode_info(elf, isecs, &fns, &vars, &types, &inlines);
+        if ierr != 0u32 {
+            ll_clear_u32(&fns);
+            ll_clear_u32(&vars);
+            ll_clear_u32(&types);
+            ll_clear_u32(&inlines);
+        }
     }
 
     ll_truncate_u32(sess_u32, DAP_U32_DWARF_BASE);
@@ -1164,7 +1196,7 @@ fn dap_get_frame_regs(sess_u64: &Array<U64>, frame_idx: U32, out_regs: &Array<U6
     }
 }
 
-// Resolve `DewHandle_<ns>_<id>` against `.debug_dew_types` (`DEWTYP01`) JSON tables.
+// Resolve `DewHandle_<ns>_<id>` against `.debug_dew_types` (`DEWTYP01`) JSON tables via cached O(1) index.
 // Writes [kind (1..6), elem_width, elem_encoding, elem_type_id] into out_info (4 x U32).
 fn dap_lookup_dew_handle_type(
     state: &Array<U32>,
@@ -1174,7 +1206,6 @@ fn dap_lookup_dew_handle_type(
 ) -> Bool {
     let tn_s = u32_low(tn_bounds);
     let tn_e = u32_high(tn_bounds);
-    let typ_off = state[DAP_ST_TYPES_OFF];
     let typ_size = state[DAP_ST_TYPES_SIZE];
     if typ_size < 12u32 { return false; }
     prove typ_size >= 12u32
@@ -1186,56 +1217,32 @@ fn dap_lookup_dew_handle_type(
         p = p + 1u32;
     }
     if sep >= tn_e || sep + 1u32 >= tn_e { return false; }
-    let id_key: Array<U8> = [];
-    p = sep + 1u32;
-    while p < tn_e { id_key.push(elf[p]); p = p + 1u32; }
-
-    var pos = typ_off;
-    let limit = typ_off + typ_size;
+    let type_id = dap_parse_u32_slice(elf, sep + 1u32, tn_e);
+    if type_id == 0u32 { return false; }
     let jbuf: Array<U8> = [];
     let jtok: Array<U32> = [];
-    while pos + 12u32 <= limit {
-        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { return false; }
-        let sz = ll_read_u32_le(elf, pos + 8u32);
-        if sz == 0u32 || sz > limit - (pos + 12u32) { return false; }
-        ll_clear_u8(&jbuf);
-        var ji = 0u32;
-        while ji < sz {
-            invariant ji <= sz
-            decreases sz - ji
-            jbuf.push(elf[pos + 12u32 + ji]);
-            ji = ji + 1u32;
+    if !dap_dewtyp_lookup_entry(state, elf, type_id, &jbuf, &jtok) { return false; }
+    let entry_ti = 0u32;
+    let kind_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind");
+    let kind = dap_json_parse_u32(&jbuf, &jtok, kind_ti, 0u32);
+    var elem_w = 4u32;
+    var elem_enc = 7u32;
+    var elem_tid = 0u32;
+    let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
+    if forms_ti + 3u32 < jtok.length && jtok[forms_ti] == 3u32 && jtok[forms_ti + 3u32] == 1u32 {
+        let fields_ti = dap_json_obj_get(&jbuf, &jtok, forms_ti + 3u32, "fields");
+        if fields_ti + 3u32 < jtok.length && jtok[fields_ti] == 3u32 && jtok[fields_ti + 3u32] == 1u32 {
+            let f0_ti = fields_ti + 3u32;
+            elem_w = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, f0_ti, "size"), 4u32);
+            elem_enc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, f0_ti, "encoding"), 7u32);
+            elem_tid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, f0_ti, "type"), 0u32);
         }
-        ll_clear_u32(&jtok);
-        if json_parse(&jbuf, &jtok) == 0u32 && jtok.length >= 6u32 {
-            let types_ti = dap_json_obj_get(&jbuf, &jtok, 0u32, "types");
-            let entry_ti = dap_json_obj_get_bytes(&jbuf, &jtok, types_ti, &id_key);
-            if entry_ti < jtok.length && jtok[entry_ti] == 1u32 {
-                let kind_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind");
-                let kind = dap_json_parse_u32(&jbuf, &jtok, kind_ti, 0u32);
-                var elem_w = 4u32;
-                var elem_enc = 7u32;
-                var elem_tid = 0u32;
-                let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
-                if forms_ti + 3u32 < jtok.length && jtok[forms_ti] == 3u32 && jtok[forms_ti + 3u32] == 1u32 {
-                    let fields_ti = dap_json_obj_get(&jbuf, &jtok, forms_ti + 3u32, "fields");
-                    if fields_ti + 3u32 < jtok.length && jtok[fields_ti] == 3u32 && jtok[fields_ti + 3u32] == 1u32 {
-                        let f0_ti = fields_ti + 3u32;
-                        elem_w = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, f0_ti, "size"), 4u32);
-                        elem_enc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, f0_ti, "encoding"), 7u32);
-                        elem_tid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, f0_ti, "type"), 0u32);
-                    }
-                }
-                out_info[0u32] = kind;
-                out_info[1u32] = elem_w;
-                out_info[2u32] = elem_enc;
-                if out_info.length > 3u32 { out_info[3u32] = elem_tid; }
-                return true;
-            }
-        }
-        pos = pos + 12u32 + sz;
     }
-    false
+    out_info[0u32] = kind;
+    out_info[1u32] = elem_w;
+    out_info[2u32] = elem_enc;
+    if out_info.length > 3u32 { out_info[3u32] = elem_tid; }
+    true
 }
 
 fn dap_eval_checked_ref_var(
@@ -1391,58 +1398,43 @@ fn dap_emit_mapped_source(
     false
 }
 
+// Format one concrete stack frame using pre-resolved metadata in `meta`:
+//   meta[0] = (fid, has_loc: 0|1)
+//   meta[1] = (line_out, col_out)
+//   meta[2] = (fn_name_s, fn_name_e)
+//   meta[3] = (file_s, file_e)
 fn dap_format_one_frame_mapped(
     state: &Array<U32>,
     elf: &Array<U8>,
     sess_u32: &Array<U32>,
-    id_base_pc: &Array<U64>,
+    meta: &Array<U64>,
     body: &Array<U8>,
 ) -> Unit {
-    let files: Array<U32> = [];
-    let rows: Array<U32> = [];
-    let fns: Array<U32> = [];
-    dap_u32_load_slice(sess_u32, state[DAP_ST_FILES_OFF], state[DAP_ST_FILES_LEN], &files);
-    dap_u32_load_slice(sess_u32, state[DAP_ST_ROWS_OFF], state[DAP_ST_ROWS_LEN], &rows);
-    dap_u32_load_slice(sess_u32, state[DAP_ST_FNS_OFF], state[DAP_ST_FNS_LEN], &fns);
-
-    let fid = u32_low(id_base_pc[0u32]);
-    let line_base = u32_high(id_base_pc[0u32]);
-    let pc = id_base_pc[1u32];
-    let col_base = u32_low(id_base_pc[2u32]);
-    let fn_i = ll_dwarf_find_fn(&fns, pc);
-    let has_ov = id_base_pc.length > 3u32 && u32_high(id_base_pc[3u32]) > 0u32;
-    let ln = ll_dwarf_pc_to_line(&rows, pc);
-    let ln_found = ln.found;
+    let fid = u32_low(meta[0u32]);
+    let has_loc = u32_high(meta[0u32]) != 0u32;
+    let line_out = u32_low(meta[1u32]);
+    let col_out = u32_high(meta[1u32]);
+    let fn_ns = u32_low(meta[2u32]);
+    let fn_ne = u32_high(meta[2u32]);
+    let file_span = meta[3u32];
+    let has_file = u32_high(file_span) > u32_low(file_span);
     var is_rt = false;
     bytes_append_string(body, "{\"id\":");
     dap_push_u64(body, u32_pair(fid, 0u32));
     bytes_append_string(body, ",\"name\":");
-    if fn_i != 4294967295u32 {
-        let fb = fn_i * 12u32;
-        dap_push_json_slice(body, elf, fns[fb], fns[fb + 1u32]);
+    if fn_ne > fn_ns {
+        prove fn_ne > fn_ns
+        dap_push_json_slice(body, elf, fn_ns, fn_ne);
     } else {
         bytes_append_string(body, "\"<unknown>\"");
     }
-    if has_ov {
-        let ov_file = u32_low(id_base_pc[3u32]);
-        let ov_line = u32_high(id_base_pc[3u32]);
+    if has_loc {
         bytes_append_string(body, ",\"line\":");
-        dap_push_u64(body, u32_pair(ll_out_coord(ov_line, line_base), 0u32));
+        dap_push_u64(body, u32_pair(line_out, 0u32));
         bytes_append_string(body, ",\"column\":");
-        dap_push_u64(body, u32_pair(ll_out_coord(1u32, col_base), 0u32));
-        let fbase = ov_file * 2u32;
-        if fbase + 1u32 < files.length {
-            is_rt = dap_emit_mapped_source(state, elf, sess_u32, u32_pair(files[fbase], files[fbase + 1u32]), body);
-        }
-    } else if ln_found {
-        prove ln_found
-        bytes_append_string(body, ",\"line\":");
-        dap_push_u64(body, u32_pair(ll_out_coord(ln.line, line_base), 0u32));
-        bytes_append_string(body, ",\"column\":");
-        dap_push_u64(body, u32_pair(ll_out_coord(if ln.column > 0u32 { ln.column } else { 1u32 }, col_base), 0u32));
-        let fbase = ln.file_idx * 2u32;
-        if fbase + 1u32 < files.length {
-            is_rt = dap_emit_mapped_source(state, elf, sess_u32, u32_pair(files[fbase], files[fbase + 1u32]), body);
+        dap_push_u64(body, u32_pair(col_out, 0u32));
+        if has_file {
+            is_rt = dap_emit_mapped_source(state, elf, sess_u32, file_span, body);
         }
     } else {
         bytes_append_string(body, ",\"line\":0,\"column\":0");
@@ -2076,6 +2068,11 @@ fn dap_pc_line_info(rows: &Array<U32>, pc: U64, out_lcf: &Array<U32>) -> Bool {
     true
 }
 
+// Format one inlined stack frame using pre-resolved metadata in `meta`:
+//   meta[0] = (fid, 0)
+//   meta[1] = (line_out, col_out)
+//   meta[2] = (name_s, name_e)
+//   meta[3] = (file_s, file_e)
 fn dap_format_inline_entry_mapped(
     state: &Array<U32>,
     elf: &Array<U8>,
@@ -2083,21 +2080,12 @@ fn dap_format_inline_entry_mapped(
     meta: &Array<U64>,
     body: &Array<U8>,
 ) -> Unit {
-    let files: Array<U32> = [];
-    let types: Array<U32> = [];
-    let inlines: Array<U32> = [];
-    dap_u32_load_slice(sess_u32, state[DAP_ST_FILES_OFF], state[DAP_ST_FILES_LEN], &files);
-    dap_u32_load_slice(sess_u32, state[DAP_ST_TYPES_TBL_OFF], state[DAP_ST_TYPES_TBL_LEN], &types);
-    dap_u32_load_slice(sess_u32, state[DAP_ST_INLINES_OFF], state[DAP_ST_INLINES_LEN], &inlines);
     let fid = u32_low(meta[0u32]);
-    let inl_idx = u32_high(meta[0u32]);
     let line_out = u32_low(meta[1u32]);
     let col_out = u32_high(meta[1u32]);
-    let file_idx = u32_low(meta[2u32]);
-    let origin_die = inlines[inl_idx * 8u32];
-    let nm = ll_dwarf_type_name(&types, origin_die);
-    let nms = u32_low(nm);
-    let nme = u32_high(nm);
+    let nms = u32_low(meta[2u32]);
+    let nme = u32_high(meta[2u32]);
+    let file_span = meta[3u32];
     bytes_append_string(body, "{\"id\":");
     dap_push_u64(body, u32_pair(fid, 0u32));
     bytes_append_string(body, ",\"name\":");
@@ -2111,9 +2099,8 @@ fn dap_format_inline_entry_mapped(
     dap_push_u64(body, u32_pair(line_out, 0u32));
     bytes_append_string(body, ",\"column\":");
     dap_push_u64(body, u32_pair(col_out, 0u32));
-    let fbase = file_idx * 2u32;
-    if fbase + 1u32 < files.length {
-        let _ = dap_emit_mapped_source(state, elf, sess_u32, u32_pair(files[fbase], files[fbase + 1u32]), body);
+    if u32_high(file_span) > u32_low(file_span) {
+        let _ = dap_emit_mapped_source(state, elf, sess_u32, file_span, body);
     }
     bytes_append_string(body, "}");
 }
@@ -3733,9 +3720,18 @@ fn dap_cmd_stack_trace(
                     f_idx = inlines[inner_b + 5u32];
                     line_1 = inlines[inner_b + 6u32];
                 }
-                meta64[0u32] = u32_pair(fid, inl_idx);
+                let origin_die = inlines[inl_idx * 8u32];
+                let nm = ll_dwarf_type_name(&types, origin_die);
+                let fbase = f_idx * 2u32;
+                let file_span = if fbase + 1u32 < files.length {
+                    u32_pair(files[fbase], files[fbase + 1u32])
+                } else {
+                    0u64
+                };
+                meta64[0u32] = u32_pair(fid, 0u32);
                 meta64[1u32] = u32_pair(ll_out_coord(line_1, state[DAP_ST_LINE_BASE]), ll_out_coord(col_1, state[DAP_ST_COL_BASE]));
-                meta64[2u32] = u32_pair(f_idx, 0u32);
+                meta64[2u32] = nm;
+                meta64[3u32] = file_span;
                 dap_format_inline_entry_mapped(state, elf, sess_u32, &meta64, &body);
                 emitted = emitted + 1u32;
             }
@@ -3745,15 +3741,47 @@ fn dap_cmd_stack_trace(
         if logical_idx >= start_frame && (max_levels == 0u32 || emitted < max_levels) {
             if emitted > 0u32 { body.push(44u8); }
             let fid = dap_handles_put(state, sess_u32, 1u32, fi);
-            meta64[0u32] = u32_pair(fid, state[DAP_ST_LINE_BASE]);
-            meta64[1u32] = fpc;
-            meta64[2u32] = u32_pair(state[DAP_ST_COL_BASE], 0u32);
+            let fn_i = ll_dwarf_find_fn(&fns, fpc);
+            let fn_span = if fn_i != 4294967295u32 {
+                let fb = fn_i * 12u32;
+                u32_pair(fns[fb], fns[fb + 1u32])
+            } else {
+                0u64
+            };
+            var has_loc = 0u32;
+            var line_out = 0u32;
+            var col_out = 0u32;
+            var file_span = 0u64;
             if inl_ids.length > 0u32 {
                 let outer_b = inl_ids[inl_ids.length - 1u32] * 8u32;
-                meta64[3u32] = u32_pair(inlines[outer_b + 5u32], inlines[outer_b + 6u32]);
-            } else {
-                meta64[3u32] = 0u64;
+                let ov_file = inlines[outer_b + 5u32];
+                let ov_line = inlines[outer_b + 6u32];
+                if ov_line > 0u32 {
+                    has_loc = 1u32;
+                    line_out = ll_out_coord(ov_line, state[DAP_ST_LINE_BASE]);
+                    col_out = ll_out_coord(1u32, state[DAP_ST_COL_BASE]);
+                    let fbase = ov_file * 2u32;
+                    if fbase + 1u32 < files.length {
+                        file_span = u32_pair(files[fbase], files[fbase + 1u32]);
+                    }
+                }
             }
+            if has_loc == 0u32 {
+                let ln = ll_dwarf_pc_to_line(&rows, fpc);
+                if ln.found {
+                    has_loc = 1u32;
+                    line_out = ll_out_coord(ln.line, state[DAP_ST_LINE_BASE]);
+                    col_out = ll_out_coord(if ln.column > 0u32 { ln.column } else { 1u32 }, state[DAP_ST_COL_BASE]);
+                    let fbase = ln.file_idx * 2u32;
+                    if fbase + 1u32 < files.length {
+                        file_span = u32_pair(files[fbase], files[fbase + 1u32]);
+                    }
+                }
+            }
+            meta64[0u32] = u32_pair(fid, has_loc);
+            meta64[1u32] = u32_pair(line_out, col_out);
+            meta64[2u32] = fn_span;
+            meta64[3u32] = file_span;
             dap_format_one_frame_mapped(state, elf, sess_u32, &meta64, &body);
             emitted = emitted + 1u32;
         }
@@ -3942,14 +3970,14 @@ fn dap_cmd_source(
         dap_emit_err(state, payload, "source unavailable", out_wire);
         return;
     }
-    if state[DAP_ST_ALLOW_MOD_SRC] == 0u32 && dap_source_is_modified(elf, &rec_path, &loc_path) {
-        dap_emit_err(state, payload, "Dew source file modified since build; set allowModifiedSources to override", out_wire);
-        return;
-    }
     let content: Array<U8> = [];
     // Cap raw source read at 512 KiB so worst-case 6x JSON escaping fits under the 4 MiB packet ceiling.
     if loc_path.length == 0u32 || !tb_read_file(&loc_path, &content, 524288u32) {
         dap_emit_err(state, payload, "source unavailable", out_wire);
+        return;
+    }
+    if state[DAP_ST_ALLOW_MOD_SRC] == 0u32 && dap_source_is_modified_bytes(elf, &rec_path, &content) {
+        dap_emit_err(state, payload, "Dew source file modified since build; set allowModifiedSources to override", out_wire);
         return;
     }
     let body: Array<U8> = [];
@@ -4695,7 +4723,12 @@ pub fn dap_handle_request(
     state[DAP_ST_REQ_CMD_S] = cmd_s;
     state[DAP_ST_REQ_CMD_E] = cmd_e;
 
-    let cmd_class = ll_dap_command_class(payload, cmd_s, cmd_e);
+    let cmd_buf: Array<U8> = [];
+    if !ll_dap_unescape_command(payload, cmd_s, cmd_e, &cmd_buf) {
+        return 3u32;
+    }
+    let clen = cmd_buf.length;
+    let cmd_class = ll_dap_command_class(&cmd_buf, 0u32, clen);
     let st_err = ll_dap_check_state(state[DAP_ST_PHASE], cmd_class);
     if st_err != 0u32 {
         let msg = if st_err == 101u32 { "unsupported request" }
@@ -4707,41 +4740,41 @@ pub fn dap_handle_request(
         return 0u32;
     }
 
-    if dap_slice_eq(payload, cmd_s, cmd_e, "initialize") {
+    if dap_slice_eq(&cmd_buf, 0u32, clen, "initialize") {
         dap_cmd_initialize(state, payload, out_wire);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "launch") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "launch") {
         dap_cmd_launch(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "attach") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "attach") {
         dap_cmd_attach(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "setBreakpoints") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "setBreakpoints") {
         dap_cmd_set_breakpoints(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "setFunctionBreakpoints") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "setFunctionBreakpoints") {
         dap_cmd_set_fn_breakpoints(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "setExceptionBreakpoints") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "setExceptionBreakpoints") {
         dap_cmd_set_exception_bps(state, payload, out_wire, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "dewdrop/breakpointInstances") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "dewdrop/breakpointInstances") {
         dap_cmd_bp_instances(state, payload, out_wire, elf, sess_u32);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "restart") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "restart") {
         dap_cmd_restart(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "configurationDone") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "configurationDone") {
         dap_cmd_config_done(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "threads") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "threads") {
         dap_cmd_threads(state, payload, out_wire);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "stackTrace") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "stackTrace") {
         dap_cmd_stack_trace(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "loadedSources") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "loadedSources") {
         let files: Array<U32> = [];
         let body: Array<U8> = [];
         dap_u32_load_slice(sess_u32, state[DAP_ST_FILES_OFF], state[DAP_ST_FILES_LEN], &files);
         dap_build_loaded_sources_mapped(state, elf, sess_u32, &files, &body);
         dap_emit_ok(state, payload, &body, out_wire);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "modules") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "modules") {
         let prog_path: Array<U8> = [];
         let body: Array<U8> = [];
         dap_u32_load_bytes(sess_u32, DAP_U32_PROG_PATH_OFF, state[DAP_ST_PROG_PATH_LEN], &prog_path);
         dap_build_modules(elf, &prog_path, &body);
         dap_emit_ok(state, payload, &body, out_wire);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "exceptionInfo") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "exceptionInfo") {
         if state[DAP_ST_PHASE] != DAP_PHASE_STOPPED || state[DAP_ST_STOP_EXC_KIND] == 0u32 {
             dap_emit_err(state, payload, "the requested thread is not stopped on a Dew exception", out_wire);
         } else {
@@ -4749,7 +4782,7 @@ pub fn dap_handle_request(
             dap_build_exception_info_ext(state[DAP_ST_STOP_EXC_KIND], state[DAP_ST_LAST_FAULT_CODE], &body);
             dap_emit_ok(state, payload, &body, out_wire);
         }
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "dewdrop/tasks") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "dewdrop/tasks") {
         if state[DAP_ST_PHASE] != DAP_PHASE_STOPPED {
             dap_emit_err(state, payload, "target not stopped", out_wire);
         } else {
@@ -4757,39 +4790,39 @@ pub fn dap_handle_request(
             dap_build_tasks_json_full(state, elf, sess_u32, &body);
             dap_emit_ok(state, payload, &body, out_wire);
         }
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "dewdrop/selectTask") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "dewdrop/selectTask") {
         dap_cmd_select_task(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "dewdrop/wasmMemories") || dap_slice_eq(payload, cmd_s, cmd_e, "dewdrop/readWasmMemory") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "dewdrop/wasmMemories") || dap_slice_eq(&cmd_buf, 0u32, clen, "dewdrop/readWasmMemory") {
         dap_emit_err(state, payload, "this is a native Dew debug session", out_wire);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "breakpointLocations") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "breakpointLocations") {
         dap_cmd_bp_locations(state, payload, out_wire, elf, sess_u32);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "source") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "source") {
         dap_cmd_source(state, payload, out_wire, elf, sess_u32);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "scopes") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "scopes") {
         dap_cmd_scopes(state, payload, out_wire, sess_u32);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "variables") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "variables") {
         dap_cmd_variables(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "evaluate") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "evaluate") {
         dap_cmd_evaluate(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "continue") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "continue") {
         dap_cmd_continue(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "pause") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "pause") {
         if state[DAP_ST_PHASE] != DAP_PHASE_STOPPED {
             dap_emit_err(state, payload, "target not stopped", out_wire);
         } else {
             let empty: Array<U8> = [];
             dap_emit_ok(state, payload, &empty, out_wire);
         }
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "stepInTargets") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "stepInTargets") {
         dap_cmd_step_in_targets(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "stepIn") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "stepIn") {
         dap_cmd_step_in(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "next") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "next") {
         dap_cmd_next(state, payload, out_wire, elf, sess_u32, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "stepOut") {
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "stepOut") {
         dap_cmd_step_out(state, payload, out_wire, elf, sess_u64);
-    } else if dap_slice_eq(payload, cmd_s, cmd_e, "disconnect") || dap_slice_eq(payload, cmd_s, cmd_e, "terminate") {
-        let is_term = dap_slice_eq(payload, cmd_s, cmd_e, "terminate");
+    } else if dap_slice_eq(&cmd_buf, 0u32, clen, "disconnect") || dap_slice_eq(&cmd_buf, 0u32, clen, "terminate") {
+        let is_term = dap_slice_eq(&cmd_buf, 0u32, clen, "terminate");
         if is_term && state[DAP_ST_IS_ATTACHED] != 0u32 {
             dap_emit_err(state, payload, "detach to release an attached Dew process", out_wire);
             return 0u32;
@@ -4825,34 +4858,75 @@ pub fn dap_handle_request(
 // Stdio DAP transport shell (routes transport reads/writes via target_backend)
 // ============================================================================
 
+local fn dap_compact_rx(rx_buf: &Array<U8>, rx_pos: &Array<U32>) -> Unit {
+    let cur = rx_pos[0u32];
+    if cur == 0u32 { return; }
+    let n = rx_buf.length;
+    if cur >= n {
+        ll_clear_u8(rx_buf);
+        rx_pos[0u32] = 0u32;
+        return;
+    }
+    let rem = n - cur;
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem
+        decreases rem - i
+        rx_buf[i] = rx_buf[cur + i];
+        i = i + 1u32;
+    }
+    ll_truncate_u8(rx_buf, rem);
+    rx_pos[0u32] = 0u32;
+}
+
 // Read one exact Content-Length framed DAP message from backend transport into `out_payload`.
+// Uses a buffered chunk read (4 KiB per syscall) rather than 1-byte-per-syscall reads.
 // Validates header caps (MAX_HEADER = 8 KiB, MAX_FIELDS = 32, MAX_PACKET = 1 MiB) BEFORE reading body.
 // Returns: 0 = ok, 1 = clean EOF, 2 = protocol/framing error.
-fn dap_read_next_frame(out_payload: &Array<U8>) -> U32 {
+fn dap_read_next_frame(
+    rx_buf: &Array<U8>,
+    rx_pos: &Array<U32>,
+    out_payload: &Array<U8>,
+) -> U32 {
     returns(r => r <= 2u32)
-    let hdr: Array<U8> = [];
     while true {
-        let got = tb_transport_read(&hdr, 1u32);
+        let cur = rx_pos[0u32];
+        if cur < rx_buf.length {
+            let fp = ll_dap_parse_frame(rx_buf, cur);
+            if fp.status == 0u32 {
+                if fp.content_len == 0u32 || fp.content_len > 1048576u32 || fp.body_end > rx_buf.length {
+                    return 2u32;
+                }
+                var i = fp.body_start;
+                let bend = fp.body_end;
+                if i > bend { return 2u32; }
+                while i < bend {
+                    invariant i <= bend
+                    decreases bend - i
+                    out_payload.push(rx_buf[i]);
+                    i = i + 1u32;
+                }
+                rx_pos[0u32] = fp.next_cursor;
+                if rx_pos[0u32] >= rx_buf.length || rx_pos[0u32] >= 4096u32 {
+                    dap_compact_rx(rx_buf, rx_pos);
+                }
+                return 0u32;
+            }
+            if fp.status >= 2u32 || fp.content_len > 1048576u32 {
+                return 2u32;
+            }
+        }
+        if rx_pos[0u32] > 0u32 {
+            dap_compact_rx(rx_buf, rx_pos);
+        }
+        if rx_buf.length > 1056768u32 { return 2u32; }
+        let got = tb_transport_read(rx_buf, 4096u32);
         if got == 0u32 {
-            return if hdr.length == 0u32 { 1u32 } else { 2u32 };
+            return if rx_buf.length == 0u32 { 1u32 } else { 2u32 };
         }
-        if got == 4294967295u32 || hdr.length > 8192u32 { return 2u32; }
-        let n = hdr.length;
-        if n >= 4u32 && hdr[n - 4u32] == 13u8 && hdr[n - 3u32] == 10u8 &&
-            hdr[n - 2u32] == 13u8 && hdr[n - 1u32] == 10u8 {
-            break;
-        }
+        if got == 4294967295u32 { return 2u32; }
     }
-    let fp = ll_dap_parse_frame(&hdr, 0u32);
-    if fp.status >= 2u32 || fp.content_len == 0u32 || fp.content_len > 1048576u32 {
-        return 2u32;
-    }
-    while out_payload.length < fp.content_len {
-        let rem = fp.content_len - out_payload.length;
-        let got = tb_transport_read(out_payload, rem);
-        if got == 0u32 || got == 4294967295u32 { return 2u32; }
-    }
-    0u32
+    2u32
 }
 
 pub fn ll_dap_serve_stdio() -> U32 {
@@ -4861,6 +4935,8 @@ pub fn ll_dap_serve_stdio() -> U32 {
     let elf: Array<U8> = [];
     let sess_u32: Array<U32> = [];
     let sess_u64: Array<U64> = [];
+    let rx_buf: Array<U8> = [];
+    let rx_pos: Array<U32> = [0u32];
     let payload: Array<U8> = [];
     let out_wire: Array<U8> = [];
     dap_session_init(&state, &sess_u32, &sess_u64, DAP_TRANSPORT_STDIO);
@@ -4868,7 +4944,7 @@ pub fn ll_dap_serve_stdio() -> U32 {
     while state[DAP_ST_PHASE] != DAP_PHASE_DISCONNECTED {
         ll_clear_u8(&payload);
         ll_clear_u8(&out_wire);
-        let rstat = dap_read_next_frame(&payload);
+        let rstat = dap_read_next_frame(&rx_buf, &rx_pos, &payload);
         if rstat == 1u32 { break; }
         if rstat != 0u32 {
             dap_session_cleanup(&state, &sess_u64, state[DAP_ST_IS_ATTACHED] == 0u32);

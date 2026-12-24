@@ -433,13 +433,26 @@ function loadCliSummary(meta) {
           .toFixed(1),
       );
     }
+    const BLOOD_CLI_TOOLS = new Set([
+      'bgrep', 'bfd', 'bjq', 'bdiff', 'bwc', 'bsed', 'bsort', 'bdu', 'bhash', 'bawk',
+    ]);
     for (const w of raw.workloads || []) {
       const tm = w.timings || {};
       const names = Object.keys(w.parity || {});
-      const ref = names.find((n) => !n.startsWith('dw') && !n.startsWith('b') && !n.startsWith('ultra')) || null;
-      const dw = names.find((n) => n.startsWith('dw')) || null;
-      const bl = names.find((n) => n.startsWith('b')) || null;
-      const ul = names.find((n) => n.startsWith('ultra')) || null;
+      const toolKey = String(w.tool || '');
+      const dw =
+        names.find((n) => n === `dw${toolKey}`) ||
+        names.find((n) => n.startsWith('dw')) ||
+        null;
+      const bl =
+        names.find((n) => n === `b${toolKey}`) ||
+        names.find((n) => BLOOD_CLI_TOOLS.has(n)) ||
+        null;
+      const ul =
+        names.find((n) => n === `ultra${toolKey}`) ||
+        names.find((n) => n.startsWith('ultra')) ||
+        null;
+      const ref = names.find((n) => n !== dw && n !== bl && n !== ul) || null;
       rows.push({
         tool: w.tool,
         id: w.id,
@@ -530,14 +543,27 @@ function loadFormalSummary(meta) {
   const medians = { dew: [], cbmc: [], lean: [], verus: [], dafny: [] };
   const rssVals = { dew: [], cbmc: [], lean: [], verus: [], dafny: [] };
 
+  const FORMAL_HEADER_TO_KEY = {
+    'dewdrop (`--prove-only`)': 'dew',
+    'dewdrop (`dew prove`)': 'dew_cli',
+    'dafny': 'dafny',
+    'verus (rust)': 'verus',
+    'kani (rust)': 'kani',
+    'lean 4': 'lean',
+    'cbmc (c)': 'cbmc',
+    'frama-c / wp (c)': 'frama_c',
+  };
+
   if (fs.existsSync(mdPath)) {
     const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
     let inRatioTable = false;
     let inLatTable = false;
+    let latCols = [];
     for (const line of lines) {
       if (line.startsWith('## Verification Latency')) {
         inLatTable = true;
         inRatioTable = false;
+        latCols = [];
         continue;
       }
       if (line.startsWith('## Geometric-Mean')) {
@@ -553,25 +579,23 @@ function loadFormalSummary(meta) {
       if (!line.startsWith('|')) continue;
       const cols = splitMdRow(line);
       if (cols.every((c) => /^:?-+:?$/.test(c))) continue;
-      if (inLatTable && cols[0] !== 'Benchmark') {
+      if (inLatTable) {
+        if (cols[0] === 'Benchmark') {
+          latCols = cols.slice(2).map((h) => FORMAL_HEADER_TO_KEY[h.trim().toLowerCase()] || null);
+          continue;
+        }
         const parseCell = (c) => {
           const m = c.match(/\*\*([0-9.]+)\s*ms\*\*\s*\(([0-9.]+)\s*MiB\)/);
           return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
         };
-        const mapCols = [
-          ['dew', cols[2]],
-          ['dafny', cols[4]],
-          ['verus', cols[5]],
-          ['lean', cols[6]],
-          ['cbmc', cols[7]],
-        ];
-        for (const [k, cell] of mapCols) {
-          const p = parseCell(cell || '');
+        latCols.forEach((k, idx) => {
+          if (!k || !medians[k]) return;
+          const p = parseCell(cols[idx + 2] || '');
           if (p) {
             medians[k].push(p[0]);
             rssVals[k].push(p[1]);
           }
-        }
+        });
       } else if (inRatioTable && cols[0] !== 'Verifier') {
         const m = (cols[1] || '').match(/([0-9.]+)x/i);
         if (m) ratios[cols[0]] = parseFloat(m[1]);
@@ -622,7 +646,13 @@ function countDewFiles(dir) {
 function loadSelfVerifyStats() {
   const shSrc = path.join(repoRoot, 'self_host', 'sources.txt');
   const shCount = fs.existsSync(shSrc)
-    ? fs.readFileSync(shSrc, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length
+    ? fs
+        .readFileSync(shSrc, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => {
+          const t = l.trim();
+          return t.length > 0 && !t.startsWith('#');
+        }).length
     : countDewFiles(path.join(repoRoot, 'self_host'));
   const rtCount = countDewFiles(path.join(repoRoot, 'runtime'));
   const stdCount = countDewFiles(path.join(repoRoot, 'stdlib'));

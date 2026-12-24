@@ -224,9 +224,9 @@ def write_combined_html(summaries: list[dict], out_path: Path) -> None:
 </div>
 <script>
 const SUMMARIES = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
-const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'dew', 'dew_cc'];
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
+const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'dew', 'dew_cc'];
 const langs = ALL.filter(l => SUMMARIES.some(s => s.languages.includes(l)));
 document.getElementById('legend').innerHTML = langs.map(l => `<span class="leg-item"><span class="dot" style="background:${{COLORS[l]}}"></span>${{LABELS[l]}}</span>`).join('');
 const maxV = Math.max(2.0, ...SUMMARIES.flatMap(s => langs.map(l => s.vs_c_geomean[l] || 0))) * 1.15;
@@ -288,7 +288,8 @@ def main() -> int:
     parser.add_argument("--suite", action="append", choices=[s["id"] for s in rb.SUITES], help="Filter suites (repeatable; default: all 12)")
     parser.add_argument("--skip-build", action="store_true", help="Skip rebuilding self-host, dewlink, and dew before benchmarking")
     parser.add_argument("--sequential", action="store_true", help="Run remote targets sequentially instead of in parallel")
-    parser.add_argument("--strict-checksums", action="store_true", help="Fail each target immediately on checksum warnings without writing its report")
+    parser.add_argument("--allow-checksum-warnings", action="store_true", help="Allow checksum warnings and still write reports (default: fail strictly on checksum mismatches)")
+    parser.add_argument("--strict-checksums", action="store_true", help="Deprecated no-op (strict checksum enforcement is now the default)")
     parser.add_argument("--dry-run", action="store_true", help="Print the orchestration plan without executing")
 
     args = parser.parse_args()
@@ -298,7 +299,7 @@ def main() -> int:
     filtered = bool(args.lang or args.suite)
 
     common_flags: list[str] = ["--write-report"]
-    if not args.strict_checksums:
+    if args.allow_checksum_warnings and not args.strict_checksums:
         common_flags.append("--allow-checksum-warnings")
     for lang in args.lang or []:
         common_flags.extend(["--lang", lang])

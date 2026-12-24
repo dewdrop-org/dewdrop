@@ -2,6 +2,7 @@
 """Formal verification (`--prove`) end-to-end, optimizer-bridge, parity, and adversarial TCB checker."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
@@ -97,11 +98,7 @@ def assert_no_assume_statements(src_path: Path, rel_label: str) -> None:
             raise RuntimeError(f"forbidden `assume` shortcut in {rel_label}:{lineno}: {rline.strip()}")
 
 
-def check_adversarial_tcb(dew_cli: Path, tmp: Path) -> None:
-    """Hurdle 1: Feed adversarial forged PROOF_TAPE sequences directly into proof_check_tape."""
-    harness = tmp / "tcb_forged_proof_check.dew"
-    harness.write_text(
-        """
+_TCB_HARNESS_PREAMBLE = """
 type Words = &Array<U32>
 
 fn module_info(m: Words) -> U32 { m[0] + m[1] }
@@ -132,7 +129,7 @@ fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32
     ft.push(aux);
     ft.push(lo);
     ft.push(hi);
-    ft.push(0);
+    ft.push(0u32);
     id
 }
 
@@ -142,7 +139,15 @@ fn push_step(pt: &Array<U32>, op: U32, dst: U32, a1: U32, a2: U32) -> Unit {
     pt.push(a1);
     pt.push(a2);
 }
+"""
 
+
+def check_adversarial_tcb(dew_cli: Path, tmp: Path) -> None:
+    """Hurdle 1: Feed adversarial forged PROOF_TAPE sequences directly into proof_check_tape."""
+    harness = tmp / "tcb_forged_proof_check.dew"
+    harness.write_text(
+        _TCB_HARNESS_PREAMBLE
+        + """
 fn mk_const_tape(tape: &Array<U32>, val: U32) -> U32 {
     // Minimal 7-word header + 1 OP_CONST row at row 7
     tape.push(0); tape.push(0); tape.push(0); tape.push(0);
@@ -3920,40 +3925,8 @@ export fn main() -> U32 {
 
     harness_p4 = tmp / "tcb_forged_phase4.dew"
     harness_p4.write_text(
-        """
-type Words = &Array<U32>
-
-fn module_info(m: Words) -> U32 { m[0] + m[1] }
-fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
-fn pure_instruction(op: U32) -> Bool { let _ = op; false }
-fn packed_mem_op(op: U32) -> Bool { let _ = op; false }
-fn native_effect_op(op: U32) -> Bool { let _ = op; false }
-
-fn eval_kind_from_ty(ty: U32) -> U32 {
-    if ty == TY_BOOL { return 1u32; }
-    if ty == TY_U8 { return 2u32; }
-    if ty == TY_I32 || ty == TY_ISIZE32 { return 3u32; }
-    if ty == TY_U32 || ty == TY_USIZE32 { return 4u32; }
-    if ty == TY_I64 || ty == TY_ISIZE64 { return 5u32; }
-    if ty == TY_U64 || ty == TY_USIZE64 { return 6u32; }
-    if ty == TY_F32 { return 10u32; }
-    if ty == TY_F64 { return 11u32; }
-    if ty == TY_I8 { return 13u32; }
-    if ty == TY_I16 { return 14u32; }
-    if ty == TY_U16 { return 15u32; }
-    0u32
-}
-
-fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
-    let id = ft.length / PFACT_REC_STRIDE;
-    ft.push(k); ft.push(tgt); ft.push(aux); ft.push(lo); ft.push(hi); ft.push(0u32);
-    id
-}
-
-fn push_step(pt: &Array<U32>, op: U32, dst: U32, a1: U32, a2: U32) -> Unit {
-    pt.push(op); pt.push(dst); pt.push(a1); pt.push(a2);
-}
-
+        _TCB_HARNESS_PREAMBLE
+        + """
 fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
     let r = t.length;
     t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
@@ -4429,40 +4402,8 @@ export fn main() -> U32 {
 
     harness_p5 = tmp / "tcb_forged_phase5.dew"
     harness_p5.write_text(
-        """
-type Words = &Array<U32>
-
-fn module_info(m: Words) -> U32 { m[0] + m[1] }
-fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
-fn pure_instruction(op: U32) -> Bool { let _ = op; false }
-fn packed_mem_op(op: U32) -> Bool { let _ = op; false }
-fn native_effect_op(op: U32) -> Bool { let _ = op; false }
-
-fn eval_kind_from_ty(ty: U32) -> U32 {
-    if ty == TY_BOOL { return 1u32; }
-    if ty == TY_U8 { return 2u32; }
-    if ty == TY_I32 || ty == TY_ISIZE32 { return 3u32; }
-    if ty == TY_U32 || ty == TY_USIZE32 { return 4u32; }
-    if ty == TY_I64 || ty == TY_ISIZE64 { return 5u32; }
-    if ty == TY_U64 || ty == TY_USIZE64 { return 6u32; }
-    if ty == TY_F32 { return 10u32; }
-    if ty == TY_F64 { return 11u32; }
-    if ty == TY_I8 { return 13u32; }
-    if ty == TY_I16 { return 14u32; }
-    if ty == TY_U16 { return 15u32; }
-    0u32
-}
-
-fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
-    let id = ft.length / PFACT_REC_STRIDE;
-    ft.push(k); ft.push(tgt); ft.push(aux); ft.push(lo); ft.push(hi); ft.push(0u32);
-    id
-}
-
-fn push_step(pt: &Array<U32>, op: U32, dst: U32, a1: U32, a2: U32) -> Unit {
-    pt.push(op); pt.push(dst); pt.push(a1); pt.push(a2);
-}
-
+        _TCB_HARNESS_PREAMBLE
+        + """
 fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
     let r = t.length;
     t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
@@ -7057,7 +6998,9 @@ def check_cli_tools_prove(compiler: Path) -> None:
     ]
 
     t0 = time.monotonic()
-    for name, cli_args in manifests:
+
+    def _run_manifest(entry: tuple[str, list[str]]) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        name, cli_args = entry
         res = subprocess.run(
             [str(compiler), "--prove-only", "--prove-strict"] + cli_args,
             cwd=ROOT,
@@ -7066,11 +7009,15 @@ def check_cli_tools_prove(compiler: Path) -> None:
             timeout=60,
             check=False,
         )
-        if res.returncode != 0 or len(res.stdout) != 0:
-            raise RuntimeError(
-                f"CLI --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
-                f"{res.stderr.decode('utf-8', 'replace')}"
-            )
+        return name, res
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        for name, res in pool.map(_run_manifest, manifests):
+            if res.returncode != 0 or len(res.stdout) != 0:
+                raise RuntimeError(
+                    f"CLI --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                    f"{res.stderr.decode('utf-8', 'replace')}"
+                )
     dt = time.monotonic() - t0
     print(f"  [ok] CLI tools --prove-only --prove-strict verified ({len(manifests)} manifests, {checked_files} files, 0 assumes; {dt:.2f}s)")
 
@@ -7188,10 +7135,13 @@ def check_runtime_prove(compiler: Path, tmp: Path) -> None:
 
     t0 = time.monotonic()
     covered: set[str] = set()
-    for name, flags, files in configs:
+    for _, _, files in configs:
         for p in files:
             if p.is_relative_to(ROOT / "runtime"):
                 covered.add(str(p.relative_to(ROOT)))
+
+    def _run_rt_config(entry: tuple[str, list[str], list[Path]]) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        name, flags, files = entry
         res = subprocess.run(
             [str(compiler), "--prove-only", "--prove-strict", *flags, *(str(p) for p in files)],
             cwd=ROOT,
@@ -7200,11 +7150,15 @@ def check_runtime_prove(compiler: Path, tmp: Path) -> None:
             timeout=60,
             check=False,
         )
-        if res.returncode != 0 or len(res.stdout) != 0:
-            raise RuntimeError(
-                f"runtime --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
-                f"{res.stderr.decode('utf-8', 'replace')}"
-            )
+        return name, res
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        for name, res in pool.map(_run_rt_config, configs):
+            if res.returncode != 0 or len(res.stdout) != 0:
+                raise RuntimeError(
+                    f"runtime --prove-only --prove-strict failed for `{name}` (rc={res.returncode}, stdout_bytes={len(res.stdout)}):\n"
+                    f"{res.stderr.decode('utf-8', 'replace')}"
+                )
 
     expected = {str(p.relative_to(ROOT)) for p in all_rt}
     missing = sorted(expected - covered)
@@ -7240,25 +7194,17 @@ def check_stdlib_prove(compiler: Path, tmp: Path) -> None:
     t0 = time.monotonic()
     covered: set[str] = set()
     # Verify every non-libc module individually with its exact manifest dependency closure
+    std_tasks: list[tuple[str, list[str]]] = []
     for mod in sorted(manifest):
         if mod.startswith("libc_"):
             continue
         deps = _transitive_deps(mod)
         files = [ROOT / f"stdlib/{d}.dew" for d in deps] + [ROOT / f"stdlib/{mod}.dew", drv]
         covered.add(f"stdlib/{mod}.dew")
-        res = subprocess.run(
+        std_tasks.append((
+            f"stdlib --prove-only --prove-strict failed for `{mod}`",
             [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", *(str(p) for p in files)],
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0 or len(res.stdout) != 0:
-            raise RuntimeError(
-                f"stdlib --prove-only --prove-strict failed for `{mod}` (rc={res.returncode}):\n"
-                f"{res.stderr.decode('utf-8', 'replace')}"
-            )
+        ))
 
     # Verify all 11 pure-Dew C99 libc modules across all 7 target/OS `#feature` configs
     libc_mods = sorted(m for m in manifest if m.startswith("libc_"))
@@ -7275,19 +7221,10 @@ def check_stdlib_prove(compiler: Path, tmp: Path) -> None:
         ["--target=wasm32-wasi"],
     ]
     for flags in libc_targets:
-        res = subprocess.run(
+        std_tasks.append((
+            f"stdlib libc --prove-only --prove-strict failed for {flags}",
             [str(compiler), "--prove-only", "--prove-strict", *flags, *(str(p) for p in libc_files)],
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0 or len(res.stdout) != 0:
-            raise RuntimeError(
-                f"stdlib libc --prove-only --prove-strict failed for {flags} (rc={res.returncode}):\n"
-                f"{res.stderr.decode('utf-8', 'replace')}"
-            )
+        ))
 
     # Verify generic instantiation of stdlib generic modules (sort, fast_sort, arrays, option, types, ptr, addr, slice, atomic, alloc_foundation, collections)
     gen_drv = tmp / "stdlib_generics_drv.dew"
@@ -7337,19 +7274,30 @@ pub fn main() -> I32 {
         ROOT / "stdlib/alloc_foundation.dew",
         gen_drv,
     ]
-    res_g = subprocess.run(
+    std_tasks.append((
+        "stdlib generic instantiation --prove-only --prove-strict failed",
         [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", "--max-specializations=2048", *(str(p) for p in gen_files)],
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=60,
-        check=False,
-    )
-    if res_g.returncode != 0 or len(res_g.stdout) != 0:
-        raise RuntimeError(
-            f"stdlib generic instantiation --prove-only --prove-strict failed (rc={res_g.returncode}):\n"
-            f"{res_g.stderr.decode('utf-8', 'replace')}"
+    ))
+
+    def _run_std_task(entry: tuple[str, list[str]]) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        err_prefix, cmd = entry
+        res = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
         )
+        return err_prefix, res
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        for err_prefix, res in pool.map(_run_std_task, std_tasks):
+            if res.returncode != 0 or len(res.stdout) != 0:
+                raise RuntimeError(
+                    f"{err_prefix} (rc={res.returncode}):\n"
+                    f"{res.stderr.decode('utf-8', 'replace')}"
+                )
 
     expected = {str(p.relative_to(ROOT)) for p in all_std}
     missing = sorted(expected - covered)
@@ -7434,9 +7382,10 @@ def check_scripts_dew_prove(compiler: Path) -> None:
     ]
 
     t0 = time.monotonic()
-    covered: set[str] = set()
-    for name, files in entries:
-        covered.add(f"scripts/dew/{name}")
+    covered: set[str] = {f"scripts/dew/{name}" for name, _ in entries}
+
+    def _run_script_entry(entry: tuple[str, list[str]]) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        name, files = entry
         res = subprocess.run(
             [str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", *files],
             cwd=ROOT,
@@ -7445,11 +7394,15 @@ def check_scripts_dew_prove(compiler: Path) -> None:
             timeout=60,
             check=False,
         )
-        if res.returncode != 0 or len(res.stdout) != 0:
-            raise RuntimeError(
-                f"scripts/dew --prove-only --prove-strict failed for `{name}` (rc={res.returncode}):\n"
-                f"{res.stderr.decode('utf-8', 'replace')}"
-            )
+        return name, res
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        for name, res in pool.map(_run_script_entry, entries):
+            if res.returncode != 0 or len(res.stdout) != 0:
+                raise RuntimeError(
+                    f"scripts/dew --prove-only --prove-strict failed for `{name}` (rc={res.returncode}):\n"
+                    f"{res.stderr.decode('utf-8', 'replace')}"
+                )
 
     expected = {str(p.relative_to(ROOT)) for p in all_scripts}
     missing = sorted(expected - covered)

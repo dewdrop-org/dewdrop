@@ -51,6 +51,9 @@ const SCRATCH_MASK = (1 << SCRATCH_BITS) - 1;
 const MAX_ARENA_SLOTS = 256;
 const ARENA_HANDLE = 0x80000000;
 const MAX_RECUR_DEPTH = 256;
+const MAX_STDOUT_LINES = 4096;
+const MAX_STDOUT_BYTES = 256 * 1024;
+const MAX_LINE_BYTES = 16 * 1024;
 
 const NUMERIC_TRAP_REASONS: Record<number, string> = {
   0: 'division by zero',
@@ -474,20 +477,53 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
   const lineBytes: number[] = [];
   const textEnc = new TextEncoder();
   const textDec = new TextDecoder('utf-8');
+  let capturedBytes = 0;
+  let stdoutTruncated = false;
+
+  function markTruncated() {
+    if (!stdoutTruncated) {
+      stdoutTruncated = true;
+      if (lineBytes.length > 0) {
+        stdoutLines.push(textDec.decode(new Uint8Array(lineBytes)));
+        lineBytes.length = 0;
+      }
+      stdoutLines.push('[output truncated]');
+    }
+  }
+
+  function pushByte(byte: number) {
+    if (stdoutTruncated) return;
+    if (capturedBytes >= MAX_STDOUT_BYTES || lineBytes.length >= MAX_LINE_BYTES) {
+      markTruncated();
+      return;
+    }
+    lineBytes.push(byte);
+    capturedBytes += 1;
+  }
 
   function appendText(text: string) {
+    if (stdoutTruncated) return;
     for (const b of textEnc.encode(text)) {
-      lineBytes.push(b);
+      pushByte(b);
+      if (stdoutTruncated) break;
     }
   }
 
   function flushLine() {
+    if (stdoutTruncated) {
+      lineBytes.length = 0;
+      return;
+    }
+    if (stdoutLines.length >= MAX_STDOUT_LINES) {
+      markTruncated();
+      return;
+    }
     stdoutLines.push(textDec.decode(new Uint8Array(lineBytes)));
     lineBytes.length = 0;
   }
 
   function flushPartial() {
-    if (lineBytes.length > 0) {
+    if (!stdoutTruncated && lineBytes.length > 0) {
       flushLine();
     }
   }
@@ -496,7 +532,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     write_byte: (b: number) => {
       const byte = b & 0xff;
       if (byte === 10) flushLine();
-      else lineBytes.push(byte);
+      else pushByte(byte);
     },
     flush_line: () => {
       flushLine();
@@ -598,13 +634,28 @@ export interface WorkerRunOptions {
 
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 3000;
 
+interface PendingWorkerRun {
+  cleanup: () => void;
+  reject: (err: Error) => void;
+}
+
 let sharedWorker: Worker | null = null;
 let nextRunId = 1;
+const pendingRuns = new Map<number, PendingWorkerRun>();
 
-function resetWorker() {
+function resetWorker(reason = 'Web Worker was terminated') {
   if (sharedWorker) {
     sharedWorker.terminate();
     sharedWorker = null;
+  }
+  if (pendingRuns.size > 0) {
+    const entries = Array.from(pendingRuns.values());
+    pendingRuns.clear();
+    const err = new Error(reason);
+    for (const entry of entries) {
+      entry.cleanup();
+      entry.reject(err);
+    }
   }
 }
 
@@ -648,6 +699,8 @@ export async function runCompiledWasmInWorker(
     let settled = false;
 
     const cleanup = () => {
+      settled = true;
+      pendingRuns.delete(id);
       clearTimeout(timer);
       worker.removeEventListener('message', onMessage);
       worker.removeEventListener('error', onError);
@@ -658,7 +711,6 @@ export async function runCompiledWasmInWorker(
 
     const onMessage = (event: MessageEvent<DewWorkerResponse>) => {
       if (settled || event.data.id !== id) return;
-      settled = true;
       cleanup();
       if (event.data.ok) {
         resolve(event.data.result);
@@ -669,17 +721,16 @@ export async function runCompiledWasmInWorker(
 
     const onError = (event: ErrorEvent) => {
       if (settled) return;
-      settled = true;
+      const msg = event.message || 'Web Worker execution error';
       cleanup();
-      resetWorker();
-      reject(new Error(event.message || 'Web Worker execution error'));
+      resetWorker(msg);
+      reject(new Error(msg));
     };
 
     const onAbort = () => {
       if (settled) return;
-      settled = true;
       cleanup();
-      resetWorker();
+      resetWorker('Web Worker terminated due to cancelled run');
       resolve({
         exitCode: 130,
         returnValue: null,
@@ -692,9 +743,8 @@ export async function runCompiledWasmInWorker(
 
     const timer = setTimeout(() => {
       if (settled) return;
-      settled = true;
       cleanup();
-      resetWorker();
+      resetWorker(`Web Worker terminated after ${timeoutMs} ms timeout`);
       resolve({
         exitCode: 124,
         returnValue: null,
@@ -705,6 +755,7 @@ export async function runCompiledWasmInWorker(
       });
     }, timeoutMs);
 
+    pendingRuns.set(id, { cleanup, reject });
     worker.addEventListener('message', onMessage);
     worker.addEventListener('error', onError);
     if (signal) {

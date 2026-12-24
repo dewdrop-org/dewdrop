@@ -11,21 +11,50 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SELF_HOST = ROOT / "self_host"
 SOURCES_TXT = SELF_HOST / "sources.txt"
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from check_common import strip_comments_and_strings  # noqa: E402
+
 TARGET_PATTERNS: dict[str, re.Pattern[str]] = {
     "x86": re.compile(r"\b(?:x86_|X86_)[A-Za-z0-9_]*\b"),
     "rv": re.compile(r"\b(?:rv_|RV_|rv64_|RV64_)[A-Za-z0-9_]*\b"),
     "arm": re.compile(r"\b(?:arm_|ARM_|a64_|A64_|aarch64_|AARCH64_)[A-Za-z0-9_]*\b"),
+    "wasm": re.compile(r"\b(?:wasm_|WASM_)[A-Za-z0-9_]*\b"),
 }
 
 RC_PATTERNS: dict[str, re.Pattern[str]] = {
     "x86": re.compile(r"\b(?:x86_rc_|X86_RC_)[A-Za-z0-9_]*\b"),
     "rv": re.compile(r"\b(?:rv_rc_|rv64_rc_|RV_RC_|RV64_RC_)[A-Za-z0-9_]*\b"),
     "arm": re.compile(r"\b(?:arm_rc_|a64_rc_|ARM_RC_|A64_RC_)[A-Za-z0-9_]*\b"),
+    "wasm": re.compile(r"\b(?:wasm_rc_|WASM_RC_)[A-Za-z0-9_]*\b"),
 }
 
 SSA_OPT_FORBIDDEN_RC_CONST = re.compile(
-    r"\b(?:X86_RC_|RV_RC_|RV64_RC_|A64_RC_|ARM_RC_)[A-Za-z0-9_]*\b"
+    r"\b(?:X86_RC_|RV_RC_|RV64_RC_|A64_RC_|ARM_RC_|WASM_RC_)[A-Za-z0-9_]*\b"
 )
+
+# Shrink-only allowlist of legacy backend-prefixed symbols (and match-arm locals)
+# remaining in mid-end `native_ssa_opt.dew`. Adding a new backend reference or
+# leaving a stale entry here fails the check.
+LEGACY_SSA_OPT_ALLOWLIST: dict[str, set[str]] = {
+    "x86": {
+        "X86_NON_SHRINK_SVC_ALLOW_MASK",
+        "x86_base_home_unwritten",
+        "x86_base_unclobbered",
+        "x86_find_action",
+        "x86_known_idx_piece_v3",
+        "x86_known_idx_simple",
+        "x86_u32_add_no_wrap",
+        "x86_u32_const_upper_term",
+        "x86_u32_sub_no_underflow",
+    },
+    "arm": {
+        "arm_blk",
+        "arm_dirty",
+        "arm_res",
+    },
+}
 
 # Shrink-only allowlist of legacy shared SSA pattern matchers still referenced
 # across RV64/AArch64 files. X86 backend files (x86.dew, x86_schedule.dew,
@@ -68,76 +97,6 @@ LEGACY_CROSS_BACKEND_ALLOWLIST: dict[tuple[str, str], set[str]] = {
 }
 
 
-def strip_comments_and_strings(source: str) -> str:
-    """Replace Dew comments and string/char literals with spaces, preserving newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            out.append("  ")
-            i += 2
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-        elif ch == "/" and nxt == "*":
-            out.append("  ")
-            i += 2
-            while i < n:
-                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    out.append("  ")
-                    i += 2
-                    break
-                out.append("\n" if source[i] == "\n" else " ")
-                i += 1
-        elif ch == '"' or (
-            ch in ("b", "w")
-            and nxt == '"'
-            and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
-        ):
-            if ch in ("b", "w"):
-                out.append("  ")
-                i += 2
-            else:
-                out.append(" ")
-                i += 1
-            while i < n:
-                c = source[i]
-                if c == "\\" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if source[i + 1] == "\n" else " ")
-                    i += 2
-                elif c == '"':
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    out.append("\n" if c == "\n" else " ")
-                    i += 1
-        elif ch == "'":
-            out.append(" ")
-            i += 1
-            while i < n:
-                c = source[i]
-                if c == "\\" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if source[i + 1] == "\n" else " ")
-                    i += 2
-                elif c == "'":
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    out.append("\n" if c == "\n" else " ")
-                    i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
 def classify_backend_file(filename: str) -> str | None:
     if filename.startswith(("x86", "native_x86")):
         return "x86"
@@ -145,7 +104,7 @@ def classify_backend_file(filename: str) -> str | None:
         return "rv"
     if filename.startswith(("aarch64", "a64", "arm_", "native_aarch64", "native_arm")):
         return "arm"
-    if filename == "wasm_vec_emit.dew":
+    if (filename.startswith("wasm") and filename != "wasm_runtime.dew") or filename == "scalar_wasm.dew":
         return "wasm"
     return None
 
@@ -209,10 +168,27 @@ def main() -> int:
                 errors.append(f"{rel}:{lineno}: retired legacy x86 forward symbol {m.group(0)}")
 
         if path.name == "native_ssa_opt.dew":
-            for lineno, line in enumerate(stripped.splitlines(), 1):
+            lines = stripped.splitlines()
+            for lineno, line in enumerate(lines, 1):
                 for m in SSA_OPT_FORBIDDEN_RC_CONST.finditer(line):
                     errors.append(
                         f"{rel}:{lineno}: native_ssa_opt.dew must not reference backend RC constant {m.group(0)}"
+                    )
+            for target_name, pat in TARGET_PATTERNS.items():
+                allowed = LEGACY_SSA_OPT_ALLOWLIST.get(target_name, set())
+                seen_allowed: set[str] = set()
+                for lineno, line in enumerate(lines, 1):
+                    for m in pat.finditer(line):
+                        sym = m.group(0)
+                        if sym in allowed:
+                            seen_allowed.add(sym)
+                        else:
+                            errors.append(
+                                f"{rel}:{lineno}: mid-end native_ssa_opt.dew must not reference {target_name} backend symbol {sym}"
+                            )
+                for sym in sorted(allowed - seen_allowed):
+                    errors.append(
+                        f"scripts/check_backend_isolation.py: stale LEGACY_SSA_OPT_ALLOWLIST entry ({target_name}): {sym}"
                     )
             continue
 

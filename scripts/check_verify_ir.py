@@ -22,6 +22,7 @@ Exercises:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import os
 from pathlib import Path
@@ -33,6 +34,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_HOST_DIR = ROOT / "self_host"
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from check_common import extract_elf64_section  # noqa: E402
 
 
 def host_platform() -> str:
@@ -64,38 +70,49 @@ def assert_compile_parity(
     extra_args: list[str],
     sources: list[Path],
     *,
-    verify_flag: str = "--verify-ir",
-):
+    verify_flag: str | None = None,
+    verify_flags: tuple[str, ...] = ("--verify-ir", "--verify-after-each-pass"),
+) -> bytes:
+    flags_to_check = (verify_flag,) if verify_flag is not None else verify_flags
     base_cmd = [str(compiler), *extra_args, *[str(s) for s in sources]]
-    ver_cmd = [str(compiler), verify_flag, *extra_args, *[str(s) for s in sources]]
     r_base = run_cmd(base_cmd)
     if r_base.returncode != 0:
         raise AssertionError(f"{label} (baseline) failed rc={r_base.returncode}:\n{r_base.stderr.decode('utf-8', 'replace')}")
-    r_ver = run_cmd(ver_cmd)
-    if r_ver.returncode != 0:
-        raise AssertionError(f"{label} ({verify_flag}) failed rc={r_ver.returncode}:\n{r_ver.stderr.decode('utf-8', 'replace')}")
-    if r_ver.stderr:
-        raise AssertionError(f"{label} ({verify_flag}) emitted unexpected stderr:\n{r_ver.stderr.decode('utf-8', 'replace')}")
-    if r_base.stdout != r_ver.stdout:
-        raise AssertionError(
-            f"{label}: {verify_flag} changed output bytes ({len(r_base.stdout)} vs {len(r_ver.stdout)})"
-        )
+    for flag in flags_to_check:
+        ver_cmd = [str(compiler), flag, *extra_args, *[str(s) for s in sources]]
+        r_ver = run_cmd(ver_cmd)
+        if r_ver.returncode != 0:
+            raise AssertionError(f"{label} ({flag}) failed rc={r_ver.returncode}:\n{r_ver.stderr.decode('utf-8', 'replace')}")
+        if r_ver.stderr:
+            raise AssertionError(f"{label} ({flag}) emitted unexpected stderr:\n{r_ver.stderr.decode('utf-8', 'replace')}")
+        if r_base.stdout != r_ver.stdout:
+            raise AssertionError(
+                f"{label}: {flag} changed output bytes ({len(r_base.stdout)} vs {len(r_ver.stdout)})"
+            )
+    return r_base.stdout
 
 
-def check_positive_self_host(compiler: Path):
+def check_positive_self_host(compiler: Path) -> dict[str, bytes]:
     sh = self_host_sources()
     configs = [
-        ("self_host x86_64 release", ["--target=x86_64", "--os=linux"]),
+        ("self_host x86_64 release", ["--target=x86_64", "--os=linux", "--opt=release"]),
         ("self_host x86_64 debug", ["--target=x86_64", "--os=linux", "--opt=debug"]),
         ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"]),
         ("self_host aarch64 release", ["--target=aarch64", "--os=linux"]),
         ("self_host riscv64 release", ["--target=riscv64", "--os=linux"]),
         ("self_host wasm32-wasi release", ["--target=wasm32-wasi"]),
     ]
-    for label, args in configs:
-        assert_compile_parity(compiler, label, args, sh, verify_flag="--verify-ir")
-        assert_compile_parity(compiler, label, args, sh, verify_flag="--verify-after-each-pass")
+    workers = min(8, os.cpu_count() or 2)
+    cached: dict[str, bytes] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            (label, pool.submit(assert_compile_parity, compiler, label, args, sh))
+            for label, args in configs
+        ]
+        for label, fut in futs:
+            cached[label] = fut.result()
     print(f"  [ok] self_host --verify-ir & --verify-after-each-pass parity ({len(configs)} target/mode configs)", flush=True)
+    return cached
 
 
 def check_positive_fixtures(compiler: Path):
@@ -137,9 +154,14 @@ def check_positive_fixtures(compiler: Path):
         ("shared-mid-end-simd riscv64", ["--target=riscv64", "--os=linux"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
         ("shared-mid-end-simd wasm32-wasi", ["--target=wasm32-wasi"], [ROOT / "fixtures/shared-mid-end-simd.dew"]),
     ]
-    for label, args, srcs in fixture_cases:
-        assert_compile_parity(compiler, label, args, srcs, verify_flag="--verify-ir")
-        assert_compile_parity(compiler, label, args, srcs, verify_flag="--verify-after-each-pass")
+    workers = min(8, os.cpu_count() or 2)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            pool.submit(assert_compile_parity, compiler, label, args, srcs)
+            for label, args, srcs in fixture_cases
+        ]
+        for fut in futs:
+            fut.result()
 
     # Duplicate --verify-ir / --verify-after-each-pass options must fail cleanly with exit 2 and no stdout.
     dup = run_cmd([str(compiler), "--verify-ir", "--verify-ir", str(ROOT / "fixtures/scalars.dew")])
@@ -1656,44 +1678,33 @@ def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None
     print("  [ok] outer-const loop versioning scratch.mark tombstone check passed", flush=True)
 
 
-def extract_elf64_section(data: bytes, target_name: bytes) -> bytes:
-    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        raise AssertionError("expected 64-bit little-endian ELF object")
-    e_shoff = int.from_bytes(data[40:48], "little")
-    e_shentsize = int.from_bytes(data[58:60], "little")
-    e_shnum = int.from_bytes(data[60:62], "little")
-    e_shstrndx = int.from_bytes(data[62:64], "little")
-    str_hdr = e_shoff + e_shstrndx * e_shentsize
-    str_off = int.from_bytes(data[str_hdr + 24:str_hdr + 32], "little")
-    str_size = int.from_bytes(data[str_hdr + 32:str_hdr + 40], "little")
-    shstr = data[str_off:str_off + str_size]
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        sh_name = int.from_bytes(data[off:off + 4], "little")
-        end = shstr.find(b"\x00", sh_name)
-        name = shstr[sh_name:end] if end >= 0 else shstr[sh_name:]
-        if name == target_name:
-            sec_off = int.from_bytes(data[off + 24:off + 32], "little")
-            sec_size = int.from_bytes(data[off + 32:off + 40], "little")
-            return data[sec_off:sec_off + sec_size]
-    raise AssertionError(f"ELF section {target_name!r} not found")
-
-
-def check_release_debug_text_identity(compiler: Path, work: Path) -> None:
+def check_release_debug_text_identity(
+    compiler: Path,
+    work: Path,
+    *,
+    cached_self_host: dict[str, bytes] | None = None,
+) -> None:
     """PR-11: --opt=release --debug-info=full/line must emit byte-identical .text to --opt=release."""
     sources = [str(p) for p in self_host_sources()]
-    base = run_cmd([str(compiler), "--target=x86_64", "--opt=release", *sources], timeout=120)
-    if base.returncode != 0:
-        raise AssertionError(f"self_host release build failed: {base.stderr.decode('utf-8', 'replace')}")
-    base_text = extract_elf64_section(base.stdout, b".text")
+    cached = cached_self_host or {}
+    base_bytes = cached.get("self_host x86_64 release")
+    if base_bytes is None:
+        base = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--opt=release", *sources], timeout=120)
+        if base.returncode != 0:
+            raise AssertionError(f"self_host release build failed: {base.stderr.decode('utf-8', 'replace')}")
+        base_bytes = base.stdout
+    base_text = extract_elf64_section(base_bytes, b".text")
     for mode in ("full", "line"):
-        dbg = run_cmd(
-            [str(compiler), "--target=x86_64", "--opt=release", f"--debug-info={mode}", *sources],
-            timeout=120,
-        )
-        if dbg.returncode != 0:
-            raise AssertionError(f"self_host release --debug-info={mode} failed: {dbg.stderr.decode('utf-8', 'replace')}")
-        dbg_text = extract_elf64_section(dbg.stdout, b".text")
+        dbg_bytes = cached.get("self_host x86_64 release+debug-full") if mode == "full" else None
+        if dbg_bytes is None:
+            dbg = run_cmd(
+                [str(compiler), "--target=x86_64", "--os=linux", "--opt=release", f"--debug-info={mode}", *sources],
+                timeout=120,
+            )
+            if dbg.returncode != 0:
+                raise AssertionError(f"self_host release --debug-info={mode} failed: {dbg.stderr.decode('utf-8', 'replace')}")
+            dbg_bytes = dbg.stdout
+        dbg_text = extract_elf64_section(dbg_bytes, b".text")
         if dbg_text != base_text:
             raise AssertionError(
                 f"self_host x86_64 .text diverged for --debug-info={mode}: "
@@ -1724,7 +1735,8 @@ def check_release_debug_text_identity(compiler: Path, work: Path) -> None:
         "}\n",
         encoding="utf-8",
     )
-    for target in ("x86_64", "aarch64", "riscv64"):
+
+    def _check_target(target: str) -> None:
         r0 = run_cmd([str(compiler), f"--target={target}", "--opt=release", str(fixture)], timeout=30)
         r1 = run_cmd([str(compiler), f"--target={target}", "--opt=release", "--debug-info=full", str(fixture)], timeout=30)
         if r0.returncode != 0 or r1.returncode != 0:
@@ -1733,6 +1745,11 @@ def check_release_debug_text_identity(compiler: Path, work: Path) -> None:
         t1 = extract_elf64_section(r1.stdout, b".text")
         if t0 != t1:
             raise AssertionError(f"fixture {target} .text diverged under --debug-info=full: {len(t0)}B vs {len(t1)}B")
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        futs = [pool.submit(_check_target, target) for target in ("x86_64", "aarch64", "riscv64")]
+        for fut in futs:
+            fut.result()
     print(f"  [ok] release --debug-info=full/line .text byte-identity check passed (self_host x86_64={len(base_text)}B + x86_64/aarch64/riscv64)", flush=True)
 
 
@@ -2173,7 +2190,7 @@ def main() -> int:
     print(f"Running --verify-ir & capacity-guard checks with {compiler}", flush=True)
     with tempfile.TemporaryDirectory(prefix="verify-ir-", dir=ROOT / "build") as tmp:
         work = Path(tmp)
-        check_positive_self_host(compiler)
+        cached_self_host = check_positive_self_host(compiler)
         check_positive_fixtures(compiler)
         check_synthetic_unit_tests(compiler, work)
         check_e2e_pr95_fault_injection(compiler, work)
@@ -2182,7 +2199,7 @@ def main() -> int:
         check_loop_version_soundness(compiler, work)
         check_phi_zext_dirty_upper32(compiler, work)
         check_outer_const_no_orphan_scratch_mark(compiler, work)
-        check_release_debug_text_identity(compiler, work)
+        check_release_debug_text_identity(compiler, work, cached_self_host=cached_self_host)
         check_wide_string_struct_verify_ir(compiler, work)
         check_thread_bool_no_orphan_block(compiler, work)
         check_wasm_dead_tee_consumer(compiler, work)

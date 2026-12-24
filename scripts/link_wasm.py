@@ -196,51 +196,133 @@ def function_signatures(data):
     return result
 
 
+def inspect_module(data):
+    """Single-pass parse of a core Wasm module's imports, exports, signatures, and custom sections."""
+    types = []
+    function_types = []
+    mod_imports = []
+    mod_exports = []
+    exported_funcs = {}
+    custom = {}
+    for section, payload in sections(data):
+        if section == 0:
+            name, after = read_name(payload, 0)
+            if name not in custom:
+                custom[name] = payload[after:]
+        elif section == 1:
+            count, pos = uleb(payload, 0)
+            for _ in range(count):
+                if pos >= len(payload) or payload[pos] != 0x60:
+                    raise ValueError("unsupported Wasm function type")
+                params, pos = value_types(payload, pos + 1)
+                results, pos = value_types(payload, pos)
+                types.append((params, results))
+            if pos != len(payload):
+                raise ValueError("invalid Wasm type section size")
+        elif section == 2:
+            count, pos = uleb(payload, 0)
+            for _ in range(count):
+                module, pos = read_name(payload, pos)
+                name, pos = read_name(payload, pos)
+                if pos >= len(payload):
+                    raise ValueError("truncated Wasm import")
+                kind = payload[pos]
+                pos += 1
+                if kind == 0:
+                    type_index, pos = uleb(payload, pos)
+                    function_types.append(type_index)
+                elif kind == 1:
+                    pos = import_limits_end(payload, value_type_end(payload, pos))
+                elif kind == 2:
+                    pos = import_limits_end(payload, pos)
+                elif kind == 3:
+                    pos = value_type_end(payload, pos) + 1
+                elif kind == 4:
+                    _, pos = uleb(payload, pos + 1)
+                else:
+                    raise ValueError(f"unknown Wasm import kind {kind}")
+                mod_imports.append((module, name, kind))
+            if pos != len(payload):
+                raise ValueError("invalid Wasm import section size")
+        elif section == 3:
+            count, pos = uleb(payload, 0)
+            for _ in range(count):
+                type_index, pos = uleb(payload, pos)
+                function_types.append(type_index)
+            if pos != len(payload):
+                raise ValueError("invalid Wasm function section size")
+        elif section == 7:
+            for name, kind, index in exports(payload):
+                mod_exports.append((name, kind, index))
+                if kind == 0:
+                    exported_funcs[name] = index
+    signatures = {}
+    for name, index in exported_funcs.items():
+        if index >= len(function_types) or function_types[index] >= len(types):
+            raise ValueError("invalid Wasm function type index")
+        signatures[name] = types[function_types[index]]
+    return {
+        "imports": mod_imports,
+        "exports": mod_exports,
+        "signatures": signatures,
+        "custom": custom,
+    }
+
+
 LINKER_NAMESPACES = {"rt", "app", "host", "os", "command", "checked.host", "driver.io", "stdlib.io", "socket_abi"}
 
 
-def resolve_providers(app, args):
+def resolve_providers(app, args, *, extra_reserved=(), include_bytes=False, app_info=None):
+    reserved = LINKER_NAMESPACES | set(extra_reserved)
     locked = package_lock(args.lockfile)
+    for ns in locked:
+        if not ns or ns in reserved:
+            raise ValueError(f"empty or reserved module namespace {ns!r} in dew.lock")
     providers = {}
     for namespace, module in args.link_module:
-        if not namespace or namespace in LINKER_NAMESPACES or namespace in providers:
+        if not namespace or namespace in reserved or namespace in providers:
             raise ValueError(f"empty, reserved, or duplicate module namespace {namespace!r}")
         if namespace in locked:
             raise ValueError(f"namespace {namespace!r} is supplied by dew.lock")
-        providers[namespace] = Path(module).resolve()
+        path = Path(module).resolve()
+        providers[namespace] = (path, path.read_bytes())
 
     namespaces = set()
-    queue = [app, *(module.read_bytes() for module in providers.values())]
-    for data in queue:
-        for namespace, _, kind in imports(data):
+    queue = [
+        app_info["imports"] if app_info is not None else imports(app),
+        *(imports(raw) for _, raw in providers.values()),
+    ]
+    for mod_imports in queue:
+        for namespace, _, kind in mod_imports:
             if kind == 0:
                 namespaces.add(namespace)
             if namespace in locked and namespace not in providers:
+                if not namespace or namespace in reserved:
+                    raise ValueError(f"empty or reserved module namespace {namespace!r} in dew.lock")
                 module = package_artifact(locked, namespace, "wasm32")
-                providers[namespace] = module
-                queue.append(module.read_bytes())
-    return providers, namespaces - providers.keys()
+                raw = module.read_bytes()
+                providers[namespace] = (module, raw)
+                queue.append(imports(raw))
+    unresolved = namespaces - providers.keys()
+    if include_bytes:
+        return providers, unresolved
+    return {ns: path for ns, (path, _) in providers.items()}, unresolved
 
 
 def check_command(data, providers, host_imports=(), *, wasi2=False):
     internal = LINKER_NAMESPACES - ({"host"} | set(host_imports))
-    for module, name, kind in imports(data):
+    info = inspect_module(data)
+    for module, name, kind in info["imports"]:
         if module in providers or module in internal or kind != 0:
             raise ValueError(f"unresolved command import {module}.{name}")
-    memory_exported = False
-    start_exported = False
     entry_name = "wasi:cli/run@0.2.0#run" if wasi2 else "_start"
-    for section, payload in sections(data):
-        if section == 7:
-            entries = list(exports(payload))
-            memory_exported = ("memory", 2, 0) in entries
-            start_exported = any(name == entry_name and kind == 0 for name, kind, _ in entries)
-            if not memory_exported:
-                raise ValueError("the command's host I/O memory must be memory 0")
+    entries = info["exports"]
+    memory_exported = ("memory", 2, 0) in entries
+    start_exported = any(name == entry_name and kind == 0 for name, kind, _ in entries)
     if not memory_exported:
         raise ValueError("the command's host I/O memory must be memory 0")
     expected_sig = ((), (b"\x7f",)) if wasi2 else ((), ())
-    if not start_exported or function_signatures(data).get(entry_name) != expected_sig:
+    if not start_exported or info["signatures"].get(entry_name) != expected_sig:
         raise ValueError(f"the command must export {entry_name}")
 
 
@@ -424,13 +506,14 @@ def wasm_bench_wat(samples, sample_ms, warmup_ms):
     (i32.const 0))'''
 
 
-def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_entry=None, bench_config=None):
-    entries = next((list(exports(payload)) for section, payload in sections(app) if section == 7), [])
+def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_entry=None, bench_config=None, app_info=None):
+    info = app_info if app_info is not None else inspect_module(app)
+    entries = info["exports"]
     if any(name == "_start" for name, _, _ in entries):
         raise ValueError("application export name '_start' is reserved by the command adapter")
     roots = root_exports(entries)
     functions = {name for name, kind, _ in entries if kind == 0}
-    signatures = function_signatures(app)
+    signatures = info["signatures"]
     i32 = b"\x7f"
     run = "run" in functions
     if test_entry is not None and bench_entry is not None:
@@ -514,41 +597,33 @@ def link(args):
     if args.compiler_host and args.facet:
         raise ValueError("the seekable compiler command uses WASI file input")
     app = args.module.read_bytes()
-    providers, namespaces = resolve_providers(app, args)
+    app_info = inspect_module(app)
+    providers_cache, namespaces = resolve_providers(app, args, include_bytes=True, app_info=app_info)
+    provider_infos = {ns: inspect_module(raw) for ns, (_, raw) in providers_cache.items()}
     protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
                                  runtime_compiler(args),
-                                 *(module for _, module in args.link_module), *providers.values()))
+                                 *(module for _, module in args.link_module),
+                                 *(path for path, _ in providers_cache.values())))
     wasi_command = args.compiler_host or args.wasi_sockets_adapter or wasi2
     facet_imports = "facet" in namespaces and "wasi_snapshot_preview1" not in namespaces
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
-    def has_debug_sources(mod_bytes):
-        for kind, payload in sections(mod_bytes):
-            if kind == 0:
-                name, _ = read_name(payload, 0)
-                if name == "dew.debug.sources":
-                    return True
-        return False
 
-    def read_wasm_caps(mod_bytes):
-        for kind, payload in sections(mod_bytes):
-            if kind == 0:
-                name, after = read_name(payload, 0)
-                if name == "dew.caps":
-                    return parse_caps_payload(payload[after:])
-        return None
-
-    max_scratch, max_recur = reconcile_caps(args, read_wasm_caps(app))
-    for prov_ns, prov_path in providers.items():
-        prov_bytes = prov_path.read_bytes()
-        prov_caps = read_wasm_caps(prov_bytes)
+    app_caps_payload = app_info["custom"].get("dew.caps")
+    max_scratch, max_recur = reconcile_caps(
+        args, parse_caps_payload(app_caps_payload) if app_caps_payload is not None else None,
+    )
+    for prov_ns, prov_info in provider_infos.items():
+        prov_caps_payload = prov_info["custom"].get("dew.caps")
+        prov_caps = parse_caps_payload(prov_caps_payload) if prov_caps_payload is not None else None
         if prov_caps is not None:
             if prov_caps != (max_scratch, max_recur):
                 raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: {prov_caps} vs {(max_scratch, max_recur)}")
-        elif any(mod == "rt" for mod, _, _ in imports(prov_bytes)) and (max_scratch, max_recur) != (256, 256):
+        elif any(mod == "rt" for mod, _, _ in prov_info["imports"]) and (max_scratch, max_recur) != (256, 256):
             raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: default (256, 256) vs {(max_scratch, max_recur)}")
     debug = None
     auto_debug = (not args.debug_dwarf and not args.wasi_sockets_adapter and not wasi2 and not args.compiler_host and
-                  (has_debug_sources(app) or any(has_debug_sources(mod.read_bytes()) for mod in providers.values())))
+                  ("dew.debug.sources" in app_info["custom"] or
+                   any("dew.debug.sources" in info["custom"] for info in provider_infos.values())))
     if args.debug_dwarf or auto_debug:
         if args.debug_dwarf and (binding != "wasi" or args.wasi_sockets_adapter or wasi2 or args.compiler_host):
             raise ValueError("Wasm debugging requires a core WASI application command")
@@ -570,6 +645,7 @@ def link(args):
             test_entry=args.test_entry,
             bench_entry=getattr(args, "bench_entry", None),
             bench_config=getattr(args, "bench_config", None),
+            app_info=app_info,
         )))
         foundation = ROOT / "runtime" / "foundation"
         if wasi2:
@@ -594,10 +670,10 @@ def link(args):
             if debug:
                 binary.write_bytes(debug.track_memories(binary.read_bytes(), label, instrumented=label == "checked.host"))
             command.extend((binary, label))
-        for namespace, module in providers.items():
+        for namespace, (module, prov_bytes) in providers_cache.items():
             if debug:
                 provider = work / f"debug-provider-{len(command)}.wasm"
-                provider.write_bytes(debug.add_sources(module.read_bytes(), module, namespace))
+                provider.write_bytes(debug.add_sources(prov_bytes, module, namespace))
                 module = provider
             command.extend((module, namespace))
         combined = work / "combined.wasm"
@@ -617,7 +693,7 @@ def link(args):
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
         command_bytes = debug.finalize(final) if debug else final.read_bytes()
-        check_command(command_bytes, providers, args.allow_import, wasi2=wasi2)
+        check_command(command_bytes, providers_cache, args.allow_import, wasi2=wasi2)
         if wasi2:
             embedded = work / "embedded.wasm"
             subprocess.run((args.wasm_tools, "component", "embed", BINDINGS / "wasi2-wit",

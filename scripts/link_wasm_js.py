@@ -22,6 +22,7 @@ from link_wasm import (
     encode,
     exports as read_exports,
     imports as read_imports,
+    inspect_module,
     protect_output,
     read_name,
     replace_exports,
@@ -34,6 +35,7 @@ from link_wasm import (
 
 ROOT = Path(__file__).resolve().parents[1]
 JS_ABI_MAGIC = b"DEWJS01\0"
+JS_EXTRA_RESERVED = ("js_bridge", "__dew_js")
 
 SCALAR_TYPES = {
     1: "U32",
@@ -47,6 +49,17 @@ SCALAR_TYPES = {
     10: "Unit",
     16: "String",
 }
+
+SUPPORTED_ARRAY_ELEMENTS = frozenset({
+    "U8", "I32", "U32", "Bool", "I64", "U64", "F32", "F64", "String",
+})
+
+
+def _require_array_elem(elem_tid):
+    elem = SCALAR_TYPES.get(elem_tid)
+    if elem not in SUPPORTED_ARRAY_ELEMENTS:
+        raise ValueError(f"unsupported wasm32-js array element type {elem_tid}")
+    return elem
 
 BRIDGE_HELPERS = (
     ("object", "__dew_js_object", "(param i32 i32) (result i32)"),
@@ -90,15 +103,15 @@ def _require_abi_ident(kind, name):
         raise ValueError(f"invalid dew.js.abi {kind} identifier: {name!r}")
 
 
-def parse_js_abi(wasm_bytes):
-    payload = None
-    for sec_id, sec_data in sections(wasm_bytes):
-        if sec_id != 0:
-            continue
-        name, pos = read_name(sec_data, 0)
-        if name == "dew.js.abi":
-            payload = sec_data[pos:]
-            break
+def parse_js_abi(wasm_bytes, *, payload=None):
+    if payload is None:
+        for sec_id, sec_data in sections(wasm_bytes):
+            if sec_id != 0:
+                continue
+            name, pos = read_name(sec_data, 0)
+            if name == "dew.js.abi":
+                payload = sec_data[pos:]
+                break
     if payload is None:
         raise ValueError("input module does not contain a 'dew.js.abi' section (compile with --target=wasm32-js)")
     if not payload.startswith(JS_ABI_MAGIC):
@@ -176,7 +189,9 @@ def parse_js_abi(wasm_bytes):
         tid = read_u32()
         kind = read_u8()
         if kind == 1:
-            types[tid] = {"kind": "array", "element": read_u32()}
+            elem_tid = read_u32()
+            _require_array_elem(elem_tid)
+            types[tid] = {"kind": "array", "element": elem_tid}
         elif kind == 2:
             types[tid] = {"kind": "fixed_bytes", "length": read_u32()}
         elif kind == 3:
@@ -333,13 +348,15 @@ def ts_type(tid, types, ts_names, *, input_pos=False):
     if kind == "fixed_bytes":
         return "Uint8Array | null"
     if kind == "array":
-        elem = SCALAR_TYPES[tdef["element"]]
+        elem = _require_array_elem(tdef["element"])
         if elem == "U8":
             return "Uint8Array | readonly number[]" if input_pos else "Uint8Array"
         if elem == "Bool":
             return "readonly boolean[]" if input_pos else "boolean[]"
         if elem in ("I64", "U64"):
             return "readonly bigint[]" if input_pos else "bigint[]"
+        if elem == "String":
+            return "readonly (string | null)[]" if input_pos else "(string | null)[]"
         return "readonly number[]" if input_pos else "number[]"
     if kind == "tuple":
         inner = ", ".join(ts_type(el["type"], types, ts_names, input_pos=input_pos) for el in tdef["elements"])
@@ -371,9 +388,9 @@ def needed_helpers(abi):
     for tdef in types.values():
         kind = tdef["kind"]
         if kind == "array":
-            elem = SCALAR_TYPES[tdef["element"]]
+            elem = _require_array_elem(tdef["element"])
             helpers.add("__dew_js_array_u8" if elem == "U8" else "__dew_js_array")
-            if elem in ("I64", "U64"):
+            if elem in ("I64", "U64", "F64"):
                 helpers.update(("__dew_js_len64", "__dew_js_get64", "__dew_js_push64"))
             else:
                 helpers.update(("__dew_js_len", "__dew_js_get", "__dew_js_push"))
@@ -388,6 +405,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     has_bytes = abi["static_bytes_end"] != 0
     uses_floats = any(
         tid in (8, 9)
+        or (tdef["kind"] == "array" and tdef["element"] in (8, 9))
         or (tdef["kind"] == "tuple" and any(e["type"] in (8, 9) for e in tdef["elements"]))
         or (tdef["kind"] == "struct" and any(f["type"] in (8, 9) for f in tdef["fields"]))
         or (tdef["kind"] == "enum" and any(f["type"] in (8, 9) for v in tdef["variants"] for f in v["fields"]))
@@ -628,8 +646,14 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         js.append("  function __hoistFixedBytes(offset, expectedLen) {")
         js.append("    const ptr = offset >>> 0;")
         js.append("    if (ptr === 0) return null;")
+        js.append("    if (ptr + 4 > rt.$bytes.buffer.byteLength || ptr + 4 + expectedLen > rt.$bytes.buffer.byteLength) {")
+        js.append("      throw new DewTrapError(`Invalid fixed bytes slice at ${ptr} (expected ${expectedLen} bytes)`);")
+        js.append("    }")
         js.append("    const len = new DataView(rt.$bytes.buffer).getUint32(ptr, true);")
-        js.append("    return new Uint8Array(rt.$bytes.buffer.slice(ptr + 4, ptr + 4 + (len || expectedLen)));")
+        js.append("    if (len !== expectedLen) {")
+        js.append("      throw new DewTrapError(`Fixed bytes length mismatch: expected ${expectedLen}, got ${len}`);")
+        js.append("    }")
+        js.append("    return new Uint8Array(rt.$bytes.buffer.slice(ptr + 4, ptr + 4 + expectedLen));")
         js.append("  }")
         js.append("  function __lowerFixedBytes(value, expectedLen) {")
         js.append("    if (value === null || value === undefined) return 0;")
@@ -645,7 +669,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     for tid, tdef in types.items():
         kind = tdef["kind"]
         if kind == "array":
-            elem = SCALAR_TYPES[tdef["element"]]
+            elem = _require_array_elem(tdef["element"])
             js.append(f"  function __lower_arr_into_t{tid}(dest, value) {{")
             js.append("    const len = value.length;")
             js.append("    for (let i = 0; i < len; i++) {")
@@ -657,10 +681,18 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
                 js.append("      rt.__dew_js_push(dest, value[i] >>> 0);")
             elif elem == "Bool":
                 js.append("      rt.__dew_js_push(dest, value[i] ? 1 : 0);")
+            elif elem == "F32":
+                js.append("      rt.__dew_js_push(dest, __f32ToU32(value[i]));")
+            elif elem == "String":
+                js.append("      rt.__dew_js_push(dest, __lowerString(value[i]));")
             elif elem == "I64":
                 js.append("      rt.__dew_js_push64(dest, BigInt.asIntN(64, BigInt(value[i])));")
             elif elem == "U64":
                 js.append("      rt.__dew_js_push64(dest, BigInt.asUintN(64, BigInt(value[i])));")
+            elif elem == "F64":
+                js.append("      rt.__dew_js_push64(dest, __f64ToU64(value[i]));")
+            else:
+                raise ValueError(f"unsupported wasm32-js array element type {elem!r}")
             js.append("    }")
             js.append("    return dest;")
             js.append("  }")
@@ -669,10 +701,15 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
             js.append(f"    return __lower_arr_into_t{tid}({alloc}, value);")
             js.append("  }")
             js.append(f"  function __hoist_arr_t{tid}(handle) {{")
-            if elem in ("I64", "U64"):
+            if elem in ("I64", "U64", "F64"):
                 js.append("    const len = rt.__dew_js_len64(handle) >>> 0;")
                 js.append("    const out = new Array(len);")
-                conv = "BigInt.asIntN(64, rt.__dew_js_get64(handle, i))" if elem == "I64" else "BigInt.asUintN(64, rt.__dew_js_get64(handle, i))"
+                if elem == "I64":
+                    conv = "BigInt.asIntN(64, rt.__dew_js_get64(handle, i))"
+                elif elem == "U64":
+                    conv = "BigInt.asUintN(64, rt.__dew_js_get64(handle, i))"
+                else:
+                    conv = "__u64ToF64(rt.__dew_js_get64(handle, i))"
                 js.append(f"    for (let i = 0; i < len; i++) out[i] = {conv};")
                 js.append("    return out;")
             elif elem == "U8":
@@ -687,8 +724,14 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
                     conv = "rt.__dew_js_get(handle, i) !== 0"
                 elif elem == "I32":
                     conv = "rt.__dew_js_get(handle, i) | 0"
-                else:
+                elif elem == "U32":
                     conv = "rt.__dew_js_get(handle, i) >>> 0"
+                elif elem == "F32":
+                    conv = "__u32ToF32(rt.__dew_js_get(handle, i))"
+                elif elem == "String":
+                    conv = "__hoistString(rt.__dew_js_get(handle, i))"
+                else:
+                    raise ValueError(f"unsupported wasm32-js array element type {elem!r}")
                 js.append(f"    for (let i = 0; i < len; i++) out[i] = {conv};")
                 js.append("    return out;")
             js.append("  }")
@@ -859,7 +902,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         if ret_agg:
             rtdef = types[exp["result"]]
             if rtdef["kind"] == "array":
-                alloc = "rt.__dew_js_array_u8()" if SCALAR_TYPES[rtdef["element"]] == "U8" else "rt.__dew_js_array()"
+                alloc = "rt.__dew_js_array_u8()" if _require_array_elem(rtdef["element"]) == "U8" else "rt.__dew_js_array()"
                 js.append(f"        const __dest = {alloc};")
             else:
                 js.append(f"        const __dest = rt.__dew_js_object({rtdef['words']}, 0);")
@@ -1007,14 +1050,22 @@ def resolve_output_paths(output_arg):
 
 def link_js(args):
     app = args.module.read_bytes()
-    abi = parse_js_abi(app)
+    app_info = inspect_module(app)
+    js_abi_payload = app_info["custom"].get("dew.js.abi")
+    if js_abi_payload is None:
+        raise ValueError("input module does not contain a 'dew.js.abi' section (compile with --target=wasm32-js)")
+    abi = parse_js_abi(app, payload=js_abi_payload)
     if any(imp["module"] == "__dew_js" for imp in abi["imports"]):
         raise ValueError("extern namespace '__dew_js' is reserved by the wasm32-js runtime")
     wasm_out, js_out, dts_out = resolve_output_paths(args.output)
-    providers, _ = resolve_providers(app, args)
+    providers_cache, _ = resolve_providers(
+        app, args, extra_reserved=JS_EXTRA_RESERVED, include_bytes=True, app_info=app_info,
+    )
+    provider_infos = {ns: inspect_module(raw) for ns, (_, raw) in providers_cache.items()}
     protected_inputs = (
         args.module, args.lockfile, runtime_compiler(args),
-        *(module for _, module in args.link_module), *providers.values(),
+        *(module for _, module in args.link_module),
+        *(path for path, _ in providers_cache.values()),
     )
     resolved_outputs = [p.resolve() for p in (wasm_out, js_out, dts_out)]
     if len(set(resolved_outputs)) != 3:
@@ -1039,16 +1090,10 @@ def link_js(args):
         else:
             esm_map[entry] = entry
 
-    def has_debug_sources(mod_bytes):
-        for kind, payload in sections(mod_bytes):
-            if kind == 0:
-                name, _ = read_name(payload, 0)
-                if name == "dew.debug.sources":
-                    return True
-        return False
-
-    want_debug = getattr(args, "debug_dwarf", False) or has_debug_sources(app) or any(
-        has_debug_sources(mod.read_bytes()) for mod in providers.values()
+    want_debug = (
+        getattr(args, "debug_dwarf", False)
+        or "dew.debug.sources" in app_info["custom"]
+        or any("dew.debug.sources" in info["custom"] for info in provider_infos.values())
     )
     debug = None
     link_prefix = None
@@ -1060,22 +1105,17 @@ def link_js(args):
             require_fault=False, required=getattr(args, "debug_dwarf", False),
         )
 
-    def read_wasm_caps(mod_bytes):
-        for kind, payload in sections(mod_bytes):
-            if kind == 0:
-                name, after = read_name(payload, 0)
-                if name == "dew.caps":
-                    return parse_caps_payload(payload[after:])
-        return None
-
-    max_scratch, max_recur = reconcile_caps(args, read_wasm_caps(app))
-    for prov_ns, prov_path in providers.items():
-        prov_bytes = prov_path.read_bytes()
-        prov_caps = read_wasm_caps(prov_bytes)
+    app_caps_payload = app_info["custom"].get("dew.caps")
+    max_scratch, max_recur = reconcile_caps(
+        args, parse_caps_payload(app_caps_payload) if app_caps_payload is not None else None,
+    )
+    for prov_ns, prov_info in provider_infos.items():
+        prov_caps_payload = prov_info["custom"].get("dew.caps")
+        prov_caps = parse_caps_payload(prov_caps_payload) if prov_caps_payload is not None else None
         if prov_caps is not None:
             if prov_caps != (max_scratch, max_recur):
                 raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: {prov_caps} vs {(max_scratch, max_recur)}")
-        elif any(mod == "rt" for mod, _, _ in read_imports(prov_bytes)) and (max_scratch, max_recur) != (256, 256):
+        elif any(mod == "rt" for mod, _, _ in prov_info["imports"]) and (max_scratch, max_recur) != (256, 256):
             raise ValueError(f"conflicting dew.caps in provider {prov_ns!r}: default (256, 256) vs {(max_scratch, max_recur)}")
 
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-js-") as temporary:
@@ -1112,10 +1152,10 @@ def link_js(args):
             bridge_wasm, "js_bridge",
             storage_wasm, "checked.host",
         ]
-        for namespace, module in providers.items():
+        for namespace, (module, prov_bytes) in providers_cache.items():
             if debug:
                 provider = work / f"debug-provider-{len(command)}.wasm"
-                provider.write_bytes(debug.add_sources(module.read_bytes(), module, namespace))
+                provider.write_bytes(debug.add_sources(prov_bytes, module, namespace))
                 module = provider
             command.extend((module, namespace))
         combined = work / "combined.wasm"
@@ -1139,16 +1179,16 @@ def link_js(args):
         # Verify no unresolved internal linker or merged provider imports remain
         internal = {"rt", "app", "os", "command", "checked.host", "driver.io", "stdlib.io", "socket_abi", "js_bridge"}
         for mod, name, kind in read_imports(linked_bytes):
-            if mod in providers:
+            if mod in providers_cache:
                 raise ValueError(f"unresolved wasm32-js provider import {mod}.{name}")
             if mod in internal or kind != 0:
                 raise ValueError(f"unresolved internal wasm32-js import {mod}.{name}")
 
     js_abi = abi
-    if providers:
+    if providers_cache:
         js_abi = {
             **abi,
-            "imports": [imp for imp in abi["imports"] if imp["module"] not in providers],
+            "imports": [imp for imp in abi["imports"] if imp["module"] not in providers_cache],
         }
     js_text, dts_text = generate_js_and_dts(
         js_abi, wasm_out.name, esm_map, top_level_await=not args.no_top_level_await,

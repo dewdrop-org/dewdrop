@@ -317,6 +317,7 @@ win find_first, FindFirstFileW
 win find_next, FindNextFileW
 win find_close, FindClose
 win system_time_ft, GetSystemTimePreciseAsFileTime
+win sleep, Sleep
 win qpc, QueryPerformanceCounter
 win qpf, QueryPerformanceFrequency
 win current_pid, GetCurrentProcessId

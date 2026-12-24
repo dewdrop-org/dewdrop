@@ -9,6 +9,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,34 @@ typedef struct {
     SSL *ssl;
     int fd;
 } DewTlsConn;
+
+static _Atomic(SSL_CTX *) g_default_tls_ctx = NULL;
+
+static SSL_CTX *get_default_tls_ctx(void) {
+    SSL_CTX *cached = atomic_load_explicit(&g_default_tls_ctx, memory_order_acquire);
+    if (cached) return cached;
+
+    SSL_CTX *fresh = SSL_CTX_new(TLS_client_method());
+    if (!fresh) return NULL;
+    if (SSL_CTX_set_min_proto_version(fresh, TLS1_2_VERSION) != 1) {
+        SSL_CTX_free(fresh);
+        return NULL;
+    }
+    SSL_CTX_set_verify(fresh, SSL_VERIFY_PEER, NULL);
+    if (SSL_CTX_set_default_verify_paths(fresh) != 1) {
+        SSL_CTX_free(fresh);
+        return NULL;
+    }
+
+    SSL_CTX *expected = NULL;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_default_tls_ctx, &expected, fresh,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return fresh;
+    }
+    SSL_CTX_free(fresh);
+    return expected;
+}
 
 static int is_ip_literal(const char *host) {
     struct in_addr v4;
@@ -123,35 +152,46 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
     int fd = tcp_connect_host(host, req->port);
     if (fd < 0) return -9; /* ConnectionRefused / unreachable */
 
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) {
-        close(fd);
-        return -17;
-    }
-    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
-        SSL_CTX_free(ctx);
-        close(fd);
-        return -17;
-    }
-
     int insecure = (req->flags & 2u) != 0;
-    if (insecure) {
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    int has_custom_ca = (req->ca_ptr && req->ca_len > 0);
+    int owns_ctx = 0;
+    SSL_CTX *ctx = NULL;
+
+    if (!insecure && !has_custom_ca) {
+        ctx = get_default_tls_ctx();
+        if (!ctx) {
+            close(fd);
+            return -17;
+        }
     } else {
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-        if (req->ca_ptr && req->ca_len > 0) {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            close(fd);
+            return -17;
+        }
+        owns_ctx = 1;
+        if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -17;
+        }
+        if (insecure) {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        } else {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
             if (!load_ca_pem(ctx, (const char *)(uintptr_t)req->ca_ptr, req->ca_len)) {
                 SSL_CTX_free(ctx);
                 close(fd);
                 return -17;
             }
-        } else {
-            if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-                SSL_CTX_free(ctx);
-                close(fd);
-                return -17;
-            }
         }
+    }
+
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        if (owns_ctx) SSL_CTX_free(ctx);
+        close(fd);
+        return -17;
     }
 
     if (req->alpn_ptr && req->alpn_len > 0 && req->alpn_len <= 255) {
@@ -159,25 +199,19 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
         unsigned char wire[256];
         wire[0] = (unsigned char)req->alpn_len;
         memcpy(wire + 1, (const void *)(uintptr_t)req->alpn_ptr, req->alpn_len);
-        if (SSL_CTX_set_alpn_protos(ctx, wire, req->alpn_len + 1) != 0) {
-            SSL_CTX_free(ctx);
+        if (SSL_set_alpn_protos(ssl, wire, req->alpn_len + 1) != 0) {
+            SSL_free(ssl);
+            if (owns_ctx) SSL_CTX_free(ctx);
             close(fd);
             return -17;
         }
-    }
-
-    SSL *ssl = SSL_new(ctx);
-    if (!ssl) {
-        SSL_CTX_free(ctx);
-        close(fd);
-        return -17;
     }
 
     int is_ip = is_ip_literal(host);
     if (!is_ip) {
         if (SSL_set_tlsext_host_name(ssl, host) != 1) {
             SSL_free(ssl);
-            SSL_CTX_free(ctx);
+            if (owns_ctx) SSL_CTX_free(ctx);
             close(fd);
             return -17;
         }
@@ -186,14 +220,14 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
         if (!param) {
             SSL_free(ssl);
-            SSL_CTX_free(ctx);
+            if (owns_ctx) SSL_CTX_free(ctx);
             close(fd);
             return -17;
         }
         if (is_ip) {
             if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
                 SSL_free(ssl);
-                SSL_CTX_free(ctx);
+                if (owns_ctx) SSL_CTX_free(ctx);
                 close(fd);
                 return -17;
             }
@@ -201,7 +235,7 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
             if (X509_VERIFY_PARAM_set1_host(param, host, req->host_len) != 1) {
                 SSL_free(ssl);
-                SSL_CTX_free(ctx);
+                if (owns_ctx) SSL_CTX_free(ctx);
                 close(fd);
                 return -17;
             }
@@ -210,7 +244,7 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
 
     if (SSL_set_fd(ssl, fd) != 1) {
         SSL_free(ssl);
-        SSL_CTX_free(ctx);
+        if (owns_ctx) SSL_CTX_free(ctx);
         close(fd);
         return -17;
     }
@@ -227,7 +261,7 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
     if (rc != 1) {
         ERR_clear_error();
         SSL_free(ssl);
-        SSL_CTX_free(ctx);
+        if (owns_ctx) SSL_CTX_free(ctx);
         close(fd);
         return -17; /* TlsError */
     }
@@ -236,11 +270,11 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
     if (!conn) {
         SSL_shutdown(ssl);
         SSL_free(ssl);
-        SSL_CTX_free(ctx);
+        if (owns_ctx) SSL_CTX_free(ctx);
         close(fd);
         return -8;
     }
-    conn->ctx = ctx;
+    conn->ctx = owns_ctx ? ctx : NULL;
     conn->ssl = ssl;
     conn->fd = fd;
     *out_handle = (uint64_t)(uintptr_t)conn;
@@ -266,6 +300,7 @@ int32_t dd_tls_prov_read(uint64_t handle, uint64_t out_addr, uint32_t count) {
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -4;
     if (err == SSL_ERROR_SYSCALL) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return -4;
+        if (errno == ECONNRESET || errno == ECONNABORTED) return -10;
         if (errno == 0) return -5; /* UnexpectedEof: truncated without TLS close_notify */
         return -17;
     }
@@ -299,8 +334,11 @@ int32_t dd_tls_prov_write(uint64_t handle, uint64_t in_addr, uint32_t count) {
         break;
     }
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -4;
-    if (err == SSL_ERROR_SYSCALL && errno == EPIPE) return -7;
-    if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) return -4;
+    if (err == SSL_ERROR_SYSCALL) {
+        if (errno == EPIPE) return -7;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -4;
+        if (errno == ECONNRESET || errno == ECONNABORTED) return -10;
+    }
     ERR_clear_error();
     return -17;
 }

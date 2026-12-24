@@ -117,6 +117,7 @@ const RV_BW_ST_LEN: U32 = 274
 const RV_BW_FLAG_USED_GP: U32 = 1
 const RV_BW_FLAG_USED_FP: U32 = 2
 const RV_BW_FLAG_ALLOC_ON: U32 = 4
+const RV_BW_FLAG_LONG_COLD_TRAMP: U32 = 8
 
 // Debug event kinds recorded during backward emission and replayed forward in Phase 4.
 const RV_BW_DBG_EV_STRIDE: U32 = 3
@@ -1995,10 +1996,27 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
         if op == OP_RETURN {
             bw_rows[rb + RV_BW_F_PLAN] = RV_BW_PLAN_NORMAL;
             let rv_node = tape[row + 1];
-            rv_bw_touch_row_use(tape, rv_node, cur_seg, bw_rows);
-            if rv_bw_record_home_read(code, tape, rv_node, cur_seg, h_stamp) {
-                bw_rows[rb + RV_BW_F_KEEP] = RV_BW_KEEP_L;
+            if tape[row + 2] != 0 {
+                rv_bw_mark_val_escapes(tape, rv_node, bw_rows);
+                var rlink = tape[row + 2];
+                while rlink != 0 {
+                    rv_bw_mark_val_escapes(tape, tape[rlink + 1], bw_rows);
+                    rlink = tape[rlink + 2];
+                }
+            } else {
+                rv_bw_touch_row_use(tape, rv_node, cur_seg, bw_rows);
+                if rv_bw_record_home_read(code, tape, rv_node, cur_seg, h_stamp) {
+                    bw_rows[rb + RV_BW_F_KEEP] = RV_BW_KEEP_L;
+                }
             }
+            cur_seg = cur_seg + 1;
+            skip_u32_low = 0; skip_zext = 0; skip_shl = 0;
+            row = row + 7;
+            continue;
+        }
+        if op == OP_CALL_RESULT {
+            bw_rows[rb + RV_BW_F_PLAN] = RV_BW_PLAN_NORMAL;
+            bw_rows[rb + RV_BW_F_ESCAPES] = 1;
             cur_seg = cur_seg + 1;
             skip_u32_low = 0; skip_zext = 0; skip_shl = 0;
             row = row + 7;
@@ -2788,6 +2806,7 @@ fn rv_bw_phase1_compute_forwarding(ctx: RvBwCtx, bst: RvBwState, plan: Words, nu
     }
 
     // 3. Per-segment exclusion of static volatile GP & FP home intervals (O(N)).
+    var static_fp_mask = global_fp;
     if base_gp != 0 || base_fp != 0 {
         let pmin_buf: Array<U32> = [];
         let pmax_buf: Array<U32> = [];
@@ -2825,6 +2844,7 @@ fn rv_bw_phase1_compute_forwarding(ctx: RvBwCtx, bst: RvBwState, plan: Words, nu
                 let is_vfp = dh >= HOME_XMM_TAG && !vector_type(tape[r + 6]);
                 if is_vgp || is_vfp {
                     let bit = if is_vgp { 1u32 << (dh & 31u32) } else { 1u32 << rv_fp_home_reg(dh & 31u32) };
+                    if is_vfp { static_fp_mask = static_fp_mask | bit; }
                     let relevant = if is_vgp { (base_gp & bit) != 0 } else { (base_fp & bit) != 0 };
                     if relevant {
                         var lo = r;
@@ -2879,6 +2899,7 @@ fn rv_bw_phase1_compute_forwarding(ctx: RvBwCtx, bst: RvBwState, plan: Words, nu
             pi = pi + PROBE_STRIDE;
         }
     }
+    bst.meta[5] = if base_gp != 0 || base_fp != 0 { static_fp_mask & RV_BW_FP_STUB_SAFE } else { RV_BW_FP_STUB_SAFE };
 
     // 4. Mark 1-step forwarding eligibility (`RV_BW_FWD_OK`):
     // A row `r` is 1-step forwardable if it is a direct GP or FP producer with stack home (or home==0),
@@ -4594,11 +4615,12 @@ fn rv_bw_phase2_emit_row(
         rv_bw_reset_ins(ins, bcode[1]);
         let has_cp_pr = native_has_call_probe_at(probes, brow);
         let p_sm_pr = if has_cp_pr && has_vgp { rv_vgp_mask & (U32_MAX ^ rv_probe_vgp_write_mask(probes, brow)) } else { 0u32 };
-        if has_cp_pr && has_fp_xmm { let _ = rv_fp_save_restore(ins, false); }
+        let fp_sm_pr = if has_cp_pr && has_fp_xmm { (RV_BW_FP_STUB_SAFE & (U32_MAX ^ st[RV_BW_ST_FP_POOL])) & bst.meta[5] } else { 0u32 };
+        if fp_sm_pr != 0 { let _ = rv_fp_save_restore_mask(ins, false, fp_sm_pr); }
         if p_sm_pr != 0 { let _ = rv_vgp_save_restore_masked(ins, false, p_sm_pr); }
         let _ = native_emit_slot_probes(ins, tape, brow, probes, ins_fix, flags);
         if p_sm_pr != 0 { let _ = rv_vgp_save_restore_masked(ins, true, p_sm_pr); }
-        if has_cp_pr && has_fp_xmm { let _ = rv_fp_save_restore(ins, true); }
+        if fp_sm_pr != 0 { let _ = rv_fp_save_restore_mask(ins, true, fp_sm_pr); }
         let f0_pr = ctx.fixups.length;
         let _ = rv_bw_commit_chunk(bcode, ins, ins_fix, ctx.fixups);
         if check_clobbers && ctx.fixups.length != f0_pr {
@@ -4988,11 +5010,12 @@ fn rv_bw_phase2_emit_row(
             rv_bw_reset_ins(ins, bcode[1]);
             let has_cp = native_has_call_probe_at(probes, brow);
             let p_sm = if has_cp && has_vgp { rv_vgp_mask & (U32_MAX ^ rv_probe_vgp_write_mask(probes, brow)) } else { 0u32 };
-            if has_cp && has_fp_xmm { let _ = rv_fp_save_restore(ins, false); }
+            let fp_sm = if has_cp && has_fp_xmm { (RV_BW_FP_STUB_SAFE & (U32_MAX ^ st[RV_BW_ST_FP_POOL])) & bst.meta[5] } else { 0u32 };
+            if fp_sm != 0 { let _ = rv_fp_save_restore_mask(ins, false, fp_sm); }
             if p_sm != 0 { let _ = rv_vgp_save_restore_masked(ins, false, p_sm); }
             let _ = native_emit_slot_probes(ins, tape, brow, probes, ins_fix, flags);
             if p_sm != 0 { let _ = rv_vgp_save_restore_masked(ins, true, p_sm); }
-            if has_cp && has_fp_xmm { let _ = rv_fp_save_restore(ins, true); }
+            if fp_sm != 0 { let _ = rv_fp_save_restore_mask(ins, true, fp_sm); }
             let _ = rv_bw_commit_chunk(bcode, ins, ins_fix, ctx.fixups);
         }
         return;
@@ -5001,10 +5024,47 @@ fn rv_bw_phase2_emit_row(
     // D. OP_RETURN.
     if op == OP_RETURN {
         let f0_ret = ctx.fixups.length;
-        rv_bw_emit_epilogue_chunk(ctx, bst, ins, ins_fix, plan, tape[brow + 1]);
+        if tape[brow + 2] != 0 {
+            rv_bw_flush_all(bcode, st, spilled);
+            native_bw_mark_val_spilled(bcode, tape, spilled, tape[brow + 1]);
+            var rlink_sp = tape[brow + 2];
+            while rlink_sp != 0 {
+                native_bw_mark_val_spilled(bcode, tape, spilled, tape[rlink_sp + 1]);
+                rlink_sp = tape[rlink_sp + 2];
+            }
+            rv_bw_reset_ins(ins, bcode[1]);
+            let g0_mr = bst.guard_exits.length;
+            if inline_recur {
+                if bst.meta[4] != 0 { rv_emit_inline_recur_leave_fast(ins, ins_fix, flags); }
+                else { rv_emit_inline_recur_leave(ins, ins_fix, flags, bst.guard_exits); }
+            }
+            let ep_lo_mr = bst.meta[1];
+            let ep_hi_mr = bst.meta[2];
+            let _ = native_epilogue_multi(ins, tape, brow, ins_fix, flags, u32_pair(ep_lo_mr, ep_hi_mr | U32_SIGN_BIT));
+            let rv_cnt_mr = (ep_hi_mr >> 2) & 15u32;
+            let ret_len_mr = if native_register_leaf(bcode) || (rv_volatile_leaf(bcode) && rv_cnt_mr == 0) { 0u32 }
+                else if rv_volatile_leaf(bcode) { (rv_cnt_mr + 2u32) * 4u32 }
+                else { rv_cnt_mr * 4u32 + 20u32 };
+            let ret_off_mr = if ins[0] >= ret_len_mr { ins[0] - ret_len_mr } else { 0u32 };
+            let r1_mr = rv_bw_commit_chunk(bcode, ins, ins_fix, ctx.fixups);
+            var gi_mr = g0_mr;
+            while gi_mr < bst.guard_exits.length { bst.guard_exits[gi_mr] = r1_mr - bst.guard_exits[gi_mr]; gi_mr = gi_mr + 2; }
+            if (bits & PLAN_BIT_DEBUGGING) != 0 {
+                bst.dbg_ev.push(RV_BW_DBG_RETURN);
+                bst.dbg_ev.push(0);
+                bst.dbg_ev.push(r1_mr - ret_off_mr);
+            }
+        } else {
+            rv_bw_emit_epilogue_chunk(ctx, bst, ins, ins_fix, plan, tape[brow + 1]);
+        }
         if check_clobbers && ctx.fixups.length != f0_ret {
             native_clobber_record_calls(bst.clobber_calls, ctx.fixups, f0_ret, u32_pair(brow, 1u32), foreign_calls);
         }
+        return;
+    }
+
+    if op == OP_CALL_RESULT {
+        rv_bw_flush_all(bcode, st, spilled);
         return;
     }
 
@@ -5059,7 +5119,7 @@ fn rv_bw_phase2_emit_row(
         }
         if !done_call {
             let fast_self = bst.meta[3] != 0 && op == OP_CALL && native_self_call_fast_ok(tape, brow, function, probes);
-            let is_vleaf_call = op == OP_CALL && rv_volatile_leaf(bcode) && !is_variadic_fn(module, tape[brow + 1]) &&
+            let is_vleaf_call = op == OP_CALL && rv_volatile_leaf(bcode) && !native_call_has_results(tape, brow) && !is_variadic_fn(module, tape[brow + 1]) &&
                 module[tape[brow + 1] + MOD_FN_KIND] != MOD_KIND_EXTERN &&
                 (module[tape[brow + 1] + MOD_FN_EFFECTS] & MOD_EFFECT_NORETURN) == 0;
             if is_vleaf_call {
@@ -5132,7 +5192,9 @@ fn rv_bw_phase2_emit_row(
         rv_bw_reset_ins(ins, bcode[1]);
         let f0_ef = ctx.fixups.length;
         let _ = emit_native_effect_op(ins, tape, brow, ins_fix, module, ctx.alloca_homes);
-        if used != 0 && tape[brow + 6] != TY_UNIT {
+        if op == OP_CALL_INDIRECT && native_call_has_results(tape, brow) {
+            native_unpack_call_results(ins, tape, brow);
+        } else if used != 0 && tape[brow + 6] != TY_UNIT {
             let rty_ef = repr_type(module, tape[brow + 6]);
             let dhome_ef = tape[brow + 5];
             if dhome_ef != 0 {
@@ -5290,11 +5352,12 @@ fn rv_bw_phase2_emit_row(
         rv_bw_reset_ins(ins, bcode[1]);
         let has_cp8 = native_has_call_probe_at(probes, brow);
         let p8_sm = if has_cp8 && has_vgp { rv_vgp_mask & (U32_MAX ^ rv_probe_vgp_write_mask(probes, brow)) } else { 0u32 };
-        if has_cp8 && has_fp_xmm { let _ = rv_fp_save_restore(ins, false); }
+        let fp8_sm = if has_cp8 && has_fp_xmm { (RV_BW_FP_STUB_SAFE & (U32_MAX ^ st[RV_BW_ST_FP_POOL])) & bst.meta[5] } else { 0u32 };
+        if fp8_sm != 0 { let _ = rv_fp_save_restore_mask(ins, false, fp8_sm); }
         if p8_sm != 0 { let _ = rv_vgp_save_restore_masked(ins, false, p8_sm); }
         let _ = native_emit_slot_probes(ins, tape, brow, probes, ins_fix, flags);
         if p8_sm != 0 { let _ = rv_vgp_save_restore_masked(ins, true, p8_sm); }
-        if has_cp8 && has_fp_xmm { let _ = rv_fp_save_restore(ins, true); }
+        if fp8_sm != 0 { let _ = rv_fp_save_restore_mask(ins, true, fp8_sm); }
         let _ = rv_bw_commit_chunk(bcode, ins, ins_fix, ctx.fixups);
     }
     rv_bw_flush_all(bcode, st, spilled);
@@ -5656,6 +5719,14 @@ fn rv_bw_phase3_finalize_fixups(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Bo
                 ci_e = ci_e + 3;
             }
         }
+        let long_cold_tramp = cold_est >= 512000u32 || cold_calls.length >= 3000;
+        let cold_tramp_sz = if long_cold_tramp { 8u32 } else { 4u32 };
+        if long_cold_tramp {
+            cold_est = cold_est + cold_b_cnt * 4u32;
+            bst.st[RV_BW_ST_FLAGS] = bst.st[RV_BW_ST_FLAGS] | RV_BW_FLAG_LONG_COLD_TRAMP;
+        } else {
+            bst.st[RV_BW_ST_FLAGS] = bst.st[RV_BW_ST_FLAGS] & (U32_MAX ^ RV_BW_FLAG_LONG_COLD_TRAMP);
+        }
         let exp_buf: Array<U32> = [];
         let exp = &exp_buf;
         var any_exp = false;
@@ -5678,9 +5749,9 @@ fn rv_bw_phase3_finalize_fixups(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Bo
                         need_k = 2u32;
                     }
                 } else if wop == 99u32 {
-                    let tramp_pc = total_len + cold_slot * 4u32;
+                    let tramp_pc = total_len + cold_slot * cold_tramp_sz;
                     cold_slot = cold_slot + 1;
-                    if tramp_pc - pos >= 4096u32 || cold_est >= 1040000u32 { need_k = 1u32; }
+                    if tramp_pc - pos >= 4096u32 || (!long_cold_tramp && cold_est >= 1040000u32) { need_k = 1u32; }
                 } else if wop == 111u32 {
                     if (total_len - pos) + cold_est >= 1040000u32 { need_k = 2u32; }
                 }
@@ -5699,7 +5770,7 @@ fn rv_bw_phase3_finalize_fixups(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Bo
             let w = code[2 + ix];
             let wop = w & 127u32;
             if wop == 99u32 {
-                let tramp_pc = total_len + (cold_b_cnt + stub_slot) * 4u32;
+                let tramp_pc = total_len + cold_b_cnt * cold_tramp_sz + stub_slot * 4u32;
                 stub_slot = stub_slot + 1;
                 if tramp_pc - pos >= 4096u32 || cold_est >= 1040000u32 {
                     if !any_exp { append_zero_words(exp, n_insns); any_exp = true; }
@@ -6000,8 +6071,9 @@ fn rv_bw_phase4_emit_cold_sections(ctx: RvBwCtx, bst: RvBwState, plan: Words) ->
     let used_bw_gp = (bst.st[RV_BW_ST_FLAGS] & RV_BW_FLAG_USED_GP) != 0;
     let used_bw_fp = (bst.st[RV_BW_ST_FLAGS] & RV_BW_FLAG_USED_FP) != 0;
 
-    // 4a. Emit compact 4-byte trampolines for any remaining B-type jumps to `cold_calls`
+    // 4a. Emit forward trampolines for any remaining B-type jumps to `cold_calls`
     //     BEFORE `rv_emit_slot_stubs` (matching Phase 3's exact trampoline slot layout!).
+    let long_cold_tramp = (bst.st[RV_BW_ST_FLAGS] & RV_BW_FLAG_LONG_COLD_TRAMP) != 0;
     let cold_tramps_buf: Array<U32> = [];
     let cold_tramps = &cold_tramps_buf; // pairs of [tramp_pc, cold_blk]
     var fi = 0u32;
@@ -6011,7 +6083,12 @@ fn rv_bw_phase4_emit_cold_sections(ctx: RvBwCtx, bst: RvBwState, plan: Words) ->
             if (code[2 + (pos >> 2)] & 127u32) == 99u32 {
                 let tpc = code[0];
                 let _ = rv_patch_jump(code, pos, tpc);
-                let jpos = rv_jump(code, 0);
+                let jpos = if long_cold_tramp {
+                    let jp = code[0];
+                    let _ = rv_u(code, 0, 29, 23);
+                    let _ = rv_i(code, 0, 29, 0, 0, 103);
+                    jp
+                } else { rv_jump(code, 0) };
                 cold_tramps.push(jpos);
                 cold_tramps.push(fixups[fi + 2]);
                 fixups[fi] = FIXUP_KIND_RESOLVED;
@@ -6110,7 +6187,10 @@ fn rv_bw_phase4_emit_cold_sections(ctx: RvBwCtx, bst: RvBwState, plan: Words) ->
         }
     }
 
-    // 4e. Outlined cold calls & cold traps + patch their trampolines / jumps.
+    // 4e. Outlined cold calls & cold traps + O(C + T + F) trampoline / jump patching.
+    let cold_pc_buf: Array<U32> = [];
+    let cold_pc_arr = &cold_pc_buf;
+    if cold_calls.length != 0 { append_zero_words(cold_pc_arr, n_rows + 1); }
     var ci = 0u32;
     while ci < cold_calls.length {
         let cold_blk = cold_calls[ci];
@@ -6126,23 +6206,8 @@ fn rv_bw_phase4_emit_cold_sections(ctx: RvBwCtx, bst: RvBwState, plan: Words) ->
             cold_pc = handlers[reason];
         }
         tape[cold_blk + 1] = cold_pc;
-        // Patch any cold trampolines targeting `cold_blk`.
-        var cti = 0u32;
-        while cti < cold_tramps.length {
-            if cold_tramps[cti + 1] == cold_blk {
-                let _ = rv_patch_jump(code, cold_tramps[cti], cold_pc);
-            }
-            cti = cti + 2;
-        }
-        // Patch any direct J-type fixups targeting `cold_blk`.
-        fi = 0;
-        while fi < fixups.length {
-            if fixups[fi] == FIXUP_KIND_JUMP && fixups[fi + 2] == cold_blk {
-                rv_bw_patch_jump_exact(code, fixups[fi + 1], cold_pc);
-                fixups[fi] = FIXUP_KIND_RESOLVED;
-            }
-            fi = fi + 3;
-        }
+        let cold_ri = cold_blk / 7;
+        if cold_ri <= n_rows { cold_pc_arr[cold_ri] = cold_pc + 1u32; }
         if is_trap {
             ci = ci + 3;
             continue;
@@ -6156,7 +6221,7 @@ fn rv_bw_phase4_emit_cold_sections(ctx: RvBwCtx, bst: RvBwState, plan: Words) ->
         if next_ri <= n_rows && block_pc[next_ri] != U32_MAX {
             rv_bw_emit_jump_to(code, block_pc[next_ri]);
         } else {
-            let j_cc = if cold_calls.length >= 3000 {
+            let j_cc = if long_cold_tramp || cold_calls.length >= 3000 {
                 let jp = code[0];
                 let _ = rv_u(code, 0, 29, 23);
                 let _ = rv_i(code, 0, 29, 0, 0, 103);
@@ -6165,6 +6230,27 @@ fn rv_bw_phase4_emit_cold_sections(ctx: RvBwCtx, bst: RvBwState, plan: Words) ->
             let _ = code_fixup(fixups, FIXUP_KIND_JUMP, j_cc, next_blk);
         }
         ci = ci + 3;
+    }
+    if cold_calls.length != 0 {
+        var cti = 0u32;
+        while cti < cold_tramps.length {
+            let cri = cold_tramps[cti + 1] / 7;
+            if cri <= n_rows && cold_pc_arr[cri] != 0u32 {
+                rv_bw_patch_jump_exact(code, cold_tramps[cti], cold_pc_arr[cri] - 1u32);
+            }
+            cti = cti + 2;
+        }
+        fi = 0;
+        while fi < fixups.length {
+            if fixups[fi] == FIXUP_KIND_JUMP {
+                let fri = fixups[fi + 2] / 7;
+                if fri <= n_rows && cold_pc_arr[fri] != 0u32 {
+                    rv_bw_patch_jump_exact(code, fixups[fi + 1], cold_pc_arr[fri] - 1u32);
+                    fixups[fi] = FIXUP_KIND_RESOLVED;
+                }
+            }
+            fi = fi + 3;
+        }
     }
 }
 
@@ -6507,15 +6593,6 @@ fn rv64_emit_backward_function(ctx: RvBwCtx, plan: Words, rv_sched: Words) -> U3
 
     // Phase 4: Cold out-of-line sections, spill reporting, and forward debug replay.
     rv_bw_phase4_emit_cold_sections(ctx, bst, plan);
-    if (plan[NPLAN_BITS] & PLAN_BIT_CHECK_CLOBBERS) != 0 && (code[1] & CODE_FLAG_EMIT_ERR) == 0u32 {
-        let rv_saved = u32_pair(if rv_tape_has_tp_set(tape, module) { U32_SIGN_BIT } else { 0u32 }, 0u32);
-        let code_conf = native_rv_code_check_clobbers(code, module, function, u32_pair(0u32, code[0]), rv_saved);
-        if code_conf != 0u32 {
-            module[module_info(module) + MOD_INFO_NATIVE_DIAG] = code_conf;
-            code[1] = code[1] | CODE_FLAG_EMIT_ERR;
-            return 0;
-        }
-    }
     native_report_spills(code, module, function, native_checks);
     let rv_sched_ok = !preserved && !native_register_leaf(code);
     let gp_ids_buf: Array<U32> = [];
@@ -6535,6 +6612,16 @@ fn rv64_emit_backward_function(ctx: RvBwCtx, plan: Words, rv_sched: Words) -> U3
         if tp { trace_phase(PHASE_SUB_BEGIN | PHASE_SUB_RV_SCHED); }
         rv_schedule_machine_code(code, tape, fixups, &gp_ids_buf, rv_sched);
         if tp { trace_phase(PHASE_SUB_END | PHASE_SUB_RV_SCHED); }
+    }
+    if (plan[NPLAN_BITS] & PLAN_BIT_CHECK_CLOBBERS) != 0 && (code[1] & CODE_FLAG_EMIT_ERR) == 0u32 {
+        let rv_saved = u32_pair(if rv_tape_has_tp_set(tape, module) { U32_SIGN_BIT } else { 0u32 }, 0u32);
+        let code_conf = native_rv_code_check_clobbers(code, module, function, u32_pair(0u32, code[0]), rv_saved);
+        if code_conf != 0u32 {
+            module[module_info(module) + MOD_INFO_NATIVE_DIAG] = code_conf;
+            code[1] = code[1] | CODE_FLAG_EMIT_ERR;
+            if tp { trace_phase(PHASE_SUB_END | PHASE_SUB_ENCODE_NATIVE); }
+            return 0;
+        }
     }
     if tp { trace_phase(PHASE_SUB_END | PHASE_SUB_ENCODE_NATIVE); }
     prefix

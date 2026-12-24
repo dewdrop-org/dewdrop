@@ -124,13 +124,21 @@ fn is_single_value_enum(module: Words, shape: U32) -> Bool {
 fn is_newtype(module: Words, ty: U32) -> Bool {
     returns(r => !r || ty >= TY_NOMINAL_BASE)
     if ty < TY_NOMINAL_BASE { return false; }
-    nominal_type(ty) && module[ty - TY_NOMINAL_BASE + MOD_FN_INDEX] != 0 && !shape_is_niche_zero(module, ty - TY_NOMINAL_BASE)
+    nominal_type(ty) && module[ty - TY_NOMINAL_BASE + MOD_FN_INDEX] != 0 &&
+        !shape_is_niche_zero(module, ty - TY_NOMINAL_BASE) &&
+        !shape_is_unit_enum(module, ty - TY_NOMINAL_BASE)
 }
 
 fn is_niche_zero_type(module: Words, ty: U32) -> Bool {
     returns(r => !r || ty >= TY_NOMINAL_BASE)
     if ty < TY_NOMINAL_BASE { return false; }
     nominal_type(ty) && shape_is_niche_zero(module, ty - 16384)
+}
+
+fn is_unit_enum_type(module: Words, ty: U32) -> Bool {
+    returns(r => !r || ty >= TY_NOMINAL_BASE)
+    if ty < TY_NOMINAL_BASE { return false; }
+    nominal_type(ty) && shape_is_unit_enum(module, ty - TY_NOMINAL_BASE)
 }
 
 recursive fn type_has_zero_niche(module: Words, ty: U32) -> Bool {
@@ -712,14 +720,26 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
     } else {
         var variant = fields;
         var remaining = count;
+        var all_unit = count != 0u32;
         words = 1;
         while remaining != 0 {
             decreases remaining
+            if module[variant + VARIANT_FORM] != 0u32 { all_unit = false; }
             let layout = field_layout(module, variant + 6, module[variant + 3], 1, nesting, shape);
             if u32_high(layout) == U32_MAX { return u32_low(layout) + 1; }
             if u32_low(layout) > words { words = u32_low(layout); }
             variant = module[variant + 4];
             remaining = remaining - 1;
+        }
+        // Unit-only non-#repr enum scalar unwrapping: represent directly as TY_U32 tag.
+        if all_unit && !shape_has_native_attr(module, shape) && !proof_is_spec_enum_shape(module, shape) {
+            module[shape + 15] = module[shape + 15] | SHAPE_UNIT_ENUM;
+            module[shape + 10] = TY_U32;
+            module[shape + 9] = 0;
+            module[shape + 11] = 0;
+            module[shape + 6] = 2;
+            module[module_info(module) + 51] = 1;
+            return 0;
         }
         // Zero-niche optimization: 2-variant enum with one unit variant and one
         // 1-field tuple variant whose payload carries a zero niche (NonNull<T>, fn ptr).
@@ -1382,17 +1402,306 @@ fn promote_scratch_join(tape: Words, phi: U32, result: U32) -> U32 {
     0
 }
 
+local fn psj_register_watch(index: Words, row: U32) -> U32 {
+    let slot = (row / TAPE_STRIDE) * 3u32;
+    let existing = index[slot];
+    if existing != 0u32 { return existing; }
+    let hpos = index.length;
+    index.push(0u32);
+    index.push(0u32);
+    index[slot] = hpos;
+    prove index[slot] == hpos
+    hpos
+}
+
+local fn psj_record_use(index: Words, use_pool: Words, u_row: U32, owner_row: U32) -> Unit {
+    if owner_row < TAPE_FIRST_ROW || owner_row >= u_row { return; }
+    prove owner_row >= TAPE_FIRST_ROW && owner_row < u_row
+    let hpos = index[(owner_row / TAPE_STRIDE) * 3u32];
+    if hpos == 0u32 { return; }
+    let tail = index[hpos + 1u32];
+    if tail != 0u32 && use_pool[tail] == u_row { return; }
+    let node = use_pool.length;
+    use_pool.push(u_row);
+    use_pool.push(0u32);
+    if tail != 0u32 { use_pool[tail + 1u32] = node; }
+    else { index[hpos] = node; }
+    index[hpos + 1u32] = node;
+}
+
+local fn psj_collect_owner_inputs(
+    tape: Words,
+    index: Words,
+    use_pool: Words,
+    edge_owner: U64,
+    fields: Words,
+    inputs: Words
+) -> Bool {
+    let edge = u32_low(edge_owner);
+    let owner = u32_high(edge_owner);
+    if owner <= 1u32 || owner >= edge { return false; }
+    if tape[owner] != OP_OBJECT_ALLOC || (tape[owner + 1] & 512u32) != 0u32 { return false; }
+    let eri = edge / TAPE_STRIDE;
+    let ori = owner / TAPE_STRIDE;
+    if eri == 0u32 { return false; }
+    prove eri >= 1u32
+    if index[(eri - 1u32) * 3u32 + 2u32] != index[ori * 3u32 + 2u32] { return false; }
+    let flen = fields.length;
+    var field = 0u32;
+    while flen - field >= 2u32 {
+        invariant field <= flen
+        decreases flen - field
+        inputs.push(0u32);
+        field = field + 2u32;
+    }
+    let hpos = index[ori * 3u32];
+    var cur = if hpos != 0u32 { index[hpos] } else { 0u32 };
+    while cur != 0u32 {
+        let row = use_pool[cur];
+        let op = tape[row];
+        if op != OP_EDGE_MOVE && row != edge && uses_scratch_owner(tape, row, owner) {
+            if row >= edge || op != OP_OBJECT_STORE || tape[row + 1] != owner || tape[row + 2] == owner {
+                return false;
+            }
+            field = projection_slot(fields, tape[row + 6]);
+            if field < flen { inputs[field / 2u32] = tape[row + 2]; }
+        }
+        cur = use_pool[cur + 1u32];
+    }
+    field = 0u32;
+    while flen - field >= 2u32 {
+        invariant field <= flen
+        decreases flen - field
+        let input = inputs[field / 2u32];
+        if input == 0u32 || tape[input + 6] != tape[fields[field] + 6] { return false; }
+        field = field + 2u32;
+    }
+    true
+}
+
+local fn psj_remove_input_indexed(
+    tape: Words,
+    index: Words,
+    use_pool: Words,
+    edge_mv: U64,
+    owner_vec: U64
+) -> Unit {
+    let edge = u32_low(edge_mv);
+    let mv = u32_high(edge_mv);
+    let owner = u32_low(owner_vec);
+    let vector = u32_high(owner_vec) != 0u32;
+    if !vector {
+        let hpos = index[(owner / TAPE_STRIDE) * 3u32];
+        var cur = if hpos != 0u32 { index[hpos] } else { 0u32 };
+        while cur != 0u32 {
+            let row = use_pool[cur];
+            if row >= edge { break; }
+            if tape[row] == OP_OBJECT_STORE && tape[row + 1] == owner { tape[row] = OP_TOMBSTONE; }
+            cur = use_pool[cur + 1u32];
+        }
+    }
+    let prev = tape[mv + 3];
+    let next = tape[mv + 2];
+    if prev != 0u32 { tape[prev + 2] = next; } else { tape[edge + 3] = next; }
+    if next != 0u32 { tape[next + 3] = prev; } else { tape[edge + 5] = prev; }
+    tape[mv] = OP_TOMBSTONE;
+    tape[mv + 2] = 0u32;
+    tape[mv + 3] = 0u32;
+    tape[mv + 4] = 0u32;
+    prove tape[mv] == OP_TOMBSTONE && tape[mv + 4] == 0u32
+}
+
 fn promote_scratch_joins(tape: Words, result: U32) -> U32 {
     returns(r => r == 0u32)
     let end = tape.length;
     if end < 7u32 { return 0; }
+    let cands_buf: Array<U32> = [];
+    let cands = &cands_buf;
     var row = 7u32;
     while end - row >= 7u32 {
         invariant row <= end
         decreases end - row
         let ty = tape[row + 6];
-        if tape[row] == OP_PHI && (inline_aggregate(ty) || integer_lane_direct(ty)) { promote_scratch_join(tape, row, result); }
-        row = row + 7;
+        if tape[row] == OP_PHI && row != result && (inline_aggregate(ty) || integer_lane_direct(ty)) {
+            let block = tape[row + 2];
+            if block != 0u32 && tape[block] == OP_BLOCK && tape[block + 2] == 0u32 {
+                var ymv = 0u32;
+                var nmv = 0u32;
+                var ok = true;
+                var pm = tape[row + 1];
+                while pm != 0u32 {
+                    let pe = tape[pm + 4];
+                    if pe != 0u32 && tape[pe] == OP_EDGE {
+                        if ymv == 0u32 { ymv = pm; }
+                        else if nmv == 0u32 { nmv = pm; }
+                        else { ok = false; break; }
+                    }
+                    pm = tape[pm + 5];
+                }
+                if ok && ymv != 0u32 && nmv != 0u32 {
+                    let yes = tape[ymv + 4];
+                    let no = tape[nmv + 4];
+                    if yes != no && tape[yes + 2] == block && tape[no + 2] == block && yes < block && no < block {
+                        let yv = unalias(tape, tape[ymv + 1]);
+                        let nv = unalias(tape, tape[nmv + 1]);
+                        if result != yv && result != nv {
+                            let vec = vector_type(ty);
+                            let owners_ok = vec || (
+                                yv > 1u32 && yv < yes && tape[yv] == OP_OBJECT_ALLOC &&
+                                (tape[yv + 1] & 512u32) == 0u32 && tape[yv + 6] == ty &&
+                                nv > 1u32 && nv < no && tape[nv] == OP_OBJECT_ALLOC &&
+                                (tape[nv + 1] & 512u32) == 0u32 && tape[nv + 6] == ty
+                            );
+                            if owners_ok {
+                                cands.push(row);
+                                cands.push(ymv);
+                                cands.push(nmv);
+                                cands.push(yv);
+                                cands.push(nv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        row = row + 7u32;
+    }
+    let clen = cands.length;
+    if clen == 0u32 { return 0; }
+    if clen == 5u32 {
+        let _ = promote_scratch_join(tape, cands[0], result);
+        return 0;
+    }
+
+    // Multi-candidate O(N) path: single pass builds prefix block/ctrl counts and exact use-lists.
+    let n_rows = end / TAPE_STRIDE;
+    let idx_buf: Array<U32> = [];
+    let up_buf: Array<U32> = [0u32, 0u32];
+    let index = &idx_buf;
+    let use_pool = &up_buf;
+    append_zero_words(index, n_rows * 3u32);
+
+    var ci = 0u32;
+    while clen - ci >= 5u32 {
+        invariant ci <= clen
+        decreases clen - ci
+        let phi = cands[ci];
+        let _ = psj_register_watch(index, phi);
+        if !vector_type(tape[phi + 6]) {
+            let _ = psj_register_watch(index, cands[ci + 3u32]);
+            let _ = psj_register_watch(index, cands[ci + 4u32]);
+        }
+        ci = ci + 5u32;
+    }
+
+    var bc = 0u32;
+    var cc = 0u32;
+    var ri = 1u32;
+    row = TAPE_FIRST_ROW;
+    while end - row >= TAPE_STRIDE {
+        invariant row <= end
+        decreases end - row
+        let op = tape[row];
+        if op == OP_BLOCK { bc = bc + 1u32; cc = cc + 1u32; }
+        else if op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN { cc = cc + 1u32; }
+        let base = ri * 3u32;
+        index[base + 1u32] = bc;
+        index[base + 2u32] = cc;
+        let mask = cached_link_mask(op);
+        if mask != 0u32 {
+            if (mask & 2u32) != 0u32 { psj_record_use(index, use_pool, row, tape[row + 1]); }
+            if (mask & 4u32) != 0u32 { psj_record_use(index, use_pool, row, tape[row + 2]); }
+            if op == OP_SELECT { psj_record_use(index, use_pool, row, tape[row + 3]); }
+        }
+        row = row + TAPE_STRIDE;
+        ri = ri + 1u32;
+    }
+
+    let fields_buf: Array<U32> = [];
+    let left_buf: Array<U32> = [];
+    let right_buf: Array<U32> = [];
+    let slots = &fields_buf;
+    let left = &left_buf;
+    let right = &right_buf;
+
+    ci = 0u32;
+    while clen - ci >= 5u32 {
+        invariant ci <= clen
+        decreases clen - ci
+        let phi = cands[ci];
+        let ymv = cands[ci + 1u32];
+        let nmv = cands[ci + 2u32];
+        let yv = cands[ci + 3u32];
+        let nv = cands[ci + 4u32];
+        let block = tape[phi + 2];
+        let yes = tape[ymv + 4];
+        let no = tape[nmv + 4];
+        let vector = vector_type(tape[phi + 6]);
+        let _ = slots.truncate(0u32);
+        let phi_ri = phi / TAPE_STRIDE;
+        let phi_bc = index[phi_ri * 3u32 + 1u32];
+        let phi_hpos = index[phi_ri * 3u32];
+        var reads_ok = true;
+        var ucur = if phi_hpos != 0u32 { index[phi_hpos] } else { 0u32 };
+        while ucur != 0u32 {
+            let urow = use_pool[ucur];
+            if uses_scratch_owner(tape, urow, phi) {
+                let uop = tape[urow];
+                let joined = index[(urow / TAPE_STRIDE) * 3u32 + 1u32] == phi_bc;
+                if !joined || !promoted_projection(uop, vector) || tape[urow + 1] != phi || aggregate_type(tape[urow + 6]) {
+                    reads_ok = false;
+                    break;
+                }
+                let slot = tape[urow + 2];
+                let field = projection_slot(slots, slot);
+                if field < slots.length {
+                    if tape[slots[field] + 6] != tape[urow + 6] { reads_ok = false; break; }
+                } else {
+                    if slots.length == 16u32 { reads_ok = false; break; }
+                    slots.push(urow);
+                    slots.push(slot);
+                }
+            }
+            ucur = use_pool[ucur + 1u32];
+        }
+        if reads_ok && slots.length != 0u32 {
+            let _ = left.truncate(0u32);
+            let _ = right.truncate(0u32);
+            let inputs_ok = if vector {
+                collect_vector_inputs(tape, yv, slots, left) &&
+                collect_vector_inputs(tape, nv, slots, right)
+            } else {
+                psj_collect_owner_inputs(tape, index, use_pool, u32_pair(yes, yv), slots, left) &&
+                psj_collect_owner_inputs(tape, index, use_pool, u32_pair(no, nv), slots, right)
+            };
+            if inputs_ok {
+                let vec_flag = if vector { 1u32 } else { 0u32 };
+                psj_remove_input_indexed(tape, index, use_pool, u32_pair(yes, ymv), u32_pair(yv, vec_flag));
+                psj_remove_input_indexed(tape, index, use_pool, u32_pair(no, nmv), u32_pair(nv, vec_flag));
+                tape[phi] = OP_TOMBSTONE;
+                ucur = index[phi_hpos];
+                while ucur != 0u32 {
+                    let urow = use_pool[ucur];
+                    let uop = tape[urow];
+                    if promoted_projection(uop, vector) && tape[urow + 1] == phi {
+                        let slot = tape[urow + 2];
+                        let field = projection_slot(slots, slot);
+                        if urow == slots[field] {
+                            tape[urow] = OP_PHI;
+                            tape[urow + 1] = 0u32;
+                            tape[urow + 2] = block;
+                            edge_move(tape, yes, urow, left[field / 2u32]);
+                            edge_move(tape, no, urow, right[field / 2u32]);
+                        } else {
+                            tape[urow] = OP_ALIAS;
+                            tape[urow + 1] = slots[field];
+                        }
+                    }
+                    ucur = use_pool[ucur + 1u32];
+                }
+            }
+        }
+        ci = ci + 5u32;
     }
     0
 }
@@ -2046,4 +2355,391 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
     let value = tape[slot + 1];
     if low == 0 || tape[value] == OP_CONST { return value; }
     rebrand_value(tape, pair_inline_field(tape, low, tape[slot + 3], eff), field_type)
+}
+
+// --- Multi-register return classifier & frontend pack/unpack helpers ---
+
+fn multi_ret_scalar_ty(module: Words, ty: U32) -> U32 {
+    let eff = repr_type(module, ty);
+    if eff == 0u32 { return 0u32; }
+    prove eff != 0u32
+    if integer_type(eff) || float_type(eff) || eff == TY_BOOL || eff == TY_UNIT || fnptr_type(eff) {
+        return eff;
+    }
+    0u32
+}
+
+recursive fn multi_ret_enum_field_safe(module: Words, ty: U32, depth: U32) -> Bool {
+    returns(r => !r || depth < 4u32)
+    if depth >= 4u32 { return false; }
+    let eff = repr_type(module, ty);
+    if eff == TY_STR_VIEW { return true; }
+    if multi_ret_scalar_ty(module, eff) != 0u32 { return true; }
+    if tuple_type(eff) {
+        let cnt = tuple_count(module, eff);
+        var i = 0u32;
+        while i < cnt {
+            invariant i <= cnt
+            decreases cnt - i
+            if !multi_ret_enum_field_safe(module, tuple_element(module, eff, i), depth + 1u32) { return false; }
+            i = i + 1u32;
+        }
+        return true;
+    }
+    if nominal_type(eff) {
+        let shape = eff - TY_NOMINAL_BASE;
+        if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST ||
+            shape_has_native_attr(module, shape) ||
+            module[shape + MOD_FN_FOLD_HI] != 0u32 ||
+            (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) != 0u32 ||
+            proof_is_spec_enum_shape(module, shape) {
+            return false;
+        }
+        if module[shape + MOD_FN_KIND] == MOD_KIND_STRUCT {
+            if shape_is_union(module, shape) { return false; }
+            let fields = module[shape + 8];
+            let cnt = module[shape + 2];
+            var i = 0u32;
+            while i < cnt {
+                invariant i <= cnt
+                decreases cnt - i
+                if !multi_ret_enum_field_safe(module, module[fields + i * 4u32 + 2u32], depth + 1u32) { return false; }
+                i = i + 1u32;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn multi_ret_field_words(module: Words, ty: U32) -> U32 {
+    let eff = repr_type(module, ty);
+    if inline_aggregate(eff) { return aggregate_words(module, eff); }
+    let w = inline_field_words(module, eff);
+    prove w >= 1u32
+    w
+}
+
+recursive fn multi_ret_flatten_type(module: Words, ty: U32, base_off: U32, depth: U32, out_tys: Words, out_offs: Words) -> Bool {
+    returns(r => !r || depth < 4u32)
+    if depth >= 4u32 { return false; }
+    let eff = repr_type(module, ty);
+    if eff == TY_STR_VIEW {
+        if out_tys.length > 2u32 { return false; }
+        out_tys.push(span_ptr_type(module));
+        out_offs.push(base_off);
+        out_tys.push(TY_U32);
+        out_offs.push(base_off + span_len_word_offset(module));
+        return true;
+    }
+    let st = multi_ret_scalar_ty(module, eff);
+    if st != 0u32 {
+        if out_tys.length >= 4u32 { return false; }
+        out_tys.push(st);
+        out_offs.push(base_off);
+        return true;
+    }
+    if tuple_type(eff) {
+        let cnt = tuple_count(module, eff);
+        if cnt == 0u32 || cnt > 4u32 { return false; }
+        var off = base_off;
+        var i = 0u32;
+        while i < cnt {
+            invariant i <= cnt
+            decreases cnt - i
+            let ft = tuple_element(module, eff, i);
+            if !multi_ret_flatten_type(module, ft, off, depth + 1u32, out_tys, out_offs) { return false; }
+            off = off + multi_ret_field_words(module, ft);
+            i = i + 1u32;
+        }
+        return out_tys.length > 0u32 && out_tys.length <= 4u32;
+    }
+    if !nominal_type(eff) { return false; }
+    let shape = eff - TY_NOMINAL_BASE;
+    if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST ||
+        shape_has_native_attr(module, shape) ||
+        module[shape + MOD_FN_FOLD_HI] != 0u32 ||
+        (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) != 0u32 ||
+        proof_is_spec_enum_shape(module, shape) {
+        return false;
+    }
+    if module[shape + MOD_FN_KIND] == MOD_KIND_STRUCT {
+        if shape_is_union(module, shape) { return false; }
+        let cnt = module[shape + 2];
+        if cnt == 0u32 || cnt > 4u32 { return false; }
+        let fields = module[shape + 8];
+        var i = 0u32;
+        while i < cnt {
+            invariant i <= cnt
+            decreases cnt - i
+            let fty = module[fields + i * 4u32 + 2u32];
+            let foff = module[fields + i * 4u32 + 3u32] & 511u32;
+            if !multi_ret_flatten_type(module, fty, base_off + foff, depth + 1u32, out_tys, out_offs) { return false; }
+            i = i + 1u32;
+        }
+        return out_tys.length > 0u32 && out_tys.length <= 4u32;
+    }
+    if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
+        let words = module[shape + 9];
+        if words < 2u32 || words > 7u32 { return false; }
+        if out_tys.length >= 4u32 { return false; }
+        // Verify all variants contain only safe flat scalar/aggregate fields.
+        let vcount = module[shape + 2];
+        var variant = module[shape + 8];
+        var rem = vcount;
+        let best_tys: Array<U32> = [];
+        let best_offs: Array<U32> = [];
+        let v_tys: Array<U32> = [];
+        let v_offs: Array<U32> = [];
+        var homogeneous = true;
+        while rem != 0u32 {
+            decreases rem
+            let fcnt = module[variant + VARIANT_FIELD_COUNT];
+            let _ = reset_words(&v_tys, 0u32);
+            let _ = reset_words(&v_offs, 0u32);
+            var fi = 0u32;
+            while fi < fcnt {
+                invariant fi <= fcnt
+                decreases fcnt - fi
+                let fty = module[variant + 6u32 + fi * 4u32 + 2u32];
+                let foff = module[variant + 6u32 + fi * 4u32 + 3u32] & 511u32;
+                if !multi_ret_enum_field_safe(module, fty, 0u32) { return false; }
+                if homogeneous {
+                    if !multi_ret_flatten_type(module, fty, base_off + foff, depth + 1u32, &v_tys, &v_offs) {
+                        homogeneous = false;
+                    }
+                }
+                fi = fi + 1u32;
+            }
+            if homogeneous && v_tys.length > 0u32 {
+                let vlen = v_tys.length;
+                let blen = best_tys.length;
+                let shared = if vlen < blen { vlen } else { blen };
+                var ci = 0u32;
+                while ci < shared {
+                    invariant ci <= shared
+                    decreases shared - ci
+                    if v_tys[ci] != best_tys[ci] || v_offs[ci] != best_offs[ci] {
+                        homogeneous = false;
+                        break;
+                    }
+                    ci = ci + 1u32;
+                }
+                if homogeneous && vlen > blen {
+                    var ai = blen;
+                    while ai < vlen {
+                        invariant ai <= vlen
+                        decreases vlen - ai
+                        best_tys.push(v_tys[ai]);
+                        best_offs.push(v_offs[ai]);
+                        ai = ai + 1u32;
+                    }
+                }
+            }
+            variant = module[variant + 4];
+            rem = rem - 1u32;
+        }
+        // Slot 0: U32 discriminant tag at base_off.
+        out_tys.push(TY_U32);
+        out_offs.push(base_off);
+        if homogeneous && best_tys.length > 0u32 && out_tys.length + best_tys.length <= 4u32 {
+            var bi = 0u32;
+            let blen = best_tys.length;
+            while bi < blen {
+                invariant bi <= blen
+                decreases blen - bi
+                out_tys.push(best_tys[bi]);
+                out_offs.push(best_offs[bi]);
+                bi = bi + 1u32;
+            }
+            return true;
+        }
+        // Heterogeneous payload: pack 32-bit payload words 1..words-1 into U64 pairs + optional trailing U32.
+        var w = 1u32;
+        while w < words {
+            invariant w <= words
+            invariant words <= 7u32
+            decreases words - w
+            if out_tys.length >= 4u32 { return false; }
+            if words - w >= 2u32 {
+                out_tys.push(TY_U64);
+                out_offs.push(base_off + w);
+                w = w + 2u32;
+            } else {
+                out_tys.push(TY_U32);
+                out_offs.push(base_off + w);
+                w = w + 1u32;
+            }
+        }
+        return out_tys.length <= 4u32;
+    }
+    false
+}
+
+fn multi_ret_type_slots(module: Words, ty: U32, out_tys: Words, out_offs: Words) -> U32 {
+    returns(n => n <= 4u32)
+    let _ = reset_words(out_tys, 0u32);
+    let _ = reset_words(out_offs, 0u32);
+    let eff = repr_type(module, ty);
+    if eff != TY_STR_VIEW && !inline_aggregate(eff) { return 0u32; }
+    if !multi_ret_flatten_type(module, eff, 0u32, 0u32, out_tys, out_offs) {
+        let _ = reset_words(out_tys, 0u32);
+        let _ = reset_words(out_offs, 0u32);
+        return 0u32;
+    }
+    let n = out_tys.length;
+    if n == 0u32 || n > 4u32 {
+        let _ = reset_words(out_tys, 0u32);
+        let _ = reset_words(out_offs, 0u32);
+        return 0u32;
+    }
+    n
+}
+
+fn fn_multi_ret_plan(module: Words, row: U32, out_tys: Words, out_offs: Words) -> U32 {
+    returns(n => n <= 4u32)
+    let _ = reset_words(out_tys, 0u32);
+    let _ = reset_words(out_offs, 0u32);
+    if row == 0u32 || row >= module.length { return 0u32; }
+    if is_c_abi_fn(module, row) {
+        let dummy_szs: Array<U32> = [];
+        return c_fn_multi_ret_plan(module, row, out_tys, out_offs, &dummy_szs);
+    }
+    let kind = module[row + MOD_FN_KIND];
+    if kind != MOD_KIND_FN && kind != MOD_KIND_PUB { return 0u32; }
+    if exposed_function(module, row) || is_variadic_fn(module, row) ||
+        (module[row + MOD_FN_SIG_FLAGS] & (MOD_FLAG_BENCH | MOD_FLAG_TEST)) != 0u32 {
+        return 0u32;
+    }
+    let unchk_entry = guard_entry_for_unchecked(module, row);
+    if unchk_entry != 0u32 {
+        let chk_row = module[unchk_entry + GUARD_ENTRY_CHECKED];
+        if exposed_function(module, chk_row) ||
+            (module[chk_row + MOD_FN_SIG_FLAGS] & (MOD_FLAG_BENCH | MOD_FLAG_TEST)) != 0u32 {
+            return 0u32;
+        }
+    }
+    let ret_ty = module[row + MOD_FN_RETURN_TYPE];
+    let eff = repr_type(module, ret_ty);
+    if eff != TY_STR_VIEW && !inline_aggregate(eff) { return 0u32; }
+    if wasm_freestanding_sret_type(module, ret_ty) { return 0u32; }
+    if freestanding_module(module) && eff != TY_STR_VIEW { return 0u32; }
+    multi_ret_type_slots(module, ret_ty, out_tys, out_offs)
+}
+
+fn fn_uses_multi_ret(module: Words, row: U32) -> Bool {
+    if row == 0u32 || row >= module.length { return false; }
+    if !is_c_abi_fn(module, row) {
+        let kind = module[row + MOD_FN_KIND];
+        if kind != MOD_KIND_FN && kind != MOD_KIND_PUB { return false; }
+        let eff = repr_type(module, module[row + MOD_FN_RETURN_TYPE]);
+        if eff != TY_STR_VIEW && !inline_aggregate(eff) { return false; }
+    }
+    let tys: Array<U32> = [];
+    let offs: Array<U32> = [];
+    let n = fn_multi_ret_plan(module, row, &tys, &offs);
+    prove n <= 4u32
+    n != 0u32
+}
+
+// Emit multi-register OP_RETURN for a Dew multi-ret function (caller).
+// Unpacks the returned StrView or aggregate into 1..4 scalar slots and emits OP_RETURN.
+fn emit_multi_ret_unpack_return(tape: Words, module: Words, caller: U32, ret_val: U32) -> U32 {
+    returns(r => r == 0u32)
+    let expected = module[caller + MOD_FN_RETURN_TYPE];
+    let eff = repr_type(module, expected);
+    if eff == TY_STR_VIEW {
+        let ptr_v = span_ptr(tape, ret_val);
+        let len_v = span_len(tape, ret_val);
+        let l1 = value_node(tape, OP_ARG_LINK, len_v, 0u32, 0u32);
+        let _ = value_node(tape, OP_RETURN, ptr_v, l1, 0u32);
+        return 0u32;
+    }
+    let tys: Array<U32> = [];
+    let offs: Array<U32> = [];
+    let n = fn_multi_ret_plan(module, caller, &tys, &offs);
+    if n == 0u32 { return 0u32; }
+    let stg = aggregate_storage(tape, ret_val);
+    let src_obj = u32_low(stg);
+    let src_base = u32_high(stg);
+    use_runtime(module, caller, 512u32);
+    var v0 = 0u32;
+    var lhead = 0u32;
+    var ltail = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let st = tys[i];
+        let val_i = load_inline_scalar(module, tape, src_obj, src_base + offs[i], st, OP_OBJECT_LOAD);
+        if float_type(st) { tape[6] = tape[6] | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_HAS_FLOAT; }
+        if i == 0u32 {
+            v0 = val_i;
+        } else {
+            let lnk = value_node(tape, OP_ARG_LINK, val_i, 0u32, 0u32);
+            if lhead == 0u32 { lhead = lnk; } else { tape[ltail + 2] = lnk; }
+            ltail = lnk;
+        }
+        i = i + 1u32;
+    }
+    let _ = value_node(tape, OP_RETURN, v0, lhead, 0u32);
+    0u32
+}
+
+// Emit OP_CALL_RESULT projections immediately after `call_row`, restore any argument-copy scratch mark,
+// and pack into a local aggregate (or StrView node) whose OP_OBJECT_ALLOC is eliminated by SROA.
+// `routines` packs `u32_pair(caller, callee)`; `dest_mark` packs `u32_pair(existing_dest, mark)`.
+fn emit_multi_ret_call_results(tape: Words, module: Words, routines: U64, call_row: U32, dest_mark: U64, has_local_arg: Bool) -> U32 {
+    let caller = u32_low(routines);
+    let callee = u32_high(routines);
+    let existing_dest = u32_low(dest_mark);
+    let mark = u32_high(dest_mark);
+    let ty = module[callee + MOD_FN_RETURN_TYPE];
+    let eff = repr_type(module, ty);
+    let tys: Array<U32> = [];
+    let offs: Array<U32> = [];
+    let n = fn_multi_ret_plan(module, callee, &tys, &offs);
+    if n == 0u32 {
+        if mark != 0u32 { let _ = value_node(tape, OP_SCRATCH_RESTORE, mark, 0u32, 0u32); }
+        return call_row;
+    }
+    let rnodes: Array<U32> = [];
+    var gp_i = 0u32;
+    var fp_i = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let st = tys[i];
+        var cls = 0u32;
+        if float_type(st) {
+            cls = fp_i;
+            fp_i = fp_i + 1u32;
+            tape[6] = tape[6] | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_HAS_FLOAT;
+        } else {
+            cls = gp_i;
+            gp_i = gp_i + 1u32;
+        }
+        rnodes.push(value_node(tape, OP_CALL_RESULT, call_row, i | (cls << 4), st));
+        i = i + 1u32;
+    }
+    if mark != 0u32 { let _ = value_node(tape, OP_SCRATCH_RESTORE, mark, 0u32, 0u32); }
+    if eff == TY_STR_VIEW && n == 2u32 {
+        let loaded = make_span_node(tape, rnodes[0], rnodes[1], false);
+        if has_local_arg {
+            tape[loaded + 3] = 1u32;
+            tape[6] = tape[6] | TAPE_FLAG_LOCAL_SPAN;
+        }
+        return rebrand_value(tape, loaded, ty);
+    }
+    let dest = if existing_dest != 0u32 { existing_dest } else { allocate_aggregate(tape, module, caller, ty) };
+    use_runtime(module, caller, 64u32 | 1024u32);
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let _ = store_inline_scalar(module, tape, dest, rnodes[i], offs[i]);
+        i = i + 1u32;
+    }
+    dest
 }

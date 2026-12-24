@@ -445,7 +445,7 @@ fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words)
             let callee_arity = module[callee + MOD_FN_ARITY];
             let callee_ro = (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) != 0u32;
             let callee_agg_ret = module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
-                is_aggregate_repr(module, module[callee + MOD_FN_RETURN_TYPE]);
+                fn_uses_sret(module, callee);
             var arg = tape[r + 2];
             var ord = 0u32;
             while arg != 0u32 {
@@ -666,10 +666,43 @@ fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words)
         }
     }
 
-    // Group copies by src and borrows by src for O(1) per-src evaluation.
+    // Group copies by src and borrows by src using intrusive lists for O(S + C + B) evaluation.
+    let n_copies_all = copy_rows.length;
     let copy_elide_buf: Array<U32> = [];
     let copy_elide = &copy_elide_buf;
-    append_zero_words(copy_elide, copy_rows.length);
+    append_zero_words(copy_elide, n_copies_all);
+
+    let copy_head_off = 0u32;
+    let copy_next_off = n_srcs;
+    let borrow_head_off = n_srcs + n_copies_all;
+    let borrow_next_off = borrow_head_off + (if n_borrows != 0u32 { n_srcs } else { 0u32 });
+    let link_buf: Array<U32> = [];
+    let links = &link_buf;
+    append_zero_words(links, borrow_next_off + n_borrows);
+
+    var ci_init = n_copies_all;
+    while ci_init > 0u32 {
+        invariant ci_init <= n_copies_all
+        decreases ci_init
+        ci_init = ci_init - 1u32;
+        let s1 = src_map[row_index(tape[copy_rows[ci_init] + 1])];
+        if s1 != 0u32 {
+            let sid0 = s1 - 1u32;
+            links[copy_next_off + ci_init] = links[copy_head_off + sid0];
+            links[copy_head_off + sid0] = ci_init + 1u32;
+        }
+    }
+    if n_borrows != 0u32 {
+        var bi_init = n_borrows;
+        while bi_init > 0u32 {
+            invariant bi_init <= n_borrows
+            decreases bi_init
+            bi_init = bi_init - 1u32;
+            let bsid = borrow_src[bi_init];
+            links[borrow_next_off + bi_init] = links[borrow_head_off + bsid];
+            links[borrow_head_off + bsid] = bi_init + 1u32;
+        }
+    }
 
     let liveness_scratch_buf: Array<U32> = [];
     let liveness_scratch = &liveness_scratch_buf;
@@ -680,7 +713,8 @@ fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words)
     // its borrows, and decide every candidate copy of src simultaneously on the original CFG.
     var sid = 0u32;
     while sid < n_srcs {
-        if src_bad[sid] == 0u32 {
+        let cp_head = links[copy_head_off + sid];
+        if src_bad[sid] == 0u32 && cp_head != 0u32 {
             let srow = src_rows[sid];
             let sri = row_index(srow);
             let eff_def_blk = if tape[srow] == OP_PARAM { U32_MAX } else { ctx[rblk_off + sri] };
@@ -689,47 +723,47 @@ fn elide_last_use_copies(tape: Words, module: Words, result_in: U32, dbg: Words)
             ce_mark_live_out(sl_ctx, src_use_heads, use_pool, u32_pair(sid, eff_def_blk), u32_pair(def_cidx, stamp), liveness_scratch);
 
             // First filter candidate copies of `srow` by src liveness.
-            var any_surviving = false;
-            var ci = 0u32;
-            while ci < copy_rows.length {
+            var surv_cnt = 0u32;
+            var cp = cp_head;
+            while cp != 0u32 {
+                let ci = cp - 1u32;
                 let crow = copy_rows[ci];
-                if tape[crow + 1] == srow {
-                    let cri = row_index(crow);
-                    let q_blk = ctx[rblk_off + cri];
-                    let q_cidx = ctx[cidx_off + cri];
-                    if !ce_is_live_after(src_use_heads, use_pool, liveness_scratch, u32_pair(sid, stamp), u32_pair(q_blk, q_cidx), u32_pair(n_blks, 0u32)) {
-                        copy_elide[ci] = 1u32;
-                        any_surviving = true;
-                    }
+                let cri = row_index(crow);
+                let q_blk = ctx[rblk_off + cri];
+                let q_cidx = ctx[cidx_off + cri];
+                if !ce_is_live_after(src_use_heads, use_pool, liveness_scratch, u32_pair(sid, stamp), u32_pair(q_blk, q_cidx), u32_pair(n_blks, 0u32)) {
+                    copy_elide[ci] = 1u32;
+                    surv_cnt = surv_cnt + 1u32;
                 }
-                ci = ci + 1;
+                cp = links[copy_next_off + ci];
             }
 
             // Now reject any surviving copy where ANY borrow of `srow` is still live at `crow`.
-            if any_surviving && n_borrows != 0u32 {
-                var bid = 0u32;
-                while bid < n_borrows {
-                    if borrow_src[bid] == sid {
-                        let brow = borrow_rows[bid];
-                        let bri = row_index(brow);
-                        let b_def_blk = ctx[rblk_off + bri];
-                        let b_def_cidx = ctx[cidx_off + bri];
-                        stamp = stamp + 1;
-                        ce_mark_live_out(sl_ctx, borrow_use_heads, use_pool, u32_pair(bid, b_def_blk), u32_pair(b_def_cidx, stamp), liveness_scratch);
-                        ci = 0u32;
-                        while ci < copy_rows.length {
-                            if copy_elide[ci] != 0u32 && tape[copy_rows[ci] + 1] == srow {
-                                let cri = row_index(copy_rows[ci]);
-                                let q_blk = ctx[rblk_off + cri];
-                                let q_cidx = ctx[cidx_off + cri];
-                                if ce_is_live_after(borrow_use_heads, use_pool, liveness_scratch, u32_pair(bid, stamp), u32_pair(q_blk, q_cidx), u32_pair(n_blks, 1u32)) {
-                                    copy_elide[ci] = 0u32;
-                                }
+            if surv_cnt != 0u32 && n_borrows != 0u32 {
+                var bp = links[borrow_head_off + sid];
+                while bp != 0u32 && surv_cnt != 0u32 {
+                    let bid = bp - 1u32;
+                    let brow = borrow_rows[bid];
+                    let bri = row_index(brow);
+                    let b_def_blk = ctx[rblk_off + bri];
+                    let b_def_cidx = ctx[cidx_off + bri];
+                    stamp = stamp + 1;
+                    ce_mark_live_out(sl_ctx, borrow_use_heads, use_pool, u32_pair(bid, b_def_blk), u32_pair(b_def_cidx, stamp), liveness_scratch);
+                    var cp2 = cp_head;
+                    while cp2 != 0u32 {
+                        let ci = cp2 - 1u32;
+                        if copy_elide[ci] != 0u32 {
+                            let cri = row_index(copy_rows[ci]);
+                            let q_blk = ctx[rblk_off + cri];
+                            let q_cidx = ctx[cidx_off + cri];
+                            if ce_is_live_after(borrow_use_heads, use_pool, liveness_scratch, u32_pair(bid, stamp), u32_pair(q_blk, q_cidx), u32_pair(n_blks, 1u32)) {
+                                copy_elide[ci] = 0u32;
+                                surv_cnt = surv_cnt - 1u32;
                             }
-                            ci = ci + 1;
                         }
+                        cp2 = links[copy_next_off + ci];
                     }
-                    bid = bid + 1;
+                    bp = links[borrow_next_off + bid];
                 }
             }
         }
@@ -861,7 +895,7 @@ fn elide_ro_agg_copies(tape: Words, module: Words, result_in: U32, dbg: Words) -
             let callee_ro = (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_RO_AGG) != 0u32;
             let callee_arity = module[callee + MOD_FN_ARITY];
             let callee_agg_ret = module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
-                is_aggregate_repr(module, module[callee + MOD_FN_RETURN_TYPE]);
+                fn_uses_sret(module, callee);
             var sret_dst = 0u32;
             if callee_agg_ret {
                 var a2 = tape[r + 2];

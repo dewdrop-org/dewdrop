@@ -1,3 +1,34 @@
+// Fast check for canonical `{"name":"<literal>"...}` rows without full JSON re-parsing:
+// returns 1 = definite match, 0 = definite mismatch, 2 = non-canonical (fallback to JSON parse).
+local fn pm_fast_row_name_match(rows: &Array<U8>, start: U32, end: U32, name: &Array<U8>) -> U32 {
+    returns(r => r <= 2u32)
+    if end <= start || end - start < 10u32 { return 2u32; }
+    // Check `{"name":"` prefix (9 bytes)
+    if rows[start] != b'{' || rows[start + 1u32] != b'"' || rows[start + 2u32] != b'n' ||
+        rows[start + 3u32] != b'a' || rows[start + 4u32] != b'm' || rows[start + 5u32] != b'e' ||
+        rows[start + 6u32] != b'"' || rows[start + 7u32] != b':' || rows[start + 8u32] != b'"' {
+        return 2u32;
+    }
+    var p = start + 9u32;
+    while p < end && rows[p] != b'"' {
+        invariant p <= end
+        decreases end - p
+        if rows[p] == b'\\' { return 2u32; }
+        p = p + 1u32;
+    }
+    if p >= end { return 2u32; }
+    let vlen = p - (start + 9u32);
+    if vlen != name.length { return 0u32; }
+    var i = 0u32;
+    while i < vlen {
+        invariant i <= vlen
+        decreases vlen - i
+        if rows[start + 9u32 + i] != name[i] { return 0u32; }
+        i = i + 1u32;
+    }
+    1u32
+}
+
 fn pm_find(rows: &Array<U8>, name: &Array<U8>, out: &Array<U8>) -> Bool {
     let rlen = rows.length;
     var pos = 0u32;
@@ -5,9 +36,16 @@ fn pm_find(rows: &Array<U8>, name: &Array<U8>, out: &Array<U8>) -> Bool {
     while pos < rlen {
         prove pos < rlen
         let end = cli_buf_find_byte(rows, 0u8, pos);
-        cli_buf_clear(&row);
-        cli_buf_append_slice(&row, rows, pos, end);
-        if pm_named_row(&row, name) { cli_buf_append(out, &row); return true; }
+        let fast = pm_fast_row_name_match(rows, pos, end, name);
+        if fast == 1u32 {
+            cli_buf_append_slice(out, rows, pos, end);
+            return true;
+        }
+        if fast == 2u32 {
+            cli_buf_clear(&row);
+            cli_buf_append_slice(&row, rows, pos, end);
+            if pm_named_row(&row, name) { cli_buf_append(out, &row); return true; }
+        }
         pos = end + 1;
     }
     false
@@ -81,7 +119,101 @@ struct Install {
 
 struct Decisions {
     plan: &Array<U8>
-        trace: &Array<U8>
+    trace: &Array<U8>
+    ver_keys: &Array<U8>
+    ver_deps: &Array<U8>
+    ver_spans: &Array<U32>
+    ver_ht: &Array<U32>
+}
+
+local fn pm_ver_cache_grow(d: Decisions) -> Unit {
+    let old_cap = d.ver_ht.length;
+    let new_cap = if old_cap == 0u32 { 64u32 } else { old_cap * 2u32 };
+    let fresh: Array<U32> = [];
+    var i = 0u32;
+    while i < new_cap {
+        invariant i <= new_cap
+        decreases new_cap - i
+        fresh.push(0u32);
+        i = i + 1u32;
+    }
+    let mask = new_cap - 1u32;
+    let n = d.ver_spans.length / 4u32;
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let ks = d.ver_spans[i * 4u32];
+        let ke = d.ver_spans[i * 4u32 + 1u32];
+        var slot = pm_hash_slice(d.ver_keys, ks, ke) & mask;
+        while fresh[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        fresh[slot] = i + 1u32;
+        i = i + 1u32;
+    }
+    let _ = d.ver_ht.truncate(0u32);
+    i = 0u32;
+    while i < new_cap {
+        invariant i <= new_cap
+        decreases new_cap - i
+        d.ver_ht.push(fresh[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn pm_ver_cache_lookup(d: Decisions, row: &Array<U8>, out_deps: &Array<U8>) -> Bool {
+    let cap = d.ver_ht.length;
+    if cap == 0u32 { return false; }
+    let mask = cap - 1u32;
+    let n = d.ver_spans.length / 4u32;
+    var slot = pm_hash_slice(row, 0u32, row.length) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let ent = d.ver_ht[slot];
+        if ent == 0u32 { return false; }
+        let idx = ent - 1u32;
+        if idx < n && pm_slice_eq_buf(d.ver_keys, d.ver_spans[idx * 4u32], d.ver_spans[idx * 4u32 + 1u32], row) {
+            let ds = d.ver_spans[idx * 4u32 + 2u32];
+            let de = d.ver_spans[idx * 4u32 + 3u32];
+            cli_buf_append_slice(out_deps, d.ver_deps, ds, de);
+            return true;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    false
+}
+
+local fn pm_ver_cache_insert(d: Decisions, row: &Array<U8>, deps: &Array<U8>) -> Unit {
+    let n = d.ver_spans.length / 4u32;
+    if d.ver_ht.length == 0u32 || (n + 1u32) * 2u32 >= d.ver_ht.length {
+        pm_ver_cache_grow(d);
+    }
+    let cap = d.ver_ht.length;
+    let mask = cap - 1u32;
+    var slot = pm_hash_slice(row, 0u32, row.length) & mask;
+    var probes = 0u32;
+    while probes < cap && d.ver_ht[slot] != 0u32 {
+        invariant probes <= cap
+        decreases cap - probes
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    if probes >= cap { return; }
+    let ks = d.ver_keys.length;
+    cli_buf_append(d.ver_keys, row);
+    let ke = d.ver_keys.length;
+    let ds = d.ver_deps.length;
+    cli_buf_append(d.ver_deps, deps);
+    let de = d.ver_deps.length;
+    d.ver_spans.push(ks);
+    d.ver_spans.push(ke);
+    d.ver_spans.push(ds);
+    d.ver_spans.push(de);
+    d.ver_ht[slot] = n + 1u32;
 }
 
 enum Resolution { Found; Conflict; Failed }
@@ -484,7 +616,7 @@ fn pm_supply(ctx: Install, specs: &Array<U8>, i: U32, queue: &Array<U8>) -> Bool
         let blob: Array<U8> = [];
         let row: Array<U8> = [];
         let empty: Array<U8> = [];
-        if !read_path(&spec, &blob, 268435456) || !pm_install_blob(ctx.root, ctx.work, &blob, &row, &empty) { return false; }
+        if !read_path(&spec, &blob, PkgLimit) || !pm_install_blob(ctx.root, ctx.work, &blob, &row, &empty) { return false; }
         let t: Array<U32> = [];
         if !pm_parse(&row, &t) { return false; }
         let name = pm_text(&row, &t, 0, "name");
@@ -532,12 +664,23 @@ fn pm_install(ctx: Install, specs: &Array<U8>) -> Bool {
     if !pm_seed_old(ctx, no_declarations, &queue, &output, &names) { return false; }
     let plan: Array<U8> = [];
     let trace: Array<U8> = [];
+    let ver_keys: Array<U8> = [];
+    let ver_deps: Array<U8> = [];
+    let ver_spans: Array<U32> = [];
+    let ver_ht: Array<U32> = [];
     var attempts = 0u32;
     while attempts < 4096 {
         invariant attempts <= 4096u32
         decreases 4096u32 - attempts
         cli_buf_clear(&trace);
-        let decisions = Decisions::{ plan: &plan; trace: &trace };
+        let decisions = Decisions::{
+            plan: &plan;
+            trace: &trace;
+            ver_keys: &ver_keys;
+            ver_deps: &ver_deps;
+            ver_spans: &ver_spans;
+            ver_ht: &ver_ht
+        };
         match pm_attempt(ctx, decisions, queue, output, names, modules) {
             Found => { cli_write_stdout_str("Installed dependencies; wrote dew.lock\n"); return true; }
             Failed => { return false; }
@@ -587,7 +730,10 @@ fn pm_attempt(ctx: Install, decisions: Decisions, queue: Array<U8>, output: Arra
         }
         cli_buf_clear(&deps);
         cli_buf_clear(&unused);
-        if !pm_verify_row(ctx.root, &row, &deps, &unused) { let _ = pm_error("locked package verification failed"); return Resolution::Failed; }
+        if !pm_ver_cache_lookup(decisions, &row, &deps) {
+            if !pm_verify_row(ctx.root, &row, &deps, &unused) { let _ = pm_error("locked package verification failed"); return Resolution::Failed; }
+            pm_ver_cache_insert(decisions, &row, &deps);
+        }
         cli_pack_push_bytes(&output, &row);
         cli_pack_push_bytes(&names, &name);
         cli_buf_append(&queue, &deps);

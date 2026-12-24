@@ -31,6 +31,11 @@ SCHEMA_FILE = SELF_HOST / "00_schema" / "ir_opcodes.dew"
 SOURCES_FILE = SELF_HOST / "sources.txt"
 BASELINE_FILE = ROOT / "scripts" / "ir_schema_baseline.json"
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from check_common import strip_comments_and_strings  # noqa: E402
+
 CATEGORIES = ("tape_op", "tape_ty", "module_field")
 
 REQUIRED_SCHEMA_PREFIXES = (
@@ -73,49 +78,6 @@ NAMED_MOD_ENUM_OFFSET_RE = re.compile(
 )
 
 CMP_OPS = ("==", "!=", "<=", ">=", "<", ">")
-
-
-def strip_comments_and_strings(src: str) -> str:
-    """Replace // comments, /* */ comments, and string/char literal bodies with spaces, preserving newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        c = src[i]
-        if c == "/" and i + 1 < n and src[i + 1] == "/":
-            while i < n and src[i] != "\n":
-                out.append(" ")
-                i += 1
-        elif c == "/" and i + 1 < n and src[i + 1] == "*":
-            out.append("  ")
-            i += 2
-            while i < n:
-                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    out.append("  ")
-                    i += 2
-                    break
-                out.append("\n" if src[i] == "\n" else " ")
-                i += 1
-        elif c in ('"', "'"):
-            q = c
-            out.append(" ")
-            i += 1
-            while i < n:
-                if src[i] == "\\" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if src[i + 1] == "\n" else " ")
-                    i += 2
-                    continue
-                if src[i] == q:
-                    out.append(" ")
-                    i += 1
-                    break
-                out.append("\n" if src[i] == "\n" else " ")
-                i += 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
 
 
 def find_balanced_bracket(text: str, open_idx: int) -> int:
