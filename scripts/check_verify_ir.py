@@ -488,6 +488,22 @@ fn expect_fail_staged(t: Words, result: U32, stage_flags: U32, want_reason: U32,
     0
 }
 
+fn expect_ok_staged_imms(t: Words, result: U32, stage_flags: U32, imms: Words, code_id: U32) -> U32 {
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if !verify_ssa_tape_staged_imms(t, &m, result, u32_pair(0u32, stage_flags), imms, &err) { return 100 + code_id; }
+    0
+}
+
+fn expect_fail_staged_imms(t: Words, result: U32, stage_flags: U32, imms: Words, want_reason: U32, want_row: U32, code_id: U32) -> U32 {
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if verify_ssa_tape_staged_imms(t, &m, result, u32_pair(0u32, stage_flags), imms, &err) { return 200 + code_id; }
+    if err[0] != want_reason { return 300 + code_id; }
+    if want_row != U32_MAX && err[1] != want_row { return 400 + code_id; }
+    0
+}
+
 // 19. Non-multiple-of-7 tape length
 fn case_19() -> U32 {
     let t: Array<U32> = [0, 0, 0, 0, 0, 0, 0, 1, 2];
@@ -1259,6 +1275,42 @@ fn case_50() -> U32 {
     expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50)
 }
 
+// 51. OP_MEM_LOAD TBAA tag validation (6 << MEM_TBAA_SHIFT passes, 7 << MEM_TBAA_SHIFT fails with VERIFY_ERR_BAD_TYPE)
+fn case_51() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let addr1 = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U64);
+    let ml_ok = push_row(&t1, OP_MEM_LOAD, addr1, 4u32 | (6u32 << MEM_TBAA_SHIFT), 0, TY_U32);
+    let rc1 = expect_ok(&t1, ml_ok, 51);
+    if rc1 != 0 { return rc1; }
+
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let addr2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U64);
+    let ml_bad = push_row(&t2, OP_MEM_LOAD, addr2, 4u32 | (7u32 << MEM_TBAA_SHIFT), 0, TY_U32);
+    expect_fail(&t2, ml_bad, VERIFY_ERR_BAD_TYPE, ml_bad, 51)
+}
+
+// 52. Post-liveness OP_VEC_SHUFFLE: valid 8-lane U16x8 mask 0xFFFF_FFFF passes,
+//     while missing `imms` entry fails with VERIFY_ERR_BAD_IMMEDIATE
+fn case_52() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let va = push_row(&t, OP_PARAM, 0, 0, 0, TY_U16X8);
+    let vb = push_row(&t, OP_PARAM, 1, 0, 0, TY_U16X8);
+    let sh = push_row(&t, OP_VEC_SHUFFLE, va, vb, 0, TY_U16X8);
+    let end = t.length;
+    t[va + 3] = 1; t[va + 4] = sh;
+    t[vb + 3] = 1; t[vb + 4] = sh;
+    t[sh + 3] = 1; t[sh + 4] = end;
+    let st = VERIFY_STAGE_LIVENESS | VERIFY_STAGE_EXACT_LIVENESS;
+    let imms_ok: Array<U32> = [sh, U32_MAX];
+    let rc1 = expect_ok_staged_imms(&t, sh, st, &imms_ok, 52);
+    if rc1 != 0 { return rc1; }
+    let imms_empty: Array<U32> = [];
+    expect_fail_staged_imms(&t, sh, st, &imms_empty, VERIFY_ERR_BAD_IMMEDIATE, sh, 52)
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -1310,6 +1362,8 @@ pub fn main() -> U32 {
     rc = case_48(); if rc != 0 { return rc; }
     rc = case_49(); if rc != 0 { return rc; }
     rc = case_50(); if rc != 0 { return rc; }
+    rc = case_51(); if rc != 0 { return rc; }
+    rc = case_52(); if rc != 0 { return rc; }
     0
 }
 """
@@ -1353,7 +1407,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 50/50 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
+    print("  [ok] 52/52 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):

@@ -845,14 +845,26 @@ fn ref_pow2_shift(words: U32) -> U32 {
     s
 }
 
-// Fold a fresh, non-escaping temporary `(&arr[idx]).field` / `(&arr[idx]).field = val`
-// on a power-of-two inline struct array (e.g., 8-word TapeItem) directly into
-// `guard.bounds(idx, wlen >> shift)` + `SVC_ARRAY_GET32`/`SVC_ARRAY_SET32`,
-// enabling loop slot-hoisting while preserving exact trap-70 OOB semantics.
+// Fold a syntactically fresh, non-escaping temporary `(&arr[idx]).field` /
+// `(&arr[idx]).field = val` on a power-of-two inline struct array (e.g., 8-word
+// TapeItem) directly into `guard.bounds(idx, wlen >> shift)` +
+// `SVC_ARRAY_GET32`/`SVC_ARRAY_SET32`, enabling loop slot-hoisting while
+// preserving exact trap-70 OOB semantics and `--debug-info=full` `.text` parity.
 // Returns `u32_pair(handle, widx)` if folded, or `0u64` otherwise.
 fn try_fold_temp_array_elem_ref(tape: Words, root_ref: U32, word_off: U32, width_words: U32, is_write: Bool) -> U64 {
     let r = unalias(tape, root_ref);
-    if r < TAPE_FIRST_ROW || r + TAPE_STRIDE != tape.length { return 0u64; }
+    let end = tape.length;
+    if r < TAPE_FIRST_ROW || r + TAPE_STRIDE > end { return 0u64; }
+    var scan = r + TAPE_STRIDE;
+    while end - scan >= TAPE_STRIDE {
+        invariant scan <= end
+        decreases end - scan
+        if tape[scan] != OP_DEBUG { return 0u64; }
+        let dlinks = debug_tape_link_mask(tape[scan + 1]);
+        if (dlinks & 32u32) != 0u32 && tape[scan + 5] == r { return 0u64; }
+        scan = scan + TAPE_STRIDE;
+    }
+    if scan != end { return 0u64; }
     if tape[r] != OP_RUNTIME_CALL || (tape[r + 1] & RUNTIME_SVC_MASK) != SVC_ARRAY_REF { return 0u64; }
     let a0 = tape[r + 2];
     if a0 < TAPE_FIRST_ROW || tape[a0] != OP_ARG_LINK { return 0u64; }
@@ -2326,8 +2338,10 @@ fn normalize_union_narrow_read(tape: Words, raw: U32, eff: U32, field_type: U32)
     raw
 }
 
-fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, value: U32, caller: U32) -> U32 {
+fn write_record_field_flags(module: Words, tape: Words, target: U64, value: U32, caller: U32, allow_fold: Bool) -> U32 {
     returns(r => r == 0u32)
+    let record_id = u32_low(target);
+    let field = u32_high(target);
     let storage = aggregate_storage(tape, record_id);
     let owner = u32_low(storage);
     let owner_is_ref = nominal_ref(tape[owner + 6]);
@@ -2374,12 +2388,24 @@ fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, va
         if owner_is_ref { assert(materialize_local(tape, value, module, caller)); }
         append_region(tape, u32_pair(owner, slot_offset), aggregate_storage(tape, value), aggregate_words(module, eff));
     } else if owner_is_ref {
-        ref_store_inline_field_fold(module, tape, caller, owner, rebrand_value(tape, value, eff), slot_offset);
+        let rval = rebrand_value(tape, value, eff);
+        if allow_fold {
+            ref_store_inline_field_fold(module, tape, caller, owner, rval, slot_offset);
+        } else {
+            ref_store_inline_field(module, tape, owner, rval, slot_offset);
+        }
     } else { store_inline_field(module, tape, owner, rebrand_value(tape, value, eff), slot_offset); }
     0
 }
 
-fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U32, writing: Bool) -> U32 {
+fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, value: U32, caller: U32) -> U32 {
+    returns(r => r == 0u32)
+    write_record_field_flags(module, tape, u32_pair(record_id, field), value, caller, false)
+}
+
+fn select_field_flags(module: Words, tape: Words, record_id: U32, name: U64, caller: U32, flags: U32) -> U32 {
+    let writing = (flags & 1u32) != 0u32;
+    let allow_fold = (flags & 2u32) != 0u32;
     let field = record_field(module, tape, record_id, name);
     if field == 0 { return 0; }
     prove field != 0u32
@@ -2409,7 +2435,12 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
             return value_node(tape, 48, root_ref, base_off + slot, field_type);
         }
         if fixed_bytes(eff) || fixed_array(eff) || inline_array_type(eff) { return 0; }
-        let loaded_ref = rebrand_value(tape, ref_load_inline_words_fold(module, tape, caller, root_ref, base_off + slot, eff), field_type);
+        let raw_ref_val = if allow_fold {
+            ref_load_inline_words_fold(module, tape, caller, root_ref, base_off + slot, eff)
+        } else {
+            ref_load_inline_words(module, tape, root_ref, base_off + slot, eff)
+        };
+        let loaded_ref = rebrand_value(tape, raw_ref_val, field_type);
         if shape_is_union(module, shape) && narrow_int_type(eff) {
             return normalize_union_narrow_read(tape, loaded_ref, eff, field_type);
         }
@@ -2479,6 +2510,12 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
     let value = tape[slot + 1];
     if low == 0 || tape[value] == OP_CONST { return value; }
     rebrand_value(tape, pair_inline_field(tape, low, tape[slot + 3], eff), field_type)
+}
+
+fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U32, writing: Bool) -> U32 {
+    let flags = if writing { 1u32 } else { 0u32 };
+    prove flags <= 1u32
+    select_field_flags(module, tape, record_id, name, caller, flags)
 }
 
 // --- Multi-register return classifier & frontend pack/unpack helpers ---
