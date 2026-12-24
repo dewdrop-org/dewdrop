@@ -45,6 +45,7 @@ def demand_groups_for_symbols(undef_symbols, *, host_tls=False, debugger_host=Fa
         (("ds_hash_", "ds_intern_", "ds_lru_"), "collections_hash"),
         (("ds_btree_", "ds_deque_", "ds_dsu_", "ds_fenwick_", "ds_heap_", "ds_trie_"), "collections_ordered"),
         (("ds_bitset_", "ds_bloom_", "ds_bsearch_", "ds_dedup_", "ds_is_sorted_", "ds_nth_", "ds_slotmap_", "ds_sort_"), "collections_bits_sort"),
+        (("ds_num_",), "numbers"),
     )
     for sym in undef_symbols:
         if not sym.startswith("ds_") or sym.startswith(core_prefixes):
