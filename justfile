@@ -758,6 +758,10 @@ check-lean: dew
 check-lean-smoke: dew
     {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --smoke
 
+# Verify the zero-AST direct-to-SSA state-machine K1 frontend (`fixtures/k1/`).
+check-k1: dew
+    {{ quote(PYTHON) }} scripts/check_k1.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
 # Formally verify all 99 self_host/ compiler modules with `--prove-strict` across x86_64 and wasm32.
 check-self-host-prove: self-host
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only

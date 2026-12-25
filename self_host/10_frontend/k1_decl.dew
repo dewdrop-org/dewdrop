@@ -1,0 +1,1305 @@
+// Direct-to-SSA K1 Frontend — Layer 10:
+// State-machine top-level declaration scanner (`k1_parse_unit`) and
+// type-layout / function-signature / compile-time global finalizer (`k1_finalize_fn_signatures`).
+//
+// Zero AST, zero recursion: every top-level construct (`ns`, `ns for T`, `use`, `type`,
+// `alias`, `either`, `fn`, `let`, `ability`, `impl`, `@attr`, `#if`) is scanned in a single
+// linear state machine directly into Dewdrop's `module` table and flat `k1_arena`.
+
+local const K1D_MAX_PARAMS: U32 = 32u32
+local const K1D_MAX_FIELDS: U32 = 128u32
+local const K1D_MAX_VARIANTS: U32 = 128u32
+
+// ============================================================================
+// Compile-time Constant Expression State Machine (for globals & array lengths)
+// ============================================================================
+
+local fn k1_const_op_prec(op: U32) -> U32 {
+    returns(p => p <= 7u32)
+    if op == K1OP_STAR || op == K1OP_SLASH || op == K1OP_PERCENT { return 7u32; }
+    if op == K1OP_PLUS || op == K1OP_MINUS { return 6u32; }
+    if op == K1OP_SHL || op == K1OP_SHR { return 5u32; }
+    if op == K1OP_AMP { return 4u32; }
+    if op == K1OP_CARET { return 3u32; }
+    if op == K1OP_PIPE { return 2u32; }
+    0u32
+}
+
+local fn k1_const_apply_bin(op: U32, a: U64, b: U64) -> U64 {
+    if op == K1OP_PLUS {
+        prove op == K1OP_PLUS
+        return a + b;
+    }
+    if op == K1OP_MINUS { return a - b; }
+    if op == K1OP_STAR { return a * b; }
+    if op == K1OP_SLASH { return if b == 0u64 { 0u64 } else { a / b }; }
+    if op == K1OP_PERCENT { return if b == 0u64 { 0u64 } else { a % b }; }
+    if op == K1OP_SHL { return a << (b & 63u64); }
+    if op == K1OP_SHR { return a >> (b & 63u64); }
+    if op == K1OP_AMP { return a & b; }
+    if op == K1OP_CARET { return a ^ b; }
+    if op == K1OP_PIPE { return a | b; }
+    0u64
+}
+
+// Evaluate a simple K1 constant integer expression `[start, end)` iteratively via shunting-yard.
+// Writes `[lo32, hi32, ok]` into `out`.
+fn k1_eval_const_int(start: U32, end: U32, module: Words, ns_hash: U32, out: Words) -> Bool {
+    returns(ok => !ok || start < end)
+    out[0] = 0u32; out[1] = 0u32; out[2] = 0u32;
+    if start >= end { return false; }
+    let val_lo: Array<U32> = [];
+    let val_hi: Array<U32> = [];
+    let ops: Array<U32> = [];
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    let nout: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    var cur = start;
+    var expect_val = true;
+    var neg_next = false;
+
+    while cur < end {
+        let tok = k1_scan_full(cur, end, &info);
+        if info[0] == K1TOK_EOF { break; }
+        let nxt = u32_high(tok);
+        if nxt <= cur || nxt > end { break; }
+        let kind = info[0];
+        let opk = info[1];
+
+        if expect_val {
+            if kind == K1TOK_OP && opk == K1OP_MINUS {
+                neg_next = !neg_next;
+                cur = nxt;
+                continue;
+            }
+            if kind == K1TOK_OP && opk == K1OP_LPAREN {
+                ops.push(K1OP_LPAREN);
+                cur = nxt;
+                continue;
+            }
+            var v = 0u64;
+            var got = false;
+            if kind == K1TOK_INT {
+                if k1_parse_int_lit(tok, &nout) {
+                    v = u32_pair(nout[0], nout[1]);
+                    got = true;
+                }
+            } else if kind == K1TOK_CHAR {
+                let ch = k1_parse_char_lit(tok);
+                if ch != U32_MAX { v = u64_from_u32(ch); got = true; }
+            } else if kind == K1TOK_IDENT {
+                if opk == K1KW_TRUE { v = 1u64; got = true; }
+                else if opk == K1KW_FALSE { v = 0u64; got = true; }
+                else {
+                    let sym = k1_find_sym(module, ns_hash, u32_low(tok), u32_high(tok), K1DK_GLOBAL);
+                    if sym != 0u32 {
+                        let kbase = k1_base_of(module);
+                        let gabs = kbase + module[sym + KSYM_META];
+                        if (module[gabs + KGLB_FLAGS] & KGLB_FLAG_EVALED) != 0u32 &&
+                            (module[gabs + KGLB_FLAGS] & KGLB_FLAG_CONST_ARR) == 0u32 {
+                            v = u32_pair(module[gabs + KGLB_VAL_LO], module[gabs + KGLB_VAL_HI]);
+                            got = true;
+                        }
+                    }
+                }
+            }
+            if !got { return false; }
+            if neg_next { v = 0u64 - v; neg_next = false; }
+            val_lo.push(u32_low(v));
+            val_hi.push(u32_high(v));
+            expect_val = false;
+            cur = nxt;
+            continue;
+        }
+
+        // Expect binary operator, `)`, or `: Type` ascription
+        if kind == K1TOK_OP && opk == K1OP_RPAREN {
+            while ops.length > 0u32 && ops[ops.length - 1u32] != K1OP_LPAREN {
+                let op = ops[ops.length - 1u32];
+                let _ = reset_words(&ops, ops.length - 1u32);
+                if val_lo.length < 2u32 { return false; }
+                let b = u32_pair(val_lo[val_lo.length - 1u32], val_hi[val_hi.length - 1u32]);
+                let _ = reset_words(&val_lo, val_lo.length - 1u32); let _ = reset_words(&val_hi, val_hi.length - 1u32);
+                let a = u32_pair(val_lo[val_lo.length - 1u32], val_hi[val_hi.length - 1u32]);
+                let _ = reset_words(&val_lo, val_lo.length - 1u32); let _ = reset_words(&val_hi, val_hi.length - 1u32);
+                let r = k1_const_apply_bin(op, a, b);
+                val_lo.push(u32_low(r)); val_hi.push(u32_high(r));
+            }
+            if ops.length > 0u32 && ops[ops.length - 1u32] == K1OP_LPAREN { let _ = reset_words(&ops, ops.length - 1u32); }
+            cur = nxt;
+            continue;
+        }
+        if kind == K1TOK_OP && opk == K1OP_COLON {
+            // Skip type ascription `: u32`
+            let tout: Array<U32> = [0u32, 0u32];
+            let _ = k1_parse_type(nxt, end, module, ns_hash, 0u32, &tout);
+            if tout[0] > cur { cur = tout[0]; continue; }
+            break;
+        }
+        let prec = if kind == K1TOK_OP { k1_const_op_prec(opk) } else { 0u32 };
+        if prec == 0u32 { break; }
+        while ops.length > 0u32 {
+            let top = ops[ops.length - 1u32];
+            if top == K1OP_LPAREN || k1_const_op_prec(top) < prec { break; }
+            let _ = reset_words(&ops, ops.length - 1u32);
+            if val_lo.length < 2u32 { return false; }
+            let b = u32_pair(val_lo[val_lo.length - 1u32], val_hi[val_hi.length - 1u32]);
+            let _ = reset_words(&val_lo, val_lo.length - 1u32); let _ = reset_words(&val_hi, val_hi.length - 1u32);
+            let a = u32_pair(val_lo[val_lo.length - 1u32], val_hi[val_hi.length - 1u32]);
+            let _ = reset_words(&val_lo, val_lo.length - 1u32); let _ = reset_words(&val_hi, val_hi.length - 1u32);
+            let r = k1_const_apply_bin(top, a, b);
+            val_lo.push(u32_low(r)); val_hi.push(u32_high(r));
+        }
+        ops.push(opk);
+        expect_val = true;
+        cur = nxt;
+    }
+
+    while ops.length > 0u32 {
+        let op = ops[ops.length - 1u32];
+        let _ = reset_words(&ops, ops.length - 1u32);
+        if op == K1OP_LPAREN { continue; }
+        if val_lo.length < 2u32 { return false; }
+        let b = u32_pair(val_lo[val_lo.length - 1u32], val_hi[val_hi.length - 1u32]);
+        let _ = reset_words(&val_lo, val_lo.length - 1u32); let _ = reset_words(&val_hi, val_hi.length - 1u32);
+        let a = u32_pair(val_lo[val_lo.length - 1u32], val_hi[val_hi.length - 1u32]);
+        let _ = reset_words(&val_lo, val_lo.length - 1u32); let _ = reset_words(&val_hi, val_hi.length - 1u32);
+        let r = k1_const_apply_bin(op, a, b);
+        val_lo.push(u32_low(r)); val_hi.push(u32_high(r));
+    }
+    if val_lo.length != 1u32 { return false; }
+    out[0] = val_lo[0];
+    out[1] = val_hi[0];
+    out[2] = 1u32;
+    true
+}
+
+// ============================================================================
+// Stage 1: State-Machine Top-Level Unit Scanner (`k1_parse_unit`)
+// ============================================================================
+
+local fn k1d_skip_delim(tok: U64, limit: U32) -> U32 {
+    let op = k1_op_id(tok);
+    prove op <= K1OP_SLASH
+    var res = u32_high(tok);
+    if op == K1OP_LPAREN { res = k1_skip_balanced(tok, limit, 40u32, 41u32); }
+    else if op == K1OP_LBRACKET { res = k1_skip_balanced(tok, limit, 91u32, 93u32); }
+    else if op == K1OP_LBRACE { res = k1_skip_balanced(tok, limit, 123u32, 125u32); }
+    if res > limit { limit } else { res }
+}
+
+// Parse annotations `@inline`, `@inline:never`, `@cold`, `@test`, `@mutable`, `@extern`, `@export`, etc.
+// Updates `attr_out[0]` (fn attrs) and `attr_out[1]` (global flags). Returns next byte offset.
+local fn k1d_parse_attr(at_tok: U64, limit: U32, attr_out: Words) -> U32 {
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    var cur = u32_high(at_tok);
+    let name = k1_scan_full(cur, limit, &info);
+    let k = info[0];
+    if k != K1TOK_IDENT {
+        prove k != K1TOK_IDENT
+        return cur;
+    }
+    cur = u32_high(name);
+    var is_inline = feature_word(name, "inline");
+    if feature_word(name, "cold") { attr_out[0] = attr_out[0] | KFN_ATTR_COLD; }
+    else if feature_word(name, "test") { attr_out[0] = attr_out[0] | KFN_ATTR_TEST; }
+    else if feature_word(name, "extern") { attr_out[0] = attr_out[0] | KFN_ATTR_EXTERN; }
+    else if feature_word(name, "export") { attr_out[0] = attr_out[0] | KFN_ATTR_EXPORT; }
+    else if feature_word(name, "mutable") { attr_out[1] = attr_out[1] | KGLB_FLAG_MUTABLE; }
+
+    // Optional `:variant` (e.g., `@inline:never`, `@test:runtime`)
+    let nxt = k1_scan_full(cur, limit, &info);
+    if info[0] == K1TOK_OP && info[1] == K1OP_COLON && (info[2] & K1F_WS) == 0u32 {
+        let sub = k1_scan_full(u32_high(nxt), limit, &info);
+        if info[0] == K1TOK_IDENT {
+            if is_inline && feature_word(sub, "never") {
+                attr_out[0] = attr_out[0] | KFN_ATTR_NOINLINE;
+                is_inline = false;
+            }
+            cur = u32_high(sub);
+        }
+    }
+    if is_inline { attr_out[0] = attr_out[0] | KFN_ATTR_INLINE; }
+
+    // Optional `(...)` argument list
+    let p = k1_scan_full(cur, limit, &info);
+    if info[0] == K1TOK_OP && info[1] == K1OP_LPAREN && (info[2] & K1F_WS) == 0u32 {
+        cur = k1_skip_balanced(p, limit, 40u32, 41u32);
+    }
+    cur
+}
+
+// Find end of a top-level expression initializer (for global `let` or `alias`) up to newline / next top-level decl.
+local fn k1d_find_line_expr_end(start: U32, limit: U32) -> U32 {
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    var cur = start;
+    var first = true;
+    prove first
+    while cur < limit {
+        decreases limit - cur
+        let tok = k1_scan_full(cur, limit, &info);
+        if info[0] == K1TOK_EOF { return limit; }
+        if !first && (info[2] & K1F_NL) != 0u32 {
+            // Stop at newline unless line continues with a binary operator or `.`
+            let is_cont = (info[0] == K1TOK_OP && (info[1] == K1OP_PLUS || info[1] == K1OP_PIPE ||
+                info[1] == K1OP_DOT || info[1] == K1OP_EQEQ || info[1] == K1OP_QUESTION)) ||
+                (info[0] == K1TOK_IDENT && (info[1] == K1KW_AND || info[1] == K1KW_OR || info[1] == K1KW_ELSE));
+            if !is_cont { return cur; }
+        }
+        if info[0] == K1TOK_OP && (info[1] == K1OP_SEMI || info[1] == K1OP_RBRACE) {
+            return cur;
+        }
+        let nxt = k1d_skip_delim(tok, limit);
+        if nxt <= cur || nxt > limit { return limit; }
+        cur = nxt;
+        first = false;
+    }
+    limit
+}
+
+fn k1_parse_unit(
+    file_span: U64,
+    module: Words,
+    k1_arena: Words,
+    mode_target: U64,
+    debug_profile: U32,
+    locality: Words
+) -> U32 {
+    let file_start = u32_low(file_span);
+    let limit = u32_high(file_span);
+    prove u32_pair(file_start, limit) == file_span
+    k1_arena_ensure_init(k1_arena, file_span, mode_target, debug_profile);
+
+    // Explicit namespace/impl brace stack (zero recursion!)
+    let ns_prev_hash: Array<U32> = [];
+    let ns_prev_for_s: Array<U32> = [];
+    let ns_prev_for_e: Array<U32> = [];
+    let attr_buf: Array<U32> = [0u32, 0u32];
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+
+    var cur = file_start;
+    while cur < limit {
+        let tok = k1_scan_full(cur, limit, &info);
+        if info[0] == K1TOK_EOF { break; }
+        let kind = info[0];
+        let op_or_kw = info[1];
+        let tok_e = u32_high(tok);
+
+        // Close a `ns { ... }` or `impl { ... }` block
+        if kind == K1TOK_OP && op_or_kw == K1OP_RBRACE {
+            if ns_prev_hash.length > 0u32 {
+                let top = ns_prev_hash.length - 1u32;
+                k1_arena[KS_NS_CUR_HASH] = ns_prev_hash[top];
+                k1_arena[KS_CUR_NS_FOR_S] = ns_prev_for_s[top];
+                k1_arena[KS_CUR_NS_FOR_E] = ns_prev_for_e[top];
+                let _ = reset_words(&ns_prev_hash, top);
+                let _ = reset_words(&ns_prev_for_s, top);
+                let _ = reset_words(&ns_prev_for_e, top);
+            }
+            attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+            cur = tok_e;
+            continue;
+        }
+
+        // Skip stray semicolons
+        if kind == K1TOK_OP && op_or_kw == K1OP_SEMI {
+            cur = tok_e;
+            continue;
+        }
+
+        // Annotations `@...`
+        if kind == K1TOK_OP && op_or_kw == K1OP_AT {
+            let nxt = k1d_parse_attr(tok, limit, &attr_buf);
+            if nxt <= cur { cur = tok_e; } else { cur = nxt; }
+            continue;
+        }
+
+        // Compile-time directives `#if`, `#static`, `#meta`
+        if kind == K1TOK_OP && op_or_kw == K1OP_HASH {
+            let kw = k1_scan_full(tok_e, limit, &info);
+            if info[0] == K1TOK_IDENT && info[1] == K1KW_IF {
+                // Skip `#if k1/test ...` blocks; allow `#if k1/platform-posix` / `#if k1/platform-linux`
+                var p = u32_high(kw);
+                var skip_block = false;
+                var cond_tok = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_IDENT && feature_word(cond_tok, "k1") {
+                    let sl = k1_scan_full(u32_high(cond_tok), limit, &info);
+                    if info[0] == K1TOK_OP && info[1] == K1OP_SLASH {
+                        let sub = k1_scan_full(u32_high(sl), limit, &info);
+                        if feature_word(sub, "test") || feature_word(sub, "debug") || feature_word(sub, "platform-macos") || feature_word(sub, "platform-wasi") {
+                            skip_block = true;
+                        }
+                        p = u32_high(sub);
+                    }
+                }
+                if skip_block {
+                    // Skip the gated declaration/block
+                    let nt = k1_scan_full(p, limit, &info);
+                    var sp = u32_high(nt);
+                    while sp < limit {
+                        let t2 = k1_scan_full(sp, limit, &info);
+                        if info[0] == K1TOK_EOF { sp = limit; break; }
+                        if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                            sp = k1_skip_balanced(t2, limit, 123u32, 125u32);
+                            break;
+                        }
+                        let n2 = u32_high(t2);
+                        if n2 <= sp { break; }
+                        sp = n2;
+                    }
+                    cur = sp;
+                    attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                    continue;
+                }
+                cur = p;
+                continue;
+            }
+            cur = k1d_find_line_expr_end(tok_e, limit);
+            attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+            continue;
+        }
+
+        // Top-level keyword declarations
+        if kind == K1TOK_IDENT {
+            // `use path [as alias]`
+            if op_or_kw == K1KW_USE {
+                cur = k1_skip_to_eol(tok_e, limit);
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+
+            // `ns name { ... }` / `ns for Type { ... }` / `ns name`
+            if op_or_kw == K1KW_NS {
+                var p = tok_e;
+                let t1 = k1_scan_full(p, limit, &info);
+                var is_for = false;
+                var for_s = 0u32;
+                var for_e = 0u32;
+                var new_ns_hash = k1_arena[KS_NS_CUR_HASH];
+                if info[0] == K1TOK_IDENT && info[1] == K1KW_FOR {
+                    is_for = true;
+                    let tname = k1_scan_full(u32_high(t1), limit, &info);
+                    for_s = u32_low(tname);
+                    for_e = u32_high(tname);
+                    p = for_e;
+                    new_ns_hash = if new_ns_hash == 0u32 { k1_span_hash(for_s, for_e) } else { k1_hash_combine(new_ns_hash, for_s, for_e) };
+                } else if info[0] == K1TOK_IDENT {
+                    // Path `a/b/c`
+                    var seg = t1;
+                    new_ns_hash = if new_ns_hash == 0u32 { k1_span_hash(u32_low(seg), u32_high(seg)) }
+                        else { k1_hash_combine(new_ns_hash, u32_low(seg), u32_high(seg)) };
+                    p = u32_high(seg);
+                    while p < limit && source_byte(p) == 47u32 && p + 1u32 < limit && k1_is_alpha(source_byte(p + 1u32)) {
+                        seg = k1_scan(p + 1u32, limit);
+                        new_ns_hash = k1_hash_combine(new_ns_hash, u32_low(seg), u32_high(seg));
+                        p = u32_high(seg);
+                    }
+                }
+                let brace = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                    ns_prev_hash.push(k1_arena[KS_NS_CUR_HASH]);
+                    ns_prev_for_s.push(k1_arena[KS_CUR_NS_FOR_S]);
+                    ns_prev_for_e.push(k1_arena[KS_CUR_NS_FOR_E]);
+                    k1_arena[KS_NS_CUR_HASH] = new_ns_hash;
+                    if is_for {
+                        k1_arena[KS_CUR_NS_FOR_S] = for_s;
+                        k1_arena[KS_CUR_NS_FOR_E] = for_e;
+                    }
+                    cur = u32_high(brace);
+                } else {
+                    // File-wide `ns name`
+                    k1_arena[KS_NS_CUR_HASH] = new_ns_hash;
+                    cur = p;
+                }
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+
+            // `ability Name { ... }` (skip body cleanly; impls register methods directly)
+            if op_or_kw == K1KW_ABILITY {
+                var p = tok_e;
+                while p < limit {
+                    let t = k1_scan_full(p, limit, &info);
+                    if info[0] == K1TOK_EOF { p = limit; break; }
+                    if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                        p = k1_skip_balanced(t, limit, 123u32, 125u32);
+                        break;
+                    }
+                    let nxt = u32_high(t);
+                    if nxt <= p { break; }
+                    p = nxt;
+                }
+                cur = p;
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+
+            // `impl [Ability for] Type { ... }`
+            if op_or_kw == K1KW_IMPL {
+                var p = tok_e;
+                var target_s = 0u32;
+                var target_e = 0u32;
+                var saw_for = false;
+                while p < limit {
+                    let t = k1_scan_full(p, limit, &info);
+                    if info[0] == K1TOK_EOF { p = limit; break; }
+                    if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                        ns_prev_hash.push(k1_arena[KS_NS_CUR_HASH]);
+                        ns_prev_for_s.push(k1_arena[KS_CUR_NS_FOR_S]);
+                        ns_prev_for_e.push(k1_arena[KS_CUR_NS_FOR_E]);
+                        if target_s < target_e {
+                            k1_arena[KS_CUR_NS_FOR_S] = target_s;
+                            k1_arena[KS_CUR_NS_FOR_E] = target_e;
+                        }
+                        p = u32_high(t);
+                        break;
+                    }
+                    if info[0] == K1TOK_IDENT && info[1] == K1KW_FOR {
+                        saw_for = true;
+                        let ty_t = k1_scan_full(u32_high(t), limit, &info);
+                        if info[0] == K1TOK_IDENT {
+                            target_s = u32_low(ty_t);
+                            target_e = u32_high(ty_t);
+                        }
+                    } else if !saw_for && info[0] == K1TOK_IDENT && target_s == 0u32 {
+                        target_s = u32_low(t);
+                        target_e = u32_high(t);
+                    }
+                    let nxt = k1d_skip_delim(t, limit);
+                    if nxt <= p { break; }
+                    p = nxt;
+                }
+                cur = p;
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+
+            // `type Name = ...` or `alias Name = ...`
+            if op_or_kw == K1KW_TYPE || op_or_kw == K1KW_ALIAS {
+                let is_alias = op_or_kw == K1KW_ALIAS;
+                let name_tok = k1_scan_full(tok_e, limit, &info);
+                if info[0] != K1TOK_IDENT { cur = tok_e; continue; }
+                var p = u32_high(name_tok);
+                // Optional generic type params `[t, u]`
+                let mb = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_LBRACKET {
+                    p = k1_skip_balanced(mb, limit, 91u32, 93u32);
+                }
+                let eq = k1_scan_full(p, limit, &info);
+                if info[0] != K1TOK_OP || info[1] != K1OP_EQ {
+                    cur = p;
+                    attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                    continue;
+                }
+                p = u32_high(eq);
+                let rhs = k1_scan_full(p, limit, &info);
+                let ns_h = k1_arena[KS_NS_CUR_HASH];
+
+                if !is_alias && info[0] == K1TOK_IDENT && info[1] == K1KW_EITHER {
+                    // `type Name = either[(u8)] { ... }`
+                    var ep = u32_high(rhs);
+                    var tag_s = 0u32;
+                    var tag_e = 0u32;
+                    let maybe_lp = k1_scan_full(ep, limit, &info);
+                    if info[0] == K1TOK_OP && info[1] == K1OP_LPAREN {
+                        let cl = k1_skip_balanced(maybe_lp, limit, 40u32, 41u32);
+                        tag_s = u32_high(maybe_lp);
+                        tag_e = if cl > tag_s { cl - 1u32 } else { tag_s };
+                        ep = cl;
+                    }
+                    let lb = k1_scan_full(ep, limit, &info);
+                    var body_s = ep;
+                    var body_e = ep;
+                    if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                        let cl = k1_skip_balanced(lb, limit, 123u32, 125u32);
+                        body_s = u32_high(lb);
+                        body_e = if cl > body_s { cl - 1u32 } else { body_s };
+                        ep = cl;
+                    }
+                    let trow = module.length;
+                    let _ = store_declaration(
+                        module,
+                        name_tok,
+                        u32_pair(0u32, MOD_KIND_ENUM),
+                        u32_pair(0u32, 0u32),
+                        u32_pair(tag_s, tag_e),
+                        u32_pair(body_s, body_e)
+                    );
+                    locality.push(trow | LOC_LOCAL_DECL_BIT);
+                    locality.push(0u32);
+                    locality.push(0u32);
+                    locality.push(trow | 1073741824u32);
+                    locality.push(DECL_EXTRA_K1_FN);
+                    locality.push(0u32);
+                    let tmeta = k1_arena_push_type(k1_arena, u32_pair(trow, K1DK_ENUM), ns_h, name_tok, u32_pair(body_s, body_e), u32_pair(tag_s, tag_e));
+                    let _ = k1_arena_push_sym(k1_arena, ns_h, name_tok, K1DK_ENUM, trow, tmeta);
+                    cur = ep;
+                    attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                    continue;
+                }
+
+                // Optional `packed` / `union` before `{ ... }`
+                var struct_brace = rhs;
+                if !is_alias && info[0] == K1TOK_IDENT && (info[1] == K1KW_PACKED || info[1] == K1KW_UNION) {
+                    struct_brace = k1_scan_full(u32_high(rhs), limit, &info);
+                }
+                if !is_alias && info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                    let cl = k1_skip_balanced(struct_brace, limit, 123u32, 125u32);
+                    let body_s = u32_high(struct_brace);
+                    let body_e = if cl > body_s { cl - 1u32 } else { body_s };
+                    let trow = module.length;
+                    let _ = store_declaration(
+                        module,
+                        name_tok,
+                        u32_pair(0u32, MOD_KIND_STRUCT),
+                        u32_pair(0u32, 0u32),
+                        u32_pair(0u32, 0u32),
+                        u32_pair(body_s, body_e)
+                    );
+                    locality.push(trow | LOC_LOCAL_DECL_BIT);
+                    locality.push(0u32);
+                    locality.push(0u32);
+                    locality.push(trow | 1073741824u32);
+                    locality.push(DECL_EXTRA_K1_FN);
+                    locality.push(0u32);
+                    let tmeta = k1_arena_push_type(k1_arena, u32_pair(trow, K1DK_STRUCT), ns_h, name_tok, u32_pair(body_s, body_e), 0u64);
+                    let _ = k1_arena_push_sym(k1_arena, ns_h, name_tok, K1DK_STRUCT, trow, tmeta);
+                    cur = cl;
+                    attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                    continue;
+                }
+
+                // Type alias `alias N = T` or `type N = ExistingType`
+                let line_e = k1d_find_line_expr_end(p, limit);
+                let tmeta = k1_arena_push_type(k1_arena, u32_pair(0u32, K1DK_ALIAS), ns_h, name_tok, u32_pair(p, line_e), 0u64);
+                let _ = k1_arena_push_sym(k1_arena, ns_h, name_tok, K1DK_ALIAS, 0u32, tmeta);
+                cur = line_e;
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+
+            // Global `let NAME: TYPE = INIT`
+            if op_or_kw == K1KW_LET {
+                let gname = k1_scan_full(tok_e, limit, &info);
+                if info[0] != K1TOK_IDENT { cur = tok_e; continue; }
+                var p = u32_high(gname);
+                var ty_s = 0u32;
+                var ty_e = 0u32;
+                let col = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_COLON {
+                    ty_s = u32_high(col);
+                    var sp = ty_s;
+                    while sp < limit {
+                        let st = k1_scan_full(sp, limit, &info);
+                        if info[0] == K1TOK_EOF { break; }
+                        if info[0] == K1TOK_OP && info[1] == K1OP_EQ {
+                            ty_e = u32_low(st);
+                            p = u32_high(st);
+                            break;
+                        }
+                        let sn = k1d_skip_delim(st, limit);
+                        if sn <= sp { break; }
+                        sp = sn;
+                    }
+                } else if info[0] == K1TOK_OP && info[1] == K1OP_EQ {
+                    p = u32_high(col);
+                }
+                let init_e = k1d_find_line_expr_end(p, limit);
+                let ns_h = k1_arena[KS_NS_CUR_HASH];
+                let gmeta = k1_arena_push_global(k1_arena, ns_h, gname, u32_pair(ty_s, ty_e), u32_pair(p, init_e), attr_buf[1]);
+                let _ = k1_arena_push_sym(k1_arena, ns_h, gname, K1DK_GLOBAL, 0u32, gmeta);
+                cur = init_e;
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+
+            // `fn name[...](params)[: Ret] { body }`
+            if op_or_kw == K1KW_FN {
+                let fname = k1_scan_full(tok_e, limit, &info);
+                if info[0] != K1TOK_IDENT { cur = tok_e; continue; }
+                var p = u32_high(fname);
+                var tp_s = 0u32;
+                let mb = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_LBRACKET {
+                    tp_s = u32_high(mb);
+                    p = k1_skip_balanced(mb, limit, 91u32, 93u32);
+                }
+                // Optional `(context ...)` parameter list followed by main `(params)`
+                var param_s = p;
+                var param_e = p;
+                let lp = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_LPAREN {
+                    let cl = k1_skip_balanced(lp, limit, 40u32, 41u32);
+                    param_s = u32_high(lp);
+                    param_e = if cl > param_s { cl - 1u32 } else { param_s };
+                    p = cl;
+                }
+                // Optional return type `: RetType`
+                var ret_s = 0u32;
+                var ret_e = 0u32;
+                let after_p = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_COLON {
+                    ret_s = u32_high(after_p);
+                    var rp = ret_s;
+                    while rp < limit {
+                        let rt = k1_scan_full(rp, limit, &info);
+                        if info[0] == K1TOK_EOF { break; }
+                        if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                            ret_e = u32_low(rt);
+                            p = u32_low(rt);
+                            break;
+                        }
+                        if info[0] == K1TOK_IDENT && info[1] == K1KW_WHERE {
+                            ret_e = u32_low(rt);
+                            p = u32_low(rt);
+                            break;
+                        }
+                        if (info[2] & K1F_NL) != 0u32 && (attr_buf[0] & KFN_ATTR_EXTERN) != 0u32 {
+                            ret_e = rp;
+                            p = rp;
+                            break;
+                        }
+                        let rn = k1d_skip_delim(rt, limit);
+                        if rn <= rp { break; }
+                        rp = rn;
+                    }
+                }
+                // Skip optional `where ...` clause until `{`
+                while p < limit {
+                    let wt = k1_scan_full(p, limit, &info);
+                    if info[0] == K1TOK_EOF { break; }
+                    if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE { p = u32_low(wt); break; }
+                    if (attr_buf[0] & KFN_ATTR_EXTERN) != 0u32 && (info[2] & K1F_NL) != 0u32 { break; }
+                    let wn = k1d_skip_delim(wt, limit);
+                    if wn <= p { break; }
+                    p = wn;
+                }
+                var body_s = p;
+                var body_e = p;
+                let lb = k1_scan_full(p, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                    let cl = k1_skip_balanced(lb, limit, 123u32, 125u32);
+                    body_s = u32_high(lb);
+                    body_e = if cl > body_s { cl - 1u32 } else { body_s };
+                    p = cl;
+                }
+
+                // Skip `@test` functions during normal build (unless needed) and `@extern` stubs
+                if (attr_buf[0] & (KFN_ATTR_TEST | KFN_ATTR_EXTERN)) != 0u32 {
+                    cur = p;
+                    attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                    continue;
+                }
+
+                let ns_h = k1_arena[KS_NS_CUR_HASH];
+                let is_main = ns_h == 0u32 && k1_arena[KS_CUR_NS_FOR_S] == 0u32 && feature_word(fname, "main");
+                let fn_kind = if is_main || (attr_buf[0] & KFN_ATTR_EXPORT) != 0u32 { MOD_KIND_PUB } else { MOD_KIND_FN };
+                let frow = module.length;
+                let _ = store_declaration(
+                    module,
+                    fname,
+                    u32_pair(0u32, fn_kind),
+                    u32_pair(0u32, TY_UNIT),
+                    u32_pair(param_s, param_e),
+                    u32_pair(body_s, body_e)
+                );
+                if !is_main && (attr_buf[0] & KFN_ATTR_EXPORT) == 0u32 {
+                    locality.push(frow | LOC_LOCAL_DECL_BIT);
+                    locality.push(0u32);
+                    locality.push(0u32);
+                }
+                locality.push(frow | 1073741824u32);
+                locality.push(DECL_EXTRA_K1_FN);
+                locality.push(0u32);
+
+                let fmeta = k1_arena_push_fn(
+                    k1_arena,
+                    u32_pair(frow, attr_buf[0]),
+                    ns_h,
+                    u32_pair(param_s, param_e),
+                    u32_pair(ret_s, ret_e),
+                    u32_pair(body_s, body_e)
+                );
+                k1_arena[fmeta + KFN_IS_MAIN] = if is_main { 1u32 } else { 0u32 };
+                k1_arena[fmeta + KFN_TPARAMS_S] = tp_s;
+                if is_main { k1_arena[KS_MAIN_ROW] = frow; }
+                let _ = k1_arena_push_sym(k1_arena, ns_h, fname, K1DK_FN, frow, fmeta);
+                if k1_arena[KS_CUR_NS_FOR_S] < k1_arena[KS_CUR_NS_FOR_E] {
+                    let _ = k1_arena_push_method(
+                        k1_arena,
+                        u32_pair(k1_arena[KS_CUR_NS_FOR_S], k1_arena[KS_CUR_NS_FOR_E]),
+                        fname,
+                        frow,
+                        fmeta
+                    );
+                }
+
+                cur = p;
+                attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+                continue;
+            }
+        }
+
+        // Fallback: advance one token/delimiter
+        let nxt = k1d_skip_delim(tok, limit);
+        if nxt <= cur { cur = tok_e; } else { cur = nxt; }
+        attr_buf[0] = 0u32; attr_buf[1] = 0u32;
+    }
+    0u32
+}
+
+// ============================================================================
+// Stage 2: Type Layout, Signature, and Global Constant Finalizer
+// ============================================================================
+
+local fn k1d_finalize_struct(module: Words, abs_meta: U32) -> Unit {
+    let shape = module[abs_meta + KTYD_ROW];
+    if shape == 0u32 {
+        prove shape == 0u32
+        return;
+    }
+    if module[shape + MOD_FN_STATE] == 2u32 { return; }
+    let ns_h = module[abs_meta + KTYD_NS_HASH];
+    let body_s = module[abs_meta + KTYD_BODY_S];
+    let body_e = module[abs_meta + KTYD_BODY_E];
+
+    let fns: Array<U32> = [];
+    let fne: Array<U32> = [];
+    let fd_tys: Array<U32> = [];
+    let fk_tys: Array<U32> = [];
+    let tout: Array<U32> = [0u32, 0u32];
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+
+    var cur = body_s;
+    while cur < body_e && fns.length < K1D_MAX_FIELDS {
+        let ft = k1_scan_full(cur, body_e, &info);
+        if info[0] == K1TOK_EOF { break; }
+        if info[0] == K1TOK_OP && (info[1] == K1OP_COMMA || info[1] == K1OP_SEMI) {
+            cur = u32_high(ft);
+            continue;
+        }
+        // Skip field annotations `@...`
+        if info[0] == K1TOK_OP && info[1] == K1OP_AT {
+            let dummy: Array<U32> = [0u32, 0u32];
+            let nxt = k1d_parse_attr(ft, body_e, &dummy);
+            if nxt <= cur { break; }
+            cur = nxt;
+            continue;
+        }
+        if info[0] != K1TOK_IDENT { break; }
+        let after_ft = u32_high(ft);
+        let col = k1_scan_full(after_ft, body_e, &info);
+        if info[0] == K1TOK_OP && info[1] == K1OP_COLON {
+            let kty = k1_parse_type(u32_high(col), body_e, module, ns_h, 0u32, &tout);
+            if kty == 0u32 { break; }
+            fns.push(u32_low(ft));
+            fne.push(after_ft);
+            fk_tys.push(kty);
+            fd_tys.push(k1_ty_to_dew(module, kty));
+            let nxt = tout[0];
+            if nxt <= cur || nxt > body_e { break; }
+            cur = nxt;
+        } else {
+            // Bare-type shorthand `{ level, ... }` (field name == type name)
+            let kty = k1_parse_type(u32_low(ft), body_e, module, ns_h, 0u32, &tout);
+            if kty == 0u32 { break; }
+            fns.push(u32_low(ft));
+            fne.push(after_ft);
+            fk_tys.push(kty);
+            fd_tys.push(k1_ty_to_dew(module, kty));
+            let nxt = tout[0];
+            if nxt <= cur || nxt > body_e { break; }
+            cur = nxt;
+        }
+    }
+
+    let fields_base = module.length;
+    var words = 0u32;
+    var i = 0u32;
+    while i < fns.length {
+        decreases fns.length - i
+        let dty = fd_tys[i];
+        let eff = repr_type(module, dty);
+        if owned_array(eff) {
+            module[shape + MOD_FN_SIG_FLAGS] = module[shape + MOD_FN_SIG_FLAGS] | SHAPE_HAS_OWNED_ARRAY;
+        }
+        let w = k1_field_word_width(module, dty);
+        module.push(fns[i]);
+        module.push(fne[i]);
+        module.push(dty);
+        module.push(words);
+        words = words + w;
+        i = i + 1u32;
+    }
+    let end_len = module.length;
+    module[shape + MOD_FN_CALLS_HEAD] = fields_base;
+    module[shape + MOD_FN_ARITY] = fns.length;
+    module[shape + MOD_FN_FOLD_LO] = end_len;
+    module[shape + MOD_FN_CALLS_TAIL] = words;
+    module[shape + MOD_FN_INDEX] = 0u32;
+    module[shape + MOD_FN_BODY_STORE] = 0u32;
+    module[shape + MOD_FN_BODY_FLAGS] = 1u32;
+    module[shape + MOD_FN_STATE] = 2u32;
+
+    // Save exact K1 field types array in `module`
+    let kft_off = module.length;
+    var ki = 0u32;
+    while ki < fk_tys.length {
+        decreases fk_tys.length - ki
+        module.push(fk_tys[ki]);
+        ki = ki + 1u32;
+    }
+    module[abs_meta + KTYD_FIELD_K1TYS] = kft_off;
+    let dty_s = shape + TY_NOMINAL_BASE;
+    let k1_ty = k1_intern_compound(module, u32_pair(K1TK_STRUCT, 0u32), u32_pair(shape, dty_s), u32_pair(words * 4u32, 8u32), abs_meta);
+    module[abs_meta + KTYD_DEW_TY] = dty_s;
+    module[abs_meta + KTYD_K1_TY] = k1_ty;
+}
+
+local fn k1d_finalize_enum(module: Words, abs_meta: U32) -> Unit {
+    let shape = module[abs_meta + KTYD_ROW];
+    if shape == 0u32 {
+        prove shape == 0u32
+        return;
+    }
+    if module[shape + MOD_FN_STATE] == 2u32 { return; }
+    let ns_h = module[abs_meta + KTYD_NS_HASH];
+    let body_s = module[abs_meta + KTYD_BODY_S];
+    let body_e = module[abs_meta + KTYD_BODY_E];
+
+    let vns: Array<U32> = [];
+    let vne: Array<U32> = [];
+    let v_has_p: Array<U32> = [];
+    let v_kty: Array<U32> = [];
+    let v_dty: Array<U32> = [];
+    let v_tag: Array<U32> = [];
+    let tout: Array<U32> = [0u32, 0u32];
+    let nout: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+
+    var cur = body_s;
+    var next_tag = 0u32;
+    var all_unit = true;
+    while cur < body_e && vns.length < K1D_MAX_VARIANTS {
+        let vt = k1_scan_full(cur, body_e, &info);
+        if info[0] == K1TOK_EOF { break; }
+        if info[0] == K1TOK_OP && (info[1] == K1OP_COMMA || info[1] == K1OP_SEMI) {
+            cur = u32_high(vt);
+            continue;
+        }
+        if info[0] != K1TOK_IDENT { break; }
+        var p = u32_high(vt);
+        var has_payload = 0u32;
+        var pkty = 0u32;
+        var pdty = 0u32;
+        var tag_v = next_tag;
+
+        let nxt = k1_scan_full(p, body_e, &info);
+        if info[0] == K1TOK_OP && info[1] == K1OP_LPAREN {
+            let cl = k1_skip_balanced(nxt, body_e, 40u32, 41u32);
+            let is_s = u32_high(nxt);
+            let is_e = if cl > is_s { cl - 1u32 } else { is_s };
+            pkty = k1_parse_type(is_s, is_e, module, ns_h, 0u32, &tout);
+            if pkty != 0u32 && pkty != TY_UNIT {
+                pdty = k1_ty_to_dew(module, pkty);
+                has_payload = 1u32;
+                all_unit = false;
+            }
+            p = cl;
+        } else if info[0] == K1TOK_OP && info[1] == K1OP_EQ {
+            let val_t = k1_scan_full(u32_high(nxt), body_e, &info);
+            if info[0] == K1TOK_INT && k1_parse_int_lit(val_t, &nout) {
+                tag_v = nout[0];
+            }
+            p = u32_high(val_t);
+        }
+        vns.push(u32_low(vt));
+        vne.push(u32_high(vt));
+        v_has_p.push(has_payload);
+        v_kty.push(pkty);
+        v_dty.push(pdty);
+        v_tag.push(tag_v);
+        next_tag = tag_v + 1u32;
+        if p <= cur { break; }
+        cur = p;
+    }
+
+    let n_vars = vns.length;
+    let first_variant = module.length;
+    var max_words = 1u32;
+    var vi = 0u32;
+    while vi < n_vars {
+        decreases n_vars - vi
+        let voff = module.length;
+        let hp = v_has_p[vi];
+        let form = if hp != 0u32 { 1u32 } else { 0u32 };
+        module.push(vns[vi]);
+        module.push(vne[vi]);
+        module.push(form);
+        module.push(hp);
+        module.push(0u32); // next variant placeholder
+        module.push(v_tag[vi]);
+        if hp != 0u32 {
+            let w = k1_field_word_width(module, v_dty[vi]);
+            module.push(0u32);
+            module.push(0u32);
+            module.push(v_dty[vi]);
+            module.push(1u32);
+            if 1u32 + w > max_words { max_words = 1u32 + w; }
+        }
+        module[voff + 4u32] = module.length;
+        vi = vi + 1u32;
+    }
+
+    let end_len = module.length;
+    module[shape + MOD_FN_CALLS_HEAD] = first_variant;
+    module[shape + MOD_FN_ARITY] = n_vars;
+    module[shape + MOD_FN_FOLD_LO] = end_len;
+    module[shape + MOD_FN_BODY_STORE] = 0u32;
+    module[shape + MOD_FN_BODY_FLAGS] = 1u32;
+    if all_unit && n_vars > 0u32 {
+        module[shape + MOD_FN_SIG_FLAGS] = module[shape + MOD_FN_SIG_FLAGS] | SHAPE_UNIT_ENUM;
+        module[shape + MOD_FN_INDEX] = TY_U32;
+        module[shape + MOD_FN_CALLS_TAIL] = 0u32;
+    } else {
+        module[shape + MOD_FN_INDEX] = 0u32;
+        module[shape + MOD_FN_CALLS_TAIL] = max_words;
+    }
+    module[shape + MOD_FN_STATE] = 2u32;
+
+    let tvals_off = module.length;
+    var ti = 0u32;
+    while ti < n_vars {
+        decreases n_vars - ti
+        module.push(v_tag[ti]);
+        ti = ti + 1u32;
+    }
+    let pk_off = module.length;
+    var pi = 0u32;
+    while pi < n_vars {
+        decreases n_vars - pi
+        module.push(v_kty[pi]);
+        pi = pi + 1u32;
+    }
+    module[abs_meta + KTYD_TAG_VALS] = tvals_off;
+    module[abs_meta + KTYD_FIELD_K1TYS] = pk_off;
+    let dty_e = shape + TY_NOMINAL_BASE;
+    let sz = if all_unit { 4u32 } else { max_words * 4u32 };
+    let k1_ty = k1_intern_compound(module, u32_pair(K1TK_ENUM, 0u32), u32_pair(shape, dty_e), u32_pair(sz, 4u32), abs_meta);
+    module[abs_meta + KTYD_DEW_TY] = dty_e;
+    module[abs_meta + KTYD_K1_TY] = k1_ty;
+}
+
+local fn k1d_span_contains_ident(start: U32, limit: U32, ns: U32, ne: U32) -> Bool {
+    returns(ok => !ok || (start < limit && ns < ne))
+    if start >= limit || ns >= ne { return false; }
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    var cur = start;
+    while cur < limit {
+        decreases limit - cur
+        let tok = k1_scan_full(cur, limit, &info);
+        if info[0] == K1TOK_EOF { return false; }
+        if info[0] == K1TOK_IDENT && k1_span_eq(u32_low(tok), u32_high(tok), ns, ne) {
+            return true;
+        }
+        let nxt = u32_high(tok);
+        if nxt <= cur || nxt > limit { return false; }
+        cur = nxt;
+    }
+    false
+}
+
+local fn k1d_finalize_fn(module: Words, abs_meta: U32) -> Unit {
+    let frow = module[abs_meta + KFN_ROW];
+    let ns_h = module[abs_meta + KFN_NS_HASH];
+    let is_main = module[abs_meta + KFN_IS_MAIN] != 0u32;
+    if is_main { prove is_main }
+    let param_s = module[abs_meta + KFN_PARAMS_S];
+    let param_e = module[abs_meta + KFN_PARAMS_E];
+    let ret_s = module[abs_meta + KFN_RET_S];
+    let ret_e = module[abs_meta + KFN_RET_E];
+    let recv_s = module[abs_meta + KFN_RECV_TYPE_S];
+    let recv_e = module[abs_meta + KFN_RECV_TYPE_E];
+
+    // Resolve `self` type if inside `ns for T` / `impl A for T`
+    var self_ty = 0u32;
+    if recv_s < recv_e {
+        let sym = k1_find_sym(module, ns_h, recv_s, recv_e, 0u32);
+        if sym != 0u32 {
+            let kbase = k1_base_of(module);
+            let tmeta = kbase + module[sym + KSYM_META];
+            self_ty = module[tmeta + KTYD_K1_TY];
+        }
+    }
+
+    // Parse parameters `(a: T, b: U, self, *self, *cursor)`
+    let pns: Array<U32> = [];
+    let pne: Array<U32> = [];
+    let pk_tys: Array<U32> = [];
+    let pd_tys: Array<U32> = [];
+    let tout: Array<U32> = [0u32, 0u32];
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+
+    var cur = param_s;
+    while cur < param_e && pns.length < K1D_MAX_PARAMS {
+        let pt = k1_scan_full(cur, param_e, &info);
+        if info[0] == K1TOK_EOF { break; }
+        if info[0] == K1TOK_OP && (info[1] == K1OP_COMMA || info[1] == K1OP_SEMI) {
+            cur = u32_high(pt);
+            continue;
+        }
+        // `*self` or `*typename` bare pointer parameter
+        if info[0] == K1TOK_OP && info[1] == K1OP_STAR {
+            let nt = k1_scan_full(u32_high(pt), param_e, &info);
+            if info[0] == K1TOK_IDENT {
+                let kty = k1_parse_type(u32_low(pt), param_e, module, ns_h, self_ty, &tout);
+                if kty != 0u32 {
+                    pns.push(u32_low(nt));
+                    pne.push(u32_high(nt));
+                    pk_tys.push(kty);
+                    pd_tys.push(k1_ty_to_dew(module, kty));
+                    if tout[0] > cur { cur = tout[0]; continue; }
+                }
+            }
+            break;
+        }
+        if info[0] != K1TOK_IDENT { break; }
+        let after_pt = u32_high(pt);
+        let col = k1_scan_full(after_pt, param_e, &info);
+        if info[0] == K1TOK_OP && info[1] == K1OP_COLON {
+            let kty = k1_parse_type(u32_high(col), param_e, module, ns_h, self_ty, &tout);
+            if kty == 0u32 { break; }
+            pns.push(u32_low(pt));
+            pne.push(after_pt);
+            pk_tys.push(kty);
+            pd_tys.push(k1_ty_to_dew(module, kty));
+            if tout[0] <= cur { break; }
+            cur = tout[0];
+        } else {
+            // Bare `self` or bare type name
+            let kty = if feature_word(pt, "self") && self_ty != 0u32 {
+                self_ty
+            } else {
+                k1_parse_type(u32_low(pt), param_e, module, ns_h, self_ty, &tout)
+            };
+            if kty == 0u32 { break; }
+            pns.push(u32_low(pt));
+            pne.push(after_pt);
+            pk_tys.push(kty);
+            pd_tys.push(k1_ty_to_dew(module, kty));
+            cur = after_pt;
+        }
+    }
+
+    // Resolve return type
+    var ret_kty = TY_UNIT;
+    if ret_s < ret_e {
+        let rt = k1_parse_type(ret_s, ret_e, module, ns_h, self_ty, &tout);
+        if rt != 0u32 { ret_kty = rt; }
+    }
+    var dew_ret = k1_ty_to_dew(module, ret_kty);
+    if is_main {
+        // Dewdrop Linux/native `main` returns `I32` (or `U32`)
+        dew_ret = TY_I32;
+    }
+    module[abs_meta + KFN_RET_K1TY] = ret_kty;
+
+    // Store parameter metadata triples `[name_s, name_e, k1_ty]`
+    let total_arity = if is_main { 0u32 } else { pns.length };
+    if total_arity > 0u32 {
+        let pmeta_off = module.length;
+        var pi = 0u32;
+        while pi < total_arity {
+            decreases total_arity - pi
+            module.push(pns[pi]);
+            module.push(pne[pi]);
+            module.push(pk_tys[pi]);
+            pi = pi + 1u32;
+        }
+        module[abs_meta + KFN_PARAM_META] = pmeta_off;
+    }
+
+    // Write finalized Dew signature into `module[frow]`
+    module[frow + MOD_FN_RETURN_TYPE] = dew_ret;
+    module[frow + MOD_FN_ARITY] = total_arity;
+    if total_arity > 0u32 {
+        let poff = module.length;
+        var sig_packed = 0u32;
+        var i = 0u32;
+        while i < total_arity {
+            decreases total_arity - i
+            module.push(pd_tys[i]);
+            if i < 6u32 { sig_packed = sig_packed | (7u32 << (i * 3u32)); }
+            i = i + 1u32;
+        }
+        module[frow + MOD_FN_FULL_PARAMS] = poff;
+        module[frow + MOD_FN_SIG_FLAGS] = (module[frow + MOD_FN_SIG_FLAGS] & (U32_MAX ^ 262143u32)) | sig_packed;
+    }
+
+    // Auto-detect self-recursion (non-recursive hot functions stay free of depth probes!)
+    let body_s = module[abs_meta + KFN_BODY_S];
+    let body_e = module[abs_meta + KFN_BODY_E];
+    if body_s < body_e && k1d_span_contains_ident(body_s, body_e, module[frow], module[frow + 1u32]) {
+        module[frow + MOD_FN_SIG_FLAGS] = module[frow + MOD_FN_SIG_FLAGS] | MOD_FLAG_RECURSIVE;
+    }
+}
+
+local fn k1d_finalize_global(module: Words, abs_meta: U32) -> Unit {
+    let ns_h = module[abs_meta + KGLB_NS_HASH];
+    let ty_s = module[abs_meta + KGLB_TY_S];
+    let ty_e = module[abs_meta + KGLB_TY_E];
+    let init_s = module[abs_meta + KGLB_INIT_S];
+    let init_e = module[abs_meta + KGLB_INIT_E];
+    let tout: Array<U32> = [0u32, 0u32];
+    var gkty = TY_I64;
+    prove gkty == TY_I64
+    if ty_s < ty_e {
+        let parsed = k1_parse_type(ty_s, ty_e, module, ns_h, 0u32, &tout);
+        if parsed != 0u32 { gkty = parsed; }
+    }
+    module[abs_meta + KGLB_K1_TY] = gkty;
+    module[abs_meta + KGLB_DEW_TY] = k1_ty_to_dew(module, gkty);
+
+    // Check constant array initializer `[v0, v1, ...]`
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    let first = k1_scan_full(init_s, init_e, &info);
+    if info[0] == K1TOK_OP && info[1] == K1OP_LBRACKET {
+        let cl = k1_skip_balanced(first, init_e, 91u32, 93u32);
+        let is_s = u32_high(first);
+        let is_e = if cl > is_s { cl - 1u32 } else { is_s };
+        let vals_lo: Array<U32> = [];
+        let vals_hi: Array<U32> = [];
+        let cout: Array<U32> = [0u32, 0u32, 0u32];
+        var sc = is_s;
+        while sc < is_e {
+            // Find next comma or end
+            var item_e = is_e;
+            var p = sc;
+            var depth = 0u32;
+            while p < is_e {
+                let st = k1_scan_full(p, is_e, &info);
+                if info[0] == K1TOK_EOF { break; }
+                if info[0] == K1TOK_OP && (info[1] == K1OP_LPAREN || info[1] == K1OP_LBRACKET || info[1] == K1OP_LBRACE) { depth = depth + 1u32; }
+                else if info[0] == K1TOK_OP && (info[1] == K1OP_RPAREN || info[1] == K1OP_RBRACKET || info[1] == K1OP_RBRACE) && depth > 0u32 { depth = depth - 1u32; }
+                else if depth == 0u32 && info[0] == K1TOK_OP && info[1] == K1OP_COMMA { item_e = u32_low(st); break; }
+                let sn = u32_high(st);
+                if sn <= p { break; }
+                p = sn;
+            }
+            if k1_eval_const_int(sc, item_e, module, ns_h, &cout) {
+                vals_lo.push(cout[0]);
+                vals_hi.push(cout[1]);
+            }
+            if item_e >= is_e { break; }
+            sc = item_e + 1u32;
+        }
+        let arr_off = module.length;
+        var vi = 0u32;
+        while vi < vals_lo.length {
+            decreases vals_lo.length - vi
+            module.push(vals_lo[vi]);
+            module.push(vals_hi[vi]);
+            vi = vi + 1u32;
+        }
+        module[abs_meta + KGLB_VAL_LO] = arr_off;
+        module[abs_meta + KGLB_VAL_HI] = vals_lo.length;
+        module[abs_meta + KGLB_FLAGS] = module[abs_meta + KGLB_FLAGS] | KGLB_FLAG_EVALED | KGLB_FLAG_CONST_ARR;
+        return;
+    }
+
+    // Scalar constant initializer
+    let cout: Array<U32> = [0u32, 0u32, 0u32];
+    if k1_eval_const_int(init_s, init_e, module, ns_h, &cout) {
+        module[abs_meta + KGLB_VAL_LO] = cout[0];
+        module[abs_meta + KGLB_VAL_HI] = cout[1];
+        module[abs_meta + KGLB_FLAGS] = module[abs_meta + KGLB_FLAGS] | KGLB_FLAG_EVALED;
+    }
+}
+
+fn k1_finalize_fn_signatures(module: Words) -> U32 {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 {
+        prove kbase == 0u32
+        return 0u32;
+    }
+    if kbase + KS_WORDS > module.length { return 0u32; }
+
+    // Collect type records in declaration order (linked list is reverse order)
+    let type_metas: Array<U32> = [];
+    var tcur = module[kbase + KS_TYPE_HEAD];
+    var trem = module[kbase + KS_TYPE_COUNT];
+    while trem > 0u32 && tcur != 0u32 {
+        decreases trem
+        type_metas.push(kbase + tcur);
+        tcur = module[kbase + tcur + KTYD_NEXT];
+        trem = trem - 1u32;
+    }
+    // Pass 1a: Pre-register nominal struct & enum K1Ty IDs so mutual references resolve
+    var ti = type_metas.length;
+    while ti > 0u32 {
+        decreases ti
+        ti = ti - 1u32;
+        let abs = type_metas[ti];
+        let kd = module[abs + KTYD_KIND];
+        let trow = module[abs + KTYD_ROW];
+        if (kd == K1DK_STRUCT || kd == K1DK_ENUM) && trow != 0u32 {
+            let dty = trow + TY_NOMINAL_BASE;
+            let tk = if kd == K1DK_ENUM { K1TK_ENUM } else { K1TK_STRUCT };
+            let k1_ty = k1_intern_compound(module, u32_pair(tk, 0u32), u32_pair(trow, dty), u32_pair(0u32, 8u32), abs);
+            module[abs + KTYD_DEW_TY] = dty;
+            module[abs + KTYD_K1_TY] = k1_ty;
+        }
+    }
+    // Pass 1b: Finalize layouts for structs, enums, and aliases
+    let tout: Array<U32> = [0u32, 0u32];
+    ti = type_metas.length;
+    while ti > 0u32 {
+        decreases ti
+        ti = ti - 1u32;
+        let abs = type_metas[ti];
+        let kd = module[abs + KTYD_KIND];
+        if kd == K1DK_STRUCT { k1d_finalize_struct(module, abs); }
+        else if kd == K1DK_ENUM { k1d_finalize_enum(module, abs); }
+        else if kd == K1DK_ALIAS {
+            let kty = k1_parse_type(module[abs + KTYD_BODY_S], module[abs + KTYD_BODY_E], module, module[abs + KTYD_NS_HASH], 0u32, &tout);
+            if kty != 0u32 {
+                module[abs + KTYD_K1_TY] = kty;
+                module[abs + KTYD_DEW_TY] = k1_ty_to_dew(module, kty);
+            }
+        }
+    }
+
+    // Pass 2: Finalize global constants in declaration order
+    let glb_metas: Array<U32> = [];
+    var gcur = module[kbase + KS_GLOBAL_HEAD];
+    var grem = module[kbase + KS_GLOBAL_COUNT];
+    while grem > 0u32 && gcur != 0u32 {
+        decreases grem
+        glb_metas.push(kbase + gcur);
+        gcur = module[kbase + gcur + KGLB_NEXT];
+        grem = grem - 1u32;
+    }
+    var gi = glb_metas.length;
+    while gi > 0u32 {
+        decreases gi
+        gi = gi - 1u32;
+        k1d_finalize_global(module, glb_metas[gi]);
+    }
+
+    // Pass 3: Finalize function parameter & return signatures
+    let fn_metas: Array<U32> = [];
+    var fcur = module[kbase + KS_FN_HEAD];
+    var frem = module[kbase + KS_FN_COUNT];
+    while frem > 0u32 && fcur != 0u32 {
+        decreases frem
+        fn_metas.push(kbase + fcur);
+        fcur = module[kbase + fcur + KFN_NEXT];
+        frem = frem - 1u32;
+    }
+    var fi = fn_metas.length;
+    while fi > 0u32 {
+        decreases fi
+        fi = fi - 1u32;
+        k1d_finalize_fn(module, fn_metas[fi]);
+    }
+    0u32
+}
