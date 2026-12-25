@@ -64,6 +64,154 @@ fn c_skip_attributes(pos: U32, limit: U32) -> U32 {
     cur
 }
 
+// Fast-path check for CBMC specification clause keywords (`__CPROVER_*`).
+fn c_is_cprover_clause(tok: U64) -> Bool {
+    returns(ok => !ok || u32_low(tok) < u32_high(tok))
+    if u32_low(tok) >= u32_high(tok) { return false; }
+    if source_byte(u32_low(tok)) != 95u32 { return false; }
+    prove u32_low(tok) < u32_high(tok)
+    feature_word(tok, "__CPROVER_requires") ||
+        feature_word(tok, "__CPROVER_ensures") ||
+        feature_word(tok, "__CPROVER_assigns") ||
+        feature_word(tok, "__CPROVER_frees") ||
+        feature_word(tok, "__CPROVER_loop_invariant") ||
+        feature_word(tok, "__CPROVER_decreases")
+}
+
+// Skip any sequence of CBMC specification clauses (`__CPROVER_requires(...)`, `__CPROVER_ensures(...)`,
+// `__CPROVER_assigns(...)`, `__CPROVER_frees(...)`, `__CPROVER_loop_invariant(...)`,
+// `__CPROVER_decreases(...)`) and any interleaved GCC `__attribute__((...))` / `__extension__`.
+fn c_skip_cprover_clauses(pos: U32, limit: U32) -> U32 {
+    returns(r => pos < limit || r == pos)
+    if pos >= limit { return pos; }
+    var cur = pos;
+    while cur < limit {
+        invariant cur <= limit
+        decreases limit - cur
+        let tok = c_scan(cur, limit);
+        if u32_low(tok) >= u32_high(tok) || source_byte(u32_low(tok)) != 95u32 { break; }
+        var next_pos = cur;
+        if c_is_cprover_clause(tok) {
+            let p1 = c_scan(u32_high(tok), limit);
+            if !c_tok_is1(p1, 40) { break; }
+            next_pos = c_skip_balanced(p1, limit, 40, 41);
+        } else if feature_word(tok, "__attribute__") || feature_word(tok, "__attribute") ||
+            feature_word(tok, "__extension__") {
+            next_pos = c_skip_attributes(cur, limit);
+        } else {
+            break;
+        }
+        if next_pos <= cur { break; }
+        if next_pos >= limit { return limit; }
+        cur = next_pos;
+    }
+    cur
+}
+
+// Find the byte offset immediately after the matching closing delimiter starting at `start`.
+// Returns `U32_MAX` if EOF is reached before nesting depth returns to 0.
+local fn c_find_balanced_close(start: U32, limit: U32, open_ch: U32, close_ch: U32) -> U32 {
+    returns(r => r == U32_MAX || (r > start && r <= limit))
+    if start >= limit { return U32_MAX; }
+    var cur = start;
+    var depth = 1u32;
+    while cur < limit && depth > 0u32 {
+        invariant cur <= limit
+        decreases limit - cur
+        let tok = c_scan(cur, limit);
+        if c_tok_empty(tok) { return U32_MAX; }
+        let next_cur = u32_high(tok);
+        if next_cur <= cur || next_cur > limit { return U32_MAX; }
+        if c_tok_is1(tok, open_ch) { depth = depth + 1u32; }
+        else if c_tok_is1(tok, close_ch) { depth = depth - 1u32; }
+        cur = next_cur;
+    }
+    if depth != 0u32 || cur <= start || cur > limit { return U32_MAX; }
+    cur
+}
+
+// Parse interleaved GCC attributes and CBMC function contract clauses when `--prove` is enabled.
+// Appends `[ob_kind, expr_start, expr_end]` triples to `out_clauses`.
+// Returns updated byte offset on success, or `U32_MAX` on error (diagnostic recorded in `c_arena`).
+local fn c_parse_fn_contracts(c_arena: Words, pos: U32, limit: U32, out_clauses: Words) -> U32 {
+    returns(r => pos < limit || r == pos)
+    let _ = reset_words(out_clauses, 0u32);
+    if pos >= limit { return pos; }
+    var cur = pos;
+    while cur < limit {
+        invariant cur <= limit
+        decreases limit - cur
+        let after_attr = c_skip_attributes(cur, limit);
+        let scan_pos = if after_attr > cur && after_attr <= limit { after_attr } else { cur };
+        if scan_pos >= limit { return limit; }
+        let ctok = c_scan(scan_pos, limit);
+        if u32_low(ctok) >= u32_high(ctok) || source_byte(u32_low(ctok)) != 95u32 {
+            return scan_pos;
+        }
+        var ob_kind = U32_MAX;
+        if feature_word(ctok, "__CPROVER_requires") {
+            ob_kind = POB_REQUIRES;
+        } else if feature_word(ctok, "__CPROVER_ensures") {
+            ob_kind = POB_RETURNS;
+        } else if feature_word(ctok, "__CPROVER_decreases") {
+            ob_kind = POB_DECREASES;
+        } else if feature_word(ctok, "__CPROVER_assigns") {
+            ob_kind = POB_ASSIGNS;
+        } else if feature_word(ctok, "__CPROVER_frees") ||
+            feature_word(ctok, "__CPROVER_loop_invariant") {
+            c_record_diag(c_arena, 0u32, ctok, DIAG_UNSUPPORTED_ON_TARGET);
+            return U32_MAX;
+        } else {
+            return scan_pos;
+        }
+        let p1 = c_scan(u32_high(ctok), limit);
+        if !c_tok_is1(p1, 40) {
+            c_record_expected(c_arena, 0u32, p1, EXP_LPAREN, DCTX_DECL);
+            return U32_MAX;
+        }
+        let expr_s = u32_high(p1);
+        let after_p = c_find_balanced_close(expr_s, limit, 40, 41);
+        if after_p == U32_MAX || after_p <= expr_s || source_byte(after_p - 1u32) != 41u32 {
+            c_record_expected(c_arena, 0u32, u32_pair(limit, limit), EXP_RPAREN, DCTX_DECL);
+            return U32_MAX;
+        }
+        let expr_e = after_p - 1u32;
+        if ob_kind != POB_ASSIGNS && c_tok_empty(c_scan(expr_s, expr_e)) {
+            c_record_expected(c_arena, 0u32, u32_pair(expr_e, after_p), EXP_EXPR, DCTX_DECL);
+            return U32_MAX;
+        }
+        out_clauses.push(ob_kind);
+        out_clauses.push(expr_s);
+        out_clauses.push(expr_e);
+        if after_p <= cur { break; }
+        if after_p >= limit { return limit; }
+        cur = after_p;
+    }
+    cur
+}
+
+local fn c_record_clauses(c_arena: Words, target_id: U32, fn_clauses: Words, pinfo: U64) -> Unit {
+    let n = fn_clauses.length;
+    var ci = 0u32;
+    while n - ci >= 3u32 {
+        invariant ci <= n
+        decreases n - ci
+        let ob_k = fn_clauses[ci];
+        let span = u32_pair(fn_clauses[ci + 1u32], fn_clauses[ci + 2u32]);
+        if !c_fn_has_contract(c_arena, 0u32, target_id, ob_k, span, pinfo) {
+            let _ = c_record_fn_contract(
+                c_arena,
+                0u32,
+                target_id,
+                ob_k,
+                span,
+                pinfo
+            );
+        }
+        ci = ci + 3u32;
+    }
+}
+
 // Check if `tok` is a built-in C type specifier/qualifier keyword (excluding typedef names).
 fn c_starts_type_keyword(tok: U64) -> Bool {
     returns(ok => !ok || u32_low(tok) < u32_high(tok))
@@ -1675,7 +1823,7 @@ recursive fn c_parse_declarator(
             pool.push(pt_len);
             let pty_off = pool.length - c_base + 3u32;
             pool.push(pty_off);
-            let pn_off = pty_off + pt_len;
+            let pn_off = if pn_len != 0u32 { pty_off + pt_len } else { 0u32 };
             pool.push(pn_off);
             pool.push(if is_var { 1u32 } else { 0u32 });
             var k = 0u32;
@@ -1692,7 +1840,7 @@ recursive fn c_parse_declarator(
                 pool.push(p_names[k]);
                 k = k + 1;
             }
-            if fn_pnames_off == 0 { fn_pnames_off = pn_off; }
+            if fn_pnames_off == 0u32 && pn_len != 0u32 { fn_pnames_off = pn_off; }
             suf_kinds.push(2u32);
             suf_data.push(rec_rel);
             continue;
@@ -2272,6 +2420,7 @@ fn c_parse_translation_unit(
     let first = u32_low(span);
     let limit = u32_high(span);
     let target = u32_high(mode_target);
+    let is_prove = (u32_low(mode_target) & 16u32) != 0u32;
     let _ = c_init_arena(c_arena, target, debug_profile);
     c_arena[CS_SCOPE_DEPTH] = 0u32;
     c_arena[CS_CUR_FILE_START] = first;
@@ -2280,6 +2429,7 @@ fn c_parse_translation_unit(
     let vbuf: Array<U32> = [0u32, 0u32];
     let spec: Array<U32> = [0u32, 0u32, 0u32];
     let decl: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32];
+    let fn_clauses: Array<U32> = [];
     var cur = first;
     while cur < limit {
         let tok = c_scan(cur, limit);
@@ -2340,6 +2490,16 @@ fn c_parse_translation_unit(
                 return u32_low(sep) + 1;
             }
 
+            if c_ty_is_func(c_arena, 0u32, d_cty) {
+                if !is_prove {
+                    cur = c_skip_cprover_clauses(cur, limit);
+                } else {
+                    let after_c = c_parse_fn_contracts(c_arena, cur, limit, &fn_clauses);
+                    if after_c == U32_MAX { return c_arena[CS_DIAG_POS] + 1u32; }
+                    cur = after_c;
+                }
+            }
+
             let after_tok = c_scan(cur, limit);
             // Function definition: `ret name(params) { ... }`
             if c_ty_is_func(c_arena, 0u32, d_cty) && c_tok_is1(after_tok, 123) {
@@ -2371,6 +2531,15 @@ fn c_parse_translation_unit(
                 localities.push(extra_f);
                 localities.push(0);
                 let _ = c_record_fn_meta(c_arena, 0u32, frow, d_cty, pnames_off, u32_pair(body_start, body_end));
+                if is_prove {
+                    if decl[1] < decl[2] {
+                        c_inherit_proto_contracts(c_arena, 0u32, name_span, frow, is_static);
+                    }
+                    if fn_clauses.length > 0u32 {
+                        let eff_pn = if pcount != 0u32 { pnames_off } else { 0u32 };
+                        c_record_clauses(c_arena, frow, &fn_clauses, u32_pair(eff_pn, pcount));
+                    }
+                }
                 if decl[1] < decl[2] {
                     c_add_var_type(c_arena, 0u32, name_span, d_cty, is_static);
                 }
@@ -2382,7 +2551,12 @@ fn c_parse_translation_unit(
             // Function prototype (no body): record in proto table, NOT in `module` yet
             if c_ty_is_func(c_arena, 0u32, d_cty) {
                 if decl[1] < decl[2] {
-                    let _ = c_record_proto(c_arena, 0u32, name_span, d_cty, (sflags & CDECL_STATIC) != 0);
+                    let prel = c_record_proto(c_arena, 0u32, name_span, d_cty, (sflags & CDECL_STATIC) != 0);
+                    if is_prove && prel != 0u32 && fn_clauses.length > 0u32 {
+                        let proto_pcount = c_func_param_count(c_arena, 0u32, d_cty);
+                        let eff_pn = if proto_pcount != 0u32 { pnames_off } else { 0u32 };
+                        c_record_clauses(c_arena, prel | U32_SIGN_BIT, &fn_clauses, u32_pair(eff_pn, proto_pcount));
+                    }
                 }
                 let sep = c_scan(cur, limit);
                 if c_tok_is1(sep, 44) { cur = u32_high(sep); continue; }
@@ -2496,9 +2670,89 @@ fn c_parse_translation_unit(
 // Post-Index Finalization: Resolve C Function Signatures & Static Global Blobs
 // ============================================================================
 
-fn c_finalize_fn_signatures(module: Words) -> Unit {
+local fn c_resolve_proto_contracts(module: Words, c_base: U32) -> U32 {
+    let plen = module.length;
+    let head_slot = c_base + CS_FN_CONTRACT_HEAD;
+    if head_slot >= plen || module[head_slot] == 0u32 { return 0u32; }
+    // Pass 1: snapshot prototype-targeted contract nodes before appending inherited nodes.
+    // Stride-6 entries: [prel, ob_kind, expr_start, expr_end, pnames_off, cl_pcount].
+    let proto_clauses: Array<U32> = [];
+    let max_steps = plen / CFC_WORDS;
+    var cur = module[head_slot];
+    var steps = 0u32;
+    while cur != 0u32 && steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        let base = c_base + cur;
+        if cur < CTY_DERIVED_BASE || base + CFC_OFF_PCOUNT >= plen { break; }
+        let tid = module[base + CFC_OFF_TARGET];
+        if (tid & U32_SIGN_BIT) != 0u32 {
+            proto_clauses.push(tid & U32_LOW31_MASK);
+            proto_clauses.push(module[base + CFC_OFF_OB_KIND]);
+            proto_clauses.push(module[base + CFC_OFF_EXPR_START]);
+            proto_clauses.push(module[base + CFC_OFF_EXPR_END]);
+            proto_clauses.push(module[base + CFC_OFF_PNAMES]);
+            proto_clauses.push(module[base + CFC_OFF_PCOUNT]);
+        }
+        cur = module[base + CFC_OFF_NEXT];
+        steps = steps + 1u32;
+    }
+    // Pass 2: inherit each prototype contract onto its resolved C definition, or fail closed.
+    let n = proto_clauses.length;
+    var i = 0u32;
+    while n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        let prel = proto_clauses[i];
+        let ob_k = proto_clauses[i + 1u32];
+        let es = proto_clauses[i + 2u32];
+        let ee = proto_clauses[i + 3u32];
+        let pn = proto_clauses[i + 4u32];
+        let pc = proto_clauses[i + 5u32];
+        var target_frow = 0u32;
+        if prel >= CTY_DERIVED_BASE && c_base + prel + CPROTO_OFF_SYM < plen {
+            let pbase = c_base + prel;
+            let sym = module[pbase + CPROTO_OFF_SYM];
+            if sym != 0u32 && module[sym + MOD_FN_KIND] < MOD_KIND_EXTERN {
+                let fmeta = c_find_fn_meta(module, c_base, sym);
+                if fmeta != 0u32 && c_base + fmeta + CFNMETA_OFF_TU < plen {
+                    let p_static = module[pbase + CPROTO_OFF_STATIC] != 0u32;
+                    let p_tu = module[pbase + CPROTO_OFF_TU];
+                    let f_tu = module[c_base + fmeta + CFNMETA_OFF_TU];
+                    let f_static = module[sym + MOD_FN_KIND] == MOD_KIND_FN;
+                    if p_tu == f_tu || (!p_static && !f_static) {
+                        target_frow = sym;
+                    }
+                }
+            }
+        }
+        if target_frow == 0u32 {
+            c_record_diag(module, c_base, u32_pair(es, ee), DIAG_UNSUPPORTED_ON_TARGET);
+            let info = module_info(module);
+            if module[info + MOD_INFO_DIAG_CODE] == 0u32 {
+                module[info + MOD_INFO_DIAG_CODE] = DIAG_UNSUPPORTED_ON_TARGET;
+                prove module[info + MOD_INFO_DIAG_CODE] == DIAG_UNSUPPORTED_ON_TARGET
+                module[info + MOD_INFO_DIAG_SPAN_END] = ee;
+                module[info + MOD_INFO_DIAG_DETAIL_BASE] = 0u32;
+                module[info + MOD_INFO_DIAG_DETAIL_BASE + 1u32] = 0u32;
+                module[info + MOD_INFO_DIAG_DETAIL_BASE + 2u32] = 0u32;
+                module[info + MOD_INFO_DIAG_DETAIL_BASE + 3u32] = 0u32;
+            }
+            return es + 1u32;
+        }
+        let span = u32_pair(es, ee);
+        let pinfo = u32_pair(pn, pc);
+        if !c_fn_has_contract(module, c_base, target_frow, ob_k, span, pinfo) {
+            let _ = c_record_fn_contract(module, c_base, target_frow, ob_k, span, pinfo);
+        }
+        i = i + 6u32;
+    }
+    0u32
+}
+
+fn c_finalize_fn_signatures(module: Words) -> U32 {
     let c_base = c_base_of(module);
-    if c_base == 0 { return; }
+    if c_base == 0u32 { return 0u32; }
     prove c_base != 0u32
     var cur = module[c_base + CS_FN_META_HEAD];
     while cur != 0 {
@@ -2565,6 +2819,12 @@ fn c_finalize_fn_signatures(module: Words) -> Unit {
         }
         ecur = module[c_base + ecur + 4];
     }
+
+    if proof_enabled(module) {
+        let cerr = c_resolve_proto_contracts(module, c_base);
+        if cerr != 0u32 { return cerr; }
+    }
+    0u32
 }
 
 // Exact IEEE-754 compile-time bit conversions for global/static float initializers.

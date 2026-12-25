@@ -1556,6 +1556,8 @@ fn native_direct_ro_callee(module: Words, callee: U32) -> Bool {
 }
 
 fn native_ro_callee(module: Words, callee: U32) -> Bool {
+    if module.length == 0u32 { return false; }
+    if pbridge_callee_proven_ro_mem(module, callee) { return true; }
     let direct = native_direct_ro_callee(module, callee);
     if !direct { return false; }
     prove direct
@@ -1758,9 +1760,13 @@ fn native_loop_licm_ivsr_once(tape: Words, module: Words, result: U32, prof: Tar
                 has_len_mut = true;
                 has_mem_barrier = true;
             } else if rop == OP_CALL {
-                if !native_ro_callee(module, tape[r + 1]) {
+                let callee_l = tape[r + 1];
+                if !native_ro_callee(module, callee_l) {
                     has_len_mut = true;
                     has_mem_barrier = true;
+                } else if callee_l >= module.length || module.length - callee_l <= MOD_FN_EFFECTS ||
+                    (module[callee_l + MOD_FN_EFFECTS] & MOD_EFFECT_TOTAL_LEAF) == 0u32 {
+                    if first_guard == 0u32 { first_guard = r; }
                 }
             } else if rop == OP_RUNTIME_CALL {
                 has_mem_barrier = true;
@@ -1864,7 +1870,7 @@ fn native_loop_licm_ivsr_once(tape: Words, module: Words, result: U32, prof: Tar
                             }
                         }
                     }
-                } else if must_enter && rop_g == OP_GUARD_TRUE {
+                } else if must_enter && rop_g == OP_GUARD_TRUE && (first_guard == 0u32 || r <= first_guard) {
                     let cond_g = unalias(tape, tape[r + 1]);
                     if cond_g >= TAPE_FIRST_ROW && native_licm_is_inv(tape, is_inv, cond_g, pre_edge) {
                         is_inv[ri] = 2;
@@ -13061,7 +13067,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         let p_len0 = tape.length;
         result = native_promote_allocas(tape, module, result, dbg);
         if tape.length != p_len0 { dirty = dirty | ME_DIRTY_CFG | ME_DIRTY_MEM; }
-        let ml0 = native_mem_local_opt_tracked(tape, result);
+        let ml0 = native_mem_local_opt_tracked(tape, module, result);
         result = u32_low(ml0);
         if u32_high(ml0) != 0u32 { dirty = dirty | ME_DIRTY_MEM; }
         if (pflags & TPROF_FAST_UNALIGNED) != 0 {
@@ -13098,7 +13104,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
             }
         }
         if has_raw_mem {
-            let ml1 = native_mem_local_opt_tracked(tape, result);
+            let ml1 = native_mem_local_opt_tracked(tape, module, result);
             result = u32_low(ml1);
             if (has_ctrl || (dirty & ME_DIRTY_CFG) != 0u32) && (ic_changed != 0u32 || u32_high(ml1) != 0u32) {
                 let ic2 = native_ifconv_diamonds(tape, result, prof);
@@ -13106,7 +13112,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
                 if u32_high(ic2) != 0u32 {
                     dirty = dirty | ME_DIRTY_SELECT;
                     result = native_elim_fallthrough_edges(tape, result);
-                    result = native_mem_local_opt(tape, result);
+                    result = native_mem_local_opt(tape, module, result);
                 }
             }
         }
@@ -13167,7 +13173,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
                     }
                 }
                 if has_raw_mem {
-                    result = native_mem_local_opt(tape, result);
+                    result = native_mem_local_opt(tape, module, result);
                 }
                 native_local_pure_cse(tape, module, result);
             }
@@ -13215,14 +13221,25 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         if each_pass && !verify_ir_pass(tape, module, fn_row, result, VERIFY_PASS_ELIM_SIMD_LANES) { return 0; }
     }
     // Clear midend-only alias metadata from OP_MEM_STORE word 5 before backend planning/regalloc.
+    // When `--prove` is enabled, preserve proven alias bits (MEM_FLAG_RESTRICT | MEM_TBAA_MASK)
+    // in OP_MEM_STORE word 4 bits 9..13 (masked off by `mem_op_flags` and all backend emitters)
+    // so downstream `vec_loop_plan` can elide runtime alias checks on proven-fresh stores.
     if has_raw_mem {
+        let keep_store_alias = has_module_info(module) &&
+            module[module_info(module) + MOD_INFO_PROOF_FACTS_COUNT] != 0u32;
         let end_c = tape.length;
         if end_c >= TAPE_FIRST_ROW {
             var rc = TAPE_FIRST_ROW;
             while end_c - rc >= TAPE_STRIDE {
                 invariant rc <= end_c
                 decreases end_c - rc
-                if tape[rc] == OP_MEM_STORE { tape[rc + 5] = 0u32; }
+                if tape[rc] == OP_MEM_STORE {
+                    if keep_store_alias {
+                        let abits = tape[rc + 5] & (MEM_FLAG_RESTRICT | MEM_TBAA_MASK);
+                        tape[rc + 4] = (tape[rc + 4] & 511u32) | abits;
+                    }
+                    tape[rc + 5] = 0u32;
+                }
                 rc = rc + TAPE_STRIDE;
             }
         }
@@ -14535,6 +14552,9 @@ fn c_midend_mem2reg_module(module: Words, routines: Words) -> Unit {
                 if mem2reg_fold_ro_static_loads(module, tape) {
                     mem2reg_fold_consts(tape, true);
                 }
+                if tape.length > 6u32 {
+                    tape[6] = tape[6] & (U32_MAX ^ TAPE_FLAG_IN_PROOF_EXPR);
+                }
                 let res1 = normalize_tape_with_debug(tape, r1, dbg);
                 if do_tv && !peval_validate_pass_equiv(module, f, TV_PASS_MEM2REG, tv_pre, tape, u32_pair(res0, res1)) {
                     return;
@@ -14544,6 +14564,206 @@ fn c_midend_mem2reg_module(module: Words, routines: Words) -> Unit {
             }
         }
         ri = ri + 1u32;
+    }
+}
+
+local fn dae_save_body_reuse_with_proof(
+    module: Words,
+    fn_row: U32,
+    tape: Words,
+    value: U32,
+    dbg: Words,
+    pside: Words
+) -> U32 {
+    if !debug_tape_preserved(tape) { let _ = clean_final_tape(tape); }
+    let compacted = compact_cached_tape_with_proof(tape, value, dbg, pside);
+    if dbg.length != 0u32 { debug_side_save(module, fn_row, dbg); }
+    let tmp_pack_buf: Array<U32> = [];
+    let tmp_pack = &tmp_pack_buf;
+    let _ = save_body_words(tmp_pack, tape, u32_low(compacted), u32_high(compacted));
+    let new_words = tmp_pack.length;
+    let old_off = module[fn_row + MOD_FN_BODY_STORE];
+    if old_off != 0u32 && old_off + 3u32 <= module.length {
+        let old_bytes = module[old_off + 2u32];
+        if old_bytes <= 0x3FFF_FFF0u32 {
+            let old_words = 3u32 + ((old_bytes + 3u32) >> 2u32);
+            if new_words <= old_words && new_words <= module.length - old_off {
+                var ci = 0u32;
+                while ci < new_words {
+                    invariant ci <= new_words
+                    decreases new_words - ci
+                    module[old_off + ci] = tmp_pack[ci];
+                    ci = ci + 1u32;
+                }
+                return old_off;
+            }
+        }
+    }
+    let new_off = module.length;
+    var ai = 0u32;
+    while ai < new_words {
+        invariant ai <= new_words
+        decreases new_words - ai
+        module.push(tmp_pack[ai]);
+        ai = ai + 1u32;
+    }
+    new_off
+}
+
+local const M2R_MOD_FN_GEN_NEXT: U32 = 26u32
+local const M2R_DEBUG_OPT_BIT: U32 = 4u32
+
+local fn c_midend_collect_c_fns(module: Words, end: U32, out_fns: Words) -> Unit {
+    if end >= 2u32 && end <= module.length {
+        var row = 2u32;
+        while end - row >= MOD_FN_STRIDE {
+            invariant row <= end
+            decreases end - row
+            if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && is_c_abi_fn(module, row) &&
+                (module[row + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
+                module[row + MOD_FN_BODY_STORE] != 0u32 {
+                out_fns.push(row);
+            }
+            row = row + MOD_FN_STRIDE;
+        }
+    }
+    if has_module_info(module) {
+        let info = module_info(module);
+        if info < module.length && module.length - info > MOD_INFO_GEN_FN_HEAD {
+            let max_gen = module.length / MOD_FN_STRIDE;
+            var grow = module[info + MOD_INFO_GEN_FN_HEAD];
+            var gstep = 0u32;
+            while gstep < max_gen && grow != 0u32 && grow < module.length && module.length - grow > M2R_MOD_FN_GEN_NEXT {
+                invariant gstep <= max_gen
+                decreases max_gen - gstep
+                if module[grow + MOD_FN_KIND] < MOD_KIND_EXTERN && is_c_abi_fn(module, grow) &&
+                    (module[grow + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
+                    module[grow + MOD_FN_BODY_STORE] != 0u32 {
+                    out_fns.push(grow);
+                }
+                grow = module[grow + M2R_MOD_FN_GEN_NEXT];
+                gstep = gstep + 1u32;
+            }
+        }
+    }
+}
+
+fn c_midend_snapshot_c_stores(module: Words, end: U32, out_triples: Words) -> Unit {
+    if !proof_enabled(module) || !has_module_info(module) { return; }
+    let info = module_info(module);
+    if info >= module.length || module.length - info <= MOD_INFO_C_STATE { return; }
+    if module[info + MOD_INFO_C_STATE] == 0u32 { return; }
+    let all_fns: Array<U32> = [];
+    c_midend_collect_c_fns(module, end, &all_fns);
+    let n_fns = all_fns.length;
+    var fi = 0u32;
+    while fi < n_fns {
+        invariant fi <= n_fns
+        decreases n_fns - fi
+        let f = all_fns[fi];
+        if f < module.length && module.length - f >= MOD_FN_STRIDE {
+            out_triples.push(f);
+            out_triples.push(module[f + MOD_FN_BODY_STORE]);
+            out_triples.push(module[f + MOD_FN_BODY_FLAGS]);
+        }
+        fi = fi + 1u32;
+    }
+}
+
+fn c_midend_restore_c_stores(module: Words, triples: Words) -> Unit {
+    let n = triples.length;
+    var i = 0u32;
+    while i < n && n - i >= 3u32 {
+        invariant i <= n
+        decreases n - i
+        let f = triples[i];
+        let store = triples[i + 1u32];
+        let flags = triples[i + 2u32];
+        if f < module.length && module.length - f >= MOD_FN_STRIDE {
+            module[f + MOD_FN_BODY_STORE] = store;
+            module[f + MOD_FN_BODY_FLAGS] = flags;
+        }
+        i = i + 3u32;
+    }
+}
+
+fn c_midend_mem2reg_for_proof(module: Words, end: U32, force_promote: Bool, preserve_orig: Bool) -> Unit {
+    if !proof_enabled(module) || !has_module_info(module) { return; }
+    let info = module_info(module);
+    if info >= module.length || module.length - info <= MOD_INFO_C_STATE ||
+        module.length - info <= MOD_INFO_DEBUG_PROFILE {
+        return;
+    }
+    if module[info + MOD_INFO_C_STATE] == 0u32 { return; }
+    if !force_promote && (module[info + MOD_INFO_DEBUG_PROFILE] & M2R_DEBUG_OPT_BIT) != 0u32 { return; }
+    let all_fns: Array<U32> = [];
+    c_midend_collect_c_fns(module, end, &all_fns);
+    let n_fns = all_fns.length;
+    if n_fns == 0u32 { return; }
+    let tape_buf: Array<U32> = [];
+    let dbg_buf: Array<U32> = [];
+    let pside_buf: Array<U32> = [];
+    let tv_pre_buf: Array<U32> = [];
+    let tape = &tape_buf;
+    let dbg = &dbg_buf;
+    let pside = &pside_buf;
+    let tv_pre = &tv_pre_buf;
+    let do_tv = validate_passes_enabled(module);
+    let do_verify = verify_ir_enabled(module);
+    var fi = 0u32;
+    while fi < n_fns {
+        invariant fi <= n_fns
+        decreases n_fns - fi
+        let f = all_fns[fi];
+        if f < module.length && module.length - f >= MOD_FN_STRIDE {
+            let _ = reset_words(tape, 0u32);
+            let _ = reset_words(dbg, 0u32);
+            let _ = reset_words(pside, 0u32);
+            let res0 = load_body(module, module[f + MOD_FN_BODY_STORE], tape);
+            if force_promote || !debug_tape_preserved(tape) {
+                if !preserve_orig && debug_tape_enabled(tape) { let _ = debug_side_load(module, f, dbg); }
+                let has_pside = proof_side_load(module, f, pside);
+                if do_tv {
+                    let _ = reset_words(tv_pre, 0u32);
+                    let _ = copy_code_words(tv_pre, 0u32, tape, 0u32, tape.length);
+                }
+                let r1 = native_promote_allocas_with_proof(tape, module, res0, dbg, pside);
+                mem2reg_fold_consts(tape, true);
+                if mem2reg_fold_ro_static_loads(module, tape) {
+                    mem2reg_fold_consts(tape, true);
+                }
+                if tape.length > 6u32 {
+                    tape[6] = tape[6] & (U32_MAX ^ TAPE_FLAG_IN_PROOF_EXPR);
+                }
+                let res1 = normalize_tape_with_proof(tape, r1, dbg, pside);
+                if do_tv && !peval_validate_pass_equiv(module, f, TV_PASS_MEM2REG, tv_pre, tape, u32_pair(res0, res1)) {
+                    return;
+                }
+                if do_verify && !verify_ir_pass(tape, module, f, res1, VERIFY_PASS_FINISH) {
+                    return;
+                }
+                if force_promote && tape.length > 6u32 {
+                    tape[6] = tape[6] & (U32_MAX ^ TAPE_FLAG_DEBUG_PRESERVED);
+                }
+                if preserve_orig {
+                    let saved = save_final_body_with_proof(module, f, tape, res1, dbg, pside);
+                    if f < module.length && module.length - f >= MOD_FN_STRIDE {
+                        module[f + MOD_FN_BODY_STORE] = saved;
+                        module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+                    }
+                } else {
+                    let saved = dae_save_body_reuse_with_proof(module, f, tape, res1, dbg, pside);
+                    if f < module.length && module.length - f >= MOD_FN_STRIDE {
+                        module[f + MOD_FN_BODY_STORE] = saved;
+                        module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+                    }
+                    if has_pside && pside.length >= PSIDE_HDR_WORDS {
+                        proof_side_save(module, f, pside);
+                    }
+                }
+            }
+        }
+        fi = fi + 1u32;
     }
 }
 

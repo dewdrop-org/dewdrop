@@ -1425,6 +1425,289 @@ struct PindCtx {
 
 // Verify a single `POB_INVARIANT` record anchored at `hdr` using a shared per-function `cfg`.
 // Returns PVERDICT_PROVEN / PVERDICT_REFUTED / PVERDICT_UNDECIDED.
+local fn pind_resolve_mini_scaled_ref(
+    pside: Words,
+    mbase_len: U64,
+    ref_in: U32,
+    param_rows: Words,
+    ret_row: U32,
+    allow_top_wrap: Bool
+) -> U32 {
+    let mbase = u32_low(mbase_len);
+    let mlen = u32_high(mbase_len);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase { return 0u32; }
+    var cur = ref_in;
+    var saw_ext = false;
+    var saw_wrap = false;
+    var steps = 0u32;
+    while steps < 8u32 {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        if (cur & PSIDE_PARAM_TAG) != 0u32 {
+            let ord = cur & PSIDE_VAL_MASK;
+            if ord == PSIDE_RET_BINDER_ORD { return ret_row; }
+            if ord < param_rows.length { return param_rows[ord]; }
+            return 0u32;
+        }
+        if (cur & PSIDE_LOCAL_TAG) == 0u32 {
+            if cur >= TAPE_FIRST_ROW { return cur; }
+            return 0u32;
+        }
+        let off = cur & PSIDE_VAL_MASK;
+        if off > mlen || mlen - off < TAPE_STRIDE { return 0u32; }
+        let op = pside[mbase + off];
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            let ord = pside[mbase + off + 1u32];
+            if ord == PSIDE_RET_BINDER_ORD { return ret_row; }
+            if ord < param_rows.length { return param_rows[ord]; }
+            return 0u32;
+        }
+        if op == OP_ALIAS || op == OP_REBRAND {
+            cur = pside[mbase + off + 1u32];
+            steps = steps + 1u32;
+            continue;
+        }
+        if op == OP_I64_EXTEND_I32_U {
+            saw_ext = true;
+            cur = pside[mbase + off + 1u32];
+            steps = steps + 1u32;
+            continue;
+        }
+        if (op == OP_I32_WRAP_I64 || op == OP_U32_LOW) && allow_top_wrap && !saw_ext && !saw_wrap {
+            saw_wrap = true;
+            cur = pside[mbase + off + 1u32];
+            steps = steps + 1u32;
+            continue;
+        }
+        return 0u32;
+    }
+    0u32
+}
+
+// Decode an unsigned scaled-bound mini-tape predicate `acc <= K * idx` (or `K * idx >= acc`)
+// into `out_info[0..4] = [acc_row, idx_row, k_lo, k_hi, is_64]` with `K > 0`.
+fn pind_decode_scaled_bound(
+    pside: Words,
+    rec: U32,
+    param_rows: Words,
+    ret_row: U32,
+    out_info: Words
+) -> Bool {
+    returns(ok => !ok || rec < pside.length)
+    if out_info.length < 5u32 { return false; }
+    let plen = pside.length;
+    if rec > plen || plen - rec < PSIDE_REC_STRIDE { return false; }
+    let cond = pside[rec + 4u32];
+    let mlen = pside[rec + 6u32];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if mlen > plen - mbase || (cond & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let coff = cond & PSIDE_VAL_MASK;
+    if coff > mlen || mlen - coff < TAPE_STRIDE { return false; }
+    let cop = pside[mbase + coff];
+    var lhs = 0u32;
+    var rhs = 0u32;
+    var is_64 = 0u32;
+    if cop == OP_I32_LE_U {
+        lhs = pside[mbase + coff + 1u32];
+        rhs = pside[mbase + coff + 2u32];
+    } else if cop == OP_I32_GE_U {
+        lhs = pside[mbase + coff + 2u32];
+        rhs = pside[mbase + coff + 1u32];
+    } else if cop == OP_I64_LE_U {
+        lhs = pside[mbase + coff + 1u32];
+        rhs = pside[mbase + coff + 2u32];
+        is_64 = 1u32;
+    } else if cop == OP_I64_GE_U {
+        lhs = pside[mbase + coff + 2u32];
+        rhs = pside[mbase + coff + 1u32];
+        is_64 = 1u32;
+    } else {
+        return false;
+    }
+    let mbl = u32_pair(mbase, mlen);
+    let acc_row = pind_resolve_mini_scaled_ref(pside, mbl, lhs, param_rows, ret_row, false);
+    if acc_row < TAPE_FIRST_ROW { return false; }
+    if (rhs & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let roff = rhs & PSIDE_VAL_MASK;
+    if roff > mlen || mlen - roff < TAPE_STRIDE { return false; }
+    let mop = pside[mbase + roff];
+    let want_mul = if is_64 != 0u32 { OP_I64_MUL } else { OP_I32_MUL };
+    if mop != want_mul { return false; }
+    let ma = pside[mbase + roff + 1u32];
+    let mb = pside[mbase + roff + 2u32];
+    var k_lo = 0u32;
+    var k_hi = 0u32;
+    var idx_ref = 0u32;
+    var got_k = false;
+    if (mb & PSIDE_LOCAL_TAG) != 0u32 {
+        let bo = mb & PSIDE_VAL_MASK;
+        if bo <= mlen && mlen - bo >= TAPE_STRIDE && pside[mbase + bo] == OP_CONST {
+            k_lo = pside[mbase + bo + 1u32];
+            k_hi = if is_64 != 0u32 { pside[mbase + bo + 2u32] } else { 0u32 };
+            idx_ref = ma;
+            got_k = true;
+        }
+    }
+    if !got_k && (ma & PSIDE_LOCAL_TAG) != 0u32 {
+        let ao = ma & PSIDE_VAL_MASK;
+        if ao <= mlen && mlen - ao >= TAPE_STRIDE && pside[mbase + ao] == OP_CONST {
+            k_lo = pside[mbase + ao + 1u32];
+            k_hi = if is_64 != 0u32 { pside[mbase + ao + 2u32] } else { 0u32 };
+            idx_ref = mb;
+            got_k = true;
+        }
+    }
+    if !got_k || (k_lo == 0u32 && k_hi == 0u32) { return false; }
+    let idx_row = pind_resolve_mini_scaled_ref(pside, mbl, idx_ref, param_rows, ret_row, is_64 == 0u32);
+    if idx_row < TAPE_FIRST_ROW { return false; }
+    out_info[0] = acc_row;
+    out_info[1] = idx_row;
+    out_info[2] = k_lo;
+    out_info[3] = k_hi;
+    out_info[4] = is_64;
+    true
+}
+
+local fn pind_find_phi_src(phis: Words, srcs: Words, target_phi: U32) -> U32 {
+    let n = if phis.length < srcs.length { phis.length } else { srcs.length };
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if phis[i] == target_phi { return srcs[i]; }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+local fn pind_const_u64_row(tape: Words, row: U32, out_val: Words) -> Bool {
+    returns(ok => !ok || row >= TAPE_FIRST_ROW)
+    if out_val.length < 2u32 || row < TAPE_FIRST_ROW || row > tape.length || tape.length - row < TAPE_STRIDE {
+        return false;
+    }
+    if tape[row] != OP_CONST { return false; }
+    let ty = tape[row + 6u32];
+    let lo = tape[row + 1u32];
+    let hi = if ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64 {
+        tape[row + 2u32]
+    } else { 0u32 };
+    out_val[0] = lo;
+    out_val[1] = hi;
+    true
+}
+
+// Verify inductive step for unsigned scaled-accumulator invariant `acc <= K * idx`:
+// requires pre-step `b_abs` (before edge-move commit), `idx_next == idx + step` (wrap/trunc-free),
+// `acc_next == acc` or `acc + delta` with `delta <= step * K`, and `(idx_hi + step) * K` wrap-free.
+local fn pind_try_scaled_accum_step(
+    tape: Words,
+    pside: Words,
+    rec: U32,
+    phis: Words,
+    srcs: Words,
+    step_ctx: PindCtx
+) -> Bool {
+    if rec >= pside.length { return false; }
+    let step_abs_pre = step_ctx.abs_buf;
+    let param_rows = step_ctx.param_rows;
+    let info: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32];
+    if !pind_decode_scaled_bound(pside, rec, param_rows, 0u32, &info) { return false; }
+    let acc_phi = info[0];
+    let idx_phi = info[1];
+    let k_val = u32_pair(info[2], info[3]);
+    let is_64 = info[4] != 0u32;
+    if k_val == 0u64 { return false; }
+    prove k_val >= 1u64
+    let tlen = tape.length;
+    if acc_phi < TAPE_FIRST_ROW || acc_phi > tlen || tlen - acc_phi < TAPE_STRIDE { return false; }
+    if idx_phi < TAPE_FIRST_ROW || idx_phi > tlen || tlen - idx_phi < TAPE_STRIDE { return false; }
+    let acc_ty = tape[acc_phi + 6u32];
+    let idx_ty = tape[idx_phi + 6u32];
+    if is_64 {
+        if acc_ty != TY_U64 && acc_ty != TY_USIZE64 { return false; }
+    } else {
+        if acc_ty != TY_U32 && acc_ty != TY_USIZE32 { return false; }
+    }
+    let idx_is_64 = idx_ty == TY_U64 || idx_ty == TY_USIZE64;
+    let idx_is_32 = idx_ty == TY_U32 || idx_ty == TY_USIZE32;
+    if !idx_is_64 && !idx_is_32 { return false; }
+    let acc_next = pind_find_phi_src(phis, srcs, acc_phi);
+    let idx_next = pind_find_phi_src(phis, srcs, idx_phi);
+    if acc_next < TAPE_FIRST_ROW || idx_next < TAPE_FIRST_ROW { return false; }
+    if acc_next > tlen || tlen - acc_next < TAPE_STRIDE { return false; }
+    if idx_next > tlen || tlen - idx_next < TAPE_STRIDE { return false; }
+
+    // 1. Check `idx_next == idx_phi + step` (constant `step >= 0`), matching `idx_phi` width.
+    var step = 0u64;
+    if idx_next != idx_phi {
+        let iop = tape[idx_next];
+        let want_idx_add = if idx_is_64 { OP_I64_ADD } else { OP_I32_ADD };
+        if iop != want_idx_add { return false; }
+        let ia = tape[idx_next + 1u32];
+        let ib = tape[idx_next + 2u32];
+        let cv: Array<U32> = [0u32, 0u32];
+        if ia == idx_phi && pind_const_u64_row(tape, ib, &cv) {
+            step = u32_pair(cv[0], cv[1]);
+        } else if ib == idx_phi && pind_const_u64_row(tape, ia, &cv) {
+            step = u32_pair(cv[0], cv[1]);
+        } else if ia == idx_phi && ib >= TAPE_FIRST_ROW && ib < tlen &&
+            pabs_get_umin(step_abs_pre, ib) == pabs_get_umax(step_abs_pre, ib) {
+            step = pabs_get_umin(step_abs_pre, ib);
+        } else if ib == idx_phi && ia >= TAPE_FIRST_ROW && ia < tlen &&
+            pabs_get_umin(step_abs_pre, ia) == pabs_get_umax(step_abs_pre, ia) {
+            step = pabs_get_umin(step_abs_pre, ia);
+        } else {
+            return false;
+        }
+    }
+
+    // 2. Prove `idx_phi + step` and `(idx_phi + step) * K` do not wrap or truncate.
+    // Tighten `idx_hi` from both `step_abs_pre` and relational `<`/`<=` facts in `step_ctx.rels`.
+    var idx_hi = pabs_get_umax(step_abs_pre, idx_phi);
+    let srels = step_ctx.rels;
+    let srlen = srels.length;
+    var sri = 0u32;
+    while srlen - sri >= PABS_REL_STRIDE {
+        invariant sri <= srlen
+        decreases srlen - sri
+        let rk = srels[sri];
+        let ra = srels[sri + 1u32];
+        let rb = srels[sri + 2u32];
+        if ra == idx_phi && rb >= TAPE_FIRST_ROW && rb < tlen {
+            let b_hi = pabs_get_umax(step_abs_pre, rb);
+            if rk == PFACT_REL_LT && b_hi > 0u64 {
+                if b_hi - 1u64 < idx_hi { idx_hi = b_hi - 1u64; }
+            } else if rk == PFACT_REL_LE || rk == PFACT_REL_EQ {
+                if b_hi < idx_hi { idx_hi = b_hi; }
+            }
+        }
+        sri = sri + PABS_REL_STRIDE;
+    }
+    if idx_hi > U64_MAX - step { return false; }
+    let next_idx_hi = idx_hi + step;
+    let max_acc = if is_64 { U64_MAX } else { 0xFFFF_FFFFu64 };
+    if (idx_is_32 || !is_64) && next_idx_hi > 0xFFFF_FFFFu64 { return false; }
+    if next_idx_hi > max_acc / k_val { return false; }
+    if step > max_acc / k_val { return false; }
+    let max_delta = step * k_val;
+
+    // 3. Check `acc_next == acc_phi` OR `acc_next == acc_phi + delta` with `delta_hi <= step * K`.
+    if acc_next == acc_phi { return true; }
+    let aop = tape[acc_next];
+    let want_add = if is_64 { OP_I64_ADD } else { OP_I32_ADD };
+    if aop != want_add { return false; }
+    let aa = tape[acc_next + 1u32];
+    let ab = tape[acc_next + 2u32];
+    var delta = 0u32;
+    if aa == acc_phi { delta = ab; }
+    else if ab == acc_phi { delta = aa; }
+    else { return false; }
+    if delta < TAPE_FIRST_ROW || delta > tlen || tlen - delta < TAPE_STRIDE { return false; }
+    let delta_hi = pabs_get_umax(step_abs_pre, delta);
+    delta_hi <= max_delta
+}
+
 fn pind_verify_invariant_cfg(
     tape: Words,
     pside: Words,
@@ -1510,8 +1793,18 @@ fn pind_verify_invariant_cfg(
             pabs_propagate_range(tape, &b_abs, &b_rels, hdr, row);
             pind_purge_mutated_len_rels(tape, hdr, lb, &b_rels, 0u32);
             if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
+            let pre_commit_abs: Array<U32> = [];
+            let pre_commit_rels: Array<U32> = [];
+            pind_copy_words(&pre_commit_abs, &b_abs);
+            pind_copy_words(&pre_commit_rels, &b_rels);
             pind_commit_edge_moves(tape, &phis, &srcs, &b_abs, &b_rels);
             var sv = pabs_eval_mini(pside, rec, &b_abs, &b_rels, param_rows, &ob);
+            if sv == PVERDICT_UNDECIDED {
+                let sc_ctx = PindCtx::{ abs_buf: &pre_commit_abs; rels: &pre_commit_rels; param_rows: param_rows; cfg: cfg; };
+                if pind_try_scaled_accum_step(tape, pside, rec, &phis, &srcs, sc_ctx) {
+                    sv = PVERDICT_PROVEN;
+                }
+            }
             if sv == PVERDICT_UNDECIDED {
                 let mblk = pind_enclosing_blk(tape, row);
                 let m_edges: Array<U32> = [];
