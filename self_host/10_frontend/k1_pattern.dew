@@ -1,0 +1,625 @@
+// Direct-to-SSA K1 Frontend — Layer 10:
+// Iterative Pattern-Matching State Machine (`k1_emit_pattern_match`).
+//
+// Zero AST, zero `recursive fn`: uses an explicit worklist stack over source byte spans
+// to lower arbitrarily nested K1 patterns (`_`, literals, bindings, `*` ref patterns,
+// `.{ f = pat, g }[!]`, `:variant [subpat]`, `null`) directly into short-circuiting SSA!
+
+// Extended variant lookup: handles `K1TK_OPT`, `K1TK_RESULT`, `K1TY_ORDERING`, and `K1TK_ENUM`.
+// Writes `[var_idx, tag_val, has_payload, payload_kty]` into `out`.
+fn k1_find_enum_variant_ex(module: Words, enum_kty: U32, vs: U32, ve: U32, out: Words) -> Bool {
+    if enum_kty == K1TY_ORDERING {
+        prove enum_kty == K1TY_ORDERING
+        let tok = u32_pair(vs, ve);
+        if feature_word(tok, "less") { out[0] = 0u32; out[1] = 255u32; out[2] = 0u32; out[3] = 0u32; return true; }
+        if feature_word(tok, "equal") { out[0] = 1u32; out[1] = 0u32; out[2] = 0u32; out[3] = 0u32; return true; }
+        if feature_word(tok, "greater") { out[0] = 2u32; out[1] = 1u32; out[2] = 0u32; out[3] = 0u32; return true; }
+        return false;
+    }
+    let tk = k1_ty_kind(module, enum_kty);
+    if tk == K1TK_OPT {
+        if feature_word(u32_pair(vs, ve), "none") {
+            out[0] = 0u32; out[1] = 0u32; out[2] = 0u32; out[3] = 0u32;
+            return true;
+        }
+        if feature_word(u32_pair(vs, ve), "some") {
+            out[0] = 1u32; out[1] = 1u32; out[2] = 1u32; out[3] = k1_ty_inner(module, enum_kty);
+            return true;
+        }
+        return false;
+    }
+    if tk == K1TK_RESULT {
+        let ok_t = k1_ty_inner(module, enum_kty);
+        let err_t = k1_ty_extra(module, enum_kty);
+        if feature_word(u32_pair(vs, ve), "ok") {
+            out[0] = 0u32; out[1] = 0u32; out[2] = if ok_t == TY_UNIT { 0u32 } else { 1u32 }; out[3] = ok_t;
+            return true;
+        }
+        if feature_word(u32_pair(vs, ve), "err") {
+            out[0] = 1u32; out[1] = 1u32; out[2] = if err_t == TY_UNIT { 0u32 } else { 1u32 }; out[3] = err_t;
+            return true;
+        }
+        return false;
+    }
+    if tk != K1TK_ENUM && tk != K1TK_ENUM_TAG { return false; }
+    let shape = k1_ty_aux(module, enum_kty);
+    let n_vars = module[shape + MOD_FN_ARITY];
+    let kmeta = k1_ty_extra(module, enum_kty);
+    let pk_off = if kmeta != 0u32 { module[kmeta + KTYD_FIELD_K1TYS] } else { 0u32 };
+    var vcur = module[shape + MOD_FN_CALLS_HEAD];
+    var i = 0u32;
+    while i < n_vars {
+        decreases n_vars - i
+        if k1_span_eq(module[vcur], module[vcur + 1u32], vs, ve) {
+            out[0] = i;
+            out[1] = module[vcur + 5u32];
+            out[2] = if tk == K1TK_ENUM_TAG { 0u32 } else { module[vcur + 3u32] };
+            out[3] = if tk == K1TK_ENUM_TAG { 0u32 } else if pk_off != 0u32 { module[pk_off + i] } else { 0u32 };
+            return true;
+        }
+        vcur = module[vcur + 4u32];
+        i = i + 1u32;
+    }
+    false
+}
+
+// Find a struct field by name `(fs, fe)` (handles both `K1TK_MEM_STRUCT` and `K1TK_STRUCT`).
+// Writes `[field_idx, field_dew_ty, field_off, field_k1_ty]` into `out`.
+fn k1_pat_find_field(module: Words, struct_kty: U32, fs: U32, fe: U32, out: Words) -> Bool {
+    let tk = k1_ty_kind(module, struct_kty);
+    let shape = k1_ty_aux(module, struct_kty);
+    if shape == 0u32 { prove shape == 0u32; return false; }
+    let fbase = module[shape + MOD_FN_CALLS_HEAD];
+    let fcnt = module[shape + MOD_FN_ARITY];
+    let kmeta = k1_ty_extra(module, struct_kty);
+    let fk_off = if kmeta != 0u32 { module[kmeta + KTYD_FIELD_K1TYS] } else { 0u32 };
+    var i = 0u32;
+    while i < fcnt {
+        decreases fcnt - i
+        let fd = fbase + i * 4u32;
+        if k1_span_eq(module[fd], module[fd + 1u32], fs, fe) {
+            out[0] = i;
+            if tk == K1TK_MEM_STRUCT {
+                let fkty = module[fd + 2u32];
+                out[1] = k1_ty_to_dew(module, fkty);
+                out[2] = module[fd + 3u32];
+                out[3] = fkty;
+            } else {
+                out[1] = module[fd + 2u32];
+                out[2] = module[fd + 3u32];
+                out[3] = if fk_off != 0u32 { module[fk_off + i] } else { module[fd + 2u32] };
+            }
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Scan forward from `pos` to find the exact end byte of a single K1 pattern in `expr is pat`.
+// Stops before `and`, `or`, `if`, `else`, `->`, `{`, `,`, `;`, `)`, or newline (after a complete atom).
+fn k1_scan_pattern_end(pos: U32, limit: U32) -> U32 {
+    if pos >= limit { prove pos >= limit; return pos; }
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    var cur = pos;
+    var steps = 0u32;
+    while cur < limit && steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        steps = steps + 1u32;
+        let tok = k1_scan_full(cur, limit, &info);
+        if info[0] == K1TOK_EOF { return cur; }
+        let kind = info[0];
+        let opk = info[1];
+        let te = u32_high(tok);
+
+        // Parenthesized pattern `(pat)`
+        if kind == K1TOK_OP && opk == K1OP_LPAREN {
+            cur = k1_skip_balanced(tok, limit, 40u32, 41u32);
+            break;
+        }
+        // Struct pattern `.{ ... }[!]` or `.some(...)`
+        if kind == K1TOK_OP && opk == K1OP_DOT {
+            let nt = k1_scan_full(te, limit, &info);
+            if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
+                cur = k1_skip_balanced(nt, limit, 123u32, 125u32);
+                let ex = k1_scan_full(cur, limit, &info);
+                if info[0] == K1TOK_OP && info[1] == K1OP_BANG && (info[2] & K1F_WS) == 0u32 {
+                    cur = u32_high(ex);
+                }
+                break;
+            }
+            if info[0] == K1TOK_IDENT {
+                cur = u32_high(nt);
+                // Check payload on same line
+                let pt = k1_scan_full(cur, limit, &info);
+                if info[0] != K1TOK_EOF && (info[2] & K1F_NL) == 0u32 &&
+                    !(info[0] == K1TOK_OP && (info[1] == K1OP_LBRACE || info[1] == K1OP_RBRACE || info[1] == K1OP_RPAREN || info[1] == K1OP_COMMA || info[1] == K1OP_SEMI || info[1] == K1OP_ARROW)) &&
+                    !(info[0] == K1TOK_IDENT && (info[1] == K1KW_AND || info[1] == K1KW_OR || info[1] == K1KW_ELSE || info[1] == K1KW_IF || info[1] == K1KW_RETURN || info[1] == K1KW_BREAK || info[1] == K1KW_CONTINUE)) {
+                    continue;
+                }
+                break;
+            }
+            cur = te;
+            break;
+        }
+        // Variant pattern `:variant [subpat]`
+        if kind == K1TOK_OP && opk == K1OP_COLON {
+            let vt = k1_scan_full(te, limit, &info);
+            if info[0] != K1TOK_IDENT { return cur; }
+            cur = u32_high(vt);
+            let pt = k1_scan_full(cur, limit, &info);
+            if info[0] != K1TOK_EOF && (info[2] & K1F_NL) == 0u32 &&
+                !(info[0] == K1TOK_OP && (info[1] == K1OP_LBRACE || info[1] == K1OP_RBRACE || info[1] == K1OP_RPAREN || info[1] == K1OP_COMMA || info[1] == K1OP_SEMI || info[1] == K1OP_ARROW || info[1] == K1OP_STAR)) &&
+                !(info[0] == K1TOK_IDENT && (info[1] == K1KW_AND || info[1] == K1KW_OR || info[1] == K1KW_ELSE || info[1] == K1KW_IF || info[1] == K1KW_RETURN || info[1] == K1KW_BREAK || info[1] == K1KW_CONTINUE)) {
+                // Only continue into payload if it is a valid pattern start (not e.g. `crash("...")`)
+                let is_call_like = info[0] == K1TOK_IDENT && u32_high(pt) < limit && source_byte(u32_high(pt)) == 40u32;
+                if !is_call_like { continue; }
+            }
+            break;
+        }
+        // Negative numeric literal `-42` / `-3.14`
+        if kind == K1TOK_OP && opk == K1OP_MINUS {
+            let nt = k1_scan_full(te, limit, &info);
+            cur = u32_high(nt);
+            break;
+        }
+        // Literal or identifier (`_`, `x`, `42`, `"hi"`, `'a'`, `true`, `false`, `null`)
+        cur = te;
+        break;
+    }
+    // Consume any tight trailing `!` or `*` deref markers (`true***`, `.{ x }!*`, `xx*`)
+    var dsteps = 0u32;
+    while cur < limit && dsteps < 8u32 {
+        invariant dsteps <= 8u32
+        decreases 8u32 - dsteps
+        dsteps = dsteps + 1u32;
+        let c = source_byte(cur);
+        if c == 42u32 || c == 33u32 { cur = cur + 1u32; } else { break; }
+    }
+    cur
+}
+
+// Helper: emit a branch on `cond_r` and record `br` in `fail_brs`; continue in true region!
+local fn k1_pat_require_cond(tape: Words, cond_r: U32, fail_brs: Words) -> Unit {
+    if cond_r == 0u32 { prove cond_r == 0u32; return; }
+    tape[6] = tape[6] | TAPE_FLAG_CONTROL;
+    let br = value_node(tape, OP_BRANCH, cond_r, 0u32, 0u32);
+    fail_brs.push(br);
+    tape[br + 2u32] = begin_region(tape);
+}
+
+local fn k1_pat_check_dup(pat_binds: Words, bind_start: U32, ns: U32, ne: U32) -> Bool {
+    let slots = pat_binds.length / 4u32;
+    var bi = bind_start / 4u32;
+    while bi < slots {
+        decreases slots - bi
+        let off = bi * 4u32;
+        if k1_span_eq(pat_binds[off], pat_binds[off + 1u32], ns, ne) { return true; }
+        bi = bi + 1u32;
+    }
+    false
+}
+
+local fn k1_pat_push(work: Words, vr_kt: U64, ad_rf: U64, span: U64) -> () {
+    let s = u32_low(span);
+    let e = u32_high(span);
+    if s > e { return; }
+    prove s <= e
+    work.push(u32_low(vr_kt));
+    work.push(u32_high(vr_kt));
+    work.push(u32_low(ad_rf));
+    work.push(s);
+    work.push(e);
+    work.push(u32_high(ad_rf));
+}
+
+// Lower a K1 pattern `[pat_s, pat_e)` against `(scrut_row, scrut_kty, scrut_addr)` directly into SSA.
+// Appends new bindings as 4-tuples `[name_s, name_e, val_row, k1_ty]` into `pat_binds`.
+// Sets `scrut_info[3]` non-zero on pattern compile error (1 = non-exhaustive `!` struct pattern, 2 = duplicate binding).
+// Returns a `TY_BOOL` SSA row (`true` iff pattern matches).
+fn k1_emit_pattern_match(
+    tape: Words,
+    module: Words,
+    fn_row: U32,
+    scrut_info: Words,
+    pat_span: U64,
+    pat_binds: Words
+) -> U32 {
+    let work: Array<U32> = [];
+    k1_pat_push(&work, u32_pair(scrut_info[0], scrut_info[1]), u32_pair(scrut_info[2], 0u32), pat_span);
+
+    let fail_edges: Array<U32> = [];
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    let info2: Array<U32> = [0u32, 0u32, 0u32];
+    let nout: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let fout: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let bind_start = pat_binds.length;
+    let uty = target_usize_type(module);
+    let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
+
+    var guard_steps = 0u32;
+    while work.length >= 6u32 && guard_steps < 512u32 {
+        guard_steps = guard_steps + 1u32;
+        let idx = work.length - 6u32;
+        var s_row = work[idx];
+        var s_kty = work[idx + 1u32];
+        var s_addr = work[idx + 2u32];
+        var ps = work[idx + 3u32];
+        var pe = work[idx + 4u32];
+        var refd = work[idx + 5u32];
+        let _ = reset_words(&work, idx);
+
+        // Trim leading/trailing whitespace on `[ps, pe)`
+        while ps < pe && (source_byte(ps) == 32u32 || source_byte(ps) == 9u32 || source_byte(ps) == 10u32 || source_byte(ps) == 13u32) {
+            decreases pe - ps
+            ps = ps + 1u32;
+        }
+        while pe > ps && (source_byte(pe - 1u32) == 32u32 || source_byte(pe - 1u32) == 9u32 || source_byte(pe - 1u32) == 10u32 || source_byte(pe - 1u32) == 13u32) {
+            decreases pe - ps
+            pe = pe - 1u32;
+        }
+        if ps >= pe { continue; }
+
+        // Strip enclosing parens `(pat)`
+        if source_byte(ps) == 40u32 && source_byte(pe - 1u32) == 41u32 {
+            let cl = k1_skip_balanced(u32_pair(ps, ps + 1u32), pe, 40u32, 41u32);
+            if cl == pe {
+                k1_pat_push(&work, u32_pair(s_row, s_kty), u32_pair(s_addr, refd), u32_pair(ps + 1u32, pe - 1u32));
+                continue;
+            }
+        }
+
+        // Count & strip trailing `*` deref markers (`true***`, `.{ x, y = 2 }*`, `c*`, `:dot*`)
+        // Do NOT strip trailing `*` from `:variant subpat*` (e.g. `:circle r*` or `:some r*`),
+        // because the `*` belongs to the sub-pattern `r*`!
+        var stars = 0u32;
+        var has_var_subpat = false;
+        let pre_tok = k1_scan_full(ps, pe, &info);
+        if info[0] == K1TOK_OP && (info[1] == K1OP_COLON || info[1] == K1OP_DOT) {
+            let vt_chk = k1_scan_full(u32_high(pre_tok), pe, &info2);
+            if info2[0] == K1TOK_IDENT {
+                let after_vt = k1_scan_full(u32_high(vt_chk), pe, &info2);
+                if info2[0] != K1TOK_EOF && !(info2[0] == K1TOK_OP && info2[1] == K1OP_STAR) {
+                    has_var_subpat = true;
+                }
+            }
+        }
+        if !has_var_subpat {
+            while pe > ps && source_byte(pe - 1u32) == 42u32 && stars < 8u32 {
+                decreases pe - ps
+                pe = pe - 1u32;
+                stars = stars + 1u32;
+            }
+        }
+        let first_tok = k1_scan_full(ps, pe, &info);
+        if info[0] == K1TOK_EOF { continue; }
+
+        // Special case: bare identifier with `*` (e.g. `xx*` or `c*` inside `:some xx*` or `:circle c*`):
+        // If `stars == 1` and the whole pattern is `ident*`, bind `ident` to a pointer (`*T`)!
+        if stars > 0u32 && info[0] == K1TOK_IDENT && u32_high(first_tok) == pe &&
+            info[1] != K1KW_TRUE && info[1] != K1KW_FALSE && info[1] != K1KW_NULL {
+            if !k1_tok_is1(first_tok, 95u32) {
+                var p_val = if s_addr != 0u32 { s_addr } else { s_row };
+                var p_kty = if k1_ty_kind(module, s_kty) == K1TK_PTR { s_kty } else { k1_make_ptr_ty(module, s_kty) };
+                if s_addr == 0u32 && k1_ty_kind(module, s_kty) != K1TK_PTR && !k1_is_mem_agg(module, s_kty) {
+                    let sz = k1_ty_byte_size(module, s_kty);
+                    let al = k1_ty_byte_align(module, s_kty);
+                    let slot = make_stack_alloca(tape, module, u32_pair(if sz == 0u32 { 8u32 } else { sz }, al), false);
+                    k1_emit_ptr_store(tape, module, slot, s_row, s_kty);
+                    p_val = slot;
+                }
+                if k1_pat_check_dup(pat_binds, bind_start, u32_low(first_tok), u32_high(first_tok)) {
+                    scrut_info[3] = 2u32;
+                }
+                pat_binds.push(u32_low(first_tok)); pat_binds.push(u32_high(first_tok));
+                pat_binds.push(p_val); pat_binds.push(p_kty);
+            }
+            continue;
+        }
+
+        // Otherwise, if `stars > 0`, dereference `s_row` `stars` times and increment `refd`!
+        if stars > 0u32 {
+            var si = 0u32;
+            while si < stars && k1_ty_kind(module, s_kty) == K1TK_PTR {
+                decreases stars - si
+                let inner_k = k1_ty_inner(module, s_kty);
+                s_addr = s_row;
+                s_row = k1_emit_ptr_load(tape, module, fn_row, s_addr, inner_k);
+                s_kty = inner_k;
+                refd = refd + 1u32;
+                si = si + 1u32;
+            }
+            k1_pat_push(&work, u32_pair(s_row, s_kty), u32_pair(s_addr, refd), u32_pair(ps, pe));
+            continue;
+        }
+
+        // Auto-deref pointer scrutinee when matching `:variant` or `.{ ... }` directly on `x.&`!
+        let fkind = info[0];
+        let fop = info[1];
+        if k1_ty_kind(module, s_kty) == K1TK_PTR &&
+            ((fkind == K1TOK_OP && fop == K1OP_COLON) || (fkind == K1TOK_OP && fop == K1OP_DOT)) {
+            let inner_k = k1_ty_inner(module, s_kty);
+            s_addr = s_row;
+            s_row = k1_emit_ptr_load(tape, module, fn_row, s_addr, inner_k);
+            s_kty = inner_k;
+            refd = refd + 1u32;
+        }
+
+        // 1. Wildcard `_`
+        if fkind == K1TOK_IDENT && k1_tok_is1(first_tok, 95u32) {
+            continue;
+        }
+
+        // 2. Boolean / Null / Numeric / Char / String literals
+        if fkind == K1TOK_IDENT && (fop == K1KW_TRUE || fop == K1KW_FALSE) {
+            let cv = constant_node(tape, TY_BOOL, if fop == K1KW_TRUE { 1u64 } else { 0u64 });
+            let cmp = value_node(tape, OP_I32_EQ, s_row, cv, TY_BOOL);
+            k1_pat_require_cond(tape, cmp, &fail_edges);
+            continue;
+        }
+        if fkind == K1TOK_IDENT && fop == K1KW_NULL {
+            let eq_op = if target_is_64bit(module) { OP_I64_EQ } else { OP_I32_EQ };
+            let cmp = value_node(tape, eq_op, s_row, constant_node(tape, uty, 0u64), TY_BOOL);
+            k1_pat_require_cond(tape, cmp, &fail_edges);
+            continue;
+        }
+        if fkind == K1TOK_INT && k1_parse_int_lit(first_tok, &nout) {
+            let sd = k1_ty_to_dew(module, s_kty);
+            let cv = constant_node(tape, sd, u32_pair(nout[0], nout[1]));
+            let cmp = u32_low(k1_emit_binary(tape, module, K1OP_EQEQ, u32_pair(s_row, s_kty), u32_pair(cv, s_kty)));
+            k1_pat_require_cond(tape, cmp, &fail_edges);
+            continue;
+        }
+        if fkind == K1TOK_OP && fop == K1OP_MINUS {
+            let nt = k1_scan_full(u32_high(first_tok), pe, &info2);
+            if info2[0] == K1TOK_INT && k1_parse_int_lit(nt, &nout) {
+                let sd = k1_ty_to_dew(module, s_kty);
+                let cv = constant_node(tape, sd, 0u64 - u32_pair(nout[0], nout[1]));
+                let cmp = u32_low(k1_emit_binary(tape, module, K1OP_EQEQ, u32_pair(s_row, s_kty), u32_pair(cv, s_kty)));
+                k1_pat_require_cond(tape, cmp, &fail_edges);
+                continue;
+            }
+            if info2[0] == K1TOK_FLOAT {
+                let sd = k1_ty_to_dew(module, s_kty);
+                let fl = float_literal(tape, u32_low(nt), u32_high(nt), sd, true);
+                let cmp = u32_low(k1_emit_binary(tape, module, K1OP_EQEQ, u32_pair(s_row, s_kty), u32_pair(u32_low(fl), s_kty)));
+                k1_pat_require_cond(tape, cmp, &fail_edges);
+                continue;
+            }
+        }
+        if fkind == K1TOK_FLOAT {
+            let sd = k1_ty_to_dew(module, s_kty);
+            let fl = float_literal(tape, u32_low(first_tok), u32_high(first_tok), sd, false);
+            let cmp = u32_low(k1_emit_binary(tape, module, K1OP_EQEQ, u32_pair(s_row, s_kty), u32_pair(u32_low(fl), s_kty)));
+            k1_pat_require_cond(tape, cmp, &fail_edges);
+            continue;
+        }
+        if fkind == K1TOK_CHAR {
+            let ch = k1_parse_char_lit(first_tok);
+            let cv = constant_node(tape, TY_U8, u64_from_u32(ch));
+            let cmp = value_node(tape, OP_I32_EQ, s_row, cv, TY_BOOL);
+            k1_pat_require_cond(tape, cmp, &fail_edges);
+            continue;
+        }
+        if fkind == K1TOK_STRING || fkind == K1TOK_BACKTICK {
+            let delim = if fkind == K1TOK_BACKTICK { 96u32 } else { 34u32 };
+            let s0 = u32_low(first_tok) + 1u32;
+            let e0 = if u32_high(first_tok) > s0 { u32_high(first_tok) - 1u32 } else { s0 };
+            let ent = k1_intern_cooked_string(module, fn_row, s0, e0, delim);
+            let rlit = value_node(tape, OP_BYTES_LITERAL, ent, 0u32, TY_STRING);
+            let lstr = k1_emit_str_lit(tape, module, fn_row, rlit);
+            let cmp = k1_emit_str_eq(tape, module, fn_row, s_row, lstr);
+            k1_pat_require_cond(tape, cmp, &fail_edges);
+            continue;
+        }
+
+        // 3. Struct pattern `.{ f1 = pat1, f2, ... }[!]`
+        if fkind == K1TOK_OP && fop == K1OP_DOT {
+            let lb = k1_scan_full(u32_high(first_tok), pe, &info2);
+            if info2[0] == K1TOK_OP && info2[1] == K1OP_LBRACE {
+                let cl = k1_skip_balanced(lb, pe, 123u32, 125u32);
+                let is_exhaustive = cl < pe && source_byte(cl) == 33u32;
+                let in_s = u32_high(lb);
+                let in_e = if cl > in_s { cl - 1u32 } else { in_s };
+                let is_mem_s = k1_ty_kind(module, s_kty) == K1TK_MEM_STRUCT;
+                var fcur = in_s;
+                var mentioned = 0u32;
+                while fcur < in_e {
+                    let ft = k1_scan_full(fcur, in_e, &info2);
+                    if info2[0] == K1TOK_EOF { break; }
+                    if info2[0] == K1TOK_OP && (info2[1] == K1OP_COMMA || info2[1] == K1OP_SEMI) {
+                        let fnxt = u32_high(ft);
+                        if fnxt <= fcur { break; }
+                        fcur = fnxt;
+                        continue;
+                    }
+                    if info2[0] != K1TOK_IDENT { break; }
+                    // Find comma at depth 0 for this field entry
+                    var entry_e = in_e;
+                    var sc = u32_high(ft);
+                    var dep = 0u32;
+                    while sc < in_e {
+                        decreases in_e - sc
+                        let st = k1_scan_full(sc, in_e, &info2);
+                        if info2[0] == K1TOK_EOF { break; }
+                        if info2[0] == K1TOK_OP && (info2[1] == K1OP_LPAREN || info2[1] == K1OP_LBRACKET || info2[1] == K1OP_LBRACE) { dep = dep + 1u32; }
+                        else if info2[0] == K1TOK_OP && (info2[1] == K1OP_RPAREN || info2[1] == K1OP_RBRACKET || info2[1] == K1OP_RBRACE) && dep > 0u32 { dep = dep - 1u32; }
+                        else if dep == 0u32 && info2[0] == K1TOK_OP && (info2[1] == K1OP_COMMA || info2[1] == K1OP_SEMI) { entry_e = u32_low(st); break; }
+                        let sn = u32_high(st);
+                        if sn <= sc || sn > in_e { break; }
+                        sc = sn;
+                    }
+                    if k1_pat_find_field(module, s_kty, u32_low(ft), u32_high(ft), &fout) {
+                        mentioned = mentioned + 1u32;
+                        let fdty = fout[1];
+                        let foff = fout[2];
+                        let fkty = fout[3];
+                        var fval = 0u32;
+                        var faddr = 0u32;
+                        if is_mem_s {
+                            let base_p = if s_addr != 0u32 { s_addr } else { s_row };
+                            faddr = if foff == 0u32 { base_p } else { value_node(tape, op_add, base_p, constant_node(tape, uty, u64_from_u32(foff)), uty) };
+                            fval = k1_emit_ptr_load(tape, module, fn_row, faddr, fkty);
+                        } else {
+                            fval = k1_load_field_words(module, tape, fn_row, s_row, foff, fdty);
+                        }
+                        let eq = k1_scan_full(u32_high(ft), entry_e, &info2);
+                        if info2[0] == K1TOK_OP && info2[1] == K1OP_EQ {
+                            k1_pat_push(&work, u32_pair(fval, fkty), u32_pair(faddr, refd), u32_pair(u32_high(eq), entry_e));
+                        } else {
+                            // Shorthand field bind `f` (inherits `refd`!)
+                            k1_pat_push(&work, u32_pair(fval, fkty), u32_pair(faddr, refd), ft);
+                        }
+                    }
+                    if entry_e >= in_e { break; }
+                    fcur = entry_e + 1u32;
+                }
+                if is_exhaustive {
+                    let shape = k1_ty_aux(module, s_kty);
+                    if shape != 0u32 && mentioned < module[shape + MOD_FN_ARITY] {
+                        scrut_info[3] = 1u32;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 4. Variant pattern `:variant [subpat]`
+        if fkind == K1TOK_OP && (fop == K1OP_COLON || fop == K1OP_DOT) {
+            let vt = k1_scan_full(u32_high(first_tok), pe, &info2);
+            if info2[0] == K1TOK_IDENT && k1_find_enum_variant_ex(module, s_kty, u32_low(vt), u32_high(vt), &fout) {
+                let tag_v = fout[1];
+                let has_p = fout[2];
+                let pkty = fout[3];
+                let sdew = k1_ty_to_dew(module, s_kty);
+                if s_kty == K1TY_ORDERING {
+                    let cv = constant_node(tape, TY_I8, if tag_v == 255u32 { U64_MAX } else { u64_from_u32(tag_v) });
+                    let cmp = value_node(tape, OP_I32_EQ, s_row, cv, TY_BOOL);
+                    k1_pat_require_cond(tape, cmp, &fail_edges);
+                    continue;
+                }
+                if k1_ty_kind(module, s_kty) == K1TK_ENUM_TAG {
+                    let cmp = value_node(tape, OP_I32_EQ, s_row, constant_node(tape, TY_U32, u64_from_u32(tag_v)), TY_BOOL);
+                    k1_pat_require_cond(tape, cmp, &fail_edges);
+                    continue;
+                }
+                let shape = sdew - TY_NOMINAL_BASE;
+                if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+                    let cmp = value_node(tape, OP_I32_EQ, s_row, constant_node(tape, sdew, u64_from_u32(tag_v)), TY_BOOL);
+                    k1_pat_require_cond(tape, cmp, &fail_edges);
+                    continue;
+                }
+                let tg = value_node(tape, OP_OBJECT_LOAD, s_row, 0u32, TY_U32);
+                let cmp = value_node(tape, OP_I32_EQ, tg, constant_node(tape, TY_U32, u64_from_u32(tag_v)), TY_BOOL);
+                k1_pat_require_cond(tape, cmp, &fail_edges);
+                if has_p != 0u32 && u32_high(vt) < pe {
+                    let pval = k1_load_field_words(module, tape, fn_row, s_row, 1u32, k1_ty_to_dew(module, pkty));
+                    var paddr = 0u32;
+                    if k1_is_mem_agg(module, pkty) {
+                        paddr = pval;
+                    } else if s_addr != 0u32 {
+                        // `k1_emit_ptr_store` lays out handle enums in memory as `[tag: u32 @ 0, payload_words @ 4]`.
+                        paddr = value_node(tape, op_add, s_addr, constant_node(tape, uty, 4u64), uty);
+                    }
+                    k1_pat_push(&work, u32_pair(pval, pkty), u32_pair(paddr, 0u32), u32_pair(u32_high(vt), pe));
+                }
+                continue;
+            }
+        }
+
+        // 5. Variable binding `v` (or ref binding if `refd > 0` inside `.{ x, ... }*`!)
+        if fkind == K1TOK_IDENT {
+            if k1_pat_check_dup(pat_binds, bind_start, u32_low(first_tok), u32_high(first_tok)) {
+                scrut_info[3] = 2u32;
+            }
+            if refd > 0u32 && s_addr != 0u32 {
+                pat_binds.push(u32_low(first_tok)); pat_binds.push(u32_high(first_tok));
+                pat_binds.push(s_addr); pat_binds.push(k1_make_ptr_ty(module, s_kty));
+            } else {
+                pat_binds.push(u32_low(first_tok)); pat_binds.push(u32_high(first_tok));
+                pat_binds.push(s_row); pat_binds.push(s_kty);
+            }
+            continue;
+        }
+    }
+
+    if fail_edges.length == 0u32 {
+        return constant_node(tape, TY_BOOL, 1u64);
+    }
+    // Record matched values & types for each new binding so LIFO 2-way joins can thread phis cleanly.
+    let cur_bvals: Array<U32> = [];
+    let bzero_k: Array<U32> = [];
+    let b_dty: Array<U32> = [];
+    let pb_slots = pat_binds.length / 4u32;
+    let bs_start = bind_start / 4u32;
+    var bs = bs_start;
+    while bs < pb_slots {
+        decreases pb_slots - bs
+        let bi = bs * 4u32;
+        let bk = pat_binds[bi + 3u32];
+        let bd = k1_ty_to_dew(module, bk);
+        if bd != TY_UNIT && pat_binds[bi + 2u32] > 1u32 {
+            cur_bvals.push(pat_binds[bi + 2u32]);
+            bzero_k.push(bk);
+            b_dty.push(bd);
+        } else {
+            cur_bvals.push(0u32);
+            bzero_k.push(0u32);
+            b_dty.push(0u32);
+        }
+        bs = bs + 1u32;
+    }
+
+    // Close every `fail_edges[fi]` in strict LIFO order so the CFG stays 100% 2-way structured!
+    let fe_cnt = fail_edges.length;
+    let bp_cnt = cur_bvals.length;
+    let zvals: Array<U32> = [];
+    var cur_res = constant_node(tape, TY_BOOL, 1u64);
+    var step = 0u32;
+    while step < fe_cnt {
+        decreases fe_cnt - step
+        let fi = fe_cnt - 1u32 - step;
+        let br = fail_edges[fi];
+        let yes_e = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        tape[br + 6u32] = begin_region(tape);
+        let _ = reset_words(&zvals, 0u32);
+        var k = 0u32;
+        while k < bp_cnt {
+            decreases bp_cnt - k
+            if b_dty[k] != 0u32 { zvals.push(k1_emit_zero(tape, module, fn_row, bzero_k[k])); }
+            else { zvals.push(0u32); }
+            k = k + 1u32;
+        }
+        let no_e = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let jblk = begin_region(tape);
+        tape[yes_e + 2u32] = jblk;
+        tape[no_e + 2u32] = jblk;
+        let rphi = make_phi(tape, module, jblk, TY_BOOL);
+        let _ = edge_move(tape, yes_e, rphi, cur_res);
+        let _ = edge_move(tape, no_e, rphi, constant_node(tape, TY_BOOL, 0u64));
+        cur_res = rphi;
+        var pk = 0u32;
+        while pk < bp_cnt {
+            decreases bp_cnt - pk
+            if b_dty[pk] != 0u32 {
+                let bp = make_phi(tape, module, jblk, b_dty[pk]);
+                let _ = edge_move(tape, yes_e, bp, cur_bvals[pk]);
+                let _ = edge_move(tape, no_e, bp, zvals[pk]);
+                cur_bvals[pk] = bp;
+            }
+            pk = pk + 1u32;
+        }
+        step = step + 1u32;
+    }
+
+    var ub = 0u32;
+    while ub < bp_cnt {
+        decreases bp_cnt - ub
+        if b_dty[ub] != 0u32 {
+            pat_binds[(bs_start + ub) * 4u32 + 2u32] = cur_bvals[ub];
+        }
+        ub = ub + 1u32;
+    }
+    cur_res
+}
