@@ -2815,6 +2815,219 @@ async function testUnusedDiagnosticsLsp() {
   }
 }
 
+async function testLean4LspInfoviewAndSymbols() {
+  // Verify package.json registers Lean 4 activation events and `.lean` extension.
+  const pkgPath = path.resolve(__dirname, '../package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  assert.ok((pkg.activationEvents || []).includes('onLanguage:lean4'), 'package.json must activate onLanguage:lean4');
+  assert.ok((pkg.activationEvents || []).includes('onLanguage:lean'), 'package.json must activate onLanguage:lean');
+  assert.ok(
+    (pkg.contributes?.languages || []).some((l) => (l.extensions || []).includes('.lean')),
+    'package.json must register .lean language extension',
+  );
+
+  const leanFileSrc = [
+    'namespace Demo',                                                              // 0
+    '/-- Adds one to a natural number. -/',                                        // 1
+    'def addOne (n : Nat) : Nat := n + 1',                                         // 2
+    'abbrev NatAlias := Nat',                                                      // 3
+    'structure Pair where',                                                        // 4
+    '  fst : Nat',                                                                 // 5
+    '  snd : Nat',                                                                 // 6
+    'inductive Color where',                                                       // 7
+    '  | red',                                                                     // 8
+    '  | blue',                                                                    // 9
+    'class Measurable (α : Type) where',                                           // 10
+    '  measure : α → Nat',                                                         // 11
+    'instance : Measurable Nat where',                                             // 12
+    '  measure n := n',                                                            // 13
+    'end Demo',                                                                    // 14
+    '',                                                                            // 15
+    'theorem step_progression (a b : Nat) : a ≤ 10 → b ≤ 20 → a ≤ 15 ∧ b ≤ 25 := by', // 16
+    '  intro ha',                                                                  // 17
+    '  intro hb',                                                                  // 18
+    '  have hsum : a + b ≤ 30 := by omega',                                        // 19
+    '  constructor',                                                               // 20
+    '  ·',                                                                         // 21
+    '    omega',                                                                   // 22
+    '  ·',                                                                         // 23
+    '    omega',                                                                   // 24
+    '',                                                                            // 25
+    'lemma cases_and_ind (n : Nat) : n + 0 = n := by',                             // 26
+    '  by_cases h : n = 0',                                                        // 27
+    '  · omega',                                                                   // 28
+    '  · induction n',                                                             // 29
+    '    · rfl',                                                                   // 30
+    '    · omega',                                                                 // 31
+    '',                                                                            // 32
+    'theorem uses_addOne (x : Nat) : addOne x = x + 1 := by',                      // 33
+    '  rfl',                                                                       // 34
+  ].join('\n');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-lean4-'));
+  try {
+    const leanPath = path.join(tmpDir, 'proofs.lean');
+    const leanUri = pathToFileURL(leanPath).href;
+    fs.writeFileSync(leanPath, leanFileSrc, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).href,
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: leanUri, languageId: 'lean4', version: 1, text: leanFileSrc },
+      });
+
+      const diags = await client.waitForDiagnostics(leanUri);
+      assert.deepEqual(diags, [], `expected zero Dew parse diagnostics for .lean file, got ${JSON.stringify(diags)}`);
+
+      // 1. Document symbols: namespace + children + top-level theorems/lemmas.
+      const symbols = await client.request('textDocument/documentSymbol', {
+        textDocument: { uri: leanUri },
+      });
+      assert.ok(Array.isArray(symbols) && symbols.length >= 4, `expected Lean document symbols, got ${JSON.stringify(symbols)}`);
+      const nsSym = symbols.find((s) => s.name === 'Demo');
+      assert.ok(nsSym && nsSym.kind === 3, `expected namespace Demo symbol, got ${JSON.stringify(nsSym)}`);
+      const childNames = new Set((nsSym.children || []).map((c) => c.name));
+      for (const expected of ['addOne', 'NatAlias', 'Pair', 'Color', 'Measurable']) {
+        assert.ok(childNames.has(expected), `expected symbol '${expected}' inside namespace Demo, got ${JSON.stringify([...childNames])}`);
+      }
+      assert.ok(symbols.some((s) => s.name === 'step_progression'), 'expected theorem step_progression symbol');
+      assert.ok(symbols.some((s) => s.name === 'cases_and_ind'), 'expected lemma cases_and_ind symbol');
+
+      // 2. Hover on `addOne` call inside `uses_addOne` returns Lean signature + doc comment.
+      const hoverSym = await client.request('textDocument/hover', {
+        textDocument: { uri: leanUri },
+        position: { line: 33, character: 35 }, // on `addOne`
+      });
+      const hoverVal = String(hoverSym?.contents?.value || '');
+      assert.ok(hoverVal.includes('def addOne (n : Nat) : Nat'), `expected addOne Lean signature in hover, got ${hoverVal}`);
+      assert.ok(hoverVal.includes('Adds one to a natural number.'), `expected doc comment in hover, got ${hoverVal}`);
+
+      // 3. Go-to-definition from `addOne` in `uses_addOne` jumps to `def addOne` on line 2.
+      const defLoc = await client.request('textDocument/definition', {
+        textDocument: { uri: leanUri },
+        position: { line: 33, character: 35 },
+      });
+      assert.equal(defLoc?.uri, leanUri);
+      assert.equal(defLoc?.range?.start?.line, 2);
+
+      // 4. CodeLens emits "Run Proof" on Lean theorems and lemmas.
+      const lenses = await client.request('textDocument/codeLens', {
+        textDocument: { uri: leanUri },
+      });
+      assert.ok(
+        lenses.some((l) => l.command?.title === 'Run Proof' && l.command?.arguments?.[1] === 'step_progression'),
+        `expected Run Proof CodeLens on step_progression, got ${JSON.stringify(lenses)}`,
+      );
+
+      // 5. `dewdrop/proofGoal` per-line GoalStack progression on `step_progression`.
+      const reqGoal = (line, character = 4) => client.request('dewdrop/proofGoal', {
+        textDocument: { uri: leanUri },
+        position: { line, character },
+      });
+
+      // Line 16 (before `intro`): 1 goal, initial binders `a : Nat`, `b : Nat`, full implication target.
+      const gBeforeIntro = await reqGoal(16, 0);
+      assert.equal(gBeforeIntro.language, 'lean');
+      assert.equal(gBeforeIntro.theorem, 'step_progression');
+      assert.equal(gBeforeIntro.status, 'goals_open');
+      assert.equal(gBeforeIntro.goalCount, 1);
+      assert.deepEqual(gBeforeIntro.goals[0].hypotheses, ['a : Nat', 'b : Nat']);
+      assert.equal(gBeforeIntro.goals[0].target, 'a ≤ 10 → b ≤ 20 → a ≤ 15 ∧ b ≤ 25');
+
+      // Line 17 (after `intro ha`): `ha : a ≤ 10` moved to hypotheses.
+      const gAfterIntro1 = await reqGoal(17);
+      assert.equal(gAfterIntro1.goalCount, 1);
+      assert.equal(gAfterIntro1.status, 'goals_open');
+      assert.ok(gAfterIntro1.goals[0].hypotheses.includes('ha : a ≤ 10'));
+      assert.equal(gAfterIntro1.goals[0].target, 'b ≤ 20 → a ≤ 15 ∧ b ≤ 25');
+
+      // Line 18 (after `intro hb`): `hb : b ≤ 20` moved to hypotheses.
+      const gAfterIntro2 = await reqGoal(18);
+      assert.equal(gAfterIntro2.goalCount, 1);
+      assert.ok(gAfterIntro2.goals[0].hypotheses.includes('hb : b ≤ 20'));
+      assert.equal(gAfterIntro2.goals[0].target, 'a ≤ 15 ∧ b ≤ 25');
+
+      // Line 19 (after `have hsum`): `hsum : a + b ≤ 30` added to hypotheses.
+      const gAfterHave = await reqGoal(19);
+      assert.equal(gAfterHave.goalCount, 1);
+      assert.ok(gAfterHave.goals[0].hypotheses.includes('hsum : a + b ≤ 30'));
+      assert.equal(gAfterHave.goals[0].target, 'a ≤ 15 ∧ b ≤ 25');
+
+      // Line 20 (after `constructor`): 2 goals (`left` and `right`).
+      const gAfterCtor = await reqGoal(20);
+      assert.equal(gAfterCtor.status, 'goals_open');
+      assert.equal(gAfterCtor.goalCount, 2);
+      assert.equal(gAfterCtor.goals[0].tag, 'left');
+      assert.equal(gAfterCtor.goals[0].target, 'a ≤ 15');
+      assert.equal(gAfterCtor.goals[1].tag, 'right');
+      assert.equal(gAfterCtor.goals[1].target, 'b ≤ 25');
+
+      // Line 21 (first `·` bullet): focuses goal 1 (`left`).
+      const gBullet1 = await reqGoal(21);
+      assert.equal(gBullet1.status, 'goals_open');
+      assert.equal(gBullet1.goalCount, 1);
+      assert.equal(gBullet1.goals[0].tag, 'left');
+      assert.equal(gBullet1.goals[0].target, 'a ≤ 15');
+
+      // Line 22 (after `omega` in first bullet): goal 1 closed, goal 2 (`right`) remains.
+      const gAfterOmega1 = await reqGoal(22);
+      assert.equal(gAfterOmega1.status, 'goals_open');
+      assert.equal(gAfterOmega1.goalCount, 1);
+      assert.equal(gAfterOmega1.goals[0].tag, 'right');
+      assert.equal(gAfterOmega1.goals[0].target, 'b ≤ 25');
+
+      // Line 23 (second `·` bullet): focuses goal 2 (`right`).
+      const gBullet2 = await reqGoal(23);
+      assert.equal(gBullet2.status, 'goals_open');
+      assert.equal(gBullet2.goalCount, 1);
+      assert.equal(gBullet2.goals[0].tag, 'right');
+      assert.equal(gBullet2.goals[0].target, 'b ≤ 25');
+
+      // Line 24 (after final `omega`): no goals remain (`no_goals`).
+      const gDone = await reqGoal(24);
+      assert.equal(gDone.status, 'no_goals');
+      assert.equal(gDone.goalCount, 0);
+      assert.deepEqual(gDone.goals, []);
+
+      // 6. `by_cases` and `induction` goal splitting in `cases_and_ind`.
+      const gByCases = await reqGoal(27);
+      assert.equal(gByCases.theorem, 'cases_and_ind');
+      assert.equal(gByCases.goalCount, 2);
+      assert.equal(gByCases.goals[0].tag, 'pos');
+      assert.ok(gByCases.goals[0].hypotheses.includes('h : n = 0'));
+      assert.equal(gByCases.goals[1].tag, 'neg');
+      assert.ok(gByCases.goals[1].hypotheses.includes('h : ¬(n = 0)'));
+
+      const gInd = await reqGoal(29);
+      assert.equal(gInd.goalCount, 2);
+      assert.equal(gInd.goals[0].tag, 'zero');
+      assert.equal(gInd.goals[1].tag, 'succ');
+      assert.ok(gInd.goals[1].hypotheses.some((h) => h.startsWith('ih :')));
+
+      const gIndDone = await reqGoal(31);
+      assert.equal(gIndDone.status, 'no_goals');
+      assert.equal(gIndDone.goalCount, 0);
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testWave4cUnitRegressions();
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
@@ -2833,6 +3046,7 @@ async function main() {
   await testFormalProofSyntaxLsp();
   await testPhase6LeanProofInfoviewLsp();
   await testUnusedDiagnosticsLsp();
+  await testLean4LspInfoviewAndSymbols();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

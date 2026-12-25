@@ -26,6 +26,7 @@ LIBRARY_FILES = {
     "collections": ("types", "swar", "btree", "bitset", "arena", "lru", "disjoint_set", "fenwick", "trie", "fast_sort", "bloom"),
     "fs": ("files", "bytes"),
     "http": ("http", "bytes"),
+    "lean_stdlib": ("lean_core", "lean_nat", "lean_int", "lean_bitvec", "lean_list"),
     "net": ("net", "bytes"),
 }
 

@@ -1,0 +1,3341 @@
+// Self-contained pure-Dew AIG bit-blaster, Tseitin CNF encoder, iterative CDCL SAT solver,
+// and independent linear RUP proof verifier (`20_midend` layer, placed before `proof_tactics.dew`).
+//
+// Exports (all <= 6 parameters, 100% `--prove-strict` compliant, zero `assume`, fail-closed):
+//   - psat_verify_rup_proof : Independent linear RUP proof checker (2-watched-literal BCP).
+//   - psat_prove_bitvec     : Full 32-atom, 1..64-bit AIG + Tseitin + CDCL + RUP-verified prover.
+//
+// Layering rule: depends ONLY on `00_schema/`, `10_frontend/`, and earlier `20_midend/` files
+// (`proof_abstract.dew`). Does NOT call `proof_tactics.dew` (zero circularity).
+
+// ---- Constants ----
+
+local const PSAT_NODE_STRIDE: U32 = 6     // [kind, op, a, b, c, ty]
+local const PSAT_NODE_CONST: U32 = 1
+local const PSAT_NODE_ATOM: U32 = 2
+local const PSAT_NODE_OP: U32 = 3
+local const PSAT_MAX_ARENA: U32 = 1024
+local const PSAT_MAX_HYPS: U32 = 64
+
+local const PSAT_AIG_FALSE: U32 = 0
+local const PSAT_AIG_TRUE: U32 = 1
+local const PSAT_AIG_STRIDE: U32 = 4      // [kind, a, b, c]: 0=PI, 1=AND, 2=XOR, 3=ITE, 4=MAJ
+local const PSAT_GATE_PI: U32 = 0
+local const PSAT_GATE_AND: U32 = 1
+local const PSAT_GATE_XOR: U32 = 2
+local const PSAT_GATE_ITE: U32 = 3
+local const PSAT_GATE_MAJ: U32 = 4
+local const PSAT_MAX_AIG: U32 = 24576
+local const PSAT_AIG_HT_SIZE: U32 = 32768
+local const PSAT_AIG_HT_MASK: U32 = 32767
+local const PSAT_MAX_ATOMS: U32 = 32
+local const PSAT_MAX_MEMO: U32 = 1024
+
+local const PSAT_CNF_TRUE_VAR: U32 = 1
+local const PSAT_CNF_TRUE_LIT: U32 = 2
+local const PSAT_CNF_FALSE_LIT: U32 = 3
+local const PSAT_MAX_VARS: U32 = 24578
+local const PSAT_MAX_CLAUSES: U32 = 98304
+local const PSAT_MAX_CONFLICTS: U32 = 8192
+local const PSAT_MAX_OUTER: U32 = 524288
+local const PSAT_MAX_RUP_STEPS: U32 = 16384
+
+// Per-variable flat table stride: [val, level, reason, act, phase, seen]
+local const PSAT_VSTRIDE: U32 = 6
+local const PSAT_VAL_UNDEF: U32 = 0
+local const PSAT_VAL_TRUE: U32 = 1
+local const PSAT_VAL_FALSE: U32 = 2
+
+// ---- Compact Struct Contexts (strictly <= 6 fields each) ----
+
+local struct PsatDb {
+    cl_lits: Words;
+    cl_offs: Words;
+    cl_wpos: Words;
+    watch_head: Words;
+    watch_next: Words;
+}
+
+local struct PsatState {
+    vdata: Words;
+    trail: Words;
+    trail_lim: Words;
+    rup_lits: Words;
+    rup_offs: Words;
+    meta: Words;      // [0]=max_var, [1]=qhead, [2]=conflicts, [3]=act_inc, [4]=seen_gen, [5]=has_empty
+}
+
+local struct PsatHeap {
+    elems: Words;     // 1-based max-heap of variable IDs (elems[0] = unused sentinel)
+    pos: Words;       // indexed by var: 0 = not in heap, >= 1 = index in elems
+}
+
+local struct PsatAig {
+    nodes: Words;     // stride 2: [lhs_lit, rhs_lit]; (0, 0) = primary input
+    ht: Words;        // open-addressed strash table of size PSAT_AIG_HT_SIZE
+    bv_pool: Words;   // flat bitvector AIG literal storage
+    memo: Words;      // stride 3: [arena_id, width, pool_off]
+    atoms: Words;     // stride 3: [arena_id, width, pool_off]
+    meta: Words;      // [0]=n_nodes, [1]=oom, [2]=n_atoms
+}
+
+local struct PsatBlastCtx {
+    arena: Words;
+    abs_buf: Words;
+    param_rows: Words;
+    hyps: Words;
+}
+
+// ---- Literal, Type, and Buffer Helpers ----
+
+local fn psat_lit_neg(lit: U32) -> U32 {
+    prove ((lit ^ 1u32) ^ 1u32) == lit by bitvec
+    lit ^ 1u32
+}
+
+local fn psat_lit_var(lit: U32) -> U32 {
+    returns(v => v <= (U32_MAX >> 1u32))
+    lit >> 1u32
+}
+
+local fn psat_lit_valid(lit: U32, max_var: U32) -> Bool {
+    returns(ok => !ok || lit >= 2u32)
+    lit >= 2u32 && (lit >> 1u32) <= max_var
+}
+
+local fn psat_fixed_width(ty: U32) -> U32 {
+    returns(w => w == 0u32 || w == 1u32 || w == 8u32 || w == 16u32 || w == 32u32 || w == 64u32)
+    if ty == TY_BOOL { return 1u32; }
+    if ty == TY_U8 || ty == TY_I8 { return 8u32; }
+    if ty == TY_U16 || ty == TY_I16 { return 16u32; }
+    if ty == TY_U32 || ty == TY_I32 || ty == TY_USIZE32 || ty == TY_ISIZE32 { return 32u32; }
+    if ty == TY_U64 || ty == TY_I64 || ty == TY_USIZE64 || ty == TY_ISIZE64 { return 64u32; }
+    0u32
+}
+
+local fn psat_is_signed_ty(ty: U32) -> Bool {
+    returns(ok => !ok || (ty == TY_I8 || ty == TY_I16 || ty == TY_I32 ||
+        ty == TY_ISIZE32 || ty == TY_I64 || ty == TY_ISIZE64))
+    ty == TY_I8 || ty == TY_I16 || ty == TY_I32 ||
+        ty == TY_ISIZE32 || ty == TY_I64 || ty == TY_ISIZE64
+}
+
+local fn psat_push_zeros(buf: Words, count: U32) -> Unit {
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        buf.push(0u32);
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// 1. INDEPENDENT LINEAR RUP PROOF VERIFIER (`psat_verify_rup_proof`)
+// ============================================================================
+
+local fn psat_rup_eval_lit(val: Words, lit: U32) -> U32 {
+    returns(st => st <= PSAT_VAL_FALSE)
+    let v = lit >> 1u32;
+    if v == 0u32 || v >= val.length { return PSAT_VAL_UNDEF; }
+    let av = val[v];
+    if av == PSAT_VAL_UNDEF { return PSAT_VAL_UNDEF; }
+    let neg = lit & 1u32;
+    if (av == PSAT_VAL_TRUE && neg == 0u32) || (av == PSAT_VAL_FALSE && neg == 1u32) {
+        PSAT_VAL_TRUE
+    } else {
+        PSAT_VAL_FALSE
+    }
+}
+
+// Assign `lit` to TRUE in RUP verifier; returns 0=already TRUE, 1=newly assigned, 2=CONFLICT.
+local fn psat_rup_assign(val: Words, trail: Words, lit: U32) -> U32 {
+    returns(rc => rc <= 2u32)
+    let ev = psat_rup_eval_lit(val, lit);
+    if ev == PSAT_VAL_TRUE { return 0u32; }
+    if ev == PSAT_VAL_FALSE { return 2u32; }
+    let v = lit >> 1u32;
+    if v == 0u32 || v >= val.length { return 2u32; }
+    val[v] = if (lit & 1u32) == 0u32 { PSAT_VAL_TRUE } else { PSAT_VAL_FALSE };
+    trail.push(lit);
+    1u32
+}
+
+local fn psat_rup_undo_to(val: Words, trail: Words, mark: U32) -> Unit {
+    let tlen = trail.length;
+    var i = tlen;
+    while i > mark {
+        invariant i <= tlen
+        decreases i
+        i = i - 1u32;
+        let v = trail[i] >> 1u32;
+        if v < val.length { val[v] = PSAT_VAL_UNDEF; }
+    }
+    let _ = trail.truncate(mark);
+}
+
+// Deduplicate clause `src_lits[start..end)` into `out_buf`.
+// Returns: 0=tautology (skip), 1=empty clause, 2=unit clause (in out_buf[0]), 3=watched clause (>= 2 distinct lits).
+local fn psat_dedup_clause(src_lits: Words, start: U32, end: U32, out_buf: Words) -> U32 {
+    returns(rc => rc <= 3u32)
+    let _ = out_buf.truncate(0u32);
+    if start > end || end > src_lits.length { return 0u32; }
+    var i = start;
+    while i < end {
+        invariant i <= end
+        decreases end - i
+        let l = src_lits[i];
+        var dup = false;
+        let olen = out_buf.length;
+        var j = 0u32;
+        while j < olen {
+            invariant j <= olen
+            decreases olen - j
+            let prev = out_buf[j];
+            if prev == l { dup = true; break; }
+            if prev == (l ^ 1u32) {
+                let _ = out_buf.truncate(0u32);
+                return 0u32;
+            }
+            j = j + 1u32;
+        }
+        if !dup { out_buf.push(l); }
+        i = i + 1u32;
+    }
+    if out_buf.length == 0u32 { return 1u32; }
+    if out_buf.length == 1u32 { return 2u32; }
+    3u32
+}
+
+// Attach a non-tautological clause `cl_buf` (len >= 2) to `db` with 2-watched literals.
+// Returns `clause_id` (or `U32_MAX` on capacity overflow).
+local fn psat_db_add_watched(db: PsatDb, cl_buf: Words) -> U32 {
+    let clen = cl_buf.length;
+    if clen < 2u32 || db.cl_offs.length == 0u32 { return U32_MAX; }
+    let cid = db.cl_offs.length - 1u32;
+    if cid >= PSAT_MAX_CLAUSES { return U32_MAX; }
+    let start = db.cl_lits.length;
+    var i = 0u32;
+    while i < clen {
+        invariant i <= clen
+        decreases clen - i
+        db.cl_lits.push(cl_buf[i]);
+        i = i + 1u32;
+    }
+    db.cl_offs.push(db.cl_lits.length);
+    let l0 = cl_buf[0];
+    let l1 = cl_buf[1];
+    if l0 >= db.watch_head.length || l1 >= db.watch_head.length { return U32_MAX; }
+    let w0 = cid << 1u32;
+    let w1 = w0 | 1u32;
+    db.cl_wpos.push(start);
+    db.cl_wpos.push(start + 1u32);
+    db.watch_next.push(db.watch_head[l0]);
+    db.watch_head[l0] = w0 + 1u32;
+    db.watch_next.push(db.watch_head[l1]);
+    db.watch_head[l1] = w1 + 1u32;
+    cid
+}
+
+// Run 2-watched-literal BCP on RUP verifier's trail starting at `qhead_in`.
+// Returns `true` iff a conflict is derived!
+local fn psat_rup_bcp(db: PsatDb, val: Words, trail: Words, qhead_in: U32, max_steps: U32) -> Bool {
+    var qhead = qhead_in;
+    var steps = 0u32;
+    let wlimit = db.watch_next.length + 1u32;
+    while qhead < trail.length && steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        let p = trail[qhead];
+        qhead = qhead + 1u32;
+        steps = steps + 1u32;
+        let false_lit = p ^ 1u32;
+        if false_lit >= db.watch_head.length { return false; }
+
+        var prev = 0u32;
+        var cur = db.watch_head[false_lit];
+        var wsteps = 0u32;
+        while cur != 0u32 && wsteps < wlimit {
+            invariant wsteps <= wlimit
+            decreases wlimit - wsteps
+            wsteps = wsteps + 1u32;
+            let wid = cur - 1u32;
+            let next = db.watch_next[wid];
+            let cid = wid >> 1u32;
+            let other_w = wid ^ 1u32;
+            let other_pos = db.cl_wpos[other_w];
+            let other_lit = db.cl_lits[other_pos];
+            if psat_rup_eval_lit(val, other_lit) == PSAT_VAL_TRUE {
+                prev = cur;
+                cur = next;
+            } else {
+                let cstart = db.cl_offs[cid];
+                let cend = db.cl_offs[cid + 1u32];
+                let my_pos = db.cl_wpos[wid];
+                var repl_pos = U32_MAX;
+                if cstart <= cend {
+                var k = cstart;
+                while k < cend {
+                    invariant k <= cend
+                    decreases cend - k
+                    if k != my_pos && k != other_pos {
+                        if psat_rup_eval_lit(val, db.cl_lits[k]) != PSAT_VAL_FALSE {
+                            repl_pos = k;
+                            break;
+                        }
+                    }
+                    k = k + 1u32;
+                }
+                }
+                if repl_pos != U32_MAX {
+                    let repl_lit = db.cl_lits[repl_pos];
+                    db.cl_wpos[wid] = repl_pos;
+                    if prev == 0u32 {
+                        db.watch_head[false_lit] = next;
+                    } else {
+                        db.watch_next[prev - 1u32] = next;
+                    }
+                    db.watch_next[wid] = db.watch_head[repl_lit];
+                    db.watch_head[repl_lit] = cur;
+                    cur = next;
+                } else {
+                    prev = cur;
+                    cur = next;
+                    let rc = psat_rup_assign(val, trail, other_lit);
+                    if rc == 2u32 { return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Validate a flat clause table `(lits, offs)` against `max_var`.
+local fn psat_validate_clause_table(lits: Words, offs: Words, max_var: U32) -> Bool {
+    if offs.length == 0u32 || offs[0] != 0u32 { return false; }
+    let ncl = offs.length - 1u32;
+    if ncl > PSAT_MAX_CLAUSES { return false; }
+    var i = 0u32;
+    while i < ncl {
+        invariant i <= ncl
+        decreases ncl - i
+        if offs[i] > offs[i + 1u32] { return false; }
+        i = i + 1u32;
+    }
+    if offs[ncl] != lits.length { return false; }
+    let nlit = lits.length;
+    var j = 0u32;
+    while j < nlit {
+        invariant j <= nlit
+        decreases nlit - j
+        if !psat_lit_valid(lits[j], max_var) { return false; }
+        j = j + 1u32;
+    }
+    true
+}
+
+local fn psat_rup_precheck(max_var: U32, rup_offs_len: U32, last_start: U32, last_end: U32) -> Bool {
+    returns(ok => !ok || (max_var >= 1u32 && max_var <= PSAT_MAX_VARS &&
+        rup_offs_len >= 2u32 && last_start == last_end))
+    if max_var == 0u32 || max_var > PSAT_MAX_VARS { return false; }
+    if rup_offs_len < 2u32 || rup_offs_len - 1u32 > PSAT_MAX_RUP_STEPS { return false; }
+    last_start == last_end
+}
+
+// Independent linear RUP proof verifier (strictly non-recursive, bounded, fail-closed).
+// Returns `true` ONLY IF every derived clause in `(rup_lits, rup_offs)` is a verified
+// Reverse Unit Propagation (RUP) consequence of `(cnf_lits, cnf_offs)` + earlier derived
+// clauses AND the final derived clause is the empty clause (`len == 0`).
+fn psat_verify_rup_proof(
+    cnf_lits: Words,
+    cnf_offs: Words,
+    max_var: U32,
+    rup_lits: Words,
+    rup_offs: Words
+) -> Bool {
+    if max_var == 0u32 || max_var > PSAT_MAX_VARS { return false; }
+    if !psat_validate_clause_table(cnf_lits, cnf_offs, max_var) { return false; }
+    if !psat_validate_clause_table(rup_lits, rup_offs, max_var) { return false; }
+    if rup_offs.length < 2u32 { return false; }
+    let n_rup = rup_offs.length - 1u32;
+    if !psat_rup_precheck(max_var, rup_offs.length, rup_offs[n_rup - 1u32], rup_offs[n_rup]) {
+        return false;
+    }
+    prove max_var >= 1u32 && n_rup >= 1u32
+
+    let cl_lits_b: Array<U32> = [];
+    let cl_offs_b: Array<U32> = [0u32];
+    let cl_wpos_b: Array<U32> = [];
+    let w_head_b: Array<U32> = [];
+    let w_next_b: Array<U32> = [];
+    psat_push_zeros(&w_head_b, (max_var + 1u32) << 1u32);
+    let db = PsatDb::{
+        cl_lits: &cl_lits_b; cl_offs: &cl_offs_b; cl_wpos: &cl_wpos_b;
+        watch_head: &w_head_b; watch_next: &w_next_b;
+    };
+
+    let units: Array<U32> = [];
+    let dedup: Array<U32> = [];
+    var has_empty = false;
+
+    // Load original CNF clauses into active DB
+    let n_orig = cnf_offs.length - 1u32;
+    var ci = 0u32;
+    while ci < n_orig {
+        invariant ci <= n_orig
+        decreases n_orig - ci
+        let kind = psat_dedup_clause(cnf_lits, cnf_offs[ci], cnf_offs[ci + 1u32], &dedup);
+        if kind == 1u32 {
+            has_empty = true;
+        } else if kind == 2u32 {
+            units.push(dedup[0]);
+        } else if kind == 3u32 {
+            if psat_db_add_watched(db, &dedup) == U32_MAX { return false; }
+        }
+        ci = ci + 1u32;
+    }
+
+    let val: Array<U32> = [];
+    psat_push_zeros(&val, max_var + 1u32);
+    let trail: Array<U32> = [];
+    let bcp_budget = max_var + 2u32;
+
+    // Permanently propagate all original level-0 unit clauses once!
+    if !has_empty {
+        let nu = units.length;
+        var ui = 0u32;
+        while ui < nu {
+            invariant ui <= nu
+            decreases nu - ui
+            if psat_rup_assign(&val, &trail, units[ui]) == 2u32 {
+                has_empty = true;
+                break;
+            }
+            ui = ui + 1u32;
+        }
+        if !has_empty && psat_rup_bcp(db, &val, &trail, 0u32, bcp_budget) {
+            has_empty = true;
+        }
+    }
+    var lvl0_mark = trail.length;
+
+    // Verify every derived RUP clause in order
+    var ri = 0u32;
+    while ri < n_rup {
+        invariant ri <= n_rup
+        decreases n_rup - ri
+        let rstart = rup_offs[ri];
+        let rend = rup_offs[ri + 1u32];
+        if rstart > rend { return false; }
+        var step_ok = has_empty;
+        if !step_ok {
+            var conflict = false;
+            // 1. Assume ~l for every literal l in C on top of permanent level-0 trail
+            var li = rstart;
+            while li < rend {
+                invariant li <= rend
+                decreases rend - li
+                if psat_rup_assign(&val, &trail, rup_lits[li] ^ 1u32) == 2u32 {
+                    conflict = true;
+                    break;
+                }
+                li = li + 1u32;
+            }
+            // 2. Run unit propagation on newly assumed literals until conflict or fixpoint
+            if !conflict {
+                conflict = psat_rup_bcp(db, &val, &trail, lvl0_mark, bcp_budget);
+            }
+            psat_rup_undo_to(&val, &trail, lvl0_mark);
+            step_ok = conflict;
+        }
+        if !step_ok { return false; }
+
+        // Append verified derived clause C to active clause set
+        let rkind = psat_dedup_clause(rup_lits, rstart, rend, &dedup);
+        if rkind == 1u32 {
+            has_empty = true;
+        } else if rkind == 2u32 {
+            if !has_empty {
+                if psat_rup_assign(&val, &trail, dedup[0]) == 2u32 ||
+                    psat_rup_bcp(db, &val, &trail, lvl0_mark, bcp_budget) {
+                    has_empty = true;
+                } else {
+                    lvl0_mark = trail.length;
+                }
+            }
+        } else if rkind == 3u32 {
+            if psat_db_add_watched(db, &dedup) == U32_MAX { return false; }
+        }
+        ri = ri + 1u32;
+    }
+    has_empty
+}
+
+// ============================================================================
+// 2. SELF-CONTAINED MINI-TAPE TERM ARENA IMPORTER
+// ============================================================================
+
+local fn psat_node_count(arena: Words) -> U32 {
+    returns(n => n <= U32_MAX / PSAT_NODE_STRIDE)
+    arena.length / PSAT_NODE_STRIDE
+}
+
+local fn psat_node_base(id: U32) -> U32 {
+    if id == 0u32 { return 0u32; }
+    prove id >= 1u32
+    (id - 1u32) * PSAT_NODE_STRIDE
+}
+
+local fn psat_intern(arena: Words, kind_op: U64, ab: U64, c_ty: U64) -> U32 {
+    let kind = u32_low(kind_op);
+    let op = u32_high(kind_op);
+    let a = u32_low(ab);
+    let b = u32_high(ab);
+    let c = u32_low(c_ty);
+    let ty = u32_high(c_ty);
+    let cnt = psat_node_count(arena);
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        let nb = i * PSAT_NODE_STRIDE;
+        if arena[nb] == kind && arena[nb + 1u32] == op && arena[nb + 2u32] == a &&
+            arena[nb + 3u32] == b && arena[nb + 4u32] == c && arena[nb + 5u32] == ty {
+            return i + 1u32;
+        }
+        i = i + 1u32;
+    }
+    if cnt >= PSAT_MAX_ARENA { return 0u32; }
+    arena.push(kind);
+    arena.push(op);
+    arena.push(a);
+    arena.push(b);
+    arena.push(c);
+    arena.push(ty);
+    cnt + 1u32
+}
+
+local fn psat_node_op(arena: Words, id: U32) -> U32 {
+    if id == 0u32 { return 0u32; }
+    let nb = psat_node_base(id);
+    let alen = arena.length;
+    if nb > alen { return 0u32; }
+    let rem = alen - nb;
+    if rem < PSAT_NODE_STRIDE { return 0u32; }
+    prove nb <= alen && rem >= PSAT_NODE_STRIDE
+    if arena[nb] != PSAT_NODE_OP { return 0u32; }
+    arena[nb + 1u32]
+}
+
+local fn psat_node_ty(arena: Words, id: U32) -> U32 {
+    if id == 0u32 { return 0u32; }
+    let nb = psat_node_base(id);
+    let alen = arena.length;
+    if nb > alen { return 0u32; }
+    let rem = alen - nb;
+    if rem < PSAT_NODE_STRIDE { return 0u32; }
+    prove nb <= alen && rem >= PSAT_NODE_STRIDE
+    arena[nb + 5u32]
+}
+
+local fn psat_is_const(arena: Words, id: U32) -> Bool {
+    if id == 0u32 { return false; }
+    let nb = psat_node_base(id);
+    let alen = arena.length;
+    if nb > alen { return false; }
+    let rem = alen - nb;
+    if rem < PSAT_NODE_STRIDE { return false; }
+    prove nb <= alen && rem >= PSAT_NODE_STRIDE
+    arena[nb] == PSAT_NODE_CONST && arena[nb + 1u32] == 0u32
+}
+
+local fn psat_is_bool_const(arena: Words, id: U32, want: Bool) -> Bool {
+    if !psat_is_const(arena, id) { return false; }
+    let nb = psat_node_base(id);
+    let alen = arena.length;
+    if nb > alen { return false; }
+    let rem = alen - nb;
+    if rem < PSAT_NODE_STRIDE { return false; }
+    prove nb <= alen && rem >= PSAT_NODE_STRIDE
+    if arena[nb + 5u32] != TY_BOOL { return false; }
+    let v = u32_pair(arena[nb + 2u32], arena[nb + 3u32]);
+    if want { v == 1u64 } else { v == 0u64 }
+}
+
+local fn psat_node_host_row(arena: Words, id: U32, param_rows: Words) -> U32 {
+    if id == 0u32 { return 0u32; }
+    let nb = psat_node_base(id);
+    let alen = arena.length;
+    if nb > alen { return 0u32; }
+    let rem = alen - nb;
+    if rem < PSAT_NODE_STRIDE { return 0u32; }
+    prove nb <= alen && rem >= PSAT_NODE_STRIDE
+    if arena[nb] != PSAT_NODE_ATOM { return 0u32; }
+    let ak = arena[nb + 1u32];
+    let av = arena[nb + 2u32];
+    if ak == 1u32 { return av; }
+    if ak == 0u32 && av < param_rows.length { return param_rows[av]; }
+    0u32
+}
+
+local fn psat_mini_count_preds(pside: Words, mbase_mlen: U64, preds: Words) -> Bool {
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase || mlen < TAPE_STRIDE || (mlen % TAPE_STRIDE) != 0u32 {
+        return false;
+    }
+    let nrows = mlen / TAPE_STRIDE;
+    psat_push_zeros(preds, nrows);
+    var prev_falls = pside[mbase] != OP_BLOCK;
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if op == OP_MATCH_TABLE { return false; }
+        if op == OP_BLOCK {
+            if prev_falls { return false; }
+            prev_falls = true;
+        } else if op == OP_EDGE {
+            let tgt = pside[mbase + off + 2u32];
+            if (tgt & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return false; }
+            let to = tgt & PSIDE_VAL_MASK;
+            if to >= mlen || (to % TAPE_STRIDE) != 0u32 || pside[mbase + to] != OP_BLOCK { return false; }
+            let ti = to / TAPE_STRIDE;
+            preds[ti] = preds[ti] + 1u32;
+            prev_falls = false;
+        } else if op == OP_BRANCH {
+            let y = pside[mbase + off + 2u32];
+            let n = pside[mbase + off + 6u32];
+            if (y & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG || (n & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG {
+                return false;
+            }
+            let yo = y & PSIDE_VAL_MASK;
+            let no = n & PSIDE_VAL_MASK;
+            if yo >= mlen || (yo % TAPE_STRIDE) != 0u32 || pside[mbase + yo] != OP_BLOCK { return false; }
+            if no >= mlen || (no % TAPE_STRIDE) != 0u32 || pside[mbase + no] != OP_BLOCK { return false; }
+            preds[yo / TAPE_STRIDE] = preds[yo / TAPE_STRIDE] + 1u32;
+            preds[no / TAPE_STRIDE] = preds[no / TAPE_STRIDE] + 1u32;
+            prev_falls = false;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            prev_falls = false;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    true
+}
+
+local fn psat_edge_match_moves(pside: Words, mbase_mlen: U64, edge_off: U32, c0_c1: U64) -> U32 {
+    returns(r => r <= 7u32)
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let c0 = u32_low(c0_c1);
+    let c1 = u32_high(c0_c1);
+    var mask = 0u32;
+    var mv = pside[mbase + edge_off + 3u32];
+    var st = 0u32;
+    while (mv & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && st < 16u32 {
+        invariant st <= 16u32 && mask <= 3u32
+        decreases 16u32 - st
+        let mo = mv & PSIDE_VAL_MASK;
+        if mo >= mlen || mlen - mo < TAPE_STRIDE || (mo % TAPE_STRIDE) != 0u32 || pside[mbase + mo] != OP_EDGE_MOVE {
+            return 4u32;
+        }
+        if mo == c0 { mask = mask | 1u32; }
+        if mo == c1 { mask = mask | 2u32; }
+        mv = pside[mbase + mo + 2u32];
+        st = st + 1u32;
+    }
+    if st == 16u32 && (mv & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG { return 4u32; }
+    mask
+}
+
+local fn psat_mini_enclosing_blk(pside: Words, mbase: U32, row_off: U32) -> U32 {
+    var scan = row_off;
+    while scan >= TAPE_STRIDE {
+        decreases scan
+        scan = scan - TAPE_STRIDE;
+        let op = pside[mbase + scan];
+        if op == OP_BRANCH || op == OP_EDGE || op == OP_MATCH_TABLE { return U32_MAX; }
+        if op == OP_BLOCK { return scan; }
+    }
+    U32_MAX
+}
+
+// Match short-circuiting boolean `&&`/`||` diamond `OP_PHI` (or general 2-arm diamond `OP_SELECT`).
+// Returns: 0=fail, 1=AND(out[0], out[1]), 2=OR(out[0], out[1]), 3=SELECT(cond=out[0], yes=out[1], no=out[2]).
+local fn psat_match_phi_diamond(pside: Words, mbase_mlen: U64, phi_off: U32, out_tri: Words) -> U32 {
+    returns(k => k <= 3u32)
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase || phi_off >= mlen || mlen - phi_off < TAPE_STRIDE ||
+        (phi_off % TAPE_STRIDE) != 0u32 || out_tri.length < 3u32 {
+        return 0u32;
+    }
+    if pside[mbase + phi_off] != OP_PHI { return 0u32; }
+    let phi_ty = pside[mbase + phi_off + 6u32];
+    if psat_fixed_width(phi_ty) == 0u32 { return 0u32; }
+    let preds: Array<U32> = [];
+    if !psat_mini_count_preds(pside, mbase_mlen, &preds) { return 0u32; }
+    let phi_blk = psat_mini_enclosing_blk(pside, mbase, phi_off);
+    if phi_blk == U32_MAX || phi_blk / TAPE_STRIDE >= preds.length || preds[phi_blk / TAPE_STRIDE] != 2u32 {
+        return 0u32;
+    }
+    let phi_blk_enc = PSIDE_LOCAL_TAG | phi_blk;
+    let phi_enc = PSIDE_LOCAL_TAG | phi_off;
+    var mv_cnt = 0u32;
+    var c0 = 0u32;
+    var c1 = 0u32;
+    var s0 = 0u32;
+    var s1 = 0u32;
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        if pside[mbase + off] == OP_EDGE_MOVE && pside[mbase + off + 6u32] == phi_enc {
+            if mv_cnt == 0u32 { s0 = pside[mbase + off + 1u32]; c0 = off; }
+            else if mv_cnt == 1u32 { s1 = pside[mbase + off + 1u32]; c1 = off; }
+            mv_cnt = mv_cnt + 1u32;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    if mv_cnt != 2u32 { return 0u32; }
+    var e0 = U32_MAX;
+    var e1 = U32_MAX;
+    let c01 = u32_pair(c0, c1);
+    off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        if pside[mbase + off] == OP_EDGE {
+            let mm = psat_edge_match_moves(pside, mbase_mlen, off, c01);
+            if (mm & 4u32) != 0u32 || mm == 3u32 { return 0u32; }
+            if (mm & 1u32) != 0u32 {
+                if e0 != U32_MAX || pside[mbase + off + 2u32] != phi_blk_enc { return 0u32; }
+                e0 = off;
+            }
+            if (mm & 2u32) != 0u32 {
+                if e1 != U32_MAX || pside[mbase + off + 2u32] != phi_blk_enc { return 0u32; }
+                e1 = off;
+            }
+        }
+        off = off + TAPE_STRIDE;
+    }
+    if e0 == U32_MAX || e1 == U32_MAX || e0 == e1 || e0 >= phi_blk || e1 >= phi_blk { return 0u32; }
+    let blk0 = psat_mini_enclosing_blk(pside, mbase, e0);
+    let blk1 = psat_mini_enclosing_blk(pside, mbase, e1);
+    if blk0 == U32_MAX || blk1 == U32_MAX || blk0 == blk1 || blk0 == phi_blk || blk1 == phi_blk {
+        return 0u32;
+    }
+    if blk0 / TAPE_STRIDE >= preds.length || blk1 / TAPE_STRIDE >= preds.length ||
+        preds[blk0 / TAPE_STRIDE] != 1u32 || preds[blk1 / TAPE_STRIDE] != 1u32 {
+        return 0u32;
+    }
+    let b0_enc = PSIDE_LOCAL_TAG | blk0;
+    let b1_enc = PSIDE_LOCAL_TAG | blk1;
+    var br_cond = 0u32;
+    var br_yes = 0u32;
+    var br_no = 0u32;
+    var br_off = U32_MAX;
+    var br_cnt = 0u32;
+    off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        if pside[mbase + off] == OP_BRANCH {
+            let cy = pside[mbase + off + 2u32];
+            let cn = pside[mbase + off + 6u32];
+            if (cy == b0_enc || cy == b1_enc) && (cn == b0_enc || cn == b1_enc) && cy != cn {
+                br_cond = pside[mbase + off + 1u32];
+                br_yes = cy;
+                br_no = cn;
+                br_off = off;
+                br_cnt = br_cnt + 1u32;
+            }
+        }
+        off = off + TAPE_STRIDE;
+    }
+    if br_cnt != 1u32 || br_off >= blk0 || br_off >= blk1 || br_off >= phi_blk { return 0u32; }
+    let yes_src = if br_yes == b0_enc { s0 } else { s1 };
+    let no_src = if br_no == b0_enc { s0 } else { s1 };
+    if yes_src == 0u32 || no_src == 0u32 { return 0u32; }
+    if phi_ty == TY_BOOL {
+        var no_is_0 = no_src == br_cond;
+        if !no_is_0 && (no_src & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+            let no_o = no_src & PSIDE_VAL_MASK;
+            if no_o < mlen && mlen - no_o >= TAPE_STRIDE && (no_o % TAPE_STRIDE) == 0u32 &&
+                pside[mbase + no_o] == OP_CONST && pside[mbase + no_o + 6u32] == TY_BOOL &&
+                pside[mbase + no_o + 1u32] == 0u32 && pside[mbase + no_o + 2u32] == 0u32 {
+                no_is_0 = true;
+            }
+        }
+        if no_is_0 {
+            out_tri[0] = br_cond;
+            out_tri[1] = yes_src;
+            return 1u32;
+        }
+        var yes_is_1 = yes_src == br_cond;
+        if !yes_is_1 && (yes_src & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+            let y_o = yes_src & PSIDE_VAL_MASK;
+            if y_o < mlen && mlen - y_o >= TAPE_STRIDE && (y_o % TAPE_STRIDE) == 0u32 &&
+                pside[mbase + y_o] == OP_CONST && pside[mbase + y_o + 6u32] == TY_BOOL &&
+                pside[mbase + y_o + 1u32] == 1u32 && pside[mbase + y_o + 2u32] == 0u32 {
+                yes_is_1 = true;
+            }
+        }
+        if yes_is_1 {
+            out_tri[0] = br_cond;
+            out_tri[1] = no_src;
+            return 2u32;
+        }
+    }
+    out_tri[0] = br_cond;
+    out_tri[1] = yes_src;
+    out_tri[2] = no_src;
+    3u32
+}
+
+local recursive fn psat_import_enc(
+    pside: Words,
+    mbase_mlen: U64,
+    enc: U32,
+    arena: Words,
+    depth: U32
+) -> U32 {
+    decreases depth
+    if depth == 0u32 || enc == 0u32 { return 0u32; }
+    if (enc & PSIDE_PARAM_TAG) != 0u32 {
+        let ord = enc & PSIDE_VAL_MASK;
+        return psat_intern(arena, u32_pair(PSAT_NODE_ATOM, 0u32), u32_pair(ord, 0u32), u32_pair(0u32, 0u32));
+    }
+    if (enc & PSIDE_LOCAL_TAG) == 0u32 {
+        if enc >= TAPE_FIRST_ROW && enc < PSIDE_PARAM_TAG {
+            return psat_intern(arena, u32_pair(PSAT_NODE_ATOM, 1u32), u32_pair(enc, 0u32), u32_pair(0u32, 0u32));
+        }
+        return 0u32;
+    }
+    let mbase = u32_low(mbase_mlen);
+    let mlen = u32_high(mbase_mlen);
+    let plen = pside.length;
+    if mbase > plen || mlen > plen - mbase { return 0u32; }
+    let off = enc & PSIDE_VAL_MASK;
+    if off > mlen || mlen - off < TAPE_STRIDE || (off % TAPE_STRIDE) != 0u32 { return 0u32; }
+    let op = pside[mbase + off];
+    let a = pside[mbase + off + 1u32];
+    let b = pside[mbase + off + 2u32];
+    let c = pside[mbase + off + 3u32];
+    let ty = pside[mbase + off + 6u32];
+
+    if op == OP_CONST {
+        return psat_intern(arena, u32_pair(PSAT_NODE_CONST, 0u32), u32_pair(a, b), u32_pair(0u32, ty));
+    }
+    if op == OP_PARAM || op == OP_PARAM_U8 {
+        return psat_intern(arena, u32_pair(PSAT_NODE_ATOM, 0u32), u32_pair(a, 0u32), u32_pair(0u32, ty));
+    }
+    if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF {
+        return psat_import_enc(pside, mbase_mlen, a, arena, depth - 1u32);
+    }
+    if op == OP_PHI {
+        let tri: Array<U32> = [0u32, 0u32, 0u32];
+        let dk = psat_match_phi_diamond(pside, mbase_mlen, off, &tri);
+        if dk == 1u32 || dk == 2u32 {
+            let l_id = psat_import_enc(pside, mbase_mlen, tri[0], arena, depth - 1u32);
+            let r_id = psat_import_enc(pside, mbase_mlen, tri[1], arena, depth - 1u32);
+            if l_id != 0u32 && r_id != 0u32 {
+                let bop = if dk == 1u32 { OP_I32_AND } else { OP_I32_OR };
+                return psat_intern(arena, u32_pair(PSAT_NODE_OP, bop), u32_pair(l_id, r_id), u32_pair(0u32, TY_BOOL));
+            }
+        } else if dk == 3u32 {
+            let c_id = psat_import_enc(pside, mbase_mlen, tri[0], arena, depth - 1u32);
+            let y_id = psat_import_enc(pside, mbase_mlen, tri[1], arena, depth - 1u32);
+            let n_id = psat_import_enc(pside, mbase_mlen, tri[2], arena, depth - 1u32);
+            if c_id != 0u32 && y_id != 0u32 && n_id != 0u32 {
+                return psat_intern(arena, u32_pair(PSAT_NODE_OP, OP_SELECT), u32_pair(y_id, n_id), u32_pair(c_id, ty));
+            }
+        }
+        return 0u32;
+    }
+    if op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD {
+        let base_id = psat_import_enc(pside, mbase_mlen, a, arena, depth - 1u32);
+        if base_id == 0u32 || psat_fixed_width(ty) == 0u32 { return 0u32; }
+        return psat_intern(arena, u32_pair(PSAT_NODE_OP, OP_OBJECT_LOAD), u32_pair(base_id, b), u32_pair(0u32, ty));
+    }
+    if op == OP_BYTES_LEN {
+        let base_id = psat_import_enc(pside, mbase_mlen, a, arena, depth - 1u32);
+        if base_id == 0u32 || psat_fixed_width(ty) == 0u32 { return 0u32; }
+        return psat_intern(arena, u32_pair(PSAT_NODE_OP, OP_BYTES_LEN), u32_pair(base_id, 0u32), u32_pair(0u32, ty));
+    }
+    if op == OP_I32_EQZ || op == OP_I64_EQZ ||
+        op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S ||
+        op == OP_I32_WRAP_I64 || op == OP_U32_LOW || op == OP_U32_HIGH ||
+        op == OP_I32_BSWAP || op == OP_I64_BSWAP || op == OP_I32_ABS || op == OP_I64_ABS {
+        let a_id = psat_import_enc(pside, mbase_mlen, a, arena, depth - 1u32);
+        if a_id == 0u32 { return 0u32; }
+        return psat_intern(arena, u32_pair(PSAT_NODE_OP, op), u32_pair(a_id, 0u32), u32_pair(0u32, ty));
+    }
+    if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U) ||
+        (op >= OP_I32_ADD && op <= OP_I32_ROTR) || (op >= OP_I64_ADD && op <= OP_I64_ROTR) ||
+        op == OP_I32_ANDNOT || op == OP_I64_ANDNOT || op == OP_U8_SHR_IMM || op == OP_U32_PAIR ||
+        (op >= OP_I32_MIN_S && op <= OP_I64_MAX_U) {
+        let a_id = psat_import_enc(pside, mbase_mlen, a, arena, depth - 1u32);
+        let b_id = psat_import_enc(pside, mbase_mlen, b, arena, depth - 1u32);
+        if a_id == 0u32 || b_id == 0u32 { return 0u32; }
+        return psat_intern(arena, u32_pair(PSAT_NODE_OP, op), u32_pair(a_id, b_id), u32_pair(0u32, ty));
+    }
+    if op == OP_SELECT {
+        let a_id = psat_import_enc(pside, mbase_mlen, a, arena, depth - 1u32);
+        let b_id = psat_import_enc(pside, mbase_mlen, b, arena, depth - 1u32);
+        let c_id = psat_import_enc(pside, mbase_mlen, c, arena, depth - 1u32);
+        if a_id == 0u32 || b_id == 0u32 || c_id == 0u32 { return 0u32; }
+        return psat_intern(arena, u32_pair(PSAT_NODE_OP, OP_SELECT), u32_pair(a_id, b_id), u32_pair(c_id, ty));
+    }
+    0u32
+}
+
+local fn psat_import_rec(pside: Words, rec: U32, arena: Words) -> U32 {
+    let plen = pside.length;
+    if rec > plen || plen - rec < PSIDE_REC_STRIDE { return 0u32; }
+    let cond = pside[rec + 4u32];
+    let mlen = pside[rec + 6u32];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if mbase > plen { return 0u32; }
+    let rem = plen - mbase;
+    if mlen > rem { return 0u32; }
+    prove mbase <= plen && mlen <= rem
+    psat_import_enc(pside, u32_pair(mbase, mlen), cond, arena, 32u32)
+}
+
+local fn psat_is_logic_and(arena: Words, id: U32) -> Bool {
+    let op = psat_node_op(arena, id);
+    if op == OP_SELECT {
+        prove op == OP_SELECT
+        if psat_node_ty(arena, id) != TY_BOOL { return false; }
+        let nb = psat_node_base(id);
+        let no_id = arena[nb + 3u32];
+        let c_id = arena[nb + 4u32];
+        return psat_is_bool_const(arena, no_id, false) || no_id == c_id;
+    }
+    (op == OP_I32_AND || op == OP_I64_AND) && psat_node_ty(arena, id) == TY_BOOL
+}
+
+local fn psat_is_logic_or(arena: Words, id: U32) -> Bool {
+    let op = psat_node_op(arena, id);
+    if op == OP_SELECT {
+        prove op == OP_SELECT
+        if psat_node_ty(arena, id) != TY_BOOL { return false; }
+        let nb = psat_node_base(id);
+        let yes_id = arena[nb + 2u32];
+        let c_id = arena[nb + 4u32];
+        return psat_is_bool_const(arena, yes_id, true) || yes_id == c_id;
+    }
+    (op == OP_I32_OR || op == OP_I64_OR) && psat_node_ty(arena, id) == TY_BOOL
+}
+
+local fn psat_is_logic_not(arena: Words, id: U32) -> Bool {
+    let op = psat_node_op(arena, id);
+    if op == OP_I32_EQZ || op == OP_I64_EQZ {
+        let nb = psat_node_base(id);
+        let arg_ty = psat_node_ty(arena, arena[nb + 2u32]);
+        return psat_node_ty(arena, id) == TY_BOOL && (arg_ty == TY_BOOL || arg_ty == 0u32);
+    }
+    if op == OP_SELECT {
+        prove op == OP_SELECT
+        let nb = psat_node_base(id);
+        return psat_is_bool_const(arena, arena[nb + 2u32], false) &&
+            psat_is_bool_const(arena, arena[nb + 3u32], true);
+    }
+    false
+}
+
+local fn psat_logic_not_arg(arena: Words, id: U32) -> U32 {
+    let nb = psat_node_base(id);
+    let op = arena[nb + 1u32];
+    if op == OP_SELECT {
+        prove op == OP_SELECT
+        return arena[nb + 4u32];
+    }
+    arena[nb + 2u32]
+}
+
+local fn psat_logic_pair(arena: Words, id: U32) -> U64 {
+    let nb = psat_node_base(id);
+    let op = arena[nb + 1u32];
+    if op == OP_SELECT {
+        prove op == OP_SELECT
+        let a = arena[nb + 2u32];
+        let b = arena[nb + 3u32];
+        let c = arena[nb + 4u32];
+        if psat_is_bool_const(arena, b, false) || b == c { return u32_pair(c, a); }
+        return u32_pair(c, b);
+    }
+    u32_pair(arena[nb + 2u32], arena[nb + 3u32])
+}
+
+local recursive fn psat_split_and(arena: Words, id: U32, out_ids: Words, depth: U32) -> Unit {
+    decreases depth
+    if depth == 0u32 || id == 0u32 || out_ids.length >= PSAT_MAX_HYPS { return; }
+    if psat_is_logic_and(arena, id) {
+        let p = psat_logic_pair(arena, id);
+        psat_split_and(arena, u32_low(p), out_ids, depth - 1u32);
+        psat_split_and(arena, u32_high(p), out_ids, depth - 1u32);
+        return;
+    }
+    out_ids.push(id);
+}
+
+local fn psat_collect_hyps(pside: Words, hyp_recs: Words, arena: Words, out_hyps: Words) -> Unit {
+    let n_hr = hyp_recs.length;
+    var i = 0u32;
+    while i < n_hr && out_hyps.length < PSAT_MAX_HYPS {
+        invariant i <= n_hr
+        decreases n_hr - i
+        let h_id = psat_import_rec(pside, hyp_recs[i], arena);
+        if h_id != 0u32 {
+            psat_split_and(arena, h_id, out_hyps, 16u32);
+        }
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// 2b. SOUND FIXED-WIDTH AC & SHIFT-FACTORING NORMALIZER (Z / 2^w Z)
+// ============================================================================
+
+local fn psat_width_mask(w: U32) -> U64 {
+    returns(m => m == 0u64 || m >= 1u64)
+    if w == 1u32 { return 1u64; }
+    if w == 8u32 { return 0xFFu64; }
+    if w == 16u32 { return 0xFFFFu64; }
+    if w == 32u32 { return U64_LOW32_MASK; }
+    if w == 64u32 { return U64_MAX; }
+    0u64
+}
+
+local fn psat_is_shift_op(op: U32) -> Bool {
+    returns(ok => !ok || op != 0u32)
+    op == OP_I32_SHL || op == OP_I64_SHL ||
+        op == OP_I32_SHR_U || op == OP_I64_SHR_U || op == OP_U8_SHR_IMM ||
+        op == OP_I32_SHR_S || op == OP_I64_SHR_S ||
+        op == OP_I32_ROTL || op == OP_I64_ROTL ||
+        op == OP_I32_ROTR || op == OP_I64_ROTR
+}
+
+local fn psat_norm_mk_const(arena: Words, val: U64, ty: U32) -> U32 {
+    let w = psat_fixed_width(ty);
+    let mv = if w != 0u32 { val & psat_width_mask(w) } else { val };
+    prove w <= 64u32
+    psat_intern(arena, u32_pair(PSAT_NODE_CONST, 0u32), mv, u32_pair(0u32, ty))
+}
+
+local struct PsatAddBuf {
+    pos: Words;
+    neg: Words;
+    cacc: Words;
+}
+
+// Flatten additive tree `(ADD/SUB)` of identical `ty` into `PsatAddBuf`.
+local recursive fn psat_collect_add_terms(
+    arena: Words,
+    id: U32,
+    ty_sign: U64,
+    buf: PsatAddBuf,
+    depth: U32
+) -> Bool {
+    decreases depth
+    if depth == 0u32 || id == 0u32 { return false; }
+    let ty = u32_low(ty_sign);
+    let is_neg = u32_high(ty_sign) != 0u32;
+    if buf.pos.length + buf.neg.length >= 64u32 { return false; }
+    let w = psat_fixed_width(ty);
+    if w < 8u32 { return false; }
+    let nty = psat_node_ty(arena, id);
+    if nty != 0u32 && psat_fixed_width(nty) != w { return false; }
+    if psat_is_const(arena, id) {
+        let nb = psat_node_base(id);
+        let cv = u32_pair(arena[nb + 2u32], arena[nb + 3u32]) & psat_width_mask(w);
+        let cur = u32_pair(buf.cacc[0], buf.cacc[1]);
+        let nxt = (if is_neg { cur - cv } else { cur + cv }) & psat_width_mask(w);
+        buf.cacc[0] = u32_low(nxt);
+        buf.cacc[1] = u32_high(nxt);
+        return true;
+    }
+    let op = psat_node_op(arena, id);
+    let want_add = if w == 64u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let want_sub = if w == 64u32 { OP_I64_SUB } else { OP_I32_SUB };
+    if op == want_add || op == want_sub {
+        let nb = psat_node_base(id);
+        let nd = depth - 1u32;
+        let ls = if is_neg { 1u32 } else { 0u32 };
+        let rneg = if op == want_sub { !is_neg } else { is_neg };
+        let rs = if rneg { 1u32 } else { 0u32 };
+        return psat_collect_add_terms(arena, arena[nb + 2u32], u32_pair(ty, ls), buf, nd) &&
+            psat_collect_add_terms(arena, arena[nb + 3u32], u32_pair(ty, rs), buf, nd);
+    }
+    if is_neg { buf.neg.push(id); } else { buf.pos.push(id); }
+    true
+}
+
+local fn psat_sort_u32(arr: Words) -> Unit {
+    let n = arr.length;
+    if n < 2u32 { return; }
+    var i = 1u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let key = arr[i];
+        var j = i;
+        while j > 0u32 && arr[j - 1u32] > key {
+            invariant j <= i
+            decreases j
+            arr[j] = arr[j - 1u32];
+            j = j - 1u32;
+        }
+        arr[j] = key;
+        i = i + 1u32;
+    }
+}
+
+// Canonicalize modular `ADD`/`SUB` chain on `Z / 2^w Z` (cancel opposite pairs + sort terms).
+local fn psat_norm_add_sub(arena: Words, id: U32, ty: U32) -> U32 {
+    let w = psat_fixed_width(ty);
+    if w < 8u32 { return id; }
+    let pos: Array<U32> = [];
+    let neg: Array<U32> = [];
+    let cacc: Array<U32> = [0u32, 0u32];
+    let abuf = PsatAddBuf::{ pos: &pos; neg: &neg; cacc: &cacc };
+    if !psat_collect_add_terms(arena, id, u32_pair(ty, 0u32), abuf, 32u32) {
+        return id;
+    }
+    psat_sort_u32(&pos);
+    psat_sort_u32(&neg);
+    // Cancel matching pairs between sorted `pos` and `neg`
+    let p_keep: Array<U32> = [];
+    let n_keep: Array<U32> = [];
+    var pi = 0u32;
+    var ni = 0u32;
+    let plen = pos.length;
+    let nlen = neg.length;
+    if plen > 64u32 || nlen > 64u32 { return id; }
+    let tot = plen + nlen;
+    var st = 0u32;
+    while st < tot {
+        invariant st <= tot
+        decreases tot - st
+        st = st + 1u32;
+        if pi >= plen && ni >= nlen { break; }
+        if pi < plen && ni < nlen {
+            if pos[pi] == neg[ni] {
+                pi = pi + 1u32;
+                ni = ni + 1u32;
+            } else if pos[pi] < neg[ni] {
+                p_keep.push(pos[pi]);
+                pi = pi + 1u32;
+            } else {
+                n_keep.push(neg[ni]);
+                ni = ni + 1u32;
+            }
+        } else if pi < plen {
+            p_keep.push(pos[pi]);
+            pi = pi + 1u32;
+        } else if ni < nlen {
+            n_keep.push(neg[ni]);
+            ni = ni + 1u32;
+        }
+    }
+    let add_op = if w == 64u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let sub_op = if w == 64u32 { OP_I64_SUB } else { OP_I32_SUB };
+    let cv = u32_pair(cacc[0], cacc[1]) & psat_width_mask(w);
+    var acc = 0u32;
+    let npk = p_keep.length;
+    let nnk = n_keep.length;
+    var i = 0u32;
+    while i < npk {
+        invariant i <= npk
+        decreases npk - i
+        if acc == 0u32 {
+            acc = p_keep[i];
+        } else {
+            acc = psat_intern(arena, u32_pair(PSAT_NODE_OP, add_op), u32_pair(acc, p_keep[i]), u32_pair(0u32, ty));
+            if acc == 0u32 { return id; }
+        }
+        i = i + 1u32;
+    }
+    if acc == 0u32 && (cv != 0u64 || nnk == 0u32) {
+        acc = psat_norm_mk_const(arena, cv, ty);
+        if acc == 0u32 { return id; }
+    } else if acc == 0u32 {
+        acc = psat_norm_mk_const(arena, 0u64, ty);
+        if acc == 0u32 { return id; }
+    } else if cv != 0u64 {
+        let cid = psat_norm_mk_const(arena, cv, ty);
+        if cid == 0u32 { return id; }
+        acc = psat_intern(arena, u32_pair(PSAT_NODE_OP, add_op), u32_pair(acc, cid), u32_pair(0u32, ty));
+        if acc == 0u32 { return id; }
+    }
+    i = 0u32;
+    while i < nnk {
+        invariant i <= nnk
+        decreases nnk - i
+        acc = psat_intern(arena, u32_pair(PSAT_NODE_OP, sub_op), u32_pair(acc, n_keep[i]), u32_pair(0u32, ty));
+        if acc == 0u32 { return id; }
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Flatten associative bitwise chain (`AND`/`OR`/`XOR`) of identical `op` and `ty`.
+local recursive fn psat_collect_bw_terms(
+    arena: Words,
+    id: U32,
+    op_ty: U64,
+    out_terms: Words,
+    depth: U32
+) -> Bool {
+    decreases depth
+    if depth == 0u32 || id == 0u32 || out_terms.length >= 64u32 { return false; }
+    let op = u32_low(op_ty);
+    let ty = u32_high(op_ty);
+    if psat_node_op(arena, id) == op && psat_node_ty(arena, id) == ty {
+        let nb = psat_node_base(id);
+        return psat_collect_bw_terms(arena, arena[nb + 2u32], op_ty, out_terms, depth - 1u32) &&
+            psat_collect_bw_terms(arena, arena[nb + 3u32], op_ty, out_terms, depth - 1u32);
+    }
+    out_terms.push(id);
+    true
+}
+
+// Canonicalize `XOR` chain (cancel duplicate pairs + fold constants).
+local fn psat_norm_xor_flat(arena: Words, id: U32, op: U32, ty: U32) -> U32 {
+    let w = psat_fixed_width(ty);
+    if w < 8u32 { return id; }
+    let terms: Array<U32> = [];
+    if !psat_collect_bw_terms(arena, id, u32_pair(op, ty), &terms, 32u32) || terms.length < 2u32 {
+        return id;
+    }
+    let mask = psat_width_mask(w);
+    var c_acc = 0u64;
+    let non_c: Array<U32> = [];
+    let nt = terms.length;
+    var i = 0u32;
+    while i < nt {
+        invariant i <= nt
+        decreases nt - i
+        let t = terms[i];
+        if psat_is_const(arena, t) {
+            let nb = psat_node_base(t);
+            c_acc = (c_acc ^ u32_pair(arena[nb + 2u32], arena[nb + 3u32])) & mask;
+        } else {
+            non_c.push(t);
+        }
+        i = i + 1u32;
+    }
+    psat_sort_u32(&non_c);
+    // Cancel identical adjacent pairs (`x ^ x = 0`)
+    let kept: Array<U32> = [];
+    let n_nc = non_c.length;
+    i = 0u32;
+    while i < n_nc {
+        invariant i <= n_nc
+        decreases n_nc - i
+        if i + 1u32 < n_nc && non_c[i] == non_c[i + 1u32] {
+            i = i + 2u32;
+        } else {
+            kept.push(non_c[i]);
+            i = i + 1u32;
+        }
+    }
+    var acc = 0u32;
+    let nk = kept.length;
+    i = 0u32;
+    while i < nk {
+        invariant i <= nk
+        decreases nk - i
+        if acc == 0u32 {
+            acc = kept[i];
+        } else {
+            acc = psat_intern(arena, u32_pair(PSAT_NODE_OP, op), u32_pair(acc, kept[i]), u32_pair(0u32, ty));
+            if acc == 0u32 { return id; }
+        }
+        i = i + 1u32;
+    }
+    if acc == 0u32 {
+        let cid = psat_norm_mk_const(arena, c_acc, ty);
+        return if cid != 0u32 { cid } else { id };
+    }
+    if c_acc != 0u64 {
+        let cid = psat_norm_mk_const(arena, c_acc, ty);
+        if cid == 0u32 { return id; }
+        let res = psat_intern(arena, u32_pair(PSAT_NODE_OP, op), u32_pair(acc, cid), u32_pair(0u32, ty));
+        return if res != 0u32 { res } else { id };
+    }
+    acc
+}
+
+// Factor common shift out of `AND`/`OR`/`XOR` chain (`(a << s) op (b << s) == (a op b) << s`),
+// then canonicalize `XOR` chains.
+local fn psat_norm_bitwise(arena: Words, id: U32, op: U32, ty: U32) -> U32 {
+    let w = psat_fixed_width(ty);
+    if w < 8u32 { return id; }
+    let terms: Array<U32> = [];
+    if !psat_collect_bw_terms(arena, id, u32_pair(op, ty), &terms, 32u32) {
+        return id;
+    }
+    let nt = terms.length;
+    if nt < 2u32 { return id; }
+    // Check if ALL terms share an identical `(shift_op, shift_amt)` so we can factor it out!
+    let fop = psat_node_op(arena, terms[0]);
+    if psat_is_shift_op(fop) && psat_node_ty(arena, terms[0]) == ty {
+        let fsh = arena[psat_node_base(terms[0]) + 3u32];
+        var all_same_shift = true;
+        var si = 1u32;
+        while si < nt {
+            invariant si <= nt
+            decreases nt - si
+            let t = terms[si];
+            if psat_node_op(arena, t) != fop || psat_node_ty(arena, t) != ty ||
+                arena[psat_node_base(t) + 3u32] != fsh {
+                all_same_shift = false;
+                break;
+            }
+            si = si + 1u32;
+        }
+        if all_same_shift {
+            var inner = arena[psat_node_base(terms[0]) + 2u32];
+            si = 1u32;
+            while si < nt {
+                invariant si <= nt
+                decreases nt - si
+                let arg = arena[psat_node_base(terms[si]) + 2u32];
+                inner = psat_intern(arena, u32_pair(PSAT_NODE_OP, op), u32_pair(inner, arg), u32_pair(0u32, ty));
+                if inner == 0u32 { return id; }
+                si = si + 1u32;
+            }
+            let inner_norm = if op == OP_I32_XOR || op == OP_I64_XOR {
+                psat_norm_xor_flat(arena, inner, op, ty)
+            } else {
+                inner
+            };
+            let factored = psat_intern(arena, u32_pair(PSAT_NODE_OP, fop), u32_pair(inner_norm, fsh), u32_pair(0u32, ty));
+            return if factored != 0u32 { factored } else { id };
+        }
+    }
+    if op == OP_I32_XOR || op == OP_I64_XOR {
+        return psat_norm_xor_flat(arena, id, op, ty);
+    }
+    id
+}
+
+// Bottom-up sound fixed-width AC & shift-factoring normalizer over the term arena.
+local recursive fn psat_norm_node(arena: Words, id: U32, depth: U32) -> U32 {
+    decreases depth
+    if depth == 0u32 || id == 0u32 { return id; }
+    let nb = psat_node_base(id);
+    if nb > arena.length || arena.length - nb < PSAT_NODE_STRIDE { return id; }
+    if arena[nb] != PSAT_NODE_OP { return id; }
+    let op = arena[nb + 1u32];
+    let a = arena[nb + 2u32];
+    let b = arena[nb + 3u32];
+    let c = arena[nb + 4u32];
+    let ty = arena[nb + 5u32];
+    if op == OP_OBJECT_LOAD || op == OP_BYTES_LEN { return id; }
+    let nd = depth - 1u32;
+    let na = if a != 0u32 { psat_norm_node(arena, a, nd) } else { 0u32 };
+    let nb_id = if b != 0u32 { psat_norm_node(arena, b, nd) } else { 0u32 };
+    let nc = if c != 0u32 { psat_norm_node(arena, c, nd) } else { 0u32 };
+    var cur = id;
+    if na != a || nb_id != b || nc != c {
+        let rebuilt = psat_intern(arena, u32_pair(PSAT_NODE_OP, op), u32_pair(na, nb_id), u32_pair(nc, ty));
+        if rebuilt != 0u32 { cur = rebuilt; }
+    }
+    if op == OP_I32_ADD || op == OP_I64_ADD || op == OP_I32_SUB || op == OP_I64_SUB {
+        return psat_norm_add_sub(arena, cur, ty);
+    }
+    if op == OP_I32_XOR || op == OP_I64_XOR || op == OP_I32_AND || op == OP_I64_AND ||
+        op == OP_I32_OR || op == OP_I64_OR {
+        return psat_norm_bitwise(arena, cur, op, ty);
+    }
+    cur
+}
+
+// ============================================================================
+// 3. STRASHED GATE-DAG BIT-BLASTER (AND / XOR / ITE / MAJ, `PSAT_MAX_AIG = 24576`)
+// ============================================================================
+
+local fn psat_aig_new_input(aig: PsatAig) -> U32 {
+    if aig.meta[1] != 0u32 { return PSAT_AIG_FALSE; }
+    let n = aig.meta[0];
+    if n >= PSAT_MAX_AIG {
+        aig.meta[1] = 1u32;
+        return PSAT_AIG_FALSE;
+    }
+    prove n < PSAT_MAX_AIG
+    aig.nodes.push(PSAT_GATE_PI);
+    aig.nodes.push(0u32);
+    aig.nodes.push(0u32);
+    aig.nodes.push(0u32);
+    let nid = n + 1u32;
+    aig.meta[0] = nid;
+    nid << 1u32
+}
+
+local fn psat_aig_intern_gate(aig: PsatAig, kind: U32, a: U32, b: U32, c: U32) -> U32 {
+    if aig.meta[1] != 0u32 { return PSAT_AIG_FALSE; }
+    let h0 = (kind * 16777619u32) ^ (a * 2654435761u32);
+    let h1 = (b * 2246822519u32) ^ (c * 3266489917u32);
+    var slot = (h0 ^ h1) & PSAT_AIG_HT_MASK;
+    var probes = 0u32;
+    let max_probes = 64u32;
+    while probes < max_probes {
+        invariant probes <= max_probes
+        decreases max_probes - probes
+        let cur = aig.ht[slot];
+        if cur == 0u32 { break; }
+        let idx = (cur - 1u32) * PSAT_AIG_STRIDE;
+        if aig.nodes[idx] == kind && aig.nodes[idx + 1u32] == a &&
+            aig.nodes[idx + 2u32] == b && aig.nodes[idx + 3u32] == c {
+            return cur << 1u32;
+        }
+        slot = (slot + 1u32) & PSAT_AIG_HT_MASK;
+        probes = probes + 1u32;
+    }
+    let n = aig.meta[0];
+    if n >= PSAT_MAX_AIG {
+        aig.meta[1] = 1u32;
+        return PSAT_AIG_FALSE;
+    }
+    aig.nodes.push(kind);
+    aig.nodes.push(a);
+    aig.nodes.push(b);
+    aig.nodes.push(c);
+    let nid = n + 1u32;
+    aig.meta[0] = nid;
+    if probes < max_probes && aig.ht[slot] == 0u32 {
+        aig.ht[slot] = nid;
+    }
+    nid << 1u32
+}
+
+local fn psat_aig_is_pos_and(aig: PsatAig, lit: U32) -> Bool {
+    returns(ok => !ok || lit >= 2u32)
+    if lit < 2u32 || (lit & 1u32) != 0u32 { return false; }
+    let idx = ((lit >> 1u32) - 1u32) * PSAT_AIG_STRIDE;
+    idx + 3u32 < aig.nodes.length && aig.nodes[idx] == PSAT_GATE_AND
+}
+
+local fn psat_aig_and(aig: PsatAig, a_in: U32, b_in: U32) -> U32 {
+    if aig.meta[1] != 0u32 { return PSAT_AIG_FALSE; }
+    if a_in == PSAT_AIG_FALSE || b_in == PSAT_AIG_FALSE { return PSAT_AIG_FALSE; }
+    if a_in == PSAT_AIG_TRUE { return b_in; }
+    if b_in == PSAT_AIG_TRUE { return a_in; }
+    if a_in == b_in { return a_in; }
+    if a_in == (b_in ^ 1u32) { return PSAT_AIG_FALSE; }
+
+    let a = if a_in < b_in { a_in } else { b_in };
+    let b = if a_in < b_in { b_in } else { a_in };
+    prove a_in != b_in && a_in >= 2u32 && b_in >= 2u32
+
+    // 1-step structural simplification on non-negated AND children
+    if psat_aig_is_pos_and(aig, a) {
+        let aidx = ((a >> 1u32) - 1u32) * PSAT_AIG_STRIDE;
+        let a0 = aig.nodes[aidx + 1u32];
+        let a1 = aig.nodes[aidx + 2u32];
+        if a0 == b || a1 == b { return a; }
+        if a0 == (b ^ 1u32) || a1 == (b ^ 1u32) { return PSAT_AIG_FALSE; }
+    }
+    if psat_aig_is_pos_and(aig, b) {
+        let bidx = ((b >> 1u32) - 1u32) * PSAT_AIG_STRIDE;
+        let b0 = aig.nodes[bidx + 1u32];
+        let b1 = aig.nodes[bidx + 2u32];
+        if b0 == a || b1 == a { return b; }
+        if b0 == (a ^ 1u32) || b1 == (a ^ 1u32) { return PSAT_AIG_FALSE; }
+    }
+    psat_aig_intern_gate(aig, PSAT_GATE_AND, a, b, 0u32)
+}
+
+local fn psat_aig_or(aig: PsatAig, a: U32, b: U32) -> U32 {
+    prove ((a ^ 1u32) ^ 1u32) == a && ((b ^ 1u32) ^ 1u32) == b by bitvec
+    let na = psat_lit_neg(a);
+    let nb = psat_lit_neg(b);
+    psat_aig_and(aig, na, nb) ^ 1u32
+}
+
+local fn psat_aig_xor(aig: PsatAig, a: U32, b: U32) -> U32 {
+    if a == PSAT_AIG_FALSE { return b; }
+    if b == PSAT_AIG_FALSE { return a; }
+    if a == PSAT_AIG_TRUE { return b ^ 1u32; }
+    if b == PSAT_AIG_TRUE { return a ^ 1u32; }
+    if a == b { return PSAT_AIG_FALSE; }
+    if a == (b ^ 1u32) { return PSAT_AIG_TRUE; }
+    // Canonicalize polarities: XOR(a^p, b^q) = XOR(a, b) ^ (p ^ q)
+    let flip = (a ^ b) & 1u32;
+    let pa = a & (U32_MAX ^ 1u32);
+    let pb = b & (U32_MAX ^ 1u32);
+    let lo = if pa < pb { pa } else { pb };
+    let hi = if pa < pb { pb } else { pa };
+    prove flip <= 1u32
+    psat_aig_intern_gate(aig, PSAT_GATE_XOR, lo, hi, 0u32) ^ flip
+}
+
+local fn psat_aig_iff(aig: PsatAig, a: U32, b: U32) -> U32 {
+    let x = psat_aig_xor(aig, a, b);
+    prove ((x ^ 1u32) ^ 1u32) == x by bitvec
+    x ^ 1u32
+}
+
+local fn psat_aig_ite(aig: PsatAig, c_in: U32, t_in: U32, e_in: U32) -> U32 {
+    if c_in == PSAT_AIG_TRUE { return t_in; }
+    if c_in == PSAT_AIG_FALSE { return e_in; }
+    if t_in == e_in { return t_in; }
+    if t_in == PSAT_AIG_TRUE { return psat_aig_or(aig, c_in, e_in); }
+    if t_in == PSAT_AIG_FALSE { return psat_aig_and(aig, c_in ^ 1u32, e_in); }
+    if e_in == PSAT_AIG_TRUE { return psat_aig_or(aig, c_in ^ 1u32, t_in); }
+    if e_in == PSAT_AIG_FALSE { return psat_aig_and(aig, c_in, t_in); }
+    if t_in == (e_in ^ 1u32) { return psat_aig_xor(aig, c_in, e_in); }
+    if c_in == t_in { return psat_aig_or(aig, c_in, e_in); }
+    if c_in == (t_in ^ 1u32) { return psat_aig_and(aig, c_in ^ 1u32, e_in); }
+    if c_in == e_in { return psat_aig_and(aig, c_in, t_in); }
+    if c_in == (e_in ^ 1u32) { return psat_aig_or(aig, c_in ^ 1u32, t_in); }
+    // Canonicalize condition polarity (`c` positive) and `t` polarity
+    var c = c_in;
+    var t = t_in;
+    var e = e_in;
+    if (c & 1u32) != 0u32 {
+        c = c ^ 1u32;
+        let tmp = t; t = e; e = tmp;
+    }
+    var flip = 0u32;
+    if (t & 1u32) != 0u32 {
+        t = t ^ 1u32;
+        e = e ^ 1u32;
+        flip = 1u32;
+    }
+    prove flip <= 1u32
+    psat_aig_intern_gate(aig, PSAT_GATE_ITE, c, t, e) ^ flip
+}
+
+local fn psat_aig_maj(aig: PsatAig, a_in: U32, b_in: U32, c_in: U32) -> U32 {
+    if a_in == b_in { return a_in; }
+    if a_in == c_in { return a_in; }
+    if b_in == c_in { return b_in; }
+    if a_in == (b_in ^ 1u32) { return c_in; }
+    if a_in == (c_in ^ 1u32) { return b_in; }
+    if b_in == (c_in ^ 1u32) { return a_in; }
+    if a_in == PSAT_AIG_FALSE { return psat_aig_and(aig, b_in, c_in); }
+    if a_in == PSAT_AIG_TRUE { return psat_aig_or(aig, b_in, c_in); }
+    if b_in == PSAT_AIG_FALSE { return psat_aig_and(aig, a_in, c_in); }
+    if b_in == PSAT_AIG_TRUE { return psat_aig_or(aig, a_in, c_in); }
+    if c_in == PSAT_AIG_FALSE { return psat_aig_and(aig, a_in, b_in); }
+    if c_in == PSAT_AIG_TRUE { return psat_aig_or(aig, a_in, b_in); }
+    // Polarity canonicalization: if >= 2 inputs are negated, negate all 3 and flip output
+    let negs = (a_in & 1u32) + (b_in & 1u32) + (c_in & 1u32);
+    let flip = if negs >= 2u32 { 1u32 } else { 0u32 };
+    var x = a_in ^ flip;
+    var y = b_in ^ flip;
+    var z = c_in ^ flip;
+    if x > y { let t = x; x = y; y = t; }
+    if y > z { let t = y; y = z; z = t; }
+    if x > y { let t = x; x = y; y = t; }
+    prove flip <= 1u32
+    psat_aig_intern_gate(aig, PSAT_GATE_MAJ, x, y, z) ^ flip
+}
+
+local fn psat_aig_alloc_bv(aig: PsatAig, width: U32) -> U32 {
+    let off = aig.bv_pool.length;
+    var i = 0u32;
+    while i < width {
+        invariant i <= width
+        decreases width - i
+        aig.bv_pool.push(0u32);
+        i = i + 1u32;
+    }
+    off
+}
+
+local fn psat_aig_memo_find(aig: PsatAig, arena_id: U32, width: U32) -> U32 {
+    let mlen = aig.memo.length;
+    var i = 0u32;
+    while mlen - i >= 3u32 {
+        invariant i <= mlen
+        decreases mlen - i
+        if aig.memo[i] == arena_id && aig.memo[i + 1u32] == width {
+            return aig.memo[i + 2u32];
+        }
+        i = i + 3u32;
+    }
+    U32_MAX
+}
+
+local fn psat_aig_memo_put(aig: PsatAig, arena_id: U32, width: U32, pool_off: U32) -> Unit {
+    let cnt = aig.memo.length / 3u32;
+    if cnt >= PSAT_MAX_MEMO { return; }
+    prove cnt < PSAT_MAX_MEMO
+    aig.memo.push(arena_id);
+    aig.memo.push(width);
+    aig.memo.push(pool_off);
+}
+
+// Allocate or reuse symbolic bitvector atom of width `width` (seeding known bits from `abs_buf`).
+local fn psat_aig_atom_bv(bctx: PsatBlastCtx, aig: PsatAig, atom_id: U32, width: U32) -> U32 {
+    let alen = aig.atoms.length;
+    var i = 0u32;
+    while alen - i >= 3u32 {
+        invariant i <= alen
+        decreases alen - i
+        if aig.atoms[i] == atom_id {
+            if aig.atoms[i + 1u32] == width { return aig.atoms[i + 2u32]; }
+            return U32_MAX;
+        }
+        i = i + 3u32;
+    }
+    if aig.meta[2] >= PSAT_MAX_ATOMS { return U32_MAX; }
+    var k0 = 0u64;
+    var k1 = 0u64;
+    let hr = psat_node_host_row(bctx.arena, atom_id, bctx.param_rows);
+    if hr >= TAPE_FIRST_ROW {
+        let ulo = pabs_get_umin(bctx.abs_buf, hr);
+        let uhi = pabs_get_umax(bctx.abs_buf, hr);
+        if ulo <= uhi {
+            var cover = ulo ^ uhi;
+            cover = cover | (cover >> 1u64);
+            cover = cover | (cover >> 2u64);
+            cover = cover | (cover >> 4u64);
+            cover = cover | (cover >> 8u64);
+            cover = cover | (cover >> 16u64);
+            cover = cover | (cover >> 32u64);
+            let known = U64_MAX ^ cover;
+            k0 = known & (U64_MAX ^ ulo);
+            k1 = known & ulo;
+        }
+    }
+    let off = psat_aig_alloc_bv(aig, width);
+    var b = 0u32;
+    while b < width {
+        invariant b <= width
+        decreases width - b
+        let bit_m = 1u64 << u32_pair(b, 0u32);
+        if (k0 & bit_m) != 0u64 {
+            aig.bv_pool[off + b] = PSAT_AIG_FALSE;
+        } else if (k1 & bit_m) != 0u64 {
+            aig.bv_pool[off + b] = PSAT_AIG_TRUE;
+        } else {
+            aig.bv_pool[off + b] = psat_aig_new_input(aig);
+        }
+        b = b + 1u32;
+    }
+    if aig.meta[1] != 0u32 { return U32_MAX; }
+    aig.atoms.push(atom_id);
+    aig.atoms.push(width);
+    aig.atoms.push(off);
+    aig.meta[2] = aig.meta[2] + 1u32;
+    off
+}
+
+// Ripple-carry adder / subtractor using native XOR + MAJ (2 gates/bit instead of 9!).
+local fn psat_bv_add_sub(aig: PsatAig, oa: U32, ob: U32, width: U32, is_sub: Bool) -> U32 {
+    let out = psat_aig_alloc_bv(aig, width);
+    var carry = if is_sub { PSAT_AIG_TRUE } else { PSAT_AIG_FALSE };
+    var i = 0u32;
+    while i < width {
+        invariant i <= width
+        decreases width - i
+        let la = aig.bv_pool[oa + i];
+        let lb = if is_sub { aig.bv_pool[ob + i] ^ 1u32 } else { aig.bv_pool[ob + i] };
+        let xab = psat_aig_xor(aig, la, lb);
+        aig.bv_pool[out + i] = psat_aig_xor(aig, xab, carry);
+        if i + 1u32 < width {
+            carry = psat_aig_maj(aig, la, lb, carry);
+        }
+        if aig.meta[1] != 0u32 { return U32_MAX; }
+        i = i + 1u32;
+    }
+    out
+}
+
+// Bitvector multiplication: constant shift-and-add OR small/sparse symbolic shift-and-add.
+local fn psat_bv_mul(aig: PsatAig, oa_in: U32, ob_in: U32, width: U32) -> U32 {
+    // Count non-zero bits on each side and pick the sparser multiplier `ob`.
+    var nz_a = 0u32;
+    var nz_b = 0u32;
+    var sym_a = 0u32;
+    var sym_b = 0u32;
+    var i = 0u32;
+    while i < width {
+        invariant i <= width
+        decreases width - i
+        let la = aig.bv_pool[oa_in + i];
+        let lb = aig.bv_pool[ob_in + i];
+        if la != PSAT_AIG_FALSE { nz_a = nz_a + 1u32; if la != PSAT_AIG_TRUE { sym_a = sym_a + 1u32; } }
+        if lb != PSAT_AIG_FALSE { nz_b = nz_b + 1u32; if lb != PSAT_AIG_TRUE { sym_b = sym_b + 1u32; } }
+        i = i + 1u32;
+    }
+    let swap = (sym_a == 0u32 && sym_b != 0u32) || (sym_a == 0u32 && sym_b == 0u32 && nz_a < nz_b) ||
+        (sym_a != 0u32 && sym_b != 0u32 && nz_a < nz_b);
+    let oa = if swap { ob_in } else { oa_in };
+    let ob = if swap { oa_in } else { ob_in };
+    let nz = if swap { nz_a } else { nz_b };
+    let is_const_b = if swap { sym_a == 0u32 } else { sym_b == 0u32 };
+
+    // Fail closed if symbolic multiplier has > 16 active bits (prevents AIG blowup)
+    if !is_const_b && nz > 16u32 { return U32_MAX; }
+
+    let acc = psat_aig_alloc_bv(aig, width);
+    var acc_init = false;
+    var k = 0u32;
+    while k < width {
+        invariant k <= width
+        decreases width - k
+        let bk = aig.bv_pool[ob + k];
+        if bk != PSAT_AIG_FALSE {
+            if !acc_init {
+                var j = 0u32;
+                while j < width {
+                    invariant j <= width
+                    decreases width - j
+                    if j < k {
+                        aig.bv_pool[acc + j] = PSAT_AIG_FALSE;
+                    } else {
+                        aig.bv_pool[acc + j] = psat_aig_and(aig, aig.bv_pool[oa + (j - k)], bk);
+                    }
+                    j = j + 1u32;
+                }
+                acc_init = true;
+            } else {
+                var carry = PSAT_AIG_FALSE;
+                var j = k;
+                while j < width {
+                    invariant j <= width
+                    decreases width - j
+                    let pp = psat_aig_and(aig, aig.bv_pool[oa + (j - k)], bk);
+                    let cur = aig.bv_pool[acc + j];
+                    let x = psat_aig_xor(aig, cur, pp);
+                    aig.bv_pool[acc + j] = psat_aig_xor(aig, x, carry);
+                    if j + 1u32 < width {
+                        carry = psat_aig_maj(aig, cur, pp, carry);
+                    }
+                    j = j + 1u32;
+                }
+            }
+            if aig.meta[1] != 0u32 { return U32_MAX; }
+        }
+        k = k + 1u32;
+    }
+    acc
+}
+
+// Shift/rotate by constant `sh` (already masked mod `width`).
+// kind: 0=SHL, 1=SHR_U, 2=SHR_S, 3=ROTL, 4=ROTR.
+local fn psat_bv_shift_const(aig: PsatAig, oa: U32, width: U32, sh_in: U32, kind: U32) -> U32 {
+    if width == 0u32 { return U32_MAX; }
+    let sh = sh_in & (width - 1u32);
+    let out = psat_aig_alloc_bv(aig, width);
+    var i = 0u32;
+    while i < width {
+        invariant i <= width
+        decreases width - i
+        if kind == 0u32 {
+            aig.bv_pool[out + i] = if i < sh { PSAT_AIG_FALSE } else { aig.bv_pool[oa + (i - sh)] };
+        } else if kind == 1u32 {
+            aig.bv_pool[out + i] = if i + sh < width { aig.bv_pool[oa + (i + sh)] } else { PSAT_AIG_FALSE };
+        } else if kind == 2u32 {
+            aig.bv_pool[out + i] = if i + sh < width { aig.bv_pool[oa + (i + sh)] } else { aig.bv_pool[oa + (width - 1u32)] };
+        } else if kind == 3u32 {
+            let src = if i >= sh { i - sh } else { i + width - sh };
+            aig.bv_pool[out + i] = aig.bv_pool[oa + src];
+        } else {
+            let src = if i + sh < width { i + sh } else { i + sh - width };
+            aig.bv_pool[out + i] = aig.bv_pool[oa + src];
+        }
+        i = i + 1u32;
+    }
+    out
+}
+
+// Logarithmic barrel shifter for variable shift/rotate amount `bv_pool[ob..ob+stages)`.
+// kind: 0=SHL, 1=SHR_U, 2=SHR_S, 3=ROTL, 4=ROTR.
+local fn psat_bv_barrel_shift(aig: PsatAig, oa: U32, ob: U32, width: U32, kind: U32) -> U32 {
+    let stages = if width == 8u32 { 3u32 }
+        else if width == 16u32 { 4u32 }
+        else if width == 32u32 { 5u32 }
+        else if width == 64u32 { 6u32 }
+        else { return U32_MAX; };
+    var cur = oa;
+    var s = 0u32;
+    while s < stages {
+        invariant s <= stages
+        decreases stages - s
+        let sel = aig.bv_pool[ob + s];
+        if sel != PSAT_AIG_FALSE {
+            let step = 1u32 << s;
+            let nxt = psat_aig_alloc_bv(aig, width);
+            var i = 0u32;
+            while i < width {
+                invariant i <= width
+                decreases width - i
+                var shifted = PSAT_AIG_FALSE;
+                if kind == 0u32 {
+                    shifted = if i < step { PSAT_AIG_FALSE } else { aig.bv_pool[cur + (i - step)] };
+                } else if kind == 1u32 {
+                    shifted = if i + step < width { aig.bv_pool[cur + (i + step)] } else { PSAT_AIG_FALSE };
+                } else if kind == 2u32 {
+                    shifted = if i + step < width { aig.bv_pool[cur + (i + step)] } else { aig.bv_pool[cur + (width - 1u32)] };
+                } else if kind == 3u32 {
+                    let src = if i >= step { i - step } else { i + width - step };
+                    shifted = aig.bv_pool[cur + src];
+                } else {
+                    let src = if i + step < width { i + step } else { i + step - width };
+                    shifted = aig.bv_pool[cur + src];
+                }
+                aig.bv_pool[nxt + i] = psat_aig_ite(aig, sel, shifted, aig.bv_pool[cur + i]);
+                if aig.meta[1] != 0u32 { return U32_MAX; }
+                i = i + 1u32;
+            }
+            cur = nxt;
+        }
+        s = s + 1u32;
+    }
+    cur
+}
+
+// Unsigned or signed bitvector less-than (`a < b`) using 1 native MAJ gate per bit!
+local fn psat_bv_lt(aig: PsatAig, oa: U32, ob: U32, width: U32, is_signed: Bool) -> U32 {
+    if width == 0u32 { return PSAT_AIG_FALSE; }
+    var lt = PSAT_AIG_FALSE;
+    var i = 0u32;
+    while i < width {
+        invariant i <= width
+        decreases width - i
+        let flip = is_signed && i + 1u32 == width;
+        let la = if flip { aig.bv_pool[oa + i] ^ 1u32 } else { aig.bv_pool[oa + i] };
+        let lb = if flip { aig.bv_pool[ob + i] ^ 1u32 } else { aig.bv_pool[ob + i] };
+        lt = psat_aig_maj(aig, la ^ 1u32, lb, lt);
+        if aig.meta[1] != 0u32 { return PSAT_AIG_FALSE; }
+        i = i + 1u32;
+    }
+    lt
+}
+
+local fn psat_bv_eq(aig: PsatAig, oa: U32, ob: U32, width: U32) -> U32 {
+    var eq = PSAT_AIG_TRUE;
+    var i = 0u32;
+    while i < width {
+        invariant i <= width
+        decreases width - i
+        let bit_eq = psat_aig_iff(aig, aig.bv_pool[oa + i], aig.bv_pool[ob + i]);
+        eq = psat_aig_and(aig, eq, bit_eq);
+        if eq == PSAT_AIG_FALSE || aig.meta[1] != 0u32 { return PSAT_AIG_FALSE; }
+        i = i + 1u32;
+    }
+    eq
+}
+
+local fn psat_infer_cmp_width(arena: Words, op: U32, lhs: U32, rhs: U32) -> U32 {
+    returns(w => w <= 64u32)
+    let lw = psat_fixed_width(psat_node_ty(arena, lhs));
+    let rw = psat_fixed_width(psat_node_ty(arena, rhs));
+    if lw != 0u32 && rw != 0u32 && lw != rw { return 0u32; }
+    let known = if lw != 0u32 { lw } else { rw };
+    let is64 = op >= OP_I64_EQ && op <= OP_I64_GE_U;
+    if is64 {
+        if known != 0u32 && known != 64u32 { return 0u32; }
+        return 64u32;
+    }
+    if known == 64u32 { return 0u32; }
+    if known != 0u32 { return known; }
+    32u32
+}
+
+// Forward-mutual-free recursive bit-blaster: returns `pool_off` (width `width` words in `aig.bv_pool`),
+// or `U32_MAX` on unsupported op / type mismatch / budget exhaustion (fail closed).
+// For `width == 1`, blasts Boolean formulas into `bv_pool[out]`!
+local recursive fn psat_blast_node(
+    bctx: PsatBlastCtx,
+    aig: PsatAig,
+    id: U32,
+    width: U32,
+    depth: U32
+) -> U32 {
+    decreases depth
+    if depth == 0u32 || id == 0u32 || aig.meta[1] != 0u32 { return U32_MAX; }
+    if width != 1u32 && width != 8u32 && width != 16u32 && width != 32u32 && width != 64u32 {
+        return U32_MAX;
+    }
+    let cached = psat_aig_memo_find(aig, id, width);
+    if cached != U32_MAX { return cached; }
+
+    let arena = bctx.arena;
+    let nb = psat_node_base(id);
+    if nb > arena.length || arena.length - nb < PSAT_NODE_STRIDE { return U32_MAX; }
+    let kind = arena[nb];
+    let op = arena[nb + 1u32];
+    let a = arena[nb + 2u32];
+    let b = arena[nb + 3u32];
+    let c = arena[nb + 4u32];
+    let ty = arena[nb + 5u32];
+    let nd = depth - 1u32;
+
+    if ty != 0u32 {
+        let tw = psat_fixed_width(ty);
+        if tw == 0u32 { return U32_MAX; }
+        if tw != width { return U32_MAX; }
+    }
+
+    var res_off = U32_MAX;
+    if kind == PSAT_NODE_CONST && op == 0u32 {
+        let val = u32_pair(a, b);
+        let out = psat_aig_alloc_bv(aig, width);
+        var bi = 0u32;
+        while bi < width {
+            invariant bi <= width
+            decreases width - bi
+            aig.bv_pool[out + bi] = if ((val >> u32_pair(bi, 0u32)) & 1u64) != 0u64 {
+                PSAT_AIG_TRUE
+            } else {
+                PSAT_AIG_FALSE
+            };
+            bi = bi + 1u32;
+        }
+        res_off = out;
+    } else if kind == PSAT_NODE_ATOM {
+        res_off = psat_aig_atom_bv(bctx, aig, id, width);
+    } else if kind == PSAT_NODE_OP {
+        if op == OP_OBJECT_LOAD || op == OP_BYTES_LEN {
+            res_off = psat_aig_atom_bv(bctx, aig, id, width);
+        } else if op == OP_SELECT {
+            let oc = psat_blast_node(bctx, aig, c, 1u32, nd);
+            let ot = psat_blast_node(bctx, aig, a, width, nd);
+            let oe = psat_blast_node(bctx, aig, b, width, nd);
+            if oc == U32_MAX || ot == U32_MAX || oe == U32_MAX { return U32_MAX; }
+            let clit = aig.bv_pool[oc];
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                aig.bv_pool[out + bi] = psat_aig_ite(aig, clit, aig.bv_pool[ot + bi], aig.bv_pool[oe + bi]);
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_I32_EQZ || op == OP_I64_EQZ {
+            if width != 1u32 { return U32_MAX; }
+            let aty = psat_node_ty(arena, a);
+            let aw = psat_fixed_width(aty);
+            var sw = 0u32;
+            if op == OP_I64_EQZ {
+                if aw != 0u32 && aw != 64u32 { return U32_MAX; }
+                sw = 64u32;
+            } else if aw != 0u32 {
+                if aw == 64u32 { return U32_MAX; }
+                sw = aw;
+            } else {
+                // Untyped param/host atom: only blast as 1-bit Bool if proven in [0, 1]
+                let ahr = psat_node_host_row(arena, a, bctx.param_rows);
+                if ahr >= TAPE_FIRST_ROW && pabs_get_umax(bctx.abs_buf, ahr) <= 1u64 {
+                    sw = 1u32;
+                } else {
+                    return U32_MAX;
+                }
+            }
+            let oa = psat_blast_node(bctx, aig, a, sw, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            var eqz = PSAT_AIG_TRUE;
+            var bi = 0u32;
+            while bi < sw {
+                invariant bi <= sw
+                decreases sw - bi
+                eqz = psat_aig_and(aig, eqz, aig.bv_pool[oa + bi] ^ 1u32);
+                bi = bi + 1u32;
+            }
+            let out = psat_aig_alloc_bv(aig, 1u32);
+            aig.bv_pool[out] = eqz;
+            res_off = out;
+        } else if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U) {
+            if width != 1u32 { return U32_MAX; }
+            let cw = psat_infer_cmp_width(arena, op, a, b);
+            if cw == 0u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, cw, nd);
+            let ob = psat_blast_node(bctx, aig, b, cw, nd);
+            if oa == U32_MAX || ob == U32_MAX { return U32_MAX; }
+            let pred = if op >= OP_I64_EQ { op - OP_I64_EQ } else { op - OP_I32_EQ };
+            var cmp_lit = PSAT_AIG_FALSE;
+            if pred == 0u32 { cmp_lit = psat_bv_eq(aig, oa, ob, cw); }
+            else if pred == 1u32 { cmp_lit = psat_bv_eq(aig, oa, ob, cw) ^ 1u32; }
+            else if cw == 1u32 { return U32_MAX; }
+            else if pred == 2u32 { cmp_lit = psat_bv_lt(aig, oa, ob, cw, true); }
+            else if pred == 3u32 { cmp_lit = psat_bv_lt(aig, oa, ob, cw, false); }
+            else if pred == 4u32 { cmp_lit = psat_bv_lt(aig, ob, oa, cw, true); }
+            else if pred == 5u32 { cmp_lit = psat_bv_lt(aig, ob, oa, cw, false); }
+            else if pred == 6u32 { cmp_lit = psat_bv_lt(aig, ob, oa, cw, true) ^ 1u32; }
+            else if pred == 7u32 { cmp_lit = psat_bv_lt(aig, ob, oa, cw, false) ^ 1u32; }
+            else if pred == 8u32 { cmp_lit = psat_bv_lt(aig, oa, ob, cw, true) ^ 1u32; }
+            else { cmp_lit = psat_bv_lt(aig, oa, ob, cw, false) ^ 1u32; }
+            let out = psat_aig_alloc_bv(aig, 1u32);
+            aig.bv_pool[out] = cmp_lit;
+            res_off = out;
+        } else if op == OP_I32_AND || op == OP_I64_AND || op == OP_I32_OR || op == OP_I64_OR ||
+            op == OP_I32_XOR || op == OP_I64_XOR || op == OP_I32_ANDNOT || op == OP_I64_ANDNOT {
+            let is64 = op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR || op == OP_I64_ANDNOT;
+            if is64 && width != 64u32 { return U32_MAX; }
+            if !is64 && width == 64u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            let ob = psat_blast_node(bctx, aig, b, width, nd);
+            if oa == U32_MAX || ob == U32_MAX { return U32_MAX; }
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                let la = aig.bv_pool[oa + bi];
+                let lb = aig.bv_pool[ob + bi];
+                if op == OP_I32_AND || op == OP_I64_AND { aig.bv_pool[out + bi] = psat_aig_and(aig, la, lb); }
+                else if op == OP_I32_ANDNOT || op == OP_I64_ANDNOT { aig.bv_pool[out + bi] = psat_aig_and(aig, la, lb ^ 1u32); }
+                else if op == OP_I32_OR || op == OP_I64_OR { aig.bv_pool[out + bi] = psat_aig_or(aig, la, lb); }
+                else { aig.bv_pool[out + bi] = psat_aig_xor(aig, la, lb); }
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_I32_ADD || op == OP_I64_ADD || op == OP_I32_SUB || op == OP_I64_SUB {
+            let is64 = op == OP_I64_ADD || op == OP_I64_SUB;
+            if width < 8u32 || (is64 && width != 64u32) || (!is64 && width == 64u32) { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            let ob = psat_blast_node(bctx, aig, b, width, nd);
+            if oa == U32_MAX || ob == U32_MAX { return U32_MAX; }
+            res_off = psat_bv_add_sub(aig, oa, ob, width, op == OP_I32_SUB || op == OP_I64_SUB);
+        } else if op == OP_I32_MUL || op == OP_I64_MUL {
+            let is64 = op == OP_I64_MUL;
+            if width < 8u32 || (is64 && width != 64u32) || (!is64 && width == 64u32) { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            let ob = psat_blast_node(bctx, aig, b, width, nd);
+            if oa == U32_MAX || ob == U32_MAX { return U32_MAX; }
+            res_off = psat_bv_mul(aig, oa, ob, width);
+        } else if op == OP_I32_DIV_U || op == OP_I64_DIV_U || op == OP_I32_REM_U || op == OP_I64_REM_U {
+            let is64 = op == OP_I64_DIV_U || op == OP_I64_REM_U;
+            if width < 8u32 || (is64 && width != 64u32) || (!is64 && width == 64u32) { return U32_MAX; }
+            if !psat_is_const(arena, b) { return U32_MAX; }
+            let bnb = psat_node_base(b);
+            let dv = u32_pair(arena[bnb + 2u32], arena[bnb + 3u32]);
+            if dv == 0u64 || (dv & (dv - 1u64)) != 0u64 { return U32_MAX; }
+            var sh = 0u32;
+            var tmp_d = dv;
+            while tmp_d > 1u64 && sh < width {
+                invariant sh <= width
+                decreases width - sh
+                tmp_d = tmp_d >> 1u64;
+                sh = sh + 1u32;
+            }
+            if tmp_d != 1u64 || sh >= width { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            if op == OP_I32_DIV_U || op == OP_I64_DIV_U {
+                res_off = psat_bv_shift_const(aig, oa, width, sh, 1u32);
+            } else {
+                let out = psat_aig_alloc_bv(aig, width);
+                var bi = 0u32;
+                while bi < width {
+                    invariant bi <= width
+                    decreases width - bi
+                    aig.bv_pool[out + bi] = if bi < sh { aig.bv_pool[oa + bi] } else { PSAT_AIG_FALSE };
+                    bi = bi + 1u32;
+                }
+                res_off = out;
+            }
+        } else if op == OP_I32_SHL || op == OP_I64_SHL || op == OP_I32_SHR_U || op == OP_I64_SHR_U ||
+            op == OP_I32_SHR_S || op == OP_I64_SHR_S || op == OP_U8_SHR_IMM ||
+            op == OP_I32_ROTL || op == OP_I64_ROTL || op == OP_I32_ROTR || op == OP_I64_ROTR {
+            let is64 = op == OP_I64_SHL || op == OP_I64_SHR_U || op == OP_I64_SHR_S ||
+                op == OP_I64_ROTL || op == OP_I64_ROTR;
+            let is_rot = op == OP_I32_ROTL || op == OP_I64_ROTL || op == OP_I32_ROTR || op == OP_I64_ROTR;
+            if width < 8u32 || (is64 && width != 64u32) || (!is64 && width == 64u32) { return U32_MAX; }
+            if is_rot && width != (if is64 { 64u32 } else { 32u32 }) { return U32_MAX; }
+            let skind = if op == OP_I32_SHL || op == OP_I64_SHL { 0u32 }
+                else if op == OP_I32_SHR_U || op == OP_I64_SHR_U || op == OP_U8_SHR_IMM { 1u32 }
+                else if op == OP_I32_SHR_S || op == OP_I64_SHR_S { 2u32 }
+                else if op == OP_I32_ROTL || op == OP_I64_ROTL { 3u32 }
+                else { 4u32 };
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            if psat_is_const(arena, b) {
+                let bnb = psat_node_base(b);
+                res_off = psat_bv_shift_const(aig, oa, width, arena[bnb + 2u32], skind);
+            } else {
+                let bw = psat_fixed_width(psat_node_ty(arena, b));
+                let sbw = if bw >= 8u32 { bw } else { width };
+                let ob = psat_blast_node(bctx, aig, b, sbw, nd);
+                if ob == U32_MAX { return U32_MAX; }
+                res_off = psat_bv_barrel_shift(aig, oa, ob, width, skind);
+            }
+        } else if op == OP_I32_MIN_S || op == OP_I32_MIN_U || op == OP_I32_MAX_S || op == OP_I32_MAX_U ||
+            op == OP_I64_MIN_S || op == OP_I64_MIN_U || op == OP_I64_MAX_S || op == OP_I64_MAX_U {
+            let is64 = op >= OP_I64_MIN_S;
+            if width < 8u32 || (is64 && width != 64u32) || (!is64 && width == 64u32) { return U32_MAX; }
+            let is_s = op == OP_I32_MIN_S || op == OP_I32_MAX_S || op == OP_I64_MIN_S || op == OP_I64_MAX_S;
+            let is_min = op == OP_I32_MIN_S || op == OP_I32_MIN_U || op == OP_I64_MIN_S || op == OP_I64_MIN_U;
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            let ob = psat_blast_node(bctx, aig, b, width, nd);
+            if oa == U32_MAX || ob == U32_MAX { return U32_MAX; }
+            let lt = psat_bv_lt(aig, oa, ob, width, is_s);
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                aig.bv_pool[out + bi] = if is_min {
+                    psat_aig_ite(aig, lt, aig.bv_pool[oa + bi], aig.bv_pool[ob + bi])
+                } else {
+                    psat_aig_ite(aig, lt, aig.bv_pool[ob + bi], aig.bv_pool[oa + bi])
+                };
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_I32_ABS || op == OP_I64_ABS {
+            let need_w = if op == OP_I64_ABS { 64u32 } else { 32u32 };
+            if width != need_w || (ty != 0u32 && !psat_is_signed_ty(ty)) { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            let zero = psat_aig_alloc_bv(aig, width);
+            let nega = psat_bv_add_sub(aig, zero, oa, width, true);
+            if nega == U32_MAX { return U32_MAX; }
+            let sgn = aig.bv_pool[oa + (width - 1u32)];
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                aig.bv_pool[out + bi] = psat_aig_ite(aig, sgn, aig.bv_pool[nega + bi], aig.bv_pool[oa + bi]);
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_I32_BSWAP || op == OP_I64_BSWAP {
+            let need_w = if op == OP_I64_BSWAP { 64u32 } else { 32u32 };
+            if width != need_w { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, width, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            let nbytes = width >> 3u32;
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                let byte_i = bi >> 3u32;
+                let bit_i = bi & 7u32;
+                let src_byte = (nbytes - 1u32) - byte_i;
+                aig.bv_pool[out + bi] = aig.bv_pool[oa + ((src_byte << 3u32) | bit_i)];
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S {
+            if width != 64u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, 32u32, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            let out = psat_aig_alloc_bv(aig, 64u32);
+            let fill = if op == OP_I64_EXTEND_I32_S { aig.bv_pool[oa + 31u32] } else { PSAT_AIG_FALSE };
+            var bi = 0u32;
+            while bi < 64u32 {
+                invariant bi <= 64u32
+                decreases 64u32 - bi
+                aig.bv_pool[out + bi] = if bi < 32u32 { aig.bv_pool[oa + bi] } else { fill };
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_I32_WRAP_I64 || op == OP_U32_LOW {
+            if width < 8u32 || width == 64u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, 64u32, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                aig.bv_pool[out + bi] = aig.bv_pool[oa + bi];
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_U32_HIGH {
+            if width != 32u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, 64u32, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            let out = psat_aig_alloc_bv(aig, 32u32);
+            var bi = 0u32;
+            while bi < 32u32 {
+                invariant bi <= 32u32
+                decreases 32u32 - bi
+                aig.bv_pool[out + bi] = aig.bv_pool[oa + (bi + 32u32)];
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_U32_PAIR {
+            if width != 64u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, 32u32, nd);
+            let ob = psat_blast_node(bctx, aig, b, 32u32, nd);
+            if oa == U32_MAX || ob == U32_MAX { return U32_MAX; }
+            let out = psat_aig_alloc_bv(aig, 64u32);
+            var bi = 0u32;
+            while bi < 32u32 {
+                invariant bi <= 32u32
+                decreases 32u32 - bi
+                aig.bv_pool[out + bi] = aig.bv_pool[oa + bi];
+                aig.bv_pool[out + (bi + 32u32)] = aig.bv_pool[ob + bi];
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        } else if op == OP_U32_FROM_U8 {
+            let sty = psat_node_ty(arena, a);
+            let sw = psat_fixed_width(sty);
+            if sw == 0u32 { return U32_MAX; }
+            let oa = psat_blast_node(bctx, aig, a, sw, nd);
+            if oa == U32_MAX { return U32_MAX; }
+            let is_s = psat_is_signed_ty(sty);
+            let fill = if is_s { aig.bv_pool[oa + (sw - 1u32)] } else { PSAT_AIG_FALSE };
+            let out = psat_aig_alloc_bv(aig, width);
+            var bi = 0u32;
+            while bi < width {
+                invariant bi <= width
+                decreases width - bi
+                aig.bv_pool[out + bi] = if bi < sw { aig.bv_pool[oa + bi] } else { fill };
+                bi = bi + 1u32;
+            }
+            res_off = out;
+        }
+    }
+
+    if res_off == U32_MAX || aig.meta[1] != 0u32 { return U32_MAX; }
+    psat_aig_memo_put(aig, id, width, res_off);
+    res_off
+}
+
+// ============================================================================
+// 4. TSEITIN CNF ENCODER (REACHABLE AIG GATES -> IMMUTABLE CNF)
+// ============================================================================
+
+local fn psat_aig_to_cnf_lit(aig_lit: U32, var_map: Words) -> U32 {
+    if aig_lit == PSAT_AIG_FALSE { return PSAT_CNF_FALSE_LIT; }
+    if aig_lit == PSAT_AIG_TRUE { return PSAT_CNF_TRUE_LIT; }
+    let nid = aig_lit >> 1u32;
+    if nid >= var_map.length || var_map[nid] == 0u32 { return 0u32; }
+    prove nid < var_map.length && var_map[nid] != 0u32
+    (var_map[nid] << 1u32) | (aig_lit & 1u32)
+}
+
+local fn psat_cnf_push1(cnf_lits: Words, cnf_offs: Words, l0: U32) -> Unit {
+    let cur = cnf_offs.length;
+    if cur > PSAT_MAX_CLAUSES { return; }
+    prove cur <= PSAT_MAX_CLAUSES
+    cnf_lits.push(l0);
+    cnf_offs.push(cnf_lits.length);
+}
+
+local fn psat_cnf_push2(cnf_lits: Words, cnf_offs: Words, l0: U32, l1: U32) -> Unit {
+    let cur = cnf_offs.length;
+    if cur > PSAT_MAX_CLAUSES { return; }
+    prove cur <= PSAT_MAX_CLAUSES
+    cnf_lits.push(l0);
+    cnf_lits.push(l1);
+    cnf_offs.push(cnf_lits.length);
+}
+
+local fn psat_cnf_push3(cnf_lits: Words, cnf_offs: Words, l0: U32, l1: U32, l2: U32) -> Unit {
+    let cur = cnf_offs.length;
+    if cur > PSAT_MAX_CLAUSES { return; }
+    prove cur <= PSAT_MAX_CLAUSES
+    cnf_lits.push(l0);
+    cnf_lits.push(l1);
+    cnf_lits.push(l2);
+    cnf_offs.push(cnf_lits.length);
+}
+
+// Iterative DFS collecting reachable AIG nodes from a single root literal into `order`
+// (marking visited nodes in `mark` and pushing children before parents for slice-local ordering).
+local fn psat_collect_cone(
+    aig: PsatAig,
+    root_lit: U32,
+    n_nodes: U32,
+    mark: Words,
+    order: Words
+) -> Unit {
+    let root_n = root_lit >> 1u32;
+    if root_n == 0u32 || root_n > n_nodes || mark[root_n] != 0u32 { return; }
+    let stk: Array<U32> = [root_n];
+    mark[root_n] = 1u32;
+    let max_steps = (n_nodes + 1u32) << 1u32;
+    var steps = 0u32;
+    while stk.length > 0u32 && steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        steps = steps + 1u32;
+        let top_i = stk.length - 1u32;
+        let nid = stk[top_i];
+        let st = mark[nid];
+        if st == 1u32 {
+            mark[nid] = 2u32;
+            let idx = (nid - 1u32) * PSAT_AIG_STRIDE;
+            let gk = aig.nodes[idx];
+            if gk != PSAT_GATE_PI {
+                let lc = aig.nodes[idx + 3u32];
+                let lb = aig.nodes[idx + 2u32];
+                let la = aig.nodes[idx + 1u32];
+                if lc >= 2u32 {
+                    let nc = lc >> 1u32;
+                    if nc >= 1u32 && nc <= n_nodes && mark[nc] == 0u32 {
+                        mark[nc] = 1u32;
+                        stk.push(nc);
+                    }
+                }
+                if lb >= 2u32 {
+                    let nb = lb >> 1u32;
+                    if nb >= 1u32 && nb <= n_nodes && mark[nb] == 0u32 {
+                        mark[nb] = 1u32;
+                        stk.push(nb);
+                    }
+                }
+                if la >= 2u32 {
+                    let na = la >> 1u32;
+                    if na >= 1u32 && na <= n_nodes && mark[na] == 0u32 {
+                        mark[na] = 1u32;
+                        stk.push(na);
+                    }
+                }
+            }
+        } else {
+            let _ = stk.truncate(top_i);
+            if st == 2u32 {
+                mark[nid] = 3u32;
+                order.push(nid);
+            }
+        }
+    }
+}
+
+// Encode reachable AIG gates from `unit_roots` (asserted TRUE) + `or_roots` (one disjunctive
+// clause asserted TRUE; if `or_roots` is empty, only `unit_roots` are asserted).
+// Writes CNF into `(cnf_lits, cnf_offs)`, writes mapped `or_roots` CNF literals into `out_targets`,
+// and returns `max_var` (or `0` on failure).
+local fn psat_tseitin_encode(
+    aig: PsatAig,
+    unit_roots: Words,
+    or_roots: Words,
+    cnf_lits: Words,
+    cnf_offs: Words,
+    out_targets: Words
+) -> U32 {
+    let n_nodes = aig.meta[0];
+    if aig.meta[1] != 0u32 || n_nodes > PSAT_MAX_AIG { return 0u32; }
+    let mark: Array<U32> = [];
+    psat_push_zeros(&mark, n_nodes + 1u32);
+    let order: Array<U32> = [];
+
+    let n_ur = unit_roots.length;
+    let n_or = or_roots.length;
+    // Collect `unit_roots` FIRST when hypotheses are present (so hypothesis vars are in every
+    // slice prefix), then `or_roots[0], or_roots[1], ...` recording exact `slice_var_end` per bit!
+    let slice_ends: Array<U32> = [];
+    var i = 0u32;
+    while i < n_ur {
+        invariant i <= n_ur
+        decreases n_ur - i
+        psat_collect_cone(aig, unit_roots[i], n_nodes, &mark, &order);
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < n_or {
+        invariant i <= n_or
+        decreases n_or - i
+        psat_collect_cone(aig, or_roots[i], n_nodes, &mark, &order);
+        slice_ends.push(PSAT_CNF_TRUE_VAR + order.length);
+        i = i + 1u32;
+    }
+
+    // Assign dense CNF vars 2..max_var in bit-slice post-order
+    let var_map: Array<U32> = [];
+    psat_push_zeros(&var_map, n_nodes + 1u32);
+    var next_var = PSAT_CNF_TRUE_VAR + 1u32;
+    let n_ord = order.length;
+    i = 0u32;
+    while i < n_ord {
+        invariant i <= n_ord
+        decreases n_ord - i
+        let nid = order[i];
+        if next_var > PSAT_MAX_VARS { return 0u32; }
+        var_map[nid] = next_var;
+        next_var = next_var + 1u32;
+        i = i + 1u32;
+    }
+    let max_var = next_var - 1u32;
+
+    cnf_offs.push(0u32);
+    // Constant-TRUE unit clause (var 1 = TRUE)
+    psat_cnf_push1(cnf_lits, cnf_offs, PSAT_CNF_TRUE_LIT);
+
+    // Emit minimal exact Tseitin clauses per reachable gate (AND=3, XOR=4, ITE=6, MAJ=6)
+    i = 0u32;
+    while i < n_ord {
+        invariant i <= n_ord
+        decreases n_ord - i
+        let nid = order[i];
+        let idx = (nid - 1u32) * PSAT_AIG_STRIDE;
+        let gk = aig.nodes[idx];
+        if gk != PSAT_GATE_PI {
+            let g = var_map[nid] << 1u32;
+            let ca = psat_aig_to_cnf_lit(aig.nodes[idx + 1u32], &var_map);
+            let cb = psat_aig_to_cnf_lit(aig.nodes[idx + 2u32], &var_map);
+            if ca == 0u32 || cb == 0u32 { return 0u32; }
+            if gk == PSAT_GATE_AND {
+                psat_cnf_push2(cnf_lits, cnf_offs, g ^ 1u32, ca);
+                psat_cnf_push2(cnf_lits, cnf_offs, g ^ 1u32, cb);
+                psat_cnf_push3(cnf_lits, cnf_offs, g, ca ^ 1u32, cb ^ 1u32);
+            } else if gk == PSAT_GATE_XOR {
+                psat_cnf_push3(cnf_lits, cnf_offs, g ^ 1u32, ca ^ 1u32, cb ^ 1u32);
+                psat_cnf_push3(cnf_lits, cnf_offs, g ^ 1u32, ca, cb);
+                psat_cnf_push3(cnf_lits, cnf_offs, g, ca ^ 1u32, cb);
+                psat_cnf_push3(cnf_lits, cnf_offs, g, ca, cb ^ 1u32);
+            } else if gk == PSAT_GATE_ITE {
+                let cc = psat_aig_to_cnf_lit(aig.nodes[idx + 3u32], &var_map);
+                if cc == 0u32 { return 0u32; }
+                // g = ITE(ca, cb, cc) + consensus clauses
+                psat_cnf_push3(cnf_lits, cnf_offs, ca ^ 1u32, cb ^ 1u32, g);
+                psat_cnf_push3(cnf_lits, cnf_offs, ca ^ 1u32, cb, g ^ 1u32);
+                psat_cnf_push3(cnf_lits, cnf_offs, ca, cc ^ 1u32, g);
+                psat_cnf_push3(cnf_lits, cnf_offs, ca, cc, g ^ 1u32);
+                psat_cnf_push3(cnf_lits, cnf_offs, cb ^ 1u32, cc ^ 1u32, g);
+                psat_cnf_push3(cnf_lits, cnf_offs, cb, cc, g ^ 1u32);
+            } else if gk == PSAT_GATE_MAJ {
+                let cc = psat_aig_to_cnf_lit(aig.nodes[idx + 3u32], &var_map);
+                if cc == 0u32 { return 0u32; }
+                // g = MAJ(ca, cb, cc)
+                psat_cnf_push3(cnf_lits, cnf_offs, g ^ 1u32, ca, cb);
+                psat_cnf_push3(cnf_lits, cnf_offs, g ^ 1u32, ca, cc);
+                psat_cnf_push3(cnf_lits, cnf_offs, g ^ 1u32, cb, cc);
+                psat_cnf_push3(cnf_lits, cnf_offs, g, ca ^ 1u32, cb ^ 1u32);
+                psat_cnf_push3(cnf_lits, cnf_offs, g, ca ^ 1u32, cc ^ 1u32);
+                psat_cnf_push3(cnf_lits, cnf_offs, g, cb ^ 1u32, cc ^ 1u32);
+            }
+        }
+        i = i + 1u32;
+    }
+
+    // Emit unit root assertions
+    i = 0u32;
+    while i < n_ur {
+        invariant i <= n_ur
+        decreases n_ur - i
+        let cl = psat_aig_to_cnf_lit(unit_roots[i], &var_map);
+        if cl == 0u32 { return 0u32; }
+        psat_cnf_push1(cnf_lits, cnf_offs, cl);
+        i = i + 1u32;
+    }
+
+    // Emit disjunctive goal refutation clause (for EQ goals) + populate `out_targets`
+    // (`out_targets` stride 2: [cnf_lit, slice_end_var] where slice_end_var = max_var if hyps present).
+    if n_or > 0u32 {
+        var added = 0u32;
+        i = 0u32;
+        while i < n_or {
+            invariant i <= n_or
+            decreases n_or - i
+            let al = or_roots[i];
+            if al != PSAT_AIG_FALSE {
+                let cl = psat_aig_to_cnf_lit(al, &var_map);
+                if cl == 0u32 { return 0u32; }
+                // Deduplicate within `out_targets` (stride 2)
+                var dup = false;
+                let n_ot = out_targets.length;
+                var j = 0u32;
+                while n_ot - j >= 2u32 {
+                    invariant j <= n_ot
+                    decreases n_ot - j
+                    if out_targets[j] == cl { dup = true; break; }
+                    j = j + 2u32;
+                }
+                if !dup {
+                    cnf_lits.push(cl);
+                    out_targets.push(cl);
+                    let send = if n_ur > 0u32 { max_var } else if i < slice_ends.length { slice_ends[i] } else { max_var };
+                    out_targets.push(send);
+                    added = added + 1u32;
+                }
+            }
+            i = i + 1u32;
+        }
+        if added == 0u32 {
+            // All diff bits simplified to FALSE in AIG -> assert FALSE unit for immediate RUP proof
+            cnf_lits.push(PSAT_CNF_FALSE_LIT);
+        }
+        cnf_offs.push(cnf_lits.length);
+    }
+
+    if cnf_offs.length - 1u32 > PSAT_MAX_CLAUSES { return 0u32; }
+    max_var
+}
+
+// ============================================================================
+// 5. PURE-DEW ITERATIVE CDCL SAT SOLVER (FIRST-UIP + VSIDS + RUP TRACE)
+// ============================================================================
+
+local fn psat_var_eval(st: PsatState, lit: U32) -> U32 {
+    returns(r => r <= PSAT_VAL_FALSE)
+    let v = lit >> 1u32;
+    let vb = v * PSAT_VSTRIDE;
+    if v == 0u32 || vb >= st.vdata.length { return PSAT_VAL_UNDEF; }
+    let av = st.vdata[vb];
+    if av == PSAT_VAL_UNDEF { return PSAT_VAL_UNDEF; }
+    let neg = lit & 1u32;
+    if (av == PSAT_VAL_TRUE && neg == 0u32) || (av == PSAT_VAL_FALSE && neg == 1u32) {
+        PSAT_VAL_TRUE
+    } else {
+        PSAT_VAL_FALSE
+    }
+}
+
+local fn psat_heap_sift_up(heap: PsatHeap, vdata: Words, idx_in: U32) -> Unit {
+    var idx = idx_in;
+    while idx > 1u32 {
+        decreases idx
+        let parent = idx >> 1u32;
+        let vc = heap.elems[idx];
+        let vp = heap.elems[parent];
+        if vdata[vc * PSAT_VSTRIDE + 3u32] <= vdata[vp * PSAT_VSTRIDE + 3u32] { break; }
+        heap.elems[idx] = vp;
+        heap.pos[vp] = idx;
+        heap.elems[parent] = vc;
+        heap.pos[vc] = parent;
+        idx = parent;
+    }
+}
+
+local fn psat_heap_sift_down(heap: PsatHeap, vdata: Words, idx_in: U32) -> Unit {
+    let n = heap.elems.length;
+    var idx = idx_in;
+    var steps = 0u32;
+    while steps < 32u32 {
+        invariant steps <= 32u32
+        decreases 32u32 - steps
+        steps = steps + 1u32;
+        let left = idx << 1u32;
+        if left >= n { break; }
+        let right = left + 1u32;
+        var best = left;
+        if right < n {
+            let vl = heap.elems[left];
+            let vr = heap.elems[right];
+            if vdata[vr * PSAT_VSTRIDE + 3u32] > vdata[vl * PSAT_VSTRIDE + 3u32] {
+                best = right;
+            }
+        }
+        let vc = heap.elems[idx];
+        let vb = heap.elems[best];
+        if vdata[vc * PSAT_VSTRIDE + 3u32] >= vdata[vb * PSAT_VSTRIDE + 3u32] { break; }
+        heap.elems[idx] = vb;
+        heap.pos[vb] = idx;
+        heap.elems[best] = vc;
+        heap.pos[vc] = best;
+        idx = best;
+    }
+}
+
+local fn psat_heap_insert(heap: PsatHeap, vdata: Words, v: U32) -> Unit {
+    if v == 0u32 || v >= heap.pos.length || heap.pos[v] != 0u32 { return; }
+    let idx = heap.elems.length;
+    if idx == 0u32 { return; }
+    prove idx >= 1u32
+    heap.elems.push(v);
+    heap.pos[v] = idx;
+    psat_heap_sift_up(heap, vdata, idx);
+}
+
+local fn psat_heap_pop_unassigned(heap: PsatHeap, vdata: Words) -> U32 {
+    let max_pops = heap.elems.length;
+    var pops = 0u32;
+    while heap.elems.length > 1u32 && pops < max_pops {
+        invariant pops <= max_pops
+        decreases max_pops - pops
+        pops = pops + 1u32;
+        let top = heap.elems[1u32];
+        let last_idx = heap.elems.length - 1u32;
+        let last = heap.elems[last_idx];
+        let _ = heap.elems.truncate(last_idx);
+        heap.pos[top] = 0u32;
+        if last_idx > 1u32 {
+            heap.elems[1u32] = last;
+            heap.pos[last] = 1u32;
+            psat_heap_sift_down(heap, vdata, 1u32);
+        }
+        if vdata[top * PSAT_VSTRIDE] == PSAT_VAL_UNDEF { return top; }
+    }
+    0u32
+}
+
+local fn psat_rescale_acts(st: PsatState) -> Unit {
+    let max_v = st.meta[0];
+    if max_v > PSAT_MAX_VARS { return; }
+    let lim = max_v + 1u32;
+    var vi = 1u32;
+    while vi < lim {
+        invariant vi <= lim
+        decreases lim - vi
+        let ib = vi * PSAT_VSTRIDE + 3u32;
+        st.vdata[ib] = st.vdata[ib] >> 16u32;
+        vi = vi + 1u32;
+    }
+    let ninc = st.meta[3] >> 16u32;
+    st.meta[3] = if ninc == 0u32 { 1u32 } else { ninc };
+}
+
+local fn psat_bump_var(st: PsatState, heap: PsatHeap, v: U32) -> Unit {
+    let max_v = st.meta[0];
+    if v == 0u32 || max_v > PSAT_MAX_VARS || v > max_v { return; }
+    let vb = v * PSAT_VSTRIDE;
+    let inc = st.meta[3];
+    let cur = st.vdata[vb + 3u32];
+    let nxt = cur + inc;
+    st.vdata[vb + 3u32] = nxt;
+    if nxt >= 0x4000_0000u32 {
+        psat_rescale_acts(st);
+    }
+    let hp = heap.pos[v];
+    if hp > 1u32 { psat_heap_sift_up(heap, st.vdata, hp); }
+    prove v <= max_v
+}
+
+local fn psat_assign(st: PsatState, lit: U32, reason_plus1: U32) -> Bool {
+    let ev = psat_var_eval(st, lit);
+    if ev == PSAT_VAL_TRUE { return true; }
+    if ev == PSAT_VAL_FALSE { return false; }
+    let v = lit >> 1u32;
+    let vb = v * PSAT_VSTRIDE;
+    let vlen = st.vdata.length;
+    if v == 0u32 || vb > vlen { return false; }
+    let rem = vlen - vb;
+    if rem < PSAT_VSTRIDE { return false; }
+    prove vb <= vlen && rem >= PSAT_VSTRIDE
+    let neg = lit & 1u32;
+    st.vdata[vb] = if neg == 0u32 { PSAT_VAL_TRUE } else { PSAT_VAL_FALSE };
+    st.vdata[vb + 1u32] = st.trail_lim.length;
+    st.vdata[vb + 2u32] = reason_plus1;
+    st.vdata[vb + 4u32] = neg;
+    st.trail.push(lit);
+    true
+}
+
+local fn psat_backtrack(st: PsatState, heap: PsatHeap, target_lvl: U32) -> Unit {
+    if st.trail_lim.length <= target_lvl { return; }
+    let mark = st.trail_lim[target_lvl];
+    let tlen = st.trail.length;
+    var ti = tlen;
+    while ti > mark {
+        invariant ti <= tlen
+        decreases ti
+        ti = ti - 1u32;
+        let v = st.trail[ti] >> 1u32;
+        let vb = v * PSAT_VSTRIDE;
+        st.vdata[vb] = PSAT_VAL_UNDEF;
+        st.vdata[vb + 2u32] = 0u32;
+        psat_heap_insert(heap, st.vdata, v);
+    }
+    let _ = st.trail.truncate(mark);
+    let _ = st.trail_lim.truncate(target_lvl);
+    st.meta[1] = mark;
+}
+
+// 2-watched-literal BCP for CDCL. Returns conflicting `clause_id`, or `U32_MAX` if no conflict.
+local fn psat_cdcl_bcp(db: PsatDb, st: PsatState) -> U32 {
+    let max_bcp = st.meta[0] + 2u32;
+    let wlimit = db.watch_next.length + 1u32;
+    var steps = 0u32;
+    while st.meta[1] < st.trail.length && steps < max_bcp {
+        invariant steps <= max_bcp
+        decreases max_bcp - steps
+        steps = steps + 1u32;
+        let p = st.trail[st.meta[1]];
+        st.meta[1] = st.meta[1] + 1u32;
+        let false_lit = p ^ 1u32;
+        if false_lit >= db.watch_head.length { return U32_MAX; }
+
+        var prev = 0u32;
+        var cur = db.watch_head[false_lit];
+        var wsteps = 0u32;
+        while cur != 0u32 && wsteps < wlimit {
+            invariant wsteps <= wlimit
+            decreases wlimit - wsteps
+            wsteps = wsteps + 1u32;
+            let wid = cur - 1u32;
+            let next = db.watch_next[wid];
+            let cid = wid >> 1u32;
+            let other_w = wid ^ 1u32;
+            let other_pos = db.cl_wpos[other_w];
+            let other_lit = db.cl_lits[other_pos];
+            if psat_var_eval(st, other_lit) == PSAT_VAL_TRUE {
+                prev = cur;
+                cur = next;
+            } else {
+                let cstart = db.cl_offs[cid];
+                let cend = db.cl_offs[cid + 1u32];
+                let my_pos = db.cl_wpos[wid];
+                var repl_pos = U32_MAX;
+                if cstart <= cend {
+                var k = cstart;
+                while k < cend {
+                    invariant k <= cend
+                    decreases cend - k
+                    if k != my_pos && k != other_pos {
+                        if psat_var_eval(st, db.cl_lits[k]) != PSAT_VAL_FALSE {
+                            repl_pos = k;
+                            break;
+                        }
+                    }
+                    k = k + 1u32;
+                }
+                }
+                if repl_pos != U32_MAX {
+                    let repl_lit = db.cl_lits[repl_pos];
+                    db.cl_wpos[wid] = repl_pos;
+                    if prev == 0u32 {
+                        db.watch_head[false_lit] = next;
+                    } else {
+                        db.watch_next[prev - 1u32] = next;
+                    }
+                    db.watch_next[wid] = db.watch_head[repl_lit];
+                    db.watch_head[repl_lit] = cur;
+                    cur = next;
+                } else {
+                    prev = cur;
+                    cur = next;
+                    if !psat_assign(st, other_lit, cid + 1u32) {
+                        st.meta[1] = st.trail.length;
+                        return cid;
+                    }
+                }
+            }
+        }
+    }
+    U32_MAX
+}
+
+local fn psat_rup_record_clause(st: PsatState, cl: Words) -> Bool {
+    if st.rup_offs.length > PSAT_MAX_RUP_STEPS { return false; }
+    let n = cl.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        st.rup_lits.push(cl[i]);
+        i = i + 1u32;
+    }
+    st.rup_offs.push(st.rup_lits.length);
+    true
+}
+
+// First-UIP conflict analysis: learns asserting clause into `out_learned` and returns `assert_lvl`
+// (or `U32_MAX` on internal error).
+local fn psat_analyze_uip(
+    db: PsatDb,
+    st: PsatState,
+    heap: PsatHeap,
+    conf_cid: U32,
+    out_learned: Words
+) -> U32 {
+    let _ = out_learned.truncate(0u32);
+    out_learned.push(0u32); // slot 0 reserved for First-UIP literal
+    let cur_lvl = st.trail_lim.length;
+    if cur_lvl == 0u32 { return U32_MAX; }
+
+    let seen_gen = st.meta[4] + 1u32;
+    st.meta[4] = seen_gen;
+    var counter = 0u32;
+    var max_bt = 0u32;
+    var bt_pos = 0u32;
+    var p_lit = 0u32;
+    var cid = conf_cid;
+    var t_idx = st.trail.length;
+
+    let max_res = st.trail.length + 2u32;
+    var rstep = 0u32;
+    while rstep < max_res {
+        invariant rstep <= max_res
+        decreases max_res - rstep
+        rstep = rstep + 1u32;
+        if cid + 1u32 >= db.cl_offs.length { return U32_MAX; }
+        let cstart = db.cl_offs[cid];
+        let cend = db.cl_offs[cid + 1u32];
+        if cstart > cend { return U32_MAX; }
+        var k = cstart;
+        while k < cend {
+            invariant k <= cend
+            decreases cend - k
+            let q = db.cl_lits[k];
+            if p_lit == 0u32 || q != p_lit {
+                let v = q >> 1u32;
+                let vb = v * PSAT_VSTRIDE;
+                if st.vdata[vb + 5u32] != seen_gen {
+                    st.vdata[vb + 5u32] = seen_gen;
+                    psat_bump_var(st, heap, v);
+                    let vlvl = st.vdata[vb + 1u32];
+                    if vlvl == cur_lvl {
+                        counter = counter + 1u32;
+                    } else if vlvl > 0u32 {
+                        out_learned.push(q);
+                        if vlvl > max_bt {
+                            max_bt = vlvl;
+                            bt_pos = out_learned.length - 1u32;
+                        }
+                    }
+                }
+            }
+            k = k + 1u32;
+        }
+
+        // Walk trail backwards to next marked literal at `cur_lvl`
+        var found_tl = 0u32;
+        while t_idx > 0u32 {
+            decreases t_idx
+            t_idx = t_idx - 1u32;
+            let tl = st.trail[t_idx];
+            let tv = tl >> 1u32;
+            if st.vdata[tv * PSAT_VSTRIDE + 5u32] == seen_gen {
+                found_tl = tl;
+                break;
+            }
+        }
+        if found_tl == 0u32 || counter == 0u32 { return U32_MAX; }
+        counter = counter - 1u32;
+        if counter == 0u32 {
+            out_learned[0] = found_tl ^ 1u32;
+            break;
+        }
+        let tv = found_tl >> 1u32;
+        let r = st.vdata[tv * PSAT_VSTRIDE + 2u32];
+        if r == 0u32 { return U32_MAX; }
+        cid = r - 1u32;
+        p_lit = found_tl;
+    }
+
+    if out_learned[0] == 0u32 { return U32_MAX; }
+
+    // 1-step learned clause minimization (strictly RUP-preserving): drop any literal q in
+    // out_learned[1..] whose reason clause has all other literals at level 0 or already in seen.
+    let raw_len = out_learned.length;
+    if raw_len >= 2u32 {
+        var write_i = 1u32;
+        var read_i = 1u32;
+        max_bt = 0u32;
+        bt_pos = 0u32;
+        while read_i < raw_len {
+            invariant read_i <= raw_len
+            decreases raw_len - read_i
+            let ql = out_learned[read_i];
+            let qv = ql >> 1u32;
+            let qvb = qv * PSAT_VSTRIDE;
+            let qr = st.vdata[qvb + 2u32];
+            var redundant = false;
+            if qr != 0u32 && qr < db.cl_offs.length {
+                let rcid = qr - 1u32;
+                let rs = db.cl_offs[rcid];
+                let re = db.cl_offs[rcid + 1u32];
+                if rs <= re {
+                    redundant = true;
+                    var rk = rs;
+                    while rk < re {
+                        invariant rk <= re
+                        decreases re - rk
+                        let rl = db.cl_lits[rk];
+                        let rv = rl >> 1u32;
+                        if rv != qv {
+                            let rvb = rv * PSAT_VSTRIDE;
+                            if st.vdata[rvb + 1u32] != 0u32 && st.vdata[rvb + 5u32] != seen_gen {
+                                redundant = false;
+                                break;
+                            }
+                        }
+                        rk = rk + 1u32;
+                    }
+                }
+            }
+            if !redundant {
+                out_learned[write_i] = ql;
+                let qlvl = st.vdata[qvb + 1u32];
+                if qlvl > max_bt {
+                    max_bt = qlvl;
+                    bt_pos = write_i;
+                }
+                write_i = write_i + 1u32;
+            }
+            read_i = read_i + 1u32;
+        }
+        let _ = out_learned.truncate(write_i);
+    }
+
+    if out_learned.length >= 2u32 && bt_pos > 1u32 {
+        let tmp = out_learned[1];
+        out_learned[1] = out_learned[bt_pos];
+        out_learned[bt_pos] = tmp;
+    }
+    // VSIDS decay via increment growth (rescale BOTH act_inc and all var activities together!)
+    let ainc = st.meta[3];
+    let ninc = ainc + (ainc >> 4u32) + 1u32;
+    st.meta[3] = ninc;
+    if ninc >= 0x1000_0000u32 {
+        psat_rescale_acts(st);
+    }
+    max_bt
+}
+
+// Handle one CDCL conflict at level >= 1: analyze UIP, emit RUP clause, backjump, and assert UIP.
+// Returns: 0=continue search, 1=proven UNSAT at level 0, 2=abort/budget/error.
+local fn psat_handle_conflict(
+    db: PsatDb,
+    st: PsatState,
+    heap: PsatHeap,
+    conf_cid: U32,
+    learned: Words
+) -> U32 {
+    returns(rc => rc <= 2u32)
+    if st.trail_lim.length == 0u32 {
+        let empty: Array<U32> = [];
+        if psat_rup_record_clause(st, &empty) { return 1u32; }
+        return 2u32;
+    }
+    if st.meta[2] >= PSAT_MAX_CONFLICTS { return 2u32; }
+    st.meta[2] = st.meta[2] + 1u32;
+
+    let bt_lvl = psat_analyze_uip(db, st, heap, conf_cid, learned);
+    if bt_lvl == U32_MAX { return 2u32; }
+    if !psat_rup_record_clause(st, learned) { return 2u32; }
+    psat_backtrack(st, heap, bt_lvl);
+
+    if learned.length == 1u32 {
+        if !psat_assign(st, learned[0], 0u32) {
+            let empty: Array<U32> = [];
+            if psat_rup_record_clause(st, &empty) { return 1u32; }
+            return 2u32;
+        }
+        return 0u32;
+    }
+    let new_cid = psat_db_add_watched(db, learned);
+    if new_cid == U32_MAX { return 2u32; }
+    if !psat_assign(st, learned[0], new_cid + 1u32) { return 2u32; }
+    0u32
+}
+
+// Run CDCL under optional single root assumption `assump_lit` (`0` = no assumption).
+// Returns: 0=UNSAT (empty clause recorded to RUP), 1=assumption refuted at level 0 (`assump_lit` is now FALSE),
+// 2=SAT or budget exhausted (fail closed!).
+local fn psat_cdcl_search(
+    db: PsatDb,
+    st: PsatState,
+    heap: PsatHeap,
+    assump_lit: U32,
+    learned: Words
+) -> U32 {
+    returns(rc => rc <= 2u32)
+    var next_restart = st.meta[2] + 256u32;
+    var restart_inc = 256u32;
+    var outer = 0u32;
+    while outer < PSAT_MAX_OUTER {
+        invariant outer <= PSAT_MAX_OUTER
+        decreases PSAT_MAX_OUTER - outer
+        outer = outer + 1u32;
+
+        let conf = psat_cdcl_bcp(db, st);
+        if conf != U32_MAX {
+            let hc = psat_handle_conflict(db, st, heap, conf, learned);
+            if hc == 1u32 { return 0u32; }
+            if hc == 2u32 { return 2u32; }
+            if st.meta[2] >= next_restart {
+                let target_r = if assump_lit != 0u32 && st.trail_lim.length >= 1u32 { 1u32 } else { 0u32 };
+                psat_backtrack(st, heap, target_r);
+                restart_inc = restart_inc + (restart_inc >> 1u32);
+                next_restart = st.meta[2] + restart_inc;
+            }
+        } else {
+            // If we have a root assumption, check its status at level 0
+            if assump_lit != 0u32 && st.trail_lim.length == 0u32 {
+                let aev = psat_var_eval(st, assump_lit);
+                if aev == PSAT_VAL_FALSE { return 1u32; }
+                if aev == PSAT_VAL_UNDEF {
+                    st.trail_lim.push(st.trail.length);
+                    if !psat_assign(st, assump_lit, 0u32) { return 2u32; }
+                }
+            } else {
+                let dv = psat_heap_pop_unassigned(heap, st.vdata);
+                if dv == 0u32 {
+                    // Full satisfying model found -> SAT!
+                    return 2u32;
+                }
+                let pol = st.vdata[dv * PSAT_VSTRIDE + 4u32] & 1u32;
+                let dlit = (dv << 1u32) | pol;
+                st.trail_lim.push(st.trail.length);
+                if !psat_assign(st, dlit, 0u32) { return 2u32; }
+            }
+        }
+    }
+    2u32
+}
+
+// Top-level CDCL driver on `(cnf_lits, cnf_offs, max_var)` with optional bit-by-bit `eq_targets`.
+// Populates `(rup_lits, rup_offs)` and returns `true` ONLY when UNSAT with empty clause recorded.
+local fn psat_cdcl_solve(
+    cnf_lits: Words,
+    cnf_offs: Words,
+    max_var: U32,
+    eq_targets: Words,
+    rup_lits: Words,
+    rup_offs: Words
+) -> Bool {
+    if max_var == 0u32 || max_var > PSAT_MAX_VARS || cnf_offs.length == 0u32 { return false; }
+    rup_offs.push(0u32);
+
+    let cl_lits_b: Array<U32> = [];
+    let cl_offs_b: Array<U32> = [0u32];
+    let cl_wpos_b: Array<U32> = [];
+    let w_head_b: Array<U32> = [];
+    let w_next_b: Array<U32> = [];
+    psat_push_zeros(&w_head_b, (max_var + 1u32) << 1u32);
+    let db = PsatDb::{
+        cl_lits: &cl_lits_b; cl_offs: &cl_offs_b; cl_wpos: &cl_wpos_b;
+        watch_head: &w_head_b; watch_next: &w_next_b;
+    };
+
+    let vdata_b: Array<U32> = [];
+    psat_push_zeros(&vdata_b, (max_var + 1u32) * PSAT_VSTRIDE);
+    let trail_b: Array<U32> = [];
+    let tlim_b: Array<U32> = [];
+    let meta_b: Array<U32> = [max_var, 0u32, 0u32, 1024u32, 0u32, 0u32];
+    let st = PsatState::{
+        vdata: &vdata_b; trail: &trail_b; trail_lim: &tlim_b;
+        rup_lits: rup_lits; rup_offs: rup_offs; meta: &meta_b;
+    };
+
+    let h_elems: Array<U32> = [0u32];
+    let h_pos: Array<U32> = [];
+    psat_push_zeros(&h_pos, max_var + 1u32);
+    let heap = PsatHeap::{ elems: &h_elems; pos: &h_pos };
+
+    // Compute occurrence counts so high-fanout control/shift variables get strong priority!
+    let occ: Array<U32> = [];
+    psat_push_zeros(&occ, max_var + 1u32);
+    let n_clits = cnf_lits.length;
+    var oi = 0u32;
+    while oi < n_clits {
+        invariant oi <= n_clits
+        decreases n_clits - oi
+        let ov = cnf_lits[oi] >> 1u32;
+        if ov >= 1u32 && ov <= max_var && occ[ov] < 1024u32 {
+            occ[ov] = occ[ov] + 1u32;
+        }
+        oi = oi + 1u32;
+    }
+
+    let use_slices = eq_targets.length >= 2u32;
+    var inserted_up_to = 1u32;
+    if !use_slices {
+        let vlim = max_var + 1u32;
+        var vi = 1u32;
+        while vi < vlim {
+            invariant vi <= vlim
+            decreases vlim - vi
+            let boost = if occ[vi] > 16u32 { occ[vi] * 64u32 } else { 0u32 };
+            st.vdata[vi * PSAT_VSTRIDE + 3u32] = vi + boost;
+            psat_heap_insert(heap, st.vdata, vi);
+            vi = vi + 1u32;
+        }
+        inserted_up_to = max_var;
+    }
+
+    // Load original CNF clauses (watch all len>=2 BEFORE level-0 BCP!)
+    let dedup: Array<U32> = [];
+    let n_orig = cnf_offs.length - 1u32;
+    var ci = 0u32;
+    while ci < n_orig {
+        invariant ci <= n_orig
+        decreases n_orig - ci
+        let kind = psat_dedup_clause(cnf_lits, cnf_offs[ci], cnf_offs[ci + 1u32], &dedup);
+        if kind == 1u32 {
+            st.meta[5] = 1u32;
+        } else if kind == 2u32 {
+            if !psat_assign(st, dedup[0], 0u32) { st.meta[5] = 1u32; }
+        } else if kind == 3u32 {
+            if psat_db_add_watched(db, &dedup) == U32_MAX { return false; }
+        }
+        ci = ci + 1u32;
+    }
+
+    let empty: Array<U32> = [];
+    if st.meta[5] != 0u32 {
+        return psat_rup_record_clause(st, &empty);
+    }
+
+    // Initial level-0 BCP
+    if psat_cdcl_bcp(db, st) != U32_MAX {
+        return psat_rup_record_clause(st, &empty);
+    }
+
+    let learned: Array<U32> = [];
+
+    // Incremental bit-by-bit assumption mode for EQ goals (`eq_targets` stride 2: [tlit, slice_end]):
+    // activate ONLY variables in `d_0..d_ti`'s cone, prioritized top-down from bit `ti` -> bit `ti-1`!
+    if use_slices {
+        let nt = eq_targets.length;
+        var ti = 0u32;
+        while nt - ti >= 2u32 {
+            invariant ti <= nt
+            decreases nt - ti
+            let tlit = eq_targets[ti];
+            let send = eq_targets[ti + 1u32];
+            let cap_v = if send <= max_var { send } else { max_var };
+            if inserted_up_to < cap_v {
+                let slim = cap_v + 1u32;
+                let full_batch = cap_v == max_var && inserted_up_to == 1u32;
+                var vi = inserted_up_to + 1u32;
+                while vi < slim {
+                    invariant vi <= slim
+                    decreases slim - vi
+                    // For incremental per-bit slices: prefer higher vi (closest to d_ti);
+                    // for full-batch (hypotheses present): prefer lower vi (LSB bit 0 first)!
+                    let base_a = if full_batch { slim - vi } else { st.meta[3] + (vi - inserted_up_to) };
+                    let boost = if occ[vi] > 16u32 { occ[vi] * 64u32 } else { 0u32 };
+                    st.vdata[vi * PSAT_VSTRIDE + 3u32] = base_a + boost;
+                    if st.vdata[vi * PSAT_VSTRIDE] == PSAT_VAL_UNDEF {
+                        psat_heap_insert(heap, st.vdata, vi);
+                    }
+                    vi = vi + 1u32;
+                }
+                inserted_up_to = cap_v;
+            }
+
+            let tev = psat_var_eval(st, tlit);
+            if tev == PSAT_VAL_TRUE {
+                break;
+            }
+            if tev == PSAT_VAL_UNDEF {
+                let rc = psat_cdcl_search(db, st, heap, tlit, &learned);
+                if rc == 0u32 { return true; }
+                if rc == 2u32 { return false; }
+                if psat_cdcl_bcp(db, st) != U32_MAX {
+                    return psat_rup_record_clause(st, &empty);
+                }
+            }
+            ti = ti + 2u32;
+        }
+    }
+
+    // Insert any remaining vars before final full CDCL check
+    if inserted_up_to < max_var {
+        let flim = max_var + 1u32;
+        var fvi = inserted_up_to + 1u32;
+        while fvi < flim {
+            invariant fvi <= flim
+            decreases flim - fvi
+            if st.vdata[fvi * PSAT_VSTRIDE] == PSAT_VAL_UNDEF {
+                st.vdata[fvi * PSAT_VSTRIDE + 3u32] = fvi;
+                psat_heap_insert(heap, st.vdata, fvi);
+            }
+            fvi = fvi + 1u32;
+        }
+    }
+
+    // Final full CDCL search (for non-EQ goals or concluding level-0 contradiction)
+    psat_cdcl_search(db, st, heap, 0u32, &learned) == 0u32
+}
+
+// ============================================================================
+// 6. EXPORTED PROVER ENTRY POINT (`psat_prove_bitvec`)
+// ============================================================================
+
+local fn psat_solve_single_goal(bctx: PsatBlastCtx, goal_id: U32) -> U32 {
+    returns(v => v <= PVERDICT_UNDECIDED)
+    let aig_nodes: Array<U32> = [];
+    let aig_ht: Array<U32> = [];
+    psat_push_zeros(&aig_ht, PSAT_AIG_HT_SIZE);
+    let bv_pool: Array<U32> = [];
+    let aig_memo: Array<U32> = [];
+    let aig_atoms: Array<U32> = [];
+    let aig_meta: Array<U32> = [0u32, 0u32, 0u32];
+    let aig = PsatAig::{
+        nodes: &aig_nodes; ht: &aig_ht; bv_pool: &bv_pool;
+        memo: &aig_memo; atoms: &aig_atoms; meta: &aig_meta;
+    };
+
+    let unit_roots: Array<U32> = [];
+    let or_roots: Array<U32> = [];
+
+    // Check if goal is top-level bitvector equality `lhs == rhs` (enables bit-by-bit assumption mode!)
+    let arena = bctx.arena;
+    let gop = psat_node_op(arena, goal_id);
+    var used_eq_fast = false;
+    if gop == OP_I32_EQ || gop == OP_I64_EQ {
+        let gnb = psat_node_base(goal_id);
+        let lhs = arena[gnb + 2u32];
+        let rhs = arena[gnb + 3u32];
+        let cw = psat_infer_cmp_width(arena, gop, lhs, rhs);
+        if cw >= 8u32 {
+            let ol = psat_blast_node(bctx, aig, lhs, cw, 32u32);
+            let orh = psat_blast_node(bctx, aig, rhs, cw, 32u32);
+            if ol == U32_MAX || orh == U32_MAX || aig.meta[1] != 0u32 {
+                return PVERDICT_UNDECIDED;
+            }
+            var bi = 0u32;
+            while bi < cw {
+                invariant bi <= cw
+                decreases cw - bi
+                or_roots.push(psat_aig_xor(aig, aig.bv_pool[ol + bi], aig.bv_pool[orh + bi]));
+                bi = bi + 1u32;
+            }
+            if aig.meta[1] != 0u32 { return PVERDICT_UNDECIDED; }
+            used_eq_fast = true;
+        }
+    }
+
+    if !used_eq_fast {
+        let go = psat_blast_node(bctx, aig, goal_id, 1u32, 32u32);
+        if go == U32_MAX || aig.meta[1] != 0u32 { return PVERDICT_UNDECIDED; }
+        // Assert negated goal (`goal == FALSE`) for refutation
+        unit_roots.push(aig.bv_pool[go] ^ 1u32);
+    }
+
+    // Blast all active hypotheses and assert each cleanly-blasted hypothesis == TRUE
+    let n_hyps = bctx.hyps.length;
+    var hi = 0u32;
+    while hi < n_hyps {
+        invariant hi <= n_hyps
+        decreases n_hyps - hi
+        let saved_oom = aig.meta[1];
+        if saved_oom != 0u32 { break; }
+        let ho = psat_blast_node(bctx, aig, bctx.hyps[hi], 1u32, 32u32);
+        if ho != U32_MAX && aig.meta[1] == 0u32 {
+            unit_roots.push(aig.bv_pool[ho]);
+        } else {
+            // Unblastable non-BV hypothesis: safely drop (sound weakening!) and clear oom only if not out of nodes
+            if aig.meta[0] < PSAT_MAX_AIG { aig.meta[1] = 0u32; }
+        }
+        hi = hi + 1u32;
+    }
+    if aig.meta[1] != 0u32 { return PVERDICT_UNDECIDED; }
+
+    // Tseitin CNF encoding
+    let cnf_lits: Array<U32> = [];
+    let cnf_offs: Array<U32> = [];
+    let eq_targets: Array<U32> = [];
+    let max_var = psat_tseitin_encode(aig, &unit_roots, &or_roots, &cnf_lits, &cnf_offs, &eq_targets);
+    if max_var == 0u32 { return PVERDICT_UNDECIDED; }
+
+    // CDCL SAT refutation + RUP proof emission
+    let rup_lits: Array<U32> = [];
+    let rup_offs: Array<U32> = [];
+    if !psat_cdcl_solve(&cnf_lits, &cnf_offs, max_var, &eq_targets, &rup_lits, &rup_offs) {
+        return PVERDICT_UNDECIDED;
+    }
+
+    // Independent linear RUP proof verification (mandatory trust gate!)
+    if psat_verify_rup_proof(&cnf_lits, &cnf_offs, max_var, &rup_lits, &rup_offs) {
+        PVERDICT_PROVEN
+    } else {
+        PVERDICT_UNDECIDED
+    }
+}
+
+// Recursively decompose top-level `G1 && G2` and `(!H) || G` implications before bit-blasting.
+local recursive fn psat_solve_goal_rec(bctx: PsatBlastCtx, goal_id: U32, depth: U32) -> U32 {
+    decreases depth
+    if depth == 0u32 || goal_id == 0u32 { return PVERDICT_UNDECIDED; }
+    let arena = bctx.arena;
+    if psat_is_bool_const(arena, goal_id, true) { return PVERDICT_PROVEN; }
+    if psat_is_logic_and(arena, goal_id) {
+        let p = psat_logic_pair(arena, goal_id);
+        if psat_solve_goal_rec(bctx, u32_low(p), depth - 1u32) == PVERDICT_PROVEN &&
+            psat_solve_goal_rec(bctx, u32_high(p), depth - 1u32) == PVERDICT_PROVEN {
+            return PVERDICT_PROVEN;
+        }
+        return PVERDICT_UNDECIDED;
+    }
+    if psat_is_logic_or(arena, goal_id) {
+        let p = psat_logic_pair(arena, goal_id);
+        let lp = u32_low(p);
+        if psat_is_logic_not(arena, lp) {
+            let ext: Array<U32> = [];
+            let nh = bctx.hyps.length;
+            var i = 0u32;
+            while i < nh {
+                invariant i <= nh
+                decreases nh - i
+                ext.push(bctx.hyps[i]);
+                i = i + 1u32;
+            }
+            psat_split_and(arena, psat_logic_not_arg(arena, lp), &ext, 16u32);
+            let sub = PsatBlastCtx::{
+                arena: bctx.arena; abs_buf: bctx.abs_buf;
+                param_rows: bctx.param_rows; hyps: &ext;
+            };
+            return psat_solve_goal_rec(sub, u32_high(p), depth - 1u32);
+        }
+    }
+    psat_solve_single_goal(bctx, goal_id)
+}
+
+// Exported bitvector SAT prover entry point (matching `ptac_prove_bitvec` conventions).
+// Returns `PVERDICT_PROVEN` ONLY if the bit-blasted negated goal + hypotheses are proven
+// UNSAT by CDCL AND the emitted RUP proof trace is independently verified by `psat_verify_rup_proof`.
+fn psat_prove_bitvec(
+    pside: Words,
+    rec: U32,
+    abs_buf: Words,
+    param_rows: Words,
+    hyp_recs: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_UNDECIDED)
+    let arena: Array<U32> = [];
+    let goal_id = psat_import_rec(pside, rec, &arena);
+    if goal_id == 0u32 { return PVERDICT_UNDECIDED; }
+    let norm_goal = psat_norm_node(&arena, goal_id, 32u32);
+    let hyps: Array<U32> = [];
+    psat_collect_hyps(pside, hyp_recs, &arena, &hyps);
+    var hi = 0u32;
+    let nh = hyps.length;
+    while hi < nh {
+        invariant hi <= nh
+        decreases nh - hi
+        hyps[hi] = psat_norm_node(&arena, hyps[hi], 32u32);
+        hi = hi + 1u32;
+    }
+    let bctx = PsatBlastCtx::{
+        arena: &arena; abs_buf: abs_buf;
+        param_rows: param_rows; hyps: &hyps;
+    };
+    let res = psat_solve_goal_rec(bctx, norm_goal, 16u32);
+    if res == PVERDICT_PROVEN { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED }
+}
+
+// ============================================================================
+// 7. SELF-VERIFICATION PROOF BLOCK (`--prove-strict`)
+// ============================================================================
+
+proof "proof_sat AIG and RUP invariants" {
+    // Literal negation involution & variable extraction
+    prove psat_lit_neg(PSAT_AIG_FALSE) == PSAT_AIG_TRUE
+    prove psat_lit_neg(PSAT_AIG_TRUE) == PSAT_AIG_FALSE
+    prove psat_lit_neg(psat_lit_neg(PSAT_CNF_TRUE_LIT)) == PSAT_CNF_TRUE_LIT
+    prove psat_lit_neg(psat_lit_neg(PSAT_CNF_FALSE_LIT)) == PSAT_CNF_FALSE_LIT
+    prove psat_lit_var(PSAT_CNF_TRUE_LIT) == PSAT_CNF_TRUE_VAR
+    prove psat_lit_var(PSAT_CNF_FALSE_LIT) == PSAT_CNF_TRUE_VAR
+    prove !psat_lit_valid(0u32, 4u32)
+    prove !psat_lit_valid(1u32, 4u32)
+    prove psat_lit_valid(2u32, 4u32)
+    prove psat_lit_valid(9u32, 4u32)
+    prove !psat_lit_valid(10u32, 4u32)
+
+    // Fixed-width type mapping & signedness invariants
+    prove psat_fixed_width(TY_BOOL) == 1u32
+    prove psat_fixed_width(TY_U8) == 8u32 && psat_fixed_width(TY_I8) == 8u32
+    prove psat_fixed_width(TY_U16) == 16u32 && psat_fixed_width(TY_I16) == 16u32
+    prove psat_fixed_width(TY_U32) == 32u32 && psat_fixed_width(TY_I32) == 32u32
+    prove psat_fixed_width(TY_U64) == 64u32 && psat_fixed_width(TY_I64) == 64u32
+    prove psat_fixed_width(TY_MATH_INT) == 0u32 && psat_fixed_width(TY_MATH_NAT) == 0u32
+    prove psat_is_signed_ty(TY_I64) && !psat_is_signed_ty(TY_U64)
+
+    // RUP verifier fail-closed header/empty-clause precheck invariants
+    prove !psat_rup_precheck(0u32, 2u32, 0u32, 0u32)
+    prove !psat_rup_precheck(PSAT_MAX_VARS + 1u32, 2u32, 0u32, 0u32)
+    prove !psat_rup_precheck(1u32, 0u32, 0u32, 0u32)
+    prove !psat_rup_precheck(1u32, 1u32, 0u32, 0u32)
+    prove !psat_rup_precheck(1u32, 2u32, 0u32, 1u32)
+    prove psat_rup_precheck(1u32, 2u32, 3u32, 3u32)
+    prove psat_rup_precheck(4u32, 5u32, 12u32, 12u32)
+}

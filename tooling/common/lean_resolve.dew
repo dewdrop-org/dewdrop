@@ -1,0 +1,640 @@
+// Pure-Dew `.lean` multi-file `import Foo.Bar` resolver with iterative DFS
+// topological sort and 3-color cycle detection.
+//
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/fs.dew,
+//           stdlib/files.dew, stdlib/path.dew.
+
+const LEAN_RESOLVE_OK: I32 = 0i32
+const LEAN_RESOLVE_ERR_MISSING: I32 = 1i32
+const LEAN_RESOLVE_ERR_CYCLE: I32 = 2i32
+
+const LEAN_COLOR_UNVISITED: U32 = 0u32
+const LEAN_COLOR_VISITING: U32 = 1u32
+const LEAN_COLOR_VISITED: U32 = 2u32
+
+const LEAN_MAX_FILE_BYTES: U32 = 16777216u32
+const LEAN_MAX_NODES: U32 = 4096u32
+local const LEAN_INVALID_NODE: U32 = 4294967295u32
+
+proof "Lean import resolver status and color invariants" {
+    prove LEAN_RESOLVE_OK == 0i32
+    prove LEAN_RESOLVE_ERR_MISSING == 1i32
+    prove LEAN_RESOLVE_ERR_CYCLE == 2i32
+    prove LEAN_COLOR_UNVISITED < LEAN_COLOR_VISITING
+    prove LEAN_COLOR_VISITING < LEAN_COLOR_VISITED
+}
+
+// ============================================================================
+// Byte & character helpers
+// ============================================================================
+
+local fn lr_is_space(b: U8) -> Bool {
+    returns(r => !r || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+local fn lr_is_hspace(b: U8) -> Bool {
+    returns(r => !r || b == b' ' || b == b'\t')
+    b == b' ' || b == b'\t'
+}
+
+local fn lr_is_ident_start(b: U8) -> Bool {
+    returns(r => !r || b >= b'A')
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_' || b >= 128u8
+}
+
+local fn lr_is_ident_cont(b: U8) -> Bool {
+    returns(r => !r || b >= b'\'')
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+        (b >= b'0' && b <= b'9') || b == b'_' || b == b'\'' || b >= 128u8
+}
+
+local fn lr_append_str(dst: &Array<U8>, s: String) -> Unit {
+    if s == null { return; }
+    let n = s.len;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        dst.push(s[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn lr_append_slice(dst: &Array<U8>, src: &Array<U8>, start: U32, len: U32) -> Unit {
+    let slen = src.length;
+    if len == 0u32 || start >= slen { return; }
+    let end = if len <= slen - start { start + len } else { slen };
+    if end > start {
+        prove end > start
+        let _ = bytes_slice_append(dst, src, start, end);
+    }
+}
+
+local fn lr_slice_eq(
+    a: &Array<U8>,
+    a_off: U32,
+    a_len: U32,
+    b: &Array<U8>,
+    b_off: U32,
+    b_len: U32
+) -> Bool {
+    if a_len != b_len { return false; }
+    if a_off > a.length || a_len > a.length - a_off { return false; }
+    if b_off > b.length || b_len > b.length - b_off { return false; }
+    var i = 0u32;
+    while i < a_len {
+        invariant i <= a_len
+        decreases a_len - i
+        if a[a_off + i] != b[b_off + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn lr_slice_eq_str(buf: &Array<U8>, off: U32, len: U32, s: String) -> Bool {
+    if s == null || len != s.len { return false; }
+    if off > buf.length || len > buf.length - off { return false; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        if buf[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn lr_is_regular_file(path: &Array<U8>) -> Bool {
+    let plen = path.length;
+    if plen == 0u32 { return false; }
+    prove plen > 0u32
+    match dir_stat_bytes(fs_cwd(), path) {
+        Ok(fs_st) => fs_st.kind is FileKind::Regular
+        Err(_) => false
+    }
+}
+
+// ============================================================================
+// Built-in prelude detection (`Init`, `Init.*`, `Std`, `Std.*`)
+// ============================================================================
+
+pub fn lean_is_builtin_module(mod_name: &Array<U8>, start: U32, len: U32) -> Bool {
+    let mlen = mod_name.length;
+    if start > mlen || len > mlen - start { return false; }
+    prove start <= mlen
+    if len == 4u32 && lr_slice_eq_str(mod_name, start, 4u32, "Init") { return true; }
+    if len >= 5u32 && lr_slice_eq_str(mod_name, start, 5u32, "Init.") { return true; }
+    if len == 3u32 && lr_slice_eq_str(mod_name, start, 3u32, "Std") { return true; }
+    if len >= 4u32 && lr_slice_eq_str(mod_name, start, 4u32, "Std.") { return true; }
+    false
+}
+
+// ============================================================================
+// Module path conversion (`Foo.Bar` -> `Foo/Bar.lean`)
+// ============================================================================
+
+pub fn lean_module_to_rel_path(mod_name: &Array<U8>, out_rel: &Array<U8>) -> Bool {
+    bytes_buf_clear(out_rel);
+    let n = mod_name.length;
+    if n == 0u32 { return false; }
+    if mod_name[0u32] == b'.' || mod_name[n - 1u32] == b'.' { return false; }
+    var prev_dot = false;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let b = mod_name[i];
+        if b == b'.' {
+            if prev_dot { return false; }
+            out_rel.push(b'/');
+            prev_dot = true;
+        } else if b == b'/' || b == b'\\' || b == b':' || b == 0u8 {
+            return false;
+        } else {
+            out_rel.push(b);
+            prev_dot = false;
+        }
+        i = i + 1u32;
+    }
+    lr_append_str(out_rel, ".lean");
+    true
+}
+
+// ============================================================================
+// Leading `import Module.Path` scanner (skips `--` and nested `/- ... -/`)
+// ============================================================================
+
+local fn lr_find_nul(buf: &Array<U8>, start: U32) -> U32 {
+    let n = buf.length;
+    if start >= n { return n; }
+    let rem = n - start;
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem
+        decreases rem - i
+        if buf[start + i] == 0u8 { return start + i; }
+        i = i + 1u32;
+    }
+    n
+}
+
+local fn lr_skip_line_comment(src: &Array<U8>, start: U32) -> U32 {
+    let n = src.length;
+    if start >= n { return n; }
+    let rem = n - start;
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem
+        decreases rem - i
+        if src[start + i] == b'\n' { return start + i; }
+        i = i + 1u32;
+    }
+    n
+}
+
+local fn lr_skip_block_comment(src: &Array<U8>, start: U32) -> U32 {
+    let n = src.length;
+    if start >= n { return n; }
+    var p = start;
+    var depth = 1u32;
+    while p < n && depth > 0u32 {
+        invariant p <= n
+        decreases n - p
+        let rem = n - p;
+        var next_p = p + 1u32;
+        if src[p] == b'/' && rem >= 2u32 && src[p + 1u32] == b'-' {
+            depth = depth + 1u32;
+            next_p = p + 2u32;
+        } else if src[p] == b'-' && rem >= 2u32 && src[p + 1u32] == b'/' {
+            depth = depth - 1u32;
+            next_p = p + 2u32;
+        }
+        if next_p <= p || next_p > n { break; }
+        p = next_p;
+    }
+    p
+}
+
+local fn lr_skip_ws_and_comments(src: &Array<U8>, start: U32) -> U32 {
+    let n = src.length;
+    if start >= n { return n; }
+    var p = start;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let b = src[p];
+        var next_p = p;
+        if lr_is_space(b) {
+            next_p = p + 1u32;
+        } else if b == b'-' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            next_p = lr_skip_line_comment(src, p + 2u32);
+        } else if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            next_p = lr_skip_block_comment(src, p + 2u32);
+        }
+        if next_p <= p || next_p > n { break; }
+        p = next_p;
+    }
+    p
+}
+
+// Scans leading `import Module.Path` statements in `src`, appending each dotted
+// module name followed by a NUL byte into `out_modules`. Returns the number of
+// imports found.
+pub fn lean_scan_file_imports(src: &Array<U8>, out_modules: &Array<U8>) -> U32 {
+    let n = src.length;
+    var p = 0u32;
+    var count = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let old_p = p;
+        let next_p = lr_skip_ws_and_comments(src, p);
+        if next_p < p || next_p >= n { break; }
+        var cur = next_p;
+        if !lr_is_ident_start(src[cur]) { break; }
+        let kw_start = cur;
+        cur = cur + 1u32;
+        while cur < n && lr_is_ident_cont(src[cur]) {
+            invariant cur <= n
+            decreases n - cur
+            cur = cur + 1u32;
+        }
+        let kw_len = cur - kw_start;
+        // Optional `prelude` header keyword before `import` lines.
+        if lr_slice_eq_str(src, kw_start, kw_len, "prelude") {
+            if cur <= old_p || cur > n { break; }
+            p = cur;
+            continue;
+        }
+        if !lr_slice_eq_str(src, kw_start, kw_len, "import") {
+            break;
+        }
+        if cur >= n { break; }
+
+        // Require horizontal whitespace before module name.
+        var saw_sep = false;
+        while cur < n && lr_is_hspace(src[cur]) {
+            invariant cur <= n
+            decreases n - cur
+            saw_sep = true;
+            cur = cur + 1u32;
+        }
+        if !saw_sep || cur >= n || !lr_is_ident_start(src[cur]) {
+            break;
+        }
+
+        // Parse dotted module path `Seg1.Seg2.Seg3`.
+        let mod_start = cur;
+        var valid = true;
+        var more_seg = true;
+        while cur < n && more_seg {
+            invariant cur <= n
+            decreases n - cur
+            let seg_old = cur;
+            if !lr_is_ident_start(src[cur]) {
+                valid = false;
+                break;
+            }
+            var seg_cur = cur + 1u32;
+            while seg_cur < n && lr_is_ident_cont(src[seg_cur]) {
+                invariant seg_cur <= n
+                decreases n - seg_cur
+                seg_cur = seg_cur + 1u32;
+            }
+            if seg_cur < n && src[seg_cur] == b'.' {
+                seg_cur = seg_cur + 1u32;
+            } else {
+                more_seg = false;
+            }
+            if seg_cur <= seg_old || seg_cur > n { break; }
+            cur = seg_cur;
+        }
+        if more_seg { valid = false; }
+        let mod_end = cur;
+        if valid && mod_end > mod_start && cur > old_p && cur <= n {
+            lr_append_slice(out_modules, src, mod_start, mod_end - mod_start);
+            out_modules.push(0u8);
+            count = count + 1u32;
+            p = cur;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+// ============================================================================
+// Single-module search across:
+//   1. Directory of the importing file
+//   2. Each NUL-separated directory in `search_paths`
+//   3. `<repo_root>/stdlib/lean/`
+// ============================================================================
+
+local fn lr_try_in_dir(dir: &Array<U8>, rel_path: &Array<U8>, out_path: &Array<U8>) -> Bool {
+    let dlen = dir.length;
+    let rlen = rel_path.length;
+    if dlen == 0u32 || rlen == 0u32 { return false; }
+    prove dlen > 0u32 && rlen > 0u32
+    let joined: Array<U8> = [];
+    let _ = Path::join(dir, rel_path, &joined);
+    let norm: Array<U8> = [];
+    let _ = Path::normalize(&joined, &norm);
+    if lr_is_regular_file(&norm) {
+        bytes_buf_clear(out_path);
+        lr_append_slice(out_path, &norm, 0u32, norm.length);
+        return true;
+    }
+    false
+}
+
+local fn lr_resolve_module_path(
+    importer_path: &Array<U8>,
+    mod_name: &Array<U8>,
+    search_paths: &Array<U8>,
+    repo_root: &Array<U8>,
+    out_path: &Array<U8>
+) -> Bool {
+    let rel: Array<U8> = [];
+    if !lean_module_to_rel_path(mod_name, &rel) { return false; }
+
+    // 1. Directory of the importing file
+    if importer_path.length > 0u32 {
+        let cur_dir: Array<U8> = [];
+        let _ = Path::dirname(importer_path, &cur_dir);
+        if cur_dir.length == 0u32 { cur_dir.push(b'.'); }
+        if lr_try_in_dir(&cur_dir, &rel, out_path) { return true; }
+    }
+
+    // 2. Each NUL-separated path in `search_paths`
+    let sp_len = search_paths.length;
+    let dir: Array<U8> = [];
+    var p = 0u32;
+    while p < sp_len {
+        invariant p <= sp_len
+        decreases sp_len - p
+        let seg_end = lr_find_nul(search_paths, p);
+        if seg_end > p {
+            bytes_buf_clear(&dir);
+            lr_append_slice(&dir, search_paths, p, seg_end - p);
+            if lr_try_in_dir(&dir, &rel, out_path) { return true; }
+        }
+        if seg_end >= sp_len || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+
+    // 3. `<repo_root>/stdlib/lean/`
+    if repo_root.length > 0u32 {
+        let std_dir: Array<U8> = [];
+        let _ = Path::join_str(repo_root, "stdlib/lean", &std_dir);
+        if lr_try_in_dir(&std_dir, &rel, out_path) { return true; }
+    }
+
+    false
+}
+
+// ============================================================================
+// Graph state & iterative 3-color DFS topological sort
+// ============================================================================
+
+struct LeanResolveGraph {
+    path_pool: Array<U8>;
+    node_off: Array<U32>;
+    node_len: Array<U32>;
+    node_color: Array<U32>;
+    node_edge_start: Array<U32>;
+    node_edge_count: Array<U32>;
+    edges: Array<U32>;
+}
+
+local fn lr_graph_new() -> LeanResolveGraph {
+    prove LEAN_MAX_NODES < LEAN_INVALID_NODE
+    LeanResolveGraph::{
+        path_pool: [];
+        node_off: [];
+        node_len: [];
+        node_color: [];
+        node_edge_start: [];
+        node_edge_count: [];
+        edges: [];
+    }
+}
+
+local fn lr_graph_intern(g: &LeanResolveGraph, raw_path: &Array<U8>) -> U32 {
+    let norm: Array<U8> = [];
+    let _ = Path::normalize(raw_path, &norm);
+    let nlen = norm.length;
+    let count = g.node_off.length;
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        if lr_slice_eq(&g.path_pool, g.node_off[i], g.node_len[i], &norm, 0u32, nlen) {
+            return i;
+        }
+        i = i + 1u32;
+    }
+    if count >= LEAN_MAX_NODES { return LEAN_INVALID_NODE; }
+    let off = g.path_pool.length;
+    lr_append_slice(&g.path_pool, &norm, 0u32, nlen);
+    g.node_off.push(off);
+    g.node_len.push(nlen);
+    g.node_color.push(LEAN_COLOR_UNVISITED);
+    g.node_edge_start.push(0u32);
+    g.node_edge_count.push(0u32);
+    count
+}
+
+local fn lr_graph_load_node(
+    g: &LeanResolveGraph,
+    node: U32,
+    search_paths: &Array<U8>,
+    repo_root: &Array<U8>,
+    err_out: &Array<U8>
+) -> I32 {
+    let cur_path: Array<U8> = [];
+    lr_append_slice(&cur_path, &g.path_pool, g.node_off[node], g.node_len[node]);
+
+    let src: Array<U8> = [];
+    if !Files::read_path(&cur_path, &src, LEAN_MAX_FILE_BYTES) {
+        lr_append_str(err_out, "lean import resolver: failed to read file '");
+        lr_append_slice(err_out, &cur_path, 0u32, cur_path.length);
+        lr_append_str(err_out, "'\n");
+        return LEAN_RESOLVE_ERR_MISSING;
+    }
+
+    let mods: Array<U8> = [];
+    let _ = lean_scan_file_imports(&src, &mods);
+
+    let edge_start = g.edges.length;
+    var edge_count = 0u32;
+    let mlen = mods.length;
+    let mod_buf: Array<U8> = [];
+    let resolved: Array<U8> = [];
+    var p = 0u32;
+    while p < mlen {
+        invariant p <= mlen
+        decreases mlen - p
+        let seg_end = lr_find_nul(&mods, p);
+        if seg_end > p {
+            let seg_len = seg_end - p;
+            bytes_buf_clear(&mod_buf);
+            lr_append_slice(&mod_buf, &mods, p, seg_len);
+            bytes_buf_clear(&resolved);
+            if lr_resolve_module_path(&cur_path, &mod_buf, search_paths, repo_root, &resolved) {
+                let dep_id = lr_graph_intern(g, &resolved);
+                if dep_id == LEAN_INVALID_NODE {
+                    lr_append_str(err_out, "lean import resolver: module graph limit exceeded\n");
+                    return LEAN_RESOLVE_ERR_MISSING;
+                }
+                g.edges.push(dep_id);
+                edge_count = edge_count + 1u32;
+            } else if !lean_is_builtin_module(&mod_buf, 0u32, seg_len) {
+                lr_append_str(err_out, "lean import not found: '");
+                lr_append_slice(err_out, &mod_buf, 0u32, seg_len);
+                lr_append_str(err_out, "' (imported by '");
+                lr_append_slice(err_out, &cur_path, 0u32, cur_path.length);
+                lr_append_str(err_out, "')\n");
+                return LEAN_RESOLVE_ERR_MISSING;
+            }
+        }
+        if seg_end >= mlen || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+
+    g.node_edge_start[node] = edge_start;
+    g.node_edge_count[node] = edge_count;
+    LEAN_RESOLVE_OK
+}
+
+local fn lr_dfs_from_root(
+    g: &LeanResolveGraph,
+    root: U32,
+    search_paths: &Array<U8>,
+    repo_root: &Array<U8>,
+    out_files: &Array<U8>,
+    err_out: &Array<U8>
+) -> I32 {
+    if g.node_color[root] == LEAN_COLOR_VISITED {
+        return LEAN_RESOLVE_OK;
+    }
+
+    let stk_node: Array<U32> = [];
+    let stk_edge: Array<U32> = [];
+
+    g.node_color[root] = LEAN_COLOR_VISITING;
+    let load_rc = lr_graph_load_node(g, root, search_paths, repo_root, err_out);
+    if load_rc != LEAN_RESOLVE_OK { return load_rc; }
+    stk_node.push(root);
+    stk_edge.push(0u32);
+
+    while stk_node.length > 0u32 {
+        let slen = stk_node.length;
+        prove slen >= 1u32
+        let top = slen - 1u32;
+        let u = stk_node[top];
+        let ei = stk_edge[top];
+        let ecount = g.node_edge_count[u];
+        if ei < ecount {
+            stk_edge[top] = ei + 1u32;
+            let v = g.edges[g.node_edge_start[u] + ei];
+            let c = g.node_color[v];
+            if c == LEAN_COLOR_VISITING {
+                lr_append_str(err_out, "lean import cycle detected: '");
+                lr_append_slice(err_out, &g.path_pool, g.node_off[u], g.node_len[u]);
+                lr_append_str(err_out, "' -> '");
+                lr_append_slice(err_out, &g.path_pool, g.node_off[v], g.node_len[v]);
+                lr_append_str(err_out, "'\n");
+                return LEAN_RESOLVE_ERR_CYCLE;
+            }
+            if c == LEAN_COLOR_UNVISITED {
+                g.node_color[v] = LEAN_COLOR_VISITING;
+                let rc = lr_graph_load_node(g, v, search_paths, repo_root, err_out);
+                if rc != LEAN_RESOLVE_OK { return rc; }
+                stk_node.push(v);
+                stk_edge.push(0u32);
+            }
+        } else {
+            g.node_color[u] = LEAN_COLOR_VISITED;
+            let _ = stk_node.truncate(top);
+            let _ = stk_edge.truncate(top);
+            lr_append_slice(out_files, &g.path_pool, g.node_off[u], g.node_len[u]);
+            out_files.push(0u8);
+        }
+    }
+
+    LEAN_RESOLVE_OK
+}
+
+// ============================================================================
+// Public entrypoints
+// ============================================================================
+
+// Resolves all transitive `import` dependencies starting from a single `.lean`
+// file `entry_file`, writing unique normalized file paths in dependency-first
+// topological order (NUL-separated) into `out_files`.
+//
+// Returns:
+//   0 (`LEAN_RESOLVE_OK`)          on success
+//   1 (`LEAN_RESOLVE_ERR_MISSING`) on missing/unreadable file or import
+//   2 (`LEAN_RESOLVE_ERR_CYCLE`)   on cyclic import graph
+pub fn lean_resolve_imports(
+    entry_file: &Array<U8>,
+    search_paths: &Array<U8>,
+    repo_root: &Array<U8>,
+    out_files: &Array<U8>,
+    err_out: &Array<U8>
+) -> I32 {
+    bytes_buf_clear(out_files);
+    bytes_buf_clear(err_out);
+    let flen = entry_file.length;
+    if flen == 0u32 {
+        lr_append_str(err_out, "lean import resolver: empty entry file path\n");
+        return LEAN_RESOLVE_ERR_MISSING;
+    }
+    prove flen > 0u32
+    let g = lr_graph_new();
+    let root = lr_graph_intern(&g, entry_file);
+    if root == LEAN_INVALID_NODE {
+        lr_append_str(err_out, "lean import resolver: module graph limit exceeded\n");
+        return LEAN_RESOLVE_ERR_MISSING;
+    }
+    lr_dfs_from_root(&g, root, search_paths, repo_root, out_files, err_out)
+}
+
+// Resolves all transitive `import` dependencies starting from one or more
+// NUL-separated `.lean` files in `entry_files`, writing unique normalized file
+// paths in dependency-first topological order (NUL-separated) into `out_files`.
+pub fn lean_resolve_imports_many(
+    entry_files: &Array<U8>,
+    search_paths: &Array<U8>,
+    repo_root: &Array<U8>,
+    out_files: &Array<U8>,
+    err_out: &Array<U8>
+) -> I32 {
+    bytes_buf_clear(out_files);
+    bytes_buf_clear(err_out);
+    let g = lr_graph_new();
+    let elen = entry_files.length;
+    let path_buf: Array<U8> = [];
+    var p = 0u32;
+    while p < elen {
+        invariant p <= elen
+        decreases elen - p
+        let seg_end = lr_find_nul(entry_files, p);
+        if seg_end > p {
+            bytes_buf_clear(&path_buf);
+            lr_append_slice(&path_buf, entry_files, p, seg_end - p);
+            let root = lr_graph_intern(&g, &path_buf);
+            if root == LEAN_INVALID_NODE {
+                lr_append_str(err_out, "lean import resolver: module graph limit exceeded\n");
+                return LEAN_RESOLVE_ERR_MISSING;
+            }
+            let rc = lr_dfs_from_root(&g, root, search_paths, repo_root, out_files, err_out);
+            if rc != LEAN_RESOLVE_OK { return rc; }
+        }
+        if seg_end >= elen || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+    LEAN_RESOLVE_OK
+}
