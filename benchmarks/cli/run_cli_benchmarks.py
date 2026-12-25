@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reproducible CLI tools benchmark suite comparing Dewdrop (dw*), Blood (b*),
-UltraLang (ultra*), Kujo (kujo-*), and system rivals (rg, fd, jq, diff, wc, sed,
+UltraLang (ultra*), Kujo (kujo-*), Kova (kjq), and system rivals (rg, fd, jq, diff, wc, sed,
 sort, du, sha256sum, gawk) on the exact deterministic cli-suite-corpus-v3 corpus.
 
 Every workload enforces an upfront SHA-256 stdout + exit-code parity gate against
@@ -30,6 +30,7 @@ DEW_BIN_DIR = BUILD_CLI_DIR / "dew"
 BLOOD_BIN_DIR = BUILD_CLI_DIR / "blood"
 ULTRA_BIN_DIR = BUILD_CLI_DIR / "ultra"
 KUJO_BIN_DIR = BUILD_CLI_DIR / "kujo"
+KOVA_BIN_DIR = BUILD_CLI_DIR / "kova"
 EXT_CACHE_DIR = Path(os.environ.get("DEW_BENCH_EXT_DIR", str(Path.home() / ".cache" / "dewdrop-bench-ext")))
 DEW_TOOL = ROOT / "build" / "dew"
 MEASURE_BIN = ROOT / "build" / "measure_process"
@@ -303,6 +304,24 @@ def build_external_clis(force: bool = False) -> None:
         else:
             print(f"[ext-build] kujo CLIs failed: {res.stderr.decode('utf-8', errors='replace')[-300:]}", file=sys.stderr, flush=True)
 
+    kjq_src = EXT_CACHE_DIR / "kjq-src"
+    kova_bin = (
+        os.environ.get("KOVA")
+        or shutil.which("kova")
+        or (str(ROOT / "build" / "kova-tool" / "kova-linux-x86_64" / "kova") if (ROOT / "build" / "kova-tool" / "kova-linux-x86_64" / "kova").is_file() else None)
+        or str(Path.home() / ".local" / "bin" / "kova")
+    )
+    if kjq_src.is_dir() and Path(kova_bin).is_file() and (force or not (KOVA_BIN_DIR / "kjq").is_file()):
+        KOVA_BIN_DIR.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [kova_bin, "build", "--release", "--no-cache", f"--out-dir={KOVA_BIN_DIR}", str(kjq_src)],
+            cwd=kjq_src, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if res.returncode == 0 and (KOVA_BIN_DIR / "kjq").is_file():
+            print(f"[ext-build] kjq: {(KOVA_BIN_DIR / 'kjq').stat().st_size / 1024:.1f} KiB", flush=True)
+        else:
+            print(f"[ext-build] kjq failed: {res.stderr.decode('utf-8', errors='replace')[-300:]}", file=sys.stderr, flush=True)
+
 
 def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
     """Define all 10 CLI tool lanes and their exact workloads + candidates."""
@@ -328,6 +347,12 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
     def k(name: str) -> str | None:
         p = KUJO_BIN_DIR / name
         return str(p) if p.is_file() else None
+
+    def kv(name: str) -> str | None:
+        p = KOVA_BIN_DIR / name
+        if p.is_file():
+            return str(p)
+        return shutil.which(name)
 
     def d(tool: str) -> str | None:
         p = dew_bins.get(tool)
@@ -390,6 +415,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("bjq", b("bjq"), ["-r", ".level", nd]),
                 ("ultrajq", u("ultrajq"), ["-r", ".level", nd]),
                 ("kujo-jq", k("kujo-jq"), ["-r", ".level", nd]),
+                ("kjq", kv("kjq"), ["-r", ".level", nd]),
             ]),
         },
         {
@@ -399,6 +425,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("dwjq", d("jq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
                 ("bjq", b("bjq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
                 ("kujo-jq", k("kujo-jq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
+                ("kjq", kv("kjq"), ["-c", "select(.status >= 400) | {id, level, ms}", nd]),
             ]),
         },
         {
@@ -408,6 +435,7 @@ def workload_specs(corpus: Path, dew_bins: dict[str, Path]) -> list[dict]:
                 ("dwjq", d("jq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
                 ("bjq", b("bjq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
                 ("kujo-jq", k("kujo-jq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
+                ("kjq", kv("kjq"), ["-r", ".[] | select(.status >= 500) | .id", arr]),
             ]),
         },
         # 4. diff
@@ -764,25 +792,26 @@ def main() -> None:
             "",
             f"Corpus: `{CORPUS_VERSION}` · Runs: `{args.runs}` (pinned CPU `{args.cpu}`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `{total_build_ms:.1f} ms`.",
             "",
-            "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Dew / Rival | Dew / Blood |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Kova (`kjq`) | Dew / Rival | Dew / Blood |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for w in results["workloads"]:
             tm = w["timings"]
             if not tm:
                 continue
-            ref_name = next((n for n in w["parity"] if not n.startswith(("dw", "b", "ultra", "kujo-"))), None)
+            ref_name = next((n for n in w["parity"] if not n.startswith(("dw", "b", "ultra", "kujo-")) and n != "kjq"), None)
             dw_name = next((n for n in w["parity"] if n.startswith("dw")), None)
             bl_name = next((n for n in w["parity"] if n.startswith("b")), None)
             ul_name = next((n for n in w["parity"] if n.startswith("ultra")), None)
             kj_name = next((n for n in w["parity"] if n.startswith("kujo-")), None)
+            kv_name = next((n for n in w["parity"] if n == "kjq"), None)
             fmt = lambda n: f"{tm[n]['median_ms']:.2f} ms" if (n and n in tm) else "—"
             r_ms = tm[ref_name]["median_ms"] if (ref_name and ref_name in tm) else None
             d_ms = tm[dw_name]["median_ms"] if (dw_name and dw_name in tm) else None
             b_ms = tm[bl_name]["median_ms"] if (bl_name and bl_name in tm) else None
             dr = f"{d_ms / r_ms:.2f}×" if (d_ms and r_ms) else "—"
             db = f"{d_ms / b_ms:.2f}×" if (d_ms and b_ms) else "—"
-            lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt(ref_name)} ({ref_name or '—'}) | {fmt(dw_name)} | {fmt(bl_name)} | {fmt(ul_name)} | {fmt(kj_name)} | {dr} | {db} |")
+            lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt(ref_name)} ({ref_name or '—'}) | {fmt(dw_name)} | {fmt(bl_name)} | {fmt(ul_name)} | {fmt(kj_name)} | {fmt(kv_name)} | {dr} | {db} |")
         args.out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
         print(f"\nSaved {args.out_json} and {args.out_md}", flush=True)
 

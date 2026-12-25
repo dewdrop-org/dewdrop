@@ -4,10 +4,34 @@
 //   1. CLI option & argument parser (-r, -c, -e, -s, -n, -j, -S, --, files / stdin)
 //   2. General jq filter lexer + recursive-descent parser (flat arena AST)
 //   3. Compiled FastPlan planner over the parsed AST for direct zero-DOM streaming
-//   4. Single-pass zero-allocation streaming JSON object & array scanner (StrView)
+//   4. Zero-copy 256 KiB packed-buffer streaming JSON scanner with paired,
+//      interleaved AVX2 SIMD (U8x32) + GP SWAR (4x U64) object-tail skipping
+//      (and pure GP SWAR fallback via `#feature` when SIMD is disabled)
 //   5. Full arena-based JSON parser, general jq evaluator, and exact jq formatter
 //      (fallback for arbitrary queries, pretty-printing, -s slurp, -n null-input,
 //      escaped keys, nested transforms, etc.)
+
+extern "rt" {
+    fn jq_rt_reader_init(r: &Array<U64>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_reader_init"
+    fn jq_rt_reader_fill_more(r: &Array<U64>) -> I32 = "ds_reader_fill_more"
+    fn jq_rt_reader_toss(r: &Array<U64>, count: U32) -> U32 = "ds_reader_toss"
+}
+
+local const JQ_READ_CAP: U32 = 262144u32
+local const JQ_HDR_BYTES: U32 = 48u32
+local const JQ_BUF_QWORDS: U32 = 32774u32
+local const JQ_BUF_BYTES: U32 = 262192u32
+local const JQ_NO_POS: U32 = 0xFFFFFFFFu32
+local const JQ_SWAR_ONES: U64 = 0x0101010101010101u64
+local const JQ_SWAR_HIGHS: U64 = 0x8080808080808080u64
+local const JQ_SWAR_7F: U64 = 0x7F7F7F7F7F7F7F7Fu64
+local const JQ_SWAR_60: U64 = 0x6060606060606060u64
+local const JQ_SWAR_PACK_MAGIC: U64 = 0x0102040810204080u64
+local const JQ_PAT_QUOTE: U64 = 0x2222222222222222u64
+local const JQ_PAT_RBRACE: U64 = 0x7D7D7D7D7D7D7D7Du64
+local const JQ_PAT_BSLASH: U64 = 0x5C5C5C5C5C5C5C5Cu64
+local const JQ_PAT_LBRACE: U64 = 0x7B7B7B7B7B7B7B7Bu64
+local const JQ_PAT_LBRACK: U64 = 0x5B5B5B5B5B5B5B5Bu64
 
 // ============================================================================
 // Constants: Filter AST node kinds, operators, JSON value kinds
@@ -247,6 +271,15 @@ struct FastPlan {
     emit_lit_len: Array<U32>
     mut tail_off: U32
     mut tail_len: U32
+    mut all_keys_short: Bool
+    mut kqw0: U64
+    mut kqw1: U64
+    mut kqw2: U64
+    mut kqw3: U64
+    mut kqm0: U64
+    mut kqm1: U64
+    mut kqm2: U64
+    mut kqm3: U64
     slot_start: Array<U32>
     slot_end: Array<U32>
 }
@@ -383,6 +416,15 @@ fn plan_new() -> FastPlan {
         emit_lit_len: ell
         tail_off: 0u32
         tail_len: 0u32
+        all_keys_short: true
+        kqw0: 1u64
+        kqw1: 1u64
+        kqw2: 1u64
+        kqw3: 1u64
+        kqm0: 0u64
+        kqm1: 0u64
+        kqm2: 0u64
+        kqm3: 0u64
         slot_start: ss
         slot_end: se
     }
@@ -1427,6 +1469,26 @@ fn plan_intern_key(plan: &FastPlan, pool: &Array<U8>, off: U32, len: U32) -> U32
     } else {
         return 0xFFFFFFFFu32;
     }
+    if slot < 4u32 && len >= 1u32 && len <= 7u32 {
+        var w = 0u64;
+        var bi = 0u32;
+        while bi < len {
+            w = w | (u64_from_u32(u32_from_u8(pool[off + bi])) << u64_from_u32(bi << 3u32));
+            bi = bi + 1u32;
+        }
+        w = w | (u64_from_u32(u32_from_u8(b'"')) << u64_from_u32(len << 3u32));
+        let mask = if len == 7u32 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << u64_from_u32((len + 1u32) << 3u32)) - 1u64
+        };
+        if slot == 0u32 { plan.kqw0 = w; plan.kqm0 = mask; }
+        else if slot == 1u32 { plan.kqw1 = w; plan.kqm1 = mask; }
+        else if slot == 2u32 { plan.kqw2 = w; plan.kqm2 = mask; }
+        else { plan.kqw3 = w; plan.kqm3 = mask; }
+    } else {
+        plan.all_keys_short = false;
+    }
     plan.n_keys = slot + 1u32;
     slot
 }
@@ -2407,6 +2469,1201 @@ fn fast_process_chunk(
                 while pos < n && WS_LUT[u32_from_u8(view[pos])] != 0u8 { pos = pos + 1u32; }
                 if pos >= n { return u32_pair(pos, SCAN_OK); }
                 asep = view[pos];
+                if asep == b',' {
+                    pos = pos + 1u32;
+                } else if asep == b']' {
+                    return u32_pair(pos + 1u32, SCAN_ARRAY_END);
+                } else {
+                    return u32_pair(pos, SCAN_SYNTAX_ERR);
+                }
+            }
+        }
+    }
+    u32_pair(pos, SCAN_OK)
+}
+
+// ============================================================================
+// Zero-Copy Packed-Buffer Fast Scanner + Paired SIMD/SWAR Object-Tail Skipper
+// ============================================================================
+
+local const JQ_SWAR_DF: U64 = 0xDFDFDFDFDFDFDFDFu64
+local const JQ_PAT_OPEN_BR: U64 = 0x5B5B5B5B5B5B5B5Bu64
+local const JQ_MASK40: U64 = 0x000000FFFFFFFFFFu64
+
+local fn jq_packed_append_slice(out: &Array<U8>, rbuf: &Array<U64>, s: U32, e: U32) -> Unit {
+    var p = s;
+    while p < e {
+        out.push(packed_get_u8(rbuf, p));
+        p = p + 1u32;
+    }
+}
+
+// Evaluates a simple integer comparison predicate directly on packed `rbuf[vs..ve)`.
+// Returns 1 = definitely true, 2 = definitely false, 0 = needs full predicate fallback.
+local fn jq_eval_simple_int_packed(
+    rbuf: &Array<U64>,
+    vs: U32,
+    ve: U32,
+    op: U32,
+    rhs: I64
+) -> U32 {
+    if vs >= ve || ve - vs > 18u32 { return 0u32; }
+    let b0 = packed_get_u8(rbuf, vs);
+    if b0 < b'0' || b0 > b'9' { return 0u32; }
+    var q = vs;
+    var acc = 0i64;
+    while q < ve {
+        let dc = packed_get_u8(rbuf, q);
+        if dc >= b'0' && dc <= b'9' {
+            acc = acc * 10i64 + i64_from_i32(reinterpret::<I32>(u32_from_u8(dc - b'0')));
+            q = q + 1u32;
+        } else {
+            return 0u32;
+        }
+    }
+    let ok = if op == OP_GE { acc >= rhs }
+        else if op == OP_GT { acc > rhs }
+        else if op == OP_LE { acc <= rhs }
+        else if op == OP_LT { acc < rhs }
+        else if op == OP_EQ { acc == rhs }
+        else { acc != rhs };
+    if ok { 1u32 } else { 2u32 }
+}
+
+local fn jq_skip_container_packed(rbuf: &Array<U64>, start_p: U32, limit: U32) -> U64 {
+    var depth = 1u32;
+    var p = start_p + 1u32;
+    while p < limit && depth > 0u32 {
+        let c = packed_get_u8(rbuf, p);
+        if c == b'"' {
+            p = p + 1u32;
+            while p < limit {
+                while p < limit && STR_STOP[u32_from_u8(packed_get_u8(rbuf, p))] == 0u8 {
+                    p = p + 1u32;
+                }
+                if p >= limit { return u32_pair(start_p, SCAN_NEED_MORE); }
+                let sc = packed_get_u8(rbuf, p);
+                if sc == b'"' { p = p + 1u32; break; }
+                if sc == b'\\' {
+                    p = p + 2u32;
+                    if p > limit { return u32_pair(start_p, SCAN_NEED_MORE); }
+                } else {
+                    return u32_pair(start_p, SCAN_FALLBACK);
+                }
+            }
+        } else if c == b'{' || c == b'[' {
+            depth = depth + 1u32;
+            p = p + 1u32;
+        } else if c == b'}' || c == b']' {
+            depth = depth - 1u32;
+            p = p + 1u32;
+        } else {
+            p = p + 1u32;
+        }
+    }
+    if depth != 0u32 { return u32_pair(start_p, SCAN_NEED_MORE); }
+    u32_pair(p, SCAN_OK)
+}
+
+local fn jq_match_key_many_packed(
+    rbuf: &Array<U64>,
+    ks: U32,
+    klen: U32,
+    plan: &FastPlan
+) -> U32 {
+    if klen == 0u32 || klen >= 64u32 { return 0xFFFFFFFFu32; }
+    if (plan.key_len_mask & (1u64 << u64_from_u32(klen))) == 0u64 { return 0xFFFFFFFFu32; }
+    let kb0 = packed_get_u8(rbuf, ks);
+    let kview: StrView = &plan.key_bytes;
+    let n_keys = plan.n_keys;
+    var ki = 0u32;
+    while ki < n_keys {
+        if plan.key_len[ki] == klen && plan.key_b0[ki] == kb0 {
+            let koff = plan.key_off[ki];
+            var ci = 1u32;
+            while ci < klen && packed_get_u8(rbuf, ks + ci) == kview[koff + ci] {
+                ci = ci + 1u32;
+            }
+            if ci == klen { return ki; }
+        }
+        ki = ki + 1u32;
+    }
+    0xFFFFFFFFu32
+}
+
+// Cold helper: checks whether packed 8-byte key word matches any of the up-to-4 short keys.
+local fn jq_matches_any_short_key(kw: U64, plan: &FastPlan) -> Bool {
+    (kw & plan.kqm0) == plan.kqw0 ||
+        (kw & plan.kqm1) == plan.kqw1 ||
+        (kw & plan.kqm2) == plan.kqw2 ||
+        (kw & plan.kqm3) == plan.kqw3
+}
+
+// Paired, interleaved 40-byte SIMD (32B U8x32) + GP SWAR (8B U64) single-key tail skipper.
+// Exercises dedicated AVX2 vector pipes on bytes [p..p+32) in parallel with scalar 64-bit
+// integer ALU SWAR on bytes [p+32..p+40) with balanced cycle latency and zero FastPlan loads.
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn jq_skip_tail_1key(
+    rbuf: &Array<U64>,
+    span: U64,
+    wk_word: U64,
+    wk_mask: U64,
+    wb0_u32: U32
+) -> U32 {
+    if rbuf.length < JQ_BUF_QWORDS { return JQ_NO_POS; }
+    var p = u32_low(span);
+    let limit = u32_high(span);
+    if limit > JQ_BUF_BYTES || p >= limit { return JQ_NO_POS; }
+
+    let wb0 = u8_from_u32_trunc(wb0_u32);
+    let v_quote: U8x32 = simd_splat::<U8x32>(b'"');
+    let v_rbrace: U8x32 = simd_splat::<U8x32>(b'}');
+    let v_bslash: U8x32 = simd_splat::<U8x32>(b'\\');
+    let v_lbrace: U8x32 = simd_splat::<U8x32>(b'{');
+    let v_lbrack: U8x32 = simd_splat::<U8x32>(b'[');
+    let v_ctrl: U8x32 = simd_splat::<U8x32>(0x1Fu8);
+    let v_kb0: U8x32 = simd_splat::<U8x32>(wb0);
+    let pat_kb0 = u64_from_u32(wb0_u32) * JQ_SWAR_ONES;
+
+    var in_str = 0u64;
+    var prev_open_q = 0u64;
+
+    while p + 40u32 <= limit {
+        // Interleaved: 32B AVX2 SIMD on [p..p+32) || 8B GP SWAR on [p+32..p+40)
+        let v0 = simd_load_u8x32(rbuf, p);
+        let w = packed_get_u64(rbuf, p + 32u32);
+
+        let q_lo = simd_movemask(simd_cmpeq(v0, v_quote));
+        let xq = w ^ JQ_PAT_QUOTE;
+        let mq = (xq - JQ_SWAR_ONES) & (xq ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let rb_lo = simd_movemask(simd_cmpeq(v0, v_rbrace));
+        let xr = w ^ JQ_PAT_RBRACE;
+        let mr = (xr - JQ_SWAR_ONES) & (xr ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let bad_lo = simd_movemask(simd_or(
+            simd_or(simd_cmpeq(v0, v_bslash), simd_cmpeq(v0, v_lbrace)),
+            simd_or(simd_cmpeq(v0, v_lbrack), simd_le(v0, v_ctrl))
+        ));
+        let xbs = w ^ JQ_PAT_BSLASH;
+        let xbr = (w & JQ_SWAR_DF) ^ JQ_PAT_OPEN_BR;
+        let ctl = ((w & JQ_SWAR_HIGHS) | (((w & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+        let mb = ((xbs - JQ_SWAR_ONES) & (xbs ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) |
+            ((xbr - JQ_SWAR_ONES) & (xbr ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl;
+
+        let kb_lo = simd_movemask(simd_cmpeq(v0, v_kb0));
+        let xk = w ^ pat_kb0;
+        let mk = (xk - JQ_SWAR_ONES) & (xk ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let q40 = u64_from_u32(q_lo) | ((((mq >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+        let rb40 = u64_from_u32(rb_lo) | ((((mr >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+        let bad40 = u64_from_u32(bad_lo) | ((((mb >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+        let kb40 = u64_from_u32(kb_lo) | ((((mk >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+
+        var s40 = q40 ^ (q40 << 1u64);
+        s40 = s40 ^ (s40 << 2u64);
+        s40 = s40 ^ (s40 << 4u64);
+        s40 = s40 ^ (s40 << 8u64);
+        s40 = s40 ^ (s40 << 16u64);
+        s40 = s40 ^ (s40 << 32u64);
+        s40 = (s40 ^ in_str) & JQ_MASK40;
+
+        let end40 = rb40 & (s40 ^ JQ_MASK40);
+        if end40 != 0u64 {
+            let stop_mask = (end40 & (0u64 - end40)) - 1u64;
+            if (bad40 & stop_mask) != 0u64 { return JQ_NO_POS; }
+            let open_q = q40 & s40 & stop_mask;
+            var cand = ((open_q << 1u64) | prev_open_q) & kb40;
+            while cand != 0u64 {
+                let bit = ctz64(cand);
+                let ks = p + bit;
+                if ks + 8u32 > limit { return JQ_NO_POS; }
+                if (packed_get_u64(rbuf, ks) & wk_mask) == wk_word { return JQ_NO_POS; }
+                cand = cand & (cand - 1u64);
+            }
+            return p + ctz64(end40) + 1u32;
+        }
+        if bad40 != 0u64 { return JQ_NO_POS; }
+        let open_q = q40 & s40;
+        var cand = ((open_q << 1u64) | prev_open_q) & kb40;
+        while cand != 0u64 {
+            let bit = ctz64(cand);
+            let ks = p + bit;
+            if ks + 8u32 > limit { return JQ_NO_POS; }
+            if (packed_get_u64(rbuf, ks) & wk_mask) == wk_word { return JQ_NO_POS; }
+            cand = cand & (cand - 1u64);
+        }
+        prev_open_q = open_q >> 39u64;
+        in_str = if (s40 >> 39u64) != 0u64 { JQ_MASK40 } else { 0u64 };
+        p = p + 40u32;
+    }
+    JQ_NO_POS
+}
+
+// Pure GP SWAR (16B = 2x U64) single-key tail skipper when SIMD is disabled via `#feature`.
+#feature(!((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel"))
+local fn jq_skip_tail_1key(
+    rbuf: &Array<U64>,
+    span: U64,
+    wk_word: U64,
+    wk_mask: U64,
+    wb0_u32: U32
+) -> U32 {
+    if rbuf.length < JQ_BUF_QWORDS { return JQ_NO_POS; }
+    var p = u32_low(span);
+    let limit = u32_high(span);
+    if limit > JQ_BUF_BYTES || p >= limit { return JQ_NO_POS; }
+
+    let pat_kb0 = u64_from_u32(wb0_u32) * JQ_SWAR_ONES;
+    var in_str = 0u64;
+    var prev_open_q = 0u64;
+
+    while p + 16u32 <= limit {
+        let w0 = packed_get_u64(rbuf, p);
+        let w1 = packed_get_u64(rbuf, p + 8u32);
+
+        let xq0 = w0 ^ JQ_PAT_QUOTE;
+        let mq0 = (xq0 - JQ_SWAR_ONES) & (xq0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xr0 = w0 ^ JQ_PAT_RBRACE;
+        let mr0 = (xr0 - JQ_SWAR_ONES) & (xr0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xbs0 = w0 ^ JQ_PAT_BSLASH;
+        let xbr0 = (w0 & JQ_SWAR_DF) ^ JQ_PAT_OPEN_BR;
+        let ctl0 = ((w0 & JQ_SWAR_HIGHS) | (((w0 & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+        let mb0 = ((xbs0 - JQ_SWAR_ONES) & (xbs0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) |
+            ((xbr0 - JQ_SWAR_ONES) & (xbr0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl0;
+        let xk0 = w0 ^ pat_kb0;
+        let mk0 = (xk0 - JQ_SWAR_ONES) & (xk0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let xq1 = w1 ^ JQ_PAT_QUOTE;
+        let mq1 = (xq1 - JQ_SWAR_ONES) & (xq1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xr1 = w1 ^ JQ_PAT_RBRACE;
+        let mr1 = (xr1 - JQ_SWAR_ONES) & (xr1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xbs1 = w1 ^ JQ_PAT_BSLASH;
+        let xbr1 = (w1 & JQ_SWAR_DF) ^ JQ_PAT_OPEN_BR;
+        let ctl1 = ((w1 & JQ_SWAR_HIGHS) | (((w1 & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+        let mb1 = ((xbs1 - JQ_SWAR_ONES) & (xbs1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) |
+            ((xbr1 - JQ_SWAR_ONES) & (xbr1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl1;
+        let xk1 = w1 ^ pat_kb0;
+        let mk1 = (xk1 - JQ_SWAR_ONES) & (xk1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let q16 = (((mq0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mq1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+        let rb16 = (((mr0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mr1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+        let bad16 = (((mb0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mb1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+        let kb16 = (((mk0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mk1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+
+        var s16 = q16 ^ (q16 << 1u64);
+        s16 = s16 ^ (s16 << 2u64);
+        s16 = s16 ^ (s16 << 4u64);
+        s16 = s16 ^ (s16 << 8u64);
+        s16 = (s16 ^ in_str) & 0xFFFFu64;
+
+        let end16 = rb16 & (s16 ^ 0xFFFFu64);
+        if end16 != 0u64 {
+            let stop_mask = (end16 & (0u64 - end16)) - 1u64;
+            if (bad16 & stop_mask) != 0u64 { return JQ_NO_POS; }
+            let open_q = q16 & s16 & stop_mask;
+            var cand = ((open_q << 1u64) | prev_open_q) & kb16;
+            while cand != 0u64 {
+                let bit = ctz64(cand);
+                let ks = p + bit;
+                if ks + 8u32 > limit { return JQ_NO_POS; }
+                if (packed_get_u64(rbuf, ks) & wk_mask) == wk_word { return JQ_NO_POS; }
+                cand = cand & (cand - 1u64);
+            }
+            return p + ctz64(end16) + 1u32;
+        }
+        if bad16 != 0u64 { return JQ_NO_POS; }
+        let open_q = q16 & s16;
+        var cand = ((open_q << 1u64) | prev_open_q) & kb16;
+        while cand != 0u64 {
+            let bit = ctz64(cand);
+            let ks = p + bit;
+            if ks + 8u32 > limit { return JQ_NO_POS; }
+            if (packed_get_u64(rbuf, ks) & wk_mask) == wk_word { return JQ_NO_POS; }
+            cand = cand & (cand - 1u64);
+        }
+        prev_open_q = open_q >> 15u64;
+        in_str = if (s16 >> 15u64) != 0u64 { 0xFFFFu64 } else { 0u64 };
+        p = p + 16u32;
+    }
+    JQ_NO_POS
+}
+
+// Paired, interleaved 40-byte SIMD (32B U8x32) + GP SWAR (8B U64) multi-key (2..4 keys) tail skipper.
+#feature((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel")
+local fn jq_skip_tail_4key(
+    rbuf: &Array<U64>,
+    span: U64,
+    mask_lo: U64,
+    mask_hi: U64,
+    plan: &FastPlan
+) -> U32 {
+    if rbuf.length < JQ_BUF_QWORDS { return JQ_NO_POS; }
+    var p = u32_low(span);
+    let limit = u32_high(span);
+    if limit > JQ_BUF_BYTES || p >= limit { return JQ_NO_POS; }
+
+    let v_quote: U8x32 = simd_splat::<U8x32>(b'"');
+    let v_rbrace: U8x32 = simd_splat::<U8x32>(b'}');
+    let v_bslash: U8x32 = simd_splat::<U8x32>(b'\\');
+    let v_lbrace: U8x32 = simd_splat::<U8x32>(b'{');
+    let v_lbrack: U8x32 = simd_splat::<U8x32>(b'[');
+    let v_ctrl: U8x32 = simd_splat::<U8x32>(0x1Fu8);
+    var in_str = 0u64;
+
+    while p + 40u32 <= limit {
+        // Interleaved: 32B AVX2 SIMD on [p..p+32) || 8B GP SWAR on [p+32..p+40)
+        let v0 = simd_load_u8x32(rbuf, p);
+        let w = packed_get_u64(rbuf, p + 32u32);
+
+        let q_lo = simd_movemask(simd_cmpeq(v0, v_quote));
+        let xq = w ^ JQ_PAT_QUOTE;
+        let mq = (xq - JQ_SWAR_ONES) & (xq ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let rb_lo = simd_movemask(simd_cmpeq(v0, v_rbrace));
+        let xr = w ^ JQ_PAT_RBRACE;
+        let mr = (xr - JQ_SWAR_ONES) & (xr ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+
+        let bad_lo = simd_movemask(simd_or(
+            simd_or(simd_cmpeq(v0, v_bslash), simd_cmpeq(v0, v_lbrace)),
+            simd_or(simd_cmpeq(v0, v_lbrack), simd_le(v0, v_ctrl))
+        ));
+        let xbs = w ^ JQ_PAT_BSLASH;
+        let xbr = (w & JQ_SWAR_DF) ^ JQ_PAT_OPEN_BR;
+        let ctl = ((w & JQ_SWAR_HIGHS) | (((w & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+        let mb = ((xbs - JQ_SWAR_ONES) & (xbs ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) |
+            ((xbr - JQ_SWAR_ONES) & (xbr ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl;
+
+        let q40 = u64_from_u32(q_lo) | ((((mq >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+        let rb40 = u64_from_u32(rb_lo) | ((((mr >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+        let bad40 = u64_from_u32(bad_lo) | ((((mb >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 32u64);
+
+        var s40 = q40 ^ (q40 << 1u64);
+        s40 = s40 ^ (s40 << 2u64);
+        s40 = s40 ^ (s40 << 4u64);
+        s40 = s40 ^ (s40 << 8u64);
+        s40 = s40 ^ (s40 << 16u64);
+        s40 = s40 ^ (s40 << 32u64);
+        s40 = (s40 ^ in_str) & JQ_MASK40;
+
+        let end40 = rb40 & (s40 ^ JQ_MASK40);
+        if end40 != 0u64 {
+            let stop_mask = (end40 & (0u64 - end40)) - 1u64;
+            if (bad40 & stop_mask) != 0u64 { return JQ_NO_POS; }
+            var oq = q40 & s40 & stop_mask;
+            while oq != 0u64 {
+                let bit = ctz64(oq);
+                let ks = p + bit + 1u32;
+                if ks + 8u32 > limit { return JQ_NO_POS; }
+                let b0 = u32_from_u8(packed_get_u8(rbuf, ks));
+                let hit = if b0 < 64u32 {
+                    (mask_lo & (1u64 << u64_from_u32(b0))) != 0u64
+                } else if b0 < 128u32 {
+                    (mask_hi & (1u64 << u64_from_u32(b0 - 64u32))) != 0u64
+                } else { true };
+                if hit && jq_matches_any_short_key(packed_get_u64(rbuf, ks), plan) {
+                    return JQ_NO_POS;
+                }
+                oq = oq & (oq - 1u64);
+            }
+            return p + ctz64(end40) + 1u32;
+        }
+        if bad40 != 0u64 { return JQ_NO_POS; }
+        var oq = q40 & s40;
+        while oq != 0u64 {
+            let bit = ctz64(oq);
+            let ks = p + bit + 1u32;
+            if ks + 8u32 > limit { return JQ_NO_POS; }
+            let b0 = u32_from_u8(packed_get_u8(rbuf, ks));
+            let hit = if b0 < 64u32 {
+                (mask_lo & (1u64 << u64_from_u32(b0))) != 0u64
+            } else if b0 < 128u32 {
+                (mask_hi & (1u64 << u64_from_u32(b0 - 64u32))) != 0u64
+            } else { true };
+            if hit && jq_matches_any_short_key(packed_get_u64(rbuf, ks), plan) {
+                return JQ_NO_POS;
+            }
+            oq = oq & (oq - 1u64);
+        }
+        in_str = if (s40 >> 39u64) != 0u64 { JQ_MASK40 } else { 0u64 };
+        p = p + 40u32;
+    }
+    JQ_NO_POS
+}
+
+// Pure GP SWAR (16B = 2x U64) multi-key tail skipper when SIMD is disabled via `#feature`.
+#feature(!((target == "x86_64" || target == "x86_64-fp16") && !no_simd && profile != "kernel"))
+local fn jq_skip_tail_4key(
+    rbuf: &Array<U64>,
+    span: U64,
+    mask_lo: U64,
+    mask_hi: U64,
+    plan: &FastPlan
+) -> U32 {
+    if rbuf.length < JQ_BUF_QWORDS { return JQ_NO_POS; }
+    var p = u32_low(span);
+    let limit = u32_high(span);
+    if limit > JQ_BUF_BYTES || p >= limit { return JQ_NO_POS; }
+    var in_str = 0u64;
+
+    while p + 16u32 <= limit {
+        let w0 = packed_get_u64(rbuf, p);
+        let w1 = packed_get_u64(rbuf, p + 8u32);
+
+        let xq0 = w0 ^ JQ_PAT_QUOTE;
+        let mq0 = (xq0 - JQ_SWAR_ONES) & (xq0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xr0 = w0 ^ JQ_PAT_RBRACE;
+        let mr0 = (xr0 - JQ_SWAR_ONES) & (xr0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xbs0 = w0 ^ JQ_PAT_BSLASH;
+        let xbr0 = (w0 & JQ_SWAR_DF) ^ JQ_PAT_OPEN_BR;
+        let ctl0 = ((w0 & JQ_SWAR_HIGHS) | (((w0 & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+        let mb0 = ((xbs0 - JQ_SWAR_ONES) & (xbs0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) |
+            ((xbr0 - JQ_SWAR_ONES) & (xbr0 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl0;
+
+        let xq1 = w1 ^ JQ_PAT_QUOTE;
+        let mq1 = (xq1 - JQ_SWAR_ONES) & (xq1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xr1 = w1 ^ JQ_PAT_RBRACE;
+        let mr1 = (xr1 - JQ_SWAR_ONES) & (xr1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+        let xbs1 = w1 ^ JQ_PAT_BSLASH;
+        let xbr1 = (w1 & JQ_SWAR_DF) ^ JQ_PAT_OPEN_BR;
+        let ctl1 = ((w1 & JQ_SWAR_HIGHS) | (((w1 & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+        let mb1 = ((xbs1 - JQ_SWAR_ONES) & (xbs1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) |
+            ((xbr1 - JQ_SWAR_ONES) & (xbr1 ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl1;
+
+        let q16 = (((mq0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mq1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+        let rb16 = (((mr0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mr1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+        let bad16 = (((mb0 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) |
+            ((((mb1 >> 7u64) * JQ_SWAR_PACK_MAGIC) >> 56u64) << 8u64);
+
+        var s16 = q16 ^ (q16 << 1u64);
+        s16 = s16 ^ (s16 << 2u64);
+        s16 = s16 ^ (s16 << 4u64);
+        s16 = s16 ^ (s16 << 8u64);
+        s16 = (s16 ^ in_str) & 0xFFFFu64;
+
+        let end16 = rb16 & (s16 ^ 0xFFFFu64);
+        if end16 != 0u64 {
+            let stop_mask = (end16 & (0u64 - end16)) - 1u64;
+            if (bad16 & stop_mask) != 0u64 { return JQ_NO_POS; }
+            var oq = q16 & s16 & stop_mask;
+            while oq != 0u64 {
+                let bit = ctz64(oq);
+                let ks = p + bit + 1u32;
+                if ks + 8u32 > limit { return JQ_NO_POS; }
+                let b0 = u32_from_u8(packed_get_u8(rbuf, ks));
+                let hit = if b0 < 64u32 {
+                    (mask_lo & (1u64 << u64_from_u32(b0))) != 0u64
+                } else if b0 < 128u32 {
+                    (mask_hi & (1u64 << u64_from_u32(b0 - 64u32))) != 0u64
+                } else { true };
+                if hit && jq_matches_any_short_key(packed_get_u64(rbuf, ks), plan) {
+                    return JQ_NO_POS;
+                }
+                oq = oq & (oq - 1u64);
+            }
+            return p + ctz64(end16) + 1u32;
+        }
+        if bad16 != 0u64 { return JQ_NO_POS; }
+        var oq = q16 & s16;
+        while oq != 0u64 {
+            let bit = ctz64(oq);
+            let ks = p + bit + 1u32;
+            if ks + 8u32 > limit { return JQ_NO_POS; }
+            let b0 = u32_from_u8(packed_get_u8(rbuf, ks));
+            let hit = if b0 < 64u32 {
+                (mask_lo & (1u64 << u64_from_u32(b0))) != 0u64
+            } else if b0 < 128u32 {
+                (mask_hi & (1u64 << u64_from_u32(b0 - 64u32))) != 0u64
+            } else { true };
+            if hit && jq_matches_any_short_key(packed_get_u64(rbuf, ks), plan) {
+                return JQ_NO_POS;
+            }
+            oq = oq & (oq - 1u64);
+        }
+        in_str = if (s16 >> 15u64) != 0u64 { 0xFFFFu64 } else { 0u64 };
+        p = p + 16u32;
+    }
+    JQ_NO_POS
+}
+
+local fn fast_emit_one_field4_packed(
+    rbuf: &Array<U64>,
+    plan: &FastPlan,
+    slot: U32,
+    lit_span: U64,
+    out_buf: &Array<U8>
+) -> Bool {
+    let bit = 1u32 << slot;
+    if (plan.last_present & bit) != 0u32 {
+        let sp = fast_slot4_get(plan, slot);
+        let vs = u32_low(sp);
+        let ve = u32_high(sp);
+        let vb = packed_get_u8(rbuf, vs);
+        if vb == b'{' || vb == b'[' || (vb == b'"' && (plan.last_esc & bit) != 0u32) {
+            return false;
+        }
+        let _ = bytes_slice_append(out_buf, &plan.emit_lit_bytes, u32_low(lit_span), u32_high(lit_span));
+        var cp = vs;
+        while cp < ve {
+            out_buf.push(packed_get_u8(rbuf, cp));
+            cp = cp + 1u32;
+        }
+    } else {
+        let _ = bytes_slice_append(out_buf, &plan.emit_lit_bytes, u32_low(lit_span), u32_high(lit_span));
+        let _ = bytes_append_string(out_buf, "null");
+    }
+    true
+}
+
+local fn fast_emit_obj4_packed(
+    rbuf: &Array<U64>,
+    plan: &FastPlan,
+    st: &RunState,
+    w: &Writer
+) -> Bool {
+    let cnt = plan.emit_count;
+    let saved_len = st.out_buf.length;
+    if cnt >= 1u32 && !fast_emit_one_field4_packed(rbuf, plan, plan.e0_slot, plan.e0_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    if cnt >= 2u32 && !fast_emit_one_field4_packed(rbuf, plan, plan.e1_slot, plan.e1_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    if cnt >= 3u32 && !fast_emit_one_field4_packed(rbuf, plan, plan.e2_slot, plan.e2_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    if cnt >= 4u32 && !fast_emit_one_field4_packed(rbuf, plan, plan.e3_slot, plan.e3_lit, &st.out_buf) {
+        let _ = bytes_buf_truncate(&st.out_buf, saved_len);
+        return false;
+    }
+    let _ = bytes_slice_append(&st.out_buf, &plan.emit_lit_bytes, plan.tail_off, plan.tail_off + plan.tail_len);
+    st.had_output = true;
+    st.last_truthy = true;
+    if st.out_buf.length >= 200000u32 {
+        let _ = w.write_all(&st.out_buf);
+        st.out_buf.clear();
+    }
+    true
+}
+
+local fn fast_emit_obj_many_packed(
+    rbuf: &Array<U64>,
+    plan: &FastPlan,
+    present_mask: U32,
+    esc_mask: U32,
+    st: &RunState,
+    w: &Writer
+) -> Bool {
+    let cnt = plan.emit_count;
+    var i = 0u32;
+    while i < cnt {
+        let slot = plan.emit_slots[i];
+        let bit = 1u32 << slot;
+        if (present_mask & bit) != 0u32 {
+            let vb = packed_get_u8(rbuf, plan.slot_start[slot]);
+            if vb == b'{' || vb == b'[' || (vb == b'"' && (esc_mask & bit) != 0u32) {
+                return false;
+            }
+        }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < cnt {
+        let lo = plan.emit_lit_off[i];
+        let ll = plan.emit_lit_len[i];
+        let _ = bytes_slice_append(&st.out_buf, &plan.emit_lit_bytes, lo, lo + ll);
+        let slot = plan.emit_slots[i];
+        let bit = 1u32 << slot;
+        if (present_mask & bit) == 0u32 {
+            let _ = bytes_append_string(&st.out_buf, "null");
+        } else {
+            jq_packed_append_slice(&st.out_buf, rbuf, plan.slot_start[slot], plan.slot_end[slot]);
+        }
+        i = i + 1u32;
+    }
+    let _ = bytes_slice_append(&st.out_buf, &plan.emit_lit_bytes, plan.tail_off, plan.tail_off + plan.tail_len);
+    st.had_output = true;
+    st.last_truthy = true;
+    if st.out_buf.length >= 200000u32 {
+        let _ = w.write_all(&st.out_buf);
+        st.out_buf.clear();
+    }
+    true
+}
+
+// Cold helper: evaluates a non-simple predicate by copying only the current object [obj_start..obj_end)
+// into a scratch buffer and reusing `fast_eval_pred`.
+local fn jq_eval_pred_obj_fallback(
+    rbuf: &Array<U64>,
+    obj_span: U64,
+    prog: &FilterProg,
+    plan: &FastPlan,
+    present_mask: U32,
+    esc_mask: U32
+) -> U32 {
+    let obj_start = u32_low(obj_span);
+    let obj_end = u32_high(obj_span);
+    let tmp: Array<U8> = [];
+    jq_packed_append_slice(&tmp, rbuf, obj_start, obj_end);
+    let nk = plan.n_keys;
+    var i = 0u32;
+    while i < nk {
+        let bit = 1u32 << i;
+        if (present_mask & bit) != 0u32 {
+            plan.slot_start[i] = plan.slot_start[i] - obj_start;
+            plan.slot_end[i] = plan.slot_end[i] - obj_start;
+        }
+        i = i + 1u32;
+    }
+    plan.last_present = present_mask;
+    plan.last_esc = esc_mask;
+    let tview: StrView = &tmp;
+    let pr = fast_eval_pred(&tmp, tview, prog, plan, plan.pred_root);
+    i = 0u32;
+    while i < nk {
+        let bit = 1u32 << i;
+        if (present_mask & bit) != 0u32 {
+            plan.slot_start[i] = plan.slot_start[i] + obj_start;
+            plan.slot_end[i] = plan.slot_end[i] + obj_start;
+        }
+        i = i + 1u32;
+    }
+    pr
+}
+
+// Zero-copy chunk-level fast scanner & emitter over packed `rbuf: &Array<U64>` (6 params -> all in regs).
+local fn fast_process_chunk_packed(
+    rbuf: &Array<U64>,
+    span: U64,
+    prog: &FilterProg,
+    plan: &FastPlan,
+    st: &RunState,
+    w: &Writer
+) -> U64 {
+    if rbuf.length < JQ_BUF_QWORDS { return u32_pair(u32_low(span), SCAN_FALLBACK); }
+    let limit = u32_high(span);
+    if limit > JQ_BUF_BYTES { return u32_pair(u32_low(span), SCAN_FALLBACK); }
+    let is_arr = plan.iterate_array;
+    let n_keys = plan.n_keys;
+    let k_bloom = plan.key_bloom;
+    let kview: StrView = &plan.key_bytes;
+    let all_short = plan.all_keys_short && n_keys >= 1u32 && n_keys <= 4u32;
+    let all_keys_mask = if n_keys > 0u32 && n_keys <= 16u32 { (1u32 << n_keys) - 1u32 } else { 0u32 };
+
+    let kqw0 = plan.kqw0; let kqm0 = plan.kqm0;
+    let kqw1 = plan.kqw1; let kqm1 = plan.kqm1;
+    let kqw2 = plan.kqw2; let kqm2 = plan.kqm2;
+    let kqw3 = plan.kqw3; let kqm3 = plan.kqm3;
+    let key_mask_lo = plan.key_b0_mask_lo;
+    let key_mask_hi = plan.key_b0_mask_hi;
+    let b0_slot0 = if n_keys > 0u32 { u32_from_u8(plan.key_b0[0u32]) } else { 0u32 };
+
+    let pred_root = plan.pred_root;
+    let simple_int_pred = pred_root != 0u32 && plan.fp_kind[pred_root] == FP_CMP_INT;
+    let pred_slot = if simple_int_pred { plan.fp_a[pred_root] } else { 0u32 };
+    let pred_op = if simple_int_pred { plan.fp_op[pred_root] } else { 0u32 };
+    let pred_rhs = if simple_int_pred { plan.fp_i64[pred_root] } else { 0i64 };
+    let pred_b0 = if simple_int_pred && pred_slot < n_keys { u32_from_u8(plan.key_b0[pred_slot]) } else { 0u32 };
+    let pred_kw = if pred_slot == 0u32 { kqw0 } else if pred_slot == 1u32 { kqw1 } else if pred_slot == 2u32 { kqw2 } else { kqw3 };
+    let pred_km = if pred_slot == 0u32 { kqm0 } else if pred_slot == 1u32 { kqm1 } else if pred_slot == 2u32 { kqm2 } else { kqm3 };
+
+    let ek = plan.kind;
+    let emit_slot = plan.emit_slot;
+    let flags = st.flags;
+    let is_raw = (flags & FLAG_RAW) != 0u32;
+    let no_nl = (flags & FLAG_JOIN) != 0u32;
+
+    var pos = u32_low(span);
+    var s0 = 0u64;
+    var s1 = 0u64;
+    var s2 = 0u64;
+    var s3 = 0u64;
+
+    while pos < limit {
+        var ch0 = packed_get_u8(rbuf, pos);
+        if ch0 <= 32u8 {
+            while pos < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, pos))] != 0u8 {
+                pos = pos + 1u32;
+            }
+            if pos >= limit { return u32_pair(pos, SCAN_OK); }
+            ch0 = packed_get_u8(rbuf, pos);
+        }
+        if is_arr {
+            if ch0 == b']' { return u32_pair(pos + 1u32, SCAN_ARRAY_END); }
+            if ch0 == b',' { pos = pos + 1u32; continue; }
+        }
+        if ch0 != b'{' { return u32_pair(pos, SCAN_FALLBACK); }
+
+        let obj_start = pos;
+        var p = pos + 1u32;
+        var present_mask = 0u32;
+        var esc_mask = 0u32;
+        var pred_state = 0u32;
+
+        if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+        if packed_get_u8(rbuf, p) <= 32u8 {
+            while p < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, p))] != 0u8 {
+                p = p + 1u32;
+            }
+            if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+        }
+        if packed_get_u8(rbuf, p) == b'}' {
+            p = p + 1u32;
+        } else {
+            while true {
+                if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                if packed_get_u8(rbuf, p) != b'"' {
+                    if packed_get_u8(rbuf, p) <= 32u8 {
+                        while p < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, p))] != 0u8 {
+                            p = p + 1u32;
+                        }
+                        if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    }
+                    if packed_get_u8(rbuf, p) != b'"' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                }
+                p = p + 1u32;
+                let ks = p;
+                var matched_slot = 0xFFFFFFFFu32;
+
+                // Fast SWAR 8-byte key scan + 1-op packed U64 key match
+                var key_done = false;
+                if all_short && ks + 8u32 <= limit {
+                    let kw = packed_get_u64(rbuf, ks);
+                    let xq = kw ^ JQ_PAT_QUOTE;
+                    let mq = (xq - JQ_SWAR_ONES) & (xq ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+                    if mq != 0u64 {
+                        let xb = kw ^ JQ_PAT_BSLASH;
+                        let ctl = ((kw & JQ_SWAR_HIGHS) | (((kw & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+                        let mb = ((xb - JQ_SWAR_ONES) & (xb ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl;
+                        let lsb = mq & (0u64 - mq);
+                        if (mb & (lsb - 1u64)) == 0u64 {
+                            let klen = ctz64(mq) >> 3u32;
+                            p = ks + klen + 1u32;
+                            if (kw & kqm0) == kqw0 { matched_slot = 0u32; }
+                            else if (kw & kqm1) == kqw1 { matched_slot = 1u32; }
+                            else if (kw & kqm2) == kqw2 { matched_slot = 2u32; }
+                            else if (kw & kqm3) == kqw3 { matched_slot = 3u32; }
+                            key_done = true;
+                        }
+                    }
+                }
+                if !key_done {
+                    var kp = ks;
+                    while kp < limit && STR_STOP[u32_from_u8(packed_get_u8(rbuf, kp))] == 0u8 {
+                        kp = kp + 1u32;
+                    }
+                    p = kp;
+                    if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if packed_get_u8(rbuf, p) != b'"' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                    let klen = p - ks;
+                    p = p + 1u32;
+                    if klen > 0u32 {
+                        let kb0 = packed_get_u8(rbuf, ks);
+                        if n_keys <= 4u32 {
+                            var ki = 0u32;
+                            while ki < n_keys {
+                                if plan.key_len[ki] == klen && plan.key_b0[ki] == kb0 {
+                                    let koff = plan.key_off[ki];
+                                    var ci = 1u32;
+                                    while ci < klen && packed_get_u8(rbuf, ks + ci) == kview[koff + ci] {
+                                        ci = ci + 1u32;
+                                    }
+                                    if ci == klen { matched_slot = ki; break; }
+                                }
+                                ki = ki + 1u32;
+                            }
+                        } else if (k_bloom & (1u64 << u64_from_u32((u32_from_u8(kb0) + klen * 13u32) & 63u32))) != 0u64 {
+                            matched_slot = jq_match_key_many_packed(rbuf, ks, klen, plan);
+                        }
+                    }
+                }
+
+                // Expect ':'
+                if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                if packed_get_u8(rbuf, p) != b':' {
+                    while p < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, p))] != 0u8 {
+                        p = p + 1u32;
+                    }
+                    if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if packed_get_u8(rbuf, p) != b':' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                }
+                p = p + 1u32;
+                if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                var vb = packed_get_u8(rbuf, p);
+                if vb <= 32u8 {
+                    while p < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, p))] != 0u8 {
+                        p = p + 1u32;
+                    }
+                    if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    vb = packed_get_u8(rbuf, p);
+                }
+
+                // Scan value
+                let vs = p;
+                var val_has_esc = false;
+                var num_val = 0i64;
+                var num_is_int = false;
+                if vb == b'"' {
+                    var sp = p + 1u32;
+                    var str_fast_done = false;
+                    if sp + 8u32 <= limit {
+                        let sw = packed_get_u64(rbuf, sp);
+                        let xq = sw ^ JQ_PAT_QUOTE;
+                        let mq = (xq - JQ_SWAR_ONES) & (xq ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+                        if mq != 0u64 {
+                            let xb = sw ^ JQ_PAT_BSLASH;
+                            let ctl = ((sw & JQ_SWAR_HIGHS) | (((sw & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+                            let mb = ((xb - JQ_SWAR_ONES) & (xb ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl;
+                            if (mb & ((mq & (0u64 - mq)) - 1u64)) == 0u64 {
+                                p = sp + (ctz64(mq) >> 3u32) + 1u32;
+                                str_fast_done = true;
+                            }
+                        }
+                    }
+                    if !str_fast_done {
+                        while true {
+                            while sp + 8u32 <= limit {
+                                let sw = packed_get_u64(rbuf, sp);
+                                let xq = sw ^ JQ_PAT_QUOTE;
+                                let mq = (xq - JQ_SWAR_ONES) & (xq ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS;
+                                let xb = sw ^ JQ_PAT_BSLASH;
+                                let ctl = ((sw & JQ_SWAR_HIGHS) | (((sw & JQ_SWAR_7F) + JQ_SWAR_60) & JQ_SWAR_HIGHS)) ^ JQ_SWAR_HIGHS;
+                                let mb = ((xb - JQ_SWAR_ONES) & (xb ^ 0xFFFFFFFFFFFFFFFFu64) & JQ_SWAR_HIGHS) | ctl;
+                                if (mq | mb) != 0u64 {
+                                    if mq != 0u64 && (mb & ((mq & (0u64 - mq)) - 1u64)) == 0u64 {
+                                        sp = sp + (ctz64(mq) >> 3u32);
+                                    }
+                                    break;
+                                }
+                                sp = sp + 8u32;
+                            }
+                            while sp < limit && STR_STOP[u32_from_u8(packed_get_u8(rbuf, sp))] == 0u8 {
+                                sp = sp + 1u32;
+                            }
+                            if sp >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                            let c = packed_get_u8(rbuf, sp);
+                            if c == b'"' { sp = sp + 1u32; break; }
+                            if c == b'\\' {
+                                val_has_esc = true;
+                                sp = sp + 2u32;
+                                if sp > limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                            } else {
+                                return u32_pair(obj_start, SCAN_FALLBACK);
+                            }
+                        }
+                        p = sp;
+                    }
+                } else if vb >= b'0' && vb <= b'9' {
+                    // Fast inline decimal integer scan for 1..8 digit integers (avoids inner-loop probe + re-parse)
+                    var np = p + 1u32;
+                    var acc = i64_from_i32(reinterpret::<I32>(u32_from_u8(vb - b'0')));
+                    var fast_int_done = false;
+                    if p + 8u32 <= limit {
+                        let nw = packed_get_u64(rbuf, p);
+                        var sh = 8u64;
+                        while sh < 64u64 {
+                            let nb = u32_low((nw >> sh) & 255u64);
+                            if nb >= 48u32 && nb <= 57u32 {
+                                acc = acc * 10i64 + i64_from_i32(reinterpret::<I32>(nb - 48u32));
+                                np = np + 1u32;
+                                sh = sh + 8u64;
+                            } else {
+                                if NUM_CONT[nb] == 0u8 {
+                                    num_val = acc;
+                                    num_is_int = true;
+                                    fast_int_done = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if !fast_int_done {
+                        while np < limit && NUM_CONT[u32_from_u8(packed_get_u8(rbuf, np))] != 0u8 {
+                            np = np + 1u32;
+                        }
+                    }
+                    p = np;
+                    if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                } else if vb == b'-' {
+                    var np = p + 1u32;
+                    while np < limit && NUM_CONT[u32_from_u8(packed_get_u8(rbuf, np))] != 0u8 {
+                        np = np + 1u32;
+                    }
+                    p = np;
+                    if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                } else if vb == b't' {
+                    if p + 4u32 > limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if packed_get_u8(rbuf, p + 1u32) != b'r' ||
+                        packed_get_u8(rbuf, p + 2u32) != b'u' ||
+                        packed_get_u8(rbuf, p + 3u32) != b'e' {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                    p = p + 4u32;
+                } else if vb == b'f' {
+                    if p + 5u32 > limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if packed_get_u8(rbuf, p + 1u32) != b'a' ||
+                        packed_get_u8(rbuf, p + 2u32) != b'l' ||
+                        packed_get_u8(rbuf, p + 3u32) != b's' ||
+                        packed_get_u8(rbuf, p + 4u32) != b'e' {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                    p = p + 5u32;
+                } else if vb == b'n' {
+                    if p + 4u32 > limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    if packed_get_u8(rbuf, p + 1u32) != b'u' ||
+                        packed_get_u8(rbuf, p + 2u32) != b'l' ||
+                        packed_get_u8(rbuf, p + 3u32) != b'l' {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                    p = p + 4u32;
+                } else if vb == b'{' || vb == b'[' {
+                    let sr = jq_skip_container_packed(rbuf, p, limit);
+                    let sstat = u32_high(sr);
+                    if sstat != SCAN_OK { return u32_pair(obj_start, sstat); }
+                    p = u32_low(sr);
+                } else {
+                    return u32_pair(obj_start, SCAN_FALLBACK);
+                }
+
+                if matched_slot != 0xFFFFFFFFu32 {
+                    let vspan = u32_pair(vs, p);
+                    if matched_slot == 0u32 { s0 = vspan; }
+                    else if matched_slot == 1u32 { s1 = vspan; }
+                    else if matched_slot == 2u32 { s2 = vspan; }
+                    else if matched_slot == 3u32 { s3 = vspan; }
+                    else {
+                        plan.slot_start[matched_slot] = vs;
+                        plan.slot_end[matched_slot] = p;
+                    }
+                    let bit = 1u32 << matched_slot;
+                    present_mask = present_mask | bit;
+                    if val_has_esc {
+                        esc_mask = esc_mask | bit;
+                    } else {
+                        esc_mask = esc_mask & (0xFFFFFFFFu32 ^ bit);
+                    }
+                    if simple_int_pred && matched_slot == pred_slot {
+                        if num_is_int {
+                            let ok = if pred_op == OP_GE { num_val >= pred_rhs }
+                                else if pred_op == OP_GT { num_val > pred_rhs }
+                                else if pred_op == OP_LE { num_val <= pred_rhs }
+                                else if pred_op == OP_LT { num_val < pred_rhs }
+                                else if pred_op == OP_EQ { num_val == pred_rhs }
+                                else { num_val != pred_rhs };
+                            pred_state = if ok { 1u32 } else { 2u32 };
+                        } else {
+                            pred_state = jq_eval_simple_int_packed(rbuf, vs, p, pred_op, pred_rhs);
+                        }
+                    }
+                }
+
+                // Expect ',' or '}'
+                if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                var sep = packed_get_u8(rbuf, p);
+                if sep == b',' {
+                    p = p + 1u32;
+                    if all_short && p + 40u32 <= limit {
+                        if pred_state == 2u32 {
+                            let skip_end = jq_skip_tail_1key(rbuf, u32_pair(p, limit), pred_kw, pred_km, pred_b0);
+                            if skip_end != JQ_NO_POS {
+                                p = skip_end;
+                                break;
+                            }
+                        } else if present_mask == all_keys_mask {
+                            let skip_end = if n_keys == 1u32 {
+                                jq_skip_tail_1key(rbuf, u32_pair(p, limit), kqw0, kqm0, b0_slot0)
+                            } else {
+                                jq_skip_tail_4key(rbuf, u32_pair(p, limit), key_mask_lo, key_mask_hi, plan)
+                            };
+                            if skip_end != JQ_NO_POS {
+                                p = skip_end;
+                                break;
+                            }
+                        }
+                    }
+                } else if sep == b'}' {
+                    p = p + 1u32;
+                    break;
+                } else {
+                    while p < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, p))] != 0u8 {
+                        p = p + 1u32;
+                    }
+                    if p >= limit { return u32_pair(obj_start, SCAN_NEED_MORE); }
+                    sep = packed_get_u8(rbuf, p);
+                    if sep == b',' {
+                        p = p + 1u32;
+                        if all_short && p + 40u32 <= limit {
+                            if pred_state == 2u32 {
+                                let skip_end = jq_skip_tail_1key(rbuf, u32_pair(p, limit), pred_kw, pred_km, pred_b0);
+                                if skip_end != JQ_NO_POS {
+                                    p = skip_end;
+                                    break;
+                                }
+                            } else if present_mask == all_keys_mask {
+                                let skip_end = if n_keys == 1u32 {
+                                    jq_skip_tail_1key(rbuf, u32_pair(p, limit), kqw0, kqm0, b0_slot0)
+                                } else {
+                                    jq_skip_tail_4key(rbuf, u32_pair(p, limit), key_mask_lo, key_mask_hi, plan)
+                                };
+                                if skip_end != JQ_NO_POS {
+                                    p = skip_end;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if sep == b'}' {
+                        p = p + 1u32;
+                        break;
+                    } else {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                }
+            }
+        }
+
+        // Evaluate predicate
+        var passed = true;
+        if simple_int_pred {
+            if pred_state == 2u32 {
+                passed = false;
+            } else if pred_state == 1u32 {
+                passed = true;
+            } else {
+                let pbit = 1u32 << pred_slot;
+                if (present_mask & pbit) == 0u32 {
+                    passed = fast_eval_cmp_ord(-1, pred_op);
+                } else {
+                    if n_keys <= 4u32 {
+                        plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+                        plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+                        plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+                        plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+                    }
+                    let pr = jq_eval_pred_obj_fallback(rbuf, u32_pair(obj_start, p), prog, plan, present_mask, esc_mask);
+                    if pr == 2u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+                    passed = pr != 0u32;
+                }
+            }
+        } else if pred_root != 0u32 {
+            if n_keys <= 4u32 {
+                plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+                plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+                plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+                plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+            }
+            let pr = jq_eval_pred_obj_fallback(rbuf, u32_pair(obj_start, p), prog, plan, present_mask, esc_mask);
+            if pr == 2u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+            passed = pr != 0u32;
+        }
+
+        if passed {
+            if ek == FAST_EMIT_SINGLE {
+                let bit = 1u32 << emit_slot;
+                if (present_mask & bit) == 0u32 {
+                    let _ = bytes_append_string(&st.out_buf, "null");
+                    if !no_nl { st.out_buf.push(b'\n'); }
+                    st.had_output = true;
+                    st.last_truthy = false;
+                } else {
+                    let espan = if emit_slot == 0u32 { s0 }
+                        else if emit_slot == 1u32 { s1 }
+                        else if emit_slot == 2u32 { s2 }
+                        else if emit_slot == 3u32 { s3 }
+                        else { u32_pair(plan.slot_start[emit_slot], plan.slot_end[emit_slot]) };
+                    let vs = u32_low(espan);
+                    let ve = u32_high(espan);
+                    let vb = packed_get_u8(rbuf, vs);
+                    if vb == b'{' || vb == b'[' { return u32_pair(obj_start, SCAN_FALLBACK); }
+                    if vb == b'"' {
+                        if is_raw {
+                            if (esc_mask & bit) == 0u32 {
+                                var cp = vs + 1u32;
+                                let ce = ve - 1u32;
+                                while cp < ce {
+                                    st.out_buf.push(packed_get_u8(rbuf, cp));
+                                    cp = cp + 1u32;
+                                }
+                            } else {
+                                let tmp_s: Array<U8> = [];
+                                jq_packed_append_slice(&tmp_s, rbuf, vs, ve);
+                                if !decode_json_string_into(&tmp_s, 0u32, tmp_s.length, &st.out_buf) {
+                                    return u32_pair(obj_start, SCAN_FALLBACK);
+                                }
+                            }
+                        } else {
+                            if (esc_mask & bit) != 0u32 { return u32_pair(obj_start, SCAN_FALLBACK); }
+                            var cp = vs;
+                            while cp < ve {
+                                st.out_buf.push(packed_get_u8(rbuf, cp));
+                                cp = cp + 1u32;
+                            }
+                        }
+                        st.last_truthy = true;
+                    } else {
+                        var cp = vs;
+                        while cp < ve {
+                            st.out_buf.push(packed_get_u8(rbuf, cp));
+                            cp = cp + 1u32;
+                        }
+                        st.last_truthy = vb != b'n' && vb != b'f';
+                    }
+                    if !no_nl { st.out_buf.push(b'\n'); }
+                    st.had_output = true;
+                }
+                if st.out_buf.length >= 200000u32 {
+                    let _ = w.write_all(&st.out_buf);
+                    st.out_buf.clear();
+                }
+            } else if ek == FAST_EMIT_OBJ {
+                if n_keys <= 4u32 && plan.emit_count <= 4u32 {
+                    plan.sl0 = s0;
+                    plan.sl1 = s1;
+                    plan.sl2 = s2;
+                    plan.sl3 = s3;
+                    plan.last_present = present_mask;
+                    plan.last_esc = esc_mask;
+                    if !fast_emit_obj4_packed(rbuf, plan, st, w) {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                } else {
+                    if n_keys <= 4u32 {
+                        plan.slot_start[0u32] = u32_low(s0); plan.slot_end[0u32] = u32_high(s0);
+                        plan.slot_start[1u32] = u32_low(s1); plan.slot_end[1u32] = u32_high(s1);
+                        plan.slot_start[2u32] = u32_low(s2); plan.slot_end[2u32] = u32_high(s2);
+                        plan.slot_start[3u32] = u32_low(s3); plan.slot_end[3u32] = u32_high(s3);
+                    }
+                    if !fast_emit_obj_many_packed(rbuf, plan, present_mask, esc_mask, st, w) {
+                        return u32_pair(obj_start, SCAN_FALLBACK);
+                    }
+                }
+            } else {
+                return u32_pair(obj_start, SCAN_FALLBACK);
+            }
+        }
+
+        pos = p;
+        if is_arr {
+            if pos >= limit { return u32_pair(pos, SCAN_OK); }
+            var asep = packed_get_u8(rbuf, pos);
+            if asep == b',' {
+                pos = pos + 1u32;
+            } else if asep == b']' {
+                return u32_pair(pos + 1u32, SCAN_ARRAY_END);
+            } else {
+                while pos < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, pos))] != 0u8 {
+                    pos = pos + 1u32;
+                }
+                if pos >= limit { return u32_pair(pos, SCAN_OK); }
+                asep = packed_get_u8(rbuf, pos);
                 if asep == b',' {
                     pos = pos + 1u32;
                 } else if asep == b']' {
@@ -3838,6 +5095,328 @@ fn read_more_chunk(r: &Reader, buf: &Array<U8>, chunk_sz: U32) -> I32 {
     }
 }
 
+local fn jq_drain_rbuf_into_buf(rbuf: &Array<U64>, dst: &Array<U8>) -> U32 {
+    let hdr = rbuf[2u32];
+    let seek = u32_low(hdr);
+    let end = u32_high(hdr);
+    if end <= seek { return 0u32; }
+    let cnt = end - seek;
+    jq_packed_append_slice(dst, rbuf, JQ_HDR_BYTES + seek, JQ_HDR_BYTES + end);
+    let _ = jq_rt_reader_toss(rbuf, cnt);
+    cnt
+}
+
+local fn jq_read_more_packed_into_buf(rbuf: &Array<U64>, dst: &Array<U8>) -> I32 {
+    let drained = jq_drain_rbuf_into_buf(rbuf, dst);
+    if drained > 0u32 { return reinterpret::<I32>(drained); }
+    let got = jq_rt_reader_fill_more(rbuf);
+    if got <= 0 { return got; }
+    let cnt = jq_drain_rbuf_into_buf(rbuf, dst);
+    reinterpret::<I32>(cnt)
+}
+
+local fn run_general_packed_with_buf(
+    rbuf: &Array<U64>,
+    prog: &FilterProg,
+    a: &ValArena,
+    eof_in: Bool,
+    st: &RunState,
+    w: &Writer
+) -> Unit {
+    let chunk_sz = 262144u32;
+    var eof = eof_in;
+    while true {
+        if !eof && st.in_buf.length < chunk_sz {
+            let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+            if got <= 0 { eof = true; }
+        }
+        let n = st.in_buf.length;
+        if n == 0u32 {
+            if eof { break; }
+            continue;
+        }
+        var pos = 0u32;
+        var need_more = false;
+        while pos < n {
+            pos = jp_skip_ws(&st.in_buf, pos, n);
+            if pos >= n { break; }
+            arena_reset(a);
+            let pr = jp_parse_value(&st.in_buf, pos, n, a);
+            if u32_high(pr) == 0xFFFFFFFFu32 {
+                if u32_low(pr) == 1u32 && !eof {
+                    need_more = true;
+                    break;
+                }
+                st.parse_err = true;
+                return;
+            }
+            let end_pos = u32_low(pr);
+            let vk = a.v_kind[u32_high(pr)];
+            if (vk == V_INT || vk == V_FLOAT) && end_pos == n && !eof {
+                need_more = true;
+                break;
+            }
+            pos = end_pos;
+            eval_and_emit_value(prog, u32_high(pr), a, st, w);
+        }
+        compact_buf_tail(&st.in_buf, pos);
+        if need_more {
+            let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+            if got <= 0 { eof = true; }
+        } else if eof {
+            break;
+        }
+    }
+}
+
+// Zero-copy 256 KiB streaming FastPlan driver operating directly on `rbuf: &Array<U64>`.
+// Falls back losslessly to `st.in_buf` + `jp_parse_value` on any non-fast or >256 KiB record.
+local fn run_fast_stream_packed(
+    src_pair: U64,
+    prog: &FilterProg,
+    plan: &FastPlan,
+    a: &ValArena,
+    st: &RunState,
+    w: &Writer
+) -> Unit {
+    let rbuf_arr: Array<U64> = [];
+    let rbuf = &rbuf_arr;
+    let kind = u32_low(src_pair);
+    let handle = u32_high(src_pair);
+    let _ = jq_rt_reader_init(rbuf, kind, handle, JQ_READ_CAP);
+    st.in_buf.clear();
+    var eof = false;
+
+    if plan.iterate_array {
+        // Locate opening '[' skipping leading whitespace
+        var found_open = false;
+        while !found_open {
+            var hdr = rbuf[2u32];
+            var seek = u32_low(hdr);
+            var end = u32_high(hdr);
+            if seek == end {
+                if eof { return; }
+                let got = jq_rt_reader_fill_more(rbuf);
+                if got <= 0 { eof = true; return; }
+                hdr = rbuf[2u32];
+                seek = u32_low(hdr);
+                end = u32_high(hdr);
+                if seek == end { return; }
+            }
+            let start_off = JQ_HDR_BYTES + seek;
+            let limit = JQ_HDR_BYTES + end;
+            var pos = start_off;
+            while pos < limit && WS_LUT[u32_from_u8(packed_get_u8(rbuf, pos))] != 0u8 {
+                pos = pos + 1u32;
+            }
+            if pos > start_off {
+                let _ = jq_rt_reader_toss(rbuf, pos - start_off);
+            }
+            if pos < limit {
+                if packed_get_u8(rbuf, pos) != b'[' {
+                    let _ = jq_drain_rbuf_into_buf(rbuf, &st.in_buf);
+                    run_general_packed_with_buf(rbuf, prog, a, eof, st, w);
+                    return;
+                }
+                let _ = jq_rt_reader_toss(rbuf, 1u32);
+                found_open = true;
+            }
+        }
+
+        var in_array = true;
+        while in_array {
+            var hdr = rbuf[2u32];
+            var seek = u32_low(hdr);
+            var end = u32_high(hdr);
+            if seek == end {
+                if eof {
+                    st.parse_err = true;
+                    return;
+                }
+                let got = jq_rt_reader_fill_more(rbuf);
+                if got <= 0 { eof = true; }
+                hdr = rbuf[2u32];
+                seek = u32_low(hdr);
+                end = u32_high(hdr);
+                if seek == end {
+                    st.parse_err = true;
+                    return;
+                }
+            }
+            let start_off = JQ_HDR_BYTES + seek;
+            let limit = JQ_HDR_BYTES + end;
+            let res = fast_process_chunk_packed(rbuf, u32_pair(start_off, limit), prog, plan, st, w);
+            let new_pos = u32_low(res);
+            let status = u32_high(res);
+            if new_pos > start_off {
+                let _ = jq_rt_reader_toss(rbuf, new_pos - start_off);
+            }
+            if status == SCAN_ARRAY_END {
+                in_array = false;
+                break;
+            }
+            if status == SCAN_SYNTAX_ERR {
+                st.parse_err = true;
+                return;
+            }
+            if status == SCAN_OK {
+                continue;
+            }
+            if status == SCAN_NEED_MORE && !eof {
+                let got = jq_rt_reader_fill_more(rbuf);
+                if got > 0 { continue; }
+                if got == 0 { eof = true; continue; }
+                if got != -8 { st.parse_err = true; return; }
+            }
+            // Fallback for this single array element (or >256 KiB element)
+            st.in_buf.clear();
+            let _ = jq_drain_rbuf_into_buf(rbuf, &st.in_buf);
+            var arr_pos = 0u32;
+            while in_array {
+                if arr_pos < st.in_buf.length {
+                    let res2 = fast_process_chunk(&st.in_buf, arr_pos, prog, plan, st, w);
+                    let st2 = u32_high(res2);
+                    arr_pos = u32_low(res2);
+                    if st2 == SCAN_ARRAY_END { in_array = false; break; }
+                    if st2 == SCAN_SYNTAX_ERR { st.parse_err = true; return; }
+                    if st2 == SCAN_OK {
+                        compact_buf_tail(&st.in_buf, arr_pos);
+                        break;
+                    }
+                    if st2 == SCAN_FALLBACK || (st2 == SCAN_NEED_MORE && eof) {
+                        while true {
+                            let n = st.in_buf.length;
+                            arena_reset(a);
+                            let pr = jp_parse_value(&st.in_buf, arr_pos, n, a);
+                            if u32_high(pr) == 0xFFFFFFFFu32 {
+                                if u32_low(pr) == 1u32 && !eof {
+                                    let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+                                    if got <= 0 { eof = true; }
+                                    continue;
+                                }
+                                st.parse_err = true;
+                                return;
+                            }
+                            let elem_id = u32_high(pr);
+                            arr_pos = u32_low(pr);
+                            let sp_s = a.v_items.length;
+                            a.v_items.push(elem_id);
+                            let wrap = arena_arr_from_span(a, sp_s, 1u32);
+                            eval_and_emit_value(prog, wrap, a, st, w);
+                            while true {
+                                arr_pos = jp_skip_ws(&st.in_buf, arr_pos, st.in_buf.length);
+                                if arr_pos < st.in_buf.length { break; }
+                                if eof { st.parse_err = true; return; }
+                                let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+                                if got <= 0 { eof = true; }
+                            }
+                            if st.in_buf[arr_pos] == b',' {
+                                arr_pos = arr_pos + 1u32;
+                            } else if st.in_buf[arr_pos] == b']' {
+                                arr_pos = arr_pos + 1u32;
+                                in_array = false;
+                            } else {
+                                st.parse_err = true;
+                                return;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                compact_buf_tail(&st.in_buf, arr_pos);
+                arr_pos = 0u32;
+                if st.in_buf.length == 0u32 { break; }
+                if eof { st.parse_err = true; return; }
+                let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+                if got <= 0 { eof = true; }
+            }
+            if !in_array {
+                compact_buf_tail(&st.in_buf, arr_pos);
+                break;
+            }
+        }
+        // Check for any trailing values after ']'
+        let _ = jq_drain_rbuf_into_buf(rbuf, &st.in_buf);
+        let tail_ws = jp_skip_ws(&st.in_buf, 0u32, st.in_buf.length);
+        if tail_ws < st.in_buf.length || !eof {
+            compact_buf_tail(&st.in_buf, tail_ws);
+            run_general_packed_with_buf(rbuf, prog, a, eof, st, w);
+        }
+        return;
+    }
+
+    // NDJSON / whitespace-separated JSON stream zero-copy fast path
+    while true {
+        var hdr = rbuf[2u32];
+        var seek = u32_low(hdr);
+        var end = u32_high(hdr);
+        if seek == end {
+            if eof { break; }
+            let got = jq_rt_reader_fill_more(rbuf);
+            if got <= 0 { eof = true; }
+            hdr = rbuf[2u32];
+            seek = u32_low(hdr);
+            end = u32_high(hdr);
+            if seek == end { break; }
+        }
+        let start_off = JQ_HDR_BYTES + seek;
+        let limit = JQ_HDR_BYTES + end;
+        let res = fast_process_chunk_packed(rbuf, u32_pair(start_off, limit), prog, plan, st, w);
+        let new_pos = u32_low(res);
+        let status = u32_high(res);
+        if new_pos > start_off {
+            let _ = jq_rt_reader_toss(rbuf, new_pos - start_off);
+        }
+        if status == SCAN_OK {
+            continue;
+        }
+        if status == SCAN_NEED_MORE && !eof {
+            let got = jq_rt_reader_fill_more(rbuf);
+            if got > 0 { continue; }
+            if got == 0 { eof = true; continue; }
+            if got != -8 { st.parse_err = true; return; }
+        }
+        // Fallback for non-fast record, EOF partial record, or >256 KiB record
+        st.in_buf.clear();
+        let _ = jq_drain_rbuf_into_buf(rbuf, &st.in_buf);
+        var pos = 0u32;
+        while pos < st.in_buf.length {
+            let res2 = fast_process_chunk(&st.in_buf, pos, prog, plan, st, w);
+            let st2 = u32_high(res2);
+            pos = u32_low(res2);
+            if st2 == SCAN_OK { break; }
+            if st2 == SCAN_NEED_MORE && !eof {
+                compact_buf_tail(&st.in_buf, pos);
+                pos = 0u32;
+                let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+                if got <= 0 { eof = true; }
+                continue;
+            }
+            while true {
+                let n = st.in_buf.length;
+                pos = jp_skip_ws(&st.in_buf, pos, n);
+                if pos >= n { break; }
+                arena_reset(a);
+                let pr = jp_parse_value(&st.in_buf, pos, n, a);
+                if u32_high(pr) == 0xFFFFFFFFu32 {
+                    if u32_low(pr) == 1u32 && !eof {
+                        let got = jq_read_more_packed_into_buf(rbuf, &st.in_buf);
+                        if got <= 0 { eof = true; }
+                        continue;
+                    }
+                    st.parse_err = true;
+                    return;
+                }
+                pos = u32_low(pr);
+                eval_and_emit_value(prog, u32_high(pr), a, st, w);
+                break;
+            }
+        }
+        st.in_buf.clear();
+    }
+}
+
 // Processes a full reader using the compiled FastPlan when possible,
 // falling back transparently per-record or to the general stream when needed.
 fn run_fast_reader(
@@ -4230,10 +5809,10 @@ pub fn main() -> I32 {
             eval_and_emit_value(&prog, arr_v, &arena, &st, &w);
         }
     } else if file_off.length == 0u32 {
-        let r = Reader::stdin_with_cap(131072u32);
         if use_fast {
-            run_fast_reader(&r, &prog, &plan, &arena, &st, &w);
+            run_fast_stream_packed(u32_pair(2u32, 0u32), &prog, &plan, &arena, &st, &w);
         } else {
+            let r = Reader::stdin_with_cap(131072u32);
             run_general_reader_with_buf(&r, &prog, &arena, false, &st, &w);
         }
     } else {
@@ -4243,19 +5822,19 @@ pub fn main() -> I32 {
             path.clear();
             let _ = bytes_slice_append(&path, &file_bytes, file_off[fi], file_off[fi] + file_len[fi]);
             if bytes_buf_eq_str(&path, "-") {
-                let r = Reader::stdin_with_cap(131072u32);
                 if use_fast {
-                    run_fast_reader(&r, &prog, &plan, &arena, &st, &w);
+                    run_fast_stream_packed(u32_pair(2u32, 0u32), &prog, &plan, &arena, &st, &w);
                 } else {
+                    let r = Reader::stdin_with_cap(131072u32);
                     run_general_reader_with_buf(&r, &prog, &arena, false, &st, &w);
                 }
             } else {
                 match fs_open_read_bytes(&path) {
                     Ok(f) => {
-                        let r = file_reader_with_cap(f, 131072u32);
                         if use_fast {
-                            run_fast_reader(&r, &prog, &plan, &arena, &st, &w);
+                            run_fast_stream_packed(u32_pair(1u32, f.handle), &prog, &plan, &arena, &st, &w);
                         } else {
+                            let r = file_reader_with_cap(f, 131072u32);
                             run_general_reader_with_buf(&r, &prog, &arena, false, &st, &w);
                         }
                         let _ = file_close(f);

@@ -59,6 +59,8 @@ export interface CliBenchWorkload {
   ultraMs: number | null;
   kujoName: string | null;
   kujoMs: number | null;
+  kovaName: string | null;
+  kovaMs: number | null;
 }
 
 export interface CliBenchSummary {
@@ -17854,10 +17856,10 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
   "cpu": 4,
   "totalWorkloads": 27,
   "totalBuildMs": 787.3,
-  "dewVsRivalGeomean": 0.3769,
+  "dewVsRivalGeomean": 0.3613,
   "dewBeatsRival": 21,
   "rivalTotal": 26,
-  "dewVsBloodGeomean": 1.2367,
+  "dewVsBloodGeomean": 1.1871,
   "dewBeatsBlood": 14,
   "bloodTotal": 27,
   "workloads": [
@@ -17873,7 +17875,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultragrep",
       "ultraMs": 129.1,
       "kujoName": "kujo-rg",
-      "kujoMs": 6.41
+      "kujoMs": 6.41,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "grep",
@@ -17887,7 +17891,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": "kujo-rg",
-      "kujoMs": 52.18
+      "kujoMs": 52.18,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "fd",
@@ -17901,7 +17907,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrafd",
       "ultraMs": 3.83,
       "kujoName": "kujo-fd",
-      "kujoMs": 4.06
+      "kujoMs": 4.06,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "fd",
@@ -17915,7 +17923,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrafd",
       "ultraMs": 3.72,
       "kujoName": "kujo-fd",
-      "kujoMs": 3.78
+      "kujoMs": 3.78,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "jq",
@@ -17923,13 +17933,15 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "rivalName": "jq",
       "rivalMs": 168.36,
       "dewName": "dwjq",
-      "dewMs": 17.5,
+      "dewMs": 12.46,
       "bloodName": "bjq",
       "bloodMs": 19.41,
       "ultraName": "ultrajq",
       "ultraMs": 432.61,
       "kujoName": "kujo-jq",
-      "kujoMs": 1303.17
+      "kujoMs": 1303.17,
+      "kovaName": "kjq",
+      "kovaMs": 23.22
     },
     {
       "tool": "jq",
@@ -17937,13 +17949,15 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "rivalName": "jq",
       "rivalMs": 202.5,
       "dewName": "dwjq",
-      "dewMs": 20.23,
+      "dewMs": 14.09,
       "bloodName": "bjq",
       "bloodMs": 21.61,
       "ultraName": null,
       "ultraMs": null,
       "kujoName": "kujo-jq",
-      "kujoMs": 3564.44
+      "kujoMs": 3564.44,
+      "kovaName": "kjq",
+      "kovaMs": 33.89
     },
     {
       "tool": "jq",
@@ -17951,13 +17965,15 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "rivalName": "jq",
       "rivalMs": 286.94,
       "dewName": "dwjq",
-      "dewMs": 16.71,
+      "dewMs": 11.16,
       "bloodName": "bjq",
       "bloodMs": 17.97,
       "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": "kjq",
+      "kovaMs": 38.58
     },
     {
       "tool": "diff",
@@ -17971,7 +17987,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultradiff",
       "ultraMs": 18.95,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "wc",
@@ -17985,7 +18003,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "wc",
@@ -17999,7 +18019,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "wc",
@@ -18013,7 +18035,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sed",
@@ -18027,7 +18051,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrased",
       "ultraMs": 237.01,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sed",
@@ -18041,7 +18067,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrased",
       "ultraMs": 261.9,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sed",
@@ -18055,7 +18083,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrased",
       "ultraMs": 156.59,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sed",
@@ -18069,7 +18099,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrased",
       "ultraMs": 1404.55,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sort",
@@ -18083,7 +18115,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrasort",
       "ultraMs": 27427.22,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sort",
@@ -18097,7 +18131,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrasort",
       "ultraMs": 27487.97,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sort",
@@ -18111,7 +18147,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrasort",
       "ultraMs": 27346.25,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "sort",
@@ -18125,7 +18163,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrasort",
       "ultraMs": 27351.86,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "du",
@@ -18139,7 +18179,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": "kujo-du",
-      "kujoMs": 11.77
+      "kujoMs": 11.77,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "du",
@@ -18153,7 +18195,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": "kujo-du",
-      "kujoMs": 11.95
+      "kujoMs": 11.95,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "du",
@@ -18167,7 +18211,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": "kujo-du",
-      "kujoMs": 11.94
+      "kujoMs": 11.94,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "hash",
@@ -18181,7 +18227,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrahash",
       "ultraMs": 333.41,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "hash",
@@ -18195,7 +18243,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultrahash",
       "ultraMs": 701.95,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "hash",
@@ -18209,7 +18259,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": null,
       "ultraMs": null,
       "kujoName": null,
-      "kujoMs": null
+      "kujoMs": null,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "awk",
@@ -18223,7 +18275,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultraawk",
       "ultraMs": 79.45,
       "kujoName": "kujo-awk",
-      "kujoMs": 25970.92
+      "kujoMs": 25970.92,
+      "kovaName": null,
+      "kovaMs": null
     },
     {
       "tool": "awk",
@@ -18237,7 +18291,9 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
       "ultraName": "ultraawk",
       "ultraMs": 154.23,
       "kujoName": "kujo-awk",
-      "kujoMs": 48693.7
+      "kujoMs": 48693.7,
+      "kovaName": null,
+      "kovaMs": null
     }
   ]
 };
