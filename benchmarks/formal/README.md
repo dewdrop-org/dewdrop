@@ -20,6 +20,7 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | Directory | Verifier | Invocation (prove-only / verify-only) |
 | --- | --- | --- |
 | `dew/` | Dewdrop (`--prove-only` & `dew prove`) | `build/dewdrop-dew --prove-only <file.dew>` / `build/dew prove --no-auto-stdlib <file.dew>` |
+| `clever/` | [CleverLang](https://github.com/cleverlang/cleverlang) (`clever prove`) | `clever prove <file.clvr> --cache <empty-dir> -o <tmp.proofs.json>` (native kernel + CaDiCaL LRAT / Lean 4 for nonlinear `%`) |
 | `dafny/` | Dafny | `dafny verify --verification-time-limit 30 <file.dfy>` |
 | `verus/` | Verus (Rust) | `verus <file.rs>` |
 | `kani/` | Kani (Rust) | `kani <file.rs>` |
@@ -46,7 +47,7 @@ python3 benchmarks/formal/run_formal_benchmarks.py \
 
 ## Methodology Notes
 
-- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `dafny verify`, `verus`, `kani`, `lean`, `slean`, `bee-lean`, `cbmc`, `frama-c -wp`).
+- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `clever prove`, `dafny verify`, `verus`, `kani`, `lean`, `slean`, `bee-lean`, `cbmc`, `frama-c -wp`).
 - **Peak RSS:** Measured per process with `/usr/bin/time -f %M`.
-- **Verdict enforcement:** Positive cases (`01`–`09`) must pass verification; negative case (`10_neg_bad_postcondition`) must fail verification (for Dewdrop: exit `4` with `[REFUTED]`; for `bee-lean`: exit `1` with `reject:`).
-- **Verification class transparency:** Dewdrop `--prove-only` runs an in-process interval/relational/inductive abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. SMT/ITP verifiers (Dafny, Verus, Lean 4, `slean`, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time; `bee-lean` measures standalone Lean 4 kernel re-checking of pre-exported `.ndjson` proof terms (excluding Lean elaboration/tactic search); bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.
+- **Verdict enforcement:** Positive cases (`01`–`09`) must pass verification; negative case (`10_neg_bad_postcondition`) must fail verification (for Dewdrop: exit `4` with `[REFUTED]`; for CleverLang: exit `4` with `FAILED`; for `bee-lean`: exit `1` with `reject:`).
+- **Verification class transparency:** Dewdrop `--prove-only` runs an in-process interval/relational/inductive abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. CleverLang `clever prove` runs its built-in bit-vector (CaDiCaL + LRAT) and data/invariant kernels on 9 of 10 cases without starting Lean, and drops into its audited Lean 4 backend (`proof by lean:`) on `06_gcd_termination` (nonlinear `%`). SMT/ITP verifiers (Dafny, Verus, Lean 4, `slean`, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time; `bee-lean` measures standalone Lean 4 kernel re-checking of pre-exported `.ndjson` proof terms (excluding Lean elaboration/tactic search); bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.

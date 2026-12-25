@@ -1,0 +1,1178 @@
+package bench
+
+// Suite 15: BLAKE3, Interval Trees, Gorilla Compression & Combinatorics in CleverLang
+// 1. blake3         (256 KiB = 256 chunks x 1024 B: scalar compress/round vs 8-chunk parallel SIMD-friendly + static 7-round)
+// 2. bedcov         (32768 sorted intervals + 32768 queries: AoS cgranges + hits buffer vs SoA fused left-spine query)
+// 3. gorilla        (65536 (timestamp, f64) samples compress + decompress + verify: bit-by-bit vs 64-bit register buffer + clz/ctz)
+// 4. fannkuch_redux (N = 8 -> 40320 permutations: clean stepper/flip vs fast-path swaps + unrolled rotations)
+
+// ============================================================================
+// 1. BLAKE3 (256 KiB = 256 chunks x 1024 B)
+// ============================================================================
+const B3_CHUNKS: U64 = 256u64
+const B3_CHUNK_BYTES: U64 = 1024u64
+const B3_LEN: U64 = 262144u64
+const B3_CHUNK_START: U32 = 1u32
+const B3_CHUNK_END: U32 = 2u32
+const B3_PARENT: U32 = 4u32
+const B3_ROOT: U32 = 8u32
+
+const B3_IV0: U32 = 0x6a09e667u32
+const B3_IV1: U32 = 0xbb67ae85u32
+const B3_IV2: U32 = 0x3c6ef372u32
+const B3_IV3: U32 = 0xa54ff53au32
+const B3_IV4: U32 = 0x510e527fu32
+const B3_IV5: U32 = 0x9b05688cu32
+const B3_IV6: U32 = 0x1f83d9abu32
+const B3_IV7: U32 = 0x5be0cd19u32
+
+fun b3Iv(): Array<U32, 8> = [B3_IV0, B3_IV1, B3_IV2, B3_IV3, B3_IV4, B3_IV5, B3_IV6, B3_IV7]
+
+fun b3Perm(): Array<U64, 16> = [
+  2u64, 6u64, 3u64, 10u64, 7u64, 0u64, 4u64, 13u64,
+  1u64, 11u64, 12u64, 5u64, 9u64, 14u64, 15u64, 8u64
+]
+
+fun b3MsgSched(): Array<U64, 112> = [
+  0u64,  1u64,  2u64,  3u64,  4u64,  5u64,  6u64,  7u64,  8u64,  9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64,
+  2u64,  6u64,  3u64, 10u64,  7u64,  0u64,  4u64, 13u64,  1u64, 11u64, 12u64,  5u64,  9u64, 14u64, 15u64,  8u64,
+  3u64,  4u64, 10u64, 12u64, 13u64,  2u64,  7u64, 14u64,  6u64,  5u64,  9u64,  0u64, 11u64, 15u64,  8u64,  1u64,
+  10u64, 7u64, 12u64,  9u64, 14u64,  3u64, 13u64, 15u64,  4u64,  0u64, 11u64,  2u64,  5u64,  8u64,  1u64,  6u64,
+  12u64, 13u64, 9u64, 11u64, 15u64, 10u64, 14u64,  8u64,  7u64,  2u64,  5u64,  3u64,  0u64,  1u64,  6u64,  4u64,
+  9u64,  14u64, 11u64, 5u64,  8u64, 12u64, 15u64,  1u64, 13u64,  3u64,  0u64, 10u64,  2u64,  6u64,  4u64,  7u64,
+  11u64, 15u64, 5u64,  0u64,  1u64,  9u64,  8u64,  6u64, 14u64, 10u64,  2u64, 12u64,  3u64,  4u64,  7u64, 13u64
+]
+
+fun blake3Init(): Buf<U8> {
+  var msg = Buf<U8>.zeros(B3_LEN)
+  var seed = 0u64
+  var i = 0u64
+  while (i < B3_LEN) decreases (B3_LEN -% i) {
+    val r = splitmix64Next(seed)
+    msg[i] = (r & 0xFFu64).truncU8()
+    msg[i +% 1u64] = ((r >> 8) & 0xFFu64).truncU8()
+    msg[i +% 2u64] = ((r >> 16) & 0xFFu64).truncU8()
+    msg[i +% 3u64] = ((r >> 24) & 0xFFu64).truncU8()
+    msg[i +% 4u64] = ((r >> 32) & 0xFFu64).truncU8()
+    msg[i +% 5u64] = ((r >> 40) & 0xFFu64).truncU8()
+    msg[i +% 6u64] = ((r >> 48) & 0xFFu64).truncU8()
+    msg[i +% 7u64] = ((r >> 56) & 0xFFu64).truncU8()
+    i = i +% 8u64
+  }
+  msg
+}
+
+inline fun b3LoadLe32(buf: &Buf<U8>, off: U64): U32 =
+  buf[off].toU32()
+    | (buf[off +% 1u64].toU32() << 8)
+    | (buf[off +% 2u64].toU32() << 16)
+    | (buf[off +% 3u64].toU32() << 24)
+
+inline fun b3DigestChecksum(cvs: &Buf<U32>): U64 {
+  val h0 = cvs[0u64].toU64() | (cvs[1u64].toU64() << 32)
+  val h1 = cvs[2u64].toU64() | (cvs[3u64].toU64() << 32)
+  val h2 = cvs[4u64].toU64() | (cvs[5u64].toU64() << 32)
+  val h3 = cvs[6u64].toU64() | (cvs[7u64].toU64() << 32)
+  h0 ^ (h1 *% 0x9e3779b97f4a7c15u64) ^ (h2 *% 0xbf58476d1ce4e5b9u64) ^ (h3 *% 0x94d049bb133111ebu64)
+}
+
+inline fun b3GIdiom(v: &mut Array<U32, 16>, a: U64, b: U64, c: U64, d: U64, x: U32, y: U32) {
+  v[a] = v[a] +% v[b] +% x
+  v[d] = rotr(v[d] ^ v[a], 16u32)
+  v[c] = v[c] +% v[d]
+  v[b] = rotr(v[b] ^ v[c], 12u32)
+  v[a] = v[a] +% v[b] +% y
+  v[d] = rotr(v[d] ^ v[a], 8u32)
+  v[c] = v[c] +% v[d]
+  v[b] = rotr(v[b] ^ v[c], 7u32)
+}
+
+fun b3CompressIdiom(cv: &mut Array<U32, 8>, block: &Array<U32, 16>, counter: U64, len: U32, flags: U32) {
+  val perm = b3Perm()
+  var v = [
+    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+    B3_IV0, B3_IV1, B3_IV2, B3_IV3,
+    counter.truncU32(), (counter >> 32).truncU32(), len, flags
+  ]
+  var m = [0u32; 16]
+  for (i in 0u64 until 16u64) { m[i] = block[i] }
+
+  for (round in 0u64 until 7u64) {
+    b3GIdiom(v, 0u64, 4u64, 8u64, 12u64, m[0], m[1])
+    b3GIdiom(v, 1u64, 5u64, 9u64, 13u64, m[2], m[3])
+    b3GIdiom(v, 2u64, 6u64, 10u64, 14u64, m[4], m[5])
+    b3GIdiom(v, 3u64, 7u64, 11u64, 15u64, m[6], m[7])
+    b3GIdiom(v, 0u64, 5u64, 10u64, 15u64, m[8], m[9])
+    b3GIdiom(v, 1u64, 6u64, 11u64, 12u64, m[10], m[11])
+    b3GIdiom(v, 2u64, 7u64, 8u64, 13u64, m[12], m[13])
+    b3GIdiom(v, 3u64, 4u64, 9u64, 14u64, m[14], m[15])
+    var p = [0u32; 16]
+    for (i in 0u64 until 16u64) { p[i] = m[perm[i]] }
+    for (i in 0u64 until 16u64) { m[i] = p[i] }
+  }
+  for (i in 0u64 until 8u64) {
+    cv[i] = v[i] ^ v[i +% 8u64]
+  }
+}
+
+fun benchBlake3Idiomatic(msg: &Buf<U8>): U64 {
+  var cvs = Buf<U32>.zeros(B3_CHUNKS *% 8u64)
+  for (c in 0u64 until B3_CHUNKS) {
+    var cv = b3Iv()
+    val chunkOff = c *% B3_CHUNK_BYTES
+    for (b in 0u64 until 16u64) {
+      val blkOff = chunkOff +% b *% 64u64
+      var words = [0u32; 16]
+      for (i in 0u64 until 16u64) {
+        words[i] = b3LoadLe32(msg, blkOff +% i *% 4u64)
+      }
+      val flags = (if (b == 0u64) { B3_CHUNK_START } else { 0u32 })
+        | (if (b == 15u64) { B3_CHUNK_END } else { 0u32 })
+      b3CompressIdiom(cv, words, c, 64u32, flags)
+    }
+    val dst = c *% 8u64
+    for (i in 0u64 until 8u64) { cvs[dst +% i] = cv[i] }
+  }
+
+  var count = B3_CHUNKS
+  while (count > 1u64) decreases (count) {
+    val half = count >> 1
+    val flags = B3_PARENT | (if (half == 1u64) { B3_ROOT } else { 0u32 })
+    for (i in 0u64 until half) {
+      var children = [0u32; 16]
+      val leftOff = (2u64 *% i) *% 8u64
+      val rightOff = leftOff +% 8u64
+      for (k in 0u64 until 8u64) { children[k] = cvs[leftOff +% k] }
+      for (k in 0u64 until 8u64) { children[8u64 +% k] = cvs[rightOff +% k] }
+      var cv = b3Iv()
+      b3CompressIdiom(cv, children, 0u64, 64u32, flags)
+      val dst = i *% 8u64
+      for (k in 0u64 until 8u64) { cvs[dst +% k] = cv[k] }
+    }
+    count = half
+  }
+  b3DigestChecksum(cvs)
+}
+
+inline fun b3GRef(a: &mut U32, b: &mut U32, c: &mut U32, d: &mut U32, x: U32, y: U32) {
+  var va = a; var vb = b; var vc = c; var vd = d
+  va = va +% vb +% x
+  vd = rotr(vd ^ va, 16u32)
+  vc = vc +% vd
+  vb = rotr(vb ^ vc, 12u32)
+  va = va +% vb +% y
+  vd = rotr(vd ^ va, 8u32)
+  vc = vc +% vd
+  vb = rotr(vb ^ vc, 7u32)
+  a = va; b = vb; c = vc; d = vd
+}
+
+fun b3CompressParentOpt(cvs: &mut Buf<U32>, srcOff: U64, dstOff: U64, flags: U32, sched: &Array<U64, 112>) {
+  var m = [0u32; 16]
+  for (i in 0u64 until 16u64) { m[i] = cvs[srcOff +% i] }
+  var v0 = B3_IV0; var v1 = B3_IV1; var v2 = B3_IV2; var v3 = B3_IV3
+  var v4 = B3_IV4; var v5 = B3_IV5; var v6 = B3_IV6; var v7 = B3_IV7
+  var v8 = B3_IV0; var v9 = B3_IV1; var v10 = B3_IV2; var v11 = B3_IV3
+  var v12 = 0u32; var v13 = 0u32; var v14 = 64u32; var v15 = flags
+
+  for (r in 0u64 until 7u64) {
+    val s = r *% 16u64
+    b3GRef(v0, v4, v8,  v12, m[sched[s +% 0u64]],  m[sched[s +% 1u64]])
+    b3GRef(v1, v5, v9,  v13, m[sched[s +% 2u64]],  m[sched[s +% 3u64]])
+    b3GRef(v2, v6, v10, v14, m[sched[s +% 4u64]],  m[sched[s +% 5u64]])
+    b3GRef(v3, v7, v11, v15, m[sched[s +% 6u64]],  m[sched[s +% 7u64]])
+    b3GRef(v0, v5, v10, v15, m[sched[s +% 8u64]],  m[sched[s +% 9u64]])
+    b3GRef(v1, v6, v11, v12, m[sched[s +% 10u64]], m[sched[s +% 11u64]])
+    b3GRef(v2, v7, v8,  v13, m[sched[s +% 12u64]], m[sched[s +% 13u64]])
+    b3GRef(v3, v4, v9,  v14, m[sched[s +% 14u64]], m[sched[s +% 15u64]])
+  }
+
+  cvs[dstOff +% 0u64] = v0 ^ v8
+  cvs[dstOff +% 1u64] = v1 ^ v9
+  cvs[dstOff +% 2u64] = v2 ^ v10
+  cvs[dstOff +% 3u64] = v3 ^ v11
+  cvs[dstOff +% 4u64] = v4 ^ v12
+  cvs[dstOff +% 5u64] = v5 ^ v13
+  cvs[dstOff +% 6u64] = v6 ^ v14
+  cvs[dstOff +% 7u64] = v7 ^ v15
+}
+
+inline fun b3GV8(
+  a: Vec<U32, 8>,
+  b: Vec<U32, 8>,
+  c: Vec<U32, 8>,
+  d: Vec<U32, 8>,
+  x: Vec<U32, 8>,
+  y: Vec<U32, 8>
+): (Vec<U32, 8>, Vec<U32, 8>, Vec<U32, 8>, Vec<U32, 8>) {
+  var va = a +% b +% x
+  val t1 = d ^ va
+  var vd = (t1 >> 16) | (t1 << 16)
+  var vc = c +% vd
+  val t2 = b ^ vc
+  var vb = (t2 >> 12) | (t2 << 20)
+  va = va +% vb +% y
+  val t3 = vd ^ va
+  vd = (t3 >> 8) | (t3 << 24)
+  vc = vc +% vd
+  val t4 = vb ^ vc
+  vb = (t4 >> 7) | (t4 << 25)
+  (va, vb, vc, vd)
+}
+
+inline fun b3LoadLaneWord8(msg: &Buf<U8>, base: U64, wOff: U64): Vec<U32, 8> = Vec<U32, 8>(
+  b3LoadLe32(msg, base +% wOff),
+  b3LoadLe32(msg, base +% 1024u64 +% wOff),
+  b3LoadLe32(msg, base +% 2048u64 +% wOff),
+  b3LoadLe32(msg, base +% 3072u64 +% wOff),
+  b3LoadLe32(msg, base +% 4096u64 +% wOff),
+  b3LoadLe32(msg, base +% 5120u64 +% wOff),
+  b3LoadLe32(msg, base +% 6144u64 +% wOff),
+  b3LoadLe32(msg, base +% 7168u64 +% wOff)
+)
+
+fun b3Hash8ChunksOpt(msg: &Buf<U8>, c0: U64, outCvs: &mut Buf<U32>) {
+  if (msg.len < B3_LEN || outCvs.len < B3_CHUNKS *% 8u64) { return }
+  var cv0 = Vec<U32, 8>.splat(B3_IV0)
+  var cv1 = Vec<U32, 8>.splat(B3_IV1)
+  var cv2 = Vec<U32, 8>.splat(B3_IV2)
+  var cv3 = Vec<U32, 8>.splat(B3_IV3)
+  var cv4 = Vec<U32, 8>.splat(B3_IV4)
+  var cv5 = Vec<U32, 8>.splat(B3_IV5)
+  var cv6 = Vec<U32, 8>.splat(B3_IV6)
+  var cv7 = Vec<U32, 8>.splat(B3_IV7)
+  val c0u = c0.truncU32()
+  val vc = Vec<U32, 8>(c0u, c0u +% 1u32, c0u +% 2u32, c0u +% 3u32, c0u +% 4u32, c0u +% 5u32, c0u +% 6u32, c0u +% 7u32)
+  val vZero = Vec<U32, 8>.splat(0u32)
+  val v64 = Vec<U32, 8>.splat(64u32)
+  val viv0 = Vec<U32, 8>.splat(B3_IV0)
+  val viv1 = Vec<U32, 8>.splat(B3_IV1)
+  val viv2 = Vec<U32, 8>.splat(B3_IV2)
+  val viv3 = Vec<U32, 8>.splat(B3_IV3)
+  val base = c0 *% B3_CHUNK_BYTES
+
+  for (b in 0u64 until 16u64) {
+    val off = base +% b *% 64u64
+    var m0 = b3LoadLaneWord8(msg, off, 0u64)
+    var m1 = b3LoadLaneWord8(msg, off, 4u64)
+    var m2 = b3LoadLaneWord8(msg, off, 8u64)
+    var m3 = b3LoadLaneWord8(msg, off, 12u64)
+    var m4 = b3LoadLaneWord8(msg, off, 16u64)
+    var m5 = b3LoadLaneWord8(msg, off, 20u64)
+    var m6 = b3LoadLaneWord8(msg, off, 24u64)
+    var m7 = b3LoadLaneWord8(msg, off, 28u64)
+    var m8 = b3LoadLaneWord8(msg, off, 32u64)
+    var m9 = b3LoadLaneWord8(msg, off, 36u64)
+    var m10 = b3LoadLaneWord8(msg, off, 40u64)
+    var m11 = b3LoadLaneWord8(msg, off, 44u64)
+    var m12 = b3LoadLaneWord8(msg, off, 48u64)
+    var m13 = b3LoadLaneWord8(msg, off, 52u64)
+    var m14 = b3LoadLaneWord8(msg, off, 56u64)
+    var m15 = b3LoadLaneWord8(msg, off, 60u64)
+
+    val fl = (if (b == 0u64) { B3_CHUNK_START } else { 0u32 })
+      | (if (b == 15u64) { B3_CHUNK_END } else { 0u32 })
+
+    var v0 = cv0; var v1 = cv1; var v2 = cv2; var v3 = cv3
+    var v4 = cv4; var v5 = cv5; var v6 = cv6; var v7 = cv7
+    var v8 = viv0; var v9 = viv1; var v10 = viv2; var v11 = viv3
+    var v12 = vc; var v13 = vZero; var v14 = v64; var v15 = Vec<U32, 8>.splat(fl)
+
+    for (r in 0u64 until 7u64) {
+      val (a0, a4, a8,  a12) = b3GV8(v0, v4, v8,  v12, m0,  m1)
+      val (a1, a5, a9,  a13) = b3GV8(v1, v5, v9,  v13, m2,  m3)
+      val (a2, a6, a10, a14) = b3GV8(v2, v6, v10, v14, m4,  m5)
+      val (a3, a7, a11, a15) = b3GV8(v3, v7, v11, v15, m6,  m7)
+      val (b0, b5, b10, b15) = b3GV8(a0, a5, a10, a15, m8,  m9)
+      val (b1, b6, b11, b12) = b3GV8(a1, a6, a11, a12, m10, m11)
+      val (b2, b7, b8,  b13) = b3GV8(a2, a7, a8,  a13, m12, m13)
+      val (b3, b4, b9,  b14) = b3GV8(a3, a4, a9,  a14, m14, m15)
+      v0 = b0; v1 = b1; v2 = b2; v3 = b3
+      v4 = b4; v5 = b5; v6 = b6; v7 = b7
+      v8 = b8; v9 = b9; v10 = b10; v11 = b11
+      v12 = b12; v13 = b13; v14 = b14; v15 = b15
+      if (r < 6u64) {
+        val nm0 = m2;  val nm1 = m6;  val nm2 = m3;   val nm3 = m10
+        val nm4 = m7;  val nm5 = m0;  val nm6 = m4;   val nm7 = m13
+        val nm8 = m1;  val nm9 = m11; val nm10 = m12; val nm11 = m5
+        val nm12 = m9; val nm13 = m14; val nm14 = m15; val nm15 = m8
+        m0 = nm0;  m1 = nm1;  m2 = nm2;   m3 = nm3
+        m4 = nm4;  m5 = nm5;  m6 = nm6;   m7 = nm7
+        m8 = nm8;  m9 = nm9;  m10 = nm10; m11 = nm11
+        m12 = nm12; m13 = nm13; m14 = nm14; m15 = nm15
+      }
+    }
+
+    cv0 = v0 ^ v8
+    cv1 = v1 ^ v9
+    cv2 = v2 ^ v10
+    cv3 = v3 ^ v11
+    cv4 = v4 ^ v12
+    cv5 = v5 ^ v13
+    cv6 = v6 ^ v14
+    cv7 = v7 ^ v15
+  }
+
+  val outBase = c0 *% 8u64
+  outCvs[outBase +% 0u64] = cv0.lane(0); outCvs[outBase +% 1u64] = cv1.lane(0)
+  outCvs[outBase +% 2u64] = cv2.lane(0); outCvs[outBase +% 3u64] = cv3.lane(0)
+  outCvs[outBase +% 4u64] = cv4.lane(0); outCvs[outBase +% 5u64] = cv5.lane(0)
+  outCvs[outBase +% 6u64] = cv6.lane(0); outCvs[outBase +% 7u64] = cv7.lane(0)
+
+  outCvs[outBase +% 8u64] = cv0.lane(1); outCvs[outBase +% 9u64] = cv1.lane(1)
+  outCvs[outBase +% 10u64] = cv2.lane(1); outCvs[outBase +% 11u64] = cv3.lane(1)
+  outCvs[outBase +% 12u64] = cv4.lane(1); outCvs[outBase +% 13u64] = cv5.lane(1)
+  outCvs[outBase +% 14u64] = cv6.lane(1); outCvs[outBase +% 15u64] = cv7.lane(1)
+
+  outCvs[outBase +% 16u64] = cv0.lane(2); outCvs[outBase +% 17u64] = cv1.lane(2)
+  outCvs[outBase +% 18u64] = cv2.lane(2); outCvs[outBase +% 19u64] = cv3.lane(2)
+  outCvs[outBase +% 20u64] = cv4.lane(2); outCvs[outBase +% 21u64] = cv5.lane(2)
+  outCvs[outBase +% 22u64] = cv6.lane(2); outCvs[outBase +% 23u64] = cv7.lane(2)
+
+  outCvs[outBase +% 24u64] = cv0.lane(3); outCvs[outBase +% 25u64] = cv1.lane(3)
+  outCvs[outBase +% 26u64] = cv2.lane(3); outCvs[outBase +% 27u64] = cv3.lane(3)
+  outCvs[outBase +% 28u64] = cv4.lane(3); outCvs[outBase +% 29u64] = cv5.lane(3)
+  outCvs[outBase +% 30u64] = cv6.lane(3); outCvs[outBase +% 31u64] = cv7.lane(3)
+
+  outCvs[outBase +% 32u64] = cv0.lane(4); outCvs[outBase +% 33u64] = cv1.lane(4)
+  outCvs[outBase +% 34u64] = cv2.lane(4); outCvs[outBase +% 35u64] = cv3.lane(4)
+  outCvs[outBase +% 36u64] = cv4.lane(4); outCvs[outBase +% 37u64] = cv5.lane(4)
+  outCvs[outBase +% 38u64] = cv6.lane(4); outCvs[outBase +% 39u64] = cv7.lane(4)
+
+  outCvs[outBase +% 40u64] = cv0.lane(5); outCvs[outBase +% 41u64] = cv1.lane(5)
+  outCvs[outBase +% 42u64] = cv2.lane(5); outCvs[outBase +% 43u64] = cv3.lane(5)
+  outCvs[outBase +% 44u64] = cv4.lane(5); outCvs[outBase +% 45u64] = cv5.lane(5)
+  outCvs[outBase +% 46u64] = cv6.lane(5); outCvs[outBase +% 47u64] = cv7.lane(5)
+
+  outCvs[outBase +% 48u64] = cv0.lane(6); outCvs[outBase +% 49u64] = cv1.lane(6)
+  outCvs[outBase +% 50u64] = cv2.lane(6); outCvs[outBase +% 51u64] = cv3.lane(6)
+  outCvs[outBase +% 52u64] = cv4.lane(6); outCvs[outBase +% 53u64] = cv5.lane(6)
+  outCvs[outBase +% 54u64] = cv6.lane(6); outCvs[outBase +% 55u64] = cv7.lane(6)
+
+  outCvs[outBase +% 56u64] = cv0.lane(7); outCvs[outBase +% 57u64] = cv1.lane(7)
+  outCvs[outBase +% 58u64] = cv2.lane(7); outCvs[outBase +% 59u64] = cv3.lane(7)
+  outCvs[outBase +% 60u64] = cv4.lane(7); outCvs[outBase +% 61u64] = cv5.lane(7)
+  outCvs[outBase +% 62u64] = cv6.lane(7); outCvs[outBase +% 63u64] = cv7.lane(7)
+}
+
+fun benchBlake3Optimized(msg: &Buf<U8>): U64 {
+  if (msg.len < B3_LEN) { return 0u64 }
+  var cvs = Buf<U32>.zeros(B3_CHUNKS *% 8u64)
+  val sched = b3MsgSched()
+  var c = 0u64
+  while (c < B3_CHUNKS) decreases (B3_CHUNKS -% c) {
+    b3Hash8ChunksOpt(msg, c, cvs)
+    c = c +% 8u64
+  }
+
+  var count = B3_CHUNKS
+  while (count > 1u64) decreases (count) {
+    val half = count >> 1
+    val flags = B3_PARENT | (if (half == 1u64) { B3_ROOT } else { 0u32 })
+    for (i in 0u64 until half) {
+      b3CompressParentOpt(cvs, (2u64 *% i) *% 8u64, i *% 8u64, flags, sched)
+    }
+    count = half
+  }
+  b3DigestChecksum(cvs)
+}
+
+// ============================================================================
+// 2. Bedcov (cgranges augmented implicit interval tree, 32768 intervals + 32768 queries)
+// ============================================================================
+const BED_N: U64 = 32768u64
+const BED_Q: U64 = 32768u64
+
+data BedInterval(val start: U32, val end: U32, val max: U32)
+data BedFrame(val x: U32, val k: U32, val w: U32)
+
+fun bedcovInit(
+  initIntervals: &mut Buf<BedInterval>,
+  starts: &mut Buf<U32>,
+  ends: &mut Buf<U32>,
+  qstart: &mut Buf<U32>,
+  qend: &mut Buf<U32>
+) {
+  var seed = 11u64
+  var cur = 0u32
+  for (i in 0u64 until BED_N) {
+    val r0 = splitmix64Next(seed)
+    val r1 = splitmix64Next(seed)
+    cur = cur +% (r0 >> 52).truncU32()
+    val len = (r1 >> 50).truncU32() +% 1u32
+    val e = cur +% len
+    initIntervals.push(BedInterval(cur, e, 0u32))
+    starts[i] = cur
+    ends[i] = e
+  }
+  for (j in 0u64 until BED_Q) {
+    val r0 = splitmix64Next(seed)
+    val r1 = splitmix64Next(seed)
+    val s = (r0 >> 38).truncU32()
+    val len = (r1 >> 50).truncU32() +% 1u32
+    qstart[j] = s
+    qend[j] = s +% len
+  }
+}
+
+inline fun bedMax3(a: U32, b: U32, c: U32): U32 {
+  val m = if (a > b) { a } else { b }
+  if (m > c) { m } else { c }
+}
+
+fun benchBedcovIdiomatic(
+  initIntervals: &Buf<BedInterval>,
+  qstart: &Buf<U32>,
+  qend: &Buf<U32>
+): U64 {
+  if (initIntervals.len < BED_N || qstart.len < BED_Q || qend.len < BED_Q) { return 0u64 }
+  var a = Buf<BedInterval>.withCapacity(BED_N)
+  for (i in 0u64 until BED_N) {
+    a.push(initIntervals[i])
+  }
+
+  var lastI = 0u64
+  var last = 0u32
+  var i0 = 0u64
+  while (i0 < BED_N) decreases (BED_N -% i0) {
+    lastI = i0
+    val iv = a[i0]
+    last = iv.end
+    a[i0] = BedInterval(iv.start, iv.end, last)
+    i0 = i0 +% 2u64
+  }
+
+  var k = 1u64
+  while (k < 32u64 && (1u64 << k) <= BED_N) decreases (32u64 -% k) {
+    val half = 1u64 << (k -% 1u64)
+    val step = half << 2
+    var i = (half << 1) -% 1u64
+    while (i < BED_N) decreases (BED_N -% i) {
+      val right = if (i +% half < BED_N) { a[i +% half].max } else { last }
+      val iv = a[i]
+      val mx = bedMax3(iv.end, a[i -% half].max, right)
+      a[i] = BedInterval(iv.start, iv.end, mx)
+      i = i +% step
+    }
+    lastI = if (((lastI >> k) & 1u64) != 0u64) { lastI -% half } else { lastI +% half }
+    if (lastI < BED_N && a[lastI].max > last) { last = a[lastI].max }
+    k = k +% 1u64
+  }
+  val rootK = (k -% 1u64).truncU32()
+  val rootX = ((1u64 << (k -% 1u64)) -% 1u64).truncU32()
+
+  var hits = Buf<BedInterval>.withCapacity(256u64)
+  var stack = [BedFrame(0u32, 0u32, 0u32); 64]
+  var overlaps = 0u64
+  var covered = 0u64
+
+  for (j in 0u64 until BED_Q) {
+    val qs = qstart[j]
+    val qe = qend[j]
+    hits.clear()
+    var sp = 1u64
+    stack[0] = BedFrame(rootX, rootK, 0u32)
+
+    for (_step in 0u64 until 131072u64) {
+      if (sp == 0u64) { break }
+      sp = sp -% 1u64
+      val f = stack[sp]
+      val fk = f.k.toU64()
+      val fx = f.x.toU64()
+      if (fk <= 3u64) {
+        val first = (fx >> fk) << fk
+        var past = first +% (2u64 << fk) -% 1u64
+        if (past > BED_N) { past = BED_N }
+        var idx = first
+        while (idx < past) decreases (past -% idx) {
+          val iv = a[idx]
+          if (iv.start >= qe) { break }
+          if (qs < iv.end) { hits.push(iv) }
+          idx = idx +% 1u64
+        }
+      } else if (f.w == 0u32) {
+        val half = 1u64 << (fk -% 1u64)
+        stack[sp] = BedFrame(f.x, f.k, 1u32)
+        sp = sp +% 1u64
+        val left = fx -% half
+        if (left >= BED_N || a[left].max > qs) {
+          stack[sp] = BedFrame(left.truncU32(), f.k -% 1u32, 0u32)
+          sp = sp +% 1u64
+        }
+      } else if (fx < BED_N && a[fx].start < qe) {
+        val iv = a[fx]
+        if (qs < iv.end) { hits.push(iv) }
+        val half = 1u64 << (fk -% 1u64)
+        stack[sp] = BedFrame((fx +% half).truncU32(), f.k -% 1u32, 0u32)
+        sp = sp +% 1u64
+      }
+    }
+
+    val nHits = hits.len
+    overlaps = overlaps +% nHits
+    if (nHits > 0u64) {
+      val h0 = hits[0u64]
+      var from = if (h0.start > qs) { h0.start } else { qs }
+      var to = if (h0.end < qe) { h0.end } else { qe }
+      for (i in 1u64 until nHits) {
+        val hi = hits[i]
+        val s = if (hi.start > qs) { hi.start } else { qs }
+        val e = if (hi.end < qe) { hi.end } else { qe }
+        if (s > to) {
+          covered = covered +% (to -% from).toU64()
+          from = s
+          to = e
+        } else if (e > to) {
+          to = e
+        }
+      }
+      covered = covered +% (to -% from).toU64()
+    }
+  }
+  (overlaps *% 0x9e3779b97f4a7c15u64) ^ covered
+}
+
+fun benchBedcovOptimized(
+  starts: &Buf<U32>,
+  ends: &Buf<U32>,
+  qstart: &Buf<U32>,
+  qend: &Buf<U32>
+): U64 {
+  if (starts.len < BED_N || ends.len < BED_N || qstart.len < BED_Q || qend.len < BED_Q) { return 0u64 }
+  var maxes = Buf<U32>.zeros(BED_N)
+  var lastI = 0u64
+  var last = 0u32
+  var i0 = 0u64
+  while (i0 < BED_N) decreases (BED_N -% i0) {
+    lastI = i0
+    last = ends[i0]
+    maxes[i0] = last
+    i0 = i0 +% 2u64
+  }
+
+  var k = 1u64
+  while (k < 32u64 && (1u64 << k) <= BED_N) decreases (32u64 -% k) {
+    val half = 1u64 << (k -% 1u64)
+    val step = half << 2
+    var i = (half << 1) -% 1u64
+    while (i < BED_N) decreases (BED_N -% i) {
+      val right = if (i +% half < BED_N) { maxes[i +% half] } else { last }
+      var m = ends[i]
+      val lm = maxes[i -% half]
+      if (lm > m) { m = lm }
+      if (right > m) { m = right }
+      maxes[i] = m
+      i = i +% step
+    }
+    lastI = if (((lastI >> k) & 1u64) != 0u64) { lastI -% half } else { lastI +% half }
+    if (lastI < BED_N && maxes[lastI] > last) { last = maxes[lastI] }
+    k = k +% 1u64
+  }
+  val rootK = k -% 1u64
+  val rootX = (1u64 << rootK) -% 1u64
+
+  var stX = [0u32; 32]
+  var stK = [0u32; 32]
+  var overlaps = 0u64
+  var covered = 0u64
+
+  for (j in 0u64 until BED_Q) {
+    val qs = qstart[j]
+    val qe = qend[j]
+    var hasRun = false
+    var from = 0u32
+    var to = 0u32
+    var sp = 0u64
+
+    var x = rootX
+    var lk = rootK
+    for (_outer in 0u64 until 131072u64) {
+      while (lk > 3u64) decreases (lk) {
+        val half = 1u64 << (lk -% 1u64)
+        if (x < BED_N && starts[x] < qe) {
+          stX[sp] = x.truncU32()
+          stK[sp] = lk.truncU32()
+          sp = sp +% 1u64
+        }
+        val left = x -% half
+        if (left >= BED_N || maxes[left] > qs) {
+          x = left
+          lk = lk -% 1u64
+        } else {
+          break
+        }
+      }
+      if (lk <= 3u64) {
+        val first = (x >> lk) << lk
+        var past = first +% (2u64 << lk) -% 1u64
+        if (past > BED_N) { past = BED_N }
+        var idx = first
+        while (idx < past) decreases (past -% idx) {
+          val si = starts[idx]
+          if (si >= qe) { break }
+          val ei = ends[idx]
+          if (qs < ei) {
+            overlaps = overlaps +% 1u64
+            val s = if (si > qs) { si } else { qs }
+            val e = if (ei < qe) { ei } else { qe }
+            if (!hasRun) {
+              hasRun = true
+              from = s
+              to = e
+            } else if (s > to) {
+              covered = covered +% (to -% from).toU64()
+              from = s
+              to = e
+            } else if (e > to) {
+              to = e
+            }
+          }
+          idx = idx +% 1u64
+        }
+      }
+
+      var nextFound = false
+      while (sp > 0u64) decreases (sp) {
+        sp = sp -% 1u64
+        val px = stX[sp].toU64()
+        val pk = stK[sp].toU64()
+        val ei = ends[px]
+        if (qs < ei) {
+          val si = starts[px]
+          overlaps = overlaps +% 1u64
+          val s = if (si > qs) { si } else { qs }
+          val e = if (ei < qe) { ei } else { qe }
+          if (!hasRun) {
+            hasRun = true
+            from = s
+            to = e
+          } else if (s > to) {
+            covered = covered +% (to -% from).toU64()
+            from = s
+            to = e
+          } else if (e > to) {
+            to = e
+          }
+        }
+        val right = px +% (1u64 << (pk -% 1u64))
+        if (right >= BED_N || maxes[right] > qs) {
+          x = right
+          lk = pk -% 1u64
+          nextFound = true
+          break
+        }
+      }
+      if (!nextFound) { break }
+    }
+    if (hasRun) {
+      covered = covered +% (to -% from).toU64()
+    }
+  }
+  (overlaps *% 0x9e3779b97f4a7c15u64) ^ covered
+}
+
+// ============================================================================
+// 3. Gorilla Time-Series Compression (65536 (timestamp, f64) points)
+// ============================================================================
+const GORILLA_N: U64 = 65536u64
+const GORILLA_WORDS: U64 = 131080u64 // GORILLA_N * 2 + 8
+
+inline fun gorI64ToF64(x: I64): F64 =
+  if (x >= 0i64) { x.truncU64().toF64() } else { -(0i64 -% x).truncU64().toF64() }
+
+fun gorillaInit(times: &mut Buf<I64>, vbits: &mut Buf<U64>) {
+  var seed = 0u64
+  var t = 1700000000i64
+  var eighths = 80000i64
+  for (i in 0u64 until GORILLA_N) {
+    val r = splitmix64Next(seed)
+    val rmod = r & 15u64
+    if (rmod < 12u64) {
+      t = t +% 60i64
+    } else if (rmod < 15u64) {
+      t = t +% 40i64 +% ((r >> 4) % 41u64).truncI64()
+    } else {
+      t = t +% 60i64 +% ((r >> 4) % 4000u64).truncI64()
+    }
+    val s = splitmix64Next(seed)
+    if ((s & 3u64) != 0u64) {
+      eighths = eighths +% ((s >> 2) % 33u64).truncI64() -% 16i64
+    }
+    times[i] = t
+    vbits[i] = (gorI64ToF64(eighths) * 0.125f64).toBits()
+  }
+}
+
+inline fun gorPut(words: &mut Buf<U64>, length: &mut U64, value: U64, width: U64) {
+  val offset = length & 63u64
+  val freeB = 64u64 -% offset
+  val wi = length >> 6
+  if (offset == 0u64) { words[wi] = 0u64 }
+  if (width <= freeB) {
+    words[wi] = words[wi] | (value << (freeB -% width))
+  } else {
+    val rest = width -% freeB
+    words[wi] = words[wi] | (value >> rest)
+    words[wi +% 1u64] = value << (64u64 -% rest)
+  }
+  length = length +% width
+}
+
+inline fun gorGet(words: &Buf<U64>, pos: &mut U64, width: U64): U64 {
+  val p = pos
+  val offset = p & 63u64
+  val freeB = 64u64 -% offset
+  val wi = p >> 6
+  pos = p +% width
+  val w0 = words[wi] << offset
+  if (width <= freeB) { return w0 >> (64u64 -% width) }
+  val rest = width -% freeB
+  ((w0 >> offset) << rest) | (words[wi +% 1u64] >> (64u64 -% rest))
+}
+
+inline fun gorPutDelta(words: &mut Buf<U64>, length: &mut U64, d: I64) {
+  if (d == 0i64) {
+    gorPut(words, length, 0u64, 1u64)
+  } else if (d >= -63i64 && d <= 64i64) {
+    gorPut(words, length, 2u64, 2u64)
+    gorPut(words, length, d.truncU64() & 0x7fu64, 7u64)
+  } else if (d >= -255i64 && d <= 256i64) {
+    gorPut(words, length, 6u64, 3u64)
+    gorPut(words, length, d.truncU64() & 0x1ffu64, 9u64)
+  } else if (d >= -2047i64 && d <= 2048i64) {
+    gorPut(words, length, 14u64, 4u64)
+    gorPut(words, length, d.truncU64() & 0xfffu64, 12u64)
+  } else {
+    gorPut(words, length, 15u64, 4u64)
+    gorPut(words, length, d.truncU64() & 0xffffffffu64, 32u64)
+  }
+}
+
+inline fun gorGetSigned(words: &Buf<U64>, pos: &mut U64, width: U64): I64 {
+  val field = gorGet(words, pos, width).truncI64()
+  val half = (1u64 << (width -% 1u64)).truncI64()
+  if (field > half) { field -% (1u64 << width).truncI64() } else { field }
+}
+
+inline fun gorGetDelta(words: &Buf<U64>, pos: &mut U64): I64 {
+  if (gorGet(words, pos, 1u64) == 0u64) { return 0i64 }
+  if (gorGet(words, pos, 1u64) == 0u64) { return gorGetSigned(words, pos, 7u64) }
+  if (gorGet(words, pos, 1u64) == 0u64) { return gorGetSigned(words, pos, 9u64) }
+  if (gorGet(words, pos, 1u64) == 0u64) { return gorGetSigned(words, pos, 12u64) }
+  gorGetSigned(words, pos, 32u64)
+}
+
+fun benchGorillaIdiomatic(times: &Buf<I64>, vbits: &Buf<U64>): U64 {
+  var words = Buf<U64>.zeros(GORILLA_WORDS)
+  var bitLen = 0u64
+
+  gorPut(words, bitLen, times[0u64].truncU64(), 64u64)
+  gorPut(words, bitLen, vbits[0u64], 64u64)
+  var prevDelta = 0i64
+  var winLead = 64u64
+  var winTrail = 64u64
+
+  for (i in 1u64 until GORILLA_N) {
+    val nextDelta = times[i] -% times[i -% 1u64]
+    gorPutDelta(words, bitLen, nextDelta -% prevDelta)
+    prevDelta = nextDelta
+
+    val x = vbits[i] ^ vbits[i -% 1u64]
+    if (x == 0u64) {
+      gorPut(words, bitLen, 0u64, 1u64)
+    } else {
+      var lead = clz(x).toU64()
+      val trail = ctz(x).toU64()
+      if (lead > 31u64) { lead = 31u64 }
+      if (lead >= winLead && trail >= winTrail) {
+        gorPut(words, bitLen, 2u64, 2u64)
+      } else {
+        gorPut(words, bitLen, 3u64, 2u64)
+        gorPut(words, bitLen, lead, 5u64)
+        gorPut(words, bitLen, (64u64 -% lead -% trail) & 63u64, 6u64)
+        winLead = lead
+        winTrail = trail
+      }
+      gorPut(words, bitLen, x >> winTrail, 64u64 -% winLead -% winTrail)
+    }
+  }
+
+  var rt = Buf<I64>.zeros(GORILLA_N)
+  var rv = Buf<U64>.zeros(GORILLA_N)
+  var pos = 0u64
+  rt[0u64] = gorGet(words, pos, 64u64).truncI64()
+  var v = gorGet(words, pos, 64u64)
+  rv[0u64] = v
+  var delta = 0i64
+  winLead = 0u64
+  winTrail = 0u64
+
+  for (i in 1u64 until GORILLA_N) {
+    delta = delta +% gorGetDelta(words, pos)
+    rt[i] = rt[i -% 1u64] +% delta
+    if (gorGet(words, pos, 1u64) != 0u64) {
+      if (gorGet(words, pos, 1u64) != 0u64) {
+        winLead = gorGet(words, pos, 5u64)
+        var len = gorGet(words, pos, 6u64)
+        if (len == 0u64) { len = 64u64 }
+        winTrail = 64u64 -% winLead -% len
+      }
+      v = v ^ (gorGet(words, pos, 64u64 -% winLead -% winTrail) << winTrail)
+    }
+    rv[i] = v
+  }
+
+  var chk = 0u64
+  var ok = true
+  for (i in 0u64 until GORILLA_N) {
+    if (rt[i] != times[i] || rv[i] != vbits[i]) { ok = false }
+    chk = chk +% (rt[i].truncU64() ^ rv[i])
+  }
+  if (ok) { chk ^ (bitLen *% 0x9e3779b97f4a7c15u64) } else { 0u64 }
+}
+
+inline fun gorWPut(words: &mut Buf<U64>, wi: &mut U64, buf: &mut U64, freeB: &mut U64, v: U64, width: U64) {
+  val fb = freeB
+  if (width < fb) {
+    val nfb = fb -% width
+    buf = buf | (v << nfb)
+    freeB = nfb
+  } else if (width == fb) {
+    words[wi] = buf | v
+    wi = wi +% 1u64
+    buf = 0u64
+    freeB = 64u64
+  } else {
+    val rem = width -% fb
+    words[wi] = buf | (v >> rem)
+    wi = wi +% 1u64
+    val nfb = 64u64 -% rem
+    buf = v << nfb
+    freeB = nfb
+  }
+}
+
+inline fun gorRGet(words: &Buf<U64>, ri: &mut U64, buf: &mut U64, avail: &mut U64, width: U64): U64 {
+  val av = avail
+  val b = buf
+  if (width < av) {
+    val res = b >> (64u64 -% width)
+    buf = b << width
+    avail = av -% width
+    res
+  } else if (width == av) {
+    val res = b >> (64u64 -% width)
+    buf = words[ri]
+    ri = ri +% 1u64
+    avail = 64u64
+    res
+  } else {
+    val rem = width -% av
+    val hi = b >> (64u64 -% width)
+    val nw = words[ri]
+    ri = ri +% 1u64
+    buf = nw << rem
+    avail = 64u64 -% rem
+    hi | (nw >> (64u64 -% rem))
+  }
+}
+
+fun benchGorillaOptimized(times: &Buf<I64>, vbits: &Buf<U64>): U64 {
+  if (times.len < GORILLA_N || vbits.len < GORILLA_N) { return 0u64 }
+  var words = Buf<U64>.zeros(GORILLA_WORDS)
+  words[0u64] = times[0u64].truncU64()
+  words[1u64] = vbits[0u64]
+  var wi = 2u64
+  var wbuf = 0u64
+  var freeB = 64u64
+
+  var prevT = times[0u64]
+  var prevV = vbits[0u64]
+  var prevDelta = 0i64
+  var winLead = 64u64
+  var winTrail = 64u64
+
+  for (i in 1u64 until GORILLA_N) {
+    val curT = times[i]
+    val nextDelta = curT -% prevT
+    val d = nextDelta -% prevDelta
+    prevT = curT
+    prevDelta = nextDelta
+
+    if (d == 0i64) {
+      if (freeB > 1u64) {
+        freeB = freeB -% 1u64
+      } else {
+        words[wi] = wbuf
+        wi = wi +% 1u64
+        wbuf = 0u64
+        freeB = 64u64
+      }
+    } else if (d >= -63i64 && d <= 64i64) {
+      gorWPut(words, wi, wbuf, freeB, (2u64 << 7) | (d.truncU64() & 0x7fu64), 9u64)
+    } else if (d >= -255i64 && d <= 256i64) {
+      gorWPut(words, wi, wbuf, freeB, (6u64 << 9) | (d.truncU64() & 0x1ffu64), 12u64)
+    } else if (d >= -2047i64 && d <= 2048i64) {
+      gorWPut(words, wi, wbuf, freeB, (14u64 << 12) | (d.truncU64() & 0xfffu64), 16u64)
+    } else {
+      gorWPut(words, wi, wbuf, freeB, (15u64 << 32) | (d.truncU64() & 0xffffffffu64), 36u64)
+    }
+
+    val curV = vbits[i]
+    val x = curV ^ prevV
+    prevV = curV
+    if (x == 0u64) {
+      if (freeB > 1u64) {
+        freeB = freeB -% 1u64
+      } else {
+        words[wi] = wbuf
+        wi = wi +% 1u64
+        wbuf = 0u64
+        freeB = 64u64
+      }
+    } else {
+      var lead = clz(x).toU64()
+      val trail = ctz(x).toU64()
+      if (lead > 31u64) { lead = 31u64 }
+      if (lead >= winLead && trail >= winTrail) {
+        gorWPut(words, wi, wbuf, freeB, 2u64, 2u64)
+      } else {
+        val mlen = (64u64 -% lead -% trail) & 63u64
+        gorWPut(words, wi, wbuf, freeB, (3u64 << 11) | (lead << 6) | mlen, 13u64)
+        winLead = lead
+        winTrail = trail
+      }
+      gorWPut(words, wi, wbuf, freeB, x >> winTrail, 64u64 -% winLead -% winTrail)
+    }
+  }
+
+  val bitLen = wi *% 64u64 +% (64u64 -% freeB)
+  if (freeB < 64u64) {
+    words[wi] = wbuf
+    wi = wi +% 1u64
+  }
+  words[wi] = 0u64
+  words[wi +% 1u64] = 0u64
+
+  var rt = words[0u64].truncI64()
+  var rv = words[1u64]
+  var ok = rt == times[0u64] && rv == vbits[0u64]
+  var chk = rt.truncU64() ^ rv
+
+  var ri = 3u64
+  var rbuf = words[2u64]
+  var avail = 64u64
+  var delta = 0i64
+  winLead = 0u64
+  winTrail = 0u64
+
+  for (i in 1u64 until GORILLA_N) {
+    if (gorRGet(words, ri, rbuf, avail, 1u64) != 0u64) {
+      val dod = if (gorRGet(words, ri, rbuf, avail, 1u64) == 0u64) {
+        val sf = gorRGet(words, ri, rbuf, avail, 7u64).truncI64()
+        if (sf > 64i64) { sf -% 128i64 } else { sf }
+      } else if (gorRGet(words, ri, rbuf, avail, 1u64) == 0u64) {
+        val sf = gorRGet(words, ri, rbuf, avail, 9u64).truncI64()
+        if (sf > 256i64) { sf -% 512i64 } else { sf }
+      } else if (gorRGet(words, ri, rbuf, avail, 1u64) == 0u64) {
+        val sf = gorRGet(words, ri, rbuf, avail, 12u64).truncI64()
+        if (sf > 2048i64) { sf -% 4096i64 } else { sf }
+      } else {
+        val sf = gorRGet(words, ri, rbuf, avail, 32u64).truncI64()
+        if (sf > 2147483648i64) { sf -% 4294967296i64 } else { sf }
+      }
+      delta = delta +% dod
+    }
+    rt = rt +% delta
+
+    if (gorRGet(words, ri, rbuf, avail, 1u64) != 0u64) {
+      if (gorRGet(words, ri, rbuf, avail, 1u64) != 0u64) {
+        val hdr = gorRGet(words, ri, rbuf, avail, 11u64)
+        winLead = hdr >> 6
+        var len = hdr & 63u64
+        if (len == 0u64) { len = 64u64 }
+        winTrail = 64u64 -% winLead -% len
+      }
+      rv = rv ^ (gorRGet(words, ri, rbuf, avail, 64u64 -% winLead -% winTrail) << winTrail)
+    }
+
+    if (rt != times[i] || rv != vbits[i]) { ok = false }
+    chk = chk +% (rt.truncU64() ^ rv)
+  }
+
+  if (ok) { chk ^ (bitLen *% 0x9e3779b97f4a7c15u64) } else { 0u64 }
+}
+
+// ============================================================================
+// 4. Fannkuch-Redux (N = 8 -> 40,320 permutations)
+// ============================================================================
+fun benchFannkuchIdiomatic(bb: &Atomic<U64>): U64 {
+  val n = blackBoxU64(bb, 8u64)
+  if (n > 16u64) { return 0u64 }
+  var order = [0u32; 16]
+  var turns = [0u32; 16]
+  var perm = [0u32; 16]
+  for (i in 0u64 until n) {
+    order[i] = i.truncU32()
+    turns[i] = 0u32
+  }
+
+  var checksum = 0i64
+  var maxFlips = 0u32
+  var index = 0u64
+
+  for (_perm in 0u64 until 10000000u64) {
+    for (i in 0u64 until n) { perm[i] = order[i] }
+    var flips = 0u32
+    for (_fl in 0u64 until 64u64) {
+      if (perm[0] == 0u32) { break }
+      var lo = 0u64
+      var hi = perm[0].toU64()
+      while (lo < hi) decreases (hi -% lo) {
+        val t = perm[lo]
+        perm[lo] = perm[hi]
+        perm[hi] = t
+        lo = lo +% 1u64
+        hi = hi -% 1u64
+      }
+      flips = flips +% 1u32
+    }
+    if ((index & 1u64) == 0u64) { checksum = checksum +% flips.toU64().truncI64() }
+    else { checksum = checksum -% flips.toU64().truncI64() }
+    if (flips > maxFlips) { maxFlips = flips }
+    index = index +% 1u64
+
+    var done = true
+    for (i in 1u64 until n) {
+      val f = order[0]
+      for (j in 0u64 until i) { order[j] = order[j +% 1u64] }
+      order[i] = f
+      turns[i] = turns[i] +% 1u32
+      if (turns[i].toU64() <= i) {
+        done = false
+        break
+      }
+      turns[i] = 0u32
+    }
+    if (done) { break }
+  }
+  (maxFlips.toU64() << 32) ^ (checksum.truncU64() & 0xFFFFFFFFu64)
+}
+
+fun benchFannkuchOptimized(bb: &Atomic<U64>): U64 {
+  val n = blackBoxU64(bb, 8u64)
+  if (n > 16u64) { return 0u64 }
+  var order = [0u8; 16]
+  var turns = [0u8; 16]
+  var p = [0u8; 16]
+  for (i in 0u64 until n) {
+    order[i] = i.truncU8()
+    turns[i] = 0u8
+  }
+
+  var checksum = 0i64
+  var maxFlips = 0u32
+  var sign = 0u32
+
+  for (_perm in 0u64 until 10000000u64) {
+    val f0 = order[0].toU64()
+    if (f0 != 0u64) {
+      var flips = 0u32
+      if (order[f0] == 0u8) {
+        flips = 1u32
+      } else {
+        for (i in 0u64 until n) { p[i] = order[i] }
+        var k = f0
+        for (_fl in 0u64 until 64u64) {
+          val nxt = p[k].toU64()
+          p[k] = k.truncU8()
+          if (k > 2u64) {
+            var lo = 1u64
+            var hi = k -% 1u64
+            while (lo < hi) decreases (hi -% lo) {
+              val t = p[lo]
+              p[lo] = p[hi]
+              p[hi] = t
+              lo = lo +% 1u64
+              hi = hi -% 1u64
+            }
+          }
+          k = nxt
+          flips = flips +% 1u32
+          if (p[k] == 0u8) { break }
+        }
+        flips = flips +% 1u32
+      }
+      if (sign == 0u32) { checksum = checksum +% flips.toU64().truncI64() }
+      else { checksum = checksum -% flips.toU64().truncI64() }
+      if (flips > maxFlips) { maxFlips = flips }
+    }
+    sign = sign ^ 1u32
+
+    if (turns[1] == 0u8) {
+      val t = order[0]
+      order[0] = order[1]
+      order[1] = t
+      turns[1] = 1u8
+    } else {
+      val t0 = order[0]
+      order[0] = order[1]
+      order[1] = t0
+      turns[1] = 0u8
+
+      val a0 = order[0]
+      order[0] = order[1]
+      order[1] = order[2]
+      order[2] = a0
+      turns[2] = turns[2] +% 1u8
+      if (turns[2] > 2u8) {
+        turns[2] = 0u8
+        var done = true
+        for (i in 3u64 until n) {
+          val f = order[0]
+          for (j in 0u64 until i) { order[j] = order[j +% 1u64] }
+          order[i] = f
+          turns[i] = turns[i] +% 1u8
+          if (turns[i].toU64() <= i) {
+            done = false
+            break
+          }
+          turns[i] = 0u8
+        }
+        if (done) { break }
+      }
+    }
+  }
+  (maxFlips.toU64() << 32) ^ (checksum.truncU64() & 0xFFFFFFFFu64)
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  val b3Msg = blake3Init()
+
+  var bedInit = Buf<BedInterval>.withCapacity(BED_N)
+  var bedStarts = Buf<U32>.zeros(BED_N)
+  var bedEnds = Buf<U32>.zeros(BED_N)
+  var bedQStart = Buf<U32>.zeros(BED_Q)
+  var bedQEnd = Buf<U32>.zeros(BED_Q)
+  bedcovInit(bedInit, bedStarts, bedEnds, bedQStart, bedQEnd)
+
+  var gorTimes = Buf<I64>.zeros(GORILLA_N)
+  var gorVBits = Buf<U64>.zeros(GORILLA_N)
+  gorillaInit(gorTimes, gorVBits)
+
+  benchRun(out, clock, bb, b"blake3", b"idiomatic") { _ -> benchBlake3Idiomatic(b3Msg) }
+  benchRun(out, clock, bb, b"blake3", b"optimized") { _ -> benchBlake3Optimized(b3Msg) }
+  benchRun(out, clock, bb, b"bedcov", b"idiomatic") { _ -> benchBedcovIdiomatic(bedInit, bedQStart, bedQEnd) }
+  benchRun(out, clock, bb, b"bedcov", b"optimized") { _ -> benchBedcovOptimized(bedStarts, bedEnds, bedQStart, bedQEnd) }
+  benchRun(out, clock, bb, b"gorilla", b"idiomatic") { _ -> benchGorillaIdiomatic(gorTimes, gorVBits) }
+  benchRun(out, clock, bb, b"gorilla", b"optimized") { _ -> benchGorillaOptimized(gorTimes, gorVBits) }
+  benchRun(out, clock, bb, b"fannkuch_redux", b"idiomatic") { b -> benchFannkuchIdiomatic(b) }
+  benchRun(out, clock, bb, b"fannkuch_redux", b"optimized") { b -> benchFannkuchOptimized(b) }
+}

@@ -1,0 +1,1031 @@
+package bench
+
+// Suite 3: Parsing & Codecs in CleverLang
+// 1. json_parse (idiomatic byte scanner vs 32-byte Vec<U8,32> SIMD structural indexer)
+// 2. csv_parse (idiomatic state machine vs 2x Vec<U8,32> delimiter scan + Lemire SWAR 8-digit integer parser)
+// 3. base64 (idiomatic byte loop vs 12-bit 4096-entry encode LUT + 1024-entry decode LUT + 64-bit word I/O)
+// 4. lz_compress (idiomatic byte LZ77 vs 64-bit word compare + 8-byte wild-copy decompression)
+// 5. expr_eval (idiomatic recursive descent vs register-cached TOS masked-index shunting-yard)
+
+fun pushDec2(out: &mut Buf<U8>, v: U64) {
+  out.push((48u64 +% (v / 10u64) % 10u64).truncU8())
+  out.push((48u64 +% v % 10u64).truncU8())
+}
+
+fun pushDec3(out: &mut Buf<U8>, v: U64) {
+  out.push((48u64 +% (v / 100u64) % 10u64).truncU8())
+  out.push((48u64 +% (v / 10u64) % 10u64).truncU8())
+  out.push((48u64 +% v % 10u64).truncU8())
+}
+
+fun pushDec4(out: &mut Buf<U8>, v: U64) {
+  out.push((48u64 +% (v / 1000u64) % 10u64).truncU8())
+  out.push((48u64 +% (v / 100u64) % 10u64).truncU8())
+  out.push((48u64 +% (v / 10u64) % 10u64).truncU8())
+  out.push((48u64 +% v % 10u64).truncU8())
+}
+
+fun fnvBytes(b: &Bytes, n: U64): U64 {
+  var h = 14695981039346656037u64
+  for (i in 0u64 until n) {
+    h = (h ^ b[i].toU64()) *% 1099511628211u64
+  }
+  h
+}
+
+// ============================================================================
+// 1. JSON Parsing (1,000 nested objects with escapes)
+// ============================================================================
+fun buildJsonDataset(): (Bytes, U64) {
+  var buf = Bytes.withCapacity(262144u64)
+  buf.push(91u8) // '['
+  for (i in 0u64 until 1000u64) {
+    if (i > 0u64) { buf.push(44u8) } // ','
+    benchPushBytes(buf, b"{\"id\":")
+    strFmtU64(buf, i *% 17u64 +% 3u64)
+    benchPushBytes(buf, b",\"name\":\"user_")
+    strFmtU64(buf, i)
+    benchPushBytes(buf, b"_\\\"ok\\\"\",\"active\":")
+    if ((i & 1u64) == 0u64) {
+      benchPushBytes(buf, b"true")
+    } else {
+      benchPushBytes(buf, b"false")
+    }
+    benchPushBytes(buf, b",\"score\":")
+    strFmtU64(buf, i % 100u64)
+    buf.push(46u8) // '.'
+    strFmtU64(buf, i % 10u64)
+    benchPushBytes(buf, b",\"tags\":[")
+    strFmtU64(buf, i)
+    buf.push(44u8)
+    strFmtU64(buf, i +% 1u64)
+    buf.push(44u8)
+    strFmtU64(buf, i +% 2u64)
+    benchPushBytes(buf, b"],\"meta\":{\"k\":")
+    strFmtU64(buf, i % 7u64)
+    benchPushBytes(buf, b",\"nil\":null}}")
+  }
+  buf.push(93u8) // ']'
+  val realLen = buf.len
+  for (p in 0u64 until 64u64) { buf.push(0u8) }
+  (buf, realLen)
+}
+
+inline fun jsonTokHash(chk: U64, kind: U32, start: U32, end: U32): U64 =
+  chk *% 1315423911u64 +% kind.toU64() *% 1000003u64 +% start.toU64() *% 31u64 +% end.toU64()
+
+fun benchJsonIdiomatic(bb: &Atomic<U64>, buf: &Bytes, jsonLen: U64): U64 {
+  val n = blackBoxU64(bb, jsonLen)
+  var chk = 0u64
+  var i = 0u64
+  while (i < n) decreases (n -% i) {
+    val c = buf[i]
+    if (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 58u8 || c == 44u8) {
+      i = i +% 1u64
+    } else {
+      val start = i.truncU32()
+      var kind = 0u32
+      if (c == 123u8) { // '{'
+        kind = 1u32; i = i +% 1u64
+      } else if (c == 125u8) { // '}'
+        kind = 2u32; i = i +% 1u64
+      } else if (c == 91u8) { // '['
+        kind = 3u32; i = i +% 1u64
+      } else if (c == 93u8) { // ']'
+        kind = 4u32; i = i +% 1u64
+      } else if (c == 34u8) { // '"'
+        kind = 5u32
+        i = i +% 1u64
+        while (i < n) decreases (n -% i) {
+          val sc = buf[i]
+          if (sc == 92u8) {
+            i = i +% 2u64
+          } else {
+            i = i +% 1u64
+            if (sc == 34u8) { break }
+          }
+        }
+      } else if (c == 45u8 || (c >= 48u8 && c <= 57u8)) {
+        kind = 6u32
+        i = i +% 1u64
+        while (i < n) decreases (n -% i) {
+          val nc = buf[i]
+          if ((nc >= 48u8 && nc <= 57u8) || nc == 46u8 || nc == 101u8 || nc == 69u8 || nc == 43u8 || nc == 45u8) {
+            i = i +% 1u64
+          } else {
+            break
+          }
+        }
+      } else if (c == 116u8) { // 't'
+        kind = 7u32; i = i +% 4u64
+      } else if (c == 102u8) { // 'f'
+        kind = 8u32; i = i +% 5u64
+      } else if (c == 110u8) { // 'n'
+        kind = 9u32; i = i +% 4u64
+      } else {
+        i = i +% 1u64
+      }
+      if (kind != 0u32) {
+        chk = jsonTokHash(chk, kind, start, i.truncU32())
+      }
+    }
+  }
+  chk
+}
+
+fun benchJsonOptimized(bb: &Atomic<U64>, buf: &Bytes, jsonLen: U64): U64 {
+  val n = blackBoxU64(bb, jsonLen)
+  var chk = 0u64
+
+  val vQuote = Vec<U8, 32>.splat(34u8)
+  val vBs    = Vec<U8, 32>.splat(92u8)
+  val vLbr   = Vec<U8, 32>.splat(123u8)
+  val vRbr   = Vec<U8, 32>.splat(125u8)
+  val vLsq   = Vec<U8, 32>.splat(91u8)
+  val vRsq   = Vec<U8, 32>.splat(93u8)
+  val vCol   = Vec<U8, 32>.splat(58u8)
+  val vCom   = Vec<U8, 32>.splat(44u8)
+  val vSp1   = Vec<U8, 32>.splat(33u8)
+
+  var prevEscaped = 0u32
+  var prevInStr = 0u32
+  var prevScalarBit = 0u32
+  var pendingStr = 0u32
+  var pendingNum = 0u32
+  var tokStart = 0u32
+
+  var base = 0u64
+  while (base < n) decreases (n -% base) {
+    val chunk = Vec<U8, 32>.loadLe(buf, base)
+    val validMask = if (base +% 32u64 <= n) {
+      0xFFFF_FFFFu32
+    } else {
+      (1u32 << (n -% base).truncU32()) -% 1u32
+    }
+
+    val quotes = laneMask(chunk.eq(vQuote)).truncU32() & validMask
+    val bs = laneMask(chunk.eq(vBs)).truncU32() & validMask
+
+    var escaped = 0u32
+    if ((bs | prevEscaped) != 0u32) {
+      var starts = bs & ~(bs << 1)
+      if (prevEscaped != 0u32) { starts = starts & ~1u32 }
+      val oddMask = 0x5555_5555u32
+      val evenStarts = starts & oddMask
+      val oddStarts = starts & ~oddMask
+      val evenEnd = (evenStarts +% bs) & ~bs
+      val oddEnd = (oddStarts +% bs) & ~bs
+      val oddRunEnds = (evenEnd & ~oddMask) | (oddEnd & oddMask)
+      escaped = oddRunEnds | prevEscaped
+      prevEscaped = if ((bs & 0x8000_0000u32) != 0u32 && (escaped & 0x8000_0000u32) == 0u32) { 1u32 } else { 0u32 }
+    }
+    val unescapedQuotes = quotes & ~escaped
+
+    var strMask = unescapedQuotes
+    strMask = strMask ^ (strMask << 1)
+    strMask = strMask ^ (strMask << 2)
+    strMask = strMask ^ (strMask << 4)
+    strMask = strMask ^ (strMask << 8)
+    strMask = strMask ^ (strMask << 16)
+    strMask = strMask ^ prevInStr
+    prevInStr = 0u32 -% (strMask >> 31)
+
+    val outside = ~strMask
+    val openQuotes = unescapedQuotes & strMask
+    val closeQuotes = unescapedQuotes & outside
+
+    val sVec = (chunk.eq(vLbr) | chunk.eq(vRbr)) | (chunk.eq(vLsq) | chunk.eq(vRsq))
+    val dVec = (chunk.eq(vCol) | chunk.eq(vCom)) | chunk.lt(vSp1)
+    val structs = laneMask(sVec).truncU32() & outside & validMask
+    val delims = laneMask(dVec).truncU32() & outside & validMask
+
+    val scalarBytes = outside & ~(structs | delims | unescapedQuotes) & validMask
+    val nonScalar = ~scalarBytes
+    val scalarStarts = scalarBytes & ~((scalarBytes << 1) | prevScalarBit)
+    prevScalarBit = (scalarBytes >> 31) & 1u32
+
+    if (pendingStr != 0u32) {
+      if (closeQuotes != 0u32) {
+        val eb = ctz(closeQuotes)
+        chk = jsonTokHash(chk, 5u32, tokStart, base.truncU32() +% eb +% 1u32)
+        pendingStr = 0u32
+      }
+    } else if (pendingNum != 0u32) {
+      if (nonScalar != 0u32) {
+        val eb = ctz(nonScalar)
+        chk = jsonTokHash(chk, 6u32, tokStart, base.truncU32() +% eb)
+        pendingNum = 0u32
+      }
+    }
+
+    var tokens = (openQuotes | structs | scalarStarts) & validMask
+    while (tokens != 0u32) decreases (tokens) {
+      val bit = ctz(tokens)
+      val bm = 1u32 << bit
+      tokens = tokens & (tokens -% 1u32)
+      val pos = base.truncU32() +% bit
+      val ch = buf[pos.toU64()]
+      if (ch == 34u8) {
+        val cq = closeQuotes & (0u32 -% bm)
+        if (cq != 0u32) {
+          chk = jsonTokHash(chk, 5u32, pos, base.truncU32() +% ctz(cq) +% 1u32)
+        } else {
+          tokStart = pos
+          pendingStr = 1u32
+        }
+      } else if ((ch -% 48u8) <= 9u8 || ch == 45u8) {
+        val ns = nonScalar & (0u32 -% bm)
+        if (ns != 0u32) {
+          chk = jsonTokHash(chk, 6u32, pos, base.truncU32() +% ctz(ns))
+        } else {
+          tokStart = pos
+          pendingNum = 1u32
+        }
+      } else if (ch == 123u8) {
+        chk = jsonTokHash(chk, 1u32, pos, pos +% 1u32)
+      } else if (ch == 125u8) {
+        chk = jsonTokHash(chk, 2u32, pos, pos +% 1u32)
+      } else if (ch == 91u8) {
+        chk = jsonTokHash(chk, 3u32, pos, pos +% 1u32)
+      } else if (ch == 93u8) {
+        chk = jsonTokHash(chk, 4u32, pos, pos +% 1u32)
+      } else if (ch == 116u8) {
+        chk = jsonTokHash(chk, 7u32, pos, pos +% 4u32)
+      } else if (ch == 102u8) {
+        chk = jsonTokHash(chk, 8u32, pos, pos +% 5u32)
+      } else if (ch == 110u8) {
+        chk = jsonTokHash(chk, 9u32, pos, pos +% 4u32)
+      }
+    }
+    base = base +% 32u64
+  }
+  if (pendingNum != 0u32) {
+    chk = jsonTokHash(chk, 6u32, tokStart, n.truncU32())
+  }
+  chk
+}
+
+// ============================================================================
+// 2. CSV Parsing & Aggregation (20,000 rows x 6 columns)
+// ============================================================================
+fun buildCsvDataset(): (Bytes, U64) {
+  var buf = Bytes.withCapacity(1572864u64)
+  for (i in 0u64 until 20000u64) {
+    strFmtU64(buf, i +% 1u64)
+    buf.push(44u8)
+    strFmtU64(buf, 1000u64 +% (i % 900u64))
+    benchPushBytes(buf, b",\"item_")
+    strFmtU64(buf, i)
+    benchPushBytes(buf, b", tag_")
+    strFmtU64(buf, i % 13u64)
+    benchPushBytes(buf, b"\",")
+    strFmtU64(buf, i *% 7u64 +% 1u64)
+    buf.push(44u8)
+    strFmtU64(buf, i *% 13u64 +% 2u64)
+    buf.push(44u8)
+    strFmtU64(buf, i *% 29u64 +% 3u64)
+    buf.push(10u8)
+  }
+  val realLen = buf.len
+  for (p in 0u64 until 64u64) { buf.push(0u8) }
+  (buf, realLen)
+}
+
+fun benchCsvIdiomatic(bb: &Atomic<U64>, buf: &Bytes, csvLen: U64): U64 {
+  val n = blackBoxU64(bb, csvLen)
+  var sum = 0u64
+  var i = 0u64
+  while (i < n) decreases (n -% i) {
+    if (buf[i] == 34u8) {
+      i = i +% 1u64
+      val start = i
+      while (i < n && buf[i] != 34u8) decreases (n -% i) { i = i +% 1u64 }
+      sum = sum +% (i -% start)
+      if (i < n) { i = i +% 1u64 }
+      if (i < n && (buf[i] == 44u8 || buf[i] == 10u8)) { i = i +% 1u64 }
+    } else {
+      var v = 0u64
+      while (i < n && buf[i] != 44u8 && buf[i] != 10u8) decreases (n -% i) {
+        v = v *% 10u64 +% (buf[i] -% 48u8).toU64()
+        i = i +% 1u64
+      }
+      sum = sum +% v
+      if (i < n) { i = i +% 1u64 }
+    }
+  }
+  sum
+}
+
+inline fun csvEightDigits(word: U64): U64 {
+  val digits = word & 0x0f0f_0f0f_0f0f_0f0fu64
+  val pairs = ((digits *% 2561u64) >> 8) & 0x00ff_00ff_00ff_00ffu64
+  val quads = ((pairs *% 6553601u64) >> 16) & 0x0000_ffff_0000_ffffu64
+  (quads *% 42949672960001u64) >> 32
+}
+
+fun benchCsvOptimized(bb: &Atomic<U64>, buf: &Bytes, csvLen: U64): U64 {
+  val n = blackBoxU64(bb, csvLen)
+  var sum = 0u64
+  val vQuote = Vec<U8, 32>.splat(34u8)
+  val vComma = Vec<U8, 32>.splat(44u8)
+  val vNl    = Vec<U8, 32>.splat(10u8)
+
+  var i = 0u64
+  while (i < n) decreases (n -% i) {
+    var fastDone = false
+    val c0 = Vec<U8, 32>.loadLe(buf, i)
+    val qm0 = laneMask(c0.eq(vQuote))
+    val cm0 = laneMask(c0.eq(vComma))
+    val nm0 = laneMask(c0.eq(vNl))
+    if (qm0 != 0u64 && cm0 != 0u64) {
+      val p0 = ctz(cm0)
+      val cm1 = cm0 & (cm0 -% 1u64)
+      val q0 = ctz(qm0)
+      val qm1 = qm0 & (qm0 -% 1u64)
+      if (p0 > 0u64 && p0 <= 8u64 && cm1 != 0u64 && qm1 != 0u64) {
+        val p1 = ctz(cm1)
+        if (q0 == p1 +% 1u64 && (nm0 == 0u64 || ctz(nm0) > q0)) {
+          val d1 = p1 -% p0 -% 1u64
+          val q1 = ctz(qm1)
+          if (d1 > 0u64 && d1 <= 8u64) {
+            val w0 = buf.loadLe64(i)
+            val w1 = buf.loadLe64(i +% p0 +% 1u64)
+            val v0 = csvEightDigits(w0 << ((8u64 -% p0) << 3))
+            val v1 = csvEightDigits(w1 << ((8u64 -% d1) << 3))
+            val slen = q1 -% q0 -% 1u64
+            val rest = i +% q1 +% 2u64
+            val c1 = Vec<U8, 32>.loadLe(buf, rest)
+            val sep = laneMask(c1.eq(vComma) | c1.eq(vNl))
+            val sep1 = sep & (sep -% 1u64)
+            val sep2 = sep1 & (sep1 -% 1u64)
+            if (sep != 0u64 && sep1 != 0u64 && sep2 != 0u64) {
+              val r0 = ctz(sep)
+              val r1 = ctz(sep1)
+              val r2 = ctz(sep2)
+              val d4 = r1 -% r0 -% 1u64
+              val d5 = r2 -% r1 -% 1u64
+              if (r0 > 0u64 && r0 <= 8u64 && d4 > 0u64 && d4 <= 8u64 && d5 > 0u64 && d5 <= 8u64) {
+                val w3 = buf.loadLe64(rest)
+                val w4 = buf.loadLe64(rest +% r0 +% 1u64)
+                val w5 = buf.loadLe64(rest +% r1 +% 1u64)
+                val v3 = csvEightDigits(w3 << ((8u64 -% r0) << 3))
+                val v4 = csvEightDigits(w4 << ((8u64 -% d4) << 3))
+                val v5 = csvEightDigits(w5 << ((8u64 -% d5) << 3))
+                sum = sum +% v0 +% v1 +% slen +% v3 +% v4 +% v5
+                i = rest +% r2 +% 1u64
+                fastDone = true
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!fastDone) {
+      if (buf[i] == 34u8) {
+        i = i +% 1u64
+        val start = i
+        while (i < n && buf[i] != 34u8) decreases (n -% i) { i = i +% 1u64 }
+        sum = sum +% (i -% start)
+        if (i < n) { i = i +% 1u64 }
+      } else {
+        var v = 0u64
+        while (i < n) decreases (n -% i) {
+          val d = (buf[i] -% 48u8).toU64()
+          if (d > 9u64) { break }
+          v = v *% 10u64 +% d
+          i = i +% 1u64
+        }
+        sum = sum +% v
+      }
+      if (i < n) { i = i +% 1u64 }
+    }
+  }
+  sum
+}
+
+// ============================================================================
+// 3. Base64 Encode + Decode Roundtrip (128 KiB)
+// ============================================================================
+const B64_LEN: U64 = 131072u64
+const B64_ENC_LEN: U64 = (B64_LEN / 3u64 + 2u64) * 4u64 + 32u64
+
+fun b64Tables(): (Bytes, Bytes, Bytes, Buf<U32>, Buf<U32>) {
+  val alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  var src = Bytes.zeros(B64_LEN +% 32u64)
+  for (i in 0u64 until B64_LEN) {
+    src[i] = (((i *% 131u64 +% 17u64) ^ (i >> 4)) & 255u64).truncU8()
+  }
+  var decTbl = Bytes.zeros(256u64)
+  for (i in 0u64 until 64u64) {
+    decTbl[alpha[i].toU64()] = i.truncU8()
+  }
+  var enc12 = Buf<U32>.zeros(4096u64)
+  for (i in 0u64 until 4096u64) {
+    enc12[i] = alpha[i >> 6].toU32() | (alpha[i & 63u64].toU32() << 8)
+  }
+  var dec4 = Buf<U32>.zeros(1024u64)
+  for (i in 0u64 until 256u64) {
+    val v = decTbl[i].toU32()
+    dec4[i] = v << 2
+    dec4[256u64 +% i] = (v >> 4) | ((v & 15u32) << 12)
+    dec4[512u64 +% i] = ((v >> 2) << 8) | ((v & 3u32) << 22)
+    dec4[768u64 +% i] = v << 16
+  }
+  (src, alpha, decTbl, enc12, dec4)
+}
+
+fun benchBase64Idiomatic(
+  bb: &Atomic<U64>,
+  src: &Bytes,
+  alpha: &Bytes,
+  decTbl: &Bytes,
+  encBuf: &mut Bytes,
+  decBuf: &mut Bytes
+): U64 {
+  val n = blackBoxU64(bb, B64_LEN)
+  var j = 0u64
+  var i = 0u64
+  while (i +% 3u64 <= n) decreases (n -% i) {
+    val v = (src[i].toU32() << 16) | (src[i +% 1u64].toU32() << 8) | src[i +% 2u64].toU32()
+    encBuf[j] = alpha[((v >> 18) & 63u32).toU64()]
+    encBuf[j +% 1u64] = alpha[((v >> 12) & 63u32).toU64()]
+    encBuf[j +% 2u64] = alpha[((v >> 6) & 63u32).toU64()]
+    encBuf[j +% 3u64] = alpha[(v & 63u32).toU64()]
+    i = i +% 3u64
+    j = j +% 4u64
+  }
+  if (i < n) {
+    val b0 = src[i].toU32()
+    val b1 = if (i +% 1u64 < n) { src[i +% 1u64].toU32() } else { 0u32 }
+    encBuf[j] = alpha[(b0 >> 2).toU64()]
+    encBuf[j +% 1u64] = alpha[(((b0 & 3u32) << 4) | (b1 >> 4)).toU64()]
+    encBuf[j +% 2u64] = if (i +% 1u64 < n) { alpha[((b1 & 15u32) << 2).toU64()] } else { 61u8 }
+    encBuf[j +% 3u64] = 61u8
+    j = j +% 4u64
+  }
+  val encLen = j
+  var d = 0u64
+  var k = 0u64
+  while (k < encLen) decreases (encLen -% k) {
+    val a = decTbl[encBuf[k].toU64()].toU32()
+    val b = decTbl[encBuf[k +% 1u64].toU64()].toU32()
+    val c2 = encBuf[k +% 2u64]
+    val c3 = encBuf[k +% 3u64]
+    val c = if (c2 == 61u8) { 0u32 } else { decTbl[c2.toU64()].toU32() }
+    val e = if (c3 == 61u8) { 0u32 } else { decTbl[c3.toU64()].toU32() }
+    decBuf[d] = ((a << 2) | (b >> 4)).truncU8()
+    d = d +% 1u64
+    if (c2 != 61u8) {
+      decBuf[d] = (((b & 15u32) << 4) | (c >> 2)).truncU8()
+      d = d +% 1u64
+    }
+    if (c3 != 61u8) {
+      decBuf[d] = (((c & 3u32) << 6) | e).truncU8()
+      d = d +% 1u64
+    }
+    k = k +% 4u64
+  }
+  fnvBytes(decBuf, d) ^ encLen
+}
+
+inline fun b64EncQuad(a: U32, enc12: &Buf<U32>): U32 {
+  val t = ((a & 255u32) << 16) | (a & 65280u32) | ((a >> 16) & 255u32)
+  enc12[((t >> 12) & 4095u32).toU64()] | (enc12[(t & 4095u32).toU64()] << 16)
+}
+
+inline fun b64DecQuad(q: U32, dec4: &Buf<U32>): U32 =
+  dec4[(q & 255u32).toU64()] |
+  dec4[256u64 +% ((q >> 8) & 255u32).toU64()] |
+  dec4[512u64 +% ((q >> 16) & 255u32).toU64()] |
+  dec4[768u64 +% (q >> 24).toU64()]
+
+fun benchBase64Optimized(
+  bb: &Atomic<U64>,
+  src: &Bytes,
+  enc12: &Buf<U32>,
+  dec4: &Buf<U32>,
+  encBuf: &mut Bytes,
+  decBuf: &mut Bytes
+): U64 {
+  val n = blackBoxU64(bb, B64_LEN)
+  val fullBlocks = n / 24u64
+  var i = 0u64
+  var j = 0u64
+  for (blk in 0u64 until fullBlocks) {
+    val w0 = src.loadLe64(i)
+    val w1 = src.loadLe64(i +% 8u64)
+    val w2 = src.loadLe64(i +% 16u64)
+
+    val e0 = b64EncQuad(w0.truncU32(), enc12)
+    val e1 = b64EncQuad((w0 >> 24).truncU32(), enc12)
+    encBuf.storeLe64(j, e0.toU64() | (e1.toU64() << 32))
+
+    val e2 = b64EncQuad(((w0 >> 48) | (w1 << 16)).truncU32(), enc12)
+    val e3 = b64EncQuad((w1 >> 8).truncU32(), enc12)
+    encBuf.storeLe64(j +% 8u64, e2.toU64() | (e3.toU64() << 32))
+
+    val e4 = b64EncQuad((w1 >> 32).truncU32(), enc12)
+    val e5 = b64EncQuad(((w1 >> 56) | (w2 << 8)).truncU32(), enc12)
+    encBuf.storeLe64(j +% 16u64, e4.toU64() | (e5.toU64() << 32))
+
+    val e6 = b64EncQuad((w2 >> 16).truncU32(), enc12)
+    val e7 = b64EncQuad((w2 >> 40).truncU32(), enc12)
+    encBuf.storeLe64(j +% 24u64, e6.toU64() | (e7.toU64() << 32))
+
+    i = i +% 24u64
+    j = j +% 32u64
+  }
+  while (i +% 3u64 <= n) decreases (n -% i) {
+    val r = src.loadLe32(i)
+    encBuf.storeLe32(j, b64EncQuad(r, enc12))
+    i = i +% 3u64
+    j = j +% 4u64
+  }
+  if (i < n) {
+    val b0 = src[i].toU32()
+    val b1 = if (i +% 1u64 < n) { src[i +% 1u64].toU32() } else { 0u32 }
+    val lo0 = enc12[(((b0 << 4) | (b1 >> 4)) & 4095u32).toU64()]
+    val c2 = if (i +% 1u64 < n) { enc12[((b1 & 15u32) << 2).toU64()] >> 8 } else { 61u32 }
+    encBuf.storeLe32(j, lo0 | (c2 << 16) | (61u32 << 24))
+    j = j +% 4u64
+  }
+
+  val encLen = j
+  val body = if (encLen >= 4u64) { encLen -% 4u64 } else { 0u64 }
+  val decBlocks = body >> 5
+  var d = 0u64
+  var k = 0u64
+  for (blk in 0u64 until decBlocks) {
+    val ew0 = encBuf.loadLe64(k)
+    val ew1 = encBuf.loadLe64(k +% 8u64)
+    val ew2 = encBuf.loadLe64(k +% 16u64)
+    val ew3 = encBuf.loadLe64(k +% 24u64)
+
+    val d0 = b64DecQuad(ew0.truncU32(), dec4)
+    val d1 = b64DecQuad((ew0 >> 32).truncU32(), dec4)
+    val d2 = b64DecQuad(ew1.truncU32(), dec4)
+    val dw0 = (d0 | (d1 << 24)).toU64() | (((d1 >> 8) | (d2 << 16)).toU64() << 32)
+    decBuf.storeLe64(d, dw0)
+
+    val d3 = b64DecQuad((ew1 >> 32).truncU32(), dec4)
+    val d4 = b64DecQuad(ew2.truncU32(), dec4)
+    val d5 = b64DecQuad((ew2 >> 32).truncU32(), dec4)
+    val dw1 = ((d2 >> 16) | (d3 << 8)).toU64() | ((d4 | (d5 << 24)).toU64() << 32)
+    decBuf.storeLe64(d +% 8u64, dw1)
+
+    val d6 = b64DecQuad(ew3.truncU32(), dec4)
+    val d7 = b64DecQuad((ew3 >> 32).truncU32(), dec4)
+    val dw2 = ((d5 >> 8) | (d6 << 16)).toU64() | (((d6 >> 16) | (d7 << 8)).toU64() << 32)
+    decBuf.storeLe64(d +% 16u64, dw2)
+
+    k = k +% 32u64
+    d = d +% 24u64
+  }
+  while (k < encLen) decreases (encLen -% k) {
+    val q = encBuf.loadLe32(k)
+    val c2 = (q >> 16) & 255u32
+    val c3 = q >> 24
+    val out3 = b64DecQuad(q, dec4)
+    decBuf.storeLe32(d, out3)
+    d = d +% 1u64
+    if (c2 != 61u32) { d = d +% 1u64 }
+    if (c3 != 61u32) { d = d +% 1u64 }
+    k = k +% 4u64
+  }
+  fnvBytes(decBuf, d) ^ encLen
+}
+
+// ============================================================================
+// 4. LZ77-style Hash Compression + Decompression (128 KiB structured text)
+// ============================================================================
+const LZ_LEN: U64 = 131072u64
+
+fun lzInit(): Bytes {
+  var buf = Bytes.withCapacity(LZ_LEN +% 64u64)
+  var id = 0u64
+  while (buf.len < LZ_LEN) decreases (LZ_LEN -% buf.len) {
+    var line = Bytes.withCapacity(80u64)
+    benchPushBytes(line, b"2026-12-03 INFO worker=")
+    pushDec2(line, id % 16u64)
+    benchPushBytes(line, b" status=ok latency=")
+    pushDec3(line, (id *% 37u64) % 250u64)
+    benchPushBytes(line, b"ms req=")
+    pushDec4(line, id % 1000u64)
+    line.push(10u8)
+    for (k in 0u64 until line.len) {
+      if (buf.len < LZ_LEN) { buf.push(line[k]) }
+    }
+    id = id +% 1u64
+  }
+  for (p in 0u64 until 32u64) { buf.push(0u8) }
+  buf
+}
+
+inline fun lzHash4(src: &Bytes, i: U64): U64 {
+  val v = src[i].toU32() | (src[i +% 1u64].toU32() << 8) |
+          (src[i +% 2u64].toU32() << 16) | (src[i +% 3u64].toU32() << 24)
+  ((v *% 2654435761u32) >> 20).toU64()
+}
+
+fun benchLzIdiomatic(
+  bb: &Atomic<U64>,
+  src: &Bytes,
+  cmp: &mut Bytes,
+  dec: &mut Bytes
+): U64 {
+  val n = blackBoxU64(bb, LZ_LEN)
+  var htab = [-1i32; 4096]
+  var out = 0u64
+  var i = 0u64
+  var litStart = 0u64
+  while (i +% 4u64 <= n) decreases (n -% i) {
+    val h = lzHash4(src, i)
+    val prev = htab[h]
+    htab[h] = i.truncI32()
+    var hit = false
+    if (prev >= 0i32) {
+      val pu = prev.truncU32().toU64()
+      if ((i -% pu) <= 65535u64 &&
+          src[pu] == src[i] && src[pu +% 1u64] == src[i +% 1u64] &&
+          src[pu +% 2u64] == src[i +% 2u64] && src[pu +% 3u64] == src[i +% 3u64]) {
+        while (litStart < i) decreases (i -% litStart) {
+          var run = i -% litStart
+          if (run > 128u64) { run = 128u64 }
+          cmp[out] = (run -% 1u64).truncU8()
+          out = out +% 1u64
+          for (k in 0u64 until run) {
+            cmp[out] = src[litStart +% k]
+            out = out +% 1u64
+          }
+          litStart = litStart +% run
+        }
+        var mlen = 4u64
+        while (mlen < 131u64 && i +% mlen < n && src[pu +% mlen] == src[i +% mlen]) decreases (131u64 -% mlen) {
+          mlen = mlen +% 1u64
+        }
+        val dist = i -% pu
+        cmp[out] = (128u64 +% (mlen -% 4u64)).truncU8()
+        cmp[out +% 1u64] = (dist & 255u64).truncU8()
+        cmp[out +% 2u64] = ((dist >> 8) & 255u64).truncU8()
+        out = out +% 3u64
+        i = i +% mlen
+        litStart = i
+        hit = true
+      }
+    }
+    if (!hit) { i = i +% 1u64 }
+  }
+  while (litStart < n) decreases (n -% litStart) {
+    var run = n -% litStart
+    if (run > 128u64) { run = 128u64 }
+    cmp[out] = (run -% 1u64).truncU8()
+    out = out +% 1u64
+    for (k in 0u64 until run) {
+      cmp[out] = src[litStart +% k]
+      out = out +% 1u64
+    }
+    litStart = litStart +% run
+  }
+
+  var d = 0u64
+  var p = 0u64
+  while (p < out) decreases (out -% p) {
+    val tag = cmp[p]
+    p = p +% 1u64
+    if (tag < 128u8) {
+      val run = tag.toU64() +% 1u64
+      for (k in 0u64 until run) {
+        dec[d] = cmp[p]
+        d = d +% 1u64
+        p = p +% 1u64
+      }
+    } else {
+      val mlen = (tag -% 128u8).toU64() +% 4u64
+      val dist = cmp[p].toU64() | (cmp[p +% 1u64].toU64() << 8)
+      p = p +% 2u64
+      val s = d -% dist
+      for (k in 0u64 until mlen) {
+        dec[d] = dec[s +% k]
+        d = d +% 1u64
+      }
+    }
+  }
+  (out *% 1000003u64) ^ fnvBytes(dec, d)
+}
+
+fun benchLzOptimized(
+  bb: &Atomic<U64>,
+  src: &Bytes,
+  cmp: &mut Bytes,
+  dec: &mut Bytes
+): U64 {
+  val n = blackBoxU64(bb, LZ_LEN)
+  var htab = [-1i32; 4096]
+  var out = 0u64
+  var i = 0u64
+  var litStart = 0u64
+  while (i +% 4u64 <= n) decreases (n -% i) {
+    val v = src.loadLe32(i)
+    val h = ((v *% 2654435761u32) >> 20).toU64()
+    val prev = htab[h]
+    htab[h] = i.truncI32()
+    var hit = false
+    if (prev >= 0i32) {
+      val pu = prev.truncU32().toU64()
+      if ((i -% pu) <= 65535u64 && src.loadLe32(pu) == v) {
+        while (litStart < i) decreases (i -% litStart) {
+          var run = i -% litStart
+          if (run > 128u64) { run = 128u64 }
+          cmp[out] = (run -% 1u64).truncU8()
+          out = out +% 1u64
+          cmp.sub(out, run).copyFrom(src.sub(litStart, run))
+          out = out +% run
+          litStart = litStart +% run
+        }
+        var mlen = 4u64
+        var maxLen = n -% i
+        if (maxLen > 131u64) { maxLen = 131u64 }
+        var matched = false
+        while (mlen +% 8u64 <= maxLen) decreases (maxLen -% mlen) {
+          val a = src.loadLe64(pu +% mlen)
+          val b = src.loadLe64(i +% mlen)
+          if (a != b) {
+            mlen = mlen +% (ctz(a ^ b) >> 3)
+            matched = true
+            break
+          }
+          mlen = mlen +% 8u64
+        }
+        if (!matched) {
+          while (mlen < maxLen && src[pu +% mlen] == src[i +% mlen]) decreases (maxLen -% mlen) {
+            mlen = mlen +% 1u64
+          }
+        }
+        val dist = i -% pu
+        cmp[out] = (128u64 +% (mlen -% 4u64)).truncU8()
+        cmp[out +% 1u64] = (dist & 255u64).truncU8()
+        cmp[out +% 2u64] = ((dist >> 8) & 255u64).truncU8()
+        out = out +% 3u64
+        i = i +% mlen
+        litStart = i
+        hit = true
+      }
+    }
+    if (!hit) { i = i +% 1u64 }
+  }
+  while (litStart < n) decreases (n -% litStart) {
+    var run = n -% litStart
+    if (run > 128u64) { run = 128u64 }
+    cmp[out] = (run -% 1u64).truncU8()
+    out = out +% 1u64
+    cmp.sub(out, run).copyFrom(src.sub(litStart, run))
+    out = out +% run
+    litStart = litStart +% run
+  }
+
+  var d = 0u64
+  var p = 0u64
+  while (p < out) decreases (out -% p) {
+    val tag = cmp[p]
+    p = p +% 1u64
+    if (tag < 128u8) {
+      val run = tag.toU64() +% 1u64
+      var k = 0u64
+      while (k < run) decreases (run -% k) {
+        dec.storeLe64(d +% k, cmp.loadLe64(p +% k))
+        k = k +% 8u64
+      }
+      d = d +% run
+      p = p +% run
+    } else {
+      val mlen = (tag -% 128u8).toU64() +% 4u64
+      val dist = cmp.loadLe16(p).toU64()
+      p = p +% 2u64
+      val s = d -% dist
+      if (dist >= 8u64) {
+        var k = 0u64
+        while (k < mlen) decreases (mlen -% k) {
+          dec.storeLe64(d +% k, dec.loadLe64(s +% k))
+          k = k +% 8u64
+        }
+        d = d +% mlen
+      } else {
+        for (k in 0u64 until mlen) {
+          dec[d] = dec[s +% k]
+          d = d +% 1u64
+        }
+      }
+    }
+  }
+  (out *% 1000003u64) ^ fnvBytes(dec, d)
+}
+
+// ============================================================================
+// 5. Arithmetic Expression Parser + Evaluator (5,000 expressions)
+// ============================================================================
+fun buildExprDataset(): Bytes {
+  var buf = Bytes.withCapacity(524288u64)
+  for (i in 0u64 until 5000u64) {
+    val a = 10u64 +% (i % 89u64)
+    val b = 3u64 +% (i % 19u64)
+    val c = 1u64 +% (i % 47u64)
+    val d = 2u64 +% (i % 7u64)
+    val e = 50u64 +% (i % 50u64)
+    val f = 1u64 +% (i % 29u64)
+    val g = 2u64 +% (i % 13u64)
+    val h = 11u64 +% (i % 37u64)
+    benchPushBytes(buf, b"((")
+    strFmtU64(buf, a)
+    buf.push(42u8)
+    strFmtU64(buf, b)
+    buf.push(45u8)
+    strFmtU64(buf, c)
+    benchPushBytes(buf, b")/")
+    strFmtU64(buf, d)
+    benchPushBytes(buf, b"+(")
+    strFmtU64(buf, e)
+    buf.push(45u8)
+    strFmtU64(buf, f)
+    benchPushBytes(buf, b")*")
+    strFmtU64(buf, g)
+    benchPushBytes(buf, b")-(")
+    strFmtU64(buf, h)
+    buf.push(43u8)
+    strFmtU64(buf, a)
+    benchPushBytes(buf, b")/(")
+    strFmtU64(buf, d)
+    benchPushBytes(buf, b"+1)\n")
+  }
+  buf
+}
+
+fun parseFactor(s: &Bytes, pos0: U64, len: U64): (I64, U64) decreases (len -% pos0, 0u64) {
+  if (pos0 >= len) { return (0i64, pos0) }
+  if (s[pos0] == 40u8) { // '('
+    val (v, p1) = parseExpr(s, pos0 +% 1u64, len)
+    val p2 = if (p1 < len && s[p1] == 41u8) { p1 +% 1u64 } else { p1 }
+    return (v, p2)
+  }
+  if (s[pos0] == 45u8) { // '-'
+    val (v, p1) = parseFactor(s, pos0 +% 1u64, len)
+    return (0i64 -% v, p1)
+  }
+  var v = 0i64
+  var p = pos0
+  while (p < len && s[p] >= 48u8 && s[p] <= 57u8) decreases (len -% p) {
+    v = v *% 10i64 +% (s[p] -% 48u8).toI64()
+    p = p +% 1u64
+  }
+  (v, p)
+}
+
+fun parseTerm(s: &Bytes, pos0: U64, len: U64): (I64, U64) decreases (len -% pos0, 1u64) {
+  val (v0, p0) = parseFactor(s, pos0, len)
+  var v = v0
+  var p = p0
+  while (p < len) decreases (len -% p) {
+    val op = s[p]
+    if (op == 42u8) { // '*'
+      val (rhs, p1) = parseFactor(s, p +% 1u64, len)
+      v = v *% rhs
+      p = p1
+    } else if (op == 47u8) { // '/'
+      val (rhs, p1) = parseFactor(s, p +% 1u64, len)
+      v = v / rhs
+      p = p1
+    } else {
+      break
+    }
+  }
+  (v, p)
+}
+
+fun parseExpr(s: &Bytes, pos0: U64, len: U64): (I64, U64) decreases (len -% pos0, 2u64) {
+  val (v0, p0) = parseTerm(s, pos0, len)
+  var v = v0
+  var p = p0
+  while (p < len) decreases (len -% p) {
+    val op = s[p]
+    if (op == 43u8) { // '+'
+      val (rhs, p1) = parseTerm(s, p +% 1u64, len)
+      v = v +% rhs
+      p = p1
+    } else if (op == 45u8) { // '-'
+      val (rhs, p1) = parseTerm(s, p +% 1u64, len)
+      v = v -% rhs
+      p = p1
+    } else {
+      break
+    }
+  }
+  (v, p)
+}
+
+fun benchExprIdiomatic(bb: &Atomic<U64>, buf: &Bytes): U64 {
+  val len = blackBoxU64(bb, buf.len)
+  var pos = 0u64
+  var sum = 0i64
+  while (pos < len) decreases (len -% pos) {
+    val (v, p1) = parseExpr(buf, pos, len)
+    sum = sum +% v +% 100000i64
+    pos = if (p1 < len && buf[p1] == 10u8) { p1 +% 1u64 } else { p1 }
+  }
+  sum.truncU64()
+}
+
+fun benchExprOptimized(bb: &Atomic<U64>, buf: &Bytes): U64 {
+  val n = blackBoxU64(bb, buf.len)
+  var vals = [0i64; 32]
+  var ops = [0u32; 32]
+  var i = 0u64
+  var sum = 0i64
+  var value = 0i64
+  var depth = 0u32
+  var top = 0u32
+  while (i < n) decreases (n -% i) {
+    var c = buf[i].toU32()
+    i = i +% 1u64
+    val d0 = c -% 48u32
+    if (d0 <= 9u32) {
+      value = d0.toI64()
+      while (i < n) decreases (n -% i) {
+        c = buf[i].toU32()
+        i = i +% 1u64
+        val digit = c -% 48u32
+        if (digit > 9u32) { break }
+        value = value *% 10i64 +% digit.toI64()
+      }
+      if ((c -% 48u32) <= 9u32) { c = 10u32 }
+    }
+    if (c == 40u32) { // '('
+      val slot = (depth & 31u32).toU64()
+      vals[slot] = value
+      ops[slot] = top
+      depth = depth +% 1u32
+      top = 40u32
+      value = 0i64
+    } else {
+      val high = (c == 42u32 || c == 47u32)
+      while (top != 0u32 && top != 40u32) decreases (depth) {
+        if (high && top != 42u32 && top != 47u32) { break }
+        depth = depth -% 1u32
+        val slot = (depth & 31u32).toU64()
+        val lhs = vals[slot]
+        value = if (top == 43u32) {
+          lhs +% value
+        } else if (top == 45u32) {
+          lhs -% value
+        } else if (top == 42u32) {
+          lhs *% value
+        } else {
+          lhs / value
+        }
+        top = ops[slot]
+      }
+      if (c == 41u32) { // ')'
+        depth = depth -% 1u32
+        top = ops[(depth & 31u32).toU64()]
+      } else if (c == 10u32) { // '\n'
+        sum = sum +% value +% 100000i64
+        value = 0i64
+        depth = 0u32
+        top = 0u32
+      } else {
+        val slot = (depth & 31u32).toU64()
+        vals[slot] = value
+        ops[slot] = top
+        depth = depth +% 1u32
+        top = c
+        value = 0i64
+      }
+    }
+  }
+  sum.truncU64()
+}
+
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  val (jsonBuf, jsonLen) = buildJsonDataset()
+  val (csvBuf, csvLen) = buildCsvDataset()
+  val (b64Src, b64Alpha, b64DecTbl, b64Enc12, b64Dec4) = b64Tables()
+  var b64Enc = Bytes.zeros(B64_ENC_LEN)
+  var b64Dec = Bytes.zeros(B64_LEN +% 32u64)
+  val lzSrc = lzInit()
+  var lzCmp = Bytes.zeros(LZ_LEN *% 2u64 +% 32u64)
+  var lzDec = Bytes.zeros(LZ_LEN +% 32u64)
+  val exprBuf = buildExprDataset()
+
+  benchRun(out, clock, bb, b"json_parse", b"idiomatic") { b -> benchJsonIdiomatic(b, jsonBuf, jsonLen) }
+  benchRun(out, clock, bb, b"json_parse", b"optimized") { b -> benchJsonOptimized(b, jsonBuf, jsonLen) }
+  benchRun(out, clock, bb, b"csv_parse", b"idiomatic") { b -> benchCsvIdiomatic(b, csvBuf, csvLen) }
+  benchRun(out, clock, bb, b"csv_parse", b"optimized") { b -> benchCsvOptimized(b, csvBuf, csvLen) }
+  benchRun(out, clock, bb, b"base64", b"idiomatic") { b -> benchBase64Idiomatic(b, b64Src, b64Alpha, b64DecTbl, b64Enc, b64Dec) }
+  benchRun(out, clock, bb, b"base64", b"optimized") { b -> benchBase64Optimized(b, b64Src, b64Enc12, b64Dec4, b64Enc, b64Dec) }
+  benchRun(out, clock, bb, b"lz_compress", b"idiomatic") { b -> benchLzIdiomatic(b, lzSrc, lzCmp, lzDec) }
+  benchRun(out, clock, bb, b"lz_compress", b"optimized") { b -> benchLzOptimized(b, lzSrc, lzCmp, lzDec) }
+  benchRun(out, clock, bb, b"expr_eval", b"idiomatic") { b -> benchExprIdiomatic(b, exprBuf) }
+  benchRun(out, clock, bb, b"expr_eval", b"optimized") { b -> benchExprOptimized(b, exprBuf) }
+}

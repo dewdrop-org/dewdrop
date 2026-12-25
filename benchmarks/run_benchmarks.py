@@ -69,10 +69,16 @@ ULTRAC = os.environ.get("ULTRAC") or shutil.which("ultrac") or (str(Path.home() 
 ULTRA_LIB_DIR = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
 KUJO = os.environ.get("KUJO") or shutil.which("kujo") or (str(Path.home() / ".local" / "bin" / "kujo") if (Path.home() / ".local" / "bin" / "kujo").is_file() else "kujo")
 K1 = os.environ.get("K1") or shutil.which("k1") or (str(Path.home() / ".local" / "bin" / "k1") if (Path.home() / ".local" / "bin" / "k1").is_file() else "k1")
+CLEVER = (
+    os.environ.get("CLEVER")
+    or shutil.which("clever")
+    or (str(Path.home() / ".clever" / "bin" / "clever") if (Path.home() / ".clever" / "bin" / "clever").is_file() else None)
+    or (str(Path.home() / ".local" / "bin" / "clever") if (Path.home() / ".local" / "bin" / "clever").is_file() else "clever")
+)
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "dew", "dew_cc"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
@@ -83,6 +89,7 @@ LANG_LABELS = {
     "ultra": "UltraLang",
     "kujo": "Kujo",
     "k1": "k1",
+    "clever": "CleverLang",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
 }
@@ -91,6 +98,7 @@ BLOOD_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
 ULTRA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
 KUJO_SUPPORTED_TARGETS = {"x86_64"}
 K1_SUPPORTED_TARGETS = {"x86_64"}
+CLEVER_SUPPORTED_TARGETS = {"x86_64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -554,6 +562,62 @@ def build_k1(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     return out, ms, out.stat().st_size
 
 
+def _clever_cc_wrapper(base: Path, target: str) -> Path:
+    cc_bin = shlex.quote(CLANG)
+    march = "-march=x86-64-v3 " if target == "x86_64" else ""
+    wrapper = base / f".clever-cc-{target}.sh"
+    script = (
+        "#!/bin/sh\n"
+        "is_compile=0\n"
+        "for arg in \"$@\"; do\n"
+        "  if [ \"$arg\" = \"-c\" ]; then is_compile=1; break; fi\n"
+        "done\n"
+        "if [ \"$is_compile\" = \"1\" ]; then\n"
+        f"  exec {cc_bin} {march}-fno-math-errno \"$@\"\n"
+        "else\n"
+        f"  exec {cc_bin} {march}-fno-math-errno \"$@\" -lm\n"
+        "fi\n"
+    )
+    with _WRAPPER_LOCK:
+        base.mkdir(parents=True, exist_ok=True)
+        _write_exec_script_if_changed(wrapper, script)
+    return wrapper
+
+
+def build_clever(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in CLEVER_SUPPORTED_TARGETS:
+        raise RuntimeError(f"CleverLang benchmark runner does not support target {target!r} (supported: {sorted(CLEVER_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "clever" / f"{suite_id}.clvr"
+    common = BENCH_DIR / "clever" / "bench_common.clvr"
+    base = (BUILD_DIR / target / "clever") if target != "x86_64" else (BUILD_DIR / "clever")
+    pkg_dir = base / f"{suite_id}_pkg"
+    src_dir = pkg_dir / "src"
+    out_dir = base / f"{suite_id}_out"
+    out = base / suite_id
+    src_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "clever.toml").write_text('[package]\nname = "bench"\n', encoding="utf-8")
+    shutil.copy2(common, src_dir / "bench_common.clvr")
+    shutil.copy2(src, src_dir / "main.clvr")
+    cc_wrapper = _clever_cc_wrapper(base, target)
+    env = os.environ.copy()
+    env["CLEVER_CC"] = str(cc_wrapper)
+    cmd = [CLEVER, "build", str(pkg_dir), "--release", "--no-cache", "--no-lock", "--via-c", "-o", str(out_dir)]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"CleverLang build failed for {suite_id} ({target}):\n"
+            f"{proc.stdout.decode('utf-8', errors='replace')}\n"
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+    built = out_dir / "bench"
+    shutil.copy2(built, out)
+    out.chmod(0o755)
+    return out, ms, out.stat().st_size
+
+
 def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
     base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
@@ -735,6 +799,7 @@ def generate_markdown(data: dict) -> str:
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target macos-arm64`, zero-libc Mach-O)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
+            "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
         }
@@ -749,6 +814,7 @@ def generate_markdown(data: dict) -> str:
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-arm64`, static zero-libc)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
+            "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -763,6 +829,7 @@ def generate_markdown(data: dict) -> str:
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-riscv64`, static zero-libc RV64)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
+            "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -777,6 +844,7 @@ def generate_markdown(data: dict) -> str:
             "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-x86_64`, zero-libc, soft-float `std/float64`)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (`kujo run`, bytecode VM)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (`k1 build --optimize`, `cpu = \"x86-64-v3\"`, LLVM)",
+            "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (`clever build --release --via-c`, `clang -O3 -march=x86-64-v3 -fno-math-errno`, ThinLTO)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -810,7 +878,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -991,8 +1059,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1477,6 +1545,7 @@ def main():
             "ultra": ULTRAC,
             "kujo": KUJO,
             "k1": K1,
+            "clever": CLEVER,
         }
         selected_langs = [
             l for l in ALL_LANGS
@@ -1485,6 +1554,7 @@ def main():
             and (l != "ultra" or args.target in ULTRA_SUPPORTED_TARGETS)
             and (l != "kujo" or args.target in KUJO_SUPPORTED_TARGETS)
             and (l != "k1" or args.target in K1_SUPPORTED_TARGETS)
+            and (l != "clever" or args.target in CLEVER_SUPPORTED_TARGETS)
             and (l not in optional_bins or shutil.which(optional_bins[l]) or Path(optional_bins[l]).is_file())
         ]
 
@@ -1494,6 +1564,7 @@ def main():
     ultra_version = "ultralang v0.83.0" if "ultra" in selected_langs else "unknown"
     kujo_version = get_tool_version([KUJO, "--version"]) if "kujo" in selected_langs else "unknown"
     k1_version = get_tool_version([K1, "--version"]) if "k1" in selected_langs else "unknown"
+    clever_version = get_tool_version([CLEVER, "--version"]) if "clever" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1516,6 +1587,7 @@ def main():
             "ultra_version": ultra_version,
             "kujo_version": kujo_version,
             "k1_version": k1_version,
+            "clever_version": clever_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -1548,6 +1620,8 @@ def main():
             exe, ms, sz = build_kujo(sid, args.target)
         elif lang == "k1":
             exe, ms, sz = build_k1(sid, args.target)
+        elif lang == "clever":
+            exe, ms, sz = build_clever(sid, args.target)
         elif lang == "dew_cc":
             exe, ms, sz = build_dew_cc(sid, args.target)
         else:

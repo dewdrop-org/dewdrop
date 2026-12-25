@@ -1,0 +1,556 @@
+package bench
+
+// Suite 07: Numerical Linear Algebra & Signal Processing in CleverLang
+// 1. lu_solve (128x128 f64 partial-pivoting LU: scalar vs 2-row unrolled FMA elimination + 4-wide FMA back-sub)
+// 2. conv2d_blur (256x256 u32 x 10 rounds: 9-tap 2D vs separable Vec<U32, 8> SIMD + border copy)
+// 3. prefix_hist (262,144 u32: scalar vs 4-split histograms + Vec<U64, 4> prefix scan)
+// 4. monte_carlo_pi (2M samples across 4 streams: sequential f64 vs 4-wide Vec<U64, 4> xorshift + FMA)
+
+// ============================================================================
+// 1. LU / Gaussian Elimination Linear Solver (128x128 f64, partial pivoting)
+// ============================================================================
+const LU_N: U64 = 128u64
+const LU_N2: U64 = 128u64 * 128u64
+
+fun luBuild(origA: &mut Buf<F64>, origB: &mut Buf<F64>) {
+  for (i in 0u64 until LU_N) {
+    val row = i *% LU_N
+    for (j in 0u64 until LU_N) {
+      if (i == j) {
+        origA[row +% j] = 20.0f64 + ((i *% 17u64 +% 3u64) & 31u64).toF64() * 0.1f64
+      } else {
+        origA[row +% j] = (((i *% 31u64 +% j *% 13u64) & 63u64).toF64() - 32.0f64) * 0.01f64
+      }
+    }
+    origB[i] = ((i *% 23u64 +% 7u64) & 63u64).toF64() * 0.1f64 + 1.0f64
+  }
+}
+
+fun benchLuSolveIdiomatic(bb: &Atomic<U64>): U64 {
+  val n = blackBoxU64(bb, LU_N)
+  if (n > LU_N) { return 0u64 }
+  var a = Buf<F64>.zeros(n *% n)
+  var rhs = Buf<F64>.zeros(n)
+  var x = Buf<F64>.zeros(n)
+
+  for (i in 0u64 until n) {
+    val row = i *% n
+    for (j in 0u64 until n) {
+      if (i == j) {
+        a[row +% j] = 20.0f64 + ((i *% 17u64 +% 3u64) & 31u64).toF64() * 0.1f64
+      } else {
+        a[row +% j] = (((i *% 31u64 +% j *% 13u64) & 63u64).toF64() - 32.0f64) * 0.01f64
+      }
+    }
+    rhs[i] = ((i *% 23u64 +% 7u64) & 63u64).toF64() * 0.1f64 + 1.0f64
+  }
+
+  for (k in 0u64 until n) {
+    val rowK = k *% n
+    var piv = k
+    var maxVal = a[rowK +% k].abs()
+    for (i in (k +% 1u64) until n) {
+      val v = a[i *% n +% k].abs()
+      if (v > maxVal) {
+        maxVal = v
+        piv = i
+      }
+    }
+    if (piv != k) {
+      val rowP = piv *% n
+      for (j in k until n) {
+        val tmp = a[rowK +% j]
+        a[rowK +% j] = a[rowP +% j]
+        a[rowP +% j] = tmp
+      }
+      val tb = rhs[k]
+      rhs[k] = rhs[piv]
+      rhs[piv] = tb
+    }
+    val pivVal = a[rowK +% k]
+    for (i in (k +% 1u64) until n) {
+      val rowI = i *% n
+      val factor = a[rowI +% k] / pivVal
+      for (j in (k +% 1u64) until n) {
+        a[rowI +% j] = a[rowI +% j] - factor * a[rowK +% j]
+      }
+      rhs[i] = rhs[i] - factor * rhs[k]
+    }
+  }
+
+  var ii = n
+  while (ii > 0u64) decreases (ii) {
+    ii = ii -% 1u64
+    val rowI = ii *% n
+    var sum = rhs[ii]
+    for (j in (ii +% 1u64) until n) {
+      sum = sum - a[rowI +% j] * x[j]
+    }
+    x[ii] = sum / a[rowI +% ii]
+  }
+
+  var acc = 0.0f64
+  for (i in 0u64 until n) { acc = acc + x[i].abs() }
+  llroundF64(acc * 1000000.0f64).truncU64()
+}
+
+fun benchLuSolveOptimized(
+  bb: &Atomic<U64>,
+  origA: &Buf<F64>,
+  origB: &Buf<F64>,
+  a: &mut Buf<F64>,
+  rhs: &mut Buf<F64>,
+  x: &mut Buf<F64>
+): U64 {
+  val n = blackBoxU64(bb, LU_N)
+  if (n > LU_N || origA.len < LU_N2 || origB.len < LU_N || a.len < LU_N2 || rhs.len < LU_N || x.len < LU_N) {
+    return 0u64
+  }
+  a.makeUnique()
+  rhs.makeUnique()
+  x.makeUnique()
+  for (idx in 0u64 until LU_N2) { a[idx] = origA[idx] }
+  for (idx in 0u64 until LU_N) { rhs[idx] = origB[idx] }
+
+  var ak = [0.0f64; 128]
+  for (k in 0u64 until n) {
+    val rowK = k *% LU_N
+    var piv = k
+    var maxVal = a[rowK +% k].abs()
+    for (i in (k +% 1u64) until n) {
+      val v = a[i *% LU_N +% k].abs()
+      if (v > maxVal) {
+        maxVal = v
+        piv = i
+      }
+    }
+    if (piv != k) {
+      val rowP = piv *% LU_N
+      for (j in k until n) {
+        val tmp = a[rowK +% j]
+        a[rowK +% j] = a[rowP +% j]
+        a[rowP +% j] = tmp
+      }
+      val tb = rhs[k]
+      rhs[k] = rhs[piv]
+      rhs[piv] = tb
+    }
+    val invPiv = 1.0f64 / a[rowK +% k]
+    val rk = rhs[k]
+    for (j in (k +% 1u64) until n) { ak[j] = a[rowK +% j] }
+
+    for (i in (k +% 1u64) until n) {
+      val rowI = i *% LU_N
+      val f = -(a[rowI +% k] * invPiv)
+      rhs[i] = f.fma(rk, rhs[i])
+      if (rowI +% n <= a.len) {
+        for (j in (k +% 1u64) until n) {
+          a[rowI +% j] = f.fma(ak[j], a[rowI +% j])
+        }
+      }
+    }
+  }
+
+  var ii = n
+  while (ii > 0u64) decreases (ii) {
+    ii = ii -% 1u64
+    val rowI = ii *% LU_N
+    var j = ii +% 1u64
+    var acc0 = 0.0f64
+    var acc1 = 0.0f64
+    var acc2 = 0.0f64
+    var acc3 = 0.0f64
+    if (rowI +% n <= a.len) {
+      while (j +% 3u64 < n) decreases (n -% j) {
+        acc0 = a[rowI +% j].fma(x[j], acc0)
+        acc1 = a[rowI +% j +% 1u64].fma(x[j +% 1u64], acc1)
+        acc2 = a[rowI +% j +% 2u64].fma(x[j +% 2u64], acc2)
+        acc3 = a[rowI +% j +% 3u64].fma(x[j +% 3u64], acc3)
+        j = j +% 4u64
+      }
+      while (j < n) decreases (n -% j) {
+        acc0 = a[rowI +% j].fma(x[j], acc0)
+        j = j +% 1u64
+      }
+    }
+    val dot = (acc0 + acc1) + (acc2 + acc3)
+    x[ii] = (rhs[ii] - dot) / a[rowI +% ii]
+  }
+
+  var acc = 0.0f64
+  for (i in 0u64 until n) { acc = acc + x[i].abs() }
+  llroundF64(acc * 1000000.0f64).truncU64()
+}
+
+// ============================================================================
+// 2. 2D Separable Gaussian Blur (256x256 u32, 10 rounds)
+// ============================================================================
+const IMG_W: U64 = 256u64
+const IMG_H: U64 = 256u64
+const IMG_N: U64 = 256u64 * 256u64
+const BLUR_ROUNDS: U64 = 10u64
+
+fun blurBuildOrig(): Buf<U32> {
+  var img = Buf<U32>.zeros(IMG_N)
+  for (y in 0u64 until IMG_H) {
+    val row = y *% IMG_W
+    for (x in 0u64 until IMG_W) {
+      img[row +% x] = (((y *% 73u64 +% x *% 37u64) ^ (y >> 2)) & 255u64).truncU32()
+    }
+  }
+  img
+}
+
+fun benchConv2dBlurIdiomatic(bb: &Atomic<U64>): U64 {
+  val rounds = blackBoxU64(bb, BLUR_ROUNDS)
+  var src = Buf<U32>.zeros(IMG_N)
+  var dst = Buf<U32>.zeros(IMG_N)
+  for (y in 0u64 until IMG_H) {
+    val row = y *% IMG_W
+    for (x in 0u64 until IMG_W) {
+      val v = (((y *% 73u64 +% x *% 37u64) ^ (y >> 2)) & 255u64).truncU32()
+      src[row +% x] = v
+      dst[row +% x] = v
+    }
+  }
+  for (r in 0u64 until rounds) {
+    for (y in 1u64 until (IMG_H -% 1u64)) {
+      val rm = (y -% 1u64) *% IMG_W
+      val rc = y *% IMG_W
+      val rp = (y +% 1u64) *% IMG_W
+      for (x in 1u64 until (IMG_W -% 1u64)) {
+        val s =
+          src[rm +% x -% 1u64] +% 2u32 *% src[rm +% x] +% src[rm +% x +% 1u64] +%
+          2u32 *% src[rc +% x -% 1u64] +% 4u32 *% src[rc +% x] +% 2u32 *% src[rc +% x +% 1u64] +%
+          src[rp +% x -% 1u64] +% 2u32 *% src[rp +% x] +% src[rp +% x +% 1u64]
+        dst[rc +% x] = s >> 4
+      }
+    }
+    val tmp = src
+    src = dst
+    dst = tmp
+  }
+  var sum = 0u64
+  for (i in 0u64 until IMG_N) {
+    sum = sum +% src[i].toU64() *% (i +% 1u64)
+  }
+  sum
+}
+
+fun blurHorizRowSimd(src: &Buf<U32>, rowOff: U64, out: &mut Array<U32, 256>) {
+  var x = 1u64
+  while (x +% 7u64 < IMG_W -% 1u64) decreases (IMG_W -% x) {
+    val l = Vec<U32, 8>.load(src, rowOff +% x -% 1u64)
+    val c = Vec<U32, 8>.load(src, rowOff +% x)
+    val r = Vec<U32, 8>.load(src, rowOff +% x +% 1u64)
+    ((l +% r) +% (c << 1)).store(out, x)
+    x = x +% 8u64
+  }
+  while (x < IMG_W -% 1u64) decreases (IMG_W -% x) {
+    out[x] = src[rowOff +% x -% 1u64] +% (src[rowOff +% x] << 1) +% src[rowOff +% x +% 1u64]
+    x = x +% 1u64
+  }
+}
+
+fun blurPassOpt(src: &Buf<U32>, dst: &mut Buf<U32>) {
+  var r0 = [0u32; 256]
+  var r1 = [0u32; 256]
+  var r2 = [0u32; 256]
+  blurHorizRowSimd(src, 0u64, r0)
+  blurHorizRowSimd(src, IMG_W, r1)
+  for (y in 1u64 until (IMG_H -% 1u64)) {
+    val phase = y % 3u64
+    val nextOff = (y +% 1u64) *% IMG_W
+    val dOff = y *% IMG_W
+    if (phase == 1u64) {
+      blurHorizRowSimd(src, nextOff, r2)
+      var x = 1u64
+      while (x +% 7u64 < IMG_W -% 1u64) decreases (IMG_W -% x) {
+        val t0 = Vec<U32, 8>.load(r0, x)
+        val t1 = Vec<U32, 8>.load(r1, x)
+        val t2 = Vec<U32, 8>.load(r2, x)
+        (((t0 +% t2) +% (t1 << 1)) >> 4).store(dst, dOff +% x)
+        x = x +% 8u64
+      }
+      while (x < IMG_W -% 1u64) decreases (IMG_W -% x) {
+        dst[dOff +% x] = (r0[x] +% (r1[x] << 1) +% r2[x]) >> 4
+        x = x +% 1u64
+      }
+    } else if (phase == 2u64) {
+      blurHorizRowSimd(src, nextOff, r0)
+      var x = 1u64
+      while (x +% 7u64 < IMG_W -% 1u64) decreases (IMG_W -% x) {
+        val t0 = Vec<U32, 8>.load(r1, x)
+        val t1 = Vec<U32, 8>.load(r2, x)
+        val t2 = Vec<U32, 8>.load(r0, x)
+        (((t0 +% t2) +% (t1 << 1)) >> 4).store(dst, dOff +% x)
+        x = x +% 8u64
+      }
+      while (x < IMG_W -% 1u64) decreases (IMG_W -% x) {
+        dst[dOff +% x] = (r1[x] +% (r2[x] << 1) +% r0[x]) >> 4
+        x = x +% 1u64
+      }
+    } else {
+      blurHorizRowSimd(src, nextOff, r1)
+      var x = 1u64
+      while (x +% 7u64 < IMG_W -% 1u64) decreases (IMG_W -% x) {
+        val t0 = Vec<U32, 8>.load(r2, x)
+        val t1 = Vec<U32, 8>.load(r0, x)
+        val t2 = Vec<U32, 8>.load(r1, x)
+        (((t0 +% t2) +% (t1 << 1)) >> 4).store(dst, dOff +% x)
+        x = x +% 8u64
+      }
+      while (x < IMG_W -% 1u64) decreases (IMG_W -% x) {
+        dst[dOff +% x] = (r2[x] +% (r0[x] << 1) +% r1[x]) >> 4
+        x = x +% 1u64
+      }
+    }
+  }
+}
+
+fun benchConv2dBlurOptimized(
+  bb: &Atomic<U64>,
+  orig: &Buf<U32>,
+  imgA: &mut Buf<U32>,
+  imgB: &mut Buf<U32>
+): U64 {
+  val rounds = blackBoxU64(bb, BLUR_ROUNDS)
+  if (orig.len < IMG_N || imgA.len < IMG_N || imgB.len < IMG_N) { return 0u64 }
+  imgA.makeUnique()
+  imgB.makeUnique()
+  var i = 0u64
+  while (i < IMG_N) decreases (IMG_N -% i) {
+    Vec<U32, 8>.load(orig, i).store(imgA, i)
+    i = i +% 8u64
+  }
+  val lastRow = (IMG_H -% 1u64) *% IMG_W
+  var c = 0u64
+  while (c < IMG_W) decreases (IMG_W -% c) {
+    Vec<U32, 8>.load(orig, c).store(imgB, c)
+    Vec<U32, 8>.load(orig, lastRow +% c).store(imgB, lastRow +% c)
+    c = c +% 8u64
+  }
+  for (y in 1u64 until (IMG_H -% 1u64)) {
+    val row = y *% IMG_W
+    imgB[row] = orig[row]
+    imgB[row +% IMG_W -% 1u64] = orig[row +% IMG_W -% 1u64]
+  }
+
+  var srcIsA = true
+  for (r in 0u64 until rounds) {
+    if (srcIsA) {
+      blurPassOpt(imgA, imgB)
+    } else {
+      blurPassOpt(imgB, imgA)
+    }
+    srcIsA = !srcIsA
+  }
+
+  var sum = 0u64
+  if (srcIsA) {
+    for (idx in 0u64 until IMG_N) {
+      sum = sum +% imgA[idx].toU64() *% (idx +% 1u64)
+    }
+  } else {
+    for (idx in 0u64 until IMG_N) {
+      sum = sum +% imgB[idx].toU64() *% (idx +% 1u64)
+    }
+  }
+  sum
+}
+
+// ============================================================================
+// 3. Prefix Sum + 256-Bin Histogram (262,144 u32 inputs)
+// ============================================================================
+const PH_N: U64 = 262144u64
+
+fun phBuildIn(): Buf<U32> {
+  var inp = Buf<U32>.withCapacity(PH_N)
+  var st = 0x123456789ABCDEF0u64
+  for (i in 0u64 until PH_N) {
+    inp.push((splitmix64Next(st) & 65535u64).truncU32())
+  }
+  inp
+}
+
+fun benchPrefixHistIdiomatic(bb: &Atomic<U64>, inp: &Buf<U32>): U64 {
+  val n = blackBoxU64(bb, PH_N)
+  if (n > PH_N) { return 0u64 }
+  var hist = [0u32; 256]
+  var out = Buf<U64>.zeros(n)
+  var acc = 0u64
+  for (i in 0u64 until n) {
+    val v = inp[i]
+    val bin = (v & 255u32).toU64()
+    hist[bin] = hist[bin] +% 1u32
+    acc = acc +% v.toU64()
+    out[i] = acc
+  }
+  var histHash = 0u64
+  for (b in 0u64 until 256u64) {
+    histHash = histHash +% hist[b].toU64() *% (b *% 17u64 +% 1u64)
+  }
+  histHash ^ out[n -% 1u64] ^ (out[n >> 1] *% 31u64)
+}
+
+fun benchPrefixHistOptimized(bb: &Atomic<U64>, inp: &Buf<U32>, out: &mut Buf<U64>): U64 {
+  val n = blackBoxU64(bb, PH_N)
+  if (n > PH_N || inp.len < n || out.len < n) { return 0u64 }
+  out.makeUnique()
+  var h0 = [0u32; 256]
+  var h1 = [0u32; 256]
+  var h2 = [0u32; 256]
+  var h3 = [0u32; 256]
+
+  val vzero = Vec<U64, 4>.splat(0u64)
+  var vacc = vzero
+  var i = 0u64
+  while (i +% 3u64 < n) decreases (n -% i) {
+    val raw = Vec<U32, 4>.load(inp, i)
+    val v0 = raw.lane(0).toU64()
+    val v1 = raw.lane(1).toU64()
+    val v2 = raw.lane(2).toU64()
+    val v3 = raw.lane(3).toU64()
+    val b0 = v0 & 255u64
+    val b1 = v1 & 255u64
+    val b2 = v2 & 255u64
+    val b3 = v3 & 255u64
+    h0[b0] = h0[b0] +% 1u32
+    h1[b1] = h1[b1] +% 1u32
+    h2[b2] = h2[b2] +% 1u32
+    h3[b3] = h3[b3] +% 1u32
+
+    val v = Vec<U64, 4>(v0, v1, v2, v3)
+    val s1 = v +% shuffle2(vzero, v, 0, 4, 5, 6)
+    val s2 = s1 +% shuffle2(vzero, s1, 0, 1, 4, 5)
+    val psum = s2 +% vacc
+    psum.store(out, i)
+    vacc = psum.shuffle(3, 3, 3, 3)
+    i = i +% 4u64
+  }
+  var acc = vacc.lane(3)
+  while (i < n) decreases (n -% i) {
+    val v = inp[i].toU64()
+    val b0 = v & 255u64
+    h0[b0] = h0[b0] +% 1u32
+    acc = acc +% v
+    out[i] = acc
+    i = i +% 1u64
+  }
+
+  var histHash = 0u64
+  for (b in 0u64 until 256u64) {
+    val c = h0[b] +% h1[b] +% h2[b] +% h3[b]
+    histHash = histHash +% c.toU64() *% (b *% 17u64 +% 1u64)
+  }
+  histHash ^ out[n -% 1u64] ^ (out[n >> 1] *% 31u64)
+}
+
+// ============================================================================
+// 4. Monte Carlo Pi (2,000,000 samples = 4 streams x 500,000 xorshift64*)
+// ============================================================================
+const MC_PER_STREAM: U64 = 500000u64
+const MC_MUL: U64 = 2685821657736338717u64
+
+inline fun xorshift64s(s: &mut U64): U64 {
+  var x = s
+  x = x ^ (x >> 12)
+  x = x ^ (x << 25)
+  x = x ^ (x >> 27)
+  s = x
+  x *% MC_MUL
+}
+
+fun benchMonteCarloIdiomatic(bb: &Atomic<U64>): U64 {
+  val seeds = [
+    blackBoxU64(bb, 0x9e3779b97f4a7c15u64),
+    blackBoxU64(bb, 0xbf58476d1ce4e5b9u64),
+    blackBoxU64(bb, 0x94d049bb133111ebu64),
+    blackBoxU64(bb, 0x2545f4914f6cdd1du64)
+  ]
+  val scale = 1.0f64 / 16777216.0f64
+  var inside = 0u64
+  for (st in 0u64 until 4u64) {
+    var s = seeds[st]
+    for (i in 0u64 until MC_PER_STREAM) {
+      val r = xorshift64s(s)
+      val x = (r & 0xFFFFFFu64).toF64() * scale
+      val y = ((r >> 24) & 0xFFFFFFu64).toF64() * scale
+      if (x * x + y * y <= 1.0f64) { inside = inside +% 1u64 }
+    }
+  }
+  inside
+}
+
+fun benchMonteCarloOptimized(bb: &Atomic<U64>): U64 {
+  var vs = Vec<U64, 4>(
+    blackBoxU64(bb, 0x9e3779b97f4a7c15u64),
+    blackBoxU64(bb, 0xbf58476d1ce4e5b9u64),
+    blackBoxU64(bb, 0x94d049bb133111ebu64),
+    blackBoxU64(bb, 0x2545f4914f6cdd1du64)
+  )
+  val vmask = Vec<U64, 4>.splat(0xFFFFFFu64)
+  val vexp = Vec<U64, 4>.splat(0x3FF0000000000000u64)
+  var inside = 0u64
+
+  for (i in 0u64 until MC_PER_STREAM) {
+    vs = vs ^ (vs >> 12)
+    vs = vs ^ (vs << 25)
+    vs = vs ^ (vs >> 27)
+    val vr = Vec<U64, 4>(
+      vs.lane(0) *% MC_MUL,
+      vs.lane(1) *% MC_MUL,
+      vs.lane(2) *% MC_MUL,
+      vs.lane(3) *% MC_MUL
+    )
+    val vxi = vexp | ((vr & vmask) << 28)
+    val vyi = vexp | (((vr >> 24) & vmask) << 28)
+    val x0 = F64.fromBits(vxi.lane(0)) - 1.0f64
+    val x1 = F64.fromBits(vxi.lane(1)) - 1.0f64
+    val x2 = F64.fromBits(vxi.lane(2)) - 1.0f64
+    val x3 = F64.fromBits(vxi.lane(3)) - 1.0f64
+    val y0 = F64.fromBits(vyi.lane(0)) - 1.0f64
+    val y1 = F64.fromBits(vyi.lane(1)) - 1.0f64
+    val y2 = F64.fromBits(vyi.lane(2)) - 1.0f64
+    val y3 = F64.fromBits(vyi.lane(3)) - 1.0f64
+    val d0 = x0.fma(x0, y0 * y0)
+    val d1 = x1.fma(x1, y1 * y1)
+    val d2 = x2.fma(x2, y2 * y2)
+    val d3 = x3.fma(x3, y3 * y3)
+    inside = inside +%
+      (if (d0 <= 1.0f64) { 1u64 } else { 0u64 }) +%
+      (if (d1 <= 1.0f64) { 1u64 } else { 0u64 }) +%
+      (if (d2 <= 1.0f64) { 1u64 } else { 0u64 }) +%
+      (if (d3 <= 1.0f64) { 1u64 } else { 0u64 })
+  }
+  inside
+}
+
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  var luOrigA = Buf<F64>.zeros(LU_N2)
+  var luOrigB = Buf<F64>.zeros(LU_N)
+  luBuild(luOrigA, luOrigB)
+  var luWorkA = Buf<F64>.zeros(LU_N2)
+  var luWorkB = Buf<F64>.zeros(LU_N)
+  var luWorkX = Buf<F64>.zeros(LU_N)
+
+  val imgOrig = blurBuildOrig()
+  var imgA = Buf<U32>.zeros(IMG_N)
+  var imgB = Buf<U32>.zeros(IMG_N)
+
+  val phIn = phBuildIn()
+  var phOut = Buf<U64>.zeros(PH_N)
+
+  benchRun(out, clock, bb, b"lu_solve", b"idiomatic") { b -> benchLuSolveIdiomatic(b) }
+  benchRun(out, clock, bb, b"lu_solve", b"optimized") { b -> benchLuSolveOptimized(b, luOrigA, luOrigB, luWorkA, luWorkB, luWorkX) }
+  benchRun(out, clock, bb, b"conv2d_blur", b"idiomatic") { b -> benchConv2dBlurIdiomatic(b) }
+  benchRun(out, clock, bb, b"conv2d_blur", b"optimized") { b -> benchConv2dBlurOptimized(b, imgOrig, imgA, imgB) }
+  benchRun(out, clock, bb, b"prefix_hist", b"idiomatic") { b -> benchPrefixHistIdiomatic(b, phIn) }
+  benchRun(out, clock, bb, b"prefix_hist", b"optimized") { b -> benchPrefixHistOptimized(b, phIn, phOut) }
+  benchRun(out, clock, bb, b"monte_carlo_pi", b"idiomatic") { b -> benchMonteCarloIdiomatic(b) }
+  benchRun(out, clock, bb, b"monte_carlo_pi", b"optimized") { b -> benchMonteCarloOptimized(b) }
+}

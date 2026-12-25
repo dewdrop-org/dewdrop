@@ -1,0 +1,713 @@
+package bench
+
+// Suite 4: Sorting & Search in CleverLang
+// 1. sort_u64 (1M u64 — idiomatic introsort vs 2-level L1-blocked 8-bit MSD radix sort + insertion sort)
+// 2. sort_u32 (1M u32 — idiomatic introsort vs 4-pass 8-bit LSD radix sort)
+// 3. binary_search (100k queries into 1M sorted u64 — 3-way branching vs single-query branchless select/CMOV)
+// 4. string_search (512 KiB log corpus x 16 patterns — scalar first-byte scan vs 4x-unrolled 128B Vec<U8,32> first+last prefilter)
+
+const SORT_N: U64 = 1_000_000u64
+const QUERY_N: U64 = 100_000u64
+const TEXT_LEN: U64 = 524_288u64
+
+// ============================================================================
+// Initialization
+// ============================================================================
+fun sortInit(): (Buf<U64>, Buf<U32>, Buf<U64>, Buf<U64>) {
+  var srcU64 = Buf<U64>.zeros(SORT_N)
+  var srcU32 = Buf<U32>.zeros(SORT_N)
+  var st = 0x123456789ABCDEF0u64
+  for (i in 0u64 until SORT_N) {
+    val v = splitmix64Next(st)
+    srcU64[i] = v
+    srcU32[i] = v.truncU32()
+  }
+
+  var sorted = Buf<U64>.zeros(SORT_N)
+  var tmp = Buf<U64>.zeros(SORT_N)
+  sorted.sub(0u64, SORT_N).copyFrom(srcU64.sub(0u64, SORT_N))
+
+  var fromSorted = true
+  var shift = 0u64
+  while (shift < 64u64) decreases (64u64 -% shift) {
+    var cnt = [0u64; 256]
+    if (fromSorted) {
+      for (i in 0u64 until SORT_N) {
+        val b = (sorted[i] >> shift) & 255u64
+        cnt[b] = cnt[b] +% 1u64
+      }
+      var sum = 0u64
+      for (b in 0u64 until 256u64) {
+        val c = cnt[b]; cnt[b] = sum; sum = sum +% c
+      }
+      for (i in 0u64 until SORT_N) {
+        val v = sorted[i]
+        val b = (v >> shift) & 255u64
+        val dstIdx = cnt[b]
+        cnt[b] = dstIdx +% 1u64
+        tmp[dstIdx] = v
+      }
+    } else {
+      for (i in 0u64 until SORT_N) {
+        val b = (tmp[i] >> shift) & 255u64
+        cnt[b] = cnt[b] +% 1u64
+      }
+      var sum = 0u64
+      for (b in 0u64 until 256u64) {
+        val c = cnt[b]; cnt[b] = sum; sum = sum +% c
+      }
+      for (i in 0u64 until SORT_N) {
+        val v = tmp[i]
+        val b = (v >> shift) & 255u64
+        val dstIdx = cnt[b]
+        cnt[b] = dstIdx +% 1u64
+        sorted[dstIdx] = v
+      }
+    }
+    fromSorted = !fromSorted
+    shift = shift +% 8u64
+  }
+
+  var queries = Buf<U64>.zeros(QUERY_N)
+  var qst = 0xCAFEBABE12345678u64
+  for (i in 0u64 until QUERY_N) {
+    val r = splitmix64Next(qst)
+    queries[i] = if ((i & 1u64) == 0u64) { sorted[r % SORT_N] } else { r }
+  }
+  (srcU64, srcU32, sorted, queries)
+}
+
+// ============================================================================
+// 1. Sort 1,000,000 U64 keys
+// ============================================================================
+inline fun insertionSortU64Range(a: &mut Buf<U64>, off: U64, n: U64) {
+  var i = 1u64
+  while (i < n) decreases (n -% i) {
+    val key = a[off +% i]
+    var j = i
+    while (j > 0u64 && a[off +% j -% 1u64] > key) decreases (j) {
+      a[off +% j] = a[off +% j -% 1u64]
+      j = j -% 1u64
+    }
+    a[off +% j] = key
+    i = i +% 1u64
+  }
+}
+
+fun siftDownU64(a: &mut Buf<U64>, off: U64, start: U64, end: U64) {
+  var root = start
+  val v = a[off +% root]
+  while ((root << 1) +% 1u64 < end) decreases (end -% root) {
+    var child = (root << 1) +% 1u64
+    if (child +% 1u64 < end && a[off +% child] < a[off +% child +% 1u64]) {
+      child = child +% 1u64
+    }
+    if (v >= a[off +% child]) { break }
+    a[off +% root] = a[off +% child]
+    root = child
+  }
+  a[off +% root] = v
+}
+
+fun heapsortU64Range(a: &mut Buf<U64>, off: U64, n: U64) {
+  var i = n >> 1
+  while (i > 0u64) decreases (i) {
+    siftDownU64(a, off, i -% 1u64, n)
+    i = i -% 1u64
+  }
+  var end = n
+  while (end > 1u64) decreases (end) {
+    val t = a[off]
+    a[off] = a[off +% end -% 1u64]
+    a[off +% end -% 1u64] = t
+    end = end -% 1u64
+    siftDownU64(a, off, 0u64, end)
+  }
+}
+
+fun introsortU64Rec(a: &mut Buf<U64>, off0: U64, n0: U64, depth0: U64) decreases (depth0) {
+  var off = off0
+  var n = n0
+  var depth = depth0
+  while (n > 24u64) decreases (depth) {
+    if (depth == 0u64) {
+      heapsortU64Range(a, off, n)
+      return
+    }
+    depth = depth -% 1u64
+    val mid = n >> 1
+    if (a[off +% mid] < a[off]) {
+      val t = a[off]; a[off] = a[off +% mid]; a[off +% mid] = t
+    }
+    if (a[off +% n -% 1u64] < a[off]) {
+      val t = a[off]; a[off] = a[off +% n -% 1u64]; a[off +% n -% 1u64] = t
+    }
+    if (a[off +% n -% 1u64] < a[off +% mid]) {
+      val t = a[off +% mid]; a[off +% mid] = a[off +% n -% 1u64]; a[off +% n -% 1u64] = t
+    }
+    val pivot = a[off +% mid]
+    var i = 0u64
+    var j = n -% 1u64
+    for (step in 0u64 until n) {
+      while (a[off +% i] < pivot) decreases (n -% i) { i = i +% 1u64 }
+      while (a[off +% j] > pivot) decreases (j) { j = j -% 1u64 }
+      if (i >= j) { break }
+      val t = a[off +% i]; a[off +% i] = a[off +% j]; a[off +% j] = t
+      i = i +% 1u64
+      j = j -% 1u64
+    }
+    val left = j +% 1u64
+    val right = n -% left
+    if (left < right) {
+      introsortU64Rec(a, off, left, depth)
+      off = off +% left
+      n = right
+    } else {
+      introsortU64Rec(a, off +% left, right, depth)
+      n = left
+    }
+  }
+  insertionSortU64Range(a, off, n)
+}
+
+fun sortU64Idiomatic(a: &mut Buf<U64>, off: U64, n: U64) {
+  if (n < 2u64) { return }
+  val depth = (63u64 -% clz(n)) << 1
+  introsortU64Rec(a, off, n, depth)
+}
+
+inline fun hashU64Arr(a: &Buf<U64>, n: U64): U64 =
+  a[0u64] ^ (a[n >> 2] *% 31u64) ^ (a[n >> 1] *% 131u64) ^
+  (a[(3u64 *% n) >> 2] *% 1009u64) ^ (a[n -% 1u64] *% 65537u64)
+
+fun benchSortU64Idiomatic(
+  bb: &Atomic<U64>,
+  src: &Buf<U64>,
+  work: &mut Buf<U64>
+): U64 {
+  val n = blackBoxU64(bb, SORT_N)
+  work.sub(0u64, n).copyFrom(src.sub(0u64, n))
+  sortU64Idiomatic(work, 0u64, n)
+  hashU64Arr(work, n)
+}
+
+fun benchSortU64Optimized(
+  bb: &Atomic<U64>,
+  src: &Buf<U64>,
+  work: &mut Buf<U64>,
+  tmp: &mut Buf<U64>
+): U64 {
+  val n = blackBoxU64(bb, SORT_N)
+  work.sub(0u64, n).copyFrom(src.sub(0u64, n))
+
+  var starts0 = [0u64; 256]
+  var cursors0 = [0u64; 256]
+  for (i in 0u64 until n) {
+    val b = work[i] >> 56
+    cursors0[b] = cursors0[b] +% 1u64
+  }
+  if (cursors0[work[0u64] >> 56] == n) {
+    sortU64Idiomatic(work, 0u64, n)
+    return hashU64Arr(work, n)
+  }
+  var sum = 0u64
+  for (b in 0u64 until 256u64) {
+    val c = cursors0[b]
+    starts0[b] = sum
+    cursors0[b] = sum
+    sum = sum +% c
+  }
+  for (i in 0u64 until n) {
+    val v = work[i]
+    val b = v >> 56
+    val pos = cursors0[b]
+    cursors0[b] = pos +% 1u64
+    tmp[pos] = v
+  }
+  var hist1 = [0u64; 256]
+  for (b in 0u64 until 256u64) {
+    val start = starts0[b]
+    val cnt = cursors0[b] -% start
+    if (cnt != 0u64) {
+      if (cnt <= 32u64) {
+        work.sub(start, cnt).copyFrom(tmp.sub(start, cnt))
+        if (cnt > 1u64) { insertionSortU64Range(work, start, cnt) }
+      } else {
+        hist1.fill(0u64)
+        for (i in 0u64 until cnt) {
+          val k = (tmp[start +% i] >> 48) & 255u64
+          hist1[k] = hist1[k] +% 1u64
+        }
+        var s1 = start
+        var maxC = 0u64
+        for (k in 0u64 until 256u64) {
+          val c = hist1[k]
+          if (c > maxC) { maxC = c }
+          hist1[k] = s1
+          s1 = s1 +% c
+        }
+        if (maxC <= 32u64) {
+          for (i in 0u64 until cnt) {
+            val v = tmp[start +% i]
+            val k = (v >> 48) & 255u64
+            val dstIdx = hist1[k]
+            hist1[k] = dstIdx +% 1u64
+            work[dstIdx] = v
+          }
+          insertionSortU64Range(work, start, cnt)
+        } else {
+          work.sub(start, cnt).copyFrom(tmp.sub(start, cnt))
+          sortU64Idiomatic(work, start, cnt)
+        }
+      }
+    }
+  }
+  hashU64Arr(work, n)
+}
+
+// ============================================================================
+// 2. Sort 1,000,000 U32 keys
+// ============================================================================
+inline fun insertionSortU32Range(a: &mut Buf<U32>, off: U64, n: U64) {
+  var i = 1u64
+  while (i < n) decreases (n -% i) {
+    val key = a[off +% i]
+    var j = i
+    while (j > 0u64 && a[off +% j -% 1u64] > key) decreases (j) {
+      a[off +% j] = a[off +% j -% 1u64]
+      j = j -% 1u64
+    }
+    a[off +% j] = key
+    i = i +% 1u64
+  }
+}
+
+fun siftDownU32(a: &mut Buf<U32>, off: U64, start: U64, end: U64) {
+  var root = start
+  val v = a[off +% root]
+  while ((root << 1) +% 1u64 < end) decreases (end -% root) {
+    var child = (root << 1) +% 1u64
+    if (child +% 1u64 < end && a[off +% child] < a[off +% child +% 1u64]) {
+      child = child +% 1u64
+    }
+    if (v >= a[off +% child]) { break }
+    a[off +% root] = a[off +% child]
+    root = child
+  }
+  a[off +% root] = v
+}
+
+fun heapsortU32Range(a: &mut Buf<U32>, off: U64, n: U64) {
+  var i = n >> 1
+  while (i > 0u64) decreases (i) {
+    siftDownU32(a, off, i -% 1u64, n)
+    i = i -% 1u64
+  }
+  var end = n
+  while (end > 1u64) decreases (end) {
+    val t = a[off]
+    a[off] = a[off +% end -% 1u64]
+    a[off +% end -% 1u64] = t
+    end = end -% 1u64
+    siftDownU32(a, off, 0u64, end)
+  }
+}
+
+fun introsortU32Rec(a: &mut Buf<U32>, off0: U64, n0: U64, depth0: U64) decreases (depth0) {
+  var off = off0
+  var n = n0
+  var depth = depth0
+  while (n > 24u64) decreases (depth) {
+    if (depth == 0u64) {
+      heapsortU32Range(a, off, n)
+      return
+    }
+    depth = depth -% 1u64
+    val mid = n >> 1
+    if (a[off +% mid] < a[off]) {
+      val t = a[off]; a[off] = a[off +% mid]; a[off +% mid] = t
+    }
+    if (a[off +% n -% 1u64] < a[off]) {
+      val t = a[off]; a[off] = a[off +% n -% 1u64]; a[off +% n -% 1u64] = t
+    }
+    if (a[off +% n -% 1u64] < a[off +% mid]) {
+      val t = a[off +% mid]; a[off +% mid] = a[off +% n -% 1u64]; a[off +% n -% 1u64] = t
+    }
+    val pivot = a[off +% mid]
+    var i = 0u64
+    var j = n -% 1u64
+    for (step in 0u64 until n) {
+      while (a[off +% i] < pivot) decreases (n -% i) { i = i +% 1u64 }
+      while (a[off +% j] > pivot) decreases (j) { j = j -% 1u64 }
+      if (i >= j) { break }
+      val t = a[off +% i]; a[off +% i] = a[off +% j]; a[off +% j] = t
+      i = i +% 1u64
+      j = j -% 1u64
+    }
+    val left = j +% 1u64
+    val right = n -% left
+    if (left < right) {
+      introsortU32Rec(a, off, left, depth)
+      off = off +% left
+      n = right
+    } else {
+      introsortU32Rec(a, off +% left, right, depth)
+      n = left
+    }
+  }
+  insertionSortU32Range(a, off, n)
+}
+
+fun sortU32Idiomatic(a: &mut Buf<U32>, off: U64, n: U64) {
+  if (n < 2u64) { return }
+  val depth = (63u64 -% clz(n)) << 1
+  introsortU32Rec(a, off, n, depth)
+}
+
+inline fun hashU32Arr(a: &Buf<U32>, n: U64): U64 =
+  a[0u64].toU64() ^ (a[n >> 2].toU64() *% 31u64) ^ (a[n >> 1].toU64() *% 131u64) ^
+  (a[(3u64 *% n) >> 2].toU64() *% 1009u64) ^ (a[n -% 1u64].toU64() *% 65537u64)
+
+fun benchSortU32Idiomatic(
+  bb: &Atomic<U64>,
+  src: &Buf<U32>,
+  work: &mut Buf<U32>
+): U64 {
+  val n = blackBoxU64(bb, SORT_N)
+  work.sub(0u64, n).copyFrom(src.sub(0u64, n))
+  sortU32Idiomatic(work, 0u64, n)
+  hashU32Arr(work, n)
+}
+
+fun benchSortU32Optimized(
+  bb: &Atomic<U64>,
+  src: &Buf<U32>,
+  work: &mut Buf<U32>,
+  tmp: &mut Buf<U32>
+): U64 {
+  val n = blackBoxU64(bb, SORT_N)
+  work.sub(0u64, n).copyFrom(src.sub(0u64, n))
+  var h0 = [0u64; 256]
+  var h1 = [0u64; 256]
+  var h2 = [0u64; 256]
+  var h3 = [0u64; 256]
+  for (i in 0u64 until n) {
+    val v = work[i]
+    val b0 = (v & 255u32).toU64()
+    val b1 = ((v >> 8) & 255u32).toU64()
+    val b2 = ((v >> 16) & 255u32).toU64()
+    val b3 = (v >> 24).toU64()
+    h0[b0] = h0[b0] +% 1u64
+    h1[b1] = h1[b1] +% 1u64
+    h2[b2] = h2[b2] +% 1u64
+    h3[b3] = h3[b3] +% 1u64
+  }
+  var s0 = 0u64; var s1 = 0u64; var s2 = 0u64; var s3 = 0u64
+  for (b in 0u64 until 256u64) {
+    val c0 = h0[b]; h0[b] = s0; s0 = s0 +% c0
+    val c1 = h1[b]; h1[b] = s1; s1 = s1 +% c1
+    val c2 = h2[b]; h2[b] = s2; s2 = s2 +% c2
+    val c3 = h3[b]; h3[b] = s3; s3 = s3 +% c3
+  }
+  for (i in 0u64 until n) {
+    val v = work[i]
+    val b = (v & 255u32).toU64()
+    val p = h0[b]; h0[b] = p +% 1u64; tmp[p] = v
+  }
+  for (i in 0u64 until n) {
+    val v = tmp[i]
+    val b = ((v >> 8) & 255u32).toU64()
+    val p = h1[b]; h1[b] = p +% 1u64; work[p] = v
+  }
+  for (i in 0u64 until n) {
+    val v = work[i]
+    val b = ((v >> 16) & 255u32).toU64()
+    val p = h2[b]; h2[b] = p +% 1u64; tmp[p] = v
+  }
+  for (i in 0u64 until n) {
+    val v = tmp[i]
+    val b = (v >> 24).toU64()
+    val p = h3[b]; h3[b] = p +% 1u64; work[p] = v
+  }
+  hashU32Arr(work, n)
+}
+
+// ============================================================================
+// 3. Binary Search (100,000 queries on 1,000,000 sorted U64s)
+// ============================================================================
+fun benchBsearchIdiomatic(
+  bb: &Atomic<U64>,
+  sorted: &Buf<U64>,
+  queries: &Buf<U64>
+): U64 {
+  val n = blackBoxU64(bb, SORT_N)
+  val qn = blackBoxU64(bb, QUERY_N)
+  var acc = 0u64
+  for (q in 0u64 until qn) {
+    val target = queries[q]
+    var lo = 0u64
+    var hi = n
+    var found = -1i64
+    while (lo < hi) decreases (hi -% lo) {
+      val mid = lo +% ((hi -% lo) >> 1)
+      val v = sorted[mid]
+      if (v < target) {
+        lo = mid +% 1u64
+      } else if (v > target) {
+        hi = mid
+      } else {
+        found = mid.truncI64()
+        break
+      }
+    }
+    if (found >= 0i64) { acc = acc +% found.truncU64() +% 1u64 }
+  }
+  acc
+}
+
+fun benchBsearchOptimized(
+  bb: &Atomic<U64>,
+  sorted: &Buf<U64>,
+  queries: &Buf<U64>
+): U64 {
+  val n = blackBoxU64(bb, SORT_N)
+  val qn = blackBoxU64(bb, QUERY_N)
+  var acc = 0u64
+  for (q in 0u64 until qn) {
+    val target = queries[q]
+    var base = 0u64
+    var len = n
+    while (len > 1u64) decreases (len) {
+      val half = len >> 1
+      val mid = base +% half
+      val v = sorted[mid]
+      base = select(v <= target, mid, base)
+      len = len -% half
+    }
+    if (sorted[base] == target) { acc = acc +% base +% 1u64 }
+  }
+  acc
+}
+
+// ============================================================================
+// 4. Multi-Pattern Substring Search on 512 KiB text (16 patterns)
+// ============================================================================
+fun pushDec2(out: &mut Buf<U8>, v: U64) {
+  out.push((48u64 +% (v / 10u64) % 10u64).truncU8())
+  out.push((48u64 +% v % 10u64).truncU8())
+}
+
+fun pushDec3(out: &mut Buf<U8>, v: U64) {
+  out.push((48u64 +% (v / 100u64) % 10u64).truncU8())
+  out.push((48u64 +% (v / 10u64) % 10u64).truncU8())
+  out.push((48u64 +% v % 10u64).truncU8())
+}
+
+fun pushDec4(out: &mut Buf<U8>, v: U64) {
+  out.push((48u64 +% (v / 1000u64) % 10u64).truncU8())
+  out.push((48u64 +% (v / 100u64) % 10u64).truncU8())
+  out.push((48u64 +% (v / 10u64) % 10u64).truncU8())
+  out.push((48u64 +% v % 10u64).truncU8())
+}
+
+fun textInit(): Bytes {
+  var buf = Bytes.withCapacity(TEXT_LEN +% 128u64)
+  var id = 0u64
+  while (buf.len < TEXT_LEN) decreases (TEXT_LEN -% buf.len) {
+    var line = Bytes.withCapacity(96u64)
+    if ((id % 97u64) == 0u64) {
+      benchPushBytes(line, b"2026-12-03 WARN worker=")
+      pushDec2(line, id % 16u64)
+      benchPushBytes(line, b" status=timeout retry=3 code=503 req=")
+      pushDec4(line, id % 1000u64)
+      line.push(10u8)
+    } else if ((id % 53u64) == 0u64) {
+      benchPushBytes(line, b"2026-12-03 INFO worker=")
+      pushDec2(line, id % 16u64)
+      benchPushBytes(line, b" cache=miss shard=")
+      pushDec2(line, id % 8u64)
+      benchPushBytes(line, b" ok req=")
+      pushDec4(line, id % 1000u64)
+      line.push(10u8)
+    } else {
+      benchPushBytes(line, b"2026-12-03 INFO worker=")
+      pushDec2(line, id % 16u64)
+      benchPushBytes(line, b" status=ok latency=")
+      pushDec3(line, (id *% 37u64) % 250u64)
+      benchPushBytes(line, b"ms req=")
+      pushDec4(line, id % 1000u64)
+      line.push(10u8)
+    }
+    for (k in 0u64 until line.len) {
+      if (buf.len < TEXT_LEN) { buf.push(line[k]) }
+    }
+    id = id +% 1u64
+  }
+  for (p in 0u64 until 128u64) { buf.push(0u8) }
+  buf
+}
+
+fun buildPatterns(): (Bytes, Array<U64, 16>, Array<U64, 16>) {
+  var pool = Bytes.withCapacity(512u64)
+  var offs = [0u64; 16]
+  var lens = [0u64; 16]
+  val p0  = b"status=timeout"
+  val p1  = b"worker=13 status"
+  val p2  = b"latency=247ms"
+  val p3  = b"req=0999"
+  val p4  = b"2026-12-03 WARN"
+  val p5  = b"retry=3 code=503"
+  val p6  = b"cache=miss shard"
+  val p7  = b"worker=07 status=ok"
+  val p8  = b"nonexistent_needle"
+  val p9  = b"latency=000ms"
+  val p10 = b"INFO worker=15"
+  val p11 = b"shard=04 ok"
+  val p12 = b"ERR disk_full"
+  val p13 = b"req=0420\n"
+  val p14 = b"status=ok latency=111"
+  val p15 = b"worker=00 status=ok"
+
+  offs[0] = pool.len;  lens[0] = p0.len;   benchPushBytes(pool, p0)
+  offs[1] = pool.len;  lens[1] = p1.len;   benchPushBytes(pool, p1)
+  offs[2] = pool.len;  lens[2] = p2.len;   benchPushBytes(pool, p2)
+  offs[3] = pool.len;  lens[3] = p3.len;   benchPushBytes(pool, p3)
+  offs[4] = pool.len;  lens[4] = p4.len;   benchPushBytes(pool, p4)
+  offs[5] = pool.len;  lens[5] = p5.len;   benchPushBytes(pool, p5)
+  offs[6] = pool.len;  lens[6] = p6.len;   benchPushBytes(pool, p6)
+  offs[7] = pool.len;  lens[7] = p7.len;   benchPushBytes(pool, p7)
+  offs[8] = pool.len;  lens[8] = p8.len;   benchPushBytes(pool, p8)
+  offs[9] = pool.len;  lens[9] = p9.len;   benchPushBytes(pool, p9)
+  offs[10] = pool.len; lens[10] = p10.len; benchPushBytes(pool, p10)
+  offs[11] = pool.len; lens[11] = p11.len; benchPushBytes(pool, p11)
+  offs[12] = pool.len; lens[12] = p12.len; benchPushBytes(pool, p12)
+  offs[13] = pool.len; lens[13] = p13.len; benchPushBytes(pool, p13)
+  offs[14] = pool.len; lens[14] = p14.len; benchPushBytes(pool, p14)
+  offs[15] = pool.len; lens[15] = p15.len; benchPushBytes(pool, p15)
+  (pool, offs, lens)
+}
+
+inline fun matchSubBytes(text: &Bytes, tOff: U64, pat: &Bytes, pOff: U64, len: U64): Bool {
+  for (k in 0u64 until len) {
+    if (text[tOff +% k] != pat[pOff +% k]) { return false }
+  }
+  true
+}
+
+fun benchStrsearchIdiomatic(
+  bb: &Atomic<U64>,
+  text: &Bytes,
+  pool: &Bytes,
+  offs: &Array<U64, 16>,
+  lens: &Array<U64, 16>
+): U64 {
+  val n = blackBoxU64(bb, TEXT_LEN)
+  var total = 0u64
+  for (p in 0u64 until 16u64) {
+    val po = offs[p]
+    val m = lens[p]
+    val first = pool[po]
+    var count = 0u64
+    val limit = n -% m +% 1u64
+    for (i in 0u64 until limit) {
+      if (text[i] == first && matchSubBytes(text, i +% 1u64, pool, po +% 1u64, m -% 1u64)) {
+        count = count +% 1u64
+        total = total +% i +% 1u64
+      }
+    }
+    total = total +% count *% 1000003u64
+  }
+  total
+}
+
+fun benchStrsearchOptimized(
+  bb: &Atomic<U64>,
+  text: &Bytes,
+  pool: &Bytes,
+  offs: &Array<U64, 16>,
+  lens: &Array<U64, 16>
+): U64 {
+  val n = blackBoxU64(bb, TEXT_LEN)
+  var total = 0u64
+  for (p in 0u64 until 16u64) {
+    val po = offs[p]
+    val m = lens[p]
+    val lastOff = m -% 1u64
+    val first = pool[po]
+    val vfirst = Vec<U8, 32>.splat(first)
+    val vlast = Vec<U8, 32>.splat(pool[po +% lastOff])
+    var count = 0u64
+    val limit = n -% m +% 1u64
+    var i = 0u64
+    while (i +% 128u64 <= limit) decreases (limit -% i) {
+      val e0 = Vec<U8, 32>.loadLe(text, i).eq(vfirst) & Vec<U8, 32>.loadLe(text, i +% lastOff).eq(vlast)
+      val e1 = Vec<U8, 32>.loadLe(text, i +% 32u64).eq(vfirst) & Vec<U8, 32>.loadLe(text, i +% 32u64 +% lastOff).eq(vlast)
+      val e2 = Vec<U8, 32>.loadLe(text, i +% 64u64).eq(vfirst) & Vec<U8, 32>.loadLe(text, i +% 64u64 +% lastOff).eq(vlast)
+      val e3 = Vec<U8, 32>.loadLe(text, i +% 96u64).eq(vfirst) & Vec<U8, 32>.loadLe(text, i +% 96u64 +% lastOff).eq(vlast)
+      val any = (e0 | e1) | (e2 | e3)
+      if (unlikely(laneMask(any) != 0u64)) {
+        val masks = [laneMask(e0), laneMask(e1), laneMask(e2), laneMask(e3)]
+        for (k in 0u64 until 4u64) {
+          var mask = masks[k]
+          val basePos = i +% (k << 5)
+          while (mask != 0u64) decreases (mask) {
+            val bit = ctz(mask)
+            mask = mask & (mask -% 1u64)
+            val pos = basePos +% bit
+            if (matchSubBytes(text, pos +% 1u64, pool, po +% 1u64, m -% 2u64)) {
+              count = count +% 1u64
+              total = total +% pos +% 1u64
+            }
+          }
+        }
+      }
+      i = i +% 128u64
+    }
+    while (i +% 32u64 <= limit) decreases (limit -% i) {
+      val eq = Vec<U8, 32>.loadLe(text, i).eq(vfirst) & Vec<U8, 32>.loadLe(text, i +% lastOff).eq(vlast)
+      var mask = laneMask(eq)
+      while (mask != 0u64) decreases (mask) {
+        val bit = ctz(mask)
+        mask = mask & (mask -% 1u64)
+        val pos = i +% bit
+        if (matchSubBytes(text, pos +% 1u64, pool, po +% 1u64, m -% 2u64)) {
+          count = count +% 1u64
+          total = total +% pos +% 1u64
+        }
+      }
+      i = i +% 32u64
+    }
+    while (i < limit) decreases (limit -% i) {
+      if (text[i] == first && matchSubBytes(text, i +% 1u64, pool, po +% 1u64, m -% 1u64)) {
+        count = count +% 1u64
+        total = total +% i +% 1u64
+      }
+      i = i +% 1u64
+    }
+    total = total +% count *% 1000003u64
+  }
+  total
+}
+
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  val (srcU64, srcU32, sortedU64, queriesU64) = sortInit()
+  var workU64 = Buf<U64>.zeros(SORT_N)
+  var tmpU64 = Buf<U64>.zeros(SORT_N)
+  var workU32 = Buf<U32>.zeros(SORT_N)
+  var tmpU32 = Buf<U32>.zeros(SORT_N)
+  val text = textInit()
+  val (patPool, patOffs, patLens) = buildPatterns()
+
+  benchRun(out, clock, bb, b"sort_u64", b"idiomatic") { b -> benchSortU64Idiomatic(b, srcU64, workU64) }
+  benchRun(out, clock, bb, b"sort_u64", b"optimized") { b -> benchSortU64Optimized(b, srcU64, workU64, tmpU64) }
+  benchRun(out, clock, bb, b"sort_u32", b"idiomatic") { b -> benchSortU32Idiomatic(b, srcU32, workU32) }
+  benchRun(out, clock, bb, b"sort_u32", b"optimized") { b -> benchSortU32Optimized(b, srcU32, workU32, tmpU32) }
+  benchRun(out, clock, bb, b"binary_search", b"idiomatic") { b -> benchBsearchIdiomatic(b, sortedU64, queriesU64) }
+  benchRun(out, clock, bb, b"binary_search", b"optimized") { b -> benchBsearchOptimized(b, sortedU64, queriesU64) }
+  benchRun(out, clock, bb, b"string_search", b"idiomatic") { b -> benchStrsearchIdiomatic(b, text, patPool, patOffs, patLens) }
+  benchRun(out, clock, bb, b"string_search", b"optimized") { b -> benchStrsearchOptimized(b, text, patPool, patOffs, patLens) }
+}

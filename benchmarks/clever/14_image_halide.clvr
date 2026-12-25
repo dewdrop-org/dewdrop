@@ -1,0 +1,962 @@
+package bench
+
+// Suite 14: Halide Image Pipelines & 2D Stencils in CleverLang
+// 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid: f64 generic blur vs u32 branchless blur + fused fixed-point slice)
+// 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB: full-frame multi-stage vs L1 rolling-row fused pipeline)
+// 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch: O(R) clamped vs padded L1 sliding-window + 8-wide unrolled weight)
+// 4. jacobi_2d      (256x256 f64 x 30 steps: full-grid ping-pong vs 2-step L1 wavefront fusion + 4-wide stencil)
+
+// ============================================================================
+// 1. Bilateral Grid (256x256 image, cell=8, levels=16, depth=17, width=34)
+// ============================================================================
+const BG_N: U64 = 256u64
+const BG_CELL: U64 = 8u64
+const BG_LEVELS: U64 = 16u64
+const BG_DEPTH: U64 = 17u64
+const BG_W: U64 = 34u64
+const BG_ROW_STRIDE: U64 = 578u64 // BG_W * BG_DEPTH
+const BG_CELLS: U64 = 19652u64    // BG_W * BG_W * BG_DEPTH
+
+fun bgInit(): Buf<U8> {
+  var img = Buf<U8>.zeros(BG_N *% BG_N)
+  var seed = 42u64
+  for (y in 0u64 until BG_N) {
+    val row = y *% BG_N
+    for (x in 0u64 until BG_N) {
+      val square = ((((x >> 5) +% (y >> 5)) & 1u64) *% 128u64).truncI64()
+      val noise = (splitmix64Next(seed) >> 59).truncI64()
+      val grad = (((x +% y) *% 96u64) >> 8).truncI64()
+      var value = grad +% square +% noise -% 16i64
+      if (value < 0i64) { value = 0i64 }
+      if (value > 255i64) { value = 255i64 }
+      img[row +% x] = value.truncU8()
+    }
+  }
+  img
+}
+
+fun bgBlurIdi(from: &Buf<F64>, to: &mut Buf<F64>, cells: U64, stride: U64, extent: U64) {
+  val weights = [1.0f64, 4.0f64, 6.0f64, 4.0f64, 1.0f64]
+  val extI = extent.truncI64()
+  val strideI = stride.truncI64()
+  for (i in 0u64 until cells) {
+    val at = ((i / stride) % extent).truncI64()
+    val iI = i.truncI64()
+    var sum = 0.0f64
+    for (kw in 0u64 until 5u64) {
+      val k = kw.truncI64() -% 2i64
+      val pos = at +% k
+      if (pos >= 0i64 && pos < extI) {
+        sum = sum + weights[kw] * from[(iI +% k *% strideI).truncU64()]
+      }
+    }
+    to[i] = sum
+  }
+}
+
+fun bgBlurGridIdi(grid: &mut Buf<F64>, blurred: &mut Buf<F64>) {
+  bgBlurIdi(grid, blurred, BG_CELLS, 1u64, BG_DEPTH)
+  bgBlurIdi(blurred, grid, BG_CELLS, BG_DEPTH, BG_W)
+  bgBlurIdi(grid, blurred, BG_CELLS, BG_ROW_STRIDE, BG_W)
+}
+
+inline fun bgLerp(a: F64, b: F64, t: F64): F64 = a + (b - a) * t
+
+fun bgSampleIdi(grid: &Buf<F64>, x: U64, y: U64, k: U64): F64 {
+  val i = ((y / BG_CELL) *% BG_W +% (x / BG_CELL)) *% BG_DEPTH +% (k / BG_LEVELS)
+  val across = BG_DEPTH
+  val down = BG_ROW_STRIDE
+  val tx = (x % BG_CELL).toF64() / BG_CELL.toF64()
+  val ty = (y % BG_CELL).toF64() / BG_CELL.toF64()
+  val tz = (k % BG_LEVELS).toF64() / BG_LEVELS.toF64()
+  val low = bgLerp(
+    bgLerp(grid[i], grid[i +% across], tx),
+    bgLerp(grid[i +% down], grid[i +% down +% across], tx),
+    ty
+  )
+  val i1 = i +% 1u64
+  val high = bgLerp(
+    bgLerp(grid[i1], grid[i1 +% across], tx),
+    bgLerp(grid[i1 +% down], grid[i1 +% down +% across], tx),
+    ty
+  )
+  bgLerp(low, high, tz)
+}
+
+fun benchBilateralGridIdiomatic(img: &Buf<U8>): U64 {
+  if (img.len < BG_N *% BG_N) { return 0u64 }
+  var sums = Buf<F64>.zeros(BG_CELLS)
+  var counts = Buf<F64>.zeros(BG_CELLS)
+  var blurredSums = Buf<F64>.zeros(BG_CELLS)
+  var blurredCounts = Buf<F64>.zeros(BG_CELLS)
+
+  for (y in 0u64 until BG_N) {
+    val row = y *% BG_N
+    for (x in 0u64 until BG_N) {
+      val k = img[row +% x].toU64()
+      val idx = (((y +% 4u64) / BG_CELL) *% BG_W +% ((x +% 4u64) / BG_CELL)) *% BG_DEPTH +% ((k +% 8u64) / BG_LEVELS)
+      sums[idx] = sums[idx] + k.toF64()
+      counts[idx] = counts[idx] + 1.0f64
+    }
+  }
+
+  bgBlurGridIdi(sums, blurredSums)
+  bgBlurGridIdi(counts, blurredCounts)
+
+  var total = 0u64
+  var change = 0u64
+  for (y in 0u64 until BG_N) {
+    val row = y *% BG_N
+    for (x in 0u64 until BG_N) {
+      val k = img[row +% x].toU64()
+      val smoothed = bgSampleIdi(blurredSums, x, y, k) / bgSampleIdi(blurredCounts, x, y, k)
+      val rounded = f64RoundU64(smoothed)
+      total = total +% rounded
+      val diff = if (rounded >= k) { rounded -% k } else { k -% rounded }
+      change = change +% diff
+    }
+  }
+  (total << 32) ^ change
+}
+
+inline fun bgBlurU32Opt(grid: &mut Buf<U32>, tmp: &mut Buf<U32>) {
+  if (grid.len < BG_CELLS || tmp.len < BG_CELLS) { return }
+  // Pass 1: Z axis (stride 1, extent 17)
+  val nXY = BG_W *% BG_W
+  for (xy in 0u64 until nXY) {
+    val base = xy *% BG_DEPTH
+    val s0 = grid[base]
+    val s1 = grid[base +% 1u64]
+    val s2 = grid[base +% 2u64]
+    val s3 = grid[base +% 3u64]
+    tmp[base] = 6u32 *% s0 +% 4u32 *% s1 +% s2
+    tmp[base +% 1u64] = 4u32 *% s0 +% 6u32 *% s1 +% 4u32 *% s2 +% s3
+    for (z in 2u64 until (BG_DEPTH -% 2u64)) {
+      val p = base +% z
+      val c = grid[p]
+      tmp[p] = grid[p -% 2u64] +% ((grid[p -% 1u64] +% grid[p +% 1u64]) << 2) +% (c << 2) +% (c << 1) +% grid[p +% 2u64]
+    }
+    val e = base +% BG_DEPTH
+    tmp[e -% 2u64] = grid[e -% 4u64] +% 4u32 *% grid[e -% 3u64] +% 6u32 *% grid[e -% 2u64] +% 4u32 *% grid[e -% 1u64]
+    tmp[e -% 1u64] = grid[e -% 3u64] +% 4u32 *% grid[e -% 2u64] +% 6u32 *% grid[e -% 1u64]
+  }
+
+  // Pass 2: X axis (stride 17, extent 34)
+  val d2 = 2u64 *% BG_DEPTH
+  val d3 = 3u64 *% BG_DEPTH
+  for (gy in 0u64 until BG_W) {
+    val rb = gy *% BG_ROW_STRIDE
+    for (z in 0u64 until BG_DEPTH) {
+      val t0 = tmp[rb +% z]
+      val t1 = tmp[rb +% BG_DEPTH +% z]
+      val t2 = tmp[rb +% d2 +% z]
+      val t3 = tmp[rb +% d3 +% z]
+      grid[rb +% z] = 6u32 *% t0 +% 4u32 *% t1 +% t2
+      grid[rb +% BG_DEPTH +% z] = 4u32 *% t0 +% 6u32 *% t1 +% 4u32 *% t2 +% t3
+    }
+    for (gx in 2u64 until (BG_W -% 2u64)) {
+      val p = rb +% gx *% BG_DEPTH
+      for (z in 0u64 until BG_DEPTH) {
+        val m2 = tmp[p -% d2 +% z]
+        val m1 = tmp[p -% BG_DEPTH +% z]
+        val c0 = tmp[p +% z]
+        val p1 = tmp[p +% BG_DEPTH +% z]
+        val p2 = tmp[p +% d2 +% z]
+        grid[p +% z] = (m2 +% p2) +% ((m1 +% p1) << 2) +% (c0 << 2) +% (c0 << 1)
+      }
+    }
+    val eb = rb +% (BG_W -% 2u64) *% BG_DEPTH
+    for (z in 0u64 until BG_DEPTH) {
+      val tm2 = tmp[eb -% d2 +% z]
+      val tm1 = tmp[eb -% BG_DEPTH +% z]
+      val t0 = tmp[eb +% z]
+      val t1 = tmp[eb +% BG_DEPTH +% z]
+      grid[eb +% z] = tm2 +% 4u32 *% tm1 +% 6u32 *% t0 +% 4u32 *% t1
+      grid[eb +% BG_DEPTH +% z] = tm1 +% 4u32 *% t0 +% 6u32 *% t1
+    }
+  }
+
+  // Pass 3: Y axis (stride BG_ROW_STRIDE, extent 34)
+  val rs2 = 2u64 *% BG_ROW_STRIDE
+  val rs3 = 3u64 *% BG_ROW_STRIDE
+  for (i in 0u64 until BG_ROW_STRIDE) {
+    val g0 = grid[i]
+    val g1 = grid[BG_ROW_STRIDE +% i]
+    val g2 = grid[rs2 +% i]
+    val g3 = grid[rs3 +% i]
+    tmp[i] = 6u32 *% g0 +% 4u32 *% g1 +% g2
+    tmp[BG_ROW_STRIDE +% i] = 4u32 *% g0 +% 6u32 *% g1 +% 4u32 *% g2 +% g3
+  }
+  for (gy in 2u64 until (BG_W -% 2u64)) {
+    val p = gy *% BG_ROW_STRIDE
+    for (i in 0u64 until BG_ROW_STRIDE) {
+      val m2 = grid[p -% rs2 +% i]
+      val m1 = grid[p -% BG_ROW_STRIDE +% i]
+      val c0 = grid[p +% i]
+      val p1 = grid[p +% BG_ROW_STRIDE +% i]
+      val p2 = grid[p +% rs2 +% i]
+      tmp[p +% i] = (m2 +% p2) +% ((m1 +% p1) << 2) +% (c0 << 2) +% (c0 << 1)
+    }
+  }
+  val by = (BG_W -% 2u64) *% BG_ROW_STRIDE
+  for (i in 0u64 until BG_ROW_STRIDE) {
+    val gm2 = grid[by -% rs2 +% i]
+    val gm1 = grid[by -% BG_ROW_STRIDE +% i]
+    val g0 = grid[by +% i]
+    val g1 = grid[by +% BG_ROW_STRIDE +% i]
+    tmp[by +% i] = gm2 +% 4u32 *% gm1 +% 6u32 *% g0 +% 4u32 *% g1
+    tmp[by +% BG_ROW_STRIDE +% i] = gm1 +% 4u32 *% g0 +% 6u32 *% g1
+  }
+}
+
+fun benchBilateralGridOptimized(img: &Buf<U8>): U64 {
+  if (img.len < BG_N *% BG_N) { return 0u64 }
+  var sums = Buf<U32>.zeros(BG_CELLS)
+  var bs = Buf<U32>.zeros(BG_CELLS)
+  var counts = Buf<U32>.zeros(BG_CELLS)
+  var bc = Buf<U32>.zeros(BG_CELLS)
+
+  for (y in 0u64 until BG_N) {
+    val gyBase = ((y +% 4u64) >> 3) *% BG_W
+    val row = y *% BG_N
+    for (x in 0u64 until BG_N) {
+      val k = img[row +% x].toU64()
+      val idx = (gyBase +% ((x +% 4u64) >> 3)) *% BG_DEPTH +% ((k +% 8u64) >> 4)
+      sums[idx] = sums[idx] +% k.truncU32()
+      counts[idx] = counts[idx] +% 1u32
+    }
+  }
+
+  bgBlurU32Opt(sums, bs)
+  bgBlurU32Opt(counts, bc)
+
+  val across = BG_DEPTH
+  val down = BG_ROW_STRIDE
+  var total = 0u64
+  var change = 0u64
+
+  for (y in 0u64 until BG_N) {
+    val gyBase = (y >> 3) *% BG_W
+    val fy = y & 7u64
+    val iy = 8u64 -% fy
+    val row = y *% BG_N
+    for (x in 0u64 until BG_N) {
+      val k = img[row +% x].toU64()
+      val fx = x & 7u64
+      val ix = 8u64 -% fx
+      val fz = k & 15u64
+      val iz = 16u64 -% fz
+      val idx = (gyBase +% (x >> 3)) *% BG_DEPTH +% (k >> 4)
+      val idxA = idx +% across
+      val idxD = idx +% down
+      val idxDA = idxD +% across
+
+      val sLow = (bs[idx].toU64() *% ix +% bs[idxA].toU64() *% fx) *% iy
+        +% (bs[idxD].toU64() *% ix +% bs[idxDA].toU64() *% fx) *% fy
+      val sHi = (bs[idx +% 1u64].toU64() *% ix +% bs[idxA +% 1u64].toU64() *% fx) *% iy
+        +% (bs[idxD +% 1u64].toU64() *% ix +% bs[idxDA +% 1u64].toU64() *% fx) *% fy
+      val sVal = sLow *% iz +% sHi *% fz
+
+      val cLow = (bc[idx].toU64() *% ix +% bc[idxA].toU64() *% fx) *% iy
+        +% (bc[idxD].toU64() *% ix +% bc[idxDA].toU64() *% fx) *% fy
+      val cHi = (bc[idx +% 1u64].toU64() *% ix +% bc[idxA +% 1u64].toU64() *% fx) *% iy
+        +% (bc[idxD +% 1u64].toU64() *% ix +% bc[idxDA +% 1u64].toU64() *% fx) *% fy
+      val cVal = cLow *% iz +% cHi *% fz
+
+      val rounded = f64RoundU64(sVal.toF64() / cVal.toF64())
+      total = total +% rounded
+      val diff = if (rounded >= k) { rounded -% k } else { k -% rounded }
+      change = change +% diff
+    }
+  }
+  (total << 32) ^ change
+}
+
+// ============================================================================
+// 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+// ============================================================================
+const CP_N: U64 = 384u64
+const CP_P: U64 = 190u64 // (CP_N - 4) / 2
+const CP_M: U64 = 372u64 // CP_N - 12
+const CP_M3: U64 = 1116u64 // CP_M * 3
+
+inline fun cpMaxI32(a: I32, b: I32): I32 = if (a > b) { a } else { b }
+inline fun cpMinI32(a: I32, b: I32): I32 = if (a < b) { a } else { b }
+inline fun cpAbsI32(a: I32): I32 = if (a < 0i32) { 0i32 -% a } else { a }
+inline fun cpAvgI32(a: I32, b: I32): I32 = ((a +% b +% 1i32).truncU32() >> 1).truncI32()
+
+fun cpInitRaw(): Buf<U16> {
+  var raw = Buf<U16>.zeros(CP_N *% CP_N)
+  var state = 0u64
+  for (y in 0u64 until CP_N) {
+    val row = y *% CP_N
+    for (x in 0u64 until CP_N) {
+      var base = if ((x & 1u64) == (y & 1u64)) {
+        32u64 +% (768u64 *% y) / CP_N
+      } else if ((y & 1u64) == 0u64) {
+        32u64 +% (768u64 *% x) / CP_N
+      } else {
+        32u64 +% (384u64 *% (x +% y)) / CP_N
+      }
+      if ((((x >> 5) +% (y >> 5)) & 1u64) == 1u64) {
+        base = base +% 160u64
+      }
+      val r = splitmix64Next(state)
+      raw[row +% x] = if ((r >> 54) == 0u64) { 1023u16 } else { (base +% (r & 63u64)).truncU16() }
+    }
+  }
+  raw
+}
+
+fun cpInitCurve(): Buf<U8> {
+  var curve = Buf<U8>.zeros(1024u64)
+  val b = 2.0f64 - 2.0f64.sqrt()
+  val a = 2.0f64 - 2.0f64 * b
+  for (v in 0u64 until 1024u64) {
+    if (v <= 25u64) {
+      curve[v] = 0u8
+    } else {
+      val g = ((v -% 25u64).toF64() / 998.0f64).sqrt()
+      val z = if (g > 0.5f64) {
+        val h = 1.0f64 - g
+        1.0f64 - (a * h * h + b * h)
+      } else {
+        a * g * g + b * g
+      }
+      curve[v] = (z * 255.0f64 + 0.5f64).truncU8()
+    }
+  }
+  curve
+}
+
+inline fun cpSuppressed(raw: &Buf<U16>, x: U64, y: U64): U16 {
+  val i = y *% CP_N +% x
+  val b0 = cpMaxI32(raw[i -% 2u64].toI32(), raw[i +% 2u64].toI32())
+  val b1 = cpMaxI32(raw[i -% 2u64 *% CP_N].toI32(), raw[i +% 2u64 *% CP_N].toI32())
+  val brightest = cpMaxI32(b0, b1)
+  cpMinI32(raw[i].toI32(), brightest).truncU16()
+}
+
+inline fun cpGreen(along: I32, alongNext: I32, across: I32, acrossNext: I32): U16 {
+  if (cpAbsI32(across -% acrossNext) < cpAbsI32(along -% alongNext)) {
+    cpAvgI32(across, acrossNext).truncU16()
+  } else {
+    cpAvgI32(along, alongNext).truncU16()
+  }
+}
+
+inline fun cpClampCurve(expr: I32): U64 {
+  if (expr <= 0i32) {
+    0u64
+  } else {
+    val s = (expr.truncU32() >> 8).toU64()
+    if (s > 1023u64) { 1023u64 } else { s }
+  }
+}
+
+inline fun cpPutBuf(out: &mut Buf<U8>, off: U64, r: I32, g: I32, b: I32, curve: &Buf<U8>) {
+  val e0 = -10220i32 +% 548i32 *% r -% 103i32 *% g +% 7i32 *% b
+  val e1 = -7254i32 -% 96i32 *% r +% 373i32 *% g +% 61i32 *% b
+  val e2 = -5562i32 -% 30i32 *% r -% 260i32 *% g +% 882i32 *% b
+  out[off] = curve[cpClampCurve(e0)]
+  out[off +% 1u64] = curve[cpClampCurve(e1)]
+  out[off +% 2u64] = curve[cpClampCurve(e2)]
+}
+
+fun benchCameraPipeIdiomatic(raw: &Buf<U16>, curve: &Buf<U8>): U64 {
+  if (raw.len < CP_N *% CP_N || curve.len < 1024u64) { return 0u64 }
+  val planeSz = CP_P *% CP_P
+  var gr = Buf<U16>.zeros(planeSz)
+  var rr = Buf<U16>.zeros(planeSz)
+  var bb = Buf<U16>.zeros(planeSz)
+  var gb = Buf<U16>.zeros(planeSz)
+
+  for (y in 0u64 until CP_P) {
+    val row = y *% CP_P
+    val ry = 2u64 *% y +% 2u64
+    for (x in 0u64 until CP_P) {
+      val i = row +% x
+      val rx = 2u64 *% x +% 2u64
+      gr[i] = cpSuppressed(raw, rx, ry)
+      rr[i] = cpSuppressed(raw, rx +% 1u64, ry)
+      bb[i] = cpSuppressed(raw, rx, ry +% 1u64)
+      gb[i] = cpSuppressed(raw, rx +% 1u64, ry +% 1u64)
+    }
+  }
+
+  var gR = Buf<U16>.zeros(planeSz)
+  var gB = Buf<U16>.zeros(planeSz)
+  for (y in 1u64 until (CP_P -% 1u64)) {
+    val row = y *% CP_P
+    for (x in 1u64 until (CP_P -% 1u64)) {
+      val i = row +% x
+      gR[i] = cpGreen(gb[i -% CP_P].toI32(), gb[i].toI32(), gr[i +% 1u64].toI32(), gr[i].toI32())
+      gB[i] = cpGreen(gr[i +% CP_P].toI32(), gr[i].toI32(), gb[i -% 1u64].toI32(), gb[i].toI32())
+    }
+  }
+
+  var image = Buf<U8>.zeros(CP_M *% CP_M *% 3u64)
+  for (y in 2u64 until (CP_P -% 2u64)) {
+    val row = y *% CP_P
+    val outRow = (2u64 *% y -% 4u64) *% CP_M
+    for (x in 2u64 until (CP_P -% 2u64)) {
+      val i = row +% x
+      val rGr = gr[i].toI32() -% cpAvgI32(gR[i].toI32(), gR[i -% 1u64].toI32()) +% cpAvgI32(rr[i -% 1u64].toI32(), rr[i].toI32())
+      val bGr = gr[i].toI32() -% cpAvgI32(gB[i].toI32(), gB[i -% CP_P].toI32()) +% cpAvgI32(bb[i].toI32(), bb[i -% CP_P].toI32())
+      val rGb = gb[i].toI32() -% cpAvgI32(gR[i].toI32(), gR[i +% CP_P].toI32()) +% cpAvgI32(rr[i].toI32(), rr[i +% CP_P].toI32())
+      val bGb = gb[i].toI32() -% cpAvgI32(gB[i].toI32(), gB[i +% 1u64].toI32()) +% cpAvgI32(bb[i].toI32(), bb[i +% 1u64].toI32())
+
+      val downLeft = i +% CP_P -% 1u64
+      val rB = if (cpAbsI32(rr[i].toI32() -% rr[downLeft].toI32()) < cpAbsI32(rr[i -% 1u64].toI32() -% rr[i +% CP_P].toI32())) {
+        gB[i].toI32() -% cpAvgI32(gR[i].toI32(), gR[downLeft].toI32()) +% cpAvgI32(rr[i].toI32(), rr[downLeft].toI32())
+      } else {
+        gB[i].toI32() -% cpAvgI32(gR[i -% 1u64].toI32(), gR[i +% CP_P].toI32()) +% cpAvgI32(rr[i -% 1u64].toI32(), rr[i +% CP_P].toI32())
+      }
+
+      val upRight = i -% CP_P +% 1u64
+      val bR = if (cpAbsI32(bb[i].toI32() -% bb[upRight].toI32()) < cpAbsI32(bb[i +% 1u64].toI32() -% bb[i -% CP_P].toI32())) {
+        gR[i].toI32() -% cpAvgI32(gB[i].toI32(), gB[upRight].toI32()) +% cpAvgI32(bb[i].toI32(), bb[upRight].toI32())
+      } else {
+        gR[i].toI32() -% cpAvgI32(gB[i +% 1u64].toI32(), gB[i -% CP_P].toI32()) +% cpAvgI32(bb[i +% 1u64].toI32(), bb[i -% CP_P].toI32())
+      }
+
+      val off = (outRow +% (2u64 *% x -% 4u64)) *% 3u64
+      cpPutBuf(image, off, rGr, gr[i].toI32(), bGr, curve)
+      cpPutBuf(image, off +% 3u64, rr[i].toI32(), gR[i].toI32(), bR, curve)
+      cpPutBuf(image, off +% CP_M3, rB, gB[i].toI32(), bb[i].toI32(), curve)
+      cpPutBuf(image, off +% CP_M3 +% 3u64, rGb, gb[i].toI32(), bGb, curve)
+    }
+  }
+
+  var s0 = 0u64
+  var s1 = 0u64
+  var s2 = 0u64
+  var hash = 0xcbf29ce484222325u64
+  for (y in 1u64 until (CP_M -% 1u64)) {
+    val row = y *% CP_M
+    for (x in 1u64 until (CP_M -% 1u64)) {
+      val base = (row +% x) *% 3u64
+      for (c in 0u64 until 3u64) {
+        val at = base +% c
+        val b0 = cpAvgI32(cpAvgI32(image[at -% CP_M3 -% 3u64].toI32(), image[at +% CP_M3 -% 3u64].toI32()), image[at -% 3u64].toI32())
+        val b1 = cpAvgI32(cpAvgI32(image[at -% CP_M3].toI32(), image[at +% CP_M3].toI32()), image[at].toI32())
+        val b2 = cpAvgI32(cpAvgI32(image[at -% CP_M3 +% 3u64].toI32(), image[at +% CP_M3 +% 3u64].toI32()), image[at +% 3u64].toI32())
+        val unsharp = cpAvgI32(cpAvgI32(b0, b2), b1)
+        val v = cpMinI32(cpMaxI32(2i32 *% image[at].toI32() -% unsharp, 0i32), 255i32).truncU32().toU64()
+        if (c == 0u64) { s0 = s0 +% v }
+        else if (c == 1u64) { s1 = s1 +% v }
+        else { s2 = s2 +% v }
+        hash = (hash ^ v) *% 0x100000001b3u64
+      }
+    }
+  }
+  hash ^ (s0 +% (s1 << 16) +% (s2 << 32))
+}
+
+inline fun cpStage1Row(
+  raw: &Buf<U16>,
+  py: U64,
+  grRing: &mut Buf<U16>,
+  rrRing: &mut Buf<U16>,
+  bbRing: &mut Buf<U16>,
+  gbRing: &mut Buf<U16>
+) {
+  if (raw.len < CP_N *% CP_N || grRing.len < 760u64 || rrRing.len < 760u64 || bbRing.len < 760u64 || gbRing.len < 760u64) { return }
+  val slotBase = (py & 3u64) *% CP_P
+  val r0 = (2u64 *% py +% 2u64) *% CP_N
+  val r1 = r0 +% CP_N
+  val twoN = 2u64 *% CP_N
+  for (x in 0u64 until CP_P) {
+    val rx = 2u64 *% x +% 2u64
+    val i0 = r0 +% rx
+    val br0 = cpMaxI32(cpMaxI32(raw[i0 -% 2u64].toI32(), raw[i0 +% 2u64].toI32()), cpMaxI32(raw[i0 -% twoN].toI32(), raw[i0 +% twoN].toI32()))
+    grRing[slotBase +% x] = cpMinI32(raw[i0].toI32(), br0).truncU16()
+
+    val i1 = i0 +% 1u64
+    val br1 = cpMaxI32(cpMaxI32(raw[i1 -% 2u64].toI32(), raw[i1 +% 2u64].toI32()), cpMaxI32(raw[i1 -% twoN].toI32(), raw[i1 +% twoN].toI32()))
+    rrRing[slotBase +% x] = cpMinI32(raw[i1].toI32(), br1).truncU16()
+
+    val j0 = r1 +% rx
+    val bb0 = cpMaxI32(cpMaxI32(raw[j0 -% 2u64].toI32(), raw[j0 +% 2u64].toI32()), cpMaxI32(raw[j0 -% twoN].toI32(), raw[j0 +% twoN].toI32()))
+    bbRing[slotBase +% x] = cpMinI32(raw[j0].toI32(), bb0).truncU16()
+
+    val j1 = j0 +% 1u64
+    val bg1 = cpMaxI32(cpMaxI32(raw[j1 -% 2u64].toI32(), raw[j1 +% 2u64].toI32()), cpMaxI32(raw[j1 -% twoN].toI32(), raw[j1 +% twoN].toI32()))
+    gbRing[slotBase +% x] = cpMinI32(raw[j1].toI32(), bg1).truncU16()
+  }
+}
+
+inline fun cpStage2Row(
+  py: U64,
+  grRing: &Buf<U16>,
+  gbRing: &Buf<U16>,
+  gRRing: &mut Buf<U16>,
+  gBRing: &mut Buf<U16>
+) {
+  if (grRing.len < 760u64 || gbRing.len < 760u64 || gRRing.len < 760u64 || gBRing.len < 760u64) { return }
+  val sm = ((py -% 1u64) & 3u64) *% CP_P
+  val s0 = (py & 3u64) *% CP_P
+  val sp = ((py +% 1u64) & 3u64) *% CP_P
+  for (x in 1u64 until (CP_P -% 1u64)) {
+    gRRing[s0 +% x] = cpGreen(gbRing[sm +% x].toI32(), gbRing[s0 +% x].toI32(), grRing[s0 +% x +% 1u64].toI32(), grRing[s0 +% x].toI32())
+    gBRing[s0 +% x] = cpGreen(grRing[sp +% x].toI32(), grRing[s0 +% x].toI32(), gbRing[s0 +% x -% 1u64].toI32(), gbRing[s0 +% x].toI32())
+  }
+}
+
+inline fun cpSharpenRow(
+  rgbRing: &Buf<U8>,
+  prevOff: U64,
+  curOff: U64,
+  nextOff: U64,
+  vblur: &mut Buf<U8>,
+  s0: &mut U64,
+  s1: &mut U64,
+  s2: &mut U64,
+  hash: &mut U64
+) {
+  if (rgbRing.len < 4464u64 || vblur.len < CP_M3) { return }
+  for (k in 0u64 until CP_M3) {
+    vblur[k] = cpAvgI32(cpAvgI32(rgbRing[prevOff +% k].toI32(), rgbRing[nextOff +% k].toI32()), rgbRing[curOff +% k].toI32()).truncU8()
+  }
+  var h = hash
+  var c0 = s0
+  var c1 = s1
+  var c2 = s2
+  for (x in 1u64 until (CP_M -% 1u64)) {
+    val o = x *% 3u64
+    val u0 = cpAvgI32(cpAvgI32(vblur[o -% 3u64].toI32(), vblur[o +% 3u64].toI32()), vblur[o].toI32())
+    val v0 = cpMinI32(cpMaxI32(2i32 *% rgbRing[curOff +% o].toI32() -% u0, 0i32), 255i32).truncU32().toU64()
+    val u1 = cpAvgI32(cpAvgI32(vblur[o -% 2u64].toI32(), vblur[o +% 4u64].toI32()), vblur[o +% 1u64].toI32())
+    val v1 = cpMinI32(cpMaxI32(2i32 *% rgbRing[curOff +% o +% 1u64].toI32() -% u1, 0i32), 255i32).truncU32().toU64()
+    val u2 = cpAvgI32(cpAvgI32(vblur[o -% 1u64].toI32(), vblur[o +% 5u64].toI32()), vblur[o +% 2u64].toI32())
+    val v2 = cpMinI32(cpMaxI32(2i32 *% rgbRing[curOff +% o +% 2u64].toI32() -% u2, 0i32), 255i32).truncU32().toU64()
+    c0 = c0 +% v0
+    c1 = c1 +% v1
+    c2 = c2 +% v2
+    h = (h ^ v0) *% 0x100000001b3u64
+    h = (h ^ v1) *% 0x100000001b3u64
+    h = (h ^ v2) *% 0x100000001b3u64
+  }
+  s0 = c0
+  s1 = c1
+  s2 = c2
+  hash = h
+}
+
+fun benchCameraPipeOptimized(raw: &Buf<U16>, curve: &Buf<U8>): U64 {
+  if (raw.len < CP_N *% CP_N || curve.len < 1024u64) { return 0u64 }
+  // L1-resident rolling-row ring buffers (local unique Buf: zero CoW copies, zero Array-by-value copies)
+  var grRing = Buf<U16>.zeros(760u64)
+  var rrRing = Buf<U16>.zeros(760u64)
+  var bbRing = Buf<U16>.zeros(760u64)
+  var gbRing = Buf<U16>.zeros(760u64)
+  var gRRing = Buf<U16>.zeros(760u64)
+  var gBRing = Buf<U16>.zeros(760u64)
+  var rgbRing = Buf<U8>.zeros(4464u64)
+  var vblur = Buf<U8>.zeros(CP_M3)
+
+  cpStage1Row(raw, 0u64, grRing, rrRing, bbRing, gbRing)
+  cpStage1Row(raw, 1u64, grRing, rrRing, bbRing, gbRing)
+  cpStage1Row(raw, 2u64, grRing, rrRing, bbRing, gbRing)
+  cpStage1Row(raw, 3u64, grRing, rrRing, bbRing, gbRing)
+  cpStage2Row(1u64, grRing, gbRing, gRRing, gBRing)
+  cpStage2Row(2u64, grRing, gbRing, gRRing, gBRing)
+
+  var s0 = 0u64
+  var s1 = 0u64
+  var s2 = 0u64
+  var hash = 0xcbf29ce484222325u64
+
+  for (y in 2u64 until (CP_P -% 2u64)) {
+    cpStage1Row(raw, y +% 2u64, grRing, rrRing, bbRing, gbRing)
+    cpStage2Row(y +% 1u64, grRing, gbRing, gRRing, gBRing)
+
+    val sm = ((y -% 1u64) & 3u64) *% CP_P
+    val sc = (y & 3u64) *% CP_P
+    val sp = ((y +% 1u64) & 3u64) *% CP_P
+
+    val ry0 = 2u64 *% y -% 4u64
+    val ry1 = ry0 +% 1u64
+    val out0 = (ry0 & 3u64) *% CP_M3
+    val out1 = (ry1 & 3u64) *% CP_M3
+
+    for (x in 2u64 until (CP_P -% 2u64)) {
+      val grv = grRing[sc +% x].toI32()
+      val rrv = rrRing[sc +% x].toI32()
+      val bbv = bbRing[sc +% x].toI32()
+      val gbv = gbRing[sc +% x].toI32()
+      val grV = gRRing[sc +% x].toI32()
+      val gbV = gBRing[sc +% x].toI32()
+
+      val rGr = grv -% cpAvgI32(grV, gRRing[sc +% x -% 1u64].toI32()) +% cpAvgI32(rrRing[sc +% x -% 1u64].toI32(), rrv)
+      val bGr = grv -% cpAvgI32(gbV, gBRing[sm +% x].toI32()) +% cpAvgI32(bbv, bbRing[sm +% x].toI32())
+      val rGb = gbv -% cpAvgI32(grV, gRRing[sp +% x].toI32()) +% cpAvgI32(rrv, rrRing[sp +% x].toI32())
+      val bGb = gbv -% cpAvgI32(gbV, gBRing[sc +% x +% 1u64].toI32()) +% cpAvgI32(bbv, bbRing[sc +% x +% 1u64].toI32())
+
+      val rB = if (cpAbsI32(rrv -% rrRing[sp +% x -% 1u64].toI32()) < cpAbsI32(rrRing[sc +% x -% 1u64].toI32() -% rrRing[sp +% x].toI32())) {
+        gbV -% cpAvgI32(grV, gRRing[sp +% x -% 1u64].toI32()) +% cpAvgI32(rrv, rrRing[sp +% x -% 1u64].toI32())
+      } else {
+        gbV -% cpAvgI32(gRRing[sc +% x -% 1u64].toI32(), gRRing[sp +% x].toI32()) +% cpAvgI32(rrRing[sc +% x -% 1u64].toI32(), rrRing[sp +% x].toI32())
+      }
+
+      val bR = if (cpAbsI32(bbv -% bbRing[sm +% x +% 1u64].toI32()) < cpAbsI32(bbRing[sc +% x +% 1u64].toI32() -% bbRing[sm +% x].toI32())) {
+        grV -% cpAvgI32(gbV, gBRing[sm +% x +% 1u64].toI32()) +% cpAvgI32(bbv, bbRing[sm +% x +% 1u64].toI32())
+      } else {
+        grV -% cpAvgI32(gBRing[sc +% x +% 1u64].toI32(), gBRing[sm +% x].toI32()) +% cpAvgI32(bbRing[sc +% x +% 1u64].toI32(), bbRing[sm +% x].toI32())
+      }
+
+      val ox = (2u64 *% x -% 4u64) *% 3u64
+      cpPutBuf(rgbRing, out0 +% ox, rGr, grv, bGr, curve)
+      cpPutBuf(rgbRing, out0 +% ox +% 3u64, rrv, grV, bR, curve)
+      cpPutBuf(rgbRing, out1 +% ox, rB, gbV, bbv, curve)
+      cpPutBuf(rgbRing, out1 +% ox +% 3u64, rGb, gbv, bGb, curve)
+    }
+
+    if (ry0 >= 2u64) {
+      val prev0 = ((ry0 -% 2u64) & 3u64) *% CP_M3
+      val cur0 = ((ry0 -% 1u64) & 3u64) *% CP_M3
+      cpSharpenRow(rgbRing, prev0, cur0, out0, vblur, s0, s1, s2, hash)
+    }
+    if (ry1 >= 2u64) {
+      val prev1 = ((ry1 -% 2u64) & 3u64) *% CP_M3
+      val cur1 = ((ry1 -% 1u64) & 3u64) *% CP_M3
+      cpSharpenRow(rgbRing, prev1, cur1, out1, vblur, s0, s1, s2, hash)
+    }
+  }
+  hash ^ (s0 +% (s1 << 16) +% (s2 << 32))
+}
+
+// ============================================================================
+// 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+// ============================================================================
+const NL_N: U64 = 96u64
+const NL_RADIUS: U64 = 3u64
+const NL_SIDE: U64 = 7u64
+const NL_P: U64 = 102u64   // NL_N + 2 * NL_RADIUS
+const NL_PAD: U64 = 108u64 // NL_N + 4 * NL_RADIUS
+const NL_RING_STRIDE: U64 = 104u64
+
+inline fun nlClamp(i: I64, n: I64): U64 =
+  if (i < 0i64) { 0u64 } else if (i >= n) { (n -% 1i64).truncU64() } else { i.truncU64() }
+
+inline fun nlPixel(img: &Buf<F64>, x: I64, y: I64): F64 =
+  img[nlClamp(y, 96i64) *% NL_N +% nlClamp(x, 96i64)]
+
+inline fun nlWeight(dist: F64): F64 {
+  var w = 1.0f64 - dist / 180.0f64
+  if (w < 0.0f64) { return 0.0f64 }
+  w = w * w; w = w * w; w = w * w; w = w * w
+  w = w * w; w = w * w; w = w * w; w = w * w
+  w
+}
+
+fun nlInitImage(): Buf<F64> {
+  var img = Buf<F64>.zeros(NL_N *% NL_N)
+  var seed = 42u64
+  val inv1024 = 1.0f64 / 1024.0f64
+  for (y in 0u64 until NL_N) {
+    val row = y *% NL_N
+    for (x in 0u64 until NL_N) {
+      val grad = (768u64 *% (x +% y)) / (2u64 *% NL_N)
+      val noise = splitmix64Next(seed) >> 56
+      val q = grad +% noise
+      img[row +% x] = q.toF64() * inv1024
+    }
+  }
+  img
+}
+
+fun nlInitPadded(img: &Buf<F64>): Buf<F64> {
+  var pad = Buf<F64>.zeros(NL_PAD *% NL_PAD)
+  for (y in 0u64 until NL_PAD) {
+    val sy = nlClamp(y.truncI64() -% 6i64, 96i64)
+    val dstRow = y *% NL_PAD
+    val srcRow = sy *% NL_N
+    for (x in 0u64 until NL_PAD) {
+      val sx = nlClamp(x.truncI64() -% 6i64, 96i64)
+      pad[dstRow +% x] = img[srcRow +% sx]
+    }
+  }
+  pad
+}
+
+fun benchNlMeansIdiomatic(img: &Buf<F64>): U64 {
+  if (img.len < NL_N *% NL_N) { return 0u64 }
+  var differences = Buf<F64>.zeros(NL_P *% NL_P)
+  var columns = Buf<F64>.zeros(NL_N *% NL_P)
+  var sums = Buf<F64>.zeros(NL_N *% NL_N)
+  var weights = Buf<F64>.zeros(NL_N *% NL_N)
+
+  for (dyu in 0u64 until NL_SIDE) {
+    val dy = dyu.truncI64() -% 3i64
+    for (dxu in 0u64 until NL_SIDE) {
+      val dx = dxu.truncI64() -% 3i64
+      for (y in 0u64 until NL_P) {
+        val yi = y.truncI64() -% 3i64
+        val row = y *% NL_P
+        for (x in 0u64 until NL_P) {
+          val xi = x.truncI64() -% 3i64
+          val d = nlPixel(img, xi, yi) - nlPixel(img, xi +% dx, yi +% dy)
+          differences[row +% x] = d * d
+        }
+      }
+      for (y in 0u64 until NL_N) {
+        val cRow = y *% NL_P
+        for (x in 0u64 until NL_P) {
+          var s = 0.0f64
+          for (t in 0u64 until NL_SIDE) {
+            s = s + differences[(y +% t) *% NL_P +% x]
+          }
+          columns[cRow +% x] = s
+        }
+      }
+      for (y in 0u64 until NL_N) {
+        val yi = y.truncI64()
+        val cRow = y *% NL_P
+        val oRow = y *% NL_N
+        for (x in 0u64 until NL_N) {
+          var dist = 0.0f64
+          for (t in 0u64 until NL_SIDE) {
+            dist = dist + columns[cRow +% x +% t]
+          }
+          val w = nlWeight(dist)
+          sums[oRow +% x] = sums[oRow +% x] + w * nlPixel(img, x.truncI64() +% dx, yi +% dy)
+          weights[oRow +% x] = weights[oRow +% x] + w
+        }
+      }
+    }
+  }
+
+  var sum = 0u64
+  for (i in 0u64 until (NL_N *% NL_N)) {
+    sum = sum +% f64RoundU64((sums[i] / weights[i]) * 255.0f64)
+  }
+  sum
+}
+
+fun benchNlMeansOptimized(img: &Buf<F64>, pad: &Buf<F64>): U64 {
+  val n2 = NL_N *% NL_N
+  if (img.len < n2 || pad.len < NL_PAD *% NL_PAD) { return 0u64 }
+  var sums = [0.0f64; 9216]
+  var weights = [0.0f64; 9216]
+  var diffRing = [0.0f64; 832]
+  var colSum = [0.0f64; 104]
+  var pref = [0.0f64; 104]
+
+  for (dyu in 0u64 until NL_SIDE) {
+    val dy = dyu.truncI64() -% 3i64
+    for (dxu in 0u64 until NL_SIDE) {
+      val dx = dxu.truncI64() -% 3i64
+      if (dx == 0i64 && dy == 0i64) {
+        for (i in 0u64 until n2) {
+          sums[i] = sums[i] + img[i]
+          weights[i] = weights[i] + 1.0f64
+        }
+      } else {
+        for (x in 0u64 until NL_P) {
+          colSum[x] = 0.0f64
+        }
+        for (ry in 0u64 until NL_SIDE) {
+          val aBase = (ry +% NL_RADIUS) *% NL_PAD +% NL_RADIUS
+          val bBase = ((ry +% NL_RADIUS).truncI64() +% dy).truncU64() *% NL_PAD +% (NL_RADIUS.truncI64() +% dx).truncU64()
+          val drBase = (ry & 7u64) *% NL_RING_STRIDE
+          for (x in 0u64 until NL_P) {
+            val d = pad[aBase +% x] - pad[bBase +% x]
+            val d2 = d * d
+            diffRing[drBase +% x] = d2
+            colSum[x] = colSum[x] + d2
+          }
+        }
+
+        for (y in 0u64 until NL_N) {
+          if (y > 0u64) {
+            val addY = y +% NL_SIDE -% 1u64
+            val aBase = (addY +% NL_RADIUS) *% NL_PAD +% NL_RADIUS
+            val bBase = ((addY +% NL_RADIUS).truncI64() +% dy).truncU64() *% NL_PAD +% (NL_RADIUS.truncI64() +% dx).truncU64()
+            val drNew = (addY & 7u64) *% NL_RING_STRIDE
+            val drOld = ((y -% 1u64) & 7u64) *% NL_RING_STRIDE
+            for (x in 0u64 until NL_P) {
+              val d = pad[aBase +% x] - pad[bBase +% x]
+              val d2 = d * d
+              val old = diffRing[drOld +% x]
+              diffRing[drNew +% x] = d2
+              colSum[x] = (colSum[x] - old) + d2
+            }
+          }
+
+          var acc = 0.0f64
+          pref[0] = 0.0f64
+          for (px in 0u64 until NL_P) {
+            acc = acc + colSum[px]
+            pref[px +% 1u64] = acc
+          }
+
+          val rowOff = y *% NL_N
+          val nbrOff = ((y +% 6u64).truncI64() +% dy).truncU64() *% NL_PAD +% (6i64 +% dx).truncU64()
+          var x = 0u64
+          while (x < NL_N) decreases (NL_N -% x) {
+            for (k in 0u64 until 8u64) {
+              val xk = x +% k
+              val dist = pref[xk +% NL_SIDE] - pref[xk]
+              val raw = 1.0f64 - dist / 180.0f64
+              var w = if (raw > 0.0f64) { raw } else { 0.0f64 }
+              w = w * w; w = w * w; w = w * w; w = w * w
+              w = w * w; w = w * w; w = w * w; w = w * w
+              sums[rowOff +% xk] = w.fma(pad[nbrOff +% xk], sums[rowOff +% xk])
+              weights[rowOff +% xk] = weights[rowOff +% xk] + w
+            }
+            x = x +% 8u64
+          }
+        }
+      }
+    }
+  }
+
+  var sum = 0u64
+  for (i in 0u64 until n2) {
+    sum = sum +% f64RoundU64((sums[i] / weights[i]) * 255.0f64)
+  }
+  sum
+}
+
+// ============================================================================
+// 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 full ping-pong steps)
+// ============================================================================
+const JAC_N: U64 = 256u64
+const JAC_SZ: U64 = 65536u64
+const JAC_STEPS: U64 = 30u64
+
+fun jacInitA(): Buf<F64> {
+  var a = Buf<F64>.zeros(JAC_SZ)
+  val invN = 1.0f64 / JAC_N.toF64()
+  for (i in 0u64 until JAC_N) {
+    val row = i *% JAC_N
+    for (j in 0u64 until JAC_N) {
+      a[row +% j] = (i *% (j +% 2u64) +% 2u64).toF64() * invN
+    }
+  }
+  a
+}
+
+fun jacInitB(): Buf<F64> {
+  var b = Buf<F64>.zeros(JAC_SZ)
+  val invN = 1.0f64 / JAC_N.toF64()
+  for (i in 0u64 until JAC_N) {
+    val row = i *% JAC_N
+    for (j in 0u64 until JAC_N) {
+      b[row +% j] = (i *% (j +% 3u64) +% 3u64).toF64() * invN
+    }
+  }
+  b
+}
+
+fun jacStepIdi(from: &Buf<F64>, to: &mut Buf<F64>) {
+  if (from.len < JAC_SZ || to.len < JAC_SZ) { return }
+  for (i in 1u64 until (JAC_N -% 1u64)) {
+    val r = i *% JAC_N
+    for (j in 1u64 until (JAC_N -% 1u64)) {
+      to[r +% j] = 0.2f64 * ((((from[r +% j] + from[r +% j -% 1u64]) + from[r +% j +% 1u64])
+        + from[r +% JAC_N +% j]) + from[r -% JAC_N +% j])
+    }
+  }
+}
+
+fun benchJacobi2dIdiomatic(initA: &Buf<F64>, initB: &Buf<F64>): U64 {
+  if (initA.len < JAC_SZ || initB.len < JAC_SZ) { return 0u64 }
+  var a = Buf<F64>.zeros(JAC_SZ)
+  var b = Buf<F64>.zeros(JAC_SZ)
+  for (i in 0u64 until JAC_SZ) {
+    a[i] = initA[i]
+    b[i] = initB[i]
+  }
+  for (t in 0u64 until JAC_STEPS) {
+    jacStepIdi(a, b)
+    jacStepIdi(b, a)
+  }
+  var sum = 0.0f64
+  for (i in 0u64 until JAC_SZ) {
+    sum = sum + a[i]
+  }
+  f64RoundU64((sum / JAC_SZ.toF64()) * 1000000.0f64)
+}
+
+fun benchJacobi2dOptimized(initA: &Buf<F64>, initB: &Buf<F64>): U64 {
+  if (initA.len < JAC_SZ || initB.len < JAC_SZ) { return 0u64 }
+  var a = Buf<F64>.zeros(JAC_SZ)
+  for (i in 0u64 until JAC_SZ) { a[i] = initA[i] }
+  var bRing = [0.0f64; 768]
+  val bBotOff = (JAC_N -% 1u64) *% JAC_N
+
+  for (t in 0u64 until JAC_STEPS) {
+    var pPrev = 0u64
+    var pCur = JAC_N
+    var pNext = 2u64 *% JAC_N
+
+    for (j in 0u64 until JAC_N) {
+      bRing[pPrev +% j] = initB[j]
+    }
+    bRing[pCur] = initB[JAC_N]
+    bRing[pCur +% JAC_N -% 1u64] = initB[2u64 *% JAC_N -% 1u64]
+    for (j in 1u64 until (JAC_N -% 1u64)) {
+      bRing[pCur +% j] = 0.2f64 * ((((a[JAC_N +% j] + a[JAC_N +% j -% 1u64]) + a[JAC_N +% j +% 1u64])
+        + a[2u64 *% JAC_N +% j]) + a[j])
+    }
+
+    for (i in 2u64 until (JAC_N -% 1u64)) {
+      val r = i *% JAC_N
+      val rUp = r -% JAC_N
+      val rDn = r +% JAC_N
+      bRing[pNext] = initB[r]
+      bRing[pNext +% JAC_N -% 1u64] = initB[r +% JAC_N -% 1u64]
+      for (j in 1u64 until (JAC_N -% 1u64)) {
+        bRing[pNext +% j] = 0.2f64 * ((((a[r +% j] + a[r +% j -% 1u64]) + a[r +% j +% 1u64])
+          + a[rDn +% j]) + a[rUp +% j])
+      }
+      for (j in 1u64 until (JAC_N -% 1u64)) {
+        a[rUp +% j] = 0.2f64 * ((((bRing[pCur +% j] + bRing[pCur +% j -% 1u64]) + bRing[pCur +% j +% 1u64])
+          + bRing[pNext +% j]) + bRing[pPrev +% j])
+      }
+      val tmp = pPrev
+      pPrev = pCur
+      pCur = pNext
+      pNext = tmp
+    }
+    val lastDst = (JAC_N -% 2u64) *% JAC_N
+    for (j in 1u64 until (JAC_N -% 1u64)) {
+      a[lastDst +% j] = 0.2f64 * ((((bRing[pCur +% j] + bRing[pCur +% j -% 1u64]) + bRing[pCur +% j +% 1u64])
+        + initB[bBotOff +% j]) + bRing[pPrev +% j])
+    }
+  }
+
+  var sum = 0.0f64
+  for (i in 0u64 until JAC_SZ) {
+    sum = sum + a[i]
+  }
+  f64RoundU64((sum / JAC_SZ.toF64()) * 1000000.0f64)
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  val bgImg = bgInit()
+  val cpRaw = cpInitRaw()
+  val cpCurve = cpInitCurve()
+  val nlImg = nlInitImage()
+  val nlPad = nlInitPadded(nlImg)
+  val jacA0 = jacInitA()
+  val jacB0 = jacInitB()
+
+  benchRun(out, clock, bb, b"bilateral_grid", b"idiomatic") { _ -> benchBilateralGridIdiomatic(bgImg) }
+  benchRun(out, clock, bb, b"bilateral_grid", b"optimized") { _ -> benchBilateralGridOptimized(bgImg) }
+  benchRun(out, clock, bb, b"camera_pipe", b"idiomatic") { _ -> benchCameraPipeIdiomatic(cpRaw, cpCurve) }
+  benchRun(out, clock, bb, b"camera_pipe", b"optimized") { _ -> benchCameraPipeOptimized(cpRaw, cpCurve) }
+  benchRun(out, clock, bb, b"nl_means", b"idiomatic") { _ -> benchNlMeansIdiomatic(nlImg) }
+  benchRun(out, clock, bb, b"nl_means", b"optimized") { _ -> benchNlMeansOptimized(nlImg, nlPad) }
+  benchRun(out, clock, bb, b"jacobi_2d", b"idiomatic") { _ -> benchJacobi2dIdiomatic(jacA0, jacB0) }
+  benchRun(out, clock, bb, b"jacobi_2d", b"optimized") { _ -> benchJacobi2dOptimized(jacA0, jacB0) }
+}

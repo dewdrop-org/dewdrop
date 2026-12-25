@@ -20,7 +20,7 @@ const benchDir = path.join(repoRoot, 'benchmarks');
 const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
 const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
 
-const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1'];
+const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever'];
 
 const HEADER_TO_LANG = {
   'c': 'c',
@@ -32,6 +32,7 @@ const HEADER_TO_LANG = {
   'ultralang': 'ultra',
   'kujo': 'kujo',
   'k1': 'k1',
+  'cleverlang': 'clever',
   'dewdrop': 'dew',
   'dewdrop c': 'dew_cc',
 };
@@ -548,12 +549,13 @@ function loadCliSummary(meta) {
 function loadFormalSummary(meta) {
   const mdPath = path.join(benchDir, 'formal', 'RESULTS.md');
   const ratios = {};
-  const medians = { dew: [], cbmc: [], bee_lean: [], lean: [], slean: [], verus: [], dafny: [] };
-  const rssVals = { dew: [], cbmc: [], bee_lean: [], lean: [], slean: [], verus: [], dafny: [] };
+  const medians = { dew: [], cbmc: [], bee_lean: [], clever: [], lean: [], slean: [], verus: [], dafny: [] };
+  const rssVals = { dew: [], cbmc: [], bee_lean: [], clever: [], lean: [], slean: [], verus: [], dafny: [] };
 
   const FORMAL_HEADER_TO_KEY = {
     'dewdrop (`--prove-only`)': 'dew',
     'dewdrop (`dew prove`)': 'dew_cli',
+    'cleverlang (`clever prove`)': 'clever',
     'dafny': 'dafny',
     'verus (rust)': 'verus',
     'kani (rust)': 'kani',
@@ -626,9 +628,10 @@ function loadFormalSummary(meta) {
 
   const rows = [
     { name: 'Dewdrop', ratio: '1.0×', detail: fmtDetail('dew', '~1.3 ms · 3.9 MiB'), pct: 4, highlight: true },
-    { name: 'CBMC (C)', ratio: `${(ratios['CBMC (C)'] ?? 23.6).toFixed(1)}× slower`, detail: fmtDetail('cbmc', '33 ms · 23 MiB'), pct: logPct(ratios['CBMC (C)'] ?? 23.6), highlight: false },
-    { name: 'bee-lean (Lean 4)', ratio: `${(ratios['bee-lean (Lean 4)'] ?? 61.5).toFixed(1)}× slower`, detail: fmtDetail('bee_lean', '126 ms · 154 MiB'), pct: logPct(ratios['bee-lean (Lean 4)'] ?? 61.5), highlight: false },
-    { name: 'Lean 4', ratio: `${(ratios['Lean 4'] ?? 109.5).toFixed(1)}× slower`, detail: fmtDetail('lean', '146 ms · 327 MiB'), pct: logPct(ratios['Lean 4'] ?? 109.5), highlight: false },
+    { name: 'CBMC (C)', ratio: `${(ratios['CBMC (C)'] ?? 19.8).toFixed(1)}× slower`, detail: fmtDetail('cbmc', '33 ms · 23 MiB'), pct: logPct(ratios['CBMC (C)'] ?? 19.8), highlight: false },
+    { name: 'bee-lean (Lean 4)', ratio: `${(ratios['bee-lean (Lean 4)'] ?? 51.6).toFixed(1)}× slower`, detail: fmtDetail('bee_lean', '126 ms · 154 MiB'), pct: logPct(ratios['bee-lean (Lean 4)'] ?? 51.6), highlight: false },
+    { name: 'CleverLang', ratio: `${(ratios['CleverLang (`clever prove`)'] ?? 63.5).toFixed(1)}× slower`, detail: fmtDetail('clever', '95 ms · 57 MiB'), pct: logPct(ratios['CleverLang (`clever prove`)'] ?? 63.5), highlight: false },
+    { name: 'Lean 4', ratio: `${(ratios['Lean 4'] ?? 92.0).toFixed(1)}× slower`, detail: fmtDetail('lean', '146 ms · 327 MiB'), pct: logPct(ratios['Lean 4'] ?? 92.0), highlight: false },
     { name: 'slean (Lean 4)', ratio: `${(ratios['slean (Lean 4)'] ?? 141.5).toFixed(1)}× slower`, detail: fmtDetail('slean', '203 ms · 673 MiB'), pct: logPct(ratios['slean (Lean 4)'] ?? 141.5), highlight: false },
     { name: 'Verus (Rust)', ratio: `${(ratios['Verus (Rust)'] ?? 299.7).toFixed(1)}× slower`, detail: fmtDetail('verus', '506 ms · 334 MiB'), pct: logPct(ratios['Verus (Rust)'] ?? 299.7), highlight: false },
     { name: 'Dafny', ratio: `${(ratios['Dafny'] ?? 394.0).toFixed(1)}× slower`, detail: fmtDetail('dafny', '669 ms · 96 MiB'), pct: 100, highlight: false },
@@ -708,6 +711,7 @@ function main() {
       'UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)',
       'Kujo v1.11.0 runs on its bytecode VM (kujo run)',
       'k1 v0.1.0 (v2026.12.02) compiles via LLVM (--optimize, cpu=x86-64-v3)',
+      'CleverLang v0.4.2 compiles via --release --via-c (clang -O3 -march=x86-64-v3, ThinLTO)',
     ],
     peakRss: meta.x86PeakRssMiB || null,
     compileMsOverrides: meta.x86ColdCompileMsOverrides || { blood: 437.2 },
@@ -720,6 +724,7 @@ function main() {
     unsupportedLangs: {
       kujo: 'Not benchmarked on macOS arm64',
       k1: 'Not benchmarked on macOS arm64',
+      clever: 'Not benchmarked on macOS arm64',
     },
     notes: [
       'Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)',
@@ -736,6 +741,7 @@ function main() {
       faun: 'No RISC-V 64 target',
       kujo: 'No RISC-V 64 binary',
       k1: 'No RISC-V 64 target',
+      clever: 'No RISC-V 64 target',
     },
     notes: [
       'VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit',
@@ -752,7 +758,7 @@ function main() {
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
