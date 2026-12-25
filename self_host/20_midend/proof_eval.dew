@@ -18,8 +18,53 @@ const PEVAL_EARLY_RETURN: U32 = 4
 
 local const PEVAL_MAX_DEPTH: U32 = 64
 local const PEVAL_DEFAULT_FUEL: U32 = 16384
+local const PEVAL_GROUND_DEFAULT_FUEL: U32 = 327680
 local const PEVAL_MAX_ARRAYS: U32 = 64
+local const PEVAL_ARR_INIT_CAP: U32 = 128u32
+local const PEVAL_ARR_MAX_CAP: U32 = 1024u32
+local const PEVAL_ARR_MAX_DATA: U32 = 65536u32
 local const PEVAL_MAX_OBJS: U32 = 512
+
+local fn peval_arr_grow(arr_meta: Words, arr_data: Words, mb: U32, min_cap: U32) -> Bool {
+    if min_cap > PEVAL_ARR_MAX_CAP || mb > arr_meta.length || arr_meta.length - mb < 3u32 {
+        return false;
+    }
+    let old_doff = arr_meta[mb];
+    let len = arr_meta[mb + 1u32];
+    let cap_raw = arr_meta[mb + 2u32];
+    let cur_cap = cap_raw & U32_LOW31_MASK;
+    if cur_cap >= min_cap { return true; }
+    var new_cap = if cur_cap < PEVAL_ARR_INIT_CAP { PEVAL_ARR_INIT_CAP } else { cur_cap };
+    var steps = 0u32;
+    while new_cap < min_cap && new_cap < PEVAL_ARR_MAX_CAP && steps < 8u32 {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        new_cap = new_cap << 1u32;
+        steps = steps + 1u32;
+    }
+    if new_cap > PEVAL_ARR_MAX_CAP { new_cap = PEVAL_ARR_MAX_CAP; }
+    if new_cap < min_cap { return false; }
+    let need_w = new_cap << 1u32;
+    if arr_data.length > PEVAL_ARR_MAX_DATA || PEVAL_ARR_MAX_DATA - arr_data.length < need_w {
+        return false;
+    }
+    let copy_w = len << 1u32;
+    if old_doff > arr_data.length || arr_data.length - old_doff < copy_w {
+        return false;
+    }
+    let new_doff = arr_data.length;
+    append_zero_words(arr_data, need_w);
+    var wi = 0u32;
+    while wi < copy_w {
+        invariant wi <= copy_w
+        decreases copy_w - wi
+        arr_data[new_doff + wi] = arr_data[old_doff + wi];
+        wi = wi + 1u32;
+    }
+    arr_meta[mb] = new_doff;
+    arr_meta[mb + 2u32] = new_cap | (cap_raw & U32_SIGN_BIT);
+    true
+}
 
 // Bounded per-object raw memory heap stored inside `env.c_meta[1..]` (preserving `c_meta[0]`):
 //   [0] = c_idx cached entry count
@@ -40,6 +85,8 @@ local const PEVAL_HEAP_DATA_BASE: U32 = 100u32
 local const PEVAL_HEAP_MAX_BYTES: U32 = 8192u32
 local const PEVAL_HEAP_MAX_ALLOC: U32 = 1024u32
 local const PEVAL_HEAP_ADDR_BASE: U32 = 0x1000_0000u32
+local const PEVAL_HEAP_SLOT_SHIFT: U32 = 16u32
+local const PEVAL_HEAP_SLOT_MASK: U32 = 0xFFFFu32
 local const PEVAL_HEAP_UNINIT: U32 = 0x100u32
 
 fn peval_heap_reset(c_meta: Words) -> Unit {
@@ -98,9 +145,11 @@ local fn peval_heap_should_fail_alloc(c_meta: Words) -> Bool {
 
 // Allocate a fresh bounded live object of `sz` bytes (`<= PEVAL_HEAP_MAX_ALLOC`),
 // initialized with `init_word` (`0` = zeroed, `PEVAL_HEAP_UNINIT` = uninitialized) and tagged with `live_tag`
-// (`1` = heap, `2 + depth` = stack alloca), returning `PEVAL_HEAP_ADDR_BASE + base_off` or `0u32` on cap overflow.
+// (`1` = heap, `2 + depth` = stack alloca), giving each object `nd` its own 64 KiB virtual slot
+// `PEVAL_HEAP_ADDR_BASE + (nd << 16)` while packing backing storage at `PEVAL_HEAP_DATA_BASE + used`.
 local fn peval_heap_alloc(c_meta: Words, sz: U32, init_word: U32, live_tag: U32) -> U32 {
     returns(addr => addr == 0u32 || addr >= PEVAL_HEAP_ADDR_BASE)
+    prove PEVAL_HEAP_MAX_ALLOC <= PEVAL_HEAP_SLOT_MASK
     peval_heap_ensure(c_meta);
     if sz > PEVAL_HEAP_MAX_ALLOC || live_tag == 0u32 { return 0u32; }
     let nd = c_meta[2];
@@ -122,7 +171,7 @@ local fn peval_heap_alloc(c_meta: Words, sz: U32, init_word: U32, live_tag: U32)
         c_meta.push(init_word);
         pi = pi + 1u32;
     }
-    PEVAL_HEAP_ADDR_BASE + used
+    PEVAL_HEAP_ADDR_BASE + (nd << PEVAL_HEAP_SLOT_SHIFT)
 }
 
 local fn peval_heap_pop_frame(c_meta: Words, depth: U32) -> Unit {
@@ -143,37 +192,30 @@ local fn peval_heap_pop_frame(c_meta: Words, depth: U32) -> Unit {
 }
 
 local fn peval_heap_find_containing(c_meta: Words, soff: U32) -> U32 {
+    returns(idx => idx == U32_MAX || idx < PEVAL_HEAP_MAX_OBJS)
     if c_meta.length < PEVAL_HEAP_DATA_BASE || c_meta[1] != PEVAL_HEAP_MAGIC { return U32_MAX; }
     let nd = c_meta[2];
     let lim = if nd > PEVAL_HEAP_MAX_OBJS { PEVAL_HEAP_MAX_OBJS } else { nd };
-    var i = 0u32;
-    while i < lim {
-        invariant i <= lim
-        decreases lim - i
-        let db = PEVAL_HEAP_HDR + i * PEVAL_HEAP_DESC_STRIDE;
-        let boff = c_meta[db];
-        let bsz = c_meta[db + 1u32];
-        if soff >= boff && ((bsz > 0u32 && soff - boff < bsz) || (bsz == 0u32 && soff == boff)) {
-            return i;
-        }
-        i = i + 1u32;
+    let idx = soff >> PEVAL_HEAP_SLOT_SHIFT;
+    let rel = soff & PEVAL_HEAP_SLOT_MASK;
+    if idx >= lim { return U32_MAX; }
+    let db = PEVAL_HEAP_HDR + idx * PEVAL_HEAP_DESC_STRIDE;
+    let bsz = c_meta[db + 1u32];
+    if (bsz > 0u32 && rel < bsz) || (bsz == 0u32 && rel == 0u32) {
+        return idx;
     }
     U32_MAX
 }
 
 local fn peval_heap_find_exact(c_meta: Words, soff: U32) -> U32 {
+    returns(idx => idx == U32_MAX || idx < PEVAL_HEAP_MAX_OBJS)
     if c_meta.length < PEVAL_HEAP_DATA_BASE || c_meta[1] != PEVAL_HEAP_MAGIC { return U32_MAX; }
     let nd = c_meta[2];
     let lim = if nd > PEVAL_HEAP_MAX_OBJS { PEVAL_HEAP_MAX_OBJS } else { nd };
-    var i = 0u32;
-    while i < lim {
-        invariant i <= lim
-        decreases lim - i
-        let db = PEVAL_HEAP_HDR + i * PEVAL_HEAP_DESC_STRIDE;
-        if c_meta[db] == soff { return i; }
-        i = i + 1u32;
-    }
-    U32_MAX
+    let idx = soff >> PEVAL_HEAP_SLOT_SHIFT;
+    let rel = soff & PEVAL_HEAP_SLOT_MASK;
+    if rel != 0u32 || idx >= lim { return U32_MAX; }
+    idx
 }
 
 local fn peval_heap_free(c_meta: Words, addr_lo: U32, addr_hi: U32) -> U32 {
@@ -204,10 +246,15 @@ local fn peval_heap_load(c_meta: Words, addr_lo: U32, addr_hi: U32, mf_ty: U64, 
     let db = PEVAL_HEAP_HDR + idx * PEVAL_HEAP_DESC_STRIDE;
     let boff = c_meta[db];
     let bsz = c_meta[db + 1u32];
+    let rel = soff & PEVAL_HEAP_SLOT_MASK;
     if c_meta[db + 2u32] == 0u32 { return PEVAL_TRAP; }
-    if soff < boff || bsz < w || soff - boff > bsz - w { return PEVAL_TRAP; }
-    let data_pos = PEVAL_HEAP_DATA_BASE + soff;
-    if data_pos > c_meta.length || c_meta.length - data_pos < w { return PEVAL_TRAP; }
+    if bsz < w || rel > bsz - w { return PEVAL_TRAP; }
+    let mlen = c_meta.length;
+    if boff > mlen || rel > mlen - boff || PEVAL_HEAP_DATA_BASE > mlen - (boff + rel) {
+        return PEVAL_TRAP;
+    }
+    let data_pos = PEVAL_HEAP_DATA_BASE + boff + rel;
+    if mlen - data_pos < w { return PEVAL_TRAP; }
     var bits = 0u64;
     var bi_m = 0u32;
     while bi_m < w {
@@ -250,10 +297,15 @@ local fn peval_heap_store(c_meta: Words, addr_lo: U32, addr_hi: U32, mf_word: U3
     let db = PEVAL_HEAP_HDR + idx * PEVAL_HEAP_DESC_STRIDE;
     let boff = c_meta[db];
     let bsz = c_meta[db + 1u32];
+    let rel = soff & PEVAL_HEAP_SLOT_MASK;
     if c_meta[db + 2u32] == 0u32 { return PEVAL_TRAP; }
-    if soff < boff || bsz < w || soff - boff > bsz - w { return PEVAL_TRAP; }
-    let data_pos = PEVAL_HEAP_DATA_BASE + soff;
-    if data_pos > c_meta.length || c_meta.length - data_pos < w { return PEVAL_TRAP; }
+    if bsz < w || rel > bsz - w { return PEVAL_TRAP; }
+    let mlen = c_meta.length;
+    if boff > mlen || rel > mlen - boff || PEVAL_HEAP_DATA_BASE > mlen - (boff + rel) {
+        return PEVAL_TRAP;
+    }
+    let data_pos = PEVAL_HEAP_DATA_BASE + boff + rel;
+    if mlen - data_pos < w { return PEVAL_TRAP; }
     var bi_m = 0u32;
     while bi_m < w {
         invariant bi_m <= w
@@ -277,9 +329,14 @@ local fn peval_heap_bulk(c_meta: Words, sub_op: U32, dst: U64, src_or_b: U64, le
     let ddb = PEVAL_HEAP_HDR + didx * PEVAL_HEAP_DESC_STRIDE;
     let dboff = c_meta[ddb];
     let dbsz = c_meta[ddb + 1u32];
-    if c_meta[ddb + 2u32] == 0u32 || dsoff < dboff || dbsz < n || dsoff - dboff > dbsz - n { return PEVAL_TRAP; }
-    let dpos = PEVAL_HEAP_DATA_BASE + dsoff;
-    if dpos > c_meta.length || c_meta.length - dpos < n { return PEVAL_TRAP; }
+    let drel = dsoff & PEVAL_HEAP_SLOT_MASK;
+    if c_meta[ddb + 2u32] == 0u32 || dbsz < n || drel > dbsz - n { return PEVAL_TRAP; }
+    let mlen = c_meta.length;
+    if dboff > mlen || drel > mlen - dboff || PEVAL_HEAP_DATA_BASE > mlen - (dboff + drel) {
+        return PEVAL_TRAP;
+    }
+    let dpos = PEVAL_HEAP_DATA_BASE + dboff + drel;
+    if mlen - dpos < n { return PEVAL_TRAP; }
     if sub_op == 2u32 {
         let bv = u32_low(src_or_b) & 255u32;
         var bi = 0u32;
@@ -301,11 +358,16 @@ local fn peval_heap_bulk(c_meta: Words, sub_op: U32, dst: U64, src_or_b: U64, le
     let sdb = PEVAL_HEAP_HDR + sidx * PEVAL_HEAP_DESC_STRIDE;
     let sboff = c_meta[sdb];
     let sbsz = c_meta[sdb + 1u32];
-    if c_meta[sdb + 2u32] == 0u32 || ssoff < sboff || sbsz < n || ssoff - sboff > sbsz - n { return PEVAL_TRAP; }
-    let spos = PEVAL_HEAP_DATA_BASE + ssoff;
-    if spos > c_meta.length || c_meta.length - spos < n { return PEVAL_TRAP; }
+    let srel = ssoff & PEVAL_HEAP_SLOT_MASK;
+    if c_meta[sdb + 2u32] == 0u32 || sbsz < n || srel > sbsz - n { return PEVAL_TRAP; }
+    if sboff > mlen || srel > mlen - sboff || PEVAL_HEAP_DATA_BASE > mlen - (sboff + srel) {
+        return PEVAL_TRAP;
+    }
+    let spos = PEVAL_HEAP_DATA_BASE + sboff + srel;
+    if mlen - spos < n { return PEVAL_TRAP; }
     if n == 0u32 { return PEVAL_OK; }
-    if sub_op == 0u32 && ((dpos <= spos && spos - dpos < n) || (spos < dpos && dpos - spos < n)) {
+    if sub_op == 0u32 && didx == sidx &&
+        ((drel <= srel && srel - drel < n) || (srel < drel && drel - srel < n)) {
         return PEVAL_TRAP;
     }
     var ci = 0u32;
@@ -342,11 +404,11 @@ local fn peval_heap_ptr_ok(c_meta: Words, ptr_lo: U32, ptr_hi: U32, len: U64, mo
     let idx = peval_heap_find_containing(c_meta, soff);
     if idx == U32_MAX || idx >= PEVAL_HEAP_MAX_OBJS { return 0u32; }
     let db = PEVAL_HEAP_HDR + idx * PEVAL_HEAP_DESC_STRIDE;
-    let boff = c_meta[db];
     let bsz = c_meta[db + 1u32];
-    if c_meta[db + 2u32] == 0u32 || soff < boff { return 0u32; }
-    if (mode & PTR_OK_FRESH) != 0u32 && soff != boff { return 0u32; }
-    let rem = u32_pair(bsz - (soff - boff), 0u32);
+    let rel = soff & PEVAL_HEAP_SLOT_MASK;
+    if c_meta[db + 2u32] == 0u32 || rel > bsz { return 0u32; }
+    if (mode & PTR_OK_FRESH) != 0u32 && rel != 0u32 { return 0u32; }
+    let rem = u32_pair(bsz - rel, 0u32);
     if len <= rem { 1u32 } else { 0u32 }
 }
 
@@ -1196,7 +1258,9 @@ local fn peval_exec_loop(
                 }
                 let slen = arr_meta[smb + 1u32];
                 let dcap = arr_meta[dmb + 2u32] & U32_LOW31_MASK;
-                if slen > dcap { out_res[0] = PEVAL_FUEL; out_res[3] = steps; return; }
+                if slen > dcap && !peval_arr_grow(arr_meta, arr_data, dmb, slen) {
+                    out_res[0] = PEVAL_FUEL; out_res[3] = steps; return;
+                }
                 let ddoff = arr_meta[dmb];
                 let sdoff = arr_meta[smb];
                 var wi = 0u32;
@@ -1288,8 +1352,13 @@ local fn peval_exec_loop(
                 let sdoff = arr_meta[smb];
                 let slen = arr_meta[smb + 1u32];
                 let scap = arr_meta[smb + 2u32];
+                let scap_n = scap & U32_LOW31_MASK;
+                if scap_n > PEVAL_ARR_MAX_CAP || arr_data.length > PEVAL_ARR_MAX_DATA ||
+                    PEVAL_ARR_MAX_DATA - arr_data.length < (scap_n << 1u32) {
+                    out_res[0] = PEVAL_FUEL; out_res[3] = steps; return;
+                }
                 let doff = arr_data.length;
-                append_zero_words(arr_data, 256);
+                append_zero_words(arr_data, scap_n << 1u32);
                 var wi = 0u32;
                 while wi < (slen << 1) {
                     arr_data[doff + wi] = arr_data[sdoff + wi];
@@ -1356,8 +1425,12 @@ local fn peval_exec_loop(
                     val_pool[cur_vi + 1] = 0u32;
                     continue;
                 }
-                if cap_v > 128u32 {
+                if cap_v > PEVAL_ARR_MAX_CAP {
                     out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
+                }
+                if cap_v > (arr_meta[mb + 2u32] & U32_LOW31_MASK) &&
+                    !peval_arr_grow(arr_meta, arr_data, mb, cap_v) {
+                    out_res[0] = PEVAL_FUEL; out_res[3] = steps; return;
                 }
                 val_pool[cur_vi] = 1u32;
                 val_pool[cur_vi + 1] = 0u32;
@@ -1365,12 +1438,15 @@ local fn peval_exec_loop(
             }
             if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
                 let aidx = arr_meta.length / 3;
-                if aidx >= PEVAL_MAX_ARRAYS { out_res[0] = PEVAL_FUEL; out_res[3] = steps; return; }
+                if aidx >= PEVAL_MAX_ARRAYS || arr_data.length > PEVAL_ARR_MAX_DATA ||
+                    PEVAL_ARR_MAX_DATA - arr_data.length < (PEVAL_ARR_INIT_CAP << 1u32) {
+                    out_res[0] = PEVAL_FUEL; out_res[3] = steps; return;
+                }
                 let doff = arr_data.length;
-                append_zero_words(arr_data, 256);
+                append_zero_words(arr_data, PEVAL_ARR_INIT_CAP << 1u32);
                 arr_meta.push(doff);
                 arr_meta.push(0);
-                arr_meta.push(128u32 | (if svc == SVC_ARRAY_NEW_U8 { U32_SIGN_BIT } else { 0u32 }));
+                arr_meta.push(PEVAL_ARR_INIT_CAP | (if svc == SVC_ARRAY_NEW_U8 { U32_SIGN_BIT } else { 0u32 }));
                 val_pool[cur_vi] = aidx + 1;
                 val_pool[cur_vi + 1] = 0;
                 continue;
@@ -1393,7 +1469,9 @@ local fn peval_exec_loop(
                 let cap = cap_raw & U32_LOW31_MASK;
                 let is_u8_arr = (cap_raw & U32_SIGN_BIT) != 0u32;
                 let is_32_svc = svc == SVC_ARRAY_PUSH32 || svc == SVC_VIEW_PUSH32;
-                if len >= cap { out_res[0] = PEVAL_FUEL; out_res[3] = steps; return; }
+                if len >= cap && !peval_arr_grow(arr_meta, arr_data, mb, len + 1u32) {
+                    out_res[0] = PEVAL_FUEL; out_res[3] = steps; return;
+                }
                 let doff = arr_meta[mb] + (len << 1);
                 arr_data[doff] = if is_u8_arr { val_pool[vi] & 255u32 } else { val_pool[vi] };
                 arr_data[doff + 1] = if is_32_svc || is_u8_arr { 0u32 } else { val_pool[vi + 1] };
@@ -3258,6 +3336,22 @@ local fn peval_mini_slice_env(
     r
 }
 
+local fn peval_mini_is_ground(pside: Words, mbase: U32, mlen: U32) -> Bool {
+    if mbase > pside.length || pside.length - mbase < mlen { return false; }
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if op == OP_PARAM || op == OP_PARAM_U8 || op == OP_PROOF_NONDET ||
+            op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS {
+            return false;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    true
+}
+
 // Evaluate a proof_side mini-tape concretely using the ONE shared `eval_semantics.dew` core,
 // reusing `env`'s decompressed tape cache across BMC sweeps.
 fn peval_mini_with_host_env(
@@ -3270,12 +3364,16 @@ fn peval_mini_with_host_env(
 ) -> U64 {
     let rec = u32_low(rec_fuel);
     let raw_fuel = u32_high(rec_fuel);
-    let fuel = if raw_fuel == 0u32 { proof_fuel_limit(module) } else { raw_fuel };
     if rec > pside.length || pside.length - rec < PSIDE_REC_STRIDE { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
     prove rec <= pside.length;
     let cond = pside[rec + 4];
     let mlen = pside[rec + 6];
     let mbase = rec + PSIDE_REC_STRIDE;
+    let cfg_fuel = proof_fuel_limit(module);
+    let fuel = if raw_fuel != 0u32 { raw_fuel }
+        else if cfg_fuel == PEVAL_DEFAULT_FUEL && host_vals.length == 0u32 && peval_mini_is_ground(pside, mbase, mlen) {
+            PEVAL_GROUND_DEFAULT_FUEL
+        } else { cfg_fuel };
     if host_vals.length == 0u32 {
         peval_heap_reset(env.c_meta);
     }
@@ -3586,6 +3684,7 @@ local fn peval_tv_run_slot(
     peval_tv_hash_seeded_mem(env, seeded_arrs)
 }
 
+#locality("cold")
 fn peval_report_tv_fail(
     module: Words,
     fn_row: U32,
@@ -3750,6 +3849,7 @@ fn peval_check_pass_equiv_raw(
 }
 
 // Public entry point called around mid-end passes when `--validate-passes` is active.
+#locality("cold")
 fn peval_validate_pass_equiv(
     module: Words,
     fn_row: U32,
@@ -3838,9 +3938,12 @@ spec fn peval_heap_helpers_ok() -> Bool {
     if peval_heap_ptr_ok(&hm, p + 1u32, 0u32, 1u64, PTR_OK_FRESH) != 0u32 { return false; }
     let osz: Array<U32> = [0u32];
     if peval_heap_obj_size(&hm, p + 1u32, 0u32, &osz) != PEVAL_OK || osz[0] != 4u32 { return false; }
-    // Stack alloca invalidated on frame pop; free(&stack) traps
+    // Stack alloca invalidated on frame pop; free(&stack) traps; adjacent object `p + 4` MUST NOT alias `s`!
     let s = peval_heap_alloc(&hm, 4u32, 0u32, 3u32);
-    if s < PEVAL_HEAP_ADDR_BASE || peval_heap_free(&hm, s, 0u32) != PEVAL_TRAP { return false; }
+    if s < PEVAL_HEAP_ADDR_BASE || s == p + 4u32 || peval_heap_free(&hm, s, 0u32) != PEVAL_TRAP { return false; }
+    if peval_heap_load(&hm, p + 4u32, 0u32, u32_pair(4u32, TY_U32), &lout) != PEVAL_TRAP { return false; }
+    if peval_heap_store(&hm, p + 4u32, 0u32, 4u32, 1u64) != PEVAL_TRAP { return false; }
+    if peval_heap_ptr_ok(&hm, p + 4u32, 0u32, 1u64, PTR_OK_READ) != 0u32 { return false; }
     peval_heap_pop_frame(&hm, 1u32);
     if peval_heap_load(&hm, s, 0u32, u32_pair(1u32, TY_U8), &lout) != PEVAL_TRAP { return false; }
     // free(0) is no-op; free(p) succeeds; double-free and UAF MUST trap!

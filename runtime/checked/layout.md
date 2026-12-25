@@ -19,7 +19,7 @@ independent of the checked Dew aggregate layout.
 | 512 | 256 scratch slots, each 32 bytes |
 | 8704 | 256 arena slots, each 32 bytes |
 | 16896 | 64 scratch buffers of 1024 bytes each (64-byte aligned; 256 U32 words or 960 bytes + 64B zeroed slack) |
-| 82432 | 192 scratch buffers of 128 bytes each (64-byte aligned; 8 U32 words or 64 bytes + 64B zeroed slack) |
+| 82432 | 192 scratch buffers of 128 bytes each (64-byte aligned; 32 U32 words or 64 bytes + 64B zeroed slack) |
 | 107008 | 256 arena buffers of 256 U32 words each |
 
 A slot stores its U32 element/word length at offset 0, generation and flags at 4,
@@ -52,7 +52,7 @@ compiler hosts (`compiler_host == "on"`) use a 16 KiB minimum slab, 1.25×
 growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (16 KiB
 through 256 KiB, packed slot bases `(0, 24, 32, 38, 42)`, counts at offset `+352`,
 and proof-JIT page metadata at `+372`/`+376`) with per-class retention caps of
-`(18, 6, 4, 4, 2)` on the owner thread and `(4, 2, 1, 0, 0)` on worker threads. Wasm
+`(16, 4, 2, 1, 0)` on the owner thread and `(8, 3, 1, 1, 0)` on worker threads. Wasm
 addresses stored in this layout refer to the runtime memory. Application roots
 use the linked root dispatch.
 

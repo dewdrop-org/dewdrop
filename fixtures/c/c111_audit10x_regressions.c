@@ -84,14 +84,10 @@ int main(void) {
     int iv = 0;
     if (sscanf(long_flt, "%lf %d", &dv, &iv) != 2 || dv != 3.5 || iv != 7) return 15;
 
-    // #44: huge float -> int64 does not wrap shift count mod 64 (hardware saturating / indefinite sentinel)
+    // #44: huge float -> int64 saturates cleanly to INT64_MAX across all targets
     volatile double huge = 1e35;
     int64_t conv = (int64_t)huge;
-#ifdef __x86_64__
-    if (conv != INT64_MIN) return 16;
-#else
     if (conv != INT64_MAX) return 16;
-#endif
 
     return 0;
 }

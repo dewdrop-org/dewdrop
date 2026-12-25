@@ -102,6 +102,7 @@ fn x86_clobber_phi_input(tape: Words, value: U32, phi: U32) -> Bool {
 // Calls that run before a row reads its operands use row - 1 as their position.
 // Calls that run after a row acquires its result (dd_leave) use row + 1.
 // Other calls occur after those reads and before the row acquires its result.
+#locality("cold")
 fn x86_clobber_record_calls(calls: Words, fixups: Words, first: U32, site: U64, foreign_calls: U64) -> Unit {
     let row = u32_low(site);
     let mode = u32_high(site);
@@ -151,6 +152,7 @@ fn x86_clobber_last_use(tape: Words, loops: Words, value: U32, definition: U32) 
     last
 }
 
+#locality("cold")
 fn x86_clobber_record_mask(events: Words, start_row: U32, end_row: U32, mask: U32) -> Unit {
     if mask == 0 { return; }
     prove mask != 0u32;
@@ -159,6 +161,7 @@ fn x86_clobber_record_mask(events: Words, start_row: U32, end_row: U32, mask: U3
     events.push(mask);
 }
 
+#locality("cold")
 fn x86_clobber_record_licm(spans: Words, hdr: U32, lb: U32, reg: U32) -> Unit {
     if reg >= 32u32 { return; }
     prove reg < 32u32;
@@ -175,19 +178,6 @@ fn x86_clobber_volatile_mask(module: Words, saved_mask: U32, xmm_clean: Bool) ->
     prove gp_vol >= 3847u32 && gp_vol <= 4039u32;
     let xmm_vol = if xmm_clean { 0u32 } else if win_abi { 63u32 << 16 } else { 65535u32 << 16 };
     (xmm_vol | gp_vol) & (U32_MAX ^ saved_mask)
-}
-
-fn x86_clobber_has_probe_at(probes: Words, row: U32) -> Bool {
-    let plen = probes.length;
-    var pi = 0u32;
-    while pi < plen {
-        invariant pi <= plen;
-        decreases plen - pi;
-        if plen - pi < PROBE_STRIDE { break; }
-        if probes[pi] == row { return true; }
-        pi = pi + PROBE_STRIDE;
-    }
-    false
 }
 
 fn x86_clobber_has_xmm_clean_probe_at(probes: Words, row: U32) -> Bool {
@@ -417,6 +407,41 @@ fn x86_clobber_fp_raw_mask(tape: Words, row: U32, is_v3: Bool) -> U32 {
     0u32
 }
 
+fn x86_clobber_fp_const_clobbers_rax(tape: Words, val: U32) -> Bool {
+    let tlen = tape.length;
+    if val < TAPE_FIRST_ROW || val >= tlen || tlen - val < TAPE_STRIDE { return false; }
+    prove val >= TAPE_FIRST_ROW && val < tlen;
+    let vop = tape[val];
+    if !float_type(tape[val + 6]) { return false; }
+    if vop == OP_CONST && tape[val + 5] < HOME_XMM_TAG {
+        return constant_bits_at(tape, val) != 0u64;
+    }
+    if vop == OP_CALL && tape[val + 5] >= HOME_XMM_TAG {
+        let crow = tape[val + 5] & U32_LOW31_MASK;
+        return crow >= TAPE_FIRST_ROW && crow < tlen && constant_bits_at(tape, crow) != 0u64;
+    }
+    false
+}
+
+fn clobber_return_uses_val(tape: Words, ret_row: U32, own: U32) -> Bool {
+    let tlen = tape.length;
+    if ret_row < TAPE_FIRST_ROW || ret_row >= tlen || tlen - ret_row < TAPE_STRIDE { return false; }
+    prove ret_row >= TAPE_FIRST_ROW && ret_row < tlen;
+    if tape[ret_row] != OP_RETURN { return false; }
+    if unalias(tape, tape[ret_row + 1]) == own { return true; }
+    var rlink = tape[ret_row + 2];
+    var steps = 0u32;
+    while rlink != 0u32 && steps < 64u32 {
+        invariant steps <= 64u32;
+        decreases 64u32 - steps;
+        if rlink < TAPE_FIRST_ROW || rlink >= tlen || tlen - rlink < TAPE_STRIDE { break; }
+        if unalias(tape, tape[rlink + 1]) == own { return true; }
+        rlink = tape[rlink + 2];
+        steps = steps + 1u32;
+    }
+    false
+}
+
 fn x86_clobber_raw_op_mask_core(tape: Words, module: Words, row: U32, is_v3: Bool) -> U32 {
     if row >= tape.length { return 0u32; }
     prove row < tape.length;
@@ -560,10 +585,18 @@ fn x86_clobber_raw_op_mask_core(tape: Words, module: Words, row: U32, is_v3: Boo
     }
     if op == OP_MEM_STORE {
         let mw = mem_op_flags(tape, row) & 15u32;
+        var sm = 1u32 << X86_REG_RAX;
         if freestanding_module(module) || !(mw == 1u32 || mw == 2u32 || mw == 4u32 || mw == 8u32) {
-            return (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX);
+            sm = sm | (1u32 << X86_REG_RCX);
         }
-        return 1u32 << X86_REG_RAX;
+        let val_st = unalias(tape, tape[row + 2]);
+        if x86_clobber_fp_const_clobbers_rax(tape, val_st) {
+            let addr_st = unalias(tape, tape[row + 1]);
+            if native_forwarded(tape, addr_st) {
+                sm = sm | (1u32 << X86_REG_RDX);
+            }
+        }
+        return sm;
     }
     if op == OP_SELECT {
         if vector_type(tape[row + 6]) {
@@ -690,13 +723,6 @@ fn x86_clobber_raw_op_mask_core(tape: Words, module: Words, row: U32, is_v3: Boo
     mask
 }
 
-fn x86_clobber_raw_op_mask(tape: Words, module: Words, row: U32) -> U32 {
-    if row >= tape.length { return 0u32; }
-    prove row < tape.length;
-    let is_v3 = (module[module_info(module) + MOD_INFO_TARGET] & TARGET_V3_BIT) != 0u32;
-    x86_clobber_raw_op_mask_core(tape, module, row, is_v3)
-}
-
 fn x86_clobber_raw_op_mask_ctx(ctx: X86ClobberCtx, row: U32) -> U32 {
     let tape = ctx.tape;
     if row >= tape.length { return 0u32; }
@@ -765,6 +791,9 @@ fn x86_clobber_intra_row_conflict(tape: Words, module: Words, code: Words, call:
     if op == OP_MEM_STORE {
         let addr = unalias(tape, tape[call + 1]);
         let val = unalias(tape, tape[call + 2]);
+        if x86_clobber_fp_const_clobbers_rax(tape, val) && reg == X86_REG_RAX && own == addr {
+            return true;
+        }
         if native_forwarded(tape, val) {
             return reg == X86_REG_RCX && own == addr && own != val;
         }
@@ -839,7 +868,7 @@ fn x86_clobber_hist_mask_conflict(ctx: X86ClobberCtx, owners: Words, call_res: U
     let valid_row = call >= 7 && call < tlen && (call % 7) == 0;
     let is_plain_call = valid_row && tape[call] == OP_CALL;
     let is_ret_epilogue = u32_high(ret_info) != 0u32;
-    let ret_val = u32_low(ret_info);
+    let ret_row = u32_low(ret_info);
     var hi = 33u32;
     while hi < olen {
         invariant hi <= olen;
@@ -852,7 +881,7 @@ fn x86_clobber_hist_mask_conflict(ctx: X86ClobberCtx, owners: Words, call_res: U
                 return true;
             }
             if owners[hi + 2] > call {
-                let dskip_ret = is_ret_epilogue && down != ret_val;
+                let dskip_ret = is_ret_epilogue && !clobber_return_uses_val(tape, ret_row, down);
                 let dskip_dead = !dskip_ret && valid_row && down >= 7 && down < tlen &&
                     (clobber_dead_after_exact(tape, imms, down, call, result_node) ||
                         (reg < 16 && is_plain_call && tape[down + 5] == (HOME_GP_TAG | reg) && !x86_vgp_call_reaches_val(tape, imms, call, down, result_node)));
@@ -876,8 +905,8 @@ fn x86_clobber_mask_conflict_ctx(ctx: X86ClobberCtx, owners: Words, live_until: 
     let valid_row = call >= 7 && call < tlen && (call % 7) == 0;
     let is_plain_call = valid_row && tape[call] == OP_CALL;
     let is_ret_epilogue = call + 1 < tlen && ((call + 1) % 7) == 0 && tape[call + 1] == OP_RETURN;
-    let ret_val = if is_ret_epilogue { unalias(tape, tape[call + 2]) } else { 0u32 };
-    let ret_info = u32_pair(ret_val, if is_ret_epilogue { 1u32 } else { 0u32 });
+    let ret_row = if is_ret_epilogue { call + 1u32 } else { 0u32 };
+    let ret_info = u32_pair(ret_row, if is_ret_epilogue { 1u32 } else { 0u32 });
     var reg = 0u32;
     while reg < 32u32 {
         invariant reg <= 32u32;
@@ -889,7 +918,7 @@ fn x86_clobber_mask_conflict_ctx(ctx: X86ClobberCtx, owners: Words, live_until: 
                 return 160 + reg;
             }
             if live_until[reg] > call {
-                let skip_ret = is_ret_epilogue && own != ret_val;
+                let skip_ret = is_ret_epilogue && !clobber_return_uses_val(tape, ret_row, own);
                 let skip_dead = !skip_ret && valid_row && own >= 7 && own < tlen &&
                     (clobber_dead_after_exact(tape, imms, own, call, result_node) ||
                         (reg < 16 && is_plain_call && tape[own + 5] == (HOME_GP_TAG | reg) && !x86_vgp_call_reaches_val(tape, imms, call, own, result_node)));
@@ -904,29 +933,6 @@ fn x86_clobber_mask_conflict_ctx(ctx: X86ClobberCtx, owners: Words, live_until: 
         reg = reg + 1;
     }
     0
-}
-
-fn x86_clobber_mask_conflict(tape: Words, imms: Words, owners: Words, live_until: Words, call_res: U64, clobber_mask: U32) -> U32 {
-    returns(r => r < 192u32 && (r == 0u32 || r >= 160u32))
-    let empty_buf: Array<U32> = [];
-    let empty = &empty_buf;
-    let ctx = X86ClobberCtx::{
-        code: empty
-        tape: tape
-        imms: imms
-        module: empty
-        constants: empty
-        calls: empty
-        probes: empty
-        actions: empty
-        gp_saves: empty
-        clobber_events: empty
-        licm_spans: empty
-        result_node: u32_high(call_res)
-    };
-    let res = x86_clobber_mask_conflict_ctx(ctx, owners, live_until, call_res, clobber_mask);
-    if res >= 160u32 { return res; }
-    0u32
 }
 
 fn clobber_edge_reads_val(tape: Words, r: U32, target: U32) -> Bool {
@@ -1425,6 +1431,7 @@ fn x86_clobber_check_range_events(tape: Words, imms: Words, owners: Words, live_
 
 // Diagnostic IDs 128..159 identify overlapping owners and 160..191
 // identify caller-saved registers whose values must survive the call.
+#locality("cold")
 fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
     returns(r => r < 192u32 && (r == 0u32 || r >= 128u32))
     let code = ctx.code;
@@ -1504,20 +1511,45 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
             row = row + 7;
         }
     }
+    let point_ev_mask_buf: Array<U32> = [];
+    let range_events_buf: Array<U32> = [];
+    let point_ev_mask = &point_ev_mask_buf;
+    let range_events = &range_events_buf;
     var ev_min_row = U32_MAX;
     var ev_max_row = 0u32;
-    var has_range_ev = false;
-    if clobber_events.length != 0 {
+    var rng_min_row = U32_MAX;
+    var rng_max_row = 0u32;
+    if clobber_events.length != 0u32 {
+        let n_rows_ev = end / 7u32;
+        let ev_len = clobber_events.length;
         var ei_s = 0u32;
-        while ei_s + 2 < clobber_events.length {
+        while ei_s < ev_len {
+            invariant ei_s <= ev_len;
+            decreases ev_len - ei_s;
+            if ev_len - ei_s < 3u32 { break; }
             let es = clobber_events[ei_s];
-            let ee = clobber_events[ei_s + 1] & U32_LOW31_MASK;
-            if es != U32_MAX {
-                if es < ev_min_row { ev_min_row = es; }
-                if ee > ev_max_row { ev_max_row = ee; }
-                if ee > es && clobber_events[ei_s + 2] != 0u32 { has_range_ev = true; }
+            let ee_raw = clobber_events[ei_s + 1u32];
+            let ee = ee_raw & U32_LOW31_MASK;
+            let em = clobber_events[ei_s + 2u32];
+            if es != U32_MAX && em != 0u32 {
+                if es >= TAPE_FIRST_ROW && es < end {
+                    let eri = es / 7u32;
+                    if eri * 7u32 == es && eri < n_rows_ev {
+                        if point_ev_mask.length == 0u32 { append_zero_words(point_ev_mask, n_rows_ev); }
+                        point_ev_mask[eri] = point_ev_mask[eri] | em;
+                        if es < ev_min_row { ev_min_row = es; }
+                        if es > ev_max_row { ev_max_row = es; }
+                    }
+                }
+                if ee > es {
+                    range_events.push(es);
+                    range_events.push(ee_raw);
+                    range_events.push(em);
+                    if es < rng_min_row { rng_min_row = es; }
+                    if ee > rng_max_row { rng_max_row = ee; }
+                }
             }
-            ei_s = ei_s + 3;
+            ei_s = ei_s + 3u32;
         }
     }
     row = 7;
@@ -1623,14 +1655,14 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
                 if l_raw >= 128u32 { return l_raw; }
             }
         }
-        if clobber_events.length != 0 && row >= ev_min_row && row <= ev_max_row {
-            var ei_r = 0u32;
-            while ei_r + 2 < clobber_events.length {
-                if clobber_events[ei_r] == row {
-                    let ev_conf = x86_clobber_mask_conflict_ctx(ctx, owners, live_until, u32_pair(row, result_node), clobber_events[ei_r + 2]);
+        if point_ev_mask.length != 0u32 && row >= ev_min_row && row <= ev_max_row {
+            let eri_r = row / 7u32;
+            if eri_r < point_ev_mask.length {
+                let pm = point_ev_mask[eri_r];
+                if pm != 0u32 {
+                    let ev_conf = x86_clobber_mask_conflict_ctx(ctx, owners, live_until, u32_pair(row, result_node), pm);
                     if ev_conf >= 128u32 { return ev_conf; }
                 }
-                ei_r = ei_r + 3;
             }
         }
         let op = tape[row];
@@ -1690,8 +1722,8 @@ fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
                 }
             }
         }
-        if has_range_ev && row >= ev_min_row && row <= ev_max_row {
-            let rng_conf = x86_clobber_check_range_events(tape, imms, owners, live_until, clobber_events, u32_pair(row, result_node));
+        if range_events.length != 0u32 && row >= rng_min_row && row <= rng_max_row {
+            let rng_conf = x86_clobber_check_range_events(tape, imms, owners, live_until, range_events, u32_pair(row, result_node));
             if rng_conf >= 128u32 { return rng_conf; }
         }
         while next_call < calls.length && calls[next_call] == row + 1 {
@@ -1905,28 +1937,10 @@ fn rv_clobber_raw_op_mask(code: Words, tape: Words, row: U32) -> U64 {
     if is_arm && (op == OP_I32_POPCNT || op == OP_I64_POPCNT) {
         return u32_pair(1u32, 1u32);
     }
-    0u64
-}
-
-fn rv_clobber_raw_op_mask_mod(code: Words, tape: Words, module: Words, row: U32) -> U64 {
-    let clen = code.length;
-    if clen < 2u32 || row >= tape.length { return 0u64; }
-    prove clen >= 2u32 && row < tape.length;
-    let is_arm = arm_target(code);
-    let op = tape[row];
-    if op == OP_CALL && module.length != 0u32 {
-        let callee = tape[row + 1];
-        if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN {
-            let raw = module[callee + MOD_FN_BODY_STORE];
-            if raw == 281u32 || raw == 282u32 || raw == 279u32 || raw == 280u32 {
-                return u32_pair(if is_arm { 1u32 } else { 1u32 << 10 }, if is_arm { 1u32 } else { 1u32 << 10 });
-            }
-            if !is_arm && raw == RAW_PER_HART_TP_SET {
-                return u32_pair((1u32 << 4) | (1u32 << 10), 0u32);
-            }
-        }
+    if is_arm && op == OP_SELECT && vector_type(tape[row + 6]) {
+        return u32_pair(1u32, 1u32);
     }
-    rv_clobber_raw_op_mask(code, tape, row)
+    0u64
 }
 
 fn rv_clobber_hist_conflict(ctx: ArmClobberCtx, owners: Words, slot: U32, call: U32, ret_info: U64) -> Bool {
@@ -1939,7 +1953,7 @@ fn rv_clobber_hist_conflict(ctx: ArmClobberCtx, owners: Words, slot: U32, call: 
     let tlen = tape.length;
     let valid_row = call >= 7 && call < tlen && (call % 7) == 0;
     let is_ret_epilogue = u32_high(ret_info) != 0u32;
-    let ret_val = u32_low(ret_info);
+    let ret_row = u32_low(ret_info);
     var hi = 96u32;
     while hi < olen {
         invariant hi <= olen;
@@ -1947,7 +1961,7 @@ fn rv_clobber_hist_conflict(ctx: ArmClobberCtx, owners: Words, slot: U32, call: 
         if olen - hi < 3u32 { break; }
         if owners[hi] == slot && owners[hi + 2] > call {
             let down = owners[hi + 1];
-            let dskip_ret = is_ret_epilogue && down != ret_val;
+            let dskip_ret = is_ret_epilogue && !clobber_return_uses_val(tape, ret_row, down);
             let dskip = !dskip_ret && valid_row && down >= 7 && down < tlen &&
                 clobber_dead_after_exact(tape, imms, down, call, result_node);
             if !dskip_ret && !dskip { return true; }
@@ -2025,15 +2039,15 @@ fn rv_clobber_call_conflict(ctx: ArmClobberCtx, owners: Words, live_until: Words
     let gp_vol = (if is_arm { ARM_CLOBBER_GP_VOLATILE } else { RV_CLOBBER_GP_VOLATILE }) & (U32_MAX ^ eff_saved);
     let fp_vol = if is_arm { ARM_CLOBBER_FP_VOLATILE } else { RV_CLOBBER_FP_VOLATILE };
     let is_ret_epilogue = call + 1 < tlen && ((call + 1) % 7) == 0 && tape[call + 1] == OP_RETURN;
-    let ret_val = if is_ret_epilogue { unalias(tape, tape[call + 2]) } else { 0u32 };
-    let ret_info = u32_pair(ret_val, if is_ret_epilogue { 1u32 } else { 0u32 });
+    let ret_row = if is_ret_epilogue { call + 1u32 } else { 0u32 };
+    let ret_info = u32_pair(ret_row, if is_ret_epilogue { 1u32 } else { 0u32 });
     var reg = 0u32;
     while reg < 32u32 {
         invariant reg <= 32u32;
         decreases 32u32 - reg;
         if ((gp_vol >> reg) & 1) != 0 && live_until[reg] > call {
             let own = owners[reg];
-            let skip_ret = is_ret_epilogue && own != ret_val;
+            let skip_ret = is_ret_epilogue && !clobber_return_uses_val(tape, ret_row, own);
             let skip_dead = !skip_ret && valid_row && own >= 7 && own < tlen &&
                 clobber_dead_after_exact(tape, imms, own, call, result_node);
             if !skip_ret && !skip_dead { return 1088 + reg; }
@@ -2041,7 +2055,7 @@ fn rv_clobber_call_conflict(ctx: ArmClobberCtx, owners: Words, live_until: Words
         }
         if ((fp_vol >> reg) & 1) != 0 && live_until[32 + reg] > call {
             let own_f = owners[32 + reg];
-            let skip_ret_f = is_ret_epilogue && own_f != ret_val;
+            let skip_ret_f = is_ret_epilogue && !clobber_return_uses_val(tape, ret_row, own_f);
             let skip_dead_f = !skip_ret_f && valid_row && own_f >= 7 && own_f < tlen &&
                 clobber_dead_after_exact(tape, imms, own_f, call, result_node);
             if !skip_ret_f && !skip_dead_f { return 1120 + reg; }
@@ -2050,7 +2064,7 @@ fn rv_clobber_call_conflict(ctx: ArmClobberCtx, owners: Words, live_until: Words
         if !is_arm && live_until[64u32 + reg] > call {
             // All RVV vector registers v0..v31 are caller-saved across calls.
             let own_v = owners[64u32 + reg];
-            let skip_ret_v = is_ret_epilogue && own_v != ret_val;
+            let skip_ret_v = is_ret_epilogue && !clobber_return_uses_val(tape, ret_row, own_v);
             let skip_dead_v = !skip_ret_v && valid_row && own_v >= 7 && own_v < tlen &&
                 clobber_dead_after_exact(tape, imms, own_v, call, result_node);
             if !skip_ret_v && !skip_dead_v { return 1120 + reg; }
@@ -2295,6 +2309,40 @@ fn rv_compute_probe_spans(tape: Words, imms: Words, probes: Words, actions: Word
         }
         if (pflags & 6) != 0 && arow > spans[si + 4] { spans[si + 4] = arow; }
         ai = ai + 3;
+    }
+    // Extend parent probe slot spans to any PROBE_SUB_BIT child probe before loop widening
+    // so parent-slot registers remain tracked live across enclosing loop backedges.
+    pi = 0u32;
+    while pi < plen {
+        invariant pi <= plen;
+        decreases plen - pi;
+        if plen - pi < PROBE_STRIDE { break; }
+        let pf_sub = probes[pi + 2];
+        if (pf_sub & PROBE_SUB_BIT) != 0u32 {
+            let parent_slot = pf_sub >> PROBE_SUB_PARENT_SHIFT;
+            let sub_at = probes[pi];
+            let sub_h = unalias(tape, probes[pi + 1]);
+            var best_pj = U32_MAX;
+            var pj = 0u32;
+            while pj < plen {
+                invariant pj <= plen;
+                decreases plen - pj;
+                if plen - pj < PROBE_STRIDE { break; }
+                let pf_par = probes[pj + 2];
+                if (pf_par & (PROBE_SUB_BIT | PROBE_MIN_LEN_BIT)) == 0u32 &&
+                    probes[pj + 3] == parent_slot &&
+                    unalias(tape, probes[pj + 1]) == sub_h &&
+                    probes[pj] <= sub_at {
+                    if best_pj == U32_MAX || probes[pj] >= probes[best_pj] { best_pj = pj; }
+                }
+                pj = pj + PROBE_STRIDE;
+            }
+            if best_pj != U32_MAX {
+                let sj = 1u32 + (best_pj / PROBE_STRIDE) * 5u32;
+                if sub_at > spans[sj + 3] { spans[sj + 3] = sub_at; }
+            }
+        }
+        pi = pi + PROBE_STRIDE;
     }
     let loops_buf: Array<U32> = [];
     let loops = &loops_buf;
@@ -2701,6 +2749,16 @@ fn native_bw_op_clobbers_vol(code: Words, tape: Words, is_arm_or_rv: Bool, r: U3
         if (op == OP_I32_POPCNT || op == OP_I64_POPCNT) && (reg == 0u32 || reg == 32u32) {
             return true;
         }
+        if op == OP_SELECT {
+            let sty = tape[r + 6];
+            if vector_type(sty) {
+                if reg == 0u32 || reg == 32u32 { return true; }
+            } else if float_type(sty) {
+                if reg <= 2u32 || reg == 16u32 || reg == 17u32 || reg == 32u32 || reg == 33u32 { return true; }
+            } else if reg <= 2u32 || reg == 16u32 || reg == 17u32 {
+                return true;
+            }
+        }
         if (op == OP_MEM_LOAD || op == OP_ATOMIC_LOAD || op == OP_ADDR_STATIC || op == OP_ADDR_FUNC) && reg == 0u32 { return true; }
         if (op == OP_MEM_STORE || op == OP_ATOMIC_STORE) && reg <= 1u32 { return true; }
         if op == OP_ATOMIC_RMW && (reg <= 1u32 || reg == 8u32 || reg == 16u32 || reg == 17u32) { return true; }
@@ -2774,6 +2832,7 @@ fn native_bw_check_deferred_home_clobber(code: Words, tape: Words, span: U64, va
     0u32
 }
 
+#locality("cold")
 fn native_bw_check_deferred_home_clobber_skip(code: Words, tape: Words, bw_rows: Words, layout: U64, span: U64, val: U32) -> U32 {
     returns(r => r < 1088u32 && (r == 0u32 || r >= 128u32))
     if val < TAPE_FIRST_ROW || val >= tape.length || tape[val] == OP_CONST { return 0u32; }
@@ -2825,6 +2884,7 @@ fn native_bw_check_deferred_home_clobber_skip(code: Words, tape: Words, bw_rows:
     0u32
 }
 
+#locality("cold")
 fn native_bw_deferred_span(tidx: Words, end: U32, def_row: U32, use_row: U32) -> U64 {
     let w_end = tidx_widen_interval_end(tidx, def_row, use_row);
     if w_end > use_row {
@@ -3277,25 +3337,6 @@ fn native_arm_vec_chunk_check_clobbers_ex(ctx: VecChunkCheckCtx, pc_span: U64, h
     0u32
 }
 
-fn native_arm_vec_chunk_check_clobbers(
-    code: Words,
-    chunk_code: Words,
-    pc_span: U64,
-    tape: Words,
-    vplans: Words,
-    hdr: U32
-) -> U32 {
-    returns(r => r < 1088u32 && (r == 0u32 || r >= 1024u32))
-    let res = native_arm_vec_chunk_check_clobbers_ex(VecChunkCheckCtx::{
-        code: code;
-        chunk_code: chunk_code;
-        tape: tape;
-        vplans: vplans;
-    }, pc_span, hdr, 0u64);
-    if res >= 1024u32 { return res; }
-    0u32
-}
-
 fn rv_decode_vset_lmul(w: U32) -> U32 {
     returns(m => m >= 1u32 && m <= 8u32)
     // vsetvl (bit 31 == 1 && bit 30 == 0) has dynamic vtype in rs2: conservatively assume LMUL=8.
@@ -3452,25 +3493,6 @@ fn native_rv_vec_chunk_check_clobbers_ex(ctx: VecChunkCheckCtx, pc_span: U64, hd
         pc = pc + 4u32;
     }
     if sp_delta != 0u32 { return 1024u32 + 2u32; }
-    0u32
-}
-
-fn native_rv_vec_chunk_check_clobbers(
-    code: Words,
-    chunk_code: Words,
-    pc_span: U64,
-    tape: Words,
-    vplans: Words,
-    hdr: U32
-) -> U32 {
-    returns(r => r < 1088u32 && (r == 0u32 || r >= 1024u32))
-    let res = native_rv_vec_chunk_check_clobbers_ex(VecChunkCheckCtx::{
-        code: code;
-        chunk_code: chunk_code;
-        tape: tape;
-        vplans: vplans;
-    }, pc_span, hdr, 0u64);
-    if res >= 1024u32 { return res; }
     0u32
 }
 
@@ -4756,6 +4778,7 @@ fn x86_invalidate_popped_slots(cur_slots: Words, new_sp: U32, saved_gp_fp: U64) 
 //   - Structural `MOD_FLAG_NO_XMM` across reads, writes, compares, stores, and vector-state ops (`vzeroupper`)
 //   - 16-byte SP alignment at every `call` site, exact SP balance at every `ret`, and Win64 32-byte shadow space
 //   - Fail-closed rejection (`191`) of any unrecognized/truncated opcode (including string ops 0xA6/A7/AC..AF)
+#locality("cold")
 fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_span: U64, saved_masks: U64, fixups: Words) -> U32 {
     returns(r => r < 192u32 && (r == 0u32 || r >= 128u32))
     let fn_start_pc = u32_low(pc_span);
@@ -5044,6 +5067,12 @@ fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
 
             // Check restores vs writes for GP & XMM callee-saved registers.
             var eff_gp_w = gp_w;
+            // Under Win64 strict RDI/RSI preservation (e.g. Win64 variadic functions), non-variadic
+            // internal calls and indirect calls use Dew's SysV ABI where RDI/RSI are volatile arg regs.
+            if win_strict_rsirdi &&
+                ((kind == CLOBBER_K_CALL && !x86_is_win_variadic_call(module, fixups, ipc)) || kind == CLOBBER_K_ICALL) {
+                eff_gp_w = eff_gp_w | (1u32 << X86_REG_RDI) | (1u32 << X86_REG_RSI);
+            }
             if is_rest_gp {
                 let load_off = if sp_op == CLOBBER_SP_LEAVE {
                     fp_d
@@ -5160,6 +5189,181 @@ fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
         steps = steps + 1u32;
     }
     if wl_head < wl_buf.length || unreach_scan < n_bbs { return 191u32; }
+    0u32
+}
+
+// Independent post-emit verifier for x86-64 entry-parameter ABI forwarding (`bw_flush_entry_params`).
+// `forwards` uses stride 4 in runtime execution order: [home, src_abi_reg, dst_reg, flags]
+// where `(flags & 1) != 0` iff the forward writes `dst_reg`.
+// Enforces:
+//   1. No forwarded read consumes a GP register written by the emitted prologue (`pro_buf` decoded fail-closed)
+//      or targeted by any GP-homed `pmap` parameter destination.
+//   2. Every `(home, src_abi_reg)` matches the exact SysV x86-64 ABI parameter walk over
+//      `(module, function, pmap, arity)` (skipping omitted/float/vector/exposed-Bool/narrow-int/duplicate homes
+//      and forbidding variadic/sret/Win64/register-leaf functions).
+//   3. No earlier emitted forward move overwrites a register read by a later forward, and no two forwards
+//      target the same destination register.
+#locality("cold")
+fn x86_clobber_check_entry_param_forwards(
+    code: Words,
+    pro_buf: Words,
+    module: Words,
+    fn_arity: U64,
+    pmap: Words,
+    forwards: Words
+) -> U32 {
+    returns(r => r < 192u32 && (r == 0u32 || r >= 128u32))
+    let flen = forwards.length;
+    if flen < 4u32 { return 0u32; }
+    prove flen >= 4u32;
+    let clen = code.length;
+    if clen < 2u32 || pro_buf.length < 2u32 { return 191u32; }
+    prove clen >= 2u32;
+    let function = u32_low(fn_arity);
+    let arity = u32_high(fn_arity);
+    if arity == 0u32 || function >= module.length || module.length - function < MOD_FN_STRIDE {
+        return 128u32 + (forwards[1u32] & 15u32);
+    }
+    let win_abi = (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0u32;
+    if win_abi || native_register_leaf(code) || is_variadic_fn(module, function) || fn_uses_sret(module, function) {
+        return 128u32 + (forwards[1u32] & 15u32);
+    }
+
+    // 1. Decode emitted `pro_buf` bytes fail-closed and accumulate every written GP register.
+    let pro_end = pro_buf[0];
+    let insns_buf: Array<U32> = [];
+    var pro_written_gp = 0u32;
+    var pc = 0u32;
+    while pc < pro_end {
+        invariant pc <= pro_end;
+        decreases pro_end - pc;
+        let _ = reset_words(&insns_buf, 0u32);
+        let pre = x86_scan_prefixes(pro_buf, pc, pro_end);
+        let op_pc = u32_low(pre);
+        let pflags = u32_high(pre);
+        if op_pc >= pro_end { return 191u32; }
+        let next_pc = x86_decode_1b_row(pro_buf, pc, op_pc, pro_end, pflags, &insns_buf);
+        if next_pc <= pc || next_pc > pro_end { return 191u32; }
+        let ilen = insns_buf.length;
+        if ilen < 8u32 { return 191u32; }
+        prove ilen >= 8u32;
+        pro_written_gp = pro_written_gp | (insns_buf[ilen - 6u32] & 0xFFFFu32);
+        pc = next_pc;
+    }
+    let plen = pmap.length;
+    var pj = 0u32;
+    while pj < arity {
+        invariant pj <= arity;
+        decreases arity - pj;
+        let dest = if pj < plen { pmap[pj] } else { pj };
+        if dest < HOME_XMM_TAG {
+            let dr = x86_home_reg(code, dest);
+            if dr < X86_REG_NONE {
+                pro_written_gp = pro_written_gp | (1u32 << dr);
+            }
+        }
+        pj = pj + 1u32;
+    }
+
+    // 2. Independently derive the exact valid `(stack_home -> live_abi_reg)` table from module ABI metadata.
+    let x86_exposed = module[function + MOD_FN_KIND] != MOD_KIND_FN;
+    let resolved = module[function + MOD_FN_FULL_PARAMS];
+    let given = module[function + MOD_FN_ARITY];
+    let omitted = omitted_parameters(module, function);
+    let valid_homes: Array<U32> = [];
+    let valid_abirs: Array<U32> = [];
+    var index = 0u32;
+    var ordinal = 0u32;
+    var int_ord = 0u32;
+    while index < arity {
+        invariant index <= arity;
+        decreases arity - index;
+        if omitted != 0u32 && ordinal < given && ordinal < 6u32 {
+            while ordinal < given && ordinal < 6u32 && (omitted & (1u32 << ordinal)) != 0u32 {
+                invariant ordinal <= 6u32;
+                decreases 6u32 - ordinal;
+                ordinal = ordinal + 1u32;
+            }
+        }
+        let ty = if resolved != 0u32 && ordinal < given {
+            repr_type(module, parameter_type(module, function, ordinal))
+        } else { 1u32 };
+        let x86_bool = x86_exposed && ordinal < given &&
+            repr_type(module, parameter_type(module, function, ordinal)) == TY_BOOL;
+        if !float_type(ty) && !vector_type(ty) {
+            if int_ord < 6u32 && !x86_bool && !narrow_int_type(ty) {
+                let ph = if index < plen { pmap[index] } else { index };
+                if ph != 0u32 && ph < HOME_GP_TAG && x86_home_reg(code, ph) >= X86_REG_NONE {
+                    var dup_home = false;
+                    var dj = 0u32;
+                    while dj < arity {
+                        invariant dj <= arity;
+                        decreases arity - dj;
+                        if dj != index {
+                            let od = if dj < plen { pmap[dj] } else { dj };
+                            if od == ph {
+                                dup_home = true;
+                                break;
+                            }
+                        }
+                        dj = dj + 1u32;
+                    }
+                    if !dup_home {
+                        valid_homes.push(ph);
+                        valid_abirs.push(x86_argument(int_ord));
+                    }
+                }
+            }
+            int_ord = int_ord + 1u32;
+        }
+        if ordinal < given { ordinal = ordinal + 1u32; }
+        index = index + 1u32;
+    }
+
+    // 3. Validate every recorded entry forward in runtime execution order.
+    let vlen = valid_homes.length;
+    var written_by_fwd = 0u32;
+    var dst_seen = 0u32;
+    var fi = 0u32;
+    while flen - fi >= 4u32 {
+        invariant fi <= flen;
+        decreases flen - fi;
+        let fhome = forwards[fi];
+        let fsrc = forwards[fi + 1u32];
+        let fdst = forwards[fi + 2u32];
+        let fflags = forwards[fi + 3u32];
+        if fsrc >= 16u32 { return 128u32 + (fsrc & 15u32); }
+        if fdst >= 16u32 { return 128u32 + (fdst & 15u32); }
+        prove fsrc < 16u32 && fdst < 16u32;
+        if ((pro_written_gp >> fsrc) & 1u32) != 0u32 {
+            return 128u32 + fsrc;
+        }
+        if ((written_by_fwd >> fsrc) & 1u32) != 0u32 {
+            return 128u32 + fsrc;
+        }
+        if ((dst_seen >> fdst) & 1u32) != 0u32 {
+            return 128u32 + fdst;
+        }
+        var matched = false;
+        var vi = 0u32;
+        while vi < vlen {
+            invariant vi <= vlen;
+            decreases vlen - vi;
+            if valid_homes[vi] == fhome && valid_abirs[vi] == fsrc {
+                matched = true;
+                break;
+            }
+            vi = vi + 1u32;
+        }
+        if !matched {
+            return 128u32 + fsrc;
+        }
+        dst_seen = dst_seen | (1u32 << fdst);
+        if (fflags & 1u32) != 0u32 {
+            written_by_fwd = written_by_fwd | (1u32 << fdst);
+        }
+        fi = fi + 4u32;
+    }
     0u32
 }
 

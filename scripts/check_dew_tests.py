@@ -1,7 +1,7 @@
 """Exercise Dew test declarations and the test runner."""
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import os
 import shutil
 import subprocess
@@ -137,8 +137,24 @@ test "inactive" { missing_function() }
             f"stderr: {pkg_res.stderr.decode(errors='replace')}"
         )
     release = work / "release"
+    release.mkdir(parents=True, exist_ok=True)
+    release_real = os.path.realpath(release)
     with zipfile.ZipFile(archive) as packaged:
-        packaged.extractall(release)
+        members = packaged.infolist()
+        for info in members:
+            name = info.filename
+            if not name or os.path.isabs(name) or name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":"):
+                raise ValueError(f"Unsafe zip member path: {name!r}")
+            norm_name = name.replace("\\", "/")
+            parts = PurePosixPath(norm_name).parts
+            if ".." in parts:
+                raise ValueError(f"Unsafe zip member traversal: {name!r}")
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"Unsafe symlink zip member: {name!r}")
+            target = os.path.realpath(os.path.join(release_real, norm_name))
+            if os.path.commonpath([release_real, target]) != release_real:
+                raise ValueError(f"Zip member escapes destination: {name!r}")
+        packaged.extractall(release, members=members)
     binary = release / "dewdrop"
     binary.chmod(0o755)
     linker = release / "dewlink"

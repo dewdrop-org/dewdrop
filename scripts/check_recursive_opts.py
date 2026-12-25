@@ -293,6 +293,131 @@ def check_exact_trap_boundaries(compiler: Path, td: Path):
     print("PASS: exact recursion-depth & scratch-slot trap boundaries across x86_64, aarch64, riscv64, wasm32-wasi")
 
 
+def check_const_param_shrink_wrap(compiler: Path, td: Path):
+    # Regression for `recur_param_ordinal`: constant-propagated / dead leading parameters
+    # omit `OP_PARAM(0)` from the SSA tape while still occupying incoming GP ABI reg 0.
+    # Also covers a leading FP parameter followed by a constant GP parameter.
+    src = td / "const_param_shrink_wrap.dew"
+    src.write_text(
+        """
+recursive fn f(k: U32, n: U32) -> U32 {
+    guard k >= 100u32 panic;
+    if n == 0u32 { return 42u32; }
+    1u32 + f(k, n - 1u32)
+}
+recursive fn g(x: F64, k: U32, n: U32) -> U32 {
+    guard k >= 100u32 panic;
+    if n == 0u32 { return 10u32; }
+    if x > 0.0 { 1u32 + g(x, k, n - 1u32) } else { 0u32 }
+}
+pub fn main() -> U32 {
+    if f(0u32, 5u32) != 47u32 { return 1u32; }
+    if g(1.0, 0u32, 5u32) != 15u32 { return 2u32; }
+    if g(2.0, 0u32, 0u32) != 10u32 { return 3u32; }
+    0u32
+}
+""",
+        encoding="utf-8",
+    )
+    ran = []
+    for target in ("x86_64", "aarch64", "riscv64", "wasm32-wasi"):
+        for opt in ("--opt=release", "--opt=debug"):
+            ext = ".wasm" if target == "wasm32-wasi" else ""
+            exe = td / f"const_param_sw_{target}_{opt.split('=')[1]}{ext}"
+            rr = build_and_run(compiler, target, src, exe, (opt,))
+            if rr is None:
+                continue
+            assert rr.returncode == 0, (
+                f"const-param shrink-wrap regression failed on {target} {opt}: rc={rr.returncode}\n"
+                f"stderr={rr.stderr.decode(errors='replace')}"
+            )
+            ran.append(f"{target}:{opt.split('=')[1]}")
+    assert "x86_64:release" in ran, ran
+    print(f"PASS: const-param & mixed-ABI shrink-wrap ordinal regression ({', '.join(ran)})")
+
+
+def check_str_view_recursion(compiler: Path, td: Path):
+    # Regression for StrView / multi-ret recursive functions:
+    # TCO and 1-level self-inlining must reject StrView and multi-ret functions/ops
+    # instead of dropping the second return word or emitting malformed SSA.
+    src = td / "str_view_recur.dew"
+    src.write_text(
+        """
+recursive fn pick(n: I32) -> StrView {
+    if n <= 0 { return "done"; }
+    pick(n - 1)
+}
+
+recursive fn choose_branch(n: I32, flag: Bool) -> StrView {
+    if n <= 0 {
+        if flag { return "alpha"; }
+        return "beta";
+    }
+    let sub = choose_branch(n - 1, !flag);
+    if sub.len == 5u32 { return sub; }
+    "beta"
+}
+
+recursive fn peel_after(s: StrView, n: I32) -> StrView {
+    if n <= 0 || s.len <= 1u32 { return s; }
+    let rest = peel_after(s, n - 1);
+    rest.slice(1u32, rest.len)
+}
+
+fn tag_view(n: U32) -> StrView {
+    if (n & 1u32) == 0u32 { "even" } else { "odd" }
+}
+
+recursive fn sum_tag_lens(n: U32, acc: U32) -> U32 {
+    if n == 0u32 { return acc; }
+    let sv = tag_view(n);
+    sum_tag_lens(n - 1u32, acc + sv.len)
+}
+
+pub fn main() -> U32 {
+    let p0 = pick(0);
+    if p0.len != 4u32 { return 1u32; }
+    if p0[0u32] != b'd' || p0[1u32] != b'o' || p0[2u32] != b'n' || p0[3u32] != b'e' { return 2u32; }
+
+    let p5 = pick(black_box(5i32));
+    if p5.len != 4u32 { return 3u32; }
+    if p5[0u32] != b'd' || p5[1u32] != b'o' || p5[2u32] != b'n' || p5[3u32] != b'e' { return 4u32; }
+
+    let c4 = choose_branch(black_box(4i32), black_box(true));
+    if c4.len != 5u32 { return 5u32; }
+    if c4[0u32] != b'a' || c4[1u32] != b'l' || c4[2u32] != b'p' || c4[3u32] != b'h' || c4[4u32] != b'a' { return 6u32; }
+
+    let c5 = choose_branch(black_box(5i32), black_box(true));
+    if c5.len != 4u32 { return 7u32; }
+    if c5[0u32] != b'b' || c5[1u32] != b'e' || c5[2u32] != b't' || c5[3u32] != b'a' { return 8u32; }
+
+    let s2 = peel_after("abcdef", black_box(2i32));
+    if s2.len != 4u32 { return 9u32; }
+    if s2[0u32] != b'c' || s2[1u32] != b'd' || s2[2u32] != b'e' || s2[3u32] != b'f' { return 10u32; }
+
+    if sum_tag_lens(black_box(5u32), black_box(0u32)) != 17u32 { return 11u32; }
+    0u32
+}
+""",
+        encoding="utf-8",
+    )
+    ran = []
+    for target in ("x86_64", "aarch64", "riscv64", "wasm32-wasi"):
+        for opt in ("--opt=release", "--opt=debug"):
+            ext = ".wasm" if target == "wasm32-wasi" else ""
+            exe = td / f"str_view_recur_{target}_{opt.split('=')[1]}{ext}"
+            rr = build_and_run(compiler, target, src, exe, (opt, "--verify-ir"))
+            if rr is None:
+                continue
+            assert rr.returncode == 0, (
+                f"StrView recursion regression failed on {target} {opt}: rc={rr.returncode}\n"
+                f"stderr={rr.stderr.decode(errors='replace')}"
+            )
+            ran.append(f"{target}:{opt.split('=')[1]}")
+    assert "x86_64:release" in ran, ran
+    print(f"PASS: StrView / multi-ret recursive fn regression with --verify-ir ({', '.join(ran)})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
@@ -305,6 +430,8 @@ def main():
         check_x86_codegen_invariants(compiler, td)
         check_debug_text_identity(compiler, td)
         check_exact_trap_boundaries(compiler, td)
+        check_const_param_shrink_wrap(compiler, td)
+        check_str_view_recursion(compiler, td)
     print("All recursive optimization checks passed.")
 
 

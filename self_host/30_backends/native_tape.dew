@@ -834,8 +834,8 @@ fn native_scalar_moves(code: Words, fixups: Words, tape: Words, row: U32) -> Boo
 fn native_edge(code: Words, tape: Words, row: U32, fixups: Words) -> U32 {
     if native_scalar_moves(code, fixups, tape, row) {
         if tape[row + 2] != tape[row + 4] && !native_empty_passthrough_block(tape, tape[row + 4], tape[row + 2]) {
-            if !rv_try_backedge_test(code, tape, fixups, row, tape[row + 2]) &&
-                !arm_try_backedge_test(code, tape, fixups, row, tape[row + 2]) {
+            if !(rv_target(code) && rv_try_backedge_test(code, tape, fixups, row, tape[row + 2])) &&
+                !(arm_target(code) && arm_try_backedge_test(code, tape, fixups, row, tape[row + 2])) {
                 native_to_block(code, tape, fixups, tape[row + 2], 0, row);
             }
         }
@@ -973,8 +973,8 @@ fn native_edge(code: Words, tape: Words, row: U32, fixups: Words) -> U32 {
         transfer = tape[transfer + 3];
     }
     if tape[row + 2] != tape[row + 4] && !(!arm_target(code) && !rv_target(code) && x86_fallthrough_reaches(tape, tape[row + 4], tape[row + 2])) {
-        if !rv_try_backedge_test(code, tape, fixups, row, tape[row + 2]) &&
-            !arm_try_backedge_test(code, tape, fixups, row, tape[row + 2]) {
+        if !(rv_target(code) && rv_try_backedge_test(code, tape, fixups, row, tape[row + 2])) &&
+            !(arm_target(code) && arm_try_backedge_test(code, tape, fixups, row, tape[row + 2])) {
             native_to_block(code, tape, fixups, tape[row + 2], 0, row);
         }
     }
@@ -3320,6 +3320,7 @@ struct NativeEmitCtx {
     alloca_homes: Words;
     imms: Words;
     vplans: Words;
+    recur_sw: Words;
 }
 
 fn native_run_slot_hoists(hctx: NativeHoistCtx, probes: Words, skipped: Words, function_homes: U64) -> U32 {
@@ -3456,12 +3457,6 @@ fn native_self_call_fast_ok(tape: Words, call_row: U32, function: U32, probes: W
     prove call_row < tlen;
     x86_self_call_fast_ok(tape, call_row, function, probes)
 }
-fn native_has_probe_at(probes: Words, target: U32) -> Bool {
-    let plen = probes.length;
-    if plen == 0u32 { return false; }
-    prove plen >= 1u32;
-    x86_has_probe_at(probes, target)
-}
 fn native_has_call_probe_at(probes: Words, site: U32) -> Bool {
     let plen = probes.length;
     if plen == 0u32 { return false; }
@@ -3574,6 +3569,103 @@ fn native_forward_hoisted_idx(tape: Words, probes: Words, actions: Words, skippe
         }
         ai = ai + 3;
     }
+}
+
+fn native_loop_may_vectorize(tape: Words, tidx: Words, li: U32, lh: U32, lb: U32) -> Bool {
+    let tlen = tape.length;
+    if lh >= tlen || lb > tlen || lb <= lh || lb - lh <= TAPE_STRIDE { return false; }
+    prove lh < tlen && lb <= tlen && lh < lb;
+    if tidx_pred_count(tidx, lh) < 2u32 { return false; }
+    let has_call = tidx_has_call_in_range(tidx, lh + TAPE_STRIDE, lb);
+    var scan_mem = !has_call;
+    if has_call && !tidx_loop_has_inner(tidx, li) {
+        var hr = lh + TAPE_STRIDE;
+        var hsteps = 0u32;
+        while hr < lb && hsteps < 16u32 {
+            invariant hsteps <= 16u32;
+            decreases 16u32 - hsteps;
+            if tape[hr] == OP_BRANCH {
+                let cond = unalias(tape, tape[hr + 1]);
+                if cond >= TAPE_FIRST_ROW && cond < tlen {
+                    let cop = tape[cond];
+                    if cop == OP_I32_LT_U || cop == OP_I32_LE_U || cop == OP_I64_LT_U || cop == OP_I64_LE_U {
+                        scan_mem = true;
+                    }
+                }
+                break;
+            }
+            hr = hr + TAPE_STRIDE;
+            hsteps = hsteps + 1u32;
+        }
+    } else if !has_call && !tidx_loop_has_inner(tidx, li) && lb - lh <= 96u32 * TAPE_STRIDE {
+        var br = lh + TAPE_STRIDE;
+        var bsteps = 0u32;
+        while br < lb && bsteps < 16u32 {
+            invariant bsteps <= 16u32;
+            decreases 16u32 - bsteps;
+            if tape[br] == OP_BRANCH {
+                let cond = unalias(tape, tape[br + 1]);
+                if cond >= TAPE_FIRST_ROW && cond < tlen {
+                    let cop = tape[cond];
+                    if cop == OP_I32_LT_U || cop == OP_I32_LT_S {
+                        let lim = unalias(tape, tape[cond + 2]);
+                        if lim >= TAPE_FIRST_ROW && lim < tlen && tape[lim] == OP_CONST &&
+                            tape[lim + 2] == 0u32 && tape[lim + 1] != 0u32 && tape[lim + 1] <= 64u32 {
+                            return true;
+                        }
+                    }
+                }
+                break;
+            }
+            br = br + TAPE_STRIDE;
+            bsteps = bsteps + 1u32;
+        }
+    }
+    if !scan_mem { return false; }
+    // OP_RUNTIME_CALL (28) | OP_BYTES_LOAD8 (34); OP_PACKED_MEM_FIRST (582) covers packed + OP_MEM_LOAD (600) + OP_MEM_STORE (601).
+    let low_mask = MASK_OP_RUNTIME_CALL | 0x0000_0004_0000_0000u64;
+    var batch = lh + TAPE_STRIDE;
+    while batch < lb {
+        var mask = tape_row_mask(tape, batch, low_mask, 0u64, OP_PACKED_MEM_FIRST);
+        var r = batch;
+        while mask != 0u32 {
+            if (mask & 1u32) != 0u32 && r < lb {
+                let op = tape[r];
+                if op == OP_RUNTIME_CALL || op == OP_BYTES_LOAD8 ||
+                    op == OP_MEM_LOAD || op == OP_MEM_STORE || packed_mem_op(op) {
+                    return true;
+                }
+            }
+            mask = mask >> 1;
+            r = r + TAPE_STRIDE;
+        }
+        batch = batch + ROW_MASK_BATCH_WORDS;
+    }
+    false
+}
+
+// Fast inline pre-filter before calling cold `vec_loop_plan_build_function_ex` pages:
+// returns true iff the tape has float ops or at least one candidate loop has a
+// vectorizable array/view/byte/packed/raw memory op or bitscan header.
+fn native_tape_may_vectorize(tape: Words, tidx: Words) -> Bool {
+    let tlen = tape.length;
+    if tlen < TAPE_FIRST_ROW || tidx.length < TIDX_HDR_WORDS { return false; }
+    prove tlen >= TAPE_FIRST_ROW && tidx.length >= TIDX_HDR_WORDS;
+    if (tape[6] & TAPE_FLAG_HAS_FLOAT) != 0u32 { return true; }
+    let loops_len = tidx[TIDX_LOOPS_LEN];
+    if loops_len == 0u32 { return false; }
+    let loops_off = tidx[TIDX_LOOPS_OFF];
+    let n_loops = loops_len >> 1;
+    var li = 0u32;
+    while li < n_loops {
+        invariant li <= n_loops;
+        decreases n_loops - li;
+        let lh = tidx[loops_off + (li << 1)];
+        let lb = tidx[loops_off + (li << 1) + 1];
+        if native_loop_may_vectorize(tape, tidx, li, lh, lb) { return true; }
+        li = li + 1u32;
+    }
+    false
 }
 
 fn native_find_c_alloc_fns(tape: Words, module: Words) -> U64 {
@@ -3792,7 +3884,7 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
             x86_schedule_field_checks(tape, probes, actions);
         }
         if ((!arm_target(code) && !rv_target(code) && (target & 16) != 0) || (arm_target(code) && !arm_win(code))) {
-            homes = x86_coalesce_same_idx_min_len(tape, probes, actions, homes);
+            homes = x86_coalesce_same_idx_min_len(hctx, homes);
         }
         var added = prev_homes;
         while added < homes { slots.push(0); added = added + 1; }
@@ -3843,7 +3935,8 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
     }
     if !arm_target(code) && !debug_tape_preserved(tape) &&
         (target_profile_vec_enabled(prof) || (target_profile_flags(prof) & TPROF_SWAR_SKIP) != 0u32) &&
-        (tape[6] & TAPE_FLAG_HAS_LOOP) != 0u32 {
+        (tape[6] & TAPE_FLAG_HAS_LOOP) != 0u32 &&
+        native_tape_may_vectorize(tape, tidx) {
         let c_allocs = native_find_c_alloc_fns(tape, module);
         let vec_prof = if is_c_abi_fn(module, function) {
             prof | u32_pair(TPROF_C_FMA_CONTRACT, 0u32)
@@ -3889,7 +3982,8 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
         if (v3_vec || arm_vec) && !debug_tape_preserved(tape) {
             fused_vec_fma = x86_fuse_vec_fma_rows(tape);
         }
-        homes = place_native_vectors(tape, &slots, &vectors, first_home, u32_pair(function, options), module);
+        let vctx = VecPlaceCtx::{ tape: tape; slots: &slots; assigned: &vectors; tidx: tidx; module: module };
+        homes = place_native_vectors(vctx, first_home, u32_pair(function, options));
         if fused_vec_fma {
             x86_coalesce_vec_fma(tape);
         }
@@ -3941,7 +4035,7 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
         let v3_xmm_clean = (target & TARGET_V3_BIT) != 0;
         let xmm_flags = (if frame || (guarded && !inline_recur) || (!v3_xmm_clean && entry_probe) { 1u32 } else { 0u32 }) |
             (if v3_xmm_clean { 2u32 } else { 0u32 }) | (used_xmm_mask << 16);
-        has_fp_xmm_regs = x86_assign_float_xmm_homes(tape, imms, module, u32_pair(first_home, gp_homes_end), xmm_flags, actions);
+        has_fp_xmm_regs = x86_assign_float_xmm_homes(hctx, u32_pair(first_home, gp_homes_end), xmm_flags);
         if fp_consts.length == 0 && x86_body_xmm_clean(tape, module, actions, v3_xmm_clean) {
             var p_clean = true;
             var pi_chk = 0u32;
@@ -4086,6 +4180,13 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
             eai = eai + 3;
         }
     }
+    // Compute recursive shrink-wrap metadata BEFORE home prioritization/compaction
+    // overwrites `tape[param_row + 1]` with assigned home slots.
+    let recur_sw_buf: Array<U32> = [];
+    if inline_recur && !debug_tape_preserved(tape) && !frame && !has_vectors {
+        recur_sw_pack(&recur_sw_buf, recur_match_shrink_wrap(tape, result, module, function));
+    }
+    let recur_sw = &recur_sw_buf;
     var rv_vgp_mask = 0u32;
     var rv_cwc_save_mask = 0u32;
     var rv_cl_mask = 0u32;
@@ -4551,7 +4652,7 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
             probes: probes; actions: actions; skipped: skipped; pmap: pmap; fixups: fixups;
             stubs: stubs; dbg: dbg; bstate: bstate; fp_consts: fp_consts;
             gp_consts: gp_consts; alloca_homes: alloca_homes; imms: imms;
-            vplans: vplans; vectors: &vectors;
+            vplans: vplans; vectors: &vectors; recur_sw: recur_sw;
         };
         let rv_plan_buf: Array<U32> = [
             function, result, arity, homes, frame_home,
@@ -4590,6 +4691,7 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
             stubs: stubs; dbg: dbg; bstate: bstate; fp_consts: fp_consts;
             gp_consts: gp_consts; post_reloads: post_reloads; gp_call_saves: gp_call_saves; vec_call_rows: vec_call_rows;
             vec_call_masks: vec_call_masks; alloca_homes: alloca_homes; imms: imms; vplans: vplans;
+            recur_sw: recur_sw;
         };
         let plan_buf: Array<U32> = [
             function, result, arity, homes, frame_home,
@@ -4632,6 +4734,7 @@ fn encode_native(code: Words, tape: Words, result_fn: U64, remaining: Words, mod
         stubs: stubs; dbg: dbg; bstate: bstate; fp_consts: fp_consts;
         gp_consts: gp_consts; post_reloads: post_reloads; gp_call_saves: gp_call_saves; vec_call_rows: vec_call_rows;
         vec_call_masks: vec_call_masks; alloca_homes: alloca_homes; imms: imms; vplans: vplans;
+        recur_sw: recur_sw;
     };
     let plan_buf: Array<U32> = [
         function, result, arity, homes, frame_home,
