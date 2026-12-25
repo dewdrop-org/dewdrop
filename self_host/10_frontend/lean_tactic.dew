@@ -15,21 +15,18 @@ local const LTAC_MAX_FOCUS: U32 = 16u32
 local const LTAC_MAX_PARAMS: U32 = 32u32
 local const LTAC_MAX_CALC: U32 = 64u32
 
-// Frontend goal row layout (stride 10):
+// Frontend goal row layout (stride 8):
 //   [0]=span_s, [1]=span_e, [2]=hyp_head (1-based), [3]=hyp_count,
-//   [4]=subst_var_s, [5]=subst_var_e, [6]=subst_row,
-//   [7]=gkind, [8]=aux_idx, [9]=flags
-local const LG_GOAL_STRIDE: U32 = 10u32
+//   [4]=subst_head (1-based aux idx, 0=none), [5]=gkind, [6]=aux_idx, [7]=flags
+local const LG_GOAL_STRIDE: U32 = 8u32
 local const LG_G_SPAN_S: U32 = 0u32
 local const LG_G_SPAN_E: U32 = 1u32
 local const LG_G_HYP_HEAD: U32 = 2u32
 local const LG_G_HYP_COUNT: U32 = 3u32
-local const LG_G_SUBST_VS: U32 = 4u32
-local const LG_G_SUBST_VE: U32 = 5u32
-local const LG_G_SUBST_ROW: U32 = 6u32
-local const LG_G_KIND: U32 = 7u32
-local const LG_G_AUX: U32 = 8u32
-local const LG_G_FLAGS: U32 = 9u32
+local const LG_G_SUBST_HEAD: U32 = 4u32
+local const LG_G_KIND: U32 = 5u32
+local const LG_G_AUX: U32 = 6u32
+local const LG_G_FLAGS: U32 = 7u32
 
 local const LG_GK_SPAN: U32 = 0u32
 local const LG_GK_FALSE: U32 = 1u32
@@ -38,9 +35,14 @@ local const LG_GK_IMP: U32 = 3u32   // aux[aux_idx..+4] = [ant_s, ant_e, con_s, 
 
 local const LG_GF_SELECT_THEN: U32 = 1u32
 local const LG_GF_SELECT_ELSE: U32 = 2u32
-local const LG_GF_SUBST_ZERO: U32 = 4u32
-local const LG_GF_SUBST_SUCC: U32 = 8u32
-local const LG_GF_HAS_WITNESS: U32 = 16u32
+
+// Substitution aux-chain payload tags (stride 4 in `st.aux`: [prev_head, var_s, var_e, payload]):
+//   payload == 0u32                => bind var -> 0 : Nat
+//   (payload & U32_SIGN_BIT) != 0  => bind var -> (payload & 0x7FFF_FFFF) + 1 : Nat
+//   (payload & U32_BIT30) != 0     => bind var -> lowered witness span at aux[payload & 0x3FFF_FFFF]
+//   otherwise (>= TAPE_FIRST_ROW)  => bind var -> tape row `payload`
+local const LG_SUB_VAL_MASK: U32 = 0x3FFF_FFFFu32
+local const LG_MAX_SUBST_CHAIN: U32 = 16u32
 
 // Frontend hypothesis row layout (stride 7):
 //   [0]=next (1-based, 0=end), [1]=name_s, [2]=name_e, [3]=prop_s, [4]=prop_e,
@@ -55,7 +57,7 @@ local const LG_H_FLAGS: U32 = 5u32
 local const LG_H_AUX: U32 = 6u32
 
 local const LG_HF_NEG: U32 = 1u32
-local const LG_HF_SUBST: U32 = 2u32        // aux = [var_s, var_e, subst_row, 0]
+local const LG_HF_SUBST: U32 = 2u32        // aux = 1-based substitution chain head in `st.aux`
 local const LG_HF_EQ_ROWS: U32 = 4u32      // aux = [lhs_row, rhs_row, ty, 0]
 local const LG_HF_GLOBAL_REQ: U32 = 8u32   // already emitted as POB_REQUIRES
 
@@ -244,12 +246,79 @@ local fn ltac_alloc_hyp(
     cnt + 1u32
 }
 
+local fn ltac_push_subst(st: LgState, prev_head: U32, var_tok: U64, payload: U32) -> U32 {
+    let idx = ltac_alloc_aux(st, u32_pair(prev_head, u32_low(var_tok)), u32_pair(u32_high(var_tok), payload));
+    if idx == U32_MAX { return 0u32; }
+    prove idx < U32_MAX
+    idx + 1u32
+}
+
+local fn ltac_apply_subst_chain(
+    st: LgState,
+    head: U32,
+    fn_file: U64,
+    module: Words,
+    tape: Words
+) -> Bool {
+    if head == 0u32 { return true; }
+    let chain: Array<U32> = [];
+    var cur = head;
+    var steps = 0u32;
+    while cur != 0u32 && steps < LG_MAX_SUBST_CHAIN {
+        invariant steps <= LG_MAX_SUBST_CHAIN
+        decreases LG_MAX_SUBST_CHAIN - steps
+        let aidx = cur - 1u32;
+        if aidx + 4u32 > st.aux.length { return false; }
+        chain.push(aidx);
+        cur = st.aux[aidx];
+        steps = steps + 1u32;
+    }
+    if cur != 0u32 { return false; }
+
+    let fn_row = u32_low(fn_file);
+    let file_start = u32_high(fn_file);
+    var i = chain.length;
+    while i > 0u32 {
+        invariant i <= chain.length
+        decreases i
+        i = i - 1u32;
+        let aidx = chain[i];
+        let vs = st.aux[aidx + 1u32];
+        let ve = st.aux[aidx + 2u32];
+        let pay = st.aux[aidx + 3u32];
+        if vs >= ve { return false; }
+        if pay == 0u32 {
+            let z_in = lean_emit_math_const(tape, 0u64, false, TY_MATH_NAT);
+            let _ = bind_scalar(tape, module, vs, ve, z_in);
+        } else if (pay & U32_SIGN_BIT) != 0u32 {
+            let kr = pay & 0x7FFF_FFFFu32;
+            if kr < TAPE_FIRST_ROW { return false; }
+            let o_in = lean_emit_math_const(tape, 1u64, false, TY_MATH_NAT);
+            let kp1_in = value_node(tape, OP_MATH_ADD, kr, o_in, TY_MATH_NAT);
+            let _ = bind_scalar(tape, module, vs, ve, kp1_in);
+        } else if (pay & U32_BIT30) != 0u32 {
+            let wa = pay & LG_SUB_VAL_MASK;
+            if wa + 2u32 > st.aux.length { return false; }
+            let ws_in = st.aux[wa];
+            let we_in = st.aux[wa + 1u32];
+            if ws_in >= we_in { return false; }
+            let wctx: Array<U32> = [0u32, 1u32, ws_in, 0u32, fn_row, file_start, 1u32, 0u32];
+            let wres = lean_lower_expr(ws_in, we_in, module, tape, &wctx);
+            if u32_high(wres) == U32_MAX || u32_low(wres) <= 1u32 { return false; }
+            let _ = bind_scalar(tape, module, vs, ve, u32_low(wres));
+        } else {
+            if pay < TAPE_FIRST_ROW { return false; }
+            let _ = bind_scalar(tape, module, vs, ve, pay);
+        }
+    }
+    true
+}
+
 local fn ltac_alloc_goal(
     st: LgState,
     span: U64,
     hyp_hc: U64,
-    subst_vs_ve: U64,
-    subst_row_kind: U64,
+    sub_kind: U64,
     aux_flags: U64
 ) -> U32 {
     let cnt = st.goals.length / LG_GOAL_STRIDE;
@@ -262,10 +331,8 @@ local fn ltac_alloc_goal(
     st.goals.push(u32_high(span));
     st.goals.push(u32_low(hyp_hc));
     st.goals.push(u32_high(hyp_hc));
-    st.goals.push(u32_low(subst_vs_ve));
-    st.goals.push(u32_high(subst_vs_ve));
-    st.goals.push(u32_low(subst_row_kind));
-    st.goals.push(u32_high(subst_row_kind));
+    st.goals.push(u32_low(sub_kind));
+    st.goals.push(u32_high(sub_kind));
     st.goals.push(u32_low(aux_flags));
     st.goals.push(u32_high(aux_flags));
     cnt
@@ -278,11 +345,10 @@ local fn ltac_clone_goal(st: LgState, src_gid: U32) -> U32 {
     if end_g > glen { return U32_MAX; }
     let span = u32_pair(st.goals[gb + LG_G_SPAN_S], st.goals[gb + LG_G_SPAN_E]);
     let hyp_hc = u32_pair(st.goals[gb + LG_G_HYP_HEAD], st.goals[gb + LG_G_HYP_COUNT]);
-    let sv = u32_pair(st.goals[gb + LG_G_SUBST_VS], st.goals[gb + LG_G_SUBST_VE]);
-    let srk = u32_pair(st.goals[gb + LG_G_SUBST_ROW], st.goals[gb + LG_G_KIND]);
+    let sk = u32_pair(st.goals[gb + LG_G_SUBST_HEAD], st.goals[gb + LG_G_KIND]);
     let af = u32_pair(st.goals[gb + LG_G_AUX], st.goals[gb + LG_G_FLAGS]);
     prove end_g <= glen
-    ltac_alloc_goal(st, span, hyp_hc, sv, srk, af)
+    ltac_alloc_goal(st, span, hyp_hc, sk, af)
 }
 
 local fn ltac_pop_active(st: LgState) -> U32 {
@@ -522,19 +588,21 @@ local fn ltac_emit_false_failure(span: U64, module: Words, tape: Words) -> Unit 
     prove tape[6u32] == saved_t6
 }
 
-local fn ltac_emit_prop_ob(
-    prop_span: U64,
+local fn ltac_emit_span_ob(
+    span: U64,
     anchor_kind: U64,
     pflags_fn: U64,
-    file_start: U32,
+    file_mode: U64,
     module: Words,
     tape: Words
 ) -> U32 {
-    let ps = u32_low(prop_span);
-    let pe = u32_high(prop_span);
-    if ps >= pe { return 0u32; }
+    let s = u32_low(span);
+    let e = u32_high(span);
+    if s >= e { return U32_MAX; }
     let pflags = u32_low(pflags_fn) & 255u32;
     let fn_row = u32_high(pflags_fn);
+    let file_start = u32_low(file_mode);
+    let is_prop = u32_high(file_mode) != 0u32;
 
     let info = module_info(module);
     let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
@@ -547,8 +615,12 @@ local fn ltac_emit_prop_ob(
     module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
     tape[6u32] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
 
-    let ctx: Array<U32> = [TY_BOOL, 1u32, ps, 0u32, fn_row, file_start, 1u32, 0u32];
-    let res = lean_lower_prop(ps, pe, module, tape, &ctx);
+    let ctx: Array<U32> = [if is_prop { TY_BOOL } else { 0u32 }, 1u32, s, 0u32, fn_row, file_start, 1u32, 0u32];
+    let res = if is_prop {
+        lean_lower_prop(s, e, module, tape, &ctx)
+    } else {
+        lean_lower_expr(s, e, module, tape, &ctx)
+    };
     let node = if u32_high(res) != U32_MAX && u32_low(res) > 1u32 {
         ltac_snapshot_mini(
             module,
@@ -556,54 +628,7 @@ local fn ltac_emit_prop_ob(
             mark,
             u32_low(res),
             anchor_kind,
-            u32_pair(ps, (pe & 16777215u32) | (pflags << 24u32))
-        )
-    } else { U32_MAX };
-
-    rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-    module[info + MOD_INFO_BRANCH_FRAME] = saved_branch;
-    tape[2u32] = saved_t2;
-    tape[3u32] = saved_t3;
-    tape[6u32] = saved_t6;
-    prove pflags <= 255u32
-    node
-}
-
-local fn ltac_emit_expr_ob(
-    expr_span: U64,
-    anchor_kind: U64,
-    pflags_fn: U64,
-    file_start: U32,
-    module: Words,
-    tape: Words
-) -> U32 {
-    let es = u32_low(expr_span);
-    let ee = u32_high(expr_span);
-    if es >= ee { return 0u32; }
-    let pflags = u32_low(pflags_fn) & 255u32;
-    let fn_row = u32_high(pflags_fn);
-
-    let info = module_info(module);
-    let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
-    let saved_branch = module[info + MOD_INFO_BRANCH_FRAME];
-    let saved_scope = tape[1u32];
-    let saved_t2 = tape[2u32];
-    let saved_t3 = tape[3u32];
-    let saved_t6 = tape[6u32];
-    let mark = tape.length;
-    module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-    tape[6u32] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
-
-    let ctx: Array<U32> = [0u32, 1u32, es, 0u32, fn_row, file_start, 1u32, 0u32];
-    let res = lean_lower_expr(es, ee, module, tape, &ctx);
-    let node = if u32_high(res) != U32_MAX && u32_low(res) > 1u32 {
-        ltac_snapshot_mini(
-            module,
-            tape,
-            mark,
-            u32_low(res),
-            anchor_kind,
-            u32_pair(es, (ee & 16777215u32) | (pflags << 24u32))
+            u32_pair(s, (e & 16777215u32) | (pflags << 24u32))
         )
     } else { U32_MAX };
 
@@ -957,14 +982,9 @@ local fn ltac_lower_one_hyp(
 
     let saved_scope = tape[1u32];
     if (hflags & LG_HF_SUBST) != 0u32 {
-        let aidx = st.hyps[hb + LG_H_AUX];
-        if aidx + 3u32 <= st.aux.length {
-            let vs = st.aux[aidx];
-            let ve = st.aux[aidx + 1u32];
-            let srow = st.aux[aidx + 2u32];
-            if vs < ve && srow >= TAPE_FIRST_ROW {
-                let _ = bind_scalar(tape, module, vs, ve, srow);
-            }
+        if !ltac_apply_subst_chain(st, st.hyps[hb + LG_H_AUX], fn_file, module, tape) {
+            restore_scope(tape, module, saved_scope);
+            return 0u32;
         }
     }
     let ctx: Array<U32> = [TY_BOOL, 1u32, ps, 0u32, fn_row, file_start, 1u32, 0u32];
@@ -1060,37 +1080,18 @@ local fn ltac_emit_goal_prove(
         hsteps = hsteps + 1u32;
     }
 
-    // Apply goal-level substitution (e.g. `n -> 0` or `n -> k + 1` from `induction`/`cases`)
-    // constructing `0` and `k + 1` INSIDE `mark` so they serialize into the mini-tape!
-    let svs = st.goals[gb + LG_G_SUBST_VS];
-    let sve = st.goals[gb + LG_G_SUBST_VE];
-    let srow = st.goals[gb + LG_G_SUBST_ROW];
+    // Apply goal-level substitution chain (e.g. `n -> 0`, `n -> k + 1`, `x -> witness`)
+    // INSIDE `mark` so all synthesized constants/expressions serialize into the mini-tape.
+    // Fails closed if any substitution/witness fails to lower!
     let gflags = st.goals[gb + LG_G_FLAGS];
     let pre_subst_scope = tape[1u32];
-    if svs < sve {
-        if (gflags & LG_GF_SUBST_ZERO) != 0u32 {
-            let z_in = lean_emit_math_const(tape, 0u64, false, TY_MATH_NAT);
-            let _ = bind_scalar(tape, module, svs, sve, z_in);
-        } else if (gflags & LG_GF_SUBST_SUCC) != 0u32 && srow >= TAPE_FIRST_ROW {
-            let o_in = lean_emit_math_const(tape, 1u64, false, TY_MATH_NAT);
-            let kp1_in = value_node(tape, OP_MATH_ADD, srow, o_in, TY_MATH_NAT);
-            let _ = bind_scalar(tape, module, svs, sve, kp1_in);
-        } else if (gflags & LG_GF_HAS_WITNESS) != 0u32 {
-            let wa = st.goals[gb + LG_G_AUX];
-            if wa + 2u32 <= st.aux.length {
-                let ws_in = st.aux[wa];
-                let we_in = st.aux[wa + 1u32];
-                if ws_in < we_in {
-                    let wctx: Array<U32> = [0u32, 1u32, ws_in, 0u32, fn_row, file_start, 1u32, 0u32];
-                    let wres = lean_lower_expr(ws_in, we_in, module, tape, &wctx);
-                    if u32_high(wres) != U32_MAX && u32_low(wres) > 1u32 {
-                        let _ = bind_scalar(tape, module, svs, sve, u32_low(wres));
-                    }
-                }
-            }
-        } else if srow >= TAPE_FIRST_ROW {
-            let _ = bind_scalar(tape, module, svs, sve, srow);
-        }
+    if !ltac_apply_subst_chain(st, st.goals[gb + LG_G_SUBST_HEAD], fn_file, module, tape) {
+        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
+        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch;
+        tape[2u32] = saved_t2;
+        tape[3u32] = saved_t3;
+        tape[6u32] = saved_t6;
+        return false;
     }
 
     var target_row = 0u32;
@@ -1233,7 +1234,8 @@ local fn ltac_find_hyp_by_name(st: LgState, gid: U32, name_tok: U64) -> U32 {
     0u32
 }
 
-// Push a hypothesis onto goal `gid` (emitting `POB_REQUIRES` when unbranched at top level).
+// Push a hypothesis onto goal `gid`, inheriting `gid`'s active substitution chain
+// so hypotheses introduced inside `induction`/`cases`/`use` stay in the branch's scope!
 local fn ltac_push_goal_hyp(
     st: LgState,
     gid: U32,
@@ -1245,7 +1247,14 @@ local fn ltac_push_goal_hyp(
     let _ = module_tape;
     let gb = gid * LG_GOAL_STRIDE;
     if gb + LG_GOAL_STRIDE > st.goals.length { return false; }
-    let hidx = ltac_alloc_hyp(st, st.goals[gb + LG_G_HYP_HEAD], name_span, prop_span, flags_aux);
+    var hf = u32_low(flags_aux);
+    var ha = u32_high(flags_aux);
+    let gsub = st.goals[gb + LG_G_SUBST_HEAD];
+    if gsub != 0u32 && (hf & (LG_HF_SUBST | LG_HF_EQ_ROWS | LG_HF_GLOBAL_REQ)) == 0u32 {
+        hf = hf | LG_HF_SUBST;
+        ha = gsub;
+    }
+    let hidx = ltac_alloc_hyp(st, st.goals[gb + LG_G_HYP_HEAD], name_span, prop_span, u32_pair(hf, ha));
     if hidx == 0u32 { return false; }
     st.goals[gb + LG_G_HYP_HEAD] = hidx;
     st.goals[gb + LG_G_HYP_COUNT] = st.goals[gb + LG_G_HYP_COUNT] + 1u32;
@@ -1304,15 +1313,19 @@ local fn ltac_do_intro_one(
         let ant_e = u32_low(arr);
         let con_s = lean_skip_ws(u32_high(arr), ge);
         if gs < ant_e && con_s < ge {
-            let unbranched = st.active.length == 1u32 && st.focus.length == 0u32 &&
-                st.goals[gb + LG_G_SUBST_ROW] == 0u32;
+            // Only hoist as a global `POB_REQUIRES` on the unsplit root goal (`gid == 0`,
+            // no prior goals allocated, no focus frame, no active substitution/select split);
+            // otherwise a later branch's `intro` would leak into earlier sibling obligations!
+            let unbranched = gid == 0u32 && st.goals.length == LG_GOAL_STRIDE &&
+                st.active.length == 1u32 && st.focus.length == 0u32 &&
+                st.goals[gb + LG_G_SUBST_HEAD] == 0u32 && st.goals[gb + LG_G_FLAGS] == 0u32;
             var hfl = 0u32;
             if unbranched {
-                let _ = ltac_emit_prop_ob(
+                let _ = ltac_emit_span_ob(
                     u32_pair(gs, ant_e),
                     u32_pair(0u32, POB_REQUIRES),
                     u32_pair(PSIDE_FLAG_HOISTED_PARAM, fn_row),
-                    file_start,
+                    u32_pair(file_start, 1u32),
                     module,
                     tape
                 );
@@ -1603,21 +1616,13 @@ local fn ltac_do_use(
     if ws >= we { return false; }
     let fn_row = st.meta[LG_M_FN_ROW];
     let file_start = st.meta[LG_M_FILE_START];
-    let _ = ltac_emit_expr_ob(
-        w_span,
-        u32_pair(tape.length, POB_WITNESS),
-        u32_pair(0u32, fn_row),
-        file_start,
-        module,
-        tape
-    );
     let gb = gid * LG_GOAL_STRIDE;
-    if st.goals[gb + LG_G_KIND] != LG_GK_SPAN { return true; }
+    if st.goals[gb + LG_G_KIND] != LG_GK_SPAN { return false; }
     let gspan = ltac_strip_outer_parens(u32_pair(st.goals[gb + LG_G_SPAN_S], st.goals[gb + LG_G_SPAN_E]));
     let gs = u32_low(gspan);
     let ge = u32_high(gspan);
     let t0 = lean_scan(gs, ge);
-    if lean_op_id(t0) != LOP_EXISTS && lean_keyword_id(t0) != LKW_EXISTS { return true; }
+    if lean_op_id(t0) != LOP_EXISTS && lean_keyword_id(t0) != LKW_EXISTS { return false; }
     var cpos = ge;
     var sc = u32_high(t0);
     if sc > ge { sc = ge; }
@@ -1631,25 +1636,31 @@ local fn ltac_do_use(
         if sn <= sc || sn > ge { break; }
         sc = sn;
     }
-    if cpos >= ge { return true; }
-    // Extract binder variable name and store witness span in `aux` for inline mini-tape lowering
+    if cpos >= ge { return false; }
+    // Extract binder variable name and chain witness substitution onto `gid`
     var bs = lean_skip_ws(u32_high(t0), cpos);
     let first_b = lean_scan(bs, cpos);
     if lean_op_id(first_b) == LOP_LPAREN { bs = u32_high(first_b); }
     let var_tok = lean_scan(bs, cpos);
-    if lean_tok_is_ident(var_tok) {
-        let w_aux = ltac_alloc_aux(st, w_span, 0u64);
-        st.goals[gb + LG_G_SUBST_VS] = u32_low(var_tok);
-        st.goals[gb + LG_G_SUBST_VE] = u32_high(var_tok);
-        st.goals[gb + LG_G_AUX] = w_aux;
-    }
+    if !lean_tok_is_ident(var_tok) { return false; }
     let comma_t = lean_scan(cpos, ge);
     let body_s = lean_skip_ws(u32_high(comma_t), ge);
-    if body_s < ge {
-        st.goals[gb + LG_G_SPAN_S] = body_s;
-        st.goals[gb + LG_G_SPAN_E] = ge;
-    }
-    st.goals[gb + LG_G_FLAGS] = st.goals[gb + LG_G_FLAGS] | LG_GF_HAS_WITNESS;
+    if body_s >= ge { return false; }
+    let w_ob = ltac_emit_span_ob(
+        w_span,
+        u32_pair(tape.length, POB_WITNESS),
+        u32_pair(0u32, fn_row),
+        u32_pair(file_start, 0u32),
+        module,
+        tape
+    );
+    if w_ob == U32_MAX { return false; }
+    let w_aux = ltac_alloc_aux(st, w_span, 0u64);
+    if w_aux > LG_SUB_VAL_MASK { return false; }
+    let outer_sub = st.goals[gb + LG_G_SUBST_HEAD];
+    st.goals[gb + LG_G_SUBST_HEAD] = ltac_push_subst(st, outer_sub, var_tok, U32_BIT30 | w_aux);
+    st.goals[gb + LG_G_SPAN_S] = body_s;
+    st.goals[gb + LG_G_SPAN_E] = ge;
     st.meta[LG_M_LAST_PRODUCED] = 1u32;
     true
 }
@@ -1661,8 +1672,7 @@ local fn ltac_rfl_can_apply(st: LgState, gid: U32) -> Bool {
     let gb = gid * LG_GOAL_STRIDE;
     if gb + LG_GOAL_STRIDE > st.goals.length { return false; }
     if st.goals[gb + LG_G_KIND] != LG_GK_SPAN { return false; }
-    let gflags = st.goals[gb + LG_G_FLAGS];
-    if (gflags & (LG_GF_SUBST_ZERO | LG_GF_SUBST_SUCC | LG_GF_HAS_WITNESS)) != 0u32 {
+    if st.goals[gb + LG_G_SUBST_HEAD] != 0u32 {
         return true;
     }
     var hcur = st.goals[gb + LG_G_HYP_HEAD];
@@ -1755,11 +1765,11 @@ local fn ltac_lower_calc(
             let lhs_tok = lean_scan(cur, rel_pos);
             let is_under = lean_tok_is1(lhs_tok, 95u32);
             if !is_under {
-                let _ = ltac_emit_prop_ob(
+                let _ = ltac_emit_span_ob(
                     u32_pair(u32_low(lhs_tok), prop_e),
                     u32_pair(tape.length, POB_PROVE),
                     u32_pair(0u32, fn_row),
-                    file_start,
+                    u32_pair(file_start, 1u32),
                     module,
                     tape
                 );
@@ -2168,7 +2178,9 @@ local recursive fn ltac_exec_atom(
         // Soundness: verify `(cur_hyps, P ⊢ cur_goal)` before updating active goal to `P`!
         let check_g = ltac_clone_goal(st, gid);
         if check_g == U32_MAX { return false; }
-        let _ = ltac_push_goal_hyp(st, check_g, 0u64, u32_pair(ps, atom_e), 0u64, tape);
+        if !ltac_push_goal_hyp(st, check_g, 0u64, u32_pair(ps, atom_e), 0u64, tape) {
+            return false;
+        }
         if !ltac_emit_goal_prove(st, check_g, u32_pair(POB_BY_SIMP, ts), simp_targets, module, tape) {
             return false;
         }
@@ -2423,6 +2435,11 @@ local recursive fn ltac_exec_atom(
 
         // Case 1: `induction n` on `TY_MATH_NAT`
         if tac == LTAC_INDUCTION {
+            let gb = gid * LG_GOAL_STRIDE;
+            if gb + LG_GOAL_STRIDE > st.goals.length || st.goals[gb + LG_G_KIND] != LG_GK_SPAN {
+                return false;
+            }
+            if has_with && arms.length < 8u32 { return false; }
             let loc = local_binding(tape, module, u32_low(target_tok), u32_high(target_tok));
             if loc == 0u32 { return false; }
             let vrow = tape[loc + 3u32];
@@ -2469,33 +2486,28 @@ local recursive fn ltac_exec_atom(
                 let _ = bind_scalar(tape, module, u32_low(k_tok), u32_high(k_tok), k_row);
             }
 
-            let gb = gid * LG_GOAL_STRIDE;
             let g_span = u32_pair(st.goals[gb + LG_G_SPAN_S], st.goals[gb + LG_G_SPAN_E]);
+            if u32_low(g_span) >= u32_high(g_span) { return false; }
+            let outer_sub = st.goals[gb + LG_G_SUBST_HEAD];
             let g_step = ltac_clone_goal(st, gid);
             let g_base = ltac_clone_goal(st, gid);
             if g_base == U32_MAX || g_step == U32_MAX { return false; }
 
-            // Base case: bind `n -> 0` inside mini-tape (`LG_GF_SUBST_ZERO`)
-            st.goals[g_base * LG_GOAL_STRIDE + LG_G_SUBST_VS] = u32_low(target_tok);
-            st.goals[g_base * LG_GOAL_STRIDE + LG_G_SUBST_VE] = u32_high(target_tok);
-            st.goals[g_base * LG_GOAL_STRIDE + LG_G_FLAGS] =
-                st.goals[g_base * LG_GOAL_STRIDE + LG_G_FLAGS] | LG_GF_SUBST_ZERO;
-
-            // Step case: bind `n -> k + 1` inside mini-tape (`LG_GF_SUBST_SUCC`) and push `ih : G[k / n]`
-            let ih_aux = ltac_alloc_aux(st, target_tok, u32_pair(k_row, 0u32));
-            let _ = ltac_push_goal_hyp(st, g_step, ih_tok, g_span, u32_pair(LG_HF_SUBST, ih_aux), tape);
-            st.goals[g_step * LG_GOAL_STRIDE + LG_G_SUBST_VS] = u32_low(target_tok);
-            st.goals[g_step * LG_GOAL_STRIDE + LG_G_SUBST_VE] = u32_high(target_tok);
-            st.goals[g_step * LG_GOAL_STRIDE + LG_G_SUBST_ROW] = k_row;
-            st.goals[g_step * LG_GOAL_STRIDE + LG_G_FLAGS] =
-                st.goals[g_step * LG_GOAL_STRIDE + LG_G_FLAGS] | LG_GF_SUBST_SUCC;
+            // Chain substitutions (preserves outer `induction`/`cases`/`use` bindings!)
+            let base_sub = ltac_push_subst(st, outer_sub, target_tok, 0u32);
+            let ih_sub = ltac_push_subst(st, outer_sub, target_tok, k_row);
+            let step_sub = ltac_push_subst(st, outer_sub, target_tok, U32_SIGN_BIT | k_row);
+            st.goals[g_base * LG_GOAL_STRIDE + LG_G_SUBST_HEAD] = base_sub;
+            if !ltac_push_goal_hyp(st, g_step, ih_tok, g_span, u32_pair(LG_HF_SUBST, ih_sub), tape) {
+                return false;
+            }
+            st.goals[g_step * LG_GOAL_STRIDE + LG_G_SUBST_HEAD] = step_sub;
 
             let _ = ltac_pop_active(st);
-            let _ = ltac_push_active(st, g_step);
-            let _ = ltac_push_active(st, g_base);
+            if !ltac_push_active(st, g_step) || !ltac_push_active(st, g_base) { return false; }
             st.meta[LG_M_LAST_PRODUCED] = 2u32;
 
-            if has_with && arms.length >= 8u32 {
+            if has_with {
                 // Execute base arm on `g_base` (top), then step arm on `g_step`
                 if !ltac_focus_push(st, 0u32) { return false; }
                 let _ = ltac_exec_script(st, u32_pair(base_body_s, base_body_e), depth - 1u32, simp_targets, module, tape);
@@ -2604,54 +2616,62 @@ local recursive fn ltac_exec_atom(
                 return true;
             }
             if vty == TY_MATH_NAT && st.meta[LG_M_NEXT_ORD] < LTAC_MAX_PARAMS {
+                if has_with && arms.length < 8u32 { return false; }
                 let k_ord = st.meta[LG_M_NEXT_ORD];
                 st.meta[LG_M_NEXT_ORD] = k_ord + 1u32;
                 let k_row = value_node(tape, OP_PARAM, k_ord, 0u32, TY_MATH_NAT);
-                if arms.length >= 8u32 {
-                    let sp0 = lean_scan(arms[4u32], arms[5u32]);
-                    let ktok = lean_scan(u32_high(sp0), arms[5u32]);
+                var z_bs = 0u32;
+                var z_be = 0u32;
+                var s_bs = 0u32;
+                var s_be = 0u32;
+                if has_with {
+                    let p0 = lean_scan(arms[0u32], arms[1u32]);
+                    let first_is_zero = feature_word(p0, "zero") || lean_tok_is1(p0, 48u32);
+                    z_bs = if first_is_zero { arms[2u32] } else { arms[6u32] };
+                    z_be = if first_is_zero { arms[3u32] } else { arms[7u32] };
+                    s_bs = if first_is_zero { arms[6u32] } else { arms[2u32] };
+                    s_be = if first_is_zero { arms[7u32] } else { arms[3u32] };
+                    let sp_s = if first_is_zero { arms[4u32] } else { arms[0u32] };
+                    let sp_e = if first_is_zero { arms[5u32] } else { arms[1u32] };
+                    let sp0 = lean_scan(sp_s, sp_e);
+                    let ktok = lean_scan(u32_high(sp0), sp_e);
                     if !lean_tok_is_empty(ktok) && lean_tok_is_ident(ktok) {
                         let _ = bind_scalar(tape, module, u32_low(ktok), u32_high(ktok), k_row);
                     }
                 }
+                let outer_sub = st.goals[gid * LG_GOAL_STRIDE + LG_G_SUBST_HEAD];
                 let g_s = ltac_clone_goal(st, gid);
                 let g_z = ltac_clone_goal(st, gid);
                 if g_z == U32_MAX || g_s == U32_MAX { return false; }
-                st.goals[g_z * LG_GOAL_STRIDE + LG_G_SUBST_VS] = u32_low(target_tok);
-                st.goals[g_z * LG_GOAL_STRIDE + LG_G_SUBST_VE] = u32_high(target_tok);
-                st.goals[g_z * LG_GOAL_STRIDE + LG_G_FLAGS] =
-                    st.goals[g_z * LG_GOAL_STRIDE + LG_G_FLAGS] | LG_GF_SUBST_ZERO;
-                st.goals[g_s * LG_GOAL_STRIDE + LG_G_SUBST_VS] = u32_low(target_tok);
-                st.goals[g_s * LG_GOAL_STRIDE + LG_G_SUBST_VE] = u32_high(target_tok);
-                st.goals[g_s * LG_GOAL_STRIDE + LG_G_SUBST_ROW] = k_row;
-                st.goals[g_s * LG_GOAL_STRIDE + LG_G_FLAGS] =
-                    st.goals[g_s * LG_GOAL_STRIDE + LG_G_FLAGS] | LG_GF_SUBST_SUCC;
+                st.goals[g_z * LG_GOAL_STRIDE + LG_G_SUBST_HEAD] =
+                    ltac_push_subst(st, outer_sub, target_tok, 0u32);
+                st.goals[g_s * LG_GOAL_STRIDE + LG_G_SUBST_HEAD] =
+                    ltac_push_subst(st, outer_sub, target_tok, U32_SIGN_BIT | k_row);
                 let _ = ltac_pop_active(st);
-                let _ = ltac_push_active(st, g_s);
-                let _ = ltac_push_active(st, g_z);
+                if !ltac_push_active(st, g_s) || !ltac_push_active(st, g_z) { return false; }
                 st.meta[LG_M_LAST_PRODUCED] = 2u32;
-                if has_with && arms.length >= 8u32 {
+                if has_with {
                     if !ltac_focus_push(st, 0u32) { return false; }
-                    let _ = ltac_exec_script(st, u32_pair(arms[2u32], arms[3u32]), depth - 1u32, simp_targets, module, tape);
+                    let _ = ltac_exec_script(st, u32_pair(z_bs, z_be), depth - 1u32, simp_targets, module, tape);
                     if !ltac_focus_pop(st) { return false; }
                     if !ltac_focus_push(st, 0u32) { return false; }
-                    let _ = ltac_exec_script(st, u32_pair(arms[6u32], arms[7u32]), depth - 1u32, simp_targets, module, tape);
+                    let _ = ltac_exec_script(st, u32_pair(s_bs, s_be), depth - 1u32, simp_targets, module, tape);
                     if !ltac_focus_pop(st) { return false; }
                     st.meta[LG_M_LAST_PRODUCED] = 0u32;
                 }
                 return true;
             }
         }
-        // Fallback: emit `POB_BY_CASES` expression hint
-        let _ = ltac_emit_expr_ob(
+        // Fallback: emit `POB_BY_CASES` expression hint (fail closed if target fails to lower!)
+        let cob = ltac_emit_span_ob(
             target_tok,
             u32_pair(tape.length, POB_BY_CASES),
             u32_pair(0u32, fn_row),
-            file_start,
+            u32_pair(file_start, 0u32),
             module,
             tape
         );
-        return true;
+        return cob != U32_MAX;
     }
 
     if tac == LTAC_CALC {
@@ -3005,9 +3025,12 @@ local recursive fn ltac_exec_script(
         let stmt_e = ltac_find_stmt_end(u32_pair(ts, script_e), file_start, &sep_buf);
         let sep_k = sep_buf[0u32];
 
-        // Handle `<;>` combinator: execute LHS, then execute RHS on ALL `last_produced` goals!
+        // Handle `<;>` combinator: execute LHS (fail closed on error!), then execute RHS on ALL `last_produced` goals!
         if sep_k == 2u32 {
-            let _ = ltac_exec_atom(st, u32_pair(ts, stmt_e), u32_pair(0u32, depth - 1u32), simp_targets, module, tape);
+            if !ltac_exec_atom(st, u32_pair(ts, stmt_e), u32_pair(0u32, depth - 1u32), simp_targets, module, tape) {
+                st.meta[LG_M_SAW_ERROR] = 1u32;
+                return false;
+            }
             let seq_tok = lean_scan(stmt_e, script_e);
             let rhs_s = lean_skip_ws(u32_high(seq_tok), script_e);
             let rhs_e = ltac_find_stmt_end(u32_pair(rhs_s, script_e), file_start, &sep_buf);
@@ -3033,8 +3056,13 @@ local recursive fn ltac_exec_script(
                 invariant wi <= wlen2
                 decreases wlen2 - wi
                 let b_before = st.active.length;
-                let _ = ltac_push_active(st, work[wi]);
-                let _ = ltac_exec_atom(st, u32_pair(rhs_s, rhs_e), u32_pair(1u32, depth - 1u32), simp_targets, module, tape);
+                if !ltac_push_active(st, work[wi]) {
+                    st.meta[LG_M_SAW_ERROR] = 1u32;
+                    return false;
+                }
+                if !ltac_exec_atom(st, u32_pair(rhs_s, rhs_e), u32_pair(1u32, depth - 1u32), simp_targets, module, tape) {
+                    st.meta[LG_M_SAW_ERROR] = 1u32;
+                }
                 while st.active.length > b_before {
                     let cn = st.active.length;
                     survivors.push(st.active[cn - 1u32]);
@@ -3137,7 +3165,6 @@ fn ltac_lower_by_block(
         st,
         goal_span,
         u32_pair(init_hhead, init_hcnt),
-        0u64,
         u32_pair(0u32, LG_GK_SPAN),
         0u64
     );
@@ -3173,7 +3200,7 @@ fn ltac_lower_by_block(
 proof "lean_tactic invariants" {
     prove LTAC_MAX_GOALS == 64u32 && LTAC_MAX_HYPS == 128u32
     prove LTAC_MAX_STEPS == 256u32 && LTAC_MAX_FOCUS == 16u32
-    prove LG_GOAL_STRIDE == 10u32 && LG_HYP_STRIDE == 7u32 && LG_META_WORDS == 8u32
+    prove LG_GOAL_STRIDE == 8u32 && LG_HYP_STRIDE == 7u32 && LG_META_WORDS == 8u32
     prove ltac_shift_local_tag(PSIDE_LOCAL_TAG | 7u32, 14u32) == (PSIDE_LOCAL_TAG | 21u32)
     prove ltac_shift_local_tag(PSIDE_LOCAL_TAG | U32_BIT29 | 7u32, 14u32) == (PSIDE_LOCAL_TAG | 7u32)
     prove ltac_shift_local_tag(PSIDE_PARAM_TAG | 3u32, 14u32) == (PSIDE_PARAM_TAG | 3u32)

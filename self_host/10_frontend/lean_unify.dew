@@ -73,10 +73,7 @@ const LUN_CTOR_SEQ: U32 = 2u32
 const LUN_CTOR_SET: U32 = 3u32
 const LUN_CTOR_MAP: U32 = 4u32
 const LUN_CTOR_PAIR: U32 = 5u32
-const LUN_CTOR_OPTION: U32 = 6u32
 const LUN_CTOR_FIN: U32 = 7u32
-const LUN_CTOR_BITVEC: U32 = 8u32
-const LUN_CTOR_NOMINAL_BASE: U32 = 64u32
 
 // Extended custom notation fixity IDs (extending `LOP_INFIXL=1..LOP_INFIX=5` in `lean_scope.dew`)
 const LUN_FIX_NOTATION_INFIX: U32 = 6u32
@@ -86,8 +83,7 @@ const LUN_FIX_NOTATION_MIXFIX: U32 = 9u32
 
 // Extended custom operator/notation arena record tail offsets (after `LOP_WORDS = 8`):
 // Every node registered via `lun_parse_notation_decl` stores the 8 standard `LOP_*` words
-// followed by 14 extended metadata words (total 22 words), remaining 100% compatible with
-// `lean_scope_lookup_op` traversal over `LS_OP_HEAD`.
+// followed by 14 extended metadata words (total 22 words), compatible with `LS_OP_HEAD` traversal.
 const LUN_OP_FILE_START: U32 = 8u32
 const LUN_OP_FILE_LIMIT: U32 = 9u32
 const LUN_OP_DECL_END: U32 = 10u32
@@ -387,7 +383,54 @@ recursive fn lun_occurs_in(st: Words, mvar_id: U32, term_id: U32, depth: U32) ->
     true
 }
 
-// Capture-safe substitution `term_id[bvar_id := repl]` (bounded by `LUN_MAX_DEPTH`).
+// Check whether bound variable `bvar_id` occurs free inside `term_id` (fail-closed on depth).
+local recursive fn lun_bvar_free_in(
+    st: Words,
+    term_id: U32,
+    bvar_id: U32,
+    depth: U32
+) -> Bool {
+    if depth >= LUN_MAX_DEPTH {
+        prove depth >= LUN_MAX_DEPTH
+        return true;
+    }
+    let t = lun_zonk(st, term_id);
+    if t == 0u32 { return true; }
+    let kind = lun_term_kind(st, t);
+    if kind == LUN_K_BVAR {
+        return lun_term_a(st, t) == bvar_id;
+    }
+    if kind == LUN_K_CONCRETE || kind == LUN_K_CONST || kind == LUN_K_MVAR {
+        return false;
+    }
+    if kind == LUN_K_ARROW {
+        if lun_bvar_free_in(st, lun_term_a(st, t), bvar_id, depth + 1u32) { return true; }
+        return lun_bvar_free_in(st, lun_term_b(st, t), bvar_id, depth + 1u32);
+    }
+    if kind == LUN_K_LAM {
+        if lun_term_a(st, t) == bvar_id { return false; }
+        return lun_bvar_free_in(st, lun_term_b(st, t), bvar_id, depth + 1u32);
+    }
+    if kind == LUN_K_APP {
+        if lun_bvar_free_in(st, lun_term_a(st, t), bvar_id, depth + 1u32) { return true; }
+        let astart = lun_term_b(st, t);
+        let acnt = lun_term_c(st, t);
+        if acnt > LUN_MAX_ARGS || astart > LUN_MAX_ARGS - acnt { return true; }
+        var i = 0u32;
+        while i < acnt {
+            invariant i <= acnt
+            decreases acnt - i
+            if lun_bvar_free_in(st, st[LUN_ARG_BASE + astart + i], bvar_id, depth + 1u32) {
+                return true;
+            }
+            i = i + 1u32;
+        }
+        return false;
+    }
+    true
+}
+
+// Capture-avoiding substitution `term_id[bvar_id := repl]` (bounded by `LUN_MAX_DEPTH`).
 local recursive fn lun_subst(
     st: Words,
     term_id: U32,
@@ -420,10 +463,20 @@ local recursive fn lun_subst(
     if kind == LUN_K_LAM {
         let lv = lun_term_a(st, t);
         if lv == bvar_id { return t; }
-        let nb = lun_subst(st, lun_term_b(st, t), bvar_id, repl, depth + 1u32);
+        var eff_v = lv;
+        var eff_body = lun_term_b(st, t);
+        if lun_bvar_free_in(st, repl, lv, depth + 1u32) {
+            let fresh_v = lun_fresh_bvar(st);
+            let fresh_t = lun_mk_bvar(st, fresh_v);
+            if fresh_t == 0u32 { return 0u32; }
+            eff_body = lun_subst(st, eff_body, lv, fresh_t, depth + 1u32);
+            if eff_body == 0u32 { return 0u32; }
+            eff_v = fresh_v;
+        }
+        let nb = lun_subst(st, eff_body, bvar_id, repl, depth + 1u32);
         if nb == 0u32 { return 0u32; }
-        if nb == lun_term_b(st, t) { return t; }
-        return lun_mk_lam(st, lv, nb);
+        if eff_v == lv && nb == lun_term_b(st, t) { return t; }
+        return lun_mk_lam(st, eff_v, nb);
     }
     if kind == LUN_K_APP {
         let nh = lun_subst(st, lun_term_a(st, t), bvar_id, repl, depth + 1u32);
@@ -600,11 +653,16 @@ local recursive fn lun_fvars_in_scope(
 }
 
 // Miller pattern unification: solve `(?m x1 ... xk) = rhs` as `?m := λ x1 ... xk, rhs`
-// iff `x1..xk` are pairwise distinct `LUN_K_BVAR`s, `?m` does not occur in `rhs`,
-// and every free bound variable of `rhs` belongs to `{x1, ..., xk}`.
-local fn lun_try_miller(st: Words, app_term: U32, rhs: U32, depth: U32) -> Bool {
-    let args: Array<U32> = [];
-    let head = lun_flatten_spine(st, app_term, &args);
+// iff `x1..xk` are pairwise distinct `LUN_K_BVAR`s, `?m` does not occur in `rhs`
+// (unless `rhs` is identically `(?m x1 ... xk)`), and every free bound variable of `rhs`
+// belongs to `{x1, ..., xk}`.
+local fn lun_try_miller(
+    st: Words,
+    head: U32,
+    args: Words,
+    rhs: U32,
+    depth: U32
+) -> Bool {
     if head == 0u32 || lun_term_kind(st, head) != LUN_K_MVAR || args.length == 0u32 {
         lun_set_err(st, LUN_ERR_PATTERN);
         return false;
@@ -631,6 +689,29 @@ local fn lun_try_miller(st: Words, app_term: U32, rhs: U32, depth: U32) -> Bool 
         }
         bvars.push(bv);
         i = i + 1u32;
+    }
+
+    // 1b. Reflexivity: `(?m x1 ... xk) = (?m x1 ... xk)` succeeds without self-assignment.
+    if lun_term_kind(st, rhs) == LUN_K_APP {
+        let rargs: Array<U32> = [];
+        let rhead = lun_flatten_spine(st, rhs, &rargs);
+        if rhead != 0u32 && lun_term_kind(st, rhead) == LUN_K_MVAR &&
+            lun_term_a(st, rhead) == m && rargs.length == nargs {
+            var same_spine = true;
+            var ri = 0u32;
+            while ri < nargs {
+                invariant ri <= nargs
+                decreases nargs - ri
+                let rai = lun_zonk(st, rargs[ri]);
+                if rai == 0u32 || lun_term_kind(st, rai) != LUN_K_BVAR ||
+                    lun_term_a(st, rai) != bvars[ri] {
+                    same_spine = false;
+                    break;
+                }
+                ri = ri + 1u32;
+            }
+            if same_spine { return true; }
+        }
     }
 
     // 2. Strict occurs check on `rhs`.
@@ -711,14 +792,35 @@ recursive fn lun_unify(st: Words, t1: U32, t2: U32, depth: U32) -> Bool {
         let sp1: Array<U32> = [];
         let h1 = lun_flatten_spine(st, u1, &sp1);
         if h1 != 0u32 && lun_term_kind(st, h1) == LUN_K_MVAR {
-            return lun_try_miller(st, u1, u2, depth);
+            return lun_try_miller(st, h1, &sp1, u2, depth);
+        }
+        if k2 == LUN_K_APP {
+            let sp2: Array<U32> = [];
+            let h2 = lun_flatten_spine(st, u2, &sp2);
+            if h2 != 0u32 && lun_term_kind(st, h2) == LUN_K_MVAR {
+                return lun_try_miller(st, h2, &sp2, u1, depth);
+            }
+            if h1 == 0u32 || h2 == 0u32 || sp1.length != sp2.length {
+                lun_set_err(st, LUN_ERR_CLASH);
+                return false;
+            }
+            if !lun_unify(st, h1, h2, depth + 1u32) { return false; }
+            let n = sp1.length;
+            var i = 0u32;
+            while i < n {
+                invariant i <= n
+                decreases n - i
+                if !lun_unify(st, sp1[i], sp2[i], depth + 1u32) { return false; }
+                i = i + 1u32;
+            }
+            return true;
         }
     }
     if k2 == LUN_K_APP {
         let sp2: Array<U32> = [];
         let h2 = lun_flatten_spine(st, u2, &sp2);
         if h2 != 0u32 && lun_term_kind(st, h2) == LUN_K_MVAR {
-            return lun_try_miller(st, u2, u1, depth);
+            return lun_try_miller(st, h2, &sp2, u1, depth);
         }
     }
 
@@ -754,27 +856,6 @@ recursive fn lun_unify(st: Words, t1: U32, t2: U32, depth: U32) -> Bool {
         let b2 = lun_subst(st, lun_term_b(st, u2), lun_term_a(st, u2), bv_term, depth + 1u32);
         if b1 == 0u32 || b2 == 0u32 { return false; }
         return lun_unify(st, b1, b2, depth + 1u32);
-    }
-
-    if k1 == LUN_K_APP {
-        let a1: Array<U32> = [];
-        let a2: Array<U32> = [];
-        let h1 = lun_flatten_spine(st, u1, &a1);
-        let h2 = lun_flatten_spine(st, u2, &a2);
-        if h1 == 0u32 || h2 == 0u32 || a1.length != a2.length {
-            lun_set_err(st, LUN_ERR_CLASH);
-            return false;
-        }
-        if !lun_unify(st, h1, h2, depth + 1u32) { return false; }
-        let n = a1.length;
-        var i = 0u32;
-        while i < n {
-            invariant i <= n
-            decreases n - i
-            if !lun_unify(st, a1[i], a2[i], depth + 1u32) { return false; }
-            i = i + 1u32;
-        }
-        return true;
     }
 
     lun_set_err(st, LUN_ERR_CLASH);
@@ -1039,10 +1120,11 @@ local recursive fn lun_parse_type_term(
 
     if lhs_term == 0u32 { return u32_pair(0u32, cur_end); }
 
-    // Handle infix type operators: `A × B` (product) and `A → B` (arrow)
-    let nxt = lean_scan(cur_end, limit);
-    let nop = lean_op_id(nxt);
-    if nop == LOP_TIMES {
+    // Handle infix type operators: `×` binds tighter than `→` (right-associative).
+    var acc_term = lhs_term;
+    var acc_end = cur_end;
+    var nxt = lean_scan(acc_end, limit);
+    if lean_op_id(nxt) == LOP_TIMES {
         let rhs = lun_parse_type_term(
             u32_pair(u32_high(nxt), limit),
             module,
@@ -1051,12 +1133,20 @@ local recursive fn lun_parse_type_term(
             imp_mvars,
             depth_flags + 2u32
         );
-        if u32_low(rhs) != 0u32 {
+        let rtid = u32_low(rhs);
+        if rtid != 0u32 {
+            // If `rhs` parsed an arrow `B → C`, re-associate `(A × B) → C` so `×` binds tighter than `→`.
+            if lun_term_kind(st, rtid) == LUN_K_ARROW {
+                let hd = lun_mk_const(st, LUN_CTOR_PAIR, 2u32);
+                let abuf: Array<U32> = [acc_term, lun_term_a(st, rtid)];
+                let prod = lun_mk_app(st, hd, &abuf);
+                return u32_pair(lun_mk_arrow(st, prod, lun_term_b(st, rtid)), u32_high(rhs));
+            }
             let hd = lun_mk_const(st, LUN_CTOR_PAIR, 2u32);
-            let abuf: Array<U32> = [lhs_term, u32_low(rhs)];
+            let abuf: Array<U32> = [acc_term, rtid];
             return u32_pair(lun_mk_app(st, hd, &abuf), u32_high(rhs));
         }
-    } else if nop == LOP_ARROW {
+    } else if lean_op_id(nxt) == LOP_ARROW {
         let rhs = lun_parse_type_term(
             u32_pair(u32_high(nxt), limit),
             module,
@@ -1066,11 +1156,11 @@ local recursive fn lun_parse_type_term(
             depth_flags + 2u32
         );
         if u32_low(rhs) != 0u32 {
-            return u32_pair(lun_mk_arrow(st, lhs_term, u32_low(rhs)), u32_high(rhs));
+            return u32_pair(lun_mk_arrow(st, acc_term, u32_low(rhs)), u32_high(rhs));
         }
     }
 
-    u32_pair(lhs_term, cur_end)
+    u32_pair(acc_term, acc_end)
 }
 
 // Collect implicit `{α : Type}` / `{n : Nat}` binders and explicit `(x : T)` parameter terms

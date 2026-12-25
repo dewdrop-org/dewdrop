@@ -721,17 +721,29 @@ function extractLeanDocComment(lines, declLine) {
   if (j < 0) return '';
   if (lines[j].trim().endsWith('-/')) {
     const collected = [];
+    let depth = 0;
     for (let k = j; k >= 0; k -= 1) {
-      collected.unshift(lines[k]);
-      const t = lines[k].trim();
-      if (t.startsWith('/--')) {
-        return collected
-          .join('\n')
-          .replace(/^\s*\/--\s*/, '')
-          .replace(/\s*-\/\s*$/, '')
-          .trim();
+      const ln = lines[k];
+      collected.unshift(ln);
+      for (let p = ln.length - 2; p >= 0; p -= 1) {
+        if (ln[p] === '-' && ln[p + 1] === '/') {
+          depth += 1;
+          p -= 1;
+        } else if (ln[p] === '/' && ln[p + 1] === '-') {
+          depth -= 1;
+          if (depth === 0) {
+            if (p + 2 < ln.length && ln[p + 2] === '-' && ln.slice(0, p).trim() === '') {
+              return collected
+                .join('\n')
+                .replace(/^\s*\/--\s*/, '')
+                .replace(/\s*-\/\s*$/, '')
+                .trim();
+            }
+            return '';
+          }
+          p -= 1;
+        }
       }
-      if (t.startsWith('/-')) return '';
     }
   }
   return '';
@@ -894,26 +906,36 @@ function peelOneLeanBinder(target, requestedName, autoCounter) {
   if (forallM) {
     const binderSpec = forallM[1].trim();
     const body = forallM[2].trim();
-    // Handle parenthesized/braced binders like `(x y : Nat)` or bare `x y : Nat`
-    const parenM = /^([({⦃])([^)}⦄]+)[)}⦄]\s*([\s\S]*)$/.exec(binderSpec);
-    if (parenM) {
-      const inner = parenM[2].trim();
-      const restBinders = parenM[3].trim();
-      const colonIdx = findTopLevelIndex(inner, ':');
-      const lhs = colonIdx >= 0 ? inner.slice(0, colonIdx).trim() : inner;
-      const ty = colonIdx >= 0 ? inner.slice(colonIdx + 1).trim() : '_';
-      const names = lhs.split(/\s+/).filter(Boolean);
-      const origName = names[0] || `x${autoCounter.n++}`;
-      const boundName = requestedName || origName;
-      let newBody = origName !== boundName ? substituteLeanVar(body, origName, boundName) : body;
-      if (names.length > 1) {
-        const remGroup = `${parenM[1]}${names.slice(1).join(' ')} : ${ty}${parenM[1] === '(' ? ')' : parenM[1] === '{' ? '}' : '⦄'}`;
-        const remAll = restBinders ? `${remGroup} ${restBinders}` : remGroup;
-        newBody = `∀ ${remAll}, ${newBody}`;
-      } else if (restBinders) {
-        newBody = `∀ ${restBinders}, ${newBody}`;
+    // Handle parenthesized/braced binders like `(x y : Nat)` or nested `(h : (a : Nat) → P)`
+    const firstCh = binderSpec[0];
+    const closeCh = firstCh === '(' ? ')' : firstCh === '{' ? '}' : firstCh === '⦃' ? '⦄' : null;
+    if (closeCh) {
+      let depth = 1;
+      let endIdx = 1;
+      while (endIdx < binderSpec.length && depth > 0) {
+        if (binderSpec[endIdx] === firstCh) depth += 1;
+        else if (binderSpec[endIdx] === closeCh) depth -= 1;
+        endIdx += 1;
       }
-      return { hyp: `${boundName} : ${ty}`, target: newBody, peeled: true };
+      if (depth === 0) {
+        const inner = binderSpec.slice(1, endIdx - 1).trim();
+        const restBinders = binderSpec.slice(endIdx).trim();
+        const colonIdx = findTopLevelIndex(inner, ':');
+        const lhs = colonIdx >= 0 ? inner.slice(0, colonIdx).trim() : inner;
+        const ty = colonIdx >= 0 ? inner.slice(colonIdx + 1).trim() : '_';
+        const names = lhs.split(/\s+/).filter(Boolean);
+        const origName = names[0] || `x${autoCounter.n++}`;
+        const boundName = requestedName || origName;
+        let newBody = origName !== boundName ? substituteLeanVar(body, origName, boundName) : body;
+        if (names.length > 1) {
+          const remGroup = `${firstCh}${names.slice(1).join(' ')} : ${ty}${closeCh}`;
+          const remAll = restBinders ? `${remGroup} ${restBinders}` : remGroup;
+          newBody = `∀ ${remAll}, ${newBody}`;
+        } else if (restBinders) {
+          newBody = `∀ ${restBinders}, ${newBody}`;
+        }
+        return { hyp: `${boundName} : ${ty}`, target: newBody, peeled: true };
+      }
     }
     const colonIdx = findTopLevelIndex(binderSpec, ':');
     const lhs = colonIdx >= 0 ? binderSpec.slice(0, colonIdx).trim() : binderSpec;
@@ -1257,7 +1279,7 @@ export function computeLeanProofGoal(text, targetLine, character = 0, cachedProo
   }
   if (targetLine > declEnd) return empty;
 
-  // Collect header lines up to `:=`.
+  // Collect header lines up to `:=` (supporting `by` on the same line or the next non-empty line).
   let byLine = -1;
   let headerLines = [];
   let inlineAfterBy = '';
@@ -1273,6 +1295,18 @@ export function computeLeanProofGoal(text, targetLine, character = 0, cachedProo
         byLine = i;
         inlineAfterBy = byM[1].trim();
         inlineByCol = defPos + 2 + afterDef.indexOf('by') + 2;
+      } else if (afterDef.trim() === '') {
+        for (let k = i + 1; k <= declEnd; k += 1) {
+          const nextCode = stripped[k];
+          if (!nextCode.trim()) continue;
+          const nextByM = /^(\s*)by\b([\s\S]*)$/.exec(nextCode);
+          if (nextByM) {
+            byLine = k;
+            inlineAfterBy = nextByM[2].trim();
+            inlineByCol = nextByM[1].length + 2;
+          }
+          break;
+        }
       }
       break;
     }
@@ -1285,7 +1319,7 @@ export function computeLeanProofGoal(text, targetLine, character = 0, cachedProo
   let afterKw = headerJoined.slice(hm[0].length).trim();
   let theoremName = 'example';
   if (declKind !== 'example') {
-    const nm = /^([A-Za-z_][A-Za-z0-9_.']*)\b([\s\S]*)$/.exec(afterKw);
+    const nm = /^([A-Za-z_][A-Za-z0-9_.']*)(?![A-Za-z0-9_.'])([\s\S]*)$/.exec(afterKw);
     if (!nm) return empty;
     theoremName = nm[1];
     afterKw = nm[2].trim();
@@ -1563,6 +1597,7 @@ export function createLanguageService(dew, notify = () => {}) {
   const stdlibDirCache = new Map();
   const stdlibClosureCache = new Map();
   const cachedProofNotes = new Map(); // normalized file:// URI -> Map<line0, string[]>
+  const leanSymbolsCache = new Map(); // normalized file:// URI -> { key, result }
 
   function getCachedStdlibDir(targetFsPath, wsDir, now) {
     const targetDir = targetFsPath ? path.dirname(path.resolve(targetFsPath)) : '';
@@ -1609,25 +1644,38 @@ export function createLanguageService(dew, notify = () => {}) {
     return isLeanDocumentUri(norm, doc?.languageId || null);
   }
 
+  function getLeanSymbolsCached(normUri, rec) {
+    const cached = leanSymbolsCache.get(normUri);
+    if (cached && cached.key === rec.key) return cached.result;
+    const result = extractLeanSymbols(rec.text);
+    leanSymbolsCache.set(normUri, { key: rec.key, result });
+    if (leanSymbolsCache.size > 128) {
+      const oldest = leanSymbolsCache.keys().next().value;
+      leanSymbolsCache.delete(oldest);
+    }
+    return result;
+  }
+
   function findLeanSymbolDefinition(uri, line, character) {
     const norm = normalizeUri(uri);
-    const rec = getDocRecord(norm, Date.now());
+    const now = Date.now();
+    const rec = getDocRecord(norm, now);
     const lines = rec.text.split(/\r?\n/);
     const ident = leanIdentAtPosition(lines[line] || '', character);
     if (!ident) return null;
-    const matchIn = (targetUri, targetText) => {
-      const { flat } = extractLeanSymbols(targetText);
+    const matchIn = (targetUri, targetRec) => {
+      const { flat } = getLeanSymbolsCached(targetUri, targetRec);
       const exact = flat.find((s) => s.fullName === ident.word || s.name === ident.word);
       if (exact) return { uri: targetUri, sym: exact, ident };
       const shortWord = ident.word.includes('.') ? ident.word.slice(ident.word.lastIndexOf('.') + 1) : ident.word;
       const fallback = flat.find((s) => s.name === shortWord);
       return fallback ? { uri: targetUri, sym: fallback, ident } : null;
     };
-    const localHit = matchIn(norm, rec.text);
+    const localHit = matchIn(norm, rec);
     if (localHit) return localHit;
     for (const [openUri, openDoc] of openDocs.entries()) {
       if (openUri === norm || !isLeanDocumentUri(openUri, openDoc.languageId)) continue;
-      const hit = matchIn(openUri, openDoc.text);
+      const hit = matchIn(openUri, getDocRecord(openUri, now));
       if (hit) return hit;
     }
     return null;
@@ -2425,8 +2473,8 @@ export function createLanguageService(dew, notify = () => {}) {
   function handleDocumentSymbol(params) {
     const uri = normalizeUri(params.textDocument.uri);
     if (isLeanUri(uri)) {
-      const text = getDocRecord(uri, Date.now()).text;
-      return extractLeanSymbols(text).roots;
+      const rec = getDocRecord(uri, Date.now());
+      return getLeanSymbolsCached(uri, rec).roots;
     }
     const proj = assembleProject(params.textDocument.uri);
     const cached = proj.cache.docSymbolsByFile.get(proj.targetIndex);
@@ -2761,8 +2809,8 @@ export function createLanguageService(dew, notify = () => {}) {
   function handleCodeLens(params) {
     const uri = normalizeUri(params.textDocument.uri);
     if (isLeanUri(uri)) {
-      const text = getDocRecord(uri, Date.now()).text;
-      const { flat } = extractLeanSymbols(text);
+      const rec = getDocRecord(uri, Date.now());
+      const { flat } = getLeanSymbolsCached(uri, rec);
       return flat
         .filter((s) => s.kind === 'theorem' || s.kind === 'lemma')
         .map((s) => ({
@@ -3057,6 +3105,7 @@ export function createLanguageService(dew, notify = () => {}) {
         const uri = normalizeUri(params.textDocument.uri);
         openDocs.delete(uri);
         cachedProofNotes.delete(uri);
+        leanSymbolsCache.delete(uri);
         invalidateCacheForUri(uri);
         notify('textDocument/publishDiagnostics', { uri, diagnostics: [] });
         return undefined;
