@@ -1,6 +1,6 @@
 # Dewdrop Formal Verification Benchmarks
 
-Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` and `dew prove`) against leading formal verification toolchains on **10 exact-equivalent benchmarks** spanning 5 verification classes:
+Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` on `.dew` and `.lean`, plus `dew prove`) against leading formal verification toolchains and Lean 4 kernel checkers on **18 exact-equivalent benchmarks** spanning 7 verification classes:
 
 | # | Case | Class | Property Verified |
 | --- | --- | --- | --- |
@@ -14,19 +14,29 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | 08 | `08_bmc_bitmask_cover` | `bmc` | Exhaustive 4096-state bitmask-cover soundness (`y >= x && ((y + 1) & y) == 0`) |
 | 09 | `09_concrete_fib_proof` | `concrete` | Executable concrete specification checks (`fib(0..30)`) |
 | 10 | `10_neg_bad_postcondition` | `negative` | Broken postcondition (`a <= 100, b <= 100 => a + b <= 50`): must be **refuted** |
+| 11 | `11_abs_diff_bounds` | `contract` | Symmetric unsigned absolute difference (`abs_diff(a, b) == abs_diff(b, a)` & upper bound) |
+| 12 | `12_ring_poly_identity` | `algebra` | Polynomial / ring algebraic identity (`(a + b)^2 == a^2 + 2ab + b^2`) |
+| 13 | `13_bv_xor_swap` | `bitvec` | Bitvector XOR-swap involution (`(a ^ b) ^ b == a`, `(a ^ b) ^ a == b`) & De Morgan |
+| 14 | `14_binary_search_bounds` | `loop` | Overflow-safe binary search (`lo + (hi - lo) / 2`) bounds safety, termination & `idx <= len` |
+| 15 | `15_bmc_popcount_bound` | `bmc` | Exhaustive 4096-state SWAR popcount range & zero-iff soundness (`0..4095`) |
+| 16 | `16_concrete_gcd_lcm` | `concrete` | Executable concrete Euclidean GCD & LCM specification checks |
+| 17 | `17_neg_overflow_midpoint` | `negative` | Classic broken midpoint `(lo + hi) / 2` U32 overflow bug: must be **refuted** |
+| 18 | `18_neg_oob_index` | `negative` | Off-by-one out-of-bounds array index (`xs[xs.length]`): must be **refuted** |
 
 ## Included Language Equivalents
 
 | Directory | Verifier | Invocation (prove-only / verify-only) |
 | --- | --- | --- |
 | `dew/` | Dewdrop (`--prove-only` & `dew prove`) | `build/dewdrop-dew --prove-only <file.dew>` / `build/dew prove --no-auto-stdlib <file.dew>` |
-| `clever/` | [CleverLang](https://github.com/cleverlang/cleverlang) (`clever prove`) | `clever prove <file.clvr> --cache <empty-dir> -o <tmp.proofs.json>` (native kernel + CaDiCaL LRAT / Lean 4 for nonlinear `%`) |
+| `lean/` | Dewdrop (Lean 4) (`--prove-only --prove-strict`) | `build/dewdrop-dew --prove-only --prove-strict <file.lean>` (runs `lean/` directly via Dewdrop's native Lean 4 frontend) |
+| `clever/` | [CleverLang](https://github.com/cleverlang/cleverlang) (`clever prove`) | `clever prove <file.clvr> --cache <empty-dir> -o <tmp.proofs.json>` (native kernel + CaDiCaL LRAT / Lean 4 for nonlinear `%`, `*`) |
 | `dafny/` | Dafny | `dafny verify --verification-time-limit 30 <file.dfy>` |
 | `verus/` | Verus (Rust) | `verus <file.rs>` |
 | `kani/` | Kani (Rust) | `kani <file.rs>` |
 | `lean/` | Lean 4 | `lean <file.lean>` |
 | `slean/` | [slean](https://github.com/vjeux/slean) (pure-Rust Lean 4 drop-in) | `slean <file.lean>` (runs `lean/` directly) |
 | `bee_lean/` | [bee-lean](https://github.com/ma4ypic4y/bee-lean) (Lean 4 kernel export checker) | `bee-lean <build/benchmarks/formal/bee_lean/file.ndjson>` (auto-exported via `leanexport` from `lean/`) |
+| `doppio/` | [Doppio](https://leanprover.github.io/doppio/) (verified x86-64 asm Lean 4 kernel checker) | `doppio <build/benchmarks/formal/bee_lean/file.ndjson>` (auto-exported via `leanexport` from `lean/`) |
 | `cbmc/` | CBMC (C) | `cbmc --bounds-check --div-by-zero-check [--unwind N --unwinding-assertions] <file.c>` |
 | `frama_c/` | Frama-C / WP (C + ACSL) | `frama-c -wp -wp-rte -wp-prover alt-ergo,z3 <file.c>` |
 
@@ -39,15 +49,16 @@ python3 benchmarks/formal/run_formal_benchmarks.py --list
 # Run all installed verifiers + full self_host --prove-only --prove-strict and write RESULTS.md
 just bench-formal
 
-# Compare specific installed verifiers (e.g., Dewdrop vs Dafny vs Verus vs Lean 4 vs slean vs bee-lean vs CBMC)
+# Compare specific installed verifiers (e.g., Dewdrop vs Dewdrop Lean 4 vs Doppio vs Lean 4 vs slean vs bee-lean vs CleverLang vs Verus vs Dafny vs CBMC)
 python3 benchmarks/formal/run_formal_benchmarks.py \
-    --lang dew --lang dafny --lang verus --lang lean --lang slean --lang bee_lean --lang cbmc \
+    --lang dew --lang dew_lean --lang clever --lang dafny --lang verus \
+    --lang lean --lang slean --lang bee_lean --lang doppio --lang cbmc \
     --runs 7 --warmup 1 --include-self-host --report
 ```
 
 ## Methodology Notes
 
-- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `clever prove`, `dafny verify`, `verus`, `kani`, `lean`, `slean`, `bee-lean`, `cbmc`, `frama-c -wp`).
+- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `clever prove`, `dafny verify`, `verus`, `kani`, `lean`, `slean`, `bee-lean`, `doppio`, `cbmc`, `frama-c -wp`).
 - **Peak RSS:** Measured per process with `/usr/bin/time -f %M`.
-- **Verdict enforcement:** Positive cases (`01`–`09`) must pass verification; negative case (`10_neg_bad_postcondition`) must fail verification (for Dewdrop: exit `4` with `[REFUTED]`; for CleverLang: exit `4` with `FAILED`; for `bee-lean`: exit `1` with `reject:`).
-- **Verification class transparency:** Dewdrop `--prove-only` runs an in-process interval/relational/inductive abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. CleverLang `clever prove` runs its built-in bit-vector (CaDiCaL + LRAT) and data/invariant kernels on 9 of 10 cases without starting Lean, and drops into its audited Lean 4 backend (`proof by lean:`) on `06_gcd_termination` (nonlinear `%`). SMT/ITP verifiers (Dafny, Verus, Lean 4, `slean`, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time; `bee-lean` measures standalone Lean 4 kernel re-checking of pre-exported `.ndjson` proof terms (excluding Lean elaboration/tactic search); bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.
+- **Verdict enforcement:** Positive cases (`01`–`09`, `11`–`16`) must pass verification; negative cases (`10_neg_bad_postcondition`, `17_neg_overflow_midpoint`, `18_neg_oob_index`) must fail verification (for Dewdrop: exit `4` with `[REFUTED]` or `[UNDECIDED]`; for CleverLang: exit `4` with `FAILED`; for `bee-lean`: exit `1` with `reject:`; for `doppio`: non-zero exit with `verdict 1`/`verdict 2`).
+- **Verification class transparency:** Dewdrop `--prove-only` (both native `.dew` and native `.lean`) runs an in-process interval/relational/inductive/ring/bitvec abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. CleverLang `clever prove` runs its built-in bit-vector (CaDiCaL + LRAT) and data/invariant kernels without starting Lean, and drops into its audited Lean 4 backend (`proof by lean:`) on nonlinear arithmetic (`06_gcd_termination`, `12_ring_poly_identity`). SMT/ITP verifiers (Dafny, Verus, Lean 4, `slean`, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time; `bee-lean` and `doppio` measure standalone Lean 4 kernel re-checking of pre-exported `.ndjson` proof terms (excluding Lean elaboration/tactic search); bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.

@@ -85,6 +85,7 @@ export interface FormalBenchRow {
 }
 
 export interface FormalBenchSummary {
+  totalCases: number;
   rows: FormalBenchRow[];
   scaleSummary: string;
 }
@@ -17197,65 +17198,80 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
 };
 
 export const FORMAL_BENCHMARKS: FormalBenchSummary = {
+  "totalCases": 18,
   "rows": [
     {
       "name": "Dewdrop",
       "ratio": "1.0×",
-      "detail": "~1.6 ms · 3.8 MiB",
+      "detail": "~1.6 ms · 4.4 MiB",
       "pct": 4,
       "highlight": true
     },
     {
+      "name": "Dewdrop (Lean 4)",
+      "ratio": "1.09×",
+      "detail": "~1.7 ms · 4.3 MiB",
+      "pct": 5,
+      "highlight": true
+    },
+    {
+      "name": "Doppio (Lean 4)",
+      "ratio": "17.7× slower",
+      "detail": "38 ms · 244 MiB",
+      "pct": 51,
+      "highlight": false
+    },
+    {
       "name": "CBMC (C)",
-      "ratio": "19.8× slower",
+      "ratio": "25.2× slower",
       "detail": "33 ms · 23 MiB",
-      "pct": 53,
+      "pct": 56,
       "highlight": false
     },
     {
       "name": "bee-lean (Lean 4)",
-      "ratio": "51.6× slower",
-      "detail": "126 ms · 154 MiB",
+      "ratio": "54.9× slower",
+      "detail": "124 ms · 160 MiB",
       "pct": 69,
       "highlight": false
     },
     {
       "name": "CleverLang",
-      "ratio": "63.5× slower",
-      "detail": "95 ms · 57 MiB",
-      "pct": 73,
+      "ratio": "64.7× slower",
+      "detail": "58 ms · 55 MiB",
+      "pct": 72,
       "highlight": false
     },
     {
       "name": "Lean 4",
-      "ratio": "92.0× slower",
-      "detail": "146 ms · 327 MiB",
-      "pct": 79,
+      "ratio": "89.5× slower",
+      "detail": "138 ms · 327 MiB",
+      "pct": 77,
       "highlight": false
     },
     {
       "name": "slean (Lean 4)",
-      "ratio": "118.8× slower",
-      "detail": "203 ms · 673 MiB",
-      "pct": 83,
+      "ratio": "122.2× slower",
+      "detail": "206 ms · 673 MiB",
+      "pct": 82,
       "highlight": false
     },
     {
       "name": "Verus (Rust)",
-      "ratio": "251.7× slower",
-      "detail": "507 ms · 334 MiB",
-      "pct": 95,
+      "ratio": "286.4× slower",
+      "detail": "543 ms · 342 MiB",
+      "pct": 96,
       "highlight": false
     },
     {
       "name": "Dafny",
-      "ratio": "330.9× slower",
-      "detail": "669 ms · 96 MiB",
+      "ratio": "366.7× slower",
+      "detail": "697 ms · 96 MiB",
       "pct": 100,
       "highlight": false
     }
   ],
-  "scaleSummary": "Full 100-file compiler checked in 2.74 s · 35.4 MiB RAM"
+  "scaleSummary": "Full 115-file compiler checked in 4.41 s · 40.1 MiB RAM"
 };
 
 export const SELF_VERIFY_STATS: SelfVerifyStats = {

@@ -36,17 +36,54 @@ OPTIONAL_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp11_typeclasses.lean", None),
     ("fixtures/lean/cp12_dependent_cic.lean", None),
     ("fixtures/lean/cp13_unify_notations.lean", None),
+    ("fixtures/lean/cp14_doppio_soundness.lean", None),
 ]
 
 REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp7_neg_unsolved.lean", 4),
     ("fixtures/lean/cp8_neg_false.lean", 4),
     ("fixtures/lean/cp9_neg_bv_false.lean", 4),
+    ("fixtures/lean/cp14_neg_sorry.lean", 4),
+    ("fixtures/lean/cp14_neg_forged_axiom.lean", 4),
+    ("fixtures/lean/cp14_neg_forged_arith.lean", 4),
+    ("fixtures/lean/cp14_neg_bmc_cex.lean", 4),
+    ("fixtures/lean/cp14_neg_nonterm_gcd.lean", 4),
+    ("fixtures/lean/cp14_neg_bad_have.lean", 4),
+    ("fixtures/lean/cp14_neg_oob_array.lean", 4),
+    ("fixtures/lean/cp14_neg_bad_subtype.lean", 4),
+    ("fixtures/lean/cp14_neg_forged_ring.lean", 4),
+    ("fixtures/lean/cp14_neg_forged_bv.lean", 4),
+    ("fixtures/lean/cp14_neg_forged_decide.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp12_neg_unsound_cic.lean", None),
     ("fixtures/lean/cp13_neg_elab.lean", None),
+    ("fixtures/lean/cp14_neg_neg_positivity.lean", None),
+]
+
+FORMAL_BENCH_LEAN_POSITIVE = [
+    "benchmarks/formal/lean/01_clamp_bounds.lean",
+    "benchmarks/formal/lean/02_checked_div_safety.lean",
+    "benchmarks/formal/lean/03_minmax_relational.lean",
+    "benchmarks/formal/lean/04_array_sum_loop.lean",
+    "benchmarks/formal/lean/05_find_first_loop.lean",
+    "benchmarks/formal/lean/06_gcd_termination.lean",
+    "benchmarks/formal/lean/07_bmc_ascii_disjoint.lean",
+    "benchmarks/formal/lean/08_bmc_bitmask_cover.lean",
+    "benchmarks/formal/lean/09_concrete_fib_proof.lean",
+    "benchmarks/formal/lean/11_abs_diff_bounds.lean",
+    "benchmarks/formal/lean/12_ring_poly_identity.lean",
+    "benchmarks/formal/lean/13_bv_xor_swap.lean",
+    "benchmarks/formal/lean/14_binary_search_bounds.lean",
+    "benchmarks/formal/lean/15_bmc_popcount_bound.lean",
+    "benchmarks/formal/lean/16_concrete_gcd_lcm.lean",
+]
+
+FORMAL_BENCH_LEAN_NEGATIVE = [
+    "benchmarks/formal/lean/10_neg_bad_postcondition.lean",
+    "benchmarks/formal/lean/17_neg_overflow_midpoint.lean",
+    "benchmarks/formal/lean/18_neg_oob_index.lean",
 ]
 
 INTEROP_PAIRS = [
@@ -259,6 +296,14 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
             [dew_str, "run", *comp_args, "fixtures/stdlib/lean_stdlib.dew"],
             expect_rc=42,
         )
+
+        # 7. All 18 formal verification benchmark `.lean` files (15 positive + 3 negative refutations)
+        for rel in FORMAL_BENCH_LEAN_POSITIVE:
+            _check_file_exists(rel)
+            check(f"bench {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+        for rel in FORMAL_BENCH_LEAN_NEGATIVE:
+            _check_file_exists(rel)
+            check(f"bench-neg {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=4)
 
     elapsed = time.monotonic() - t_start
     mode = "smoke" if smoke else "full"

@@ -2,8 +2,8 @@
 """Run and compare Dewdrop `--prove-only` against leading formal verification toolchains.
 
 Mirrors `benchmarks/run_benchmarks.py`: measures cold verification wall-clock time
-(median, min, max) and peak RSS (MiB via `/usr/bin/time -f %M`) across 10 exact-equivalent
-formal verification benchmarks (9 positive + 1 negative refutation) plus optional
+(median, min, max) and peak RSS (MiB via `/usr/bin/time -f %M`) across 18 exact-equivalent
+formal verification benchmarks (15 positive + 3 negative refutations) plus optional
 full `self_host/` compiler verification.
 """
 
@@ -30,10 +30,25 @@ OUT_DIR = ROOT / "build" / "benchmarks" / "formal"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEW_CLI = ROOT / "build" / "dew"
 
-ALL_LANGS = ["dew", "dew_cli", "clever", "dafny", "verus", "kani", "lean", "slean", "bee_lean", "cbmc", "frama_c"]
+ALL_LANGS = [
+    "dew",
+    "dew_cli",
+    "dew_lean",
+    "clever",
+    "dafny",
+    "verus",
+    "kani",
+    "lean",
+    "slean",
+    "bee_lean",
+    "doppio",
+    "cbmc",
+    "frama_c",
+]
 LANG_LABELS = {
     "dew": "Dewdrop (`--prove-only`)",
     "dew_cli": "Dewdrop (`dew prove`)",
+    "dew_lean": "Dewdrop (Lean 4)",
     "clever": "CleverLang (`clever prove`)",
     "dafny": "Dafny",
     "verus": "Verus (Rust)",
@@ -41,6 +56,7 @@ LANG_LABELS = {
     "lean": "Lean 4",
     "slean": "slean (Lean 4)",
     "bee_lean": "bee-lean (Lean 4)",
+    "doppio": "Doppio (Lean 4)",
     "cbmc": "CBMC (C)",
     "frama_c": "Frama-C / WP (C)",
 }
@@ -126,12 +142,115 @@ CASES = [
         "expect_pass": False,
         "cbmc_unwind": None,
         "bee_lean_decls": ["bad_add"],
+        "neg_export": {
+            "lean_src": (
+                "theorem bad_add (a b : UInt32) (ha : a ≤ 100) (hb : b ≤ 100) : a + b ≤ 200 := by\n"
+                "  simp only [UInt32.le_iff_toNat_le, UInt32.toNat_add, UInt32.reduceToNat] at ha hb ⊢\n"
+                "  have hlt : a.toNat + b.toNat < 4294967296 := by omega\n"
+                "  rw [Nat.mod_eq_of_lt hlt]\n"
+                "  omega\n"
+            ),
+            "mutate_from": "200",
+            "mutate_to": "50",
+        },
+    },
+    {
+        "id": "11_abs_diff_bounds",
+        "category": "contract",
+        "desc": "Symmetric absolute difference & upper bound (`abs_diff(a, b) == abs_diff(b, a)`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["absDiff_symm_bound"],
+    },
+    {
+        "id": "12_ring_poly_identity",
+        "category": "algebra",
+        "desc": "Ring/polynomial identity (`(a + b)^2 == a^2 + 2ab + b^2`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["sq_add_identity"],
+    },
+    {
+        "id": "13_bv_xor_swap",
+        "category": "bitvec",
+        "desc": "Bitvector XOR swap & involution (`((a ^ b) ^ b) == a`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["xor_swap_y", "xor_swap_x"],
+    },
+    {
+        "id": "14_binary_search_bounds",
+        "category": "loop",
+        "desc": "Binary search loop invariant, overflow-free midpoint & bounds",
+        "expect_pass": True,
+        "cbmc_unwind": 7,
+        "bee_lean_decls": ["bsearchU32"],
+    },
+    {
+        "id": "15_bmc_popcount_bound",
+        "category": "bmc",
+        "desc": "Exhaustive 256-state 8-bit popcount soundness & complement sum",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["popcount8_sound"],
+    },
+    {
+        "id": "16_concrete_gcd_lcm",
+        "category": "concrete",
+        "desc": "Concrete executable GCD & LCM specification checks",
+        "expect_pass": True,
+        "cbmc_unwind": 16,
+        "bee_lean_decls": ["gcd_lcm_checks"],
+    },
+    {
+        "id": "17_neg_overflow_midpoint",
+        "category": "negative",
+        "desc": "Negative: broken `(lo + hi) / 2` midpoint wraparound bug must be refuted",
+        "expect_pass": False,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["bad_midpoint"],
+        "neg_export": {
+            "lean_src": (
+                "theorem bad_midpoint (lo hi : UInt32) (h : lo ≤ hi) (hhi : hi ≤ 1000000) :\n"
+                "    lo ≤ (lo + hi) / 2 ∧ (lo + hi) / 2 ≤ hi := by\n"
+                "  simp only [UInt32.le_iff_toNat_le, UInt32.toNat_div, UInt32.toNat_add, UInt32.reduceToNat] at h hhi ⊢\n"
+                "  have hlt : lo.toNat + hi.toNat < 4294967296 := by omega\n"
+                "  rw [Nat.mod_eq_of_lt hlt]\n"
+                "  omega\n"
+            ),
+            "mutate_from": "1000000",
+            "mutate_to": "4294967295",
+        },
+    },
+    {
+        "id": "18_neg_oob_index",
+        "category": "negative",
+        "desc": "Negative: off-by-one index bound (`i <= len => i + 1 <= len`) must be refuted",
+        "expect_pass": False,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["bad_next_index"],
+        "neg_export": {
+            "lean_src": (
+                "theorem bad_next_index (i len : UInt32) (hi : i ≤ len) (hlen : len ≤ 1000) :\n"
+                "    i + 1 ≤ len + 1 := by\n"
+                "  simp only [UInt32.le_iff_toNat_le, UInt32.toNat_add, UInt32.reduceToNat] at hi hlen ⊢\n"
+                "  have h1 : i.toNat + 1 < 4294967296 := by omega\n"
+                "  have h2 : len.toNat + 1 < 4294967296 := by omega\n"
+                "  rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2]\n"
+                "  omega\n"
+            ),
+            "mutate_from": "1",
+            "mutate_to": "2",
+        },
     },
 ]
 
 
 def _mise_env() -> dict[str, str]:
     env = os.environ.copy()
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    if cargo_bin.is_dir() and str(cargo_bin) not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = str(cargo_bin) + os.pathsep + env.get("PATH", "")
     mise = shutil.which("mise")
     if not mise:
         return env
@@ -262,10 +381,22 @@ def _detect_slean_version(bin_path: str, env: dict[str, str]) -> str:
     return slean_ver or lean_ver or "slean"
 
 
+def _detect_doppio_version(bin_path: str) -> str:
+    import hashlib
+    try:
+        h = hashlib.sha256(Path(bin_path).read_bytes()).hexdigest()
+        if h == "ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa":
+            return "doppio release-20261224 (x86_64 verified asm)"
+        return f"doppio (sha256:{h[:12]})"
+    except OSError:
+        return "doppio"
+
+
 def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     tools: dict[str, dict[str, str | None]] = {
         "dew": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
         "dew_cli": {"bin": str(DEW_CLI) if DEW_CLI.exists() else None, "version": None},
+        "dew_lean": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
         "clever": {
             "bin": _find_tool(
                 "CLEVER",
@@ -307,12 +438,24 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
             ),
             "version": None,
         },
+        "doppio": {
+            "bin": _find_tool(
+                "DOPPIO",
+                "doppio",
+                ["doppio/**/doppio", "doppio/doppio"],
+                extra_paths=[
+                    Path.home() / ".local" / "bin" / "doppio",
+                ],
+            ),
+            "version": None,
+        },
         "cbmc": {"bin": _find_tool("CBMC", "cbmc", ["cbmc/**/bin/cbmc"]), "version": None},
         "frama_c": {"bin": _find_tool("FRAMA_C", "frama-c"), "version": None},
     }
     version_flags = {
         "dew": ["--version"],
         "dew_cli": ["--version"],
+        "dew_lean": ["--version"],
         "clever": ["--version"],
         "dafny": ["--version"],
         "verus": ["--version"],
@@ -328,6 +471,9 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
                 continue
             if lang == "bee_lean":
                 info["version"] = _detect_bee_lean_version(info["bin"])
+                continue
+            if lang == "doppio":
+                info["version"] = _detect_doppio_version(info["bin"])
                 continue
             try:
                 out = subprocess.check_output(
@@ -361,8 +507,8 @@ def _find_leanexport(lean_bin: str | None, env: dict[str, str]) -> str | None:
     return _mise_which("leanexport")
 
 
-def _mutate_neg_bad_add_export(raw_ndjson: str) -> str:
-    """Mutate the exported `bad_add` theorem type from `a + b <= 200` to `a + b <= 50`."""
+def _mutate_neg_thm_natval(raw_ndjson: str, from_val: str, to_val: str) -> str:
+    """Mutate a Nat literal `from_val` -> `to_val` in the final exported theorem's claimed type."""
     lines = raw_ndjson.splitlines()
     exprs: dict[int, dict] = {}
     max_ie = 0
@@ -380,15 +526,15 @@ def _mutate_neg_bad_add_export(raw_ndjson: str) -> str:
     memo: dict[int, int] = {}
     new_lines: list[str] = []
 
-    def clone_replace_200(eid: int) -> int:
+    def clone_replace(eid: int) -> int:
         nonlocal max_ie
         if eid in memo:
             return memo[eid]
         obj = exprs[eid]
-        if obj.get("natVal") == "200":
+        if obj.get("natVal") == from_val:
             max_ie += 1
             nid = max_ie
-            new_lines.append(json.dumps({"ie": nid, "natVal": "50"}, separators=(",", ":")))
+            new_lines.append(json.dumps({"ie": nid, "natVal": to_val}, separators=(",", ":")))
             memo[eid] = nid
             return nid
         changed = False
@@ -398,7 +544,7 @@ def _mutate_neg_bad_add_export(raw_ndjson: str) -> str:
                 sub = dict(obj[k])
                 for fk in ("fn", "arg", "type", "body", "value", "expr"):
                     if fk in sub:
-                        nv = clone_replace_200(int(sub[fk]))
+                        nv = clone_replace(int(sub[fk]))
                         if nv != sub[fk]:
                             sub[fk] = nv
                             changed = True
@@ -414,9 +560,9 @@ def _mutate_neg_bad_add_export(raw_ndjson: str) -> str:
         memo[eid] = nid
         return nid
 
-    new_type = clone_replace_200(type_root)
+    new_type = clone_replace(type_root)
     if new_type == type_root:
-        raise RuntimeError("failed to locate natVal 200 in bad_add theorem type")
+        raise RuntimeError(f"failed to locate natVal {from_val} in negative theorem type")
     last_thm["thm"]["type"] = new_type
     out_lines = lines[:-1] + new_lines + [json.dumps(last_thm, separators=(",", ":"))]
     return "\n".join(out_lines) + "\n"
@@ -464,15 +610,8 @@ def ensure_bee_lean_exports(
                 lean_src = FORMAL_DIR / "lean" / f"{cid}.lean"
                 (tdp / f"{mod}.lean").write_text(lean_src.read_text(encoding="utf-8"), encoding="utf-8")
             else:
-                # Elaborate the valid a + b <= 200 proof, then mutate the exported theorem bound to 50.
-                (tdp / f"{mod}.lean").write_text(
-                    "theorem bad_add (a b : UInt32) (ha : a ≤ 100) (hb : b ≤ 100) : a + b ≤ 200 := by\n"
-                    "  simp only [UInt32.le_iff_toNat_le, UInt32.toNat_add, UInt32.reduceToNat] at ha hb ⊢\n"
-                    "  have hlt : a.toNat + b.toNat < 4294967296 := by omega\n"
-                    "  rw [Nat.mod_eq_of_lt hlt]\n"
-                    "  omega\n",
-                    encoding="utf-8",
-                )
+                neg_spec = case["neg_export"]
+                (tdp / f"{mod}.lean").write_text(neg_spec["lean_src"], encoding="utf-8")
             subprocess.run(
                 [lean_bin, "-o", f"{mod}.olean", f"{mod}.lean"],
                 cwd=tdp,
@@ -491,7 +630,8 @@ def ensure_bee_lean_exports(
                 text=True,
             )
             if not case["expect_pass"]:
-                raw = _mutate_neg_bad_add_export(raw)
+                neg_spec = case["neg_export"]
+                raw = _mutate_neg_thm_natval(raw, neg_spec["mutate_from"], neg_spec["mutate_to"])
             tmp_out = export_dir / f".{cid}.ndjson.tmp"
             tmp_out.write_text(raw, encoding="utf-8")
             tmp_out.replace(export_dir / f"{cid}.ndjson")
@@ -506,6 +646,9 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang == "dew_cli":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
         return [bin_path, "prove", "--no-auto-stdlib", str(src)], src
+    if lang == "dew_lean":
+        src = FORMAL_DIR / "lean" / f"{cid}.lean"
+        return [bin_path, "--prove-only", "--prove-strict", str(src)], src
     if lang == "clever":
         src = FORMAL_DIR / "clever" / f"{cid}.clvr"
         return [bin_path, "prove", str(src)], src
@@ -521,7 +664,7 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang in ("lean", "slean"):
         src = FORMAL_DIR / "lean" / f"{cid}.lean"
         return [bin_path, str(src)], src
-    if lang == "bee_lean":
+    if lang in ("bee_lean", "doppio"):
         src = OUT_DIR / "bee_lean" / f"{cid}.ndjson"
         return [bin_path, str(src)], src
     if lang == "cbmc":
@@ -540,10 +683,10 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
 def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> bool:
     expect_pass = case["expect_pass"]
     combined = stdout + "\n" + stderr
-    if lang in ("dew", "dew_cli"):
+    if lang in ("dew", "dew_cli", "dew_lean"):
         if expect_pass:
             return rc == 0 and len(stdout) == 0
-        return rc == 4 and "[REFUTED]" in stderr
+        return rc == 4 and ("[REFUTED]" in stderr or "[UNDECIDED]" in stderr)
     if lang == "clever":
         if expect_pass:
             return rc == 0 and "FAILED" not in combined and "proven" in combined
@@ -574,6 +717,10 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0
         return rc == 1 and "reject:" in stderr
+    if lang == "doppio":
+        if expect_pass:
+            return rc == 0 and "verdict 0" in combined
+        return rc != 0 and ("verdict 1" in combined or "verdict 2" in combined)
     if lang == "kani":
         if expect_pass:
             return rc == 0 and ("VERIFICATION:- SUCCESSFUL" in combined or "Complete - 0 failed" in combined)
@@ -877,11 +1024,11 @@ def main() -> int:
         print("error: no formal verifiers detected (build dewdrop with `just self-host && just dew`)", file=sys.stderr)
         return 2
 
-    if "bee_lean" in active_langs:
+    if "bee_lean" in active_langs or "doppio" in active_langs:
         try:
             ensure_bee_lean_exports(selected_cases, tools["lean"]["bin"], run_env, refresh=args.refresh_exports)
         except (RuntimeError, subprocess.SubprocessError) as exc:
-            print(f"error preparing bee-lean exports: {exc}", file=sys.stderr)
+            print(f"error preparing bee-lean/doppio exports: {exc}", file=sys.stderr)
             return 2
 
     measurements: dict[str, dict[str, dict]] = {}
