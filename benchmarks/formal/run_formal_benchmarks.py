@@ -30,7 +30,7 @@ OUT_DIR = ROOT / "build" / "benchmarks" / "formal"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEW_CLI = ROOT / "build" / "dew"
 
-ALL_LANGS = ["dew", "dew_cli", "dafny", "verus", "kani", "lean", "bee_lean", "cbmc", "frama_c"]
+ALL_LANGS = ["dew", "dew_cli", "dafny", "verus", "kani", "lean", "slean", "bee_lean", "cbmc", "frama_c"]
 LANG_LABELS = {
     "dew": "Dewdrop (`--prove-only`)",
     "dew_cli": "Dewdrop (`dew prove`)",
@@ -38,6 +38,7 @@ LANG_LABELS = {
     "verus": "Verus (Rust)",
     "kani": "Kani (Rust)",
     "lean": "Lean 4",
+    "slean": "slean (Lean 4)",
     "bee_lean": "bee-lean (Lean 4)",
     "cbmc": "CBMC (C)",
     "frama_c": "Frama-C / WP (C)",
@@ -226,6 +227,40 @@ def _detect_bee_lean_version(bin_path: str) -> str:
     return "bee-lean"
 
 
+def _detect_slean_version(bin_path: str, env: dict[str, str]) -> str:
+    slean_ver = ""
+    lean_ver = ""
+    try:
+        out = subprocess.check_output(
+            [bin_path, "--slean-version"],
+            env=env,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        ).strip()
+        if out:
+            slean_ver = out.splitlines()[0].strip()
+    except (subprocess.SubprocessError, OSError):
+        pass
+    try:
+        out = subprocess.check_output(
+            [bin_path, "--version"],
+            env=env,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        ).strip()
+        if out:
+            first = out.splitlines()[0].strip()
+            m = re.search(r"version\s+([0-9]+\.[0-9]+\.[0-9]+[^\s,)]*)", first)
+            lean_ver = f"Lean {m.group(1)}" if m else first
+    except (subprocess.SubprocessError, OSError):
+        pass
+    if slean_ver and lean_ver:
+        return f"{slean_ver} ({lean_ver})"
+    return slean_ver or lean_ver or "slean"
+
+
 def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     tools: dict[str, dict[str, str | None]] = {
         "dew": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
@@ -234,6 +269,19 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "verus": {"bin": _find_tool("VERUS", "verus", ["verus/**/verus"]), "version": None},
         "kani": {"bin": _find_tool("KANI", "kani", ["kani/**/kani"]), "version": None},
         "lean": {"bin": _find_tool("LEAN", "lean", ["lean/**/bin/lean"]), "version": None},
+        "slean": {
+            "bin": _find_tool(
+                "SLEAN",
+                "slean",
+                ["slean/**/bin/lean", "slean/**/slean"],
+                extra_paths=[
+                    Path.home() / ".local" / "bin" / "slean",
+                    Path.home() / ".local" / "slean" / "bin" / "lean",
+                    *sorted(Path.home().glob(".elan/toolchains/*slean*/bin/lean"), reverse=True),
+                ],
+            ),
+            "version": None,
+        },
         "bee_lean": {
             "bin": _find_tool(
                 "BEE_LEAN",
@@ -261,6 +309,9 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     }
     for lang, info in tools.items():
         if info["bin"]:
+            if lang == "slean":
+                info["version"] = _detect_slean_version(info["bin"], env)
+                continue
             if lang == "bee_lean":
                 info["version"] = _detect_bee_lean_version(info["bin"])
                 continue
@@ -450,7 +501,7 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang == "kani":
         src = FORMAL_DIR / "kani" / f"{cid}.rs"
         return [bin_path, str(src)], src
-    if lang == "lean":
+    if lang in ("lean", "slean"):
         src = FORMAL_DIR / "lean" / f"{cid}.lean"
         return [bin_path, str(src)], src
     if lang == "bee_lean":
@@ -492,7 +543,7 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0 and "VERIFICATION SUCCESSFUL" in combined
         return rc != 0 and "VERIFICATION FAILED" in combined
-    if lang == "lean":
+    if lang in ("lean", "slean"):
         if expect_pass:
             return rc == 0
         return rc != 0 and "error:" in combined and any(

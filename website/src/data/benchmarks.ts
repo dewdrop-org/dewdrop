@@ -16156,41 +16156,48 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
     {
       "name": "Dewdrop",
       "ratio": "1.0×",
-      "detail": "~1.4 ms · 3.8 MiB",
+      "detail": "~1.3 ms · 3.9 MiB",
       "pct": 4,
       "highlight": true
     },
     {
       "name": "CBMC (C)",
-      "ratio": "21.5× slower",
+      "ratio": "23.6× slower",
       "detail": "33 ms · 23 MiB",
-      "pct": 54,
+      "pct": 55,
       "highlight": false
     },
     {
       "name": "bee-lean (Lean 4)",
-      "ratio": "52.8× slower",
-      "detail": "123 ms · 154 MiB",
-      "pct": 69,
+      "ratio": "61.5× slower",
+      "detail": "126 ms · 154 MiB",
+      "pct": 70,
       "highlight": false
     },
     {
       "name": "Lean 4",
-      "ratio": "95.7× slower",
-      "detail": "141 ms · 327 MiB",
-      "pct": 78,
+      "ratio": "109.5× slower",
+      "detail": "146 ms · 327 MiB",
+      "pct": 79,
+      "highlight": false
+    },
+    {
+      "name": "slean (Lean 4)",
+      "ratio": "141.5× slower",
+      "detail": "203 ms · 673 MiB",
+      "pct": 84,
       "highlight": false
     },
     {
       "name": "Verus (Rust)",
-      "ratio": "272.7× slower",
+      "ratio": "299.6× slower",
       "detail": "507 ms · 334 MiB",
       "pct": 96,
       "highlight": false
     },
     {
       "name": "Dafny",
-      "ratio": "358.5× slower",
+      "ratio": "394.0× slower",
       "detail": "669 ms · 96 MiB",
       "pct": 100,
       "highlight": false
@@ -16200,12 +16207,12 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
 };
 
 export const SELF_VERIFY_STATS: SelfVerifyStats = {
-  "totalFiles": 371,
-  "selfHostFiles": 100,
+  "totalFiles": 372,
+  "selfHostFiles": 101,
   "layers": [
     {
       "layer": "self_host/",
-      "files": "100 / 100",
+      "files": "101 / 101",
       "scope": "Dew and C99 compiler and proof checker"
     },
     {
