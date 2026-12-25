@@ -776,6 +776,14 @@ recursive fn c_cast(ctx: &CFnCtx, raw: CVal, dst_cty: U32) -> CVal {
     let src_wide = is_wide(src_dty);
     let dst_wide = is_wide(dst_dty);
     var cur = cv_row(v);
+    if (tape[6] & TAPE_FLAG_IN_PROOF_EXPR) != 0u32 &&
+        c_ty_is_ptr(ctx.module, c_base, dst_cty) &&
+        c_is_null_ptr_const(tape, cur) {
+        if src_dty == dst_dty && cur >= TAPE_FIRST_ROW && cur < tape.length && tape[cur] == OP_CONST {
+            return cval_rval(cur, dst_cty);
+        }
+        return cval_rval(constant_node(tape, dst_dty, 0u64), dst_cty);
+    }
     if !src_wide && dst_wide {
         let ext_op = if c_ty_is_signed(src_cty) { OP_I64_EXTEND_I32_S } else { OP_I64_EXTEND_I32_U };
         cur = value_node(tape, ext_op, cur, 0, dst_dty);
@@ -2347,10 +2355,40 @@ local fn c_name_is_nondet(ns: U32, ne: U32) -> Bool {
         source_byte(ns + 6u32) == 95u32
 }
 
+local fn c_simd_intrinsic_is_store(ns: U32, ne: U32) -> Bool {
+    returns(ok => !ok || ne > ns)
+    if ne <= ns { return false; }
+    prove ne > ns
+    exact_host_name(ns, ne, "_mm256_storeu_pd") ||
+        exact_host_name(ns, ne, "_mm256_store_pd") ||
+        exact_host_name(ns, ne, "_mm256_storeu_si256") ||
+        exact_host_name(ns, ne, "_mm256_store_si256") ||
+        exact_host_name(ns, ne, "_mm_storeu_pd") ||
+        exact_host_name(ns, ne, "_mm_store_pd") ||
+        exact_host_name(ns, ne, "_mm_storeu_si128") ||
+        exact_host_name(ns, ne, "_mm_store_si128")
+}
+
+local fn c_tape_range_has_mut_effect(tape: Words, start_row: U32) -> Bool {
+    returns(ok => !ok || start_row < tape.length)
+    let end = tape.length;
+    if start_row >= end { return false; }
+    prove start_row < end
+    var r = start_row;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        if native_mut_effect_op(tape[r]) { return true; }
+        r = r + TAPE_STRIDE;
+    }
+    false
+}
+
 recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
     let c_base = ctx.meta[CFN_CBASE];
     let tape = ctx.tape;
     let module = ctx.module;
+    let in_proof_expr = (tape[6] & TAPE_FLAG_IN_PROOF_EXPR) != 0u32;
 
     var is_direct = cv_is_fn(callee_val);
     let is_proto_intr = is_direct && cv_is_vol(callee_val);
@@ -2403,6 +2441,9 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
     // Parse argument expressions
     let arg_rows: Array<U32> = [];
     var sret_slot = 0u32;
+    if in_proof_expr && (uses_sret || c_ty_is_record(module, c_base, ret_cty)) {
+        return c_fail_diag(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), DIAG_UNSUPPORTED_ON_TARGET);
+    }
     if uses_sret {
         sret_slot = c_alloca(ctx, c_ty_size(module, c_base, ret_cty), c_ty_align(module, c_base, ret_cty), false);
         arg_rows.push(sret_slot);
@@ -2436,6 +2477,9 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
             }
 
             if c_ty_is_record(module, c_base, want_cty) {
+                if in_proof_expr {
+                    return c_fail_diag(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), DIAG_UNSUPPORTED_ON_TARGET);
+                }
                 let rsz = c_ty_size(module, c_base, want_cty);
                 if rsz <= 8u32 {
                     // Pack small struct (<= 8B) into a U64 value via zeroed 8B temp + memcpy + load64
@@ -2480,6 +2524,9 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
     let mr_cnt = if !uses_sret && !is_dew_fn {
         c_record_multi_ret_plan(module, c_base, ret_cty, &mr_tys, &mr_offs, &mr_szs)
     } else { 0u32 };
+    if in_proof_expr && mr_cnt != 0u32 {
+        return c_fail_diag(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), DIAG_UNSUPPORTED_ON_TARGET);
+    }
     let call_ret_dty = if uses_sret || mr_cnt != 0u32 { TY_UNIT }
         else if is_dew_fn { repr_type(module, module[decl_row + MOD_FN_RETURN_TYPE]) }
         else { c_ty_to_dew_ty(module, c_base, ret_cty) };
@@ -2528,7 +2575,14 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
     if is_direct && !uses_sret {
         let ins = if is_proto_intr { module[c_base + decl_row] } else { module[decl_row + MOD_FN_NAME_START] };
         let ine = if is_proto_intr { module[c_base + decl_row + 1u32] } else { module[decl_row + MOD_FN_NAME_END] };
+        if in_proof_expr && c_simd_intrinsic_is_store(ins, ine) {
+            return c_fail_diag(ctx, u32_pair(ins, ine), DIAG_UNSUPPORTED_ON_TARGET);
+        }
+        let simd_mark = tape.length;
         res_row = c_try_emit_simd_intrinsic(ctx, ins, ine, &arg_rows, call_ret_dty);
+        if in_proof_expr && res_row != 0u32 && c_tape_range_has_mut_effect(tape, simd_mark) {
+            return c_fail_diag(ctx, u32_pair(ins, ine), DIAG_UNSUPPORTED_ON_TARGET);
+        }
         if res_row == 0u32 && arg_rows.length == 2u32 && exact_host_name(ins, ine, "__builtin_expect") {
             let a0e = arg_rows[0];
             res_row = if tape[a0e + 6] == call_ret_dty { a0e } else { rebrand_value(tape, a0e, call_ret_dty) };
@@ -2597,6 +2651,9 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         let is_memcpy = exact_host_name(ns, ne, "memcpy") || exact_host_name(ns, ne, "__builtin_memcpy");
         let is_memmove = exact_host_name(ns, ne, "memmove") || exact_host_name(ns, ne, "__builtin_memmove");
         let is_memset = exact_host_name(ns, ne, "memset") || exact_host_name(ns, ne, "__builtin_memset");
+        if in_proof_expr && (is_memcpy || is_memmove || is_memset) {
+            return c_fail_diag(ctx, u32_pair(ns, ne), DIAG_UNSUPPORTED_ON_TARGET);
+        }
         if u32_low(nc) != 0u32 {
             let n = u32_high(nc);
             if is_memcpy && n <= 64u32 {
@@ -2642,6 +2699,22 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
             mark_call_decl_used(module, ctx.meta[CFN_ROW], decl_row);
         }
     } else if is_direct {
+        if in_proof_expr {
+            let ckind = module[decl_row + MOD_FN_KIND];
+            let ceff = module[decl_row + MOD_FN_EFFECTS];
+            let bad_eff = if is_dew_fn {
+                (ceff & (DECL_NATIVE_EFFECT_BIT | MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32
+            } else {
+                (ceff & (MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32
+            };
+            if ckind >= MOD_KIND_EXTERN || ret_cty == CTY_VOID || call_ret_dty == TY_UNIT || bad_eff {
+                return c_fail_diag(
+                    ctx,
+                    u32_pair(module[decl_row + MOD_FN_NAME_START], module[decl_row + MOD_FN_NAME_END]),
+                    DIAG_UNSUPPORTED_ON_TARGET
+                );
+            }
+        }
         var first_arg = 0u32;
         var prev_arg = 0u32;
         let n_args = arg_rows.length;
@@ -2665,6 +2738,8 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         tape[2] = res_row;
     } else if ctx.meta[CFN_NO_EMIT] != 0 {
         res_row = constant_node(tape, call_ret_dty, 0u64);
+    } else if (tape[6] & TAPE_FLAG_IN_PROOF_EXPR) != 0u32 {
+        return c_fail_diag(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), DIAG_UNSUPPORTED_ON_TARGET);
     } else {
         let fty = c_func_to_dew_fnptr_ty(module, c_base, fn_cty);
         let typed_fp = rebrand_value(tape, fnptr_row, fty);
@@ -2987,6 +3062,102 @@ local recursive fn c_lower_cprover_assert_assume(ctx: &CFnCtx, tok: U64, is_asse
     cval_rval(constant_node(tape, TY_UNIT, 0u64), CTY_VOID)
 }
 
+local fn c_usize_cty(module: Words, c_base: U32) -> U32 {
+    returns(c => c == CTY_ULONG || c == CTY_ULLONG)
+    if c_is_lp64(module, c_base) { CTY_ULONG }
+    else if c_is_64bit(module, c_base) { CTY_ULLONG }
+    else { CTY_ULONG }
+}
+
+local recursive fn c_lower_cprover_ptr_ok(ctx: &CFnCtx, tok: U64, mode: U32) -> CVal {
+    let tape = ctx.tape;
+    let module = ctx.module;
+    let flags = tape[6];
+    let allowed = (flags & TAPE_FLAG_IN_PROOF_EXPR) | ctx.meta[CFN_NO_EMIT];
+    if !proof_enabled(module) || allowed == 0u32 {
+        return c_fail_diag(ctx, tok, DIAG_UNSUPPORTED_ON_TARGET);
+    }
+    prove allowed != 0u32
+    let limit = ctx.meta[CFN_LIMIT];
+    let open = c_scan(ctx.meta[CFN_POS], limit);
+    if !c_tok_is1(open, 40) { return c_fail_expected(ctx, open, EXP_LPAREN, DCTX_CALL); }
+    ctx.meta[CFN_POS] = u32_high(open);
+    let p_raw = c_expr_assign(ctx);
+    if c_has_err(ctx) { return p_raw; }
+    let p = c_rvalue(ctx, p_raw);
+    if c_has_err(ctx) { return p; }
+    let c_base = ctx.meta[CFN_CBASE];
+    let p_cty = cv_cty(p);
+    let p_null_const = c_ty_is_int(p_cty) && c_is_null_ptr_const(tape, cv_row(p));
+    if !p_null_const {
+        if p_cty == CTY_VOID || !c_ty_is_ptr(module, c_base, p_cty) ||
+            c_ty_is_func(module, c_base, c_ty_sub(module, c_base, p_cty)) {
+            return c_fail_diag(ctx, tok, DIAG_UNSUPPORTED_ON_TARGET);
+        }
+    }
+    let comma = c_scan(ctx.meta[CFN_POS], limit);
+    if !c_tok_is1(comma, 44) { return c_fail_expected(ctx, comma, EXP_COMMA, DCTX_CALL); }
+    ctx.meta[CFN_POS] = u32_high(comma);
+    let n_raw = c_expr_assign(ctx);
+    if c_has_err(ctx) { return n_raw; }
+    let n = c_rvalue(ctx, n_raw);
+    if c_has_err(ctx) { return n; }
+    if !c_ty_is_int(cv_cty(n)) {
+        return c_fail_diag(ctx, tok, DIAG_UNSUPPORTED_ON_TARGET);
+    }
+    let sz_cty = c_usize_cty(module, c_base);
+    let n_sz = c_cast(ctx, n, sz_cty);
+    if c_has_err(ctx) { return n_sz; }
+    let cl = c_scan(ctx.meta[CFN_POS], limit);
+    if !c_tok_is1(cl, 41) { return c_fail_expected(ctx, cl, EXP_RPAREN, DCTX_CALL); }
+    ctx.meta[CFN_POS] = u32_high(cl);
+    let row = if p_null_const {
+        constant_node(tape, TY_BOOL, 0u64)
+    } else {
+        value_node_imm(tape, OP_PROOF_PTR_OK, cv_row(p), cv_row(n_sz), mode, TY_BOOL)
+    };
+    cval_rval(row, CTY_BOOL)
+}
+
+local recursive fn c_lower_cprover_obj_size(ctx: &CFnCtx, tok: U64) -> CVal {
+    let tape = ctx.tape;
+    let module = ctx.module;
+    let flags = tape[6];
+    let allowed = (flags & TAPE_FLAG_IN_PROOF_EXPR) | ctx.meta[CFN_NO_EMIT];
+    if !proof_enabled(module) || allowed == 0u32 {
+        return c_fail_diag(ctx, tok, DIAG_UNSUPPORTED_ON_TARGET);
+    }
+    prove allowed != 0u32
+    let limit = ctx.meta[CFN_LIMIT];
+    let open = c_scan(ctx.meta[CFN_POS], limit);
+    if !c_tok_is1(open, 40) { return c_fail_expected(ctx, open, EXP_LPAREN, DCTX_CALL); }
+    ctx.meta[CFN_POS] = u32_high(open);
+    let p_raw = c_expr_assign(ctx);
+    if c_has_err(ctx) { return p_raw; }
+    let p = c_rvalue(ctx, p_raw);
+    if c_has_err(ctx) { return p; }
+    let c_base = ctx.meta[CFN_CBASE];
+    let p_cty = cv_cty(p);
+    let p_null_const = c_ty_is_int(p_cty) && c_is_null_ptr_const(tape, cv_row(p));
+    if !p_null_const {
+        if p_cty == CTY_VOID || !c_ty_is_ptr(module, c_base, p_cty) ||
+            c_ty_is_func(module, c_base, c_ty_sub(module, c_base, p_cty)) {
+            return c_fail_diag(ctx, tok, DIAG_UNSUPPORTED_ON_TARGET);
+        }
+    }
+    let cl = c_scan(ctx.meta[CFN_POS], limit);
+    if !c_tok_is1(cl, 41) { return c_fail_expected(ctx, cl, EXP_RPAREN, DCTX_CALL); }
+    ctx.meta[CFN_POS] = u32_high(cl);
+    let sz_cty = c_usize_cty(module, c_base);
+    let sz_dty = c_ty_to_dew_ty(module, c_base, sz_cty);
+    let row = if p_null_const {
+        constant_node(tape, sz_dty, 0u64)
+    } else {
+        value_node(tape, OP_PROOF_OBJ_SIZE, cv_row(p), 0u32, sz_dty)
+    };
+    cval_rval(row, sz_cty)
+}
+
 recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
     let tok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
     if c_tok_empty(tok) { return c_fail_expected(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), EXP_EXPR, DCTX_NONE); }
@@ -3197,6 +3368,18 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
                 let vr = cv_row(v);
                 let old_r = value_node(tape, OP_PROOF_BEGIN, vr, 0u32, tape[vr + 6]);
                 return cval_rval(old_r, cv_cty(v));
+            }
+            if feature_word(tok, "__CPROVER_r_ok") {
+                return c_lower_cprover_ptr_ok(ctx, tok, PTR_OK_READ);
+            }
+            if feature_word(tok, "__CPROVER_w_ok") {
+                return c_lower_cprover_ptr_ok(ctx, tok, PTR_OK_READ | PTR_OK_WRITE);
+            }
+            if feature_word(tok, "__CPROVER_is_fresh") {
+                return c_lower_cprover_ptr_ok(ctx, tok, PTR_OK_READ | PTR_OK_WRITE | PTR_OK_FRESH);
+            }
+            if feature_word(tok, "__CPROVER_OBJECT_SIZE") {
+                return c_lower_cprover_obj_size(ctx, tok);
             }
         }
 

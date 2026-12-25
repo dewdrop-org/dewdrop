@@ -287,6 +287,71 @@ local fn mem2reg_pside_mark_bad_row(
     }
 }
 
+// For function-level `POB_ASSIGNS` (`anch == 0`) referencing `OP_MEM_LOAD(alloca)` on a
+// parameter-spill alloca, locate the first entry-block (block 0) memory access to `(id, off)`.
+// If it is a direct `OP_MEM_STORE(alloca + off, OP_PARAM | OP_PARAM_U8)` before the block-0
+// terminator, return `st_r + TAPE_STRIDE` as the synthetic evaluation anchor; otherwise 0.
+local fn mem2reg_entry_param_anchor(
+    tape: Words,
+    alloca_id: Words,
+    ptr_off: Words,
+    id_off: U64,
+    end: U32
+) -> U32 {
+    returns(a => a == 0u32 || (a >= TAPE_FIRST_ROW && a <= end))
+    let want_id = u32_low(id_off);
+    let want_off = u32_high(id_off);
+    if want_id == U32_MAX || end <= TAPE_FIRST_ROW || end > tape.length { return 0u32; }
+    let want_aid = want_id + 1u32;
+    var blk0_stop = end;
+    var blk0_has_term = false;
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r >= TAPE_FIRST_ROW && r <= end
+        decreases end - r
+        let op = tape[r];
+        if r > TAPE_FIRST_ROW && op == OP_BLOCK {
+            blk0_stop = r;
+            break;
+        }
+        if mem2reg_is_term(op) {
+            blk0_stop = r;
+            blk0_has_term = true;
+            break;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if blk0_stop <= TAPE_FIRST_ROW || blk0_stop > end { return 0u32; }
+    r = TAPE_FIRST_ROW;
+    while blk0_stop - r >= TAPE_STRIDE {
+        invariant r >= TAPE_FIRST_ROW && r <= blk0_stop
+        decreases blk0_stop - r
+        let op = tape[r];
+        if op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            let addr = unalias(tape, tape[r + 1u32]);
+            if addr >= TAPE_FIRST_ROW && addr < end && row_index(addr) * TAPE_STRIDE == addr {
+                let ri = row_index(addr);
+                if ri < alloca_id.length && ri < ptr_off.length &&
+                    alloca_id[ri] == want_aid && ptr_off[ri] == want_off {
+                    if op != OP_MEM_STORE { return 0u32; }
+                    let val = unalias(tape, tape[r + 2u32]);
+                    if val >= TAPE_FIRST_ROW && val < end &&
+                        (tape[val] == OP_PARAM || tape[val] == OP_PARAM_U8) {
+                        let next_r = r + TAPE_STRIDE;
+                        if next_r >= TAPE_FIRST_ROW && next_r <= end &&
+                            (next_r < blk0_stop || blk0_has_term || blk0_stop == end) {
+                            return next_r;
+                        }
+                    }
+                    return 0u32;
+                }
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    0u32
+}
+
 // Binary search `blk_start` (strictly increasing) for the block index owning `anch`.
 local fn mem2reg_find_blk_for_anch(blk_start: Words, anch: U32, end: U32) -> U32 {
     returns(b => b == 0u32 || b < blk_start.length)
@@ -754,17 +819,25 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
     let ps_loads_buf: Array<U32> = [];
     let ps_loads = &ps_loads_buf;
     if has_pside {
+        let pside_rec_end = if pside[3u32] >= PSIDE_HDR_WORDS && pside[3u32] <= pside_len {
+            pside[3u32]
+        } else { pside_len };
+        if pside_rec_end >= PSIDE_HDR_WORDS {
         var rec = PSIDE_HDR_WORDS;
-        while pside_len - rec >= PSIDE_REC_STRIDE {
-            invariant rec <= pside_len
-            decreases pside_len - rec
+        while pside_rec_end - rec >= PSIDE_REC_STRIDE {
+            invariant rec <= pside_rec_end
+            decreases pside_rec_end - rec
             let anch = pside[rec];
             let ob_k = pside[rec + 1u32];
             let mlen = pside[rec + 6u32];
             let mbase = rec + PSIDE_REC_STRIDE;
-            if mlen > pside_len - mbase { break; }
+            if mlen > pside_rec_end - mbase { break; }
             if !proof_ob_is_non_mini(ob_k) {
                 mem2reg_pside_mark_bad_row(tape, alloca_id, cand_bad, pside[rec + 4u32], end);
+                if ob_k == POB_ASSIGNS && mlen == 0u32 {
+                    rec = mbase + mlen;
+                    continue;
+                }
                 var has_old = false;
                 var scan_off = 0u32;
                 while mlen - scan_off >= TAPE_STRIDE {
@@ -776,9 +849,11 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
                     }
                     scan_off = scan_off + TAPE_STRIDE;
                 }
+                let anch_valid = anch >= TAPE_FIRST_ROW && anch < end &&
+                    row_index(anch) * TAPE_STRIDE == anch;
+                let fn_assigns_entry = ob_k == POB_ASSIGNS && anch == 0u32 && !has_old;
                 let rec_fail_closed = ob_k == POB_REQUIRES || ob_k == POB_RETURNS ||
-                    anch < TAPE_FIRST_ROW || anch >= end ||
-                    row_index(anch) * TAPE_STRIDE != anch || has_old;
+                    (!anch_valid && !fn_assigns_entry) || has_old;
                 var moff = 0u32;
                 while mlen - moff >= TAPE_STRIDE {
                     invariant moff <= mlen
@@ -797,7 +872,10 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
                                     let load_flags = pside[mbase + moff + 2u32] & 511u32;
                                     let load_ty = pside[mbase + moff + 6u32];
                                     let w = mem2reg_load_ok(load_flags, load_ty, is64);
-                                    if w == 0u32 || off + w > cand_sz[id] || cand_nacc[id] == 0u32 {
+                                    let eff_anch = if fn_assigns_entry {
+                                        mem2reg_entry_param_anchor(tape, alloca_id, ptr_off, u32_pair(id, off), end)
+                                    } else { anch };
+                                    if w == 0u32 || eff_anch == 0u32 || off + w > cand_sz[id] || cand_nacc[id] == 0u32 {
                                         cand_bad[id] = 1u32;
                                     } else {
                                         let wp = w | wpack_flags;
@@ -806,7 +884,7 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
                                             ps_loads.push(rec);
                                             ps_loads.push(moff);
                                             ps_loads.push(si);
-                                            ps_loads.push(anch);
+                                            ps_loads.push(eff_anch);
                                             ps_loads.push(U32_MAX);
                                             ps_loads.push(0u32);
                                         }
@@ -830,6 +908,7 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
                 }
             }
             rec = mbase + mlen;
+        }
         }
     }
 
@@ -1622,15 +1701,19 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
     let blk_pin_hdr_buf: Array<U32> = [];
     let blk_pin_hdr = &blk_pin_hdr_buf;
     if has_pside {
+        let pin_rec_end = if pside[3u32] >= PSIDE_HDR_WORDS && pside[3u32] <= pside_len {
+            pside[3u32]
+        } else { pside_len };
         append_zero_words(blk_pin_hdr, n_blks);
+        if pin_rec_end >= PSIDE_HDR_WORDS {
         var prec = PSIDE_HDR_WORDS;
-        while pside_len - prec >= PSIDE_REC_STRIDE {
-            invariant prec <= pside_len
-            decreases pside_len - prec
+        while pin_rec_end - prec >= PSIDE_REC_STRIDE {
+            invariant prec <= pin_rec_end
+            decreases pin_rec_end - prec
             let anch = pside[prec];
             let mlen = pside[prec + 6u32];
             let mbase = prec + PSIDE_REC_STRIDE;
-            if mlen > pside_len - mbase { break; }
+            if mlen > pin_rec_end - mbase { break; }
             if anch >= TAPE_FIRST_ROW && anch < end {
                 let pb = mem2reg_find_blk_for_anch(&blk_start, anch, end);
                 if pb < n_blks && anch == blk_start[pb] {
@@ -1638,6 +1721,7 @@ fn native_promote_allocas_with_proof(tape: Words, module: Words, result_in: U32,
                 }
             }
             prec = mbase + mlen;
+        }
         }
     }
 
