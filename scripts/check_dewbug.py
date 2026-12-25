@@ -4,6 +4,7 @@ import argparse
 import ast
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from check_common import strip_comments_and_strings
 import debug_runtime_layout as rt_layout
 from native_image import fnv1a64
 
@@ -32,84 +34,6 @@ def dewbug_wasm_sources():
     return [ROOT / line.strip()
             for line in (ROOT / "dewbug/sources_wasm.txt").read_text(encoding="utf-8").splitlines()
             if line.strip()]
-
-
-def _strip_dew_comments_and_strings(source: str, *, strip_strings: bool = True) -> str:
-    out = []
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            out.append("  ")
-            i += 2
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-        elif ch == "/" and nxt == "*":
-            out.append("  ")
-            i += 2
-            while i < n:
-                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    out.append("  ")
-                    i += 2
-                    break
-                out.append("\n" if source[i] == "\n" else " ")
-                i += 1
-        elif (
-            ch == '"'
-            or (
-                ch in ("b", "w")
-                and nxt == '"'
-                and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
-            )
-        ):
-            if ch in ("b", "w"):
-                out.append("  " if strip_strings else source[i : i + 2])
-                i += 2
-            else:
-                out.append(" " if strip_strings else ch)
-                i += 1
-            while i < n:
-                c = source[i]
-                if c == "\\" and i + 1 < n:
-                    if strip_strings:
-                        out.append(" ")
-                        out.append("\n" if source[i + 1] == "\n" else " ")
-                    else:
-                        out.append(source[i : i + 2])
-                    i += 2
-                elif c == '"':
-                    out.append(" " if strip_strings else c)
-                    i += 1
-                    break
-                else:
-                    out.append(("\n" if c == "\n" else " ") if strip_strings else c)
-                    i += 1
-        elif ch == "'":
-            out.append(" " if strip_strings else ch)
-            i += 1
-            while i < n:
-                c = source[i]
-                if c == "\\" and i + 1 < n:
-                    if strip_strings:
-                        out.append(" ")
-                        out.append("\n" if source[i + 1] == "\n" else " ")
-                    else:
-                        out.append(source[i : i + 2])
-                    i += 2
-                elif c == "'":
-                    out.append(" " if strip_strings else c)
-                    i += 1
-                    break
-                else:
-                    out.append(("\n" if c == "\n" else " ") if strip_strings else c)
-                    i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
 
 
 def _parse_dew_param_types(params_raw: str, *, normalize_ref_to_u64: bool = False) -> tuple[str, ...]:
@@ -148,13 +72,13 @@ def check_target_backend_isolation():
     )
     for rel in ("dewbug/src/dap_server.dew", "dewbug/src/dap_features.dew"):
         raw = (ROOT / rel).read_text(encoding="utf-8")
-        code_only = _strip_dew_comments_and_strings(raw, strip_strings=True)
+        code_only = strip_comments_and_strings(raw, strip_strings=True)
         for lineno, line in enumerate(code_only.splitlines(), 1):
             for match in forbidden_code_re.finditer(line):
                 errors.append(
                     f"{rel}:{lineno}: forbidden OS/host coupling `{match.group(0)}` (route through dewbug/src/target_backend.dew)"
                 )
-        no_comments = _strip_dew_comments_and_strings(raw, strip_strings=False)
+        no_comments = strip_comments_and_strings(raw, strip_strings=False)
         for lineno, line in enumerate(no_comments.splitlines(), 1):
             if "/proc/" in line:
                 errors.append(
@@ -162,7 +86,7 @@ def check_target_backend_isolation():
                 )
 
     # 3. target_backend.dew Wasm-JS vs native/WASI signature parity for every tb_* function
-    tb_src = _strip_dew_comments_and_strings(
+    tb_src = strip_comments_and_strings(
         (ROOT / "dewbug/src/target_backend.dew").read_text(encoding="utf-8"), strip_strings=False
     )
     tb_fn_re = re.compile(
@@ -213,7 +137,7 @@ def check_target_backend_isolation():
 
     # 4. Cross-platform host ABI parity: Linux, macOS, and Windows adapters must export identical
     #    ds_dbg_host_* parameter/return types, with both x86_64 and aarch64 register hooks.
-    ptrace_src = _strip_dew_comments_and_strings((ROOT / "dewbug/src/ptrace.dew").read_text(encoding="utf-8"), strip_strings=False)
+    ptrace_src = strip_comments_and_strings((ROOT / "dewbug/src/ptrace.dew").read_text(encoding="utf-8"), strip_strings=False)
     extern_re = re.compile(r'fn\s+dbg_host_[A-Za-z0-9_]+\s*\(([^)]*)\)\s*->\s*([A-Za-z0-9_<>]+)\s*=\s*"(ds_dbg_host_[A-Za-z0-9_]+)"')
     expected_sigs = {}
     for m in extern_re.finditer(ptrace_src):
@@ -231,7 +155,7 @@ def check_target_backend_isolation():
         "dewbug/native/macos_mach_host.dew",
         "dewbug/native/windows_debug_host.dew",
     ):
-        host_src = _strip_dew_comments_and_strings((ROOT / rel).read_text(encoding="utf-8"), strip_strings=False)
+        host_src = strip_comments_and_strings((ROOT / rel).read_text(encoding="utf-8"), strip_strings=False)
         found_sigs = {}
         arch_coverage = {sym: set() for sym in arch_required_syms}
         for m in export_re.finditer(host_src):
@@ -810,6 +734,8 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
 
     # Session 12: Split companion .debug symbols + Build-ID mismatch rejection
     objcopy = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+    if not objcopy and os.environ.get("CI"):
+        raise RuntimeError("llvm-objcopy/objcopy is required in CI for split-debug DAP checks")
     if objcopy:
         stripped = work / "probe-dbg-stripped"
         companion = work / "probe-dbg.debug"
@@ -1685,6 +1611,8 @@ def main():
                                        "--debugger-host", "--compiler", args.compiler),
                        cwd=ROOT, check=True, timeout=60)
         readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
+        if not readelf and os.environ.get("CI"):
+            raise RuntimeError("llvm-readelf/readelf is required in CI for dewbug ELF freestanding audits")
         if readelf:
             check_freestanding(
                 subprocess.check_output((readelf, "-l", "-d", str(arm64_live_bin))),
@@ -1797,6 +1725,8 @@ def main():
                                            "--debugger-host", "--compiler", args.compiler),
                            cwd=ROOT, check=True, timeout=60)
             readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
+            if not readelf and os.environ.get("CI"):
+                raise RuntimeError("llvm-readelf/readelf is required in CI for dewbug ELF freestanding audits")
             if readelf:
                 hdrs = subprocess.check_output((readelf, "-l", "-d", str(live_bin)))
                 syms = subprocess.check_output((readelf, "-sW", str(live_bin)))
@@ -1859,6 +1789,8 @@ def main():
             # ABI regression check for Windows CreateProcessW debug thunks (x86-64 & ARM64)
             clang = shutil.which("clang")
             objdump = shutil.which("llvm-objdump")
+            if (not clang or not objdump) and os.environ.get("CI"):
+                raise RuntimeError("clang and llvm-objdump are required in CI for Windows debug ABI thunk checks")
             if clang and objdump:
                 win_abi_s = ROOT / "dewbug/native/windows_debug_abi.S"
                 for triple, fn_name, check_fn in (
@@ -1965,6 +1897,8 @@ def main():
         dwarf_o = work / "dewbug-dwarf.o"
         dwarf_o.write_bytes(materialize_dwarf(opt_full.read_bytes()))
         dwarfdump = shutil.which("llvm-dwarfdump")
+        if not dwarfdump and os.environ.get("CI"):
+            raise RuntimeError("llvm-dwarfdump is required in CI for dewbug DWARF 5 verification")
         if dwarfdump:
             subprocess.run((dwarfdump, "--verify", str(dwarf_o)), check=True, capture_output=True, timeout=30)
         print("  [ok] dewbug release BUILD-04 code identity and DWARF 5 verification passed")
@@ -1987,6 +1921,8 @@ def main():
         clang = shutil.which("clang")
         lld = shutil.which("lld")
         pdbutil = shutil.which("llvm-pdbutil")
+        if (not clang or not lld or not pdbutil) and os.environ.get("CI"):
+            raise RuntimeError("clang, lld, and llvm-pdbutil are required in CI for Windows CodeView PDB checks")
         for arch, mach, triple, lld_mach in (
             ("x86_64", 62, "x86_64-pc-windows-msvc", "x64"),
             ("aarch64", 183, "aarch64-pc-windows-msvc", "arm64"),

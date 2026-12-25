@@ -15,7 +15,7 @@ and mutation of this record belong to the compiler host.
 | 96, 112 | Two 16-byte source window descriptors |
 | 128, 132, 136 | U32 most recent window index, artifact position and write-failure bit |
 | 140 | U32 resolved `max_specializations` cap (`1..65536`, default `256`) |
-| 144 | Ten bytes for formatting diagnostic numbers (line, column, or byte offset) |
+| 144 | 16-byte transient scratch shared by diagnostic number formatting (`STATE_NUM_SCRATCH`) and `--time-passes` monotonic clock reads (`STATE_TIME_SCRATCH`) |
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
@@ -36,7 +36,7 @@ and mutation of this record belong to the compiler host.
 | 400, 404 | U32 current machine function start and end-address patch position |
 | 408, 416, 424 | Temporary open-addressed module-name hash table address, extent, and count (16-byte slots `{name_ptr, name_len, module_id}`, released after option parsing) |
 | 428 | U32 resolved `max_recursion_depth` cap (`1..65536`, default `256`) |
-| 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and 16-byte clock/formatting scratch |
+| 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and diagnostic detail slots 8..9 (`STATE_DIAG_DETAIL_2`) |
 | 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 576 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
 | 496..511 | U32[4] diagnostic detail slots 4..7 (`dh_compile_error_detail`; slots 8..9 reuse `448..455` on fatal error exit) |
 | 512, 516, 520 | U32 first-class compiler flag bits (`--verify-clobber`, `--warn-spills`, `--no-lifetime-window`, `--align-loops`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`), `--profile` enum (`0..4`), and `--per-hart` enum (`0..8`) |

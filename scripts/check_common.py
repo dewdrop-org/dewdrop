@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 
-def strip_comments_and_strings(source: str) -> str:
-    """Replace Dew comments and string/char literals with spaces, preserving newlines."""
+def strip_comments_and_strings(source: str, *, strip_strings: bool = True) -> str:
+    """Replace Dew comments (and optionally string/char literals) with spaces, preserving newlines.
+
+    Matches Dew's lexer (`runtime/driver/scanner.dew`, `self_host/10_frontend/lexer.dew`):
+    - `// ...` line comments run until `\\n` or `\\r`.
+    - `/* ... */` block comments do NOT nest (close at first `*/`).
+    - String (`"..."`, `b"..."`, `w"..."`) and char (`'...'`, `b'...'`) literals
+      terminate on unescaped `\\n`/`\\r`.
+    """
     out: list[str] = []
     i = 0
     n = len(source)
@@ -14,7 +21,7 @@ def strip_comments_and_strings(source: str) -> str:
         if ch == "/" and nxt == "/":
             out.append("  ")
             i += 2
-            while i < n and source[i] != "\n":
+            while i < n and source[i] not in ("\n", "\r"):
                 out.append(" ")
                 i += 1
         elif ch == "/" and nxt == "*":
@@ -33,23 +40,26 @@ def strip_comments_and_strings(source: str) -> str:
             and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
         ):
             if ch in ("b", "w"):
-                out.append("  ")
+                out.append("  " if strip_strings else source[i : i + 2])
                 i += 2
             else:
-                out.append(" ")
+                out.append(" " if strip_strings else ch)
                 i += 1
             while i < n:
                 c = source[i]
-                if c == "\\" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if source[i + 1] == "\n" else " ")
+                if c in ("\n", "\r"):
+                    out.append(c)
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n and source[i + 1] not in ("\n", "\r"):
+                    out.append("  " if strip_strings else source[i : i + 2])
                     i += 2
                 elif c == '"':
-                    out.append(" ")
+                    out.append(" " if strip_strings else c)
                     i += 1
                     break
                 else:
-                    out.append("\n" if c == "\n" else " ")
+                    out.append(" " if strip_strings else c)
                     i += 1
         elif ch == "'" or (
             ch == "b"
@@ -57,23 +67,26 @@ def strip_comments_and_strings(source: str) -> str:
             and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
         ):
             if ch == "b":
-                out.append("  ")
+                out.append("  " if strip_strings else source[i : i + 2])
                 i += 2
             else:
-                out.append(" ")
+                out.append(" " if strip_strings else ch)
                 i += 1
             while i < n:
                 c = source[i]
-                if c == "\\" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if source[i + 1] == "\n" else " ")
+                if c in ("\n", "\r"):
+                    out.append(c)
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n and source[i + 1] not in ("\n", "\r"):
+                    out.append("  " if strip_strings else source[i : i + 2])
                     i += 2
                 elif c == "'":
-                    out.append(" ")
+                    out.append(" " if strip_strings else c)
                     i += 1
                     break
                 else:
-                    out.append("\n" if c == "\n" else " ")
+                    out.append(" " if strip_strings else c)
                     i += 1
         else:
             out.append(ch)

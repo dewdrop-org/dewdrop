@@ -162,6 +162,202 @@ fn peval_apply_binop_typed(op: U32, ty: U32, a: U64, b: U64) -> EvalValue {
 // Expand transmitted call arguments into full parameter-ordinal order (`stride == 1` for
 // SSA row indices, `stride == 2` for `[lo, hi]` value pairs), inserting 0 for omitted params.
 // Preserves hidden `sret` arguments on aggregate-returning callees and fails closed on mismatch.
+const PEVAL_NOT_SCALAR: U32 = 99
+
+fn peval_is_unary_scalar_op(op: U32) -> Bool {
+    returns(r => !r || op != OP_SELECT)
+    if op == OP_SELECT { return false; }
+    op == OP_I32_EQZ || op == OP_I64_EQZ ||
+        op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_I64_EXTEND_I32_U ||
+        op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 ||
+        op == OP_U32_HIGH || op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_S ||
+        op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF ||
+        op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 ||
+        op == OP_F32_NEG || op == OP_F64_NEG || op == OP_F32_ABS || op == OP_F64_ABS ||
+        (op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32)
+}
+
+fn peval_step_scalar_unary(op: U32, ty: U32, a_val: U64, out_pair: Words) -> U32 {
+    returns(r => r <= PEVAL_NOT_SCALAR)
+    if op == OP_I32_EQZ || op == OP_I64_EQZ {
+        let z = if op == OP_I32_EQZ { u32_low(a_val) == 0u32 } else { a_val == 0u64 };
+        out_pair[0] = if z { 1u32 } else { 0u32 };
+        out_pair[1] = 0u32;
+        return PEVAL_OK;
+    }
+    if op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_I64_EXTEND_I32_U ||
+        op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
+        out_pair[0] = u32_low(a_val);
+        out_pair[1] = 0u32;
+        return PEVAL_OK;
+    }
+    if op == OP_U32_HIGH {
+        out_pair[0] = u32_high(a_val);
+        out_pair[1] = 0u32;
+        return PEVAL_OK;
+    }
+    if op == OP_U32_FROM_U8 {
+        let wrapped = peval_wrap_same_width(ty, a_val);
+        out_pair[0] = u32_low(wrapped);
+        out_pair[1] = u32_high(wrapped);
+        return PEVAL_OK;
+    }
+    if op == OP_I64_EXTEND_I32_S {
+        let ext = eval_sign_extend_64(3u32, u32_pair(u32_low(a_val), 0u32));
+        out_pair[0] = u32_low(ext);
+        out_pair[1] = u32_high(ext);
+        return PEVAL_OK;
+    }
+    if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF ||
+        op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
+        out_pair[0] = u32_low(a_val);
+        out_pair[1] = u32_high(a_val);
+        return PEVAL_OK;
+    }
+    if op == OP_F32_NEG || op == OP_F64_NEG {
+        let k = if op == OP_F32_NEG { 10u32 } else { 11u32 };
+        let nb = eval_neg_bits(k, a_val);
+        out_pair[0] = u32_low(nb);
+        out_pair[1] = u32_high(nb);
+        return PEVAL_OK;
+    }
+    if op == OP_F32_ABS || op == OP_F64_ABS {
+        if op == OP_F32_ABS {
+            out_pair[0] = u32_low(a_val) & 0x7FFF_FFFFu32;
+            out_pair[1] = 0u32;
+        } else {
+            out_pair[0] = u32_low(a_val);
+            out_pair[1] = u32_high(a_val) & 0x7FFF_FFFFu32;
+        }
+        return PEVAL_OK;
+    }
+    if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 {
+        let src_k = match op {
+            OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S => 3u32;
+            OP_F32_CONVERT_I32_U, OP_F64_CONVERT_I32_U => 4u32;
+            OP_F32_CONVERT_I64_S, OP_F64_CONVERT_I64_S => 5u32;
+            OP_F32_CONVERT_I64_U, OP_F64_CONVERT_I64_U => 6u32;
+            OP_F32_DEMOTE_F64 => 11u32;
+            _ => 10u32;
+        };
+        let dst_k = if op <= OP_F32_DEMOTE_F64 { 10u32 } else { 11u32 };
+        let cv = eval_cast_value(eval_ok(src_k, a_val), dst_k);
+        if cv.err != 0u32 { return PEVAL_UNSUPPORTED; }
+        out_pair[0] = u32_low(cv.bits);
+        out_pair[1] = u32_high(cv.bits);
+        return PEVAL_OK;
+    }
+    PEVAL_NOT_SCALAR
+}
+
+// Evaluate a scalar mini-tape row (`OP_SELECT`, unary scalar ops, `OP_U32_PAIR`, `OP_U8_SHR_IMM`,
+// or typed binary arithmetic/comparison) into `lvals[li..li+2]`.
+// `row_args`: `[a, b, c, li]`. Shared by `proof_eval.dew` (layer 20) and `proof_jit.dew` (layer 30).
+fn peval_step_scalar_row(
+    op_ty: U64,
+    row_args: Words,
+    lvals: Words,
+    param_vals: Words,
+    host_vals: Words
+) -> U32 {
+    returns(r => r <= PEVAL_NOT_SCALAR)
+    let op = u32_low(op_ty);
+    let ty = u32_high(op_ty);
+    let a = row_args[0];
+    let b = row_args[1];
+    let c = row_args[2];
+    let li = row_args[3];
+    let pa: Array<U32> = [0, 0];
+    let pb: Array<U32> = [0, 0];
+    if op == OP_SELECT {
+        if !peval_resolve_mini_val(c, lvals, param_vals, host_vals, &pa) { return PEVAL_UNSUPPORTED; }
+        let chosen = if u32_pair(pa[0], pa[1]) != 0u64 { a } else { b };
+        if !peval_resolve_mini_val(chosen, lvals, param_vals, host_vals, &pb) { return PEVAL_UNSUPPORTED; }
+        lvals[li] = pb[0];
+        lvals[li + 1] = pb[1];
+        return PEVAL_OK;
+    }
+    if peval_is_unary_scalar_op(op) {
+        if !peval_resolve_mini_val(a, lvals, param_vals, host_vals, &pa) { return PEVAL_UNSUPPORTED; }
+        let out_p: Array<U32> = [0, 0];
+        let ur = peval_step_scalar_unary(op, ty, u32_pair(pa[0], pa[1]), &out_p);
+        if ur != PEVAL_OK { return ur; }
+        lvals[li] = out_p[0];
+        lvals[li + 1] = out_p[1];
+        return PEVAL_OK;
+    }
+    if !peval_resolve_mini_val(a, lvals, param_vals, host_vals, &pa) ||
+        !peval_resolve_mini_val(b, lvals, param_vals, host_vals, &pb) {
+        return PEVAL_UNSUPPORTED;
+    }
+    if op == OP_U32_PAIR {
+        lvals[li] = pa[0];
+        lvals[li + 1] = pb[0];
+        return PEVAL_OK;
+    }
+    if op == OP_U8_SHR_IMM {
+        let is_u16 = ty == TY_U16 || ty == TY_I16;
+        let mask = if is_u16 { 65535u32 } else { 255u32 };
+        let sh = pb[0] & (if is_u16 { 15u32 } else { 7u32 });
+        lvals[li] = (pa[0] & mask) >> sh;
+        lvals[li + 1] = 0u32;
+        return PEVAL_OK;
+    }
+    let ev = peval_apply_binop_typed(op, ty, u32_pair(pa[0], pa[1]), u32_pair(pb[0], pb[1]));
+    if ev.err != 0u32 {
+        return if ev.err == 10u32 || ev.err == 11u32 { PEVAL_TRAP } else { PEVAL_UNSUPPORTED };
+    }
+    lvals[li] = u32_low(ev.bits);
+    lvals[li + 1] = u32_high(ev.bits);
+    PEVAL_OK
+}
+
+local fn peval_step_host_scalar_op(
+    op_ty: U64,
+    ab_tlen: Words,
+    val_pool: Words,
+    vbase_curvi: U64
+) -> U32 {
+    returns(r => r <= PEVAL_NOT_SCALAR)
+    let op = u32_low(op_ty);
+    let ty = u32_high(op_ty);
+    let a = ab_tlen[0];
+    let b = ab_tlen[1];
+    let tlen = ab_tlen[2];
+    let vbase = u32_low(vbase_curvi);
+    let cur_vi = u32_high(vbase_curvi);
+    if peval_is_unary_scalar_op(op) {
+        if a < TAPE_FIRST_ROW || a >= tlen { return PEVAL_UNSUPPORTED; }
+        let ai = vbase + (pabs_row_idx(a) << 1);
+        let out_p: Array<U32> = [0, 0];
+        let ur = peval_step_scalar_unary(op, ty, u32_pair(val_pool[ai], val_pool[ai + 1]), &out_p);
+        if ur != PEVAL_OK { return ur; }
+        val_pool[cur_vi] = out_p[0];
+        val_pool[cur_vi + 1] = out_p[1];
+        return PEVAL_OK;
+    }
+    if op == OP_U32_PAIR {
+        if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen { return PEVAL_UNSUPPORTED; }
+        let ai = vbase + (pabs_row_idx(a) << 1);
+        let bi = vbase + (pabs_row_idx(b) << 1);
+        val_pool[cur_vi] = val_pool[ai];
+        val_pool[cur_vi + 1] = val_pool[bi];
+        return PEVAL_OK;
+    }
+    if op == OP_U8_SHR_IMM {
+        if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen { return PEVAL_UNSUPPORTED; }
+        let ai = vbase + (pabs_row_idx(a) << 1);
+        let bi = vbase + (pabs_row_idx(b) << 1);
+        let is_u16 = ty == TY_U16 || ty == TY_I16;
+        let mask = if is_u16 { 65535u32 } else { 255u32 };
+        let sh = val_pool[bi] & (if is_u16 { 15u32 } else { 7u32 });
+        val_pool[cur_vi] = (val_pool[ai] & mask) >> sh;
+        val_pool[cur_vi + 1] = 0u32;
+        return PEVAL_OK;
+    }
+    PEVAL_NOT_SCALAR
+}
+
 local fn peval_expand_call_slots(module: Words, callee: U32, raw: Words, stride: U32, out: Words) -> Bool {
     reset_words(out, 0);
     if stride < 1u32 || stride > 2u32 { return false; }
@@ -329,6 +525,7 @@ local fn peval_exec_loop(
     let staged_lo = env.staged_lo;
     let staged_hi = env.staged_hi;
     let cinfo: Array<U32> = [0, 0, 0];
+    let h_args: Array<U32> = [0, 0, 0];
     let last_mret: Array<U32> = [0, 0, 0, 0, 0, 0, 0, 0];
     let no_callee_load = (fuel_flags & U32_SIGN_BIT) != 0u32;
     let fuel = fuel_flags & U32_LOW31_MASK;
@@ -545,127 +742,10 @@ local fn peval_exec_loop(
             val_pool[cur_vi + 1] = if take_a { val_pool[ai + 1] } else { val_pool[bi + 1] };
             continue;
         }
-        if op == OP_I32_EQZ || op == OP_I64_EQZ {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let z = if op == OP_I32_EQZ { val_pool[ai] == 0 } else { u32_pair(val_pool[ai], val_pool[ai + 1]) == 0u64 };
-            val_pool[cur_vi] = if z { 1u32 } else { 0u32 };
-            val_pool[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            val_pool[cur_vi] = val_pool[ai];
-            val_pool[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_U32_HIGH {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            val_pool[cur_vi] = val_pool[ai + 1];
-            val_pool[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_U32_PAIR {
-            if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen {
-                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
-            }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let bi = vbase + (pabs_row_idx(b) << 1);
-            val_pool[cur_vi] = val_pool[ai];
-            val_pool[cur_vi + 1] = val_pool[bi];
-            continue;
-        }
-        if op == OP_U32_FROM_U8 {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let wrapped = peval_wrap_same_width(ty, u32_pair(val_pool[ai], val_pool[ai + 1]));
-            val_pool[cur_vi] = u32_low(wrapped);
-            val_pool[cur_vi + 1] = u32_high(wrapped);
-            continue;
-        }
-        if op == OP_I64_EXTEND_I32_U {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            val_pool[cur_vi] = val_pool[ai];
-            val_pool[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_I64_EXTEND_I32_S {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let ext = eval_sign_extend_64(3u32, u32_pair(val_pool[ai], 0));
-            val_pool[cur_vi] = u32_low(ext);
-            val_pool[cur_vi + 1] = u32_high(ext);
-            continue;
-        }
-        if op == OP_U8_SHR_IMM {
-            if a < TAPE_FIRST_ROW || a >= tlen || b < TAPE_FIRST_ROW || b >= tlen {
-                out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return;
-            }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let bi = vbase + (pabs_row_idx(b) << 1);
-            let is_u16 = ty == TY_U16 || ty == TY_I16;
-            let mask = if is_u16 { 65535u32 } else { 255u32 };
-            let sh = val_pool[bi] & (if is_u16 { 15u32 } else { 7u32 });
-            val_pool[cur_vi] = (val_pool[ai] & mask) >> sh;
-            val_pool[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            val_pool[cur_vi] = val_pool[ai];
-            val_pool[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            val_pool[cur_vi] = val_pool[ai];
-            val_pool[cur_vi + 1] = val_pool[ai + 1];
-            continue;
-        }
-        if op == OP_F32_NEG || op == OP_F64_NEG {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let k = if op == OP_F32_NEG { 10u32 } else { 11u32 };
-            let nb = eval_neg_bits(k, u32_pair(val_pool[ai], val_pool[ai + 1]));
-            val_pool[cur_vi] = u32_low(nb);
-            val_pool[cur_vi + 1] = u32_high(nb);
-            continue;
-        }
-        if op == OP_F32_ABS || op == OP_F64_ABS {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            if op == OP_F32_ABS {
-                val_pool[cur_vi] = val_pool[ai] & 0x7FFF_FFFFu32;
-                val_pool[cur_vi + 1] = 0;
-            } else {
-                val_pool[cur_vi] = val_pool[ai];
-                val_pool[cur_vi + 1] = val_pool[ai + 1] & 0x7FFF_FFFFu32;
-            }
-            continue;
-        }
-        if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 {
-            if a < TAPE_FIRST_ROW || a >= tlen { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            let ai = vbase + (pabs_row_idx(a) << 1);
-            let src_k = match op {
-                OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S => 3u32;
-                OP_F32_CONVERT_I32_U, OP_F64_CONVERT_I32_U => 4u32;
-                OP_F32_CONVERT_I64_S, OP_F64_CONVERT_I64_S => 5u32;
-                OP_F32_CONVERT_I64_U, OP_F64_CONVERT_I64_U => 6u32;
-                OP_F32_DEMOTE_F64 => 11u32;
-                _ => 10u32;
-            };
-            let dst_k = if op <= OP_F32_DEMOTE_F64 { 10u32 } else { 11u32 };
-            let cv = eval_cast_value(eval_ok(src_k, u32_pair(val_pool[ai], val_pool[ai + 1])), dst_k);
-            if cv.err != 0u32 { out_res[0] = PEVAL_UNSUPPORTED; out_res[3] = steps; return; }
-            val_pool[cur_vi] = u32_low(cv.bits);
-            val_pool[cur_vi + 1] = u32_high(cv.bits);
-            continue;
-        }
+        h_args[0] = a; h_args[1] = b; h_args[2] = tlen;
+        let hs = peval_step_host_scalar_op(u32_pair(op, ty), &h_args, val_pool, u32_pair(vbase, cur_vi));
+        if hs == PEVAL_OK { continue; }
+        if hs != PEVAL_NOT_SCALAR { out_res[0] = hs; out_res[3] = steps; return; }
         if op == OP_OBJECT_ALLOC {
             let nwords = a & 511u32;
             let oidx = obj_meta.length >> 1;
@@ -1265,6 +1345,7 @@ fn peval_host_prefix_to_env(
     append_zero_words(out_vals, nrows << 1);
     let call_args: Array<U32> = [];
     let call_res: Array<U32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let hp_args: Array<U32> = [0, 0, 0];
     let st_phis: Array<U32> = [];
     let st_lo: Array<U32> = [];
     let st_hi: Array<U32> = [];
@@ -1400,130 +1481,17 @@ fn peval_host_prefix_to_env(
             out_vals[cur_vi + 1] = if take_a { out_vals[ai + 1] } else { out_vals[bi + 1] };
             continue;
         }
-        if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF || op == OP_BLACK_BOX {
+        if op == OP_BLACK_BOX {
             if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
             let ai = pabs_row_idx(a) << 1;
             out_vals[cur_vi] = out_vals[ai];
             out_vals[cur_vi + 1] = out_vals[ai + 1];
             continue;
         }
-        if op == OP_I32_EQZ || op == OP_I64_EQZ {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let z = if op == OP_I32_EQZ { out_vals[ai] == 0 } else { u32_pair(out_vals[ai], out_vals[ai + 1]) == 0u64 };
-            out_vals[cur_vi] = if z { 1u32 } else { 0u32 };
-            out_vals[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            out_vals[cur_vi] = out_vals[ai];
-            out_vals[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_U32_HIGH {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            out_vals[cur_vi] = out_vals[ai + 1];
-            out_vals[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_U32_PAIR {
-            if a < TAPE_FIRST_ROW || a >= tape.length || b < TAPE_FIRST_ROW || b >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let bi = pabs_row_idx(b) << 1;
-            out_vals[cur_vi] = out_vals[ai];
-            out_vals[cur_vi + 1] = out_vals[bi];
-            continue;
-        }
-        if op == OP_U32_FROM_U8 {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let wrapped = peval_wrap_same_width(ty, u32_pair(out_vals[ai], out_vals[ai + 1]));
-            out_vals[cur_vi] = u32_low(wrapped);
-            out_vals[cur_vi + 1] = u32_high(wrapped);
-            continue;
-        }
-        if op == OP_I64_EXTEND_I32_U {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            out_vals[cur_vi] = out_vals[ai];
-            out_vals[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_I64_EXTEND_I32_S {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let ext = eval_sign_extend_64(3u32, u32_pair(out_vals[ai], 0));
-            out_vals[cur_vi] = u32_low(ext);
-            out_vals[cur_vi + 1] = u32_high(ext);
-            continue;
-        }
-        if op == OP_U8_SHR_IMM {
-            if a < TAPE_FIRST_ROW || a >= tape.length || b < TAPE_FIRST_ROW || b >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let bi = pabs_row_idx(b) << 1;
-            let is_u16 = ty == TY_U16 || ty == TY_I16;
-            let mask = if is_u16 { 65535u32 } else { 255u32 };
-            let sh = out_vals[bi] & (if is_u16 { 15u32 } else { 7u32 });
-            out_vals[cur_vi] = (out_vals[ai] & mask) >> sh;
-            out_vals[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            out_vals[cur_vi] = out_vals[ai];
-            out_vals[cur_vi + 1] = 0;
-            continue;
-        }
-        if op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            out_vals[cur_vi] = out_vals[ai];
-            out_vals[cur_vi + 1] = out_vals[ai + 1];
-            continue;
-        }
-        if op == OP_F32_NEG || op == OP_F64_NEG {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let k = if op == OP_F32_NEG { 10u32 } else { 11u32 };
-            let nb = eval_neg_bits(k, u32_pair(out_vals[ai], out_vals[ai + 1]));
-            out_vals[cur_vi] = u32_low(nb);
-            out_vals[cur_vi + 1] = u32_high(nb);
-            continue;
-        }
-        if op == OP_F32_ABS || op == OP_F64_ABS {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            if op == OP_F32_ABS {
-                out_vals[cur_vi] = out_vals[ai] & 0x7FFF_FFFFu32;
-                out_vals[cur_vi + 1] = 0;
-            } else {
-                out_vals[cur_vi] = out_vals[ai];
-                out_vals[cur_vi + 1] = out_vals[ai + 1] & 0x7FFF_FFFFu32;
-            }
-            continue;
-        }
-        if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 {
-            if a < TAPE_FIRST_ROW || a >= tape.length { return PEVAL_UNSUPPORTED; }
-            let ai = pabs_row_idx(a) << 1;
-            let src_k = match op {
-                OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S => 3u32;
-                OP_F32_CONVERT_I32_U, OP_F64_CONVERT_I32_U => 4u32;
-                OP_F32_CONVERT_I64_S, OP_F64_CONVERT_I64_S => 5u32;
-                OP_F32_CONVERT_I64_U, OP_F64_CONVERT_I64_U => 6u32;
-                OP_F32_DEMOTE_F64 => 11u32;
-                _ => 10u32;
-            };
-            let dst_k = if op <= OP_F32_DEMOTE_F64 { 10u32 } else { 11u32 };
-            let cv = eval_cast_value(eval_ok(src_k, u32_pair(out_vals[ai], out_vals[ai + 1])), dst_k);
-            if cv.err != 0u32 { return PEVAL_UNSUPPORTED; }
-            out_vals[cur_vi] = u32_low(cv.bits);
-            out_vals[cur_vi + 1] = u32_high(cv.bits);
-            continue;
-        }
+        hp_args[0] = a; hp_args[1] = b; hp_args[2] = tape.length;
+        let hps = peval_step_host_scalar_op(u32_pair(op, ty), &hp_args, out_vals, u32_pair(0u32, cur_vi));
+        if hps == PEVAL_OK { continue; }
+        if hps != PEVAL_NOT_SCALAR { return hps; }
         if op == OP_CALL_RESULT {
             let ord = b & 3u32;
             if ord == 0u32 {
@@ -1773,6 +1741,7 @@ local recursive fn peval_mini_slice_body(
     let obj_data = env.obj_data;
     let pa: Array<U32> = [0, 0];
     let pb: Array<U32> = [0, 0];
+    let sargs: Array<U32> = [0, 0, 0, 0];
 
     // Lazily pre-populate cross-block rematerializable OP_CONST rows only if control flow occurs.
     var consts_preloaded = false;
@@ -2006,17 +1975,6 @@ local recursive fn peval_mini_slice_body(
                     wi = wi + 1;
                 }
             }
-        } else if op == OP_SELECT {
-            let sel_c = pside[mbase + off + 3];
-            if !peval_resolve_mini_val(sel_c, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let chosen = if u32_pair(pa[0], pa[1]) != 0u64 { a } else { b };
-            if !peval_resolve_mini_val(chosen, &lvals, param_vals, host_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pb[0]; lvals[li + 1] = pb[1];
-        } else if op == OP_I32_EQZ || op == OP_I64_EQZ {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let z = if op == OP_I32_EQZ { pa[0] == 0 } else { u32_pair(pa[0], pa[1]) == 0u64 };
-            lvals[li] = if z { 1u32 } else { 0u32 };
-            lvals[li + 1] = 0;
         } else if op == OP_CALL_RESULT {
             let ord = b & 3u32;
             if ord == 0u32 {
@@ -2077,19 +2035,6 @@ local recursive fn peval_mini_slice_body(
             slice_info[4] = rem_fuel;
             lvals[li] = call_res[1];
             lvals[li + 1] = call_res[2];
-        } else if op == OP_U32_FROM_U8 {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let wrapped = peval_wrap_same_width(ty, u32_pair(pa[0], pa[1]));
-            lvals[li] = u32_low(wrapped);
-            lvals[li + 1] = u32_high(wrapped);
-        } else if op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pa[0];
-            lvals[li + 1] = 0;
-        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pa[0];
-            lvals[li + 1] = pa[1];
         } else if op == OP_PROOF_BEGIN {
             if b != 0u32 || !peval_mini_is_entry_pure_scalar(module, pside, u32_pair(mbase, mlen), a, 16u32) {
                 return u32_pair(PEVAL_UNSUPPORTED, 0u32);
@@ -2194,77 +2139,10 @@ local recursive fn peval_mini_slice_body(
             }
             lvals[li] = q_res;
             lvals[li + 1] = 0u32;
-        } else if op == OP_I64_EXTEND_I32_S {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let ext = eval_sign_extend_64(3u32, u32_pair(pa[0], 0));
-            lvals[li] = u32_low(ext);
-            lvals[li + 1] = u32_high(ext);
-        } else if op == OP_U8_SHR_IMM {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
-                !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let is_u16 = ty == TY_U16 || ty == TY_I16;
-            let mask = if is_u16 { 65535u32 } else { 255u32 };
-            let sh = pb[0] & (if is_u16 { 15u32 } else { 7u32 });
-            lvals[li] = (pa[0] & mask) >> sh;
-            lvals[li + 1] = 0;
-        } else if op == OP_U32_HIGH {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pa[1];
-            lvals[li + 1] = 0;
-        } else if op == OP_U32_PAIR {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
-                !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pa[0];
-            lvals[li + 1] = pb[0];
-        } else if op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pa[0];
-            lvals[li + 1] = 0;
-        } else if op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = pa[0];
-            lvals[li + 1] = pa[1];
-        } else if op == OP_F32_NEG || op == OP_F64_NEG {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let k = if op == OP_F32_NEG { 10u32 } else { 11u32 };
-            let nb = eval_neg_bits(k, u32_pair(pa[0], pa[1]));
-            lvals[li] = u32_low(nb);
-            lvals[li + 1] = u32_high(nb);
-        } else if op == OP_F32_ABS || op == OP_F64_ABS {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            if op == OP_F32_ABS {
-                lvals[li] = pa[0] & 0x7FFF_FFFFu32;
-                lvals[li + 1] = 0;
-            } else {
-                lvals[li] = pa[0];
-                lvals[li + 1] = pa[1] & 0x7FFF_FFFFu32;
-            }
-        } else if op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32 {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            let src_k = match op {
-                OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S => 3u32;
-                OP_F32_CONVERT_I32_U, OP_F64_CONVERT_I32_U => 4u32;
-                OP_F32_CONVERT_I64_S, OP_F64_CONVERT_I64_S => 5u32;
-                OP_F32_CONVERT_I64_U, OP_F64_CONVERT_I64_U => 6u32;
-                OP_F32_DEMOTE_F64 => 11u32;
-                _ => 10u32;
-            };
-            let dst_k = if op <= OP_F32_DEMOTE_F64 { 10u32 } else { 11u32 };
-            let cv = eval_cast_value(eval_ok(src_k, u32_pair(pa[0], pa[1])), dst_k);
-            if cv.err != 0u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
-            lvals[li] = u32_low(cv.bits);
-            lvals[li + 1] = u32_high(cv.bits);
         } else {
-            if !peval_resolve_mini_val(a, &lvals, param_vals, host_vals, &pa) ||
-                !peval_resolve_mini_val(b, &lvals, param_vals, host_vals, &pb) {
-                return u32_pair(PEVAL_UNSUPPORTED, 0u32);
-            }
-            let ev = peval_apply_binop_typed(op, ty, u32_pair(pa[0], pa[1]), u32_pair(pb[0], pb[1]));
-            if ev.err != 0u32 {
-                return u32_pair(if ev.err == 10u32 || ev.err == 11u32 { PEVAL_TRAP } else { PEVAL_UNSUPPORTED }, 0u32);
-            }
-            lvals[li] = u32_low(ev.bits);
-            lvals[li + 1] = u32_high(ev.bits);
+            sargs[0] = a; sargs[1] = b; sargs[2] = c; sargs[3] = li;
+            let sres = peval_step_scalar_row(u32_pair(op, ty), &sargs, &lvals, param_vals, host_vals);
+            if sres != PEVAL_OK { return u32_pair(sres, 0u32); }
         }
         off = off + TAPE_STRIDE;
     }

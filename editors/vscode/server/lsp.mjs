@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileWithWasm, resolveCompilerWasmPath } from './dewdrop-wasm.mjs';
 import {
+  findStdlibDir,
   resolveStdlibFiles,
   resolveStdlibModuleClosure,
   setStdlibScannerEngine,
@@ -577,12 +578,36 @@ export function createLanguageService(dew, notify = () => {}) {
   const warnedDirs = new Set();
   const MAX_DISCOVERED_FILES = 4096;
   const FS_CACHE_TTL_MS = 500;
+  const STDLIB_DIR_CACHE_TTL_MS = 5000;
   let workspaceRootUri = null;
 
   const dirCache = new Map();
   const negativeManifestCache = new Map();
   const fileCache = new Map();
+  const stdlibDirCache = new Map();
+  const stdlibClosureCache = new Map();
   const cachedProofNotes = new Map(); // normalized file:// URI -> Map<line0, string[]>
+
+  function getCachedStdlibDir(targetFsPath, wsDir, now) {
+    const targetDir = targetFsPath ? path.dirname(path.resolve(targetFsPath)) : '';
+    const wsKey = wsDir ? path.resolve(wsDir) : '';
+    const key = `${targetDir}\0${wsKey}`;
+    const cached = stdlibDirCache.get(key);
+    if (cached && (now - cached.checkedAt) < STDLIB_DIR_CACHE_TTL_MS) {
+      return cached.dir;
+    }
+    const hintDirs = [];
+    if (targetDir) hintDirs.push(targetDir);
+    if (wsKey) hintDirs.push(wsKey);
+    const dir = findStdlibDir(hintDirs);
+    if (stdlibDirCache.has(key)) stdlibDirCache.delete(key);
+    stdlibDirCache.set(key, { dir, checkedAt: now });
+    if (stdlibDirCache.size > 64) {
+      const oldest = stdlibDirCache.keys().next().value;
+      stdlibDirCache.delete(oldest);
+    }
+    return dir;
+  }
 
   function computeSigHash(text) {
     return typeof dew.file_signature_hash === 'function' ? dew.file_signature_hash(text) : null;
@@ -734,7 +759,19 @@ export function createLanguageService(dew, notify = () => {}) {
     const fsPath = uriToFsPath(normTarget);
     if (!fsPath) return [normTarget];
     const resolvedTarget = path.resolve(fsPath);
-    const stdlibClosure = resolveStdlibModuleClosure(resolvedTarget);
+    let stdlibClosure;
+    const cachedClosure = stdlibClosureCache.get(resolvedTarget);
+    if (cachedClosure && (now - cachedClosure.checkedAt) < FS_CACHE_TTL_MS) {
+      stdlibClosure = cachedClosure.paths;
+    } else {
+      stdlibClosure = resolveStdlibModuleClosure(resolvedTarget);
+      if (stdlibClosureCache.has(resolvedTarget)) stdlibClosureCache.delete(resolvedTarget);
+      stdlibClosureCache.set(resolvedTarget, { paths: stdlibClosure, checkedAt: now });
+      if (stdlibClosureCache.size > 256) {
+        const oldest = stdlibClosureCache.keys().next().value;
+        stdlibClosureCache.delete(oldest);
+      }
+    }
     if (stdlibClosure) {
       return stdlibClosure.map((p) => pathToFileURL(path.resolve(p)).href);
     }
@@ -867,25 +904,37 @@ export function createLanguageService(dew, notify = () => {}) {
       const rec = getDocRecord(u, now);
       return { uri: u, key: rec.key, fsPath: p, text: rec.text };
     });
-    const extraStdlib = resolveStdlibFiles(filesForStdlib, {
-      targetFsPath: null,
-      workspaceDir: root,
-      engine: dew,
-    });
+    const cachedStdlibDir = getCachedStdlibDir(null, root, now);
+    const extraStdlib = cachedStdlibDir
+      ? resolveStdlibFiles(filesForStdlib, {
+          targetFsPath: null,
+          workspaceDir: root,
+          stdlibDir: cachedStdlibDir,
+          engine: dew,
+        })
+      : [];
     for (const sp of extraStdlib) addPath(sp);
     return { root, uris };
   }
 
   // Bounded LRU cache keyed by ordered (URI, monotonic open-doc gen | disk mtime+size) tuples.
   const projectCache = new Map();
+  const baseProjectCache = new Map();
   const MAX_PROJECT_CACHE = 16;
   let nextDocGen = 1;
   let workspaceSymbolsCache = null;
 
   function evictProjectCacheForUri(uri) {
+    const evicted = new Set();
     for (const [key, entry] of projectCache.entries()) {
       if (entry.uris.includes(uri)) {
         projectCache.delete(key);
+        evicted.add(key);
+      }
+    }
+    if (evicted.size > 0) {
+      for (const [bkey, bentry] of baseProjectCache.entries()) {
+        if (evicted.has(bentry.cacheKey)) baseProjectCache.delete(bkey);
       }
     }
   }
@@ -894,10 +943,29 @@ export function createLanguageService(dew, notify = () => {}) {
     negativeManifestCache.delete(uri);
     const fsPath = uriToFsPath(uri);
     if (fsPath) {
-      const dir = path.dirname(path.resolve(fsPath));
-      dirCache.delete(dir);
-      for (const [k, v] of negativeManifestCache.entries()) {
-        if (v.dir === dir) negativeManifestCache.delete(k);
+      const resolved = path.resolve(fsPath);
+      stdlibClosureCache.delete(resolved);
+      const base = path.basename(resolved);
+      if (base === 'dew.json' || base === 'sources.txt' || base === 'manifest.json') {
+        dirCache.clear();
+        negativeManifestCache.clear();
+        stdlibClosureCache.clear();
+        baseProjectCache.clear();
+        stdlibDirCache.clear();
+        projectCache.clear();
+      } else {
+        const dir = path.dirname(resolved);
+        const dirPrefix = dir + path.sep;
+        for (const cachedDir of Array.from(dirCache.keys())) {
+          if (cachedDir === dir || dir.startsWith(cachedDir + path.sep) || cachedDir.startsWith(dirPrefix)) {
+            dirCache.delete(cachedDir);
+          }
+        }
+        for (const [k, v] of negativeManifestCache.entries()) {
+          if (v.dir === dir || dir.startsWith(v.dir + path.sep) || v.dir.startsWith(dirPrefix)) {
+            negativeManifestCache.delete(k);
+          }
+        }
       }
     }
     fileCache.delete(uri);
@@ -972,15 +1040,35 @@ export function createLanguageService(dew, notify = () => {}) {
       baseRecords[i] = getDocRecord(baseUris[i], now);
     }
     const wsDir = workspaceRootUri ? uriToFsPath(workspaceRootUri) : null;
-    const stdlibPaths = resolveStdlibFiles(
-      baseUris.map((u, i) => ({ uri: u, key: baseRecords[i].key, fsPath: uriToFsPath(u), text: baseRecords[i].text })),
-      {
-        targetFsPath: uriToFsPath(normTarget),
-        workspaceDir: wsDir,
-        warn: (message) => notify('window/logMessage', { type: 2, message: `Dew LSP: ${message}` }),
-        engine: dew,
-      },
-    );
+    const baseKeyParts = new Array(baseRecords.length);
+    for (let i = 0; i < baseRecords.length; i += 1) {
+      baseKeyParts[i] = baseRecords[i].key;
+    }
+    const baseLookupKey = `${baseKeyParts.join('|')}\0${wsDir || ''}`;
+    const warmBase = baseProjectCache.get(baseLookupKey);
+    if (warmBase && (now - warmBase.checkedAt) < FS_CACHE_TTL_MS) {
+      const warmProj = cacheGetProject(warmBase.cacheKey);
+      if (warmProj) {
+        baseProjectCache.delete(baseLookupKey);
+        baseProjectCache.set(baseLookupKey, warmBase);
+        return { ...warmProj, targetIndex };
+      }
+      baseProjectCache.delete(baseLookupKey);
+    }
+    const targetFsPath = uriToFsPath(normTarget);
+    const cachedStdlibDir = getCachedStdlibDir(targetFsPath, wsDir, now);
+    const stdlibPaths = cachedStdlibDir
+      ? resolveStdlibFiles(
+          baseUris.map((u, i) => ({ uri: u, key: baseRecords[i].key, fsPath: uriToFsPath(u), text: baseRecords[i].text })),
+          {
+            targetFsPath,
+            workspaceDir: wsDir,
+            stdlibDir: cachedStdlibDir,
+            warn: (message) => notify('window/logMessage', { type: 2, message: `Dew LSP: ${message}` }),
+            engine: dew,
+          },
+        )
+      : [];
     const uris = [...baseUris];
     const records = [...baseRecords];
     const uriSet = new Set(uris);
@@ -999,6 +1087,12 @@ export function createLanguageService(dew, notify = () => {}) {
       keyParts[i] = records[i].key;
     }
     const cacheKey = keyParts.join('|');
+    if (baseProjectCache.has(baseLookupKey)) baseProjectCache.delete(baseLookupKey);
+    baseProjectCache.set(baseLookupKey, { cacheKey, checkedAt: now });
+    if (baseProjectCache.size > MAX_PROJECT_CACHE) {
+      const oldest = baseProjectCache.keys().next().value;
+      baseProjectCache.delete(oldest);
+    }
     const cached = cacheGetProject(cacheKey);
     if (cached) {
       return { ...cached, targetIndex };
@@ -1058,13 +1152,17 @@ export function createLanguageService(dew, notify = () => {}) {
     for (let i = offset; i + 6 < end; i += 7) {
       if (expectedFileIdx !== null && raw[i] !== expectedFileIdx) continue;
       const [codeStr, message] = getDiagnosticMeta(dew, raw[i + 6]);
-      out.push({
+      const diag = {
         range: makeRange(raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4]),
         severity: raw[i + 5],
         code: codeStr,
         source: 'dewdrop',
         message,
-      });
+      };
+      if (codeStr === 'W002' || codeStr === 'W003' || codeStr === 'W004' || codeStr === 'W005') {
+        diag.tags = [1];
+      }
+      out.push(diag);
     }
     return out;
   }
@@ -1787,6 +1885,9 @@ export function createLanguageService(dew, notify = () => {}) {
     switch (method) {
       case 'initialize':
         workspaceRootUri = params?.rootUri || params?.workspaceFolders?.[0]?.uri || null;
+        stdlibDirCache.clear();
+        stdlibClosureCache.clear();
+        baseProjectCache.clear();
         return {
           capabilities: {
             positionEncoding: 'utf-16',
@@ -2005,10 +2106,13 @@ export function createLanguageService(dew, notify = () => {}) {
           const name = params.fileName || 'input.dew';
           virtualFiles[name] = params.source;
           fileArgs.push(name);
-          const extraStdlib = resolveStdlibFiles(
-            [{ fsPath: null, text: params.source }],
-            { workspaceDir, engine: dew },
-          );
+          const cachedStdlibDir = getCachedStdlibDir(null, workspaceDir, Date.now());
+          const extraStdlib = cachedStdlibDir
+            ? resolveStdlibFiles(
+                [{ fsPath: null, text: params.source }],
+                { workspaceDir, stdlibDir: cachedStdlibDir, engine: dew },
+              )
+            : [];
           for (const sp of extraStdlib) {
             try {
               const vname = `stdlib/${path.basename(sp)}`;
@@ -2105,6 +2209,13 @@ export async function startStdioServer(explicitModulePath) {
           }
           chunks = [buf];
           break;
+        }
+        if (headerEnd > MAX_HEADER_BYTES) {
+          chunks = [];
+          bufferedBytes = 0;
+          framingFailed = true;
+          send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'LSP header exceeds maximum allowed size' } });
+          return;
         }
         const headerText = buf.subarray(0, headerEnd).toString('ascii');
         const rest = buf.subarray(headerEnd + 4);

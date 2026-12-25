@@ -53,24 +53,12 @@ fn el_is_valid_align(al: U64) -> Bool {
 
 fn el_pread_exact(fd: U32, file_off: U64, byte_len: U32, out: &Array<U8>) -> Bool {
     bp_clear(out);
-    if byte_len > EL_MAX_BUF_BYTES { return false; }
-    if file_off > 9223372036854775807u64 { return false; }
-    var done = 0u32;
-    while done < byte_len {
-        invariant done <= byte_len
-        decreases byte_len - done
-        let rem = byte_len - done;
-        let want = if rem < 262144u32 { rem } else { 262144u32 };
-        let got = rt_fs_pread(fd, out, want, file_off + u64_from_u32(done));
-        if got <= 0 { return false; }
-        let got_u = reinterpret::<U32>(got);
-        if got_u > want { return false; }
-        let next_done = done + got_u;
-        if next_done <= done { return false; }
-        if next_done > byte_len { return false; }
-        done = next_done;
+    if byte_len == 0u32 {
+        prove byte_len == 0u32
+        return el_pread_append(fd, file_off, 0u32, out);
     }
-    true
+    prove byte_len >= 1u32
+    el_pread_append(fd, file_off, byte_len, out)
 }
 
 fn el_pread_append(fd: U32, file_off: U64, byte_len: U32, out: &Array<U8>) -> Bool {
@@ -283,14 +271,8 @@ fn el_slices_cmp(pool: &Array<U8>, a_off: U32, a_len: U32, b_off: U32, b_len: U3
 }
 
 fn el_hash_slice(buf: &Array<U8>, off: U32, len: U32) -> U32 {
-    var h = 2166136261u32;
-    var i = 0u32;
-    while i < len {
-        invariant i <= len
-        decreases len - i
-        h = (h ^ u32_from_u8(buf[off + i])) * 16777619u32;
-        i = i + 1u32;
-    }
+    returns(r => r != 0u32)
+    let h = cli_fnv1a_slice(buf, off, len);
     if h == 0u32 { 1u32 } else { h }
 }
 
@@ -778,60 +760,146 @@ fn el_classify_ds_symbol(strtab: &Array<U8>, off: U32, len: U32) -> U32 {
     134217728u32
 }
 
-// `machine_and_flags`: low 16 bits = e_machine, bit 16 = compiler_host.
-pub fn el_inspect_object_streaming(obj_path: &Array<U8>, machine_and_flags: U32) -> U32 {
-    let machine = machine_and_flags & 65535u32;
-    let compiler_host = (machine_and_flags & 65536u32) != 0u32;
+// Shared streaming ELF64 header + section header table + optional .shstrtab opener.
+// `want_type_mach`: low 32 = expected e_type (1=ET_REL, 2=ET_EXEC), high 32 = expected e_machine (0 = any).
+// Writes meta = [fd, shentsize, shnum, shstrndx, e_flags] on success (returns 0 with fd left open).
+// Error codes (fd already closed):
+//   -4 = cannot open file
+//   -3 = ar archive / e_type or e_machine mismatch / invalid shdr counts (fallback)
+//   -2 = invalid ELF64 magic/class/endianness
+//   -1 = pread / size-cap I/O failure
+pub fn el_open_elf64_shdrs_typed(
+    obj_path: &Array<U8>,
+    want_type_mach: U64,
+    need_shstr: Bool,
+    sh_bytes: &Array<U8>,
+    shstr: &Array<U8>,
+    meta: &Array<U32>
+) -> I32 {
+    returns(r => r >= -4 && r <= 0)
+    let want_type = u32_low(want_type_mach);
+    let machine = u32_high(want_type_mach);
     let fd_res = el_open_read(obj_path);
-    if fd_res < 0i64 { return 16u32; }
+    if fd_res < 0i64 { return -4; }
     let fd = u32_low(reinterpret::<U64>(fd_res));
 
     let hdr: Array<U8> = [];
     if !el_pread_exact(fd, 0u64, 64u32, &hdr) {
         let _ = rt_fs_close(fd);
-        return 16u32;
+        return -1;
+    }
+    if hdr[0u32] == 33u8 && hdr[1u32] == 60u8 && hdr[2u32] == 97u8 && hdr[3u32] == 114u8 {
+        let _ = rt_fs_close(fd);
+        return -3;
     }
     if hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
-        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 16u32)) != 1u32 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 18u32)) != machine {
+        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 {
         let _ = rt_fs_close(fd);
-        return 16u32;
+        return -2;
+    }
+    let e_type = u32_from_u16(bp_get_u16_le(&hdr, 16u32));
+    let e_mach = u32_from_u16(bp_get_u16_le(&hdr, 18u32));
+    let e_flags = bp_read_u32_le(&hdr, 48u32);
+    if e_type != want_type || (machine != 0u32 && e_mach != machine) {
+        let _ = rt_fs_close(fd);
+        return -3;
     }
 
     let shoff = bp_read_u64_le(&hdr, 40u32);
     let shentsize = u32_from_u16(bp_get_u16_le(&hdr, 58u32));
     let shnum = u32_from_u16(bp_get_u16_le(&hdr, 60u32));
     let shstrndx = u32_from_u16(bp_get_u16_le(&hdr, 62u32));
-    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
+    if shentsize < 64u32 || shnum == 0u32 || (need_shstr && (shstrndx >= shnum || shstrndx == 65535u32)) {
         let _ = rt_fs_close(fd);
-        return 16u32;
+        return -3;
     }
+    if !el_pread_exact(fd, shoff, shnum * shentsize, sh_bytes) {
+        let _ = rt_fs_close(fd);
+        return -1;
+    }
+    if need_shstr {
+        let shstr_e = shstrndx * shentsize;
+        let shstr_off = bp_read_u64_le(sh_bytes, shstr_e + 24u32);
+        let shstr_sz64 = bp_read_u64_le(sh_bytes, shstr_e + 32u32);
+        if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
+            let _ = rt_fs_close(fd);
+            return -1;
+        }
+        let shstr_sz = u32_low(shstr_sz64);
+        bp_clear(shstr);
+        if shstr_sz > 0u32 && !el_pread_exact(fd, shstr_off, shstr_sz, shstr) {
+            let _ = rt_fs_close(fd);
+            return -1;
+        }
+    }
+    meta.clear();
+    meta.push(fd);
+    meta.push(shentsize);
+    meta.push(shnum);
+    meta.push(shstrndx);
+    meta.push(e_flags);
+    0
+}
 
+fn el_open_elf64_shdrs(
+    obj_path: &Array<U8>,
+    machine: U32,
+    need_shstr: Bool,
+    sh_bytes: &Array<U8>,
+    shstr: &Array<U8>,
+    meta: &Array<U32>
+) -> I32 {
+    returns(r => r >= -4 && r <= 0)
+    el_open_elf64_shdrs_typed(obj_path, u32_pair(1u32, machine), need_shstr, sh_bytes, shstr, meta)
+}
+
+// Shared helper to pread .symtab and its linked .strtab from an already-loaded section table.
+// `sym_info`: [sym_off, sym_sz, sym_link].
+// Returns: 1 = loaded cleanly, 0 = no usable symtab, -1 = cap/read failure.
+fn el_pread_symtab_and_strtab(
+    fd: U32,
+    sh_bytes: &Array<U8>,
+    shentsize_shnum: U64,
+    sym_info: &Array<U64>,
+    symtab: &Array<U8>,
+    strtab: &Array<U8>
+) -> I32 {
+    returns(r => r >= -1 && r <= 1)
+    let shentsize = u32_low(shentsize_shnum);
+    let shnum = u32_high(shentsize_shnum);
+    if sym_info.length < 3u32 { return 0; }
+    let sym_off = sym_info[0u32];
+    let sym_sz = u32_low(sym_info[1u32]);
+    let sym_link = u32_low(sym_info[2u32]);
+    if sym_sz < 24u32 || sym_link >= shnum { return 0; }
+    let str_e = sym_link * shentsize;
+    let str_off = bp_read_u64_le(sh_bytes, str_e + 24u32);
+    let str_sz64 = bp_read_u64_le(sh_bytes, str_e + 32u32);
+    if !el_u64_fits_cap(str_sz64, EL_MAX_BUF_BYTES) { return -1; }
+    let str_sz = u32_low(str_sz64);
+    if !el_pread_exact(fd, str_off, str_sz, strtab) ||
+        !el_pread_exact(fd, sym_off, sym_sz, symtab) {
+        return -1;
+    }
+    1
+}
+
+// `machine_and_flags`: low 16 bits = e_machine, bit 16 = compiler_host.
+pub fn el_inspect_object_streaming(obj_path: &Array<U8>, machine_and_flags: U32) -> U32 {
+    let machine = machine_and_flags & 65535u32;
+    let compiler_host = (machine_and_flags & 65536u32) != 0u32;
     let sh_bytes: Array<U8> = [];
-    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
-        let _ = rt_fs_close(fd);
-        return 16u32;
-    }
-
-    let shstr_e = shstrndx * shentsize;
-    let shstr_off = bp_read_u64_le(&sh_bytes, shstr_e + 24u32);
-    let shstr_sz64 = bp_read_u64_le(&sh_bytes, shstr_e + 32u32);
-    if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return 16u32;
-    }
-    let shstr_sz = u32_low(shstr_sz64);
     let shstr: Array<U8> = [];
-    if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) {
-        let _ = rt_fs_close(fd);
+    let meta: Array<U32> = [];
+    if el_open_elf64_shdrs(obj_path, machine, true, &sh_bytes, &shstr, &meta) != 0 {
         return 16u32;
     }
+    let fd = meta[0u32];
+    let shentsize = meta[1u32];
+    let shnum = meta[2u32];
 
     var out = 0u32;
-    var sym_off = 0u64;
-    var sym_sz = 0u32;
-    var sym_link = 0u32;
+    let sym_info: Array<U64> = [0u64, 0u64, 0u64];
     var ext_off = 0u64;
     var ext_sz = 0u32;
     var i = 0u32;
@@ -862,14 +930,14 @@ pub fn el_inspect_object_streaming(obj_path: &Array<U8>, machine_and_flags: U32)
             out = out | 4u32;
         }
         if sh_type == 2u32 { // SHT_SYMTAB
-            sym_off = bp_read_u64_le(&sh_bytes, e + 24u32);
+            sym_info[0u32] = bp_read_u64_le(&sh_bytes, e + 24u32);
             let sym_sz64 = bp_read_u64_le(&sh_bytes, e + 32u32);
             if !el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
                 let _ = rt_fs_close(fd);
                 return 16u32;
             }
-            sym_sz = u32_low(sym_sz64);
-            sym_link = bp_read_u32_le(&sh_bytes, e + 40u32);
+            sym_info[1u32] = sym_sz64;
+            sym_info[2u32] = u64_from_u32(bp_read_u32_le(&sh_bytes, e + 40u32));
         }
         i = i + 1u32;
     }
@@ -885,23 +953,15 @@ pub fn el_inspect_object_streaming(obj_path: &Array<U8>, machine_and_flags: U32)
         }
     }
 
-    if sym_sz >= 24u32 && sym_link < shnum {
-        let str_e = sym_link * shentsize;
-        let str_off = bp_read_u64_le(&sh_bytes, str_e + 24u32);
-        let str_sz64 = bp_read_u64_le(&sh_bytes, str_e + 32u32);
-        if !el_u64_fits_cap(str_sz64, EL_MAX_BUF_BYTES) {
-            let _ = rt_fs_close(fd);
-            return 16u32;
-        }
-        let str_sz = u32_low(str_sz64);
-        let strtab: Array<U8> = [];
-        let symtab: Array<U8> = [];
-        if !el_pread_exact(fd, str_off, str_sz, &strtab) ||
-            !el_pread_exact(fd, sym_off, sym_sz, &symtab) {
-            let _ = rt_fs_close(fd);
-            return 16u32;
-        }
-        let nsyms = sym_sz / 24u32;
+    let strtab: Array<U8> = [];
+    let symtab: Array<U8> = [];
+    let sym_rc = el_pread_symtab_and_strtab(fd, &sh_bytes, u32_pair(shentsize, shnum), &sym_info, &symtab, &strtab);
+    if sym_rc < 0 {
+        let _ = rt_fs_close(fd);
+        return 16u32;
+    }
+    if sym_rc == 1 {
+        let nsyms = symtab.length / 24u32;
         var saw_spawn = false;
         var saw_join = false;
         if nsyms >= 1u32 {
@@ -955,46 +1015,15 @@ pub fn el_read_section_streaming_status(
     out: &Array<U8>
 ) -> I32 {
     returns(r => r >= -1 && r <= 1)
-    let fd_res = el_open_read(obj_path);
-    if fd_res < 0i64 { return 0; }
-    let fd = u32_low(reinterpret::<U64>(fd_res));
-
-    let hdr: Array<U8> = [];
-    if !el_pread_exact(fd, 0u64, 64u32, &hdr) ||
-        hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
-        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 16u32)) != 1u32 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 18u32)) != machine {
-        let _ = rt_fs_close(fd);
-        return 0;
-    }
-
-    let shoff = bp_read_u64_le(&hdr, 40u32);
-    let shentsize = u32_from_u16(bp_get_u16_le(&hdr, 58u32));
-    let shnum = u32_from_u16(bp_get_u16_le(&hdr, 60u32));
-    let shstrndx = u32_from_u16(bp_get_u16_le(&hdr, 62u32));
-    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
-        let _ = rt_fs_close(fd);
-        return 0;
-    }
     let sh_bytes: Array<U8> = [];
-    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
-        let _ = rt_fs_close(fd);
-        return 0;
-    }
-    let shstr_e = shstrndx * shentsize;
-    let shstr_off = bp_read_u64_le(&sh_bytes, shstr_e + 24u32);
-    let shstr_sz64 = bp_read_u64_le(&sh_bytes, shstr_e + 32u32);
-    if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return 0;
-    }
-    let shstr_sz = u32_low(shstr_sz64);
     let shstr: Array<U8> = [];
-    if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) {
-        let _ = rt_fs_close(fd);
+    let meta: Array<U32> = [];
+    if el_open_elf64_shdrs(obj_path, machine, true, &sh_bytes, &shstr, &meta) != 0 {
         return 0;
     }
+    let fd = meta[0u32];
+    let shentsize = meta[1u32];
+    let shnum = meta[2u32];
 
     var i = 0u32;
     while i < shnum {
@@ -1038,46 +1067,16 @@ pub fn el_read_section_streaming(
 // (undefined `dd_*`/`ds_*` symbol or `.dew.extern` section). Used to detect default-256 Dew
 // objects that omit `.dew.caps`.
 pub fn el_is_dew_checked_object(obj_path: &Array<U8>, machine: U32) -> Bool {
-    let fd_res = el_open_read(obj_path);
-    if fd_res < 0i64 { return false; }
-    let fd = u32_low(reinterpret::<U64>(fd_res));
-    let hdr: Array<U8> = [];
-    if !el_pread_exact(fd, 0u64, 64u32, &hdr) ||
-        hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
-        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 16u32)) != 1u32 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 18u32)) != machine {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
-    let shoff = bp_read_u64_le(&hdr, 40u32);
-    let shentsize = u32_from_u16(bp_get_u16_le(&hdr, 58u32));
-    let shnum = u32_from_u16(bp_get_u16_le(&hdr, 60u32));
-    let shstrndx = u32_from_u16(bp_get_u16_le(&hdr, 62u32));
-    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
     let sh_bytes: Array<U8> = [];
-    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
-    let shstr_e = shstrndx * shentsize;
-    let shstr_off = bp_read_u64_le(&sh_bytes, shstr_e + 24u32);
-    let shstr_sz64 = bp_read_u64_le(&sh_bytes, shstr_e + 32u32);
-    if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
     let shstr: Array<U8> = [];
-    if !el_pread_exact(fd, shstr_off, u32_low(shstr_sz64), &shstr) {
-        let _ = rt_fs_close(fd);
+    let meta: Array<U32> = [];
+    if el_open_elf64_shdrs(obj_path, machine, true, &sh_bytes, &shstr, &meta) != 0 {
         return false;
     }
-    var sym_off = 0u64;
-    var sym_sz = 0u32;
-    var sym_link = 0u32;
+    let fd = meta[0u32];
+    let shentsize = meta[1u32];
+    let shnum = meta[2u32];
+    let sym_info: Array<U64> = [0u64, 0u64, 0u64];
     var i = 0u32;
     while i < shnum {
         invariant i <= shnum
@@ -1091,44 +1090,36 @@ pub fn el_is_dew_checked_object(obj_path: &Array<U8>, machine: U32) -> Bool {
             return true;
         }
         if sh_type == 2u32 {
-            sym_off = bp_read_u64_le(&sh_bytes, e + 24u32);
             let sym_sz64 = bp_read_u64_le(&sh_bytes, e + 32u32);
             if el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
-                sym_sz = u32_low(sym_sz64);
-                sym_link = bp_read_u32_le(&sh_bytes, e + 40u32);
+                sym_info[0u32] = bp_read_u64_le(&sh_bytes, e + 24u32);
+                sym_info[1u32] = sym_sz64;
+                sym_info[2u32] = u64_from_u32(bp_read_u32_le(&sh_bytes, e + 40u32));
             }
         }
         i = i + 1u32;
     }
-    if sym_sz >= 24u32 && sym_link < shnum {
-        let str_e = sym_link * shentsize;
-        let str_off = bp_read_u64_le(&sh_bytes, str_e + 24u32);
-        let str_sz64 = bp_read_u64_le(&sh_bytes, str_e + 32u32);
-        if el_u64_fits_cap(str_sz64, EL_MAX_BUF_BYTES) {
-            let strtab: Array<U8> = [];
-            let symtab: Array<U8> = [];
-            if el_pread_exact(fd, str_off, u32_low(str_sz64), &strtab) &&
-                el_pread_exact(fd, sym_off, sym_sz, &symtab) {
-                let nsyms = sym_sz / 24u32;
-                if nsyms >= 1u32 {
-                    var si = 1u32;
-                    while si < nsyms {
-                        invariant si <= nsyms
-                        decreases nsyms - si
-                        let so = si * 24u32;
-                        let st_shndx = u32_from_u16(bp_get_u16_le(&symtab, so + 6u32));
-                        if st_shndx == 0u32 {
-                            let st_name = bp_read_u32_le(&symtab, so);
-                            let slen = el_cstr_len(&strtab, st_name);
-                            if el_slice_starts_with(&strtab, st_name, slen, "dd_") ||
-                                el_slice_starts_with(&strtab, st_name, slen, "ds_") {
-                                let _ = rt_fs_close(fd);
-                                return true;
-                            }
-                        }
-                        si = si + 1u32;
+    let strtab: Array<U8> = [];
+    let symtab: Array<U8> = [];
+    if el_pread_symtab_and_strtab(fd, &sh_bytes, u32_pair(shentsize, shnum), &sym_info, &symtab, &strtab) == 1 {
+        let nsyms = symtab.length / 24u32;
+        if nsyms >= 1u32 {
+            var si = 1u32;
+            while si < nsyms {
+                invariant si <= nsyms
+                decreases nsyms - si
+                let so = si * 24u32;
+                let st_shndx = u32_from_u16(bp_get_u16_le(&symtab, so + 6u32));
+                if st_shndx == 0u32 {
+                    let st_name = bp_read_u32_le(&symtab, so);
+                    let slen = el_cstr_len(&strtab, st_name);
+                    if el_slice_starts_with(&strtab, st_name, slen, "dd_") ||
+                        el_slice_starts_with(&strtab, st_name, slen, "ds_") {
+                        let _ = rt_fs_close(fd);
+                        return true;
                     }
                 }
+                si = si + 1u32;
             }
         }
     }
@@ -1142,50 +1133,18 @@ pub fn el_read_global_text_funcs_streaming(
     machine: U32,
     out_packed: &Array<U8>
 ) -> Bool {
-    let fd_res = el_open_read(obj_path);
-    if fd_res < 0i64 { return false; }
-    let fd = u32_low(reinterpret::<U64>(fd_res));
-
-    let hdr: Array<U8> = [];
-    if !el_pread_exact(fd, 0u64, 64u32, &hdr) ||
-        hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
-        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 16u32)) != 1u32 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 18u32)) != machine {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
-
-    let shoff = bp_read_u64_le(&hdr, 40u32);
-    let shentsize = u32_from_u16(bp_get_u16_le(&hdr, 58u32));
-    let shnum = u32_from_u16(bp_get_u16_le(&hdr, 60u32));
-    let shstrndx = u32_from_u16(bp_get_u16_le(&hdr, 62u32));
-    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
     let sh_bytes: Array<U8> = [];
-    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
-    let shstr_e = shstrndx * shentsize;
-    let shstr_off = bp_read_u64_le(&sh_bytes, shstr_e + 24u32);
-    let shstr_sz64 = bp_read_u64_le(&sh_bytes, shstr_e + 32u32);
-    if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
     let shstr: Array<U8> = [];
-    if !el_pread_exact(fd, shstr_off, u32_low(shstr_sz64), &shstr) {
-        let _ = rt_fs_close(fd);
+    let meta: Array<U32> = [];
+    if el_open_elf64_shdrs(obj_path, machine, true, &sh_bytes, &shstr, &meta) != 0 {
         return false;
     }
+    let fd = meta[0u32];
+    let shentsize = meta[1u32];
+    let shnum = meta[2u32];
 
     let is_code_sec: Array<U8> = [];
-    var sym_off = 0u64;
-    var sym_sz = 0u32;
-    var sym_link = 0u32;
+    let sym_info: Array<U64> = [0u64, 0u64, 0u64];
     var i = 0u32;
     while i < shnum {
         invariant i <= shnum
@@ -1201,38 +1160,25 @@ pub fn el_read_global_text_funcs_streaming(
             is_code_sec.push(0u8);
         }
         if sh_type == 2u32 {
-            sym_off = bp_read_u64_le(&sh_bytes, e + 24u32);
             let sym_sz64 = bp_read_u64_le(&sh_bytes, e + 32u32);
             if !el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
                 let _ = rt_fs_close(fd);
                 return false;
             }
-            sym_sz = u32_low(sym_sz64);
-            sym_link = bp_read_u32_le(&sh_bytes, e + 40u32);
+            sym_info[0u32] = bp_read_u64_le(&sh_bytes, e + 24u32);
+            sym_info[1u32] = sym_sz64;
+            sym_info[2u32] = u64_from_u32(bp_read_u32_le(&sh_bytes, e + 40u32));
         }
         i = i + 1u32;
     }
-    if sym_sz < 24u32 || sym_link >= shnum {
-        let _ = rt_fs_close(fd);
-        return true;
-    }
-    let str_e = sym_link * shentsize;
-    let str_off = bp_read_u64_le(&sh_bytes, str_e + 24u32);
-    let str_sz64 = bp_read_u64_le(&sh_bytes, str_e + 32u32);
-    if !el_u64_fits_cap(str_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
     let symtab: Array<U8> = [];
     let strtab: Array<U8> = [];
-    if !el_pread_exact(fd, sym_off, sym_sz, &symtab) ||
-        !el_pread_exact(fd, str_off, u32_low(str_sz64), &strtab) {
-        let _ = rt_fs_close(fd);
-        return false;
-    }
+    let sym_rc = el_pread_symtab_and_strtab(fd, &sh_bytes, u32_pair(shentsize, shnum), &sym_info, &symtab, &strtab);
     let _ = rt_fs_close(fd);
+    if sym_rc < 0 { return false; }
+    if sym_rc == 0 { return true; }
 
-    let nsyms = sym_sz / 24u32;
+    let nsyms = symtab.length / 24u32;
     let name_buf: Array<U8> = [];
     if nsyms >= 1u32 {
         var si = 1u32;
@@ -1261,77 +1207,43 @@ pub fn el_read_global_text_funcs_streaming(
 // Returns: 0 = ok (ELF64 ET_REL), 2 = not ET_REL (e.g. .a archive or .so -> use nm), 1 = error.
 pub fn el_elf_defined_globals_streaming(obj_path: &Array<U8>, out_packed: &Array<U8>) -> I32 {
     returns(r => r >= 0 && r <= 2)
-    let fd_res = el_open_read(obj_path);
-    if fd_res < 0i64 { return 1; }
-    let fd = u32_low(reinterpret::<U64>(fd_res));
-
-    let hdr: Array<U8> = [];
-    if !el_pread_exact(fd, 0u64, 64u32, &hdr) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
-    if hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
-        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
-        u32_from_u16(bp_get_u16_le(&hdr, 16u32)) != 1u32 {
-        let _ = rt_fs_close(fd);
-        return 2;
-    }
-
-    let shoff = bp_read_u64_le(&hdr, 40u32);
-    let shentsize = u32_from_u16(bp_get_u16_le(&hdr, 58u32));
-    let shnum = u32_from_u16(bp_get_u16_le(&hdr, 60u32));
-    if shentsize < 64u32 || shnum == 0u32 {
-        let _ = rt_fs_close(fd);
-        return 2;
-    }
     let sh_bytes: Array<U8> = [];
-    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
+    let shstr: Array<U8> = [];
+    let meta: Array<U32> = [];
+    let orc = el_open_elf64_shdrs(obj_path, 0u32, false, &sh_bytes, &shstr, &meta);
+    if orc == -2 || orc == -3 { return 2; }
+    if orc != 0 { return 1; }
+    let fd = meta[0u32];
+    let shentsize = meta[1u32];
+    let shnum = meta[2u32];
 
-    var sym_off = 0u64;
-    var sym_sz = 0u32;
-    var sym_link = 0u32;
+    let sym_info: Array<U64> = [0u64, 0u64, 0u64];
     var i = 0u32;
     while i < shnum {
         invariant i <= shnum
         decreases shnum - i
         let e = i * shentsize;
         if bp_read_u32_le(&sh_bytes, e + 4u32) == 2u32 {
-            sym_off = bp_read_u64_le(&sh_bytes, e + 24u32);
             let sym_sz64 = bp_read_u64_le(&sh_bytes, e + 32u32);
             if !el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
                 let _ = rt_fs_close(fd);
                 return 1;
             }
-            sym_sz = u32_low(sym_sz64);
-            sym_link = bp_read_u32_le(&sh_bytes, e + 40u32);
+            sym_info[0u32] = bp_read_u64_le(&sh_bytes, e + 24u32);
+            sym_info[1u32] = sym_sz64;
+            sym_info[2u32] = u64_from_u32(bp_read_u32_le(&sh_bytes, e + 40u32));
             break;
         }
         i = i + 1u32;
     }
-    if sym_sz < 24u32 || sym_link >= shnum {
-        let _ = rt_fs_close(fd);
-        return 0;
-    }
-    let str_e = sym_link * shentsize;
-    let str_off = bp_read_u64_le(&sh_bytes, str_e + 24u32);
-    let str_sz64 = bp_read_u64_le(&sh_bytes, str_e + 32u32);
-    if !el_u64_fits_cap(str_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
-    let str_sz = u32_low(str_sz64);
     let symtab: Array<U8> = [];
     let strtab: Array<U8> = [];
-    if !el_pread_exact(fd, sym_off, sym_sz, &symtab) || !el_pread_exact(fd, str_off, str_sz, &strtab) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
+    let sym_rc = el_pread_symtab_and_strtab(fd, &sh_bytes, u32_pair(shentsize, shnum), &sym_info, &symtab, &strtab);
     let _ = rt_fs_close(fd);
+    if sym_rc < 0 { return 1; }
+    if sym_rc == 0 { return 0; }
 
-    let nsyms = sym_sz / 24u32;
+    let nsyms = symtab.length / 24u32;
     let name_buf: Array<U8> = [];
     if nsyms >= 1u32 {
         var si = 1u32;
@@ -1397,67 +1309,25 @@ fn el_scan_headers(
     returns(r => r >= 0 && r <= 2)
     let machine = u32_low(machine_and_oi);
     let oi = u32_high(machine_and_oi);
-    let fd_res = el_open_read(obj_path);
-    if fd_res < 0i64 {
+    let sh_bytes: Array<U8> = [];
+    let shstr: Array<U8> = [];
+    let meta: Array<U32> = [];
+    let orc = el_open_elf64_shdrs(obj_path, machine, true, &sh_bytes, &shstr, &meta);
+    if orc == -4 {
         ca_err_detail("dew link", "cannot open object: ", obj_path);
         return 1;
     }
-    let fd = u32_low(reinterpret::<U64>(fd_res));
-
-    let hdr: Array<U8> = [];
-    if !el_pread_exact(fd, 0u64, 64u32, &hdr) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
-    // Ar archive ("!<arch>\n") -> fallback to lld.
-    if hdr[0u32] == 33u8 && hdr[1u32] == 60u8 && hdr[2u32] == 97u8 && hdr[3u32] == 114u8 {
-        let _ = rt_fs_close(fd);
-        return 2;
-    }
-    if hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
-        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 {
-        let _ = rt_fs_close(fd);
+    if orc == -2 {
         ca_err_detail("dew link", "invalid ELF64 header: ", obj_path);
         return 1;
     }
-    let e_type = u32_from_u16(bp_get_u16_le(&hdr, 16u32));
-    let e_mach = u32_from_u16(bp_get_u16_le(&hdr, 18u32));
-    let e_flags = bp_read_u32_le(&hdr, 48u32);
-    if e_type != 1u32 || e_mach != machine {
-        let _ = rt_fs_close(fd);
-        return 2;
-    }
-
-    let shoff = bp_read_u64_le(&hdr, 40u32);
-    let shentsize = u32_from_u16(bp_get_u16_le(&hdr, 58u32));
-    let shnum = u32_from_u16(bp_get_u16_le(&hdr, 60u32));
-    let shstrndx = u32_from_u16(bp_get_u16_le(&hdr, 62u32));
-    if shnum == 0u32 || shentsize < 64u32 || shstrndx >= shnum || shstrndx == 65535u32 {
-        let _ = rt_fs_close(fd);
-        return 2;
-    }
-
-    let sh_bytes: Array<U8> = [];
-    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
-
-    let shstr_e = shstrndx * shentsize;
-    let shstr_off = bp_read_u64_le(&sh_bytes, shstr_e + 24u32);
-    let shstr_sz64 = bp_read_u64_le(&sh_bytes, shstr_e + 32u32);
-    if !el_u64_fits_cap(shstr_sz64, EL_MAX_BUF_BYTES) {
-        let _ = rt_fs_close(fd);
-        return 1;
-    }
-    let shstr_sz = u32_low(shstr_sz64);
-    let shstr: Array<U8> = [];
-    if shstr_sz > 0u32 {
-        if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) {
-            let _ = rt_fs_close(fd);
-            return 1;
-        }
-    }
+    if orc == -3 { return 2; }
+    if orc != 0 { return 1; }
+    let fd = meta[0u32];
+    let shentsize = meta[1u32];
+    let shnum = meta[2u32];
+    let shstrndx = meta[3u32];
+    let e_flags = meta[4u32];
 
     let sec_base = sec_tab.length / 9u32;
     let ob = oi * 7u32;
@@ -2021,6 +1891,8 @@ fn el_check_undefined(machine: U32, pool: &Array<U8>, sym_tab: &Array<U32>) -> B
     var missing = 0u32;
     var gi = 0u32;
     while gi < nsyms {
+        invariant gi <= nsyms
+        decreases nsyms - gi
         let base = gi * 12u32;
         let st = sym_tab[base + 2u32];
         let wf = sym_tab[base + 5u32];
@@ -2295,33 +2167,36 @@ fn el_bm_align_seg(state: &Array<U64>, page_size: U64, ovf: &Array<U32>) -> Bool
     ovf[0u32] == 0u32
 }
 
-fn el_compute_layout_bare_metal(
-    machine: U32,
+fn el_place_sec_mode(
+    sec_tab: &Array<U64>,
+    si: U32,
+    std_base: U64,
+    state: &Array<U64>,
+    ovf: &Array<U32>
+) -> Bool {
+    if std_base == 0u64 {
+        prove std_base == 0u64
+        el_bm_place_sec(sec_tab, si, state, ovf)
+    } else {
+        prove std_base != 0u64
+        el_std_place_sec(sec_tab, si, std_base, state, ovf)
+    }
+}
+
+fn el_place_rx_sections(
     sec_tab: &Array<U64>,
     pool: &Array<U8>,
-    sym_tab: &Array<U32>,
-    ctx: &Array<U64>
+    std_base: U64,
+    state: &Array<U64>,
+    ovf: &Array<U32>
 ) -> Bool {
-    let page_size = 4096u64;
-    let text_base = if (ctx[57u32] & 2u64) != 0u64 { ctx[58u32] } else { 2097152u64 };
-    let want_build_id = ctx[32u32] != 0u64;
     let nsecs = sec_tab.length / 9u32;
-    let got_count = u32_low(ctx[25u32]);
-    let ovf: Array<U32> = [0u32];
-    let state: Array<U64> = [text_base, 4096u64]; // [cur_vaddr, cur_off]
-
-    // 1. RX segment: strictly starts at text_base (p_offset = 0x1000, headers stay outside PT_LOAD).
-    //    Order: bucket 15 (.text.boot) -> bucket 16 (.text.boot.* sorted) ->
-    //           bucket 2 (.text.locality.* sorted) -> bucket 3 (.text).
-    let rx_vaddr = state[0u32];
-    let rx_off = state[1u32];
-
     var si = 0u32;
     while si < nsecs {
         invariant si <= nsecs
         decreases nsecs - si
         if u32_high(sec_tab[si * 9u32]) == 15u32 {
-            if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+            if !el_place_sec_mode(sec_tab, si, std_base, state, ovf) { return false; }
         }
         si = si + 1u32;
     }
@@ -2345,7 +2220,7 @@ fn el_compute_layout_bare_metal(
     while li < boot_len {
         invariant li <= boot_len
         decreases boot_len - li
-        if !el_bm_place_sec(sec_tab, boot_sub[li], &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+        if !el_place_sec_mode(sec_tab, boot_sub[li], std_base, state, ovf) { return false; }
         li = li + 1u32;
     }
     let loc_len = loc_list.length;
@@ -2353,7 +2228,7 @@ fn el_compute_layout_bare_metal(
     while li < loc_len {
         invariant li <= loc_len
         decreases loc_len - li
-        if !el_bm_place_sec(sec_tab, loc_list[li], &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+        if !el_place_sec_mode(sec_tab, loc_list[li], std_base, state, ovf) { return false; }
         li = li + 1u32;
     }
     si = 0u32;
@@ -2361,17 +2236,108 @@ fn el_compute_layout_bare_metal(
         invariant si <= nsecs
         decreases nsecs - si
         if u32_high(sec_tab[si * 9u32]) == 3u32 {
-            if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+            if !el_place_sec_mode(sec_tab, si, std_base, state, ovf) { return false; }
         }
         si = si + 1u32;
     }
+    true
+}
+
+// Finalize defined symbol virtual addresses and place SHN_COMMON symbols into .bss.
+// `bss_state`: [cur_mem, bss_vaddr, has_bss(0|1)]. `max_al`: 4096 for bare-metal, 0 for unlimited.
+fn el_finalize_syms_common(
+    sec_tab: &Array<U64>,
+    sym_tab: &Array<U32>,
+    max_al: U64,
+    bss_state: &Array<U64>,
+    ovf: &Array<U32>
+) -> Bool {
+    if bss_state.length < 3u32 { return false; }
+    let nsyms = sym_tab.length / 12u32;
+    var cur_mem = bss_state[0u32];
+    var bss_vaddr = bss_state[1u32];
+    var has_bss = bss_state[2u32] != 0u64;
+    var gi = 0u32;
+    while gi < nsyms {
+        invariant gi <= nsyms
+        decreases nsyms - gi
+        let base = gi * 12u32;
+        let st = sym_tab[base + 2u32];
+        if st == 2u32 || st == 3u32 {
+            let def_si = sym_tab[base + 3u32];
+            let sv = el_checked_add_u64(sec_tab[def_si * 9u32 + 6u32], el_sym_get_val(sym_tab, gi), ovf);
+            if ovf[0u32] != 0u32 { return false; }
+            el_sym_set_val(sym_tab, gi, sv);
+        } else if st == 4u32 {
+            let al = el_sym_get_val(sym_tab, gi);
+            let sz = el_sym_get_size(sym_tab, gi);
+            if max_al != 0u64 && al > max_al {
+                ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
+                ovf[0u32] = 2u32;
+                return false;
+            }
+            cur_mem = el_checked_align_up_u64(cur_mem, if al == 0u64 { 1u64 } else { al }, ovf);
+            if ovf[0u32] != 0u32 { return false; }
+            if !has_bss && (max_al == 0u64 || sz > 0u64) { bss_vaddr = cur_mem; has_bss = true; }
+            el_sym_set_val(sym_tab, gi, cur_mem);
+            cur_mem = el_checked_add_u64(cur_mem, sz, ovf);
+            if ovf[0u32] != 0u32 { return false; }
+        }
+        gi = gi + 1u32;
+    }
+    bss_state[0u32] = cur_mem;
+    bss_state[1u32] = bss_vaddr;
+    bss_state[2u32] = if has_bss { 1u64 } else { 0u64 };
+    true
+}
+
+fn el_store_layout_ctx(ctx: &Array<U64>, v: &Array<U64>) -> Unit {
+    if v.length < 28u32 || ctx.length < 62u32 { return; }
+    var i = 0u32;
+    while i < 20u32 {
+        invariant i <= 20u32
+        decreases 20u32 - i
+        ctx[i] = v[i];
+        i = i + 1u32;
+    }
+    ctx[33u32] = v[20u32];
+    ctx[34u32] = v[21u32];
+    ctx[35u32] = v[22u32];
+    ctx[36u32] = v[23u32];
+    ctx[37u32] = v[24u32];
+    ctx[38u32] = v[25u32];
+    ctx[60u32] = v[26u32];
+    ctx[61u32] = v[27u32];
+}
+
+fn el_compute_layout_bare_metal(
+    machine: U32,
+    sec_tab: &Array<U64>,
+    pool: &Array<U8>,
+    sym_tab: &Array<U32>,
+    ctx: &Array<U64>
+) -> Bool {
+    let page_size = 4096u64;
+    let text_base = if (ctx[57u32] & 2u64) != 0u64 { ctx[58u32] } else { 2097152u64 };
+    let want_build_id = ctx[32u32] != 0u64;
+    let nsecs = sec_tab.length / 9u32;
+    let got_count = u32_low(ctx[25u32]);
+    let ovf: Array<U32> = [0u32];
+    let state: Array<U64> = [text_base, 4096u64]; // [cur_vaddr, cur_off]
+
+    // 1. RX segment: strictly starts at text_base (p_offset = 0x1000, headers stay outside PT_LOAD).
+    let rx_vaddr = state[0u32];
+    let rx_off = state[1u32];
+    if !el_place_rx_sections(sec_tab, pool, 0u64, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
     let rx_filesz = state[1u32] - rx_off;
     let has_rx = rx_filesz > 0u64;
 
     // 2. RO segment (optional, emitted only if .rodata / .eh_frame / build-id has bytes).
     var has_ro_content = want_build_id;
-    si = 0u32;
+    var si = 0u32;
     while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
         let bkt = u32_high(sec_tab[si * 9u32]);
         if (bkt == 1u32 || bkt == 14u32) && sec_tab[si * 9u32 + 4u32] > 0u64 {
             has_ro_content = true;
@@ -2394,10 +2360,7 @@ fn el_compute_layout_bare_metal(
     var has_eh = false;
 
     if has_ro_content {
-        if has_rx && !el_bm_align_seg(&state, page_size, &ovf) {
-            ca_err("dew link", "virtual address space overflow");
-            return false;
-        }
+        if has_rx && !el_bm_align_seg(&state, page_size, &ovf) { return el_bm_err_if_ovf(&ovf); }
         ro_vaddr = state[0u32];
         ro_off = state[1u32];
         if want_build_id {
@@ -2405,15 +2368,14 @@ fn el_compute_layout_bare_metal(
             build_id_off = state[1u32];
             state[0u32] = el_checked_add_u64(state[0u32], 36u64, &ovf);
             state[1u32] = el_checked_add_u64(state[1u32], 36u64, &ovf);
-            if ovf[0u32] != 0u32 {
-                ca_err("dew link", "virtual address space overflow");
-                return false;
-            }
+            if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
         }
         rodata_vaddr = state[0u32];
         rodata_off = state[1u32];
         si = 0u32;
         while si < nsecs {
+            invariant si <= nsecs
+            decreases nsecs - si
             if u32_high(sec_tab[si * 9u32]) == 1u32 {
                 if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
             }
@@ -2422,6 +2384,8 @@ fn el_compute_layout_bare_metal(
         rodata_sz = state[1u32] - rodata_off;
         si = 0u32;
         while si < nsecs {
+            invariant si <= nsecs
+            decreases nsecs - si
             let sb = si * 9u32;
             if u32_high(sec_tab[sb]) == 14u32 && sec_tab[sb + 4u32] > 0u64 {
                 if !has_eh {
@@ -2437,16 +2401,15 @@ fn el_compute_layout_bare_metal(
         if has_eh {
             state[0u32] = el_checked_add_u64(state[0u32], 4u64, &ovf);
             state[1u32] = el_checked_add_u64(state[1u32], 4u64, &ovf);
-            if ovf[0u32] != 0u32 {
-                ca_err("dew link", "virtual address space overflow");
-                return false;
-            }
+            if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
             eh_sz = state[1u32] - eh_off;
         }
         ro_filesz = state[1u32] - ro_off;
     } else {
         si = 0u32;
         while si < nsecs {
+            invariant si <= nsecs
+            decreases nsecs - si
             let sb = si * 9u32;
             if u32_high(sec_tab[sb]) == 1u32 {
                 sec_tab[sb + 6u32] = rodata_vaddr;
@@ -2462,6 +2425,8 @@ fn el_compute_layout_bare_metal(
     if !has_rw_content {
         si = 0u32;
         while si < nsecs {
+            invariant si <= nsecs
+            decreases nsecs - si
             let bkt = u32_high(sec_tab[si * 9u32]);
             if (bkt == 4u32 || bkt == 5u32) && sec_tab[si * 9u32 + 4u32] > 0u64 {
                 has_rw_content = true;
@@ -2472,10 +2437,7 @@ fn el_compute_layout_bare_metal(
     }
 
     if has_rw_content && (has_rx || has_ro_content) {
-        if !el_bm_align_seg(&state, page_size, &ovf) {
-            ca_err("dew link", "virtual address space overflow");
-            return false;
-        }
+        if !el_bm_align_seg(&state, page_size, &ovf) { return el_bm_err_if_ovf(&ovf); }
     }
     let rw_vaddr = state[0u32];
     let rw_off = state[1u32];
@@ -2483,6 +2445,8 @@ fn el_compute_layout_bare_metal(
     if has_rw_content {
         si = 0u32;
         while si < nsecs {
+            invariant si <= nsecs
+            decreases nsecs - si
             if u32_high(sec_tab[si * 9u32]) == 4u32 {
                 if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
             }
@@ -2491,6 +2455,8 @@ fn el_compute_layout_bare_metal(
     } else {
         si = 0u32;
         while si < nsecs {
+            invariant si <= nsecs
+            decreases nsecs - si
             let sb = si * 9u32;
             if u32_high(sec_tab[sb]) == 4u32 {
                 if u64_from_u32(u32_low(sec_tab[sb + 1u32])) > page_size {
@@ -2507,32 +2473,25 @@ fn el_compute_layout_bare_metal(
     var got_vaddr = state[0u32];
     var got_off = state[1u32];
     if got_count > 0u32 {
-        if !el_bm_align_seg(&state, 8u64, &ovf) {
-            ca_err("dew link", "virtual address space overflow");
-            return false;
-        }
+        if !el_bm_align_seg(&state, 8u64, &ovf) { return el_bm_err_if_ovf(&ovf); }
         got_vaddr = state[0u32];
         got_off = state[1u32];
         let got_bytes = u64_from_u32(got_count) * 8u64;
         state[0u32] = el_checked_add_u64(state[0u32], got_bytes, &ovf);
         state[1u32] = el_checked_add_u64(state[1u32], got_bytes, &ovf);
-        if ovf[0u32] != 0u32 {
-            ca_err("dew link", "virtual address space overflow");
-            return false;
-        }
+        if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
     }
     let rw_filesz = state[1u32] - rw_off;
     let data_end_vaddr = state[0u32];
 
     var cur_mem = if has_rw_content { el_checked_align_up_u64(data_end_vaddr, 8u64, &ovf) } else { data_end_vaddr };
-    if ovf[0u32] != 0u32 {
-        ca_err("dew link", "virtual address space overflow");
-        return false;
-    }
+    if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
     var bss_vaddr = cur_mem;
     var has_bss = false;
     si = 0u32;
     while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
         let sb = si * 9u32;
         if u32_high(sec_tab[sb]) == 5u32 {
             let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
@@ -2546,67 +2505,27 @@ fn el_compute_layout_bare_metal(
                 sec_tab[sb + 7u32] = state[1u32];
             } else {
                 cur_mem = el_checked_align_up_u64(cur_mem, al, &ovf);
-                if ovf[0u32] != 0u32 {
-                    ca_err("dew link", "virtual address space overflow");
-                    return false;
-                }
+                if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
                 if !has_bss { bss_vaddr = cur_mem; has_bss = true; }
                 sec_tab[sb + 6u32] = cur_mem;
                 sec_tab[sb + 7u32] = state[1u32];
                 cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
-                if ovf[0u32] != 0u32 {
-                    ca_err("dew link", "virtual address space overflow");
-                    return false;
-                }
+                if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
             }
         }
         si = si + 1u32;
     }
 
-    // Finalize defined symbol addresses and place SHN_COMMON symbols in .bss.
-    let nsyms = sym_tab.length / 12u32;
-    var gi = 0u32;
-    while gi < nsyms {
-        let base = gi * 12u32;
-        let st = sym_tab[base + 2u32];
-        if st == 2u32 || st == 3u32 {
-            let def_si = sym_tab[base + 3u32];
-            let sv = el_checked_add_u64(sec_tab[def_si * 9u32 + 6u32], el_sym_get_val(sym_tab, gi), &ovf);
-            if ovf[0u32] != 0u32 {
-                ca_err("dew link", "virtual address space overflow");
-                return false;
-            }
-            el_sym_set_val(sym_tab, gi, sv);
-        } else if st == 4u32 {
-            let al = el_sym_get_val(sym_tab, gi);
-            let sz = el_sym_get_size(sym_tab, gi);
-            if al > page_size {
-                ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
-                return false;
-            }
-            cur_mem = el_checked_align_up_u64(cur_mem, if al == 0u64 { 1u64 } else { al }, &ovf);
-            if ovf[0u32] != 0u32 {
-                ca_err("dew link", "virtual address space overflow");
-                return false;
-            }
-            if !has_bss && sz > 0u64 { bss_vaddr = cur_mem; has_bss = true; }
-            el_sym_set_val(sym_tab, gi, cur_mem);
-            cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
-            if ovf[0u32] != 0u32 {
-                ca_err("dew link", "virtual address space overflow");
-                return false;
-            }
-        }
-        gi = gi + 1u32;
-    }
+    let bss_state: Array<U64> = [cur_mem, bss_vaddr, if has_bss { 1u64 } else { 0u64 }];
+    if !el_finalize_syms_common(sec_tab, sym_tab, page_size, &bss_state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+    cur_mem = bss_state[0u32];
+    bss_vaddr = bss_state[1u32];
+    has_bss = bss_state[2u32] != 0u64;
 
     var bss_end = bss_vaddr;
     if has_bss {
         bss_end = el_checked_align_up_u64(cur_mem, 8u64, &ovf);
-        if ovf[0u32] != 0u32 {
-            ca_err("dew link", "virtual address space overflow");
-            return false;
-        }
+        if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
         cur_mem = bss_end;
     } else if !need_stack {
         bss_vaddr = data_end_vaddr;
@@ -2622,26 +2541,14 @@ fn el_compute_layout_bare_metal(
     if need_stack {
         stack_base = el_checked_align_up_u64(bss_end, 16u64, &ovf);
         stack_top = el_checked_add_u64(stack_base, stack_size, &ovf);
-        if ovf[0u32] != 0u32 {
-            ca_err("dew link", "virtual address space overflow");
-            return false;
-        }
+        if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
         cur_mem = stack_top;
     }
 
     let gp_val = if rw_vaddr <= 18446744073709549567u64 { rw_vaddr + 2048u64 } else { rw_vaddr };
     let sym_vals: Array<U64> = [
-        rx_vaddr,
-        rx_vaddr + rx_filesz,
-        rodata_vaddr,
-        rodata_vaddr + rodata_sz,
-        rw_vaddr,
-        data_end_vaddr,
-        bss_vaddr,
-        bss_end,
-        stack_base,
-        stack_top,
-        gp_val
+        rx_vaddr, rx_vaddr + rx_filesz, rodata_vaddr, rodata_vaddr + rodata_sz,
+        rw_vaddr, data_end_vaddr, bss_vaddr, bss_end, stack_base, stack_top, gp_val
     ];
     el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals);
     el_resolve_defsym_aliases(sym_tab);
@@ -2659,35 +2566,14 @@ fn el_compute_layout_bare_metal(
         else if has_rx { rx_off + rx_filesz }
         else { 4096u64 };
     let dbg_cur = el_layout_debug_sections(sec_tab, dbg_start, ctx);
-
-    ctx[0u32] = page_size;
-    ctx[1u32] = text_base;
-    ctx[2u32] = phnum;
-    ctx[3u32] = ro_vaddr;
-    ctx[4u32] = ro_off;
-    ctx[5u32] = ro_filesz;
-    ctx[6u32] = rodata_vaddr;
-    ctx[7u32] = rodata_off;
-    ctx[8u32] = rodata_sz;
-    ctx[9u32] = rx_vaddr;
-    ctx[10u32] = rx_off;
-    ctx[11u32] = rx_filesz;
-    ctx[12u32] = rw_vaddr;
-    ctx[13u32] = rw_off;
-    ctx[14u32] = rw_filesz;
-    ctx[15u32] = rw_memsz;
-    ctx[16u32] = got_vaddr;
-    ctx[17u32] = got_off;
-    ctx[18u32] = bss_vaddr;
-    ctx[19u32] = bss_sz;
-    ctx[33u32] = build_id_vaddr;
-    ctx[34u32] = build_id_off;
-    ctx[35u32] = eh_vaddr;
-    ctx[36u32] = eh_off;
-    ctx[37u32] = eh_sz;
-    ctx[38u32] = dbg_cur;
-    ctx[60u32] = if has_ro_content { 1u64 } else { 0u64 };
-    ctx[61u32] = if has_rx { 1u64 } else { 0u64 };
+    let ctx_vals: Array<U64> = [
+        page_size, text_base, phnum, ro_vaddr, ro_off, ro_filesz,
+        rodata_vaddr, rodata_off, rodata_sz, rx_vaddr, rx_off, rx_filesz,
+        rw_vaddr, rw_off, rw_filesz, rw_memsz, got_vaddr, got_off,
+        bss_vaddr, bss_sz, build_id_vaddr, build_id_off, eh_vaddr, eh_off, eh_sz, dbg_cur,
+        if has_ro_content { 1u64 } else { 0u64 }, if has_rx { 1u64 } else { 0u64 }
+    ];
+    el_store_layout_ctx(ctx, &ctx_vals);
     true
 }
 
@@ -2793,56 +2679,7 @@ fn el_compute_layout(
     let rx_off = cur_off_box[0u32];
     let rx_vaddr = el_checked_add_u64(base_vaddr, rx_off, &ovf);
     if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        if u32_high(sec_tab[si * 9u32]) == 15u32 {
-            if !el_std_place_sec(sec_tab, si, base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
-        }
-        si = si + 1u32;
-    }
-
-    let boot_sub: Array<U32> = [];
-    let loc_list: Array<U32> = [];
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        let bkt = u32_high(sec_tab[si * 9u32]);
-        if bkt == 16u32 { boot_sub.push(si); }
-        else if bkt == 2u32 { loc_list.push(si); }
-        si = si + 1u32;
-    }
-    if boot_sub.length > 1u32 { el_sort_locality(&boot_sub, sec_tab, pool); }
-    if loc_list.length > 1u32 { el_sort_locality(&loc_list, sec_tab, pool); }
-
-    let boot_len = boot_sub.length;
-    var li = 0u32;
-    while li < boot_len {
-        invariant li <= boot_len
-        decreases boot_len - li
-        if !el_std_place_sec(sec_tab, boot_sub[li], base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
-        li = li + 1u32;
-    }
-    let loc_len = loc_list.length;
-    li = 0u32;
-    while li < loc_len {
-        invariant li <= loc_len
-        decreases loc_len - li
-        if !el_std_place_sec(sec_tab, loc_list[li], base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
-        li = li + 1u32;
-    }
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        if u32_high(sec_tab[si * 9u32]) == 3u32 {
-            if !el_std_place_sec(sec_tab, si, base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
-        }
-        si = si + 1u32;
-    }
+    if !el_place_rx_sections(sec_tab, pool, base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
     let rx_filesz = cur_off_box[0u32] - rx_off;
 
     // 3. RW segment: bucket 4 (.data) + .got + bucket 5 (.bss) + SHN_COMMON
@@ -2896,30 +2733,10 @@ fn el_compute_layout(
         si = si + 1u32;
     }
 
-    // Finalize symbol virtual addresses and place SHN_COMMON symbols into .bss.
-    let nsyms = sym_tab.length / 12u32;
-    var gi = 0u32;
-    while gi < nsyms {
-        invariant gi <= nsyms
-        decreases nsyms - gi
-        let base = gi * 12u32;
-        let st = sym_tab[base + 2u32];
-        if st == 2u32 || st == 3u32 {
-            let def_si = sym_tab[base + 3u32];
-            let sval = el_checked_add_u64(sec_tab[def_si * 9u32 + 6u32], el_sym_get_val(sym_tab, gi), &ovf);
-            if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-            el_sym_set_val(sym_tab, gi, sval);
-        } else if st == 4u32 {
-            let al = el_sym_get_val(sym_tab, gi);
-            let sz = el_sym_get_size(sym_tab, gi);
-            cur_mem = el_checked_align_up_u64(cur_mem, if al == 0u64 { 1u64 } else { al }, &ovf);
-            if first_bss { bss_vaddr = cur_mem; first_bss = false; }
-            el_sym_set_val(sym_tab, gi, cur_mem);
-            cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
-            if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-        }
-        gi = gi + 1u32;
-    }
+    let bss_state: Array<U64> = [cur_mem, bss_vaddr, if !first_bss { 1u64 } else { 0u64 }];
+    if !el_finalize_syms_common(sec_tab, sym_tab, 0u64, &bss_state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+    cur_mem = bss_state[0u32];
+    bss_vaddr = bss_state[1u32];
 
     let bss_end = cur_mem;
     let need_stack = (ctx[57u32] & 4u64) != 0u64 || el_has_undef_stack_sym(pool, sym_tab);
@@ -2934,17 +2751,8 @@ fn el_compute_layout(
     }
 
     let sym_vals: Array<U64> = [
-        rx_vaddr,
-        rx_vaddr + rx_filesz,
-        rodata_vaddr,
-        rodata_vaddr + rodata_sz,
-        rw_vaddr,
-        rw_vaddr + rw_filesz,
-        bss_vaddr,
-        bss_end,
-        stack_base,
-        stack_top,
-        rw_vaddr + 2048u64
+        rx_vaddr, rx_vaddr + rx_filesz, rodata_vaddr, rodata_vaddr + rodata_sz,
+        rw_vaddr, rw_vaddr + rw_filesz, bss_vaddr, bss_end, stack_base, stack_top, rw_vaddr + 2048u64
     ];
     el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals);
     el_resolve_defsym_aliases(sym_tab);
@@ -2956,35 +2764,14 @@ fn el_compute_layout(
 
     let dbg_start = if rw_memsz > 0u64 { rw_off + rw_filesz } else { rx_off + rx_filesz };
     let dbg_cur = el_layout_debug_sections(sec_tab, dbg_start, ctx);
-
-    ctx[0u32] = page_size;
-    ctx[1u32] = base_vaddr;
-    ctx[2u32] = phnum;
-    ctx[3u32] = base_vaddr;
-    ctx[4u32] = 0u64;
-    ctx[5u32] = ro_filesz;
-    ctx[6u32] = rodata_vaddr;
-    ctx[7u32] = rodata_off;
-    ctx[8u32] = rodata_sz;
-    ctx[9u32] = rx_vaddr;
-    ctx[10u32] = rx_off;
-    ctx[11u32] = rx_filesz;
-    ctx[12u32] = rw_vaddr;
-    ctx[13u32] = rw_off;
-    ctx[14u32] = rw_filesz;
-    ctx[15u32] = rw_memsz;
-    ctx[16u32] = got_vaddr;
-    ctx[17u32] = got_off;
-    ctx[18u32] = bss_vaddr;
-    ctx[19u32] = bss_sz;
-    ctx[33u32] = build_id_vaddr;
-    ctx[34u32] = build_id_off;
-    ctx[35u32] = eh_vaddr;
-    ctx[36u32] = eh_off;
-    ctx[37u32] = eh_sz;
-    ctx[38u32] = dbg_cur;
-    ctx[60u32] = 1u64;
-    ctx[61u32] = 1u64;
+    let ctx_vals: Array<U64> = [
+        page_size, base_vaddr, phnum, base_vaddr, 0u64, ro_filesz,
+        rodata_vaddr, rodata_off, rodata_sz, rx_vaddr, rx_off, rx_filesz,
+        rw_vaddr, rw_off, rw_filesz, rw_memsz, got_vaddr, got_off,
+        bss_vaddr, bss_sz, build_id_vaddr, build_id_off, eh_vaddr, eh_off, eh_sz, dbg_cur,
+        1u64, 1u64
+    ];
+    el_store_layout_ctx(ctx, &ctx_vals);
     true
 }
 
@@ -3376,6 +3163,27 @@ fn el_reloc_width(machine: U32, r_type: U32) -> U32 {
     0u32
 }
 
+fn el_hi_sift_down(hi_offs: &Array<U64>, hi_vals: &Array<U64>, start: U32, end: U32) -> Unit {
+    if end <= 1u32 || start >= end || end > hi_offs.length || end > hi_vals.length { return; }
+    var hroot = start;
+    while hroot < end {
+        invariant hroot < end
+        decreases end - hroot
+        let half = (end - 1u32) >> 1u32;
+        if hroot > half { break; }
+        let hleft = (hroot << 1u32) + 1u32;
+        if hleft >= end { break; }
+        var hbest = hleft;
+        let hright = hleft + 1u32;
+        if hright < end && hi_offs[hright] > hi_offs[hleft] { hbest = hright; }
+        if hi_offs[hbest] <= hi_offs[hroot] { break; }
+        let to = hi_offs[hroot]; hi_offs[hroot] = hi_offs[hbest]; hi_offs[hbest] = to;
+        let tv = hi_vals[hroot]; hi_vals[hroot] = hi_vals[hbest]; hi_vals[hbest] = tv;
+        if hbest <= hroot || hbest >= end { break; }
+        hroot = hbest;
+    }
+}
+
 // Relocates one loaded section in-place using pre-resolved `obj_sym_addrs` (4 params!).
 fn el_relocate_one_section(
     ctx: &Array<U64>,
@@ -3452,36 +3260,18 @@ fn el_relocate_one_section(
             let hn = hi_offs.length;
             var hstart = hn >> 1u32;
             while hstart > 0u32 {
+                invariant hstart <= hn
+                decreases hstart
                 hstart = hstart - 1u32;
-                var hroot = hstart;
-                while true {
-                    let hleft = (hroot << 1u32) + 1u32;
-                    if hleft >= hn { break; }
-                    var hbest = hleft;
-                    let hright = hleft + 1u32;
-                    if hright < hn && hi_offs[hright] > hi_offs[hleft] { hbest = hright; }
-                    if hi_offs[hbest] <= hi_offs[hroot] { break; }
-                    let to = hi_offs[hroot]; hi_offs[hroot] = hi_offs[hbest]; hi_offs[hbest] = to;
-                    let tv = hi_vals[hroot]; hi_vals[hroot] = hi_vals[hbest]; hi_vals[hbest] = tv;
-                    hroot = hbest;
-                }
+                el_hi_sift_down(&hi_offs, &hi_vals, hstart, hn);
             }
             var hend = hn - 1u32;
             while hend > 0u32 {
+                invariant hend < hn
+                decreases hend
                 let to0 = hi_offs[0u32]; hi_offs[0u32] = hi_offs[hend]; hi_offs[hend] = to0;
                 let tv0 = hi_vals[0u32]; hi_vals[0u32] = hi_vals[hend]; hi_vals[hend] = tv0;
-                var hroot = 0u32;
-                while true {
-                    let hleft = (hroot << 1u32) + 1u32;
-                    if hleft >= hend { break; }
-                    var hbest = hleft;
-                    let hright = hleft + 1u32;
-                    if hright < hend && hi_offs[hright] > hi_offs[hleft] { hbest = hright; }
-                    if hi_offs[hbest] <= hi_offs[hroot] { break; }
-                    let to = hi_offs[hroot]; hi_offs[hroot] = hi_offs[hbest]; hi_offs[hbest] = to;
-                    let tv = hi_vals[hroot]; hi_vals[hroot] = hi_vals[hbest]; hi_vals[hbest] = tv;
-                    hroot = hbest;
-                }
+                el_hi_sift_down(&hi_offs, &hi_vals, 0u32, hend);
                 hend = hend - 1u32;
             }
         }
@@ -3582,6 +3372,31 @@ fn el_relocate_one_section(
 // Section 7: Pass 2 - Streaming emit, headers, metadata, and main entrypoint
 // ============================================================================
 
+struct ElPhdr {
+    p_type: U32
+    p_flags: U32
+    p_off: U64
+    p_vaddr: U64
+    p_filesz: U64
+    p_memsz: U64
+    p_align: U64
+}
+
+fn el_push_phdr(b: &Array<U8>, ph: ElPhdr) -> Unit {
+    let pt = ph.p_type;
+    let pf = ph.p_flags;
+    let pair = u32_pair(pt, pf);
+    prove u32_low(pair) == pt && u32_high(pair) == pf
+    let _ = bp_write_u32_le(b, pt);
+    let _ = bp_write_u32_le(b, pf);
+    let _ = bp_write_u64_le(b, ph.p_off);
+    let _ = bp_write_u64_le(b, ph.p_vaddr);
+    let _ = bp_write_u64_le(b, ph.p_vaddr);
+    let _ = bp_write_u64_le(b, ph.p_filesz);
+    let _ = bp_write_u64_le(b, ph.p_memsz);
+    let _ = bp_write_u64_le(b, ph.p_align);
+}
+
 fn el_write_elf_and_phdrs(
     out_fd: U32,
     machine_and_flags: U64,
@@ -3633,135 +3448,77 @@ fn el_write_elf_and_phdrs(
     if bare_metal {
         prove bare_bit == 1u64;
         // Bare-metal PHDRs in ascending vaddr/offset order (headers stay outside PT_LOAD):
-        //   optional PT_LOAD RX -> optional PT_LOAD RO -> optional PT_LOAD RW -> optional PT_NOTE.
         if ctx[61u32] != 0u64 {
-            let _ = bp_write_u32_le(&b, 1u32);
-            let _ = bp_write_u32_le(&b, 5u32);
-            let _ = bp_write_u64_le(&b, rx_off);
-            let _ = bp_write_u64_le(&b, rx_vaddr);
-            let _ = bp_write_u64_le(&b, rx_vaddr);
-            let _ = bp_write_u64_le(&b, rx_filesz);
-            let _ = bp_write_u64_le(&b, rx_filesz);
-            let _ = bp_write_u64_le(&b, page_size);
+            el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 5u32; p_off: rx_off; p_vaddr: rx_vaddr; p_filesz: rx_filesz; p_memsz: rx_filesz; p_align: page_size });
         }
         if ctx[60u32] != 0u64 {
-            let _ = bp_write_u32_le(&b, 1u32);
-            let _ = bp_write_u32_le(&b, 4u32);
-            let _ = bp_write_u64_le(&b, ro_off);
-            let _ = bp_write_u64_le(&b, ro_vaddr);
-            let _ = bp_write_u64_le(&b, ro_vaddr);
-            let _ = bp_write_u64_le(&b, ro_filesz);
-            let _ = bp_write_u64_le(&b, ro_filesz);
-            let _ = bp_write_u64_le(&b, page_size);
-        }
-        if rw_memsz > 0u64 {
-            let _ = bp_write_u32_le(&b, 1u32);
-            let _ = bp_write_u32_le(&b, 6u32);
-            let _ = bp_write_u64_le(&b, rw_off);
-            let _ = bp_write_u64_le(&b, rw_vaddr);
-            let _ = bp_write_u64_le(&b, rw_vaddr);
-            let _ = bp_write_u64_le(&b, rw_filesz);
-            let _ = bp_write_u64_le(&b, rw_memsz);
-            let _ = bp_write_u64_le(&b, page_size);
-        }
-        if ctx[32u32] != 0u64 {
-            let _ = bp_write_u32_le(&b, 4u32); // PT_NOTE
-            let _ = bp_write_u32_le(&b, 4u32); // PF_R
-            let _ = bp_write_u64_le(&b, ctx[34u32]);
-            let _ = bp_write_u64_le(&b, ctx[33u32]);
-            let _ = bp_write_u64_le(&b, ctx[33u32]);
-            let _ = bp_write_u64_le(&b, 36u64);
-            let _ = bp_write_u64_le(&b, 36u64);
-            let _ = bp_write_u64_le(&b, 4u64);
+            el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 4u32; p_off: ro_off; p_vaddr: ro_vaddr; p_filesz: ro_filesz; p_memsz: ro_filesz; p_align: page_size });
         }
     } else {
-        // PHDR 0: PT_LOAD RO
-        let _ = bp_write_u32_le(&b, 1u32);
-        let _ = bp_write_u32_le(&b, 4u32);
-        let _ = bp_write_u64_le(&b, ro_off);
-        let _ = bp_write_u64_le(&b, ro_vaddr);
-        let _ = bp_write_u64_le(&b, ro_vaddr);
-        let _ = bp_write_u64_le(&b, ro_filesz);
-        let _ = bp_write_u64_le(&b, ro_filesz);
-        let _ = bp_write_u64_le(&b, page_size);
-
-        // PHDR 1: PT_LOAD RX
-        let _ = bp_write_u32_le(&b, 1u32);
-        let _ = bp_write_u32_le(&b, 5u32);
-        let _ = bp_write_u64_le(&b, rx_off);
-        let _ = bp_write_u64_le(&b, rx_vaddr);
-        let _ = bp_write_u64_le(&b, rx_vaddr);
-        let _ = bp_write_u64_le(&b, rx_filesz);
-        let _ = bp_write_u64_le(&b, rx_filesz);
-        let _ = bp_write_u64_le(&b, page_size);
-
-        // PHDR 2 (optional): PT_LOAD RW
-        if rw_memsz > 0u64 {
-            let _ = bp_write_u32_le(&b, 1u32);
-            let _ = bp_write_u32_le(&b, 6u32);
-            let _ = bp_write_u64_le(&b, rw_off);
-            let _ = bp_write_u64_le(&b, rw_vaddr);
-            let _ = bp_write_u64_le(&b, rw_vaddr);
-            let _ = bp_write_u64_le(&b, rw_filesz);
-            let _ = bp_write_u64_le(&b, rw_memsz);
-            let _ = bp_write_u64_le(&b, page_size);
-        }
-
-        // Optional PT_NOTE for .note.gnu.build-id
-        if ctx[32u32] != 0u64 {
-            let _ = bp_write_u32_le(&b, 4u32); // PT_NOTE
-            let _ = bp_write_u32_le(&b, 4u32); // PF_R
-            let _ = bp_write_u64_le(&b, ctx[34u32]);
-            let _ = bp_write_u64_le(&b, ctx[33u32]);
-            let _ = bp_write_u64_le(&b, ctx[33u32]);
-            let _ = bp_write_u64_le(&b, 36u64);
-            let _ = bp_write_u64_le(&b, 36u64);
-            let _ = bp_write_u64_le(&b, 4u64);
-        }
-
-        // Final PHDR: PT_GNU_STACK (non-executable)
-        let _ = bp_write_u32_le(&b, 1685382481u32);
-        let _ = bp_write_u32_le(&b, 6u32);
-        let _ = bp_write_u64_le(&b, 0u64);
-        let _ = bp_write_u64_le(&b, 0u64);
-        let _ = bp_write_u64_le(&b, 0u64);
-        let _ = bp_write_u64_le(&b, 0u64);
-        let _ = bp_write_u64_le(&b, 0u64);
-        let _ = bp_write_u64_le(&b, 16u64);
+        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 4u32; p_off: ro_off; p_vaddr: ro_vaddr; p_filesz: ro_filesz; p_memsz: ro_filesz; p_align: page_size });
+        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 5u32; p_off: rx_off; p_vaddr: rx_vaddr; p_filesz: rx_filesz; p_memsz: rx_filesz; p_align: page_size });
+    }
+    if rw_memsz > 0u64 {
+        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 6u32; p_off: rw_off; p_vaddr: rw_vaddr; p_filesz: rw_filesz; p_memsz: rw_memsz; p_align: page_size });
+    }
+    if ctx[32u32] != 0u64 {
+        el_push_phdr(&b, ElPhdr::{ p_type: 4u32; p_flags: 4u32; p_off: ctx[34u32]; p_vaddr: ctx[33u32]; p_filesz: 36u64; p_memsz: 36u64; p_align: 4u64 });
+    }
+    if !bare_metal {
+        el_push_phdr(&b, ElPhdr::{ p_type: 1685382481u32; p_flags: 6u32; p_off: 0u64; p_vaddr: 0u64; p_filesz: 0u64; p_memsz: 0u64; p_align: 16u64 });
     }
 
     let pos: Array<U64> = [];
     el_pwrite_buf(out_fd, 0u64, &b, &pos)
 }
 
-fn el_push_shdr(b: &Array<U8>, meta: &Array<U64>, base: U32) -> Unit {
-    let mlen = meta.length;
-    if base > mlen { return; }
-    let rem = mlen - base;
-    if rem < 10u32 { return; }
-    prove rem >= 10u32;
-    let _ = bp_write_u32_le(b, u32_low(meta[base]));
-    let _ = bp_write_u32_le(b, u32_low(meta[base + 1u32]));
-    let _ = bp_write_u64_le(b, meta[base + 2u32]);
-    let _ = bp_write_u64_le(b, meta[base + 3u32]);
-    let _ = bp_write_u64_le(b, meta[base + 4u32]);
-    let _ = bp_write_u64_le(b, meta[base + 5u32]);
-    let _ = bp_write_u32_le(b, u32_low(meta[base + 6u32]));
-    let _ = bp_write_u32_le(b, u32_low(meta[base + 7u32]));
-    let _ = bp_write_u64_le(b, meta[base + 8u32]);
-    let _ = bp_write_u64_le(b, meta[base + 9u32]);
+struct ElShdr {
+    sh_name: U32
+    sh_type: U32
+    sh_flags: U64
+    sh_addr: U64
+    sh_off: U64
+    sh_size: U64
+    sh_link: U32
+    sh_info: U32
+    sh_align: U64
+    sh_entsize: U64
+}
+
+fn el_write_shdr(b: &Array<U8>, s: ElShdr) -> Unit {
+    let nm = s.sh_name;
+    let ty = s.sh_type;
+    let pair = u32_pair(nm, ty);
+    prove u32_low(pair) == nm && u32_high(pair) == ty
+    let _ = bp_write_u32_le(b, nm);
+    let _ = bp_write_u32_le(b, ty);
+    let _ = bp_write_u64_le(b, s.sh_flags);
+    let _ = bp_write_u64_le(b, s.sh_addr);
+    let _ = bp_write_u64_le(b, s.sh_off);
+    let _ = bp_write_u64_le(b, s.sh_size);
+    let _ = bp_write_u32_le(b, s.sh_link);
+    let _ = bp_write_u32_le(b, s.sh_info);
+    let _ = bp_write_u64_le(b, s.sh_align);
+    let _ = bp_write_u64_le(b, s.sh_entsize);
+}
+
+fn el_add_named_shdr(sh_buf: &Array<U8>, shstr: &Array<U8>, name: String, s: ElShdr) -> Unit {
+    let nm_off = shstr.length;
+    let ty = s.sh_type;
+    let pair = u32_pair(nm_off, ty);
+    prove u32_low(pair) == nm_off && u32_high(pair) == ty
+    let _ = bp_write_cstr(shstr, name);
+    el_write_shdr(sh_buf, ElShdr::{
+        sh_name: nm_off; sh_type: ty; sh_flags: s.sh_flags;
+        sh_addr: s.sh_addr; sh_off: s.sh_off; sh_size: s.sh_size;
+        sh_link: s.sh_link; sh_info: s.sh_info; sh_align: s.sh_align; sh_entsize: s.sh_entsize
+    });
 }
 
 fn el_sym_out_shndx(sym_tab: &Array<U32>, sec_tab: &Array<U64>, gi: U32) -> U16 {
     returns(r => r <= 65521u16)
-    var cur = gi;
-    var d = 0u32;
-    while d < 8u32 && sym_tab[cur * 12u32 + 2u32] == 6u32 {
-        invariant d <= 8u32
-        decreases 8u32 - d
-        cur = sym_tab[cur * 12u32 + 3u32];
-        d = d + 1u32;
-    }
+    let cur = el_follow_defsym_alias(sym_tab, gi);
+    if cur == 4294967295u32 { return 0u16; }
     let st = sym_tab[cur * 12u32 + 2u32];
     if st == 5u32 { return 65521u16; }
     if st == 4u32 { return 4u16; }
@@ -3839,60 +3596,22 @@ fn el_write_tail_metadata(
 
     let shstr: Array<U8> = [];
     let _ = bp_write_u8(&shstr, 0u8);
-    let n_rodata = shstr.length;
-    let _ = bp_write_cstr(&shstr, ".rodata");
-    let n_text = shstr.length;
-    let _ = bp_write_cstr(&shstr, ".text");
-    let n_data = shstr.length;
-    let _ = bp_write_cstr(&shstr, ".data");
-    let n_bss = shstr.length;
-    let _ = bp_write_cstr(&shstr, ".bss");
+    let sh_buf: Array<U8> = [];
+    let _ = bp_write_zeros(&sh_buf, 64u32); // SHN_UNDEF
 
-    let meta: Array<U64> = [];
-    var z = 0u32;
-    while z < 10u32 {
-        invariant z <= 10u32
-        decreases 10u32 - z
-        meta.push(0u64);
-        z = z + 1u32;
-    }
-    // 1: .rodata
-    meta.push(u64_from_u32(n_rodata)); meta.push(1u64); meta.push(2u64);
-    meta.push(ctx[6u32]); meta.push(ctx[7u32]); meta.push(ctx[8u32]);
-    meta.push(0u64); meta.push(0u64); meta.push(16u64); meta.push(0u64);
-    // 2: .text
-    meta.push(u64_from_u32(n_text)); meta.push(1u64); meta.push(6u64);
-    meta.push(ctx[9u32]); meta.push(ctx[10u32]); meta.push(ctx[11u32]);
-    meta.push(0u64); meta.push(0u64); meta.push(16u64); meta.push(0u64);
-    // 3: .data
-    meta.push(u64_from_u32(n_data)); meta.push(1u64); meta.push(3u64);
-    meta.push(ctx[12u32]); meta.push(ctx[13u32]); meta.push(ctx[14u32]);
-    meta.push(0u64); meta.push(0u64); meta.push(8u64); meta.push(0u64);
-    // 4: .bss
-    meta.push(u64_from_u32(n_bss)); meta.push(8u64); meta.push(3u64);
-    meta.push(ctx[18u32]); meta.push(ctx[13u32] + ctx[14u32]); meta.push(ctx[19u32]);
-    meta.push(0u64); meta.push(0u64); meta.push(64u64); meta.push(0u64);
+    // 1: .rodata, 2: .text, 3: .data, 4: .bss
+    el_add_named_shdr(&sh_buf, &shstr, ".rodata", ElShdr::{ sh_name: 0u32; sh_type: 1u32; sh_flags: 2u64; sh_addr: ctx[6u32]; sh_off: ctx[7u32]; sh_size: ctx[8u32]; sh_link: 0u32; sh_info: 0u32; sh_align: 16u64; sh_entsize: 0u64 });
+    el_add_named_shdr(&sh_buf, &shstr, ".text", ElShdr::{ sh_name: 0u32; sh_type: 1u32; sh_flags: 6u64; sh_addr: ctx[9u32]; sh_off: ctx[10u32]; sh_size: ctx[11u32]; sh_link: 0u32; sh_info: 0u32; sh_align: 16u64; sh_entsize: 0u64 });
+    el_add_named_shdr(&sh_buf, &shstr, ".data", ElShdr::{ sh_name: 0u32; sh_type: 1u32; sh_flags: 3u64; sh_addr: ctx[12u32]; sh_off: ctx[13u32]; sh_size: ctx[14u32]; sh_link: 0u32; sh_info: 0u32; sh_align: 8u64; sh_entsize: 0u64 });
+    el_add_named_shdr(&sh_buf, &shstr, ".bss", ElShdr::{ sh_name: 0u32; sh_type: 8u32; sh_flags: 3u64; sh_addr: ctx[18u32]; sh_off: ctx[13u32] + ctx[14u32]; sh_size: ctx[19u32]; sh_link: 0u32; sh_info: 0u32; sh_align: 64u64; sh_entsize: 0u64 });
 
-    // Optional .note.gnu.build-id
     if ctx[32u32] != 0u64 {
-        let n_bid = shstr.length;
-        let _ = bp_write_cstr(&shstr, ".note.gnu.build-id");
-        meta.push(u64_from_u32(n_bid)); meta.push(7u64); meta.push(2u64); // SHT_NOTE, SHF_ALLOC
-        meta.push(ctx[33u32]); meta.push(ctx[34u32]); meta.push(36u64);
-        meta.push(0u64); meta.push(0u64); meta.push(4u64); meta.push(0u64);
+        el_add_named_shdr(&sh_buf, &shstr, ".note.gnu.build-id", ElShdr::{ sh_name: 0u32; sh_type: 7u32; sh_flags: 2u64; sh_addr: ctx[33u32]; sh_off: ctx[34u32]; sh_size: 36u64; sh_link: 0u32; sh_info: 0u32; sh_align: 4u64; sh_entsize: 0u64 });
     }
-
-    // Optional .eh_frame
     if ctx[37u32] > 0u64 {
-        let n_eh = shstr.length;
-        let _ = bp_write_cstr(&shstr, ".eh_frame");
-        let eh_type = if u32_low(ctx[21u32]) == 62u32 { 1879048193u64 } else { 1u64 }; // SHT_X86_64_UNWIND or PROGBITS
-        meta.push(u64_from_u32(n_eh)); meta.push(eh_type); meta.push(2u64); // SHF_ALLOC
-        meta.push(ctx[35u32]); meta.push(ctx[36u32]); meta.push(ctx[37u32]);
-        meta.push(0u64); meta.push(0u64); meta.push(8u64); meta.push(0u64);
+        let eh_type = if u32_low(ctx[21u32]) == 62u32 { 1879048193u32 } else { 1u32 };
+        el_add_named_shdr(&sh_buf, &shstr, ".eh_frame", ElShdr::{ sh_name: 0u32; sh_type: eh_type; sh_flags: 2u64; sh_addr: ctx[35u32]; sh_off: ctx[36u32]; sh_size: ctx[37u32]; sh_link: 0u32; sh_info: 0u32; sh_align: 8u64; sh_entsize: 0u64 });
     }
-
-    // Optional merged .debug_* sections (buckets 6..13)
     var db = 6u32;
     while db <= 13u32 {
         invariant db >= 6u32 && db <= 14u32
@@ -3901,12 +3620,8 @@ fn el_write_tail_metadata(
         let d_off = ctx[slot];
         let d_sz = ctx[slot + 1u32];
         if d_sz > 0u64 {
-            let n_dbg = shstr.length;
-            let _ = bp_write_cstr(&shstr, el_debug_bucket_name(db));
             let d_al = if db == 11u32 { 8u64 } else { 1u64 };
-            meta.push(u64_from_u32(n_dbg)); meta.push(1u64); meta.push(0u64); // SHT_PROGBITS, non-alloc
-            meta.push(0u64); meta.push(d_off); meta.push(d_sz);
-            meta.push(0u64); meta.push(0u64); meta.push(d_al); meta.push(0u64);
+            el_add_named_shdr(&sh_buf, &shstr, el_debug_bucket_name(db), ElShdr::{ sh_name: 0u32; sh_type: 1u32; sh_flags: 0u64; sh_addr: 0u64; sh_off: d_off; sh_size: d_sz; sh_link: 0u32; sh_info: 0u32; sh_align: d_al; sh_entsize: 0u64 });
         }
         db = db + 1u32;
     }
@@ -3922,36 +3637,18 @@ fn el_write_tail_metadata(
     let shstr_sz = u64_from_u32(shstr.length);
     if !el_pwrite_buf(out_fd, shstr_off, &shstr, &pos) { return 0u64; }
 
-    let symtab_shndx = meta.length / 10u32;
+    let symtab_shndx = sh_buf.length / 64u32;
     let strtab_shndx = symtab_shndx + 1u32;
     let shstrtab_shndx = symtab_shndx + 2u32;
+    el_write_shdr(&sh_buf, ElShdr::{ sh_name: n_symtab; sh_type: 2u32; sh_flags: 0u64; sh_addr: 0u64; sh_off: symtab_off; sh_size: symtab_sz; sh_link: strtab_shndx; sh_info: 1u32; sh_align: 8u64; sh_entsize: 24u64 });
+    el_write_shdr(&sh_buf, ElShdr::{ sh_name: n_strtab; sh_type: 3u32; sh_flags: 0u64; sh_addr: 0u64; sh_off: strtab_off; sh_size: strtab_sz; sh_link: 0u32; sh_info: 0u32; sh_align: 1u64; sh_entsize: 0u64 });
+    el_write_shdr(&sh_buf, ElShdr::{ sh_name: n_shstrtab; sh_type: 3u32; sh_flags: 0u64; sh_addr: 0u64; sh_off: shstr_off; sh_size: shstr_sz; sh_link: 0u32; sh_info: 0u32; sh_align: 1u64; sh_entsize: 0u64 });
 
-    // .symtab
-    meta.push(u64_from_u32(n_symtab)); meta.push(2u64); meta.push(0u64);
-    meta.push(0u64); meta.push(symtab_off); meta.push(symtab_sz);
-    meta.push(u64_from_u32(strtab_shndx)); meta.push(1u64); meta.push(8u64); meta.push(24u64);
-    // .strtab
-    meta.push(u64_from_u32(n_strtab)); meta.push(3u64); meta.push(0u64);
-    meta.push(0u64); meta.push(strtab_off); meta.push(strtab_sz);
-    meta.push(0u64); meta.push(0u64); meta.push(1u64); meta.push(0u64);
-    // .shstrtab
-    meta.push(u64_from_u32(n_shstrtab)); meta.push(3u64); meta.push(0u64);
-    meta.push(0u64); meta.push(shstr_off); meta.push(shstr_sz);
-    meta.push(0u64); meta.push(0u64); meta.push(1u64); meta.push(0u64);
-
-    let shnum = meta.length / 10u32;
+    let shnum = sh_buf.length / 64u32;
     ctx[39u32] = u64_from_u32(shnum);
     ctx[40u32] = u64_from_u32(shstrtab_shndx);
 
     let shoff = el_align_up_u64(shstr_off + shstr_sz, 8u64);
-    let sh_buf: Array<U8> = [];
-    var idx = 0u32;
-    while idx < shnum {
-        invariant idx <= shnum
-        decreases shnum - idx
-        el_push_shdr(&sh_buf, &meta, idx * 10u32);
-        idx = idx + 1u32;
-    }
     if !el_pwrite_buf(out_fd, shoff, &sh_buf, &pos) { return 0u64; }
     shoff
 }

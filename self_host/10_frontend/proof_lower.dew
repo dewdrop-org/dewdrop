@@ -311,6 +311,7 @@ local fn skip_proof_expr_stmt(start: U32, limit: U32, stop_after_have_brace: Boo
         }
         if tag == ')' || tag == ']' || tag == '}' {
             if depth == 0 { return expression_error(f); }
+            prove depth >= 1u32;
             depth = depth - 1;
             prev_cont = false;
             prev_expr_brace = false;
@@ -566,12 +567,13 @@ local fn proof_build_mini(tape: Words, mark: U32, cond_row: U32, out_mini: Words
         while f < TAPE_STRIDE {
             invariant f <= TAPE_STRIDE;
             decreases TAPE_STRIDE - f;
-            let orig = if op == OP_GUARD_DIV_OVERFLOW && f == 6u32 && tape[r + 6] == 0u32 &&
+            let raw_orig = if op == OP_GUARD_DIV_OVERFLOW && f == 6u32 && tape[r + 6] == 0u32 &&
                 tape[r + 1] >= TAPE_FIRST_ROW && tape[r + 1] < end {
                 tape[tape[r + 1] + 6]
             } else {
                 tape[r + f]
             };
+            let orig = if op == OP_BINDING && f == 5u32 { raw_orig & BIND_RANGE_MASK } else { raw_orig };
             let enc = if (mask & (1u32 << f)) != 0 {
                 proof_encode_operand(tape, orig, mark, &const_map_ext, &const_map_loc, &mini_consts)
             } else { orig };
@@ -790,8 +792,16 @@ local fn proof_quant_call(bounds: U64, nest_kind: U32, module: Words, caller: U3
     };
     prove q_ord >= PSIDE_QUANT_ORD_BASE && q_ord < PSIDE_RET_BINDER_ORD;
     let q_param = value_node(tape, OP_PARAM, q_ord, 0, elem_ty);
-    let _ = bind_scalar(tape, module, u32_low(var_tok), u32_high(var_tok), q_param);
+    let q_bind = bind_scalar(tape, module, u32_low(var_tok), u32_high(var_tok), q_param);
+    mark_binding_proof(tape, module, q_bind);
     let cond_res = expression(u32_pair(cond_start, limit), (TY_BOOL << 4) | 1, nesting + 1, module, caller, tape);
+    if warn_unused_enabled(module) {
+        if u32_high(cond_res) != U32_MAX && proof_enabled(module) && decl_body_warn_active(module, caller) {
+            warn_if_unused_proof_binding(tape, q_bind);
+        } else if q_bind >= TAPE_FIRST_ROW && q_bind + 5 < tape.length {
+            tape[q_bind + 5] = tape[q_bind + 5] & BIND_RANGE_MASK;
+        }
+    }
     restore_scope(tape, module, saved_scope);
     if u32_high(cond_res) == U32_MAX { return cond_res; }
     let cond_row = u32_low(cond_res);
@@ -1001,42 +1011,97 @@ local fn proof_restore_calls(module: Words, caller: U32, saved_head: U32, saved_
     }
 }
 
-local fn proof_snapshot_host_mutables(tape: Words, mark: U32, out_snap: Words) -> Unit {
-    reset_words(out_snap, 0);
-    let tlen = tape.length;
-    let lim = if mark < tlen { mark } else { tlen };
-    if lim < TAPE_FIRST_ROW { return; }
-    var r = tape[1];
-    if r >= tlen { return; }
-    while r >= TAPE_FIRST_ROW && tlen - r >= TAPE_STRIDE {
-        invariant r <= tlen;
-        decreases r;
-        if r < lim && tape[r] == OP_BINDING && tape[r + 6] != 0u32 {
-            out_snap.push(r);
-            out_snap.push(tape[r + 3]);
+// Save compiler/tape state into `snap[0..12]` and optionally snapshot host mutable bindings into `snap[12..]`.
+// `flags`: bit 0 (1) = snapshot host mutables; bit 1 (2) = clear branch frame & set `TAPE_FLAG_IN_PROOF_EXPR`.
+// Returns `mark` (= `tape.length`).
+local fn proof_save_state(module: Words, caller: U32, tape: Words, snap: Words, flags: U32) -> U32 {
+    let info = module_info(module);
+    let mark = tape.length;
+    reset_words(snap, 0);
+    snap.push(module[info + MOD_INFO_BINDING_HEADS]);      // 0
+    snap.push(module[info + MOD_INFO_BRANCH_FRAME]);       // 1
+    snap.push(module[caller + MOD_FN_BODY_FLAGS]);         // 2
+    snap.push(module[caller + MOD_FN_EFFECTS]);            // 3
+    snap.push(module[caller + MOD_FN_CALLS_HEAD]);         // 4
+    snap.push(module[caller + MOD_FN_CALLS_TAIL]);         // 5
+    snap.push(module[info + MOD_INFO_PROOF_ACTIVE_HEAD]);  // 6
+    snap.push(tape[1]);                                    // 7: scope
+    snap.push(tape[2]);                                    // 8: t2
+    snap.push(tape[3]);                                    // 9: t3
+    snap.push(tape[6]);                                    // 10: t6
+    snap.push(mark);                                       // 11: mark
+    if (flags & 1u32) != 0u32 {
+        let tlen = tape.length;
+        let lim = if mark < tlen { mark } else { tlen };
+        if lim >= TAPE_FIRST_ROW {
+            var r = tape[1];
+            if r < tlen {
+                while r >= TAPE_FIRST_ROW && tlen - r >= TAPE_STRIDE {
+                    invariant r <= tlen;
+                    decreases r;
+                    if r < lim && tape[r] == OP_BINDING && tape[r + 6] != 0u32 {
+                        snap.push(r);
+                        snap.push(tape[r + 3]);
+                    }
+                    let prev = tape[r + 4];
+                    if prev >= r { break; }
+                    r = prev;
+                }
+            }
         }
-        let prev = tape[r + 4];
-        if prev >= r { break; }
-        r = prev;
     }
+    if (flags & 2u32) != 0u32 {
+        module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
+        tape[6] = snap[10] | TAPE_FLAG_IN_PROOF_EXPR;
+    }
+    mark
 }
 
-local fn proof_restore_host_mutables(tape: Words, snap: Words) -> Bool {
+local fn proof_restore_snap_mutables(tape: Words, snap: Words) -> Bool {
     var mutated = false;
     let slen = snap.length;
-    var i = 0u32;
-    while slen - i >= 2u32 {
-        invariant i <= slen;
-        decreases slen - i;
-        let br = snap[i];
-        let old_v = snap[i + 1u32];
-        if tape[br + 3] != old_v {
-            tape[br + 3] = old_v;
-            mutated = true;
+    var i = 12u32;
+    if slen >= 12u32 {
+        while slen - i >= 2u32 {
+            invariant i <= slen;
+            decreases slen - i;
+            let br = snap[i];
+            let old_v = snap[i + 1u32];
+            if tape[br + 3] != old_v {
+                tape[br + 3] = old_v;
+                mutated = true;
+            }
+            i = i + 2u32;
         }
-        i = i + 2u32;
     }
     mutated
+}
+
+// Roll back compiler/tape state saved by `proof_save_state`.
+// `flags`: bit 0 (1) = restore host mutables from `snap[12..]`; bit 1 (2) = restore `MOD_INFO_PROOF_ACTIVE_HEAD`.
+local fn proof_rollback_state(module: Words, caller: U32, tape: Words, snap: Words, flags: U32) -> Bool {
+    var dirty = false;
+    if (flags & 1u32) != 0u32 {
+        dirty = proof_restore_snap_mutables(tape, snap);
+    }
+    let info = module_info(module);
+    rollback_binding_buckets_to_mark(tape, module, snap[0], snap[7], snap[11]);
+    module[info + MOD_INFO_BRANCH_FRAME] = snap[1];
+    if (flags & 2u32) != 0u32 {
+        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = snap[6];
+    }
+    module[caller + MOD_FN_BODY_FLAGS] = snap[2];
+    module[caller + MOD_FN_EFFECTS] = snap[3];
+    proof_restore_calls(module, caller, snap[4], snap[5]);
+    tape[2] = snap[8];
+    tape[3] = snap[9];
+    tape[6] = snap[10];
+    let bit0 = flags & 1u32;
+    if bit0 == 0u32 {
+        prove bit0 == 0u32;
+        return false;
+    }
+    dirty
 }
 
 // Lower `obtain(x [: T] [, h]) = <exists_expr> [;]` inside a proof block or proof unit.
@@ -1086,75 +1151,33 @@ local fn lower_proof_obtain_stmt(
     if token_tag(eq_t) != '=' || u32_high(eq_t) - u32_low(eq_t) != 1u32 {
         return expression_error(u32_low(eq_t));
     }
-    let info = module_info(module);
-    let expr_heads = module[info + MOD_INFO_BINDING_HEADS];
-    let expr_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-    let expr_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-    let expr_effects = module[caller + MOD_FN_EFFECTS];
-    let expr_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-    let expr_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-    let expr_scope = tape[1];
-    let expr_t2 = tape[2];
-    let expr_t3 = tape[3];
-    let expr_t6 = tape[6];
-    let expr_mark = tape.length;
-    let host_muts: Array<U32> = [];
-    proof_snapshot_host_mutables(tape, expr_mark, &host_muts);
-    module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-    tape[6] = expr_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+    let snap: Array<U32> = [];
+    let expr_mark = proof_save_state(module, caller, tape, &snap, 3u32);
     let parsed = expression(u32_pair(u32_high(eq_t), limit), (TY_BOOL << 4) | 1, nesting + 1u32, module, caller, tape);
     if u32_high(parsed) == U32_MAX {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-        module[caller + MOD_FN_EFFECTS] = expr_effects;
-        proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-        tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 1u32);
         return parsed;
     }
     let val = u32_low(parsed);
     let end_pos = u32_high(parsed);
     let ex_row = proof_unwrap_exists(tape, val);
     if ex_row < TAPE_FIRST_ROW || ex_row >= tape.length || tape[ex_row] != OP_PROOF_EXISTS {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-        module[caller + MOD_FN_EFFECTS] = expr_effects;
-        proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-        tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 1u32);
         return expression_error(stmt_first);
     }
     let ex_ty = tape[ex_row + 5];
     if (has_explicit_ty && ex_ty != explicit_ty) || (!integer_type(ex_ty) && ex_ty != TY_BOOL) {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-        module[caller + MOD_FN_EFFECTS] = expr_effects;
-        proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-        tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 1u32);
         return expression_error(stmt_first);
     }
-    let host_dirty = proof_restore_host_mutables(tape, &host_muts);
+    let host_dirty = proof_restore_snap_mutables(tape, &snap);
     if host_dirty || !proof_expr_is_pure(tape, snap_mark, module) {
-        rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-        module[caller + MOD_FN_EFFECTS] = expr_effects;
-        proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-        tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
         return expression_diagnostic(module, stmt_first, end_pos, DIAG_PROOF_IMPURE);
     }
     let sk_ord = proof_alloc_skolem_ord(tape, expr_mark);
     if sk_ord == 0u32 {
-        rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-        module[caller + MOD_FN_EFFECTS] = expr_effects;
-        proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-        tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
         return expression_error(stmt_first);
     }
     let pflags = (sk_ord - PSIDE_SKOLEM_ORD_BASE) << PSIDE_LEX_IDX_SHIFT;
@@ -1166,14 +1189,10 @@ local fn lower_proof_obtain_stmt(
         u32_pair(snap_mark, POB_OBTAIN),
         u32_pair(stmt_first, (end_pos & 16777215u32) | (pflags << 24))
     );
-    rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-    module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-    module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-    module[caller + MOD_FN_EFFECTS] = expr_effects;
-    proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-    tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+    let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
     let sk_param = value_node(tape, OP_PARAM, sk_ord, 0, ex_ty);
-    let _ = bind_scalar(tape, module, u32_low(var_tok), u32_high(var_tok), sk_param);
+    let sk_bind = bind_scalar(tape, module, u32_low(var_tok), u32_high(var_tok), sk_param);
+    mark_binding_proof(tape, module, sk_bind);
     let semi = scan_range(end_pos, limit);
     u32_pair(1, if token_tag(semi) == ';' { u32_high(semi) } else { end_pos })
 }
@@ -1197,46 +1216,25 @@ local recursive fn lower_proof_block_with_mark(
     if ot != '{' { return expression_error(u32_low(open)); }
     prove ot == '{';
     let info = module_info(module);
-    let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
-    let saved_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-    let saved_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-    let saved_effects = module[caller + MOD_FN_EFFECTS];
-    let saved_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-    let saved_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-    let saved_proof_active = module[info + MOD_INFO_PROOF_ACTIVE_HEAD];
-    let saved_scope = tape[1];
-    let saved_t2 = tape[2];
-    let saved_t3 = tape[3];
-    let saved_t6 = tape[6];
-    let mark = tape.length;
-    let host_muts: Array<U32> = [];
-    proof_snapshot_host_mutables(tape, mark, &host_muts);
-    module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-    tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+    let snap: Array<U32> = [];
+    let expr_snap: Array<U32> = [];
+    let block_mark = proof_save_state(module, caller, tape, &snap, 3u32);
+    let saved_proof_active = snap[6];
     var cursor = u32_high(open);
     while true {
         let item = scan_range(cursor, limit);
         let first = u32_low(item);
         let stop = u32_high(item);
         if first == stop {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_error(limit);
         }
         if range_tag(first, stop) == '}' {
-            let host_dirty = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            if warn_unused_enabled(module) {
+                scan_unused_tape_bindings(tape, module, block_mark, decl_body_warn_active(module, caller),
+                    u32_pair(module[caller + MOD_FN_BODY_START], module[caller + MOD_FN_BODY_END]));
+            }
+            let host_dirty = proof_rollback_state(module, caller, tape, &snap, 1u32);
             if host_dirty {
                 module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
                 return expression_diagnostic(module, u32_low(open), stop, DIAG_PROOF_IMPURE);
@@ -1254,15 +1252,8 @@ local recursive fn lower_proof_block_with_mark(
             let let_mark = tape.length;
             let b = parse_binding(stop, limit, nesting + 1, module, caller, tape);
             if u32_high(b) == U32_MAX || !proof_expr_is_pure(tape, let_mark, module) ||
-                proof_restore_host_mutables(tape, &host_muts) {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                proof_restore_snap_mutables(tape, &snap) {
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 if u32_high(b) == U32_MAX { return b; }
                 return expression_diagnostic(module, first, u32_high(b), DIAG_PROOF_IMPURE);
             }
@@ -1271,52 +1262,21 @@ local recursive fn lower_proof_block_with_mark(
         }
         let pk = if letter(source_byte(first)) { proof_stmt_kind(first, stop, limit) } else { PSTMT_NONE };
         if pk == PSTMT_PROVE || pk == PSTMT_ASSUME || pk == PSTMT_HAVE {
-            let expr_heads = module[info + MOD_INFO_BINDING_HEADS];
-            let expr_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-            let expr_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-            let expr_effects = module[caller + MOD_FN_EFFECTS];
-            let expr_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-            let expr_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-            let expr_scope = tape[1];
-            let expr_t2 = tape[2];
-            let expr_t3 = tape[3];
-            let expr_t6 = tape[6];
-            let expr_mark = tape.length;
+            let _ = proof_save_state(module, caller, tape, &expr_snap, 0u32);
             let expr_start = if pk == PSTMT_HAVE { proof_skip_have_label(stop, limit) } else { stop };
             let parsed = expression(u32_pair(expr_start, limit), (TY_BOOL << 4) | 1, nesting + 1, module, caller, tape);
             if u32_high(parsed) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return parsed;
             }
             let cond = u32_low(parsed);
             let end_pos = u32_high(parsed);
             if cond <= 1 || tape[cond + 6] != TY_BOOL {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_error(first);
             }
-            if !proof_expr_is_pure(tape, snap_mark, module) || proof_restore_host_mutables(tape, &host_muts) {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            if !proof_expr_is_pure(tape, snap_mark, module) || proof_restore_snap_mutables(tape, &snap) {
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_diagnostic(module, first, end_pos, DIAG_PROOF_IMPURE);
             }
             if pk == PSTMT_HAVE {
@@ -1324,14 +1284,7 @@ local recursive fn lower_proof_block_with_mark(
                 if token_tag(maybe_brace) == '{' && !line_before(end_pos, maybe_brace) {
                     let have_mini: Array<U32> = [];
                     let have_cond = proof_build_mini(tape, snap_mark, cond, &have_mini);
-                    rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-                    module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-                    module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-                    module[caller + MOD_FN_EFFECTS] = expr_effects;
-                    proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-                    tape[2] = expr_t2;
-                    tape[3] = expr_t3;
-                    tape[6] = expr_t6;
+                    let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
                     let blk_res = lower_proof_block_with_mark(
                         u32_pair(u32_low(maybe_brace), limit),
                         nesting + 1,
@@ -1341,14 +1294,7 @@ local recursive fn lower_proof_block_with_mark(
                         snap_mark
                     );
                     if u32_high(blk_res) == U32_MAX {
-                        let _ = proof_restore_host_mutables(tape, &host_muts);
-                        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                        module[caller + MOD_FN_EFFECTS] = saved_effects;
-                        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                         return blk_res;
                     }
                     let _ = proof_active_push(
@@ -1369,72 +1315,31 @@ local recursive fn lower_proof_block_with_mark(
                 u32_pair(first, (end_pos & 16777215u32) | (pflags << 24)));
             // Roll back this statement's expression rows to `expr_mark` (keeping local `let`s in `[snap_mark..expr_mark)`)
             // so prior `prove`/`assume`/`have` CFG/disjunction rows never poison subsequent mini-tapes!
-            rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-            module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-            module[caller + MOD_FN_EFFECTS] = expr_effects;
-            proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-            tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+            let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
             let semi = scan_range(end_pos, limit);
             cursor = if token_tag(semi) == ';' { u32_high(semi) } else { end_pos };
             continue;
         }
         if pk == PSTMT_WITNESS {
-            let expr_heads = module[info + MOD_INFO_BINDING_HEADS];
-            let expr_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-            let expr_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-            let expr_effects = module[caller + MOD_FN_EFFECTS];
-            let expr_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-            let expr_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-            let expr_scope = tape[1];
-            let expr_t2 = tape[2];
-            let expr_t3 = tape[3];
-            let expr_t6 = tape[6];
-            let expr_mark = tape.length;
+            let _ = proof_save_state(module, caller, tape, &expr_snap, 0u32);
             let parsed = expression(u32_pair(stop, limit), 1u32, nesting + 1, module, caller, tape);
             if u32_high(parsed) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return parsed;
             }
             let wval = u32_low(parsed);
             let end_pos = u32_high(parsed);
             if wval <= 1 || (!integer_type(tape[wval + 6]) && tape[wval + 6] != TY_BOOL) {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_error(first);
             }
-            if !proof_expr_is_pure(tape, snap_mark, module) || proof_restore_host_mutables(tape, &host_muts) {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            if !proof_expr_is_pure(tape, snap_mark, module) || proof_restore_snap_mutables(tape, &snap) {
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_diagnostic(module, first, end_pos, DIAG_PROOF_IMPURE);
             }
             let _ = proof_snapshot_mini(module, tape, snap_mark, wval, u32_pair(snap_mark, POB_WITNESS),
                 u32_pair(first, end_pos & 16777215u32));
-            rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-            module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-            module[caller + MOD_FN_EFFECTS] = expr_effects;
-            proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-            tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+            let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
             let semi = scan_range(end_pos, limit);
             cursor = if token_tag(semi) == ';' { u32_high(semi) } else { end_pos };
             continue;
@@ -1449,14 +1354,7 @@ local recursive fn lower_proof_block_with_mark(
                 tape
             );
             if u32_high(ob_res) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return ob_res;
             }
             cursor = u32_high(ob_res);
@@ -1472,14 +1370,7 @@ local recursive fn lower_proof_block_with_mark(
                 snap_mark
             );
             if u32_high(by_res) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return by_res;
             }
             cursor = u32_high(by_res);
@@ -1488,41 +1379,17 @@ local recursive fn lower_proof_block_with_mark(
         if pk == PSTMT_CALC {
             let calc_res = lower_proof_calc_with_mark(u32_pair(stop, limit), nesting + 1, module, caller, tape, snap_mark);
             if u32_high(calc_res) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return calc_res;
             }
             cursor = u32_high(calc_res);
             continue;
         }
         if letter(source_byte(first)) && name_token(item) {
-            let expr_heads = module[info + MOD_INFO_BINDING_HEADS];
-            let expr_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-            let expr_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-            let expr_effects = module[caller + MOD_FN_EFFECTS];
-            let expr_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-            let expr_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-            let expr_scope = tape[1];
-            let expr_t2 = tape[2];
-            let expr_t3 = tape[3];
-            let expr_t6 = tape[6];
-            let expr_mark = tape.length;
+            let expr_mark = proof_save_state(module, caller, tape, &expr_snap, 0u32);
             let parsed = expression(u32_pair(first, limit), 1, nesting + 1, module, caller, tape);
             if u32_high(parsed) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return parsed;
             }
             let res_val = u32_low(parsed);
@@ -1533,25 +1400,11 @@ local recursive fn lower_proof_block_with_mark(
                  (res_val >= expr_mark && res_val < tape.length && tape[call_row + 6] == 0u32 &&
                   tape[res_val + 6] == TY_UNIT && unalias_rebrand(tape, res_val) > call_row));
             if !is_call || proof_fn_registry_kind(module, tape[call_row + 1]) != POB_PROOF_UNIT {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_error(first);
             }
-            if !proof_expr_is_pure(tape, snap_mark, module) || proof_restore_host_mutables(tape, &host_muts) {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            if !proof_expr_is_pure(tape, snap_mark, module) || proof_restore_snap_mutables(tape, &snap) {
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_diagnostic(module, first, end_pos, DIAG_PROOF_IMPURE);
             }
             let _ = proof_snapshot_mini(
@@ -1562,24 +1415,12 @@ local recursive fn lower_proof_block_with_mark(
                 u32_pair(snap_mark, POB_LEMMA_CALL),
                 u32_pair(first, end_pos & 16777215u32)
             );
-            rollback_binding_buckets_to_mark(tape, module, expr_heads, expr_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = expr_branch_frame;
-            module[caller + MOD_FN_BODY_FLAGS] = expr_body_flags;
-            module[caller + MOD_FN_EFFECTS] = expr_effects;
-            proof_restore_calls(module, caller, expr_calls_head, expr_calls_tail);
-            tape[2] = expr_t2; tape[3] = expr_t3; tape[6] = expr_t6;
+            let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
             let semi = scan_range(end_pos, limit);
             cursor = if token_tag(semi) == ';' { u32_high(semi) } else { end_pos };
             continue;
         }
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(first);
     }
     expression_error(limit)
@@ -1682,6 +1523,7 @@ local fn proof_resolve_rw_target(module: Words, nm_s: U32, nm_e: U32, out_target
     if slot != 0u32 {
         let row = module[slot];
         if row != 0u32 && proof_fn_registry_kind(module, row) == POB_PROOF_UNIT {
+            mark_decl_used(module, row);
             out_targets.push(0u32);
             out_targets.push(row);
             return true;
@@ -1766,46 +1608,17 @@ local fn lower_proof_by_stmt(
         return u32_pair(1, if token_tag(semi) == ';' { u32_high(semi) } else { cursor });
     }
     if proof_word_eq(kf, ks, "cases") {
-        let info = module_info(module);
-        let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
-        let saved_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-        let saved_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-        let saved_effects = module[caller + MOD_FN_EFFECTS];
-        let saved_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-        let saved_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-        let saved_proof_active = module[info + MOD_INFO_PROOF_ACTIVE_HEAD];
-        let saved_scope = tape[1];
-        let saved_t2 = tape[2];
-        let saved_t3 = tape[3];
-        let saved_t6 = tape[6];
-        let expr_mark = tape.length;
-        let host_muts: Array<U32> = [];
-        proof_snapshot_host_mutables(tape, expr_mark, &host_muts);
-        module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-        tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+        let snap: Array<U32> = [];
+        let expr_mark = proof_save_state(module, caller, tape, &snap, 3u32);
         let parsed = expression(u32_pair(ks, limit), 1u32, nesting + 1u32, module, caller, tape);
         if u32_high(parsed) == U32_MAX {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return parsed;
         }
         let val = u32_low(parsed);
         let end_pos = u32_high(parsed);
         if val <= 1 {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_error(stmt_start);
         }
         prove val >= 2u32;
@@ -1813,25 +1626,12 @@ local fn lower_proof_by_stmt(
         let rty = repr_type(module, expr_ty);
         let is_enum = nominal_type(expr_ty) && module[expr_ty - TY_NOMINAL_BASE + MOD_FN_KIND] == MOD_KIND_ENUM;
         if expr_ty != TY_BOOL && !integer_type(rty) && !is_enum {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_error(stmt_start);
         }
-        let host_dirty = proof_restore_host_mutables(tape, &host_muts);
+        let host_dirty = proof_restore_snap_mutables(tape, &snap);
         if host_dirty || !proof_expr_is_pure(tape, expr_mark, module) {
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, expr_mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 2u32);
             return expression_diagnostic(module, stmt_start, end_pos, DIAG_PROOF_IMPURE);
         }
         let _ = proof_snapshot_mini(
@@ -1842,12 +1642,7 @@ local fn lower_proof_by_stmt(
             u32_pair(anchor, POB_BY_CASES),
             u32_pair(stmt_start, end_pos & 16777215u32)
         );
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, expr_mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
         let semi = scan_range(end_pos, limit);
         return u32_pair(1, if token_tag(semi) == ';' { u32_high(semi) } else { end_pos });
     }
@@ -1942,71 +1737,30 @@ local recursive fn lower_proof_calc_with_mark(
     if ot != '{' { return expression_error(u32_low(open)); }
     prove ot == '{';
     let info = module_info(module);
-    let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
-    let saved_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-    let saved_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-    let saved_effects = module[caller + MOD_FN_EFFECTS];
-    let saved_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-    let saved_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-    let saved_proof_active = module[info + MOD_INFO_PROOF_ACTIVE_HEAD];
-    let saved_scope = tape[1];
-    let saved_t2 = tape[2];
-    let saved_t3 = tape[3];
-    let saved_t6 = tape[6];
-    let mark = tape.length;
-    let host_muts: Array<U32> = [];
-    proof_snapshot_host_mutables(tape, mark, &host_muts);
-    module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-    tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+    let snap: Array<U32> = [];
+    let mark = proof_save_state(module, caller, tape, &snap, 3u32);
+    let saved_proof_active = snap[6];
 
     let first_tok = scan_range(u32_high(open), limit);
     let first_lhs_start = u32_low(first_tok);
     if first_lhs_start == u32_high(first_tok) || token_tag(first_tok) == '}' {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(u32_low(open));
     }
 
     let lhs_parsed = expression(u32_pair(u32_high(open), limit), pack_expression_mode(module, 10u32, 0u32), nesting + 1u32, module, caller, tape);
     if u32_high(lhs_parsed) == U32_MAX {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return lhs_parsed;
     }
     let first_lhs = u32_low(lhs_parsed);
     var cursor = u32_high(lhs_parsed);
     if first_lhs <= 1u32 {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(first_lhs_start);
     }
-    if !proof_expr_is_pure(tape, mark, module) || proof_restore_host_mutables(tape, &host_muts) {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+    if !proof_expr_is_pure(tape, mark, module) || proof_restore_snap_mutables(tape, &snap) {
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_diagnostic(module, first_lhs_start, cursor, DIAG_PROOF_IMPURE);
     }
 
@@ -2019,14 +1773,7 @@ local recursive fn lower_proof_calc_with_mark(
         let rel_first = u32_low(rel_tok);
         let rel_stop = u32_high(rel_tok);
         if rel_first == rel_stop {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_error(limit);
         }
         if range_tag(rel_first, rel_stop) == '}' {
@@ -2038,14 +1785,7 @@ local recursive fn lower_proof_calc_with_mark(
             else if step_count == 0u32 { rel_op }
             else { calc_combine_rel(chain_rel, rel_op) };
         if next_chain == 0u32 {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_error(rel_first);
         }
         let step_start = if step_count == 0u32 { first_lhs_start } else { rel_first };
@@ -2060,14 +1800,7 @@ local recursive fn lower_proof_calc_with_mark(
             tape
         );
         if u32_high(rhs_parsed) == U32_MAX {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return rhs_parsed;
         }
         let rhs_val = u32_low(rhs_parsed);
@@ -2077,25 +1810,11 @@ local recursive fn lower_proof_calc_with_mark(
             (!integer_type(prev_ty) && !float_type(prev_ty) && !proof_is_math_int_ty(prev_ty) &&
              !(rel_op == 256u32 && (prev_ty == TY_BOOL || proof_is_math_type(prev_ty))));
         if bad_rhs {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_error(rel_first);
         }
-        if !proof_expr_is_pure(tape, rhs_mark, module) || proof_restore_host_mutables(tape, &host_muts) {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        if !proof_expr_is_pure(tape, rhs_mark, module) || proof_restore_snap_mutables(tape, &snap) {
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_diagnostic(module, step_start, step_end, DIAG_PROOF_IMPURE);
         }
 
@@ -2124,25 +1843,11 @@ local recursive fn lower_proof_calc_with_mark(
                 )
             };
             if u32_high(by_res) == U32_MAX {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return by_res;
             }
             if is_by_block && proof_active_has_kind_since(module, step_active_before, POB_ASSUME) {
-                let _ = proof_restore_host_mutables(tape, &host_muts);
-                rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-                module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-                module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-                module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-                module[caller + MOD_FN_EFFECTS] = saved_effects;
-                proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-                tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+                let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return expression_error(u32_low(maybe_by));
             }
             cursor = u32_high(by_res);
@@ -2175,14 +1880,7 @@ local recursive fn lower_proof_calc_with_mark(
     }
 
     if step_count == 0u32 {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(u32_low(open));
     }
 
@@ -2198,13 +1896,7 @@ local recursive fn lower_proof_calc_with_mark(
         );
     }
 
-    let host_dirty = proof_restore_host_mutables(tape, &host_muts);
-    rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-    module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-    module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-    module[caller + MOD_FN_EFFECTS] = saved_effects;
-    proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-    tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+    let host_dirty = proof_rollback_state(module, caller, tape, &snap, 1u32);
     if host_dirty {
         module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
         return expression_diagnostic(module, u32_low(open), close_stop, DIAG_PROOF_IMPURE);
@@ -2287,6 +1979,7 @@ local fn lower_decreases_tuple(
     let info = module_info(module);
     let saved_proof_active = module[info + MOD_INFO_PROOF_ACTIVE_HEAD];
     let nodes: Array<U32> = [];
+    let snap: Array<U32> = [];
     var cursor = u32_high(open);
     var close_end = limit;
     var count = 0u32;
@@ -2308,56 +2001,25 @@ local fn lower_decreases_tuple(
         }
         prove count < 4u32;
 
-        let saved_scope = tape[1];
-        let saved_t2 = tape[2];
-        let saved_t3 = tape[3];
-        let saved_t6 = tape[6];
-        let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
-        let saved_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-        let saved_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-        let saved_effects = module[caller + MOD_FN_EFFECTS];
-        let saved_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-        let saved_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-        let mark = tape.length;
-        let host_muts: Array<U32> = [];
-        proof_snapshot_host_mutables(tape, mark, &host_muts);
-        module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-        tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+        let mark = proof_save_state(module, caller, tape, &snap, 3u32);
 
         let parsed = expression(u32_pair(cursor, limit), 1u32, nesting + 1u32, module, caller, tape);
         if u32_high(parsed) == U32_MAX {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 1u32);
             module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
             return parsed;
         }
         let val = u32_low(parsed);
         let end_pos = u32_high(parsed);
         if val <= 1u32 || !decreases_ty_ok(module, tape[val + 6]) {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 1u32);
             module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
             return expression_error(stmt_first);
         }
-        let host_mutated = proof_restore_host_mutables(tape, &host_muts);
+        let host_mutated = proof_restore_snap_mutables(tape, &snap);
         if host_mutated || !proof_expr_is_pure(tape, mark, module) {
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
             module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
             return expression_diagnostic(module, stmt_first, end_pos, DIAG_PROOF_IMPURE);
         }
         let node = proof_snapshot_mini(
@@ -2370,14 +2032,7 @@ local fn lower_decreases_tuple(
         );
         nodes.push(node);
 
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2;
-        tape[3] = saved_t3;
-        tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
 
         count = count + 1u32;
         let sep = scan_range(end_pos, limit);
@@ -2487,25 +2142,14 @@ fn lower_proof_statement(
     }
 
     let info = module_info(module);
-    let saved_scope = tape[1];
-    let saved_t2 = tape[2];
-    let saved_t3 = tape[3];
-    let saved_t6 = tape[6];
-    let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
-    let saved_branch_frame = module[info + MOD_INFO_BRANCH_FRAME];
-    let saved_body_flags = module[caller + MOD_FN_BODY_FLAGS];
-    let saved_effects = module[caller + MOD_FN_EFFECTS];
-    let saved_calls_head = module[caller + MOD_FN_CALLS_HEAD];
-    let saved_calls_tail = module[caller + MOD_FN_CALLS_TAIL];
-    let saved_proof_active = module[info + MOD_INFO_PROOF_ACTIVE_HEAD];
-    let mark = tape.length;
-    let host_muts: Array<U32> = [];
-    proof_snapshot_host_mutables(tape, mark, &host_muts);
-    module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
-    tape[6] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+    let snap: Array<U32> = [];
+    let mark = proof_save_state(module, caller, tape, &snap, 3u32);
+    let saved_proof_active = snap[6];
+    let saved_t3 = snap[9];
 
     var expr_start = stop;
     var expect_close_paren = false;
+    var ret_bind = 0u32;
     var ob_kind = POB_PROVE;
     var pflags = 0u32;
     var anchor = mark;
@@ -2520,32 +2164,19 @@ fn lower_proof_statement(
         anchor = 0u32;
         let open = scan_range(stop, limit);
         if token_tag(open) != '(' {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_diagnostic(module, stmt_first, u32_high(open), DIAG_RETURNS_SYNTAX);
         }
         let bnd = scan_range(u32_high(open), limit);
         let arr = scan_range(u32_high(bnd), limit);
         if !name_token(bnd) || !proof_is_fat_arrow(arr) {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_diagnostic(module, stmt_first, u32_high(arr), DIAG_RETURNS_SYNTAX);
         }
         let ret_ty = module[caller + MOD_FN_RETURN_TYPE];
         let ret_param = value_node(tape, OP_PARAM, PSIDE_RET_BINDER_ORD, 0, ret_ty);
-        let _ = bind_scalar(tape, module, u32_low(bnd), u32_high(bnd), ret_param);
+        ret_bind = bind_scalar(tape, module, u32_low(bnd), u32_high(bnd), ret_param);
+        mark_binding_proof(tape, module, ret_bind);
         expr_start = u32_high(arr);
         expect_close_paren = true;
     } else if kind == PSTMT_INVARIANT {
@@ -2569,14 +2200,7 @@ fn lower_proof_statement(
     let hint = if kind == PSTMT_DECREASES || kind == PSTMT_WITNESS { 0u32 } else { TY_BOOL };
     let parsed = expression(u32_pair(expr_start, limit), (hint << 4) | 1, nesting + 1, module, caller, tape);
     if u32_high(parsed) == U32_MAX {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return parsed;
     }
     let val = u32_low(parsed);
@@ -2584,14 +2208,7 @@ fn lower_proof_statement(
     if expect_close_paren {
         let close = scan_range(end_pos, limit);
         if token_tag(close) != ')' {
-            let _ = proof_restore_host_mutables(tape, &host_muts);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
             return expression_diagnostic(module, stmt_first, u32_high(close), DIAG_RETURNS_SYNTAX);
         }
         end_pos = u32_high(close);
@@ -2599,27 +2216,13 @@ fn lower_proof_statement(
 
     // Type validation: Bool for predicates, integer or tagged enum for `decreases`
     if val <= 1 {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(stmt_first);
     }
     prove val >= 2u32;
     // Reject `old(...)` inside `requires(...)`.
     if kind == PSTMT_REQUIRES && proof_range_has_old(tape, mark, tape.length) {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(stmt_first);
     }
     let bad_ty = if kind == PSTMT_DECREASES { !decreases_ty_ok(module, tape[val + 6]) }
@@ -2629,27 +2232,14 @@ fn lower_proof_statement(
         }
         else { tape[val + 6] != TY_BOOL };
     if bad_ty {
-        let _ = proof_restore_host_mutables(tape, &host_muts);
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
         return expression_error(stmt_first);
     }
 
     // Purity check (allows pure ops, array/view len/get, pure/spec calls; rejects host-var mutations/IO/traps)
-    let host_mutated = proof_restore_host_mutables(tape, &host_muts);
+    let host_mutated = proof_restore_snap_mutables(tape, &snap);
     if host_mutated || !proof_expr_is_pure(tape, mark, module) {
-        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-        module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-        module[info + MOD_INFO_PROOF_ACTIVE_HEAD] = saved_proof_active;
-        module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-        module[caller + MOD_FN_EFFECTS] = saved_effects;
-        proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-        tape[2] = saved_t2; tape[3] = saved_t3; tape[6] = saved_t6;
+        let _ = proof_rollback_state(module, caller, tape, &snap, 2u32);
         return expression_diagnostic(module, stmt_first, end_pos, DIAG_PROOF_IMPURE);
     }
 
@@ -2660,14 +2250,7 @@ fn lower_proof_statement(
         if token_tag(maybe_brace) == '{' && !line_before(end_pos, maybe_brace) {
             let have_mini: Array<U32> = [];
             let have_cond = proof_build_mini(tape, mark, val, &have_mini);
-            rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-            module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-            module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-            module[caller + MOD_FN_EFFECTS] = saved_effects;
-            proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-            tape[2] = saved_t2;
-            tape[3] = saved_t3;
-            tape[6] = saved_t6;
+            let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
             let blk_res = lower_proof_block_with_mark(
                 u32_pair(u32_low(maybe_brace), limit),
                 nesting + 1,
@@ -2702,14 +2285,11 @@ fn lower_proof_statement(
         u32_pair(stmt_first, (end_pos & 16777215u32) | (pflags << 24))
     );
 
-    rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_scope, mark);
-    module[info + MOD_INFO_BRANCH_FRAME] = saved_branch_frame;
-    module[caller + MOD_FN_BODY_FLAGS] = saved_body_flags;
-    module[caller + MOD_FN_EFFECTS] = saved_effects;
-    proof_restore_calls(module, caller, saved_calls_head, saved_calls_tail);
-    tape[2] = saved_t2;
-    tape[3] = saved_t3;
-    tape[6] = saved_t6;
+    if ret_bind != 0u32 && warn_unused_enabled(module) && proof_enabled(module) && decl_body_warn_active(module, caller) {
+        warn_if_unused_proof_binding(tape, ret_bind);
+    }
+
+    let _ = proof_rollback_state(module, caller, tape, &snap, 0u32);
 
     let semi = scan_range(end_pos, limit);
     let after = if token_tag(semi) == ';' { u32_high(semi) } else { end_pos };

@@ -32,6 +32,7 @@ Exercises:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import platform
 import re
@@ -1444,13 +1445,13 @@ def run_rv64_rvv_emit_parity(compiler: Path) -> None:
     )
 
 
-def run_wasm32_simd_emit_parity(compiler: Path) -> None:
+def run_wasm32_simd_emit_parity(compiler: Path, *, allow_missing_wasm_tools: bool = False) -> None:
     """Verify thin Wasm32 128-bit SIMD emitter (`self_host/30_backends/wasm_vec_emit.dew`):
     - Default Wasm32 emits validated `v128` SIMD instructions across VPK_MAP_DAG (iota/cast/
       abs/sqrt/blend/shift/u64-mul/stencil/daxpy), VPK_REDUCE_DAG (ordered f64 sum/abs-sum/dot,
       fmax, u32/u64 min/max/and/or/xor, widening u8->u32 sum), VPK_PRED_REDUCE, VPK_PRED_MAP,
       VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM (strided u8 store).
-    - `--no-simd` and `--no-simd` emit ZERO `v128` instructions and ZERO `rt.memory` /
+    - `--no-simd` emits ZERO `v128` instructions and ZERO `rt.memory` /
       `slot_probe` / `view_probe` imports.
     - Exact execution parity between native x86-64, Wasm32 SIMD (`wasmtime`), Wasm32 scalar
       (`--no-simd`), and Wasm32 `--debug-info=line` + `--debug-dwarf`, including edge lengths
@@ -1460,6 +1461,15 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
     fixture = ROOT / "fixtures" / "wasm-vec-plan-simd.dew"
     wasm_tools = shutil.which("wasm-tools")
     wasmtime = shutil.which("wasmtime")
+    in_ci = bool(os.environ.get("CI"))
+    if wasm_tools is None and (in_ci or not allow_missing_wasm_tools):
+        raise AssertionError(
+            "wasm-tools not found on PATH (pass --allow-missing-wasm-tools locally to skip Wasm WAT/validate checks)"
+        )
+    if wasmtime is None and (in_ci or not allow_missing_wasm_tools):
+        raise AssertionError(
+            "wasmtime not found on PATH (pass --allow-missing-wasm-tools locally to skip Wasm execution parity)"
+        )
     with tempfile.TemporaryDirectory(prefix="dew-wasm-vplan-") as td:
         td_path = Path(td)
         simd_obj = td_path / "simd.obj.wasm"
@@ -1467,7 +1477,6 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
         dbg_obj = td_path / "simd_dbg.obj.wasm"
         js_obj = td_path / "simd_js.obj.wasm"
         nosimd_obj = td_path / "nosimd.obj.wasm"
-        nosimd2_obj = td_path / "nosimd2.obj.wasm"
 
         for out_p, flags in (
             (simd_obj, ["--target=wasm32-wasi"]),
@@ -1475,7 +1484,6 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
             (dbg_obj, ["--target=wasm32-wasi", "--debug-info=line"]),
             (js_obj, ["--target=wasm32-js"]),
             (nosimd_obj, ["--target=wasm32-wasi", "--no-simd"]),
-            (nosimd2_obj, ["--target=wasm32-wasi", "--no-simd"]),
         ):
             r = run_cmd([str(compiler), *flags, str(fixture)])
             if r.returncode != 0:
@@ -1486,8 +1494,6 @@ def run_wasm32_simd_emit_parity(compiler: Path) -> None:
 
         if simd_obj.read_bytes() != simd_ver_obj.read_bytes():
             raise AssertionError("wasm32-wasi --verify-ir drifted emitted bytes on wasm-vec-plan-simd.dew")
-        if nosimd_obj.read_bytes() != nosimd2_obj.read_bytes():
-            raise AssertionError("--no-simd and --no-simd diverged on wasm-vec-plan-simd.dew")
 
         if wasm_tools is not None:
             for obj_p in (simd_obj, dbg_obj, js_obj, nosimd_obj):
@@ -1672,7 +1678,7 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
       VPK_PRED_REDUCE, VPK_PRED_MAP, VPK_SKIP_SCAN, VPK_OUTER_GEMM, and VPK_IDIOM, while keeping
       loop-carried overlap copies scalar.
     - `--opt=release --debug-info=full --verify-ir` emits byte-identical `.text` to `--opt=release`.
-    - `--no-simd` and `--no-simd` emit identical objects with ZERO `ymm` vector loops.
+    - `--no-simd` emits ZERO `ymm` vector loops.
     - On x86-64 Linux hosts, executes AVX2 and `--no-simd` binaries verifying exact parity on
       both `fixtures/rvv-vec-plan-parity.dew` and `fixtures/wasm-vec-plan-simd.dew`, plus exact
       OOB gather trap exit code 70.
@@ -1685,13 +1691,11 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
             avx_o = td_path / f"{stem}_avx.o"
             dbg_o = td_path / f"{stem}_dbg.o"
             nos_o = td_path / f"{stem}_nosimd.o"
-            nos2_o = td_path / f"{stem}_nosimd2.o"
 
             for out_p, flags in (
                 (avx_o, ["--target=x86_64", "--os=linux", "--opt=release"]),
                 (dbg_o, ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full", "--verify-ir"]),
                 (nos_o, ["--target=x86_64", "--os=linux", "--opt=release", "--no-simd"]),
-                (nos2_o, ["--target=x86_64", "--os=linux", "--opt=release", "--no-simd"]),
             ):
                 r = run_cmd([str(compiler), *flags, str(fix)])
                 if r.returncode != 0:
@@ -1699,9 +1703,6 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
                         f"x86_64 parity compile failed ({fix.name} {flags}):\n{r.stderr.decode('utf-8', 'replace')}"
                     )
                 out_p.write_bytes(r.stdout)
-
-            if nos_o.read_bytes() != nos2_o.read_bytes():
-                raise AssertionError(f"x86_64 --no-simd and --no-simd diverged on {fix.name}")
 
             # 1. Verify --opt=release --debug-info=full .text byte-identity
             t1_p = td_path / f"{stem}_avx.text"
@@ -1756,9 +1757,11 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
                         if pat not in body:
                             raise AssertionError(f"missing x86-64 AVX2 '{pat}' in {fn_name}:\n{body}")
             else:
-                ov_body = fn_asms.get("wv_overlap_copy_u32", "")
+                if "dw_wv_overlap_copy_u32" not in fn_asms:
+                    raise AssertionError("missing symbol dw_wv_overlap_copy_u32 in x86_64 disassembly")
+                ov_body = fn_asms["dw_wv_overlap_copy_u32"]
                 if re.search(r"\bymm\d+\b", ov_body):
-                    raise AssertionError(f"wv_overlap_copy_u32 must stay scalar on x86_64, got ymm:\n{ov_body}")
+                    raise AssertionError(f"dw_wv_overlap_copy_u32 must stay scalar on x86_64, got ymm:\n{ov_body}")
 
             # 3. Native execution parity on x86-64 Linux hosts
             if host_platform() == "linux-x86_64":
@@ -1798,6 +1801,11 @@ def run_x86_64_vec_emit_parity(compiler: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mid-end VEC_PLAN IR, TargetProfile cost model, and cross-target parity.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    parser.add_argument(
+        "--allow-missing-wasm-tools",
+        action="store_true",
+        help="Allow skipping Wasm WAT/execution parity locally when wasm-tools or wasmtime is absent (ignored in CI).",
+    )
     args = parser.parse_args()
 
     print(f"Checking mid-end VEC_PLAN IR with {args.compiler}...", flush=True)
@@ -1805,7 +1813,7 @@ def main() -> int:
     run_real_program_parity(args.compiler)
     run_x86_64_vec_emit_parity(args.compiler)
     run_rv64_rvv_emit_parity(args.compiler)
-    run_wasm32_simd_emit_parity(args.compiler)
+    run_wasm32_simd_emit_parity(args.compiler, allow_missing_wasm_tools=args.allow_missing_wasm_tools)
     print("vec-loop-plan check passed!", flush=True)
     return 0
 

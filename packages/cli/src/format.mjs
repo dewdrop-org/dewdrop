@@ -2,9 +2,9 @@
  * Dew-compiled WebAssembly formatter and language engine wrapper.
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findFirstExistingFile } from './compiler.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,15 +28,8 @@ export function resolveLanguageModulePath(explicitPath) {
     path.resolve(__dirname, '../../../build/language-service/dew-language.mjs'),
   ].filter(Boolean);
 
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return path.resolve(candidate);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  const found = findFirstExistingFile(candidates);
+  if (found) return found;
   throw new Error(
     `Could not locate dew-language.mjs. Checked: ${candidates.join(', ')}. ` +
       'Reinstall @dewlang/cli or set DEW_LANGUAGE_SERVICE.',
@@ -79,19 +72,21 @@ export function applyFormatPlan(sourceText, ops) {
     const a = ops[i] >>> 0;
     const b = ops[i + 1] >>> 0;
     if (a < 0x80000000) {
-      total += b - a;
+      if (b > a && b <= sourceBytes.length) {
+        total += b - a;
+      }
     } else {
       const spaces = a & 0x7fffffff;
       total += (b === 10 ? 1 : b === 20 ? 2 : 0) + spaces;
     }
   }
-  const out = Buffer.allocUnsafe(total);
+  const out = Buffer.alloc(total);
   let dst = 0;
   for (let i = 0; i + 1 < ops.length; i += 2) {
     const a = ops[i] >>> 0;
     const b = ops[i + 1] >>> 0;
     if (a < 0x80000000) {
-      if (b > a) {
+      if (b > a && b <= sourceBytes.length) {
         sourceBytes.copy(out, dst, a, b);
         dst += b - a;
       }

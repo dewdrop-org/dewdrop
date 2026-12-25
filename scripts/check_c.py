@@ -154,6 +154,9 @@ def main() -> int:
         return 2
 
     readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+    if not readelf and os.environ.get("CI"):
+        print("error: readelf/llvm-readelf is required in CI for C99 static-link verification", file=sys.stderr)
+        return 2
     wasmtime = shutil.which("wasmtime")
     qemu_map = {
         "aarch64": find_qemu("aarch64"),

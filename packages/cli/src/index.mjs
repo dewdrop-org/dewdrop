@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findFirstExistingFile } from './compiler.mjs';
 
 export {
   TARGET_ALIASES,
@@ -39,15 +40,8 @@ export function resolveDebuggerModulePath(explicitPath) {
     path.resolve(__dirname, '../../../build/language-service/dewbug.mjs'),
   ].filter(Boolean);
 
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return path.resolve(candidate);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  const found = findFirstExistingFile(candidates);
+  if (found) return found;
   throw new Error(
     `Could not locate dewbug.mjs. Checked: ${candidates.join(', ')}. ` +
       'Reinstall @dewlang/cli or set DEWDROP_DEWBUG_WASM.',

@@ -73,36 +73,6 @@ fn norm_is_alias_target_op(op: U32) -> Bool {
     verify_is_value_producer(op) || (op >= OP_MATH_FIRST && op <= OP_MATH_LAST) || op == OP_TOMBSTONE || op == OP_PLANNER_BARRIER
 }
 
-fn proof_math_link_mask(op: U32) -> U32 {
-    returns(m => m <= 14u32)
-    if op == OP_MATH_CONST || op == OP_SEQ_EMPTY || op == OP_SET_EMPTY || op == OP_MAP_EMPTY { return 0u32; }
-    if op == OP_MATH_FROM_INT || op == OP_MATH_NEG || op == OP_SEQ_LEN || op == OP_SEQ_FROM_ARRAY { return 2u32; }
-    if op == OP_SEQ_SLICE || op == OP_MAP_SET { return 14u32; }
-    6u32
-}
-
-fn norm_high_op_is_binary(op: U32) -> Bool {
-    returns(r => !r || (op != OP_I32_EQZ && op != OP_I64_EQZ && op != OP_VEC_PERM4))
-    if op == OP_I32_EQZ || op == OP_I64_EQZ ||
-        scalar_bitcount_op(op) || scalar_ext_unary_op(op) ||
-        op == OP_F32_ABS || op == OP_F32_NEG || op == OP_F32_SQRT ||
-        op == OP_F64_ABS || op == OP_F64_NEG || op == OP_F64_SQRT {
-        return false;
-    }
-    if op >= OP_I64_EXTEND_I32_S && op <= OP_F64_REINTERPRET_I64 { return false; }
-    if op >= OP_VEC_FIRST && op <= OP_VEC_LAST {
-        return (op >= OP_VEC_ADD && op <= OP_VEC_LE) ||
-            op == OP_VEC_REPLACE ||
-            (op >= OP_VEC_FMADD && op <= OP_VEC_FMSUB);
-    }
-    if op >= OP_VEC_SMIN && op <= OP_VEC_UMAX { return true; }
-    if op == OP_VEC_SHUFFLE { return true; }
-    if op == OP_VEC_PERM4 { return false; }
-    if op == OP_MEM_STORE { return true; }
-    if op >= OP_PACKED_MEM_FIRST { return false; }
-    true
-}
-
 const NORM_LINK_MASK2_LOW: U64 = 9252941257856525832u64
 const NORM_LINK_MASK6_LOW: U64 = 1153064728881420320u64
 
@@ -134,14 +104,14 @@ fn norm_link_mask(tape: Words, row: U32, op: U32, labeled: Bool) -> U32 {
         return if tape[row + 3] >= TAPE_FIRST_ROW { 14u32 } else { 6u32 };
     }
     if op < OP_VEC_FIRST {
-        return if norm_high_op_is_binary(op) { 6u32 } else { 2u32 };
+        return if high_op_is_binary(op) { 6u32 } else { 2u32 };
     }
     if op == OP_MEM_LOAD { return 2u32; }
     if op == OP_MEM_STORE { return 6u32; }
     if op >= OP_PACKED_MEM_FIRST && (packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT) {
         return 4u32;
     }
-    if norm_high_op_is_binary(op) { 6u32 } else { 2u32 }
+    if high_op_is_binary(op) { 6u32 } else { 2u32 }
 }
 
 // Bitmask of SSA value-operand fields (+1..+6 => bits 1..6) that should resolve OP_ALIAS / OP_BOOL_PROOF.
@@ -170,14 +140,14 @@ fn norm_value_mask(tape: Words, row: U32, op: U32) -> U32 {
         return if tape[row + 3] >= TAPE_FIRST_ROW { 14u32 } else { 6u32 };
     }
     if op < OP_VEC_FIRST {
-        return if norm_high_op_is_binary(op) { 6u32 } else { 2u32 };
+        return if high_op_is_binary(op) { 6u32 } else { 2u32 };
     }
     if op == OP_MEM_LOAD { return 2u32; }
     if op == OP_MEM_STORE { return 6u32; }
     if op >= OP_PACKED_MEM_FIRST && (packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT) {
         return 0u32;
     }
-    if norm_high_op_is_binary(op) { 6u32 } else { 2u32 }
+    if high_op_is_binary(op) { 6u32 } else { 2u32 }
 }
 
 fn norm_resolve_val(alias_root: Words, has_alias: Bool, raw: U32, end: U32) -> U32 {
@@ -273,27 +243,32 @@ fn norm_is_active_store(tape: Words, row: U32, end: U32) -> Bool {
     oop != OP_OBJECT_ELIDED && oop != OP_TOMBSTONE
 }
 
-// Called only when at least one kept row references an OP_TOMBSTONE after alias resolution.
-// Runs a linear demand BFS matching verify_ir:
-// - Any OP_TOMBSTONE reached by a live demanded consumer is pinned (NORM_KEEP) so verify_ir
-//   catches VERIFY_ERR_TOMBSTONE_REF loudly.
-// - Any undemanded pure value row / dead select / dead edge-move referencing a stripped row
-//   is cascaded to NORM_STRIP so zero stale tombstones survive valid prune_dead_values tapes.
-fn norm_resolve_tombstone_refs(
+// Shared linear demand BFS over `tape` matching verify_ir.
+// `end_flags`: u32_pair(end, bfs_flags) where
+//   bit 0 (1): has_ctrl       — track OP_EDGE -> OP_PHI move edges
+//   bit 1 (2): strict_fp      — seed FP flag-raising rows as demand roots
+//   bit 2 (4): pin_tombstones — unstrip any demanded OP_TOMBSTONE row
+fn norm_demand_bfs(
     tape: Words,
     strip_flags: Words,
+    dem: Words,
     resolved_result: U32,
-    end: U32
+    end_flags: U64,
+    pside: Words
 ) -> Unit {
+    let end = u32_low(end_flags);
+    let bfs_flags = u32_high(end_flags);
+    let has_ctrl = (bfs_flags & 1u32) != 0u32;
+    let strict_fp = (bfs_flags & 2u32) != 0u32;
+    let pin_tombstones = (bfs_flags & 4u32) != 0u32;
     let n_rows = norm_row_index(end);
-    let dem_buf: Array<U32> = [];
-    let dem = &dem_buf;
-    append_zero_words(dem, n_rows);
     let mv_head_buf: Array<U32> = [];
     let mv_head = &mv_head_buf;
-    append_zero_words(mv_head, n_rows);
     let mv_pool_buf: Array<U32> = [];
     let mv_pool = &mv_pool_buf;
+    if has_ctrl {
+        append_zero_words(mv_head, n_rows);
+    }
     let work_buf: Array<U32> = [];
     let work = &work_buf;
 
@@ -306,14 +281,15 @@ fn norm_resolve_tombstone_refs(
         else if op == OP_UNREACHABLE { live = false; }
         if live && (strip_flags[ri] & NORM_STATE_MASK) == NORM_KEEP {
             if op == OP_BRANCH || op == OP_RETURN || op == OP_CALL || op == OP_RUNTIME_CALL ||
-                op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_SCRATCH_RESTORE || op == OP_GUARD_NULL ||
-                op == OP_GUARD_BOUNDS || op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW ||
-                op == OP_GUARD_TRUE || op == OP_BLACK_BOX || op == OP_MATCH_TABLE || op == OP_TRAP ||
-                packed_mem_op(op) || native_effect_pinned(tape, row, op) {
+                op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_SCRATCH_RESTORE ||
+                op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS || op == OP_GUARD_ZERO ||
+                op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE || op == OP_BLACK_BOX ||
+                op == OP_MATCH_TABLE || op == OP_TRAP || packed_mem_op(op) ||
+                native_effect_pinned(tape, row, op) || (strict_fp && norm_fp_flag_effect(tape, row, op)) {
                 norm_mark_demand(dem, work, row, end);
             } else if (op == OP_OBJECT_STORE || op == OP_OBJECT_REGION) && norm_is_active_store(tape, row, end) {
                 norm_mark_demand(dem, work, row, end);
-            } else if op == OP_EDGE {
+            } else if has_ctrl && op == OP_EDGE {
                 var mv = tape[row + 3];
                 var steps = 0u32;
                 while mv != 0 && steps < n_rows {
@@ -338,6 +314,9 @@ fn norm_resolve_tombstone_refs(
     }
 
     if resolved_result > 1 { norm_mark_demand(dem, work, resolved_result, end); }
+    if pside.length >= PSIDE_HDR_WORDS {
+        norm_mark_pside_demand(pside, strip_flags, dem, work, end);
+    }
 
     var wi = 0u32;
     while wi < work.length {
@@ -345,8 +324,10 @@ fn norm_resolve_tombstone_refs(
         wi = wi + 1;
         let op = tape[cur];
         if op == OP_TOMBSTONE {
-            let ci = norm_row_index(cur);
-            strip_flags[ci] = strip_flags[ci] & (U32_MAX ^ NORM_STATE_MASK);
+            if pin_tombstones {
+                let ci = norm_row_index(cur);
+                strip_flags[ci] = strip_flags[ci] & (U32_MAX ^ NORM_STATE_MASK);
+            }
             continue;
         }
         if op == OP_RETURN {
@@ -356,6 +337,7 @@ fn norm_resolve_tombstone_refs(
             var rsteps = 0u32;
             while rarg != 0 && rsteps < n_rows {
                 if !norm_valid_row(rarg, end) || tape[rarg] != OP_ARG_LINK { break; }
+                dem[norm_row_index(rarg)] = 1;
                 let av = tape[rarg + 1];
                 if av > 1 { norm_mark_demand(dem, work, av, end); }
                 rarg = tape[rarg + 2];
@@ -368,6 +350,7 @@ fn norm_resolve_tombstone_refs(
             var steps = 0u32;
             while arg != 0 && steps < n_rows {
                 if !norm_valid_row(arg, end) || tape[arg] != OP_ARG_LINK { break; }
+                dem[norm_row_index(arg)] = 1;
                 let av = tape[arg + 1];
                 if av > 1 { norm_mark_demand(dem, work, av, end); }
                 arg = tape[arg + 2];
@@ -380,12 +363,14 @@ fn norm_resolve_tombstone_refs(
             continue;
         }
         if op == OP_PHI {
-            var ent = mv_head[norm_row_index(cur)];
-            while ent != 0 {
-                let base = ent - 1;
-                let sv = mv_pool[base];
-                if sv > 1 { norm_mark_demand(dem, work, sv, end); }
-                ent = mv_pool[base + 1];
+            if has_ctrl {
+                var ent = mv_head[norm_row_index(cur)];
+                while ent != 0 {
+                    let base = ent - 1;
+                    let sv = mv_pool[base];
+                    if sv > 1 { norm_mark_demand(dem, work, sv, end); }
+                    ent = mv_pool[base + 1];
+                }
             }
             continue;
         }
@@ -399,12 +384,37 @@ fn norm_resolve_tombstone_refs(
             field = field + 1;
         }
     }
+}
+
+// Called only when at least one kept row references an OP_TOMBSTONE after alias resolution.
+// Runs a linear demand BFS matching verify_ir:
+// - Any OP_TOMBSTONE reached by a live demanded consumer is pinned (NORM_KEEP) so verify_ir
+//   catches VERIFY_ERR_TOMBSTONE_REF loudly.
+// - Any undemanded pure value row / dead select / dead edge-move referencing a stripped row
+//   is cascaded to NORM_STRIP so zero stale tombstones survive valid prune_dead_values tapes.
+fn norm_resolve_tombstone_refs(
+    tape: Words,
+    strip_flags: Words,
+    resolved_result: U32,
+    end: U32
+) -> Unit {
+    let n_rows = norm_row_index(end);
+    let dem_buf: Array<U32> = [];
+    let dem = &dem_buf;
+    append_zero_words(dem, n_rows);
+    let no_pside_buf: Array<U32> = [];
+    let no_pside = &no_pside_buf;
+    norm_demand_bfs(tape, strip_flags, dem, resolved_result, u32_pair(end, 5u32), no_pside);
 
     // Forward cascade: strip any undemanded pure row whose input was stripped/tombstoned,
     // and clear unused OP_EDGE +1 values / strip dead undemanded OP_SELECT / OP_EDGE_MOVE.
-    row = TAPE_FIRST_ROW;
-    ri = 1u32;
+    if end < TAPE_FIRST_ROW { return; }
+    var row = TAPE_FIRST_ROW;
+    var ri = 1u32;
     while row < end {
+        invariant row <= end
+        decreases end - row
+        if end - row < TAPE_STRIDE { break; }
         if (strip_flags[ri] & NORM_STATE_MASK) == NORM_KEEP && dem[ri] == 0 {
             let op = tape[row];
             if op == OP_EDGE_MOVE {
@@ -525,131 +535,22 @@ fn norm_prune_dead_labeled(
     pside: Words
 ) -> U32 {
     let strip_barrier = (flags_in & 1u32) != 0u32;
-    let has_ctrl = (flags_in & 2u32) != 0u32;
-    let strict_fp = (flags_in & 4u32) != 0u32;
+    let bfs_flags = ((flags_in >> 1) & 3u32);
     let n_rows = norm_row_index(end);
     let dem_buf: Array<U32> = [];
     let dem = &dem_buf;
     append_zero_words(dem, n_rows);
-    let mv_head_buf: Array<U32> = [];
-    let mv_head = &mv_head_buf;
-    let mv_pool_buf: Array<U32> = [];
-    let mv_pool = &mv_pool_buf;
-    if has_ctrl {
-        append_zero_words(mv_head, n_rows);
-    }
-    let work_buf: Array<U32> = [];
-    let work = &work_buf;
-
-    var live = true;
-    var row = TAPE_FIRST_ROW;
-    var ri = 1u32;
-    while row < end {
-        let op = tape[row];
-        if op == OP_BLOCK { live = true; }
-        else if op == OP_UNREACHABLE { live = false; }
-        if live && (strip_flags[ri] & NORM_STATE_MASK) == NORM_KEEP {
-            if op == OP_BRANCH || op == OP_RETURN || op == OP_CALL || op == OP_RUNTIME_CALL ||
-                op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_SCRATCH_RESTORE ||
-                op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS || op == OP_GUARD_ZERO ||
-                op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE || op == OP_BLACK_BOX ||
-                op == OP_MATCH_TABLE || op == OP_TRAP || packed_mem_op(op) ||
-                native_effect_pinned(tape, row, op) || (strict_fp && norm_fp_flag_effect(tape, row, op)) {
-                norm_mark_demand(dem, work, row, end);
-            } else if (op == OP_OBJECT_STORE || op == OP_OBJECT_REGION) && norm_is_active_store(tape, row, end) {
-                norm_mark_demand(dem, work, row, end);
-            } else if op == OP_EDGE {
-                var mv = tape[row + 3];
-                var steps = 0u32;
-                while mv != 0 && steps < n_rows {
-                    invariant steps <= n_rows
-                    decreases n_rows - steps
-                    if !norm_valid_row(mv, end) || tape[mv] != OP_EDGE_MOVE { break; }
-                    let dst = tape[mv + 6];
-                    if norm_valid_row(dst, end) && tape[dst] == OP_PHI {
-                        let di = norm_row_index(dst);
-                        let ent = mv_pool.length + 1;
-                        mv_pool.push(tape[mv + 1]);
-                        mv_pool.push(mv_head[di]);
-                        mv_head[di] = ent;
-                    }
-                    mv = tape[mv + 2];
-                    steps = steps + 1;
-                }
-            }
-        }
-        row = row + TAPE_STRIDE;
-        ri = ri + 1;
-    }
-
-    if resolved_result > 1 { norm_mark_demand(dem, work, resolved_result, end); }
-    if pside.length >= PSIDE_HDR_WORDS {
-        norm_mark_pside_demand(pside, strip_flags, dem, work, end);
-    }
-
-    var wi = 0u32;
-    while wi < work.length {
-        let cur = work[wi];
-        wi = wi + 1;
-        let op = tape[cur];
-        if op == OP_RETURN {
-            let v0 = tape[cur + 1];
-            if v0 > 1 { norm_mark_demand(dem, work, v0, end); }
-            var rarg = tape[cur + 2];
-            var rsteps = 0u32;
-            while rarg != 0 && rsteps < n_rows {
-                if !norm_valid_row(rarg, end) || tape[rarg] != OP_ARG_LINK { break; }
-                dem[norm_row_index(rarg)] = 1;
-                let av = tape[rarg + 1];
-                if av > 1 { norm_mark_demand(dem, work, av, end); }
-                rarg = tape[rarg + 2];
-                rsteps = rsteps + 1;
-            }
-            continue;
-        }
-        if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT {
-            var arg = tape[cur + 2];
-            var steps = 0u32;
-            while arg != 0 && steps < n_rows {
-                if !norm_valid_row(arg, end) || tape[arg] != OP_ARG_LINK { break; }
-                dem[norm_row_index(arg)] = 1;
-                let av = tape[arg + 1];
-                if av > 1 { norm_mark_demand(dem, work, av, end); }
-                arg = tape[arg + 2];
-                steps = steps + 1;
-            }
-            if op == OP_CALL && tape[cur + 5] >= U32_SIGN_BIT &&
-                (tape[cur + 6] < TY_VEC_FIRST || tape[cur + 6] > TY_VEC_LAST) {
-                norm_mark_demand(dem, work, tape[cur + 5] & U32_LOW31_MASK, end);
-            }
-            continue;
-        }
-        if op == OP_PHI {
-            var ent = mv_head[norm_row_index(cur)];
-            while ent != 0 {
-                let base = ent - 1;
-                let sv = mv_pool[base];
-                if sv > 1 { norm_mark_demand(dem, work, sv, end); }
-                ent = mv_pool[base + 1];
-            }
-            continue;
-        }
-        let vmask = norm_value_mask(tape, cur, op);
-        var field = 1u32;
-        while (vmask >> field) != 0 {
-            if (vmask & (1u32 << field)) != 0 {
-                let v = tape[cur + field];
-                if v > 1 { norm_mark_demand(dem, work, v, end); }
-            }
-            field = field + 1;
-        }
-    }
+    norm_demand_bfs(tape, strip_flags, dem, resolved_result, u32_pair(end, bfs_flags), pside);
 
     var stripped = 0u32;
     var stripped_phi = false;
-    row = TAPE_FIRST_ROW;
-    ri = 1u32;
+    if end < TAPE_FIRST_ROW { return 0u32; }
+    var row = TAPE_FIRST_ROW;
+    var ri = 1u32;
     while row < end {
+        invariant row <= end
+        decreases end - row
+        if end - row < TAPE_STRIDE { break; }
         if (strip_flags[ri] & NORM_STATE_MASK) == NORM_KEEP && dem[ri] == 0 {
             let op = tape[row];
             var drop = false;
@@ -1047,12 +948,13 @@ fn proof_mini_operand_mask(op: U32) -> U32 {
     }
     if op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS { return 14u32; }
     if op == OP_PROOF_BEGIN || op == OP_REBRAND || op == OP_MEM_LOAD { return 2u32; }
+    if op >= OP_PROOF_FIRST && op <= OP_PROOF_LAST { return 0u32; }
     if op == OP_MEM_STORE { return 6u32; }
     if op_is_fma(op) { return 14u32; }
     if op >= OP_PACKED_MEM_FIRST && (packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT) {
         return 4u32;
     }
-    if norm_high_op_is_binary(op) { return 6u32; }
+    if high_op_is_binary(op) { return 6u32; }
     2u32
 }
 

@@ -334,6 +334,10 @@ install_from_source() {
     step "Packaging clean Dewdrop installation"
     archive_out="$TMP_DIR/dewdrop-${PLATFORM}.tar.gz"
     case "$PLATFORM" in
+        linux-riscv64)
+            (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just dew dewlink dewfmt dewtest dewbench dewdis dewpkg)
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew --root-dir "dewdrop-${PLATFORM}")
+            ;;
         linux-*)
             (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just tools)
             (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew --root-dir "dewdrop-${PLATFORM}")

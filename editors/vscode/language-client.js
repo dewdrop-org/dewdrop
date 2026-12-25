@@ -8,6 +8,8 @@ const SEMANTIC_TOKEN_TYPES = [
   'parameter', 'variable', 'property', 'number', 'string', 'operator', 'macro', 'typeParameter',
 ];
 const SEMANTIC_TOKEN_MODIFIERS = ['declaration', 'readonly', 'defaultLibrary', 'modification'];
+const MAX_HEADER_BYTES = 16 * 1024;
+const MAX_CONTENT_LENGTH = 64 * 1024 * 1024;
 
 function toVscodeRange(r) {
   return new vscode.Range(
@@ -84,6 +86,32 @@ class DewLspClient {
     return this.readyPromise;
   }
 
+  _resetTransport(reason) {
+    for (const [, entry] of this.pending) {
+      entry.reject(new Error(reason));
+    }
+    this.pending.clear();
+    this.child = null;
+    this.ready = false;
+    this.readyPromise = null;
+    this._chunks = [];
+    this._bufferedBytes = 0;
+    this._pendingLength = -1;
+  }
+
+  _failFraming(reason) {
+    this.output.appendLine(`Dew language service framing error: ${reason}`);
+    const child = this.child;
+    this._resetTransport(reason);
+    if (child && child.exitCode === null) {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async _spawnAndInit() {
     const modulePath = resolveLanguageModule(this.extension);
     if (!modulePath) {
@@ -95,40 +123,64 @@ class DewLspClient {
     }
     const serverScript = path.join(this.extension.extensionPath, 'server', 'lsp.mjs');
     const compilerWasm = resolveBundledArtifact(this.extension, 'compilerWasmPath', 'dewdrop.wasm');
-    this.child = childProcess.spawn(process.execPath, [serverScript], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
-        DEW_LANGUAGE_SERVICE: modulePath,
-        ...(compilerWasm ? { DEWDROP_COMPILER_WASM: compilerWasm } : {}),
-      },
-      windowsHide: true,
-    });
-    this.child.stdout.on('data', (chunk) => this._onData(chunk));
-    this.child.stderr.setEncoding('utf8').on('data', (text) => this.output.append(text));
-    this.child.once('exit', (code, signal) => {
-      for (const [, entry] of this.pending) {
-        entry.reject(new Error(`Dew language service exited (${code ?? signal})`));
+    let child = null;
+    try {
+      child = childProcess.spawn(process.execPath, [serverScript], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          DEW_LANGUAGE_SERVICE: modulePath,
+          ...(compilerWasm ? { DEWDROP_COMPILER_WASM: compilerWasm } : {}),
+        },
+        windowsHide: true,
+      });
+      this.child = child;
+      child.once('error', (err) => {
+        this.output.appendLine(`Dew language service spawn error: ${err.message}`);
+        if (this.child === child) {
+          this._resetTransport(`Dew language service spawn error: ${err.message}`);
+        }
+      });
+      child.stdout.on('data', (chunk) => {
+        if (this.child === child) this._onData(chunk);
+      });
+      child.stderr.setEncoding('utf8').on('data', (text) => this.output.append(text));
+      child.once('exit', (code, signal) => {
+        if (this.child === child) {
+          this._resetTransport(`Dew language service exited (${code ?? signal})`);
+        }
+      });
+
+      await this.request('initialize', {
+        processId: process.pid,
+        rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? null,
+        capabilities: {},
+      });
+      this.notify('initialized', {});
+      this.ready = true;
+
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId === 'dew') this.didOpen(doc);
       }
-      this.pending.clear();
-      this.child = null;
-      this.ready = false;
-      this.readyPromise = null;
-    });
-
-    await this.request('initialize', {
-      processId: process.pid,
-      rootUri: vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? null,
-      capabilities: {},
-    });
-    this.notify('initialized', {});
-    this.ready = true;
-
-    for (const doc of vscode.workspace.textDocuments) {
-      if (doc.languageId === 'dew') this.didOpen(doc);
+      return true;
+    } catch (err) {
+      this.output.appendLine(`Dew language service failed to start: ${err?.message || err}`);
+      if (child && child.exitCode === null) {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      }
+      if (this.child === child) {
+        this._resetTransport(`Dew language service failed to start: ${err?.message || err}`);
+      } else {
+        this.ready = false;
+        this.readyPromise = null;
+      }
+      return false;
     }
-    return true;
   }
 
   async restart() {
@@ -152,7 +204,7 @@ class DewLspClient {
           timer = setTimeout(() => reject(new Error('LSP shutdown timed out')), 1500);
         }),
       ]);
-      this.notify('exit', null);
+      if (this.child === child) this.notify('exit', null);
     } catch {
       // Ignore shutdown error/timeout and terminate child
     } finally {
@@ -161,11 +213,9 @@ class DewLspClient {
     if (child.exitCode === null) {
       child.kill();
     }
-    this.child = null;
-    this.readyPromise = null;
-    this._chunks = [];
-    this._bufferedBytes = 0;
-    this._pendingLength = -1;
+    if (this.child === child) {
+      this._resetTransport('Dew language service stopped');
+    }
   }
 
   _write(payload) {
@@ -204,8 +254,16 @@ class DewLspClient {
         const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._bufferedBytes);
         const headerEnd = buf.indexOf('\r\n\r\n');
         if (headerEnd < 0) {
+          if (buf.length > MAX_HEADER_BYTES) {
+            this._failFraming('LSP header exceeds maximum size');
+            return;
+          }
           this._chunks = [buf];
           break;
+        }
+        if (headerEnd > MAX_HEADER_BYTES) {
+          this._failFraming('LSP header exceeds maximum size');
+          return;
         }
         const header = buf.subarray(0, headerEnd).toString('ascii');
         const rest = buf.subarray(headerEnd + 4);
@@ -213,11 +271,13 @@ class DewLspClient {
         this._bufferedBytes = rest.length;
         const match = /Content-Length:\s*(\d+)/i.exec(header);
         if (!match) {
-          continue;
+          this._failFraming('Malformed LSP header: missing Content-Length');
+          return;
         }
         const len = Number(match[1]);
-        if (!Number.isSafeInteger(len) || len < 0) {
-          continue;
+        if (!Number.isSafeInteger(len) || len < 0 || len > MAX_CONTENT_LENGTH) {
+          this._failFraming('Invalid LSP Content-Length');
+          return;
         }
         this._pendingLength = len;
       }
@@ -241,6 +301,7 @@ class DewLspClient {
       } catch {
         continue;
       }
+      if (!msg || typeof msg !== 'object') continue;
       if (msg.id !== undefined && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);

@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from check_common import strip_comments_and_strings  # noqa: E402
 
 
 def run(cmd, cwd=ROOT, check=True, env=None):
@@ -26,61 +31,17 @@ def run(cmd, cwd=ROOT, check=True, env=None):
     )
 
 
-def _strip_dew_comments_and_literals(text: str) -> str:
-    """Replace comments and string/char literals with spaces while preserving line numbers.
-
-    Matches Dew's lexer (`runtime/driver/scanner.dew`, `self_host/10_frontend/lexer.dew`):
-    - `/* ... */` block comments do NOT nest (close at first `*/`).
-    - String/char literals terminate on unescaped newlines (`\\n`/`\\r`).
-    """
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            while i < n and text[i] not in ("\n", "\r"):
-                out.append(" ")
-                i += 1
-        elif ch == "/" and nxt == "*":
-            out.append("  ")
-            i += 2
-            while i < n:
-                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    out.append("  ")
-                    i += 2
-                    break
-                out.append("\n" if text[i] == "\n" else " ")
-                i += 1
-        elif ch == '"' or ch == "'":
-            quote = ch
-            out.append(" ")
-            i += 1
-            while i < n:
-                c = text[i]
-                if c == "\n" or c == "\r":
-                    out.append(c)
-                    i += 1
-                    break
-                if c == "\\" and i + 1 < n and text[i + 1] not in ("\n", "\r"):
-                    out.append("  ")
-                    i += 2
-                elif c == quote:
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    out.append(" ")
-                    i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
 def _objcopy_bin() -> str:
-    return os.environ.get("LLVM_OBJCOPY", "objcopy")
+    env_bin = os.environ.get("LLVM_OBJCOPY")
+    if env_bin:
+        resolved = shutil.which(env_bin) or (env_bin if Path(env_bin).is_file() else None)
+        if resolved:
+            return resolved
+        raise RuntimeError(f"LLVM_OBJCOPY={env_bin!r} not found")
+    found = shutil.which("llvm-objcopy")
+    if not found:
+        raise RuntimeError("llvm-objcopy not found on PATH (set LLVM_OBJCOPY or install llvm)")
+    return found
 
 
 _ASSUME_KW_RE = re.compile(r"\bassume\b")
@@ -92,7 +53,7 @@ def assert_no_assume_statements(src_path: Path, rel_label: str) -> None:
     # inside valid Dew string literals and would desynchronize line numbers or allow bypasses).
     raw_text = src_path.read_text(encoding="utf-8").replace("\r\n", "\n")
     raw_lines = raw_text.split("\n")
-    stripped_lines = _strip_dew_comments_and_literals(raw_text).split("\n")
+    stripped_lines = strip_comments_and_strings(raw_text).split("\n")
     for lineno, (sline, rline) in enumerate(zip(stripped_lines, raw_lines), 1):
         if _ASSUME_KW_RE.search(sline):
             raise RuntimeError(f"forbidden `assume` shortcut in {rel_label}:{lineno}: {rline.strip()}")
@@ -6398,8 +6359,8 @@ export fn main() -> U32 { multibit_bad8(4u32) }
 
     # Verify our comment/string-stripping `assume` scanner catches non-nested `/* /* */ assume true /* */`
     # AND does not split lines on `\x0c` inside string literals!
-    if not _ASSUME_KW_RE.search(_strip_dew_comments_and_literals("fn f() { /* /* */ assume true /* */ 0 }")):
-        raise RuntimeError("_strip_dew_comments_and_literals failed to detect non-nested block-comment assume bypass!")
+    if not _ASSUME_KW_RE.search(strip_comments_and_strings("fn f() { /* /* */ assume true /* */ 0 }")):
+        raise RuntimeError("strip_comments_and_strings failed to detect non-nested block-comment assume bypass!")
     ff_bypass = tmp / "ff_assume_bypass.dew"
     ff_bypass.write_text('fn f(x: U32) -> U32 { let _s = "a\x0cb"; assume x > 0u32; x }\n', encoding="utf-8")
     try:
@@ -7917,15 +7878,22 @@ export fn main() -> U32 { f(M::None, true) }
 """,
         ),
     ]
+    phase1_frontend_rejects = frozenset({
+        "self_recursive_lemma",
+        "mutually_cyclic_lemmas",
+        "imp_outside_proof_expr",
+        "iff_outside_proof_expr",
+        "lemma_spec_fn_cycle",
+        "if_pat_guard_stops_before_or",
+    })
     for name, cli_flags, src in neg_cases:
         p = tmp / f"phase1_neg_{name}.dew"
         p.write_text(src)
         res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
-        if res.returncode == 0:
-            raise RuntimeError(f"phase1 negative case `{name}` unexpectedly passed!")
-        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+        expected_rc = 1 if name in phase1_frontend_rejects else 4
+        if res.returncode != expected_rc:
             raise RuntimeError(
-                f"phase1 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+                f"phase1 negative case `{name}` expected rc={expected_rc}, got rc={res.returncode}:\n{res.stderr}"
             )
     print(f"  [ok] Phase 1 compositional lemmas passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
@@ -8266,15 +8234,20 @@ export fn main() -> U32 { 0u32 }
 """,
         ),
     ]
+    phase2_frontend_rejects = frozenset({
+        "calc_mixed_directions",
+        "rw_empty_brackets",
+        "calc_assume_false",
+        "rw_nonexistent_name",
+    })
     for name, cli_flags, src in neg_cases:
         p = tmp / f"phase2_neg_{name}.dew"
         p.write_text(src)
         res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
-        if res.returncode == 0:
-            raise RuntimeError(f"phase2 negative case `{name}` unexpectedly passed!")
-        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+        expected_rc = 1 if name in phase2_frontend_rejects else 4
+        if res.returncode != expected_rc:
             raise RuntimeError(
-                f"phase2 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+                f"phase2 negative case `{name}` expected rc={expected_rc}, got rc={res.returncode}:\n{res.stderr}"
             )
     print(f"  [ok] Phase 2 generics/cases/calc/rw passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
@@ -8759,15 +8732,20 @@ export fn main() -> U32 { 0u32 }
 """,
         ),
     ]
+    phase3_frontend_rejects = frozenset({
+        "non_recursive_self_call",
+        "thin_newtype_float_decreases",
+        "while_lex_decreases",
+        "feature_off_pub_recursive_lemma",
+    })
     for name, cli_flags, src in neg_cases:
         p = tmp / f"phase3_neg_{name}.dew"
         p.write_text(src)
         res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
-        if res.returncode == 0:
-            raise RuntimeError(f"phase3 negative case `{name}` unexpectedly passed!")
-        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+        expected_rc = 1 if name in phase3_frontend_rejects else 4
+        if res.returncode != expected_rc:
             raise RuntimeError(
-                f"phase3 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+                f"phase3 negative case `{name}` expected rc={expected_rc}, got rc={res.returncode}:\n{res.stderr}"
             )
     print(f"  [ok] Phase 3 inductive lemmas passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
@@ -9191,15 +9169,21 @@ export fn main() -> U32 { 0u32 }
 """,
         ),
     ]
+    phase4_frontend_rejects = frozenset({
+        "obtain_skolem_escape",
+        "old_in_requires",
+        "nested_old_old",
+        "indirect_nested_old",
+        "old_in_spec_fn",
+    })
     for name, cli_flags, src in neg_cases:
         p = tmp / f"phase4_neg_{name}.dew"
         p.write_text(src)
         res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
-        if res.returncode == 0:
-            raise RuntimeError(f"phase4 negative case `{name}` unexpectedly passed!")
-        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+        expected_rc = 1 if name in phase4_frontend_rejects else 4
+        if res.returncode != expected_rc:
             raise RuntimeError(
-                f"phase4 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+                f"phase4 negative case `{name}` expected rc={expected_rc}, got rc={res.returncode}:\n{res.stderr}"
             )
     print(f"  [ok] Phase 4 quantifiers & old() passed (strict + ON/OFF parity + {len(pos_cases)} positive regressions + {len(neg_cases)} fail-closed negatives)")
 
@@ -9631,15 +9615,31 @@ export fn main() -> U32 {
 """,
         ),
     ]
+    phase5_frontend_rejects = frozenset({
+        "math_int_param_exec_prove_on",
+        "math_int_param_exec_prove_off",
+        "math_nat_ret_exec",
+        "seq_local_exec",
+        "set_local_exec",
+        "map_local_exec",
+        "borrow_math_int",
+        "array_math_int",
+        "struct_math_int_field",
+        "math_nat_from_neg_i32",
+        "math_nat_from_signed_var",
+        "compound_math_tuple_escape",
+        "compound_math_alias_escape",
+        "seq_get_neg_literal",
+        "seq_get_neg_math_int",
+    })
     for name, cli_flags, src in neg_cases:
         p = tmp / f"phase5_neg_{name}.dew"
         p.write_text(src)
         res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
-        if res.returncode == 0:
-            raise RuntimeError(f"phase5 negative case `{name}` unexpectedly passed!")
-        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+        expected_rc = 1 if name in phase5_frontend_rejects else 4
+        if res.returncode != expected_rc:
             raise RuntimeError(
-                f"phase5 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+                f"phase5 negative case `{name}` expected rc={expected_rc}, got rc={res.returncode}:\n{res.stderr}"
             )
     print(f"  [ok] Phase 5 math types & tactics passed (strict + ON/OFF parity + {len(neg_cases)} fail-closed negatives)")
 
@@ -9989,11 +9989,9 @@ export fn main() -> U32 { 0u32 }
         p = tmp / f"phase6_neg_{name}.dew"
         p.write_text(src)
         res = run([str(dew_cli)] + cli_flags + [str(p)], check=False)
-        if res.returncode == 0:
-            raise RuntimeError(f"phase6 negative case `{name}` unexpectedly passed!")
-        if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+        if res.returncode != 1:
             raise RuntimeError(
-                f"phase6 negative case `{name}` crashed/trapped with rc={res.returncode}:\n{res.stderr}"
+                f"phase6 negative case `{name}` expected rc=1 (frontend spec-type rejection), got rc={res.returncode}:\n{res.stderr}"
             )
         if "dewdrop:" not in res.stderr:
             raise RuntimeError(
@@ -10766,9 +10764,12 @@ export fn main() -> U32 {
     o0 = tmp / "div0.o"
     o1 = tmp / "div1.o"
     od = tmp / "divd.o"
-    r0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(div_pos)], stdout=o0.open("wb"), stderr=subprocess.PIPE, text=True)
-    r1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(div_pos)], stdout=o1.open("wb"), stderr=subprocess.PIPE, text=True)
-    rd = subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", "--os=linux", str(div_pos)], stdout=od.open("wb"), stderr=subprocess.PIPE, text=True)
+    with o0.open("wb") as f0:
+        r0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(div_pos)], stdout=f0, stderr=subprocess.PIPE, text=True)
+    with o1.open("wb") as f1:
+        r1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(div_pos)], stdout=f1, stderr=subprocess.PIPE, text=True)
+    with od.open("wb") as fd:
+        rd = subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", "--os=linux", str(div_pos)], stdout=fd, stderr=subprocess.PIPE, text=True)
     if r0.returncode != 0 or r1.returncode != 0 or rd.returncode != 0:
         raise RuntimeError(f"prove_inl_div_pos failed: r0={r0.returncode} r1={r1.returncode} rd={rd.returncode}\n{r1.stderr}{rd.stderr}")
     t0 = extract_text(o0, tmp / "div0.text")
@@ -10821,9 +10822,12 @@ export fn main() -> U32 {
 """
     )
     c0, c1, cd = tmp / "chain0.o", tmp / "chain1.o", tmp / "chaind.o"
-    rc0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(chain_src)], stdout=c0.open("wb"), stderr=subprocess.PIPE, text=True)
-    rc1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(chain_src)], stdout=c1.open("wb"), stderr=subprocess.PIPE, text=True)
-    rcd = subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", "--os=linux", str(chain_src)], stdout=cd.open("wb"), stderr=subprocess.PIPE, text=True)
+    with c0.open("wb") as fc0:
+        rc0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(chain_src)], stdout=fc0, stderr=subprocess.PIPE, text=True)
+    with c1.open("wb") as fc1:
+        rc1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(chain_src)], stdout=fc1, stderr=subprocess.PIPE, text=True)
+    with cd.open("wb") as fcd:
+        rcd = subprocess.run([str(compiler), "--prove", "--debug-info=full", "--target=x86_64", "--os=linux", str(chain_src)], stdout=fcd, stderr=subprocess.PIPE, text=True)
     if rc0.returncode != 0 or rc1.returncode != 0 or rcd.returncode != 0:
         raise RuntimeError(f"prove_inl_chain failed: rc0={rc0.returncode} rc1={rc1.returncode} rcd={rcd.returncode}\n{rc1.stderr}")
     ct0 = extract_text(c0, tmp / "chain0.text")
@@ -10850,8 +10854,10 @@ export fn main() -> U32 {
 """
     )
     p0, p1 = tmp / "pub0.o", tmp / "pub1.o"
-    rp0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(pub_ok)], stdout=p0.open("wb"), stderr=subprocess.PIPE, text=True)
-    rp1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(pub_ok)], stdout=p1.open("wb"), stderr=subprocess.PIPE, text=True)
+    with p0.open("wb") as fp0:
+        rp0 = subprocess.run([str(compiler), "--target=x86_64", "--os=linux", str(pub_ok)], stdout=fp0, stderr=subprocess.PIPE, text=True)
+    with p1.open("wb") as fp1:
+        rp1 = subprocess.run([str(compiler), "--prove", "--verify-ir", "--target=x86_64", "--os=linux", str(pub_ok)], stdout=fp1, stderr=subprocess.PIPE, text=True)
     if rp0.returncode != 0 or rp1.returncode != 0:
         raise RuntimeError(f"prove_pub_ok failed: rp0={rp0.returncode} rp1={rp1.returncode}\n{rp1.stderr}")
     pt0 = extract_text(p0, tmp / "pub0.text")
@@ -10863,6 +10869,13 @@ export fn main() -> U32 {
         dis_p1 = run([str(dewdis), "--x86_64", str(p1)]).stdout
         if "unused_proven" in dis_p1:
             raise RuntimeError(f"unused_proven should be pruned from emitted object after verification:\n{dis_p1}")
+    else:
+        llvm_nm = os.environ.get("LLVM_NM") or shutil.which("llvm-nm")
+        if not llvm_nm:
+            raise RuntimeError("neither build/dewdis nor llvm-nm found to verify unused_proven pruning")
+        nm_p1 = run([llvm_nm, str(p1)]).stdout
+        if "unused_proven" in nm_p1:
+            raise RuntimeError(f"unused_proven should be pruned from emitted object after verification:\n{nm_p1}")
 
     pub_bad = tmp / "prove_pub_bad.dew"
     pub_bad.write_text(
@@ -10928,6 +10941,178 @@ export fn main() -> U32 {
     print("  [ok] --prove inlining, folding, unused pub pruning, debug-info parity & 3-target verify-ir regressions passed")
 
 
+def check_warn_unused_diagnostics(compiler: Path, tmp: Path) -> None:
+    """Verify `--warn-unused` across x86_64 and wasm32-wasi with and without `--prove`."""
+    src = tmp / "warn_unused_case.dew"
+    src.write_text(
+        """const DEAD_CONST: U32 = 1u32
+const USED_CONST: U32 = 3u32
+pub const PUB_CONST: U32 = 4u32
+
+spec fn dead_spec(x: U32) -> U32 { x + 1u32 }
+spec fn _ignored_spec(x: U32) -> U32 { x }
+spec fn used_spec(x: U32) -> U32 { x + 2u32 }
+
+spec enum DeadSpecEnum { DZero; DSucc(U32) }
+spec enum UsedSpecEnum { UZero; USucc(U32) }
+
+fn dead_fn(a: U32) -> U32 { a + 1u32 }
+local fn dead_local_fn() -> U32 { 7u32 }
+recursive fn dead_rec(n: U32) -> U32 {
+    if n == 0u32 { 0u32 } else { dead_rec(n - 1u32) }
+}
+recursive fn dead_guarded_rec(n: U32) -> U32 {
+    guard n == 0u32 return 0u32;
+    dead_guarded_rec(n - 1u32)
+}
+fn _ignored_fn() -> U32 { 0u32 }
+fn dead_generic<T>(x: T) -> T { x }
+pub fn pub_generic<T>(x: T) -> T { x }
+
+fn guarded_helper(x: U32) -> U32 {
+    guard x >= 100u32 return if x > 100u32 {
+        let dead_in_guard = x;
+        0u32
+    } else {
+        0u32
+    }
+    x + 1u32
+}
+
+fn used_helper(x: U32) -> U32 {
+    requires x < 100u32
+    returns(unused_ret => x < 100u32)
+    let dead_local = x + 1u32;
+    let _ok_local = x + 2u32;
+    let only_in_prove = x + 3u32;
+    var dead_var = 0u32;
+    dead_var = 1u32;
+    let arr: Array<U32> = [1u32, 2u32];
+    for dead_loop_i in &arr {
+        let _ = 0u32;
+    }
+    have implicit_have: x < 100u32;
+    have used_have: x < 200u32;
+    prove x < 200u32 by rw [used_have];
+    prove used_spec(x) == x + 2u32;
+    prove only_in_prove < 200u32;
+    prove forall(dead_q: U32 in 0..3, x < 100u32);
+    x + USED_CONST
+}
+
+lemma standalone_lemma(u: UsedSpecEnum) {
+    match u {
+        UsedSpecEnum::UZero => { prove true }
+        UsedSpecEnum::USucc(n) => { prove n == n }
+    }
+}
+
+pub fn main() -> U32 {
+    used_helper(10u32) + guarded_helper(10u32) + pub_generic::<U32>(1u32)
+}
+""",
+        encoding="utf-8",
+    )
+
+    def run_warn(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    # 1. Without `--warn-unused`: zero warnings on stderr.
+    r_off = run_warn([str(compiler), "--target=x86_64", "--os=linux", str(src)])
+    if r_off.returncode != 0 or r_off.stderr.strip():
+        raise RuntimeError(
+            f"--warn-unused off failed or emitted unexpected stderr (rc={r_off.returncode}):\n{r_off.stderr}"
+        )
+
+    # 2. `--warn-unused` WITHOUT `--prove`: warns on dead fn/const/var, NOT on proof items.
+    r_no_prove = run_warn([
+        str(compiler), "--target=x86_64", "--os=linux", "--warn-unused", "-D", "CLI_FLAG=1u32", str(src)
+    ])
+    if r_no_prove.returncode != 0:
+        raise RuntimeError(f"--warn-unused (no --prove) failed (rc={r_no_prove.returncode}):\n{r_no_prove.stderr}")
+    for expected in (
+        "unused constant `DEAD_CONST`",
+        "unused function `dead_fn`",
+        "unused function `dead_local_fn`",
+        "unused function `dead_rec`",
+        "unused function `dead_guarded_rec`",
+        "unused function `dead_generic`",
+        "unused variable `dead_in_guard`",
+        "unused variable `dead_local`",
+        "unused variable `dead_var`",
+        "unused variable `dead_loop_i`",
+    ):
+        if expected not in r_no_prove.stderr:
+            raise RuntimeError(f"missing expected warning {expected!r} in:\n{r_no_prove.stderr}")
+    if r_no_prove.stderr.count("unused variable `dead_in_guard`") != 1:
+        raise RuntimeError(f"expected exactly 1 warning for dead_in_guard:\n{r_no_prove.stderr}")
+    for forbidden in (
+        "PUB_CONST", "USED_CONST", "CLI_FLAG", "_ignored_fn", "pub_generic",
+        "used_helper", "main", "_ok_local", "dead_spec", "DeadSpecEnum",
+        "standalone_lemma", "unused_ret", "implicit_have", "used_have", "dead_q",
+    ):
+        if f"`{forbidden}`" in r_no_prove.stderr:
+            raise RuntimeError(f"unexpected false-positive warning for `{forbidden}` without --prove:\n{r_no_prove.stderr}")
+
+    # 3. `--prove --warn-unused` across BOTH x86_64 and wasm32-wasi.
+    for tgt_args in (["--target=x86_64", "--os=linux"], ["--target=wasm32-wasi"]):
+        r_prove = run_warn([
+            str(compiler), *tgt_args, "--prove", "--warn-unused", "-D", "CLI_FLAG=1u32", str(src)
+        ])
+        if r_prove.returncode != 0:
+            raise RuntimeError(f"--prove --warn-unused ({tgt_args}) failed (rc={r_prove.returncode}):\n{r_prove.stderr}")
+        for expected in (
+            "unused constant `DEAD_CONST`",
+            "unused function `dead_fn`",
+            "unused function `dead_local_fn`",
+            "unused function `dead_rec`",
+            "unused function `dead_guarded_rec`",
+            "unused function `dead_generic`",
+            "unused variable `dead_in_guard`",
+            "unused variable `dead_local`",
+            "unused variable `dead_var`",
+            "unused variable `dead_loop_i`",
+            "unused proof item `dead_spec`",
+            "unused proof item `DeadSpecEnum`",
+            "unused proof item `unused_ret`",
+            "unused proof item `dead_q`",
+        ):
+            if expected not in r_prove.stderr:
+                raise RuntimeError(
+                    f"missing expected warning {expected!r} on {tgt_args}:\n{r_prove.stderr}"
+                )
+        if r_prove.stderr.count("unused variable `dead_in_guard`") != 1:
+            raise RuntimeError(f"expected exactly 1 warning for dead_in_guard on {tgt_args}:\n{r_prove.stderr}")
+        for forbidden in (
+            "PUB_CONST", "USED_CONST", "CLI_FLAG", "_ignored_fn", "_ignored_spec",
+            "pub_generic", "used_helper", "main", "_ok_local", "only_in_prove",
+            "used_spec", "UsedSpecEnum", "implicit_have", "used_have", "standalone_lemma",
+        ):
+            if f"`{forbidden}`" in r_prove.stderr:
+                raise RuntimeError(
+                    f"unexpected false-positive warning for `{forbidden}` on {tgt_args}:\n{r_prove.stderr}"
+                )
+
+    # 4. Real formal proof fixture with implicit `have` hypotheses must emit zero warnings.
+    lemmas_fix = ROOT / "fixtures/formal/phase1_compositional_lemmas.dew"
+    r_lemmas = run_warn([
+        str(compiler), "--target=x86_64", "--os=linux", "--prove", "--warn-unused", str(lemmas_fix)
+    ])
+    if r_lemmas.returncode != 0 or r_lemmas.stderr.strip():
+        raise RuntimeError(
+            f"phase1_compositional_lemmas.dew emitted unexpected stderr under --prove --warn-unused (rc={r_lemmas.returncode}):\n{r_lemmas.stderr}"
+        )
+    print("  [ok] --warn-unused diagnostics verified (x86_64 + wasm32-wasi, with & without --prove)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -10971,6 +11156,7 @@ def main() -> int:
             check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
             check_prove_length_and_bitcount_regressions(compiler, tmp)
             check_prove_inlining_and_codegen_parity(compiler, tmp)
+            check_warn_unused_diagnostics(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)

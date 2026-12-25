@@ -169,7 +169,7 @@ async function testDirectWasmModule() {
   assert.equal(featTestLenses[7], 0, '#feature-gated test must not be misclassified as bench');
 
   // 3. Soak test: 250 repeated queries in a single Wasm instance with zero memory growth
-  const sample = 'struct Pt {\n    x: I32\n    y: I32\n}\nfn sum(p: Pt) -> I32 { p.x + p.y }\n';
+  const sample = 'struct Pt {\n    x: I32\n    y: I32\n}\nfn sum(p: Pt) -> I32 { p.x + p.y }\npub fn main() -> I32 { sum(Pt::{ x: 1; y: 2 }) }\n';
   const sampleLen = Buffer.byteLength(sample, 'utf8');
   // Warm up once
   dew.analyze_diagnostics(sample, [0], [sampleLen]);
@@ -227,8 +227,8 @@ async function testLspStdioServer() {
       '// Main module using types from sibling file',
       'pub fn compute(p: Point, scale: Coord) -> I32 {',
       '    let sum = host_add(p.x, p.y);',
-      '    let c = Color::Red;',
-      '    let tag = "🚀é"; let total = sum + scale;',
+      '    let _ = Color::Red;',
+      '    let _tag = "🚀é"; let total = sum + scale;',
       '    total',
       '}',
       '',
@@ -542,7 +542,7 @@ async function testAuditRegressions() {
     '    Empty',
     '    Direct(U32)',
     '}',
-    'fn inspect(slot: Slot) -> U32 {',
+    'pub fn inspect(slot: Slot) -> U32 {',
     '    match slot {',
     '        Direct(_) => 1',
     '        Empty => 0',
@@ -586,7 +586,7 @@ async function testAuditRegressions() {
     'pub fn ok_dots(v: Vec2) -> U32 {',
     '    v.translate(1, 2).manhattan().identity::<U32>()',
     '}',
-    'fn bad_guard(items: &Array<U32>) -> U32 {',
+    'pub fn bad_guard(items: &Array<U32>) -> U32 {',
     '    guard items.mutate(1) return 0',
     '    1',
     '}',
@@ -614,7 +614,7 @@ async function testAuditRegressions() {
   assert.equal(leakCodes.filter((c) => c === 11).length, 2, `expected 2 E011 scope-leak diagnostics, got ${leakCodes}`);
 
   // 2b. File-private `local` declarations do not collide across files, but still collide in the same file.
-  const locFileA = 'local const K: U32 = 1\nlocal fn helper() -> U32 { K }\n';
+  const locFileA = 'local const K: U32 = 1\nlocal fn helper() -> U32 { K }\npub fn use_a() -> U32 { helper() }\n';
   const locFileB = 'local const K: U32 = 2\nlocal fn helper() -> U32 { K }\npub fn main() -> U32 { helper() }\n';
   const locJoined = locFileA + '\n' + locFileB;
   const locAEnd = Buffer.byteLength(locFileA, 'utf8');
@@ -723,7 +723,7 @@ async function testAuditRegressions() {
       const guardUri = pathToFileURL(guardPath).href;
       const guardOkSrc = [
         'fn pure_zero(v: U32) -> Bool { v == 0 }',
-        'fn ok_guards(a: U32, b: U32) -> U32 {',
+        'pub fn ok_guards(a: U32, b: U32) -> U32 {',
         '    guard pure_zero(b) panic',
         '    guard a == 0 return 0',
         '    a / b',
@@ -2210,7 +2210,7 @@ async function testFormalProofSyntaxLsp() {
 async function testPhase6LeanProofInfoviewLsp() {
   const { computeProofInfoview, cacheProofNotesFromStderr, createLanguageService } = await import('../server/lsp.mjs');
   const leanSrc = [
-    'spec enum ListSpec<T> {',
+    'pub spec enum ListSpec<T> {',
     '    Nil',
     '    Cons(T, Seq<T>)',
     '}',
@@ -2229,11 +2229,12 @@ async function testPhase6LeanProofInfoviewLsp() {
     '        x + 1u32 == 1u32 + x by linear',
     '    }',
     '    prove x + 1u32 <= 11u32 by linear',
-    '    prove forall(i: MathNat in 0..4, i >= 0)',
+    '    prove forall(i: MathNat in 0..4, sum_nat(i, 0) >= 0)',
     '    prove exists(k: MathInt, k >= 0)',
     '    witness 0',
     '    obtain(w, hw) = h1',
     '    prove old(x) == x',
+    '    prove w == w',
     '}',
     '',
   ].join('\n');
@@ -2481,7 +2482,7 @@ async function testPhase6LeanProofInfoviewLsp() {
       const obtainSrc = [
         'struct Ctx { v: U32 }',
         'fn Ctx::obtain(self: Ctx, a: U32, b: U32) -> U32 { self.v + a + b }',
-        'fn caller(ctx: Ctx) -> U32 {',
+        'pub fn caller(ctx: Ctx) -> U32 {',
         '    ctx.obtain(1u32, 2u32)',
         '}',
       ].join('\n');
@@ -2527,6 +2528,293 @@ function testWave4cUnitRegressions() {
   assert.equal(oobPlan.text, 'bc');
 }
 
+async function testUnusedDiagnosticsLsp() {
+  const mod = await import(pathToFileURL(MODULE_PATH).href);
+  const dew = await mod.instantiate();
+
+  // Verify Wasm diagnostic metadata catalog for W002-W005
+  for (const [num, code] of [[22, 'W002'], [23, 'W003'], [24, 'W004'], [25, 'W005']]) {
+    const meta = dew.metadata_diagnostic(num);
+    assert.equal(meta.found, true, `metadata_diagnostic(${num}) must be found`);
+    assert.equal(meta.code, code, `metadata_diagnostic(${num}) code mismatch`);
+  }
+
+  // Verify `_`-prefixed constant does not trigger W003 even when unused
+  const ignoredConstSrc = 'const _IGNORED_CONST: U32 = 1u32;\n';
+  const ignoredConstRaw = dew.analyze_diagnostics(
+    ignoredConstSrc,
+    [0],
+    [Buffer.byteLength(ignoredConstSrc, 'utf8')],
+  );
+  const ignoredConstCodes = [];
+  for (let i = 0; i + 6 < ignoredConstRaw.length; i += 7) ignoredConstCodes.push(ignoredConstRaw[i + 6]);
+  assert.ok(!ignoredConstCodes.includes(23), `expected no W003 on _IGNORED_CONST, got codes ${ignoredConstCodes}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-unused-'));
+  try {
+    // 1. Single-file comprehensive W002 / W003 / W004 / W005 test
+    const singleDir = path.join(tmpDir, 'single');
+    fs.mkdirSync(singleDir, { recursive: true });
+    fs.writeFileSync(path.join(singleDir, 'dew.json'), '{}\n', 'utf8');
+    const filePath = path.join(singleDir, 'unused.dew');
+    const uri = pathToFileURL(filePath).href;
+    const unusedSrc = [
+      'struct Tag {',
+      '    id: U32',
+      '}',
+      'type TagAlias = Tag;',
+      'struct Tree {',
+      '    h: U32',
+      '}',
+      '',
+      'const USED_CONST: U32 = 10u32;',
+      'const DEAD_CONST: U32 = 20u32;',
+      'local const DEAD_LOCAL_CONST: U32 = 30u32;',
+      'pub const PUB_CONST: U32 = 40u32;',
+      '',
+      'fn Tree::depth(t: Tree) -> U32 { t.h }',
+      'fn U32::double(v: U32) -> U32 { v + v }',
+      'fn Tag::bump(t: Tag) -> U32 { t.id + 1u32 }',
+      '',
+      'fn used_fn(unused_param: U32) -> U32 {',
+      '    let used_let = USED_CONST;',
+      '    let dead_let = 1u32;',
+      '    var dead_var = 2u32;',
+      '    var write_only_var = 0u32;',
+      '    write_only_var = 1u32;',
+      '    var read_write_var = 0u32;',
+      '    read_write_var = read_write_var + 1u32;',
+      '    let _ignored_let = 3u32;',
+      '    let items: Array<U32> = [1u32];',
+      '    for dead_loop in items {',
+      '        let _ = 0u32;',
+      '    }',
+      '    let sx = 1u32;',
+      '    let sx = sx + 1u32;',
+      '    let sy = 1u32;',
+      '    let sy = sy + 1u32;',
+      '    let opt: Option<U32> = Option::Some(used_let + sx + read_write_var);',
+      '    match opt {',
+      '        Some(dead_pat) => 0u32',
+      '        None => 1u32',
+      '    }',
+      '}',
+      '',
+      'fn dead_fn() -> U32 { 1u32 }',
+      'local fn dead_local_fn() -> U32 { 2u32 }',
+      'recursive fn dead_rec(n: U32) -> U32 {',
+      '    if n == 0u32 { 0u32 } else { dead_rec(n - 1u32) }',
+      '}',
+      'fn _ignored_fn() -> U32 { 3u32 }',
+      'pub fn pub_fn() -> U32 { 4u32 }',
+      'export fn exported_fn() -> U32 { 5u32 }',
+      'extern "C" fn ext_fn() -> U32;',
+      'callback fn cb_fn() -> U32 { 6u32 }',
+      '#impl(eq)',
+      'fn Tag::eq(a: Tag, b: Tag) -> Bool { a.id == b.id }',
+      '',
+      'spec fn used_spec(x: U32) -> U32 { x + 1u32 }',
+      'spec fn dead_spec(x: U32) -> U32 { x + 2u32 }',
+      'spec fn _ignored_spec(x: U32) -> U32 { x + 3u32 }',
+      'pub spec fn pub_spec(x: U32) -> U32 { x + 4u32 }',
+      '',
+      'spec enum UsedSpecEnum {',
+      '    UsedVal',
+      '}',
+      'spec enum DeadSpecEnum {',
+      '    DeadVal',
+      '}',
+      '',
+      'fn main() -> U32 {',
+      '    let t = Tag::{ id: used_fn(0u32) };',
+      '    let tr = Tree::{ h: 3u32 };',
+      '    let n = 5u32;',
+      '    let ta: TagAlias = Tag::{ id: 1u32 };',
+      '    t.id + tr.depth() + n.double() + Tag::{ id: 2u32 }.bump() + ta.bump()',
+      '}',
+      '',
+      'fn with_returns(x: U32) -> U32 {',
+      '    returns(dead_ret => x == x)',
+      '    returns(_ignored_ret => x == x)',
+      '    x',
+      '}',
+      '',
+      'lemma check_spec(x: U32) {',
+      '    prove used_spec(x) == x + 1u32',
+      '    prove UsedVal == UsedVal',
+      '}',
+      '',
+      'theorem check_proof_binders(x: U32) {',
+      '    have used_have: x == x by linear',
+      '    have active_hyp: x == x by linear',
+      '    have _ignored_have: x == x by linear',
+      '    obtain(dead_w, dead_hw) = used_have',
+      '    obtain dead_w2, dead_hw2 = used_have',
+      '    obtain(_ok_w, _ok_hw) = used_have',
+      '    prove forall(dead_q: U32 in 0u32..4u32, x == x)',
+      '    prove forall(ok_q: U32 in 0u32..4u32, ok_q < 4u32)',
+      '    prove exists(dead_ex: U32, x == x)',
+      '    prove exists(ok_ex: U32, ok_ex == x)',
+      '}',
+      '',
+      'proof "standalone proof" {',
+      '    prove with_returns(1u32) == 1u32',
+      '}',
+      '',
+      'test "standalone test" {',
+      '    assert(true);',
+      '}',
+      '',
+      'bench "standalone bench" {',
+      '    let _ = 1u32;',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(filePath, unusedSrc, 'utf8');
+
+    // 2. Multi-file package test: package-private symbols used by sibling are NOT flagged,
+    // while file-private `local` and truly unreferenced private symbols ARE flagged.
+    const multiDir = path.join(tmpDir, 'multi');
+    fs.mkdirSync(multiDir, { recursive: true });
+    fs.writeFileSync(path.join(multiDir, 'dew.json'), '{}\n', 'utf8');
+    const libPath = path.join(multiDir, 'pkg_lib.dew');
+    const mainPath = path.join(multiDir, 'pkg_main.dew');
+    const libUri = pathToFileURL(libPath).href;
+    const mainUri = pathToFileURL(mainPath).href;
+    const libSrc = [
+      'const SHARED_K: U32 = 5u32;',
+      'fn shared_helper() -> U32 { 10u32 }',
+      'local fn file_only_dead() -> U32 { 1u32 }',
+      'fn truly_dead() -> U32 { 2u32 }',
+      '',
+    ].join('\n');
+    const mainSrc = [
+      'local fn file_only_dead() -> U32 { 9u32 }',
+      'pub fn main() -> U32 {',
+      '    shared_helper() + SHARED_K + file_only_dead()',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(libPath, libSrc, 'utf8');
+    fs.writeFileSync(mainPath, mainSrc, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).href,
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'dew', version: 1, text: unusedSrc },
+      });
+      const diags = await client.waitForDiagnostics(uri, (d) => d.length > 0);
+      const lines = unusedSrc.split('\n');
+      const spanText = (d) => lines[d.range.start.line].slice(d.range.start.character, d.range.end.character);
+
+      const errors = diags.filter((d) => d.severity === 1);
+      assert.deepEqual(errors, [], `Expected 0 errors in unused.dew, got ${JSON.stringify(errors)}`);
+
+      for (const d of diags) {
+        assert.equal(d.severity, 2, `Expected warning severity (2) on ${JSON.stringify(d)}`);
+        assert.deepEqual(d.tags, [1], `Expected DiagnosticTag.Unnecessary ([1]) on ${JSON.stringify(d)}`);
+      }
+
+      const byCode = (code) => diags.filter((d) => d.code === code).map(spanText).sort();
+      assert.deepEqual(
+        byCode('W002'),
+        ['dead_fn', 'dead_local_fn', 'dead_rec'],
+        `W002 mismatch: ${JSON.stringify(diags)}`,
+      );
+      assert.deepEqual(
+        byCode('W003'),
+        ['DEAD_CONST', 'DEAD_LOCAL_CONST'],
+        `W003 mismatch: ${JSON.stringify(diags)}`,
+      );
+      assert.deepEqual(
+        byCode('W004'),
+        ['dead_let', 'dead_loop', 'dead_pat', 'dead_var', 'sy', 'write_only_var'],
+        `W004 mismatch: ${JSON.stringify(diags)}`,
+      );
+      // Shadowed `sy`: ONLY the second `let sy = sy + 1u32;` must warn, not the first `let sy = 1u32;`
+      const syDiags = diags.filter((d) => d.code === 'W004' && spanText(d) === 'sy');
+      assert.equal(syDiags.length, 1);
+      assert.equal(lines[syDiags[0].range.start.line].trim(), 'let sy = sy + 1u32;');
+      assert.deepEqual(
+        byCode('W005'),
+        ['DeadSpecEnum', 'dead_ex', 'dead_q', 'dead_ret', 'dead_spec', 'dead_w', 'dead_w2'],
+        `W005 mismatch: ${JSON.stringify(diags)}`,
+      );
+
+      // Calling `dead_fn()` via live didChange clears W002 for `dead_fn`
+      const updatedSrc = unusedSrc.replace('ta.bump()', 'ta.bump() + dead_fn()');
+      client.clearNotifications();
+      client.notify('textDocument/didChange', {
+        textDocument: { uri, version: 2 },
+        contentChanges: [{ text: updatedSrc }],
+      });
+      const updatedDiags = await client.waitForDiagnostics(
+        uri,
+        (d) => !d.some((x) => x.code === 'W002' && updatedSrc.split('\n')[x.range.start.line].slice(x.range.start.character, x.range.end.character) === 'dead_fn'),
+      );
+      const updatedW002 = updatedDiags
+        .filter((d) => d.code === 'W002')
+        .map((d) => updatedSrc.split('\n')[d.range.start.line].slice(d.range.start.character, d.range.end.character))
+        .sort();
+      assert.deepEqual(updatedW002, ['dead_local_fn', 'dead_rec']);
+
+      // Real formal proof fixture must produce zero W005 false positives on `have` / `obtain` hypotheses
+      const phase1Path = path.join(REPO_ROOT, 'fixtures', 'formal', 'phase1_compositional_lemmas.dew');
+      const phase1Uri = pathToFileURL(phase1Path).href;
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: phase1Uri, languageId: 'dew', version: 1, text: fs.readFileSync(phase1Path, 'utf8') },
+      });
+      const phase1Diags = await client.waitForDiagnostics(phase1Uri);
+      const phase1W005 = phase1Diags.filter((d) => d.code === 'W005');
+      assert.deepEqual(phase1W005, [], `Expected 0 W005 diagnostics on phase1_compositional_lemmas.dew, got ${JSON.stringify(phase1W005)}`);
+
+      // Multi-file checks
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: mainUri, languageId: 'dew', version: 1, text: mainSrc },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(mainUri), [], 'pkg_main.dew must have 0 diagnostics');
+
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: libUri, languageId: 'dew', version: 1, text: libSrc },
+      });
+      const libDiags = await client.waitForDiagnostics(libUri, (d) => d.length > 0);
+      const libLines = libSrc.split('\n');
+      const libW002 = libDiags
+        .filter((d) => d.code === 'W002')
+        .map((d) => libLines[d.range.start.line].slice(d.range.start.character, d.range.end.character))
+        .sort();
+      assert.deepEqual(libW002, ['file_only_dead', 'truly_dead'], `Multi-file W002 mismatch: ${JSON.stringify(libDiags)}`);
+      assert.equal(libDiags.length, 2, `Expected only 2 W002 warnings in pkg_lib.dew, got ${JSON.stringify(libDiags)}`);
+      for (const d of libDiags) {
+        assert.equal(d.severity, 2);
+        assert.deepEqual(d.tags, [1]);
+      }
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+    console.log('  LSP unused diagnostics (W002-W005, DiagnosticTag.Unnecessary, live clear, multi-file) passed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testWave4cUnitRegressions();
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
@@ -2544,6 +2832,7 @@ async function main() {
   await testStrViewAndLocalKeywordLsp();
   await testFormalProofSyntaxLsp();
   await testPhase6LeanProofInfoviewLsp();
+  await testUnusedDiagnosticsLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

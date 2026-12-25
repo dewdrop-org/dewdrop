@@ -1000,6 +1000,7 @@ _start:
     # Verify -Ftasks_enabled=on takes precedence over --per-hart=gs (including owner-only dd_callback).
     tasks_checked_core = [
         *checked_core,
+        ROOT / "runtime/checked/numeric.dew",
         ROOT / "runtime/checked/tasks.dew",
         ROOT / "runtime/checked/tasks_linux.dew",
     ]
@@ -1440,50 +1441,54 @@ pub fn main() -> U32 {
 
 
 def check_negatives(compiler, td):
+    x64_linux = ("--target=x86_64", "--os=linux")
+    x64_kernel = ("--target=x86_64", "--os=none", "--profile=kernel")
+    rv64_linux = ("--target=riscv64", "--os=linux")
+    rv64_kernel = ("--target=riscv64", "--os=none", "--profile=kernel")
     cases = [
-        ("construct_ptr", "pub fn f() -> Ptr<U64> { Ptr::<U64>::Ptr(0usize) }\n", True),
-        ("extract_ptr", "pub fn f(p: Ptr<U64>) -> USize { match p { Ptr(a) => a } }\n", True),
-        ("construct_phys", "pub fn f() -> PhysAddr { PhysAddr::PhysAddr(0u64) }\n", True),
-        ("extract_phys", "pub fn f(p: PhysAddr) -> U64 { match p { PhysAddr(v) => v } }\n", True),
-        ("mix_phys_virt", "pub fn f(p: PhysAddr) -> VirtAddr { p }\n", True),
-        ("mix_user_ptr", "pub fn f(u: UserPtr<U8>) -> Ptr<U8> { u }\n", True),
-        ("raw_read_no_unsafe", "pub fn f(p: USize) -> U64 { raw_read::<U64>(p) }\n", False),
-        ("unsafe_fn_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { u() }\n", False),
-        ("unsafe_fn_ptr_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { let p: unsafe fn() -> U32 = fn_ptr(u); p() }\n", False),
-        ("unsafe_fn_ptr_as_safe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: fn() -> U32 = fn_ptr(u); p() } }\n", False),
-        ("safe_fn_ptr_as_unsafe", "fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: unsafe fn() -> U32 = fn_ptr(u); p() } }\n", False),
-        ("addr_of_mut_on_let", "pub fn f() -> USize { let x: U64 = 1; addr_of_mut(x) }\n", False),
-        ("zeroed_on_non_zero", "#non_zero\npub opaque enum NZ { NZ(USize) }\npub fn f() -> USize { var x: NZ = zeroed; addr_of(x) }\n", False),
-        ("non_zero_literal_zero", "#non_zero\npub opaque enum NZ { NZ(USize) }\npub fn f() -> NZ { unsafe { NZ::NZ(0usize) } }\n", False),
-        ("read_uninit_direct", "pub fn f() -> U64 { var x: U64 = uninit; x }\n", False),
-        ("direct_inline_cycle", "#repr(C)\nstruct Bad { next: Bad }\npub fn f() -> USize { sizeof::<Bad>() }\n", False),
-        ("packed_and_align", "#repr(packed)\n#align(8)\nstruct Bad { a: U8 }\npub fn f() -> USize { sizeof::<Bad>() }\n", False),
-        ("fn_ptr_from_addr_no_unsafe", "pub fn f(a: USize) -> fn(U32) -> U32 { fn_ptr_from_addr::<fn(U32) -> U32>(a) }\n", False),
-        ("unsafe_fn_ptr_from_addr_no_unsafe", "pub fn f(a: USize) -> unsafe fn(U32) -> U32 { fn_ptr_from_addr::<unsafe fn(U32) -> U32>(a) }\n", False),
-        ("atomic_load_release", "pub fn f(p: USize) -> U32 { unsafe { atomic_load::<U32>(p, 2u32) } }\n", False),
-        ("atomic_store_acquire", "pub fn f(p: USize) -> Unit { unsafe { atomic_store::<U32>(p, 1u32, 1u32) } }\n", False),
-        ("atomic_cas_fail_release", "pub fn f(p: USize) -> U32 { unsafe { atomic_cas::<U32>(p, 0u32, 1u32, 4u32, 2u32) } }\n", False),
-        ("memory_fence_relaxed", "pub fn f() -> Unit { unsafe { memory_fence(0u32) } }\n", False),
-        ("static_mut_read_no_unsafe", "static mut X: U32 = 1u32\npub fn f() -> U32 { X }\n", False),
-        ("static_addr_mut_const", "static X: U32 = 1u32\npub fn f() -> USize { addr_of_mut(X) }\n", False),
-        ("priv_no_unsafe", "freestanding;\npub fn f() -> Unit { irq_disable() }\n", False),
-        ("priv_host_profile", "pub fn f() -> Unit { unsafe { irq_disable() } }\n", False),
-        ("rv_sret_no_unsafe", "freestanding;\npub fn f() -> Unit { sret() }\n", False),
-        ("rv_sret_host_profile", "pub fn f() -> Unit { unsafe { sret() } }\n", False),
-        ("rv_csr_oob", "freestanding;\npub fn f(v: U64) -> U64 { unsafe { csrrw(0x1000u32, v) } }\n", False),
-        ("rv_csr_non_const", "freestanding;\npub fn f(c: U32, v: U64) -> U64 { unsafe { csrrw(c, v) } }\n", False),
-        ("rv_uimm_oob", "freestanding;\npub fn f() -> U64 { unsafe { csrrwi(0x100u32, 32u32) } }\n", False),
-        ("rv_uimm_non_const", "freestanding;\npub fn f(u: U32) -> U64 { unsafe { csrrwi(0x100u32, u) } }\n", False),
-        ("rv_csr_neg_i8", "freestanding;\npub fn f(v: U64) -> U64 { unsafe { csrrw(-1i8, v) } }\n", False),
-        ("rv_csr_neg_i32", "freestanding;\npub fn f(v: U64) -> U64 { unsafe { csrrw(-1i32, v) } }\n", False),
-        ("rv_uimm_neg_i32", "freestanding;\npub fn f() -> U64 { unsafe { csrrwi(0x100u32, -1i32) } }\n", False),
-        ("rv_csrrw_bad_val_ty", "freestanding;\npub fn f(v: U32) -> U64 { unsafe { csrrw(0x100u32, v) } }\n", False),
-        ("rv_sfence_bad_arg_ty", "freestanding;\npub fn f() -> Unit { unsafe { sfence_vma(0u32, 0usize) } }\n", False),
+        ("construct_ptr", "pub fn f() -> Ptr<U64> { Ptr::<U64>::Ptr(0usize) }\n", True, x64_linux, "`opaque` type is private"),
+        ("extract_ptr", "pub fn f(p: Ptr<U64>) -> USize { match p { Ptr(a) => a } }\n", True, x64_linux, "unsupported or invalid source"),
+        ("construct_phys", "pub fn f() -> PhysAddr { PhysAddr::PhysAddr(0u64) }\n", True, x64_linux, "`opaque` type is private"),
+        ("extract_phys", "pub fn f(p: PhysAddr) -> U64 { match p { PhysAddr(v) => v } }\n", True, x64_linux, "unsupported or invalid source"),
+        ("mix_phys_virt", "pub fn f(p: PhysAddr) -> VirtAddr { p }\n", True, x64_linux, "return type mismatch"),
+        ("mix_user_ptr", "pub fn f(u: UserPtr<U8>) -> Ptr<U8> { u }\n", True, x64_linux, "return type mismatch"),
+        ("raw_read_no_unsafe", "pub fn f(p: USize) -> U64 { raw_read::<U64>(p) }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("unsafe_fn_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { u() }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("unsafe_fn_ptr_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { let p: unsafe fn() -> U32 = fn_ptr(u); p() }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("unsafe_fn_ptr_as_safe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: fn() -> U32 = fn_ptr(u); p() } }\n", False, x64_linux, "type mismatch in binding"),
+        ("safe_fn_ptr_as_unsafe", "fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: unsafe fn() -> U32 = fn_ptr(u); p() } }\n", False, x64_linux, "type mismatch in binding"),
+        ("addr_of_mut_on_let", "pub fn f() -> USize { let x: U64 = 1; addr_of_mut(x) }\n", False, x64_linux, "cannot take mutable address of immutable"),
+        ("zeroed_on_non_zero", "#non_zero\npub opaque enum NZ { NZ(USize) }\npub fn f() -> USize { var x: NZ = zeroed; addr_of(x) }\n", False, x64_linux, "`uninit`/`zeroed` needs explicit layout type"),
+        ("non_zero_literal_zero", "#non_zero\npub opaque enum NZ { NZ(USize) }\npub fn f() -> NZ { unsafe { NZ::NZ(0usize) } }\n", False, x64_linux, "invalid `#non_zero` type/value"),
+        ("read_uninit_direct", "pub fn f() -> U64 { var x: U64 = uninit; x }\n", False, x64_linux, "unsupported or invalid source"),
+        ("direct_inline_cycle", "#repr(C)\nstruct Bad { next: Bad }\npub fn f() -> USize { sizeof::<Bad>() }\n", False, x64_linux, "recursive value type"),
+        ("packed_and_align", "#repr(packed)\n#align(8)\nstruct Bad { a: U8 }\npub fn f() -> USize { sizeof::<Bad>() }\n", False, x64_linux, "invalid declaration modifier"),
+        ("fn_ptr_from_addr_no_unsafe", "pub fn f(a: USize) -> fn(U32) -> U32 { fn_ptr_from_addr::<fn(U32) -> U32>(a) }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("unsafe_fn_ptr_from_addr_no_unsafe", "pub fn f(a: USize) -> unsafe fn(U32) -> U32 { fn_ptr_from_addr::<unsafe fn(U32) -> U32>(a) }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("atomic_load_release", "pub fn f(p: USize) -> U32 { unsafe { atomic_load::<U32>(p, 2u32) } }\n", False, x64_linux, "invalid atomic type or ordering"),
+        ("atomic_store_acquire", "pub fn f(p: USize) -> Unit { unsafe { atomic_store::<U32>(p, 1u32, 1u32) } }\n", False, x64_linux, "invalid atomic type or ordering"),
+        ("atomic_cas_fail_release", "pub fn f(p: USize) -> U32 { unsafe { atomic_cas::<U32>(p, 0u32, 1u32, 4u32, 2u32) } }\n", False, x64_linux, "invalid atomic type or ordering"),
+        ("memory_fence_relaxed", "pub fn f() -> Unit { unsafe { memory_fence(0u32) } }\n", False, x64_linux, "invalid atomic type or ordering"),
+        ("static_mut_read_no_unsafe", "static mut X: U32 = 1u32\npub fn f() -> U32 { X }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("static_addr_mut_const", "static X: U32 = 1u32\npub fn f() -> USize { addr_of_mut(X) }\n", False, x64_linux, "cannot take mutable address of immutable"),
+        ("priv_no_unsafe", "freestanding;\npub fn f() -> Unit { irq_disable() }\n", False, x64_kernel, "requires an `unsafe` block"),
+        ("priv_host_profile", "pub fn f() -> Unit { unsafe { irq_disable() } }\n", False, x64_linux, "requires freestanding compilation"),
+        ("rv_sret_no_unsafe", "freestanding;\npub fn f() -> Unit { sret() }\n", False, rv64_kernel, "requires an `unsafe` block"),
+        ("rv_sret_host_profile", "pub fn f() -> Unit { unsafe { sret() } }\n", False, rv64_linux, "requires freestanding compilation"),
+        ("rv_csr_oob", "freestanding;\npub fn f(v: U64) -> U64 { unsafe { csrrw(0x1000u32, v) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_csr_non_const", "freestanding;\npub fn f(c: U32, v: U64) -> U64 { unsafe { csrrw(c, v) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_uimm_oob", "freestanding;\npub fn f() -> U64 { unsafe { csrrwi(0x100u32, 32u32) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_uimm_non_const", "freestanding;\npub fn f(u: U32) -> U64 { unsafe { csrrwi(0x100u32, u) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_csr_neg_i8", "freestanding;\npub fn f(v: U64) -> U64 { unsafe { csrrw(-1i8, v) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_csr_neg_i32", "freestanding;\npub fn f(v: U64) -> U64 { unsafe { csrrw(-1i32, v) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_uimm_neg_i32", "freestanding;\npub fn f() -> U64 { unsafe { csrrwi(0x100u32, -1i32) } }\n", False, rv64_kernel, "invalid `const` value or type"),
+        ("rv_csrrw_bad_val_ty", "freestanding;\npub fn f(v: U32) -> U64 { unsafe { csrrw(0x100u32, v) } }\n", False, rv64_kernel, "argument type mismatch"),
+        ("rv_sfence_bad_arg_ty", "freestanding;\npub fn f() -> Unit { unsafe { sfence_vma(0u32, 0usize) } }\n", False, rv64_kernel, "argument type mismatch"),
     ]
-    for name, src, with_stdlib in cases:
+    for name, src, with_stdlib, extra_flags, expected_diag in cases:
         p = td / f"neg_{name}.dew"
         p.write_text(src)
-        cmd = [str(compiler), "--target=x86_64", "--os=linux"]
+        cmd = [str(compiler), *extra_flags]
         if with_stdlib:
             cmd.extend(["--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
                         "--module", "addr", str(ROOT / "stdlib/addr.dew"),
@@ -1491,7 +1496,15 @@ def check_negatives(compiler, td):
         else:
             cmd.append(str(p))
         r = run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        stderr_text = r.stderr.decode("utf-8", "replace")
         assert r.returncode != 0, f"NEGATIVE TEST UNEXPECTEDLY ACCEPTED: {name}"
+        assert not (r.returncode < 0 or r.returncode == 70 or r.returncode >= 128), (
+            f"NEGATIVE TEST CRASHED/TRAPPED ({name}, rc={r.returncode}):\n{stderr_text}"
+        )
+        assert expected_diag and expected_diag in stderr_text, (
+            f"NEGATIVE TEST DIAGNOSTIC MISMATCH ({name}, rc={r.returncode}): "
+            f"expected {expected_diag!r} in:\n{stderr_text}"
+        )
     print(f"PASS: all {len(cases)} negative safety/opacity/ordering/layout tests rejected")
 
 

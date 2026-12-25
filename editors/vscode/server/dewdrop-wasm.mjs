@@ -20,7 +20,6 @@ const decoder = new TextDecoder('utf-8');
 
 const ESUCCESS = 0;
 const EBADF = 8;
-const EINVAL = 28;
 const ENOENT = 44;
 
 class WasiExit extends Error {

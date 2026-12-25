@@ -201,11 +201,10 @@ def build_vsix_manifest(pkg: dict) -> str:
     )
 
 
-def ensure_wasm_artifacts(wasm_dir: Path, compiler: Path | None, validate: bool) -> None:
+def ensure_wasm_artifacts(wasm_dir: Path, validate: bool) -> None:
     missing = [name for name in WASM_ARTIFACTS if not (wasm_dir / name).is_file()]
     if not missing:
         return
-    del compiler
     dew_cli = ROOT / "build" / "dew"
     cmd = [
         str(dew_cli), "run",
@@ -346,15 +345,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("-o", "--output", type=Path, default=DEFAULT_OUTPUT, help="Output .vsix path")
     parser.add_argument("--wasm-dir", type=Path, default=DEFAULT_WASM_DIR,
                         help="Directory containing dewdrop.wasm and dew-language.*")
-    parser.add_argument("--compiler", type=Path, help="Dew compiler binary if Wasm artifacts need to be built")
     parser.add_argument("--version", help="Override VSIX version (e.g. 0.1.0 or v0.1.0)")
     parser.add_argument("--sha256", action="store_true", help="Write <output>.sha256 sidecar")
     parser.add_argument("--no-validate", action="store_true", help="Skip wasm-validate when building")
     args = parser.parse_args(argv)
 
     wasm_dir = args.wasm_dir.resolve()
-    compiler = args.compiler.resolve() if args.compiler else None
-    ensure_wasm_artifacts(wasm_dir, compiler, validate=not args.no_validate)
+    ensure_wasm_artifacts(wasm_dir, validate=not args.no_validate)
     build_vsix(args.output.resolve(), wasm_dir, version=args.version, sha256=args.sha256)
     return 0
 

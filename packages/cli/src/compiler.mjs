@@ -52,6 +52,27 @@ export function normalizeTarget(raw) {
 }
 
 /**
+ * Return the first resolved existing regular file from `candidates`, or `null`.
+ *
+ * @param {Array<string | undefined | null>} candidates
+ * @returns {string | null}
+ */
+export function findFirstExistingFile(candidates) {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const candidate = path.resolve(raw);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore unreadable candidates
+    }
+  }
+  return null;
+}
+
+/**
  * Resolve the path to `dewdrop.wasm`.
  * Search order:
  *   1. explicitPath / DEWDROP_COMPILER_WASM env var
@@ -63,25 +84,13 @@ export function normalizeTarget(raw) {
  * @returns {string | null}
  */
 export function resolveCompilerWasmPath(explicitPath) {
-  const candidates = [];
-  if (explicitPath) candidates.push(path.resolve(explicitPath));
-  if (process.env.DEWDROP_COMPILER_WASM) {
-    candidates.push(path.resolve(process.env.DEWDROP_COMPILER_WASM));
-  }
-  candidates.push(path.resolve(__dirname, '../dist/dewdrop.wasm'));
-  candidates.push(path.resolve(__dirname, '../../../build/language-service/dewdrop.wasm'));
-  candidates.push(path.resolve(__dirname, '../../../build/dewdrop.wasm'));
-
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // ignore unreadable candidates
-    }
-  }
-  return null;
+  return findFirstExistingFile([
+    explicitPath,
+    process.env.DEWDROP_COMPILER_WASM,
+    path.resolve(__dirname, '../dist/dewdrop.wasm'),
+    path.resolve(__dirname, '../../../build/language-service/dewdrop.wasm'),
+    path.resolve(__dirname, '../../../build/dewdrop.wasm'),
+  ]);
 }
 
 /**
@@ -451,6 +460,11 @@ const VALUE_TAKING_OPTIONS = new Set([
   '--debug-runtime',
   '--debug-prefix-map',
   '--module',
+  '--profile',
+  '--per-hart',
+  '--max-specializations',
+  '--max-scratch-slots',
+  '--max-recursion-depth',
 ]);
 
 /**
@@ -484,6 +498,7 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
     if (!afterDoubleDash) {
       if (arg === '--') {
         afterDoubleDash = true;
+        compilerArgs.push('--');
         continue;
       }
       if (allowOutput && (arg === '-o' || arg === '--output') && i + 1 < rawArgs.length) {
@@ -543,4 +558,57 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
   }
 
   return { outPath, compilerArgs, files, hasSourceFiles };
+}
+
+/**
+ * Execute a CLI compile/check/dump-ir invocation against `dewdrop.wasm`,
+ * reading piped stdin when no source files are passed and writing output to
+ * `-o`/`--output` or stdout.
+ *
+ * @param {string[]} rawArgs
+ * @param {{ checkOnly?: boolean; dumpIr?: boolean; cwd?: string }} [options]
+ * @returns {Promise<number>}
+ */
+export async function runCompilerCli(rawArgs, options = {}) {
+  const checkOnly = options.checkOnly ?? false;
+  const dumpIr = options.dumpIr ?? false;
+  const cwd = options.cwd ?? process.cwd();
+  const { outPath, compilerArgs, files, hasSourceFiles } = parseCompilerCliArgs(rawArgs, {
+    allowOutput: !checkOnly,
+    cwd,
+  });
+  if (dumpIr && !compilerArgs.includes('--dump-ir')) {
+    compilerArgs.unshift('--dump-ir');
+  }
+
+  /** @type {Buffer | undefined} */
+  let stdinData;
+  if (!hasSourceFiles && !process.stdin.isTTY) {
+    stdinData = fs.readFileSync(0);
+  }
+
+  const res = await compile({
+    args: compilerArgs,
+    files,
+    stdin: stdinData,
+    preopenDir: cwd,
+  });
+
+  if (res.stderr) process.stderr.write(res.stderr);
+  if (res.exitCode !== 0) return res.exitCode;
+
+  if (!checkOnly) {
+    if (outPath !== null) {
+      if (outPath.length === 0) {
+        process.stderr.write('dewdrop: output path must not be empty\n');
+        return 2;
+      }
+      const resolvedOut = path.resolve(cwd, outPath);
+      fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+      fs.writeFileSync(resolvedOut, res.artifact);
+    } else if (res.artifact.length > 0) {
+      process.stdout.write(res.artifact);
+    }
+  }
+  return 0;
 }

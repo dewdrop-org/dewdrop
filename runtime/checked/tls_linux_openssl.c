@@ -44,7 +44,8 @@ typedef struct {
 typedef struct {
     SSL_CTX *ctx;
     SSL *ssl;
-    int fd;
+    _Atomic(int) fd;
+    _Atomic(int) aborted;
 } DewTlsConn;
 
 static _Atomic(SSL_CTX *) g_default_tls_ctx = NULL;
@@ -276,7 +277,8 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
     }
     conn->ctx = owns_ctx ? ctx : NULL;
     conn->ssl = ssl;
-    conn->fd = fd;
+    atomic_init(&conn->fd, fd);
+    atomic_init(&conn->aborted, 0);
     *out_handle = (uint64_t)(uintptr_t)conn;
     return 0;
 }
@@ -374,15 +376,34 @@ int32_t dd_tls_prov_alpn(uint64_t handle, uint64_t out_addr, uint32_t max_len) {
     return (int32_t)copy;
 }
 
+/* Thread-safe abort for closing while another thread is blocked inside SSL_read/SSL_write.
+ * Does NOT touch conn->ssl (OpenSSL SSL* is not thread-safe); only shuts down the underlying
+ * socket fd so any in-flight blocking syscall wakes up immediately. */
+int32_t dd_tls_prov_abort(uint64_t handle) {
+    DewTlsConn *conn = (DewTlsConn *)(uintptr_t)handle;
+    if (!conn) return -6;
+    atomic_store_explicit(&conn->aborted, 1, memory_order_release);
+    int fd = atomic_load_explicit(&conn->fd, memory_order_acquire);
+    if (fd < 0) return -6;
+    if (shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+        return -6;
+    }
+    return 0;
+}
+
 int32_t dd_tls_prov_close(uint64_t handle) {
     DewTlsConn *conn = (DewTlsConn *)(uintptr_t)handle;
     if (!conn) return -6;
+    int was_aborted = atomic_load_explicit(&conn->aborted, memory_order_acquire);
     if (conn->ssl) {
-        SSL_shutdown(conn->ssl);
+        if (!was_aborted) {
+            SSL_shutdown(conn->ssl);
+        }
         SSL_free(conn->ssl);
     }
     if (conn->ctx) SSL_CTX_free(conn->ctx);
-    if (conn->fd >= 0) close(conn->fd);
+    int fd = atomic_exchange_explicit(&conn->fd, -1, memory_order_acq_rel);
+    if (fd >= 0) close(fd);
     free(conn);
     return 0;
 }

@@ -65,6 +65,8 @@ def run_one_tape_config(
         return RunResult(cfg, "compile", rc, b"", err, f"{layer} failed (rc={rc})")
     if not _only_wide_param_warnings(err_text):
         return RunResult(cfg, "compile", rc, b"", err, "unexpected compiler stderr diagnostic")
+    if cfg.compile_only:
+        return RunResult(cfg, "ok", 0, b"", b"", "compile-only ok")
     obj_path.write_bytes(out)
 
     if cfg.target == "wasm32-wasi":
@@ -130,7 +132,8 @@ def check_tape_ir_contract(
     # 1c. With --tape-ir, pure-tape `main()` must compile & return exit code 42 on every active config.
     for cfg in configs:
         res = run_one_tape_config(args, cache, launchers, cdir, pure_tape_src, cfg)
-        if res.stage != "ok" or res.returncode != 42 or res.stdout or res.stderr:
+        expected_rc = 0 if cfg.compile_only else 42
+        if res.stage != "ok" or res.returncode != expected_rc or res.stdout or res.stderr:
             raise AssertionError(
                 f"pure-tape main() failed on {cfg.name}: stage={res.stage} rc={res.returncode} "
                 f"out={res.stdout!r} err={res.stderr!r} detail={res.detail}"
@@ -169,7 +172,8 @@ def check_tape_ir_contract(
     )
     for cfg in configs:
         res = run_one_tape_config(args, cache, launchers, cdir, eqz_src, cfg)
-        if res.stage != "ok" or res.returncode != 5 or res.stdout or res.stderr:
+        expected_rc = 0 if cfg.compile_only else 5
+        if res.stage != "ok" or res.returncode != expected_rc or res.stdout or res.stderr:
             raise AssertionError(
                 f"OP_I32_EQZ/OP_I64_EQZ regression failed on {cfg.name}: stage={res.stage} "
                 f"rc={res.returncode} out={res.stdout!r} err={res.stderr!r} detail={res.detail}"
@@ -308,8 +312,11 @@ def run_seed(
             return False, seed, f"{r.config.name}: {r.detail}", src_bytes, results
 
     expected_trap = args.allow_traps and (seed % 10 == 9)
-    ref = results[0]
-    for other in results[1:]:
+    exec_results = [r for r in results if not r.config.compile_only]
+    if not exec_results:
+        return True, seed, "", src_bytes, results
+    ref = exec_results[0]
+    for other in exec_results[1:]:
         if (
             other.returncode != ref.returncode
             or other.stdout != ref.stdout

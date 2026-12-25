@@ -6,10 +6,8 @@
  *   dewdrop [COMPILER_OPTIONS...] [-o OUTPUT] [FILES...]
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { parseCompilerCliArgs } from '../src/compiler.mjs';
-import { VERSION, compile } from '../src/index.mjs';
+import { runCompilerCli } from '../src/compiler.mjs';
+import { VERSION } from '../src/index.mjs';
 
 function printHelp() {
   process.stdout.write(
@@ -47,35 +45,7 @@ async function main() {
     return 0;
   }
 
-  const { outPath, compilerArgs, files, hasSourceFiles } = parseCompilerCliArgs(cliArgs, {
-    allowOutput: true,
-  });
-  /** @type {Buffer | undefined} */
-  let stdinData;
-  if (!hasSourceFiles && !process.stdin.isTTY) {
-    stdinData = fs.readFileSync(0);
-  }
-
-  const res = await compile({
-    args: compilerArgs,
-    files,
-    stdin: stdinData,
-    preopenDir: process.cwd(),
-  });
-
-  if (res.stderr) {
-    process.stderr.write(res.stderr);
-  }
-  if (res.exitCode === 0) {
-    if (outPath) {
-      const resolvedOut = path.resolve(outPath);
-      fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-      fs.writeFileSync(resolvedOut, res.artifact);
-    } else if (res.artifact.length > 0) {
-      process.stdout.write(res.artifact);
-    }
-  }
-  return res.exitCode;
+  return runCompilerCli(cliArgs);
 }
 
 main()
