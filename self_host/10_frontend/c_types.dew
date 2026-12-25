@@ -40,9 +40,10 @@ const CS_EXTERN_VAR_HEAD: U32 = 6u32
 const CS_SCOPE_DEPTH: U32 = 7u32
 const CS_CUR_FILE_START: U32 = 8u32
 const CS_VAR_TYPE_HEAD: U32 = 9u32
-// Header slots 10, 13 reserved.
+const CS_FN_CONTRACT_HEAD: U32 = 10u32
 const CS_TARGET_FLAGS: U32 = 11u32
 const CS_DEBUG_PROFILE: U32 = 12u32
+const CS_FN_CONTRACT_TAIL: U32 = 13u32
 const CS_STATIC_LOCAL_HEAD: U32 = 14u32
 const CS_PRIM_PTR_BASE: U32 = 16u32
 const CS_HASH_BUCKETS: U32 = 256u32
@@ -115,6 +116,23 @@ const CFLD_OFF_BIT_WIDTH: U32 = 5u32
 const CFLD_OFF_NEXT: U32 = 6u32
 const CFLD_WORDS: U32 = 7u32
 
+// Function/prototype contract node offsets (7 words relative to `c_base`):
+// [next, target_id, ob_kind, expr_start, expr_end, pnames_off, pcount]
+const CFC_OFF_NEXT: U32 = 0u32
+const CFC_OFF_TARGET: U32 = 1u32
+const CFC_OFF_OB_KIND: U32 = 2u32
+const CFC_OFF_EXPR_START: U32 = 3u32
+const CFC_OFF_EXPR_END: U32 = 4u32
+const CFC_OFF_PNAMES: U32 = 5u32
+const CFC_OFF_PCOUNT: U32 = 6u32
+const CFC_WORDS: U32 = 7u32
+
+// Prototype & function metadata offsets (relative to `c_base + entry`):
+const CPROTO_OFF_STATIC: U32 = 3u32
+const CPROTO_OFF_TU: U32 = 4u32
+const CPROTO_OFF_SYM: U32 = 5u32
+const CFNMETA_OFF_TU: U32 = 5u32
+
 // Typed fixed-record views for C types and struct/union fields.
 struct CRecordInfo {
     is_union: Bool
@@ -163,6 +181,10 @@ proof "CState and CTy record layout invariants" {
     prove CTY_FUNC_OFF_CACHE + 1u32 == CTY_FUNC_WORDS
     prove CTY_VEC_OFF_CACHE + 1u32 == CTY_VEC_WORDS
     prove CFLD_OFF_NEXT + 1u32 == CFLD_WORDS
+    prove CS_FN_CONTRACT_HEAD < CS_PRIM_PTR_BASE
+    prove CS_FN_CONTRACT_TAIL < CS_PRIM_PTR_BASE
+    prove CFC_OFF_PNAMES + 1u32 == CFC_OFF_PCOUNT
+    prove CFC_OFF_PCOUNT + 1u32 == CFC_WORDS
 }
 
 fn c_record_info(pool: Words, c_base: U32, rec: U32) -> CRecordInfo {
@@ -1700,4 +1722,283 @@ fn c_peek_next_init_item(pos: U32, limit: U32) -> U32 {
         return U32_MAX;
     }
     u32_high(sep)
+}
+
+// ============================================================================
+// CBMC C Function / Prototype Contract Storage (7-word tail-appended list)
+// ============================================================================
+
+local fn c_u32_list_contains(arr: Words, val: U32) -> Bool {
+    let n = arr.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if arr[i] == val { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn c_same_param_names(
+    pool: Words,
+    c_base: U32,
+    pn_a: U32,
+    pc_a: U32,
+    pn_b: U32,
+    pc_b: U32
+) -> Bool {
+    returns(ok => !ok || pc_a == pc_b)
+    if pc_a != pc_b { return false; }
+    if pc_a == 0u32 { return true; }
+    if pn_a == pn_b { return true; }
+    if pn_a == 0u32 || pn_b == 0u32 { return false; }
+    let plen = pool.length;
+    if c_base > plen || pn_a > plen - c_base || pn_b > plen - c_base { return false; }
+    let rem_a = plen - c_base - pn_a;
+    let rem_b = plen - c_base - pn_b;
+    if pc_a > rem_a / 2u32 || pc_a > rem_b / 2u32 { return false; }
+    var pi = 0u32;
+    while pi < pc_a {
+        invariant pi <= pc_a
+        decreases pc_a - pi
+        let off_a = c_base + pn_a + pi * 2u32;
+        let off_b = c_base + pn_b + pi * 2u32;
+        let as0 = pool[off_a];
+        let ae0 = pool[off_a + 1u32] & U32_LOW31_MASK;
+        let bs0 = pool[off_b];
+        let be0 = pool[off_b + 1u32] & U32_LOW31_MASK;
+        let a_named = as0 < ae0;
+        let b_named = bs0 < be0;
+        if a_named != b_named { return false; }
+        if a_named && !same_name(as0, ae0, bs0, be0) { return false; }
+        pi = pi + 1u32;
+    }
+    true
+}
+
+local fn c_contract_entry_exists(
+    pool: Words,
+    c_base: U32,
+    entries: Words,
+    ob_kind: U32,
+    span: U64,
+    pinfo: U64
+) -> Bool {
+    let es = u32_low(span);
+    let ee = u32_high(span);
+    let pn = u32_low(pinfo);
+    let pc = u32_high(pinfo);
+    let n = entries.length;
+    var i = 0u32;
+    while n - i >= 5u32 {
+        invariant i <= n
+        decreases n - i
+        if entries[i] == ob_kind &&
+            same_name(entries[i + 1u32], entries[i + 2u32], es, ee) &&
+            c_same_param_names(pool, c_base, entries[i + 3u32], entries[i + 4u32], pn, pc) {
+            return true;
+        }
+        i = i + 5u32;
+    }
+    false
+}
+
+// Check whether `fn_row` already has an identical contract clause (matching `ob_kind`,
+// expression source text `span`, parameter count, and parameter names packed in `pinfo`).
+fn c_fn_has_contract(
+    pool: Words,
+    c_base: U32,
+    fn_row: U32,
+    ob_kind: U32,
+    span: U64,
+    pinfo: U64
+) -> Bool {
+    returns(found => !found || fn_row != 0u32)
+    let plen = pool.length;
+    let head_slot = c_base + CS_FN_CONTRACT_HEAD;
+    if fn_row == 0u32 || head_slot >= plen { return false; }
+    let es = u32_low(span);
+    let ee = u32_high(span);
+    let pn = u32_low(pinfo);
+    let pc = u32_high(pinfo);
+    let max_steps = plen / CFC_WORDS;
+    var cur = pool[head_slot];
+    var steps = 0u32;
+    while cur != 0u32 && steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        let base = c_base + cur;
+        if cur < CTY_DERIVED_BASE || base + CFC_OFF_PCOUNT >= plen { break; }
+        if pool[base + CFC_OFF_TARGET] == fn_row &&
+            pool[base + CFC_OFF_OB_KIND] == ob_kind &&
+            same_name(pool[base + CFC_OFF_EXPR_START], pool[base + CFC_OFF_EXPR_END], es, ee) &&
+            c_same_param_names(
+                pool,
+                c_base,
+                pool[base + CFC_OFF_PNAMES],
+                pool[base + CFC_OFF_PCOUNT],
+                pn,
+                pc
+            ) {
+            return true;
+        }
+        cur = pool[base + CFC_OFF_NEXT];
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Append a 7-word contract node `[next, target_id, ob_kind, expr_start, expr_end, pnames_off, pcount]`
+// to `CS_FN_CONTRACT_HEAD`/`CS_FN_CONTRACT_TAIL` preserving written source order.
+// `pinfo` packs `u32_pair(pnames_off, cl_pcount)`.
+fn c_record_fn_contract(
+    pool: Words,
+    c_base: U32,
+    target_id: U32,
+    ob_kind: U32,
+    span: U64,
+    pinfo: U64
+) -> U32 {
+    returns(rel => rel == 0u32 || rel >= CTY_DERIVED_BASE)
+    let plen = pool.length;
+    if plen < c_base || c_base + CS_FN_CONTRACT_TAIL >= plen { return 0u32; }
+    let rel = plen - c_base;
+    if rel < CTY_DERIVED_BASE { return 0u32; }
+    pool.push(0u32); // CFC_OFF_NEXT
+    pool.push(target_id);
+    pool.push(ob_kind);
+    pool.push(u32_low(span));
+    pool.push(u32_high(span));
+    pool.push(u32_low(pinfo));
+    pool.push(u32_high(pinfo));
+    let tail = pool[c_base + CS_FN_CONTRACT_TAIL];
+    if tail == 0u32 {
+        pool[c_base + CS_FN_CONTRACT_HEAD] = rel;
+        prove pool[c_base + CS_FN_CONTRACT_HEAD] == rel
+        pool[c_base + CS_FN_CONTRACT_TAIL] = rel;
+        prove pool[c_base + CS_FN_CONTRACT_TAIL] == rel
+    } else {
+        let tnext = c_base + tail + CFC_OFF_NEXT;
+        if tnext < pool.length {
+            pool[tnext] = rel;
+            prove pool[tnext] == rel
+        }
+        pool[c_base + CS_FN_CONTRACT_TAIL] = rel;
+        prove pool[c_base + CS_FN_CONTRACT_TAIL] == rel
+    }
+    rel
+}
+
+// Collect all contract clauses attached to `fn_row` (or `proto_rel | U32_SIGN_BIT`) in written order.
+// Resets `out_entries`, pushes stride-5 `[ob_kind, expr_start, expr_end, pnames_off, cl_pcount]`
+// entries into `out_entries`, and returns clause count.
+fn c_collect_fn_contracts(pool: Words, c_base: U32, fn_row: U32, out_entries: Words) -> U32 {
+    returns(cnt => fn_row != 0u32 || cnt == 0u32)
+    let _ = reset_words(out_entries, 0u32);
+    let plen = pool.length;
+    let head_slot = c_base + CS_FN_CONTRACT_HEAD;
+    if fn_row == 0u32 || head_slot >= plen { return 0u32; }
+    let max_steps = plen / CFC_WORDS;
+    var cur = pool[head_slot];
+    var steps = 0u32;
+    var count = 0u32;
+    while cur != 0u32 && steps < max_steps {
+        invariant steps <= max_steps
+        invariant count <= steps
+        decreases max_steps - steps
+        let base = c_base + cur;
+        if cur < CTY_DERIVED_BASE || base + CFC_OFF_PCOUNT >= plen { break; }
+        if pool[base + CFC_OFF_TARGET] == fn_row {
+            out_entries.push(pool[base + CFC_OFF_OB_KIND]);
+            out_entries.push(pool[base + CFC_OFF_EXPR_START]);
+            out_entries.push(pool[base + CFC_OFF_EXPR_END]);
+            out_entries.push(pool[base + CFC_OFF_PNAMES]);
+            out_entries.push(pool[base + CFC_OFF_PCOUNT]);
+            count = count + 1u32;
+        }
+        cur = pool[base + CFC_OFF_NEXT];
+        steps = steps + 1u32;
+    }
+    count
+}
+
+// Inherit contract clauses from any matching prototype(s) of `name_span` onto definition `fn_row`,
+// preserving each prototype clause's original `pnames_off`/`cl_pcount` and written order while
+// deduplicating identical clauses (same `ob_kind`, expression text, and parameter names).
+fn c_inherit_proto_contracts(pool: Words, c_base: U32, name_span: U64, fn_row: U32, is_static: Bool) -> Unit {
+    let plen = pool.length;
+    let proto_head = c_base + CS_PROTO_HEAD;
+    let c_head = c_base + CS_FN_CONTRACT_HEAD;
+    if fn_row == 0u32 || proto_head >= plen || c_head >= plen { return; }
+    if pool[proto_head] == 0u32 || pool[c_head] == 0u32 { return; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let b = c_name_bucket(ns, ne);
+    prove b <= CS_HASH_MASK
+    let bslot = c_base + CS_PROTO_BUCKETS + b;
+    if bslot >= plen { return; }
+    let cur_tu = pool[c_base + CS_CUR_FILE_START];
+    let matched: Array<U32> = [];
+    let max_protos = plen / 8u32;
+    var p = pool[bslot];
+    var psteps = 0u32;
+    while p != 0u32 && psteps < max_protos {
+        invariant psteps <= max_protos
+        decreases max_protos - psteps
+        let pbase = c_base + p;
+        if p < CTY_DERIVED_BASE || pbase + 7u32 >= plen { break; }
+        if same_name(pool[pbase], pool[pbase + 1u32], ns, ne) {
+            let same_tu = pool[pbase + CPROTO_OFF_TU] == cur_tu;
+            let p_static = pool[pbase + CPROTO_OFF_STATIC] != 0u32;
+            if same_tu || (!is_static && !p_static) {
+                matched.push(p | U32_SIGN_BIT);
+            }
+        }
+        p = pool[pbase + 7u32];
+        psteps = psteps + 1u32;
+    }
+    if matched.length == 0u32 { return; }
+    let pending: Array<U32> = [];
+    let max_nodes = plen / CFC_WORDS;
+    var cur = pool[c_head];
+    var steps = 0u32;
+    while cur != 0u32 && steps < max_nodes {
+        invariant steps <= max_nodes
+        decreases max_nodes - steps
+        let base = c_base + cur;
+        if cur < CTY_DERIVED_BASE || base + CFC_OFF_PCOUNT >= plen { break; }
+        let tid = pool[base + CFC_OFF_TARGET];
+        if c_u32_list_contains(&matched, tid) {
+            let ob_k = pool[base + CFC_OFF_OB_KIND];
+            let es = pool[base + CFC_OFF_EXPR_START];
+            let ee = pool[base + CFC_OFF_EXPR_END];
+            let pn = pool[base + CFC_OFF_PNAMES];
+            let pc = pool[base + CFC_OFF_PCOUNT];
+            if !c_contract_entry_exists(pool, c_base, &pending, ob_k, u32_pair(es, ee), u32_pair(pn, pc)) {
+                pending.push(ob_k);
+                pending.push(es);
+                pending.push(ee);
+                pending.push(pn);
+                pending.push(pc);
+            }
+        }
+        cur = pool[base + CFC_OFF_NEXT];
+        steps = steps + 1u32;
+    }
+    let pn_len = pending.length;
+    var qi = 0u32;
+    while pn_len - qi >= 5u32 {
+        invariant qi <= pn_len
+        decreases pn_len - qi
+        let _ = c_record_fn_contract(
+            pool,
+            c_base,
+            fn_row,
+            pending[qi],
+            u32_pair(pending[qi + 1u32], pending[qi + 2u32]),
+            u32_pair(pending[qi + 3u32], pending[qi + 4u32])
+        );
+        qi = qi + 5u32;
+    }
 }
