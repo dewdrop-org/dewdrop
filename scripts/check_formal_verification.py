@@ -5595,6 +5595,444 @@ fn run_i64_24_forged_type_mismatch_64(err: Words) -> U32 {
     0u32
 }
 
+// 25. Forged PFACT_UINTERVAL64 at final slot n_facts - 1 -> PCHK_ERR_BAD_DST
+fn run_i64_25_forged_final_slot_dst(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let c = push_row(&t, OP_CONST, 5u32, 0u32, TY_U64);
+    let ft: Array<U32> = [PFACT_UINTERVAL64, c, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [];
+    push_step(&pt, PF_CONST, 0u32, c, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_DST { return 34u32; }
+    0u32
+}
+
+// 26. Forged 2-slot dst=0 overlapping already-defined 1-slot dst=1 -> PCHK_ERR_BAD_DST
+fn run_i64_26_forged_overlap_slot1(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let c32 = push_row(&t, OP_CONST, 5u32, 0u32, TY_U32);
+    let c64 = push_row(&t, OP_CONST, 5u32, 0u32, TY_U64);
+    let ft: Array<U32> = [
+        PFACT_UINTERVAL64, c64, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, c32, 0u32, 5u32, 5u32, 0u32
+    ];
+    let pt: Array<U32> = [];
+    push_step(&pt, PF_CONST, 1u32, c32, U32_MAX);
+    push_step(&pt, PF_CONST, 0u32, c64, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_DST { return 35u32; }
+    0u32
+}
+
+// 27. Forged companion slot aux/flags mismatch -> PCHK_ERR_MALFORMED_FACT
+fn run_i64_27_forged_companion_aux_flags(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);              // 7
+    let c10 = push_row(&t, OP_CONST, 0u32, 10u32, TY_U64);           // 14
+    let cmp = push_row(&t, OP_I64_LT_U, x, c10, TY_BOOL);            // 21
+    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let byes = push_row_blk(&t, 1u32);                               // 35
+    let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);                // 42
+    let bno = push_row_blk(&t, 1u32);                                // 49
+    let _ = push_row(&t, OP_RETURN, c10, 0u32, TY_U64);              // 56
+    // Subcase A: aux mismatch on companion slot
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let f0 = mk_iv64(&ft1, PFACT_UINTERVAL64 | (PFACT_SCOPE_ROW << 16u32), x, byes, 0u64, 0x0000_0009_FFFF_FFFFu64);
+    ft1[PFACT_REC_STRIDE + 2u32] = bno;
+    push_step(&pt1, PF_BRANCH_REFINE, f0, U32_MAX, br | U32_SIGN_BIT);
+    if proof_check_tape(&pt1, &ft1, 0u32, &t, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 36u32; }
+    // Subcase B: flags mismatch on companion slot
+    let ft2: Array<U32> = [];
+    let pt2: Array<U32> = [];
+    let f1 = mk_iv64(&ft2, PFACT_UINTERVAL64, c10, 0u32, 0x0000_000A_0000_0000u64, 0x0000_000A_0000_0000u64);
+    ft2[PFACT_REC_STRIDE + 5u32] = PFACT_SCOPE_RETURN;
+    push_step(&pt2, PF_CONST, f1, c10, U32_MAX);
+    if proof_check_tape(&pt2, &ft2, 0u32, &t, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 37u32; }
+    0u32
+}
+
+// 28. Forged 64-bit unary transfers (EXTEND_I32_U/S, CLZ/CTZ/POPCNT) with tighter bounds -> PCHK_ERR_BAD_ARITH
+fn run_i64_28_forged_unary_64(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let pu32 = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U32);
+    let ps32 = push_row(&t, OP_PARAM, 1u32, 0u32, TY_I32);
+    let pu64 = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U64);
+    let exu = push_row(&t, OP_I64_EXTEND_I32_U, pu32, 0u32, TY_U64);
+    let exs = push_row(&t, OP_I64_EXTEND_I32_S, ps32, 0u32, TY_I64);
+    let clz = push_row(&t, OP_I64_CLZ, pu64, 0u32, TY_U64);
+    let ctz = push_row(&t, OP_I64_CTZ, pu64, 0u32, TY_U64);
+    let pop = push_row(&t, OP_I64_POPCNT, pu64, 0u32, TY_U64);
+    // EXTEND_I32_U [10, 20] -> forged [10, 19]
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let fu32 = mk_fact(&ft1, PFACT_UINTERVAL, pu32, 0u32, 10u32, 20u32);
+    let fexu = mk_iv64(&ft1, PFACT_UINTERVAL64, exu, 0u32, 10u64, 19u64);
+    push_step(&pt1, PF_ASSUME_PRE, fu32, U32_MAX, U32_MAX);
+    push_step(&pt1, PF_ARITH_TRANSFER, fexu, fu32, U32_MAX);
+    if proof_check_tape(&pt1, &ft1, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 38u32; }
+    // EXTEND_I32_S [-10, 20] -> forged [-9, 20]
+    let ft2: Array<U32> = [];
+    let pt2: Array<U32> = [];
+    let fs32 = mk_fact(&ft2, PFACT_SINTERVAL, ps32, 0u32, 0xFFFF_FFF6u32, 20u32);
+    let fexs = mk_iv64(&ft2, PFACT_SINTERVAL64, exs, 0u32, 0xFFFF_FFFF_FFFF_FFF7u64, 20u64);
+    push_step(&pt2, PF_ASSUME_PRE, fs32, U32_MAX, U32_MAX);
+    push_step(&pt2, PF_ARITH_TRANSFER, fexs, fs32, U32_MAX);
+    if proof_check_tape(&pt2, &ft2, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 39u32; }
+    // OP_I64_CLZ [8, 16] (clz in [59, 60]) -> forged [59, 59]
+    let ft3: Array<U32> = [];
+    let pt3: Array<U32> = [];
+    let fa3 = mk_iv64(&ft3, PFACT_UINTERVAL64, pu64, 0u32, 8u64, 16u64);
+    let fd3 = mk_iv64(&ft3, PFACT_UINTERVAL64, clz, 0u32, 59u64, 59u64);
+    push_step(&pt3, PF_ASSUME_PRE, fa3, U32_MAX, U32_MAX);
+    push_step(&pt3, PF_ARITH_TRANSFER, fd3, fa3, U32_MAX);
+    if proof_check_tape(&pt3, &ft3, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 40u32; }
+    // OP_I64_CTZ [1, 16] (ctz in [0, 4]) -> forged [0, 3]
+    let ft4: Array<U32> = [];
+    let pt4: Array<U32> = [];
+    let fa4 = mk_iv64(&ft4, PFACT_UINTERVAL64, pu64, 0u32, 1u64, 16u64);
+    let fd4 = mk_iv64(&ft4, PFACT_UINTERVAL64, ctz, 0u32, 0u64, 3u64);
+    push_step(&pt4, PF_ASSUME_PRE, fa4, U32_MAX, U32_MAX);
+    push_step(&pt4, PF_ARITH_TRANSFER, fd4, fa4, U32_MAX);
+    if proof_check_tape(&pt4, &ft4, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 41u32; }
+    // OP_I64_POPCNT [1, 15] (popcnt in [1, 4]) -> forged [1, 3]
+    let ft5: Array<U32> = [];
+    let pt5: Array<U32> = [];
+    let fa5 = mk_iv64(&ft5, PFACT_UINTERVAL64, pu64, 0u32, 1u64, 15u64);
+    let fd5 = mk_iv64(&ft5, PFACT_UINTERVAL64, pop, 0u32, 1u64, 3u64);
+    push_step(&pt5, PF_ASSUME_PRE, fa5, U32_MAX, U32_MAX);
+    push_step(&pt5, PF_ARITH_TRANSFER, fd5, fa5, U32_MAX);
+    if proof_check_tape(&pt5, &ft5, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 42u32; }
+    0u32
+}
+
+// 29. Forged 64-bit PF_REL_INTRO overlapping intervals -> PCHK_ERR_BAD_TRANS
+fn run_i64_29_forged_rel_intro_64(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let fa = mk_iv64(&ft, PFACT_UINTERVAL64, a, 0u32, 0u64, 0x0000_0001_0000_0000u64);
+    let fb = mk_iv64(&ft, PFACT_UINTERVAL64, b, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0002_0000_0000u64);
+    let frel = mk_fact(&ft, PFACT_REL_LT, a, b, 0u32, 0u32);
+    push_step(&pt, PF_ASSUME_PRE, fa, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, fb, U32_MAX, U32_MAX);
+    push_step(&pt, PF_REL_INTRO, frel, fa, fb);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_TRANS { return 43u32; }
+    0u32
+}
+
+// 30. Forged 64-bit SHR_U/SHR_S with shift >= 64 or -1, and REM_S with divisor <= 0 -> PCHK_ERR_BAD_ARITH
+fn run_i64_30_forged_shr_and_rem_s_64(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let u10 = push_row(&t, OP_CONST, 10u32, 0u32, TY_U64);
+    let u64c = push_row(&t, OP_CONST, 64u32, 0u32, TY_U64);
+    let shru = push_row(&t, OP_I64_SHR_U, u10, u64c, TY_U64);
+    let s10 = push_row(&t, OP_CONST, 10u32, 0u32, TY_I64);
+    let s64c = push_row(&t, OP_CONST, 64u32, 0u32, TY_I64);
+    let sm1 = push_row(&t, OP_CONST, U32_MAX, U32_MAX, TY_I64);
+    let s0 = push_row(&t, OP_CONST, 0u32, 0u32, TY_I64);
+    let shrs_hi = push_row(&t, OP_I64_SHR_S, s10, s64c, TY_I64);
+    let shrs_neg = push_row(&t, OP_I64_SHR_S, s10, sm1, TY_I64);
+    let rems_z = push_row(&t, OP_I64_REM_S, s10, s0, TY_I64);
+    let rems_neg = push_row(&t, OP_I64_REM_S, s10, sm1, TY_I64);
+    // OP_I64_SHR_U shift 64
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let fa1 = mk_iv64(&ft1, PFACT_UINTERVAL64, u10, 0u32, 10u64, 10u64);
+    let fb1 = mk_iv64(&ft1, PFACT_UINTERVAL64, u64c, 0u32, 64u64, 64u64);
+    let fd1 = mk_iv64(&ft1, PFACT_UINTERVAL64, shru, 0u32, 0u64, U64_MAX);
+    push_step(&pt1, PF_CONST, fa1, u10, U32_MAX);
+    push_step(&pt1, PF_CONST, fb1, u64c, U32_MAX);
+    push_step(&pt1, PF_ARITH_TRANSFER, fd1, fa1, fb1);
+    if proof_check_tape(&pt1, &ft1, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 44u32; }
+    // OP_I64_SHR_S shift 64
+    let ft2: Array<U32> = [];
+    let pt2: Array<U32> = [];
+    let fa2 = mk_iv64(&ft2, PFACT_SINTERVAL64, s10, 0u32, 10u64, 10u64);
+    let fb2 = mk_iv64(&ft2, PFACT_SINTERVAL64, s64c, 0u32, 64u64, 64u64);
+    let fd2 = mk_iv64(&ft2, PFACT_SINTERVAL64, shrs_hi, 0u32, U64_SIGN_BIT, 0x7FFF_FFFF_FFFF_FFFFu64);
+    push_step(&pt2, PF_CONST, fa2, s10, U32_MAX);
+    push_step(&pt2, PF_CONST, fb2, s64c, U32_MAX);
+    push_step(&pt2, PF_ARITH_TRANSFER, fd2, fa2, fb2);
+    if proof_check_tape(&pt2, &ft2, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 45u32; }
+    // OP_I64_SHR_S shift -1
+    let ft3: Array<U32> = [];
+    let pt3: Array<U32> = [];
+    let fa3 = mk_iv64(&ft3, PFACT_SINTERVAL64, s10, 0u32, 10u64, 10u64);
+    let fb3 = mk_iv64(&ft3, PFACT_SINTERVAL64, sm1, 0u32, U64_MAX, U64_MAX);
+    let fd3 = mk_iv64(&ft3, PFACT_SINTERVAL64, shrs_neg, 0u32, U64_SIGN_BIT, 0x7FFF_FFFF_FFFF_FFFFu64);
+    push_step(&pt3, PF_CONST, fa3, s10, U32_MAX);
+    push_step(&pt3, PF_CONST, fb3, sm1, U32_MAX);
+    push_step(&pt3, PF_ARITH_TRANSFER, fd3, fa3, fb3);
+    if proof_check_tape(&pt3, &ft3, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 46u32; }
+    // OP_I64_REM_S divisor 0
+    let ft4: Array<U32> = [];
+    let pt4: Array<U32> = [];
+    let fa4 = mk_iv64(&ft4, PFACT_SINTERVAL64, s10, 0u32, 10u64, 10u64);
+    let fb4 = mk_iv64(&ft4, PFACT_SINTERVAL64, s0, 0u32, 0u64, 0u64);
+    let fd4 = mk_iv64(&ft4, PFACT_SINTERVAL64, rems_z, 0u32, U64_SIGN_BIT, 0x7FFF_FFFF_FFFF_FFFFu64);
+    push_step(&pt4, PF_CONST, fa4, s10, U32_MAX);
+    push_step(&pt4, PF_CONST, fb4, s0, U32_MAX);
+    push_step(&pt4, PF_ARITH_TRANSFER, fd4, fa4, fb4);
+    if proof_check_tape(&pt4, &ft4, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 47u32; }
+    // OP_I64_REM_S divisor -1
+    let ft5: Array<U32> = [];
+    let pt5: Array<U32> = [];
+    let fa5 = mk_iv64(&ft5, PFACT_SINTERVAL64, s10, 0u32, 10u64, 10u64);
+    let fb5 = mk_iv64(&ft5, PFACT_SINTERVAL64, sm1, 0u32, U64_MAX, U64_MAX);
+    let fd5 = mk_iv64(&ft5, PFACT_SINTERVAL64, rems_neg, 0u32, U64_SIGN_BIT, 0x7FFF_FFFF_FFFF_FFFFu64);
+    push_step(&pt5, PF_CONST, fa5, s10, U32_MAX);
+    push_step(&pt5, PF_CONST, fb5, sm1, U32_MAX);
+    push_step(&pt5, PF_ARITH_TRANSFER, fd5, fa5, fb5);
+    if proof_check_tape(&pt5, &ft5, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 48u32; }
+    0u32
+}
+
+// 31. Forged 64-bit OP_PHI PF_JOIN tighter bounds -> PCHK_ERR_BAD_JOIN
+fn run_i64_31_forged_phi_join_64(err: Words) -> U32 {
+    let t: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,       // 7: cond
+        OP_CONST, 0u32, 1u32, 0u32, 0u32, 0u32, TY_U64,        // 14: c1
+        OP_CONST, 0u32, 9u32, 0u32, 0u32, 0u32, TY_U64,        // 21: c9
+        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 56u32,       // 28: br
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 35: b_yes
+        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 49u32, 63u32, 84u32,  // 42: mv0
+        OP_EDGE, 0u32, 77u32, 42u32, 0u32, 42u32, 0u32,        // 49: e0
+        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 56: b_no
+        OP_EDGE_MOVE, 21u32, 0u32, 0u32, 70u32, 0u32, 84u32,   // 63: mv1
+        OP_EDGE, 0u32, 77u32, 63u32, 0u32, 63u32, 0u32,        // 70: e1
+        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 77: b_join
+        OP_PHI, 42u32, 77u32, 0u32, 0u32, 0u32, TY_U64,        // 84: phi
+        OP_RETURN, 84u32, 0u32, 0u32, 0u32, 0u32, TY_U64       // 91: ret
+    ];
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f1 = mk_iv64(&ft, PFACT_UINTERVAL64, 14u32, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0001_0000_0000u64);
+    let f9 = mk_iv64(&ft, PFACT_UINTERVAL64, 21u32, 0u32, 0x0000_0009_0000_0000u64, 0x0000_0009_0000_0000u64);
+    let fbad = mk_iv64(&ft, PFACT_UINTERVAL64, 84u32, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0008_FFFF_FFFFu64);
+    push_step(&pt, PF_CONST, f1, 14u32, U32_MAX);
+    push_step(&pt, PF_CONST, f9, 21u32, U32_MAX);
+    push_step(&pt, PF_JOIN, fbad, f1, f9);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 49u32; }
+    0u32
+}
+
+// 32. Forged non-conjunctive OP_SELECT (no_val != 0) & non-monotonic OP_SELECT operands -> rejected / K_EXT
+fn run_i64_32_forged_nonconj_select() -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64); // 7
+    let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);   // 14
+    // Subcase A: POB_REQUIRES with OP_SELECT(yes=x<=10, no=const_1, cond=x>=5) — NOT a conjunction!
+    let pside_a: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 35u32, 7u32, 42u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                           // 0: 5
+        OP_I64_GE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,            // 7: x >= 5
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                          // 14: 10
+        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, TY_BOOL,    // 21: x <= 10
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                          // 28: const true (forged no_val!)
+        OP_SELECT, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 28u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, TY_BOOL // 35
+    ];
+    let ft_a: Array<U32> = [];
+    let pt_a: Array<U32> = [];
+    let req0 = mk_fact(&ft_a, PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32);
+    ft_a[req0 * PFACT_REC_STRIDE + 5u32] = PFACT_SCOPE_PARAM;
+    let fbad = mk_iv64(&ft_a, PFACT_UINTERVAL64, x, 0u32, 5u64, 10u64);
+    push_step(&pt_a, PF_ASSUME_PRE, req0, U32_MAX, U32_MAX);
+    push_step(&pt_a, PF_DISCHARGE, 0u32, req0, U32_MAX);
+    push_step(&pt_a, PF_ASSUME_PRE, fbad, U32_MAX, U32_MAX);
+    let cert_a: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt_a, &ft_a, 1u32, &t, &pside_a, &cert_a) { return 50u32; }
+    if cert_a[2] != 0u32 || cert_a.length != 6u32 { return 51u32; }
+    // Subcase B: POB_PROVE discharge with OP_SELECT(no_val = const_1) MUST fail PCHK_ERR_BAD_OB!
+    let t_b: Array<U32> = [];
+    let _ = push_row(&t_b, 0u32, 0u32, 0u32, 0u32);
+    let c7 = push_row(&t_b, OP_CONST, 7u32, 0u32, TY_U64);
+    let pside_b: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 35u32, 7u32, 42u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U64,
+        OP_I64_GE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U64,
+        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_SELECT, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 28u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft_b: Array<U32> = [];
+    let pt_b: Array<U32> = [];
+    let fc7 = mk_iv64(&ft_b, PFACT_UINTERVAL64, c7, 0u32, 7u64, 7u64);
+    push_step(&pt_b, PF_CONST, fc7, c7, U32_MAX);
+    push_step(&pt_b, PF_DISCHARGE, 0u32, fc7, U32_MAX);
+    let err_b: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_b, &ft_b, 1u32, &t_b, &pside_b, &err_b) || err_b[0] != PCHK_ERR_BAD_OB { return 52u32; }
+    // Subcase C (P2-2): OP_SELECT referencing a local operand at offset > cval MUST fail!
+    let pside_c: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 42u32, 0u32,
+        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                            // 0
+        OP_I64_GE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,             // 7
+        OP_SELECT, PSIDE_LOCAL_TAG | 35u32, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, TY_BOOL, // 14 (uses 21 & 35 > 14!)
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                           // 21
+        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                           // 28
+        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG | 28u32, 0u32, 0u32, 0u32, TY_BOOL      // 35
+    ];
+    let err_c: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_b, &ft_b, 1u32, &t_b, &pside_c, &err_c) || (err_c[0] != PCHK_ERR_BAD_SHAPE && err_c[0] != PCHK_ERR_BAD_OB) { return 53u32; }
+    0u32
+}
+
+// 33. Forged signed 64-bit PF_WEAKEN tightening -> PCHK_ERR_BAD_WEAKEN
+fn run_i64_33_forged_s64_weaken(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let c = push_row(&t, OP_CONST, 0xFFFF_FFFBu32, U32_MAX, TY_I64); // -5i64
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_iv64(&ft, PFACT_SINTERVAL64, c, 0u32, 0xFFFF_FFFF_FFFF_FFFBu64, 0xFFFF_FFFF_FFFF_FFFBu64);
+    let f1 = mk_iv64(&ft, PFACT_SINTERVAL64, c, 0u32, 0xFFFF_FFFF_FFFF_FFFCu64, 0u64); // [-4, 0] excludes -5!
+    push_step(&pt, PF_CONST, f0, c, U32_MAX);
+    push_step(&pt, PF_WEAKEN, f1, f0, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_WEAKEN { return 54u32; }
+    0u32
+}
+
+// 34. Forged signed 64-bit PF_BRANCH_REFINE tighter than branch cond -> PCHK_ERR_BAD_BRANCH
+fn run_i64_34_forged_s64_branch_refine(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I64);              // 7
+    let cm10 = push_row(&t, OP_CONST, 0xFFFF_FFF6u32, U32_MAX, TY_I64); // 14: -10i64
+    let cmp = push_row(&t, OP_I64_LT_S, x, cm10, TY_BOOL);           // 21
+    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let byes = push_row_blk(&t, 1u32);                               // 35
+    let _ = push_row(&t, OP_RETURN, x, 0u32, TY_I64);                // 42
+    let _ = push_row_blk(&t, 1u32);                                  // 49
+    let _ = push_row(&t, OP_RETURN, cm10, 0u32, TY_I64);             // 56
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    // x < -10 proves [I64_MIN, -11], forging [I64_MIN, -12] MUST fail!
+    let f0 = mk_iv64(&ft, PFACT_SINTERVAL64 | (PFACT_SCOPE_ROW << 16u32), x, byes, U64_SIGN_BIT, 0xFFFF_FFFF_FFFF_FFF4u64);
+    push_step(&pt, PF_BRANCH_REFINE, f0, U32_MAX, br | U32_SIGN_BIT);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 55u32; }
+    0u32
+}
+
+// 35. Forged signed 64-bit PF_CASE_SPLIT tighter than hull -> PCHK_ERR_BAD_JOIN
+fn run_i64_35_forged_s64_case_split(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I64);              // 7
+    let c0 = push_row(&t, OP_CONST, 0u32, 0u32, TY_I64);             // 14
+    let cmp = push_row(&t, OP_I64_LT_S, x, c0, TY_BOOL);             // 21
+    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let byes = push_row_blk(&t, 1u32);                               // 35
+    let _ = push_row(&t, OP_RETURN, x, 0u32, TY_I64);                // 42
+    let bno = push_row_blk(&t, 1u32);                                // 49
+    let _ = push_row(&t, OP_RETURN, c0, 0u32, TY_I64);               // 56
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let fy = mk_iv64(&ft, PFACT_SINTERVAL64 | (PFACT_SCOPE_ROW << 16u32), x, byes, U64_SIGN_BIT, U64_MAX);
+    let fn_ = mk_iv64(&ft, PFACT_SINTERVAL64 | (PFACT_SCOPE_ROW << 16u32), x, bno, 0u64, 0x7FFF_FFFF_FFFF_FFFFu64);
+    let fbad = mk_iv64(&ft, PFACT_SINTERVAL64, x, 0u32, 0xFFFF_FFFF_FFFF_FF9Cu64, 0x7FFF_FFFF_FFFF_FFFFu64); // [-100, I64_MAX]
+    push_step(&pt, PF_BRANCH_REFINE, fy, U32_MAX, br | U32_SIGN_BIT);
+    push_step(&pt, PF_BRANCH_REFINE, fn_, U32_MAX, br);
+    push_step(&pt, PF_CASE_SPLIT, fbad, fy, fn_);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 56u32; }
+    0u32
+}
+
+// 36. Forged signed 64-bit PF_POST_JOIN tighter hull & forged wrong target_row (P2-3) -> PCHK_ERR_BAD_JOIN
+fn run_i64_36_forged_s64_post_join(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let c = push_row(&t, OP_PARAM, 0u32, 0u32, TY_BOOL);               // 7
+    let cm5 = push_row(&t, OP_CONST, 0xFFFF_FFFBu32, U32_MAX, TY_I64); // 14: -5i64
+    let c10 = push_row(&t, OP_CONST, 10u32, 0u32, TY_I64);             // 21: 10i64
+    let _ = push_row_br(&t, c, 35u32, 49u32);                          // 28
+    let _ = push_row_blk(&t, 1u32);                                    // 35
+    let _ = push_row(&t, OP_RETURN, cm5, 0u32, TY_I64);                // 42
+    let _ = push_row_blk(&t, 1u32);                                    // 49
+    let _ = push_row(&t, OP_RETURN, c10, 0u32, TY_I64);                // 56
+    // Subcase A: tighter hull [-4, 10]
+    let ft1: Array<U32> = [];
+    let pt1: Array<U32> = [];
+    let f1 = mk_iv64(&ft1, PFACT_SINTERVAL64, cm5, 0u32, 0xFFFF_FFFF_FFFF_FFFBu64, 0xFFFF_FFFF_FFFF_FFFBu64);
+    let f2 = mk_iv64(&ft1, PFACT_SINTERVAL64, c10, 0u32, 10u64, 10u64);
+    let fbad = mk_iv64(&ft1, PFACT_SINTERVAL64 | (PFACT_SCOPE_RETURN << 16u32), cm5, 0u32, 0xFFFF_FFFF_FFFF_FFFCu64, 10u64);
+    push_step(&pt1, PF_CONST, f1, cm5, U32_MAX);
+    push_step(&pt1, PF_CONST, f2, c10, U32_MAX);
+    push_step(&pt1, PF_POST_JOIN, fbad, f1, f2);
+    if proof_check_tape(&pt1, &ft1, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 57u32; }
+    // Subcase B (P2-3): valid hull [-5, 10] but wrong target_row `c` (not ret_a or ret_b) -> PCHK_ERR_BAD_JOIN
+    let ft2: Array<U32> = [];
+    let pt2: Array<U32> = [];
+    let g1 = mk_iv64(&ft2, PFACT_SINTERVAL64, cm5, 0u32, 0xFFFF_FFFF_FFFF_FFFBu64, 0xFFFF_FFFF_FFFF_FFFBu64);
+    let g2 = mk_iv64(&ft2, PFACT_SINTERVAL64, c10, 0u32, 10u64, 10u64);
+    let gbad = mk_iv64(&ft2, PFACT_SINTERVAL64 | (PFACT_SCOPE_RETURN << 16u32), c, 0u32, 0xFFFF_FFFF_FFFF_FFFBu64, 10u64);
+    push_step(&pt2, PF_CONST, g1, cm5, U32_MAX);
+    push_step(&pt2, PF_CONST, g2, c10, U32_MAX);
+    push_step(&pt2, PF_POST_JOIN, gbad, g1, g2);
+    if proof_check_tape(&pt2, &ft2, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 58u32; }
+    0u32
+}
+
+// 37. Forged signed 64-bit PF_IMPORT_CALL_FACT tighter than contract -> PCHK_ERR_BAD_CALL
+fn run_i64_37_forged_s64_import_call() -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let call_r = push_row(&t, OP_CALL, 77u32, 0u32, TY_I64);
+    let _ = push_row(&t, OP_RETURN, call_r, 0u32, TY_I64);
+    // Contract: [-100i64, 100i64]
+    let pside: Array<U32> = [
+        2u32, 0u32, 0u32, 4u32,
+        77u32, 0u32, PFACT_SINTERVAL64, 0xFFFF_FF9Cu32, U32_MAX, 100u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let ft_ok: Array<U32> = [];
+    let pt_ok: Array<U32> = [];
+    let fok = mk_iv64(&ft_ok, PFACT_SINTERVAL64, call_r, 0u32, 0xFFFF_FFFF_FFFF_FF9Cu64, 100u64);
+    push_step(&pt_ok, PF_IMPORT_CALL_FACT, fok, call_r, 0u32);
+    let e_ok: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt_ok, &ft_ok, 0u32, &t, &pside, &e_ok) { return 59u32; }
+    // Forged tighter [-99i64, 100i64]
+    let ft_bad: Array<U32> = [];
+    let pt_bad: Array<U32> = [];
+    let fbad = mk_iv64(&ft_bad, PFACT_SINTERVAL64, call_r, 0u32, 0xFFFF_FFFF_FFFF_FF9Du64, 100u64);
+    push_step(&pt_bad, PF_IMPORT_CALL_FACT, fbad, call_r, 0u32);
+    let e_bad: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_bad, &ft_bad, 0u32, &t, &pside, &e_bad) || e_bad[0] != PCHK_ERR_BAD_CALL { return 60u32; }
+    0u32
+}
+
+// 38. Forged signed 64-bit PF_DISCHARGE non-entailing interval -> PCHK_ERR_BAD_OB
+fn run_i64_38_forged_s64_discharge() -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let cm1 = push_row(&t, OP_CONST, U32_MAX, U32_MAX, TY_I64); // -1i64
+    let _ = push_row(&t, OP_RETURN, cm1, 0u32, TY_I64);
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I64,
+        OP_I64_GE_S, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_iv64(&ft, PFACT_SINTERVAL64, cm1, 0u32, U64_MAX, U64_MAX);
+    push_step(&pt, PF_CONST, f0, cm1, U32_MAX);
+    push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, &err) || err[0] != PCHK_ERR_BAD_OB { return 61u32; }
+    0u32
+}
+
 export fn main() -> U32 {
     let err: Array<U32> = [0u32, 0u32];
     var r = run_i64_01_valid_e2e_certify(); if r != 0u32 { return r; }
@@ -5621,6 +6059,20 @@ export fn main() -> U32 {
     r = run_i64_22_forged_import_call_64(&err); if r != 0u32 { return r; }
     r = run_i64_23_forged_discharge_64(); if r != 0u32 { return r; }
     r = run_i64_24_forged_type_mismatch_64(&err); if r != 0u32 { return r; }
+    r = run_i64_25_forged_final_slot_dst(&err); if r != 0u32 { return r; }
+    r = run_i64_26_forged_overlap_slot1(&err); if r != 0u32 { return r; }
+    r = run_i64_27_forged_companion_aux_flags(&err); if r != 0u32 { return r; }
+    r = run_i64_28_forged_unary_64(&err); if r != 0u32 { return r; }
+    r = run_i64_29_forged_rel_intro_64(&err); if r != 0u32 { return r; }
+    r = run_i64_30_forged_shr_and_rem_s_64(&err); if r != 0u32 { return r; }
+    r = run_i64_31_forged_phi_join_64(&err); if r != 0u32 { return r; }
+    r = run_i64_32_forged_nonconj_select(); if r != 0u32 { return r; }
+    r = run_i64_33_forged_s64_weaken(&err); if r != 0u32 { return r; }
+    r = run_i64_34_forged_s64_branch_refine(&err); if r != 0u32 { return r; }
+    r = run_i64_35_forged_s64_case_split(&err); if r != 0u32 { return r; }
+    r = run_i64_36_forged_s64_post_join(&err); if r != 0u32 { return r; }
+    r = run_i64_37_forged_s64_import_call(); if r != 0u32 { return r; }
+    r = run_i64_38_forged_s64_discharge(); if r != 0u32 { return r; }
     0u32
 }
 """
@@ -5638,7 +6090,7 @@ export fn main() -> U32 {
     ex_i64 = run([str(out_i64)], check=False)
     if ex_i64.returncode != 0:
         raise RuntimeError(f"Adversarial 64-bit K_CORE interval TCB test failed with exit {ex_i64.returncode}:\n{ex_i64.stderr}")
-    print("  [ok] adversarial TCB forged-proof-tape tests passed (232/232 valid & forged tapes including 24 64-bit K_CORE cases verified)")
+    print("  [ok] adversarial TCB forged-proof-tape tests passed (246/246 valid & forged tapes including 38 64-bit K_CORE cases verified)")
 
 
 def check_adversarial_lean_kcore_tcb(compiler: Path, dew_cli: Path, tmp: Path) -> None:
@@ -12710,12 +13162,75 @@ export fn main() -> U32 {
         raise RuntimeError(f"expected 64-bit OP_GUARD_ZERO + OP_GUARD_DIV_OVERFLOW elision in signed_div64: {by_name['signed_div64']}")
 
     # 2. Invalid --prove-report and --proof-fuel values must fail cleanly
-    for bad_flag in ("--prove-report=xml", "--proof-fuel=0", "--proof-fuel=1048577"):
+    for bad_flag in (
+        "--prove-report=xml",
+        "--proof-fuel=0",
+        "--proof-fuel=-1",
+        "--proof-fuel=abc",
+        "--proof-fuel=99999999999",
+        "--proof-fuel=1048577",
+    ):
         r_bad = run([str(compiler), "--target=x86_64", "--os=linux", "--prove", bad_flag, str(src)], check=False)
         if r_bad.returncode == 0:
             raise RuntimeError(f"expected {bad_flag} to fail, but succeeded")
 
-    # 3. Failing proof with --prove-report=json still emits valid JSON with refuted/undecided verdict
+    # 3. JSON escaping of quotes and backslashes in proof "..." names, plus constant-folded comparison guards_elided == 0
+    esc_src = tmp / "wishlist2_json_escape_and_fold.dew"
+    esc_src.write_text(
+        r'''
+fn fold_cmp_only(x: U64) -> Bool {
+    requires x <= 5u64
+    x <= 10u64
+}
+
+proof "escaped \"quote\" and \\backslash\\" {
+    prove fold_cmp_only(3u64)
+}
+
+export fn main() -> U32 {
+    if fold_cmp_only(5u64) { 0u32 } else { 1u32 }
+}
+'''
+    )
+    r_esc = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove", "--prove-report=json", str(esc_src)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    stderr_esc = r_esc.stderr.decode("utf-8", "replace")
+    if r_esc.returncode != 0 or not r_esc.stdout.startswith(b"\x7fELF"):
+        raise RuntimeError(f"JSON escape / fold_cmp_only failed (rc={r_esc.returncode}):\n{stderr_esc}")
+    esc_json = [ln for ln in stderr_esc.splitlines() if ln.startswith("{")]
+    if len(esc_json) != 1:
+        raise RuntimeError(f"expected 1 JSON line for esc_src, got {len(esc_json)}:\n{stderr_esc}")
+    erep = json.loads(esc_json[0])
+    emap = {f["name"]: f for f in erep.get("functions", [])}
+    if "fold_cmp_only" not in emap:
+        raise RuntimeError(f"missing fold_cmp_only in JSON report: {erep}")
+    if emap["fold_cmp_only"].get("guards_elided") != 0:
+        raise RuntimeError(f"constant-folded comparison must report guards_elided == 0: {emap['fold_cmp_only']}")
+    if not any("quote" in name and "backslash" in name for name in emap):
+        raise RuntimeError(f"missing escaped proof unit name in JSON report: {erep}")
+
+    # 4. 0-function file produces valid {"schema":"dewdrop.prove-report.v1","functions":[]}
+    empty_src = tmp / "wishlist2_empty_report.dew"
+    empty_src.write_text("const EMPTY_REPORT_ONLY: U32 = 1u32;\n")
+    r_empty = run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-report=json", str(empty_src)],
+        check=False,
+    )
+    if r_empty.returncode != 0:
+        raise RuntimeError(f"0-function --prove-only --prove-report=json failed:\n{r_empty.stderr}")
+    empty_json = [ln for ln in r_empty.stderr.splitlines() if ln.startswith("{")]
+    if len(empty_json) != 1:
+        raise RuntimeError(f"expected 1 JSON line for 0-function file, got:\n{r_empty.stderr}")
+    empty_rep = json.loads(empty_json[0])
+    if empty_rep != {"schema": "dewdrop.prove-report.v1", "functions": []}:
+        raise RuntimeError(f"unexpected 0-function JSON report: {empty_rep}")
+
+    # 5. Failing proof with --prove-report=json still emits valid JSON with refuted/undecided verdict
     bad_src = tmp / "wishlist2_bad_report.dew"
     bad_src.write_text(
         """

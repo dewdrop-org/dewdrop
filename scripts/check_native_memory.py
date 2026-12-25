@@ -1540,12 +1540,48 @@ pub struct PackedHdr {
     seq: U64
 }
 
+#repr(C)
+pub struct MutBox {
+    mut x: U64
+    mut magic: [U8; 4]
+}
+
+pub enum ByteMsg {
+    Bytes([U8; 4])
+    Empty
+}
+
 pub fn make_pkt(m: U32, f: U16, v: U64) -> Pkt {
     Pkt::{ magic: m; flags: f; val: v }
 }
 
 pub fn pkt_sum(p: Pkt) -> U64 {
     u64_from_u32(p.magic) + u64_from_u32(u32_from_u16(p.flags)) + p.val
+}
+
+pub fn clobber_by_val(b: MutBox) -> U64 {
+    b.x = 999u64;
+    b.magic = b"NOPE";
+    b.x
+}
+
+pub fn guarded_by_val(b: MutBox, ok: Bool) -> U64 {
+    guard !ok return 0u64
+    b.x = 777u64;
+    b.x
+}
+
+pub fn match_packed_seq(pk: PackedHdr) -> U64 {
+    match pk {
+        PackedHdr { tag; seq } => u64_from_u32(u32_from_u8(tag)) + seq
+    }
+}
+
+pub fn match_byte_msg(m: ByteMsg) -> U64 {
+    match m {
+        ByteMsg::Bytes(arr) => u64_from_u32(u32_from_u8(arr[0u32])) + u64_from_u32(u32_from_u8(arr[3u32]))
+        ByteMsg::Empty => 0u64
+    }
 }
 
 pub fn opt_inc(x: Option<U64>) -> Option<U64> {
@@ -1614,8 +1650,33 @@ export fn test_item1_e2e() -> U64 {
     let raw_p = bytes_ptr(b"Z");
     let zb = unsafe { raw_read::<U8>(raw_p) }; // 90
 
+    // Audit Round 1 regressions:
+    // - P0-1: inline [U8; 4] struct field indexing, Slice<U8> coercion, bytes_ptr, PHI normalization (no +4 OOB!)
+    // - P0-3: writing inline [U8; 4] field + matching enum ByteMsg::Bytes([U8; 4])
+    // - P0-4 & P1-8: freestanding by-value aggregate copy semantics on params, guarded calls, and `let` aliases
+    // - P1-5: matching #repr(packed) struct emits unaligned loads
+    let mb = MutBox::{ x: 42u64; magic: b"DEW0" };
+    let mb_alias = mb;
+    mb_alias.x = 55u64;
+    mb_alias.magic = b"XYZW";
+    let c1 = clobber_by_val(mb);
+    let c2 = guarded_by_val(mb, true);
+    let hdr_slice: Slice<U8> = mb.magic;
+    let hdr_sum = slice_byte_sum(hdr_slice); // 'D'(68)+'E'(69)+'W'(87)+'0'(48) = 272
+    let hdr_b0 = mb.magic[0u32]; // 'D'(68)
+    let hdr_p0 = unsafe { raw_read::<U8>(bytes_ptr(mb.magic)) }; // 'D'(68)
+    let phi_b = if mb.x == 42u64 { mb.magic } else { b"ZZZZ" };
+    let phi_b0 = phi_b[0u32]; // 'D'(68)
+    let alias_b0 = mb_alias.magic[0u32]; // 'X'(88)
+    let em_sum = match_byte_msg(ByteMsg::Bytes(mb.magic)); // 'D'(68)+'0'(48) = 116
+    let got_pk = unsafe { raw_read::<PackedHdr>(pka) };
+    let pk_match = match_packed_seq(got_pk); // 3 + 1000 = 1003
+
     if got_m == 10u32 && s1 == 215u64 && pk_tag == 3u8 && pk_seq == 1000u64 &&
-        ov == 42u64 && rv == 9u64 && rv2 == 7u64 && bsum == 198u64 && zb == 90u8 {
+        ov == 42u64 && rv == 9u64 && rv2 == 7u64 && bsum == 198u64 && zb == 90u8 &&
+        mb.x == 42u64 && mb_alias.x == 55u64 && c1 == 999u64 && c2 == 777u64 &&
+        hdr_sum == 272u64 && hdr_b0 == 68u8 && hdr_p0 == 68u8 && phi_b0 == 68u8 &&
+        alias_b0 == 88u8 && em_sum == 116u64 && pk_match == 1003u64 {
         1u64
     } else {
         0u64
@@ -1664,6 +1725,7 @@ int main(void) { return test_item1_e2e() == 1ULL ? 0 : 1; }
         ("ptr_field_wrong_ptr", "freestanding;\n#repr(C)\nstruct A { a: U64 }\n#repr(C)\nstruct B { a: U64 }\npub fn f(p: Ptr<B>) -> Ptr<U64> { ptr_field::<A>(p, \"a\") }\n"),
         ("raw_read_field_no_unsafe", "freestanding;\n#repr(C)\nstruct S { a: U64 }\npub fn f(addr: USize) -> U64 { raw_read_field::<S>(addr, \"a\") }\n"),
         ("fs_managed_field", "freestanding;\nstruct Bad { s: String }\npub fn f(b: Bad) -> U64 { 0u64 }\n"),
+        ("fs_extern_agg", "freestanding;\n#repr(C)\nstruct S { a: U64 }\nextern \"dew.platform\" { fn c_fn(s: S) -> U64 = \"c_fn\"; }\nexport fn f() -> U64 { 0u64 }\n"),
     ]
     for nname, nsrc in item1_negs:
         np = td / f"neg_w1_{nname}.dew"
@@ -1875,6 +1937,7 @@ export fn ext_b_val() -> U64 {
         out_p.write_bytes(r4.stdout)
 
     # Check .text.boot alignment >= 4096 in BOTH normal and --debug-info=full objects!
+    # Also verify .dew.debug is preserved when custom #section functions are present (Audit C P1-2)!
     for check_obj in (k4_ao, k4_ao_dbg):
         r_sh = run(["readelf", "-WS", str(check_obj)], capture_output=True, text=True)
         assert r_sh.returncode == 0
@@ -1882,6 +1945,37 @@ export fn ext_b_val() -> U64 {
         assert len(boot_lines) == 1, f"missing .text.boot section in {check_obj.name}:\n{r_sh.stdout}"
         align_val = int(boot_lines[0].split()[-1])
         assert align_val >= 4096, f".text.boot sh_addralign {align_val} < 4096 in {check_obj.name}"
+        if check_obj == k4_ao_dbg:
+            assert ".dew.debug" in r_sh.stdout, f"missing .dew.debug alongside #section in {check_obj.name}:\n{r_sh.stdout}"
+
+    # Audit C P1-1: Verify AArch64 and RV64 emit valid ISA NOPs (never 0x00 UDF/C.ILLEGAL) between #align functions!
+    vec_src = td / "wishlist4_align_pad.dew"
+    vec_src.write_text(
+        """
+freestanding;
+#section(".text.vectors")
+#align(128)
+export fn vec_a() -> U64 { 1u64 }
+#section(".text.vectors")
+#align(128)
+export fn vec_b() -> U64 { 2u64 }
+"""
+    )
+    for pad_arch, bad_tok, good_tok in (
+        ("aarch64", "udf", "d503201f"),
+        ("riscv64", "unimp", "00000013"),
+    ):
+        vo = td / f"wishlist4_pad_{pad_arch}.o"
+        rvp = run(
+            [str(compiler), f"--target={pad_arch}", "--os=none", "--profile=kernel", "--verify-ir", str(vec_src)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert rvp.returncode == 0, f"align pad compile failed on {pad_arch}:\n{rvp.stderr.decode('utf-8', 'replace')}"
+        vo.write_bytes(rvp.stdout)
+        rdp = run(["llvm-objdump", "-d", str(vo)], capture_output=True, text=True)
+        assert rdp.returncode == 0
+        assert bad_tok not in rdp.stdout, f"illegal zero padding ({bad_tok}) in {pad_arch} aligned section:\n{rdp.stdout}"
+        assert good_tok in rdp.stdout, f"missing ISA NOP ({good_tok}) in {pad_arch} aligned section:\n{rdp.stdout}"
 
     # Verify ZERO R_X86_64_32 relocations (higher-half safe)!
     for check_obj in (k4_ao, k4_bo):
@@ -1936,11 +2030,13 @@ export fn ext_b_val() -> U64 {
         f"expected 16-byte contiguous .dew_extable across 2 objects, got {s4['__stop_dew_extable'] - s4['__start_dew_extable']}"
     )
 
-    # Item 4 negatives (#noreturn violations)
+    # Item 4 negatives (#noreturn violations, incl. Audit A P0-2 guard return & P1-7 deferred extern type)
     for nname, nsrc in (
         ("noreturn_non_unit", "freestanding;\n#noreturn\nexport fn f() -> U64 { while true {} }\n"),
         ("noreturn_explicit_ret", "freestanding;\n#noreturn\nexport fn f() -> Unit { return; }\n"),
         ("noreturn_fallthrough", "freestanding;\n#noreturn\nexport fn f() -> Unit { let x = 1u64; }\n"),
+        ("noreturn_guard_ret", "freestanding;\n#noreturn\nexport fn f(c: Bool) -> Unit { guard c return\nwhile true {} }\n"),
+        ("noreturn_extern_deferred", "freestanding;\ntype Code = U64\nextern \"dew.platform\" { #noreturn fn die() -> Code = \"die\"; }\nexport fn f() -> U64 { 0u64 }\n"),
     ):
         np = td / f"neg_w4_{nname}.dew"
         np.write_text(nsrc)
@@ -2038,16 +2134,17 @@ test "host test runs alongside conditional freestanding and OP_CPU_PRIV" {
 }
 """
     )
-    # 1. Bare-metal kernel compile + --prove-strict passes with 0 dd_* and elided OP_GUARD_ZERO!
-    r6_k = run(
-        [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--prove-strict", str(dual_src)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    assert r6_k.returncode == 0, f"Item 6 kernel --prove-strict failed:\n{r6_k.stderr.decode('utf-8', 'replace')}"
-    dual_o = td / "wishlist6_dual.o"
-    dual_o.write_bytes(r6_k.stdout)
-    r6_sym = run(["readelf", "-Ws", str(dual_o)], capture_output=True, text=True)
-    assert r6_sym.returncode == 0 and "dd_" not in r6_sym.stdout
+    # 1. Bare-metal kernel compile + --prove-strict passes with 0 dd_* and elided OP_GUARD_ZERO (both release & --opt=debug)!
+    for extra_opt in ([], ["--opt=debug"]):
+        r6_k = run(
+            [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--prove-strict", *extra_opt, str(dual_src)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert r6_k.returncode == 0, f"Item 6 kernel --prove-strict {extra_opt} failed:\n{r6_k.stderr.decode('utf-8', 'replace')}"
+        dual_o = td / f"wishlist6_dual_{len(extra_opt)}.o"
+        dual_o.write_bytes(r6_k.stdout)
+        r6_sym = run(["readelf", "-Ws", str(dual_o)], capture_output=True, text=True)
+        assert r6_sym.returncode == 0 and "dd_" not in r6_sym.stdout
 
     # 2. Same file runs under host `dew test` without triggering DIAG_FREESTANDING_REQUIRED!
     r6_t = run([str(dew), "test", str(dual_src)], capture_output=True, text=True)
