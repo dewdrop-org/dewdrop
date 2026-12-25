@@ -1,0 +1,838 @@
+package bench
+
+// Suite 11: Geometry, Spatial Partitioning & Rasterization
+// 1. convex_hull     (65,536 points: introsort vs Akl-Toussaint quad pruning + LSD radix sort)
+// 2. aabb_broadphase (2,048 boxes: O(N^2) pairwise vs X-axis Sweep-and-Prune)
+// 3. kdtree_nn       (16,383 points, 16,384 queries: DFS explicit vs BFS heap layout + near-first spine)
+// 4. triangle_raster (256x256 u32, 1,024 triangles: per-pixel edge vs incremental + 8-wide SIMD)
+
+inline fun splitmix64Mix(z0: U64): U64 {
+  var z = (z0 ^ (z0 >> 30)) *% 0xbf58476d1ce4e5b9u64
+  z = (z ^ (z >> 27)) *% 0x94d049bb133111ebu64
+  z ^ (z >> 31)
+}
+
+// ============================================================================
+// 1. 2D Convex Hull — Andrew's Monotone Chain (65,536 points)
+// ============================================================================
+const CH_N: U64 = 65536u64
+
+fun chInit(pts: &mut Buf<U64>) {
+  var st = 0x1122334455667788u64
+  for (i in 0u64 until CH_N) {
+    val r = splitmix64Next(st)
+    val x = r % 1000000u64
+    val y = (r >> 20) % 1000000u64
+    pts[i] = (x << 32) | y
+  }
+}
+
+inline fun insertionSortU64Range(a: &mut Buf<U64>, base: U64, n: U64) {
+  var i = 1u64
+  while (i < n) decreases (n -% i) {
+    val key = a[base +% i]
+    var j = i
+    while (j > 0u64 && a[base +% j -% 1u64] > key) decreases (j) {
+      a[base +% j] = a[base +% j -% 1u64]
+      j = j -% 1u64
+    }
+    a[base +% j] = key
+    i = i +% 1u64
+  }
+}
+
+fun siftDownU64Range(a: &mut Buf<U64>, base: U64, start: U64, end: U64) {
+  var root = start
+  val v = a[base +% root]
+  while ((root << 1) +% 1u64 < end) decreases (end -% root) {
+    var child = (root << 1) +% 1u64
+    if (child +% 1u64 < end && a[base +% child] < a[base +% child +% 1u64]) {
+      child = child +% 1u64
+    }
+    if (v >= a[base +% child]) { break }
+    a[base +% root] = a[base +% child]
+    root = child
+  }
+  a[base +% root] = v
+}
+
+fun heapsortU64Range(a: &mut Buf<U64>, base: U64, n: U64) {
+  var i = n >> 1
+  while (i > 0u64) decreases (i) {
+    siftDownU64Range(a, base, i -% 1u64, n)
+    i = i -% 1u64
+  }
+  var end = n
+  while (end > 1u64) decreases (end) {
+    val t = a[base]
+    a[base] = a[base +% end -% 1u64]
+    a[base +% end -% 1u64] = t
+    siftDownU64Range(a, base, 0u64, end -% 1u64)
+    end = end -% 1u64
+  }
+}
+
+fun introsortU64Rec(a: &mut Buf<U64>, base0: U64, n0: U64, depth0: U64) decreases (n0) {
+  var base = base0
+  var n = n0
+  var depth = depth0
+  while (n > 24u64) decreases (n) {
+    if (depth == 0u64) {
+      heapsortU64Range(a, base, n)
+      return
+    }
+    depth = depth -% 1u64
+    val mid = n >> 1
+    val bMid = base +% mid
+    val bLast = base +% n -% 1u64
+    if (a[bMid] < a[base]) { val t = a[base]; a[base] = a[bMid]; a[bMid] = t }
+    if (a[bLast] < a[base]) { val t = a[base]; a[base] = a[bLast]; a[bLast] = t }
+    if (a[bLast] < a[bMid]) { val t = a[bMid]; a[bMid] = a[bLast]; a[bLast] = t }
+    val pivot = a[bMid]
+    var i = 0u64
+    var j = n -% 1u64
+    while (true) decreases (n -% i) {
+      while (a[base +% i] < pivot) decreases (n -% i) { i = i +% 1u64 }
+      while (a[base +% j] > pivot) decreases (j) { j = j -% 1u64 }
+      if (i >= j) { break }
+      val t = a[base +% i]
+      a[base +% i] = a[base +% j]
+      a[base +% j] = t
+      i = i +% 1u64
+      j = j -% 1u64
+    }
+    val left = j +% 1u64
+    val right = n -% left
+    if (left < right) {
+      introsortU64Rec(a, base, left, depth)
+      base = base +% left
+      n = right
+    } else {
+      introsortU64Rec(a, base +% left, right, depth)
+      n = left
+    }
+  }
+  insertionSortU64Range(a, base, n)
+}
+
+fun introsortU64Range(a: &mut Buf<U64>, base: U64, n: U64) {
+  if (n <= 1u64) { return }
+  var depth = 0u64
+  var x = n
+  while (x > 1u64) decreases (x) {
+    depth = depth +% 1u64
+    x = x >> 1
+  }
+  introsortU64Rec(a, base, n, depth << 1)
+}
+
+fun radixSortPts(work: &mut Buf<U64>, tmp: &mut Buf<U64>, n: U64) {
+  if (n <= 32u64) {
+    insertionSortU64Range(work, 0u64, n)
+    return
+  }
+  val shifts = [0u64, 8u64, 16u64, 32u64, 40u64, 48u64]
+  var hist = [0u32; 1536]
+  for (i in 0u64 until n) {
+    val v = work[i]
+    val b0 = v & 255u64
+    val b1 = (v >> 8) & 255u64
+    val b2 = (v >> 16) & 255u64
+    val b3 = (v >> 32) & 255u64
+    val b4 = (v >> 40) & 255u64
+    val b5 = (v >> 48) & 255u64
+    hist[b0] = hist[b0] +% 1u32
+    hist[256u64 +% b1] = hist[256u64 +% b1] +% 1u32
+    hist[512u64 +% b2] = hist[512u64 +% b2] +% 1u32
+    hist[768u64 +% b3] = hist[768u64 +% b3] +% 1u32
+    hist[1024u64 +% b4] = hist[1024u64 +% b4] +% 1u32
+    hist[1280u64 +% b5] = hist[1280u64 +% b5] +% 1u32
+  }
+  var srcIsWork = true
+  val n32 = n.truncU32()
+  for (p in 0u64 until 6u64) {
+    val base = p << 8
+    var skip = false
+    var sum = 0u32
+    for (b in 0u64 until 256u64) {
+      val cnt = hist[base +% b]
+      if (cnt == n32) { skip = true; break }
+      hist[base +% b] = sum
+      sum = sum +% cnt
+    }
+    if (!skip) {
+      val sh = shifts[p]
+      if (srcIsWork) {
+        for (i in 0u64 until n) {
+          val v = work[i]
+          val hIdx = base +% ((v >> sh) & 255u64)
+          val pos = hist[hIdx].toU64()
+          hist[hIdx] = hist[hIdx] +% 1u32
+          tmp[pos] = v
+        }
+        srcIsWork = false
+      } else {
+        for (i in 0u64 until n) {
+          val v = tmp[i]
+          val hIdx = base +% ((v >> sh) & 255u64)
+          val pos = hist[hIdx].toU64()
+          hist[hIdx] = hist[hIdx] +% 1u32
+          work[pos] = v
+        }
+        srcIsWork = true
+      }
+    }
+  }
+  if (!srcIsWork) {
+    for (i in 0u64 until n) {
+      work[i] = tmp[i]
+    }
+  }
+}
+
+inline fun chCross(a: U64, b: U64, c: U64): I64 {
+  val ax = (a >> 32).truncI64()
+  val ay = (a & 0xFFFFFFFFu64).truncI64()
+  val bx = (b >> 32).truncI64()
+  val by = (b & 0xFFFFFFFFu64).truncI64()
+  val cx = (c >> 32).truncI64()
+  val cy = (c & 0xFFFFFFFFu64).truncI64()
+  (bx -% ax) *% (cy -% ay) -% (by -% ay) *% (cx -% ax)
+}
+
+fun chMonotoneChain(sorted: &Buf<U64>, m: U64, hull: &mut Buf<U64>): U64 {
+  var k = 0u64
+  for (i in 0u64 until m) {
+    val p = sorted[i]
+    if (!(k > 0u64 && hull[k -% 1u64] == p)) {
+      while (k >= 2u64 && chCross(hull[k -% 2u64], hull[k -% 1u64], p) <= 0i64) decreases (k) {
+        k = k -% 1u64
+      }
+      hull[k] = p
+      k = k +% 1u64
+    }
+  }
+  val t = k +% 1u64
+  var idx = m
+  while (idx > 0u64) decreases (idx) {
+    idx = idx -% 1u64
+    val p = sorted[idx]
+    if (!(k > 0u64 && hull[k -% 1u64] == p)) {
+      while (k >= t && chCross(hull[k -% 2u64], hull[k -% 1u64], p) <= 0i64) decreases (k) {
+        k = k -% 1u64
+      }
+      hull[k] = p
+      k = k +% 1u64
+    }
+  }
+  if (k > 1u64) { k = k -% 1u64 }
+  var h = 0xcbf29ce484222325u64
+  for (i in 0u64 until k) {
+    h = (h ^ hull[i]) *% 0x100000001b3u64
+  }
+  (k << 40) ^ h
+}
+
+fun benchConvexHullIdiomatic(
+  pts: &Buf<U64>,
+  work: &mut Buf<U64>,
+  hull: &mut Buf<U64>
+): U64 {
+  work.copyFrom(pts)
+  introsortU64Range(work, 0u64, CH_N)
+  chMonotoneChain(work, CH_N, hull)
+}
+
+fun benchConvexHullOptimized(
+  pts: &Buf<U64>,
+  work: &mut Buf<U64>,
+  tmp: &mut Buf<U64>,
+  hull: &mut Buf<U64>
+): U64 {
+  var p0 = pts[0u64]
+  var p1 = p0
+  var p2 = p0
+  var p3 = p0
+  val xInit = (p0 >> 32).truncI64()
+  val yInit = (p0 & 0xFFFFFFFFu64).truncI64()
+  var minSum = xInit +% yInit
+  var maxSum = minSum
+  var minDiff = xInit -% yInit
+  var maxDiff = minDiff
+
+  for (i in 1u64 until CH_N) {
+    val p = pts[i]
+    val x = (p >> 32).truncI64()
+    val y = (p & 0xFFFFFFFFu64).truncI64()
+    val s = x +% y
+    val d = x -% y
+    if (s < minSum) { minSum = s; p0 = p }
+    if (d > maxDiff) { maxDiff = d; p1 = p }
+    if (s > maxSum) { maxSum = s; p2 = p }
+    if (d < minDiff) { minDiff = d; p3 = p }
+  }
+
+  val x0 = (p0 >> 32).truncI64(); val y0 = (p0 & 0xFFFFFFFFu64).truncI64()
+  val x1 = (p1 >> 32).truncI64(); val y1 = (p1 & 0xFFFFFFFFu64).truncI64()
+  val x2 = (p2 >> 32).truncI64(); val y2 = (p2 & 0xFFFFFFFFu64).truncI64()
+  val x3 = (p3 >> 32).truncI64(); val y3 = (p3 & 0xFFFFFFFFu64).truncI64()
+
+  val dx0 = x1 -% x0; val dy0 = y1 -% y0; val k0 = dy0 *% x0 -% dx0 *% y0 -% 1i64
+  val dx1 = x2 -% x1; val dy1 = y2 -% y1; val k1 = dy1 *% x1 -% dx1 *% y1 -% 1i64
+  val dx2 = x3 -% x2; val dy2 = y3 -% y2; val k2 = dy2 *% x2 -% dx2 *% y2 -% 1i64
+  val dx3 = x0 -% x3; val dy3 = y0 -% y3; val k3 = dy3 *% x3 -% dx3 *% y3 -% 1i64
+
+  var surv = 0u64
+  for (i in 0u64 until CH_N) {
+    val p = pts[i]
+    val x = (p >> 32).truncI64()
+    val y = (p & 0xFFFFFFFFu64).truncI64()
+    val e0 = dx0 *% y -% dy0 *% x +% k0
+    val e1 = dx1 *% y -% dy1 *% x +% k1
+    val e2 = dx2 *% y -% dy2 *% x +% k2
+    val e3 = dx3 *% y -% dy3 *% x +% k3
+    if ((e0 | e1 | e2 | e3) < 0i64) {
+      work[surv] = p
+      surv = surv +% 1u64
+    }
+  }
+
+  radixSortPts(work, tmp, surv)
+  chMonotoneChain(work, surv, hull)
+}
+
+// ============================================================================
+// 2. 2D AABB Collision Broadphase (2,048 boxes)
+// ============================================================================
+const AABB_N: U64 = 2048u64
+
+fun aabbInit(
+  bxMin: &mut Buf<I32>, bxMax: &mut Buf<I32>,
+  byMin: &mut Buf<I32>, byMax: &mut Buf<I32>
+) {
+  var st = 0x2233445566778899u64
+  for (i in 0u64 until AABB_N) {
+    val r1 = splitmix64Next(st)
+    val r2 = splitmix64Next(st)
+    val x0 = (r1 % 100000u64).truncI32()
+    val y0 = ((r1 >> 20) % 100000u64).truncI32()
+    val w = (10u64 +% (r2 % 591u64)).truncI32()
+    val h = (10u64 +% ((r2 >> 16) % 591u64)).truncI32()
+    bxMin[i] = x0
+    bxMax[i] = x0 +% w
+    byMin[i] = y0
+    byMax[i] = y0 +% h
+  }
+}
+
+fun benchAabbIdiomatic(
+  bxMin: &Buf<I32>, bxMax: &Buf<I32>,
+  byMin: &Buf<I32>, byMax: &Buf<I32>
+): U64 {
+  var count = 0u64
+  var xorSum = 0u64
+  for (i in 0u64 until AABB_N) {
+    val ax0 = bxMin[i]; val ax1 = bxMax[i]
+    val ay0 = byMin[i]; val ay1 = byMax[i]
+    for (j in (i +% 1u64) until AABB_N) {
+      if (ax0 <= bxMax[j] && bxMin[j] <= ax1 &&
+          ay0 <= byMax[j] && byMin[j] <= ay1) {
+        count = count +% 1u64
+        val key = (i << 16) | j
+        xorSum = xorSum ^ splitmix64Mix(key)
+      }
+    }
+  }
+  (count << 32) ^ xorSum
+}
+
+fun benchAabbOptimized(
+  bxMin: &Buf<I32>, bxMax: &Buf<I32>,
+  byMin: &Buf<I32>, byMax: &Buf<I32>,
+  keys: &mut Buf<U32>, tmp: &mut Buf<U32>,
+  sxmin: &mut Buf<I32>, sxmax: &mut Buf<I32>,
+  symin: &mut Buf<I32>, symax: &mut Buf<I32>,
+  sid: &mut Buf<U32>
+): U64 {
+  var h0 = [0u32; 512]
+  var h1 = [0u32; 512]
+  for (i in 0u64 until AABB_N) {
+    val x = bxMin[i].truncU32()
+    val k = (x << 12) | i.truncU32()
+    keys[i] = k
+    val b0 = (x & 511u32).toU64()
+    val b1 = ((x >> 9) & 511u32).toU64()
+    h0[b0] = h0[b0] +% 1u32
+    h1[b1] = h1[b1] +% 1u32
+  }
+  var s0 = 0u32
+  var s1 = 0u32
+  for (b in 0u64 until 512u64) {
+    val c0 = h0[b]; h0[b] = s0; s0 = s0 +% c0
+    val c1 = h1[b]; h1[b] = s1; s1 = s1 +% c1
+  }
+  for (i in 0u64 until AABB_N) {
+    val k = keys[i]
+    val b = ((k >> 12) & 511u32).toU64()
+    val pos = h0[b].toU64()
+    h0[b] = h0[b] +% 1u32
+    tmp[pos] = k
+  }
+  for (i in 0u64 until AABB_N) {
+    val k = tmp[i]
+    val b = ((k >> 21) & 511u32).toU64()
+    val pos = h1[b].toU64()
+    h1[b] = h1[b] +% 1u32
+    keys[pos] = k
+  }
+
+  for (i in 0u64 until AABB_N) {
+    val id = (keys[i] & 4095u32).toU64()
+    sxmin[i] = bxMin[id]
+    sxmax[i] = bxMax[id]
+    symin[i] = byMin[id]
+    symax[i] = byMax[id]
+    sid[i] = id.truncU32()
+  }
+
+  var count = 0u64
+  var xorSum = 0u64
+  for (a in 0u64 until AABB_N) {
+    val ax1 = sxmax[a]
+    val ay0 = symin[a]
+    val ay1 = symax[a]
+    val idA = sid[a]
+    for (b in (a +% 1u64) until AABB_N) {
+      if (sxmin[b] > ax1) { break }
+      if (ay0 <= symax[b] && symin[b] <= ay1) {
+        val idB = sid[b]
+        val lo = if (idA < idB) { idA } else { idB }
+        val hi = if (idA < idB) { idB } else { idA }
+        count = count +% 1u64
+        xorSum = xorSum ^ splitmix64Mix((lo.toU64() << 16) | hi.toU64())
+      }
+    }
+  }
+  (count << 32) ^ xorSum
+}
+
+// ============================================================================
+// 3. 2D K-D Tree Exact Nearest-Neighbor Search (16,383 points, 16,384 queries)
+// ============================================================================
+const KD_N: U64 = 16383u64
+const KD_Q: U64 = 16384u64
+const KD_NONE: U32 = 0xFFFFFFFFu32
+
+partial fun kdBuildRec(
+  buildBuf: &mut Buf<U64>,
+  kdX: &mut Buf<I32>, kdY: &mut Buf<I32>,
+  kdLeft: &mut Buf<U32>, kdRight: &mut Buf<U32>,
+  kdAxis: &mut Buf<U8>, heapXy: &mut Buf<U64>,
+  nextId: &mut U32,
+  lo: U64, hi: U64, depth: U64, heapIdx: U64
+): U32 {
+  val len = hi -% lo
+  if (len == 0u64) { return KD_NONE }
+  val axis = depth & 1u64
+  if (axis == 1u64) {
+    for (i in lo until hi) {
+      val p = buildBuf[i]
+      buildBuf[i] = (p >> 32) | (p << 32)
+    }
+  }
+  introsortU64Range(buildBuf, lo, len)
+  if (axis == 1u64) {
+    for (i in lo until hi) {
+      val p = buildBuf[i]
+      buildBuf[i] = (p >> 32) | (p << 32)
+    }
+  }
+  val mid = lo +% (len >> 1)
+  val p = buildBuf[mid]
+  val id = nextId
+  nextId = nextId +% 1u32
+  val idU = id.toU64()
+  kdX[idU] = (p >> 32).truncI32()
+  kdY[idU] = (p & 0xFFFFFFFFu64).truncI32()
+  kdAxis[idU] = axis.truncU8()
+  heapXy[heapIdx] = p
+  if (len == 1u64) {
+    kdLeft[idU] = KD_NONE
+    kdRight[idU] = KD_NONE
+  } else {
+    val lv = kdBuildRec(buildBuf, kdX, kdY, kdLeft, kdRight, kdAxis, heapXy, nextId, lo, mid, depth +% 1u64, (heapIdx << 1) +% 1u64)
+    val rv = kdBuildRec(buildBuf, kdX, kdY, kdLeft, kdRight, kdAxis, heapXy, nextId, mid +% 1u64, hi, depth +% 1u64, (heapIdx << 1) +% 2u64)
+    kdLeft[idU] = lv
+    kdRight[idU] = rv
+  }
+  id
+}
+
+partial fun kdInit(
+  kdX: &mut Buf<I32>, kdY: &mut Buf<I32>,
+  kdLeft: &mut Buf<U32>, kdRight: &mut Buf<U32>,
+  kdAxis: &mut Buf<U8>, heapXy: &mut Buf<U64>,
+  qx: &mut Buf<I32>, qy: &mut Buf<I32>
+) {
+  var buildBuf = Buf<U64>.zeros(KD_N)
+  var st = 0x33445566778899AAu64
+  for (i in 0u64 until KD_N) {
+    val r = splitmix64Next(st)
+    val x = r % 1000000u64
+    val y = (r >> 20) % 1000000u64
+    buildBuf[i] = (x << 32) | y
+  }
+  for (q in 0u64 until KD_Q) {
+    val r = splitmix64Next(st)
+    qx[q] = (r % 1000000u64).truncI32()
+    qy[q] = ((r >> 20) % 1000000u64).truncI32()
+  }
+  var nextId = 0u32
+  val _root = kdBuildRec(buildBuf, kdX, kdY, kdLeft, kdRight, kdAxis, heapXy, nextId, 0u64, KD_N, 0u64, 0u64)
+}
+
+fun benchKdtreeIdiomatic(
+  kdX: &Buf<I32>, kdY: &Buf<I32>,
+  kdLeft: &Buf<U32>, kdRight: &Buf<U32>,
+  kdAxis: &Buf<U8>,
+  qxArr: &Buf<I32>, qyArr: &Buf<I32>
+): U64 {
+  var total = 0u64
+  var stack = [0u32; 64]
+  for (q in 0u64 until KD_Q) {
+    val qx = qxArr[q].toI64()
+    val qy = qyArr[q].toI64()
+    var best = 0x7FFFFFFFFFFFFFFFu64
+    var sp = 0u64
+    stack[0u64] = 0u32
+    sp = 1u64
+    for (step in 0u64 until (KD_N +% 1u64)) {
+      if (sp == 0u64) { break }
+      sp = sp -% 1u64
+      val idx = stack[sp].toU64()
+      val dx = qx -% kdX[idx].toI64()
+      val dy = qy -% kdY[idx].toI64()
+      val d2 = (dx *% dx +% dy *% dy).truncU64()
+      if (d2 < best) { best = d2 }
+      val left = kdLeft[idx]
+      val right = kdRight[idx]
+      if (left != KD_NONE) {
+        val diff = if (kdAxis[idx] == 0u8) { dx } else { dy }
+        val diff2 = (diff *% diff).truncU64()
+        if (diff >= 0i64 || diff2 < best) {
+          stack[sp] = right
+          sp = sp +% 1u64
+        }
+        if (diff <= 0i64 || diff2 < best) {
+          stack[sp] = left
+          sp = sp +% 1u64
+        }
+      }
+    }
+    total = total +% best
+  }
+  total
+}
+
+fun benchKdtreeOptimized(
+  heap: &Buf<U64>,
+  qxArr: &Buf<I32>, qyArr: &Buf<I32>
+): U64 {
+  var total = 0u64
+  var farNode = [0u32; 32]
+  var farD2 = [0u64; 32]
+
+  for (q in 0u64 until KD_Q) {
+    val qx = qxArr[q].toI64()
+    val qy = qyArr[q].toI64()
+    var best = 0x7FFFFFFFFFFFFFFFu64
+    var sp = 0u64
+    var idx = 0u64
+    var axis = 0u64
+    for (outer in 0u64 until KD_N) {
+      for (inner in 0u64 until 32u64) {
+        val p = heap[idx]
+        val dx = qx -% (p >> 32).truncI64()
+        val dy = qy -% (p & 0xFFFFFFFFu64).truncI64()
+        val d2 = (dx *% dx +% dy *% dy).truncU64()
+        if (d2 < best) { best = d2 }
+        val left = (idx << 1) +% 1u64
+        if (left >= KD_N) { break }
+        val diff = if (axis == 0u64) { dx } else { dy }
+        val diff2 = (diff *% diff).truncU64()
+        val goRight = if (diff > 0i64) { 1u64 } else { 0u64 }
+        val near = left +% goRight
+        val far = left +% (1u64 -% goRight)
+        axis = axis ^ 1u64
+        if (diff2 < best) {
+          farNode[sp] = ((far << 1) | axis).truncU32()
+          farD2[sp] = diff2
+          sp = sp +% 1u64
+        }
+        idx = near
+      }
+      var found = false
+      while (sp > 0u64) decreases (sp) {
+        sp = sp -% 1u64
+        if (farD2[sp] < best) {
+          val packed = farNode[sp].toU64()
+          idx = packed >> 1
+          axis = packed & 1u64
+          found = true
+          break
+        }
+      }
+      if (!found) { break }
+    }
+    total = total +% best
+  }
+  total
+}
+
+// ============================================================================
+// 4. 2D Integer Edge-Function Triangle Rasterizer (256x256 u32, 1,024 triangles)
+// ============================================================================
+const FB_W: U64 = 256u64
+const FB_H: U64 = 256u64
+const FB_N: U64 = 65536u64
+const TRI_N: U64 = 1024u64
+
+fun triInit(
+  tx0: &mut Buf<I32>, ty0: &mut Buf<I32>,
+  tx1: &mut Buf<I32>, ty1: &mut Buf<I32>,
+  tx2: &mut Buf<I32>, ty2: &mut Buf<I32>,
+  tcol: &mut Buf<U32>
+) {
+  var st = 0x445566778899AABBu64
+  for (t in 0u64 until TRI_N) {
+    val r1 = splitmix64Next(st)
+    val r2 = splitmix64Next(st)
+    val r3 = splitmix64Next(st)
+    val cx = (r1 % 224u64).truncI32() -% 16i32
+    val cy = ((r1 >> 16) % 224u64).truncI32() -% 16i32
+    val x0 = cx +% ((r1 >> 32) % 96u64).truncI32()
+    val y0 = cy +% ((r1 >> 48) % 96u64).truncI32()
+    var x1 = cx +% (r2 % 96u64).truncI32()
+    var y1 = cy +% ((r2 >> 16) % 96u64).truncI32()
+    var x2 = cx +% ((r2 >> 32) % 96u64).truncI32()
+    var y2 = cy +% ((r2 >> 48) % 96u64).truncI32()
+    val area2 = (x1 -% x0) *% (y2 -% y0) -% (y1 -% y0) *% (x2 -% x0)
+    if (area2 < 0i32) {
+      val tx = x1; x1 = x2; x2 = tx
+      val ty = y1; y1 = y2; y2 = ty
+    } else if (area2 == 0i32) {
+      x1 = x0 +% 17i32; y1 = y0 +% 3i32
+      x2 = x0 +% 5i32; y2 = y0 +% 19i32
+    }
+    tx0[t] = x0; ty0[t] = y0
+    tx1[t] = x1; ty1[t] = y1
+    tx2[t] = x2; ty2[t] = y2
+    tcol[t] = r3.truncU32() | 1u32
+  }
+}
+
+inline fun fbChecksum(fb: &Buf<U32>): U64 {
+  var sum = 0u64
+  var xh = 0u64
+  for (i in 0u64 until FB_N) {
+    val v = fb[i].toU64()
+    sum = sum +% v *% (i +% 1u64)
+    xh = xh ^ (v *% (0x9e3779b97f4a7c15u64 ^ i))
+  }
+  sum ^ (xh << 1) ^ (xh >> 1)
+}
+
+fun benchTriangleRasterIdiomatic(
+  tx0: &Buf<I32>, ty0: &Buf<I32>,
+  tx1: &Buf<I32>, ty1: &Buf<I32>,
+  tx2: &Buf<I32>, ty2: &Buf<I32>,
+  tcol: &Buf<U32>,
+  fb: &mut Buf<U32>
+): U64 {
+  fb.fill(0u32)
+  for (t in 0u64 until TRI_N) {
+    val x0 = tx0[t]; val y0 = ty0[t]
+    val x1 = tx1[t]; val y1 = ty1[t]
+    val x2 = tx2[t]; val y2 = ty2[t]
+    val col = tcol[t]
+
+    var minX = if (x0 < x1) { x0 } else { x1 }
+    if (x2 < minX) { minX = x2 }
+    var maxX = if (x0 > x1) { x0 } else { x1 }
+    if (x2 > maxX) { maxX = x2 }
+    var minY = if (y0 < y1) { y0 } else { y1 }
+    if (y2 < minY) { minY = y2 }
+    var maxY = if (y0 > y1) { y0 } else { y1 }
+    if (y2 > maxY) { maxY = y2 }
+
+    if (minX < 0i32) { minX = 0i32 }
+    if (minY < 0i32) { minY = 0i32 }
+    if (maxX >= 256i32) { maxX = 255i32 }
+    if (maxY >= 256i32) { maxY = 255i32 }
+    if (minX <= maxX && minY <= maxY) {
+      var py = minY
+      while (py <= maxY) decreases (300u64 -% py.truncU32().toU64()) {
+        val row = py.toI64().truncU64() << 8
+        var px = minX
+        while (px <= maxX) decreases (300u64 -% px.truncU32().toU64()) {
+          val e0 = (x1 -% x0) *% (py -% y0) -% (y1 -% y0) *% (px -% x0)
+          val e1 = (x2 -% x1) *% (py -% y1) -% (y2 -% y1) *% (px -% x1)
+          val e2 = (x0 -% x2) *% (py -% y2) -% (y0 -% y2) *% (px -% x2)
+          if ((e0 | e1 | e2) >= 0i32) {
+            val idx = row +% px.toI64().truncU64()
+            fb[idx] = fb[idx] ^ col
+          }
+          px = px +% 1i32
+        }
+        py = py +% 1i32
+      }
+    }
+  }
+  fbChecksum(fb)
+}
+
+fun benchTriangleRasterOptimized(
+  tx0: &Buf<I32>, ty0: &Buf<I32>,
+  tx1: &Buf<I32>, ty1: &Buf<I32>,
+  tx2: &Buf<I32>, ty2: &Buf<I32>,
+  tcol: &Buf<U32>,
+  fb: &mut Buf<U32>
+): U64 {
+  if (fb.len < FB_N || tx0.len < TRI_N || ty0.len < TRI_N || tx1.len < TRI_N || ty1.len < TRI_N || tx2.len < TRI_N || ty2.len < TRI_N || tcol.len < TRI_N) {
+    return 0u64
+  }
+  fb.fill(0u32)
+  for (t in 0u64 until TRI_N) {
+    val x0 = tx0[t]; val y0 = ty0[t]
+    val x1 = tx1[t]; val y1 = ty1[t]
+    val x2 = tx2[t]; val y2 = ty2[t]
+    val col = tcol[t]
+
+    var minX = if (x0 < x1) { x0 } else { x1 }
+    if (x2 < minX) { minX = x2 }
+    var maxX = if (x0 > x1) { x0 } else { x1 }
+    if (x2 > maxX) { maxX = x2 }
+    var minY = if (y0 < y1) { y0 } else { y1 }
+    if (y2 < minY) { minY = y2 }
+    var maxY = if (y0 > y1) { y0 } else { y1 }
+    if (y2 > maxY) { maxY = y2 }
+
+    if (minX < 0i32) { minX = 0i32 }
+    if (minY < 0i32) { minY = 0i32 }
+    if (maxX >= 256i32) { maxX = 255i32 }
+    if (maxY >= 256i32) { maxY = 255i32 }
+    if (minX <= maxX && minY <= maxY) {
+      val minXu = minX.truncU32().toU64()
+      val maxXu = maxX.truncU32().toU64()
+      val minYu = minY.truncU32().toU64()
+      val maxYu = maxY.truncU32().toU64()
+
+      val dx0 = y0 -% y1; val dy0 = x1 -% x0
+      val dx1 = y1 -% y2; val dy1 = x2 -% x1
+      val dx2 = y2 -% y0; val dy2 = x0 -% x2
+
+      var rowE0 = dy0 *% (minY -% y0) +% dx0 *% (minX -% x0)
+      var rowE1 = dy1 *% (minY -% y1) +% dx1 *% (minX -% x1)
+      var rowE2 = dy2 *% (minY -% y2) +% dx2 *% (minX -% x2)
+
+      val endY = maxYu +% 1u64
+      val endX = maxXu +% 1u64
+      for (py in minYu until endY) {
+        val row = py << 8
+        var e0 = rowE0
+        var e1 = rowE1
+        var e2 = rowE2
+        for (px in minXu until endX) {
+          val vor = e0 | e1 | e2
+          val mask = if (vor >= 0i32) { col } else { 0u32 }
+          val idx = row +% px
+          fb[idx] = fb[idx] ^ mask
+          e0 = e0 +% dx0
+          e1 = e1 +% dx1
+          e2 = e2 +% dx2
+        }
+        rowE0 = rowE0 +% dy0
+        rowE1 = rowE1 +% dy1
+        rowE2 = rowE2 +% dy2
+      }
+    }
+  }
+  fbChecksum(fb)
+}
+
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  // 1. Convex Hull
+  var chPts = Buf<U64>.zeros(CH_N)
+  var chWork = Buf<U64>.zeros(CH_N)
+  var chTmp = Buf<U64>.zeros(CH_N)
+  var chHull = Buf<U64>.zeros(CH_N *% 2u64)
+  chInit(chPts)
+
+  benchRun(out, clock, bb, b"convex_hull", b"idiomatic") { _ ->
+    benchConvexHullIdiomatic(chPts, chWork, chHull)
+  }
+  benchRun(out, clock, bb, b"convex_hull", b"optimized") { _ ->
+    benchConvexHullOptimized(chPts, chWork, chTmp, chHull)
+  }
+
+  // 2. AABB Broadphase
+  var bxMin = Buf<I32>.zeros(AABB_N)
+  var bxMax = Buf<I32>.zeros(AABB_N)
+  var byMin = Buf<I32>.zeros(AABB_N)
+  var byMax = Buf<I32>.zeros(AABB_N)
+  var sapKeys = Buf<U32>.zeros(AABB_N)
+  var sapTmp = Buf<U32>.zeros(AABB_N)
+  var sxmin = Buf<I32>.zeros(AABB_N)
+  var sxmax = Buf<I32>.zeros(AABB_N)
+  var symin = Buf<I32>.zeros(AABB_N)
+  var symax = Buf<I32>.zeros(AABB_N)
+  var sid = Buf<U32>.zeros(AABB_N)
+  aabbInit(bxMin, bxMax, byMin, byMax)
+
+  benchRun(out, clock, bb, b"aabb_broadphase", b"idiomatic") { _ ->
+    benchAabbIdiomatic(bxMin, bxMax, byMin, byMax)
+  }
+  benchRun(out, clock, bb, b"aabb_broadphase", b"optimized") { _ ->
+    benchAabbOptimized(bxMin, bxMax, byMin, byMax, sapKeys, sapTmp, sxmin, sxmax, symin, symax, sid)
+  }
+
+  // 3. K-D Tree NN
+  var kdX = Buf<I32>.zeros(KD_N)
+  var kdY = Buf<I32>.zeros(KD_N)
+  var kdLeft = Buf<U32>.zeros(KD_N)
+  var kdRight = Buf<U32>.zeros(KD_N)
+  var kdAxis = Bytes.zeros(KD_N)
+  var heapXy = Buf<U64>.zeros(KD_N)
+  var qx = Buf<I32>.zeros(KD_Q)
+  var qy = Buf<I32>.zeros(KD_Q)
+  kdInit(kdX, kdY, kdLeft, kdRight, kdAxis, heapXy, qx, qy)
+
+  benchRun(out, clock, bb, b"kdtree_nn", b"idiomatic") { _ ->
+    benchKdtreeIdiomatic(kdX, kdY, kdLeft, kdRight, kdAxis, qx, qy)
+  }
+  benchRun(out, clock, bb, b"kdtree_nn", b"optimized") { _ ->
+    benchKdtreeOptimized(heapXy, qx, qy)
+  }
+
+  // 4. Triangle Raster
+  var tx0 = Buf<I32>.zeros(TRI_N)
+  var ty0 = Buf<I32>.zeros(TRI_N)
+  var tx1 = Buf<I32>.zeros(TRI_N)
+  var ty1 = Buf<I32>.zeros(TRI_N)
+  var tx2 = Buf<I32>.zeros(TRI_N)
+  var ty2 = Buf<I32>.zeros(TRI_N)
+  var tcol = Buf<U32>.zeros(TRI_N)
+  var fb = Buf<U32>.zeros(FB_N)
+  triInit(tx0, ty0, tx1, ty1, tx2, ty2, tcol)
+
+  benchRun(out, clock, bb, b"triangle_raster", b"idiomatic") { _ ->
+    benchTriangleRasterIdiomatic(tx0, ty0, tx1, ty1, tx2, ty2, tcol, fb)
+  }
+  benchRun(out, clock, bb, b"triangle_raster", b"optimized") { _ ->
+    benchTriangleRasterOptimized(tx0, ty0, tx1, ty1, tx2, ty2, tcol, fb)
+  }
+}

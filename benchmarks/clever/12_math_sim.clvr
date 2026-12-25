@@ -1,0 +1,713 @@
+package bench
+
+// Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters
+// 1. bigint_mul   (256x256-limb u32 -> 512-limb product x 32 pairs: schoolbook vs 2-level Karatsuba + 4x delayed-carry 64x64)
+// 2. game_of_life (256x256 toroidal grid x 100 gens: byte-per-cell vs 64-bit SWAR full-adder)
+// 3. sparse_spmv  (16384x16384 CSR, 16 nnz/row, 20 iters, exact dyadic f64: scalar vs 4x-unrolled multi-accumulator FMA)
+// 4. bloom_filter (131072 bits, K=4 double-hash, 16384 inserts + 200000 queries: scalar early-exit vs 4-wide batched branchless)
+
+// ============================================================================
+// 1. BigInt Multiplication (256-limb x 256-limb u32 -> 512-limb, 32 pairs)
+// ============================================================================
+const BIGINT_N: U64 = 256u64
+const BIGINT_OUT: U64 = 512u64
+const BIGINT_PAIRS: U64 = 32u64
+
+fun bigintInit(biA: &mut Buf<U32>, biB: &mut Buf<U32>) {
+  var seed = 0x123456789abcdef0u64
+  for (p in 0u64 until BIGINT_PAIRS) {
+    val base = p *% BIGINT_N
+    for (i in 0u64 until BIGINT_N) {
+      val r = splitmix64Next(seed)
+      biA[base +% i] = (r & 0xFFFFFFFFu64).truncU32()
+      biB[base +% i] = (r >> 32).truncU32()
+    }
+  }
+}
+
+fun benchBigintMulIdiomatic(biA: &Buf<U32>, biB: &Buf<U32>): U64 {
+  var out = Buf<U32>.zeros(BIGINT_OUT)
+  var chk = 0u64
+  for (p in 0u64 until BIGINT_PAIRS) {
+    val base = p *% BIGINT_N
+    out.fill(0u32)
+    for (i in 0u64 until BIGINT_N) {
+      val ai = biA[base +% i].toU64()
+      var carry = 0u64
+      for (j in 0u64 until BIGINT_N) {
+        val prod = ai *% biB[base +% j].toU64() +% out[i +% j].toU64() +% carry
+        out[i +% j] = (prod & 0xFFFFFFFFu64).truncU32()
+        carry = prod >> 32
+      }
+      out[i +% BIGINT_N] = carry.truncU32()
+    }
+    var h = 0u64
+    for (k in 0u64 until BIGINT_OUT) {
+      h = h *% 6364136223846793005u64 +% out[k].toU64() +% 1u64
+    }
+    chk = chk ^ (h +% p *% 0x9e3779b97f4a7c15u64)
+  }
+  chk
+}
+
+inline fun bigintMul64Opt(
+  a: &Buf<U32>, aOff: U64,
+  b: &Buf<U32>, bOff: U64,
+  out: &mut Buf<U32>, outOff: U64,
+  acc: &mut Buf<U64>
+) {
+  if (aOff +% 64u64 > a.len || bOff +% 64u64 > b.len || outOff +% 128u64 > out.len || acc.len < 128u64) { return }
+  acc.fill(0u64)
+  for (i in 0u64 until 64u64) {
+    val ai = a[aOff +% i].toU64()
+    var hiPrev = 0u64
+    var j = 0u64
+    while (j < 64u64) decreases (64u64 -% j) {
+      val p0 = ai *% b[bOff +% j].toU64()
+      val p1 = ai *% b[bOff +% j +% 1u64].toU64()
+      val p2 = ai *% b[bOff +% j +% 2u64].toU64()
+      val p3 = ai *% b[bOff +% j +% 3u64].toU64()
+      val ij = i +% j
+      acc[ij] = acc[ij] +% hiPrev +% (p0 & 0xFFFFFFFFu64)
+      acc[ij +% 1u64] = acc[ij +% 1u64] +% (p0 >> 32) +% (p1 & 0xFFFFFFFFu64)
+      acc[ij +% 2u64] = acc[ij +% 2u64] +% (p1 >> 32) +% (p2 & 0xFFFFFFFFu64)
+      acc[ij +% 3u64] = acc[ij +% 3u64] +% (p2 >> 32) +% (p3 & 0xFFFFFFFFu64)
+      hiPrev = p3 >> 32
+      j = j +% 4u64
+    }
+    acc[i +% 64u64] = acc[i +% 64u64] +% hiPrev
+  }
+  var carry = 0u64
+  for (k in 0u64 until 128u64) {
+    val s = acc[k] +% carry
+    out[outOff +% k] = (s & 0xFFFFFFFFu64).truncU32()
+    carry = s >> 32
+  }
+}
+
+inline fun bigintKaratsuba128Opt(
+  a: &Buf<U32>, aOff: U64,
+  b: &Buf<U32>, bOff: U64,
+  out: &mut Buf<U32>, outOff: U64,
+  sa: &mut Buf<U32>,
+  sb: &mut Buf<U32>,
+  p: &mut Buf<U32>,
+  acc: &mut Buf<U64>
+) {
+  bigintMul64Opt(a, aOff, b, bOff, out, outOff, acc)
+  bigintMul64Opt(a, aOff +% 64u64, b, bOff +% 64u64, out, outOff +% 128u64, acc)
+
+  var ca = 0u64
+  var cb = 0u64
+  for (k in 0u64 until 64u64) {
+    val saS = a[aOff +% k].toU64() +% a[aOff +% 64u64 +% k].toU64() +% ca
+    sa[k] = (saS & 0xFFFFFFFFu64).truncU32()
+    ca = saS >> 32
+    val sbS = b[bOff +% k].toU64() +% b[bOff +% 64u64 +% k].toU64() +% cb
+    sb[k] = (sbS & 0xFFFFFFFFu64).truncU32()
+    cb = sbS >> 32
+  }
+
+  bigintMul64Opt(sa, 0u64, sb, 0u64, p, 0u64, acc)
+
+  var pHi = ca & cb
+  if (ca != 0u64) {
+    var c = 0u64
+    for (k in 0u64 until 64u64) {
+      val s = p[64u64 +% k].toU64() +% sb[k].toU64() +% c
+      p[64u64 +% k] = (s & 0xFFFFFFFFu64).truncU32()
+      c = s >> 32
+    }
+    pHi = pHi +% c
+  }
+  if (cb != 0u64) {
+    var c = 0u64
+    for (k in 0u64 until 64u64) {
+      val s = p[64u64 +% k].toU64() +% sa[k].toU64() +% c
+      p[64u64 +% k] = (s & 0xFFFFFFFFu64).truncU32()
+      c = s >> 32
+    }
+    pHi = pHi +% c
+  }
+
+  var borrow = 0u64
+  for (k in 0u64 until 128u64) {
+    val s = 0x200000000u64 +% p[k].toU64() -% out[outOff +% k].toU64() -% out[outOff +% 128u64 +% k].toU64() -% borrow
+    p[k] = (s & 0xFFFFFFFFu64).truncU32()
+    borrow = 2u64 -% (s >> 32)
+  }
+  val z1Hi = pHi -% borrow
+
+  var carry = 0u64
+  for (k in 0u64 until 128u64) {
+    val s = out[outOff +% 64u64 +% k].toU64() +% p[k].toU64() +% carry
+    out[outOff +% 64u64 +% k] = (s & 0xFFFFFFFFu64).truncU32()
+    carry = s >> 32
+  }
+  carry = carry +% z1Hi
+  var idx = 192u64
+  while (carry != 0u64 && idx < 256u64) decreases (256u64 -% idx) {
+    val s = out[outOff +% idx].toU64() +% carry
+    out[outOff +% idx] = (s & 0xFFFFFFFFu64).truncU32()
+    carry = s >> 32
+    idx = idx +% 1u64
+  }
+}
+
+fun bigintKaratsuba256Opt(
+  a: &Buf<U32>, aOff: U64,
+  b: &Buf<U32>, bOff: U64,
+  out: &mut Buf<U32>,
+  sa256: &mut Buf<U32>, sb256: &mut Buf<U32>, p256: &mut Buf<U32>,
+  sa128: &mut Buf<U32>, sb128: &mut Buf<U32>, p128: &mut Buf<U32>,
+  acc: &mut Buf<U64>
+) {
+  bigintKaratsuba128Opt(a, aOff, b, bOff, out, 0u64, sa128, sb128, p128, acc)
+  bigintKaratsuba128Opt(a, aOff +% 128u64, b, bOff +% 128u64, out, 256u64, sa128, sb128, p128, acc)
+
+  var ca = 0u64
+  var cb = 0u64
+  for (k in 0u64 until 128u64) {
+    val saS = a[aOff +% k].toU64() +% a[aOff +% 128u64 +% k].toU64() +% ca
+    sa256[k] = (saS & 0xFFFFFFFFu64).truncU32()
+    ca = saS >> 32
+    val sbS = b[bOff +% k].toU64() +% b[bOff +% 128u64 +% k].toU64() +% cb
+    sb256[k] = (sbS & 0xFFFFFFFFu64).truncU32()
+    cb = sbS >> 32
+  }
+
+  bigintKaratsuba128Opt(sa256, 0u64, sb256, 0u64, p256, 0u64, sa128, sb128, p128, acc)
+
+  var pHi = ca & cb
+  if (ca != 0u64) {
+    var c = 0u64
+    for (k in 0u64 until 128u64) {
+      val s = p256[128u64 +% k].toU64() +% sb256[k].toU64() +% c
+      p256[128u64 +% k] = (s & 0xFFFFFFFFu64).truncU32()
+      c = s >> 32
+    }
+    pHi = pHi +% c
+  }
+  if (cb != 0u64) {
+    var c = 0u64
+    for (k in 0u64 until 128u64) {
+      val s = p256[128u64 +% k].toU64() +% sa256[k].toU64() +% c
+      p256[128u64 +% k] = (s & 0xFFFFFFFFu64).truncU32()
+      c = s >> 32
+    }
+    pHi = pHi +% c
+  }
+
+  var borrow = 0u64
+  for (k in 0u64 until 256u64) {
+    val s = 0x200000000u64 +% p256[k].toU64() -% out[k].toU64() -% out[256u64 +% k].toU64() -% borrow
+    p256[k] = (s & 0xFFFFFFFFu64).truncU32()
+    borrow = 2u64 -% (s >> 32)
+  }
+  val z1Hi = pHi -% borrow
+
+  var carry = 0u64
+  for (k in 0u64 until 256u64) {
+    val s = out[128u64 +% k].toU64() +% p256[k].toU64() +% carry
+    out[128u64 +% k] = (s & 0xFFFFFFFFu64).truncU32()
+    carry = s >> 32
+  }
+  carry = carry +% z1Hi
+  var idx = 384u64
+  while (carry != 0u64 && idx < 512u64) decreases (512u64 -% idx) {
+    val s = out[idx].toU64() +% carry
+    out[idx] = (s & 0xFFFFFFFFu64).truncU32()
+    carry = s >> 32
+    idx = idx +% 1u64
+  }
+}
+
+fun benchBigintMulOptimized(
+  biA: &Buf<U32>, biB: &Buf<U32>,
+  out: &mut Buf<U32>,
+  sa256: &mut Buf<U32>, sb256: &mut Buf<U32>, p256: &mut Buf<U32>,
+  sa128: &mut Buf<U32>, sb128: &mut Buf<U32>, p128: &mut Buf<U32>,
+  acc: &mut Buf<U64>
+): U64 {
+  var chk = 0u64
+  for (p in 0u64 until BIGINT_PAIRS) {
+    val base = p *% BIGINT_N
+    bigintKaratsuba256Opt(biA, base, biB, base, out, sa256, sb256, p256, sa128, sb128, p128, acc)
+    var h = 0u64
+    for (k in 0u64 until BIGINT_OUT) {
+      h = h *% 6364136223846793005u64 +% out[k].toU64() +% 1u64
+    }
+    chk = chk ^ (h +% p *% 0x9e3779b97f4a7c15u64)
+  }
+  chk
+}
+
+// ============================================================================
+// 2. Conway's Game of Life (256x256 toroidal grid x 100 generations)
+// ============================================================================
+const GOL_W: U64 = 256u64
+const GOL_H: U64 = 256u64
+const GOL_CELLS: U64 = 65536u64
+const GOL_WORDS: U64 = 1024u64
+const GOL_GENS: U64 = 100u64
+
+fun golInit(initBytes: &mut Buf<U8>, initBits: &mut Buf<U64>) {
+  var seed = 0xdeadbeefcafebabeu64
+  for (y in 0u64 until GOL_H) {
+    for (w in 0u64 until 4u64) {
+      val r0 = splitmix64Next(seed)
+      val r1 = splitmix64Next(seed)
+      val word = r0 & r1
+      initBits[y *% 4u64 +% w] = word
+      val base = (y << 8) +% (w << 6)
+      for (b in 0u64 until 64u64) {
+        initBytes[base +% b] = ((word >> b) & 1u64).truncU8()
+      }
+    }
+  }
+}
+
+fun golByteStep(src: &Buf<U8>, dst: &mut Buf<U8>) {
+  for (y in 0u64 until GOL_H) {
+    val ym = ((y -% 1u64) & 255u64) << 8
+    val yc = y << 8
+    val yp = ((y +% 1u64) & 255u64) << 8
+    for (x in 0u64 until GOL_W) {
+      val xm = (x -% 1u64) & 255u64
+      val xp = (x +% 1u64) & 255u64
+      val n = src[ym +% xm].toU32() +% src[ym +% x].toU32() +% src[ym +% xp].toU32()
+        +% src[yc +% xm].toU32() +% src[yc +% xp].toU32()
+        +% src[yp +% xm].toU32() +% src[yp +% x].toU32() +% src[yp +% xp].toU32()
+      val alive = src[yc +% x]
+      dst[yc +% x] = if (n == 3u32 || (n == 2u32 && alive != 0u8)) { 1u8 } else { 0u8 }
+    }
+  }
+}
+
+fun benchGameOfLifeIdiomatic(initBytes: &Buf<U8>): U64 {
+  var cur = Bytes.zeros(GOL_CELLS)
+  var nxt = Bytes.zeros(GOL_CELLS)
+  cur.copyFrom(initBytes)
+
+  for (pair in 0u64 until (GOL_GENS >> 1)) {
+    golByteStep(cur, nxt)
+    golByteStep(nxt, cur)
+  }
+
+  var live = 0u64
+  var posHash = 0u64
+  for (idx in 0u64 until GOL_CELLS) {
+    if (cur[idx] != 0u8) {
+      live = live +% 1u64
+      posHash = posHash +% idx *% 2654435761u64 +% 1u64
+    }
+  }
+  (live << 32) ^ posHash
+}
+
+inline fun golSwarWord(
+  tl: U64, tc: U64, tr: U64,
+  ml: U64, c: U64, mr: U64,
+  bl: U64, bc: U64, br: U64
+): U64 {
+  val t0 = tl ^ tc
+  val a0 = t0 ^ tr
+  val a1 = (tl & tc) | (t0 & tr)
+
+  val t1 = bl ^ bc
+  val b0 = t1 ^ br
+  val b1 = (bl & bc) | (t1 & br)
+
+  val m0 = ml ^ mr
+  val m1 = ml & mr
+
+  val t2 = a0 ^ b0
+  val s0 = t2 ^ m0
+  val c1 = (a0 & b0) | (t2 & m0)
+
+  val t3 = a1 ^ b1
+  val d1 = t3 ^ m1
+  val d2 = (a1 & b1) | (t3 & m1)
+
+  val s1 = d1 ^ c1
+  val e2 = d1 & c1
+
+  ~(d2 | e2) & s1 & (s0 | c)
+}
+
+inline fun golBitStep(cur: &Buf<U64>, nxt: &mut Buf<U64>) {
+  if (cur.len < GOL_WORDS || nxt.len < GOL_WORDS) { return }
+  var t0 = cur[255u64 *% 4u64 +% 0u64]
+  var t1 = cur[255u64 *% 4u64 +% 1u64]
+  var t2 = cur[255u64 *% 4u64 +% 2u64]
+  var t3 = cur[255u64 *% 4u64 +% 3u64]
+
+  var m0 = cur[0u64]
+  var m1 = cur[1u64]
+  var m2 = cur[2u64]
+  var m3 = cur[3u64]
+
+  for (y in 0u64 until GOL_H) {
+    val yb = ((y +% 1u64) & 255u64) << 2
+    val b0 = cur[yb]
+    val b1 = cur[yb +% 1u64]
+    val b2 = cur[yb +% 2u64]
+    val b3 = cur[yb +% 3u64]
+
+    val yc = y << 2
+    nxt[yc] = golSwarWord(
+      (t0 << 1) | (t3 >> 63), t0, (t0 >> 1) | (t1 << 63),
+      (m0 << 1) | (m3 >> 63), m0, (m0 >> 1) | (m1 << 63),
+      (b0 << 1) | (b3 >> 63), b0, (b0 >> 1) | (b1 << 63))
+    nxt[yc +% 1u64] = golSwarWord(
+      (t1 << 1) | (t0 >> 63), t1, (t1 >> 1) | (t2 << 63),
+      (m1 << 1) | (m0 >> 63), m1, (m1 >> 1) | (m2 << 63),
+      (b1 << 1) | (b0 >> 63), b1, (b1 >> 1) | (b2 << 63))
+    nxt[yc +% 2u64] = golSwarWord(
+      (t2 << 1) | (t1 >> 63), t2, (t2 >> 1) | (t3 << 63),
+      (m2 << 1) | (m1 >> 63), m2, (m2 >> 1) | (m3 << 63),
+      (b2 << 1) | (b1 >> 63), b2, (b2 >> 1) | (b3 << 63))
+    nxt[yc +% 3u64] = golSwarWord(
+      (t3 << 1) | (t2 >> 63), t3, (t3 >> 1) | (t0 << 63),
+      (m3 << 1) | (m2 >> 63), m3, (m3 >> 1) | (m0 << 63),
+      (b3 << 1) | (b2 >> 63), b3, (b3 >> 1) | (b0 << 63))
+
+    t0 = m0; t1 = m1; t2 = m2; t3 = m3
+    m0 = b0; m1 = b1; m2 = b2; m3 = b3
+  }
+}
+
+fun benchGameOfLifeOptimized(
+  initBits: &Buf<U64>,
+  bitsA: &mut Buf<U64>,
+  bitsB: &mut Buf<U64>
+): U64 {
+  bitsA.copyFrom(initBits)
+  for (pair in 0u64 until (GOL_GENS >> 1)) {
+    golBitStep(bitsA, bitsB)
+    golBitStep(bitsB, bitsA)
+  }
+
+  var live = 0u64
+  var posHash = 0u64
+  for (wi in 0u64 until GOL_WORDS) {
+    var w = bitsA[wi]
+    val base = wi << 6
+    while (w != 0u64) decreases (w) {
+      val b = ctz(w)
+      val idx = base +% b
+      live = live +% 1u64
+      posHash = posHash +% idx *% 2654435761u64 +% 1u64
+      w = w & (w -% 1u64)
+    }
+  }
+  (live << 32) ^ posHash
+}
+
+// ============================================================================
+// 3. CSR Sparse Matrix-Vector Multiplication (16384x16384, 16 nnz/row, 20 iters)
+// ============================================================================
+const SPMV_N: U64 = 16384u64
+const SPMV_ROW_NNZ: U64 = 16u64
+const SPMV_NNZ: U64 = 262144u64
+const SPMV_ITERS: U64 = 20u64
+const SPMV_X_LEN: U64 = 16404u64
+
+fun spmvInit(
+  rowPtr: &mut Buf<U32>,
+  cols: &mut Buf<U32>,
+  vals: &mut Buf<F64>,
+  x: &mut Buf<F64>
+) {
+  var seed = 0x5555aaaa12345678u64
+  for (r in 0u64 until (SPMV_N +% 1u64)) {
+    rowPtr[r] = (r *% SPMV_ROW_NNZ).truncU32()
+  }
+  for (r in 0u64 until SPMV_N) {
+    val base = r *% SPMV_ROW_NNZ
+    for (s in 0u64 until SPMV_ROW_NNZ) {
+      val h = splitmix64Next(seed)
+      val col = if (s < 8u64) {
+        ((r +% (h & 255u64) +% 16256u64) & 16383u64).truncU32()
+      } else {
+        (h & 16383u64).truncU32()
+      }
+      cols[base +% s] = col
+      vals[base +% s] = ((h >> 16) & 31u64).toF64() - 15.5f64
+    }
+  }
+  for (i in 0u64 until SPMV_X_LEN) {
+    x[i] = ((i & 15u64) +% 1u64).toF64() * 0.0625f64
+  }
+}
+
+fun benchSparseSpmvIdiomatic(
+  rowPtr: &Buf<U32>, cols: &Buf<U32>, vals: &Buf<F64>, x: &Buf<F64>
+): U64 {
+  var y = Buf<F64>.zeros(SPMV_N)
+  for (iter in 0u64 until SPMV_ITERS) {
+    for (r in 0u64 until SPMV_N) {
+      val start = rowPtr[r].toU64()
+      val end = rowPtr[r +% 1u64].toU64()
+      var sum = 0.0f64
+      for (k in start until end) {
+        sum = sum + vals[k] * x[iter +% cols[k].toU64()]
+      }
+      y[r] = y[r] + sum
+    }
+  }
+  var chk = 0u64
+  for (r in 0u64 until SPMV_N) {
+    val iv = (y[r] * 32.0f64 + 1048576.0f64).truncI64().truncU64()
+    chk = (chk ^ iv) *% 11400714819323198485u64 +% r
+  }
+  chk
+}
+
+fun benchSparseSpmvOptimized(
+  rowPtr: &Buf<U32>, cols: &Buf<U32>, vals: &Buf<F64>, x: &Buf<F64>,
+  y: &mut Buf<F64>
+): U64 {
+  if (rowPtr.len < SPMV_N +% 1u64 || cols.len < SPMV_NNZ || vals.len < SPMV_NNZ || x.len < SPMV_X_LEN || y.len < SPMV_N) {
+    return 0u64
+  }
+  y.fill(0.0f64)
+  var iter = 0u64
+  while (iter < SPMV_ITERS) decreases (SPMV_ITERS -% iter) {
+    for (r in 0u64 until SPMV_N) {
+      var k = rowPtr[r].toU64()
+      val end = rowPtr[r +% 1u64].toU64()
+      var acc0 = [0.0f64; 4]
+      var acc1 = [0.0f64; 4]
+      while (k +% 2u64 <= end) decreases (end -% k) {
+        val v0 = vals[k]
+        val c0 = iter +% cols[k].toU64()
+        val v1 = vals[k +% 1u64]
+        val c1 = iter +% cols[k +% 1u64].toU64()
+        for (l in 0u64 until 4u64) {
+          acc0[l] = v0.fma(x[c0 +% l], acc0[l])
+          acc1[l] = v1.fma(x[c1 +% l], acc1[l])
+        }
+        k = k +% 2u64
+      }
+      while (k < end) decreases (end -% k) {
+        val v0 = vals[k]
+        val c0 = iter +% cols[k].toU64()
+        for (l in 0u64 until 4u64) {
+          acc0[l] = v0.fma(x[c0 +% l], acc0[l])
+        }
+        k = k +% 1u64
+      }
+      y[r] = y[r] + ((acc0[0] + acc1[0]) + (acc0[1] + acc1[1])) + ((acc0[2] + acc1[2]) + (acc0[3] + acc1[3]))
+    }
+    iter = iter +% 4u64
+  }
+  var chk = 0u64
+  for (r in 0u64 until SPMV_N) {
+    val iv = (y[r] * 32.0f64 + 1048576.0f64).truncI64().truncU64()
+    chk = (chk ^ iv) *% 11400714819323198485u64 +% r
+  }
+  chk
+}
+
+// ============================================================================
+// 4. Bloom Filter (131072 bits = 2048 u64, K=4, 16384 inserts, 200000 queries)
+// ============================================================================
+const BLOOM_WORDS: U64 = 2048u64
+const BLOOM_MASK: U64 = 131071u64
+const BLOOM_INSERTS: U64 = 16384u64
+const BLOOM_QUERIES: U64 = 200000u64
+
+inline fun bloomMix(z0: U64): U64 {
+  var z = (z0 ^ (z0 >> 30)) *% 0xbf58476d1ce4e5b9u64
+  z = (z ^ (z >> 27)) *% 0x94d049bb133111ebu64
+  z ^ (z >> 31)
+}
+
+fun bloomInit(ins: &mut Buf<U64>, qry: &mut Buf<U64>) {
+  var seed = 0x777788889999aaaau64
+  for (i in 0u64 until BLOOM_INSERTS) {
+    ins[i] = splitmix64Next(seed)
+  }
+  for (i in 0u64 until BLOOM_QUERIES) {
+    val r = splitmix64Next(seed)
+    if ((i & 3u64) == 0u64) {
+      qry[i] = ins[r & 16383u64]
+    } else {
+      qry[i] = r
+    }
+  }
+}
+
+fun benchBloomFilterIdiomatic(ins: &Buf<U64>, qry: &Buf<U64>): U64 {
+  var bits = Buf<U64>.zeros(BLOOM_WORDS)
+  for (i in 0u64 until BLOOM_INSERTS) {
+    val key = ins[i]
+    val h1 = bloomMix(key)
+    val h2 = bloomMix(key ^ 0x9e3779b97f4a7c15u64) | 1u64
+    for (j in 0u64 until 4u64) {
+      val pos = (h1 +% j *% h2) & BLOOM_MASK
+      val w = pos >> 6
+      bits[w] = bits[w] | (1u64 << (pos & 63u64))
+    }
+  }
+
+  var hits = 0u64
+  var hitHash = 0u64
+  for (q in 0u64 until BLOOM_QUERIES) {
+    val key = qry[q]
+    val h1 = bloomMix(key)
+    val h2 = bloomMix(key ^ 0x9e3779b97f4a7c15u64) | 1u64
+    var found = true
+    for (j in 0u64 until 4u64) {
+      val pos = (h1 +% j *% h2) & BLOOM_MASK
+      if (((bits[pos >> 6] >> (pos & 63u64)) & 1u64) == 0u64) {
+        found = false
+        break
+      }
+    }
+    if (found) {
+      hits = hits +% 1u64
+      hitHash = hitHash +% q *% 2654435761u64 +% 1u64
+    }
+  }
+  (hits << 32) ^ hitHash
+}
+
+fun benchBloomFilterOptimized(
+  ins: &Buf<U64>, qry: &Buf<U64>, bits: &mut Buf<U64>
+): U64 {
+  if (ins.len < BLOOM_INSERTS || qry.len < BLOOM_QUERIES || bits.len < BLOOM_WORDS) { return 0u64 }
+  bits.fill(0u64)
+  for (i in 0u64 until BLOOM_INSERTS) {
+    val key = ins[i]
+    val a = bloomMix(key) & BLOOM_MASK
+    val b = (bloomMix(key ^ 0x9e3779b97f4a7c15u64) | 1u64) & BLOOM_MASK
+    val p0 = a
+    val p1 = (p0 +% b) & BLOOM_MASK
+    val p2 = (p1 +% b) & BLOOM_MASK
+    val p3 = (p2 +% b) & BLOOM_MASK
+    bits[p0 >> 6] = bits[p0 >> 6] | (1u64 << (p0 & 63u64))
+    bits[p1 >> 6] = bits[p1 >> 6] | (1u64 << (p1 & 63u64))
+    bits[p2 >> 6] = bits[p2 >> 6] | (1u64 << (p2 & 63u64))
+    bits[p3 >> 6] = bits[p3 >> 6] | (1u64 << (p3 & 63u64))
+  }
+
+  var hits = 0u64
+  var hitHash = 0u64
+  var q = 0u64
+  while (q < BLOOM_QUERIES) decreases (BLOOM_QUERIES -% q) {
+    val k0 = qry[q]
+    val k1 = qry[q +% 1u64]
+    val k2 = qry[q +% 2u64]
+    val k3 = qry[q +% 3u64]
+
+    val a0 = bloomMix(k0) & BLOOM_MASK
+    val b0 = (bloomMix(k0 ^ 0x9e3779b97f4a7c15u64) | 1u64) & BLOOM_MASK
+    val a1 = bloomMix(k1) & BLOOM_MASK
+    val b1 = (bloomMix(k1 ^ 0x9e3779b97f4a7c15u64) | 1u64) & BLOOM_MASK
+    val a2 = bloomMix(k2) & BLOOM_MASK
+    val b2 = (bloomMix(k2 ^ 0x9e3779b97f4a7c15u64) | 1u64) & BLOOM_MASK
+    val a3 = bloomMix(k3) & BLOOM_MASK
+    val b3 = (bloomMix(k3 ^ 0x9e3779b97f4a7c15u64) | 1u64) & BLOOM_MASK
+
+    val p00 = a0; val p01 = (a0 +% b0) & BLOOM_MASK; val p02 = (a0 +% 2u64 *% b0) & BLOOM_MASK; val p03 = (a0 +% 3u64 *% b0) & BLOOM_MASK
+    val p10 = a1; val p11 = (a1 +% b1) & BLOOM_MASK; val p12 = (a1 +% 2u64 *% b1) & BLOOM_MASK; val p13 = (a1 +% 3u64 *% b1) & BLOOM_MASK
+    val p20 = a2; val p21 = (a2 +% b2) & BLOOM_MASK; val p22 = (a2 +% 2u64 *% b2) & BLOOM_MASK; val p23 = (a2 +% 3u64 *% b2) & BLOOM_MASK
+    val p30 = a3; val p31 = (a3 +% b3) & BLOOM_MASK; val p32 = (a3 +% 2u64 *% b3) & BLOOM_MASK; val p33 = (a3 +% 3u64 *% b3) & BLOOM_MASK
+
+    val ok0 = ((bits[p00 >> 6] >> (p00 & 63u64))
+      & (bits[p01 >> 6] >> (p01 & 63u64))
+      & (bits[p02 >> 6] >> (p02 & 63u64))
+      & (bits[p03 >> 6] >> (p03 & 63u64))) & 1u64
+    val ok1 = ((bits[p10 >> 6] >> (p10 & 63u64))
+      & (bits[p11 >> 6] >> (p11 & 63u64))
+      & (bits[p12 >> 6] >> (p12 & 63u64))
+      & (bits[p13 >> 6] >> (p13 & 63u64))) & 1u64
+    val ok2 = ((bits[p20 >> 6] >> (p20 & 63u64))
+      & (bits[p21 >> 6] >> (p21 & 63u64))
+      & (bits[p22 >> 6] >> (p22 & 63u64))
+      & (bits[p23 >> 6] >> (p23 & 63u64))) & 1u64
+    val ok3 = ((bits[p30 >> 6] >> (p30 & 63u64))
+      & (bits[p31 >> 6] >> (p31 & 63u64))
+      & (bits[p32 >> 6] >> (p32 & 63u64))
+      & (bits[p33 >> 6] >> (p33 & 63u64))) & 1u64
+
+    hits = hits +% ok0 +% ok1 +% ok2 +% ok3
+    hitHash = hitHash
+      +% ok0 *% (q *% 2654435761u64 +% 1u64)
+      +% ok1 *% ((q +% 1u64) *% 2654435761u64 +% 1u64)
+      +% ok2 *% ((q +% 2u64) *% 2654435761u64 +% 1u64)
+      +% ok3 *% ((q +% 3u64) *% 2654435761u64 +% 1u64)
+    q = q +% 4u64
+  }
+  (hits << 32) ^ hitHash
+}
+
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  // 1. BigInt Mul
+  var biA = Buf<U32>.zeros(BIGINT_PAIRS *% BIGINT_N)
+  var biB = Buf<U32>.zeros(BIGINT_PAIRS *% BIGINT_N)
+  var biOut = Buf<U32>.zeros(BIGINT_OUT)
+  var sa256 = Buf<U32>.zeros(128u64)
+  var sb256 = Buf<U32>.zeros(128u64)
+  var p256 = Buf<U32>.zeros(256u64)
+  var sa128 = Buf<U32>.zeros(64u64)
+  var sb128 = Buf<U32>.zeros(64u64)
+  var p128 = Buf<U32>.zeros(128u64)
+  var biAcc = Buf<U64>.zeros(128u64)
+  bigintInit(biA, biB)
+
+  benchRun(out, clock, bb, b"bigint_mul", b"idiomatic") { _ ->
+    benchBigintMulIdiomatic(biA, biB)
+  }
+  benchRun(out, clock, bb, b"bigint_mul", b"optimized") { _ ->
+    benchBigintMulOptimized(biA, biB, biOut, sa256, sb256, p256, sa128, sb128, p128, biAcc)
+  }
+
+  // 2. Game of Life
+  var golInitBytes = Bytes.zeros(GOL_CELLS)
+  var golInitBits = Buf<U64>.zeros(GOL_WORDS)
+  var golBitsA = Buf<U64>.zeros(GOL_WORDS)
+  var golBitsB = Buf<U64>.zeros(GOL_WORDS)
+  golInit(golInitBytes, golInitBits)
+
+  benchRun(out, clock, bb, b"game_of_life", b"idiomatic") { _ ->
+    benchGameOfLifeIdiomatic(golInitBytes)
+  }
+  benchRun(out, clock, bb, b"game_of_life", b"optimized") { _ ->
+    benchGameOfLifeOptimized(golInitBits, golBitsA, golBitsB)
+  }
+
+  // 3. Sparse SpMV
+  var spmvRowPtr = Buf<U32>.zeros(SPMV_N +% 1u64)
+  var spmvCols = Buf<U32>.zeros(SPMV_NNZ)
+  var spmvVals = Buf<F64>.zeros(SPMV_NNZ)
+  var spmvX = Buf<F64>.zeros(SPMV_X_LEN)
+  var spmvY = Buf<F64>.zeros(SPMV_N)
+  spmvInit(spmvRowPtr, spmvCols, spmvVals, spmvX)
+
+  benchRun(out, clock, bb, b"sparse_spmv", b"idiomatic") { _ ->
+    benchSparseSpmvIdiomatic(spmvRowPtr, spmvCols, spmvVals, spmvX)
+  }
+  benchRun(out, clock, bb, b"sparse_spmv", b"optimized") { _ ->
+    benchSparseSpmvOptimized(spmvRowPtr, spmvCols, spmvVals, spmvX, spmvY)
+  }
+
+  // 4. Bloom Filter
+  var bfIns = Buf<U64>.zeros(BLOOM_INSERTS)
+  var bfQry = Buf<U64>.zeros(BLOOM_QUERIES)
+  var bfBits = Buf<U64>.zeros(BLOOM_WORDS)
+  bloomInit(bfIns, bfQry)
+
+  benchRun(out, clock, bb, b"bloom_filter", b"idiomatic") { _ ->
+    benchBloomFilterIdiomatic(bfIns, bfQry)
+  }
+  benchRun(out, clock, bb, b"bloom_filter", b"optimized") { _ ->
+    benchBloomFilterOptimized(bfIns, bfQry, bfBits)
+  }
+}

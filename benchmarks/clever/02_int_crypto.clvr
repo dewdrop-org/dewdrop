@@ -1,0 +1,592 @@
+package bench
+
+// Suite 2: Integer & Cryptography in CleverLang
+// 1. sieve (idiomatic byte sieve vs 32 KiB L1-segmented odd-byte {3,5,7} wheel + 4x unroll + Vec<U8,32> SIMD scan)
+// 2. sha256 (idiomatic FIPS 180-4 64-word schedule vs 16-word rolling unrolled schedule)
+// 3. chacha20 (idiomatic array quarter-rounds vs 8-block-parallel Vec<U32,8> SIMD)
+// 4. fft (idiomatic recurrence twiddles vs fused stage 1+2 + stage-packed contiguous twiddles + 4-wide FMA butterflies)
+
+// ============================================================================
+// 1. Prime Sieve up to N = 1,000,000
+// ============================================================================
+const SIEVE_N: U64 = 1_000_000u64
+
+fun benchSieveIdiomatic(bb: &Atomic<U64>): U64 {
+  val n = blackBoxU64(bb, SIEVE_N)
+  var comp = Bytes.zeros(n +% 1u64)
+  var p = 2u64
+  while (p *% p <= n) decreases (n -% p) {
+    if (comp[p] == 0u8) {
+      var m = p *% p
+      while (m <= n) decreases (n -% m) {
+        comp[m] = 1u8
+        m = m +% p
+      }
+    }
+    p = p +% 1u64
+  }
+  var sum = 0u64
+  for (i in 2u64 until (n +% 1u64)) {
+    if (comp[i] == 0u8) { sum = sum +% i }
+  }
+  sum
+}
+
+fun benchSieveOptimized(bb: &Atomic<U64>): U64 {
+  val n = blackBoxU64(bb, SIEVE_N)
+  val limit = n.toF64().sqrt().truncU64() +% 1u64
+  var small = [0u8; 1024]
+  var primes = [0u64; 256]
+  var nprimes = 0u64
+  var p = 3u64
+  while (p <= limit) decreases (limit -% p) {
+    if (small[p] == 0u8) {
+      if (p > 7u64) {
+        primes[nprimes] = p
+        nprimes = nprimes +% 1u64
+      }
+      var m = p *% p
+      val step = p << 1
+      while (m <= limit) decreases (limit -% m) {
+        small[m] = 1u8
+        m = m +% step
+      }
+    }
+    p = p +% 2u64
+  }
+
+  // {3, 5, 7} wheel pre-sieve: period = 105 bytes, padded by 32 bytes for 32-byte vector copies
+  var wheel = [0u8; 137]
+  var wi = 0u64
+  while (wi < 105u64) decreases (105u64 -% wi) { wheel[wi] = 1u8; wi = wi +% 3u64 }
+  wi = 1u64
+  while (wi < 105u64) decreases (105u64 -% wi) { wheel[wi] = 1u8; wi = wi +% 5u64 }
+  wi = 2u64
+  while (wi < 105u64) decreases (105u64 -% wi) { wheel[wi] = 1u8; wi = wi +% 7u64 }
+  for (k in 0u64 until 32u64) {
+    wheel[105u64 +% k] = wheel[k]
+  }
+
+  // 32 KiB L1-segmented odd-byte sieve
+  val segBytes = 32736u64
+  var seg = [0u8; 32768]
+  val vzero = Vec<U8, 32>.splat(0u8)
+  var sum = 17u64 // 2 + 3 + 5 + 7
+  val maxOddIdx = (n -% 1u64) >> 1
+  var wpos = 0u64
+
+  var low = 1u64
+  while (low <= maxOddIdx) decreases (maxOddIdx -% low) {
+    var high = low +% segBytes -% 1u64
+    if (high > maxOddIdx) { high = maxOddIdx }
+    val segLen = high -% low +% 1u64
+    val fillLen = (segLen +% 31u64) & ~31u64
+    var wp = wpos
+    var fi = 0u64
+    while (fi < fillLen) decreases (fillLen -% fi) {
+      Vec<U8, 32>.loadLe(wheel, wp).storeLe(seg, fi)
+      wp = wp +% 32u64
+      if (wp >= 105u64) { wp = wp -% 105u64 }
+      fi = fi +% 32u64
+    }
+    wpos = (wpos +% segLen) % 105u64
+
+    val segValLo = (low << 1) +% 1u64
+    val segValHi = (high << 1) +% 1u64
+    for (pi in 0u64 until nprimes) {
+      val pr = primes[pi]
+      var start = pr *% pr
+      if (start > segValHi) { break }
+      if (start < segValLo) {
+        val rem = segValLo % pr
+        start = if (rem == 0u64) { segValLo } else { segValLo +% (pr -% rem) }
+        if ((start & 1u64) == 0u64) { start = start +% pr }
+      }
+      var idx = (start -% segValLo) >> 1
+      val p2 = pr << 1
+      val p3 = p2 +% pr
+      val p4 = pr << 2
+      while (idx +% p3 < segLen) decreases (segLen -% idx) {
+        seg[idx] = 1u8
+        seg[idx +% pr] = 1u8
+        seg[idx +% p2] = 1u8
+        seg[idx +% p3] = 1u8
+        idx = idx +% p4
+      }
+      while (idx < segLen) decreases (segLen -% idx) {
+        seg[idx] = 1u8
+        idx = idx +% pr
+      }
+    }
+
+    var i = 0u64
+    val full = segLen & ~31u64
+    while (i < full) decreases (full -% i) {
+      var m = laneMask(Vec<U8, 32>.loadLe(seg, i).eq(vzero))
+      if (m != 0u64) {
+        val baseVal = segValLo +% (i << 1)
+        while (m != 0u64) decreases (m) {
+          sum = sum +% baseVal +% (ctz(m) << 1)
+          m = m & (m -% 1u64)
+        }
+      }
+      i = i +% 32u64
+    }
+    while (i < segLen) decreases (segLen -% i) {
+      if (seg[i] == 0u8) {
+        sum = sum +% segValLo +% (i << 1)
+      }
+      i = i +% 1u64
+    }
+
+    low = low +% segBytes
+  }
+  sum
+}
+
+// ============================================================================
+// 2. SHA-256 on 256 KiB deterministic buffer
+// ============================================================================
+const SHA_LEN: U64 = 262144u64
+
+const SHA256_K: Array<U32, 64> = [
+  0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+  0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+  0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+  0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+  0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+  0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+  0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+  0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+  0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+  0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+  0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+  0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+  0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+  0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+  0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+  0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+]
+
+fun shaInitBuf(): Bytes {
+  var buf = Bytes.zeros(SHA_LEN)
+  for (i in 0u64 until SHA_LEN) {
+    buf[i] = (((i *% 131u64 +% 17u64) ^ (i >> 3)) & 255u64).truncU8()
+  }
+  buf
+}
+
+fun benchSha256Idiomatic(bb: &Atomic<U64>, buf: &Bytes): U64 {
+  val len = blackBoxU64(bb, SHA_LEN)
+  var h0 = 0x6a09e667u32; var h1 = 0xbb67ae85u32; var h2 = 0x3c6ef372u32; var h3 = 0xa54ff53au32
+  var h4 = 0x510e527fu32; var h5 = 0x9b05688cu32; var h6 = 0x1f83d9abu32; var h7 = 0x5be0cd19u32
+  var w = [0u32; 64]
+
+  var off = 0u64
+  while (off < len) decreases (len -% off) {
+    for (i in 0u64 until 16u64) {
+      val b = off +% (i << 2)
+      w[i] = (buf[b].toU32() << 24) | (buf[b +% 1u64].toU32() << 16) |
+             (buf[b +% 2u64].toU32() << 8) | buf[b +% 3u64].toU32()
+    }
+    for (i in 16u64 until 64u64) {
+      val w15 = w[i -% 15u64]
+      val w2 = w[i -% 2u64]
+      val s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3)
+      val s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10)
+      w[i] = w[i -% 16u64] +% s0 +% w[i -% 7u64] +% s1
+    }
+    var a = h0; var b = h1; var c = h2; var d = h3
+    var e = h4; var f = h5; var g = h6; var h = h7
+    for (i in 0u64 until 64u64) {
+      val bigS1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+      val ch = (e & f) ^ ((~e) & g)
+      val t1 = h +% bigS1 +% ch +% SHA256_K[i] +% w[i]
+      val bigS0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+      val maj = (a & b) ^ (a & c) ^ (b & c)
+      val t2 = bigS0 +% maj
+      h = g; g = f; f = e; e = d +% t1
+      d = c; c = b; b = a; a = t1 +% t2
+    }
+    h0 = h0 +% a; h1 = h1 +% b; h2 = h2 +% c; h3 = h3 +% d
+    h4 = h4 +% e; h5 = h5 +% f; h6 = h6 +% g; h7 = h7 +% h
+    off = off +% 64u64
+  }
+  ((h0.toU64() << 32) | h1.toU64()) ^ ((h2.toU64() << 32) | h7.toU64())
+}
+
+inline fun shaRnd(
+  a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32,
+  ki: U32, wi: U32
+): (U32, U32) {
+  val bigS1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+  val ch = g ^ (e & (f ^ g))
+  val t1 = h +% bigS1 +% ch +% ki +% wi
+  val bigS0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+  val maj = (a & b) | (c & (a | b))
+  (d +% t1, t1 +% bigS0 +% maj)
+}
+
+inline fun shaSched(w: &mut Array<U32, 16>, idx: U64): U32 {
+  val i0 = idx & 15u64
+  val w1 = w[(idx +% 1u64) & 15u64]
+  val w9 = w[(idx +% 9u64) & 15u64]
+  val w14 = w[(idx +% 14u64) & 15u64]
+  val s0 = rotr(w1, 7) ^ rotr(w1, 18) ^ (w1 >> 3)
+  val s1 = rotr(w14, 17) ^ rotr(w14, 19) ^ (w14 >> 10)
+  val v = w[i0] +% s0 +% w9 +% s1
+  w[i0] = v
+  v
+}
+
+fun benchSha256Optimized(bb: &Atomic<U64>, buf: &Bytes): U64 {
+  val len = blackBoxU64(bb, SHA_LEN)
+  var h0 = 0x6a09e667u32; var h1 = 0xbb67ae85u32; var h2 = 0x3c6ef372u32; var h3 = 0xa54ff53au32
+  var h4 = 0x510e527fu32; var h5 = 0x9b05688cu32; var h6 = 0x1f83d9abu32; var h7 = 0x5be0cd19u32
+  var w = [0u32; 16]
+
+  var off = 0u64
+  while (off < len) decreases (len -% off) {
+    for (i in 0u64 until 16u64) {
+      w[i] = buf.loadBe32(off +% (i << 2))
+    }
+    var a = h0; var b = h1; var c = h2; var d = h3
+    var e = h4; var f = h5; var g = h6; var h = h7
+
+    var i = 0u64
+    while (i < 16u64) decreases (16u64 -% i) {
+      val (d0, h0r) = shaRnd(a, b, c, d, e, f, g, h, SHA256_K[i], w[i]); d = d0; h = h0r
+      val (c1, g1) = shaRnd(h, a, b, c, d, e, f, g, SHA256_K[i +% 1u64], w[i +% 1u64]); c = c1; g = g1
+      val (b2, f2) = shaRnd(g, h, a, b, c, d, e, f, SHA256_K[i +% 2u64], w[i +% 2u64]); b = b2; f = f2
+      val (a3, e3) = shaRnd(f, g, h, a, b, c, d, e, SHA256_K[i +% 3u64], w[i +% 3u64]); a = a3; e = e3
+      val (h4r, d4) = shaRnd(e, f, g, h, a, b, c, d, SHA256_K[i +% 4u64], w[i +% 4u64]); h = h4r; d = d4
+      val (g5, c5) = shaRnd(d, e, f, g, h, a, b, c, SHA256_K[i +% 5u64], w[i +% 5u64]); g = g5; c = c5
+      val (f6, b6) = shaRnd(c, d, e, f, g, h, a, b, SHA256_K[i +% 6u64], w[i +% 6u64]); f = f6; b = b6
+      val (e7, a7) = shaRnd(b, c, d, e, f, g, h, a, SHA256_K[i +% 7u64], w[i +% 7u64]); e = e7; a = a7
+      i = i +% 8u64
+    }
+    while (i < 64u64) decreases (64u64 -% i) {
+      val (d0, h0r) = shaRnd(a, b, c, d, e, f, g, h, SHA256_K[i], shaSched(w, i)); d = d0; h = h0r
+      val (c1, g1) = shaRnd(h, a, b, c, d, e, f, g, SHA256_K[i +% 1u64], shaSched(w, i +% 1u64)); c = c1; g = g1
+      val (b2, f2) = shaRnd(g, h, a, b, c, d, e, f, SHA256_K[i +% 2u64], shaSched(w, i +% 2u64)); b = b2; f = f2
+      val (a3, e3) = shaRnd(f, g, h, a, b, c, d, e, SHA256_K[i +% 3u64], shaSched(w, i +% 3u64)); a = a3; e = e3
+      val (h4r, d4) = shaRnd(e, f, g, h, a, b, c, d, SHA256_K[i +% 4u64], shaSched(w, i +% 4u64)); h = h4r; d = d4
+      val (g5, c5) = shaRnd(d, e, f, g, h, a, b, c, SHA256_K[i +% 5u64], shaSched(w, i +% 5u64)); g = g5; c = c5
+      val (f6, b6) = shaRnd(c, d, e, f, g, h, a, b, SHA256_K[i +% 6u64], shaSched(w, i +% 6u64)); f = f6; b = b6
+      val (e7, a7) = shaRnd(b, c, d, e, f, g, h, a, SHA256_K[i +% 7u64], shaSched(w, i +% 7u64)); e = e7; a = a7
+      i = i +% 8u64
+    }
+    h0 = h0 +% a; h1 = h1 +% b; h2 = h2 +% c; h3 = h3 +% d
+    h4 = h4 +% e; h5 = h5 +% f; h6 = h6 +% g; h7 = h7 +% h
+    off = off +% 64u64
+  }
+  ((h0.toU64() << 32) | h1.toU64()) ^ ((h2.toU64() << 32) | h7.toU64())
+}
+
+// ============================================================================
+// 3. ChaCha20 Stream Cipher (16,384 blocks = 1 MiB)
+// ============================================================================
+const CHACHA_BLOCKS: U64 = 16384u64
+
+inline fun chachaQr(s: &mut Array<U32, 16>, a: U64, b: U64, c: U64, d: U64) {
+  s[a] = s[a] +% s[b]; s[d] = rotl(s[d] ^ s[a], 16)
+  s[c] = s[c] +% s[d]; s[b] = rotl(s[b] ^ s[c], 12)
+  s[a] = s[a] +% s[b]; s[d] = rotl(s[d] ^ s[a], 8)
+  s[c] = s[c] +% s[d]; s[b] = rotl(s[b] ^ s[c], 7)
+}
+
+fun benchChacha20Idiomatic(bb: &Atomic<U64>): U64 {
+  val blocks = blackBoxU64(bb, CHACHA_BLOCKS)
+  var base: Array<U32, 16> = [
+    0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+    0x03020100u32, 0x07060504u32, 0x0b0a0908u32, 0x0f0e0d0cu32,
+    0x13121110u32, 0x17161514u32, 0x1b1a1918u32, 0x1f1e1d1cu32,
+    0u32, 0x09000000u32, 0x4a000000u32, 0x00000000u32
+  ]
+  var acc = 0u64
+  for (blk in 0u64 until blocks) {
+    base[12] = blk.truncU32()
+    var x = base
+    for (r in 0u64 until 10u64) {
+      chachaQr(x, 0u64, 4u64, 8u64, 12u64)
+      chachaQr(x, 1u64, 5u64, 9u64, 13u64)
+      chachaQr(x, 2u64, 6u64, 10u64, 14u64)
+      chachaQr(x, 3u64, 7u64, 11u64, 15u64)
+      chachaQr(x, 0u64, 5u64, 10u64, 15u64)
+      chachaQr(x, 1u64, 6u64, 11u64, 12u64)
+      chachaQr(x, 2u64, 7u64, 8u64, 13u64)
+      chachaQr(x, 3u64, 4u64, 9u64, 14u64)
+    }
+    var i = 0u64
+    while (i < 16u64) decreases (16u64 -% i) {
+      val lo = (x[i] +% base[i]).toU64()
+      val hi = (x[i +% 1u64] +% base[i +% 1u64]).toU64()
+      acc = acc ^ (lo | (hi << 32))
+      i = i +% 2u64
+    }
+  }
+  acc
+}
+
+inline fun qrVec8(
+  a: Vec<U32, 8>, b: Vec<U32, 8>, c: Vec<U32, 8>, d: Vec<U32, 8>
+): (Vec<U32, 8>, Vec<U32, 8>, Vec<U32, 8>, Vec<U32, 8>) {
+  val a1 = a +% b; val d1 = rotl(d ^ a1, 16)
+  val c1 = c +% d1; val b1 = rotl(b ^ c1, 12)
+  val a2 = a1 +% b1; val d2 = rotl(d1 ^ a2, 8)
+  val c2 = c1 +% d2; val b2 = rotl(b1 ^ c2, 7)
+  (a2, b2, c2, d2)
+}
+
+fun benchChacha20Optimized(bb: &Atomic<U64>): U64 {
+  val blocks = blackBoxU64(bb, CHACHA_BLOCKS)
+  val voff = Vec<U32, 8>(0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32)
+  val s0 = Vec<U32, 8>.splat(0x61707865u32)
+  val s1 = Vec<U32, 8>.splat(0x3320646eu32)
+  val s2 = Vec<U32, 8>.splat(0x79622d32u32)
+  val s3 = Vec<U32, 8>.splat(0x6b206574u32)
+  val s4 = Vec<U32, 8>.splat(0x03020100u32)
+  val s5 = Vec<U32, 8>.splat(0x07060504u32)
+  val s6 = Vec<U32, 8>.splat(0x0b0a0908u32)
+  val s7 = Vec<U32, 8>.splat(0x0f0e0d0cu32)
+  val s8 = Vec<U32, 8>.splat(0x13121110u32)
+  val s9 = Vec<U32, 8>.splat(0x17161514u32)
+  val s10 = Vec<U32, 8>.splat(0x1b1a1918u32)
+  val s11 = Vec<U32, 8>.splat(0x1f1e1d1cu32)
+  val s13 = Vec<U32, 8>.splat(0x09000000u32)
+  val s14 = Vec<U32, 8>.splat(0x4a000000u32)
+  val s15 = Vec<U32, 8>.splat(0x00000000u32)
+
+  var accLo = Vec<U32, 8>.splat(0u32)
+  var accHi = Vec<U32, 8>.splat(0u32)
+
+  var blk = 0u64
+  while (blk < blocks) decreases (blocks -% blk) {
+    val s12 = Vec<U32, 8>.splat(blk.truncU32()) +% voff
+    var x0 = s0; var x1 = s1; var x2 = s2; var x3 = s3
+    var x4 = s4; var x5 = s5; var x6 = s6; var x7 = s7
+    var x8 = s8; var x9 = s9; var x10 = s10; var x11 = s11
+    var x12 = s12; var x13 = s13; var x14 = s14; var x15 = s15
+
+    for (r in 0u64 until 10u64) {
+      val (c0a, c0b, c0c, c0d) = qrVec8(x0, x4, x8, x12); x0 = c0a; x4 = c0b; x8 = c0c; x12 = c0d
+      val (c1a, c1b, c1c, c1d) = qrVec8(x1, x5, x9, x13); x1 = c1a; x5 = c1b; x9 = c1c; x13 = c1d
+      val (c2a, c2b, c2c, c2d) = qrVec8(x2, x6, x10, x14); x2 = c2a; x6 = c2b; x10 = c2c; x14 = c2d
+      val (c3a, c3b, c3c, c3d) = qrVec8(x3, x7, x11, x15); x3 = c3a; x7 = c3b; x11 = c3c; x15 = c3d
+
+      val (d0a, d0b, d0c, d0d) = qrVec8(x0, x5, x10, x15); x0 = d0a; x5 = d0b; x10 = d0c; x15 = d0d
+      val (d1a, d1b, d1c, d1d) = qrVec8(x1, x6, x11, x12); x1 = d1a; x6 = d1b; x11 = d1c; x12 = d1d
+      val (d2a, d2b, d2c, d2d) = qrVec8(x2, x7, x8, x13); x2 = d2a; x7 = d2b; x8 = d2c; x13 = d2d
+      val (d3a, d3b, d3c, d3d) = qrVec8(x3, x4, x9, x14); x3 = d3a; x4 = d3b; x9 = d3c; x14 = d3d
+    }
+
+    x0 = x0 +% s0; x1 = x1 +% s1; x2 = x2 +% s2; x3 = x3 +% s3
+    x4 = x4 +% s4; x5 = x5 +% s5; x6 = x6 +% s6; x7 = x7 +% s7
+    x8 = x8 +% s8; x9 = x9 +% s9; x10 = x10 +% s10; x11 = x11 +% s11
+    x12 = x12 +% s12; x13 = x13 +% s13; x14 = x14 +% s14; x15 = x15 +% s15
+
+    val ev = ((x0 ^ x2) ^ (x4 ^ x6)) ^ ((x8 ^ x10) ^ (x12 ^ x14))
+    val od = ((x1 ^ x3) ^ (x5 ^ x7)) ^ ((x9 ^ x11) ^ (x13 ^ x15))
+    accLo = accLo ^ ev
+    accHi = accHi ^ od
+    blk = blk +% 8u64
+  }
+
+  val fl = accLo.lane(0) ^ accLo.lane(1) ^ accLo.lane(2) ^ accLo.lane(3) ^
+           accLo.lane(4) ^ accLo.lane(5) ^ accLo.lane(6) ^ accLo.lane(7)
+  val fh = accHi.lane(0) ^ accHi.lane(1) ^ accHi.lane(2) ^ accHi.lane(3) ^
+           accHi.lane(4) ^ accHi.lane(5) ^ accHi.lane(6) ^ accHi.lane(7)
+  fl.toU64() | (fh.toU64() << 32)
+}
+
+// ============================================================================
+// 4. Iterative Radix-2 Cooley-Tukey FFT (N = 8,192 complex f64)
+// ============================================================================
+const FFT_N: U64 = 8192u64
+const FFT_PI: F64 = 3.14159265358979323846f64
+
+inline fun polyCos(x: F64): F64 {
+  val x2 = x * x
+  1.0f64 + x2 * (-0.5f64 + x2 * (0.041666666666666664f64 + x2 * (-0.001388888888888889f64 +
+    x2 * (0.0000248015873015873f64 + x2 * (-2.755731922398589e-7f64 + x2 * 2.08767569878681e-9f64)))))
+}
+
+inline fun polySin(x: F64): F64 {
+  val x2 = x * x
+  x * (1.0f64 + x2 * (-0.16666666666666666f64 + x2 * (0.008333333333333333f64 +
+    x2 * (-0.0001984126984126984f64 + x2 * (2.755731922398589e-6f64 +
+    x2 * (-2.505210838544172e-8f64 + x2 * 1.6059043836821613e-10f64))))))
+}
+
+inline fun trigAngle(theta: F64): (F64, F64) {
+  if (theta < -FFT_PI * 0.5f64) {
+    val a = theta + FFT_PI
+    (-polyCos(a), -polySin(a))
+  } else {
+    (polyCos(theta), polySin(theta))
+  }
+}
+
+fun fftFillInput(re: &mut Buf<F64>, im: &mut Buf<F64>, n: U64) {
+  for (i in 0u64 until n) {
+    re[i] = ((((i *% 37u64 +% 13u64) & 255u64).truncI64()) -% 128i64).toF64() * 0.0078125f64
+    im[i] = ((((i *% 73u64 +% 29u64) & 255u64).truncI64()) -% 128i64).toF64() * 0.0078125f64
+  }
+}
+
+fun fftBitReverse(re: &mut Buf<F64>, im: &mut Buf<F64>, n: U64) {
+  var j = 0u64
+  for (i in 1u64 until n) {
+    var bit = n >> 1
+    while ((j & bit) != 0u64) decreases (bit) {
+      j = j ^ bit
+      bit = bit >> 1
+    }
+    j = j ^ bit
+    if (i < j) {
+      val tr = re[i]; re[i] = re[j]; re[j] = tr
+      val ti = im[i]; im[i] = im[j]; im[j] = ti
+    }
+  }
+}
+
+fun fftInitTwiddles(): (Buf<F64>, Buf<F64>) {
+  var twRe = Buf<F64>.zeros(FFT_N)
+  var twIm = Buf<F64>.zeros(FFT_N)
+  var half = 4u64
+  while (half <= (FFT_N >> 1)) decreases ((FFT_N >> 1) -% half) {
+    val lenF = (half << 1).toF64()
+    for (k in 0u64 until half) {
+      val ang = -2.0f64 * FFT_PI * k.toF64() / lenF
+      val (c, s) = trigAngle(ang)
+      twRe[half +% k] = c
+      twIm[half +% k] = s
+    }
+    half = half << 1
+  }
+  (twRe, twIm)
+}
+
+fun benchFftIdiomatic(bb: &Atomic<U64>, re: &mut Buf<F64>, im: &mut Buf<F64>): U64 {
+  val n = blackBoxU64(bb, FFT_N)
+  fftFillInput(re, im, n)
+  fftBitReverse(re, im, n)
+  var len = 2u64
+  while (len <= n) decreases (n -% len) {
+    val half = len >> 1
+    val ang = -2.0f64 * FFT_PI / len.toF64()
+    val (wlenR, wlenI) = trigAngle(ang)
+    var i = 0u64
+    while (i < n) decreases (n -% i) {
+      var wr = 1.0f64
+      var wi = 0.0f64
+      for (k in 0u64 until half) {
+        val u = i +% k
+        val v = u +% half
+        val vr = re[v] * wr - im[v] * wi
+        val vi = re[v] * wi + im[v] * wr
+        re[v] = re[u] - vr
+        im[v] = im[u] - vi
+        re[u] = re[u] + vr
+        im[u] = im[u] + vi
+        val nwr = wr * wlenR - wi * wlenI
+        wi = wr * wlenI + wi * wlenR
+        wr = nwr
+      }
+      i = i +% len
+    }
+    len = len << 1
+  }
+  var acc = 0.0f64
+  for (i in 0u64 until n) {
+    acc = acc + re[i].abs() + im[i].abs()
+  }
+  llroundF64(acc * 100.0f64).truncU64()
+}
+
+fun benchFftOptimized(
+  bb: &Atomic<U64>,
+  re: &mut Buf<F64>,
+  im: &mut Buf<F64>,
+  twRe: &Buf<F64>,
+  twIm: &Buf<F64>
+): U64 {
+  val n = blackBoxU64(bb, FFT_N)
+  if (re.len < n || im.len < n || twRe.len < n || twIm.len < n) { return 0u64 }
+  fftFillInput(re, im, n)
+  fftBitReverse(re, im, n)
+
+  // Specialized fused stage 1 (len=2) & stage 2 (len=4) without any trig multiplications
+  var i = 0u64
+  while (i < n) decreases (n -% i) {
+    val r0 = re[i];           val i0 = im[i]
+    val r1 = re[i +% 1u64];   val i1 = im[i +% 1u64]
+    val r2 = re[i +% 2u64];   val i2 = im[i +% 2u64]
+    val r3 = re[i +% 3u64];   val i3 = im[i +% 3u64]
+    val a0r = r0 + r1; val a0i = i0 + i1
+    val a1r = r0 - r1; val a1i = i0 - i1
+    val a2r = r2 + r3; val a2i = i2 + i3
+    val a3r = r2 - r3; val a3i = i2 - i3
+    re[i] = a0r + a2r;           im[i] = a0i + a2i
+    re[i +% 2u64] = a0r - a2r;   im[i +% 2u64] = a0i - a2i
+    re[i +% 1u64] = a1r + a3i;   im[i +% 1u64] = a1i - a3r
+    re[i +% 3u64] = a1r - a3i;   im[i +% 3u64] = a1i + a3r
+    i = i +% 4u64
+  }
+
+  // Remaining stages with stage-packed contiguous twiddles and 4-wide FMA butterflies
+  var len = 8u64
+  while (len <= n) decreases (n -% len) {
+    val half = len >> 1
+    var bi = 0u64
+    while (bi < n) decreases (n -% bi) {
+      var k = 0u64
+      while (k < half) decreases (half -% k) {
+        for (l in 0u64 until 4u64) {
+          val kl = k +% l
+          val u = bi +% kl
+          val v = u +% half
+          val wr = twRe[half +% kl]
+          val wi = twIm[half +% kl]
+          val ur = re[u]; val ui = im[u]
+          val vr = re[v]; val vi = im[v]
+          val tr = vr.fma(wr, -(vi * wi))
+          val ti = vr.fma(wi, vi * wr)
+          re[u] = ur + tr
+          im[u] = ui + ti
+          re[v] = ur - tr
+          im[v] = ui - ti
+        }
+        k = k +% 4u64
+      }
+      bi = bi +% len
+    }
+    len = len << 1
+  }
+
+  var acc = 0.0f64
+  for (idx in 0u64 until n) {
+    acc = acc + re[idx].abs() + im[idx].abs()
+  }
+  llroundF64(acc * 100.0f64).truncU64()
+}
+
+partial fun main(io: Io) {
+  var out = io.out
+  var clock = io.clock
+  val bb = Atomic<U64>(0u64)
+
+  val shaBuf = shaInitBuf()
+  val (twRe, twIm) = fftInitTwiddles()
+  var fftRe = Buf<F64>.zeros(FFT_N)
+  var fftIm = Buf<F64>.zeros(FFT_N)
+
+  benchRun(out, clock, bb, b"sieve", b"idiomatic") { b -> benchSieveIdiomatic(b) }
+  benchRun(out, clock, bb, b"sieve", b"optimized") { b -> benchSieveOptimized(b) }
+  benchRun(out, clock, bb, b"sha256", b"idiomatic") { b -> benchSha256Idiomatic(b, shaBuf) }
+  benchRun(out, clock, bb, b"sha256", b"optimized") { b -> benchSha256Optimized(b, shaBuf) }
+  benchRun(out, clock, bb, b"chacha20", b"idiomatic") { b -> benchChacha20Idiomatic(b) }
+  benchRun(out, clock, bb, b"chacha20", b"optimized") { b -> benchChacha20Optimized(b) }
+  benchRun(out, clock, bb, b"fft", b"idiomatic") { b -> benchFftIdiomatic(b, fftRe, fftIm) }
+  benchRun(out, clock, bb, b"fft", b"optimized") { b -> benchFftOptimized(b, fftRe, fftIm, twRe, twIm) }
+}
