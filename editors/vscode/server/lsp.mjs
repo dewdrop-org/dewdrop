@@ -1152,13 +1152,17 @@ export function createLanguageService(dew, notify = () => {}) {
     for (let i = offset; i + 6 < end; i += 7) {
       if (expectedFileIdx !== null && raw[i] !== expectedFileIdx) continue;
       const [codeStr, message] = getDiagnosticMeta(dew, raw[i + 6]);
-      out.push({
+      const diag = {
         range: makeRange(raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4]),
         severity: raw[i + 5],
         code: codeStr,
         source: 'dewdrop',
         message,
-      });
+      };
+      if (codeStr === 'W002' || codeStr === 'W003' || codeStr === 'W004' || codeStr === 'W005') {
+        diag.tags = [1];
+      }
+      out.push(diag);
     }
     return out;
   }

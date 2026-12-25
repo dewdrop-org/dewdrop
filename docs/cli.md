@@ -88,6 +88,8 @@ All flags that change compiler targeting, ISA codegen, runtime capacities, or co
 | `--no-zba`, `--no-zbb` | Disable `riscv64` Zba / Zbb bitmanip instructions (enabled by default for StarFive JH7110 / RVA22) to target pure RV64GC. | All compiler subcommands + `dewdrop-dew` |
 | `--verify-clobber` | Run native register-clobber verifier checks during codegen. | All compiler subcommands + `dewdrop-dew` |
 | `--warn-spills` | Emit register-spill and hot-loop pressure diagnostics. | All compiler subcommands + `dewdrop-dew` |
+| `--warn-loop-alloc` | Warn on loops whose scratch allocations cannot be automatically reclaimed per iteration. | All compiler subcommands + `dewdrop-dew` |
+| `--warn-unused` | Warn on unused private functions, unused private constants, unused local variables, and (with `--prove`) unused proof items (`spec fn`, `spec enum`, and local proof binders); prefix identifiers with `_` to suppress. | All compiler subcommands + `dewdrop-dew` |
 | `--align-loops[=auto\|off]` | Enable (`--align-loops` / `--align-loops=auto`) or disable (`--align-loops=off`) automatic x86-64 loop alignment. | All compiler subcommands + `dewdrop-dew` |
 | `--no-lifetime-window` | Disable lifetime-window block scheduling. | All compiler subcommands + `dewdrop-dew` |
 | `--no-vectors` | Disable SIMD byte-scanner paths in the linked Dew checked runtime. | `build`, `run`, `test`, `bench`, `link` |

@@ -10941,6 +10941,178 @@ export fn main() -> U32 {
     print("  [ok] --prove inlining, folding, unused pub pruning, debug-info parity & 3-target verify-ir regressions passed")
 
 
+def check_warn_unused_diagnostics(compiler: Path, tmp: Path) -> None:
+    """Verify `--warn-unused` across x86_64 and wasm32-wasi with and without `--prove`."""
+    src = tmp / "warn_unused_case.dew"
+    src.write_text(
+        """const DEAD_CONST: U32 = 1u32
+const USED_CONST: U32 = 3u32
+pub const PUB_CONST: U32 = 4u32
+
+spec fn dead_spec(x: U32) -> U32 { x + 1u32 }
+spec fn _ignored_spec(x: U32) -> U32 { x }
+spec fn used_spec(x: U32) -> U32 { x + 2u32 }
+
+spec enum DeadSpecEnum { DZero; DSucc(U32) }
+spec enum UsedSpecEnum { UZero; USucc(U32) }
+
+fn dead_fn(a: U32) -> U32 { a + 1u32 }
+local fn dead_local_fn() -> U32 { 7u32 }
+recursive fn dead_rec(n: U32) -> U32 {
+    if n == 0u32 { 0u32 } else { dead_rec(n - 1u32) }
+}
+recursive fn dead_guarded_rec(n: U32) -> U32 {
+    guard n == 0u32 return 0u32;
+    dead_guarded_rec(n - 1u32)
+}
+fn _ignored_fn() -> U32 { 0u32 }
+fn dead_generic<T>(x: T) -> T { x }
+pub fn pub_generic<T>(x: T) -> T { x }
+
+fn guarded_helper(x: U32) -> U32 {
+    guard x >= 100u32 return if x > 100u32 {
+        let dead_in_guard = x;
+        0u32
+    } else {
+        0u32
+    }
+    x + 1u32
+}
+
+fn used_helper(x: U32) -> U32 {
+    requires x < 100u32
+    returns(unused_ret => x < 100u32)
+    let dead_local = x + 1u32;
+    let _ok_local = x + 2u32;
+    let only_in_prove = x + 3u32;
+    var dead_var = 0u32;
+    dead_var = 1u32;
+    let arr: Array<U32> = [1u32, 2u32];
+    for dead_loop_i in &arr {
+        let _ = 0u32;
+    }
+    have implicit_have: x < 100u32;
+    have used_have: x < 200u32;
+    prove x < 200u32 by rw [used_have];
+    prove used_spec(x) == x + 2u32;
+    prove only_in_prove < 200u32;
+    prove forall(dead_q: U32 in 0..3, x < 100u32);
+    x + USED_CONST
+}
+
+lemma standalone_lemma(u: UsedSpecEnum) {
+    match u {
+        UsedSpecEnum::UZero => { prove true }
+        UsedSpecEnum::USucc(n) => { prove n == n }
+    }
+}
+
+pub fn main() -> U32 {
+    used_helper(10u32) + guarded_helper(10u32) + pub_generic::<U32>(1u32)
+}
+""",
+        encoding="utf-8",
+    )
+
+    def run_warn(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    # 1. Without `--warn-unused`: zero warnings on stderr.
+    r_off = run_warn([str(compiler), "--target=x86_64", "--os=linux", str(src)])
+    if r_off.returncode != 0 or r_off.stderr.strip():
+        raise RuntimeError(
+            f"--warn-unused off failed or emitted unexpected stderr (rc={r_off.returncode}):\n{r_off.stderr}"
+        )
+
+    # 2. `--warn-unused` WITHOUT `--prove`: warns on dead fn/const/var, NOT on proof items.
+    r_no_prove = run_warn([
+        str(compiler), "--target=x86_64", "--os=linux", "--warn-unused", "-D", "CLI_FLAG=1u32", str(src)
+    ])
+    if r_no_prove.returncode != 0:
+        raise RuntimeError(f"--warn-unused (no --prove) failed (rc={r_no_prove.returncode}):\n{r_no_prove.stderr}")
+    for expected in (
+        "unused constant `DEAD_CONST`",
+        "unused function `dead_fn`",
+        "unused function `dead_local_fn`",
+        "unused function `dead_rec`",
+        "unused function `dead_guarded_rec`",
+        "unused function `dead_generic`",
+        "unused variable `dead_in_guard`",
+        "unused variable `dead_local`",
+        "unused variable `dead_var`",
+        "unused variable `dead_loop_i`",
+    ):
+        if expected not in r_no_prove.stderr:
+            raise RuntimeError(f"missing expected warning {expected!r} in:\n{r_no_prove.stderr}")
+    if r_no_prove.stderr.count("unused variable `dead_in_guard`") != 1:
+        raise RuntimeError(f"expected exactly 1 warning for dead_in_guard:\n{r_no_prove.stderr}")
+    for forbidden in (
+        "PUB_CONST", "USED_CONST", "CLI_FLAG", "_ignored_fn", "pub_generic",
+        "used_helper", "main", "_ok_local", "dead_spec", "DeadSpecEnum",
+        "standalone_lemma", "unused_ret", "implicit_have", "used_have", "dead_q",
+    ):
+        if f"`{forbidden}`" in r_no_prove.stderr:
+            raise RuntimeError(f"unexpected false-positive warning for `{forbidden}` without --prove:\n{r_no_prove.stderr}")
+
+    # 3. `--prove --warn-unused` across BOTH x86_64 and wasm32-wasi.
+    for tgt_args in (["--target=x86_64", "--os=linux"], ["--target=wasm32-wasi"]):
+        r_prove = run_warn([
+            str(compiler), *tgt_args, "--prove", "--warn-unused", "-D", "CLI_FLAG=1u32", str(src)
+        ])
+        if r_prove.returncode != 0:
+            raise RuntimeError(f"--prove --warn-unused ({tgt_args}) failed (rc={r_prove.returncode}):\n{r_prove.stderr}")
+        for expected in (
+            "unused constant `DEAD_CONST`",
+            "unused function `dead_fn`",
+            "unused function `dead_local_fn`",
+            "unused function `dead_rec`",
+            "unused function `dead_guarded_rec`",
+            "unused function `dead_generic`",
+            "unused variable `dead_in_guard`",
+            "unused variable `dead_local`",
+            "unused variable `dead_var`",
+            "unused variable `dead_loop_i`",
+            "unused proof item `dead_spec`",
+            "unused proof item `DeadSpecEnum`",
+            "unused proof item `unused_ret`",
+            "unused proof item `dead_q`",
+        ):
+            if expected not in r_prove.stderr:
+                raise RuntimeError(
+                    f"missing expected warning {expected!r} on {tgt_args}:\n{r_prove.stderr}"
+                )
+        if r_prove.stderr.count("unused variable `dead_in_guard`") != 1:
+            raise RuntimeError(f"expected exactly 1 warning for dead_in_guard on {tgt_args}:\n{r_prove.stderr}")
+        for forbidden in (
+            "PUB_CONST", "USED_CONST", "CLI_FLAG", "_ignored_fn", "_ignored_spec",
+            "pub_generic", "used_helper", "main", "_ok_local", "only_in_prove",
+            "used_spec", "UsedSpecEnum", "implicit_have", "used_have", "standalone_lemma",
+        ):
+            if f"`{forbidden}`" in r_prove.stderr:
+                raise RuntimeError(
+                    f"unexpected false-positive warning for `{forbidden}` on {tgt_args}:\n{r_prove.stderr}"
+                )
+
+    # 4. Real formal proof fixture with implicit `have` hypotheses must emit zero warnings.
+    lemmas_fix = ROOT / "fixtures/formal/phase1_compositional_lemmas.dew"
+    r_lemmas = run_warn([
+        str(compiler), "--target=x86_64", "--os=linux", "--prove", "--warn-unused", str(lemmas_fix)
+    ])
+    if r_lemmas.returncode != 0 or r_lemmas.stderr.strip():
+        raise RuntimeError(
+            f"phase1_compositional_lemmas.dew emitted unexpected stderr under --prove --warn-unused (rc={r_lemmas.returncode}):\n{r_lemmas.stderr}"
+        )
+    print("  [ok] --warn-unused diagnostics verified (x86_64 + wasm32-wasi, with & without --prove)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -10984,6 +11156,7 @@ def main() -> int:
             check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
             check_prove_length_and_bitcount_regressions(compiler, tmp)
             check_prove_inlining_and_codegen_parity(compiler, tmp)
+            check_warn_unused_diagnostics(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)
