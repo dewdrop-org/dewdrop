@@ -393,6 +393,29 @@ fn lean_coerce_value(tape: Words, row: U32, from_ty: U32, to_ty: U32) -> U32 {
     prove row >= TAPE_FIRST_ROW && tlen >= TAPE_STRIDE
     let op = tape[row];
 
+    // Normalize integer / math-integer values to canonical `TY_BOOL` (`!= 0`), never
+    // passing a raw non-`TY_BOOL` integer row directly into `OP_I32_EQZ`/`OP_I32_AND`!
+    if to_ty == TY_BOOL {
+        if op == OP_MATH_CONST {
+            let nz = constant_bits_at(tape, row) != 0u64;
+            return constant_node(tape, TY_BOOL, if nz { 1u64 } else { 0u64 });
+        }
+        if op == OP_CONST && integer_type(from_ty) {
+            let nz = (constant_bits_at(tape, row) & value_mask(from_ty)) != 0u64;
+            return constant_node(tape, TY_BOOL, if nz { 1u64 } else { 0u64 });
+        }
+        if proof_is_math_int_ty(from_ty) {
+            let z = lean_emit_math_const(tape, 0u64, false, from_ty);
+            return value_node(tape, OP_MATH_NE, row, z, TY_BOOL);
+        }
+        if integer_type(from_ty) {
+            let z = constant_node(tape, from_ty, 0u64);
+            let ne_op = if is_wide(from_ty) { OP_I64_NE } else { OP_I32_NE };
+            return value_node(tape, ne_op, row, z, TY_BOOL);
+        }
+        return row;
+    }
+
     // Constant materialization: `OP_MATH_CONST` -> machine integer or other math int
     if op == OP_MATH_CONST {
         let mag = constant_bits_at(tape, row);
@@ -994,6 +1017,9 @@ local fn le_emit_total_div_mod(
 local fn le_emit_unary(tape: Words, op: U32, operand: U32, ty: U32, proof_mode: Bool) -> U64 {
     if op == LOP_NOT || op == LOP_BANG {
         let bval = if ty == TY_BOOL { operand } else { lean_coerce_value(tape, operand, ty, TY_BOOL) };
+        if bval < TAPE_FIRST_ROW || bval + TAPE_STRIDE > tape.length || tape[bval + 6u32] != TY_BOOL {
+            return u32_pair(0u32, U32_MAX);
+        }
         let res = value_node(tape, OP_I32_EQZ, bval, 0u32, TY_BOOL);
         let out = u32_pair(res, TY_BOOL);
         prove u32_high(out) == TY_BOOL
@@ -1102,8 +1128,8 @@ local fn le_emit_binary(
         return le_err(ctx, ctx[LCTX_END_POS]);
     }
     if op == LOP_APPEND {
-        if proof_is_math_seq_ty(lty) {
-            return u32_pair(value_node(tape, OP_SEQ_PUSH, left, right, lty), lty);
+        if proof_is_math_seq_ty(lty) || proof_is_math_seq_ty(rty) {
+            return le_err(ctx, ctx[LCTX_END_POS]);
         }
         let app_fn = lean_find_ns_fn_pair(module, "LeanList", "append");
         if app_fn != 0u32 {
@@ -1799,8 +1825,9 @@ local recursive fn le_lower_postfix(
         let mkind = lean_tok_kind(mem);
         if mkind == LTOK_INT {
             // 1-based tuple projection `.1`, `.2`, ...
-            let idx1 = lean_parse_nat_lit(mem);
-            if idx1 == 0u64 { return le_err(ctx, u32_low(mem)); }
+            let idx_ok: Array<U32> = [0u32];
+            let idx1 = lean_parse_nat_lit_checked(mem, &idx_ok);
+            if idx_ok[0u32] == 0u32 || idx1 == 0u64 || idx1 > 32u64 { return le_err(ctx, u32_low(mem)); }
             cur = u32_high(mem);
             ctx[LCTX_END_POS] = cur;
             cur_val = le_project_tuple_idx(module, tape, u32_low(cur_val), u32_low(idx1 - 1u64), ctx);
@@ -4194,7 +4221,9 @@ local recursive fn le_lower_atom_core(
 
     // Integer literal
     if kind == LTOK_INT {
-        let val = lean_parse_nat_lit(tok);
+        let nat_ok: Array<U32> = [0u32];
+        let val = lean_parse_nat_lit_checked(tok, &nat_ok);
+        if nat_ok[0u32] == 0u32 { return le_err(ctx, s); }
         let ty = if exp != 0u32 && (proof_is_math_int_ty(exp) || integer_type(exp)) { exp }
             else if proof_mode { TY_MATH_NAT }
             else { TY_U64 };
@@ -4270,17 +4299,22 @@ local recursive fn le_lower_atom_core(
                 ctx[LCTX_EXPECTED_TY] = 0u32;
                 let a0 = lean_lower_prec(pinfo[LUN_INFO_TOK_END], limit, 1u32, module, tape, ctx);
                 if u32_high(a0) == U32_MAX { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return a0; }
+                let margs: Array<U32> = [u32_low(a0)];
                 let mid_sp = lun_notation_mid_span(module, op_off);
-                let after_mid = lun_match_notation_delim(ctx[LCTX_END_POS], limit, mid_sp);
-                if after_mid == 0u32 { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return le_err(ctx, ctx[LCTX_END_POS]); }
-                let a1 = lean_lower_prec(after_mid, limit, 1u32, module, tape, ctx);
+                if u32_low(mid_sp) < u32_high(mid_sp) {
+                    let after_mid = lun_match_notation_delim(ctx[LCTX_END_POS], limit, mid_sp);
+                    if after_mid == 0u32 { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return le_err(ctx, ctx[LCTX_END_POS]); }
+                    let a1 = lean_lower_prec(after_mid, limit, 1u32, module, tape, ctx);
+                    if u32_high(a1) == U32_MAX { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return a1; }
+                    margs.push(u32_low(a1));
+                }
                 ctx[LCTX_EXPECTED_TY] = saved_exp_m;
-                if u32_high(a1) == U32_MAX { return a1; }
                 let end_sp = lun_notation_end_span(module, op_off);
-                let after_end = lun_match_notation_delim(ctx[LCTX_END_POS], limit, end_sp);
-                if after_end == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
-                ctx[LCTX_END_POS] = after_end;
-                let margs: Array<U32> = [u32_low(a0), u32_low(a1)];
+                if u32_low(end_sp) < u32_high(end_sp) {
+                    let after_end = lun_match_notation_delim(ctx[LCTX_END_POS], limit, end_sp);
+                    if after_end == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
+                    ctx[LCTX_END_POS] = after_end;
+                }
                 return le_invoke_custom_op(module, tape, &pinfo, &margs, ctx);
             }
             let saved_exp_p = ctx[LCTX_EXPECTED_TY];

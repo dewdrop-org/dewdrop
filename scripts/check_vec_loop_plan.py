@@ -94,6 +94,23 @@ def extract_tape_index_core() -> str:
     return "\n".join(lines[:end_idx]) + "\n"
 
 
+def extract_m2r_offset_helpers() -> str:
+    """Extract m2r_is_ptr_ty / m2r_is_offset_node helpers from self_host/20_midend/mem2reg.dew."""
+    src = (SELF_HOST_DIR / "20_midend" / "mem2reg.dew").read_text(encoding="utf-8")
+    lines = src.splitlines()
+    start_idx = None
+    end_idx = None
+    for i, line in enumerate(lines):
+        if start_idx is None and line.startswith("fn m2r_is_ptr_ty("):
+            start_idx = i
+        elif start_idx is not None and line.startswith("fn m2r_addr_root("):
+            end_idx = i
+            break
+    if start_idx is None or end_idx is None:
+        raise RuntimeError("Could not locate m2r_is_ptr_ty..m2r_addr_root in self_host/20_midend/mem2reg.dew")
+    return "\n".join(lines[start_idx:end_idx]) + "\n"
+
+
 UNIT_HARNESS = r"""
 type Words = &Array<U32>
 const VEC_TAPE_STRIDE: U32 = 7
@@ -112,6 +129,7 @@ fn integer_type(ty: U32) -> Bool {
     ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16
 }
 fn is_instruction(op: U32) -> Bool { op >= 4u32 && op != OP_TOMBSTONE && op != OP_DEBUG }
+fn row_index(row: U32) -> U32 { row / TAPE_STRIDE }
 fn x86_xmm_home(tape: Words, row: U32) -> U32 { let _ = tape; let _ = row; 0u32 }
 fn x86_vec_meta(op: U32) -> Bool { vp_is_meta_op(op) }
 fn count_non_debug_rows(tape: Words, start: U32, stop: U32) -> U32 {
@@ -1109,6 +1127,113 @@ fn test_review_hardening() -> U32 {
     vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 1] = n0_d;
     vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 2] = n0_a1;
     vp5_avx[n_off + 3u32 * VPLAN_NODE_STRIDE + 3] = n0_a2;
+
+    // 12h. `vp_try_pred_reduce_into` must classify SPLAT/INV FP-ness from `target_node`'s own type,
+    // NOT the compare opcode `is_fp`, after unwrapping `OP_F64_REINTERPRET_I64` / `OP_I64_REINTERPRET_F64`.
+    // Case A: OP_F64_LT comparing loaded f64 vs bitcast(u64_param) -> SPLAT & INV are GP (0), CMP is FP (1).
+    let t6: Array<U32> = [];
+    init_tape(&t6, TAPE_FLAG_HAS_FLOAT);
+    let a6 = mk_row(&t6, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let n6 = mk_row(&t6, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let tgt_u64 = mk_row(&t6, OP_PARAM, 2u32, 0u32, 0u32, TY_U64);
+    let z6 = mk_const(&t6, 0u64, TY_U32);
+    let o6 = mk_const(&t6, 1u64, TY_U32);
+    let tgt_f64 = mk_row(&t6, OP_F64_REINTERPRET_I64, tgt_u64, 0u32, 0u32, TY_F64);
+    let pre6 = mk_edge(&t6, 0u32, 0u32, 0u32, 0u32);
+    let hdr6 = mk_row(&t6, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t6[pre6 + 2] = hdr6; t6[pre6 + 4] = hdr6;
+    let i6 = mk_row(&t6, OP_PHI, 0u32, hdr6, 0u32, TY_U32);
+    let acc6 = mk_row(&t6, OP_PHI, 0u32, hdr6, 0u32, TY_U32);
+    t6[pre6 + 3] = mk_move(&t6, z6, mk_move(&t6, z6, 0u32, acc6), i6);
+    let cmp6 = mk_row(&t6, OP_I32_LT_U, i6, n6, 0u32, TY_BOOL);
+    let br6 = mk_branch(&t6, cmp6, 0u32, 0u32);
+    let body6 = mk_row(&t6, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ld6_raw = mk_row(&t6, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t6, a6, i6), 0u32, TY_U64);
+    let ld6_f = mk_row(&t6, OP_F64_REINTERPRET_I64, ld6_raw, 0u32, 0u32, TY_F64);
+    let flt6 = mk_row(&t6, OP_F64_LT, ld6_f, tgt_f64, 0u32, TY_BOOL);
+    let ibr6 = mk_branch(&t6, flt6, 0u32, 0u32);
+    let yb6 = mk_row(&t6, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let inc6 = mk_row(&t6, OP_I32_ADD, acc6, o6, 0u32, TY_U32);
+    let ye6 = mk_edge(&t6, 0u32, 0u32, 0u32, 0u32);
+    let nb6 = mk_row(&t6, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ne6 = mk_edge(&t6, 0u32, 0u32, 0u32, 0u32);
+    let jb6 = mk_row(&t6, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let jp6 = mk_row(&t6, OP_PHI, 0u32, jb6, 0u32, TY_U32);
+    let ym6 = mk_move(&t6, inc6, 0u32, jp6);
+    t6[ym6 + 4] = ye6; t6[ye6 + 3] = ym6; t6[ye6 + 5] = ym6; t6[ym6 + 5] = t6[jp6 + 1]; t6[jp6 + 1] = ym6;
+    let nm6 = mk_move(&t6, acc6, 0u32, jp6);
+    t6[nm6 + 4] = ne6; t6[ne6 + 3] = nm6; t6[ne6 + 5] = nm6; t6[nm6 + 5] = t6[jp6 + 1]; t6[jp6 + 1] = nm6;
+    let in6 = mk_row(&t6, OP_I32_ADD, i6, o6, 0u32, TY_U32);
+    let lb6 = mk_edge(&t6, 0u32, hdr6, mk_move(&t6, in6, mk_move(&t6, jp6, 0u32, acc6), i6), 0u32);
+    let ex6 = mk_row(&t6, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r6 = mk_row(&t6, OP_RETURN, acc6, 0u32, 0u32, TY_U32);
+    t6[hdr6 + 2] = lb6; t6[br6 + 2] = body6; t6[br6 + 6] = ex6;
+    t6[ibr6 + 2] = yb6; t6[ibr6 + 6] = nb6;
+    t6[ye6 + 2] = jb6; t6[ye6 + 4] = jb6;
+    t6[ne6 + 2] = jb6; t6[ne6 + 4] = jb6;
+    let vp6: Array<U32> = [];
+    if run_plan(&t6, avx, &vp6) != 1u32 { return 1212u32; }
+    let p6 = vec_plan_find(&vp6, hdr6);
+    if vp6[p6 + VPLAN_F_FAMILY] != VPK_PRED_REDUCE { return 1213u32; }
+    let inv6_off = vp6[p6 + VPLAN_F_INVS_OFF];
+    if vp6[inv6_off + VINV_F_ROW] != tgt_u64 || (vp6[inv6_off + VINV_F_FLAGS] & 1u32) != 0u32 { return 1214u32; }
+    let n6_off = vp6[p6 + VPLAN_F_NODES_OFF];
+    if vp6[n6_off + VPLAN_NODE_STRIDE] != VEC_PLAN_SPLAT ||
+        ((vp6[n6_off + VPLAN_NODE_STRIDE + 2] >> 20) & 1u32) != 0u32 { return 1215u32; }
+    if vp6[n6_off + 2u32 * VPLAN_NODE_STRIDE] != VEC_PLAN_CMP ||
+        ((vp6[n6_off + 2u32 * VPLAN_NODE_STRIDE + 2] >> 12) & 1u32) != 1u32 { return 1216u32; }
+
+    // Case B: OP_I64_EQ comparing loaded u64 vs bitcast(f64_param) -> SPLAT & INV are FP (1), CMP is INT (0).
+    let t7: Array<U32> = [];
+    init_tape(&t7, TAPE_FLAG_HAS_FLOAT);
+    let a7 = mk_row(&t7, OP_PARAM, 0u32, 0u32, 0u32, ref_arr_ty(TY_U64));
+    let n7 = mk_row(&t7, OP_PARAM, 1u32, 0u32, 0u32, TY_U32);
+    let tgt_fp = mk_row(&t7, OP_PARAM, 2u32, 0u32, 0u32, TY_F64);
+    let z7 = mk_const(&t7, 0u64, TY_U32);
+    let o7 = mk_const(&t7, 1u64, TY_U32);
+    let tgt_bits = mk_row(&t7, OP_I64_REINTERPRET_F64, tgt_fp, 0u32, 0u32, TY_U64);
+    let pre7 = mk_edge(&t7, 0u32, 0u32, 0u32, 0u32);
+    let hdr7 = mk_row(&t7, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t7[pre7 + 2] = hdr7; t7[pre7 + 4] = hdr7;
+    let i7 = mk_row(&t7, OP_PHI, 0u32, hdr7, 0u32, TY_U32);
+    let acc7 = mk_row(&t7, OP_PHI, 0u32, hdr7, 0u32, TY_U32);
+    t7[pre7 + 3] = mk_move(&t7, z7, mk_move(&t7, z7, 0u32, acc7), i7);
+    let cmp7 = mk_row(&t7, OP_I32_LT_U, i7, n7, 0u32, TY_BOOL);
+    let br7 = mk_branch(&t7, cmp7, 0u32, 0u32);
+    let body7 = mk_row(&t7, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ld7 = mk_row(&t7, OP_RUNTIME_CALL, SVC_ARRAY_GET64, mk_arg2(&t7, a7, i7), 0u32, TY_U64);
+    let eq7 = mk_row(&t7, OP_I64_EQ, ld7, tgt_bits, 0u32, TY_BOOL);
+    let ibr7 = mk_branch(&t7, eq7, 0u32, 0u32);
+    let yb7 = mk_row(&t7, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let inc7 = mk_row(&t7, OP_I32_ADD, acc7, o7, 0u32, TY_U32);
+    let ye7 = mk_edge(&t7, 0u32, 0u32, 0u32, 0u32);
+    let nb7 = mk_row(&t7, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let ne7 = mk_edge(&t7, 0u32, 0u32, 0u32, 0u32);
+    let jb7 = mk_row(&t7, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let jp7 = mk_row(&t7, OP_PHI, 0u32, jb7, 0u32, TY_U32);
+    let ym7 = mk_move(&t7, inc7, 0u32, jp7);
+    t7[ym7 + 4] = ye7; t7[ye7 + 3] = ym7; t7[ye7 + 5] = ym7; t7[ym7 + 5] = t7[jp7 + 1]; t7[jp7 + 1] = ym7;
+    let nm7 = mk_move(&t7, acc7, 0u32, jp7);
+    t7[nm7 + 4] = ne7; t7[ne7 + 3] = nm7; t7[ne7 + 5] = nm7; t7[nm7 + 5] = t7[jp7 + 1]; t7[jp7 + 1] = nm7;
+    let in7 = mk_row(&t7, OP_I32_ADD, i7, o7, 0u32, TY_U32);
+    let lb7 = mk_edge(&t7, 0u32, hdr7, mk_move(&t7, in7, mk_move(&t7, jp7, 0u32, acc7), i7), 0u32);
+    let ex7 = mk_row(&t7, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _r7 = mk_row(&t7, OP_RETURN, acc7, 0u32, 0u32, TY_U32);
+    t7[hdr7 + 2] = lb7; t7[br7 + 2] = body7; t7[br7 + 6] = ex7;
+    t7[ibr7 + 2] = yb7; t7[ibr7 + 6] = nb7;
+    t7[ye7 + 2] = jb7; t7[ye7 + 4] = jb7;
+    t7[ne7 + 2] = jb7; t7[ne7 + 4] = jb7;
+    let vp7: Array<U32> = [];
+    if run_plan(&t7, avx, &vp7) != 1u32 { return 1217u32; }
+    let p7 = vec_plan_find(&vp7, hdr7);
+    if vp7[p7 + VPLAN_F_FAMILY] != VPK_PRED_REDUCE { return 1218u32; }
+    let inv7_off = vp7[p7 + VPLAN_F_INVS_OFF];
+    if vp7[inv7_off + VINV_F_ROW] != tgt_fp || (vp7[inv7_off + VINV_F_FLAGS] & 1u32) != 1u32 { return 1219u32; }
+    let n7_off = vp7[p7 + VPLAN_F_NODES_OFF];
+    if vp7[n7_off + VPLAN_NODE_STRIDE] != VEC_PLAN_SPLAT ||
+        ((vp7[n7_off + VPLAN_NODE_STRIDE + 2] >> 20) & 1u32) != 1u32 { return 1220u32; }
+    if vp7[n7_off + 2u32 * VPLAN_NODE_STRIDE] != VEC_PLAN_CMP ||
+        ((vp7[n7_off + 2u32 * VPLAN_NODE_STRIDE + 2] >> 12) & 1u32) != 0u32 { return 1221u32; }
     0u32
 }
 
@@ -1140,6 +1265,8 @@ def run_unit_tests(compiler: Path) -> None:
         tprof_file.write_text(extract_target_profile_slice(), encoding="utf-8")
         tidx_file = td_path / "tidx_core.dew"
         tidx_file.write_text(extract_tape_index_core(), encoding="utf-8")
+        m2r_file = td_path / "m2r_helpers.dew"
+        m2r_file.write_text(extract_m2r_offset_helpers(), encoding="utf-8")
         harness_file = td_path / "vec_plan_unit.dew"
         harness_file.write_text(UNIT_HARNESS, encoding="utf-8")
         obj_file = td_path / "vec_plan_unit.o"
@@ -1148,6 +1275,7 @@ def run_unit_tests(compiler: Path) -> None:
         sources = [
             SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew",
             tidx_file,
+            m2r_file,
             tprof_file,
             SELF_HOST_DIR / "20_midend" / "vec_loop_plan.dew",
             SELF_HOST_DIR / "20_midend" / "vec_idioms.dew",

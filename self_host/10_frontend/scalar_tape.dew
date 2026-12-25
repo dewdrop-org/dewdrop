@@ -913,9 +913,11 @@ fn rollback_binding_buckets_to_mark(tape: Words, module: Words, saved_heads: U32
         module[info + MOD_INFO_BINDING_SAVED_BUCKETS] = saved;
         prove module[info + MOD_INFO_BINDING_SAVED_BUCKETS] == saved
         let _ = reset_words(tape, mark);
+        local_span_cache_invalidate(module);
         return;
     }
     let _ = reset_words(tape, mark);
+    local_span_cache_invalidate(module);
     module[info + MOD_INFO_BINDING_SAVED_BUCKETS] = 0;
     let cur_gen = module[info + MOD_INFO_BINDING_NEXT_GEN] + 1;
     module[info + MOD_INFO_BINDING_NEXT_GEN] = cur_gen;
@@ -1403,32 +1405,40 @@ fn index_guard_predecessors(tape: Words, heads: Words, incoming: Words) -> U32 {
 
 fn guard_op_tag(op: U32) -> U32 {
     returns(r => r <= 2u32)
-    if op == 40 { 1u32 } else if op == 42 { 2u32 } else { 0u32 }
+    if op == OP_GUARD_ZERO { 1u32 } else if op == OP_GUARD_TRUE { 2u32 } else { 0u32 }
 }
 
-fn index_guard_present(tape: Words, regions: Words, table: Words) -> Unit {
+// `table` layout:
+//   [0] = mask (cap - 1), [1] = monotonic visited stamp, [2] = vis_off (3 + cap * 3),
+//   [3 .. vis_off) = open-addressed guard hash table (stride 3),
+//   [vis_off .. vis_off + heads_len) = reusable visited-stamp array,
+//   [vis_off + heads_len ..) = reusable BFS work queue tail (truncated per query).
+fn index_guard_present(tape: Words, regions: Words, table: Words, heads_len: U32) -> Unit {
     let end = tape.length;
     var count = 0u32;
-    var row = 7u32;
-    if end >= 7u32 {
-        while end - row >= 7u32 {
+    var row = TAPE_FIRST_ROW;
+    if end >= TAPE_FIRST_ROW {
+        while end - row >= TAPE_STRIDE {
             invariant row <= end
             decreases end - row
             let op = tape[row];
-            if op == 30 || op == 40 || op == 42 { count = count + 1; }
-            row = row + 7;
+            if op == OP_GUARD_NULL || op == OP_GUARD_ZERO || op == OP_GUARD_TRUE { count = count + 1; }
+            row = row + TAPE_STRIDE;
         }
     }
     var cap = 16u32;
     while cap / 2 <= count { cap = cap * 2; }
+    let vis_off = 3u32 + cap * 3u32;
     table.push(cap - 1);
-    append_zero_words(table, cap * 3);
+    table.push(0u32);
+    table.push(vis_off);
+    append_zero_words(table, cap * 3u32 + heads_len);
     let mask = cap - 1;
-    row = 7;
+    row = TAPE_FIRST_ROW;
     while row < end {
         let op = tape[row];
-        if op == 30 || op == 40 || op == 42 {
-            let region = regions[row / 7];
+        if op == OP_GUARD_NULL || op == OP_GUARD_ZERO || op == OP_GUARD_TRUE {
+            let region = regions[row / TAPE_STRIDE];
             let value = tape[row + 1];
             let tag = guard_op_tag(op);
             prove tag <= 2u32
@@ -1436,7 +1446,7 @@ fn index_guard_present(tape: Words, regions: Words, table: Words) -> Unit {
             let h = ((region * 2246822519u32) ^ (value * 3266489917u32) ^ (op * 2654435761u32)) & mask;
             var slot = h;
             while true {
-                let at = 1u32 + slot * 3;
+                let at = 3u32 + slot * 3u32;
                 if table[at] == 0 {
                     table[at] = row;
                     table[at + 1] = region;
@@ -1449,7 +1459,7 @@ fn index_guard_present(tape: Words, regions: Words, table: Words) -> Unit {
                 slot = (slot + 1) & mask;
             }
         }
-        row = row + 7;
+        row = row + TAPE_STRIDE;
     }
 }
 
@@ -1461,7 +1471,7 @@ fn region_has_guard_before(table: Words, source: U32, op: U32, value: U32, limit
     var slot = ((source * 2246822519u32) ^ (value * 3266489917u32) ^ (op * 2654435761u32)) & mask;
     prove slot <= mask
     while true {
-        let at = 1u32 + slot * 3;
+        let at = 3u32 + slot * 3u32;
         let first_row = table[at];
         if first_row == 0 { return false; }
         if table[at + 1] == source && table[at + 2] == key {
@@ -1475,34 +1485,47 @@ fn region_has_guard_before(table: Words, source: U32, op: U32, value: U32, limit
 fn guard_entry_covered(tape: Words, regions: Words, heads: Words, incoming: Words, guard_index: Words, guard_row: U32) -> Bool {
     let op = tape[guard_row];
     let value = tape[guard_row + 1];
-    let origin = regions[value / 7];
-    let target = regions[guard_row / 7];
+    let origin = regions[value / TAPE_STRIDE];
+    let target = regions[guard_row / TAPE_STRIDE];
     if target == origin { return false; }
     if target == 0u32 { return false; }
     prove target != origin && target >= 1u32
     if incoming.length == 0 { index_guard_predecessors(tape, heads, incoming); }
-    if guard_index.length == 0 { index_guard_present(tape, regions, guard_index); }
-    let seen: Array<U32> = [];
-    let visited = &seen;
-    append_zero_words(visited, heads.length);
-    let pending: Array<U32> = [target];
-    let work = &pending;
-    let tidx = target / 7;
-    visited[tidx] = 1;
-    var i = 0u32;
-    while i < pending.length {
-        var edge = heads[work[i] / 7];
-        i = i + 1;
+    let hlen = heads.length;
+    if guard_index.length == 0 { index_guard_present(tape, regions, guard_index, hlen); }
+    let vis_off = guard_index[2];
+    let work_off = vis_off + hlen;
+    var stamp = guard_index[1] + 1u32;
+    if stamp == 0u32 {
+        var zi = 0u32;
+        while zi < hlen {
+            invariant zi <= hlen
+            decreases hlen - zi
+            guard_index[vis_off + zi] = 0u32;
+            zi = zi + 1u32;
+        }
+        stamp = 1u32;
+    }
+    guard_index[1] = stamp;
+    let _ = guard_index.truncate(work_off);
+    guard_index.push(target);
+    let tidx = target / TAPE_STRIDE;
+    guard_index[vis_off + tidx] = stamp;
+    var i = work_off;
+    while i < guard_index.length {
+        var edge = heads[guard_index[i] / TAPE_STRIDE];
+        i = i + 1u32;
         while edge != 0 {
             let tail = incoming[edge];
             edge = incoming[edge + 1];
-            let source = regions[tail / 7];
-            if visited[source / 7] == 0 {
-                visited[source / 7] = 1;
-                let limit_row = if tail < guard_row { tail } else { guard_row - 7 };
+            let source = regions[tail / TAPE_STRIDE];
+            let sslot = vis_off + source / TAPE_STRIDE;
+            if guard_index[sslot] != stamp {
+                guard_index[sslot] = stamp;
+                let limit_row = if tail < guard_row { tail } else { guard_row - TAPE_STRIDE };
                 if !region_has_guard_before(guard_index, source, op, value, limit_row) {
                     if source == 0 || source == origin { return false; }
-                    pending.push(source);
+                    guard_index.push(source);
                 }
             }
         }
@@ -1569,6 +1592,16 @@ fn canonicalize_operand_aliases(tape: Words, row: U32, op: U32) -> Unit {
             if op2 == TAPE_OP_ALIAS || op2 == TAPE_OP_NARROW_ALIAS || op2 == TAPE_OP_CALL {
                 let u2 = unalias(tape, a2);
                 if u2 != a2 { tape[row + 2] = u2; }
+            }
+        }
+        if op == OP_SELECT {
+            let a3 = tape[row + 3];
+            if a3 >= TAPE_FIRST_ROW {
+                let op3 = tape[a3];
+                if op3 == TAPE_OP_ALIAS || op3 == TAPE_OP_NARROW_ALIAS || op3 == TAPE_OP_CALL {
+                    let u3 = unalias(tape, a3);
+                    if u3 != a3 { tape[row + 3] = u3; }
+                }
             }
         }
     } else if op == OP_REBRAND {
@@ -6803,12 +6836,14 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
                 }
                 scan = scan + TAPE_STRIDE;
             }
-            if has_region {
+            if has_region && n_cands != 0u32 {
+                let rcap = if n_cands <= 32u32 { n_cands } else { 32u32 };
                 var rpass = 0u32;
-                while rpass < 4u32 {
-                    invariant rpass <= 4u32
-                    decreases 4u32 - rpass
-                    var rchg = false;
+                var rchg = false;
+                while rpass < rcap {
+                    invariant rpass <= rcap
+                    decreases rcap - rpass
+                    rchg = false;
                     scan = TAPE_FIRST_ROW;
                     while scan < end {
                         if tape[scan] == OP_OBJECT_REGION {
@@ -6827,6 +6862,19 @@ fn x86_sroa_local_structs(tape: Words, result_node: U32) -> Bool {
                     }
                     if !rchg { break; }
                     rpass = rpass + 1u32;
+                }
+                if rchg {
+                    scan = TAPE_FIRST_ROW;
+                    while scan < end {
+                        if tape[scan] == OP_OBJECT_REGION {
+                            let dst = unalias(tape, tape[scan + 1]);
+                            let d_sid = if dst < end { sid[row_index(dst)] } else { 0u32 };
+                            if d_sid != 0 {
+                                cmeta[(d_sid - 1) * SROA_META_STRIDE + 4] = cmeta[(d_sid - 1) * SROA_META_STRIDE + 4] | 2;
+                            }
+                        }
+                        scan = scan + TAPE_STRIDE;
+                    }
                 }
             }
             var any_valid = false;

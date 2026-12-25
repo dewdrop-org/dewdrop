@@ -2535,6 +2535,63 @@ fn c_inline_callee_ok(ctape: Words, module: Words, caller: U32, callee: U32, cal
     u32_pair(0u32, 3u32)
 }
 
+local fn midend_csite_ht_build(tape: Words, call_rows: Words, csite_keys: Words, csite_cnts: Words) -> U32 {
+    returns(m => m <= 16383u32)
+    let n_calls = call_rows.length;
+    if n_calls <= 1u32 || n_calls > 8192u32 { return 0u32; }
+    let min_cap = n_calls * 2u32;
+    var ccap = 16u32;
+    while ccap < min_cap && ccap <= 8192u32 {
+        invariant ccap >= 16u32 && ccap <= 16384u32
+        decreases 16384u32 - ccap
+        ccap = ccap + ccap;
+    }
+    let mask = (ccap - 1u32) & 16383u32;
+    append_zero_words(csite_keys, ccap);
+    append_zero_words(csite_cnts, ccap);
+    var kci = 0u32;
+    while kci < n_calls {
+        invariant kci <= n_calls
+        decreases n_calls - kci
+        let ck = tape[call_rows[kci] + 1];
+        if ck != 0u32 {
+            var slot = ((ck * BINDING_SALT_PRIME) ^ (ck >> 16)) & mask;
+            var pr = 0u32;
+            while pr < ccap {
+                invariant pr <= ccap
+                decreases ccap - pr
+                let ek = csite_keys[slot];
+                if ek == 0u32 || ek == ck {
+                    csite_keys[slot] = ck;
+                    csite_cnts[slot] = csite_cnts[slot] + 1u32;
+                    break;
+                }
+                slot = (slot + 1u32) & mask;
+                pr = pr + 1u32;
+            }
+        }
+        kci = kci + 1u32;
+    }
+    mask
+}
+
+local fn midend_csite_ht_lookup(csite_keys: Words, csite_cnts: Words, mask: U32, callee: U32) -> U32 {
+    if mask == 0u32 || mask > 16383u32 || callee == 0u32 { return 0u32; }
+    let ccap = mask + 1u32;
+    var slot = ((callee * BINDING_SALT_PRIME) ^ (callee >> 16)) & mask;
+    var pr = 0u32;
+    while pr < ccap {
+        invariant pr <= ccap
+        decreases ccap - pr
+        let ek = csite_keys[slot];
+        if ek == 0u32 { return 0u32; }
+        if ek == callee { return csite_cnts[slot]; }
+        slot = (slot + 1u32) & mask;
+        pr = pr + 1u32;
+    }
+    0u32
+}
+
 fn midend_inline_calls_once(tape: Words, module: Words, fn_mode: U64, result_in: U32, dbg: Words, touched: Words) -> U64 {
     returns(r => u32_high(r) <= 1u32)
     let fn_row = u32_low(fn_mode);
@@ -2553,21 +2610,30 @@ fn midend_inline_calls_once(tape: Words, module: Words, fn_mode: U64, result_in:
 
     // Quick scan: bail on OP_MATCH_TABLE or if no eligible OP_CALL exists.
     let call_rows: Array<U32> = [];
-    let skip_arg_buf: Array<U32> = [];
-    let skip_arg = &skip_arg_buf;
     var has_calls = false;
+    var any_borrow_call = mode != 1u32;
+    var min_be_tgt = U32_MAX;
+    var max_be = 0u32;
+    let dew_view_mask = (1u32 << SVC_VIEW_LEN32) | (1u32 << SVC_VIEW_LEN64) |
+        (1u32 << SVC_VIEW_GET32) | (1u32 << SVC_VIEW_GET64) |
+        (1u32 << SVC_VIEW_SET32) | (1u32 << SVC_VIEW_SET64) |
+        (1u32 << SVC_REF_GET32) | (1u32 << SVC_REF_SET32) |
+        (1u32 << SVC_REF_GET64) | (1u32 << SVC_REF_SET64);
     var r = TAPE_FIRST_ROW;
-    while r < end {
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
         let op = tape[r];
         if op == OP_MATCH_TABLE { return u32_pair(result_in, 0u32); }
-        if op == OP_CALL && tape[r + 5] < U32_SIGN_BIT {
+        if mode == 1u32 && op == OP_EDGE {
+            let etgt = tape[r + 2];
+            if etgt >= TAPE_FIRST_ROW && etgt < r {
+                if etgt < min_be_tgt { min_be_tgt = etgt; }
+                if r > max_be { max_be = r; }
+            }
+        } else if op == OP_CALL && tape[r + 5] < U32_SIGN_BIT {
             let callee = tape[r + 1];
             let callee_frame_ok = is_proof_post || !caller_no_frame || (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0u32;
-            let dew_view_mask = (1u32 << SVC_VIEW_LEN32) | (1u32 << SVC_VIEW_LEN64) |
-                (1u32 << SVC_VIEW_GET32) | (1u32 << SVC_VIEW_GET64) |
-                (1u32 << SVC_VIEW_SET32) | (1u32 << SVC_VIEW_SET64) |
-                (1u32 << SVC_REF_GET32) | (1u32 << SVC_REF_SET32) |
-                (1u32 << SVC_REF_GET64) | (1u32 << SVC_REF_SET64);
             let abi_ok = if is_proof_post {
                 proof_post_callee_eligible(module, callee, touched)
             } else if mode == 1u32 {
@@ -2586,14 +2652,50 @@ fn midend_inline_calls_once(tape: Words, module: Words, fn_mode: U64, result_in:
                 if pwords != 0u32 && pwords <= max_pw {
                     call_rows.push(r);
                     has_calls = true;
+                    if !any_borrow_call {
+                        var bal = tape[r + 2];
+                        var bsteps = 0u32;
+                        while bal != 0u32 && bsteps < 32u32 && bal >= TAPE_FIRST_ROW && bal < end && tape[bal] == OP_ARG_LINK {
+                            invariant bsteps <= 32u32
+                            decreases 32u32 - bsteps
+                            let ba = unalias(tape, tape[bal + 1]);
+                            if ba >= TAPE_FIRST_ROW && ba < end && tape[ba] == OP_RUNTIME_CALL {
+                                let bsvc = tape[ba + 1] & RUNTIME_SVC_MASK;
+                                if bsvc == SVC_ARRAY_BORROW || bsvc == SVC_ARRAY_REF {
+                                    any_borrow_call = true;
+                                    break;
+                                }
+                            }
+                            bal = tape[bal + 2];
+                            bsteps = bsteps + 1u32;
+                        }
+                    }
                 }
             }
         }
         r = r + TAPE_STRIDE;
     }
     if !has_calls { return u32_pair(result_in, 0u32); }
+    if mode == 1u32 {
+        if !any_borrow_call || max_be == 0u32 { return u32_pair(result_in, 0u32); }
+        var any_in_loop = false;
+        var lci = 0u32;
+        while lci < call_rows.length {
+            invariant lci <= call_rows.length
+            decreases call_rows.length - lci
+            let lcr = call_rows[lci];
+            if lcr > min_be_tgt && lcr < max_be {
+                any_in_loop = true;
+                break;
+            }
+            lci = lci + 1u32;
+        }
+        if !any_in_loop { return u32_pair(result_in, 0u32); }
+    }
 
     // Validate candidate call sites and prepare promoted callee tapes in a flat pool.
+    let skip_arg_buf: Array<U32> = [];
+    let skip_arg = &skip_arg_buf;
     let edbg_buf: Array<U32> = [];
     let edbg = &edbg_buf;
     let ctape_buf: Array<U32> = [];
@@ -2612,6 +2714,33 @@ fn midend_inline_calls_once(tape: Words, module: Words, fn_mode: U64, result_in:
 
     var est_words = end;
     let max_est_words = if mode == 1u32 { 10000u32 } else if is_proof_post { 28000u32 } else if (tape[6] & TAPE_FLAG_VECTOR) != 0u32 { 120000u32 } else { 28000u32 };
+
+    // Precompute suffix minimum backward-edge target in O(N) so `call_in_loop` is O(1).
+    let suf_min_tgt_buf: Array<U32> = [];
+    let suf_min_tgt = &suf_min_tgt_buf;
+    append_zero_words(suf_min_tgt, n_rows);
+    var cur_min_tgt = U32_MAX;
+    var sri = n_rows;
+    while sri > 1u32 {
+        invariant sri <= n_rows
+        decreases sri
+        sri = sri - 1u32;
+        suf_min_tgt[sri] = cur_min_tgt;
+        let sr = sri * TAPE_STRIDE;
+        if sr < end && end - sr >= TAPE_STRIDE && tape[sr] == OP_EDGE {
+            let etgt = tape[sr + 2];
+            if etgt >= TAPE_FIRST_ROW && etgt < sr && etgt < cur_min_tgt {
+                cur_min_tgt = etgt;
+            }
+        }
+    }
+
+    // Precount call sites per callee in O(C) via an open-addressed table.
+    let n_calls = call_rows.length;
+    let csite_keys_buf: Array<U32> = [];
+    let csite_cnts_buf: Array<U32> = [];
+    let csite_mask = midend_csite_ht_build(tape, &call_rows, &csite_keys_buf, &csite_cnts_buf);
+
     var ci = 0u32;
     while ci < call_rows.length && est_words < max_est_words {
         let cr_call = call_rows[ci];
@@ -2657,29 +2786,25 @@ fn midend_inline_calls_once(tape: Words, module: Words, fn_mode: U64, result_in:
                 ci = ci + 1u32;
                 continue;
             }
-            var call_in_loop = false;
-            if cr_call < end && end - cr_call >= TAPE_STRIDE {
-                var er = cr_call + TAPE_STRIDE;
-                while end - er >= TAPE_STRIDE {
-                    invariant er <= end
-                    decreases end - er
-                    if tape[er] == OP_EDGE && tape[er + 2] >= TAPE_FIRST_ROW && tape[er + 2] < cr_call {
-                        call_in_loop = true;
-                        break;
-                    }
-                    er = er + TAPE_STRIDE;
-                }
-            }
+            let call_in_loop = row_index(cr_call) < n_rows && suf_min_tgt[row_index(cr_call)] < cr_call;
             if mode == 1u32 && !call_in_loop {
                 all_args.truncate(arg_s);
                 ci = ci + 1u32;
                 continue;
             }
             var callee_sites = 0u32;
-            var kci = 0u32;
-            while kci < call_rows.length {
-                if tape[call_rows[kci] + 1] == callee { callee_sites = callee_sites + 1u32; }
-                kci = kci + 1u32;
+            if n_calls == 1u32 {
+                callee_sites = 1u32;
+            } else if csite_mask != 0u32 && callee != 0u32 {
+                callee_sites = midend_csite_ht_lookup(&csite_keys_buf, &csite_cnts_buf, csite_mask, callee);
+            } else {
+                var kci = 0u32;
+                while kci < n_calls {
+                    invariant kci <= n_calls
+                    decreases n_calls - kci
+                    if tape[call_rows[kci] + 1] == callee { callee_sites = callee_sites + 1u32; }
+                    kci = kci + 1u32;
+                }
             }
             let single_flag = if callee_sites == 1u32 && call_in_loop && !recursive_function(module, callee) { U32_SIGN_BIT } else { 0u32 };
             let loop_flag = if call_in_loop { U32_BIT30 } else { 0u32 };
@@ -3246,18 +3371,46 @@ fn m2r_is_offset_node(tape: Words, r: U32) -> Bool {
         if cop == OP_PHI {
             if !m2r_is_nonptr_int_ty(cty) { return false; }
             var in_cnt = 0u32;
-            var sr = TAPE_FIRST_ROW;
-            while tlen - sr >= TAPE_STRIDE {
-                invariant sr <= tlen
-                decreases tlen - sr
-                if tape[sr] == OP_EDGE && tape[sr + 6u32] == cur { return false; }
-                if tape[sr] == OP_EDGE_MOVE && tape[sr + 6u32] == cur {
+            let wl_mark = wl.length;
+            let phead = tape[cur + 1u32];
+            var need_full_scan = phead == 0u32;
+            if !need_full_scan {
+                let max_steps = row_index(tlen) + 1u32;
+                var mv = phead;
+                var steps = 0u32;
+                while mv != 0u32 && steps < max_steps {
+                    invariant steps <= max_steps && in_cnt <= steps
+                    decreases max_steps - steps
+                    if mv < TAPE_FIRST_ROW || mv >= tlen || tlen - mv < TAPE_STRIDE ||
+                        tape[mv] != OP_EDGE_MOVE || tape[mv + 6u32] != cur {
+                        need_full_scan = true;
+                        break;
+                    }
                     in_cnt = in_cnt + 1u32;
-                    let src = unalias(tape, tape[sr + 1u32]);
+                    let src = unalias(tape, tape[mv + 1u32]);
                     if src < TAPE_FIRST_ROW || src >= tlen || tlen - src < TAPE_STRIDE { return false; }
                     if !m2r_off_wl_push(&wl, src) { return false; }
+                    mv = tape[mv + 5u32];
+                    steps = steps + 1u32;
                 }
-                sr = sr + TAPE_STRIDE;
+                if mv != 0u32 { need_full_scan = true; }
+            }
+            if need_full_scan {
+                wl.truncate(wl_mark);
+                in_cnt = 0u32;
+                var sr = TAPE_FIRST_ROW;
+                while tlen - sr >= TAPE_STRIDE {
+                    invariant sr <= tlen
+                    decreases tlen - sr
+                    if tape[sr] == OP_EDGE && tape[sr + 6u32] == cur { return false; }
+                    if tape[sr] == OP_EDGE_MOVE && tape[sr + 6u32] == cur {
+                        in_cnt = in_cnt + 1u32;
+                        let src = unalias(tape, tape[sr + 1u32]);
+                        if src < TAPE_FIRST_ROW || src >= tlen || tlen - src < TAPE_STRIDE { return false; }
+                        if !m2r_off_wl_push(&wl, src) { return false; }
+                    }
+                    sr = sr + TAPE_STRIDE;
+                }
             }
             if in_cnt == 0u32 { return false; }
             continue;
@@ -4625,6 +4778,34 @@ fn dew_fold_borrow_views(tape: Words, module: Words, fn_row: U32, result_in: U32
     u32_low(packed)
 }
 
+local fn dew_inline_has_cand_callee(module: Words, f: U32, dew_view_mask: U32) -> Bool {
+    let caller_no_frame = (module[f + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0u32;
+    var edge = module[f + MOD_FN_CALLS_HEAD];
+    var steps = 0u32;
+    while edge != 0u32 && steps < 4096u32 && edge + 1u32 < module.length {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        let callee = module[edge];
+        if callee != f && callee >= 2u32 && callee < module.length && module.length - callee >= MOD_FN_STRIDE &&
+            module[callee + MOD_FN_KIND] < MOD_KIND_EXTERN && !is_c_abi_fn(module, callee) &&
+            !recursive_function(module, callee) &&
+            (module[callee + MOD_FN_BODY_FLAGS] & dew_view_mask) != 0u32 &&
+            (!caller_no_frame || (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0u32) &&
+            !fn_uses_multi_ret(module, callee) &&
+            (module[callee + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
+            module[callee + MOD_FN_BODY_STORE] != 0u32 {
+            let cp = module[callee + MOD_FN_BODY_STORE];
+            if cp + PACKED_BODY_WORDS_OFF < module.length {
+                let cpw = module[cp + PACKED_BODY_WORDS_OFF];
+                if cpw != 0u32 && cpw <= 6000u32 { return true; }
+            }
+        }
+        edge = module[edge + 1u32];
+        steps = steps + 1u32;
+    }
+    edge != 0u32
+}
+
 fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
     if freestanding_module(module) { return; }
     let tape_buf: Array<U32> = [];
@@ -4632,6 +4813,11 @@ fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
     let empty_t: Array<U32> = [];
     let tape = &tape_buf;
     let dbg = &dbg_buf;
+    let dew_view_mask = (1u32 << SVC_VIEW_LEN32) | (1u32 << SVC_VIEW_LEN64) |
+        (1u32 << SVC_VIEW_GET32) | (1u32 << SVC_VIEW_GET64) |
+        (1u32 << SVC_VIEW_SET32) | (1u32 << SVC_VIEW_SET64) |
+        (1u32 << SVC_REF_GET32) | (1u32 << SVC_REF_SET32) |
+        (1u32 << SVC_REF_GET64) | (1u32 << SVC_REF_SET64);
     let n_routines = routines.length;
     var ri = 0u32;
     while ri < n_routines {
@@ -4645,7 +4831,7 @@ fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
             module[f + MOD_FN_BODY_STORE] != 0u32 {
             let packed_off = module[f + MOD_FN_BODY_STORE];
             let pwords = module[packed_off + PACKED_BODY_WORDS_OFF];
-            if pwords >= 21u32 && pwords <= 8000u32 {
+            if pwords >= 21u32 && pwords <= 8000u32 && dew_inline_has_cand_callee(module, f, dew_view_mask) {
                 let _ = reset_words(tape, 0);
                 let _ = reset_words(dbg, 0);
                 let tail = load_body(module, packed_off, tape);
@@ -4664,7 +4850,7 @@ fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
                         round = round + 1u32;
                     }
                     if any {
-                        module[f + MOD_FN_BODY_STORE] = save_final_body_with_debug(module, f, tape, res, dbg);
+                        module[f + MOD_FN_BODY_STORE] = dae_save_body_reuse(module, f, tape, res, dbg);
                         module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
                     }
                 }
@@ -4740,7 +4926,7 @@ fn c_midend_erase_rebrands_module(module: Words, routines: Words) -> Unit {
             if c_midend_erase_rebrands_tape(tape) {
                 if tape.length > 6u32 && debug_tape_enabled(tape) { let _ = debug_side_load(module, f, dbg); }
                 let res = normalize_tape_with_debug(tape, unalias(tape, tail), dbg);
-                let saved = save_final_body_with_debug(module, f, tape, res, dbg);
+                let saved = dae_save_body_reuse(module, f, tape, res, dbg);
                 if f < module.length && module.length - f >= MOD_FN_STRIDE {
                     module[f + MOD_FN_BODY_STORE] = saved;
                     module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
@@ -4751,6 +4937,7 @@ fn c_midend_erase_rebrands_module(module: Words, routines: Words) -> Unit {
     }
 }
 
+#locality("cold")
 fn c_midend_inline_module(module: Words, routines: Words) -> Unit {
     if module[module_info(module) + MOD_INFO_C_STATE] == 0u32 { return; }
     let tape_buf: Array<U32> = [];
@@ -4773,7 +4960,7 @@ fn c_midend_inline_module(module: Words, routines: Words) -> Unit {
                 if debug_tape_enabled(tape) { let _ = debug_side_load(module, f, dbg); }
                 let inl = native_inline_small_c_calls(tape, module, f, tail, dbg);
                 if u32_high(inl) != 0u32 {
-                    module[f + MOD_FN_BODY_STORE] = save_final_body_with_debug(module, f, tape, u32_low(inl), dbg);
+                    module[f + MOD_FN_BODY_STORE] = dae_save_body_reuse(module, f, tape, u32_low(inl), dbg);
                     module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
                 }
             }
@@ -5058,6 +5245,7 @@ local fn proof_post_fn_has_work(module: Words, f: U32, touched: Words, round: U3
     false
 }
 
+#locality("cold")
 fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug_profile: U32) -> U32 {
     if (debug_profile & 4u32) != 0u32 { return 0u32; }
     let info = module_info(module);
@@ -5213,7 +5401,7 @@ fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug
             if verify_on && !verify_ir_pass(tape, module, f, res, VERIFY_PASS_FINISH) {
                 return module[f] + 1u32;
             }
-            module[f + MOD_FN_BODY_STORE] = save_final_body_with_debug(module, f, tape, res, dbg);
+            module[f + MOD_FN_BODY_STORE] = dae_save_body_reuse(module, f, tape, res, dbg);
             module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
             if inlined || folded_const {
                 let _ = proof_post_set_add(touched, f);

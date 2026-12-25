@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
@@ -83,6 +84,7 @@ static int is_ip_literal(const char *host) {
 }
 
 static int load_ca_pem(SSL_CTX *ctx, const char *pem, uint32_t pem_len) {
+    if (!pem || pem_len == 0 || pem_len > (uint32_t)INT_MAX) return 0;
     BIO *bio = BIO_new_mem_buf(pem, (int)pem_len);
     if (!bio) return 0;
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);

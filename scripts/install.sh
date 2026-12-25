@@ -230,14 +230,58 @@ PY
             fi
             ;;
         *)
-            if command -v unzip >/dev/null 2>&1; then
+            if command -v python3 >/dev/null 2>&1; then
+                python3 - "$archive_path" "$dest_dir" <<'PY'
+import os
+import pathlib
+import sys
+import zipfile
+
+archive_path, dest_dir = sys.argv[1], sys.argv[2]
+dest_real = os.path.realpath(dest_dir)
+with zipfile.ZipFile(archive_path) as zf:
+    members = zf.infolist()
+    for info in members:
+        name = info.filename
+        if not name or os.path.isabs(name) or name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":"):
+            raise SystemExit(f"Unsafe zip member path: {name!r}")
+        norm_name = name.replace("\\", "/")
+        parts = pathlib.PurePosixPath(norm_name).parts
+        if ".." in parts:
+            raise SystemExit(f"Unsafe zip member traversal: {name!r}")
+        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+            raise SystemExit(f"Unsafe symlink zip member: {name!r}")
+        target = os.path.realpath(os.path.join(dest_real, norm_name))
+        if os.path.commonpath([dest_real, target]) != dest_real:
+            raise SystemExit(f"Zip member escapes destination: {name!r}")
+    zf.extractall(dest_dir, members=members)
+PY
+            elif command -v unzip >/dev/null 2>&1; then
+                if unzip -Z1 "$archive_path" >/dev/null 2>&1; then
+                    unzip -Z -l "$archive_path" | awk 'NR>2 && NF>=9 && $1 ~ /^l/ { exit 1 }' \
+                        || fail "Unsafe symlink member in .zip archive."
+                    unzip -Z1 "$archive_path" | while IFS= read -r member; do
+                        case "$member" in
+                            ""|/*|\\*|?:*|..|../*|*/..|*/../*|*\\..|*..\\*)
+                                fail "Unsafe member path in .zip archive: $member"
+                                ;;
+                        esac
+                    done
+                fi
                 unzip -q -o "$archive_path" -d "$dest_dir"
-            elif command -v python3 >/dev/null 2>&1; then
-                python3 -m zipfile -e "$archive_path" "$dest_dir"
             elif command -v bsdtar >/dev/null 2>&1; then
+                bsdtar -tvf "$archive_path" | awk '$1 ~ /^l/ { exit 1 }' \
+                    || fail "Unsafe symlink member in .zip archive."
+                bsdtar -tf "$archive_path" | while IFS= read -r member; do
+                    case "$member" in
+                        ""|/*|\\*|?:*|..|../*|*/..|*/../*|*\\..|*..\\*)
+                            fail "Unsafe member path in .zip archive: $member"
+                            ;;
+                    esac
+                done
                 bsdtar -xf "$archive_path" -C "$dest_dir"
             else
-                fail "Could not extract .zip archive: install unzip or python3 and retry."
+                fail "Could not extract .zip archive: install python3 or unzip and retry."
             fi
             ;;
     esac

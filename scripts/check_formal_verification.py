@@ -9097,6 +9097,133 @@ fn multibit_bad8(x: U32) -> U32 {
 }
 export fn main() -> U32 { multibit_bad8(4u32) }
 """),
+        ("c3_box_arr_alias_trunc", "[UNDECIDED]", """
+struct Box {
+    arr: Array<U32>
+}
+fn bad_trunc(b: &Box, r: &Array<U32>) -> Unit {
+    requires r.length >= 2u32
+    let _ = b.arr.truncate(0u32);
+    prove r.length >= 2u32
+}
+export fn main() -> U32 {
+    let b = Box::{ arr: [1u32, 2u32] };
+    bad_trunc(&b, &b.arr);
+    0u32
+}
+"""),
+        ("c3_box_arr_alias_repl", "[UNDECIDED]", """
+struct Box {
+    mut arr: Array<U32>
+}
+fn bad_repl(b: &Box, r: &Array<U32>) -> Unit {
+    requires r.length >= 2u32
+    b.arr = [];
+    prove r.length >= 2u32
+}
+export fn main() -> U32 {
+    let b = Box::{ arr: [1u32, 2u32] };
+    bad_repl(&b, &b.arr);
+    0u32
+}
+"""),
+        ("c3_box_arr_alias_loop", "[UNDECIDED]", """
+struct Box {
+    mut arr: Array<U32>
+}
+fn bad_loop(b: &Box, r: &Array<U32>) -> U32 {
+    var i = 0u32;
+    while i < r.length {
+        b.arr = [];
+        i = i + 1u32;
+    }
+    prove i <= r.length
+    i
+}
+export fn main() -> U32 {
+    let b = Box::{ arr: [1u32, 2u32] };
+    bad_loop(&b, &b.arr)
+}
+"""),
+        ("c4_wrap_arr_trunc", "[UNDECIDED]", """
+struct Wrap {
+    r: &Array<U32>
+}
+fn bad(a: &Array<U32>, w: Wrap) -> U32 {
+    let n = a.length;
+    let _ = w.r.truncate(0u32);
+    prove a.length == n;
+    a.length
+}
+export fn main() -> U32 {
+    let a: Array<U32> = [1u32, 2u32];
+    let w = Wrap::{ r: &a };
+    bad(&a, w)
+}
+"""),
+        ("c4_wrap_arr_trunc_rev", "[UNDECIDED]", """
+struct Wrap {
+    r: &Array<U32>
+}
+fn bad(a: &Array<U32>, w: Wrap) -> U32 {
+    let n = w.r.length;
+    let _ = a.truncate(0u32);
+    prove w.r.length == n;
+    w.r.length
+}
+export fn main() -> U32 {
+    let a: Array<U32> = [1u32, 2u32];
+    let w = Wrap::{ r: &a };
+    bad(&a, w)
+}
+"""),
+        ("c4_local_wrap_escape", "[UNDECIDED]", """
+struct Wrap {
+    r: &Array<U32>
+}
+fn bad() -> U32 {
+    let a: Array<U32> = [1u32, 2u32];
+    let w = Wrap::{ r: &a };
+    let wr = &w;
+    let n = a.length;
+    let _ = wr.r.truncate(0u32);
+    prove a.length == n;
+    a.length
+}
+export fn main() -> U32 { bad() }
+"""),
+        ("c5_black_box_arr_alias", "[UNDECIDED]", """
+fn bad() -> U32 {
+    let a: Array<U32> = [1u32, 2u32];
+    let b: &Array<U32> = black_box(&a);
+    let n = a.length;
+    let _ = b.truncate(0u32);
+    prove a.length == n;
+    a.length
+}
+export fn main() -> U32 { bad() }
+"""),
+        ("c5_black_box_arr_alias_rev", "[UNDECIDED]", """
+fn bad() -> U32 {
+    let a: Array<U32> = [1u32, 2u32];
+    let b: &Array<U32> = black_box(&a);
+    let n = b.length;
+    let _ = a.truncate(0u32);
+    prove b.length == n;
+    b.length
+}
+export fn main() -> U32 { bad() }
+"""),
+        ("c5_black_box_prove_false", "[REFUTED]", """
+fn bad() -> U32 {
+    let a: Array<U32> = [];
+    let b: &Array<U32> = black_box(&a);
+    let _ = b.push(42u32);
+    if a.length == 1u32 { prove false; }
+    a.length
+}
+export fn main() -> U32 { bad() }
+"""),
     ]
     for name, expected_tag, src_text in neg_cases:
         p = tmp / f"prover_neg_{name}.dew"
@@ -9157,6 +9284,31 @@ export fn main() -> U32 { multibit_bad8(4u32) }
     )
     if r_mut.returncode == 0 or "proof statement must be pure" not in r_mut.stderr:
         raise RuntimeError(f"g4_host_var_mut_in_prove must reject impure proof (rc={r_mut.returncode}):\n{r_mut.stderr}")
+
+    # C4 regression: taking `fn_ptr(spec_fn)` in a pure-Dew `--prove` module must be rejected by
+    # `plan_reachability` (`DIAG_PROOF_POSITION`, exit 1) via `MOD_INFO_PROOF_CONTRACTS_HEAD`.
+    fn_ptr_spec = tmp / "c4_fn_ptr_spec_fn.dew"
+    fn_ptr_spec.write_text(
+        "spec fn ghost_add(x: U32) -> U32 { x + 1u32 }\n"
+        "export fn main() -> U32 {\n"
+        "    let f = fn_ptr(ghost_add);\n"
+        "    f(1u32)\n"
+        "}\n"
+    )
+    r_fps = subprocess.run(
+        [str(compiler), "--target=x86_64", "--prove", str(fn_ptr_spec)],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r_fps.returncode != 1 or "proof header" not in r_fps.stderr:
+        raise RuntimeError(
+            f"c4_fn_ptr_spec_fn must fail in plan_reachability with exit 1 + DIAG_PROOF_POSITION, "
+            f"got rc={r_fps.returncode}:\n{r_fps.stderr}"
+        )
 
     # Wave G4/G5 positive regressions: flag-off `assume[0] = 42`, `by bmc(28)`, early-return before `prove`,
     # dead-stripped `F64` param in JIT-eligible fn, and cross-target `--target=wasm32 --prove`!
@@ -14242,6 +14394,417 @@ export fn main() -> U32 { 0u32 }
     print("  [ok] 64-bit K_CORE intervals, --prove-report=json, and --proof-fuel=N verified")
 
 
+def check_dewos1_early_return_conjunction(compiler: Path, tmp: Path) -> None:
+    """DEWOS-1 regression: conjunctive `returns(...)` / `prove` with dead early-return branches must prove cleanly,
+    never misread unreached mini-tape `OP_PHI` slots as `[REFUTED]`, and still fail closed on genuine counterexamples."""
+    pos_cases = [
+        (
+            "cm_cbpf_next_pc",
+            """
+pub fn cm_cbpf_next_pc(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    returns(nxt => nxt >= pc && nxt < prog_len)
+    if off >= 4096u32 { return pc; }
+    let nxt = pc + 1u32 + off;
+    if nxt <= pc { return pc; }
+    if nxt >= prog_len { return pc; }
+    nxt
+}
+""",
+        ),
+        (
+            "dead_inner_branch_sentinel",
+            """
+pub fn dead_inner_branch_sentinel(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    returns(nxt => nxt >= pc && nxt < prog_len)
+    if off >= 4096u32 { return pc; }
+    let nxt = pc + 1u32 + off;
+    if nxt <= pc { return 0xFFFF_FFFFu32; }
+    if nxt >= prog_len { return pc; }
+    nxt
+}
+""",
+        ),
+        (
+            "dead_simple_early_return",
+            """
+pub fn dead_simple_early_return(x: U32, y: U32) -> U32 {
+    requires x < y && y < 100u32
+    returns(r => r >= x && r < y)
+    let z = x + 1u32;
+    if z <= x { return x; }
+    if z >= y { return x; }
+    z
+}
+""",
+        ),
+        (
+            "dead_branch_conj_prove",
+            """
+pub fn dead_branch_conj_prove(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    if off >= 4096u32 { return pc; }
+    let nxt = pc + 1u32 + off;
+    if nxt <= pc {
+        prove nxt >= pc && pc < prog_len
+        return pc;
+    }
+    if nxt >= prog_len { return pc; }
+    nxt
+}
+""",
+        ),
+    ]
+    for name, src in pos_cases:
+        p = tmp / f"dewos1_pos_{name}.dew"
+        p.write_text(src)
+        for targs in ([], ["--target=x86_64", "--os=linux"]):
+            r = run([str(compiler), *targs, "--prove-only", "--prove-strict", str(p)], check=False)
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"DEWOS-1 positive `{name}` ({targs or 'wasm32'}) failed (rc={r.returncode}):\n{r.stderr}"
+                )
+
+    neg_cases = [
+        (
+            "missing_upper_guard",
+            False,
+            """
+pub fn cm_cbpf_next_pc_bad_upper(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    returns(nxt => nxt >= pc && nxt < prog_len)
+    if off >= 4096u32 { return pc; }
+    let nxt = pc + 1u32 + off;
+    if nxt <= pc { return pc; }
+    nxt
+}
+""",
+        ),
+        (
+            "missing_wrap_guard",
+            False,
+            """
+pub fn cm_cbpf_next_pc_bad_wrap(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    returns(nxt => nxt >= pc && nxt < prog_len)
+    let nxt = pc + 1u32 + off;
+    if nxt >= prog_len { return pc; }
+    nxt
+}
+""",
+        ),
+        (
+            "reachable_bad_early_return",
+            True,
+            """
+pub fn cm_cbpf_next_pc_bad_early(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    returns(nxt => nxt >= pc && nxt < prog_len)
+    if off >= 4096u32 { return prog_len; }
+    let nxt = pc + 1u32 + off;
+    if nxt <= pc { return pc; }
+    if nxt >= prog_len { return pc; }
+    nxt
+}
+""",
+        ),
+        (
+            "reachable_wrap_bad_return",
+            True,
+            """
+pub fn cm_cbpf_next_pc_bad_wrap_early(pc: U32, off: U32, prog_len: U32) -> U32 {
+    requires prog_len >= 1u32 && prog_len <= 4096u32 && pc < prog_len
+    returns(nxt => nxt >= pc && nxt < prog_len)
+    let nxt = pc + 1u32 + off;
+    if nxt <= pc { return prog_len; }
+    if nxt >= prog_len { return pc; }
+    nxt
+}
+""",
+        ),
+    ]
+    for name, must_refute, src in neg_cases:
+        p = tmp / f"dewos1_neg_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--prove-only", "--prove-strict", str(p)], check=False)
+        if r.returncode != 4:
+            raise RuntimeError(
+                f"DEWOS-1 negative `{name}` must fail closed with exit 4, got rc={r.returncode}:\n{r.stderr}"
+            )
+        if must_refute:
+            if "[REFUTED]" not in r.stderr:
+                raise RuntimeError(f"DEWOS-1 negative `{name}` expected [REFUTED], got:\n{r.stderr}")
+        elif "[UNDECIDED]" not in r.stderr and "[REFUTED]" not in r.stderr:
+            raise RuntimeError(f"DEWOS-1 negative `{name}` expected [UNDECIDED] or [REFUTED], got:\n{r.stderr}")
+    print(
+        f"  [ok] DEWOS-1 early-return conjunctive returns/prove regressions passed "
+        f"({len(pos_cases)} positive x2 targets + {len(neg_cases)} adversarial negatives)"
+    )
+
+
+def check_c2w2a_prover_soundness_regressions(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    """Permanent adversarial + positive regression suite for prover & CBMC heap soundness fixes."""
+    import json
+
+    reg_dir = tmp / "prover_soundness_regressions"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Loop invariant tactic (`by linear`): false invariant & broken inductive step must fail closed;
+    #    valid inductive linear invariant must pass.
+    neg_inv_cases = [
+        (
+            "false_inv_le_50",
+            """
+export fn bad_inv(n: U32) -> U32 {
+    requires n <= 100u32
+    var i = 0u32;
+    while i < n {
+        invariant i <= 50u32 by linear
+        decreases n - i
+        i = i + 1u32;
+    }
+    i
+}
+""",
+        ),
+        (
+            "broken_step_acc_999",
+            """
+export fn bad_step_acc(start: U32, n: U32) -> U32 {
+    requires start <= 1000u32 && n <= 1000u32
+    var i = 0u32;
+    var acc = start;
+    while i < n {
+        invariant i <= n
+        invariant MathInt::from(acc) == MathInt::from(start) + MathInt::from(i) by linear
+        decreases n - i
+        acc = acc + 999u32;
+        i = i + 1u32;
+    }
+    acc
+}
+""",
+        ),
+    ]
+    for name, src in neg_inv_cases:
+        p = reg_dir / f"neg_inv_{name}.dew"
+        p.write_text(src)
+        r = run([str(compiler), "--target=x86_64", "--os=linux", "--prove-only", str(p)], check=False)
+        if r.returncode != 4:
+            raise RuntimeError(
+                f"adversarial loop invariant `{name}` must fail closed (exit 4), got rc={r.returncode}:\n{r.stderr}"
+            )
+        if "[UNDECIDED]" not in r.stderr and "[REFUTED]" not in r.stderr:
+            raise RuntimeError(f"adversarial loop invariant `{name}` missing failure verdict:\n{r.stderr}")
+
+    pos_inv = reg_dir / "pos_inv_linear.dew"
+    pos_inv.write_text(
+        """
+export fn ok_step_acc(start: U32, n: U32) -> U32 {
+    requires start <= 1000u32 && n <= 1000u32
+    var i = 0u32;
+    var acc = start;
+    while i < n {
+        invariant i <= n
+        invariant MathInt::from(acc) == MathInt::from(start) + MathInt::from(i) by linear
+        decreases n - i
+        acc = acc + 1u32;
+        i = i + 1u32;
+    }
+    acc
+}
+
+proof "ok_step_acc concrete check" {
+    prove ok_step_acc(40u32, 2u32) == 42u32
+}
+"""
+    )
+    r_pos_inv = run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(pos_inv)],
+        check=False,
+    )
+    if r_pos_inv.returncode != 0:
+        raise RuntimeError(f"positive inductive `by linear` invariant failed (rc={r_pos_inv.returncode}):\n{r_pos_inv.stderr}")
+
+    # 2. Counted 0..n loop induction (`pind_check_trivial_0_n_loop`): non-dominating inner branch
+    #    must fail closed; genuine dominating `while i < n` loop must pass.
+    neg_nondom = reg_dir / "neg_nondom_loop.dew"
+    neg_nondom.write_text(
+        """
+export fn bad_nondom(n: U32, flag: Bool) -> U32 {
+    requires n <= 100u32
+    var i = 0u32;
+    while true {
+        if flag {
+            if i < n {
+                i = i + 1u32;
+            } else {
+                break;
+            }
+        } else {
+            i = i + 1u32;
+            if i >= 200u32 { break; }
+        }
+    }
+    prove i <= n
+    i
+}
+"""
+    )
+    r_nondom = run([str(compiler), "--target=x86_64", "--os=linux", "--prove-only", str(neg_nondom)], check=False)
+    if r_nondom.returncode != 4:
+        raise RuntimeError(
+            f"non-dominating inner-branch loop must fail closed (exit 4), got rc={r_nondom.returncode}:\n{r_nondom.stderr}"
+        )
+
+    pos_dom = reg_dir / "pos_dom_loop.dew"
+    pos_dom.write_text(
+        """
+export fn ok_dom_loop(n: U32) -> U32 {
+    requires n <= 100u32
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        i = i + 1u32;
+    }
+    prove i <= n
+    i
+}
+"""
+    )
+    r_dom = run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(pos_dom)],
+        check=False,
+    )
+    if r_dom.returncode != 0:
+        raise RuntimeError(f"positive dominating counted loop failed (rc={r_dom.returncode}):\n{r_dom.stderr}")
+
+    # 3. Narrow signed `I8` comparison `by bitvec`: unguarded `!(x < y)` must fail closed;
+    #    valid signed (`x >= 0i8`) & unsigned `U8` counterparts must pass.
+    neg_i8 = reg_dir / "neg_bad_i8.dew"
+    neg_i8.write_text(
+        """
+export fn bad_i8(x: I8, y: I8) -> I8 {
+    requires y == 0i8
+    prove !(x < y) by bitvec
+    x
+}
+"""
+    )
+    r_neg_i8 = run([str(compiler), "--target=x86_64", "--os=linux", "--prove-only", str(neg_i8)], check=False)
+    if r_neg_i8.returncode != 4:
+        raise RuntimeError(
+            f"narrow signed I8 `!(x < y) by bitvec` must fail closed (exit 4), got rc={r_neg_i8.returncode}:\n{r_neg_i8.stderr}"
+        )
+
+    pos_i8 = reg_dir / "pos_i8_u8_bitvec.dew"
+    pos_i8.write_text(
+        """
+export fn ok_i8(x: I8, y: I8) -> I8 {
+    requires x >= 0i8 && y == 0i8
+    prove !(x < y) by bitvec
+    x
+}
+
+export fn ok_u8(x: U8, y: U8) -> U8 {
+    requires y == 0u8
+    prove !(x < y) by bitvec
+    x
+}
+"""
+    )
+    r_pos_i8 = run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(pos_i8)],
+        check=False,
+    )
+    if r_pos_i8.returncode != 0:
+        raise RuntimeError(f"positive I8/U8 bitvec checks failed (rc={r_pos_i8.returncode}):\n{r_pos_i8.stderr}")
+
+    # 4. CBMC C99 adjacent-object off-by-one OOB (`peval_heap_*` virtual slots):
+    #    `a[i]` with `i <= 4` must fail closed (exit 4) instead of silently reading adjacent `b[0]`,
+    #    while `i < 4` passes, and `--prove-c-ub --prove-report=json` records early-return failures.
+    cc_env = os.environ.copy()
+    if compiler != (ROOT / "build/dewdrop-dew").resolve():
+        dew_root = reg_dir / "dew_root"
+        (dew_root / "build").mkdir(parents=True, exist_ok=True)
+        for sub in ("stdlib", "runtime", "fixtures", "dew.json"):
+            dst = dew_root / sub
+            if not dst.exists() and not dst.is_symlink():
+                dst.symlink_to(ROOT / sub)
+        fake_comp = dew_root / "build/dewdrop-dew"
+        if fake_comp.exists() or fake_comp.is_symlink():
+            fake_comp.unlink()
+        fake_comp.symlink_to(compiler)
+        cc_env["DEW_ROOT"] = str(dew_root)
+
+    neg_cbmc_oob = reg_dir / "neg_cbmc_adj_oob.c"
+    neg_cbmc_oob.write_text(
+        """
+#include <cprover.h>
+#include <stdint.h>
+
+int harness_oob(void) {
+    int a[4] = {1, 2, 3, 4};
+    int b[4] = {10, 20, 30, 40};
+    int i = nondet_int();
+    __CPROVER_assume(i >= 0 && i <= 4);
+    int v = a[i];
+    __CPROVER_assert(v > 0, "must not read adjacent b[0]");
+    return v + b[0];
+}
+"""
+    )
+    r_oob = run([str(dew_cli), "cc", "--prove-only", str(neg_cbmc_oob)], check=False, env=cc_env)
+    if r_oob.returncode != 4:
+        raise RuntimeError(
+            f"CBMC adjacent-object OOB `a[4]` must fail closed (exit 4), got rc={r_oob.returncode}:\n{r_oob.stderr}"
+        )
+
+    pos_cbmc_ok = reg_dir / "pos_cbmc_adj_ok.c"
+    pos_cbmc_ok.write_text(
+        """
+#include <cprover.h>
+#include <stdint.h>
+
+int harness_ok(void) {
+    int a[4] = {1, 2, 3, 4};
+    int b[4] = {10, 20, 30, 40};
+    int i = nondet_int();
+    __CPROVER_assume(i >= 0 && i < 4);
+    int v = a[i];
+    __CPROVER_assert(v >= 1 && v <= 4, "in bounds");
+    return v + b[0];
+}
+"""
+    )
+    r_cbmc_ok = run([str(dew_cli), "cc", "--prove-only", str(pos_cbmc_ok)], check=False, env=cc_env)
+    if r_cbmc_ok.returncode != 0:
+        raise RuntimeError(f"positive CBMC in-bounds `a[i]` failed (rc={r_cbmc_ok.returncode}):\n{r_cbmc_ok.stderr}")
+
+    cub_json_c = reg_dir / "neg_cub_report_json.c"
+    cub_json_c.write_text("int bad_div(int a, int b) { return a / b; }\n")
+    r_cub_json = run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-c-ub", "--prove-report=json", str(cub_json_c)],
+        check=False,
+    )
+    if r_cub_json.returncode != 4:
+        raise RuntimeError(f"expected bad_div --prove-c-ub to exit 4, got rc={r_cub_json.returncode}:\n{r_cub_json.stderr}")
+    jlines = [ln for ln in r_cub_json.stderr.splitlines() if ln.startswith("{")]
+    if len(jlines) != 1:
+        raise RuntimeError(f"expected 1 JSON line for bad_div --prove-c-ub, got:\n{r_cub_json.stderr}")
+    jrep = json.loads(jlines[0])
+    jmap = {f["name"]: f for f in jrep.get("functions", [])}
+    if "bad_div" not in jmap or jmap["bad_div"].get("verdict") not in ("undecided", "refuted"):
+        raise RuntimeError(f"missing failing bad_div entry in --prove-report=json: {jrep}")
+
+    print(
+        "  [ok] Prover & CBMC heap soundness regressions passed "
+        "(loop-inv linear, non-dom loop, signed I8 bitvec, adjacent-object CBMC OOB, early-return JSON report)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -14290,6 +14853,8 @@ def main() -> int:
             check_prove_inlining_and_codegen_parity(compiler, tmp)
             check_warn_unused_diagnostics(compiler, tmp)
             check_wishlist_item2_64bit_report_and_fuel(compiler, tmp)
+            check_dewos1_early_return_conjunction(compiler, tmp)
+            check_c2w2a_prover_soundness_regressions(compiler, dew_cli, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)

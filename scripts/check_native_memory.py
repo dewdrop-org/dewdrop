@@ -786,7 +786,7 @@ export fn run_per_hart_isolation() -> U32 {
         let _ = ddf_hart_scratch_push32(h, 0x22220000u32 + hi)
         hi = hi + 1u32
     }
-    if ddf_hart_scratch_cap(0u32) != 256u32 || ddf_hart_scratch_cap(65u32) != 8u32 { return 24u32; }
+    if ddf_hart_scratch_cap(0u32) != 256u32 || ddf_hart_scratch_cap(65u32) != 32u32 { return 24u32; }
     let b1 = ddf_hart_scratch_alloc_bytes()
     if b1 != 66u32 || ddf_hart_scratch_cap(b1) != 64u32 { return 25u32; }
     let _ = ddf_hart_scratch_push8(b1, 0x55u32)
@@ -1454,6 +1454,7 @@ def check_negatives(compiler, td):
         ("mix_user_ptr", "pub fn f(u: UserPtr<U8>) -> Ptr<U8> { u }\n", True, x64_linux, "return type mismatch"),
         ("raw_read_no_unsafe", "pub fn f(p: USize) -> U64 { raw_read::<U64>(p) }\n", False, x64_linux, "requires an `unsafe` block"),
         ("unsafe_fn_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { u() }\n", False, x64_linux, "requires an `unsafe` block"),
+        ("unsafe_no_leak_to_callee", "unsafe fn dangerous() -> U32 { 42u32 }\npub fn main() -> U32 { unsafe { safe_helper() } }\nfn safe_helper() -> U32 { dangerous() }\n", False, x64_linux, "requires an `unsafe` block"),
         ("unsafe_fn_ptr_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { let p: unsafe fn() -> U32 = fn_ptr(u); p() }\n", False, x64_linux, "requires an `unsafe` block"),
         ("unsafe_fn_ptr_as_safe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: fn() -> U32 = fn_ptr(u); p() } }\n", False, x64_linux, "type mismatch in binding"),
         ("safe_fn_ptr_as_unsafe", "fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: unsafe fn() -> U32 = fn_ptr(u); p() } }\n", False, x64_linux, "type mismatch in binding"),

@@ -933,6 +933,304 @@ local fn span_ptr_is_nonlocal_pure(tape: Words, ptr_row: U32) -> Bool {
     op == OP_CONST || op == OP_BYTES_ADDR || op == OP_BYTES_LITERAL || op == OP_I32_OR || op == OP_PARAM
 }
 
+fn local_span_cache_invalidate(module: Words) -> Unit {
+    let hdr = module_aux_hdr(module);
+    if hdr == 0u32 { return; }
+    module[hdr + AUX_SPAN_CACHE_END] = 0u32;
+    prove module[hdr + AUX_SPAN_CACHE_END] == 0u32
+}
+
+local fn local_span_cache_get(module: Words, tbl: U32, idx: U32) -> Bool {
+    let bit = 1u32 << (idx & 31u32);
+    let hit = module[tbl + (idx >> 5u32)] & bit;
+    prove hit <= bit
+    hit != 0u32
+}
+
+local fn local_span_cache_set(module: Words, tbl: U32, idx: U32) -> Unit {
+    let slot = tbl + (idx >> 5u32);
+    let v = module[slot] | (1u32 << (idx & 31u32));
+    module[slot] = v;
+    prove module[slot] == v
+}
+
+local fn local_span_cache_ensure(module: Words, hdr: U32, n_rows: U32, keep_words: U32) -> U32 {
+    let need = (n_rows >> 5u32) + 1u32;
+    let cur_cap = module[hdr + AUX_SPAN_CACHE_CAP];
+    let cur_tbl = module[hdr + AUX_SPAN_CACHE_TBL];
+    if cur_tbl != 0u32 && cur_cap >= need {
+        var zi = if keep_words <= need { keep_words } else { need };
+        while zi < need {
+            invariant zi <= need
+            decreases need - zi
+            module[cur_tbl + zi] = 0u32;
+            zi = zi + 1u32;
+        }
+        return cur_tbl;
+    }
+    var new_cap = if cur_cap == 0u32 { 32u32 } else { cur_cap << 1u32 };
+    var steps = 0u32;
+    while new_cap < need && steps < 24u32 {
+        invariant steps <= 24u32
+        decreases 24u32 - steps
+        new_cap = new_cap << 1u32;
+        steps = steps + 1u32;
+    }
+    if new_cap < need { return 0u32; }
+    let new_tbl = module.length;
+    append_zero_words(module, new_cap);
+    if cur_tbl != 0u32 && keep_words != 0u32 {
+        let copy_n = if keep_words <= cur_cap { keep_words } else { cur_cap };
+        var ci = 0u32;
+        while ci < copy_n {
+            invariant ci <= copy_n
+            decreases copy_n - ci
+            module[new_tbl + ci] = module[cur_tbl + ci];
+            ci = ci + 1u32;
+        }
+    }
+    module[hdr + AUX_SPAN_CACHE_TBL] = new_tbl;
+    module[hdr + AUX_SPAN_CACHE_CAP] = new_cap;
+    prove module[hdr + AUX_SPAN_CACHE_TBL] == new_tbl && module[hdr + AUX_SPAN_CACHE_CAP] == new_cap
+    new_tbl
+}
+
+// Fast bounded backward SSA check for immutable `TY_STR_VIEW` values.
+// Returns: 0 = inconclusive (fall back to taint graph), 1 = definitely non-local, 2 = definitely local.
+local fn str_view_ssa_fast_check(tape: Words, module: Words, root: U32) -> U32 {
+    returns(res => res <= 2u32)
+    let end = tape.length;
+    let stk: Array<U32> = [root];
+    var sp = 1u32;
+    var steps = 0u32;
+    while sp > 0u32 && steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        sp = sp - 1u32;
+        steps = steps + 1u32;
+        let cur = unalias(tape, stk[sp]);
+        if cur < TAPE_FIRST_ROW || cur >= end { continue; }
+        let op = tape[cur];
+        if op == OP_CONST || op == OP_BYTES_LITERAL { continue; }
+        if op == OP_PARAM {
+            let pty = tape[cur + 6];
+            if pty == TY_STR_VIEW || repr_type(module, pty) == TY_STR_VIEW { continue; }
+            return 0u32;
+        }
+        if op == OP_SPAN_MAKE {
+            if tape[cur + 3] != 0u32 { return 2u32; }
+            let ptr_r = unalias(tape, tape[cur + 1]);
+            if ptr_r < TAPE_FIRST_ROW || span_ptr_is_nonlocal_pure(tape, ptr_r) { continue; }
+            return 0u32;
+        }
+        if op == OP_REBRAND {
+            if nominal_ref(tape[cur + 6]) { return 0u32; }
+            if sp < stk.length { stk[sp] = tape[cur + 1]; } else { stk.push(tape[cur + 1]); }
+            sp = sp + 1u32;
+            continue;
+        }
+        if op == OP_SELECT {
+            if sp + 2u32 > 16u32 { return 0u32; }
+            if sp < stk.length { stk[sp] = tape[cur + 1]; } else { stk.push(tape[cur + 1]); }
+            sp = sp + 1u32;
+            if sp < stk.length { stk[sp] = tape[cur + 2]; } else { stk.push(tape[cur + 2]); }
+            sp = sp + 1u32;
+            continue;
+        }
+        if op == OP_PHI {
+            var mv = tape[cur + 1];
+            if mv == 0u32 { return 0u32; }
+            var mcnt = 0u32;
+            while mv != 0u32 && mcnt < 6u32 {
+                invariant mcnt <= 6u32
+                decreases 6u32 - mcnt
+                let src = unalias(tape, tape[mv + 1]);
+                if src != cur {
+                    if sp >= 16u32 { return 0u32; }
+                    if sp < stk.length { stk[sp] = src; } else { stk.push(src); }
+                    sp = sp + 1u32;
+                }
+                mv = tape[mv + 5];
+                mcnt = mcnt + 1u32;
+            }
+            if mv != 0u32 { return 0u32; }
+            continue;
+        }
+        return 0u32;
+    }
+    if sp > 0u32 { return 0u32; }
+    1u32
+}
+
+// Incrementally advance the cached taint bitset across new rows `[cache_end .. end)`.
+// Returns `true` if the bitset remains an exact fixed point, or `false` if a full rebuild is required.
+local fn local_span_cache_advance(tape: Words, module: Words, tbl: U32, cache_end: U32, n_rows: U32) -> Bool {
+    let end = tape.length;
+    if cache_end > end { return false; }
+    var row = cache_end;
+    while end - row >= TAPE_STRIDE {
+        invariant row <= end
+        decreases end - row
+        let op = tape[row];
+        let ri = row / TAPE_STRIDE;
+        if op == OP_SPAN_MAKE && tape[row + 3] != 0u32 {
+            return false;
+        }
+        if op == OP_ALIAS || op == OP_REBRAND || op == OP_OBJECT_COPY || op == OP_OBJECT_SLICE ||
+            op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE ||
+            op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_SPAN_MAKE ||
+            op == OP_I64_ADD || op == OP_I32_ADD || op == OP_BLACK_BOX || op == OP_CALL_RESULT {
+            let s = unalias(tape, tape[row + 1]);
+            if s >= TAPE_FIRST_ROW && s < end {
+                let si = s / TAPE_STRIDE;
+                if si < n_rows && ri < n_rows && local_span_cache_get(module, tbl, si) {
+                    local_span_cache_set(module, tbl, ri);
+                }
+            }
+        } else if op == OP_U32_PAIR || op == OP_SELECT {
+            let s1 = unalias(tape, tape[row + 1]);
+            let s2 = unalias(tape, tape[row + 2]);
+            var t = false;
+            if s1 >= TAPE_FIRST_ROW && s1 < end {
+                let i1 = s1 / TAPE_STRIDE;
+                if i1 < n_rows && local_span_cache_get(module, tbl, i1) { t = true; }
+            }
+            if !t && s2 >= TAPE_FIRST_ROW && s2 < end {
+                let i2 = s2 / TAPE_STRIDE;
+                if i2 < n_rows && local_span_cache_get(module, tbl, i2) { t = true; }
+            }
+            if t && ri < n_rows { local_span_cache_set(module, tbl, ri); }
+        } else if op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION {
+            let dst = unalias(tape, tape[row + 1]);
+            let src = unalias(tape, tape[row + 2]);
+            if dst >= TAPE_FIRST_ROW && dst < end && src >= TAPE_FIRST_ROW && src < end {
+                let di = dst / TAPE_STRIDE;
+                let si = src / TAPE_STRIDE;
+                if di < n_rows && si < n_rows &&
+                    local_span_cache_get(module, tbl, si) && !local_span_cache_get(module, tbl, di) {
+                    return false;
+                }
+            }
+        } else if op == OP_EDGE_MOVE {
+            let src = unalias(tape, tape[row + 1]);
+            let dst = tape[row + 6];
+            if src >= TAPE_FIRST_ROW && src < end && dst >= TAPE_FIRST_ROW && dst < end {
+                let si = src / TAPE_STRIDE;
+                let di = dst / TAPE_STRIDE;
+                if si < n_rows && di < n_rows &&
+                    local_span_cache_get(module, tbl, si) && !local_span_cache_get(module, tbl, di) {
+                    return false;
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let args = tape[row + 2];
+            if (svc == SVC_ARRAY_PUSH_WORDS || svc == SVC_ARRAY_SET_WORDS || svc == SVC_ARRAY_GET_WORDS) && args != 0 {
+                let a0 = unalias(tape, tape[args + 1]);
+                let l1 = tape[args + 2];
+                let l2 = if l1 != 0 { tape[l1 + 2] } else { 0u32 };
+                let a_src = if svc == SVC_ARRAY_PUSH_WORDS {
+                    if l1 != 0 { unalias(tape, tape[l1 + 1]) } else { 0u32 }
+                } else {
+                    if l2 != 0 { unalias(tape, tape[l2 + 1]) } else { 0u32 }
+                };
+                if a0 >= TAPE_FIRST_ROW && a0 < end && a_src >= TAPE_FIRST_ROW && a_src < end {
+                    let i0 = a0 / TAPE_STRIDE;
+                    let isrc = a_src / TAPE_STRIDE;
+                    if i0 < n_rows && isrc < n_rows {
+                        if svc == SVC_ARRAY_GET_WORDS {
+                            if local_span_cache_get(module, tbl, i0) && !local_span_cache_get(module, tbl, isrc) { return false; }
+                        } else {
+                            if local_span_cache_get(module, tbl, isrc) && !local_span_cache_get(module, tbl, i0) { return false; }
+                        }
+                    }
+                }
+            } else if (svc == SVC_REF_SET32 || svc == SVC_REF_SET64) && args != 0 {
+                let dst_r = unalias(tape, tape[args + 1]);
+                let l1 = tape[args + 2];
+                let val_r = if l1 != 0 { unalias(tape, tape[l1 + 1]) } else { 0u32 };
+                if val_r >= TAPE_FIRST_ROW && val_r < end && dst_r >= TAPE_FIRST_ROW && dst_r < end {
+                    let vi = val_r / TAPE_STRIDE;
+                    let di = dst_r / TAPE_STRIDE;
+                    if vi < n_rows && di < n_rows &&
+                        local_span_cache_get(module, tbl, vi) && !local_span_cache_get(module, tbl, di) {
+                        return false;
+                    }
+                }
+            } else if (svc == SVC_REF_GET32 || svc == SVC_REF_GET64) && args != 0 {
+                let src_r = unalias(tape, tape[args + 1]);
+                if src_r >= TAPE_FIRST_ROW && src_r < end {
+                    let si = src_r / TAPE_STRIDE;
+                    if si < n_rows && ri < n_rows && local_span_cache_get(module, tbl, si) {
+                        local_span_cache_set(module, tbl, ri);
+                    }
+                }
+            } else if (svc == SVC_ARRAY_BORROW || svc == SVC_VIEW_OPEN || svc == SVC_ARRAY_REF) && args != 0 {
+                let own = unalias(tape, tape[args + 1]);
+                let rty = tape[row + 6];
+                if own >= TAPE_FIRST_ROW && own < end && type_can_contain_str_view(module, rty, 0) {
+                    let oi = own / TAPE_STRIDE;
+                    if oi < n_rows && ri < n_rows && local_span_cache_get(module, tbl, oi) {
+                        local_span_cache_set(module, tbl, ri);
+                    }
+                }
+            }
+        } else if op == OP_CALL && tape[row + 2] != 0 {
+            let callee_row = tape[row + 1];
+            let cty = if callee_row != 0 { module[callee_row + MOD_FN_RETURN_TYPE] } else { tape[row + 6] };
+            let ret_has_sv = type_can_contain_str_view(module, cty, 0);
+            var has_ref_sv = false;
+            var hub_tainted = false;
+            var last_arg = 0u32;
+            var chk = tape[row + 2];
+            while chk != 0u32 {
+                let av = unalias(tape, tape[chk + 1]);
+                last_arg = av;
+                if av >= TAPE_FIRST_ROW && av < end {
+                    let aty = tape[av + 6];
+                    if !ret_has_sv && (nominal_ref(aty) || array_view(aty)) && type_can_contain_str_view(module, aty, 0) {
+                        has_ref_sv = true;
+                    }
+                    if !hub_tainted {
+                        if str_view_borrow_is_local(tape, av) {
+                            hub_tainted = true;
+                        } else {
+                            let ai = av / TAPE_STRIDE;
+                            if ai < n_rows && local_span_cache_get(module, tbl, ai) { hub_tainted = true; }
+                        }
+                    }
+                }
+                chk = tape[chk + 2];
+            }
+            if hub_tainted && (ret_has_sv || has_ref_sv) {
+                if ret_has_sv {
+                    if ri < n_rows { local_span_cache_set(module, tbl, ri); }
+                    if (is_aggregate_repr(module, cty) || repr_type(module, cty) == TY_STR_VIEW) &&
+                        (callee_row == 0 || !fn_uses_multi_ret(module, callee_row)) &&
+                        last_arg >= TAPE_FIRST_ROW && last_arg < end {
+                        let li = last_arg / TAPE_STRIDE;
+                        if li < n_rows && !local_span_cache_get(module, tbl, li) { return false; }
+                    }
+                }
+                var link = tape[row + 2];
+                while link != 0u32 {
+                    let av = unalias(tape, tape[link + 1]);
+                    if av >= TAPE_FIRST_ROW && av < end {
+                        let aty = tape[av + 6];
+                        if (nominal_ref(aty) || array_view(aty)) && type_can_contain_str_view(module, aty, 0) {
+                            let ai = av / TAPE_STRIDE;
+                            if ai < n_rows && !local_span_cache_get(module, tbl, ai) { return false; }
+                        }
+                    }
+                    link = tape[link + 2];
+                }
+            }
+        }
+        row = row + TAPE_STRIDE;
+    }
+    true
+}
+
 fn value_has_local_span(tape: Words, module: Words, root: U32) -> Bool {
     if root < TAPE_FIRST_ROW { return false; }
     if span_is_local(tape, root) { return true; }
@@ -964,11 +1262,42 @@ fn value_has_local_span(tape: Words, module: Words, root: U32) -> Bool {
             if all_pure && mv == 0u32 { return false; }
         }
     }
+    if (ur_op == OP_REBRAND || ur_op == OP_SELECT || ur_op == OP_PHI) &&
+        (ur_ty == TY_STR_VIEW || repr_type(module, ur_ty) == TY_STR_VIEW) {
+        let fast = str_view_ssa_fast_check(tape, module, ur0);
+        if fast != 0u32 { return fast == 2u32; }
+    }
     if !type_can_contain_str_view(module, ur_ty, 0) { return false; }
     if end < TAPE_FIRST_ROW { return false; }
     let n_rows = end / TAPE_STRIDE;
     let ur_idx = ur0 / TAPE_STRIDE;
     if ur_idx >= n_rows { return false; }
+    let use_cache = (tape[6] & TAPE_FLAG_IN_PROOF_EXPR) == 0u32;
+    let hdr = if use_cache { module_aux_hdr(module) } else { 0u32 };
+    let cur_gen = if hdr != 0u32 { module[module_info(module) + MOD_INFO_BINDING_GEN] } else { 0u32 };
+    if hdr != 0u32 && cur_gen != 0u32 && module[hdr + AUX_SPAN_CACHE_GEN] == cur_gen {
+        let cache_end = module[hdr + AUX_SPAN_CACHE_END];
+        if cache_end >= TAPE_FIRST_ROW && cache_end <= end {
+            let old_n = cache_end / TAPE_STRIDE;
+            let keep_w = (old_n >> 5u32) + 1u32;
+            let tbl = local_span_cache_ensure(module, hdr, n_rows, keep_w);
+            if tbl != 0u32 {
+                if cache_end == end {
+                    return local_span_cache_get(module, tbl, ur_idx);
+                }
+                // Clear trailing bits of the last kept word above old_n before incremental scan.
+                let tail_bit = old_n & 31u32;
+                if tail_bit != 0u32 {
+                    let keep_mask = (1u32 << tail_bit) - 1u32;
+                    module[tbl + (old_n >> 5u32)] = module[tbl + (old_n >> 5u32)] & keep_mask;
+                }
+                if local_span_cache_advance(tape, module, tbl, cache_end, n_rows) {
+                    module[hdr + AUX_SPAN_CACHE_END] = end;
+                    return local_span_cache_get(module, tbl, ur_idx);
+                }
+            }
+        }
+    }
     let tbuf: Array<U32> = [];
     let hbuf: Array<U32> = [];
     let ebuf: Array<U32> = [0, 0];
@@ -1148,11 +1477,11 @@ fn value_has_local_span(tape: Words, module: Words, root: U32) -> Bool {
                 }
             }
         }
-        if tainted[ur_idx] != 0u32 { return true; }
+        if !use_cache && tainted[ur_idx] != 0u32 { return true; }
         row = row + TAPE_STRIDE;
     }
     var wi = 0u32;
-    while wi < work.length && tainted[ur_idx] == 0u32 {
+    while wi < work.length && (use_cache || tainted[ur_idx] == 0u32) {
         let u = work[wi];
         wi = wi + 1u32;
         var e = head[u];
@@ -1163,6 +1492,20 @@ fn value_has_local_span(tape: Words, module: Words, root: U32) -> Bool {
                 work.push(dst);
             }
             e = edges[e + 1u32];
+        }
+    }
+    if hdr != 0u32 && cur_gen != 0u32 {
+        let tbl = local_span_cache_ensure(module, hdr, n_rows, 0u32);
+        if tbl != 0u32 {
+            var ti = 0u32;
+            while ti < n_rows {
+                invariant ti <= n_rows
+                decreases n_rows - ti
+                if tainted[ti] != 0u32 { local_span_cache_set(module, tbl, ti); }
+                ti = ti + 1u32;
+            }
+            module[hdr + AUX_SPAN_CACHE_GEN] = cur_gen;
+            module[hdr + AUX_SPAN_CACHE_END] = end;
         }
     }
     tainted[ur_idx] != 0u32
