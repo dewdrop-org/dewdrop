@@ -5038,6 +5038,912 @@ export fn main() -> U32 {
     print("  [ok] adversarial TCB forged-proof-tape tests passed (208/208 valid & forged tapes across all 26 PCHK_ERR_* codes verified)")
 
 
+def check_adversarial_lean_kcore_tcb(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    _ = compiler
+    harness_w4 = tmp / "tcb_forged_wave4_kcore.dew"
+    harness_w4.write_text(
+        _TCB_HARNESS_PREAMBLE
+        + """
+fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    let r = t.length;
+    t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
+    r
+}
+
+fn push_row4(t: &Array<U32>, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    let r = t.length;
+    t.push(op); t.push(a); t.push(b); t.push(c); t.push(0u32); t.push(0u32); t.push(ty);
+    r
+}
+
+fn push_b(buf: &Array<U32>, val: U64) -> Unit {
+    buf.push(u32_low(val));
+    buf.push(u32_high(val));
+}
+
+fn b_pos(v: U64) -> U64 { U64_SIGN_BIT + v }
+fn b_neg(v: U64) -> U64 { U64_SIGN_BIT - v }
+
+// ============================================================================
+// Category 1: Direct `pchk_verify_farkas_cert` tests (17 cases)
+// ============================================================================
+
+// F1: valid 2-var Farkas refutation (x+y<=5, x-y<=3, -2x<=-9; mults=[1,1,1] => 0<=-1)
+fn run_f01_valid_2var() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(5u64));
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_pos(3u64));
+    push_b(&ineqs, b_neg(2u64)); push_b(&ineqs, U64_SIGN_BIT); push_b(&ineqs, b_neg(9u64));
+    let mults: Array<U32> = [1u32, 1u32, 1u32];
+    if !pchk_verify_farkas_cert(&ineqs, 3u32, 2u32, 6u32, &mults) { return 1u32; }
+    0u32
+}
+
+// F2: valid 4-var Farkas chain (a-b<=0, b-c<=0, c-d<=0, d-a<=-1; mults=[1,1,1,1])
+fn run_f02_valid_4var() -> U32 {
+    let ineqs: Array<U32> = [];
+    let z = U64_SIGN_BIT;
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z);
+    push_b(&ineqs, z); push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, z); push_b(&ineqs, z);
+    push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, z);
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64));
+    let mults: Array<U32> = [1u32, 1u32, 1u32, 1u32];
+    if !pchk_verify_farkas_cert(&ineqs, 4u32, 4u32, 10u32, &mults) { return 2u32; }
+    0u32
+}
+
+// F3: valid 6-var weighted cycle (x_i+x_{i+1}<=10, -(sum x_i)<=-31; mults=[1,1,1,1,1,1,2] => 0<=-2)
+fn run_f03_valid_6var() -> U32 {
+    let ineqs: Array<U32> = [];
+    let z = U64_SIGN_BIT;
+    let p1 = b_pos(1u64);
+    let m1 = b_neg(1u64);
+    push_b(&ineqs, p1); push_b(&ineqs, p1); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, b_pos(10u64));
+    push_b(&ineqs, z); push_b(&ineqs, p1); push_b(&ineqs, p1); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, b_pos(10u64));
+    push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, p1); push_b(&ineqs, p1); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, b_pos(10u64));
+    push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, p1); push_b(&ineqs, p1); push_b(&ineqs, z); push_b(&ineqs, b_pos(10u64));
+    push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, p1); push_b(&ineqs, p1); push_b(&ineqs, b_pos(10u64));
+    push_b(&ineqs, p1); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, z); push_b(&ineqs, p1); push_b(&ineqs, b_pos(10u64));
+    push_b(&ineqs, m1); push_b(&ineqs, m1); push_b(&ineqs, m1); push_b(&ineqs, m1); push_b(&ineqs, m1); push_b(&ineqs, m1); push_b(&ineqs, b_neg(31u64));
+    let mults: Array<U32> = [1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 2u32];
+    if !pchk_verify_farkas_cert(&ineqs, 7u32, 6u32, 14u32, &mults) { return 3u32; }
+    0u32
+}
+
+// F4: valid Farkas with zero-weighted unused row
+fn run_f04_valid_unused_row() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(4u64));
+    push_b(&ineqs, b_pos(99u64)); push_b(&ineqs, b_pos(999u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(5u64));
+    let mults: Array<U32> = [1u32, 0u32, 1u32];
+    if !pchk_verify_farkas_cert(&ineqs, 3u32, 1u32, 4u32, &mults) { return 4u32; }
+    0u32
+}
+
+// F5: valid Farkas in padded PTAC_LIN_ROW_STRIDE=66 layout
+fn run_f05_valid_stride66() -> U32 {
+    let ineqs: Array<U32> = [];
+    var r = 0u32;
+    while r < 2u32 {
+        var c = 0u32;
+        while c < 33u32 {
+            push_b(&ineqs, U64_SIGN_BIT);
+            c = c + 1u32;
+        }
+        r = r + 1u32;
+    }
+    // row 0: 2*x <= 4 ; row 1: -x <= -3 ; mults = [1, 2] => 0 <= -2
+    let p2 = b_pos(2u64); ineqs[0] = u32_low(p2); ineqs[1] = u32_high(p2);
+    let r0 = b_pos(4u64); ineqs[64] = u32_low(r0); ineqs[65] = u32_high(r0);
+    let m1 = b_neg(1u64); ineqs[66] = u32_low(m1); ineqs[67] = u32_high(m1);
+    let r1 = b_neg(3u64); ineqs[130] = u32_low(r1); ineqs[131] = u32_high(r1);
+    let mults: Array<U32> = [1u32, 2u32];
+    if !pchk_verify_farkas_cert(&ineqs, 2u32, 2u32, 66u32, &mults) { return 5u32; }
+    0u32
+}
+
+// F6: forged negative (0xFFFFFFFF) multiplier -> REJECT
+fn run_f06_forged_neg_mult() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(2u64));
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(5u64));
+    let mults: Array<U32> = [1u32, U32_MAX];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 6u32; }
+    0u32
+}
+
+// F7: forged overflow (> 1_000_000) multiplier -> REJECT
+fn run_f07_forged_overflow_mult() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(1u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(2u64));
+    let mults: Array<U32> = [1000001u32, 1000001u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 7u32; }
+    0u32
+}
+
+// F8: forged all-zero multipliers -> REJECT
+fn run_f08_forged_all_zero() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(1u64));
+    let mults: Array<U32> = [0u32, 0u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 8u32; }
+    0u32
+}
+
+// F9: forged non-cancelling variable column -> REJECT
+fn run_f09_forged_non_cancel_col() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(2u64)); push_b(&ineqs, b_pos(1u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(5u64));
+    let mults: Array<U32> = [1u32, 1u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 9u32; }
+    0u32
+}
+
+// F10: forged RHS == 0 (0 <= 0 is NOT a contradiction) -> REJECT
+fn run_f10_forged_rhs_zero() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(5u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(5u64));
+    let mults: Array<U32> = [1u32, 1u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 10u32; }
+    0u32
+}
+
+// F11: forged RHS > 0 (0 <= 1 is NOT a contradiction) -> REJECT
+fn run_f11_forged_rhs_pos() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(6u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(5u64));
+    let mults: Array<U32> = [1u32, 1u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 11u32; }
+    0u32
+}
+
+// F12: forged truncated mults -> REJECT
+fn run_f12_forged_trunc_mults() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(1u64));
+    push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_neg(2u64));
+    let mults: Array<U32> = [1u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 12u32; }
+    0u32
+}
+
+// F13: forged truncated ineqs -> REJECT
+fn run_f13_forged_trunc_ineqs() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(1u64));
+    push_b(&ineqs, b_neg(1u64));
+    let mults: Array<U32> = [1u32, 1u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 13u32; }
+    0u32
+}
+
+// F14: forged n_ineqs == 0 -> REJECT
+fn run_f14_forged_zero_ineqs() -> U32 {
+    let ineqs: Array<U32> = [];
+    let mults: Array<U32> = [1u32];
+    if pchk_verify_farkas_cert(&ineqs, 0u32, 1u32, 4u32, &mults) { return 14u32; }
+    0u32
+}
+
+// F15: forged n_vars > 32 -> REJECT
+fn run_f15_forged_nvars_gt32() -> U32 {
+    let ineqs: Array<U32> = [];
+    var k = 0u32;
+    while k < 140u32 { ineqs.push(0u32); k = k + 1u32; }
+    let mults: Array<U32> = [1u32];
+    if pchk_verify_farkas_cert(&ineqs, 1u32, 33u32, 68u32, &mults) { return 15u32; }
+    0u32
+}
+
+// F16: forged single-bit corruption in coeff -> REJECT
+fn run_f16_forged_single_bit_corrupt() -> U32 {
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_pos(5u64));
+    push_b(&ineqs, b_pos(1u64)); push_b(&ineqs, b_neg(1u64)); push_b(&ineqs, b_pos(3u64));
+    push_b(&ineqs, b_neg(2u64)); push_b(&ineqs, U64_SIGN_BIT); push_b(&ineqs, b_neg(9u64));
+    ineqs[2] = ineqs[2] ^ 1u32;
+    let mults: Array<U32> = [1u32, 1u32, 1u32];
+    if pchk_verify_farkas_cert(&ineqs, 3u32, 2u32, 6u32, &mults) { return 16u32; }
+    0u32
+}
+
+// F17: forged biased-I64 arithmetic overflow (2^62 * 3) -> REJECT
+fn run_f17_forged_i64_overflow() -> U32 {
+    let big = 0x4000_0000_0000_0000u64;
+    let ineqs: Array<U32> = [];
+    push_b(&ineqs, b_pos(big)); push_b(&ineqs, b_neg(1u64));
+    push_b(&ineqs, b_neg(big)); push_b(&ineqs, b_neg(1u64));
+    let mults: Array<U32> = [3u32, 3u32];
+    if pchk_verify_farkas_cert(&ineqs, 2u32, 1u32, 4u32, &mults) { return 17u32; }
+    0u32
+}
+
+// ============================================================================
+// Category 2: Direct `pchk_verify_ring_poly_eq` tests (12 cases)
+// ============================================================================
+
+fn push_term2(buf: &Array<U32>, c: U64, e0: U32, e1: U32) -> Unit {
+    push_b(buf, c);
+    buf.push(e0);
+    buf.push(e1);
+}
+
+// R1: valid empty zero polynomial (0 == 0)
+fn run_r01_valid_empty() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    if !pchk_verify_ring_poly_eq(&a, 0u32, &b, 0u32, 4u32) { return 21u32; }
+    0u32
+}
+
+// R2: valid canonical 2-var sparse poly with biased-I64 coeffs
+fn run_r02_valid_canonical_2var() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(3u64), 2u32, 0u32);
+    push_term2(&a, b_pos(2u64), 1u32, 1u32);
+    push_term2(&a, b_neg(5u64), 0u32, 2u32);
+    push_term2(&b, b_pos(3u64), 2u32, 0u32);
+    push_term2(&b, b_pos(2u64), 1u32, 1u32);
+    push_term2(&b, b_neg(5u64), 0u32, 2u32);
+    if !pchk_verify_ring_poly_eq(&a, 3u32, &b, 3u32, 4u32) { return 22u32; }
+    0u32
+}
+
+// R3: valid canonical 4-var sparse poly with raw nonzero coeffs
+fn run_r03_valid_canonical_4var() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_b(&a, 7u64); a.push(2u32); a.push(0u32); a.push(1u32); a.push(0u32);
+    push_b(&a, 4u64); a.push(1u32); a.push(3u32); a.push(0u32); a.push(0u32);
+    push_b(&a, 9u64); a.push(0u32); a.push(0u32); a.push(0u32); a.push(1u32);
+    push_b(&b, 7u64); b.push(2u32); b.push(0u32); b.push(1u32); b.push(0u32);
+    push_b(&b, 4u64); b.push(1u32); b.push(3u32); b.push(0u32); b.push(0u32);
+    push_b(&b, 9u64); b.push(0u32); b.push(0u32); b.push(0u32); b.push(1u32);
+    if !pchk_verify_ring_poly_eq(&a, 3u32, &b, 3u32, 6u32) { return 23u32; }
+    0u32
+}
+
+// R4: forged mismatched coeff -> REJECT
+fn run_r04_forged_coeff_mismatch() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(3u64), 2u32, 0u32);
+    push_term2(&b, b_pos(4u64), 2u32, 0u32);
+    if pchk_verify_ring_poly_eq(&a, 1u32, &b, 1u32, 4u32) { return 24u32; }
+    0u32
+}
+
+// R5: forged swapped exponents -> REJECT
+fn run_r05_forged_swapped_exps() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(5u64), 2u32, 1u32);
+    push_term2(&b, b_pos(5u64), 1u32, 2u32);
+    if pchk_verify_ring_poly_eq(&a, 1u32, &b, 1u32, 4u32) { return 25u32; }
+    0u32
+}
+
+// R6: forged unsorted terms (ascending instead of descending lex) -> REJECT
+fn run_r06_forged_unsorted() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(1u64), 0u32, 2u32);
+    push_term2(&a, b_pos(1u64), 2u32, 0u32);
+    push_term2(&b, b_pos(1u64), 0u32, 2u32);
+    push_term2(&b, b_pos(1u64), 2u32, 0u32);
+    if pchk_verify_ring_poly_eq(&a, 2u32, &b, 2u32, 4u32) { return 26u32; }
+    0u32
+}
+
+// R7: forged duplicate monomial -> REJECT
+fn run_r07_forged_dup_monomial() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(2u64), 1u32, 1u32);
+    push_term2(&a, b_pos(2u64), 1u32, 1u32);
+    push_term2(&b, b_pos(2u64), 1u32, 1u32);
+    push_term2(&b, b_pos(2u64), 1u32, 1u32);
+    if pchk_verify_ring_poly_eq(&a, 2u32, &b, 2u32, 4u32) { return 27u32; }
+    0u32
+}
+
+// R8: forged zero-coeff term (raw 0u64) -> REJECT
+fn run_r08_forged_zero_raw() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, 0u64, 1u32, 0u32);
+    push_term2(&b, 0u64, 1u32, 0u32);
+    if pchk_verify_ring_poly_eq(&a, 1u32, &b, 1u32, 4u32) { return 28u32; }
+    0u32
+}
+
+// R9: forged zero-coeff term (biased U64_SIGN_BIT) -> REJECT
+fn run_r09_forged_zero_biased() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, U64_SIGN_BIT, 1u32, 0u32);
+    push_term2(&b, U64_SIGN_BIT, 1u32, 0u32);
+    if pchk_verify_ring_poly_eq(&a, 1u32, &b, 1u32, 4u32) { return 29u32; }
+    0u32
+}
+
+// R10: forged extra trailing term -> REJECT
+fn run_r10_forged_extra_trailing() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(1u64), 2u32, 0u32);
+    push_term2(&a, b_pos(1u64), 0u32, 0u32);
+    push_term2(&b, b_pos(1u64), 2u32, 0u32);
+    if pchk_verify_ring_poly_eq(&a, 1u32, &b, 1u32, 4u32) { return 30u32; }
+    0u32
+}
+
+// R11: forged mismatched count -> REJECT
+fn run_r11_forged_wrong_count() -> U32 {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    push_term2(&a, b_pos(1u64), 2u32, 0u32);
+    push_term2(&a, b_pos(1u64), 0u32, 0u32);
+    push_term2(&b, b_pos(1u64), 2u32, 0u32);
+    if pchk_verify_ring_poly_eq(&a, 2u32, &b, 1u32, 4u32) { return 31u32; }
+    0u32
+}
+
+// R12: forged bad stride (< 3) -> REJECT
+fn run_r12_forged_bad_stride() -> U32 {
+    let a: Array<U32> = [1u32, 0u32];
+    let b: Array<U32> = [1u32, 0u32];
+    if pchk_verify_ring_poly_eq(&a, 1u32, &b, 1u32, 2u32) { return 32u32; }
+    0u32
+}
+
+// ============================================================================
+// Category 3: Proof-tape tests for PF_LINEAR_CERT, PF_RING_CERT, PF_CONG, PF_MATH_AXIOM (18 cases)
+// ============================================================================
+
+// T1: valid PF_LINEAR_CERT OP_MATH_NAT_SUB monotonicity (a ∸ b <= a on TY_MATH_NAT)
+fn run_t01_valid_nat_sub_le(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
+    let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_LE, sub_ab, a, 0u32, 0u32);
+    push_step(&pt, PF_LINEAR_CERT, f0, U32_MAX, U32_MAX);
+    if !proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_OK { return 41u32; }
+    0u32
+}
+
+// T2: valid PF_LINEAR_CERT PFACT_MATH_NONNEG for NAT_SUB/DIV/MOD/POW on TY_MATH_NAT and proven TY_MATH_INT
+fn run_t02_valid_math_nonneg_ops(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
+    let ns = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
+    let nd = push_row(&t, OP_MATH_DIV, a, b, TY_MATH_NAT);
+    let nm = push_row(&t, OP_MATH_MOD, a, b, TY_MATH_NAT);
+    let np = push_row(&t, OP_MATH_POW, a, b, TY_MATH_NAT);
+    let c3 = push_row4(&t, OP_MATH_CONST, 3u32, 0u32, 0u32, TY_MATH_INT);
+    let c2 = push_row4(&t, OP_MATH_CONST, 2u32, 0u32, 0u32, TY_MATH_INT);
+    let idiv = push_row(&t, OP_MATH_DIV, c3, c2, TY_MATH_INT);
+    let ipow = push_row(&t, OP_MATH_POW, c3, c2, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_MATH_NONNEG, ns, 0u32, 0u32, 0u32);
+    let f1 = mk_fact(&ft, PFACT_MATH_NONNEG, nd, 0u32, 0u32, 0u32);
+    let f2 = mk_fact(&ft, PFACT_MATH_NONNEG, nm, 0u32, 0u32, 0u32);
+    let f3 = mk_fact(&ft, PFACT_MATH_NONNEG, np, 0u32, 0u32, 0u32);
+    let fc3 = mk_fact(&ft, PFACT_MATH_NONNEG, c3, 0u32, 0u32, 0u32);
+    let fc2 = mk_fact(&ft, PFACT_MATH_NONNEG, c2, 0u32, 0u32, 0u32);
+    let f4 = mk_fact(&ft, PFACT_MATH_NONNEG, idiv, 0u32, 0u32, 0u32);
+    let f5 = mk_fact(&ft, PFACT_MATH_NONNEG, ipow, 0u32, 0u32, 0u32);
+    push_step(&pt, PF_LINEAR_CERT, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_LINEAR_CERT, f1, U32_MAX, U32_MAX);
+    push_step(&pt, PF_LINEAR_CERT, f2, U32_MAX, U32_MAX);
+    push_step(&pt, PF_LINEAR_CERT, f3, U32_MAX, U32_MAX);
+    push_step(&pt, PF_MATH_AXIOM, fc3, U32_MAX, U32_MAX);
+    push_step(&pt, PF_MATH_AXIOM, fc2, U32_MAX, U32_MAX);
+    push_step(&pt, PF_LINEAR_CERT, f4, fc3, fc2);
+    push_step(&pt, PF_LINEAR_CERT, f5, fc3, fc2);
+    if !proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_OK { return 42u32; }
+    0u32
+}
+
+// T3: valid PF_RING_CERT algebraic cancellation on I32 and MathInt
+fn run_t03_valid_ring_cancel(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I32);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_I32);
+    let ab = push_row(&t, OP_I32_ADD, a, b, TY_I32);
+    let abb = push_row(&t, OP_I32_SUB, ab, b, TY_I32);
+    let asb = push_row(&t, OP_I32_SUB, a, b, TY_I32);
+    let asbb = push_row(&t, OP_I32_ADD, asb, b, TY_I32);
+    let x = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
+    let y = push_row(&t, OP_PARAM, 3u32, 0u32, TY_MATH_INT);
+    let z0 = push_row4(&t, OP_MATH_CONST, 0u32, 0u32, 0u32, TY_MATH_INT);
+    let o1 = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_INT);
+    let xy = push_row(&t, OP_MATH_ADD, x, y, TY_MATH_INT);
+    let xyy = push_row(&t, OP_MATH_SUB, xy, y, TY_MATH_INT);
+    let xsy = push_row(&t, OP_MATH_SUB, x, y, TY_MATH_INT);
+    let xsyy = push_row(&t, OP_MATH_ADD, xsy, y, TY_MATH_INT);
+    let xz = push_row(&t, OP_MATH_ADD, x, z0, TY_MATH_INT);
+    let x1 = push_row(&t, OP_MATH_MUL, x, o1, TY_MATH_INT);
+    let xm0 = push_row(&t, OP_MATH_MUL, x, z0, TY_MATH_INT);
+    let xsz = push_row(&t, OP_MATH_SUB, x, z0, TY_MATH_INT);
+    let xsx = push_row(&t, OP_MATH_SUB, x, x, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, abb, a, 0u32, 0u32);
+    let f1 = mk_fact(&ft, PFACT_REL_EQ, asbb, a, 0u32, 0u32);
+    let f2 = mk_fact(&ft, PFACT_REL_EQ, xyy, x, 0u32, 0u32);
+    let f3 = mk_fact(&ft, PFACT_REL_EQ, xsyy, x, 0u32, 0u32);
+    let f4 = mk_fact(&ft, PFACT_REL_EQ, xz, x, 0u32, 0u32);
+    let f5 = mk_fact(&ft, PFACT_REL_EQ, x1, x, 0u32, 0u32);
+    let f6 = mk_fact(&ft, PFACT_REL_EQ, xm0, z0, 0u32, 0u32);
+    let f7 = mk_fact(&ft, PFACT_REL_EQ, xsz, x, 0u32, 0u32);
+    let f8 = mk_fact(&ft, PFACT_REL_EQ, xsx, z0, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f1, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f2, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f3, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f4, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f5, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f6, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f7, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f8, U32_MAX, U32_MAX);
+    if !proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_OK { return 43u32; }
+    0u32
+}
+
+// T4: valid PF_RING_CERT sound Nat.sub identities (a ∸ 0 == a, a ∸ a == 0, (a + b) ∸ b == a)
+fn run_t04_valid_ring_nat_sub(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
+    let z0 = push_row4(&t, OP_MATH_CONST, 0u32, 0u32, 0u32, TY_MATH_NAT);
+    let az = push_row(&t, OP_MATH_NAT_SUB, a, z0, TY_MATH_NAT);
+    let aa = push_row(&t, OP_MATH_NAT_SUB, a, a, TY_MATH_NAT);
+    let ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_NAT);
+    let abb = push_row(&t, OP_MATH_NAT_SUB, ab, b, TY_MATH_NAT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, az, a, 0u32, 0u32);
+    let f1 = mk_fact(&ft, PFACT_REL_EQ, aa, z0, 0u32, 0u32);
+    let f2 = mk_fact(&ft, PFACT_REL_EQ, abb, a, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, f0, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f1, U32_MAX, U32_MAX);
+    push_step(&pt, PF_RING_CERT, f2, U32_MAX, U32_MAX);
+    if !proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_OK { return 44u32; }
+    0u32
+}
+
+// T5: valid PF_CONG on OP_MATH_ADD/SUB/MUL/DIV/MOD/POW/NAT_SUB from K_CORE PFACT_REL_EQ
+fn run_t05_valid_cong_math_ops(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
+    let ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_INT);
+    let ba = push_row(&t, OP_MATH_ADD, b, a, TY_MATH_INT);
+    let add1 = push_row(&t, OP_MATH_ADD, ab, c, TY_MATH_INT);
+    let add2 = push_row(&t, OP_MATH_ADD, ba, c, TY_MATH_INT);
+    let sub1 = push_row(&t, OP_MATH_SUB, ab, c, TY_MATH_INT);
+    let sub2 = push_row(&t, OP_MATH_SUB, ba, c, TY_MATH_INT);
+    let mul1 = push_row(&t, OP_MATH_MUL, ab, c, TY_MATH_INT);
+    let mul2 = push_row(&t, OP_MATH_MUL, ba, c, TY_MATH_INT);
+    let div1 = push_row(&t, OP_MATH_DIV, ab, c, TY_MATH_INT);
+    let div2 = push_row(&t, OP_MATH_DIV, ba, c, TY_MATH_INT);
+    let mod1 = push_row(&t, OP_MATH_MOD, ab, c, TY_MATH_INT);
+    let mod2 = push_row(&t, OP_MATH_MOD, ba, c, TY_MATH_INT);
+    let pow1 = push_row(&t, OP_MATH_POW, ab, c, TY_MATH_INT);
+    let pow2 = push_row(&t, OP_MATH_POW, ba, c, TY_MATH_INT);
+    let n0 = push_row(&t, OP_PARAM, 3u32, 0u32, TY_MATH_NAT);
+    let n1 = push_row(&t, OP_PARAM, 4u32, 0u32, TY_MATH_NAT);
+    let n01 = push_row(&t, OP_MATH_ADD, n0, n1, TY_MATH_NAT);
+    let n10 = push_row(&t, OP_MATH_ADD, n1, n0, TY_MATH_NAT);
+    let ns1 = push_row(&t, OP_MATH_NAT_SUB, n01, n1, TY_MATH_NAT);
+    let ns2 = push_row(&t, OP_MATH_NAT_SUB, n10, n1, TY_MATH_NAT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let feq = mk_fact(&ft, PFACT_REL_EQ, ab, ba, 0u32, 0u32);
+    let fadd = mk_fact(&ft, PFACT_REL_EQ, add1, add2, 0u32, 0u32);
+    let fsub = mk_fact(&ft, PFACT_REL_EQ, sub1, sub2, 0u32, 0u32);
+    let fmul = mk_fact(&ft, PFACT_REL_EQ, mul1, mul2, 0u32, 0u32);
+    let fdiv = mk_fact(&ft, PFACT_REL_EQ, div1, div2, 0u32, 0u32);
+    let fmod = mk_fact(&ft, PFACT_REL_EQ, mod1, mod2, 0u32, 0u32);
+    let fpow = mk_fact(&ft, PFACT_REL_EQ, pow1, pow2, 0u32, 0u32);
+    let fneq = mk_fact(&ft, PFACT_REL_EQ, n01, n10, 0u32, 0u32);
+    let fns = mk_fact(&ft, PFACT_REL_EQ, ns1, ns2, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, feq, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONG, fadd, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fsub, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fmul, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fdiv, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fmod, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fpow, feq, U32_MAX);
+    push_step(&pt, PF_RING_CERT, fneq, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONG, fns, fneq, U32_MAX);
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) || e6[0] != PCHK_OK || e6[3] != 0u32 {
+        return 45u32;
+    }
+    0u32
+}
+
+// T6: valid PF_CONG on OP_I64_* and OP_SELECT from K_CORE PFACT_REL_EQ
+fn run_t06_valid_cong_i64_and_select(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
+    let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
+    let z = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U64);
+    let p = push_row(&t, OP_PARAM, 3u32, 0u32, TY_BOOL);
+    let xy = push_row(&t, OP_I64_ADD, x, y, TY_U64);
+    let yx = push_row(&t, OP_I64_ADD, y, x, TY_U64);
+    let m1 = push_row(&t, OP_I64_MUL, xy, z, TY_U64);
+    let m2 = push_row(&t, OP_I64_MUL, yx, z, TY_U64);
+    let xr1 = push_row(&t, OP_I64_XOR, xy, z, TY_U64);
+    let xr2 = push_row(&t, OP_I64_XOR, yx, z, TY_U64);
+    let s1 = push_row4(&t, OP_SELECT, xy, z, p, TY_U64);
+    let s2 = push_row4(&t, OP_SELECT, yx, z, p, TY_U64);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let feq = mk_fact(&ft, PFACT_REL_EQ, xy, yx, 0u32, 0u32);
+    let fmul = mk_fact(&ft, PFACT_REL_EQ, m1, m2, 0u32, 0u32);
+    let fxor = mk_fact(&ft, PFACT_REL_EQ, xr1, xr2, 0u32, 0u32);
+    let fsel = mk_fact(&ft, PFACT_REL_EQ, s1, s2, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, feq, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONG, fmul, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fxor, feq, U32_MAX);
+    push_step(&pt, PF_CONG, fsel, feq, U32_MAX);
+    let empty: Array<U32> = [];
+    let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let _ = err;
+    if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &empty, &e6) || e6[0] != PCHK_OK || e6[3] != 0u32 {
+        return 46u32;
+    }
+    0u32
+}
+
+// T7: forged PF_RING_CERT (a ∸ b) + b == a on TY_MATH_NAT -> PCHK_ERR_BAD_RING
+fn run_t07_forged_ring_nat_sub_add(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
+    let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
+    let lhs = push_row(&t, OP_MATH_ADD, sub_ab, b, TY_MATH_NAT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, lhs, a, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_RING { return 47u32; }
+    0u32
+}
+
+// T8: forged PF_LINEAR_CERT OP_MATH_NAT_SUB without TY_MATH_NAT (on TY_MATH_INT) -> PCHK_ERR_BAD_LINEAR
+fn run_t08_forged_linear_nat_sub_non_nat(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_LE, sub_ab, a, 0u32, 0u32);
+    push_step(&pt, PF_LINEAR_CERT, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_LINEAR { return 48u32; }
+    0u32
+}
+
+// T9: forged PF_LINEAR_CERT reversed a <= a ∸ b -> PCHK_ERR_BAD_LINEAR
+fn run_t09_forged_linear_nat_sub_rev(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
+    let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_LE, a, sub_ab, 0u32, 0u32);
+    push_step(&pt, PF_LINEAR_CERT, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_LINEAR { return 49u32; }
+    0u32
+}
+
+// T10: forged PF_LINEAR_CERT PFACT_MATH_NONNEG on TY_MATH_INT OP_MATH_DIV without premises -> PCHK_ERR_BAD_LINEAR
+fn run_t10_forged_linear_nonneg_int_div(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let dv = push_row(&t, OP_MATH_DIV, a, b, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_MATH_NONNEG, dv, 0u32, 0u32, 0u32);
+    push_step(&pt, PF_LINEAR_CERT, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_LINEAR { return 50u32; }
+    0u32
+}
+
+// T11: forged PF_LINEAR_CERT PFACT_MATH_NONNEG on TY_MATH_INT OP_MATH_POW with K_EXT premises -> PCHK_ERR_BAD_LINEAR
+fn run_t11_forged_linear_nonneg_kext(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let pw = push_row(&t, OP_MATH_POW, a, b, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let fa = mk_fact(&ft, PFACT_MATH_NONNEG, a, 0u32, 0u32, 0u32);
+    let fb = mk_fact(&ft, PFACT_MATH_NONNEG, b, 0u32, 0u32, 0u32);
+    let fp = mk_fact(&ft, PFACT_MATH_NONNEG, pw, 0u32, 0u32, 0u32);
+    push_step(&pt, PF_ASSUME_PRE, fa, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, fb, U32_MAX, U32_MAX);
+    push_step(&pt, PF_LINEAR_CERT, fp, fa, fb);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_LINEAR { return 51u32; }
+    0u32
+}
+
+// T12: forged PF_CONG on OP_MATH_ADD with uncertified K_EXT premise -> PCHK_ERR_BAD_CONG
+fn run_t12_forged_cong_math_kext(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
+    let ac = push_row(&t, OP_MATH_ADD, a, c, TY_MATH_INT);
+    let bc = push_row(&t, OP_MATH_ADD, b, c, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_ext = mk_fact(&ft, PFACT_REL_EQ, a, b, 0u32, 0u32);
+    let f_out = mk_fact(&ft, PFACT_REL_EQ, ac, bc, 0u32, 0u32);
+    push_step(&pt, PF_ASSUME_PRE, f_ext, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONG, f_out, f_ext, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONG { return 52u32; }
+    0u32
+}
+
+// T13: forged PF_CONG on OP_SELECT with uncertified K_EXT premise -> PCHK_ERR_BAD_CONG
+fn run_t13_forged_cong_select_kext(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
+    let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U64);
+    let p = push_row(&t, OP_PARAM, 3u32, 0u32, TY_BOOL);
+    let s1 = push_row4(&t, OP_SELECT, a, c, p, TY_U64);
+    let s2 = push_row4(&t, OP_SELECT, b, c, p, TY_U64);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f_ext = mk_fact(&ft, PFACT_REL_EQ, a, b, 0u32, 0u32);
+    let f_out = mk_fact(&ft, PFACT_REL_EQ, s1, s2, 0u32, 0u32);
+    push_step(&pt, PF_ASSUME_PRE, f_ext, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONG, f_out, f_ext, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONG { return 53u32; }
+    0u32
+}
+
+// T14: forged PF_CONG mismatched opcodes (OP_MATH_ADD vs OP_MATH_MUL) -> PCHK_ERR_BAD_CONG
+fn run_t14_forged_cong_mismatched_op(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_INT);
+    let ba = push_row(&t, OP_MATH_ADD, b, a, TY_MATH_INT);
+    let r1 = push_row(&t, OP_MATH_ADD, ab, a, TY_MATH_INT);
+    let r2 = push_row(&t, OP_MATH_MUL, ba, a, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let feq = mk_fact(&ft, PFACT_REL_EQ, ab, ba, 0u32, 0u32);
+    let fout = mk_fact(&ft, PFACT_REL_EQ, r1, r2, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, feq, U32_MAX, U32_MAX);
+    push_step(&pt, PF_CONG, fout, feq, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONG { return 54u32; }
+    0u32
+}
+
+// T15: forged PF_CONG non-commutative OP_MATH_SUB swap -> PCHK_ERR_BAD_CONG
+fn run_t15_forged_cong_math_sub_comm(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let s1 = push_row(&t, OP_MATH_SUB, a, b, TY_MATH_INT);
+    let s2 = push_row(&t, OP_MATH_SUB, b, a, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, s1, s2, 0u32, 0u32);
+    push_step(&pt, PF_CONG, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONG { return 55u32; }
+    0u32
+}
+
+// T16: forged PF_CONG OP_MATH_NAT_SUB typed TY_MATH_INT -> PCHK_ERR_BAD_CONG
+fn run_t16_forged_cong_nat_sub_on_int(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let s1 = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_INT);
+    let s2 = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, s1, s2, 0u32, 0u32);
+    push_step(&pt, PF_CONG, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONG { return 56u32; }
+    0u32
+}
+
+// T17: forged PF_RING_CERT dropped term / wrong operand ((a + b) - c == a) -> PCHK_ERR_BAD_RING
+fn run_t17_forged_ring_dropped_term(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
+    let ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_INT);
+    let abc = push_row(&t, OP_MATH_SUB, ab, c, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, abc, a, 0u32, 0u32);
+    push_step(&pt, PF_RING_CERT, f0, U32_MAX, U32_MAX);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_RING { return 57u32; }
+    0u32
+}
+
+// T18: forged PF_MATH_AXIOM PFACT_MATH_NONNEG on TY_MATH_INT OP_MATH_DIV with K_EXT premise -> PCHK_ERR_BAD_MATH
+fn run_t18_forged_math_axiom_div_kext(err: Words) -> U32 {
+    let t: Array<U32> = [];
+    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
+    let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
+    let dv = push_row(&t, OP_MATH_DIV, a, b, TY_MATH_INT);
+    let ft: Array<U32> = [];
+    let pt: Array<U32> = [];
+    let fa = mk_fact(&ft, PFACT_MATH_NONNEG, a, 0u32, 0u32, 0u32);
+    let fb = mk_fact(&ft, PFACT_MATH_NONNEG, b, 0u32, 0u32, 0u32);
+    let fd = mk_fact(&ft, PFACT_MATH_NONNEG, dv, 0u32, 0u32, 0u32);
+    push_step(&pt, PF_ASSUME_PRE, fa, U32_MAX, U32_MAX);
+    push_step(&pt, PF_ASSUME_PRE, fb, U32_MAX, U32_MAX);
+    push_step(&pt, PF_MATH_AXIOM, fd, fa, fb);
+    if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_MATH { return 58u32; }
+    0u32
+}
+
+export fn main() -> U32 {
+    let err: Array<U32> = [0u32, 0u32];
+    var r = run_f01_valid_2var(); if r != 0u32 { return r; }
+    r = run_f02_valid_4var(); if r != 0u32 { return r; }
+    r = run_f03_valid_6var(); if r != 0u32 { return r; }
+    r = run_f04_valid_unused_row(); if r != 0u32 { return r; }
+    r = run_f05_valid_stride66(); if r != 0u32 { return r; }
+    r = run_f06_forged_neg_mult(); if r != 0u32 { return r; }
+    r = run_f07_forged_overflow_mult(); if r != 0u32 { return r; }
+    r = run_f08_forged_all_zero(); if r != 0u32 { return r; }
+    r = run_f09_forged_non_cancel_col(); if r != 0u32 { return r; }
+    r = run_f10_forged_rhs_zero(); if r != 0u32 { return r; }
+    r = run_f11_forged_rhs_pos(); if r != 0u32 { return r; }
+    r = run_f12_forged_trunc_mults(); if r != 0u32 { return r; }
+    r = run_f13_forged_trunc_ineqs(); if r != 0u32 { return r; }
+    r = run_f14_forged_zero_ineqs(); if r != 0u32 { return r; }
+    r = run_f15_forged_nvars_gt32(); if r != 0u32 { return r; }
+    r = run_f16_forged_single_bit_corrupt(); if r != 0u32 { return r; }
+    r = run_f17_forged_i64_overflow(); if r != 0u32 { return r; }
+    r = run_r01_valid_empty(); if r != 0u32 { return r; }
+    r = run_r02_valid_canonical_2var(); if r != 0u32 { return r; }
+    r = run_r03_valid_canonical_4var(); if r != 0u32 { return r; }
+    r = run_r04_forged_coeff_mismatch(); if r != 0u32 { return r; }
+    r = run_r05_forged_swapped_exps(); if r != 0u32 { return r; }
+    r = run_r06_forged_unsorted(); if r != 0u32 { return r; }
+    r = run_r07_forged_dup_monomial(); if r != 0u32 { return r; }
+    r = run_r08_forged_zero_raw(); if r != 0u32 { return r; }
+    r = run_r09_forged_zero_biased(); if r != 0u32 { return r; }
+    r = run_r10_forged_extra_trailing(); if r != 0u32 { return r; }
+    r = run_r11_forged_wrong_count(); if r != 0u32 { return r; }
+    r = run_r12_forged_bad_stride(); if r != 0u32 { return r; }
+    r = run_t01_valid_nat_sub_le(&err); if r != 0u32 { return r; }
+    r = run_t02_valid_math_nonneg_ops(&err); if r != 0u32 { return r; }
+    r = run_t03_valid_ring_cancel(&err); if r != 0u32 { return r; }
+    r = run_t04_valid_ring_nat_sub(&err); if r != 0u32 { return r; }
+    r = run_t05_valid_cong_math_ops(&err); if r != 0u32 { return r; }
+    r = run_t06_valid_cong_i64_and_select(&err); if r != 0u32 { return r; }
+    r = run_t07_forged_ring_nat_sub_add(&err); if r != 0u32 { return r; }
+    r = run_t08_forged_linear_nat_sub_non_nat(&err); if r != 0u32 { return r; }
+    r = run_t09_forged_linear_nat_sub_rev(&err); if r != 0u32 { return r; }
+    r = run_t10_forged_linear_nonneg_int_div(&err); if r != 0u32 { return r; }
+    r = run_t11_forged_linear_nonneg_kext(&err); if r != 0u32 { return r; }
+    r = run_t12_forged_cong_math_kext(&err); if r != 0u32 { return r; }
+    r = run_t13_forged_cong_select_kext(&err); if r != 0u32 { return r; }
+    r = run_t14_forged_cong_mismatched_op(&err); if r != 0u32 { return r; }
+    r = run_t15_forged_cong_math_sub_comm(&err); if r != 0u32 { return r; }
+    r = run_t16_forged_cong_nat_sub_on_int(&err); if r != 0u32 { return r; }
+    r = run_t17_forged_ring_dropped_term(&err); if r != 0u32 { return r; }
+    r = run_t18_forged_math_axiom_div_kext(&err); if r != 0u32 { return r; }
+    0u32
+}
+"""
+    )
+    out_w4 = tmp / "tcb_forged_wave4_kcore"
+    sources_w4 = [
+        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
+        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
+        str(ROOT / "self_host/20_midend/proof_check.dew"),
+        str(harness_w4),
+    ]
+    res_w4 = run([str(dew_cli), "build", "-o", str(out_w4)] + sources_w4, check=False)
+    if res_w4.returncode != 0:
+        raise RuntimeError(f"Wave 4 K_CORE TCB harness build failed:\n{res_w4.stderr}")
+    ex_w4 = run([str(out_w4)], check=False)
+    if ex_w4.returncode != 0:
+        raise RuntimeError(
+            f"Wave 4 K_CORE TCB proof_check test failed with exit {ex_w4.returncode}:\n{ex_w4.stderr}"
+        )
+
+    # Category 4: End-to-end adversarial Lean files (9 forged MUST exit 4 + 1 positive fixture MUST exit 0)
+    lean_adv_cases = [
+        ("adv_unsound_nat_sub", "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := by\n  omega\n"),
+        (
+            "adv_forged_ind_int",
+            "theorem bad_ind_int (x : Int) : x ≥ 0 := by\n"
+            "  induction x with\n"
+            "  | zero => omega\n"
+            "  | succ k ih => omega\n",
+        ),
+        ("adv_sorry_strict", "theorem bad_sorry (n : Nat) : n + 1 = 0 := by\n  sorry\n"),
+        ("adv_false_omega", "theorem bad_omega (a b : Int) (h : a ≤ b) : a < b := by\n  omega\n"),
+        ("adv_false_ring", "theorem bad_ring (a b : Int) : (a + b) ^ 2 = a ^ 2 + b ^ 2 := by\n  ring\n"),
+        ("adv_false_bv", "theorem bad_bv (x y : UInt32) : (x &&& y) = (x ||| y) := by\n  bv_decide\n"),
+        ("adv_false_tauto", "theorem bad_tauto (P Q : Bool) : (P ∨ Q) → (P ∧ Q) := by\n  tauto\n"),
+        ("adv_false_norm_num", "theorem bad_norm_num : (2 : Nat) ^ 8 = 255 := by\n  norm_num\n"),
+        (
+            "adv_unclosed_goal",
+            "theorem bad_unclosed (a b : Nat) : a ≤ b ∧ b ≤ a := by\n"
+            "  constructor\n"
+            "  · omega\n",
+        ),
+    ]
+    for name, src in lean_adv_cases:
+        lp = tmp / f"{name}.lean"
+        lp.write_text(src)
+        r_adv = run([str(dew_cli), "lean", "--prove-strict", str(lp)], check=False)
+        if r_adv.returncode != 4:
+            raise RuntimeError(
+                f"Adversarial Lean case `{name}` expected exit 4 under --prove-strict, "
+                f"got {r_adv.returncode}:\nstdout={r_adv.stdout}\nstderr={r_adv.stderr}"
+            )
+
+    cp10_fixture = ROOT / "fixtures/lean/cp10_kcore_certs.lean"
+    r_pos = run([str(dew_cli), "lean", "--prove-strict", str(cp10_fixture)], check=False)
+    if r_pos.returncode != 0:
+        raise RuntimeError(
+            f"Positive fixture `{cp10_fixture}` failed under --prove-strict (rc={r_pos.returncode}):\n"
+            f"{r_pos.stderr}"
+        )
+
+    total_cases = 17 + 12 + 18 + len(lean_adv_cases) + 1
+    print(
+        f"  [ok] Wave 4 K_CORE certificate & Lean adversarial TCB tests passed "
+        f"({total_cases}/{total_cases} valid & forged cases verified)"
+    )
+
+
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
     suite = ROOT / "fixtures/formal/verified_suite.dew"
 
@@ -11141,6 +12047,7 @@ def main() -> int:
             check_scripts_dew_prove(compiler)
         else:
             check_adversarial_tcb(dew_cli, tmp)
+            check_adversarial_lean_kcore_tcb(compiler, dew_cli, tmp)
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)

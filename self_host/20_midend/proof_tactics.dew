@@ -32,6 +32,9 @@ local const PTAC_LIN_HT_SIZE: U32 = 512
 local const PTAC_LIN_HT_MASK: U32 = 511
 local const PTAC_LIN_HT_LEN: U32 = 1026   // [cnt, gen, tags[512], rows[512]]
 local const PTAC_LIN_MAX_SPLIT: U32 = 6
+local const PTAC_FM_MAX_FARKAS_ORIG: U32 = 64
+local const PTAC_FM_FARKAS_STRIDE: U32 = 65 // [w0..w63, scale (0 = invalid / GCD-cut / overflow)]
+local const PTAC_FM_MAX_FARKAS_MULT: U32 = 1000000
 
 local const PTAC_MAX_RING_VARS: U32 = 16
 local const PTAC_MAX_RING_DEG: U32 = 8
@@ -63,6 +66,16 @@ struct PtacCtx {
     rels: Words;
     param_rows: Words;
     hyp_ids: Words;
+}
+
+// Farkas provenance tracking state for Fourier-Motzkin elimination (`<= 6` params).
+struct PtacFmState {
+    orig: Words;
+    n_orig: U32;
+    nvars: U32;
+    w_src: Words;
+    w_dst: Words;
+    track: Bool;
 }
 
 // ---- Overflow-checked biased-I64 arithmetic (biased = real + PABS_SIGN64) ----
@@ -2214,15 +2227,271 @@ local fn ptac_lin_add_atom_cmp(
     ptac_lin_add_cmp(ineqs, ineqs_cnt, &lv, &rv, ck)
 }
 
-local fn ptac_fm_elim_var(
-    src: Words,
-    cnt: U32,
-    v: U32,
+local fn ptac_fm_combine_weights(
+    fm: PtacFmState,
+    rows_pn: U64,
+    qn_qp: U64,
+    w_out: Words
+) -> Bool {
+    if w_out.length < PTAC_FM_FARKAS_STRIDE { return false; }
+    prove w_out.length >= PTAC_FM_FARKAS_STRIDE
+    w_out[PTAC_FM_MAX_FARKAS_ORIG] = 0u32;
+    let n_orig = fm.n_orig;
+    if !fm.track || n_orig == 0u32 || n_orig > PTAC_FM_MAX_FARKAS_ORIG { return false; }
+    let p_row = u32_low(rows_pn);
+    let n_row = u32_high(rows_pn);
+    let p_base = p_row * PTAC_FM_FARKAS_STRIDE;
+    let n_base = n_row * PTAC_FM_FARKAS_STRIDE;
+    if p_base + PTAC_FM_FARKAS_STRIDE > fm.w_src.length ||
+        n_base + PTAC_FM_FARKAS_STRIDE > fm.w_src.length {
+        return false;
+    }
+    let sp = fm.w_src[p_base + PTAC_FM_MAX_FARKAS_ORIG];
+    let sn = fm.w_src[n_base + PTAC_FM_MAX_FARKAS_ORIG];
+    if sp == 0u32 || sn == 0u32 { return false; }
+    let sp64 = u32_pair(sp, 0u32);
+    let sn64 = u32_pair(sn, 0u32);
+    let gs = ptac_u64_gcd(sp64, sn64);
+    if gs == 0u64 { return false; }
+    prove gs >= 1u64
+    let sp_red = sp64 / gs;
+    let sn_red = sn64 / gs;
+    let qn = u32_pair(u32_low(qn_qp), 0u32);
+    let qp = u32_pair(u32_high(qn_qp), 0u32);
+    let cap = u32_pair(PTAC_FM_MAX_FARKAS_MULT, 0u32);
+    let fp = qn * sn_red;
+    let fn_m = qp * sp_red;
+    let new_scale = sp_red * sn64;
+    if fp > cap || fn_m > cap || new_scale == 0u64 || new_scale > cap { return false; }
+    var g_all = new_scale;
+    var k = 0u32;
+    while k < n_orig {
+        invariant k <= n_orig
+        decreases n_orig - k
+        let wp = u32_pair(fm.w_src[p_base + k], 0u32);
+        let wn = u32_pair(fm.w_src[n_base + k], 0u32);
+        let wv = fp * wp + fn_m * wn;
+        if wv > cap { return false; }
+        let wv32 = u32_low(wv);
+        w_out[k] = wv32;
+        if wv != 0u64 { g_all = ptac_u64_gcd(g_all, wv); }
+        k = k + 1u32;
+    }
+    var z_k = n_orig;
+    while z_k < PTAC_FM_MAX_FARKAS_ORIG {
+        invariant z_k <= PTAC_FM_MAX_FARKAS_ORIG
+        decreases PTAC_FM_MAX_FARKAS_ORIG - z_k
+        w_out[z_k] = 0u32;
+        z_k = z_k + 1u32;
+    }
+    var red_scale = new_scale;
+    if g_all > 1u64 {
+        prove g_all >= 2u64
+        red_scale = new_scale / g_all;
+        var rk = 0u32;
+        while rk < n_orig {
+            invariant rk <= n_orig
+            decreases n_orig - rk
+            w_out[rk] = u32_low(u32_pair(w_out[rk], 0u32) / g_all);
+            rk = rk + 1u32;
+        }
+    }
+    w_out[PTAC_FM_MAX_FARKAS_ORIG] = u32_low(red_scale);
+    true
+}
+
+local fn ptac_fm_reduce_and_verify_farkas(fm: PtacFmState, w_comb: Words) -> Bool {
+    let n_orig = fm.n_orig;
+    if !fm.track || n_orig == 0u32 || n_orig > PTAC_FM_MAX_FARKAS_ORIG ||
+        w_comb.length < PTAC_FM_FARKAS_STRIDE {
+        return true;
+    }
+    if w_comb[PTAC_FM_MAX_FARKAS_ORIG] == 0u32 { return true; }
+    var gw = 0u64;
+    var k = 0u32;
+    while k < n_orig {
+        invariant k <= n_orig
+        decreases n_orig - k
+        let wv = u32_pair(w_comb[k], 0u32);
+        if wv != 0u64 {
+            gw = if gw == 0u64 { wv } else { ptac_u64_gcd(gw, wv) };
+        }
+        k = k + 1u32;
+    }
+    if gw > 1u64 {
+        prove gw >= 2u64
+        var rk = 0u32;
+        while rk < n_orig {
+            invariant rk <= n_orig
+            decreases n_orig - rk
+            w_comb[rk] = u32_low(u32_pair(w_comb[rk], 0u32) / gw);
+            rk = rk + 1u32;
+        }
+    }
+    pchk_verify_farkas_cert(fm.orig, n_orig, fm.nvars, PTAC_LIN_ROW_STRIDE, w_comb)
+}
+
+local fn ptac_fm_push_ineq_tracked(
     dst: Words,
     dst_meta: Words,
-    comb: Words
+    vec: Words,
+    rhs: U64,
+    fm: PtacFmState,
+    w_comb: Words
+) -> U32 {
+    returns(st => st <= 2u32)
+    let z = ptac_b_zero();
+    var all_zero = true;
+    var g = 0u64;
+    var i = 0u32;
+    while i < PTAC_MAX_LIN_VARS {
+        invariant i <= PTAC_MAX_LIN_VARS
+        decreases PTAC_MAX_LIN_VARS - i
+        let c = ptac_lin_get_coeff(vec, 0u32, i);
+        if c != z {
+            all_zero = false;
+            let mag = ptac_b_abs(c);
+            g = if g == 0u64 { mag } else { ptac_u64_gcd(g, mag) };
+        }
+        i = i + 1u32;
+    }
+    if all_zero {
+        if rhs < z {
+            if !ptac_fm_reduce_and_verify_farkas(fm, w_comb) { return 0u32; }
+            return 2u32;
+        }
+        return 1u32;
+    }
+    if fm.track && w_comb.length >= PTAC_FM_FARKAS_STRIDE && w_comb[PTAC_FM_MAX_FARKAS_ORIG] != 0u32 {
+        let rhs_mag = ptac_b_abs(rhs);
+        if g > 1u64 {
+            prove g >= 2u64
+            if (rhs_mag % g) != 0u64 {
+                // Integer GCD rounding cut (Chvatal-Gomory): fall back cleanly outside linear Farkas.
+                w_comb[PTAC_FM_MAX_FARKAS_ORIG] = 0u32;
+            } else {
+                let cap = u32_pair(PTAC_FM_MAX_FARKAS_MULT, 0u32);
+                let old_s = u32_pair(w_comb[PTAC_FM_MAX_FARKAS_ORIG], 0u32);
+                if g > cap || old_s > cap / g {
+                    w_comb[PTAC_FM_MAX_FARKAS_ORIG] = 0u32;
+                } else {
+                    var ns = old_s * g;
+                    var ga = ns;
+                    let n_orig = fm.n_orig;
+                    var wk = 0u32;
+                    while wk < n_orig {
+                        invariant wk <= n_orig
+                        decreases n_orig - wk
+                        let wv = u32_pair(w_comb[wk], 0u32);
+                        if wv != 0u64 { ga = ptac_u64_gcd(ga, wv); }
+                        wk = wk + 1u32;
+                    }
+                    if ga > 1u64 {
+                        prove ga >= 2u64
+                        ns = ns / ga;
+                        var rk = 0u32;
+                        while rk < n_orig {
+                            invariant rk <= n_orig
+                            decreases n_orig - rk
+                            w_comb[rk] = u32_low(u32_pair(w_comb[rk], 0u32) / ga);
+                            rk = rk + 1u32;
+                        }
+                    }
+                    w_comb[PTAC_FM_MAX_FARKAS_ORIG] = if ns <= cap { u32_low(ns) } else { 0u32 };
+                }
+            }
+        }
+    }
+    let nrhs = if g > 1u64 { ptac_b_floor_div_pos(rhs, g) } else { rhs };
+    let norm: Array<U32> = [];
+    var h = 2166136261u32;
+    i = 0u32;
+    while i < PTAC_MAX_LIN_VARS {
+        invariant i <= PTAC_MAX_LIN_VARS
+        decreases PTAC_MAX_LIN_VARS - i
+        let cv = ptac_lin_get_coeff(vec, 0u32, i);
+        let nc = if g > 1u64 && cv != z { ptac_b_div_exact_pos(cv, g) } else { cv };
+        let lo = u32_low(nc);
+        let hi = u32_high(nc);
+        norm.push(lo);
+        norm.push(hi);
+        h = (h ^ lo) * 16777619u32;
+        h = (h ^ hi) * 16777619u32;
+        i = i + 1u32;
+    }
+    ptac_lin_ht_ensure(dst, dst_meta);
+    let cnt = dst_meta[0];
+    let gen = dst_meta[1];
+    let n_words = PTAC_MAX_LIN_VARS * 2u32;
+    var slot = h & PTAC_LIN_HT_MASK;
+    var probes = 0u32;
+    while probes < PTAC_LIN_HT_SIZE {
+        invariant probes <= PTAC_LIN_HT_SIZE
+        decreases PTAC_LIN_HT_SIZE - probes
+        if dst_meta[2u32 + slot] != gen { break; }
+        let r = dst_meta[2u32 + PTAC_LIN_HT_SIZE + slot];
+        let rb = r * PTAC_LIN_ROW_STRIDE;
+        var same = true;
+        var wj = 0u32;
+        while wj < n_words {
+            invariant wj <= n_words
+            decreases n_words - wj
+            if dst[rb + wj] != norm[wj] { same = false; break; }
+            wj = wj + 1u32;
+        }
+        if same {
+            if nrhs < ptac_lin_get_rhs(dst, rb) {
+                ptac_lin_set_rhs(dst, rb, nrhs);
+                if fm.track && w_comb.length >= PTAC_FM_FARKAS_STRIDE {
+                    let wb = r * PTAC_FM_FARKAS_STRIDE;
+                    if wb + PTAC_FM_FARKAS_STRIDE <= fm.w_dst.length {
+                        var wk = 0u32;
+                        while wk < PTAC_FM_FARKAS_STRIDE {
+                            invariant wk <= PTAC_FM_FARKAS_STRIDE
+                            decreases PTAC_FM_FARKAS_STRIDE - wk
+                            fm.w_dst[wb + wk] = w_comb[wk];
+                            wk = wk + 1u32;
+                        }
+                    }
+                }
+            }
+            return 1u32;
+        }
+        slot = (slot + 1u32) & PTAC_LIN_HT_MASK;
+        probes = probes + 1u32;
+    }
+    if cnt >= PTAC_MAX_LIN_INEQS { return 0u32; }
+    var pj = 0u32;
+    while pj < n_words {
+        invariant pj <= n_words
+        decreases n_words - pj
+        dst.push(norm[pj]);
+        pj = pj + 1u32;
+    }
+    dst.push(u32_low(nrhs));
+    dst.push(u32_high(nrhs));
+    if fm.track && w_comb.length >= PTAC_FM_FARKAS_STRIDE {
+        ptac_copy_words(fm.w_dst, w_comb, 0u32, PTAC_FM_FARKAS_STRIDE);
+    }
+    if probes < PTAC_LIN_HT_SIZE {
+        dst_meta[2u32 + slot] = gen;
+        dst_meta[2u32 + PTAC_LIN_HT_SIZE + slot] = cnt;
+    }
+    dst_meta[0] = cnt + 1u32;
+    1u32
+}
+
+local fn ptac_fm_elim_var(
+    src: Words,
+    dst: Words,
+    dst_meta: Words,
+    comb: Words,
+    cnt_v: U64,
+    fm: PtacFmState
 ) -> U32 {
     returns(st => st == 0u32 || st == 2u32)
+    let cnt = u32_low(cnt_v);
+    let v = u32_high(cnt_v);
     let z = ptac_b_zero();
     let pos: Array<U32> = [];
     let neg: Array<U32> = [];
@@ -2238,6 +2507,7 @@ local fn ptac_fm_elim_var(
         r = r + 1u32;
     }
     let _ = dst.truncate(0u32);
+    if fm.track { let _ = fm.w_dst.truncate(0u32); }
     ptac_lin_ht_reset(dst_meta);
     let n_zero = zero.length;
     var zi = 0u32;
@@ -2247,6 +2517,9 @@ local fn ptac_fm_elim_var(
         let row_idx = dst_meta[0];
         if row_idx < PTAC_MAX_LIN_INEQS {
             ptac_copy_words(dst, src, zero[zi] * PTAC_LIN_ROW_STRIDE, PTAC_LIN_ROW_STRIDE);
+            if fm.track {
+                ptac_copy_words(fm.w_dst, fm.w_src, zero[zi] * PTAC_FM_FARKAS_STRIDE, PTAC_FM_FARKAS_STRIDE);
+            }
             ptac_lin_ht_insert_row(dst, dst_meta, row_idx);
             dst_meta[0] = row_idx + 1u32;
         }
@@ -2258,6 +2531,9 @@ local fn ptac_fm_elim_var(
         let t0: Array<U32> = [0u32, 0u32];
         let t1: Array<U32> = [0u32, 0u32];
         let t2: Array<U32> = [0u32, 0u32];
+        let w_comb: Array<U32> = [];
+        if fm.track { ptac_push_zeros(&w_comb, PTAC_FM_FARKAS_STRIDE); }
+        let mult_cap = u32_pair(PTAC_FM_MAX_FARKAS_MULT, 0u32);
         var pi = 0u32;
         while pi < n_pos {
             invariant pi <= n_pos
@@ -2303,7 +2579,18 @@ local fn ptac_fm_elim_var(
                     let nrhs = ptac_lin_get_rhs(src, nb);
                     if ptac_b_mul(prhs, mp, &t0) && ptac_b_mul(nrhs, mn, &t1) &&
                         ptac_b_add(u32_pair(t0[0], t0[1]), u32_pair(t1[0], t1[1]), &t2) {
-                        if ptac_lin_push_ineq(dst, dst_meta, comb, u32_pair(t2[0], t2[1])) == 2u32 {
+                        if fm.track {
+                            w_comb[PTAC_FM_MAX_FARKAS_ORIG] = 0u32;
+                            if qn <= mult_cap && qp <= mult_cap {
+                                let _ = ptac_fm_combine_weights(
+                                    fm,
+                                    u32_pair(pos[pi], neg[ni]),
+                                    u32_pair(u32_low(qn), u32_low(qp)),
+                                    &w_comb
+                                );
+                            }
+                        }
+                        if ptac_fm_push_ineq_tracked(dst, dst_meta, comb, u32_pair(t2[0], t2[1]), fm, &w_comb) == 2u32 {
                             return 2u32;
                         }
                     }
@@ -2352,6 +2639,22 @@ local fn ptac_fm_unsat(ineqs_in: Words, n_ineqs_in: U32, nvars: U32) -> Bool {
     let buf_a: Array<U32> = [];
     ptac_copy_words(&buf_a, ineqs_in, 0u32, n_ineqs_in * PTAC_LIN_ROW_STRIDE);
     let buf_b: Array<U32> = [];
+    let w_a: Array<U32> = [];
+    let w_b: Array<U32> = [];
+    let track = n_ineqs_in >= 1u32 && n_ineqs_in <= PTAC_FM_MAX_FARKAS_ORIG &&
+        nvars <= PTAC_MAX_LIN_VARS && ineqs_in.length >= n_ineqs_in * PTAC_LIN_ROW_STRIDE;
+    if track {
+        ptac_push_zeros(&w_a, n_ineqs_in * PTAC_FM_FARKAS_STRIDE);
+        var ri = 0u32;
+        while ri < n_ineqs_in {
+            invariant ri <= n_ineqs_in
+            decreases n_ineqs_in - ri
+            let rb = ri * PTAC_FM_FARKAS_STRIDE;
+            w_a[rb + ri] = 1u32;
+            w_a[rb + PTAC_FM_MAX_FARKAS_ORIG] = 1u32;
+            ri = ri + 1u32;
+        }
+    }
     let dst_meta: Array<U32> = [0u32];
     let comb: Array<U32> = [];
     let done: Array<U32> = [];
@@ -2372,9 +2675,17 @@ local fn ptac_fm_unsat(ineqs_in: Words, n_ineqs_in: U32, nvars: U32) -> Bool {
         if v >= nvars { break; }
         done[v] = 1u32;
         let st = if use_a {
-            ptac_fm_elim_var(&buf_a, cnt, v, &buf_b, &dst_meta, &comb)
+            let fm = PtacFmState::{
+                orig: ineqs_in; n_orig: n_ineqs_in; nvars: nvars;
+                w_src: &w_a; w_dst: &w_b; track: track;
+            };
+            ptac_fm_elim_var(&buf_a, &buf_b, &dst_meta, &comb, u32_pair(cnt, v), fm)
         } else {
-            ptac_fm_elim_var(&buf_b, cnt, v, &buf_a, &dst_meta, &comb)
+            let fm = PtacFmState::{
+                orig: ineqs_in; n_orig: n_ineqs_in; nvars: nvars;
+                w_src: &w_b; w_dst: &w_a; track: track;
+            };
+            ptac_fm_elim_var(&buf_b, &buf_a, &dst_meta, &comb, u32_pair(cnt, v), fm)
         };
         if st == 2u32 { return true; }
         cnt = dst_meta[0];
@@ -4977,7 +5288,11 @@ fn ptac_prove_bitvec(
         param_rows: param_rows; hyp_ids: &hyps;
     };
     let res = ptac_bv_solve_goal(ctx, goal_id, 8u32);
-    if res == PVERDICT_PROVEN { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED }
+    if res == PVERDICT_PROVEN { return PVERDICT_PROVEN; }
+    if psat_prove_bitvec(pside, rec, abs_buf, param_rows, hyp_recs) == PVERDICT_PROVEN {
+        return PVERDICT_PROVEN;
+    }
+    PVERDICT_UNDECIDED
 }
 
 fn ptac_prove_math_coll(
