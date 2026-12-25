@@ -199,7 +199,7 @@ module          = (feature-test* locality-hint? decl-attr* declaration)*
 feature-test    = "#feature" "(" feature-or ")"
 locality-hint   = "#locality" "(" string-literal ")"
 decl-attr       = "#non_zero"
-                | "#repr" "(" ("C" | "packed" | "transparent") ")"
+                | "#repr" "(" ("C" | "packed" | "transparent" | "k1") ")"
                 | "#align" "(" integer-literal ")"
                 | "#section" "(" string-literal ")"
                 | "#impl" "(" impl-class ")"
@@ -1780,6 +1780,10 @@ Struct and enum declarations may carry layout attributes:
 - `#repr(packed)` — alignment 1 with zero internal or tail padding (field
   accesses must use unaligned raw memory operations when taking addresses).
 - `#repr(transparent)` — single-non-zero-sized-field ABI transparency.
+- `#repr(k1)` — K1 ABI layout for structs (declaration-order natural alignment)
+  and enums (compact `u8`/`u16`/`u32` tag at offset 0 followed by naturally
+  aligned payload union, compatible with both Dewdrop-compiled `.k1` files and
+  upstream `k1` object files).
 - `#align(N)` — raises type or `static` alignment to power-of-two `N` (up to
   65536; e.g., `#align(4096)` for page tables and slab pages).
 - `#non_zero` — marks a single-field scalar wrapper as carrying a non-zero
