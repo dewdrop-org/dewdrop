@@ -1341,10 +1341,59 @@ fn k1_emit_builtin_method(
     let tk = k1_ty_kind(module, recv_kty);
     prove u32_pair(caller, targ_kty) == caller_targ
 
-    // 1. Numeric conversions & bit ops (`.as[T]`, `.low[T]`, `.i()`, `.u()`, `.to-f64()`, `.to-f32()`, `.trunc[T]`, `.as-u8()`)
+    // 1. Numeric conversions & reinterpret casts (`.as[T]`, `.low[T]`, `.i()`, `.u()`, `.to-f64()`, `.to-f32()`, `.trunc[T]`, `.narrow[T]`)
     if feature_word(method_tok, "as") || feature_word(method_tok, "low") || feature_word(method_tok, "trunc") || feature_word(method_tok, "narrow") {
         let dst_kty = if targ_kty != 0u32 { targ_kty } else { recv_kty };
         let dst_dew = k1_ty_to_dew(module, dst_kty);
+        let dtk = k1_ty_kind(module, dst_kty);
+        // `*T -> ?*U` (wrap non-null pointer into `:some`)
+        if tk == K1TK_PTR && dtk == K1TK_OPT {
+            let obj = allocate_aggregate(tape, module, caller, dst_dew);
+            let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 1u64), 0u32);
+            let _ = store_inline_field(module, tape, obj, recv_row, 1u32);
+            return u32_pair(obj, dst_kty);
+        }
+        // `?*T -> *U` or `?*T -> ptr` (extract pointer payload, 0 if `:none`)
+        if tk == K1TK_OPT && (dtk == K1TK_PTR || dst_kty == K1TY_RAW_PTR) {
+            let inner_d = k1_ty_to_dew(module, k1_ty_inner(module, recv_kty));
+            let pay = k1_load_field_words(module, tape, caller, recv_row, 1u32, inner_d);
+            let tag = value_node(tape, OP_OBJECT_LOAD, recv_row, 0u32, TY_U32);
+            let is_s = value_node(tape, OP_I32_NE, tag, constant_node(tape, TY_U32, 0u64), TY_BOOL);
+            let zero_p = constant_node(tape, dst_dew, 0u64);
+            let sel = value_node(tape, OP_SELECT, k1_coerce_dew(tape, module, pay, inner_d, dst_dew), zero_p, dst_dew);
+            tape[sel + 3u32] = is_s;
+            return u32_pair(sel, dst_kty);
+        }
+        // Single-field struct unwrap `{ r: ?*T } -> ?*T`
+        if tk == K1TK_MEM_STRUCT && dtk == K1TK_OPT {
+            let s_sh = k1_ty_aux(module, recv_kty);
+            if module[s_sh + MOD_FN_ARITY] == 1u32 {
+                return u32_pair(k1_emit_ptr_load(tape, module, caller, recv_row, dst_kty), dst_kty);
+            }
+        }
+        // By-value aggregate/enum reinterpret view
+        if (tk == K1TK_MEM_STRUCT && dtk == K1TK_MEM_STRUCT) || (tk == K1TK_PTR && dtk == K1TK_PTR) {
+            return u32_pair(recv_row, dst_kty);
+        }
+        if (tk == K1TK_ENUM || tk == K1TK_OPT) && (dtk == K1TK_ENUM || dtk == K1TK_OPT) {
+            let s_sh = k1_ty_aux(module, recv_kty);
+            let d_sh = k1_ty_aux(module, dst_kty);
+            if (module[s_sh + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 &&
+                (module[d_sh + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+                return u32_pair(rebrand_value(tape, recv_row, dst_dew), dst_kty);
+            }
+            let sw = module[s_sh + MOD_FN_CALLS_TAIL];
+            let dw = module[d_sh + MOD_FN_CALLS_TAIL];
+            let obj = allocate_aggregate(tape, module, caller, dst_dew);
+            var wi = 0u32;
+            while wi < dw {
+                decreases dw - wi
+                let wv = if wi < sw { value_node(tape, OP_OBJECT_LOAD, recv_row, wi, TY_U32) } else { constant_node(tape, TY_U32, 0u64) };
+                let _ = store_inline_field(module, tape, obj, wv, wi);
+                wi = wi + 1u32;
+            }
+            return u32_pair(obj, dst_kty);
+        }
         return u32_pair(k1_coerce_dew(tape, module, recv_row, recv_dew, dst_dew), dst_kty);
     }
     if feature_word(method_tok, "i") {
@@ -1713,10 +1762,13 @@ fn k1_emit_builtin_method(
         }
     }
 
-    // 3. Optional `?T` methods (`.is-some()`, `.is-none()`, `.get()`)
+    // 3. Optional `?T` methods (`.is-some()`, `.is-none()`, `.get()`, `.tag`)
     if tk == K1TK_OPT {
         let inner_kty = k1_ty_inner(module, recv_kty);
         let tag = value_node(tape, OP_OBJECT_LOAD, recv_row, 0u32, TY_U32);
+        if feature_word(method_tok, "tag") || feature_word(method_tok, "sum-tag") {
+            return u32_pair(tag, k1_make_enum_tag_ty(module, recv_kty));
+        }
         if feature_word(method_tok, "is-some") {
             return u32_pair(value_node(tape, OP_I32_NE, tag, constant_node(tape, TY_U32, 0u64), TY_BOOL), TY_BOOL);
         }
@@ -1731,14 +1783,14 @@ fn k1_emit_builtin_method(
         }
     }
 
-    // 4. Enum & Enum-Tag `.enum-value()`, `.enum-name()`, `.to-string()`, `.sum-tag()`
-    if tk == K1TK_ENUM || tk == K1TK_ENUM_TAG {
-        if feature_word(method_tok, "enum-value") {
+    // 4. Enum & Enum-Tag `.enum-value()`, `.value`, `.enum-name()`, `.to-string()`, `.sum-tag()`, `.tag`
+    if tk == K1TK_ENUM || tk == K1TK_ENUM_TAG || tk == K1TK_RESULT {
+        if feature_word(method_tok, "enum-value") || (tk == K1TK_ENUM_TAG && feature_word(method_tok, "value")) {
             if tk == K1TK_ENUM_TAG {
                 return u32_pair(value_node(tape, OP_I64_EXTEND_I32_U, recv_row, 0u32, TY_I64), TY_I64);
             }
             let shape = k1_ty_aux(module, recv_kty);
-            if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+            if tk == K1TK_ENUM && (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
                 return u32_pair(k1_coerce_dew(tape, module, recv_row, recv_dew, TY_I64), TY_I64);
             }
             let tag = value_node(tape, OP_OBJECT_LOAD, recv_row, 0u32, TY_U32);
@@ -1746,7 +1798,7 @@ fn k1_emit_builtin_method(
         }
         if feature_word(method_tok, "enum-name") {
             let tag32 = if tk == K1TK_ENUM_TAG { recv_row }
-                else if (module[k1_ty_aux(module, recv_kty) + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+                else if tk == K1TK_ENUM && (module[k1_ty_aux(module, recv_kty) + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
                     k1_coerce_dew(tape, module, recv_row, recv_dew, TY_U32)
                 } else { value_node(tape, OP_OBJECT_LOAD, recv_row, 0u32, TY_U32) };
             let ek = if tk == K1TK_ENUM_TAG { k1_ty_inner(module, recv_kty) } else { recv_kty };
@@ -1759,9 +1811,9 @@ fn k1_emit_builtin_method(
             }
             return u32_pair(k1_emit_enum_to_string(tape, module, caller, recv_kty, recv_row), k1_make_str_ty(module));
         }
-        if feature_word(method_tok, "sum-tag") && tk == K1TK_ENUM {
+        if (feature_word(method_tok, "sum-tag") || feature_word(method_tok, "tag")) && (tk == K1TK_ENUM || tk == K1TK_RESULT) {
             let shape = k1_ty_aux(module, recv_kty);
-            let tg = if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+            let tg = if tk == K1TK_ENUM && (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
                 k1_coerce_dew(tape, module, recv_row, recv_dew, TY_U32)
             } else { value_node(tape, OP_OBJECT_LOAD, recv_row, 0u32, TY_U32) };
             return u32_pair(tg, k1_make_enum_tag_ty(module, recv_kty));
