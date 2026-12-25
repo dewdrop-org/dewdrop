@@ -8,9 +8,9 @@ Corpus: `cli-suite-corpus-v3` · Runs: `7` (pinned CPU `4`), `LC_ALL=C`, upfront
 | `grep` | `tree_count` | 60.00 ms (rg) | 44.35 ms | 34.41 ms | — | 52.18 ms | — | 0.74× | 1.29× |
 | `fd` | `tree_ext` | 9.97 ms (fd) | 3.31 ms | 3.56 ms | 3.83 ms | 4.06 ms | — | 0.33× | 0.93× |
 | `fd` | `tree_match` | 10.11 ms (fd) | 3.21 ms | 3.43 ms | 3.72 ms | 3.78 ms | — | 0.32× | 0.94× |
-| `jq` | `ndjson_levels` | 168.36 ms (jq) | 17.50 ms | 19.41 ms | 432.61 ms | 1303.17 ms | 23.22 ms | 0.10× | 0.90× |
-| `jq` | `ndjson_select` | 202.50 ms (jq) | 20.23 ms | 21.61 ms | — | 3564.44 ms | 33.89 ms | 0.10× | 0.94× |
-| `jq` | `json_array_select` | 286.94 ms (jq) | 16.71 ms | 17.97 ms | — | — | 38.58 ms | 0.06× | 0.93× |
+| `jq` | `ndjson_levels` | 168.36 ms (jq) | 12.46 ms | 19.41 ms | 432.61 ms | 1303.17 ms | 23.22 ms | 0.07× | 0.64× |
+| `jq` | `ndjson_select` | 202.50 ms (jq) | 14.09 ms | 21.61 ms | — | 3564.44 ms | 33.89 ms | 0.07× | 0.65× |
+| `jq` | `json_array_select` | 286.94 ms (jq) | 11.16 ms | 17.97 ms | — | — | 38.58 ms | 0.04× | 0.62× |
 | `diff` | `unified50k` | 7.14 ms (diff) | 2.83 ms | 2.79 ms | 18.95 ms | — | — | 0.40× | 1.01× |
 | `wc` | `log_lines` | 4.60 ms (wc) | 4.32 ms | 4.96 ms | — | — | — | 0.94× | 0.87× |
 | `wc` | `log_chars` | 0.99 ms (wc) | 0.68 ms | 1.03 ms | — | — | — | 0.69× | 0.66× |
