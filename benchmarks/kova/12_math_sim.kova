@@ -1,0 +1,964 @@
+import std
+
+// ============================================================================
+// Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters
+// 1. bigint_mul   (256x256-limb u32 -> 512-limb product x 32 pairs)
+// 2. game_of_life (256x256 toroidal grid x 100 gens)
+// 3. sparse_spmv  (16384x16384 CSR, 16 nnz/row, 20 iters, exact dyadic f64)
+// 4. bloom_filter (131072 bits, K=4 double-hash, 16384 inserts + 200000 queries)
+// ============================================================================
+
+// ============================================================================
+// 1. BigInt Multiplication (256-limb x 256-limb u32 -> 512-limb, 32 pairs)
+// ============================================================================
+const BIGINT_N: usize = 256
+const BIGINT_OUT: usize = 512
+const BIGINT_PAIRS: usize = 32
+
+struct BigIntState {
+    a: List<u32>,
+    b: List<u32>,
+    out: List<u32>,
+    sa256: List<u32>,
+    sb256: List<u32>,
+    p256: List<u32>,
+    sa128: List<u32>,
+    sb128: List<u32>,
+    p128: List<u32>,
+    acc: List<u64>,
+    last_chk: u64,
+}
+
+fn BigIntState.new() BigIntState {
+    var a: List<u32> = List<u32>.filled(BIGINT_PAIRS * BIGINT_N, 0)
+    var b: List<u32> = List<u32>.filled(BIGINT_PAIRS * BIGINT_N, 0)
+    var seed: u64 = 0x123456789abcdef0
+    for p in 0..<BIGINT_PAIRS {
+        let base: usize = p * BIGINT_N
+        for i in 0..<BIGINT_N {
+            let r: u64 = splitmix64_next(mut seed)
+            a[base + i] = u32.wrap(r)
+            b[base + i] = u32.wrap(r >> 32)
+        }
+    }
+    return BigIntState{
+        a: own a,
+        b: own b,
+        out: List<u32>.filled(BIGINT_OUT, 0),
+        sa256: List<u32>.filled(128, 0),
+        sb256: List<u32>.filled(128, 0),
+        p256: List<u32>.filled(256, 0),
+        sa128: List<u32>.filled(64, 0),
+        sb128: List<u32>.filled(64, 0),
+        p128: List<u32>.filled(128, 0),
+        acc: List<u64>.filled(128, 0),
+        last_chk: 0,
+    }
+}
+
+fn (st: mut BigIntState)->bench_idiomatic(_: mut u64) u64 {
+    var out: List<u32> = List<u32>.filled(BIGINT_OUT, 0)
+    var chk: u64 = 0
+    for p in 0..<BIGINT_PAIRS {
+        let base: usize = p * BIGINT_N
+        for k in 0..<BIGINT_OUT {
+            out[k] = 0
+        }
+        for i in 0..<BIGINT_N {
+            let ai: u64 = u64(st.a[base + i])
+            var carry: u64 = 0
+            for j in 0..<BIGINT_N {
+                let prod: u64 = ai * u64(st.b[base + j]) + u64(out[i + j]) + carry
+                out[i + j] = u32.wrap(prod)
+                carry = prod >> 32
+            }
+            out[i + BIGINT_N] = u32.wrap(carry)
+        }
+        var h: u64 = 0
+        for k in 0..<BIGINT_OUT {
+            h = h *% 6364136223846793005 +% u64(out[k]) +% 1
+        }
+        chk ^= h +% (u64(p) *% 0x9e3779b97f4a7c15)
+    }
+    st.last_chk = chk
+    return chk
+}
+
+fn bigint_mul64_opt(a: []u32, b: []u32, out: mut []u32, acc: mut []u64) {
+    let vz: u64x4 = u64x4.filled(0)
+    var z: usize = 0
+    for z < 128 {
+        vz.store(mut acc[z..<(z +% 4)])
+        z +%= 4
+    }
+    for i in 0..<64 {
+        let ai: u64 = u64(a[i])
+        var hi_prev: u64 = 0
+        let acc_row: mut []u64 = mut acc[i..<(i +% 65)]
+        var j: usize = 0
+        for j < 64 {
+            let p0: u64 = ai *% u64(b[j])
+            let p1: u64 = ai *% u64(b[j +% 1])
+            let p2: u64 = ai *% u64(b[j +% 2])
+            let p3: u64 = ai *% u64(b[j +% 3])
+            acc_row[j] +%= hi_prev +% (p0 & 0xFFFFFFFF)
+            acc_row[j +% 1] +%= (p0 >> 32) +% (p1 & 0xFFFFFFFF)
+            acc_row[j +% 2] +%= (p1 >> 32) +% (p2 & 0xFFFFFFFF)
+            acc_row[j +% 3] +%= (p2 >> 32) +% (p3 & 0xFFFFFFFF)
+            hi_prev = p3 >> 32
+            j +%= 4
+        }
+        acc_row[64] +%= hi_prev
+    }
+    var carry: u64 = 0
+    for k in 0..<128 {
+        let s: u64 = acc[k] +% carry
+        out[k] = u32.wrap(s)
+        carry = s >> 32
+    }
+}
+
+fn bigint_karatsuba128_opt(
+    a: []u32,
+    b: []u32,
+    out: mut []u32,
+    sa: mut []u32,
+    sb: mut []u32,
+    p: mut []u32,
+    acc: mut []u64,
+) {
+    bigint_mul64_opt(a[0..<64], b[0..<64], mut out[0..<128], mut acc)
+    bigint_mul64_opt(a[64..<128], b[64..<128], mut out[128..<256], mut acc)
+
+    var ca: u64 = 0
+    var cb: u64 = 0
+    for k in 0..<64 {
+        let sa_s: u64 = u64(a[k]) + u64(a[64 + k]) + ca
+        sa[k] = u32.wrap(sa_s)
+        ca = sa_s >> 32
+        let sb_s: u64 = u64(b[k]) + u64(b[64 + k]) + cb
+        sb[k] = u32.wrap(sb_s)
+        cb = sb_s >> 32
+    }
+
+    bigint_mul64_opt(sa, sb, mut p, mut acc)
+
+    var p_hi: u64 = ca & cb
+    if ca != 0 {
+        var c: u64 = 0
+        for k in 0..<64 {
+            let s: u64 = u64(p[64 + k]) + u64(sb[k]) + c
+            p[64 + k] = u32.wrap(s)
+            c = s >> 32
+        }
+        p_hi += c
+    }
+    if cb != 0 {
+        var c: u64 = 0
+        for k in 0..<64 {
+            let s: u64 = u64(p[64 + k]) + u64(sa[k]) + c
+            p[64 + k] = u32.wrap(s)
+            c = s >> 32
+        }
+        p_hi += c
+    }
+
+    var borrow: u64 = 0
+    for k in 0..<128 {
+        let s: u64 = 0x200000000 +% u64(p[k]) -% u64(out[k]) -% u64(out[128 + k]) -% borrow
+        p[k] = u32.wrap(s)
+        borrow = 2 -% (s >> 32)
+    }
+    let z1_hi: u64 = p_hi -% borrow
+
+    var carry: u64 = 0
+    for k in 0..<128 {
+        let s: u64 = u64(out[64 + k]) + u64(p[k]) + carry
+        out[64 + k] = u32.wrap(s)
+        carry = s >> 32
+    }
+    carry +%= z1_hi
+    var idx: usize = 192
+    for carry != 0 && idx < 256 {
+        let s: u64 = u64(out[idx]) + carry
+        out[idx] = u32.wrap(s)
+        carry = s >> 32
+        idx += 1
+    }
+}
+
+fn (st: mut BigIntState)->karatsuba256(base: usize) {
+    let a: []u32 = st.a[base..<(base + BIGINT_N)]
+    let b: []u32 = st.b[base..<(base + BIGINT_N)]
+    bigint_karatsuba128_opt(
+        a[0..<128],
+        b[0..<128],
+        mut st.out[0..<256],
+        mut st.sa128,
+        mut st.sb128,
+        mut st.p128,
+        mut st.acc,
+    )
+    bigint_karatsuba128_opt(
+        a[128..<256],
+        b[128..<256],
+        mut st.out[256..<512],
+        mut st.sa128,
+        mut st.sb128,
+        mut st.p128,
+        mut st.acc,
+    )
+
+    var ca: u64 = 0
+    var cb: u64 = 0
+    for k in 0..<128 {
+        let sa_s: u64 = u64(a[k]) + u64(a[128 + k]) + ca
+        st.sa256[k] = u32.wrap(sa_s)
+        ca = sa_s >> 32
+        let sb_s: u64 = u64(b[k]) + u64(b[128 + k]) + cb
+        st.sb256[k] = u32.wrap(sb_s)
+        cb = sb_s >> 32
+    }
+
+    bigint_karatsuba128_opt(
+        st.sa256,
+        st.sb256,
+        mut st.p256,
+        mut st.sa128,
+        mut st.sb128,
+        mut st.p128,
+        mut st.acc,
+    )
+
+    var p_hi: u64 = ca & cb
+    if ca != 0 {
+        var c: u64 = 0
+        for k in 0..<128 {
+            let s: u64 = u64(st.p256[128 + k]) + u64(st.sb256[k]) + c
+            st.p256[128 + k] = u32.wrap(s)
+            c = s >> 32
+        }
+        p_hi += c
+    }
+    if cb != 0 {
+        var c: u64 = 0
+        for k in 0..<128 {
+            let s: u64 = u64(st.p256[128 + k]) + u64(st.sa256[k]) + c
+            st.p256[128 + k] = u32.wrap(s)
+            c = s >> 32
+        }
+        p_hi += c
+    }
+
+    var borrow: u64 = 0
+    for k in 0..<256 {
+        let s: u64 = (
+            0x200000000 +% u64(st.p256[k]) -% u64(st.out[k]) -% u64(st.out[256 + k]) -% borrow
+        )
+        st.p256[k] = u32.wrap(s)
+        borrow = 2 -% (s >> 32)
+    }
+    let z1_hi: u64 = p_hi -% borrow
+
+    var carry: u64 = 0
+    for k in 0..<256 {
+        let s: u64 = u64(st.out[128 + k]) + u64(st.p256[k]) + carry
+        st.out[128 + k] = u32.wrap(s)
+        carry = s >> 32
+    }
+    carry +%= z1_hi
+    var idx: usize = 384
+    for carry != 0 && idx < 512 {
+        let s: u64 = u64(st.out[idx]) + carry
+        st.out[idx] = u32.wrap(s)
+        carry = s >> 32
+        idx += 1
+    }
+}
+
+fn (st: mut BigIntState)->bench_optimized(_: mut u64) u64 {
+    var chk: u64 = 0
+    for p in 0..<BIGINT_PAIRS {
+        st->karatsuba256(p * BIGINT_N)
+        var h: u64 = 0
+        for k in 0..<BIGINT_OUT {
+            h = h *% 6364136223846793005 +% u64(st.out[k]) +% 1
+        }
+        chk ^= h +% (u64(p) *% 0x9e3779b97f4a7c15)
+    }
+    return chk
+}
+
+// ============================================================================
+// 2. Conway's Game of Life (256x256 toroidal grid x 100 generations)
+// ============================================================================
+const GOL_W: usize = 256
+const GOL_H: usize = 256
+const GOL_CELLS: usize = 65536
+const GOL_WORDS: usize = 1024
+const GOL_GENS: usize = 100
+
+struct GolState {
+    init_bytes: List<u8>,
+    init_bits: List<u64>,
+    bits_a: List<u64>,
+    bits_b: List<u64>,
+    last_chk: u64,
+}
+
+fn GolState.new() GolState {
+    var init_bytes: List<u8> = List<u8>.filled(GOL_CELLS, 0)
+    var init_bits: List<u64> = List<u64>.filled(GOL_WORDS, 0)
+    var seed: u64 = 0xdeadbeefcafebabe
+    for y in 0..<GOL_H {
+        for w in 0..<4 {
+            let r0: u64 = splitmix64_next(mut seed)
+            let r1: u64 = splitmix64_next(mut seed)
+            let word: u64 = r0 & r1
+            init_bits[y * 4 + w] = word
+            let base: usize = y * GOL_W + w * 64
+            for b in 0..<64 {
+                init_bytes[base + b] = u8.wrap((word >> u64(b)) & 1)
+            }
+        }
+    }
+    return GolState{
+        init_bytes: own init_bytes,
+        init_bits: own init_bits,
+        bits_a: List<u64>.filled(GOL_WORDS, 0),
+        bits_b: List<u64>.filled(GOL_WORDS, 0),
+        last_chk: 0,
+    }
+}
+
+fn gol_step_bytes(cur: []u8, nxt: mut []u8) {
+    for y in 0..<GOL_H {
+        let ym: usize = ((y -% 1) & 255) << 8
+        let yc: usize = y << 8
+        let yp: usize = ((y + 1) & 255) << 8
+        for x in 0..<GOL_W {
+            let xm: usize = (x -% 1) & 255
+            let xp: usize = (x + 1) & 255
+            let n: u32 = (
+                u32(cur[ym + xm])
+                + u32(cur[ym + x])
+                + u32(cur[ym + xp])
+                + u32(cur[yc + xm])
+                + u32(cur[yc + xp])
+                + u32(cur[yp + xm])
+                + u32(cur[yp + x])
+                + u32(cur[yp + xp])
+            )
+            let alive: u8 = cur[yc + x]
+            if n == 3 || (n == 2 && alive != 0) {
+                nxt[yc + x] = 1
+            } else {
+                nxt[yc + x] = 0
+            }
+        }
+    }
+}
+
+fn (st: mut GolState)->bench_idiomatic(_: mut u64) u64 {
+    var buf_a: List<u8> = st.init_bytes.clone()
+    var buf_b: List<u8> = List<u8>.filled(GOL_CELLS, 0)
+
+    for gen in 0..<GOL_GENS {
+        if (gen & 1) == 0 {
+            gol_step_bytes(buf_a, mut buf_b)
+        } else {
+            gol_step_bytes(buf_b, mut buf_a)
+        }
+    }
+
+    var live: u64 = 0
+    var pos_hash: u64 = 0
+    for idx in 0..<GOL_CELLS {
+        if buf_a[idx] != 0 {
+            live += 1
+            pos_hash +%= u64(idx) *% 2654435761 +% 1
+        }
+    }
+    let res: u64 = (live << 32) ^ pos_hash
+    st.last_chk = res
+    return res
+}
+
+fn gol_step_swar(cur: []u64, nxt: mut []u64) {
+    var t0: u64 = cur[1020]
+    var t1: u64 = cur[1021]
+    var t2: u64 = cur[1022]
+    var t3: u64 = cur[1023]
+
+    var m0: u64 = cur[0]
+    var m1: u64 = cur[1]
+    var m2: u64 = cur[2]
+    var m3: u64 = cur[3]
+
+    for y in 0..<GOL_H {
+        let yb: usize = ((y +% 1) & 255) << 2
+        let b0: u64 = cur[yb]
+        let b1: u64 = cur[yb +% 1]
+        let b2: u64 = cur[yb +% 2]
+        let b3: u64 = cur[yb +% 3]
+        let yc: usize = y << 2
+
+        var tl: u64 = (t0 << 1) | (t3 >> 63)
+        var tr: u64 = (t0 >> 1) | (t1 << 63)
+        var ml: u64 = (m0 << 1) | (m3 >> 63)
+        var mr: u64 = (m0 >> 1) | (m1 << 63)
+        var bl: u64 = (b0 << 1) | (b3 >> 63)
+        var br: u64 = (b0 >> 1) | (b1 << 63)
+        var p0: u64 = tl ^ t0
+        var a0: u64 = p0 ^ tr
+        var a1: u64 = (tl & t0) | (p0 & tr)
+        var p1: u64 = bl ^ b0
+        var g0: u64 = p1 ^ br
+        var g1: u64 = (bl & b0) | (p1 & br)
+        var h0: u64 = ml ^ mr
+        var h1: u64 = ml & mr
+        var p2: u64 = a0 ^ g0
+        var s0: u64 = p2 ^ h0
+        var c1: u64 = (a0 & g0) | (p2 & h0)
+        var p3: u64 = a1 ^ g1
+        var d1: u64 = p3 ^ h1
+        var d2: u64 = (a1 & g1) | (p3 & h1)
+        nxt[yc] = ~(d2 | (d1 & c1)) & (d1 ^ c1) & (s0 | m0)
+
+        tl = (t1 << 1) | (t0 >> 63)
+        tr = (t1 >> 1) | (t2 << 63)
+        ml = (m1 << 1) | (m0 >> 63)
+        mr = (m1 >> 1) | (m2 << 63)
+        bl = (b1 << 1) | (b0 >> 63)
+        br = (b1 >> 1) | (b2 << 63)
+        p0 = tl ^ t1
+        a0 = p0 ^ tr
+        a1 = (tl & t1) | (p0 & tr)
+        p1 = bl ^ b1
+        g0 = p1 ^ br
+        g1 = (bl & b1) | (p1 & br)
+        h0 = ml ^ mr
+        h1 = ml & mr
+        p2 = a0 ^ g0
+        s0 = p2 ^ h0
+        c1 = (a0 & g0) | (p2 & h0)
+        p3 = a1 ^ g1
+        d1 = p3 ^ h1
+        d2 = (a1 & g1) | (p3 & h1)
+        nxt[yc +% 1] = ~(d2 | (d1 & c1)) & (d1 ^ c1) & (s0 | m1)
+
+        tl = (t2 << 1) | (t1 >> 63)
+        tr = (t2 >> 1) | (t3 << 63)
+        ml = (m2 << 1) | (m1 >> 63)
+        mr = (m2 >> 1) | (m3 << 63)
+        bl = (b2 << 1) | (b1 >> 63)
+        br = (b2 >> 1) | (b3 << 63)
+        p0 = tl ^ t2
+        a0 = p0 ^ tr
+        a1 = (tl & t2) | (p0 & tr)
+        p1 = bl ^ b2
+        g0 = p1 ^ br
+        g1 = (bl & b2) | (p1 & br)
+        h0 = ml ^ mr
+        h1 = ml & mr
+        p2 = a0 ^ g0
+        s0 = p2 ^ h0
+        c1 = (a0 & g0) | (p2 & h0)
+        p3 = a1 ^ g1
+        d1 = p3 ^ h1
+        d2 = (a1 & g1) | (p3 & h1)
+        nxt[yc +% 2] = ~(d2 | (d1 & c1)) & (d1 ^ c1) & (s0 | m2)
+
+        tl = (t3 << 1) | (t2 >> 63)
+        tr = (t3 >> 1) | (t0 << 63)
+        ml = (m3 << 1) | (m2 >> 63)
+        mr = (m3 >> 1) | (m0 << 63)
+        bl = (b3 << 1) | (b2 >> 63)
+        br = (b3 >> 1) | (b0 << 63)
+        p0 = tl ^ t3
+        a0 = p0 ^ tr
+        a1 = (tl & t3) | (p0 & tr)
+        p1 = bl ^ b3
+        g0 = p1 ^ br
+        g1 = (bl & b3) | (p1 & br)
+        h0 = ml ^ mr
+        h1 = ml & mr
+        p2 = a0 ^ g0
+        s0 = p2 ^ h0
+        c1 = (a0 & g0) | (p2 & h0)
+        p3 = a1 ^ g1
+        d1 = p3 ^ h1
+        d2 = (a1 & g1) | (p3 & h1)
+        nxt[yc +% 3] = ~(d2 | (d1 & c1)) & (d1 ^ c1) & (s0 | m3)
+
+        t0 = m0
+        t1 = m1
+        t2 = m2
+        t3 = m3
+        m0 = b0
+        m1 = b1
+        m2 = b2
+        m3 = b3
+    }
+}
+
+fn (st: mut GolState)->bench_optimized(_: mut u64) u64 {
+    for wi in 0..<GOL_WORDS {
+        st.bits_a[wi] = st.init_bits[wi]
+    }
+
+    for gen in 0..<GOL_GENS {
+        if (gen & 1) == 0 {
+            gol_step_swar(st.bits_a, mut st.bits_b)
+        } else {
+            gol_step_swar(st.bits_b, mut st.bits_a)
+        }
+    }
+
+    let debruijn64: [64]u8 = [
+        0,
+        1,
+        48,
+        2,
+        57,
+        49,
+        28,
+        3,
+        61,
+        58,
+        50,
+        42,
+        38,
+        29,
+        17,
+        4,
+        62,
+        55,
+        59,
+        36,
+        53,
+        51,
+        43,
+        22,
+        45,
+        39,
+        33,
+        30,
+        24,
+        18,
+        12,
+        5,
+        63,
+        47,
+        56,
+        27,
+        60,
+        41,
+        37,
+        16,
+        54,
+        35,
+        52,
+        21,
+        44,
+        32,
+        23,
+        11,
+        46,
+        26,
+        40,
+        15,
+        34,
+        20,
+        31,
+        10,
+        25,
+        14,
+        19,
+        9,
+        13,
+        8,
+        7,
+        6,
+    ]
+    var live: u64 = 0
+    var pos_hash: u64 = 0
+    for wi in 0..<GOL_WORDS {
+        var w: u64 = st.bits_a[wi]
+        let base: u64 = u64(wi) << 6
+        for w != 0 {
+            let lsb: u64 = w & (0 -% w)
+            let b: u64 = u64(debruijn64[usize((lsb *% 0x03f79d71b4cb0a89) >> 58)])
+            let idx: u64 = base +% b
+            live += 1
+            pos_hash +%= idx *% 2654435761 +% 1
+            w &= w -% 1
+        }
+    }
+    return (live << 32) ^ pos_hash
+}
+
+// ============================================================================
+// 3. CSR Sparse Matrix-Vector Multiplication (16384x16384, 16 nnz/row, 20 iters)
+// ============================================================================
+const SPMV_N: usize = 16384
+const SPMV_ROW_NNZ: usize = 16
+const SPMV_NNZ: usize = 262144
+const SPMV_ITERS: usize = 20
+const SPMV_X_LEN: usize = 16404
+
+struct SpmvState {
+    row_ptr: List<u32>,
+    cols: List<u32>,
+    vals: List<f64>,
+    x: List<f64>,
+    y: List<f64>,
+    last_chk: u64,
+}
+
+fn SpmvState.new() SpmvState {
+    var row_ptr: List<u32> = List<u32>.filled(SPMV_N + 1, 0)
+    var cols: List<u32> = List<u32>.filled(SPMV_NNZ, 0)
+    var vals: List<f64> = List<f64>.filled(SPMV_NNZ, 0.0)
+    var x: List<f64> = List<f64>.filled(SPMV_X_LEN, 0.0)
+
+    var seed: u64 = 0x5555aaaa12345678
+    for r in 0..<(SPMV_N + 1) {
+        row_ptr[r] = u32(r * SPMV_ROW_NNZ)
+    }
+    for r in 0..<SPMV_N {
+        let base: usize = r * SPMV_ROW_NNZ
+        for s in 0..<SPMV_ROW_NNZ {
+            let h: u64 = splitmix64_next(mut seed)
+            let col: u32
+            if s < 8 {
+                col = (u32(r) +% u32.wrap(h & 255) +% 16256) & 16383
+            } else {
+                col = u32.wrap(h & 16383)
+            }
+            cols[base + s] = col
+            vals[base + s] = f64(u32.wrap((h >> 16) & 31)) - 15.5
+        }
+    }
+    for i in 0..<SPMV_X_LEN {
+        x[i] = f64((i & 15) + 1) * 0.0625
+    }
+    return SpmvState{
+        row_ptr: own row_ptr,
+        cols: own cols,
+        vals: own vals,
+        x: own x,
+        y: List<f64>.filled(SPMV_N, 0.0),
+        last_chk: 0,
+    }
+}
+
+fn (st: mut SpmvState)->bench_idiomatic(_: mut u64) u64 {
+    var y: List<f64> = List<f64>.filled(SPMV_N, 0.0)
+    for iter in 0..<SPMV_ITERS {
+        for r in 0..<SPMV_N {
+            let start: usize = usize(st.row_ptr[r])
+            let end: usize = usize(st.row_ptr[r + 1])
+            var sum: f64 = 0.0
+            for k in start..<end {
+                sum += st.vals[k] * st.x[iter + usize(st.cols[k])]
+            }
+            y[r] += sum
+        }
+    }
+    var chk: u64 = 0
+    for r in 0..<SPMV_N {
+        let iv: u64 = u64.wrap(i64(y[r] * 32.0 + 1048576.0))
+        chk = ((chk ^ iv) *% 11400714819323198485) +% u64(r)
+    }
+    st.last_chk = chk
+    return chk
+}
+
+fn (st: mut SpmvState)->bench_optimized(_: mut u64) u64 {
+    let rp: []u32 = st.row_ptr
+    let cols: []u32 = st.cols
+    let vals: []f64 = st.vals
+    let x: []f64 = st.x
+    let y: mut []f64 = mut st.y[0..<SPMV_N]
+
+    for r in 0..<SPMV_N {
+        y[r] = 0.0
+    }
+    var iter: usize = 0
+    for iter < SPMV_ITERS {
+        let xb: []f64 = x[iter..<SPMV_X_LEN]
+        for r in 0..<SPMV_N {
+            var k: usize = usize(rp[r])
+            let end: usize = usize(rp[r +% 1])
+            var acc0: f64x4 = f64x4.filled(0.0)
+            var acc1: f64x4 = f64x4.filled(0.0)
+            for (k +% 2) <= end {
+                let c0: usize = usize(cols[k])
+                let v0: f64x4 = f64x4.filled(vals[k])
+                let x0: f64x4 = f64x4.load(xb[c0..<(c0 +% 4)])
+                acc0 = acc0 + v0 * x0
+
+                let c1: usize = usize(cols[k +% 1])
+                let v1: f64x4 = f64x4.filled(vals[k +% 1])
+                let x1: f64x4 = f64x4.load(xb[c1..<(c1 +% 4)])
+                acc1 = acc1 + v1 * x1
+                k +%= 2
+            }
+            for k < end {
+                let c0: usize = usize(cols[k])
+                let v0: f64x4 = f64x4.filled(vals[k])
+                let x0: f64x4 = f64x4.load(xb[c0..<(c0 +% 4)])
+                acc0 = acc0 + v0 * x0
+                k +%= 1
+            }
+            y[r] += (acc0 + acc1).sum()
+        }
+        iter +%= 4
+    }
+    var chk: u64 = 0
+    for r in 0..<SPMV_N {
+        let iv: u64 = u64.wrap(i64(y[r] * 32.0 + 1048576.0))
+        chk = ((chk ^ iv) *% 11400714819323198485) +% u64(r)
+    }
+    return chk
+}
+
+// ============================================================================
+// 4. Bloom Filter (131072 bits = 2048 u64, K=4, 16384 inserts, 200000 queries)
+// ============================================================================
+const BLOOM_WORDS: usize = 2048
+const BLOOM_MASK: u64 = 131071
+const BLOOM_MASK32: u32 = 131071
+const BLOOM_INSERTS: usize = 16384
+const BLOOM_QUERIES: usize = 200000
+
+struct BloomState {
+    ins: List<u64>,
+    qry: List<u64>,
+    bits: List<u64>,
+    last_chk: u64,
+}
+
+fn bloom_mix(z_in: u64) u64 {
+    var z: u64 = z_in
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+fn BloomState.new() BloomState {
+    var ins: List<u64> = List<u64>.filled(BLOOM_INSERTS, 0)
+    var qry: List<u64> = List<u64>.filled(BLOOM_QUERIES, 0)
+    var seed: u64 = 0x777788889999aaaa
+    for i in 0..<BLOOM_INSERTS {
+        ins[i] = splitmix64_next(mut seed)
+    }
+    for i in 0..<BLOOM_QUERIES {
+        let r: u64 = splitmix64_next(mut seed)
+        if (i & 3) == 0 {
+            qry[i] = ins[usize(r & 16383)]
+        } else {
+            qry[i] = r
+        }
+    }
+    return BloomState{
+        ins: own ins,
+        qry: own qry,
+        bits: List<u64>.filled(BLOOM_WORDS, 0),
+        last_chk: 0,
+    }
+}
+
+fn (st: mut BloomState)->bench_idiomatic(_: mut u64) u64 {
+    var bits: List<u64> = List<u64>.filled(BLOOM_WORDS, 0)
+    for i in 0..<BLOOM_INSERTS {
+        let key: u64 = st.ins[i]
+        let h1: u64 = bloom_mix(key)
+        let h2: u64 = bloom_mix(key ^ 0x9e3779b97f4a7c15) | 1
+        for j in 0..<4 {
+            let pos: u32 = u32.wrap((h1 +% (u64(j) *% h2)) & BLOOM_MASK)
+            bits[usize(pos >> 6)] |= u64(1) << u64(pos & 63)
+        }
+    }
+
+    var hits: u64 = 0
+    var hit_hash: u64 = 0
+    for q in 0..<BLOOM_QUERIES {
+        let key: u64 = st.qry[q]
+        let h1: u64 = bloom_mix(key)
+        let h2: u64 = bloom_mix(key ^ 0x9e3779b97f4a7c15) | 1
+        var found: bool = true
+        for j in 0..<4 {
+            let pos: u32 = u32.wrap((h1 +% (u64(j) *% h2)) & BLOOM_MASK)
+            if ((bits[usize(pos >> 6)] >> u64(pos & 63)) & 1) == 0 {
+                found = false
+                break
+            }
+        }
+        if found {
+            hits += 1
+            hit_hash +%= u64(q) *% 2654435761 +% 1
+        }
+    }
+    let res: u64 = (hits << 32) ^ hit_hash
+    st.last_chk = res
+    return res
+}
+
+fn (st: mut BloomState)->bench_optimized(_: mut u64) u64 {
+    let bits: mut []u64 = mut st.bits[0..<BLOOM_WORDS]
+    let ins: []u64 = st.ins
+    let qry: []u64 = st.qry
+
+    let vz: u64x4 = u64x4.filled(0)
+    var w: usize = 0
+    for w < BLOOM_WORDS {
+        vz.store(mut bits[w..<(w +% 4)])
+        w +%= 4
+    }
+
+    for i in 0..<BLOOM_INSERTS {
+        let key: u64 = ins[i]
+        var z1: u64 = key
+        z1 = (z1 ^ (z1 >> 30)) *% 0xbf58476d1ce4e5b9
+        z1 = (z1 ^ (z1 >> 27)) *% 0x94d049bb133111eb
+        let a: u32 = u32.wrap((z1 ^ (z1 >> 31)) & BLOOM_MASK)
+
+        var z2: u64 = key ^ 0x9e3779b97f4a7c15
+        z2 = (z2 ^ (z2 >> 30)) *% 0xbf58476d1ce4e5b9
+        z2 = (z2 ^ (z2 >> 27)) *% 0x94d049bb133111eb
+        let b: u32 = u32.wrap(((z2 ^ (z2 >> 31)) | 1) & BLOOM_MASK)
+
+        let p0: u32 = a
+        let p1: u32 = (p0 +% b) & BLOOM_MASK32
+        let p2: u32 = (p1 +% b) & BLOOM_MASK32
+        let p3: u32 = (p2 +% b) & BLOOM_MASK32
+        bits[usize(p0 >> 6)] |= u64(1) << u64(p0 & 63)
+        bits[usize(p1 >> 6)] |= u64(1) << u64(p1 & 63)
+        bits[usize(p2 >> 6)] |= u64(1) << u64(p2 & 63)
+        bits[usize(p3 >> 6)] |= u64(1) << u64(p3 & 63)
+    }
+
+    var hits: u64 = 0
+    var hit_hash: u64 = 0
+    var q: usize = 0
+    for q < BLOOM_QUERIES {
+        let k0: u64 = qry[q]
+        let k1: u64 = qry[q +% 1]
+        let k2: u64 = qry[q +% 2]
+        let k3: u64 = qry[q +% 3]
+
+        var xa0: u64 = k0
+        xa0 = (xa0 ^ (xa0 >> 30)) *% 0xbf58476d1ce4e5b9
+        xa0 = (xa0 ^ (xa0 >> 27)) *% 0x94d049bb133111eb
+        let a0: u32 = u32.wrap((xa0 ^ (xa0 >> 31)) & BLOOM_MASK)
+        var xb0: u64 = k0 ^ 0x9e3779b97f4a7c15
+        xb0 = (xb0 ^ (xb0 >> 30)) *% 0xbf58476d1ce4e5b9
+        xb0 = (xb0 ^ (xb0 >> 27)) *% 0x94d049bb133111eb
+        let b0: u32 = u32.wrap(((xb0 ^ (xb0 >> 31)) | 1) & BLOOM_MASK)
+
+        var xa1: u64 = k1
+        xa1 = (xa1 ^ (xa1 >> 30)) *% 0xbf58476d1ce4e5b9
+        xa1 = (xa1 ^ (xa1 >> 27)) *% 0x94d049bb133111eb
+        let a1: u32 = u32.wrap((xa1 ^ (xa1 >> 31)) & BLOOM_MASK)
+        var xb1: u64 = k1 ^ 0x9e3779b97f4a7c15
+        xb1 = (xb1 ^ (xb1 >> 30)) *% 0xbf58476d1ce4e5b9
+        xb1 = (xb1 ^ (xb1 >> 27)) *% 0x94d049bb133111eb
+        let b1: u32 = u32.wrap(((xb1 ^ (xb1 >> 31)) | 1) & BLOOM_MASK)
+
+        var xa2: u64 = k2
+        xa2 = (xa2 ^ (xa2 >> 30)) *% 0xbf58476d1ce4e5b9
+        xa2 = (xa2 ^ (xa2 >> 27)) *% 0x94d049bb133111eb
+        let a2: u32 = u32.wrap((xa2 ^ (xa2 >> 31)) & BLOOM_MASK)
+        var xb2: u64 = k2 ^ 0x9e3779b97f4a7c15
+        xb2 = (xb2 ^ (xb2 >> 30)) *% 0xbf58476d1ce4e5b9
+        xb2 = (xb2 ^ (xb2 >> 27)) *% 0x94d049bb133111eb
+        let b2: u32 = u32.wrap(((xb2 ^ (xb2 >> 31)) | 1) & BLOOM_MASK)
+
+        var xa3: u64 = k3
+        xa3 = (xa3 ^ (xa3 >> 30)) *% 0xbf58476d1ce4e5b9
+        xa3 = (xa3 ^ (xa3 >> 27)) *% 0x94d049bb133111eb
+        let a3: u32 = u32.wrap((xa3 ^ (xa3 >> 31)) & BLOOM_MASK)
+        var xb3: u64 = k3 ^ 0x9e3779b97f4a7c15
+        xb3 = (xb3 ^ (xb3 >> 30)) *% 0xbf58476d1ce4e5b9
+        xb3 = (xb3 ^ (xb3 >> 27)) *% 0x94d049bb133111eb
+        let b3: u32 = u32.wrap(((xb3 ^ (xb3 >> 31)) | 1) & BLOOM_MASK)
+
+        let p00: u32 = a0
+        let p01: u32 = (a0 +% b0) & BLOOM_MASK32
+        let p02: u32 = (a0 +% (2 *% b0)) & BLOOM_MASK32
+        let p03: u32 = (a0 +% (3 *% b0)) & BLOOM_MASK32
+
+        let p10: u32 = a1
+        let p11: u32 = (a1 +% b1) & BLOOM_MASK32
+        let p12: u32 = (a1 +% (2 *% b1)) & BLOOM_MASK32
+        let p13: u32 = (a1 +% (3 *% b1)) & BLOOM_MASK32
+
+        let p20: u32 = a2
+        let p21: u32 = (a2 +% b2) & BLOOM_MASK32
+        let p22: u32 = (a2 +% (2 *% b2)) & BLOOM_MASK32
+        let p23: u32 = (a2 +% (3 *% b2)) & BLOOM_MASK32
+
+        let p30: u32 = a3
+        let p31: u32 = (a3 +% b3) & BLOOM_MASK32
+        let p32: u32 = (a3 +% (2 *% b3)) & BLOOM_MASK32
+        let p33: u32 = (a3 +% (3 *% b3)) & BLOOM_MASK32
+
+        let ok0: u64 = (
+            (bits[usize(p00 >> 6)] >> u64(p00 & 63))
+            & (bits[usize(p01 >> 6)] >> u64(p01 & 63))
+            & (bits[usize(p02 >> 6)] >> u64(p02 & 63))
+            & (bits[usize(p03 >> 6)] >> u64(p03 & 63))
+            & 1
+        )
+        let ok1: u64 = (
+            (bits[usize(p10 >> 6)] >> u64(p10 & 63))
+            & (bits[usize(p11 >> 6)] >> u64(p11 & 63))
+            & (bits[usize(p12 >> 6)] >> u64(p12 & 63))
+            & (bits[usize(p13 >> 6)] >> u64(p13 & 63))
+            & 1
+        )
+        let ok2: u64 = (
+            (bits[usize(p20 >> 6)] >> u64(p20 & 63))
+            & (bits[usize(p21 >> 6)] >> u64(p21 & 63))
+            & (bits[usize(p22 >> 6)] >> u64(p22 & 63))
+            & (bits[usize(p23 >> 6)] >> u64(p23 & 63))
+            & 1
+        )
+        let ok3: u64 = (
+            (bits[usize(p30 >> 6)] >> u64(p30 & 63))
+            & (bits[usize(p31 >> 6)] >> u64(p31 & 63))
+            & (bits[usize(p32 >> 6)] >> u64(p32 & 63))
+            & (bits[usize(p33 >> 6)] >> u64(p33 & 63))
+            & 1
+        )
+
+        hits +%= ok0 +% ok1 +% ok2 +% ok3
+        hit_hash +%= (
+            (ok0 *% (u64(q) *% 2654435761 +% 1))
+            +% (ok1 *% (u64(q +% 1) *% 2654435761 +% 1))
+            +% (ok2 *% (u64(q +% 2) *% 2654435761 +% 1))
+            +% (ok3 *% (u64(q +% 3) *% 2654435761 +% 1))
+        )
+        q +%= 4
+    }
+    return (hits << 32) ^ hit_hash
+}
+
+fn main(io: std::Io) !std::IoError {
+    var bb: u64 = 0
+    var bi: BigIntState = BigIntState.new()
+    var gol: GolState = GolState.new()
+    var spmv: SpmvState = SpmvState.new()
+    var bf: BloomState = BloomState.new()
+
+    try bench_run_with("bigint_mul", "idiomatic", BigIntState.bench_idiomatic, mut bi, mut bb, io)
+    try bench_run_with("bigint_mul", "optimized", BigIntState.bench_optimized, mut bi, mut bb, io)
+    try bench_run_with("game_of_life", "idiomatic", GolState.bench_idiomatic, mut gol, mut bb, io)
+    try bench_run_with("game_of_life", "optimized", GolState.bench_optimized, mut gol, mut bb, io)
+    try bench_run_with("sparse_spmv", "idiomatic", SpmvState.bench_idiomatic, mut spmv, mut bb, io)
+    try bench_run_with("sparse_spmv", "optimized", SpmvState.bench_optimized, mut spmv, mut bb, io)
+    try bench_run_with("bloom_filter", "idiomatic", BloomState.bench_idiomatic, mut bf, mut bb, io)
+    try bench_run_with("bloom_filter", "optimized", BloomState.bench_optimized, mut bf, mut bb, io)
+}
