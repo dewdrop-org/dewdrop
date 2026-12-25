@@ -30,10 +30,11 @@ OUT_DIR = ROOT / "build" / "benchmarks" / "formal"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEW_CLI = ROOT / "build" / "dew"
 
-ALL_LANGS = ["dew", "dew_cli", "dafny", "verus", "kani", "lean", "slean", "bee_lean", "cbmc", "frama_c"]
+ALL_LANGS = ["dew", "dew_cli", "clever", "dafny", "verus", "kani", "lean", "slean", "bee_lean", "cbmc", "frama_c"]
 LANG_LABELS = {
     "dew": "Dewdrop (`--prove-only`)",
     "dew_cli": "Dewdrop (`dew prove`)",
+    "clever": "CleverLang (`clever prove`)",
     "dafny": "Dafny",
     "verus": "Verus (Rust)",
     "kani": "Kani (Rust)",
@@ -265,6 +266,18 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     tools: dict[str, dict[str, str | None]] = {
         "dew": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
         "dew_cli": {"bin": str(DEW_CLI) if DEW_CLI.exists() else None, "version": None},
+        "clever": {
+            "bin": _find_tool(
+                "CLEVER",
+                "clever",
+                ["clever/**/bin/clever"],
+                extra_paths=[
+                    Path.home() / ".clever" / "bin" / "clever",
+                    Path.home() / ".local" / "bin" / "clever",
+                ],
+            ),
+            "version": None,
+        },
         "dafny": {"bin": _find_tool("DAFNY", "dafny", ["dafny/**/dafny"]), "version": None},
         "verus": {"bin": _find_tool("VERUS", "verus", ["verus/**/verus"]), "version": None},
         "kani": {"bin": _find_tool("KANI", "kani", ["kani/**/kani"]), "version": None},
@@ -300,6 +313,7 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     version_flags = {
         "dew": ["--version"],
         "dew_cli": ["--version"],
+        "clever": ["--version"],
         "dafny": ["--version"],
         "verus": ["--version"],
         "kani": ["--version"],
@@ -492,6 +506,9 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang == "dew_cli":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
         return [bin_path, "prove", "--no-auto-stdlib", str(src)], src
+    if lang == "clever":
+        src = FORMAL_DIR / "clever" / f"{cid}.clvr"
+        return [bin_path, "prove", str(src)], src
     if lang == "dafny":
         src = FORMAL_DIR / "dafny" / f"{cid}.dfy"
         return [bin_path, "verify", "--verification-time-limit", "30", str(src)], src
@@ -527,6 +544,10 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0 and len(stdout) == 0
         return rc == 4 and "[REFUTED]" in stderr
+    if lang == "clever":
+        if expect_pass:
+            return rc == 0 and "FAILED" not in combined and "proven" in combined
+        return rc == 4 and "FAILED" in combined
     if lang == "dafny":
         if expect_pass:
             return rc == 0 and "0 errors" in combined
@@ -588,33 +609,40 @@ def measure_command(
     usr_time = shutil.which("/usr/bin/time") or ("/usr/bin/time" if Path("/usr/bin/time").exists() else None)
 
     def _run_once() -> tuple[float, float | None, int, str, str]:
-        if usr_time:
-            full_cmd = [usr_time, "-f", "__RSS_KIB__=%M"] + cmd
-        else:
-            full_cmd = cmd
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            full_cmd,
-            cwd=ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        rss_mib: float | None = None
-        stderr_clean_lines = []
-        for line in proc.stderr.splitlines():
-            if line.startswith("__RSS_KIB__="):
-                try:
-                    rss_mib = int(line.split("=", 1)[1].strip()) / 1024.0
-                except ValueError:
-                    pass
+        with tempfile.TemporaryDirectory(prefix="formal-cold-") as td:
+            run_cmd_args = list(cmd)
+            if lang == "clever":
+                cache_dir = Path(td) / "cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                out_manifest = Path(td) / "out.proofs.json"
+                run_cmd_args = run_cmd_args + ["--cache", str(cache_dir), "-o", str(out_manifest)]
+            if usr_time:
+                full_cmd = [usr_time, "-f", "__RSS_KIB__=%M"] + run_cmd_args
             else:
-                stderr_clean_lines.append(line)
-        return dt_ms, rss_mib, proc.returncode, proc.stdout, "\n".join(stderr_clean_lines)
+                full_cmd = run_cmd_args
+            t0 = time.perf_counter()
+            proc = subprocess.run(
+                full_cmd,
+                cwd=ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            rss_mib: float | None = None
+            stderr_clean_lines = []
+            for line in proc.stderr.splitlines():
+                if line.startswith("__RSS_KIB__="):
+                    try:
+                        rss_mib = int(line.split("=", 1)[1].strip()) / 1024.0
+                    except ValueError:
+                        pass
+                else:
+                    stderr_clean_lines.append(line)
+            return dt_ms, rss_mib, proc.returncode, proc.stdout, "\n".join(stderr_clean_lines)
 
     try:
         for _ in range(warmup):
@@ -817,6 +845,8 @@ def main() -> int:
 
     run_env = _mise_env()
     tools = detect_tools(run_env)
+    if tools.get("lean", {}).get("bin") and not run_env.get("CLEVER_LEAN"):
+        run_env["CLEVER_LEAN"] = tools["lean"]["bin"]
     selected_cases = CASES
     if args.case:
         selected_cases = [c for c in CASES if any(f in c["id"] for f in args.case)]
