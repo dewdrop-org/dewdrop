@@ -457,7 +457,8 @@ function loadCliSummary(meta) {
         names.find((n) => n.startsWith('ultra')) ||
         null;
       const kj = names.find((n) => n.startsWith('kujo-')) || null;
-      const ref = names.find((n) => n !== dw && n !== bl && n !== ul && n !== kj) || null;
+      const kv = names.find((n) => n === 'kjq') || null;
+      const ref = names.find((n) => n !== dw && n !== bl && n !== ul && n !== kj && n !== kv) || null;
       rows.push({
         tool: w.tool,
         id: w.id,
@@ -471,6 +472,8 @@ function loadCliSummary(meta) {
         ultraMs: ul && tm[ul] ? tm[ul].median_ms : null,
         kujoName: kj,
         kujoMs: kj && tm[kj] ? tm[kj].median_ms : null,
+        kovaName: kv,
+        kovaMs: kv && tm[kv] ? tm[kv].median_ms : null,
       });
     }
   } else if (fs.existsSync(mdPath)) {
@@ -493,6 +496,7 @@ function loadCliSummary(meta) {
       const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
       const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
       const kujoCol = cols.length >= 9 ? parseMsCell(cols[6] || '') : null;
+      const kovaCol = cols.length >= 10 ? parseMsCell(cols[7] || '') : null;
       rows.push({
         tool,
         id,
@@ -506,6 +510,8 @@ function loadCliSummary(meta) {
         ultraMs: parseMsCell(cols[5] || ''),
         kujoName: kujoCol != null ? `kujo-${tool === 'grep' ? 'rg' : tool}` : null,
         kujoMs: kujoCol,
+        kovaName: kovaCol != null ? `k${tool}` : null,
+        kovaMs: kovaCol,
       });
     }
   } else {
@@ -858,6 +864,8 @@ export interface CliBenchWorkload {
   ultraMs: number | null;
   kujoName: string | null;
   kujoMs: number | null;
+  kovaName: string | null;
+  kovaMs: number | null;
 }
 
 export interface CliBenchSummary {

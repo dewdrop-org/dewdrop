@@ -4,7 +4,7 @@ A comprehensive, checksum-verified 13-column benchmark suite comparing **Dewdrop
 
 Across **16 suites**, the benchmark covers **67 algorithms** and **131 distinct cases** (both **idiomatic** and **best-case optimized** implementations, plus 3 **stdlib** collection benchmarks) × 13 columns = **1,703 benchmark results per full run** on `x86_64` (9 columns / 1,179 results on `macos-aarch64`, 7 columns / 917 results on `riscv64`).
 
-- For the 10-tool native CLI utilities benchmark suite (`dw*`, Blood `b*`, UltraLang `ultra*`, and Kujo `kujo-*` against system rivals), see [`benchmarks/cli/RESULTS.md`](cli/RESULTS.md).
+- For the 10-tool native CLI utilities benchmark suite (`dw*`, Blood `b*`, UltraLang `ultra*`, Kujo `kujo-*`, and Kova `kjq` against system rivals), see [`benchmarks/cli/RESULTS.md`](cli/RESULTS.md).
 - For the ELF64 static linker benchmark suite (`dewlink` vs `mold v3.1.0` vs `ld.lld` vs GNU `ld.bfd` on small, medium, and large workloads), see [`benchmarks/linker/RESULTS.md`](linker/RESULTS.md).
 
 ## Suites & Benchmark Catalog
