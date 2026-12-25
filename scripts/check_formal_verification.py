@@ -44,6 +44,19 @@ def _objcopy_bin() -> str:
     return found
 
 
+def _objdump_bin() -> str:
+    env_bin = os.environ.get("LLVM_OBJDUMP") or os.environ.get("OBJDUMP")
+    if env_bin:
+        resolved = shutil.which(env_bin) or (env_bin if Path(env_bin).is_file() else None)
+        if resolved:
+            return resolved
+        raise RuntimeError(f"LLVM_OBJDUMP/OBJDUMP={env_bin!r} not found")
+    found = shutil.which("llvm-objdump")
+    if not found:
+        raise RuntimeError("llvm-objdump not found on PATH (set LLVM_OBJDUMP/OBJDUMP or install llvm)")
+    return found
+
+
 _ASSUME_KW_RE = re.compile(r"\bassume\b")
 
 
@@ -6999,6 +7012,978 @@ export fn main() -> U32 {
     )
 
 
+def check_adversarial_cbmc_tcb(dew_cli: Path, tmp: Path) -> None:
+    """Adversarial forged-proof-tape TCB tests for `PF_PTR_PRE`, `PF_PTR_BOUNDS`, and `PF_FRAME_CHECK`."""
+    harness_cbmc = tmp / "tcb_forged_cbmc_ptr_frame.dew"
+    harness_cbmc.write_text(
+        _TCB_HARNESS_PREAMBLE
+        + """
+// 1. Valid PF_PTR_PRE (PFACT_PTR_NONNULL & PFACT_PTR_VALID with PTR_OK_READ|PTR_OK_FRESH) -> true, err == 0
+fn run_c01_valid_ptr_pre_fresh() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ | PTR_OK_FRESH, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_PTR_NONNULL, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ | PTR_OK_FRESH, PFACT_SCOPE_PARAM
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_PTR_PRE, 1u32, 0u32, U32_MAX,
+        PF_PTR_PRE, 2u32, 0u32, U32_MAX
+    ];
+    let cert: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt, &ft, 1u32, &tape, &pside, &cert) || cert[0] != PCHK_OK {
+        return 1u32;
+    }
+    var saw_nn = false;
+    var saw_val = false;
+    var ei = 6u32;
+    while ei + PFACT_REC_STRIDE <= cert.length {
+        if cert[ei] == PFACT_PTR_NONNULL && cert[ei + 1u32] == 7u32 { saw_nn = true; }
+        if cert[ei] == PFACT_PTR_VALID && cert[ei + 1u32] == 7u32 &&
+            cert[ei + 3u32] == 16u32 && cert[ei + 4u32] == (PTR_OK_READ | PTR_OK_FRESH) {
+            saw_val = true;
+        }
+        ei = ei + PFACT_REC_STRIDE;
+    }
+    if !saw_nn || !saw_val { return 2u32; }
+    0u32
+}
+
+// 2. Forged PF_PTR_PRE with no matching POB_REQUIRES -> PCHK_ERR_BAD_PTR (27)
+fn run_c02_forged_ptr_pre_no_requires() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
+    ];
+    // (a) Empty pside (0 obligations)
+    let pside_empty: Array<U32> = [2u32, 0u32, 0u32, 0u32];
+    let ft: Array<U32> = [
+        PFACT_PTR_NONNULL, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM
+    ];
+    let pt: Array<U32> = [
+        PF_PTR_PRE, 0u32, 0u32, U32_MAX
+    ];
+    let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 0u32, &tape, &pside_empty, &e1) || e1[0] != PCHK_ERR_BAD_PTR {
+        return 3u32;
+    }
+    // (b) Obligation 0 is POB_ASSIGNS (not POB_REQUIRES)
+    let pside_wrong_kind: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
+    ];
+    let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside_wrong_kind, &e2) || e2[0] != PCHK_ERR_BAD_PTR {
+        return 4u32;
+    }
+    0u32
+}
+
+// 3. Forged PF_PTR_PRE claiming PTR_OK_FRESH when OP_PROOF_PTR_OK only asserts PTR_OK_READ -> PCHK_ERR_BAD_PTR (27)
+fn run_c03_forged_ptr_pre_fresh_escalation() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ | PTR_OK_FRESH, PFACT_SCOPE_PARAM
+    ];
+    let pt: Array<U32> = [
+        PF_PTR_PRE, 0u32, 0u32, U32_MAX
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside, &err) || err[0] != PCHK_ERR_BAD_PTR {
+        return 5u32;
+    }
+    0u32
+}
+
+// 4. Forged PF_PTR_PRE targeting pchk_ptr_split_and_phi:
+//    (a) Valid short-circuit && OP_PHI baseline passes (proving the mini-tape layout is valid)
+//    (b) Crafted 3rd OP_EDGE into phi_owner -> PCHK_ERR_BAD_PTR (27)
+//    (c) Crafted fallthrough bypass into phi_owner (non-terminator before phi_owner) -> PCHK_ERR_BAD_PTR (27)
+fn run_c04_forged_ptr_split_and_phi() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
+    ];
+    // (a) Valid short-circuit && OP_PHI baseline: mlen = 98 (14 mini-rows, phi at 91, phi_owner at 84)
+    let pside_ok: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 91u32, 0u32, 98u32, 0u32,
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 0: entry
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,                                 // 7: 16
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 14: false
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 21: c1
+        OP_BRANCH, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 35u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 63u32, // 28
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 35: b_yes
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,     // 42: c2
+        OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 42u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 91u32, // 49
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 84u32, PSIDE_LOCAL_TAG | 49u32, 0u32, 0u32, TY_VOID,   // 56: c2_edge
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 63: b_no
+        OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 91u32, // 70
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 84u32, PSIDE_LOCAL_TAG | 70u32, 0u32, 0u32, TY_VOID,   // 77: z_edge
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 84: phi_owner
+        OP_PHI, 0u32, PSIDE_LOCAL_TAG | 84u32, 0u32, 0u32, 0u32, TY_BOOL                     // 91: phi
+    ];
+    let ft_ok: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM
+    ];
+    let pt_ok: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_PTR_PRE, 1u32, 0u32, U32_MAX
+    ];
+    let e_ok: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &tape, &pside_ok, &e_ok) || e_ok[0] != PCHK_OK {
+        return 6u32;
+    }
+
+    // (b) Forged 3rd OP_EDGE targeting phi_owner (at 98, phi at 105) -> PCHK_ERR_BAD_PTR (27)
+    let pside_3rd: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, 0u32, 112u32, 0u32,
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 0
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,                                 // 7
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 14
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 21
+        OP_BRANCH, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 35u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 63u32, // 28
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 35
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,     // 42
+        OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 42u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, // 49
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, PSIDE_LOCAL_TAG | 49u32, 0u32, 0u32, TY_VOID,    // 56
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 63
+        OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, // 70
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, PSIDE_LOCAL_TAG | 70u32, 0u32, 0u32, TY_VOID,    // 77
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 84: rogue block
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, 0u32, 0u32, 0u32, TY_VOID,                   // 91: 3rd edge!
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 98: phi_owner
+        OP_PHI, 0u32, PSIDE_LOCAL_TAG | 98u32, 0u32, 0u32, 0u32, TY_BOOL                     // 105: phi
+    ];
+    let e_3rd: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &tape, &pside_3rd, &e_3rd) || e_3rd[0] != PCHK_ERR_BAD_PTR {
+        return 7u32;
+    }
+
+    // (c) Forged fallthrough into phi_owner (CFG-realistic OP_BLOCK + non-terminator OP_CONST immediately before phi_owner at 98) -> PCHK_ERR_BAD_PTR (27)
+    let pside_ft: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, 0u32, 112u32, 0u32,
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 0
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,                                 // 7
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 14
+        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 21
+        OP_BRANCH, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 35u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 63u32, // 28
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 35
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,     // 42
+        OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 42u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, // 49
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, PSIDE_LOCAL_TAG | 49u32, 0u32, 0u32, TY_VOID,    // 56
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 63
+        OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, // 70
+        OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, PSIDE_LOCAL_TAG | 70u32, 0u32, 0u32, TY_VOID,    // 77
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 84: fallthrough predecessor block
+        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,                                     // 91: non-terminator fallthrough!
+        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 98: phi_owner
+        OP_PHI, 0u32, PSIDE_LOCAL_TAG | 98u32, 0u32, 0u32, 0u32, TY_BOOL                     // 105: phi
+    ];
+    let e_ft: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &tape, &pside_ft, &e_ft) || e_ft[0] != PCHK_ERR_BAD_PTR {
+        return 8u32;
+    }
+    0u32
+}
+
+// 5. Valid PF_PTR_BOUNDS (PFACT_PTR_OFFSET_OK within PFACT_PTR_VALID bounds) -> true, err == 0
+fn run_c05_valid_ptr_bounds() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_I64_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_USIZE64
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
+    ];
+    let ft: Array<U32> = [
+        PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_PTR_OFFSET_OK, 21u32, 7u32, 8u32, PTR_OK_READ, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX,
+        PF_PTR_PRE, 1u32, 0u32, U32_MAX,
+        PF_CONST, 2u32, 14u32, U32_MAX,
+        PF_PTR_BOUNDS, 3u32, 1u32, 2u32
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside, &err) || err[0] != PCHK_OK {
+        return 9u32;
+    }
+    0u32
+}
+
+// 6. Forged PF_PTR_BOUNDS: (a) off + width > len, (b) requesting PTR_OK_WRITE from PTR_OK_READ -> PCHK_ERR_BAD_PTR (27)
+fn run_c06_forged_ptr_bounds_oob_and_mode() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_I64_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_USIZE64
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
+        OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
+    ];
+    // (a) off(4) + width(16) = 20 > len(16) -> PCHK_ERR_BAD_PTR
+    let ft_oob: Array<U32> = [
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_PTR_OFFSET_OK, 21u32, 7u32, 16u32, PTR_OK_READ, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_PTR_PRE, 0u32, 0u32, U32_MAX,
+        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_PTR_BOUNDS, 2u32, 0u32, 1u32
+    ];
+    let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft_oob, 1u32, &tape, &pside, &e1) || e1[0] != PCHK_ERR_BAD_PTR {
+        return 10u32;
+    }
+    // (b) PTR_OK_WRITE requested from PTR_OK_READ-only PFACT_PTR_VALID -> PCHK_ERR_BAD_PTR
+    let ft_mode: Array<U32> = [
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_PTR_OFFSET_OK, 21u32, 7u32, 4u32, PTR_OK_WRITE, 0u32
+    ];
+    let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft_mode, 1u32, &tape, &pside, &e2) || e2[0] != PCHK_ERR_BAD_PTR {
+        return 11u32;
+    }
+    0u32
+}
+
+// 7. Forged PF_PTR_BOUNDS citing an uncertified K_EXT premise:
+//    (a) PF_ASSUME_PRE (K_EXT) PFACT_PTR_VALID -> PF_PTR_BOUNDS stays K_EXT (kext_steps > 0) and
+//        CANNOT discharge POB_PTR_BOUNDS (rejected with PCHK_ERR_BAD_OB = 8).
+//    (b) PF_PTR_BOUNDS citing non-PFACT_PTR_VALID premise -> PCHK_ERR_BAD_PTR (27).
+fn run_c07_forged_ptr_bounds_kext_premise() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_MEM_LOAD, 7u32, 4u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside_ob: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        14u32, POB_PTR_BOUNDS, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32
+    ];
+    let ft_ext: Array<U32> = [
+        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_PTR_OFFSET_OK, 7u32, 7u32, 4u32, PTR_OK_READ, 0u32
+    ];
+    let pt_disch: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_PTR_BOUNDS, 1u32, 0u32, U32_MAX,
+        PF_DISCHARGE, 0u32, 1u32, U32_MAX
+    ];
+    let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_disch, &ft_ext, 1u32, &tape, &pside_ob, &e1) || e1[0] != PCHK_ERR_BAD_OB {
+        return 12u32;
+    }
+    // Without POB_PTR_BOUNDS, certify must count kext_steps == 2 (never promoted to K_CORE) and export 0 facts
+    let pside_none: Array<U32> = [2u32, 0u32, 0u32, 0u32];
+    let pt_nodisch: Array<U32> = [
+        PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
+        PF_PTR_BOUNDS, 1u32, 0u32, U32_MAX
+    ];
+    let cert: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt_nodisch, &ft_ext, 0u32, &tape, &pside_none, &cert) ||
+        cert[2] != 0u32 || cert[3] != 2u32 || cert.length != 6u32 {
+        return 13u32;
+    }
+    // (b) Non-PFACT_PTR_VALID premise -> PCHK_ERR_BAD_PTR (27)
+    let ft_wrong: Array<U32> = [
+        PFACT_REL_EQ, 7u32, 7u32, 0u32, 0u32, 0u32,
+        PFACT_PTR_OFFSET_OK, 7u32, 7u32, 4u32, PTR_OK_READ, 0u32
+    ];
+    let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt_nodisch, &ft_wrong, 0u32, &tape, &pside_none, &e2) || e2[0] != PCHK_ERR_BAD_PTR {
+        return 14u32;
+    }
+    0u32
+}
+
+// 8. Valid PF_FRAME_CHECK (PFACT_MEM_ASSIGNS with PFACT_ASSIGNS_NO_BARRIER_BIT on pure read-only fn) -> true, err == 0
+fn run_c08_valid_frame_no_barrier() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_MEM_LOAD, 7u32, 4u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
+    ];
+    let ft: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 0u32, PFACT_ASSIGNS_NO_BARRIER_BIT, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_FRAME_CHECK, 0u32, U32_MAX, U32_MAX,
+        PF_DISCHARGE, 0u32, 0u32, U32_MAX
+    ];
+    let cert: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if !proof_check_tape_certify(&pt, &ft, 1u32, &tape, &pside, &cert) || cert[0] != PCHK_OK {
+        return 15u32;
+    }
+    var saw_nb = false;
+    var ei = 6u32;
+    while ei + PFACT_REC_STRIDE <= cert.length {
+        if cert[ei] == PFACT_MEM_ASSIGNS && cert[ei + 2u32] == 0u32 &&
+            cert[ei + 3u32] == PFACT_ASSIGNS_NO_BARRIER_BIT && cert[ei + 5u32] == PFACT_SCOPE_RETURN {
+            saw_nb = true;
+        }
+        ei = ei + PFACT_REC_STRIDE;
+    }
+    if !saw_nb { return 16u32; }
+    0u32
+}
+
+// 9. Forged PF_FRAME_CHECK with OP_MEM_STORE writing an unassigned pointer parameter -> PCHK_ERR_BAD_FRAME (28)
+//    (a) written_mask = 1u32 omits param 1 (rejected on written_mask)
+//    (b) written_mask = 3u32 matches param 1 while POB_ASSIGNS only permits param 0 (explicitly exercises assigns_mask)
+fn run_c09_forged_frame_unassigned_param() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
+        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
+        OP_MEM_STORE, 14u32, 21u32, 0u32, 4u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, PSIDE_PARAM_TAG, 4u32, 0u32, 0u32
+    ];
+    let pt: Array<U32> = [
+        PF_FRAME_CHECK, 0u32, U32_MAX, U32_MAX
+    ];
+    // (a) written_mask = 1u32 omits param 1
+    let ft: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 1u32, 16u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside, &err) || err[0] != PCHK_ERR_BAD_FRAME {
+        return 17u32;
+    }
+    // (b) written_mask = 3u32 matches param 1 while POB_ASSIGNS only permits param 0 -> assigns_mask rejection
+    let ft_amask: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 3u32, 16u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let err2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft_amask, 1u32, &tape, &pside, &err2) || err2[0] != PCHK_ERR_BAD_FRAME {
+        return 18u32;
+    }
+    0u32
+}
+
+// 10. Forged PF_FRAME_CHECK claiming PFACT_ASSIGNS_NO_BARRIER_BIT on a function containing OP_MEM_FENCE -> PCHK_ERR_BAD_FRAME (28)
+fn run_c10_forged_frame_no_barrier_fence() -> U32 {
+    let tape: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_MEM_FENCE, 0u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
+    ];
+    let ft: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 0u32, PFACT_ASSIGNS_NO_BARRIER_BIT, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_FRAME_CHECK, 0u32, U32_MAX, U32_MAX
+    ];
+    let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside, &err) || err[0] != PCHK_ERR_BAD_FRAME {
+        return 19u32;
+    }
+    0u32
+}
+
+// 11. Forged PF_FRAME_CHECK claiming PFACT_ASSIGNS_NO_BARRIER_BIT with OP_RUNTIME_CALL or OP_SCRATCH_MARK -> PCHK_ERR_BAD_FRAME (28)
+fn run_c11_forged_frame_no_barrier_rt_and_scratch() -> U32 {
+    let pside: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
+    ];
+    let ft: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 0u32, PFACT_ASSIGNS_NO_BARRIER_BIT, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_FRAME_CHECK, 0u32, U32_MAX, U32_MAX
+    ];
+    // (a) OP_RUNTIME_CALL (even read-only SVC_MARK)
+    let tape_rt: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_RUNTIME_CALL, SVC_MARK, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape_rt, &pside, &e1) || e1[0] != PCHK_ERR_BAD_FRAME {
+        return 20u32;
+    }
+    // (b) OP_SCRATCH_MARK
+    let tape_sm: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_SCRATCH_MARK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft, 1u32, &tape_sm, &pside, &e2) || e2[0] != PCHK_ERR_BAD_FRAME {
+        return 21u32;
+    }
+    0u32
+}
+
+// 12. Forged PF_FRAME_CHECK with out-of-range flags (flags > PFACT_ASSIGNS_FLAGS_MAX):
+//     (a) Out-of-range flags in fact_table -> PCHK_ERR_MALFORMED_FACT (15)
+//     (b) Out-of-range flags in callee contract in pside -> PCHK_ERR_BAD_FRAME (28)
+fn run_c12_forged_frame_oob_flags() -> U32 {
+    let tape_ro: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
+    ];
+    let pside_ro: Array<U32> = [
+        2u32, 0u32, 1u32, 0u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
+    ];
+    let ft_oob: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 0u32, PFACT_ASSIGNS_FLAGS_MAX + 1u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let pt: Array<U32> = [
+        PF_FRAME_CHECK, 0u32, U32_MAX, U32_MAX
+    ];
+    let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft_oob, 1u32, &tape_ro, &pside_ro, &e1) || e1[0] != PCHK_ERR_MALFORMED_FACT {
+        return 22u32;
+    }
+    // (b) Out-of-range flags in callee 99 contract in pside -> PCHK_ERR_BAD_FRAME (28)
+    let tape_call: Array<U32> = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        OP_CALL, 99u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT
+    ];
+    let pside_call_oob: Array<U32> = [
+        2u32, 0u32, 1u32, 12u32,
+        0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY,
+        99u32, 0u32, PFACT_MEM_ASSIGNS, 99u32, 0u32, PFACT_ASSIGNS_FLAGS_MAX + 1u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let ft_ok: Array<U32> = [
+        PFACT_MEM_ASSIGNS, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_RETURN
+    ];
+    let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if proof_check_tape_bound(&pt, &ft_ok, 1u32, &tape_call, &pside_call_oob, &e2) || e2[0] != PCHK_ERR_BAD_FRAME {
+        return 23u32;
+    }
+    0u32
+}
+
+export fn main() -> U32 {
+    var r = run_c01_valid_ptr_pre_fresh(); if r != 0u32 { return r; }
+    r = run_c02_forged_ptr_pre_no_requires(); if r != 0u32 { return r; }
+    r = run_c03_forged_ptr_pre_fresh_escalation(); if r != 0u32 { return r; }
+    r = run_c04_forged_ptr_split_and_phi(); if r != 0u32 { return r; }
+    r = run_c05_valid_ptr_bounds(); if r != 0u32 { return r; }
+    r = run_c06_forged_ptr_bounds_oob_and_mode(); if r != 0u32 { return r; }
+    r = run_c07_forged_ptr_bounds_kext_premise(); if r != 0u32 { return r; }
+    r = run_c08_valid_frame_no_barrier(); if r != 0u32 { return r; }
+    r = run_c09_forged_frame_unassigned_param(); if r != 0u32 { return r; }
+    r = run_c10_forged_frame_no_barrier_fence(); if r != 0u32 { return r; }
+    r = run_c11_forged_frame_no_barrier_rt_and_scratch(); if r != 0u32 { return r; }
+    r = run_c12_forged_frame_oob_flags(); if r != 0u32 { return r; }
+    0u32
+}
+"""
+    )
+    out_cbmc = tmp / "tcb_forged_cbmc_ptr_frame"
+    sources_cbmc = [
+        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
+        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
+        str(ROOT / "self_host/20_midend/proof_check.dew"),
+        str(harness_cbmc),
+    ]
+    res_cbmc = run([str(dew_cli), "build", "-o", str(out_cbmc)] + sources_cbmc, check=False)
+    if res_cbmc.returncode != 0:
+        raise RuntimeError(f"CBMC ptr/frame TCB harness build failed:\n{res_cbmc.stderr}")
+    ex_cbmc = run([str(out_cbmc)], check=False)
+    if ex_cbmc.returncode != 0:
+        raise RuntimeError(
+            f"CBMC ptr/frame TCB proof_check test failed with exit {ex_cbmc.returncode}:\n{ex_cbmc.stderr}"
+        )
+    print(
+        "  [ok] CBMC pointer & frame adversarial TCB tests passed "
+        "(12/12 cases, 21 subchecks covering PCHK_ERR_BAD_PTR=27 & PCHK_ERR_BAD_FRAME=28 verified)"
+    )
+
+
+def check_cbmc_c_proofs(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    """End-to-end CBMC C99 proof verification, optimizer bridge, negative fail-closed, and Wave 5 regression suite."""
+    _ = compiler
+    cbmc_dir = tmp / "cbmc_c_proofs"
+    cbmc_dir.mkdir(parents=True, exist_ok=True)
+    objdump = _objdump_bin()
+
+    # ------------------------------------------------------------------
+    # (a) Positive Wave 2-5 fixtures
+    # ------------------------------------------------------------------
+    f_scalar = ROOT / "fixtures/formal/c_cbmc_scalar.c"
+    f_memory = ROOT / "fixtures/formal/c_cbmc_memory.c"
+    f_ub = ROOT / "fixtures/formal/c_cbmc_ub.c"
+    f_opt = ROOT / "fixtures/formal/c_cbmc_opt.c"
+    f_interop_dew = ROOT / "fixtures/formal/c_cbmc_interop_dew.dew"
+    f_interop_c = ROOT / "fixtures/formal/c_cbmc_interop_c.c"
+
+    for label, cmd in [
+        ("c_cbmc_scalar --prove-only", [str(dew_cli), "cc", "--prove-only", str(f_scalar)]),
+        ("c_cbmc_memory --prove-only", [str(dew_cli), "cc", "--prove-only", str(f_memory)]),
+        ("c_cbmc_ub --prove-only --prove-c-ub", [str(dew_cli), "cc", "--prove-only", "--prove-c-ub", str(f_ub)]),
+        ("c_cbmc_opt --prove-only", [str(dew_cli), "cc", "--prove-only", str(f_opt)]),
+        ("c_cbmc_opt --prove-only --prove-c-ub", [str(dew_cli), "cc", "--prove-only", "--prove-c-ub", str(f_opt)]),
+    ]:
+        r = run(cmd, check=False)
+        if r.returncode != 0:
+            raise RuntimeError(f"CBMC positive fixture `{label}` failed (rc={r.returncode}):\n{r.stderr}")
+
+    # c_cbmc_opt.c: plain -O2 and --prove -O2 executables both exit 0
+    opt_plain = cbmc_dir / "c_cbmc_opt_plain"
+    opt_prove = cbmc_dir / "c_cbmc_opt_prove"
+    run([str(dew_cli), "cc", "-O2", "-o", str(opt_plain), str(f_opt)])
+    run([str(dew_cli), "cc", "-O2", "--prove", "-o", str(opt_prove), str(f_opt)])
+    for label, exe in [("c_cbmc_opt -O2", opt_plain), ("c_cbmc_opt -O2 --prove", opt_prove)]:
+        ex = run([str(exe)], check=False)
+        if ex.returncode != 0:
+            raise RuntimeError(f"{label} exited {ex.returncode}:\n{ex.stderr}")
+
+    # c_cbmc_opt.c: --target=x86_64 --os=linux -O2 --prove -c vs -g -c .text byte-identity & disassembly
+    opt_rel_o = cbmc_dir / "c_cbmc_opt_rel.o"
+    opt_dbg_o = cbmc_dir / "c_cbmc_opt_dbg.o"
+    run([str(dew_cli), "cc", "--target=x86_64", "--os=linux", "-O2", "--prove", "-c", "-o", str(opt_rel_o), str(f_opt)])
+    run([str(dew_cli), "cc", "--target=x86_64", "--os=linux", "-O2", "--prove", "-g", "-c", "-o", str(opt_dbg_o), str(f_opt)])
+    run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(opt_rel_o), str(cbmc_dir / "opt_rel.text")])
+    run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(opt_dbg_o), str(cbmc_dir / "opt_dbg.text")])
+    if (cbmc_dir / "opt_rel.text").read_bytes() != (cbmc_dir / "opt_dbg.text").read_bytes():
+        raise RuntimeError("c_cbmc_opt.c: `dew cc -O2 --prove -g -c` .text differs from `dew cc -O2 --prove -c`")
+
+    dis_head = run([objdump, "-d", "-r", "--disassemble-symbols=dw_checked_head_u32", str(opt_rel_o)]).stdout
+    if "<dw_checked_head_u32>:" not in dis_head:
+        raise RuntimeError(f"missing dw_checked_head_u32 in {opt_rel_o}")
+    if "assert_fail" in dis_head:
+        raise RuntimeError(f"expected 0 assert_fail calls in dw_checked_head_u32:\n{dis_head}")
+    dis_pub = run([objdump, "-d", "-r", "--disassemble-symbols=dw_pub_guarded_read", str(opt_rel_o)]).stdout
+    if "<dw_pub_guarded_read>:" not in dis_pub:
+        raise RuntimeError(f"missing dw_pub_guarded_read in {opt_rel_o}")
+    if not (re.search(r"\btest[ql]?\b", dis_pub) and re.search(r"\bj(e|ne|z|nz)\b", dis_pub)):
+        raise RuntimeError(f"expected dw_pub_guarded_read to keep null check (test + branch):\n{dis_pub}")
+
+    # c_cbmc_interop_dew.dew + c_cbmc_interop_c.c: host plain & --prove execution parity + portable x86-64 ELF trap drop check
+    interop_plain = cbmc_dir / "c_cbmc_interop_plain"
+    interop_prove = cbmc_dir / "c_cbmc_interop_prove"
+    run([str(dew_cli), "build", "-o", str(interop_plain), str(f_interop_dew), str(f_interop_c)])
+    run([str(dew_cli), "build", "--prove", "-o", str(interop_prove), str(f_interop_dew), str(f_interop_c)])
+    for label, exe in [("c_cbmc_interop plain", interop_plain), ("c_cbmc_interop --prove", interop_prove)]:
+        ex = run([str(exe)], check=False)
+        if ex.returncode != 0:
+            raise RuntimeError(f"{label} exited {ex.returncode}:\n{ex.stderr}")
+
+    interop_x86_plain = cbmc_dir / "c_cbmc_interop_x86_plain"
+    interop_x86_prove = cbmc_dir / "c_cbmc_interop_x86_prove"
+    run([str(dew_cli), "build", "--target=x86_64", "--os=linux", "-o", str(interop_x86_plain), str(f_interop_dew), str(f_interop_c)])
+    run([str(dew_cli), "build", "--target=x86_64", "--os=linux", "--prove", "-o", str(interop_x86_prove), str(f_interop_dew), str(f_interop_c)])
+    dis_ip = run([objdump, "-d", str(interop_x86_plain)]).stdout
+    dis_iv = run([objdump, "-d", str(interop_x86_prove)]).stdout
+    plain_traps = len(re.findall(r"callq?\s+\S+\s+<dd_numeric_trap>", dis_ip))
+    prove_traps = len(re.findall(r"callq?\s+\S+\s+<dd_numeric_trap>", dis_iv))
+    if plain_traps == 0 or prove_traps != 0:
+        raise RuntimeError(
+            f"expected dd_numeric_trap calls to drop (>0 -> 0) in c_cbmc_interop "
+            f"(plain={plain_traps}, prove={prove_traps})"
+        )
+    trap_summary = f"dd_numeric_trap={plain_traps}->{prove_traps}"
+
+    # ------------------------------------------------------------------
+    # (b) Negative fail-closed / CEX tests (expect exit 4 + diagnostic)
+    # ------------------------------------------------------------------
+    neg_cases = [
+        (
+            "neg_scalar_assert",
+            ["--prove-only"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "uint32_t bad_scalar(uint32_t x)\n"
+            "__CPROVER_requires(x <= 10u)\n"
+            "{\n"
+            '    __CPROVER_assert(x < 5u, "x must be < 5");\n'
+            "    return x;\n"
+            "}\n"
+            "int main(void) { return (int)bad_scalar(2u); }\n",
+            ["[REFUTED]", "prove"],
+        ),
+        (
+            "neg_mem_bounds",
+            ["--prove-only", "--prove-c-ub"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "uint8_t bad_oob(const uint8_t *buf)\n"
+            "__CPROVER_requires(buf != (const uint8_t *)0 && __CPROVER_r_ok(buf, 4UL))\n"
+            "{\n"
+            "    return buf[4];\n"
+            "}\n"
+            "int main(void) { uint8_t a[8] = {0}; return bad_oob(a); }\n",
+            ["ptr-bounds"],
+        ),
+        (
+            "neg_overlap_memcpy",
+            ["--prove-only", "--prove-c-ub"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "#include <string.h>\n"
+            "void bad_overlap(uint8_t *buf)\n"
+            "__CPROVER_requires(buf != (uint8_t *)0 && __CPROVER_w_ok(buf, 256UL))\n"
+            "{\n"
+            "    memcpy(buf + 16, buf, 128UL);\n"
+            "}\n"
+            "int main(void) { uint8_t a[256] = {0}; bad_overlap(a); return 0; }\n",
+            ["[REFUTED]", "ptr-bounds"],
+        ),
+        (
+            "neg_ub_null_deref",
+            ["--prove-only", "--prove-c-ub"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "uint32_t bad_null(const uint32_t *p) { return *p; }\n"
+            "int main(void) { uint32_t x = 1u; return (int)bad_null(&x); }\n",
+            ["[REFUTED]", "ptr-bounds"],
+        ),
+        (
+            "neg_ub_sadd_overflow",
+            ["--prove-only", "--prove-c-ub"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "int32_t bad_sadd(int32_t a, int32_t b) { return a + b; }\n"
+            "int main(void) { return bad_sadd(1, 2); }\n",
+            ["[REFUTED]", "no-overflow"],
+        ),
+        (
+            "neg_ub_int_min_div_neg1",
+            ["--prove-only", "--prove-c-ub"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "int32_t bad_sdiv(int32_t a, int32_t b)\n"
+            "__CPROVER_requires(b != 0)\n"
+            "{\n"
+            "    return a / b;\n"
+            "}\n"
+            "int main(void) { return bad_sdiv(10, 2); }\n",
+            ["[REFUTED]", "div-zero"],
+        ),
+        (
+            "neg_ub_shift_ge32",
+            ["--prove-only", "--prove-c-ub"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "uint32_t bad_shl(uint32_t x, uint32_t s) { return x << s; }\n"
+            "int main(void) { return (int)bad_shl(1u, 2u); }\n",
+            ["[REFUTED]", "no-overflow"],
+        ),
+        (
+            "neg_strict_assume_non_harness",
+            ["--prove-only", "--prove-strict"],
+            "#include <cprover.h>\n"
+            "#include <stdint.h>\n"
+            "uint32_t bad_assume(uint32_t x) {\n"
+            "    __CPROVER_assume(x < 10u);\n"
+            '    __CPROVER_assert(x < 10u, "assumed");\n'
+            "    return x;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    uint32_t r = bad_assume(1u);\n"
+            '    __CPROVER_assert(r < 10u, "ok");\n'
+            "    return 0;\n"
+            "}\n",
+            ["assume (forbidden under --prove-strict)"],
+        ),
+    ]
+    for name, flags, src, expected_toks in neg_cases:
+        c_path = cbmc_dir / f"{name}.c"
+        c_path.write_text(src, encoding="utf-8")
+        r = run([str(dew_cli), "cc"] + flags + [str(c_path)], check=False)
+        if r.returncode != 4:
+            raise RuntimeError(
+                f"CBMC negative case `{name}` expected exit 4, got {r.returncode}:\n"
+                f"stdout={r.stdout}\nstderr={r.stderr}"
+            )
+        for tok in expected_toks:
+            if tok not in r.stderr:
+                raise RuntimeError(f"CBMC negative case `{name}` missing {tok!r} in stderr:\n{r.stderr}")
+
+    # ------------------------------------------------------------------
+    # (c) Wave 5 Soundness Regressions
+    # ------------------------------------------------------------------
+    # 1. alias_miscompile: static fn so PBRIDGE_OPT_ALLOW_PARAM_PRE engages Pass D MEM_FLAG_RESTRICT;
+    #    p + ((q - p) << 0) with two __CPROVER_is_fresh params MUST NOT elide reload of *q (returns 42u),
+    #    while companion static store_load_fresh & store_load_fresh_idx prove Pass D + mem2reg CSE both
+    #    unindexed (*src/*dst) and scaled indexed (src[i]/dst[i]) fresh accesses to 1 load.
+    reg_alias_c = cbmc_dir / "reg_alias_miscompile.c"
+    reg_alias_c.write_text(
+        "#include <cprover.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        "static uint32_t store_load_fresh(uint32_t *dst, const uint32_t *src)\n"
+        "__CPROVER_requires(dst != NULL && __CPROVER_is_fresh(dst, 4UL))\n"
+        "__CPROVER_requires(src != NULL && __CPROVER_r_ok(src, 4UL))\n"
+        "__CPROVER_assigns(__CPROVER_object_whole(dst))\n"
+        "{\n"
+        "    uint32_t x = *src;\n"
+        "    *dst = x + 1u;\n"
+        "    return x + *src;\n"
+        "}\n"
+        "static uint32_t store_load_fresh_idx(uint32_t *dst, const uint32_t *src, uint32_t i)\n"
+        "__CPROVER_requires(dst != NULL && __CPROVER_is_fresh(dst, 64UL))\n"
+        "__CPROVER_requires(src != NULL && __CPROVER_r_ok(src, 64UL))\n"
+        "__CPROVER_requires(i < 16u)\n"
+        "{\n"
+        "    uint32_t x = src[i];\n"
+        "    dst[i] = x + 1u;\n"
+        "    return x + src[i];\n"
+        "}\n"
+        "static uint32_t alias_miscompile(uint32_t *p, uint32_t *q, uint32_t n)\n"
+        "__CPROVER_requires(p != NULL && __CPROVER_is_fresh(p, 4UL))\n"
+        "__CPROVER_requires(q != NULL && __CPROVER_is_fresh(q, 4UL))\n"
+        "__CPROVER_requires(n <= 10u)\n"
+        "{\n"
+        "    uint32_t v = *q;\n"
+        "    uint32_t *r = p + ((q - p) << 0);\n"
+        "    *r = v + 1u;\n"
+        "    uint32_t out = *q;\n"
+        "    if (n > 0u) {\n"
+        "        return out + alias_miscompile(p, q, n - 1u);\n"
+        "    }\n"
+        "    return out;\n"
+        "}\n"
+        "static uint32_t int2ptr_off(uint32_t *p, uint32_t *q, uint64_t delta, uint32_t n)\n"
+        "__CPROVER_requires(p != NULL && __CPROVER_is_fresh(p, 4UL))\n"
+        "__CPROVER_requires(q != NULL && __CPROVER_is_fresh(q, 4UL))\n"
+        "__CPROVER_requires(n <= 10u)\n"
+        "{\n"
+        "    uint32_t v = *q;\n"
+        "    uint32_t *r = (uint32_t *)((uintptr_t)p + delta);\n"
+        "    *r = v + 1u;\n"
+        "    uint32_t out = *q;\n"
+        "    if (n > 0u) {\n"
+        "        return out + int2ptr_off(p, q, delta, n - 1u);\n"
+        "    }\n"
+        "    return out;\n"
+        "}\n"
+        "static uint32_t int2ptr_const(uint32_t *p, uint32_t *q, uint32_t n)\n"
+        "__CPROVER_requires(p != NULL && __CPROVER_is_fresh(p, 4UL))\n"
+        "__CPROVER_requires(q != NULL && __CPROVER_is_fresh(q, 4UL))\n"
+        "__CPROVER_requires(n <= 10u)\n"
+        "{\n"
+        "    uint32_t v = *q;\n"
+        "    uint32_t *r = (uint32_t *)((uintptr_t)p + 4UL);\n"
+        "    *r = v + 1u;\n"
+        "    uint32_t out = *q;\n"
+        "    if (n > 0u) {\n"
+        "        return out + int2ptr_const(p, q, n - 1u);\n"
+        "    }\n"
+        "    return out;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    uint32_t a = 10u, b = 41u;\n"
+        "    uint32_t dst_arr[16], src_arr[16];\n"
+        "    for (uint32_t k = 0u; k < 16u; k++) { dst_arr[k] = 0u; src_arr[k] = k + 20u; }\n"
+        "    uint32_t s = store_load_fresh(&a, &b);\n"
+        "    uint32_t si = store_load_fresh_idx(dst_arr, src_arr, 3u);\n"
+        "    uint32_t res = alias_miscompile(&a, &b, 0u);\n"
+        "    uint64_t delta = (uint64_t)((uintptr_t)&b - (uintptr_t)&a);\n"
+        "    uint32_t i2p = int2ptr_off(&a, &b, delta, 0u);\n"
+        "    uint32_t keep = (a == 99999u) ? int2ptr_const(&a, &b, 0u) : 0u;\n"
+        "    return (s == 82u && a == 42u && si == 46u && dst_arr[3] == 24u && res == 42u && i2p == 43u && b == 43u && keep == 0u) ? 0 : 1;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    reg_alias_o = cbmc_dir / "reg_alias_miscompile.o"
+    run([str(dew_cli), "cc", "--target=x86_64", "--os=linux", "-O2", "--prove", "-c", "-o", str(reg_alias_o), str(reg_alias_c)])
+    dis_slf = run([objdump, "-d", "--disassemble-symbols=dw_store_load_fresh", str(reg_alias_o)]).stdout
+    if "<dw_store_load_fresh>:" not in dis_slf:
+        raise RuntimeError(f"missing dw_store_load_fresh in {reg_alias_o}")
+    slf_loads = re.findall(r"\bmovl\s+\(%[^)]+\),\s*%", dis_slf)
+    if len(slf_loads) != 1:
+        raise RuntimeError(
+            f"expected Pass D MEM_FLAG_RESTRICT to CSE dw_store_load_fresh to 1 load, got {len(slf_loads)}:\n{dis_slf}"
+        )
+    dis_slfi = run([objdump, "-d", "--disassemble-symbols=dw_store_load_fresh_idx", str(reg_alias_o)]).stdout
+    if "<dw_store_load_fresh_idx>:" not in dis_slfi:
+        raise RuntimeError(f"missing dw_store_load_fresh_idx in {reg_alias_o}")
+    slfi_loads = re.findall(r"\bmovl\s+\(%[^)]+\),\s*%", dis_slfi)
+    if len(slfi_loads) != 1:
+        raise RuntimeError(
+            f"expected Pass D + mem2reg to CSE scaled dw_store_load_fresh_idx to 1 load, got {len(slfi_loads)}:\n{dis_slfi}"
+        )
+    for sym in ("dw_alias_miscompile", "dw_int2ptr_off", "dw_int2ptr_const"):
+        dis_a = run([objdump, "-d", f"--disassemble-symbols={sym}", str(reg_alias_o)]).stdout
+        if f"<{sym}>:" not in dis_a:
+            raise RuntimeError(f"expected out-of-line {sym} symbol in {reg_alias_o}")
+        a_loads = re.findall(r"\bmovl\s+\(%[^)]+\),\s*%", dis_a)
+        if len(a_loads) < 2:
+            raise RuntimeError(
+                f"expected {sym} to keep *q reload (>=2 loads), got {len(a_loads)}:\n{dis_a}"
+            )
+    reg_alias_bin = cbmc_dir / "reg_alias_miscompile"
+    run([str(dew_cli), "cc", "-O2", "--prove", "-o", str(reg_alias_bin), str(reg_alias_c)])
+    ex_alias = run([str(reg_alias_bin)], check=False)
+    if ex_alias.returncode != 0:
+        raise RuntimeError(f"Wave 5 alias_miscompile regression failed (rc={ex_alias.returncode}):\n{ex_alias.stderr}")
+
+    # 2. sum_after_check: loop calling diverging __CPROVER_assigns() check_ptr(p) before *p
+    #    must NOT hoist *p above check_ptr(p). Verified both via portable x86-64 ELF disassembly
+    #    (callq <dw_check_ptr> precedes first movl (%...)) and host runtime timeout (no SIGSEGV).
+    reg_sum_c = cbmc_dir / "reg_sum_after_check.c"
+    reg_sum_c.write_text(
+        "#include <cprover.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        "static uint32_t check_ptr(const uint32_t *p, uint32_t k)\n"
+        "__CPROVER_assigns()\n"
+        "{\n"
+        "    uint32_t spin = 0u;\n"
+        "    while (p == NULL) {\n"
+        "        for (uint32_t j = 0u; j < (k & 3u) + 1u; j++) { spin = spin + 1u; }\n"
+        "        for (uint32_t j = 0u; j < (k & 3u) + 1u; j++) { spin = spin + 1u; }\n"
+        "        if (spin >= 0x7ffffff0u) { spin = 0u; }\n"
+        "    }\n"
+        "    return spin;\n"
+        "}\n"
+        "static uint32_t sum_after_check(const uint32_t *p, uint32_t n)\n"
+        "__CPROVER_requires(n >= 1u && n <= 16u)\n"
+        "__CPROVER_assigns()\n"
+        "{\n"
+        "    uint32_t acc = 0u;\n"
+        "    for (uint32_t i = 0u; i < n; i++)\n"
+        "    __CPROVER_loop_invariant(i <= n)\n"
+        "    __CPROVER_decreases(n - i)\n"
+        "    {\n"
+        "        acc += check_ptr(p, i);\n"
+        "        acc += *p;\n"
+        "    }\n"
+        "    return acc;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    uint32_t x = 7u;\n"
+        "    if (sum_after_check(&x, 3u) != 21u) return 2;\n"
+        "    return (int)sum_after_check(NULL, 3u);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    reg_sum_o = cbmc_dir / "reg_sum_after_check.o"
+    run([str(dew_cli), "cc", "--target=x86_64", "--os=linux", "-O2", "--prove", "-c", "-o", str(reg_sum_o), str(reg_sum_c)])
+    dis_sum = run([objdump, "-d", "-r", "--disassemble-symbols=dw_sum_after_check", str(reg_sum_o)]).stdout
+    if "<dw_sum_after_check>:" not in dis_sum:
+        raise RuntimeError(f"missing dw_sum_after_check in {reg_sum_o}")
+    call_addr = None
+    load_addr = None
+    for line in dis_sum.splitlines():
+        m_call = re.match(r"^\s*([0-9a-fA-F]+):.*\bcallq?\b.*<dw_check_ptr>", line)
+        if m_call and call_addr is None:
+            call_addr = int(m_call.group(1), 16)
+        m_load = re.match(r"^\s*([0-9a-fA-F]+):.*\bmovl?\s+\(%", line)
+        if m_load and load_addr is None:
+            load_addr = int(m_load.group(1), 16)
+    if call_addr is None or load_addr is None or call_addr >= load_addr:
+        raise RuntimeError(
+            f"expected callq <dw_check_ptr> before first movl (%...) in dw_sum_after_check "
+            f"(call_addr={call_addr}, load_addr={load_addr}):\n{dis_sum}"
+        )
+    reg_sum_bin = cbmc_dir / "reg_sum_after_check"
+    run([str(dew_cli), "cc", "-O2", "--prove", "-o", str(reg_sum_bin), str(reg_sum_c)])
+    try:
+        ex_sum = subprocess.run(
+            [str(reg_sum_bin)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=0.5,
+            check=False,
+        )
+        raise RuntimeError(
+            f"Wave 5 sum_after_check regression expected timeout in check_ptr(NULL), "
+            f"but exited with rc={ex_sum.returncode} (SIGSEGV indicates hoisted *NULL load)"
+        )
+    except subprocess.TimeoutExpired:
+        pass
+
+    # 3. wasm32-wasi Public C ABI guardrail: pub_read keeps usize.cmp.eq, static_read folds to bool.const false
+    reg_wasm_c = cbmc_dir / "reg_wasm_public_abi.c"
+    reg_wasm_c.write_text(
+        "int pub_read(const int *p)\n"
+        "__CPROVER_requires(p != 0 && __CPROVER_r_ok(p, 4))\n"
+        "__CPROVER_assigns()\n"
+        "{\n"
+        "    if (p == 0) return -1;\n"
+        "    return *p;\n"
+        "}\n"
+        "static int static_read(const int *p)\n"
+        "__CPROVER_requires(p != 0 && __CPROVER_r_ok(p, 4))\n"
+        "__CPROVER_assigns()\n"
+        "{\n"
+        "    if (p == 0) return -1;\n"
+        "    return *p;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    int x = 7;\n"
+        "    return (pub_read(&x) == 7 && static_read(&x) == 7) ? 0 : 1;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ir_wasm = run([str(dew_cli), "dump", "ir", "--target=wasm32-wasi", "--prove", str(reg_wasm_c)]).stdout
+    m_pub = re.search(r"func pub_read:\n(.*?)(?=\nfunc |\Z)", ir_wasm, re.S)
+    m_static = re.search(r"func static_read:\n(.*?)(?=\nfunc |\Z)", ir_wasm, re.S)
+    if not m_pub or not m_static:
+        raise RuntimeError(f"missing pub_read/static_read in wasm32-wasi IR:\n{ir_wasm}")
+    if "usize.cmp.eq" not in m_pub.group(1):
+        raise RuntimeError(f"expected pub_read to preserve usize.cmp.eq on wasm32-wasi:\n{m_pub.group(1)}")
+    if "bool.const false" not in m_static.group(1) or "usize.cmp.eq" in m_static.group(1):
+        raise RuntimeError(
+            f"expected static_read to fold null check to bool.const false on wasm32-wasi:\n{m_static.group(1)}"
+        )
+
+    print(
+        f"  [ok] CBMC C99 proof suite passed "
+        f"(5 positive fixtures + -g .text byte-identical + {trap_summary}, "
+        f"{len(neg_cases)}/{len(neg_cases)} negative fail-closed, 3/3 Wave 5 soundness regressions)"
+    )
+
+
 def check_positive_and_optimizer_parity(compiler: Path, dew_cli: Path, tmp: Path) -> None:
     suite = ROOT / "fixtures/formal/verified_suite.dew"
 
@@ -13283,6 +14268,8 @@ def main() -> int:
         else:
             check_adversarial_tcb(dew_cli, tmp)
             check_adversarial_lean_kcore_tcb(compiler, dew_cli, tmp)
+            check_adversarial_cbmc_tcb(dew_cli, tmp)
+            check_cbmc_c_proofs(compiler, dew_cli, tmp)
             check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
             check_flag_off_byte_identity(compiler, tmp)
             check_negative_proofs(compiler, tmp)

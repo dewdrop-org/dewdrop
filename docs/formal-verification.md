@@ -6,6 +6,8 @@ All formal specifications, invariants, and soundness theorems in Dewdrop are **1
 
 Coming from Lean 4? See the copy-paste-ready porting guide in [`docs/lean-to-dew.md`](lean-to-dew.md), the real ported benchmark suite in `fixtures/formal/lean_ports/`, and the reusable standard proof library (`stdlib/proof_arith.dew`, `stdlib/proof_bitvec.dew`, `stdlib/proof_seq.dew`, `stdlib/proof_sort.dew`).
 
+Verifying C99 translation units with CBMC-style `__CPROVER_*` contracts and harnesses? See [Section 3](#3-c99-formal-verification-cbmc-style-contracts--harnesses) below and [`docs/c99.md`](c99.md).
+
 ### Lean-Parity Rollout Summary (Phases 1–6)
 
 | Phase | Scope | Fixture / Guide |
@@ -72,19 +74,148 @@ dew check --prove main.dew
 dew build --opt=release --prove -o app main.dew
 ```
 
-## 3. 100% Full-Repository Self-Verification (`just check-formal-verify`)
+## 3. C99 Formal Verification (CBMC-Style Contracts & Harnesses)
 
-Dewdrop formally verifies **100% of its own codebase — all 368/368 `.dew` files** — natively under `--prove-strict` with **zero `assume` statements** and **zero external proof assistants**, enforced automatically by `just check-formal-verify`:
+Dewdrop natively verifies C99 translation units and mixed `.c` + `.dew` programs through the exact same direct-to-SSA pipeline, pre-emission `proof_side` side-table, trusted linear `K_CORE` kernel (`proof_check.dew`), and Pass D optimizer bridge (`proof_opt_bridge.dew`) — with zero AST and zero external solver or proof assistant.
+
+### 3.1 CLI Invocation
+
+| Command / Flag | Behavior |
+| --- | --- |
+| `dew cc --prove [CC FLAGS] file.c` | Verify `__CPROVER_*` contracts, `assert()`, and `nondet_*()` proof harnesses, promote `K_CORE`-certified facts into Pass D, and emit the executable/object. |
+| `dew cc --prove-only file.c` / `dew prove file.c` | Verify C99 contracts and harnesses only; skips all backend codegen and emits zero bytes. |
+| `dew cc --prove-strict file.c` | Require verifiable proof obligations on concrete functions and reject **all** `__CPROVER_assume` / `assume` statements (`[UNDECIDED]`, exit code `4`). |
+| `dew cc --prove-c-ub file.c` | Enable `--prove` plus automatic verification of all 5 C99 undefined-behavior classes across every C translation-unit function. |
+| `--cprover-compat` | Preprocessor flag (on `dew cc`, `dew prove`, `dew check`, `dew build`, `dew run`, `dew compile`) that additionally defines `CBMC=1` and `CPROVER=1` alongside `__DEWDROP_PROVE__=1` so existing CBMC harnesses work unmodified. |
+| `dew build --prove -o app a.c b.dew` | Compile and jointly verify mixed C99 + Dew sources with cross-language contract propagation (also supported by `dew check --prove`, `dew prove`, and `dew run --prove`). |
+| `dewdrop-dew --prove\|--prove-only\|--prove-strict\|--prove-c-ub` | Low-level compiler driver flags (`MODE_FLAG_PROVE_C_UB = 1048576`, `INFO_PROVE_C_UB_BIT = 2048`; `--cprover-compat` is handled at the `dew` CLI / `c_pp.dew` preprocessor layer). |
+
+Any `--prove-only`, `--prove-strict`, or `--prove-c-ub` flag automatically activates proof mode (and triggers proof-mode preprocessing under `dew cc -E` as well).
+
+### 3.2 Preprocessor Integration & Headers
+
+- **Macro definitions (`tooling/common/c_pp.dew`):**
+  - When proof mode is active, `cpp_init_prove_macros` defines `__DEWDROP_PROVE__=1`.
+  - When `--cprover-compat` is also passed, it defines `CBMC=1` and `CPROVER=1`. Predefined proof macros are injected before user `-D`/`-U` flags, so `-U CBMC` or `-U __DEWDROP_PROVE__` cleanly overrides them.
+  - When proof mode is **off**, none of `__DEWDROP_PROVE__`, `CBMC`, or `CPROVER` are defined.
+- **`<cprover.h>` (`stdlib/libc/include/cprover.h`):**
+  - Under `__DEWDROP_PROVE__`, `CBMC`, or `CPROVER`, declares standard scalar `nondet_*()` prototypes (`nondet_bool`, `nondet_char`, `nondet_schar`, `nondet_uchar`, `nondet_short`, `nondet_ushort`, `nondet_int`, `nondet_uint`, `nondet_long`, `nondet_ulong`, `nondet_llong`, `nondet_ullong`, `nondet_size_t`, `nondet_int8_t`..`nondet_uint64_t`, `nondet_float`, `nondet_double`), plus `__CPROVER_r_ok`, `__CPROVER_w_ok`, `__CPROVER_is_fresh`, and `__CPROVER_OBJECT_SIZE` under `__DEWDROP_PROVE__`.
+  - When proof mode is off, expands `__CPROVER_requires`, `__CPROVER_ensures`, `__CPROVER_assigns`, `__CPROVER_frees`, `__CPROVER_loop_invariant`, `__CPROVER_decreases` to empty and `__CPROVER_assert`/`__CPROVER_assume` to `((void)0)`, without including `<stdbool.h>` or polluting user macros.
+  - Even without `<cprover.h>`, the C99 frontend fast-skips `__CPROVER_*` clauses and `__CPROVER_assert`/`__CPROVER_assume` calls with zero SSA or codegen overhead whenever `--prove` is off.
+- **`<assert.h>` (`stdlib/libc/include/assert.h`):**
+  - Unless `NDEBUG` is defined, under `__DEWDROP_PROVE__`, `assert(expr)` expands to `((expr) ? (void)0 : (__CPROVER_assert(0, #expr), __assert_fail(#expr, __FILE__, __LINE__, __func__)))`, turning every C99 `assert(...)` into a compile-time proof obligation while keeping the runtime fallback until Pass D proves and elides it.
+
+### 3.3 Supported `__CPROVER_*` Contracts, Predicates & Proof Harnesses
+
+- **Function contracts** (attached to prototypes and/or definitions, with automatic prototype-to-definition inheritance even when parameter names differ — see `fixtures/formal/c_cbmc_scalar.c`):
+  - `__CPROVER_requires(expr)` → `POB_REQUIRES`
+  - `__CPROVER_ensures(expr)` → `POB_RETURNS` (supports `__CPROVER_return_value` and pre-state `__CPROVER_old(expr)` via `OP_PROOF_BEGIN`)
+  - `__CPROVER_assigns(target, ...)` → `POB_ASSIGNS` (supports empty `__CPROVER_assigns()` for read-only functions, dereferenced output parameters like `*out`, static globals like `g_counter`, and `__CPROVER_object_whole(ptr)`)
+  - `__CPROVER_decreases(expr)` → `POB_DECREASES`
+- **Loop contracts** (immediately before the loop body on `while`, `for`, or `do`):
+  - `__CPROVER_loop_invariant(expr)` → `POB_INVARIANT`
+  - `__CPROVER_decreases(expr)` → `POB_DECREASES`
+  - `__CPROVER_assigns(...)` → `POB_ASSIGNS`
+- **In-body assertions & assumptions:**
+  - `__CPROVER_assert(cond, "msg")` → `POB_PROVE`
+  - `__CPROVER_assume(cond)` → `POB_ASSUME`
+  - Standard C99 `assert(cond)` (via `<assert.h>`)
+- **Pointer & object predicates** (`self_host/00_schema/ir_opcodes.dew`):
+  - `__CPROVER_r_ok(ptr, size)` → `OP_PROOF_PTR_OK` (`673`, `PTR_OK_READ = 1`)
+  - `__CPROVER_w_ok(ptr, size)` → `OP_PROOF_PTR_OK` (`PTR_OK_READ | PTR_OK_WRITE`, `3`)
+  - `__CPROVER_is_fresh(ptr, size)` → `OP_PROOF_PTR_OK` (`PTR_OK_READ | PTR_OK_WRITE | PTR_OK_FRESH`, `7`)
+  - `__CPROVER_OBJECT_SIZE(ptr)` → `OP_PROOF_OBJ_SIZE` (`674`)
+- **Nondeterministic proof harnesses (`nondet_*()`):**
+  - Calling any scalar `nondet_*()` in a zero-arity non-`main` C function (outside loops and proof expressions) lowers to `OP_PROOF_NONDET` (`672`) and automatically classifies that function as a `POB_PROOF_UNIT` (`PSIDE_FLAG_PROOF_UNIT`, verified under `VERIFY_STAGE_PROOF_UNIT = 256`).
+  - `plan_reachability` (`self_host/10_frontend/module_eval.dew`) automatically strips `POB_PROOF_UNIT` harnesses from executable codegen and rejects executable code that calls or takes the address of a proof unit (`DIAG_PROOF_POSITION`). `proof_check.dew` rejects `OP_PROOF_NONDET` outside `POB_PROOF_UNIT` with `PCHK_ERR_BAD_SHAPE`.
+  - Bounded `malloc`/`calloc`/`free` allocations inside harnesses are tracked for `__CPROVER_OBJECT_SIZE`, `__CPROVER_r_ok`, and `__CPROVER_w_ok` (see `fixtures/formal/c_cbmc_memory.c`).
+- **Fail-closed unimplemented CBMC extensions:** `__CPROVER_frees(...)`, `__CPROVER_object_upto(...)`, and C-syntax `__CPROVER_forall`/`__CPROVER_exists` are not yet lowered under `--prove` and fail closed rather than being silently accepted (native `forall`/`exists` remain available in `.dew` files; `__CPROVER_frees(...)` is still expanded to empty by `<cprover.h>` / fast-skipped when `--prove` is off).
+
+Example (adapted from `fixtures/formal/c_cbmc_memory.c` and `fixtures/formal/c_cbmc_scalar.c`):
+
+```c
+#include <cprover.h>
+#include <stddef.h>
+#include <stdint.h>
+
+static int sum_u8(const uint8_t *buf, size_t len, uint32_t *out)
+__CPROVER_requires(len <= 1000000u)
+__CPROVER_requires(buf != NULL && __CPROVER_is_fresh(buf, len))
+__CPROVER_requires(out != NULL && __CPROVER_is_fresh(out, sizeof(*out)))
+__CPROVER_assigns(*out)
+__CPROVER_ensures(__CPROVER_return_value == 0)
+__CPROVER_ensures(*out <= (uint32_t)len * 255u)
+{
+    uint32_t acc = 0u;
+    for (size_t i = 0; i < len; i = i + 1)
+    __CPROVER_loop_invariant(i <= len)
+    __CPROVER_loop_invariant(acc <= (uint32_t)i * 255u)
+    __CPROVER_decreases(len - i)
+    {
+        acc = acc + (uint32_t)buf[i];
+    }
+    *out = acc;
+    return 0;
+}
+
+#if defined(__DEWDROP_PROVE__) || defined(CBMC)
+void harness_sum_u8(void) {
+    size_t len = nondet_size_t();
+    __CPROVER_assume(len > 0 && len <= 16);
+    uint8_t *buf = (uint8_t *)calloc(len, 1);
+    __CPROVER_assume(buf != NULL);
+    uint32_t out = 0u;
+    int rc = sum_u8(buf, len, &out);
+    __CPROVER_assert(rc == 0 && out <= (uint32_t)len * 255u, "sum_u8 postcondition");
+    free(buf);
+}
+#endif
+```
+
+### 3.4 Pre-Proof `mem2reg` & Automatic C99 UB Obligations (`--prove-c-ub`)
+
+Because C99 lowers local variables to stack allocas, `self_host/40_driver/module.dew` runs `c_midend_mem2reg_for_proof` *before* `run_formal_proofs` so C locals become SSA registers and `OP_PHI` nodes visible to the abstract domain, loop-induction prover, and `K_CORE` kernel (under `-O0`/`-Og` with codegen enabled, original C stores are snapshotted and restored after proving so debug builds keep stack slots intact).
+
+When `--prove-c-ub` is passed, `pdrv_verify_c_ub_checks` (`self_host/40_driver/proof_driver.dew`) automatically verifies all 5 C99 undefined-behavior classes across every C translation-unit function (see `fixtures/formal/c_cbmc_ub.c`):
+
+1. **Pointer dereferences, atomics & bounds (`POB_PTR_BOUNDS`):** Every `OP_MEM_LOAD`, `OP_MEM_STORE` (including vector accesses), and `OP_ATOMIC_*` must prove non-null, read/write provenance, and in-bounds byte width from `__CPROVER_r_ok`/`__CPROVER_w_ok`/`__CPROVER_is_fresh`, static arrays, stack allocas, or harness allocations.
+2. **Bulk memory operations (`OP_MEM_BULK` → `POB_PTR_BOUNDS`):** `memcpy` requires writable `dst`, readable `src`, and proven non-overlap; `memmove` requires writable `dst` and readable `src`; `memset` requires writable `dst`.
+3. **Division & remainder (`POB_DIV_ZERO`):** Unsigned and signed 32/64-bit `/` and `%` require a non-zero divisor, and signed `/` and `%` additionally exclude `INT_MIN / -1` (`INT32_MIN` / `INT64_MIN`).
+4. **Signed integer arithmetic overflow (`POB_NO_OVERFLOW`):** Signed 32/64-bit `+`, `-`, `*`, and unary `-` must stay within `[MIN, MAX]` (compiler-synthesized narrow signed casts are exempt from false UB).
+5. **Shift-count & signed left-shift UB (`POB_NO_OVERFLOW`):** Shift counts must satisfy `0 <= s < width` (32 or 64), and signed left shifts (`<<`) additionally require a non-negative LHS and `lhs <= MAX >> s`.
+
+On any unproven or refuted UB obligation, `pdrv_probe_c_ub_cex` searches for concrete violating parameter inputs, prints counterexample bindings via `proof_report_cex_arg` alongside `[REFUTED]` / `[UNDECIDED]`, and aborts compilation with exit code `4`.
+
+### 3.5 `K_CORE` Pointer/Frame Rules, Pass D Optimizer Utilization & C ↔ Dew Interop
+
+- **Trusted `K_CORE` kernel rules (`self_host/20_midend/proof_check.dew`):**
+  - `PF_PTR_PRE` (`29`): extracts `PFACT_PTR_NONNULL` (`31`) and `PFACT_PTR_VALID` (`32`, carrying `PTR_OK_READ`/`PTR_OK_WRITE`/`PTR_OK_FRESH` mode bits) directly from `POB_REQUIRES`, rejecting forged sizes or mode escalation with `PCHK_ERR_BAD_PTR` (`27`).
+  - `PF_PTR_BOUNDS` (`30`): derives `PFACT_PTR_OFFSET_OK` (`33`) from `PFACT_PTR_VALID` + index/offset bounds, rejecting out-of-bounds or alias-forged claims with `PCHK_ERR_BAD_PTR` (`27`).
+  - `PF_FRAME_CHECK` (`31`): linearly verifies every store and call in the function against `POB_ASSIGNS` (approving local allocas, assigned parameters/globals, `__CPROVER_object_whole`, and modular interprocedural callee frame contracts), certifying `PFACT_MEM_ASSIGNS` (`34`) with `PFACT_ASSIGNS_NO_BARRIER_BIT` (`64`) when transitively free of fences, atomics, volatiles, and indirect calls, and rejecting violations with `PCHK_ERR_BAD_FRAME` (`28`).
+- **Pass D optimizer promotions (`self_host/20_midend/proof_opt_bridge.dew`, `fixtures/formal/c_cbmc_opt.c`):**
+  - **Auto-restrict → `VEC_PLAN` & store-load CSE:** Certified `PFACT_PTR_VALID(..., PTR_OK_FRESH)` stamps `MEM_FLAG_RESTRICT` (`512`) onto non-volatile `OP_MEM_LOAD` / `OP_MEM_STORE` rows derived from fresh pointer parameters, unlocking `VEC_PLAN` SIMD auto-vectorization and store-to-load CSE without requiring C99's `restrict` keyword.
+  - **Load-CSE across read-only calls:** Certified `PFACT_MEM_ASSIGNS` with empty write set and `PFACT_ASSIGNS_NO_BARRIER_BIT` (`pbridge_callee_proven_ro_mem`) lets `mem2reg.dew` and `native_ssa_opt.dew` preserve Load-CSE across non-inlined `OP_CALL`s to functions verified with `__CPROVER_assigns()`.
+  - **Dead null-check & `assert()` elision:** Tombstones proven `OP_GUARD_NULL`, `OP_GUARD_TRUE`, `OP_GUARD_ZERO`, `OP_GUARD_DIV_OVERFLOW`, and `OP_GUARD_BOUNDS`, and folds proven non-null `OP_I32_EQZ`/`OP_I64_EQZ` and `==`/`!=` pointer comparisons to constants (eliminating dead `if (!p)` branches and proven `<assert.h>` checks).
+- **C ↔ Dew cross-language contract interop:** Because C99 and Dew share the same SSA tape, `proof_side`, and `proof_facts` tables, verified C `__CPROVER_ensures` / `__CPROVER_assigns` summaries flow directly into Dew callers (and vice versa) — for example, `fixtures/formal/c_cbmc_interop_c.c` + `fixtures/formal/c_cbmc_interop_dew.dew` proves `d >= 1 && d <= 63` from a C callee and elides `OP_GUARD_ZERO` at the Dew division site.
+
+### 3.6 Soundness & ABI Guardrails
+
+- **`__CPROVER_assume` stays in `K_EXT`:** `__CPROVER_assume` lowers to `POB_ASSUME` → `PF_ASSUME_USER` (`K_EXT`). Any function containing `__CPROVER_assume` is marked `fn_has_assume = true` and exports **zero** `proof_facts` to Pass D or interprocedural callers (preventing 1-hop assume laundering). Under `--prove-strict`, **all** `__CPROVER_assume` statements are rejected as `[UNDECIDED]` (use `--prove`, `--prove-only`, or `--prove-c-ub` when verifying `nondet_*()` + `__CPROVER_assume(...)` harnesses).
+- **Public C ABI boundary preservation (`MOD_KIND_PUB`):** In `pbridge_optimize_tape`, parameter-precondition-driven optimizations (`PBRIDGE_OPT_ALLOW_PARAM_PRE` — including `OP_GUARD_NULL` / `if (!p)` elision and `MEM_FLAG_RESTRICT` stamping from `__CPROVER_requires`) apply **only** to internal (`static`), non-exposed, non-address-taken functions (`MOD_FN_KIND != MOD_KIND_PUB && (MOD_FN_SIG_FLAGS & MOD_FLAG_EXPOSED) == 0 && !is_address_taken`). Exported non-`static` C functions preserve defensive entry null/bounds checks at runtime so unverified external callers cannot bypass them (`pub_guarded_read` in `fixtures/formal/c_cbmc_opt.c`).
+
+## 4. 100% Full-Repository Self-Verification (`just check-formal-verify`)
+
+Dewdrop formally verifies **100% of its own codebase — all 392/392 `.dew` files** — natively under `--prove-strict` with **zero `assume` statements** and **zero external proof assistants**, enforced automatically by `just check-formal-verify`:
 
 | Layer | Verified Files | Scope |
 | --- | ---: | --- |
-| **`self_host/`** | **100 / 100** | Dew & C99 compiler, `--prove` kernel (`proof_check.dew`), abstract/induction/eval/tactics/JIT engines, Pass D bridge, and T1/T2/T3 theorems (`language_soundness.dew`) |
-| **`runtime/`** | **87 / 87** | Freestanding checked runtime, driver, scratch/arena, collections, SWAR/SIMD, streams/FS/net/TLS, WASI/macOS/Windows/Linux adapters |
-| **`stdlib/`** | **78 / 78** | All 60 auto-resolved modules (including `proof_*.dew`), 11 pure-Dew C99 `libc_*` modules, and 7 freestanding/specialized modules (including generic instantiations) |
-| **`tooling/`** | **74 / 74** | `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, Wasm LSP (`tooling/analysis/`), and differential fuzzers (`dewfuzz`, `dewtapefuzz`) |
+| **`self_host/`** | **115 / 115** | Dew & C99 compiler, `--prove` kernel (`proof_check.dew`), abstract/induction/eval/tactics/JIT engines, Pass D bridge, and T1/T2/T3 theorems (`language_soundness.dew`) |
+| **`runtime/`** | **88 / 88** | Freestanding checked runtime, driver, scratch/arena, collections, SWAR/SIMD, streams/FS/net/TLS, WASI/macOS/Windows/Linux adapters |
+| **`stdlib/`** | **84 / 84** | All 66 auto-resolved modules (including `proof_*.dew`), 11 pure-Dew C99 `libc_*` modules, and 7 freestanding/specialized modules (including generic instantiations) |
+| **`tooling/`** | **76 / 76** | `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, Wasm LSP (`tooling/analysis/`), and differential fuzzers (`dewfuzz`, `dewtapefuzz`) |
 | **`dewbug/`** | **16 / 16** | Self-hosted DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, and OS hosts |
 | **`scripts/dew/`** | **13 / 13** | Self-hosted encoder, register-clobber, spill, and fixed-point matrix verification runners |
-| **Total** | **368 / 368 (100%)** | **0 `assume` statements** · enforced by `just check-formal-verify` |
+| **Total** | **392 / 392 (100%)** | **0 `assume` statements** · enforced by `just check-formal-verify` |
 
 Compiler layer highlights across `self_host/` (`just check-self-host-prove`):
 
@@ -94,16 +225,16 @@ Compiler layer highlights across `self_host/` (`just check-self-host-prove`):
 - **`30_backends/`**: System V x86-64 ABI argument register bounds and non-stack-aliasing (`x86.dew`), register-clobber phi-walk termination (`native_clobber.dew`), AArch64 logical bitmask encoder termination and exact encodings (`aarch64.dew`), RISC-V 64 signed12/signed32 range subset and immediate loop invariants (`riscv64.dew`), Wasm ULEB128 termination (`wasm_encode.dew`), and verified pure-scalar JIT allowlist soundness (`proof_jit.dew`).
 - **`40_driver/`**: Proof-driver worklist, parameter-bound collection, and map-lookup loop invariants and termination (`proof_driver.dew`).
 
-Run the self-hosted compiler proof gate or full 368/368 formal-verification suite directly:
+Run the self-hosted compiler proof gate or full 392/392 formal-verification suite directly:
 
 ```sh
 just check-self-host-prove
 just check-formal-verify
 ```
 
-## 4. Overarching Language Soundness Theorems (T1, T2, T3)
+## 5. Overarching Language Soundness Theorems (T1, T2, T3)
 
-All three overarching soundness theorems are written and verified **100% natively in Dew** via `--prove` against the **single shared executable semantics** in `self_host/00_schema/eval_semantics.dew`: **138 core soundness lemmas** (**73 universal symbolic** + **65 finite/exhaustive BMC**) and **9 `proof` blocks**, with **zero `assume` statements**, checked automatically by `just check-self-host-prove` and `just check-formal-verify`. No second independent interpreter exists.
+All three overarching soundness theorems are written and verified **100% natively in Dew** via `--prove` against the **single shared executable semantics** in `self_host/00_schema/eval_semantics.dew`: **149 core soundness lemmas** (**74 universal symbolic** + **75 finite/exhaustive BMC**) and **16 `proof` blocks** across `eval_semantics.dew`, `proof_check.dew`, `language_soundness.dew`, and `proof_jit.dew` (**183 lemmas** and **48 `proof` blocks** across all 115 `self_host/` files), with **zero `assume` statements**, checked automatically by `just check-self-host-prove` and `just check-formal-verify`. No second independent interpreter exists.
 
 ### T1. Core Language Type Soundness (Progress + Preservation)
 
@@ -130,14 +261,14 @@ For every concrete scalar type `k` satisfying `core_is_concrete_kind(k)` (`Bool,
 
 - **Covered fragment:** All 12 concrete scalar kinds (`Bool, U8..I64, F16, F32, F64`), all 17 binary operators, unary `-`, all valid scalar casts + bit-level checked/saturating `F64 -> I32`, and operational models M1–M8 (full 64-bit checked handles, bounds-checked arrays, full 64-bit `struct`/`enum` `match`, call frames/recursion depth, immutable recursive arena, 128-bit SIMD lanes, and scoped `spawn`/`join`).
 - **Excluded fragment (explicitly outside T1 / `UNDECIDED`):** `Unit`, unsuffixed `Literal`/`NegLit` before type resolution, IEEE-754 transcendental library routines, OS/FFI `extern` runtime calls, and `unsafe`/`freestanding` raw pointer arithmetic.
-- **Proof locations:** `self_host/00_schema/eval_semantics.dew` (**43 lemmas**: 18 universal symbolic + 25 BMC, 4 `proof` blocks) and `self_host/20_midend/language_soundness.dew` (`t1_compiler_to_semantics_type_bridge`).
+- **Proof locations:** `self_host/00_schema/eval_semantics.dew` (**46 lemmas**: 16 universal symbolic + 30 BMC, 4 `proof` blocks) and `self_host/20_midend/language_soundness.dew` (`t1_compiler_to_semantics_type_bridge`).
 
 ### T2. Kernel Verdict Soundness
 
 **Exact statement:**
 Let `proof_check_tape(pt, ft, n_obligations, tape, err_out)`, `proof_check_tape_bound(pt, ft, n_obligations, tape, pside, err_out)`, and `proof_check_tape_certify(pt, ft, n_obligations, tape, pside, out_err)` be the trusted linear, non-recursive $O(\text{steps})$ kernel in `self_host/20_midend/proof_check.dew`.
 
-1. **Per-Rule Semantic Soundness (`proof_check.dew`, 59 lemmas: 47 universal symbolic + 12 BMC, 1 `proof` block):** Every `K_CORE` kernel inference rule preserves semantic truth in `eval_semantics.dew`:
+1. **Per-Rule Semantic Soundness (`proof_check.dew`, 60 lemmas: 47 universal symbolic + 13 BMC, 6 `proof` blocks):** Every `K_CORE` kernel inference rule preserves semantic truth in `eval_semantics.dew`:
    - `PF_CONST` (`pchk_valid_const`): verifies wrap-safe bounds/alignment, `OP_CONST`, canonical integer/bool scalar types, and exact singleton equality.
    - `PF_ASSUME_PRE` (`pchk_valid_kcore_param_pre` + `pchk_valid_kcore_arr_param_pre`): verifies `POB_REQUIRES`-backed scalar and array (`PFACT_IDX_LT_LEN`, `PFACT_ARR_MIN_LEN`) preconditions against `pside` (requiring matching unsigned integer operand types, rejecting host `tag == 0` length rows on mutated arrays, and rejecting shrunken arrays).
    - `PF_BRANCH_REFINE` (`pchk_valid_branch_refine`, `PCHK_ERR_BAD_BRANCH = 16`): independently verifies `a2 = br_row | (br_truth << 31)` against `OP_BRANCH`, single-predecessor forward target blocks, and block-scoped Bool, interval, relational, and array-bounds refinements (with `pchk_arr_shrunk_in_range` shrink invalidation).
@@ -146,12 +277,13 @@ Let `proof_check_tape(pt, ft, n_obligations, tape, err_out)`, `proof_check_tape_
    - `PF_WEAKEN`, `PF_JOIN`, `PF_CASE_SPLIT`, & `PF_POST_JOIN`: universally verified interval/known-bits/relational weakening and hulls, including `K_CORE` `OP_SELECT`/2-pred `OP_PHI` joins, `PF_CASE_SPLIT` (merging complementary `yes_blk`/`no_blk` facts of a dominating `OP_BRANCH` into a global hull with `hi == 0` for relational facts), and `PF_POST_JOIN` (merging exhaustive 2-return function intervals into `PFACT_SCOPE_RETURN` while verifying per-return scope dominance over both `OP_RETURN` rows).
    - `PF_REL_INTRO` & `PF_REL_TRANS`: universally verified across all 9 transitive combinations of `<`, `<=`, `=`, rejecting synthetic `lo == 2` markers.
    - `PF_ARITH_TRANSFER`: verified for all 18 unsigned + signed 32-bit interval ops PLUS `K_CORE` **relational `PF_ARITH_TRANSFER`** (`&`, `|`, `>>`, `/`, `%`, `-` producing `PFACT_REL_LE`/`PFACT_REL_LT` for 32-bit and 64-bit unsigned rows, canonicalizing narrow-int `OP_CONST` divisors in `pchk_row_proven_ge1` and rejecting synthetic `lo == 2` premises).
+   - `PF_PTR_PRE`, `PF_PTR_BOUNDS`, & `PF_FRAME_CHECK` (`PCHK_ERR_BAD_PTR = 27`, `PCHK_ERR_BAD_FRAME = 28`): linearly verify `POB_REQUIRES`-backed pointer non-null/validity (`PFACT_PTR_NONNULL`, `PFACT_PTR_VALID` with `PTR_OK_READ`/`PTR_OK_WRITE`/`PTR_OK_FRESH`), bounds-checked pointer offsets (`PFACT_PTR_OFFSET_OK`), and store/call write-set conformance against `POB_ASSIGNS` (`PFACT_MEM_ASSIGNS`).
    - `PF_DISCHARGE`, `pchk_witness_entails_ob`, & `proof_check_tape_certify`: verifies single-assignment, obligation bounds, semantic witness entailment, and exports **strictly `K_CORE` (`state_buf[id] == 2`)** facts into `out_err[6..]` ONLY after replay passes 100%.
 2. **End-to-End Verdict Soundness & Adversarial Forged-Tape Rejection:**
-   - In-Dew `t2_kernel_verdict_implies_semantic_truth`, `t2_param_arith_join_verdict_sound`, `t2_kcore_{arith_select,rel_trans,branch_refine_clamp}_bound_sound`, and 12 in-Dew forged-tape proofs.
-   - Standalone adversarial TCB test suite in `scripts/check_formal_verification.py` (`check_adversarial_tcb`): **110/110** valid and forged `PROOF_TAPE` cases exercising **all 17** non-OK `PCHK_ERR_*` codes `1..17` plus `PCHK_OK = 0` (including relational `PF_ARITH_TRANSFER`, non-canonical U8 divisors, synthetic `lo == 2` rejection, 64-bit `PF_LOOP_INDUCT`/`PF_MEASURE_DEC`, external loop re-entry, pre-loop array truncation, `PF_CASE_SPLIT`, per-return `PF_POST_JOIN` dominance, `PF_BRANCH_REFINE`, `PF_IMPORT_CALL_FACT` sret aliasing/escape, `K_EXT`-exclusion from `proof_check_tape_certify`, float/mutated-host `PF_ASSUME_PRE` checks, and bogus `PFACT_SCOPE_RETURN` flag rejection).
+   - In-Dew `t2_kernel_verdict_implies_semantic_truth`, `t2_param_arith_join_verdict_sound`, `t2_kcore_{arith_select,rel_trans,branch_refine_clamp}_bound_sound`, `t2_cbmc_ptr_bounds_kcore_parametric`, 12 in-Dew forged-tape proofs (`t2_forged_tapes_rejected_part{1,2}`), and in-Dew CBMC `PF_PTR_PRE`/`PF_PTR_BOUNDS`/`PF_FRAME_CHECK` proof blocks (`proof_check.dew` + `language_soundness.dew`).
+   - Standalone adversarial TCB test suites in `scripts/check_formal_verification.py`: **277/277** valid and forged cases exercising **all 28** non-OK `PCHK_ERR_*` codes `1..28` plus `PCHK_OK = 0` — **208/208** valid and forged `PROOF_TAPE` cases in `check_adversarial_tcb` (`PCHK_ERR_*` `1..26`, including relational `PF_ARITH_TRANSFER`, non-canonical U8 divisors, synthetic `lo == 2` rejection, 64-bit `PF_LOOP_INDUCT`/`PF_MEASURE_DEC`, external loop re-entry, pre-loop array truncation, `PF_CASE_SPLIT`, per-return `PF_POST_JOIN` dominance, `PF_BRANCH_REFINE`, `PF_IMPORT_CALL_FACT` sret aliasing/escape, `K_EXT`-exclusion from `proof_check_tape_certify`, float/mutated-host `PF_ASSUME_PRE` checks, bogus `PFACT_SCOPE_RETURN` flag rejection, and Phase 1–5 lemma/congruence/induction/quantifier/linear/ring/bitvec/math rules), **57/57** `K_CORE` certificate & Lean adversarial cases in `check_adversarial_lean_kcore_tcb`, and **12/12** CBMC pointer/frame cases (**21** subchecks) in `check_adversarial_cbmc_tcb` covering `PCHK_ERR_BAD_PTR = 27` and `PCHK_ERR_BAD_FRAME = 28`.
 
-- **Covered fragment (`K_CORE`):** Self-contained linear proof derivations checked by `proof_check_tape_bound` / `proof_check_tape_certify` (`err_out[4] == 1`) built from `PF_CONST`, `POB_REQUIRES`-verified `PF_ASSUME_PRE`, `PF_BRANCH_REFINE`, 32/64-bit `PF_LOOP_INDUCT` & `PF_MEASURE_DEC`, `PF_IMPORT_CALL_FACT`, interval & relational `PF_ARITH_TRANSFER`, `PF_REL_INTRO`, `PF_WEAKEN`, `PF_JOIN`, `PF_CASE_SPLIT`, `PF_POST_JOIN`, `PF_REL_TRANS`, and `pchk_witness_entails_ob`-verified `PF_DISCHARGE`.
+- **Covered fragment (`K_CORE`):** Self-contained linear proof derivations checked by `proof_check_tape_bound` / `proof_check_tape_certify` (`err_out[4] == 1`) built from `PF_CONST`, `POB_REQUIRES`-verified `PF_ASSUME_PRE`, `PF_BRANCH_REFINE`, 32/64-bit `PF_LOOP_INDUCT` & `PF_MEASURE_DEC`, `PF_IMPORT_CALL_FACT`, interval & relational `PF_ARITH_TRANSFER`, `PF_REL_INTRO`, `PF_WEAKEN`, `PF_JOIN`, `PF_CASE_SPLIT`, `PF_POST_JOIN`, `PF_REL_TRANS`, `PF_PTR_PRE`, `PF_PTR_BOUNDS`, `PF_FRAME_CHECK`, and `pchk_witness_entails_ob`-verified `PF_DISCHARGE`.
 - **Excluded / conditioned fragment (`K_EXT` — see Assumption A1 below):** Producer-only certificate markers (`PF_BMC_CERT`, `PF_LEMMA_INST`, `PF_ASSUME_USER`, and non-standard/nonlinear loop or obligation shapes outside the `K_CORE` subset), which `proof_check_tape_bound` explicitly flags as `K_EXT` (`err_out[4] == 0`) and `proof_check_tape_certify` never exports to Pass D.
 
 ### T3. Lowering Refinement (Source Evaluation <-> SSA Tape <-> Mid-End Transforms)
@@ -170,13 +302,13 @@ Then source-level evaluation in `eval_semantics.dew` and SSA tape / mid-end eval
 5. **Real Pass D Kernel-Bound Guard-Elision & Multi-Step SSA CFG Simulation (`T3.9`, `t3_multistep_{branch,loop}_simulation`):** Invokes the real production `proof_check_tape_certify` -> pure-Dew `pbridge_apply_kfacts_to_tape` pipeline directly in Dew (driving `verified_suite.dew` to **`guard.zero=1->0, guard.bounds=3->0`** with `OP_DEBUG` byte-identity and `SVC_ARRAY_TRUNCATE` shrink invalidation) and simulates multi-step SSA CFG branches and loops under strict cross-call fuel accounting (`PEVAL_DEFAULT_FUEL = 16384`).
 6. **Extended Memory-Safety, Real `VEC_PLAN` Mid-End Guard, & RV64 Sign-Extension Lowering (`T3.10`, `T3.13` `t3_vec_plan_4lane_refinement`, `t3_vec_plan_wide_idx_guard_sound`, `t3_rv64_sext32_low32_identity_universal`):** Verifies checked handles, bounds-checked arrays + `truncate`, enum `match`, call-depth guards, 4-lane `U32x4` SIMD vectorization parity, real `vec_loop_plan.dew` wide-index guard soundness (`vp_is_wide_idx_ty`), and universal 32-bit sign-extension low-32 identity for RV64 W-ops.
 
-- **Proof locations:** `self_host/20_midend/language_soundness.dew` (**33 lemmas**: 8 universal symbolic + 25 BMC, 3 `proof` blocks), `self_host/30_backends/proof_jit.dew` (**3 BMC lemmas**, 1 `proof` block verifying strict `pjit_is_pure_scalar_op` allowlist soundness), and `scripts/check_formal_verification.py`.
+- **Proof locations:** `self_host/20_midend/language_soundness.dew` (**40 lemmas**: 11 universal symbolic + 29 BMC, 5 `proof` blocks), `self_host/30_backends/proof_jit.dew` (**3 BMC lemmas**, 1 `proof` block verifying strict `pjit_is_pure_scalar_op` allowlist soundness), and `scripts/check_formal_verification.py`.
 
-## 5. ASSUMPTIONS
+## 6. ASSUMPTIONS
 
 ### Code-Level `assume` Statements: **0 (none)**
 
-There are **zero** `assume` statements anywhere in `self_host/` (all 100 modules, verified by `just check-self-host-prove` and `just check-formal-verify`), the verified CLI tools (all 90 files, verified by `just check-cli-prove` and `just check-formal-verify`), or `fixtures/formal/verified_suite.dew`.
+There are **zero** `assume` statements anywhere in `self_host/` (all 115 modules, verified by `just check-self-host-prove` and `just check-formal-verify`), the verified CLI tools (all 92 files — 76 in `tooling/` and 16 in `dewbug/`, verified by `just check-cli-prove` and `just check-formal-verify`), or `fixtures/formal/verified_suite.dew`.
 
 ### Explicit Proof-Scope & Trust-Boundary Audit (A1–A4)
 
@@ -185,10 +317,10 @@ Every unproven boundary below is explicitly labeled **`UNDECIDED`** and treated 
 - **A1. `K_EXT` Producer Certificates vs `K_CORE` Kernel Binding (Pass D & core rules CLOSED; producer-only `K_EXT` markers `UNDECIDED`):**
   - **Closed:**
     1. Pass D (`proof_opt_bridge.dew`) is **100% `K_CORE` kernel-bound**: `pbridge_optimize_tape` consumes strictly `K_CORE` (`state_buf == 2`) facts exported by `proof_check_tape_certify` (`out_err[6..]`) via pure-Dew `pbridge_apply_kfacts_to_tape` (zero re-execution of untrusted `proof_abstract.dew`, zero export from functions with `assume`, zero `K_EXT` promotion into `PF_IMPORT_CALL_FACT`), driving `verified_suite.dew` to `guard.zero=1->0, guard.bounds=3->0` with post-birth shrink/mutation invalidation and `OP_DEBUG` byte-identity.
-    2. `proof_check_tape_bound` / `proof_check_tape_certify` independently replay and certify in `K_CORE` (`err_out[4] == 1`): `PF_CONST`, `POB_REQUIRES`-verified `PF_ASSUME_PRE`, `PF_BRANCH_REFINE`, **32-bit & 64-bit** `PF_LOOP_INDUCT` & `PF_MEASURE_DEC`, `PF_IMPORT_CALL_FACT` (scalar + conditional enum payload contracts on fresh non-escaping `OP_OBJECT_ALLOC` sret buffers), interval & **relational** `PF_ARITH_TRANSFER`, `PF_REL_INTRO`, `PF_WEAKEN`, `PF_JOIN`, `PF_CASE_SPLIT`, `PF_POST_JOIN` (per-return scope dominance), `PF_REL_TRANS`, and `pchk_witness_entails_ob`-verified `PF_DISCHARGE`, backed by **110/110** adversarial forged-tape tests across all **17** `PCHK_ERR_*` codes.
+    2. `proof_check_tape_bound` / `proof_check_tape_certify` independently replay and certify in `K_CORE` (`err_out[4] == 1`): `PF_CONST`, `POB_REQUIRES`-verified `PF_ASSUME_PRE`, `PF_BRANCH_REFINE`, **32-bit & 64-bit** `PF_LOOP_INDUCT` & `PF_MEASURE_DEC`, `PF_IMPORT_CALL_FACT` (scalar + conditional enum payload contracts on fresh non-escaping `OP_OBJECT_ALLOC` sret buffers), interval & **relational** `PF_ARITH_TRANSFER`, `PF_REL_INTRO`, `PF_WEAKEN`, `PF_JOIN`, `PF_CASE_SPLIT`, `PF_POST_JOIN` (per-return scope dominance), `PF_REL_TRANS`, `PF_PTR_PRE`, `PF_PTR_BOUNDS`, `PF_FRAME_CHECK`, and `pchk_witness_entails_ob`-verified `PF_DISCHARGE`, backed by **277/277** adversarial TCB tests (**208/208** in `check_adversarial_tcb`, **57/57** in `check_adversarial_lean_kcore_tcb`, and **12/12** cases / 21 subchecks in `check_adversarial_cbmc_tcb`) across all **28** `PCHK_ERR_*` codes (`1..28`, including `PCHK_ERR_BAD_PTR = 27` and `PCHK_ERR_BAD_FRAME = 28`).
   - **Remaining `UNDECIDED`:** Producer-only `K_EXT` markers (`PF_BMC_CERT`, `PF_LEMMA_INST`, `PF_ASSUME_USER`, and non-standard/nonlinear loop or obligation shapes outside the `K_CORE` subset) enforce structural well-formedness while trusting the untrusted producer passes (`err_out[4] == 0`) and are never exported into Pass D.
-- **A2. Universal Symbolic Quantification vs Finite BMC (`73` universal Dew lemmas CLOSED; nonlinear/float/tape-level unbounded quantification `UNDECIDED`):**
-  - **Closed:** **73 universal symbolic lemmas** proven directly in Dew (`eval_semantics.dew`: 18, `proof_check.dew`: 47, `language_soundness.dew`: 8) covering outcome/kind partitions, integer masking/widening/narrowing casts, M1 handle generational freshness, M2 array truncate tail invalidation, M4 recursion-depth guard, M6 arena acyclicity, M8 spawn disjointness, `proof_check` relational transitivity/weakening/hulls/arithmetic transfer, algebraic identities, and RV64 low-32 sign-extension identity, plus **65 exhaustive/boundary BMC lemmas** across all 12 scalar types, M1–M8 models, and Pass D / `VEC_PLAN` / `proof_jit` allowlist checks.
+- **A2. Universal Symbolic Quantification vs Finite BMC (`74` universal Dew lemmas CLOSED; nonlinear/float/tape-level unbounded quantification `UNDECIDED`):**
+  - **Closed:** **74 universal symbolic lemmas** proven directly in Dew (`eval_semantics.dew`: 16, `proof_check.dew`: 47, `language_soundness.dew`: 11) covering integer masking/widening/narrowing casts, `eval_width` bounds, `F16` canonical conversion, M8 spawn disjointness, `proof_check` relational transitivity/weakening/hulls/arithmetic transfer/branch & loop bounds, Pass D guard/null-elision & `MEM_FLAG_RESTRICT` non-interference, and RV64 low-32 sign-extension identity, plus **75 exhaustive/boundary BMC lemmas** (`eval_semantics.dew`: 30, `proof_check.dew`: 13, `language_soundness.dew`: 29, `proof_jit.dew`: 3) across all 12 scalar types, M1–M8 models, and Pass D / `VEC_PLAN` / `proof_jit` allowlist checks.
   - **Remaining `UNDECIDED`:** Full unbounded symbolic bit-vector and IEEE-754 quantification for nonlinear/float/tape-level lemmas currently discharged via `by bmc(N)` awaits stronger native symbolic/SMT-free algebraic & inductive decision procedures inside Dewdrop's own prover (treated as a native prover expressiveness roadmap item rather than reaching for external proof assistants).
 - **A3. Self-Verification TCB & SSA-to-ISA Backend Emission (`UNDECIDED` formally; empirically verified):**
   - Every `self_host/` proof executes 100% natively in Dew under authoritative `peval` (`proof_eval.dew`, with narrow-return canonicalization and strict cross-call fuel accounting) + differential sandboxed W^X JIT cross-checking (`proof_jit.dew`, strict pure-scalar allowlist, fail-closed on `PEVAL_FUEL`), and `proof_check_tape*` always executes as AOT-compiled native code (never JIT'd) across a byte-identical 3-stage self-hosted fixed point (`just self-host`).
