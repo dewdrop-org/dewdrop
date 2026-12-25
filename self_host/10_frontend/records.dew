@@ -797,6 +797,7 @@ fn unalias_rebrand(tape: Words, row: U32) -> U32 {
 }
 
 fn materialize_local(tape: Words, owner: U32, module: Words, caller: U32) -> Bool {
+    if owner > 1 && freestanding_agg_type(module, tape[owner + 6]) { return true; }
     let target = unalias_rebrand(tape, owner);
     let op = tape[target];
     let eff = repr_type(module, tape[target + 6]);
@@ -1341,6 +1342,17 @@ fn retain_regions(tape: Words, module: Words, caller: U32, result: U32) -> U32 {
 
 fn own_aggregate(tape: Words, value: U32, module: Words, caller: U32) -> U32 {
     let orig_ty = tape[value + 6];
+    if freestanding_agg_type(module, orig_ty) {
+        let lay = native_type_layout(module, orig_ty, 0);
+        if lay == U64_MAX { return 0; }
+        let sz = u32_low(lay);
+        let dst = make_stack_alloca(tape, module, lay, false);
+        if sz != 0 {
+            let usize_ty = target_usize_type(module);
+            value_node(tape, OP_MEM_BULK, 0, effect_args3(tape, dst, rebrand_value(tape, value, usize_ty), constant_node(tape, usize_ty, u32_pair(sz, 0))), TY_UNIT);
+        }
+        return rebrand_value(tape, dst, orig_ty);
+    }
     let cur = unalias_rebrand(tape, value);
     var owned = 0u32;
     if tape[cur] == OP_OBJECT_SLICE {
@@ -2171,6 +2183,60 @@ fn finish_payload(tape: Words, owner: U32, module: Words, fields: U64, caller: U
     0
 }
 
+local fn emit_freestanding_record_init(module: Words, tape: Words, caller: U32, shape: U32, owner: U32) -> U32 {
+    let ty = shape + TY_NOMINAL_BASE;
+    let lay = native_type_layout(module, ty, 0);
+    let entry = ensure_native_shape_layout(module, shape, 0);
+    if lay == U64_MAX || entry == 0 { return 0u32; }
+    let usize_ty = target_usize_type(module);
+    let field_extra = if native_shape_needs_unaligned(module, shape, entry) { MEM_FLAG_UNALIGNED } else { 0u32 };
+    let addr = make_stack_alloca(tape, module, lay, true);
+    let offsets = module[entry + 4];
+    let total = module[shape + 2];
+    var descriptor = module[shape + 8];
+    var slot = tape[owner + 2];
+    var i = 0u32;
+    while i < total {
+        invariant i <= total
+        decreases total - i
+        var child = tape[slot + 1];
+        tape[slot] = OP_TOMBSTONE;
+        tape[slot + 1] = 0;
+        let fty = module[descriptor + 2];
+        if child > 1 && tape[child + 6] != fty {
+            child = coerce_fixed_bytes_to_slice_u8(tape, module, child, fty);
+        }
+        let foff = module[offsets + i * 2];
+        let faddr = if foff == 0 { addr } else {
+            lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(foff, 0)))
+        };
+        let eff = repr_type(module, fty);
+        if freestanding_agg_type(module, eff) || fixed_bytes(eff) {
+            let flay = native_type_layout(module, fty, 0);
+            if flay == U64_MAX { return 0u32; }
+            let fsz = u32_low(flay);
+            if fsz != 0 {
+                let raw_src = if fixed_bytes(eff) && target_is_64bit(module) && tape[unalias(tape, child)] == OP_BYTES_LITERAL {
+                    rebrand_value(tape, emit_bytes_data_ptr(tape, module, child), usize_ty)
+                } else {
+                    rebrand_value(tape, child, usize_ty)
+                };
+                value_node(tape, OP_MEM_BULK, 0, effect_args3(tape, faddr, raw_src, constant_node(tape, usize_ty, u32_pair(fsz, 0))), TY_UNIT);
+            }
+        } else {
+            if !emit_typed_mem_write(module, tape, caller, faddr, child, field_extra) {
+                return 0u32;
+            }
+        }
+        slot = slot + 7;
+        descriptor = descriptor + 4;
+        i = i + 1;
+    }
+    tape[owner] = OP_TOMBSTONE;
+    tape[owner + 2] = 0;
+    rebrand_value(tape, addr, ty)
+}
+
 fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: Words) -> U64 {
     let shape = u32_high(targets);
     let caller = u32_low(targets);
@@ -2185,13 +2251,14 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
         if field == 0 { return expression_diagnostic(module, u32_low(symbol), u32_high(symbol), 208u32); }
         let colon = scan_range(u32_high(symbol), limit);
         if token_tag(colon) != ':' || u32_high(colon) - u32_low(colon) != 1 { return expr_expected_diag(module, colon, EXP_COLON, DCTX_RECORD); }
-        if wasm_freestanding_sret_type(module, shape + TY_NOMINAL_BASE) {
+        if freestanding_agg_type(module, shape + TY_NOMINAL_BASE) {
             let lay = native_type_layout(module, shape + TY_NOMINAL_BASE, 0);
             if lay == U64_MAX { return expression_diagnostic(module, u32_low(bounds), u32_low(bounds), DIAG_INVALID_FIELD_TYPE); }
             let fty = module[field + 2];
             let val_r = expression(u32_pair(u32_high(colon), limit), pack_expression_mode(module, 1, fty), nesting + 1, module, caller, tape);
             if u32_high(val_r) == U32_MAX { return val_r; }
-            let val = u32_low(val_r);
+            var val = u32_low(val_r);
+            if val > 1 && tape[val + 6] != fty { val = coerce_fixed_bytes_to_slice_u8(tape, module, val, fty); }
             if val <= 1 || tape[val + 6] != fty { return expr_type_mismatch_diag(module, u32_high(colon), u32_high(val_r), DIAG_FIELD_TYPE_MISMATCH, fty, if val <= 1 { TY_UNIT } else { tape[val + 6] }); }
             var tail = scan_range(u32_high(val_r), limit);
             if token_tag(tail) == ';' { tail = scan_range(u32_high(tail), limit); }
@@ -2236,50 +2303,14 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
         }
         return u32_pair(owner, u32_high(tail));
     }
-    if wasm_freestanding_sret_type(module, shape + 16384) {
-        let lay = native_type_layout(module, shape + 16384, 0);
-        let entry = ensure_native_shape_layout(module, shape, 0);
-        if lay == U64_MAX || entry == 0 { return expression_error(u32_low(bounds)); }
-        let owner = value_node(tape, OP_TOMBSTONE, 0, 0, shape + 16384);
+    if freestanding_agg_type(module, shape + TY_NOMINAL_BASE) {
+        let owner = value_node(tape, OP_TOMBSTONE, 0, 0, shape + TY_NOMINAL_BASE);
         let result = named_payload(bounds, nesting, module, u32_pair(caller, owner), tape, fields);
         if u32_high(result) == U32_MAX { return result; }
-        let addr = make_stack_alloca(tape, module, lay, true);
-        let offsets = module[entry + 4];
-        let total = module[shape + 2];
-        var descriptor = module[shape + 8];
-        var slot = tape[owner + 2];
-        var i = 0u32;
-        while i < total {
-            invariant i <= total
-            decreases total - i
-            let child = tape[slot + 1];
-            tape[slot] = OP_TOMBSTONE;
-            tape[slot + 1] = 0;
-            let fty = module[descriptor + 2];
-            let foff = module[offsets + i * 2];
-            let faddr = if foff == 0 { addr } else {
-                lower_operation(tape, 43, addr, constant_node(tape, 18, u32_pair(foff, 0)))
-            };
-            let eff = repr_type(module, fty);
-            if wasm_freestanding_sret_type(module, eff) || fixed_bytes(eff) {
-                let flay = native_type_layout(module, fty, 0);
-                let fsz = u32_low(flay);
-                if fsz != 0 {
-                    value_node(tape, 611, 0, effect_args3(tape, faddr, rebrand_value(tape, child, 18), constant_node(tape, 18, u32_pair(fsz, 0))), 10);
-                }
-            } else {
-                if !emit_typed_mem_write(module, tape, caller, faddr, child, 0) {
-                    return expression_error(u32_low(bounds));
-                }
-            }
-            slot = slot + 7;
-            descriptor = descriptor + 4;
-            i = i + 1;
-        }
-        tape[owner + 2] = 0;
-        return u32_pair(rebrand_value(tape, addr, shape + 16384), u32_high(result));
+        let built = emit_freestanding_record_init(module, tape, caller, shape, owner);
+        if built == 0 { return expression_error(u32_low(bounds)); }
+        return u32_pair(built, u32_high(result));
     }
-    use_runtime(module, caller, 64);
     let prev_writes = module[module_info(module) + MOD_INFO_MUT_WRITES];
     let owner = constructor_owner(tape, module, shape);
     let result = named_payload(bounds, nesting, module, u32_pair(caller, owner), tape, fields);
@@ -2287,6 +2318,12 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
     let resolved = specialize_constructor(module, tape, owner, u32_low(bounds));
     if u32_high(resolved) == U32_MAX { return resolved; }
     let concrete = u32_low(resolved);
+    if freestanding_agg_type(module, concrete + TY_NOMINAL_BASE) {
+        let built = emit_freestanding_record_init(module, tape, caller, concrete, owner);
+        if built == 0 { return expression_error(u32_low(bounds)); }
+        return u32_pair(built, u32_high(result));
+    }
+    use_runtime(module, caller, 64);
     let no_mut_writes = module[module_info(module) + MOD_INFO_MUT_WRITES] == prev_writes;
     finish_payload(tape, owner, module, u32_pair(module[concrete + 8], module[concrete + 2]), caller, no_mut_writes);
     result
@@ -2304,6 +2341,7 @@ fn record_field(module: Words, tape: Words, record_id: U32, name: U64) -> U32 {
 }
 
 fn prepare_field_write(module: Words, tape: Words, record_id: U32, caller: U32) -> Bool {
+    if freestanding_agg_type(module, tape[record_id + 6]) { return true; }
     let owner = u32_low(aggregate_storage(tape, record_id));
     if nominal_ref(tape[owner + 6]) { return true; }
     if !materialize_local(tape, owner, module, caller) { return false; }
@@ -2347,6 +2385,21 @@ fn write_record_field_flags(module: Words, tape: Words, target: U64, value: U32,
     let owner_is_ref = nominal_ref(tape[owner + 6]);
     let raw_rec_ty = tape[record_id + 6];
     let rec_ty = if nominal_ref(raw_rec_ty) { nominal_ref_target(raw_rec_ty) } else { raw_rec_ty };
+    if freestanding_agg_type(module, raw_rec_ty) {
+        let shape = raw_rec_ty - TY_NOMINAL_BASE;
+        let entry = ensure_native_shape_layout(module, shape, 0);
+        if entry == 0 { return 0; }
+        let usize_ty = target_usize_type(module);
+        let field_extra = if native_shape_needs_unaligned(module, shape, entry) { MEM_FLAG_UNALIGNED } else { 0u32 };
+        let fidx = (field - module[shape + 8]) / 4;
+        let foff = module[module[entry + 4] + fidx * 2];
+        let base_addr = rebrand_value(tape, record_id, usize_ty);
+        let faddr = if foff == 0 { base_addr } else {
+            lower_operation(tape, 43, base_addr, constant_node(tape, usize_ty, u32_pair(foff, 0)))
+        };
+        let _ = emit_typed_mem_write(module, tape, caller, faddr, value, field_extra);
+        return 0;
+    }
     let rec_union = nominal_type(rec_ty) && shape_is_union(module, rec_ty - TY_NOMINAL_BASE);
     let field_type = module[field + 2];
     let eff = repr_type(module, field_type);
@@ -2446,22 +2499,24 @@ fn select_field_flags(module: Words, tape: Words, record_id: U32, name: U64, cal
         }
         return loaded_ref;
     }
-    if wasm_freestanding_sret_type(module, tape[record_id + 6]) {
-        if writing { return 0; }
+    if freestanding_agg_type(module, tape[record_id + 6]) {
         let entry = ensure_native_shape_layout(module, shape, 0);
         if entry == 0 { return 0; }
+        let usize_ty = target_usize_type(module);
+        let field_extra = if native_shape_needs_unaligned(module, shape, entry) { MEM_FLAG_UNALIGNED } else { 0u32 };
         let fidx = (field - module[shape + 8]) / 4;
         let foff = module[module[entry + 4] + fidx * 2];
-        let base_addr = rebrand_value(tape, record_id, 18);
+        let base_addr = rebrand_value(tape, record_id, usize_ty);
         let faddr = if foff == 0 { base_addr } else {
-            lower_operation(tape, 43, base_addr, constant_node(tape, 18, u32_pair(foff, 0)))
+            lower_operation(tape, 43, base_addr, constant_node(tape, usize_ty, u32_pair(foff, 0)))
         };
         let field_type = module[field + 2];
         let eff = repr_type(module, field_type);
-        if wasm_freestanding_sret_type(module, eff) || fixed_bytes(eff) {
+        if freestanding_agg_type(module, eff) || fixed_bytes(eff) {
             return rebrand_value(tape, faddr, field_type);
         }
-        return emit_typed_mem_read(module, tape, caller, faddr, field_type, 0);
+        if writing { return 0; }
+        return emit_typed_mem_read(module, tape, caller, faddr, field_type, field_extra);
     }
     if writing && !prepare_field_write(module, tape, record_id, caller) { return 0; }
     let cross_block = tape[3] > record_id;

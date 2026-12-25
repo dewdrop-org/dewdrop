@@ -19,7 +19,7 @@ and mutation of this record belong to the compiler host.
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
-| 192 | U32 entry/mode flags (low byte: 0 normal, 1 `--test`, 2 `--bench`; bit 8: `--dump-ir`; bit 9: `--guards`; bit 10: `--time-passes`; bit 11: `--time-passes=detail`; bit 12: `--time-passes=folded`; bit 13: `--verify-ir`; bit 14: `--verify-after-each-pass`; bit 15: `--tape-ir`; bit 16: `--prove`; bit 17: `--prove-only`; bit 18: `--prove-strict`) |
+| 192 | U32 entry/mode flags (low byte: 0 normal, 1 `--test`, 2 `--bench`; bit 8: `--dump-ir`; bit 9: `--guards`; bit 10: `--time-passes`; bit 11: `--time-passes=detail`; bit 12: `--time-passes=folded`; bit 13: `--verify-ir`; bit 14: `--verify-after-each-pass`; bit 15: `--tape-ir`; bit 16: `--prove`; bit 17: `--prove-only`; bit 18: `--prove-strict`; bit 19: `--validate-passes`; bit 20: `--prove-report=json`) |
 | 196 | U32 resolved `max_scratch_slots` cap (`1..4096`, default `256`) |
 | 200, 204 | U32 temporary POSIX and Windows debug source-prefix hash-table capacities (`STATE_DEBUG_POSIX_CAP`, `STATE_DEBUG_WIN_CAP`, used during `dh_debug_prepare_sources`) |
 | 208 | 8-byte artifact/diagnostic chunk staging scratch (`STATE_CHUNK_SCRATCH`) |
@@ -42,6 +42,7 @@ and mutation of this record belong to the compiler host.
 | 512, 516, 520 | U32 first-class compiler flag bits (`--verify-clobber`, `--warn-spills`, `--no-lifetime-window`, `--align-loops`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`), `--profile` enum (`0..4`), and `--per-hart` enum (`0..8`) |
 | 524, 528, 536 | U32 `-D` define count, U64 `-D` define table mapping and extent (lower half: dense 32-byte entries `{name_ptr, name_len, val_len_and_eq_bit, val_ptr, name_hash, next_1based}`; upper half: `U32` hash-bucket heads for O(1) duplicate checks) |
 | 544, 552, 560 | U64 synthesized `<defines>` Dew `const` source buffer, its scratch extent, and U32 byte length |
+| 564 | U32 resolved `--proof-fuel` cap (`1..1048576`, default `16384`) |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32

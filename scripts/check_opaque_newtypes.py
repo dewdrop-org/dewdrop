@@ -379,14 +379,22 @@ pub fn main() -> U32 {
         ("recursive_direct", "enum Loop { Loop(Loop) }\npub fn main() -> U32 { 0u32 }\n"),
         ("recursive_mutual", "enum A { A(B) }\nenum B { B(A) }\npub fn main() -> U32 { 0u32 }\n"),
         (
-            "freestanding_non_scalar",
-            "freestanding;\nstruct S { x: U32 }\nenum Bad { Bad(S) }\nexport fn f() -> U32 { 0u32 }\n",
+            "freestanding_managed_payload",
+            "freestanding;\nenum Bad { Bad(String) }\nexport fn f() -> U32 { 0u32 }\n",
         ),
     ]
     for name, src in reject_cases:
         f = tmp / f"reject_{name}.dew"
         f.write_text(src, encoding="utf-8")
         compile_self_host(compiler, ["--target=x86_64", str(f)], expect_ok=False)
+
+    # On Wasm freestanding, non-scalar struct newtypes remain rejected.
+    f_wasm_bad = tmp / "reject_freestanding_wasm_non_scalar.dew"
+    f_wasm_bad.write_text(
+        "freestanding;\nstruct S { x: U32 }\nenum Bad { Bad(S) }\nexport fn f() -> U32 { 0u32 }\n",
+        encoding="utf-8",
+    )
+    compile_self_host(compiler, ["--target=wasm32-unknown", str(f_wasm_bad)], expect_ok=False)
 
     # 6. Freestanding thin scalar newtype enum.
     fs_src = tmp / "freestanding_newtype.dew"

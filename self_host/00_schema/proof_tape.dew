@@ -264,6 +264,35 @@ fn pfact_push(pfacts: Words, kind_flags: U32, target_row: U32, aux_row: U32, bou
     idx
 }
 
+// 2-slot contiguous 64-bit interval fact record (preserving PFACT_REC_STRIDE = 6):
+//   Slot `id`:     [PFACT_UINTERVAL64 or PFACT_SINTERVAL64, target_row, aux_row, lo_lo, hi_lo, flags]
+//   Slot `id + 1`: [PFACT_INTERVAL64_HI,                    target_row, aux_row, lo_hi, hi_hi, flags]
+fn pfact_push_interval64(
+    pfacts: Words,
+    kind_flags: U32,
+    target_row: U32,
+    aux_row: U32,
+    lo64: U64,
+    hi64: U64
+) -> U32 {
+    returns(idx => idx <= U32_MAX / PFACT_REC_STRIDE)
+    let idx = pfacts.length / PFACT_REC_STRIDE;
+    let flags = kind_flags >> 16u32;
+    pfacts.push(kind_flags & 0xFFFFu32);
+    pfacts.push(target_row);
+    pfacts.push(aux_row);
+    pfacts.push(u32_low(lo64));
+    pfacts.push(u32_low(hi64));
+    pfacts.push(flags);
+    pfacts.push(PFACT_INTERVAL64_HI);
+    pfacts.push(target_row);
+    pfacts.push(aux_row);
+    pfacts.push(u32_high(lo64));
+    pfacts.push(u32_high(hi64));
+    pfacts.push(flags);
+    idx
+}
+
 // Proof-side obligation record helper (stride PSIDE_REC_STRIDE = 8)
 local fn pside_init(pside: Words, fn_row: U32, fn_flags: U32) -> Unit {
     reset_words(pside, 0);
@@ -335,6 +364,168 @@ fn proof_report_hyp_bound(param_ord: U32, lo: U32, hi: U32) -> Unit {
     let loads = (8u32 << 28) | (4u32 << 24) | (param_ord & 0x00FF_FFFFu32);
     prove (loads >> 28) == 8u32
     let _ = compile_spill_warning(lo, hi, loads, PTRACE_REASON_HYP_BOUND);
+}
+
+// Per-function structured JSON proof report table stored in `module` at `MOD_INFO_PROOF_REPORT_BUF`:
+//   Header (6 words): [head_node, tail_node, hash_tbl, hash_cap, count, emitted_flag]
+//   Node   (7 words): [next_node, fn_row, obligations, k_core_facts, k_ext_facts, flags_verdict, guards_elided]
+//   `flags_verdict`: bit 0 = bmc_used, bit 1 = has_assume, bits 2..3 = verdict (0=proven, 1=undecided, 2=refuted).
+const PREPORT_STAT_WORDS: U32 = 5 // [obligations, k_core_facts, k_ext_facts, flags_verdict, valid_tag]
+
+local fn proof_report_hdr(module: Words, create: Bool) -> U32 {
+    let info = module_info(module);
+    if info + MOD_INFO_PROOF_REPORT_BUF >= module.length { return 0u32; }
+    var hdr = module[info + MOD_INFO_PROOF_REPORT_BUF];
+    if hdr == 0u32 && create {
+        hdr = module.length;
+        module.push(0u32); // head
+        module.push(0u32); // tail
+        module.push(0u32); // hash_tbl
+        module.push(0u32); // hash_cap
+        module.push(0u32); // count
+        module.push(0u32); // emitted_flag
+        module[info + MOD_INFO_PROOF_REPORT_BUF] = hdr;
+        prove create
+    }
+    hdr
+}
+
+local fn proof_report_tbl_grow(module: Words, hdr: U32) -> Unit {
+    let old_tbl = module[hdr + 2u32];
+    let old_cap = module[hdr + 3u32];
+    let new_cap = if old_cap == 0u32 { 64u32 } else { old_cap << 1u32 };
+    let new_tbl = module.length;
+    append_zero_words(module, new_cap << 1u32);
+    module[hdr + 2u32] = new_tbl;
+    module[hdr + 3u32] = new_cap;
+    let mask = new_cap - 1u32;
+    var i = 0u32;
+    while i < old_cap {
+        invariant i <= old_cap
+        decreases old_cap - i
+        let k = module[old_tbl + (i << 1u32)];
+        if k != 0u32 {
+            let v = module[old_tbl + (i << 1u32) + 1u32];
+            var slot = proof_side_hash(k) & mask;
+            while module[new_tbl + (slot << 1u32)] != 0u32 {
+                slot = (slot + 1u32) & mask;
+            }
+            module[new_tbl + (slot << 1u32)] = k;
+            module[new_tbl + (slot << 1u32) + 1u32] = v;
+        }
+        i = i + 1u32;
+    }
+}
+
+local fn proof_report_find_node(module: Words, hdr: U32, fn_row: U32) -> U32 {
+    if hdr == 0u32 || fn_row == 0u32 { return 0u32; }
+    let cap = module[hdr + 3u32];
+    if cap == 0u32 { return 0u32; }
+    let tbl = module[hdr + 2u32];
+    let mask = cap - 1u32;
+    var slot = proof_side_hash(fn_row) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let cur = module[tbl + (slot << 1u32)];
+        if cur == 0u32 { return 0u32; }
+        if cur == fn_row { return module[tbl + (slot << 1u32) + 1u32]; }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    0u32
+}
+
+fn proof_report_record(module: Words, fn_row: U32, ob_kc: U64, ke_fv: U64) -> Unit {
+    if fn_row == 0u32 || !proof_report_json_enabled(module) { return; }
+    let hdr = proof_report_hdr(module, true);
+    if hdr == 0u32 { return; }
+    let existing = proof_report_find_node(module, hdr, fn_row);
+    if existing != 0u32 {
+        module[existing + 2u32] = u32_low(ob_kc);
+        module[existing + 3u32] = u32_high(ob_kc);
+        module[existing + 4u32] = u32_low(ke_fv);
+        module[existing + 5u32] = u32_high(ke_fv);
+        prove existing != 0u32
+        return;
+    }
+    let cap = module[hdr + 3u32];
+    let count = module[hdr + 4u32];
+    if cap == 0u32 || (count + 1u32) * 2u32 >= cap {
+        proof_report_tbl_grow(module, hdr);
+    }
+    let node = module.length;
+    module.push(0u32);
+    module.push(fn_row);
+    module.push(u32_low(ob_kc));
+    module.push(u32_high(ob_kc));
+    module.push(u32_low(ke_fv));
+    module.push(u32_high(ke_fv));
+    module.push(0u32); // guards_elided
+    let tail = module[hdr + 1u32];
+    if tail == 0u32 {
+        module[hdr] = node;
+    } else {
+        module[tail] = node;
+    }
+    module[hdr + 1u32] = node;
+    let tbl = module[hdr + 2u32];
+    let mask = module[hdr + 3u32] - 1u32;
+    var slot = proof_side_hash(fn_row) & mask;
+    while module[tbl + (slot << 1u32)] != 0u32 {
+        slot = (slot + 1u32) & mask;
+    }
+    module[tbl + (slot << 1u32)] = fn_row;
+    module[tbl + (slot << 1u32) + 1u32] = node;
+    module[hdr + 4u32] = count + 1u32;
+    prove hdr != 0u32 && fn_row != 0u32
+}
+
+fn proof_report_add_guards(module: Words, fn_row: U32, delta: U32) -> Unit {
+    if fn_row == 0u32 || delta == 0u32 || !proof_report_json_enabled(module) { return; }
+    let hdr = proof_report_hdr(module, false);
+    if hdr == 0u32 { return; }
+    let node = proof_report_find_node(module, hdr, fn_row);
+    if node == 0u32 { return; }
+    let prev = module[node + 6u32];
+    module[node + 6u32] = prev + delta;
+    prove node != 0u32 && delta != 0u32
+}
+
+const PREPORT_HDR_EMITTED: U32 = 5
+
+fn proof_report_emit_json_all(module: Words) -> Unit {
+    if !proof_report_json_enabled(module) { return; }
+    let hdr = proof_report_hdr(module, true);
+    if hdr == 0u32 || module[hdr + PREPORT_HDR_EMITTED] != 0u32 { return; }
+    module[hdr + PREPORT_HDR_EMITTED] = 1u32;
+    prove hdr != 0u32
+    let open_loads = (10u32 << 28u32);
+    let _ = compile_spill_warning(0u32, 0u32, open_loads, 0u32);
+    var cur = module[hdr];
+    var emitted = 0u32;
+    while cur != 0u32 && cur + 7u32 <= module.length {
+        let fn_row = module[cur + 1u32];
+        if fn_row + MOD_FN_STRIDE <= module.length {
+            let name_s = module[fn_row + MOD_FN_NAME_START];
+            let name_e = module[fn_row + MOD_FN_NAME_END];
+            let obs = module[cur + 2u32] & 0x007F_FFFFu32;
+            let kcore = module[cur + 3u32];
+            let kext = module[cur + 4u32];
+            let fv = module[cur + 5u32] & 15u32;
+            let guards = module[cur + 6u32];
+            let not_first = if emitted != 0u32 { 1u32 << 23u32 } else { 0u32 };
+            let start_loads = (10u32 << 28u32) | (2u32 << 24u32) | not_first | obs;
+            let _ = compile_spill_warning(name_s, name_e, start_loads, kcore);
+            let end_loads = (10u32 << 28u32) | (3u32 << 24u32) | fv;
+            let _ = compile_spill_warning(kext, guards, end_loads, 0u32);
+            emitted = emitted + 1u32;
+        }
+        cur = module[cur];
+    }
+    let close_loads = (10u32 << 28u32) | (1u32 << 24u32);
+    let _ = compile_spill_warning(0u32, 0u32, close_loads, 0u32);
 }
 
 // O(1) lookup whether `fn_row` is registered as a spec fn (POB_SPEC_FN) or proof/lemma unit (POB_PROOF_UNIT).

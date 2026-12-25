@@ -1243,3 +1243,174 @@ test "elf_linker: bare-metal edge cases (0-byte aligned .data, user symbol overr
 
     cli_remove_tree(&work);
 }
+
+test "elf_linker: bare-metal --lma-base sets p_paddr across RX/RO/RW while keeping higher-half p_vaddr and e_entry" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-bm-lma-", &work));
+
+    let sx: Array<U8> = [];
+    let ox: Array<U8> = [];
+    let ex: Array<U8> = [];
+    Path::join_str(&work, "hh_lma.S", &sx);
+    Path::join_str(&work, "hh_lma.o", &ox);
+    Path::join_str(&work, "hh_lma.elf", &ex);
+    let x_asm: Array<U8> = [];
+    let _ = bp_write_str(&x_asm, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n");
+    let _ = bp_write_str(&x_asm, "  movabsq $__stack_top, %rsp\n  leaq ro_msg(%rip), %rdi\n  leaq rw_var(%rip), %rsi\n  ret\n");
+    let _ = bp_write_str(&x_asm, ".section .rodata,\"a\",@progbits\n.balign 8\n.globl ro_msg\nro_msg:\n  .quad 0x1122334455667788\n");
+    let _ = bp_write_str(&x_asm, ".section .data,\"aw\",@progbits\n.balign 8\n.globl rw_var\nrw_var:\n  .quad __text_start\n");
+    let _ = bp_write_str(&x_asm, ".section .bss,\"aw\",@nobits\n.balign 16\n.zero 64\n");
+    assert(cli_write_file_all(&sx, &x_asm));
+    assert(tel_run_clang_asm("x86_64", &sx, &ox));
+
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &ox);
+    let opts: Array<U8> = [];
+    cli_pack_push_str(&opts, "M:1");
+    cli_pack_push_str(&opts, "B:0xFFFFFFFF80000000");
+    cli_pack_push_str(&opts, "L:0x00100000");
+    cli_pack_push_str(&opts, "S:0x2000");
+    let rc = el_link_static_elf64(&objs, &opts, &ex, 62u32);
+    if rc != 0 { assert(false); }
+    prove rc == 0
+
+    let bin: Array<U8> = [];
+    assert(cli_read_file_all(&ex, &bin));
+    assert(ew_check_freestanding_elf(&bin));
+    let hh_base: U64 = 18446744071562067968u64; // 0xFFFFFFFF80000000
+    let lma_base: U64 = 1048576u64;             // 0x00100000
+    assert(bp_read_u64_le(&bin, 24u32) == hh_base); // e_entry uses virtual address
+
+    let phoff = u32_low(bp_read_u64_le(&bin, 32u32));
+    let phnum = u32_from_u16(bp_get_u16_le(&bin, 56u32));
+    assert(phnum == 3u32); // RX, RO, RW
+    var pi = 0u32;
+    while pi < phnum {
+        invariant pi <= phnum
+        decreases phnum - pi
+        let po = phoff + pi * 56u32;
+        let p_type = bp_read_u32_le(&bin, po);
+        let p_flags = bp_read_u32_le(&bin, po + 4u32);
+        let p_vaddr = bp_read_u64_le(&bin, po + 16u32);
+        let p_paddr = bp_read_u64_le(&bin, po + 24u32);
+        assert(p_type == 1u32);
+        assert(p_vaddr == hh_base + u64_from_u32(pi) * 4096u64);
+        assert(p_paddr == lma_base + u64_from_u32(pi) * 4096u64);
+        if pi == 0u32 { assert(p_flags == 5u32); }
+        else if pi == 1u32 { assert(p_flags == 4u32); }
+        else { assert(p_flags == 6u32); }
+        pi = pi + 1u32;
+    }
+
+    // Relocated .data word holds virtual __text_start (not physical LMA).
+    let rw_off = u32_low(bp_read_u64_le(&bin, phoff + 2u32 * 56u32 + 8u32));
+    assert(bp_read_u64_le(&bin, rw_off) == hh_base);
+
+    // Reject misaligned, malformed, and overflowing --lma-base values cleanly.
+    let bad_opts: Array<U8> = [];
+    cli_pack_push_str(&bad_opts, "B:0xFFFFFFFF80000000");
+    cli_pack_push_str(&bad_opts, "L:0x00100001");
+    assert(el_link_static_elf64(&objs, &bad_opts, &ex, 62u32) == 1);
+
+    bp_clear(&bad_opts);
+    cli_pack_push_str(&bad_opts, "B:0xFFFFFFFF80000000");
+    cli_pack_push_str(&bad_opts, "L:0x00100800");
+    assert(el_link_static_elf64(&objs, &bad_opts, &ex, 62u32) == 1);
+
+    bp_clear(&bad_opts);
+    cli_pack_push_str(&bad_opts, "B:0xFFFFFFFF80000000");
+    cli_pack_push_str(&bad_opts, "L:not_hex");
+    assert(el_link_static_elf64(&objs, &bad_opts, &ex, 62u32) == 1);
+
+    bp_clear(&bad_opts);
+    cli_pack_push_str(&bad_opts, "B:0xFFFFFFFF80000000");
+    cli_pack_push_str(&bad_opts, "L:0xFFFFFFFFFFFFF000");
+    assert(el_link_static_elf64(&objs, &bad_opts, &ex, 62u32) == 1);
+
+    cli_remove_tree(&work);
+}
+
+test "elf_linker: custom sections grouped contiguously across objects with __start_/__stop_ synthesis" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-custom-sec-", &work));
+
+    let s1: Array<U8> = [];
+    let s2: Array<U8> = [];
+    let o1: Array<U8> = [];
+    let o2: Array<U8> = [];
+    let elf_out: Array<U8> = [];
+    Path::join_str(&work, "c1.S", &s1);
+    Path::join_str(&work, "c2.S", &s2);
+    Path::join_str(&work, "c1.o", &o1);
+    Path::join_str(&work, "c2.o", &o2);
+    Path::join_str(&work, "custom.elf", &elf_out);
+
+    // c1.S: standard .rodata + .dew_extable entry 1 + references to __start_dew_extable/__stop_dew_extable
+    let asm1: Array<U8> = [];
+    let _ = bp_write_str(&asm1, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n  ret\n");
+    let _ = bp_write_str(&asm1, ".section .rodata,\"a\",@progbits\n.balign 8\n.globl bounds_tbl\nbounds_tbl:\n");
+    let _ = bp_write_str(&asm1, "  .quad __start_dew_extable\n  .quad __stop_dew_extable\n");
+    let _ = bp_write_str(&asm1, ".section .dew_extable,\"a\",@progbits\n.balign 8\n.globl ext_entry_1\next_entry_1:\n");
+    let _ = bp_write_str(&asm1, "  .quad 0x1111111111111111\n  .quad 0x2222222222222222\n");
+    assert(cli_write_file_all(&s1, &asm1));
+
+    // c2.S: extra .rodata (to verify custom sections are grouped AFTER standard .rodata!) + .dew_extable entry 2
+    let asm2: Array<U8> = [];
+    let _ = bp_write_str(&asm2, ".section .rodata,\"a\",@progbits\n.balign 8\n.globl extra_ro\nextra_ro:\n  .quad 0x9999999999999999\n");
+    let _ = bp_write_str(&asm2, ".section .dew_extable,\"a\",@progbits\n.balign 8\n.globl ext_entry_2\next_entry_2:\n");
+    let _ = bp_write_str(&asm2, "  .quad 0x3333333333333333\n  .quad 0x4444444444444444\n");
+    assert(cli_write_file_all(&s2, &asm2));
+
+    assert(tel_run_clang_asm("x86_64", &s1, &o1));
+    assert(tel_run_clang_asm("x86_64", &s2, &o2));
+
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &o1);
+    cli_pack_push_bytes(&objs, &o2);
+    let opts: Array<U8> = [];
+    cli_pack_push_str(&opts, "M:1");
+    cli_pack_push_str(&opts, "B:0x80200000");
+
+    let rc = el_link_static_elf64(&objs, &opts, &elf_out, 62u32);
+    if rc != 0 { assert(false); }
+    prove rc == 0
+
+    let bin: Array<U8> = [];
+    assert(cli_read_file_all(&elf_out, &bin));
+    let sv: Array<U64> = [];
+    assert(tel_find_sym_val(&bin, "__start_dew_extable", &sv)); let v_start = sv[0u32];
+    assert(tel_find_sym_val(&bin, "__stop_dew_extable", &sv)); let v_stop = sv[0u32];
+    assert(tel_find_sym_val(&bin, "ext_entry_1", &sv)); let v_e1 = sv[0u32];
+    assert(tel_find_sym_val(&bin, "ext_entry_2", &sv)); let v_e2 = sv[0u32];
+    assert(tel_find_sym_val(&bin, "extra_ro", &sv)); let v_extra_ro = sv[0u32];
+
+    // Standard .rodata from both objects precedes contiguous .dew_extable entries.
+    assert(v_extra_ro < v_start);
+    assert(v_e1 == v_start);
+    assert(v_e2 == v_start + 16u64);
+    assert(v_stop == v_start + 32u64);
+
+    // Check patched bounds_tbl in RO segment file bytes.
+    let phoff = u32_low(bp_read_u64_le(&bin, 32u32));
+    let ro_off = u32_low(bp_read_u64_le(&bin, phoff + 56u32 + 8u32));
+    assert(bp_read_u64_le(&bin, ro_off) == v_start);
+    assert(bp_read_u64_le(&bin, ro_off + 8u32) == v_stop);
+
+    // Undefined __start_nonexistent (when no .nonexistent section exists) must be rejected cleanly.
+    let s3: Array<U8> = [];
+    let o3: Array<U8> = [];
+    let e3: Array<U8> = [];
+    Path::join_str(&work, "bad_start.S", &s3);
+    Path::join_str(&work, "bad_start.o", &o3);
+    Path::join_str(&work, "bad_start.elf", &e3);
+    let asm3: Array<U8> = [];
+    let _ = bp_write_str(&asm3, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n  ret\n");
+    let _ = bp_write_str(&asm3, ".section .rodata,\"a\",@progbits\n.balign 8\n  .quad __start_nonexistent\n");
+    assert(cli_write_file_all(&s3, &asm3));
+    assert(tel_run_clang_asm("x86_64", &s3, &o3));
+    let objs3: Array<U8> = [];
+    cli_pack_push_bytes(&objs3, &o3);
+    assert(el_link_static_elf64(&objs3, &opts, &e3, 62u32) == 1);
+
+    cli_remove_tree(&work);
+}
