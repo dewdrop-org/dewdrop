@@ -14805,6 +14805,104 @@ int harness_ok(void) {
     )
 
 
+def check_prover_scratch_reclamation_regressions(compiler: Path, tmp: Path) -> None:
+    reg_dir = tmp / "prover_scratch_reclaim"
+    reg_dir.mkdir(exist_ok=True)
+
+    # 1. Large single `proof` block with 150 call-bearing obligations (pre-fix trapped at 38 with exit 70).
+    calls_lines = [
+        "fn inc_u32(x: U32) -> U32 {",
+        "    requires x < 1000000u32",
+        "    returns(r => r == x + 1u32)",
+        "    x + 1u32",
+        "}",
+        "fn mask_u64(x: U64, m: U64) -> U64 {",
+        "    returns(r => r <= m)",
+        "    x & m",
+        "}",
+        'proof "many_call_obligations_reclaim" {',
+    ]
+    for i in range(150):
+        calls_lines.append(f"    prove inc_u32({i}u32) == {i + 1}u32;")
+    for i in range(20):
+        calls_lines.append(f"    prove inc_u32(inc_u32({i}u32)) == {i + 2}u32;")
+    calls_lines.append("    prove mask_u64(0x1234u64, 0xFFu64) == 0x34u64;")
+    calls_lines.append("}")
+    calls_src = reg_dir / "many_call_proves.dew"
+    calls_src.write_text("\n".join(calls_lines) + "\n")
+
+    for target_args in (["--target=x86_64", "--os=linux"], ["--target=wasm32-wasi"]):
+        r_calls = run(
+            [str(compiler), *target_args, "--prove-only", "--prove-strict", str(calls_src)],
+            check=False,
+        )
+        if r_calls.returncode != 0:
+            raise RuntimeError(
+                f"many_call_proves failed on {target_args} (rc={r_calls.returncode}):\n{r_calls.stderr}"
+            )
+
+    # 2. Large single `proof` block with 200 pure-arithmetic obligations (pre-fix trapped at ~120 with exit 70).
+    arith_lines = ['proof "many_arith_obligations_reclaim" {']
+    for i in range(200):
+        arith_lines.append(f"    prove {i}u32 + 1u32 == {i + 1}u32;")
+    arith_lines.append("}")
+    arith_src = reg_dir / "many_arith_proves.dew"
+    arith_src.write_text("\n".join(arith_lines) + "\n")
+    r_arith = run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(arith_src)],
+        check=False,
+    )
+    if r_arith.returncode != 0:
+        raise RuntimeError(
+            f"many_arith_proves failed (rc={r_arith.returncode}):\n{r_arith.stderr}"
+        )
+
+    # 3. Static `--warn-loop-alloc` guard: prover modules, `module_eval.dew`, and `elf.dew` must emit zero warnings.
+    sh_sources = [
+        str(ROOT / "self_host" / ln.strip())
+        for ln in (ROOT / "self_host/sources.txt").read_text().splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    r_warn = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--warn-loop-alloc", *sh_sources],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    warn_stderr = r_warn.stderr.decode("utf-8", "replace")
+    if r_warn.returncode != 0:
+        raise RuntimeError(f"self_host --warn-loop-alloc compile failed (rc={r_warn.returncode}):\n{warn_stderr}")
+    guarded_suffixes = (
+        "/proof_lower.dew",
+        "/proof_abstract.dew",
+        "/proof_check.dew",
+        "/proof_eval.dew",
+        "/proof_induct.dew",
+        "/proof_opt_bridge.dew",
+        "/proof_tactics.dew",
+        "/proof_jit.dew",
+        "/proof_driver.dew",
+        "/module_eval.dew",
+        "/elf.dew",
+    )
+    offending = [
+        ln.strip()
+        for ln in warn_stderr.splitlines()
+        if "-->" in ln and any(sfx in ln.replace("\\", "/") for sfx in guarded_suffixes)
+    ]
+    if offending:
+        raise RuntimeError(
+            "Unreclaimed scratch allocation loop(s) detected by --warn-loop-alloc:\n"
+            + "\n".join(offending)
+        )
+
+    print(
+        "  [ok] Prover scratch reclamation regressions passed "
+        "(170 call proves x2 targets, 200 arith proves, 0 --warn-loop-alloc in prover/module_eval/elf)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -14855,6 +14953,7 @@ def main() -> int:
             check_wishlist_item2_64bit_report_and_fuel(compiler, tmp)
             check_dewos1_early_return_conjunction(compiler, tmp)
             check_c2w2a_prover_soundness_regressions(compiler, dew_cli, tmp)
+            check_prover_scratch_reclamation_regressions(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)
