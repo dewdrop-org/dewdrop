@@ -549,12 +549,35 @@ function loadCliSummary(meta) {
 function loadFormalSummary(meta) {
   const mdPath = path.join(benchDir, 'formal', 'RESULTS.md');
   const ratios = {};
-  const medians = { dew: [], cbmc: [], bee_lean: [], clever: [], lean: [], slean: [], verus: [], dafny: [] };
-  const rssVals = { dew: [], cbmc: [], bee_lean: [], clever: [], lean: [], slean: [], verus: [], dafny: [] };
+  const medians = {
+    dew: [],
+    dew_lean: [],
+    doppio: [],
+    cbmc: [],
+    bee_lean: [],
+    clever: [],
+    lean: [],
+    slean: [],
+    verus: [],
+    dafny: [],
+  };
+  const rssVals = {
+    dew: [],
+    dew_lean: [],
+    doppio: [],
+    cbmc: [],
+    bee_lean: [],
+    clever: [],
+    lean: [],
+    slean: [],
+    verus: [],
+    dafny: [],
+  };
 
   const FORMAL_HEADER_TO_KEY = {
     'dewdrop (`--prove-only`)': 'dew',
     'dewdrop (`dew prove`)': 'dew_cli',
+    'dewdrop (lean 4)': 'dew_lean',
     'cleverlang (`clever prove`)': 'clever',
     'dafny': 'dafny',
     'verus (rust)': 'verus',
@@ -562,10 +585,12 @@ function loadFormalSummary(meta) {
     'lean 4': 'lean',
     'slean (lean 4)': 'slean',
     'bee-lean (lean 4)': 'bee_lean',
+    'doppio (lean 4)': 'doppio',
     'cbmc (c)': 'cbmc',
     'frama-c / wp (c)': 'frama_c',
   };
 
+  let totalCases = 0;
   if (fs.existsSync(mdPath)) {
     const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
     let inRatioTable = false;
@@ -596,6 +621,7 @@ function loadFormalSummary(meta) {
           latCols = cols.slice(2).map((h) => FORMAL_HEADER_TO_KEY[h.trim().toLowerCase()] || null);
           continue;
         }
+        totalCases += 1;
         const parseCell = (c) => {
           const m = c.match(/\*\*([0-9.]+)\s*ms\*\*\s*\(([0-9.]+)\s*MiB\)/);
           return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
@@ -626,20 +652,33 @@ function loadFormalSummary(meta) {
     return `${msStr} · ${rssStr}`;
   };
 
-  const rows = [
-    { name: 'Dewdrop', ratio: '1.0×', detail: fmtDetail('dew', '~1.3 ms · 3.9 MiB'), pct: 4, highlight: true },
-    { name: 'CBMC (C)', ratio: `${(ratios['CBMC (C)'] ?? 19.8).toFixed(1)}× slower`, detail: fmtDetail('cbmc', '33 ms · 23 MiB'), pct: logPct(ratios['CBMC (C)'] ?? 19.8), highlight: false },
-    { name: 'bee-lean (Lean 4)', ratio: `${(ratios['bee-lean (Lean 4)'] ?? 51.6).toFixed(1)}× slower`, detail: fmtDetail('bee_lean', '126 ms · 154 MiB'), pct: logPct(ratios['bee-lean (Lean 4)'] ?? 51.6), highlight: false },
-    { name: 'CleverLang', ratio: `${(ratios['CleverLang (`clever prove`)'] ?? 63.5).toFixed(1)}× slower`, detail: fmtDetail('clever', '95 ms · 57 MiB'), pct: logPct(ratios['CleverLang (`clever prove`)'] ?? 63.5), highlight: false },
-    { name: 'Lean 4', ratio: `${(ratios['Lean 4'] ?? 92.0).toFixed(1)}× slower`, detail: fmtDetail('lean', '146 ms · 327 MiB'), pct: logPct(ratios['Lean 4'] ?? 92.0), highlight: false },
-    { name: 'slean (Lean 4)', ratio: `${(ratios['slean (Lean 4)'] ?? 141.5).toFixed(1)}× slower`, detail: fmtDetail('slean', '203 ms · 673 MiB'), pct: logPct(ratios['slean (Lean 4)'] ?? 141.5), highlight: false },
-    { name: 'Verus (Rust)', ratio: `${(ratios['Verus (Rust)'] ?? 299.7).toFixed(1)}× slower`, detail: fmtDetail('verus', '506 ms · 334 MiB'), pct: logPct(ratios['Verus (Rust)'] ?? 299.7), highlight: false },
-    { name: 'Dafny', ratio: `${(ratios['Dafny'] ?? 394.0).toFixed(1)}× slower`, detail: fmtDetail('dafny', '669 ms · 96 MiB'), pct: 100, highlight: false },
+  const rawRows = [
+    { name: 'Dewdrop', r: 1.0, key: 'dew', fallback: '~1.5 ms · 4.3 MiB', highlight: true, label: '1.0×' },
+    { name: 'Dewdrop (Lean 4)', r: ratios['Dewdrop (Lean 4)'] ?? 1.07, key: 'dew_lean', fallback: '~1.5 ms · 4.4 MiB', highlight: true },
+    { name: 'Doppio (Lean 4)', r: ratios['Doppio (Lean 4)'] ?? 19.13, key: 'doppio', fallback: '37 ms · 245 MiB', highlight: false },
+    { name: 'CBMC (C)', r: ratios['CBMC (C)'] ?? 27.27, key: 'cbmc', fallback: '33 ms · 23 MiB', highlight: false },
+    { name: 'bee-lean (Lean 4)', r: ratios['bee-lean (Lean 4)'] ?? 59.31, key: 'bee_lean', fallback: '124 ms · 161 MiB', highlight: false },
+    { name: 'CleverLang', r: ratios['CleverLang (`clever prove`)'] ?? 69.95, key: 'clever', fallback: '58 ms · 55 MiB', highlight: false },
+    { name: 'Lean 4', r: ratios['Lean 4'] ?? 96.73, key: 'lean', fallback: '139 ms · 328 MiB', highlight: false },
+    { name: 'slean (Lean 4)', r: ratios['slean (Lean 4)'] ?? 132.07, key: 'slean', fallback: '206 ms · 673 MiB', highlight: false },
+    { name: 'Verus (Rust)', r: ratios['Verus (Rust)'] ?? 309.49, key: 'verus', fallback: '543 ms · 342 MiB', highlight: false },
+    { name: 'Dafny', r: ratios['Dafny'] ?? 396.17, key: 'dafny', fallback: '697 ms · 96 MiB', highlight: false },
   ];
 
+  rawRows.sort((a, b) => a.r - b.r);
+
+  const rows = rawRows.map((row) => ({
+    name: row.name,
+    ratio: row.label ?? (row.highlight ? `${row.r.toFixed(2)}×` : `${row.r.toFixed(1)}× slower`),
+    detail: fmtDetail(row.key, row.fallback),
+    pct: row.r <= 1.0 ? 4 : logPct(row.r),
+    highlight: row.highlight,
+  }));
+
   return {
+    totalCases: totalCases || 18,
     rows,
-    scaleSummary: meta.formalScaleSummary || 'Full 100-file compiler checked in 2.96 s · 33.6 MiB RAM',
+    scaleSummary: meta.formalScaleSummary || 'Full 115-file compiler checked in 4.57 s · 40.7 MiB RAM',
   };
 }
 
@@ -841,6 +880,7 @@ export interface FormalBenchRow {
 }
 
 export interface FormalBenchSummary {
+  totalCases: number;
   rows: FormalBenchRow[];
   scaleSummary: string;
 }

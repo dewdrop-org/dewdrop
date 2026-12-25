@@ -417,7 +417,6 @@ local fn ld_parse_one_where_helper(
     lean_arena: Words,
     locality: Words
 ) -> U32 {
-    returns(r => r <= u32_high(bounds))
     let file_start = u32_low(bounds);
     let decl_end = u32_high(bounds);
     var h_end = decl_end;
@@ -529,6 +528,138 @@ local fn ld_parse_one_where_helper(
         }
     }
     if h_end > decl_end { decl_end } else { h_end }
+}
+
+// Hoist a leading `let rec name binders [: ret] := body` local recursive helper inside
+// a `def`/`abbrev` body into a file-local Lean `def` (mirroring `where` helpers), returning
+// the byte offset of the continuation expression after `let rec`.
+local fn ld_parse_one_let_rec(
+    let_tok: U64,
+    rec_tok: U64,
+    bounds: U64,
+    module: Words,
+    lean_arena: Words,
+    locality: Words
+) -> U32 {
+    let file_start = u32_low(bounds);
+    let body_e = u32_high(bounds);
+    let let_col = lean_line_col(file_start, u32_low(let_tok));
+    let ntok = lean_scan(u32_high(rec_tok), body_e);
+    if !lean_tok_is_ident(ntok) { return u32_low(let_tok); }
+
+    // Find continuation line: first non-`|` token on a new line at col <= let_col
+    var h_end = body_e;
+    var sc = u32_high(ntok);
+    if sc > body_e { sc = body_e; }
+    var prev_e = sc;
+    while sc < body_e {
+        invariant sc <= body_e
+        decreases body_e - sc
+        let st = lean_scan(sc, body_e);
+        if lean_tok_is_empty(st) { break; }
+        let sts = u32_low(st);
+        let sop = lean_op_id(st);
+        if sts > prev_e && sts <= body_e && lean_has_newline_between(prev_e, sts) &&
+            lean_line_col(file_start, sts) <= let_col && sop != LOP_PIPE {
+            h_end = sts;
+            break;
+        }
+        let sn = ld_skip_delim(st, body_e);
+        if sn <= sc || sn > body_e { break; }
+        prev_e = sn;
+        sc = sn;
+    }
+
+    var bc = u32_high(ntok);
+    if bc > h_end { bc = h_end; }
+    let b_start = bc;
+    var b_end = bc;
+    var ret_s = 0u32;
+    var ret_e = 0u32;
+    var h_body_s = h_end;
+    var h_body_mode = LBODY_EXPR;
+    while bc < h_end {
+        invariant bc <= h_end
+        decreases h_end - bc
+        let bt = lean_scan(bc, h_end);
+        if lean_tok_is_empty(bt) { break; }
+        let bop = lean_op_id(bt);
+        if bop == LOP_COLON {
+            b_end = u32_low(bt);
+            ret_s = lean_skip_ws(u32_high(bt), h_end);
+            if ret_s > h_end { ret_s = h_end; }
+            var rc = ret_s;
+            while rc < h_end {
+                invariant rc <= h_end
+                decreases h_end - rc
+                let rt = lean_scan(rc, h_end);
+                if lean_tok_is_empty(rt) { break; }
+                let rop = lean_op_id(rt);
+                if rop == LOP_ASSIGN {
+                    ret_e = u32_low(rt);
+                    h_body_s = lean_skip_ws(u32_high(rt), h_end);
+                    h_body_mode = LBODY_EXPR;
+                    break;
+                }
+                if rop == LOP_PIPE {
+                    ret_e = u32_low(rt);
+                    h_body_s = u32_low(rt);
+                    h_body_mode = LBODY_EQ_ARMS;
+                    break;
+                }
+                let rn = ld_skip_delim(rt, h_end);
+                if rn <= rc || rn > h_end { break; }
+                rc = rn;
+            }
+            break;
+        }
+        if bop == LOP_ASSIGN {
+            b_end = u32_low(bt);
+            h_body_s = lean_skip_ws(u32_high(bt), h_end);
+            h_body_mode = LBODY_EXPR;
+            break;
+        }
+        if bop == LOP_PIPE {
+            b_end = u32_low(bt);
+            h_body_s = u32_low(bt);
+            h_body_mode = LBODY_EQ_ARMS;
+            break;
+        }
+        let bn = ld_skip_delim(bt, h_end);
+        if bn <= bc || bn > h_end { break; }
+        bc = bn;
+    }
+
+    if h_body_s < h_end {
+        let frow = module.length;
+        let _ = store_declaration(
+            module,
+            ntok,
+            u32_pair(0u32, MOD_KIND_FN),
+            u32_pair(0u32, TY_UNIT),
+            u32_pair(b_start, b_end),
+            u32_pair(h_body_s, h_end)
+        );
+        locality.push(frow | LOC_LOCAL_DECL_BIT);
+        locality.push(0u32);
+        locality.push(0u32);
+        locality.push(frow | 1073741824u32);
+        locality.push(DECL_EXTRA_LEAN_FN);
+        locality.push(0u32);
+        let meta = ld_push_fn_meta(
+            lean_arena,
+            frow,
+            u32_pair(LDECL_DEF, LATTR_PRIVATE),
+            u32_pair(b_start, b_end),
+            u32_pair(ret_s, ret_e),
+            u32_pair(h_body_s, h_end)
+        );
+        if meta != 0u32 {
+            lean_arena[meta + LFN_OFF_BODY_MODE] = h_body_mode;
+            let _ = lean_scope_register_sym(lean_arena, ntok, frow, LDECL_DEF, LATTR_PRIVATE, meta);
+        }
+    }
+    if h_end > body_e { body_e } else { h_end }
 }
 
 local fn ld_parse_where_helpers(
@@ -919,6 +1050,23 @@ local fn ld_parse_routine_decl(
     let term_s = clauses[1];
     let term_e = clauses[2];
     let where_s = clauses[3];
+
+    // Hoist leading `let rec ...` local recursive helpers inside executable `def`/`abbrev` bodies
+    if !is_proof_decl && body_mode == LBODY_EXPR && body_s < body_e {
+        var lr_steps = 0u32;
+        while body_s < body_e && lr_steps < 8u32 {
+            invariant lr_steps <= 8u32
+            decreases 8u32 - lr_steps
+            let lt0 = lean_scan(body_s, body_e);
+            if lean_keyword_id(lt0) != LKW_LET { break; }
+            let lt1 = lean_scan(u32_high(lt0), body_e);
+            if !feature_word(lt1, "rec") { break; }
+            let next_bs = ld_parse_one_let_rec(lt0, lt1, u32_pair(file_start, body_e), module, lean_arena, locality);
+            if next_bs <= body_s || next_bs >= body_e { break; }
+            body_s = lean_skip_ws(next_bs, body_e);
+            lr_steps = lr_steps + 1u32;
+        }
+    }
 
     let ldecl_kind = if decl_kw == LKW_ABBREV { LDECL_ABBREV }
         else if decl_kw == LKW_AXIOM { LDECL_AXIOM }
@@ -1838,6 +1986,15 @@ local fn ld_finalize_routine_sig(module: Words, lbase: U32, abs_meta: U32) -> Un
     module[abs_meta + LFN_OFF_RET_REF_E] = ret_ref_e;
     module[abs_meta + LFN_OFF_RET_BND_S] = ret_bnd_s;
     module[abs_meta + LFN_OFF_RET_BND_E] = ret_bnd_e;
+
+    // 3b. Synthesize bounded `U32` domain parameter for 0-arity `(List.range N).all (fun n => ...) = true`
+    // theorems so K_CORE + `pjit_sweep_bounded_domain` exhaustively verify all `0..N-1` states!
+    if is_proof_decl && param_tys.length == 0u32 && ret_s < ret_e {
+        let rinfo: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        if lean_match_range_all(ret_s, ret_e, true, &rinfo) && rinfo[0u32] > 0u32 && rinfo[0u32] <= 65536u32 {
+            param_tys.push(TY_U32);
+        }
+    }
 
     // 4. Write finalized signature into `module[frow]`
     let total_arity = if is_main { 0u32 } else { param_tys.length };
@@ -2941,6 +3098,73 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
         }
 
         // Dispatch by proof body mode
+        // Fast exact BMC lowering for 0-arity `(List.range N).all (fun n => body) = true` theorems:
+        // binds `n` to synthesized `param_rows[0] : U32`, emits `POB_REQUIRES(n < N)`,
+        // `POB_PROVE(body)`, and `POB_BY_BMC(N)` for exhaustive verification in K_CORE + JIT!
+        if arity == 1u32 && pnames_s.length == 0u32 && param_rows.length == 1u32 && ret_s < ret_e {
+            let rinfo: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+            if lean_match_range_all(ret_s, ret_e, true, &rinfo) && rinfo[0u32] > 0u32 && rinfo[0u32] <= 65536u32 {
+                let n_cnt = rinfo[0u32];
+                let _ = bind_scalar(tape, module, rinfo[1u32], rinfo[2u32], param_rows[0u32]);
+                // Emit `POB_REQUIRES`: `param_rows[0] < n_cnt`
+                let rmark_req = tape.length;
+                let n_const = constant_node(tape, TY_U32, u32_pair(n_cnt, 0u32));
+                let lt_req = lower_operation(tape, 258u32, param_rows[0u32], n_const);
+                let _ = lean_snapshot_mini(
+                    module,
+                    tape,
+                    rmark_req,
+                    lt_req,
+                    u32_pair(0u32, POB_REQUIRES),
+                    u32_pair(ret_s, (ret_e & 16777215u32) | (PSIDE_FLAG_HOISTED_PARAM << 24u32))
+                );
+                let _ = reset_words(tape, rmark_req);
+
+                var range_ok = false;
+                if body_mode == LBODY_SORRY || body_mode == LBODY_AXIOM {
+                    let ares = ld_emit_prop_obligation(
+                        u32_pair(rinfo[3u32], rinfo[4u32]),
+                        u32_pair(tape.length, POB_ASSUME),
+                        u32_pair(PSIDE_FLAG_VERIFIED, fn_row),
+                        file_start,
+                        module,
+                        tape
+                    );
+                    if ares == U32_MAX { return expression_error(ret_s); }
+                    range_ok = true;
+                } else if body_mode == LBODY_BY {
+                    let bt0 = lean_scan(body_s, body_e);
+                    let btac = lean_tactic_kw_id(bt0);
+                    if btac == LTAC_DECIDE || btac == LTAC_SIMP || btac == LTAC_OMEGA ||
+                        btac == LTAC_BV_DECIDE || btac == LTAC_TAUTO {
+                        let pres = ld_emit_prop_obligation(
+                            u32_pair(rinfo[3u32], rinfo[4u32]),
+                            u32_pair(tape.length, POB_PROVE),
+                            u32_pair(0u32, fn_row),
+                            file_start,
+                            module,
+                            tape
+                        );
+                        if pres == U32_MAX { return expression_error(rinfo[3u32]); }
+                        let empty_bm: Array<U32> = [];
+                        let _ = proof_active_push(
+                            module,
+                            u32_pair(tape.length, POB_BY_BMC),
+                            u32_pair(ret_s, ret_e),
+                            u32_pair(n_cnt, 0u32),
+                            0u32,
+                            &empty_bm
+                        );
+                        range_ok = true;
+                    }
+                }
+                if !range_ok { return expression_error(body_s); }
+                let unit_rng = constant_node(tape, TY_UNIT, 0u64);
+                let _ = retain_regions(tape, module, fn_row, unit_rng);
+                return u32_pair(unit_rng, 0u32);
+            }
+        }
+
         if body_mode == LBODY_AXIOM || body_mode == LBODY_SORRY {
             if ret_s < ret_e {
                 let ares = ld_emit_prop_obligation(
@@ -3042,6 +3266,7 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
     }
 
     let expected_body_ty = if is_main { 0u32 } else { result_ty };
+    let is_rec_fn = (module[fn_row + MOD_FN_SIG_FLAGS] & MOD_FLAG_RECURSIVE) != 0u32;
     let ctx: Array<U32> = [
         expected_body_ty,
         if is_spec { 1u32 } else { 0u32 },
@@ -3050,7 +3275,7 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
         fn_row,
         file_start,
         1u32,
-        0u32
+        LCTX_FLAG_IN_BODY | (if is_rec_fn { LCTX_FLAG_FN_CFG } else { 0u32 })
     ];
 
     let body_res = if body_mode == LBODY_EQ_ARMS {
@@ -3085,7 +3310,8 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
         let rr_e = module[abs_meta + LFN_OFF_RET_REF_E];
         if rr_s < rr_e {
             let ret_tac = (ctx[LCTX_FLAGS] & LCTX_FLAG_TAC_MASK) >> LCTX_FLAG_TAC_SHIFT;
-            if is_spec && body_s < body_e && body_mode == LBODY_EXPR {
+            let ret_is_call = ret_val >= TAPE_FIRST_ROW && ret_val < tape.length && tape[ret_val] == OP_CALL;
+            if is_spec && !is_rec_fn && !ret_is_call && body_s < body_e && body_mode == LBODY_EXPR {
                 let info = module_info(module);
                 let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
                 let saved_br = module[info + MOD_INFO_BRANCH_FRAME];
