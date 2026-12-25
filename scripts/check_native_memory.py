@@ -1546,6 +1546,16 @@ pub struct MutBox {
     mut magic: [U8; 4]
 }
 
+#repr(C)
+pub struct InnerImm {
+    v: U64
+}
+
+#repr(C)
+pub struct OuterMut {
+    mut inner: InnerImm
+}
+
 pub enum ByteMsg {
     Bytes([U8; 4])
     Empty
@@ -1672,11 +1682,34 @@ export fn test_item1_e2e() -> U64 {
     let got_pk = unsafe { raw_read::<PackedHdr>(pka) };
     let pk_match = match_packed_seq(got_pk); // 3 + 1000 = 1003
 
+    // Audit Round 2 regressions:
+    // - P1-1: parse_assignment normalizes OP_BYTES_LITERAL in var [U8; 4] across if/PHI
+    var dyn_b: [U8; 4] = b"abcd";
+    if got_m == 10u32 { dyn_b = b"efgh"; }
+    let dyn_b0 = dyn_b[0u32]; // 'e'(101), not length header 4
+    // - P1-3: immutable field inside mutable parent & whole-subject mutable match copy isolation
+    let om = OuterMut::{ inner: InnerImm::{ v: 10u64 } };
+    let snap_in = om.inner;
+    om.inner = InnerImm::{ v: 99u64 };
+    let om_match_in = match om {
+        OuterMut { inner } => {
+            om.inner = InnerImm::{ v: 123u64 };
+            inner.v
+        }
+    };
+    let mb_whole = match mb {
+        copy => {
+            mb.x = 888u64;
+            copy.x
+        }
+    };
+
     if got_m == 10u32 && s1 == 215u64 && pk_tag == 3u8 && pk_seq == 1000u64 &&
         ov == 42u64 && rv == 9u64 && rv2 == 7u64 && bsum == 198u64 && zb == 90u8 &&
-        mb.x == 42u64 && mb_alias.x == 55u64 && c1 == 999u64 && c2 == 777u64 &&
+        mb.x == 888u64 && mb_whole == 42u64 && mb_alias.x == 55u64 && c1 == 999u64 && c2 == 777u64 &&
         hdr_sum == 272u64 && hdr_b0 == 68u8 && hdr_p0 == 68u8 && phi_b0 == 68u8 &&
-        alias_b0 == 88u8 && em_sum == 116u64 && pk_match == 1003u64 {
+        alias_b0 == 88u8 && em_sum == 116u64 && pk_match == 1003u64 &&
+        dyn_b0 == 101u8 && snap_in.v == 10u64 && om_match_in == 99u64 {
         1u64
     } else {
         0u64
@@ -1718,6 +1751,26 @@ int main(void) { return test_item1_e2e() == 1ULL ? 0 : 1; }
     assert r_l.returncode == 0, f"Item 1 C harness link failed:\n{r_l.stderr}"
     r_run = run([str(item1_exe)], capture_output=True, text=True)
     assert r_run.returncode == 0, f"Item 1 live execution failed (rc={r_run.returncode}):\n{r_run.stderr}"
+
+    # Audit Round 2 P1-2: non-freestanding 64-bit bytes_ptr on non-literal [U8; 4] param/PHI returns byte 0 (not header)
+    nonfs_bp = td / "wishlist1_nonfs_bytes_ptr.dew"
+    nonfs_bp.write_text(
+        """
+fn read_first(b: [U8; 4]) -> U8 {
+    unsafe { raw_read::<U8>(bytes_ptr(b)) }
+}
+export fn main() -> U32 {
+    let b = if 1u32 == 1u32 { b"WXYZ" } else { b"1234" };
+    let a = read_first(b);
+    let c = unsafe { raw_read::<U8>(bytes_ptr(b)) };
+    if a == 87u8 && c == 87u8 { 0u32 } else { 1u32 }
+}
+"""
+    )
+    nonfs_exe = td / "wishlist1_nonfs_bp_exe"
+    r_nbp = run([str(dew), "build", "-o", str(nonfs_exe), str(nonfs_bp)], capture_output=True, text=True)
+    assert r_nbp.returncode == 0, f"non-freestanding bytes_ptr build failed:\n{r_nbp.stderr}"
+    assert run([str(nonfs_exe)], capture_output=True).returncode == 0, "non-freestanding bytes_ptr returned wrong byte (header offset bug)"
 
     # Item 1 negatives
     item1_negs = [
