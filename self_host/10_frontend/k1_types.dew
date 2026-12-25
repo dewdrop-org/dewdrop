@@ -52,7 +52,12 @@ const KS_ABI_HEAD: U32 = 87u32      // `ability` declarations (`KABI_*`)
 const KS_ABI_COUNT: U32 = 88u32
 const KS_IMPL_HEAD: U32 = 89u32     // `impl` blocks (`KIMPL_*`)
 const KS_IMPL_COUNT: U32 = 90u32
-const KS_WORDS: U32 = 92u32
+const KS_SYM_IDX: U32 = 91u32       // 512-bucket chained hash index for `KSYM_*`
+const KS_FN_IDX: U32 = 92u32        // 256-bucket chained hash index for `KFN_*` by `fn_row`
+const KS_MTH_IDX: U32 = 93u32       // 256-bucket chained hash index for `KMTH_*` by method name
+const KS_IMTH_IDX: U32 = 94u32      // 256-bucket pre-indexed impl-method table `[next, iabs, iabi, mns, mne]`
+const KS_DEW_FN_IDX: U32 = 95u32    // 256-bucket hash index for Dew/K1 fn rows by name
+const KS_WORDS: U32 = 96u32
 
 // ============================================================================
 // Metadata Record Layouts (stored inside `k1_arena`)
@@ -628,6 +633,268 @@ fn k1_arena_push_global(
 // Post-Attach Lookup Helpers (over `module` at `kbase`)
 // ============================================================================
 
+local fn k1_str_hash(word: String) -> U32 {
+    var h = 2166136261u32;
+    let n = word.len;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        h = (h ^ u32_from_u8(word[i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    h
+}
+
+local fn k1_index_impl_span(
+    module: Words,
+    idx_base: U32,
+    iabs: U32,
+    iabi: U32,
+    body_span: U64,
+    default_only: Bool
+) -> Unit {
+    let body_s = u32_low(body_span);
+    let body_e = u32_high(body_span);
+    if body_s >= body_e { return; }
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    var cur = body_s;
+    while cur < body_e {
+        decreases body_e - cur
+        let tok = k1_scan_full(cur, body_e, &tinfo);
+        if tinfo[0] == K1TOK_EOF { break; }
+        let nxt = u32_high(tok);
+        if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_LBRACE {
+            let cl = k1_skip_balanced(tok, body_e, 123u32, 125u32);
+            if cl <= cur || cl > body_e { break; }
+            cur = cl;
+            continue;
+        }
+        if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_LPAREN {
+            let cl = k1_skip_balanced(tok, body_e, 40u32, 41u32);
+            if cl <= cur || cl > body_e { break; }
+            cur = cl;
+            continue;
+        }
+        if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_LBRACKET {
+            let cl = k1_skip_balanced(tok, body_e, 91u32, 93u32);
+            if cl <= cur || cl > body_e { break; }
+            cur = cl;
+            continue;
+        }
+        if tinfo[0] == K1TOK_IDENT && tinfo[1] == K1KW_FN {
+            let nt = k1_scan_full(nxt, body_e, &tinfo);
+            if tinfo[0] == K1TOK_IDENT {
+                let ns = u32_low(nt);
+                let ne = u32_high(nt);
+                var scan = ne;
+                var has_body = !default_only;
+                if default_only {
+                    // Check whether this ability method has a default `{ ... }` body before the next `fn`
+                    while scan < body_e {
+                        decreases body_e - scan
+                        let st = k1_scan_full(scan, body_e, &tinfo);
+                        if tinfo[0] == K1TOK_EOF { break; }
+                        if tinfo[0] == K1TOK_IDENT && (tinfo[1] == K1KW_FN || tinfo[1] == K1KW_TYPE || tinfo[1] == K1KW_ALIAS) {
+                            break;
+                        }
+                        if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_LBRACE {
+                            has_body = true;
+                            let cl = k1_skip_balanced(st, body_e, 123u32, 125u32);
+                            if cl <= scan || cl > body_e { break; }
+                            scan = cl;
+                            continue;
+                        }
+                        if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_LPAREN {
+                            let cl = k1_skip_balanced(st, body_e, 40u32, 41u32);
+                            if cl <= scan || cl > body_e { break; }
+                            scan = cl;
+                            continue;
+                        }
+                        if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_LBRACKET {
+                            let cl = k1_skip_balanced(st, body_e, 91u32, 93u32);
+                            if cl <= scan || cl > body_e { break; }
+                            scan = cl;
+                            continue;
+                        }
+                        let sn = u32_high(st);
+                        if sn <= scan || sn > body_e { break; }
+                        scan = sn;
+                    }
+                }
+                if has_body && ns < ne {
+                    let b = k1_span_hash(ns, ne) & 255u32;
+                    // Dedup: skip if `(iabs, iabi, ns..ne)` is already in bucket `b`
+                    var dup = false;
+                    var ck = module[idx_base + b];
+                    var csteps = 0u32;
+                    while ck != 0u32 && csteps < 256u32 {
+                        invariant csteps <= 256u32
+                        decreases 256u32 - csteps
+                        if module[ck + 1u32] == iabs && module[ck + 2u32] == iabi &&
+                            k1_span_eq(module[ck + 3u32], module[ck + 4u32], ns, ne) {
+                            dup = true;
+                            break;
+                        }
+                        ck = module[ck];
+                        csteps = csteps + 1u32;
+                    }
+                    if !dup {
+                        let node = module.length;
+                        module.push(module[idx_base + b]);
+                        module.push(iabs);
+                        module.push(iabi);
+                        module.push(ns);
+                        module.push(ne);
+                        module[idx_base + b] = node;
+                    }
+                }
+                if scan <= cur || scan > body_e { break; }
+                cur = scan;
+                continue;
+            }
+        }
+        if nxt <= cur || nxt > body_e { break; }
+        cur = nxt;
+    }
+}
+
+// Build O(1) chained hash indices for symbols, fn metadata, inherent methods, impl methods,
+// and Dew/K1 function rows once right at the start of `k1_finalize_fn_signatures`.
+fn k1_build_lookup_indices(module: Words) -> Unit {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 || kbase + KS_WORDS > module.length { return; }
+
+    // 1. Symbol hash table (512 buckets): `(ns_hash ^ span_hash) & 511`
+    let sym_idx = module.length;
+    let _ = append_zero_words(module, 512u32);
+    let syms: Array<U32> = [];
+    var scur = module[kbase + KS_SYM_HEAD];
+    var srem = module[kbase + KS_SYM_COUNT];
+    while srem > 0u32 && scur != 0u32 {
+        decreases srem
+        let abs = kbase + scur;
+        if abs + KSYM_WORDS > module.length { break; }
+        syms.push(abs);
+        scur = module[abs + KSYM_NEXT];
+        srem = srem - 1u32;
+    }
+    var si = syms.length;
+    while si > 0u32 {
+        decreases si
+        si = si - 1u32;
+        let abs = syms[si];
+        let b = (module[abs + KSYM_NS_HASH] ^ k1_span_hash(module[abs + KSYM_NAME_S], module[abs + KSYM_NAME_E])) & 511u32;
+        let node = module.length;
+        module.push(module[sym_idx + b]);
+        module.push(abs);
+        module[sym_idx + b] = node;
+    }
+    module[kbase + KS_SYM_IDX] = sym_idx;
+
+    // 2. Function metadata hash table (256 buckets): `(fn_row / MOD_FN_STRIDE) & 255`
+    let fn_idx = module.length;
+    let _ = append_zero_words(module, 256u32);
+    var fcur = module[kbase + KS_FN_HEAD];
+    var frem = module[kbase + KS_FN_COUNT];
+    while frem > 0u32 && fcur != 0u32 {
+        decreases frem
+        let abs = kbase + fcur;
+        if abs + KFN_WORDS > module.length { break; }
+        let frow = module[abs + KFN_ROW];
+        let b = (frow / MOD_FN_STRIDE) & 255u32;
+        let node = module.length;
+        module.push(module[fn_idx + b]);
+        module.push(abs);
+        module[fn_idx + b] = node;
+        fcur = module[abs + KFN_NEXT];
+        frem = frem - 1u32;
+    }
+    module[kbase + KS_FN_IDX] = fn_idx;
+
+    // 3. Inherent method hash table (256 buckets): `span_hash(m_name) & 255`
+    let mth_idx = module.length;
+    let _ = append_zero_words(module, 256u32);
+    let mths: Array<U32> = [];
+    var mcur = module[kbase + KS_METHOD_HEAD];
+    var mrem = module[kbase + KS_METHOD_COUNT];
+    while mrem > 0u32 && mcur != 0u32 {
+        decreases mrem
+        let abs = kbase + mcur;
+        if abs + KMTH_WORDS > module.length { break; }
+        mths.push(abs);
+        mcur = module[abs + KMTH_NEXT];
+        mrem = mrem - 1u32;
+    }
+    var mi = mths.length;
+    while mi > 0u32 {
+        decreases mi
+        mi = mi - 1u32;
+        let abs = mths[mi];
+        let b = k1_span_hash(module[abs + KMTH_NAME_S], module[abs + KMTH_NAME_E]) & 255u32;
+        let node = module.length;
+        module.push(module[mth_idx + b]);
+        module.push(abs);
+        module[mth_idx + b] = node;
+    }
+    module[kbase + KS_MTH_IDX] = mth_idx;
+
+    // 4. Dew/K1 function row hash table (256 buckets) for `k1_find_dew_fn_by_str`
+    let dfn_idx = module.length;
+    let _ = append_zero_words(module, 256u32);
+    let mend = module[0];
+    let dfns: Array<U32> = [];
+    var row = 2u32;
+    while mend > row && mend - row >= MOD_FN_STRIDE {
+        decreases mend - row
+        if module[row + MOD_FN_KIND] <= MOD_KIND_EXTERN {
+            dfns.push(row);
+        }
+        row = row + MOD_FN_STRIDE;
+    }
+    var di = dfns.length;
+    while di > 0u32 {
+        decreases di
+        di = di - 1u32;
+        let r = dfns[di];
+        let b = k1_span_hash(module[r], module[r + 1u32]) & 255u32;
+        let node = module.length;
+        module.push(module[dfn_idx + b]);
+        module.push(r);
+        module[dfn_idx + b] = node;
+    }
+    module[kbase + KS_DEW_FN_IDX] = dfn_idx;
+
+    // 5. Impl method hash table (256 buckets): pre-resolve `iabi` and pre-scan every impl + ability default body ONCE!
+    let imth_idx = module.length;
+    let _ = append_zero_words(module, 256u32);
+    let impls: Array<U32> = [];
+    var icur = module[kbase + KS_IMPL_HEAD];
+    var irem = module[kbase + KS_IMPL_COUNT];
+    while irem > 0u32 && icur != 0u32 {
+        decreases irem
+        let iabs = kbase + icur;
+        if iabs + KIMPL_WORDS > module.length { break; }
+        impls.push(iabs);
+        icur = module[iabs + KIMPL_NEXT];
+        irem = irem - 1u32;
+    }
+    var ii = impls.length;
+    while ii > 0u32 {
+        decreases ii
+        ii = ii - 1u32;
+        let iabs = impls[ii];
+        let iabi = k1_resolve_ability_ref(module, module[iabs + KIMPL_NS_HASH], module[iabs + KIMPL_ABI_S], module[iabs + KIMPL_ABI_E]);
+        if iabi != 0u32 {
+            k1_index_impl_span(module, imth_idx, iabs, iabi, u32_pair(module[iabs + KIMPL_BODY_S], module[iabs + KIMPL_BODY_E]), false);
+            if iabi > KABI_BI_MAX && iabi + KABI_WORDS <= module.length {
+                k1_index_impl_span(module, imth_idx, iabs, iabi, u32_pair(module[iabi + KABI_BODY_S], module[iabi + KABI_BODY_E]), true);
+            }
+        }
+    }
+    module[kbase + KS_IMTH_IDX] = imth_idx;
+}
+
 fn k1_find_fn_meta(module: Words, fn_row: U32) -> U32 {
     let kbase = k1_base_of(module);
     if kbase == 0u32 {
@@ -635,6 +902,20 @@ fn k1_find_fn_meta(module: Words, fn_row: U32) -> U32 {
         return 0u32;
     }
     if kbase + KS_WORDS > module.length { return 0u32; }
+    let fidx = module[kbase + KS_FN_IDX];
+    if fidx != 0u32 && fidx + 256u32 <= module.length {
+        var nd = module[fidx + ((fn_row / MOD_FN_STRIDE) & 255u32)];
+        var steps = 0u32;
+        while nd != 0u32 && steps < 256u32 {
+            invariant steps <= 256u32
+            decreases 256u32 - steps
+            let abs = module[nd + 1u32];
+            if abs + KFN_WORDS <= module.length && module[abs + KFN_ROW] == fn_row { return abs; }
+            nd = module[nd];
+            steps = steps + 1u32;
+        }
+        return 0u32;
+    }
     var cur = module[kbase + KS_FN_HEAD];
     let fn_cnt = module[kbase + KS_FN_COUNT];
     var rem = fn_cnt;
@@ -673,6 +954,28 @@ fn k1_find_sym_arena(k1_arena: Words, ns_hash: U32, name_s: U32, name_e: U32, wa
 local fn k1_find_sym_in_ns(module: Words, ns_hash: U32, name_s: U32, name_e: U32, want_kind: U32) -> U32 {
     let kbase = k1_base_of(module);
     if kbase == 0u32 || module.length < KS_WORDS || kbase > module.length - KS_WORDS { return 0u32; }
+    let sidx = module[kbase + KS_SYM_IDX];
+    if sidx != 0u32 && sidx + 512u32 <= module.length {
+        let b = (ns_hash ^ k1_span_hash(name_s, name_e)) & 511u32;
+        var nd = module[sidx + b];
+        var steps = 0u32;
+        while nd != 0u32 && steps < 512u32 {
+            invariant steps <= 512u32
+            decreases 512u32 - steps
+            let abs = module[nd + 1u32];
+            if abs + KSYM_WORDS <= module.length && module[abs + KSYM_NS_HASH] == ns_hash {
+                let sk = module[abs + KSYM_KIND];
+                let kind_ok = want_kind == 0u32 || sk == want_kind ||
+                    (want_kind == K1DK_ANY_TYPE && (sk == K1DK_STRUCT || sk == K1DK_ENUM || sk == K1DK_ALIAS));
+                if kind_ok && k1_span_eq(module[abs + KSYM_NAME_S], module[abs + KSYM_NAME_E], name_s, name_e) {
+                    return abs;
+                }
+            }
+            nd = module[nd];
+            steps = steps + 1u32;
+        }
+        return 0u32;
+    }
     var cur = module[kbase + KS_SYM_HEAD];
     var rem = module[kbase + KS_SYM_COUNT];
     while rem > 0u32 && cur != 0u32 {
@@ -960,6 +1263,24 @@ fn k1_find_method(module: Words, ty_s: U32, ty_e: U32, m_s: U32, m_e: U32) -> U3
         return 0u32;
     }
     if kbase + KS_WORDS > module.length { return 0u32; }
+    let midx = module[kbase + KS_MTH_IDX];
+    if midx != 0u32 && midx + 256u32 <= module.length {
+        var nd = module[midx + (k1_span_hash(m_s, m_e) & 255u32)];
+        var steps = 0u32;
+        while nd != 0u32 && steps < 256u32 {
+            invariant steps <= 256u32
+            decreases 256u32 - steps
+            let abs = module[nd + 1u32];
+            if abs + KMTH_WORDS <= module.length &&
+                k1_span_eq(module[abs + KMTH_TY_S], module[abs + KMTH_TY_E], ty_s, ty_e) &&
+                k1_span_eq(module[abs + KMTH_NAME_S], module[abs + KMTH_NAME_E], m_s, m_e) {
+                return abs;
+            }
+            nd = module[nd];
+            steps = steps + 1u32;
+        }
+        return 0u32;
+    }
     var cur = module[kbase + KS_METHOD_HEAD];
     var rem = module[kbase + KS_METHOD_COUNT];
     while rem > 0u32 && cur != 0u32 {
@@ -979,6 +1300,24 @@ fn k1_find_method(module: Words, ty_s: U32, ty_e: U32, m_s: U32, m_e: U32) -> U3
 fn k1_find_method_str(module: Words, ty_name: String, m_s: U32, m_e: U32) -> U32 {
     let kbase = k1_base_of(module);
     if kbase == 0u32 || kbase + KS_WORDS > module.length { return 0u32; }
+    let midx = module[kbase + KS_MTH_IDX];
+    if midx != 0u32 && midx + 256u32 <= module.length {
+        var nd = module[midx + (k1_span_hash(m_s, m_e) & 255u32)];
+        var steps = 0u32;
+        while nd != 0u32 && steps < 256u32 {
+            invariant steps <= 256u32
+            decreases 256u32 - steps
+            let abs = module[nd + 1u32];
+            if abs + KMTH_WORDS <= module.length &&
+                feature_word(u32_pair(module[abs + KMTH_TY_S], module[abs + KMTH_TY_E]), ty_name) &&
+                k1_span_eq(module[abs + KMTH_NAME_S], module[abs + KMTH_NAME_E], m_s, m_e) {
+                return abs;
+            }
+            nd = module[nd];
+            steps = steps + 1u32;
+        }
+        return 0u32;
+    }
     var cur = module[kbase + KS_METHOD_HEAD];
     var rem = module[kbase + KS_METHOD_COUNT];
     while rem > 0u32 && cur != 0u32 {
@@ -1042,6 +1381,23 @@ fn k1_find_method_for_ty(module: Words, recv_k: U32, m_s: U32, m_e: U32) -> U32 
 
 // Find a Dew function row by ASCII name (used to locate optional `k1_rt_*` helpers).
 fn k1_find_dew_fn_by_str(module: Words, name_str: String) -> U32 {
+    let kbase = k1_base_of(module);
+    if kbase != 0u32 && kbase + KS_WORDS <= module.length {
+        let didx = module[kbase + KS_DEW_FN_IDX];
+        if didx != 0u32 && didx + 256u32 <= module.length {
+            var nd = module[didx + (k1_str_hash(name_str) & 255u32)];
+            var steps = 0u32;
+            while nd != 0u32 && steps < 256u32 {
+                invariant steps <= 256u32
+                decreases 256u32 - steps
+                let row = module[nd + 1u32];
+                if feature_word(u32_pair(module[row], module[row + 1u32]), name_str) { return row; }
+                nd = module[nd];
+                steps = steps + 1u32;
+            }
+            return 0u32;
+        }
+    }
     let end = module[0];
     var row = 2u32;
     while end > row && end - row >= MOD_FN_STRIDE {
@@ -3990,6 +4346,17 @@ fn k1_find_fn_in_span(body_s: U32, body_e: U32, name_s: U32, name_e: U32, out: W
                     }
                     if info[0] == K1TOK_OP && info[1] == K1OP_LBRACE {
                         let cl = k1_skip_balanced(tk, body_e, 123u32, 125u32);
+                        // Anonymous struct return type `: { a: size, b: ?size } { ... }` (e.g. `size-hint`)!
+                        if mode == 1u32 {
+                            let pk_r = k1_scan_full(cl, body_e, &info);
+                            if (info[0] == K1TOK_OP && info[1] == K1OP_LBRACE) ||
+                                (info[0] == K1TOK_IDENT && feature_word(pk_r, "where")) {
+                                r_e = cl;
+                                if cl <= c || cl > body_e { break; }
+                                c = cl;
+                                continue;
+                            }
+                        }
                         bd_s = u32_high(tk);
                         bd_e = if cl > bd_s { cl - 1u32 } else { bd_s };
                         break;
@@ -4878,14 +5245,32 @@ fn k1_resolve_ability_call(
         var best_score = 0u32;
         var saw_where_fail = false;
 
-        var icur = module[kbase + KS_IMPL_HEAD];
-        var irem = module[kbase + KS_IMPL_COUNT];
+        let imth_idx = module[kbase + KS_IMTH_IDX];
+        let use_imth = imth_idx != 0u32 && imth_idx + 256u32 <= module.length;
+        var icur = if use_imth { module[imth_idx + (k1_span_hash(name_s, name_e) & 255u32)] } else { module[kbase + KS_IMPL_HEAD] };
+        var irem = if use_imth { 1024u32 } else { module[kbase + KS_IMPL_COUNT] };
         while irem > 0u32 && icur != 0u32 {
             decreases irem
-            let iabs = kbase + icur;
+            irem = irem - 1u32;
+            var iabs = 0u32;
+            var iabi = 0u32;
+            if use_imth {
+                let eabs = icur;
+                icur = module[eabs];
+                iabs = module[eabs + 1u32];
+                iabi = module[eabs + 2u32];
+                if (abi_id_in != 0u32 && iabi != abi_id_in) ||
+                    !k1_span_eq(module[eabs + 3u32], module[eabs + 4u32], name_s, name_e) {
+                    continue;
+                }
+            } else {
+                iabs = kbase + icur;
+                if iabs + KIMPL_WORDS > module.length { break; }
+                icur = module[iabs + KIMPL_NEXT];
+                iabi = k1_resolve_ability_ref(module, module[iabs + KIMPL_NS_HASH], module[iabs + KIMPL_ABI_S], module[iabs + KIMPL_ABI_E]);
+            }
             if iabs + KIMPL_WORDS > module.length { break; }
             let impl_ns = module[iabs + KIMPL_NS_HASH];
-            let iabi = k1_resolve_ability_ref(module, impl_ns, module[iabs + KIMPL_ABI_S], module[iabs + KIMPL_ABI_E]);
             var abi_ok = iabi != 0u32;
             if abi_id_in != 0u32 && iabi != abi_id_in { abi_ok = false; }
             if abi_ok {
@@ -4991,8 +5376,6 @@ fn k1_resolve_ability_call(
                     }
                 }
             }
-            icur = module[iabs + KIMPL_NEXT];
-            irem = irem - 1u32;
         }
 
         if best_impl != 0u32 {

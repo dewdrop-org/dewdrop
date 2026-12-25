@@ -232,6 +232,9 @@ fn k1_emit_binary(
     let is_shift = op == K1OP_SHL || op == K1OP_SHR;
     let is_cmp = op == K1OP_EQEQ || op == K1OP_NEQ || op == K1OP_LT || op == K1OP_LE || op == K1OP_GT || op == K1OP_GE;
     prove u32_pair(l_row, l_kty) == lhs_pair
+    if l_kty == K1TY_NEVER || r_kty == K1TY_NEVER {
+        return u32_pair(0u32, K1TY_NEVER);
+    }
 
     // Empty / unit equality (`.{} == .{}`)
     if (l_kty == TY_UNIT || r_kty == TY_UNIT) && (op == K1OP_EQEQ || op == K1OP_NEQ) {
@@ -2435,4 +2438,272 @@ fn k1_emit_atomic_op(
         return u32_pair(obj, res_k);
     }
     u32_pair(1u32, TY_UNIT)
+}
+
+// ============================================================================
+// Interpreted SSA Tape Dead-Code Elimination (`k1_dce_tape`)
+// ============================================================================
+
+local fn k1_dce_is_pure_op(op: U32) -> Bool {
+    returns(r => !r || op <= OP_VEC_LAST)
+    op == OP_CONST || op == OP_ALIAS || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
+        op == OP_REBRAND || op == OP_SELECT || op == OP_U8_SHR_IMM || op == OP_U32_FROM_U8 ||
+        op == OP_BYTES_LITERAL || op == OP_BYTES_LEN || op == OP_BYTES_ADDR || op == OP_BYTES_LOAD8 ||
+        op == OP_BYTES_IS_NULL ||
+        (op >= OP_I32_EQZ && op <= OP_SCALAR_EXT_LAST && op != OP_I32_DIV_S && op != OP_I32_DIV_U &&
+            op != OP_I32_REM_S && op != OP_I32_REM_U && op != OP_I64_DIV_S && op != OP_I64_DIV_U &&
+            op != OP_I64_REM_S && op != OP_I64_REM_U) ||
+        (op >= OP_VEC_FIRST && op <= OP_VEC_LAST)
+}
+
+local fn k1_dce_bit_get(bits: Words, idx: U32) -> Bool {
+    let w = idx >> 5u32;
+    if w >= bits.length { return false; }
+    prove w < bits.length
+    (bits[w] & (1u32 << (idx & 31u32))) != 0u32
+}
+
+local fn k1_dce_bit_set(bits: Words, idx: U32) -> Unit {
+    let w = idx >> 5u32;
+    if w >= bits.length { return; }
+    prove w < bits.length
+    bits[w] = bits[w] | (1u32 << (idx & 31u32));
+}
+
+local fn k1_dce_mark_row(bits: Words, row: U32, end: U32) -> Unit {
+    if row >= TAPE_FIRST_ROW && row < end && (row % TAPE_STRIDE) == 0u32 {
+        prove row >= TAPE_FIRST_ROW && row < end
+        k1_dce_bit_set(bits, row / TAPE_STRIDE);
+    }
+}
+
+local fn k1_dce_mark_slot_escaped(base_slot: Words, escaped: Words, row: U32, end: U32) -> Unit {
+    if row >= TAPE_FIRST_ROW && row < end && (row % TAPE_STRIDE) == 0u32 {
+        let idx = row / TAPE_STRIDE;
+        if idx < base_slot.length {
+            prove idx < base_slot.length
+            let bs = base_slot[idx];
+            if bs != 0u32 { k1_dce_bit_set(escaped, bs); }
+        }
+    }
+}
+
+local fn k1_dce_tombstone(tape: Words, row: U32) -> Unit {
+    let n = tape.length;
+    if row >= n { return; }
+    let rem = n - row;
+    if rem <= 6u32 { return; }
+    prove rem > 6u32
+    tape[row] = OP_TOMBSTONE;
+    tape[row + 1u32] = 0u32;
+    tape[row + 2u32] = 0u32;
+    tape[row + 3u32] = 0u32;
+    tape[row + 4u32] = 0u32;
+    tape[row + 5u32] = 0u32;
+    tape[row + 6u32] = 0u32;
+}
+
+// Mark every row-reference operand of a live row using Dewdrop's canonical `norm_link_mask`.
+local fn k1_dce_mark_operands(tape: Words, row: U32, end: U32, live: Words) -> Unit {
+    let op = tape[row];
+    if op == OP_TOMBSTONE || op == OP_BINDING || op == OP_LOOP_CONTEXT || op == OP_DEBUG { return; }
+    let mask = norm_link_mask(tape, row, op, false);
+    if mask == 0u32 { return; }
+    var f = 1u32;
+    while f <= 6u32 {
+        invariant f >= 1u32 && f <= 7u32
+        decreases 7u32 - f
+        if (mask & (1u32 << f)) != 0u32 {
+            let ref_r = tape[row + f] & (U32_BIT30 ^ U32_MAX);
+            k1_dce_mark_row(live, ref_r, end);
+            // Walk linked `OP_ARG_LINK` chains immediately so dead arg links stay dead.
+            if ref_r >= TAPE_FIRST_ROW && ref_r < end && (ref_r % TAPE_STRIDE) == 0u32 && tape[ref_r] == OP_ARG_LINK {
+                var al = ref_r;
+                var steps = 0u32;
+                while al >= TAPE_FIRST_ROW && al < end && (al % TAPE_STRIDE) == 0u32 && tape[al] == OP_ARG_LINK && steps < 64u32 {
+                    invariant steps <= 64u32
+                    decreases 64u32 - steps
+                    k1_dce_bit_set(live, al / TAPE_STRIDE);
+                    k1_dce_mark_row(live, tape[al + 1u32], end);
+                    al = tape[al + 2u32];
+                    steps = steps + 1u32;
+                }
+            }
+        }
+        f = f + 1u32;
+    }
+}
+
+// Run linear dead-code elimination directly on the lowered K1 SSA tape:
+//   Pass 1: Detect write-only `OP_STACK_ALLOCA` slots and eliminate their dead stores & memsets.
+//   Pass 2: Backward live-value marking (2 sweeps for loop phis) + tombstoning of dead pure rows & dead arg links.
+fn k1_dce_tape(tape: Words, tail_val: U32) -> U32 {
+    let end = tape.length;
+    if end < 14u32 { return 0u32; }
+    let n_rows = end / TAPE_STRIDE;
+    if n_rows < 2u32 { return 0u32; }
+    let bit_words = (n_rows >> 5u32) + 1u32;
+
+    let base_slot: Array<U32> = [];
+    let _ = append_zero_words(&base_slot, n_rows);
+    let escaped: Array<U32> = [];
+    let _ = append_zero_words(&escaped, bit_words);
+    let memset_arg: Array<U32> = [];
+    let _ = append_zero_words(&memset_arg, bit_words);
+
+    // Pre-mark `OP_ARG_LINK` rows that are the write-only `dst` (first arg) of `OP_MEM_BULK(2, ...)` (memset).
+    var ri_f = 1u32;
+    var has_alloca = false;
+    while ri_f < n_rows {
+        invariant ri_f <= n_rows
+        decreases n_rows - ri_f
+        let row = ri_f * TAPE_STRIDE;
+        let op = tape[row];
+        if op == OP_STACK_ALLOCA {
+            base_slot[ri_f] = ri_f;
+            has_alloca = true;
+        } else if op == OP_ALIAS {
+            let a = tape[row + 1u32];
+            if a >= TAPE_FIRST_ROW && a < row && (a % TAPE_STRIDE) == 0u32 {
+                base_slot[ri_f] = base_slot[a / TAPE_STRIDE];
+            }
+        } else if (op == OP_I64_ADD || op == OP_I32_ADD) && has_alloca {
+            let a = tape[row + 1u32];
+            let b = tape[row + 2u32];
+            if a >= TAPE_FIRST_ROW && a < row && (a % TAPE_STRIDE) == 0u32 && base_slot[a / TAPE_STRIDE] != 0u32 {
+                if b >= TAPE_FIRST_ROW && b < row && (b % TAPE_STRIDE) == 0u32 && tape[b] == OP_CONST {
+                    base_slot[ri_f] = base_slot[a / TAPE_STRIDE];
+                }
+            }
+        } else if op == OP_MEM_BULK && tape[row + 1u32] == 2u32 {
+            let al = tape[row + 2u32];
+            if al >= TAPE_FIRST_ROW && al < end && (al % TAPE_STRIDE) == 0u32 && tape[al] == OP_ARG_LINK {
+                k1_dce_bit_set(&memset_arg, al / TAPE_STRIDE);
+            }
+        }
+        ri_f = ri_f + 1u32;
+    }
+
+    var killed = 0u32;
+    if has_alloca {
+        k1_dce_mark_slot_escaped(&base_slot, &escaped, tail_val, end);
+        ri_f = 1u32;
+        while ri_f < n_rows {
+            invariant ri_f <= n_rows
+            decreases n_rows - ri_f
+            let row = ri_f * TAPE_STRIDE;
+            let op = tape[row];
+            if op == OP_TOMBSTONE || op == OP_STACK_ALLOCA || op == OP_ALIAS || op == OP_BINDING ||
+                op == OP_LOOP_CONTEXT || op == OP_DEBUG {
+                ri_f = ri_f + 1u32;
+                continue;
+            }
+            if op == OP_MEM_STORE {
+                // `addr` (`+1`) is write-only; `val` (`+2`) escapes!
+                k1_dce_mark_slot_escaped(&base_slot, &escaped, tape[row + 2u32], end);
+            } else if (op == OP_I64_ADD || op == OP_I32_ADD) && base_slot[ri_f] != 0u32 {
+                // Pure slot-offset derivation; escapes only if the derived pointer itself escapes.
+            } else if op == OP_ARG_LINK {
+                if !k1_dce_bit_get(&memset_arg, ri_f) {
+                    k1_dce_mark_slot_escaped(&base_slot, &escaped, tape[row + 1u32], end);
+                }
+            } else {
+                let mask = norm_link_mask(tape, row, op, false);
+                var f = 1u32;
+                while f <= 6u32 {
+                    invariant f >= 1u32 && f <= 7u32
+                    decreases 7u32 - f
+                    if (mask & (1u32 << f)) != 0u32 {
+                        k1_dce_mark_slot_escaped(&base_slot, &escaped, tape[row + f] & (U32_BIT30 ^ U32_MAX), end);
+                    }
+                    f = f + 1u32;
+                }
+            }
+            ri_f = ri_f + 1u32;
+        }
+
+        // Tombstone dead stores, dead memsets, and unescaped write-only `OP_STACK_ALLOCA`s!
+        ri_f = 1u32;
+        while ri_f < n_rows {
+            invariant ri_f <= n_rows
+            decreases n_rows - ri_f
+            let row = ri_f * TAPE_STRIDE;
+            let op = tape[row];
+            if op == OP_STACK_ALLOCA && !k1_dce_bit_get(&escaped, ri_f) {
+                k1_dce_tombstone(tape, row);
+                killed = killed + 1u32;
+            } else if op == OP_MEM_STORE {
+                let a = tape[row + 1u32];
+                if a >= TAPE_FIRST_ROW && a < end && (a % TAPE_STRIDE) == 0u32 {
+                    let bs = base_slot[a / TAPE_STRIDE];
+                    if bs != 0u32 && !k1_dce_bit_get(&escaped, bs) {
+                        k1_dce_tombstone(tape, row);
+                        killed = killed + 1u32;
+                    }
+                }
+            } else if op == OP_MEM_BULK && tape[row + 1u32] == 2u32 {
+                let al = tape[row + 2u32];
+                if al >= TAPE_FIRST_ROW && al < end && (al % TAPE_STRIDE) == 0u32 && tape[al] == OP_ARG_LINK {
+                    let dst = tape[al + 1u32];
+                    if dst >= TAPE_FIRST_ROW && dst < end && (dst % TAPE_STRIDE) == 0u32 {
+                        let bs = base_slot[dst / TAPE_STRIDE];
+                        if bs != 0u32 && !k1_dce_bit_get(&escaped, bs) {
+                            k1_dce_tombstone(tape, row);
+                            killed = killed + 1u32;
+                        }
+                    }
+                }
+            }
+            ri_f = ri_f + 1u32;
+        }
+    }
+
+    // Pass 2: Backward live-value marking (2 passes cover loop-header phi backedges)
+    let live: Array<U32> = [];
+    let _ = append_zero_words(&live, bit_words);
+    k1_dce_mark_row(&live, tail_val, end);
+
+    var sweep = 0u32;
+    while sweep < 2u32 {
+        invariant sweep <= 2u32
+        decreases 2u32 - sweep
+        var ri = n_rows;
+        while ri > 1u32 {
+            decreases ri
+            ri = ri - 1u32;
+            let r = ri * TAPE_STRIDE;
+            let op = tape[r];
+            if op == OP_TOMBSTONE || op == OP_BINDING { continue; }
+            let is_pure = k1_dce_is_pure_op(op) || op == OP_ARG_LINK ||
+                (op == OP_MEM_LOAD && tape[r + 1u32] >= TAPE_FIRST_ROW && tape[r + 1u32] < end &&
+                 (tape[r + 1u32] % TAPE_STRIDE) == 0u32 && base_slot[tape[r + 1u32] / TAPE_STRIDE] != 0u32);
+            if !is_pure {
+                k1_dce_bit_set(&live, ri);
+            }
+            if k1_dce_bit_get(&live, ri) {
+                k1_dce_mark_operands(tape, r, end, &live);
+            }
+        }
+        sweep = sweep + 1u32;
+    }
+
+    // Sweep dead pure rows and dead `OP_ARG_LINK` chains
+    ri_f = 1u32;
+    while ri_f < n_rows {
+        invariant ri_f <= n_rows
+        decreases n_rows - ri_f
+        let row = ri_f * TAPE_STRIDE;
+        let op = tape[row];
+        if op != OP_TOMBSTONE && op != OP_BINDING && !k1_dce_bit_get(&live, ri_f) {
+            let can_kill = k1_dce_is_pure_op(op) || op == OP_ARG_LINK ||
+                (op == OP_MEM_LOAD && tape[row + 1u32] >= TAPE_FIRST_ROW && tape[row + 1u32] < end &&
+                 (tape[row + 1u32] % TAPE_STRIDE) == 0u32 && base_slot[tape[row + 1u32] / TAPE_STRIDE] != 0u32);
+            if can_kill {
+                k1_dce_tombstone(tape, row);
+                killed = killed + 1u32;
+            }
+        }
+        ri_f = ri_f + 1u32;
+    }
+    killed
 }
