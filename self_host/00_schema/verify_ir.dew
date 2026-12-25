@@ -132,6 +132,11 @@ fn verify_types_compatible(t1: U32, t2: U32, wide_ptr: Bool) -> Bool {
 //   cfg[2 + idx]                  = live_flags[idx]
 //   cfg[2 + n_nodes + idx]        = regions[idx] (enclosing OP_BLOCK id, 0 for entry)
 //   cfg[2 + 2 * n_nodes + idx]    = parents[idx] (immediate dominator OP_BLOCK id, U32_MAX if unvisited)
+//   cfg[2 + 3 * n_nodes + idx]    = alias_memo[idx] (0=unvisited, 1=visiting, OOB/CYCLE sentinel, or resolved target id)
+//   cfg[2 + 4 * n_nodes + idx]    = dom_tin[idx] (optional Euler-tour entry time, appended after Pass 2)
+//   cfg[2 + 5 * n_nodes + idx]    = dom_tout[idx] (optional Euler-tour exit time, appended after Pass 2)
+const VERIFY_ALIAS_OOB: U32 = 0xFFFF_FFFE
+const VERIFY_ALIAS_CYCLE: U32 = 0xFFFF_FFFF
 fn verify_cfg_live(cfg: Words, idx: U32) -> U32 {
     requires idx <= 613566756u32
     let p = 2u32 + idx;
@@ -179,7 +184,64 @@ fn verify_dom_add(cfg: Words, target: BlockId, incoming_in: BlockId) -> Unit {
     verify_cfg_set_parent(cfg, slot, earlier);
 }
 
+fn verify_build_dom_euler(cfg: Words) -> Unit {
+    let n = cfg[0];
+    if n <= TAPE_FIRST_NODE || n > 500_000_000u32 { return; }
+    let fc_buf: Array<U32> = [];
+    let first_child = &fc_buf;
+    append_zero_words(first_child, n);
+    let ns_buf: Array<U32> = [];
+    let next_sib = &ns_buf;
+    append_zero_words(next_sib, n);
+    var b = TAPE_FIRST_NODE;
+    while b < n {
+        invariant b <= n
+        decreases n - b
+        if b <= 613566756u32 && (verify_cfg_live(cfg, b) & 2u32) != 0u32 {
+            let p = verify_cfg_parent(cfg, b);
+            if p < b {
+                next_sib[b] = first_child[p];
+                first_child[p] = b;
+            }
+        }
+        b = b + 1u32;
+    }
+    let base_in = cfg.length;
+    append_zero_words(cfg, n);
+    let base_out = cfg.length;
+    append_zero_words(cfg, n);
+    let stk_buf: Array<U32> = [];
+    let stk = &stk_buf;
+    var timer = 1u32;
+    cfg[base_in] = 1u32;
+    stk.push(0u32);
+    while stk.length != 0u32 {
+        let top_i = stk.length - 1u32;
+        let u = stk[top_i];
+        let c = first_child[u];
+        if c != 0u32 {
+            first_child[u] = next_sib[c];
+            timer = timer + 1u32;
+            cfg[base_in + c] = timer;
+            stk.push(c);
+        } else {
+            cfg[base_out + u] = timer;
+            let _ = reset_words(stk, top_i);
+        }
+    }
+}
+
 fn verify_dom_dominates(cfg: Words, origin: U32, target: U32) -> Bool {
+    if origin == 0u32 || origin == target { return true; }
+    if origin > target { return false; }
+    let n = cfg[0];
+    if n <= 500_000_000u32 && target < n && cfg.length >= 2u32 + 6u32 * n {
+        let base_in = 2u32 + 4u32 * n;
+        let base_out = base_in + n;
+        let o_in = cfg[base_in + origin];
+        let t_in = cfg[base_in + target];
+        return o_in != 0u32 && t_in >= o_in && t_in <= cfg[base_out + origin];
+    }
     var region = target;
     while region > origin {
         decreases region
@@ -597,6 +659,61 @@ fn verify_home_tag_valid(home: U32, ty: U32, arch: U32) -> Bool {
     home < 65536u32
 }
 
+// Memoized O(1)-amortized OP_ALIAS / OP_BOOL_PROOF chain resolver.
+// Returns resolved non-alias NodeId.raw() (>= TAPE_FIRST_NODE), VERIFY_ALIAS_OOB, or VERIFY_ALIAS_CYCLE.
+fn verify_resolve_alias(tape: &InstructionTape, cfg: Words, start: NodeId) -> U32 {
+    let n_nodes = tape.len();
+    let s_raw = start.raw();
+    if n_nodes > 500_000_000u32 || s_raw >= n_nodes { return VERIFY_ALIAS_OOB; }
+    let memo_base = 2u32 + 3u32 * n_nodes;
+    let cached = cfg[memo_base + s_raw];
+    if cached >= TAPE_FIRST_NODE { return cached; }
+    if cached == 1u32 { return VERIFY_ALIAS_CYCLE; }
+    let chain_buf: Array<U32> = [];
+    let chain = &chain_buf;
+    var cur = start;
+    var resolved = VERIFY_ALIAS_CYCLE;
+    while true {
+        let cur_raw = cur.raw();
+        cfg[memo_base + cur_raw] = 1u32;
+        chain.push(cur_raw);
+        let nxt = tape.alias_get_target(cur);
+        if !verify_valid_node(nxt, n_nodes) {
+            resolved = VERIFY_ALIAS_OOB;
+            break;
+        }
+        let nop = tape.node_get_kind(nxt).raw();
+        if nop == OP_ALIAS || nop == OP_BOOL_PROOF {
+            let nm = cfg[memo_base + nxt.raw()];
+            if nm == 1u32 || nm == VERIFY_ALIAS_CYCLE {
+                resolved = VERIFY_ALIAS_CYCLE;
+                break;
+            }
+            if nm == VERIFY_ALIAS_OOB {
+                resolved = VERIFY_ALIAS_OOB;
+                break;
+            }
+            if nm >= TAPE_FIRST_NODE {
+                resolved = nm;
+                break;
+            }
+            cur = nxt;
+            continue;
+        }
+        resolved = nxt.raw();
+        break;
+    }
+    let clen = chain.length;
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        cfg[memo_base + chain[ci]] = resolved;
+        ci = ci + 1u32;
+    }
+    resolved
+}
+
 // Resolve an operand reference, validate bounds/alias-acyclicity/live-producer/
 // def-before-use/dominance, and return the resolved producer NodeId (or NodeId::none() on error).
 fn verify_resolve_operand(
@@ -620,17 +737,21 @@ fn verify_resolve_operand(
         decreases n_nodes - steps
         let cop = tape.node_get_kind(cur).raw();
         if cop == OP_ALIAS || cop == OP_BOOL_PROOF {
-            let nxt = tape.alias_get_target(cur);
-            if !verify_valid_node(nxt, n_nodes) {
+            let res = verify_resolve_alias(tape, cfg, cur);
+            if res == VERIFY_ALIAS_OOB {
                 let _ = verify_set_err(err_out, VERIFY_ERR_OOB_OPERAND, user_id, user_op);
                 return NodeId::none();
             }
-            steps = steps + 1;
+            if res == VERIFY_ALIAS_CYCLE {
+                let _ = verify_set_err(err_out, VERIFY_ERR_ALIAS_CYCLE, user_id, user_op);
+                return NodeId::none();
+            }
+            steps = steps + 1u32;
             if steps >= n_nodes {
                 let _ = verify_set_err(err_out, VERIFY_ERR_ALIAS_CYCLE, user_id, user_op);
                 return NodeId::none();
             }
-            cur = nxt;
+            cur = NodeId::NodeId(res);
             continue;
         }
         let fc = tape.call_get_folded_const(cur);
@@ -1126,6 +1247,7 @@ fn verify_instruction_tape_staged(
         cfg.push(U32_MAX);
         pi = pi + 1;
     }
+    append_zero_words(cfg, n_nodes); // alias_memo
     verify_cfg_set_parent(cfg, 0, 0);
     let dem_buf: Array<U32> = [];
     let demanded = &dem_buf;
@@ -1143,6 +1265,7 @@ fn verify_instruction_tape_staged(
     // Pass 1: track live/unreachable regions, block positions, and OP_DEBUG validity.
     let forbid_inline_debug = (stage_flags & (VERIFY_STAGE_NORMALIZED | VERIFY_STAGE_LABELED | VERIFY_STAGE_NO_DEBUG)) != 0;
     var live = true;
+    var n_blocks = 0u32;
     var first_non_header_dbg = 0u32;
     var id_u = TAPE_FIRST_NODE;
     while id_u < n_nodes {
@@ -1153,6 +1276,7 @@ fn verify_instruction_tape_staged(
         }
         if op == OP_BLOCK {
             live = true;
+            n_blocks = n_blocks + 1u32;
             cfg[2 + id_u] = 3u32; // bit 0: live, bit 1: OP_BLOCK
         } else if op == OP_UNREACHABLE {
             live = false;
@@ -1369,6 +1493,9 @@ fn verify_instruction_tape_staged(
         id_u = id_u + 1u32;
     }
     cfg[1] = cur_block.raw();
+    if n_blocks > 1u32 {
+        verify_build_dom_euler(cfg);
+    }
 
     if result.raw() > TAPE_UNIT_NODE {
         let res_def = verify_resolve_operand(
@@ -1429,9 +1556,18 @@ fn verify_instruction_tape_staged(
 
         if op == OP_CALL_RESULT {
             let call_node = tape.call_result_get_call_node(cur);
-            if !verify_valid_node(call_node, n_nodes) || call_node.raw() >= cur_raw ||
+            let call_raw = call_node.raw();
+            if !verify_valid_node(call_node, n_nodes) || call_raw >= cur_raw ||
                 (tape.node_get_kind(call_node).raw() != OP_CALL && tape.node_get_kind(call_node).raw() != OP_CALL_INDIRECT) {
                 return verify_set_err(err_out, VERIFY_ERR_OOB_OPERAND, cur_raw, op);
+            }
+            if call_raw > 613566756u32 || (verify_cfg_live(cfg, call_raw) & 1u32) == 0u32 {
+                return verify_set_err(err_out, VERIFY_ERR_DEAD_PRODUCER, cur_raw, op);
+            }
+            let call_blk = verify_cfg_region(cfg, call_raw);
+            let cur_blk = if cur_raw <= 613566756u32 { verify_cfg_region(cfg, cur_raw) } else { 0u32 };
+            if !verify_dom_dominates(cfg, call_blk, cur_blk) {
+                return verify_set_err(err_out, VERIFY_ERR_DOMINANCE, cur_raw, op);
             }
             let meta = tape.call_result_get_spec(cur).raw();
             if (meta & 15u32) >= 4u32 || ((meta >> 4) & 15u32) >= 4u32 || (meta >> 8) != 0u32 {
@@ -1964,20 +2100,11 @@ fn verify_instruction_tape_staged(
         let cur_id = NodeId::NodeId(id_u);
         let rop = tape.node_get_kind(cur_id).raw();
         if id_u <= 613566756u32 && (verify_cfg_live(cfg, id_u) & 1u32) != 0 && (rop == OP_ALIAS || rop == OP_BOOL_PROOF) {
-            var cur = cur_id;
-            var steps = 0u32;
-            while tape.node_get_kind(cur).raw() == OP_ALIAS || tape.node_get_kind(cur).raw() == OP_BOOL_PROOF {
-                let nxt = tape.alias_get_target(cur);
-                if !verify_valid_node(nxt, n_nodes) {
-                    return verify_set_err(err_out, VERIFY_ERR_DANGLING_ALIAS, id_u, rop);
-                }
-                steps = steps + 1;
-                if steps >= n_nodes {
-                    return verify_set_err(err_out, VERIFY_ERR_DANGLING_ALIAS, id_u, rop);
-                }
-                cur = nxt;
+            let res = verify_resolve_alias(tape, cfg, cur_id);
+            if res == VERIFY_ALIAS_OOB || res == VERIFY_ALIAS_CYCLE {
+                return verify_set_err(err_out, VERIFY_ERR_DANGLING_ALIAS, id_u, rop);
             }
-            let top = tape.node_get_kind(cur).raw();
+            let top = tape.node_get_kind(NodeId::NodeId(res)).raw();
             if !verify_is_value_producer(top) && top != OP_TOMBSTONE && top != OP_PLANNER_BARRIER {
                 return verify_set_err(err_out, VERIFY_ERR_DANGLING_ALIAS, id_u, rop);
             }
