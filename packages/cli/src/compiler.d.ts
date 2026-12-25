@@ -41,3 +41,7 @@ export function parseCompilerCliArgs(
   files: Record<string, Uint8Array>;
   hasSourceFiles: boolean;
 };
+export function runCompilerCli(
+  rawArgs: string[],
+  options?: { checkOnly?: boolean; dumpIr?: boolean; cwd?: string },
+): Promise<number>;

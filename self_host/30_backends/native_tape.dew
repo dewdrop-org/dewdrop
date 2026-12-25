@@ -279,27 +279,50 @@ fn native_emit_fp_reg_copy(code: Words, dst: U32, src: U32, wide: Bool) -> Unit 
     else { let _ = x86_fp_reg_copy(code, dst, src); }
 }
 
-// Parallel register-to-register move emitter for <= 4 moves with cycle breaking.
-// `srcs`, `dsts`, `wides` all have length `n <= 4`. `is_fp` selects FP vs GP moves.
-fn native_emit_parallel_reg_moves(code: Words, srcs: Words, dsts: Words, wides: Words, is_fp: Bool) -> Unit {
+const PAR_MOVE_GP_PICK: U32 = 0
+const PAR_MOVE_FP_PICK: U32 = 1
+const PAR_MOVE_X86_GP_RAX: U32 = 2
+const PAR_MOVE_XMM_VEC: U32 = 3
+
+fn native_emit_parallel_move_one(code: Words, mode: U32, dst: U32, src: U32, kind: U32) -> Unit {
+    if mode == PAR_MOVE_FP_PICK {
+        prove mode == PAR_MOVE_FP_PICK;
+        native_emit_fp_reg_copy(code, dst, src, kind != 0u32);
+    } else if mode == PAR_MOVE_XMM_VEC {
+        if kind != 0u32 { let _ = native_vector_move(code, dst, src); }
+        else { let _ = x86_fp_reg_copy(code, dst, src); }
+    } else if mode == PAR_MOVE_X86_GP_RAX {
+        let _ = x86_move(code, dst, src, true);
+    } else {
+        let _ = native_move(code, dst, src, true);
+    }
+}
+
+// Unified parallel register-to-register move emitter with cycle breaking.
+// `srcs`, `dsts`, `kinds` all have length `n`. `mode` selects move kind and scratch selection:
+//   PAR_MOVE_GP_PICK / PAR_MOVE_FP_PICK: multi-return GP/FP moves via native_pick_*_scratch
+//   PAR_MOVE_X86_GP_RAX: x86-64 incoming GP params using %rax as cycle-breaking scratch
+//   PAR_MOVE_XMM_VEC: incoming/outgoing XMM/YMM/NEON float (kind==0) & vector (kind!=0) moves
+fn native_emit_parallel_moves(code: Words, srcs: Words, dsts: Words, kinds: Words, mode: U32) -> Unit {
     let n = srcs.length;
-    if n == 0u32 || n > 4u32 || dsts.length < n || wides.length < n { return; }
-    let done: Array<U32> = [0u32, 0u32, 0u32, 0u32];
-    let cur_src: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if n == 0u32 || dsts.length < n || kinds.length < n { return; }
+    let done: Array<U32> = [];
+    let cur_src: Array<U32> = [];
     var all_dst_mask = 0u32;
     var i = 0u32;
     while i < n {
         invariant i <= n
         decreases n - i
-        cur_src[i] = srcs[i];
-        if srcs[i] == dsts[i] { done[i] = 1u32; }
+        cur_src.push(srcs[i]);
+        done.push(if srcs[i] == dsts[i] { 1u32 } else { 0u32 });
         if dsts[i] < 32u32 { all_dst_mask = all_dst_mask | (1u32 << dsts[i]); }
         i = i + 1u32;
     }
+    let max_steps = n * 2u32 + 2u32;
     var guard_steps = 0u32;
-    while guard_steps < 12u32 {
-        invariant guard_steps <= 12u32
-        decreases 12u32 - guard_steps
+    while guard_steps < max_steps {
+        invariant guard_steps <= max_steps
+        decreases max_steps - guard_steps
         var any_left = false;
         var progressed = false;
         var first_rem = n;
@@ -323,8 +346,7 @@ fn native_emit_parallel_reg_moves(code: Words, srcs: Words, dsts: Words, wides: 
                     j = j + 1u32;
                 }
                 if !blocked {
-                    if is_fp { native_emit_fp_reg_copy(code, d, cur_src[k], wides[k] != 0u32); }
-                    else { let _ = native_move(code, d, cur_src[k], true); }
+                    native_emit_parallel_move_one(code, mode, d, cur_src[k], kinds[k]);
                     done[k] = 1u32;
                     progressed = true;
                 }
@@ -333,28 +355,57 @@ fn native_emit_parallel_reg_moves(code: Words, srcs: Words, dsts: Words, wides: 
         }
         if !any_left { break; }
         if !progressed && first_rem < n {
-            var live_mask = all_dst_mask;
-            var m = 0u32;
-            while m < n {
-                invariant m <= n
-                decreases n - m
-                if done[m] == 0u32 && cur_src[m] < 32u32 { live_mask = live_mask | (1u32 << cur_src[m]); }
-                m = m + 1u32;
+            var sc = 0u32;
+            if mode == PAR_MOVE_X86_GP_RAX {
+                sc = X86_REG_RAX;
+            } else {
+                var live_mask = all_dst_mask;
+                if mode == PAR_MOVE_XMM_VEC && arm_target(code) { live_mask = live_mask | 0xff00u32; }
+                var m = 0u32;
+                while m < n {
+                    invariant m <= n
+                    decreases n - m
+                    if done[m] == 0u32 && cur_src[m] < 32u32 { live_mask = live_mask | (1u32 << cur_src[m]); }
+                    m = m + 1u32;
+                }
+                if mode == PAR_MOVE_XMM_VEC {
+                    let max_r = if arm_target(code) { 32u32 } else { 16u32 };
+                    var tmp_r = 0u32;
+                    while tmp_r < max_r {
+                        invariant tmp_r <= max_r
+                        decreases max_r - tmp_r
+                        if (live_mask & (1u32 << tmp_r)) == 0u32 { break; }
+                        tmp_r = tmp_r + 1u32;
+                    }
+                    sc = tmp_r;
+                } else if mode == PAR_MOVE_FP_PICK {
+                    sc = native_pick_fp_scratch(code, live_mask);
+                } else {
+                    sc = native_pick_gp_scratch(code, live_mask);
+                }
             }
-            let sc = if is_fp { native_pick_fp_scratch(code, live_mask) } else { native_pick_gp_scratch(code, live_mask) };
             let old_s = cur_src[first_rem];
-            if is_fp { native_emit_fp_reg_copy(code, sc, old_s, true); }
-            else { let _ = native_move(code, sc, old_s, true); }
-            m = 0u32;
-            while m < n {
-                invariant m <= n
-                decreases n - m
-                if done[m] == 0u32 && cur_src[m] == old_s { cur_src[m] = sc; }
-                m = m + 1u32;
+            let sc_kind = if mode == PAR_MOVE_FP_PICK { 1u32 } else { kinds[first_rem] };
+            native_emit_parallel_move_one(code, mode, sc, old_s, sc_kind);
+            var u = 0u32;
+            while u < n {
+                invariant u <= n
+                decreases n - u
+                if done[u] == 0u32 && cur_src[u] == old_s { cur_src[u] = sc; }
+                u = u + 1u32;
             }
         }
         guard_steps = guard_steps + 1u32;
     }
+}
+
+// Parallel register-to-register move emitter for <= 4 moves with cycle breaking.
+// `srcs`, `dsts`, `wides` all have length `n <= 4`. `is_fp` selects FP vs GP moves.
+fn native_emit_parallel_reg_moves(code: Words, srcs: Words, dsts: Words, wides: Words, is_fp: Bool) -> Unit {
+    let n = srcs.length;
+    if n > 4u32 { return; }
+    prove n <= 4u32;
+    native_emit_parallel_moves(code, srcs, dsts, wides, if is_fp { PAR_MOVE_FP_PICK } else { PAR_MOVE_GP_PICK });
 }
 
 fn native_val_gp_phys(code: Words, tape: Words, val: U32) -> U32 {
@@ -624,15 +675,6 @@ fn native_unpack_call_results(code: Words, tape: Words, call_row: U32) -> Unit {
         i = i + 1u32;
     }
     native_emit_parallel_reg_moves(code, &fp_srcs, &fp_dsts, &fp_wides, true);
-}
-
-fn x86_homes_alias(code: Words, a: U32, b: U32) -> Bool {
-    returns(ok => !ok || (a != U32_MAX && b != U32_MAX))
-    if a == U32_MAX { return false; }
-    if b == U32_MAX { return false; }
-    if a == b { return true; }
-    let ra = x86_home_reg(code, a);
-    ra < X86_REG_NONE && ra == x86_home_reg(code, b)
 }
 
 fn native_homes_alias(code: Words, a: U32, b: U32) -> Bool {
@@ -1181,6 +1223,7 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
             if disp != 0 {
                 let base = u32_low(disp);
                 let off = u32_high(disp) & 2047u32;
+                prove off <= 2047u32;
                 let bhome = native_home_of(tape, base);
                 let breg = if bhome != 0 { x86_home_reg(code, bhome - 1) } else { X86_REG_NONE };
                 if raw == RAW_LOAD8 || raw == RAW_LOAD32 || raw == RAW_LOAD64 || raw == RAW_ATOMIC_LOAD64_ACQUIRE {
@@ -1399,7 +1442,6 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
         let cx_src: Array<U32> = [];
         let cx_dst: Array<U32> = [];
         let cx_kind: Array<U32> = []; // 0 = scalar float, 1 = vector
-        let cx_done: Array<U32> = [];
         var scan = input;
         var scan_f = 0u32;
         while scan != 0 && scan_f < 8 {
@@ -1411,7 +1453,6 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
                     cx_src.push(vh & 31);
                     cx_dst.push(scan_f);
                     cx_kind.push(1u32);
-                    cx_done.push(0u32);
                     cx_handled = cx_handled | (1u32 << scan_f);
                 }
                 scan_f = scan_f + 1;
@@ -1432,7 +1473,6 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
                         cx_src.push(sreg);
                         cx_dst.push(scan_f);
                         cx_kind.push(0u32);
-                        cx_done.push(0u32);
                         cx_handled = cx_handled | (1u32 << scan_f);
                     }
                 }
@@ -1440,74 +1480,7 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
             }
             scan = tape[scan + 2];
         }
-        let ccnt = cx_src.length;
-        if ccnt != 0 {
-            var ci = 0u32;
-            while ci < ccnt {
-                invariant ci <= ccnt;
-                decreases ccnt - ci;
-                if cx_src[ci] == cx_dst[ci] { cx_done[ci] = 1; }
-                ci = ci + 1;
-            }
-            var cremain = true;
-            while cremain {
-                cremain = false;
-                var cprog = false;
-                var cfirst = ccnt;
-                ci = 0;
-                while ci < ccnt {
-                    if cx_done[ci] == 0 {
-                        cremain = true;
-                        if cfirst == ccnt { cfirst = ci; }
-                        let cdst = cx_dst[ci];
-                        var cblk = false;
-                        var cj = 0u32;
-                        while cj < ccnt {
-                            if cj != ci && cx_done[cj] == 0 && cx_src[cj] == cdst {
-                                cblk = true; break;
-                            }
-                            cj = cj + 1;
-                        }
-                        if !cblk {
-                            if cx_kind[ci] != 0 {
-                                let _ = native_vector_move(code, cdst, cx_src[ci]);
-                            } else {
-                                let _ = x86_fp_reg_copy(code, cdst, cx_src[ci]);
-                            }
-                            cx_done[ci] = 1;
-                            cprog = true;
-                        }
-                    }
-                    ci = ci + 1;
-                }
-                if cremain && !cprog && cfirst < ccnt {
-                    var busy = if is_x86 { 0u32 } else { 0xff00u32 };
-                    ci = 0;
-                    while ci < ccnt {
-                        if cx_done[ci] == 0 {
-                            busy = busy | (1u32 << cx_src[ci]) | (1u32 << cx_dst[ci]);
-                        } else {
-                            busy = busy | (1u32 << cx_dst[ci]);
-                        }
-                        ci = ci + 1;
-                    }
-                    var tmp_r = 0u32;
-                    let max_r = if is_x86 { 16u32 } else { 32u32 };
-                    while tmp_r < max_r && (busy & (1u32 << tmp_r)) != 0 { tmp_r = tmp_r + 1; }
-                    let old_s = cx_src[cfirst];
-                    if cx_kind[cfirst] != 0 {
-                        let _ = native_vector_move(code, tmp_r, old_s);
-                    } else {
-                        let _ = x86_fp_reg_copy(code, tmp_r, old_s);
-                    }
-                    ci = 0;
-                    while ci < ccnt {
-                        if cx_done[ci] == 0 && cx_src[ci] == old_s { cx_src[ci] = tmp_r; }
-                        ci = ci + 1;
-                    }
-                }
-            }
-        }
+        native_emit_parallel_moves(code, &cx_src, &cx_dst, &cx_kind, PAR_MOVE_XMM_VEC);
     }
     var index = 0u32;
     var floats = 0u32;

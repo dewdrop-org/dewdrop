@@ -2,9 +2,9 @@
  * Dew-compiled WebAssembly formatter and language engine wrapper.
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findFirstExistingFile } from './compiler.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,15 +28,8 @@ export function resolveLanguageModulePath(explicitPath) {
     path.resolve(__dirname, '../../../build/language-service/dew-language.mjs'),
   ].filter(Boolean);
 
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return path.resolve(candidate);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  const found = findFirstExistingFile(candidates);
+  if (found) return found;
   throw new Error(
     `Could not locate dew-language.mjs. Checked: ${candidates.join(', ')}. ` +
       'Reinstall @dewlang/cli or set DEW_LANGUAGE_SERVICE.',
