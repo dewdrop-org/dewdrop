@@ -61,6 +61,8 @@ def compile_application(args, fixture, target, output):
 
 def verify_ref_hoist_and_cold_traps(args, target, obj, subdir):
     objdump = shutil.which("llvm-objdump")
+    if not objdump and os.environ.get("CI"):
+        raise RuntimeError(f"{target}: llvm-objdump is required in CI")
     if objdump:
         dis = execute(objdump, "-dr", obj, capture=True).decode("utf-8", errors="replace")
 
@@ -99,6 +101,8 @@ def verify_ref_hoist_and_cold_traps(args, target, obj, subdir):
             assert "dd_numeric_trap" in cold or "dd_trap" in cold, f"{target}/{sym}: expected outlined trap in cold tail:\n{cold}"
 
     objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
+    if not objcopy and os.environ.get("CI"):
+        raise RuntimeError(f"{target}: llvm-objcopy is required in CI")
     if objcopy:
         rel_o = subdir / "ref_hoist_rel.o"
         dbg_o = subdir / "ref_hoist_dbg.o"
@@ -161,6 +165,8 @@ def verify_copy_elision(args, target, obj, subdir):
         assert "object.copy" in sec, f"{target}/{fn}: expected preserved object.copy in IR:\n{sec}"
 
     objdump = shutil.which("llvm-objdump")
+    if not objdump and os.environ.get("CI"):
+        raise RuntimeError(f"{target}: llvm-objdump is required in CI")
     if objdump:
         dis = execute(objdump, "-dr", obj, capture=True).decode("utf-8", errors="replace")
 
@@ -183,6 +189,8 @@ def verify_copy_elision(args, target, obj, subdir):
             assert "dd_copy" in body, f"{target}/dw_{fn}: expected dd_copy in disassembly:\n{body}"
 
     objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
+    if not objcopy and os.environ.get("CI"):
+        raise RuntimeError(f"{target}: llvm-objcopy is required in CI")
     if objcopy:
         rel_o = subdir / "copy_elision_rel.o"
         dbg_o = subdir / "copy_elision_dbg.o"
@@ -219,6 +227,8 @@ def verify_ro_agg_copy_elision(args, target, subdir):
         assert "object.copy" in sec, f"{target}/{fn}: expected preserved object.copy in IR:\n{sec}"
 
     objcopy = shutil.which("llvm-objcopy") or (shutil.which("objcopy") if target == "x86_64" else None)
+    if not objcopy and os.environ.get("CI"):
+        raise RuntimeError(f"{target}: llvm-objcopy is required in CI")
     if objcopy:
         rel_o = subdir / "ro_agg_rel.o"
         dbg_o = subdir / "ro_agg_dbg.o"
@@ -228,9 +238,11 @@ def verify_ro_agg_copy_elision(args, target, subdir):
         with dbg_o.open("wb") as stream:
             subprocess.run((args.dew, f"--target={target}", "--opt=release", "--debug-info=full", "--verify-after-each-pass", FIXTURES / RO_AGG_COPY_ELISION_PROBE),
                            check=True, cwd=ROOT, stdout=stream, timeout=120)
-        rel_text = execute(objcopy, "--dump-section", ".text=/dev/stdout", rel_o, capture=True)
-        dbg_text = execute(objcopy, "--dump-section", ".text=/dev/stdout", dbg_o, capture=True)
-        assert rel_text == dbg_text, f"{target}: ro_agg_copy_elision --opt=release vs --debug-info=full .text mismatch"
+        rel_txt = subdir / "ro_agg_rel.text"
+        dbg_txt = subdir / "ro_agg_dbg.text"
+        execute(objcopy, "-O", "binary", "-j", ".text", rel_o, rel_txt)
+        execute(objcopy, "-O", "binary", "-j", ".text", dbg_o, dbg_txt)
+        assert rel_txt.read_bytes() == dbg_txt.read_bytes(), f"{target}: ro_agg_copy_elision --opt=release vs --debug-info=full .text mismatch"
 
 
 def check_native_target(args, work, runtime, target):
@@ -312,11 +324,6 @@ def check_native_target(args, work, runtime, target):
                 for mode in ("trap", "callback-trap"):
                     verify_process((*s_cmd, mode), 70, stderr=EXPIRED)
     return f"linux-{target}: compiled and linked" + (", executed" if emulator is not None else "")
-
-
-def check_native(args, work, runtime):
-    for target in ("x86_64", "aarch64", "riscv64"):
-        print(check_native_target(args, work, runtime, target), flush=True)
 
 
 def check_wasm(args, work, runtime):
@@ -401,9 +408,15 @@ def main():
         for name, source in NEGATIVE_ARRAY_STRUCT_CASES:
             src_path = neg_work / f"{name}.dew"
             src_path.write_text(source, encoding="utf-8")
-            res = subprocess.run((args.dew, src_path), cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            res = subprocess.run((args.dew, src_path), cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
             if res.returncode == 0:
                 raise AssertionError(f"expected compiler rejection for negative case {name!r}")
+            if res.returncode < 0 or res.returncode == 70 or res.returncode >= 128:
+                raise AssertionError(
+                    f"negative case {name!r} crashed/trapped with rc={res.returncode}:\n{res.stderr.decode('utf-8', 'replace')}"
+                )
+            if not res.stderr.strip():
+                raise AssertionError(f"negative case {name!r} failed without diagnostic stderr (rc={res.returncode})")
         wasm_work = work / "wasm"
         wasm_work.mkdir()
         runtime = ("--runtime-dew", args.dew)

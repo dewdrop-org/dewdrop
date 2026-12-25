@@ -52,11 +52,10 @@ def normalize_version(raw: str) -> str:
     return ver
 
 
-def ensure_wasm_artifacts(wasm_dir: Path, compiler: Path | None, validate: bool) -> None:
+def ensure_wasm_artifacts(wasm_dir: Path, validate: bool) -> None:
     missing = [name for name in WASM_ARTIFACTS if not (wasm_dir / name).is_file()]
     if not missing:
         return
-    del compiler
     dew_cli = ROOT / "build" / "dew"
     cmd = [
         str(dew_cli), "run",
@@ -182,8 +181,6 @@ def main(argv: list[str]) -> int:
                         help="Directory containing dewdrop.wasm, dew-language.*, dewbug.*")
     parser.add_argument("--stage-dir", type=Path, default=DEFAULT_STAGE_DIR,
                         help="Clean output directory for the staged @dewlang/cli package")
-    parser.add_argument("--compiler", type=Path,
-                        help="Dew compiler binary if Wasm artifacts need to be built")
     parser.add_argument("--version", help="Override package.json version (e.g. 0.1.0 or v0.1.0)")
     parser.add_argument("--archive", type=Path,
                         help="Also write a deterministic .tar.gz release archive")
@@ -199,9 +196,8 @@ def main(argv: list[str]) -> int:
 
     wasm_dir = args.wasm_dir.resolve()
     stage_dir = args.stage_dir.resolve()
-    compiler = args.compiler.resolve() if args.compiler else None
 
-    ensure_wasm_artifacts(wasm_dir, compiler, validate=not args.no_validate)
+    ensure_wasm_artifacts(wasm_dir, validate=not args.no_validate)
     stage_package(stage_dir, wasm_dir, version=args.version, include_tests=not args.skip_tests)
 
     if not args.skip_tests:

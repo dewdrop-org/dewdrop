@@ -2729,46 +2729,17 @@ recursive fn c_expr_postfix_tail(ctx: &CFnCtx, base_in: CVal) -> CVal {
     cur
 }
 
-// Measure adjacent C string literals `"a" "b"` without emitting `.rodata` (for unevaluated sizeof).
-// Returns u32_pair(nbytes_with_nul, end_pos).
-fn c_measure_string_lit(first_tok: U64, limit: U32) -> U64 {
-    var bi = 0u32;
-    var tok = first_tok;
-    var end_pos = u32_high(tok);
-    while true {
-        let qs = c_tok_string_quote_pos(tok);
-        let e = u32_high(tok);
-        var p = if qs == U32_MAX { u32_low(tok) + 1 } else { qs + 1 };
-        let stop = if e > 0 { e - 1 } else { 0u32 };
-        while p < stop {
-            let ch = source_byte(p);
-            if ch == 92 {
-                let dec = c_decode_escape(p + 1, stop);
-                bi = bi + 1u32;
-                p = u32_high(dec);
-            } else {
-                bi = bi + 1u32;
-                p = p + 1;
-            }
-        }
-        end_pos = e;
-        let next = c_scan(end_pos, limit);
-        if c_tok_empty(next) || !c_tok_is_string(next) { break; }
-        tok = next;
-    }
-    let out = u32_pair(bi + 1u32, end_pos);
-    prove u32_high(out) == end_pos
-    out
-}
-
-// Emit a C string literal as a static null-terminated `char *` pointer across native & Wasm32.
-fn c_emit_string_ptr(ctx: &CFnCtx, lit_entry: U32) -> CVal {
+// Emit a C string literal as a static null-terminated array lvalue across native & Wasm32.
+fn c_emit_string_ptr_typed(ctx: &CFnCtx, lit_entry: U32, elem_cty: U32) -> CVal {
     let c_base = ctx.meta[CFN_CBASE];
     let tape = ctx.tape;
     let uty = c_usize(ctx);
     prove uty >= TY_USIZE64 && uty <= TY_USIZE32
     let nbytes = ctx.module[lit_entry + 2u32];
-    let str_arr = c_make_array(ctx.module, c_base, CTY_CHAR, nbytes);
+    let esz = c_ty_size(ctx.module, c_base, elem_cty);
+    let eff_esz = if esz == 0u32 { 1u32 } else { esz };
+    prove eff_esz >= 1u32
+    let str_arr = c_make_array(ctx.module, c_base, elem_cty, nbytes / eff_esz);
     let lit_node = value_node(tape, OP_BYTES_LITERAL, lit_entry, 0, uty);
     if c_is64(ctx) {
         // Native ELF: `OP_BYTES_LITERAL` points to 4-byte length header; +4 is byte 0 of C string!
@@ -2782,6 +2753,12 @@ fn c_emit_string_ptr(ctx: &CFnCtx, lit_entry: U32) -> CVal {
     // Wasm32: mark host stack so linear static string bytes are placed in `stack_mem`!
     if ctx.meta[CFN_NO_EMIT] == 0 { wasm_mark_host_stack(ctx.module); }
     cval_lval(lit_node, str_arr, 0u32, 0u32)
+}
+
+fn c_emit_string_ptr(ctx: &CFnCtx, lit_entry: U32) -> CVal {
+    let cty = CTY_CHAR;
+    prove cty == CTY_CHAR
+    c_emit_string_ptr_typed(ctx, lit_entry, cty)
 }
 
 recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
@@ -2880,7 +2857,7 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
         return cval_rval(constant_node(tape, c_ty_to_dew_ty(module, c_base, cty), val), cty);
     }
 
-    // Character literal `'a'` -> `int`
+    // Character literal `'a'`, `L'a'`, `u'a'`, `U'a'`
     if b == 39 || (u32_high(tok) - s >= 2 && (b == 76 || b == 117 || b == 85) && source_byte(s + 1) == '\'') {
         let te = u32_high(tok);
         let q0 = if b == 39 { s } else { s + 1 };
@@ -2888,27 +2865,37 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
             return c_fail_diag(ctx, tok, DIAG_INVALID_CHAR_LIT);
         }
         ctx.meta[CFN_POS] = te;
+        let cty = if b == 117u32 { CTY_USHORT }
+            else if b == 85u32 { CTY_UINT }
+            else if b == 76u32 && c_is_win_abi(module, c_base) { CTY_USHORT }
+            else { CTY_INT };
         let ch = c_parse_char_lit(tok);
-        return cval_rval(constant_node(tape, TY_I32, u32_pair(u32_low(ch), 0u32)), CTY_INT);
+        let dty = c_ty_to_dew_ty(module, c_base, cty);
+        let bits = if cty == CTY_USHORT { ch & 0xFFFFu64 } else { u32_pair(u32_low(ch), 0u32) };
+        return cval_rval(constant_node(tape, dty, bits), cty);
     }
 
-    // String literal `"..."` (concatenating adjacent literals, including u8"..." / L"...")
+    // String literal `"..."` (concatenating adjacent literals, including u8"..." / L"..." / u"..." / U"...")
     if c_tok_is_string(tok) {
         let qs = c_tok_string_quote_pos(tok);
         let te = u32_high(tok);
         if te <= qs + 1 || source_byte(te - 1) != '"' {
             return c_fail_diag(ctx, tok, 223u32);
         }
+        let elem_cty = c_str_lit_elem_cty(module, c_base, tok, ctx.meta[CFN_LIMIT]);
+        let esz = c_ty_size(module, c_base, elem_cty);
+        let eff_esz = if esz == 0u32 { 1u32 } else { esz };
+        prove eff_esz >= 1u32
         if ctx.meta[CFN_NO_EMIT] != 0 {
-            let mr = c_measure_string_lit(tok, ctx.meta[CFN_LIMIT]);
+            let mr = c_measure_string_lit_ex(tok, ctx.meta[CFN_LIMIT], eff_esz);
             ctx.meta[CFN_POS] = u32_high(mr);
-            let str_arr = c_make_array(module, c_base, CTY_CHAR, u32_low(mr));
+            let str_arr = c_make_array(module, c_base, elem_cty, u32_low(mr) / eff_esz);
             return cval_lval(constant_node(tape, c_usize(ctx), 0u64), str_arr, 0u32, 0u32);
         }
-        let sr = c_parse_string_lit(module, tok, ctx.meta[CFN_LIMIT]);
+        let sr = c_parse_string_lit_ex(module, tok, ctx.meta[CFN_LIMIT], eff_esz);
         if u32_high(sr) == U32_MAX { return c_fail_diag(ctx, tok, 223u32); }
         ctx.meta[CFN_POS] = u32_high(sr);
-        return c_emit_string_ptr(ctx, u32_low(sr));
+        return c_emit_string_ptr_typed(ctx, u32_low(sr), elem_cty);
     }
 
     // Builtins & Identifiers

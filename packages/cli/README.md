@@ -1,6 +1,6 @@
 # `@dewlang/cli`
 
-Zero-dependency WebAssembly CLI and Node.js ESM API for **[Dewdrop](https://github.com/jtenner/dewdrop)** — the self-hosted, direct-to-SSA ahead-of-time compiler for the Dew programming language.
+Zero-dependency WebAssembly CLI and Node.js ESM API for **[Dewdrop](https://github.com/dewdrop-org/dewdrop)** — the self-hosted, direct-to-SSA ahead-of-time compiler for the Dew programming language.
 
 Runs the full self-hosted `dewdrop.wasm` compiler, `dew-language.wasm` formatter/analyzer, and `dewbug.wasm` debugger core directly in Node.js (>= 20) with no native toolchain required.
 
@@ -70,4 +70,4 @@ For full native executable linking, `dew test`, `dew bench`, `dewpkg`, and nativ
 
 ## License
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/jtenner/dewdrop/blob/master/LICENSE) (bundled as `LICENSE` in the published npm package).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/dewdrop-org/dewdrop/blob/master/LICENSE) (bundled as `LICENSE` in the published npm package).

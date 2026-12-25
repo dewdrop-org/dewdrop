@@ -79,19 +79,21 @@ export function applyFormatPlan(sourceText, ops) {
     const a = ops[i] >>> 0;
     const b = ops[i + 1] >>> 0;
     if (a < 0x80000000) {
-      total += b - a;
+      if (b > a && b <= sourceBytes.length) {
+        total += b - a;
+      }
     } else {
       const spaces = a & 0x7fffffff;
       total += (b === 10 ? 1 : b === 20 ? 2 : 0) + spaces;
     }
   }
-  const out = Buffer.allocUnsafe(total);
+  const out = Buffer.alloc(total);
   let dst = 0;
   for (let i = 0; i + 1 < ops.length; i += 2) {
     const a = ops[i] >>> 0;
     const b = ops[i + 1] >>> 0;
     if (a < 0x80000000) {
-      if (b > a) {
+      if (b > a && b <= sourceBytes.length) {
         sourceBytes.copy(out, dst, a, b);
         dst += b - a;
       }

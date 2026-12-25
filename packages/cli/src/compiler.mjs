@@ -451,6 +451,11 @@ const VALUE_TAKING_OPTIONS = new Set([
   '--debug-runtime',
   '--debug-prefix-map',
   '--module',
+  '--profile',
+  '--per-hart',
+  '--max-specializations',
+  '--max-scratch-slots',
+  '--max-recursion-depth',
 ]);
 
 /**
@@ -484,6 +489,7 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
     if (!afterDoubleDash) {
       if (arg === '--') {
         afterDoubleDash = true;
+        compilerArgs.push('--');
         continue;
       }
       if (allowOutput && (arg === '-o' || arg === '--output') && i + 1 < rawArgs.length) {

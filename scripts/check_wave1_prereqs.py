@@ -2,6 +2,7 @@
 """Verify Wave 1 C99 IR/backend prerequisites across x86_64, aarch64, riscv64, and wasm32."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -67,6 +68,16 @@ def main():
     qemu_a64 = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
     qemu_rv64 = shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")
     wasmtime = shutil.which(args.wasmtime)
+    if os.environ.get("CI"):
+        missing = []
+        if not qemu_a64:
+            missing.append("qemu-aarch64")
+        if not qemu_rv64:
+            missing.append("qemu-riscv64")
+        if not wasmtime:
+            missing.append(args.wasmtime)
+        if missing:
+            raise RuntimeError(f"required CI tools missing on PATH: {', '.join(missing)}")
 
     with tempfile.TemporaryDirectory(prefix="wave1-prereqs-", dir=ROOT / "build") as tmp:
         directory = Path(tmp)

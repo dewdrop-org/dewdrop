@@ -4,7 +4,7 @@ Official VS Code / Cursor / VSCodium extension for the **[Dew](https://dewdrop.s
 
 Runs **100% out of the box** for editing, formatting, and whole-project compilation via bundled WebAssembly (`dew-language.wasm` and `dewdrop.wasm`), and integrates with the native **`dewbug`** debugger for full in-editor breakpoints, stepping, and task inspection.
 
-[Website](https://dewdrop.sh) · [Docs](https://docs.dewdrop.sh) · [Playground](https://dewdrop.sh/playground) · [GitHub](https://github.com/jtenner/dewdrop)
+[Website](https://dewdrop.sh) · [Docs](https://docs.dewdrop.sh) · [Playground](https://dewdrop.sh/playground) · [GitHub](https://github.com/dewdrop-org/dewdrop)
 
 ## Features
 
@@ -37,4 +37,4 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 
 ## License
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/jtenner/dewdrop/blob/master/LICENSE) (bundled as `LICENSE.txt` in the published VSIX).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/dewdrop-org/dewdrop/blob/master/LICENSE) (bundled as `LICENSE.txt` in the published VSIX).

@@ -245,12 +245,13 @@ def cmd_verify_native(arguments: list[str]) -> int:
         dewlink = plat_dir / "dewlink"
         dewtest = plat_dir / "dewtest"
         probe = plat_dir / "probe"
+        stdlib_smoke = plat_dir / "desktop-stdlib-smoke"
         if platform_name == "linux-x86_64":
             compiler = plat_dir / "dewdrop-stripped"
-            _ci_chmod_x([compiler, dew_cli, dewlink, dewtest, probe])
+            _ci_chmod_x([compiler, dew_cli, dewlink, dewtest, probe, stdlib_smoke])
         else:
             raw_compiler = plat_dir / "dewdrop"
-            _ci_chmod_x([raw_compiler, dew_cli, dewlink, dewtest, probe])
+            _ci_chmod_x([raw_compiler, dew_cli, dewlink, dewtest, probe, stdlib_smoke])
             compiler = plat_dir / "dewdrop-stripped"
             shutil.copy2(raw_compiler, compiler)
             _ci_run([
@@ -276,6 +277,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
             "--execution-probe-suffix", "",
             "--report", f"report-{platform_name}.json",
         ], env=env)
+        _ci_run_stdlib_smoke(stdlib_smoke)
         tools_dir = Path("release-stage") / platform_name / "tools"
         _ci_run([
             sys.executable, str(ROOT / "scripts" / "build_release_tools.py"),

@@ -94,20 +94,23 @@ def assert_compile_parity(
 
 def check_positive_self_host(compiler: Path) -> dict[str, bytes]:
     sh = self_host_sources()
+    # `--verify-after-each-pass` is a strict superset of `--verify-ir` (it verifies after every pass
+    # including final verification). Keep `--verify-ir` explicitly exercised on one x86_64 and one
+    # wasm32 config for CLI flag coverage, avoiding 4 redundant full 99-file self_host compiles.
     configs = [
-        ("self_host x86_64 release", ["--target=x86_64", "--os=linux", "--opt=release"]),
-        ("self_host x86_64 debug", ["--target=x86_64", "--os=linux", "--opt=debug"]),
-        ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"]),
-        ("self_host aarch64 release", ["--target=aarch64", "--os=linux"]),
-        ("self_host riscv64 release", ["--target=riscv64", "--os=linux"]),
-        ("self_host wasm32-wasi release", ["--target=wasm32-wasi"]),
+        ("self_host x86_64 release", ["--target=x86_64", "--os=linux", "--opt=release"], ("--verify-ir", "--verify-after-each-pass")),
+        ("self_host x86_64 debug", ["--target=x86_64", "--os=linux", "--opt=debug"], ("--verify-after-each-pass",)),
+        ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], ("--verify-after-each-pass",)),
+        ("self_host aarch64 release", ["--target=aarch64", "--os=linux"], ("--verify-after-each-pass",)),
+        ("self_host riscv64 release", ["--target=riscv64", "--os=linux"], ("--verify-after-each-pass",)),
+        ("self_host wasm32-wasi release", ["--target=wasm32-wasi"], ("--verify-ir", "--verify-after-each-pass")),
     ]
     workers = min(8, os.cpu_count() or 2)
     cached: dict[str, bytes] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [
-            (label, pool.submit(assert_compile_parity, compiler, label, args, sh))
-            for label, args in configs
+            (label, pool.submit(assert_compile_parity, compiler, label, args, sh, verify_flags=vflags))
+            for label, args, vflags in configs
         ]
         for label, fut in futs:
             cached[label] = fut.result()

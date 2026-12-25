@@ -1,5 +1,5 @@
 CC := env("CC", "gcc")
-_default_python := if os() == "windows" { "python3" } else { "scripts/dew-python" }
+_default_python := if os() == "windows" { "python" } else { "scripts/dew-python" }
 PYTHON := env("PYTHON", _default_python)
 WASM_VALIDATE := env("WASM_VALIDATE", "wasm-validate")
 WASM2WAT := env("WASM2WAT", "wasm2wat")
@@ -85,11 +85,11 @@ check profile_caps_flags="": dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }} {{ profile_caps_flags }}
     {{ quote(PYTHON) }} scripts/check_impl_decorators.py --compiler {{ quote(SELF_HOST_EXE) }} --dewtest build/dewtest
 
-check-stdlib: self-host check-stdlib-manifest
+check-stdlib: self-host dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
-check-encoders: self-host
+check-encoders: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_encoders.py \
         --compiler {{ quote(SELF_HOST_EXE) }} \
         --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
@@ -696,7 +696,7 @@ check-recursive-opts: dew dewlink
     {{ quote(PYTHON) }} scripts/check_recursive_opts.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
-check-native-memory: self-host dewlink
+check-native-memory: self-host dewlink dew
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_wave1_prereqs.py --compiler {{ quote(SELF_HOST_EXE) }}
 

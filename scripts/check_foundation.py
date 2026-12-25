@@ -41,23 +41,27 @@ def verify_process(command, status, stdout=b"", stderr=b"", env=None):
         raise AssertionError(f"{command}: expected {(status, stdout, stderr)!r}, got {actual!r}")
 
 
-def compile_unit(compiler, self_hosted, options, sources, output, *, check=True):
-    if self_hosted:
-        command = (compiler, *options, *sources)
-        with output.open("wb") as stream:
-            result = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.PIPE, timeout=120)
+def compile_unit(compiler, *args, check=True):
+    # Support legacy 5-arg `(compiler, True, options, sources, output)` callers such as
+    # `scripts/check_wasi_socket_abi.py` while keeping Stage-0 Goose support removed.
+    if len(args) == 4 and isinstance(args[0], bool):
+        self_hosted, options, sources, output = args
+        if not self_hosted:
+            raise ValueError("Stage-0 Goose compiler support has been removed")
+    elif len(args) == 3:
+        options, sources, output = args
     else:
-        source = output.with_suffix(".dew")
-        source.write_bytes(b"\n".join(path.read_bytes() for path in sources))
-        command = (compiler, *options, source, output)
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=120)
+        raise TypeError(f"compile_unit expected (compiler, options, sources, output), got {len(args) + 1} args")
+    command = (compiler, *options, *sources)
+    with output.open("wb") as stream:
+        result = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.PIPE, timeout=120)
     if check and result.returncode != 0:
         diagnostic = (result.stdout or b"") + result.stderr
         raise RuntimeError(f"{output}: compilation failed\n{diagnostic.decode(errors='replace')}")
     return result
 
 
-def check_rejections(compiler, self_hosted, work):
+def check_rejections(compiler, work):
     examples = [
         ('extern "dew.raw" { fn get_word(p: U64) -> U32 = "load32"; }\n', b"requires freestanding"),
         ('freestanding;\nextern fn hidden() -> U32;\nexport fn entry() -> U32 { hidden() }\n', b"explicit platform"),
@@ -100,16 +104,13 @@ def check_rejections(compiler, self_hosted, work):
         source = work / f"reject-{index}.input.dew"
         source.write_text(example, encoding="utf-8")
         output = work / f"reject-{index}.o"
-        result = compile_unit(compiler, self_hosted, options, [source], output, check=False)
+        result = compile_unit(compiler, options, [source], output, check=False)
         diagnostic = (result.stdout or b"") + result.stderr
         if result.returncode == 0 or output.exists() and output.stat().st_size != 0:
             raise AssertionError(f"{source}: invalid unit was accepted")
-        if self_hosted:
-            if b"--> " not in diagnostic or b"^\n" not in diagnostic:
-                raise AssertionError(f"{source}: no source location in {diagnostic!r}")
-        elif b"line" not in diagnostic:
+        if b"--> " not in diagnostic or b"^\n" not in diagnostic:
             raise AssertionError(f"{source}: no source location in {diagnostic!r}")
-        if (not self_hosted or reason not in (b"cycle", b"address")) and reason not in diagnostic:
+        if reason not in (b"cycle", b"address") and reason not in diagnostic:
             raise AssertionError(f"{source}: missing dependency in {diagnostic!r}")
 
 
@@ -121,14 +122,14 @@ def check_relocations(parts, arch):
     if actual != expected:
         raise AssertionError(f"{arch}: unexpected relocation types {actual ^ expected}")
 
-def check_linux(args, compiler, self_hosted, work, arch):
+def check_linux(args, compiler, work, arch):
     has_worker = True
     sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "linux.dew", "linux_services.dew", "native_scratch.dew")]
     if has_worker:
         sources.append(FOUNDATION / "linux_worker.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "linux.dew"))
     obj = work / f"linux-{arch}.o"
-    compile_unit(compiler, self_hosted, (f"--target={arch}", "--os=linux"), sources, obj)
+    compile_unit(compiler, (f"--target={arch}", "--os=linux"), sources, obj)
     parts = object_sections(obj.read_bytes(), MACHINES[arch])
     expected = LINUX_IMPORTS | (WORKER_IMPORTS if has_worker else set())
     actual = undefined_symbols(parts)
@@ -215,7 +216,7 @@ def verify_desktop_artifacts(platform, artifacts, work):
     print(f"{platform}: native platform checks passed")
 
 
-def check_desktop(args, compiler, self_hosted, work, platform):
+def check_desktop(args, compiler, work, platform):
     host, arch = platform.split("-")
     macho = host == "macos"
     triple = f"{arch}-apple-macos12" if macho else f"{arch}-windows-gnu"
@@ -225,7 +226,7 @@ def check_desktop(args, compiler, self_hosted, work, platform):
         sources.append(FOUNDATION / "windows_arguments.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "desktop.dew"))
     elf = work / f"{platform}.o"
-    compile_unit(compiler, self_hosted, (f"--target={arch}", f"--os={host}"), sources, elf)
+    compile_unit(compiler, (f"--target={arch}", f"--os={host}"), sources, elf)
     data = elf.read_bytes()
     parts = object_sections(data, MACHINES[arch])
     if ".dew.extern" in parts or undefined_symbols(parts) & {"dd_mark", "dd_restore", "dd_enter", "dd_leave"}:
@@ -268,7 +269,7 @@ def check_desktop(args, compiler, self_hosted, work, platform):
     else:
         print(f"{platform}: compiled and linked, execution unavailable")
 
-def check_wasm(args, compiler, self_hosted, work, facet):
+def check_wasm(args, compiler, work, facet):
     # Only verification uses the Python engine. WASI itself runs under the CLI.
     import wasmtime
 
@@ -279,7 +280,7 @@ def check_wasm(args, compiler, self_hosted, work, facet):
     if not facet:
         sources.append(FOUNDATION / "wasi.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "wasm.dew"))
-    compile_unit(compiler, self_hosted, (f"--target={target}", f"--os={profile}"), sources, core)
+    compile_unit(compiler, (f"--target={target}", f"--os={profile}"), sources, core)
     raw_imports = set(imports(core.read_bytes()))
     expected = {("os", "write_chunk", 0)}
     if not facet:
@@ -372,7 +373,7 @@ def check_wasm(args, compiler, self_hosted, work, facet):
 
 
 
-def check_component(args, compiler, self_hosted, work):
+def check_component(args, compiler, work):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -382,7 +383,7 @@ def check_component(args, compiler, self_hosted, work):
         source.write_text((FIXTURES / "socket.dew").read_text().replace("FOUNDATION_TEST_PORT", str(port)))
         sources = [FOUNDATION / name for name in ("unit.dew", "wasm.dew", "wasm_socket.dew")] + [source]
         raw = work / "socket-core.wasm"
-        compile_unit(compiler, self_hosted, ("--target=wasm32-wasi",), sources, raw)
+        compile_unit(compiler, ("--target=wasm32-wasi",), sources, raw)
         wiring = [(ROOT / "runtime" / "wasm" / "wasi.wat", "os"),
                   (FOUNDATION / "wasm_command.wat", "command"),
                   (FOUNDATION / "socket_abi.wat", "socket_abi")]
@@ -430,15 +431,15 @@ def verify(args, work):
     entry = work / "input.dew"
     entry.write_bytes(b"freestanding;\n")
     compiler = args.dew_compiler
-    check_rejections(compiler, True, work)
+    check_rejections(compiler, work)
     for arch in MACHINES:
-        check_linux(args, compiler, True, work, arch)
-    check_wasm(args, compiler, True, work, False)
-    check_wasm(args, compiler, True, work, True)
+        check_linux(args, compiler, work, arch)
+    check_wasm(args, compiler, work, False)
+    check_wasm(args, compiler, work, True)
     if args.wasi_adapter:
-        check_component(args, compiler, True, work)
+        check_component(args, compiler, work)
     for platform in args.desktop:
-        check_desktop(args, compiler, True, work, platform)
+        check_desktop(args, compiler, work, platform)
     if "windows-x86_64" in args.desktop and native_host_arch() == "x86_64" and host_platform.system() == "Linux":
         binary = work / "windows-x86_64-abi"
         run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--gc-sections", "-o", binary,
@@ -447,7 +448,7 @@ def verify(args, work):
         print("windows-x86_64: stack arguments and callback preservation passed with a local ABI probe")
         arguments = work / "windows-argv.o"
         sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "windows_arguments.dew")]
-        compile_unit(compiler, True, ("--target=x86_64", "--os=windows"), sources, arguments)
+        compile_unit(compiler, ("--target=x86_64", "--os=windows"), sources, arguments)
         parser = work / "windows-argv"
         run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-o", parser,
             FIXTURES / "windows_arguments_probe.c", arguments)
