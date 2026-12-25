@@ -463,6 +463,11 @@ fast_entry ds_compiler_row_mask
     srli t3, t3, 32         /* above */
     li t4, 128
     bltu t3, t4, .Lslow_ds_compiler_row_mask
+    sext.w a5, a4
+    li t4, -1
+    bne a5, t4, .Lrm_above_ready
+    addi t3, t3, 1          /* U32_MAX disables the >= above match */
+.Lrm_above_ready:
     li t4, 64
     ld t5, 16(t0)           /* base */
     slli t1, t1, 2
@@ -851,6 +856,9 @@ fast_entry dh_source_scan_token
 passthrough ds_compiler_clean_tape
 passthrough ds_compiler_load_tape
 passthrough ds_compiler_save_tape
+passthrough ds_compiler_append_tape_item
+passthrough ds_compiler_item_mask
+passthrough ds_compiler_unalias_item
 passthrough dd_array
 passthrough ds_compiler_append_zeros
 passthrough ds_compiler_copy_words

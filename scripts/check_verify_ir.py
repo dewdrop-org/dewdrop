@@ -194,12 +194,14 @@ SYNTHETIC_UNIT_HARNESS = r"""
 type Words = &Array<U32>
 
 fn module_info(module: Words) -> U32 { module[0] + module[1] }
+fn row_index(row: U32) -> U32 { row / TAPE_STRIDE }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
 fn pure_instruction(op: U32) -> Bool { op >= 65 && op < 582 }
 fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594 }
 fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= OP_NATIVE_EFFECT_LAST }
 fn debug_tape_enabled(tape: Words) -> Bool { (tape[6] & 1073741824u32) != 0 }
 fn debug_tape_error(tape: Words, module: Words) -> U32 { let _ = tape; let _ = module; 0 }
+fn debug_tape_error_row(tape: Words, module: Words) -> U32 { let _ = tape; let _ = module; 0 }
 fn compile_spill_warning(first: U32, end: U32, loads: U32, stores: U32) -> U32 {
     let _ = first; let _ = end; let _ = loads; let _ = stores; 0
 }
@@ -481,6 +483,22 @@ fn expect_fail_staged(t: Words, result: U32, stage_flags: U32, want_reason: U32,
     let m: Array<U32> = [0, 0];
     let err: Array<U32> = [0, 0, 0];
     if verify_ssa_tape_staged(t, &m, result, 0, stage_flags, &err) { return 200 + code_id; }
+    if err[0] != want_reason { return 300 + code_id; }
+    if want_row != U32_MAX && err[1] != want_row { return 400 + code_id; }
+    0
+}
+
+fn expect_ok_staged_imms(t: Words, result: U32, stage_flags: U32, imms: Words, code_id: U32) -> U32 {
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if !verify_ssa_tape_staged_imms(t, &m, result, u32_pair(0u32, stage_flags), imms, &err) { return 100 + code_id; }
+    0
+}
+
+fn expect_fail_staged_imms(t: Words, result: U32, stage_flags: U32, imms: Words, want_reason: U32, want_row: U32, code_id: U32) -> U32 {
+    let m: Array<U32> = [0, 0];
+    let err: Array<U32> = [0, 0, 0];
+    if verify_ssa_tape_staged_imms(t, &m, result, u32_pair(0u32, stage_flags), imms, &err) { return 200 + code_id; }
     if err[0] != want_reason { return 300 + code_id; }
     if want_row != U32_MAX && err[1] != want_row { return 400 + code_id; }
     0
@@ -1215,6 +1233,84 @@ fn case_48() -> U32 {
     0
 }
 
+// 49. #P7: unit OP_EDGE_MOVE targeting non-TY_UNIT OP_PHI is rejected with VERIFY_ERR_BAD_EDGE_TYPE
+fn case_49() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let e1 = push_row(&t1, OP_EDGE, 0, 14, 0, 0);
+    let blk1 = push_row(&t1, OP_BLOCK, 0, 0, 0, 0);
+    let phi1 = push_row(&t1, OP_PHI, 0, blk1, 0, TY_U32);
+    let _mv1 = add_edge_move(&t1, e1, phi1, 1);
+    let rc1 = expect_fail(&t1, phi1, VERIFY_ERR_BAD_EDGE_TYPE, e1, 49);
+    if rc1 != 0 { return rc1; }
+
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let e2 = push_row(&t2, OP_EDGE, 0, 14, 0, 0);
+    let blk2 = push_row(&t2, OP_BLOCK, 0, 0, 0, 0);
+    let phi2 = push_row(&t2, OP_PHI, 0, blk2, 0, TY_UNIT);
+    let _mv2 = add_edge_move(&t2, e2, phi2, 1);
+    expect_ok(&t2, phi2, 49)
+}
+
+// 50. #P8: OP_EDGE with U32_BIT30 probe flag validates masked move tail (accepts valid, rejects stale/corrupt)
+fn case_50() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let x = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U32);
+    let e = push_row(&t1, OP_EDGE, 0, 21, 0, 0);
+    let bj = push_row(&t1, OP_BLOCK, 0, 0, 0, 0);
+    let phi = push_row(&t1, OP_PHI, 0, bj, 0, TY_U32);
+    let mv = add_edge_move(&t1, e, phi, x);
+    t1[e + 5] = mv | U32_BIT30;
+    let rc1 = expect_ok(&t1, phi, 50);
+    if rc1 != 0 { return rc1; }
+    t1[e + 5] = U32_BIT30;
+    let rc2 = expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50);
+    if rc2 != 0 { return rc2; }
+    t1[e + 5] = (mv + 1) | U32_BIT30;
+    let rc3 = expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50);
+    if rc3 != 0 { return rc3; }
+    t1[e + 5] = x | U32_BIT30;
+    expect_fail(&t1, phi, VERIFY_ERR_BAD_MOVE_LIST, e, 50)
+}
+
+// 51. OP_MEM_LOAD TBAA tag validation (6 << MEM_TBAA_SHIFT passes, 7 << MEM_TBAA_SHIFT fails with VERIFY_ERR_BAD_TYPE)
+fn case_51() -> U32 {
+    let t1: Array<U32> = [];
+    new_tape(&t1);
+    let addr1 = push_row(&t1, OP_PARAM, 0, 0, 0, TY_U64);
+    let ml_ok = push_row(&t1, OP_MEM_LOAD, addr1, 4u32 | (6u32 << MEM_TBAA_SHIFT), 0, TY_U32);
+    let rc1 = expect_ok(&t1, ml_ok, 51);
+    if rc1 != 0 { return rc1; }
+
+    let t2: Array<U32> = [];
+    new_tape(&t2);
+    let addr2 = push_row(&t2, OP_PARAM, 0, 0, 0, TY_U64);
+    let ml_bad = push_row(&t2, OP_MEM_LOAD, addr2, 4u32 | (7u32 << MEM_TBAA_SHIFT), 0, TY_U32);
+    expect_fail(&t2, ml_bad, VERIFY_ERR_BAD_TYPE, ml_bad, 51)
+}
+
+// 52. Post-liveness OP_VEC_SHUFFLE: valid 8-lane U16x8 mask 0xFFFF_FFFF passes,
+//     while missing `imms` entry fails with VERIFY_ERR_BAD_IMMEDIATE
+fn case_52() -> U32 {
+    let t: Array<U32> = [];
+    new_tape(&t);
+    let va = push_row(&t, OP_PARAM, 0, 0, 0, TY_U16X8);
+    let vb = push_row(&t, OP_PARAM, 1, 0, 0, TY_U16X8);
+    let sh = push_row(&t, OP_VEC_SHUFFLE, va, vb, 0, TY_U16X8);
+    let end = t.length;
+    t[va + 3] = 1; t[va + 4] = sh;
+    t[vb + 3] = 1; t[vb + 4] = sh;
+    t[sh + 3] = 1; t[sh + 4] = end;
+    let st = VERIFY_STAGE_LIVENESS | VERIFY_STAGE_EXACT_LIVENESS;
+    let imms_ok: Array<U32> = [sh, U32_MAX];
+    let rc1 = expect_ok_staged_imms(&t, sh, st, &imms_ok, 52);
+    if rc1 != 0 { return rc1; }
+    let imms_empty: Array<U32> = [];
+    expect_fail_staged_imms(&t, sh, st, &imms_empty, VERIFY_ERR_BAD_IMMEDIATE, sh, 52)
+}
+
 pub fn main() -> U32 {
     var rc = case_1(); if rc != 0 { return rc; }
     rc = case_2(); if rc != 0 { return rc; }
@@ -1264,6 +1360,10 @@ pub fn main() -> U32 {
     rc = case_46(); if rc != 0 { return rc; }
     rc = case_47(); if rc != 0 { return rc; }
     rc = case_48(); if rc != 0 { return rc; }
+    rc = case_49(); if rc != 0 { return rc; }
+    rc = case_50(); if rc != 0 { return rc; }
+    rc = case_51(); if rc != 0 { return rc; }
+    rc = case_52(); if rc != 0 { return rc; }
     0
 }
 """
@@ -1283,6 +1383,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
         f"--target={arch}",
         f"--os={os_name}",
         str(SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew"),
+        str(SELF_HOST_DIR / "00_schema" / "instruction_tape.dew"),
         str(SELF_HOST_DIR / "00_schema" / "tape_normalize.dew"),
         str(SELF_HOST_DIR / "00_schema" / "verify_ir.dew"),
         str(harness_src),
@@ -1306,7 +1407,7 @@ def check_synthetic_unit_tests(compiler: Path, work: Path):
             f"synthetic verify_ir unit test failed with exit code {run_res.returncode} "
             f"(1xx=unexpected fail, 2xx=unexpected pass, 3xx=wrong reason, 4xx=wrong row)"
         )
-    print("  [ok] 47/47 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
+    print("  [ok] 52/52 synthetic verify_ssa_tape & normalize_tape invariant unit tests passed", flush=True)
 
 
 def check_e2e_pr95_fault_injection(compiler: Path, work: Path):

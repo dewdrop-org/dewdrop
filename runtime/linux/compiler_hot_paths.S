@@ -404,7 +404,10 @@ fast_entry ds_compiler_clean_tape
     lea 28(%r8), %rax
 .p2align 4
 .Lclean_mv_loop:
-    cmpl $36, (%rax)
+    mov (%rax), %esi
+    cmp $27, %esi
+    je .Lclean_mv_zero
+    cmp $36, %esi
     jne .Lclean_mv_next
     mov 16(%rax), %esi            /* edge */
     mov 24(%rax), %r10d           /* phi */
@@ -444,9 +447,7 @@ fast_entry ds_compiler_clean_tape
     xor %eax, %eax
     ret
 .Lclean_tomb:
-    movq $0, 4(%rax)
-    movq $0, 12(%rax)
-    movq $0, 20(%rax)
+    mov $1, %edx
     jmp .Lclean_next
 .Lclean_alias:
     movq $0, 8(%rax)
@@ -506,6 +507,10 @@ fast_entry ds_compiler_clean_tape
     cmp $7, %edi
     jb .Lclean_edge_skip
     cmpl $38, (%r8,%rdi,4)
+    jne .Lclean_edge_skip
+    mov 16(%r10), %edi            /* edge */
+    lea (%r8,%rdi,4), %rdi
+    cmp %rax, %rdi
     jne .Lclean_edge_skip
     movl $0, 8(%r10)
     mov %ebp, 12(%r10)
@@ -586,6 +591,10 @@ fast_entry ds_compiler_clean_tape
     cmp $7, %edi
     jb .Lclean_mphi_skip
     cmpl $23, (%r8,%rdi,4)
+    jne .Lclean_mphi_skip
+    mov 24(%r10), %edi            /* phi */
+    lea (%r8,%rdi,4), %rdi
+    cmp %rax, %rdi
     jne .Lclean_mphi_skip
     movl $0, 20(%r10)
     test %ebp, %ebp
@@ -857,6 +866,98 @@ fast_entry ds_compiler_append_tape_row
     mov %r9d, (%r10)
     ret
 slow_tail ds_compiler_append_tape_row
+
+.p2align 4
+fast_entry ds_compiler_append_tape_item
+    slot .Lslow_ds_compiler_append_tape_item
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_append_tape_item
+    mov (%r10), %eax
+    test $7, %eax
+    jnz .Lslow_ds_compiler_append_tape_item
+    mov %eax, %r9d
+    add $8, %r9d
+    jc .Lslow_ds_compiler_append_tape_item
+    cmp 12(%r10), %r9d
+    ja .Lslow_ds_compiler_append_tape_item
+    mov 16(%r10), %r11
+    lea (%r11,%rax,4), %r11
+    mov %rsi, (%r11)
+    mov %rdx, 8(%r11)
+    mov %rcx, 16(%r11)
+    mov %r8, 24(%r11)
+    mov %r9d, (%r10)
+    shr $3, %eax
+    ret
+slow_tail ds_compiler_append_tape_item
+
+.p2align 4
+fast_entry ds_compiler_unalias_item
+    slot .Lslow_ds_compiler_unalias_item
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_unalias_item
+    mov (%r10), %ecx
+    test $7, %ecx
+    jnz .Lslow_ds_compiler_unalias_item
+    shr $3, %ecx
+    mov 16(%r10), %r8
+    mov %esi, %eax
+    cmp %ecx, %eax
+    jae .Lslow_ds_compiler_unalias_item
+    cmp $1, %eax
+    jbe .Lunai_done
+    mov %rax, %r9
+    shl $5, %r9
+    mov (%r8,%r9), %edx
+    cmp $3, %edx
+    je .Lunai_enter
+    cmp $51, %edx
+    je .Lunai_enter
+    cmp $4, %edx
+    je .Lunai_enter
+    ret
+.Lunai_enter:
+    mov %ecx, %r11d
+.Lunai_loop:
+    cmp $3, %edx
+    je .Lunai_alias
+    cmp $51, %edx
+    je .Lunai_alias
+    cmp $4, %edx
+    jne .Lunai_done
+    mov 20(%r8,%r9), %edx
+    test %edx, %edx
+    jns .Lunai_done
+    mov 28(%r8,%r9), %r10d
+    sub $32, %r10d
+    cmp $16, %r10d
+    jbe .Lunai_done
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias_item
+    and $0x7fffffff, %edx
+    mov %edx, %eax
+    jmp .Lunai_next
+.Lunai_alias:
+    sub $1, %r11d
+    jb .Lslow_ds_compiler_unalias_item
+    mov 4(%r8,%r9), %eax
+.Lunai_next:
+    cmp %ecx, %eax
+    jae .Lslow_ds_compiler_unalias_item
+    cmp $1, %eax
+    jbe .Lunai_done
+    mov %rax, %r9
+    shl $5, %r9
+    mov (%r8,%r9), %edx
+    jmp .Lunai_loop
+.Lunai_done:
+    ret
+slow_tail ds_compiler_unalias_item
+
+.p2align 4
+fast_entry ds_compiler_item_mask
+    jmp .Lslow_ds_compiler_item_mask
+slow_tail ds_compiler_item_mask
 
 .p2align 4
 fast_entry ds_compiler_append_code
@@ -1302,9 +1403,29 @@ fast_entry ds_compiler_row_mask
     /* Branchless high==0, above>=128 fast path (~99% of all calls). */
     xor %edi, %edi
     lea 896(%r10), %rcx
+    cmp $-1, %r8d
+    je .Lrm_lo_dispatch
     cmp %r9, %rcx
     ja .Lrm_lo_tail
     jmp .Lrm_hi0_full
+.Lrm_lo_dispatch:
+    cmp %r9, %rcx
+    jbe .Lrm_lo_full
+.p2align 4
+.Lrm_lo_tail_only:
+    mov (%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    or %ecx, %eax
+    add $28, %r10
+    add %r11d, %r11d
+    jz .Lrm_done
+    cmp %r9, %r10
+    jb .Lrm_lo_tail_only
+    ret
 .p2align 4
 .Lrm_lo_full:
     mov (%r10), %esi
@@ -1385,6 +1506,8 @@ fast_entry ds_compiler_row_mask
     or %r11d, %eax
     jmp .Lrm_next
 .Lrm_ge128:
+    cmp $-1, %r8d
+    je .Lrm_next
     cmp %r8d, %esi
     jb .Lrm_next
     or %r11d, %eax
