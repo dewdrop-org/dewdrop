@@ -7228,7 +7228,8 @@ fn run_c05_valid_ptr_bounds() -> U32 {
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
         PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_UINTERVAL64, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_INTERVAL64_HI, 14u32, 0u32, 0u32, 0u32, 0u32,
         PFACT_PTR_OFFSET_OK, 21u32, 7u32, 8u32, PTR_OK_READ, 0u32
     ];
     let pt: Array<U32> = [
@@ -7236,7 +7237,7 @@ fn run_c05_valid_ptr_bounds() -> U32 {
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_PTR_PRE, 1u32, 0u32, U32_MAX,
         PF_CONST, 2u32, 14u32, U32_MAX,
-        PF_PTR_BOUNDS, 3u32, 1u32, 2u32
+        PF_PTR_BOUNDS, 4u32, 1u32, 2u32
     ];
     let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if !proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside, &err) || err[0] != PCHK_OK {
@@ -7262,13 +7263,14 @@ fn run_c06_forged_ptr_bounds_oob_and_mode() -> U32 {
     // (a) off(4) + width(16) = 20 > len(16) -> PCHK_ERR_BAD_PTR
     let ft_oob: Array<U32> = [
         PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_UINTERVAL64, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_INTERVAL64_HI, 14u32, 0u32, 0u32, 0u32, 0u32,
         PFACT_PTR_OFFSET_OK, 21u32, 7u32, 16u32, PTR_OK_READ, 0u32
     ];
     let pt: Array<U32> = [
         PF_PTR_PRE, 0u32, 0u32, U32_MAX,
         PF_CONST, 1u32, 14u32, U32_MAX,
-        PF_PTR_BOUNDS, 2u32, 0u32, 1u32
+        PF_PTR_BOUNDS, 3u32, 0u32, 1u32
     ];
     let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt, &ft_oob, 1u32, &tape, &pside, &e1) || e1[0] != PCHK_ERR_BAD_PTR {
@@ -7277,7 +7279,8 @@ fn run_c06_forged_ptr_bounds_oob_and_mode() -> U32 {
     // (b) PTR_OK_WRITE requested from PTR_OK_READ-only PFACT_PTR_VALID -> PCHK_ERR_BAD_PTR
     let ft_mode: Array<U32> = [
         PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_UINTERVAL64, 14u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_INTERVAL64_HI, 14u32, 0u32, 0u32, 0u32, 0u32,
         PFACT_PTR_OFFSET_OK, 21u32, 7u32, 4u32, PTR_OK_WRITE, 0u32
     ];
     let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
