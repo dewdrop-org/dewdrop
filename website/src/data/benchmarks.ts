@@ -2,7 +2,7 @@
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
@@ -114,7 +114,8 @@ export const BENCHMARKS: BenchmarkDataset = {
     "UltraLang v0.83.0 uses software IEEE-754 floats (std/float64)",
     "Kujo v1.11.0 runs on its bytecode VM (kujo run)",
     "k1 v0.1.0 (v2026.12.02) compiles via LLVM (--optimize, cpu=x86-64-v3)",
-    "CleverLang v0.4.2 compiles via --release --via-c (clang -O3 -march=x86-64-v3, ThinLTO)"
+    "CleverLang v0.4.2 compiles via --release --via-c (clang -O3 -march=x86-64-v3, ThinLTO)",
+    "Kova v0.2.0 compiles via --release --no-cache (custom native backend & linker, no LLVM)"
   ],
   "summary": {
     "all": {
@@ -129,7 +130,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "ultra": 5.8844,
       "kujo": 959.6261,
       "k1": 1.0068,
-      "clever": 1.2483
+      "clever": 1.2483,
+      "kova": 1.8228
     },
     "idiomatic": {
       "dew": 0.9082,
@@ -143,7 +145,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "ultra": 5.3328,
       "kujo": 819.3895,
       "k1": 0.9925,
-      "clever": 1.2314
+      "clever": 1.2314,
+      "kova": 1.7426
     },
     "optimized": {
       "dew": 1.0405,
@@ -157,7 +160,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "ultra": 6.5229,
       "kujo": 1132.2176,
       "k1": 1.0221,
-      "clever": 1.2662
+      "clever": 1.2662,
+      "kova": 1.9107
     }
   },
   "buildSummary": {
@@ -173,7 +177,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "ultra": 9.5,
       "kujo": 32,
       "k1": 452.5,
-      "clever": 1482
+      "clever": 1482,
+      "kova": 38
     },
     "medianBinKiB": {
       "dew": 224.2,
@@ -187,7 +192,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "ultra": 67.4,
       "kujo": null,
       "k1": 175.1,
-      "clever": 89.3
+      "clever": 89.3,
+      "kova": 238.8
     },
     "selfHost": [
       {
@@ -228,7 +234,8 @@ export const BENCHMARKS: BenchmarkDataset = {
       "ultra": 3.6,
       "kujo": 11.8,
       "k1": 118,
-      "clever": 128.2
+      "clever": 128.2,
+      "kova": 32.5
     }
   },
   "suites": [
@@ -251,7 +258,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 752597000,
             "kujo": 957185000,
             "k1": 1730000,
-            "clever": 1521000
+            "clever": 1521000,
+            "kova": 2537000
           },
           "ratios": {
             "dew": 1.6238,
@@ -265,7 +273,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 476.6289,
             "kujo": 606.197,
             "k1": 1.0956,
-            "clever": 0.9633
+            "clever": 0.9633,
+            "kova": 1.6067
           }
         },
         {
@@ -283,7 +292,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 740597000,
             "kujo": 616617000,
             "k1": 1001000,
-            "clever": 1098000
+            "clever": 1098000,
+            "kova": 2363000
           },
           "ratios": {
             "dew": 1.0285,
@@ -297,7 +307,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 702.6537,
             "kujo": 585.0256,
             "k1": 0.9497,
-            "clever": 1.0417
+            "clever": 1.0417,
+            "kova": 2.2419
           }
         },
         {
@@ -315,7 +326,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 516160000,
             "kujo": 1755000000,
             "k1": 9485000,
-            "clever": 9042000
+            "clever": 9042000,
+            "kova": 9120000
           },
           "ratios": {
             "dew": 0.2792,
@@ -329,7 +341,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 63.6527,
             "kujo": 216.4262,
             "k1": 1.1697,
-            "clever": 1.1151
+            "clever": 1.1151,
+            "kova": 1.1247
           }
         },
         {
@@ -347,7 +360,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 52949000,
             "kujo": 90808000,
             "k1": 320020,
-            "clever": 324200
+            "clever": 324200,
+            "kova": 489580
           },
           "ratios": {
             "dew": 1.0378,
@@ -361,7 +375,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 174.4958,
             "kujo": 299.2618,
             "k1": 1.0546,
-            "clever": 1.0684
+            "clever": 1.0684,
+            "kova": 1.6134
           }
         },
         {
@@ -379,7 +394,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 54826000,
             "kujo": 855302000,
             "k1": 1476000,
-            "clever": 1508000
+            "clever": 1508000,
+            "kova": 1664000
           },
           "ratios": {
             "dew": 0.1273,
@@ -393,7 +409,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 36.3327,
             "kujo": 566.8005,
             "k1": 0.9781,
-            "clever": 0.9993
+            "clever": 0.9993,
+            "kova": 1.1027
           }
         },
         {
@@ -411,7 +428,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 51657000,
             "kujo": 322355000,
             "k1": 91830,
-            "clever": 389700
+            "clever": 389700,
+            "kova": 280480
           },
           "ratios": {
             "dew": 0.999,
@@ -425,7 +443,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 765.2889,
             "kujo": 4775.6296,
             "k1": 1.3604,
-            "clever": 5.7733
+            "clever": 5.7733,
+            "kova": 4.1553
           }
         },
         {
@@ -443,7 +462,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1093000000,
             "kujo": 6591000000,
             "k1": 6384000,
-            "clever": 6492000
+            "clever": 6492000,
+            "kova": 6348000
           },
           "ratios": {
             "dew": 0.9213,
@@ -457,7 +477,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 175.9781,
             "kujo": 1061.1818,
             "k1": 1.0279,
-            "clever": 1.0452
+            "clever": 1.0452,
+            "kova": 1.0221
           }
         },
         {
@@ -475,7 +496,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1039000000,
             "kujo": 2615000000,
             "k1": 1526000,
-            "clever": 1638000
+            "clever": 1638000,
+            "kova": 3402000
           },
           "ratios": {
             "dew": 1.0255,
@@ -489,7 +511,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 680.4191,
             "kujo": 1712.5082,
             "k1": 0.9993,
-            "clever": 1.0727
+            "clever": 1.0727,
+            "kova": 2.2279
           }
         },
         {
@@ -507,7 +530,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 108703000,
             "kujo": 554156000,
             "k1": 521080,
-            "clever": 519530
+            "clever": 519530,
+            "kova": 806210
           },
           "ratios": {
             "dew": 1.0985,
@@ -521,7 +545,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 227.7218,
             "kujo": 1160.9008,
             "k1": 1.0916,
-            "clever": 1.0884
+            "clever": 1.0884,
+            "kova": 1.6889
           }
         },
         {
@@ -539,7 +564,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 62147000,
             "kujo": 138721000,
             "k1": 135290,
-            "clever": 217630
+            "clever": 217630,
+            "kova": 302520
           },
           "ratios": {
             "dew": 0.9134,
@@ -553,7 +579,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 447.1329,
             "kujo": 998.0646,
             "k1": 0.9734,
-            "clever": 1.5658
+            "clever": 1.5658,
+            "kova": 2.1766
           }
         }
       ],
@@ -570,7 +597,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 257.0824,
           "kujo": 816.016,
           "k1": 1.0643,
-          "clever": 1.2942
+          "clever": 1.2942,
+          "kova": 1.7375
         },
         "idiomatic": {
           "dew": 0.5666,
@@ -584,7 +612,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 134.5958,
           "kujo": 619.9944,
           "k1": 1.0706,
-          "clever": 1.0408
+          "clever": 1.0408,
+          "kova": 1.2803
         },
         "optimized": {
           "dew": 0.9998,
@@ -598,7 +627,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 491.0356,
           "kujo": 1074.0132,
           "k1": 1.058,
-          "clever": 1.6092
+          "clever": 1.6092,
+          "kova": 2.3579
         }
       },
       "buildMs": {
@@ -613,7 +643,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 18,
         "kujo": 33,
         "k1": 324,
-        "clever": 1328
+        "clever": 1328,
+        "kova": 40
       },
       "binKiB": {
         "dew": 226.2,
@@ -627,7 +658,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 112.1,
         "kujo": 0,
         "k1": 175.6,
-        "clever": 83.8
+        "clever": 83.8,
+        "kova": 223.5
       }
     },
     {
@@ -649,7 +681,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2197000,
             "kujo": 649965000,
             "k1": 699510,
-            "clever": 1050000
+            "clever": 1050000,
+            "kova": 1504000
           },
           "ratios": {
             "dew": 0.8304,
@@ -663,7 +696,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.1678,
             "kujo": 937.1702,
             "k1": 1.0086,
-            "clever": 1.514
+            "clever": 1.514,
+            "kova": 2.1686
           }
         },
         {
@@ -681,7 +715,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 830170,
             "kujo": 64135000,
             "k1": 143020,
-            "clever": 200340
+            "clever": 200340,
+            "kova": 350180
           },
           "ratios": {
             "dew": 1.0935,
@@ -695,7 +730,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6.0672,
             "kujo": 468.7203,
             "k1": 1.0452,
-            "clever": 1.4642
+            "clever": 1.4642,
+            "kova": 2.5592
           }
         },
         {
@@ -713,7 +749,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3419000,
             "kujo": 12430000000,
             "k1": 685780,
-            "clever": 736150
+            "clever": 736150,
+            "kova": 991140
           },
           "ratios": {
             "dew": 1.0318,
@@ -727,7 +764,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4.7889,
             "kujo": 17410.1828,
             "k1": 0.9605,
-            "clever": 1.0311
+            "clever": 1.0311,
+            "kova": 1.3882
           }
         },
         {
@@ -745,7 +783,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1952000,
             "kujo": 3266000000,
             "k1": 613000,
-            "clever": 637200
+            "clever": 637200,
+            "kova": 872500
           },
           "ratios": {
             "dew": 1.0024,
@@ -759,7 +798,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.1156,
             "kujo": 5212.839,
             "k1": 0.9784,
-            "clever": 1.017
+            "clever": 1.017,
+            "kova": 1.3926
           }
         },
         {
@@ -777,7 +817,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 10318000,
             "kujo": 27700000000,
             "k1": 1268000,
-            "clever": 1212000
+            "clever": 1212000,
+            "kova": 5915000
           },
           "ratios": {
             "dew": 1.2377,
@@ -791,7 +832,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 8.3143,
             "kujo": 22320.7091,
             "k1": 1.0218,
-            "clever": 0.9766
+            "clever": 0.9766,
+            "kova": 4.7663
           }
         },
         {
@@ -809,7 +851,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3636000,
             "kujo": 7293000000,
             "k1": 250680,
-            "clever": 251900
+            "clever": 251900,
+            "kova": 1542000
           },
           "ratios": {
             "dew": 1.0619,
@@ -823,7 +866,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 14.444,
             "kujo": 28971.5171,
             "k1": 0.9958,
-            "clever": 1.0007
+            "clever": 1.0007,
+            "kova": 6.1256
           }
         },
         {
@@ -841,7 +885,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 7941000,
             "kujo": 88366000,
             "k1": 138950,
-            "clever": 152440
+            "clever": 152440,
+            "kova": 229170
           },
           "ratios": {
             "dew": 1.0055,
@@ -855,7 +900,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 61.6011,
             "kujo": 685.486,
             "k1": 1.0779,
-            "clever": 1.1825
+            "clever": 1.1825,
+            "kova": 1.7778
           }
         },
         {
@@ -873,7 +919,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3764000,
             "kujo": 70341000,
             "k1": 59780,
-            "clever": 118340
+            "clever": 118340,
+            "kova": 105110
           },
           "ratios": {
             "dew": 1.0339,
@@ -887,7 +934,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 67.4915,
             "kujo": 1261.2695,
             "k1": 1.0719,
-            "clever": 2.1219
+            "clever": 2.1219,
+            "kova": 1.8847
           }
         }
       ],
@@ -904,7 +952,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 10.4589,
           "kujo": 3495.5213,
           "k1": 1.0192,
-          "clever": 1.243
+          "clever": 1.243,
+          "kova": 2.3858
         },
         "idiomatic": {
           "dew": 1.0162,
@@ -918,7 +967,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 9.3886,
           "kujo": 3974.9539,
           "k1": 1.0163,
-          "clever": 1.1587
+          "clever": 1.1587,
+          "kova": 2.2474
         },
         "optimized": {
           "dew": 1.0474,
@@ -932,7 +982,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 11.6511,
           "kujo": 3073.9146,
           "k1": 1.0221,
-          "clever": 1.3335
+          "clever": 1.3335,
+          "kova": 2.5327
         }
       },
       "buildMs": {
@@ -947,7 +998,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 16,
         "kujo": 38,
         "k1": 482,
-        "clever": 1246
+        "clever": 1246,
+        "kova": 39
       },
       "binKiB": {
         "dew": 206.2,
@@ -961,7 +1013,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 114.9,
         "kujo": 0,
         "k1": 162.3,
-        "clever": 62
+        "clever": 62,
+        "kova": 222.1
       }
     },
     {
@@ -983,7 +1036,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 191160,
             "kujo": 82408000,
             "k1": 76240,
-            "clever": 86630
+            "clever": 86630,
+            "kova": 79990
           },
           "ratios": {
             "dew": 0.9287,
@@ -997,7 +1051,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.6354,
             "kujo": 705.0047,
             "k1": 0.6522,
-            "clever": 0.7411
+            "clever": 0.7411,
+            "kova": 0.6843
           }
         },
         {
@@ -1015,7 +1070,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 148720,
             "kujo": 27140000,
             "k1": 52550,
-            "clever": 55210
+            "clever": 55210,
+            "kova": 58850
           },
           "ratios": {
             "dew": 1.4535,
@@ -1029,7 +1085,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.7515,
             "kujo": 502.1277,
             "k1": 0.9722,
-            "clever": 1.0215
+            "clever": 1.0215,
+            "kova": 1.0888
           }
         },
         {
@@ -1047,7 +1104,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 767150,
             "kujo": 312410000,
             "k1": 458810,
-            "clever": 556380
+            "clever": 556380,
+            "kova": 764250
           },
           "ratios": {
             "dew": 0.9083,
@@ -1061,7 +1119,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.8984,
             "kujo": 773.0816,
             "k1": 1.1354,
-            "clever": 1.3768
+            "clever": 1.3768,
+            "kova": 1.8912
           }
         },
         {
@@ -1079,7 +1138,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 711320,
             "kujo": 153131000,
             "k1": 206110,
-            "clever": 231990
+            "clever": 231990,
+            "kova": 460650
           },
           "ratios": {
             "dew": 1.1418,
@@ -1093,7 +1153,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.2637,
             "kujo": 702.5969,
             "k1": 0.9457,
-            "clever": 1.0644
+            "clever": 1.0644,
+            "kova": 2.1136
           }
         },
         {
@@ -1111,7 +1172,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 461770,
             "kujo": 381637000,
             "k1": 220060,
-            "clever": 297730
+            "clever": 297730,
+            "kova": 394110
           },
           "ratios": {
             "dew": 1.2969,
@@ -1125,7 +1187,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.1085,
             "kujo": 1742.6347,
             "k1": 1.0048,
-            "clever": 1.3595
+            "clever": 1.3595,
+            "kova": 1.7996
           }
         },
         {
@@ -1143,7 +1206,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 307420,
             "kujo": 301684000,
             "k1": 187620,
-            "clever": 210820
+            "clever": 210820,
+            "kova": 324360
           },
           "ratios": {
             "dew": 0.6695,
@@ -1157,7 +1221,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.559,
             "kujo": 1529.9153,
             "k1": 0.9515,
-            "clever": 1.0691
+            "clever": 1.0691,
+            "kova": 1.6449
           }
         },
         {
@@ -1175,7 +1240,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 476360,
             "kujo": 206411000,
             "k1": 186150,
-            "clever": 241250
+            "clever": 241250,
+            "kova": 351070
           },
           "ratios": {
             "dew": 1.376,
@@ -1189,7 +1255,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.5172,
             "kujo": 1090.7366,
             "k1": 0.9837,
-            "clever": 1.2748
+            "clever": 1.2748,
+            "kova": 1.8552
           }
         },
         {
@@ -1207,7 +1274,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 213790,
             "kujo": 197903000,
             "k1": 164000,
-            "clever": 175700
+            "clever": 175700,
+            "kova": 318060
           },
           "ratios": {
             "dew": 1.1078,
@@ -1221,7 +1289,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.2627,
             "kujo": 1168.8796,
             "k1": 0.9686,
-            "clever": 1.0377
+            "clever": 1.0377,
+            "kova": 1.8786
           }
         },
         {
@@ -1239,7 +1308,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 548420,
             "kujo": 271178000,
             "k1": 237100,
-            "clever": 348700
+            "clever": 348700,
+            "kova": 448500
           },
           "ratios": {
             "dew": 1.4063,
@@ -1253,7 +1323,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.1722,
             "kujo": 1074.0999,
             "k1": 0.9391,
-            "clever": 1.3812
+            "clever": 1.3812,
+            "kova": 1.7764
           }
         },
         {
@@ -1271,7 +1342,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 485360,
             "kujo": 124267000,
             "k1": 243620,
-            "clever": 232570
+            "clever": 232570,
+            "kova": 343480
           },
           "ratios": {
             "dew": 1.2288,
@@ -1285,7 +1357,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.4419,
             "kujo": 625.2113,
             "k1": 1.2257,
-            "clever": 1.1701
+            "clever": 1.1701,
+            "kova": 1.7281
           }
         }
       ],
@@ -1302,7 +1375,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.084,
           "kujo": 920.9526,
           "k1": 0.9669,
-          "clever": 1.1317
+          "clever": 1.1317,
+          "kova": 1.5757
         },
         "idiomatic": {
           "dew": 1.1618,
@@ -1316,7 +1390,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.0453,
           "kujo": 1021.5924,
           "k1": 0.9278,
-          "clever": 1.1955
+          "clever": 1.1955,
+          "kova": 1.5032
         },
         "optimized": {
           "dew": 1.0863,
@@ -1330,7 +1405,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.1234,
           "kujo": 830.227,
           "k1": 1.0076,
-          "clever": 1.0713
+          "clever": 1.0713,
+          "kova": 1.6516
         }
       },
       "buildMs": {
@@ -1345,7 +1421,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 7,
         "kujo": 28,
         "k1": 714,
-        "clever": 1720
+        "clever": 1720,
+        "kova": 37
       },
       "binKiB": {
         "dew": 238.2,
@@ -1359,7 +1436,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 68.1,
         "kujo": 0,
         "k1": 185.5,
-        "clever": 100.6
+        "clever": 100.6,
+        "kova": 258.8
       }
     },
     {
@@ -1381,7 +1459,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 61080000,
             "kujo": 9543000000,
             "k1": 45526000,
-            "clever": 56033000
+            "clever": 56033000,
+            "kova": 30425000
           },
           "ratios": {
             "dew": 0.3455,
@@ -1395,7 +1474,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.3026,
             "kujo": 203.5145,
             "k1": 0.9709,
-            "clever": 1.195
+            "clever": 1.195,
+            "kova": 0.6488
           }
         },
         {
@@ -1413,7 +1493,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 19641000,
             "kujo": 4384000000,
             "k1": 9368000,
-            "clever": 14646000
+            "clever": 14646000,
+            "kova": 14202000
           },
           "ratios": {
             "dew": 0.9784,
@@ -1427,7 +1508,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.8649,
             "kujo": 416.2552,
             "k1": 0.8895,
-            "clever": 1.3906
+            "clever": 1.3906,
+            "kova": 1.3485
           }
         },
         {
@@ -1445,7 +1527,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 64516000,
             "kujo": 4077000000,
             "k1": 45517000,
-            "clever": 55989000
+            "clever": 55989000,
+            "kova": 29455000
           },
           "ratios": {
             "dew": 0.3304,
@@ -1459,7 +1542,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.3919,
             "kujo": 87.9574,
             "k1": 0.982,
-            "clever": 1.2079
+            "clever": 1.2079,
+            "kova": 0.6355
           }
         },
         {
@@ -1477,7 +1561,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 9864000,
             "kujo": 5021000000,
             "k1": 3398000,
-            "clever": 4066000
+            "clever": 4066000,
+            "kova": 6477000
           },
           "ratios": {
             "dew": 1.2385,
@@ -1491,7 +1576,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.0473,
             "kujo": 1551.1276,
             "k1": 1.0497,
-            "clever": 1.2561
+            "clever": 1.2561,
+            "kova": 2.0009
           }
         },
         {
@@ -1509,7 +1595,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 11121000,
             "kujo": 7202000000,
             "k1": 10289000,
-            "clever": 10273000
+            "clever": 10273000,
+            "kova": 14701000
           },
           "ratios": {
             "dew": 1.0341,
@@ -1523,7 +1610,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.0951,
             "kujo": 709.2073,
             "k1": 1.0132,
-            "clever": 1.0116
+            "clever": 1.0116,
+            "kova": 1.4477
           }
         },
         {
@@ -1541,7 +1629,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 11238000,
             "kujo": 1273000000,
             "k1": 9915000,
-            "clever": 4936000
+            "clever": 4936000,
+            "kova": 7013000
           },
           "ratios": {
             "dew": 1.005,
@@ -1555,7 +1644,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.8165,
             "kujo": 319.0476,
             "k1": 2.485,
-            "clever": 1.2371
+            "clever": 1.2371,
+            "kova": 1.7576
           }
         },
         {
@@ -1573,7 +1663,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6481000,
             "kujo": 860492000,
             "k1": 2427000,
-            "clever": 3759000
+            "clever": 3759000,
+            "kova": 4334000
           },
           "ratios": {
             "dew": 0.4903,
@@ -1587,7 +1678,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.3246,
             "kujo": 308.6413,
             "k1": 0.8705,
-            "clever": 1.3483
+            "clever": 1.3483,
+            "kova": 1.5545
           }
         },
         {
@@ -1605,7 +1697,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5940000,
             "kujo": 339456000,
             "k1": 230470,
-            "clever": 502060
+            "clever": 502060,
+            "kova": 693520
           },
           "ratios": {
             "dew": 0.5704,
@@ -1619,7 +1712,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 24.6831,
             "kujo": 1410.5797,
             "k1": 0.9577,
-            "clever": 2.0863
+            "clever": 2.0863,
+            "kova": 2.8819
           }
         }
       ],
@@ -1636,7 +1730,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.5563,
           "kujo": 428.5923,
           "k1": 1.0813,
-          "clever": 1.3138
+          "clever": 1.3138,
+          "kova": 1.3737
         },
         "idiomatic": {
           "dew": 0.4905,
@@ -1650,7 +1745,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.4657,
           "kujo": 250.1922,
           "k1": 0.9576,
-          "clever": 1.1845
+          "clever": 1.1845,
+          "kova": 0.9815
         },
         "optimized": {
           "dew": 0.9129,
@@ -1664,7 +1760,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 4.4583,
           "kujo": 734.2012,
           "k1": 1.2209,
-          "clever": 1.4571
+          "clever": 1.4571,
+          "kova": 1.9227
         }
       },
       "buildMs": {
@@ -1679,7 +1776,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 5,
         "kujo": 31,
         "k1": 420,
-        "clever": 3235
+        "clever": 3235,
+        "kova": 35
       },
       "binKiB": {
         "dew": 333.4,
@@ -1693,7 +1791,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 51.3,
         "kujo": 0,
         "k1": 173.4,
-        "clever": 117.5
+        "clever": 117.5,
+        "kova": 248.7
       }
     },
     {
@@ -1715,7 +1814,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1493000,
             "kujo": 177859000,
             "k1": 505590,
-            "clever": 769550
+            "clever": 769550,
+            "kova": 838000
           },
           "ratios": {
             "dew": 1.5612,
@@ -1729,7 +1829,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.0332,
             "kujo": 361.3405,
             "k1": 1.0272,
-            "clever": 1.5634
+            "clever": 1.5634,
+            "kova": 1.7025
           }
         },
         {
@@ -1747,7 +1848,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1037000,
             "kujo": 79647000,
             "k1": 360250,
-            "clever": 399300
+            "clever": 399300,
+            "kova": 667810
           },
           "ratios": {
             "dew": 0.9999,
@@ -1761,7 +1863,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.8578,
             "kujo": 219.4918,
             "k1": 0.9928,
-            "clever": 1.1004
+            "clever": 1.1004,
+            "kova": 1.8404
           }
         },
         {
@@ -1779,7 +1882,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3427000,
             "kujo": 249819000,
             "k1": 2324000,
-            "clever": 2898000
+            "clever": 2898000,
+            "kova": 1813000
           },
           "ratios": {
             "dew": 0.4388,
@@ -1793,7 +1897,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.4363,
             "kujo": 104.702,
             "k1": 0.974,
-            "clever": 1.2146
+            "clever": 1.2146,
+            "kova": 0.7598
           }
         },
         {
@@ -1811,7 +1916,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 535890,
             "kujo": 117006000,
             "k1": 193630,
-            "clever": 259440
+            "clever": 259440,
+            "kova": 344190
           },
           "ratios": {
             "dew": 1.1109,
@@ -1825,7 +1931,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.7295,
             "kujo": 595.966,
             "k1": 0.9862,
-            "clever": 1.3214
+            "clever": 1.3214,
+            "kova": 1.7531
           }
         },
         {
@@ -1843,7 +1950,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1122000,
             "kujo": 97747000,
             "k1": 246660,
-            "clever": 410560
+            "clever": 410560,
+            "kova": 511150
           },
           "ratios": {
             "dew": 2.208,
@@ -1857,7 +1965,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4.377,
             "kujo": 381.3178,
             "k1": 0.9622,
-            "clever": 1.6016
+            "clever": 1.6016,
+            "kova": 1.994
           }
         },
         {
@@ -1875,7 +1984,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 472340,
             "kujo": 39935000,
             "k1": 108510,
-            "clever": 171830
+            "clever": 171830,
+            "kova": 331240
           },
           "ratios": {
             "dew": 1.0737,
@@ -1889,7 +1999,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4.3378,
             "kujo": 366.7463,
             "k1": 0.9965,
-            "clever": 1.578
+            "clever": 1.578,
+            "kova": 3.042
           }
         }
       ],
@@ -1906,7 +2017,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.9396,
           "kujo": 297.4135,
           "k1": 0.9896,
-          "clever": 1.3824
+          "clever": 1.3824,
+          "kova": 1.7136
         },
         "idiomatic": {
           "dew": 1.1479,
@@ -1920,7 +2032,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.6716,
           "kujo": 243.4368,
           "k1": 0.9874,
-          "clever": 1.4488
+          "clever": 1.4488,
+          "kova": 1.3714
         },
         "optimized": {
           "dew": 1.0605,
@@ -1934,7 +2047,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 3.2344,
           "kujo": 363.3584,
           "k1": 0.9918,
-          "clever": 1.319
+          "clever": 1.319,
+          "kova": 2.141
         }
       },
       "buildMs": {
@@ -1949,7 +2063,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 7,
         "kujo": 37,
         "k1": 572,
-        "clever": 1354
+        "clever": 1354,
+        "kova": 32
       },
       "binKiB": {
         "dew": 214.2,
@@ -1963,7 +2078,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 46.3,
         "kujo": 0,
         "k1": 162.3,
-        "clever": 65
+        "clever": 65,
+        "kova": 221.8
       }
     },
     {
@@ -1985,7 +2101,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4113000,
             "kujo": 577771000,
             "k1": 2204000,
-            "clever": 3762000
+            "clever": 3762000,
+            "kova": 2445000
           },
           "ratios": {
             "dew": 0.8228,
@@ -1999,7 +2116,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.2609,
             "kujo": 177.1217,
             "k1": 0.6757,
-            "clever": 1.1533
+            "clever": 1.1533,
+            "kova": 0.7495
           }
         },
         {
@@ -2017,7 +2135,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1617000,
             "kujo": 376653000,
             "k1": 1054000,
-            "clever": 1269000
+            "clever": 1269000,
+            "kova": 1300000
           },
           "ratios": {
             "dew": 1.0584,
@@ -2031,7 +2150,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.5489,
             "kujo": 360.7787,
             "k1": 1.0096,
-            "clever": 1.2155
+            "clever": 1.2155,
+            "kova": 1.2452
           }
         },
         {
@@ -2049,7 +2169,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1375000,
             "kujo": 680036000,
             "k1": 429600,
-            "clever": 933800
+            "clever": 933800,
+            "kova": 644570
           },
           "ratios": {
             "dew": 1.1937,
@@ -2063,7 +2184,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.6739,
             "kujo": 1817.0149,
             "k1": 1.1479,
-            "clever": 2.4951
+            "clever": 2.4951,
+            "kova": 1.7223
           }
         },
         {
@@ -2081,7 +2203,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 293550,
             "kujo": 376367000,
             "k1": 149010,
-            "clever": 136280
+            "clever": 136280,
+            "kova": 212990
           },
           "ratios": {
             "dew": 0.9352,
@@ -2095,7 +2218,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.7805,
             "kujo": 2282.8107,
             "k1": 0.9038,
-            "clever": 0.8266
+            "clever": 0.8266,
+            "kova": 1.2919
           }
         },
         {
@@ -2113,7 +2237,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6887000,
             "kujo": 1151000000,
             "k1": 4836000,
-            "clever": 2818000
+            "clever": 2818000,
+            "kova": 5313000
           },
           "ratios": {
             "dew": 0.9531,
@@ -2127,7 +2252,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.6547,
             "kujo": 276.5497,
             "k1": 1.1619,
-            "clever": 0.6771
+            "clever": 0.6771,
+            "kova": 1.2765
           }
         },
         {
@@ -2145,7 +2271,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4070000,
             "kujo": 2269000000,
             "k1": 737370,
-            "clever": 756590
+            "clever": 756590,
+            "kova": 2936000
           },
           "ratios": {
             "dew": 0.7319,
@@ -2159,7 +2286,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5.5299,
             "kujo": 3082.8804,
             "k1": 1.0019,
-            "clever": 1.028
+            "clever": 1.028,
+            "kova": 3.9891
           }
         },
         {
@@ -2177,7 +2305,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 680320,
             "kujo": 347794000,
             "k1": 567670,
-            "clever": 578070
+            "clever": 578070,
+            "kova": 566860
           },
           "ratios": {
             "dew": 0.8058,
@@ -2191,7 +2320,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.2074,
             "kujo": 617.247,
             "k1": 1.0075,
-            "clever": 1.0259
+            "clever": 1.0259,
+            "kova": 1.006
           }
         },
         {
@@ -2209,7 +2339,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1208000,
             "kujo": 281671000,
             "k1": 663550,
-            "clever": 748260
+            "clever": 748260,
+            "kova": 1577000
           },
           "ratios": {
             "dew": 2.1059,
@@ -2223,7 +2354,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.019,
             "kujo": 470.7777,
             "k1": 1.109,
-            "clever": 1.2506
+            "clever": 1.2506,
+            "kova": 2.6358
           }
         },
         {
@@ -2241,7 +2373,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2838000,
             "kujo": 1006000000,
             "k1": 3639000,
-            "clever": 2123000
+            "clever": 2123000,
+            "kova": 2382000
           },
           "ratios": {
             "dew": 0.7434,
@@ -2255,7 +2388,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 0.7797,
             "kujo": 276.3736,
             "k1": 0.9997,
-            "clever": 0.5832
+            "clever": 0.5832,
+            "kova": 0.6544
           }
         }
       ],
@@ -2272,7 +2406,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.8228,
           "kujo": 640.5279,
           "k1": 0.9908,
-          "clever": 1.0465
+          "clever": 1.0465,
+          "kova": 1.3817
         },
         "idiomatic": {
           "dew": 1.0118,
@@ -2286,7 +2421,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.014,
           "kujo": 573.8241,
           "k1": 1.0002,
-          "clever": 1.0652
+          "clever": 1.0652,
+          "kova": 1.4988
         },
         "optimized": {
           "dew": 0.9274,
@@ -2300,7 +2436,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.4933,
           "kujo": 798.0987,
           "k1": 0.9723,
-          "clever": 1.0101
+          "clever": 1.0101,
+          "kova": 1.1741
         }
       },
       "buildMs": {
@@ -2315,7 +2452,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 10,
         "kujo": 33,
         "k1": 528,
-        "clever": 1651
+        "clever": 1651,
+        "kova": 47
       },
       "binKiB": {
         "dew": 234.2,
@@ -2329,7 +2467,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 63.6,
         "kujo": 0,
         "k1": 188.6,
-        "clever": 102.8
+        "clever": 102.8,
+        "kova": 241.9
       }
     },
     {
@@ -2351,7 +2490,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 25957000,
             "kujo": 191459000,
             "k1": 108890,
-            "clever": 111320
+            "clever": 111320,
+            "kova": 813860
           },
           "ratios": {
             "dew": 1.4487,
@@ -2365,7 +2505,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 243.7048,
             "kujo": 1797.5683,
             "k1": 1.0223,
-            "clever": 1.0452
+            "clever": 1.0452,
+            "kova": 7.6412
           }
         },
         {
@@ -2383,7 +2524,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 23759000,
             "kujo": 166284000,
             "k1": 86060,
-            "clever": 95530
+            "clever": 95530,
+            "kova": 352250
           },
           "ratios": {
             "dew": 1.0843,
@@ -2397,7 +2539,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 275.0839,
             "kujo": 1925.2518,
             "k1": 0.9964,
-            "clever": 1.1061
+            "clever": 1.1061,
+            "kova": 4.0784
           }
         },
         {
@@ -2415,7 +2558,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2955000,
             "kujo": 1096000000,
             "k1": 254260,
-            "clever": 1528000
+            "clever": 1528000,
+            "kova": 2186000
           },
           "ratios": {
             "dew": 0.6557,
@@ -2429,7 +2573,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 11.2362,
             "kujo": 4167.4588,
             "k1": 0.9668,
-            "clever": 5.8101
+            "clever": 5.8101,
+            "kova": 8.3121
           }
         },
         {
@@ -2447,7 +2592,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1905000,
             "kujo": 556503000,
             "k1": 109280,
-            "clever": 169310
+            "clever": 169310,
+            "kova": 710620
           },
           "ratios": {
             "dew": 0.8466,
@@ -2461,7 +2607,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 16.9439,
             "kujo": 4949.7732,
             "k1": 0.972,
-            "clever": 1.5059
+            "clever": 1.5059,
+            "kova": 6.3206
           }
         },
         {
@@ -2479,7 +2626,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1091000,
             "kujo": 278401000,
             "k1": 135920,
-            "clever": 135890
+            "clever": 135890,
+            "kova": 210720
           },
           "ratios": {
             "dew": 0.7878,
@@ -2493,7 +2641,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 8.896,
             "kujo": 2270.0669,
             "k1": 1.1083,
-            "clever": 1.108
+            "clever": 1.108,
+            "kova": 1.7182
           }
         },
         {
@@ -2511,7 +2660,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 333430,
             "kujo": 133132000,
             "k1": 104950,
-            "clever": 118410
+            "clever": 118410,
+            "kova": 200190
           },
           "ratios": {
             "dew": 1.2537,
@@ -2525,7 +2675,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.5017,
             "kujo": 1398.1516,
             "k1": 1.1022,
-            "clever": 1.2435
+            "clever": 1.2435,
+            "kova": 2.1024
           }
         },
         {
@@ -2543,7 +2694,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 179067000,
             "kujo": 7122000000,
             "k1": 3143000,
-            "clever": 3151000
+            "clever": 3151000,
+            "kova": 5419000
           },
           "ratios": {
             "dew": 0.3192,
@@ -2557,7 +2709,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 47.1601,
             "kujo": 1875.6913,
             "k1": 0.8278,
-            "clever": 0.8299
+            "clever": 0.8299,
+            "kova": 1.4272
           }
         },
         {
@@ -2575,7 +2728,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6003000,
             "kujo": 6463000000,
             "k1": 1278000,
-            "clever": 1340000
+            "clever": 1340000,
+            "kova": 2700000
           },
           "ratios": {
             "dew": 0.7843,
@@ -2589,7 +2743,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4.4966,
             "kujo": 4841.1985,
             "k1": 0.9573,
-            "clever": 1.0037
+            "clever": 1.0037,
+            "kova": 2.0225
           }
         }
       ],
@@ -2606,7 +2761,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 23.2133,
           "kujo": 2595.1776,
           "k1": 0.9905,
-          "clever": 1.3586
+          "clever": 1.3586,
+          "kova": 3.3809
         },
         "idiomatic": {
           "dew": 0.6991,
@@ -2620,7 +2776,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 32.7388,
           "kujo": 2376.5075,
           "k1": 0.9758,
-          "clever": 1.5372
+          "clever": 1.5372,
+          "kova": 3.5327
         },
         "optimized": {
           "dew": 0.9747,
@@ -2634,7 +2791,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 16.4593,
           "kujo": 2833.9684,
           "k1": 1.0054,
-          "clever": 1.2008
+          "clever": 1.2008,
+          "kova": 3.2357
         }
       },
       "buildMs": {
@@ -2649,7 +2807,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 12,
         "kujo": 30,
         "k1": 538,
-        "clever": 1208
+        "clever": 1208,
+        "kova": 42
       },
       "binKiB": {
         "dew": 202.2,
@@ -2663,7 +2822,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 83.4,
         "kujo": 0,
         "k1": 158.5,
-        "clever": 64.7
+        "clever": 64.7,
+        "kova": 228.4
       }
     },
     {
@@ -2685,7 +2845,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2000000,
             "kujo": 1089000000,
             "k1": 1759000,
-            "clever": 1759000
+            "clever": 1759000,
+            "kova": 1852000
           },
           "ratios": {
             "dew": 1.0028,
@@ -2699,7 +2860,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.1377,
             "kujo": 619.4539,
             "k1": 1.0006,
-            "clever": 1.0006
+            "clever": 1.0006,
+            "kova": 1.0535
           }
         },
         {
@@ -2717,7 +2879,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 624690,
             "kujo": 530001000,
             "k1": 317600,
-            "clever": 297020
+            "clever": 297020,
+            "kova": 363510
           },
           "ratios": {
             "dew": 1.0161,
@@ -2731,7 +2894,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.9638,
             "kujo": 1666.1459,
             "k1": 0.9984,
-            "clever": 0.9337
+            "clever": 0.9337,
+            "kova": 1.1428
           }
         },
         {
@@ -2749,7 +2913,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 645650,
             "kujo": 1288000000,
             "k1": 56350,
-            "clever": 290170
+            "clever": 290170,
+            "kova": 343420
           },
           "ratios": {
             "dew": 0.9954,
@@ -2763,7 +2928,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 11.4619,
             "kujo": 22865.2583,
             "k1": 1.0004,
-            "clever": 5.1513
+            "clever": 5.1513,
+            "kova": 6.0966
           }
         },
         {
@@ -2781,7 +2947,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 108160,
             "kujo": 667526000,
             "k1": 56310,
-            "clever": 77220
+            "clever": 77220,
+            "kova": 60950
           },
           "ratios": {
             "dew": 1.0044,
@@ -2795,7 +2962,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.9198,
             "kujo": 11848.1718,
             "k1": 0.9995,
-            "clever": 1.3706
+            "clever": 1.3706,
+            "kova": 1.0818
           }
         },
         {
@@ -2813,7 +2981,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1482000,
             "kujo": 823143000,
             "k1": 1075000,
-            "clever": 1092000
+            "clever": 1092000,
+            "kova": 1557000
           },
           "ratios": {
             "dew": 1.1673,
@@ -2827,7 +2996,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.3773,
             "kujo": 765.0028,
             "k1": 0.9991,
-            "clever": 1.0149
+            "clever": 1.0149,
+            "kova": 1.447
           }
         },
         {
@@ -2845,7 +3015,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1355000,
             "kujo": 422422000,
             "k1": 809670,
-            "clever": 864560
+            "clever": 864560,
+            "kova": 1320000
           },
           "ratios": {
             "dew": 1.0645,
@@ -2859,7 +3030,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.6081,
             "kujo": 501.3137,
             "k1": 0.9609,
-            "clever": 1.026
+            "clever": 1.026,
+            "kova": 1.5665
           }
         },
         {
@@ -2877,7 +3049,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 335260,
             "kujo": 109929000,
             "k1": 217630,
-            "clever": 218990
+            "clever": 218990,
+            "kova": 245040
           },
           "ratios": {
             "dew": 0.9643,
@@ -2891,7 +3064,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.1056,
             "kujo": 690.4221,
             "k1": 1.3669,
-            "clever": 1.3754
+            "clever": 1.3754,
+            "kova": 1.539
           }
         },
         {
@@ -2909,7 +3083,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 203750,
             "kujo": 80566000,
             "k1": 23830,
-            "clever": 26620
+            "clever": 26620,
+            "kova": 49230
           },
           "ratios": {
             "dew": 1.0852,
@@ -2923,7 +3098,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 8.8165,
             "kujo": 3486.1965,
             "k1": 1.0312,
-            "clever": 1.1519
+            "clever": 1.1519,
+            "kova": 2.1302
           }
         }
       ],
@@ -2940,7 +3116,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.5894,
           "kujo": 2002.0438,
           "k1": 1.0384,
-          "clever": 1.3477
+          "clever": 1.3477,
+          "kova": 1.6648
         },
         "idiomatic": {
           "dew": 1.0296,
@@ -2954,7 +3131,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.4798,
           "kujo": 1653.8294,
           "k1": 1.0813,
-          "clever": 1.6378
+          "clever": 1.6378,
+          "kova": 1.9447
         },
         "optimized": {
           "dew": 1.042,
@@ -2968,7 +3146,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.7039,
           "kujo": 2423.5749,
           "k1": 0.9972,
-          "clever": 1.109
+          "clever": 1.109,
+          "kova": 1.4252
         }
       },
       "buildMs": {
@@ -2983,7 +3162,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 5,
         "kujo": 30,
         "k1": 459,
-        "clever": 1326
+        "clever": 1326,
+        "kova": 27
       },
       "binKiB": {
         "dew": 186.2,
@@ -2997,7 +3177,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 47.2,
         "kujo": 0,
         "k1": 150.9,
-        "clever": 65.9
+        "clever": 65.9,
+        "kova": 207.5
       }
     },
     {
@@ -3019,7 +3200,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 627850,
             "kujo": 165791000,
             "k1": 211500,
-            "clever": 432230
+            "clever": 432230,
+            "kova": 551850
           },
           "ratios": {
             "dew": 0.1837,
@@ -3033,7 +3215,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.234,
             "kujo": 589.9196,
             "k1": 0.7526,
-            "clever": 1.538
+            "clever": 1.538,
+            "kova": 1.9636
           }
         },
         {
@@ -3051,7 +3234,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 449150,
             "kujo": 126454000,
             "k1": 37400,
-            "clever": 59900
+            "clever": 59900,
+            "kova": 147000
           },
           "ratios": {
             "dew": 1.0621,
@@ -3065,7 +3249,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 10.7607,
             "kujo": 3029.564,
             "k1": 0.896,
-            "clever": 1.4351
+            "clever": 1.4351,
+            "kova": 3.5218
           }
         },
         {
@@ -3083,7 +3268,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1158000,
             "kujo": 233207000,
             "k1": 541500,
-            "clever": 551050
+            "clever": 551050,
+            "kova": 335830
           },
           "ratios": {
             "dew": 0.5222,
@@ -3097,7 +3283,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.1044,
             "kujo": 423.8047,
             "k1": 0.9841,
-            "clever": 1.0014
+            "clever": 1.0014,
+            "kova": 0.6103
           }
         },
         {
@@ -3115,7 +3302,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 18050,
             "kujo": 17643000,
             "k1": 12160,
-            "clever": 12270
+            "clever": 12270,
+            "kova": 14220
           },
           "ratios": {
             "dew": 1.0954,
@@ -3129,7 +3317,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.4967,
             "kujo": 1462.9353,
             "k1": 1.0083,
-            "clever": 1.0174
+            "clever": 1.0174,
+            "kova": 1.1791
           }
         },
         {
@@ -3147,7 +3336,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 40420000,
             "kujo": 6756000000,
             "k1": 26706000,
-            "clever": 27271000
+            "clever": 27271000,
+            "kova": 28631000
           },
           "ratios": {
             "dew": 1.3388,
@@ -3161,7 +3351,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.5333,
             "kujo": 256.2877,
             "k1": 1.0131,
-            "clever": 1.0345
+            "clever": 1.0345,
+            "kova": 1.0861
           }
         },
         {
@@ -3179,7 +3370,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2553000,
             "kujo": 1348000000,
             "k1": 1893000,
-            "clever": 1726000
+            "clever": 1726000,
+            "kova": 1997000
           },
           "ratios": {
             "dew": 1.2063,
@@ -3193,7 +3385,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.5009,
             "kujo": 792.475,
             "k1": 1.1129,
-            "clever": 1.0147
+            "clever": 1.0147,
+            "kova": 1.174
           }
         },
         {
@@ -3211,7 +3404,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5010000,
             "kujo": 551754000,
             "k1": 1745000,
-            "clever": 1664000
+            "clever": 1664000,
+            "kova": 1760000
           },
           "ratios": {
             "dew": 0.9912,
@@ -3225,7 +3419,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.3943,
             "kujo": 373.8171,
             "k1": 1.1822,
-            "clever": 1.1274
+            "clever": 1.1274,
+            "kova": 1.1924
           }
         },
         {
@@ -3243,7 +3438,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2026000,
             "kujo": 291959000,
             "k1": 899550,
-            "clever": 1005000
+            "clever": 1005000,
+            "kova": 1576000
           },
           "ratios": {
             "dew": 1.1381,
@@ -3257,7 +3453,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.274,
             "kujo": 327.694,
             "k1": 1.0097,
-            "clever": 1.128
+            "clever": 1.128,
+            "kova": 1.7689
           }
         }
       ],
@@ -3274,7 +3471,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.4609,
           "kujo": 638.3379,
           "k1": 0.987,
-          "clever": 1.1473
+          "clever": 1.1473,
+          "kova": 1.383
         },
         "idiomatic": {
           "dew": 0.5973,
@@ -3288,7 +3486,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.2241,
           "kujo": 393.4018,
           "k1": 0.9705,
-          "clever": 1.1577
+          "clever": 1.1577,
+          "kova": 1.1161
         },
         "optimized": {
           "dew": 1.1242,
@@ -3302,7 +3501,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.7229,
           "kujo": 1035.7736,
           "k1": 1.0038,
-          "clever": 1.137
+          "clever": 1.137,
+          "kova": 1.7136
         }
       },
       "buildMs": {
@@ -3317,7 +3517,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 5,
         "kujo": 31,
         "k1": 538,
-        "clever": 1132
+        "clever": 1132,
+        "kova": 29
       },
       "binKiB": {
         "dew": 190.2,
@@ -3331,7 +3532,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 45.3,
         "kujo": 0,
         "k1": 160.7,
-        "clever": 65.6
+        "clever": 65.6,
+        "kova": 216.2
       }
     },
     {
@@ -3353,7 +3555,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3157000,
             "kujo": 1527000000,
             "k1": 2564000,
-            "clever": 2817000
+            "clever": 2817000,
+            "kova": 3044000
           },
           "ratios": {
             "dew": 1.11,
@@ -3367,7 +3570,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.336,
             "kujo": 646.2124,
             "k1": 1.0851,
-            "clever": 1.1921
+            "clever": 1.1921,
+            "kova": 1.2882
           }
         },
         {
@@ -3385,7 +3589,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 675470,
             "kujo": 519491000,
             "k1": 411250,
-            "clever": 464070
+            "clever": 464070,
+            "kova": 487270
           },
           "ratios": {
             "dew": 1.0191,
@@ -3399,7 +3604,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.7693,
             "kujo": 1360.7434,
             "k1": 1.0772,
-            "clever": 1.2156
+            "clever": 1.2156,
+            "kova": 1.2763
           }
         },
         {
@@ -3417,7 +3623,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4676000,
             "kujo": 3388000000,
             "k1": 3309000,
-            "clever": 3362000
+            "clever": 3362000,
+            "kova": 4342000
           },
           "ratios": {
             "dew": 0.5464,
@@ -3431,7 +3638,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.4526,
             "kujo": 1052.5008,
             "k1": 1.028,
-            "clever": 1.0444
+            "clever": 1.0444,
+            "kova": 1.3489
           }
         },
         {
@@ -3449,7 +3657,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1087000,
             "kujo": 1573000000,
             "k1": 419560,
-            "clever": 659220
+            "clever": 659220,
+            "kova": 690160
           },
           "ratios": {
             "dew": 0.398,
@@ -3463,7 +3672,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.7522,
             "kujo": 3982.7826,
             "k1": 1.0623,
-            "clever": 1.6691
+            "clever": 1.6691,
+            "kova": 1.7475
           }
         },
         {
@@ -3481,7 +3691,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 123861000,
             "kujo": 38873000000,
             "k1": 65514000,
-            "clever": 77820000
+            "clever": 77820000,
+            "kova": 112881000
           },
           "ratios": {
             "dew": 0.4502,
@@ -3495,7 +3706,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.5244,
             "kujo": 478.4134,
             "k1": 0.8063,
-            "clever": 0.9577
+            "clever": 0.9577,
+            "kova": 1.3892
           }
         },
         {
@@ -3513,7 +3725,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1990000,
             "kujo": 920255000,
             "k1": 1300000,
-            "clever": 1784000
+            "clever": 1784000,
+            "kova": 1566000
           },
           "ratios": {
             "dew": 1.0339,
@@ -3527,7 +3740,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.3223,
             "kujo": 611.4651,
             "k1": 0.8638,
-            "clever": 1.1854
+            "clever": 1.1854,
+            "kova": 1.0405
           }
         },
         {
@@ -3545,7 +3759,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6498000,
             "kujo": 1815000000,
             "k1": 3399000,
-            "clever": 5246000
+            "clever": 5246000,
+            "kova": 5684000
           },
           "ratios": {
             "dew": 1.1972,
@@ -3559,7 +3774,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.118,
             "kujo": 591.5906,
             "k1": 1.1079,
-            "clever": 1.7099
+            "clever": 1.7099,
+            "kova": 1.8527
           }
         },
         {
@@ -3577,7 +3793,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 371190,
             "kujo": 201107000,
             "k1": 100890,
-            "clever": 215820
+            "clever": 215820,
+            "kova": 259040
           },
           "ratios": {
             "dew": 1.8508,
@@ -3591,7 +3808,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.5247,
             "kujo": 1909.6667,
             "k1": 0.958,
-            "clever": 2.0494
+            "clever": 2.0494,
+            "kova": 2.4598
           }
         }
       ],
@@ -3608,7 +3826,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.8583,
           "kujo": 1024.9774,
           "k1": 0.9928,
-          "clever": 1.3343
+          "clever": 1.3343,
+          "kova": 1.4993
         },
         "idiomatic": {
           "dew": 0.7561,
@@ -3622,7 +3841,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.5821,
           "kujo": 662.3775,
           "k1": 0.9991,
-          "clever": 1.1949
+          "clever": 1.1949,
+          "kova": 1.4542
         },
         "optimized": {
           "dew": 0.9386,
@@ -3636,7 +3856,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.1826,
           "kujo": 1586.0725,
           "k1": 0.9865,
-          "clever": 1.49
+          "clever": 1.49,
+          "kova": 1.5457
         }
       },
       "buildMs": {
@@ -3651,7 +3872,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 9,
         "kujo": 34,
         "k1": 408,
-        "clever": 1476
+        "clever": 1476,
+        "kova": 38
       },
       "binKiB": {
         "dew": 218.2,
@@ -3665,7 +3887,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 66,
         "kujo": 0,
         "k1": 176.3,
-        "clever": 100.5
+        "clever": 100.5,
+        "kova": 242.5
       }
     },
     {
@@ -3687,7 +3910,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4406000,
             "kujo": 1414000000,
             "k1": 3243000,
-            "clever": 4124000
+            "clever": 4124000,
+            "kova": 3708000
           },
           "ratios": {
             "dew": 0.5424,
@@ -3701,7 +3925,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.3032,
             "kujo": 418.2195,
             "k1": 0.9592,
-            "clever": 1.2198
+            "clever": 1.2198,
+            "kova": 1.0967
           }
         },
         {
@@ -3719,7 +3944,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 276340,
             "kujo": 187499000,
             "k1": 211840,
-            "clever": 195070
+            "clever": 195070,
+            "kova": 254250
           },
           "ratios": {
             "dew": 0.2435,
@@ -3733,7 +3959,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.3167,
             "kujo": 893.4054,
             "k1": 1.0094,
-            "clever": 0.9295
+            "clever": 0.9295,
+            "kova": 1.2115
           }
         },
         {
@@ -3751,7 +3978,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5133000,
             "kujo": 804509000,
             "k1": 1462000,
-            "clever": 1876000
+            "clever": 1876000,
+            "kova": 2468000
           },
           "ratios": {
             "dew": 0.1741,
@@ -3765,7 +3993,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.2715,
             "kujo": 512.7527,
             "k1": 0.9318,
-            "clever": 1.1957
+            "clever": 1.1957,
+            "kova": 1.573
           }
         },
         {
@@ -3783,7 +4012,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 40070,
             "kujo": 25095000,
             "k1": 18050,
-            "clever": 25060
+            "clever": 25060,
+            "kova": 30040
           },
           "ratios": {
             "dew": 1.0924,
@@ -3797,7 +4027,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.3148,
             "kujo": 1449.74,
             "k1": 1.0427,
-            "clever": 1.4477
+            "clever": 1.4477,
+            "kova": 1.7354
           }
         },
         {
@@ -3815,7 +4046,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 50932000,
             "kujo": 12360000000,
             "k1": 29628000,
-            "clever": 36480000
+            "clever": 36480000,
+            "kova": 36570000
           },
           "ratios": {
             "dew": 1.2275,
@@ -3829,7 +4061,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.7071,
             "kujo": 414.2785,
             "k1": 0.9931,
-            "clever": 1.2227
+            "clever": 1.2227,
+            "kova": 1.2257
           }
         },
         {
@@ -3847,7 +4080,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2541000,
             "kujo": 668761000,
             "k1": 1553000,
-            "clever": 1404000
+            "clever": 1404000,
+            "kova": 1538000
           },
           "ratios": {
             "dew": 0.9594,
@@ -3861,7 +4095,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.663,
             "kujo": 437.6708,
             "k1": 1.0164,
-            "clever": 0.9188
+            "clever": 0.9188,
+            "kova": 1.0065
           }
         },
         {
@@ -3879,7 +4114,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6152000,
             "kujo": 3011000000,
             "k1": 992320,
-            "clever": 2114000
+            "clever": 2114000,
+            "kova": 7949000
           },
           "ratios": {
             "dew": 1.005,
@@ -3893,7 +4129,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6.1336,
             "kujo": 3001.994,
             "k1": 0.9894,
-            "clever": 2.1077
+            "clever": 2.1077,
+            "kova": 7.9252
           }
         },
         {
@@ -3911,7 +4148,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2427000,
             "kujo": 350109000,
             "k1": 302550,
-            "clever": 358100
+            "clever": 358100,
+            "kova": 736750
           },
           "ratios": {
             "dew": 0.9909,
@@ -3925,7 +4163,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 7.2495,
             "kujo": 1045.7883,
             "k1": 0.9037,
-            "clever": 1.0697
+            "clever": 1.0697,
+            "kova": 2.2007
           }
         }
       ],
@@ -3942,7 +4181,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.5227,
           "kujo": 794.087,
           "k1": 0.9797,
-          "clever": 1.222
+          "clever": 1.222,
+          "kova": 1.724
         },
         "idiomatic": {
           "dew": 0.5842,
@@ -3956,7 +4196,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.5848,
           "kujo": 718.6271,
           "k1": 0.9681,
-          "clever": 1.3924
+          "clever": 1.3924,
+          "kova": 2.0233
         },
         "optimized": {
           "dew": 0.7091,
@@ -3970,7 +4211,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.4621,
           "kujo": 877.4705,
           "k1": 0.9916,
-          "clever": 1.0724
+          "clever": 1.0724,
+          "kova": 1.469
         }
       },
       "buildMs": {
@@ -3985,7 +4227,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 7,
         "kujo": 31,
         "k1": 435,
-        "clever": 1401
+        "clever": 1401,
+        "kova": 38
       },
       "binKiB": {
         "dew": 242.2,
@@ -3999,7 +4242,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 61.2,
         "kujo": 0,
         "k1": 170.6,
-        "clever": 72.3
+        "clever": 72.3,
+        "kova": 236
       }
     },
     {
@@ -4021,7 +4265,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4261000,
             "kujo": 7724000000,
             "k1": 1002000,
-            "clever": 1067000
+            "clever": 1067000,
+            "kova": 2264000
           },
           "ratios": {
             "dew": 1.1285,
@@ -4035,7 +4280,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4.244,
             "kujo": 7693.2271,
             "k1": 0.998,
-            "clever": 1.0627
+            "clever": 1.0627,
+            "kova": 2.255
           }
         },
         {
@@ -4053,7 +4299,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1834000,
             "kujo": 4728000000,
             "k1": 349140,
-            "clever": 732490
+            "clever": 732490,
+            "kova": 838860
           },
           "ratios": {
             "dew": 0.8242,
@@ -4067,7 +4314,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5.2039,
             "kujo": 13415.43,
             "k1": 0.9907,
-            "clever": 2.0784
+            "clever": 2.0784,
+            "kova": 2.3802
           }
         },
         {
@@ -4085,7 +4333,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 42628000,
             "kujo": 11616000000,
             "k1": 16260000,
-            "clever": 27913000
+            "clever": 27913000,
+            "kova": 27717000
           },
           "ratios": {
             "dew": 1.089,
@@ -4099,7 +4348,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.1981,
             "kujo": 871.4832,
             "k1": 1.2199,
-            "clever": 2.0942
+            "clever": 2.0942,
+            "kova": 2.0795
           }
         },
         {
@@ -4117,7 +4367,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 827330,
             "kujo": 1756000000,
             "k1": 123860,
-            "clever": 97080
+            "clever": 97080,
+            "kova": 367020
           },
           "ratios": {
             "dew": 0.5608,
@@ -4131,7 +4382,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 8.3341,
             "kujo": 17689.1307,
             "k1": 1.2477,
-            "clever": 0.9779
+            "clever": 0.9779,
+            "kova": 3.6972
           }
         },
         {
@@ -4149,7 +4401,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 191323000,
             "kujo": 2921000000,
             "k1": 1709000,
-            "clever": 2936000
+            "clever": 2936000,
+            "kova": 4662000
           },
           "ratios": {
             "dew": 1.5337,
@@ -4163,7 +4416,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 114.9778,
             "kujo": 1755.4087,
             "k1": 1.027,
-            "clever": 1.7644
+            "clever": 1.7644,
+            "kova": 2.8017
           }
         },
         {
@@ -4181,7 +4435,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 173431000,
             "kujo": 1635000000,
             "k1": 600310,
-            "clever": 1174000
+            "clever": 1174000,
+            "kova": 1130000
           },
           "ratios": {
             "dew": 1.0453,
@@ -4195,7 +4450,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 315.938,
             "kujo": 2978.4676,
             "k1": 1.0936,
-            "clever": 2.1387
+            "clever": 2.1387,
+            "kova": 2.0585
           }
         },
         {
@@ -4213,7 +4469,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2245000,
             "kujo": 4374000000,
             "k1": 1283000,
-            "clever": 1272000
+            "clever": 1272000,
+            "kova": 1770000
           },
           "ratios": {
             "dew": 0.5136,
@@ -4227,7 +4484,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.8018,
             "kujo": 3510.4334,
             "k1": 1.0297,
-            "clever": 1.0209
+            "clever": 1.0209,
+            "kova": 1.4205
           }
         },
         {
@@ -4245,7 +4503,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1446000,
             "kujo": 1476000000,
             "k1": 560960,
-            "clever": 789190
+            "clever": 789190,
+            "kova": 1051000
           },
           "ratios": {
             "dew": 1.1537,
@@ -4259,7 +4518,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.5693,
             "kujo": 2622.5547,
             "k1": 0.9967,
-            "clever": 1.4022
+            "clever": 1.4022,
+            "kova": 1.8674
           }
         }
       ],
@@ -4276,7 +4536,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 9.9873,
           "kujo": 4078.6542,
           "k1": 1.0713,
-          "clever": 1.4911
+          "clever": 1.4911,
+          "kova": 2.2389
         },
         "idiomatic": {
           "dew": 0.9919,
@@ -4290,7 +4551,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 7.2819,
           "kujo": 2535.2841,
           "k1": 1.0652,
-          "clever": 1.415
+          "clever": 1.415,
+          "kova": 2.0785
         },
         "optimized": {
           "dew": 0.8641,
@@ -4304,7 +4566,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 13.6978,
           "kujo": 6561.5604,
           "k1": 1.0774,
-          "clever": 1.5713
+          "clever": 1.5713,
+          "kova": 2.4117
         }
       },
       "buildMs": {
@@ -4319,7 +4582,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 20,
         "kujo": 36,
         "k1": 444,
-        "clever": 1488
+        "clever": 1488,
+        "kova": 35
       },
       "binKiB": {
         "dew": 202.2,
@@ -4333,7 +4597,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 95.2,
         "kujo": 0,
         "k1": 174.5,
-        "clever": 77.3
+        "clever": 77.3,
+        "kova": 232.1
       }
     },
     {
@@ -4355,7 +4620,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1383000,
             "kujo": 192444000,
             "k1": 770810,
-            "clever": 833370
+            "clever": 833370,
+            "kova": 1111000
           },
           "ratios": {
             "dew": 1.2177,
@@ -4369,7 +4635,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.6723,
             "kujo": 232.707,
             "k1": 0.9321,
-            "clever": 1.0077
+            "clever": 1.0077,
+            "kova": 1.3434
           }
         },
         {
@@ -4387,7 +4654,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 489460,
             "kujo": 64455000,
             "k1": 331650,
-            "clever": 355780
+            "clever": 355780,
+            "kova": 354480
           },
           "ratios": {
             "dew": 1.0766,
@@ -4401,7 +4669,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.4837,
             "kujo": 195.3774,
             "k1": 1.0053,
-            "clever": 1.0784
+            "clever": 1.0784,
+            "kova": 1.0745
           }
         },
         {
@@ -4419,7 +4688,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1918000,
             "kujo": 336568000,
             "k1": 525280,
-            "clever": 656570
+            "clever": 656570,
+            "kova": 1184000
           },
           "ratios": {
             "dew": 1.5885,
@@ -4433,7 +4703,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.6858,
             "kujo": 646.7735,
             "k1": 1.0094,
-            "clever": 1.2617
+            "clever": 1.2617,
+            "kova": 2.2753
           }
         },
         {
@@ -4451,7 +4722,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1124000,
             "kujo": 210429000,
             "k1": 414670,
-            "clever": 642960
+            "clever": 642960,
+            "kova": 639400
           },
           "ratios": {
             "dew": 1.2201,
@@ -4465,7 +4737,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.7014,
             "kujo": 505.7417,
             "k1": 0.9966,
-            "clever": 1.5453
+            "clever": 1.5453,
+            "kova": 1.5367
           }
         },
         {
@@ -4483,7 +4756,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5358000,
             "kujo": 967287000,
             "k1": 2303000,
-            "clever": 3488000
+            "clever": 3488000,
+            "kova": 3295000
           },
           "ratios": {
             "dew": 1.7335,
@@ -4497,7 +4771,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.6246,
             "kujo": 293.295,
             "k1": 0.6983,
-            "clever": 1.0576
+            "clever": 1.0576,
+            "kova": 0.9991
           }
         },
         {
@@ -4515,7 +4790,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 646060,
             "kujo": 416051000,
             "k1": 502380,
-            "clever": 542830
+            "clever": 542830,
+            "kova": 540460
           },
           "ratios": {
             "dew": 0.9928,
@@ -4529,7 +4805,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.2629,
             "kujo": 813.2985,
             "k1": 0.9821,
-            "clever": 1.0611
+            "clever": 1.0611,
+            "kova": 1.0565
           }
         },
         {
@@ -4547,7 +4824,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 10852000,
             "kujo": 1280000000,
             "k1": 6161000,
-            "clever": 5227000
+            "clever": 5227000,
+            "kova": 7129000
           },
           "ratios": {
             "dew": 1.0328,
@@ -4561,7 +4839,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.8909,
             "kujo": 223.0354,
             "k1": 1.0735,
-            "clever": 0.9108
+            "clever": 0.9108,
+            "kova": 1.2422
           }
         },
         {
@@ -4579,7 +4858,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1476000,
             "kujo": 129267000,
             "k1": 1006000,
-            "clever": 1215000
+            "clever": 1215000,
+            "kova": 1210000
           },
           "ratios": {
             "dew": 1.2109,
@@ -4593,7 +4873,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.4687,
             "kujo": 128.6239,
             "k1": 1.001,
-            "clever": 1.209
+            "clever": 1.209,
+            "kova": 1.204
           }
         }
       ],
@@ -4610,7 +4891,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.8559,
           "kujo": 316.9216,
           "k1": 0.9555,
-          "clever": 1.1278
+          "clever": 1.1278,
+          "kova": 1.2962
         },
         "idiomatic": {
           "dew": 1.3642,
@@ -4624,7 +4906,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.086,
           "kujo": 314.9996,
           "k1": 0.9164,
-          "clever": 1.052
+          "clever": 1.052,
+          "kova": 1.3956
         },
         "optimized": {
           "dew": 1.121,
@@ -4638,7 +4921,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 1.6512,
           "kujo": 318.8553,
           "k1": 0.9962,
-          "clever": 1.2092
+          "clever": 1.2092,
+          "kova": 1.2039
         }
       },
       "buildMs": {
@@ -4653,7 +4937,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 8,
         "kujo": 36,
         "k1": 471,
-        "clever": 1660
+        "clever": 1660,
+        "kova": 38
       },
       "binKiB": {
         "dew": 222.2,
@@ -4667,7 +4952,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 66.7,
         "kujo": 0,
         "k1": 187.2,
-        "clever": 94.8
+        "clever": 94.8,
+        "kova": 241.7
       }
     },
     {
@@ -4689,7 +4975,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 72059000,
             "kujo": 1118000000,
             "k1": 852390,
-            "clever": 967500
+            "clever": 967500,
+            "kova": 2891000
           },
           "ratios": {
             "dew": 1.309,
@@ -4703,7 +4990,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 124.6372,
             "kujo": 1933.7542,
             "k1": 1.4743,
-            "clever": 1.6734
+            "clever": 1.6734,
+            "kova": 5.0004
           }
         },
         {
@@ -4721,7 +5009,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1424000,
             "kujo": 395213000,
             "k1": 444640,
-            "clever": 723000
+            "clever": 723000,
+            "kova": 1472000
           },
           "ratios": {
             "dew": 1.854,
@@ -4735,7 +5024,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.5523,
             "kujo": 985.8882,
             "k1": 1.1092,
-            "clever": 1.8036
+            "clever": 1.8036,
+            "kova": 3.672
           }
         },
         {
@@ -4753,7 +5043,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 7708000,
             "kujo": 1981000000,
             "k1": 1579000,
-            "clever": 2118000
+            "clever": 2118000,
+            "kova": 5654000
           },
           "ratios": {
             "dew": 1.1826,
@@ -4767,7 +5058,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.6933,
             "kujo": 949.2094,
             "k1": 0.7566,
-            "clever": 1.0149
+            "clever": 1.0149,
+            "kova": 2.7092
           }
         },
         {
@@ -4785,7 +5077,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 5821000,
             "kujo": 1199000000,
             "k1": 979520,
-            "clever": 1811000
+            "clever": 1811000,
+            "kova": 3745000
           },
           "ratios": {
             "dew": 2.0999,
@@ -4799,7 +5092,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6.5436,
             "kujo": 1347.8422,
             "k1": 1.1011,
-            "clever": 2.0358
+            "clever": 2.0358,
+            "kova": 4.2099
           }
         },
         {
@@ -4817,7 +5111,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 237126000,
             "kujo": 5138000000,
             "k1": 732920,
-            "clever": 1960000
+            "clever": 1960000,
+            "kova": 6972000
           },
           "ratios": {
             "dew": 1.7602,
@@ -4831,7 +5126,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 323.0511,
             "kujo": 6999.8093,
             "k1": 0.9985,
-            "clever": 2.6702
+            "clever": 2.6702,
+            "kova": 9.4984
           }
         },
         {
@@ -4849,7 +5145,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 165926000,
             "kujo": 808444000,
             "k1": 541640,
-            "clever": 784450
+            "clever": 784450,
+            "kova": 1404000
           },
           "ratios": {
             "dew": 1.3263,
@@ -4863,7 +5160,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 295.2525,
             "kujo": 1438.5636,
             "k1": 0.9638,
-            "clever": 1.3959
+            "clever": 1.3959,
+            "kova": 2.4983
           }
         },
         {
@@ -4881,7 +5179,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 257708000,
             "kujo": 3758000000,
             "k1": 1283000,
-            "clever": 1302000
+            "clever": 1302000,
+            "kova": 7323000
           },
           "ratios": {
             "dew": 0.8201,
@@ -4895,7 +5194,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 211.4094,
             "kujo": 3082.8548,
             "k1": 1.0525,
-            "clever": 1.0681
+            "clever": 1.0681,
+            "kova": 6.0074
           }
         },
         {
@@ -4913,7 +5213,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 257505000,
             "kujo": 2477000000,
             "k1": 886690,
-            "clever": 978060
+            "clever": 978060,
+            "kova": 2342000
           },
           "ratios": {
             "dew": 1.0328,
@@ -4927,7 +5228,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 279.2442,
             "kujo": 2686.114,
             "k1": 0.9615,
-            "clever": 1.0606
+            "clever": 1.0606,
+            "kova": 2.5397
           }
         }
       ],
@@ -4944,7 +5246,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 52.7831,
           "kujo": 1943.3022,
           "k1": 1.036,
-          "clever": 1.5051
+          "clever": 1.5051,
+          "kova": 4.0735
         },
         "idiomatic": {
           "dew": 1.2226,
@@ -4958,7 +5261,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 74.8798,
           "kujo": 2508.7111,
           "k1": 1.0405,
-          "clever": 1.4835
+          "clever": 1.4835,
+          "kova": 5.2729
         },
         "optimized": {
           "dew": 1.5196,
@@ -4972,7 +5276,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 37.2071,
           "kujo": 1505.3242,
           "k1": 1.0314,
-          "clever": 1.5269
+          "clever": 1.5269,
+          "kova": 3.147
         }
       },
       "buildMs": {
@@ -4987,7 +5292,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 17,
         "kujo": 31,
         "k1": 442,
-        "clever": 2225
+        "clever": 2225,
+        "kova": 61
       },
       "binKiB": {
         "dew": 242.2,
@@ -5001,7 +5307,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 112.4,
         "kujo": 0,
         "k1": 207.7,
-        "clever": 99.8
+        "clever": 99.8,
+        "kova": 306
       }
     },
     {
@@ -5023,7 +5330,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2403000,
             "kujo": 6397000000,
             "k1": 301780,
-            "clever": 375140
+            "clever": 375140,
+            "kova": 1702000
           },
           "ratios": {
             "dew": 2.174,
@@ -5037,7 +5345,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 8.2081,
             "kujo": 21850.6627,
             "k1": 1.0308,
-            "clever": 1.2814
+            "clever": 1.2814,
+            "kova": 5.8136
           }
         },
         {
@@ -5055,7 +5364,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1281000,
             "kujo": 1305000000,
             "k1": 84520,
-            "clever": 100680
+            "clever": 100680,
+            "kova": 489840
           },
           "ratios": {
             "dew": 1.4602,
@@ -5069,7 +5379,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 17.686,
             "kujo": 18017.3961,
             "k1": 1.1669,
-            "clever": 1.39
+            "clever": 1.39,
+            "kova": 6.7629
           }
         },
         {
@@ -5087,7 +5398,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 9072000,
             "kujo": 1242000000,
             "k1": 4059000,
-            "clever": 4597000
+            "clever": 4597000,
+            "kova": 6216000
           },
           "ratios": {
             "dew": 1.7559,
@@ -5101,7 +5413,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.2035,
             "kujo": 301.676,
             "k1": 0.9859,
-            "clever": 1.1166
+            "clever": 1.1166,
+            "kova": 1.5098
           }
         },
         {
@@ -5119,7 +5432,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 6058000,
             "kujo": 559936000,
             "k1": 3522000,
-            "clever": 3118000
+            "clever": 3118000,
+            "kova": 4872000
           },
           "ratios": {
             "dew": 1.1512,
@@ -5133,7 +5447,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.7118,
             "kujo": 158.2187,
             "k1": 0.9952,
-            "clever": 0.881
+            "clever": 0.881,
+            "kova": 1.3767
           }
         },
         {
@@ -5151,7 +5466,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4170000,
             "kujo": 2762000000,
             "k1": 1276000,
-            "clever": 1376000
+            "clever": 1376000,
+            "kova": 2126000
           },
           "ratios": {
             "dew": 1.0806,
@@ -5165,7 +5481,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.328,
             "kujo": 2204.3097,
             "k1": 1.0184,
-            "clever": 1.0982
+            "clever": 1.0982,
+            "kova": 1.6967
           }
         },
         {
@@ -5183,7 +5500,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2849000,
             "kujo": 2480000000,
             "k1": 831310,
-            "clever": 846080
+            "clever": 846080,
+            "kova": 1686000
           },
           "ratios": {
             "dew": 1.2316,
@@ -5197,7 +5515,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.4266,
             "kujo": 2982.7769,
             "k1": 0.9998,
-            "clever": 1.0176
+            "clever": 1.0176,
+            "kova": 2.0278
           }
         },
         {
@@ -5215,7 +5534,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1661000,
             "kujo": 170826000,
             "k1": 782750,
-            "clever": 1306000
+            "clever": 1306000,
+            "kova": 1343000
           },
           "ratios": {
             "dew": 0.9099,
@@ -5229,7 +5549,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.1607,
             "kujo": 119.3753,
             "k1": 0.547,
-            "clever": 0.9126
+            "clever": 0.9126,
+            "kova": 0.9385
           }
         },
         {
@@ -5247,7 +5568,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1035000,
             "kujo": 125571000,
             "k1": 708290,
-            "clever": 840140
+            "clever": 840140,
+            "kova": 923360
           },
           "ratios": {
             "dew": 1.0184,
@@ -5261,7 +5583,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.1855,
             "kujo": 143.8335,
             "k1": 0.8113,
-            "clever": 0.9623
+            "clever": 0.9623,
+            "kova": 1.0576
           }
         }
       ],
@@ -5278,7 +5601,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 3.1029,
           "kujo": 1098.5704,
           "k1": 0.9244,
-          "clever": 1.0701
+          "clever": 1.0701,
+          "kova": 2.0217
         },
         "idiomatic": {
           "dew": 1.3919,
@@ -5292,7 +5616,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 2.8911,
           "kujo": 1147.62,
           "k1": 0.8674,
-          "clever": 1.0943
+          "clever": 1.0943,
+          "kova": 1.9335
         },
         "optimized": {
           "dew": 1.205,
@@ -5306,7 +5631,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 3.3301,
           "kujo": 1051.6172,
           "k1": 0.9852,
-          "clever": 1.0465
+          "clever": 1.0465,
+          "kova": 2.1139
         }
       },
       "buildMs": {
@@ -5321,7 +5647,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 22,
         "kujo": 37,
         "k1": 446,
-        "clever": 5814
+        "clever": 5814,
+        "kova": 44
       },
       "binKiB": {
         "dew": 238.2,
@@ -5335,7 +5662,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 115.3,
         "kujo": 0,
         "k1": 177.9,
-        "clever": 96.3
+        "clever": 96.3,
+        "kova": 262
       }
     },
     {
@@ -5357,7 +5685,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3552000,
             "kujo": 447016000,
             "k1": 829580,
-            "clever": 917400
+            "clever": 917400,
+            "kova": 1915000
           },
           "ratios": {
             "dew": 1.5675,
@@ -5371,7 +5700,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 4.6476,
             "kujo": 584.8928,
             "k1": 1.0855,
-            "clever": 1.2004
+            "clever": 1.2004,
+            "kova": 2.5057
           }
         },
         {
@@ -5389,7 +5719,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1449000,
             "kujo": 366682000,
             "k1": 710250,
-            "clever": 745780
+            "clever": 745780,
+            "kova": 1335000
           },
           "ratios": {
             "dew": 1.7591,
@@ -5403,7 +5734,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2.0944,
             "kujo": 530.0022,
             "k1": 1.0266,
-            "clever": 1.078
+            "clever": 1.078,
+            "kova": 1.9296
           }
         },
         {
@@ -5421,7 +5753,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3114000,
             "kujo": 118917000,
             "k1": 974080,
-            "clever": 599500
+            "clever": 599500,
+            "kova": 941060
           },
           "ratios": {
             "dew": 1.5364,
@@ -5435,7 +5768,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3.941,
             "kujo": 150.4974,
             "k1": 1.2328,
-            "clever": 0.7587
+            "clever": 0.7587,
+            "kova": 1.191
           }
         },
         {
@@ -5453,7 +5787,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 688450,
             "kujo": 96124000,
             "k1": 372390,
-            "clever": 530090
+            "clever": 530090,
+            "kova": 668860
           },
           "ratios": {
             "dew": 1.5068,
@@ -5467,7 +5802,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.8726,
             "kujo": 261.4552,
             "k1": 1.0129,
-            "clever": 1.4418
+            "clever": 1.4418,
+            "kova": 1.8193
           }
         },
         {
@@ -5485,7 +5821,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 139594000,
             "kujo": 960488000,
             "k1": 1245000,
-            "clever": 1867000
+            "clever": 1867000,
+            "kova": 1734000
           },
           "ratios": {
             "dew": 1.2924,
@@ -5499,7 +5836,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 104.4084,
             "kujo": 718.3904,
             "k1": 0.9312,
-            "clever": 1.3964
+            "clever": 1.3964,
+            "kova": 1.2969
           }
         },
         {
@@ -5517,7 +5855,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 154743000,
             "kujo": 937276000,
             "k1": 926910,
-            "clever": 1469000
+            "clever": 1469000,
+            "kova": 1545000
           },
           "ratios": {
             "dew": 1.2075,
@@ -5531,7 +5870,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 163.1863,
             "kujo": 988.4167,
             "k1": 0.9775,
-            "clever": 1.5492
+            "clever": 1.5492,
+            "kova": 1.6293
           }
         },
         {
@@ -5549,7 +5889,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 3113000,
             "kujo": 176347000,
             "k1": 2935000,
-            "clever": 2971000
+            "clever": 2971000,
+            "kova": 3031000
           },
           "ratios": {
             "dew": 1.1216,
@@ -5563,7 +5904,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.0599,
             "kujo": 60.0432,
             "k1": 0.9993,
-            "clever": 1.0116
+            "clever": 1.0116,
+            "kova": 1.032
           }
         },
         {
@@ -5581,7 +5923,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 2002000,
             "kujo": 54031000,
             "k1": 1078000,
-            "clever": 1089000
+            "clever": 1089000,
+            "kova": 1623000
           },
           "ratios": {
             "dew": 1.0019,
@@ -5595,7 +5938,8 @@ export const BENCHMARKS: BenchmarkDataset = {
             "ultra": 1.8554,
             "kujo": 50.0751,
             "k1": 0.9991,
-            "clever": 1.0093
+            "clever": 1.0093,
+            "kova": 1.5042
           }
         }
       ],
@@ -5612,7 +5956,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 6.276,
           "kujo": 267.275,
           "k1": 1.0298,
-          "clever": 1.1531
+          "clever": 1.1531,
+          "kova": 1.556
         },
         "idiomatic": {
           "dew": 1.3669,
@@ -5626,7 +5971,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 6.7098,
           "kujo": 248.2318,
           "k1": 1.0564,
-          "clever": 1.065
+          "clever": 1.065,
+          "kova": 1.4137
         },
         "optimized": {
           "dew": 1.3382,
@@ -5640,7 +5986,8 @@ export const BENCHMARKS: BenchmarkDataset = {
           "ultra": 5.8702,
           "kujo": 287.7791,
           "k1": 1.0039,
-          "clever": 1.2486
+          "clever": 1.2486,
+          "kova": 1.7127
         }
       },
       "buildMs": {
@@ -5655,7 +6002,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 17,
         "kujo": 31,
         "k1": 380,
-        "clever": 1603
+        "clever": 1603,
+        "kova": 69
       },
       "binKiB": {
         "dew": 278.2,
@@ -5669,7 +6017,8 @@ export const BENCHMARKS: BenchmarkDataset = {
         "ultra": 129.3,
         "kujo": 0,
         "k1": 188.6,
-        "clever": 135.6
+        "clever": 135.6,
+        "kova": 289.1
       }
     }
   ]
@@ -5684,7 +6033,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
   "unsupportedLangs": {
     "kujo": "Not benchmarked on macOS arm64",
     "k1": "Not benchmarked on macOS arm64",
-    "clever": "Not benchmarked on macOS arm64"
+    "clever": "Not benchmarked on macOS arm64",
+    "kova": "Not benchmarked on macOS arm64"
   },
   "notes": [
     "Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)",
@@ -5703,7 +6053,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "ultra": 4.3579,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "idiomatic": {
       "dew": 0.999,
@@ -5717,7 +6068,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "ultra": 4.1386,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "optimized": {
       "dew": 1.1071,
@@ -5731,7 +6083,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "ultra": 4.6,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     }
   },
   "buildSummary": {
@@ -5747,7 +6100,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "ultra": 8,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "medianBinKiB": {
       "dew": 508.2,
@@ -5761,7 +6115,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
       "ultra": 65.8,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "selfHost": [
       {
@@ -5811,7 +6166,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 912500000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9815,
@@ -5825,7 +6181,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 352.1806,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -5843,7 +6200,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 890587000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.8668,
@@ -5857,7 +6215,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 745.8853,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -5875,7 +6234,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 604274000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5257,
@@ -5889,7 +6249,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 46.5722,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -5907,7 +6268,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 63427000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.5135,
@@ -5921,7 +6283,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 123.8349,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -5939,7 +6302,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 59288000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5016,
@@ -5953,7 +6317,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 37.9565,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -5971,7 +6336,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 53360000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 3.1561,
@@ -5985,7 +6351,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 507.369,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6003,7 +6370,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1347000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0255,
@@ -6017,7 +6385,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 186.6168,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6035,7 +6404,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1246000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.9052,
@@ -6049,7 +6419,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 952.5994,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6067,7 +6438,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 130433000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.948,
@@ -6081,7 +6453,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 269.9191,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6099,7 +6472,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 74798000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4617,
@@ -6113,7 +6487,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 274.2868,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -6130,7 +6505,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 228.261,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.7588,
@@ -6144,7 +6520,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 125.6818,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.9011,
@@ -6158,7 +6535,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 414.5633,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -6173,7 +6551,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 16,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 484.1,
@@ -6187,7 +6566,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 114.2,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -6209,7 +6589,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1940000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.731,
@@ -6223,7 +6604,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.8762,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6241,7 +6623,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 762420,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7435,
@@ -6255,7 +6638,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.4218,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6273,7 +6657,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2185000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9003,
@@ -6287,7 +6672,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.83,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6305,7 +6691,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1318000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3923,
@@ -6319,7 +6706,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.7955,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6337,7 +6725,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 7075000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2676,
@@ -6351,7 +6740,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.4441,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6369,7 +6759,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3369000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.381,
@@ -6383,7 +6774,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.4076,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6401,7 +6793,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 9374000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2127,
@@ -6415,7 +6808,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 68.8253,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6433,7 +6827,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3979000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9464,
@@ -6447,7 +6842,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 52.0335,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -6464,7 +6860,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 5.656,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.0029,
@@ -6478,7 +6875,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 5.6927,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.2358,
@@ -6492,7 +6890,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 5.6196,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -6507,7 +6906,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 16,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -6521,7 +6921,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 114,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -6543,7 +6944,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 206320,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0783,
@@ -6557,7 +6959,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.3824,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6575,7 +6978,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 175210,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.7964,
@@ -6589,7 +6993,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.2469,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6607,7 +7012,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 875470,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.5906,
@@ -6621,7 +7027,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.9183,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6639,7 +7046,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 700680,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4764,
@@ -6653,7 +7061,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6434,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6671,7 +7080,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 426730,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1587,
@@ -6685,7 +7095,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6006,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6703,7 +7114,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 286190,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0185,
@@ -6717,7 +7129,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.214,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6735,7 +7148,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 464480,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2079,
@@ -6749,7 +7163,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5391,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6767,7 +7182,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 273000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2723,
@@ -6781,7 +7197,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.121,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6799,7 +7216,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 699370,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1511,
@@ -6813,7 +7231,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4077,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6831,7 +7250,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 587250,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2122,
@@ -6845,7 +7265,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5632,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -6862,7 +7283,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.5342,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2254,
@@ -6876,7 +7298,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.5586,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.3303,
@@ -6890,7 +7313,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.5102,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -6905,7 +7329,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 8,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 516.5,
@@ -6919,7 +7344,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 65.5,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -6941,7 +7367,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5442000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.261,
@@ -6955,7 +7382,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2246,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -6973,7 +7401,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 825340,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.9698,
@@ -6987,7 +7416,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4646,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7005,7 +7435,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5397000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.2286,
@@ -7019,7 +7450,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2288,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7037,7 +7469,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 499970,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.0686,
@@ -7051,7 +7484,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.3528,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7069,7 +7503,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 8253000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0531,
@@ -7083,7 +7518,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.0515,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7101,7 +7537,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 8408000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5464,
@@ -7115,7 +7552,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5.2616,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7133,7 +7571,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6835000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7506,
@@ -7147,7 +7586,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.0662,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7165,7 +7605,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6865000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 3.0957,
@@ -7179,7 +7620,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 15.3779,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -7196,7 +7638,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.1874,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.466,
@@ -7210,7 +7653,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.3447,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.6203,
@@ -7224,7 +7668,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 3.5583,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -7239,7 +7684,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 598.3,
@@ -7253,7 +7699,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 65.8,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -7275,7 +7722,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1256000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3176,
@@ -7289,7 +7737,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.0605,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7307,7 +7756,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1031000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5975,
@@ -7321,7 +7771,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.4465,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7339,7 +7790,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3292000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.3567,
@@ -7353,7 +7805,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2371,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7371,7 +7824,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 384920,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2747,
@@ -7385,7 +7839,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5639,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7403,7 +7858,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 799830,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4357,
@@ -7417,7 +7873,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.9209,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7435,7 +7892,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 577200,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2205,
@@ -7449,7 +7907,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.7944,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -7466,7 +7925,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.7965,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.8771,
@@ -7480,7 +7940,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.6981,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.976,
@@ -7494,7 +7955,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.9006,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -7509,7 +7971,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 532.9,
@@ -7523,7 +7986,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 49.3,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -7545,7 +8009,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3248000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4744,
@@ -7559,7 +8024,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4845,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7577,7 +8043,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1443000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.1608,
@@ -7591,7 +8058,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2146,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7609,7 +8077,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1204000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.8095,
@@ -7623,7 +8092,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.9184,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7641,7 +8111,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 255990,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.892,
@@ -7655,7 +8126,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.299,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7673,7 +8145,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5780000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3408,
@@ -7687,7 +8160,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.3671,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7705,7 +8179,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4069000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.521,
@@ -7719,7 +8194,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.9376,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7737,7 +8213,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 727360,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.0101,
@@ -7751,7 +8228,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.0857,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7769,7 +8247,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1243000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.0502,
@@ -7783,7 +8262,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.3618,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7801,7 +8281,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2826000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6385,
@@ -7815,7 +8296,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.177,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -7832,7 +8314,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.5598,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.3576,
@@ -7846,7 +8329,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.7809,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.269,
@@ -7860,7 +8344,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.1965,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -7875,7 +8360,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 516.9,
@@ -7889,7 +8375,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 65.7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -7911,7 +8398,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 31557000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.5205,
@@ -7925,7 +8413,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 228.2769,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7943,7 +8432,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 29533000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.867,
@@ -7957,7 +8447,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 228.2656,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -7975,7 +8466,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1808000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0297,
@@ -7989,7 +8481,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6.7302,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8007,7 +8500,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1273000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0617,
@@ -8021,7 +8515,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6.4906,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8039,7 +8534,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 409840,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.3844,
@@ -8053,7 +8549,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 0.908,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8071,7 +8568,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 206780,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.998,
@@ -8085,7 +8583,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6917,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8103,7 +8602,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 196715000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0444,
@@ -8117,7 +8617,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 45.9722,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8135,7 +8636,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6613000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6351,
@@ -8149,7 +8651,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5.0908,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -8166,7 +8669,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 13.0051,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.8904,
@@ -8180,7 +8684,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 15.9136,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.3411,
@@ -8194,7 +8699,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 10.6282,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -8209,7 +8715,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 12,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -8223,7 +8730,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 81.7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -8245,7 +8753,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2648000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9573,
@@ -8259,7 +8768,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.0099,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8277,7 +8787,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 482730,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0413,
@@ -8291,7 +8802,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5018,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8309,7 +8821,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 375310,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0003,
@@ -8323,7 +8836,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5.2293,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8341,7 +8855,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 118340,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0025,
@@ -8355,7 +8870,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6514,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8373,7 +8889,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1452000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2615,
@@ -8387,7 +8904,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.1335,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8405,7 +8923,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1358000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2741,
@@ -8419,7 +8938,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4516,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8437,7 +8957,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 343060,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4041,
@@ -8451,7 +8972,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5615,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8469,7 +8991,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 199130,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.0475,
@@ -8483,7 +9006,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.7657,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -8500,7 +9024,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.7624,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.1412,
@@ -8514,7 +9039,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.7485,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.2846,
@@ -8528,7 +9054,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.7764,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -8543,7 +9070,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 5,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 467.8,
@@ -8557,7 +9085,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 49.3,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -8579,7 +9108,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 501740,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.1645,
@@ -8593,7 +9123,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.3541,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8611,7 +9142,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 357380,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.789,
@@ -8625,7 +9157,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5.5771,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8643,7 +9176,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1140000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0266,
@@ -8657,7 +9191,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3.1346,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8675,7 +9210,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 20160,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9292,
@@ -8689,7 +9225,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.0815,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8707,7 +9244,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 44089000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3064,
@@ -8721,7 +9259,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.3155,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8739,7 +9278,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2640000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1324,
@@ -8753,7 +9293,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2441,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8771,7 +9312,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3391000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3726,
@@ -8785,7 +9327,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.2804,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8803,7 +9346,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2222000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6746,
@@ -8817,7 +9361,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.3279,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -8834,7 +9379,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.9652,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.7418,
@@ -8848,7 +9394,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.889,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.1862,
@@ -8862,7 +9409,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.0444,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -8877,7 +9425,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 467.8,
@@ -8891,7 +9440,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 49.4,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -8913,7 +9463,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3637000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1294,
@@ -8927,7 +9478,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2063,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8945,7 +9497,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 841900,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9045,
@@ -8959,7 +9512,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4566,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -8977,7 +9531,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4630000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6311,
@@ -8991,7 +9546,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3.5588,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9009,7 +9565,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 678320,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5866,
@@ -9023,7 +9580,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.0169,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9041,7 +9599,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 135334000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7377,
@@ -9055,7 +9614,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6248,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9073,7 +9633,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2311000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.2772,
@@ -9087,7 +9648,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6402,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9105,7 +9667,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 7313000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.931,
@@ -9119,7 +9682,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.3462,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9137,7 +9701,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 381600,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9958,
@@ -9151,7 +9716,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.523,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -9168,7 +9734,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.8195,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2728,
@@ -9182,7 +9749,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.0113,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.6186,
@@ -9196,7 +9764,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.6459,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -9211,7 +9780,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 500.3,
@@ -9225,7 +9795,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 65.7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -9247,7 +9818,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4711000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.4881,
@@ -9261,7 +9833,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.2329,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9279,7 +9852,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 247570,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5896,
@@ -9293,7 +9867,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.181,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9311,7 +9886,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 8005000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.2014,
@@ -9325,7 +9901,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3.1466,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9343,7 +9920,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 70580,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.748,
@@ -9357,7 +9935,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.4196,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9375,7 +9954,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 53876000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2958,
@@ -9389,7 +9969,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6057,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9407,7 +9988,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2935000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.503,
@@ -9421,7 +10003,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.9158,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9439,7 +10022,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4902000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1521,
@@ -9453,7 +10037,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.4053,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9471,7 +10056,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2305000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.9665,
@@ -9485,7 +10071,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.6566,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -9502,7 +10089,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.1026,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.6189,
@@ -9516,7 +10104,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.9674,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.8127,
@@ -9530,7 +10119,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.247,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -9545,7 +10135,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 565.4,
@@ -9559,7 +10150,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 65.7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -9581,7 +10173,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2154000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5071,
@@ -9595,7 +10188,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 0.7121,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9613,7 +10207,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1082000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7975,
@@ -9627,7 +10222,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.8992,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9645,7 +10241,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 34966000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0309,
@@ -9659,7 +10256,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.2537,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9677,7 +10275,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 517310,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5236,
@@ -9691,7 +10290,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.9521,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9709,7 +10309,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 209204000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3219,
@@ -9723,7 +10324,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 78.9449,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9741,7 +10343,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 189791000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.2017,
@@ -9755,7 +10358,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 212.204,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9773,7 +10377,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2505000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5206,
@@ -9787,7 +10392,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6362,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9805,7 +10411,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1165000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3352,
@@ -9819,7 +10426,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.9553,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -9836,7 +10444,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 4.8748,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.7745,
@@ -9850,7 +10459,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 3.7945,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.5791,
@@ -9864,7 +10474,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 6.2627,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -9879,7 +10490,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 15,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 467.7,
@@ -9893,7 +10505,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 97.9,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -9915,7 +10528,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 965840,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0429,
@@ -9929,7 +10543,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.0167,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9947,7 +10562,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 308410,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2079,
@@ -9961,7 +10577,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.138,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -9979,7 +10596,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1513000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.466,
@@ -9993,7 +10611,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.4284,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10011,7 +10630,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1036000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3113,
@@ -10025,7 +10645,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.0688,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10043,7 +10664,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5570000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.0399,
@@ -10057,7 +10679,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4238,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10075,7 +10698,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 803860,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9337,
@@ -10089,7 +10713,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.3066,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10107,7 +10732,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 9605000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1408,
@@ -10121,7 +10747,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4293,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10139,7 +10766,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1358000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2082,
@@ -10153,7 +10781,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.1402,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -10170,7 +10799,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.4314,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.3734,
@@ -10184,7 +10814,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.4972,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.1562,
@@ -10198,7 +10829,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 1.3685,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -10213,7 +10845,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 8,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 500.1,
@@ -10227,7 +10860,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 65.6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -10249,7 +10883,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 80774000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.7274,
@@ -10263,7 +10898,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 185.9738,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10281,7 +10917,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1275000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6604,
@@ -10295,7 +10932,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2.8564,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10313,7 +10951,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6609000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.4244,
@@ -10327,7 +10966,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5.6778,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10345,7 +10985,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5504000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.7681,
@@ -10359,7 +11000,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.7986,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10377,7 +11019,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 277013000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2424,
@@ -10391,7 +11034,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 215.9104,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10409,7 +11053,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 197072000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0602,
@@ -10423,7 +11068,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 227.4188,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10441,7 +11087,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 269716000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0872,
@@ -10455,7 +11102,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 180.896,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10473,7 +11121,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 269034000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1279,
@@ -10487,7 +11136,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 189.0611,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -10504,7 +11154,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 47.1207,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.5422,
@@ -10518,7 +11169,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 80.1371,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.3688,
@@ -10532,7 +11184,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 27.7071,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -10547,7 +11200,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 16,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 516.2,
@@ -10561,7 +11215,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 114.5,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -10583,7 +11238,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1608000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.9866,
@@ -10597,7 +11253,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.962,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10615,7 +11272,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 863510,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 3.4855,
@@ -10629,7 +11287,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 5.566,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10647,7 +11306,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 8850000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2179,
@@ -10661,7 +11321,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.6153,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10679,7 +11340,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 6170000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3052,
@@ -10693,7 +11355,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5437,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10711,7 +11374,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4596000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6517,
@@ -10725,7 +11389,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.5868,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10743,7 +11408,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3007000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3042,
@@ -10757,7 +11423,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 3.6685,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10775,7 +11442,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1592000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9188,
@@ -10789,7 +11457,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.0173,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10807,7 +11476,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1076000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2147,
@@ -10821,7 +11491,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.1775,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -10838,7 +11509,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.4706,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.3843,
@@ -10852,7 +11524,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.473,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.6385,
@@ -10866,7 +11539,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 2.4682,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -10881,7 +11555,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 17,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 516.1,
@@ -10895,7 +11570,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 114.2,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -10917,7 +11593,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4536000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.8903,
@@ -10931,7 +11608,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4.4039,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10949,7 +11627,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1333000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.654,
@@ -10963,7 +11642,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.4582,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -10981,7 +11661,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1369000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.942,
@@ -10995,7 +11676,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5412,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11013,7 +11695,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 686470,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.7602,
@@ -11027,7 +11710,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.7976,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11045,7 +11729,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 160397000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0567,
@@ -11059,7 +11744,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 57.926,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11077,7 +11763,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 167727000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1301,
@@ -11091,7 +11778,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 71.1009,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11109,7 +11797,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 4217000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0697,
@@ -11123,7 +11812,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.1665,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11141,7 +11831,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 2448000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1982,
@@ -11155,7 +11846,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
             "ultra": 1.5804,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -11172,7 +11864,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 4.3785,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.1911,
@@ -11186,7 +11879,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 4.6277,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.4091,
@@ -11200,7 +11894,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
           "ultra": 4.1427,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -11215,7 +11910,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 18,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 580.8,
@@ -11229,7 +11925,8 @@ export const BENCHMARKS_AARCH64: BenchmarkDataset = {
         "ultra": 130.8,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     }
   ]
@@ -11246,7 +11943,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
     "faun": "No RISC-V 64 target",
     "kujo": "No RISC-V 64 binary",
     "k1": "No RISC-V 64 target",
-    "clever": "No RISC-V 64 target"
+    "clever": "No RISC-V 64 target",
+    "kova": "No RISC-V 64 target"
   },
   "notes": [
     "VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit",
@@ -11265,7 +11963,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "ultra": 8.3142,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "idiomatic": {
       "dew": 1.1075,
@@ -11279,7 +11978,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "ultra": 8.2625,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "optimized": {
       "dew": 0.7381,
@@ -11293,7 +11993,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "ultra": 8.3686,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     }
   },
   "buildSummary": {
@@ -11309,7 +12010,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "ultra": 6.5,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "medianBinKiB": {
       "dew": 272,
@@ -11323,7 +12025,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       "ultra": 92.4,
       "kujo": null,
       "k1": null,
-      "clever": null
+      "clever": null,
+      "kova": null
     },
     "selfHost": [
       {
@@ -11373,7 +12076,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15318000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.257,
@@ -11387,7 +12091,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 219.8998,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11405,7 +12110,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15270000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5663,
@@ -11419,7 +12125,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 218.8432,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11437,7 +12144,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15815000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9979,
@@ -11451,7 +12159,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 160.272,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11469,7 +12178,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1452000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7805,
@@ -11483,7 +12193,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 148.6486,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11501,7 +12212,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1775000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9441,
@@ -11515,7 +12227,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 55.7055,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11533,7 +12246,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1774000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.173,
@@ -11547,7 +12261,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 55.6392,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11565,7 +12280,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 17846000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9766,
@@ -11579,7 +12295,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 65.2567,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11597,7 +12314,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14685000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.2047,
@@ -11611,7 +12329,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 53.7017,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11629,7 +12348,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2657000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9904,
@@ -11643,7 +12363,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 219.6412,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11661,7 +12382,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1426000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8188,
@@ -11675,7 +12397,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 117.861,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -11692,7 +12415,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 112.4178,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.0275,
@@ -11706,7 +12430,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 122.9883,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.4184,
@@ -11720,7 +12445,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 102.7559,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -11735,7 +12461,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 15,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 258,
@@ -11749,7 +12476,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 134.5,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -11771,7 +12499,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 38115000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8437,
@@ -11785,7 +12514,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.8204,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11803,7 +12533,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 41810000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.4269,
@@ -11817,7 +12548,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.7917,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11835,7 +12567,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 117946000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7544,
@@ -11849,7 +12582,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14.3696,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11867,7 +12601,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 192378000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8245,
@@ -11881,7 +12616,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 25.2863,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11899,7 +12635,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 288316000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7329,
@@ -11913,7 +12650,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 25.4854,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11931,7 +12669,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 138532000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.63,
@@ -11945,7 +12684,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 12.2432,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11963,7 +12703,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 247610000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1558,
@@ -11977,7 +12718,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 97.9083,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -11995,7 +12737,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 102366000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7367,
@@ -12009,7 +12752,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 30.7037,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -12026,7 +12770,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 16.2383,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.8569,
@@ -12040,7 +12785,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 15.9838,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.6358,
@@ -12054,7 +12800,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 16.4968,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -12069,7 +12816,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 15,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 222,
@@ -12083,7 +12831,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 175.5,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -12105,7 +12854,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6881000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1131,
@@ -12119,7 +12869,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.04,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12137,7 +12888,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5048000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7338,
@@ -12151,7 +12903,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.1626,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12169,7 +12922,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 29118000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7849,
@@ -12183,7 +12937,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.9078,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12201,7 +12956,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 17735000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7905,
@@ -12215,7 +12971,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.9892,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12233,7 +12990,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14831000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.18,
@@ -12247,7 +13005,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6.3272,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12265,7 +13024,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14305000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6912,
@@ -12279,7 +13039,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6.2659,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12297,7 +13058,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 13419000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3274,
@@ -12311,7 +13073,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.6812,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12329,7 +13092,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 37468000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1345,
@@ -12343,7 +13107,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 19.8453,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12361,7 +13126,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15571000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.152,
@@ -12375,7 +13141,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.073,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12393,7 +13160,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 16566000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1661,
@@ -12407,7 +13175,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6.4309,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -12424,7 +13193,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 6.2035,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.0953,
@@ -12438,7 +13208,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 5.8479,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.8809,
@@ -12452,7 +13223,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 6.5806,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -12467,7 +13239,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 274,
@@ -12481,7 +13254,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 99.5,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -12503,7 +13277,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 53523000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.009,
@@ -12517,7 +13292,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.4725,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12535,7 +13311,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 26259000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2648,
@@ -12549,7 +13326,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.2881,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12567,7 +13345,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 57122000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9889,
@@ -12581,7 +13360,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.6367,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12599,7 +13379,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 29799000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7948,
@@ -12613,7 +13394,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.426,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12631,7 +13413,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 40707000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0372,
@@ -12645,7 +13428,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.6818,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12663,7 +13447,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 37279000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.3696,
@@ -12677,7 +13462,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.6722,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12695,7 +13481,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 94494000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0954,
@@ -12709,7 +13496,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.01,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12727,7 +13515,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 31303000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.218,
@@ -12741,7 +13530,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.0069,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -12758,7 +13548,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 2.6484,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.0319,
@@ -12772,7 +13563,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 3.3611,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.5335,
@@ -12786,7 +13578,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 2.0869,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -12801,7 +13594,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 4,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 473.1,
@@ -12815,7 +13609,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 63.1,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -12837,7 +13632,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15888000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.5236,
@@ -12851,7 +13647,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.5417,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12869,7 +13666,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 11189000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6303,
@@ -12883,7 +13681,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.0731,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12901,7 +13700,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 33072000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1616,
@@ -12915,7 +13715,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.9908,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12933,7 +13734,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 16055000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8963,
@@ -12947,7 +13749,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.3567,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12965,7 +13768,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14584000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0619,
@@ -12979,7 +13783,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.4067,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -12997,7 +13802,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 8299000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9563,
@@ -13011,7 +13817,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.8582,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -13028,7 +13835,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 3.5244,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2341,
@@ -13042,7 +13850,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 3.638,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.8145,
@@ -13056,7 +13865,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 3.4142,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -13071,7 +13881,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 4,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 290,
@@ -13085,7 +13896,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 53.6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -13107,7 +13919,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 58676000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6959,
@@ -13121,7 +13934,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.4852,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13139,7 +13953,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 35815000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6168,
@@ -13153,7 +13968,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.5527,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13171,7 +13987,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 13955000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1108,
@@ -13185,7 +14002,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.0456,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13203,7 +14021,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7024000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6455,
@@ -13217,7 +14036,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.0146,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13235,7 +14055,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 75747000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.682,
@@ -13249,7 +14070,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.5228,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13267,7 +14089,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 59125000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7828,
@@ -13281,7 +14104,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.7323,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13299,7 +14123,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 11625000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.0424,
@@ -13313,7 +14138,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.1598,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13331,7 +14157,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 24618000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.8939,
@@ -13345,7 +14172,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.278,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13363,7 +14191,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 51327000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6012,
@@ -13377,7 +14206,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.8694,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -13394,7 +14224,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 2.5353,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2066,
@@ -13408,7 +14239,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 2.3744,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.2565,
@@ -13422,7 +14254,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 2.8906,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -13437,7 +14270,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 286,
@@ -13451,7 +14285,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 76.7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -13473,7 +14308,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 670900000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9798,
@@ -13487,7 +14323,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 78.9201,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13505,7 +14342,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 642388000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7419,
@@ -13519,7 +14357,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 81.6249,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13537,7 +14376,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 89933000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8894,
@@ -13551,7 +14391,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 8.7068,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13569,7 +14410,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 41085000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2674,
@@ -13583,7 +14425,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.0275,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13601,7 +14444,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 10085000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.3705,
@@ -13615,7 +14459,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 0.8511,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13633,7 +14478,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 10297000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2763,
@@ -13647,7 +14493,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.8709,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13665,7 +14512,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5721000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.4744,
@@ -13679,7 +14527,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 109.9283,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13697,7 +14546,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 143313000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.3334,
@@ -13711,7 +14561,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.7538,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -13728,7 +14579,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 11.7113,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 0.6256,
@@ -13742,7 +14594,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 15.9233,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.7953,
@@ -13756,7 +14609,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 8.6135,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -13771,7 +14625,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 11,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 218,
@@ -13785,7 +14640,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 95.6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -13807,7 +14663,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 13482000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0546,
@@ -13821,7 +14678,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.0806,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13839,7 +14697,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 28851000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0944,
@@ -13853,7 +14712,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 9.6913,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13871,7 +14731,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 22821000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4306,
@@ -13885,7 +14746,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 10.9664,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13903,7 +14765,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5032000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5308,
@@ -13917,7 +14780,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.2988,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13935,7 +14799,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 23070000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2781,
@@ -13949,7 +14814,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.0637,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13967,7 +14833,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 25297000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1403,
@@ -13981,7 +14848,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.2168,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -13999,7 +14867,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 12700000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1205,
@@ -14013,7 +14882,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.6139,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14031,7 +14901,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 101818000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.712,
@@ -14045,7 +14916,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 61.4843,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -14062,7 +14934,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 6.6612,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2124,
@@ -14076,7 +14949,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 5.4461,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.8287,
@@ -14090,7 +14964,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 8.1474,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -14105,7 +14980,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 4,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 214,
@@ -14119,7 +14995,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 58.2,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -14141,7 +15018,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7247000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.859,
@@ -14155,7 +15033,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.9581,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14173,7 +15052,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 12834000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6381,
@@ -14187,7 +15067,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.3535,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14205,7 +15086,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 19613000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7623,
@@ -14219,7 +15101,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.8825,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14237,7 +15120,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 532490,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.744,
@@ -14251,7 +15135,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.2701,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14269,7 +15154,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 399794000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1564,
@@ -14283,7 +15169,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.8877,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14301,7 +15188,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 32798000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9229,
@@ -14315,7 +15203,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.2864,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14333,7 +15222,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 57891000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.546,
@@ -14347,7 +15237,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.5962,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14365,7 +15256,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 28179000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.4779,
@@ -14379,7 +15271,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.0437,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -14396,7 +15289,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 4.2546,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.0402,
@@ -14410,7 +15304,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 4.0991,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.6765,
@@ -14424,7 +15319,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 4.416,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -14439,7 +15335,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 4,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 218,
@@ -14453,7 +15350,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 54.4,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -14475,7 +15373,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 58170000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1867,
@@ -14489,7 +15388,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.7271,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14507,7 +15407,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15008000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.7621,
@@ -14521,7 +15422,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6.4913,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14539,7 +15441,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 92136000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9152,
@@ -14553,7 +15456,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.0278,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14571,7 +15475,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 44663000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.3668,
@@ -14585,7 +15490,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.6456,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14603,7 +15509,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3392000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6112,
@@ -14617,7 +15524,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.7051,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14635,7 +15543,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 56744000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.1851,
@@ -14649,7 +15558,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.9153,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14667,7 +15577,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 110750000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2189,
@@ -14681,7 +15592,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.929,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14699,7 +15611,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 10905000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8698,
@@ -14713,7 +15626,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.9633,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -14730,7 +15644,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 4.6719,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2085,
@@ -14744,7 +15659,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 5.0467,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.4606,
@@ -14758,7 +15674,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 4.3249,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -14773,7 +15690,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 262,
@@ -14787,7 +15705,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 89.2,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -14809,7 +15728,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 64733000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1449,
@@ -14823,7 +15743,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.836,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14841,7 +15762,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 10936000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6636,
@@ -14855,7 +15777,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.8155,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14873,7 +15796,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 51029000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9043,
@@ -14887,7 +15811,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.5493,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14905,7 +15830,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1549000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5115,
@@ -14919,7 +15845,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.5009,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14937,7 +15864,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1152000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.1034,
@@ -14951,7 +15879,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.1035,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -14969,7 +15898,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 39294000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5511,
@@ -14983,7 +15913,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.2829,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15001,7 +15932,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 185654000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1226,
@@ -15015,7 +15947,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 16.5305,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15033,7 +15966,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 94878000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6725,
@@ -15047,7 +15981,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 8.4015,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -15064,7 +15999,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 5.8371,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2504,
@@ -15078,7 +16014,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 6.5144,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.5956,
@@ -15092,7 +16029,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 5.2301,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -15107,7 +16045,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 330,
@@ -15121,7 +16060,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 74.3,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -15143,7 +16083,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 82485000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4996,
@@ -15157,7 +16098,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.2719,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15175,7 +16117,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 59463000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8254,
@@ -15189,7 +16132,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 10.4781,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15207,7 +16151,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 887844000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8622,
@@ -15221,7 +16166,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.3842,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15239,7 +16185,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 24707000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9331,
@@ -15253,7 +16200,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 9.7811,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15271,7 +16219,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4735000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2844,
@@ -15285,7 +16234,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 43.1419,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15303,7 +16253,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4605000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.2186,
@@ -15317,7 +16268,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 133.3044,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15335,7 +16287,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 64138000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4268,
@@ -15349,7 +16302,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 9.1796,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15367,7 +16321,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 91627000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3648,
@@ -15381,7 +16336,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 15.7219,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -15398,7 +16354,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 16.1236,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2407,
@@ -15412,7 +16369,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 12.0759,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 0.6924,
@@ -15426,7 +16384,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 21.5281,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -15441,7 +16400,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 12,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 234,
@@ -15455,7 +16415,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 118.8,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -15477,7 +16438,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 22353000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.8302,
@@ -15491,7 +16453,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.935,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15509,7 +16472,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 9435000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1932,
@@ -15523,7 +16487,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.8875,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15541,7 +16506,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 43044000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1056,
@@ -15555,7 +16521,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.7686,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15573,7 +16540,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 26445000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0273,
@@ -15587,7 +16555,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.5176,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15605,7 +16574,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 128637000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.1864,
@@ -15619,7 +16589,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.4836,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15637,7 +16608,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14230000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1341,
@@ -15651,7 +16623,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.8899,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15669,7 +16642,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 168679000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9615,
@@ -15683,7 +16657,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.1538,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15701,7 +16676,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 18578000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6799,
@@ -15715,7 +16691,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4.72,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -15732,7 +16709,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 3.757,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.1786,
@@ -15746,7 +16724,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 3.4754,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.2362,
@@ -15760,7 +16739,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 4.0614,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -15775,7 +16755,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 270,
@@ -15789,7 +16770,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 80.7,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -15811,7 +16793,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1927000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3671,
@@ -15825,7 +16808,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 127.1779,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15843,7 +16827,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 42468000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.846,
@@ -15857,7 +16842,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.6859,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15875,7 +16861,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 252657000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6904,
@@ -15889,7 +16876,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 11.9488,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15907,7 +16895,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 141669000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.6067,
@@ -15921,7 +16910,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 8.7401,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15939,7 +16929,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6192000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2699,
@@ -15953,7 +16944,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 66.2473,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -15971,7 +16963,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 4339000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1832,
@@ -15985,7 +16978,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 72.3528,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16003,7 +16997,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 8064000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0763,
@@ -16017,7 +17012,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 65.4902,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16035,7 +17031,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 8059000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2937,
@@ -16049,7 +17046,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 73.4345,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -16066,7 +17064,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 33.8917,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.3331,
@@ -16080,7 +17079,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 50.6722,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.4597,
@@ -16094,7 +17094,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 22.6682,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -16109,7 +17110,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 14,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 302,
@@ -16123,7 +17125,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 146.6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -16145,7 +17148,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 62326000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.4061,
@@ -16159,7 +17163,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 16.1718,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16177,7 +17182,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 52688000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.9061,
@@ -16191,7 +17197,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 14.771,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16209,7 +17216,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 173410000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.9649,
@@ -16223,7 +17231,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 5.7705,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16241,7 +17250,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 93003000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.2453,
@@ -16255,7 +17265,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.1201,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16273,7 +17284,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 83195000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.0095,
@@ -16287,7 +17299,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 6.4487,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16305,7 +17318,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 62018000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.3651,
@@ -16319,7 +17333,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 13.8991,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16337,7 +17352,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 24338000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.5645,
@@ -16351,7 +17367,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.2525,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16369,7 +17386,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 17603000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9141,
@@ -16383,7 +17401,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.9799,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -16400,7 +17419,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 6.5663,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.2812,
@@ -16414,7 +17434,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 6.0677,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.3119,
@@ -16428,7 +17449,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 7.1057,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -16443,7 +17465,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 14,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 286,
@@ -16457,7 +17480,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 142.9,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     },
     {
@@ -16479,7 +17503,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 100923000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 2.399,
@@ -16493,7 +17518,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 16.0501,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16511,7 +17537,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 53555000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.4058,
@@ -16525,7 +17552,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 7.6628,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16543,7 +17571,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 43075000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.6915,
@@ -16557,7 +17586,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 2.6743,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16575,7 +17605,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 19884000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.7789,
@@ -16589,7 +17620,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.1497,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16607,7 +17639,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3007000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.013,
@@ -16621,7 +17654,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 63.5689,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16639,7 +17673,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3091000000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.17,
@@ -16653,7 +17688,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 76.715,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16671,7 +17707,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 22273000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 1.1064,
@@ -16685,7 +17722,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 1.4318,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         },
         {
@@ -16703,7 +17741,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 26895000,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           },
           "ratios": {
             "dew": 0.9395,
@@ -16717,7 +17756,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
             "ultra": 3.341,
             "kujo": null,
             "k1": null,
-            "clever": null
+            "clever": null,
+            "kova": null
           }
         }
       ],
@@ -16734,7 +17774,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 8.3734,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "idiomatic": {
           "dew": 1.1677,
@@ -16748,7 +17789,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 7.9059,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         },
         "optimized": {
           "dew": 1.2876,
@@ -16762,7 +17804,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "ultra": 8.8686,
           "kujo": null,
           "k1": null,
-          "clever": null
+          "clever": null,
+          "kova": null
         }
       },
       "buildMs": {
@@ -16777,7 +17820,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 16,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       },
       "binKiB": {
         "dew": 346,
@@ -16791,7 +17835,8 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         "ultra": 155.6,
         "kujo": null,
         "k1": null,
-        "clever": null
+        "clever": null,
+        "kova": null
       }
     }
   ]

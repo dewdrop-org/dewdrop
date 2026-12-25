@@ -20,7 +20,7 @@ const benchDir = path.join(repoRoot, 'benchmarks');
 const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
 const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
 
-const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever'];
+const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova'];
 
 const HEADER_TO_LANG = {
   'c': 'c',
@@ -33,6 +33,7 @@ const HEADER_TO_LANG = {
   'kujo': 'kujo',
   'k1': 'k1',
   'cleverlang': 'clever',
+  'kova': 'kova',
   'dewdrop': 'dew',
   'dewdrop c': 'dew_cc',
 };
@@ -751,6 +752,7 @@ function main() {
       'Kujo v1.11.0 runs on its bytecode VM (kujo run)',
       'k1 v0.1.0 (v2026.12.02) compiles via LLVM (--optimize, cpu=x86-64-v3)',
       'CleverLang v0.4.2 compiles via --release --via-c (clang -O3 -march=x86-64-v3, ThinLTO)',
+      'Kova v0.2.0 compiles via --release --no-cache (custom native backend & linker, no LLVM)',
     ],
     peakRss: meta.x86PeakRssMiB || null,
     compileMsOverrides: meta.x86ColdCompileMsOverrides || { blood: 437.2 },
@@ -764,6 +766,7 @@ function main() {
       kujo: 'Not benchmarked on macOS arm64',
       k1: 'Not benchmarked on macOS arm64',
       clever: 'Not benchmarked on macOS arm64',
+      kova: 'Not benchmarked on macOS arm64',
     },
     notes: [
       'Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)',
@@ -781,6 +784,7 @@ function main() {
       kujo: 'No RISC-V 64 binary',
       k1: 'No RISC-V 64 target',
       clever: 'No RISC-V 64 target',
+      kova: 'No RISC-V 64 target',
     },
     notes: [
       'VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit',
@@ -797,7 +801,7 @@ function main() {
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
