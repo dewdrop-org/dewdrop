@@ -9,12 +9,18 @@
 //      conditional enum payload facts (`PFACT_TAG_IDX_LT_LEN`: e.g. `Some(idx) => idx < xs.length`)
 //      attached to dominated caller `OP_OBJECT_LOAD` / `OP_DEFERRED_LOAD` payload rows.
 //   3. Kernel-certified `K_CORE` facts -> in-place elision of redundant:
-//        - `OP_GUARD_ZERO`, `OP_GUARD_DIV_OVERFLOW`, `OP_GUARD_BOUNDS`, `OP_GUARD_TRUE` (-> `OP_TOMBSTONE`)
+//        - `OP_GUARD_ZERO`, `OP_GUARD_DIV_OVERFLOW`, `OP_GUARD_BOUNDS`, `OP_GUARD_TRUE`, `OP_GUARD_NULL` (-> `OP_TOMBSTONE`)
 //        - `OP_RUNTIME_CALL` checked array/view get/set bounds (`RUNTIME_SVC_PROVEN_BOUNDS_BIT`)
-//        - Proven-constant scalar comparisons in non-loop dominated blocks (-> `OP_CONST`)
+//        - Proven-constant scalar comparisons & non-null pointer checks (-> `OP_CONST`)
+//        - `PFACT_PTR_VALID(..., PTR_OK_FRESH)` -> `MEM_FLAG_RESTRICT` on non-volatile `OP_MEM_LOAD`/`OP_MEM_STORE`
+//      (Strict public ABI guardrail: `PFACT_SCOPE_PARAM` pointer-precondition promotions and
+//      operand-interval comparison folding are enabled ONLY for non-`pub`, non-exposed,
+//      non-address-taken internal functions.)
 //
 // All mutations are strictly in-place (zero row insertions/deletions), preserving `OP_DEBUG`
 // and parallel `debug_side` tables 100% intact for `--debug-info=full` `.text` byte-identity.
+
+const PBRIDGE_OPT_ALLOW_PARAM_PRE: U32 = 1
 
 local fn pbridge_call_mentions_obj(tape: Words, call_row: U32, target_obj: U32) -> Bool {
     var link = tape[call_row + 2];
@@ -718,6 +724,26 @@ local fn pbridge_tombstone_row(tape: Words, row: U32) -> Unit {
     prove tape[row] == OP_TOMBSTONE
 }
 
+local fn pbridge_fold_bool_const(tape: Words, row: U32, val: U32) -> Unit {
+    tape[row] = OP_CONST;
+    tape[row + 1] = val;
+    tape[row + 2] = 0u32;
+    tape[row + 3] = 0u32;
+    tape[row + 4] = 0u32;
+    tape[row + 5] = 0u32;
+    tape[row + 6] = TY_BOOL;
+    prove tape[row] == OP_CONST
+}
+
+local fn pbridge_is_const_zero(tape: Words, row: U32) -> Bool {
+    returns(ok => !ok || row >= TAPE_FIRST_ROW)
+    if row < TAPE_FIRST_ROW { return false; }
+    if row >= tape.length { return false; }
+    let u = pbridge_unalias(tape, row);
+    if u < TAPE_FIRST_ROW || u >= tape.length { return false; }
+    tape[u] == OP_CONST && tape[u + 1u32] == 0u32 && tape[u + 2u32] == 0u32
+}
+
 local fn pbridge_kfact_scope_blk(kfacts: Words, fi: U32) -> U32 {
     returns(b => b == 0u32 || b == U32_MAX || b >= TAPE_FIRST_ROW)
     let fl = kfacts[fi + 5];
@@ -726,7 +752,8 @@ local fn pbridge_kfact_scope_blk(kfacts: Words, fi: U32) -> U32 {
     let fk = kfacts[fi];
     var b = 0u32;
     if fk == PFACT_UINTERVAL || fk == PFACT_SINTERVAL ||
-        fk == PFACT_UINTERVAL64 || fk == PFACT_SINTERVAL64 { b = kfacts[fi + 2]; }
+        fk == PFACT_UINTERVAL64 || fk == PFACT_SINTERVAL64 ||
+        fk == PFACT_PTR_NONNULL { b = kfacts[fi + 2]; }
     else if fk == PFACT_REL_LT || fk == PFACT_REL_LE || fk == PFACT_REL_EQ || fk == PFACT_REL_NE ||
         fk == PFACT_IDX_LT_LEN {
         b = kfacts[fi + 3];
@@ -747,9 +774,10 @@ local fn pbridge_kfact_valid_at(tape: Words, blk_cfg: Words, kfacts: Words, fi: 
 // Build a row-indexed intrusive bucket list over `kfacts` keyed by primary target row `kfacts[fi + 1]`.
 // Layout of `fidx`: `[n_rows, n_facts, head[0..n_rows], next[0..n_facts]]` with `next[i] < i` (or `U32_MAX`).
 // Returns a bitmask of present fact kinds & scope:
-//   bit 0: PFACT_UINTERVAL, bit 1: PFACT_SINTERVAL, bit 2: PFACT_REL_LT,
-//   bit 3: PFACT_IDX_LT_LEN, bit 4: PFACT_ARR_MIN_LEN, bit 5: PFACT_SCOPE_ROW present,
-//   bit 6: PFACT_UINTERVAL64, bit 7: PFACT_SINTERVAL64.
+//   bit 0 (1): PFACT_UINTERVAL, bit 1 (2): PFACT_SINTERVAL, bit 2 (4): PFACT_REL_LT,
+//   bit 3 (8): PFACT_IDX_LT_LEN, bit 4 (16): PFACT_ARR_MIN_LEN, bit 5 (32): PFACT_SCOPE_ROW present,
+//   bit 6 (64): PFACT_UINTERVAL64, bit 7 (128): PFACT_SINTERVAL64,
+//   bit 8 (256): PFACT_PTR_NONNULL, bit 9 (512): PFACT_PTR_VALID, bit 10 (1024): PFACT_NO_WRAP.
 local fn pbridge_build_kfact_index(kfacts: Words, tlen: U32, fidx: Words) -> U32 {
     let n_rows = tlen / TAPE_STRIDE;
     let n_facts = kfacts.length / PFACT_REC_STRIDE;
@@ -791,6 +819,9 @@ local fn pbridge_build_kfact_index(kfacts: Words, tlen: U32, fidx: Words) -> U32
                 kfacts[fi + PFACT_REC_STRIDE] == PFACT_INTERVAL64_HI { 64u32 }
             else if fk == PFACT_SINTERVAL64 && idx + 1u32 < n_facts &&
                 kfacts[fi + PFACT_REC_STRIDE] == PFACT_INTERVAL64_HI { 128u32 }
+            else if fk == PFACT_PTR_NONNULL { 256u32 }
+            else if fk == PFACT_PTR_VALID { 512u32 }
+            else if fk == PFACT_NO_WRAP { 1024u32 }
             else { 0u32 };
         if kbit != 0u32 {
             let tgt = kfacts[fi + 1u32];
@@ -806,6 +837,390 @@ local fn pbridge_build_kfact_index(kfacts: Words, tlen: U32, fidx: Words) -> U32
         idx = idx + 1u32;
     }
     mask
+}
+
+// Query `K_CORE`-certified `PFACT_PTR_NONNULL` on `pbridge_unalias(tape, ptr)` at `site_row`.
+// Returns: 0 = unproven, 1 = proven (global or dominated `PFACT_SCOPE_ROW`),
+//          2 = proven via `PFACT_SCOPE_PARAM` (ONLY when `allow_param_pre == true`).
+local fn pbridge_kfact_ptr_nonnull_kind(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    ptr_site: U64,
+    allow_param_pre: Bool
+) -> U32 {
+    returns(k => k <= 2u32)
+    if fidx.length < 2u32 { return 0u32; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
+    let ptr = pbridge_unalias(tape, u32_low(ptr_site));
+    let site_row = u32_high(ptr_site);
+    if ptr < TAPE_FIRST_ROW || ptr >= tape.length || (ptr % TAPE_STRIDE) != 0u32 { return 0u32; }
+    let ri = ptr / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return 0u32; }
+    let next_base = 2u32 + n_rows;
+    var res = 0u32;
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts && res <= 1u32
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_PTR_NONNULL &&
+            kfacts[fi + 1u32] == ptr &&
+            kfacts[fi + 3u32] == 0u32 &&
+            kfacts[fi + 4u32] == 0u32 {
+            let scope = kfacts[fi + 5u32];
+            if scope == PFACT_SCOPE_PARAM {
+                if allow_param_pre { return 2u32; }
+            } else if scope == 0u32 {
+                if tape[ptr] != OP_PARAM || allow_param_pre { res = 1u32; }
+            } else if pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, site_row) {
+                res = 1u32;
+            }
+        }
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
+    }
+    res & 1u32
+}
+
+local fn pbridge_kfact_ptr_nonnull(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    ptr_site: U64,
+    allow_param_pre: Bool
+) -> Bool {
+    let k = pbridge_kfact_ptr_nonnull_kind(tape, blk_cfg, kfacts, fidx, ptr_site, allow_param_pre);
+    prove k <= 2u32
+    k != 0u32
+}
+
+// Query `K_CORE`-certified `PFACT_PTR_VALID` with `PTR_OK_FRESH` (mode bits in `kfacts[fi + 4]`)
+// on `pbridge_unalias(tape, ptr)` at `site_row`.
+// Strictly rejects `PFACT_SCOPE_PARAM` (and `OP_PARAM` with `scope == 0`) unless `allow_param_pre == true`.
+local fn pbridge_kfact_ptr_is_fresh(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    ptr_site: U64,
+    allow_param_pre: Bool
+) -> Bool {
+    if fidx.length < 2u32 { return false; }
+    let n_rows = fidx[0];
+    let n_facts = fidx[1];
+    let ptr = pbridge_unalias(tape, u32_low(ptr_site));
+    let site_row = u32_high(ptr_site);
+    if ptr < TAPE_FIRST_ROW || ptr >= tape.length || (ptr % TAPE_STRIDE) != 0u32 { return false; }
+    let ri = ptr / TAPE_STRIDE;
+    if ri >= n_rows || 2u32 + n_rows + n_facts > fidx.length { return false; }
+    let next_base = 2u32 + n_rows;
+    var cur = fidx[2u32 + ri];
+    var steps = 0u32;
+    while cur < n_facts && steps < n_facts {
+        invariant steps <= n_facts
+        decreases n_facts - steps
+        let fi = cur * PFACT_REC_STRIDE;
+        if fi + PFACT_REC_STRIDE <= kfacts.length &&
+            kfacts[fi] == PFACT_PTR_VALID &&
+            kfacts[fi + 1u32] == ptr &&
+            kfacts[fi + 4u32] <= 7u32 &&
+            (kfacts[fi + 4u32] & PTR_OK_FRESH) != 0u32 {
+            let scope = kfacts[fi + 5u32];
+            if scope == PFACT_SCOPE_PARAM {
+                if allow_param_pre { return true; }
+            } else if scope == 0u32 {
+                if tape[ptr] != OP_PARAM || allow_param_pre { return true; }
+            } else if pbridge_kfact_valid_at(tape, blk_cfg, kfacts, fi, site_row) {
+                return true;
+            }
+        }
+        let nxt = fidx[next_base + cur];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Evaluate integer comparison `pred` (`0=EQ, 1=NE, 2=LT_S, 3=LT_U, 4=GT_S, 5=GT_U, 6=LE_S, 7=LE_U, 8=GE_S, 9=GE_U`)
+// over ordered 32-bit intervals `[alo, ahi]` and `[blo, bhi]` (raw for unsigned, XOR `U32_SIGN_BIT` for signed).
+// Returns: 0 = always false, 1 = always true, 2 = undecided.
+local fn pbridge_eval_cmp_intervals(pred: U32, is_s: Bool, a_lh: Words, b_lh: Words) -> U32 {
+    returns(res => res <= 2u32)
+    if a_lh.length < 2u32 || b_lh.length < 2u32 { return 2u32; }
+    let alo = a_lh[0];
+    let ahi = a_lh[1];
+    let blo = b_lh[0];
+    let bhi = b_lh[1];
+    if alo > ahi || blo > bhi { return 2u32; }
+    if pred == 0u32 {
+        if alo == ahi && blo == bhi && alo == blo { return 1u32; }
+        if ahi < blo || bhi < alo { return 0u32; }
+        return 2u32;
+    }
+    if pred == 1u32 {
+        if ahi < blo || bhi < alo { return 1u32; }
+        if alo == ahi && blo == bhi && alo == blo { return 0u32; }
+        return 2u32;
+    }
+    if (!is_s && pred == 3u32) || (is_s && pred == 2u32) {
+        if ahi < blo { return 1u32; }
+        if alo >= bhi { return 0u32; }
+        return 2u32;
+    }
+    if (!is_s && pred == 5u32) || (is_s && pred == 4u32) {
+        if alo > bhi { return 1u32; }
+        if ahi <= blo { return 0u32; }
+        return 2u32;
+    }
+    if (!is_s && pred == 7u32) || (is_s && pred == 6u32) {
+        if ahi <= blo { return 1u32; }
+        if alo > bhi { return 0u32; }
+        return 2u32;
+    }
+    if (!is_s && pred == 9u32) || (is_s && pred == 8u32) {
+        if alo >= bhi { return 1u32; }
+        if ahi < blo { return 0u32; }
+        return 2u32;
+    }
+    2u32
+}
+
+// Fetch an operand's ordered 32-bit interval into `out_lh[0..1]` (`opnd_site` packs `opnd` in low 32
+// and `site_row | (U32_SIGN_BIT if signed else 0)` in high 32).
+local fn pbridge_operand_ordered_interval(
+    tape: Words,
+    blk_cfg: Words,
+    kfacts: Words,
+    fidx: Words,
+    opnd_site: U64,
+    out_lh: Words
+) -> Bool {
+    let opnd = u32_low(opnd_site);
+    let raw_hi = u32_high(opnd_site);
+    let is_s = (raw_hi & U32_SIGN_BIT) != 0u32;
+    let site = raw_hi & U32_LOW31_MASK;
+    if opnd < TAPE_FIRST_ROW { return false; }
+    if opnd >= tape.length || out_lh.length < 2u32 { return false; }
+    prove opnd >= TAPE_FIRST_ROW
+    let ty = tape[opnd + 6u32];
+    if tape[opnd] == OP_CONST && tape[opnd + 2u32] == 0u32 {
+        let raw = tape[opnd + 1u32];
+        if !is_s {
+            if ty == TY_BOOL && raw > 1u32 { return false; }
+            if ty == TY_U8 && raw > 255u32 { return false; }
+            if ty == TY_U16 && raw > 65535u32 { return false; }
+            out_lh[0] = raw;
+            out_lh[1] = raw;
+            return true;
+        }
+        if ty == TY_I8 {
+            let m = raw & 255u32;
+            let s = if (m & 128u32) != 0u32 { m | 0xFFFF_FF00u32 } else { m };
+            if raw != m && raw != s { return false; }
+            let bv = s ^ U32_SIGN_BIT;
+            out_lh[0] = bv;
+            out_lh[1] = bv;
+            return true;
+        }
+        if ty == TY_I16 {
+            let m = raw & 65535u32;
+            let s = if (m & 32768u32) != 0u32 { m | 0xFFFF_0000u32 } else { m };
+            if raw != m && raw != s { return false; }
+            let bv = s ^ U32_SIGN_BIT;
+            out_lh[0] = bv;
+            out_lh[1] = bv;
+            return true;
+        }
+        if ty == TY_I32 || ty == TY_ISIZE32 {
+            let bv = raw ^ U32_SIGN_BIT;
+            out_lh[0] = bv;
+            out_lh[1] = bv;
+            return true;
+        }
+        return false;
+    }
+    if !is_s {
+        return pbridge_kfact_uinterval(tape, blk_cfg, kfacts, fidx, u32_pair(opnd, site), out_lh);
+    }
+    if !pbridge_kfact_sinterval(tape, blk_cfg, kfacts, fidx, u32_pair(opnd, site), out_lh) {
+        return false;
+    }
+    let blo = out_lh[0] ^ U32_SIGN_BIT;
+    let bhi = out_lh[1] ^ U32_SIGN_BIT;
+    if blo > bhi { return false; }
+    out_lh[0] = blo;
+    out_lh[1] = bhi;
+    true
+}
+
+local fn pbridge_row_valid(tape: Words, row: U32) -> Bool {
+    returns(ok => !ok || (row >= TAPE_FIRST_ROW && row < tape.length))
+    row >= TAPE_FIRST_ROW && tape.length >= TAPE_STRIDE &&
+        row <= tape.length - TAPE_STRIDE && (row % TAPE_STRIDE) == 0u32
+}
+
+local fn pbridge_is_nonptr_i32_ty(ty: U32) -> Bool {
+    returns(ok => !ok || (ty >= TY_U32 && ty <= TY_I16))
+    ty == TY_BOOL || ty == TY_I8 || ty == TY_U8 || ty == TY_I16 || ty == TY_U16 ||
+        ty == TY_I32 || ty == TY_U32
+}
+
+local fn pbridge_wl_push_unique(wl: Words, seen: Words, node: U32) -> Bool {
+    var si = 0u32;
+    while si < seen.length {
+        invariant si <= seen.length
+        decreases seen.length - si
+        if seen[si] == node { return true; }
+        si = si + 1u32;
+    }
+    if wl.length >= 16u32 { return false; }
+    seen.push(node);
+    wl.push(node);
+    true
+}
+
+// True iff `node` is provably a pure integer offset (never carries pointer provenance from
+// `OP_PARAM`, `OP_MEM_LOAD`, `OP_ADDR_STATIC`, `OP_STACK_ALLOCA`, `OP_CALL`, or `OP_CALL_INDIRECT`).
+local fn pbridge_is_pure_int_offset(tape: Words, node: U32) -> Bool {
+    let root = pbridge_unalias(tape, node);
+    if !pbridge_row_valid(tape, root) { return false; }
+    let wl: Array<U32> = [root];
+    let seen: Array<U32> = [root];
+    var wi = 0u32;
+    while wi < wl.length && wi < 16u32 {
+        invariant wi <= 16u32
+        decreases 16u32 - wi
+        let cur = pbridge_unalias(tape, wl[wi]);
+        wi = wi + 1u32;
+        if !pbridge_row_valid(tape, cur) { return false; }
+        let op = tape[cur];
+        if op == OP_CONST {
+            continue;
+        }
+        if op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U {
+            let raw_nxt = tape[cur + 1u32];
+            if !pbridge_row_valid(tape, raw_nxt) { return false; }
+            let nxt = pbridge_unalias(tape, raw_nxt);
+            if !pbridge_row_valid(tape, nxt) { return false; }
+            if !pbridge_is_nonptr_i32_ty(tape[raw_nxt + 6u32]) ||
+                !pbridge_is_nonptr_i32_ty(tape[nxt + 6u32]) {
+                return false;
+            }
+            if !pbridge_wl_push_unique(&wl, &seen, nxt) { return false; }
+            continue;
+        }
+        if op == OP_I32_WRAP_I64 || op == OP_U32_LOW || op == OP_U32_FROM_U8 {
+            let nxt = pbridge_unalias(tape, tape[cur + 1u32]);
+            if !pbridge_row_valid(tape, nxt) { return false; }
+            if !pbridge_wl_push_unique(&wl, &seen, nxt) { return false; }
+            continue;
+        }
+        if op == OP_I64_SHL || op == OP_I64_MUL || op == OP_I32_SHL || op == OP_I32_MUL ||
+            op == OP_U32_PAIR {
+            let ha = pbridge_unalias(tape, tape[cur + 1u32]);
+            let hb = pbridge_unalias(tape, tape[cur + 2u32]);
+            if !pbridge_row_valid(tape, ha) || !pbridge_row_valid(tape, hb) { return false; }
+            if !pbridge_wl_push_unique(&wl, &seen, ha) { return false; }
+            if !pbridge_wl_push_unique(&wl, &seen, hb) { return false; }
+            continue;
+        }
+        if op == OP_I64_ADD || op == OP_I32_ADD || op == OP_I64_SUB || op == OP_I32_SUB {
+            let raw_a = tape[cur + 1u32];
+            let raw_b = tape[cur + 2u32];
+            if !pbridge_row_valid(tape, raw_a) || !pbridge_row_valid(tape, raw_b) { return false; }
+            let ha = pbridge_unalias(tape, raw_a);
+            let hb = pbridge_unalias(tape, raw_b);
+            if !pbridge_row_valid(tape, ha) || !pbridge_row_valid(tape, hb) { return false; }
+            let rta = tape[raw_a + 6u32];
+            let rtb = tape[raw_b + 6u32];
+            let ta = tape[ha + 6u32];
+            let tb = tape[hb + 6u32];
+            if rta == TY_USIZE32 || rta == TY_USIZE64 || rtb == TY_USIZE32 || rtb == TY_USIZE64 ||
+                ta == TY_USIZE32 || ta == TY_USIZE64 || tb == TY_USIZE32 || tb == TY_USIZE64 {
+                return false;
+            }
+            if !pbridge_wl_push_unique(&wl, &seen, ha) { return false; }
+            if !pbridge_wl_push_unique(&wl, &seen, hb) { return false; }
+            continue;
+        }
+        if op == OP_PHI {
+            let pty = tape[cur + 6u32];
+            if pty == TY_USIZE32 || pty == TY_USIZE64 { return false; }
+            let tlen = tape.length;
+            if tlen < TAPE_FIRST_ROW { return false; }
+            var in_cnt = 0u32;
+            var sr = TAPE_FIRST_ROW;
+            while tlen - sr >= TAPE_STRIDE {
+                invariant sr <= tlen
+                decreases tlen - sr
+                if tape[sr] == OP_EDGE_MOVE && tape[sr + 6u32] == cur {
+                    in_cnt = in_cnt + 1u32;
+                    let src = pbridge_unalias(tape, tape[sr + 1u32]);
+                    if !pbridge_row_valid(tape, src) { return false; }
+                    if !pbridge_wl_push_unique(&wl, &seen, src) { return false; }
+                }
+                sr = sr + TAPE_STRIDE;
+            }
+            if in_cnt == 0u32 { return false; }
+            continue;
+        }
+        return false;
+    }
+    wi == wl.length
+}
+
+// Peel at most 16 steps of `OP_ALIAS`, `OP_REBRAND`, and `OP_I64_ADD`/`OP_I32_ADD`/`OP_I64_SUB`/`OP_I32_SUB`
+// (stepping into the pointer side ONLY when the other operand is provably a pure integer offset)
+// back to a unique `OP_PARAM` root row, or `0u32` otherwise.
+local fn pbridge_peel_ptr_param(tape: Words, addr_in: U32) -> U32 {
+    returns(pr => pr == 0u32 || pr >= TAPE_FIRST_ROW)
+    var cur = pbridge_unalias(tape, addr_in);
+    var hops = 0u32;
+    while cur >= TAPE_FIRST_ROW && cur < tape.length && hops < 16u32 {
+        invariant hops <= 16u32
+        decreases 16u32 - hops
+        let op = tape[cur];
+        if op == OP_PARAM {
+            if cur >= TAPE_FIRST_ROW { return cur; }
+            return 0u32;
+        }
+        if op == OP_ALIAS || op == OP_REBRAND {
+            cur = pbridge_unalias(tape, tape[cur + 1u32]);
+            hops = hops + 1u32;
+            continue;
+        }
+        if op == OP_I64_ADD || op == OP_I32_ADD {
+            let ha = pbridge_unalias(tape, tape[cur + 1u32]);
+            let hb = pbridge_unalias(tape, tape[cur + 2u32]);
+            let a_pure = pbridge_is_pure_int_offset(tape, ha);
+            let b_pure = pbridge_is_pure_int_offset(tape, hb);
+            if a_pure == b_pure { return 0u32; }
+            cur = if a_pure { hb } else { ha };
+            hops = hops + 1u32;
+            continue;
+        }
+        if op == OP_I64_SUB || op == OP_I32_SUB {
+            let ha = pbridge_unalias(tape, tape[cur + 1u32]);
+            let hb = pbridge_unalias(tape, tape[cur + 2u32]);
+            if pbridge_is_pure_int_offset(tape, hb) && !pbridge_is_pure_int_offset(tape, ha) {
+                cur = ha;
+                hops = hops + 1u32;
+                continue;
+            }
+            return 0u32;
+        }
+        return 0u32;
+    }
+    0u32
 }
 
 // Query tightest kernel-certified unsigned interval `[lo, hi]` for `ssa_row` valid at `site_row`.
@@ -1181,22 +1596,28 @@ local fn pbridge_has_arr_min_len_at(
 
 // Pure, strictly kernel-bound Pass D transformation over an SSA tape using ONLY `kfacts`
 // certified by `proof_check_tape_certify` (ZERO calls to `proof_abstract.dew`!).
+// `opt_flags`: bit 0 (`PBRIDGE_OPT_ALLOW_PARAM_PRE`) enables `PFACT_SCOPE_PARAM` pointer-precondition
+// promotions (`PFACT_PTR_NONNULL`, `PFACT_PTR_VALID(..., PTR_OK_FRESH)`) and C operand-interval
+// comparison folding for internal non-public, non-exposed, non-address-taken functions.
 // All mutations are strictly in-place, preserving `OP_DEBUG` and `debug_side` 100% intact.
-// When `div_guards_only` is true (freestanding `--opt=debug`), ONLY elides `OP_GUARD_ZERO`
-// and `OP_GUARD_DIV_OVERFLOW`.
+// When bit 1 (`PBRIDGE_OPT_DIV_GUARDS_ONLY`) is set (freestanding `--opt=debug`), ONLY elides
+// `OP_GUARD_ZERO` and `OP_GUARD_DIV_OVERFLOW`.
 // Returns `u32_pair(total_changes, guard_elisions)` where `guard_elisions` excludes constant-folded comparisons.
+const PBRIDGE_OPT_DIV_GUARDS_ONLY: U32 = 2
+
 local fn pbridge_apply_kfacts_to_tape_ex(
     tape: Words,
     kfacts: Words,
     arr_shrunk: Words,
-    div_guards_only: Bool
+    opt_flags: U32
 ) -> U64 {
     let klen = kfacts.length;
     let tlen = tape.length;
     if klen < PFACT_REC_STRIDE || tlen <= TAPE_FIRST_ROW { return 0u64; }
     let fidx: Array<U32> = [];
     let k_mask = pbridge_build_kfact_index(kfacts, tlen, &fidx);
-    let want_mask = if div_guards_only { 1u32 | 2u32 | 64u32 | 128u32 } else { 223u32 };
+    let div_guards_only = (opt_flags & PBRIDGE_OPT_DIV_GUARDS_ONLY) != 0u32;
+    let want_mask = if div_guards_only { 1u32 | 2u32 | 64u32 | 128u32 } else { 223u32 | 256u32 | 512u32 | 1024u32 };
     if (k_mask & want_mask) == 0u32 { return 0u64; }
     let has_uiv = (k_mask & 1u32) != 0u32;
     let has_siv = (k_mask & 2u32) != 0u32;
@@ -1206,6 +1627,9 @@ local fn pbridge_apply_kfacts_to_tape_ex(
     let has_scoped = (k_mask & 32u32) != 0u32;
     let has_uiv64 = (k_mask & 64u32) != 0u32;
     let has_siv64 = (k_mask & 128u32) != 0u32;
+    let has_ptr_nonnull = (k_mask & 256u32) != 0u32;
+    let has_ptr_valid = (k_mask & 512u32) != 0u32;
+    let allow_param_pre = !div_guards_only && (opt_flags & PBRIDGE_OPT_ALLOW_PARAM_PRE) != 0u32;
     let blk_cfg: Array<U32> = [];
     if has_scoped {
         pchk_build_cfg_info(tape, &blk_cfg);
@@ -1481,17 +1905,132 @@ local fn pbridge_apply_kfacts_to_tape_ex(
                     }
                 }
             }
-        } else if !div_guards_only && cur_loop_end == 0u32 && has_uiv && (pabs_is_u32_cmp(op) || pabs_is_u64_cmp(op)) {
-            if pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(row, row), &lh) &&
-                lh[0] == lh[1] && lh[0] <= 1u32 {
-                tape[row] = OP_CONST;
-                tape[row + 1] = lh[0];
-                tape[row + 2] = 0u32;
-                tape[row + 3] = 0u32;
-                tape[row + 4] = 0u32;
-                tape[row + 5] = 0u32;
-                tape[row + 6] = TY_BOOL;
-                changes = changes + 1u32;
+        } else if !div_guards_only && op == OP_GUARD_NULL {
+            let a = tape[row + 1];
+            if a >= TAPE_FIRST_ROW && a < tape.length {
+                var safe_nn = has_ptr_nonnull &&
+                    pbridge_kfact_ptr_nonnull(tape, &blk_cfg, kfacts, &fidx, u32_pair(a, row), allow_param_pre);
+                let au = pbridge_unalias(tape, a);
+                let a_is_param = !(au >= TAPE_FIRST_ROW && au < tape.length) || tape[au] == OP_PARAM;
+                if !safe_nn && (allow_param_pre || !a_is_param) && has_uiv &&
+                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(a, row), &lh) &&
+                    lh[0] >= 1u32 {
+                    safe_nn = true;
+                }
+                if safe_nn {
+                    pbridge_tombstone_row(tape, row);
+                    changes = changes + 1u32;
+                    guards = guards + 1u32;
+                }
+            }
+        } else if !div_guards_only && op == OP_MEM_LOAD {
+            if allow_param_pre && has_ptr_valid &&
+                (tape[row + 2u32] & MEM_FLAG_RESTRICT) == 0u32 &&
+                (mem_op_flags(tape, row) & MEM_FLAG_VOLATILE) == 0u32 {
+                let pr = pbridge_peel_ptr_param(tape, tape[row + 1u32]);
+                if pr != 0u32 &&
+                    pbridge_kfact_ptr_is_fresh(tape, &blk_cfg, kfacts, &fidx, u32_pair(pr, row), allow_param_pre) {
+                    tape[row + 2u32] = tape[row + 2u32] | MEM_FLAG_RESTRICT;
+                    changes = changes + 1u32;
+                }
+            }
+        } else if !div_guards_only && op == OP_MEM_STORE {
+            if allow_param_pre && has_ptr_valid &&
+                (tape[row + 5u32] & MEM_FLAG_RESTRICT) == 0u32 &&
+                (mem_op_flags(tape, row) & MEM_FLAG_VOLATILE) == 0u32 {
+                let pr = pbridge_peel_ptr_param(tape, tape[row + 1u32]);
+                if pr != 0u32 &&
+                    pbridge_kfact_ptr_is_fresh(tape, &blk_cfg, kfacts, &fidx, u32_pair(pr, row), allow_param_pre) {
+                    tape[row + 5u32] = tape[row + 5u32] | MEM_FLAG_RESTRICT;
+                    changes = changes + 1u32;
+                }
+            }
+        } else if !div_guards_only && (op == OP_I64_EQZ || op == OP_I32_EQZ) && tape[row + 6u32] == TY_BOOL {
+            let p = tape[row + 1u32];
+            if has_ptr_nonnull && p >= TAPE_FIRST_ROW && p < tape.length {
+                let nnk = pbridge_kfact_ptr_nonnull_kind(tape, &blk_cfg, kfacts, &fidx, u32_pair(p, row), allow_param_pre);
+                if (cur_loop_end == 0u32 && nnk != 0u32) || (allow_param_pre && nnk == 2u32) {
+                    pbridge_fold_bool_const(tape, row, 0u32);
+                    changes = changes + 1u32;
+                }
+            }
+        } else if !div_guards_only && (pabs_is_u32_cmp(op) || pabs_is_u64_cmp(op)) {
+            var folded_cmp = false;
+            if has_ptr_nonnull && tape[row + 6u32] == TY_BOOL &&
+                (op == OP_I64_EQ || op == OP_I32_EQ || op == OP_I64_NE || op == OP_I32_NE) {
+                let a = tape[row + 1u32];
+                let b = tape[row + 2u32];
+                var ptr_cand = 0u32;
+                if pbridge_is_const_zero(tape, b) { ptr_cand = a; }
+                else if pbridge_is_const_zero(tape, a) { ptr_cand = b; }
+                if ptr_cand >= TAPE_FIRST_ROW && ptr_cand < tape.length {
+                    let nnk = pbridge_kfact_ptr_nonnull_kind(tape, &blk_cfg, kfacts, &fidx, u32_pair(ptr_cand, row), allow_param_pre);
+                    if (cur_loop_end == 0u32 && nnk != 0u32) || (allow_param_pre && nnk == 2u32) {
+                        let cval = if op == OP_I64_EQ || op == OP_I32_EQ { 0u32 } else { 1u32 };
+                        pbridge_fold_bool_const(tape, row, cval);
+                        changes = changes + 1u32;
+                        folded_cmp = true;
+                    }
+                }
+            }
+            if !folded_cmp && cur_loop_end == 0u32 {
+                var allow_uiv_fold = true;
+                if !allow_param_pre {
+                    let ua = pbridge_unalias(tape, tape[row + 1u32]);
+                    let ub = pbridge_unalias(tape, tape[row + 2u32]);
+                    let a_is_param = !(ua >= TAPE_FIRST_ROW && ua < tape.length) || tape[ua] == OP_PARAM;
+                    let b_is_param = !(ub >= TAPE_FIRST_ROW && ub < tape.length) || tape[ub] == OP_PARAM;
+                    if a_is_param || b_is_param {
+                        allow_uiv_fold = false;
+                    }
+                }
+                if allow_uiv_fold && has_uiv &&
+                    pbridge_kfact_uinterval(tape, &blk_cfg, kfacts, &fidx, u32_pair(row, row), &lh) &&
+                    lh[0] == lh[1] && lh[0] <= 1u32 {
+                    pbridge_fold_bool_const(tape, row, lh[0]);
+                    changes = changes + 1u32;
+                    folded_cmp = true;
+                }
+                if !folded_cmp && allow_param_pre && (has_uiv || has_siv) && tape[row + 6u32] == TY_BOOL {
+                    let a = tape[row + 1u32];
+                    let b = tape[row + 2u32];
+                    if a >= TAPE_FIRST_ROW && a < tape.length && b >= TAPE_FIRST_ROW && b < tape.length {
+                        let ta = tape[a + 6u32];
+                        let tb = tape[b + 6u32];
+                        if ta == tb {
+                            let is_i32 = pabs_is_u32_cmp(op);
+                            let pred = if is_i32 { op - OP_I32_EQ } else { op - OP_I64_EQ };
+                            let ty_u32 = ta == TY_BOOL || ta == TY_U8 || ta == TY_U16 || ta == TY_U32 || ta == TY_USIZE32;
+                            let ty_s32 = ta == TY_I8 || ta == TY_I16 || ta == TY_I32 || ta == TY_ISIZE32;
+                            let ty_u64 = ta == TY_U64 || ta == TY_USIZE64;
+                            let pred_u_ok = pred == 0u32 || pred == 1u32 || pred == 3u32 || pred == 5u32 || pred == 7u32 || pred == 9u32;
+                            let pred_s_ok = pred == 0u32 || pred == 1u32 || pred == 2u32 || pred == 4u32 || pred == 6u32 || pred == 8u32;
+                            var mode_ok = false;
+                            var use_signed = false;
+                            if is_i32 && ty_u32 && pred_u_ok && has_uiv {
+                                mode_ok = true;
+                                use_signed = false;
+                            } else if is_i32 && ty_s32 && pred_s_ok && has_siv {
+                                mode_ok = true;
+                                use_signed = true;
+                            } else if !is_i32 && ty_u64 && pred_u_ok && has_uiv {
+                                mode_ok = true;
+                                use_signed = false;
+                            }
+                            if mode_ok && row < U32_SIGN_BIT {
+                                let site_s = row | (if use_signed { U32_SIGN_BIT } else { 0u32 });
+                                if pbridge_operand_ordered_interval(tape, &blk_cfg, kfacts, &fidx, u32_pair(a, site_s), &lh) &&
+                                    pbridge_operand_ordered_interval(tape, &blk_cfg, kfacts, &fidx, u32_pair(b, site_s), &lh2) {
+                                    let ev = pbridge_eval_cmp_intervals(pred, use_signed, &lh, &lh2);
+                                    if ev <= 1u32 {
+                                        pbridge_fold_bool_const(tape, row, ev);
+                                        changes = changes + 1u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         row = row + TAPE_STRIDE;
@@ -1499,11 +2038,60 @@ local fn pbridge_apply_kfacts_to_tape_ex(
     u32_pair(changes, guards)
 }
 
+fn pbridge_apply_kfacts_to_tape_flags(tape: Words, kfacts: Words, arr_shrunk: Words, opt_flags: U32) -> U32 {
+    let cg = pbridge_apply_kfacts_to_tape_ex(tape, kfacts, arr_shrunk, opt_flags);
+    u32_low(cg)
+}
+
 fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -> U32 {
-    let cg = pbridge_apply_kfacts_to_tape_ex(tape, kfacts, arr_shrunk, false);
+    let cg = pbridge_apply_kfacts_to_tape_ex(tape, kfacts, arr_shrunk, 0u32);
     let ch = u32_low(cg);
     prove u64_from_u32(ch) <= U64_LOW32_MASK
     ch
+}
+
+// Fail-closed 3-argument compatibility wrapper (conservatively disables `PBRIDGE_OPT_ALLOW_PARAM_PRE`).
+fn pbridge_apply_kfacts_to_tape(tape: Words, kfacts: Words, arr_shrunk: Words) -> U32 {
+    if kfacts.length < PFACT_REC_STRIDE { return 0u32; }
+    prove kfacts.length >= PFACT_REC_STRIDE
+    pbridge_apply_kfacts_to_tape_flags(tape, kfacts, arr_shrunk, 0u32)
+}
+
+// True iff `callee` is a non-recursive defined function proven by `K_CORE` (`PFACT_MEM_ASSIGNS`)
+// to write zero parameters, zero globals, and zero heap memory, AND certified barrier-free
+// (`PFACT_ASSIGNS_NO_BARRIER_BIT`: transitively zero fences/atomics/volatiles/black-box/indirect calls).
+// O(1) fast-exit when `--prove` was OFF (`proof_facts_has(module, callee) == false`), and never
+// reloads `MOD_FN_BODY_STORE` (which `elf.dew` overwrites with code extent after emitting a function).
+fn pbridge_callee_proven_ro_mem(module: Words, callee: U32) -> Bool {
+    if module.length <= MOD_FN_EFFECTS || callee < 2u32 || callee >= module.length - MOD_FN_EFFECTS {
+        return false;
+    }
+    if module[callee + MOD_FN_KIND] >= MOD_KIND_EXTERN { return false; }
+    if recursive_function(module, callee) { return false; }
+    if (module[callee + MOD_FN_EFFECTS] & (MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32 {
+        return false;
+    }
+    if !proof_facts_has(module, callee) { return false; }
+    let cfacts: Array<U32> = [];
+    if !proof_facts_load(module, callee, &cfacts) || cfacts.length < PFACT_REC_STRIDE {
+        return false;
+    }
+    var fi = 0u32;
+    while cfacts.length - fi >= PFACT_REC_STRIDE {
+        invariant fi <= cfacts.length
+        decreases cfacts.length - fi
+        if cfacts[fi] == PFACT_MEM_ASSIGNS &&
+            cfacts[fi + 5u32] == PFACT_SCOPE_RETURN &&
+            cfacts[fi + 1u32] == callee &&
+            cfacts[fi + 2u32] == 0u32 &&
+            (cfacts[fi + 3u32] & 63u32) == 0u32 &&
+            (cfacts[fi + 3u32] & PFACT_ASSIGNS_NO_BARRIER_BIT) != 0u32 &&
+            cfacts[fi + 4u32] == 0u32 {
+            return true;
+        }
+        fi = fi + PFACT_REC_STRIDE;
+    }
+    false
 }
 
 // Optimize a single function's retained SSA tape in-place using ONLY facts certified by
@@ -1542,6 +2130,8 @@ local fn pbridge_optimize_tape(
         if pop == OP_GUARD_ZERO || pop == OP_GUARD_DIV_OVERFLOW {
             has_opt_target = true;
         } else if !div_guards_only && (pop == OP_GUARD_TRUE || pop == OP_GUARD_BOUNDS ||
+            pop == OP_GUARD_NULL || pop == OP_MEM_LOAD || pop == OP_MEM_STORE ||
+            pop == OP_I32_EQZ || pop == OP_I64_EQZ ||
             pabs_is_u32_cmp(pop) || pabs_is_u64_cmp(pop)) {
             has_opt_target = true;
         } else if !div_guards_only && pop == OP_RUNTIME_CALL {
@@ -1560,7 +2150,12 @@ local fn pbridge_optimize_tape(
     if has_arr_bounds_svc {
         pabs_collect_len_mutated_mod(module, tape, &arr_mut, &arr_shrunk);
     }
-    pbridge_apply_kfacts_to_tape_ex(tape, &kfacts, &arr_shrunk, div_guards_only)
+    let allow_param_pre_opt = module[fn_row + MOD_FN_KIND] != MOD_KIND_PUB &&
+        (module[fn_row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) == 0u32 &&
+        !is_address_taken(module, fn_row);
+    let opt_flags = (if allow_param_pre_opt { PBRIDGE_OPT_ALLOW_PARAM_PRE } else { 0u32 }) |
+        (if div_guards_only { PBRIDGE_OPT_DIV_GUARDS_ONLY } else { 0u32 });
+    pbridge_apply_kfacts_to_tape_ex(tape, &kfacts, &arr_shrunk, opt_flags)
 }
 
 local fn pbridge_body_weight(module: Words, fn_row: U32) -> U32 {
