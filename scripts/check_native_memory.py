@@ -1508,6 +1508,724 @@ def check_negatives(compiler, td):
     print(f"PASS: all {len(cases)} negative safety/opacity/ordering/layout tests rejected")
 
 
+def check_dewos_wishlist_features(dew: Path, compiler: Path, td: Path) -> None:
+    import json
+    import re
+
+    dewlink = ROOT / "build" / "dewlink"
+    ptr_dew = str(ROOT / "stdlib/ptr.dew")
+    slice_dew = str(ROOT / "stdlib/slice.dew")
+
+    # ------------------------------------------------------------------
+    # Item 1: Freestanding native aggregates (#repr(C), #repr(packed),
+    #         Slice<T>, Option<T>, Result<T, E>), raw_read/raw_write,
+    #         ptr_field/mut_ptr_field/raw_read_field/raw_write_field,
+    #         and freestanding static .rodata b"..." -> Slice<U8>.
+    # ------------------------------------------------------------------
+    item1_src = td / "wishlist1_fs_agg.dew"
+    item1_src.write_text(
+        """
+freestanding;
+
+#repr(C)
+pub struct Pkt {
+    magic: U32
+    flags: U16
+    val: U64
+}
+
+#repr(packed)
+pub struct PackedHdr {
+    tag: U8
+    seq: U64
+}
+
+#repr(C)
+pub struct MutBox {
+    mut x: U64
+    mut magic: [U8; 4]
+}
+
+#repr(C)
+pub struct InnerImm {
+    v: U64
+}
+
+#repr(C)
+pub struct OuterMut {
+    mut inner: InnerImm
+}
+
+pub enum ByteMsg {
+    Bytes([U8; 4])
+    Empty
+}
+
+pub fn make_pkt(m: U32, f: U16, v: U64) -> Pkt {
+    Pkt::{ magic: m; flags: f; val: v }
+}
+
+pub fn pkt_sum(p: Pkt) -> U64 {
+    u64_from_u32(p.magic) + u64_from_u32(u32_from_u16(p.flags)) + p.val
+}
+
+pub fn clobber_by_val(b: MutBox) -> U64 {
+    b.x = 999u64;
+    b.magic = b"NOPE";
+    b.x
+}
+
+pub fn guarded_by_val(b: MutBox, ok: Bool) -> U64 {
+    guard !ok return 0u64
+    b.x = 777u64;
+    b.x
+}
+
+pub fn match_packed_seq(pk: PackedHdr) -> U64 {
+    match pk {
+        PackedHdr { tag; seq } => u64_from_u32(u32_from_u8(tag)) + seq
+    }
+}
+
+pub fn match_byte_msg(m: ByteMsg) -> U64 {
+    match m {
+        ByteMsg::Bytes(arr) => u64_from_u32(u32_from_u8(arr[0u32])) + u64_from_u32(u32_from_u8(arr[3u32]))
+        ByteMsg::Empty => 0u64
+    }
+}
+
+pub fn opt_inc(x: Option<U64>) -> Option<U64> {
+    match x {
+        Option::Some(v) => Option::Some(v + 1u64)
+        Option::None => Option::None
+    }
+}
+
+pub fn res_check(ok: Bool, v: U64) -> Result<U64, U32> {
+    if ok { Result::Ok(v) } else { Result::Err(7u32) }
+}
+
+pub fn slice_byte_sum(s: Slice<U8>) -> U64 {
+    var i = 0usize;
+    var acc = 0u64;
+    while i < s.len {
+        let b = unsafe { raw_read::<U8>(ptr_addr(s.ptr) + i) };
+        acc = acc + u64_from_u32(u32_from_u8(b));
+        i = i + 1usize;
+    }
+    acc
+}
+
+export fn test_item1_e2e() -> U64 {
+    var slot: Pkt = zeroed;
+    let mp = mut_ptr_from_addr::<Pkt>(addr_of_mut(slot));
+    let p_val = mut_ptr_field::<Pkt>(mp, "val");
+    unsafe {
+        raw_write::<Pkt>(mut_ptr_addr(mp), make_pkt(10u32, 5u16, 100u64));
+        mut_ptr_write(p_val, 200u64);
+    }
+    let cp = ptr_from_addr::<Pkt>(mut_ptr_addr(mp));
+    let f_magic = ptr_field::<Pkt>(cp, "magic");
+    let got_m = unsafe { ptr_read(f_magic) };
+    let got_pkt = unsafe { raw_read::<Pkt>(mut_ptr_addr(mp)) };
+    let s1 = pkt_sum(got_pkt); // 10 + 5 + 200 = 215
+
+    var pk: PackedHdr = zeroed;
+    let pka = addr_of_mut(pk);
+    unsafe {
+        raw_write_field::<PackedHdr>(pka, "tag", 3u8);
+        raw_write_field::<PackedHdr>(pka, "seq", 1000u64);
+    }
+    let pk_tag = unsafe { raw_read_field::<PackedHdr>(pka, "tag") };
+    let pk_seq = unsafe { raw_read_field::<PackedHdr>(pka, "seq") };
+
+    let o = opt_inc(Option::Some(41u64));
+    let ov = match o {
+        Option::Some(v) => v
+        Option::None => 0u64
+    };
+    let r = res_check(true, 9u64);
+    let rv = match r {
+        Result::Ok(v) => v
+        Result::Err(e) => u64_from_u32(e)
+    };
+    let r2 = res_check(false, 9u64);
+    let rv2 = match r2 {
+        Result::Ok(v) => v
+        Result::Err(e) => u64_from_u32(e)
+    };
+
+    let msg: Slice<U8> = b"AB";
+    let bsum = slice_byte_sum(msg) + slice_byte_sum(b"C"); // 65 + 66 + 67 = 198
+    let raw_p = bytes_ptr(b"Z");
+    let zb = unsafe { raw_read::<U8>(raw_p) }; // 90
+
+    // Audit Round 1 regressions:
+    // - P0-1: inline [U8; 4] struct field indexing, Slice<U8> coercion, bytes_ptr, PHI normalization (no +4 OOB!)
+    // - P0-3: writing inline [U8; 4] field + matching enum ByteMsg::Bytes([U8; 4])
+    // - P0-4 & P1-8: freestanding by-value aggregate copy semantics on params, guarded calls, and `let` aliases
+    // - P1-5: matching #repr(packed) struct emits unaligned loads
+    let mb = MutBox::{ x: 42u64; magic: b"DEW0" };
+    let mb_alias = mb;
+    mb_alias.x = 55u64;
+    mb_alias.magic = b"XYZW";
+    let c1 = clobber_by_val(mb);
+    let c2 = guarded_by_val(mb, true);
+    let hdr_slice: Slice<U8> = mb.magic;
+    let hdr_sum = slice_byte_sum(hdr_slice); // 'D'(68)+'E'(69)+'W'(87)+'0'(48) = 272
+    let hdr_b0 = mb.magic[0u32]; // 'D'(68)
+    let hdr_p0 = unsafe { raw_read::<U8>(bytes_ptr(mb.magic)) }; // 'D'(68)
+    let phi_b = if mb.x == 42u64 { mb.magic } else { b"ZZZZ" };
+    let phi_b0 = phi_b[0u32]; // 'D'(68)
+    let alias_b0 = mb_alias.magic[0u32]; // 'X'(88)
+    let em_sum = match_byte_msg(ByteMsg::Bytes(mb.magic)); // 'D'(68)+'0'(48) = 116
+    let got_pk = unsafe { raw_read::<PackedHdr>(pka) };
+    let pk_match = match_packed_seq(got_pk); // 3 + 1000 = 1003
+
+    // Audit Round 2 regressions:
+    // - P1-1: parse_assignment normalizes OP_BYTES_LITERAL in var [U8; 4] across if/PHI
+    var dyn_b: [U8; 4] = b"abcd";
+    if got_m == 10u32 { dyn_b = b"efgh"; }
+    let dyn_b0 = dyn_b[0u32]; // 'e'(101), not length header 4
+    // - P1-3: immutable field inside mutable parent & whole-subject mutable match copy isolation
+    let om = OuterMut::{ inner: InnerImm::{ v: 10u64 } };
+    let snap_in = om.inner;
+    om.inner = InnerImm::{ v: 99u64 };
+    let om_match_in = match om {
+        OuterMut { inner } => {
+            om.inner = InnerImm::{ v: 123u64 };
+            inner.v
+        }
+    };
+    let mb_whole = match mb {
+        copy => {
+            mb.x = 888u64;
+            copy.x
+        }
+    };
+
+    if got_m == 10u32 && s1 == 215u64 && pk_tag == 3u8 && pk_seq == 1000u64 &&
+        ov == 42u64 && rv == 9u64 && rv2 == 7u64 && bsum == 198u64 && zb == 90u8 &&
+        mb.x == 888u64 && mb_whole == 42u64 && mb_alias.x == 55u64 && c1 == 999u64 && c2 == 777u64 &&
+        hdr_sum == 272u64 && hdr_b0 == 68u8 && hdr_p0 == 68u8 && phi_b0 == 68u8 &&
+        alias_b0 == 88u8 && em_sum == 116u64 && pk_match == 1003u64 &&
+        dyn_b0 == 101u8 && snap_in.v == 10u64 && om_match_in == 99u64 {
+        1u64
+    } else {
+        0u64
+    }
+}
+"""
+    )
+    for arch in ("x86_64", "aarch64", "riscv64"):
+        obj = td / f"wishlist1_{arch}.o"
+        r = run(
+            [str(compiler), f"--target={arch}", "--os=none", "--profile=kernel", "--verify-ir",
+             "--module", "ptr", ptr_dew, "--module", "slice", slice_dew, str(item1_src)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert r.returncode == 0, f"Item 1 compile failed on {arch}:\n{r.stderr.decode('utf-8', 'replace')}"
+        obj.write_bytes(r.stdout)
+        r_sym = run(["readelf", "-Ws", str(obj)], capture_output=True, text=True)
+        assert r_sym.returncode == 0
+        assert "dd_" not in r_sym.stdout, f"unexpected dd_* in Item 1 {arch} object:\n{r_sym.stdout}"
+        for line in r_sym.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 8 and parts[0].endswith(":") and parts[0][:-1].isdigit():
+                assert parts[6] != "UND", f"unexpected UND symbol in Item 1 {arch}: {line}"
+
+    # Execute Item 1 x86_64 freestanding object via a tiny C caller harness (zero Dew runtime)!
+    caller_c = td / "wishlist1_caller.c"
+    caller_c.write_text(
+        """
+#include <stdint.h>
+extern uint64_t test_item1_e2e(void);
+int main(void) { return test_item1_e2e() == 1ULL ? 0 : 1; }
+"""
+    )
+    item1_exe = td / "wishlist1_exe"
+    r_l = run(
+        ["cc", str(caller_c), str(td / "wishlist1_x86_64.o"), "-o", str(item1_exe)],
+        capture_output=True, text=True,
+    )
+    assert r_l.returncode == 0, f"Item 1 C harness link failed:\n{r_l.stderr}"
+    r_run = run([str(item1_exe)], capture_output=True, text=True)
+    assert r_run.returncode == 0, f"Item 1 live execution failed (rc={r_run.returncode}):\n{r_run.stderr}"
+
+    # Audit Round 2 P1-2: non-freestanding 64-bit bytes_ptr on non-literal [U8; 4] param/PHI returns byte 0 (not header)
+    nonfs_bp = td / "wishlist1_nonfs_bytes_ptr.dew"
+    nonfs_bp.write_text(
+        """
+fn read_first(b: [U8; 4]) -> U8 {
+    unsafe { raw_read::<U8>(bytes_ptr(b)) }
+}
+export fn main() -> U32 {
+    let b = if 1u32 == 1u32 { b"WXYZ" } else { b"1234" };
+    let a = read_first(b);
+    let c = unsafe { raw_read::<U8>(bytes_ptr(b)) };
+    if a == 87u8 && c == 87u8 { 0u32 } else { 1u32 }
+}
+"""
+    )
+    nonfs_exe = td / "wishlist1_nonfs_bp_exe"
+    r_nbp = run([str(dew), "build", "-o", str(nonfs_exe), str(nonfs_bp)], capture_output=True, text=True)
+    assert r_nbp.returncode == 0, f"non-freestanding bytes_ptr build failed:\n{r_nbp.stderr}"
+    assert run([str(nonfs_exe)], capture_output=True).returncode == 0, "non-freestanding bytes_ptr returned wrong byte (header offset bug)"
+
+    # Item 1 negatives
+    item1_negs = [
+        ("ptr_field_missing", "freestanding;\n#repr(C)\nstruct S { a: U64 }\npub fn f(p: Ptr<S>) -> Ptr<U64> { ptr_field::<S>(p, \"nope\") }\n"),
+        ("ptr_field_wrong_ptr", "freestanding;\n#repr(C)\nstruct A { a: U64 }\n#repr(C)\nstruct B { a: U64 }\npub fn f(p: Ptr<B>) -> Ptr<U64> { ptr_field::<A>(p, \"a\") }\n"),
+        ("raw_read_field_no_unsafe", "freestanding;\n#repr(C)\nstruct S { a: U64 }\npub fn f(addr: USize) -> U64 { raw_read_field::<S>(addr, \"a\") }\n"),
+        ("fs_managed_field", "freestanding;\nstruct Bad { s: String }\npub fn f(b: Bad) -> U64 { 0u64 }\n"),
+        ("fs_extern_agg", "freestanding;\n#repr(C)\nstruct S { a: U64 }\nextern \"dew.platform\" { fn c_fn(s: S) -> U64 = \"c_fn\"; }\nexport fn f() -> U64 { 0u64 }\n"),
+    ]
+    for nname, nsrc in item1_negs:
+        np = td / f"neg_w1_{nname}.dew"
+        np.write_text(nsrc)
+        rn = run(
+            [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel",
+             "--module", "ptr", ptr_dew, str(np)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert rn.returncode != 0 and rn.returncode != 70, f"Item 1 negative {nname} unexpectedly passed/trapped (rc={rn.returncode})"
+
+    # ------------------------------------------------------------------
+    # Item 2 CLI: `dew prove --prove-report=PATH --proof-fuel=N`
+    # ------------------------------------------------------------------
+    rep_src = td / "wishlist2_cli_rep.dew"
+    rep_src.write_text(
+        """
+fn safe_shift64(x: U64) -> U64 {
+    requires x <= 1024u64
+    returns(r => r <= 4096u64)
+    x << 2u64
+}
+export fn main() -> U32 {
+    prove safe_shift64(10u64) <= 4096u64
+    0u32
+}
+"""
+    )
+    rep_path = td / "prove_report.json"
+    r_pr = run(
+        [str(dew), "prove", f"--prove-report={rep_path}", "--proof-fuel=32768", str(rep_src)],
+        capture_output=True, text=True,
+    )
+    assert r_pr.returncode == 0, f"dew prove --prove-report=PATH failed:\n{r_pr.stderr}"
+    assert rep_path.exists(), "prove_report.json was not written"
+    rep_data = json.loads(rep_path.read_text())
+    assert rep_data.get("schema") == "dewdrop.prove-report.v1"
+    fnames = {f["name"]: f for f in rep_data.get("functions", [])}
+    assert "safe_shift64" in fnames and fnames["safe_shift64"]["verdict"] == "proven"
+    assert fnames["safe_shift64"]["k_core_facts"] >= 1
+
+    # ------------------------------------------------------------------
+    # Item 3: Privileged CPU Intrinsics on x86-64 & AArch64 + clobber/IR
+    # ------------------------------------------------------------------
+    x86_priv = td / "wishlist3_x86_priv.dew"
+    x86_priv.write_text(
+        """
+freestanding;
+export fn exercise_x86_priv(desc: USize, sel: U16, out: MutPtr<U32>) -> U64 {
+    unsafe {
+        let rf = read_rflags();
+        write_rflags(rf);
+        let t0 = rdtsc();
+        let t1 = rdtscp();
+        stac();
+        clac();
+        let c0 = read_cr0();
+        write_cr0(c0);
+        let c4 = read_cr4();
+        write_cr4(c4);
+        swapgs();
+        lgdt(desc);
+        lidt(desc);
+        ltr(sel);
+        cpuid(1u32, 0u32, out);
+        rf ^ t0 ^ t1 ^ c0 ^ c4
+    }
+}
+"""
+    )
+    x86_priv_o = td / "wishlist3_x86_priv.o"
+    r_x3 = run(
+        [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel",
+         "--verify-ir", "--verify-clobber", "--module", "ptr", ptr_dew, str(x86_priv)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert r_x3.returncode == 0, f"Item 3 x86_64 priv compile failed:\n{r_x3.stderr.decode('utf-8', 'replace')}"
+    x86_priv_o.write_bytes(r_x3.stdout)
+    r_xd = run(["llvm-objdump", "-d", str(x86_priv_o)], capture_output=True, text=True)
+    assert r_xd.returncode == 0
+    xdis = r_xd.stdout
+    for tok in ("pushfq", "popfq", "rdtsc", "rdtscp", "stac", "clac", "%cr0", "%cr4", "swapgs", "lgdt", "lidt", "ltr", "cpuid"):
+        assert tok in xdis, f"missing x86_64 priv insn `{tok}` in disassembly:\n{xdis}"
+
+    arm_priv = td / "wishlist3_arm64_priv.dew"
+    arm_priv.write_text(
+        """
+freestanding;
+export fn exercise_arm64_priv(va: USize) -> U64 {
+    unsafe {
+        let t0 = mrs("tpidr_el1");
+        let s0 = mrs(0xC080u32); // sctlr_el1
+        msr("tpidr_el1", t0);
+        msr(0xC080u32, s0);
+        wfi();
+        wfe();
+        sev();
+        isb();
+        dsb_sy();
+        dmb_sy();
+        tlbi_vmalle1();
+        tlbi_vae1(va);
+        svc(0x80u32);
+        eret();
+        t0 ^ s0
+    }
+}
+"""
+    )
+    arm_priv_o = td / "wishlist3_arm64_priv.o"
+    r_a3 = run(
+        [str(compiler), "--target=aarch64", "--os=none", "--profile=kernel",
+         "--verify-ir", "--verify-clobber", str(arm_priv)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert r_a3.returncode == 0, f"Item 3 aarch64 priv compile failed:\n{r_a3.stderr.decode('utf-8', 'replace')}"
+    arm_priv_o.write_bytes(r_a3.stdout)
+    r_ad = run(["llvm-objdump", "-d", str(arm_priv_o)], capture_output=True, text=True)
+    assert r_ad.returncode == 0
+    adis = r_ad.stdout
+    for tok in ("mrs", "msr", "wfi", "wfe", "sev", "isb", "dsb\tsy", "dmb\tsy", "tlbi\tvmalle1", "tlbi\tvae1", "svc\t#0x80", "eret"):
+        assert tok in adis, f"missing AArch64 priv insn `{tok}` in disassembly:\n{adis}"
+
+    # Item 3 negatives
+    for nname, nsrc, nflags in (
+        ("x86_cr0_no_unsafe", "freestanding;\nexport fn f() -> U64 { read_cr0() }\n", ["--target=x86_64", "--os=none", "--profile=kernel"]),
+        ("x86_cr0_non_fs", "export fn main() -> U32 { let _ = unsafe { read_cr0() }; 0u32 }\n", ["--target=x86_64", "--os=linux"]),
+        ("arm_bad_sysreg", "freestanding;\nexport fn f() -> U64 { unsafe { mrs(\"nonexistent_reg\") } }\n", ["--target=aarch64", "--os=none", "--profile=kernel"]),
+    ):
+        np = td / f"neg_w3_{nname}.dew"
+        np.write_text(nsrc)
+        rn = run([str(compiler), *nflags, str(np)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert rn.returncode != 0 and rn.returncode != 70, f"Item 3 negative {nname} unexpectedly passed/trapped"
+
+    # ------------------------------------------------------------------
+    # Item 4: #section / #align / #noreturn, zero red-zone under
+    #         --profile=kernel, zero R_X86_64_32, dewlink --os none
+    #         --lma-base + __start_dew_extable / __stop_dew_extable.
+    # ------------------------------------------------------------------
+    k4_a = td / "wishlist4_a.dew"
+    k4_a.write_text(
+        """
+freestanding;
+
+#section(".dew_extable")
+pub static EXT_A: U64 = 0x1122334455667788u64;
+
+extern "dew.platform" {
+    fn ext_b_val() -> U64 = "ext_b_val";
+}
+
+#noreturn
+export fn kpanic() -> Unit {
+    while true {
+        unsafe { cpu_halt(); }
+    }
+}
+
+export fn check_diverge(x: U64, y: U64, z: U64) -> U64 {
+    if x == 0u64 {
+        kpanic();
+    } else {
+        let a = x + y;
+        let b = a * z;
+        b ^ ext_b_val()
+    }
+}
+
+#section(".text.boot")
+#align(4096)
+export fn _start() -> Unit {
+    let v = check_diverge(3u64, 4u64, 5u64);
+    if v == 0u64 { kpanic(); }
+    while true { unsafe { cpu_halt(); } }
+}
+"""
+    )
+    k4_b = td / "wishlist4_b.dew"
+    k4_b.write_text(
+        """
+freestanding;
+
+#section(".dew_extable")
+pub static EXT_B: U64 = 0x8877665544332211u64;
+
+extern "dew.address" {
+    fn start_dew_extable() -> U64 = "__start_dew_extable";
+    fn stop_dew_extable() -> U64 = "__stop_dew_extable";
+}
+
+export fn ext_b_val() -> U64 {
+    stop_dew_extable() - start_dew_extable()
+}
+"""
+    )
+    k4_ao = td / "wishlist4_a.o"
+    k4_ao_dbg = td / "wishlist4_a_dbg.o"
+    k4_bo = td / "wishlist4_b.o"
+    for src_p, out_p, extra in (
+        (k4_a, k4_ao, ["--os=none", "--profile=kernel"]),
+        (k4_a, k4_ao_dbg, ["--os=linux", "--debug-info=full"]),
+        (k4_b, k4_bo, ["--os=none", "--profile=kernel"]),
+    ):
+        r4 = run(
+            [str(compiler), "--target=x86_64", "--verify-ir", *extra, str(src_p)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert r4.returncode == 0, f"Item 4 compile failed for {src_p.name} {extra}:\n{r4.stderr.decode('utf-8', 'replace')}"
+        out_p.write_bytes(r4.stdout)
+
+    # Check .text.boot alignment >= 4096 in BOTH normal and --debug-info=full objects!
+    # Also verify .dew.debug is preserved when custom #section functions are present (Audit C P1-2)!
+    for check_obj in (k4_ao, k4_ao_dbg):
+        r_sh = run(["readelf", "-WS", str(check_obj)], capture_output=True, text=True)
+        assert r_sh.returncode == 0
+        boot_lines = [ln for ln in r_sh.stdout.splitlines() if ".text.boot" in ln and ".rela." not in ln]
+        assert len(boot_lines) == 1, f"missing .text.boot section in {check_obj.name}:\n{r_sh.stdout}"
+        align_val = int(boot_lines[0].split()[-1])
+        assert align_val >= 4096, f".text.boot sh_addralign {align_val} < 4096 in {check_obj.name}"
+        if check_obj == k4_ao_dbg:
+            assert ".dew.debug" in r_sh.stdout, f"missing .dew.debug alongside #section in {check_obj.name}:\n{r_sh.stdout}"
+
+    # Audit C P1-1: Verify AArch64 and RV64 emit valid ISA NOPs (never 0x00 UDF/C.ILLEGAL) between #align functions!
+    vec_src = td / "wishlist4_align_pad.dew"
+    vec_src.write_text(
+        """
+freestanding;
+#section(".text.vectors")
+#align(128)
+export fn vec_a() -> U64 { 1u64 }
+#section(".text.vectors")
+#align(128)
+export fn vec_b() -> U64 { 2u64 }
+"""
+    )
+    for pad_arch, bad_tok, good_tok in (
+        ("aarch64", "udf", "d503201f"),
+        ("riscv64", "unimp", "00000013"),
+    ):
+        vo = td / f"wishlist4_pad_{pad_arch}.o"
+        rvp = run(
+            [str(compiler), f"--target={pad_arch}", "--os=none", "--profile=kernel", "--verify-ir", str(vec_src)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert rvp.returncode == 0, f"align pad compile failed on {pad_arch}:\n{rvp.stderr.decode('utf-8', 'replace')}"
+        vo.write_bytes(rvp.stdout)
+        rdp = run(["llvm-objdump", "-d", str(vo)], capture_output=True, text=True)
+        assert rdp.returncode == 0
+        assert bad_tok not in rdp.stdout, f"illegal zero padding ({bad_tok}) in {pad_arch} aligned section:\n{rdp.stdout}"
+        assert good_tok in rdp.stdout, f"missing ISA NOP ({good_tok}) in {pad_arch} aligned section:\n{rdp.stdout}"
+
+    # Verify ZERO R_X86_64_32 relocations (higher-half safe)!
+    for check_obj in (k4_ao, k4_bo):
+        r_rel = run(["readelf", "-Wr", str(check_obj)], capture_output=True, text=True)
+        assert r_rel.returncode == 0
+        assert not re.search(r"\bR_X86_64_32\b", r_rel.stdout), (
+            f"forbidden unsigned R_X86_64_32 relocation in {check_obj.name}:\n{r_rel.stdout}"
+        )
+
+    # Verify ZERO x86-64 red-zone accesses (-N(%rsp)) under --profile=kernel!
+    for check_obj in (k4_ao, k4_bo, x86_priv_o, td / "wishlist1_x86_64.o"):
+        r_rz = run(["llvm-objdump", "-d", str(check_obj)], capture_output=True, text=True)
+        assert r_rz.returncode == 0
+        assert not re.search(r"-0x[0-9a-fA-F]+\(%rsp\)|-[0-9]+\(%rsp\)", r_rz.stdout), (
+            f"forbidden x86-64 red-zone access in {check_obj.name}:\n{r_rz.stdout}"
+        )
+
+    # Link higher-half kernel with dewlink --os none --text-base 0xFFFFFFFF80000000 --lma-base 0x00100000!
+    k4_elf = td / "wishlist4_hh.elf"
+    r_lk = run(
+        [str(dewlink), "--os", "none", "--target", "x86_64",
+         "--text-base", "0xFFFFFFFF80000000", "--lma-base", "0x00100000",
+         str(k4_ao), str(k4_bo), "-o", str(k4_elf)],
+        capture_output=True, text=True,
+    )
+    assert r_lk.returncode == 0, f"Item 4 higher-half dewlink failed:\n{r_lk.stderr}"
+    raw_elf = k4_elf.read_bytes()
+    e_entry, e_phoff = struct.unpack_from("<QQ", raw_elf, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", raw_elf, 54)
+    assert e_entry == 0xFFFFFFFF80000000, f"expected higher-half e_entry, got 0x{e_entry:x}"
+    hh_loads = 0
+    for i in range(e_phnum):
+        p_type, _p_flags, _p_off, p_vaddr, p_paddr, _p_fsz, _p_msz, _p_al = struct.unpack_from(
+            "<IIQQQQQQ", raw_elf, e_phoff + i * e_phentsize
+        )
+        if p_type == 1:
+            hh_loads += 1
+            expected_paddr = 0x00100000 + (p_vaddr - 0xFFFFFFFF80000000)
+            assert p_vaddr >= 0xFFFFFFFF80000000 and p_paddr == expected_paddr, (
+                f"PT_LOAD {i}: vaddr=0x{p_vaddr:x}, paddr=0x{p_paddr:x}, expected paddr=0x{expected_paddr:x}"
+            )
+    assert hh_loads >= 2
+    r_syms4 = run(["readelf", "-Ws", str(k4_elf)], capture_output=True, text=True)
+    assert r_syms4.returncode == 0
+    s4 = {}
+    for ln in r_syms4.stdout.splitlines():
+        parts = ln.split()
+        if len(parts) >= 8 and parts[0].endswith(":") and parts[0][:-1].isdigit():
+            s4[parts[7]] = int(parts[1], 16)
+    assert "__start_dew_extable" in s4 and "__stop_dew_extable" in s4, f"missing __start/__stop_dew_extable:\n{r_syms4.stdout}"
+    assert s4["__stop_dew_extable"] - s4["__start_dew_extable"] == 16, (
+        f"expected 16-byte contiguous .dew_extable across 2 objects, got {s4['__stop_dew_extable'] - s4['__start_dew_extable']}"
+    )
+
+    # Item 4 negatives (#noreturn violations, incl. Audit A P0-2 guard return & P1-7 deferred extern type)
+    for nname, nsrc in (
+        ("noreturn_non_unit", "freestanding;\n#noreturn\nexport fn f() -> U64 { while true {} }\n"),
+        ("noreturn_explicit_ret", "freestanding;\n#noreturn\nexport fn f() -> Unit { return; }\n"),
+        ("noreturn_fallthrough", "freestanding;\n#noreturn\nexport fn f() -> Unit { let x = 1u64; }\n"),
+        ("noreturn_guard_ret", "freestanding;\n#noreturn\nexport fn f(c: Bool) -> Unit { guard c return\nwhile true {} }\n"),
+        ("noreturn_extern_deferred", "freestanding;\ntype Code = U64\nextern \"dew.platform\" { #noreturn fn die() -> Code = \"die\"; }\nexport fn f() -> U64 { 0u64 }\n"),
+    ):
+        np = td / f"neg_w4_{nname}.dew"
+        np.write_text(nsrc)
+        rn = run([str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", str(np)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert rn.returncode != 0 and rn.returncode != 70, f"Item 4 negative {nname} unexpectedly passed/trapped"
+
+    # ------------------------------------------------------------------
+    # Item 5: dew.json "modules" for pub opaque subsystem isolation
+    # ------------------------------------------------------------------
+    mod_proj = td / "wishlist5_proj"
+    (mod_proj / "src" / "mm").mkdir(parents=True)
+    (mod_proj / "src" / "sched").mkdir(parents=True)
+    (mod_proj / "dew.json").write_text(
+        json.dumps({
+            "name": "dewos_mod_test",
+            "modules": {
+                "mm": ["src/mm/*.dew"],
+                "sched": "src/sched",
+            },
+        })
+    )
+    (mod_proj / "src" / "mm" / "frame.dew").write_text(
+        """
+pub opaque enum FrameId {
+    FrameId(U64)
+}
+pub fn frame_new(n: U64) -> FrameId {
+    prove n == n
+    FrameId::FrameId(n)
+}
+pub fn frame_raw(f: FrameId) -> U64 {
+    match f { FrameId(n) => { prove n == n; n } }
+}
+"""
+    )
+    (mod_proj / "src" / "sched" / "task.dew").write_text(
+        """
+export fn main() -> U32 {
+    let f = frame_new(42u64);
+    prove frame_raw(f) == frame_raw(f)
+    if frame_raw(f) == 42u64 { 0u32 } else { 1u32 }
+}
+test "dew.json module isolation works in dew test" {
+    assert(frame_raw(frame_new(7u64)) == 7u64)
+}
+"""
+    )
+    for subcmd in (["check"], ["prove"], ["test"]):
+        r5 = subprocess.run([str(dew), *subcmd], cwd=mod_proj, capture_output=True, text=True)
+        assert r5.returncode == 0, f"Item 5 `dew {' '.join(subcmd)}` failed:\n{r5.stdout}\n{r5.stderr}"
+    r5b = subprocess.run([str(dew), "build", "-o", str(td / "w5_app")], cwd=mod_proj, capture_output=True, text=True)
+    assert r5b.returncode == 0, f"Item 5 `dew build` failed:\n{r5b.stderr}"
+    assert run([str(td / "w5_app")], capture_output=True).returncode == 0
+
+    # Negative: sched must NOT be able to construct mm's pub opaque FrameId directly!
+    (mod_proj / "src" / "sched" / "bad.dew").write_text(
+        "fn leak() -> FrameId { FrameId::FrameId(1u64) }\n"
+    )
+    r5_neg = subprocess.run([str(dew), "check"], cwd=mod_proj, capture_output=True, text=True)
+    assert r5_neg.returncode != 0, "Item 5 negative: sched unexpectedly constructed mm's pub opaque FrameId"
+
+    # ------------------------------------------------------------------
+    # Item 6 + DewOS Steering #1 & #2:
+    #   - #feature(os == "none") freestanding; dual-mode kernel + host `dew test`
+    #   - Proof-only MathInt lemma inside --os=none --profile=kernel --prove-strict
+    #   - K_CORE-proven nonzero division in freestanding (elided OP_GUARD_ZERO)
+    #   - Fail-closed negative: unproven freestanding division still rejects numeric_trap
+    # ------------------------------------------------------------------
+    dual_src = td / "wishlist6_dual.dew"
+    dual_src.write_text(
+        """
+#feature(os == "none")
+freestanding;
+
+#feature(os == "none")
+pub unsafe fn arch_halt() -> Unit {
+    prove 1u32 == 1u32
+    unsafe { cpu_halt(); }
+}
+
+lemma kernel_math_bound(x: MathInt) {
+    requires x >= 0
+    prove x + 1 > 0
+}
+
+export fn kernel_div_proven(a: U64, b: U64) -> U64 {
+    requires b >= 1u64
+    returns(r => r <= a)
+    a / b
+}
+
+#feature(os != "none")
+test "host test runs alongside conditional freestanding and OP_CPU_PRIV" {
+    assert(kernel_div_proven(100u64, 4u64) == 25u64)
+}
+"""
+    )
+    # 1. Bare-metal kernel compile + --prove-strict passes with 0 dd_* and elided OP_GUARD_ZERO (both release & --opt=debug)!
+    for extra_opt in ([], ["--opt=debug"]):
+        r6_k = run(
+            [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--prove-strict", *extra_opt, str(dual_src)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert r6_k.returncode == 0, f"Item 6 kernel --prove-strict {extra_opt} failed:\n{r6_k.stderr.decode('utf-8', 'replace')}"
+        dual_o = td / f"wishlist6_dual_{len(extra_opt)}.o"
+        dual_o.write_bytes(r6_k.stdout)
+        r6_sym = run(["readelf", "-Ws", str(dual_o)], capture_output=True, text=True)
+        assert r6_sym.returncode == 0 and "dd_" not in r6_sym.stdout
+
+    # 2. Same file runs under host `dew test` without triggering DIAG_FREESTANDING_REQUIRED!
+    r6_t = run([str(dew), "test", str(dual_src)], capture_output=True, text=True)
+    assert r6_t.returncode == 0, f"Item 6 host `dew test` failed:\n{r6_t.stdout}\n{r6_t.stderr}"
+
+    # 3. Negative for Steering #2: unproven freestanding division MUST still fail closed with numeric_trap!
+    unproven_div = td / "wishlist6_unproven_div.dew"
+    unproven_div.write_text(
+        """
+freestanding;
+export fn bad_div(a: U64, b: U64) -> U64 {
+    prove a == a
+    a / b
+}
+"""
+    )
+    r6_neg = run(
+        [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--prove", str(unproven_div)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    assert r6_neg.returncode != 0 and b"numeric_trap" in r6_neg.stderr, (
+        f"Steering #2 negative failed to reject unproven division with numeric_trap (rc={r6_neg.returncode}):\n"
+        f"{r6_neg.stderr.decode('utf-8', 'replace')}"
+    )
+
+    print("PASS: all 6 DewOS wishlist items + both freestanding prover ergonomics features verified end-to-end")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -1524,6 +2242,7 @@ def main():
         check_rv64_opensbi_hello_kernel(compiler, td_path)
         check_unsafe_fn_pointer(dew, compiler, td_path)
         check_negatives(compiler, td_path)
+        check_dewos_wishlist_features(dew, compiler, td_path)
     print("ALL NATIVE MEMORY & KERNEL FOUNDATION CHECKS PASSED!")
 
 

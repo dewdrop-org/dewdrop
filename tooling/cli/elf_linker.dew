@@ -1383,7 +1383,8 @@ fn el_scan_headers(
             // SHF_EXCLUDE (e.g. materialized .dew.debug) -> never emit
             bucket = 0u32;
         } else if (sh_flags & 2u64) != 0u64 { // SHF_ALLOC
-            if (sh_flags & 1024u64) != 0u64 { // SHF_TLS -> fallback
+            if (sh_flags & 1024u64) != 0u64 || (sh_flags & 5u64) == 5u64 || (sh_type == 8u32 && (sh_flags & 4u64) != 0u64) {
+                // SHF_TLS, WX ("awx"), or executable SHT_NOBITS -> unsupported (fallback to lld / bare-metal error)
                 let _ = rt_fs_close(fd);
                 return 2;
             }
@@ -1487,6 +1488,31 @@ fn el_scan_headers(
     0
 }
 
+fn el_is_standard_alloc_sec_name(shstr: &Array<U8>, off: U32, len: U32) -> Bool {
+    if len == 0u32 { return true; }
+    prove len > 0u32
+    el_slice_eq_str(shstr, off, len, ".text") ||
+    el_slice_eq_str(shstr, off, len, ".rodata") ||
+    el_slice_eq_str(shstr, off, len, ".data") ||
+    el_slice_eq_str(shstr, off, len, ".bss") ||
+    el_slice_eq_str(shstr, off, len, ".eh_frame") ||
+    el_slice_eq_str(shstr, off, len, ".text.boot") ||
+    el_slice_starts_with(shstr, off, len, ".text.boot.") ||
+    el_slice_starts_with(shstr, off, len, ".text.locality.")
+}
+
+fn el_intern_pool_slice(shstr: &Array<U8>, sh_name: U32, nlen: U32, pool: &Array<U8>) -> U64 {
+    let p_off = pool.length;
+    var j = 0u32;
+    while j < nlen {
+        invariant j <= nlen
+        decreases nlen - j
+        pool.push(shstr[sh_name + j]);
+        j = j + 1u32;
+    }
+    u32_pair(p_off, nlen)
+}
+
 fn el_scan_locality_names(
     fd: U32,
     obj_info: U64,
@@ -1506,25 +1532,23 @@ fn el_scan_locality_names(
     if shnum <= 1u32 { return; }
     var k = 1u32;
     while k < shnum {
+        invariant k <= shnum
+        decreases shnum - k
         let sb = (sec_base + k) * 9u32;
         let bkt = u32_high(sec_tab[sb]);
-        if bkt == 3u32 || bkt == 16u32 {
+        if bkt == 1u32 || bkt == 3u32 || bkt == 4u32 || bkt == 5u32 || bkt == 16u32 {
             let sh_name = u32_low(sec_tab[sb + 2u32]);
             let nlen = el_cstr_len(&shstr, sh_name);
-            if bkt == 16u32 || el_slice_starts_with(&shstr, sh_name, nlen, ".text.locality.") {
-                if bkt == 3u32 {
-                    let oi = u32_low(sec_tab[sb]);
-                    sec_tab[sb] = u32_pair(oi, 2u32); // promote to bucket 2
-                }
-                let p_off = pool.length;
-                var j = 0u32;
-                while j < nlen {
-                    invariant j <= nlen
-                    decreases nlen - j
-                    pool.push(shstr[sh_name + j]);
-                    j = j + 1u32;
-                }
-                sec_tab[sb + 2u32] = u32_pair(p_off, nlen);
+            if bkt == 16u32 {
+                sec_tab[sb + 2u32] = el_intern_pool_slice(&shstr, sh_name, nlen, pool);
+            } else if bkt == 3u32 && el_slice_starts_with(&shstr, sh_name, nlen, ".text.locality.") {
+                let oi = u32_low(sec_tab[sb]);
+                sec_tab[sb] = u32_pair(oi, 2u32); // promote to bucket 2
+                sec_tab[sb + 2u32] = el_intern_pool_slice(&shstr, sh_name, nlen, pool);
+            } else if !el_is_standard_alloc_sec_name(&shstr, sh_name, nlen) {
+                sec_tab[sb + 2u32] = el_intern_pool_slice(&shstr, sh_name, nlen, pool);
+            } else {
+                sec_tab[sb + 2u32] = 0u64;
             }
         }
         k = k + 1u32;
@@ -1779,6 +1803,19 @@ fn el_apply_link_opts(
                 }
                 ctx[57u32] = ctx[57u32] | 3u64;
                 ctx[58u32] = base_addr;
+            } else if tag == 76u8 { // L:<addr> -> custom --lma-base (physical load address)
+                let parsed: Array<U64> = [];
+                if !el_parse_u64_addr(&item, 2u32, item.length, &parsed) {
+                    ca_err("dew link", "invalid --lma-base address (expected hex 0x... or unsigned decimal U64)");
+                    return false;
+                }
+                let lma_addr = parsed[0u32];
+                if (lma_addr & 4095u64) != 0u64 {
+                    ca_err("dew link", "--lma-base must be 4 KiB page-aligned");
+                    return false;
+                }
+                ctx[57u32] = ctx[57u32] | 9u64;
+                ctx[62u32] = lma_addr;
             } else if tag == 83u8 { // S:<bytes> -> custom --stack-size
                 let parsed: Array<U64> = [];
                 if !el_parse_u64_addr(&item, 2u32, item.length, &parsed) {
@@ -1884,7 +1921,92 @@ fn el_is_linker_sym(machine: U32, pool: &Array<U8>, off: U32, len: U32) -> Bool 
     el_slice_eq_str(pool, off, len, "__data_end")
 }
 
-fn el_check_undefined(machine: U32, pool: &Array<U8>, sym_tab: &Array<U32>) -> Bool {
+fn el_is_c_ident_start(b: U8) -> Bool {
+    if b >= b'A' && b <= b'Z' {
+        prove b >= 65u8 && b <= 90u8
+        return true;
+    }
+    if b >= b'a' && b <= b'z' {
+        prove b >= 97u8 && b <= 122u8
+        return true;
+    }
+    b == b'_'
+}
+
+fn el_is_c_ident_cont(b: U8) -> Bool {
+    if el_is_c_ident_start(b) { return true; }
+    if b >= b'0' && b <= b'9' {
+        prove b >= 48u8 && b <= 57u8
+        return true;
+    }
+    false
+}
+
+fn el_custom_sec_ident_span(pool: &Array<U8>, span: U64) -> U64 {
+    var s_off = u32_low(span);
+    var s_len = u32_high(span);
+    if s_len == 0u32 { return 0u64; }
+    if s_off >= pool.length || pool.length - s_off < s_len { return 0u64; }
+    if pool[s_off] == b'.' {
+        s_off = s_off + 1u32;
+        s_len = s_len - 1u32;
+    }
+    if s_len == 0u32 { return 0u64; }
+    if !el_is_c_ident_start(pool[s_off]) { return 0u64; }
+    var i = 1u32;
+    while i < s_len {
+        invariant i <= s_len
+        decreases s_len - i
+        if !el_is_c_ident_cont(pool[s_off + i]) { return 0u64; }
+        i = i + 1u32;
+    }
+    u32_pair(s_off, s_len)
+}
+
+// Returns u32_pair(1, 8) for "__start_<nonempty>", u32_pair(2, 7) for "__stop_<nonempty>", else 0.
+fn el_match_start_stop_sym(pool: &Array<U8>, off: U32, len: U32) -> U64 {
+    if len > 8u32 && el_slice_starts_with(pool, off, len, "__start_") {
+        let r = u32_pair(1u32, 8u32);
+        prove u32_low(r) == 1u32 && u32_high(r) == 8u32
+        return r;
+    }
+    if len > 7u32 && el_slice_starts_with(pool, off, len, "__stop_") {
+        let r = u32_pair(2u32, 7u32);
+        prove u32_low(r) == 2u32 && u32_high(r) == 7u32
+        return r;
+    }
+    0u64
+}
+
+fn el_has_custom_sec_for_sym(pool: &Array<U8>, off: U32, len: U32, sec_tab: &Array<U64>) -> Bool {
+    let m = el_match_start_stop_sym(pool, off, len);
+    if m == 0u64 { return false; }
+    let pfx = u32_high(m);
+    if len <= pfx { return false; }
+    let id_off = off + pfx;
+    let id_len = len - pfx;
+    let nsecs = sec_tab.length / 9u32;
+    var si = 0u32;
+    while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
+        let sb = si * 9u32;
+        let bkt = u32_high(sec_tab[sb]);
+        if bkt == 1u32 || bkt == 3u32 || bkt == 4u32 || bkt == 5u32 {
+            let nspan = sec_tab[sb + 2u32];
+            if u32_high(nspan) > 0u32 {
+                let id_span = el_custom_sec_ident_span(pool, nspan);
+                if u32_high(id_span) == id_len && el_slices_eq(pool, u32_low(id_span), pool, id_off, id_len) {
+                    return true;
+                }
+            }
+        }
+        si = si + 1u32;
+    }
+    false
+}
+
+fn el_check_undefined(machine: U32, pool: &Array<U8>, sym_tab: &Array<U32>, sec_tab: &Array<U64>) -> Bool {
     let nsyms = sym_tab.length / 12u32;
     let msg: Array<U8> = [];
     var ok = true;
@@ -1910,7 +2032,8 @@ fn el_check_undefined(machine: U32, pool: &Array<U8>, sym_tab: &Array<U32>) -> B
                 ok = false;
             } else if sym_tab[tgt * 12u32 + 2u32] < 2u32 {
                 let tb = tgt * 12u32;
-                if !el_is_linker_sym(machine, pool, sym_tab[tb], sym_tab[tb + 1u32]) {
+                if !el_is_linker_sym(machine, pool, sym_tab[tb], sym_tab[tb + 1u32]) &&
+                    !el_has_custom_sec_for_sym(pool, sym_tab[tb], sym_tab[tb + 1u32], sec_tab) {
                     if missing < 16u32 {
                         bp_clear(&msg);
                         let _ = cli_buf_append_slice(&msg, pool, sym_tab[tb], sym_tab[tb] + sym_tab[tb + 1u32]);
@@ -1925,7 +2048,8 @@ fn el_check_undefined(machine: U32, pool: &Array<U8>, sym_tab: &Array<U32>) -> B
             if wrap_kind != 0u32 { target = sym_tab[base + 6u32]; }
             if !el_sym_is_defined(sym_tab, target) {
                 let tb = target * 12u32;
-                if !el_is_linker_sym(machine, pool, sym_tab[tb], sym_tab[tb + 1u32]) {
+                if !el_is_linker_sym(machine, pool, sym_tab[tb], sym_tab[tb + 1u32]) &&
+                    !el_has_custom_sec_for_sym(pool, sym_tab[tb], sym_tab[tb + 1u32], sec_tab) {
                     if missing < 16u32 {
                         bp_clear(&msg);
                         let _ = cli_buf_append_slice(&msg, pool, sym_tab[tb], sym_tab[tb] + sym_tab[tb + 1u32]);
@@ -2000,9 +2124,11 @@ fn el_synthesize_linker_syms(
     machine: U32,
     pool: &Array<U8>,
     sym_tab: &Array<U32>,
-    vals: &Array<U64>
+    vals: &Array<U64>,
+    custom_bounds: &Array<U64>
 ) -> Unit {
     let nsyms = sym_tab.length / 12u32;
+    let nbounds = custom_bounds.length / 3u32;
     var gi = 0u32;
     while gi < nsyms {
         invariant gi <= nsyms
@@ -2037,6 +2163,28 @@ fn el_synthesize_linker_syms(
                 v = vals[9u32];
             } else {
                 matched = false;
+                let m = el_match_start_stop_sym(pool, off, len);
+                if m != 0u64 {
+                    let kind = u32_low(m);
+                    let pfx = u32_high(m);
+                    if len > pfx {
+                        let id_off = off + pfx;
+                        let id_len = len - pfx;
+                        var bi = 0u32;
+                        while bi < nbounds {
+                            invariant bi <= nbounds
+                            decreases nbounds - bi
+                            let nspan = custom_bounds[bi * 3u32];
+                            let id_span = el_custom_sec_ident_span(pool, nspan);
+                            if u32_high(id_span) == id_len && el_slices_eq(pool, u32_low(id_span), pool, id_off, id_len) {
+                                v = if kind == 1u32 { custom_bounds[bi * 3u32 + 1u32] } else { custom_bounds[bi * 3u32 + 2u32] };
+                                matched = true;
+                                break;
+                            }
+                            bi = bi + 1u32;
+                        }
+                    }
+                }
             }
             if matched {
                 sym_tab[base + 2u32] = 5u32; // SHN_ABS
@@ -2109,6 +2257,111 @@ fn el_layout_debug_sections(sec_tab: &Array<U64>, dbg_start: U64, ctx: &Array<U6
     dbg_cur
 }
 
+fn el_check_custom_ident_collisions(unique_spans: &Array<U64>, pool: &Array<U8>) -> Bool {
+    let n = unique_spans.length;
+    var a = 0u32;
+    while a < n {
+        invariant a <= n
+        decreases n - a
+        let id_a = el_custom_sec_ident_span(pool, unique_spans[a]);
+        let len_a = u32_high(id_a);
+        if len_a > 0u32 {
+            let off_a = u32_low(id_a);
+            var b = a + 1u32;
+            while b < n {
+                invariant b <= n
+                decreases n - b
+                let id_b = el_custom_sec_ident_span(pool, unique_spans[b]);
+                if u32_high(id_b) == len_a && el_slices_eq(pool, off_a, pool, u32_low(id_b), len_a) {
+                    let msg: Array<U8> = [];
+                    let _ = cli_buf_append_slice(&msg, pool, off_a, off_a + len_a);
+                    ca_err_detail("dew link", "conflicting custom section names for __start_/__stop_ identifier: ", &msg);
+                    return false;
+                }
+                b = b + 1u32;
+            }
+        }
+        a = a + 1u32;
+    }
+    true
+}
+
+fn el_unify_custom_sections(sec_tab: &Array<U64>, pool: &Array<U8>) -> Bool {
+    let nsecs = sec_tab.length / 9u32;
+    let custom_list: Array<U32> = [];
+    var si = 0u32;
+    while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
+        let sb = si * 9u32;
+        let bkt = u32_high(sec_tab[sb]);
+        if (bkt == 1u32 || bkt == 3u32 || bkt == 4u32 || bkt == 5u32) && u32_high(sec_tab[sb + 2u32]) > 0u32 {
+            custom_list.push(si);
+        }
+        si = si + 1u32;
+    }
+    let clen = custom_list.length;
+    if clen <= 1u32 { return true; }
+    el_sort_locality(&custom_list, sec_tab, pool);
+
+    let unique_spans: Array<U64> = [];
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        let first_si = custom_list[ci];
+        let g_span = sec_tab[first_si * 9u32 + 2u32];
+        let g_off = u32_low(g_span);
+        let g_len = u32_high(g_span);
+        var has_ro = false;
+        var has_exec = false;
+        var has_rw = false;
+        var has_nobits = false;
+        var cj = ci;
+        while cj < clen {
+            invariant cj <= clen
+            decreases clen - cj
+            let cur_si = custom_list[cj];
+            let cur_sb = cur_si * 9u32;
+            let c_span = sec_tab[cur_sb + 2u32];
+            if cj > ci && (u32_high(c_span) != g_len || !el_slices_eq(pool, u32_low(c_span), pool, g_off, g_len)) {
+                break;
+            }
+            let bkt = u32_high(sec_tab[cur_sb]);
+            if bkt == 1u32 { has_ro = true; }
+            else if bkt == 3u32 { has_exec = true; }
+            else if bkt == 4u32 { has_rw = true; }
+            else if bkt == 5u32 { has_nobits = true; }
+            cj = cj + 1u32;
+        }
+        if (has_exec && (has_ro || has_rw || has_nobits)) || (has_nobits && (has_ro || has_rw)) {
+            let msg: Array<U8> = [];
+            let _ = cli_buf_append_slice(&msg, pool, g_off, g_off + g_len);
+            ca_err_detail("dew link", "incompatible section flags or type for custom section: ", &msg);
+            return false;
+        }
+        if has_ro && has_rw && ci < cj {
+            var pk = ci;
+            while pk < cj {
+                invariant pk <= cj
+                decreases cj - pk
+                let psi = custom_list[pk];
+                let psb = psi * 9u32;
+                if u32_high(sec_tab[psb]) == 1u32 {
+                    let oi = u32_low(sec_tab[psb]);
+                    sec_tab[psb] = u32_pair(oi, 4u32);
+                    sec_tab[psb + 8u32] = sec_tab[psb + 8u32] | 1u64;
+                }
+                pk = pk + 1u32;
+            }
+        }
+        unique_spans.push(g_span);
+        if cj <= ci || cj > clen { break; }
+        ci = cj;
+    }
+    el_check_custom_ident_collisions(&unique_spans, pool)
+}
+
 fn el_bm_place_sec(
     sec_tab: &Array<U64>,
     si: U32,
@@ -2125,14 +2378,6 @@ fn el_bm_place_sec(
         return false;
     }
     prove al <= 4096u64;
-    if sz == 0u64 {
-        let v0 = state[0u32];
-        let o0 = state[1u32];
-        sec_tab[sb + 6u32] = v0;
-        sec_tab[sb + 7u32] = o0;
-        prove sec_tab[sb + 6u32] == v0 && sec_tab[sb + 7u32] == o0;
-        return true;
-    }
     let cur_v = state[0u32];
     let cur_o = state[1u32];
     let aligned_v = el_checked_align_up_u64(cur_v, al, ovf);
@@ -2183,20 +2428,270 @@ fn el_place_sec_mode(
     }
 }
 
+fn el_place_bucket_progbits(
+    sec_tab: &Array<U64>,
+    pool: &Array<U8>,
+    bkt: U32,
+    std_base: U64,
+    state: &Array<U64>,
+    custom_bounds: &Array<U64>
+) -> Bool {
+    let nsecs = sec_tab.length / 9u32;
+    let ovf: Array<U32> = [0u32];
+    let custom_list: Array<U32> = [];
+    var si = 0u32;
+    while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == bkt {
+            if u32_high(sec_tab[sb + 2u32]) == 0u32 {
+                if !el_place_sec_mode(sec_tab, si, std_base, state, &ovf) {
+                    if state.length > 2u32 { state[2u32] = u64_from_u32(ovf[0u32]); }
+                    return false;
+                }
+            } else {
+                custom_list.push(si);
+            }
+        }
+        si = si + 1u32;
+    }
+    if custom_list.length > 1u32 {
+        el_sort_locality(&custom_list, sec_tab, pool);
+    }
+    let clen = custom_list.length;
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        let first_si = custom_list[ci];
+        let g_span = sec_tab[first_si * 9u32 + 2u32];
+        let g_off = u32_low(g_span);
+        let g_len = u32_high(g_span);
+        var g_start = if std_base == 0u64 { state[0u32] } else { std_base + state[0u32] };
+        var g_stop = g_start;
+        var started = false;
+        var cj = ci;
+        while cj < clen {
+            invariant cj <= clen
+            decreases clen - cj
+            let cur_si = custom_list[cj];
+            let c_span = sec_tab[cur_si * 9u32 + 2u32];
+            if cj > ci && (u32_high(c_span) != g_len || !el_slices_eq(pool, u32_low(c_span), pool, g_off, g_len)) {
+                break;
+            }
+            if !el_place_sec_mode(sec_tab, cur_si, std_base, state, &ovf) {
+                if state.length > 2u32 { state[2u32] = u64_from_u32(ovf[0u32]); }
+                return false;
+            }
+            let cur_sb = cur_si * 9u32;
+            let cur_sz = sec_tab[cur_sb + 4u32];
+            if cur_sz > 0u64 {
+                let cur_v = sec_tab[cur_sb + 6u32];
+                if !started {
+                    g_start = cur_v;
+                    started = true;
+                }
+                g_stop = cur_v + cur_sz;
+            }
+            cj = cj + 1u32;
+        }
+        if !started {
+            g_start = if std_base == 0u64 { state[0u32] } else { std_base + state[0u32] };
+            g_stop = g_start;
+        }
+        custom_bounds.push(g_span);
+        custom_bounds.push(g_start);
+        custom_bounds.push(g_stop);
+        if cj <= ci || cj > clen { break; }
+        ci = cj;
+    }
+    true
+}
+
+fn el_record_empty_custom_bounds(
+    sec_tab: &Array<U64>,
+    pool: &Array<U8>,
+    bkt: U32,
+    vaddr: U64,
+    custom_bounds: &Array<U64>
+) -> Unit {
+    let nsecs = sec_tab.length / 9u32;
+    let custom_list: Array<U32> = [];
+    var si = 0u32;
+    while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == bkt && u32_high(sec_tab[sb + 2u32]) > 0u32 {
+            custom_list.push(si);
+        }
+        si = si + 1u32;
+    }
+    if custom_list.length > 1u32 {
+        el_sort_locality(&custom_list, sec_tab, pool);
+    }
+    let clen = custom_list.length;
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        let g_span = sec_tab[custom_list[ci] * 9u32 + 2u32];
+        let g_off = u32_low(g_span);
+        let g_len = u32_high(g_span);
+        var cj = ci + 1u32;
+        while cj < clen {
+            invariant cj <= clen
+            decreases clen - cj
+            let c_span = sec_tab[custom_list[cj] * 9u32 + 2u32];
+            if u32_high(c_span) != g_len || !el_slices_eq(pool, u32_low(c_span), pool, g_off, g_len) {
+                break;
+            }
+            cj = cj + 1u32;
+        }
+        custom_bounds.push(g_span);
+        custom_bounds.push(vaddr);
+        custom_bounds.push(vaddr);
+        if cj <= ci || cj > clen { break; }
+        ci = cj;
+    }
+}
+
+fn el_place_nobits_sec(
+    sec_tab: &Array<U64>,
+    si: U32,
+    max_al: U64,
+    bss_state: &Array<U64>,
+    ovf: &Array<U32>
+) -> Bool {
+    if bss_state.length < 4u32 { return false; }
+    let sb = si * 9u32;
+    let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+    let sz = sec_tab[sb + 4u32];
+    if max_al != 0u64 {
+        if al > max_al {
+            ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
+            ovf[0u32] = 2u32;
+            return false;
+        }
+        prove al <= max_al
+    }
+    let cur_mem = bss_state[0u32];
+    let file_off = bss_state[3u32];
+    let aligned = el_checked_align_up_u64(cur_mem, al, ovf);
+    if ovf[0u32] != 0u32 { return false; }
+    if bss_state[2u32] == 0u64 && (max_al == 0u64 || sz > 0u64) {
+        bss_state[1u32] = aligned;
+        bss_state[2u32] = 1u64;
+    }
+    sec_tab[sb + 6u32] = aligned;
+    sec_tab[sb + 7u32] = file_off;
+    let next_mem = el_checked_add_u64(aligned, sz, ovf);
+    if ovf[0u32] != 0u32 { return false; }
+    bss_state[0u32] = next_mem;
+    true
+}
+
+// `bss_state`: [cur_mem, bss_vaddr, has_bss(0|1), file_off, ovf_u64]
+fn el_place_bucket_nobits(
+    sec_tab: &Array<U64>,
+    pool: &Array<U8>,
+    max_al: U64,
+    bss_state: &Array<U64>,
+    custom_bounds: &Array<U64>
+) -> Bool {
+    if bss_state.length < 5u32 { return false; }
+    let nsecs = sec_tab.length / 9u32;
+    let ovf: Array<U32> = [0u32];
+    let custom_list: Array<U32> = [];
+    var si = 0u32;
+    while si < nsecs {
+        invariant si <= nsecs
+        decreases nsecs - si
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 5u32 {
+            if u32_high(sec_tab[sb + 2u32]) == 0u32 {
+                if !el_place_nobits_sec(sec_tab, si, max_al, bss_state, &ovf) {
+                    bss_state[4u32] = u64_from_u32(ovf[0u32]);
+                    return false;
+                }
+            } else {
+                custom_list.push(si);
+            }
+        }
+        si = si + 1u32;
+    }
+    if custom_list.length > 1u32 {
+        el_sort_locality(&custom_list, sec_tab, pool);
+    }
+    let clen = custom_list.length;
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        let first_si = custom_list[ci];
+        let g_span = sec_tab[first_si * 9u32 + 2u32];
+        let g_off = u32_low(g_span);
+        let g_len = u32_high(g_span);
+        var g_start = bss_state[0u32];
+        var g_stop = g_start;
+        var started = false;
+        var cj = ci;
+        while cj < clen {
+            invariant cj <= clen
+            decreases clen - cj
+            let cur_si = custom_list[cj];
+            let c_span = sec_tab[cur_si * 9u32 + 2u32];
+            if cj > ci && (u32_high(c_span) != g_len || !el_slices_eq(pool, u32_low(c_span), pool, g_off, g_len)) {
+                break;
+            }
+            if !el_place_nobits_sec(sec_tab, cur_si, max_al, bss_state, &ovf) {
+                bss_state[4u32] = u64_from_u32(ovf[0u32]);
+                return false;
+            }
+            let cur_sb = cur_si * 9u32;
+            let cur_sz = sec_tab[cur_sb + 4u32];
+            if cur_sz > 0u64 {
+                let cur_v = sec_tab[cur_sb + 6u32];
+                if !started {
+                    g_start = cur_v;
+                    started = true;
+                }
+                g_stop = cur_v + cur_sz;
+            }
+            cj = cj + 1u32;
+        }
+        if !started {
+            g_start = bss_state[0u32];
+            g_stop = g_start;
+        }
+        custom_bounds.push(g_span);
+        custom_bounds.push(g_start);
+        custom_bounds.push(g_stop);
+        if cj <= ci || cj > clen { break; }
+        ci = cj;
+    }
+    true
+}
+
 fn el_place_rx_sections(
     sec_tab: &Array<U64>,
     pool: &Array<U8>,
     std_base: U64,
     state: &Array<U64>,
-    ovf: &Array<U32>
+    custom_bounds: &Array<U64>
 ) -> Bool {
     let nsecs = sec_tab.length / 9u32;
+    let ovf: Array<U32> = [0u32];
     var si = 0u32;
     while si < nsecs {
         invariant si <= nsecs
         decreases nsecs - si
         if u32_high(sec_tab[si * 9u32]) == 15u32 {
-            if !el_place_sec_mode(sec_tab, si, std_base, state, ovf) { return false; }
+            if !el_place_sec_mode(sec_tab, si, std_base, state, &ovf) {
+                if state.length > 2u32 { state[2u32] = u64_from_u32(ovf[0u32]); }
+                return false;
+            }
         }
         si = si + 1u32;
     }
@@ -2220,7 +2715,10 @@ fn el_place_rx_sections(
     while li < boot_len {
         invariant li <= boot_len
         decreases boot_len - li
-        if !el_place_sec_mode(sec_tab, boot_sub[li], std_base, state, ovf) { return false; }
+        if !el_place_sec_mode(sec_tab, boot_sub[li], std_base, state, &ovf) {
+            if state.length > 2u32 { state[2u32] = u64_from_u32(ovf[0u32]); }
+            return false;
+        }
         li = li + 1u32;
     }
     let loc_len = loc_list.length;
@@ -2228,19 +2726,13 @@ fn el_place_rx_sections(
     while li < loc_len {
         invariant li <= loc_len
         decreases loc_len - li
-        if !el_place_sec_mode(sec_tab, loc_list[li], std_base, state, ovf) { return false; }
+        if !el_place_sec_mode(sec_tab, loc_list[li], std_base, state, &ovf) {
+            if state.length > 2u32 { state[2u32] = u64_from_u32(ovf[0u32]); }
+            return false;
+        }
         li = li + 1u32;
     }
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        if u32_high(sec_tab[si * 9u32]) == 3u32 {
-            if !el_place_sec_mode(sec_tab, si, std_base, state, ovf) { return false; }
-        }
-        si = si + 1u32;
-    }
-    true
+    el_place_bucket_progbits(sec_tab, pool, 3u32, std_base, state, custom_bounds)
 }
 
 // Finalize defined symbol virtual addresses and place SHN_COMMON symbols into .bss.
@@ -2323,12 +2815,16 @@ fn el_compute_layout_bare_metal(
     let nsecs = sec_tab.length / 9u32;
     let got_count = u32_low(ctx[25u32]);
     let ovf: Array<U32> = [0u32];
-    let state: Array<U64> = [text_base, 4096u64]; // [cur_vaddr, cur_off]
+    let state: Array<U64> = [text_base, 4096u64, 0u64]; // [cur_vaddr, cur_off, ovf]
+    let custom_bounds: Array<U64> = [];
 
     // 1. RX segment: strictly starts at text_base (p_offset = 0x1000, headers stay outside PT_LOAD).
     let rx_vaddr = state[0u32];
     let rx_off = state[1u32];
-    if !el_place_rx_sections(sec_tab, pool, 0u64, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
+    if !el_place_rx_sections(sec_tab, pool, 0u64, &state, &custom_bounds) {
+        ovf[0u32] = u32_low(state[2u32]);
+        return el_bm_err_if_ovf(&ovf);
+    }
     let rx_filesz = state[1u32] - rx_off;
     let has_rx = rx_filesz > 0u64;
 
@@ -2372,14 +2868,9 @@ fn el_compute_layout_bare_metal(
         }
         rodata_vaddr = state[0u32];
         rodata_off = state[1u32];
-        si = 0u32;
-        while si < nsecs {
-            invariant si <= nsecs
-            decreases nsecs - si
-            if u32_high(sec_tab[si * 9u32]) == 1u32 {
-                if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
-            }
-            si = si + 1u32;
+        if !el_place_bucket_progbits(sec_tab, pool, 1u32, 0u64, &state, &custom_bounds) {
+            ovf[0u32] = u32_low(state[2u32]);
+            return el_bm_err_if_ovf(&ovf);
         }
         rodata_sz = state[1u32] - rodata_off;
         si = 0u32;
@@ -2417,6 +2908,7 @@ fn el_compute_layout_bare_metal(
             }
             si = si + 1u32;
         }
+        el_record_empty_custom_bounds(sec_tab, pool, 1u32, rodata_vaddr, &custom_bounds);
     }
 
     // 3. RW segment (optional: .data + .got + .bss + SHN_COMMON + optional stack).
@@ -2443,14 +2935,9 @@ fn el_compute_layout_bare_metal(
     let rw_off = state[1u32];
 
     if has_rw_content {
-        si = 0u32;
-        while si < nsecs {
-            invariant si <= nsecs
-            decreases nsecs - si
-            if u32_high(sec_tab[si * 9u32]) == 4u32 {
-                if !el_bm_place_sec(sec_tab, si, &state, &ovf) { return el_bm_err_if_ovf(&ovf); }
-            }
-            si = si + 1u32;
+        if !el_place_bucket_progbits(sec_tab, pool, 4u32, 0u64, &state, &custom_bounds) {
+            ovf[0u32] = u32_low(state[2u32]);
+            return el_bm_err_if_ovf(&ovf);
         }
     } else {
         si = 0u32;
@@ -2468,6 +2955,7 @@ fn el_compute_layout_bare_metal(
             }
             si = si + 1u32;
         }
+        el_record_empty_custom_bounds(sec_tab, pool, 4u32, rw_vaddr, &custom_bounds);
     }
 
     var got_vaddr = state[0u32];
@@ -2486,41 +2974,15 @@ fn el_compute_layout_bare_metal(
 
     var cur_mem = if has_rw_content { el_checked_align_up_u64(data_end_vaddr, 8u64, &ovf) } else { data_end_vaddr };
     if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-    var bss_vaddr = cur_mem;
-    var has_bss = false;
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        let sb = si * 9u32;
-        if u32_high(sec_tab[sb]) == 5u32 {
-            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
-            let sz = sec_tab[sb + 4u32];
-            if al > page_size {
-                ca_err("dew link", "bare-metal section alignment exceeds 4 KiB page size");
-                return false;
-            }
-            if sz == 0u64 {
-                sec_tab[sb + 6u32] = cur_mem;
-                sec_tab[sb + 7u32] = state[1u32];
-            } else {
-                cur_mem = el_checked_align_up_u64(cur_mem, al, &ovf);
-                if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-                if !has_bss { bss_vaddr = cur_mem; has_bss = true; }
-                sec_tab[sb + 6u32] = cur_mem;
-                sec_tab[sb + 7u32] = state[1u32];
-                cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
-                if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-            }
-        }
-        si = si + 1u32;
+    let bss_state: Array<U64> = [cur_mem, cur_mem, 0u64, state[1u32], 0u64];
+    if !el_place_bucket_nobits(sec_tab, pool, page_size, &bss_state, &custom_bounds) {
+        ovf[0u32] = u32_low(bss_state[4u32]);
+        return el_bm_err_if_ovf(&ovf);
     }
-
-    let bss_state: Array<U64> = [cur_mem, bss_vaddr, if has_bss { 1u64 } else { 0u64 }];
     if !el_finalize_syms_common(sec_tab, sym_tab, page_size, &bss_state, &ovf) { return el_bm_err_if_ovf(&ovf); }
     cur_mem = bss_state[0u32];
-    bss_vaddr = bss_state[1u32];
-    has_bss = bss_state[2u32] != 0u64;
+    var bss_vaddr = bss_state[1u32];
+    let has_bss = bss_state[2u32] != 0u64;
 
     var bss_end = bss_vaddr;
     if has_bss {
@@ -2545,12 +3007,22 @@ fn el_compute_layout_bare_metal(
         cur_mem = stack_top;
     }
 
+    if (ctx[57u32] & 8u64) != 0u64 {
+        let lma_base = ctx[62u32];
+        let span_mem = if cur_mem >= text_base { cur_mem - text_base } else { 0u64 };
+        let _ = el_checked_add_u64(lma_base, span_mem, &ovf);
+        if ovf[0u32] != 0u32 {
+            ca_err("dew link", "physical address space overflow");
+            return false;
+        }
+    }
+
     let gp_val = if rw_vaddr <= 18446744073709549567u64 { rw_vaddr + 2048u64 } else { rw_vaddr };
     let sym_vals: Array<U64> = [
         rx_vaddr, rx_vaddr + rx_filesz, rodata_vaddr, rodata_vaddr + rodata_sz,
         rw_vaddr, data_end_vaddr, bss_vaddr, bss_end, stack_base, stack_top, gp_val
     ];
-    el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals);
+    el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals, &custom_bounds);
     el_resolve_defsym_aliases(sym_tab);
 
     let rw_memsz = cur_mem - rw_vaddr;
@@ -2618,7 +3090,8 @@ fn el_compute_layout(
     let nsecs = sec_tab.length / 9u32;
     let got_count = u32_low(ctx[25u32]);
     let ovf: Array<U32> = [0u32];
-    let cur_off_box: Array<U64> = [hdr_end];
+    let cur_off_box: Array<U64> = [hdr_end, 0u64, 0u64];
+    let custom_bounds: Array<U64> = [];
 
     // 1. RO segment: headers + optional .note.gnu.build-id + bucket 1 (.rodata) + optional bucket 14 (.eh_frame)
     var build_id_off = 0u64;
@@ -2634,14 +3107,9 @@ fn el_compute_layout(
     let rodata_off = cur_off_box[0u32];
     let rodata_vaddr = el_checked_add_u64(base_vaddr, rodata_off, &ovf);
     if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-    var si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        if u32_high(sec_tab[si * 9u32]) == 1u32 {
-            if !el_std_place_sec(sec_tab, si, base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
-        }
-        si = si + 1u32;
+    if !el_place_bucket_progbits(sec_tab, pool, 1u32, base_vaddr, &cur_off_box, &custom_bounds) {
+        ovf[0u32] = u32_low(cur_off_box[2u32]);
+        return el_bm_err_if_ovf(&ovf);
     }
     let rodata_sz = cur_off_box[0u32] - rodata_off;
 
@@ -2649,7 +3117,7 @@ fn el_compute_layout(
     var eh_vaddr = 0u64;
     var eh_sz = 0u64;
     var has_eh = false;
-    si = 0u32;
+    var si = 0u32;
     while si < nsecs {
         invariant si <= nsecs
         decreases nsecs - si
@@ -2679,7 +3147,10 @@ fn el_compute_layout(
     let rx_off = cur_off_box[0u32];
     let rx_vaddr = el_checked_add_u64(base_vaddr, rx_off, &ovf);
     if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-    if !el_place_rx_sections(sec_tab, pool, base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
+    if !el_place_rx_sections(sec_tab, pool, base_vaddr, &cur_off_box, &custom_bounds) {
+        ovf[0u32] = u32_low(cur_off_box[2u32]);
+        return el_bm_err_if_ovf(&ovf);
+    }
     let rx_filesz = cur_off_box[0u32] - rx_off;
 
     // 3. RW segment: bucket 4 (.data) + .got + bucket 5 (.bss) + SHN_COMMON
@@ -2687,14 +3158,9 @@ fn el_compute_layout(
     let rw_off = cur_off_box[0u32];
     let rw_vaddr = el_checked_add_u64(base_vaddr, rw_off, &ovf);
     if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        if u32_high(sec_tab[si * 9u32]) == 4u32 {
-            if !el_std_place_sec(sec_tab, si, base_vaddr, &cur_off_box, &ovf) { return el_bm_err_if_ovf(&ovf); }
-        }
-        si = si + 1u32;
+    if !el_place_bucket_progbits(sec_tab, pool, 4u32, base_vaddr, &cur_off_box, &custom_bounds) {
+        ovf[0u32] = u32_low(cur_off_box[2u32]);
+        return el_bm_err_if_ovf(&ovf);
     }
     var got_off = cur_off_box[0u32];
     var got_vaddr = el_checked_add_u64(base_vaddr, got_off, &ovf);
@@ -2711,32 +3177,16 @@ fn el_compute_layout(
     let cur_off = cur_off_box[0u32];
     let rw_filesz = cur_off - rw_off;
 
-    var bss_vaddr = el_checked_add_u64(base_vaddr, cur_off, &ovf);
+    let init_bss_vaddr = el_checked_add_u64(base_vaddr, cur_off, &ovf);
     if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-    var cur_mem = bss_vaddr;
-    var first_bss = true;
-    si = 0u32;
-    while si < nsecs {
-        invariant si <= nsecs
-        decreases nsecs - si
-        let sb = si * 9u32;
-        if u32_high(sec_tab[sb]) == 5u32 {
-            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
-            let sz = sec_tab[sb + 4u32];
-            cur_mem = el_checked_align_up_u64(cur_mem, al, &ovf);
-            if first_bss { bss_vaddr = cur_mem; first_bss = false; }
-            sec_tab[sb + 6u32] = cur_mem;
-            sec_tab[sb + 7u32] = cur_off;
-            cur_mem = el_checked_add_u64(cur_mem, sz, &ovf);
-            if ovf[0u32] != 0u32 { return el_bm_err_if_ovf(&ovf); }
-        }
-        si = si + 1u32;
+    let bss_state: Array<U64> = [init_bss_vaddr, init_bss_vaddr, 0u64, cur_off, 0u64];
+    if !el_place_bucket_nobits(sec_tab, pool, 0u64, &bss_state, &custom_bounds) {
+        ovf[0u32] = u32_low(bss_state[4u32]);
+        return el_bm_err_if_ovf(&ovf);
     }
-
-    let bss_state: Array<U64> = [cur_mem, bss_vaddr, if !first_bss { 1u64 } else { 0u64 }];
     if !el_finalize_syms_common(sec_tab, sym_tab, 0u64, &bss_state, &ovf) { return el_bm_err_if_ovf(&ovf); }
-    cur_mem = bss_state[0u32];
-    bss_vaddr = bss_state[1u32];
+    var cur_mem = bss_state[0u32];
+    let bss_vaddr = bss_state[1u32];
 
     let bss_end = cur_mem;
     let need_stack = (ctx[57u32] & 4u64) != 0u64 || el_has_undef_stack_sym(pool, sym_tab);
@@ -2754,7 +3204,7 @@ fn el_compute_layout(
         rx_vaddr, rx_vaddr + rx_filesz, rodata_vaddr, rodata_vaddr + rodata_sz,
         rw_vaddr, rw_vaddr + rw_filesz, bss_vaddr, bss_end, stack_base, stack_top, rw_vaddr + 2048u64
     ];
-    el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals);
+    el_synthesize_linker_syms(machine, pool, sym_tab, &sym_vals, &custom_bounds);
     el_resolve_defsym_aliases(sym_tab);
 
     let rw_memsz = cur_mem - rw_vaddr;
@@ -3377,9 +3827,16 @@ struct ElPhdr {
     p_flags: U32
     p_off: U64
     p_vaddr: U64
+    p_paddr: U64
     p_filesz: U64
     p_memsz: U64
     p_align: U64
+}
+
+fn el_seg_paddr(has_lma: Bool, lma_base: U64, text_base: U64, seg_vaddr: U64) -> U64 {
+    if !has_lma { return seg_vaddr; }
+    prove has_lma
+    lma_base + (seg_vaddr - text_base)
 }
 
 fn el_push_phdr(b: &Array<U8>, ph: ElPhdr) -> Unit {
@@ -3391,7 +3848,7 @@ fn el_push_phdr(b: &Array<U8>, ph: ElPhdr) -> Unit {
     let _ = bp_write_u32_le(b, pf);
     let _ = bp_write_u64_le(b, ph.p_off);
     let _ = bp_write_u64_le(b, ph.p_vaddr);
-    let _ = bp_write_u64_le(b, ph.p_vaddr);
+    let _ = bp_write_u64_le(b, ph.p_paddr);
     let _ = bp_write_u64_le(b, ph.p_filesz);
     let _ = bp_write_u64_le(b, ph.p_memsz);
     let _ = bp_write_u64_le(b, ph.p_align);
@@ -3445,27 +3902,30 @@ fn el_write_elf_and_phdrs(
     let flags57 = ctx[57u32];
     let bare_bit = flags57 & 1u64;
     let bare_metal = bare_bit != 0u64;
+    let has_lma = bare_metal && (flags57 & 8u64) != 0u64;
+    let text_base = ctx[1u32];
+    let lma_base = ctx[62u32];
     if bare_metal {
         prove bare_bit == 1u64;
         // Bare-metal PHDRs in ascending vaddr/offset order (headers stay outside PT_LOAD):
         if ctx[61u32] != 0u64 {
-            el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 5u32; p_off: rx_off; p_vaddr: rx_vaddr; p_filesz: rx_filesz; p_memsz: rx_filesz; p_align: page_size });
+            el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 5u32; p_off: rx_off; p_vaddr: rx_vaddr; p_paddr: el_seg_paddr(has_lma, lma_base, text_base, rx_vaddr); p_filesz: rx_filesz; p_memsz: rx_filesz; p_align: page_size });
         }
         if ctx[60u32] != 0u64 {
-            el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 4u32; p_off: ro_off; p_vaddr: ro_vaddr; p_filesz: ro_filesz; p_memsz: ro_filesz; p_align: page_size });
+            el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 4u32; p_off: ro_off; p_vaddr: ro_vaddr; p_paddr: el_seg_paddr(has_lma, lma_base, text_base, ro_vaddr); p_filesz: ro_filesz; p_memsz: ro_filesz; p_align: page_size });
         }
     } else {
-        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 4u32; p_off: ro_off; p_vaddr: ro_vaddr; p_filesz: ro_filesz; p_memsz: ro_filesz; p_align: page_size });
-        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 5u32; p_off: rx_off; p_vaddr: rx_vaddr; p_filesz: rx_filesz; p_memsz: rx_filesz; p_align: page_size });
+        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 4u32; p_off: ro_off; p_vaddr: ro_vaddr; p_paddr: ro_vaddr; p_filesz: ro_filesz; p_memsz: ro_filesz; p_align: page_size });
+        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 5u32; p_off: rx_off; p_vaddr: rx_vaddr; p_paddr: rx_vaddr; p_filesz: rx_filesz; p_memsz: rx_filesz; p_align: page_size });
     }
     if rw_memsz > 0u64 {
-        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 6u32; p_off: rw_off; p_vaddr: rw_vaddr; p_filesz: rw_filesz; p_memsz: rw_memsz; p_align: page_size });
+        el_push_phdr(&b, ElPhdr::{ p_type: 1u32; p_flags: 6u32; p_off: rw_off; p_vaddr: rw_vaddr; p_paddr: el_seg_paddr(has_lma, lma_base, text_base, rw_vaddr); p_filesz: rw_filesz; p_memsz: rw_memsz; p_align: page_size });
     }
     if ctx[32u32] != 0u64 {
-        el_push_phdr(&b, ElPhdr::{ p_type: 4u32; p_flags: 4u32; p_off: ctx[34u32]; p_vaddr: ctx[33u32]; p_filesz: 36u64; p_memsz: 36u64; p_align: 4u64 });
+        el_push_phdr(&b, ElPhdr::{ p_type: 4u32; p_flags: 4u32; p_off: ctx[34u32]; p_vaddr: ctx[33u32]; p_paddr: el_seg_paddr(has_lma, lma_base, text_base, ctx[33u32]); p_filesz: 36u64; p_memsz: 36u64; p_align: 4u64 });
     }
     if !bare_metal {
-        el_push_phdr(&b, ElPhdr::{ p_type: 1685382481u32; p_flags: 6u32; p_off: 0u64; p_vaddr: 0u64; p_filesz: 0u64; p_memsz: 0u64; p_align: 16u64 });
+        el_push_phdr(&b, ElPhdr::{ p_type: 1685382481u32; p_flags: 6u32; p_off: 0u64; p_vaddr: 0u64; p_paddr: 0u64; p_filesz: 0u64; p_memsz: 0u64; p_align: 16u64 });
     }
 
     let pos: Array<U64> = [];
@@ -3809,9 +4269,12 @@ pub fn el_link_static_elf64(
         oi = oi + 1u32;
     }
 
+    // Unify RO+RW custom sections of the same name and reject incompatible flags/types or __start_/__stop_ collisions.
+    if !el_unify_custom_sections(&sec_tab, &pool) { return 1; }
+
     // Apply --defsym, --wrap, and --build-id rules, then verify no strong undefined symbols remain.
     if !el_apply_link_opts(opts_packed, &pool, &sym_tab, &ht, &ctx) { return 1; }
-    if !el_check_undefined(machine, &pool, &sym_tab) { return 1; }
+    if !el_check_undefined(machine, &pool, &sym_tab, &sec_tab) { return 1; }
     el_got_sort(&ctx);
 
     // Compute segment & section layout and finalize symbol virtual addresses.
@@ -3971,4 +4434,9 @@ proof "elf_linker relocation widths and signed range checks" {
     prove !el_fits_signed(0u64 - 2147483649u64, 32u32)
     prove el_u64_fits_cap(134217728u64, 134217728u32)
     prove !el_u64_fits_cap(134217729u64, 134217728u32)
+    prove el_is_c_ident_start(b'a') && el_is_c_ident_start(b'Z') && el_is_c_ident_start(b'_')
+    prove !el_is_c_ident_start(b'0') && !el_is_c_ident_start(b'.')
+    prove el_is_c_ident_cont(b'0') && el_is_c_ident_cont(b'9') && !el_is_c_ident_cont(b'.')
+    prove el_seg_paddr(false, 1048576u64, 18446744071562067968u64, 18446744071562072064u64) == 18446744071562072064u64
+    prove el_seg_paddr(true, 1048576u64, 18446744071562067968u64, 18446744071562072064u64) == 1052672u64
 }

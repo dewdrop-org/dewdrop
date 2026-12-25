@@ -256,10 +256,40 @@ fn pattern_location(tape: Words, owner: U32, place: U32) -> U64 {
 fn pattern_slot(module: Words, tape: Words, state: U32, field: U64) -> U32 {
     let subject = tape[state + 1];
     let place = u32_high(field);
+    let target_ty = u32_low(field);
+    if freestanding_agg_type(module, tape[subject + 6]) {
+        let place_packed = (place & U32_SIGN_BIT) != 0u32;
+        let byte_off = place & U32_LOW31_MASK;
+        let subj_ty = repr_type(module, tape[subject + 6]);
+        let subj_mut = fs_type_has_mutable_fields(module, subj_ty, 0);
+        if byte_off == 0 && tape[subject + 6] == target_ty {
+            if subj_mut { return copy_freestanding_agg_value(module, tape, subject); }
+            return subject;
+        }
+        let usize_ty = target_usize_type(module);
+        let base_addr = rebrand_value(tape, subject, usize_ty);
+        let faddr = if byte_off == 0 { base_addr } else {
+            lower_operation(tape, 43, base_addr, constant_node(tape, usize_ty, u32_pair(byte_off, 0)))
+        };
+        let subj_unaligned = if nominal_type(subj_ty) && subj_ty >= TY_NOMINAL_BASE {
+            let s_shape = subj_ty - TY_NOMINAL_BASE;
+            let s_entry = ensure_native_shape_layout(module, s_shape, 0);
+            s_entry != 0u32 && native_shape_needs_unaligned(module, s_shape, s_entry)
+        } else { false };
+        let lay = native_type_layout(module, target_ty, 0);
+        let al = if lay == U64_MAX { 1u32 } else { u32_high(lay) };
+        let extra = if place_packed || subj_unaligned || (al > 1u32 && (byte_off % al) != 0u32) {
+            MEM_FLAG_UNALIGNED
+        } else { 0u32 };
+        let eff_target = repr_type(module, target_ty);
+        if freestanding_agg_type(module, eff_target) && extra == 0u32 && !subj_mut {
+            return rebrand_value(tape, faddr, target_ty);
+        }
+        return emit_typed_mem_read(module, tape, 0, faddr, target_ty, extra);
+    }
     let location = if place < 512 { u32_pair(subject, place) } else { pattern_location(tape, subject, place) };
     let owner = u32_low(location);
     let position = u32_high(location);
-    let target_ty = u32_low(field);
     if position == 0 {
         let owner_ty = tape[owner + 6];
         if owner_ty == target_ty { return owner; }
@@ -292,10 +322,55 @@ fn rest_pattern(token: Token) -> Bool {
     token_tag(token) == '.'
 }
 
-fn named_field_patterns(bounds: U64, fields: U64, context: U64, module: Words, tape: Words, nesting: U32) -> U64 {
+local fn freestanding_tuple_elem_offset(module: Words, ty: U32, index: U32) -> U32 {
+    let count = tuple_count(module, ty);
+    if index >= count { return U32_MAX; }
+    var off = 0u32;
+    var i = 0u32;
+    while i < index {
+        invariant i <= index
+        decreases index - i
+        let elay = native_type_layout(module, tuple_element(module, ty, i), 0);
+        if elay == U64_MAX { return U32_MAX; }
+        off = layout_align_up_checked(off, u32_high(elay));
+        if off == U32_MAX { return U32_MAX; }
+        off = layout_add_checked(off, u32_low(elay));
+        if off == U32_MAX { return U32_MAX; }
+        i = i + 1;
+    }
+    let target_lay = native_type_layout(module, tuple_element(module, ty, index), 0);
+    if target_lay == U64_MAX { return U32_MAX; }
+    layout_align_up_checked(off, u32_high(target_lay))
+}
+
+local fn freestanding_pattern_child_offset(module: Words, fields: U64, desc: U32, idx: U32, owner_info: U64) -> U32 {
+    let shape = u32_low(owner_info);
+    let variant = u32_high(owner_info);
+    if variant != 0u32 {
+        return native_enum_field_offset(module, shape, variant, idx);
+    }
+    let entry = ensure_native_shape_layout(module, shape, 0);
+    let fbase = u32_low(fields);
+    if entry == 0u32 || desc < fbase { return U32_MAX; }
+    prove entry != 0u32 && desc >= fbase
+    let fidx = (desc - fbase) / 4;
+    module[module[entry + 4] + fidx * 2]
+}
+
+fn named_field_patterns(bounds: U64, fields_nest: U64, context: U64, module: Words, tape: Words, owner_info: U64) -> U64 {
     let state = u32_low(context);
     let origin = u32_high(context);
     let limit = u32_high(bounds);
+    let nesting = u32_high(fields_nest) >> 24u32;
+    let fields = u32_pair(u32_low(fields_nest), u32_high(fields_nest) & 0x00FF_FFFFu32);
+    let fs_subject = freestanding_agg_type(module, tape[tape[state + 1] + 6]);
+    let owner_unaligned = if fs_subject && u32_low(owner_info) != 0u32 {
+        let o_shape = u32_low(owner_info);
+        let o_entry = ensure_native_shape_layout(module, o_shape, 0);
+        o_entry != 0u32 && native_shape_needs_unaligned(module, o_shape, o_entry)
+    } else { false };
+    let origin_packed = (origin & U32_SIGN_BIT) | (if owner_unaligned { U32_SIGN_BIT } else { 0u32 });
+    let origin_off = origin & U32_LOW31_MASK;
     let seen: Array<U32> = [];
     var test = 0u32;
     var rest = false;
@@ -323,7 +398,15 @@ fn named_field_patterns(bounds: U64, fields: U64, context: U64, module: Words, t
             }
             seen.push(desc);
             let ty = module[desc + 2];
-            let field = u32_pair(ty, pattern_child(tape, origin, module[desc + 3], ty));
+            let child_place = if fs_subject {
+                let fidx = (desc - u32_low(fields)) / 4;
+                let foff = freestanding_pattern_child_offset(module, fields, desc, fidx, owner_info);
+                if foff == U32_MAX || origin_off > U32_LOW31_MASK - foff { return expression_error(u32_low(name)); }
+                (origin_off + foff) | origin_packed
+            } else {
+                pattern_child(tape, origin, module[desc + 3], ty)
+            };
+            let field = u32_pair(ty, child_place);
             let colon = scan_range(end, limit);
             if token_tag(colon) == ':' && u32_high(colon) - u32_low(colon) == 1 {
                 let pattern = member_pattern(u32_pair(u32_high(colon), limit), field, state, module, tape, nesting + 1);
@@ -345,11 +428,21 @@ fn named_field_patterns(bounds: U64, fields: U64, context: U64, module: Words, t
 
 // The field range describes an enum's positional payload. A zero count
 // instead gives the type ID of an ordinary tuple in the low word.
-fn positional_patterns(bounds: U64, fields: U64, context: U64, module: Words, tape: Words, nesting: U32) -> U64 {
+fn positional_patterns(bounds: U64, fields_nest: U64, context: U64, module: Words, tape: Words, owner_info: U64) -> U64 {
     let state = u32_low(context);
     let origin = u32_high(context);
     let limit = u32_high(bounds);
+    let nesting = u32_high(fields_nest) >> 24u32;
+    let fields = u32_pair(u32_low(fields_nest), u32_high(fields_nest) & 0x00FF_FFFFu32);
     let tuple = u32_high(fields) == 0;
+    let fs_subject = freestanding_agg_type(module, tape[tape[state + 1] + 6]);
+    let owner_unaligned = if fs_subject && !tuple && u32_low(owner_info) != 0u32 {
+        let o_shape = u32_low(owner_info);
+        let o_entry = ensure_native_shape_layout(module, o_shape, 0);
+        o_entry != 0u32 && native_shape_needs_unaligned(module, o_shape, o_entry)
+    } else { false };
+    let origin_packed = (origin & U32_SIGN_BIT) | (if owner_unaligned { U32_SIGN_BIT } else { 0u32 });
+    let origin_off = origin & U32_LOW31_MASK;
     var slot = 0u32;
     var index = 0u32;
     var cursor = u32_low(bounds);
@@ -375,7 +468,18 @@ fn positional_patterns(bounds: U64, fields: U64, context: U64, module: Words, ta
         }
         if ty == 0 { return expression_diagnostic(module, u32_low(token), u32_high(token), DIAG_PATTERN_ARITY); }
         prove ty >= 1u32;
-        let child = member_pattern(u32_pair(u32_low(token), limit), u32_pair(ty, pattern_child(tape, origin, slot, ty)),
+        let child_place = if fs_subject {
+            let foff = if tuple {
+                freestanding_tuple_elem_offset(module, u32_low(fields), index)
+            } else {
+                freestanding_pattern_child_offset(module, fields, u32_low(fields) + index * 4, index, owner_info)
+            };
+            if foff == U32_MAX || origin_off > U32_LOW31_MASK - foff { return expression_error(u32_low(token)); }
+            (origin_off + foff) | origin_packed
+        } else {
+            pattern_child(tape, origin, slot, ty)
+        };
+        let child = member_pattern(u32_pair(u32_low(token), limit), u32_pair(ty, child_place),
                                    state, module, tape, nesting + 1);
         if u32_high(child) == U32_MAX { return child; }
         test = pattern_and(tape, test, u32_low(child));
@@ -412,7 +516,9 @@ fn pattern_variant(token: Token, limit: U32, shape: U32, module: Words) -> U64 {
     u32_pair(variant, u32_high(name))
 }
 
-fn variant_payload_patterns(bounds: U64, variant: U32, context: U64, module: Words, tape: Words, nesting: U32) -> U64 {
+fn variant_payload_patterns(bounds: U64, variant_shape: U64, context: U64, module: Words, tape: Words, nesting: U32) -> U64 {
+    let variant = u32_low(variant_shape);
+    let shape = u32_high(variant_shape);
     let form = module[variant + 2];
     if form == 0 {
         prove form == 0u32;
@@ -420,10 +526,11 @@ fn variant_payload_patterns(bounds: U64, variant: U32, context: U64, module: Wor
     }
     let limit = u32_high(bounds);
     let open = scan_range(u32_low(bounds), limit);
-    let fields = u32_pair(variant + 6, module[variant + 3]);
+    let fields_nest = u32_pair(variant + 6, (module[variant + 3] & 0x00FF_FFFFu32) | ((nesting & 255u32) << 24u32));
     let members = u32_pair(u32_high(open), limit);
-    if form == 1 && token_tag(open) == '(' { return positional_patterns(members, fields, context, module, tape, nesting); }
-    if form == 2 && token_tag(open) == '{' { return named_field_patterns(members, fields, context, module, tape, nesting); }
+    let owner_info = u32_pair(shape, variant);
+    if form == 1 && token_tag(open) == '(' { return positional_patterns(members, fields_nest, context, module, tape, owner_info); }
+    if form == 2 && token_tag(open) == '{' { return named_field_patterns(members, fields_nest, context, module, tape, owner_info); }
     expression_error(u32_low(open))
 }
 
@@ -450,7 +557,7 @@ fn variant_matches(bounds: U64, declaration: U64, context: U64, module: Words, t
         return u32_pair(payload + complete, u32_high(close));
     }
     if is_newtype(module, field) {
-        let parsed = variant_payload_patterns(bounds, variant, context, module, tape, nesting);
+        let parsed = variant_payload_patterns(bounds, u32_pair(variant, field - TY_NOMINAL_BASE), context, module, tape, nesting);
         if u32_high(parsed) == U32_MAX { return parsed; }
         let payload = u32_low(parsed);
         let complete = if payload == 0 { 1u32 } else { 0u32 };
@@ -467,7 +574,7 @@ fn variant_matches(bounds: U64, declaration: U64, context: U64, module: Words, t
         branch = value_node(tape, 22, test, 0, 0);
         tape[branch + 2] = begin_region(tape);
     }
-    let parsed = variant_payload_patterns(bounds, variant, context, module, tape, nesting);
+    let parsed = variant_payload_patterns(bounds, u32_pair(variant, shape), context, module, tape, nesting);
     if u32_high(parsed) == U32_MAX { return parsed; }
     let payload = u32_low(parsed);
     let complete = if payload == 0 { 1u32 } else { 0u32 };
@@ -502,7 +609,7 @@ recursive fn member_pattern(bounds: U64, field: U64, state: U32, module: Words, 
     let head = token_tag(token);
     if head == 40 {
         if !tuple_type(ty) { return expression_error(at); }
-        return positional_patterns(u32_pair(stop, limit), u32_pair(ty, 0), context, module, tape, nesting);
+        return positional_patterns(u32_pair(stop, limit), u32_pair(ty, (nesting & 255u32) << 24u32), context, module, tape, 0u64);
     }
     if digit(head) || head == 45 || head == 39 || byte_char_token(token) || boolean_literal(at, stop, head) != 0 {
         if !integer_type(ty) && ty != 5 { return expr_type_mismatch_diag(module, at, stop, DIAG_PATTERN_TYPE_MISMATCH, ty, 0u32); }
@@ -550,8 +657,8 @@ recursive fn member_pattern(bounds: U64, field: U64, state: U32, module: Words, 
             }
             if sym != type_family(module, shape) { return expr_type_mismatch_diag(module, at, stop, DIAG_PATTERN_TYPE_MISMATCH, ty, 0u32); }
             if !opaque_constructible(module, shape, at) { return expression_diagnostic(module, at, stop, DIAG_OPAQUE_ACCESS); }
-            let fields = u32_pair(module[shape + 8], module[shape + 2]);
-            return named_field_patterns(u32_pair(u32_high(split), limit), fields, context, module, tape, nesting);
+            let fields_nest = u32_pair(module[shape + 8], (module[shape + 2] & 0x00FF_FFFFu32) | ((nesting & 255u32) << 24u32));
+            return named_field_patterns(u32_pair(u32_high(split), limit), fields_nest, context, module, tape, u32_pair(shape, 0));
         }
         if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
             let selected = pattern_variant(token, limit, shape, module);
@@ -639,6 +746,7 @@ fn match_choice_edge(tape: Words, state: U32, bindings: U32, first: Bool, module
     var count = 0u32;
     while actual != 0 {
         var value = pattern_slot(module, tape, state, u32_pair(tape[actual + 6], tape[actual + 4]));
+        if value == 0 { return 0; }
         let uval = unalias_rebrand(tape, value);
         if tape[uval] == OP_OBJECT_SLICE {
             // Reserve a row for the copy. DCE decides whether this edge needs
@@ -752,6 +860,7 @@ fn bind_match_fields(tape: Words, state: U32, position: U32, module: Words, call
         prove binding >= 1u32;
         let phi = tape[binding + 5];
         let value = if phi != 0 { phi } else { pattern_slot(module, tape, state, u32_pair(tape[binding + 6], tape[binding + 4])) };
+        if value == 0 { return 1; }
         let source = u32_pair(tape[binding + 1], tape[binding + 2]);
         let item = bind_scalar(tape, module, u32_low(source), u32_high(source), value);
         mark_binding_var(tape, module, item);
@@ -791,6 +900,11 @@ fn pattern_subject(tape: Words, module: Words, caller: U32, owner_in: U32) -> U3
     let state = value_node(tape, 44, owner, shape, 0);
     let tag_val = if shape != 0 && module[shape + MOD_FN_KIND] == MOD_KIND_ENUM && !is_newtype(module, ty) && !nominal_ref(ty) && !shape_is_niche_zero(module, shape) {
         if shape_is_unit_enum(module, shape) { rebrand_value(tape, owner, TY_U32) }
+        else if freestanding_agg_type(module, ty) {
+            let entry_s = ensure_native_shape_layout(module, shape, 0);
+            let tag_extra = if entry_s != 0u32 && native_shape_needs_unaligned(module, shape, entry_s) { MEM_FLAG_UNALIGNED } else { 0u32 };
+            mem_load_node(tape, rebrand_value(tape, owner, target_usize_type(module)), 4u32 | tag_extra, TY_U32)
+        }
         else { pattern_slot(module, tape, state, 1u64) }
     } else { owner };
     tape[state + 3] = tag_val;
@@ -1067,10 +1181,16 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
             item = tape[item + 2];
         }
         tape[6] = prev_flags;
-        bind_match_fields(tape, state, u32_high(labels0), module, caller);
+        if bind_match_fields(tape, state, u32_high(labels0), module, caller) != 0u32 {
+            return expression_error(u32_high(labels0));
+        }
         let body = scan_range(u32_high(arrow0), limit);
         let debug_statement = if debugging && token_tag(body) != '{' { debug_tape_statement(tape, body) } else { 0u32 };
         let value = if return_spelling(u32_low(body), u32_high(body)) {
+            if (module[caller + MOD_FN_EFFECTS] & MOD_EFFECT_NORETURN) != 0 ||
+                decl_has_extra_flag(module, caller, DECL_EXTRA_NORETURN) {
+                return expression_diagnostic(module, u32_low(body), u32_high(body), DIAG_INVALID_DECL_MOD);
+            }
             let ret_after = statement_boundary(u32_high(body), limit, false);
             let operand = if u32_high(ret_after) != 0 { u32_pair(1, u32_high(body)) }
             else { expression(u32_pair(u32_high(body), limit), pack_expression_mode(module, 1, module[caller + 18]),
@@ -1100,6 +1220,8 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
         var single_node = u32_low(value);
         if single_node > 1 && hint == TY_STR_VIEW && tape[single_node + 6] != TY_STR_VIEW && can_coerce_to_str_view(tape[single_node + 6]) {
             single_node = coerce_to_str_view(tape, module, caller, single_node);
+        } else if single_node > 1 && hint != 0 && tape[single_node + 6] != hint {
+            single_node = coerce_fixed_bytes_to_slice_u8(tape, module, single_node, hint);
         }
         return u32_pair(single_node, u32_high(after));
     }
@@ -1122,7 +1244,9 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
         if u32_high(labels) == U32_MAX { return labels; }
         first_arm = false;
         let reject = u32_low(labels);
-        bind_match_fields(tape, state, u32_high(labels), module, caller);
+        if bind_match_fields(tape, state, u32_high(labels), module, caller) != 0u32 {
+            return expression_error(u32_high(labels));
+        }
         var arrow = scan_range(u32_high(labels), limit);
         var guard_reject = 0u32;
         if if_spelling(u32_low(arrow), u32_high(arrow)) {
@@ -1146,6 +1270,10 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
         let debug_statement = if debugging && token_tag(body) != '{' { debug_tape_statement(tape, body) } else { 0u32 };
         let expected = if edges == 0 { hint } else { result_type };
         let value = if return_spelling(u32_low(body), u32_high(body)) {
+            if (module[caller + MOD_FN_EFFECTS] & MOD_EFFECT_NORETURN) != 0 ||
+                decl_has_extra_flag(module, caller, DECL_EXTRA_NORETURN) {
+                return expression_diagnostic(module, u32_low(body), u32_high(body), DIAG_INVALID_DECL_MOD);
+            }
             let ret_after = statement_boundary(u32_high(body), limit, false);
             let operand = if u32_high(ret_after) != 0 { u32_pair(1, u32_high(body)) }
             else { expression(u32_pair(u32_high(body), limit), pack_expression_mode(module, 1, module[caller + 18]),
@@ -1171,7 +1299,10 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
         if node != 0 {
             if node > 1 && expected == TY_STR_VIEW && tape[node + 6] != TY_STR_VIEW && can_coerce_to_str_view(tape[node + 6]) {
                 node = coerce_to_str_view(tape, module, caller, node);
+            } else if node > 1 && expected != 0 && tape[node + 6] != expected {
+                node = coerce_fixed_bytes_to_slice_u8(tape, module, node, expected);
             }
+            node = normalize_freestanding_fixed_bytes(tape, module, node);
             let arm_type = if node == 1 { 0u32 } else { tape[node + 6] };
             if edges != 0 && arm_type != result_type {
                 return expr_type_mismatch_diag(module, u32_low(body), u32_high(body), DIAG_MATCH_ARM_MISMATCH, if result_type == 0 { TY_UNIT } else { result_type }, if arm_type == 0 { TY_UNIT } else { arm_type });
@@ -1192,6 +1323,7 @@ recursive fn match_expression(bounds: U64, hint: U32, nesting: U32, module: Word
                     av = emit_typed_mem_read(module, tape, caller, av, vty, 0);
                     if av == 0 { return expression_error(u32_low(body)); }
                 }
+                av = normalize_freestanding_fixed_bytes(tape, module, av);
                 snap_state[si + 2] = av;
                 si = si + 3;
                 item = tape[item + 2];

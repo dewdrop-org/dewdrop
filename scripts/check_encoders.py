@@ -59,6 +59,12 @@ RV64_BITMANIP_RUNNER_SOURCES = (
     "scripts/dew/check_rv64_bitmanip_encoder.dew",
 )
 
+ARM64_PRIV_RUNNER_SOURCES = (
+    *RV64_PRIV_RUNNER_SOURCES[:-2],
+    "self_host/30_backends/aarch64.dew",
+    "scripts/dew/check_arm64_priv_encoder.dew",
+)
+
 RV64_BITMANIP_FORM_KINDS = {
     "rv_zba:sh1add": 0,
     "rv_zba:sh2add": 1,
@@ -184,6 +190,41 @@ def load_dec_forms(path):
             fields.append(DecField(fname, mask, forb if has_forb else None))
         forms.append(DecForm(name, width, value, fixed, tuple(fields)))
     return forms
+
+
+def verify_arm64_priv_matrix(args, directory):
+    got = (directory / "arm64_priv_matrix.bin").read_bytes()
+    obj = directory / "arm64-priv-matrix.o"
+    expected_bin = directory / "arm64-priv-matrix-llvm.bin"
+    run(
+        args.llvm_mc,
+        "-triple=aarch64",
+        "-filetype=obj",
+        str(directory / "arm64_priv_matrix.s"),
+        "-o",
+        str(obj),
+    )
+    run(args.llvm_objcopy, "--only-section=.text", "-O", "binary", str(obj), str(expected_bin))
+    expected = expected_bin.read_bytes()
+    if got != expected:
+        n = min(len(got), len(expected)) // 4
+        asm_lines = [
+            line for line in (directory / "arm64_priv_matrix.s").read_text().splitlines()
+            if line.strip() and not line.strip().startswith(".")
+        ]
+        for idx in range(n):
+            g = got[idx * 4 : idx * 4 + 4]
+            e = expected[idx * 4 : idx * 4 + 4]
+            if g != e:
+                ins = asm_lines[idx] if idx < len(asm_lines) else f"#{idx}"
+                raise AssertionError(
+                    f"AArch64 privileged matrix mismatch at #{idx + 1} (`{ins}`): "
+                    f"self_host/30_backends/aarch64.dew={g.hex().upper()} vs llvm-mc={e.hex().upper()}"
+                )
+        raise AssertionError(
+            f"AArch64 privileged matrix byte length mismatch: {len(got)} vs {len(expected)}"
+        )
+    return len(got) // 4, len(got)
 
 
 def verify_rv64_priv_matrix(args, directory):
@@ -500,6 +541,19 @@ def main():
             f"({rv_bm_matrix_bytes} bytes, all 33 Zba/Zbb forms in self_host/30_backends/riscv64.dew)"
         )
         report.extend(verify_rv64_bitmanip_corpus(rv_bm_runner, directory))
+
+        arm_runner = build_dew_runner(
+            args.compiler, directory, "check_arm64_priv_encoder", ARM64_PRIV_RUNNER_SOURCES
+        )
+        arm_unit_out = run(str(arm_runner), "--unit").decode().strip()
+        report.extend(arm_unit_out.splitlines())
+
+        run(str(arm_runner), "--emit-matrix", str(directory))
+        arm_matrix_count, arm_matrix_bytes = verify_arm64_priv_matrix(args, directory)
+        report.append(
+            f"AArch64 privileged LLVM MC matrix: {arm_matrix_count} byte-identical instructions "
+            f"({arm_matrix_bytes} bytes, all 12 encoders in self_host/30_backends/aarch64.dew)"
+        )
 
     elapsed = time.monotonic() - t0
     version_lines = [line.strip() for line in run(args.llvm_mc, "--version").decode().splitlines() if line.strip()]

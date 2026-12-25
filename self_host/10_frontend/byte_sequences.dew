@@ -569,6 +569,50 @@ fn parse_byte_literal_entry(bounds: U64, hint: U32, module: Words, caller: U32, 
     u32_pair(entry, ty)
 }
 
+fn is_slice_u8_type(module: Words, ty: U32) -> Bool {
+    if !nominal_type(ty) || ty < TY_NOMINAL_BASE { return false; }
+    prove ty >= TY_NOMINAL_BASE
+    let shape = ty - TY_NOMINAL_BASE;
+    if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT { return false; }
+    if shape_repr_mode(module, shape) != 1u32 { return false; }
+    let tmpl = module[shape + 20];
+    if tmpl == 0 || module[tmpl + MOD_FN_EFFECTS] != 1u32 { return false; }
+    if !feature_word(u32_pair(module[tmpl], module[tmpl + 1]), "Slice") { return false; }
+    if module[module[shape + 19]] != TY_U8 { return false; }
+    let entry = ensure_native_shape_layout(module, shape, 0);
+    if entry == 0 || module[shape + MOD_FN_ARITY] != 2u32 { return false; }
+    let ptr_sz = if target_is_64bit(module) { 8u32 } else { 4u32 };
+    if module[entry + 1] != ptr_sz * 2u32 || module[entry + 2] != ptr_sz { return false; }
+    let fields = module[shape + 8];
+    let offsets = module[entry + 4];
+    let usize_ty = target_usize_type(module);
+    if module[offsets] != 0u32 || module[offsets + 2] != ptr_sz { return false; }
+    if repr_type(module, module[fields + 2]) != usize_ty ||
+        repr_type(module, module[fields + 6]) != usize_ty { return false; }
+    let a0 = module[fields];
+    let b0 = module[fields + 1];
+    let f0_tok = if a0 > b0 { u32_pair(b0, a0) } else { u32_pair(a0, b0) };
+    let a1 = module[fields + 4];
+    let b1 = module[fields + 5];
+    let f1_tok = if a1 > b1 { u32_pair(b1, a1) } else { u32_pair(a1, b1) };
+    feature_word(f0_tok, "ptr") && feature_word(f1_tok, "len")
+}
+
+fn coerce_fixed_bytes_to_slice_u8(tape: Words, module: Words, node: U32, target_ty: U32) -> U32 {
+    if node <= 1 || !freestanding_module(module) || !target_is_64bit(module) { return node; }
+    prove node >= 2u32
+    let ty = tape[node + 6];
+    if !fixed_bytes(ty) || !is_slice_u8_type(module, target_ty) { return node; }
+    let count = fixed_array_length(ty);
+    let raw_ptr = emit_fixed_bytes_raw_ptr(tape, module, node);
+    let len_val = constant_node(tape, TY_USIZE64, u32_pair(count, 0));
+    let addr = make_stack_alloca(tape, module, u32_pair(16, 8), false);
+    let _ = mem_store_node(tape, addr, raw_ptr, 8u32);
+    let len_addr = lower_operation(tape, 43, addr, constant_node(tape, TY_USIZE64, 8u64));
+    let _ = mem_store_node(tape, len_addr, len_val, 8u32);
+    rebrand_value(tape, addr, target_ty)
+}
+
 fn parse_byte_literal(bounds: U64, hint: U32, module: Words, caller: U32, tape: Words, listed: Bool) -> U64 {
     let parsed = parse_byte_literal_entry(bounds, hint, module, caller, listed);
     let ty = u32_high(parsed);
@@ -581,7 +625,11 @@ fn parse_byte_literal(bounds: U64, hint: U32, module: Words, caller: U32, tape: 
         module[info + MOD_INFO_WASM_HOST_STACK_FLAGS] =
             module[info + MOD_INFO_WASM_HOST_STACK_FLAGS] | WASM_HOST_STACK_ACTIVE_BIT | WASM_HOST_PASSIVE_DATA_BIT;
     }
-    u32_pair(value_node(tape, 29, entry, 0, ty), stop)
+    let lit = value_node(tape, 29, entry, 0, ty);
+    if freestanding_module(module) && target_is_64bit(module) && fixed_bytes(ty) && is_slice_u8_type(module, hint) {
+        return u32_pair(coerce_fixed_bytes_to_slice_u8(tape, module, lit, hint), stop);
+    }
+    u32_pair(lit, stop)
 }
 
 fn quoted_byte_at(start: U32, limit: U32, index: U32) -> U32 {
@@ -630,6 +678,9 @@ fn literal_byte_at(module: Words, entry: U32, index: U32) -> U32 {
 fn byte_length(tape: Words, module: Words, owner: U32) -> U32 {
     let ty = tape[owner + 6];
     if fixed_array(ty) { return constant_node(tape, 1, u32_pair(fixed_array_length(ty), 0)); }
+    if fixed_bytes(ty) && freestanding_module(module) && target_is_64bit(module) {
+        return constant_node(tape, 1, u32_pair(ty - 33554432, 0));
+    }
     if tape[owner] == 29 {
         return constant_node(tape, 1, u32_pair(module[tape[owner + 1] + 2], 0));
     }
@@ -1117,6 +1168,50 @@ fn value_has_local_span(tape: Words, module: Words, root: U32) -> Bool {
     tainted[ur_idx] != 0u32
 }
 
+fn emit_fixed_bytes_raw_ptr(tape: Words, module: Words, node: U32) -> U32 {
+    let usize_ty = target_usize_type(module);
+    let raw = unalias_rebrand(tape, node);
+    let rty = tape[if raw > 1 { raw } else { node } + 6];
+    let hdr_off = if fixed_array(rty) && is_wide(fixed_array_element(rty)) { 8u64 } else { 4u64 };
+    if raw > 1 && tape[raw] == OP_BYTES_LITERAL {
+        let flags = tape[6] | TAPE_FLAG_BYTE_SEQ;
+        tape[6] = flags;
+        prove tape[6] == flags
+        if target_is_64bit(module) {
+            let addr = value_node(tape, OP_BYTES_ADDR, raw, constant_node(tape, TY_U32, hdr_off), TY_U64);
+            return rebrand_value(tape, addr, usize_ty);
+        }
+        if freestanding_module(module) {
+            // Freestanding Wasm32 `$__dew_str_lit` returns byte-0 (base+4) for 4-byte-header literals.
+            if hdr_off == 8u64 {
+                let base_a = rebrand_value(tape, raw, usize_ty);
+                return lower_operation(tape, 43, base_a, constant_node(tape, usize_ty, 4u64));
+            }
+            return rebrand_value(tape, raw, usize_ty);
+        }
+        let addr = value_node(tape, OP_BYTES_ADDR, raw, constant_node(tape, TY_U32, hdr_off), TY_U32);
+        return rebrand_value(tape, addr, usize_ty);
+    }
+    if !freestanding_module(module) && target_is_64bit(module) {
+        let flags = tape[6] | TAPE_FLAG_BYTE_SEQ;
+        tape[6] = flags;
+        prove tape[6] == flags
+        let addr = value_node(tape, OP_BYTES_ADDR, node, constant_node(tape, TY_U32, hdr_off), TY_U64);
+        return rebrand_value(tape, addr, usize_ty);
+    }
+    rebrand_value(tape, node, usize_ty)
+}
+
+fn normalize_freestanding_fixed_bytes(tape: Words, module: Words, node: U32) -> U32 {
+    if node <= 1 || !freestanding_module(module) || !target_is_64bit(module) { return node; }
+    prove node >= 2u32
+    let ty = tape[node + 6];
+    if !fixed_bytes(ty) && !fixed_array(ty) { return node; }
+    let raw = unalias_rebrand(tape, node);
+    if raw <= 1 || tape[raw] != OP_BYTES_LITERAL { return node; }
+    rebrand_value(tape, emit_fixed_bytes_raw_ptr(tape, module, node), ty)
+}
+
 fn emit_bytes_data_ptr(tape: Words, module: Words, owner: U32) -> U32 {
     let flags = tape[6] | TAPE_FLAG_BYTE_SEQ;
     tape[6] = flags;
@@ -1140,6 +1235,7 @@ fn coerce_to_str_view(tape: Words, module: Words, caller: U32, value: U32) -> U3
     if ty == TY_STR_VIEW { return cur; }
     let pty = span_ptr_type(module);
     if ty == TY_STRING || fixed_bytes(ty) {
+        let fs_inline_fb = fixed_bytes(ty) && freestanding_module(module) && target_is_64bit(module);
         if tape[cur] == OP_BYTES_LITERAL {
             let len = constant_node(tape, TY_U32, u32_pair(module[tape[cur + 1] + 2], 0));
             let ptr = emit_bytes_data_ptr(tape, module, cur);
@@ -1147,6 +1243,11 @@ fn coerce_to_str_view(tape: Words, module: Words, caller: U32, value: U32) -> U3
         }
         if tape[cur] == OP_CONST && constant_bits_at(tape, cur) == 0u64 {
             return make_span_node(tape, constant_node(tape, pty, 0u64), constant_node(tape, TY_U32, 0u64), false);
+        }
+        if fs_inline_fb {
+            let len = constant_node(tape, TY_U32, u32_pair(fixed_array_length(ty), 0));
+            let ptr = rebrand_value(tape, emit_fixed_bytes_raw_ptr(tape, module, cur), TY_U64);
+            return make_span_node(tape, ptr, len, false);
         }
         if known_nonnull(tape, cur) {
             let len = if fixed_bytes(ty) { constant_node(tape, TY_U32, u32_pair(fixed_array_length(ty), 0)) }
@@ -1371,6 +1472,12 @@ fn byte_index(bounds: U64, nesting: U32, module: Words, owners: U64, tape: Words
         tape[6] = tape[6] | 2u32;
         guard_node(tape, 32, position, extent_bytes);
     }
+    if freestanding_module(module) && target_is_64bit(module) {
+        let ptr = emit_fixed_bytes_raw_ptr(tape, module, owner);
+        let idx64 = value_node(tape, OP_I64_EXTEND_I32_U, position, 0, TY_USIZE64);
+        let addr = lower_operation(tape, 43, ptr, idx64);
+        return u32_pair(mem_load_node(tape, addr, 1u32, TY_U8), u32_high(close));
+    }
     tape[6] = tape[6] | 2u32;
     let address = value_node(tape, 33, owner, position, 1);
     u32_pair(value_node(tape, 34, address, 0, 6), u32_high(close))
@@ -1417,6 +1524,19 @@ fn fixed_array_index(bounds: U64, nesting: U32, module: Words, owners: U64, tape
     if tape[position + 6] != 1 || !fixed_index_in_bounds(tape, position, u32_pair(count, 0)) {
         tape[6] = tape[6] | 2u32;
         guard_node(tape, 32, position, extent);
+    }
+    if freestanding_module(module) && target_is_64bit(module) && elem != TY_STRING {
+        let raw_ptr = emit_fixed_bytes_raw_ptr(tape, module, owner);
+        let idx64 = value_node(tape, OP_I64_EXTEND_I32_U, position, 0, TY_USIZE64);
+        let addr = if elem == TY_BOOL {
+            lower_operation(tape, 43, raw_ptr, idx64)
+        } else {
+            let shift = if is_wide(elem) { 3u64 } else { 2u64 };
+            let off64 = lower_operation(tape, 60, idx64, constant_node(tape, TY_USIZE64, shift));
+            lower_operation(tape, 43, raw_ptr, off64)
+        };
+        let width = if elem == TY_BOOL { 1u32 } else if is_wide(elem) { 8u32 } else { 4u32 };
+        return u32_pair(mem_load_node(tape, addr, width, elem), u32_high(close));
     }
     tape[6] = tape[6] | 2u32;
     if elem == 5 {
