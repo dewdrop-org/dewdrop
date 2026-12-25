@@ -990,6 +990,796 @@ local fn k1_finish_inline_ret(tape: Words, module: Words, lctx: U32, prev_flags:
 }
 
 // ============================================================================
+// Extracted Lowering Helpers (keep `k1_lower_function` compact for RSS budget)
+// ============================================================================
+
+local fn k1_find_impl_method_tok(module: Words, want_abi: U32, name: String) -> U64 {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 || kbase + KS_WORDS > module.length { return 0u64; }
+    let tinfo: Array<U32> = [0u32, 0u32];
+    var ic = module[kbase + KS_IMPL_HEAD];
+    var ir = module[kbase + KS_IMPL_COUNT];
+    while ir > 0u32 && ic != 0u32 {
+        decreases ir
+        let ia = kbase + ic;
+        if ia + KIMPL_WORDS > module.length { break; }
+        if want_abi == 0u32 || k1_resolve_ability_ref(module, module[ia + KIMPL_NS_HASH], module[ia + KIMPL_ABI_S], module[ia + KIMPL_ABI_E]) == want_abi {
+            var sp = module[ia + KIMPL_BODY_S];
+            let se = module[ia + KIMPL_BODY_E];
+            while sp < se {
+                decreases se - sp
+                let tt = k1_scan_full(sp, se, &tinfo);
+                if tinfo[0] == K1TOK_EOF { break; }
+                if tinfo[0] == K1TOK_IDENT && feature_word(tt, name) {
+                    return tt;
+                }
+                let sn = u32_high(tt);
+                if sn <= sp || sn > se { break; }
+                sp = sn;
+            }
+        }
+        ic = module[ia + KIMPL_NEXT];
+        ir = ir - 1u32;
+    }
+    0u64
+}
+
+local fn k1_emit_spec_err_opt(tape: Words, module: Words, fn_err: U64, sp_a: U64, sp_b: U64) -> U64 {
+    let fn_row = u32_low(fn_err);
+    let got_err = u32_high(fn_err);
+    let a_s = u32_low(sp_a);
+    let a_e = u32_high(sp_a);
+    let b_s = u32_low(sp_b);
+    let b_e = u32_high(sp_b);
+    let str_kty = k1_make_str_ty(module);
+    let opt_kty = k1_make_opt_ty(module, str_kty);
+    let obj = allocate_aggregate(tape, module, fn_row, k1_ty_to_dew(module, opt_kty));
+    if got_err == 0u32 {
+        let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 0u64), 0u32);
+    } else {
+        let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 1u64), 0u32);
+        let blob_start = module.length;
+        var bcnt = 0u32;
+        let msg = if got_err == 5u32 { "Expected *inner but got **inner" }
+            else if got_err == 20u32 { "No parameter named " }
+            else if got_err == 21u32 { "Duplicate argument for parameter " }
+            else if got_err == 22u32 { "" }
+            else if got_err == 23u32 { "Could not solve for " }
+            else if got_err == 24u32 { "Cannot erase" }
+            else if got_err == 25u32 { "Missing type argument " }
+            else { "compile error" };
+        let mlen = msg.len;
+        var mi = 0u32;
+        while mi < mlen {
+            decreases mlen - mi
+            bcnt = append_blob_byte(module, bcnt, u32_from_u8(msg[mi]));
+            mi = mi + 1u32;
+        }
+        if got_err == 20u32 || got_err == 21u32 || got_err == 23u32 || got_err == 25u32 {
+            var si = a_s;
+            while si < a_e {
+                decreases a_e - si
+                bcnt = append_blob_byte(module, bcnt, source_byte(si));
+                si = si + 1u32;
+            }
+        } else if got_err == 22u32 {
+            var si = a_s;
+            while si < a_e {
+                decreases a_e - si
+                bcnt = append_blob_byte(module, bcnt, source_byte(si));
+                si = si + 1u32;
+            }
+            let mid = " is not available for ";
+            let mid_len = mid.len;
+            var m2 = 0u32;
+            while m2 < mid_len {
+                decreases mid_len - m2
+                bcnt = append_blob_byte(module, bcnt, u32_from_u8(mid[m2]));
+                m2 = m2 + 1u32;
+            }
+            var sb2 = b_s;
+            while sb2 < b_e {
+                decreases b_e - sb2
+                bcnt = append_blob_byte(module, bcnt, source_byte(sb2));
+                sb2 = sb2 + 1u32;
+            }
+        }
+        let ent = blob_literal_entry(module, fn_row, blob_start, bcnt, bcnt, false);
+        let rlit = value_node(tape, OP_BYTES_LITERAL, ent, 0u32, TY_STRING);
+        let estr = k1_emit_str_lit(tape, module, fn_row, rlit);
+        k1_store_field_words(module, tape, obj, estr, 1u32, k1_ty_to_dew(module, str_kty));
+    }
+    u32_pair(obj, opt_kty)
+}
+
+local fn k1_resolve_builtin_callee(module: Words, has_ns: Bool, seg_tok: U64, first_seg: U64, prev_seg: U64, tmeta: &Array<U32>) -> U64 {
+    if tmeta.length < 4u32 { return 0u64; }
+    let call_targ = tmeta[0];
+    let call_targ2 = tmeta[1];
+    let call_tcnt = tmeta[2];
+    let exp_kty = tmeta[3];
+    var ckind = 0u32;
+    var cid = 0u32;
+    if !has_ns && (feature_word(seg_tok, "println") || feature_word(seg_tok, "eprintln")) { ckind = K1CK_PRINTLN; }
+    else if !has_ns && (feature_word(seg_tok, "print") || feature_word(seg_tok, "eprint")) { ckind = K1CK_PRINT; }
+    else if !has_ns && feature_word(seg_tok, "assert") { ckind = K1CK_ASSERT; }
+    else if !has_ns && feature_word(seg_tok, "assert-equals") { ckind = K1CK_ASSERT_EQ; }
+    else if !has_ns && feature_word(seg_tok, "crash") { ckind = K1CK_CRASH; }
+    else if !has_ns && feature_word(seg_tok, "min") { ckind = K1CK_MIN; }
+    else if !has_ns && feature_word(seg_tok, "max") { ckind = K1CK_MAX; }
+    else if !has_ns && feature_word(seg_tok, "inc") { ckind = K1CK_CORE_INC; }
+    else if (!has_ns || feature_word(first_seg, "core")) && feature_word(seg_tok, "identity") { ckind = K1CK_IDENTITY; }
+    else if has_ns && feature_word(first_seg, "core") && feature_word(seg_tok, "inc") { ckind = K1CK_CORE_INC; }
+    else if has_ns && feature_word(first_seg, "string") && feature_word(seg_tok, "join") { ckind = K1CK_STR_JOIN; }
+    else if (!has_ns && feature_word(seg_tok, "new")) || (has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "new")) { ckind = K1CK_MEM_NEW; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "load-volatile") { ckind = K1CK_MEM_LOAD_VOL; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "store-volatile") { ckind = K1CK_MEM_STORE_VOL; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "copy") { ckind = K1CK_MEM_COPY; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "move") { ckind = K1CK_MEM_MOVE; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "set") { ckind = K1CK_MEM_SET; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "equals") { ckind = K1CK_MEM_EQ; }
+    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "zero") { ckind = K1CK_MEM_ZERO; }
+    else if has_ns && feature_word(first_seg, "buffer") && feature_word(seg_tok, "filled") { ckind = K1CK_BUF_FILLED; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "ptr") && feature_word(seg_tok, "read-unaligned") { ckind = K1CK_PTR_READ_UNAL; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "ptr") && feature_word(seg_tok, "write-unaligned") { ckind = K1CK_PTR_WRITE_UNAL; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "load") { ckind = K1CK_ATOMIC_BASE; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "store") { ckind = K1CK_ATOMIC_BASE + 1u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "xchg") { ckind = K1CK_ATOMIC_BASE + 2u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-add") { ckind = K1CK_ATOMIC_BASE + 3u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-sub") { ckind = K1CK_ATOMIC_BASE + 4u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-and") { ckind = K1CK_ATOMIC_BASE + 5u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-or") { ckind = K1CK_ATOMIC_BASE + 6u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-xor") { ckind = K1CK_ATOMIC_BASE + 7u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-min") { ckind = K1CK_ATOMIC_BASE + 8u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-max") { ckind = K1CK_ATOMIC_BASE + 9u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && (feature_word(seg_tok, "cmpxchg") || feature_word(seg_tok, "cmpxchg-weak")) { ckind = K1CK_ATOMIC_BASE + 10u32; }
+    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fence") { ckind = K1CK_ATOMIC_BASE + 11u32; }
+    else if has_ns && feature_word(seg_tok, "new") && (feature_word(first_seg, "cell") || feature_word(first_seg, "atomic")) { ckind = K1CK_CELL_NEW; cid = call_targ; }
+    else if has_ns && feature_word(seg_tok, "expect-failure") { ckind = K1CK_EXPECT_FAIL; }
+    else if !has_ns && feature_word(seg_tok, "bitcast") {
+        ckind = K1CK_BITCAST;
+        cid = if call_targ2 != 0u32 { call_targ2 } else if call_targ != 0u32 { call_targ } else { exp_kty };
+    }
+    else if has_ns && feature_word(first_seg, "list") && (feature_word(seg_tok, "empty") || feature_word(seg_tok, "new")) {
+        ckind = K1CK_LIST_EMPTY;
+        cid = if call_targ != 0u32 { k1_make_list_ty(module, call_targ, false) } else { exp_kty };
+    }
+    else if feature_word(seg_tok, "enum-from-value-unchecked") { ckind = K1CK_ENUM_FROM_VAL; cid = exp_kty; }
+    else if feature_word(seg_tok, "enum-from-value") { ckind = K1CK_ENUM_FROM_VAL_CHK; cid = exp_kty; }
+    else if has_ns && feature_word(first_seg, "types") && feature_word(seg_tok, "assert-layout") { ckind = K1CK_ASSERT_LAYOUT; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "types") && feature_word(seg_tok, "members") { ckind = K1CK_ENUM_MEMBERS; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "comparable") && feature_word(seg_tok, "compare") { ckind = K1CK_COMPARE; }
+    else if has_ns && feature_word(first_seg, "vector") && feature_word(seg_tok, "splat") {
+        ckind = K1CK_VEC_SPLAT;
+        cid = if call_targ != 0u32 && call_tcnt > 0u32 { k1_make_vector_ty(module, call_targ, call_tcnt) } else { exp_kty };
+    }
+    else if has_ns && feature_word(first_seg, "vector") && feature_word(seg_tok, "zeroed") {
+        ckind = K1CK_VEC_ZEROED;
+        cid = if call_targ != 0u32 && call_tcnt > 0u32 { k1_make_vector_ty(module, call_targ, call_tcnt) } else { exp_kty };
+    }
+    else if has_ns && feature_word(seg_tok, "read-cpu-counter") { ckind = K1CK_TIME_NOW; }
+    else if has_ns && feature_word(seg_tok, "elapsed-nanos") { ckind = K1CK_TIME_ELAPSED_NS; }
+    else if has_ns && feature_word(seg_tok, "elapsed-ms") { ckind = K1CK_TIME_ELAPSED_MS; }
+    else if has_ns && feature_word(seg_tok, "new") && prev_seg != 0u64 && feature_word(prev_seg, "string-builder") { ckind = K1CK_SB_NEW; }
+    else if has_ns && feature_word(first_seg, "string") && feature_word(seg_tok, "wrap-bytes") { ckind = K1CK_STR_WRAP_BYTES; }
+    else if has_ns && feature_word(first_seg, "list") && feature_word(seg_tok, "single") { ckind = K1CK_LIST_SINGLE; cid = call_targ; }
+    else if has_ns && feature_word(first_seg, "span") && feature_word(seg_tok, "single") { ckind = K1CK_SPAN_SINGLE; cid = call_targ; }
+    if ckind == 0u32 { return 0u64; }
+    prove ckind != 0u32
+    u32_pair(ckind, cid)
+}
+
+local fn k1_emit_builtin_call(tape: Words, module: Words, fn_ck: U64, cid: U32, arows: &Array<U32>, aktys: &Array<U32>) -> U64 {
+    let fn_row = u32_low(fn_ck);
+    let ckind = u32_high(fn_ck);
+    let n_args = arows.length;
+    if aktys.length <= n_args { return 0u64; }
+    let full_args: Array<U32> = [];
+    let empty_arr: Array<U32> = [];
+    let err_buf: Array<U32> = [0u32];
+    var out_r = 1u32;
+    var out_k = TY_UNIT;
+    var handled = true;
+
+    if ckind == K1CK_SB_NEW {
+        let fn_sb = k1_find_dew_fn_by_str(module, "k1_rt_sb_new");
+        if fn_sb != 0u32 {
+            out_r = k1_emit_call(tape, module, fn_row, fn_sb, &empty_arr);
+        }
+        out_k = k1_make_str_builder_ty(module);
+    } else if ckind == K1CK_STR_WRAP_BYTES && n_args >= 1u32 {
+        let arr_r = arows[0];
+        let l32 = emit_array_length(tape, module, arr_r);
+        let l64 = value_node(tape, OP_I64_EXTEND_I32_U, l32, 0u32, TY_I64);
+        let fn_a = k1_find_dew_fn_by_str(module, "k1_rt_alloc");
+        let uty = target_usize_type(module);
+        let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
+        var dptr = constant_node(tape, uty, 0u64);
+        if fn_a != 0u32 {
+            full_args.push(l64); full_args.push(constant_node(tape, TY_I64, 1u64));
+            dptr = k1_emit_call(tape, module, fn_row, fn_a, &full_args);
+        }
+        let idx_b = bind_scalar(tape, module, 0u32, 0u32, constant_node(tape, TY_U32, 0u64));
+        tape[idx_b + 6u32] = 1u32;
+        let prev_f = tape[6];
+        if (prev_f & 4u32) != 0u32 { log_all_mutables_to_branch(tape, module); }
+        tape[6] = prev_f | 9u32 | TAPE_FLAG_HAS_LOOP;
+        let snap = snapshot_mutables(tape);
+        let ee = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let hdr = begin_region(tape);
+        tape[ee + 2u32] = hdr;
+        let _ = loop_header_phis(tape, module, snap, ee, hdr);
+        let lctx = value_node(tape, OP_LOOP_CONTEXT, hdr, snap, 0u32);
+        tape[lctx + 4u32] = tape[0];
+        let iv = tape[idx_b + 3u32];
+        tape[6] = tape[6] | TAPE_FLAG_CONTROL | TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP;
+        let lbr = value_node(tape, OP_BRANCH, value_node(tape, OP_I32_LT_U, iv, l32, TY_BOOL), 0u32, 0u32);
+        tape[lbr + 6u32] = begin_region(tape);
+        let _ = loop_edge(tape, lctx, false);
+        tape[lbr + 2u32] = begin_region(tape);
+        tape[0] = lctx;
+        let ch = emit_array_get_into(tape, module, fn_row, arr_r, iv, 0u32);
+        let dst = value_node(tape, op_add, dptr, k1_coerce_dew(tape, module, iv, TY_U32, uty), uty);
+        let _ = mem_store_node(tape, dst, ch, 1u32);
+        write_mutable(tape, module, idx_b, value_node(tape, OP_I32_ADD, iv, constant_node(tape, TY_U32, 1u64), TY_U32));
+        let _ = loop_edge(tape, lctx, true);
+        let _ = loop_done(tape, lctx);
+        tape[6] = (tape[6] & (U32_MAX ^ 4u32)) | (prev_f & 4u32);
+        out_r = k1_emit_str_parts(tape, module, fn_row, dptr, l64);
+        out_k = k1_make_str_ty(module);
+    } else if (ckind == K1CK_LIST_SINGLE || ckind == K1CK_SPAN_SINGLE) && n_args >= 1u32 {
+        let ek = if cid != 0u32 { cid } else { aktys[0] };
+        let lk = k1_make_list_ty(module, ek, ckind == K1CK_SPAN_SINGLE);
+        let larr = allocate_aggregate(tape, module, fn_row, k1_ty_to_dew(module, lk));
+        let _ = emit_array_push(tape, module, fn_row, larr, arows[0], false);
+        out_r = larr;
+        out_k = lk;
+    } else if ckind == K1CK_NOOP {
+        out_r = constant_node(tape, TY_UNIT, 0u64);
+        out_k = TY_UNIT;
+    } else if ckind == K1CK_IDENTITY && n_args >= 1u32 {
+        out_r = arows[0];
+        out_k = aktys[0];
+    } else if ckind == K1CK_CELL_NEW && n_args >= 1u32 {
+        let elem_k = if cid != 0u32 { cid } else { aktys[0] };
+        out_r = arows[0];
+        out_k = k1_make_atomic_cell_ty(module, elem_k);
+    } else if ckind >= K1CK_ATOMIC_BASE && ckind <= K1CK_ATOMIC_BASE + 11u32 {
+        let ares = k1_emit_atomic_op(tape, module, u32_pair(fn_row, ckind - K1CK_ATOMIC_BASE), arows, aktys, &err_buf);
+        if err_buf[0] != 0u32 { aktys[n_args] = err_buf[0]; }
+        out_r = u32_low(ares);
+        out_k = u32_high(ares);
+    } else if ckind == K1CK_PRINTLN || ckind == K1CK_PRINT {
+        if n_args >= 1u32 { k1_emit_print_val(tape, module, fn_row, arows[0], aktys[0]); }
+        if ckind == K1CK_PRINTLN { k1_emit_print_nl(tape, module, fn_row); }
+    } else if ckind == K1CK_ASSERT {
+        if n_args >= 1u32 { let _ = guard_node(tape, OP_GUARD_TRUE, arows[0], 0u32); }
+    } else if ckind == K1CK_ASSERT_EQ {
+        if n_args >= 2u32 {
+            let eq = k1_emit_val_eq(tape, module, fn_row, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1]), &err_buf);
+            if err_buf[0] != 0u32 { aktys[n_args] = err_buf[0]; }
+            let _ = guard_node(tape, OP_GUARD_TRUE, eq, 0u32);
+        }
+    } else if ckind == K1CK_MEM_NEW && n_args >= 1u32 {
+        let vk = if cid != 0u32 { cid } else { aktys[0] };
+        let sz = k1_ty_byte_size(module, vk);
+        let al = k1_ty_byte_align(module, vk);
+        let fn_a = k1_find_dew_fn_by_str(module, "k1_rt_alloc");
+        var ptr_r = make_stack_alloca(tape, module, u32_pair(if sz == 0u32 { 8u32 } else { sz }, al), false);
+        if fn_a != 0u32 {
+            full_args.push(constant_node(tape, TY_I64, u64_from_u32(if sz == 0u32 { 8u32 } else { sz })));
+            full_args.push(constant_node(tape, TY_I64, u64_from_u32(al)));
+            ptr_r = k1_emit_call(tape, module, fn_row, fn_a, &full_args);
+        }
+        k1_emit_ptr_store(tape, module, ptr_r, arows[0], vk);
+        out_r = ptr_r;
+        out_k = k1_make_ptr_ty(module, vk);
+    } else if ckind == K1CK_MEM_LOAD_VOL && n_args >= 1u32 {
+        let ik = if cid != 0u32 { cid } else if k1_ty_kind(module, aktys[0]) == K1TK_PTR { k1_ty_inner(module, aktys[0]) } else { TY_I64 };
+        out_r = k1_emit_ptr_load(tape, module, fn_row, arows[0], ik);
+        out_k = ik;
+    } else if ckind == K1CK_MEM_STORE_VOL && n_args >= 2u32 {
+        let ik = if cid != 0u32 { cid } else if k1_ty_kind(module, aktys[0]) == K1TK_PTR { k1_ty_inner(module, aktys[0]) } else { aktys[1] };
+        k1_emit_ptr_store(tape, module, arows[0], arows[1], ik);
+    } else if ckind == K1CK_MEM_COPY && n_args >= 3u32 {
+        let uty = target_usize_type(module);
+        let len_u = k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), uty);
+        let _ = value_node(tape, OP_MEM_BULK, 0u32, effect_args3(tape, arows[0], arows[1], len_u), TY_UNIT);
+    } else if ckind == K1CK_MEM_MOVE && n_args >= 3u32 {
+        let uty = target_usize_type(module);
+        let len_u = k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), uty);
+        let _ = value_node(tape, OP_MEM_BULK, 1u32, effect_args3(tape, arows[0], arows[1], len_u), TY_UNIT);
+    } else if ckind == K1CK_MEM_SET && n_args >= 3u32 {
+        let uty = target_usize_type(module);
+        let bv = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), TY_U8);
+        let len_u = k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), uty);
+        let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, arows[0], bv, len_u), TY_UNIT);
+    } else if ckind == K1CK_MEM_EQ && n_args >= 3u32 {
+        let fn_eq = k1_find_dew_fn_by_str(module, "k1_rt_mem_eq");
+        if fn_eq != 0u32 {
+            full_args.push(arows[0]); full_args.push(arows[1]);
+            full_args.push(k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), TY_I64));
+            out_r = k1_emit_call(tape, module, fn_row, fn_eq, &full_args);
+        } else {
+            out_r = constant_node(tape, TY_BOOL, 1u64);
+        }
+        out_k = TY_BOOL;
+    } else if ckind == K1CK_BUF_FILLED && n_args >= 2u32 {
+        let ek = if cid != 0u32 { cid } else { aktys[1] };
+        let esz = k1_ty_byte_size(module, ek);
+        let eal = k1_ty_byte_align(module, ek);
+        let uty = target_usize_type(module);
+        let cnt_i = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_I64);
+        let bytes_i = if esz <= 1u32 { cnt_i } else { value_node(tape, OP_I64_MUL, cnt_i, constant_node(tape, TY_I64, u64_from_u32(esz)), TY_I64) };
+        let fn_a = k1_find_dew_fn_by_str(module, "k1_rt_alloc");
+        var dptr = constant_node(tape, uty, 0u64);
+        if fn_a != 0u32 {
+            full_args.push(bytes_i);
+            full_args.push(constant_node(tape, TY_I64, u64_from_u32(eal)));
+            dptr = k1_emit_call(tape, module, fn_row, fn_a, &full_args);
+        }
+        let cnt_u = k1_coerce_dew(tape, module, cnt_i, TY_I64, uty);
+        if esz <= 1u32 {
+            let bv = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), TY_U8);
+            let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, dptr, bv, cnt_u), TY_UNIT);
+        } else {
+            let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, dptr, constant_node(tape, TY_U8, 0u64), k1_coerce_dew(tape, module, bytes_i, TY_I64, uty)), TY_UNIT);
+        }
+        let bk = k1_make_buffer_ty(module, ek);
+        let bslot = make_stack_alloca(tape, module, u32_pair(16u32, 8u32), false);
+        let _ = mem_store_node(tape, bslot, dptr, if target_is_64bit(module) { 8u32 } else { 4u32 });
+        let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
+        let laddr = value_node(tape, op_add, bslot, constant_node(tape, uty, 8u64), uty);
+        let _ = mem_store_node(tape, laddr, cnt_i, 8u32);
+        out_r = bslot;
+        out_k = bk;
+    } else if ckind == K1CK_PTR_READ_UNAL && n_args >= 1u32 {
+        let ek = if cid != 0u32 { cid } else { TY_U64 };
+        let ed = k1_ty_to_dew(module, ek);
+        let sz = k1_scalar_byte_size(ed);
+        let sgn = if ed == TY_I8 || ed == TY_I16 || ed == TY_I32 || ed == TY_I64 { 16u32 } else { 0u32 };
+        out_r = mem_load_node(tape, arows[0], sz | sgn | 64u32, ed);
+        out_k = ek;
+    } else if ckind == K1CK_PTR_WRITE_UNAL && n_args >= 2u32 {
+        let ek = if cid != 0u32 { cid } else { aktys[1] };
+        let ed = k1_ty_to_dew(module, ek);
+        let sz = k1_scalar_byte_size(ed);
+        let cv = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), ed);
+        let _ = mem_store_node(tape, arows[0], cv, sz | 64u32);
+    } else if ckind == K1CK_MEM_ZERO && n_args >= 2u32 {
+        let uty = target_usize_type(module);
+        let len_u = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), uty);
+        let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, arows[0], constant_node(tape, TY_U8, 0u64), len_u), TY_UNIT);
+    } else if ckind == K1CK_STR_JOIN && n_args >= 2u32 {
+        out_r = k1_emit_str_join(tape, module, fn_row, arows[0], arows[1]);
+        out_k = k1_make_str_ty(module);
+    } else if ckind == K1CK_CORE_INC && n_args >= 1u32 {
+        let p_r = arows[0];
+        let p_k = aktys[0];
+        let inner_k = if k1_ty_kind(module, p_k) == K1TK_PTR { k1_ty_inner(module, p_k) } else { TY_I64 };
+        let cur_v = k1_emit_ptr_load(tape, module, fn_row, p_r, inner_k);
+        let one_v = constant_node(tape, k1_ty_to_dew(module, inner_k), 1u64);
+        let nxt_v = u32_low(k1_emit_binary(tape, module, K1OP_PLUS, u32_pair(cur_v, inner_k), u32_pair(one_v, inner_k)));
+        k1_emit_ptr_store(tape, module, p_r, nxt_v, inner_k);
+    } else if ckind == K1CK_MIN && n_args >= 2u32 {
+        let cmp = u32_low(k1_emit_binary(tape, module, K1OP_LT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1])));
+        let dt = k1_ty_to_dew(module, aktys[0]);
+        let r1 = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), dt);
+        out_r = value_node(tape, OP_SELECT, arows[0], r1, dt);
+        tape[out_r + 3u32] = cmp;
+        out_k = aktys[0];
+    } else if ckind == K1CK_MAX && n_args >= 2u32 {
+        let cmp = u32_low(k1_emit_binary(tape, module, K1OP_GT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1])));
+        let dt = k1_ty_to_dew(module, aktys[0]);
+        let r1 = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), dt);
+        out_r = value_node(tape, OP_SELECT, arows[0], r1, dt);
+        tape[out_r + 3u32] = cmp;
+        out_k = aktys[0];
+    } else if ckind == K1CK_BITCAST && n_args >= 1u32 {
+        let src_k = aktys[0];
+        let dst_k = if cid != 0u32 { cid } else { TY_U64 };
+        let ssz = k1_ty_byte_size(module, src_k);
+        let dsz = k1_ty_byte_size(module, dst_k);
+        if ssz != dsz { aktys[n_args] = 18u32; }
+        let sd = k1_ty_to_dew(module, src_k);
+        let dd = k1_ty_to_dew(module, dst_k);
+        if k1_is_mem_agg(module, src_k) || k1_is_mem_agg(module, dst_k) || k1_is_str_ty(module, src_k) || k1_is_str_ty(module, dst_k) {
+            let bsz = if dsz > ssz { dsz } else if ssz > 0u32 { ssz } else { 8u32 };
+            let sal = k1_ty_byte_align(module, src_k);
+            let dal = k1_ty_byte_align(module, dst_k);
+            let bal = if dal > sal { dal } else { sal };
+            let bslot = make_stack_alloca(tape, module, u32_pair(bsz, if bal < 8u32 { 8u32 } else { bal }), false);
+            k1_emit_ptr_store(tape, module, bslot, arows[0], src_k);
+            out_r = k1_emit_ptr_load(tape, module, fn_row, bslot, dst_k);
+        } else if sd == TY_F32 && (dd == TY_U32 || dd == TY_I32) {
+            out_r = value_node(tape, OP_F32_REINTERPRET, arows[0], 0u32, dd);
+        } else if sd == TY_F64 && (dd == TY_U64 || dd == TY_I64 || dd == TY_USIZE64 || dd == TY_ISIZE64) {
+            out_r = value_node(tape, OP_F64_REINTERPRET, arows[0], 0u32, dd);
+        } else if (sd == TY_U32 || sd == TY_I32) && dd == TY_F32 {
+            out_r = value_node(tape, OP_F32_REINTERPRET_I32, arows[0], 0u32, TY_F32);
+        } else if (sd == TY_U64 || sd == TY_I64 || sd == TY_USIZE64 || sd == TY_ISIZE64) && dd == TY_F64 {
+            out_r = value_node(tape, OP_F64_REINTERPRET_I64, arows[0], 0u32, TY_F64);
+        } else {
+            out_r = k1_coerce_dew(tape, module, arows[0], sd, dd);
+        }
+        out_k = dst_k;
+    } else if ckind == K1CK_LIST_EMPTY {
+        let lk = if cid != 0u32 { cid } else { k1_make_list_ty(module, TY_I64, false) };
+        out_r = k1_emit_zero(tape, module, fn_row, lk);
+        out_k = lk;
+    } else if ckind == K1CK_ENUM_FROM_VAL && n_args >= 1u32 {
+        let ek = if cid != 0u32 { cid } else { TY_U32 };
+        out_r = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), k1_ty_to_dew(module, ek));
+        out_k = ek;
+    } else if ckind == K1CK_ENUM_FROM_VAL_CHK && n_args >= 1u32 {
+        let ok_opt = if cid != 0u32 && k1_ty_kind(module, cid) == K1TK_OPT { cid } else { k1_make_opt_ty(module, TY_U32) };
+        let ek = k1_ty_inner(module, ok_opt);
+        let edew = k1_ty_to_dew(module, ek);
+        let v32 = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_U32);
+        var matched = constant_node(tape, TY_BOOL, 0u64);
+        if k1_ty_kind(module, ek) == K1TK_ENUM {
+            let shape_ef = k1_ty_aux(module, ek);
+            let nv_ef = module[shape_ef + MOD_FN_ARITY];
+            let meta_ef = k1_ty_extra(module, ek);
+            let tvals_ef = if meta_ef != 0u32 { module[meta_ef + KTYD_TAG_VALS] } else { 0u32 };
+            var vi_ef = 0u32;
+            while vi_ef < nv_ef {
+                decreases nv_ef - vi_ef
+                let tv = if tvals_ef != 0u32 { module[tvals_ef + vi_ef] } else { vi_ef };
+                let eq_t = value_node(tape, OP_I32_EQ, v32, constant_node(tape, TY_U32, u64_from_u32(tv)), TY_BOOL);
+                matched = value_node(tape, OP_I32_OR, matched, eq_t, TY_BOOL);
+                vi_ef = vi_ef + 1u32;
+            }
+        } else {
+            matched = constant_node(tape, TY_BOOL, 1u64);
+        }
+        let obj_ef = allocate_aggregate(tape, module, fn_row, k1_ty_to_dew(module, ok_opt));
+        let tag_r = value_node(tape, OP_SELECT, constant_node(tape, TY_U32, 1u64), constant_node(tape, TY_U32, 0u64), TY_U32);
+        tape[tag_r + 3u32] = matched;
+        let _ = store_inline_field(module, tape, obj_ef, tag_r, 0u32);
+        let _ = store_inline_field(module, tape, obj_ef, rebrand_value(tape, v32, edew), 1u32);
+        out_r = obj_ef;
+        out_k = ok_opt;
+    } else if ckind == K1CK_TIME_NOW {
+        let tf = k1_find_dew_fn_by_str(module, "k1_rt_monotonic_nanos");
+        if tf != 0u32 { out_r = k1_emit_call(tape, module, fn_row, tf, &empty_arr); }
+        else { out_r = constant_node(tape, TY_U64, 0u64); }
+        out_k = TY_U64;
+    } else if (ckind == K1CK_TIME_ELAPSED_NS || ckind == K1CK_TIME_ELAPSED_MS) && n_args >= 1u32 {
+        let tf = k1_find_dew_fn_by_str(module, "k1_rt_monotonic_nanos");
+        var now_r = constant_node(tape, TY_U64, 0u64);
+        if tf != 0u32 { now_r = k1_emit_call(tape, module, fn_row, tf, &empty_arr); }
+        let start_u = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_U64);
+        let diff = value_node(tape, OP_I64_SUB, now_r, start_u, TY_U64);
+        if ckind == K1CK_TIME_ELAPSED_MS {
+            out_r = value_node(tape, OP_I64_DIV_U, diff, constant_node(tape, TY_U64, 1000000u64), TY_U64);
+        } else {
+            out_r = diff;
+        }
+        out_k = TY_U64;
+    } else if ckind == K1CK_ASSERT_LAYOUT && cid != 0u32 && n_args >= 2u32 {
+        let act_sz = constant_node(tape, TY_I64, u64_from_u32(k1_ty_byte_size(module, cid)));
+        let act_al = constant_node(tape, TY_I64, u64_from_u32(k1_ty_byte_align(module, cid)));
+        let exp_sz = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_I64);
+        let exp_al = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), TY_I64);
+        let _ = guard_node(tape, OP_GUARD_TRUE, value_node(tape, OP_I64_EQ, act_sz, exp_sz, TY_BOOL), 0u32);
+        let _ = guard_node(tape, OP_GUARD_TRUE, value_node(tape, OP_I64_EQ, act_al, exp_al, TY_BOOL), 0u32);
+        if n_args >= 3u32 && k1_ty_kind(module, cid) == K1TK_MEM_STRUCT {
+            let shape_l = k1_ty_aux(module, cid);
+            let n_fl = module[shape_l + MOD_FN_ARITY];
+            let fb_l = module[shape_l + MOD_FN_CALLS_HEAD];
+            let offs_k = aktys[2];
+            let offs_r = arows[2];
+            var fi_l = 0u32;
+            while fi_l < n_fl {
+                decreases n_fl - fi_l
+                let foff_act = constant_node(tape, TY_I64, u64_from_u32(module[fb_l + fi_l * 4u32 + 3u32]));
+                var foff_exp = foff_act;
+                if k1_ty_kind(module, offs_k) == K1TK_ARRAY {
+                    let addr_o = k1_emit_stack_arr_elem_addr(tape, module, offs_r, constant_node(tape, TY_I64, u64_from_u32(fi_l)), offs_k);
+                    foff_exp = k1_emit_ptr_load(tape, module, fn_row, addr_o, k1_ty_inner(module, offs_k));
+                    foff_exp = k1_coerce_dew(tape, module, foff_exp, k1_ty_to_dew(module, k1_ty_inner(module, offs_k)), TY_I64);
+                }
+                let _ = guard_node(tape, OP_GUARD_TRUE, value_node(tape, OP_I64_EQ, foff_act, foff_exp, TY_BOOL), 0u32);
+                fi_l = fi_l + 1u32;
+            }
+        }
+        out_r = 1u32; out_k = TY_UNIT;
+    } else if ckind == K1CK_COMPARE && n_args >= 2u32 {
+        let lt_res = k1_emit_binary(tape, module, K1OP_LT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1]));
+        let gt_res = k1_emit_binary(tape, module, K1OP_GT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1]));
+        let neg1 = constant_node(tape, TY_I8, wrap_int_value(TY_I8, U64_MAX));
+        let zero = constant_node(tape, TY_I8, 0u64);
+        let pos1 = constant_node(tape, TY_I8, 1u64);
+        let ge_v = value_node(tape, OP_SELECT, pos1, zero, TY_I8);
+        tape[ge_v + 3u32] = u32_low(gt_res);
+        out_r = value_node(tape, OP_SELECT, neg1, ge_v, TY_I8);
+        tape[out_r + 3u32] = u32_low(lt_res);
+        out_k = K1TY_ORDERING;
+    } else if ckind == K1CK_ENUM_MEMBERS && cid != 0u32 && k1_ty_kind(module, cid) == K1TK_ENUM {
+        let shape_em = k1_ty_aux(module, cid);
+        let nv_em = module[shape_em + MOD_FN_ARITY];
+        let arr_k = k1_make_array_ty(module, cid, nv_em);
+        let arr_p = k1_emit_zero(tape, module, fn_row, arr_k);
+        let meta_em = k1_ty_extra(module, cid);
+        let tvals_em = if meta_em != 0u32 { module[meta_em + KTYD_TAG_VALS] } else { 0u32 };
+        var vi_em = 0u32;
+        while vi_em < nv_em {
+            decreases nv_em - vi_em
+            let tv = if tvals_em != 0u32 { module[tvals_em + vi_em] } else { vi_em };
+            let eaddr = k1_emit_stack_arr_elem_addr(tape, module, arr_p, constant_node(tape, TY_I64, u64_from_u32(vi_em)), arr_k);
+            k1_emit_ptr_store(tape, module, eaddr, constant_node(tape, k1_ty_to_dew(module, cid), u64_from_u32(tv)), cid);
+            vi_em = vi_em + 1u32;
+        }
+        out_r = arr_p;
+        out_k = arr_k;
+    } else if ckind == K1CK_VEC_ZEROED && cid != 0u32 {
+        out_r = k1_emit_zero(tape, module, fn_row, cid);
+        out_k = cid;
+    } else if ckind == K1CK_VEC_SPLAT && cid != 0u32 && n_args >= 1u32 {
+        let vptr = k1_emit_zero(tape, module, fn_row, cid);
+        let ek = k1_ty_inner(module, cid);
+        let cnt = k1_ty_aux(module, cid);
+        let esz = k1_ty_byte_size(module, ek);
+        let uty = target_usize_type(module);
+        let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
+        let sv = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), k1_ty_to_dew(module, ek));
+        var li = 0u32;
+        while li < cnt && li < 64u32 {
+            decreases 64u32 - li
+            let addr = value_node(tape, op_add, vptr, constant_node(tape, uty, u64_from_u32(li * esz)), uty);
+            k1_emit_ptr_store(tape, module, addr, sv, ek);
+            li = li + 1u32;
+        }
+        out_r = vptr;
+        out_k = cid;
+    } else {
+        handled = false;
+    }
+    if !handled { return 0u64; }
+    u32_pair(out_r, out_k)
+}
+
+local fn k1_emit_closure_lit(tape: Words, module: Words, fn_tok: U64, ns_self: U64, loc_tab: &Array<U32>, io: &Array<U32>) -> U64 {
+    if io.length < 7u32 { return 0u64; }
+    let fn_row = u32_low(fn_tok);
+    let ts_fn = u32_high(fn_tok);
+    let ns_h = u32_low(ns_self);
+    let self_ty = u32_high(ns_self);
+    let limit = io[0];
+    let loc_search_min = io[1];
+    let loc_search_lim = io[2];
+    let spec_depth = io[3];
+    let tok_e = io[4];
+    let kbase = k1_base_of(module);
+    let tinfo2: Array<U32> = [0u32, 0u32];
+    let tout: Array<U32> = [0u32, 0u32];
+
+    var fcur = tok_e;
+    var cap_s = 0u32;
+    var cap_e = 0u32;
+    let t_c = k1_scan_full(fcur, limit, &tinfo2);
+    if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACKET {
+        let cl_c = k1_skip_balanced(t_c, limit, 91u32, 93u32);
+        cap_s = u32_high(t_c);
+        cap_e = if cl_c > cap_s { cl_c - 1u32 } else { cap_s };
+        fcur = cl_c;
+    }
+    var clo_p_s = 0u32;
+    var clo_p_e = 0u32;
+    var clo_r_s = 0u32;
+    var clo_r_e = 0u32;
+    var clo_bd_s = 0u32;
+    var clo_bd_e = 0u32;
+    var clo_is_blk = 0u32;
+    var clo_ok = false;
+
+    let t_p = k1_scan_full(fcur, limit, &tinfo2);
+    if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LPAREN {
+        let pcl = k1_skip_balanced(t_p, limit, 40u32, 41u32);
+        clo_p_s = u32_high(t_p);
+        clo_p_e = if pcl > clo_p_s { pcl - 1u32 } else { clo_p_s };
+        var sp_ar = clo_p_s;
+        var dep_ar = 0u32;
+        while sp_ar < clo_p_e {
+            decreases clo_p_e - sp_ar
+            let ta = k1_scan_full(sp_ar, clo_p_e, &tinfo2);
+            if tinfo2[0] == K1TOK_EOF { break; }
+            if tinfo2[0] == K1TOK_OP && (tinfo2[1] == K1OP_LPAREN || tinfo2[1] == K1OP_LBRACKET || tinfo2[1] == K1OP_LBRACE) { dep_ar = dep_ar + 1u32; }
+            else if tinfo2[0] == K1TOK_OP && (tinfo2[1] == K1OP_RPAREN || tinfo2[1] == K1OP_RBRACKET || tinfo2[1] == K1OP_RBRACE) && dep_ar > 0u32 { dep_ar = dep_ar - 1u32; }
+            else if dep_ar == 0u32 && tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_ARROW {
+                clo_r_s = u32_high(ta);
+                clo_r_e = clo_p_e;
+                clo_p_e = u32_low(ta);
+                break;
+            }
+            let na = u32_high(ta);
+            if na <= sp_ar || na > clo_p_e { break; }
+            sp_ar = na;
+        }
+        var bcur = pcl;
+        let after_p = k1_scan_full(bcur, limit, &tinfo2);
+        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_COLON {
+            clo_r_s = u32_high(after_p);
+            let _ = k1_parse_type(clo_r_s, limit, module, ns_h, self_ty, &tout);
+            clo_r_e = tout[0];
+            bcur = tout[0];
+        }
+        let lb = k1_scan_full(bcur, limit, &tinfo2);
+        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACE {
+            let bcl = k1_skip_balanced(lb, limit, 123u32, 125u32);
+            clo_bd_s = u32_high(lb);
+            clo_bd_e = if bcl > clo_bd_s { bcl - 1u32 } else { clo_bd_s };
+            clo_is_blk = 1u32;
+            fcur = bcl;
+            clo_ok = true;
+            if cap_s >= cap_e && clo_r_s < clo_r_e && kbase != 0u32 {
+                let isym = k1_find_sym(module, ts_fn, ts_fn, tok_e, K1DK_INLINE_FN);
+                if isym != 0u32 {
+                    let lrow = module[isym + KSYM_ROW];
+                    let lmeta = kbase + module[isym + KSYM_META];
+                    let fty = fnptr_type_of_decl(module, lrow);
+                    if fty != 0u32 {
+                        mark_address_taken(module, lrow);
+                        record_recursion_address(module, lrow, fty);
+                        record_invoke(module, fn_row, lrow);
+                        tape[6] = tape[6] | 16384u32;
+                        let fn_r = value_node(tape, OP_ADDR_FUNC, lrow, 0u32, fty);
+                        let rk = module[lmeta + KFN_RET_K1TY];
+                        let fpk = k1_intern_compound(module, u32_pair(K1TK_FNPTR, rk), u32_pair(lrow, fty), u32_pair(8u32, 8u32), fty);
+                        io[4] = bcl; io[5] = fn_r; io[6] = fpk;
+                        return 1u64;
+                    }
+                }
+            }
+        } else if tinfo2[0] != K1TOK_EOF {
+            clo_bd_s = u32_low(lb);
+            clo_bd_e = k1_scan_expr_end(clo_bd_s, limit);
+            clo_is_blk = 0u32;
+            fcur = clo_bd_e;
+            clo_ok = true;
+        }
+    } else if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_DOT {
+        let b0 = k1_scan_full(u32_high(t_p), limit, &tinfo2);
+        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACE {
+            let bcl = k1_skip_balanced(b0, limit, 123u32, 125u32);
+            clo_bd_s = u32_high(b0);
+            clo_bd_e = if bcl > clo_bd_s { bcl - 1u32 } else { clo_bd_s };
+            clo_is_blk = 1u32;
+            fcur = bcl;
+            clo_ok = true;
+        } else if tinfo2[0] != K1TOK_EOF {
+            clo_bd_s = u32_low(b0);
+            clo_bd_e = k1_scan_expr_end(clo_bd_s, limit);
+            clo_is_blk = 0u32;
+            fcur = clo_bd_e;
+            clo_ok = true;
+        }
+    } else if tinfo2[0] == K1TOK_IDENT {
+        let dot_t = k1_scan_full(u32_high(t_p), limit, &tinfo2);
+        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_DOT {
+            clo_p_s = u32_low(t_p);
+            clo_p_e = u32_high(t_p);
+            let b0 = k1_scan_full(u32_high(dot_t), limit, &tinfo2);
+            if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACE {
+                let bcl = k1_skip_balanced(b0, limit, 123u32, 125u32);
+                clo_bd_s = u32_high(b0);
+                clo_bd_e = if bcl > clo_bd_s { bcl - 1u32 } else { clo_bd_s };
+                clo_is_blk = 1u32;
+                fcur = bcl;
+                clo_ok = true;
+            } else if tinfo2[0] != K1TOK_EOF {
+                clo_bd_s = u32_low(b0);
+                clo_bd_e = k1_scan_expr_end(clo_bd_s, limit);
+                clo_is_blk = 0u32;
+                fcur = clo_bd_e;
+                clo_ok = true;
+            }
+        }
+    }
+    if !clo_ok { return 0u64; }
+
+    let c_ns: Array<U32> = [];
+    let c_ne: Array<U32> = [];
+    let c_vk: Array<U32> = [];
+    let c_vr: Array<U32> = [];
+    var cp_c = cap_s;
+    while cp_c < cap_e {
+        decreases cap_e - cp_c
+        let ct = k1_scan_full(cp_c, cap_e, &tinfo2);
+        if tinfo2[0] == K1TOK_EOF { break; }
+        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_COMMA {
+            let nc = u32_high(ct);
+            if nc <= cp_c || nc > cap_e { break; }
+            cp_c = nc;
+            continue;
+        }
+        if tinfo2[0] == K1TOK_IDENT {
+            let cn_s = u32_low(ct);
+            let cn_e = u32_high(ct);
+            var after_ct = cn_e;
+            var want_ref = false;
+            if after_ct + 1u32 < cap_e && source_byte(after_ct) == 46u32 && source_byte(after_ct + 1u32) == 38u32 {
+                want_ref = true;
+                after_ct = after_ct + 2u32;
+            }
+            let li_c = k1_loc_find_lim(loc_tab, u32_pair(loc_search_min, loc_search_lim), cn_s, cn_e);
+            if li_c != U32_MAX && li_c + 3u32 < loc_tab.length {
+                let brow_c = loc_tab[li_c + 2u32];
+                let lk_c = loc_tab[li_c + 3u32];
+                var cv_r = 1u32;
+                var cv_k = lk_c;
+                if want_ref {
+                    if (brow_c & U32_SIGN_BIT) != 0u32 {
+                        cv_r = brow_c & U32_LOW31_MASK;
+                    } else if k1_is_mem_agg(module, lk_c) {
+                        cv_r = tape[brow_c + 3u32];
+                    } else {
+                        let sz_c = k1_ty_byte_size(module, lk_c);
+                        let al_c = k1_ty_byte_align(module, lk_c);
+                        let sl_c = make_stack_alloca(tape, module, u32_pair(if sz_c == 0u32 { 8u32 } else { sz_c }, al_c), false);
+                        k1_emit_ptr_store(tape, module, sl_c, tape[brow_c + 3u32], lk_c);
+                        if spec_depth == 0u32 { loc_tab[li_c + 2u32] = sl_c | U32_SIGN_BIT; }
+                        cv_r = sl_c;
+                    }
+                    cv_k = k1_make_ptr_ty(module, lk_c);
+                } else {
+                    if (brow_c & U32_SIGN_BIT) != 0u32 {
+                        cv_r = k1_emit_ptr_load(tape, module, fn_row, brow_c & U32_LOW31_MASK, lk_c);
+                    } else {
+                        cv_r = tape[brow_c + 3u32];
+                    }
+                }
+                c_ns.push(cn_s); c_ne.push(cn_e); c_vk.push(cv_k); c_vr.push(cv_r);
+            }
+            if after_ct <= cp_c || after_ct > cap_e { break; }
+            cp_c = after_ct;
+            continue;
+        }
+        let nc = u32_high(ct);
+        if nc <= cp_c || nc > cap_e { break; }
+        cp_c = nc;
+    }
+    var cap_kty = TY_UNIT;
+    var cap_obj = 1u32;
+    let ncaps = c_ns.length;
+    if ncaps > 0u32 {
+        cap_kty = k1_build_inferred_struct(module, &c_ns, &c_ne, &c_vk);
+        cap_obj = k1_emit_zero(tape, module, fn_row, cap_kty);
+        let csh = k1_ty_aux(module, cap_kty);
+        let cfb = module[csh + MOD_FN_CALLS_HEAD];
+        let uty = target_usize_type(module);
+        let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
+        var ci = 0u32;
+        while ci < ncaps {
+            decreases ncaps - ci
+            let coff = module[cfb + ci * 4u32 + 3u32];
+            let caddr = if coff == 0u32 { cap_obj } else { value_node(tape, op_add, cap_obj, constant_node(tape, uty, u64_from_u32(coff)), uty) };
+            k1_emit_ptr_store(tape, module, caddr, c_vr[ci], c_vk[ci]);
+            ci = ci + 1u32;
+        }
+    }
+    let kclo_off = module.length;
+    module.push(ns_h);
+    module.push(self_ty);
+    module.push(clo_p_s);
+    module.push(clo_p_e);
+    module.push(clo_r_s);
+    module.push(clo_r_e);
+    module.push(clo_bd_s);
+    module.push(clo_bd_e);
+    module.push(clo_is_blk);
+    module.push(cap_kty);
+    module.push(ncaps);
+    module.push(0u32);
+    let csz = if ncaps > 0u32 { k1_ty_byte_size(module, cap_kty) } else { 0u32 };
+    let cal = if ncaps > 0u32 { k1_ty_byte_align(module, cap_kty) } else { 1u32 };
+    let clo_kty = k1_intern_compound(module, u32_pair(K1TK_CLOSURE, cap_kty), u32_pair(kclo_off, k1_ty_to_dew(module, cap_kty)), u32_pair(csz, cal), 0u32);
+    io[4] = fcur; io[5] = cap_obj; io[6] = clo_kty;
+    1u64
+}
+
+// ============================================================================
 // Stage 3 Entry Point: Explicit Finite-State Machine (`k1_lower_function`)
 // ============================================================================
 
@@ -2236,238 +3026,10 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
             // Inline anonymous function / captured closure literal:
             // `fn[caps](params [-> Ret]) [: Ret] body` | `fn[caps] x. body` | `fn[caps]. body`
             if kind == K1TOK_IDENT && opk == K1KW_FN {
-                var fcur = tok_e;
-                var cap_s = 0u32;
-                var cap_e = 0u32;
-                let t_c = k1_scan_full(fcur, limit, &tinfo2);
-                if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACKET {
-                    let cl_c = k1_skip_balanced(t_c, limit, 91u32, 93u32);
-                    cap_s = u32_high(t_c);
-                    cap_e = if cl_c > cap_s { cl_c - 1u32 } else { cap_s };
-                    fcur = cl_c;
-                }
-                var clo_p_s = 0u32;
-                var clo_p_e = 0u32;
-                var clo_r_s = 0u32;
-                var clo_r_e = 0u32;
-                var clo_bd_s = 0u32;
-                var clo_bd_e = 0u32;
-                var clo_is_blk = 0u32;
-                var clo_ok = false;
-
-                let t_p = k1_scan_full(fcur, limit, &tinfo2);
-                if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LPAREN {
-                    let pcl = k1_skip_balanced(t_p, limit, 40u32, 41u32);
-                    clo_p_s = u32_high(t_p);
-                    clo_p_e = if pcl > clo_p_s { pcl - 1u32 } else { clo_p_s };
-                    // Split optional `-> Ret` inside `(params -> Ret)` (e.g. `fn(-> int) { return 3 }`)
-                    var sp_ar = clo_p_s;
-                    var dep_ar = 0u32;
-                    while sp_ar < clo_p_e {
-                        decreases clo_p_e - sp_ar
-                        let ta = k1_scan_full(sp_ar, clo_p_e, &tinfo2);
-                        if tinfo2[0] == K1TOK_EOF { break; }
-                        if tinfo2[0] == K1TOK_OP && (tinfo2[1] == K1OP_LPAREN || tinfo2[1] == K1OP_LBRACKET || tinfo2[1] == K1OP_LBRACE) { dep_ar = dep_ar + 1u32; }
-                        else if tinfo2[0] == K1TOK_OP && (tinfo2[1] == K1OP_RPAREN || tinfo2[1] == K1OP_RBRACKET || tinfo2[1] == K1OP_RBRACE) && dep_ar > 0u32 { dep_ar = dep_ar - 1u32; }
-                        else if dep_ar == 0u32 && tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_ARROW {
-                            clo_r_s = u32_high(ta);
-                            clo_r_e = clo_p_e;
-                            clo_p_e = u32_low(ta);
-                            break;
-                        }
-                        let na = u32_high(ta);
-                        if na <= sp_ar || na > clo_p_e { break; }
-                        sp_ar = na;
-                    }
-                    var bcur = pcl;
-                    let after_p = k1_scan_full(bcur, limit, &tinfo2);
-                    if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_COLON {
-                        clo_r_s = u32_high(after_p);
-                        let _ = k1_parse_type(clo_r_s, limit, module, ns_h, self_ty, &tout);
-                        clo_r_e = tout[0];
-                        bcur = tout[0];
-                    }
-                    let lb = k1_scan_full(bcur, limit, &tinfo2);
-                    if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACE {
-                        let bcl = k1_skip_balanced(lb, limit, 123u32, 125u32);
-                        clo_bd_s = u32_high(lb);
-                        clo_bd_e = if bcl > clo_bd_s { bcl - 1u32 } else { clo_bd_s };
-                        clo_is_blk = 1u32;
-                        fcur = bcl;
-                        clo_ok = true;
-                        // Prefer hoisted `K1DK_INLINE_FN` ONLY for non-capturing braced `fn(typed): Ret { ... }` (explicit return type!)
-                        if cap_s >= cap_e && clo_r_s < clo_r_e {
-                            let ts_fn = u32_low(tok);
-                            let isym = k1_find_sym(module, ts_fn, ts_fn, tok_e, K1DK_INLINE_FN);
-                            if isym != 0u32 {
-                                let lrow = module[isym + KSYM_ROW];
-                                let lmeta = kbase + module[isym + KSYM_META];
-                                let fty = fnptr_type_of_decl(module, lrow);
-                                if fty != 0u32 {
-                                    mark_address_taken(module, lrow);
-                                    record_recursion_address(module, lrow, fty);
-                                    record_invoke(module, fn_row, lrow);
-                                    tape[6] = tape[6] | 16384u32;
-                                    let fn_r = value_node(tape, OP_ADDR_FUNC, lrow, 0u32, fty);
-                                    let rk = module[lmeta + KFN_RET_K1TY];
-                                    let fpk = k1_intern_compound(module, u32_pair(K1TK_FNPTR, rk), u32_pair(lrow, fty), u32_pair(8u32, 8u32), fty);
-                                    pos = bcl;
-                                    ex_vrow.push(fn_r); ex_vkty.push(fpk);
-                                    ex_lvk.push(K1LV_NONE); ex_lvt.push(0u32); ex_lva.push(0u32);
-                                    sm_state = K1SM_EXPR_POSTFIX;
-                                    continue;
-                                }
-                            }
-                        }
-                    } else if tinfo2[0] != K1TOK_EOF {
-                        // Single-expression body `fn(y: int) y + 1`
-                        clo_bd_s = u32_low(lb);
-                        clo_bd_e = k1_scan_expr_end(clo_bd_s, limit);
-                        clo_is_blk = 0u32;
-                        fcur = clo_bd_e;
-                        clo_ok = true;
-                    }
-                } else if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_DOT {
-                    // Zero-param short lambda `fn[caps]. body` or `fn. body`
-                    let b0 = k1_scan_full(u32_high(t_p), limit, &tinfo2);
-                    if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACE {
-                        let bcl = k1_skip_balanced(b0, limit, 123u32, 125u32);
-                        clo_bd_s = u32_high(b0);
-                        clo_bd_e = if bcl > clo_bd_s { bcl - 1u32 } else { clo_bd_s };
-                        clo_is_blk = 1u32;
-                        fcur = bcl;
-                        clo_ok = true;
-                    } else if tinfo2[0] != K1TOK_EOF {
-                        clo_bd_s = u32_low(b0);
-                        clo_bd_e = k1_scan_expr_end(clo_bd_s, limit);
-                        clo_is_blk = 0u32;
-                        fcur = clo_bd_e;
-                        clo_ok = true;
-                    }
-                } else if tinfo2[0] == K1TOK_IDENT {
-                    // Single-param short lambda `fn[caps] x. body` or `fn x. body`
-                    let dot_t = k1_scan_full(u32_high(t_p), limit, &tinfo2);
-                    if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_DOT {
-                        clo_p_s = u32_low(t_p);
-                        clo_p_e = u32_high(t_p);
-                        let b0 = k1_scan_full(u32_high(dot_t), limit, &tinfo2);
-                        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_LBRACE {
-                            let bcl = k1_skip_balanced(b0, limit, 123u32, 125u32);
-                            clo_bd_s = u32_high(b0);
-                            clo_bd_e = if bcl > clo_bd_s { bcl - 1u32 } else { clo_bd_s };
-                            clo_is_blk = 1u32;
-                            fcur = bcl;
-                            clo_ok = true;
-                        } else if tinfo2[0] != K1TOK_EOF {
-                            clo_bd_s = u32_low(b0);
-                            clo_bd_e = k1_scan_expr_end(clo_bd_s, limit);
-                            clo_is_blk = 0u32;
-                            fcur = clo_bd_e;
-                            clo_ok = true;
-                        }
-                    }
-                }
-
-                if clo_ok {
-                    // Snapshot captured locals `[c0, c1.&, ...]` into a stack `K1TK_MEM_STRUCT`!
-                    let c_ns: Array<U32> = [];
-                    let c_ne: Array<U32> = [];
-                    let c_vk: Array<U32> = [];
-                    let c_vr: Array<U32> = [];
-                    var cp_c = cap_s;
-                    while cp_c < cap_e {
-                        decreases cap_e - cp_c
-                        let ct = k1_scan_full(cp_c, cap_e, &tinfo2);
-                        if tinfo2[0] == K1TOK_EOF { break; }
-                        if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_COMMA {
-                            let nc = u32_high(ct);
-                            if nc <= cp_c || nc > cap_e { break; }
-                            cp_c = nc;
-                            continue;
-                        }
-                        if tinfo2[0] == K1TOK_IDENT {
-                            let cn_s = u32_low(ct);
-                            let cn_e = u32_high(ct);
-                            var after_ct = cn_e;
-                            var want_ref = false;
-                            if after_ct + 1u32 < cap_e && source_byte(after_ct) == 46u32 && source_byte(after_ct + 1u32) == 38u32 {
-                                want_ref = true;
-                                after_ct = after_ct + 2u32;
-                            }
-                            let li_c = k1_loc_find_lim(&loc_tab, u32_pair(loc_search_min, loc_search_lim), cn_s, cn_e);
-                            if li_c != U32_MAX {
-                                let brow_c = loc_tab[li_c + 2u32];
-                                let lk_c = loc_tab[li_c + 3u32];
-                                var cv_r = 1u32;
-                                var cv_k = lk_c;
-                                if want_ref {
-                                    if (brow_c & U32_SIGN_BIT) != 0u32 {
-                                        cv_r = brow_c & U32_LOW31_MASK;
-                                    } else if k1_is_mem_agg(module, lk_c) {
-                                        cv_r = tape[brow_c + 3u32];
-                                    } else {
-                                        let sz_c = k1_ty_byte_size(module, lk_c);
-                                        let al_c = k1_ty_byte_align(module, lk_c);
-                                        let sl_c = make_stack_alloca(tape, module, u32_pair(if sz_c == 0u32 { 8u32 } else { sz_c }, al_c), false);
-                                        k1_emit_ptr_store(tape, module, sl_c, tape[brow_c + 3u32], lk_c);
-                                        if spec_depth == 0u32 { loc_tab[li_c + 2u32] = sl_c | U32_SIGN_BIT; }
-                                        cv_r = sl_c;
-                                    }
-                                    cv_k = k1_make_ptr_ty(module, lk_c);
-                                } else {
-                                    if (brow_c & U32_SIGN_BIT) != 0u32 {
-                                        cv_r = k1_emit_ptr_load(tape, module, fn_row, brow_c & U32_LOW31_MASK, lk_c);
-                                    } else {
-                                        cv_r = tape[brow_c + 3u32];
-                                    }
-                                }
-                                c_ns.push(cn_s); c_ne.push(cn_e); c_vk.push(cv_k); c_vr.push(cv_r);
-                            }
-                            if after_ct <= cp_c || after_ct > cap_e { break; }
-                            cp_c = after_ct;
-                            continue;
-                        }
-                        let nc = u32_high(ct);
-                        if nc <= cp_c || nc > cap_e { break; }
-                        cp_c = nc;
-                    }
-                    var cap_kty = TY_UNIT;
-                    var cap_obj = 1u32;
-                    let ncaps = c_ns.length;
-                    if ncaps > 0u32 {
-                        cap_kty = k1_build_inferred_struct(module, &c_ns, &c_ne, &c_vk);
-                        cap_obj = k1_emit_zero(tape, module, fn_row, cap_kty);
-                        let csh = k1_ty_aux(module, cap_kty);
-                        let cfb = module[csh + MOD_FN_CALLS_HEAD];
-                        let uty = target_usize_type(module);
-                        let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
-                        var ci = 0u32;
-                        while ci < ncaps {
-                            decreases ncaps - ci
-                            let coff = module[cfb + ci * 4u32 + 3u32];
-                            let caddr = if coff == 0u32 { cap_obj } else { value_node(tape, op_add, cap_obj, constant_node(tape, uty, u64_from_u32(coff)), uty) };
-                            k1_emit_ptr_store(tape, module, caddr, c_vr[ci], c_vk[ci]);
-                            ci = ci + 1u32;
-                        }
-                    }
-                    let kclo_off = module.length;
-                    module.push(ns_h);
-                    module.push(self_ty);
-                    module.push(clo_p_s);
-                    module.push(clo_p_e);
-                    module.push(clo_r_s);
-                    module.push(clo_r_e);
-                    module.push(clo_bd_s);
-                    module.push(clo_bd_e);
-                    module.push(clo_is_blk);
-                    module.push(cap_kty);
-                    module.push(ncaps);
-                    module.push(0u32);
-                    let csz = if ncaps > 0u32 { k1_ty_byte_size(module, cap_kty) } else { 0u32 };
-                    let cal = if ncaps > 0u32 { k1_ty_byte_align(module, cap_kty) } else { 1u32 };
-                    let clo_kty = k1_intern_compound(module, u32_pair(K1TK_CLOSURE, cap_kty), u32_pair(kclo_off, k1_ty_to_dew(module, cap_kty)), u32_pair(csz, cal), 0u32);
-                    pos = fcur;
-                    ex_vrow.push(cap_obj); ex_vkty.push(clo_kty);
+                let clo_io: Array<U32> = [limit, loc_search_min, loc_search_lim, spec_depth, tok_e, 0u32, 0u32];
+                if k1_emit_closure_lit(tape, module, u32_pair(fn_row, u32_low(tok)), u32_pair(ns_h, self_ty), &loc_tab, &clo_io) != 0u64 {
+                    pos = clo_io[4];
+                    ex_vrow.push(clo_io[5]); ex_vkty.push(clo_io[6]);
                     ex_lvk.push(K1LV_NONE); ex_lvt.push(0u32); ex_lva.push(0u32);
                     sm_state = K1SM_EXPR_POSTFIX;
                     continue;
@@ -2868,90 +3430,12 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                     let in_e = if cl > in_s { cl - 1u32 } else { in_s };
 
                     // Determine callee kind
-                    var ckind = 0u32;
-                    var cid = 0u32;
-                    if !has_ns && (feature_word(seg_tok, "println") || feature_word(seg_tok, "eprintln")) { ckind = K1CK_PRINTLN; }
-                    else if !has_ns && (feature_word(seg_tok, "print") || feature_word(seg_tok, "eprint")) { ckind = K1CK_PRINT; }
-                    else if !has_ns && feature_word(seg_tok, "assert") { ckind = K1CK_ASSERT; }
-                    else if !has_ns && feature_word(seg_tok, "assert-equals") { ckind = K1CK_ASSERT_EQ; }
-                    else if !has_ns && feature_word(seg_tok, "crash") { ckind = K1CK_CRASH; }
-                    else if !has_ns && feature_word(seg_tok, "min") { ckind = K1CK_MIN; }
-                    else if !has_ns && feature_word(seg_tok, "max") { ckind = K1CK_MAX; }
-                    else if !has_ns && feature_word(seg_tok, "inc") { ckind = K1CK_CORE_INC; }
-                    else if (!has_ns || feature_word(first_seg, "core")) && feature_word(seg_tok, "identity") { ckind = K1CK_IDENTITY; }
-                    else if has_ns && feature_word(first_seg, "core") && feature_word(seg_tok, "inc") { ckind = K1CK_CORE_INC; }
-                    else if has_ns && feature_word(first_seg, "string") && feature_word(seg_tok, "join") { ckind = K1CK_STR_JOIN; }
-                    else if (!has_ns && feature_word(seg_tok, "new")) || (has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "new")) { ckind = K1CK_MEM_NEW; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "load-volatile") { ckind = K1CK_MEM_LOAD_VOL; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "store-volatile") { ckind = K1CK_MEM_STORE_VOL; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "copy") { ckind = K1CK_MEM_COPY; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "move") { ckind = K1CK_MEM_MOVE; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "set") { ckind = K1CK_MEM_SET; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "equals") { ckind = K1CK_MEM_EQ; }
-                    else if has_ns && feature_word(first_seg, "mem") && feature_word(seg_tok, "zero") { ckind = K1CK_MEM_ZERO; }
-                    else if has_ns && feature_word(first_seg, "buffer") && feature_word(seg_tok, "filled") { ckind = K1CK_BUF_FILLED; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "ptr") && feature_word(seg_tok, "read-unaligned") { ckind = K1CK_PTR_READ_UNAL; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "ptr") && feature_word(seg_tok, "write-unaligned") { ckind = K1CK_PTR_WRITE_UNAL; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "load") { ckind = K1CK_ATOMIC_BASE; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "store") { ckind = K1CK_ATOMIC_BASE + 1u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "xchg") { ckind = K1CK_ATOMIC_BASE + 2u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-add") { ckind = K1CK_ATOMIC_BASE + 3u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-sub") { ckind = K1CK_ATOMIC_BASE + 4u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-and") { ckind = K1CK_ATOMIC_BASE + 5u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-or") { ckind = K1CK_ATOMIC_BASE + 6u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-xor") { ckind = K1CK_ATOMIC_BASE + 7u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-min") { ckind = K1CK_ATOMIC_BASE + 8u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fetch-max") { ckind = K1CK_ATOMIC_BASE + 9u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && (feature_word(seg_tok, "cmpxchg") || feature_word(seg_tok, "cmpxchg-weak")) { ckind = K1CK_ATOMIC_BASE + 10u32; }
-                    else if has_ns && feature_word(first_seg, "atomic") && feature_word(seg_tok, "fence") { ckind = K1CK_ATOMIC_BASE + 11u32; }
-                    else if has_ns && feature_word(seg_tok, "new") && (feature_word(first_seg, "cell") || feature_word(first_seg, "atomic")) { ckind = K1CK_CELL_NEW; cid = call_targ; }
-                    else if has_ns && feature_word(seg_tok, "expect-failure") { ckind = K1CK_EXPECT_FAIL; }
-                    else if !has_ns && feature_word(seg_tok, "bitcast") {
-                        ckind = K1CK_BITCAST;
-                        cid = if call_targ2 != 0u32 { call_targ2 } else if call_targ != 0u32 { call_targ } else { exp_kty };
-                    }
-                    else if has_ns && feature_word(first_seg, "list") && (feature_word(seg_tok, "empty") || feature_word(seg_tok, "new")) {
-                        ckind = K1CK_LIST_EMPTY;
-                        cid = if call_targ != 0u32 { k1_make_list_ty(module, call_targ, false) } else { exp_kty };
-                    }
-                    else if feature_word(seg_tok, "enum-from-value-unchecked") {
-                        ckind = K1CK_ENUM_FROM_VAL;
-                        cid = exp_kty;
-                    }
-                    else if feature_word(seg_tok, "enum-from-value") {
-                        ckind = K1CK_ENUM_FROM_VAL_CHK;
-                        cid = exp_kty;
-                    }
-                    else if has_ns && feature_word(first_seg, "types") && feature_word(seg_tok, "assert-layout") { ckind = K1CK_ASSERT_LAYOUT; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "types") && feature_word(seg_tok, "members") { ckind = K1CK_ENUM_MEMBERS; cid = call_targ; }
-                    else if has_ns && feature_word(first_seg, "comparable") && feature_word(seg_tok, "compare") { ckind = K1CK_COMPARE; }
-                    else if has_ns && feature_word(first_seg, "vector") && feature_word(seg_tok, "splat") {
-                        ckind = K1CK_VEC_SPLAT;
-                        cid = if call_targ != 0u32 && call_tcnt > 0u32 { k1_make_vector_ty(module, call_targ, call_tcnt) } else { exp_kty };
-                    }
-                    else if has_ns && feature_word(first_seg, "vector") && feature_word(seg_tok, "zeroed") {
-                        ckind = K1CK_VEC_ZEROED;
-                        cid = if call_targ != 0u32 && call_tcnt > 0u32 { k1_make_vector_ty(module, call_targ, call_tcnt) } else { exp_kty };
-                    }
-                    else if has_ns && feature_word(seg_tok, "read-cpu-counter") { ckind = K1CK_TIME_NOW; }
-                    else if has_ns && feature_word(seg_tok, "elapsed-nanos") { ckind = K1CK_TIME_ELAPSED_NS; }
-                    else if has_ns && feature_word(seg_tok, "elapsed-ms") { ckind = K1CK_TIME_ELAPSED_MS; }
-                    else if has_ns && feature_word(seg_tok, "new") && pseg_s.length >= 2u32 &&
-                        feature_word(u32_pair(pseg_s[pseg_s.length - 2u32], pseg_e[pseg_s.length - 2u32]), "string-builder") {
-                        ckind = K1CK_SB_NEW;
-                    }
-                    else if has_ns && feature_word(first_seg, "string") && feature_word(seg_tok, "wrap-bytes") {
-                        ckind = K1CK_STR_WRAP_BYTES;
-                    }
-                    else if has_ns && feature_word(first_seg, "list") && feature_word(seg_tok, "single") {
-                        ckind = K1CK_LIST_SINGLE;
-                        cid = call_targ;
-                    }
-                    else if has_ns && feature_word(first_seg, "span") && feature_word(seg_tok, "single") {
-                        ckind = K1CK_SPAN_SINGLE;
-                        cid = call_targ;
-                    }
-                    else {
+                    let prev_seg = if pseg_s.length >= 2u32 { u32_pair(pseg_s[pseg_s.length - 2u32], pseg_e[pseg_s.length - 2u32]) } else { 0u64 };
+                    let bt_meta: Array<U32> = [call_targ, call_targ2, call_tcnt, exp_kty];
+                    let b_cal = k1_resolve_builtin_callee(module, has_ns, seg_tok, first_seg, prev_seg, &bt_meta);
+                    var ckind = u32_low(b_cal);
+                    var cid = u32_high(b_cal);
+                    if ckind == 0u32 {
                         let fsym = if has_ns {
                             k1_resolve_path_sym(module, ns_h, &pseg_s, &pseg_e, K1DK_FN)
                         } else {
@@ -3972,65 +4456,8 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                 pos = cl;
                 limit = saved_lim;
 
-                let str_kty = k1_make_str_ty(module);
-                let opt_kty = k1_make_opt_ty(module, str_kty);
-                let obj = allocate_aggregate(tape, module, fn_row, k1_ty_to_dew(module, opt_kty));
-                if got_err == 0u32 {
-                    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 0u64), 0u32);
-                } else {
-                    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 1u64), 0u32);
-                    // Emit descriptive error message into rodata blob
-                    let blob_start = module.length;
-                    var bcnt = 0u32;
-                    let msg = if got_err == 5u32 { "Expected *inner but got **inner" }
-                        else if got_err == 20u32 { "No parameter named " }
-                        else if got_err == 21u32 { "Duplicate argument for parameter " }
-                        else if got_err == 22u32 { "" }
-                        else if got_err == 23u32 { "Could not solve for " }
-                        else if got_err == 24u32 { "Cannot erase" }
-                        else if got_err == 25u32 { "Missing type argument " }
-                        else { "compile error" };
-                    let mlen = msg.len;
-                    var mi = 0u32;
-                    while mi < mlen {
-                        decreases mlen - mi
-                        bcnt = append_blob_byte(module, bcnt, u32_from_u8(msg[mi]));
-                        mi = mi + 1u32;
-                    }
-                    if got_err == 20u32 || got_err == 21u32 || got_err == 23u32 || got_err == 25u32 {
-                        var si = spec_err_a_s;
-                        while si < spec_err_a_e {
-                            decreases spec_err_a_e - si
-                            bcnt = append_blob_byte(module, bcnt, source_byte(si));
-                            si = si + 1u32;
-                        }
-                    } else if got_err == 22u32 {
-                        var si = spec_err_a_s;
-                        while si < spec_err_a_e {
-                            decreases spec_err_a_e - si
-                            bcnt = append_blob_byte(module, bcnt, source_byte(si));
-                            si = si + 1u32;
-                        }
-                        let mid = " is not available for ";
-                        var m2 = 0u32;
-                        while m2 < mid.len {
-                            decreases mid.len - m2
-                            bcnt = append_blob_byte(module, bcnt, u32_from_u8(mid[m2]));
-                            m2 = m2 + 1u32;
-                        }
-                        var sb2 = spec_err_b_s;
-                        while sb2 < spec_err_b_e {
-                            decreases spec_err_b_e - sb2
-                            bcnt = append_blob_byte(module, bcnt, source_byte(sb2));
-                            sb2 = sb2 + 1u32;
-                        }
-                    }
-                    let ent = blob_literal_entry(module, fn_row, blob_start, bcnt, bcnt, false);
-                    let rlit = value_node(tape, OP_BYTES_LITERAL, ent, 0u32, TY_STRING);
-                    let estr = k1_emit_str_lit(tape, module, fn_row, rlit);
-                    k1_store_field_words(module, tape, obj, estr, 1u32, k1_ty_to_dew(module, str_kty));
-                }
-                ex_vrow.push(obj); ex_vkty.push(opt_kty);
+                let sp_res = k1_emit_spec_err_opt(tape, module, u32_pair(fn_row, got_err), u32_pair(spec_err_a_s, spec_err_a_e), u32_pair(spec_err_b_s, spec_err_b_e));
+                ex_vrow.push(u32_low(sp_res)); ex_vkty.push(u32_high(sp_res));
                 ex_lvk.push(K1LV_NONE); ex_lvt.push(0u32); ex_lva.push(0u32);
                 sm_state = K1SM_EXPR_POSTFIX;
                 continue;
@@ -4249,40 +4676,10 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                         let sb_kty = k1_make_str_builder_ty(module);
                         abi_out[16] = 2u32; abi_out[17] = cur_vkty; abi_out[18] = sb_kty;
                         // Match `print-to` using `k1_resolve_ability_call` via `KABI_BI_PRINT`!
-                        var p_im = 0u32;
-                        let kbase_p = k1_base_of(module);
-                        if kbase_p != 0u32 && kbase_p + KS_WORDS <= module.length {
-                            var ic_p = module[kbase_p + KS_IMPL_HEAD];
-                            var ir_p = module[kbase_p + KS_IMPL_COUNT];
-                            while ir_p > 0u32 && ic_p != 0u32 {
-                                decreases ir_p
-                                let ia = kbase_p + ic_p;
-                                if ia + KIMPL_WORDS > module.length { break; }
-                                if k1_resolve_ability_ref(module, module[ia + KIMPL_NS_HASH], module[ia + KIMPL_ABI_S], module[ia + KIMPL_ABI_E]) == KABI_BI_PRINT {
-                                    p_im = ia;
-                                    break;
-                                }
-                                ic_p = module[ia + KIMPL_NEXT];
-                                ir_p = ir_p - 1u32;
-                            }
-                        }
-                        if p_im != 0u32 {
-                            // Use the actual `fn print-to` name span inside `p_im`'s body for `k1_resolve_ability_call`!
-                            let ps_scan = module[p_im + KIMPL_BODY_S];
-                            let pe_scan = module[p_im + KIMPL_BODY_E];
-                            var pt_s = 0u32; var pt_e = 0u32;
-                            var sc_p = ps_scan;
-                            while sc_p < pe_scan {
-                                decreases pe_scan - sc_p
-                                let tt = k1_scan_full(sc_p, pe_scan, &tinfo2);
-                                if tinfo2[0] == K1TOK_EOF { break; }
-                                if tinfo2[0] == K1TOK_IDENT && feature_word(tt, "print-to") {
-                                    pt_s = u32_low(tt); pt_e = u32_high(tt); break;
-                                }
-                                let sn = u32_high(tt);
-                                if sn <= sc_p || sn > pe_scan { break; }
-                                sc_p = sn;
-                            }
+                        let pt_tok = k1_find_impl_method_tok(module, KABI_BI_PRINT, "print-to");
+                        if pt_tok != 0u64 {
+                            let pt_s = u32_low(pt_tok);
+                            let pt_e = u32_high(pt_tok);
                             if pt_s < pt_e && k1_resolve_ability_call(module, u32_pair(ns_h, KABI_BI_PRINT), u32_pair(pt_s, pt_e), u32_pair(cur_vkty, 0u32), 0u64, &abi_out) {
                                 var sv = cur_vrow;
                                 let adj_p = abi_out[3];
@@ -5208,33 +5605,9 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                 let ctk = k1_ty_kind(module, coll_k);
                 // Check user `impl iterable` / `impl as-span` for non-built-in collection types (`for p { ... }`)!
                 if ctk != K1TK_LIST && ctk != K1TK_SPAN && ctk != K1TK_ARRAY && ctk != K1TK_BUFFER && ctk != K1TK_STRING {
-                    let kbase_f = k1_base_of(module);
-                    var it_s = 0u32; var it_e = 0u32;
-                    if kbase_f != 0u32 && kbase_f + KS_WORDS <= module.length {
-                        var ic_f = module[kbase_f + KS_IMPL_HEAD];
-                        var ir_f = module[kbase_f + KS_IMPL_COUNT];
-                        while ir_f > 0u32 && ic_f != 0u32 && it_s == 0u32 {
-                            decreases ir_f
-                            let ia = kbase_f + ic_f;
-                            if ia + KIMPL_WORDS > module.length { break; }
-                            let sc_s = module[ia + KIMPL_BODY_S];
-                            let sc_e = module[ia + KIMPL_BODY_E];
-                            var sp = sc_s;
-                            while sp < sc_e {
-                                decreases sc_e - sp
-                                let tt = k1_scan_full(sp, sc_e, &tinfo2);
-                                if tinfo2[0] == K1TOK_EOF { break; }
-                                if tinfo2[0] == K1TOK_IDENT && feature_word(tt, "as-span") {
-                                    it_s = u32_low(tt); it_e = u32_high(tt); break;
-                                }
-                                let sn = u32_high(tt);
-                                if sn <= sp || sn > sc_e { break; }
-                                sp = sn;
-                            }
-                            ic_f = module[ia + KIMPL_NEXT];
-                            ir_f = ir_f - 1u32;
-                        }
-                    }
+                    let it_tok = k1_find_impl_method_tok(module, 0u32, "as-span");
+                    let it_s = u32_low(it_tok);
+                    let it_e = u32_high(it_tok);
                     if it_s < it_e {
                         let saved_te_f = k1_tenv_len(module);
                         abi_out[16] = 0u32;
@@ -5837,67 +6210,6 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                             }
                         }
                     }
-                } else if ckind == K1CK_SB_NEW {
-                    let fn_sb = k1_find_dew_fn_by_str(module, "k1_rt_sb_new");
-                    if fn_sb != 0u32 {
-                        let _ = reset_words(&full_args, 0u32);
-                        out_r = k1_emit_call(tape, module, fn_row, fn_sb, &full_args);
-                    }
-                    out_k = k1_make_str_builder_ty(module);
-                } else if ckind == K1CK_STR_WRAP_BYTES && arows.length >= 1u32 {
-                    let arr_r = arows[0];
-                    let l32 = emit_array_length(tape, module, arr_r);
-                    let l64 = value_node(tape, OP_I64_EXTEND_I32_U, l32, 0u32, TY_I64);
-                    let fn_a = k1_find_dew_fn_by_str(module, "k1_rt_alloc");
-                    let uty = target_usize_type(module);
-                    let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
-                    var dptr = constant_node(tape, uty, 0u64);
-                    if fn_a != 0u32 {
-                        let _ = reset_words(&full_args, 0u32);
-                        full_args.push(l64); full_args.push(constant_node(tape, TY_I64, 1u64));
-                        dptr = k1_emit_call(tape, module, fn_row, fn_a, &full_args);
-                    }
-                    let idx_b = bind_scalar(tape, module, 0u32, 0u32, constant_node(tape, TY_U32, 0u64));
-                    tape[idx_b + 6u32] = 1u32;
-                    let prev_f = tape[6];
-                    if (prev_f & 4u32) != 0u32 { log_all_mutables_to_branch(tape, module); }
-                    tape[6] = prev_f | 9u32 | TAPE_FLAG_HAS_LOOP;
-                    let snap = snapshot_mutables(tape);
-                    let ee = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
-                    let hdr = begin_region(tape);
-                    tape[ee + 2u32] = hdr;
-                    let _ = loop_header_phis(tape, module, snap, ee, hdr);
-                    let lctx = value_node(tape, OP_LOOP_CONTEXT, hdr, snap, 0u32);
-                    tape[lctx + 4u32] = tape[0];
-                    let iv = tape[idx_b + 3u32];
-                    tape[6] = tape[6] | TAPE_FLAG_CONTROL | TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP;
-                    let lbr = value_node(tape, OP_BRANCH, value_node(tape, OP_I32_LT_U, iv, l32, TY_BOOL), 0u32, 0u32);
-                    tape[lbr + 6u32] = begin_region(tape);
-                    let _ = loop_edge(tape, lctx, false);
-                    tape[lbr + 2u32] = begin_region(tape);
-                    tape[0] = lctx;
-                    let ch = emit_array_get_into(tape, module, fn_row, arr_r, iv, 0u32);
-                    let dst = value_node(tape, op_add, dptr, k1_coerce_dew(tape, module, iv, TY_U32, uty), uty);
-                    let _ = mem_store_node(tape, dst, ch, 1u32);
-                    write_mutable(tape, module, idx_b, value_node(tape, OP_I32_ADD, iv, constant_node(tape, TY_U32, 1u64), TY_U32));
-                    let _ = loop_edge(tape, lctx, true);
-                    let _ = loop_done(tape, lctx);
-                    tape[6] = (tape[6] & (U32_MAX ^ 4u32)) | (prev_f & 4u32);
-                    out_r = k1_emit_str_parts(tape, module, fn_row, dptr, l64);
-                    out_k = k1_make_str_ty(module);
-                } else if (ckind == K1CK_LIST_SINGLE || ckind == K1CK_SPAN_SINGLE) && arows.length >= 1u32 {
-                    let ek = if cid != 0u32 { cid } else { aktys[0] };
-                    let lk = k1_make_list_ty(module, ek, ckind == K1CK_SPAN_SINGLE);
-                    let larr = allocate_aggregate(tape, module, fn_row, k1_ty_to_dew(module, lk));
-                    let _ = emit_array_push(tape, module, fn_row, larr, arows[0], false);
-                    out_r = larr;
-                    out_k = lk;
-                } else if ckind == K1CK_NOOP {
-                    out_r = constant_node(tape, TY_UNIT, 0u64);
-                    out_k = TY_UNIT;
-                } else if ckind == K1CK_IDENTITY && arows.length >= 1u32 {
-                    out_r = arows[0];
-                    out_k = aktys[0];
                 } else if ckind == K1CK_INDIRECT {
                     let flb = loc_tab[cid + 2u32];
                     let fpk = loc_tab[cid + 3u32];
@@ -5922,16 +6234,6 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                     tape[6] = tape[6] | 16384u32;
                     out_r = value_node(tape, OP_CALL_INDIRECT, fty, head, ret_d);
                     out_k = rk;
-                } else if ckind == K1CK_CELL_NEW && arows.length >= 1u32 {
-                    let elem_k = if cid != 0u32 { cid } else { aktys[0] };
-                    out_r = arows[0];
-                    out_k = k1_make_atomic_cell_ty(module, elem_k);
-                } else if ckind >= K1CK_ATOMIC_BASE && ckind <= K1CK_ATOMIC_BASE + 11u32 {
-                    err_buf[0] = 0u32;
-                    let ares = k1_emit_atomic_op(tape, module, u32_pair(fn_row, ckind - K1CK_ATOMIC_BASE), &arows, &aktys, &err_buf);
-                    if err_buf[0] != 0u32 && spec_depth > 0u32 { spec_err = err_buf[0]; }
-                    out_r = u32_low(ares);
-                    out_k = u32_high(ares);
                 } else if ckind == K1CK_METHOD {
                     let mtok = u32_pair(cid, mtok_e);
                     let _ = reset_words(&apairs, 0u32);
@@ -5950,34 +6252,9 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                     }
                     // 1. Check user `impl print` override for `.to-string()` before built-in `.to-string()`!
                     if feature_word(mtok, "to-string") && ar_n == 0u32 && k1_ty_kind(module, recv_k) != 0u32 && !k1_is_str_ty(module, recv_k) {
-                        let kbase_ts = k1_base_of(module);
-                        var pt_s2 = 0u32; var pt_e2 = 0u32;
-                        if kbase_ts != 0u32 && kbase_ts + KS_WORDS <= module.length {
-                            var ic_ts = module[kbase_ts + KS_IMPL_HEAD];
-                            var ir_ts = module[kbase_ts + KS_IMPL_COUNT];
-                            while ir_ts > 0u32 && ic_ts != 0u32 && pt_s2 == 0u32 {
-                                decreases ir_ts
-                                let ia = kbase_ts + ic_ts;
-                                if ia + KIMPL_WORDS > module.length { break; }
-                                if k1_resolve_ability_ref(module, module[ia + KIMPL_NS_HASH], module[ia + KIMPL_ABI_S], module[ia + KIMPL_ABI_E]) == KABI_BI_PRINT {
-                                    var sp = module[ia + KIMPL_BODY_S];
-                                    let se = module[ia + KIMPL_BODY_E];
-                                    while sp < se {
-                                        decreases se - sp
-                                        let tt = k1_scan_full(sp, se, &tinfo2);
-                                        if tinfo2[0] == K1TOK_EOF { break; }
-                                        if tinfo2[0] == K1TOK_IDENT && feature_word(tt, "print-to") {
-                                            pt_s2 = u32_low(tt); pt_e2 = u32_high(tt); break;
-                                        }
-                                        let sn = u32_high(tt);
-                                        if sn <= sp || sn > se { break; }
-                                        sp = sn;
-                                    }
-                                }
-                                ic_ts = module[ia + KIMPL_NEXT];
-                                ir_ts = ir_ts - 1u32;
-                            }
-                        }
+                        let pt_tok2 = k1_find_impl_method_tok(module, KABI_BI_PRINT, "print-to");
+                        let pt_s2 = u32_low(pt_tok2);
+                        let pt_e2 = u32_high(pt_tok2);
                         if pt_s2 < pt_e2 {
                             let saved_te_ts = k1_tenv_len(module);
                             let sb_kty = k1_make_str_builder_ty(module);
@@ -6273,130 +6550,8 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                             spec_err = 14u32;
                         }
                     }
-                } else if ckind == K1CK_PRINTLN || ckind == K1CK_PRINT {
-                    if arows.length >= 1u32 {
-                        k1_emit_print_val(tape, module, fn_row, arows[0], aktys[0]);
-                    }
-                    if ckind == K1CK_PRINTLN {
-                        k1_emit_print_nl(tape, module, fn_row);
-                    }
-                } else if ckind == K1CK_ASSERT {
-                    if arows.length >= 1u32 {
-                        let _ = guard_node(tape, OP_GUARD_TRUE, arows[0], 0u32);
-                    }
-                } else if ckind == K1CK_ASSERT_EQ {
-                    if arows.length >= 2u32 {
-                        err_buf[0] = 0u32;
-                        let eq = k1_emit_val_eq(tape, module, fn_row, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1]), &err_buf);
-                        if err_buf[0] != 0u32 && spec_depth > 0u32 { spec_err = err_buf[0]; }
-                        let _ = guard_node(tape, OP_GUARD_TRUE, eq, 0u32);
-                    }
-                } else if ckind == K1CK_MEM_NEW && arows.length >= 1u32 {
-                    let vk = if cid != 0u32 { cid } else { aktys[0] };
-                    let sz = k1_ty_byte_size(module, vk);
-                    let al = k1_ty_byte_align(module, vk);
-                    let fn_a = k1_find_dew_fn_by_str(module, "k1_rt_alloc");
-                    var ptr_r = make_stack_alloca(tape, module, u32_pair(if sz == 0u32 { 8u32 } else { sz }, al), false);
-                    if fn_a != 0u32 {
-                        let _ = reset_words(&full_args, 0u32);
-                        full_args.push(constant_node(tape, TY_I64, u64_from_u32(if sz == 0u32 { 8u32 } else { sz })));
-                        full_args.push(constant_node(tape, TY_I64, u64_from_u32(al)));
-                        ptr_r = k1_emit_call(tape, module, fn_row, fn_a, &full_args);
-                    }
-                    k1_emit_ptr_store(tape, module, ptr_r, arows[0], vk);
-                    out_r = ptr_r;
-                    out_k = k1_make_ptr_ty(module, vk);
-                } else if ckind == K1CK_MEM_LOAD_VOL && arows.length >= 1u32 {
-                    let ik = if cid != 0u32 { cid } else if k1_ty_kind(module, aktys[0]) == K1TK_PTR { k1_ty_inner(module, aktys[0]) } else { TY_I64 };
-                    out_r = k1_emit_ptr_load(tape, module, fn_row, arows[0], ik);
-                    out_k = ik;
-                } else if ckind == K1CK_MEM_STORE_VOL && arows.length >= 2u32 {
-                    let ik = if cid != 0u32 { cid } else if k1_ty_kind(module, aktys[0]) == K1TK_PTR { k1_ty_inner(module, aktys[0]) } else { aktys[1] };
-                    k1_emit_ptr_store(tape, module, arows[0], arows[1], ik);
-                } else if ckind == K1CK_MEM_COPY && arows.length >= 3u32 {
-                    let uty = target_usize_type(module);
-                    let len_u = k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), uty);
-                    let _ = value_node(tape, OP_MEM_BULK, 0u32, effect_args3(tape, arows[0], arows[1], len_u), TY_UNIT);
-                } else if ckind == K1CK_MEM_MOVE && arows.length >= 3u32 {
-                    let uty = target_usize_type(module);
-                    let len_u = k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), uty);
-                    let _ = value_node(tape, OP_MEM_BULK, 1u32, effect_args3(tape, arows[0], arows[1], len_u), TY_UNIT);
-                } else if ckind == K1CK_MEM_SET && arows.length >= 3u32 {
-                    let uty = target_usize_type(module);
-                    let bv = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), TY_U8);
-                    let len_u = k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), uty);
-                    let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, arows[0], bv, len_u), TY_UNIT);
-                } else if ckind == K1CK_MEM_EQ && arows.length >= 3u32 {
-                    let fn_eq = k1_find_dew_fn_by_str(module, "k1_rt_mem_eq");
-                    if fn_eq != 0u32 {
-                        let _ = reset_words(&full_args, 0u32);
-                        full_args.push(arows[0]); full_args.push(arows[1]);
-                        full_args.push(k1_coerce_dew(tape, module, arows[2], k1_ty_to_dew(module, aktys[2]), TY_I64));
-                        out_r = k1_emit_call(tape, module, fn_row, fn_eq, &full_args);
-                    } else {
-                        out_r = constant_node(tape, TY_BOOL, 1u64);
-                    }
-                    out_k = TY_BOOL;
-                } else if ckind == K1CK_BUF_FILLED && arows.length >= 2u32 {
-                    let ek = if cid != 0u32 { cid } else { aktys[1] };
-                    let esz = k1_ty_byte_size(module, ek);
-                    let eal = k1_ty_byte_align(module, ek);
-                    let uty = target_usize_type(module);
-                    let cnt_i = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_I64);
-                    let bytes_i = if esz <= 1u32 { cnt_i } else { value_node(tape, OP_I64_MUL, cnt_i, constant_node(tape, TY_I64, u64_from_u32(esz)), TY_I64) };
-                    let fn_a = k1_find_dew_fn_by_str(module, "k1_rt_alloc");
-                    var dptr = constant_node(tape, uty, 0u64);
-                    if fn_a != 0u32 {
-                        let _ = reset_words(&full_args, 0u32);
-                        full_args.push(bytes_i);
-                        full_args.push(constant_node(tape, TY_I64, u64_from_u32(eal)));
-                        dptr = k1_emit_call(tape, module, fn_row, fn_a, &full_args);
-                    }
-                    let cnt_u = k1_coerce_dew(tape, module, cnt_i, TY_I64, uty);
-                    if esz <= 1u32 {
-                        let bv = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), TY_U8);
-                        let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, dptr, bv, cnt_u), TY_UNIT);
-                    } else {
-                        let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, dptr, constant_node(tape, TY_U8, 0u64), k1_coerce_dew(tape, module, bytes_i, TY_I64, uty)), TY_UNIT);
-                    }
-                    let bk = k1_make_buffer_ty(module, ek);
-                    let bslot = make_stack_alloca(tape, module, u32_pair(16u32, 8u32), false);
-                    let _ = mem_store_node(tape, bslot, dptr, if target_is_64bit(module) { 8u32 } else { 4u32 });
-                    let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
-                    let laddr = value_node(tape, op_add, bslot, constant_node(tape, uty, 8u64), uty);
-                    let _ = mem_store_node(tape, laddr, cnt_i, 8u32);
-                    out_r = bslot;
-                    out_k = bk;
-                } else if ckind == K1CK_PTR_READ_UNAL && arows.length >= 1u32 {
-                    let ek = if cid != 0u32 { cid } else { TY_U64 };
-                    let ed = k1_ty_to_dew(module, ek);
-                    let sz = k1_scalar_byte_size(ed);
-                    let sgn = if ed == TY_I8 || ed == TY_I16 || ed == TY_I32 || ed == TY_I64 { 16u32 } else { 0u32 };
-                    out_r = mem_load_node(tape, arows[0], sz | sgn | 64u32, ed);
-                    out_k = ek;
-                } else if ckind == K1CK_PTR_WRITE_UNAL && arows.length >= 2u32 {
-                    let ek = if cid != 0u32 { cid } else { aktys[1] };
-                    let ed = k1_ty_to_dew(module, ek);
-                    let sz = k1_scalar_byte_size(ed);
-                    let cv = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), ed);
-                    let _ = mem_store_node(tape, arows[0], cv, sz | 64u32);
-                } else if ckind == K1CK_MEM_ZERO && arows.length >= 2u32 {
-                    let uty = target_usize_type(module);
-                    let len_u = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), uty);
-                    let _ = value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, arows[0], constant_node(tape, TY_U8, 0u64), len_u), TY_UNIT);
                 } else if ckind == K1CK_EXPECT_FAIL {
                     expect_fail_mode = true;
-                } else if ckind == K1CK_STR_JOIN && arows.length >= 2u32 {
-                    out_r = k1_emit_str_join(tape, module, fn_row, arows[0], arows[1]);
-                    out_k = k1_make_str_ty(module);
-                } else if ckind == K1CK_CORE_INC && arows.length >= 1u32 {
-                    let p_r = arows[0];
-                    let p_k = aktys[0];
-                    let inner_k = if k1_ty_kind(module, p_k) == K1TK_PTR { k1_ty_inner(module, p_k) } else { TY_I64 };
-                    let cur_v = k1_emit_ptr_load(tape, module, fn_row, p_r, inner_k);
-                    let one_v = constant_node(tape, k1_ty_to_dew(module, inner_k), 1u64);
-                    let nxt_v = u32_low(k1_emit_binary(tape, module, K1OP_PLUS, u32_pair(cur_v, inner_k), u32_pair(one_v, inner_k)));
-                    k1_emit_ptr_store(tape, module, p_r, nxt_v, inner_k);
                 } else if ckind == K1CK_CRASH {
                     if expect_fail_mode {
                         let rv = if has_k1_sret { 0u32 }
@@ -6408,183 +6563,16 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                         let _ = value_node(tape, OP_TRAP, GUARD_REASON_ASSERT, 0u32, 0u32);
                         tape[6] = tape[6] | TAPE_FLAG_TRAP;
                     }
-                } else if ckind == K1CK_MIN && arows.length >= 2u32 {
-                    let cmp = u32_low(k1_emit_binary(tape, module, K1OP_LT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1])));
-                    let dt = k1_ty_to_dew(module, aktys[0]);
-                    let r1 = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), dt);
-                    out_r = value_node(tape, OP_SELECT, arows[0], r1, dt);
-                    tape[out_r + 3u32] = cmp;
-                    out_k = aktys[0];
-                } else if ckind == K1CK_MAX && arows.length >= 2u32 {
-                    let cmp = u32_low(k1_emit_binary(tape, module, K1OP_GT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1])));
-                    let dt = k1_ty_to_dew(module, aktys[0]);
-                    let r1 = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), dt);
-                    out_r = value_node(tape, OP_SELECT, arows[0], r1, dt);
-                    tape[out_r + 3u32] = cmp;
-                    out_k = aktys[0];
-                } else if ckind == K1CK_BITCAST && arows.length >= 1u32 {
-                    let src_k = aktys[0];
-                    let dst_k = if cid != 0u32 { cid } else { TY_U64 };
-                    let ssz = k1_ty_byte_size(module, src_k);
-                    let dsz = k1_ty_byte_size(module, dst_k);
-                    if ssz != dsz && spec_depth > 0u32 { spec_err = 18u32; }
-                    let sd = k1_ty_to_dew(module, src_k);
-                    let dd = k1_ty_to_dew(module, dst_k);
-                    if k1_is_mem_agg(module, src_k) || k1_is_mem_agg(module, dst_k) || k1_is_str_ty(module, src_k) || k1_is_str_ty(module, dst_k) {
-                        let bsz = if dsz > ssz { dsz } else if ssz > 0u32 { ssz } else { 8u32 };
-                        let sal = k1_ty_byte_align(module, src_k);
-                        let dal = k1_ty_byte_align(module, dst_k);
-                        let bal = if dal > sal { dal } else { sal };
-                        let bslot = make_stack_alloca(tape, module, u32_pair(bsz, if bal < 8u32 { 8u32 } else { bal }), false);
-                        k1_emit_ptr_store(tape, module, bslot, arows[0], src_k);
-                        out_r = k1_emit_ptr_load(tape, module, fn_row, bslot, dst_k);
-                    } else if sd == TY_F32 && (dd == TY_U32 || dd == TY_I32) {
-                        out_r = value_node(tape, OP_F32_REINTERPRET, arows[0], 0u32, dd);
-                    } else if sd == TY_F64 && (dd == TY_U64 || dd == TY_I64 || dd == TY_USIZE64 || dd == TY_ISIZE64) {
-                        out_r = value_node(tape, OP_F64_REINTERPRET, arows[0], 0u32, dd);
-                    } else if (sd == TY_U32 || sd == TY_I32) && dd == TY_F32 {
-                        out_r = value_node(tape, OP_F32_REINTERPRET_I32, arows[0], 0u32, TY_F32);
-                    } else if (sd == TY_U64 || sd == TY_I64 || sd == TY_USIZE64 || sd == TY_ISIZE64) && dd == TY_F64 {
-                        out_r = value_node(tape, OP_F64_REINTERPRET_I64, arows[0], 0u32, TY_F64);
-                    } else {
-                        out_r = k1_coerce_dew(tape, module, arows[0], sd, dd);
+                } else {
+                    let b_n = arows.length;
+                    aktys.push(0u32);
+                    let bc_res = k1_emit_builtin_call(tape, module, u32_pair(fn_row, ckind), cid, &arows, &aktys);
+                    if b_n < aktys.length && aktys[b_n] != 0u32 && spec_depth > 0u32 { spec_err = aktys[b_n]; }
+                    let _ = reset_words(&aktys, b_n);
+                    if bc_res != 0u64 {
+                        out_r = u32_low(bc_res);
+                        out_k = u32_high(bc_res);
                     }
-                    out_k = dst_k;
-                } else if ckind == K1CK_LIST_EMPTY {
-                    let lk = if cid != 0u32 { cid } else { k1_make_list_ty(module, TY_I64, false) };
-                    out_r = k1_emit_zero(tape, module, fn_row, lk);
-                    out_k = lk;
-                } else if ckind == K1CK_ENUM_FROM_VAL && arows.length >= 1u32 {
-                    let ek = if cid != 0u32 { cid } else { TY_U32 };
-                    out_r = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), k1_ty_to_dew(module, ek));
-                    out_k = ek;
-                } else if ckind == K1CK_ENUM_FROM_VAL_CHK && arows.length >= 1u32 {
-                    let ok_opt = if cid != 0u32 && k1_ty_kind(module, cid) == K1TK_OPT { cid } else { k1_make_opt_ty(module, TY_U32) };
-                    let ek = k1_ty_inner(module, ok_opt);
-                    let edew = k1_ty_to_dew(module, ek);
-                    let v32 = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_U32);
-                    var matched = constant_node(tape, TY_BOOL, 0u64);
-                    if k1_ty_kind(module, ek) == K1TK_ENUM {
-                        let shape_ef = k1_ty_aux(module, ek);
-                        let nv_ef = module[shape_ef + MOD_FN_ARITY];
-                        let meta_ef = k1_ty_extra(module, ek);
-                        let tvals_ef = if meta_ef != 0u32 { module[meta_ef + KTYD_TAG_VALS] } else { 0u32 };
-                        var vi_ef = 0u32;
-                        while vi_ef < nv_ef {
-                            decreases nv_ef - vi_ef
-                            let tv = if tvals_ef != 0u32 { module[tvals_ef + vi_ef] } else { vi_ef };
-                            let eq_t = value_node(tape, OP_I32_EQ, v32, constant_node(tape, TY_U32, u64_from_u32(tv)), TY_BOOL);
-                            matched = value_node(tape, OP_I32_OR, matched, eq_t, TY_BOOL);
-                            vi_ef = vi_ef + 1u32;
-                        }
-                    } else {
-                        matched = constant_node(tape, TY_BOOL, 1u64);
-                    }
-                    let obj_ef = allocate_aggregate(tape, module, fn_row, k1_ty_to_dew(module, ok_opt));
-                    let tag_r = value_node(tape, OP_SELECT, constant_node(tape, TY_U32, 1u64), constant_node(tape, TY_U32, 0u64), TY_U32);
-                    tape[tag_r + 3u32] = matched;
-                    let _ = store_inline_field(module, tape, obj_ef, tag_r, 0u32);
-                    let _ = store_inline_field(module, tape, obj_ef, rebrand_value(tape, v32, edew), 1u32);
-                    out_r = obj_ef;
-                    out_k = ok_opt;
-                } else if ckind == K1CK_TIME_NOW {
-                    let tf = k1_find_dew_fn_by_str(module, "k1_rt_monotonic_nanos");
-                    if tf != 0u32 {
-                        out_r = k1_emit_call(tape, module, fn_row, tf, &empty_arr);
-                    } else {
-                        out_r = constant_node(tape, TY_U64, 0u64);
-                    }
-                    out_k = TY_U64;
-                } else if (ckind == K1CK_TIME_ELAPSED_NS || ckind == K1CK_TIME_ELAPSED_MS) && arows.length >= 1u32 {
-                    let tf = k1_find_dew_fn_by_str(module, "k1_rt_monotonic_nanos");
-                    var now_r = constant_node(tape, TY_U64, 0u64);
-                    if tf != 0u32 {
-                        now_r = k1_emit_call(tape, module, fn_row, tf, &empty_arr);
-                    }
-                    let start_u = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_U64);
-                    let diff = value_node(tape, OP_I64_SUB, now_r, start_u, TY_U64);
-                    if ckind == K1CK_TIME_ELAPSED_MS {
-                        out_r = value_node(tape, OP_I64_DIV_U, diff, constant_node(tape, TY_U64, 1000000u64), TY_U64);
-                    } else {
-                        out_r = diff;
-                    }
-                    out_k = TY_U64;
-                } else if ckind == K1CK_ASSERT_LAYOUT && cid != 0u32 && arows.length >= 2u32 {
-                    let act_sz = constant_node(tape, TY_I64, u64_from_u32(k1_ty_byte_size(module, cid)));
-                    let act_al = constant_node(tape, TY_I64, u64_from_u32(k1_ty_byte_align(module, cid)));
-                    let exp_sz = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), TY_I64);
-                    let exp_al = k1_coerce_dew(tape, module, arows[1], k1_ty_to_dew(module, aktys[1]), TY_I64);
-                    let _ = guard_node(tape, OP_GUARD_TRUE, value_node(tape, OP_I64_EQ, act_sz, exp_sz, TY_BOOL), 0u32);
-                    let _ = guard_node(tape, OP_GUARD_TRUE, value_node(tape, OP_I64_EQ, act_al, exp_al, TY_BOOL), 0u32);
-                    if arows.length >= 3u32 && k1_ty_kind(module, cid) == K1TK_MEM_STRUCT {
-                        let shape_l = k1_ty_aux(module, cid);
-                        let n_fl = module[shape_l + MOD_FN_ARITY];
-                        let fb_l = module[shape_l + MOD_FN_CALLS_HEAD];
-                        let offs_k = aktys[2];
-                        let offs_r = arows[2];
-                        var fi_l = 0u32;
-                        while fi_l < n_fl {
-                            decreases n_fl - fi_l
-                            let foff_act = constant_node(tape, TY_I64, u64_from_u32(module[fb_l + fi_l * 4u32 + 3u32]));
-                            var foff_exp = foff_act;
-                            if k1_ty_kind(module, offs_k) == K1TK_ARRAY {
-                                let addr_o = k1_emit_stack_arr_elem_addr(tape, module, offs_r, constant_node(tape, TY_I64, u64_from_u32(fi_l)), offs_k);
-                                foff_exp = k1_emit_ptr_load(tape, module, fn_row, addr_o, k1_ty_inner(module, offs_k));
-                                foff_exp = k1_coerce_dew(tape, module, foff_exp, k1_ty_to_dew(module, k1_ty_inner(module, offs_k)), TY_I64);
-                            }
-                            let _ = guard_node(tape, OP_GUARD_TRUE, value_node(tape, OP_I64_EQ, foff_act, foff_exp, TY_BOOL), 0u32);
-                            fi_l = fi_l + 1u32;
-                        }
-                    }
-                    out_r = 1u32; out_k = TY_UNIT;
-                } else if ckind == K1CK_COMPARE && arows.length >= 2u32 {
-                    let lt_res = k1_emit_binary(tape, module, K1OP_LT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1]));
-                    let gt_res = k1_emit_binary(tape, module, K1OP_GT, u32_pair(arows[0], aktys[0]), u32_pair(arows[1], aktys[1]));
-                    let neg1 = constant_node(tape, TY_I8, wrap_int_value(TY_I8, U64_MAX));
-                    let zero = constant_node(tape, TY_I8, 0u64);
-                    let pos1 = constant_node(tape, TY_I8, 1u64);
-                    let ge_v = value_node(tape, OP_SELECT, pos1, zero, TY_I8);
-                    tape[ge_v + 3u32] = u32_low(gt_res);
-                    out_r = value_node(tape, OP_SELECT, neg1, ge_v, TY_I8);
-                    tape[out_r + 3u32] = u32_low(lt_res);
-                    out_k = K1TY_ORDERING;
-                } else if ckind == K1CK_ENUM_MEMBERS && cid != 0u32 && k1_ty_kind(module, cid) == K1TK_ENUM {
-                    let shape_em = k1_ty_aux(module, cid);
-                    let nv_em = module[shape_em + MOD_FN_ARITY];
-                    let arr_k = k1_make_array_ty(module, cid, nv_em);
-                    let arr_p = k1_emit_zero(tape, module, fn_row, arr_k);
-                    let meta_em = k1_ty_extra(module, cid);
-                    let tvals_em = if meta_em != 0u32 { module[meta_em + KTYD_TAG_VALS] } else { 0u32 };
-                    var vi_em = 0u32;
-                    while vi_em < nv_em {
-                        decreases nv_em - vi_em
-                        let tv = if tvals_em != 0u32 { module[tvals_em + vi_em] } else { vi_em };
-                        let eaddr = k1_emit_stack_arr_elem_addr(tape, module, arr_p, constant_node(tape, TY_I64, u64_from_u32(vi_em)), arr_k);
-                        k1_emit_ptr_store(tape, module, eaddr, constant_node(tape, k1_ty_to_dew(module, cid), u64_from_u32(tv)), cid);
-                        vi_em = vi_em + 1u32;
-                    }
-                    out_r = arr_p;
-                    out_k = arr_k;
-                } else if ckind == K1CK_VEC_ZEROED && cid != 0u32 {
-                    out_r = k1_emit_zero(tape, module, fn_row, cid);
-                    out_k = cid;
-                } else if ckind == K1CK_VEC_SPLAT && cid != 0u32 && arows.length >= 1u32 {
-                    let vptr = k1_emit_zero(tape, module, fn_row, cid);
-                    let ek = k1_ty_inner(module, cid);
-                    let cnt = k1_ty_aux(module, cid);
-                    let esz = k1_ty_byte_size(module, ek);
-                    let uty = target_usize_type(module);
-                    let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
-                    let sv = k1_coerce_dew(tape, module, arows[0], k1_ty_to_dew(module, aktys[0]), k1_ty_to_dew(module, ek));
-                    var li = 0u32;
-                    while li < cnt && li < 64u32 {
-                        decreases 64u32 - li
-                        let addr = value_node(tape, op_add, vptr, constant_node(tape, uty, u64_from_u32(li * esz)), uty);
-                        k1_emit_ptr_store(tape, module, addr, sv, ek);
-                        li = li + 1u32;
-                    }
-                    out_r = vptr;
-                    out_k = cid;
                 }
 
                 if out_k == K1TY_NEVER && !terminated {
@@ -6666,32 +6654,9 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
                     ex_lvk.push(K1LV_NONE); ex_lvt.push(0u32); ex_lva.push(0u32);
                 } else {
                     // Fallback: check user `impl index` (`index-ref`) for `own.[idx]` (`ability_deref_self.k1`)!
-                    let kbase_ix = k1_base_of(module);
-                    var ix_s = 0u32; var ix_e = 0u32;
-                    if kbase_ix != 0u32 && kbase_ix + KS_WORDS <= module.length {
-                        var ic_ix = module[kbase_ix + KS_IMPL_HEAD];
-                        var ir_ix = module[kbase_ix + KS_IMPL_COUNT];
-                        while ir_ix > 0u32 && ic_ix != 0u32 && ix_s == 0u32 {
-                            decreases ir_ix
-                            let ia = kbase_ix + ic_ix;
-                            if ia + KIMPL_WORDS > module.length { break; }
-                            var sp = module[ia + KIMPL_BODY_S];
-                            let se = module[ia + KIMPL_BODY_E];
-                            while sp < se {
-                                decreases se - sp
-                                let tt = k1_scan_full(sp, se, &tinfo2);
-                                if tinfo2[0] == K1TOK_EOF { break; }
-                                if tinfo2[0] == K1TOK_IDENT && feature_word(tt, "index-ref") {
-                                    ix_s = u32_low(tt); ix_e = u32_high(tt); break;
-                                }
-                                let sn = u32_high(tt);
-                                if sn <= sp || sn > se { break; }
-                                sp = sn;
-                            }
-                            ic_ix = module[ia + KIMPL_NEXT];
-                            ir_ix = ir_ix - 1u32;
-                        }
-                    }
+                    let ix_tok = k1_find_impl_method_tok(module, 0u32, "index-ref");
+                    let ix_s = u32_low(ix_tok);
+                    let ix_e = u32_high(ix_tok);
                     if ix_s < ix_e {
                         let saved_te_ix = k1_tenv_len(module);
                         abi_out[16] = 1u32; abi_out[17] = cur_vkty;
