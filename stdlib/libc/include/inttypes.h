@@ -112,10 +112,19 @@ typedef struct {
 #define SCNxMAX __PRI64_PREFIX "x"
 #define SCNxPTR __PRIPTR_PREFIX "x"
 
-static inline intmax_t imaxabs(intmax_t j) {
+static inline intmax_t imaxabs(intmax_t j)
+#ifdef __DEWDROP_PROVE__
+__CPROVER_requires(j > (-9223372036854775807LL - 1LL))
+#endif
+{
     return j < 0 ? -j : j;
 }
-static inline imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom) {
+static inline imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom)
+#ifdef __DEWDROP_PROVE__
+__CPROVER_requires(denom != 0LL)
+__CPROVER_requires(numer != (-9223372036854775807LL - 1LL) || denom != -1LL)
+#endif
+{
     imaxdiv_t r;
     r.quot = numer / denom;
     r.rem = numer % denom;

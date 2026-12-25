@@ -36,19 +36,38 @@ int abs(int j);
 long labs(long j);
 long long llabs(long long j);
 
-static inline div_t div(int numer, int denom) {
+static inline div_t div(int numer, int denom)
+#ifdef __DEWDROP_PROVE__
+__CPROVER_requires(denom != 0)
+__CPROVER_requires(numer != (-2147483647 - 1) || denom != -1)
+#endif
+{
     div_t r;
     r.quot = numer / denom;
     r.rem = numer % denom;
     return r;
 }
-static inline ldiv_t ldiv(long numer, long denom) {
+static inline ldiv_t ldiv(long numer, long denom)
+#ifdef __DEWDROP_PROVE__
+__CPROVER_requires(denom != 0L)
+#if defined(__LP64__)
+__CPROVER_requires(numer != (-9223372036854775807L - 1L) || denom != -1L)
+#else
+__CPROVER_requires(numer != (-2147483647L - 1L) || denom != -1L)
+#endif
+#endif
+{
     ldiv_t r;
     r.quot = numer / denom;
     r.rem = numer % denom;
     return r;
 }
-static inline lldiv_t lldiv(long long numer, long long denom) {
+static inline lldiv_t lldiv(long long numer, long long denom)
+#ifdef __DEWDROP_PROVE__
+__CPROVER_requires(denom != 0LL)
+__CPROVER_requires(numer != (-9223372036854775807LL - 1LL) || denom != -1LL)
+#endif
+{
     lldiv_t r;
     r.quot = numer / denom;
     r.rem = numer % denom;

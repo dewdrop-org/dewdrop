@@ -19,7 +19,7 @@ and mutation of this record belong to the compiler host.
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
-| 192 | U32 entry/mode flags (low byte: 0 normal, 1 `--test`, 2 `--bench`; bit 8: `--dump-ir`; bit 9: `--guards`; bit 10: `--time-passes`; bit 11: `--time-passes=detail`; bit 12: `--time-passes=folded`; bit 13: `--verify-ir`; bit 14: `--verify-after-each-pass`; bit 15: `--tape-ir`; bit 16: `--prove`; bit 17: `--prove-only`; bit 18: `--prove-strict`; bit 19: `--validate-passes`; bit 20: `--prove-report=json`) |
+| 192 | U32 entry/mode flags (low byte: 0 normal, 1 `--test`, 2 `--bench`; bit 8: `--dump-ir`; bit 9: `--guards`; bit 10: `--time-passes`; bit 11: `--time-passes=detail`; bit 12: `--time-passes=folded`; bit 13: `--verify-ir`; bit 14: `--verify-after-each-pass`; bit 15: `--tape-ir`; bit 16: `--prove`; bit 17: `--prove-only`; bit 18: `--prove-strict`; bit 19: `--validate-passes`; bit 20: `--prove-report=json`; bit 21: `--prove-c-ub`) |
 | 196 | U32 resolved `max_scratch_slots` cap (`1..4096`, default `256`) |
 | 200, 204 | U32 temporary POSIX and Windows debug source-prefix hash-table capacities (`STATE_DEBUG_POSIX_CAP`, `STATE_DEBUG_WIN_CAP`, used during `dh_debug_prepare_sources`) |
 | 208 | 8-byte artifact/diagnostic chunk staging scratch (`STATE_CHUNK_SCRATCH`) |
