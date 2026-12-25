@@ -584,6 +584,27 @@ local fn ld_parse_where_helpers(
 
 // Parse a `structure` or `inductive` declaration and register it as a first-class
 // Dew `MOD_KIND_STRUCT` or `MOD_KIND_ENUM` row in `module` + `lean_arena`.
+local fn ld_paren_has_neg_self(pin_s: U32, pin_e: U32, name_tok: U64) -> Bool {
+    var ic = if pin_s <= pin_e { pin_s } else { pin_e };
+    var saw_self = false;
+    while ic < pin_e {
+        invariant ic <= pin_e
+        decreases pin_e - ic
+        let it = lean_scan(ic, pin_e);
+        if lean_tok_is_empty(it) { break; }
+        let iop = lean_op_id(it);
+        if lean_tok_is_ident(it) && same_name(u32_low(it), u32_high(it), u32_low(name_tok), u32_high(name_tok)) {
+            saw_self = true;
+        } else if saw_self && iop == LOP_ARROW {
+            return true;
+        }
+        let inxt = u32_high(it);
+        if inxt <= ic || inxt > pin_e { break; }
+        ic = inxt;
+    }
+    false
+}
+
 local fn ld_parse_type_decl(
     kw_tok: U64,
     limit: U32,
@@ -635,6 +656,8 @@ local fn ld_parse_type_decl(
 
     // Trim trailing `deriving ...` clause inside `[body_s, decl_end)`
     var body_e = decl_end;
+    var deriv_s = 0u32;
+    var deriv_e = 0u32;
     var dc = if body_s <= decl_end { body_s } else { decl_end };
     while dc < decl_end {
         invariant dc <= decl_end
@@ -643,11 +666,36 @@ local fn ld_parse_type_decl(
         if lean_tok_is_empty(dt) { break; }
         if lean_keyword_id(dt) == LKW_DERIVING {
             body_e = u32_low(dt);
+            deriv_s = u32_low(dt);
+            deriv_e = decl_end;
             break;
         }
         let nxt = ld_skip_delim(dt, decl_end);
         if nxt <= dc || nxt > decl_end { break; }
         dc = nxt;
+    }
+
+    // Strict positivity check for `inductive` constructors: reject negative self-occurrence `(Name -> ...)`!
+    if is_enum && body_s < body_e {
+        var pc = body_s;
+        while pc < body_e {
+            invariant pc <= body_e
+            decreases body_e - pc
+            let pt = lean_scan(pc, body_e);
+            if lean_tok_is_empty(pt) { break; }
+            var pnxt = u32_high(pt);
+            if lean_op_id(pt) == LOP_LPAREN {
+                let pclose = lean_skip_balanced(pt, body_e, 40u32, 41u32);
+                let pin_e = if pclose > u32_high(pt) && pclose <= body_e { pclose - 1u32 } else { body_e };
+                if ld_paren_has_neg_self(u32_high(pt), pin_e, name_tok) {
+                    lean_scope_record_diag(lean_arena, DIAG_UNSUPPORTED_ON_TARGET, u32_low(pt), pclose);
+                    return decl_end;
+                }
+                if pclose > pc && pclose <= body_e { pnxt = pclose; }
+            }
+            if pnxt <= pc || pnxt > body_e { break; }
+            pc = pnxt;
+        }
     }
 
     let mod_kind = if is_enum { MOD_KIND_ENUM } else { MOD_KIND_STRUCT };
@@ -680,6 +728,8 @@ local fn ld_parse_type_decl(
     );
     if meta != 0u32 {
         lean_arena[meta + LFN_OFF_BODY_MODE] = if is_enum { LBODY_INDUCTIVE } else { LBODY_STRUCT };
+        lean_arena[meta + LFN_OFF_TERM_START] = deriv_s;
+        lean_arena[meta + LFN_OFF_TERM_END] = deriv_e;
         let _ = lean_scope_register_sym(lean_arena, name_tok, trow, ldecl_kind, attrs, meta);
     }
 
@@ -777,6 +827,11 @@ local fn ld_parse_routine_decl(
         name_tok = lean_scan(cur, decl_end);
         if lean_tok_is_empty(name_tok) { return decl_end; }
         cur = u32_high(name_tok);
+        if cur + 1u32 < decl_end && source_byte(cur) == 46u32 && source_byte(cur + 1u32) == 123u32 {
+            let ub = lean_scan(cur + 1u32, decl_end);
+            let uend = lean_skip_balanced(ub, decl_end, 123u32, 125u32);
+            if uend > cur && uend <= decl_end { cur = uend; }
+        }
     }
 
     let is_main = !is_proof_decl && !is_anon &&
@@ -1011,12 +1066,33 @@ local fn ld_parse_unit_step(
     if kw == LKW_UNSAFE || kw == LKW_MUTUAL { return if te > limit { limit } else { te }; }
 
     if kw == LKW_IMPORT || kw == LKW_UNIVERSE || kw == LKW_SET_OPTION ||
-        kw == LKW_ATTRIBUTE || kw == LKW_DERIVING || kw == LKW_INFIXL ||
-        kw == LKW_INFIXR || kw == LKW_PREFIX || kw == LKW_POSTFIX ||
-        kw == LKW_NOTATION || feature_word(tok, "prelude") {
+        kw == LKW_ATTRIBUTE || kw == LKW_DERIVING || feature_word(tok, "prelude") {
         attr_buf[0] = 0u32;
         let nxt = ld_skip_to_eol(te, limit);
         return if nxt > limit { limit } else { nxt };
+    }
+    if kw == LKW_INFIXL || kw == LKW_INFIXR || kw == LKW_PREFIX ||
+        kw == LKW_POSTFIX || kw == LKW_NOTATION || feature_word(tok, "infix") {
+        attr_buf[0] = 0u32;
+        let nxt = ld_skip_to_eol(te, limit);
+        let _ = lun_parse_notation_decl(u32_pair(ts, nxt), file_start, lean_arena);
+        return if nxt > limit { limit } else { nxt };
+    }
+    if lun_is_unsupported_meta_kw(tok) {
+        attr_buf[0] = 0u32;
+        let decl_end = ld_find_decl_end(te, limit, file_start, lean_line_col(file_start, ts));
+        let _ = lun_reject_unsupported_meta(u32_pair(ts, decl_end), lean_arena);
+        return limit;
+    }
+    if kw == LKW_CLASS || kw == LKW_INSTANCE {
+        let cur_attrs = attr_buf[0];
+        attr_buf[0] = 0u32;
+        let decl_col = lean_line_col(file_start, ts);
+        let decl_end_raw = ld_find_decl_end(te, limit, file_start, decl_col);
+        let decl_end = if decl_end_raw > limit { limit } else { decl_end_raw };
+        let tc_kind = if kw == LKW_CLASS { LDECL_CLASS } else { LDECL_INSTANCE };
+        let _ = ld_push_fn_meta(lean_arena, 0u32, u32_pair(tc_kind, cur_attrs), 0u64, 0u64, u32_pair(ts, decl_end));
+        return decl_end;
     }
     if kw == LKW_NAMESPACE {
         attr_buf[0] = 0u32;
@@ -1184,6 +1260,9 @@ fn lean_parse_unit(
         let te = u32_high(tok);
         if te <= cur || te > limit { break; }
         let nxt = ld_parse_unit_step(tok, span, &attr_buf, module, lean_arena, locality);
+        if lean_scope_has_diag(lean_arena) {
+            return lean_arena[LS_DIAG_POS] + 1u32;
+        }
         if nxt <= cur || nxt > limit { break; }
         cur = nxt;
     }
@@ -1562,12 +1641,35 @@ local fn ld_resolve_binder_group(
     let ty_s = lean_skip_ws(u32_high(col_tok), assign_pos);
     let ty_e = assign_pos;
     let tinfo: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
-    let resolved = lean_resolve_type(ty_s, ty_e, module, proof_ctx, &tinfo);
+    var resolved = lean_resolve_type(ty_s, ty_e, module, proof_ctx, &tinfo);
     let tflags = tinfo[1];
 
-    // Type/Sort binder `{α : Type}` -> not a runtime value param
-    if resolved == TY_UNIT && (tflags & LTY_FLAG_UNIT) != 0u32 && op == LOP_LBRACE {
+    let ty0 = lean_scan(ty_s, ty_e);
+    let ty1 = lean_scan(u32_high(ty0), ty_e);
+    // Type/Sort binder `{α : Type}` / `{α : Type u}` / `{α : Sort u}` -> mark polymorphic inline, not a runtime param
+    let is_sort_binder = op == LOP_LBRACE && ((resolved == TY_UNIT && (tflags & LTY_FLAG_UNIT) != 0u32) ||
+        feature_word(ty0, "Type") || feature_word(ty0, "Sort"));
+    if is_sort_binder {
+        module[abs_meta + LFN_OFF_ATTRS] = module[abs_meta + LFN_OFF_ATTRS] | 1024u32;
         return if close_after > limit { limit } else { close_after };
+    }
+
+    // Propositional variable binder `(P Q : Prop)` -> `TY_BOOL` value parameters!
+    let is_prop_var = !lean_tok_is_empty(ty0) && lean_tok_is_empty(ty1) && feature_word(ty0, "Prop");
+    if is_prop_var {
+        var pi = 0u32;
+        while pi < nstarts.length && param_tys.length < LD_MAX_PARAMS {
+            invariant pi <= nstarts.length
+            decreases nstarts.length - pi
+            param_tys.push(TY_BOOL);
+            pi = pi + 1u32;
+        }
+        return if close_after > limit { limit } else { close_after };
+    }
+
+    // Polymorphic value parameter `(x : α)` when routine has `{α : Type}` / `{α : Sort u}`
+    if !proof_ctx && resolved == 0u32 && (module[abs_meta + LFN_OFF_ATTRS] & 1024u32) != 0u32 {
+        resolved = TY_U64;
     }
 
     // Proposition / Hypothesis binder `(h : x > 0)` -> append to `LFN_OFF_HYP_HEAD`!
@@ -1730,7 +1832,9 @@ local fn ld_finalize_routine_sig(module: Words, lbase: U32, abs_meta: U32) -> Un
                     break;
                 }
             }
-            dew_ret = if last_ty != 0u32 { last_ty } else { TY_MATH_NAT };
+            dew_ret = if last_ty != 0u32 { last_ty }
+                else if (module[abs_meta + LFN_OFF_ATTRS] & 1024u32) != 0u32 { TY_U64 }
+                else { TY_MATH_NAT };
         } else {
             dew_ret = if proof_ctx { TY_MATH_NAT } else { TY_I64 };
         }
@@ -1835,6 +1939,37 @@ fn lean_finalize_fn_signatures(module: Words) -> Unit {
         }
     }
 
+    // Pass 1b: synthesize `deriving` clauses and register `class` declarations
+    idx = metas.length;
+    while idx > 0u32 {
+        invariant idx <= metas.length
+        decreases idx
+        idx = idx - 1u32;
+        let m = metas[idx];
+        let lk = module[m + LFN_OFF_KIND];
+        if lk == LDECL_STRUCT || lk == LDECL_INDUCTIVE {
+            let ds = module[m + LFN_OFF_TERM_START];
+            let de = module[m + LFN_OFF_TERM_END];
+            if ds < de {
+                let _ = ltc_synthesize_deriving(module[m + LFN_OFF_ROW], u32_pair(ds, de), module[m + LFN_OFF_FILE_START], module);
+            }
+        } else if lk == LDECL_CLASS {
+            let _ = ltc_parse_class_decl(u32_pair(module[m + LFN_OFF_BODY_START], module[m + LFN_OFF_BODY_END]), module[m + LFN_OFF_FILE_START], module);
+        }
+    }
+
+    // Pass 1c: register `instance` and `Coe` declarations
+    idx = metas.length;
+    while idx > 0u32 {
+        invariant idx <= metas.length
+        decreases idx
+        idx = idx - 1u32;
+        let m = metas[idx];
+        if module[m + LFN_OFF_KIND] == LDECL_INSTANCE {
+            let _ = ltc_parse_instance_decl(u32_pair(module[m + LFN_OFF_BODY_START], module[m + LFN_OFF_BODY_END]), module[m + LFN_OFF_FILE_START], module);
+        }
+    }
+
     // Pass 2: finalize `def`, `abbrev`, `theorem`, `lemma`, `example`, `axiom`, `#eval`
     idx = metas.length;
     while idx > 0u32 {
@@ -1842,8 +1977,9 @@ fn lean_finalize_fn_signatures(module: Words) -> Unit {
         decreases idx
         idx = idx - 1u32;
         let m = metas[idx];
+        let lk = module[m + LFN_OFF_KIND];
         let bm = module[m + LFN_OFF_BODY_MODE];
-        if bm != LBODY_STRUCT && bm != LBODY_INDUCTIVE {
+        if lk != LDECL_CLASS && lk != LDECL_INSTANCE && bm != LBODY_STRUCT && bm != LBODY_INDUCTIVE {
             ld_finalize_routine_sig(module, lbase, m);
         }
     }
@@ -3115,8 +3251,14 @@ local fn ld_collect_param_names(
                 let ct = lean_scan(col_p, is_e);
                 let ty_s = lean_skip_ws(u32_high(ct), asgn_p);
                 let rty = lean_resolve_type(ty_s, asgn_p, module, proof_ctx, &tinfo);
-                let is_type_sort = rty == TY_UNIT && (tinfo[1] & LTY_FLAG_UNIT) != 0u32 && bop == LOP_LBRACE;
-                let is_prop_h = (tinfo[1] & LTY_FLAG_PROP) != 0u32 || rty == 0u32 || ld_has_prop_tail(tinfo[0], asgn_p);
+                let ty0 = lean_scan(ty_s, asgn_p);
+                let ty1 = lean_scan(u32_high(ty0), asgn_p);
+                let is_type_sort = bop == LOP_LBRACE && ((rty == TY_UNIT && (tinfo[1] & LTY_FLAG_UNIT) != 0u32) ||
+                    feature_word(ty0, "Type") || feature_word(ty0, "Sort"));
+                let is_prop_var = !lean_tok_is_empty(ty0) && lean_tok_is_empty(ty1) && feature_word(ty0, "Prop");
+                let is_poly_val = !proof_ctx && rty == 0u32 && (module[abs_meta + LFN_OFF_ATTRS] & 1024u32) != 0u32;
+                let is_prop_h = !is_prop_var && !is_poly_val &&
+                    ((tinfo[1] & LTY_FLAG_PROP) != 0u32 || rty == 0u32 || ld_has_prop_tail(tinfo[0], asgn_p));
                 if is_type_sort || is_prop_h { skip_group = true; }
             }
             if !skip_group {
@@ -3150,6 +3292,190 @@ local fn ld_collect_param_names(
     }
 }
 
+// Sound structural derivation checker for indexed `Nat -> Prop` inductive families
+// (e.g. `inductive Even : Nat -> Prop where | zero : Even 0 | step : {n : Nat} -> Even n -> Even (n + 2)`).
+// Verifies that `body_span` is a valid finite constructor tree matching the declared base/step
+// constructors of `ind_row` and deriving `IndName target_n`. Fails closed (`false`) otherwise!
+local fn ld_parse_ind_ctor_arm(
+    arm_span: U64,
+    ind_name: U64,
+    out_rule: Words
+) -> Bool {
+    if out_rule.length < 2u32 { return false; }
+    let arm_s = u32_low(arm_span);
+    let arm_e = u32_high(arm_span);
+    if arm_s >= arm_e { return false; }
+    var ind_occ = 0u32;
+    var last_ind_end = 0u32;
+    var ac = arm_s;
+    while ac < arm_e {
+        invariant ac <= arm_e
+        decreases arm_e - ac
+        let at = lean_scan(ac, arm_e);
+        if lean_tok_is_empty(at) { break; }
+        if lean_tok_is_ident(at) && same_name(u32_low(at), u32_high(at), u32_low(ind_name), u32_high(ind_name)) {
+            ind_occ = ind_occ + 1u32;
+            last_ind_end = u32_high(at);
+        }
+        let an = ld_skip_delim(at, arm_e);
+        if an <= ac || an > arm_e { break; }
+        ac = an;
+    }
+    if last_ind_end == 0u32 || last_ind_end >= arm_e { return false; }
+    let idx_tok = lean_scan(last_ind_end, arm_e);
+    if ind_occ == 1u32 && lean_tok_kind(idx_tok) == LTOK_INT {
+        let k = lean_parse_nat_lit(idx_tok);
+        if k > 1000000u64 { return false; }
+        out_rule[0] = 1u32;
+        out_rule[1] = u32_low(k);
+        return true;
+    }
+    if ind_occ == 2u32 && lean_op_id(idx_tok) == LOP_LPAREN {
+        let cl = lean_skip_balanced(idx_tok, arm_e, 40u32, 41u32);
+        let pe = if cl > u32_high(idx_tok) && cl <= arm_e { cl - 1u32 } else { arm_e };
+        let v0 = lean_scan(u32_high(idx_tok), pe);
+        let op_p = lean_scan(u32_high(v0), pe);
+        let k_t = lean_scan(u32_high(op_p), pe);
+        if lean_tok_is_ident(v0) && lean_op_id(op_p) == LOP_ADD && lean_tok_kind(k_t) == LTOK_INT {
+            let step = lean_parse_nat_lit(k_t);
+            if step >= 1u64 && step <= 1000000u64 {
+                out_rule[0] = 2u32;
+                out_rule[1] = u32_low(step);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+local fn ld_find_pipe_or_end(start: U32, stop: U32) -> U32 {
+    returns(r => r <= stop)
+    var sc = if start <= stop { start } else { stop };
+    while sc < stop {
+        invariant sc <= stop
+        decreases stop - sc
+        let st = lean_scan(sc, stop);
+        if lean_tok_is_empty(st) { break; }
+        if lean_op_id(st) == LOP_PIPE {
+            let p = u32_low(st);
+            return if p <= stop { p } else { stop };
+        }
+        let sn = ld_skip_delim(st, stop);
+        if sn <= sc || sn > stop { break; }
+        sc = sn;
+    }
+    stop
+}
+
+local fn ld_find_ind_ctor_rule(
+    module: Words,
+    ind_meta: U32,
+    ind_name: U64,
+    ctor_tok: U64,
+    out_rule: Words
+) -> Bool {
+    if ind_meta == 0u32 || ind_meta + LFN_WORDS > module.length || out_rule.length < 2u32 { return false; }
+    let bs = module[ind_meta + LFN_OFF_BODY_START];
+    let be = module[ind_meta + LFN_OFF_BODY_END];
+    if bs >= be { return false; }
+    prove bs < be
+    let cs0 = u32_low(ctor_tok);
+    let ce0 = u32_high(ctor_tok);
+    var cs = cs0;
+    var di = if cs0 <= ce0 { cs0 } else { ce0 };
+    while di < ce0 {
+        invariant di <= ce0
+        decreases ce0 - di
+        if source_byte(di) == 46u32 && di + 1u32 < ce0 { cs = di + 1u32; }
+        di = di + 1u32;
+    }
+    var cur = bs;
+    while cur < be {
+        invariant cur <= be
+        decreases be - cur
+        let t = lean_scan(cur, be);
+        if lean_tok_is_empty(t) { break; }
+        if lean_op_id(t) == LOP_PIPE {
+            let cn = lean_scan(u32_high(t), be);
+            if !lean_tok_is_empty(cn) && same_name(u32_low(cn), u32_high(cn), cs, ce0) {
+                let arm_s = u32_high(cn);
+                let arm_e = ld_find_pipe_or_end(arm_s, be);
+                return ld_parse_ind_ctor_arm(u32_pair(arm_s, arm_e), ind_name, out_rule);
+            }
+        }
+        let nxt = ld_skip_delim(t, be);
+        if nxt <= cur || nxt > be { break; }
+        cur = nxt;
+    }
+    false
+}
+
+local fn ld_verify_indexed_ind_term(
+    module: Words,
+    goal_span: U64,
+    body_span: U64
+) -> Bool {
+    let gs = u32_low(goal_span);
+    let ge = u32_high(goal_span);
+    let bs = u32_low(body_span);
+    let be = u32_high(body_span);
+    if gs >= ge || bs >= be { return false; }
+    let g_head = lean_scan(gs, ge);
+    if lean_tok_is_empty(g_head) || !lean_tok_is_ident(g_head) { return false; }
+    let g_idx_tok = lean_scan(u32_high(g_head), ge);
+    if lean_tok_kind(g_idx_tok) != LTOK_INT { return false; }
+    if !lean_tok_is_empty(lean_scan(u32_high(g_idx_tok), ge)) { return false; }
+    let sym = lean_module_lookup_sym(module, g_head, false);
+    if sym == 0u32 { return false; }
+    let ind_row = lean_module_sym_row(module, sym);
+    if ind_row == 0u32 || module[ind_row + MOD_FN_KIND] != MOD_KIND_ENUM { return false; }
+    let ind_meta = lean_find_fn_meta(module, ind_row);
+    if ind_meta == 0u32 { return false; }
+    let target0 = lean_parse_nat_lit(g_idx_tok);
+    if target0 > 1000000u64 { return false; }
+    prove ind_meta != 0u32
+
+    // Iteratively peel constructor applications from `body_span` (max depth 32)
+    var cur_s = bs;
+    var cur_e = be;
+    var cur_target = u32_low(target0);
+    let rule: Array<U32> = [0u32, 0u32];
+    var steps = 0u32;
+    while steps < 32u32 && cur_s < cur_e {
+        invariant steps <= 32u32
+        decreases 32u32 - steps
+        // Strip outer parentheses `( ... )`
+        let t0 = lean_scan(cur_s, cur_e);
+        if lean_tok_is_empty(t0) { return false; }
+        if lean_op_id(t0) == LOP_LPAREN {
+            let cl = lean_skip_balanced(t0, cur_e, 40u32, 41u32);
+            if cl > u32_high(t0) && cl <= cur_e && lean_tok_is_empty(lean_scan(cl, cur_e)) {
+                cur_s = u32_high(t0);
+                cur_e = cl - 1u32;
+                steps = steps + 1u32;
+                continue;
+            }
+            return false;
+        }
+        if !lean_tok_is_ident(t0) { return false; }
+        if !ld_find_ind_ctor_rule(module, ind_meta, g_head, t0, &rule) { return false; }
+        let rest_s = lean_skip_ws(u32_high(t0), cur_e);
+        if rule[0] == 1u32 {
+            // Base constructor: must have no remaining arguments and exact index match
+            return rest_s >= cur_e && cur_target == rule[1];
+        }
+        if rule[0] == 2u32 {
+            if cur_target < rule[1] || rest_s >= cur_e { return false; }
+            cur_target = cur_target - rule[1];
+            cur_s = rest_s;
+            steps = steps + 1u32;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 // ============================================================================
 // Stage 3 Public Entry Point: `lean_lower_function`
 // ============================================================================
@@ -3167,6 +3493,9 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
     let body_s = module[abs_meta + LFN_OFF_BODY_START];
     let body_e = module[abs_meta + LFN_OFF_BODY_END];
     let body_mode = module[abs_meta + LFN_OFF_BODY_MODE];
+    if ltc_is_derived_body_mode(body_mode) {
+        return ltc_lower_derived_fn(fn_row, module, tape);
+    }
     let ret_s = module[abs_meta + LFN_OFF_RET_START];
     let ret_e = module[abs_meta + LFN_OFF_RET_END];
     let term_s = module[abs_meta + LFN_OFF_TERM_START];
@@ -3367,20 +3696,45 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: Words) -> U64 {
             );
             if bres == U32_MAX { return expression_error(body_s); }
         } else {
-            // Term-mode proof (`LBODY_EXPR` / `LBODY_EQ_ARMS`): emit lemma call if applicable, then goal `POB_PROVE`
-            if body_s < body_e {
-                let _ = ld_try_emit_lemma_call(u32_pair(body_s, body_e), fn_row, file_start, module, tape);
-            }
-            if ret_s < ret_e {
-                let gres = ld_emit_prop_obligation(
-                    u32_pair(ret_s, ret_e),
-                    u32_pair(tape.length, POB_PROVE),
-                    u32_pair(0u32, fn_row),
-                    file_start,
+            // Term-mode proof (`LBODY_EXPR` / `LBODY_EQ_ARMS`):
+            // 1. Check sound indexed inductive derivation (`Even 0 := Even.zero`, `Even 4 := Even.step (Even.step Even.zero)`)
+            if body_s < body_e && ret_s < ret_e && ld_verify_indexed_ind_term(module, u32_pair(ret_s, ret_e), u32_pair(body_s, body_e)) {
+                let mark_ind = tape.length;
+                let ok_c = constant_node(tape, TY_BOOL, 1u64);
+                let _ = ld_snapshot_mini(
                     module,
-                    tape
+                    tape,
+                    mark_ind,
+                    ok_c,
+                    u32_pair(mark_ind, POB_PROVE),
+                    u32_pair(ret_s, ret_e & 16777215u32)
                 );
-                if gres == U32_MAX { return expression_error(ret_s); }
+                let _ = reset_words(tape, mark_ind);
+            } else {
+                // 2. General term-mode proof: emit lemma call if applicable, then goal `POB_PROVE` + `POB_BY_SIMP`
+                if body_s < body_e {
+                    let _ = ld_try_emit_lemma_call(u32_pair(body_s, body_e), fn_row, file_start, module, tape);
+                }
+                if ret_s < ret_e {
+                    let gres = ld_emit_prop_obligation(
+                        u32_pair(ret_s, ret_e),
+                        u32_pair(tape.length, POB_PROVE),
+                        u32_pair(0u32, fn_row),
+                        file_start,
+                        module,
+                        tape
+                    );
+                    if gres == U32_MAX { return expression_error(ret_s); }
+                    let empty_tm: Array<U32> = [];
+                    let _ = proof_active_push(
+                        module,
+                        u32_pair(tape.length, POB_BY_SIMP),
+                        u32_pair(ret_s, ret_e),
+                        0u64,
+                        0u32,
+                        &empty_tm
+                    );
+                }
             }
         }
 

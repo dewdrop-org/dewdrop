@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""End-to-end verification suite for Dewdrop's native Lean 4 frontend & prover."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+BUNDLED_STDLIB_LEAN = [
+    "stdlib/lean/Init/Data/Nat.lean",
+    "stdlib/lean/Init/Data/Int.lean",
+    "stdlib/lean/Init/Data/BitVec.lean",
+    "stdlib/lean/Init/Data/List.lean",
+    "stdlib/lean/Init/Data/Array.lean",
+    "stdlib/lean/Std/Data/HashMap.lean",
+    "stdlib/lean/Init.lean",
+]
+
+REQUIRED_POSITIVE_FIXTURES = [
+    ("fixtures/lean/cp3_expr_types.lean", None),
+    ("fixtures/lean/cp4_decls_match.lean", None),
+    ("fixtures/lean/cp5_prelude_imports.lean", 42),
+    ("fixtures/lean/cp6_subtypes_do.lean", 0),
+    ("fixtures/lean/cp7_tactic_engine.lean", None),
+    ("fixtures/lean/cp8_automation.lean", None),
+    ("fixtures/lean/cp9_bv_decide_sat.lean", None),
+    ("fixtures/lean/cp10_kcore_certs.lean", None),
+]
+
+OPTIONAL_POSITIVE_FIXTURES = [
+    ("fixtures/lean/cp11_typeclasses.lean", None),
+    ("fixtures/lean/cp12_dependent_cic.lean", None),
+    ("fixtures/lean/cp13_unify_notations.lean", None),
+]
+
+REQUIRED_NEGATIVE_FIXTURES = [
+    ("fixtures/lean/cp7_neg_unsolved.lean", 4),
+    ("fixtures/lean/cp8_neg_false.lean", 4),
+    ("fixtures/lean/cp9_neg_bv_false.lean", 4),
+]
+
+OPTIONAL_NEGATIVE_FIXTURES = [
+    ("fixtures/lean/cp12_neg_unsound_cic.lean", None),
+    ("fixtures/lean/cp13_neg_elab.lean", None),
+]
+
+INTEROP_PAIRS = [
+    (
+        "lean->dew (forward)",
+        ["fixtures/lean/interop_lean_defs.lean", "fixtures/lean/interop_dew_consumer.dew"],
+    ),
+    (
+        "lean->dew (reversed)",
+        ["fixtures/lean/interop_dew_consumer.dew", "fixtures/lean/interop_lean_defs.lean"],
+    ),
+    (
+        "dew->lean (forward)",
+        ["fixtures/lean/interop_dew_defs.dew", "fixtures/lean/interop_lean_consumer.lean"],
+    ),
+    (
+        "dew->lean (reversed)",
+        ["fixtures/lean/interop_lean_consumer.lean", "fixtures/lean/interop_dew_defs.dew"],
+    ),
+]
+
+
+def _run_case(
+    label: str,
+    cmd: list[str],
+    *,
+    expect_rc: int | None = 0,
+    expect_nonzero: bool = False,
+    timeout: int = 60,
+) -> tuple[bool, float, str]:
+    t0 = time.monotonic()
+    res = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if expect_nonzero:
+        ok = res.returncode != 0
+        expected_desc = "non-zero"
+    else:
+        ok = res.returncode == expect_rc
+        expected_desc = str(expect_rc)
+    if ok:
+        return True, elapsed_ms, ""
+    detail = (
+        f"FAIL [{label}]: expected exit {expected_desc}, got {res.returncode}\n"
+        f"  cmd: {' '.join(cmd)}\n"
+    )
+    if res.stdout.strip():
+        detail += f"  stdout:\n{res.stdout.strip()}\n"
+    if res.stderr.strip():
+        detail += f"  stderr:\n{res.stderr.strip()}\n"
+    return False, elapsed_ms, detail
+
+
+def _check_file_exists(rel: str) -> Path:
+    path = ROOT / rel
+    if not path.is_file():
+        raise FileNotFoundError(f"missing required Lean fixture/module: {rel}")
+    return path
+
+
+def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
+    t_start = time.monotonic()
+    passed = 0
+    failed = 0
+    failures: list[str] = []
+
+    def check(
+        label: str,
+        cmd: list[str],
+        *,
+        expect_rc: int | None = 0,
+        expect_nonzero: bool = False,
+    ) -> None:
+        nonlocal passed, failed
+        ok, ms, detail = _run_case(
+            label,
+            cmd,
+            expect_rc=expect_rc,
+            expect_nonzero=expect_nonzero,
+        )
+        if ok:
+            passed += 1
+        else:
+            failed += 1
+            failures.append(detail)
+            sys.stderr.write(detail)
+
+    dew_str = str(dew)
+    comp_args = ["--compiler", str(compiler)]
+
+    if smoke:
+        smoke_pos = [
+            ("fixtures/lean/cp3_expr_types.lean", None),
+            ("fixtures/lean/cp4_decls_match.lean", None),
+            ("fixtures/lean/cp5_prelude_imports.lean", 42),
+        ]
+        for rel, run_rc in smoke_pos:
+            _check_file_exists(rel)
+            check(f"prove {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        _check_file_exists("fixtures/lean/entry_main.lean")
+        check(
+            "prove fixtures/lean/entry_main.lean",
+            [dew_str, "prove", *comp_args, "--prove-strict", "fixtures/lean/entry_main.lean"],
+            expect_rc=0,
+        )
+        check(
+            "run fixtures/lean/entry_main.lean",
+            [dew_str, "run", *comp_args, "fixtures/lean/entry_main.lean"],
+            expect_rc=42,
+        )
+
+        for label, files in INTEROP_PAIRS:
+            for rel in files:
+                _check_file_exists(rel)
+            check(
+                f"interop prove {label}",
+                [dew_str, "prove", *comp_args, "--prove-strict", *files],
+                expect_rc=0,
+            )
+            check(
+                f"interop run {label}",
+                [dew_str, "run", *comp_args, *files],
+                expect_rc=42,
+            )
+
+        _check_file_exists("fixtures/lean/cp7_neg_unsolved.lean")
+        check(
+            "neg fixtures/lean/cp7_neg_unsolved.lean",
+            [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/cp7_neg_unsolved.lean"],
+            expect_rc=4,
+        )
+    else:
+        # 1. Bundled stdlib/lean/ modules
+        for rel in BUNDLED_STDLIB_LEAN:
+            _check_file_exists(rel)
+            check(f"stdlib {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+
+        # 2. Required + optional positive checkpoint fixtures
+        for rel, run_rc in REQUIRED_POSITIVE_FIXTURES:
+            _check_file_exists(rel)
+            check(f"prove {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        for rel, run_rc in OPTIONAL_POSITIVE_FIXTURES:
+            if (ROOT / rel).is_file():
+                check(f"prove {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+                if run_rc is not None:
+                    check(f"run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        # 3. Required + optional negative fail-closed fixtures
+        for rel, expected_rc in REQUIRED_NEGATIVE_FIXTURES:
+            _check_file_exists(rel)
+            check(
+                f"neg {rel}",
+                [dew_str, "lean", *comp_args, "--prove-strict", rel],
+                expect_rc=expected_rc,
+            )
+
+        for rel, expected_rc in OPTIONAL_NEGATIVE_FIXTURES:
+            if (ROOT / rel).is_file():
+                check(
+                    f"neg {rel}",
+                    [dew_str, "lean", *comp_args, "--prove-strict", rel],
+                    expect_rc=expected_rc,
+                    expect_nonzero=(expected_rc is None),
+                )
+
+        # 4. Standalone .lean entry point
+        _check_file_exists("fixtures/lean/entry_main.lean")
+        check(
+            "prove fixtures/lean/entry_main.lean",
+            [dew_str, "prove", *comp_args, "--prove-strict", "fixtures/lean/entry_main.lean"],
+            expect_rc=0,
+        )
+        check(
+            "run fixtures/lean/entry_main.lean",
+            [dew_str, "run", *comp_args, "fixtures/lean/entry_main.lean"],
+            expect_rc=42,
+        )
+
+        # 5. Bidirectional Lean <-> Dew interop in both directions and CLI orders
+        for label, files in INTEROP_PAIRS:
+            for rel in files:
+                _check_file_exists(rel)
+            check(
+                f"interop prove {label}",
+                [dew_str, "prove", *comp_args, "--prove-strict", *files],
+                expect_rc=0,
+            )
+            check(
+                f"interop run {label}",
+                [dew_str, "run", *comp_args, *files],
+                expect_rc=42,
+            )
+
+        # 6. Dewdrop stdlib/lean_*.dew exposure
+        _check_file_exists("fixtures/stdlib/lean_stdlib.dew")
+        check(
+            "run fixtures/stdlib/lean_stdlib.dew",
+            [dew_str, "run", *comp_args, "fixtures/stdlib/lean_stdlib.dew"],
+            expect_rc=42,
+        )
+
+    elapsed = time.monotonic() - t_start
+    mode = "smoke" if smoke else "full"
+    if failed:
+        print(
+            f"check_lean ({mode}): FAILED ({failed} failed, {passed} passed in {elapsed:.2f}s)",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"check_lean ({mode}): PASSED ({passed} checks in {elapsed:.2f}s)")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="scripts/check_lean.py",
+        description="Verify Dewdrop's native Lean 4 frontend, stdlib/lean modules, proofs, and Dew interop.",
+    )
+    parser.add_argument(
+        "--compiler",
+        type=Path,
+        default=ROOT / "build" / "dewdrop-dew",
+        help="Path to the self-hosted dewdrop compiler binary (default: build/dewdrop-dew).",
+    )
+    parser.add_argument(
+        "--dew",
+        type=Path,
+        default=ROOT / "build" / "dew",
+        help="Path to the dew CLI wrapper binary (default: build/dew).",
+    )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="Run the fast Tier 0 Lean smoke subset (< 5s).",
+    )
+    args = parser.parse_args(argv)
+
+    compiler = args.compiler.resolve()
+    dew = args.dew.resolve()
+    if not compiler.is_file():
+        print(f"error: compiler binary not found: {compiler}", file=sys.stderr)
+        return 2
+    if not dew.is_file():
+        print(f"error: dew CLI binary not found: {dew}", file=sys.stderr)
+        return 2
+
+    return run_suite(compiler, dew, smoke=args.smoke)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

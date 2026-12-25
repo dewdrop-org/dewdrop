@@ -1,0 +1,2128 @@
+// Small, Self-Contained Trusted Dependent CIC Kernel Typechecker (`20_midend` layer).
+//
+// Soundness invariants:
+//   - `Sort u : Sort (succ u)` — strictly rejects `Type : Type` (`CIC_ERR_UNIVERSE_CYCLE`).
+//   - `ForallE (x : A), B : Sort (imax u v)` (impredicative `Prop = Sort 0`, predicative `Type u`).
+//   - `Lam`, `App`, `LetE`, `Proj`, and universe-polymorphic constants with strict arity checking.
+//   - Strict positivity & universe checking for indexed inductive families (`cic_check_strict_positivity`),
+//     rejecting non-positive types like `inductive Bad | mk : (Bad → False) → Bad` (`CIC_ERR_NON_POSITIVE`).
+//   - Prop impredicative large-elimination restriction (`cic_check_large_elim`).
+//   - Safe erasure boundary (`cic_is_erased_type`) certifying Prop/proof/type erasure before SSA codegen.
+//   - Fail-closed on fuel exhaustion, malformed terms, or unknown declarations.
+//
+// Layer 20 purity: depends ONLY on `00_schema/` (`cic_tape.dew`) and `20_midend/cic_whnf.dew`.
+
+const CIC_OK: U32 = 0u32
+const CIC_ERR_INVALID_TERM: U32 = 1u32
+const CIC_ERR_UNBOUND_BVAR: U32 = 2u32
+const CIC_ERR_UNKNOWN_FVAR: U32 = 3u32
+const CIC_ERR_UNKNOWN_CONST: U32 = 4u32
+const CIC_ERR_UNIVERSE_CYCLE: U32 = 5u32
+const CIC_ERR_UNIVERSE_ARITY: U32 = 6u32
+const CIC_ERR_NOT_SORT: U32 = 7u32
+const CIC_ERR_NOT_FUNCTION: U32 = 8u32
+const CIC_ERR_TYPE_MISMATCH: U32 = 9u32
+const CIC_ERR_NON_POSITIVE: U32 = 10u32
+const CIC_ERR_CTOR_RESULT: U32 = 11u32
+const CIC_ERR_CTOR_UNIVERSE: U32 = 12u32
+const CIC_ERR_LARGE_ELIM: U32 = 13u32
+const CIC_ERR_FUEL: U32 = 14u32
+const CIC_ERR_BAD_PROJ: U32 = 15u32
+
+const CIC_TC_MAX_FUEL: U32 = 256u32
+const CIC_POS_MAX_DEPTH: U32 = 128u32
+
+// Self-suite constant / inductive name IDs (non-overlapping with `CIC_BUILTIN_*` 1..7)
+local const CS_CONST_NOT: U32 = 100u32
+local const CS_CONST_POLY_ID: U32 = 101u32
+local const CS_CONST_NAT_ADD: U32 = 102u32
+local const CS_CONST_MODUS_TOLLENS: U32 = 103u32
+local const CS_CONST_DNE_INTRO: U32 = 104u32
+local const CS_CONST_AND_COMM: U32 = 105u32
+local const CS_CONST_OR_COMM: U32 = 106u32
+local const CS_CONST_EQ_SYMM: U32 = 107u32
+local const CS_CONST_EVEN_0: U32 = 108u32
+local const CS_CONST_EVEN_2: U32 = 109u32
+local const CS_CONST_EVEN_4: U32 = 110u32
+local const CS_CONST_VEC_HEAD: U32 = 111u32
+local const CS_CONST_VEC_APPEND: U32 = 112u32
+local const CS_IND_BAD: U32 = 200u32
+local const CS_IND_BAD2: U32 = 201u32
+local const CS_IND_BIGBOX: U32 = 202u32
+
+// ============================================================================
+// Core Trusted CIC Type Inference & Checking
+// ============================================================================
+
+local fn cic_ok_res(ty: U32) -> U64 {
+    returns(r => u32_low(r) == CIC_OK && u32_high(r) == ty)
+    u32_pair(CIC_OK, ty)
+}
+
+local fn cic_err_res(code: U32) -> U64 {
+    returns(r => u32_low(r) == code && u32_high(r) == 0u32)
+    u32_pair(code, 0u32)
+}
+
+local fn cic_check_lvl_args(arena: CicArena, expected_n: U32, actual_n: U32, l0: U32, l1: U32) -> U32 {
+    returns(err => err == CIC_OK || err == CIC_ERR_UNIVERSE_ARITY || err == CIC_ERR_INVALID_TERM)
+    if actual_n != expected_n || actual_n > 2u32 { return CIC_ERR_UNIVERSE_ARITY; }
+    if actual_n >= 1u32 && !cic_lvl_valid(arena, l0) { return CIC_ERR_INVALID_TERM; }
+    if actual_n >= 2u32 && !cic_lvl_valid(arena, l1) { return CIC_ERR_INVALID_TERM; }
+    CIC_OK
+}
+
+// Classifies a type mismatch between `inferred` and `expected`: if both reduce to sorts
+// with `expected_lvl <= inferred_lvl` (e.g. `Sort u : Sort u` or `Sort (succ u) : Sort u`),
+// reports `CIC_ERR_UNIVERSE_CYCLE` explicitly!
+local fn cic_classify_mismatch(arena: CicArena, inferred: U32, expected: U32) -> U32 {
+    returns(err => err == CIC_ERR_UNIVERSE_CYCLE || err == CIC_ERR_TYPE_MISMATCH)
+    let wi = cic_whnf(arena, inferred);
+    let we = cic_whnf(arena, expected);
+    if cic_term_valid(arena, wi) && cic_term_tag(arena, wi) == CIC_SORT &&
+        cic_term_valid(arena, we) && cic_term_tag(arena, we) == CIC_SORT {
+        let li = cic_term_a(arena, wi);
+        let le = cic_term_a(arena, we);
+        if cic_level_leq(arena, le, li) {
+            return CIC_ERR_UNIVERSE_CYCLE;
+        }
+    }
+    CIC_ERR_TYPE_MISMATCH
+}
+
+fn cic_check_large_elim(arena: CicArena, ind_id: U32, target_lvl: U32) -> U32 {
+    returns(err => err == CIC_OK || err == CIC_ERR_UNKNOWN_CONST || err == CIC_ERR_LARGE_ELIM)
+    let did = cic_env_find_ind(arena, ind_id);
+    if did == 0u32 { return CIC_ERR_UNKNOWN_CONST; }
+    let row = cic_env_row(arena, did);
+    if row == U32_MAX { return CIC_ERR_UNKNOWN_CONST; }
+    let flags = arena.env[row + CENV_AUX2];
+    if (flags & CIND_FLAG_PROP) == 0u32 {
+        return CIC_OK;
+    }
+    let z = cic_lvl_zero(arena);
+    if cic_level_eq(arena, target_lvl, z) {
+        return CIC_OK;
+    }
+    if (flags & CIND_FLAG_LARGE_ELIM) != 0u32 {
+        return CIC_OK;
+    }
+    CIC_ERR_LARGE_ELIM
+}
+
+local recursive fn cic_infer_rec(arena: CicArena, term: U32, lctx: Words, fuel: U32) -> U64 {
+    decreases fuel
+    if fuel == 0u32 { return cic_err_res(CIC_ERR_FUEL); }
+    if !cic_term_valid(arena, term) { return cic_err_res(CIC_ERR_INVALID_TERM); }
+    let tag = cic_term_tag(arena, term);
+
+    // Sort u : Sort (succ u)
+    if tag == CIC_SORT {
+        let u = cic_term_a(arena, term);
+        if !cic_lvl_valid(arena, u) { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        let su = cic_lvl_succ(arena, u);
+        if su == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(cic_mk_sort(arena, su));
+    }
+
+    // Unopened de Bruijn variable is ill-scoped
+    if tag == CIC_BVAR {
+        return cic_err_res(CIC_ERR_UNBOUND_BVAR);
+    }
+
+    // Free variable must exist in local context
+    if tag == CIC_FVAR {
+        let ty = cic_lctx_find_ty(lctx, cic_term_a(arena, term));
+        if ty == 0u32 { return cic_err_res(CIC_ERR_UNKNOWN_FVAR); }
+        return cic_ok_res(ty);
+    }
+
+    // Global constant with universe-polymorphic arity check
+    if tag == CIC_CONST {
+        let did = cic_env_find_const(arena, cic_term_a(arena, term));
+        if did == 0u32 { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let row = cic_env_row(arena, did);
+        if row == U32_MAX { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let l0 = cic_term_b(arena, term);
+        let l1 = cic_term_c(arena, term);
+        let nl = cic_term_d(arena, term);
+        let err = cic_check_lvl_args(arena, arena.env[row + CENV_NUM_UPARAMS], nl, l0, l1);
+        if err != CIC_OK { return cic_err_res(err); }
+        let inst_ty = cic_term_subst_lvls(arena, arena.env[row + CENV_TYPE], l0, l1, nl);
+        if inst_ty == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(inst_ty);
+    }
+
+    // Inductive type family
+    if tag == CIC_IND {
+        let did = cic_env_find_ind(arena, cic_term_a(arena, term));
+        if did == 0u32 { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let row = cic_env_row(arena, did);
+        if row == U32_MAX { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let l0 = cic_term_b(arena, term);
+        let l1 = cic_term_c(arena, term);
+        let nl = cic_term_d(arena, term);
+        let err = cic_check_lvl_args(arena, arena.env[row + CENV_NUM_UPARAMS], nl, l0, l1);
+        if err != CIC_OK { return cic_err_res(err); }
+        let inst_ty = cic_term_subst_lvls(arena, arena.env[row + CENV_TYPE], l0, l1, nl);
+        if inst_ty == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(inst_ty);
+    }
+
+    // Inductive constructor
+    if tag == CIC_CTOR {
+        let did = cic_env_find_ctor(arena, cic_term_a(arena, term), cic_term_b(arena, term));
+        if did == 0u32 { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let row = cic_env_row(arena, did);
+        if row == U32_MAX { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let d = cic_term_d(arena, term);
+        let l0 = cic_term_c(arena, term);
+        let l1 = cic_unpack_lvl1(d);
+        let nl = cic_unpack_nlvls(d);
+        let err = cic_check_lvl_args(arena, arena.env[row + CENV_NUM_UPARAMS], nl, l0, l1);
+        if err != CIC_OK { return cic_err_res(err); }
+        let inst_ty = cic_term_subst_lvls(arena, arena.env[row + CENV_TYPE], l0, l1, nl);
+        if inst_ty == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(inst_ty);
+    }
+
+    // Recursor (also checks Prop impredicative large-elimination restriction!)
+    if tag == CIC_REC {
+        let ind_id = cic_term_a(arena, term);
+        let did = cic_env_find_rec(arena, ind_id);
+        if did == 0u32 { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let row = cic_env_row(arena, did);
+        if row == U32_MAX { return cic_err_res(CIC_ERR_UNKNOWN_CONST); }
+        let d = cic_term_d(arena, term);
+        let l0 = cic_term_c(arena, term);
+        let l1 = cic_unpack_lvl1(d);
+        let nl = cic_unpack_nlvls(d);
+        let err = cic_check_lvl_args(arena, arena.env[row + CENV_NUM_UPARAMS], nl, l0, l1);
+        if err != CIC_OK { return cic_err_res(err); }
+        // Recursor's first universe arg `l0` (when present) is the elimination motive universe
+        if nl >= 1u32 {
+            let le_err = cic_check_large_elim(arena, ind_id, l0);
+            if le_err != CIC_OK { return cic_err_res(le_err); }
+        }
+        let inst_ty = cic_term_subst_lvls(arena, arena.env[row + CENV_TYPE], l0, l1, nl);
+        if inst_ty == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(inst_ty);
+    }
+
+    // Literal
+    if tag == CIC_LIT {
+        if cic_term_a(arena, term) == CIC_LIT_NAT {
+            return cic_ok_res(cic_mk_ind(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32));
+        }
+        return cic_err_res(CIC_ERR_INVALID_TERM);
+    }
+
+    // ForallE (x : A), B : Sort (imax u v)
+    if tag == CIC_FORALLE {
+        let dom = cic_term_b(arena, term);
+        let r1 = cic_infer_rec(arena, dom, lctx, fuel - 1u32);
+        if u32_low(r1) != CIC_OK { return r1; }
+        let s1 = cic_whnf(arena, u32_high(r1));
+        if !cic_term_valid(arena, s1) || cic_term_tag(arena, s1) != CIC_SORT {
+            return cic_err_res(CIC_ERR_NOT_SORT);
+        }
+        let fid = cic_lctx_fresh_id(lctx);
+        if fid == 0u32 || !cic_lctx_push(lctx, fid, dom, 0u32) {
+            return cic_err_res(CIC_ERR_FUEL);
+        }
+        let fv = cic_mk_fvar(arena, fid, dom);
+        let body_open = cic_instantiate(arena, cic_term_c(arena, term), fv, 0u32);
+        let r2 = cic_infer_rec(arena, body_open, lctx, fuel - 1u32);
+        cic_lctx_pop(lctx);
+        if u32_low(r2) != CIC_OK { return r2; }
+        let s2 = cic_whnf(arena, u32_high(r2));
+        if !cic_term_valid(arena, s2) || cic_term_tag(arena, s2) != CIC_SORT {
+            return cic_err_res(CIC_ERR_NOT_SORT);
+        }
+        let u = cic_term_a(arena, s1);
+        let v = cic_term_a(arena, s2);
+        let im = cic_level_norm(arena, cic_lvl_imax(arena, u, v));
+        if im == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(cic_mk_sort(arena, im));
+    }
+
+    // Lam (x : A), body : ForallE (x : A), B
+    if tag == CIC_LAM {
+        let dom = cic_term_b(arena, term);
+        let r1 = cic_infer_rec(arena, dom, lctx, fuel - 1u32);
+        if u32_low(r1) != CIC_OK { return r1; }
+        let s1 = cic_whnf(arena, u32_high(r1));
+        if !cic_term_valid(arena, s1) || cic_term_tag(arena, s1) != CIC_SORT {
+            return cic_err_res(CIC_ERR_NOT_SORT);
+        }
+        let fid = cic_lctx_fresh_id(lctx);
+        if fid == 0u32 || !cic_lctx_push(lctx, fid, dom, 0u32) {
+            return cic_err_res(CIC_ERR_FUEL);
+        }
+        let fv = cic_mk_fvar(arena, fid, dom);
+        let body_open = cic_instantiate(arena, cic_term_c(arena, term), fv, 0u32);
+        let r2 = cic_infer_rec(arena, body_open, lctx, fuel - 1u32);
+        cic_lctx_pop(lctx);
+        if u32_low(r2) != CIC_OK { return r2; }
+        let abs_ty = cic_abstract(arena, u32_high(r2), fid, 0u32);
+        if abs_ty == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(cic_mk_foralle(arena, cic_term_a(arena, term), dom, abs_ty, cic_term_d(arena, term)));
+    }
+
+    // App f a : B[a/0] verifying typeof(a) ≡_def A
+    if tag == CIC_APP {
+        let rf = cic_infer_rec(arena, cic_term_a(arena, term), lctx, fuel - 1u32);
+        if u32_low(rf) != CIC_OK { return rf; }
+        let fw = cic_whnf(arena, u32_high(rf));
+        if !cic_term_valid(arena, fw) || cic_term_tag(arena, fw) != CIC_FORALLE {
+            return cic_err_res(CIC_ERR_NOT_FUNCTION);
+        }
+        let dom = cic_term_b(arena, fw);
+        let arg = cic_term_b(arena, term);
+        let ra = cic_infer_rec(arena, arg, lctx, fuel - 1u32);
+        if u32_low(ra) != CIC_OK { return ra; }
+        let aty = u32_high(ra);
+        if !cic_is_def_eq(arena, aty, dom, lctx) {
+            return cic_err_res(cic_classify_mismatch(arena, aty, dom));
+        }
+        let res_ty = cic_instantiate(arena, cic_term_c(arena, fw), arg, 0u32);
+        if res_ty == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_ok_res(res_ty);
+    }
+
+    // LetE (x : A := v), body verifying typeof(v) ≡_def A
+    if tag == CIC_LETE {
+        let ty = cic_term_b(arena, term);
+        let val = cic_term_c(arena, term);
+        let rt = cic_infer_rec(arena, ty, lctx, fuel - 1u32);
+        if u32_low(rt) != CIC_OK { return rt; }
+        let st = cic_whnf(arena, u32_high(rt));
+        if !cic_term_valid(arena, st) || cic_term_tag(arena, st) != CIC_SORT {
+            return cic_err_res(CIC_ERR_NOT_SORT);
+        }
+        let rv = cic_infer_rec(arena, val, lctx, fuel - 1u32);
+        if u32_low(rv) != CIC_OK { return rv; }
+        if !cic_is_def_eq(arena, u32_high(rv), ty, lctx) {
+            return cic_err_res(cic_classify_mismatch(arena, u32_high(rv), ty));
+        }
+        let body_inst = cic_instantiate(arena, cic_term_d(arena, term), val, 0u32);
+        if body_inst == 0u32 { return cic_err_res(CIC_ERR_INVALID_TERM); }
+        return cic_infer_rec(arena, body_inst, lctx, fuel - 1u32);
+    }
+
+    // Structure / single-constructor projection `s.field_idx`
+    if tag == CIC_PROJ {
+        let type_id = cic_term_a(arena, term);
+        let field_idx = cic_term_b(arena, term);
+        let s = cic_term_c(arena, term);
+        let rs = cic_infer_rec(arena, s, lctx, fuel - 1u32);
+        if u32_low(rs) != CIC_OK { return rs; }
+        let sw = cic_whnf(arena, u32_high(rs));
+        let sargs: Array<U32> = [];
+        let shead = cic_unwind_app(arena, sw, &sargs);
+        if !cic_term_valid(arena, shead) || cic_term_tag(arena, shead) != CIC_IND ||
+            cic_term_a(arena, shead) != type_id {
+            return cic_err_res(CIC_ERR_BAD_PROJ);
+        }
+        let idid = cic_env_find_ind(arena, type_id);
+        let cdid = cic_env_find_ctor(arena, type_id, 0u32);
+        if idid == 0u32 || cdid == 0u32 { return cic_err_res(CIC_ERR_BAD_PROJ); }
+        let irow = cic_env_row(arena, idid);
+        let crow = cic_env_row(arena, cdid);
+        if irow == U32_MAX || crow == U32_MAX { return cic_err_res(CIC_ERR_BAD_PROJ); }
+        if arena.env[irow + CENV_AUX1] != 1u32 { return cic_err_res(CIC_ERR_BAD_PROJ); }
+        let nparams = arena.env[irow + CENV_VALUE];
+        let nfields = arena.env[crow + CENV_AUX1];
+        if field_idx >= nfields || sargs.length < nparams { return cic_err_res(CIC_ERR_BAD_PROJ); }
+        var cty = cic_term_subst_lvls(
+            arena,
+            arena.env[crow + CENV_TYPE],
+            cic_term_b(arena, shead),
+            cic_term_c(arena, shead),
+            cic_term_d(arena, shead)
+        );
+        var pi = 0u32;
+        while pi < nparams {
+            invariant pi <= nparams
+            decreases nparams - pi
+            cty = cic_whnf(arena, cty);
+            if !cic_term_valid(arena, cty) || cic_term_tag(arena, cty) != CIC_FORALLE {
+                return cic_err_res(CIC_ERR_BAD_PROJ);
+            }
+            cty = cic_instantiate(arena, cic_term_c(arena, cty), sargs[pi], 0u32);
+            pi = pi + 1u32;
+        }
+        var fi = 0u32;
+        while fi < field_idx {
+            invariant fi <= field_idx
+            decreases field_idx - fi
+            cty = cic_whnf(arena, cty);
+            if !cic_term_valid(arena, cty) || cic_term_tag(arena, cty) != CIC_FORALLE {
+                return cic_err_res(CIC_ERR_BAD_PROJ);
+            }
+            let prev_proj = cic_mk_proj(arena, type_id, fi, s);
+            cty = cic_instantiate(arena, cic_term_c(arena, cty), prev_proj, 0u32);
+            fi = fi + 1u32;
+        }
+        cty = cic_whnf(arena, cty);
+        if !cic_term_valid(arena, cty) || cic_term_tag(arena, cty) != CIC_FORALLE {
+            return cic_err_res(CIC_ERR_BAD_PROJ);
+        }
+        let fty = cic_term_b(arena, cty);
+        // Check large-elim restriction when projecting out of a Prop structure
+        if (arena.env[irow + CENV_AUX2] & CIND_FLAG_PROP) != 0u32 {
+            let rft = cic_infer_rec(arena, fty, lctx, fuel - 1u32);
+            if u32_low(rft) != CIC_OK { return rft; }
+            let sft = cic_whnf(arena, u32_high(rft));
+            if !cic_term_valid(arena, sft) || cic_term_tag(arena, sft) != CIC_SORT {
+                return cic_err_res(CIC_ERR_NOT_SORT);
+            }
+            let le_err = cic_check_large_elim(arena, type_id, cic_term_a(arena, sft));
+            if le_err != CIC_OK { return cic_err_res(le_err); }
+        }
+        return cic_ok_res(fty);
+    }
+
+    cic_err_res(CIC_ERR_INVALID_TERM)
+}
+
+fn cic_infer_type(arena: CicArena, term: U32, lctx: Words) -> U64 {
+    returns(r => u32_low(r) <= CIC_ERR_BAD_PROJ)
+    let r = cic_infer_rec(arena, term, lctx, CIC_TC_MAX_FUEL);
+    let err = u32_low(r);
+    let ty = u32_high(r);
+    let cerr = if err <= CIC_ERR_BAD_PROJ { err } else { CIC_ERR_INVALID_TERM };
+    let cty = if err <= CIC_ERR_BAD_PROJ { ty } else { 0u32 };
+    u32_pair(cerr, cty)
+}
+
+fn cic_check_type(arena: CicArena, term: U32, expected_ty: U32, lctx: Words) -> U32 {
+    returns(err => err <= CIC_ERR_BAD_PROJ)
+    // First ensure `expected_ty` itself is a valid type (`expected_ty : Sort u`)
+    let re = cic_infer_type(arena, expected_ty, lctx);
+    let e0 = u32_low(re);
+    if e0 != CIC_OK { return if e0 <= CIC_ERR_BAD_PROJ { e0 } else { CIC_ERR_INVALID_TERM }; }
+    let se = cic_whnf(arena, u32_high(re));
+    if !cic_term_valid(arena, se) || cic_term_tag(arena, se) != CIC_SORT {
+        return CIC_ERR_NOT_SORT;
+    }
+    // Infer type of `term`
+    let rt = cic_infer_type(arena, term, lctx);
+    let e1 = u32_low(rt);
+    if e1 != CIC_OK { return if e1 <= CIC_ERR_BAD_PROJ { e1 } else { CIC_ERR_INVALID_TERM }; }
+    let inferred = u32_high(rt);
+    if cic_is_def_eq(arena, inferred, expected_ty, lctx) {
+        return CIC_OK;
+    }
+    cic_classify_mismatch(arena, inferred, expected_ty)
+}
+
+// ============================================================================
+// Strict Positivity & Universe Checker for Inductive Families
+// ============================================================================
+
+local recursive fn cic_mentions_ind_rec(arena: CicArena, term: U32, ind_id: U32, depth: U32) -> Bool {
+    decreases depth
+    // Fail closed on depth exhaustion (conservatively report `ind_id` as occurring)
+    if depth == 0u32 || !cic_term_valid(arena, term) { return true; }
+    let tag = cic_term_tag(arena, term);
+    if tag == CIC_IND {
+        return cic_term_a(arena, term) == ind_id;
+    }
+    if tag == CIC_APP {
+        return cic_mentions_ind_rec(arena, cic_term_a(arena, term), ind_id, depth - 1u32) ||
+            cic_mentions_ind_rec(arena, cic_term_b(arena, term), ind_id, depth - 1u32);
+    }
+    if tag == CIC_LAM || tag == CIC_FORALLE {
+        return cic_mentions_ind_rec(arena, cic_term_b(arena, term), ind_id, depth - 1u32) ||
+            cic_mentions_ind_rec(arena, cic_term_c(arena, term), ind_id, depth - 1u32);
+    }
+    if tag == CIC_LETE {
+        return cic_mentions_ind_rec(arena, cic_term_b(arena, term), ind_id, depth - 1u32) ||
+            cic_mentions_ind_rec(arena, cic_term_c(arena, term), ind_id, depth - 1u32) ||
+            cic_mentions_ind_rec(arena, cic_term_d(arena, term), ind_id, depth - 1u32);
+    }
+    if tag == CIC_PROJ {
+        return cic_mentions_ind_rec(arena, cic_term_c(arena, term), ind_id, depth - 1u32);
+    }
+    false
+}
+
+local fn cic_mentions_ind(arena: CicArena, term: U32, ind_id: U32) -> Bool {
+    if !cic_term_valid(arena, term) { return true; }
+    prove term >= 1u32 && term <= CIC_MAX_TERMS
+    cic_mentions_ind_rec(arena, term, ind_id, CIC_POS_MAX_DEPTH)
+}
+
+// Checks that `ind_id` occurs ONLY strictly positively in constructor argument type `arg_ty`.
+// Rejects negative occurrences like `(Bad → False)` AND non-strict double negatives `((Bad → False) → False)`.
+local recursive fn cic_arg_strictly_pos(
+    arena: CicArena,
+    ind_id: U32,
+    arg_ty: U32,
+    lctx: Words,
+    param_fvars: Words,
+    depth: U32
+) -> U32 {
+    decreases depth
+    if depth == 0u32 { return CIC_ERR_FUEL; }
+    let w = cic_whnf(arena, arg_ty);
+    if w == 0u32 { return CIC_ERR_FUEL; }
+    if !cic_mentions_ind(arena, w, ind_id) {
+        return CIC_OK;
+    }
+    let tag = cic_term_tag(arena, w);
+    if tag == CIC_FORALLE {
+        let dom = cic_term_b(arena, w);
+        // Strict positivity: `ind_id` MUST NOT appear anywhere in `dom` (left of arrow)!
+        if cic_mentions_ind(arena, dom, ind_id) {
+            return CIC_ERR_NON_POSITIVE;
+        }
+        let fid = cic_lctx_fresh_id(lctx);
+        if fid == 0u32 || !cic_lctx_push(lctx, fid, dom, 0u32) {
+            return CIC_ERR_FUEL;
+        }
+        let fv = cic_mk_fvar(arena, fid, dom);
+        let body_open = cic_instantiate(arena, cic_term_c(arena, w), fv, 0u32);
+        let err = cic_arg_strictly_pos(arena, ind_id, body_open, lctx, param_fvars, depth - 1u32);
+        cic_lctx_pop(lctx);
+        return err;
+    }
+    // Otherwise `w` must be a direct application `I p... idx...` with no `ind_id` inside any argument
+    let args: Array<U32> = [];
+    let head = cic_unwind_app(arena, w, &args);
+    if !cic_term_valid(arena, head) || cic_term_tag(arena, head) != CIC_IND ||
+        cic_term_a(arena, head) != ind_id {
+        return CIC_ERR_NON_POSITIVE;
+    }
+    let nparams = param_fvars.length;
+    let alen = args.length;
+    if alen < nparams { return CIC_ERR_NON_POSITIVE; }
+    var i = 0u32;
+    while i < alen {
+        invariant i <= alen
+        decreases alen - i
+        if cic_mentions_ind(arena, args[i], ind_id) {
+            return CIC_ERR_NON_POSITIVE;
+        }
+        if i < nparams && !cic_is_def_eq(arena, args[i], param_fvars[i], lctx) {
+            return CIC_ERR_NON_POSITIVE;
+        }
+        i = i + 1u32;
+    }
+    CIC_OK
+}
+
+// Verifies a single constructor `ctor_ty` of inductive family `ind_id`:
+//   1. Constructor type itself is well-typed (`Sort _`).
+//   2. Every argument type `Arg` satisfies strict positivity (`CIC_ERR_NON_POSITIVE`).
+//   3. For non-`Prop` inductives (`I : Sort u`, `u != 0`), every `Arg : Sort v` satisfies `v <= u`
+//      (`CIC_ERR_CTOR_UNIVERSE`).
+//   4. Constructor return type is `I p_0 ... p_{nparams-1} idx_0 ... idx_{nindices-1}` (`CIC_ERR_CTOR_RESULT`).
+fn cic_check_strict_positivity(arena: CicArena, ind_id: U32, ctor_ty: U32, lctx: Words) -> U32 {
+    returns(err => err <= CIC_ERR_BAD_PROJ)
+    let idid = cic_env_find_ind(arena, ind_id);
+    if idid == 0u32 { return CIC_ERR_UNKNOWN_CONST; }
+    let irow = cic_env_row(arena, idid);
+    if irow == U32_MAX { return CIC_ERR_UNKNOWN_CONST; }
+    let nparams = arena.env[irow + CENV_VALUE];
+    let nindices = arena.env[irow + CENV_AUX0];
+    let ind_lvl = arena.env[irow + CENV_AUX3];
+    let z = cic_lvl_zero(arena);
+    let is_prop = cic_level_eq(arena, ind_lvl, z);
+
+    // Ensure constructor type itself is a valid type in CIC
+    let rct = cic_infer_type(arena, ctor_ty, lctx);
+    let ect = u32_low(rct);
+    if ect != CIC_OK { return if ect <= CIC_ERR_BAD_PROJ { ect } else { CIC_ERR_INVALID_TERM }; }
+    let sct = cic_whnf(arena, u32_high(rct));
+    if !cic_term_valid(arena, sct) || cic_term_tag(arena, sct) != CIC_SORT {
+        return CIC_ERR_NOT_SORT;
+    }
+
+    let param_fvars: Array<U32> = [];
+    var pushed = 0u32;
+    var cur = ctor_ty;
+    var status = CIC_OK;
+
+    // Peel `nparams` uniform parameter binders
+    var pi = 0u32;
+    while pi < nparams && status == CIC_OK {
+        invariant pi <= nparams
+        decreases nparams - pi
+        cur = cic_whnf(arena, cur);
+        if !cic_term_valid(arena, cur) || cic_term_tag(arena, cur) != CIC_FORALLE {
+            status = CIC_ERR_CTOR_RESULT;
+            break;
+        }
+        let dom = cic_term_b(arena, cur);
+        let fid = cic_lctx_fresh_id(lctx);
+        if fid == 0u32 || !cic_lctx_push(lctx, fid, dom, 0u32) {
+            status = CIC_ERR_FUEL;
+            break;
+        }
+        pushed = pushed + 1u32;
+        let fv = cic_mk_fvar(arena, fid, dom);
+        param_fvars.push(fv);
+        cur = cic_instantiate(arena, cic_term_c(arena, cur), fv, 0u32);
+        pi = pi + 1u32;
+    }
+
+    // Peel constructor field binders, checking strict positivity and universe level `v <= u`
+    var steps = 0u32;
+    while status == CIC_OK && steps < CIC_POS_MAX_DEPTH {
+        invariant steps <= CIC_POS_MAX_DEPTH
+        decreases CIC_POS_MAX_DEPTH - steps
+        cur = cic_whnf(arena, cur);
+        if !cic_term_valid(arena, cur) {
+            status = CIC_ERR_INVALID_TERM;
+            break;
+        }
+        if cic_term_tag(arena, cur) != CIC_FORALLE {
+            break;
+        }
+        let arg_ty = cic_term_b(arena, cur);
+        let ra = cic_infer_type(arena, arg_ty, lctx);
+        if u32_low(ra) != CIC_OK {
+            status = u32_low(ra);
+            break;
+        }
+        let sa = cic_whnf(arena, u32_high(ra));
+        if !cic_term_valid(arena, sa) || cic_term_tag(arena, sa) != CIC_SORT {
+            status = CIC_ERR_NOT_SORT;
+            break;
+        }
+        if !is_prop {
+            let v = cic_term_a(arena, sa);
+            if !cic_level_leq(arena, v, ind_lvl) {
+                status = CIC_ERR_CTOR_UNIVERSE;
+                break;
+            }
+        }
+        let perr = cic_arg_strictly_pos(arena, ind_id, arg_ty, lctx, &param_fvars, CIC_POS_MAX_DEPTH);
+        if perr != CIC_OK {
+            status = perr;
+            break;
+        }
+        let fid = cic_lctx_fresh_id(lctx);
+        if fid == 0u32 || !cic_lctx_push(lctx, fid, arg_ty, 0u32) {
+            status = CIC_ERR_FUEL;
+            break;
+        }
+        pushed = pushed + 1u32;
+        let fv = cic_mk_fvar(arena, fid, arg_ty);
+        cur = cic_instantiate(arena, cic_term_c(arena, cur), fv, 0u32);
+        steps = steps + 1u32;
+    }
+
+    // Verify constructor result type is `I p_0..p_{nparams-1} idx_0..idx_{nindices-1}`
+    if status == CIC_OK {
+        let rargs: Array<U32> = [];
+        let rhead = cic_unwind_app(arena, cur, &rargs);
+        if !cic_term_valid(arena, rhead) || cic_term_tag(arena, rhead) != CIC_IND ||
+            cic_term_a(arena, rhead) != ind_id || rargs.length != nparams + nindices {
+            status = CIC_ERR_CTOR_RESULT;
+        } else {
+            let rlen = rargs.length;
+            var ri = 0u32;
+            while ri < rlen {
+                invariant ri <= rlen
+                decreases rlen - ri
+                if cic_mentions_ind(arena, rargs[ri], ind_id) {
+                    status = CIC_ERR_NON_POSITIVE;
+                    break;
+                }
+                if ri < nparams && !cic_is_def_eq(arena, rargs[ri], param_fvars[ri], lctx) {
+                    status = CIC_ERR_CTOR_RESULT;
+                    break;
+                }
+                ri = ri + 1u32;
+            }
+        }
+    }
+
+    // Pop all local context entries pushed during checking
+    let pushed_init = pushed;
+    while pushed > 0u32 {
+        invariant pushed <= pushed_init
+        decreases pushed
+        cic_lctx_pop(lctx);
+        pushed = pushed - 1u32;
+    }
+    if status <= CIC_ERR_BAD_PROJ { status } else { CIC_ERR_INVALID_TERM }
+}
+
+// Verifies a top-level declaration in `arena.env` (axiom, def, theorem, or inductive + all its ctors).
+fn cic_check_decl(arena: CicArena, decl_id: U32) -> U32 {
+    returns(err => err <= CIC_ERR_BAD_PROJ)
+    let row = cic_env_row(arena, decl_id);
+    if row == U32_MAX { return CIC_ERR_UNKNOWN_CONST; }
+    let kind = arena.env[row + CENV_KIND];
+    let ty = arena.env[row + CENV_TYPE];
+    let lctx: Array<U32> = [];
+    cic_lctx_init(&lctx);
+
+    if kind == CDECL_AXIOM {
+        let r = cic_infer_type(arena, ty, &lctx);
+        let e = u32_low(r);
+        if e != CIC_OK { return if e <= CIC_ERR_BAD_PROJ { e } else { CIC_ERR_INVALID_TERM }; }
+        let s = cic_whnf(arena, u32_high(r));
+        if !cic_term_valid(arena, s) || cic_term_tag(arena, s) != CIC_SORT {
+            return CIC_ERR_NOT_SORT;
+        }
+        return CIC_OK;
+    }
+
+    if kind == CDECL_DEF || kind == CDECL_THM {
+        let val = arena.env[row + CENV_VALUE];
+        return cic_check_type(arena, val, ty, &lctx);
+    }
+
+    if kind == CDECL_IND {
+        let ind_id = arena.env[row + CENV_NAME];
+        let r = cic_infer_type(arena, ty, &lctx);
+        let e = u32_low(r);
+        if e != CIC_OK { return if e <= CIC_ERR_BAD_PROJ { e } else { CIC_ERR_INVALID_TERM }; }
+        let s = cic_whnf(arena, u32_high(r));
+        if !cic_term_valid(arena, s) || cic_term_tag(arena, s) != CIC_SORT {
+            return CIC_ERR_NOT_SORT;
+        }
+        let nctors = arena.env[row + CENV_AUX1];
+        var ci = 0u32;
+        while ci < nctors {
+            invariant ci <= nctors
+            decreases nctors - ci
+            let cdid = cic_env_find_ctor(arena, ind_id, ci);
+            if cdid == 0u32 { return CIC_ERR_UNKNOWN_CONST; }
+            let crow = cic_env_row(arena, cdid);
+            if crow == U32_MAX { return CIC_ERR_UNKNOWN_CONST; }
+            let perr = cic_check_strict_positivity(arena, ind_id, arena.env[crow + CENV_TYPE], &lctx);
+            if perr != CIC_OK { return perr; }
+            ci = ci + 1u32;
+        }
+        return CIC_OK;
+    }
+
+    CIC_ERR_INVALID_TERM
+}
+
+// ============================================================================
+// Safe Erasure Boundary (`Prop`, Proofs of `Prop`, and `Sort u` Type Arguments)
+// ============================================================================
+
+local recursive fn cic_is_erased_rec(lctx: Words, arena: CicArena, ty: U32, depth: U32) -> Bool {
+    decreases depth
+    if depth == 0u32 || !cic_term_valid(arena, ty) { return false; }
+    let w = cic_whnf(arena, ty);
+    if w == 0u32 { return false; }
+    let tag = cic_term_tag(arena, w);
+    // `Prop` (`Sort 0`) and `Type u` (`Sort (succ u)`) type arguments are always erased
+    if tag == CIC_SORT {
+        return true;
+    }
+    // Any proof of a proposition `P : Prop` is erased
+    let r = cic_infer_type(arena, w, lctx);
+    if u32_low(r) == CIC_OK {
+        let s = cic_whnf(arena, u32_high(r));
+        if cic_term_valid(arena, s) && cic_term_tag(arena, s) == CIC_SORT {
+            let z = cic_lvl_zero(arena);
+            if cic_level_eq(arena, cic_term_a(arena, s), z) {
+                return true;
+            }
+        }
+    }
+    // Dependent function returning an erased value (e.g., proof-producing function) is erased
+    if tag == CIC_FORALLE {
+        let dom = cic_term_b(arena, w);
+        let fid = cic_lctx_fresh_id(lctx);
+        if fid == 0u32 || !cic_lctx_push(lctx, fid, dom, 0u32) { return false; }
+        let fv = cic_mk_fvar(arena, fid, dom);
+        let body_open = cic_instantiate(arena, cic_term_c(arena, w), fv, 0u32);
+        let res = cic_is_erased_rec(lctx, arena, body_open, depth - 1u32);
+        cic_lctx_pop(lctx);
+        return res;
+    }
+    false
+}
+
+// Returns `true` iff values of type `ty` are proof/type-only (`Prop`, proofs of `Prop`,
+// or `Sort u` type parameters) and therefore safely erasable before SSA codegen.
+fn cic_is_erased_type(lctx: Words, arena: CicArena, ty: U32) -> Bool {
+    if !cic_term_valid(arena, ty) { return false; }
+    prove ty >= 1u32 && ty <= CIC_MAX_TERMS
+    cic_is_erased_rec(lctx, arena, ty, CIC_POS_MAX_DEPTH)
+}
+
+// ============================================================================
+// Standard Lean Indexed Inductive Families & Self-Verification Suite
+// ============================================================================
+
+local fn cic_mk_arrow(arena: CicArena, dom: U32, cod: U32) -> U32 {
+    returns(id => id <= CIC_MAX_TERMS)
+    let cod_lifted = cic_lift(arena, cod, 1u32, 0u32);
+    cic_mk_foralle(arena, 0u32, dom, cod_lifted, CIC_BI_DEFAULT)
+}
+
+local fn cic_mk_app2(arena: CicArena, f: U32, a: U32, b: U32) -> U32 {
+    returns(id => id <= CIC_MAX_TERMS)
+    cic_mk_app(arena, cic_mk_app(arena, f, a), b)
+}
+
+local fn cic_mk_app3(arena: CicArena, f: U32, a: U32, b: U32, c: U32) -> U32 {
+    returns(id => id <= CIC_MAX_TERMS)
+    cic_mk_app(arena, cic_mk_app2(arena, f, a, b), c)
+}
+
+// Registers `Nat`, `False`, `Not`, `And`, `Or`, `Eq.{u}`, `Even`, `Vec.{u}` and checks
+// every inductive family + higher-order Prop theorems + indexed `Even`/`Vec` terms!
+fn cic_check_indexed_inductive_env(arena: CicArena) -> U32 {
+    returns(err => err <= CIC_ERR_BAD_PROJ)
+    let l0 = cic_lvl_zero(arena);
+    let l1 = cic_lvl_succ(arena, l0);
+    let lu = cic_lvl_param(arena, 0u32);
+    let lv = cic_lvl_param(arena, 1u32);
+    let lsu = cic_lvl_succ(arena, lu);
+    let prop = cic_mk_sort(arena, l0);
+    let type0 = cic_mk_sort(arena, l1);
+    let sort_u = cic_mk_sort(arena, lu);
+    let sort_v = cic_mk_sort(arena, lv);
+    let type_u = cic_mk_sort(arena, lsu);
+
+    let b0 = cic_mk_bvar(arena, 0u32);
+    let b1 = cic_mk_bvar(arena, 1u32);
+    let b2 = cic_mk_bvar(arena, 2u32);
+    let b3 = cic_mk_bvar(arena, 3u32);
+    let b4 = cic_mk_bvar(arena, 4u32);
+    let b5 = cic_mk_bvar(arena, 5u32);
+    let b6 = cic_mk_bvar(arena, 6u32);
+    let b7 = cic_mk_bvar(arena, 7u32);
+    let b8 = cic_mk_bvar(arena, 8u32);
+
+    // ---- 1. Nat : Type 0 ----
+    let nat = cic_mk_ind(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32);
+    let nat_zero = cic_mk_ctor(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32);
+    let nat_succ = cic_mk_ctor(arena, CIC_BUILTIN_NAT, 1u32, 0u32, 0u32);
+    let nat_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_NAT),
+        u32_pair(0u32, type0),
+        u32_pair(0u32, 0u32),
+        u32_pair(2u32, CIND_FLAG_LARGE_ELIM),
+        u32_pair(l1, 0u32)
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 10u32),
+        u32_pair(0u32, nat),
+        u32_pair(CIC_BUILTIN_NAT, 0u32),
+        u32_pair(0u32, 0u32),
+        u32_pair(0u32, 0u32)
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 11u32),
+        u32_pair(0u32, cic_mk_arrow(arena, nat, nat)),
+        u32_pair(CIC_BUILTIN_NAT, 1u32),
+        u32_pair(1u32, 0u32),
+        u32_pair(1u32, 0u32) // rec_mask = bit 0
+    );
+    // Nat.rec.{u} : ∀ (motive : Nat → Sort u), motive 0 → (∀ k : Nat, motive k → motive (succ k)) → ∀ n : Nat, motive n
+    let nat_motive_ty = cic_mk_arrow(arena, nat, sort_u);
+    let nat_rec_ty = cic_mk_foralle(
+        arena, 1u32, nat_motive_ty,
+        cic_mk_foralle(
+            arena, 2u32, cic_mk_app(arena, b0, nat_zero),
+            cic_mk_foralle(
+                arena, 3u32,
+                cic_mk_foralle(
+                    arena, 4u32, nat,
+                    cic_mk_arrow(
+                        arena,
+                        cic_mk_app(arena, b2, b0),
+                        cic_mk_app(arena, b2, cic_mk_app(arena, nat_succ, b0))
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                cic_mk_foralle(arena, 5u32, nat, cic_mk_app(arena, b3, b0), CIC_BI_DEFAULT),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_REC, 12u32),
+        u32_pair(1u32, nat_rec_ty),
+        u32_pair(CIC_BUILTIN_NAT, 0u32),
+        u32_pair(0u32, (1u32 << 16u32) | 2u32),
+        u32_pair(0u32, 3u32)
+    );
+    let err_nat = cic_check_decl(arena, nat_ind_id);
+    if err_nat != CIC_OK { return err_nat; }
+
+    // ---- 2. False : Prop (0 ctors, subsingleton large elim allowed) & Not ----
+    let cfalse = cic_mk_ind(arena, CIC_BUILTIN_FALSE, 0u32, 0u32, 0u32);
+    let false_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_FALSE),
+        u32_pair(0u32, prop),
+        u32_pair(0u32, 0u32),
+        u32_pair(0u32, CIND_FLAG_PROP | CIND_FLAG_LARGE_ELIM),
+        u32_pair(l0, 0u32)
+    );
+    let err_false = cic_check_decl(arena, false_ind_id);
+    if err_false != CIC_OK { return err_false; }
+
+    // Not : Prop → Prop := λ P : Prop, P → False
+    let not_ty = cic_mk_arrow(arena, prop, prop);
+    let not_val = cic_mk_lam(arena, 1u32, prop, cic_mk_arrow(arena, b0, cfalse), CIC_BI_DEFAULT);
+    let not_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_DEF, CS_CONST_NOT),
+        u32_pair(0u32, not_ty),
+        u32_pair(not_val, CDEF_TRANSPARENT),
+        0u64, 0u64
+    );
+    let err_not = cic_check_decl(arena, not_did);
+    if err_not != CIC_OK { return err_not; }
+    let cnot = cic_mk_const(arena, CS_CONST_NOT, 0u32, 0u32, 0u32);
+
+    // ---- 3. And (A B : Prop) : Prop ----
+    let cand = cic_mk_ind(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32);
+    let and_intro = cic_mk_ctor(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32);
+    let and_ty = cic_mk_arrow(arena, prop, cic_mk_arrow(arena, prop, prop));
+    let and_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_AND),
+        u32_pair(0u32, and_ty),
+        u32_pair(2u32, 0u32),
+        u32_pair(1u32, CIND_FLAG_PROP),
+        u32_pair(l0, 0u32)
+    );
+    // And.intro : ∀ (A B : Prop), A → B → And A B
+    let and_intro_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(
+            arena, 2u32, prop,
+            cic_mk_arrow(arena, b1, cic_mk_arrow(arena, b0, cic_mk_app2(arena, cand, b1, b0))),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 20u32),
+        u32_pair(0u32, and_intro_ty),
+        u32_pair(CIC_BUILTIN_AND, 0u32),
+        u32_pair(2u32, 2u32),
+        0u64
+    );
+    // And.rec : ∀ (A B : Prop) (motive : And A B → Prop), (A → B → motive (And.intro A B _ _)) → ∀ h : And A B, motive h
+    // Non-dependent motive simplifies cleanly for Prop-only elim: ∀ (A B : Prop) (C : Prop), (A → B → C) → And A B → C
+    let and_rec_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(
+            arena, 2u32, prop,
+            cic_mk_foralle(
+                arena, 3u32, prop,
+                cic_mk_arrow(
+                    arena,
+                    cic_mk_arrow(arena, b2, cic_mk_arrow(arena, b1, b0)),
+                    cic_mk_arrow(arena, cic_mk_app2(arena, cand, b2, b1), b0)
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_REC, 21u32),
+        u32_pair(0u32, and_rec_ty),
+        u32_pair(CIC_BUILTIN_AND, 2u32),
+        u32_pair(0u32, (1u32 << 16u32) | 1u32),
+        u32_pair(0u32, 4u32)
+    );
+    let err_and = cic_check_decl(arena, and_ind_id);
+    if err_and != CIC_OK { return err_and; }
+
+    // ---- 4. Or (A B : Prop) : Prop (2 ctors -> NO large elim into Type!) ----
+    let cor = cic_mk_ind(arena, CIC_BUILTIN_OR, 0u32, 0u32, 0u32);
+    let or_inl = cic_mk_ctor(arena, CIC_BUILTIN_OR, 0u32, 0u32, 0u32);
+    let or_inr = cic_mk_ctor(arena, CIC_BUILTIN_OR, 1u32, 0u32, 0u32);
+    let or_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_OR),
+        u32_pair(0u32, and_ty),
+        u32_pair(2u32, 0u32),
+        u32_pair(2u32, CIND_FLAG_PROP),
+        u32_pair(l0, 0u32)
+    );
+    let or_inl_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(arena, 2u32, prop, cic_mk_arrow(arena, b1, cic_mk_app2(arena, cor, b1, b0)), CIC_BI_DEFAULT),
+        CIC_BI_DEFAULT
+    );
+    let or_inr_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(arena, 2u32, prop, cic_mk_arrow(arena, b0, cic_mk_app2(arena, cor, b1, b0)), CIC_BI_DEFAULT),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 22u32),
+        u32_pair(0u32, or_inl_ty),
+        u32_pair(CIC_BUILTIN_OR, 0u32),
+        u32_pair(1u32, 2u32),
+        0u64
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 23u32),
+        u32_pair(0u32, or_inr_ty),
+        u32_pair(CIC_BUILTIN_OR, 1u32),
+        u32_pair(1u32, 2u32),
+        0u64
+    );
+    // Or.rec.{u} : ∀ (A B : Prop) (C : Sort u), (A → C) → (B → C) → Or A B → C
+    // (Kernel checks `cic_check_large_elim`: only `u = 0` (`Prop`) is allowed; `u = 1` (`Type 0`) is REJECTED!)
+    let or_rec_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(
+            arena, 2u32, prop,
+            cic_mk_foralle(
+                arena, 3u32, sort_u,
+                cic_mk_arrow(
+                    arena,
+                    cic_mk_arrow(arena, b2, b0),
+                    cic_mk_arrow(
+                        arena,
+                        cic_mk_arrow(arena, b1, b0),
+                        cic_mk_arrow(arena, cic_mk_app2(arena, cor, b2, b1), b0)
+                    )
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_REC, 24u32),
+        u32_pair(1u32, or_rec_ty),
+        u32_pair(CIC_BUILTIN_OR, 2u32),
+        u32_pair(0u32, (1u32 << 16u32) | 2u32),
+        u32_pair(0u32, 5u32)
+    );
+    let err_or = cic_check_decl(arena, or_ind_id);
+    if err_or != CIC_OK { return err_or; }
+
+    // ---- 5. Eq.{u} : ∀ (α : Sort u), α → α → Prop (subsingleton -> large elim allowed!) ----
+    let ceq_u = cic_mk_ind(arena, CIC_BUILTIN_EQ, lu, 0u32, 1u32);
+    let eq_ty = cic_mk_foralle(
+        arena, 1u32, sort_u,
+        cic_mk_arrow(arena, b0, cic_mk_arrow(arena, b0, prop)),
+        CIC_BI_IMPLICIT
+    );
+    let eq_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_EQ),
+        u32_pair(1u32, eq_ty),
+        u32_pair(2u32, 1u32), // params: (α, a), index: b
+        u32_pair(1u32, CIND_FLAG_PROP | CIND_FLAG_LARGE_ELIM),
+        u32_pair(l0, 0u32)
+    );
+    // Eq.refl.{u} : ∀ (α : Sort u) (a : α), Eq.{u} α a a
+    let eq_refl_ty = cic_mk_foralle(
+        arena, 1u32, sort_u,
+        cic_mk_foralle(arena, 2u32, b0, cic_mk_app3(arena, ceq_u, b1, b0, b0), CIC_BI_DEFAULT),
+        CIC_BI_IMPLICIT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 30u32),
+        u32_pair(1u32, eq_refl_ty),
+        u32_pair(CIC_BUILTIN_EQ, 0u32),
+        u32_pair(0u32, 2u32),
+        0u64
+    );
+    // Eq.rec.{v, u} (u0 = motive lvl = lu, u1 = α lvl = lv):
+    // ∀ (α : Sort v) (a : α) (motive : ∀ b : α, Eq.{v} α a b → Sort u),
+    //   motive a (Eq.refl.{v} α a) → ∀ (b : α) (h : Eq.{v} α a b), motive b h
+    let ceq_v = cic_mk_ind(arena, CIC_BUILTIN_EQ, lv, 0u32, 1u32);
+    let eq_refl_v = cic_mk_ctor(arena, CIC_BUILTIN_EQ, 0u32, lv, cic_pack_lvl1_n(0u32, 1u32));
+    let eq_rec_ty = cic_mk_foralle(
+        arena, 1u32, sort_v,
+        cic_mk_foralle(
+            arena, 2u32, b0,
+            cic_mk_foralle(
+                arena, 3u32,
+                cic_mk_foralle(
+                    arena, 4u32, b1,
+                    cic_mk_arrow(arena, cic_mk_app3(arena, ceq_v, b2, b1, b0), sort_u),
+                    CIC_BI_DEFAULT
+                ),
+                cic_mk_foralle(
+                    arena, 5u32,
+                    cic_mk_app2(arena, b0, b1, cic_mk_app2(arena, eq_refl_v, b2, b1)),
+                    cic_mk_foralle(
+                        arena, 6u32, b3,
+                        cic_mk_foralle(
+                            arena, 7u32,
+                            cic_mk_app3(arena, ceq_v, b4, b3, b0),
+                            cic_mk_app2(arena, b3, b1, b0),
+                            CIC_BI_DEFAULT
+                        ),
+                        CIC_BI_DEFAULT
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_IMPLICIT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_REC, 31u32),
+        u32_pair(2u32, eq_rec_ty),
+        u32_pair(CIC_BUILTIN_EQ, 2u32),
+        u32_pair(1u32, (1u32 << 16u32) | 1u32),
+        u32_pair(1u32, 5u32)
+    );
+    let err_eq = cic_check_decl(arena, eq_ind_id);
+    if err_eq != CIC_OK { return err_eq; }
+
+    // ---- 6. Even : Nat → Prop (indexed inductive family!) ----
+    let ceven = cic_mk_ind(arena, CIC_BUILTIN_EVEN, 0u32, 0u32, 0u32);
+    let even_zero = cic_mk_ctor(arena, CIC_BUILTIN_EVEN, 0u32, 0u32, 0u32);
+    let even_step = cic_mk_ctor(arena, CIC_BUILTIN_EVEN, 1u32, 0u32, 0u32);
+    let even_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_EVEN),
+        u32_pair(0u32, cic_mk_arrow(arena, nat, prop)),
+        u32_pair(0u32, 1u32), // params=0, indices=1
+        u32_pair(2u32, CIND_FLAG_PROP),
+        u32_pair(l0, 0u32)
+    );
+    // Even.zero : Even 0
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 40u32),
+        u32_pair(0u32, cic_mk_app(arena, ceven, nat_zero)),
+        u32_pair(CIC_BUILTIN_EVEN, 0u32),
+        u32_pair(0u32, 0u32),
+        0u64
+    );
+    // Even.step : ∀ (n : Nat), Even n → Even (succ (succ n))
+    let even_step_ty = cic_mk_foralle(
+        arena, 1u32, nat,
+        cic_mk_arrow(
+            arena,
+            cic_mk_app(arena, ceven, b0),
+            cic_mk_app(arena, ceven, cic_mk_app(arena, nat_succ, cic_mk_app(arena, nat_succ, b0)))
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 41u32),
+        u32_pair(0u32, even_step_ty),
+        u32_pair(CIC_BUILTIN_EVEN, 1u32),
+        u32_pair(2u32, 0u32),
+        u32_pair(2u32 | (1u32 << 16u32), 0u32) // field 1 is recursive, field 0 is index
+    );
+    // Even.rec : ∀ (motive : ∀ n : Nat, Even n → Prop),
+    //   motive 0 Even.zero →
+    //   (∀ (n : Nat) (h : Even n), motive n h → motive (succ (succ n)) (Even.step n h)) →
+    //   ∀ (n : Nat) (h : Even n), motive n h
+    let even_rec_ty = cic_mk_foralle(
+        arena, 1u32,
+        cic_mk_foralle(arena, 2u32, nat, cic_mk_arrow(arena, cic_mk_app(arena, ceven, b0), prop), CIC_BI_DEFAULT),
+        cic_mk_foralle(
+            arena, 3u32,
+            cic_mk_app2(arena, b0, nat_zero, even_zero),
+            cic_mk_foralle(
+                arena, 4u32,
+                cic_mk_foralle(
+                    arena, 5u32, nat,
+                    cic_mk_foralle(
+                        arena, 6u32, cic_mk_app(arena, ceven, b0),
+                        cic_mk_arrow(
+                            arena,
+                            cic_mk_app2(arena, b3, b1, b0),
+                            cic_mk_app2(
+                                arena,
+                                b3,
+                                cic_mk_app(arena, nat_succ, cic_mk_app(arena, nat_succ, b1)),
+                                cic_mk_app2(arena, even_step, b1, b0)
+                            )
+                        ),
+                        CIC_BI_DEFAULT
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                cic_mk_foralle(
+                    arena, 7u32, nat,
+                    cic_mk_foralle(
+                        arena, 8u32, cic_mk_app(arena, ceven, b0),
+                        cic_mk_app2(arena, b4, b1, b0),
+                        CIC_BI_DEFAULT
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_REC, 42u32),
+        u32_pair(0u32, even_rec_ty),
+        u32_pair(CIC_BUILTIN_EVEN, 0u32),
+        u32_pair(1u32, (1u32 << 16u32) | 2u32),
+        u32_pair(0u32, 4u32)
+    );
+    let err_even = cic_check_decl(arena, even_ind_id);
+    if err_even != CIC_OK { return err_even; }
+
+    // ---- 7. Vec.{u} : Type u → Nat → Type u (length-indexed vector family!) ----
+    let cvec_u = cic_mk_ind(arena, CIC_BUILTIN_VEC, lu, 0u32, 1u32);
+    let vec_ty = cic_mk_arrow(arena, type_u, cic_mk_arrow(arena, nat, type_u));
+    let vec_ind_id = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CIC_BUILTIN_VEC),
+        u32_pair(1u32, vec_ty),
+        u32_pair(1u32, 1u32), // params=1 (α), indices=1 (n)
+        u32_pair(2u32, CIND_FLAG_LARGE_ELIM),
+        u32_pair(lsu, 0u32)
+    );
+    // Vec.nil.{u} : ∀ (α : Type u), Vec.{u} α 0
+    let vec_nil_ty = cic_mk_foralle(
+        arena, 1u32, type_u,
+        cic_mk_app2(arena, cvec_u, b0, nat_zero),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 50u32),
+        u32_pair(1u32, vec_nil_ty),
+        u32_pair(CIC_BUILTIN_VEC, 0u32),
+        u32_pair(0u32, 1u32),
+        0u64
+    );
+    // Vec.cons.{u} : ∀ (α : Type u) (n : Nat), α → Vec.{u} α n → Vec.{u} α (succ n)
+    let vec_cons_ty = cic_mk_foralle(
+        arena, 1u32, type_u,
+        cic_mk_foralle(
+            arena, 2u32, nat,
+            cic_mk_arrow(
+                arena, b1,
+                cic_mk_arrow(
+                    arena,
+                    cic_mk_app2(arena, cvec_u, b1, b0),
+                    cic_mk_app2(arena, cvec_u, b1, cic_mk_app(arena, nat_succ, b0))
+                )
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_CTOR, 51u32),
+        u32_pair(1u32, vec_cons_ty),
+        u32_pair(CIC_BUILTIN_VEC, 1u32),
+        u32_pair(3u32, 1u32),
+        u32_pair(4u32 | (1u32 << 16u32), 0u32) // field 2 (tl) is recursive, field 0 (n) is index
+    );
+    // Vec.rec.{u, v} (u0 = motive lvl = lu, u1 = α lvl = lv):
+    // ∀ (α : Type v) (motive : ∀ k : Nat, Vec.{v} α k → Sort u),
+    //   motive 0 (Vec.nil.{v} α) →
+    //   (∀ (k : Nat) (hd : α) (tl : Vec.{v} α k), motive k tl → motive (succ k) (Vec.cons.{v} α k hd tl)) →
+    //   ∀ (n : Nat) (xs : Vec.{v} α n), motive n xs
+    let lsv = cic_lvl_succ(arena, lv);
+    let type_v = cic_mk_sort(arena, lsv);
+    let cvec_v = cic_mk_ind(arena, CIC_BUILTIN_VEC, lv, 0u32, 1u32);
+    let vec_nil_v = cic_mk_ctor(arena, CIC_BUILTIN_VEC, 0u32, lv, cic_pack_lvl1_n(0u32, 1u32));
+    let vec_cons_v = cic_mk_ctor(arena, CIC_BUILTIN_VEC, 1u32, lv, cic_pack_lvl1_n(0u32, 1u32));
+    let vec_rec_ty = cic_mk_foralle(
+        arena, 1u32, type_v,
+        cic_mk_foralle(
+            arena, 2u32,
+            cic_mk_foralle(
+                arena, 3u32, nat,
+                cic_mk_arrow(arena, cic_mk_app2(arena, cvec_v, b1, b0), sort_u),
+                CIC_BI_DEFAULT
+            ),
+            cic_mk_foralle(
+                arena, 4u32,
+                cic_mk_app2(arena, b0, nat_zero, cic_mk_app(arena, vec_nil_v, b1)),
+                cic_mk_foralle(
+                    arena, 5u32,
+                    cic_mk_foralle(
+                        arena, 6u32, nat,
+                        cic_mk_foralle(
+                            arena, 7u32, b3,
+                            cic_mk_foralle(
+                                arena, 8u32, cic_mk_app2(arena, cvec_v, b4, b1),
+                                cic_mk_arrow(
+                                    arena,
+                                    cic_mk_app2(arena, b4, b2, b0),
+                                    cic_mk_app2(
+                                        arena,
+                                        b4,
+                                        cic_mk_app(arena, nat_succ, b2),
+                                        cic_mk_app(arena, cic_mk_app3(arena, vec_cons_v, b4, b2, b1), b0)
+                                    )
+                                ),
+                                CIC_BI_DEFAULT
+                            ),
+                            CIC_BI_DEFAULT
+                        ),
+                        CIC_BI_DEFAULT
+                    ),
+                    cic_mk_foralle(
+                        arena, 9u32, nat,
+                        cic_mk_foralle(
+                            arena, 10u32, cic_mk_app2(arena, cvec_v, b4, b0),
+                            cic_mk_app2(arena, b4, b1, b0),
+                            CIC_BI_DEFAULT
+                        ),
+                        CIC_BI_DEFAULT
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_REC, 52u32),
+        u32_pair(2u32, vec_rec_ty),
+        u32_pair(CIC_BUILTIN_VEC, 1u32),
+        u32_pair(1u32, (1u32 << 16u32) | 2u32),
+        u32_pair(0u32, 5u32)
+    );
+    let err_vec = cic_check_decl(arena, vec_ind_id);
+    if err_vec != CIC_OK { return err_vec; }
+
+    // ---- 8. Universe-polymorphic `poly_id.{u} : ∀ (α : Sort u), α → α` ----
+    let poly_id_ty = cic_mk_foralle(arena, 1u32, sort_u, cic_mk_arrow(arena, b0, b0), CIC_BI_IMPLICIT);
+    let poly_id_val = cic_mk_lam(arena, 1u32, sort_u, cic_mk_lam(arena, 2u32, b0, b0, CIC_BI_DEFAULT), CIC_BI_IMPLICIT);
+    let poly_id_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_DEF, CS_CONST_POLY_ID),
+        u32_pair(1u32, poly_id_ty),
+        u32_pair(poly_id_val, CDEF_TRANSPARENT),
+        0u64, 0u64
+    );
+    let err_pid = cic_check_decl(arena, poly_id_did);
+    if err_pid != CIC_OK { return err_pid; }
+
+    // ---- 9. `nat_add : Nat → Nat → Nat` via `Nat.rec.{1}` (with ι-reduction!) ----
+    let nat_rec_t0 = cic_mk_rec(arena, CIC_BUILTIN_NAT, 0u32, l1, cic_pack_lvl1_n(0u32, 1u32));
+    let nat_add_ty = cic_mk_arrow(arena, nat, cic_mk_arrow(arena, nat, nat));
+    // λ m n : Nat, Nat.rec.{1} (λ _, Nat) n (λ _ ih, Nat.succ ih) m
+    let nat_add_val = cic_mk_lam(
+        arena, 1u32, nat,
+        cic_mk_lam(
+            arena, 2u32, nat,
+            cic_mk_app(
+                arena,
+                cic_mk_app3(
+                    arena,
+                    nat_rec_t0,
+                    cic_mk_lam(arena, 3u32, nat, nat, CIC_BI_DEFAULT),
+                    b0,
+                    cic_mk_lam(arena, 4u32, nat, cic_mk_lam(arena, 5u32, nat, cic_mk_app(arena, nat_succ, b0), CIC_BI_DEFAULT), CIC_BI_DEFAULT)
+                ),
+                b1
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let nat_add_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_DEF, CS_CONST_NAT_ADD),
+        u32_pair(0u32, nat_add_ty),
+        u32_pair(nat_add_val, CDEF_TRANSPARENT),
+        0u64, 0u64
+    );
+    let err_add = cic_check_decl(arena, nat_add_did);
+    if err_add != CIC_OK { return err_add; }
+    let nat_add = cic_mk_const(arena, CS_CONST_NAT_ADD, 0u32, 0u32, 0u32);
+
+    // ---- 10. Higher-order Prop proofs ----
+    // Modus tollens: `∀ P Q : Prop, (P → Q) → ¬Q → ¬P`
+    let mt_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(
+            arena, 2u32, prop,
+            cic_mk_arrow(
+                arena,
+                cic_mk_arrow(arena, b1, b0),
+                cic_mk_arrow(arena, cic_mk_app(arena, cnot, b0), cic_mk_app(arena, cnot, b1))
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    // λ P Q hpq hnq hp, hnq (hpq hp)
+    let mt_val = cic_mk_lam(
+        arena, 1u32, prop,
+        cic_mk_lam(
+            arena, 2u32, prop,
+            cic_mk_lam(
+                arena, 3u32, cic_mk_arrow(arena, b1, b0),
+                cic_mk_lam(
+                    arena, 4u32, cic_mk_app(arena, cnot, b1),
+                    cic_mk_lam(
+                        arena, 5u32, b3,
+                        cic_mk_app(arena, b1, cic_mk_app(arena, b2, b0)),
+                        CIC_BI_DEFAULT
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let mt_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_MODUS_TOLLENS),
+        u32_pair(0u32, mt_ty),
+        u32_pair(mt_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_mt = cic_check_decl(arena, mt_did);
+    if err_mt != CIC_OK { return err_mt; }
+
+    // Double-negation introduction: `∀ P : Prop, P → ¬¬P`
+    let dne_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_arrow(arena, b0, cic_mk_app(arena, cnot, cic_mk_app(arena, cnot, b0))),
+        CIC_BI_DEFAULT
+    );
+    let dne_val = cic_mk_lam(
+        arena, 1u32, prop,
+        cic_mk_lam(
+            arena, 2u32, b0,
+            cic_mk_lam(arena, 3u32, cic_mk_app(arena, cnot, b1), cic_mk_app(arena, b0, b1), CIC_BI_DEFAULT),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let dne_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_DNE_INTRO),
+        u32_pair(0u32, dne_ty),
+        u32_pair(dne_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_dne = cic_check_decl(arena, dne_did);
+    if err_dne != CIC_OK { return err_dne; }
+
+    // And commutativity via `And.rec`: `∀ P Q : Prop, And P Q → And Q P`
+    let and_rec = cic_mk_rec(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32);
+    let and_comm_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(
+            arena, 2u32, prop,
+            cic_mk_arrow(arena, cic_mk_app2(arena, cand, b1, b0), cic_mk_app2(arena, cand, b0, b1)),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let and_comm_val = cic_mk_lam(
+        arena, 1u32, prop,
+        cic_mk_lam(
+            arena, 2u32, prop,
+            cic_mk_app(
+                arena,
+                cic_mk_app3(arena, and_rec, b1, b0, cic_mk_app2(arena, cand, b0, b1)),
+                cic_mk_lam(
+                    arena, 3u32, b1,
+                    cic_mk_lam(arena, 4u32, b1, cic_mk_app(arena, cic_mk_app3(arena, and_intro, b2, b3, b0), b1), CIC_BI_DEFAULT),
+                    CIC_BI_DEFAULT
+                )
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let and_comm_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_AND_COMM),
+        u32_pair(0u32, and_comm_ty),
+        u32_pair(and_comm_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_ac = cic_check_decl(arena, and_comm_did);
+    if err_ac != CIC_OK { return err_ac; }
+
+    // Or commutativity via `Or.rec.{0}` (Prop elim -> allowed!)
+    let or_rec_prop = cic_mk_rec(arena, CIC_BUILTIN_OR, 0u32, l0, cic_pack_lvl1_n(0u32, 1u32));
+    let or_comm_ty = cic_mk_foralle(
+        arena, 1u32, prop,
+        cic_mk_foralle(
+            arena, 2u32, prop,
+            cic_mk_arrow(arena, cic_mk_app2(arena, cor, b1, b0), cic_mk_app2(arena, cor, b0, b1)),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let or_comm_val = cic_mk_lam(
+        arena, 1u32, prop,
+        cic_mk_lam(
+            arena, 2u32, prop,
+            cic_mk_app2(
+                arena,
+                cic_mk_app3(arena, or_rec_prop, b1, b0, cic_mk_app2(arena, cor, b0, b1)),
+                cic_mk_app2(arena, or_inr, b0, b1),
+                cic_mk_app2(arena, or_inl, b0, b1)
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let or_comm_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_OR_COMM),
+        u32_pair(0u32, or_comm_ty),
+        u32_pair(or_comm_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_oc = cic_check_decl(arena, or_comm_did);
+    if err_oc != CIC_OK { return err_oc; }
+
+    // Eq.symm via `Eq.rec.{0, 1}`: `∀ (α : Type 0) (a b : α), Eq.{1} α a b → Eq.{1} α b a`
+    let ceq_t0 = cic_mk_ind(arena, CIC_BUILTIN_EQ, l1, 0u32, 1u32);
+    let eq_refl_t0 = cic_mk_ctor(arena, CIC_BUILTIN_EQ, 0u32, l1, cic_pack_lvl1_n(0u32, 1u32));
+    let eq_rec_01 = cic_mk_rec(arena, CIC_BUILTIN_EQ, 0u32, l0, cic_pack_lvl1_n(l1, 2u32));
+    let eq_symm_ty = cic_mk_foralle(
+        arena, 1u32, type0,
+        cic_mk_foralle(
+            arena, 2u32, b0,
+            cic_mk_foralle(
+                arena, 3u32, b1,
+                cic_mk_arrow(
+                    arena,
+                    cic_mk_app3(arena, ceq_t0, b2, b1, b0),
+                    cic_mk_app3(arena, ceq_t0, b2, b0, b1)
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    // λ α a b h, Eq.rec.{0,1} α a (λ x _, Eq α x a) (Eq.refl α a) b h
+    let eq_symm_val = cic_mk_lam(
+        arena, 1u32, type0,
+        cic_mk_lam(
+            arena, 2u32, b0,
+            cic_mk_lam(
+                arena, 3u32, b1,
+                cic_mk_lam(
+                    arena, 4u32, cic_mk_app3(arena, ceq_t0, b2, b1, b0),
+                    cic_mk_app3(
+                        arena,
+                        cic_mk_app3(
+                            arena,
+                            eq_rec_01,
+                            b3,
+                            b2,
+                            cic_mk_lam(
+                                arena, 5u32, b3,
+                                cic_mk_lam(
+                                    arena, 6u32, cic_mk_app3(arena, ceq_t0, b4, b3, b0),
+                                    cic_mk_app3(arena, ceq_t0, b5, b1, b4),
+                                    CIC_BI_DEFAULT
+                                ),
+                                CIC_BI_DEFAULT
+                            )
+                        ),
+                        cic_mk_app2(arena, eq_refl_t0, b3, b2),
+                        b1,
+                        b0
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let eq_symm_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_EQ_SYMM),
+        u32_pair(0u32, eq_symm_ty),
+        u32_pair(eq_symm_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_es = cic_check_decl(arena, eq_symm_did);
+    if err_es != CIC_OK { return err_es; }
+
+    // ---- 11. Indexed `Even 0`, `Even 2`, `Even 4` ----
+    let lit0 = cic_mk_lit(arena, CIC_LIT_NAT, 0u32, 0u32);
+    let lit2 = cic_mk_lit(arena, CIC_LIT_NAT, 2u32, 0u32);
+    let lit4 = cic_mk_lit(arena, CIC_LIT_NAT, 4u32, 0u32);
+    let ev0_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_EVEN_0),
+        u32_pair(0u32, cic_mk_app(arena, ceven, lit0)),
+        u32_pair(even_zero, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_ev0 = cic_check_decl(arena, ev0_did);
+    if err_ev0 != CIC_OK { return err_ev0; }
+
+    let ev2_val = cic_mk_app2(arena, even_step, lit0, even_zero);
+    let ev2_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_EVEN_2),
+        u32_pair(0u32, cic_mk_app(arena, ceven, lit2)),
+        u32_pair(ev2_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_ev2 = cic_check_decl(arena, ev2_did);
+    if err_ev2 != CIC_OK { return err_ev2; }
+
+    let ev4_val = cic_mk_app2(arena, even_step, lit2, ev2_val);
+    let ev4_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_THM, CS_CONST_EVEN_4),
+        u32_pair(0u32, cic_mk_app(arena, ceven, lit4)),
+        u32_pair(ev4_val, CDEF_OPAQUE),
+        0u64, 0u64
+    );
+    let err_ev4 = cic_check_decl(arena, ev4_did);
+    if err_ev4 != CIC_OK { return err_ev4; }
+
+    // ---- 12. Dependent `Vec.head` and `Vec.append` length-index typing ----
+    let cvec_0 = cic_mk_ind(arena, CIC_BUILTIN_VEC, l0, 0u32, 1u32);
+    let vec_cons_0 = cic_mk_ctor(arena, CIC_BUILTIN_VEC, 1u32, l0, cic_pack_lvl1_n(0u32, 1u32));
+    let vec_rec_10 = cic_mk_rec(arena, CIC_BUILTIN_VEC, 0u32, l1, cic_pack_lvl1_n(l0, 2u32));
+    let l2 = cic_lvl_succ(arena, l1);
+    let nat_rec_t1 = cic_mk_rec(arena, CIC_BUILTIN_NAT, 0u32, l2, cic_pack_lvl1_n(0u32, 1u32));
+
+    // Vec.head : ∀ (α : Type 0) (n : Nat), Vec.{0} α (succ n) → α
+    // Uses dependent motive `M k _ := Nat.rec.{2} (λ _, Type 0) Nat (λ _ _, α) k`
+    let vec_head_ty = cic_mk_foralle(
+        arena, 1u32, type0,
+        cic_mk_foralle(
+            arena, 2u32, nat,
+            cic_mk_arrow(arena, cic_mk_app2(arena, cvec_0, b1, cic_mk_app(arena, nat_succ, b0)), b1),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    // Inside `λ α n v`: b2=α, b1=n, b0=v
+    let head_motive = cic_mk_lam(
+        arena, 4u32, nat,
+        cic_mk_lam(
+            arena, 5u32, cic_mk_app2(arena, cvec_0, b3, b0),
+            cic_mk_app(
+                arena,
+                cic_mk_app3(
+                    arena,
+                    nat_rec_t1,
+                    cic_mk_lam(arena, 6u32, nat, type0, CIC_BI_DEFAULT),
+                    nat,
+                    cic_mk_lam(arena, 7u32, nat, cic_mk_lam(arena, 8u32, type0, b6, CIC_BI_DEFAULT), CIC_BI_DEFAULT)
+                ),
+                b1
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    // cons minor: λ (k : Nat) (hd : α) (tl : Vec α k) (ih : M k tl), hd  (under α=b2, n=b1, v=b0 -> inside 4 lams: α=b6, hd=b2)
+    let head_cons_minor = cic_mk_lam(
+        arena, 9u32, nat,
+        cic_mk_lam(
+            arena, 10u32, b3,
+            cic_mk_lam(
+                arena, 11u32, cic_mk_app2(arena, cvec_0, b4, b1),
+                cic_mk_lam(
+                    arena, 12u32,
+                    cic_mk_app(
+                        arena,
+                        cic_mk_app3(
+                            arena,
+                            nat_rec_t1,
+                            cic_mk_lam(arena, 13u32, nat, type0, CIC_BI_DEFAULT),
+                            nat,
+                            cic_mk_lam(arena, 14u32, nat, cic_mk_lam(arena, 15u32, type0, b7, CIC_BI_DEFAULT), CIC_BI_DEFAULT)
+                        ),
+                        b2
+                    ),
+                    b2,
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let vec_head_val = cic_mk_lam(
+        arena, 1u32, type0,
+        cic_mk_lam(
+            arena, 2u32, nat,
+            cic_mk_lam(
+                arena, 3u32, cic_mk_app2(arena, cvec_0, b1, cic_mk_app(arena, nat_succ, b0)),
+                cic_mk_app3(
+                    arena,
+                    cic_mk_app3(arena, vec_rec_10, b2, head_motive, nat_zero),
+                    head_cons_minor,
+                    cic_mk_app(arena, nat_succ, b1),
+                    b0
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let vec_head_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_DEF, CS_CONST_VEC_HEAD),
+        u32_pair(0u32, vec_head_ty),
+        u32_pair(vec_head_val, CDEF_TRANSPARENT),
+        0u64, 0u64
+    );
+    let err_vh = cic_check_decl(arena, vec_head_did);
+    if err_vh != CIC_OK { return err_vh; }
+
+    // Vec.append : ∀ (α : Type 0) (m n : Nat), Vec.{0} α m → Vec.{0} α n → Vec.{0} α (nat_add m n)
+    let vec_app_ty = cic_mk_foralle(
+        arena, 1u32, type0,
+        cic_mk_foralle(
+            arena, 2u32, nat,
+            cic_mk_foralle(
+                arena, 3u32, nat,
+                cic_mk_arrow(
+                    arena,
+                    cic_mk_app2(arena, cvec_0, b2, b1),
+                    cic_mk_arrow(
+                        arena,
+                        cic_mk_app2(arena, cvec_0, b2, b0),
+                        cic_mk_app2(arena, cvec_0, b2, cic_mk_app2(arena, nat_add, b1, b0))
+                    )
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    // Inside `λ α m n xs ys`: b4=α, b3=m, b2=n, b1=xs, b0=ys
+    // Motive: `λ k _, Vec α (nat_add k n)` -> inside 2 lams: α=b6, n=b4, k=b1
+    let app_motive = cic_mk_lam(
+        arena, 6u32, nat,
+        cic_mk_lam(
+            arena, 7u32, cic_mk_app2(arena, cvec_0, b5, b0),
+            cic_mk_app2(arena, cvec_0, b6, cic_mk_app2(arena, nat_add, b1, b4)),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    // Cons minor: `λ (k : Nat) (hd : α) (tl : Vec α k) (ih : Vec α (nat_add k n)), Vec.cons α (nat_add k n) hd ih`
+    // Inside 4 lams: α=b8, n=b6, k=b3, hd=b2, tl=b1, ih=b0
+    let app_cons_minor = cic_mk_lam(
+        arena, 8u32, nat,
+        cic_mk_lam(
+            arena, 9u32, b5,
+            cic_mk_lam(
+                arena, 10u32, cic_mk_app2(arena, cvec_0, b6, b1),
+                cic_mk_lam(
+                    arena, 11u32, cic_mk_app2(arena, cvec_0, b7, cic_mk_app2(arena, nat_add, b2, b5)),
+                    cic_mk_app(
+                        arena,
+                        cic_mk_app3(
+                            arena,
+                            vec_cons_0,
+                            cic_mk_bvar(arena, 8u32),
+                            cic_mk_app2(arena, nat_add, b3, cic_mk_bvar(arena, 6u32)),
+                            b2
+                        ),
+                        b0
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let vec_app_val = cic_mk_lam(
+        arena, 1u32, type0,
+        cic_mk_lam(
+            arena, 2u32, nat,
+            cic_mk_lam(
+                arena, 3u32, nat,
+                cic_mk_lam(
+                    arena, 4u32, cic_mk_app2(arena, cvec_0, b2, b1),
+                    cic_mk_lam(
+                        arena, 5u32, cic_mk_app2(arena, cvec_0, b3, b1),
+                        cic_mk_app3(
+                            arena,
+                            cic_mk_app3(arena, vec_rec_10, b4, app_motive, b0),
+                            app_cons_minor,
+                            b3,
+                            b1
+                        ),
+                        CIC_BI_DEFAULT
+                    ),
+                    CIC_BI_DEFAULT
+                ),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let vec_app_did = cic_env_add(
+        arena,
+        u32_pair(CDECL_DEF, CS_CONST_VEC_APPEND),
+        u32_pair(0u32, vec_app_ty),
+        u32_pair(vec_app_val, CDEF_TRANSPARENT),
+        0u64, 0u64
+    );
+    cic_check_decl(arena, vec_app_did)
+}
+
+// ============================================================================
+// Self-Verification Suite (Positive + Adversarial Negative Soundness Checks)
+// ============================================================================
+
+// Returns `0` (`CIC_OK`) iff ALL positive CIC checks pass AND ALL negative unsound
+// checks (`Type : Type`, non-positive `Bad`/`Bad2`, universe violation, universe arity,
+// ill-typed app, mismatched `Vec`/`Even` indices, disallowed large elim, fuel=0) are REJECTED!
+fn cic_verify_self_suite() -> U32 {
+    returns(r => r <= 255u32)
+    let terms_buf: Array<U32> = [];
+    let lvls_buf: Array<U32> = [];
+    let env_buf: Array<U32> = [];
+    let ht_buf: Array<U32> = [];
+    let arena = CicArena::{
+        terms: &terms_buf; lvls: &lvls_buf; env: &env_buf; ht: &ht_buf;
+    };
+    let lctx: Array<U32> = [];
+    cic_lctx_init(&lctx);
+
+    // ---- Positive Suite 1: Standard indexed inductive families & theorems ----
+    let env_err = cic_check_indexed_inductive_env(arena);
+    if env_err != CIC_OK { return 10u32 + env_err; }
+
+    let l0 = cic_lvl_zero(arena);
+    let l1 = cic_lvl_succ(arena, l0);
+    let l2 = cic_lvl_succ(arena, l1);
+    let lu = cic_lvl_param(arena, 0u32);
+    let lsu = cic_lvl_succ(arena, lu);
+    let prop = cic_mk_sort(arena, l0);
+    let type0 = cic_mk_sort(arena, l1);
+    let sort_u = cic_mk_sort(arena, lu);
+    let nat = cic_mk_ind(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32);
+    let nat_succ = cic_mk_ctor(arena, CIC_BUILTIN_NAT, 1u32, 0u32, 0u32);
+    let cfalse = cic_mk_ind(arena, CIC_BUILTIN_FALSE, 0u32, 0u32, 0u32);
+    let cand = cic_mk_ind(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32);
+    let and_intro = cic_mk_ctor(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32);
+    let ceven = cic_mk_ind(arena, CIC_BUILTIN_EVEN, 0u32, 0u32, 0u32);
+    let even_zero = cic_mk_ctor(arena, CIC_BUILTIN_EVEN, 0u32, 0u32, 0u32);
+    let even_step = cic_mk_ctor(arena, CIC_BUILTIN_EVEN, 1u32, 0u32, 0u32);
+    let cvec_0 = cic_mk_ind(arena, CIC_BUILTIN_VEC, l0, 0u32, 1u32);
+    let vec_nil_0 = cic_mk_ctor(arena, CIC_BUILTIN_VEC, 0u32, l0, cic_pack_lvl1_n(0u32, 1u32));
+    let vec_cons_0 = cic_mk_ctor(arena, CIC_BUILTIN_VEC, 1u32, l0, cic_pack_lvl1_n(0u32, 1u32));
+    let lit0 = cic_mk_lit(arena, CIC_LIT_NAT, 0u32, 0u32);
+    let lit1 = cic_mk_lit(arena, CIC_LIT_NAT, 1u32, 0u32);
+    let lit2 = cic_mk_lit(arena, CIC_LIT_NAT, 2u32, 0u32);
+    let lit3 = cic_mk_lit(arena, CIC_LIT_NAT, 3u32, 0u32);
+    let lit42 = cic_mk_lit(arena, CIC_LIT_NAT, 42u32, 0u32);
+
+    // ---- Positive Suite 2: Universe level algebra ----
+    if !cic_level_eq(arena, cic_lvl_imax(arena, lu, l0), l0) { return 30u32; }
+    if !cic_level_eq(arena, cic_lvl_imax(arena, lu, l1), cic_lvl_max(arena, lu, l1)) { return 31u32; }
+    if !cic_level_eq(arena, cic_lvl_max(arena, l0, lu), lu) { return 32u32; }
+    if !cic_level_eq(arena, cic_lvl_max(arena, lu, lu), lu) { return 33u32; }
+    if !cic_level_eq(arena, cic_lvl_max(arena, lsu, l1), cic_lvl_succ(arena, cic_lvl_max(arena, lu, l0))) { return 34u32; }
+    if cic_level_leq(arena, lsu, lu) { return 35u32; }
+    if cic_level_leq(arena, lu, l0) { return 36u32; }
+
+    // ---- Positive Suite 3: WHNF β/ζ/δ/ι/projection, η-eq, proof irrelevance ----
+    // Universe-polymorphic `poly_id.{1} Nat 42 ~> 42`
+    let pid_t0 = cic_mk_const(arena, CS_CONST_POLY_ID, l1, 0u32, 1u32);
+    let pid_42 = cic_mk_app2(arena, pid_t0, nat, lit42);
+    if cic_check_type(arena, pid_42, nat, &lctx) != CIC_OK { return 40u32; }
+    if !cic_is_def_eq(arena, pid_42, lit42, &lctx) { return 41u32; }
+
+    // ζ-reduction: `(let x : Nat := 2 in nat_add x 1) ≡ 3`
+    let nat_add = cic_mk_const(arena, CS_CONST_NAT_ADD, 0u32, 0u32, 0u32);
+    let let_expr = cic_mk_lete(arena, 1u32, nat, lit2, cic_mk_app2(arena, nat_add, cic_mk_bvar(arena, 0u32), lit1));
+    if cic_check_type(arena, let_expr, nat, &lctx) != CIC_OK { return 42u32; }
+    if !cic_is_def_eq(arena, let_expr, lit3, &lctx) { return 43u32; }
+
+    // `Vec.head Nat 0 (Vec.cons Nat 0 42 (Vec.nil Nat)) ≡ 42` via `Vec.rec` ι-reduction!
+    let vec_head = cic_mk_const(arena, CS_CONST_VEC_HEAD, 0u32, 0u32, 0u32);
+    let v_single = cic_mk_app(arena, cic_mk_app3(arena, vec_cons_0, nat, lit0, lit42), cic_mk_app(arena, vec_nil_0, nat));
+    let vh_42 = cic_mk_app3(arena, vec_head, nat, lit0, v_single);
+    if cic_check_type(arena, vh_42, nat, &lctx) != CIC_OK { return 44u32; }
+    if !cic_is_def_eq(arena, vh_42, lit42, &lctx) { return 45u32; }
+
+    // `Vec.append Nat 1 1 [42] [42] : Vec Nat 2` and ι-reduces to `[42, 42]`!
+    let vec_app = cic_mk_const(arena, CS_CONST_VEC_APPEND, 0u32, 0u32, 0u32);
+    let v_cat = cic_mk_app2(arena, cic_mk_app3(arena, vec_app, nat, lit1, lit1), v_single, v_single);
+    let v_two = cic_mk_app(arena, cic_mk_app3(arena, vec_cons_0, nat, lit1, lit42), v_single);
+    if cic_check_type(arena, v_cat, cic_mk_app2(arena, cvec_0, nat, lit2), &lctx) != CIC_OK { return 74u32; }
+    if !cic_is_def_eq(arena, v_cat, v_two, &lctx) { return 75u32; }
+
+    // `Eq.rec`, `And.rec`, `Or.rec`, and `Even.rec` ι-reduction checks!
+    let eq_refl_t0 = cic_mk_ctor(arena, CIC_BUILTIN_EQ, 0u32, l1, cic_pack_lvl1_n(0u32, 1u32));
+    let eq_rec_01 = cic_mk_rec(arena, CIC_BUILTIN_EQ, 0u32, l0, cic_pack_lvl1_n(l1, 2u32));
+    let ceq_t0 = cic_mk_ind(arena, CIC_BUILTIN_EQ, l1, 0u32, 1u32);
+    let refl_42 = cic_mk_app2(arena, eq_refl_t0, nat, lit42);
+    let eq_motive = cic_mk_lam(
+        arena, 1u32, nat,
+        cic_mk_lam(arena, 2u32, cic_mk_app3(arena, ceq_t0, nat, lit42, cic_mk_bvar(arena, 0u32)), cic_mk_app3(arena, ceq_t0, nat, lit42, lit42), CIC_BI_DEFAULT),
+        CIC_BI_DEFAULT
+    );
+    let eq_iota = cic_mk_app3(arena, cic_mk_app3(arena, eq_rec_01, nat, lit42, eq_motive), refl_42, lit42, refl_42);
+    if cic_whnf(arena, eq_iota) != refl_42 { return 76u32; }
+
+    let even_rec = cic_mk_rec(arena, CIC_BUILTIN_EVEN, 0u32, 0u32, 0u32);
+    let ev_motive = cic_mk_lam(
+        arena, 1u32, nat,
+        cic_mk_lam(arena, 2u32, cic_mk_app(arena, ceven, cic_mk_bvar(arena, 0u32)), cic_mk_app(arena, ceven, cic_mk_bvar(arena, 1u32)), CIC_BI_DEFAULT),
+        CIC_BI_DEFAULT
+    );
+    let ev_step_minor = cic_mk_lam(
+        arena, 3u32, nat,
+        cic_mk_lam(
+            arena, 4u32, cic_mk_app(arena, ceven, cic_mk_bvar(arena, 0u32)),
+            cic_mk_lam(
+                arena, 5u32, cic_mk_app(arena, ceven, cic_mk_bvar(arena, 1u32)),
+                cic_mk_app2(arena, even_step, cic_mk_bvar(arena, 2u32), cic_mk_bvar(arena, 0u32)),
+                CIC_BI_DEFAULT
+            ),
+            CIC_BI_DEFAULT
+        ),
+        CIC_BI_DEFAULT
+    );
+    let ev_iota_0 = cic_mk_app2(arena, cic_mk_app3(arena, even_rec, ev_motive, even_zero, ev_step_minor), lit0, even_zero);
+    if cic_whnf(arena, ev_iota_0) != even_zero { return 77u32; }
+    let ev2_prf = cic_mk_app2(arena, even_step, lit0, even_zero);
+    let ev_iota_2 = cic_mk_app2(arena, cic_mk_app3(arena, even_rec, ev_motive, even_zero, ev_step_minor), lit2, ev2_prf);
+    if !cic_is_def_eq(arena, ev_iota_2, ev2_prf, &lctx) { return 78u32; }
+
+    // Hash-consing + capture-avoiding de Bruijn roundtrip check
+    let hc1 = cic_mk_app(arena, nat_succ, lit42);
+    let hc2 = cic_mk_app(arena, nat_succ, lit42);
+    if hc1 != hc2 { return 79u32; }
+    let body_db = cic_mk_lam(arena, 1u32, nat, cic_mk_app(arena, nat_succ, cic_mk_bvar(arena, 1u32)), CIC_BI_DEFAULT);
+    if !cic_has_loose_bvar(arena, body_db, 0u32) { return 80u32; }
+    let f_cap = cic_lctx_fresh_id(&lctx);
+    let fv_cap = cic_mk_fvar(arena, f_cap, nat);
+    let opened_db = cic_instantiate(arena, body_db, fv_cap, 0u32);
+    if cic_has_loose_bvar(arena, opened_db, 0u32) { return 81u32; }
+    if cic_abstract(arena, opened_db, f_cap, 0u32) != body_db { return 82u32; }
+
+    // η-equivalence: `(λ x : Nat, Nat.succ x) ≡ Nat.succ`
+    let eta_succ = cic_mk_lam(arena, 1u32, nat, cic_mk_app(arena, nat_succ, cic_mk_bvar(arena, 0u32)), CIC_BI_DEFAULT);
+    if !cic_is_def_eq(arena, eta_succ, nat_succ, &lctx) { return 46u32; }
+
+    // Projection reduction, `And.rec`/`Or.rec` ι-reduction, & Proof irrelevance in `P : Prop, h1 : P, h2 : P`
+    let f_p = cic_lctx_fresh_id(&lctx);
+    let _ = cic_lctx_push(&lctx, f_p, prop, 0u32);
+    let fv_p = cic_mk_fvar(arena, f_p, prop);
+    let f_h1 = cic_lctx_fresh_id(&lctx);
+    let _ = cic_lctx_push(&lctx, f_h1, fv_p, 0u32);
+    let fv_h1 = cic_mk_fvar(arena, f_h1, fv_p);
+    let f_h2 = cic_lctx_fresh_id(&lctx);
+    let _ = cic_lctx_push(&lctx, f_h2, fv_p, 0u32);
+    let fv_h2 = cic_mk_fvar(arena, f_h2, fv_p);
+    // Proof irrelevance: `h1 ≡ h2` since both have type `P : Prop`!
+    if !cic_is_def_eq(arena, fv_h1, fv_h2, &lctx) { return 47u32; }
+    // Projection reduction: `(And.intro P P h1 h2).0 ~> h1` and `.1 ~> h2`
+    let pair_p = cic_mk_app(arena, cic_mk_app3(arena, and_intro, fv_p, fv_p, fv_h1), fv_h2);
+    let proj0 = cic_mk_proj(arena, CIC_BUILTIN_AND, 0u32, pair_p);
+    let proj1 = cic_mk_proj(arena, CIC_BUILTIN_AND, 1u32, pair_p);
+    if cic_whnf(arena, proj0) != fv_h1 { return 48u32; }
+    if cic_whnf(arena, proj1) != fv_h2 { return 49u32; }
+    // `And.rec` & `Or.rec` ι-reduction
+    let and_rec = cic_mk_rec(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32);
+    let sel_snd = cic_mk_lam(arena, 1u32, fv_p, cic_mk_lam(arena, 2u32, fv_p, cic_mk_bvar(arena, 0u32), CIC_BI_DEFAULT), CIC_BI_DEFAULT);
+    let and_iota = cic_mk_app2(arena, cic_mk_app3(arena, and_rec, fv_p, fv_p, fv_p), sel_snd, pair_p);
+    if cic_whnf(arena, and_iota) != fv_h2 { return 83u32; }
+    let or_inl = cic_mk_ctor(arena, CIC_BUILTIN_OR, 0u32, 0u32, 0u32);
+    let or_inr = cic_mk_ctor(arena, CIC_BUILTIN_OR, 1u32, 0u32, 0u32);
+    let or_rec_p = cic_mk_rec(arena, CIC_BUILTIN_OR, 0u32, l0, cic_pack_lvl1_n(0u32, 1u32));
+    let id_p = cic_mk_lam(arena, 1u32, fv_p, cic_mk_bvar(arena, 0u32), CIC_BI_DEFAULT);
+    let or_iota_l = cic_mk_app3(arena, cic_mk_app3(arena, or_rec_p, fv_p, fv_p, fv_p), id_p, id_p, cic_mk_app3(arena, or_inl, fv_p, fv_p, fv_h1));
+    let or_iota_r = cic_mk_app3(arena, cic_mk_app3(arena, or_rec_p, fv_p, fv_p, fv_p), id_p, id_p, cic_mk_app3(arena, or_inr, fv_p, fv_p, fv_h2));
+    if cic_whnf(arena, or_iota_l) != fv_h1 { return 84u32; }
+    if cic_whnf(arena, or_iota_r) != fv_h2 { return 85u32; }
+    cic_lctx_pop(&lctx);
+    cic_lctx_pop(&lctx);
+    cic_lctx_pop(&lctx);
+
+    // ---- Positive Suite 4: Erasure boundary ----
+    if !cic_is_erased_type(&lctx, arena, prop) { return 50u32; }
+    if !cic_is_erased_type(&lctx, arena, type0) { return 51u32; }
+    if !cic_is_erased_type(&lctx, arena, cic_mk_app(arena, ceven, lit2)) { return 52u32; }
+    if cic_is_erased_type(&lctx, arena, nat) { return 53u32; }
+    if cic_is_erased_type(&lctx, arena, cic_mk_app2(arena, cvec_0, nat, lit1)) { return 54u32; }
+    if cic_is_erased_type(&lctx, arena, cic_mk_arrow(arena, nat, nat)) { return 55u32; }
+
+    // ---- Negative Unsound Suite (EVERY ONE MUST BE REJECTED!) ----
+    // Neg 1: `Type 0 : Type 0` (`Sort 1 : Sort 1`) -> `CIC_ERR_UNIVERSE_CYCLE`
+    if cic_check_type(arena, type0, type0, &lctx) != CIC_ERR_UNIVERSE_CYCLE { return 60u32; }
+
+    // Neg 2: `Sort u : Sort u` -> `CIC_ERR_UNIVERSE_CYCLE`
+    if cic_check_type(arena, sort_u, sort_u, &lctx) != CIC_ERR_UNIVERSE_CYCLE { return 61u32; }
+
+    // Neg 3: `Sort 2 : Sort 1` (universe downgrade) -> `CIC_ERR_UNIVERSE_CYCLE`
+    let type1 = cic_mk_sort(arena, l2);
+    if cic_check_type(arena, type1, type0, &lctx) != CIC_ERR_UNIVERSE_CYCLE { return 62u32; }
+
+    // Neg 4: Non-positive inductive `inductive Bad | mk : (Bad → False) → Bad` -> `CIC_ERR_NON_POSITIVE`
+    let cbad = cic_mk_ind(arena, CS_IND_BAD, 0u32, 0u32, 0u32);
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CS_IND_BAD),
+        u32_pair(0u32, type0),
+        u32_pair(0u32, 0u32),
+        u32_pair(1u32, 0u32),
+        u32_pair(l1, 0u32)
+    );
+    let bad_ctor_ty = cic_mk_arrow(arena, cic_mk_arrow(arena, cbad, cfalse), cbad);
+    if cic_check_strict_positivity(arena, CS_IND_BAD, bad_ctor_ty, &lctx) != CIC_ERR_NON_POSITIVE {
+        return 63u32;
+    }
+
+    // Neg 5: Double-negative non-positive `inductive Bad2 | mk : ((Bad2 → False) → False) → Bad2`
+    let cbad2 = cic_mk_ind(arena, CS_IND_BAD2, 0u32, 0u32, 0u32);
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CS_IND_BAD2),
+        u32_pair(0u32, type0),
+        u32_pair(0u32, 0u32),
+        u32_pair(1u32, 0u32),
+        u32_pair(l1, 0u32)
+    );
+    let bad2_ctor_ty = cic_mk_arrow(arena, cic_mk_arrow(arena, cic_mk_arrow(arena, cbad2, cfalse), cfalse), cbad2);
+    if cic_check_strict_positivity(arena, CS_IND_BAD2, bad2_ctor_ty, &lctx) != CIC_ERR_NON_POSITIVE {
+        return 64u32;
+    }
+
+    // Neg 6: Constructor universe violation `inductive BigBox : Type 0 | mk : Type 0 → BigBox`
+    // (`Type 0 : Type 1`, and `2 <= 1` is FALSE -> `CIC_ERR_CTOR_UNIVERSE`)
+    let cbig = cic_mk_ind(arena, CS_IND_BIGBOX, 0u32, 0u32, 0u32);
+    let _ = cic_env_add(
+        arena,
+        u32_pair(CDECL_IND, CS_IND_BIGBOX),
+        u32_pair(0u32, type0),
+        u32_pair(0u32, 0u32),
+        u32_pair(1u32, 0u32),
+        u32_pair(l1, 0u32)
+    );
+    let big_ctor_ty = cic_mk_arrow(arena, type0, cbig);
+    if cic_check_strict_positivity(arena, CS_IND_BIGBOX, big_ctor_ty, &lctx) != CIC_ERR_CTOR_UNIVERSE {
+        return 65u32;
+    }
+
+    // Neg 7: Universe parameter arity mismatch (`poly_id` expects 1, passed 2) -> `CIC_ERR_UNIVERSE_ARITY`
+    let bad_pid = cic_mk_const(arena, CS_CONST_POLY_ID, l1, l1, 2u32);
+    if u32_low(cic_infer_type(arena, bad_pid, &lctx)) != CIC_ERR_UNIVERSE_ARITY { return 66u32; }
+
+    // Neg 8: Ill-typed application (`Nat.succ Prop`) -> `CIC_ERR_TYPE_MISMATCH`
+    let bad_app = cic_mk_app(arena, nat_succ, prop);
+    if u32_low(cic_infer_type(arena, bad_app, &lctx)) != CIC_ERR_TYPE_MISMATCH { return 67u32; }
+
+    // Neg 9: Mismatched `Vec` length index (`Vec.nil Nat : Vec Nat 1`, `v_single : Vec Nat 2`) -> `CIC_ERR_TYPE_MISMATCH`
+    let v_nil = cic_mk_app(arena, vec_nil_0, nat);
+    if cic_check_type(arena, v_nil, cic_mk_app2(arena, cvec_0, nat, lit1), &lctx) != CIC_ERR_TYPE_MISMATCH {
+        return 68u32;
+    }
+    if cic_check_type(arena, v_single, cic_mk_app2(arena, cvec_0, nat, lit2), &lctx) != CIC_ERR_TYPE_MISMATCH {
+        return 69u32;
+    }
+
+    // Neg 10: Mismatched `Even` index (`Even.zero : Even 1`, `Even.step 0 Even.zero : Even 3`) -> `CIC_ERR_TYPE_MISMATCH`
+    if cic_check_type(arena, even_zero, cic_mk_app(arena, ceven, lit1), &lctx) != CIC_ERR_TYPE_MISMATCH {
+        return 70u32;
+    }
+    let ev2_term = cic_mk_app2(arena, even_step, lit0, even_zero);
+    if cic_check_type(arena, ev2_term, cic_mk_app(arena, ceven, lit3), &lctx) != CIC_ERR_TYPE_MISMATCH {
+        return 71u32;
+    }
+
+    // Neg 11: Disallowed large elimination from `Or : Prop` into `Type 0` -> `CIC_ERR_LARGE_ELIM`
+    let bad_or_rec = cic_mk_rec(arena, CIC_BUILTIN_OR, 0u32, l1, cic_pack_lvl1_n(0u32, 1u32));
+    if u32_low(cic_infer_type(arena, bad_or_rec, &lctx)) != CIC_ERR_LARGE_ELIM { return 72u32; }
+
+    // Neg 12: Fuel exhaustion MUST fail closed (`false`)
+    if cic_is_def_eq_fuel(arena, nat, nat, &lctx, 0u32) { return 73u32; }
+
+    CIC_OK
+}
+
+// ============================================================================
+// Pure Soundness Predicates & `--prove-strict` Proof Block
+// ============================================================================
+
+local fn cic_sort_type_level(u: U32) -> U32 {
+    requires u < 1000000u32
+    returns(v => v == u + 1u32)
+    let v = u + 1u32;
+    prove v > u by linear
+    v
+}
+
+local fn cic_universe_no_cycle(u: U32) -> Bool {
+    requires u < 1000000u32
+    returns(ok => ok)
+    let v = u + 1u32;
+    prove v > u by linear
+    v != u
+}
+
+local fn cic_erased_sort_model(is_sort: Bool, is_prop_proof: Bool) -> Bool {
+    returns(r => r == (is_sort || is_prop_proof))
+    is_sort || is_prop_proof
+}
+
+proof "cic_kernel soundness invariants" {
+    // Error code schema disjointness and fail-closed range
+    prove CIC_OK == 0u32
+    prove CIC_ERR_UNIVERSE_CYCLE == 5u32 && CIC_ERR_NON_POSITIVE == 10u32
+    prove CIC_ERR_CTOR_UNIVERSE == 12u32 && CIC_ERR_LARGE_ELIM == 13u32
+    prove CIC_ERR_FUEL == 14u32 && CIC_ERR_BAD_PROJ == 15u32
+    // `Sort u : Sort (succ u)` strictly prevents `Type : Type` cycles
+    prove cic_sort_type_level(0u32) == 1u32
+    prove cic_sort_type_level(1u32) == 2u32
+    prove cic_universe_no_cycle(0u32) && cic_universe_no_cycle(1u32) && cic_universe_no_cycle(42u32)
+    // Erasure boundary: Prop, Sort u, and proofs of Prop erase; computational Type values remain
+    prove cic_erased_sort_model(true, false) && cic_erased_sort_model(false, true)
+    prove !cic_erased_sort_model(false, false)
+    // Result packing preserves error code and inferred type ID cleanly
+    prove u32_low(cic_ok_res(7u32)) == CIC_OK && u32_high(cic_ok_res(7u32)) == 7u32
+    prove u32_low(cic_err_res(CIC_ERR_UNIVERSE_CYCLE)) == CIC_ERR_UNIVERSE_CYCLE
+    prove u32_high(cic_err_res(CIC_ERR_UNIVERSE_CYCLE)) == 0u32
+    prove u32_low(cic_err_res(CIC_ERR_NON_POSITIVE)) == CIC_ERR_NON_POSITIVE
+}

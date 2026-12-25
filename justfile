@@ -750,6 +750,14 @@ tape-fuzz-smoke *args: dewtapefuzz
 check-formal-verify: dew
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
 
+# Verify the native Lean 4 frontend, bundled stdlib/lean modules, checkpoints, fail-closed negatives, and Lean <-> Dew interop.
+check-lean: dew
+    {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
+# Fast Tier 0 Lean 4 frontend & interop smoke check (< 5s).
+check-lean-smoke: dew
+    {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --smoke
+
 # Formally verify all 99 self_host/ compiler modules with `--prove-strict` across x86_64 and wasm32.
 check-self-host-prove: self-host
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only
@@ -855,6 +863,7 @@ check-tier0 checked_runtime_flags="": self-host dewlink dew dewtest
         {{ quote(just_executable()) }} check-checked-runtime {{ checked_runtime_flags }}
         {{ quote(just_executable()) }} check-proofs-fast
         {{ quote(just_executable()) }} check-formal-verify
+        {{ quote(just_executable()) }} check-lean-smoke
     ) >"$tmp_logs/fast.log" 2>&1 &
     pid_fast=$!
     rc_fast=0
@@ -1025,6 +1034,7 @@ ci-core:
     {{ quote(just_executable()) }} check-cli
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
+    {{ quote(just_executable()) }} check-lean
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
 
@@ -1034,6 +1044,7 @@ ci-release-core:
     {{ quote(just_executable()) }} check-cli
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
+    {{ quote(just_executable()) }} check-lean
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
