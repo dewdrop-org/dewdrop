@@ -1,0 +1,1239 @@
+// Direct-to-SSA Lean 4 Frontend — Layer 10:
+// Zero-AST Pattern-Match & Equation Compiler Decision-Tree Lowering.
+//
+// Lowers Lean `match e1 [, e2 ...] with | p1 [, p2 ...] => body ...` expressions
+// and equation-compiler definitions (`def f : Nat → Nat | 0 => ... | n + 1 => ...`)
+// directly into SSA `OP_BRANCH` / `OP_BLOCK` / `OP_EDGE` / `OP_PHI` rows on `tape`
+// with zero intermediate AST allocations.
+//
+// Layer 10 purity: depends only on `00_schema/*` and `10_frontend/*`.
+
+local const LM_MAX_SCRUTS: U32 = 8u32
+local const LM_MAX_ARMS: U32 = 128u32
+local const LM_MAX_DEPTH: U32 = 32u32
+
+// Deferred arm binding record (5 words):
+//   [name_start, name_end, base_row, slot_info, field_ty]
+// When `slot_info == U32_MAX`, `base_row` is already the materialized SSA value.
+// Otherwise, `slot_info` encodes `slot_offset | (boxed ? 512 : 0)` to project
+// safely inside the arm's guarded `OP_BLOCK` (never before the variant tag test).
+local const LM_BIND_STRIDE: U32 = 5u32
+local const LM_BIND_DIRECT: U32 = U32_MAX
+
+// Coverage tags returned in the high word of `lm_lower_pattern`:
+local const LM_COV_PARTIAL: U32 = 0u32
+local const LM_COV_UNCOND: U32 = 1u32
+local const LM_COV_ZERO_OR_FALSE: U32 = 2u32
+local const LM_COV_SUCC_OR_TRUE: U32 = 3u32
+local const LM_COV_ENUM_BASE: U32 = 16u32
+
+// ============================================================================
+// Scanning & Boundary Helpers
+// ============================================================================
+
+local fn lm_is_decl_boundary_kw(kw: U32) -> Bool {
+    returns(ok => !ok || kw != LKW_NONE)
+    kw == LKW_THEOREM || kw == LKW_LEMMA || kw == LKW_DEF || kw == LKW_ABBREV ||
+        kw == LKW_EXAMPLE || kw == LKW_INDUCTIVE || kw == LKW_STRUCTURE ||
+        kw == LKW_WHERE || kw == LKW_NAMESPACE || kw == LKW_SECTION ||
+        kw == LKW_END || kw == LKW_OPEN || kw == LKW_VARIABLE ||
+        kw == LKW_UNIVERSE || kw == LKW_IMPORT || kw == LKW_PRIVATE ||
+        kw == LKW_PROTECTED || kw == LKW_AXIOM || kw == LKW_NONCOMPUTABLE ||
+        kw == LKW_PARTIAL || kw == LKW_UNSAFE || kw == LKW_MUTUAL ||
+        kw == LKW_TERMINATION_BY || kw == LKW_DECREASING_BY ||
+        kw == LKW_CLASS || kw == LKW_INSTANCE || kw == LKW_DERIVING ||
+        kw == LKW_ATTRIBUTE || kw == LKW_SET_OPTION
+}
+
+local fn lm_skip_delim(tok: U64, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    let op = lean_op_id(tok);
+    var res = u32_high(tok);
+    if op == LOP_LPAREN { res = lean_skip_balanced(tok, limit, 40u32, 41u32); }
+    else if op == LOP_LBRACKET { res = lean_skip_balanced(tok, limit, 91u32, 93u32); }
+    else if op == LOP_LBRACE { res = lean_skip_balanced(tok, limit, 123u32, 125u32); }
+    else if op == LOP_LANGLE { res = lean_skip_balanced_angle(tok, limit); }
+    if res > limit { limit } else { res }
+}
+
+local fn lm_find_with_pos(pos: U32, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    if pos >= limit { return limit; }
+    var cur = pos;
+    while cur < limit {
+        invariant cur <= limit
+        decreases limit - cur
+        let tok = lean_scan(cur, limit);
+        if lean_tok_is_empty(tok) { return limit; }
+        let kw = lean_keyword_id(tok);
+        if kw == LKW_WITH {
+            let ts = u32_low(tok);
+            return if ts > limit { limit } else { ts };
+        }
+        let next = lm_skip_delim(tok, limit);
+        if next <= cur || next > limit { return limit; }
+        cur = next;
+    }
+    limit
+}
+
+local fn lm_find_fat_arrow(pos: U32, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    if pos >= limit { return limit; }
+    var cur = pos;
+    while cur < limit {
+        invariant cur <= limit
+        decreases limit - cur
+        let tok = lean_scan(cur, limit);
+        if lean_tok_is_empty(tok) { return limit; }
+        if lean_op_id(tok) == LOP_FAT_ARROW {
+            let ts = u32_low(tok);
+            return if ts > limit { limit } else { ts };
+        }
+        let next = lm_skip_delim(tok, limit);
+        if next <= cur || next > limit { return limit; }
+        cur = next;
+    }
+    limit
+}
+
+local fn lm_find_comma_or_end(pos: U32, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    if pos >= limit { return limit; }
+    var cur = pos;
+    while cur < limit {
+        invariant cur <= limit
+        decreases limit - cur
+        let tok = lean_scan(cur, limit);
+        if lean_tok_is_empty(tok) { return limit; }
+        if lean_op_id(tok) == LOP_COMMA {
+            let ts = u32_low(tok);
+            return if ts > limit { limit } else { ts };
+        }
+        let next = lm_skip_delim(tok, limit);
+        if next <= cur || next > limit { return limit; }
+        cur = next;
+    }
+    limit
+}
+
+local fn lm_count_arm_pats(pat_start: U32, pat_end: U32) -> U32 {
+    returns(c => c <= LM_MAX_SCRUTS + 1u32)
+    if pat_start >= pat_end { return 0u32; }
+    var count = 1u32;
+    var cur = pat_start;
+    while cur < pat_end && count <= LM_MAX_SCRUTS {
+        invariant cur <= pat_end
+        invariant count <= LM_MAX_SCRUTS + 1u32
+        decreases pat_end - cur
+        let tok = lean_scan(cur, pat_end);
+        if lean_tok_is_empty(tok) { break; }
+        if lean_op_id(tok) == LOP_COMMA {
+            count = count + 1u32;
+        }
+        let next = lm_skip_delim(tok, pat_end);
+        if next <= cur || next > pat_end { break; }
+        cur = next;
+    }
+    if count > LM_MAX_SCRUTS + 1u32 { LM_MAX_SCRUTS + 1u32 } else { count }
+}
+
+// Find the end of an arm body starting at `body_start`, respecting nested `match`
+// expressions and offside column alignment `bar_col` of the enclosing match's `|`.
+local fn lm_find_arm_body_end(
+    body_start: U32,
+    limit: U32,
+    file_start: U32,
+    bar_col: U32
+) -> U32 {
+    returns(r => r <= limit)
+    if body_start >= limit { return limit; }
+    var cur = body_start;
+    var prev_end = body_start;
+    var nested_match = 0u32;
+    while cur < limit {
+        invariant cur <= limit
+        decreases limit - cur
+        let tok = lean_scan(cur, limit);
+        if lean_tok_is_empty(tok) { return limit; }
+        let raw_ts = u32_low(tok);
+        let ts = if raw_ts > limit { limit } else { raw_ts };
+        let te = u32_high(tok);
+        let op = lean_op_id(tok);
+        let kw = lean_keyword_id(tok);
+        let on_new_line = ts > prev_end && lean_has_newline_between(prev_end, ts);
+        let col = if on_new_line { lean_line_col(file_start, ts) } else { 0u32 };
+
+        if op == LOP_RPAREN || op == LOP_RBRACKET || op == LOP_RBRACE || op == LOP_RANGLE {
+            return ts;
+        }
+        if op == LOP_PIPE {
+            if nested_match == 0u32 {
+                return ts;
+            }
+            if on_new_line && col <= bar_col {
+                return ts;
+            }
+        }
+        if on_new_line && col <= bar_col {
+            if lm_is_decl_boundary_kw(kw) || lean_tok_kind(tok) == LTOK_COMMAND || op == LOP_AT {
+                return ts;
+            }
+        }
+        if kw == LKW_TERMINATION_BY || kw == LKW_DECREASING_BY || kw == LKW_WHERE {
+            if on_new_line { return ts; }
+        }
+        if kw == LKW_MATCH {
+            nested_match = nested_match + 1u32;
+        }
+        let next = lm_skip_delim(tok, limit);
+        if next <= cur || next > limit { return limit; }
+        prev_end = next;
+        cur = next;
+    }
+    limit
+}
+
+// ============================================================================
+// SSA Comparison, Arithmetic, and Literal Helpers
+// ============================================================================
+
+local fn lm_emit_eq(tape: Words, lhs: U32, rhs: U32) -> U32 {
+    let ty = tape[lhs + 6];
+    let is_math = proof_is_math_type(ty);
+    if is_math {
+        prove is_math
+        return value_node(tape, OP_MATH_EQ, lhs, rhs, TY_BOOL);
+    }
+    lower_operation(tape, 256u32, lhs, rhs)
+}
+
+local fn lm_emit_ge(tape: Words, lhs: U32, rhs: U32) -> U32 {
+    let ty = tape[lhs + 6];
+    let is_math = proof_is_math_int_ty(ty);
+    if is_math {
+        prove is_math
+        return value_node(tape, OP_MATH_GE, lhs, rhs, TY_BOOL);
+    }
+    lower_operation(tape, 261u32, lhs, rhs)
+}
+
+local fn lm_emit_sub(tape: Words, lhs: U32, rhs: U32) -> U32 {
+    let ty = tape[lhs + 6];
+    if ty == TY_MATH_NAT {
+        prove ty == TY_MATH_NAT
+        return value_node(tape, OP_MATH_NAT_SUB, lhs, rhs, TY_MATH_NAT);
+    }
+    if ty == TY_MATH_INT {
+        prove ty == TY_MATH_INT
+        return value_node(tape, OP_MATH_SUB, lhs, rhs, TY_MATH_INT);
+    }
+    lower_operation(tape, 45u32, lhs, rhs)
+}
+
+local fn lm_emit_and(tape: Words, a: U32, b: U32) -> U32 {
+    if a == 0u32 {
+        prove a == 0u32
+        return b;
+    }
+    if b == 0u32 {
+        prove b == 0u32
+        return a;
+    }
+    lower_operation(tape, 38u32, a, b)
+}
+
+local fn lm_emit_int_const(tape: Words, val: U64, neg: Bool, ty: U32) -> U32 {
+    let is_math = proof_is_math_int_ty(ty);
+    if is_math {
+        prove is_math
+        return lean_emit_math_const(tape, val, neg, ty);
+    }
+    let eff_val = if neg { 0u64 - val } else { val };
+    lean_emit_scalar_const(tape, eff_val, ty)
+}
+
+local fn lm_is_wildcard(tok: U64) -> Bool {
+    returns(ok => !ok || u32_low(tok) < u32_high(tok))
+    if u32_low(tok) >= u32_high(tok) { return false; }
+    lean_tok_is1(tok, 95u32)
+}
+
+local fn lm_parse_char_val(tok: U64) -> U64 {
+    returns(v => v <= 0x10FFFFu64)
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    if e < s + 3u32 { return 0u64; }
+    let b1 = source_byte(s + 1u32);
+    if b1 == 92u32 && s + 3u32 < e { // '\\'
+        let esc = source_byte(s + 2u32);
+        if esc == 'n' { return 10u64; }
+        if esc == 'r' { return 13u64; }
+        if esc == 't' { return 9u64; }
+        if esc == '0' { return 0u64; }
+        if esc == '\\' { return 92u64; }
+        if esc == '\'' { return 39u64; }
+        if esc == '"' { return 34u64; }
+        if esc > 0x10FFFFu32 { return 0u64; }
+        return u64_from_u32(esc);
+    }
+    let dec = lean_utf8_decode(s + 1u32, e - 1u32);
+    let cp = u32_low(dec);
+    if cp > 0x10FFFFu32 { return 0u64; }
+    u64_from_u32(cp)
+}
+
+// ============================================================================
+// Enum / Struct / Tuple Projection & Tag-Test Helpers
+// ============================================================================
+
+local fn lm_last_dot_pos(s: U32, e: U32) -> U32 {
+    returns(r => r <= e)
+    if s >= e { return e; }
+    let len = e - s;
+    var rem = len;
+    while rem > 0u32 {
+        invariant rem <= len
+        decreases rem
+        rem = rem - 1u32;
+        let pos = s + rem;
+        if pos <= e && source_byte(pos) == 46u32 {
+            return pos;
+        }
+    }
+    e
+}
+
+local fn lm_find_enum_variant(module: Words, shape: U32, s: U32, e: U32) -> U32 {
+    if s >= e { return 0u32; }
+    let direct = declared_variant(module, shape, s, e);
+    if direct != 0u32 {
+        prove direct != 0u32
+        return direct;
+    }
+    let dot = lm_last_dot_pos(s, e);
+    if dot < e && dot + 1u32 < e {
+        return declared_variant(module, shape, dot + 1u32, e);
+    }
+    0u32
+}
+
+local fn lm_is_nat_zero_name(s: U32, e: U32) -> Bool {
+    returns(ok => !ok || s < e)
+    if s >= e { return false; }
+    let tok = u32_pair(s, e);
+    feature_word(tok, "zero") || feature_word(tok, "Nat.zero")
+}
+
+local fn lm_is_nat_succ_name(s: U32, e: U32) -> Bool {
+    returns(ok => !ok || s < e)
+    if s >= e { return false; }
+    let tok = u32_pair(s, e);
+    feature_word(tok, "succ") || feature_word(tok, "Nat.succ")
+}
+
+local fn lm_emit_variant_tag_check(module: Words, tape: Words, scrut: U32, variant: U32) -> U32 {
+    let ty = tape[scrut + 6];
+    let shape = ty - TY_NOMINAL_BASE;
+    let tag = module[variant + 5];
+    if is_newtype(module, ty) {
+        prove ty >= TY_NOMINAL_BASE
+        return 0u32;
+    }
+    if is_unit_enum_type(module, ty) {
+        let raw = rebrand_value(tape, scrut, TY_U32);
+        let tag_c = constant_node(tape, TY_U32, u32_pair(tag, 0u32));
+        return lower_operation(tape, 256u32, raw, tag_c);
+    }
+    if is_niche_zero_type(module, ty) {
+        let repr = repr_type(module, ty);
+        let cmp_ty = if fnptr_type(repr) { target_usize_type(module) } else { repr };
+        let raw = rebrand_value(tape, scrut, cmp_ty);
+        let zero = constant_node(tape, cmp_ty, 0u64);
+        let op = if tag == niche_zero_empty_tag(module, shape) { 256u32 } else { 257u32 };
+        return lower_operation(tape, op, raw, zero);
+    }
+    let actual_tag = read_inline_member_typed(module, tape, scrut, 0u32, TY_U32, OP_DEFERRED_LOAD);
+    let tag_c = constant_node(tape, TY_U32, u32_pair(tag, 0u32));
+    lower_operation(tape, 256u32, actual_tag, tag_c)
+}
+
+local fn lm_project_slot(module: Words, tape: Words, base_row: U32, slot_info: U32, fty: U32) -> U32 {
+    if slot_info == LM_BIND_DIRECT {
+        prove slot_info == LM_BIND_DIRECT
+        return base_row;
+    }
+    let base_ty = tape[base_row + 6];
+    if nominal_type(base_ty) && is_newtype(module, base_ty) {
+        return rebrand_value(tape, base_row, fty);
+    }
+    if nominal_type(base_ty) && is_niche_zero_type(module, base_ty) {
+        return rebrand_value(tape, base_row, fty);
+    }
+    let pos = slot_info & 511u32;
+    if (slot_info & 512u32) != 0u32 {
+        return read_boxed_member(tape, base_row, pos, fty, OP_DEFERRED_LOAD);
+    }
+    read_inline_member_typed(module, tape, base_row, pos, fty, OP_DEFERRED_LOAD)
+}
+
+local fn lm_push_bind(binds: Words, name_span: U64, base_row: U32, slot_info: U32, fty: U32) -> Unit {
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    prove u32_low(name_span) == ns && u32_high(name_span) == ne
+    binds.push(ns);
+    binds.push(ne);
+    binds.push(base_row);
+    binds.push(slot_info);
+    binds.push(fty);
+}
+
+local fn lm_materialize_binds(module: Words, tape: Words, binds: Words) -> Unit {
+    let blen = binds.length;
+    var i = 0u32;
+    while blen - i >= LM_BIND_STRIDE {
+        invariant i <= blen
+        decreases blen - i
+        let ns = binds[i];
+        let ne = binds[i + 1u32];
+        let base_row = binds[i + 2u32];
+        let slot_info = binds[i + 3u32];
+        let fty = binds[i + 4u32];
+        if ns < ne {
+            let val = lm_project_slot(module, tape, base_row, slot_info, fty);
+            let _ = bind_scalar(tape, module, ns, ne, val);
+        }
+        i = i + LM_BIND_STRIDE;
+    }
+}
+
+// ============================================================================
+// Single Pattern Lowering (Zero AST)
+// ============================================================================
+
+// Check if `[inner_start, inner_end)` contains a depth-0 comma (tuple vs grouping parens).
+local fn lm_has_depth0_comma(inner_start: U32, inner_end: U32) -> Bool {
+    if inner_start >= inner_end { return false; }
+    var cur = inner_start;
+    while cur < inner_end {
+        invariant cur <= inner_end
+        decreases inner_end - cur
+        let tok = lean_scan(cur, inner_end);
+        if lean_tok_is_empty(tok) { return false; }
+        if lean_op_id(tok) == LOP_COMMA { return true; }
+        let next = lm_skip_delim(tok, inner_end);
+        if next <= cur || next > inner_end { return false; }
+        cur = next;
+    }
+    false
+}
+
+// Split a positional constructor argument list (`arg0 arg1 ...` in Lean) into one
+// atomic pattern span `[arg_start, arg_end)`.
+local fn lm_scan_atomic_pat_end(pos: U32, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    if pos >= limit { return limit; }
+    let tok = lean_scan(pos, limit);
+    if lean_tok_is_empty(tok) { return limit; }
+    let op = lean_op_id(tok);
+    if op == LOP_LPAREN || op == LOP_LBRACKET || op == LOP_LBRACE || op == LOP_LANGLE {
+        let res = lm_skip_delim(tok, limit);
+        return if res > limit { limit } else { res };
+    }
+    if op == LOP_DOT {
+        let ctor = lean_scan(u32_high(tok), limit);
+        if !lean_tok_is_empty(ctor) {
+            let ce = u32_high(ctor);
+            return if ce > limit { limit } else { ce };
+        }
+    }
+    if op == LOP_SUB {
+        let num = lean_scan(u32_high(tok), limit);
+        if !lean_tok_is_empty(num) {
+            let ne = u32_high(num);
+            return if ne > limit { limit } else { ne };
+        }
+    }
+    let te = u32_high(tok);
+    if te > limit { limit } else { te }
+}
+
+// Lower a tuple / anonymous constructor pattern `p0, p1, ...` inside `[inner_s, inner_e)`
+// against a tuple, struct, or 1-variant enum scrutinee.
+local recursive fn lm_lower_tuple_or_anon(
+    bounds: U64,
+    scrut_row: U32,
+    module: Words,
+    tape: Words,
+    binds: Words,
+    depth: U32
+) -> U64 {
+    let inner_s = u32_low(bounds);
+    let inner_e = u32_high(bounds);
+    if depth >= LM_MAX_DEPTH { return expression_error(inner_s); }
+    let ty = tape[scrut_row + 6];
+    let is_tup = tuple_type(ty);
+    var fields_base = 0u32;
+    var field_count = 0u32;
+    if is_tup {
+        field_count = tuple_count(module, ty);
+    } else if nominal_type(ty) {
+        let shape = ty - TY_NOMINAL_BASE;
+        let sk = module[shape + MOD_FN_KIND];
+        if sk == MOD_KIND_STRUCT {
+            fields_base = module[shape + 8];
+            field_count = module[shape + MOD_FN_ARITY];
+        } else if sk == MOD_KIND_ENUM && module[shape + MOD_FN_ARITY] == 1u32 {
+            let v0 = module[shape + 8];
+            fields_base = v0 + 6u32;
+            field_count = module[v0 + VARIANT_FIELD_COUNT];
+        } else {
+            return expression_error(inner_s);
+        }
+    } else {
+        return expression_error(inner_s);
+    }
+    prove depth < LM_MAX_DEPTH
+
+    var cur = if inner_s <= inner_e { inner_s } else { inner_e };
+    var idx = 0u32;
+    var slot_off = 0u32;
+    var guard_row = 0u32;
+    var all_uncond = true;
+    while cur < inner_e && idx < field_count {
+        invariant cur <= inner_e
+        invariant idx <= field_count
+        decreases inner_e - cur
+        let comma_pos = lm_find_comma_or_end(cur, inner_e);
+        var elem_ty = 0u32;
+        var elem_slot = 0u32;
+        if is_tup {
+            elem_ty = tuple_element(module, ty, idx);
+            elem_slot = slot_off;
+            slot_off = slot_off + inline_field_words(module, elem_ty);
+        } else {
+            let desc = fields_base + idx * 4u32;
+            elem_ty = module[desc + 2u32];
+            elem_slot = module[desc + 3u32];
+        }
+        let elem_val = lm_project_slot(module, tape, scrut_row, elem_slot, elem_ty);
+        let sub = lm_lower_pattern(u32_pair(cur, comma_pos), elem_val, module, tape, binds, depth + 1u32);
+        if u32_high(sub) == U32_MAX { return sub; }
+        let sg = u32_low(sub);
+        if sg != 0u32 {
+            guard_row = lm_emit_and(tape, guard_row, sg);
+            all_uncond = false;
+        }
+        idx = idx + 1u32;
+        if comma_pos >= inner_e { break; }
+        let comma_tok = lean_scan(comma_pos, inner_e);
+        let next = u32_high(comma_tok);
+        if next <= cur || next > inner_e { break; }
+        cur = next;
+    }
+    let cov = if all_uncond { LM_COV_UNCOND } else { LM_COV_PARTIAL };
+    u32_pair(guard_row, cov)
+}
+
+// Lower enum constructor payload arguments starting at `args_pos` up to `pat_end`.
+// Guarded by `tag_cond` so payload loads NEVER execute when the tag does not match.
+local recursive fn lm_lower_ctor_payload(
+    bounds: U64,
+    scrut_variant: U64,
+    tag_cond: U32,
+    module: Words,
+    tape: Words,
+    binds: Words
+) -> U64 {
+    let args_pos = u32_low(bounds);
+    let pat_end = u32_high(bounds);
+    let scrut_row = u32_low(scrut_variant);
+    let variant = u32_high(scrut_variant);
+    let fcount = module[variant + VARIANT_FIELD_COUNT];
+    let tag = module[variant + 5u32];
+    let base_cov = LM_COV_ENUM_BASE + tag;
+    if fcount == 0u32 {
+        prove fcount == 0u32
+        return u32_pair(tag_cond, base_cov);
+    }
+
+    // Check if arguments are simple wildcards/identifiers (fast path: zero speculative loads).
+    var scan_cur = args_pos;
+    var simple_all = true;
+    let arg_starts: Array<U32> = [];
+    let arg_ends: Array<U32> = [];
+    let first_tok = lean_scan(scan_cur, pat_end);
+    // Support parenthesized multi-arg syntax `Ctor(a, b)` in addition to Lean `Ctor a b`.
+    if fcount > 1u32 && lean_op_id(first_tok) == LOP_LPAREN {
+        let close_p = lean_skip_balanced(first_tok, pat_end, 40u32, 41u32);
+        if close_p > u32_high(first_tok) && lm_has_depth0_comma(u32_high(first_tok), close_p - 1u32) {
+            let plim = close_p - 1u32;
+            let pcur0 = u32_high(first_tok);
+            var pcur = if pcur0 <= plim { pcur0 } else { plim };
+            while pcur < plim && arg_starts.length < fcount {
+                invariant pcur <= plim
+                decreases plim - pcur
+                let cp = lm_find_comma_or_end(pcur, plim);
+                arg_starts.push(pcur);
+                arg_ends.push(cp);
+                let t0 = lean_scan(pcur, cp);
+                let t1 = lean_scan(u32_high(t0), cp);
+                let is_simple = !lean_tok_is_empty(t0) && lean_tok_is_empty(t1) &&
+                    (lm_is_wildcard(t0) || lean_tok_is_ident(t0));
+                if !is_simple { simple_all = false; }
+                if cp >= plim { break; }
+                let ct = lean_scan(cp, plim);
+                let nxt = u32_high(ct);
+                if nxt <= pcur || nxt > plim { break; }
+                pcur = nxt;
+            }
+        }
+    }
+    if arg_starts.length == 0u32 {
+        var acur = if args_pos <= pat_end { args_pos } else { pat_end };
+        while acur < pat_end && arg_starts.length < fcount {
+            invariant acur <= pat_end
+            decreases pat_end - acur
+            let t0 = lean_scan(acur, pat_end);
+            if lean_tok_is_empty(t0) { break; }
+            let aend = lm_scan_atomic_pat_end(acur, pat_end);
+            if aend <= acur || aend > pat_end { break; }
+            arg_starts.push(u32_low(t0));
+            arg_ends.push(aend);
+            let is_simple = u32_high(t0) == aend && (lm_is_wildcard(t0) || lean_tok_is_ident(t0));
+            if !is_simple { simple_all = false; }
+            acur = aend;
+        }
+    }
+
+    let n_args = arg_starts.length;
+    let fields_base = variant + 6u32;
+    if simple_all {
+        var i = 0u32;
+        while i < n_args && i < fcount {
+            invariant i <= n_args
+            decreases n_args - i
+            let t0 = lean_scan(arg_starts[i], arg_ends[i]);
+            if !lm_is_wildcard(t0) && lean_tok_is_ident(t0) {
+                let desc = fields_base + i * 4u32;
+                let fty = module[desc + 2u32];
+                let fslot = module[desc + 3u32];
+                lm_push_bind(binds, t0, scrut_row, fslot, fty);
+            }
+            i = i + 1u32;
+        }
+        return u32_pair(tag_cond, base_cov);
+    }
+
+    // Complex nested payload patterns: guard payload reads behind `OP_BRANCH(tag_cond)`!
+    let pre_region = tape[3];
+    var branch_row = 0u32;
+    if tag_cond != 0u32 {
+        tape[6] = tape[6] | TAPE_FLAG_CONTROL;
+        branch_row = value_node(tape, OP_BRANCH, tag_cond, 0u32, 0u32);
+        tape[branch_row + 2] = begin_region(tape);
+    }
+    var sub_guard = 0u32;
+    var i = 0u32;
+    while i < n_args && i < fcount {
+        invariant i <= n_args
+        decreases n_args - i
+        let desc = fields_base + i * 4u32;
+        let fty = module[desc + 2u32];
+        let fslot = module[desc + 3u32];
+        let fval = lm_project_slot(module, tape, scrut_row, fslot, fty);
+        let sub = lm_lower_pattern(u32_pair(arg_starts[i], arg_ends[i]), fval, module, tape, binds, 1u32);
+        if u32_high(sub) == U32_MAX { return sub; }
+        let sg = u32_low(sub);
+        if sg != 0u32 { sub_guard = lm_emit_and(tape, sub_guard, sg); }
+        i = i + 1u32;
+    }
+    if tag_cond == 0u32 {
+        return u32_pair(sub_guard, if sub_guard == 0u32 { base_cov } else { LM_COV_PARTIAL });
+    }
+    if sub_guard == 0u32 {
+        // All sub-patterns turned out irrefutable; keep tag_cond as the branch test.
+        let yes_t = constant_node(tape, TY_BOOL, 1u64);
+        let yes_e = value_node(tape, OP_EDGE, yes_t, 0u32, 0u32);
+        tape[branch_row + 6] = begin_region(tape);
+        let no_f = constant_node(tape, TY_BOOL, 0u64);
+        let no_e = value_node(tape, OP_EDGE, no_f, 0u32, 0u32);
+        let joined = join_edges(tape, yes_e, no_e, TY_BOOL, 0u32);
+        return u32_pair(joined, base_cov);
+    }
+    let yes_e = value_node(tape, OP_EDGE, sub_guard, 0u32, 0u32);
+    tape[branch_row + 6] = begin_region(tape);
+    let no_e = value_node(tape, OP_EDGE, constant_node(tape, TY_BOOL, 0u64), 0u32, 0u32);
+    let joined = join_edges(tape, yes_e, no_e, TY_BOOL, 0u32);
+    let _ = pre_region;
+    u32_pair(joined, LM_COV_PARTIAL)
+}
+
+// Lower one Lean pattern in `[pat_start, pat_end)` against `scrut_row`.
+// Returns `u32_pair(guard_row, cov_tag)` or `expression_error(err_pos)`.
+local recursive fn lm_lower_pattern(
+    bounds: U64,
+    scrut_row: U32,
+    module: Words,
+    tape: Words,
+    binds: Words,
+    depth: U32
+) -> U64 {
+    let pat_start = u32_low(bounds);
+    let pat_end = u32_high(bounds);
+    if depth >= LM_MAX_DEPTH { return expression_error(pat_start); }
+    let tok = lean_scan(pat_start, pat_end);
+    if lean_tok_is_empty(tok) { return u32_pair(0u32, LM_COV_UNCOND); }
+    prove depth < LM_MAX_DEPTH
+
+    let ts = u32_low(tok);
+    let te = u32_high(tok);
+    let op = lean_op_id(tok);
+    let kw = lean_keyword_id(tok);
+    let kind = lean_tok_kind(tok);
+    let scrut_ty = tape[scrut_row + 6];
+
+    // 1. Parenthesized `(p)` or tuple `(p1, p2, ...)`
+    if op == LOP_LPAREN {
+        let close_p = lean_skip_balanced(tok, pat_end, 40u32, 41u32);
+        if close_p <= te { return expression_error(ts); }
+        let inner_end = close_p - 1u32;
+        if lm_has_depth0_comma(te, inner_end) {
+            return lm_lower_tuple_or_anon(u32_pair(te, inner_end), scrut_row, module, tape, binds, depth + 1u32);
+        }
+        return lm_lower_pattern(u32_pair(te, inner_end), scrut_row, module, tape, binds, depth + 1u32);
+    }
+
+    // 2. Anonymous constructor `⟨p1, p2, ...⟩`
+    if op == LOP_LANGLE {
+        let close_p = lean_skip_balanced_angle(tok, pat_end);
+        if close_p <= te { return expression_error(ts); }
+        // `⟩` is 3 UTF-8 bytes (0xE2 0x9F 0xA9)
+        let inner_end = if close_p >= 3u32 { close_p - 3u32 } else { te };
+        return lm_lower_tuple_or_anon(u32_pair(te, inner_end), scrut_row, module, tape, binds, depth + 1u32);
+    }
+
+    // 3. Boolean literals `true` / `false`
+    if kw == LKW_TRUE || kw == LKW_FALSE {
+        let is_t = kw == LKW_TRUE;
+        let lit = constant_node(tape, TY_BOOL, if is_t { 1u64 } else { 0u64 });
+        let cmp = lm_emit_eq(tape, scrut_row, lit);
+        let cov = if is_t { LM_COV_SUCC_OR_TRUE } else { LM_COV_ZERO_OR_FALSE };
+        return u32_pair(cmp, cov);
+    }
+
+    // 4. Char literal `'a'`
+    if kind == LTOK_CHAR {
+        let ch_val = lm_parse_char_val(tok);
+        let lit = lm_emit_int_const(tape, ch_val, false, scrut_ty);
+        return u32_pair(lm_emit_eq(tape, scrut_row, lit), LM_COV_PARTIAL);
+    }
+
+    // 5. Negative integer literal `-k`
+    if op == LOP_SUB {
+        let num_tok = lean_scan(te, pat_end);
+        if lean_tok_kind(num_tok) != LTOK_INT { return expression_error(ts); }
+        let val = lean_parse_nat_lit(num_tok);
+        let lit = lm_emit_int_const(tape, val, true, scrut_ty);
+        return u32_pair(lm_emit_eq(tape, scrut_row, lit), LM_COV_PARTIAL);
+    }
+
+    // 6. Integer literal `k` OR `k + n` successor pattern
+    if kind == LTOK_INT {
+        let val = lean_parse_nat_lit(tok);
+        let next_tok = lean_scan(te, pat_end);
+        if !lean_tok_is_empty(next_tok) && lean_op_id(next_tok) == LOP_ADD {
+            let rhs_tok = lean_scan(u32_high(next_tok), pat_end);
+            if !lean_tok_is_empty(rhs_tok) && (lm_is_wildcard(rhs_tok) || lean_tok_is_ident(rhs_tok)) {
+                let k_node = lm_emit_int_const(tape, val, false, scrut_ty);
+                let guard_row = lm_emit_ge(tape, scrut_row, k_node);
+                let pred = lm_emit_sub(tape, scrut_row, k_node);
+                if !lm_is_wildcard(rhs_tok) {
+                    lm_push_bind(binds, rhs_tok, pred, LM_BIND_DIRECT, scrut_ty);
+                }
+                let cov = if val == 1u64 { LM_COV_SUCC_OR_TRUE } else { LM_COV_PARTIAL };
+                return u32_pair(guard_row, cov);
+            }
+        }
+        let lit = lm_emit_int_const(tape, val, false, scrut_ty);
+        let cov = if val == 0u64 { LM_COV_ZERO_OR_FALSE } else { LM_COV_PARTIAL };
+        return u32_pair(lm_emit_eq(tape, scrut_row, lit), cov);
+    }
+
+    // 7. Leading-dot constructor `.ctor args...` (enum constructor or `.zero` / `.succ n` on Nat)
+    if op == LOP_DOT {
+        let ctor_tok = lean_scan(te, pat_end);
+        if lean_tok_is_empty(ctor_tok) { return expression_error(ts); }
+        let cs = u32_low(ctor_tok);
+        let ce = u32_high(ctor_tok);
+        if proof_is_math_int_ty(scrut_ty) || integer_type(scrut_ty) {
+            if lm_is_nat_zero_name(cs, ce) {
+                let z = lm_emit_int_const(tape, 0u64, false, scrut_ty);
+                return u32_pair(lm_emit_eq(tape, scrut_row, z), LM_COV_ZERO_OR_FALSE);
+            }
+            if lm_is_nat_succ_name(cs, ce) {
+                let one = lm_emit_int_const(tape, 1u64, false, scrut_ty);
+                let g = lm_emit_ge(tape, scrut_row, one);
+                let pred = lm_emit_sub(tape, scrut_row, one);
+                let sub = lm_lower_pattern(u32_pair(ce, pat_end), pred, module, tape, binds, depth + 1u32);
+                if u32_high(sub) == U32_MAX { return sub; }
+                let sg = u32_low(sub);
+                let cov = if sg == 0u32 { LM_COV_SUCC_OR_TRUE } else { LM_COV_PARTIAL };
+                return u32_pair(lm_emit_and(tape, g, sg), cov);
+            }
+        }
+        if nominal_type(scrut_ty) {
+            let shape = scrut_ty - TY_NOMINAL_BASE;
+            if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
+                let variant = lm_find_enum_variant(module, shape, cs, ce);
+                if variant == 0u32 { return expression_error(cs); }
+                let tag_cond = lm_emit_variant_tag_check(module, tape, scrut_row, variant);
+                return lm_lower_ctor_payload(u32_pair(ce, pat_end), u32_pair(scrut_row, variant), tag_cond, module, tape, binds);
+            }
+        }
+        return expression_error(cs);
+    }
+
+    // 8. Check `Nat.zero` / `Nat.succ p` / `n + k` / `_ + k` on Nat or integer types
+    if lm_is_wildcard(tok) || lean_tok_is_ident(tok) {
+        // Check `x@pat` as-pattern
+        let peek = lean_scan(te, pat_end);
+        if !lean_tok_is_empty(peek) && lean_op_id(peek) == LOP_AT {
+            if !lm_is_wildcard(tok) {
+                lm_push_bind(binds, tok, scrut_row, LM_BIND_DIRECT, scrut_ty);
+            }
+            return lm_lower_pattern(u32_pair(u32_high(peek), pat_end), scrut_row, module, tape, binds, depth + 1u32);
+        }
+
+        // Check `n + k` (and chained `n + 1 + 1`!)
+        if !lean_tok_is_empty(peek) && lean_op_id(peek) == LOP_ADD &&
+            (proof_is_math_int_ty(scrut_ty) || integer_type(scrut_ty)) {
+            var total_k = 0u64;
+            let kcur0 = u32_low(peek);
+            var kcur = if kcur0 <= pat_end { kcur0 } else { pat_end };
+            var valid_succ = false;
+            while kcur < pat_end {
+                invariant kcur <= pat_end
+                decreases pat_end - kcur
+                let plus_t = lean_scan(kcur, pat_end);
+                if lean_tok_is_empty(plus_t) || lean_op_id(plus_t) != LOP_ADD { break; }
+                let kt = lean_scan(u32_high(plus_t), pat_end);
+                if lean_tok_kind(kt) != LTOK_INT { break; }
+                total_k = total_k + lean_parse_nat_lit(kt);
+                valid_succ = true;
+                let nxt = u32_high(kt);
+                if nxt <= kcur || nxt > pat_end { break; }
+                kcur = nxt;
+            }
+            if valid_succ {
+                let k_node = lm_emit_int_const(tape, total_k, false, scrut_ty);
+                let g = lm_emit_ge(tape, scrut_row, k_node);
+                let pred = lm_emit_sub(tape, scrut_row, k_node);
+                if !lm_is_wildcard(tok) {
+                    lm_push_bind(binds, tok, pred, LM_BIND_DIRECT, scrut_ty);
+                }
+                let cov = if total_k == 1u64 { LM_COV_SUCC_OR_TRUE } else { LM_COV_PARTIAL };
+                return u32_pair(g, cov);
+            }
+        }
+
+        // Wildcard `_`
+        if lm_is_wildcard(tok) {
+            return u32_pair(0u32, LM_COV_UNCOND);
+        }
+
+        // `Nat.zero` / `Nat.succ pat`
+        if proof_is_math_int_ty(scrut_ty) || integer_type(scrut_ty) {
+            if lm_is_nat_zero_name(ts, te) {
+                let z = lm_emit_int_const(tape, 0u64, false, scrut_ty);
+                return u32_pair(lm_emit_eq(tape, scrut_row, z), LM_COV_ZERO_OR_FALSE);
+            }
+            if lm_is_nat_succ_name(ts, te) {
+                let one = lm_emit_int_const(tape, 1u64, false, scrut_ty);
+                let g = lm_emit_ge(tape, scrut_row, one);
+                let pred = lm_emit_sub(tape, scrut_row, one);
+                let sub = lm_lower_pattern(u32_pair(te, pat_end), pred, module, tape, binds, depth + 1u32);
+                if u32_high(sub) == U32_MAX { return sub; }
+                let sg = u32_low(sub);
+                let cov = if sg == 0u32 { LM_COV_SUCC_OR_TRUE } else { LM_COV_PARTIAL };
+                return u32_pair(lm_emit_and(tape, g, sg), cov);
+            }
+        }
+
+        // Enum constructor `Type.ctor args...` or `ctor args...`
+        if nominal_type(scrut_ty) {
+            let shape = scrut_ty - TY_NOMINAL_BASE;
+            if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
+                let variant = lm_find_enum_variant(module, shape, ts, te);
+                if variant != 0u32 {
+                    let tag_cond = lm_emit_variant_tag_check(module, tape, scrut_row, variant);
+                    return lm_lower_ctor_payload(u32_pair(te, pat_end), u32_pair(scrut_row, variant), tag_cond, module, tape, binds);
+                }
+            }
+        }
+
+        // Plain variable binder `x`
+        lm_push_bind(binds, tok, scrut_row, LM_BIND_DIRECT, scrut_ty);
+        return u32_pair(0u32, LM_COV_UNCOND);
+    }
+
+    expression_error(ts)
+}
+
+// ============================================================================
+// Shared Zero-AST Multi-Arm Decision-Tree Emitter
+// ============================================================================
+
+local fn lm_arms_exhaustive_on_last(
+    module: Words,
+    scrut_ty: U32,
+    cov_zero: Bool,
+    cov_succ: Bool,
+    enum_cov_count: U32
+) -> Bool {
+    returns(ok => !ok || cov_zero || cov_succ || enum_cov_count > 0u32)
+    if scrut_ty == TY_BOOL {
+        return cov_zero && cov_succ;
+    }
+    if scrut_ty == TY_MATH_NAT || (integer_type(scrut_ty) && !is_signed(scrut_ty)) {
+        return cov_zero && cov_succ;
+    }
+    if nominal_type(scrut_ty) {
+        let shape = scrut_ty - TY_NOMINAL_BASE;
+        if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
+            let vcnt = module[shape + MOD_FN_ARITY];
+            return vcnt > 0u32 && enum_cov_count >= vcnt;
+        }
+    }
+    false
+}
+
+local fn lm_lower_arms(
+    pos: U32,
+    limit: U32,
+    module: Words,
+    tape: Words,
+    ctx: Words,
+    scruts: Words
+) -> U64 {
+    let n_scruts = scruts.length;
+    if n_scruts == 0u32 { return expression_error(pos); }
+    let file_start = ctx[LCTX_FILE_START];
+    let proof_mode = ctx[LCTX_PROOF_MODE] != 0u32;
+    var result_ty = ctx[LCTX_EXPECTED_TY];
+
+    let first_tok = lean_scan(pos, limit);
+    if lean_tok_is_empty(first_tok) { return expression_error(pos); }
+    let bar_col = lean_line_col(file_start, u32_low(first_tok));
+
+    let arm_edges: Array<U32> = [];
+    let seen_enum_tags: Array<U32> = [];
+    var cov_zero = false;
+    var cov_succ = false;
+    var covered_uncond = false;
+    var emitted_branch = false;
+    var last_val = 0u32;
+    var cur = if pos <= limit { pos } else { limit };
+    var arm_idx = 0u32;
+
+    while cur < limit && arm_idx < LM_MAX_ARMS {
+        invariant cur <= limit
+        invariant arm_idx <= LM_MAX_ARMS
+        decreases LM_MAX_ARMS - arm_idx
+        let tok = lean_scan(cur, limit);
+        if lean_tok_is_empty(tok) { break; }
+        let is_bar = lean_op_id(tok) == LOP_PIPE;
+        if !is_bar {
+            if arm_idx > 0u32 { break; }
+            // Allow first arm without leading `|` only if `=>` follows (rare single-arm form)
+            if lm_find_fat_arrow(u32_low(tok), limit) >= limit { break; }
+        }
+        let pat_start = if is_bar { u32_high(tok) } else { u32_low(tok) };
+        let arrow_pos = lm_find_fat_arrow(pat_start, limit);
+        if arrow_pos >= limit { return expression_error(pat_start); }
+        let arrow_tok = lean_scan(arrow_pos, limit);
+        let body_start = u32_high(arrow_tok);
+        let body_end = lm_find_arm_body_end(body_start, limit, file_start, bar_col);
+        if body_end < body_start || body_end > limit { return expression_error(body_start); }
+
+        // Peek whether another `|` arm follows right after `body_end`.
+        let next_after = lean_scan(body_end, limit);
+        let has_next_arm = !lean_tok_is_empty(next_after) && lean_op_id(next_after) == LOP_PIPE;
+
+        // If an earlier arm already matched unconditionally, skip unreachable trailing arm.
+        if covered_uncond {
+            cur = body_end;
+            arm_idx = arm_idx + 1u32;
+            if cur <= u32_low(tok) { break; }
+            continue;
+        }
+
+        // Lower pattern(s) for this arm against `scruts[0 .. n_scruts-1]`
+        let binds: Array<U32> = [];
+        var arm_guard = 0u32;
+        var arm_cov = LM_COV_UNCOND;
+        var pcur = if pat_start <= arrow_pos { pat_start } else { arrow_pos };
+        var si = 0u32;
+        while si < n_scruts && pcur <= arrow_pos {
+            invariant si <= n_scruts
+            invariant pcur <= arrow_pos
+            decreases n_scruts - si
+            let p_end = if si + 1u32 < n_scruts { lm_find_comma_or_end(pcur, arrow_pos) } else { arrow_pos };
+            let pres = lm_lower_pattern(u32_pair(pcur, p_end), scruts[si], module, tape, &binds, 0u32);
+            if u32_high(pres) == U32_MAX { return pres; }
+            let pg = u32_low(pres);
+            let pc = u32_high(pres);
+            if pg != 0u32 { arm_guard = lm_emit_and(tape, arm_guard, pg); }
+            if n_scruts == 1u32 { arm_cov = pc; }
+            else if pc != LM_COV_UNCOND { arm_cov = LM_COV_PARTIAL; }
+            si = si + 1u32;
+            if p_end >= arrow_pos { break; }
+            let ct = lean_scan(p_end, arrow_pos);
+            let nxt = u32_high(ct);
+            if nxt <= pcur || nxt > arrow_pos { break; }
+            pcur = nxt;
+        }
+
+        // Update 1-scrutinee coverage summary
+        if n_scruts == 1u32 {
+            if arm_cov == LM_COV_ZERO_OR_FALSE { cov_zero = true; }
+            else if arm_cov == LM_COV_SUCC_OR_TRUE { cov_succ = true; }
+            else if arm_cov >= LM_COV_ENUM_BASE {
+                let etag = arm_cov - LM_COV_ENUM_BASE;
+                var dup = false;
+                var ti = 0u32;
+                let tlen = seen_enum_tags.length;
+                while ti < tlen {
+                    invariant ti <= tlen
+                    decreases tlen - ti
+                    if seen_enum_tags[ti] == etag { dup = true; break; }
+                    ti = ti + 1u32;
+                }
+                if !dup { seen_enum_tags.push(etag); }
+            }
+        }
+
+        let is_last_exhaustive = !has_next_arm && (
+            arm_guard == 0u32 ||
+            (n_scruts == 1u32 && lm_arms_exhaustive_on_last(module, tape[scruts[0] + 6], cov_zero, cov_succ, seen_enum_tags.length)) ||
+            proof_mode
+        );
+
+        var branch_row = 0u32;
+        if arm_guard != 0u32 && !is_last_exhaustive {
+            tape[6] = tape[6] | TAPE_FLAG_CONTROL;
+            branch_row = value_node(tape, OP_BRANCH, arm_guard, 0u32, 0u32);
+            tape[branch_row + 2] = begin_region(tape);
+            emitted_branch = true;
+        } else if arm_guard == 0u32 || is_last_exhaustive {
+            covered_uncond = true;
+        }
+
+        // Bind arm variables inside the arm's region, then lower the arm body!
+        let saved_scope = tape[1];
+        lm_materialize_binds(module, tape, &binds);
+
+        let bctx: Array<U32> = [
+            result_ty,
+            ctx[LCTX_PROOF_MODE],
+            body_start,
+            0u32,
+            ctx[LCTX_FN_ROW],
+            file_start,
+            bar_col + 1u32,
+            ctx[LCTX_FLAGS]
+        ];
+        let bres = lean_lower_expr(body_start, body_end, module, tape, &bctx);
+        restore_scope(tape, module, saved_scope);
+        if u32_high(bres) == U32_MAX { return bres; }
+        var bval = u32_low(bres);
+        if bval > 1u32 {
+            let bty = tape[bval + 6];
+            if result_ty == 0u32 {
+                result_ty = bty;
+            } else if bty != result_ty {
+                bval = lean_coerce_value(tape, bval, bty, result_ty);
+            }
+        } else if result_ty == 0u32 {
+            result_ty = TY_UNIT;
+        }
+        last_val = bval;
+
+        if emitted_branch || has_next_arm {
+            let edge_val = if bval <= 1u32 { constant_node(tape, TY_UNIT, 0u64) } else { bval };
+            let edge = value_node(tape, OP_EDGE, edge_val, 0u32, 0u32);
+            arm_edges.push(edge);
+        }
+
+        if branch_row != 0u32 {
+            tape[branch_row + 6] = begin_region(tape);
+        }
+
+        if body_end <= cur { break; }
+        cur = body_end;
+        arm_idx = arm_idx + 1u32;
+    }
+
+    if arm_idx == 0u32 { return expression_error(pos); }
+
+    // Non-exhaustive fallthrough path (executable mode only — never emit OP_TRAP in proof mode)
+    if emitted_branch && !covered_uncond {
+        if !proof_mode {
+            tape[6] = tape[6] | TAPE_FLAG_TRAP;
+            let _ = value_node(tape, OP_TRAP, 5u32, 0u32, 0u32);
+        } else {
+            let def_ty = if result_ty == 0u32 { TY_UNIT } else { result_ty };
+            let def_val = if def_ty == TY_UNIT {
+                constant_node(tape, TY_UNIT, 0u64)
+            } else if proof_is_math_int_ty(def_ty) {
+                lean_emit_math_const(tape, 0u64, false, def_ty)
+            } else {
+                constant_node(tape, def_ty, 0u64)
+            };
+            let fall_edge = value_node(tape, OP_EDGE, def_val, 0u32, 0u32);
+            arm_edges.push(fall_edge);
+        }
+    }
+
+    ctx[LCTX_END_POS] = cur;
+    let n_edges = arm_edges.length;
+    if !emitted_branch && n_edges == 0u32 {
+        let ret_v = if last_val <= 1u32 { constant_node(tape, TY_UNIT, 0u64) } else { last_val };
+        let ret_t = tape[ret_v + 6];
+        return u32_pair(ret_v, ret_t);
+    }
+
+    // Join all arm edges at a single merge block with an `OP_PHI` for the match result.
+    let join = begin_region(tape);
+    if result_ty == 0u32 || result_ty == TY_UNIT {
+        var ei = 0u32;
+        while ei < n_edges {
+            invariant ei <= n_edges
+            decreases n_edges - ei
+            let e = arm_edges[ei];
+            tape[e + 2] = join;
+            tape[e + 1] = 0u32;
+            ei = ei + 1u32;
+        }
+        return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+    }
+
+    let phi = make_phi(tape, module, join, result_ty);
+    var ei = 0u32;
+    while ei < n_edges {
+        invariant ei <= n_edges
+        decreases n_edges - ei
+        let e = arm_edges[ei];
+        tape[e + 2] = join;
+        let ev = tape[e + 1];
+        tape[e + 1] = 0u32;
+        let _ = edge_move(tape, e, phi, ev);
+        ei = ei + 1u32;
+    }
+    u32_pair(phi, result_ty)
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+// Lower `match e1 [, e2 ...] with | p1 [, p2 ...] => body ...` directly to SSA.
+// Accepts `pos` pointing either at `match` or immediately after `match`.
+fn lean_lower_match_expr(pos: U32, limit: U32, module: Words, tape: Words, ctx: Words) -> U64 {
+    if pos >= limit { return expression_error(pos); }
+    let first = lean_scan(pos, limit);
+    if lean_tok_is_empty(first) { return expression_error(pos); }
+    let scrut_start = if lean_keyword_id(first) == LKW_MATCH { u32_high(first) } else { u32_low(first) };
+    let with_pos = lm_find_with_pos(scrut_start, limit);
+    if with_pos >= limit { return expression_error(scrut_start); }
+    prove with_pos < limit
+
+    // Lower each comma-separated scrutinee expression in `[scrut_start, with_pos)`.
+    let scruts: Array<U32> = [];
+    var scur = if scrut_start <= with_pos { scrut_start } else { with_pos };
+    while scur < with_pos && scruts.length < LM_MAX_SCRUTS {
+        invariant scur <= with_pos
+        decreases with_pos - scur
+        let cpos = lm_find_comma_or_end(scur, with_pos);
+        let sctx: Array<U32> = [
+            0u32,
+            ctx[LCTX_PROOF_MODE],
+            scur,
+            0u32,
+            ctx[LCTX_FN_ROW],
+            ctx[LCTX_FILE_START],
+            ctx[LCTX_MIN_COL],
+            ctx[LCTX_FLAGS]
+        ];
+        let sres = lean_lower_expr(scur, cpos, module, tape, &sctx);
+        if u32_high(sres) == U32_MAX { return sres; }
+        let srow = u32_low(sres);
+        if srow <= 1u32 { return expression_error(scur); }
+        scruts.push(srow);
+        if cpos >= with_pos { break; }
+        let ct = lean_scan(cpos, with_pos);
+        let nxt = u32_high(ct);
+        if nxt <= scur || nxt > with_pos { break; }
+        scur = nxt;
+    }
+    if scruts.length == 0u32 { return expression_error(scrut_start); }
+
+    let with_tok = lean_scan(with_pos, limit);
+    let arms_pos = u32_high(with_tok);
+    lm_lower_arms(arms_pos, limit, module, tape, ctx, &scruts)
+}
+
+// Lower equation-compiler function arms (`| pat1 [, pat2 ...] => body ...`)
+// directly against the enclosing function's `OP_PARAM` nodes on `tape`.
+fn lean_lower_eq_arms(pos: U32, limit: U32, module: Words, tape: Words, ctx: Words) -> U64 {
+    if pos >= limit { return expression_error(pos); }
+    // Collect entry `OP_PARAM` rows from `tape[TAPE_FIRST_ROW .. param_end)`.
+    let all_params: Array<U32> = [];
+    let param_end = if tape[5] >= TAPE_FIRST_ROW && tape[5] <= tape.length { tape[5] } else { tape.length };
+    var r = if TAPE_FIRST_ROW <= param_end { TAPE_FIRST_ROW } else { param_end };
+    while param_end >= r && param_end - r >= TAPE_STRIDE {
+        invariant r <= param_end
+        decreases param_end - r
+        let op = tape[r];
+        if (op == OP_PARAM || op == OP_PARAM_U8) && tape[r + 1] < 32u32 {
+            all_params.push(r);
+        }
+        r = r + TAPE_STRIDE;
+    }
+    let total_p = all_params.length;
+    if total_p == 0u32 { return expression_error(pos); }
+
+    // Count patterns in the first arm to support both `def f : Nat -> Nat | 0 => ...`
+    // and `def add (a : Nat) : Nat -> Nat | 0 => a | b + 1 => ...` (matches trailing k params).
+    let first_bar = lean_scan(pos, limit);
+    let pat0_start = if lean_op_id(first_bar) == LOP_PIPE { u32_high(first_bar) } else { u32_low(first_bar) };
+    let arrow0 = lm_find_fat_arrow(pat0_start, limit);
+    let pat_arity = if arrow0 < limit { lm_count_arm_pats(pat0_start, arrow0) } else { total_p };
+    let use_k = if pat_arity == 0u32 || pat_arity > total_p { total_p } else { pat_arity };
+    let first_idx = if use_k <= total_p { total_p - use_k } else { 0u32 };
+    if first_idx > total_p { return expression_error(pos); }
+    prove first_idx <= total_p
+
+    let scruts: Array<U32> = [];
+    var pi = first_idx;
+    while pi < total_p && scruts.length < LM_MAX_SCRUTS {
+        invariant pi <= total_p
+        decreases total_p - pi
+        scruts.push(all_params[pi]);
+        pi = pi + 1u32;
+    }
+    lm_lower_arms(pos, limit, module, tape, ctx, &scruts)
+}
+
+// ============================================================================
+// Formal Verification Proofs (`--prove-strict`)
+// ============================================================================
+
+proof "lean_match boundary and coverage invariants" {
+    prove lm_is_decl_boundary_kw(LKW_DEF) && lm_is_decl_boundary_kw(LKW_THEOREM)
+    prove lm_is_decl_boundary_kw(LKW_TERMINATION_BY) && lm_is_decl_boundary_kw(LKW_WHERE)
+    prove !lm_is_decl_boundary_kw(LKW_NONE) && !lm_is_decl_boundary_kw(LKW_MATCH)
+    prove !lm_is_decl_boundary_kw(LKW_IF) && !lm_is_decl_boundary_kw(LKW_LET)
+    prove LM_BIND_STRIDE == 5u32
+    prove LM_COV_UNCOND == 1u32 && LM_COV_ENUM_BASE == 16u32
+}

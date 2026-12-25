@@ -1,0 +1,939 @@
+// Direct-to-SSA Lean 4 Frontend — Layer 10:
+// Lean function/declaration metadata arena layout, module attachment,
+// symbol lookup over attached module arenas, and zero-AST Lean 4 type resolver.
+//
+// Layer 10 purity: depends only on `00_schema/*` and `10_frontend/*`.
+// Zero AST, zero duplicate IR schema constants, zero raw numeric comparisons.
+
+// ============================================================================
+// Header extensions in `lean_arena` (uses unused zero-initialized slots 29..30)
+// ============================================================================
+
+const LS_FN_HEAD: U32 = 29u32
+const LS_FN_COUNT: U32 = 30u32
+
+// ============================================================================
+// Function / Declaration metadata record layout (`LFN_*`, stride 18 words)
+// ============================================================================
+
+const LFN_OFF_NEXT: U32 = 0u32
+const LFN_OFF_ROW: U32 = 1u32
+const LFN_OFF_KIND: U32 = 2u32
+const LFN_OFF_ATTRS: U32 = 3u32
+const LFN_OFF_BINDERS_START: U32 = 4u32
+const LFN_OFF_BINDERS_END: U32 = 5u32
+const LFN_OFF_RET_START: U32 = 6u32
+const LFN_OFF_RET_END: U32 = 7u32
+const LFN_OFF_BODY_START: U32 = 8u32
+const LFN_OFF_BODY_END: U32 = 9u32
+const LFN_OFF_BODY_MODE: U32 = 10u32
+const LFN_OFF_HYP_HEAD: U32 = 11u32
+const LFN_OFF_HYP_COUNT: U32 = 12u32
+const LFN_OFF_TERM_START: U32 = 13u32
+const LFN_OFF_TERM_END: U32 = 14u32
+const LFN_OFF_FILE_START: U32 = 15u32
+const LFN_OFF_FILE_LIMIT: U32 = 16u32
+const LFN_OFF_IS_MAIN: U32 = 17u32
+const LFN_WORDS: U32 = 18u32
+
+// Body lowering modes (`LFN_OFF_BODY_MODE`)
+const LBODY_EXPR: U32 = 0u32
+const LBODY_BY: U32 = 1u32
+const LBODY_EQ_ARMS: U32 = 2u32
+const LBODY_AXIOM: U32 = 3u32
+const LBODY_SORRY: U32 = 4u32
+const LBODY_RFL: U32 = 5u32
+const LBODY_STRUCT: U32 = 6u32
+const LBODY_INDUCTIVE: U32 = 7u32
+const LBODY_EVAL: U32 = 8u32
+
+// Theorem/lemma hypothesis binder record layout (`LHYP_*`, stride 5 words)
+const LHYP_OFF_NEXT: U32 = 0u32
+const LHYP_OFF_NSTART: U32 = 1u32
+const LHYP_OFF_NEND: U32 = 2u32
+const LHYP_OFF_PSTART: U32 = 3u32
+const LHYP_OFF_PEND: U32 = 4u32
+const LHYP_WORDS: U32 = 5u32
+
+// Resolved type-info flags (`out_info[1]`)
+const LTY_FLAG_PROP: U32 = 1u32
+const LTY_FLAG_SUBTYPE: U32 = 2u32
+const LTY_FLAG_FIN: U32 = 4u32
+const LTY_FLAG_IO: U32 = 8u32
+const LTY_FLAG_UNIT: U32 = 16u32
+
+// Named internal offsets for `MOD_INFO_NS_FN_TABLE` entries
+local const LNS_ENT_ROW: U32 = 0u32
+local const LNS_ENT_TYPE_S: U32 = 1u32
+local const LNS_ENT_TYPE_E: U32 = 2u32
+local const LNS_ENT_HASH_LO: U32 = 3u32
+local const LNS_ENT_HASH_HI: U32 = 4u32
+
+proof "Lean type metadata layout and flag invariants" {
+    prove LS_FN_HEAD > LS_NS_CUR_HASH && LS_FN_COUNT < LS_WORDS
+    prove LFN_OFF_IS_MAIN + 1u32 == LFN_WORDS
+    prove LHYP_OFF_PEND + 1u32 == LHYP_WORDS
+    prove LBODY_EVAL == 8u32
+    prove (LTY_FLAG_PROP & LTY_FLAG_SUBTYPE) == 0u32
+    prove (LTY_FLAG_FIN & LTY_FLAG_IO) == 0u32
+    prove (LTY_FLAG_IO & LTY_FLAG_UNIT) == 0u32
+    prove lean_type_is_proof_only(TY_MATH_NAT)
+    prove lean_type_is_proof_only(TY_MATH_INT)
+    prove lean_type_is_proof_only(TY_MATH_SEQ_BASE)
+    prove lean_type_is_proof_only(TY_MATH_SET_BASE)
+    prove lean_type_is_proof_only(TY_MATH_MAP_BASE)
+    prove !lean_type_is_proof_only(TY_U64)
+    prove !lean_type_is_proof_only(TY_BOOL)
+    prove !lean_type_is_proof_only(TY_TUPLE_BASE)
+    prove !lean_type_is_proof_only(TY_NOMINAL_BASE)
+}
+
+// ============================================================================
+// Module attachment & attached-arena accessors
+// ============================================================================
+
+fn lean_attach_arena_to_module(module: Words, lean_arena: Words) -> U32 {
+    let alen = lean_arena.length;
+    if alen == 0u32 { return 0u32; }
+    let base = module.length;
+    var i = 0u32;
+    while i < alen {
+        invariant i <= alen
+        decreases alen - i
+        module.push(lean_arena[i]);
+        i = i + 1u32;
+    }
+    let info = module_info(module);
+    module[info + MOD_INFO_LEAN_STATE] = base;
+    prove module[info + MOD_INFO_LEAN_STATE] == base
+    base
+}
+
+fn lean_base_of(module: Words) -> U32 {
+    let slot = module_info(module) + MOD_INFO_LEAN_STATE;
+    let mlen = module.length;
+    if slot >= mlen { return 0u32; }
+    prove slot < mlen
+    module[slot]
+}
+
+fn is_lean_decl_fn(module: Words, row: U32) -> Bool {
+    let head = module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS];
+    if head == 0u32 { return false; }
+    prove head != 0u32
+    decl_has_extra_flag(module, row, DECL_EXTRA_LEAN_FN)
+}
+
+fn lean_find_fn_meta(module: Words, fn_row: U32) -> U32 {
+    let lbase = lean_base_of(module);
+    let mlen = module.length;
+    if lbase == 0u32 || mlen < LS_WORDS || lbase > mlen - LS_WORDS { return 0u32; }
+    let total = module[lbase + LS_FN_COUNT];
+    var cur = module[lbase + LS_FN_HEAD];
+    var rem = total;
+    while rem > 0u32 && cur != 0u32 {
+        invariant rem <= total
+        decreases rem
+        if cur > mlen - lbase { return 0u32; }
+        let abs = lbase + cur;
+        if mlen < LFN_WORDS || abs > mlen - LFN_WORDS { return 0u32; }
+        let row_val = module[abs + LFN_OFF_ROW];
+        if row_val == fn_row {
+            prove row_val == fn_row
+            return abs;
+        }
+        cur = module[abs + LFN_OFF_NEXT];
+        rem = rem - 1u32;
+    }
+    0u32
+}
+
+fn lean_type_is_proof_only(ty: U32) -> Bool {
+    returns(r => !r || ty == TY_MATH_INT || ty == TY_MATH_NAT || (ty >= TY_MATH_SEQ_BASE && ty < TY_MATH_COLL_END))
+    ty == TY_MATH_INT || ty == TY_MATH_NAT || (ty >= TY_MATH_SEQ_BASE && ty < TY_MATH_COLL_END)
+}
+
+// ============================================================================
+// Attached-module Lean symbol lookup & Dew interop helpers
+// ============================================================================
+
+local fn lt_find_last_dot(start: U32, stop: U32) -> U32 {
+    if start >= stop { return stop; }
+    let len = stop - start;
+    var rem = len;
+    while rem > 0u32 {
+        invariant rem <= len
+        decreases rem
+        rem = rem - 1u32;
+        if source_byte(start + rem) == 46u32 {
+            return start + rem;
+        }
+    }
+    stop
+}
+
+local fn lt_is_root_prefix(start: U32, stop: U32) -> Bool {
+    if stop < start { return false; }
+    let len = stop - start;
+    if len < 7u32 { return false; }
+    prove len >= 7u32
+    source_byte(start) == 95u32 &&
+        source_byte(start + 1u32) == 114u32 &&
+        source_byte(start + 2u32) == 111u32 &&
+        source_byte(start + 3u32) == 111u32 &&
+        source_byte(start + 4u32) == 116u32 &&
+        source_byte(start + 5u32) == 95u32 &&
+        source_byte(start + 6u32) == 46u32
+}
+
+local fn lt_mod_find_in_ns(
+    module: Words,
+    lbase_ns: U64,
+    name_span: U64,
+    name_hash: U32,
+    skip_protected: Bool
+) -> U32 {
+    let lbase = u32_low(lbase_ns);
+    let target_ns_hash = u32_high(lbase_ns);
+    let mlen = module.length;
+    if lbase == 0u32 || mlen < LS_WORDS || lbase > mlen - LS_WORDS { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let total = module[lbase + LS_SYM_COUNT];
+    var cur = module[lbase + LS_SYM_HEAD];
+    var rem = total;
+    while rem > 0u32 && cur != 0u32 {
+        invariant rem <= total
+        decreases rem
+        if cur > mlen - lbase { return 0u32; }
+        let abs = lbase + cur;
+        if mlen < LSYM_WORDS || abs > mlen - LSYM_WORDS { return 0u32; }
+        if module[abs + LSYM_OFF_NS_HASH] == target_ns_hash &&
+           module[abs + LSYM_OFF_NAME_HASH] == name_hash {
+            let attrs = module[abs + LSYM_OFF_ATTRS];
+            if !skip_protected || (attrs & LATTR_PROTECTED) == 0u32 {
+                if lean_scope_span_eq(
+                    module[abs + LSYM_OFF_NAME_START],
+                    module[abs + LSYM_OFF_NAME_END],
+                    ns,
+                    ne
+                ) {
+                    prove abs >= lbase
+                    return abs;
+                }
+            }
+        }
+        cur = module[abs + LSYM_OFF_PREV];
+        rem = rem - 1u32;
+    }
+    0u32
+}
+
+// Look up a Lean symbol in the attached module arena (`lbase = lean_base_of(module)`).
+// Returns the absolute word offset in `module` of the `LSYM_*` record, or `0u32`.
+fn lean_module_lookup_sym(module: Words, name_span: U64, qualified: Bool) -> U32 {
+    let lbase = lean_base_of(module);
+    let mlen = module.length;
+    if lbase == 0u32 || mlen < LS_WORDS || lbase > mlen - LS_WORDS { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    if ns >= ne { return 0u32; }
+
+    let dot = lt_find_last_dot(ns, ne);
+    if dot < ne {
+        let short_start = dot + 1u32;
+        if short_start >= ne { return 0u32; }
+        let short_span = u32_pair(short_start, ne);
+        let short_hash = lean_scope_hash_span(short_start, ne);
+        if lt_is_root_prefix(ns, ne) {
+            let after_root = ns + 7u32;
+            let root_ns_h = if after_root < dot { lean_scope_hash_span(after_root, dot) } else { 0u32 };
+            return lt_mod_find_in_ns(module, u32_pair(lbase, root_ns_h), short_span, short_hash, false);
+        }
+        let ns_total = module[lbase + LS_NS_DEPTH];
+        var ns_cur = module[lbase + LS_NS_HEAD];
+        var ns_rem = ns_total;
+        while ns_rem > 0u32 && ns_cur != 0u32 {
+            invariant ns_rem <= ns_total
+            decreases ns_rem
+            if ns_cur > mlen - lbase { break; }
+            let abs_ns = lbase + ns_cur;
+            if mlen < LNS_WORDS || abs_ns > mlen - LNS_WORDS { break; }
+            let cand_h = lean_scope_hash_extend(module[abs_ns + LNS_OFF_HASH], ns, dot);
+            let hit = lt_mod_find_in_ns(module, u32_pair(lbase, cand_h), short_span, short_hash, false);
+            if hit != 0u32 { return hit; }
+            ns_cur = module[abs_ns + LNS_OFF_PREV];
+            ns_rem = ns_rem - 1u32;
+        }
+        let root_h = lean_scope_hash_span(ns, dot);
+        return lt_mod_find_in_ns(module, u32_pair(lbase, root_h), short_span, short_hash, false);
+    }
+
+    let name_hash = lean_scope_hash_span(ns, ne);
+    if qualified {
+        return lt_mod_find_in_ns(module, u32_pair(lbase, 0u32), name_span, name_hash, false);
+    }
+
+    // 1. Current and enclosing namespaces.
+    let ns_total = module[lbase + LS_NS_DEPTH];
+    var ns_cur = module[lbase + LS_NS_HEAD];
+    var ns_rem = ns_total;
+    while ns_rem > 0u32 && ns_cur != 0u32 {
+        invariant ns_rem <= ns_total
+        decreases ns_rem
+        if ns_cur > mlen - lbase { break; }
+        let abs_ns = lbase + ns_cur;
+        if mlen < LNS_WORDS || abs_ns > mlen - LNS_WORDS { break; }
+        let hit = lt_mod_find_in_ns(module, u32_pair(lbase, module[abs_ns + LNS_OFF_HASH]), name_span, name_hash, false);
+        if hit != 0u32 { return hit; }
+        ns_cur = module[abs_ns + LNS_OFF_PREV];
+        ns_rem = ns_rem - 1u32;
+    }
+
+    // 2. Open namespaces (respecting `only` filter and `LATTR_PROTECTED`).
+    let op_total = module[lbase + LS_OPEN_COUNT];
+    var op_cur = module[lbase + LS_OPEN_HEAD];
+    var op_rem = op_total;
+    while op_rem > 0u32 && op_cur != 0u32 {
+        invariant op_rem <= op_total
+        decreases op_rem
+        if op_cur > mlen - lbase { break; }
+        let abs_op = lbase + op_cur;
+        if mlen < LOPEN_WORDS || abs_op > mlen - LOPEN_WORDS { break; }
+        let only_s = module[abs_op + LOPEN_OFF_ONLY_START];
+        let only_e = module[abs_op + LOPEN_OFF_ONLY_END];
+        if only_s >= only_e || lean_scope_span_eq(only_s, only_e, ns, ne) {
+            let scoped_h = module[abs_op + LOPEN_OFF_SCOPED_HASH];
+            if scoped_h != 0u32 {
+                let hit_s = lt_mod_find_in_ns(module, u32_pair(lbase, scoped_h), name_span, name_hash, true);
+                if hit_s != 0u32 { return hit_s; }
+            }
+            let open_h = module[abs_op + LOPEN_OFF_NS_HASH];
+            if open_h != 0u32 {
+                let hit_o = lt_mod_find_in_ns(module, u32_pair(lbase, open_h), name_span, name_hash, true);
+                if hit_o != 0u32 { return hit_o; }
+            }
+        }
+        op_cur = module[abs_op + LOPEN_OFF_PREV];
+        op_rem = op_rem - 1u32;
+    }
+
+    // 3. Root namespace (`ns_hash == 0`).
+    lt_mod_find_in_ns(module, u32_pair(lbase, 0u32), name_span, name_hash, false)
+}
+
+fn lean_module_sym_row(module: Words, abs_entry: U32) -> U32 {
+    let mlen = module.length;
+    if abs_entry == 0u32 || mlen < LSYM_WORDS || abs_entry > mlen - LSYM_WORDS { return 0u32; }
+    prove abs_entry != 0u32
+    module[abs_entry + LSYM_OFF_DEW_ROW]
+}
+
+fn lean_module_sym_kind(module: Words, abs_entry: U32) -> U32 {
+    let mlen = module.length;
+    if abs_entry == 0u32 || mlen < LSYM_WORDS || abs_entry > mlen - LSYM_WORDS { return 0u32; }
+    prove abs_entry != 0u32
+    module[abs_entry + LSYM_OFF_DECL_KIND]
+}
+
+fn lean_module_sym_attrs(module: Words, abs_entry: U32) -> U32 {
+    let mlen = module.length;
+    if abs_entry == 0u32 || mlen < LSYM_WORDS || abs_entry > mlen - LSYM_WORDS { return 0u32; }
+    prove abs_entry != 0u32
+    module[abs_entry + LSYM_OFF_ATTRS]
+}
+
+// Look up a Dew global symbol row by source span (returns decl row or `0u32`).
+fn lean_find_dew_symbol(module: Words, start: U32, stop: U32) -> U32 {
+    if start >= stop { return 0u32; }
+    let slot = find_symbol(module, start, stop);
+    if slot == 0u32 || slot >= module.length { return 0u32; }
+    prove slot < module.length
+    module[slot]
+}
+
+// Look up a Dew type-namespaced function `Type::method` by two string names
+// (used for `LeanNat::*`, `LeanInt::*`, `LeanBitVec::*`, `LeanList::*` dispatch).
+fn lean_find_ns_fn_pair(module: Words, type_name: String, method_name: String) -> U32 {
+    let info = module_info(module);
+    let cap = module[info + MOD_INFO_NS_FN_CAP];
+    if cap == 0u32 { return 0u32; }
+    let table = module[info + MOD_INFO_NS_FN_TABLE];
+    let h = ns_combine_hash64(ns_string_hash64(type_name), ns_string_hash64(method_name));
+    let lo = u32_low(h);
+    let hi = u32_high(h);
+    let mask = cap - 1u32;
+    var slot = lo & mask;
+    var steps = 0u32;
+    while steps < cap {
+        invariant steps <= cap
+        decreases cap - steps
+        let entry = module[table + slot];
+        if entry == 0u32 { return 0u32; }
+        if module[entry + LNS_ENT_HASH_LO] == lo && module[entry + LNS_ENT_HASH_HI] == hi {
+            let row = module[entry + LNS_ENT_ROW];
+            if decl_local_file(module, row) == 0u32 &&
+               ns_source_eq_string(module[row + MOD_FN_NAME_START], module[row + MOD_FN_NAME_END], method_name) &&
+               ns_type_matches_string(module[entry + LNS_ENT_TYPE_S], module[entry + LNS_ENT_TYPE_E], type_name) {
+                return row;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+        steps = steps + 1u32;
+    }
+    0u32
+}
+
+// Build a Dew tuple type from an array of 2..32 element types.
+fn lean_make_tuple_type(module: Words, elems: Words) -> U32 {
+    let n = elems.length;
+    if n < 2u32 || n > 32u32 { return 0u32; }
+    var all_packable = n <= 4u32;
+    var packed = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let ety = elems[i];
+        if ety == 0u32 || ety == TY_VOID { return 0u32; }
+        if all_packable && tuple_packable_scalar(ety) {
+            packed = packed | (tuple_digit(ety) << (i * 3u32));
+        } else {
+            all_packable = false;
+        }
+        i = i + 1u32;
+    }
+    if all_packable {
+        return tuple_packed(packed, n);
+    }
+    intern_tuple_type(module, elems)
+}
+
+// ============================================================================
+// Zero-AST Lean 4 Type Resolver (`lean_resolve_type`)
+// ============================================================================
+
+local fn lt_write_out(out_info: Words, end_pos: U32, flags: U32, ref_start: U32, ref_end: U32) -> Unit {
+    if out_info.length < 4u32 {
+        let need = 4u32 - out_info.length;
+        var k = 0u32;
+        while k < need {
+            invariant k <= need
+            decreases need - k
+            out_info.push(0u32);
+            k = k + 1u32;
+        }
+    }
+    out_info[0u32] = end_pos;
+    out_info[1u32] = flags;
+    out_info[2u32] = ref_start;
+    out_info[3u32] = ref_end;
+    prove out_info[0u32] == end_pos && out_info[1u32] == flags
+}
+
+// Resolve built-in non-parametric Lean and Dew scalar/primitive type names.
+// Returns `0u32` if `tok` is not a built-in scalar/primitive type.
+local fn lt_builtin_scalar_type(tok: U64, module: Words) -> U32 {
+    returns(ty => ty <= TY_MATH_NAT)
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    if s >= e { return 0u32; }
+    let len = e - s;
+    let b0 = source_byte(s);
+
+    if len == 2u32 {
+        if b0 == 'U' && source_byte(s + 1u32) == '8' { return TY_U8; }
+        if b0 == 'I' && source_byte(s + 1u32) == '8' { return TY_I8; }
+        return 0u32;
+    }
+    if len == 3u32 {
+        if b0 == 'N' && feature_word(tok, "Nat") { return TY_MATH_NAT; }
+        if b0 == 'I' && feature_word(tok, "Int") { return TY_MATH_INT; }
+        if b0 == 'U' {
+            if feature_word(tok, "U16") { return TY_U16; }
+            if feature_word(tok, "U32") { return TY_U32; }
+            if feature_word(tok, "U64") { return TY_U64; }
+        }
+        if b0 == 'I' {
+            if feature_word(tok, "I16") { return TY_I16; }
+            if feature_word(tok, "I32") { return TY_I32; }
+            if feature_word(tok, "I64") { return TY_I64; }
+        }
+        if b0 == 'F' {
+            if feature_word(tok, "F32") { return TY_F32; }
+            if feature_word(tok, "F64") { return TY_F64; }
+        }
+        return 0u32;
+    }
+    if len == 4u32 {
+        if b0 == 'B' && feature_word(tok, "Bool") { return TY_BOOL; }
+        if b0 == 'C' && feature_word(tok, "Char") { return TY_U32; }
+        if b0 == 'U' && feature_word(tok, "Unit") { return TY_UNIT; }
+        if b0 == 'I' && feature_word(tok, "Int8") { return TY_I8; }
+        return 0u32;
+    }
+    if len == 5u32 {
+        if b0 == 'U' {
+            if feature_word(tok, "UInt8") { return TY_U8; }
+            if feature_word(tok, "USize") { return if target_is_64bit(module) { TY_USIZE64 } else { TY_USIZE32 }; }
+        }
+        if b0 == 'I' {
+            if feature_word(tok, "Int16") { return TY_I16; }
+            if feature_word(tok, "Int32") { return TY_I32; }
+            if feature_word(tok, "Int64") { return TY_I64; }
+            if feature_word(tok, "ISize") { return if target_is_64bit(module) { TY_ISIZE64 } else { TY_ISIZE32 }; }
+        }
+        if b0 == 'F' && feature_word(tok, "Float") { return TY_F64; }
+        if b0 == 'P' && feature_word(tok, "PUnit") { return TY_UNIT; }
+        return 0u32;
+    }
+    if len == 6u32 {
+        if b0 == 'U' {
+            if feature_word(tok, "UInt16") { return TY_U16; }
+            if feature_word(tok, "UInt32") { return TY_U32; }
+            if feature_word(tok, "UInt64") { return TY_U64; }
+        }
+        if b0 == 'S' && feature_word(tok, "String") { return TY_STRING; }
+        return 0u32;
+    }
+    if len == 7u32 {
+        if b0 == 'F' && feature_word(tok, "Float32") { return TY_F32; }
+        if b0 == 'M' {
+            if feature_word(tok, "MathNat") { return TY_MATH_NAT; }
+            if feature_word(tok, "MathInt") { return TY_MATH_INT; }
+        }
+        if b0 == 'S' && feature_word(tok, "StrView") { return TY_STR_VIEW; }
+        return 0u32;
+    }
+    0u32
+}
+
+// Parse one atomic Fin bound expression span: either `(expr)` or a single token.
+local fn lt_scan_fin_bound(pos: U32, limit: U32) -> U64 {
+    let tok = lean_scan(pos, limit);
+    if lean_tok_is_empty(tok) {
+        let empty = u32_pair(pos, pos);
+        prove u32_low(empty) == pos && u32_high(empty) == pos
+        return empty;
+    }
+    let op = lean_op_id(tok);
+    if op == LOP_LPAREN {
+        let after = lean_skip_balanced(tok, limit, '(', ')');
+        if after > u32_high(tok) && after <= limit {
+            return u32_pair(u32_high(tok), after - 1u32);
+        }
+        return u32_pair(u32_low(tok), after);
+    }
+    tok
+}
+
+local fn lt_bitvec_width_ty(width: U64) -> U32 {
+    returns(ty => ty == TY_U8 || ty == TY_U16 || ty == TY_U32 || ty == TY_U64)
+    if width <= 8u64 { return TY_U8; }
+    if width <= 16u64 { return TY_U16; }
+    if width <= 32u64 { return TY_U32; }
+    TY_U64
+}
+
+// Resolve a Lean/Dew nominal declaration row (struct/enum/type alias), including
+// generic type arguments (e.g. `Option T` or `Pair A B`).
+local recursive fn lt_resolve_user_decl(
+    decl_row: U32,
+    after_name: U32,
+    limit: U32,
+    module: Words,
+    flags_depth: U32,
+    out_info: Words
+) -> U32 {
+    let mlen = module.length;
+    if decl_row == 0u32 || mlen < MOD_FN_STRIDE || decl_row > mlen - MOD_FN_STRIDE {
+        lt_write_out(out_info, after_name, 0u32, 0u32, 0u32);
+        return 0u32;
+    }
+    let kind = module[decl_row + MOD_FN_KIND];
+    if kind == MOD_KIND_TYPE {
+        let aliased = module[decl_row + MOD_FN_RETURN_TYPE];
+        lt_write_out(out_info, after_name, 0u32, 0u32, 0u32);
+        return aliased;
+    }
+    if kind != MOD_KIND_STRUCT && kind != MOD_KIND_ENUM {
+        lt_write_out(out_info, after_name, 0u32, 0u32, 0u32);
+        return 0u32;
+    }
+    let gcount = module[decl_row + MOD_FN_EFFECTS];
+    if gcount == 0u32 {
+        lt_write_out(out_info, after_name, 0u32, 0u32, 0u32);
+        return decl_row + TY_NOMINAL_BASE;
+    }
+    let targs_buf: Array<U32> = [];
+    let targs = &targs_buf;
+    let sub_info_buf: Array<U32> = [];
+    let sub_info = &sub_info_buf;
+    var cur = after_name;
+    var gi = 0u32;
+    while gi < gcount {
+        invariant gi <= gcount
+        decreases gcount - gi
+        let arg_ty = lt_resolve_atom(cur, limit, module, flags_depth + 2u32, sub_info);
+        if arg_ty == 0u32 || sub_info.length < 4u32 {
+            lt_write_out(out_info, cur, 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        targs.push(arg_ty);
+        cur = sub_info[0u32];
+        gi = gi + 1u32;
+    }
+    let spec_row = intern_specialization(module, decl_row, targs);
+    if spec_row == 0u32 {
+        lt_write_out(out_info, cur, 0u32, 0u32, 0u32);
+        return 0u32;
+    }
+    lt_write_out(out_info, cur, 0u32, 0u32, 0u32);
+    spec_row + TY_NOMINAL_BASE
+}
+
+// Resolve one atomic Lean type (handles parenthesized types, subtypes `{x : T // P}`,
+// `ℕ`/`ℤ`, `Prop`, `BitVec N`, `IO T`, `Fin n`, `Array`/`List`/`Seq`/`Set`/`Map`/`Option`/`Prod`,
+// Dew `&T` references, and Lean/Dew user types).
+local recursive fn lt_resolve_atom(
+    pos: U32,
+    limit: U32,
+    module: Words,
+    flags_depth: U32,
+    out_info: Words
+) -> U32 {
+    let proof_ctx = (flags_depth & 1u32) != 0u32;
+    let depth = flags_depth >> 1u32;
+    if depth >= 64u32 || pos >= limit {
+        lt_write_out(out_info, pos, 0u32, 0u32, 0u32);
+        return 0u32;
+    }
+    prove depth < 64u32
+
+    let tok = lean_scan(pos, limit);
+    if lean_tok_is_empty(tok) {
+        lt_write_out(out_info, pos, 0u32, 0u32, 0u32);
+        return 0u32;
+    }
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    let op = lean_op_id(tok);
+
+    // Unicode mathematical scalar types: `ℕ`, `ℤ`
+    if op == LOP_NAT {
+        lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+        return TY_MATH_NAT;
+    }
+    if op == LOP_INT {
+        lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+        return TY_MATH_INT;
+    }
+
+    // Parenthesized type `(T)` or unit `()`
+    if op == LOP_LPAREN {
+        let nxt = lean_scan(e, limit);
+        if lean_op_id(nxt) == LOP_RPAREN {
+            lt_write_out(out_info, u32_high(nxt), LTY_FLAG_UNIT, 0u32, 0u32);
+            return TY_UNIT;
+        }
+        let inner = lt_resolve_type_depth(e, limit, module, flags_depth + 2u32, out_info);
+        if inner == 0u32 { return 0u32; }
+        let close = lean_scan(out_info[0u32], limit);
+        if lean_op_id(close) == LOP_RPAREN {
+            out_info[0u32] = u32_high(close);
+            return inner;
+        }
+        return inner;
+    }
+
+    // Subtype `{ x : T // P }` or `{ x // P }`
+    if op == LOP_LBRACE {
+        let close_after = lean_skip_balanced(tok, limit, '{', '}');
+        let inner_lim = if close_after > e && close_after <= limit { close_after - 1u32 } else { limit };
+        let var_tok = lean_scan(e, inner_lim);
+        let sep_tok = lean_scan(u32_high(var_tok), inner_lim);
+        var base_ty = TY_MATH_NAT;
+        var scan_cur = u32_high(var_tok);
+        if lean_op_id(sep_tok) == LOP_COLON {
+            let sub_buf: Array<U32> = [];
+            let sub = &sub_buf;
+            let resolved = lt_resolve_type_depth(u32_high(sep_tok), inner_lim, module, flags_depth + 2u32, sub);
+            if resolved != 0u32 {
+                base_ty = resolved;
+                scan_cur = sub[0u32];
+            }
+        }
+        // Locate `//` (`LOP_SUBTYPE`) inside the braces
+        var ref_start = 0u32;
+        var ref_end = 0u32;
+        var c = if scan_cur > inner_lim { inner_lim } else { scan_cur };
+        while c < inner_lim {
+            invariant c <= inner_lim
+            decreases inner_lim - c
+            let t = lean_scan(c, inner_lim);
+            if lean_tok_is_empty(t) { break; }
+            let nt = u32_high(t);
+            if nt <= c || nt > inner_lim { break; }
+            if lean_op_id(t) == LOP_SUBTYPE {
+                ref_start = lean_skip_ws(nt, inner_lim);
+                ref_end = inner_lim;
+                break;
+            }
+            c = nt;
+        }
+        lt_write_out(out_info, close_after, LTY_FLAG_SUBTYPE, ref_start, ref_end);
+        return base_ty;
+    }
+
+    // Dew checked reference interop `&T`
+    if lean_tok_is1(tok, '&') {
+        let sub_buf: Array<U32> = [];
+        let sub = &sub_buf;
+        let inner = lt_resolve_atom(e, limit, module, flags_depth + 2u32, sub);
+        if inner == 0u32 {
+            lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        let rty = reference_type_in(module, inner);
+        lt_write_out(out_info, sub[0u32], sub[1u32], sub[2u32], sub[3u32]);
+        return if rty != 0u32 { rty } else { inner };
+    }
+
+    // Keyword sorts: `Prop`, `Type`, `Sort`
+    let kw = lean_keyword_id(tok);
+    if kw == LKW_PROP {
+        lt_write_out(out_info, e, LTY_FLAG_PROP, 0u32, 0u32);
+        return TY_BOOL;
+    }
+    if kw == LKW_TYPE || kw == LKW_SORT {
+        var end_p = e;
+        let nxt = lean_scan(e, limit);
+        if !lean_tok_is_empty(nxt) && !lean_has_newline_between(e, u32_low(nxt)) {
+            let nk = lean_tok_kind(nxt);
+            if nk == LTOK_INT { end_p = u32_high(nxt); }
+        }
+        lt_write_out(out_info, end_p, LTY_FLAG_UNIT, 0u32, 0u32);
+        return TY_UNIT;
+    }
+
+    // Built-in non-parametric scalar/primitive types
+    let scalar = lt_builtin_scalar_type(tok, module);
+    if scalar != 0u32 {
+        let fl = if scalar == TY_UNIT { LTY_FLAG_UNIT } else { 0u32 };
+        lt_write_out(out_info, e, fl, 0u32, 0u32);
+        return scalar;
+    }
+
+    let len = e - s;
+    let b0 = source_byte(s);
+
+    // `IO T`
+    if len == 2u32 && b0 == 'I' && source_byte(s + 1u32) == 'O' {
+        let sub_buf: Array<U32> = [];
+        let sub = &sub_buf;
+        let inner = lt_resolve_atom(e, limit, module, flags_depth + 2u32, sub);
+        if inner == 0u32 {
+            lt_write_out(out_info, e, LTY_FLAG_IO | LTY_FLAG_UNIT, 0u32, 0u32);
+            return TY_UNIT;
+        }
+        lt_write_out(out_info, sub[0u32], sub[1u32] | LTY_FLAG_IO, sub[2u32], sub[3u32]);
+        return inner;
+    }
+
+    // `Fin expr`
+    if len == 3u32 && b0 == 'F' && feature_word(tok, "Fin") {
+        let bound_span = lt_scan_fin_bound(e, limit);
+        let bs = u32_low(bound_span);
+        let be = u32_high(bound_span);
+        var end_p = be;
+        let peek_open = lean_scan(e, limit);
+        if lean_op_id(peek_open) == LOP_LPAREN {
+            end_p = lean_skip_balanced(peek_open, limit, '(', ')');
+        }
+        lt_write_out(out_info, end_p, LTY_FLAG_FIN, bs, be);
+        return if proof_ctx { TY_MATH_NAT } else { TY_U64 };
+    }
+
+    // `BitVec N`
+    if len == 6u32 && b0 == 'B' && feature_word(tok, "BitVec") {
+        let wtok = lean_scan(e, limit);
+        var width = 64u64;
+        var end_p = u32_high(wtok);
+        if lean_op_id(wtok) == LOP_LPAREN {
+            let inner_w = lean_scan(u32_high(wtok), limit);
+            if lean_tok_kind(inner_w) == LTOK_INT { width = lean_parse_nat_lit(inner_w); }
+            end_p = lean_skip_balanced(wtok, limit, '(', ')');
+        } else if lean_tok_kind(wtok) == LTOK_INT {
+            width = lean_parse_nat_lit(wtok);
+        } else {
+            end_p = e;
+        }
+        lt_write_out(out_info, end_p, 0u32, 0u32, 0u32);
+        return lt_bitvec_width_ty(width);
+    }
+
+    // `Seq T` / `List T` / `Array T` / `Set T`
+    if (len == 3u32 && b0 == 'S' && (feature_word(tok, "Seq") || feature_word(tok, "Set"))) ||
+       (len == 4u32 && b0 == 'L' && feature_word(tok, "List")) ||
+       (len == 5u32 && b0 == 'A' && feature_word(tok, "Array")) {
+        let is_set = len == 3u32 && source_byte(s + 2u32) == 't';
+        let is_array = len == 5u32;
+        let sub_buf: Array<U32> = [];
+        let sub = &sub_buf;
+        let elem_ty = lt_resolve_atom(e, limit, module, flags_depth + 2u32, sub);
+        if elem_ty == 0u32 {
+            lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        var res_ty = 0u32;
+        if is_set {
+            res_ty = intern_math_set_type(module, elem_ty);
+        } else if is_array {
+            res_ty = if proof_ctx && lean_type_is_proof_only(elem_ty) {
+                intern_math_seq_type(module, elem_ty)
+            } else {
+                intern_array_type(module, elem_ty)
+            };
+        } else {
+            // `List T` / `Seq T`
+            res_ty = if proof_ctx || lean_type_is_proof_only(elem_ty) {
+                intern_math_seq_type(module, elem_ty)
+            } else {
+                intern_array_type(module, elem_ty)
+            };
+        }
+        lt_write_out(out_info, sub[0u32], 0u32, 0u32, 0u32);
+        return res_ty;
+    }
+
+    // `Map K V` / `HashMap K V`
+    if (len == 3u32 && b0 == 'M' && feature_word(tok, "Map")) ||
+       (len == 7u32 && b0 == 'H' && feature_word(tok, "HashMap")) {
+        let k_buf: Array<U32> = [];
+        let k_info = &k_buf;
+        let k_ty = lt_resolve_atom(e, limit, module, flags_depth + 2u32, k_info);
+        if k_ty == 0u32 {
+            lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        let v_buf: Array<U32> = [];
+        let v_info = &v_buf;
+        let v_ty = lt_resolve_atom(k_info[0u32], limit, module, flags_depth + 2u32, v_info);
+        if v_ty == 0u32 {
+            lt_write_out(out_info, k_info[0u32], 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        lt_write_out(out_info, v_info[0u32], 0u32, 0u32, 0u32);
+        return intern_math_map_type(module, k_ty, v_ty);
+    }
+
+    // `Prod A B`
+    if len == 4u32 && b0 == 'P' && feature_word(tok, "Prod") {
+        let a_buf: Array<U32> = [];
+        let a_info = &a_buf;
+        let a_ty = lt_resolve_atom(e, limit, module, flags_depth + 2u32, a_info);
+        if a_ty == 0u32 {
+            lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        let b_buf: Array<U32> = [];
+        let b_info = &b_buf;
+        let b_ty = lt_resolve_atom(a_info[0u32], limit, module, flags_depth + 2u32, b_info);
+        if b_ty == 0u32 {
+            lt_write_out(out_info, a_info[0u32], 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        let elems_buf: Array<U32> = [];
+        let elems = &elems_buf;
+        elems.push(a_ty);
+        elems.push(b_ty);
+        lt_write_out(out_info, b_info[0u32], 0u32, 0u32, 0u32);
+        return lean_make_tuple_type(module, elems);
+    }
+
+    // `Option T` (resolves Dew's generic `Option<T>` in `module`)
+    if len == 6u32 && b0 == 'O' && feature_word(tok, "Option") {
+        let opt_decl = lean_find_dew_symbol(module, s, e);
+        if opt_decl != 0u32 {
+            return lt_resolve_user_decl(opt_decl, e, limit, module, flags_depth, out_info);
+        }
+    }
+
+    // User types: search Lean attached scope first, then Dew symbol table!
+    let lsym = lean_module_lookup_sym(module, tok, false);
+    if lsym != 0u32 {
+        let row = lean_module_sym_row(module, lsym);
+        if row != 0u32 {
+            return lt_resolve_user_decl(row, e, limit, module, flags_depth, out_info);
+        }
+    }
+    let drow = lean_find_dew_symbol(module, s, e);
+    if drow != 0u32 {
+        return lt_resolve_user_decl(drow, e, limit, module, flags_depth, out_info);
+    }
+
+    lt_write_out(out_info, e, 0u32, 0u32, 0u32);
+    0u32
+}
+
+// Resolve a Lean type expression including `A × B` product chains.
+local recursive fn lt_resolve_type_depth(
+    pos: U32,
+    limit: U32,
+    module: Words,
+    flags_depth: U32,
+    out_info: Words
+) -> U32 {
+    let depth = flags_depth >> 1u32;
+    if depth >= 64u32 || pos >= limit {
+        lt_write_out(out_info, pos, 0u32, 0u32, 0u32);
+        return 0u32;
+    }
+    prove depth < 64u32
+
+    let first_ty = lt_resolve_atom(pos, limit, module, flags_depth + 2u32, out_info);
+    if first_ty == 0u32 { return 0u32; }
+
+    var cur_end = out_info[0u32];
+    let nxt = lean_scan(cur_end, limit);
+    if lean_op_id(nxt) != LOP_TIMES {
+        return first_ty;
+    }
+
+    let elems_buf: Array<U32> = [];
+    let elems = &elems_buf;
+    elems.push(first_ty);
+    let sub_buf: Array<U32> = [];
+    let sub = &sub_buf;
+    var count = 1u32;
+    while count < 32u32 {
+        invariant count <= 32u32
+        decreases 32u32 - count
+        let op_tok = lean_scan(cur_end, limit);
+        if lean_op_id(op_tok) != LOP_TIMES { break; }
+        let rhs_ty = lt_resolve_atom(u32_high(op_tok), limit, module, flags_depth + 2u32, sub);
+        if rhs_ty == 0u32 {
+            lt_write_out(out_info, cur_end, 0u32, 0u32, 0u32);
+            return 0u32;
+        }
+        elems.push(rhs_ty);
+        cur_end = sub[0u32];
+        count = count + 1u32;
+    }
+    lt_write_out(out_info, cur_end, 0u32, 0u32, 0u32);
+    lean_make_tuple_type(module, elems)
+}
+
+// Public entry point: parse and resolve a Lean 4 type expression starting at `pos`
+// up to `limit`, writing `[end_pos, flags, ref_start, ref_end]` into `out_info`.
+fn lean_resolve_type(
+    pos: U32,
+    limit: U32,
+    module: Words,
+    proof_ctx: Bool,
+    out_info: Words
+) -> U32 {
+    let flags_depth = if proof_ctx { 1u32 } else { 0u32 };
+    prove flags_depth <= 1u32
+    lt_resolve_type_depth(pos, limit, module, flags_depth, out_info)
+}

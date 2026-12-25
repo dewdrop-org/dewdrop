@@ -796,6 +796,7 @@ local recursive fn ptac_import_enc(
         return ptac_intern(arena, u32_pair(PTAC_NODE_OP, op), u32_pair(a_id, 0u32), u32_pair(0u32, ty));
     }
     if op == OP_MATH_ADD || op == OP_MATH_SUB || op == OP_MATH_MUL ||
+        op == OP_MATH_NAT_SUB || op == OP_MATH_DIV || op == OP_MATH_MOD || op == OP_MATH_POW ||
         (op >= OP_MATH_EQ && op <= OP_MATH_GE) ||
         op == OP_SEQ_PUSH || op == OP_SEQ_GET ||
         op == OP_SET_INSERT || op == OP_SET_REMOVE || op == OP_SET_CONTAINS ||
@@ -1190,10 +1191,58 @@ local fn ptac_lin_node_bounds(ctx: PtacCtx, id_in: U32, out_lh: Words, depth: U3
     false
 }
 
+local fn ptac_const_nonneg_val(arena: Words, id_in: U32, out: Words) -> Bool {
+    if out.length < 2u32 { return false; }
+    var cur = id_in;
+    var hops = 0u32;
+    while hops < 4u32 && cur != 0u32 {
+        invariant hops <= 4u32
+        decreases 4u32 - hops
+        let nb0 = ptac_node_base(cur);
+        if nb0 + PTAC_NODE_STRIDE > arena.length { return false; }
+        if arena[nb0] == PTAC_NODE_OP && arena[nb0 + 1u32] == OP_MATH_FROM_INT {
+            cur = arena[nb0 + 2u32];
+            hops = hops + 1u32;
+        } else {
+            break;
+        }
+    }
+    if cur == 0u32 { return false; }
+    let nb = ptac_node_base(cur);
+    if nb >= arena.length || arena.length - nb < PTAC_NODE_STRIDE || arena[nb] != PTAC_NODE_CONST { return false; }
+    let op = arena[nb + 1u32];
+    let mag = u32_pair(arena[nb + 2u32], arena[nb + 3u32]);
+    let sg = arena[nb + 4u32];
+    let ty = arena[nb + 5u32];
+    if op == 1u32 {
+        if sg != 0u32 && mag != 0u64 { return false; }
+        if mag >= PABS_SIGN64 { return false; }
+        out[0] = u32_low(mag);
+        out[1] = u32_high(mag);
+        return true;
+    }
+    if op == 0u32 {
+        if ptac_is_signed_fixed_ty(ty) {
+            let sx = eval_sign_extend_64(eval_kind_from_ty(ty), mag);
+            if sx >= U64_SIGN_BIT { return false; }
+            out[0] = u32_low(sx);
+            out[1] = u32_high(sx);
+            return true;
+        }
+        if ptac_is_unsigned_fixed_ty(ty) && mag < PABS_SIGN64 {
+            out[0] = u32_low(mag);
+            out[1] = u32_high(mag);
+            return true;
+        }
+    }
+    false
+}
+
 local fn ptac_lin_is_nonneg_node(ctx: PtacCtx, id: U32) -> Bool {
     let ty = ptac_node_ty(ctx.arena, id);
     let op = ptac_node_op(ctx.arena, id);
-    if ty == TY_MATH_NAT || op == OP_SEQ_LEN || op == OP_BYTES_LEN || ptac_is_unsigned_fixed_ty(ty) {
+    if ty == TY_MATH_NAT || op == OP_SEQ_LEN || op == OP_BYTES_LEN ||
+        op == OP_MATH_NAT_SUB || ptac_is_unsigned_fixed_ty(ty) {
         return true;
     }
     prove ty != TY_MATH_NAT
@@ -1939,6 +1988,229 @@ local fn ptac_fm_unsat(ineqs_in: Words, n_ineqs_in: U32, nvars: U32) -> Bool {
     false
 }
 
+local fn ptac_lin_expand_math_vars(
+    ctx: PtacCtx,
+    var_ids: Words,
+    ineqs_cnt: Words,
+    ineqs: Words,
+    nat_sub_vars: Words
+) -> U32 {
+    returns(st => st <= 2u32)
+    let arena = ctx.arena;
+    let seen_div_q: Array<U32> = [];
+    let kv: Array<U32> = [0u32, 0u32];
+    let va: Array<U32> = [];
+    let vb: Array<U32> = [];
+    let rhs_v: Array<U32> = [];
+    let uv: Array<U32> = [];
+    let z = ptac_b_zero();
+    let one = z + 1u64;
+    var vi = 0u32;
+    while vi < var_ids.length && vi < PTAC_MAX_LIN_VARS {
+        invariant vi <= PTAC_MAX_LIN_VARS
+        decreases PTAC_MAX_LIN_VARS - vi
+        let next_vi = vi + 1u32;
+        let vid = var_ids[vi];
+        let vop = ptac_node_op(arena, vid);
+        if vop == OP_MATH_NAT_SUB {
+            let vnb = ptac_node_base(vid);
+            let a_id = arena[vnb + 2u32];
+            let b_id = arena[vnb + 3u32];
+            if ptac_lin_extract(ctx, a_id, var_ids, &va, 12u32) &&
+                ptac_lin_extract(ctx, b_id, var_ids, &vb, 12u32) {
+                nat_sub_vars.push(vi);
+            }
+        } else if vop == OP_SELECT {
+            let vnb = ptac_node_base(vid);
+            let t_id = arena[vnb + 2u32];
+            let e_id = arena[vnb + 3u32];
+            let c_id = arena[vnb + 4u32];
+            let ck = ptac_cmp_kind_from_op(ptac_node_op(arena, c_id));
+            if ck >= 1u32 && ck <= 4u32 &&
+                ptac_lin_extract(ctx, t_id, var_ids, &va, 12u32) &&
+                ptac_lin_extract(ctx, e_id, var_ids, &vb, 12u32) {
+                nat_sub_vars.push(vi);
+            }
+        } else if vop == OP_MATH_DIV || vop == OP_MATH_MOD {
+            let vnb = ptac_node_base(vid);
+            let a_id = arena[vnb + 2u32];
+            let b_id = arena[vnb + 3u32];
+            let vty = arena[vnb + 5u32];
+            if ptac_const_nonneg_val(arena, b_id, &kv) {
+                let k = u32_pair(kv[0], kv[1]);
+                if k == 0u64 {
+                    ptac_lin_clear_vec(&uv);
+                    ptac_lin_set_coeff(&uv, 0u32, vi, one);
+                    if vop == OP_MATH_DIV {
+                        ptac_lin_clear_vec(&rhs_v);
+                        if ptac_lin_add_cmp(ineqs, ineqs_cnt, &uv, &rhs_v, 0u32) == 2u32 { return 2u32; }
+                    } else if ptac_lin_extract(ctx, a_id, var_ids, &va, 12u32) {
+                        if ptac_lin_add_cmp(ineqs, ineqs_cnt, &uv, &va, 0u32) == 2u32 { return 2u32; }
+                    }
+                } else if k < PABS_SIGN64 {
+                    let q_id = ptac_intern(arena, u32_pair(PTAC_NODE_OP, OP_MATH_DIV), u32_pair(a_id, b_id), u32_pair(0u32, vty));
+                    let r_id = ptac_intern(arena, u32_pair(PTAC_NODE_OP, OP_MATH_MOD), u32_pair(a_id, b_id), u32_pair(0u32, vty));
+                    var dup = false;
+                    var si = 0u32;
+                    let n_seen = seen_div_q.length;
+                    while si < n_seen {
+                        invariant si <= n_seen
+                        decreases n_seen - si
+                        if seen_div_q[si] == q_id { dup = true; break; }
+                        si = si + 1u32;
+                    }
+                    if !dup && q_id != 0u32 && r_id != 0u32 {
+                        seen_div_q.push(q_id);
+                        let qv = ptac_lin_intern_var(var_ids, q_id);
+                        let rv = ptac_lin_intern_var(var_ids, r_id);
+                        if qv != U32_MAX && rv != U32_MAX && ptac_lin_extract(ctx, a_id, var_ids, &va, 12u32) {
+                            ptac_lin_clear_vec(&rhs_v);
+                            ptac_lin_set_coeff(&rhs_v, 0u32, qv, PABS_SIGN64 + k);
+                            ptac_lin_set_coeff(&rhs_v, 0u32, rv, one);
+                            if ptac_lin_add_cmp(ineqs, ineqs_cnt, &va, &rhs_v, 0u32) == 2u32 { return 2u32; }
+                            // 0 <= r <= k - 1
+                            ptac_lin_clear_vec(&uv);
+                            ptac_lin_set_coeff(&uv, 0u32, rv, PABS_SIGN64 - 1u64);
+                            if ptac_lin_push_ineq(ineqs, ineqs_cnt, &uv, z) == 2u32 { return 2u32; }
+                            ptac_lin_clear_vec(&uv);
+                            ptac_lin_set_coeff(&uv, 0u32, rv, one);
+                            if ptac_lin_push_ineq(ineqs, ineqs_cnt, &uv, PABS_SIGN64 + (k - 1u64)) == 2u32 { return 2u32; }
+                        }
+                    }
+                }
+            }
+        }
+        vi = next_vi;
+    }
+    1u32
+}
+
+local recursive fn ptac_lin_split_nat_sub(
+    ctx: PtacCtx,
+    var_ids: Words,
+    ineqs: Words,
+    n_ineqs_cnt: U32,
+    nat_sub_vars: Words,
+    rem_splits: U32
+) -> Bool {
+    decreases rem_splits
+    if ptac_fm_unsat(ineqs, n_ineqs_cnt, var_ids.length) { return true; }
+    if rem_splits == 0u32 { return false; }
+    let idx = rem_splits - 1u32;
+    if idx >= nat_sub_vars.length { return false; }
+    let vi = nat_sub_vars[idx];
+    if vi >= var_ids.length { return false; }
+    let vid = var_ids[vi];
+    let nb = ptac_node_base(vid);
+    if nb + PTAC_NODE_STRIDE > ctx.arena.length { return false; }
+    let vop = ctx.arena[nb + 1u32];
+    if vop == OP_SELECT {
+        let t_id = ctx.arena[nb + 2u32];
+        let e_id = ctx.arena[nb + 3u32];
+        let c_id = ctx.arena[nb + 4u32];
+        let c_op = ptac_node_op(ctx.arena, c_id);
+        let ck = ptac_cmp_kind_from_op(c_op);
+        if ck < 1u32 || ck > 4u32 { return false; }
+        let cnb = ptac_node_base(c_id);
+        if cnb + PTAC_NODE_STRIDE > ctx.arena.length { return false; }
+        let cl_id = ctx.arena[cnb + 2u32];
+        let cr_id = ctx.arena[cnb + 3u32];
+        if !ptac_lin_cmp_operands_ok(ctx, c_op, cl_id, cr_id) { return false; }
+        let vcl: Array<U32> = [];
+        let vcr: Array<U32> = [];
+        let vt: Array<U32> = [];
+        let ve: Array<U32> = [];
+        if !ptac_lin_extract(ctx, cl_id, var_ids, &vcl, 12u32) ||
+            !ptac_lin_extract(ctx, cr_id, var_ids, &vcr, 12u32) ||
+            !ptac_lin_extract(ctx, t_id, var_ids, &vt, 12u32) ||
+            !ptac_lin_extract(ctx, e_id, var_ids, &ve, 12u32) {
+            return false;
+        }
+        let vr: Array<U32> = [];
+        ptac_lin_clear_vec(&vr);
+        ptac_lin_set_coeff(&vr, 0u32, vi, PABS_SIGN64 + 1u64);
+        let neg_ck = if ck == 1u32 { 4u32 } else if ck == 2u32 { 3u32 } else if ck == 3u32 { 2u32 } else { 1u32 };
+
+        // Branch 1: cond holds AND r = t
+        let ineqs1: Array<U32> = [];
+        ptac_copy_words(&ineqs1, ineqs, 0u32, n_ineqs_cnt * PTAC_LIN_ROW_STRIDE);
+        let n1: Array<U32> = [n_ineqs_cnt];
+        let s1a = ptac_lin_add_cmp(&ineqs1, &n1, &vcl, &vcr, ck);
+        var b1_unsat = s1a == 2u32;
+        if !b1_unsat {
+            if s1a == 0u32 { return false; }
+            let s1b = ptac_lin_add_cmp(&ineqs1, &n1, &vr, &vt, 0u32);
+            if s1b == 2u32 {
+                b1_unsat = true;
+            } else if s1b == 0u32 {
+                return false;
+            } else {
+                b1_unsat = ptac_lin_split_nat_sub(ctx, var_ids, &ineqs1, n1[0], nat_sub_vars, rem_splits - 1u32);
+            }
+        }
+        if !b1_unsat { return false; }
+
+        // Branch 2: !cond holds AND r = e
+        let ineqs2: Array<U32> = [];
+        ptac_copy_words(&ineqs2, ineqs, 0u32, n_ineqs_cnt * PTAC_LIN_ROW_STRIDE);
+        let n2: Array<U32> = [n_ineqs_cnt];
+        let s2a = ptac_lin_add_cmp(&ineqs2, &n2, &vcl, &vcr, neg_ck);
+        if s2a == 2u32 { return true; }
+        if s2a == 0u32 { return false; }
+        let s2b = ptac_lin_add_cmp(&ineqs2, &n2, &vr, &ve, 0u32);
+        if s2b == 2u32 { return true; }
+        if s2b == 0u32 { return false; }
+        return ptac_lin_split_nat_sub(ctx, var_ids, &ineqs2, n2[0], nat_sub_vars, rem_splits - 1u32);
+    }
+    let a_id = ctx.arena[nb + 2u32];
+    let b_id = ctx.arena[nb + 3u32];
+    let va: Array<U32> = [];
+    let vb: Array<U32> = [];
+    if !ptac_lin_extract(ctx, a_id, var_ids, &va, 12u32) ||
+        !ptac_lin_extract(ctx, b_id, var_ids, &vb, 12u32) {
+        return false;
+    }
+    let vr: Array<U32> = [];
+    let vz: Array<U32> = [];
+    let diff_ab: Array<U32> = [];
+    ptac_lin_clear_vec(&vr);
+    ptac_lin_set_coeff(&vr, 0u32, vi, PABS_SIGN64 + 1u64);
+    ptac_lin_clear_vec(&vz);
+    ptac_lin_clear_vec(&diff_ab);
+    if !ptac_lin_vec_combine(&diff_ab, &va, &vb, true) { return false; }
+
+    // Branch 1: a >= b AND r = a - b
+    let ineqs1: Array<U32> = [];
+    ptac_copy_words(&ineqs1, ineqs, 0u32, n_ineqs_cnt * PTAC_LIN_ROW_STRIDE);
+    let n1: Array<U32> = [n_ineqs_cnt];
+    let s1a = ptac_lin_add_cmp(&ineqs1, &n1, &va, &vb, 4u32);
+    var b1_unsat = s1a == 2u32;
+    if !b1_unsat {
+        if s1a == 0u32 { return false; }
+        let s1b = ptac_lin_add_cmp(&ineqs1, &n1, &vr, &diff_ab, 0u32);
+        if s1b == 2u32 {
+            b1_unsat = true;
+        } else if s1b == 0u32 {
+            return false;
+        } else {
+            b1_unsat = ptac_lin_split_nat_sub(ctx, var_ids, &ineqs1, n1[0], nat_sub_vars, rem_splits - 1u32);
+        }
+    }
+    if !b1_unsat { return false; }
+
+    // Branch 2: a <= b - 1 (a < b) AND r = 0
+    let ineqs2: Array<U32> = [];
+    ptac_copy_words(&ineqs2, ineqs, 0u32, n_ineqs_cnt * PTAC_LIN_ROW_STRIDE);
+    let n2: Array<U32> = [n_ineqs_cnt];
+    let s2a = ptac_lin_add_cmp(&ineqs2, &n2, &va, &vb, 1u32);
+    if s2a == 2u32 { return true; }
+    if s2a == 0u32 { return false; }
+    let s2b = ptac_lin_add_cmp(&ineqs2, &n2, &vr, &vz, 0u32);
+    if s2b == 2u32 { return true; }
+    if s2b == 0u32 { return false; }
+    ptac_lin_split_nat_sub(ctx, var_ids, &ineqs2, n2[0], nat_sub_vars, rem_splits - 1u32)
+}
+
 local recursive fn ptac_lin_solve_goal(ctx: PtacCtx, goal_id: U32, depth: U32) -> U32 {
     decreases depth
     if depth == 0u32 { return PVERDICT_UNDECIDED; }
@@ -1956,24 +2228,89 @@ local recursive fn ptac_lin_solve_goal(ctx: PtacCtx, goal_id: U32, depth: U32) -
     if ptac_is_bin_logic_or(arena, goal_id) {
         let p = ptac_logic_pair(arena, goal_id);
         let lp = u32_low(p);
-        if ptac_is_logic_not(arena, lp) {
-            let ext_hyps: Array<U32> = [];
-            let n_hyps = ctx.hyp_ids.length;
-            var hi = 0u32;
-            while hi < n_hyps {
-                invariant hi <= n_hyps
-                decreases n_hyps - hi
-                ext_hyps.push(ctx.hyp_ids[hi]);
-                hi = hi + 1u32;
-            }
-            ptac_split_and(arena, ptac_logic_not_arg(arena, lp), &ext_hyps, 16u32);
-            let sub = PtacCtx::{
-                arena: ctx.arena; abs_buf: ctx.abs_buf; rels: ctx.rels;
-                param_rows: ctx.param_rows; hyp_ids: &ext_hyps;
-            };
-            return ptac_lin_solve_goal(sub, u32_high(p), depth - 1u32);
+        let rp = u32_high(p);
+        let ext_hyps: Array<U32> = [];
+        let n_hyps = ctx.hyp_ids.length;
+        var hi = 0u32;
+        while hi < n_hyps {
+            invariant hi <= n_hyps
+            decreases n_hyps - hi
+            ext_hyps.push(ctx.hyp_ids[hi]);
+            hi = hi + 1u32;
         }
-        return PVERDICT_UNDECIDED;
+        if ptac_is_logic_not(arena, lp) {
+            ptac_split_and(arena, ptac_logic_not_arg(arena, lp), &ext_hyps, 16u32);
+        } else {
+            let neg_lp = ptac_mk_not(arena, lp);
+            if neg_lp == 0u32 { return PVERDICT_UNDECIDED; }
+            ptac_split_and(arena, neg_lp, &ext_hyps, 16u32);
+        }
+        let sub = PtacCtx::{
+            arena: ctx.arena; abs_buf: ctx.abs_buf; rels: ctx.rels;
+            param_rows: ctx.param_rows; hyp_ids: &ext_hyps;
+        };
+        return ptac_lin_solve_goal(sub, rp, depth - 1u32);
+    }
+
+    // Split any `a != b` hypothesis into two linear branches: `(a < b |- goal)` AND `(a > b |- goal)`.
+    if depth >= 2u32 {
+        let n_h = ctx.hyp_ids.length;
+        var s_idx = n_h;
+        var hi_ne = 0u32;
+        while hi_ne < n_h {
+            invariant hi_ne <= n_h
+            decreases n_h - hi_ne
+            let hop = ptac_node_op(arena, ctx.hyp_ids[hi_ne]);
+            if hop == OP_MATH_NE || hop == OP_I32_NE || hop == OP_I64_NE {
+                s_idx = hi_ne;
+                break;
+            }
+            hi_ne = hi_ne + 1u32;
+        }
+        if s_idx < n_h {
+            let hid = ctx.hyp_ids[s_idx];
+            let hop = ptac_node_op(arena, hid);
+            let hnb = ptac_node_base(hid);
+            let hl = arena[hnb + 2u32];
+            let hr = arena[hnb + 3u32];
+            let hty = ptac_node_ty(arena, hl);
+            let is_u = ptac_is_unsigned_fixed_ty(hty);
+            let lt_op = if hop == OP_MATH_NE { OP_MATH_LT }
+                else if hop == OP_I32_NE { if is_u { OP_I32_LT_U } else { OP_I32_LT_S } }
+                else { if is_u { OP_I64_LT_U } else { OP_I64_LT_S } };
+            let gt_op = if hop == OP_MATH_NE { OP_MATH_GT }
+                else if hop == OP_I32_NE { if is_u { OP_I32_GT_U } else { OP_I32_GT_S } }
+                else { if is_u { OP_I64_GT_U } else { OP_I64_GT_S } };
+            let lt_id = ptac_intern(arena, u32_pair(PTAC_NODE_OP, lt_op), u32_pair(hl, hr), u32_pair(0u32, TY_BOOL));
+            let gt_id = ptac_intern(arena, u32_pair(PTAC_NODE_OP, gt_op), u32_pair(hl, hr), u32_pair(0u32, TY_BOOL));
+            let h1: Array<U32> = [];
+            let h2: Array<U32> = [];
+            var ci = 0u32;
+            while ci < n_h {
+                invariant ci <= n_h
+                decreases n_h - ci
+                if ci != s_idx {
+                    h1.push(ctx.hyp_ids[ci]);
+                    h2.push(ctx.hyp_ids[ci]);
+                }
+                ci = ci + 1u32;
+            }
+            h1.push(lt_id);
+            h2.push(gt_id);
+            let sub1 = PtacCtx::{
+                arena: ctx.arena; abs_buf: ctx.abs_buf; rels: ctx.rels;
+                param_rows: ctx.param_rows; hyp_ids: &h1;
+            };
+            let sub2 = PtacCtx::{
+                arena: ctx.arena; abs_buf: ctx.abs_buf; rels: ctx.rels;
+                param_rows: ctx.param_rows; hyp_ids: &h2;
+            };
+            if ptac_lin_solve_goal(sub1, goal_id, depth - 1u32) == PVERDICT_PROVEN &&
+                ptac_lin_solve_goal(sub2, goal_id, depth - 1u32) == PVERDICT_PROVEN {
+                return PVERDICT_PROVEN;
+            }
+            return PVERDICT_UNDECIDED;
+        }
     }
 
     let gop = ptac_node_op(arena, goal_id);
@@ -2035,6 +2372,11 @@ local recursive fn ptac_lin_solve_goal(ctx: PtacCtx, goal_id: U32, depth: U32) -
             return PVERDICT_PROVEN;
         }
         hi = hi + 1u32;
+    }
+
+    let nat_sub_vars: Array<U32> = [];
+    if ptac_lin_expand_math_vars(ctx, &var_ids, &n_ineqs, &ineqs, &nat_sub_vars) == 2u32 {
+        return PVERDICT_PROVEN;
     }
 
     let nvars = var_ids.length;
@@ -2117,7 +2459,14 @@ local recursive fn ptac_lin_solve_goal(ctx: PtacCtx, goal_id: U32, depth: U32) -
         ri = next_ri;
     }
 
-    if ptac_fm_unsat(&ineqs, n_ineqs[0], nvars) { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED }
+    if ptac_fm_unsat(&ineqs, n_ineqs[0], nvars) { return PVERDICT_PROVEN; }
+    if nat_sub_vars.length > 0u32 {
+        let max_sp = if nat_sub_vars.length < 4u32 { nat_sub_vars.length } else { 4u32 };
+        if ptac_lin_split_nat_sub(ctx, &var_ids, &ineqs, n_ineqs[0], &nat_sub_vars, max_sp) {
+            return PVERDICT_PROVEN;
+        }
+    }
+    PVERDICT_UNDECIDED
 }
 
 // ============================================================================
@@ -2539,6 +2888,38 @@ local recursive fn ptac_ring_from_node(
                 }
                 if op == OP_MATH_MUL { return ptac_ring_mul_poly(out_poly, &pa, &pb, 0u64); }
                 return ptac_ring_add_poly(out_poly, &pa, &pb, op == OP_MATH_SUB, 0u64);
+            }
+            if op == OP_MATH_POW {
+                let kv: Array<U32> = [0u32, 0u32];
+                if ptac_const_nonneg_val(arena, b, &kv) {
+                    let k64 = u32_pair(kv[0], kv[1]);
+                    if k64 <= u32_pair(PTAC_MAX_RING_DEG, 0u32) {
+                        let k = u32_low(k64);
+                        if k == 0u32 {
+                            return ptac_ring_add_term(out_poly, PABS_SIGN64 + 1u64, &exps, 0u64);
+                        }
+                        let base_p: Array<U32> = [];
+                        if !ptac_ring_from_node(arena, a, 0u64, var_ids, &base_p, next_d) { return false; }
+                        if k == 1u32 {
+                            ptac_copy_words(out_poly, &base_p, 0u32, base_p.length);
+                            return true;
+                        }
+                        let acc: Array<U32> = [];
+                        let prod: Array<U32> = [];
+                        ptac_copy_words(&acc, &base_p, 0u32, base_p.length);
+                        var pi = 1u32;
+                        while pi < k {
+                            invariant pi <= k
+                            decreases k - pi
+                            if !ptac_ring_mul_poly(&prod, &acc, &base_p, 0u64) { return false; }
+                            let _ = acc.truncate(0u32);
+                            ptac_copy_words(&acc, &prod, 0u32, prod.length);
+                            pi = pi + 1u32;
+                        }
+                        ptac_copy_words(out_poly, &acc, 0u32, acc.length);
+                        return true;
+                    }
+                }
             }
         } else {
             let tw = ptac_fixed_width(ty);
@@ -3924,7 +4305,13 @@ fn ptac_prove_math_coll(
 // 5. BOUNDED TERMINATING REWRITE & SIMPLIFIER (`ptac_prove_simp` / `simp`)
 // ============================================================================
 
-local fn ptac_is_math_zero(arena: Words, id: U32) -> Bool {
+local fn ptac_is_math_zero(arena: Words, id_in: U32) -> Bool {
+    var id = id_in;
+    if id == 0u32 { return false; }
+    let nb0 = ptac_node_base(id);
+    if nb0 + PTAC_NODE_STRIDE <= arena.length && arena[nb0] == PTAC_NODE_OP && arena[nb0 + 1u32] == OP_MATH_FROM_INT {
+        id = arena[nb0 + 2u32];
+    }
     if id == 0u32 { return false; }
     let nb = ptac_node_base(id);
     let alen = arena.length;
@@ -3935,7 +4322,13 @@ local fn ptac_is_math_zero(arena: Words, id: U32) -> Bool {
     arena[nb] == PTAC_NODE_CONST && arena[nb + 2u32] == 0u32 && arena[nb + 3u32] == 0u32
 }
 
-local fn ptac_is_math_one(arena: Words, id: U32) -> Bool {
+local fn ptac_is_math_one(arena: Words, id_in: U32) -> Bool {
+    var id = id_in;
+    if id == 0u32 { return false; }
+    let nb0 = ptac_node_base(id);
+    if nb0 + PTAC_NODE_STRIDE <= arena.length && arena[nb0] == PTAC_NODE_OP && arena[nb0 + 1u32] == OP_MATH_FROM_INT {
+        id = arena[nb0 + 2u32];
+    }
     if id == 0u32 { return false; }
     let nb = ptac_node_base(id);
     let alen = arena.length;
@@ -3978,6 +4371,26 @@ local recursive fn ptac_simp_node(arena: Words, id: U32, depth: U32) -> U32 {
                 else { ptac_intern(arena, u32_pair(PTAC_NODE_CONST, 0u32), u32_pair(0u32, 0u32), u32_pair(0u32, ty)) };
         }
         if ptac_is_math_one(arena, ra) { return rb; }
+        if ptac_is_math_one(arena, rb) { return ra; }
+    } else if op == OP_MATH_NAT_SUB {
+        if ptac_is_math_zero(arena, rb) { return ra; }
+        if ptac_is_math_zero(arena, ra) || ra == rb {
+            return ptac_mk_math_const(arena, 0u64, false, ty);
+        }
+    } else if op == OP_MATH_DIV {
+        if ptac_is_math_zero(arena, rb) || ptac_is_math_zero(arena, ra) {
+            return ptac_mk_math_const(arena, 0u64, false, ty);
+        }
+        if ptac_is_math_one(arena, rb) { return ra; }
+    } else if op == OP_MATH_MOD {
+        if ptac_is_math_zero(arena, rb) { return ra; }
+        if ptac_is_math_zero(arena, ra) || ptac_is_math_one(arena, rb) {
+            return ptac_mk_math_const(arena, 0u64, false, ty);
+        }
+    } else if op == OP_MATH_POW {
+        if ptac_is_math_zero(arena, rb) {
+            return ptac_mk_math_const(arena, 1u64, false, ty);
+        }
         if ptac_is_math_one(arena, rb) { return ra; }
     } else if op == OP_MATH_NEG && ty == TY_MATH_INT {
         if ptac_node_op(arena, ra) == OP_MATH_NEG {
