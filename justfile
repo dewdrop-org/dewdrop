@@ -762,6 +762,10 @@ check-lean-smoke: dew
 check-k1: dew
     {{ quote(PYTHON) }} scripts/check_k1.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
 
+# Verify DewIR capability flags, legalization pass, and 4-target parity (x86_64, wasm32, aarch64, riscv64).
+check-dewir-parity: self-host dewlink
+    {{ quote(PYTHON) }} scripts/check_dewir_parity.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
+
 # Formally verify all 99 self_host/ compiler modules with `--prove-strict` across x86_64 and wasm32.
 check-self-host-prove: self-host
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only

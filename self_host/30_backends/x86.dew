@@ -1071,52 +1071,97 @@ fn x86_cvt_f_to_f(code: Words, to_f64: Bool, src_xmm: U32) -> U32 {
     code_bytes(code, 15u32 | (90u32 << 8) | ((192u32 | (src_xmm & 7u32)) << 16), 3)
 }
 
-fn x86_cvt_f64_to_i64_s(code: Words, dst_reg: U32, src_xmm: U32) -> U32 {
+local fn x86_cvttsd2si_raw(code: Words, dst_reg: U32, src_xmm: U32) -> U32 {
     let d7 = dst_reg & 7u32;
     let s7 = src_xmm & 7u32;
     prove d7 <= 7u32 && s7 <= 7u32;
     let modrm = 192u32 | (d7 << 3) | s7;
-    let self_modrm = 192u32 | (s7 << 3) | s7;
-    let zero_modrm = 192u32 | (d7 << 3) | d7;
     if (code[1] & X86_FLAG_V3) != 0 {
         let rxb = ((dst_reg >> 3) << 2) | (src_xmm >> 3);
         x86_vex3(code, rxb, 1u32, 1u32, 0u32, 3u32); // VEX.LIG.F2.0F.W1 2C /r: vcvttsd2si r64, xmm
-        let _ = code_bytes(code, 44u32 | (modrm << 8), 2);
+        return code_bytes(code, 44u32 | (modrm << 8), 2);
+    }
+    let rex = 72u32 | ((dst_reg >> 3) << 2) | (src_xmm >> 3);
+    let _ = code_bytes(code, 242u32 | (rex << 8), 2); // F2 REX.W 0F 2C /r: cvttsd2si r64, xmm
+    code_bytes(code, 15u32 | (44u32 << 8) | (modrm << 16), 3)
+}
+
+// Signed F64 -> I64 saturating truncation (NaN -> 0, >= 2^63/+inf -> I64_MAX, <= -2^63/-inf -> I64_MIN).
+// Clobbers: dst_reg only (zero extra GP or XMM clobbers).
+fn x86_cvt_f64_to_i64_s(code: Words, dst_reg: U32, src_xmm: U32) -> U32 {
+    let d7 = dst_reg & 7u32;
+    let s7 = src_xmm & 7u32;
+    prove d7 <= 7u32 && s7 <= 7u32;
+    let self_modrm = 192u32 | (s7 << 3) | s7;
+    let zero_modrm = 192u32 | (d7 << 3) | d7;
+    let _ = x86_cvttsd2si_raw(code, dst_reg, src_xmm);
+    if (code[1] & X86_FLAG_V3) != 0 {
         let srxb = ((src_xmm >> 3) << 2) | (src_xmm >> 3);
         x86_vex3(code, srxb, 1u32, 0u32, 0u32, 1u32); // vucomisd src, src (PF=1 iff NaN)
         let _ = code_bytes(code, 46u32 | (self_modrm << 8), 2);
     } else {
-        let rex = 72u32 | ((dst_reg >> 3) << 2) | (src_xmm >> 3);
-        let _ = code_bytes(code, 242u32 | (rex << 8), 2); // F2 REX.W 0F 2C /r: cvttsd2si r64, xmm
-        let _ = code_bytes(code, 15u32 | (44u32 << 8) | (modrm << 16), 3);
         let _ = code_bytes(code, 102u32, 1);
         if src_xmm >= 8u32 { let _ = code_bytes(code, 69u32, 1); }
         let _ = code_bytes(code, 15u32 | (46u32 << 8) | (self_modrm << 16), 3);
     }
+    let j_nan = x86_jump(code, 138u32); // jp .nan
+    // dec dst (REX.W [B] FF /1): OF=1 iff dst was 0x8000_0000_0000_0000 (I64_MIN or overflow)
+    let rex_w = 72u32 | (dst_reg >> 3);
+    let _ = code_bytes(code, rex_w | (255u32 << 8) | ((200u32 | d7) << 16), 3);
+    let j_restore = x86_jump(code, 129u32); // jno .restore
+    // Slow path: dst was I64_MIN (exact -2^63, negative overflow, or positive overflow).
+    // Copy IEEE-754 bits of src_xmm into dst_reg and test sign bit.
+    let _ = x86_fp_move(code, src_xmm, dst_reg, false, true);
+    let _ = x86_test_rr(code, true, dst_reg, dst_reg); // SF = sign bit of src_xmm
+    let _ = x86_immediate(code, dst_reg, 0x7FFF_FFFF_FFFF_FFFFu64, true); // movabs dst, I64_MAX (preserves flags)
+    let j_done_pos = x86_jump(code, 137u32); // jns .done (positive overflow -> I64_MAX)
+    // Negative overflow / exact -2^63 falls through to .restore: inc dst turns I64_MAX into I64_MIN!
+    let _ = x86_patch_jump(code, j_restore, code[0]);
+    let _ = code_bytes(code, rex_w | (255u32 << 8) | ((192u32 | d7) << 16), 3); // inc dst
+    let j_done_norm = x86_jump(code, 0u32);
+    let _ = x86_patch_jump(code, j_nan, code[0]);
     if dst_reg >= 8u32 {
-        let _ = code_bytes(code, 123u32 | (3u32 << 8), 2); // jnp +3
-        return code_bytes(code, 69u32 | (49u32 << 8) | (zero_modrm << 16), 3); // xor dst32, dst32
+        let _ = code_bytes(code, 69u32 | (49u32 << 8) | (zero_modrm << 16), 3);
+    } else {
+        let _ = code_bytes(code, 49u32 | (zero_modrm << 8), 2);
     }
-    let _ = code_bytes(code, 123u32 | (2u32 << 8), 2); // jnp +2
-    code_bytes(code, 49u32 | (zero_modrm << 8), 2)
+    let done_pos = code[0];
+    let _ = x86_patch_jump(code, j_done_pos, done_pos);
+    x86_patch_jump(code, j_done_norm, done_pos)
 }
 
-// Unsigned F64 -> U64 truncation (clobbers xmm0, xmm1, RCX).
+// Unsigned F64 -> U64 saturating truncation (NaN/<=0 -> 0, >= 2^64/+inf -> U64_MAX).
+// Clobbers: xmm0, xmm1, RCX, dst_reg.
 fn x86_cvt_f64_to_i64_u(code: Words, dst_reg: U32, src_xmm: U32) -> U32 {
     prove X86_REG_RCX == 1u32;
     if src_xmm != 0u32 { let _ = x86_fp_reg_copy(code, 0u32, src_xmm); }
+    let _ = x86_fp_zero(code, 1u32); // xmm1 = 0.0
+    let _ = x86_fp_ucomi_reg(code, true, 1u32); // vucomisd xmm0, 0.0 (CF|ZF set for <= 0.0 or NaN)
+    let j_zero = x86_jump(code, 134u32); // jbe .zero
     let _ = x86_immediate(code, X86_REG_RCX, 0x43E0_0000_0000_0000u64, true); // 2^63
     let _ = x86_fp_move(code, 1u32, X86_REG_RCX, true, true);
-    let _ = x86_fp_ucomi_reg(code, true, 1u32); // vucomisd %xmm1, %xmm0
+    let _ = x86_fp_ucomi_reg(code, true, 1u32); // vucomisd xmm0, 2^63
     let j_big = x86_jump(code, 131u32); // jae .big (CF == 0 => >= 2^63)
-    let _ = x86_cvt_f64_to_i64_s(code, dst_reg, 0u32);
-    let j_done = x86_jump(code, 0u32);
+    // 0.0 < xmm0 < 2^63: exact truncation with zero overflow/NaN possible.
+    let _ = x86_cvttsd2si_raw(code, dst_reg, 0u32);
+    let j_done1 = x86_jump(code, 0u32);
     let _ = x86_patch_jump(code, j_big, code[0]);
     let _ = x86_fp_math_reg(code, 1u32, true, 1u32); // xmm0 -= 2^63
-    let _ = x86_cvt_f64_to_i64_s(code, dst_reg, 0u32);
+    let _ = x86_fp_ucomi_reg(code, true, 1u32); // vucomisd (xmm0 - 2^63), 2^63
+    let j_sat = x86_jump(code, 131u32); // jae .sat_max (orig >= 2^64 or +inf)
+    let _ = x86_cvttsd2si_raw(code, dst_reg, 0u32);
     let _ = x86_immediate(code, X86_REG_RCX, 0x8000_0000_0000_0000u64, true);
     let _ = x86_alu_rr(code, OP_I32_XOR, true, dst_reg, X86_REG_RCX);
-    x86_patch_jump(code, j_done, code[0])
+    let j_done2 = x86_jump(code, 0u32);
+    let _ = x86_patch_jump(code, j_sat, code[0]);
+    let _ = x86_immediate(code, dst_reg, U64_MAX, true);
+    let j_done3 = x86_jump(code, 0u32);
+    let _ = x86_patch_jump(code, j_zero, code[0]);
+    let _ = x86_immediate(code, dst_reg, 0u64, false);
+    let done_pos = code[0];
+    let _ = x86_patch_jump(code, j_done1, done_pos);
+    let _ = x86_patch_jump(code, j_done2, done_pos);
+    x86_patch_jump(code, j_done3, done_pos)
 }
 
 fn x86_fp_ucomi_reg_rev(code: Words, wide: Bool, dst: U32) -> U32 {
