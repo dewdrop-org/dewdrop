@@ -437,21 +437,30 @@ local fn skip_proof_statement(kind: U32, stop: U32, limit: U32) -> U64 {
 //   - External host SSA  -> raw host row (< PSIDE_PARAM_TAG), remapped at normalization.
 local fn proof_encode_operand(
     tape: Words,
-    val: U32,
-    mark: U32,
+    val_mark: U64,
+    row_off: Words,
     const_map_ext: Words,
     const_map_loc: Words,
     mini_consts: Words
 ) -> U32 {
+    let val = u32_low(val_mark);
+    let mark = u32_high(val_mark);
     if val < TAPE_FIRST_ROW { return val; }
     if val >= mark {
-        return PSIDE_LOCAL_TAG | (val - mark);
+        let rel = val - mark;
+        if row_off.length != 0u32 && (rel % TAPE_STRIDE) == 0u32 {
+            let ri = rel / TAPE_STRIDE;
+            if ri < row_off.length && row_off[ri] != U32_MAX {
+                return PSIDE_LOCAL_TAG | row_off[ri];
+            }
+        }
+        return PSIDE_LOCAL_TAG | rel;
     }
     let op = tape[val];
     if op == OP_PARAM || op == OP_PARAM_U8 {
         return PSIDE_PARAM_TAG | tape[val + 1];
     }
-    if op == OP_CONST {
+    if op == OP_CONST || op == OP_MATH_CONST {
         var i = 0u32;
         while i < const_map_ext.length {
             if const_map_ext[i] == val { return PSIDE_LOCAL_TAG | (const_map_loc[i] | U32_BIT29); }
@@ -549,17 +558,86 @@ proof "proof_lower statement codes and local tag shift invariants" {
 }
 
 // Build a self-contained mini-tape for pure rows `[mark, tape.length)` into `out_mini`
-// and return the shifted `final_cond`.
+// and return the shifted `final_cond`. Unreferenced `OP_TOMBSTONE` (e.g. `bind_scalar`
+// hash-collision chain nodes), `OP_BINDING`, and `OP_DEBUG` rows are compacted out so
+// mini-tapes are deterministic across unrelated function counts and `--debug-info` modes.
 local fn proof_build_mini(tape: Words, mark: U32, cond_row: U32, out_mini: Words) -> U32 {
     let end = tape.length;
     let body_words = if end > mark { end - mark } else { 0u32 };
+    let n_rows = body_words / TAPE_STRIDE;
     let mini_consts: Array<U32> = [];
     let const_map_ext: Array<U32> = [];
     let const_map_loc: Array<U32> = [];
+    let row_off: Array<U32> = [];
     let body_buf: Array<U32> = [];
 
-    var r = mark;
-    while r < end {
+    var has_drop = false;
+    var ri = 0u32;
+    while ri < n_rows {
+        invariant ri <= n_rows;
+        decreases n_rows - ri;
+        let op = tape[mark + ri * TAPE_STRIDE];
+        if op == OP_TOMBSTONE || op == OP_BINDING || op == OP_DEBUG {
+            row_off.push(U32_MAX);
+            has_drop = true;
+        } else {
+            row_off.push(1u32);
+        }
+        ri = ri + 1u32;
+    }
+
+    if has_drop {
+        if cond_row >= mark && cond_row < end && ((cond_row - mark) % TAPE_STRIDE) == 0u32 {
+            let ci = (cond_row - mark) / TAPE_STRIDE;
+            if ci < n_rows { row_off[ci] = 1u32; }
+        }
+        ri = 0u32;
+        while ri < n_rows {
+            invariant ri <= n_rows;
+            decreases n_rows - ri;
+            if row_off[ri] != U32_MAX {
+                let r = mark + ri * TAPE_STRIDE;
+                let mask = proof_mini_operand_mask(tape[r]);
+                var f = 1u32;
+                while f < TAPE_STRIDE {
+                    invariant f <= TAPE_STRIDE;
+                    decreases TAPE_STRIDE - f;
+                    if (mask & (1u32 << f)) != 0u32 {
+                        let tv = tape[r + f];
+                        if tv >= mark && tv < end && ((tv - mark) % TAPE_STRIDE) == 0u32 {
+                            let ti = (tv - mark) / TAPE_STRIDE;
+                            if ti < n_rows { row_off[ti] = 1u32; }
+                        }
+                    }
+                    f = f + 1u32;
+                }
+            }
+            ri = ri + 1u32;
+        }
+        var next_off = 0u32;
+        ri = 0u32;
+        while ri < n_rows {
+            invariant ri <= n_rows;
+            decreases n_rows - ri;
+            if row_off[ri] != U32_MAX {
+                row_off[ri] = next_off;
+                next_off = next_off + TAPE_STRIDE;
+            }
+            ri = ri + 1u32;
+        }
+    } else {
+        reset_words(&row_off, 0u32);
+    }
+
+    ri = 0u32;
+    while ri < n_rows {
+        invariant ri <= n_rows;
+        decreases n_rows - ri;
+        if has_drop && row_off[ri] == U32_MAX {
+            ri = ri + 1u32;
+            continue;
+        }
+        let r = mark + ri * TAPE_STRIDE;
         let op = tape[r];
         let mask = proof_mini_operand_mask(op);
         body_buf.push(op);
@@ -575,33 +653,38 @@ local fn proof_build_mini(tape: Words, mark: U32, cond_row: U32, out_mini: Words
             };
             let orig = if op == OP_BINDING && f == 5u32 { raw_orig & BIND_RANGE_MASK } else { raw_orig };
             let enc = if (mask & (1u32 << f)) != 0 {
-                proof_encode_operand(tape, orig, mark, &const_map_ext, &const_map_loc, &mini_consts)
+                proof_encode_operand(tape, u32_pair(orig, mark), &row_off, &const_map_ext, &const_map_loc, &mini_consts)
             } else { orig };
             body_buf.push(enc);
             f = f + 1;
         }
-        r = r + TAPE_STRIDE;
+        ri = ri + 1u32;
     }
 
-    let enc_cond0 = proof_encode_operand(tape, cond_row, mark, &const_map_ext, &const_map_loc, &mini_consts);
+    let enc_cond0 = proof_encode_operand(tape, u32_pair(cond_row, mark), &row_off, &const_map_ext, &const_map_loc, &mini_consts);
     let cprefix = mini_consts.length;
     let final_cond = proof_shift_local_tag(enc_cond0, cprefix);
+    let compact_words = body_buf.length;
 
     reset_words(out_mini, 0);
     if cprefix == 0u32 {
-        if body_words != 0u32 {
-            let _ = copy_code_words(out_mini, 0, &body_buf, 0, body_words);
+        if compact_words != 0u32 {
+            let _ = copy_code_words(out_mini, 0, &body_buf, 0, compact_words);
         }
         return final_cond;
     }
     let _ = copy_code_words(out_mini, 0, &mini_consts, 0, cprefix);
     var off = 0u32;
-    while off < body_words {
+    while compact_words >= off && compact_words - off >= TAPE_STRIDE {
+        invariant off <= compact_words;
+        decreases compact_words - off;
         let op = body_buf[off];
         let mask = proof_mini_operand_mask(op);
         out_mini.push(op);
         var f = 1u32;
         while f < TAPE_STRIDE {
+            invariant f <= TAPE_STRIDE;
+            decreases TAPE_STRIDE - f;
             let v = body_buf[off + f];
             out_mini.push(if (mask & (1u32 << f)) != 0 { proof_shift_local_tag(v, cprefix) } else { v });
             f = f + 1;
