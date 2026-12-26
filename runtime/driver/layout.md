@@ -43,12 +43,16 @@ and mutation of this record belong to the compiler host.
 | 524, 528, 536 | U32 `-D` define count, U64 `-D` define table mapping and extent (lower half: dense 32-byte entries `{name_ptr, name_len, val_len_and_eq_bit, val_ptr, name_hash, next_1based}`; upper half: `U32` hash-bucket heads for O(1) duplicate checks) |
 | 544, 552, 560 | U64 synthesized `<defines>` Dew `const` source buffer, its scratch extent, and U32 byte length |
 | 564 | U32 resolved `--proof-fuel` cap (`1..1048576`, default `16384`) |
+| 568 | U64 pointer to lazily allocated synthetic K1 source buffer (`STATE_SYNTH_SRC_BUF`; 16-byte header `{extent: U64, len: U32, base: U32}` followed by contiguous UTF-8/ASCII payload bytes; `0` when unused) |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32
 flags word at 28 (lower 16 bits: prelude kind; upper 16 bits: module ID for
 `dh_source_module_id`). On a native stdin source, the path size is zero. For
-embedded preludes, descriptors -1 and -2 identify their static byte records.
+embedded preludes, descriptors -1 and -2 identify their static byte records;
+`prelude_kind == 3` reads from `STATE_DEFINE_SRC_PTR`, `prelude_kind == 4`
+synthesizes `"main"`, and `prelude_kind == 5` stores the byte offset within
+`STATE_SYNTH_SRC_BUF + 16` at offset 0 (with K1 tag `49152` in upper 16 bits).
 
 Each window descriptor stores its start and byte count as U32 at offsets 0
 and 4, and the U64 backing address at offset 8. The workspace begins with

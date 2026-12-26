@@ -1,0 +1,2474 @@
+// Direct-to-SSA K1 Comptime Tape Interpreter — Layer 10:
+// Zero-AST, zero-recursion, fuel-bounded evaluator over Dewdrop's 7-word SSA tape
+// for K1 comptime evaluation (`#static`, `#if`, `#for`, `#meta`, `macro`, `static T`).
+//
+// Layer 10 compliance: depends strictly on `00_schema/*` and `10_frontend/*`.
+// Zero `recursive fn`, zero `dd_copy`, zero `assume`.
+
+// ============================================================================
+// Synthetic Source Buffer Host ABI (`prelude_kind == 5`)
+// ============================================================================
+
+extern "rt" {
+    fn source_synth_begin() -> U32 = "dh_source_synth_begin";
+    fn source_synth_push8(packed_le_bytes: U64, count: U32) -> U32 = "dh_source_synth_push8";
+    fn source_synth_finish() -> U64 = "dh_source_synth_finish";
+}
+
+// Splice a byte buffer (`bytes[i] & 255u32`) into a new synthetic K1 source range `u32_pair(start, end)`.
+fn k1_synth_push_bytes(bytes: Words) -> U64 {
+    if source_synth_begin() == 0u32 { return 0u64; }
+    let n = bytes.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        var packed = 0u64;
+        var cnt = 0u32;
+        while cnt < 8u32 && i < n {
+            invariant cnt <= 8u32
+            invariant i <= n
+            decreases 8u32 - cnt
+            let b = u64_from_u32(bytes[i] & 255u32);
+            packed = packed | (b << u64_from_u32(cnt * 8u32));
+            cnt = cnt + 1u32;
+            i = i + 1u32;
+        }
+        if source_synth_push8(packed, cnt) == 0u32 { return 0u64; }
+    }
+    source_synth_finish()
+}
+
+// ============================================================================
+// Constants & Error / Heap Header Layout
+// ============================================================================
+
+const K1_CT_HEAP_HDR_WORDS: U32 = 16u32
+const K1_CT_HEAP_BASE: U32 = 64u32
+const K1_CT_HEAP_MAX_BYTES: U32 = 262144u32
+const K1_CT_MAX_DEPTH: U32 = 24u32
+const K1_CT_MAX_ARGS: U32 = 32u32
+const K1_CT_GLOBALS_DEFAULT_SIZE: U32 = 16384u32
+
+// Heap header word indices (`heap[0..15]`)
+const K1_CT_H_NEXT: U32 = 0u32
+const K1_CT_H_FUEL: U32 = 1u32
+const K1_CT_H_ERR: U32 = 2u32
+const K1_CT_H_GLB_BASE: U32 = 3u32
+const K1_CT_H_GLB_CAP: U32 = 4u32
+const K1_CT_H_EXPECT_FAIL: U32 = 5u32
+
+// Error codes (`heap[2]` and `out_res[3]`)
+const K1_CT_ERR_OK: U32 = 0u32
+const K1_CT_ERR_TRAP: U32 = 1u32
+const K1_CT_ERR_OOM_FUEL: U32 = 2u32
+const K1_CT_ERR_UNSUPPORTED_OP: U32 = 3u32
+const K1_CT_ERR_UNSUPPORTED_CALL: U32 = 4u32
+
+// Call-frame metadata stride (`frame_meta`)
+// [0]=tbase, [1]=tlen, [2]=vbase, [3]=pc, [4]=tail_val, [5]=ret_dst, [6]=abase, [7]=argc
+local const K1_CT_FM_STRIDE: U32 = 8u32
+local const K1_CT_FM_TBASE: U32 = 0u32
+local const K1_CT_FM_TLEN: U32 = 1u32
+local const K1_CT_FM_VBASE: U32 = 2u32
+local const K1_CT_FM_PC: U32 = 3u32
+local const K1_CT_FM_TAIL: U32 = 4u32
+local const K1_CT_FM_RET_DST: U32 = 5u32
+local const K1_CT_FM_ABASE: U32 = 6u32
+local const K1_CT_FM_ARGC: U32 = 7u32
+
+// ============================================================================
+// Linear VM Heap Helpers
+// ============================================================================
+
+fn k1_ct_heap_init(heap: Words, fuel: U32) -> Unit {
+    let _ = reset_words(heap, 0u32);
+    let _ = append_zero_words(heap, K1_CT_HEAP_HDR_WORDS);
+    heap[K1_CT_H_NEXT] = K1_CT_HEAP_BASE;
+    heap[K1_CT_H_FUEL] = fuel;
+    heap[K1_CT_H_ERR] = K1_CT_ERR_OK;
+    prove heap[K1_CT_H_NEXT] == K1_CT_HEAP_BASE && heap[K1_CT_H_ERR] == K1_CT_ERR_OK
+}
+
+local fn k1_ct_heap_range_ok(heap: Words, addr: U32, n: U32) -> Bool {
+    returns(ok => !ok || addr >= K1_CT_HEAP_BASE)
+    if heap.length < K1_CT_HEAP_HDR_WORDS { return false; }
+    if n == 0u32 { return addr >= K1_CT_HEAP_BASE && addr <= heap[K1_CT_H_NEXT]; }
+    if addr < K1_CT_HEAP_BASE { return false; }
+    let limit = heap[K1_CT_H_NEXT];
+    if limit > K1_CT_HEAP_MAX_BYTES || addr > limit || limit - addr < n { return false; }
+    let last_word = (addr + n - 1u32) >> 2u32;
+    last_word < heap.length
+}
+
+local fn k1_ct_heap_read_u8_unchecked(heap: Words, addr: U32) -> U32 {
+    returns(b => b <= 255u32)
+    let widx = addr >> 2u32;
+    if widx >= heap.length { return 0u32; }
+    let shift = (addr & 3u32) << 3u32;
+    prove shift <= 24u32
+    (heap[widx] >> shift) & 255u32
+}
+
+local fn k1_ct_heap_write_u8_unchecked(heap: Words, addr: U32, bv: U32) -> Unit {
+    let widx = addr >> 2u32;
+    if widx >= heap.length { return; }
+    let shift = (addr & 3u32) << 3u32;
+    prove shift <= 24u32
+    let mask = (255u32 << shift) ^ U32_MAX;
+    heap[widx] = (heap[widx] & mask) | ((bv & 255u32) << shift);
+}
+
+fn k1_ct_heap_alloc(heap: Words, size: U32, align: U32) -> U32 {
+    returns(addr => addr == 0u32 || (addr >= K1_CT_HEAP_BASE && addr <= K1_CT_HEAP_MAX_BYTES))
+    if heap.length < K1_CT_HEAP_HDR_WORDS { return 0u32; }
+    var al = if align <= 1u32 { 1u32 } else if align > 64u32 { 64u32 } else { align };
+    if (al & (al - 1u32)) != 0u32 { al = 8u32; }
+    var cur = heap[K1_CT_H_NEXT];
+    if cur < K1_CT_HEAP_BASE { cur = K1_CT_HEAP_BASE; }
+    let mask = al - 1u32;
+    if cur > K1_CT_HEAP_MAX_BYTES || K1_CT_HEAP_MAX_BYTES - cur < mask {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+        return 0u32;
+    }
+    let aligned = (cur + mask) & (0u32 - al);
+    let req = if size == 0u32 { 1u32 } else { size };
+    if aligned < K1_CT_HEAP_BASE || aligned > K1_CT_HEAP_MAX_BYTES || K1_CT_HEAP_MAX_BYTES - aligned < req {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+        return 0u32;
+    }
+    let next = aligned + req;
+    let need_words = (next + 3u32) >> 2u32;
+    if need_words > heap.length {
+        let _ = append_zero_words(heap, need_words - heap.length);
+    }
+    heap[K1_CT_H_NEXT] = next;
+    prove aligned >= K1_CT_HEAP_BASE
+    aligned
+}
+
+fn k1_ct_heap_load(heap: Words, addr: U32, size: U32, is_signed: Bool) -> U64 {
+    if size != 1u32 && size != 2u32 && size != 4u32 && size != 8u32 {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return 0u64;
+    }
+    if !k1_ct_heap_range_ok(heap, addr, size) {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return 0u64;
+    }
+    var val = 0u64;
+    if (addr & 3u32) == 0u32 && size == 4u32 {
+        let w = addr >> 2u32;
+        if w < heap.length { val = u32_pair(heap[w], 0u32); }
+    } else if (addr & 3u32) == 0u32 && size == 8u32 {
+        let w = addr >> 2u32;
+        if w + 1u32 < heap.length { val = u32_pair(heap[w], heap[w + 1u32]); }
+    } else {
+        var i = 0u32;
+        while i < size {
+            invariant i <= size
+            decreases size - i
+            let b = k1_ct_heap_read_u8_unchecked(heap, addr + i);
+            val = val | (u32_pair(b, 0u32) << u32_pair(i << 3u32, 0u32));
+            i = i + 1u32;
+        }
+    }
+    if is_signed {
+        if size == 1u32 {
+            val = eval_sign_extend_64(13u32, val);
+        } else if size == 2u32 {
+            val = eval_sign_extend_64(14u32, val);
+        } else if size == 4u32 {
+            val = eval_sign_extend_64(3u32, val);
+        }
+    }
+    val
+}
+
+fn k1_ct_heap_store(heap: Words, addr: U32, val: U64, size: U32) -> Unit {
+    if size != 1u32 && size != 2u32 && size != 4u32 && size != 8u32 {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return;
+    }
+    if !k1_ct_heap_range_ok(heap, addr, size) {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return;
+    }
+    if (addr & 3u32) == 0u32 && size == 4u32 {
+        let w = addr >> 2u32;
+        if w < heap.length { heap[w] = u32_low(val); }
+        return;
+    }
+    if (addr & 3u32) == 0u32 && size == 8u32 {
+        let w = addr >> 2u32;
+        if w + 1u32 < heap.length {
+            heap[w] = u32_low(val);
+            heap[w + 1u32] = u32_high(val);
+        }
+        return;
+    }
+    var i = 0u32;
+    while i < size {
+        invariant i <= size
+        decreases size - i
+        let bv = u32_low((val >> u32_pair(i << 3u32, 0u32)) & 255u64);
+        k1_ct_heap_write_u8_unchecked(heap, addr + i, bv);
+        i = i + 1u32;
+    }
+}
+
+fn k1_ct_heap_copy(heap: Words, dst: U32, src: U32, n: U32) -> Unit {
+    if n == 0u32 { return; }
+    if !k1_ct_heap_range_ok(heap, dst, n) || !k1_ct_heap_range_ok(heap, src, n) {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return;
+    }
+    if dst == src { return; }
+    if dst > src && dst - src < n {
+        var i = n;
+        while i > 0u32 {
+            invariant i <= n
+            decreases i
+            i = i - 1u32;
+            let b = k1_ct_heap_read_u8_unchecked(heap, src + i);
+            k1_ct_heap_write_u8_unchecked(heap, dst + i, b);
+        }
+    } else {
+        var i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            let b = k1_ct_heap_read_u8_unchecked(heap, src + i);
+            k1_ct_heap_write_u8_unchecked(heap, dst + i, b);
+            i = i + 1u32;
+        }
+    }
+}
+
+local fn k1_ct_heap_fill(heap: Words, dst: U32, bv: U32, n: U32) -> Unit {
+    if n == 0u32 { return; }
+    if !k1_ct_heap_range_ok(heap, dst, n) {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return;
+    }
+    let byte_val = bv & 255u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        k1_ct_heap_write_u8_unchecked(heap, dst + i, byte_val);
+        i = i + 1u32;
+    }
+}
+
+fn k1_ct_heap_zero(heap: Words, dst: U32, n: U32) -> Unit {
+    if n == 0u32 {
+        prove n == 0u32
+        return;
+    }
+    k1_ct_heap_fill(heap, dst, 0u32, n);
+}
+
+fn k1_ct_heap_read_bytes(heap: Words, addr: U32, len: U32, out_bytes: Words) -> Unit {
+    if len == 0u32 { return; }
+    if !k1_ct_heap_range_ok(heap, addr, len) {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP; }
+        return;
+    }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        out_bytes.push(k1_ct_heap_read_u8_unchecked(heap, addr + i));
+        i = i + 1u32;
+    }
+}
+
+// Copies an `OP_BYTES_LITERAL` entry from `module` into `heap` with its Dewdrop header
+// immediately preceding the payload bytes (`[4B/8B LE header][payload...][0u8]`).
+// Returns `u32_pair(payload_addr, extent_bytes)`, or `0u64` on invalid entry / OOM.
+fn k1_ct_heap_write_blob(module: Words, heap: Words, lit_id: U32) -> U64 {
+    if lit_id == 0u32 || lit_id + 10u32 > module.length { return 0u64; }
+    let cursor = module[lit_id];
+    let stop = module[lit_id + 1u32];
+    let extent_bytes = module[lit_id + 2u32];
+    let mode = module[lit_id + 6u32];
+    let header = if mode == 4u32 { module[lit_id + 7u32] } else { extent_bytes };
+    let align8 = (module[lit_id + 8u32] & U32_SIGN_BIT) != 0u32;
+    let hdr_sz = if align8 { 8u32 } else { 4u32 };
+    if extent_bytes > K1_CT_HEAP_MAX_BYTES - hdr_sz - 1u32 {
+        if heap.length >= K1_CT_HEAP_HDR_WORDS { heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL; }
+        return 0u64;
+    }
+    let base = k1_ct_heap_alloc(heap, hdr_sz + extent_bytes + 1u32, 8u32);
+    if base == 0u32 { return 0u64; }
+    k1_ct_heap_store(heap, base, u32_pair(header, 0u32), 4u32);
+    let data_addr = base + hdr_sz;
+    if mode == 4u32 {
+        var i = 0u32;
+        while i < extent_bytes {
+            invariant i <= extent_bytes
+            decreases extent_bytes - i
+            let widx = cursor + (i >> 2u32);
+            let bv = if widx < module.length {
+                (module[widx] >> ((i & 3u32) << 3u32)) & 255u32
+            } else { 0u32 };
+            k1_ct_heap_write_u8_unchecked(heap, data_addr + i, bv);
+            i = i + 1u32;
+        }
+    } else if mode == 2u32 {
+        var i = 0u32;
+        while i < extent_bytes {
+            invariant i <= extent_bytes
+            decreases extent_bytes - i
+            k1_ct_heap_write_u8_unchecked(heap, data_addr + i, source_byte(cursor + i));
+            i = i + 1u32;
+        }
+    } else if mode == 0u32 && cursor <= stop {
+        var pos = cursor;
+        var out_i = 0u32;
+        while pos < stop && out_i < extent_bytes {
+            invariant pos <= stop
+            decreases stop - pos
+            let dec = quoted_byte(pos, stop);
+            let next_p = u32_high(dec);
+            if next_p == U32_MAX || next_p <= pos || next_p > stop { break; }
+            k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i, u32_low(dec));
+            out_i = out_i + 1u32;
+            pos = next_p;
+        }
+    } else if mode == 1u32 && cursor <= stop {
+        var pos = cursor;
+        var out_i = 0u32;
+        while pos < stop && out_i < extent_bytes {
+            invariant pos <= stop
+            decreases stop - pos
+            let dec = listed_byte(pos, stop);
+            let next_p = u32_high(dec);
+            if next_p == U32_MAX || next_p <= pos || next_p > stop { break; }
+            k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i, u32_low(dec));
+            out_i = out_i + 1u32;
+            pos = next_p;
+        }
+    } else if mode == 3u32 && cursor <= stop {
+        var pos = cursor;
+        var out_i = 0u32;
+        while pos < stop && out_i + 1u32 < extent_bytes {
+            invariant pos <= stop
+            decreases stop - pos
+            let dec = quoted_scalar(pos, stop);
+            let next_p = u32_high(dec);
+            if next_p == U32_MAX || next_p <= pos || next_p > stop { break; }
+            let cp = u32_low(dec);
+            if cp <= 65535u32 {
+                k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i, cp & 255u32);
+                k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i + 1u32, (cp >> 8u32) & 255u32);
+                out_i = out_i + 2u32;
+            } else if out_i + 3u32 < extent_bytes {
+                let adj = cp - 65536u32;
+                let hi_s = 0xD800u32 + (adj >> 10u32);
+                let lo_s = 0xDC00u32 + (adj & 1023u32);
+                k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i, hi_s & 255u32);
+                k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i + 1u32, (hi_s >> 8u32) & 255u32);
+                k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i + 2u32, lo_s & 255u32);
+                k1_ct_heap_write_u8_unchecked(heap, data_addr + out_i + 3u32, (lo_s >> 8u32) & 255u32);
+                out_i = out_i + 4u32;
+            }
+            pos = next_p;
+        }
+    }
+    u32_pair(data_addr, extent_bytes)
+}
+
+// ============================================================================
+// Pure Bit-Manipulation, Arithmetic, & IEEE-754 Helpers
+// ============================================================================
+
+local fn k1_ct_clz32(x_in: U32) -> U32 {
+    returns(r => r <= 32u32)
+    if x_in == 0u32 { return 32u32; }
+    var x = x_in;
+    var n = 0u32;
+    if (x & 0xFFFF_0000u32) == 0u32 { n = n + 16u32; x = x << 16u32; }
+    if (x & 0xFF00_0000u32) == 0u32 { n = n + 8u32; x = x << 8u32; }
+    if (x & 0xF000_0000u32) == 0u32 { n = n + 4u32; x = x << 4u32; }
+    if (x & 0xC000_0000u32) == 0u32 { n = n + 2u32; x = x << 2u32; }
+    if (x & 0x8000_0000u32) == 0u32 { n = n + 1u32; }
+    n
+}
+
+local fn k1_ct_ctz32(x_in: U32) -> U32 {
+    returns(r => r <= 32u32)
+    if x_in == 0u32 { return 32u32; }
+    var x = x_in;
+    var n = 0u32;
+    if (x & 0x0000_FFFFu32) == 0u32 { n = n + 16u32; x = x >> 16u32; }
+    if (x & 0x0000_00FFu32) == 0u32 { n = n + 8u32; x = x >> 8u32; }
+    if (x & 0x0000_000Fu32) == 0u32 { n = n + 4u32; x = x >> 4u32; }
+    if (x & 0x0000_0003u32) == 0u32 { n = n + 2u32; x = x >> 2u32; }
+    if (x & 0x0000_0001u32) == 0u32 { n = n + 1u32; }
+    n
+}
+
+local fn k1_ct_popcnt32(x_in: U32) -> U32 {
+    returns(r => r <= 63u32)
+    var x = x_in;
+    x = x - ((x >> 1u32) & 0x5555_5555u32);
+    x = (x & 0x3333_3333u32) + ((x >> 2u32) & 0x3333_3333u32);
+    x = (x + (x >> 4u32)) & 0x0F0F_0F0Fu32;
+    x = x + (x >> 8u32);
+    x = x + (x >> 16u32);
+    x & 63u32
+}
+
+local fn k1_ct_bswap32(x: U32) -> U32 {
+    let b0 = x & 0x0000_00FFu32;
+    let b3 = (x & 0xFF00_0000u32) >> 24u32;
+    prove b0 <= 255u32 && b3 <= 255u32
+    (b0 << 24u32) | ((x & 0x0000_FF00u32) << 8u32) | ((x & 0x00FF_0000u32) >> 8u32) | b3
+}
+
+local fn k1_ct_clz64(x: U64) -> U32 {
+    returns(r => r <= 64u32)
+    let hi = u32_high(x);
+    if hi != 0u32 { return k1_ct_clz32(hi); }
+    32u32 + k1_ct_clz32(u32_low(x))
+}
+
+local fn k1_ct_ctz64(x: U64) -> U32 {
+    returns(r => r <= 64u32)
+    let lo = u32_low(x);
+    if lo != 0u32 { return k1_ct_ctz32(lo); }
+    32u32 + k1_ct_ctz32(u32_high(x))
+}
+
+local fn k1_ct_popcnt64(x: U64) -> U32 {
+    returns(r => r <= 126u32)
+    k1_ct_popcnt32(u32_low(x)) + k1_ct_popcnt32(u32_high(x))
+}
+
+local fn k1_ct_bswap64(x: U64) -> U64 {
+    let lo = k1_ct_bswap32(u32_high(x));
+    let hi = k1_ct_bswap32(u32_low(x));
+    let r = u32_pair(lo, hi);
+    prove u32_low(r) == lo && u32_high(r) == hi
+    r
+}
+
+local fn k1_ct_trunc_sat_f64_u(bits: U64) -> U64 {
+    let sign = bits & U64_SIGN_BIT;
+    let exp = u32_low((bits >> 52u64) & 2047u64);
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    prove exp <= 2047u32
+    if exp == 2047u32 && frac != 0u64 { return 0u64; }
+    if sign != 0u64 || exp < 1023u32 { return 0u64; }
+    let e = exp - 1023u32;
+    if e >= 64u32 { return U64_MAX; }
+    let mant = 0x0010_0000_0000_0000u64 | frac;
+    if e <= 52u32 { mant >> u32_pair(52u32 - e, 0u32) } else { mant << u32_pair(e - 52u32, 0u32) }
+}
+
+local fn k1_ct_trunc_sat_f64_s(bits: U64) -> U64 {
+    let sign = bits & U64_SIGN_BIT;
+    let exp = u32_low((bits >> 52u64) & 2047u64);
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    prove exp <= 2047u32
+    if exp == 2047u32 && frac != 0u64 { return 0u64; }
+    if exp < 1023u32 { return 0u64; }
+    let e = exp - 1023u32;
+    if e >= 63u32 {
+        return if sign != 0u64 { U64_SIGN_BIT } else { 0x7FFF_FFFF_FFFF_FFFFu64 };
+    }
+    let mant = 0x0010_0000_0000_0000u64 | frac;
+    let mag = if e <= 52u32 { mant >> u32_pair(52u32 - e, 0u32) } else { mant << u32_pair(e - 52u32, 0u32) };
+    if sign != 0u64 { 0u64 - mag } else { mag }
+}
+
+local fn k1_ct_f64_trunc(x: F64) -> F64 {
+    let bits = reinterpret::<U64>(x);
+    let sign = bits & U64_SIGN_BIT;
+    let abits = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let exp = u32_low(abits >> 52u64);
+    if exp >= 1075u32 { return x; }
+    if exp < 1023u32 { return reinterpret::<F64>(sign); }
+    let fbits = 1075u32 - exp;
+    prove fbits >= 1u32 && fbits <= 52u32
+    let mask = (1u64 << u32_pair(fbits, 0u32)) - 1u64;
+    reinterpret::<F64>(bits & (mask ^ U64_MAX))
+}
+
+local fn k1_ct_f64_floor(x: F64) -> F64 {
+    let bits = reinterpret::<U64>(x);
+    let sign = bits & U64_SIGN_BIT;
+    let abits = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let exp = u32_low(abits >> 52u64);
+    if exp >= 1075u32 || abits == 0u64 { return x; }
+    if exp < 1023u32 { return if sign != 0u64 { -1.0 } else { 0.0 }; }
+    let fbits = 1075u32 - exp;
+    prove fbits >= 1u32 && fbits <= 52u32
+    let step = 1u64 << u32_pair(fbits, 0u32);
+    let mask = step - 1u64;
+    let base = bits & (mask ^ U64_MAX);
+    if (bits & mask) != 0u64 && sign != 0u64 {
+        return reinterpret::<F64>(base + step);
+    }
+    reinterpret::<F64>(base)
+}
+
+local fn k1_ct_f64_ceil(x: F64) -> F64 {
+    let bits = reinterpret::<U64>(x);
+    let sign = bits & U64_SIGN_BIT;
+    let abits = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let exp = u32_low(abits >> 52u64);
+    if exp >= 1075u32 || abits == 0u64 { return x; }
+    if exp < 1023u32 { return if sign != 0u64 { reinterpret::<F64>(sign) } else { 1.0 }; }
+    let fbits = 1075u32 - exp;
+    prove fbits >= 1u32 && fbits <= 52u32
+    let step = 1u64 << u32_pair(fbits, 0u32);
+    let mask = step - 1u64;
+    let base = bits & (mask ^ U64_MAX);
+    if (bits & mask) != 0u64 && sign == 0u64 {
+        return reinterpret::<F64>(base + step);
+    }
+    reinterpret::<F64>(base)
+}
+
+local fn k1_ct_f64_round_even(x: F64) -> F64 {
+    let bits = reinterpret::<U64>(x);
+    let sign = bits & U64_SIGN_BIT;
+    let abits = bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let exp = u32_low(abits >> 52u64);
+    if exp >= 1075u32 || abits == 0u64 { return x; }
+    if exp < 1023u32 {
+        if abits <= 0x3FE0_0000_0000_0000u64 { return reinterpret::<F64>(sign); }
+        return reinterpret::<F64>(0x3FF0_0000_0000_0000u64 | sign);
+    }
+    let fbits = 1075u32 - exp;
+    prove fbits >= 1u32 && fbits <= 52u32
+    let step = 1u64 << u32_pair(fbits, 0u32);
+    let half = 1u64 << u32_pair(fbits - 1u32, 0u32);
+    let mask = step - 1u64;
+    let frac = bits & mask;
+    let base = bits & (mask ^ U64_MAX);
+    if frac > half || (frac == half && (bits & step) != 0u64) {
+        return reinterpret::<F64>(base + step);
+    }
+    reinterpret::<F64>(base)
+}
+
+local fn k1_ct_f64_min(a: F64, b: F64) -> F64 {
+    let ab = reinterpret::<U64>(a);
+    let bb = reinterpret::<U64>(b);
+    prove (ab & U64_SIGN_BIT) <= U64_SIGN_BIT
+    if a != a { return a; }
+    if b != b { return b; }
+    if a < b { return a; }
+    if b < a { return b; }
+    if (ab & U64_SIGN_BIT) != 0u64 { a } else if (bb & U64_SIGN_BIT) != 0u64 { b } else { a }
+}
+
+local fn k1_ct_f64_max(a: F64, b: F64) -> F64 {
+    let ab = reinterpret::<U64>(a);
+    let bb = reinterpret::<U64>(b);
+    prove (ab & U64_SIGN_BIT) <= U64_SIGN_BIT
+    if a != a { return a; }
+    if b != b { return b; }
+    if a > b { return a; }
+    if b > a { return b; }
+    if (ab & U64_SIGN_BIT) == 0u64 { a } else if (bb & U64_SIGN_BIT) == 0u64 { b } else { a }
+}
+
+local fn k1_ct_is_wide_ty(ty: U32) -> Bool {
+    returns(w => !w || (ty >= TY_U64 && ty <= TY_ISIZE64))
+    ty == TY_U64 || ty == TY_I64 || ty == TY_F64 || ty == TY_USIZE64 || ty == TY_ISIZE64
+}
+
+// ============================================================================
+// Pure `k1_rt_*` / `k1_platform_*` Runtime Helper Interception
+// ============================================================================
+
+local fn k1_ct_rt_mem_eq(heap: Words, a: U32, b: U32, len: U64) -> Bool {
+    if (len & U64_SIGN_BIT) != 0u64 || len == 0u64 { return true; }
+    if a == b { return true; }
+    if a == 0u32 || b == 0u32 { return false; }
+    if u32_high(len) != 0u32 || u32_low(len) > K1_CT_HEAP_MAX_BYTES {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+        return false;
+    }
+    let n = u32_low(len);
+    if !k1_ct_heap_range_ok(heap, a, n) || !k1_ct_heap_range_ok(heap, b, n) {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+        return false;
+    }
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if k1_ct_heap_read_u8_unchecked(heap, a + i) != k1_ct_heap_read_u8_unchecked(heap, b + i) {
+            return false;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn k1_ct_rt_str_cmp(heap: Words, a_ptr: U32, a_len: U64, b_ptr: U32, b_len: U64) -> U32 {
+    let a_neg = (a_len & U64_SIGN_BIT) != 0u64;
+    let b_neg = (b_len & U64_SIGN_BIT) != 0u64;
+    let a_lt_b = (a_len ^ U64_SIGN_BIT) < (b_len ^ U64_SIGN_BIT);
+    let min_l = if a_lt_b { a_len } else { b_len };
+    let n = if (min_l & U64_SIGN_BIT) != 0u64 || min_l == 0u64 { 0u32 }
+        else if u32_high(min_l) != 0u32 || u32_low(min_l) > K1_CT_HEAP_MAX_BYTES { K1_CT_HEAP_MAX_BYTES }
+        else { u32_low(min_l) };
+    if n > 0u32 {
+        if !k1_ct_heap_range_ok(heap, a_ptr, n) || !k1_ct_heap_range_ok(heap, b_ptr, n) {
+            heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+            return 0u32;
+        }
+        var i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            let ba = k1_ct_heap_read_u8_unchecked(heap, a_ptr + i);
+            let bb = k1_ct_heap_read_u8_unchecked(heap, b_ptr + i);
+            if ba < bb { return U32_MAX; }
+            if ba > bb { return 1u32; }
+            i = i + 1u32;
+        }
+    }
+    let _ = a_neg;
+    let _ = b_neg;
+    if a_lt_b { U32_MAX } else if a_len != b_len { 1u32 } else { 0u32 }
+}
+
+local fn k1_ct_rt_sb_ensure(heap: Words, sb: U32, extra: U64) -> Bool {
+    if sb == 0u32 { return false; }
+    if (extra & U64_SIGN_BIT) != 0u64 || extra == 0u64 { return true; }
+    let data = u32_low(k1_ct_heap_load(heap, sb, 8u32, false));
+    let len = k1_ct_heap_load(heap, sb + 8u32, 8u32, false);
+    let cap = k1_ct_heap_load(heap, sb + 16u32, 8u32, false);
+    if heap[K1_CT_H_ERR] != K1_CT_ERR_OK { return false; }
+    if (len & U64_SIGN_BIT) != 0u64 || (cap & U64_SIGN_BIT) != 0u64 ||
+        extra > 131072u64 || len > 131072u64 {
+        return false;
+    }
+    let need = len + extra;
+    if need <= cap { return true; }
+    var new_cap = if cap < 64u64 { 64u64 } else { cap };
+    var steps = 0u32;
+    while new_cap < need && new_cap < 131072u64 && steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        new_cap = new_cap * 2u64;
+        steps = steps + 1u32;
+    }
+    if new_cap < need { new_cap = need; }
+    if new_cap > 131072u64 {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+        return false;
+    }
+    let nbuf = k1_ct_heap_alloc(heap, u32_low(new_cap), 8u32);
+    if nbuf == 0u32 { return false; }
+    if data != 0u32 && len > 0u64 {
+        k1_ct_heap_copy(heap, nbuf, data, u32_low(len));
+    }
+    k1_ct_heap_store(heap, sb, u32_pair(nbuf, 0u32), 8u32);
+    k1_ct_heap_store(heap, sb + 16u32, new_cap, 8u32);
+    heap[K1_CT_H_ERR] == K1_CT_ERR_OK
+}
+
+local fn k1_ct_rt_sb_push_char(heap: Words, sb: U32, ch: U32) -> Unit {
+    if sb == 0u32 || !k1_ct_rt_sb_ensure(heap, sb, 1u64) { return; }
+    let data = u32_low(k1_ct_heap_load(heap, sb, 8u32, false));
+    let cur_len = k1_ct_heap_load(heap, sb + 8u32, 8u32, false);
+    if heap[K1_CT_H_ERR] != K1_CT_ERR_OK || cur_len > 131072u64 { return; }
+    let masked = ch & 255u32;
+    prove masked <= 255u32
+    k1_ct_heap_store(heap, data + u32_low(cur_len), u32_pair(masked, 0u32), 1u32);
+    k1_ct_heap_store(heap, sb + 8u32, cur_len + 1u64, 8u32);
+}
+
+local fn k1_ct_rt_sb_push_u64(heap: Words, sb: U32, v: U64) -> Unit {
+    if sb == 0u32 { return; }
+    if v == 0u64 {
+        k1_ct_rt_sb_push_char(heap, sb, 48u32);
+        return;
+    }
+    let digits: Array<U32> = [];
+    var x = v;
+    var steps = 0u32;
+    while x > 0u64 && steps < 24u32 {
+        invariant steps <= 24u32
+        decreases 24u32 - steps
+        digits.push(48u32 + u32_low(x % 10u64));
+        x = x / 10u64;
+        steps = steps + 1u32;
+    }
+    var i = digits.length;
+    while i > 0u32 {
+        invariant i <= digits.length
+        decreases i
+        i = i - 1u32;
+        k1_ct_rt_sb_push_char(heap, sb, digits[i]);
+    }
+}
+
+local fn k1_ct_rt_sb_push_i64(heap: Words, sb: U32, v: U64) -> Unit {
+    if sb == 0u32 { return; }
+    if (v & U64_SIGN_BIT) != 0u64 {
+        prove v >= U64_SIGN_BIT
+        k1_ct_rt_sb_push_char(heap, sb, 45u32);
+        k1_ct_rt_sb_push_u64(heap, sb, 0u64 - v);
+        return;
+    }
+    k1_ct_rt_sb_push_u64(heap, sb, v);
+}
+
+local fn k1_ct_rt_sb_push_f64(heap: Words, sb: U32, vbits: U64) -> Unit {
+    if sb == 0u32 { return; }
+    var x = reinterpret::<F64>(vbits);
+    if x < 0.0 {
+        k1_ct_rt_sb_push_char(heap, sb, 45u32);
+        x = 0.0 - x;
+    }
+    let whole = k1_ct_trunc_sat_f64_u(reinterpret::<U64>(x));
+    k1_ct_rt_sb_push_u64(heap, sb, whole);
+    k1_ct_rt_sb_push_char(heap, sb, 46u32);
+    let rem = x - eval_f64_from_u64(whole);
+    var scaled = k1_ct_trunc_sat_f64_u(reinterpret::<U64>(rem * 1000000.0 + 0.5));
+    if scaled > 999999u64 { scaled = 999999u64; }
+    let digits: Array<U32> = [48u32, 48u32, 48u32, 48u32, 48u32, 48u32];
+    var div = 100000u64;
+    var k = 0u32;
+    while k < 6u32 {
+        invariant k <= 6u32
+        decreases 6u32 - k
+        let d = if div > 0u64 { scaled / div } else { 0u64 };
+        digits[k] = 48u32 + u32_low(d % 10u64);
+        scaled = scaled - d * div;
+        div = div / 10u64;
+        k = k + 1u32;
+    }
+    var end = 6u32;
+    while end > 1u32 && digits[end - 1u32] == 48u32 {
+        invariant end <= 6u32
+        decreases end
+        end = end - 1u32;
+    }
+    var i = 0u32;
+    while i < end {
+        invariant i <= end
+        decreases end - i
+        k1_ct_rt_sb_push_char(heap, sb, digits[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn k1_ct_rt_list_reserve(heap: Words, lp: U32, min_cap: U64, esz: U64, eal: U64) -> Unit {
+    if lp == 0u32 || (min_cap & U64_SIGN_BIT) != 0u64 || min_cap == 0u64 { return; }
+    let data = u32_low(k1_ct_heap_load(heap, lp, 8u32, false));
+    let cap = k1_ct_heap_load(heap, lp + 8u32, 8u32, false);
+    let len = k1_ct_heap_load(heap, lp + 16u32, 8u32, false);
+    if heap[K1_CT_H_ERR] != K1_CT_ERR_OK { return; }
+    if (cap & U64_SIGN_BIT) == 0u64 && min_cap <= cap { return; }
+    if (len & U64_SIGN_BIT) != 0u64 || (cap & U64_SIGN_BIT) != 0u64 ||
+        (esz & U64_SIGN_BIT) != 0u64 || min_cap > 65536u64 || esz > 4096u64 {
+        return;
+    }
+    var new_cap = if cap < 4u64 { 4u64 } else { cap };
+    var steps = 0u32;
+    while new_cap < min_cap && new_cap < 65536u64 && steps < 20u32 {
+        invariant steps <= 20u32
+        decreases 20u32 - steps
+        new_cap = new_cap * 2u64;
+        steps = steps + 1u32;
+    }
+    if new_cap < min_cap { new_cap = min_cap; }
+    let stride = if esz == 0u64 { 1u64 } else { esz };
+    let nbytes = new_cap * stride;
+    if nbytes > u32_pair(K1_CT_HEAP_MAX_BYTES, 0u32) {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+        return;
+    }
+    let al = if (eal & U64_SIGN_BIT) != 0u64 || eal == 0u64 { 8u32 }
+        else if eal > 64u64 { 64u32 }
+        else { u32_low(eal) };
+    let nbuf = k1_ct_heap_alloc(heap, u32_low(nbytes), al);
+    if nbuf == 0u32 { return; }
+    if data != 0u32 && len > 0u64 && len <= cap && len <= 65536u64 {
+        let copy_n = len * stride;
+        if copy_n > 0u64 && copy_n <= u32_pair(K1_CT_HEAP_MAX_BYTES, 0u32) {
+            k1_ct_heap_copy(heap, nbuf, data, u32_low(copy_n));
+        }
+    }
+    k1_ct_heap_store(heap, lp, u32_pair(nbuf, 0u32), 8u32);
+    k1_ct_heap_store(heap, lp + 8u32, new_cap, 8u32);
+}
+
+local fn k1_ct_rt_heap_alloc(heap: Words, sz: U64) -> U32 {
+    returns(p => p == 0u32 || p >= K1_CT_HEAP_BASE + 16u32)
+    if (sz & U64_SIGN_BIT) != 0u64 {
+        let hdr0 = k1_ct_heap_alloc(heap, 16u32, 16u32);
+        if hdr0 < K1_CT_HEAP_BASE || hdr0 > K1_CT_HEAP_MAX_BYTES { return 0u32; }
+        k1_ct_heap_store(heap, hdr0, 0u64, 8u32);
+        return hdr0 + 16u32;
+    }
+    if sz > u32_pair(K1_CT_HEAP_MAX_BYTES - 32u32, 0u32) {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+        return 0u32;
+    }
+    let req = u32_low(sz);
+    let hdr = k1_ct_heap_alloc(heap, req + 16u32, 16u32);
+    if hdr < K1_CT_HEAP_BASE || hdr > K1_CT_HEAP_MAX_BYTES { return 0u32; }
+    k1_ct_heap_store(heap, hdr, sz, 8u32);
+    hdr + 16u32
+}
+
+// Dispatches pure `k1_rt_*` / `k1_platform_*` runtime calls by name.
+// Returns `true` if handled (writing `[res_lo, res_hi]` to `ret_pair[0..1]`), `false` if not a built-in helper.
+local fn k1_ct_try_rt_call(
+    module: Words,
+    callee: U32,
+    heap: Words,
+    args_lo: Words,
+    args_hi: Words,
+    ret_pair: Words
+) -> Bool {
+    if callee + MOD_FN_NAME_END >= module.length { return false; }
+    let name_tok = u32_pair(module[callee + MOD_FN_NAME_START], module[callee + MOD_FN_NAME_END]);
+    let argc = args_lo.length;
+    let a0 = if argc > 0u32 { u32_pair(args_lo[0], args_hi[0]) } else { 0u64 };
+    let a1 = if argc > 1u32 { u32_pair(args_lo[1], args_hi[1]) } else { 0u64 };
+    let a2 = if argc > 2u32 { u32_pair(args_lo[2], args_hi[2]) } else { 0u64 };
+    let a3 = if argc > 3u32 { u32_pair(args_lo[3], args_hi[3]) } else { 0u64 };
+
+    if feature_word(name_tok, "k1_rt_alloc") {
+        let req = if (a0 & U64_SIGN_BIT) != 0u64 || a0 == 0u64 { 1u32 }
+            else if a0 > u32_pair(K1_CT_HEAP_MAX_BYTES, 0u32) {
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                return true;
+            } else { u32_low(a0) };
+        let al = if (a1 & U64_SIGN_BIT) != 0u64 || a1 <= 1u64 { 1u32 }
+            else if a1 > 64u64 { 64u32 }
+            else { u32_low(a1) };
+        let p = k1_ct_heap_alloc(heap, req, al);
+        ret_pair[0] = p; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_platform_heap_alloc") {
+        let p = k1_ct_rt_heap_alloc(heap, a0);
+        ret_pair[0] = p; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_platform_heap_realloc") {
+        let old_p = u32_low(a0);
+        if old_p == 0u32 {
+            ret_pair[0] = k1_ct_rt_heap_alloc(heap, a1); ret_pair[1] = 0u32;
+            return true;
+        }
+        let np = k1_ct_rt_heap_alloc(heap, a1);
+        if np != 0u32 && old_p >= K1_CT_HEAP_BASE + 16u32 {
+            let old_sz = k1_ct_heap_load(heap, old_p - 16u32, 8u32, false);
+            let copy_l = if (old_sz ^ U64_SIGN_BIT) < (a1 ^ U64_SIGN_BIT) { old_sz } else { a1 };
+            if (copy_l & U64_SIGN_BIT) == 0u64 && copy_l > 0u64 && copy_l <= u32_pair(K1_CT_HEAP_MAX_BYTES, 0u32) {
+                k1_ct_heap_copy(heap, np, old_p, u32_low(copy_l));
+            }
+        }
+        ret_pair[0] = np; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_platform_heap_free") ||
+        feature_word(name_tok, "k1_platform_mem_commit") ||
+        feature_word(name_tok, "k1_platform_mem_release") {
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_platform_mem_reserve") {
+        let req = if (a0 & U64_SIGN_BIT) != 0u64 || a0 == 0u64 { 16u32 }
+            else if a0 > u32_pair(K1_CT_HEAP_MAX_BYTES, 0u32) {
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                return true;
+            } else { u32_low(a0) };
+        ret_pair[0] = k1_ct_heap_alloc(heap, req, 16u32); ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_mem_eq") {
+        let eq = k1_ct_rt_mem_eq(heap, u32_low(a0), u32_low(a1), a2);
+        ret_pair[0] = if eq { 1u32 } else { 0u32 }; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_str_eq") {
+        let eq = a1 == a3 && k1_ct_rt_mem_eq(heap, u32_low(a0), u32_low(a2), a1);
+        ret_pair[0] = if eq { 1u32 } else { 0u32 }; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_str_cmp") {
+        ret_pair[0] = k1_ct_rt_str_cmp(heap, u32_low(a0), a1, u32_low(a2), a3); ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_str_starts_with") {
+        let ok = if (a3 & U64_SIGN_BIT) != 0u64 || a3 == 0u64 { true }
+            else if (a1 ^ U64_SIGN_BIT) < (a3 ^ U64_SIGN_BIT) || u32_low(a0) == 0u32 || u32_low(a2) == 0u32 { false }
+            else { k1_ct_rt_mem_eq(heap, u32_low(a0), u32_low(a2), a3) };
+        ret_pair[0] = if ok { 1u32 } else { 0u32 }; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_str_ends_with") {
+        var ok = false;
+        if (a3 & U64_SIGN_BIT) != 0u64 || a3 == 0u64 {
+            ok = true;
+        } else if (a1 ^ U64_SIGN_BIT) >= (a3 ^ U64_SIGN_BIT) && u32_low(a0) != 0u32 && u32_low(a2) != 0u32 {
+            let diff = a1 - a3;
+            if u32_high(diff) == 0u32 && u32_low(diff) <= K1_CT_HEAP_MAX_BYTES {
+                ok = k1_ct_rt_mem_eq(heap, u32_low(a0) + u32_low(diff), u32_low(a2), a3);
+            }
+        }
+        ret_pair[0] = if ok { 1u32 } else { 0u32 }; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_str_contains") {
+        var ok = false;
+        if (a3 & U64_SIGN_BIT) != 0u64 || a3 == 0u64 {
+            ok = true;
+        } else if (a1 ^ U64_SIGN_BIT) >= (a3 ^ U64_SIGN_BIT) && u32_low(a0) != 0u32 && u32_low(a2) != 0u32 {
+            let diff = a1 - a3;
+            if u32_high(diff) == 0u32 && u32_low(diff) < K1_CT_HEAP_MAX_BYTES {
+                let lim = u32_low(diff) + 1u32;
+                var si = 0u32;
+                while si < lim {
+                    invariant si <= lim
+                    decreases lim - si
+                    if k1_ct_rt_mem_eq(heap, u32_low(a0) + si, u32_low(a2), a3) {
+                        ok = true;
+                        break;
+                    }
+                    si = si + 1u32;
+                }
+            }
+        }
+        ret_pair[0] = if ok { 1u32 } else { 0u32 }; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_new") {
+        let hdr = k1_ct_heap_alloc(heap, 24u32, 8u32);
+        if hdr != 0u32 {
+            let buf = k1_ct_heap_alloc(heap, 64u32, 8u32);
+            k1_ct_heap_store(heap, hdr, u32_pair(buf, 0u32), 8u32);
+            k1_ct_heap_store(heap, hdr + 8u32, 0u64, 8u32);
+            k1_ct_heap_store(heap, hdr + 16u32, if buf == 0u32 { 0u64 } else { 64u64 }, 8u32);
+        }
+        ret_pair[0] = hdr; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_push_bytes") {
+        let sb = u32_low(a0);
+        let ptr = u32_low(a1);
+        if sb != 0u32 && ptr != 0u32 && (a2 & U64_SIGN_BIT) == 0u64 && a2 > 0u64 &&
+            k1_ct_rt_sb_ensure(heap, sb, a2) {
+            let data = u32_low(k1_ct_heap_load(heap, sb, 8u32, false));
+            let cur_len = k1_ct_heap_load(heap, sb + 8u32, 8u32, false);
+            if heap[K1_CT_H_ERR] == K1_CT_ERR_OK && cur_len <= 131072u64 && a2 <= 131072u64 {
+                k1_ct_heap_copy(heap, data + u32_low(cur_len), ptr, u32_low(a2));
+                k1_ct_heap_store(heap, sb + 8u32, cur_len + a2, 8u32);
+            }
+        }
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_push_char") {
+        k1_ct_rt_sb_push_char(heap, u32_low(a0), u32_low(a1));
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_push_u64") {
+        k1_ct_rt_sb_push_u64(heap, u32_low(a0), a1);
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_push_i64") {
+        k1_ct_rt_sb_push_i64(heap, u32_low(a0), a1);
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_push_bool") {
+        let sb = u32_low(a0);
+        if a1 != 0u64 {
+            k1_ct_rt_sb_push_char(heap, sb, 116u32);
+            k1_ct_rt_sb_push_char(heap, sb, 114u32);
+            k1_ct_rt_sb_push_char(heap, sb, 117u32);
+            k1_ct_rt_sb_push_char(heap, sb, 101u32);
+        } else {
+            k1_ct_rt_sb_push_char(heap, sb, 102u32);
+            k1_ct_rt_sb_push_char(heap, sb, 97u32);
+            k1_ct_rt_sb_push_char(heap, sb, 108u32);
+            k1_ct_rt_sb_push_char(heap, sb, 115u32);
+            k1_ct_rt_sb_push_char(heap, sb, 101u32);
+        }
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_push_f64") {
+        k1_ct_rt_sb_push_f64(heap, u32_low(a0), a1);
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_data") {
+        let sb = u32_low(a0);
+        let d = if sb == 0u32 { 0u64 } else { k1_ct_heap_load(heap, sb, 8u32, false) };
+        ret_pair[0] = u32_low(d); ret_pair[1] = u32_high(d);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_sb_len") {
+        let sb = u32_low(a0);
+        let l = if sb == 0u32 { 0u64 } else { k1_ct_heap_load(heap, sb + 8u32, 8u32, false) };
+        ret_pair[0] = u32_low(l); ret_pair[1] = u32_high(l);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_f64_trunc") {
+        let r = reinterpret::<U64>(k1_ct_f64_trunc(reinterpret::<F64>(a0)));
+        ret_pair[0] = u32_low(r); ret_pair[1] = u32_high(r);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_f64_floor") {
+        let r = reinterpret::<U64>(k1_ct_f64_floor(reinterpret::<F64>(a0)));
+        ret_pair[0] = u32_low(r); ret_pair[1] = u32_high(r);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_f64_ceil") {
+        let r = reinterpret::<U64>(k1_ct_f64_ceil(reinterpret::<F64>(a0)));
+        ret_pair[0] = u32_low(r); ret_pair[1] = u32_high(r);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_f64_round_even") {
+        let r = reinterpret::<U64>(k1_ct_f64_round_even(reinterpret::<F64>(a0)));
+        ret_pair[0] = u32_low(r); ret_pair[1] = u32_high(r);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_f64_min") {
+        let r = reinterpret::<U64>(k1_ct_f64_min(reinterpret::<F64>(a0), reinterpret::<F64>(a1)));
+        ret_pair[0] = u32_low(r); ret_pair[1] = u32_high(r);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_f64_max") {
+        let r = reinterpret::<U64>(k1_ct_f64_max(reinterpret::<F64>(a0), reinterpret::<F64>(a1)));
+        ret_pair[0] = u32_low(r); ret_pair[1] = u32_high(r);
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_global_ptr") {
+        let off = u32_low(a0);
+        var gbase = heap[K1_CT_H_GLB_BASE];
+        var gcap = heap[K1_CT_H_GLB_CAP];
+        if gbase == 0u32 {
+            let want = if off >= K1_CT_GLOBALS_DEFAULT_SIZE {
+                if off > 65536u32 - 64u32 { 65536u32 } else { (off + 4096u32) & 0xFFFF_F000u32 }
+            } else { K1_CT_GLOBALS_DEFAULT_SIZE };
+            gbase = k1_ct_heap_alloc(heap, want, 16u32);
+            if gbase == 0u32 {
+                ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+                return true;
+            }
+            gcap = want;
+            heap[K1_CT_H_GLB_BASE] = gbase;
+            heap[K1_CT_H_GLB_CAP] = gcap;
+        }
+        if off >= gcap {
+            ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+            return true;
+        }
+        ret_pair[0] = gbase + off; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_list_reserve") {
+        k1_ct_rt_list_reserve(heap, u32_low(a0), a1, a2, a3);
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_list_grow") {
+        let lp = u32_low(a0);
+        if lp == 0u32 { ret_pair[0] = 0u32; ret_pair[1] = 0u32; return true; }
+        let len = k1_ct_heap_load(heap, lp + 16u32, 8u32, false);
+        if heap[K1_CT_H_ERR] != K1_CT_ERR_OK || (len & U64_SIGN_BIT) != 0u64 ||
+            len >= 65536u64 || (a1 & U64_SIGN_BIT) != 0u64 || a1 > 4096u64 {
+            ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+            return true;
+        }
+        k1_ct_rt_list_reserve(heap, lp, len + 1u64, a1, a2);
+        let data = u32_low(k1_ct_heap_load(heap, lp, 8u32, false));
+        let cap = k1_ct_heap_load(heap, lp + 8u32, 8u32, false);
+        if heap[K1_CT_H_ERR] != K1_CT_ERR_OK || data == 0u32 || len >= cap {
+            ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+            return true;
+        }
+        k1_ct_heap_store(heap, lp + 16u32, len + 1u64, 8u32);
+        let off_u = len * a1;
+        let ptr = if off_u > u32_pair(K1_CT_HEAP_MAX_BYTES, 0u32) { data } else { data + u32_low(off_u) };
+        ret_pair[0] = ptr; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_set_expect_failure") {
+        heap[K1_CT_H_EXPECT_FAIL] = u32_low(a0);
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    if feature_word(name_tok, "k1_rt_crash_check_expected") {
+        if heap[K1_CT_H_EXPECT_FAIL] != 0u32 { heap[K1_CT_H_EXPECT_FAIL] = 0u32; }
+        ret_pair[0] = 0u32; ret_pair[1] = 0u32;
+        return true;
+    }
+    false
+}
+
+// ============================================================================
+// Scalar & Floating-Point SSA Opcode Evaluator
+// ============================================================================
+
+local fn k1_ct_val_read(val_pool: Words, vbase: U32, tlen: U32, row: U32) -> U64 {
+    returns(v => row >= TAPE_FIRST_ROW || v == 0u64)
+    if row < TAPE_FIRST_ROW || row >= tlen { return 0u64; }
+    let idx = vbase + (row_index(row) << 1u32);
+    if idx + 1u32 >= val_pool.length { return 0u64; }
+    u32_pair(val_pool[idx], val_pool[idx + 1u32])
+}
+
+local fn k1_ct_val_write(val_pool: Words, vbase: U32, tlen: U32, row: U32, v: U64) -> Unit {
+    if row < TAPE_FIRST_ROW || row >= tlen { return; }
+    let idx = vbase + (row_index(row) << 1u32);
+    if idx + 1u32 >= val_pool.length { return; }
+    val_pool[idx] = u32_low(v);
+    val_pool[idx + 1u32] = u32_high(v);
+    prove val_pool[idx] == u32_low(v)
+}
+
+// Evaluates pure scalar/float SSA opcodes (`OP_I32_*`, `OP_I64_*`, `OP_F32_*`, `OP_F64_*`,
+// `OP_U32_*`, `OP_U8_SHR_IMM`, extended scalar bit-manip/min/max/mulhi/andnot).
+// Returns: `0` = ok (result written to `out_pair[0..1]`), `1` = trap, `2` = not a scalar op.
+local fn k1_ct_eval_scalar_op(
+    op_ty: U64,
+    va: U64,
+    vb: U64,
+    out_pair: Words
+) -> U32 {
+    returns(st => st <= 2u32)
+    let op = u32_low(op_ty);
+    let ty = u32_high(op_ty);
+    let a32 = u32_low(va);
+    let b32 = u32_low(vb);
+
+    // Word/pair/byte transforms
+    if op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_I64_EXTEND_I32_U {
+        out_pair[0] = a32; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_U32_HIGH {
+        out_pair[0] = u32_high(va); out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_U32_PAIR {
+        out_pair[0] = a32; out_pair[1] = b32;
+        return 0u32;
+    }
+    if op == OP_U32_FROM_U8 {
+        out_pair[0] = a32 & 255u32; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_U8_SHR_IMM {
+        let is16 = ty == TY_U16 || ty == TY_I16;
+        let mask = if is16 { 65535u32 } else { 255u32 };
+        let sh = b32 & (if is16 { 15u32 } else { 7u32 });
+        out_pair[0] = (a32 & mask) >> sh; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_I64_EXTEND_I32_S {
+        let ext = eval_sign_extend_64(3u32, va);
+        out_pair[0] = u32_low(ext); out_pair[1] = u32_high(ext);
+        return 0u32;
+    }
+
+    // 32-bit comparisons (69..79)
+    if op >= OP_I32_EQZ && op <= OP_I32_GE_U {
+        let cond = match op {
+            69u32 => a32 == 0u32
+            70u32 => a32 == b32
+            71u32 => a32 != b32
+            72u32 => signed_less(a32, b32)
+            73u32 => a32 < b32
+            74u32 => signed_less(b32, a32)
+            75u32 => a32 > b32
+            76u32 => !signed_less(b32, a32)
+            77u32 => a32 <= b32
+            78u32 => !signed_less(a32, b32)
+            _ => a32 >= b32
+        };
+        out_pair[0] = if cond { 1u32 } else { 0u32 }; out_pair[1] = 0u32;
+        return 0u32;
+    }
+
+    // 64-bit comparisons (80..90)
+    if op >= OP_I64_EQZ && op <= OP_I64_GE_U {
+        let sa = va ^ U64_SIGN_BIT;
+        let sb = vb ^ U64_SIGN_BIT;
+        let cond = match op {
+            80u32 => va == 0u64
+            81u32 => va == vb
+            82u32 => va != vb
+            83u32 => sa < sb
+            84u32 => va < vb
+            85u32 => sb < sa
+            86u32 => va > vb
+            87u32 => sa <= sb
+            88u32 => va <= vb
+            89u32 => sa >= sb
+            _ => va >= vb
+        };
+        out_pair[0] = if cond { 1u32 } else { 0u32 }; out_pair[1] = 0u32;
+        return 0u32;
+    }
+
+    // Floating-point comparisons (91..102)
+    if op >= OP_F32_EQ && op <= OP_F32_GE {
+        let fa = reinterpret::<F32>(a32);
+        let fb = reinterpret::<F32>(b32);
+        let cond = match op {
+            91u32 => fa == fb
+            92u32 => fa != fb
+            93u32 => fa < fb
+            94u32 => fa > fb
+            95u32 => fa <= fb
+            _ => fa >= fb
+        };
+        out_pair[0] = if cond { 1u32 } else { 0u32 }; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op >= OP_F64_EQ && op <= OP_F64_GE {
+        let fa = reinterpret::<F64>(va);
+        let fb = reinterpret::<F64>(vb);
+        let cond = match op {
+            97u32 => fa == fb
+            98u32 => fa != fb
+            99u32 => fa < fb
+            100u32 => fa > fb
+            101u32 => fa <= fb
+            _ => fa >= fb
+        };
+        out_pair[0] = if cond { 1u32 } else { 0u32 }; out_pair[1] = 0u32;
+        return 0u32;
+    }
+
+    // 32-bit integer unary/binary ops (103..120)
+    if op >= OP_I32_CLZ && op <= OP_I32_ROTR {
+        var r32 = 0u32;
+        if op == OP_I32_CLZ { r32 = k1_ct_clz32(a32); }
+        else if op == OP_I32_CTZ { r32 = k1_ct_ctz32(a32); }
+        else if op == OP_I32_POPCNT { r32 = k1_ct_popcnt32(a32); }
+        else if op == OP_I32_ADD { r32 = a32 + b32; }
+        else if op == OP_I32_SUB { r32 = a32 - b32; }
+        else if op == OP_I32_MUL { r32 = a32 * b32; }
+        else if op == OP_I32_DIV_U {
+            if b32 == 0u32 { return 1u32; }
+            r32 = a32 / b32;
+        } else if op == OP_I32_REM_U {
+            if b32 == 0u32 { return 1u32; }
+            r32 = a32 % b32;
+        } else if op == OP_I32_DIV_S || op == OP_I32_REM_S {
+            if b32 == 0u32 { return 1u32; }
+            if a32 == U32_SIGN_BIT && b32 == U32_MAX {
+                if op == OP_I32_DIV_S { return 1u32; }
+                r32 = 0u32;
+            } else {
+                let na = (a32 & U32_SIGN_BIT) != 0u32;
+                let nb = (b32 & U32_SIGN_BIT) != 0u32;
+                let ua = if na { 0u32 - a32 } else { a32 };
+                let ub = if nb { 0u32 - b32 } else { b32 };
+                if ub == 0u32 { return 1u32; }
+                prove ub >= 1u32
+                let q = ua / ub;
+                if op == OP_I32_DIV_S {
+                    r32 = if na != nb { 0u32 - q } else { q };
+                } else {
+                    let rem = ua - q * ub;
+                    r32 = if na { 0u32 - rem } else { rem };
+                }
+            }
+        } else if op == OP_I32_AND { r32 = a32 & b32; }
+        else if op == OP_I32_OR { r32 = a32 | b32; }
+        else if op == OP_I32_XOR { r32 = a32 ^ b32; }
+        else if op == OP_I32_SHL { r32 = a32 << (b32 & 31u32); }
+        else if op == OP_I32_SHR_U { r32 = a32 >> (b32 & 31u32); }
+        else if op == OP_I32_SHR_S {
+            let sh = b32 & 31u32;
+            if (a32 & U32_SIGN_BIT) != 0u32 && sh != 0u32 {
+                r32 = (a32 >> sh) | (U32_MAX << (32u32 - sh));
+            } else {
+                r32 = a32 >> sh;
+            }
+        } else if op == OP_I32_ROTL {
+            let sh = b32 & 31u32;
+            r32 = if sh == 0u32 { a32 } else { (a32 << sh) | (a32 >> (32u32 - sh)) };
+        } else {
+            let sh = b32 & 31u32;
+            r32 = if sh == 0u32 { a32 } else { (a32 >> sh) | (a32 << (32u32 - sh)) };
+        }
+        out_pair[0] = r32; out_pair[1] = 0u32;
+        return 0u32;
+    }
+
+    // 64-bit integer unary/binary ops (121..138)
+    if op >= OP_I64_CLZ && op <= OP_I64_ROTR {
+        var r64 = 0u64;
+        if op == OP_I64_CLZ { r64 = u32_pair(k1_ct_clz64(va), 0u32); }
+        else if op == OP_I64_CTZ { r64 = u32_pair(k1_ct_ctz64(va), 0u32); }
+        else if op == OP_I64_POPCNT { r64 = u32_pair(k1_ct_popcnt64(va), 0u32); }
+        else if op == OP_I64_ADD { r64 = va + vb; }
+        else if op == OP_I64_SUB { r64 = va - vb; }
+        else if op == OP_I64_MUL { r64 = va * vb; }
+        else if op == OP_I64_DIV_U {
+            if vb == 0u64 { return 1u32; }
+            r64 = va / vb;
+        } else if op == OP_I64_REM_U {
+            if vb == 0u64 { return 1u32; }
+            r64 = va % vb;
+        } else if op == OP_I64_DIV_S || op == OP_I64_REM_S {
+            if vb == 0u64 { return 1u32; }
+            if va == U64_SIGN_BIT && vb == U64_MAX {
+                if op == OP_I64_DIV_S { return 1u32; }
+                r64 = 0u64;
+            } else {
+                let na = (va & U64_SIGN_BIT) != 0u64;
+                let nb = (vb & U64_SIGN_BIT) != 0u64;
+                let ua = if na { 0u64 - va } else { va };
+                let ub = if nb { 0u64 - vb } else { vb };
+                if ub == 0u64 { return 1u32; }
+                prove ub >= 1u64
+                let q = ua / ub;
+                if op == OP_I64_DIV_S {
+                    r64 = if na != nb { 0u64 - q } else { q };
+                } else {
+                    let rem = ua - q * ub;
+                    r64 = if na { 0u64 - rem } else { rem };
+                }
+            }
+        } else if op == OP_I64_AND { r64 = va & vb; }
+        else if op == OP_I64_OR { r64 = va | vb; }
+        else if op == OP_I64_XOR { r64 = va ^ vb; }
+        else if op == OP_I64_SHL { r64 = va << (vb & 63u64); }
+        else if op == OP_I64_SHR_U { r64 = va >> (vb & 63u64); }
+        else if op == OP_I64_SHR_S {
+            let sh = vb & 63u64;
+            if (va & U64_SIGN_BIT) != 0u64 && sh != 0u64 {
+                r64 = (va >> sh) | (U64_MAX << (64u64 - sh));
+            } else {
+                r64 = va >> sh;
+            }
+        } else if op == OP_I64_ROTL {
+            let sh = vb & 63u64;
+            r64 = if sh == 0u64 { va } else { (va << sh) | (va >> (64u64 - sh)) };
+        } else {
+            let sh = vb & 63u64;
+            r64 = if sh == 0u64 { va } else { (va >> sh) | (va << (64u64 - sh)) };
+        }
+        out_pair[0] = u32_low(r64); out_pair[1] = u32_high(r64);
+        return 0u32;
+    }
+
+    // F32 unary/binary arithmetic (139..149)
+    if op == OP_F32_ABS {
+        out_pair[0] = a32 & 0x7FFF_FFFFu32; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F32_NEG {
+        out_pair[0] = a32 ^ U32_SIGN_BIT; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F32_SQRT {
+        out_pair[0] = reinterpret::<U32>(f32_sqrt(reinterpret::<F32>(a32))); out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op >= OP_F32_ADD && op <= OP_F32_DIV {
+        let fa = reinterpret::<F32>(a32);
+        let fb = reinterpret::<F32>(b32);
+        let fr = if op == OP_F32_ADD { fa + fb }
+            else if op == OP_F32_SUB { fa - fb }
+            else if op == OP_F32_MUL { fa * fb }
+            else { fa / fb };
+        out_pair[0] = reinterpret::<U32>(fr); out_pair[1] = 0u32;
+        return 0u32;
+    }
+
+    // F64 unary/binary arithmetic (153..163)
+    if op == OP_F64_ABS {
+        let r = va & 0x7FFF_FFFF_FFFF_FFFFu64;
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F64_NEG {
+        let r = va ^ U64_SIGN_BIT;
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F64_SQRT {
+        let r = reinterpret::<U64>(f64_sqrt(reinterpret::<F64>(va)));
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op >= OP_F64_ADD && op <= OP_F64_DIV {
+        let fa = reinterpret::<F64>(va);
+        let fb = reinterpret::<F64>(vb);
+        let fr = if op == OP_F64_ADD { fa + fb }
+            else if op == OP_F64_SUB { fa - fb }
+            else if op == OP_F64_MUL { fa * fb }
+            else { fa / fb };
+        let r = reinterpret::<U64>(fr);
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+
+    // Float/int conversions, demote/promote, reinterprets (175..191)
+    if op == OP_I64_TRUNC_SAT_F64_S {
+        let r = k1_ct_trunc_sat_f64_s(va);
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_I64_TRUNC_SAT_F64_U {
+        let r = k1_ct_trunc_sat_f64_u(va);
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F32_CONVERT_I32_S {
+        let neg = (a32 & U32_SIGN_BIT) != 0u32;
+        let mag = if neg { u32_pair(0u32 - a32, 0u32) } else { u32_pair(a32, 0u32) };
+        let f = eval_f32_bits_from_u64(mag);
+        out_pair[0] = if neg { f | U32_SIGN_BIT } else { f }; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F32_CONVERT_I32_U {
+        out_pair[0] = eval_f32_bits_from_u64(u32_pair(a32, 0u32)); out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F32_CONVERT_I64_S {
+        let neg = (va & U64_SIGN_BIT) != 0u64;
+        let mag = if neg { 0u64 - va } else { va };
+        let f = eval_f32_bits_from_u64(mag);
+        out_pair[0] = if neg { f | U32_SIGN_BIT } else { f }; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F32_CONVERT_I64_U {
+        out_pair[0] = eval_f32_bits_from_u64(va); out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F32_DEMOTE_F64 {
+        out_pair[0] = eval_f32_bits_from_f64(reinterpret::<F64>(va)); out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_F64_CONVERT_I32_S {
+        let neg = (a32 & U32_SIGN_BIT) != 0u32;
+        let mag = if neg { 0u32 - a32 } else { a32 };
+        let f = eval_f64_from_u32(mag);
+        let r = reinterpret::<U64>(if neg { 0.0 - f } else { f });
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F64_CONVERT_I32_U {
+        let r = reinterpret::<U64>(eval_f64_from_u32(a32));
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F64_CONVERT_I64_S {
+        let neg = (va & U64_SIGN_BIT) != 0u64;
+        let mag = if neg { 0u64 - va } else { va };
+        let f = eval_f64_from_u64(mag);
+        let r = reinterpret::<U64>(if neg { 0.0 - f } else { f });
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F64_CONVERT_I64_U {
+        let r = reinterpret::<U64>(eval_f64_from_u64(va));
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_F64_PROMOTE_F32 {
+        let r = reinterpret::<U64>(eval_f64_from_f32_bits(a32));
+        out_pair[0] = u32_low(r); out_pair[1] = u32_high(r);
+        return 0u32;
+    }
+    if op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 {
+        out_pair[0] = a32; out_pair[1] = 0u32;
+        return 0u32;
+    }
+    if op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 {
+        out_pair[0] = u32_low(va); out_pair[1] = u32_high(va);
+        return 0u32;
+    }
+
+    // Extended scalar ops (198..215)
+    if op >= OP_SCALAR_EXT_FIRST && op <= OP_SCALAR_EXT_LAST {
+        var r64 = 0u64;
+        if op == OP_I32_BSWAP { r64 = u32_pair(k1_ct_bswap32(a32), 0u32); }
+        else if op == OP_I64_BSWAP { r64 = k1_ct_bswap64(va); }
+        else if op == OP_I32_MIN_S { r64 = u32_pair(if signed_less(a32, b32) { a32 } else { b32 }, 0u32); }
+        else if op == OP_I32_MIN_U { r64 = u32_pair(if a32 < b32 { a32 } else { b32 }, 0u32); }
+        else if op == OP_I32_MAX_S { r64 = u32_pair(if signed_less(b32, a32) { a32 } else { b32 }, 0u32); }
+        else if op == OP_I32_MAX_U { r64 = u32_pair(if a32 > b32 { a32 } else { b32 }, 0u32); }
+        else if op == OP_I64_MIN_S { r64 = if (va ^ U64_SIGN_BIT) < (vb ^ U64_SIGN_BIT) { va } else { vb }; }
+        else if op == OP_I64_MIN_U { r64 = if va < vb { va } else { vb }; }
+        else if op == OP_I64_MAX_S { r64 = if (vb ^ U64_SIGN_BIT) < (va ^ U64_SIGN_BIT) { va } else { vb }; }
+        else if op == OP_I64_MAX_U { r64 = if va > vb { va } else { vb }; }
+        else if op == OP_I32_ABS { r64 = u32_pair(if (a32 & U32_SIGN_BIT) != 0u32 { 0u32 - a32 } else { a32 }, 0u32); }
+        else if op == OP_I64_ABS { r64 = if (va & U64_SIGN_BIT) != 0u64 { 0u64 - va } else { va }; }
+        else if op == OP_U64_MUL_HI { r64 = eval_u64_mul_hi(va, vb); }
+        else if op == OP_I64_MUL_HI_S { r64 = eval_i64_mul_hi_s(va, vb); }
+        else if op == OP_U32_ADD_CARRY { r64 = eval_u32_add_carry(va, vb); }
+        else if op == OP_U64_ADD_CARRY { r64 = eval_u64_add_carry(va, vb); }
+        else if op == OP_I32_ANDNOT { r64 = u32_pair(a32 & (b32 ^ U32_MAX), 0u32); }
+        else { r64 = va & (vb ^ U64_MAX); }
+        out_pair[0] = u32_low(r64); out_pair[1] = u32_high(r64);
+        return 0u32;
+    }
+
+    2u32
+}
+
+// ============================================================================
+// Block Pre-Scan & Output Helpers
+// ============================================================================
+
+local fn k1_ct_write_out(out_res: Words, lo: U32, hi: U32, dty: U32, err: U32) -> Unit {
+    if out_res.length < 4u32 {
+        let _ = append_zero_words(out_res, 4u32 - out_res.length);
+    }
+    out_res[0] = lo;
+    out_res[1] = hi;
+    out_res[2] = dty;
+    out_res[3] = err;
+    prove out_res[3] == err
+}
+
+// Pre-scans a frame tape in `tape_pool[tbase..tbase+tlen]`, recording block offsets into
+// `blk_map[bbase..bbase+nrows]` (`1` = `OP_BLOCK`) and validating CFG branch/edge targets.
+local fn k1_ct_prescan_frame(
+    tape_pool: Words,
+    tbase: U32,
+    tlen: U32,
+    blk_map: Words,
+    bbase: U32
+) -> Bool {
+    if tlen < TAPE_FIRST_ROW || (tlen % TAPE_STRIDE) != 0u32 { return false; }
+    let nrows = row_index(tlen);
+    let _ = append_zero_words(blk_map, nrows);
+    var r = TAPE_FIRST_ROW;
+    while tlen - r >= TAPE_STRIDE {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = tape_pool[tbase + r];
+        if op == OP_BLOCK {
+            blk_map[bbase + row_index(r)] = 1u32;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    // Validate that all OP_BRANCH / OP_EDGE targets stay aligned within [TAPE_FIRST_ROW, tlen)
+    r = TAPE_FIRST_ROW;
+    while tlen - r >= TAPE_STRIDE {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = tape_pool[tbase + r];
+        if op == OP_BRANCH {
+            let t_yes = tape_pool[tbase + r + 2u32];
+            let t_no = tape_pool[tbase + r + 6u32];
+            if t_yes < TAPE_FIRST_ROW || t_yes >= tlen || (t_yes % TAPE_STRIDE) != 0u32 { return false; }
+            if t_no < TAPE_FIRST_ROW || t_no >= tlen || (t_no % TAPE_STRIDE) != 0u32 { return false; }
+        } else if op == OP_EDGE {
+            let tgt = tape_pool[tbase + r + 2u32];
+            if tgt < TAPE_FIRST_ROW || tgt >= tlen || (tgt % TAPE_STRIDE) != 0u32 { return false; }
+        }
+        r = r + TAPE_STRIDE;
+    }
+    true
+}
+
+local fn k1_ct_lookup_lit_cache(ids: Words, hdrs: Words, lit_id: U32) -> U32 {
+    let n = ids.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if ids[i] == lit_id && i < hdrs.length { return hdrs[i]; }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+local fn k1_ct_is_inert_op(op: U32) -> Bool {
+    returns(r => !r || op >= OP_BINDING)
+    op == OP_TOMBSTONE || op == OP_DEBUG || op == OP_BINDING || op == OP_LOOP_CONTEXT ||
+        op == OP_ARG_LINK || op == OP_BLOCK || op == OP_PHI || op == OP_EDGE_MOVE ||
+        op == OP_MUTABLE_SNAPSHOT || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
+        op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT || op == OP_PATTERN_STATE ||
+        op == OP_PATTERN_BINDING || op == OP_PATTERN_SLOT || op == OP_GENERIC_BINDINGS ||
+        op == OP_GENERIC_ALIAS || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+        op == OP_RANGE_SCOPE || op == OP_PLANNER_BARRIER || op == OP_MATCH_ENTRY ||
+        op == OP_MEM_FENCE || op == OP_TASK_JOIN_CHECK ||
+        (op >= OP_PROOF_FIRST && op <= OP_PROOF_LAST)
+}
+
+local fn k1_ct_div_overflow_check(aty: U32, va: U64, vb: U64) -> Bool {
+    returns(ov => !ov || (aty >= TY_I32 && aty <= TY_ISIZE32))
+    if aty == TY_I64 || aty == TY_ISIZE64 {
+        return va == U64_SIGN_BIT && vb == U64_MAX;
+    }
+    if aty == TY_I32 || aty == TY_ISIZE32 {
+        return u32_low(va) == U32_SIGN_BIT && u32_low(vb) == U32_MAX;
+    }
+    if aty == TY_I16 {
+        return (u32_low(va) & 65535u32) == 32768u32 && (u32_low(vb) & 65535u32) == 65535u32;
+    }
+    if aty == TY_I8 {
+        return (u32_low(va) & 255u32) == 128u32 && (u32_low(vb) & 255u32) == 255u32;
+    }
+    false
+}
+
+// ============================================================================
+// Core Direct-to-SSA Iterative Tape Interpreter
+// ============================================================================
+
+// Evaluates a Dewdrop 7-word SSA `tape` (starting at `TAPE_FIRST_ROW = 7`) using an
+// explicit iterative CFG + call-frame stack (max depth 24, ZERO recursion).
+// Writes `[res_lo, res_hi, res_dew_ty, err_code]` into `out_res[0..3]`.
+// Returns `true` on clean completion (`err_code == 0`), `false` on trap/OOM/unsupported op/call.
+fn k1_ct_eval_tape(
+    module: Words,
+    tape: Words,
+    tail_val: U32,
+    heap: Words,
+    out_res: Words
+) -> Bool {
+    if heap.length < K1_CT_HEAP_HDR_WORDS {
+        k1_ct_heap_init(heap, 65536u32);
+    }
+    heap[K1_CT_H_ERR] = K1_CT_ERR_OK;
+    var fuel = heap[K1_CT_H_FUEL];
+    if fuel == 0u32 {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+        k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+        return false;
+    }
+    let root_len = tape.length;
+    if root_len < TAPE_FIRST_ROW || (root_len % TAPE_STRIDE) != 0u32 {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+        k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+        return false;
+    }
+
+    // Flat iterative call-frame pools (zero recursion)
+    let tape_pool_buf: Array<U32> = [];
+    let tape_pool = &tape_pool_buf;
+    let val_pool_buf: Array<U32> = [];
+    let val_pool = &val_pool_buf;
+    let arg_pool_buf: Array<U32> = [];
+    let arg_pool = &arg_pool_buf;
+    let blk_map_buf: Array<U32> = [];
+    let blk_map = &blk_map_buf;
+    let blk_base_buf: Array<U32> = [];
+    let blk_bases = &blk_base_buf;
+    let frame_meta_buf: Array<U32> = [];
+    let frame_meta = &frame_meta_buf;
+
+    // Copy root tape into frame 0 of `tape_pool`
+    var ci = 0u32;
+    while ci < root_len {
+        invariant ci <= root_len
+        decreases root_len - ci
+        tape_pool.push(tape[ci]);
+        ci = ci + 1u32;
+    }
+    if !k1_ct_prescan_frame(tape_pool, 0u32, root_len, blk_map, 0u32) {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+        k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+        return false;
+    }
+    let root_rows = row_index(root_len);
+    let _ = append_zero_words(val_pool, root_rows << 1u32);
+    blk_bases.push(0u32);
+    frame_meta.push(0u32);            // tbase
+    frame_meta.push(root_len);        // tlen
+    frame_meta.push(0u32);            // vbase
+    frame_meta.push(TAPE_FIRST_ROW);  // pc
+    frame_meta.push(tail_val);        // tail_val
+    frame_meta.push(0u32);            // ret_dst
+    frame_meta.push(0u32);            // abase
+    frame_meta.push(0u32);            // argc
+
+    // Reusable per-step scratch buffers (zero allocation inside main loop)
+    let lit_ids_buf: Array<U32> = [];
+    let lit_ids = &lit_ids_buf;
+    let lit_hdrs_buf: Array<U32> = [];
+    let lit_hdrs = &lit_hdrs_buf;
+    let staged_phi_buf: Array<U32> = [];
+    let staged_phi = &staged_phi_buf;
+    let staged_lo_buf: Array<U32> = [];
+    let staged_lo = &staged_lo_buf;
+    let staged_hi_buf: Array<U32> = [];
+    let staged_hi = &staged_hi_buf;
+    let cargs_lo_buf: Array<U32> = [];
+    let cargs_lo = &cargs_lo_buf;
+    let cargs_hi_buf: Array<U32> = [];
+    let cargs_hi = &cargs_hi_buf;
+    let callee_tmp_buf: Array<U32> = [];
+    let callee_tmp = &callee_tmp_buf;
+    let pair_buf: Array<U32> = [0u32, 0u32];
+    let pair = &pair_buf;
+    let last_mret_buf: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let last_mret = &last_mret_buf;
+
+    var depth = 1u32;
+    while fuel > 0u32 {
+        decreases fuel
+        fuel = fuel - 1u32;
+        if depth == 0u32 { break; }
+        let fb = (depth - 1u32) * K1_CT_FM_STRIDE;
+        let tbase = frame_meta[fb + K1_CT_FM_TBASE];
+        let tlen = frame_meta[fb + K1_CT_FM_TLEN];
+        let vbase = frame_meta[fb + K1_CT_FM_VBASE];
+        let pc = frame_meta[fb + K1_CT_FM_PC];
+        let ftail = frame_meta[fb + K1_CT_FM_TAIL];
+        let ret_dst = frame_meta[fb + K1_CT_FM_RET_DST];
+        let abase = frame_meta[fb + K1_CT_FM_ABASE];
+        let argc = frame_meta[fb + K1_CT_FM_ARGC];
+
+        // Implicit tail-expression return when sequential `pc` reaches end of frame tape
+        if pc >= tlen {
+            var rval = 0u64;
+            var rdty = TY_UNIT;
+            if ftail >= TAPE_FIRST_ROW && ftail < tlen {
+                rval = k1_ct_val_read(val_pool, vbase, tlen, ftail);
+                rdty = tape_pool[tbase + ftail + 6u32];
+            }
+            last_mret[0] = u32_low(rval);
+            last_mret[1] = u32_high(rval);
+            depth = depth - 1u32;
+            let _ = reset_words(tape_pool, tbase);
+            let _ = reset_words(val_pool, vbase);
+            let _ = reset_words(arg_pool, abase);
+            let _ = reset_words(blk_map, blk_bases[depth]);
+            let _ = reset_words(blk_bases, depth);
+            let _ = reset_words(frame_meta, depth * K1_CT_FM_STRIDE);
+            if depth == 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, u32_low(rval), u32_high(rval), rdty, K1_CT_ERR_OK);
+                return true;
+            }
+            let pfb = (depth - 1u32) * K1_CT_FM_STRIDE;
+            let pvbase = frame_meta[pfb + K1_CT_FM_VBASE];
+            let ptlen = frame_meta[pfb + K1_CT_FM_TLEN];
+            if ret_dst >= TAPE_FIRST_ROW && ret_dst < ptlen {
+                k1_ct_val_write(val_pool, pvbase, ptlen, ret_dst, rval);
+            }
+            continue;
+        }
+
+        // Advance default `pc` to next row (branches/edges/calls/returns override it)
+        frame_meta[fb + K1_CT_FM_PC] = pc + TAPE_STRIDE;
+
+        let op = tape_pool[tbase + pc];
+        let a = tape_pool[tbase + pc + 1u32];
+        let b = tape_pool[tbase + pc + 2u32];
+        let c = tape_pool[tbase + pc + 3u32];
+        let d = tape_pool[tbase + pc + 4u32];
+        let ty = tape_pool[tbase + pc + 6u32];
+
+        // 1. Metadata / inert rows
+        if k1_ct_is_inert_op(op) {
+            continue;
+        }
+
+        // 2. Constants & Parameters
+        if op == OP_CONST {
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(a, b));
+            continue;
+        }
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            var pv = 0u64;
+            if a < argc && abase + (a << 1u32) + 1u32 < arg_pool.length {
+                pv = u32_pair(arg_pool[abase + (a << 1u32)], arg_pool[abase + (a << 1u32) + 1u32]);
+            }
+            if op == OP_PARAM_U8 { pv = pv & 255u64; }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, pv);
+            continue;
+        }
+
+        // 3. Aliases, Rebrands, Select, Span, BlackBox
+        if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF ||
+            op == OP_BLACK_BOX || op == OP_SPAN_MAKE {
+            let va = k1_ct_val_read(val_pool, vbase, tlen, a);
+            k1_ct_val_write(val_pool, vbase, tlen, pc, va);
+            continue;
+        }
+        if op == OP_SELECT {
+            let vc = k1_ct_val_read(val_pool, vbase, tlen, c);
+            let res = if vc != 0u64 {
+                k1_ct_val_read(val_pool, vbase, tlen, a)
+            } else {
+                k1_ct_val_read(val_pool, vbase, tlen, b)
+            };
+            k1_ct_val_write(val_pool, vbase, tlen, pc, res);
+            continue;
+        }
+
+        // 4. Guards & Traps
+        if op == OP_TRAP || op == OP_UNREACHABLE {
+            heap[K1_CT_H_FUEL] = fuel;
+            heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+            k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+            return false;
+        }
+        if op == OP_GUARD_ZERO || op == OP_GUARD_NULL || op == OP_GUARD_TRUE {
+            let va = k1_ct_val_read(val_pool, vbase, tlen, a);
+            if va == 0u64 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            continue;
+        }
+        if op == OP_GUARD_BOUNDS {
+            let va = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let vb = k1_ct_val_read(val_pool, vbase, tlen, b);
+            if va >= vb {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            continue;
+        }
+        if op == OP_GUARD_DIV_OVERFLOW {
+            let va = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let vb = k1_ct_val_read(val_pool, vbase, tlen, b);
+            let aty = if a >= TAPE_FIRST_ROW && a < tlen { tape_pool[tbase + a + 6u32] } else { TY_I64 };
+            if k1_ct_div_overflow_check(aty, va, vb) {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            continue;
+        }
+
+        // 5. Control Flow: OP_BRANCH, OP_EDGE, OP_RETURN, OP_MATCH_TABLE
+        if op == OP_BRANCH {
+            let cond = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let tgt = if cond != 0u64 { b } else { ty };
+            if tgt < TAPE_FIRST_ROW || tgt >= tlen {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            frame_meta[fb + K1_CT_FM_PC] = tgt;
+            continue;
+        }
+        if op == OP_EDGE {
+            if b < TAPE_FIRST_ROW || b >= tlen {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            let _ = reset_words(staged_phi, 0u32);
+            let _ = reset_words(staged_lo, 0u32);
+            let _ = reset_words(staged_hi, 0u32);
+            var mv = c;
+            var msteps = 0u32;
+            while mv >= TAPE_FIRST_ROW && mv < tlen && tape_pool[tbase + mv] == OP_EDGE_MOVE && msteps < 256u32 {
+                invariant msteps <= 256u32
+                decreases 256u32 - msteps
+                let src = tape_pool[tbase + mv + 1u32];
+                let phi = tape_pool[tbase + mv + 6u32];
+                if phi >= TAPE_FIRST_ROW && phi < tlen {
+                    let sv = if src >= TAPE_FIRST_ROW && src < tlen {
+                        k1_ct_val_read(val_pool, vbase, tlen, src)
+                    } else { 0u64 };
+                    staged_phi.push(phi);
+                    staged_lo.push(u32_low(sv));
+                    staged_hi.push(u32_high(sv));
+                }
+                mv = tape_pool[tbase + mv + 2u32];
+                msteps = msteps + 1u32;
+            }
+            if mv != 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+                return false;
+            }
+            let n_moves = staged_phi.length;
+            var mi = 0u32;
+            while mi < n_moves {
+                invariant mi <= n_moves
+                decreases n_moves - mi
+                k1_ct_val_write(val_pool, vbase, tlen, staged_phi[mi], u32_pair(staged_lo[mi], staged_hi[mi]));
+                mi = mi + 1u32;
+            }
+            frame_meta[fb + K1_CT_FM_PC] = b;
+            continue;
+        }
+        if op == OP_RETURN {
+            var rval = 0u64;
+            var rdty = TY_UNIT;
+            if a >= TAPE_FIRST_ROW && a < tlen {
+                rval = k1_ct_val_read(val_pool, vbase, tlen, a);
+                rdty = tape_pool[tbase + a + 6u32];
+            }
+            last_mret[0] = u32_low(rval);
+            last_mret[1] = u32_high(rval);
+            var mslot = 1u32;
+            var rlk = b;
+            while rlk >= TAPE_FIRST_ROW && rlk < tlen && tape_pool[tbase + rlk] == OP_ARG_LINK && mslot < 4u32 {
+                invariant mslot <= 4u32
+                decreases 4u32 - mslot
+                let rv = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + rlk + 1u32]);
+                last_mret[mslot << 1u32] = u32_low(rv);
+                last_mret[(mslot << 1u32) + 1u32] = u32_high(rv);
+                rlk = tape_pool[tbase + rlk + 2u32];
+                mslot = mslot + 1u32;
+            }
+            depth = depth - 1u32;
+            let _ = reset_words(tape_pool, tbase);
+            let _ = reset_words(val_pool, vbase);
+            let _ = reset_words(arg_pool, abase);
+            let _ = reset_words(blk_map, blk_bases[depth]);
+            let _ = reset_words(blk_bases, depth);
+            let _ = reset_words(frame_meta, depth * K1_CT_FM_STRIDE);
+            if depth == 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, u32_low(rval), u32_high(rval), rdty, K1_CT_ERR_OK);
+                return true;
+            }
+            let pfb = (depth - 1u32) * K1_CT_FM_STRIDE;
+            let pvbase = frame_meta[pfb + K1_CT_FM_VBASE];
+            let ptlen = frame_meta[pfb + K1_CT_FM_TLEN];
+            if ret_dst >= TAPE_FIRST_ROW && ret_dst < ptlen {
+                k1_ct_val_write(val_pool, pvbase, ptlen, ret_dst, rval);
+            }
+            continue;
+        }
+        if op == OP_MATCH_TABLE {
+            let idx = u32_low(k1_ct_val_read(val_pool, vbase, tlen, a));
+            if b >= TAPE_FIRST_ROW && b < tlen && tape_pool[tbase + b] == OP_MATCH_ENTRY {
+                let cnt = tape_pool[tbase + b + 1u32];
+                if idx < cnt {
+                    let erow = b + (idx + 1u32) * TAPE_STRIDE;
+                    if erow < tlen && tape_pool[tbase + erow] == OP_MATCH_ENTRY {
+                        k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(tape_pool[tbase + erow + 1u32], tape_pool[tbase + erow + 2u32]));
+                        continue;
+                    }
+                }
+            }
+            heap[K1_CT_H_FUEL] = fuel;
+            heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+            k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+            return false;
+        }
+
+        // 6. Byte Literal & Bytes Ops
+        if op == OP_BYTES_LITERAL {
+            var hdr_addr = k1_ct_lookup_lit_cache(lit_ids, lit_hdrs, a);
+            if hdr_addr == 0u32 {
+                let bp = k1_ct_heap_write_blob(module, heap, a);
+                if bp == 0u64 {
+                    let err_c = if heap[K1_CT_H_ERR] != K1_CT_ERR_OK { heap[K1_CT_H_ERR] } else { K1_CT_ERR_OOM_FUEL };
+                    heap[K1_CT_H_FUEL] = fuel;
+                    heap[K1_CT_H_ERR] = err_c;
+                    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, err_c);
+                    return false;
+                }
+                let align8 = a + 9u32 <= module.length && (module[a + 8u32] & U32_SIGN_BIT) != 0u32;
+                let hdr_sz = if align8 { 8u32 } else { 4u32 };
+                hdr_addr = u32_low(bp) - hdr_sz;
+                lit_ids.push(a);
+                lit_hdrs.push(hdr_addr);
+            }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(hdr_addr, 0u32));
+            continue;
+        }
+        if op == OP_BYTES_LEN {
+            let own = k1_ct_val_read(val_pool, vbase, tlen, a);
+            if u32_high(own) != 0u32 || u32_low(own) < K1_CT_HEAP_BASE {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            let len_v = k1_ct_heap_load(heap, u32_low(own), 4u32, false);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, len_v);
+            continue;
+        }
+        if op == OP_BYTES_ADDR {
+            let own = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let off = k1_ct_val_read(val_pool, vbase, tlen, b);
+            k1_ct_val_write(val_pool, vbase, tlen, pc, own + off);
+            continue;
+        }
+        if op == OP_BYTES_LOAD8 {
+            let base_p = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let idx_p = if b >= TAPE_FIRST_ROW && b < tlen { k1_ct_val_read(val_pool, vbase, tlen, b) } else { 0u64 };
+            let wide_ld = k1_ct_is_wide_ty(ty);
+            let hdr_off = if wide_ld { 8u64 } else { 4u64 };
+            let eff = base_p + idx_p + hdr_off;
+            let lsz = if ty == TY_U8 || ty == TY_BOOL || ty == TY_I8 { 1u32 }
+                else if wide_ld { 8u32 }
+                else { 4u32 };
+            if u32_high(eff) != 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            let lv = k1_ct_heap_load(heap, u32_low(eff), lsz, false);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, lv);
+            continue;
+        }
+        if op == OP_BYTES_IS_NULL {
+            let own = k1_ct_val_read(val_pool, vbase, tlen, a);
+            k1_ct_val_write(val_pool, vbase, tlen, pc, if own == 0u64 { 1u64 } else { 0u64 });
+            continue;
+        }
+
+        // 7. Fused Multiply-Add (`OP_F32_FMADD..OP_F64_FMSUB`)
+        if (op >= OP_F32_FMADD && op <= OP_F32_FMSUB) || (op >= OP_F64_FMADD && op <= OP_F64_FMSUB) {
+            if b < TAPE_FIRST_ROW || b >= tlen {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            let acc_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let mx_v = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + b + 1u32]);
+            let my_v = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + b + 2u32]);
+            if op <= OP_F32_FMSUB {
+                let fa = reinterpret::<F32>(u32_low(acc_v));
+                let fx = reinterpret::<F32>(u32_low(mx_v));
+                let fy = reinterpret::<F32>(u32_low(my_v));
+                let fr = if op == OP_F32_FMADD { fx * fy + fa }
+                    else if op == OP_F32_FNMADD { fa - fx * fy }
+                    else { fx * fy - fa };
+                k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(reinterpret::<U32>(fr), 0u32));
+            } else {
+                let fa = reinterpret::<F64>(acc_v);
+                let fx = reinterpret::<F64>(mx_v);
+                let fy = reinterpret::<F64>(my_v);
+                let fr = if op == OP_F64_FMADD { fx * fy + fa }
+                    else if op == OP_F64_FNMADD { fa - fx * fy }
+                    else { fx * fy - fa };
+                k1_ct_val_write(val_pool, vbase, tlen, pc, reinterpret::<U64>(fr));
+            }
+            continue;
+        }
+
+        // 8. Pure Scalar & Float Ops
+        let va_s = k1_ct_val_read(val_pool, vbase, tlen, a);
+        let vb_s = k1_ct_val_read(val_pool, vbase, tlen, b);
+        let sc_st = k1_ct_eval_scalar_op(u32_pair(op, ty), va_s, vb_s, pair);
+        if sc_st == 0u32 {
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(pair[0], pair[1]));
+            continue;
+        }
+        if sc_st == 1u32 {
+            heap[K1_CT_H_FUEL] = fuel;
+            heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+            k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+            return false;
+        }
+
+        // 9. Objects (`OP_OBJECT_ALLOC`, `OP_OBJECT_LOAD`, `OP_OBJECT_STORE`, `OP_OBJECT_REPLACE`,
+        //    `OP_OBJECT_COPY`, `OP_OBJECT_SLICE`, `OP_OBJECT_REGION`)
+        if op == OP_OBJECT_ALLOC {
+            let nwords = a & 511u32;
+            let alloc_w = if nwords == 0u32 { 1u32 } else { nwords };
+            let hdr = k1_ct_heap_alloc(heap, 8u32 + alloc_w * 4u32, 8u32);
+            if hdr == 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+                return false;
+            }
+            k1_ct_heap_store(heap, hdr, u32_pair(alloc_w, 0u32), 4u32);
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(hdr + 8u32, 0u32));
+            continue;
+        }
+        if op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD {
+            let obj_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            if u32_high(obj_v) != 0u32 || u32_low(obj_v) < K1_CT_HEAP_BASE {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            let slot_addr = u32_low(obj_v) + b * 4u32;
+            let wv = k1_ct_heap_load(heap, slot_addr, 4u32, false);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, wv);
+            continue;
+        }
+        if op == OP_OBJECT_STORE {
+            if a >= TAPE_FIRST_ROW && a < tlen {
+                let aop = tape_pool[tbase + a];
+                if aop == OP_OBJECT_ELIDED || aop == OP_TOMBSTONE { continue; }
+            }
+            let obj_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let sv = k1_ct_val_read(val_pool, vbase, tlen, b);
+            if u32_high(obj_v) != 0u32 || u32_low(obj_v) < K1_CT_HEAP_BASE {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            let slot_addr = u32_low(obj_v) + ty * 4u32;
+            k1_ct_heap_store(heap, slot_addr, sv & U64_LOW32_MASK, 4u32);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            continue;
+        }
+        if op == OP_OBJECT_SLICE || op == OP_DEFERRED_SLICE {
+            let obj_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let sl_off = (b & 511u32) * 4u32;
+            k1_ct_val_write(val_pool, vbase, tlen, pc, obj_v + u32_pair(sl_off, 0u32));
+            continue;
+        }
+        if op == OP_OBJECT_REPLACE {
+            let dst_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let src_v = k1_ct_val_read(val_pool, vbase, tlen, b);
+            let da = u32_low(dst_v);
+            let sa = u32_low(src_v);
+            if u32_high(dst_v) != 0u32 || u32_high(src_v) != 0u32 ||
+                da < K1_CT_HEAP_BASE + 8u32 || sa < K1_CT_HEAP_BASE + 8u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            let dw = u32_low(k1_ct_heap_load(heap, da - 8u32, 4u32, false));
+            let sw = u32_low(k1_ct_heap_load(heap, sa - 8u32, 4u32, false));
+            let nw = if dw < sw { dw } else { sw };
+            k1_ct_heap_copy(heap, da, sa, nw * 4u32);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            continue;
+        }
+        if op == OP_OBJECT_COPY {
+            let src_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let sa = u32_low(src_v);
+            if u32_high(src_v) != 0u32 || sa < K1_CT_HEAP_BASE + 8u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            let sw = u32_low(k1_ct_heap_load(heap, sa - 8u32, 4u32, false));
+            let alloc_w = if sw == 0u32 { 1u32 } else { sw };
+            let nhdr = k1_ct_heap_alloc(heap, 8u32 + alloc_w * 4u32, 8u32);
+            if nhdr == 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+                return false;
+            }
+            k1_ct_heap_store(heap, nhdr, u32_pair(alloc_w, 0u32), 4u32);
+            k1_ct_heap_copy(heap, nhdr + 8u32, sa, sw * 4u32);
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(nhdr + 8u32, 0u32));
+            continue;
+        }
+        if op == OP_OBJECT_REGION {
+            let dst_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let src_v = k1_ct_val_read(val_pool, vbase, tlen, b);
+            let dst_off = (ty & 511u32) * 4u32;
+            let src_off = ((ty >> 9u32) & 511u32) * 4u32;
+            let nwords = ty >> 18u32;
+            k1_ct_heap_copy(heap, u32_low(dst_v) + dst_off, u32_low(src_v) + src_off, nwords * 4u32);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            continue;
+        }
+
+        // 10. Linear Memory (`OP_STACK_ALLOCA`, `OP_MEM_LOAD`, `OP_MEM_STORE`, `OP_MEM_BULK`, `OP_ADDR_FUNC`)
+        if op == OP_STACK_ALLOCA {
+            var sz = a;
+            var al = 8u32;
+            if module.length >= 2u32 {
+                let minfo_end = module_info(module) + MOD_INFO_TOTAL_WORDS;
+                if a >= minfo_end && a + 3u32 <= module.length {
+                    sz = module[a + MOD_ALLOCA_SIZE];
+                    al = module[a + MOD_ALLOCA_ALIGN];
+                }
+            }
+            let ptr = k1_ct_heap_alloc(heap, sz, al);
+            if ptr == 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+                return false;
+            }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(ptr, 0u32));
+            continue;
+        }
+        if op == OP_MEM_LOAD {
+            let addr_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let mf = b & 511u32;
+            let lsz = mf & 15u32;
+            let is_sg = (mf & MEM_FLAG_SIGNED) != 0u32;
+            if u32_high(addr_v) != 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            var lv = k1_ct_heap_load(heap, u32_low(addr_v), lsz, is_sg);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            if !k1_ct_is_wide_ty(ty) { lv = lv & U64_LOW32_MASK; }
+            k1_ct_val_write(val_pool, vbase, tlen, pc, lv);
+            continue;
+        }
+        if op == OP_MEM_STORE {
+            let addr_v = k1_ct_val_read(val_pool, vbase, tlen, a);
+            let val_v = k1_ct_val_read(val_pool, vbase, tlen, b);
+            let ssz = d & 15u32;
+            if u32_high(addr_v) != 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                return false;
+            }
+            k1_ct_heap_store(heap, u32_low(addr_v), val_v, ssz);
+            if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                heap[K1_CT_H_FUEL] = fuel;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                return false;
+            }
+            continue;
+        }
+        if op == OP_MEM_BULK {
+            if b < TAPE_FIRST_ROW || b >= tlen || tape_pool[tbase + b] != OP_ARG_LINK {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            let l1 = tape_pool[tbase + b + 2u32];
+            if l1 < TAPE_FIRST_ROW || l1 >= tlen || tape_pool[tbase + l1] != OP_ARG_LINK {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            let l2 = tape_pool[tbase + l1 + 2u32];
+            if l2 < TAPE_FIRST_ROW || l2 >= tlen || tape_pool[tbase + l2] != OP_ARG_LINK {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            let dst_v = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + b + 1u32]);
+            let src_v = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + l1 + 1u32]);
+            let len_v = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + l2 + 1u32]);
+            if len_v != 0u64 {
+                if u32_high(len_v) != 0u32 || u32_low(len_v) > K1_CT_HEAP_MAX_BYTES || u32_high(dst_v) != 0u32 {
+                    heap[K1_CT_H_FUEL] = fuel;
+                    heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                    return false;
+                }
+                let bn = u32_low(len_v);
+                if a == 2u32 {
+                    let bv = u32_low(src_v) & 255u32;
+                    if bv == 0u32 { k1_ct_heap_zero(heap, u32_low(dst_v), bn); }
+                    else { k1_ct_heap_fill(heap, u32_low(dst_v), bv, bn); }
+                } else if a == 0u32 || a == 1u32 {
+                    if u32_high(src_v) != 0u32 {
+                        heap[K1_CT_H_FUEL] = fuel;
+                        heap[K1_CT_H_ERR] = K1_CT_ERR_TRAP;
+                        k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_TRAP);
+                        return false;
+                    }
+                    k1_ct_heap_copy(heap, u32_low(dst_v), u32_low(src_v), bn);
+                } else {
+                    heap[K1_CT_H_FUEL] = fuel;
+                    heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                    return false;
+                }
+                if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                    heap[K1_CT_H_FUEL] = fuel;
+                    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                    return false;
+                }
+            }
+            continue;
+        }
+        if op == OP_ADDR_FUNC {
+            k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(a, 0u32));
+            continue;
+        }
+        if op == OP_CALL_RESULT {
+            let slot = b & 15u32;
+            if slot < 4u32 {
+                k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(last_mret[slot << 1u32], last_mret[(slot << 1u32) + 1u32]));
+            }
+            continue;
+        }
+
+        // 11. Direct & Indirect Calls (`OP_CALL`, `OP_CALL_INDIRECT`)
+        if op == OP_CALL || op == OP_CALL_INDIRECT {
+            var callee = a;
+            var link = b;
+            if op == OP_CALL_INDIRECT {
+                if link < TAPE_FIRST_ROW || link >= tlen || tape_pool[tbase + link] != OP_ARG_LINK {
+                    heap[K1_CT_H_FUEL] = fuel;
+                    heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_CALL;
+                    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_CALL);
+                    return false;
+                }
+                callee = u32_low(k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + link + 1u32]));
+                link = tape_pool[tbase + link + 2u32];
+            }
+            let _ = reset_words(cargs_lo, 0u32);
+            let _ = reset_words(cargs_hi, 0u32);
+            var n_args = 0u32;
+            while link >= TAPE_FIRST_ROW && link < tlen && tape_pool[tbase + link] == OP_ARG_LINK && n_args < K1_CT_MAX_ARGS {
+                invariant n_args <= K1_CT_MAX_ARGS
+                decreases K1_CT_MAX_ARGS - n_args
+                let av = k1_ct_val_read(val_pool, vbase, tlen, tape_pool[tbase + link + 1u32]);
+                cargs_lo.push(u32_low(av));
+                cargs_hi.push(u32_high(av));
+                link = tape_pool[tbase + link + 2u32];
+                n_args = n_args + 1u32;
+            }
+            if callee == 0u32 || callee + MOD_FN_EFFECTS >= module.length {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_CALL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_CALL);
+                return false;
+            }
+
+            // Fast-path: pure `k1_rt_*` / `k1_platform_*` runtime helpers
+            pair[0] = 0u32; pair[1] = 0u32;
+            if k1_ct_try_rt_call(module, callee, heap, cargs_lo, cargs_hi, pair) {
+                if heap[K1_CT_H_ERR] != K1_CT_ERR_OK {
+                    heap[K1_CT_H_FUEL] = fuel;
+                    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, heap[K1_CT_H_ERR]);
+                    return false;
+                }
+                k1_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(pair[0], pair[1]));
+                continue;
+            }
+
+            // User function call: load saved tape from `module[callee + MOD_FN_BODY_STORE]`
+            let ckind = module[callee + MOD_FN_KIND];
+            let packed = module[callee + MOD_FN_BODY_STORE];
+            if ckind == MOD_KIND_EXTERN || packed == 0u32 {
+                if ckind != MOD_KIND_EXTERN && module[callee + MOD_FN_STATE] == MOD_FN_STATE_CONST {
+                    let fv = u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI]);
+                    k1_ct_val_write(val_pool, vbase, tlen, pc, fv);
+                    continue;
+                }
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_CALL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_CALL);
+                return false;
+            }
+            if depth >= K1_CT_MAX_DEPTH {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+                return false;
+            }
+            let _ = reset_words(callee_tmp, 0u32);
+            let ext = load_body_extent(module, packed, callee_tmp);
+            let ctail = u32_low(ext);
+            let clen = callee_tmp.length;
+            if clen < TAPE_FIRST_ROW || (clen % TAPE_STRIDE) != 0u32 {
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_CALL;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_CALL);
+                return false;
+            }
+            let new_tbase = tape_pool.length;
+            var wi = 0u32;
+            while wi < clen {
+                invariant wi <= clen
+                decreases clen - wi
+                tape_pool.push(callee_tmp[wi]);
+                wi = wi + 1u32;
+            }
+            let new_bbase = blk_map.length;
+            if !k1_ct_prescan_frame(tape_pool, new_tbase, clen, blk_map, new_bbase) {
+                let _ = reset_words(tape_pool, new_tbase);
+                let _ = reset_words(blk_map, new_bbase);
+                heap[K1_CT_H_FUEL] = fuel;
+                heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+                k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+                return false;
+            }
+            let new_vbase = val_pool.length;
+            let _ = append_zero_words(val_pool, row_index(clen) << 1u32);
+            let new_abase = arg_pool.length;
+            var ai = 0u32;
+            while ai < n_args {
+                invariant ai <= n_args
+                decreases n_args - ai
+                arg_pool.push(cargs_lo[ai]);
+                arg_pool.push(cargs_hi[ai]);
+                ai = ai + 1u32;
+            }
+            blk_bases.push(new_bbase);
+            frame_meta.push(new_tbase);       // tbase
+            frame_meta.push(clen);            // tlen
+            frame_meta.push(new_vbase);       // vbase
+            frame_meta.push(TAPE_FIRST_ROW);  // pc
+            frame_meta.push(ctail);           // tail_val
+            frame_meta.push(pc);              // ret_dst in parent
+            frame_meta.push(new_abase);       // abase
+            frame_meta.push(n_args);          // argc
+            depth = depth + 1u32;
+            continue;
+        }
+
+        // 12. Unsupported opcode — fail closed cleanly
+        heap[K1_CT_H_FUEL] = fuel;
+        heap[K1_CT_H_ERR] = K1_CT_ERR_UNSUPPORTED_OP;
+        k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_UNSUPPORTED_OP);
+        return false;
+    }
+
+    // Out of fuel
+    heap[K1_CT_H_FUEL] = 0u32;
+    heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
+    k1_ct_write_out(out_res, 0u32, 0u32, 0u32, K1_CT_ERR_OOM_FUEL);
+    false
+}
