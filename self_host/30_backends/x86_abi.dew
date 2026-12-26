@@ -1524,6 +1524,51 @@ fn x86_emit_slot_stubs(code: Words, tape: &InstructionTape, stubs: Words, probes
     let save_xmm = (hi_flags & U32_SIGN_BIT) != 0;
     let save_vgp = (hi_flags & U32_BIT30) != 0;
     let flags = u32_pair(u32_low(flags_save), hi_flags & U32_LOW30_MASK);
+    // Pre-scan RO write stubs with unknown origin (`changed == 0`) to outline a single shared
+    // probe-refresh subroutine when >= 2 stubs refresh the exact same set of active probes.
+    var w_out_cnt = 0u32;
+    var w_min_srow = U32_MAX;
+    var w_max_srow = 0u32;
+    var scan_i = 0u32;
+    while scan_i < stubs.length {
+        let ssrow = stubs[scan_i + 2];
+        let shandle = stubs[scan_i + 3];
+        let spi = stubs[scan_i + 5] & STUB_PI_MASK;
+        let ssop = (&tape.items[ssrow]).kind.raw();
+        let is_guard_st = packed_mem_op(ssop) || (ssop == OP_RUNTIME_CALL && ((&tape.items[ssrow]).prop_1 >> 16) != 0) ||
+            (probes[spi + 2] & PROBE_MIN_LEN_BIT) != 0 || (probes[spi + 2] & PROBE_REF_BIT) != 0;
+        if !is_guard_st && (probes[spi + 2] & PROBE_RO_MASK) != 0 {
+            let ssvc = if ssop == OP_OBJECT_STORE { SVC_ARRAY_SET32 }
+                else if ssop == OP_OBJECT_LOAD || ssop == OP_U32_PAIR { SVC_ARRAY_GET32 }
+                else { (&tape.items[ssrow]).prop_1 & RUNTIME_SVC_MASK };
+            if (ssvc == SVC_ARRAY_SET32 || ssvc == SVC_ARRAY_SET64 || ssvc == SVC_VIEW_SET32 || ssvc == SVC_VIEW_SET64) &&
+                fresh_array_origin_it(tape, shandle) == 0 {
+                w_out_cnt = w_out_cnt + 1u32;
+                if ssrow < w_min_srow { w_min_srow = ssrow; }
+                if ssrow > w_max_srow { w_max_srow = ssrow; }
+            }
+        }
+        scan_i = scan_i + X86_STUB_STRIDE;
+    }
+    var can_outline_refresh = w_out_cnt >= 2u32 && probes.length >= PROBE_STRIDE * 2u32;
+    if can_outline_refresh {
+        var pj_c = 0u32;
+        while pj_c < probes.length {
+            let pf_c = probes[pj_c + 2];
+            if (pf_c & PROBE_RO_MASK) != 0 || (pf_c & PROBE_REF_BIT) != 0 || (pf_c & PROBE_MIN_LEN_BIT) != 0 {
+                let covers_all = probes[pj_c] <= w_min_srow && w_max_srow < probes[pj_c + 5];
+                let covers_none = probes[pj_c] > w_max_srow || w_min_srow >= probes[pj_c + 5];
+                if !covers_all && !covers_none {
+                    can_outline_refresh = false;
+                    break;
+                }
+            }
+            pj_c = pj_c + PROBE_STRIDE;
+        }
+    }
+    let refresh_calls_buf: Array<U32> = [];
+    let refresh_calls = &refresh_calls_buf;
+    var bounds_trap_pos = 0u32;
     var si = 0u32;
     while si < stubs.length {
         let jae_pos = stubs[si];
@@ -1534,14 +1579,18 @@ fn x86_emit_slot_stubs(code: Words, tape: &InstructionTape, stubs: Words, probes
         let pi_raw = stubs[si + 5];
         let pi = pi_raw & STUB_PI_MASK;
         let fast_push_cached = (pi_raw & STUB_FAST_PUSH_FLAG) != 0;
-        native_patch_jump(code, jae_pos, code[0]);
         let sop = (&tape.items[srow]).kind.raw();
         if packed_mem_op(sop) || (sop == OP_RUNTIME_CALL && ((&tape.items[srow]).prop_1 >> 16) != 0) ||
             (probes[pi + 2] & PROBE_MIN_LEN_BIT) != 0 {
-            native_guard_failure(code, fixups, flags, GUARD_REASON_BOUNDS);
+            if bounds_trap_pos == 0u32 {
+                bounds_trap_pos = code[0];
+                native_guard_failure(code, fixups, flags, GUARD_REASON_BOUNDS);
+            }
+            native_patch_jump(code, jae_pos, bounds_trap_pos);
             si = si + X86_STUB_STRIDE;
             continue;
         }
+        native_patch_jump(code, jae_pos, code[0]);
         if (probes[pi + 2] & PROBE_REF_BIT) != 0 {
             let rsvc = (&tape.items[srow]).prop_1 & RUNTIME_SVC_MASK;
             let rwrite = rsvc == SVC_REF_SET32 || rsvc == SVC_REF_SET64;
@@ -1643,25 +1692,33 @@ fn x86_emit_slot_stubs(code: Words, tape: &InstructionTape, stubs: Words, probes
                 // Separate fresh allocations cannot share backing storage.
                 // Unknown origins, including parameter aliases, still need a refresh.
                 let changed = fresh_array_origin_it(tape, handle_row);
-                var pj = 0u32;
-                while pj < probes.length {
-                    if ((probes[pj + 2] & PROBE_RO_MASK) != 0 || (probes[pj + 2] & PROBE_REF_BIT) != 0) && (probes[pj + 2] & PROBE_MIN_LEN_BIT) == 0 && probes[pj] <= srow && srow < probes[pj + 5] {
-                        let origin = fresh_array_origin_it(tape, probes[pj + 1]);
-                        if changed != 0 && origin != 0 && origin != changed { pj = pj + PROBE_STRIDE; continue; }
-                        let calls_runtime = (probes[pj + 2] & PROBE_SUB_BIT) == 0;
-                        if calls_runtime && save_vgp { x86_vgp_save_restore(code, false); }
-                        x86_load_probe_slot(code, tape, probes, pj, fixups, flags);
-                        if calls_runtime && save_vgp { x86_vgp_save_restore(code, true); }
-                        x86_cache_probe_slot(code, probes, pj);
+                if can_outline_refresh && changed == 0 {
+                    // Call shared local cold subroutine `.refresh_probes` (5 bytes instead of ~150 insns).
+                    code_bytes(code, 0xE8u32, 1);
+                    let rcall_pos = code[0];
+                    code_bytes(code, 0u32, 4);
+                    refresh_calls.push(rcall_pos);
+                } else {
+                    var pj = 0u32;
+                    while pj < probes.length {
+                        if ((probes[pj + 2] & PROBE_RO_MASK) != 0 || (probes[pj + 2] & PROBE_REF_BIT) != 0) && (probes[pj + 2] & PROBE_MIN_LEN_BIT) == 0 && probes[pj] <= srow && srow < probes[pj + 5] {
+                            let origin = fresh_array_origin_it(tape, probes[pj + 1]);
+                            if changed != 0 && origin != 0 && origin != changed { pj = pj + PROBE_STRIDE; continue; }
+                            let calls_runtime = (probes[pj + 2] & PROBE_SUB_BIT) == 0;
+                            if calls_runtime && save_vgp { x86_vgp_save_restore(code, false); }
+                            x86_load_probe_slot(code, tape, probes, pj, fixups, flags);
+                            if calls_runtime && save_vgp { x86_vgp_save_restore(code, true); }
+                            x86_cache_probe_slot(code, probes, pj);
+                        }
+                        pj = pj + PROBE_STRIDE;
                     }
-                    pj = pj + PROBE_STRIDE;
-                }
-                pj = 0;
-                while pj < probes.length {
-                    if (probes[pj + 2] & PROBE_MIN_LEN_BIT) != 0 && probes[pj] <= srow && srow < probes[pj + 5] {
-                        x86_emit_min_len_probe(code, probes, pj);
+                    pj = 0;
+                    while pj < probes.length {
+                        if (probes[pj + 2] & PROBE_MIN_LEN_BIT) != 0 && probes[pj] <= srow && srow < probes[pj + 5] {
+                            x86_emit_min_len_probe(code, probes, pj);
+                        }
+                        pj = pj + PROBE_STRIDE;
                     }
-                    pj = pj + PROBE_STRIDE;
                 }
                 if keep_ret { code_bytes(code, X86_INSN_POP_RAX_X2, 2); } // pop rax; pop rax
             }
@@ -1669,6 +1726,37 @@ fn x86_emit_slot_stubs(code: Words, tape: &InstructionTape, stubs: Words, probes
             x86_jmp_rel32(code, done_pos);
         } else { native_trap_op(code); }
         si = si + X86_STUB_STRIDE;
+    }
+    if refresh_calls.length != 0u32 {
+        let rsub_pos = code[0];
+        var rci = 0u32;
+        while rci < refresh_calls.length {
+            native_patch_jump(code, refresh_calls[rci], rsub_pos);
+            rci = rci + 1u32;
+        }
+        // Maintain 16-byte stack alignment inside `.refresh_probes` (call pushed 8-byte return addr).
+        code_bytes(code, 0x08EC8348u32, 4); // sub $8, %rsp
+        var pj = 0u32;
+        while pj < probes.length {
+            if ((probes[pj + 2] & PROBE_RO_MASK) != 0 || (probes[pj + 2] & PROBE_REF_BIT) != 0) &&
+                (probes[pj + 2] & PROBE_MIN_LEN_BIT) == 0 && probes[pj] <= w_min_srow && w_min_srow < probes[pj + 5] {
+                let calls_runtime = (probes[pj + 2] & PROBE_SUB_BIT) == 0;
+                if calls_runtime && save_vgp { x86_vgp_save_restore(code, false); }
+                x86_load_probe_slot(code, tape, probes, pj, fixups, flags);
+                if calls_runtime && save_vgp { x86_vgp_save_restore(code, true); }
+                x86_cache_probe_slot(code, probes, pj);
+            }
+            pj = pj + PROBE_STRIDE;
+        }
+        pj = 0u32;
+        while pj < probes.length {
+            if (probes[pj + 2] & PROBE_MIN_LEN_BIT) != 0 && probes[pj] <= w_min_srow && w_min_srow < probes[pj + 5] {
+                x86_emit_min_len_probe(code, probes, pj);
+            }
+            pj = pj + PROBE_STRIDE;
+        }
+        code_bytes(code, 0x08C48348u32, 4); // add $8, %rsp
+        code_bytes(code, 0xC3u32, 1);       // ret
     }
 }
 
