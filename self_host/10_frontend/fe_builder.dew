@@ -1,0 +1,1749 @@
+// Direct-to-SSA Shared Frontend Infrastructure — Layer 10:
+// Language-agnostic SSA IR builders for K1, Zig, C, and future frontends.
+//
+// Provides:
+//   - Scalar width/signedness predicates, full coercion (`fe_coerce_dew`), and
+//     arbitrary-width bit-int masking (`fe_mask_bit_int`, `u1..u63` / `i1..i63`)
+//   - Unified scalar binary ops with wrapping, overflow-trapping, and saturating
+//     modes (`FE_ARITH_WRAP`, `FE_ARITH_TRAP_OVF`, `FE_ARITH_SAT`), explicit
+//     overflow-returning arithmetic (`fe_emit_overflow_arith`), and 3-op FMA
+//   - Stack alloca, typed memory load/store, bulk copy/set, zero-init, pointer
+//     addressing, direct `OP_CALL`, and indirect `OP_CALL_INDIRECT`
+//   - Slices, niche-aware optionals (`FE_OPT_FLAG_NICHE_NULL`), error unions,
+//     tagged unions, and `dyn` fat-pointer vtable dispatch
+//   - Unified `defer` / `errdefer` stack (`FE_DEFER_STRIDE = 7`) and labeled
+//     loop table (`FE_LOOP_STRIDE = 8`)
+//   - Portable DewIR SIMD vector builders (`OP_VEC_*`)
+//   - Shared linear write-only alloca + backward live-value SSA tape DCE
+//
+// Zero AST, zero recursion, zero scratch copies, every function <= 6 params.
+// Layer 10 purity: depends only on `00_schema/*` and earlier `10_frontend/*`.
+
+// ============================================================================
+// Shared Builder Constants (`FE_ARITH_*`, `FE_BIN_*`, `FE_FMA_*`, `FE_VEC_*`)
+// ============================================================================
+
+// Integer arithmetic overflow semantics
+const FE_ARITH_WRAP: U32 = 0u32
+const FE_ARITH_TRAP_OVF: U32 = 1u32
+const FE_ARITH_SAT: U32 = 2u32
+
+// Canonical frontend binary opcodes (`FE_BIN_*`)
+const FE_BIN_ADD: U32 = 1u32
+const FE_BIN_SUB: U32 = 2u32
+const FE_BIN_MUL: U32 = 3u32
+const FE_BIN_DIV: U32 = 4u32
+const FE_BIN_REM: U32 = 5u32
+const FE_BIN_AND: U32 = 6u32
+const FE_BIN_OR: U32 = 7u32
+const FE_BIN_XOR: U32 = 8u32
+const FE_BIN_SHL: U32 = 9u32
+const FE_BIN_SHR: U32 = 10u32
+const FE_BIN_EQ: U32 = 11u32
+const FE_BIN_NE: U32 = 12u32
+const FE_BIN_LT: U32 = 13u32
+const FE_BIN_LE: U32 = 14u32
+const FE_BIN_GT: U32 = 15u32
+const FE_BIN_GE: U32 = 16u32
+
+// FMA operation selectors (`fe_emit_fma` also accepts canonical `OP_F32_FMADD..OP_F64_FMSUB`)
+const FE_FMA_MADD: U32 = 0u32
+const FE_FMA_NMADD: U32 = 1u32
+const FE_FMA_MSUB: U32 = 2u32
+
+// Vector horizontal reduction kinds (`fe_emit_vec_reduce`)
+const FE_VEC_RED_ADD: U32 = 0u32
+const FE_VEC_RED_AND: U32 = 1u32
+const FE_VEC_RED_OR: U32 = 2u32
+const FE_VEC_RED_XOR: U32 = 3u32
+const FE_VEC_RED_MIN: U32 = 4u32
+const FE_VEC_RED_MAX: U32 = 5u32
+const FE_VEC_RED_MUL: U32 = 6u32
+
+// Unified `defer` / `errdefer` stack record layout (stride 7 words)
+const FE_DEFER_SCOPE_DEPTH: U32 = 0u32
+const FE_DEFER_BODY_S: U32 = 1u32
+const FE_DEFER_BODY_E: U32 = 2u32
+const FE_DEFER_BIND_S: U32 = 3u32
+const FE_DEFER_BIND_E: U32 = 4u32
+const FE_DEFER_SNAP_LOC: U32 = 5u32
+const FE_DEFER_FLAGS: U32 = 6u32
+const FE_DEFER_STRIDE: U32 = 7u32
+const FE_DEFER_ERR_ONLY: U32 = 1u32
+
+// Unified labeled loop table record layout (stride 8 words)
+const FE_LOOP_LCTX: U32 = 0u32
+const FE_LOOP_LKIND: U32 = 1u32
+const FE_LOOP_AUX0: U32 = 2u32
+const FE_LOOP_AUX1: U32 = 3u32
+const FE_LOOP_LABEL_S: U32 = 4u32
+const FE_LOOP_LABEL_E: U32 = 5u32
+const FE_LOOP_RES_TY: U32 = 6u32
+const FE_LOOP_DEFER_DEPTH: U32 = 7u32
+const FE_LOOP_STRIDE: U32 = 8u32
+
+// Helper packer for `fe_emit_scalar_binop` (`op | (arith_mode << 16)`)
+fn fe_pack_op_mode(op: U32, arith_mode: U32) -> U64 {
+    u64_from_u32((op & 65535u32) | ((arith_mode & 65535u32) << 16u32))
+}
+
+// ============================================================================
+// Scalar Type Predicates, Coercion & Bit-Int Masking
+// ============================================================================
+
+fn fe_int_bits(dew_ty: U32) -> U32 {
+    returns(b => b == 0u32 || b == 8u32 || b == 16u32 || b == 32u32 || b == 64u32)
+    if dew_ty == TY_I8 || dew_ty == TY_U8 || dew_ty == TY_BOOL { return 8u32; }
+    if dew_ty == TY_I16 || dew_ty == TY_U16 { return 16u32; }
+    if dew_ty == TY_I32 || dew_ty == TY_U32 || dew_ty == TY_USIZE32 || dew_ty == TY_ISIZE32 { return 32u32; }
+    if dew_ty == TY_I64 || dew_ty == TY_U64 || dew_ty == TY_USIZE64 || dew_ty == TY_ISIZE64 { return 64u32; }
+    0u32
+}
+
+fn fe_is_int_dew(dew_ty: U32) -> Bool {
+    returns(ok => !ok || dew_ty <= TY_ISIZE32)
+    dew_ty == TY_I8 || dew_ty == TY_U8 || dew_ty == TY_I16 || dew_ty == TY_U16 ||
+        dew_ty == TY_I32 || dew_ty == TY_U32 || dew_ty == TY_I64 || dew_ty == TY_U64 ||
+        dew_ty == TY_USIZE64 || dew_ty == TY_ISIZE64 || dew_ty == TY_USIZE32 || dew_ty == TY_ISIZE32
+}
+
+fn fe_is_signed_dew(dew_ty: U32) -> Bool {
+    returns(ok => !ok || dew_ty <= TY_ISIZE32)
+    dew_ty == TY_I8 || dew_ty == TY_I16 || dew_ty == TY_I32 || dew_ty == TY_I64 ||
+        dew_ty == TY_ISIZE64 || dew_ty == TY_ISIZE32
+}
+
+fn fe_is_float_dew(dew_ty: U32) -> Bool {
+    returns(ok => ok == (dew_ty == TY_F32 || dew_ty == TY_F64))
+    dew_ty == TY_F32 || dew_ty == TY_F64
+}
+
+fn fe_is_wide_dew(dew_ty: U32) -> Bool {
+    returns(ok => !ok || dew_ty <= TY_ISIZE64)
+    dew_ty == TY_I64 || dew_ty == TY_U64 || dew_ty == TY_USIZE64 || dew_ty == TY_ISIZE64 || dew_ty == TY_F64
+}
+
+local fn fe_tape_row_ty(tape: Words, row: U32) -> U32 {
+    if row < TAPE_FIRST_ROW || row + 6u32 >= tape.length { return TY_VOID; }
+    tape[row + 6u32]
+}
+
+// Wrap/sign-extend a 32-bit lane value to narrow 8/16-bit representation if needed.
+local fn fe_normalize_narrow(tape: Words, node: U32, dew_ty: U32) -> U32 {
+    if dew_ty == TY_U8 || dew_ty == TY_BOOL {
+        let m = value_node(tape, OP_I32_AND, node, constant_node(tape, TY_U32, 255u64), TY_U32);
+        return rebrand_value(tape, m, dew_ty);
+    }
+    if dew_ty == TY_U16 {
+        let m = value_node(tape, OP_I32_AND, node, constant_node(tape, TY_U32, 65535u64), TY_U32);
+        return rebrand_value(tape, m, TY_U16);
+    }
+    if dew_ty == TY_I8 {
+        let sh = constant_node(tape, TY_I32, 24u64);
+        let s1 = value_node(tape, OP_I32_SHL, node, sh, TY_I32);
+        let s2 = value_node(tape, OP_I32_SHR_S, s1, sh, TY_I32);
+        return rebrand_value(tape, s2, TY_I8);
+    }
+    if dew_ty == TY_I16 {
+        let sh = constant_node(tape, TY_I32, 16u64);
+        let s1 = value_node(tape, OP_I32_SHL, node, sh, TY_I32);
+        let s2 = value_node(tape, OP_I32_SHR_S, s1, sh, TY_I32);
+        return rebrand_value(tape, s2, TY_I16);
+    }
+    node
+}
+
+// Non-recursive integer-to-integer (and Bool-to-int) coercion.
+local fn fe_coerce_int(tape: Words, node: U32, eff_src: U32, eff_dst: U32, dst_dew: U32) -> U32 {
+    let sbits = fe_int_bits(eff_src);
+    let dbits = fe_int_bits(eff_dst);
+    prove sbits <= 64u32 && dbits <= 64u32
+    let src_wide = sbits == 64u32;
+    let dst_wide = dbits == 64u32;
+    var cur = node;
+
+    if !src_wide && dst_wide {
+        if sbits < 32u32 {
+            cur = fe_normalize_narrow(tape, cur, eff_src);
+        }
+        let ext_op = if fe_is_signed_dew(eff_src) { OP_I64_EXTEND_I32_S } else { OP_I64_EXTEND_I32_U };
+        cur = value_node(tape, ext_op, cur, 0u32, eff_dst);
+        return if dst_dew == eff_dst { cur } else { rebrand_value(tape, cur, dst_dew) };
+    }
+    if src_wide && !dst_wide {
+        let low_ty = if fe_is_signed_dew(eff_dst) { TY_I32 } else { TY_U32 };
+        cur = value_node(tape, OP_U32_LOW, cur, 0u32, low_ty);
+        if dbits < 32u32 { cur = fe_normalize_narrow(tape, cur, eff_dst); }
+        return if dst_dew == eff_dst && dbits < 32u32 { cur } else { rebrand_value(tape, cur, dst_dew) };
+    }
+    if !dst_wide && dbits <= sbits {
+        if dbits < 32u32 { cur = fe_normalize_narrow(tape, cur, eff_dst); }
+        return rebrand_value(tape, cur, dst_dew);
+    }
+    if !dst_wide && dbits > sbits {
+        if sbits < 32u32 { cur = fe_normalize_narrow(tape, cur, eff_src); }
+        return rebrand_value(tape, cur, dst_dew);
+    }
+    rebrand_value(tape, cur, dst_dew)
+}
+
+// Saturating IEEE-754 float -> integer coercion portable across all 4 targets
+// using canonical `OP_I64_TRUNC_SAT_F64_S` / `OP_I64_TRUNC_SAT_F64_U`.
+local fn fe_coerce_float_to_int(tape: Words, module: Words, node: U32, eff_src: U32, eff_dst: U32, dst_dew: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+    var fnode = node;
+    if eff_src == TY_F32 {
+        fnode = value_node(tape, OP_F64_PROMOTE_F32, fnode, 0u32, TY_F64);
+    }
+    let sg = fe_is_signed_dew(eff_dst);
+    let dbits = fe_int_bits(eff_dst);
+    let zf = constant_node(tape, TY_F64, 0u64);
+    let is_nan = value_node(tape, OP_F64_NE, fnode, fnode, TY_BOOL);
+    let arch = module[module_info(module) + MOD_INFO_TARGET] & TARGET_ARCH_MASK;
+
+    if !sg {
+        let is_le_z = value_node(tape, OP_F64_LE, fnode, zf, TY_BOOL);
+        let is_zero = value_node(tape, OP_I32_OR, is_nan, is_le_z, TY_BOOL);
+        if dbits < 64u32 {
+            let hi_fbits = if dbits == 8u32 { 0x406FE000_00000000u64 }
+                else if dbits == 16u32 { 0x40EFFFE0_00000000u64 }
+                else { 0x41EFFFFF_FFE00000u64 };
+            let hi_f = constant_node(tape, TY_F64, hi_fbits);
+            let is_hi = value_node(tape, OP_F64_GE, fnode, hi_f, TY_BOOL);
+            let f1 = value_node_imm(tape, OP_SELECT, zf, fnode, is_zero, TY_F64);
+            let f2 = value_node_imm(tape, OP_SELECT, hi_f, f1, is_hi, TY_F64);
+            let ti = value_node(tape, OP_I64_TRUNC_SAT_F64_S, f2, 0u32, TY_I64);
+            let tu = rebrand_value(tape, ti, TY_U64);
+            return fe_coerce_int(tape, tu, TY_U64, eff_dst, dst_dew);
+        }
+        let hi_f = constant_node(tape, TY_F64, 0x43F00000_00000000u64);
+        let is_hi = value_node(tape, OP_F64_GE, fnode, hi_f, TY_BOOL);
+        if arch != TARGET_ARCH_X86_64 {
+            // AArch64 / RV64 / Wasm32: native `OP_I64_TRUNC_SAT_F64_U` after NaN/range clamp
+            let out_rng = value_node(tape, OP_I32_OR, is_zero, is_hi, TY_BOOL);
+            let safe_f = value_node_imm(tape, OP_SELECT, zf, fnode, out_rng, TY_F64);
+            var t64 = value_node(tape, OP_I64_TRUNC_SAT_F64_U, safe_f, 0u32, TY_U64);
+            t64 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_U64, U64_MAX), t64, is_hi, TY_U64);
+            t64 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_U64, 0u64), t64, is_zero, TY_U64);
+            return fe_coerce_int(tape, t64, TY_U64, eff_dst, dst_dew);
+        }
+        // x86-64: split at 2^63 using hardware `OP_I64_TRUNC_SAT_F64_S`
+        let half_f = constant_node(tape, TY_F64, 0x43E00000_00000000u64);
+        let is_half = value_node(tape, OP_F64_GE, fnode, half_f, TY_BOOL);
+        let sub_f = value_node(tape, OP_F64_SUB, fnode, half_f, TY_F64);
+        let f1 = value_node_imm(tape, OP_SELECT, sub_f, fnode, is_half, TY_F64);
+        let out_rng = value_node(tape, OP_I32_OR, is_zero, is_hi, TY_BOOL);
+        let f2 = value_node_imm(tape, OP_SELECT, zf, f1, out_rng, TY_F64);
+        let ti = value_node(tape, OP_I64_TRUNC_SAT_F64_S, f2, 0u32, TY_I64);
+        let tu = rebrand_value(tape, ti, TY_U64);
+        let with_hi = value_node(tape, OP_I64_OR, tu, constant_node(tape, TY_U64, U64_SIGN_BIT), TY_U64);
+        let v1 = value_node_imm(tape, OP_SELECT, with_hi, tu, is_half, TY_U64);
+        let v2 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_U64, U64_MAX), v1, is_hi, TY_U64);
+        let t64 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_U64, 0u64), v2, is_zero, TY_U64);
+        return fe_coerce_int(tape, t64, TY_U64, eff_dst, dst_dew);
+    }
+
+    let lo_fbits = if dbits == 8u32 { 0xC0600000_00000000u64 }
+        else if dbits == 16u32 { 0xC0E00000_00000000u64 }
+        else if dbits == 32u32 { 0xC1E00000_00000000u64 }
+        else { 0xC3E00000_00000000u64 };
+    let hi_fbits = if dbits == 8u32 { 0x405FC000_00000000u64 }
+        else if dbits == 16u32 { 0x40DFFFC0_00000000u64 }
+        else if dbits == 32u32 { 0x41DFFFFF_FFC00000u64 }
+        else { 0x43E00000_00000000u64 };
+    let lo_i = if dbits == 8u32 { 0xFFFFFFFF_FFFFFF80u64 }
+        else if dbits == 16u32 { 0xFFFFFFFF_FFFF8000u64 }
+        else if dbits == 32u32 { 0xFFFFFFFF_80000000u64 }
+        else { U64_SIGN_BIT };
+    let hi_i = if dbits == 8u32 { 127u64 }
+        else if dbits == 16u32 { 32767u64 }
+        else if dbits == 32u32 { 2147483647u64 }
+        else { 0x7FFFFFFF_FFFFFFFFu64 };
+    let lo_f = constant_node(tape, TY_F64, lo_fbits);
+    let hi_f = constant_node(tape, TY_F64, hi_fbits);
+    let is_lo = value_node(tape, OP_F64_LE, fnode, lo_f, TY_BOOL);
+    let is_hi = value_node(tape, OP_F64_GE, fnode, hi_f, TY_BOOL);
+    let out_rng = value_node(tape, OP_I32_OR, is_nan, value_node(tape, OP_I32_OR, is_lo, is_hi, TY_BOOL), TY_BOOL);
+    let safe_f = value_node_imm(tape, OP_SELECT, zf, fnode, out_rng, TY_F64);
+    var t64 = value_node(tape, OP_I64_TRUNC_SAT_F64_S, safe_f, 0u32, TY_I64);
+    t64 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_I64, 0u64), t64, is_nan, TY_I64);
+    t64 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_I64, lo_i), t64, is_lo, TY_I64);
+    t64 = value_node_imm(tape, OP_SELECT, constant_node(tape, TY_I64, hi_i), t64, is_hi, TY_I64);
+    fe_coerce_int(tape, t64, TY_I64, eff_dst, dst_dew)
+}
+
+// Coerce an SSA node from `src_dew` to `dst_dew` across bool, narrow/32/64 ints,
+// unit enums, f32/f64 promotions/demotions, and IEEE-754 saturating float<->int.
+fn fe_coerce_dew(tape: Words, module: Words, node: U32, src_dew: U32, dst_dew: U32) -> U32 {
+    if node <= 1u32 || src_dew == dst_dew || dst_dew == TY_VOID { return node; }
+
+    // Constant fast-fold for int/bool -> int/bool
+    if tape[node] == OP_CONST && (fe_is_int_dew(src_dew) || src_dew == TY_BOOL) &&
+        (fe_is_int_dew(dst_dew) || dst_dew == TY_BOOL) {
+        let bits = constant_bits_at(tape, node);
+        if dst_dew == TY_BOOL {
+            return constant_node(tape, TY_BOOL, if bits != 0u64 { 1u64 } else { 0u64 });
+        }
+        let sbits = fe_int_bits(src_dew);
+        var v = bits;
+        if sbits > 0u32 && sbits < 64u32 {
+            let smask = (1u64 << u64_from_u32(sbits)) - 1u64;
+            v = v & smask;
+            if fe_is_signed_dew(src_dew) {
+                let sbit = 1u64 << u64_from_u32(sbits - 1u32);
+                if (v & sbit) != 0u64 { v = v | (U64_MAX ^ smask); }
+            }
+        }
+        return constant_node(tape, dst_dew, wrap_int_value(dst_dew, v));
+    }
+
+    // Any scalar -> Bool (`val != 0`)
+    if dst_dew == TY_BOOL {
+        let eff_s = repr_type(module, src_dew);
+        if eff_s == TY_F32 {
+            tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+            return value_node(tape, OP_F32_NE, node, constant_node(tape, TY_F32, 0u64), TY_BOOL);
+        }
+        if eff_s == TY_F64 {
+            tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+            return value_node(tape, OP_F64_NE, node, constant_node(tape, TY_F64, 0u64), TY_BOOL);
+        }
+        if fe_int_bits(eff_s) == 64u32 {
+            return value_node(tape, OP_I64_NE, node, constant_node(tape, eff_s, 0u64), TY_BOOL);
+        }
+        return value_node(tape, OP_I32_NE, node, constant_node(tape, eff_s, 0u64), TY_BOOL);
+    }
+
+    // Float <-> Float
+    if src_dew == TY_F32 && dst_dew == TY_F64 {
+        tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+        return value_node(tape, OP_F64_PROMOTE_F32, node, 0u32, TY_F64);
+    }
+    if src_dew == TY_F64 && dst_dew == TY_F32 {
+        tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+        return value_node(tape, OP_F32_DEMOTE_F64, node, 0u32, TY_F32);
+    }
+
+    let eff_src = repr_type(module, src_dew);
+    let eff_dst = repr_type(module, dst_dew);
+    if eff_src == eff_dst {
+        return rebrand_value(tape, node, dst_dew);
+    }
+
+    // Integer/Bool -> Integer
+    if (fe_is_int_dew(eff_src) || eff_src == TY_BOOL) && fe_is_int_dew(eff_dst) {
+        return fe_coerce_int(tape, node, eff_src, eff_dst, dst_dew);
+    }
+
+    // Integer/Bool -> Float
+    if (fe_is_int_dew(eff_src) || eff_src == TY_BOOL) && fe_is_float_dew(eff_dst) {
+        tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+        let wide = fe_int_bits(eff_src) == 64u32;
+        let sg = fe_is_signed_dew(eff_src);
+        var cur = node;
+        if !wide && fe_int_bits(eff_src) < 32u32 {
+            let w32 = if sg { TY_I32 } else { TY_U32 };
+            cur = fe_coerce_int(tape, cur, eff_src, w32, w32);
+        }
+        let op = if eff_dst == TY_F64 {
+            if wide { if sg { OP_F64_CONVERT_I64_S } else { OP_F64_CONVERT_I64_U } }
+            else { if sg { OP_F64_CONVERT_I32_S } else { OP_F64_CONVERT_I32_U } }
+        } else {
+            if wide { if sg { OP_F32_CONVERT_I64_S } else { OP_F32_CONVERT_I64_U } }
+            else { if sg { OP_F32_CONVERT_I32_S } else { OP_F32_CONVERT_I32_U } }
+        };
+        return value_node(tape, op, cur, 0u32, eff_dst);
+    }
+
+    // Float -> Integer (IEEE-754 saturating)
+    if fe_is_float_dew(eff_src) && fe_is_int_dew(eff_dst) {
+        return fe_coerce_float_to_int(tape, module, node, eff_src, eff_dst, dst_dew);
+    }
+
+    node
+}
+
+// Exact bit-masking / sign-extension for arbitrary-width integers (`u1..u63`, `i1..i63`).
+fn fe_mask_bit_int(tape: Words, node: U32, bit_width: U32, is_signed: Bool, carrier_dew: U32) -> U32 {
+    if bit_width == 0u32 { return constant_node(tape, carrier_dew, 0u64); }
+    if bit_width >= 64u32 { return node; }
+    let cbits = fe_int_bits(carrier_dew);
+    let wide = cbits == 64u32;
+
+    if tape[node] == OP_CONST {
+        var v = constant_bits_at(tape, node);
+        let mask = (1u64 << u64_from_u32(bit_width)) - 1u64;
+        v = v & mask;
+        if is_signed {
+            let sbit = 1u64 << u64_from_u32(bit_width - 1u32);
+            if (v & sbit) != 0u64 { v = v | (U64_MAX ^ mask); }
+        }
+        return constant_node(tape, carrier_dew, wrap_int_value(carrier_dew, v));
+    }
+
+    if wide {
+        if !is_signed {
+            let mask = (1u64 << u64_from_u32(bit_width)) - 1u64;
+            let res = value_node(tape, OP_I64_AND, node, constant_node(tape, TY_U64, mask), TY_U64);
+            return if carrier_dew == TY_U64 { res } else { rebrand_value(tape, res, carrier_dew) };
+        }
+        let sh = constant_node(tape, TY_I64, u64_from_u32(64u32 - bit_width));
+        let s1 = value_node(tape, OP_I64_SHL, node, sh, TY_I64);
+        let s2 = value_node(tape, OP_I64_SHR_S, s1, sh, TY_I64);
+        return if carrier_dew == TY_I64 { s2 } else { rebrand_value(tape, s2, carrier_dew) };
+    }
+
+    if bit_width >= 32u32 { return node; }
+    if !is_signed {
+        let mask = (1u64 << u64_from_u32(bit_width)) - 1u64;
+        let res = value_node(tape, OP_I32_AND, node, constant_node(tape, TY_U32, mask), TY_U32);
+        return if carrier_dew == TY_U32 { res } else { rebrand_value(tape, res, carrier_dew) };
+    }
+    let sh = constant_node(tape, TY_I32, u64_from_u32(32u32 - bit_width));
+    let s1 = value_node(tape, OP_I32_SHL, node, sh, TY_I32);
+    let s2 = value_node(tape, OP_I32_SHR_S, s1, sh, TY_I32);
+    if carrier_dew == TY_I32 { s2 } else { rebrand_value(tape, s2, carrier_dew) }
+}
+
+// ============================================================================
+// Overflow-Checked, Saturating, Wrapping & Floating-Point Scalar Arithmetic
+// ============================================================================
+
+local fn fe_signed_min_bits(bits: U32) -> U64 {
+    if bits == 8u32 { return 0xFFFFFFFF_FFFFFF80u64; }
+    if bits == 16u32 { return 0xFFFFFFFF_FFFF8000u64; }
+    if bits == 32u32 { return 0xFFFFFFFF_80000000u64; }
+    U64_SIGN_BIT
+}
+
+local fn fe_signed_max_bits(bits: U32) -> U64 {
+    if bits == 8u32 { return 127u64; }
+    if bits == 16u32 { return 32767u64; }
+    if bits == 32u32 { return 2147483647u64; }
+    0x7FFFFFFF_FFFFFFFFu64
+}
+
+local fn fe_unsigned_max_bits(bits: U32) -> U64 {
+    if bits == 8u32 { return 255u64; }
+    if bits == 16u32 { return 65535u64; }
+    if bits == 32u32 { return 0xFFFF_FFFFu64; }
+    U64_MAX
+}
+
+// Emit overflow-reporting arithmetic (`FE_BIN_ADD`, `FE_BIN_SUB`, `FE_BIN_MUL`, `FE_BIN_SHL`).
+// Returns `u32_pair(result_row, overflow_bool_row)`.
+fn fe_emit_overflow_arith(tape: Words, op: U32, lhs: U32, rhs: U32, dew_ty: U32) -> U64 {
+    let bits = fe_int_bits(dew_ty);
+    let wide = bits == 64u32;
+    let sg = fe_is_signed_dew(dew_ty);
+    let narrow = bits > 0u32 && bits < 32u32;
+    let lane_ty = if narrow { if sg { TY_I32 } else { TY_U32 } } else { dew_ty };
+
+    if op == FE_BIN_ADD {
+        if narrow {
+            let sum = value_node(tape, OP_I32_ADD, lhs, rhs, lane_ty);
+            let wrapped = fe_normalize_narrow(tape, sum, dew_ty);
+            let ovf = if sg {
+                value_node(tape, OP_I32_NE, sum, rebrand_value(tape, wrapped, TY_I32), TY_BOOL)
+            } else {
+                let lim = constant_node(tape, TY_U32, fe_unsigned_max_bits(bits));
+                value_node(tape, OP_I32_GT_U, sum, lim, TY_BOOL)
+            };
+            return u32_pair(wrapped, ovf);
+        }
+        let add_op = if wide { OP_I64_ADD } else { OP_I32_ADD };
+        let res = value_node(tape, add_op, lhs, rhs, dew_ty);
+        if !sg {
+            let lt_op = if wide { OP_I64_LT_U } else { OP_I32_LT_U };
+            let ovf = value_node(tape, lt_op, res, lhs, TY_BOOL);
+            return u32_pair(res, ovf);
+        }
+        let xor_op = if wide { OP_I64_XOR } else { OP_I32_XOR };
+        let and_op = if wide { OP_I64_AND } else { OP_I32_AND };
+        let lt_s = if wide { OP_I64_LT_S } else { OP_I32_LT_S };
+        let x1 = value_node(tape, xor_op, res, lhs, dew_ty);
+        let x2 = value_node(tape, xor_op, res, rhs, dew_ty);
+        let both = value_node(tape, and_op, x1, x2, dew_ty);
+        let ovf = value_node(tape, lt_s, both, constant_node(tape, dew_ty, 0u64), TY_BOOL);
+        return u32_pair(res, ovf);
+    }
+
+    if op == FE_BIN_SUB {
+        if narrow {
+            let diff = value_node(tape, OP_I32_SUB, lhs, rhs, lane_ty);
+            let wrapped = fe_normalize_narrow(tape, diff, dew_ty);
+            let ovf = if sg {
+                value_node(tape, OP_I32_NE, diff, rebrand_value(tape, wrapped, TY_I32), TY_BOOL)
+            } else {
+                value_node(tape, OP_I32_LT_U, lhs, rhs, TY_BOOL)
+            };
+            return u32_pair(wrapped, ovf);
+        }
+        let sub_op = if wide { OP_I64_SUB } else { OP_I32_SUB };
+        let res = value_node(tape, sub_op, lhs, rhs, dew_ty);
+        if !sg {
+            let lt_op = if wide { OP_I64_LT_U } else { OP_I32_LT_U };
+            let ovf = value_node(tape, lt_op, lhs, rhs, TY_BOOL);
+            return u32_pair(res, ovf);
+        }
+        let xor_op = if wide { OP_I64_XOR } else { OP_I32_XOR };
+        let and_op = if wide { OP_I64_AND } else { OP_I32_AND };
+        let lt_s = if wide { OP_I64_LT_S } else { OP_I32_LT_S };
+        let x1 = value_node(tape, xor_op, lhs, rhs, dew_ty);
+        let x2 = value_node(tape, xor_op, lhs, res, dew_ty);
+        let both = value_node(tape, and_op, x1, x2, dew_ty);
+        let ovf = value_node(tape, lt_s, both, constant_node(tape, dew_ty, 0u64), TY_BOOL);
+        return u32_pair(res, ovf);
+    }
+
+    if op == FE_BIN_MUL {
+        if narrow {
+            let prod = value_node(tape, OP_I32_MUL, lhs, rhs, lane_ty);
+            let wrapped = fe_normalize_narrow(tape, prod, dew_ty);
+            let ovf = if sg {
+                value_node(tape, OP_I32_NE, prod, rebrand_value(tape, wrapped, TY_I32), TY_BOOL)
+            } else {
+                let lim = constant_node(tape, TY_U32, fe_unsigned_max_bits(bits));
+                value_node(tape, OP_I32_GT_U, prod, lim, TY_BOOL)
+            };
+            return u32_pair(wrapped, ovf);
+        }
+        if !wide {
+            let ext_op = if sg { OP_I64_EXTEND_I32_S } else { OP_I64_EXTEND_I32_U };
+            let w64_ty = if sg { TY_I64 } else { TY_U64 };
+            let a64 = value_node(tape, ext_op, lhs, 0u32, w64_ty);
+            let b64 = value_node(tape, ext_op, rhs, 0u32, w64_ty);
+            let p64 = value_node(tape, OP_I64_MUL, a64, b64, w64_ty);
+            let low32 = value_node(tape, OP_U32_LOW, p64, 0u32, dew_ty);
+            let ovf = if sg {
+                let re_ext = value_node(tape, OP_I64_EXTEND_I32_S, low32, 0u32, TY_I64);
+                value_node(tape, OP_I64_NE, p64, re_ext, TY_BOOL)
+            } else {
+                let hi = value_node(tape, OP_I64_SHR_U, p64, constant_node(tape, TY_U64, 32u64), TY_U64);
+                value_node(tape, OP_I64_NE, hi, constant_node(tape, TY_U64, 0u64), TY_BOOL)
+            };
+            return u32_pair(low32, ovf);
+        }
+        let res = value_node(tape, OP_I64_MUL, lhs, rhs, dew_ty);
+        if !sg {
+            let hi = value_node(tape, OP_U64_MUL_HI, lhs, rhs, TY_U64);
+            let ovf = value_node(tape, OP_I64_NE, hi, constant_node(tape, TY_U64, 0u64), TY_BOOL);
+            return u32_pair(res, ovf);
+        }
+        let hi = value_node(tape, OP_I64_MUL_HI_S, lhs, rhs, TY_I64);
+        let sign_ext = value_node(tape, OP_I64_SHR_S, res, constant_node(tape, TY_I64, 63u64), TY_I64);
+        let ovf = value_node(tape, OP_I64_NE, hi, sign_ext, TY_BOOL);
+        return u32_pair(res, ovf);
+    }
+
+    // `FE_BIN_SHL` overflow: shifted-out bits differ from sign-fill (signed) or are nonzero (unsigned)
+    let shl_op = if wide { OP_I64_SHL } else { OP_I32_SHL };
+    let shr_op = if wide { if sg { OP_I64_SHR_S } else { OP_I64_SHR_U } }
+        else { if sg { OP_I32_SHR_S } else { OP_I32_SHR_U } };
+    let mask_c = constant_node(tape, lane_ty, u64_from_u32(if bits > 0u32 { bits - 1u32 } else { 31u32 }));
+    let sh_amt = if narrow { value_node(tape, OP_I32_AND, rhs, mask_c, lane_ty) } else { rhs };
+    let raw_shl = value_node(tape, shl_op, lhs, sh_amt, lane_ty);
+    let wrapped = if narrow { fe_normalize_narrow(tape, raw_shl, dew_ty) } else { raw_shl };
+    let back = value_node(tape, shr_op, if narrow { rebrand_value(tape, wrapped, lane_ty) } else { wrapped }, sh_amt, lane_ty);
+    let ne_op = if wide { OP_I64_NE } else { OP_I32_NE };
+    let ge_op = if wide { OP_I64_GE_U } else { OP_I32_GE_U };
+    let lost = value_node(tape, ne_op, back, lhs, TY_BOOL);
+    let big_sh = value_node(tape, ge_op, rhs, constant_node(tape, lane_ty, u64_from_u32(bits)), TY_BOOL);
+    let nz_lhs = value_node(tape, ne_op, lhs, constant_node(tape, lane_ty, 0u64), TY_BOOL);
+    let big_ovf = value_node(tape, OP_I32_AND, big_sh, nz_lhs, TY_BOOL);
+    let ovf = value_node(tape, OP_I32_OR, lost, big_ovf, TY_BOOL);
+    u32_pair(wrapped, ovf)
+}
+
+local fn fe_emit_sat_result(tape: Words, op: U32, lhs: U32, rhs: U32, dew_ty: U32, res_ovf: U64) -> U32 {
+    let res = u32_low(res_ovf);
+    let ovf = u32_high(res_ovf);
+    let bits = fe_int_bits(dew_ty);
+    let wide = bits == 64u32;
+    let sg = fe_is_signed_dew(dew_ty);
+
+    if !sg {
+        let sat_val = if op == FE_BIN_SUB { 0u64 } else { fe_unsigned_max_bits(bits) };
+        return value_node_imm(tape, OP_SELECT, constant_node(tape, dew_ty, sat_val), res, ovf, dew_ty);
+    }
+
+    let min_c = constant_node(tape, dew_ty, wrap_int_value(dew_ty, fe_signed_min_bits(bits)));
+    let max_c = constant_node(tape, dew_ty, wrap_int_value(dew_ty, fe_signed_max_bits(bits)));
+    let lt_s = if wide { OP_I64_LT_S } else { OP_I32_LT_S };
+    let zero_c = constant_node(tape, dew_ty, 0u64);
+    let neg_dir = if op == FE_BIN_MUL {
+        let xor_op = if wide { OP_I64_XOR } else { OP_I32_XOR };
+        let prod_sign = value_node(tape, xor_op, lhs, rhs, dew_ty);
+        value_node(tape, lt_s, prod_sign, zero_c, TY_BOOL)
+    } else {
+        value_node(tape, lt_s, lhs, zero_c, TY_BOOL)
+    };
+    let sat_c = value_node_imm(tape, OP_SELECT, min_c, max_c, neg_dir, dew_ty);
+    value_node_imm(tape, OP_SELECT, sat_c, res, ovf, dew_ty)
+}
+
+local fn fe_emit_float_binop(tape: Words, module: Words, op: U32, lhs: U32, rhs: U32, fty: U32) -> U64 {
+    tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+    let f64 = fty == TY_F64;
+    if op >= FE_BIN_EQ && op <= FE_BIN_GE {
+        let fop = if op == FE_BIN_EQ { if f64 { OP_F64_EQ } else { OP_F32_EQ } }
+            else if op == FE_BIN_NE { if f64 { OP_F64_NE } else { OP_F32_NE } }
+            else if op == FE_BIN_LT { if f64 { OP_F64_LT } else { OP_F32_LT } }
+            else if op == FE_BIN_LE { if f64 { OP_F64_LE } else { OP_F32_LE } }
+            else if op == FE_BIN_GT { if f64 { OP_F64_GT } else { OP_F32_GT } }
+            else { if f64 { OP_F64_GE } else { OP_F32_GE } };
+        return u32_pair(value_node(tape, fop, lhs, rhs, TY_BOOL), TY_BOOL);
+    }
+    if op == FE_BIN_REM {
+        let q = value_node(tape, if f64 { OP_F64_DIV } else { OP_F32_DIV }, lhs, rhs, fty);
+        let iq = fe_coerce_dew(tape, module, q, fty, TY_I64);
+        let tq = value_node(tape, if f64 { OP_F64_CONVERT_I64_S } else { OP_F32_CONVERT_I64_S }, iq, 0u32, fty);
+        let prod = value_node(tape, if f64 { OP_F64_MUL } else { OP_F32_MUL }, tq, rhs, fty);
+        return u32_pair(value_node(tape, if f64 { OP_F64_SUB } else { OP_F32_SUB }, lhs, prod, fty), fty);
+    }
+    let fop = if op == FE_BIN_ADD { if f64 { OP_F64_ADD } else { OP_F32_ADD } }
+        else if op == FE_BIN_SUB { if f64 { OP_F64_SUB } else { OP_F32_SUB } }
+        else if op == FE_BIN_MUL { if f64 { OP_F64_MUL } else { OP_F32_MUL } }
+        else { if f64 { OP_F64_DIV } else { OP_F32_DIV } };
+    u32_pair(value_node(tape, fop, lhs, rhs, fty), fty)
+}
+
+local fn fe_emit_div_guards(tape: Words, op: U32, lhs: U32, rhs: U32, dew_ty: U32) -> Unit {
+    let bits = fe_int_bits(dew_ty);
+    let sg = fe_is_signed_dew(dew_ty);
+    let _ = guard_node(tape, OP_GUARD_ZERO, rhs, 0u32);
+    if sg && op == FE_BIN_DIV {
+        if bits == 8u32 || bits == 16u32 {
+            let min_c = constant_node(tape, TY_I32, fe_signed_min_bits(bits));
+            let neg1_c = constant_node(tape, TY_I32, 0xFFFF_FFFFu64);
+            let is_min = value_node(tape, OP_I32_EQ, lhs, min_c, TY_BOOL);
+            let is_m1 = value_node(tape, OP_I32_EQ, rhs, neg1_c, TY_BOOL);
+            let is_ovf = value_node(tape, OP_I32_AND, is_min, is_m1, TY_BOOL);
+            let not_ovf = value_node(tape, OP_I32_EQZ, is_ovf, 0u32, TY_BOOL);
+            let _ = guard_node(tape, OP_GUARD_TRUE, not_ovf, 0u32);
+        } else {
+            let _ = guard_node(tape, OP_GUARD_DIV_OVERFLOW, lhs, rhs);
+        }
+    }
+}
+
+// Unified scalar binary operator emission.
+// `op_mode`: `op | (arith_mode << 16)` (also accepts `u32_pair(op, arith_mode)`).
+// `lhs_pair`: `u32_pair(lhs_row, lhs_ty)`, `rhs_pair`: `u32_pair(rhs_row, rhs_ty)`.
+// Returns `u32_pair(result_row, result_ty)`.
+fn fe_emit_scalar_binop(
+    tape: Words,
+    module: Words,
+    op_mode: U64,
+    lhs_pair: U64,
+    rhs_pair: U64
+) -> U64 {
+    let raw_lo = u32_low(op_mode);
+    let op = raw_lo & 65535u32;
+    let hi_mode = raw_lo >> 16u32;
+    let arith_mode = if hi_mode != 0u32 { hi_mode } else { u32_high(op_mode) };
+    let l_row = u32_low(lhs_pair);
+    let l_ty = u32_high(lhs_pair);
+    let r_row = u32_low(rhs_pair);
+    let r_ty = u32_high(rhs_pair);
+    let is_shift = op == FE_BIN_SHL || op == FE_BIN_SHR;
+    let is_cmp = op >= FE_BIN_EQ && op <= FE_BIN_GE;
+
+    let res_fe_ty = l_ty;
+    let common_dew = repr_type(module, fe_ty_dew(module, l_ty));
+    let l_src_dew = if fe_tape_row_ty(tape, l_row) != TY_VOID { fe_tape_row_ty(tape, l_row) } else { fe_ty_dew(module, l_ty) };
+    let r_src_dew = if fe_tape_row_ty(tape, r_row) != TY_VOID { fe_tape_row_ty(tape, r_row) } else { fe_ty_dew(module, r_ty) };
+
+    var lhs = if repr_type(module, l_src_dew) == common_dew { l_row } else { fe_coerce_dew(tape, module, l_row, l_src_dew, common_dew) };
+    if lhs <= 1u32 { lhs = constant_node(tape, common_dew, 0u64); }
+    var rhs = if repr_type(module, r_src_dew) == common_dew { r_row } else { fe_coerce_dew(tape, module, r_row, r_src_dew, common_dew) };
+    if rhs <= 1u32 { rhs = constant_node(tape, common_dew, 0u64); }
+
+    if fe_is_float_dew(common_dew) {
+        let fres = fe_emit_float_binop(tape, module, op, lhs, rhs, common_dew);
+        return u32_pair(u32_low(fres), if is_cmp { TY_BOOL } else { res_fe_ty });
+    }
+
+    let bits = fe_int_bits(common_dew);
+    let wide = bits == 64u32;
+    let sg = fe_is_signed_dew(common_dew);
+    let narrow = bits > 0u32 && bits < 32u32;
+
+    if is_cmp {
+        let cmp_op = if op == FE_BIN_EQ { if wide { OP_I64_EQ } else { OP_I32_EQ } }
+            else if op == FE_BIN_NE { if wide { OP_I64_NE } else { OP_I32_NE } }
+            else if op == FE_BIN_LT { if wide { if sg { OP_I64_LT_S } else { OP_I64_LT_U } } else { if sg { OP_I32_LT_S } else { OP_I32_LT_U } } }
+            else if op == FE_BIN_LE { if wide { if sg { OP_I64_LE_S } else { OP_I64_LE_U } } else { if sg { OP_I32_LE_S } else { OP_I32_LE_U } } }
+            else if op == FE_BIN_GT { if wide { if sg { OP_I64_GT_S } else { OP_I64_GT_U } } else { if sg { OP_I32_GT_S } else { OP_I32_GT_U } } }
+            else { if wide { if sg { OP_I64_GE_S } else { OP_I64_GE_U } } else { if sg { OP_I32_GE_S } else { OP_I32_GE_U } } };
+        return u32_pair(value_node(tape, cmp_op, lhs, rhs, TY_BOOL), TY_BOOL);
+    }
+
+    // Overflow-trapping or saturating add/sub/mul/shl
+    let is_ovf_op = op == FE_BIN_ADD || op == FE_BIN_SUB || op == FE_BIN_MUL || (op == FE_BIN_SHL && arith_mode == FE_ARITH_SAT);
+    if is_ovf_op && arith_mode != FE_ARITH_WRAP {
+        let ovf_pair = fe_emit_overflow_arith(tape, op, lhs, rhs, common_dew);
+        var out_r = u32_low(ovf_pair);
+        if arith_mode == FE_ARITH_TRAP_OVF {
+            let not_ovf = value_node(tape, OP_I32_EQZ, u32_high(ovf_pair), 0u32, TY_BOOL);
+            let _ = guard_node(tape, OP_GUARD_TRUE, not_ovf, 0u32);
+        } else {
+            out_r = fe_emit_sat_result(tape, op, lhs, rhs, common_dew, ovf_pair);
+        }
+        if fe_ty_kind(module, res_fe_ty) == FETK_BIT_INT {
+            let bw = fe_ty_aux(module, res_fe_ty);
+            let bs = (fe_ty_extra(module, res_fe_ty) & FE_BITINT_FLAG_SIGNED) != 0u32;
+            out_r = fe_mask_bit_int(tape, out_r, bw, bs, common_dew);
+        }
+        return u32_pair(out_r, res_fe_ty);
+    }
+
+    if op == FE_BIN_DIV || op == FE_BIN_REM {
+        fe_emit_div_guards(tape, op, lhs, rhs, common_dew);
+    }
+
+    if is_shift && narrow {
+        rhs = value_node(tape, OP_I32_AND, rhs, constant_node(tape, TY_U32, u64_from_u32(bits - 1u32)), TY_U32);
+    }
+
+    let iop = if op == FE_BIN_ADD { if wide { OP_I64_ADD } else { OP_I32_ADD } }
+        else if op == FE_BIN_SUB { if wide { OP_I64_SUB } else { OP_I32_SUB } }
+        else if op == FE_BIN_MUL { if wide { OP_I64_MUL } else { OP_I32_MUL } }
+        else if op == FE_BIN_DIV { if wide { if sg { OP_I64_DIV_S } else { OP_I64_DIV_U } } else { if sg { OP_I32_DIV_S } else { OP_I32_DIV_U } } }
+        else if op == FE_BIN_REM { if wide { if sg { OP_I64_REM_S } else { OP_I64_REM_U } } else { if sg { OP_I32_REM_S } else { OP_I32_REM_U } } }
+        else if op == FE_BIN_AND { if wide { OP_I64_AND } else { OP_I32_AND } }
+        else if op == FE_BIN_OR { if wide { OP_I64_OR } else { OP_I32_OR } }
+        else if op == FE_BIN_XOR { if wide { OP_I64_XOR } else { OP_I32_XOR } }
+        else if op == FE_BIN_SHL { if wide { OP_I64_SHL } else { OP_I32_SHL } }
+        else { if wide { if sg { OP_I64_SHR_S } else { OP_I64_SHR_U } } else { if sg { OP_I32_SHR_S } else { OP_I32_SHR_U } } };
+
+    let raw_ty = if narrow { if sg { TY_I32 } else { TY_U32 } } else { common_dew };
+    var res = value_node(tape, iop, lhs, rhs, raw_ty);
+    if narrow {
+        res = fe_normalize_narrow(tape, res, common_dew);
+    }
+    if fe_ty_kind(module, res_fe_ty) == FETK_BIT_INT {
+        let bw = fe_ty_aux(module, res_fe_ty);
+        let bs = (fe_ty_extra(module, res_fe_ty) & FE_BITINT_FLAG_SIGNED) != 0u32;
+        res = fe_mask_bit_int(tape, res, bw, bs, common_dew);
+    }
+    u32_pair(res, res_fe_ty)
+}
+
+// Emit canonical 3-operand FMA (`OP_F32_FMADD`..`OP_F64_FMSUB`), legalized
+// automatically by Layer-20 `ir_legalize.dew` on both HW-FMA and software targets.
+fn fe_emit_fma(tape: Words, op: U32, a: U32, b: U32, c: U32, dew_ty: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_HAS_FLOAT;
+    let f64 = dew_ty == TY_F64;
+    let fty = if f64 { TY_F64 } else { TY_F32 };
+    var fma_op = if f64 { OP_F64_FMADD } else { OP_F32_FMADD };
+    if op == FE_FMA_NMADD || op == OP_F32_FNMADD || op == OP_F64_FNMADD {
+        fma_op = if f64 { OP_F64_FNMADD } else { OP_F32_FNMADD };
+    } else if op == FE_FMA_MSUB || op == OP_F32_FMSUB || op == OP_F64_FMSUB {
+        fma_op = if f64 { OP_F64_FMSUB } else { OP_F32_FMSUB };
+    }
+    value_node_imm(tape, fma_op, a, b, c, fty)
+}
+
+// ============================================================================
+// Memory, Pointers, Zero-Init, Bulk Copy, Addressing & Calls
+// ============================================================================
+
+fn fe_emit_alloca(tape: Words, module: Words, size: U32, align: U32, zero_init: Bool) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_HAS_ALLOCA;
+    let sz = if size == 0u32 { 1u32 } else { size };
+    let al = if align == 0u32 { 1u32 } else { align };
+    make_stack_alloca(tape, module, u32_pair(sz, al), zero_init)
+}
+
+fn fe_emit_mem_load(tape: Words, module: Words, addr: U32, dew_ty: U32, flags: U32) -> U32 {
+    if dew_ty == TY_UNIT || dew_ty == TY_VOID {
+        return constant_node(tape, TY_UNIT, 0u64);
+    }
+    let mflags = scalar_mem_flags(module, dew_ty, flags);
+    if mflags == 0u32 {
+        return constant_node(tape, dew_ty, 0u64);
+    }
+    if mflags != U32_MAX {
+        let raw_ty = repr_type(module, dew_ty);
+        let load_ty = if fnptr_type(raw_ty) { target_usize_type(module) } else { raw_ty };
+        let loaded = mem_load_node(tape, addr, mflags, load_ty);
+        return if load_ty == dew_ty { loaded } else { rebrand_value(tape, loaded, dew_ty) };
+    }
+    let sz = fe_scalar_byte_size(dew_ty);
+    let width = if sz == 0u32 { 1u32 } else { sz };
+    let sg_flag = if dew_ty == TY_I8 || dew_ty == TY_I16 { MEM_FLAG_SIGNED } else { 0u32 };
+    mem_load_node(tape, addr, width | sg_flag | flags, dew_ty)
+}
+
+// `dew_ty_flags` packs `u32_pair(dew_ty, extra_flags)` (e.g. `MEM_FLAG_VOLATILE`, `MEM_FLAG_UNALIGNED`).
+fn fe_emit_mem_store(tape: Words, module: Words, addr: U32, val: U32, dew_ty_flags: U64) -> U32 {
+    let dew_ty = u32_low(dew_ty_flags);
+    let extra = u32_high(dew_ty_flags);
+    if dew_ty == TY_UNIT || dew_ty == TY_VOID { return 1u32; }
+    var v = val;
+    let vty = fe_tape_row_ty(tape, v);
+    if v > 1u32 && vty != TY_VOID && vty != dew_ty {
+        v = fe_coerce_dew(tape, module, v, vty, dew_ty);
+    }
+    let mflags = scalar_mem_flags(module, dew_ty, extra);
+    if mflags == 0u32 { return 1u32; }
+    let st_flags = if mflags != U32_MAX {
+        mflags & (U32_MAX ^ MEM_FLAG_SIGNED)
+    } else {
+        let sz = fe_scalar_byte_size(dew_ty);
+        (if sz == 0u32 { 1u32 } else { sz }) | extra
+    };
+    mem_store_node(tape, addr, v, st_flags)
+}
+
+fn fe_emit_mem_copy(tape: Words, dst: U32, src: U32, len: U32) -> U32 {
+    value_node(tape, OP_MEM_BULK, 0u32, effect_args3(tape, dst, src, len), TY_UNIT)
+}
+
+fn fe_emit_mem_set(tape: Words, dst: U32, byte_v: U32, len: U32) -> U32 {
+    let bty = fe_tape_row_ty(tape, byte_v);
+    let b8 = if byte_v > 1u32 && bty != TY_U8 { rebrand_value(tape, byte_v, TY_U8) } else { byte_v };
+    value_node(tape, OP_MEM_BULK, 2u32, effect_args3(tape, dst, b8, len), TY_UNIT)
+}
+
+fn fe_emit_addr_offset(tape: Words, module: Words, base_ptr: U32, byte_off: U32) -> U32 {
+    if byte_off == 0u32 { return base_ptr; }
+    let uty = target_usize_type(module);
+    let add_op = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
+    value_node(tape, add_op, base_ptr, constant_node(tape, uty, u64_from_u32(byte_off)), uty)
+}
+
+fn fe_emit_arr_elem_addr(tape: Words, module: Words, base_ptr: U32, idx: U32, elem_stride: U32) -> U32 {
+    if elem_stride == 0u32 { return base_ptr; }
+    let uty = target_usize_type(module);
+    let is64 = target_is_64bit(module);
+    let idx_ty = fe_tape_row_ty(tape, idx);
+    let idx_u = if idx_ty != TY_VOID && idx_ty != uty {
+        fe_coerce_dew(tape, module, idx, idx_ty, uty)
+    } else {
+        idx
+    };
+    let byte_off = if elem_stride == 1u32 {
+        idx_u
+    } else {
+        let mul_op = if is64 { OP_I64_MUL } else { OP_I32_MUL };
+        value_node(tape, mul_op, idx_u, constant_node(tape, uty, u64_from_u32(elem_stride)), uty)
+    };
+    let add_op = if is64 { OP_I64_ADD } else { OP_I32_ADD };
+    value_node(tape, add_op, base_ptr, byte_off, uty)
+}
+
+// Emit a zero-initialized SSA value for any frontend type `fe_ty`:
+// scalar `const 0`, zeroed stack alloca for memory aggregates, or zeroed Dew nominal.
+fn fe_emit_zero(tape: Words, module: Words, fe_ty: U32) -> U32 {
+    if fe_ty == TY_UNIT || fe_ty == TY_VOID || fe_ty == FETY_VOID || fe_ty == FETY_NEVER {
+        return constant_node(tape, TY_UNIT, 0u64);
+    }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk == FETK_OPT {
+        return fe_emit_opt_none(tape, module, fe_ty);
+    }
+    if tk == FETK_ARRAY || tk == FETK_SLICE || tk == FETK_MEM_STRUCT || tk == FETK_VECTOR ||
+        tk == FETK_DYN || tk == FETK_LIST || tk == FETK_ATOMIC_CELL {
+        let sz = fe_ty_size(module, fe_ty);
+        let al = fe_ty_align(module, fe_ty);
+        let alloc_al = if al == 0u32 { 8u32 } else { al };
+        let alloc_sz = if sz == 0u32 || sz == U32_MAX { alloc_al } else { sz };
+        return fe_emit_alloca(tape, module, alloc_sz, alloc_al, true);
+    }
+    let dty = fe_ty_dew(module, fe_ty);
+    if dty == TY_UNIT || dty == TY_VOID { return constant_node(tape, TY_UNIT, 0u64); }
+    if nominal_type(dty) {
+        let shape = dty - TY_NOMINAL_BASE;
+        if shape + MOD_FN_STRIDE <= module.length {
+            if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM &&
+                (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+                return constant_node(tape, dty, 0u64);
+            }
+            let obj = allocate_aggregate(tape, module, 0u32, dty);
+            let words = module[shape + MOD_FN_CALLS_TAIL];
+            var wi = 0u32;
+            while wi < words {
+                invariant wi <= words
+                decreases words - wi
+                let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 0u64), wi);
+                wi = wi + 1u32;
+            }
+            return obj;
+        }
+    }
+    constant_node(tape, dty, 0u64)
+}
+
+// Emit a direct SSA `OP_CALL` to `callee` with argument SSA rows in `args`.
+fn fe_emit_direct_call(tape: Words, module: Words, caller: U32, callee: U32, args: Words) -> U32 {
+    let arity = module[callee + MOD_FN_ARITY];
+    let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
+    let multi_ret = fn_uses_multi_ret(module, callee);
+    let agg_ret = !multi_ret && fn_uses_sret(module, callee);
+    let void_call = ret_ty == TY_UNIT || ret_ty == TY_VOID || agg_ret;
+
+    var first_arg = 0u32;
+    var last_arg = 0u32;
+    var i = 0u32;
+    while i < arity {
+        invariant i <= arity
+        decreases arity - i
+        let pty = parameter_type(module, callee, i);
+        var aval = if i < args.length { args[i] } else { constant_node(tape, pty, 0u64) };
+        let aty = fe_tape_row_ty(tape, aval);
+        if aval > 1u32 && aty != TY_VOID && aty != pty {
+            aval = fe_coerce_dew(tape, module, aval, aty, pty);
+        }
+        let arg_node = value_node(tape, OP_ARG_LINK, aval, 0u32, 0u32);
+        if first_arg == 0u32 { first_arg = arg_node; }
+        else { tape[last_arg + 2u32] = arg_node; }
+        last_arg = arg_node;
+        i = i + 1u32;
+    }
+
+    if module[callee + MOD_FN_STATE] == MOD_FN_STATE_UNSEEN {
+        mark_trim_inhibited(module, callee);
+    }
+    let omitted = omitted_parameters(module, callee);
+    if omitted != 0u32 {
+        first_arg = retain_call_arguments(tape, first_arg, omitted);
+    }
+
+    var sret_dest = 0u32;
+    if agg_ret {
+        sret_dest = allocate_aggregate(tape, module, caller, ret_ty);
+        let dlink = value_node(tape, OP_ARG_LINK, sret_dest, 0u32, 0u32);
+        if first_arg == 0u32 { first_arg = dlink; }
+        else { tape[last_arg + 2u32] = dlink; }
+    }
+
+    if caller != 0u32 {
+        let _ = record_invoke(module, caller, callee);
+        record_recursion_call(module, callee);
+        if module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+            module[callee + MOD_FN_STATE] != MOD_FN_STATE_CONST &&
+            module[callee + MOD_FN_STATE] != MOD_FN_STATE_VARYING {
+            tape[6] = tape[6] | TAPE_FLAG_PENDING_CALL;
+        }
+    }
+
+    let call_ty = if agg_ret || multi_ret { TY_VOID } else { ret_ty };
+    let call_row = value_node(tape, OP_CALL, callee, first_arg, call_ty);
+    tape[2] = call_row;
+
+    if multi_ret {
+        return emit_multi_ret_call_results(tape, module, u32_pair(caller, callee), call_row, 0u64, false);
+    }
+    if agg_ret { return sret_dest; }
+    if void_call { return 1u32; }
+    call_row
+}
+
+// Emit an indirect `OP_CALL_INDIRECT` through `fn_ptr` typed by Dew/frontend `fnptr_ty`.
+fn fe_emit_indirect_call(tape: Words, module: Words, fn_ptr: U32, fnptr_ty: U32, args: Words) -> U32 {
+    let dew_fty = if fe_ty_is_ext(fnptr_ty) { fe_ty_dew(module, fnptr_ty) } else { fnptr_ty };
+    let has_sig = fnptr_type(dew_fty);
+    let ret_ty = if has_sig { fnptr_ret(module, dew_fty) } else { TY_UNIT };
+    let sig_arity = if has_sig { fnptr_arity(module, dew_fty) } else { args.length };
+
+    let typed_fp = if has_sig { rebrand_value(tape, fn_ptr, dew_fty) } else { fn_ptr };
+    let first_arg = value_node(tape, OP_ARG_LINK, typed_fp, 0u32, 0u32);
+    var prev_arg = first_arg;
+    let n_args = args.length;
+    var i = 0u32;
+    while i < n_args {
+        invariant i <= n_args
+        decreases n_args - i
+        var aval = args[i];
+        if has_sig && i < sig_arity {
+            let pty = fnptr_param(module, dew_fty, i);
+            let aty = fe_tape_row_ty(tape, aval);
+            if aval > 1u32 && aty != TY_VOID && aty != pty {
+                aval = fe_coerce_dew(tape, module, aval, aty, pty);
+            }
+        }
+        let link = value_node(tape, OP_ARG_LINK, aval, 0u32, 0u32);
+        tape[prev_arg + 2u32] = link;
+        prev_arg = link;
+        i = i + 1u32;
+    }
+
+    tape[6] = tape[6] | TAPE_FLAG_MEMORY_EFFECT;
+    let call_ty = if ret_ty == TY_VOID { TY_UNIT } else { ret_ty };
+    let call_row = value_node(tape, OP_CALL_INDIRECT, dew_fty, first_arg, call_ty);
+    tape[2] = call_row;
+    call_row
+}
+
+// ============================================================================
+// Slices, Niche-Aware Optionals, Error Unions, Tagged Unions & `dyn` Fat Ptrs
+// ============================================================================
+
+// Allocate a 2-word `{ ptr, len }` slice descriptor on the stack and store `(ptr_row, len_row)`.
+fn fe_emit_slice_make(tape: Words, module: Words, ptr_row: U32, len_row: U32) -> U32 {
+    let psz = fe_ptr_size(module);
+    let uty = target_usize_type(module);
+    let slot = fe_emit_alloca(tape, module, psz * 2u32, psz, false);
+    let _ = fe_emit_mem_store(tape, module, slot, ptr_row, u32_pair(uty, 0u32));
+    let len_addr = fe_emit_addr_offset(tape, module, slot, psz);
+    let _ = fe_emit_mem_store(tape, module, len_addr, len_row, u32_pair(uty, 0u32));
+    slot
+}
+
+fn fe_emit_slice_ptr(tape: Words, module: Words, slice_addr: U32) -> U32 {
+    fe_emit_mem_load(tape, module, slice_addr, target_usize_type(module), 0u32)
+}
+
+fn fe_emit_slice_len(tape: Words, module: Words, slice_addr: U32) -> U32 {
+    let psz = fe_ptr_size(module);
+    let len_addr = fe_emit_addr_offset(tape, module, slice_addr, psz);
+    fe_emit_mem_load(tape, module, len_addr, target_usize_type(module), 0u32)
+}
+
+local fn fe_opt_is_niche(module: Words, opt_ty: U32) -> Bool {
+    fe_ty_kind(module, opt_ty) == FETK_OPT &&
+        (fe_ty_extra(module, opt_ty) & FE_OPT_FLAG_NICHE_NULL) != 0u32
+}
+
+local fn fe_dew_enum_is_unit(module: Words, dew_ty: U32) -> Bool {
+    if !nominal_type(dew_ty) { return false; }
+    let shape = dew_ty - TY_NOMINAL_BASE;
+    if shape + MOD_FN_STRIDE > module.length { return false; }
+    module[shape + MOD_FN_KIND] == MOD_KIND_ENUM &&
+        (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32
+}
+
+// Store a scalar or nested Dew aggregate into word slot `fword` of `obj`.
+local fn fe_store_agg_words(tape: Words, module: Words, obj: U32, val: U32, fword: U32, dty: U32) -> Unit {
+    if obj <= 1u32 || val <= 1u32 || dty == TY_VOID || dty == TY_UNIT { return; }
+    let eff = repr_type(module, dty);
+    if nominal_type(eff) && !fe_dew_enum_is_unit(module, eff) {
+        let shape = eff - TY_NOMINAL_BASE;
+        if shape + MOD_FN_STRIDE <= module.length {
+            let words = module[shape + MOD_FN_CALLS_TAIL];
+            var wi = 0u32;
+            while wi < words {
+                invariant wi <= words
+                decreases words - wi
+                let wv = value_node(tape, OP_OBJECT_LOAD, val, wi, TY_U32);
+                let _ = store_inline_field(module, tape, obj, wv, fword + wi);
+                wi = wi + 1u32;
+            }
+            return;
+        }
+    }
+    let vty = fe_tape_row_ty(tape, val);
+    let coerced = if vty != TY_VOID && vty != dty { fe_coerce_dew(tape, module, val, vty, dty) } else { val };
+    let _ = store_inline_field(module, tape, obj, coerced, fword);
+}
+
+// Load a scalar or nested Dew aggregate from word slot `fword` of `obj`.
+local fn fe_load_agg_words(tape: Words, module: Words, obj: U32, fword: U32, dty: U32) -> U32 {
+    if dty == TY_VOID || dty == TY_UNIT { return constant_node(tape, TY_UNIT, 0u64); }
+    let eff = repr_type(module, dty);
+    if nominal_type(eff) && !fe_dew_enum_is_unit(module, eff) {
+        let shape = eff - TY_NOMINAL_BASE;
+        if shape + MOD_FN_STRIDE <= module.length {
+            let words = module[shape + MOD_FN_CALLS_TAIL];
+            let sub = allocate_aggregate(tape, module, 0u32, dty);
+            var wi = 0u32;
+            while wi < words {
+                invariant wi <= words
+                decreases words - wi
+                let wv = value_node(tape, OP_OBJECT_LOAD, obj, fword + wi, TY_U32);
+                let _ = store_inline_field(module, tape, sub, wv, wi);
+                wi = wi + 1u32;
+            }
+            return sub;
+        }
+    }
+    load_inline_words(module, tape, obj, fword, dty, OP_OBJECT_LOAD)
+}
+
+// Niche-aware optional constructors, predicates, and unwrap.
+fn fe_emit_opt_none(tape: Words, module: Words, opt_ty: U32) -> U32 {
+    let dty = fe_ty_dew(module, opt_ty);
+    if fe_opt_is_niche(module, opt_ty) {
+        return constant_node(tape, dty, 0u64);
+    }
+    if fe_dew_enum_is_unit(module, dty) {
+        return constant_node(tape, dty, 0u64);
+    }
+    let obj = allocate_aggregate(tape, module, 0u32, dty);
+    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 0u64), 0u32);
+    obj
+}
+
+fn fe_emit_opt_some(tape: Words, module: Words, opt_ty: U32, payload: U32) -> U32 {
+    let dty = fe_ty_dew(module, opt_ty);
+    if fe_opt_is_niche(module, opt_ty) {
+        let pty = fe_tape_row_ty(tape, payload);
+        if payload > 1u32 && pty != TY_VOID && pty != dty {
+            return fe_coerce_dew(tape, module, payload, pty, dty);
+        }
+        return payload;
+    }
+    if fe_dew_enum_is_unit(module, dty) {
+        return constant_node(tape, dty, 1u64);
+    }
+    let inner_ty = fe_ty_inner(module, opt_ty);
+    let inner_dew = fe_ty_dew(module, inner_ty);
+    let obj = allocate_aggregate(tape, module, 0u32, dty);
+    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 1u64), 0u32);
+    if inner_dew != TY_UNIT && inner_dew != TY_VOID {
+        fe_store_agg_words(tape, module, obj, payload, 1u32, inner_dew);
+    }
+    obj
+}
+
+fn fe_emit_opt_is_some(tape: Words, module: Words, opt_ty: U32, opt_val: U32) -> U32 {
+    let dty = fe_ty_dew(module, opt_ty);
+    if fe_opt_is_niche(module, opt_ty) {
+        let is64 = fe_ptr_size(module) == 8u32;
+        let ne_op = if is64 { OP_I64_NE } else { OP_I32_NE };
+        return value_node(tape, ne_op, opt_val, constant_node(tape, dty, 0u64), TY_BOOL);
+    }
+    let tag = if fe_dew_enum_is_unit(module, dty) {
+        rebrand_value(tape, opt_val, TY_U32)
+    } else {
+        value_node(tape, OP_OBJECT_LOAD, opt_val, 0u32, TY_U32)
+    };
+    value_node(tape, OP_I32_NE, tag, constant_node(tape, TY_U32, 0u64), TY_BOOL)
+}
+
+fn fe_emit_opt_unwrap(tape: Words, module: Words, opt_ty: U32, opt_val: U32) -> U32 {
+    let inner_ty = fe_ty_inner(module, opt_ty);
+    let inner_dew = fe_ty_dew(module, inner_ty);
+    if fe_opt_is_niche(module, opt_ty) {
+        let _ = guard_node(tape, OP_GUARD_NULL, opt_val, 0u32);
+        let oty = fe_tape_row_ty(tape, opt_val);
+        return if oty != inner_dew { rebrand_value(tape, opt_val, inner_dew) } else { opt_val };
+    }
+    let is_some = fe_emit_opt_is_some(tape, module, opt_ty, opt_val);
+    let _ = guard_node(tape, OP_GUARD_TRUE, is_some, 0u32);
+    if inner_dew == TY_UNIT || inner_dew == TY_VOID {
+        return constant_node(tape, TY_UNIT, 0u64);
+    }
+    fe_load_agg_words(tape, module, opt_val, 1u32, inner_dew)
+}
+
+// Error union builders (`FETK_ERR_UNION`: tag 0 = Ok(ok_ty), tag 1 = Err(err_ty)).
+fn fe_emit_err_union_ok(tape: Words, module: Words, eu_ty: U32, ok_val: U32) -> U32 {
+    let dty = fe_ty_dew(module, eu_ty);
+    if fe_dew_enum_is_unit(module, dty) {
+        return constant_node(tape, dty, 0u64);
+    }
+    let ok_ty = fe_ty_inner(module, eu_ty);
+    let ok_dew = fe_ty_dew(module, ok_ty);
+    let obj = allocate_aggregate(tape, module, 0u32, dty);
+    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 0u64), 0u32);
+    if ok_dew != TY_UNIT && ok_dew != TY_VOID {
+        fe_store_agg_words(tape, module, obj, ok_val, 1u32, ok_dew);
+    }
+    obj
+}
+
+fn fe_emit_err_union_err(tape: Words, module: Words, eu_ty: U32, err_val: U32) -> U32 {
+    let dty = fe_ty_dew(module, eu_ty);
+    if fe_dew_enum_is_unit(module, dty) {
+        return constant_node(tape, dty, 1u64);
+    }
+    let err_ty = fe_ty_extra(module, eu_ty);
+    let err_dew = fe_ty_dew(module, err_ty);
+    let obj = allocate_aggregate(tape, module, 0u32, dty);
+    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, 1u64), 0u32);
+    if err_dew != TY_UNIT && err_dew != TY_VOID {
+        fe_store_agg_words(tape, module, obj, err_val, 1u32, err_dew);
+    }
+    obj
+}
+
+fn fe_emit_err_union_is_err(tape: Words, module: Words, eu_ty: U32, eu_val: U32) -> U32 {
+    let dty = fe_ty_dew(module, eu_ty);
+    let tag = if fe_dew_enum_is_unit(module, dty) {
+        rebrand_value(tape, eu_val, TY_U32)
+    } else {
+        value_node(tape, OP_OBJECT_LOAD, eu_val, 0u32, TY_U32)
+    };
+    value_node(tape, OP_I32_NE, tag, constant_node(tape, TY_U32, 0u64), TY_BOOL)
+}
+
+fn fe_emit_err_union_payload(tape: Words, module: Words, eu_ty: U32, eu_val: U32) -> U32 {
+    let ok_ty = fe_ty_inner(module, eu_ty);
+    let ok_dew = fe_ty_dew(module, ok_ty);
+    if ok_dew == TY_UNIT || ok_dew == TY_VOID {
+        return constant_node(tape, TY_UNIT, 0u64);
+    }
+    fe_load_agg_words(tape, module, eu_val, 1u32, ok_dew)
+}
+
+fn fe_emit_err_union_errval(tape: Words, module: Words, eu_ty: U32, eu_val: U32) -> U32 {
+    let err_ty = fe_ty_extra(module, eu_ty);
+    let err_dew = fe_ty_dew(module, err_ty);
+    if err_dew == TY_UNIT || err_dew == TY_VOID {
+        return constant_node(tape, TY_UNIT, 0u64);
+    }
+    fe_load_agg_words(tape, module, eu_val, 1u32, err_dew)
+}
+
+// General tagged-union / enum construction, tag read, and payload read.
+fn fe_emit_enum_make(
+    tape: Words,
+    module: Words,
+    enum_ty: U32,
+    tag_val: U32,
+    pay_val: U32,
+    pay_dew: U32
+) -> U32 {
+    let dty = fe_ty_dew(module, enum_ty);
+    if fe_dew_enum_is_unit(module, dty) {
+        return constant_node(tape, dty, u64_from_u32(tag_val));
+    }
+    let obj = allocate_aggregate(tape, module, 0u32, dty);
+    let _ = store_inline_field(module, tape, obj, constant_node(tape, TY_U32, u64_from_u32(tag_val)), 0u32);
+    if pay_dew != TY_UNIT && pay_dew != TY_VOID && pay_val > 1u32 {
+        fe_store_agg_words(tape, module, obj, pay_val, 1u32, pay_dew);
+    }
+    obj
+}
+
+fn fe_emit_enum_tag(tape: Words, module: Words, enum_ty: U32, enum_val: U32) -> U32 {
+    let dty = fe_ty_dew(module, enum_ty);
+    if fe_opt_is_niche(module, enum_ty) {
+        let is_some = fe_emit_opt_is_some(tape, module, enum_ty, enum_val);
+        return fe_coerce_dew(tape, module, is_some, TY_BOOL, TY_U32);
+    }
+    if fe_dew_enum_is_unit(module, dty) {
+        return rebrand_value(tape, enum_val, TY_U32);
+    }
+    if nominal_type(dty) {
+        return value_node(tape, OP_OBJECT_LOAD, enum_val, 0u32, TY_U32);
+    }
+    fe_coerce_dew(tape, module, enum_val, dty, TY_U32)
+}
+
+fn fe_emit_enum_payload(tape: Words, module: Words, enum_ty: U32, enum_val: U32, pay_dew: U32) -> U32 {
+    if pay_dew == TY_UNIT || pay_dew == TY_VOID {
+        return constant_node(tape, TY_UNIT, 0u64);
+    }
+    let dty = fe_ty_dew(module, enum_ty);
+    if fe_dew_enum_is_unit(module, dty) {
+        return constant_node(tape, pay_dew, 0u64);
+    }
+    fe_load_agg_words(tape, module, enum_val, 1u32, pay_dew)
+}
+
+// `dyn` fat-pointer builders: 2-word `{ state_ptr, vtable_ptr }` on stack.
+fn fe_emit_dyn_box(tape: Words, module: Words, state_ptr: U32, vtable_ptr: U32) -> U32 {
+    let psz = fe_ptr_size(module);
+    let uty = target_usize_type(module);
+    let slot = fe_emit_alloca(tape, module, psz * 2u32, psz, false);
+    let _ = fe_emit_mem_store(tape, module, slot, state_ptr, u32_pair(uty, 0u32));
+    let vt_addr = fe_emit_addr_offset(tape, module, slot, psz);
+    let _ = fe_emit_mem_store(tape, module, vt_addr, vtable_ptr, u32_pair(uty, 0u32));
+    slot
+}
+
+fn fe_emit_dyn_load_state(tape: Words, module: Words, dyn_addr: U32) -> U32 {
+    fe_emit_mem_load(tape, module, dyn_addr, target_usize_type(module), 0u32)
+}
+
+fn fe_emit_dyn_load_slot(tape: Words, module: Words, dyn_addr: U32, slot_idx: U32) -> U32 {
+    let psz = fe_ptr_size(module);
+    let uty = target_usize_type(module);
+    let vt_addr = fe_emit_addr_offset(tape, module, dyn_addr, psz);
+    let vtable = fe_emit_mem_load(tape, module, vt_addr, uty, 0u32);
+    let entry_addr = fe_emit_addr_offset(tape, module, vtable, slot_idx * psz);
+    fe_emit_mem_load(tape, module, entry_addr, uty, 0u32)
+}
+
+// ============================================================================
+// Unified `defer` / `errdefer` Stack & Labeled Loop Table
+// ============================================================================
+
+// Push a `defer` or `errdefer` entry onto `defer_tab` (`FE_DEFER_STRIDE = 7`).
+// `depth_flags` packs `u32_pair(scope_depth, flags)` (use `FE_DEFER_ERR_ONLY` for `errdefer`).
+// Returns the 0-based entry index.
+fn fe_defer_push(
+    defer_tab: Words,
+    depth_flags: U64,
+    body_span: U64,
+    bind_span: U64,
+    snap_loc: U32
+) -> U32 {
+    let idx = defer_tab.length / FE_DEFER_STRIDE;
+    defer_tab.push(u32_low(depth_flags));   // FE_DEFER_SCOPE_DEPTH
+    defer_tab.push(u32_low(body_span));     // FE_DEFER_BODY_S
+    defer_tab.push(u32_high(body_span));    // FE_DEFER_BODY_E
+    defer_tab.push(u32_low(bind_span));     // FE_DEFER_BIND_S
+    defer_tab.push(u32_high(bind_span));    // FE_DEFER_BIND_E
+    defer_tab.push(snap_loc);               // FE_DEFER_SNAP_LOC
+    defer_tab.push(u32_high(depth_flags));  // FE_DEFER_FLAGS
+    idx
+}
+
+// Pop all defer entries with `scope_depth >= stop_depth`. Returns number of entries popped.
+fn fe_defer_pop_scope(defer_tab: Words, scope_depth: U32) -> U32 {
+    var popped = 0u32;
+    var count = defer_tab.length / FE_DEFER_STRIDE;
+    while count > 0u32 {
+        decreases count
+        let base = (count - 1u32) * FE_DEFER_STRIDE;
+        if defer_tab[base + FE_DEFER_SCOPE_DEPTH] < scope_depth { break; }
+        count = count - 1u32;
+        popped = popped + 1u32;
+    }
+    if popped > 0u32 {
+        defer_tab.truncate(count * FE_DEFER_STRIDE);
+    }
+    popped
+}
+
+// Walk defer entries in LIFO order down to `stop_depth` (inclusive).
+// Pass `cur_idx == U32_MAX` to start from the top of `defer_tab`, then pass
+// the previously returned index on each subsequent iteration.
+// Skips `FE_DEFER_ERR_ONLY` entries when `!is_err_exit`. Returns `U32_MAX` when done.
+fn fe_defer_next_idx(defer_tab: Words, cur_idx: U32, stop_depth: U32, is_err_exit: Bool) -> U32 {
+    let total = defer_tab.length / FE_DEFER_STRIDE;
+    if total == 0u32 { return U32_MAX; }
+    var pos = if cur_idx == U32_MAX { total } else if cur_idx > total { total } else { cur_idx };
+    while pos > 0u32 {
+        decreases pos
+        pos = pos - 1u32;
+        let base = pos * FE_DEFER_STRIDE;
+        if defer_tab[base + FE_DEFER_SCOPE_DEPTH] < stop_depth {
+            return U32_MAX;
+        }
+        let flags = defer_tab[base + FE_DEFER_FLAGS];
+        if (flags & FE_DEFER_ERR_ONLY) != 0u32 && !is_err_exit {
+            continue;
+        }
+        return pos;
+    }
+    U32_MAX
+}
+
+// Push a labeled loop/block descriptor onto `lp_tab` (`FE_LOOP_STRIDE = 8`).
+// Returns the 0-based loop table entry index.
+fn fe_loop_push(
+    lp_tab: Words,
+    lctx_kind: U64,
+    aux_pair: U64,
+    label_span: U64,
+    res_ty_defer: U64
+) -> U32 {
+    let idx = lp_tab.length / FE_LOOP_STRIDE;
+    lp_tab.push(u32_low(lctx_kind));     // FE_LOOP_LCTX
+    lp_tab.push(u32_high(lctx_kind));    // FE_LOOP_LKIND
+    lp_tab.push(u32_low(aux_pair));      // FE_LOOP_AUX0
+    lp_tab.push(u32_high(aux_pair));     // FE_LOOP_AUX1
+    lp_tab.push(u32_low(label_span));    // FE_LOOP_LABEL_S
+    lp_tab.push(u32_high(label_span));   // FE_LOOP_LABEL_E
+    lp_tab.push(u32_low(res_ty_defer));  // FE_LOOP_RES_TY
+    lp_tab.push(u32_high(res_ty_defer)); // FE_LOOP_DEFER_DEPTH
+    idx
+}
+
+// Pop the innermost loop entry from `lp_tab`. Returns `false` if empty.
+fn fe_loop_pop(lp_tab: Words) -> Bool {
+    if lp_tab.length < FE_LOOP_STRIDE { return false; }
+    lp_tab.truncate(lp_tab.length - FE_LOOP_STRIDE);
+    true
+}
+
+// Find the innermost loop entry matching `label_span` (or innermost loop if `label_span == 0`).
+// Returns the 0-based entry index, or `U32_MAX` if not found.
+fn fe_loop_find_label(lp_tab: Words, label_span: U64) -> U32 {
+    let total = lp_tab.length / FE_LOOP_STRIDE;
+    if total == 0u32 { return U32_MAX; }
+    let ls = u32_low(label_span);
+    let le = u32_high(label_span);
+    if ls >= le {
+        return total - 1u32;
+    }
+    var i = total;
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        let base = i * FE_LOOP_STRIDE;
+        let es = lp_tab[base + FE_LOOP_LABEL_S];
+        let ee = lp_tab[base + FE_LOOP_LABEL_E];
+        if es < ee && fe_span_eq(es, ee, ls, le) {
+            return i;
+        }
+    }
+    U32_MAX
+}
+
+// ============================================================================
+// Portable DewIR SIMD Vector Builders (`OP_VEC_*`)
+// ============================================================================
+
+local fn fe_vec_ensure_ty(tape: Words, vec_row: U32, vec_dew_ty: U32) -> U32 {
+    let cur_ty = fe_tape_row_ty(tape, vec_row);
+    if cur_ty == vec_dew_ty || cur_ty == TY_VOID { return vec_row; }
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    value_node(tape, OP_VEC_REINTERPRET, vec_row, 0u32, vec_dew_ty)
+}
+
+fn fe_emit_vec_splat(tape: Words, scalar_row: U32, vec_dew_ty: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    value_node(tape, OP_VEC_SPLAT, scalar_row, 0u32, vec_dew_ty)
+}
+
+fn fe_emit_vec_binop(tape: Words, vec_op: U32, lhs: U32, rhs: U32, vec_dew_ty: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    let la = fe_vec_ensure_ty(tape, lhs, vec_dew_ty);
+    if vec_op >= OP_VEC_SHL && vec_op <= OP_VEC_ROTL {
+        let imm = if rhs >= TAPE_FIRST_ROW && rhs < tape.length && tape[rhs] == OP_CONST {
+            u32_low(constant_bits_at(tape, rhs))
+        } else {
+            rhs
+        };
+        return value_node(tape, vec_op, la, imm, vec_dew_ty);
+    }
+    let rb = fe_vec_ensure_ty(tape, rhs, vec_dew_ty);
+    value_node(tape, vec_op, la, rb, vec_dew_ty)
+}
+
+local fn fe_vec_reduce_combine(tape: Words, red_kind: U32, acc: U32, lane_v: U32, lty: U32) -> U32 {
+    if fe_is_float_dew(lty) {
+        let f64 = lty == TY_F64;
+        if red_kind == FE_VEC_RED_MUL {
+            return value_node(tape, if f64 { OP_F64_MUL } else { OP_F32_MUL }, acc, lane_v, lty);
+        }
+        if red_kind == FE_VEC_RED_MIN || red_kind == FE_VEC_RED_MAX {
+            let cmp_op = if red_kind == FE_VEC_RED_MIN {
+                if f64 { OP_F64_LT } else { OP_F32_LT }
+            } else {
+                if f64 { OP_F64_GT } else { OP_F32_GT }
+            };
+            let take_l = value_node(tape, cmp_op, lane_v, acc, TY_BOOL);
+            return value_node_imm(tape, OP_SELECT, lane_v, acc, take_l, lty);
+        }
+        return value_node(tape, if f64 { OP_F64_ADD } else { OP_F32_ADD }, acc, lane_v, lty);
+    }
+    let wide = fe_int_bits(lty) == 64u32;
+    let sg = fe_is_signed_dew(lty);
+    if red_kind == FE_VEC_RED_AND {
+        return value_node(tape, if wide { OP_I64_AND } else { OP_I32_AND }, acc, lane_v, lty);
+    }
+    if red_kind == FE_VEC_RED_OR {
+        return value_node(tape, if wide { OP_I64_OR } else { OP_I32_OR }, acc, lane_v, lty);
+    }
+    if red_kind == FE_VEC_RED_XOR {
+        return value_node(tape, if wide { OP_I64_XOR } else { OP_I32_XOR }, acc, lane_v, lty);
+    }
+    if red_kind == FE_VEC_RED_MUL {
+        return value_node(tape, if wide { OP_I64_MUL } else { OP_I32_MUL }, acc, lane_v, lty);
+    }
+    if red_kind == FE_VEC_RED_MIN {
+        let mop = if wide { if sg { OP_I64_MIN_S } else { OP_I64_MIN_U } }
+            else { if sg { OP_I32_MIN_S } else { OP_I32_MIN_U } };
+        return value_node(tape, mop, acc, lane_v, lty);
+    }
+    if red_kind == FE_VEC_RED_MAX {
+        let mop = if wide { if sg { OP_I64_MAX_S } else { OP_I64_MAX_U } }
+            else { if sg { OP_I32_MAX_S } else { OP_I32_MAX_U } };
+        return value_node(tape, mop, acc, lane_v, lty);
+    }
+    value_node(tape, if wide { OP_I64_ADD } else { OP_I32_ADD }, acc, lane_v, lty)
+}
+
+fn fe_emit_vec_reduce(tape: Words, red_kind: U32, vec_row: U32, vec_dew_ty: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    let v = fe_vec_ensure_ty(tape, vec_row, vec_dew_ty);
+    let lty = lane_type(vec_dew_ty);
+    if red_kind == FE_VEC_RED_ADD {
+        return value_node(tape, OP_VEC_SUM, v, 0u32, lty);
+    }
+    let n_lanes = vector_lanes(vec_dew_ty);
+    var acc = value_node(tape, OP_VEC_EXTRACT, v, 0u32, lty);
+    var li = 1u32;
+    while li < n_lanes {
+        invariant li <= n_lanes
+        decreases n_lanes - li
+        let lv = value_node(tape, OP_VEC_EXTRACT, v, li, lty);
+        acc = fe_vec_reduce_combine(tape, red_kind, acc, lv, lty);
+        li = li + 1u32;
+    }
+    acc
+}
+
+fn fe_emit_vec_select(tape: Words, mask_vec: U32, yes_vec: U32, no_vec: U32, vec_dew_ty: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    let vm = fe_vec_ensure_ty(tape, mask_vec, vec_dew_ty);
+    let vy = fe_vec_ensure_ty(tape, yes_vec, vec_dew_ty);
+    let vn = fe_vec_ensure_ty(tape, no_vec, vec_dew_ty);
+    value_node(tape, OP_VEC_SELECT, 0u32, effect_args3(tape, vm, vy, vn), vec_dew_ty)
+}
+
+fn fe_emit_vec_movemask(tape: Words, vec_row: U32, vec_dew_ty: U32) -> U32 {
+    tape[6] = tape[6] | TAPE_FLAG_VECTOR;
+    let v = fe_vec_ensure_ty(tape, vec_row, vec_dew_ty);
+    value_node(tape, OP_VEC_MOVEMASK, v, 0u32, TY_U32)
+}
+
+// ============================================================================
+// Shared Linear SSA Tape Dead-Code Elimination (`fe_dce_tape`)
+// ============================================================================
+
+local fn fe_dce_is_pure_op(op: U32) -> Bool {
+    returns(r => !r || op <= OP_VEC_SELECT)
+    op == OP_CONST || op == OP_ALIAS || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
+        op == OP_REBRAND || op == OP_SELECT || op == OP_U8_SHR_IMM || op == OP_U32_FROM_U8 ||
+        op == OP_BYTES_LITERAL || op == OP_BYTES_LEN || op == OP_BYTES_ADDR || op == OP_BYTES_LOAD8 ||
+        op == OP_BYTES_IS_NULL || op == OP_VEC_SHUFFLE || op == OP_VEC_SELECT ||
+        (op >= OP_I32_EQZ && op <= OP_SCALAR_EXT_LAST && op != OP_I32_DIV_S && op != OP_I32_DIV_U &&
+            op != OP_I32_REM_S && op != OP_I32_REM_U && op != OP_I64_DIV_S && op != OP_I64_DIV_U &&
+            op != OP_I64_REM_S && op != OP_I64_REM_U) ||
+        (op >= OP_VEC_FIRST && op <= OP_VEC_LAST) ||
+        (op >= OP_VEC_SMIN && op <= OP_VEC_PERM4)
+}
+
+local fn fe_dce_bit_get(bits: Words, idx: U32) -> Bool {
+    let w = idx >> 5u32;
+    if w >= bits.length { return false; }
+    prove w < bits.length
+    (bits[w] & (1u32 << (idx & 31u32))) != 0u32
+}
+
+local fn fe_dce_bit_set(bits: Words, idx: U32) -> Unit {
+    let w = idx >> 5u32;
+    if w >= bits.length { return; }
+    prove w < bits.length
+    bits[w] = bits[w] | (1u32 << (idx & 31u32));
+}
+
+local fn fe_dce_mark_row(bits: Words, row: U32, end: U32) -> Unit {
+    if row >= TAPE_FIRST_ROW && row < end && (row % TAPE_STRIDE) == 0u32 {
+        prove row >= TAPE_FIRST_ROW && row < end
+        fe_dce_bit_set(bits, row / TAPE_STRIDE);
+    }
+}
+
+local fn fe_dce_mark_slot_escaped(base_slot: Words, escaped: Words, row: U32, end: U32) -> Unit {
+    if row >= TAPE_FIRST_ROW && row < end && (row % TAPE_STRIDE) == 0u32 {
+        let idx = row / TAPE_STRIDE;
+        if idx < base_slot.length {
+            prove idx < base_slot.length
+            let bs = base_slot[idx];
+            if bs != 0u32 { fe_dce_bit_set(escaped, bs); }
+        }
+    }
+}
+
+local fn fe_dce_tombstone(tape: Words, row: U32) -> Unit {
+    let n = tape.length;
+    if row >= n { return; }
+    let rem = n - row;
+    if rem <= 6u32 { return; }
+    prove rem > 6u32
+    tape_tombstone_row(tape, row);
+}
+
+local fn fe_dce_is_valid_row(row: U32, end: U32) -> Bool {
+    row >= TAPE_FIRST_ROW && row < end && (row % TAPE_STRIDE) == 0u32
+}
+
+local fn fe_dce_is_stack_load(tape: Words, base_slot: Words, row: U32, end: U32) -> Bool {
+    if tape[row] != OP_MEM_LOAD || (tape[row + 2u32] & MEM_FLAG_VOLATILE) != 0u32 { return false; }
+    let addr = tape[row + 1u32];
+    fe_dce_is_valid_row(addr, end) && base_slot[addr / TAPE_STRIDE] != 0u32
+}
+
+local fn fe_dce_mark_operands(tape: Words, row: U32, end: U32, live: Words) -> Unit {
+    let op = tape[row];
+    if op == OP_TOMBSTONE || op == OP_BINDING || op == OP_LOOP_CONTEXT || op == OP_DEBUG { return; }
+    let mask = norm_link_mask(tape, row, op, false);
+    if mask == 0u32 { return; }
+    var f = 1u32;
+    while f <= 6u32 {
+        invariant f >= 1u32 && f <= 7u32
+        decreases 7u32 - f
+        if (mask & (1u32 << f)) != 0u32 {
+            let ref_r = tape[row + f] & (U32_BIT30 ^ U32_MAX);
+            fe_dce_mark_row(live, ref_r, end);
+            if fe_dce_is_valid_row(ref_r, end) && tape[ref_r] == OP_ARG_LINK {
+                var al = ref_r;
+                var steps = 0u32;
+                while fe_dce_is_valid_row(al, end) && tape[al] == OP_ARG_LINK && steps < 64u32 {
+                    invariant steps <= 64u32
+                    decreases 64u32 - steps
+                    fe_dce_bit_set(live, al / TAPE_STRIDE);
+                    fe_dce_mark_row(live, tape[al + 1u32], end);
+                    al = tape[al + 2u32];
+                    steps = steps + 1u32;
+                }
+            }
+        }
+        f = f + 1u32;
+    }
+}
+
+// Pass 1 of `fe_dce_tape`: eliminate unescaped write-only `OP_STACK_ALLOCA` slots,
+// their stores, and their zeroing memsets. Returns number of tombstoned rows.
+local fn fe_dce_kill_dead_allocas(
+    tape: Words,
+    base_slot: Words,
+    escaped: Words,
+    memset_arg: Words,
+    tail_val: U32
+) -> U32 {
+    let end = tape.length;
+    let n_rows = end / TAPE_STRIDE;
+    fe_dce_mark_slot_escaped(base_slot, escaped, tail_val, end);
+
+    var ri = 1u32;
+    while ri < n_rows {
+        invariant ri <= n_rows
+        decreases n_rows - ri
+        let row = ri * TAPE_STRIDE;
+        let op = tape[row];
+        if op == OP_TOMBSTONE || op == OP_STACK_ALLOCA || op == OP_ALIAS || op == OP_BINDING ||
+            op == OP_LOOP_CONTEXT || op == OP_DEBUG {
+            ri = ri + 1u32;
+            continue;
+        }
+        if op == OP_MEM_STORE {
+            fe_dce_mark_slot_escaped(base_slot, escaped, tape[row + 2u32], end);
+        } else if (op == OP_I64_ADD || op == OP_I32_ADD) && base_slot[ri] != 0u32 {
+            // Pure constant-offset derivation from an alloca base; escapes only if derived ptr escapes
+        } else if op == OP_ARG_LINK {
+            if !fe_dce_bit_get(memset_arg, ri) {
+                fe_dce_mark_slot_escaped(base_slot, escaped, tape[row + 1u32], end);
+            }
+        } else {
+            let mask = norm_link_mask(tape, row, op, false);
+            var f = 1u32;
+            while f <= 6u32 {
+                invariant f >= 1u32 && f <= 7u32
+                decreases 7u32 - f
+                if (mask & (1u32 << f)) != 0u32 {
+                    fe_dce_mark_slot_escaped(base_slot, escaped, tape[row + f] & (U32_BIT30 ^ U32_MAX), end);
+                }
+                f = f + 1u32;
+            }
+        }
+        ri = ri + 1u32;
+    }
+
+    var killed = 0u32;
+    ri = 1u32;
+    while ri < n_rows {
+        invariant ri <= n_rows
+        decreases n_rows - ri
+        let row = ri * TAPE_STRIDE;
+        let op = tape[row];
+        var dead_slot = false;
+        if op == OP_STACK_ALLOCA && !fe_dce_bit_get(escaped, ri) {
+            dead_slot = true;
+        } else if op == OP_MEM_STORE && fe_dce_is_valid_row(tape[row + 1u32], end) {
+            let bs = base_slot[tape[row + 1u32] / TAPE_STRIDE];
+            dead_slot = bs != 0u32 && !fe_dce_bit_get(escaped, bs);
+        } else if op == OP_MEM_BULK && tape[row + 1u32] == 2u32 {
+            let al = tape[row + 2u32];
+            if fe_dce_is_valid_row(al, end) && tape[al] == OP_ARG_LINK && fe_dce_is_valid_row(tape[al + 1u32], end) {
+                let bs = base_slot[tape[al + 1u32] / TAPE_STRIDE];
+                dead_slot = bs != 0u32 && !fe_dce_bit_get(escaped, bs);
+            }
+        }
+        if dead_slot {
+            fe_dce_tombstone(tape, row);
+            killed = killed + 1u32;
+        }
+        ri = ri + 1u32;
+    }
+    killed
+}
+
+// Language-agnostic linear SSA tape DCE:
+//   Pass 1: Eliminate write-only `OP_STACK_ALLOCA` slots, their dead stores, and dead memsets.
+//   Pass 2: Backward live-value marking (2 sweeps for loop phis) + tombstoning of dead pure
+//           rows, dead non-volatile stack loads, and dead `OP_ARG_LINK` chains.
+// Preserves `OP_DEBUG` rows so `--opt=release --debug-info=full` stays `.text` byte-identical.
+fn fe_dce_tape(tape: Words, tail_val: U32) -> U32 {
+    let end = tape.length;
+    if end < 14u32 { return 0u32; }
+    let n_rows = end / TAPE_STRIDE;
+    if n_rows < 2u32 { return 0u32; }
+    let bit_words = (n_rows >> 5u32) + 1u32;
+
+    let base_slot: Array<U32> = [];
+    let _ = append_zero_words(&base_slot, n_rows);
+    let escaped: Array<U32> = [];
+    let _ = append_zero_words(&escaped, bit_words);
+    let memset_arg: Array<U32> = [];
+    let _ = append_zero_words(&memset_arg, bit_words);
+
+    var ri = 1u32;
+    var has_alloca = false;
+    while ri < n_rows {
+        invariant ri <= n_rows
+        decreases n_rows - ri
+        let row = ri * TAPE_STRIDE;
+        let op = tape[row];
+        if op == OP_STACK_ALLOCA {
+            base_slot[ri] = ri;
+            has_alloca = true;
+        } else if op == OP_ALIAS && fe_dce_is_valid_row(tape[row + 1u32], row) {
+            base_slot[ri] = base_slot[tape[row + 1u32] / TAPE_STRIDE];
+        } else if (op == OP_I64_ADD || op == OP_I32_ADD) && has_alloca &&
+            fe_dce_is_valid_row(tape[row + 1u32], row) && fe_dce_is_valid_row(tape[row + 2u32], row) &&
+            base_slot[tape[row + 1u32] / TAPE_STRIDE] != 0u32 && tape[tape[row + 2u32]] == OP_CONST {
+            base_slot[ri] = base_slot[tape[row + 1u32] / TAPE_STRIDE];
+        } else if op == OP_MEM_BULK && tape[row + 1u32] == 2u32 {
+            let al = tape[row + 2u32];
+            if fe_dce_is_valid_row(al, end) && tape[al] == OP_ARG_LINK {
+                fe_dce_bit_set(&memset_arg, al / TAPE_STRIDE);
+            }
+        }
+        ri = ri + 1u32;
+    }
+
+    var killed = if has_alloca {
+        fe_dce_kill_dead_allocas(tape, &base_slot, &escaped, &memset_arg, tail_val)
+    } else {
+        0u32
+    };
+
+    let live: Array<U32> = [];
+    let _ = append_zero_words(&live, bit_words);
+    fe_dce_mark_row(&live, tail_val, end);
+
+    var sweep = 0u32;
+    while sweep < 2u32 {
+        invariant sweep <= 2u32
+        decreases 2u32 - sweep
+        var bi = n_rows;
+        while bi > 1u32 {
+            decreases bi
+            bi = bi - 1u32;
+            let r = bi * TAPE_STRIDE;
+            let op = tape[r];
+            if op == OP_TOMBSTONE || op == OP_BINDING || op == OP_DEBUG { continue; }
+            let is_pure = fe_dce_is_pure_op(op) || op == OP_ARG_LINK || fe_dce_is_stack_load(tape, &base_slot, r, end);
+            if !is_pure { fe_dce_bit_set(&live, bi); }
+            if fe_dce_bit_get(&live, bi) { fe_dce_mark_operands(tape, r, end, &live); }
+        }
+        sweep = sweep + 1u32;
+    }
+
+    ri = 1u32;
+    while ri < n_rows {
+        invariant ri <= n_rows
+        decreases n_rows - ri
+        let row = ri * TAPE_STRIDE;
+        let op = tape[row];
+        if op != OP_TOMBSTONE && op != OP_BINDING && op != OP_DEBUG && !fe_dce_bit_get(&live, ri) {
+            if fe_dce_is_pure_op(op) || op == OP_ARG_LINK || fe_dce_is_stack_load(tape, &base_slot, row, end) {
+                fe_dce_tombstone(tape, row);
+                killed = killed + 1u32;
+            }
+        }
+        ri = ri + 1u32;
+    }
+    killed
+}

@@ -1,0 +1,926 @@
+// Direct-to-SSA Shared Frontend Infrastructure — Layer 10:
+// Dialect-parameterized SIMD-accelerated scanner, literal decoders, and
+// cooked string interning for K1, Zig, C, and future frontends.
+//
+// Zero AST, zero recursion, zero heap allocations per token: every token is a
+// packed `U64` (`u32_pair(start, end)`) byte span directly over Dewdrop's
+// sliding `source_byte(pos)` windows.
+// Layer 10 purity: depends only on `00_schema/*` and earlier `10_frontend/*`.
+
+extern "rt" {
+    fn source_fe_scan_token(start: U32, limit: U32, dialect_flags: U32) -> U64 = "dh_source_fe_scan_token";
+    fn source_fe_skip_balanced(start: U32, limit: U32, delims: U32, dialect_flags: U32) -> U32 = "dh_source_fe_skip_balanced";
+}
+
+// ============================================================================
+// Dialect Flags (`FE_LEX_*`) & Token Kinds (`FETOK_*`)
+// ============================================================================
+
+const FE_LEX_IDENT_DASH: U32 = 1u32       // allow `-` inside identifiers (K1 kebab-case)
+const FE_LEX_IDENT_DOLLAR: U32 = 2u32     // allow `$` in identifiers (C GNU extensions)
+const FE_LEX_STR_INTERP: U32 = 4u32       // `${...}` interpolation nesting inside strings (K1)
+const FE_LEX_STR_BACKTICK: U32 = 8u32     // `` `...` `` multiline/raw strings (K1)
+const FE_LEX_STR_ML_BS: U32 = 16u32       // `\\...` multiline strings (Zig)
+const FE_LEX_AT_IDENT: U32 = 32u32        // `@builtin` / `@"ident"` tokens (Zig)
+const FE_LEX_BLOCK_COMMENT: U32 = 64u32   // `/* ... */` block comments (C)
+const FE_LEX_HEX_FLOAT: U32 = 128u32      // `0x1.fp+3` hex float literals (Zig, C99)
+const FE_LEX_OPS_ZIG: U32 = 256u32        // Zig wrapping/saturating/multi-char operators (`+%`, `+|`, `.*`, `.?`, etc.)
+
+const FE_LEX_K1: U32 = 13u32              // FE_LEX_IDENT_DASH | FE_LEX_STR_INTERP | FE_LEX_STR_BACKTICK
+const FE_LEX_ZIG: U32 = 432u32            // FE_LEX_STR_ML_BS | FE_LEX_AT_IDENT | FE_LEX_HEX_FLOAT | FE_LEX_OPS_ZIG
+const FE_LEX_C: U32 = 194u32              // FE_LEX_IDENT_DOLLAR | FE_LEX_BLOCK_COMMENT | FE_LEX_HEX_FLOAT
+
+const FETOK_EOF: U32 = 0u32
+const FETOK_IDENT: U32 = 1u32
+const FETOK_INT: U32 = 2u32
+const FETOK_FLOAT: U32 = 3u32
+const FETOK_STRING: U32 = 4u32
+const FETOK_ALT_STRING: U32 = 5u32        // backtick string (K1) or `\\` multiline string (Zig)
+const FETOK_CHAR: U32 = 6u32
+const FETOK_OP: U32 = 7u32
+const FETOK_AT_IDENT: U32 = 8u32          // `@ident` / `@"quoted"` (Zig)
+
+// Token spacing flags written to `out[1]` by `fe_scan_full`
+const FEF_WS: U32 = 1u32
+const FEF_NL: U32 = 2u32
+
+// String decoding mode flags for `fe_intern_cooked_string`
+const FE_STR_MODE_STD: U32 = 0u32         // standard `\n\r\t\0\'\"\\` escapes
+const FE_STR_MODE_HEX_UNI: U32 = 1u32     // enable `\xHH` and `\u{H..}` UTF-8 escapes
+const FE_STR_MODE_ML_BS: U32 = 2u32       // Zig `\\...` multiline string literal (no backslash escapes)
+const FE_STR_MODE_RAW_BT: U32 = 4u32      // backtick raw string (only `\$` and `` \` `` unescape)
+const FE_STR_MODE_DOLLAR: U32 = 8u32      // enable `\$` -> `$` escape
+const FE_STR_MODE_KEEP_UNK: U32 = 16u32   // keep unknown `\x` literally as `\x`
+const FE_STR_MODE_STRIP_QUOTES: U32 = 32u32 // strip outer quote pair from `span` if present
+const FE_STR_MODE_ZIG: U32 = 1u32
+const FE_STR_MODE_C: U32 = 1u32
+const FE_STR_MODE_K1: U32 = 24u32         // FE_STR_MODE_DOLLAR | FE_STR_MODE_KEEP_UNK
+
+// ============================================================================
+// Byte Classifiers & Span Helpers
+// ============================================================================
+
+fn fe_is_space(ch: U32) -> Bool {
+    returns(ok => !ok || ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 || ch == 11u32 || ch == 12u32)
+    ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 || ch == 11u32 || ch == 12u32
+}
+
+fn fe_is_digit(ch: U32) -> Bool {
+    returns(ok => !ok || (ch >= 48u32 && ch <= 57u32))
+    ch >= 48u32 && ch <= 57u32
+}
+
+fn fe_is_alpha(ch: U32) -> Bool {
+    returns(ok => !ok || (ch >= 65u32 && ch <= 122u32))
+    (ch >= 65u32 && ch <= 90u32) || (ch >= 97u32 && ch <= 122u32) || ch == 95u32
+}
+
+fn fe_hex_digit(ch: U32) -> U32 {
+    returns(d => d <= 15u32 || d == 99u32)
+    if ch >= 48u32 && ch <= 57u32 { return ch - 48u32; }
+    if ch >= 97u32 && ch <= 102u32 { return 10u32 + (ch - 97u32); }
+    if ch >= 65u32 && ch <= 70u32 { return 10u32 + (ch - 65u32); }
+    99u32
+}
+
+fn fe_is_ident_start(ch: U32, dialect: U32) -> Bool {
+    fe_is_alpha(ch) || ((dialect & FE_LEX_IDENT_DOLLAR) != 0u32 && ch == 36u32)
+}
+
+fn fe_is_ident_cont(ch: U32, dialect: U32) -> Bool {
+    if fe_is_alpha(ch) || fe_is_digit(ch) { return true; }
+    if (dialect & FE_LEX_IDENT_DASH) != 0u32 && ch == 45u32 { return true; }
+    if (dialect & FE_LEX_IDENT_DOLLAR) != 0u32 && ch == 36u32 { return true; }
+    false
+}
+
+fn fe_tok_empty(tok: U64) -> Bool {
+    returns(ok => ok == (u32_low(tok) >= u32_high(tok)))
+    u32_low(tok) >= u32_high(tok)
+}
+
+fn fe_tok_is1(tok: U64, ch: U32) -> Bool {
+    returns(ok => !ok || u32_high(tok) > u32_low(tok))
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    e > s && e - s == 1u32 && source_byte(s) == ch
+}
+
+fn fe_tok_is2(tok: U64, c0: U32, c1: U32) -> Bool {
+    returns(ok => !ok || u32_high(tok) > u32_low(tok))
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    e > s && e - s == 2u32 && source_byte(s) == c0 && source_byte(s + 1u32) == c1
+}
+
+fn fe_tok_is3(tok: U64, c0: U32, c1: U32, c2: U32) -> Bool {
+    returns(ok => !ok || u32_high(tok) > u32_low(tok))
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    e > s && e - s == 3u32 && source_byte(s) == c0 && source_byte(s + 1u32) == c1 && source_byte(s + 2u32) == c2
+}
+
+fn fe_span_eq(s1: U32, e1: U32, s2: U32, e2: U32) -> Bool {
+    returns(ok => !ok || (e1 >= s1 && e2 >= s2))
+    if e1 < s1 || e2 < s2 { return false; }
+    let len = e1 - s1;
+    if len != e2 - s2 { return false; }
+    if len == 0u32 || s1 == s2 { return true; }
+    source_name_equal(s1, s2, len)
+}
+
+fn fe_span_eq_str(span: U64, lit: String) -> Bool {
+    feature_word(span, lit)
+}
+
+fn fe_span_hash(s: U32, e: U32) -> U32 {
+    if e <= s {
+        prove e <= s
+        return 2166136261u32;
+    }
+    source_name_hash(s, e)
+}
+
+fn fe_hash_combine(base: U32, s: U32, e: U32) -> U32 {
+    var h = (base ^ 47u32) * 16777619u32;
+    if e <= s {
+        prove e <= s
+        return h;
+    }
+    var i = s;
+    while i < e {
+        invariant i <= e
+        decreases e - i
+        h = (h ^ source_byte(i)) * 16777619u32;
+        i = i + 1u32;
+    }
+    h
+}
+
+fn fe_str_hash(lit: String) -> U32 {
+    var h = 2166136261u32;
+    let n = lit.len;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        h = (h ^ u32_from_u8(lit[i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    h
+}
+
+fn fe_short_key(s: U32, e: U32) -> U64 {
+    if e <= s { return 0u64; }
+    source_short_key(s, e)
+}
+
+fn fe_has_newline_between(from: U32, to: U32) -> Bool {
+    returns(ok => !ok || from < to)
+    if from >= to { return false; }
+    source_line_end(from, to) != to
+}
+
+fn fe_has_ws_between(from: U32, to: U32) -> Bool {
+    returns(ok => ok == (from < to))
+    from < to
+}
+
+// ============================================================================
+// Portable Fallback Scanners (Strings, Numbers, Operators, Balanced Delims)
+// ============================================================================
+
+local fn fe_scan_string_end(start: U32, limit: U32, delim: U32, allow_interp: Bool) -> U32 {
+    returns(r => r <= limit)
+    if start >= limit { return limit; }
+    var p = start + 1u32;
+    var interp_depth = 0u32;
+    var in_nested_str = false;
+    while p < limit {
+        invariant p <= limit
+        decreases limit - p
+        let c = source_byte(p);
+        if in_nested_str {
+            if c == 92u32 && limit - p >= 2u32 { p = p + 2u32; continue; }
+            p = p + 1u32;
+            if c == 34u32 { in_nested_str = false; }
+            continue;
+        }
+        if interp_depth > 0u32 {
+            if c == 123u32 { interp_depth = interp_depth + 1u32; p = p + 1u32; continue; }
+            if c == 125u32 { interp_depth = interp_depth - 1u32; p = p + 1u32; continue; }
+            if delim == 34u32 && c == 34u32 { in_nested_str = true; p = p + 1u32; continue; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 92u32 && limit - p >= 2u32 {
+            p = p + 2u32;
+            continue;
+        }
+        if allow_interp && c == 36u32 && limit - p >= 2u32 && source_byte(p + 1u32) == 123u32 {
+            interp_depth = 1u32;
+            p = p + 2u32;
+            continue;
+        }
+        p = p + 1u32;
+        if c == delim { break; }
+    }
+    p
+}
+
+local fn fe_scan_ml_bs_end(start: U32, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    if start >= limit { return limit; }
+    var p = start;
+    while p < limit {
+        invariant p <= limit
+        decreases limit - p
+        let eol = source_line_end(p, limit);
+        if eol >= limit { return limit; }
+        p = eol;
+        // Advance past `\r\n` or `\n`
+        var q = p;
+        if source_byte(q) == 13u32 && q + 1u32 < limit && source_byte(q + 1u32) == 10u32 {
+            q = q + 2u32;
+        } else {
+            q = q + 1u32;
+        }
+        var look = q;
+        while look < limit && (source_byte(look) == 32u32 || source_byte(look) == 9u32) {
+            invariant look <= limit
+            decreases limit - look
+            look = look + 1u32;
+        }
+        if limit - look >= 2u32 && source_byte(look) == 92u32 && source_byte(look + 1u32) == 92u32 {
+            p = look + 2u32;
+            continue;
+        }
+        break;
+    }
+    p
+}
+
+local fn fe_scan_char_end(start: U32, limit: U32) -> U32 {
+    returns(r => r <= limit)
+    if start >= limit { return limit; }
+    var p = start + 1u32;
+    while p < limit {
+        invariant p <= limit
+        decreases limit - p
+        let c = source_byte(p);
+        if c == 39u32 { return p + 1u32; }
+        if c == 10u32 || c == 13u32 { break; }
+        if c == 92u32 && limit - p >= 2u32 {
+            p = p + 2u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    p
+}
+
+local fn fe_scan_op_len(start: U32, limit: U32, dialect: U32) -> U32 {
+    returns(len => len >= 1u32 && len <= 4u32)
+    if start >= limit { return 1u32; }
+    let rem = limit - start;
+    if rem < 2u32 { return 1u32; }
+    let c0 = source_byte(start);
+    let c1 = source_byte(start + 1u32);
+    let c2 = if rem >= 3u32 { source_byte(start + 2u32) } else { 0u32 };
+    let c3 = if rem >= 4u32 { source_byte(start + 3u32) } else { 0u32 };
+
+    // Zig 4-char / 3-char / 2-char operators
+    if (dialect & FE_LEX_OPS_ZIG) != 0u32 {
+        if rem >= 4u32 && c0 == 60u32 && c1 == 60u32 && c2 == 124u32 && c3 == 61u32 { return 4u32; } // `<<|=`
+        if rem >= 3u32 {
+            if (c0 == 43u32 || c0 == 45u32 || c0 == 42u32) && (c1 == 37u32 || c1 == 124u32) && c2 == 61u32 {
+                return 3u32; // `+%=`, `-%=`, `*%=`, `+|=`, `-|=`, `*|=`,
+            }
+            if c0 == 60u32 && c1 == 60u32 && c2 == 124u32 { return 3u32; } // `<<|`
+        }
+        if (c0 == 43u32 || c0 == 45u32 || c0 == 42u32) && (c1 == 37u32 || c1 == 124u32) {
+            return 2u32; // `+%`, `-%`, `*%`, `+|`, `-|`, `*|`
+        }
+        if (c0 == 43u32 && c1 == 43u32) || (c0 == 42u32 && c1 == 42u32) { return 2u32; } // `++`, `**`
+        if c0 == 46u32 && (c1 == 42u32 || c1 == 63u32 || c1 == 123u32) { return 2u32; } // `.*`, `.?`, `.{`
+    }
+
+    // Common 3-char operators: `<<=`, `>>=`, `...`
+    if rem >= 3u32 {
+        if (c0 == 60u32 && c1 == 60u32 && c2 == 61u32) ||
+            (c0 == 62u32 && c1 == 62u32 && c2 == 61u32) ||
+            (c0 == 46u32 && c1 == 46u32 && c2 == 46u32) {
+            return 3u32;
+        }
+    }
+
+    // Common 2-char operators
+    if (c0 == 60u32 && (c1 == 61u32 || c1 == 60u32)) ||
+        (c0 == 62u32 && (c1 == 61u32 || c1 == 62u32)) ||
+        (c0 == 61u32 && (c1 == 61u32 || c1 == 62u32)) ||
+        (c0 == 33u32 && c1 == 61u32) ||
+        (c0 == 124u32 && (c1 == 124u32 || c1 == 61u32)) ||
+        (c0 == 38u32 && (c1 == 38u32 || c1 == 61u32)) ||
+        (c0 == 45u32 && (c1 == 62u32 || c1 == 61u32)) ||
+        (c0 == 43u32 && c1 == 61u32) ||
+        (c0 == 42u32 && c1 == 61u32) ||
+        (c0 == 47u32 && c1 == 61u32) ||
+        (c0 == 37u32 && c1 == 61u32) ||
+        (c0 == 94u32 && c1 == 61u32) ||
+        (c0 == 58u32 && c1 == 58u32) ||
+        (c0 == 46u32 && c1 == 46u32) {
+        return 2u32;
+    }
+    1u32
+}
+
+// ============================================================================
+// Primary Scanner API (`fe_scan_full`, `fe_scan`, `fe_skip_balanced`, `fe_skip_to_eol`)
+// ============================================================================
+
+// Scan the next token starting at `pos < limit` under `dialect` flags.
+// Writes `out[0] = kind (FETOK_*)`, `out[1] = spacing_flags (FEF_*)`.
+// Returns `u32_pair(start, end)` (`u32_pair(limit, limit)` on EOF).
+fn fe_scan_full(pos: U32, limit: U32, dialect: U32, out: Words) -> U64 {
+    returns(r => pos < limit || r == u32_pair(limit, limit))
+    if pos >= limit {
+        out[0] = FETOK_EOF;
+        out[1] = 0u32;
+        return u32_pair(limit, limit);
+    }
+    // Single-call SIMD host fast path in `runtime/driver/scanner.dew`
+    let fast = source_fe_scan_token(pos, limit, dialect);
+    let flo = u32_low(fast);
+    if flo != U32_MAX {
+        let fhi = u32_high(fast);
+        let t_start = flo & U32_LOW28_MASK;
+        let t_flags = flo >> 28u32;
+        let t_end = fhi & U32_LOW28_MASK;
+        let t_kind = fhi >> 28u32;
+        out[0] = t_kind;
+        out[1] = t_flags;
+        return u32_pair(t_start, t_end);
+    }
+
+    // Portable checked fallback
+    var p = pos;
+    var flags = 0u32;
+    let allow_block_cmt = (dialect & FE_LEX_BLOCK_COMMENT) != 0u32;
+    while p < limit {
+        invariant p <= limit
+        decreases limit - p
+        let ch = source_byte(p);
+        if fe_is_space(ch) {
+            flags = flags | FEF_WS;
+            if ch == 10u32 || ch == 13u32 { flags = flags | FEF_NL; }
+            p = p + 1u32;
+            continue;
+        }
+        if ch == 47u32 && limit - p >= 2u32 {
+            let n = source_byte(p + 1u32);
+            if n == 47u32 {
+                flags = flags | FEF_WS;
+                let eol = source_line_end(p + 2u32, limit);
+                if eol < limit {
+                    flags = flags | FEF_NL;
+                    p = eol + 1u32;
+                } else {
+                    p = limit;
+                }
+                continue;
+            }
+            if allow_block_cmt && n == 42u32 {
+                flags = flags | FEF_WS;
+                p = p + 2u32;
+                while p < limit {
+                    invariant p <= limit
+                    decreases limit - p
+                    let bc = source_byte(p);
+                    if bc == 10u32 || bc == 13u32 { flags = flags | FEF_NL; }
+                    if bc == 42u32 && p + 1u32 < limit && source_byte(p + 1u32) == 47u32 {
+                        p = p + 2u32;
+                        break;
+                    }
+                    p = p + 1u32;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    if p >= limit {
+        out[0] = FETOK_EOF;
+        out[1] = flags | FEF_WS | FEF_NL;
+        return u32_pair(limit, limit);
+    }
+
+    let start = p;
+    let c0 = source_byte(p);
+
+    // 1. Double-quoted string literal `"..."`
+    if c0 == 34u32 {
+        let stop = fe_scan_string_end(start, limit, 34u32, (dialect & FE_LEX_STR_INTERP) != 0u32);
+        out[0] = FETOK_STRING;
+        out[1] = flags;
+        return u32_pair(start, stop);
+    }
+
+    // 2. Backtick string literal `` `...` `` (K1)
+    if c0 == 96u32 && (dialect & FE_LEX_STR_BACKTICK) != 0u32 {
+        let stop = fe_scan_string_end(start, limit, 96u32, (dialect & FE_LEX_STR_INTERP) != 0u32);
+        out[0] = FETOK_ALT_STRING;
+        out[1] = flags;
+        return u32_pair(start, stop);
+    }
+
+    // 3. Zig multiline string literal `\\...`
+    if c0 == 92u32 && (dialect & FE_LEX_STR_ML_BS) != 0u32 && limit - p >= 2u32 && source_byte(p + 1u32) == 92u32 {
+        let stop = fe_scan_ml_bs_end(start + 2u32, limit);
+        out[0] = FETOK_ALT_STRING;
+        out[1] = flags;
+        return u32_pair(start, stop);
+    }
+
+    // 4. Char literal `'...'`
+    if c0 == 39u32 {
+        let stop = fe_scan_char_end(start, limit);
+        out[0] = FETOK_CHAR;
+        out[1] = flags;
+        return u32_pair(start, stop);
+    }
+
+    // 5. `@builtin` or `@"escaped_ident"` (Zig)
+    if c0 == 64u32 && (dialect & FE_LEX_AT_IDENT) != 0u32 && limit - p >= 2u32 {
+        let c1 = source_byte(p + 1u32);
+        if fe_is_alpha(c1) {
+            p = p + 2u32;
+            while p < limit && (fe_is_alpha(source_byte(p)) || fe_is_digit(source_byte(p))) {
+                invariant p <= limit
+                decreases limit - p
+                p = p + 1u32;
+            }
+            out[0] = FETOK_AT_IDENT;
+            out[1] = flags;
+            return u32_pair(start, p);
+        }
+        if c1 == 34u32 {
+            let stop = fe_scan_string_end(start + 1u32, limit, 34u32, false);
+            out[0] = FETOK_AT_IDENT;
+            out[1] = flags;
+            return u32_pair(start, stop);
+        }
+    }
+
+    // 6. Numeric literal (int or float, optional hex float `0x1.fp+3`)
+    if fe_is_digit(c0) {
+        p = p + 1u32;
+        var is_float = false;
+        let b1 = if c0 == 48u32 && limit - start >= 2u32 { source_byte(start + 1u32) | 32u32 } else { 0u32 };
+        let is_hex = b1 == 120u32;
+        let is_radix = is_hex || b1 == 111u32 || b1 == 98u32;
+        let allow_hex_float = is_hex && (dialect & FE_LEX_HEX_FLOAT) != 0u32;
+        if is_radix { p = start + 2u32; }
+        while p < limit {
+            invariant p <= limit
+            decreases limit - p
+            let c = source_byte(p);
+            if !is_radix && (c == 101u32 || c == 69u32) && limit - p >= 2u32 {
+                let nb = source_byte(p + 1u32);
+                if (nb == 43u32 || nb == 45u32) && limit - p >= 3u32 && fe_is_digit(source_byte(p + 2u32)) {
+                    is_float = true;
+                    p = p + 3u32;
+                    continue;
+                }
+                if fe_is_digit(nb) {
+                    is_float = true;
+                    p = p + 2u32;
+                    continue;
+                }
+            }
+            if allow_hex_float && (c == 112u32 || c == 80u32) && limit - p >= 2u32 {
+                let nb = source_byte(p + 1u32);
+                if (nb == 43u32 || nb == 45u32) && limit - p >= 3u32 && fe_is_digit(source_byte(p + 2u32)) {
+                    is_float = true;
+                    p = p + 3u32;
+                    continue;
+                }
+                if fe_is_digit(nb) {
+                    is_float = true;
+                    p = p + 2u32;
+                    continue;
+                }
+            }
+            if fe_is_alpha(c) || fe_is_digit(c) {
+                p = p + 1u32;
+                continue;
+            }
+            if c == 46u32 && !is_float && limit - p >= 2u32 {
+                let nb = source_byte(p + 1u32);
+                if (!is_radix && fe_is_digit(nb)) || (allow_hex_float && fe_hex_digit(nb) < 16u32) {
+                    is_float = true;
+                    p = p + 2u32;
+                    continue;
+                }
+            }
+            break;
+        }
+        out[0] = if is_float { FETOK_FLOAT } else { FETOK_INT };
+        out[1] = flags;
+        return u32_pair(start, p);
+    }
+
+    // 7. Identifier
+    if fe_is_ident_start(c0, dialect) {
+        p = p + 1u32;
+        while p < limit && fe_is_ident_cont(source_byte(p), dialect) {
+            invariant p <= limit
+            decreases limit - p
+            p = p + 1u32;
+        }
+        out[0] = FETOK_IDENT;
+        out[1] = flags;
+        return u32_pair(start, p);
+    }
+
+    // 8. Operator / punctuation
+    let op_len = fe_scan_op_len(start, limit, dialect);
+    out[0] = FETOK_OP;
+    out[1] = flags;
+    u32_pair(start, start + op_len)
+}
+
+fn fe_scan(pos: U32, limit: U32, dialect: U32) -> U64 {
+    returns(r => pos < limit || r == u32_pair(limit, limit))
+    if pos >= limit { return u32_pair(limit, limit); }
+    let tmp: Array<U32> = [0u32, 0u32];
+    fe_scan_full(pos, limit, dialect, &tmp)
+}
+
+// Skip balanced delimiters starting right after `open_tok`.
+// `delims` packs `open_ch | (close_ch << 8)`.
+// Returns byte offset right after matching `close_ch` (or `limit` on EOF).
+fn fe_skip_balanced(open_tok: U64, limit: U32, delims: U32, dialect: U32) -> U32 {
+    returns(r => r <= limit)
+    let start = u32_high(open_tok);
+    if start >= limit { return limit; }
+    let fast = source_fe_skip_balanced(start, limit, delims, dialect);
+    if fast != U32_MAX {
+        return if fast > limit { limit } else { fast };
+    }
+    let open_ch = delims & 255u32;
+    let close_ch = (delims >> 8u32) & 255u32;
+    let allow_interp = (dialect & FE_LEX_STR_INTERP) != 0u32;
+    let allow_bt = (dialect & FE_LEX_STR_BACKTICK) != 0u32;
+    let allow_ml = (dialect & FE_LEX_STR_ML_BS) != 0u32;
+    let allow_blk = (dialect & FE_LEX_BLOCK_COMMENT) != 0u32;
+    var p = start;
+    var depth = 1u32;
+    while p < limit {
+        invariant p <= limit
+        decreases limit - p
+        let c = source_byte(p);
+        if c == close_ch {
+            p = p + 1u32;
+            depth = depth - 1u32;
+            if depth == 0u32 { return p; }
+            continue;
+        }
+        if c == open_ch {
+            p = p + 1u32;
+            depth = depth + 1u32;
+            continue;
+        }
+        if c == 34u32 {
+            p = fe_scan_string_end(p, limit, 34u32, allow_interp);
+            continue;
+        }
+        if c == 96u32 && allow_bt {
+            p = fe_scan_string_end(p, limit, 96u32, allow_interp);
+            continue;
+        }
+        if c == 39u32 {
+            p = fe_scan_char_end(p, limit);
+            continue;
+        }
+        if c == 92u32 && allow_ml && limit - p >= 2u32 && source_byte(p + 1u32) == 92u32 {
+            let eol = source_line_end(p + 2u32, limit);
+            p = if eol > limit { limit } else if eol > p { eol } else { p + 2u32 };
+            continue;
+        }
+        if c == 47u32 && limit - p >= 2u32 {
+            let n = source_byte(p + 1u32);
+            if n == 47u32 {
+                let eol = source_line_end(p + 2u32, limit);
+                p = if eol > limit { limit } else if eol > p { eol } else { p + 2u32 };
+                continue;
+            }
+            if allow_blk && n == 42u32 {
+                p = p + 2u32;
+                while p < limit {
+                    invariant p <= limit
+                    decreases limit - p
+                    if source_byte(p) == 42u32 && p + 1u32 < limit && source_byte(p + 1u32) == 47u32 {
+                        p = p + 2u32;
+                        break;
+                    }
+                    p = p + 1u32;
+                }
+                continue;
+            }
+        }
+        p = p + 1u32;
+    }
+    limit
+}
+
+fn fe_skip_to_eol(pos: U32, limit: U32) -> U32 {
+    returns(r => pos < limit || r == pos)
+    if pos >= limit { return pos; }
+    source_line_end(pos, limit)
+}
+
+// ============================================================================
+// Literal Decoders (`fe_parse_int_lit`, `fe_parse_char_lit`, `fe_intern_cooked_string`)
+// ============================================================================
+
+// Parse an integer literal token (decimal, `0x`, `0o`, `0b`, `_` separators).
+// Writes `[lo32, hi32, suffix_s, suffix_e]` into `out`.
+fn fe_parse_int_lit(tok: U64, out: Words) -> Bool {
+    returns(ok => !ok || u32_high(tok) > u32_low(tok))
+    out[0] = 0u32;
+    out[1] = 0u32;
+    out[2] = 0u32;
+    out[3] = 0u32;
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    if e <= s { return false; }
+
+    var cur = s;
+    var base = 10u32;
+    if e - s >= 2u32 && source_byte(s) == 48u32 {
+        let p = source_byte(s + 1u32) | 32u32;
+        if p == 120u32 { base = 16u32; cur = s + 2u32; }
+        else if p == 111u32 { base = 8u32; cur = s + 2u32; }
+        else if p == 98u32 { base = 2u32; cur = s + 2u32; }
+    }
+    if cur >= e { return false; }
+
+    var acc = 0u64;
+    var digits = 0u32;
+    while cur < e {
+        invariant cur <= e
+        decreases e - cur
+        let ch = source_byte(cur);
+        if ch == 95u32 { cur = cur + 1u32; continue; }
+        let d = fe_hex_digit(ch);
+        if d < base {
+            acc = acc * u64_from_u32(base) + u64_from_u32(d);
+            digits = digits + 1u32;
+            cur = cur + 1u32;
+        } else {
+            break;
+        }
+    }
+    if digits == 0u32 { return false; }
+    out[0] = u32_low(acc);
+    out[1] = u32_high(acc);
+    out[2] = cur;
+    out[3] = e;
+    true
+}
+
+// Parse a `\u{H..}` escape body starting right after `\u` (at `{`).
+// Returns `u32_pair(codepoint, next_pos)` or `u32_pair(U32_MAX, pos)` on failure.
+local fn fe_parse_unicode_brace(pos: U32, end: U32) -> U64 {
+    if pos >= end || source_byte(pos) != 123u32 { return u32_pair(U32_MAX, pos); }
+    var p = pos + 1u32;
+    var cp = 0u32;
+    var nd = 0u32;
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let c = source_byte(p);
+        if c == 125u32 {
+            if nd == 0u32 || cp > 0x10FFFFu32 { return u32_pair(U32_MAX, pos); }
+            return u32_pair(cp, p + 1u32);
+        }
+        let d = fe_hex_digit(c);
+        if d >= 16u32 || nd >= 6u32 { return u32_pair(U32_MAX, pos); }
+        cp = (cp << 4u32) | d;
+        nd = nd + 1u32;
+        p = p + 1u32;
+    }
+    u32_pair(U32_MAX, pos)
+}
+
+// Parse a character literal `'a'`, `'\n'`, `'\xHH'`, `'\u{HHHH}'`.
+// Returns Unicode scalar value (`0..0x10FFFF`) or `U32_MAX` on error.
+fn fe_parse_char_lit(tok: U64, allow_hex_uni: Bool) -> U32 {
+    returns(ch => ch == U32_MAX || u32_high(tok) > u32_low(tok))
+    let s = u32_low(tok);
+    let e = u32_high(tok);
+    if e <= s || e - s < 3u32 || source_byte(s) != 39u32 || source_byte(e - 1u32) != 39u32 {
+        return U32_MAX;
+    }
+    let body_s = s + 1u32;
+    let body_e = e - 1u32;
+    let b0 = source_byte(body_s);
+    if b0 != 92u32 {
+        if body_e - body_s == 1u32 { return b0; }
+        // Multi-byte UTF-8 character literal
+        if body_e - body_s == 2u32 && (b0 & 0xE0u32) == 0xC0u32 {
+            return ((b0 & 0x1Fu32) << 6u32) | (source_byte(body_s + 1u32) & 0x3Fu32);
+        }
+        if body_e - body_s == 3u32 && (b0 & 0xF0u32) == 0xE0u32 {
+            return ((b0 & 0x0Fu32) << 12u32) |
+                ((source_byte(body_s + 1u32) & 0x3Fu32) << 6u32) |
+                (source_byte(body_s + 2u32) & 0x3Fu32);
+        }
+        if body_e - body_s == 4u32 && (b0 & 0xF8u32) == 0xF0u32 {
+            return ((b0 & 0x07u32) << 18u32) |
+                ((source_byte(body_s + 1u32) & 0x3Fu32) << 12u32) |
+                ((source_byte(body_s + 2u32) & 0x3Fu32) << 6u32) |
+                (source_byte(body_s + 3u32) & 0x3Fu32);
+        }
+        return U32_MAX;
+    }
+    if body_e - body_s < 2u32 { return U32_MAX; }
+    let esc = source_byte(body_s + 1u32);
+    if body_e - body_s == 2u32 {
+        if esc == 110u32 { return 10u32; } // \n
+        if esc == 114u32 { return 13u32; } // \r
+        if esc == 116u32 { return 9u32; }  // \t
+        if esc == 48u32 { return 0u32; }   // \0
+        if esc == 39u32 { return 39u32; }  // \'
+        if esc == 34u32 { return 34u32; }  // \"
+        if esc == 92u32 { return 92u32; }  // \\
+        return U32_MAX;
+    }
+    if allow_hex_uni && esc == 120u32 && body_e - body_s == 4u32 {
+        let h0 = fe_hex_digit(source_byte(body_s + 2u32));
+        let h1 = fe_hex_digit(source_byte(body_s + 3u32));
+        if h0 < 16u32 && h1 < 16u32 { return (h0 << 4u32) | h1; }
+        return U32_MAX;
+    }
+    if allow_hex_uni && esc == 117u32 {
+        let ures = fe_parse_unicode_brace(body_s + 2u32, body_e);
+        if u32_low(ures) != U32_MAX && u32_high(ures) == body_e {
+            return u32_low(ures);
+        }
+    }
+    U32_MAX
+}
+
+local fn fe_append_utf8(module: Words, count: U32, cp: U32) -> U32 {
+    if cp <= 0x7Fu32 {
+        return append_blob_byte(module, count, cp);
+    }
+    if cp <= 0x7FFu32 {
+        let c1 = append_blob_byte(module, count, 0xC0u32 | (cp >> 6u32));
+        return append_blob_byte(module, c1, 0x80u32 | (cp & 0x3Fu32));
+    }
+    if cp <= 0xFFFFu32 {
+        let c1 = append_blob_byte(module, count, 0xE0u32 | (cp >> 12u32));
+        let c2 = append_blob_byte(module, c1, 0x80u32 | ((cp >> 6u32) & 0x3Fu32));
+        return append_blob_byte(module, c2, 0x80u32 | (cp & 0x3Fu32));
+    }
+    if cp <= 0x10FFFFu32 {
+        let c1 = append_blob_byte(module, count, 0xF0u32 | (cp >> 18u32));
+        let c2 = append_blob_byte(module, c1, 0x80u32 | ((cp >> 12u32) & 0x3Fu32));
+        let c3 = append_blob_byte(module, c2, 0x80u32 | ((cp >> 6u32) & 0x3Fu32));
+        return append_blob_byte(module, c3, 0x80u32 | (cp & 0x3Fu32));
+    }
+    count
+}
+
+// Decode a cooked string span into a Dew `OP_BYTES_LITERAL` blob entry index.
+// Handles regular `"..."` escapes, `\xHH`, `\u{...}` UTF-8, backtick raw mode,
+// and Zig `\\...` multiline string literals (`FE_STR_MODE_ML_BS`).
+fn fe_intern_cooked_string(module: Words, caller: U32, span: U64, mode_flags: U32) -> U32 {
+    var start = u32_low(span);
+    var end = u32_high(span);
+    let blob_start = module.length;
+    if start >= end {
+        return blob_literal_entry(module, caller, blob_start, 0u32, 0u32, false);
+    }
+
+    // Zig `\\...` multiline string literal: strip leading `\\` on each line, join with `\n`
+    if (mode_flags & FE_STR_MODE_ML_BS) != 0u32 {
+        var p = start;
+        var count = 0u32;
+        var line_idx = 0u32;
+        while p < end {
+            invariant p <= end
+            decreases end - p
+            let p0 = p;
+            while p < end && (source_byte(p) == 32u32 || source_byte(p) == 9u32) {
+                invariant p <= end
+                decreases end - p
+                p = p + 1u32;
+            }
+            if end - p >= 2u32 && source_byte(p) == 92u32 && source_byte(p + 1u32) == 92u32 {
+                p = p + 2u32;
+            } else if line_idx > 0u32 {
+                break;
+            }
+            if line_idx > 0u32 {
+                count = append_blob_byte(module, count, 10u32);
+            }
+            while p < end {
+                invariant p <= end
+                decreases end - p
+                let c = source_byte(p);
+                if c == 10u32 { p = p + 1u32; break; }
+                if c == 13u32 {
+                    p = p + 1u32;
+                    if p < end && source_byte(p) == 10u32 { p = p + 1u32; }
+                    break;
+                }
+                count = append_blob_byte(module, count, c);
+                p = p + 1u32;
+            }
+            line_idx = line_idx + 1u32;
+            if p <= p0 { break; }
+        }
+        return blob_literal_entry(module, caller, blob_start, count, count, false);
+    }
+
+    // Optional outer quote stripping (`"..."` or `` `...` ``)
+    if (mode_flags & FE_STR_MODE_STRIP_QUOTES) != 0u32 && end - start >= 2u32 {
+        let q0 = source_byte(start);
+        let q1 = source_byte(end - 1u32);
+        if (q0 == 34u32 && q1 == 34u32) || (q0 == 96u32 && q1 == 96u32) {
+            start = start + 1u32;
+            end = end - 1u32;
+        }
+    }
+    if start >= end {
+        return blob_literal_entry(module, caller, blob_start, 0u32, 0u32, false);
+    }
+
+    let allow_hex_uni = (mode_flags & FE_STR_MODE_HEX_UNI) != 0u32;
+    let raw_bt = (mode_flags & FE_STR_MODE_RAW_BT) != 0u32;
+    let allow_dollar = (mode_flags & FE_STR_MODE_DOLLAR) != 0u32;
+    let keep_unk = (mode_flags & FE_STR_MODE_KEEP_UNK) != 0u32;
+
+    var p = start;
+    var count = 0u32;
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let p0 = p;
+        let c = source_byte(p);
+        if c == 92u32 && end - p >= 2u32 {
+            let n = source_byte(p + 1u32);
+            if raw_bt {
+                if n == 36u32 || n == 96u32 {
+                    count = append_blob_byte(module, count, n);
+                    p = p + 2u32;
+                } else {
+                    count = append_blob_byte(module, count, 92u32);
+                    p = p + 1u32;
+                }
+                if p <= p0 { break; }
+                continue;
+            }
+            if n == 110u32 { count = append_blob_byte(module, count, 10u32); p = p + 2u32; continue; }
+            if n == 114u32 { count = append_blob_byte(module, count, 13u32); p = p + 2u32; continue; }
+            if n == 116u32 { count = append_blob_byte(module, count, 9u32); p = p + 2u32; continue; }
+            if n == 48u32 { count = append_blob_byte(module, count, 0u32); p = p + 2u32; continue; }
+            if n == 39u32 { count = append_blob_byte(module, count, 39u32); p = p + 2u32; continue; }
+            if n == 34u32 { count = append_blob_byte(module, count, 34u32); p = p + 2u32; continue; }
+            if n == 92u32 { count = append_blob_byte(module, count, 92u32); p = p + 2u32; continue; }
+            if allow_dollar && n == 36u32 { count = append_blob_byte(module, count, 36u32); p = p + 2u32; continue; }
+            if allow_hex_uni && n == 120u32 && end - p >= 4u32 {
+                let h0 = fe_hex_digit(source_byte(p + 2u32));
+                let h1 = fe_hex_digit(source_byte(p + 3u32));
+                if h0 < 16u32 && h1 < 16u32 {
+                    count = append_blob_byte(module, count, (h0 << 4u32) | h1);
+                    p = p + 4u32;
+                    continue;
+                }
+            }
+            if allow_hex_uni && n == 117u32 && end - p >= 4u32 {
+                let ures = fe_parse_unicode_brace(p + 2u32, end);
+                if u32_low(ures) != U32_MAX && u32_high(ures) > p && u32_high(ures) <= end {
+                    count = fe_append_utf8(module, count, u32_low(ures));
+                    p = u32_high(ures);
+                    continue;
+                }
+            }
+            if keep_unk {
+                count = append_blob_byte(module, count, 92u32);
+                count = append_blob_byte(module, count, n);
+            } else {
+                count = append_blob_byte(module, count, n);
+            }
+            p = p + 2u32;
+            if p <= p0 { break; }
+            continue;
+        }
+        count = append_blob_byte(module, count, c);
+        p = p + 1u32;
+        if p <= p0 { break; }
+    }
+    blob_literal_entry(module, caller, blob_start, count, count, false)
+}

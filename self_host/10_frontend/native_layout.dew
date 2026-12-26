@@ -2,7 +2,7 @@
 // arrays [T; N], and compile-time layout queries (sizeof/alignof/offsetof/etc.).
 
 // Layout flags packed into declaration[shape + 15] alongside bit 0 (opaque):
-//   bits 1..3:  repr mode (0=default, 1=C, 2=packed, 3=transparent, 4=union, 5=k1)
+//   bits 1..3:  repr mode (0=default, 1=C, 2=packed, 3=transparent, 4=union, 5=k1, 6=zig)
 //   bit 4 (16): #non_zero
 //   bits 8..15: explicit align_log2 + 1 (0=none, k -> align = 1 << (k - 1))
 //   bit 16:     niche-zero Option<NonNull<T>> / Option<fn(...)>
@@ -10,6 +10,8 @@
 //   bit 18:     native layout computation in progress (cycle guard)
 //   bit 19:     SHAPE_HAS_OWNED_ARRAY
 //   bit 20:     SHAPE_UNIT_ENUM (unit-only non-#repr enum unwrapped to TY_U32)
+
+const REPR_ZIG: U32 = 6u32
 
 fn shape_repr_mode(module: Words, shape: U32) -> U32 {
     returns(r => r <= 7u32)
@@ -24,6 +26,11 @@ fn shape_is_k1(module: Words, shape: U32) -> Bool {
     let mode = shape_repr_mode(module, shape);
     prove mode <= 7u32
     mode == 5
+}
+fn shape_is_zig(module: Words, shape: U32) -> Bool {
+    let mode = shape_repr_mode(module, shape);
+    prove mode <= 7u32
+    mode == REPR_ZIG
 }
 fn k1_enum_tag_size(module: Words, shape: U32) -> U32 {
     returns(r => r == 1u32 || r == 2u32 || r == 4u32)
@@ -240,8 +247,9 @@ fn parse_decl_attributes(start: U32, limit: U32, out: Words) -> U32 {
             else if feature_word(arg, "transparent") { mode = 3; }
             else if feature_word(arg, "union") { mode = 4; }
             else if feature_word(arg, "k1") { mode = 5; }
+            else if feature_word(arg, "zig") { mode = REPR_ZIG; }
             else { out[3] = u32_low(arg); return U32_MAX; }
-            prove mode >= 1u32 && mode <= 5u32
+            prove mode >= 1u32 && mode <= 6u32
             let close = scan_range(u32_high(arg), limit);
             if !feature_punctuation(close, 41) { out[3] = u32_low(close); return U32_MAX; }
             out[0] = out[0] | (mode << 1);
@@ -400,6 +408,49 @@ fn put_native_layout_cache(module: Words, shape: U32, entry: U32) -> Unit {
     }
 }
 
+// In-place `#repr(zig)` field placement: sorts declared fields by descending
+// alignment (ties broken by ascending declaration order) using zero extra
+// arrays. Input `off_buf[i*2..i*2+2]` holds `[size, align]`; overwrites
+// `off_buf[i*2]` with final byte offset and returns unpadded end offset (or U32_MAX).
+local fn layout_zig_reorder_offsets(off_buf: Words, count: U32) -> U32 {
+    var off = 0u32;
+    var placed = 0u32;
+    while placed < count {
+        invariant placed <= count
+        decreases count - placed
+        var best_idx = U32_MAX;
+        var best_al = 0u32;
+        var i = 0u32;
+        while i < count {
+            invariant i <= count
+            decreases count - i
+            let al_word = off_buf[i * 2u32 + 1u32];
+            if (al_word & U32_SIGN_BIT) == 0u32 && (best_idx == U32_MAX || al_word > best_al) {
+                best_al = al_word;
+                best_idx = i;
+            }
+            i = i + 1u32;
+        }
+        if best_idx == U32_MAX { break; }
+        let fsz = off_buf[best_idx * 2u32];
+        off = layout_align_up_checked(off, best_al);
+        if off == U32_MAX { return U32_MAX; }
+        off_buf[best_idx * 2u32] = off;
+        off_buf[best_idx * 2u32 + 1u32] = best_al | U32_SIGN_BIT;
+        off = layout_add_checked(off, fsz);
+        if off == U32_MAX { return U32_MAX; }
+        placed = placed + 1u32;
+    }
+    var k = 0u32;
+    while k < count {
+        invariant k <= count
+        decreases count - k
+        off_buf[k * 2u32 + 1u32] = off_buf[k * 2u32 + 1u32] & U32_LOW31_MASK;
+        k = k + 1u32;
+    }
+    off
+}
+
 // Compute and cache native byte layout for a nominal struct/enum shape.
 // Cache record: [shape, size, align, sum_field_sizes, offsets_start, next]
 // Returns cache entry index, or 0 on error (cycle / overflow / invalid layout).
@@ -472,6 +523,10 @@ recursive fn ensure_native_shape_layout(module: Words, shape: U32, nesting: U32)
                 off_buf.push(1);
                 off = layout_add_checked(off, fsz);
                 if off == U32_MAX { failed = true; break; }
+            } else if repr_mode == REPR_ZIG {
+                off_buf.push(fsz);
+                off_buf.push(fal);
+                if fal > total_align { total_align = fal; }
             } else {
                 off = layout_align_up_checked(off, fal);
                 if off == U32_MAX { failed = true; break; }
@@ -482,6 +537,10 @@ recursive fn ensure_native_shape_layout(module: Words, shape: U32, nesting: U32)
                 if fal > total_align { total_align = fal; }
             }
             i = i + 1;
+        }
+        if !failed && repr_mode == REPR_ZIG {
+            off = layout_zig_reorder_offsets(&off_buf, count);
+            if off == U32_MAX { failed = true; }
         }
         if !failed {
             if repr_mode == 4 {
@@ -515,9 +574,10 @@ recursive fn ensure_native_shape_layout(module: Words, shape: U32, nesting: U32)
             }
         }
     } else if kind == 4 {
-        // Tagged enum: U32 discriminant for default/#repr(C), or K1 1/2/4-byte discriminant for #repr(k1).
+        // Tagged enum: U32 discriminant for default/#repr(C), or compact 1/2/4-byte discriminant for #repr(k1)/#repr(zig).
         if repr_mode == 2 || repr_mode == 3 || repr_mode == 4 { failed = true; }
-        let tag_sz = if repr_mode == 5u32 { k1_enum_tag_size(module, shape) } else { 4u32 };
+        let compact_tag = repr_mode == 5u32 || repr_mode == REPR_ZIG;
+        let tag_sz = if compact_tag { k1_enum_tag_size(module, shape) } else { 4u32 };
         var max_vsize = 0u32;
         var max_valign = 1u32;
         var has_any_payload = false;
@@ -555,8 +615,8 @@ recursive fn ensure_native_shape_layout(module: Words, shape: U32, nesting: U32)
         }
         if !failed {
             if tag_sz > total_align { total_align = tag_sz; }
-            if repr_mode == 5u32 && !has_any_payload {
-                // Unit-only `#repr(k1) enum`: matches K1 `either { a, b, c }` scalar enum layout!
+            if compact_tag && !has_any_payload {
+                // Unit-only `#repr(k1)`/`#repr(zig)` enum: scalar tag-only layout.
                 total_size = layout_align_up_checked(tag_sz, total_align);
                 if total_size == U32_MAX { failed = true; }
                 sum_sizes = tag_sz;
@@ -772,7 +832,7 @@ fn native_struct_field_full_quoted(module: Words, ty: U32, qfirst: U32, qstop: U
     let shape = ty - TY_NOMINAL_BASE;
     if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT { return false; }
     let rmode = shape_repr_mode(module, shape);
-    if rmode != 1u32 && rmode != 2u32 && rmode != 5u32 { return false; }
+    if rmode != 1u32 && rmode != 2u32 && rmode != 5u32 && rmode != REPR_ZIG { return false; }
     if !opaque_constructible(module, shape, site) { return false; }
     let entry = ensure_native_shape_layout(module, shape, 0);
     if entry == 0u32 { return false; }
