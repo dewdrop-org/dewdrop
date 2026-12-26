@@ -101,7 +101,7 @@ lemma pjit_pure_allowlist_excludes_effects_and_markers(op: U32) {
 // functions (including looped functions, protected by deterministic SSA gas
 // checks at function entry and every backward OP_EDGE!) with zero externs,
 // zero runtime/memory/trap ops, and zero recursion.
-local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
+local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: &InstructionTape) -> Bool {
     if fn_row == 0u32 || fn_row + MOD_FN_STRIDE > module.length { return false; }
     if module[fn_row + MOD_FN_KIND] >= MOD_KIND_EXTERN { return false; }
     if omitted_parameters(module, fn_row) != 0u32 { return false; }
@@ -119,15 +119,16 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
         if !pjit_scalar_ty(repr_type(module, parameter_type(module, fn_row, pord))) { return false; }
         pord = pord + 1u32;
     }
+    let tlen = tape.len();
     var seen_body = false;
     var blk_live = true;
-    var row = TAPE_FIRST_ROW;
-    while row < tape.length {
-        let op = tape[row];
+    var id = TAPE_FIRST_NODE;
+    while id < tlen {
+        let op = (&tape.items[id]).kind.raw();
         if op == OP_BLOCK {
             blk_live = true;
             seen_body = true;
-            row = row + TAPE_STRIDE;
+            id = id + 1u32;
             continue;
         }
         if !blk_live {
@@ -136,23 +137,22 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
                 op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_CONST {
                 return false;
             }
-            row = row + TAPE_STRIDE;
+            id = id + 1u32;
             continue;
         }
         if !pjit_is_pure_scalar_op(op) {
             return false;
         }
         if op == OP_BRANCH {
-            let y = tape[row + 2];
-            let n = tape[row + 6];
-            if y <= row || y >= tape.length || (y % TAPE_STRIDE) != 0u32 ||
-                n <= row || n >= tape.length || (n % TAPE_STRIDE) != 0u32 {
+            let y = (&tape.items[id]).prop_2;
+            let n = (&tape.items[id]).prop_6;
+            if y <= id || y >= tlen || n <= id || n >= tlen {
                 return false;
             }
             blk_live = false;
         } else if op == OP_EDGE {
-            let tgt = tape[row + 2];
-            if tgt < TAPE_FIRST_ROW || tgt >= tape.length || (tgt % TAPE_STRIDE) != 0u32 {
+            let tgt = (&tape.items[id]).prop_2;
+            if tgt < TAPE_FIRST_NODE || tgt >= tlen {
                 return false;
             }
             blk_live = false;
@@ -160,35 +160,29 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: Words) -> Bool {
             blk_live = false;
         }
         if op == OP_PARAM || op == OP_PARAM_U8 {
-            if seen_body || !pjit_scalar_ty(repr_type(module, tape[row + 6])) {
+            if seen_body || !pjit_scalar_ty(repr_type(module, (&tape.items[id]).item_type.raw())) {
                 return false;
             }
         } else if op != OP_CONST {
             seen_body = true;
         }
-        row = row + TAPE_STRIDE;
+        id = id + 1u32;
     }
     true
 }
 
-local fn pjit_emit_row(out: Words, op: U32, a: U32, b: U32, c: U32, d_ty: U64) -> U32 {
-    let row = out.length;
-    out.push(op);
-    out.push(a);
-    out.push(b);
-    out.push(c);
-    out.push(u32_low(d_ty));
-    out.push(0);
-    out.push(u32_high(d_ty));
-    if row < out.length {
-        out[row] = op;
-        prove out[row] == op
-    }
-    row
+local fn pjit_emit_row(out: &InstructionTape, op: U32, a: U32, b: U32, c: U32, d_ty: U64) -> U32 {
+    returns(r => r <= U32_MAX)
+    out.push_item(
+        u32_pair(op, a),
+        u32_pair(b, c),
+        u32_pair(u32_low(d_ty), 0u32),
+        u32_pair(0u32, u32_high(d_ty))
+    )
 }
 
 local fn pjit_emit_gas_check(
-    out: Words,
+    out: &InstructionTape,
     r_gas_ptr: U32,
     r_c0: U32,
     r_c1: U32,
@@ -199,8 +193,11 @@ local fn pjit_emit_gas_check(
     let br = pjit_emit_row(out, OP_BRANCH, ok, 0, 0, u32_pair(0, 0));
     oog_branches.push(br);
     let cont = pjit_emit_row(out, OP_BLOCK, 0, 0, 0, u32_pair(0, 0));
-    out[br + 2] = cont;
-    prove out[br + 2] == cont
+    let n = out.len();
+    if br < n {
+        prove br < n
+        (&out.items[br]).prop_2 = cont;
+    }
     let g_next = pjit_emit_row(out, OP_I64_SUB, g, r_c1, 0, u32_pair(0, TY_U64));
     let _ = pjit_emit_row(out, OP_MEM_STORE, r_gas_ptr, g_next, 0, u32_pair(PJIT_MEM_U64_VOLATILE, TY_UNIT));
 }
@@ -210,22 +207,15 @@ local fn pjit_emit_gas_check(
 //   - Checks & decrements `*gas_ptr` at function entry and before every backward `OP_EDGE`.
 //   - Branches forward to a single shared `out_of_gas_blk` that stores `U64_MAX` into `*gas_ptr`
 //     and returns `0` immediately, guaranteeing deterministic termination on any loop.
-local fn pjit_instrument_gas(tape: Words, tail_ret: U32, ret_ty: U32, out: Words) -> U32 {
+local fn pjit_instrument_gas(tape: &InstructionTape, tail_ret: U32, ret_ty: U32, out: &InstructionTape) -> U32 {
     returns(r => r == 0u32)
-    reset_words(out, 0);
-    let old_end = tape.length;
-    if old_end < TAPE_FIRST_ROW { return 0u32; }
-    var h = 0u32;
-    while h < TAPE_STRIDE {
-        invariant h <= TAPE_STRIDE
-        decreases TAPE_STRIDE - h
-        out.push(if h == 6u32 { tape[6] | TAPE_FLAG_CONTROL } else { 0u32 });
-        h = h + 1;
-    }
+    out.reset();
+    let old_end = tape.len();
+    if old_end < TAPE_FIRST_NODE { return 0u32; }
+    out.flags = tape.flags.with(TAPE_FLAG_CONTROL);
 
-    let n_old = (old_end / TAPE_STRIDE) + 1;
     let old_to_new: Array<U32> = [];
-    append_zero_words(&old_to_new, n_old);
+    append_zero_words(&old_to_new, old_end + 1u32);
     let orig_new_rows: Array<U32> = [];
     let oog_branches: Array<U32> = [];
 
@@ -238,45 +228,51 @@ local fn pjit_instrument_gas(tape: Words, tail_ret: U32, ret_ty: U32, out: Words
 
     // Copy leading block-0 OP_PARAM / OP_PARAM_U8 / OP_CONST rows before the entry gas branch
     // so every user parameter stays in block-0 and dominates all blocks.
-    var row = TAPE_FIRST_ROW;
-    while row < old_end {
-        let op = tape[row];
+    var id = TAPE_FIRST_NODE;
+    while id < old_end {
+        let op = (&tape.items[id]).kind.raw();
         if op != OP_PARAM && op != OP_PARAM_U8 && op != OP_CONST { break; }
-        let dst = out.length;
-        old_to_new[row / TAPE_STRIDE] = dst;
+        let dst = out.push_item(
+            u32_pair(op, (&tape.items[id]).prop_1),
+            u32_pair((&tape.items[id]).prop_2, (&tape.items[id]).prop_3),
+            u32_pair((&tape.items[id]).prop_4, (&tape.items[id]).prop_5),
+            u32_pair((&tape.items[id]).prop_6, (&tape.items[id]).item_type.raw())
+        );
+        old_to_new[id] = dst;
         orig_new_rows.push(dst);
-        var w = 0u32;
-        while w < TAPE_STRIDE { out.push(tape[row + w]); w = w + 1; }
-        row = row + TAPE_STRIDE;
+        id = id + 1u32;
     }
 
     // Entry gas check (costs 1 gas per JIT invocation).
     pjit_emit_gas_check(out, r_gas_ptr, r_c0, r_c1, &oog_branches);
 
     var last_terminates = false;
-    while row < old_end {
-        let op = tape[row];
-        if op == OP_EDGE && tape[row + 2] <= row {
-            out[6] = out[6] | TAPE_FLAG_HAS_LOOP;
+    while id < old_end {
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_EDGE && (&tape.items[id]).prop_2 <= id {
+            out.flags = out.flags.with(TAPE_FLAG_HAS_LOOP);
             pjit_emit_gas_check(out, r_gas_ptr, r_c0, r_c1, &oog_branches);
         }
-        let dst = out.length;
-        old_to_new[row / TAPE_STRIDE] = dst;
+        let dst = out.push_item(
+            u32_pair(op, (&tape.items[id]).prop_1),
+            u32_pair((&tape.items[id]).prop_2, (&tape.items[id]).prop_3),
+            u32_pair((&tape.items[id]).prop_4, (&tape.items[id]).prop_5),
+            u32_pair((&tape.items[id]).prop_6, (&tape.items[id]).item_type.raw())
+        );
+        old_to_new[id] = dst;
         orig_new_rows.push(dst);
-        var w = 0u32;
-        while w < TAPE_STRIDE { out.push(tape[row + w]); w = w + 1; }
         if op == OP_RETURN || op == OP_EDGE || op == OP_BRANCH || op == OP_TRAP {
             last_terminates = true;
         } else if op == OP_BLOCK {
             last_terminates = false;
         }
-        row = row + TAPE_STRIDE;
+        id = id + 1u32;
     }
 
     // Ensure fallthrough path returns explicitly before appending the shared out-of-gas block.
     if !last_terminates {
-        let new_ret = if tail_ret >= TAPE_FIRST_ROW && tail_ret < old_end && old_to_new[tail_ret / TAPE_STRIDE] != 0 {
-            old_to_new[tail_ret / TAPE_STRIDE]
+        let new_ret = if tail_ret >= TAPE_FIRST_NODE && tail_ret < old_end && old_to_new[tail_ret] != 0u32 {
+            old_to_new[tail_ret]
         } else { r_zero_ret };
         let _ = pjit_emit_row(out, OP_RETURN, new_ret, 0, 0, u32_pair(0, 0));
     }
@@ -288,7 +284,7 @@ local fn pjit_instrument_gas(tape: Words, tail_ret: U32, ret_ty: U32, out: Words
 
     var bi = 0u32;
     while bi < oog_branches.length {
-        out[oog_branches[bi] + 6] = oog_blk;
+        (&out.items[oog_branches[bi]]).prop_6 = oog_blk;
         bi = bi + 1;
     }
 
@@ -296,18 +292,32 @@ local fn pjit_instrument_gas(tape: Words, tail_ret: U32, ret_ty: U32, out: Words
     var oi = 0u32;
     while oi < orig_new_rows.length {
         let nr = orig_new_rows[oi];
-        let op = out[nr];
+        let nid = NodeId::NodeId(nr);
+        let op = (&out.items[nr]).kind.raw();
         let links = cached_link_mask(op);
         var field = 1u32;
         while (links >> field) != 0 {
             if (links & (1u32 << field)) != 0 {
-                let v = out[nr + field];
-                if v >= TAPE_FIRST_ROW && v < old_end && (v % TAPE_STRIDE) == 0u32 {
-                    let mapped = old_to_new[v / TAPE_STRIDE];
-                    if mapped != 0 { out[nr + field] = mapped; }
+                let v = out.node_get_prop(nid, field);
+                if op == OP_EDGE && field == 5u32 && (v & U32_BIT30) != 0u32 {
+                    let raw_t = v & (U32_BIT30 ^ U32_MAX);
+                    if raw_t >= TAPE_FIRST_NODE && raw_t < old_end {
+                        let mt = old_to_new[raw_t];
+                        if mt != 0u32 { out.node_set_prop(nid, field, mt | U32_BIT30); }
+                    }
+                } else if v >= TAPE_FIRST_NODE && v < old_end {
+                    let mapped = old_to_new[v];
+                    if mapped != 0u32 { out.node_set_prop(nid, field, mapped); }
                 }
             }
             field = field + 1;
+        }
+        if op == OP_SELECT {
+            let v6 = (&out.items[nr]).prop_6;
+            if v6 >= TAPE_FIRST_NODE && v6 < old_end {
+                let m6 = old_to_new[v6];
+                if m6 != 0u32 { (&out.items[nr]).prop_6 = m6; }
+            }
         }
         oi = oi + 1;
     }
@@ -330,14 +340,14 @@ local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
     }
     let packed = module[fn_row + MOD_FN_BODY_STORE];
     if packed == 0 { return 0u32; }
-    let scratch_tape: Array<U32> = [];
-    let loaded = load_body_extent(module, packed, &scratch_tape);
+    let scratch_tape = InstructionTape::new();
+    let loaded = load_body_extent_it(module, packed, &scratch_tape);
     if !pjit_is_sandbox_pure(module, fn_row, &scratch_tape) { return 0u32; }
 
     let ret_ty = repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE]);
-    let gas_tape: Array<U32> = [];
+    let gas_tape = InstructionTape::new();
     let new_tail = pjit_instrument_gas(&scratch_tape, u32_low(loaded), ret_ty, &gas_tape);
-    gas_tape[6] = gas_tape[6] & (U32_MAX ^ TAPE_FLAG_DEBUG);
+    gas_tape.flags = TapeFlags::TapeFlags(gas_tape.flags.raw() & (U32_MAX ^ TAPE_FLAG_DEBUG));
 
     let fixups: Array<U32> = [];
     let rv_sched: Array<U32> = [];
@@ -395,7 +405,10 @@ local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
     jit_mod[2u32 + MOD_FN_SIG_FLAGS] = module[fn_row + MOD_FN_SIG_FLAGS] & (U32_MAX ^ (63u32 << 18u32));
     jit_mod[2u32 + 15u32] = (jit_mod[2u32 + 15u32] & (U32_MAX ^ 32767u32)) | 32767u32;
     jit_mod[2u32 + 19u32] = param_off;
-    let _ = encode_native(out_code, &gas_tape, u32_pair(new_tail, 2u32), &fixups, &jit_mod, &rv_sched);
+    let leg_gas: Array<U32> = [];
+    gas_tape.to_legacy_words(&leg_gas);
+    let leg_tail = id_to_legacy_row(new_tail, gas_tape.len());
+    let _ = encode_native(out_code, &leg_gas, u32_pair(leg_tail, 2u32), &fixups, &jit_mod, &rv_sched);
 
     if (out_code[1] & CODE_FLAG_EMIT_ERR) != 0 || fixups.length != 0 {
         out_code[0] = 0u32;
@@ -422,7 +435,7 @@ local fn pjit_exec_cached_env(
     fn_fuel: U64,
     jit_blob: Words,
     arg_vals: Words,
-    env: PevalEnv,
+    env: &PevalEnv,
     out_res: Words
 ) -> Unit {
     let fn_row = u32_low(fn_fuel);
@@ -544,7 +557,7 @@ local fn pjit_eval_mini_cached_env(
     rec_jitfn: U64,
     jit_blob: Words,
     param_vals: Words,
-    env: PevalEnv
+    env: &PevalEnv
 ) -> U64 {
     let rec = u32_low(rec_jitfn);
     let jit_fn = u32_high(rec_jitfn) & U32_LOW31_MASK;
@@ -795,8 +808,8 @@ local fn pjit_eval_mini_cached_env(
 }
 
 local fn pjit_is_raw_host_opnd(v: U32) -> Bool {
-    returns(r => !r || (v >= TAPE_FIRST_ROW && v < PSIDE_PARAM_TAG))
-    if v < TAPE_FIRST_ROW { return false; }
+    returns(r => !r || (v >= TAPE_FIRST_NODE && v < PSIDE_PARAM_TAG))
+    if v < TAPE_FIRST_NODE { return false; }
     if v >= PSIDE_PARAM_TAG { return false; }
     true
 }
@@ -888,7 +901,7 @@ local fn pjit_mini_uses_param(pside: Words, rec: U32, ord: U32) -> Bool {
 // Check all `POB_REQUIRES` predicates on candidate `pvals`.
 // Returns PEVAL_OK if every requires holds, PEVAL_TRAP if any requires evaluates cleanly to false
 // (skip tuple), or PEVAL_UNSUPPORTED if a requires traps/hits fuel/cannot be decided (fail-closed!).
-local fn pjit_check_requires_env(module: Words, pside: Words, req_recs: Words, pvals: Words, env: PevalEnv) -> U32 {
+local fn pjit_check_requires_env(module: Words, pside: Words, req_recs: Words, pvals: Words, env: &PevalEnv) -> U32 {
     let rlen = req_recs.length;
     if rlen == 0 { return PEVAL_OK; }
     let cfg_fuel = pjit_clamp_gas(proof_fuel_limit(module));
@@ -924,7 +937,7 @@ local fn pjit_eval_mini_lazy_env(
     jit_state: Words,
     jit_blob: Words,
     param_vals: Words,
-    env: PevalEnv
+    env: &PevalEnv
 ) -> U64 {
     if jit_state.length < 3u32 { return u32_pair(PEVAL_UNSUPPORTED, 0u32); }
     prove jit_state.length >= 3u32
@@ -949,7 +962,7 @@ local fn pjit_eval_mini_lazy_env(
 // `rec_ab` packs `lo = rec`, `hi = (arity << 24) | (budget & 0x00FF_FFFF)`.
 fn pjit_sweep_bounded_domain(
     module: Words,
-    tape: Words,
+    tape: &InstructionTape,
     pside: Words,
     rec_ab: U64,
     param_bounds: Words,
@@ -969,15 +982,15 @@ fn pjit_sweep_bounded_domain(
     let host_vals: Array<U32> = [];
     let jit_blob: Array<U32> = [];
     let jit_state: Array<U32> = [rec, 0u32, 0u32];
-    let b0: Array<U32> = []; let b1: Array<U32> = []; let b2: Array<U32> = [];
+    let b0: Array<U32> = []; let c_pool: Array<TapeItem> = []; let b2: Array<U32> = [];
     let b3: Array<U32> = []; let b4: Array<U32> = []; let b5: Array<U32> = [];
     let b6: Array<U32> = []; let b7: Array<U32> = []; let b8: Array<U32> = [];
-    let b9: Array<U32> = []; let b10: Array<U32> = []; let b11: Array<U32> = [];
+    let scratch_tape = InstructionTape::new(); let b10: Array<U32> = []; let b11: Array<U32> = [];
     let b12: Array<U32> = []; let b13: Array<U32> = []; let b14: Array<U32> = [];
     let env = PevalEnv::{
-        c_idx: &b0; c_pool: &b1; c_meta: &b2;
+        c_idx: &b0; c_pool: &c_pool; c_meta: &b2;
         frame_meta: &b3; val_pool: &b4; arr_meta: &b5; arr_data: &b6;
-        obj_meta: &b7; obj_data: &b8; scratch_tape: &b9; scratch_args: &b10;
+        obj_meta: &b7; obj_data: &b8; scratch_tape: &scratch_tape; scratch_args: &b10;
         exp_rows: &b11; staged_phis: &b12; staged_lo: &b13; staged_hi: &b14;
     };
 
@@ -986,17 +999,17 @@ fn pjit_sweep_bounded_domain(
     let host_fuel1 = if cfg_fuel < 2048u32 || cfg_fuel > PJIT_DEFAULT_GAS { cfg_fuel } else { 2048u32 };
 
     if arity == 0 {
-        let rq0 = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
+        let rq0 = pjit_check_requires_env(module, pside, &req_recs, &pvals, &env);
         if rq0 != PEVAL_OK { return PVERDICT_UNDECIDED; }
         let res0 = if uses_host {
-            let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel0), env, &host_vals);
+            let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel0), &env, &host_vals);
             if hst == PEVAL_TRAP { return PVERDICT_REFUTED; }
             if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
             if hst == PEVAL_EARLY_RETURN { return PVERDICT_PROVEN; }
             if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-            peval_mini_with_host_env(module, pside, u32_pair(rec, 0u32), &pvals, &host_vals, env)
+            peval_mini_with_host_env(module, pside, u32_pair(rec, 0u32), &pvals, &host_vals, &env)
         } else {
-            pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
+            pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, &env)
         };
         let st0 = u32_low(res0);
         if st0 == PEVAL_TRAP || (st0 == PEVAL_OK && u32_high(res0) == 0u32) { return PVERDICT_REFUTED; }
@@ -1012,12 +1025,12 @@ fn pjit_sweep_bounded_domain(
         var x = lo0;
         while x <= hi0 {
             pvals[0] = x; pvals[1] = 0;
-            let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
+            let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, &env);
             if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
             if rq == PEVAL_OK {
                 checked = checked + 1;
                 let res1 = if uses_host {
-                    let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), env, &host_vals);
+                    let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), &env, &host_vals);
                     if hst == PEVAL_TRAP {
                         reset_words(out_cex, 0); out_cex.push(x);
                         return PVERDICT_REFUTED;
@@ -1029,9 +1042,9 @@ fn pjit_sweep_bounded_domain(
                         continue;
                     }
                     if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                    peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
+                    peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, &env)
                 } else {
-                    pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
+                    pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, &env)
                 };
                 let st1 = u32_low(res1);
                 if st1 == PEVAL_TRAP || (st1 == PEVAL_OK && u32_high(res1) == 0u32) {
@@ -1075,7 +1088,7 @@ fn pjit_sweep_bounded_domain(
         while x <= hi0 {
             pvals[0] = x; pvals[1] = 0;
             if req_x.length != 0u32 {
-                let rqx = pjit_check_requires_env(module, pside, &req_x, &pvals, env);
+                let rqx = pjit_check_requires_env(module, pside, &req_x, &pvals, &env);
                 if rqx == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
                 if rqx != PEVAL_OK {
                     if x == hi0 { break; }
@@ -1088,13 +1101,13 @@ fn pjit_sweep_bounded_domain(
                 pvals[0] = x; pvals[1] = 0;
                 pvals[2] = y; pvals[3] = 0;
                 let rq = if req_xy.length != 0u32 {
-                    pjit_check_requires_env(module, pside, &req_xy, &pvals, env)
+                    pjit_check_requires_env(module, pside, &req_xy, &pvals, &env)
                 } else { PEVAL_OK };
                 if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
                 if rq == PEVAL_OK {
                     checked = checked + 1;
                     let res2 = if uses_host {
-                        let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), env, &host_vals);
+                        let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), &env, &host_vals);
                         if hst == PEVAL_TRAP {
                             reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                             return PVERDICT_REFUTED;
@@ -1106,9 +1119,9 @@ fn pjit_sweep_bounded_domain(
                             continue;
                         }
                         if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                        peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
+                        peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, &env)
                     } else {
-                        pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
+                        pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, &env)
                     };
                     let st2 = u32_low(res2);
                     if st2 == PEVAL_TRAP || (st2 == PEVAL_OK && u32_high(res2) == 0u32) {
@@ -1207,15 +1220,15 @@ fn pjit_find_return_cex(
     append_zero_words(&pvals, 128);
     let req_recs: Array<U32> = [];
     pjit_collect_requires(pside, &req_recs);
-    let b0: Array<U32> = []; let b1: Array<U32> = []; let b2: Array<U32> = [];
+    let b0: Array<U32> = []; let c_pool: Array<TapeItem> = []; let b2: Array<U32> = [];
     let b3: Array<U32> = []; let b4: Array<U32> = []; let b5: Array<U32> = [];
     let b6: Array<U32> = []; let b7: Array<U32> = []; let b8: Array<U32> = [];
-    let b9: Array<U32> = []; let b10: Array<U32> = []; let b11: Array<U32> = [];
+    let scratch_tape = InstructionTape::new(); let b10: Array<U32> = []; let b11: Array<U32> = [];
     let b12: Array<U32> = []; let b13: Array<U32> = []; let b14: Array<U32> = [];
     let env = PevalEnv::{
-        c_idx: &b0; c_pool: &b1; c_meta: &b2;
+        c_idx: &b0; c_pool: &c_pool; c_meta: &b2;
         frame_meta: &b3; val_pool: &b4; arr_meta: &b5; arr_data: &b6;
-        obj_meta: &b7; obj_data: &b8; scratch_tape: &b9; scratch_args: &b10;
+        obj_meta: &b7; obj_data: &b8; scratch_tape: &scratch_tape; scratch_args: &b10;
         exp_rows: &b11; staged_phis: &b12; staged_lo: &b13; staged_hi: &b14;
     };
 
@@ -1228,18 +1241,18 @@ fn pjit_find_return_cex(
         while i < probes0.length {
             let x = probes0[i];
             pvals[0] = x; pvals[1] = 0;
-            if pjit_check_requires_env(module, pside, &req_recs, &pvals, env) != PEVAL_OK {
+            if pjit_check_requires_env(module, pside, &req_recs, &pvals, &env) != PEVAL_OK {
                 i = i + 1;
                 continue;
             }
             reset_words(&fn_args, 0);
             fn_args.push(x); fn_args.push(0);
             peval_heap_reset(env.c_meta);
-            pjit_exec_cached_env(module, u32_pair(fn_row, probe_fuel), &fn_blob, &fn_args, env, &fn_res);
+            pjit_exec_cached_env(module, u32_pair(fn_row, probe_fuel), &fn_blob, &fn_args, &env, &fn_res);
             if fn_res[0] == PEVAL_TRAP {
                 reset_words(env.obj_meta, 0);
                 reset_words(env.obj_data, 0);
-                peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, env, &conf_fn);
+                peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, &env, &conf_fn);
                 if conf_fn[0] == PEVAL_TRAP {
                     reset_words(out_cex, 0); out_cex.push(x);
                     return true;
@@ -1250,16 +1263,16 @@ fn pjit_find_return_cex(
                 pvals[PSIDE_RET_BINDER_ORD << 1] = fn_res[1];
                 pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = fn_res[2];
                 peval_heap_reset(env.c_meta);
-                let mres = pjit_eval_mini_cached_env(module, pside, rj, &mini_blob, &pvals, env);
+                let mres = pjit_eval_mini_cached_env(module, pside, rj, &mini_blob, &pvals, &env);
                 if u32_low(mres) == PEVAL_OK && u32_high(mres) == 0u32 {
                     // Confirm candidate counterexample with trusted `eval_semantics.dew` (`peval_run_fn_env` + `peval_mini_with_host_env`).
                     reset_words(env.obj_meta, 0);
                     reset_words(env.obj_data, 0);
-                    peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, env, &conf_fn);
+                    peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, &env, &conf_fn);
                     if conf_fn[0] == PEVAL_OK {
                         pvals[PSIDE_RET_BINDER_ORD << 1] = conf_fn[1];
                         pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = conf_fn[2];
-                        let conf_m = peval_mini_with_host_env(module, pside, u32_pair(rec, conf_fuel), &pvals, &empty_h, env);
+                        let conf_m = peval_mini_with_host_env(module, pside, u32_pair(rec, conf_fuel), &pvals, &empty_h, &env);
                         if u32_low(conf_m) == PEVAL_OK && u32_high(conf_m) == 0u32 {
                             reset_words(out_cex, 0); out_cex.push(x);
                             return true;
@@ -1285,7 +1298,7 @@ fn pjit_find_return_cex(
             let y = probes1[j];
             pvals[0] = x; pvals[1] = 0;
             pvals[2] = y; pvals[3] = 0;
-            if pjit_check_requires_env(module, pside, &req_recs, &pvals, env) != PEVAL_OK {
+            if pjit_check_requires_env(module, pside, &req_recs, &pvals, &env) != PEVAL_OK {
                 j = j + 1;
                 continue;
             }
@@ -1293,11 +1306,11 @@ fn pjit_find_return_cex(
             fn_args.push(x); fn_args.push(0);
             fn_args.push(y); fn_args.push(0);
             peval_heap_reset(env.c_meta);
-            pjit_exec_cached_env(module, u32_pair(fn_row, probe_fuel), &fn_blob, &fn_args, env, &fn_res);
+            pjit_exec_cached_env(module, u32_pair(fn_row, probe_fuel), &fn_blob, &fn_args, &env, &fn_res);
             if fn_res[0] == PEVAL_TRAP {
                 reset_words(env.obj_meta, 0);
                 reset_words(env.obj_data, 0);
-                peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, env, &conf_fn);
+                peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, &env, &conf_fn);
                 if conf_fn[0] == PEVAL_TRAP {
                     reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                     return true;
@@ -1309,15 +1322,15 @@ fn pjit_find_return_cex(
                 pvals[PSIDE_RET_BINDER_ORD << 1] = fn_res[1];
                 pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = fn_res[2];
                 peval_heap_reset(env.c_meta);
-                let mres = pjit_eval_mini_cached_env(module, pside, rj, &mini_blob, &pvals, env);
+                let mres = pjit_eval_mini_cached_env(module, pside, rj, &mini_blob, &pvals, &env);
                 if u32_low(mres) == PEVAL_OK && u32_high(mres) == 0u32 {
                     reset_words(env.obj_meta, 0);
                     reset_words(env.obj_data, 0);
-                    peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, env, &conf_fn);
+                    peval_run_fn_env(module, u32_pair(fn_row, conf_fuel), &fn_args, &env, &conf_fn);
                     if conf_fn[0] == PEVAL_OK {
                         pvals[PSIDE_RET_BINDER_ORD << 1] = conf_fn[1];
                         pvals[(PSIDE_RET_BINDER_ORD << 1) + 1] = conf_fn[2];
-                        let conf_m = peval_mini_with_host_env(module, pside, u32_pair(rec, conf_fuel), &pvals, &empty_h, env);
+                        let conf_m = peval_mini_with_host_env(module, pside, u32_pair(rec, conf_fuel), &pvals, &empty_h, &env);
                         if u32_low(conf_m) == PEVAL_OK && u32_high(conf_m) == 0u32 {
                             reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                             return true;
