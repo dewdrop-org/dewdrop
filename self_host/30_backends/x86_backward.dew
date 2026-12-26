@@ -4382,6 +4382,50 @@ fn bw_slot_read_fail() -> BwSlotReadResult {
     res
 }
 
+// Resolve a hoisted probe data-pointer `slot_home` into a register, caching spilled probe
+// base pointers in `bw_st`'s volatile pool (`r8..r11, rsi, rdi`) across straight-line runs
+// so repeated `arr[c]` / `arr[i]` accesses load the pointer from `[rbp - disp]` once instead of
+// reloading into `%rcx` before every element.
+local fn bw_resolve_slot_base(ec: &BwEmitCtx, st: &BwRegState, slot_home: U32, avoid: U32, allow_cache: Bool) -> U32 {
+    returns(r => r < X86_REG_NONE)
+    let bcode = ec.bcode;
+    let ins = ec.ins;
+    let sreg = x86_home_reg(bcode, slot_home);
+    if sreg < 16 { return sreg; }
+    if allow_cache {
+        let existing = bw_find_home(st, slot_home, true);
+        if existing < X86_REG_NONE && (avoid & (1u32 << existing)) == 0 {
+            return existing;
+        }
+        // Only claim an already-free volatile register (weight 0 so live SSA values can freely
+        // reclaim it); never evict a live SSA variable just to cache a probe base pointer.
+        let pool = ref_get(st.pool) & (U32_MAX ^ avoid);
+        if pool != 0 && bw_find_home_any(st, slot_home) >= X86_REG_NONE {
+            var order = 0u32;
+            while order < 6u32 {
+                invariant order <= 6u32
+                decreases 6u32 - order
+                let r = if order < 4u32 { 8u32 + order } else { 2u32 + order };
+                if (pool & (1u32 << r)) != 0u32 && st.regs[BW_REG_HOME_OFF + r] == 0u32 {
+                    st.regs[BW_REG_HOME_OFF + r] = slot_home + 1u32;
+                    st.regs[BW_REG_WIDE_OFF + r] = 1u32;
+                    st.regs[BW_REG_WANT_OFF + r] = 0u32;
+                    st.regs[BW_REG_WEIGHT_OFF + r] = 0u32;
+                    ref_set(st.flags, ref_get(st.flags) | BW_ST_FLAG_USED_VGP);
+                    return r;
+                }
+                order = order + 1u32;
+            }
+        }
+    }
+    native_count_stack_access(ins, true);
+    let _ = x86_slot(ins, X86_REG_RCX, slot_home, true, true);
+    if (ref_get(st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0 {
+        ref_set(st.clobber_mask, ref_get(st.clobber_mask) | (1u32 << X86_REG_RCX));
+    }
+    X86_REG_RCX
+}
+
 fn bw_emit_slot_ro_get(ec: &BwEmitCtx, st: &BwRegState, meta: BwSlotReadMeta) -> BwSlotReadResult {
     let bcode = ec.bcode;
     let ins = ec.ins;
@@ -4401,8 +4445,21 @@ fn bw_emit_slot_ro_get(ec: &BwEmitCtx, st: &BwRegState, meta: BwSlotReadMeta) ->
     if (&tape.items[row]).item_type.raw() == TY_U8 && !is_u8 { return bw_slot_read_fail(); }
     let a1_node = (&tape.items[(&tape.items[row]).prop_2]).prop_2;
     let arg1 = bw_unalias(tape, (&tape.items[a1_node]).prop_1);
-    if (&tape.items[arg1]).kind.raw() == OP_CONST { return bw_slot_read_fail(); }
     let dscale = if wide { 3u32 } else if is_u8 { 0u32 } else { 2u32 };
+    let const_direct = bounds_elided && (&tape.items[arg1]).kind.raw() == OP_CONST &&
+        (constant_bits_at_it(tape, arg1) << u32_pair(dscale, 0)) <= u32_pair(2147483647u32, 0);
+    if !const_direct && (&tape.items[arg1]).kind.raw() == OP_CONST { return bw_slot_read_fail(); }
+    if const_direct {
+        let avoid_c = if dreg < X86_REG_NONE { 1u32 << dreg } else { 0u32 };
+        let mbase_c = bw_resolve_slot_base(ec, st, slot_home, avoid_c, true);
+        let cdisp = u32_low(constant_bits_at_it(tape, arg1)) << dscale;
+        if is_u8 {
+            let _ = x86_load_slot_byte(ins, mbase_c, dreg, false, cdisp, 0u32);
+        } else {
+            let _ = x86_mem_base(ins, X86_OP_MOV_RM, dreg, mbase_c, cdisp, wide);
+        }
+        return BwSlotReadResult::{ ok: true; jae_pos: 0u32; done_pos: ins[0]; idx_reg: 0u32 };
+    }
     var idx_src = arg1;
     var idx_disp = 0u32;
     if bounds_elided && (ref_get(st.flags) & BW_ST_FLAG_V3) != 0 {
@@ -4435,16 +4492,8 @@ fn bw_emit_slot_ro_get(ec: &BwEmitCtx, st: &BwRegState, meta: BwSlotReadMeta) ->
             jae_pos = native_jump(ins, X86_JCC_JAE); // jae .slow
         }
     }
-    let mbase = if sreg < 16 {
-        sreg
-    } else {
-        native_count_stack_access(ins, true);
-        let _ = x86_slot(ins, X86_REG_RCX, slot_home, true, true);
-        if (ref_get(st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0 {
-            ref_set(st.clobber_mask, ref_get(st.clobber_mask) | (1u32 << X86_REG_RCX));
-        }
-        X86_REG_RCX
-    };
+    let b_avoid = (1u32 << ireg) | (if dreg < X86_REG_NONE { 1u32 << dreg } else { 0u32 });
+    let mbase = bw_resolve_slot_base(ec, st, slot_home, b_avoid, true);
     if is_u8 {
         let _ = x86_load_slot_byte(ins, mbase, dreg, true, idx_disp, ireg);
     } else {
@@ -4558,16 +4607,9 @@ fn bw_emit_slot_ro_set(ec: &BwEmitCtx, st: &BwRegState, meta: BwSlotWriteMeta) -
         let _ = x86_alu_reg_home(ins, OP_I32_EQ, false, ireg, aux_home);
         jae_pos = native_jump(ins, X86_JCC_JAE); // jae .slow
     }
-    let mbase = if sreg < 16 {
-        sreg
-    } else {
-        native_count_stack_access(ins, true);
-        let _ = x86_slot(ins, X86_REG_RCX, slot_home, true, true);
-        if (ref_get(st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0 {
-            ref_set(st.clobber_mask, ref_get(st.clobber_mask) | (1u32 << X86_REG_RCX));
-        }
-        X86_REG_RCX
-    };
+    let w_avoid = (if !const_direct && ireg < X86_REG_NONE { 1u32 << ireg } else { 0u32 }) |
+        (if !val_is_const_imm && vreg < X86_REG_NONE { 1u32 << vreg } else { 0u32 });
+    let mbase = bw_resolve_slot_base(ec, st, slot_home, w_avoid, bounds_elided);
     if const_direct {
         let cdisp = u32_low(constant_bits_at_it(tape, idx_src)) << dscale;
         if val_is_const_imm {
@@ -10498,6 +10540,15 @@ fn bw_p2_emit_slot_fast(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &BwEm
             bw_rows[a1_wr_rb + BW_F_PLAN] == BW_PLAN_SKIP &&
             (bw_rows[a1_wr_rb + BW_F_AUX] == brow || bw_rows[a1_wr_rb + BW_F_AUX] == U32_MAX);
         let dmulti_wr = dskip_wr && bw_rows[a1_wr_rb + BW_F_AUX] == U32_MAX;
+        if !belide_w {
+            var pfi = 0u32;
+            while pfi < probes.length {
+                let psh = probes[pfi + 3];
+                let pr_cached = bw_find_home_any(bw_st, psh);
+                if pr_cached < X86_REG_NONE { bw_flush_reg(bcode, ins, bw_st, bw_spilled, pr_cached); }
+                pfi = pfi + PROBE_STRIDE;
+            }
+        }
         bw_reset_ins(aux_ins, bcode[1]);
         let ec_l11190 = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
         let wr_res = bw_emit_slot_ro_set(&ec_l11190, bw_st, BwSlotWriteMeta::{
@@ -10899,14 +10950,11 @@ fn bw_p2_emit_slot_alu(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &BwEmi
         }
     }
     let home = probes[pi + 3];
-    let sreg = x86_home_reg(bcode, home);
-    let base = if sreg < X86_REG_NONE {
-        sreg
-    } else {
-        native_count_stack_access(aux_ins, true);
-        let _ = x86_slot(aux_ins, X86_REG_RCX, home, true, true);
-        X86_REG_RCX
-    };
+    let ec_sa = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
+    let sa_avoid = (if !const_direct && ireg < X86_REG_NONE { 1u32 << ireg } else { 0u32 }) |
+        (if oreg < X86_REG_NONE { 1u32 << oreg } else { 0u32 }) |
+        (if dreg < X86_REG_NONE { 1u32 << dreg } else { 0u32 });
+    let base = bw_resolve_slot_base(&ec_sa, bw_st, home, sa_avoid, true);
     var work = dreg;
     if oreg == dreg {
         work = dreg;
@@ -11013,14 +11061,10 @@ fn bw_p2_emit_slot_update(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &Bw
         }
     }
     let home = probes[pi + 3];
-    let sreg = x86_home_reg(bcode, home);
-    let base = if sreg < X86_REG_NONE {
-        sreg
-    } else {
-        native_count_stack_access(aux_ins, true);
-        let _ = x86_slot(aux_ins, X86_REG_RCX, home, true, true);
-        X86_REG_RCX
-    };
+    let ec_su = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
+    let su_avoid = (if !const_direct && ireg < X86_REG_NONE { 1u32 << ireg } else { 0u32 }) |
+        (if !use_imm && rreg < X86_REG_NONE { 1u32 << rreg } else { 0u32 });
+    let base = bw_resolve_slot_base(&ec_su, bw_st, home, su_avoid, true);
     let cdisp = if const_direct { u32_low(constant_bits_at_it(tape, idx_src)) << dscale } else { 0u32 };
     if use_imm {
         if const_direct {
@@ -11247,14 +11291,10 @@ fn bw_p2_emit_slot_cmp_br(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &Bw
         }
     }
     let home = probes[pi + 3];
-    let sreg = x86_home_reg(bcode, home);
-    let base = if sreg < X86_REG_NONE {
-        sreg
-    } else {
-        native_count_stack_access(aux_ins, true);
-        let _ = x86_slot(aux_ins, X86_REG_RCX, home, true, true);
-        X86_REG_RCX
-    };
+    let ec_scb = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
+    let scb_avoid = (if !const_direct && ireg < X86_REG_NONE { 1u32 << ireg } else { 0u32 }) |
+        (if !use_imm && oreg < X86_REG_NONE { 1u32 << oreg } else { 0u32 });
+    let base = bw_resolve_slot_base(&ec_scb, bw_st, home, scb_avoid, true);
     let cdisp = if const_direct { u32_low(constant_bits_at_it(tape, idx_src)) << dscale } else { 0u32 };
     if use_imm {
         let imm_val = u32_low(constant_bits_at_it(tape, other));
@@ -12470,12 +12510,10 @@ fn bw_p2_emit_cmov_store_if(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &
         vreg = X86_REG_RDX;
     }
     let sh = probes[pi + 3];
-    var breg = x86_home_reg(bcode, sh);
-    if breg >= X86_REG_NONE {
-        native_count_stack_access(aux_ins, true);
-        let _ = x86_slot(aux_ins, X86_REG_RCX, sh, true, true);
-        breg = X86_REG_RCX;
-    }
+    let ec_scs = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
+    let scs_avoid = (if ireg < X86_REG_NONE { 1u32 << ireg } else { 0u32 }) |
+        (if vreg < X86_REG_NONE { 1u32 << vreg } else { 0u32 });
+    let breg = bw_resolve_slot_base(&ec_scs, bw_st, sh, scs_avoid, true);
     let is_u8 = !wide && (&tape.items[val]).item_type.raw() == TY_U8;
     if is_u8 {
         let _ = x86_load_slot_byte(aux_ins, breg, 0, true, 0, ireg);
