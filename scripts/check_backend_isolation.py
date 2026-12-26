@@ -62,27 +62,7 @@ LEGACY_SSA_OPT_ALLOWLIST: dict[str, set[str]] = {
 #
 # Adding a new cross-backend reference fails the check; removing one also fails
 # until the stale entry is removed here so the boundary can only tighten.
-LEGACY_CROSS_BACKEND_ALLOWLIST: dict[tuple[str, str], set[str]] = {
-    ("native_rv64.dew", "x86"): {
-        "x86_base_unclobbered",
-        "x86_raw_disp_info",
-    },
-    ("native_aarch64.dew", "x86"): {
-        "x86_bswap32_info",
-        "x86_raw_disp_info",
-        "x86_raw_idx_parts",
-        "x86_raw_idx_scale",
-        "x86_rotate_info",
-        "x86_vgp_crosses_call",
-        "x86_widen_interval_end",
-    },
-    ("native_aarch64.dew", "rv"): {
-        "rv_bitnot_info",
-        "rv_range_cmp_parse",
-        "rv_range_match_pair",
-        "rv_thread_block",
-    },
-}
+LEGACY_CROSS_BACKEND_ALLOWLIST: dict[tuple[str, str], set[str]] = {}
 
 
 def classify_backend_file(filename: str) -> str | None:
