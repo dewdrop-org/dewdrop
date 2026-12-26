@@ -86,11 +86,11 @@ def extract_tape_index_core() -> str:
     lines = src.splitlines()
     end_idx = None
     for i, line in enumerate(lines):
-        if line.startswith("fn tidx_vec_loop_entry_ok("):
+        if line.startswith("fn tidx_vec_loop_entry_ok_it("):
             end_idx = i
             break
     if end_idx is None:
-        raise RuntimeError("Could not locate tidx_vec_loop_entry_ok in self_host/20_midend/tape_index.dew")
+        raise RuntimeError("Could not locate tidx_vec_loop_entry_ok_it in self_host/20_midend/tape_index.dew")
     return "\n".join(lines[:end_idx]) + "\n"
 
 
@@ -114,6 +114,15 @@ def extract_m2r_offset_helpers() -> str:
 UNIT_HARNESS = r"""
 type Words = &Array<U32>
 const VEC_TAPE_STRIDE: U32 = 7
+const TAPE_OP_ALIAS: U32 = 3
+const TAPE_OP_CALL: U32 = 4
+const TAPE_OP_OBJECT_LOAD: U32 = 12
+const TAPE_OP_REGION_COPY: U32 = 47
+const TAPE_OP_NARROW_ALIAS: U32 = 51
+const TAPE_OP_SCALAR_LIMIT: U32 = 64
+const ACTIVE_MEMORY_OP_MASK: U64 = 7701951700992
+const NORM_LINK_MASK2_LOW: U64 = 9252941257856525832u64
+const NORM_LINK_MASK6_LOW: U64 = 1153064728881420320u64
 
 fn module_info(module: Words) -> U32 { module[0] + module[1] }
 fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0u32 }
@@ -128,60 +137,78 @@ fn integer_type(ty: U32) -> Bool {
     ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 ||
     ty == TY_U8 || ty == TY_I8 || ty == TY_U16 || ty == TY_I16
 }
+fn array_element(ty_in: U32) -> U32 {
+    let ty = if ty_in >= TY_REF_BASE { ty_in - TY_REF_BASE } else { ty_in };
+    if ty > 64 && ty <= 77 {
+        let element = ty - 64;
+        return if element >= 8 { 121 + element } else { element };
+    }
+    if ty > 96 && ty <= 109 {
+        let element = ty - 96;
+        return if element >= 8 { 121 + element } else { element };
+    }
+    0
+}
+fn m2r_unalias_raw(tape: &InstructionTape, id_in: U32) -> U32 {
+    var cur = id_in;
+    var steps = 0u32;
+    while steps < 16u32 && cur >= TAPE_FIRST_NODE && cur < tape.len() && (&tape.items[cur]).kind.raw() == OP_ALIAS {
+        cur = (&tape.items[cur]).prop_1;
+        steps = steps + 1u32;
+    }
+    cur
+}
+fn sl_sort_u32(arr: Words, n: U32) -> Unit { let _ = arr; let _ = n; }
+fn binary_instruction(op: U32) -> Bool {
+    if op < 64u32 { return op == OP_OBJECT_STORE || op == OP_GUARD_BOUNDS || op == OP_GUARD_DIV_OVERFLOW || op == OP_SELECT; }
+    if op == 64u32 { return false; }
+    if op < OP_FP_NEG_FIRST {
+        op != OP_I32_EQZ && op != OP_I64_EQZ &&
+            (op < OP_I32_CLZ || op > OP_I32_POPCNT) &&
+            (op < OP_I64_CLZ || op > OP_I64_POPCNT) &&
+            op != OP_F32_ABS
+    } else if op < OP_VEC_FIRST {
+        op != OP_F32_NEG && op != OP_F32_SQRT && op != OP_F64_ABS && op != OP_F64_NEG && op != OP_F64_SQRT &&
+            (op < OP_I64_EXTEND_I32_S || op > OP_F64_REINTERPRET_I64)
+    } else {
+        op == OP_MEM_STORE || (op >= OP_VEC_ADD && op <= OP_VEC_LE)
+    }
+}
 fn is_instruction(op: U32) -> Bool { op >= 4u32 && op != OP_TOMBSTONE && op != OP_DEBUG }
 fn row_index(row: U32) -> U32 { row / TAPE_STRIDE }
-fn x86_xmm_home(tape: Words, row: U32) -> U32 { let _ = tape; let _ = row; 0u32 }
+fn x86_xmm_home_it(tape: &InstructionTape, id: U32) -> Bool { let _ = tape; let _ = id; false }
 fn x86_vec_meta(op: U32) -> Bool { vp_is_meta_op(op) }
-fn count_non_debug_rows(tape: Words, start: U32, stop: U32) -> U32 {
+fn count_non_debug_rows_it(tape: &InstructionTape, start: U32, stop: U32) -> U32 {
     var cnt = 0u32;
-    var r = start;
-    while r < stop {
-        if tape[r] != OP_DEBUG { cnt = cnt + 1u32; }
-        r = r + TAPE_STRIDE;
+    var id = start;
+    while id < stop && id < tape.len() {
+        if (&tape.items[id]).kind.raw() != OP_DEBUG { cnt = cnt + 1u32; }
+        id = id + 1u32;
     }
     cnt
 }
-fn unalias(tape: Words, row_in: U32) -> U32 {
-    var r = row_in;
+fn constant_bits_at_it(tape: &InstructionTape, id: U32) -> U64 {
+    u32_pair((&tape.items[id]).prop_1, (&tape.items[id]).prop_2)
+}
+fn live_move_it(tape: &InstructionTape, mv: U32) -> Bool {
+    mv >= TAPE_FIRST_NODE && mv < tape.len() && (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE && (&tape.items[mv]).prop_6 != 0u32
+}
+fn native_slot_call_is_u8_it(tape: &InstructionTape, id: U32) -> Bool {
+    let args = (&tape.items[id]).prop_2;
+    if args < TAPE_FIRST_NODE || args >= tape.len() { return false; }
+    var owner = (&tape.items[args]).prop_1;
     var steps = 0u32;
-    while steps < 16u32 && r >= TAPE_FIRST_ROW && r < tape.length && tape[r] == OP_ALIAS {
-        r = tape[r + 1];
+    while steps < 16u32 && owner >= TAPE_FIRST_NODE && owner < tape.len() && (&tape.items[owner]).kind.raw() == OP_ALIAS {
+        owner = (&tape.items[owner]).prop_1;
         steps = steps + 1u32;
     }
-    r
-}
-fn constant_bits_at(tape: Words, row: U32) -> U64 {
-    u32_pair(tape[row + 1], tape[row + 2])
-}
-fn live_move(tape: Words, mv: U32) -> Bool {
-    mv >= TAPE_FIRST_ROW && mv < tape.length && tape[mv] == OP_EDGE_MOVE && tape[mv + 6] != 0u32
-}
-fn native_slot_call_is_u8(tape: Words, row: U32) -> Bool {
-    let args = tape[row + 2];
-    if args == 0u32 { return false; }
-    let owner = unalias(tape, tape[args + 1]);
-    let oty = tape[owner + 6];
+    if owner < TAPE_FIRST_NODE || owner >= tape.len() { return false; }
+    let oty = (&tape.items[owner]).item_type.raw();
     oty == (TY_REF_BASE + TY_ARRAY_BASE + TY_U8) || oty == (TY_ARRAY_BASE + TY_U8)
 }
 fn append_zero_words(arr: Words, n: U32) -> Unit {
     var i = 0u32;
     while i < n { arr.push(0u32); i = i + 1u32; }
-}
-fn tidx_push_loop_interval(loops: Words, hdr: U32, lb: U32) -> Unit {
-    var i = 0u32;
-    while i < loops.length {
-        if loops[i] == hdr {
-            if lb > loops[i + 1] { loops[i + 1] = lb; }
-            return;
-        }
-        i = i + 2u32;
-    }
-    loops.push(hdr);
-    loops.push(lb);
-}
-fn tidx_build_loop_nest(loops: Words, n_rows: U32, out: Words) -> Unit {
-    let _ = loops;
-    append_zero_words(out, n_rows);
 }
 extern "rt" {
     fn reset_words(arr: Words, len: U32) -> U32 = "ds_bytes_truncate"
@@ -225,12 +252,42 @@ fn mk_branch(t: Words, cond: U32, t_blk: U32, f_blk: U32) -> U32 {
 
 fn ref_arr_ty(elem_ty: U32) -> U32 { TY_REF_BASE + TY_ARRAY_BASE + elem_ty }
 
+fn vplan_find_leg(vp: Words, hdr_row: U32) -> U32 {
+    vec_plan_find(vp, (hdr_row / TAPE_STRIDE) + 1u32)
+}
+
+fn leg_to_it(t: Words, it: &InstructionTape) -> Unit {
+    let imms: Array<U32> = [];
+    it.from_legacy_words_staged(t, &imms, VERIFY_STAGE_LABELED);
+    var id = TAPE_FIRST_NODE;
+    while id < it.len() {
+        if (&it.items[id]).kind.raw() == OP_PHI && (&it.items[id]).prop_3 == 0u32 {
+            (&it.items[id]).prop_3 = 1u32;
+        }
+        id = id + 1u32;
+    }
+}
+
+fn vec_plan_validate(t: Words, vp: Words, poff: U32, prof: TargetProfile) -> U32 {
+    let it = InstructionTape::new();
+    leg_to_it(t, &it);
+    vec_plan_validate_it(&it, vp, poff, prof)
+}
+
+fn vec_plan_table_validate(t: Words, vp: Words, prof: TargetProfile) -> U32 {
+    let it = InstructionTape::new();
+    leg_to_it(t, &it);
+    vec_plan_table_validate_it(&it, vp, prof)
+}
+
 fn run_plan(t: Words, prof: TargetProfile, vplans: Words) -> U32 {
+    let it = InstructionTape::new();
+    leg_to_it(t, &it);
     let tidx: Array<U32> = [];
-    tape_index_build(t, &tidx);
-    let cnt = vec_loop_plan_build_function(t, &tidx, prof, vplans);
+    tape_index_build_it(&it, &tidx);
+    let cnt = vec_loop_plan_build_function_it(&it, &tidx, prof, vplans);
     if cnt != 0u32 {
-        let err = vec_plan_table_validate(t, vplans, prof);
+        let err = vec_plan_table_validate_it(&it, vplans, prof);
         if err != VPLAN_ERR_OK { return 9000u32 + err; }
     }
     cnt
@@ -349,7 +406,7 @@ fn test_map_all_targets_and_debug() -> U32 {
     // 2. AVX2 -> 1 plan, VPK_MAP_DAG, lanes=8, needs alias check
     let vp_avx: Array<U32> = [];
     if run_plan(&t, p_avx2, &vp_avx) != 1u32 { return 202u32; }
-    let poff = vec_plan_find(&vp_avx, hdr);
+    let poff = vplan_find_leg(&vp_avx, hdr);
     if poff == 0u32 || vp_avx[poff + VPLAN_F_FAMILY] != VPK_MAP_DAG ||
         vp_avx[poff + VPLAN_F_LANES] != 8u32 ||
         (vp_avx[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 ||
@@ -360,22 +417,22 @@ fn test_map_all_targets_and_debug() -> U32 {
     // 3. NEON -> 1 plan, lanes=4
     let vp_arm: Array<U32> = [];
     if run_plan(&t, p_neon, &vp_arm) != 1u32 { return 204u32; }
-    if vp_arm[vec_plan_find(&vp_arm, hdr) + VPLAN_F_LANES] != 4u32 { return 205u32; }
+    if vp_arm[vplan_find_leg(&vp_arm, hdr) + VPLAN_F_LANES] != 4u32 { return 205u32; }
 
     // 4. RVV -> 1 plan, VLA flag set
     let vp_rvv: Array<U32> = [];
     if run_plan(&t, p_rvv, &vp_rvv) != 1u32 { return 206u32; }
-    if (vp_rvv[vec_plan_find(&vp_rvv, hdr) + VPLAN_F_FLAGS] & VPLAN_FLAG_VLA) == 0u32 { return 207u32; }
+    if (vp_rvv[vplan_find_leg(&vp_rvv, hdr) + VPLAN_F_FLAGS] & VPLAN_FLAG_VLA) == 0u32 { return 207u32; }
 
     // 5. Wasm32 SIMD128 -> 1 plan, lanes=4
     let vp_wasm: Array<U32> = [];
     if run_plan(&t, p_wasm, &vp_wasm) != 1u32 { return 208u32; }
-    if vp_wasm[vec_plan_find(&vp_wasm, hdr) + VPLAN_F_LANES] != 4u32 { return 209u32; }
+    if vp_wasm[vplan_find_leg(&vp_wasm, hdr) + VPLAN_F_LANES] != 4u32 { return 209u32; }
 
     // 6. OP_DEBUG invariance: exact same family, scale, lanes, vreg_cnt, stream_cnt, node_cnt, node words, cost
     let vp_dbg: Array<U32> = [];
     if run_plan(&t_dbg, p_avx2, &vp_dbg) != 1u32 { return 210u32; }
-    let dpoff = vec_plan_find(&vp_dbg, hdr_dbg);
+    let dpoff = vplan_find_leg(&vp_dbg, hdr_dbg);
     if dpoff == 0u32 ||
         vp_dbg[dpoff + VPLAN_F_FAMILY] != vp_avx[poff + VPLAN_F_FAMILY] ||
         vp_dbg[dpoff + VPLAN_F_SCALE] != vp_avx[poff + VPLAN_F_SCALE] ||
@@ -398,7 +455,7 @@ fn test_map_all_targets_and_debug() -> U32 {
     // 7. Distinct ref params clears NEEDS_ALIAS_CHECK
     let vp_disj: Array<U32> = [];
     if run_plan(&t_disj, p_avx2, &vp_disj) != 1u32 { return 213u32; }
-    let jpoff = vec_plan_find(&vp_disj, hdr_disj);
+    let jpoff = vplan_find_leg(&vp_disj, hdr_disj);
     if (vp_disj[jpoff + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 { return 214u32; }
     0u32
 }
@@ -489,7 +546,7 @@ fn test_generalized_fft_fill_input() -> U32 {
     // Must generalize cleanly into VPK_MAP_DAG (NOT VPK_IDIOM!) on AVX2, NEON, RVV, AND Wasm32!
     let vp_avx: Array<U32> = [];
     if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp_avx) != 1u32 { return 401u32; }
-    let poff = vec_plan_find(&vp_avx, hdr);
+    let poff = vplan_find_leg(&vp_avx, hdr);
     if vp_avx[poff + VPLAN_F_FAMILY] != VPK_MAP_DAG ||
         (vp_avx[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_SEC_IND) == 0u32 ||
         vp_avx[poff + VPLAN_F_IND_CNT] != 2u32 {
@@ -547,7 +604,7 @@ fn test_reductions_and_gather() -> U32 {
 
     let vp1: Array<U32> = [];
     if run_plan(&t1, target_profile_x86_cfg(true, true, false), &vp1) != 1u32 { return 501u32; }
-    let p1 = vec_plan_find(&vp1, hdr);
+    let p1 = vplan_find_leg(&vp1, hdr);
     if vp1[p1 + VPLAN_F_FAMILY] != VPK_REDUCE_DAG || vp1[p1 + VPLAN_F_ACC_CNT] != 1u32 { return 502u32; }
     let aoff = vp1[p1 + VPLAN_F_ACCS_OFF];
     if (vp1[aoff + 3] & VEC_RED_FLAG_ORDERED) == 0u32 { return 503u32; }
@@ -633,7 +690,7 @@ fn test_pred_reduce_and_idiom() -> U32 {
 
     let vp: Array<U32> = [];
     if run_plan(&t, target_profile_aarch64(), &vp) != 1u32 { return 601u32; }
-    let poff = vec_plan_find(&vp, hdr);
+    let poff = vplan_find_leg(&vp, hdr);
     if vp[poff + VPLAN_F_FAMILY] != VPK_PRED_REDUCE || vp[poff + VPLAN_F_LANES] != 16u32 { return 602u32; }
 
     // 6b. Strided U8 store idiom (`while i <= lim { dst[i] = 1; i += 3 }`) -> VPK_IDIOM
@@ -661,7 +718,7 @@ fn test_pred_reduce_and_idiom() -> U32 {
 
     let vps: Array<U32> = [];
     if run_plan(&ts, target_profile_x86_cfg(true, true, false), &vps) != 1u32 { return 603u32; }
-    let p2 = vec_plan_find(&vps, hdr2);
+    let p2 = vplan_find_leg(&vps, hdr2);
     if vps[p2 + VPLAN_F_FAMILY] != VPK_IDIOM { return 604u32; }
     let n2_off = vps[p2 + VPLAN_F_NODES_OFF];
     if vps[n2_off] != VEC_PLAN_IDIOM || vps[n2_off + 2] != VEC_IDIOM_STRIDED_STORE { return 605u32; }
@@ -729,7 +786,7 @@ fn test_validator_fault_injection() -> U32 {
     let p_avx2 = target_profile_x86_cfg(true, true, false);
     let vp: Array<U32> = [];
     if run_plan(&t, p_avx2, &vp) != 1u32 { return 801u32; }
-    let poff = vec_plan_find(&vp, hdr);
+    let poff = vplan_find_leg(&vp, hdr);
 
     // 8a. Validating AVX2 plan against RV64 scalar -> VPLAN_ERR_TARGET_DISABLED
     if vec_plan_validate(&t, &vp, poff, target_profile_rv64()) != VPLAN_ERR_TARGET_DISABLED { return 802u32; }
@@ -808,13 +865,13 @@ fn test_pred_map() -> U32 {
 
     let vp: Array<U32> = [];
     if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp) != 1u32 { return 901u32; }
-    let poff = vec_plan_find(&vp, hdr);
+    let poff = vplan_find_leg(&vp, hdr);
     if vp[poff + VPLAN_F_FAMILY] != VPK_PRED_MAP { return 902u32; }
     let vp_w: Array<U32> = [];
     if run_plan(&t, target_profile_wasm32(true), &vp_w) != 1u32 { return 903u32; }
     let vp_r: Array<U32> = [];
     if run_plan(&t, target_profile_rv64(), &vp_r) != 1u32 { return 904u32; }
-    let pr_off = vec_plan_find(&vp_r, hdr);
+    let pr_off = vplan_find_leg(&vp_r, hdr);
     if pr_off == 0u32 || vp_r[pr_off + VPLAN_F_FAMILY] != VPK_SKIP_SCAN { return 905u32; }
     let vp_nosimd: Array<U32> = [];
     if run_plan(&t, target_profile_x86_cfg(true, true, true), &vp_nosimd) != 0u32 { return 906u32; }
@@ -854,7 +911,7 @@ fn test_skip_scan() -> U32 {
 
     let vp: Array<U32> = [];
     if run_plan(&t, target_profile_aarch64(), &vp) != 1u32 { return 1001u32; }
-    let poff = vec_plan_find(&vp, hdr);
+    let poff = vplan_find_leg(&vp, hdr);
     if vp[poff + VPLAN_F_FAMILY] != VPK_SKIP_SCAN ||
         (vp[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_REENTRANT) == 0u32 {
         return 1002u32;
@@ -914,12 +971,12 @@ fn test_outer_gemm() -> U32 {
 
     let vp_avx: Array<U32> = [];
     if run_plan(&t, target_profile_x86_cfg(true, true, false), &vp_avx) < 1u32 { return 1101u32; }
-    let poff = vec_plan_find(&vp_avx, hdr_j);
+    let poff = vplan_find_leg(&vp_avx, hdr_j);
     if poff == 0u32 || vp_avx[poff + VPLAN_F_FAMILY] != VPK_OUTER_GEMM { return 1102u32; }
     // On Wasm32 SIMD128 (no FMA), emits unfused BIN(MUL) instead of FMA and passes validation!
     let vp_w: Array<U32> = [];
     if run_plan(&t, target_profile_wasm32(true), &vp_w) < 1u32 { return 1103u32; }
-    if vec_plan_find(&vp_w, hdr_j) == 0u32 { return 1104u32; }
+    if vplan_find_leg(&vp_w, hdr_j) == 0u32 { return 1104u32; }
     // On RV64 scalar, 0 plans!
     let vp_r: Array<U32> = [];
     if run_plan(&t, target_profile_rv64(), &vp_r) != 0u32 { return 1105u32; }
@@ -959,7 +1016,7 @@ fn test_review_hardening() -> U32 {
     t1[hdr1 + 2] = lb1; t1[br1 + 2] = body1; t1[br1 + 6] = ex1;
     let vp1: Array<U32> = [];
     if run_plan(&t1, avx, &vp1) != 1u32 { return 1201u32; }
-    let p1 = vec_plan_find(&vp1, hdr1);
+    let p1 = vplan_find_leg(&vp1, hdr1);
     if (vp1[p1 + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 { return 1202u32; }
 
     // 12b. WAW hazard `a[i] = 1; a[i + 1] = 2` MUST be rejected!
@@ -1096,7 +1153,7 @@ fn test_review_hardening() -> U32 {
     }
 
     // 12g. Hardened validator fault injection: OOB invs_off, WAW write stream, non-imm SHIFT undef a2.
-    let p5 = vec_plan_find(&vp5_avx, hdr5);
+    let p5 = vplan_find_leg(&vp5_avx, hdr5);
     let saved_invs_off = vp5_avx[p5 + VPLAN_F_INVS_OFF];
     let saved_inv_cnt = vp5_avx[p5 + VPLAN_F_INV_CNT];
     vp5_avx[p5 + VPLAN_F_INVS_OFF] = vp5_avx.length;
@@ -1173,10 +1230,10 @@ fn test_review_hardening() -> U32 {
     t6[ne6 + 2] = jb6; t6[ne6 + 4] = jb6;
     let vp6: Array<U32> = [];
     if run_plan(&t6, avx, &vp6) != 1u32 { return 1212u32; }
-    let p6 = vec_plan_find(&vp6, hdr6);
+    let p6 = vplan_find_leg(&vp6, hdr6);
     if vp6[p6 + VPLAN_F_FAMILY] != VPK_PRED_REDUCE { return 1213u32; }
     let inv6_off = vp6[p6 + VPLAN_F_INVS_OFF];
-    if vp6[inv6_off + VINV_F_ROW] != tgt_u64 || (vp6[inv6_off + VINV_F_FLAGS] & 1u32) != 0u32 { return 1214u32; }
+    if vp6[inv6_off + VINV_F_ROW] != (tgt_u64 / TAPE_STRIDE) + 1u32 || (vp6[inv6_off + VINV_F_FLAGS] & 1u32) != 0u32 { return 1214u32; }
     let n6_off = vp6[p6 + VPLAN_F_NODES_OFF];
     if vp6[n6_off + VPLAN_NODE_STRIDE] != VEC_PLAN_SPLAT ||
         ((vp6[n6_off + VPLAN_NODE_STRIDE + 2] >> 20) & 1u32) != 0u32 { return 1215u32; }
@@ -1225,10 +1282,10 @@ fn test_review_hardening() -> U32 {
     t7[ne7 + 2] = jb7; t7[ne7 + 4] = jb7;
     let vp7: Array<U32> = [];
     if run_plan(&t7, avx, &vp7) != 1u32 { return 1217u32; }
-    let p7 = vec_plan_find(&vp7, hdr7);
+    let p7 = vplan_find_leg(&vp7, hdr7);
     if vp7[p7 + VPLAN_F_FAMILY] != VPK_PRED_REDUCE { return 1218u32; }
     let inv7_off = vp7[p7 + VPLAN_F_INVS_OFF];
-    if vp7[inv7_off + VINV_F_ROW] != tgt_fp || (vp7[inv7_off + VINV_F_FLAGS] & 1u32) != 1u32 { return 1219u32; }
+    if vp7[inv7_off + VINV_F_ROW] != (tgt_fp / TAPE_STRIDE) + 1u32 || (vp7[inv7_off + VINV_F_FLAGS] & 1u32) != 1u32 { return 1219u32; }
     let n7_off = vp7[p7 + VPLAN_F_NODES_OFF];
     if vp7[n7_off + VPLAN_NODE_STRIDE] != VEC_PLAN_SPLAT ||
         ((vp7[n7_off + VPLAN_NODE_STRIDE + 2] >> 20) & 1u32) != 1u32 { return 1220u32; }
@@ -1272,8 +1329,16 @@ def run_unit_tests(compiler: Path) -> None:
         obj_file = td_path / "vec_plan_unit.o"
         exe_file = td_path / "vec_plan_unit"
 
+        it_src = (SELF_HOST_DIR / "00_schema" / "instruction_tape.dew").read_text(encoding="utf-8")
+        it_src = it_src.replace(
+            "NodeId::NodeId(rt_unalias_item(&self.items, id.raw()))",
+            "var cur = id.raw(); var st = 0u32; while st < 16u32 && cur >= TAPE_FIRST_NODE && cur < self.items.length && (&self.items[cur]).kind.raw() == OP_ALIAS { cur = (&self.items[cur]).prop_1; st = st + 1u32; } NodeId::NodeId(cur)",
+        )
+        it_file = td_path / "instruction_tape.dew"
+        it_file.write_text(it_src, encoding="utf-8")
         sources = [
             SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew",
+            it_file,
             tidx_file,
             m2r_file,
             tprof_file,
