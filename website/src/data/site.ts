@@ -16,7 +16,7 @@ export const SITE = {
   npmUrl: 'https://www.npmjs.com/package/@dewlang/cli',
   discordUrl: 'https://discord.gg/8UC9CGxBQg',
   kofiUrl: 'https://ko-fi.com/jtenner',
-  licenseName: 'MITNC-1.0 (MIT + NO CLAUDE)',
+  licenseName: 'MIT',
   licenseUrl: 'https://github.com/jtenner/dewdrop/blob/master/LICENSE',
 } as const;
 

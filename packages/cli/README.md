@@ -70,4 +70,4 @@ For full native executable linking, `dew test`, `dew bench`, `dewpkg`, and nativ
 
 ## License
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/dewdrop-org/dewdrop/blob/master/LICENSE) (bundled as `LICENSE` in the published npm package).
+Licensed under the [MIT License](https://github.com/dewdrop-org/dewdrop/blob/master/LICENSE) (bundled as `LICENSE` in the published npm package).

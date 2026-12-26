@@ -63,9 +63,7 @@ Dewdrop ships **`dewbug`** (`dewbug/`), a 100% self-hosted zero-libc Dew-native 
 
 ## License
 
-Dewdrop is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC, which receives no rights to use, train on, evaluate on, or distribute this work.
-
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+Dewdrop is licensed under the [MIT License](LICENSE).
 
 If you fork or redistribute the Dewdrop compiler or toolchain, we appreciate (not required) a visible credit linking back to this repository:
 
