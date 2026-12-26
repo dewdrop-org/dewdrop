@@ -12116,12 +12116,135 @@ fn native_len_unwrap_arr_root(tape: Words, row_in: U32) -> U32 {
 // Eliminate redundant `SVC_*_LEN*` calls and identical `OP_GUARD_TRUE` length checks
 // dominated by the entry block when the target array/view length is provably immutable
 // across the function (unlocking inner-loop auto-vectorization after inlining guarded helpers).
-fn native_elim_redundant_len_guards(tape: Words, module: Words) -> Unit {
+local fn native_len_guard_implied(cop: U32, c_val: U64, is_lhs_len: Bool, min_len: U32) -> Bool {
+    returns(r => !r || cop == OP_I32_GE_U || cop == OP_I32_GT_U || cop == OP_I32_LE_U || cop == OP_I32_LT_U || cop == OP_I32_NE)
+    let ml = u32_pair(min_len, 0u32);
+    if is_lhs_len {
+        if cop == OP_I32_GE_U { return c_val <= ml; }
+        if cop == OP_I32_GT_U { return c_val < ml; }
+        if cop == OP_I32_NE { return c_val < ml; }
+        return false;
+    }
+    if cop == OP_I32_LE_U { return c_val <= ml; }
+    if cop == OP_I32_LT_U { return c_val < ml; }
+    if cop == OP_I32_NE { return c_val < ml; }
+    false
+}
+
+local fn native_len_svc_matches_param_width(module: Words, param_ty: U32, svc: U32) -> Bool {
+    let is_l = native_len_svc_is_len(svc);
+    if !is_l { return false; }
+    prove is_l;
+    if !array_view(param_ty) && !owned_array(param_ty) { return false; }
+    let elem = array_element_in(module, param_ty);
+    let wide_elem = is_wide(repr_type(module, elem));
+    let wide_svc = svc == SVC_VIEW_LEN64 || svc == SVC_ARRAY_LEN64;
+    wide_elem == wide_svc
+}
+
+local fn native_len_tombstone_dead_cmps(tape: Words, dead_cmps: Words, dead_lens: Words, result: U32) -> Unit {
+    let end = tape.length;
+    let n_dc = dead_cmps.length;
+    if n_dc == 0u32 { return; }
+    if end < TAPE_FIRST_ROW { return; }
+    let cmp_used_buf: Array<U32> = [];
+    let len_used_buf: Array<U32> = [];
+    let cmp_used = &cmp_used_buf;
+    let len_used = &len_used_buf;
+    var di = 0u32;
+    while di < n_dc {
+        invariant di <= n_dc
+        decreases n_dc - di
+        cmp_used.push(if dead_cmps[di] == result { 1u32 } else { 0u32 });
+        len_used.push(if dead_lens[di] == result { 1u32 } else { 0u32 });
+        di = di + 1u32;
+    }
+    var rs = TAPE_FIRST_ROW;
+    while end - rs >= TAPE_STRIDE {
+        invariant rs <= end
+        decreases end - rs
+        let next_rs = rs + TAPE_STRIDE;
+        let sop = tape[rs];
+        if sop != OP_TOMBSTONE && sop != OP_CONST && sop != OP_PARAM && sop != OP_BLOCK && sop != OP_DEBUG {
+            var is_dc = false;
+            var dci = 0u32;
+            while dci < n_dc {
+                invariant dci <= n_dc
+                decreases n_dc - dci
+                if dead_cmps[dci] == rs { is_dc = true; break; }
+                dci = dci + 1u32;
+            }
+            let lmask = if sop == OP_BOOL_PROOF { 2u32 }
+                else if op_is_fma(sop) { 14u32 }
+                else if sop == OP_ARG_LINK || sop == OP_EDGE_MOVE { 2u32 }
+                else if sop == OP_SELECT { 38u32 }
+                else { cached_link_mask(sop) };
+            var f = 1u32;
+            while f <= 6u32 {
+                invariant f <= 7u32
+                decreases 7u32 - f
+                if (lmask & (1u32 << f)) != 0u32 {
+                    let v = tape[rs + f];
+                    if v >= TAPE_FIRST_ROW && v < end && (v % TAPE_STRIDE) == 0u32 {
+                        let u = unalias(tape, v);
+                        var k = 0u32;
+                        while k < n_dc {
+                            invariant k <= n_dc
+                            decreases n_dc - k
+                            if u == dead_cmps[k] { cmp_used[k] = 1u32; }
+                            if !is_dc && u == dead_lens[k] { len_used[k] = 1u32; }
+                            k = k + 1u32;
+                        }
+                    }
+                }
+                f = f + 1u32;
+            }
+        }
+        rs = next_rs;
+    }
+    di = 0u32;
+    while di < n_dc {
+        invariant di <= n_dc
+        decreases n_dc - di
+        if cmp_used[di] != 0u32 {
+            let keep_lr = dead_lens[di];
+            var kj = 0u32;
+            while kj < n_dc {
+                invariant kj <= n_dc
+                decreases n_dc - kj
+                if dead_lens[kj] == keep_lr { len_used[kj] = 1u32; }
+                kj = kj + 1u32;
+            }
+        }
+        di = di + 1u32;
+    }
+    di = 0u32;
+    while di < n_dc {
+        invariant di <= n_dc
+        decreases n_dc - di
+        if cmp_used[di] == 0u32 && dead_cmps[di] != tape[5] {
+            let cr_dead = dead_cmps[di];
+            tape[cr_dead] = OP_TOMBSTONE;
+            tape[cr_dead + 1] = 0u32; tape[cr_dead + 2] = 0u32; tape[cr_dead + 3] = 0u32;
+            tape[cr_dead + 4] = 0u32; tape[cr_dead + 5] = 0u32; tape[cr_dead + 6] = 0u32;
+            if len_used[di] == 0u32 && dead_lens[di] != tape[5] {
+                let lr_dead = dead_lens[di];
+                tape[lr_dead] = OP_TOMBSTONE;
+                tape[lr_dead + 1] = 0u32; tape[lr_dead + 2] = 0u32; tape[lr_dead + 3] = 0u32;
+                tape[lr_dead + 4] = 0u32; tape[lr_dead + 5] = 0u32; tape[lr_dead + 6] = 0u32;
+            }
+        }
+        di = di + 1u32;
+    }
+}
+
+fn native_elim_redundant_len_guards(tape: Words, module: Words, fn_row: U32, result: U32) -> Unit {
     if debug_tape_preserved(tape) { return; }
     let end = tape.length;
     if end < TAPE_FIRST_ROW + 28u32 { return; }
 
-    // 1. Collect entry-block `len_r = SVC_*_LEN*(arr)` calls (up to first CFG transfer/block).
+    // 1. Collect entry-block `len_r = SVC_*_LEN*(arr)` calls (up to first CFG transfer/block)
+    // and caller-enforced `tag == 0` minimum-length facts from `guard_entry_for_unchecked`.
     let arrs_buf: Array<U32> = [];
     let roots_buf: Array<U32> = [];
     let lens_buf: Array<U32> = [];
@@ -12135,6 +12258,58 @@ fn native_elim_redundant_len_guards(tape: Words, module: Words) -> Unit {
     // Entry-block guards: stride 4: [arr_idx, cmp_op, rhs_const_row, is_lhs_len]
     let g_buf: Array<U32> = [];
     let guards = &g_buf;
+    // Caller-enforced parameter minimum lengths: stride 2: [arr_idx, min_len]
+    let fn_mg_buf: Array<U32> = [];
+    let fn_min_guards = &fn_mg_buf;
+
+    if fn_row != 0u32 && omitted_parameters(module, fn_row) == 0u32 {
+        let gentry = guard_entry_for_unchecked(module, fn_row);
+        if gentry != 0u32 && module[gentry + MOD_FN_BODY_END] != 0u32 {
+            let prows_buf: Array<U32> = [];
+            let prows = &prows_buf;
+            let entry_row = tape[5];
+            var pscan = TAPE_FIRST_ROW;
+            while pscan < entry_row && end - pscan >= TAPE_STRIDE {
+                if tape[pscan] == OP_PARAM {
+                    let ord = tape[pscan + 1];
+                    if ord < 64u32 {
+                        while prows.length <= ord { prows.push(0u32); }
+                        prows[ord] = pscan;
+                    }
+                }
+                pscan = pscan + TAPE_STRIDE;
+            }
+            var fact = module[gentry + GUARD_ENTRY_FACTS];
+            while fact != 0u32 {
+                let key = module[fact + GUARD_FACT_KEY];
+                let val = module[fact + GUARD_FACT_VAL];
+                let tag = key >> 29;
+                let ord = key & GUARD_PARAM_ORD_MASK;
+                if tag == 0u32 && val != 0u32 && ord < prows.length && prows[ord] != 0u32 && arrs.length < 16u32 {
+                    let prow = prows[ord];
+                    let na = arrs.length;
+                    var found = na;
+                    var i = 0u32;
+                    while i < na {
+                        invariant i <= na
+                        decreases na - i
+                        if arrs[i] == prow && svcs[i] == 0u32 { found = i; break; }
+                        i = i + 1u32;
+                    }
+                    if found == na {
+                        arrs.push(prow);
+                        roots.push(prow);
+                        lens.push(0u32);
+                        svcs.push(0u32);
+                        mutated.push(0u32);
+                    }
+                    fn_min_guards.push(found);
+                    fn_min_guards.push(val);
+                }
+                fact = module[fact + GUARD_FACT_NEXT];
+            }
+        }
+    }
 
     var entry_end = end;
     var r = TAPE_FIRST_ROW;
@@ -12183,13 +12358,15 @@ fn native_elim_redundant_len_guards(tape: Words, module: Words) -> Unit {
                     while i < nl {
                         invariant i <= nl
                         decreases nl - i
-                        if cl == lens[i] && cr >= TAPE_FIRST_ROW && cr < cmp && tape[cr] == OP_CONST {
-                            guards.push(i); guards.push(cop); guards.push(cr); guards.push(1u32);
-                            break;
-                        }
-                        if cr == lens[i] && cl >= TAPE_FIRST_ROW && cl < cmp && tape[cl] == OP_CONST {
-                            guards.push(i); guards.push(cop); guards.push(cl); guards.push(0u32);
-                            break;
+                        if lens[i] != 0u32 {
+                            if cl == lens[i] && cr >= TAPE_FIRST_ROW && cr < cmp && tape[cr] == OP_CONST {
+                                guards.push(i); guards.push(cop); guards.push(cr); guards.push(1u32);
+                                break;
+                            }
+                            if cr == lens[i] && cl >= TAPE_FIRST_ROW && cl < cmp && tape[cl] == OP_CONST {
+                                guards.push(i); guards.push(cop); guards.push(cl); guards.push(0u32);
+                                break;
+                            }
                         }
                         i = i + 1u32;
                     }
@@ -12328,16 +12505,21 @@ fn native_elim_redundant_len_guards(tape: Words, module: Words) -> Unit {
         }
     }
 
-    // 3. Alias redundant subsequent `SVC_*_LEN*` calls and tombstone identical `OP_GUARD_TRUE` checks.
+    // 3. Alias redundant subsequent `SVC_*_LEN*` calls and tombstone redundant `OP_GUARD_TRUE` checks.
     var aliased_any = false;
+    let n_fn_mg = fn_min_guards.length;
+    let dead_cmp_buf: Array<U32> = [];
+    let dead_len_buf: Array<U32> = [];
+    let dead_cmps = &dead_cmp_buf;
+    let dead_lens = &dead_len_buf;
     if entry_end > end { return; }
-    var r3 = entry_end;
+    var r3 = if n_fn_mg != 0u32 { TAPE_FIRST_ROW } else { entry_end };
     while end - r3 >= TAPE_STRIDE {
         invariant r3 <= end
         decreases end - r3
         let next_r3 = r3 + TAPE_STRIDE;
         let op = tape[r3];
-        if op == OP_RUNTIME_CALL {
+        if op == OP_RUNTIME_CALL && r3 >= entry_end {
             let svc = tape[r3 + 1] & RUNTIME_SVC_MASK;
             let al = tape[r3 + 2];
             if native_len_svc_is_len(svc) && al >= TAPE_FIRST_ROW && al < r3 && tape[al] == OP_ARG_LINK {
@@ -12346,7 +12528,7 @@ fn native_elim_redundant_len_guards(tape: Words, module: Words) -> Unit {
                 while i < n_arrs {
                     invariant i <= n_arrs
                     decreases n_arrs - i
-                    if mutated[i] == 0u32 && arrs[i] == arr && svcs[i] == svc {
+                    if mutated[i] == 0u32 && lens[i] != 0u32 && arrs[i] == arr && svcs[i] == svc {
                         tape[r3] = OP_ALIAS;
                         tape[r3 + 1] = lens[i];
                         tape[r3 + 2] = 0u32;
@@ -12359,43 +12541,90 @@ fn native_elim_redundant_len_guards(tape: Words, module: Words) -> Unit {
                     i = i + 1u32;
                 }
             }
-        } else if op == OP_GUARD_TRUE && n_guards != 0u32 {
+        } else if op == OP_GUARD_TRUE && (n_guards != 0u32 || n_fn_mg != 0u32) {
             let cmp = unalias(tape, tape[r3 + 1]);
             if cmp >= TAPE_FIRST_ROW && cmp < r3 {
                 let cop = tape[cmp];
                 if cop >= OP_I32_EQ && cop <= OP_I32_GE_U {
                     let cl = unalias(tape, tape[cmp + 1]);
                     let cr = unalias(tape, tape[cmp + 2]);
-                    var gi = 0u32;
-                    while n_guards - gi >= 4u32 {
-                        invariant gi <= n_guards
-                        decreases n_guards - gi
-                        let ai = guards[gi];
-                        if mutated[ai] == 0u32 && guards[gi + 1] == cop {
-                            let c_row = guards[gi + 2];
-                            let c_bits = constant_bits_at(tape, c_row);
-                            let is_lhs = guards[gi + 3] != 0u32;
-                            if is_lhs && cl == lens[ai] && cr >= TAPE_FIRST_ROW && cr < cmp &&
-                                tape[cr] == OP_CONST && constant_bits_at(tape, cr) == c_bits {
-                                tape[r3] = OP_TOMBSTONE;
-                                tape[r3 + 1] = 0u32; tape[r3 + 2] = 0u32; tape[r3 + 3] = 0u32;
-                                tape[r3 + 4] = 0u32; tape[r3 + 5] = 0u32; tape[r3 + 6] = 0u32;
-                                break;
+                    var killed_guard = false;
+                    if r3 >= entry_end && n_guards != 0u32 {
+                        var gi = 0u32;
+                        while n_guards - gi >= 4u32 {
+                            invariant gi <= n_guards
+                            decreases n_guards - gi
+                            let ai = guards[gi];
+                            if mutated[ai] == 0u32 && guards[gi + 1] == cop {
+                                let c_row = guards[gi + 2];
+                                let c_bits = constant_bits_at(tape, c_row);
+                                let is_lhs = guards[gi + 3] != 0u32;
+                                if is_lhs && cl == lens[ai] && cr >= TAPE_FIRST_ROW && cr < cmp &&
+                                    tape[cr] == OP_CONST && constant_bits_at(tape, cr) == c_bits {
+                                    killed_guard = true;
+                                    break;
+                                }
+                                if !is_lhs && cr == lens[ai] && cl >= TAPE_FIRST_ROW && cl < cmp &&
+                                    tape[cl] == OP_CONST && constant_bits_at(tape, cl) == c_bits {
+                                    killed_guard = true;
+                                    break;
+                                }
                             }
-                            if !is_lhs && cr == lens[ai] && cl >= TAPE_FIRST_ROW && cl < cmp &&
-                                tape[cl] == OP_CONST && constant_bits_at(tape, cl) == c_bits {
-                                tape[r3] = OP_TOMBSTONE;
-                                tape[r3 + 1] = 0u32; tape[r3 + 2] = 0u32; tape[r3 + 3] = 0u32;
-                                tape[r3 + 4] = 0u32; tape[r3 + 5] = 0u32; tape[r3 + 6] = 0u32;
-                                break;
+                            gi = gi + 4u32;
+                        }
+                    }
+                    var cand_len_r = 0u32;
+                    if !killed_guard && n_fn_mg != 0u32 {
+                        var len_r = 0u32;
+                        var c_row = 0u32;
+                        var is_lhs_len = false;
+                        if cl >= TAPE_FIRST_ROW && cl < cmp && tape[cl] == OP_RUNTIME_CALL &&
+                            cr >= TAPE_FIRST_ROW && cr < cmp && tape[cr] == OP_CONST {
+                            len_r = cl; c_row = cr; is_lhs_len = true;
+                        } else if cr >= TAPE_FIRST_ROW && cr < cmp && tape[cr] == OP_RUNTIME_CALL &&
+                            cl >= TAPE_FIRST_ROW && cl < cmp && tape[cl] == OP_CONST {
+                            len_r = cr; c_row = cl; is_lhs_len = false;
+                        }
+                        if len_r != 0u32 {
+                            let lsvc = tape[len_r + 1] & RUNTIME_SVC_MASK;
+                            let lal = tape[len_r + 2];
+                            if native_len_svc_is_len(lsvc) && lal >= TAPE_FIRST_ROW && lal < len_r && tape[lal] == OP_ARG_LINK {
+                                let larr = unalias(tape, tape[lal + 1]);
+                                let c_val = constant_bits_at(tape, c_row);
+                                var fi = 0u32;
+                                while n_fn_mg - fi >= 2u32 {
+                                    invariant fi <= n_fn_mg
+                                    decreases n_fn_mg - fi
+                                    let ai = fn_min_guards[fi];
+                                    let min_len = fn_min_guards[fi + 1];
+                                    if mutated[ai] == 0u32 && arrs[ai] == larr &&
+                                        native_len_svc_matches_param_width(module, tape[larr + 6], lsvc) &&
+                                        native_len_guard_implied(cop, c_val, is_lhs_len, min_len) {
+                                        killed_guard = true;
+                                        cand_len_r = len_r;
+                                        break;
+                                    }
+                                    fi = fi + 2u32;
+                                }
                             }
                         }
-                        gi = gi + 4u32;
+                    }
+                    if killed_guard {
+                        tape[r3] = OP_TOMBSTONE;
+                        tape[r3 + 1] = 0u32; tape[r3 + 2] = 0u32; tape[r3 + 3] = 0u32;
+                        tape[r3 + 4] = 0u32; tape[r3 + 5] = 0u32; tape[r3 + 6] = 0u32;
+                        if cand_len_r != 0u32 && dead_cmps.length < 32u32 {
+                            dead_cmps.push(cmp);
+                            dead_lens.push(cand_len_r);
+                        }
                     }
                 }
             }
         }
         r3 = next_r3;
+    }
+    if dead_cmps.length != 0u32 {
+        native_len_tombstone_dead_cmps(tape, dead_cmps, dead_lens, result);
     }
     if aliased_any {
         var r4 = entry_end;
@@ -13839,7 +14068,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile, modu
         if tape.length != sm_len0 { dirty = dirty | ME_DIRTY_ARITH; }
     }
     if (feats & ME_FEAT_LEN_SVC) != 0u32 {
-        native_elim_redundant_len_guards(tape, module);
+        native_elim_redundant_len_guards(tape, module, fn_row, result);
     }
     if (feats & ME_FEAT_VEC) != 0u32 {
         native_fold_vec_shifts(tape, result);
