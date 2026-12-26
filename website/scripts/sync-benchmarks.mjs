@@ -416,11 +416,26 @@ function parseMsCell(text) {
   return m ? Number(parseFloat(m[1]).toFixed(2)) : null;
 }
 
+function parseMiBCell(text) {
+  const s = text.trim();
+  if (!s || s === '—' || s === '-') return null;
+  const m = s.match(/([0-9]+(?:\.[0-9]+)?)\s*MiB/i);
+  return m ? Number(parseFloat(m[1]).toFixed(1)) : null;
+}
+
+function parseKiBCell(text) {
+  const s = text.trim();
+  if (!s || s === '—' || s === '-') return null;
+  const m = s.match(/([0-9]+(?:\.[0-9]+)?)\s*KiB/i);
+  return m ? Number(parseFloat(m[1]).toFixed(1)) : null;
+}
+
 function loadCliSummary(meta) {
   const jsonPath = path.join(buildBenchDir, 'cli', 'cli_results.json');
   const mdPath = path.join(benchDir, 'cli', 'RESULTS.md');
   const raw = loadJsonIfFresh(jsonPath, mdPath);
   const rows = [];
+  const builds = [];
   let corpus = 'cli-suite-corpus-v3';
   let runs = 7;
   let cpu = 4;
@@ -436,10 +451,22 @@ function loadCliSummary(meta) {
           .reduce((acc, v) => acc + Number(v.compile_ms || 0), 0)
           .toFixed(1),
       );
+      for (const [tool, b] of Object.entries(raw.dew_builds)) {
+        builds.push({
+          tool,
+          name: `dw${tool}`,
+          compileMs: Number(Number(b.compile_ms || 0).toFixed(1)),
+          binaryKiB: Number((Number(b.binary_bytes || 0) / 1024).toFixed(1)),
+        });
+      }
     }
     const BLOOD_CLI_TOOLS = new Set([
       'bgrep', 'bfd', 'bjq', 'bdiff', 'bwc', 'bsed', 'bsort', 'bdu', 'bhash', 'bawk',
     ]);
+    const rssMiB = (tm, name) =>
+      name && tm[name] && tm[name].rss_kib != null
+        ? Number((Number(tm[name].rss_kib) / 1024).toFixed(1))
+        : null;
     for (const w of raw.workloads || []) {
       const tm = w.timings || {};
       const names = Object.keys(w.parity || {});
@@ -464,21 +491,41 @@ function loadCliSummary(meta) {
         id: w.id,
         rivalName: ref,
         rivalMs: ref && tm[ref] ? tm[ref].median_ms : null,
+        rivalRssMiB: rssMiB(tm, ref),
         dewName: dw,
         dewMs: dw && tm[dw] ? tm[dw].median_ms : null,
+        dewRssMiB: rssMiB(tm, dw),
         bloodName: bl,
         bloodMs: bl && tm[bl] ? tm[bl].median_ms : null,
-        ultraName: ul,
+        bloodRssMiB: rssMiB(tm, bl),
+        ultraName: ul && tm[ul] ? ul : null,
         ultraMs: ul && tm[ul] ? tm[ul].median_ms : null,
-        kujoName: kj,
+        ultraRssMiB: rssMiB(tm, ul),
+        kujoName: kj && tm[kj] ? kj : null,
         kujoMs: kj && tm[kj] ? tm[kj].median_ms : null,
-        kovaName: kv,
+        kujoRssMiB: rssMiB(tm, kj),
+        kovaName: kv && tm[kv] ? kv : null,
         kovaMs: kv && tm[kv] ? tm[kv].median_ms : null,
+        kovaRssMiB: rssMiB(tm, kv),
       });
     }
   } else if (fs.existsSync(mdPath)) {
     const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
+    let section = 'timing';
+    const byKey = new Map();
     for (const line of lines) {
+      if (line.startsWith('## Peak RSS')) {
+        section = 'rss';
+        continue;
+      }
+      if (line.startsWith('## Dewdrop Build')) {
+        section = 'build';
+        continue;
+      }
+      if (line.startsWith('## ')) {
+        section = 'other';
+        continue;
+      }
       const mCorp = line.match(/Corpus:\s*`([^`]+)`.*Runs:\s*`(\d+)`.*CPU\s*`(\d+)`/);
       if (mCorp) {
         corpus = mCorp[1];
@@ -489,30 +536,65 @@ function loadCliSummary(meta) {
       if (mBuild) totalBuildMs = Number(parseFloat(mBuild[1]).toFixed(1));
       if (!line.startsWith('|')) continue;
       const cols = splitMdRow(line);
-      if (cols[0] === 'Lane' || cols.every((c) => /^:?-+:?$/.test(c))) continue;
-      const tool = cols[0].replace(/`/g, '');
-      const id = cols[1].replace(/`/g, '');
-      const mRival = (cols[2] || '').match(/([0-9.]+)\s*ms\s*\(([^)]+)\)/);
-      const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
-      const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
-      const kujoCol = cols.length >= 9 ? parseMsCell(cols[6] || '') : null;
-      const kovaCol = cols.length >= 10 ? parseMsCell(cols[7] || '') : null;
-      rows.push({
-        tool,
-        id,
-        rivalName,
-        rivalMs,
-        dewName: `dw${tool}`,
-        dewMs: parseMsCell(cols[3] || ''),
-        bloodName: `b${tool}`,
-        bloodMs: parseMsCell(cols[4] || ''),
-        ultraName: parseMsCell(cols[5] || '') != null ? `ultra${tool}` : null,
-        ultraMs: parseMsCell(cols[5] || ''),
-        kujoName: kujoCol != null ? `kujo-${tool === 'grep' ? 'rg' : tool}` : null,
-        kujoMs: kujoCol,
-        kovaName: kovaCol != null ? `k${tool}` : null,
-        kovaMs: kovaCol,
-      });
+      if (cols[0] === 'Lane' || cols[0] === 'Tool' || cols.every((c) => /^:?-+:?$/.test(c))) continue;
+      if (section === 'timing') {
+        const tool = cols[0].replace(/`/g, '');
+        const id = cols[1].replace(/`/g, '');
+        const mRival = (cols[2] || '').match(/([0-9.]+)\s*ms\s*\(([^)]+)\)/);
+        const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
+        const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
+        const kujoCol = cols.length >= 9 ? parseMsCell(cols[6] || '') : null;
+        const kovaCol = cols.length >= 10 ? parseMsCell(cols[7] || '') : null;
+        const row = {
+          tool,
+          id,
+          rivalName,
+          rivalMs,
+          rivalRssMiB: null,
+          dewName: `dw${tool}`,
+          dewMs: parseMsCell(cols[3] || ''),
+          dewRssMiB: null,
+          bloodName: `b${tool}`,
+          bloodMs: parseMsCell(cols[4] || ''),
+          bloodRssMiB: null,
+          ultraName: parseMsCell(cols[5] || '') != null ? `ultra${tool === 'fd' ? 'find' : tool === 'hash' ? 'shasum' : tool}` : null,
+          ultraMs: parseMsCell(cols[5] || ''),
+          ultraRssMiB: null,
+          kujoName: kujoCol != null ? `kujo-${tool === 'grep' ? 'rg' : tool}` : null,
+          kujoMs: kujoCol,
+          kujoRssMiB: null,
+          kovaName: kovaCol != null ? `k${tool}` : null,
+          kovaMs: kovaCol,
+          kovaRssMiB: null,
+        };
+        rows.push(row);
+        byKey.set(`${tool}/${id}`, row);
+      } else if (section === 'rss') {
+        const tool = cols[0].replace(/`/g, '');
+        const id = cols[1].replace(/`/g, '');
+        const row = byKey.get(`${tool}/${id}`);
+        if (row) {
+          row.rivalRssMiB = parseMiBCell(cols[2] || '');
+          row.dewRssMiB = parseMiBCell(cols[3] || '');
+          row.bloodRssMiB = parseMiBCell(cols[4] || '');
+          row.ultraRssMiB = parseMiBCell(cols[5] || '');
+          row.kujoRssMiB = parseMiBCell(cols[6] || '');
+          row.kovaRssMiB = parseMiBCell(cols[7] || '');
+        }
+      } else if (section === 'build') {
+        const tool = cols[0].replace(/`/g, '');
+        const name = cols[1].replace(/`/g, '');
+        const compileMs = parseMsCell(cols[2] || '');
+        const binaryKiB = parseKiBCell(cols[3] || '');
+        if (tool && compileMs != null && binaryKiB != null) {
+          builds.push({
+            tool,
+            name,
+            compileMs: Number(compileMs.toFixed(1)),
+            binaryKiB: Number(binaryKiB.toFixed(1)),
+          });
+        }
+      }
     }
   } else {
     return null;
@@ -520,10 +602,14 @@ function loadCliSummary(meta) {
 
   const ratiosRival = [];
   const ratiosBlood = [];
+  const ratiosKova = [];
   let dewBeatsRival = 0;
   let rivalTotal = 0;
   let dewBeatsBlood = 0;
   let bloodTotal = 0;
+  let dewBeatsKova = 0;
+  let kovaTotal = 0;
+  const rssBuckets = { dew: [], rival: [], blood: [], ultra: [], kujo: [], kova: [] };
   for (const r of rows) {
     if (r.dewMs && r.rivalMs) {
       rivalTotal += 1;
@@ -535,7 +621,22 @@ function loadCliSummary(meta) {
       ratiosBlood.push(r.dewMs / r.bloodMs);
       if (r.dewMs < r.bloodMs) dewBeatsBlood += 1;
     }
+    if (r.dewMs && r.kovaMs) {
+      kovaTotal += 1;
+      ratiosKova.push(r.dewMs / r.kovaMs);
+      if (r.dewMs < r.kovaMs) dewBeatsKova += 1;
+    }
+    if (r.dewRssMiB != null) rssBuckets.dew.push(r.dewRssMiB);
+    if (r.rivalRssMiB != null) rssBuckets.rival.push(r.rivalRssMiB);
+    if (r.bloodRssMiB != null) rssBuckets.blood.push(r.bloodRssMiB);
+    if (r.ultraRssMiB != null) rssBuckets.ultra.push(r.ultraRssMiB);
+    if (r.kujoRssMiB != null) rssBuckets.kujo.push(r.kujoRssMiB);
+    if (r.kovaRssMiB != null) rssBuckets.kova.push(r.kovaRssMiB);
   }
+  const med1 = (arr) => {
+    const m = median(arr);
+    return m != null ? Number(m.toFixed(1)) : null;
+  };
 
   return {
     corpus,
@@ -549,6 +650,18 @@ function loadCliSummary(meta) {
     dewVsBloodGeomean: geomean(ratiosBlood),
     dewBeatsBlood,
     bloodTotal,
+    dewVsKovaGeomean: geomean(ratiosKova),
+    dewBeatsKova,
+    kovaTotal,
+    medianRssMiB: {
+      dew: med1(rssBuckets.dew),
+      rival: med1(rssBuckets.rival),
+      blood: med1(rssBuckets.blood),
+      ultra: med1(rssBuckets.ultra),
+      kujo: med1(rssBuckets.kujo),
+      kova: med1(rssBuckets.kova),
+    },
+    builds,
     workloads: rows,
   };
 }
@@ -856,16 +969,29 @@ export interface CliBenchWorkload {
   id: string;
   rivalName: string | null;
   rivalMs: number | null;
+  rivalRssMiB: number | null;
   dewName: string | null;
   dewMs: number | null;
+  dewRssMiB: number | null;
   bloodName: string | null;
   bloodMs: number | null;
+  bloodRssMiB: number | null;
   ultraName: string | null;
   ultraMs: number | null;
+  ultraRssMiB: number | null;
   kujoName: string | null;
   kujoMs: number | null;
+  kujoRssMiB: number | null;
   kovaName: string | null;
   kovaMs: number | null;
+  kovaRssMiB: number | null;
+}
+
+export interface CliBenchBuild {
+  tool: string;
+  name: string;
+  compileMs: number;
+  binaryKiB: number;
 }
 
 export interface CliBenchSummary {
@@ -880,6 +1006,18 @@ export interface CliBenchSummary {
   dewVsBloodGeomean: number | null;
   dewBeatsBlood: number;
   bloodTotal: number;
+  dewVsKovaGeomean: number | null;
+  dewBeatsKova: number;
+  kovaTotal: number;
+  medianRssMiB: {
+    dew: number | null;
+    rival: number | null;
+    blood: number | null;
+    ultra: number | null;
+    kujo: number | null;
+    kova: number | null;
+  };
+  builds: CliBenchBuild[];
   workloads: CliBenchWorkload[];
 }
 

@@ -657,6 +657,66 @@ def run_once(argv: list[str], env: dict[str, str], pin_prefix: list[str], measur
     return res.returncode, ms, None
 
 
+def render_results_markdown(results: dict) -> str:
+    corpus = results.get("corpus", CORPUS_VERSION)
+    runs = results.get("runs", 7)
+    cpu = results.get("cpu")
+    dew_builds = results.get("dew_builds") or {}
+    total_build_ms = round(sum(float(v.get("compile_ms", 0.0)) for v in dew_builds.values()), 1)
+    lines = [
+        "# Dewdrop CLI Tools Benchmark Results",
+        "",
+        f"Corpus: `{corpus}` · Runs: `{runs}` (pinned CPU `{cpu}`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `{total_build_ms:.1f} ms`.",
+        "",
+        "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Kova (`kjq`) | Dew / Rival | Dew / Blood |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    rss_lines = [
+        "",
+        "## Peak RSS (MiB)",
+        "",
+        "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Kova (`kjq`) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for w in results.get("workloads", []):
+        tm = w.get("timings") or {}
+        if not tm:
+            continue
+        parity = w.get("parity") or {}
+        ref_name = next((n for n in parity if not n.startswith(("dw", "b", "ultra", "kujo-")) and n != "kjq"), None)
+        dw_name = next((n for n in parity if n.startswith("dw")), None)
+        bl_name = next((n for n in parity if n.startswith("b")), None)
+        ul_name = next((n for n in parity if n.startswith("ultra")), None)
+        kj_name = next((n for n in parity if n.startswith("kujo-")), None)
+        kv_name = next((n for n in parity if n == "kjq"), None)
+        fmt = lambda n: f"{tm[n]['median_ms']:.2f} ms" if (n and n in tm) else "—"
+        fmt_rss = lambda n: f"{tm[n]['rss_kib'] / 1024.0:.1f} MiB" if (n and n in tm and tm[n].get("rss_kib") is not None) else "—"
+        r_ms = tm[ref_name]["median_ms"] if (ref_name and ref_name in tm) else None
+        d_ms = tm[dw_name]["median_ms"] if (dw_name and dw_name in tm) else None
+        b_ms = tm[bl_name]["median_ms"] if (bl_name and bl_name in tm) else None
+        dr = f"{d_ms / r_ms:.2f}×" if (d_ms and r_ms) else "—"
+        db = f"{d_ms / b_ms:.2f}×" if (d_ms and b_ms) else "—"
+        lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt(ref_name)} ({ref_name or '—'}) | {fmt(dw_name)} | {fmt(bl_name)} | {fmt(ul_name)} | {fmt(kj_name)} | {fmt(kv_name)} | {dr} | {db} |")
+        rss_lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt_rss(ref_name)} ({ref_name or '—'}) | {fmt_rss(dw_name)} | {fmt_rss(bl_name)} | {fmt_rss(ul_name)} | {fmt_rss(kj_name)} | {fmt_rss(kv_name)} |")
+    lines.extend(rss_lines)
+    if dew_builds:
+        lines.extend([
+            "",
+            "## Dewdrop Build Times & Static Binary Sizes",
+            "",
+            "| Tool | Binary | Build Time | Static Size |",
+            "| --- | --- | ---: | ---: |",
+        ])
+        for tool in ALL_TOOLS:
+            if tool not in dew_builds:
+                continue
+            b = dew_builds[tool]
+            c_ms = float(b.get("compile_ms", 0.0))
+            sz_kib = float(b.get("binary_bytes", 0)) / 1024.0
+            lines.append(f"| `{tool}` | `dw{tool}` | {c_ms:.1f} ms | {sz_kib:.1f} KiB |")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run Dewdrop vs Blood vs UltraLang vs System CLI benchmarks")
     ap.add_argument("--generate-corpus", action="store_true", help="Only generate/verify corpus and exit")
@@ -786,33 +846,7 @@ def main() -> None:
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     if not args.verify_only:
-        total_build_ms = round(sum(v["compile_ms"] for v in dew_builds.values()), 1)
-        lines = [
-            "# Dewdrop CLI Tools Benchmark Results",
-            "",
-            f"Corpus: `{CORPUS_VERSION}` · Runs: `{args.runs}` (pinned CPU `{args.cpu}`), `LC_ALL=C`, upfront SHA-256 stdout + exit-code parity gate · Total Dewdrop build: `{total_build_ms:.1f} ms`.",
-            "",
-            "| Lane | Workload | System Rival | Dewdrop (`dw*`) | Blood (`b*`) | UltraLang (`ultra*`) | Kujo (`kujo-*`) | Kova (`kjq`) | Dew / Rival | Dew / Blood |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-        for w in results["workloads"]:
-            tm = w["timings"]
-            if not tm:
-                continue
-            ref_name = next((n for n in w["parity"] if not n.startswith(("dw", "b", "ultra", "kujo-")) and n != "kjq"), None)
-            dw_name = next((n for n in w["parity"] if n.startswith("dw")), None)
-            bl_name = next((n for n in w["parity"] if n.startswith("b")), None)
-            ul_name = next((n for n in w["parity"] if n.startswith("ultra")), None)
-            kj_name = next((n for n in w["parity"] if n.startswith("kujo-")), None)
-            kv_name = next((n for n in w["parity"] if n == "kjq"), None)
-            fmt = lambda n: f"{tm[n]['median_ms']:.2f} ms" if (n and n in tm) else "—"
-            r_ms = tm[ref_name]["median_ms"] if (ref_name and ref_name in tm) else None
-            d_ms = tm[dw_name]["median_ms"] if (dw_name and dw_name in tm) else None
-            b_ms = tm[bl_name]["median_ms"] if (bl_name and bl_name in tm) else None
-            dr = f"{d_ms / r_ms:.2f}×" if (d_ms and r_ms) else "—"
-            db = f"{d_ms / b_ms:.2f}×" if (d_ms and b_ms) else "—"
-            lines.append(f"| `{w['tool']}` | `{w['id']}` | {fmt(ref_name)} ({ref_name or '—'}) | {fmt(dw_name)} | {fmt(bl_name)} | {fmt(ul_name)} | {fmt(kj_name)} | {fmt(kv_name)} | {dr} | {db} |")
-        args.out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        args.out_md.write_text(render_results_markdown(results), encoding="utf-8")
         print(f"\nSaved {args.out_json} and {args.out_md}", flush=True)
 
     if any_dew_fail:
