@@ -3517,55 +3517,115 @@ recursive fn vp_lower_expr_it(tape: &InstructionTape, ctx: VecPlanCtxIt, prof: T
     }
 
     // 12. Pure OP_SELECT (cond directly in `prop_6`!) or pure diamond OP_PHI -> VEC_PLAN_BLEND
-    if op == OP_SELECT && scale != U32_MAX {
-        let sub_ctx = scale | (if is_fp { 4u32 } else { 0u32 });
-        let mv = vp_lower_expr_it(tape, ctx, prof, (&tape.items[id]).prop_6, u32_pair(sub_ctx, next_d));
-        let tv = vp_lower_expr_it(tape, ctx, prof, (&tape.items[id]).prop_1, u32_pair(sub_ctx, next_d));
-        let fv = vp_lower_expr_it(tape, ctx, prof, (&tape.items[id]).prop_2, u32_pair(sub_ctx, next_d));
-        if mv == U32_MAX || tv == U32_MAX || fv == U32_MAX ||
-            !vp_vreg_is_cmp_mask(ctx.nodes, mv, scale) ||
-            vp_vreg_is_cmp_val(ctx.nodes, tv) || vp_vreg_is_cmp_val(ctx.nodes, fv) ||
-            ctx.vreg_rows.length >= max_vregs || ctx.nodes.length >= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
-            return U32_MAX;
-        }
-        let vr = ctx.vreg_rows.length;
-        ctx.vreg_rows.push(id);
-        ctx.nodes.push(VEC_PLAN_BLEND);
-        ctx.nodes.push(vr);
-        ctx.nodes.push(mv | (scale << 16) | (if is_fp { 1u32 << 20 } else { 0u32 }));
-        ctx.nodes.push(fv | (tv << 8));
-        return vr;
-    }
-    if op == OP_PHI && scale != U32_MAX {
-        let join_b = (&tape.items[id]).prop_2;
-        if join_b > body && join_b < id && (&tape.items[join_b]).kind.raw() == OP_BLOCK {
-            var br_s = join_b - 1u32;
-            while br_s > body && (&tape.items[br_s]).kind.raw() != OP_BRANCH {
-                invariant br_s <= join_b
-                decreases br_s
-                br_s = br_s - 1u32;
-            }
-            if br_s > body && (&tape.items[br_s]).kind.raw() == OP_BRANCH {
-                let dm_buf: Array<U32> = [];
-                if vp_match_pure_diamond_it(tape, br_s, lb, &dm_buf) && dm_buf[1] == id {
-                    let sub_ctx = scale | (if is_fp { 4u32 } else { 0u32 });
-                    let mv = vp_lower_expr_it(tape, ctx, prof, dm_buf[2], u32_pair(sub_ctx, next_d));
-                    let tv = vp_lower_expr_it(tape, ctx, prof, dm_buf[3], u32_pair(sub_ctx, next_d));
-                    let fv = vp_lower_expr_it(tape, ctx, prof, dm_buf[4], u32_pair(sub_ctx, next_d));
-                    if mv != U32_MAX && tv != U32_MAX && fv != U32_MAX &&
-                        vp_vreg_is_cmp_mask(ctx.nodes, mv, scale) &&
-                        !vp_vreg_is_cmp_val(ctx.nodes, tv) && !vp_vreg_is_cmp_val(ctx.nodes, fv) &&
-                        ctx.vreg_rows.length < max_vregs && ctx.nodes.length < VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
-                        let vr = ctx.vreg_rows.length;
-                        ctx.vreg_rows.push(id);
-                        ctx.nodes.push(VEC_PLAN_BLEND);
-                        ctx.nodes.push(vr);
-                        ctx.nodes.push(mv | (scale << 16) | (if is_fp { 1u32 << 20 } else { 0u32 }));
-                        ctx.nodes.push(fv | (tv << 8));
-                        return vr;
+    //     First check unsigned abs-diff `select/diamond(a >= b | a > b, a - b, b - a)` -> `umax(a, b) - umin(a, b)`.
+    if (op == OP_SELECT || op == OP_PHI) && scale != U32_MAX {
+        var sel_cond = 0u32;
+        var sel_t = 0u32;
+        var sel_f = 0u32;
+        var sel_ok = false;
+        if op == OP_SELECT {
+            sel_cond = (&tape.items[id]).prop_6;
+            sel_t = (&tape.items[id]).prop_1;
+            sel_f = (&tape.items[id]).prop_2;
+            sel_ok = true;
+        } else {
+            let join_b = (&tape.items[id]).prop_2;
+            if join_b > body && join_b < id && (&tape.items[join_b]).kind.raw() == OP_BLOCK {
+                var br_s = join_b - 1u32;
+                while br_s > body && (&tape.items[br_s]).kind.raw() != OP_BRANCH {
+                    invariant br_s <= join_b
+                    decreases br_s
+                    br_s = br_s - 1u32;
+                }
+                if br_s > body && (&tape.items[br_s]).kind.raw() == OP_BRANCH {
+                    let dm_buf: Array<U32> = [];
+                    if vp_match_pure_diamond_it(tape, br_s, lb, &dm_buf) && dm_buf[1] == id {
+                        sel_cond = dm_buf[2];
+                        sel_t = dm_buf[3];
+                        sel_f = dm_buf[4];
+                        sel_ok = true;
                     }
                 }
             }
+        }
+        if sel_ok {
+            if !is_fp && (scale == 0u32 || scale == 2u32) &&
+                (target_profile_has_avx2(prof) || target_profile_has_neon(prof)) {
+                let cond_r = vp_unalias_it(tape, sel_cond);
+                let t_r = vp_unalias_it(tape, sel_t);
+                let f_r = vp_unalias_it(tape, sel_f);
+                let n_lim = tape.len();
+                if cond_r >= TAPE_FIRST_NODE && cond_r < n_lim &&
+                    t_r >= TAPE_FIRST_NODE && t_r < n_lim &&
+                    f_r >= TAPE_FIRST_NODE && f_r < n_lim &&
+                    (&tape.items[t_r]).kind.raw() == OP_I32_SUB &&
+                    (&tape.items[f_r]).kind.raw() == OP_I32_SUB {
+                    let cop = (&tape.items[cond_r]).kind.raw();
+                    let is_ge_gt = cop == OP_I32_GE_U || cop == OP_I32_GT_U;
+                    let is_le_lt = cop == OP_I32_LE_U || cop == OP_I32_LT_U;
+                    if is_ge_gt || is_le_lt {
+                        let ca = vp_unalias_it(tape, (&tape.items[cond_r]).prop_1);
+                        let cb = vp_unalias_it(tape, (&tape.items[cond_r]).prop_2);
+                        let tl = vp_unalias_it(tape, (&tape.items[t_r]).prop_1);
+                        let tr = vp_unalias_it(tape, (&tape.items[t_r]).prop_2);
+                        let fl = vp_unalias_it(tape, (&tape.items[f_r]).prop_1);
+                        let fr = vp_unalias_it(tape, (&tape.items[f_r]).prop_2);
+                        let abs_match = if is_ge_gt {
+                            tl == ca && tr == cb && fl == cb && fr == ca
+                        } else {
+                            tl == cb && tr == ca && fl == ca && fr == cb
+                        };
+                        if abs_match &&
+                            ctx.vreg_rows.length + 3u32 <= max_vregs &&
+                            ctx.nodes.length + 3u32 * VPLAN_NODE_STRIDE <= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
+                            let av = vp_lower_expr_it(tape, ctx, prof, ca, u32_pair(scale, next_d));
+                            let bv = vp_lower_expr_it(tape, ctx, prof, cb, u32_pair(scale, next_d));
+                            if av != U32_MAX && bv != U32_MAX &&
+                                !vp_vreg_is_cmp_val(ctx.nodes, av) && !vp_vreg_is_cmp_val(ctx.nodes, bv) &&
+                                vp_vreg_scale(ctx.nodes, av) == scale && vp_vreg_scale(ctx.nodes, bv) == scale &&
+                                ctx.vreg_rows.length + 3u32 <= max_vregs &&
+                                ctx.nodes.length + 3u32 * VPLAN_NODE_STRIDE <= VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
+                                let vmax = ctx.vreg_rows.length;
+                                ctx.vreg_rows.push(0u32);
+                                ctx.nodes.push(VEC_PLAN_BIN);
+                                ctx.nodes.push(vmax);
+                                ctx.nodes.push(OP_VEC_UMAX | (scale << 16));
+                                ctx.nodes.push(av | (bv << 8));
+                                let vmin = ctx.vreg_rows.length;
+                                ctx.vreg_rows.push(0u32);
+                                ctx.nodes.push(VEC_PLAN_BIN);
+                                ctx.nodes.push(vmin);
+                                ctx.nodes.push(OP_VEC_UMIN | (scale << 16));
+                                ctx.nodes.push(av | (bv << 8));
+                                let vr = ctx.vreg_rows.length;
+                                ctx.vreg_rows.push(id);
+                                ctx.nodes.push(VEC_PLAN_BIN);
+                                ctx.nodes.push(vr);
+                                ctx.nodes.push(OP_VEC_SUB | (scale << 16));
+                                ctx.nodes.push(vmax | (vmin << 8));
+                                return vr;
+                            }
+                        }
+                    }
+                }
+            }
+            let sub_ctx = scale | (if is_fp { 4u32 } else { 0u32 });
+            let mv = vp_lower_expr_it(tape, ctx, prof, sel_cond, u32_pair(sub_ctx, next_d));
+            let tv = vp_lower_expr_it(tape, ctx, prof, sel_t, u32_pair(sub_ctx, next_d));
+            let fv = vp_lower_expr_it(tape, ctx, prof, sel_f, u32_pair(sub_ctx, next_d));
+            if mv != U32_MAX && tv != U32_MAX && fv != U32_MAX &&
+                vp_vreg_is_cmp_mask(ctx.nodes, mv, scale) &&
+                !vp_vreg_is_cmp_val(ctx.nodes, tv) && !vp_vreg_is_cmp_val(ctx.nodes, fv) &&
+                ctx.vreg_rows.length < max_vregs && ctx.nodes.length < VPLAN_MAX_NODES * VPLAN_NODE_STRIDE {
+                let vr = ctx.vreg_rows.length;
+                ctx.vreg_rows.push(id);
+                ctx.nodes.push(VEC_PLAN_BLEND);
+                ctx.nodes.push(vr);
+                ctx.nodes.push(mv | (scale << 16) | (if is_fp { 1u32 << 20 } else { 0u32 }));
+                ctx.nodes.push(fv | (tv << 8));
+                return vr;
+            }
+            return U32_MAX;
         }
     }
 

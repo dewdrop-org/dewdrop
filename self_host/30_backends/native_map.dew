@@ -20,6 +20,7 @@ const IMAP_PLAN_BLEND: U32 = 13
 const IMAP_PLAN_VSHIFT: U32 = 14
 const IMAP_PLAN_SAR: U32 = 15
 const IMAP_PLAN_NOT: U32 = 16
+const IMAP_PLAN_UABS_DIFF: U32 = 17
 const IMAP_INV_SIGN_BIAS: U32 = 1
 const IMAP_INV_SHMASK: U32 = 2
 const IMAP_INV_ALL_ONES: U32 = 3
@@ -450,7 +451,18 @@ fn x86_imap_emit_cmp(code: Words, elem_kind: U32, vshape: U32, dst_r: U32, a1: U
         if ck == 5 { x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r); }
         return;
     }
-    // Unsigned compare: XOR both operands with sign_r (b into ymm15 first so dst_r never conflicts with a or b).
+    if elem_kind != IMAP_KIND_U64 {
+        let min_spec = if elem_kind == IMAP_KIND_U32 { x86_vex_spec(X86_VEX_MAP_0F38, X86_VEX_LPP_256_66, 0x3B) }
+            else { x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_LPP_256_66, 0xDA) };
+        x86_vex_vec_bin(code, min_spec, IMAP_SCRATCH_YMM, lr, rr);
+        let cmp_r = if ck == 6 || ck == 8 { lr } else { rr };
+        x86_vex_vec_bin(code, eq_spec, dst_r, IMAP_SCRATCH_YMM, cmp_r);
+        if ck == 6 || ck == 7 {
+            x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r);
+        }
+        return;
+    }
+    // Unsigned U64 compare: XOR both operands with sign_r (b into ymm15 first so dst_r never conflicts with a or b).
     x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, IMAP_SCRATCH_YMM, rr, sign_r);
     x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, lr, sign_r);
     if ck == 6 || ck == 8 {
@@ -461,6 +473,40 @@ fn x86_imap_emit_cmp(code: Words, elem_kind: U32, vshape: U32, dst_r: U32, a1: U
     if ck == 8 || ck == 9 {
         x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r);
     }
+}
+
+local fn x86_imap_uabs_pair(tape: &InstructionTape, sel_row: U32, elem_kind: U32) -> U64 {
+    returns(r => r <= U64_MAX)
+    if elem_kind != IMAP_KIND_U32 && elem_kind != IMAP_KIND_U8 { return 0u64; }
+    let n_lim = tape.len();
+    if sel_row < TAPE_FIRST_NODE || sel_row >= n_lim { return 0u64; }
+    if (&tape.items[sel_row]).kind.raw() != OP_SELECT { return 0u64; }
+    if !x86_imap_type_ok((&tape.items[sel_row]).item_type.raw(), elem_kind) { return 0u64; }
+    let cond_r = map_unalias(tape, (&tape.items[sel_row]).prop_6);
+    let t_r = map_unalias(tape, (&tape.items[sel_row]).prop_1);
+    let f_r = map_unalias(tape, (&tape.items[sel_row]).prop_2);
+    if cond_r < TAPE_FIRST_NODE || cond_r >= sel_row ||
+        t_r < TAPE_FIRST_NODE || t_r >= sel_row ||
+        f_r < TAPE_FIRST_NODE || f_r >= sel_row { return 0u64; }
+    if ((&tape.items[cond_r]).prop_3 & (U32_MAX ^ U32_BIT29)) != 1u32 || (&tape.items[cond_r]).prop_4 != sel_row ||
+        ((&tape.items[t_r]).prop_3 & (U32_MAX ^ U32_BIT29)) != 1u32 || (&tape.items[t_r]).prop_4 != sel_row ||
+        ((&tape.items[f_r]).prop_3 & (U32_MAX ^ U32_BIT29)) != 1u32 || (&tape.items[f_r]).prop_4 != sel_row {
+        return 0u64;
+    }
+    if (&tape.items[t_r]).kind.raw() != OP_I32_SUB || (&tape.items[f_r]).kind.raw() != OP_I32_SUB { return 0u64; }
+    let cop = (&tape.items[cond_r]).kind.raw();
+    let is_ge_gt = cop == OP_I32_GE_U || cop == OP_I32_GT_U;
+    let is_le_lt = cop == OP_I32_LE_U || cop == OP_I32_LT_U;
+    if !is_ge_gt && !is_le_lt { return 0u64; }
+    let ca = map_unalias(tape, (&tape.items[cond_r]).prop_1);
+    let cb = map_unalias(tape, (&tape.items[cond_r]).prop_2);
+    let tl = map_unalias(tape, (&tape.items[t_r]).prop_1);
+    let tr = map_unalias(tape, (&tape.items[t_r]).prop_2);
+    let fl = map_unalias(tape, (&tape.items[f_r]).prop_1);
+    let fr = map_unalias(tape, (&tape.items[f_r]).prop_2);
+    let ok = if is_ge_gt { tl == ca && tr == cb && fl == cb && fr == ca }
+        else { tl == cb && tr == ca && fl == ca && fr == cb };
+    if ok { u32_pair(ca, cb) } else { 0u64 }
 }
 
 fn x86_imap_emit_vshift(code: Words, elem_kind: U32, vshape: U32, dst_r: U32, a1: U32, a2: U32) -> Unit {
@@ -860,6 +906,15 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
         let ck = x86_imap_cmp_kind(op, elem_kind);
         if ck != U32_MAX {
             if row_last > lb { return false; }
+            if ((&tape.items[row]).prop_3 & (U32_MAX ^ U32_BIT29)) == 1u32 && row_last > row && row_last < lb {
+                let uab_c = x86_imap_uabs_pair(tape, row_last, elem_kind);
+                if uab_c != 0u64 {
+                    x86_imap_pin_val(&row_ids, &row_regs, &reg_pins, u32_low(uab_c), row_last);
+                    x86_imap_pin_val(&row_ids, &row_regs, &reg_pins, u32_high(uab_c), row_last);
+                    row = row + 1u32;
+                    continue;
+                }
+            }
             let lhs = map_unalias(tape, (&tape.items[row]).prop_1);
             let rhs = map_unalias(tape, (&tape.items[row]).prop_2);
             if x86_imap_in_list(&cmp_rows, lhs) || x86_imap_in_list(&cmp_rows, rhs) { return false; }
@@ -873,11 +928,13 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
             if lr == U32_MAX || rr == U32_MAX { return false; }
             var sign_r = 0u32;
             var ones_r = 0u32;
-            if ck >= 6 {
+            if ck >= 6 && elem_kind == IMAP_KIND_U64 {
                 sign_r = x86_imap_const_inv_reg(IMAP_INV_SIGN_BIAS, &inv_vals);
                 if sign_r == U32_MAX { return false; }
             }
-            if ck == 1 || ck == 4 || ck == 5 || ck == 8 || ck == 9 {
+            if ck == 1 || ck == 4 || ck == 5 ||
+                (elem_kind == IMAP_KIND_U64 && (ck == 8 || ck == 9)) ||
+                (elem_kind != IMAP_KIND_U64 && (ck == 6 || ck == 7)) {
                 ones_r = x86_imap_const_inv_reg(IMAP_INV_ALL_ONES, &inv_vals);
                 if ones_r == U32_MAX { return false; }
             }
@@ -896,6 +953,15 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
             (elem_kind == IMAP_KIND_U8 && (op == OP_I32_ADD || op == OP_I32_SUB ||
             op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR)) {
             if row_last > lb || !x86_imap_type_ok((&tape.items[row]).item_type.raw(), elem_kind) { return false; }
+            if op == OP_I32_SUB && ((&tape.items[row]).prop_3 & (U32_MAX ^ U32_BIT29)) == 1u32 && row_last > row && row_last < lb {
+                let uab_s = x86_imap_uabs_pair(tape, row_last, elem_kind);
+                if uab_s != 0u64 {
+                    x86_imap_pin_val(&row_ids, &row_regs, &reg_pins, u32_low(uab_s), row_last);
+                    x86_imap_pin_val(&row_ids, &row_regs, &reg_pins, u32_high(uab_s), row_last);
+                    row = row + 1u32;
+                    continue;
+                }
+            }
             let lhs = map_unalias(tape, (&tape.items[row]).prop_1);
             let rhs = map_unalias(tape, (&tape.items[row]).prop_2);
             if x86_imap_in_list(&cmp_rows, lhs) || x86_imap_in_list(&cmp_rows, rhs) { return false; }
@@ -964,6 +1030,25 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
             }
         } else if op == OP_SELECT {
             if row_last > lb { return false; }
+            let uab_sel = x86_imap_uabs_pair(tape, row, elem_kind);
+            if uab_sel != 0u64 {
+                let ua = u32_low(uab_sel);
+                let ub = u32_high(uab_sel);
+                if x86_imap_in_list(&cmp_rows, ua) || x86_imap_in_list(&cmp_rows, ub) { return false; }
+                var uar = x86_imap_find_reg(&row_ids, &row_regs, ua);
+                var ubr = x86_imap_find_reg(&row_ids, &row_regs, ub);
+                if uar == U32_MAX && elem_kind == IMAP_KIND_U32 && ua == idx { uar = IMAP_IOTA_YMM; uses_iota = true; }
+                if ubr == U32_MAX && elem_kind == IMAP_KIND_U32 && ub == idx { ubr = IMAP_IOTA_YMM; uses_iota = true; }
+                if uar == U32_MAX && ubr == U32_MAX { return false; }
+                if uar == U32_MAX { uar = x86_imap_inv_reg(tape, hdr, ua, elem_kind, &inv_vals); }
+                if ubr == U32_MAX { ubr = x86_imap_inv_reg(tape, hdr, ub, elem_kind, &inv_vals); }
+                if uar == U32_MAX || ubr == U32_MAX { return false; }
+                let ures = x86_imap_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, row, row_last);
+                if ures == U32_MAX { return false; }
+                plan.push(IMAP_PLAN_UABS_DIFF); plan.push(ures); plan.push(0u32); plan.push(uar | (ubr << 8));
+                row = row + 1u32;
+                continue;
+            }
             let rty = (&tape.items[row]).item_type.raw();
             let is_bool_phi = rty == TY_BOOL;
             if !is_bool_phi && !x86_imap_type_ok(rty, elem_kind) { return false; }
@@ -1238,6 +1323,16 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
             x86_vex_vpblendvb(code, dst_r, a2 & 15, (a2 >> 8) & 15, a1);
         } else if kind == IMAP_PLAN_NOT {
             x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, a1, a2);
+        } else if kind == IMAP_PLAN_UABS_DIFF {
+            let ual = a2 & 15;
+            let uar = (a2 >> 8) & 15;
+            let max_spec = if elem_kind == IMAP_KIND_U32 { x86_vex_spec(X86_VEX_MAP_0F38, X86_VEX_LPP_256_66, X86_OP_VPMAXUD) }
+                else { x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_LPP_256_66, 0xDE) };
+            let min_spec = if elem_kind == IMAP_KIND_U32 { x86_vex_spec(X86_VEX_MAP_0F38, X86_VEX_LPP_256_66, 0x3B) }
+                else { x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_LPP_256_66, 0xDA) };
+            x86_vex_vec_bin(code, min_spec, IMAP_SCRATCH_YMM, ual, uar);
+            x86_vex_vec_bin(code, max_spec, dst_r, ual, uar);
+            x86_vex_vector_binary_op(code, OP_VEC_SUB, vshape, dst_r, dst_r, IMAP_SCRATCH_YMM);
         } else {
             x86_vex_vector_binary_op(code, a1, vshape, dst_r, a2 & 15, (a2 >> 8) & 15);
         }
