@@ -57,7 +57,8 @@ const KS_FN_IDX: U32 = 92u32        // 256-bucket chained hash index for `KFN_*`
 const KS_MTH_IDX: U32 = 93u32       // 256-bucket chained hash index for `KMTH_*` by method name
 const KS_IMTH_IDX: U32 = 94u32      // 256-bucket pre-indexed impl-method table `[next, iabs, iabi, mns, mne]`
 const KS_DEW_FN_IDX: U32 = 95u32    // 256-bucket hash index for Dew/K1 fn rows by name
-const KS_WORDS: U32 = 96u32
+const KS_GSPEC_HEAD: U32 = 96u32    // cached monomorphized generic fn specializations (`KGSPEC_*`)
+const KS_WORDS: U32 = 97u32
 
 // ============================================================================
 // Metadata Record Layouts (stored inside `k1_arena`)
@@ -101,6 +102,7 @@ const KFN_ATTR_SYNTH_MAIN: U32 = 256u32
 const KFN_ATTR_SRET: U32 = 512u32
 const KFN_ATTR_GENERIC: U32 = 1024u32
 const KFN_ATTR_BUILTIN: U32 = 2048u32
+const KFN_ATTR_MONO_TENV: U32 = 4096u32
 
 // K1 Type declaration metadata (`KTYD_*`, 14 words)
 const KTYD_NEXT: U32 = 0u32
@@ -893,6 +895,213 @@ fn k1_build_lookup_indices(module: Words) -> Unit {
         }
     }
     module[kbase + KS_IMTH_IDX] = imth_idx;
+}
+
+// Monomorphize a K1 generic function `fm_abs` for the current `tenv` bindings `[tenv_base..tenv_len)`
+// and concrete parameter triples `pbuf` (`[pns, pne, pk, ...]`), returning a cached callable `MOD_KIND_FN`
+// row appended to Dewdrop's `MOD_INFO_GEN_FN_HEAD`/`TAIL` specialization list.
+// Returns `0u32` if specialization is skipped (caller falls back to inline lowering).
+fn k1_monomorphize_fn(
+    module: Words,
+    fm_abs: U32,
+    tenv_base: U32,
+    pbuf: Words,
+    ret_self: U64
+) -> U32 {
+    let ret_kty = u32_low(ret_self);
+    let spec_self = u32_high(ret_self);
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 || kbase + KS_WORDS > module.length || fm_abs + KFN_WORDS > module.length { return 0u32; }
+    let orig_attrs = module[fm_abs + KFN_ATTRS];
+    if (orig_attrs & KFN_ATTR_INLINE) != 0u32 { return 0u32; }
+    if ((orig_attrs >> 16u32) & 15u32) != 0u32 { return 0u32; }
+    if ret_kty == 0u32 && module[fm_abs + KFN_RET_S] < module[fm_abs + KFN_RET_E] { return 0u32; }
+    if ret_kty == K1TY_NEVER || k1_ty_kind(module, ret_kty) == K1TK_CLOSURE { return 0u32; }
+    let np = pbuf.length / 3u32;
+    if np > 16u32 { return 0u32; }
+    var chk_pi = 0u32;
+    while chk_pi < np {
+        decreases np - chk_pi
+        if pbuf[chk_pi * 3u32 + 2u32] == 0u32 { return 0u32; }
+        chk_pi = chk_pi + 1u32;
+    }
+    let te_cur = k1_tenv_len(module);
+    let n_tb = if te_cur > tenv_base { te_cur - tenv_base } else { 0u32 };
+    if n_tb > 16u32 { return 0u32; }
+    // Ensure all declared generic type parameters were solved before monomorphizing
+    if module[fm_abs + KFN_TPARAMS_S] < module[fm_abs + KFN_TPARAMS_E] {
+        let dt_buf: Array<U32> = [];
+        let n_dt = k1_parse_tparam_tab(module[fm_abs + KFN_TPARAMS_S], module[fm_abs + KFN_TPARAMS_E], &dt_buf);
+        var dti = 0u32;
+        while dti < n_dt {
+            decreases n_dt - dti
+            if k1_tenv_find(module, dt_buf[dti * 5u32], dt_buf[dti * 5u32 + 1u32]) == 0u32 { return 0u32; }
+            dti = dti + 1u32;
+        }
+    }
+
+    // 1. Check cache `KS_GSPEC_HEAD` (`[next, fm_abs, n_tb, tb_off, np, p_off, ret_kty, spec_frow]`)
+    var gcur = module[kbase + KS_GSPEC_HEAD];
+    var grem = 2048u32;
+    while grem > 0u32 && gcur != 0u32 {
+        invariant grem <= 2048u32
+        decreases grem
+        grem = grem - 1u32;
+        if gcur + 8u32 > module.length { break; }
+        if module[gcur + 1u32] == fm_abs && module[gcur + 2u32] == n_tb &&
+            module[gcur + 4u32] == np && module[gcur + 6u32] == ret_kty {
+            let tb_off = module[gcur + 3u32];
+            let p_off = module[gcur + 5u32];
+            var same = true;
+            var ti = 0u32;
+            while ti < n_tb && same {
+                decreases n_tb - ti
+                let tk_cur = module[kbase + KS_TENV_DATA + (tenv_base + ti) * 3u32 + 2u32];
+                if module[tb_off + ti * 3u32 + 2u32] != tk_cur { same = false; }
+                ti = ti + 1u32;
+            }
+            var pi = 0u32;
+            while pi < np && same {
+                decreases np - pi
+                if module[p_off + pi * 3u32 + 2u32] != pbuf[pi * 3u32 + 2u32] { same = false; }
+                pi = pi + 1u32;
+            }
+            if same { return module[gcur + 7u32]; }
+        }
+        gcur = module[gcur];
+    }
+
+    // 2. Copy bound `tenv` triples and resolved parameter triples into `module`
+    let tb_off = module.length;
+    var ti = 0u32;
+    while ti < n_tb {
+        decreases n_tb - ti
+        let src = kbase + KS_TENV_DATA + (tenv_base + ti) * 3u32;
+        module.push(module[src]);
+        module.push(module[src + 1u32]);
+        module.push(module[src + 2u32]);
+        ti = ti + 1u32;
+    }
+    let p_off = module.length;
+    var pi = 0u32;
+    while pi < np {
+        decreases np - pi
+        module.push(pbuf[pi * 3u32]);
+        module.push(pbuf[pi * 3u32 + 1u32]);
+        module.push(pbuf[pi * 3u32 + 2u32]);
+        pi = pi + 1u32;
+    }
+
+    // 3. Create 27-word `MOD_KIND_FN` specialization row on Dewdrop's `MOD_INFO_GEN_FN_HEAD`/`TAIL` list
+    let orig_row = module[fm_abs + KFN_ROW];
+    let name_span = u32_pair(module[orig_row], module[orig_row + 1u32]);
+    let has_sret = ret_kty != 0u32 && ret_kty != TY_UNIT && k1_is_mem_agg(module, ret_kty);
+    let ret_dew = if has_sret || ret_kty == 0u32 || ret_kty == TY_UNIT { TY_UNIT } else { k1_ty_to_dew(module, ret_kty) };
+    let total_arity = np + (if has_sret { 1u32 } else { 0u32 });
+    if total_arity > 24u32 { return 0u32; }
+
+    let info = module_info(module);
+    let frow = module.length;
+    let _ = store_declaration(
+        module,
+        name_span,
+        u32_pair(total_arity, MOD_KIND_FN),
+        u32_pair(0u32, ret_dew),
+        u32_pair(module[fm_abs + KFN_PARAMS_S], module[fm_abs + KFN_PARAMS_E]),
+        u32_pair(module[fm_abs + KFN_BODY_S], module[fm_abs + KFN_BODY_E])
+    );
+    // Append 4 extension words (+23..+26) for `MOD_INFO_GEN_FN_HEAD`/`TAIL` linked list
+    module.push(0u32);
+    module.push(0u32);
+    module.push(0u32);
+    module.push(0u32);
+    let tail = module[info + MOD_INFO_GEN_FN_TAIL];
+    if tail == 0u32 {
+        module[info + MOD_INFO_GEN_FN_HEAD] = frow;
+    } else {
+        module[tail + 26u32] = frow;
+    }
+    module[info + MOD_INFO_GEN_FN_TAIL] = frow;
+    // Mark recursive so direct & mutual K1 generic recursion passes `verify_recursion` cleanly
+    module[frow + MOD_FN_SIG_FLAGS] = module[frow + MOD_FN_SIG_FLAGS] | 536870912u32;
+
+    if total_arity > 0u32 {
+        let poff = module.length;
+        var sig_packed = 0u32;
+        var ai = 0u32;
+        if has_sret {
+            module.push(target_usize_type(module));
+            sig_packed = sig_packed | 7u32;
+            ai = 1u32;
+        }
+        var ui = 0u32;
+        while ui < np {
+            decreases np - ui
+            let pk = pbuf[ui * 3u32 + 2u32];
+            var pd = if pk == 0u32 || pk == TY_UNIT { TY_I64 }
+                else if k1_ty_kind(module, pk) == K1TK_CLOSURE && k1_ty_inner(module, pk) == 0u32 { TY_I64 }
+                else { k1_ty_to_dew(module, pk) };
+            if pd == 0u32 || pd == TY_UNIT { pd = TY_I64; }
+            module.push(pd);
+            if ai < 6u32 { sig_packed = sig_packed | (7u32 << (ai * 3u32)); }
+            ai = ai + 1u32;
+            ui = ui + 1u32;
+        }
+        module[frow + MOD_FN_FULL_PARAMS] = poff;
+        module[frow + MOD_FN_SIG_FLAGS] = (module[frow + MOD_FN_SIG_FLAGS] & (U32_MAX ^ 262143u32)) | sig_packed;
+    }
+    record_decl_extra_flag(module, frow, DECL_EXTRA_K1_FN);
+
+    // 4. Register K1 function metadata (`KFN_*`) for `frow` + insert into `KS_FN_IDX` for O(1) lookup
+    let new_meta = module.length;
+    let rel_meta = new_meta - kbase;
+    let spec_attrs = (module[fm_abs + KFN_ATTRS] & (U32_MAX ^ KFN_ATTR_GENERIC)) |
+        KFN_ATTR_MONO_TENV | (if has_sret { KFN_ATTR_SRET } else { 0u32 });
+    module.push(module[kbase + KS_FN_HEAD]);   // KFN_NEXT
+    module.push(frow);                         // KFN_ROW
+    module.push(spec_attrs);                   // KFN_ATTRS
+    module.push(module[fm_abs + KFN_NS_HASH]); // KFN_NS_HASH
+    module.push(module[fm_abs + KFN_PARAMS_S]);
+    module.push(module[fm_abs + KFN_PARAMS_E]);
+    module.push(module[fm_abs + KFN_RET_S]);
+    module.push(module[fm_abs + KFN_RET_E]);
+    module.push(module[fm_abs + KFN_BODY_S]);
+    module.push(module[fm_abs + KFN_BODY_E]);
+    module.push(module[fm_abs + KFN_FILE_START]);
+    module.push(module[fm_abs + KFN_FILE_LIMIT]);
+    module.push(module[fm_abs + KFN_RECV_TYPE_S]);
+    module.push(module[fm_abs + KFN_RECV_TYPE_E]);
+    module.push(p_off);                        // KFN_PARAM_META
+    module.push(if ret_kty == 0u32 { TY_UNIT } else { ret_kty }); // KFN_RET_K1TY
+    module.push(0u32);                         // KFN_IS_MAIN
+    module.push(n_tb);                         // KFN_TPARAMS_S = saved tenv count
+    module.push(tb_off);                       // KFN_TPARAMS_E = saved tenv abs offset
+    module.push(spec_self);                    // KFN_CTX_S = saved self_ty
+    module.push(0u32);                         // KFN_CTX_E
+    module[kbase + KS_FN_HEAD] = rel_meta;
+    module[kbase + KS_FN_COUNT] = module[kbase + KS_FN_COUNT] + 1u32;
+
+    let fidx = module[kbase + KS_FN_IDX];
+    if fidx != 0u32 && fidx + 256u32 <= module.length {
+        let fb = (frow / MOD_FN_STRIDE) & 255u32;
+        let fnd = module.length;
+        module.push(module[fidx + fb]);
+        module.push(new_meta);
+        module[fidx + fb] = fnd;
+    }
+
+    // 5. Record in `KS_GSPEC_HEAD` cache
+    let cnode = module.length;
+    module.push(module[kbase + KS_GSPEC_HEAD]);
+    module.push(fm_abs);
+    module.push(n_tb);
+    module.push(tb_off);
+    module.push(np);
+    module.push(p_off);
+    module.push(ret_kty);
+    module.push(frow);
+    module[kbase + KS_GSPEC_HEAD] = cnode;
+    frow
 }
 
 fn k1_find_fn_meta(module: Words, fn_row: U32) -> U32 {
@@ -2070,6 +2279,23 @@ fn k1_eval_static_int_arg(start: U32, end: U32, module: Words) -> U64 {
         if feature_word(ntok, "simd-lanes-16") { return u32_pair(8u32, p); }
         if feature_word(ntok, "simd-lanes-32") { return u32_pair(4u32, p); }
         if feature_word(ntok, "simd-lanes-64") { return u32_pair(2u32, p); }
+        // Resolve already-evaluated global integer constants (e.g. `opaque[handle-bytes, 8]`)
+        let kbase = k1_base_of(module);
+        if kbase != 0u32 && kbase + KS_WORDS <= module.length {
+            var gc = module[kbase + KS_GLOBAL_HEAD];
+            var gr = module[kbase + KS_GLOBAL_COUNT];
+            while gr > 0u32 && gc != 0u32 {
+                decreases gr
+                let gabs = kbase + gc;
+                if gabs + KGLB_WORDS > module.length { break; }
+                if (module[gabs + KGLB_FLAGS] & KGLB_FLAG_EVALED) != 0u32 &&
+                    k1_span_eq(module[gabs + KGLB_NAME_S], module[gabs + KGLB_NAME_E], u32_low(ntok), p) {
+                    return u32_pair(module[gabs + KGLB_VAL_LO], p);
+                }
+                gc = module[gabs + KGLB_NEXT];
+                gr = gr - 1u32;
+            }
+        }
     }
     0u64
 }
@@ -2467,15 +2693,13 @@ fn k1_parse_type(pos: U32, limit: U32, module: Words, ns_hash: U32, self_ty: U32
                     let cl = k1_skip_balanced(lb, limit, 91u32, 93u32);
                     let is_s = u32_high(lb);
                     let is_e = if cl > is_s { cl - 1u32 } else { is_s };
-                    let nout: Array<U32> = [0u32, 0u32, 0u32, 0u32];
-                    let t0 = k1_scan(is_s, is_e);
-                    var osz = 0u32;
+                    let cm_pos = k1_find_top_comma(is_s, is_e);
+                    let ev0 = k1_eval_static_int_arg(is_s, cm_pos, module);
+                    var osz = if ev0 != 0u64 { u32_low(ev0) } else { 0u32 };
                     var oal = 1u32;
-                    if k1_parse_int_lit(t0, &nout) { osz = nout[0]; }
-                    let cm = k1_scan(u32_high(t0), is_e);
-                    if k1_tok_is1(cm, 44u32) {
-                        let t1 = k1_scan(u32_high(cm), is_e);
-                        if k1_parse_int_lit(t1, &nout) { oal = if nout[0] == 0u32 { 1u32 } else { nout[0] }; }
+                    if cm_pos < is_e {
+                        let ev1 = k1_eval_static_int_arg(cm_pos + 1u32, is_e, module);
+                        if ev1 != 0u64 && u32_low(ev1) != 0u32 { oal = u32_low(ev1); }
                     }
                     let shape = module.length;
                     var si = 0u32;

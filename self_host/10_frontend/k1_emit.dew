@@ -181,13 +181,31 @@ fn k1_coerce_dew(tape: Words, module: Words, node: U32, src_dew: U32, dst_dew: U
         return value_node(tape, op, cur, 0u32, eff_dst);
     }
 
-    // Float -> Int (saturating truncation)
+    // Float -> Int (saturating truncation with target-width clamping for i8..u32)
     if k1_is_float_dew(eff_src) && k1_is_int_dew(eff_dst) {
         var fnode = node;
         if eff_src == TY_F32 { fnode = value_node(tape, OP_F64_PROMOTE_F32, fnode, 0u32, TY_F64); }
         let sg = k1_is_signed_dew(eff_dst);
         let t64_ty = if sg { TY_I64 } else { TY_U64 };
-        let t64 = value_node(tape, if sg { OP_I64_TRUNC_SAT_F64_S } else { OP_I64_TRUNC_SAT_F64_U }, fnode, 0u32, t64_ty);
+        var t64 = value_node(tape, if sg { OP_I64_TRUNC_SAT_F64_S } else { OP_I64_TRUNC_SAT_F64_U }, fnode, 0u32, t64_ty);
+        let dbits = k1_int_bits(eff_dst);
+        if dbits < 64u32 {
+            if sg {
+                let lo = if dbits == 8u32 { 0xFFFFFFFFFFFFFF80u64 } else if dbits == 16u32 { 0xFFFFFFFFFFFF8000u64 } else { 0xFFFFFFFF80000000u64 };
+                let hi = if dbits == 8u32 { 127u64 } else if dbits == 16u32 { 32767u64 } else { 2147483647u64 };
+                let clo = constant_node(tape, TY_I64, lo);
+                let chi = constant_node(tape, TY_I64, hi);
+                let is_lo = value_node(tape, OP_I64_LT_S, t64, clo, TY_BOOL);
+                t64 = value_node_imm(tape, OP_SELECT, clo, t64, is_lo, TY_I64);
+                let is_hi = value_node(tape, OP_I64_GT_S, t64, chi, TY_BOOL);
+                t64 = value_node_imm(tape, OP_SELECT, chi, t64, is_hi, TY_I64);
+            } else {
+                let hi = if dbits == 8u32 { 255u64 } else if dbits == 16u32 { 65535u64 } else { 4294967295u64 };
+                let chi = constant_node(tape, TY_U64, hi);
+                let is_hi = value_node(tape, OP_I64_GT_U, t64, chi, TY_BOOL);
+                t64 = value_node_imm(tape, OP_SELECT, chi, t64, is_hi, TY_U64);
+            }
+        }
         return k1_coerce_int(tape, t64, t64_ty, eff_dst, dst_dew);
     }
 
@@ -252,6 +270,7 @@ fn k1_emit_binary(
     let r_dew = if r_row > 1u32 && r_row + 6u32 < tape.length && tape[r_row + 6u32] != 0u32 { tape[r_row + 6u32] } else { k1_ty_to_dew(module, r_kty) };
 
     var lhs = if repr_type(module, l_dew) == common_dew { l_row } else { k1_coerce_dew(tape, module, l_row, l_dew, common_dew) };
+    if lhs <= 1u32 { lhs = constant_node(tape, common_dew, 0u64); }
     var rhs = if is_shift {
         // K1 shift count: coerce to LHS lane width
         k1_coerce_dew(tape, module, r_row, r_dew, common_dew)
@@ -260,6 +279,7 @@ fn k1_emit_binary(
     } else {
         k1_coerce_dew(tape, module, r_row, r_dew, common_dew)
     };
+    if rhs <= 1u32 { rhs = constant_node(tape, common_dew, 0u64); }
 
     // Float arithmetic & comparisons
     if common_dew == TY_F32 || common_dew == TY_F64 {
@@ -358,6 +378,7 @@ fn k1_emit_binary(
 
 // Copy a scalar or nested nominal aggregate value into word slot `fword` of `obj`.
 fn k1_store_field_words(module: Words, tape: Words, obj: U32, val: U32, fword: U32, dty: U32) -> Unit {
+    if obj <= 1u32 || val <= 1u32 || dty == 0u32 || dty == TY_UNIT { return; }
     let eff = repr_type(module, dty);
     if nominal_type(eff) {
         prove eff >= TY_NOMINAL_BASE
@@ -435,6 +456,34 @@ fn k1_emit_val_eq(
         if fn_eq != 0u32 {
             let eq_args: Array<U32> = [a_r, b_r, constant_node(tape, TY_I64, u64_from_u32(sz))];
             return k1_emit_call(tape, module, caller, fn_eq, &eq_args);
+        }
+    }
+    if tk == K1TK_BUFFER || tk == K1TK_SPAN || tk == K1TK_LIST {
+        let fn_eq = k1_find_dew_fn_by_str(module, "k1_rt_mem_eq");
+        if fn_eq != 0u32 {
+            let ek = k1_ty_inner(module, a_k);
+            let esz = k1_ty_byte_size(module, ek);
+            let eal = k1_ty_byte_align(module, ek);
+            let st = if esz == 0u32 { 1u32 } else { ((esz + eal - 1u32) / eal) * eal };
+            let uty = target_usize_type(module);
+            let is64 = target_is_64bit(module);
+            let op_add = if is64 { OP_I64_ADD } else { OP_I32_ADD };
+            let pw = if is64 { 8u32 } else { 4u32 };
+            let da = mem_load_node(tape, a_r, pw, uty);
+            let db = mem_load_node(tape, b_r, pw, uty);
+            let la = mem_load_node(tape, value_node(tape, op_add, a_r, constant_node(tape, uty, 8u64), uty), 8u32, TY_I64);
+            let lb = mem_load_node(tape, value_node(tape, op_add, b_r, constant_node(tape, uty, 8u64), uty), 8u32, TY_I64);
+            let leq = value_node(tape, OP_I64_EQ, la, lb, TY_BOOL);
+            tape[6] = tape[6] | TAPE_FLAG_CONTROL;
+            let br = value_node(tape, OP_BRANCH, leq, 0u32, 0u32);
+            tape[br + 6u32] = begin_region(tape);
+            let no_e = value_node(tape, OP_EDGE, constant_node(tape, TY_BOOL, 0u64), 0u32, 0u32);
+            tape[br + 2u32] = begin_region(tape);
+            let bytes = value_node(tape, OP_I64_MUL, la, constant_node(tape, TY_I64, u64_from_u32(st)), TY_I64);
+            let eq_args: Array<U32> = [da, db, bytes];
+            let meq = k1_emit_call(tape, module, caller, fn_eq, &eq_args);
+            let yes_e = value_node(tape, OP_EDGE, meq, 0u32, 0u32);
+            return join_edges(tape, yes_e, no_e, TY_BOOL, 0u32);
         }
     }
     if tk == K1TK_OPT || tk == K1TK_RESULT || tk == K1TK_ENUM {
@@ -732,7 +781,7 @@ fn k1_emit_zero(tape: Words, module: Words, caller: U32, k1_ty: U32) -> U32 {
 fn k1_emit_call(tape: Words, module: Words, caller: U32, callee_row: U32, arg_rows: Words) -> U32 {
     let arity = module[callee_row + MOD_FN_ARITY];
     let ret_ty = module[callee_row + MOD_FN_RETURN_TYPE];
-    let kmeta = if is_k1_decl_fn(module, callee_row) { k1_find_fn_meta(module, callee_row) } else { 0u32 };
+    let kmeta = k1_find_fn_meta(module, callee_row);
     let k1_sret = kmeta != 0u32 && (module[kmeta + KFN_ATTRS] & KFN_ATTR_SRET) != 0u32;
     let multi_ret = !k1_sret && fn_uses_multi_ret(module, callee_row);
     let agg_ret = !k1_sret && !multi_ret && fn_uses_sret(module, callee_row);
@@ -1262,10 +1311,17 @@ fn k1_emit_mem_copy(tape: Words, module: Words, dst_ptr: U32, src_ptr: U32, byte
     let _ = value_node(tape, OP_MEM_BULK, 0u32, effect_args3(tape, dst_ptr, src_ptr, constant_node(tape, uty, u64_from_u32(byte_sz))), TY_UNIT);
 }
 
-fn k1_emit_ptr_load(tape: Words, module: Words, caller: U32, addr: U32, elem_kty: U32) -> U32 {
+fn k1_emit_ptr_load(tape: Words, module: Words, caller: U32, addr_in: U32, elem_kty: U32) -> U32 {
     if elem_kty == TY_UNIT || elem_kty == K1TY_NEVER || k1_ty_byte_size(module, elem_kty) == 0u32 {
         return constant_node(tape, TY_UNIT, 0u64);
     }
+    if addr_in <= 1u32 {
+        return k1_emit_zero(tape, module, caller, elem_kty);
+    }
+    let uty = target_usize_type(module);
+    let addr = if addr_in + 6u32 < tape.length && tape[addr_in + 6u32] != uty {
+        k1_coerce_dew(tape, module, addr_in, tape[addr_in + 6u32], uty)
+    } else { addr_in };
     if k1_is_mem_agg(module, elem_kty) {
         return addr;
     }
@@ -1273,7 +1329,6 @@ fn k1_emit_ptr_load(tape: Words, module: Words, caller: U32, addr: U32, elem_kty
     let dty = repr_type(module, raw_dty);
     if nominal_type(raw_dty) {
         let shape = raw_dty - TY_NOMINAL_BASE;
-        let uty = target_usize_type(module);
         let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
         if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
             let elo: Array<U32> = [1u32, 0u32, 0u32, 1u32, 1u32];
@@ -1339,17 +1394,23 @@ fn k1_emit_ptr_load(tape: Words, module: Words, caller: U32, addr: U32, elem_kty
     }
     if sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32 {
         prove sz >= 1u32 && sz <= 8u32
-        let sgn = if k1_is_signed_dew(dty) && sz < 4u32 { 16u32 } else { 0u32 };
-        let lval = mem_load_node(tape, addr, sz | sgn, dty);
+        let load_ty = if k1_is_int_dew(dty) || k1_is_float_dew(dty) { dty } else { uty };
+        let sgn = if k1_is_signed_dew(load_ty) && sz < 4u32 { 16u32 } else { 0u32 };
+        let lval = mem_load_node(tape, addr, sz | sgn, load_ty);
         return rebrand_value(tape, lval, raw_dty);
     }
-    mem_load_node(tape, addr, 8u32, TY_U64)
+    let lval = mem_load_node(tape, addr, 8u32, TY_U64);
+    if raw_dty != TY_U64 && raw_dty != 0u32 { rebrand_value(tape, lval, raw_dty) } else { lval }
 }
 
-fn k1_emit_ptr_store(tape: Words, module: Words, addr: U32, val: U32, elem_kty: U32) -> Unit {
-    if elem_kty == TY_UNIT || elem_kty == K1TY_NEVER || k1_ty_byte_size(module, elem_kty) == 0u32 || val <= 1u32 {
+fn k1_emit_ptr_store(tape: Words, module: Words, addr_in: U32, val: U32, elem_kty: U32) -> Unit {
+    if elem_kty == TY_UNIT || elem_kty == K1TY_NEVER || k1_ty_byte_size(module, elem_kty) == 0u32 || val <= 1u32 || addr_in <= 1u32 {
         return;
     }
+    let uty = target_usize_type(module);
+    let addr = if addr_in + 6u32 < tape.length && tape[addr_in + 6u32] != uty {
+        k1_coerce_dew(tape, module, addr_in, tape[addr_in + 6u32], uty)
+    } else { addr_in };
     if k1_is_mem_agg(module, elem_kty) {
         let sz = k1_ty_byte_size(module, elem_kty);
         k1_emit_mem_copy(tape, module, addr, val, sz);
@@ -1359,7 +1420,6 @@ fn k1_emit_ptr_store(tape: Words, module: Words, addr: U32, val: U32, elem_kty: 
     let dty = repr_type(module, raw_dty);
     if nominal_type(raw_dty) {
         let shape = raw_dty - TY_NOMINAL_BASE;
-        let uty = target_usize_type(module);
         let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
         if module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
             let elo: Array<U32> = [1u32, 0u32, 0u32, 1u32, 1u32];
@@ -1413,7 +1473,8 @@ fn k1_emit_ptr_store(tape: Words, module: Words, addr: U32, val: U32, elem_kty: 
         return;
     }
     let sz = k1_scalar_byte_size(dty);
-    let coerced = k1_coerce_dew(tape, module, val, tape[val + 6], dty);
+    let store_ty = if k1_is_int_dew(dty) || k1_is_float_dew(dty) || dty == TY_BOOL { dty } else { uty };
+    let coerced = k1_coerce_dew(tape, module, val, tape[val + 6], store_ty);
     if sz == 1u32 || sz == 2u32 || sz == 4u32 || sz == 8u32 {
         prove sz >= 1u32 && sz <= 8u32
         let _ = mem_store_node(tape, addr, coerced, sz);
@@ -1710,19 +1771,35 @@ fn k1_emit_builtin_method(
         if recv_dew == TY_F64 { return u32_pair(value_node(tape, OP_F64_SQRT, recv_row, 0u32, TY_F64), TY_F64); }
         if recv_dew == TY_F32 { return u32_pair(value_node(tape, OP_F32_SQRT, recv_row, 0u32, TY_F32), TY_F32); }
     }
+    if (recv_dew == TY_F64 || recv_dew == TY_F32) &&
+        (feature_word(method_tok, "floor") || feature_word(method_tok, "ceil") ||
+         feature_word(method_tok, "round-to-zero") || feature_word(method_tok, "round-even")) {
+        let fn_name = if feature_word(method_tok, "floor") { "k1_rt_f64_floor" }
+            else if feature_word(method_tok, "ceil") { "k1_rt_f64_ceil" }
+            else if feature_word(method_tok, "round-to-zero") { "k1_rt_f64_trunc" }
+            else { "k1_rt_f64_round_even" };
+        let rfn = k1_find_dew_fn_by_str(module, fn_name);
+        if rfn != 0u32 {
+            let f64_in = if recv_dew == TY_F32 { value_node(tape, OP_F64_PROMOTE_F32, recv_row, 0u32, TY_F64) } else { recv_row };
+            let rargs: Array<U32> = [f64_in];
+            let res64 = k1_emit_call(tape, module, caller, rfn, &rargs);
+            let res = if recv_dew == TY_F32 { value_node(tape, OP_F32_DEMOTE_F64, res64, 0u32, TY_F32) } else { res64 };
+            return u32_pair(res, recv_kty);
+        }
+    }
     if feature_word(method_tok, "fma") && arg_pairs.length >= 4u32 {
         if recv_dew == TY_F64 {
             let a1 = k1_coerce_dew(tape, module, arg_pairs[0], k1_ty_to_dew(module, arg_pairs[1]), TY_F64);
             let a2 = k1_coerce_dew(tape, module, arg_pairs[2], k1_ty_to_dew(module, arg_pairs[3]), TY_F64);
-            let n = value_node(tape, OP_F64_FMADD, recv_row, a1, TY_F64);
-            tape[n + 3u32] = a2;
+            let mul_r = value_node(tape, OP_F64_MUL, recv_row, a1, TY_F64);
+            let n = value_node(tape, OP_F64_FMADD, a2, mul_r, TY_F64);
             return u32_pair(n, TY_F64);
         }
         if recv_dew == TY_F32 {
             let a1 = k1_coerce_dew(tape, module, arg_pairs[0], k1_ty_to_dew(module, arg_pairs[1]), TY_F32);
             let a2 = k1_coerce_dew(tape, module, arg_pairs[2], k1_ty_to_dew(module, arg_pairs[3]), TY_F32);
-            let n = value_node(tape, OP_F32_FMADD, recv_row, a1, TY_F32);
-            tape[n + 3u32] = a2;
+            let mul_r = value_node(tape, OP_F32_MUL, recv_row, a1, TY_F32);
+            let n = value_node(tape, OP_F32_FMADD, a2, mul_r, TY_F32);
             return u32_pair(n, TY_F32);
         }
     }
@@ -1737,16 +1814,22 @@ fn k1_emit_builtin_method(
         tape[s2 + 3u32] = lt;
         return u32_pair(s2, K1TY_ORDERING);
     }
-    if feature_word(method_tok, "min") && arg_pairs.length >= 2u32 {
+    if (feature_word(method_tok, "min") || feature_word(method_tok, "max")) && arg_pairs.length >= 2u32 {
+        let is_min = feature_word(method_tok, "min");
         let rhs = k1_coerce_dew(tape, module, arg_pairs[0], k1_ty_to_dew(module, arg_pairs[1]), recv_dew);
-        let cmp = u32_low(k1_emit_binary(tape, module, K1OP_LT, u32_pair(recv_row, recv_kty), u32_pair(rhs, recv_kty)));
-        let sel = value_node(tape, OP_SELECT, recv_row, rhs, recv_dew);
-        tape[sel + 3u32] = cmp;
-        return u32_pair(sel, recv_kty);
-    }
-    if feature_word(method_tok, "max") && arg_pairs.length >= 2u32 {
-        let rhs = k1_coerce_dew(tape, module, arg_pairs[0], k1_ty_to_dew(module, arg_pairs[1]), recv_dew);
-        let cmp = u32_low(k1_emit_binary(tape, module, K1OP_GT, u32_pair(recv_row, recv_kty), u32_pair(rhs, recv_kty)));
+        if recv_dew == TY_F64 || recv_dew == TY_F32 {
+            let fn_nm = if is_min { "k1_rt_f64_min" } else { "k1_rt_f64_max" };
+            let rfn = k1_find_dew_fn_by_str(module, fn_nm);
+            if rfn != 0u32 {
+                let l64 = if recv_dew == TY_F32 { value_node(tape, OP_F64_PROMOTE_F32, recv_row, 0u32, TY_F64) } else { recv_row };
+                let r64 = if recv_dew == TY_F32 { value_node(tape, OP_F64_PROMOTE_F32, rhs, 0u32, TY_F64) } else { rhs };
+                let fargs: Array<U32> = [l64, r64];
+                let res64 = k1_emit_call(tape, module, caller, rfn, &fargs);
+                let res = if recv_dew == TY_F32 { value_node(tape, OP_F32_DEMOTE_F64, res64, 0u32, TY_F32) } else { res64 };
+                return u32_pair(res, recv_kty);
+            }
+        }
+        let cmp = u32_low(k1_emit_binary(tape, module, if is_min { K1OP_LT } else { K1OP_GT }, u32_pair(recv_row, recv_kty), u32_pair(rhs, recv_kty)));
         let sel = value_node(tape, OP_SELECT, recv_row, rhs, recv_dew);
         tape[sel + 3u32] = cmp;
         return u32_pair(sel, recv_kty);
@@ -1815,6 +1898,27 @@ fn k1_emit_builtin_method(
         let src = k1_coerce_dew(tape, module, recv_row, recv_dew, rty);
         let v = value_node(tape, op, src, 0u32, rty);
         return u32_pair(k1_coerce_dew(tape, module, v, rty, recv_dew), recv_kty);
+    }
+    if tk == 0u32 && arg_pairs.length == 0u32 && feature_word(method_tok, "as-size") {
+        return u32_pair(k1_coerce_dew(tape, module, recv_row, recv_dew, TY_I64), TY_I64);
+    }
+    if tk == 0u32 && arg_pairs.length >= 2u32 {
+        var cmp_op = 0u32;
+        if feature_word(method_tok, "lt") { cmp_op = K1OP_LT; }
+        else if feature_word(method_tok, "le") { cmp_op = K1OP_LE; }
+        else if feature_word(method_tok, "gt") { cmp_op = K1OP_GT; }
+        else if feature_word(method_tok, "ge") { cmp_op = K1OP_GE; }
+        if cmp_op != 0u32 {
+            return k1_emit_binary(tape, module, cmp_op, u32_pair(recv_row, recv_kty), u32_pair(arg_pairs[0], arg_pairs[1]));
+        }
+        if feature_word(method_tok, "min") || feature_word(method_tok, "max") {
+            let is_min = feature_word(method_tok, "min");
+            let r_co = k1_coerce_dew(tape, module, arg_pairs[0], k1_ty_to_dew(module, arg_pairs[1]), recv_dew);
+            let cmp = u32_low(k1_emit_binary(tape, module, if is_min { K1OP_LT } else { K1OP_GT }, u32_pair(recv_row, recv_kty), u32_pair(r_co, recv_kty)));
+            let sel = value_node(tape, OP_SELECT, cmp, recv_row, recv_dew);
+            tape[sel + 3u32] = r_co;
+            return u32_pair(sel, recv_kty);
+        }
     }
 
     // 2. Collection methods on real K1 `list[T]` (24B) / `span[T]` (16B) / `array[T, N]` / `string`
@@ -1977,8 +2081,9 @@ fn k1_emit_builtin_method(
         if feature_word(method_tok, "data-ref") || feature_word(method_tok, "data-ptr") {
             return u32_pair(recv_row, k1_make_ptr_ty(module, elem_kty));
         }
-        if feature_word(method_tok, "as-buffer") {
-            let bty = k1_make_buffer_ty(module, elem_kty);
+        if feature_word(method_tok, "as-buffer") || feature_word(method_tok, "as-span") {
+            let is_sp = feature_word(method_tok, "as-span");
+            let bty = if is_sp { k1_make_list_ty(module, elem_kty, true) } else { k1_make_buffer_ty(module, elem_kty) };
             let bslot = make_stack_alloca(tape, module, u32_pair(16u32, 8u32), false);
             let uty = target_usize_type(module);
             let op_add = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
@@ -2188,12 +2293,25 @@ fn k1_emit_builtin_method(
     let is_sb = tk == K1TK_STR_BUILDER || (tk == K1TK_PTR && k1_ty_kind(module, k1_ty_inner(module, recv_kty)) == K1TK_STR_BUILDER);
     if is_sb {
         let sb_val = if tk == K1TK_PTR { k1_emit_ptr_load(tape, module, caller, recv_row, k1_ty_inner(module, recv_kty)) } else { recv_row };
-        if feature_word(method_tok, "write-string") && arg_pairs.length >= 2u32 {
+        if (feature_word(method_tok, "write-string") || feature_word(method_tok, "write")) && arg_pairs.length >= 2u32 {
             k1_emit_sb_push_val(tape, module, caller, sb_val, arg_pairs[0], arg_pairs[1]);
             return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
         }
-        if feature_word(method_tok, "write-char") && arg_pairs.length >= 2u32 {
+        if (feature_word(method_tok, "write-char") || feature_word(method_tok, "write-byte")) && arg_pairs.length >= 2u32 {
             k1_emit_sb_push_val(tape, module, caller, sb_val, arg_pairs[0], K1TY_CHAR);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(method_tok, "write-bytes") && arg_pairs.length >= 2u32 {
+            let fn_pb = k1_find_dew_fn_by_str(module, "k1_rt_sb_push_bytes");
+            if fn_pb != 0u32 && arg_pairs[0] > 1u32 {
+                let uty_wb = target_usize_type(module);
+                let is64_wb = target_is_64bit(module);
+                let add_wb = if is64_wb { OP_I64_ADD } else { OP_I32_ADD };
+                let dp_wb = mem_load_node(tape, arg_pairs[0], if is64_wb { 8u32 } else { 4u32 }, uty_wb);
+                let ln_wb = mem_load_node(tape, value_node(tape, add_wb, arg_pairs[0], constant_node(tape, uty_wb, 8u64), uty_wb), 8u32, TY_I64);
+                let wba: Array<U32> = [sb_val, dp_wb, ln_wb];
+                let _ = k1_emit_call(tape, module, caller, fn_pb, &wba);
+            }
             return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
         }
         if feature_word(method_tok, "build") {
