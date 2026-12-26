@@ -24,6 +24,8 @@ local const LCTX_DEPTH_MASK: U32 = 255u32
 local const LCTX_MAX_DEPTH: U32 = 64u32
 const LCTX_FLAG_HAS_RETURN: U32 = 256u32
 local const LCTX_FLAG_LET_REFINED: U32 = 512u32
+const LCTX_FLAG_FN_CFG: U32 = 1024u32
+const LCTX_FLAG_IN_BODY: U32 = 2048u32
 const LCTX_FLAG_TAC_MASK: U32 = 0x00FF_0000u32
 const LCTX_FLAG_TAC_SHIFT: U32 = 16u32
 
@@ -79,6 +81,10 @@ local const LBI_MAP_CONTAINS: U32 = 37u32
 local const LBI_PROD_MK: U32 = 38u32
 local const LBI_PROD_FST: U32 = 39u32
 local const LBI_PROD_SND: U32 = 40u32
+local const LBI_U8_OFNAT: U32 = 41u32
+local const LBI_U16_OFNAT: U32 = 42u32
+local const LBI_U32_OFNAT: U32 = 43u32
+local const LBI_U64_OFNAT: U32 = 44u32
 
 // ============================================================================
 // Context, Constant & Coercion Helpers
@@ -387,6 +393,29 @@ fn lean_coerce_value(tape: Words, row: U32, from_ty: U32, to_ty: U32) -> U32 {
     prove row >= TAPE_FIRST_ROW && tlen >= TAPE_STRIDE
     let op = tape[row];
 
+    // Normalize integer / math-integer values to canonical `TY_BOOL` (`!= 0`), never
+    // passing a raw non-`TY_BOOL` integer row directly into `OP_I32_EQZ`/`OP_I32_AND`!
+    if to_ty == TY_BOOL {
+        if op == OP_MATH_CONST {
+            let nz = constant_bits_at(tape, row) != 0u64;
+            return constant_node(tape, TY_BOOL, if nz { 1u64 } else { 0u64 });
+        }
+        if op == OP_CONST && integer_type(from_ty) {
+            let nz = (constant_bits_at(tape, row) & value_mask(from_ty)) != 0u64;
+            return constant_node(tape, TY_BOOL, if nz { 1u64 } else { 0u64 });
+        }
+        if proof_is_math_int_ty(from_ty) {
+            let z = lean_emit_math_const(tape, 0u64, false, from_ty);
+            return value_node(tape, OP_MATH_NE, row, z, TY_BOOL);
+        }
+        if integer_type(from_ty) {
+            let z = constant_node(tape, from_ty, 0u64);
+            let ne_op = if is_wide(from_ty) { OP_I64_NE } else { OP_I32_NE };
+            return value_node(tape, ne_op, row, z, TY_BOOL);
+        }
+        return row;
+    }
+
     // Constant materialization: `OP_MATH_CONST` -> machine integer or other math int
     if op == OP_MATH_CONST {
         let mag = constant_bits_at(tape, row);
@@ -571,7 +600,7 @@ local fn le_find_first_dot(start: U32, stop: U32) -> U32 {
 }
 
 local fn le_builtin_intrinsic_id(tok: U64) -> U32 {
-    returns(id => id <= LBI_PROD_SND)
+    returns(id => id <= LBI_U64_OFNAT)
     let s = u32_low(tok);
     let e = u32_high(tok);
     let dot = le_find_first_dot(s, e);
@@ -645,6 +674,12 @@ local fn le_builtin_intrinsic_id(tok: U64) -> U32 {
         if feature_word(sfx, "snd") { return LBI_PROD_SND; }
         return LBI_NONE;
     }
+    if b0 == 'U' && feature_word(sfx, "ofNat") {
+        if plen == 5u32 && feature_word(pfx, "UInt8") { return LBI_U8_OFNAT; }
+        if plen == 6u32 && feature_word(pfx, "UInt16") { return LBI_U16_OFNAT; }
+        if plen == 6u32 && feature_word(pfx, "UInt32") { return LBI_U32_OFNAT; }
+        if plen == 6u32 && feature_word(pfx, "UInt64") { return LBI_U64_OFNAT; }
+    }
     LBI_NONE
 }
 
@@ -656,7 +691,8 @@ local fn le_builtin_arity(bi: U32) -> U32 {
     }
     if bi == LBI_NAT_SUCC || bi == LBI_NAT_PRED || bi == LBI_INT_NATABS ||
        bi == LBI_INT_TONAT || bi == LBI_INT_NEG || bi == LBI_BV_TONAT ||
-       bi == LBI_LIST_LEN || bi == LBI_SEQ_LEN || bi == LBI_PROD_FST || bi == LBI_PROD_SND {
+       bi == LBI_LIST_LEN || bi == LBI_SEQ_LEN || bi == LBI_PROD_FST || bi == LBI_PROD_SND ||
+       (bi >= LBI_U8_OFNAT && bi <= LBI_U64_OFNAT) {
         return 1u32;
     }
     if bi == LBI_MAP_SET { return 3u32; }
@@ -794,6 +830,8 @@ local fn le_try_inline_simple_def(
     let saved_sc = tape[1u32];
     let saved_end = ctx[LCTX_END_POS];
     let saved_exp = ctx[LCTX_EXPECTED_TY];
+    let saved_fl = ctx[LCTX_FLAGS];
+    ctx[LCTX_FLAGS] = saved_fl & (U32_MAX ^ LCTX_FLAG_FN_CFG);
     let _ = le_bind_typed_def_params(module, tape, u32_pair(bs, be), &coerced_args);
     let rty = module[callee + MOD_FN_RETURN_TYPE];
     ctx[LCTX_EXPECTED_TY] = if is_poly || rty == TY_UNIT { 0u32 } else { rty };
@@ -801,6 +839,7 @@ local fn le_try_inline_simple_def(
     restore_scope(tape, module, saved_sc);
     ctx[LCTX_END_POS] = saved_end;
     ctx[LCTX_EXPECTED_TY] = saved_exp;
+    ctx[LCTX_FLAGS] = saved_fl;
     if u32_high(res) == U32_MAX { return 0u64; }
     res
 }
@@ -904,8 +943,10 @@ local fn le_emit_direct_call(
         if first_arg == 0u32 { first_arg = dlink; } else { tape[last_arg + 2u32] = dlink; }
     }
 
-    if !proof_mode && caller != 0u32 {
+    if caller != 0u32 && (!proof_mode || (ctx[LCTX_FLAGS] & LCTX_FLAG_IN_BODY) != 0u32) {
         let _ = record_invoke(module, caller, callee);
+    }
+    if !proof_mode && caller != 0u32 {
         record_recursion_call(module, callee);
         if module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
            module[callee + MOD_FN_STATE] != MOD_FN_STATE_CONST &&
@@ -932,17 +973,29 @@ local fn le_emit_direct_call(
 }
 
 // Emit Lean total guarded integer division or remainder (`a / 0 = 0`, `a % 0 = a`).
+// `flags`: bit 0 = is_mod, bit 1 = proof_mode (straight-line `OP_SELECT` without CFG).
 local fn le_emit_total_div_mod(
     module: Words,
     tape: Words,
     left: U32,
     right: U32,
-    is_mod: Bool
+    flags: U32
 ) -> U32 {
+    let is_mod = (flags & 1u32) != 0u32;
+    let proof_mode = (flags & 2u32) != 0u32;
     let ty = tape[left + 6u32];
     let zero = constant_node(tape, ty, 0u64);
     let is_zero = lower_operation(tape, 256u32, right, zero);
     let z_fallback = if is_mod { left } else { zero };
+    let op_code = if is_mod { 37u32 } else { 47u32 };
+
+    if proof_mode {
+        let q_val = lower_division(tape, op_code, left, right, ty);
+        let sel = value_node(tape, OP_SELECT, z_fallback, q_val, ty);
+        tape[sel + 3u32] = is_zero;
+        prove op_code >= 37u32 && op_code <= 47u32
+        return sel;
+    }
 
     tape[6u32] = tape[6u32] | TAPE_FLAG_CONTROL;
     let br = value_node(tape, OP_BRANCH, is_zero, 0u32, 0u32);
@@ -952,7 +1005,6 @@ local fn le_emit_total_div_mod(
 
     let no_blk = begin_region(tape);
     tape[br + 6u32] = no_blk;
-    let op_code = if is_mod { 37u32 } else { 47u32 };
     let q_val = lower_division(tape, op_code, left, right, ty);
     let no_edge = value_node(tape, OP_EDGE, q_val, 0u32, 0u32);
 
@@ -965,6 +1017,9 @@ local fn le_emit_total_div_mod(
 local fn le_emit_unary(tape: Words, op: U32, operand: U32, ty: U32, proof_mode: Bool) -> U64 {
     if op == LOP_NOT || op == LOP_BANG {
         let bval = if ty == TY_BOOL { operand } else { lean_coerce_value(tape, operand, ty, TY_BOOL) };
+        if bval < TAPE_FIRST_ROW || bval + TAPE_STRIDE > tape.length || tape[bval + 6u32] != TY_BOOL {
+            return u32_pair(0u32, U32_MAX);
+        }
         let res = value_node(tape, OP_I32_EQZ, bval, 0u32, TY_BOOL);
         let out = u32_pair(res, TY_BOOL);
         prove u32_high(out) == TY_BOOL
@@ -1073,8 +1128,8 @@ local fn le_emit_binary(
         return le_err(ctx, ctx[LCTX_END_POS]);
     }
     if op == LOP_APPEND {
-        if proof_is_math_seq_ty(lty) {
-            return u32_pair(value_node(tape, OP_SEQ_PUSH, left, right, lty), lty);
+        if proof_is_math_seq_ty(lty) || proof_is_math_seq_ty(rty) {
+            return le_err(ctx, ctx[LCTX_END_POS]);
         }
         let app_fn = lean_find_ns_fn_pair(module, "LeanList", "append");
         if app_fn != 0u32 {
@@ -1160,7 +1215,8 @@ local fn le_emit_binary(
     // Machine integer / Bool comparisons, arithmetic, division, power, bitwise ops
     if integer_type(lty) || lty == TY_BOOL {
         if op == LOP_DIV || op == LOP_MOD {
-            let res = le_emit_total_div_mod(module, tape, left, right, op == LOP_MOD);
+            let dflags = (if op == LOP_MOD { 1u32 } else { 0u32 }) | (if proof_mode { 2u32 } else { 0u32 });
+            let res = le_emit_total_div_mod(module, tape, left, right, dflags);
             return u32_pair(res, lty);
         }
         if op == LOP_POW {
@@ -1543,6 +1599,14 @@ local fn le_emit_builtin(
     if bi == LBI_PROD_SND {
         return le_project_tuple_idx(module, tape, args[0u32], 1u32, ctx);
     }
+    if bi >= LBI_U8_OFNAT && bi <= LBI_U64_OFNAT {
+        let dst = if bi == LBI_U8_OFNAT { TY_U8 }
+            else if bi == LBI_U16_OFNAT { TY_U16 }
+            else if bi == LBI_U32_OFNAT { TY_U32 }
+            else { TY_U64 };
+        let val = args[0u32];
+        return u32_pair(lean_coerce_value(tape, val, tape[val + 6u32], dst), dst);
+    }
     le_err(ctx, ctx[LCTX_END_POS])
 }
 
@@ -1761,8 +1825,9 @@ local recursive fn le_lower_postfix(
         let mkind = lean_tok_kind(mem);
         if mkind == LTOK_INT {
             // 1-based tuple projection `.1`, `.2`, ...
-            let idx1 = lean_parse_nat_lit(mem);
-            if idx1 == 0u64 { return le_err(ctx, u32_low(mem)); }
+            let idx_ok: Array<U32> = [0u32];
+            let idx1 = lean_parse_nat_lit_checked(mem, &idx_ok);
+            if idx_ok[0u32] == 0u32 || idx1 == 0u64 || idx1 > 32u64 { return le_err(ctx, u32_low(mem)); }
             cur = u32_high(mem);
             ctx[LCTX_END_POS] = cur;
             cur_val = le_project_tuple_idx(module, tape, u32_low(cur_val), u32_low(idx1 - 1u64), ctx);
@@ -1827,8 +1892,8 @@ local recursive fn le_lower_if(
     }
     let then_start = u32_high(then_tok);
 
-    // In proof mode, emit a pure branchless `OP_SELECT` directly on `tape`!
-    if proof_mode {
+    // In mini-tape proof mode (not a top-level function CFG), emit a pure branchless `OP_SELECT`!
+    if proof_mode && (ctx[LCTX_FLAGS] & LCTX_FLAG_FN_CFG) == 0u32 {
         if !lean_tok_is_empty(hyp_tok) {
             let _ = bind_scalar(tape, module, u32_low(hyp_tok), u32_high(hyp_tok), cond_row);
         }
@@ -1999,6 +2064,234 @@ local recursive fn le_lower_let(
     let body_r = lean_lower_prec(body_start, limit, 1u32, module, tape, ctx);
     restore_scope(tape, module, saved_scope);
     body_r
+}
+
+// Lower expression-level `have [h] : P := proof; cont` (anonymous or named).
+// In executable mode with `--prove`, emits `POB_PROVE(P)` for K_CORE verification before
+// lowering the continuation expression. Falls back to `le_lower_let` for `have x := val`.
+local recursive fn le_lower_have(
+    after_have: U32,
+    limit: U32,
+    module: Words,
+    tape: Words,
+    ctx: Words
+) -> U64 {
+    if after_have >= limit {
+        prove after_have >= limit
+        return le_err(ctx, after_have);
+    }
+    let t0 = lean_scan(after_have, limit);
+    if lean_tok_is_empty(t0) { return le_err(ctx, after_have); }
+    var prop_s = limit;
+    if lean_op_id(t0) == LOP_COLON {
+        prop_s = lean_skip_ws(u32_high(t0), limit);
+    } else if lean_tok_is_ident(t0) {
+        let t1 = lean_scan(u32_high(t0), limit);
+        if lean_op_id(t1) == LOP_COLON {
+            prop_s = lean_skip_ws(u32_high(t1), limit);
+        } else {
+            return le_lower_let(after_have, limit, module, tape, ctx);
+        }
+    } else {
+        return le_lower_let(after_have, limit, module, tape, ctx);
+    }
+
+    // Scan proposition up to top-level `:=`
+    var prop_e = limit;
+    var proof_s = limit;
+    var sc = if prop_s <= limit { prop_s } else { limit };
+    while sc < limit {
+        invariant sc <= limit
+        decreases limit - sc
+        let st = lean_scan(sc, limit);
+        if lean_tok_is_empty(st) { break; }
+        let sop = lean_op_id(st);
+        if sop == LOP_ASSIGN {
+            prop_e = u32_low(st);
+            proof_s = lean_skip_ws(u32_high(st), limit);
+            break;
+        }
+        var sn = u32_high(st);
+        if sop == LOP_LPAREN { sn = lean_skip_balanced(st, limit, 40u32, 41u32); }
+        else if sop == LOP_LBRACKET { sn = lean_skip_balanced(st, limit, 91u32, 93u32); }
+        else if sop == LOP_LBRACE { sn = lean_skip_balanced(st, limit, 123u32, 125u32); }
+        else if sop == LOP_LANGLE { sn = lean_skip_balanced_angle(st, limit); }
+        if sn <= sc || sn > limit { break; }
+        sc = sn;
+    }
+    if prop_s >= prop_e || proof_s >= limit { return le_err(ctx, after_have); }
+
+    // Find end of proof term (`proof_e`): stop at `;`, `in`, or newline at col <= have_col
+    let have_col = lean_line_col(ctx[LCTX_FILE_START], u32_low(t0));
+    var proof_e = limit;
+    var pc = proof_s;
+    var prev_pe = proof_s;
+    while pc < limit {
+        invariant pc <= limit
+        decreases limit - pc
+        let pt = lean_scan(pc, limit);
+        if lean_tok_is_empty(pt) { proof_e = limit; break; }
+        let pts = u32_low(pt);
+        let pop = lean_op_id(pt);
+        let pkw = lean_keyword_id(pt);
+        if pop == LOP_SEMI || pkw == LKW_IN || pkw == LKW_ELSE || pkw == LKW_THEN {
+            proof_e = pts;
+            break;
+        }
+        if pts > prev_pe && lean_has_newline_between(prev_pe, pts) &&
+            lean_line_col(ctx[LCTX_FILE_START], pts) <= have_col {
+            proof_e = pts;
+            break;
+        }
+        var pn = u32_high(pt);
+        if pop == LOP_LPAREN { pn = lean_skip_balanced(pt, limit, 40u32, 41u32); }
+        else if pop == LOP_LBRACKET { pn = lean_skip_balanced(pt, limit, 91u32, 93u32); }
+        else if pop == LOP_LBRACE { pn = lean_skip_balanced(pt, limit, 123u32, 125u32); }
+        else if pop == LOP_LANGLE { pn = lean_skip_balanced_angle(pt, limit); }
+        if pn <= pc || pn > limit { break; }
+        prev_pe = pn;
+        pc = pn;
+    }
+
+    // Soundness: verify `prop_s..prop_e` via `POB_PROVE` inside function bodies when `--prove` is on
+    if proof_enabled(module) && (ctx[LCTX_PROOF_MODE] == 0u32 || (ctx[LCTX_FLAGS] & LCTX_FLAG_IN_BODY) != 0u32) {
+        let info = module_info(module);
+        let saved_heads = module[info + MOD_INFO_BINDING_HEADS];
+        let saved_br = module[info + MOD_INFO_BRANCH_FRAME];
+        let saved_sc = tape[1u32];
+        let saved_t2 = tape[2u32];
+        let saved_t3 = tape[3u32];
+        let saved_t6 = tape[6u32];
+        let mark = tape.length;
+        module[info + MOD_INFO_BRANCH_FRAME] = 0u32;
+        tape[6u32] = saved_t6 | TAPE_FLAG_IN_PROOF_EXPR;
+        let pctx: Array<U32> = [
+            TY_BOOL,
+            1u32,
+            prop_s,
+            0u32,
+            ctx[LCTX_FN_ROW],
+            ctx[LCTX_FILE_START],
+            1u32,
+            0u32
+        ];
+        let pres = lean_lower_prop(prop_s, prop_e, module, tape, &pctx);
+        let pcond = if u32_high(pres) != U32_MAX && u32_low(pres) > 1u32 {
+            u32_low(pres)
+        } else {
+            constant_node(tape, TY_BOOL, 0u64)
+        };
+        let _ = lean_snapshot_mini(
+            module,
+            tape,
+            mark,
+            pcond,
+            u32_pair(mark, POB_PROVE),
+            u32_pair(prop_s, prop_e & 16777215u32)
+        );
+        rollback_binding_buckets_to_mark(tape, module, saved_heads, saved_sc, mark);
+        module[info + MOD_INFO_BRANCH_FRAME] = saved_br;
+        tape[2u32] = saved_t2;
+        tape[3u32] = saved_t3;
+        tape[6u32] = saved_t6;
+    }
+
+    var body_start = proof_e;
+    let sep = lean_scan(body_start, limit);
+    if lean_op_id(sep) == LOP_SEMI || lean_keyword_id(sep) == LKW_IN {
+        body_start = u32_high(sep);
+    }
+    lean_lower_prec(body_start, limit, 1u32, module, tape, ctx)
+}
+
+// Recognize `(List.range N).all (fun n [: T] => body)` (optionally followed by `= true` when
+// `consume_eq_true` is true). Writes `[N, var_s, var_e, body_s, body_e, end_pos]` into `out`.
+fn lean_match_range_all(span_s: U32, span_e: U32, consume_eq_true: Bool, out: Words) -> Bool {
+    if span_s >= span_e || out.length < 6u32 { return false; }
+    let t0 = lean_scan(span_s, span_e);
+    if lean_op_id(t0) != LOP_LPAREN { return false; }
+    let cl_range = lean_skip_balanced(t0, span_e, 40u32, 41u32);
+    if cl_range <= u32_high(t0) + 1u32 || cl_range > span_e { return false; }
+    let r_lim = cl_range - 1u32;
+    let r0 = lean_scan(u32_high(t0), r_lim);
+    if !feature_word(r0, "List.range") { return false; }
+    let n_tok = lean_scan(u32_high(r0), r_lim);
+    if lean_tok_kind(n_tok) != LTOK_INT { return false; }
+    if lean_skip_ws(u32_high(n_tok), r_lim) < r_lim { return false; }
+    let n_val = lean_parse_nat_lit(n_tok);
+    if n_val > 65536u64 { return false; }
+
+    let dot_tok = lean_scan(cl_range, span_e);
+    if lean_op_id(dot_tok) != LOP_DOT { return false; }
+    let all_tok = lean_scan(u32_high(dot_tok), span_e);
+    if !feature_word(all_tok, "all") { return false; }
+
+    let lam_tok = lean_scan(u32_high(all_tok), span_e);
+    var lam_s = u32_low(lam_tok);
+    var lam_e = span_e;
+    var after_all = span_e;
+    if lean_op_id(lam_tok) == LOP_LPAREN {
+        let cl_lam = lean_skip_balanced(lam_tok, span_e, 40u32, 41u32);
+        if cl_lam <= u32_high(lam_tok) + 1u32 || cl_lam > span_e { return false; }
+        lam_s = u32_high(lam_tok);
+        lam_e = cl_lam - 1u32;
+        after_all = cl_lam;
+    } else {
+        return false;
+    }
+
+    let fun_tok = lean_scan(lam_s, lam_e);
+    if lean_keyword_id(fun_tok) != LKW_FUN && lean_op_id(fun_tok) != LOP_LAMBDA { return false; }
+    var v_pos = u32_high(fun_tok);
+    let vt0 = lean_scan(v_pos, lam_e);
+    var var_tok = vt0;
+    if lean_op_id(vt0) == LOP_LPAREN {
+        var_tok = lean_scan(u32_high(vt0), lam_e);
+        v_pos = lean_skip_balanced(vt0, lam_e, 40u32, 41u32);
+    } else {
+        v_pos = u32_high(vt0);
+    }
+    if !lean_tok_is_ident(var_tok) { return false; }
+    // Find `=>`
+    var body_s = lam_e;
+    var fc = if v_pos <= lam_e { v_pos } else { lam_e };
+    while fc < lam_e {
+        invariant fc <= lam_e
+        decreases lam_e - fc
+        let ft = lean_scan(fc, lam_e);
+        if lean_tok_is_empty(ft) { break; }
+        if lean_op_id(ft) == LOP_FAT_ARROW {
+            body_s = lean_skip_ws(u32_high(ft), lam_e);
+            break;
+        }
+        let fnxt = u32_high(ft);
+        if fnxt <= fc || fnxt > lam_e { break; }
+        fc = fnxt;
+    }
+    if body_s >= lam_e { return false; }
+
+    var end_p = after_all;
+    if consume_eq_true {
+        let eq_tok = lean_scan(after_all, span_e);
+        if !lean_tok_is_empty(eq_tok) {
+            let eq_op = lean_op_id(eq_tok);
+            if eq_op == LOP_EQ || eq_op == LOP_BEQ {
+                let tr_tok = lean_scan(u32_high(eq_tok), span_e);
+                if lean_keyword_id(tr_tok) != LKW_TRUE { return false; }
+                end_p = u32_high(tr_tok);
+            }
+        }
+        if lean_skip_ws(end_p, span_e) < span_e { return false; }
+    }
+
+    out[0u32] = u32_low(n_val);
+    out[1u32] = u32_low(var_tok);
+    out[2u32] = u32_high(var_tok);
+    out[3u32] = body_s;
+    out[4u32] = lam_e;
+    out[5u32] = end_p;
+    prove out[0u32] <= 65536u32
+    true
 }
 
 // Allocate the next free quantifier ordinal in `PSIDE_QUANT_ORD_BASE..PSIDE_RET_BINDER_ORD-1`.
@@ -2516,6 +2809,60 @@ local recursive fn le_lower_paren(
 // Identifier, Dotted Path, Function Call & Juxtaposition Application Lowering
 // ============================================================================
 
+// Count `LHYP_KIND_PROP` hypothesis parameters on a Lean declaration `decl_row`.
+local fn le_count_prop_hyps(module: Words, decl_row: U32) -> U32 {
+    let lbase = lean_base_of(module);
+    if lbase == 0u32 { return 0u32; }
+    let meta = lean_find_fn_meta(module, decl_row);
+    if meta == 0u32 || meta + LFN_WORDS > module.length { return 0u32; }
+    let hcount = module[meta + LFN_OFF_HYP_COUNT];
+    var hcur = module[meta + LFN_OFF_HYP_HEAD];
+    var rem = if hcount <= 32u32 { hcount } else { 32u32 };
+    var prop_cnt = 0u32;
+    while rem > 0u32 && hcur != 0u32 && prop_cnt < 32u32 {
+        invariant rem <= 32u32
+        invariant prop_cnt <= 32u32
+        decreases rem
+        let habs = lbase + hcur;
+        if habs + LHYP_WORDS > module.length { break; }
+        if (module[habs + LHYP_OFF_NEND] & U32_SIGN_BIT) == 0u32 &&
+            module[habs + LHYP_OFF_KIND] == LHYP_KIND_PROP {
+            prop_cnt = prop_cnt + 1u32;
+        }
+        hcur = module[habs + LHYP_OFF_NEXT];
+        rem = rem - 1u32;
+    }
+    prop_cnt
+}
+
+// Consume up to `max_skip` trailing Prop proof-witness arguments at a Lean function call
+// (e.g. `safeDiv a b hb1`, `sumLoop xs (i + 1) (acc + xs[i]) (by omega)`, `sumLoop xs 0 0 (Nat.zero_le _)`).
+// Precondition soundness is still enforced independently by K_CORE at the call site.
+local fn le_skip_prop_args(pos_limit: U64, max_skip: U32, ctx: Words) -> U32 {
+    returns(r => r <= u32_high(pos_limit))
+    let start_p = u32_low(pos_limit);
+    let limit = u32_high(pos_limit);
+    var cur = if start_p <= limit { start_p } else { limit };
+    var skipped = 0u32;
+    while skipped < max_skip && cur < limit {
+        invariant skipped <= max_skip
+        invariant cur <= limit
+        decreases max_skip - skipped
+        let nxt = lean_scan(cur, limit);
+        if !le_can_start_arg(nxt, cur, ctx) { break; }
+        let nop = lean_op_id(nxt);
+        var next_c = u32_high(nxt);
+        if nop == LOP_LPAREN { next_c = lean_skip_balanced(nxt, limit, 40u32, 41u32); }
+        else if nop == LOP_LANGLE { next_c = lean_skip_balanced_angle(nxt, limit); }
+        else if nop == LOP_LBRACE { next_c = lean_skip_balanced(nxt, limit, 123u32, 125u32); }
+        if next_c <= cur || next_c > limit { break; }
+        cur = next_c;
+        skipped = skipped + 1u32;
+    }
+    ctx[LCTX_END_POS] = cur;
+    cur
+}
+
 // Clean <= 6-param argument collector: reads `arity` (in `callee_arity` hi32)
 // and optional `callee` row (lo32) to provide parameter type expectations.
 local recursive fn le_gather_jux_args(
@@ -2894,6 +3241,12 @@ local recursive fn le_lower_ident(
             ctx[LCTX_END_POS] = e;
         }
         if args.length == arity {
+            if allow_args {
+                let n_ph = le_count_prop_hyps(module, decl_row);
+                if n_ph > 0u32 {
+                    let _ = le_skip_prop_args(u32_pair(ctx[LCTX_END_POS], limit), n_ph, ctx);
+                }
+            }
             let fmeta = lean_find_fn_meta(module, decl_row);
             let is_poly_fn = fmeta != 0u32 && fmeta + LFN_WORDS <= module.length &&
                 (module[fmeta + LFN_OFF_ATTRS] & LATTR_POLY_INLINE) != 0u32;
@@ -3868,7 +4221,9 @@ local recursive fn le_lower_atom_core(
 
     // Integer literal
     if kind == LTOK_INT {
-        let val = lean_parse_nat_lit(tok);
+        let nat_ok: Array<U32> = [0u32];
+        let val = lean_parse_nat_lit_checked(tok, &nat_ok);
+        if nat_ok[0u32] == 0u32 { return le_err(ctx, s); }
         let ty = if exp != 0u32 && (proof_is_math_int_ty(exp) || integer_type(exp)) { exp }
             else if proof_mode { TY_MATH_NAT }
             else { TY_U64 };
@@ -3914,8 +4269,11 @@ local recursive fn le_lower_atom_core(
     if kw == LKW_IF {
         return le_lower_if(e, limit, module, tape, ctx);
     }
-    if kw == LKW_LET || kw == LKW_HAVE {
+    if kw == LKW_LET {
         return le_lower_let(e, limit, module, tape, ctx);
+    }
+    if kw == LKW_HAVE {
+        return le_lower_have(e, limit, module, tape, ctx);
     }
     if kw == LKW_DO {
         return le_lower_do_block(e, limit, module, tape, ctx);
@@ -3941,17 +4299,22 @@ local recursive fn le_lower_atom_core(
                 ctx[LCTX_EXPECTED_TY] = 0u32;
                 let a0 = lean_lower_prec(pinfo[LUN_INFO_TOK_END], limit, 1u32, module, tape, ctx);
                 if u32_high(a0) == U32_MAX { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return a0; }
+                let margs: Array<U32> = [u32_low(a0)];
                 let mid_sp = lun_notation_mid_span(module, op_off);
-                let after_mid = lun_match_notation_delim(ctx[LCTX_END_POS], limit, mid_sp);
-                if after_mid == 0u32 { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return le_err(ctx, ctx[LCTX_END_POS]); }
-                let a1 = lean_lower_prec(after_mid, limit, 1u32, module, tape, ctx);
+                if u32_low(mid_sp) < u32_high(mid_sp) {
+                    let after_mid = lun_match_notation_delim(ctx[LCTX_END_POS], limit, mid_sp);
+                    if after_mid == 0u32 { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return le_err(ctx, ctx[LCTX_END_POS]); }
+                    let a1 = lean_lower_prec(after_mid, limit, 1u32, module, tape, ctx);
+                    if u32_high(a1) == U32_MAX { ctx[LCTX_EXPECTED_TY] = saved_exp_m; return a1; }
+                    margs.push(u32_low(a1));
+                }
                 ctx[LCTX_EXPECTED_TY] = saved_exp_m;
-                if u32_high(a1) == U32_MAX { return a1; }
                 let end_sp = lun_notation_end_span(module, op_off);
-                let after_end = lun_match_notation_delim(ctx[LCTX_END_POS], limit, end_sp);
-                if after_end == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
-                ctx[LCTX_END_POS] = after_end;
-                let margs: Array<U32> = [u32_low(a0), u32_low(a1)];
+                if u32_low(end_sp) < u32_high(end_sp) {
+                    let after_end = lun_match_notation_delim(ctx[LCTX_END_POS], limit, end_sp);
+                    if after_end == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
+                    ctx[LCTX_END_POS] = after_end;
+                }
                 return le_invoke_custom_op(module, tape, &pinfo, &margs, ctx);
             }
             let saved_exp_p = ctx[LCTX_EXPECTED_TY];
@@ -3974,6 +4337,38 @@ local recursive fn le_lower_atom_core(
 
     // Delimited forms: `(...)`, `⟨...⟩`, `{...}`
     if op == LOP_LPAREN {
+        let rinfo: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        if lean_match_range_all(s, limit, false, &rinfo) {
+            let n_cnt = rinfo[0u32];
+            if n_cnt == 0u32 {
+                ctx[LCTX_END_POS] = rinfo[5u32];
+                return u32_pair(constant_node(tape, TY_BOOL, 1u64), TY_BOOL);
+            }
+            let q_ord = le_alloc_quant_ord(tape);
+            if q_ord != 0u32 {
+                let saved_sc_r = tape[1u32];
+                let saved_exp_r = ctx[LCTX_EXPECTED_TY];
+                let saved_pm_r = ctx[LCTX_PROOF_MODE];
+                ctx[LCTX_PROOF_MODE] = 1u32;
+                let lo_c = constant_node(tape, TY_U32, 0u64);
+                let hi_c = constant_node(tape, TY_U32, u32_pair(n_cnt, 0u32));
+                let q_param = value_node(tape, OP_PARAM, q_ord, 0u32, TY_U32);
+                let _ = bind_scalar(tape, module, rinfo[1u32], rinfo[2u32], q_param);
+                ctx[LCTX_EXPECTED_TY] = TY_BOOL;
+                let body_r = lean_lower_prec(rinfo[3u32], rinfo[4u32], 1u32, module, tape, ctx);
+                restore_scope(tape, module, saved_sc_r);
+                ctx[LCTX_PROOF_MODE] = saved_pm_r;
+                ctx[LCTX_EXPECTED_TY] = saved_exp_r;
+                if u32_high(body_r) == U32_MAX { return body_r; }
+                let body_b = lean_coerce_value(tape, u32_low(body_r), u32_high(body_r), TY_BOOL);
+                let qnode = value_node(tape, OP_PROOF_FORALL, lo_c, hi_c, TY_BOOL);
+                tape[qnode + 3u32] = body_b;
+                tape[qnode + 4u32] = q_ord;
+                tape[qnode + 5u32] = TY_U32;
+                ctx[LCTX_END_POS] = rinfo[5u32];
+                return u32_pair(qnode, TY_BOOL);
+            }
+        }
         return le_lower_paren(tok, limit, module, tape, ctx);
     }
     if op == LOP_LANGLE {
@@ -4227,11 +4622,14 @@ fn lean_lower_prop(
     }
     let saved_pm = ctx[LCTX_PROOF_MODE];
     let saved_exp = ctx[LCTX_EXPECTED_TY];
+    let saved_fl = ctx[LCTX_FLAGS];
     ctx[LCTX_PROOF_MODE] = 1u32;
     ctx[LCTX_EXPECTED_TY] = TY_BOOL;
+    ctx[LCTX_FLAGS] = saved_fl & (U32_MAX ^ LCTX_FLAG_FN_CFG);
     let res = lean_lower_prec(pos, limit, 1u32, module, tape, ctx);
     ctx[LCTX_PROOF_MODE] = saved_pm;
     ctx[LCTX_EXPECTED_TY] = saved_exp;
+    ctx[LCTX_FLAGS] = saved_fl;
     if u32_high(res) == U32_MAX { return res; }
     let b = lean_coerce_value(tape, u32_low(res), u32_high(res), TY_BOOL);
     u32_pair(b, TY_BOOL)
@@ -4251,6 +4649,8 @@ proof "Lean expression context and precedence hierarchy invariants" {
     prove LCTX_FLAGS + 1u32 == LCTX_WORDS && LCTX_WORDS == 8u32
     prove (LCTX_DEPTH_MASK & LCTX_FLAG_HAS_RETURN) == 0u32
     prove (LCTX_FLAG_HAS_RETURN & LCTX_FLAG_LET_REFINED) == 0u32
+    prove (LCTX_FLAG_LET_REFINED & LCTX_FLAG_FN_CFG) == 0u32
+    prove (LCTX_FLAG_FN_CFG & LCTX_FLAG_TAC_MASK) == 0u32
     prove (LCTX_FLAG_LET_REFINED & LCTX_FLAG_TAC_MASK) == 0u32
     prove (LATTR_POLY_INLINE & (LATTR_SIMP | LATTR_REDUCIBLE | LATTR_INLINE | LATTR_PRIVATE | LATTR_PROTECTED | LATTR_NONCOMPUTABLE | LATTR_PARTIAL | LATTR_AXIOM | LATTR_CLASS | LATTR_INSTANCE)) == 0u32
     prove u32_low(le_infix_bp(LOP_IFF)) < u32_low(le_infix_bp(LOP_ARROW))

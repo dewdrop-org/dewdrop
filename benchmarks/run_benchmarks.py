@@ -75,10 +75,16 @@ CLEVER = (
     or (str(Path.home() / ".clever" / "bin" / "clever") if (Path.home() / ".clever" / "bin" / "clever").is_file() else None)
     or (str(Path.home() / ".local" / "bin" / "clever") if (Path.home() / ".local" / "bin" / "clever").is_file() else "clever")
 )
+KOVA = (
+    os.environ.get("KOVA")
+    or shutil.which("kova")
+    or (str(ROOT / "build" / "kova-tool" / "kova-linux-x86_64" / "kova") if (ROOT / "build" / "kova-tool" / "kova-linux-x86_64" / "kova").is_file() else None)
+    or (str(Path.home() / ".local" / "bin" / "kova") if (Path.home() / ".local" / "bin" / "kova").is_file() else "kova")
+)
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "dew", "dew_cc"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
@@ -90,6 +96,7 @@ LANG_LABELS = {
     "kujo": "Kujo",
     "k1": "k1",
     "clever": "CleverLang",
+    "kova": "Kova",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
 }
@@ -99,6 +106,7 @@ ULTRA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
 KUJO_SUPPORTED_TARGETS = {"x86_64"}
 K1_SUPPORTED_TARGETS = {"x86_64"}
 CLEVER_SUPPORTED_TARGETS = {"x86_64"}
+KOVA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -618,6 +626,42 @@ def build_clever(suite_id: str, target: str = "x86_64") -> tuple[Path, float, in
     return out, ms, out.stat().st_size
 
 
+def build_kova(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in KOVA_SUPPORTED_TARGETS:
+        raise RuntimeError(f"Kova benchmark runner does not support target {target!r} (supported: {sorted(KOVA_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "kova" / f"{suite_id}.kova"
+    common = BENCH_DIR / "kova" / "bench_common.kova"
+    base = (BUILD_DIR / target / "kova") if target != "x86_64" else (BUILD_DIR / "kova")
+    pkg_dir = base / f"{suite_id}_pkg"
+    src_dir = pkg_dir / "src"
+    out_dir = base / f"{suite_id}_out"
+    out = base / suite_id
+    src_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "kova.toml").write_text('name = "bench"\nversion = "0.1.0"\n', encoding="utf-8")
+    shutil.copy2(common, src_dir / "bench_common.kova")
+    shutil.copy2(src, src_dir / "main.kova")
+    kova_target = {
+        "x86_64": "linux-x86_64",
+        "aarch64": "linux-arm64",
+        "macos-aarch64": "macos-arm64",
+    }[target]
+    cmd = [KOVA, "build", "--release", "--no-cache", f"--target={kova_target}", f"--out-dir={out_dir}", str(pkg_dir)]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Kova build failed for {suite_id} ({target}):\n"
+            f"{proc.stdout.decode('utf-8', errors='replace')}\n"
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+    built = out_dir / "bench"
+    shutil.copy2(built, out)
+    out.chmod(0o755)
+    return out, ms, out.stat().st_size
+
+
 def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
     base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
@@ -800,6 +844,7 @@ def generate_markdown(data: dict) -> str:
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
+            "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=macos-arm64`, custom native backend & linker)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
         }
@@ -815,6 +860,7 @@ def generate_markdown(data: dict) -> str:
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
+            "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=linux-arm64`, custom native backend & linker)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -830,6 +876,7 @@ def generate_markdown(data: dict) -> str:
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
+            "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -845,6 +892,7 @@ def generate_markdown(data: dict) -> str:
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (`kujo run`, bytecode VM)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (`k1 build --optimize`, `cpu = \"x86-64-v3\"`, LLVM)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (`clever build --release --via-c`, `clang -O3 -march=x86-64-v3 -fno-math-errno`, ThinLTO)",
+            "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=linux-x86_64`, custom native backend & linker, no LLVM)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
         }
@@ -878,7 +926,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("dew_cc", "Dewdrop C (`dew cc`)")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -1059,8 +1107,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', dew: 'Dew', dew_cc: 'Dew C' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1546,6 +1594,7 @@ def main():
             "kujo": KUJO,
             "k1": K1,
             "clever": CLEVER,
+            "kova": KOVA,
         }
         selected_langs = [
             l for l in ALL_LANGS
@@ -1555,6 +1604,7 @@ def main():
             and (l != "kujo" or args.target in KUJO_SUPPORTED_TARGETS)
             and (l != "k1" or args.target in K1_SUPPORTED_TARGETS)
             and (l != "clever" or args.target in CLEVER_SUPPORTED_TARGETS)
+            and (l != "kova" or args.target in KOVA_SUPPORTED_TARGETS)
             and (l not in optional_bins or shutil.which(optional_bins[l]) or Path(optional_bins[l]).is_file())
         ]
 
@@ -1565,6 +1615,7 @@ def main():
     kujo_version = get_tool_version([KUJO, "--version"]) if "kujo" in selected_langs else "unknown"
     k1_version = get_tool_version([K1, "--version"]) if "k1" in selected_langs else "unknown"
     clever_version = get_tool_version([CLEVER, "--version"]) if "clever" in selected_langs else "unknown"
+    kova_version = get_tool_version([KOVA, "--version"]) if "kova" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -1588,6 +1639,7 @@ def main():
             "kujo_version": kujo_version,
             "k1_version": k1_version,
             "clever_version": clever_version,
+            "kova_version": kova_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -1622,6 +1674,8 @@ def main():
             exe, ms, sz = build_k1(sid, args.target)
         elif lang == "clever":
             exe, ms, sz = build_clever(sid, args.target)
+        elif lang == "kova":
+            exe, ms, sz = build_kova(sid, args.target)
         elif lang == "dew_cc":
             exe, ms, sz = build_dew_cc(sid, args.target)
         else:

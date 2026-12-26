@@ -60,8 +60,8 @@ Trigger **Actions → Release Dewdrop → Run workflow** with `publish_github_re
 ### Cutting a release
 ```sh
 git checkout master && git pull --ff-only
-git tag -a v0.6.0 -m "Dewdrop v0.6.0"
-git push origin v0.6.0
+git tag -a v0.7.0 -m "Dewdrop v0.7.0"
+git push origin v0.7.0
 ```
 
 ---

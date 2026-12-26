@@ -154,6 +154,19 @@ struct RvBwCtx {
     imms: Words
     vplans: Words
     vectors: Words
+    recur_sw: Words
+}
+
+const RV_BW_RF_PROBE: U32 = 1
+const RV_BW_RF_SUNK_SRC: U32 = 2
+const RV_BW_RF_SUNK_BLK: U32 = 4
+const RV_BW_RF_PTR_HDR: U32 = 8
+
+struct RvClobTrack {
+    reg_def: Words
+    fp_def: Words
+    home_def: Words
+    state: Words // [0]=cursor, [1]=last_vol_call, [2]=last_guard_clob, [3]=home_cap
 }
 
 struct RvBwState {
@@ -177,6 +190,7 @@ struct RvBwState {
     seg_gp_pool: Words
     seg_fp_pool: Words
     block_pc: Words
+    row_flags: Words
     meta: Words // [0]=self_post_probe_rev, [1]=epilogue_restore_lo, [2]=epilogue_restore_hi, [3]=self_fast_ok, [4]=recur_fast_inline, [5]=unused
 }
 
@@ -1006,18 +1020,6 @@ fn rv_bw_is_direct_fp(op: U32) -> Bool {
     false
 }
 
-fn rv_bw_is_sunk_row(sunk: Words, row: U32) -> Bool {
-    let slen = sunk.length;
-    if slen == 0 { return false; }
-    prove slen >= 1u32;
-    var i = 0u32;
-    while i < slen {
-        if sunk[i] == row { return true; }
-        i = i + 4;
-    }
-    false
-}
-
 fn rv_bw_mem_op_ok(tape: Words, row: U32) -> Bool {
     let op = tape[row];
     let mf = mem_op_flags(tape, row);
@@ -1073,6 +1075,123 @@ fn rv_bw_mem_disp_info(tape: Words, addr_n: U32) -> U64 {
     0u64
 }
 
+local fn rv_bw_row_flag(row_flags: Words, row: U32, bit: U32) -> Bool {
+    let ri = row / 7u32;
+    let flen = row_flags.length;
+    if ri >= flen { return false; }
+    prove ri < flen;
+    (row_flags[ri] & bit) != 0u32
+}
+
+local fn rv_clob_advance(code: Words, tape: Words, tr: RvClobTrack, to_row: U32) -> Unit {
+    let tlen = tape.length;
+    if to_row > tlen { return; }
+    if tr.reg_def.length == 0u32 {
+        append_zero_words(tr.reg_def, 32u32);
+        append_zero_words(tr.fp_def, 32u32);
+        append_zero_words(tr.home_def, tr.state[3]);
+    }
+    let start = tr.state[0];
+    if start >= to_row { return; }
+    let homes = tr.home_def.length;
+    let cnt = (to_row - start) / 7u32;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let r = start + k * 7u32;
+        let op = tape[r];
+        if op == OP_EDGE {
+            var mv = tape[r + 3u32];
+            while mv != 0u32 {
+                if live_move(tape, mv) {
+                    let dst_phi = tape[mv + 6u32];
+                    if dst_phi >= TAPE_FIRST_ROW && dst_phi + 5u32 < tlen {
+                        let mh = tape[dst_phi + 5u32];
+                        if mh >= HOME_XMM_TAG {
+                            tr.fp_def[mh & 31u32] = r;
+                        } else if mh < homes {
+                            tr.home_def[mh] = r;
+                        }
+                        let mr = rv_home_reg(code, mh);
+                        if mr < 32u32 { tr.reg_def[mr] = r; }
+                    }
+                }
+                mv = tape[mv + 2u32];
+            }
+        } else {
+            if op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_MEM_BULK ||
+                ((op == OP_RUNTIME_CALL || packed_mem_op(op)) && (tape[r + 1u32] & RUNTIME_SVC_HOISTED_BIT) == 0u32) ||
+                native_call_like_op(op) || op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC ||
+                op == OP_OBJECT_STORE || op == OP_OBJECT_LOAD || op == OP_OBJECT_REPLACE ||
+                (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION ||
+                byte_reduce_opcode(op) {
+                tr.state[1] = r;
+            }
+            if op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+                (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) ||
+                op == OP_RUNTIME_CALL || packed_mem_op(op) {
+                tr.state[2] = r;
+            }
+            if op != OP_DEBUG && op != OP_TOMBSTONE && op != OP_CONST && op != OP_PARAM &&
+                op != OP_ARG_LINK && op != OP_EDGE_MOVE && op != OP_BRANCH &&
+                op != OP_BLOCK && op != OP_RETURN && op != OP_TRAP &&
+                tape[r + 3u32] != 0u32 {
+                let dh = tape[r + 5u32];
+                if op == OP_PHI || dh != 0u32 {
+                    if dh >= HOME_XMM_TAG {
+                        tr.fp_def[dh & 31u32] = r;
+                    } else if dh < homes {
+                        tr.home_def[dh] = r;
+                    }
+                    let dr = rv_home_reg(code, dh);
+                    if dr < 32u32 { tr.reg_def[dr] = r; }
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+    tr.state[0] = start + cnt * 7u32;
+}
+
+local fn rv_bw_val_unclobbered_fast(code: Words, tape: Words, tr: RvClobTrack, from_row: U32, to_row: U32, val: U32) -> Bool {
+    let tlen = tape.length;
+    if val < TAPE_FIRST_ROW || val >= tlen || tape[val] == OP_CONST { return true; }
+    let is_p = tape[val] == OP_PARAM;
+    let h = if is_p && tape[val + 5u32] < HOME_XMM_TAG { tape[val + 1u32] } else { tape[val + 5u32] };
+    if !is_p && h == 0u32 { return false; }
+    if to_row <= from_row { return true; }
+    let rem = to_row - from_row;
+    if rem <= 7u32 { return true; }
+    prove rem > 7u32;
+    rv_clob_advance(code, tape, tr, to_row);
+    let vr = rv_home_reg(code, h);
+    var last_clob = 0u32;
+    if vr < 32u32 {
+        last_clob = tr.reg_def[vr];
+        if ((RV_CLOBBER_GP_VOLATILE >> vr) & 1u32) != 0u32 {
+            if tr.state[1] > last_clob { last_clob = tr.state[1]; }
+            let scratch_mask = (1u32 << 5) | (1u32 << 6) | (1u32 << 7) | (1u32 << 10) |
+                (1u32 << 11) | (1u32 << 12) | (1u32 << 28) | (1u32 << 29);
+            if ((scratch_mask >> vr) & 1u32) != 0u32 && tr.state[2] > last_clob {
+                last_clob = tr.state[2];
+            }
+        }
+        return last_clob <= from_row;
+    }
+    if h >= HOME_XMM_TAG {
+        let fp_vol = (h & 31u32) < 16u32;
+        var last_fp_clob = tr.fp_def[h & 31u32];
+        if fp_vol && tr.state[1] > last_fp_clob { last_fp_clob = tr.state[1]; }
+        if last_fp_clob <= from_row { return true; }
+        return rv_bw_val_unclobbered(code, tape, from_row, to_row, val);
+    }
+    if h < tr.home_def.length {
+        return tr.home_def[h] <= from_row;
+    }
+    rv_bw_val_unclobbered(code, tape, from_row, to_row, val)
+}
+
 fn rv_bw_val_unclobbered(code: Words, tape: Words, from_row: U32, to_row: U32, val: U32) -> Bool {
     let tlen = tape.length;
     if val < TAPE_FIRST_ROW { return true; }
@@ -1083,6 +1202,7 @@ fn rv_bw_val_unclobbered(code: Words, tape: Words, from_row: U32, to_row: U32, v
     let h = if is_p && tape[val + 5] < HOME_XMM_TAG { tape[val + 1] } else { tape[val + 5] };
     if !is_p && h == 0u32 { return false; }
     let vr = rv_home_reg(code, h);
+    let fp_vol = h >= HOME_XMM_TAG && (h & 31u32) < 16u32;
     var r = from_row + 7u32;
     while r < to_row {
         let op = tape[r];
@@ -1098,18 +1218,20 @@ fn rv_bw_val_unclobbered(code: Words, tape: Words, from_row: U32, to_row: U32, v
                 }
                 mv = tape[mv + 2];
             }
-        } else if vr < 32u32 && ((RV_CLOBBER_GP_VOLATILE >> vr) & 1u32) != 0u32 &&
+        } else if ((vr < 32u32 && ((RV_CLOBBER_GP_VOLATILE >> vr) & 1u32) != 0u32) || fp_vol) &&
             (op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_MEM_BULK ||
              ((op == OP_RUNTIME_CALL || packed_mem_op(op)) && (tape[r + 1] & RUNTIME_SVC_HOISTED_BIT) == 0u32) ||
              native_call_like_op(op) || op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC ||
              op == OP_OBJECT_STORE || op == OP_OBJECT_LOAD || op == OP_OBJECT_REPLACE ||
              (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION ||
-             byte_reduce_opcode(op) ||
-             (((((1u32 << 5) | (1u32 << 6) | (1u32 << 7) | (1u32 << 10) | (1u32 << 11) | (1u32 << 12) |
-               (1u32 << 28) | (1u32 << 29)) >> vr) & 1u32) != 0u32 &&
-              (op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
-               (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) ||
-               op == OP_RUNTIME_CALL || packed_mem_op(op)))) {
+             byte_reduce_opcode(op)) {
+            return false;
+        } else if vr < 32u32 &&
+            (((((1u32 << 5) | (1u32 << 6) | (1u32 << 7) | (1u32 << 10) | (1u32 << 11) | (1u32 << 12) |
+              (1u32 << 28) | (1u32 << 29)) >> vr) & 1u32) != 0u32) &&
+            (op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+             (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) ||
+             op == OP_RUNTIME_CALL || packed_mem_op(op)) {
             return false;
         } else if op != OP_DEBUG && op != OP_TOMBSTONE && op != OP_CONST && op != OP_PARAM &&
             op != OP_ARG_LINK && op != OP_EDGE_MOVE && op != OP_BRANCH &&
@@ -1170,6 +1292,8 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
     let no_simd_mode = (native_checks & 64u32) != 0;
     let rvv_on = (native_checks & NATIVE_CHECK_RVV) != 0;
     let end = tape.length;
+    let n_rows = end / 7u32;
+    let row_flags = bst.row_flags;
     let shared_addr_cands: Array<U32> = [];
 
     native_bw_init_rows_and_cfg(tape, bw_rows, NATIVE_BW_CFG_MODE_LINEAR);
@@ -1177,7 +1301,46 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
     let branch_incoming = &branch_incoming_buf;
     native_ensure_branch_incoming(tape, probes, branch_incoming);
 
-    // Mark bottom-tested loop headers and exits multi-pred so OP_BLOCK always flushes.
+    // Precompute O(1) row_flags (probes, sunk loads, ptr loop headers) across Phase 1a & Phase 2.
+    let _ = reset_words(row_flags, 0);
+    if probes.length != 0u32 || rv_sunk.length != 0u32 || rv_ptrs.length > 1u32 {
+        append_zero_words(row_flags, n_rows);
+        let pcnt_r = probes.length / PROBE_STRIDE;
+        var pidx_r = 0u32;
+        while pidx_r < pcnt_r {
+            invariant pidx_r <= pcnt_r
+            decreases pcnt_r - pidx_r
+            let pr_r = probes[pidx_r * PROBE_STRIDE];
+            if pr_r < end { row_flags[pr_r / 7u32] = row_flags[pr_r / 7u32] | RV_BW_RF_PROBE; }
+            pidx_r = pidx_r + 1u32;
+        }
+        var si_r = 0u32;
+        while si_r + 1u32 < rv_sunk.length {
+            let sr_r = rv_sunk[si_r];
+            let sb_r = rv_sunk[si_r + 1u32];
+            if sr_r < end { row_flags[sr_r / 7u32] = row_flags[sr_r / 7u32] | RV_BW_RF_SUNK_SRC; }
+            if sb_r < end { row_flags[sb_r / 7u32] = row_flags[sb_r / 7u32] | RV_BW_RF_SUNK_BLK; }
+            si_r = si_r + 4u32;
+        }
+        if rv_ptrs.length > 1u32 {
+            var pbi_r = 1u32;
+            while pbi_r < rv_ptrs.length {
+                let bidx_r = rv_ptrs[pbi_r];
+                if bidx_r < bot_loops.length {
+                    let phdr_r = bot_loops[bidx_r];
+                    if phdr_r < end { row_flags[phdr_r / 7u32] = row_flags[phdr_r / 7u32] | RV_BW_RF_PTR_HDR; }
+                }
+                pbi_r = pbi_r + 8u32;
+            }
+        }
+    }
+
+    // Mark bottom-tested loop headers and exits multi-pred and precompute O(1) bot_role table.
+    let bot_role_buf: Array<U32> = [];
+    let bot_role = &bot_role_buf;
+    if bot_loops.length != 0u32 {
+        append_zero_words(bot_role, n_rows);
+    }
     var bi_cfg = 0u32;
     while bi_cfg < bot_loops.length {
         let bhdr = bot_loops[bi_cfg];
@@ -1187,8 +1350,15 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
             let rb_h = ri_h * RV_BW_ROW_STRIDE;
             bw_rows[rb_h + RV_BW_F_CFG] = bw_rows[rb_h + RV_BW_F_CFG] + 2u32;
         }
+        let b1 = bot_loops[bi_cfg + 1];
+        let b2 = bot_loops[bi_cfg + 2];
+        let b3 = bot_loops[bi_cfg + 3];
+        if b1 >= 7 && b1 < end { bot_role[b1 / 7u32] = 1u32; }
+        if b2 >= 7 && b2 < end { bot_role[b2 / 7u32] = 1u32; }
+        if b3 >= 7 && b3 < end { bot_role[b3 / 7u32] = 1u32; }
         let blb = bot_loops[bi_cfg + 4];
         if blb >= 7 && blb < end {
+            bot_role[blb / 7u32] = bi_cfg + 2u32;
             let bft = native_next_real(tape, blb);
             if bft >= 7 && bft < end && tape[bft] == OP_BLOCK {
                 let rb_f = (bft / 7) * RV_BW_ROW_STRIDE;
@@ -1197,6 +1367,17 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
         }
         bi_cfg = bi_cfg + 8;
     }
+
+    let clob_reg_buf: Array<U32> = [];
+    let clob_fp_buf: Array<U32> = [];
+    let clob_home_buf: Array<U32> = [];
+    let clob_st_buf: Array<U32> = [7u32, 0u32, 0u32, homes + 1u32];
+    let clob_tr = RvClobTrack::{
+        reg_def: &clob_reg_buf
+        fp_def: &clob_fp_buf
+        home_def: &clob_home_buf
+        state: &clob_st_buf
+    };
 
     let h_stamp_buf: Array<U32> = [];
     let h_stamp = &h_stamp_buf;
@@ -1235,32 +1416,19 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
             row = row + 7;
             continue;
         }
-        if rv_sunk.length != 0 && rv_bw_is_sunk_row(rv_sunk, row) {
+        if row_flags.length != 0u32 && (row_flags[ri] & RV_BW_RF_SUNK_SRC) != 0u32 {
             if ac < actions.length && actions[ac] == row { ac = ac + 3; }
             row = row + 7;
             continue;
         }
-        if bot_loops.length != 0 {
-            var bli = 0u32;
-            var bl_skip = false;
-            var bl_back = 0u32;
-            while bli < bot_loops.length {
-                if row == bot_loops[bli + 1] || row == bot_loops[bli + 2] || row == bot_loops[bli + 3] {
-                    bl_skip = true;
-                    break;
-                }
-                if row == bot_loops[bli + 4] {
-                    bl_back = bli + 1;
-                    break;
-                }
-                bli = bli + 8;
-            }
-            if bl_skip {
+        if bot_role.length != 0u32 {
+            let brole = bot_role[ri];
+            if brole == 1u32 {
                 row = row + 7;
                 continue;
             }
-            if bl_back != 0 {
-                let bi = bl_back - 1;
+            if brole >= 2u32 {
+                let bi = brole - 2u32;
                 bw_rows[rb + RV_BW_F_PLAN] = RV_BW_PLAN_BOT_BACK;
                 bw_rows[rb + RV_BW_F_AUX] = bi;
                 bw_rows[rb + RV_BW_F_AUX2] = if active_ptr_bi == bi + 1 { bi + 1 } else { 0u32 };
@@ -1480,7 +1648,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                 cur_seg = cur_seg + 1;
             }
             bw_rows[rb + RV_BW_F_SEG] = cur_seg;
-            if rv_ptrs.length > 1 {
+            if rv_bw_row_flag(row_flags, row, RV_BW_RF_PTR_HDR) {
                 var pbi = 1u32;
                 while pbi < rv_ptrs.length {
                     let bidx = rv_ptrs[pbi];
@@ -1518,6 +1686,15 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                         var vbi = 0u32;
                         while vbi < bot_loops.length {
                             if bot_loops[vbi + 4] == vlb {
+                                if bot_role.length != 0u32 {
+                                    let vb1 = bot_loops[vbi + 1];
+                                    let vb2 = bot_loops[vbi + 2];
+                                    let vb3 = bot_loops[vbi + 3];
+                                    if vb1 >= 7 && vb1 < end { bot_role[vb1 / 7u32] = 0u32; }
+                                    if vb2 >= 7 && vb2 < end { bot_role[vb2 / 7u32] = 0u32; }
+                                    if vb3 >= 7 && vb3 < end { bot_role[vb3 / 7u32] = 0u32; }
+                                    if vlb >= 7 && vlb < end { bot_role[vlb / 7u32] = 0u32; }
+                                }
                                 bot_loops[vbi] = 0; bot_loops[vbi + 1] = 0; bot_loops[vbi + 2] = 0;
                                 bot_loops[vbi + 3] = 0; bot_loops[vbi + 4] = 0;
                             }
@@ -1700,19 +1877,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                     tidx_pred_count(tidx, flw_b) == 1 && tidx_first_pred(tidx, flw_b) == row &&
                     (branch_incoming[flw_b / 7] & U32_LOW31_MASK) == 1 &&
                     (bw_rows[(flw_b / 7) * RV_BW_ROW_STRIDE + RV_BW_F_CFG] & U32_LOW31_MASK) <= 1 {
-                    var ok_ft = true;
-                    var sfi = 0u32;
-                    while sfi < bst.rv_sunk_loads.length {
-                        if bst.rv_sunk_loads[sfi + 1] == flw_b { ok_ft = false; break; }
-                        sfi = sfi + 4;
-                    }
-                    if ok_ft && rv_ptrs.length > 1 {
-                        var pfi = 1u32;
-                        while pfi < rv_ptrs.length {
-                            if bot_loops[rv_ptrs[pfi]] == flw_b { ok_ft = false; break; }
-                            pfi = pfi + 8;
-                        }
-                    }
+                    let ok_ft = !rv_bw_row_flag(row_flags, flw_b, RV_BW_RF_SUNK_BLK | RV_BW_RF_PTR_HDR);
                     if ok_ft {
                         br_keep_ft = true;
                         ft_blk = flw_b;
@@ -1941,7 +2106,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                 bw_rows[rb + RV_BW_F_ESCAPES] = 1;
                 cur_seg = cur_seg + 1;
             }
-            if probes.length != 0 && row != tape[5] && op == OP_RUNTIME_CALL && native_has_probe_at(probes, row) {
+            if row != tape[5] && op == OP_RUNTIME_CALL && rv_bw_row_flag(row_flags, row, RV_BW_RF_PROBE) {
                 bw_rows[rb + RV_BW_F_ESCAPES] = 1;
                 cur_seg = cur_seg + 1;
             }
@@ -1992,7 +2157,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                     let bn_ok_m = bn_m >= TAPE_FIRST_ROW && bn_m < end &&
                         (tape[bn_m] == OP_CONST || tape[bn_m] == OP_PARAM || tape[bn_m] == OP_PHI ||
                             bw_rows[(bn_m / 7) * RV_BW_ROW_STRIDE + RV_BW_F_PLAN] != RV_BW_PLAN_SKIP);
-                    if bn_ok_m && rv_bw_val_unclobbered(code, tape, addr_m, row, bn_m) &&
+                    if bn_ok_m && rv_bw_val_unclobbered_fast(code, tape, clob_tr, addr_m, row, bn_m) &&
                         rv_bw_try_skip_folded_addr(tape, bw_rows, addr_m, cur_seg, result) {
                         amode_m = 1u32;
                         native_bw_touch_row_use(tape, bn_m, cur_seg, bw_rows);
@@ -2004,7 +2169,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                         let arb_m = (addr_m / 7) * RV_BW_ROW_STRIDE;
                         if bw_rows[arb_m + RV_BW_F_PLAN] == RV_BW_PLAN_NORMAL &&
                             bw_rows[arb_m + RV_BW_F_AUX] == 0u32 && bw_rows[arb_m + RV_BW_F_AUX2] == 0u32 &&
-                            rv_bw_val_unclobbered(code, tape, bn_m, row, bn_m) {
+                            rv_bw_val_unclobbered_fast(code, tape, clob_tr, bn_m, row, bn_m) {
                             amode_m = 1u32;
                             shared_addr_cands.push(addr_m);
                             native_bw_touch_row_use(tape, bn_m, cur_seg, bw_rows);
@@ -2091,7 +2256,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                 bw_rows[rb + RV_BW_F_ESCAPES] = 1;
                 cur_seg = cur_seg + 1;
             }
-            if probes.length != 0 && row != tape[5] && op == OP_OBJECT_LOAD && native_has_probe_at(probes, row) {
+            if row != tape[5] && op == OP_OBJECT_LOAD && rv_bw_row_flag(row_flags, row, RV_BW_RF_PROBE) {
                 bw_rows[rb + RV_BW_F_ESCAPES] = 1;
                 cur_seg = cur_seg + 1;
             }
@@ -2237,7 +2402,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                                     tape[slh_z] != OP_CONST && !native_forwarded(tape, slh_z) {
                                     let sl_ok = tape[slh_z] == OP_PARAM || tape[slh_z] == OP_PHI ||
                                         bw_rows[(slh_z / 7) * RV_BW_ROW_STRIDE + RV_BW_F_PLAN] != RV_BW_PLAN_SKIP;
-                                    if sl_ok && rv_bw_val_unclobbered(code, tape, side_z, row, slh_z) &&
+                                    if sl_ok && rv_bw_val_unclobbered_fast(code, tape, clob_tr, side_z, row, slh_z) &&
                                         rv_bw_try_skip_folded_addr(tape, bw_rows, side_z, cur_seg, result) {
                                         skip_shl = side_z;
                                         if slh_z < 65536u32 && (tape[slh_z] == OP_I64_EXTEND_I32_U || tape[slh_z] == OP_U32_PAIR) {
@@ -2246,7 +2411,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                                                 !native_forwarded(tape, zraw) {
                                                 let zr_ok = tape[zraw] == OP_PARAM || tape[zraw] == OP_PHI ||
                                                     bw_rows[(zraw / 7) * RV_BW_ROW_STRIDE + RV_BW_F_PLAN] != RV_BW_PLAN_SKIP;
-                                                if zr_ok && rv_bw_val_unclobbered(code, tape, slh_z, row, zraw) &&
+                                                if zr_ok && rv_bw_val_unclobbered_fast(code, tape, clob_tr, slh_z, row, zraw) &&
                                                     rv_bw_try_skip_folded_addr(tape, bw_rows, slh_z, cur_seg, result) {
                                                     skip_zext = slh_z;
                                                 }
@@ -2338,7 +2503,7 @@ fn rv_bw_phase1_plan_rows(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> U32 {
                 native_bw_mark_row_operands_escape(tape, imms, row, bw_rows, uses);
                 native_bw_record_home_def(code, tape, row, cur_seg, h_stamp);
             }
-            if probes.length != 0 && (op == OP_OBJECT_ALLOC || op == OP_OBJECT_LOAD) && native_has_probe_at(probes, row) {
+            if (op == OP_OBJECT_ALLOC || op == OP_OBJECT_LOAD) && rv_bw_row_flag(row_flags, row, RV_BW_RF_PROBE) {
                 bw_rows[rb + RV_BW_F_ESCAPES] = 1;
                 cur_seg = cur_seg + 1;
             }
@@ -3975,7 +4140,7 @@ fn rv_bw_emit_edge(
     let uses_buf: Array<U32> = [];
     native_bw_mark_row_spilled(bcode, tape, ctx.imms, spilled, row, &uses_buf);
     native_bw_word_reset_clean(ins, bcode[1]);
-    // Temporarily prevent `rv_short_backedge` from firing inside `native_edge` (which assumes forward PCs):
+    // Temporarily prevent forward-PC backedge helpers from firing inside `native_edge`:
     // `native_edge` calls `rv_try_backedge_test` (checks `tape[yes + 1] < code[0]`) and `native_to_block`
     // (checks `target < row`). Since `ins[0]` is local, we emit moves with `tape[row + 4] = tgt` and then emit the jump cleanly!
     let saved_flw = tape[row + 4];
@@ -4210,8 +4375,8 @@ fn rv_bw_phase2_emit_row(
 
     // Emit post-row slot probes AFTER `brow` (so prepended FIRST in backward order!) for
     // entry-block handle loads (`OP_OBJECT_LOAD` / `OP_RUNTIME_CALL` e.g. `SVC_REF_GET32`).
-    if probes.length != 0 && brow != tape[5] && (op == OP_OBJECT_LOAD || op == OP_RUNTIME_CALL) &&
-        native_has_probe_at(probes, brow) {
+    if brow != tape[5] && (op == OP_OBJECT_LOAD || op == OP_RUNTIME_CALL) &&
+        rv_bw_row_flag(bst.row_flags, brow, RV_BW_RF_PROBE) {
         rv_bw_flush_all(bcode, st, spilled);
         native_bw_mark_val_spilled(bcode, tape, spilled, brow);
         native_bw_word_reset_clean(ins, bcode[1]);
@@ -4528,7 +4693,7 @@ fn rv_bw_phase2_emit_row(
             return;
         }
         rv_bw_flush_all(bcode, st, spilled);
-        if bst.rv_sunk_loads.length != 0 {
+        if rv_bw_row_flag(bst.row_flags, brow, RV_BW_RF_SUNK_BLK) {
             var sbi = bst.rv_sunk_loads.length;
             while sbi >= 4 {
                 sbi = sbi - 4;
@@ -4559,7 +4724,7 @@ fn rv_bw_phase2_emit_row(
             }
         }
         bw_rows[rb + RV_BW_F_BLOCK_REV] = bcode[0];
-        if bst.rv_ptrs.length > 1 {
+        if rv_bw_row_flag(bst.row_flags, brow, RV_BW_RF_PTR_HDR) {
             var pbi = 1u32;
             var matched_bidx = U32_MAX;
             while pbi < bst.rv_ptrs.length {
@@ -4601,7 +4766,7 @@ fn rv_bw_phase2_emit_row(
     if op == OP_EDGE {
         rv_bw_flush_all(bcode, st, spilled);
         rv_bw_emit_edge(ctx, bst, ins, ins_fix, brow);
-        if has_edge_probes && brow != tape[5] && native_has_probe_at(probes, brow) {
+        if has_edge_probes && brow != tape[5] && rv_bw_row_flag(bst.row_flags, brow, RV_BW_RF_PROBE) {
             rv_bw_flush_all(bcode, st, spilled);
             native_bw_word_reset_clean(ins, bcode[1]);
             let has_cp = native_has_call_probe_at(probes, brow);
@@ -4945,7 +5110,7 @@ fn rv_bw_phase2_emit_row(
         }
     }
     // First prepend any post-OP_OBJECT_ALLOC probe BEFORE the alloc (so it runs AFTER alloc in forward order!).
-    if probes.length != 0 && op == OP_OBJECT_ALLOC && native_has_probe_at(probes, brow) {
+    if op == OP_OBJECT_ALLOC && rv_bw_row_flag(bst.row_flags, brow, RV_BW_RF_PROBE) {
         rv_bw_flush_all(bcode, st, spilled);
         native_bw_word_reset_clean(ins, bcode[1]);
         let has_cp8 = native_has_call_probe_at(probes, brow);
@@ -5254,6 +5419,7 @@ fn rv_bw_phase3_finalize_fixups(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Bo
     }
 
     // 3. Exact iterative branch & stub relaxation (converges in 0 passes for 99.9% of functions, <= 6 passes worst case).
+    var converged = false;
     var pass = 0u32;
     while pass < 6 {
         invariant pass <= 6u32
@@ -5392,7 +5558,10 @@ fn rv_bw_phase3_finalize_fixups(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Bo
             }
             gi = gi + 2;
         }
-        if !any_exp { break; }
+        if !any_exp {
+            converged = true;
+            break;
+        }
 
         // Rebuild `code` in one linear pass with relaxed branches and shift all PCs!
         let sh_buf: Array<U32> = [];
@@ -5494,6 +5663,10 @@ fn rv_bw_phase3_finalize_fixups(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Bo
             di = di + RV_BW_DBG_EV_STRIDE;
         }
         pass = pass + 1;
+    }
+    if !converged {
+        code[1] = code[1] | CODE_FLAG_EMIT_ERR;
+        return false;
     }
 
     // 4. Write finalized `OP_BLOCK` PCs back into `tape[blk + 1]` (needed by `rv_schedule_machine_code`)
@@ -5886,6 +6059,54 @@ fn rv_bw_phase4_replay_debug(ctx: RvBwCtx, bst: RvBwState, plan: Words) -> Unit 
 // Top-Level RV64 Backward Function Emitter Entry Point
 // ============================================================================
 
+// Compact out FIXUP_KIND_RESOLVED entries and sort surviving fixup triples
+// `[kind, pos, dst]` by ascending PC (`pos`) so `native_cached_prefix` binary
+// search and ELF relocation emission see strictly ascending fixup positions.
+fn rv_bw_sort_fixups(fixups: Words) -> Unit {
+    var wr = 0u32;
+    var rd = 0u32;
+    while rd < fixups.length {
+        if fixups[rd] != FIXUP_KIND_RESOLVED {
+            if wr != rd {
+                fixups[wr] = fixups[rd];
+                fixups[wr + 1] = fixups[rd + 1];
+                fixups[wr + 2] = fixups[rd + 2];
+            }
+            wr = wr + 3;
+        }
+        rd = rd + 3;
+    }
+    if wr != fixups.length { let _ = reset_words(fixups, wr); }
+    let n = wr / 3;
+    let half = n >> 1;
+    var gap = half;
+    while gap > 0 {
+        invariant gap <= half
+        decreases gap
+        var i = gap;
+        while i < n {
+            invariant i >= gap
+            decreases n - i
+            let k = fixups[i * 3];
+            let p = fixups[i * 3 + 1];
+            let d = fixups[i * 3 + 2];
+            var j = i;
+            while j >= gap && fixups[(j - gap) * 3 + 1] > p {
+                fixups[j * 3] = fixups[(j - gap) * 3];
+                fixups[j * 3 + 1] = fixups[(j - gap) * 3 + 1];
+                fixups[j * 3 + 2] = fixups[(j - gap) * 3 + 2];
+                j = j - gap;
+            }
+            fixups[j * 3] = k;
+            fixups[j * 3 + 1] = p;
+            fixups[j * 3 + 2] = d;
+            i = i + 1;
+        }
+        gap = gap >> 1;
+    }
+}
+
+#locality("cold")
 fn rv64_emit_backward_function(ctx: RvBwCtx, plan: Words, rv_sched: Words) -> U32 {
     let code = ctx.code;
     let tape = ctx.tape;
@@ -5939,11 +6160,9 @@ fn rv64_emit_backward_function(ctx: RvBwCtx, plan: Words, rv_sched: Words) -> U3
     let init_code_flags = code[1] | (if (native_checks & 2) != 0 { CODE_FLAG_SPILL_REPORT } else { 0u32 });
     let pro_buf: Array<U32> = [0u32, code[1]];
     let pro_fix: Array<U32> = [];
-    if inline_recur && !preserved && !frame && !has_vectors && !native_register_leaf(code) {
-        let sw = recur_match_shrink_wrap(tape, result, module, function);
-        if sw.matched {
-            rv_emit_recur_shrink_wrap(&pro_buf, &pro_fix, flags, sw, module_max_recursion_depth(module));
-        }
+    if inline_recur && !preserved && !frame && !has_vectors && !native_register_leaf(code) &&
+        ctx.recur_sw.length >= 7u32 {
+        rv_emit_recur_shrink_wrap(&pro_buf, &pro_fix, flags, recur_sw_unpack(ctx.recur_sw), module_max_recursion_depth(module));
     }
     if !has_vectors && pmap.length != 0 && !is_variadic_fn(module, function) {
         let _ = rv_prologue_with_pmap(&pro_buf, arity, homes, function, module, pmap);
@@ -5990,6 +6209,7 @@ fn rv64_emit_backward_function(ctx: RvBwCtx, plan: Words, rv_sched: Words) -> U3
     let seg_gp_buf: Array<U32> = [];
     let seg_fp_buf: Array<U32> = [];
     let block_pc_buf: Array<U32> = [];
+    let row_flags_buf: Array<U32> = [];
     let meta_buf: Array<U32> = [
         U32_MAX,
         u32_low(epilogue_restore),
@@ -6019,6 +6239,7 @@ fn rv64_emit_backward_function(ctx: RvBwCtx, plan: Words, rv_sched: Words) -> U3
         seg_gp_pool: &seg_gp_buf;
         seg_fp_pool: &seg_fp_buf;
         block_pc: &block_pc_buf;
+        row_flags: &row_flags_buf;
         meta: &meta_buf;
     };
 

@@ -2609,22 +2609,6 @@ fn inline_in_arg_list(tape: Words, first: U32, target: U32) -> Bool {
     false
 }
 
-fn inline_row_uses_target(tape: Words, row: U32, target: U32) -> Bool {
-    let op = tape[row];
-    if op == OP_BINDING { return tape[row + 3] == target; }
-    if op == OP_MUTABLE_SNAPSHOT { return tape[row + 3] == target || tape[row + 4] == target; }
-    let links = if op == OP_DEBUG { debug_tape_link_mask(tape[row + 1]) } else { cached_link_mask(op) };
-    var field = 1u32;
-    while field < 32 {
-        invariant field >= 1u32 && field <= 32u32;
-        decreases 32u32 - field;
-        if (links >> field) == 0 { break; }
-        if (links & (1u32 << field)) != 0 && tape[row + field] == target { return true; }
-        field = field + 1;
-    }
-    false
-}
-
 local fn inline_borrow_eligible(tape: Words, borrow_row: U32, body_start: U32) -> Bool {
     returns(r => !r || borrow_row >= TAPE_FIRST_ROW)
     if borrow_row < TAPE_FIRST_ROW || borrow_row >= tape.length { return false; }
@@ -3199,6 +3183,9 @@ fn native_inline_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
         if values > max_vals_cap || operations > max_ops_cap { return false; }
         row = row + TAPE_STRIDE;
     }
+    if last_exec_op == OP_UNREACHABLE && ret_count == 0 {
+        return false;
+    }
     if ret_count != 0 && (last_exec_op == OP_TRAP || (branches == 0 && (last_exec_op == OP_EDGE || last_exec_op == OP_BRANCH))) {
         return false;
     }
@@ -3267,11 +3254,12 @@ fn inline_can_accept_args(tape: Words, first: U32) -> Bool {
     true
 }
 
-fn forward_local_struct_word(tape: Words, owner: U32, word_offset: U32, load_wide: Bool) -> U32 {
+fn forward_local_struct_word(tape: Words, owner: U32, word_offset: U32, load_words: U32) -> U32 {
+    if load_words == 0u32 { return 0; }
     if tape[owner] != OP_OBJECT_ALLOC && tape[owner] != OP_OBJECT_ELIDED { return 0; }
     if owner > U32_MAX - TAPE_STRIDE { return 0; }
     let stop_scan = owner + TAPE_STRIDE;
-    let lw = if load_wide { 2u32 } else { 1u32 };
+    let lw = load_words;
     var scan = tape.length;
     if scan <= stop_scan { return 0; }
     var steps = 0u32;
@@ -3287,7 +3275,8 @@ fn forward_local_struct_word(tape: Words, owner: U32, word_offset: U32, load_wid
             if sop == OP_OBJECT_STORE && unalias(tape, tape[scan + 1]) == owner {
                 let store_off = tape[scan + 6];
                 let sval = unalias(tape, tape[scan + 2]);
-                let sw = if sval >= TAPE_FIRST_ROW && is_wide(tape[sval + 6]) { 2u32 } else { 1u32 };
+                let sty = if sval >= TAPE_FIRST_ROW { tape[sval + 6] } else { 0u32 };
+                let sw = if vector_type(sty) { 4u32 } else if is_wide(sty) { 2u32 } else { 1u32 };
                 if store_off == word_offset && sw == lw { return sval; }
                 if store_off < word_offset + lw && word_offset < store_off + sw { return 0; }
             }
@@ -3470,6 +3459,12 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
             patch_jmp.push(0);
             patch_jmp.push(row);
             last_emitted_term = true;
+        } else if code == OP_UNREACHABLE {
+            if !last_emitted_term {
+                tape[6] = tape[6] | TAPE_FLAG_CONTROL;
+                value = value_node(tape, OP_UNREACHABLE, 0, 0, 0);
+                last_emitted_term = true;
+            }
         } else if code == OP_RETURN && patch_br.length != 0 {
             tape[6] = tape[6] | TAPE_FLAG_CONTROL;
             if is_unit_ret {
@@ -3506,7 +3501,10 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
             if module[target_fn + MOD_FN_KIND] != MOD_KIND_EXTERN &&
                 module[target_fn + MOD_FN_STATE] != MOD_FN_STATE_CONST &&
                 module[target_fn + MOD_FN_STATE] != MOD_FN_STATE_VARYING {
-                tape[6] = tape[6] | TAPE_FLAG_PENDING_CALL;
+                let trty = repr_type(module, module[target_fn + MOD_FN_RETURN_TYPE]);
+                if trty != TY_UNIT && !is_aggregate_repr(module, trty) && !fn_uses_multi_ret(module, target_fn) {
+                    tape[6] = tape[6] | TAPE_FLAG_PENDING_CALL;
+                }
             }
             value = value_node(tape, OP_CALL, target_fn, arg_head, body[row + 6]);
             tape[2] = value;
@@ -3548,7 +3546,9 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
         } else if code == OP_OBJECT_LOAD {
             let own = unalias(tape, inline_mapped(body, mapped, body[row + 1]));
             let off = body[row + 2];
-            let fwd = forward_local_struct_word(tape, own, off, is_wide(body[row + 6]));
+            let load_ty = body[row + 6];
+            let load_w = if vector_type(load_ty) { 4u32 } else if is_wide(load_ty) { 2u32 } else { 1u32 };
+            let fwd = forward_local_struct_word(tape, own, off, load_w);
             if fwd != 0 && tape[fwd + 6] == body[row + 6] {
                 value = fwd;
             } else {
@@ -3567,7 +3567,9 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
                 if inline_local_ref_target(tape, ref_arg, tape.length, body[row + 6], &ref_out) {
                     let own = ref_out[0];
                     let off = ref_out[1];
-                    let fwd = forward_local_struct_word(tape, own, off, is_wide(body[row + 6]));
+                    let load_ty = body[row + 6];
+                    let load_w = if vector_type(load_ty) { 4u32 } else if is_wide(load_ty) { 2u32 } else { 1u32 };
+                    let fwd = forward_local_struct_word(tape, own, off, load_w);
                     if fwd != 0 && (tape[fwd + 6] == body[row + 6] ||
                         ((integer_type(tape[fwd + 6]) || tape[fwd + 6] == TY_BOOL) &&
                          is_wide(tape[fwd + 6]) == is_wide(body[row + 6]))) {
@@ -3714,7 +3716,7 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
             value = rebrand_value(tape, inline_mapped(body, mapped, body[row + 1]), body[row + 6]);
         } else if code != OP_BINDING && code != OP_ARG_LINK && code != INLINE_OP_BRANCH_FRAME &&
             code != OP_BLOCK && code != OP_TOMBSTONE && code != OP_EDGE_MOVE &&
-            code != OP_MUTABLE_SNAPSHOT && code != OP_LOOP_CONTEXT && code != OP_UNREACHABLE &&
+            code != OP_MUTABLE_SNAPSHOT && code != OP_LOOP_CONTEXT &&
             code != OP_RANGE_FACT && code != OP_RANGE_SCOPE && code != OP_PLANNER_BARRIER {
             let int_op = inline_tape_operator(code);
             if int_op != 0 {
@@ -3932,6 +3934,7 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
     }
     if rewritten_borrows.length != 0 {
         inline_retire_dead_borrows(tape, rewritten_borrows, first, body_start, ret_val);
+        local_span_cache_invalidate(module);
     }
     ret_val
 }
@@ -4123,9 +4126,11 @@ fn lower_call(tape: Words, module: Words, routines: U64, arguments: U64, close: 
     if aggregate { return u32_pair(result, u32_high(close)); }
     if void_call { return u32_pair(rebrand_value(tape, constant_node(tape, TY_UNIT, 0u64), ty), u32_high(close)); }
     let state = module[callee + MOD_FN_STATE];
-    if module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && state != MOD_FN_STATE_CONST && state != MOD_FN_STATE_VARYING &&
-        !is_aggregate_repr(module, repr_type(module, module[callee + MOD_FN_RETURN_TYPE])) {
-        tape[6] = tape[6] | TAPE_FLAG_PENDING_CALL;
+    if module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && state != MOD_FN_STATE_CONST && state != MOD_FN_STATE_VARYING {
+        let crty = repr_type(module, module[callee + MOD_FN_RETURN_TYPE]);
+        if crty != TY_UNIT && !is_aggregate_repr(module, crty) && !fn_uses_multi_ret(module, callee) {
+            tape[6] = tape[6] | TAPE_FLAG_PENDING_CALL;
+        }
     }
     let value = if state == MOD_FN_STATE_CONST && !block_proof_inline {
         constant_node(tape, ty, u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI]))

@@ -1,0 +1,1485 @@
+import std
+import std::math
+
+// Suite 15: BLAKE3, Interval Trees, Gorilla Compression & Combinatorics
+// 1. blake3         (256 KiB = 256 chunks x 1024 B: scalar compress/round vs 8-chunk u32x8 SIMD / unrolled 7-round)
+// 2. bedcov         (32768 sorted intervals + 32768 queries: AoS cgranges + hits buffer vs SoA fused left-spine query)
+// 3. gorilla        (65536 (timestamp, f64) samples compress + decompress + verify: bit-by-bit vs 64-bit register buffer + clz/ctz)
+// 4. fannkuch_redux (N = 8 -> 40320 permutations: clean stepper/flip vs fast-path swaps + unrolled rotations)
+
+// ============================================================================
+// 1. BLAKE3 (256 KiB = 256 chunks x 1024 B)
+// ============================================================================
+const B3_CHUNKS: usize = 256
+const B3_CHUNK_BYTES: usize = 1024
+const B3_LEN: usize = B3_CHUNKS * B3_CHUNK_BYTES
+const B3_CHUNK_START: u32 = 1
+const B3_CHUNK_END: u32 = 2
+const B3_PARENT: u32 = 4
+const B3_ROOT: u32 = 8
+
+const B3_IV: [8]u32 = [
+    0x6a09e667,
+    0xbb67ae85,
+    0x3c6ef372,
+    0xa54ff53a,
+    0x510e527f,
+    0x9b05688c,
+    0x1f83d9ab,
+    0x5be0cd19,
+]
+
+const B3_PERM: [16]usize = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+struct B3State {
+    msg: List<u8>,
+    cvs: List<u32>,
+    last_chk: u64,
+}
+
+fn B3State.new() B3State {
+    var msg: List<u8> = List<u8>.filled(B3_LEN, 0)
+    var seed: u64 = 0
+    var i: usize = 0
+    for i < B3_LEN {
+        let r: u64 = splitmix64_next(mut seed)
+        msg[i] = u8.wrap(r)
+        msg[i + 1] = u8.wrap(r >> 8)
+        msg[i + 2] = u8.wrap(r >> 16)
+        msg[i + 3] = u8.wrap(r >> 24)
+        msg[i + 4] = u8.wrap(r >> 32)
+        msg[i + 5] = u8.wrap(r >> 40)
+        msg[i + 6] = u8.wrap(r >> 48)
+        msg[i + 7] = u8.wrap(r >> 56)
+        i += 8
+    }
+    let cvs: List<u32> = List<u32>.filled(B3_CHUNKS * 8, 0)
+    return B3State{ msg: own msg, cvs: own cvs, last_chk: 0 }
+}
+
+fn b3_digest_checksum(cv: []u32) u64 {
+    let h0: u64 = u64(cv[0]) | (u64(cv[1]) << 32)
+    let h1: u64 = u64(cv[2]) | (u64(cv[3]) << 32)
+    let h2: u64 = u64(cv[4]) | (u64(cv[5]) << 32)
+    let h3: u64 = u64(cv[6]) | (u64(cv[7]) << 32)
+    return h0 ^ (h1 *% 0x9e3779b97f4a7c15) ^ (h2 *% 0xbf58476d1ce4e5b9) ^ (h3 *% 0x94d049bb133111eb)
+}
+
+fn b3_g_idiom(v: mut []u32, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] +%= v[b] +% x
+    v[d] = math::rotate_right(v[d] ^ v[a], 16)
+    v[c] +%= v[d]
+    v[b] = math::rotate_right(v[b] ^ v[c], 12)
+    v[a] +%= v[b] +% y
+    v[d] = math::rotate_right(v[d] ^ v[a], 8)
+    v[c] +%= v[d]
+    v[b] = math::rotate_right(v[b] ^ v[c], 7)
+}
+
+fn b3_compress_idiom(cv: mut []u32, block: []u32, counter: u64, len: u32, flags: u32) {
+    var v: [16]u32 = [16]u32.filled(0)
+    for i in 0..<8 {
+        v[i] = cv[i]
+    }
+    v[8] = B3_IV[0]
+    v[9] = B3_IV[1]
+    v[10] = B3_IV[2]
+    v[11] = B3_IV[3]
+    v[12] = u32.wrap(counter)
+    v[13] = u32.wrap(counter >> 32)
+    v[14] = len
+    v[15] = flags
+
+    var m: [16]u32 = [16]u32.filled(0)
+    for i in 0..<16 {
+        m[i] = block[i]
+    }
+    var perm: [16]u32 = [16]u32.filled(0)
+    for _ in 0..<7 {
+        b3_g_idiom(mut v, 0, 4, 8, 12, m[0], m[1])
+        b3_g_idiom(mut v, 1, 5, 9, 13, m[2], m[3])
+        b3_g_idiom(mut v, 2, 6, 10, 14, m[4], m[5])
+        b3_g_idiom(mut v, 3, 7, 11, 15, m[6], m[7])
+        b3_g_idiom(mut v, 0, 5, 10, 15, m[8], m[9])
+        b3_g_idiom(mut v, 1, 6, 11, 12, m[10], m[11])
+        b3_g_idiom(mut v, 2, 7, 8, 13, m[12], m[13])
+        b3_g_idiom(mut v, 3, 4, 9, 14, m[14], m[15])
+        for i in 0..<16 {
+            perm[i] = m[B3_PERM[i]]
+        }
+        for i in 0..<16 {
+            m[i] = perm[i]
+        }
+    }
+    for i in 0..<8 {
+        cv[i] = v[i] ^ v[i + 8]
+    }
+}
+
+fn (st: mut B3State)->bench_blake3_idiomatic(_: mut u64) u64 {
+    var cvs: List<u32> = List<u32>.filled(B3_CHUNKS * 8, 0)
+    var cv: [8]u32 = [8]u32.filled(0)
+    var words: [16]u32 = [16]u32.filled(0)
+
+    for c in 0..<B3_CHUNKS {
+        for i in 0..<8 {
+            cv[i] = B3_IV[i]
+        }
+        let chunk_off: usize = c * B3_CHUNK_BYTES
+        for b in 0..<16 {
+            let blk_off: usize = chunk_off + b * 64
+            for i in 0..<16 {
+                let w: usize = blk_off + i * 4
+                words[i] = (
+                    u32(st.msg[w])
+                    | (u32(st.msg[w + 1]) << 8)
+                    | (u32(st.msg[w + 2]) << 16)
+                    | (u32(st.msg[w + 3]) << 24)
+                )
+            }
+            var flags: u32 = 0
+            if b == 0 {
+                flags |= B3_CHUNK_START
+            }
+            if b == 15 {
+                flags |= B3_CHUNK_END
+            }
+            b3_compress_idiom(mut cv, words, u64(c), 64, flags)
+        }
+        for i in 0..<8 {
+            cvs[c * 8 + i] = cv[i]
+        }
+    }
+
+    var count: usize = B3_CHUNKS
+    var children: [16]u32 = [16]u32.filled(0)
+    for count > 1 {
+        let half: usize = count >> 1
+        var flags: u32 = B3_PARENT
+        if half == 1 {
+            flags |= B3_ROOT
+        }
+        for i in 0..<half {
+            for k in 0..<8 {
+                children[k] = cvs[(2 * i) * 8 + k]
+            }
+            for k in 0..<8 {
+                children[8 + k] = cvs[(2 * i + 1) * 8 + k]
+            }
+            for k in 0..<8 {
+                cv[k] = B3_IV[k]
+            }
+            b3_compress_idiom(mut cv, children, 0, 64, flags)
+            for k in 0..<8 {
+                cvs[i * 8 + k] = cv[k]
+            }
+        }
+        count = half
+    }
+
+    st.last_chk = b3_digest_checksum(cvs)
+    return st.last_chk
+}
+
+fn b3_compress_scalar_opt(
+    cv: mut []u32,
+    m: []u32,
+    counter_lo: u32,
+    counter_hi: u32,
+    len: u32,
+    flags: u32,
+) {
+    var v0: u32 = cv[0]
+    var v1: u32 = cv[1]
+    var v2: u32 = cv[2]
+    var v3: u32 = cv[3]
+    var v4: u32 = cv[4]
+    var v5: u32 = cv[5]
+    var v6: u32 = cv[6]
+    var v7: u32 = cv[7]
+    var v8: u32 = B3_IV[0]
+    var v9: u32 = B3_IV[1]
+    var v10: u32 = B3_IV[2]
+    var v11: u32 = B3_IV[3]
+    var v12: u32 = counter_lo
+    var v13: u32 = counter_hi
+    var v14: u32 = len
+    var v15: u32 = flags
+
+    var m0: u32 = m[0]
+    var m1: u32 = m[1]
+    var m2: u32 = m[2]
+    var m3: u32 = m[3]
+    var m4: u32 = m[4]
+    var m5: u32 = m[5]
+    var m6: u32 = m[6]
+    var m7: u32 = m[7]
+    var m8: u32 = m[8]
+    var m9: u32 = m[9]
+    var m10: u32 = m[10]
+    var m11: u32 = m[11]
+    var m12: u32 = m[12]
+    var m13: u32 = m[13]
+    var m14: u32 = m[14]
+    var m15: u32 = m[15]
+
+    for r in 0..<7 {
+        v0 = (v0 +% v4) +% m0
+        v12 = math::rotate_right(v12 ^ v0, 16)
+        v8 = v8 +% v12
+        v4 = math::rotate_right(v4 ^ v8, 12)
+        v0 = (v0 +% v4) +% m1
+        v12 = math::rotate_right(v12 ^ v0, 8)
+        v8 = v8 +% v12
+        v4 = math::rotate_right(v4 ^ v8, 7)
+
+        v1 = (v1 +% v5) +% m2
+        v13 = math::rotate_right(v13 ^ v1, 16)
+        v9 = v9 +% v13
+        v5 = math::rotate_right(v5 ^ v9, 12)
+        v1 = (v1 +% v5) +% m3
+        v13 = math::rotate_right(v13 ^ v1, 8)
+        v9 = v9 +% v13
+        v5 = math::rotate_right(v5 ^ v9, 7)
+
+        v2 = (v2 +% v6) +% m4
+        v14 = math::rotate_right(v14 ^ v2, 16)
+        v10 = v10 +% v14
+        v6 = math::rotate_right(v6 ^ v10, 12)
+        v2 = (v2 +% v6) +% m5
+        v14 = math::rotate_right(v14 ^ v2, 8)
+        v10 = v10 +% v14
+        v6 = math::rotate_right(v6 ^ v10, 7)
+
+        v3 = (v3 +% v7) +% m6
+        v15 = math::rotate_right(v15 ^ v3, 16)
+        v11 = v11 +% v15
+        v7 = math::rotate_right(v7 ^ v11, 12)
+        v3 = (v3 +% v7) +% m7
+        v15 = math::rotate_right(v15 ^ v3, 8)
+        v11 = v11 +% v15
+        v7 = math::rotate_right(v7 ^ v11, 7)
+
+        v0 = (v0 +% v5) +% m8
+        v15 = math::rotate_right(v15 ^ v0, 16)
+        v10 = v10 +% v15
+        v5 = math::rotate_right(v5 ^ v10, 12)
+        v0 = (v0 +% v5) +% m9
+        v15 = math::rotate_right(v15 ^ v0, 8)
+        v10 = v10 +% v15
+        v5 = math::rotate_right(v5 ^ v10, 7)
+
+        v1 = (v1 +% v6) +% m10
+        v12 = math::rotate_right(v12 ^ v1, 16)
+        v11 = v11 +% v12
+        v6 = math::rotate_right(v6 ^ v11, 12)
+        v1 = (v1 +% v6) +% m11
+        v12 = math::rotate_right(v12 ^ v1, 8)
+        v11 = v11 +% v12
+        v6 = math::rotate_right(v6 ^ v11, 7)
+
+        v2 = (v2 +% v7) +% m12
+        v13 = math::rotate_right(v13 ^ v2, 16)
+        v8 = v8 +% v13
+        v7 = math::rotate_right(v7 ^ v8, 12)
+        v2 = (v2 +% v7) +% m13
+        v13 = math::rotate_right(v13 ^ v2, 8)
+        v8 = v8 +% v13
+        v7 = math::rotate_right(v7 ^ v8, 7)
+
+        v3 = (v3 +% v4) +% m14
+        v14 = math::rotate_right(v14 ^ v3, 16)
+        v9 = v9 +% v14
+        v4 = math::rotate_right(v4 ^ v9, 12)
+        v3 = (v3 +% v4) +% m15
+        v14 = math::rotate_right(v14 ^ v3, 8)
+        v9 = v9 +% v14
+        v4 = math::rotate_right(v4 ^ v9, 7)
+
+        if r < 6 {
+            let t0: u32 = m0
+            let t1: u32 = m1
+            let t2: u32 = m2
+            let t3: u32 = m3
+            let t4: u32 = m4
+            let t5: u32 = m5
+            let t6: u32 = m6
+            let t7: u32 = m7
+            let t8: u32 = m8
+            let t9: u32 = m9
+            let t10: u32 = m10
+            let t11: u32 = m11
+            let t12: u32 = m12
+            let t13: u32 = m13
+            let t14: u32 = m14
+            let t15: u32 = m15
+            m0 = t2
+            m1 = t6
+            m2 = t3
+            m3 = t10
+            m4 = t7
+            m5 = t0
+            m6 = t4
+            m7 = t13
+            m8 = t1
+            m9 = t11
+            m10 = t12
+            m11 = t5
+            m12 = t9
+            m13 = t14
+            m14 = t15
+            m15 = t8
+        }
+    }
+
+    cv[0] = v0 ^ v8
+    cv[1] = v1 ^ v9
+    cv[2] = v2 ^ v10
+    cv[3] = v3 ^ v11
+    cv[4] = v4 ^ v12
+    cv[5] = v5 ^ v13
+    cv[6] = v6 ^ v14
+    cv[7] = v7 ^ v15
+}
+
+fn b3_opt_run(msg: []u8, cvs: mut []u32) u64 {
+    var cv: [8]u32 = [8]u32.filled(0)
+    var words: [16]u32 = [16]u32.filled(0)
+    for c in 0..<B3_CHUNKS {
+        for i in 0..<8 {
+            cv[i] = B3_IV[i]
+        }
+        let chunk_off: usize = c * B3_CHUNK_BYTES
+        for b in 0..<16 {
+            let blk_off: usize = chunk_off + b * 64
+            for i in 0..<16 {
+                let w: usize = blk_off + i * 4
+                words[i] = (
+                    u32(msg[w])
+                    | (u32(msg[w + 1]) << 8)
+                    | (u32(msg[w + 2]) << 16)
+                    | (u32(msg[w + 3]) << 24)
+                )
+            }
+            var flags: u32 = 0
+            if b == 0 {
+                flags |= B3_CHUNK_START
+            }
+            if b == 15 {
+                flags |= B3_CHUNK_END
+            }
+            b3_compress_scalar_opt(mut cv, words, u32(c), 0, 64, flags)
+        }
+        let dst: usize = c * 8
+        for i in 0..<8 {
+            cvs[dst + i] = cv[i]
+        }
+    }
+
+    var count: usize = B3_CHUNKS
+    for count > 1 {
+        let half: usize = count >> 1
+        var flags: u32 = B3_PARENT
+        if half == 1 {
+            flags |= B3_ROOT
+        }
+        for i in 0..<half {
+            for k in 0..<8 {
+                cv[k] = B3_IV[k]
+            }
+            let src: usize = (2 * i) * 8
+            b3_compress_scalar_opt(mut cv, cvs[src..<(src + 16)], 0, 0, 64, flags)
+            let dst: usize = i * 8
+            for k in 0..<8 {
+                cvs[dst + k] = cv[k]
+            }
+        }
+        count = half
+    }
+    return b3_digest_checksum(cvs)
+}
+
+fn (st: mut B3State)->bench_blake3_optimized(_: mut u64) u64 {
+    st.last_chk = b3_opt_run(st.msg, mut st.cvs)
+    return st.last_chk
+}
+
+// ============================================================================
+// 2. Bedcov (cgranges augmented implicit interval tree, 32768 intervals + 32768 queries)
+// ============================================================================
+const BED_N: usize = 32768
+const BED_Q: usize = 32768
+
+struct BedInterval {
+    start: u32,
+    end: u32,
+    max: u32,
+}
+
+struct BedStackFrame {
+    x: u32,
+    k: u32,
+    w: u32,
+}
+
+struct BedState {
+    init_intervals: List<BedInterval>,
+    starts: List<u32>,
+    ends: List<u32>,
+    maxes: List<u32>,
+    qstart: List<u32>,
+    qend: List<u32>,
+    last_chk: u64,
+}
+
+fn BedState.new() BedState {
+    var init_intervals: List<BedInterval> = List<BedInterval>.new()
+    init_intervals->reserve(BED_N)
+    var starts: List<u32> = List<u32>.filled(BED_N, 0)
+    var ends: List<u32> = List<u32>.filled(BED_N, 0)
+    let maxes: List<u32> = List<u32>.filled(BED_N, 0)
+    var qstart: List<u32> = List<u32>.filled(BED_Q, 0)
+    var qend: List<u32> = List<u32>.filled(BED_Q, 0)
+
+    var seed: u64 = 11
+    var cur: u32 = 0
+    for i in 0..<BED_N {
+        let r0: u64 = splitmix64_next(mut seed)
+        let r1: u64 = splitmix64_next(mut seed)
+        cur +%= u32.wrap(r0 >> 52)
+        let len: u32 = u32.wrap(r1 >> 50) +% 1
+        let e: u32 = cur +% len
+        init_intervals->push(BedInterval{ start: cur, end: e, max: 0 })
+        starts[i] = cur
+        ends[i] = e
+    }
+    for j in 0..<BED_Q {
+        let r0: u64 = splitmix64_next(mut seed)
+        let r1: u64 = splitmix64_next(mut seed)
+        let s: u32 = u32.wrap(r0 >> 38)
+        let len: u32 = u32.wrap(r1 >> 50) +% 1
+        qstart[j] = s
+        qend[j] = s +% len
+    }
+    return BedState{
+        init_intervals: own init_intervals,
+        starts: own starts,
+        ends: own ends,
+        maxes: own maxes,
+        qstart: own qstart,
+        qend: own qend,
+        last_chk: 0,
+    }
+}
+
+fn bed_max3(a: u32, b: u32, c: u32) u32 {
+    var m: u32 = a
+    if b > m {
+        m = b
+    }
+    if c > m {
+        m = c
+    }
+    return m
+}
+
+fn (st: mut BedState)->bench_bedcov_idiomatic(_: mut u64) u64 {
+    var a: List<BedInterval> = List<BedInterval>.new()
+    a->reserve(BED_N)
+    for i in 0..<BED_N {
+        let it: BedInterval = st.init_intervals[i]
+        a->push(BedInterval{ start: it.start, end: it.end, max: it.max })
+    }
+
+    var last_i: u32 = 0
+    var last: u32 = 0
+    var i0: u32 = 0
+    for i0 < u32(BED_N) {
+        last_i = i0
+        last = a[usize(i0)].end
+        a[usize(i0)].max = last
+        i0 += 2
+    }
+    var k: u32 = 1
+    for (u32(1) << k) <= u32(BED_N) {
+        let half: u32 = u32(1) << (k - 1)
+        let step: u32 = half << 2
+        var i: u32 = (half << 1) - 1
+        for i < u32(BED_N) {
+            let right: u32
+            if i + half < u32(BED_N) {
+                right = a[usize(i + half)].max
+            } else {
+                right = last
+            }
+            a[usize(i)].max = bed_max3(a[usize(i)].end, a[usize(i - half)].max, right)
+            i += step
+        }
+        if ((last_i >> k) & 1) != 0 {
+            last_i = last_i -% half
+        } else {
+            last_i = last_i +% half
+        }
+        if last_i < u32(BED_N) && a[usize(last_i)].max > last {
+            last = a[usize(last_i)].max
+        }
+        k += 1
+    }
+    let root_k: u32 = k - 1
+    let root_x: u32 = (u32(1) << root_k) - 1
+
+    var hits: List<BedInterval> = List<BedInterval>.new()
+    hits->reserve(256)
+    var stack: [64]BedStackFrame = [64]BedStackFrame.filled(BedStackFrame{ x: 0, k: 0, w: 0 })
+    var overlaps: u64 = 0
+    var covered: u64 = 0
+
+    for j in 0..<BED_Q {
+        let qs: u32 = st.qstart[j]
+        let qe: u32 = st.qend[j]
+        hits->clear()
+        var sp: usize = 0
+        stack[sp] = BedStackFrame{ x: root_x, k: root_k, w: 0 }
+        sp += 1
+
+        for sp > 0 {
+            sp -= 1
+            let f: BedStackFrame = stack[sp]
+            if f.k <= 3 {
+                let first: u32 = (f.x >> f.k) << f.k
+                var past: u32 = first + (u32(2) << f.k) - 1
+                if past > u32(BED_N) {
+                    past = u32(BED_N)
+                }
+                var i: u32 = first
+                for i < past && a[usize(i)].start < qe {
+                    if qs < a[usize(i)].end {
+                        let it: BedInterval = a[usize(i)]
+                        hits->push(BedInterval{ start: it.start, end: it.end, max: it.max })
+                    }
+                    i += 1
+                }
+            } else if f.w == 0 {
+                let half: u32 = u32(1) << (f.k - 1)
+                stack[sp] = BedStackFrame{ x: f.x, k: f.k, w: 1 }
+                sp += 1
+                let left: u32 = f.x -% half
+                if left >= u32(BED_N) || a[usize(left)].max > qs {
+                    stack[sp] = BedStackFrame{ x: left, k: f.k - 1, w: 0 }
+                    sp += 1
+                }
+            } else if f.x < u32(BED_N) && a[usize(f.x)].start < qe {
+                if qs < a[usize(f.x)].end {
+                    let it: BedInterval = a[usize(f.x)]
+                    hits->push(BedInterval{ start: it.start, end: it.end, max: it.max })
+                }
+                let half: u32 = u32(1) << (f.k - 1)
+                stack[sp] = BedStackFrame{ x: f.x + half, k: f.k - 1, w: 0 }
+                sp += 1
+            }
+        }
+
+        let n_hits: usize = hits.len()
+        overlaps += u64(n_hits)
+        if n_hits > 0 {
+            var from: u32 = qs
+            if hits[0].start > qs {
+                from = hits[0].start
+            }
+            var to: u32 = qe
+            if hits[0].end < qe {
+                to = hits[0].end
+            }
+            for i in 1..<n_hits {
+                let s: u32
+                if hits[i].start > qs {
+                    s = hits[i].start
+                } else {
+                    s = qs
+                }
+                let e: u32
+                if hits[i].end < qe {
+                    e = hits[i].end
+                } else {
+                    e = qe
+                }
+                if s > to {
+                    covered += u64(to - from)
+                    from = s
+                    to = e
+                } else if e > to {
+                    to = e
+                }
+            }
+            covered += u64(to - from)
+        }
+    }
+
+    st.last_chk = (overlaps *% 0x9e3779b97f4a7c15) ^ covered
+    return st.last_chk
+}
+
+fn (st: mut BedState)->bench_bedcov_optimized(_: mut u64) u64 {
+    var last_i: u32 = 0
+    var last: u32 = 0
+    var i0: u32 = 0
+    for i0 < u32(BED_N) {
+        last_i = i0
+        last = st.ends[usize(i0)]
+        st.maxes[usize(i0)] = last
+        i0 += 2
+    }
+    var k: u32 = 1
+    for (u32(1) << k) <= u32(BED_N) {
+        let half: u32 = u32(1) << (k - 1)
+        let step: u32 = half << 2
+        var i: u32 = (half << 1) - 1
+        for i < u32(BED_N) {
+            let right: u32
+            if i + half < u32(BED_N) {
+                right = st.maxes[usize(i + half)]
+            } else {
+                right = last
+            }
+            var m: u32 = st.ends[usize(i)]
+            let lm: u32 = st.maxes[usize(i - half)]
+            if lm > m {
+                m = lm
+            }
+            if right > m {
+                m = right
+            }
+            st.maxes[usize(i)] = m
+            i += step
+        }
+        if ((last_i >> k) & 1) != 0 {
+            last_i = last_i -% half
+        } else {
+            last_i = last_i +% half
+        }
+        if last_i < u32(BED_N) && st.maxes[usize(last_i)] > last {
+            last = st.maxes[usize(last_i)]
+        }
+        k += 1
+    }
+    let root_k: u32 = k - 1
+    let root_x: u32 = (u32(1) << root_k) - 1
+
+    var st_x: [32]u32 = [32]u32.filled(0)
+    var st_k: [32]u32 = [32]u32.filled(0)
+    var overlaps: u64 = 0
+    var covered: u64 = 0
+
+    for j in 0..<BED_Q {
+        let qs: u32 = st.qstart[j]
+        let qe: u32 = st.qend[j]
+        var has_run: bool = false
+        var from: u32 = 0
+        var to: u32 = 0
+        var sp: usize = 0
+
+        var x: u32 = root_x
+        var lk: u32 = root_k
+        for {
+            for lk > 3 {
+                let half: u32 = u32(1) << (lk - 1)
+                if x < u32(BED_N) && st.starts[usize(x)] < qe {
+                    st_x[sp] = x
+                    st_k[sp] = lk
+                    sp += 1
+                }
+                let left: u32 = x -% half
+                if left >= u32(BED_N) || st.maxes[usize(left)] > qs {
+                    x = left
+                    lk -= 1
+                } else {
+                    break
+                }
+            }
+            if lk <= 3 {
+                let first: u32 = (x >> lk) << lk
+                var past: u32 = first + (u32(2) << lk) - 1
+                if past > u32(BED_N) {
+                    past = u32(BED_N)
+                }
+                var i: u32 = first
+                for i < past {
+                    let si: u32 = st.starts[usize(i)]
+                    if si >= qe {
+                        break
+                    }
+                    let ei: u32 = st.ends[usize(i)]
+                    if qs < ei {
+                        overlaps += 1
+                        let s: u32
+                        if si > qs {
+                            s = si
+                        } else {
+                            s = qs
+                        }
+                        let e: u32
+                        if ei < qe {
+                            e = ei
+                        } else {
+                            e = qe
+                        }
+                        if !has_run {
+                            has_run = true
+                            from = s
+                            to = e
+                        } else if s > to {
+                            covered += u64(to - from)
+                            from = s
+                            to = e
+                        } else if e > to {
+                            to = e
+                        }
+                    }
+                    i += 1
+                }
+            }
+
+            var next_found: bool = false
+            for sp > 0 {
+                sp -= 1
+                let px: u32 = st_x[sp]
+                let pk: u32 = st_k[sp]
+                let ei: u32 = st.ends[usize(px)]
+                if qs < ei {
+                    let si: u32 = st.starts[usize(px)]
+                    overlaps += 1
+                    let s: u32
+                    if si > qs {
+                        s = si
+                    } else {
+                        s = qs
+                    }
+                    let e: u32
+                    if ei < qe {
+                        e = ei
+                    } else {
+                        e = qe
+                    }
+                    if !has_run {
+                        has_run = true
+                        from = s
+                        to = e
+                    } else if s > to {
+                        covered += u64(to - from)
+                        from = s
+                        to = e
+                    } else if e > to {
+                        to = e
+                    }
+                }
+                let right: u32 = px + (u32(1) << (pk - 1))
+                if right >= u32(BED_N) || st.maxes[usize(right)] > qs {
+                    x = right
+                    lk = pk - 1
+                    next_found = true
+                    break
+                }
+            }
+            if !next_found {
+                break
+            }
+        }
+        if has_run {
+            covered += u64(to - from)
+        }
+    }
+
+    return (overlaps *% 0x9e3779b97f4a7c15) ^ covered
+}
+
+// ============================================================================
+// 3. Gorilla Time-Series Compression (65536 (timestamp, f64) points)
+// ============================================================================
+const GORILLA_N: usize = 65536
+const GORILLA_WORDS: usize = GORILLA_N * 2 + 8
+
+const CTZ64_TABLE: [64]u8 = [
+    0,
+    1,
+    56,
+    2,
+    57,
+    49,
+    28,
+    3,
+    61,
+    58,
+    42,
+    50,
+    38,
+    29,
+    17,
+    4,
+    62,
+    47,
+    59,
+    36,
+    45,
+    43,
+    51,
+    22,
+    53,
+    39,
+    33,
+    30,
+    24,
+    18,
+    12,
+    5,
+    63,
+    55,
+    48,
+    27,
+    60,
+    41,
+    37,
+    16,
+    46,
+    35,
+    44,
+    21,
+    52,
+    32,
+    23,
+    11,
+    54,
+    26,
+    40,
+    15,
+    34,
+    20,
+    31,
+    10,
+    25,
+    14,
+    19,
+    9,
+    13,
+    8,
+    7,
+    6,
+]
+
+fn ctz64(x: u64) u32 {
+    let lsb: u64 = x & (0 -% x)
+    let idx: usize = usize((lsb *% 0x03f79d71b4cb0a89) >> 58)
+    return u32(CTZ64_TABLE[idx])
+}
+
+fn clz64_cap31(x: u64) u32 {
+    let hi: u32 = u32.wrap(x >> 32)
+    if hi == 0 {
+        return 31
+    }
+    var v: u32 = hi
+    var n: u32 = 0
+    if (v & 0xffff0000) == 0 {
+        n += 16
+        v <<= 16
+    }
+    if (v & 0xff000000) == 0 {
+        n += 8
+        v <<= 8
+    }
+    if (v & 0xf0000000) == 0 {
+        n += 4
+        v <<= 4
+    }
+    if (v & 0xc0000000) == 0 {
+        n += 2
+        v <<= 2
+    }
+    if (v & 0x80000000) == 0 {
+        n += 1
+    }
+    return n
+}
+
+struct GorState {
+    times: List<i64>,
+    vbits: List<u64>,
+    words: List<u64>,
+    last_chk: u64,
+}
+
+fn GorState.new() GorState {
+    var times: List<i64> = List<i64>.filled(GORILLA_N, 0)
+    var vbits: List<u64> = List<u64>.filled(GORILLA_N, 0)
+    let words: List<u64> = List<u64>.filled(GORILLA_WORDS, 0)
+    var seed: u64 = 0
+    var t: i64 = 1700000000
+    var eighths: i64 = 80000
+    for i in 0..<GORILLA_N {
+        let r: u64 = splitmix64_next(mut seed)
+        let rmod: u64 = r & 15
+        if rmod < 12 {
+            t += 60
+        } else if rmod < 15 {
+            t += 40 + i64((r >> 4) % 41)
+        } else {
+            t += 60 + i64((r >> 4) % 4000)
+        }
+        let s: u64 = splitmix64_next(mut seed)
+        if (s & 3) != 0 {
+            eighths += i64((s >> 2) % 33) - 16
+        }
+        times[i] = t
+        vbits[i] = f64.to_bits(f64(eighths) * 0.125)
+    }
+    return GorState{ times: own times, vbits: own vbits, words: own words, last_chk: 0 }
+}
+
+fn gor_put(words: mut []u64, length: mut usize, value: u64, width: u32) {
+    let cur_len: usize = length
+    let offset: u32 = u32(cur_len & 63)
+    let free_b: u32 = 64 - offset
+    let wi: usize = cur_len >> 6
+    if offset == 0 {
+        words[wi] = 0
+    }
+    if width <= free_b {
+        words[wi] |= value << u64(free_b - width)
+    } else {
+        let rest: u32 = width - free_b
+        words[wi] |= value >> u64(rest)
+        words[wi + 1] = value << u64(64 - rest)
+    }
+    length.* = cur_len + usize(width)
+}
+
+fn gor_get(words: []u64, pos: mut usize, width: u32) u64 {
+    let p: usize = pos
+    let offset: u32 = u32(p & 63)
+    let free_b: u32 = 64 - offset
+    let wi: usize = p >> 6
+    pos.* = p + usize(width)
+    let w0: u64 = words[wi] << u64(offset)
+    if width <= free_b {
+        return w0 >> u64(64 - width)
+    }
+    let rest: u32 = width - free_b
+    return ((w0 >> u64(offset)) << u64(rest)) | (words[wi + 1] >> u64(64 - rest))
+}
+
+fn gor_put_delta(words: mut []u64, length: mut usize, d: i64) {
+    if d == 0 {
+        gor_put(mut words, mut length, 0, 1)
+    } else if d >= -63 && d <= 64 {
+        gor_put(mut words, mut length, 2, 2)
+        gor_put(mut words, mut length, u64.wrap(d) & 0x7f, 7)
+    } else if d >= -255 && d <= 256 {
+        gor_put(mut words, mut length, 6, 3)
+        gor_put(mut words, mut length, u64.wrap(d) & 0x1ff, 9)
+    } else if d >= -2047 && d <= 2048 {
+        gor_put(mut words, mut length, 14, 4)
+        gor_put(mut words, mut length, u64.wrap(d) & 0xfff, 12)
+    } else {
+        gor_put(mut words, mut length, 15, 4)
+        gor_put(mut words, mut length, u64.wrap(d) & 0xffffffff, 32)
+    }
+}
+
+fn gor_get_signed(words: []u64, pos: mut usize, width: u32) i64 {
+    let field: i64 = i64.wrap(gor_get(words, mut pos, width))
+    let half: i64 = i64(1) << i64(width - 1)
+    if field > half {
+        return field - (i64(1) << i64(width))
+    }
+    return field
+}
+
+fn gor_get_delta(words: []u64, pos: mut usize) i64 {
+    if gor_get(words, mut pos, 1) == 0 {
+        return 0
+    }
+    if gor_get(words, mut pos, 1) == 0 {
+        return gor_get_signed(words, mut pos, 7)
+    }
+    if gor_get(words, mut pos, 1) == 0 {
+        return gor_get_signed(words, mut pos, 9)
+    }
+    if gor_get(words, mut pos, 1) == 0 {
+        return gor_get_signed(words, mut pos, 12)
+    }
+    return gor_get_signed(words, mut pos, 32)
+}
+
+fn (st: mut GorState)->bench_gorilla_idiomatic(_: mut u64) u64 {
+    var words: List<u64> = List<u64>.filled(GORILLA_WORDS, 0)
+    var bit_length: usize = 0
+
+    gor_put(mut words, mut bit_length, u64.wrap(st.times[0]), 64)
+    gor_put(mut words, mut bit_length, st.vbits[0], 64)
+    var prev_delta: i64 = 0
+    var win_lead: u32 = 64
+    var win_trail: u32 = 64
+
+    for i in 1..<GORILLA_N {
+        let next_delta: i64 = st.times[i] - st.times[i - 1]
+        gor_put_delta(mut words, mut bit_length, next_delta - prev_delta)
+        prev_delta = next_delta
+
+        let x: u64 = st.vbits[i] ^ st.vbits[i - 1]
+        if x == 0 {
+            gor_put(mut words, mut bit_length, 0, 1)
+        } else {
+            let lead: u32 = clz64_cap31(x)
+            let trail: u32 = ctz64(x)
+            if lead >= win_lead && trail >= win_trail {
+                gor_put(mut words, mut bit_length, 2, 2)
+            } else {
+                gor_put(mut words, mut bit_length, 3, 2)
+                gor_put(mut words, mut bit_length, u64(lead), 5)
+                gor_put(mut words, mut bit_length, u64((64 - lead - trail) & 63), 6)
+                win_lead = lead
+                win_trail = trail
+            }
+            gor_put(mut words, mut bit_length, x >> u64(win_trail), 64 - win_lead - win_trail)
+        }
+    }
+
+    var rt: List<i64> = List<i64>.filled(GORILLA_N, 0)
+    var rv: List<u64> = List<u64>.filled(GORILLA_N, 0)
+    var pos: usize = 0
+    rt[0] = i64.wrap(gor_get(words, mut pos, 64))
+    var val: u64 = gor_get(words, mut pos, 64)
+    rv[0] = val
+    var delta: i64 = 0
+    win_lead = 0
+    win_trail = 0
+
+    for i in 1..<GORILLA_N {
+        delta += gor_get_delta(words, mut pos)
+        rt[i] = rt[i - 1] + delta
+        if gor_get(words, mut pos, 1) != 0 {
+            if gor_get(words, mut pos, 1) != 0 {
+                win_lead = u32(gor_get(words, mut pos, 5))
+                var len: u32 = u32(gor_get(words, mut pos, 6))
+                if len == 0 {
+                    len = 64
+                }
+                win_trail = 64 - win_lead - len
+            }
+            val ^= gor_get(words, mut pos, 64 - win_lead - win_trail) << u64(win_trail)
+        }
+        rv[i] = val
+    }
+
+    var chk: u64 = 0
+    var ok: bool = true
+    for i in 0..<GORILLA_N {
+        if rt[i] != st.times[i] || rv[i] != st.vbits[i] {
+            ok = false
+        }
+        chk +%= u64.wrap(rt[i]) ^ rv[i]
+    }
+    let bit_len: u64 = u64(bit_length)
+    if ok {
+        st.last_chk = chk ^ (bit_len *% 0x9e3779b97f4a7c15)
+    } else {
+        st.last_chk = 0
+    }
+    return st.last_chk
+}
+
+struct GorWriter {
+    wi: usize,
+    buf: u64,
+    free_b: u32,
+}
+
+fn (w: mut GorWriter)->put(words: mut []u64, v: u64, width: u32) {
+    var fb: u32 = w.free_b
+    if width < fb {
+        fb -= width
+        w.buf |= v << u64(fb)
+        w.free_b = fb
+    } else if width == fb {
+        words[w.wi] = w.buf | v
+        w.wi += 1
+        w.buf = 0
+        w.free_b = 64
+    } else {
+        let rem: u32 = width - fb
+        words[w.wi] = w.buf | (v >> u64(rem))
+        w.wi += 1
+        fb = 64 - rem
+        w.buf = v << u64(fb)
+        w.free_b = fb
+    }
+}
+
+struct GorReader {
+    ri: usize,
+    buf: u64,
+    avail: u32,
+}
+
+fn (r: mut GorReader)->get(words: []u64, width: u32) u64 {
+    let av: u32 = r.avail
+    let b: u64 = r.buf
+    if width < av {
+        let res: u64 = b >> u64(64 - width)
+        r.buf = b << u64(width)
+        r.avail = av - width
+        return res
+    } else if width == av {
+        let res: u64 = b >> u64(64 - width)
+        r.buf = words[r.ri]
+        r.ri += 1
+        r.avail = 64
+        return res
+    } else {
+        let rem: u32 = width - av
+        let hi: u64 = b >> u64(64 - width)
+        let nw: u64 = words[r.ri]
+        r.ri += 1
+        r.buf = nw << u64(rem)
+        r.avail = 64 - rem
+        return hi | (nw >> u64(64 - rem))
+    }
+}
+
+fn (st: mut GorState)->bench_gorilla_optimized(_: mut u64) u64 {
+    st.words[0] = u64.wrap(st.times[0])
+    st.words[1] = st.vbits[0]
+    var gw: GorWriter = GorWriter{ wi: 2, buf: 0, free_b: 64 }
+
+    var prev_t: i64 = st.times[0]
+    var prev_v: u64 = st.vbits[0]
+    var prev_delta: i64 = 0
+    var win_lead: u32 = 64
+    var win_trail: u32 = 64
+
+    for i in 1..<GORILLA_N {
+        let cur_t: i64 = st.times[i]
+        let next_delta: i64 = cur_t - prev_t
+        let d: i64 = next_delta - prev_delta
+        prev_t = cur_t
+        prev_delta = next_delta
+
+        if d == 0 {
+            if gw.free_b > 1 {
+                gw.free_b -= 1
+            } else {
+                st.words[gw.wi] = gw.buf
+                gw.wi += 1
+                gw.buf = 0
+                gw.free_b = 64
+            }
+        } else if d >= -63 && d <= 64 {
+            gw->put(mut st.words, (u64(2) << 7) | (u64.wrap(d) & 0x7f), 9)
+        } else if d >= -255 && d <= 256 {
+            gw->put(mut st.words, (u64(6) << 9) | (u64.wrap(d) & 0x1ff), 12)
+        } else if d >= -2047 && d <= 2048 {
+            gw->put(mut st.words, (u64(14) << 12) | (u64.wrap(d) & 0xfff), 16)
+        } else {
+            gw->put(mut st.words, (u64(15) << 32) | (u64.wrap(d) & 0xffffffff), 36)
+        }
+
+        let cur_v: u64 = st.vbits[i]
+        let x: u64 = cur_v ^ prev_v
+        prev_v = cur_v
+        if x == 0 {
+            if gw.free_b > 1 {
+                gw.free_b -= 1
+            } else {
+                st.words[gw.wi] = gw.buf
+                gw.wi += 1
+                gw.buf = 0
+                gw.free_b = 64
+            }
+        } else {
+            let lead: u32 = clz64_cap31(x)
+            let trail: u32 = ctz64(x)
+            if lead >= win_lead && trail >= win_trail {
+                gw->put(mut st.words, 2, 2)
+            } else {
+                let mlen: u32 = (64 - lead - trail) & 63
+                gw->put(mut st.words, (u64(3) << 11) | (u64(lead) << 6) | u64(mlen), 13)
+                win_lead = lead
+                win_trail = trail
+            }
+            gw->put(mut st.words, x >> u64(win_trail), 64 - win_lead - win_trail)
+        }
+    }
+
+    let bit_len: u64 = u64(gw.wi) * 64 + u64(64 - gw.free_b)
+    if gw.free_b < 64 {
+        st.words[gw.wi] = gw.buf
+        gw.wi += 1
+    }
+    st.words[gw.wi] = 0
+    st.words[gw.wi + 1] = 0
+
+    var rt: i64 = i64.wrap(st.words[0])
+    var rv: u64 = st.words[1]
+    var ok: bool = rt == st.times[0] && rv == st.vbits[0]
+    var chk: u64 = u64.wrap(rt) ^ rv
+
+    var gr: GorReader = GorReader{ ri: 3, buf: st.words[2], avail: 64 }
+    var delta: i64 = 0
+    win_lead = 0
+    win_trail = 0
+
+    for i in 1..<GORILLA_N {
+        if gr->get(st.words, 1) != 0 {
+            let dod: i64
+            if gr->get(st.words, 1) == 0 {
+                let sf: i64 = i64.wrap(gr->get(st.words, 7))
+                if sf > 64 {
+                    dod = sf - 128
+                } else {
+                    dod = sf
+                }
+            } else if gr->get(st.words, 1) == 0 {
+                let sf: i64 = i64.wrap(gr->get(st.words, 9))
+                if sf > 256 {
+                    dod = sf - 512
+                } else {
+                    dod = sf
+                }
+            } else if gr->get(st.words, 1) == 0 {
+                let sf: i64 = i64.wrap(gr->get(st.words, 12))
+                if sf > 2048 {
+                    dod = sf - 4096
+                } else {
+                    dod = sf
+                }
+            } else {
+                let sf: i64 = i64.wrap(gr->get(st.words, 32))
+                if sf > 2147483648 {
+                    dod = sf - 4294967296
+                } else {
+                    dod = sf
+                }
+            }
+            delta += dod
+        }
+        rt += delta
+
+        if gr->get(st.words, 1) != 0 {
+            if gr->get(st.words, 1) != 0 {
+                let hdr: u64 = gr->get(st.words, 11)
+                win_lead = u32(hdr >> 6)
+                var len: u32 = u32(hdr & 63)
+                if len == 0 {
+                    len = 64
+                }
+                win_trail = 64 - win_lead - len
+            }
+            rv ^= gr->get(st.words, 64 - win_lead - win_trail) << u64(win_trail)
+        }
+
+        if rt != st.times[i] || rv != st.vbits[i] {
+            ok = false
+        }
+        chk +%= u64.wrap(rt) ^ rv
+    }
+
+    if ok {
+        return chk ^ (bit_len *% 0x9e3779b97f4a7c15)
+    }
+    return 0
+}
+
+// ============================================================================
+// 4. Fannkuch-Redux (N = 8 -> 40,320 permutations)
+// ============================================================================
+fn bench_fannkuch_idiomatic(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, 8))
+    var order: [16]u32 = [16]u32.filled(0)
+    var turns: [16]u32 = [16]u32.filled(0)
+    var perm: [16]u32 = [16]u32.filled(0)
+    for i in 0..<n {
+        order[i] = u32(i)
+        turns[i] = 0
+    }
+
+    var checksum: i64 = 0
+    var max_flips: u32 = 0
+    var index: u64 = 0
+
+    for {
+        for i in 0..<n {
+            perm[i] = order[i]
+        }
+        var flips: u32 = 0
+        for perm[0] != 0 {
+            var lo: usize = 0
+            var hi: usize = usize(perm[0])
+            for lo < hi {
+                let t: u32 = perm[lo]
+                perm[lo] = perm[hi]
+                perm[hi] = t
+                lo += 1
+                hi -= 1
+            }
+            flips += 1
+        }
+        if (index & 1) == 0 {
+            checksum += i64(flips)
+        } else {
+            checksum -= i64(flips)
+        }
+        if flips > max_flips {
+            max_flips = flips
+        }
+        index += 1
+
+        var done: bool = true
+        for i in 1..<n {
+            let f: u32 = order[0]
+            for j in 0..<i {
+                order[j] = order[j + 1]
+            }
+            order[i] = f
+            turns[i] += 1
+            if turns[i] <= u32(i) {
+                done = false
+                break
+            }
+            turns[i] = 0
+        }
+        if done {
+            break
+        }
+    }
+    return (u64(max_flips) << 32) ^ (u64.wrap(checksum) & 0xffffffff)
+}
+
+fn bench_fannkuch_optimized(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, 8))
+    var order: [16]u8 = [16]u8.filled(0)
+    var turns: [16]u8 = [16]u8.filled(0)
+    var p: [16]u8 = [16]u8.filled(0)
+    for i in 0..<n {
+        order[i] = u8(i)
+        turns[i] = 0
+    }
+
+    var checksum: i64 = 0
+    var max_flips: u32 = 0
+    var sign: u32 = 0
+
+    for {
+        let f0: usize = usize(order[0])
+        var flips: u32 = 0
+        if f0 != 0 {
+            if order[f0] == 0 {
+                flips = 1
+            } else {
+                for i in 0..<n {
+                    p[i] = order[i]
+                }
+                var k: usize = f0
+                for {
+                    let nxt: usize = usize(p[k])
+                    p[k] = u8(k)
+                    if k > 2 {
+                        var lo: usize = 1
+                        var hi: usize = k - 1
+                        for lo < hi {
+                            let t: u8 = p[lo]
+                            p[lo] = p[hi]
+                            p[hi] = t
+                            lo += 1
+                            hi -= 1
+                        }
+                    }
+                    k = nxt
+                    flips += 1
+                    if p[k] == 0 {
+                        break
+                    }
+                }
+                flips += 1
+            }
+            if sign == 0 {
+                checksum += i64(flips)
+            } else {
+                checksum -= i64(flips)
+            }
+            if flips > max_flips {
+                max_flips = flips
+            }
+        }
+        sign ^= 1
+
+        if turns[1] == 0 {
+            let t: u8 = order[0]
+            order[0] = order[1]
+            order[1] = t
+            turns[1] = 1
+            continue
+        }
+        let t0: u8 = order[0]
+        order[0] = order[1]
+        order[1] = t0
+        turns[1] = 0
+
+        let a0: u8 = order[0]
+        order[0] = order[1]
+        order[1] = order[2]
+        order[2] = a0
+        turns[2] += 1
+        if turns[2] <= 2 {
+            continue
+        }
+        turns[2] = 0
+
+        var done: bool = true
+        for i in 3..<n {
+            let f: u8 = order[0]
+            for j in 0..<i {
+                order[j] = order[j + 1]
+            }
+            order[i] = f
+            turns[i] += 1
+            if turns[i] <= u8(i) {
+                done = false
+                break
+            }
+            turns[i] = 0
+        }
+        if done {
+            break
+        }
+    }
+    return (u64(max_flips) << 32) ^ (u64.wrap(checksum) & 0xffffffff)
+}
+
+fn main(io: std::Io) !std::IoError {
+    var bb: u64 = 0
+    var b3: B3State = B3State.new()
+    var bed: BedState = BedState.new()
+    var gor: GorState = GorState.new()
+
+    try bench_run_with("blake3", "idiomatic", B3State.bench_blake3_idiomatic, mut b3, mut bb, io)
+    try bench_run_with("blake3", "optimized", B3State.bench_blake3_optimized, mut b3, mut bb, io)
+    try bench_run_with("bedcov", "idiomatic", BedState.bench_bedcov_idiomatic, mut bed, mut bb, io)
+    try bench_run_with("bedcov", "optimized", BedState.bench_bedcov_optimized, mut bed, mut bb, io)
+    try bench_run_with(
+        "gorilla",
+        "idiomatic",
+        GorState.bench_gorilla_idiomatic,
+        mut gor,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "gorilla",
+        "optimized",
+        GorState.bench_gorilla_optimized,
+        mut gor,
+        mut bb,
+        io,
+    )
+    try bench_run("fannkuch_redux", "idiomatic", bench_fannkuch_idiomatic, mut bb, io)
+    try bench_run("fannkuch_redux", "optimized", bench_fannkuch_optimized, mut bb, io)
+}

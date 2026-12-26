@@ -9,7 +9,7 @@ import gzip
 import hashlib
 import io
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import sys
@@ -110,8 +110,23 @@ def extract_archive(archive_path: Path, destination: Path) -> None:
         with tarfile.open(archive_path, "r:gz") as tf:
             tf.extractall(destination, filter="data")
     else:
+        dest_real = os.path.realpath(destination)
         with zipfile.ZipFile(archive_path) as zf:
-            zf.extractall(destination)
+            members = zf.infolist()
+            for info in members:
+                name = info.filename
+                if not name or os.path.isabs(name) or name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":"):
+                    raise ValueError(f"Unsafe zip member path: {name!r}")
+                norm_name = name.replace("\\", "/")
+                parts = PurePosixPath(norm_name).parts
+                if ".." in parts:
+                    raise ValueError(f"Unsafe zip member traversal: {name!r}")
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise ValueError(f"Unsafe symlink zip member: {name!r}")
+                target = os.path.realpath(os.path.join(dest_real, norm_name))
+                if os.path.commonpath([dest_real, target]) != dest_real:
+                    raise ValueError(f"Zip member escapes destination: {name!r}")
+            zf.extractall(destination, members=members)
 
 
 def verify_archive_purity(archive_path: Path, *, wasi: bool, root_dir: str) -> None:

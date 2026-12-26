@@ -20,7 +20,7 @@ const benchDir = path.join(repoRoot, 'benchmarks');
 const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
 const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
 
-const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever'];
+const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova'];
 
 const HEADER_TO_LANG = {
   'c': 'c',
@@ -33,6 +33,7 @@ const HEADER_TO_LANG = {
   'kujo': 'kujo',
   'k1': 'k1',
   'cleverlang': 'clever',
+  'kova': 'kova',
   'dewdrop': 'dew',
   'dewdrop c': 'dew_cc',
 };
@@ -415,11 +416,26 @@ function parseMsCell(text) {
   return m ? Number(parseFloat(m[1]).toFixed(2)) : null;
 }
 
+function parseMiBCell(text) {
+  const s = text.trim();
+  if (!s || s === '—' || s === '-') return null;
+  const m = s.match(/([0-9]+(?:\.[0-9]+)?)\s*MiB/i);
+  return m ? Number(parseFloat(m[1]).toFixed(1)) : null;
+}
+
+function parseKiBCell(text) {
+  const s = text.trim();
+  if (!s || s === '—' || s === '-') return null;
+  const m = s.match(/([0-9]+(?:\.[0-9]+)?)\s*KiB/i);
+  return m ? Number(parseFloat(m[1]).toFixed(1)) : null;
+}
+
 function loadCliSummary(meta) {
   const jsonPath = path.join(buildBenchDir, 'cli', 'cli_results.json');
   const mdPath = path.join(benchDir, 'cli', 'RESULTS.md');
   const raw = loadJsonIfFresh(jsonPath, mdPath);
   const rows = [];
+  const builds = [];
   let corpus = 'cli-suite-corpus-v3';
   let runs = 7;
   let cpu = 4;
@@ -435,10 +451,22 @@ function loadCliSummary(meta) {
           .reduce((acc, v) => acc + Number(v.compile_ms || 0), 0)
           .toFixed(1),
       );
+      for (const [tool, b] of Object.entries(raw.dew_builds)) {
+        builds.push({
+          tool,
+          name: `dw${tool}`,
+          compileMs: Number(Number(b.compile_ms || 0).toFixed(1)),
+          binaryKiB: Number((Number(b.binary_bytes || 0) / 1024).toFixed(1)),
+        });
+      }
     }
     const BLOOD_CLI_TOOLS = new Set([
       'bgrep', 'bfd', 'bjq', 'bdiff', 'bwc', 'bsed', 'bsort', 'bdu', 'bhash', 'bawk',
     ]);
+    const rssMiB = (tm, name) =>
+      name && tm[name] && tm[name].rss_kib != null
+        ? Number((Number(tm[name].rss_kib) / 1024).toFixed(1))
+        : null;
     for (const w of raw.workloads || []) {
       const tm = w.timings || {};
       const names = Object.keys(w.parity || {});
@@ -456,25 +484,48 @@ function loadCliSummary(meta) {
         names.find((n) => n.startsWith('ultra')) ||
         null;
       const kj = names.find((n) => n.startsWith('kujo-')) || null;
-      const ref = names.find((n) => n !== dw && n !== bl && n !== ul && n !== kj) || null;
+      const kv = names.find((n) => n === 'kjq') || null;
+      const ref = names.find((n) => n !== dw && n !== bl && n !== ul && n !== kj && n !== kv) || null;
       rows.push({
         tool: w.tool,
         id: w.id,
         rivalName: ref,
         rivalMs: ref && tm[ref] ? tm[ref].median_ms : null,
+        rivalRssMiB: rssMiB(tm, ref),
         dewName: dw,
         dewMs: dw && tm[dw] ? tm[dw].median_ms : null,
+        dewRssMiB: rssMiB(tm, dw),
         bloodName: bl,
         bloodMs: bl && tm[bl] ? tm[bl].median_ms : null,
-        ultraName: ul,
+        bloodRssMiB: rssMiB(tm, bl),
+        ultraName: ul && tm[ul] ? ul : null,
         ultraMs: ul && tm[ul] ? tm[ul].median_ms : null,
-        kujoName: kj,
+        ultraRssMiB: rssMiB(tm, ul),
+        kujoName: kj && tm[kj] ? kj : null,
         kujoMs: kj && tm[kj] ? tm[kj].median_ms : null,
+        kujoRssMiB: rssMiB(tm, kj),
+        kovaName: kv && tm[kv] ? kv : null,
+        kovaMs: kv && tm[kv] ? tm[kv].median_ms : null,
+        kovaRssMiB: rssMiB(tm, kv),
       });
     }
   } else if (fs.existsSync(mdPath)) {
     const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
+    let section = 'timing';
+    const byKey = new Map();
     for (const line of lines) {
+      if (line.startsWith('## Peak RSS')) {
+        section = 'rss';
+        continue;
+      }
+      if (line.startsWith('## Dewdrop Build')) {
+        section = 'build';
+        continue;
+      }
+      if (line.startsWith('## ')) {
+        section = 'other';
+        continue;
+      }
       const mCorp = line.match(/Corpus:\s*`([^`]+)`.*Runs:\s*`(\d+)`.*CPU\s*`(\d+)`/);
       if (mCorp) {
         corpus = mCorp[1];
@@ -485,27 +536,65 @@ function loadCliSummary(meta) {
       if (mBuild) totalBuildMs = Number(parseFloat(mBuild[1]).toFixed(1));
       if (!line.startsWith('|')) continue;
       const cols = splitMdRow(line);
-      if (cols[0] === 'Lane' || cols.every((c) => /^:?-+:?$/.test(c))) continue;
-      const tool = cols[0].replace(/`/g, '');
-      const id = cols[1].replace(/`/g, '');
-      const mRival = (cols[2] || '').match(/([0-9.]+)\s*ms\s*\(([^)]+)\)/);
-      const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
-      const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
-      const kujoCol = cols.length >= 9 ? parseMsCell(cols[6] || '') : null;
-      rows.push({
-        tool,
-        id,
-        rivalName,
-        rivalMs,
-        dewName: `dw${tool}`,
-        dewMs: parseMsCell(cols[3] || ''),
-        bloodName: `b${tool}`,
-        bloodMs: parseMsCell(cols[4] || ''),
-        ultraName: parseMsCell(cols[5] || '') != null ? `ultra${tool}` : null,
-        ultraMs: parseMsCell(cols[5] || ''),
-        kujoName: kujoCol != null ? `kujo-${tool === 'grep' ? 'rg' : tool}` : null,
-        kujoMs: kujoCol,
-      });
+      if (cols[0] === 'Lane' || cols[0] === 'Tool' || cols.every((c) => /^:?-+:?$/.test(c))) continue;
+      if (section === 'timing') {
+        const tool = cols[0].replace(/`/g, '');
+        const id = cols[1].replace(/`/g, '');
+        const mRival = (cols[2] || '').match(/([0-9.]+)\s*ms\s*\(([^)]+)\)/);
+        const rivalMs = mRival ? Number(parseFloat(mRival[1]).toFixed(2)) : null;
+        const rivalName = mRival && mRival[2] !== '—' ? mRival[2].trim() : null;
+        const kujoCol = cols.length >= 9 ? parseMsCell(cols[6] || '') : null;
+        const kovaCol = cols.length >= 10 ? parseMsCell(cols[7] || '') : null;
+        const row = {
+          tool,
+          id,
+          rivalName,
+          rivalMs,
+          rivalRssMiB: null,
+          dewName: `dw${tool}`,
+          dewMs: parseMsCell(cols[3] || ''),
+          dewRssMiB: null,
+          bloodName: `b${tool}`,
+          bloodMs: parseMsCell(cols[4] || ''),
+          bloodRssMiB: null,
+          ultraName: parseMsCell(cols[5] || '') != null ? `ultra${tool === 'fd' ? 'find' : tool === 'hash' ? 'shasum' : tool}` : null,
+          ultraMs: parseMsCell(cols[5] || ''),
+          ultraRssMiB: null,
+          kujoName: kujoCol != null ? `kujo-${tool === 'grep' ? 'rg' : tool}` : null,
+          kujoMs: kujoCol,
+          kujoRssMiB: null,
+          kovaName: kovaCol != null ? `k${tool}` : null,
+          kovaMs: kovaCol,
+          kovaRssMiB: null,
+        };
+        rows.push(row);
+        byKey.set(`${tool}/${id}`, row);
+      } else if (section === 'rss') {
+        const tool = cols[0].replace(/`/g, '');
+        const id = cols[1].replace(/`/g, '');
+        const row = byKey.get(`${tool}/${id}`);
+        if (row) {
+          row.rivalRssMiB = parseMiBCell(cols[2] || '');
+          row.dewRssMiB = parseMiBCell(cols[3] || '');
+          row.bloodRssMiB = parseMiBCell(cols[4] || '');
+          row.ultraRssMiB = parseMiBCell(cols[5] || '');
+          row.kujoRssMiB = parseMiBCell(cols[6] || '');
+          row.kovaRssMiB = parseMiBCell(cols[7] || '');
+        }
+      } else if (section === 'build') {
+        const tool = cols[0].replace(/`/g, '');
+        const name = cols[1].replace(/`/g, '');
+        const compileMs = parseMsCell(cols[2] || '');
+        const binaryKiB = parseKiBCell(cols[3] || '');
+        if (tool && compileMs != null && binaryKiB != null) {
+          builds.push({
+            tool,
+            name,
+            compileMs: Number(compileMs.toFixed(1)),
+            binaryKiB: Number(binaryKiB.toFixed(1)),
+          });
+        }
+      }
     }
   } else {
     return null;
@@ -513,10 +602,14 @@ function loadCliSummary(meta) {
 
   const ratiosRival = [];
   const ratiosBlood = [];
+  const ratiosKova = [];
   let dewBeatsRival = 0;
   let rivalTotal = 0;
   let dewBeatsBlood = 0;
   let bloodTotal = 0;
+  let dewBeatsKova = 0;
+  let kovaTotal = 0;
+  const rssBuckets = { dew: [], rival: [], blood: [], ultra: [], kujo: [], kova: [] };
   for (const r of rows) {
     if (r.dewMs && r.rivalMs) {
       rivalTotal += 1;
@@ -528,7 +621,22 @@ function loadCliSummary(meta) {
       ratiosBlood.push(r.dewMs / r.bloodMs);
       if (r.dewMs < r.bloodMs) dewBeatsBlood += 1;
     }
+    if (r.dewMs && r.kovaMs) {
+      kovaTotal += 1;
+      ratiosKova.push(r.dewMs / r.kovaMs);
+      if (r.dewMs < r.kovaMs) dewBeatsKova += 1;
+    }
+    if (r.dewRssMiB != null) rssBuckets.dew.push(r.dewRssMiB);
+    if (r.rivalRssMiB != null) rssBuckets.rival.push(r.rivalRssMiB);
+    if (r.bloodRssMiB != null) rssBuckets.blood.push(r.bloodRssMiB);
+    if (r.ultraRssMiB != null) rssBuckets.ultra.push(r.ultraRssMiB);
+    if (r.kujoRssMiB != null) rssBuckets.kujo.push(r.kujoRssMiB);
+    if (r.kovaRssMiB != null) rssBuckets.kova.push(r.kovaRssMiB);
   }
+  const med1 = (arr) => {
+    const m = median(arr);
+    return m != null ? Number(m.toFixed(1)) : null;
+  };
 
   return {
     corpus,
@@ -542,6 +650,18 @@ function loadCliSummary(meta) {
     dewVsBloodGeomean: geomean(ratiosBlood),
     dewBeatsBlood,
     bloodTotal,
+    dewVsKovaGeomean: geomean(ratiosKova),
+    dewBeatsKova,
+    kovaTotal,
+    medianRssMiB: {
+      dew: med1(rssBuckets.dew),
+      rival: med1(rssBuckets.rival),
+      blood: med1(rssBuckets.blood),
+      ultra: med1(rssBuckets.ultra),
+      kujo: med1(rssBuckets.kujo),
+      kova: med1(rssBuckets.kova),
+    },
+    builds,
     workloads: rows,
   };
 }
@@ -549,12 +669,35 @@ function loadCliSummary(meta) {
 function loadFormalSummary(meta) {
   const mdPath = path.join(benchDir, 'formal', 'RESULTS.md');
   const ratios = {};
-  const medians = { dew: [], cbmc: [], bee_lean: [], clever: [], lean: [], slean: [], verus: [], dafny: [] };
-  const rssVals = { dew: [], cbmc: [], bee_lean: [], clever: [], lean: [], slean: [], verus: [], dafny: [] };
+  const medians = {
+    dew: [],
+    dew_lean: [],
+    doppio: [],
+    cbmc: [],
+    bee_lean: [],
+    clever: [],
+    lean: [],
+    slean: [],
+    verus: [],
+    dafny: [],
+  };
+  const rssVals = {
+    dew: [],
+    dew_lean: [],
+    doppio: [],
+    cbmc: [],
+    bee_lean: [],
+    clever: [],
+    lean: [],
+    slean: [],
+    verus: [],
+    dafny: [],
+  };
 
   const FORMAL_HEADER_TO_KEY = {
     'dewdrop (`--prove-only`)': 'dew',
     'dewdrop (`dew prove`)': 'dew_cli',
+    'dewdrop (lean 4)': 'dew_lean',
     'cleverlang (`clever prove`)': 'clever',
     'dafny': 'dafny',
     'verus (rust)': 'verus',
@@ -562,10 +705,12 @@ function loadFormalSummary(meta) {
     'lean 4': 'lean',
     'slean (lean 4)': 'slean',
     'bee-lean (lean 4)': 'bee_lean',
+    'doppio (lean 4)': 'doppio',
     'cbmc (c)': 'cbmc',
     'frama-c / wp (c)': 'frama_c',
   };
 
+  let totalCases = 0;
   if (fs.existsSync(mdPath)) {
     const lines = fs.readFileSync(mdPath, 'utf8').split(/\r?\n/);
     let inRatioTable = false;
@@ -596,6 +741,7 @@ function loadFormalSummary(meta) {
           latCols = cols.slice(2).map((h) => FORMAL_HEADER_TO_KEY[h.trim().toLowerCase()] || null);
           continue;
         }
+        totalCases += 1;
         const parseCell = (c) => {
           const m = c.match(/\*\*([0-9.]+)\s*ms\*\*\s*\(([0-9.]+)\s*MiB\)/);
           return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
@@ -626,20 +772,33 @@ function loadFormalSummary(meta) {
     return `${msStr} · ${rssStr}`;
   };
 
-  const rows = [
-    { name: 'Dewdrop', ratio: '1.0×', detail: fmtDetail('dew', '~1.3 ms · 3.9 MiB'), pct: 4, highlight: true },
-    { name: 'CBMC (C)', ratio: `${(ratios['CBMC (C)'] ?? 19.8).toFixed(1)}× slower`, detail: fmtDetail('cbmc', '33 ms · 23 MiB'), pct: logPct(ratios['CBMC (C)'] ?? 19.8), highlight: false },
-    { name: 'bee-lean (Lean 4)', ratio: `${(ratios['bee-lean (Lean 4)'] ?? 51.6).toFixed(1)}× slower`, detail: fmtDetail('bee_lean', '126 ms · 154 MiB'), pct: logPct(ratios['bee-lean (Lean 4)'] ?? 51.6), highlight: false },
-    { name: 'CleverLang', ratio: `${(ratios['CleverLang (`clever prove`)'] ?? 63.5).toFixed(1)}× slower`, detail: fmtDetail('clever', '95 ms · 57 MiB'), pct: logPct(ratios['CleverLang (`clever prove`)'] ?? 63.5), highlight: false },
-    { name: 'Lean 4', ratio: `${(ratios['Lean 4'] ?? 92.0).toFixed(1)}× slower`, detail: fmtDetail('lean', '146 ms · 327 MiB'), pct: logPct(ratios['Lean 4'] ?? 92.0), highlight: false },
-    { name: 'slean (Lean 4)', ratio: `${(ratios['slean (Lean 4)'] ?? 141.5).toFixed(1)}× slower`, detail: fmtDetail('slean', '203 ms · 673 MiB'), pct: logPct(ratios['slean (Lean 4)'] ?? 141.5), highlight: false },
-    { name: 'Verus (Rust)', ratio: `${(ratios['Verus (Rust)'] ?? 299.7).toFixed(1)}× slower`, detail: fmtDetail('verus', '506 ms · 334 MiB'), pct: logPct(ratios['Verus (Rust)'] ?? 299.7), highlight: false },
-    { name: 'Dafny', ratio: `${(ratios['Dafny'] ?? 394.0).toFixed(1)}× slower`, detail: fmtDetail('dafny', '669 ms · 96 MiB'), pct: 100, highlight: false },
+  const rawRows = [
+    { name: 'Dewdrop', r: 1.0, key: 'dew', fallback: '~1.5 ms · 4.3 MiB', highlight: true, label: '1.0×' },
+    { name: 'Dewdrop (Lean 4)', r: ratios['Dewdrop (Lean 4)'] ?? 1.07, key: 'dew_lean', fallback: '~1.5 ms · 4.4 MiB', highlight: true },
+    { name: 'Doppio (Lean 4)', r: ratios['Doppio (Lean 4)'] ?? 19.13, key: 'doppio', fallback: '37 ms · 245 MiB', highlight: false },
+    { name: 'CBMC (C)', r: ratios['CBMC (C)'] ?? 27.27, key: 'cbmc', fallback: '33 ms · 23 MiB', highlight: false },
+    { name: 'bee-lean (Lean 4)', r: ratios['bee-lean (Lean 4)'] ?? 59.31, key: 'bee_lean', fallback: '124 ms · 161 MiB', highlight: false },
+    { name: 'CleverLang', r: ratios['CleverLang (`clever prove`)'] ?? 69.95, key: 'clever', fallback: '58 ms · 55 MiB', highlight: false },
+    { name: 'Lean 4', r: ratios['Lean 4'] ?? 96.73, key: 'lean', fallback: '139 ms · 328 MiB', highlight: false },
+    { name: 'slean (Lean 4)', r: ratios['slean (Lean 4)'] ?? 132.07, key: 'slean', fallback: '206 ms · 673 MiB', highlight: false },
+    { name: 'Verus (Rust)', r: ratios['Verus (Rust)'] ?? 309.49, key: 'verus', fallback: '543 ms · 342 MiB', highlight: false },
+    { name: 'Dafny', r: ratios['Dafny'] ?? 396.17, key: 'dafny', fallback: '697 ms · 96 MiB', highlight: false },
   ];
 
+  rawRows.sort((a, b) => a.r - b.r);
+
+  const rows = rawRows.map((row) => ({
+    name: row.name,
+    ratio: row.label ?? (row.highlight ? `${row.r.toFixed(2)}×` : `${row.r.toFixed(1)}× slower`),
+    detail: fmtDetail(row.key, row.fallback),
+    pct: row.r <= 1.0 ? 4 : logPct(row.r),
+    highlight: row.highlight,
+  }));
+
   return {
+    totalCases: totalCases || 18,
     rows,
-    scaleSummary: meta.formalScaleSummary || 'Full 100-file compiler checked in 2.96 s · 33.6 MiB RAM',
+    scaleSummary: meta.formalScaleSummary || 'Full 115-file compiler checked in 4.57 s · 40.7 MiB RAM',
   };
 }
 
@@ -712,6 +871,7 @@ function main() {
       'Kujo v1.11.0 runs on its bytecode VM (kujo run)',
       'k1 v0.1.0 (v2026.12.02) compiles via LLVM (--optimize, cpu=x86-64-v3)',
       'CleverLang v0.4.2 compiles via --release --via-c (clang -O3 -march=x86-64-v3, ThinLTO)',
+      'Kova v0.2.0 compiles via --release --no-cache (custom native backend & linker, no LLVM)',
     ],
     peakRss: meta.x86PeakRssMiB || null,
     compileMsOverrides: meta.x86ColdCompileMsOverrides || { blood: 437.2 },
@@ -725,6 +885,7 @@ function main() {
       kujo: 'Not benchmarked on macOS arm64',
       k1: 'Not benchmarked on macOS arm64',
       clever: 'Not benchmarked on macOS arm64',
+      kova: 'Not benchmarked on macOS arm64',
     },
     notes: [
       'Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)',
@@ -742,6 +903,7 @@ function main() {
       kujo: 'No RISC-V 64 binary',
       k1: 'No RISC-V 64 target',
       clever: 'No RISC-V 64 target',
+      kova: 'No RISC-V 64 target',
     },
     notes: [
       'VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit',
@@ -758,7 +920,7 @@ function main() {
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever';
+export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
@@ -807,14 +969,29 @@ export interface CliBenchWorkload {
   id: string;
   rivalName: string | null;
   rivalMs: number | null;
+  rivalRssMiB: number | null;
   dewName: string | null;
   dewMs: number | null;
+  dewRssMiB: number | null;
   bloodName: string | null;
   bloodMs: number | null;
+  bloodRssMiB: number | null;
   ultraName: string | null;
   ultraMs: number | null;
+  ultraRssMiB: number | null;
   kujoName: string | null;
   kujoMs: number | null;
+  kujoRssMiB: number | null;
+  kovaName: string | null;
+  kovaMs: number | null;
+  kovaRssMiB: number | null;
+}
+
+export interface CliBenchBuild {
+  tool: string;
+  name: string;
+  compileMs: number;
+  binaryKiB: number;
 }
 
 export interface CliBenchSummary {
@@ -829,6 +1006,18 @@ export interface CliBenchSummary {
   dewVsBloodGeomean: number | null;
   dewBeatsBlood: number;
   bloodTotal: number;
+  dewVsKovaGeomean: number | null;
+  dewBeatsKova: number;
+  kovaTotal: number;
+  medianRssMiB: {
+    dew: number | null;
+    rival: number | null;
+    blood: number | null;
+    ultra: number | null;
+    kujo: number | null;
+    kova: number | null;
+  };
+  builds: CliBenchBuild[];
   workloads: CliBenchWorkload[];
 }
 
@@ -841,6 +1030,7 @@ export interface FormalBenchRow {
 }
 
 export interface FormalBenchSummary {
+  totalCases: number;
   rows: FormalBenchRow[];
   scaleSummary: string;
 }

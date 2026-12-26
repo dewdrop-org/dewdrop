@@ -65,6 +65,8 @@ const TIDX_FLAG_XMM_BUILT: U32 = 4
 const TIDX_FLAG_XMM_ALWAYS: U32 = 8
 const TIDX_FLAG_XMM_ANY: U32 = 16
 const TIDX_FLAG_VEC_ANY: U32 = 32
+const TIDX_FLAG_HAS_SIGNED_GUARD: U32 = 64
+const TIDX_FLAG_SIGNED_GUARD_FALLBACK: U32 = 128
 
 fn tidx_record_pred(tape: Words, tidx: Words, target: U32, from_row: U32, end: U32) -> U32 {
     returns(f => f <= TIDX_FLAG_NON_BLOCK_TGT)
@@ -92,6 +94,137 @@ fn tidx_edge_append(heads: Words, tails: Words, pool: Words, key_ri: U32, src_ro
     }
     tails[key_ri] = idx;
     prove tails[key_ri] == idx
+}
+
+struct TidxEdgeAcc {
+    tape: Words
+    heads: Words
+    tails: Words
+    pool: Words
+}
+
+local fn tidx_edge_append_dedup(heads: Words, tails: Words, pool: Words, key_ri: U32, src_row: U32) -> Unit {
+    if key_ri >= heads.length || key_ri >= tails.length { return; }
+    prove key_ri < heads.length && key_ri < tails.length
+    let prev = tails[key_ri];
+    if prev != 0u32 && prev < pool.length && pool[prev] == src_row { return; }
+    tidx_edge_append(heads, tails, pool, key_ri, src_row);
+}
+
+local recursive fn tidx_index_signed_guard_cond(acc: TidxEdgeAcc, cond_in: U32, br_depth: U64) -> U32 {
+    returns(f => f <= (TIDX_FLAG_HAS_SIGNED_GUARD | TIDX_FLAG_SIGNED_GUARD_FALLBACK))
+    let fl_mask = TIDX_FLAG_HAS_SIGNED_GUARD | TIDX_FLAG_SIGNED_GUARD_FALLBACK;
+    let tape = acc.tape;
+    let end = tape.length;
+    let cond = unalias(tape, cond_in);
+    if cond < TAPE_FIRST_ROW || cond >= end || end - cond < TAPE_STRIDE { return 0u32; }
+    let br = u32_low(br_depth);
+    let depth = u32_high(br_depth);
+    let cop = tape[cond];
+    if depth > 0u32 {
+        if cop == OP_I32_AND || cop == OP_I32_OR {
+            let f1 = tidx_index_signed_guard_cond(acc, tape[cond + 1], u32_pair(br, depth - 1u32));
+            let f2 = tidx_index_signed_guard_cond(acc, tape[cond + 2], u32_pair(br, depth - 1u32));
+            return (f1 | f2) & fl_mask;
+        }
+        if cop == OP_I32_EQZ {
+            return tidx_index_signed_guard_cond(acc, tape[cond + 1], u32_pair(br, depth - 1u32)) & fl_mask;
+        }
+        if cop == OP_PHI && tape[cond + 2] != 0u32 {
+            var m1 = 0u32;
+            var m2 = 0u32;
+            var mcnt = 0u32;
+            var mm = tape[cond + 1];
+            var steps = 0u32;
+            while mm != 0u32 && steps < 8u32 && mm >= TAPE_FIRST_ROW && mm < end && end - mm >= TAPE_STRIDE {
+                invariant steps <= 8u32
+                decreases 8u32 - steps
+                if tape[mm] == OP_EDGE_MOVE && tape[mm + 4] != 0u32 {
+                    mcnt = mcnt + 1u32;
+                    if mcnt == 1u32 { m1 = mm; }
+                    else if mcnt == 2u32 { m2 = mm; }
+                    else { break; }
+                }
+                mm = tape[mm + 5];
+                steps = steps + 1u32;
+            }
+            if mcnt == 2u32 {
+                var fl = 0u32;
+                var side = 0u32;
+                while side < 2u32 {
+                    invariant side <= 2u32
+                    decreases 2u32 - side
+                    let fm = if side == 0u32 { m1 } else { m2 };
+                    let tm = if side == 0u32 { m2 } else { m1 };
+                    let fe = tape[fm + 4];
+                    if fe >= TAPE_FIRST_ROW && fe < end && end - fe >= TAPE_STRIDE && tape[fe] == OP_EDGE {
+                        var fblk = fe;
+                        while fblk >= TAPE_FIRST_ROW + TAPE_STRIDE && tape[fblk] != OP_BLOCK {
+                            invariant fblk <= end
+                            decreases fblk
+                            fblk = fblk - TAPE_STRIDE;
+                        }
+                        if fblk >= TAPE_FIRST_ROW + TAPE_STRIDE && tape[fblk] == OP_BLOCK {
+                            let pbr = fblk - TAPE_STRIDE;
+                            if pbr >= TAPE_FIRST_ROW && tape[pbr] == OP_BRANCH {
+                                fl = fl | tidx_index_signed_guard_cond(acc, tape[pbr + 1], u32_pair(br, depth - 1u32));
+                                fl = fl | tidx_index_signed_guard_cond(acc, tape[tm + 1], u32_pair(br, depth - 1u32));
+                            }
+                        }
+                    }
+                    side = side + 1u32;
+                }
+                return fl & fl_mask;
+            }
+            if mcnt == 0u32 {
+                return fl_mask;
+            }
+            return 0u32;
+        }
+    }
+    if cop != OP_I32_LT_S && cop != OP_I32_GT_S && cop != OP_I32_LE_S && cop != OP_I32_GE_S && cop != OP_I32_EQ {
+        return 0u32;
+    }
+    let cl = unalias(tape, tape[cond + 1]);
+    let cr = unalias(tape, tape[cond + 2]);
+    if cl < TAPE_FIRST_ROW || cl >= end || end - cl < TAPE_STRIDE ||
+        cr < TAPE_FIRST_ROW || cr >= end || end - cr < TAPE_STRIDE {
+        return 0u32;
+    }
+    var target_v = 0u32;
+    if tape[cr] == OP_CONST && tape[cl] != OP_BLOCK && tape[cl] != OP_CONST {
+        target_v = cl;
+    } else if tape[cl] == OP_CONST && tape[cr] != OP_BLOCK && tape[cr] != OP_CONST {
+        target_v = cr;
+    } else {
+        return 0u32;
+    }
+    tidx_edge_append_dedup(acc.heads, acc.tails, acc.pool, target_v / TAPE_STRIDE, br);
+    var fl = TIDX_FLAG_HAS_SIGNED_GUARD;
+    if tape[target_v] == OP_PHI {
+        var pm = tape[target_v + 1];
+        if pm == 0u32 {
+            fl = fl | TIDX_FLAG_SIGNED_GUARD_FALLBACK;
+        } else {
+            var psteps = 0u32;
+            while pm != 0u32 && psteps < 4u32 && pm >= TAPE_FIRST_ROW && pm < end && end - pm >= TAPE_STRIDE {
+                invariant psteps <= 4u32
+                decreases 4u32 - psteps
+                if tape[pm] == OP_EDGE_MOVE {
+                    let pv = unalias(tape, tape[pm + 1]);
+                    if pv >= TAPE_FIRST_ROW && pv < end && end - pv >= TAPE_STRIDE &&
+                        pv != target_v && tape[pv] != OP_BLOCK && tape[pv] != OP_CONST {
+                        tidx_edge_append_dedup(acc.heads, acc.tails, acc.pool, pv / TAPE_STRIDE, br);
+                        if tape[pv] == OP_PHI { fl = fl | TIDX_FLAG_SIGNED_GUARD_FALLBACK; }
+                    }
+                }
+                pm = tape[pm + 5];
+                psteps = psteps + 1u32;
+            }
+            if pm != 0u32 { fl = fl | TIDX_FLAG_SIGNED_GUARD_FALLBACK; }
+        }
+    }
+    fl & fl_mask
 }
 
 local fn tidx_sift_down_loop(loops: Words, start: U32, count: U32) -> Unit {
@@ -167,6 +300,10 @@ local fn tidx_sort_dedup_loops(loops: Words) -> Unit {
     loops.truncate((w + 1u32) << 1);
 }
 
+extern "rt" {
+    fn tidx_copy_words(dest: Words, first: U32, src: Words, start: U32, count: U32) -> U32 = "ds_compiler_copy_words"
+}
+
 fn tape_index_build(tape: Words, tidx: Words) -> Unit {
     let end = tape.length;
     let n_rows = end / 7;
@@ -180,6 +317,12 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
     let call_pfx_buf: Array<U32> = [0u32];
     append_zero_words(&edge_head_buf, n_rows);
     append_zero_words(&edge_tail_buf, n_rows);
+    let edge_acc = TidxEdgeAcc::{
+        tape: tape
+        heads: &edge_head_buf
+        tails: &edge_tail_buf
+        pool: &edge_pool_buf
+    };
     var flags = 0u32;
     var cur_dom_max = 0u32;
     var call_cnt = 0u32;
@@ -255,11 +398,28 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
                     let cr = unalias(tape, tape[cond + 2]);
                     if cl >= 7 && cl < end && tape[cl] != OP_BLOCK && cr >= 7 && cr < end && tape[cr] == OP_CONST {
                         tidx_edge_append(&edge_head_buf, &edge_tail_buf, &edge_pool_buf, cl / 7, r);
+                        if cop == OP_I32_EQ && tape[cr + 1] == 0u32 && tape[cr + 2] == 0u32 && tape[cl] != OP_CONST {
+                            flags = flags | TIDX_FLAG_HAS_SIGNED_GUARD;
+                            if tape[cl] == OP_PHI {
+                                flags = flags | tidx_index_signed_guard_cond(edge_acc, cond, u32_pair(r, 0u32));
+                            }
+                        }
                     } else if cr >= 7 && cr < end && tape[cr] != OP_BLOCK && cl >= 7 && cl < end && tape[cl] == OP_CONST {
                         tidx_edge_append(&edge_head_buf, &edge_tail_buf, &edge_pool_buf, cr / 7, r);
+                        if cop == OP_I32_EQ && tape[cl + 1] == 0u32 && tape[cl + 2] == 0u32 && tape[cr] != OP_CONST {
+                            flags = flags | TIDX_FLAG_HAS_SIGNED_GUARD;
+                            if tape[cr] == OP_PHI {
+                                flags = flags | tidx_index_signed_guard_cond(edge_acc, cond, u32_pair(r, 0u32));
+                            }
+                        }
                     }
+                } else if cop == OP_I32_LT_S || cop == OP_I32_GT_S || cop == OP_I32_LE_S || cop == OP_I32_GE_S ||
+                    cop == OP_I32_AND || cop == OP_I32_OR || cop == OP_I32_EQZ || cop == OP_PHI {
+                    flags = flags | tidx_index_signed_guard_cond(edge_acc, cond, u32_pair(r, 2u32));
                 }
             }
+        } else if op == OP_GUARD_TRUE {
+            flags = flags | tidx_index_signed_guard_cond(edge_acc, tape[r + 1], u32_pair(r, 2u32));
         } else if op == OP_MATCH_TABLE {
             flags = flags | TIDX_FLAG_HAS_MATCH_TABLE;
         }
@@ -272,24 +432,16 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
     }
     let loops_off = tidx.length;
     let loops_n = loops_buf.length;
-    var li = 0u32;
-    while li < loops_n {
-        invariant li <= loops_n
-        decreases loops_n - li
-        tidx.push(loops_buf[li]);
-        li = li + 1;
+    if loops_n != 0u32 {
+        let _ = tidx_copy_words(tidx, loops_off, &loops_buf, 0u32, loops_n);
     }
     tidx[TIDX_LOOPS_OFF] = loops_off;
     tidx[TIDX_LOOPS_LEN] = loops_n;
 
     let blocks_off = tidx.length;
     let blocks_n = blocks_buf.length;
-    var bi = 0u32;
-    while bi < blocks_n {
-        invariant bi <= blocks_n
-        decreases blocks_n - bi
-        tidx.push(blocks_buf[bi]);
-        bi = bi + 1;
+    if blocks_n != 0u32 {
+        let _ = tidx_copy_words(tidx, blocks_off, &blocks_buf, 0u32, blocks_n);
     }
     tidx[TIDX_BLOCKS_OFF] = blocks_off;
     tidx[TIDX_BLOCKS_LEN] = blocks_n;
@@ -319,27 +471,17 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
     tidx[TIDX_BCHUNKS_LEN] = tidx.length - bchunks_off;
     if edge_pool_buf.length > 2 {
         let eh_off = tidx.length;
-        var ei = 0u32;
-        while ei < n_rows {
-            tidx.push(edge_head_buf[ei]);
-            ei = ei + 1;
+        if n_rows != 0u32 {
+            let _ = tidx_copy_words(tidx, eh_off, &edge_head_buf, 0u32, n_rows);
         }
         let ep_off = tidx.length;
-        ei = 0;
-        while ei < edge_pool_buf.length {
-            tidx.push(edge_pool_buf[ei]);
-            ei = ei + 1;
-        }
+        let _ = tidx_copy_words(tidx, ep_off, &edge_pool_buf, 0u32, edge_pool_buf.length);
         tidx[TIDX_EDGE_HEAD_OFF] = eh_off;
         tidx[TIDX_EDGE_POOL_OFF] = ep_off;
     }
     if call_cnt != 0 {
         let cp_off = tidx.length;
-        var cpi = 0u32;
-        while cpi < call_pfx_buf.length {
-            tidx.push(call_pfx_buf[cpi]);
-            cpi = cpi + 1;
-        }
+        let _ = tidx_copy_words(tidx, cp_off, &call_pfx_buf, 0u32, call_pfx_buf.length);
         tidx[TIDX_CALL_PREFIX_OFF] = cp_off;
     }
     if loops_buf.length != 0 {
@@ -397,10 +539,8 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
         let lnest_off = tidx.length;
         let ln_buf: Array<U32> = [];
         tidx_build_loop_nest(&loops_buf, n_rows + 1, &ln_buf);
-        var lni = 0u32;
-        while lni < ln_buf.length {
-            tidx.push(ln_buf[lni]);
-            lni = lni + 1;
+        if ln_buf.length != 0u32 {
+            let _ = tidx_copy_words(tidx, lnest_off, &ln_buf, 0u32, ln_buf.length);
         }
         tidx[TIDX_LNEST_OFF] = lnest_off;
     }
@@ -487,18 +627,6 @@ fn tidx_enclosing_loop_hdr(tidx: Words, row: U32) -> U32 {
     let cur = tidx[lm_off + n_loops + ri];
     if cur == 0 { return 0u32; }
     tidx[tidx[TIDX_LOOPS_OFF] + ((cur - 1) << 1)]
-}
-
-fn tidx_copy_loops(tidx: Words, out: Words) -> Unit {
-    let loff = tidx[TIDX_LOOPS_OFF];
-    let llen = tidx[TIDX_LOOPS_LEN];
-    var i = 0u32;
-    while i < llen {
-        invariant i <= llen
-        decreases llen - i
-        out.push(tidx[loff + i]);
-        i = i + 1;
-    }
 }
 
 fn tidx_copy_loop_nest(tidx: Words, out: Words) -> Unit {
@@ -939,7 +1067,6 @@ const ROW_READ_VGP_LINKS: U32 = 512
 
 const ROW_READ_MODE_BW: U32 = 303          // FUSED_BRANCH | FMA | FOLDED_PAT | FOLDED_CALL_ARG | EDGE | BW_OPS
 const ROW_READ_MODE_X86_CLOBBER: U32 = 241 // FUSED_BRANCH | CALL_FPTR | EDGE | CLOBBER_MEM | FUSED_BOOL_BRANCH
-const ROW_READ_MODE_RV_CLOBBER: U32 = 64   // CLOBBER_MEM (plain branch/return/select/mem)
 const ROW_READ_MODE_VGP: U32 = 560         // CALL_FPTR | EDGE | VGP_LINKS
 
 fn tape_uses_reset(out: Words) -> Unit {
@@ -1092,6 +1219,21 @@ fn tape_row_reads(tape: Words, imms: Words, row: U32, flags: U32, out: Words) ->
         tape_uses_push(out, sc);
         return;
     }
+    if op == OP_RETURN {
+        tape_uses_push(out, tape[row + 1]);
+        let tlen = tape.length;
+        var rlink = tape[row + 2];
+        var rsteps = 0u32;
+        while rlink != 0u32 && rsteps < 64u32 {
+            invariant rsteps <= 64u32
+            decreases 64u32 - rsteps
+            if rlink < TAPE_FIRST_ROW || rlink >= tlen || tlen - rlink < TAPE_STRIDE { break; }
+            tape_uses_push(out, tape[rlink + 1]);
+            rlink = tape[rlink + 2];
+            rsteps = rsteps + 1u32;
+        }
+        return;
+    }
     if (flags & ROW_READ_VGP_LINKS) != 0 {
         let lmask = cached_link_mask(op);
         var f = 1u32;
@@ -1142,7 +1284,7 @@ fn tape_row_reads(tape: Words, imms: Words, row: U32, flags: U32, out: Words) ->
         tape_uses_push(out, c);
         return;
     }
-    if op == OP_RETURN || op == OP_BLACK_BOX {
+    if op == OP_BLACK_BOX {
         tape_uses_push(out, tape[row + 1]);
         return;
     }

@@ -8,44 +8,56 @@ Measured on `x86_64` (linux-x86_64), `7` runs after `1` warmup (cold CLI process
 | --- | --- | --- |
 | Dewdrop (`--prove-only`) | measured | `dewdrop 0.6.0 (self-hosted)` |
 | Dewdrop (`dew prove`) | measured | `dewdrop 0.6.0 (self-hosted)` |
+| Dewdrop (Lean 4) | measured | `dewdrop 0.6.0 (self-hosted)` |
 | CleverLang (`clever prove`) | measured | `clever 0.4.2 (build cleverlang 356a17f5+dirty, cleverc e725e96, 2026-12-22, std sha256:c7bdb6858a293dea4dbb8ee20e30bd30110873a8e0b319bfce8592a119b0d56e)` |
 | Dafny | measured | `4.11.0+fcb2042d6d043a2634f0854338c08feeaaaf4ae2` |
-| Verus (Rust) | measured | `Verus 0.2026.12.13.c2ee748` |
+| Verus (Rust) | measured | `Verus 0.2026.12.20.7c69201` |
 | Kani (Rust) | not installed | `—` |
 | Lean 4 | measured | `Lean (version 4.37.1, x86_64-unknown-linux-gnu, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)` |
 | slean (Lean 4) | measured | `slean 1.12.0 (Lean 4.37.0)` |
 | bee-lean (Lean 4) | measured | `bee-lean 1.1.0 (7dba70b)` |
+| Doppio (Lean 4) | measured | `doppio release-20261224 (x86_64 verified asm)` |
 | CBMC (C) | measured | `6.11.0 (cbmc-6.11.0)` |
 | Frama-C / WP (C) | not installed | `—` |
 
 ## Verification Latency (median ms) & Peak RSS (MiB)
 
-| Benchmark | Class | Dewdrop (`--prove-only`) | Dewdrop (`dew prove`) | CleverLang (`clever prove`) | Dafny | Verus (Rust) | Lean 4 | slean (Lean 4) | bee-lean (Lean 4) | CBMC (C) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_clamp_bounds` | contract | **1.61 ms** (3.55 MiB) | **2.17 ms** (3.77 MiB) | **58.51 ms** (53.14 MiB) | **667.77 ms** (96.06 MiB) | **494.22 ms** (334.13 MiB) | **164.54 ms** (327.05 MiB) | **195.96 ms** (671.58 MiB) | **125.96 ms** (153.27 MiB) | **31.77 ms** (22.78 MiB) |
-| `02_checked_div_safety` | contract | **1.40 ms** (3.59 MiB) | **1.88 ms** (3.75 MiB) | **128.85 ms** (81.16 MiB) | **641.09 ms** (94.87 MiB) | **528.50 ms** (335.51 MiB) | **135.64 ms** (324.46 MiB) | **204.10 ms** (673.92 MiB) | **125.75 ms** (154.43 MiB) | **33.28 ms** (22.68 MiB) |
-| `03_minmax_relational` | contract | **1.71 ms** (3.73 MiB) | **2.23 ms** (3.93 MiB) | **61.98 ms** (57.27 MiB) | **667.42 ms** (95.80 MiB) | **504.34 ms** (334.66 MiB) | **145.59 ms** (330.57 MiB) | **203.16 ms** (672.95 MiB) | **119.76 ms** (152.53 MiB) | **50.59 ms** (22.70 MiB) |
-| `04_array_sum_loop` | loop | **1.38 ms** (3.75 MiB) | **1.75 ms** (3.86 MiB) | **399.85 ms** (81.99 MiB) | **672.88 ms** (99.20 MiB) | **521.91 ms** (340.84 MiB) | **186.71 ms** (333.35 MiB) | **235.20 ms** (672.60 MiB) | **152.17 ms** (160.05 MiB) | **34.81 ms** (22.61 MiB) |
-| `05_find_first_loop` | loop | **1.50 ms** (3.75 MiB) | **1.93 ms** (3.86 MiB) | **470.25 ms** (80.47 MiB) | **682.49 ms** (99.88 MiB) | **525.89 ms** (340.24 MiB) | **162.30 ms** (333.90 MiB) | **231.62 ms** (673.85 MiB) | **151.35 ms** (174.50 MiB) | **41.53 ms** (22.73 MiB) |
-| `06_gcd_termination` | loop | **1.32 ms** (3.55 MiB) | **1.84 ms** (3.62 MiB) | **2140.23 ms** (2753.32 MiB) | **669.69 ms** (95.90 MiB) | **506.48 ms** (332.38 MiB) | **123.61 ms** (325.70 MiB) | **202.12 ms** (674.04 MiB) | **33.67 ms** (44.79 MiB) | **165.42 ms** (32.98 MiB) |
-| `07_bmc_ascii_disjoint` | bmc | **2.11 ms** (4.02 MiB) | **2.54 ms** (4.11 MiB) | **34.77 ms** (45.24 MiB) | **645.34 ms** (95.85 MiB) | **498.89 ms** (333.66 MiB) | **146.80 ms** (327.25 MiB) | **193.51 ms** (672.08 MiB) | **70.02 ms** (90.41 MiB) | **29.39 ms** (22.51 MiB) |
-| `08_bmc_bitmask_cover` | bmc | **18.10 ms** (3.80 MiB) | **18.48 ms** (3.87 MiB) | **38.15 ms** (45.54 MiB) | **671.84 ms** (99.65 MiB) | **510.95 ms** (333.72 MiB) | **1854.57 ms** (602.91 MiB) | **1074.57 ms** (946.60 MiB) | **284.78 ms** (253.46 MiB) | **29.78 ms** (22.50 MiB) |
-| `09_concrete_fib_proof` | concrete | **1.63 ms** (4.01 MiB) | **2.30 ms** (4.07 MiB) | **149.34 ms** (56.59 MiB) | **723.87 ms** (100.14 MiB) | **506.44 ms** (332.42 MiB) | **125.02 ms** (324.13 MiB) | **187.31 ms** (671.47 MiB) | **37.74 ms** (55.44 MiB) | **33.31 ms** (22.68 MiB) |
-| `10_neg_bad_postcondition` | negative | **1.77 ms** (6.52 MiB) | **2.46 ms** (6.52 MiB) | **33.13 ms** (45.13 MiB) | **657.04 ms** (95.66 MiB) | **496.40 ms** (336.16 MiB) | **120.08 ms** (320.53 MiB) | **185.59 ms** (673.67 MiB) | **140.16 ms** (160.45 MiB) | **29.12 ms** (22.71 MiB) |
+| Benchmark | Class | Dewdrop (`--prove-only`) | Dewdrop (`dew prove`) | Dewdrop (Lean 4) | CleverLang (`clever prove`) | Dafny | Verus (Rust) | Lean 4 | slean (Lean 4) | bee-lean (Lean 4) | Doppio (Lean 4) | CBMC (C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_clamp_bounds` | contract | **1.74 ms** (3.87 MiB) | **1.86 ms** (3.91 MiB) | **1.91 ms** (4.58 MiB) | **58.34 ms** (52.86 MiB) | **669.33 ms** (96.07 MiB) | **525.33 ms** (342.38 MiB) | **135.95 ms** (328.07 MiB) | **195.19 ms** (673.50 MiB) | **120.83 ms** (153.44 MiB) | **35.24 ms** (246.00 MiB) | **31.17 ms** (22.79 MiB) |
+| `02_checked_div_safety` | contract | **1.47 ms** (3.93 MiB) | **1.85 ms** (3.97 MiB) | **1.32 ms** (4.16 MiB) | **122.58 ms** (81.14 MiB) | **648.14 ms** (95.22 MiB) | **546.79 ms** (343.33 MiB) | **130.59 ms** (325.46 MiB) | **192.44 ms** (671.59 MiB) | **128.46 ms** (154.44 MiB) | **35.06 ms** (242.02 MiB) | **34.62 ms** (22.77 MiB) |
+| `03_minmax_relational` | contract | **1.80 ms** (3.84 MiB) | **2.14 ms** (3.91 MiB) | **2.03 ms** (4.64 MiB) | **61.15 ms** (59.16 MiB) | **665.34 ms** (95.64 MiB) | **535.87 ms** (342.38 MiB) | **143.97 ms** (331.60 MiB) | **196.31 ms** (671.96 MiB) | **117.78 ms** (152.55 MiB) | **35.59 ms** (244.02 MiB) | **54.82 ms** (22.72 MiB) |
+| `04_array_sum_loop` | loop | **1.43 ms** (3.90 MiB) | **1.81 ms** (3.91 MiB) | **1.50 ms** (4.04 MiB) | **402.70 ms** (82.08 MiB) | **676.73 ms** (99.34 MiB) | **545.74 ms** (348.89 MiB) | **157.00 ms** (334.34 MiB) | **224.39 ms** (671.45 MiB) | **125.39 ms** (160.10 MiB) | **37.32 ms** (242.02 MiB) | **36.09 ms** (22.72 MiB) |
+| `05_find_first_loop` | loop | **1.51 ms** (3.90 MiB) | **1.98 ms** (4.04 MiB) | **1.51 ms** (3.91 MiB) | **464.12 ms** (80.43 MiB) | **688.33 ms** (99.66 MiB) | **558.06 ms** (348.31 MiB) | **159.89 ms** (334.64 MiB) | **225.68 ms** (672.60 MiB) | **140.27 ms** (174.50 MiB) | **40.78 ms** (264.02 MiB) | **43.20 ms** (22.70 MiB) |
+| `06_gcd_termination` | loop | **1.32 ms** (3.78 MiB) | **1.79 ms** (3.79 MiB) | **1.39 ms** (4.04 MiB) | **2155.82 ms** (2755.13 MiB) | **660.81 ms** (95.72 MiB) | **537.30 ms** (339.79 MiB) | **118.87 ms** (326.73 MiB) | **203.46 ms** (672.45 MiB) | **29.38 ms** (44.86 MiB) | **15.60 ms** (201.14 MiB) | **173.21 ms** (32.84 MiB) |
+| `07_bmc_ascii_disjoint` | bmc | **1.96 ms** (4.16 MiB) | **2.33 ms** (4.16 MiB) | **2.41 ms** (4.57 MiB) | **35.44 ms** (45.53 MiB) | **657.24 ms** (95.46 MiB) | **531.18 ms** (341.20 MiB) | **141.02 ms** (328.14 MiB) | **193.73 ms** (673.58 MiB) | **59.75 ms** (90.27 MiB) | **15.94 ms** (221.14 MiB) | **30.27 ms** (22.77 MiB) |
+| `08_bmc_bitmask_cover` | bmc | **19.13 ms** (4.16 MiB) | **19.76 ms** (4.16 MiB) | **11.15 ms** (4.32 MiB) | **38.21 ms** (45.74 MiB) | **697.56 ms** (99.68 MiB) | **559.14 ms** (341.14 MiB) | **1619.92 ms** (603.95 MiB) | **880.69 ms** (912.19 MiB) | **286.63 ms** (253.57 MiB) | **85.81 ms** (306.00 MiB) | **30.27 ms** (22.80 MiB) |
+| `09_concrete_fib_proof` | concrete | **1.58 ms** (4.41 MiB) | **1.81 ms** (4.41 MiB) | **1.78 ms** (4.65 MiB) | **147.89 ms** (56.20 MiB) | **738.43 ms** (100.19 MiB) | **544.97 ms** (339.33 MiB) | **122.62 ms** (325.14 MiB) | **191.54 ms** (672.55 MiB) | **35.96 ms** (55.69 MiB) | **15.99 ms** (223.14 MiB) | **34.64 ms** (22.77 MiB) |
+| `10_neg_bad_postcondition` | negative | **1.84 ms** (6.73 MiB) | **2.06 ms** (6.73 MiB) | **1.70 ms** (4.49 MiB) | **33.79 ms** (45.08 MiB) | **666.65 ms** (95.71 MiB) | **512.11 ms** (343.87 MiB) | **105.42 ms** (321.48 MiB) | **184.21 ms** (671.43 MiB) | **128.16 ms** (160.71 MiB) | **35.65 ms** (241.90 MiB) | **29.84 ms** (22.77 MiB) |
+| `11_abs_diff_bounds` | contract | **1.57 ms** (4.04 MiB) | **1.89 ms** (4.04 MiB) | **3.53 ms** (4.49 MiB) | **45.60 ms** (57.59 MiB) | **692.46 ms** (100.42 MiB) | **531.23 ms** (340.14 MiB) | **152.67 ms** (329.88 MiB) | **201.96 ms** (671.72 MiB) | **120.89 ms** (163.38 MiB) | **38.12 ms** (308.02 MiB) | **63.83 ms** (22.70 MiB) |
+| `12_ring_poly_identity` | algebra | **1.44 ms** (3.79 MiB) | **1.93 ms** (3.79 MiB) | **1.64 ms** (4.11 MiB) | **2255.21 ms** (2755.00 MiB) | **623.98 ms** (95.05 MiB) | **545.61 ms** (339.34 MiB) | **127.76 ms** (323.95 MiB) | **196.35 ms** (672.26 MiB) | **110.54 ms** (147.67 MiB) | **34.12 ms** (242.00 MiB) | **627.39 ms** (22.81 MiB) |
+| `13_bv_xor_swap` | bitvec | **1.35 ms** (3.66 MiB) | **1.71 ms** (3.66 MiB) | **1.77 ms** (4.30 MiB) | **40.64 ms** (46.04 MiB) | **625.36 ms** (95.01 MiB) | **550.63 ms** (340.02 MiB) | **106.15 ms** (321.91 MiB) | **185.27 ms** (672.22 MiB) | **151.84 ms** (189.64 MiB) | **45.42 ms** (264.02 MiB) | **29.98 ms** (22.71 MiB) |
+| `14_binary_search_bounds` | loop | **1.70 ms** (4.04 MiB) | **2.18 ms** (4.04 MiB) | **1.82 ms** (4.07 MiB) | **1841.04 ms** (105.22 MiB) | **702.44 ms** (100.56 MiB) | **532.39 ms** (348.80 MiB) | **238.50 ms** (343.42 MiB) | **278.44 ms** (671.54 MiB) | **150.03 ms** (184.20 MiB) | **41.70 ms** (263.89 MiB) | **80.27 ms** (22.75 MiB) |
+| `15_bmc_popcount_bound` | bmc | **4.30 ms** (4.29 MiB) | **4.52 ms** (4.29 MiB) | **3.36 ms** (4.36 MiB) | **50.34 ms** (49.75 MiB) | **723.17 ms** (99.82 MiB) | **586.99 ms** (340.78 MiB) | **370.53 ms** (391.84 MiB) | **327.27 ms** (716.70 MiB) | **177.37 ms** (211.46 MiB) | **44.94 ms** (263.89 MiB) | **33.74 ms** (22.73 MiB) |
+| `16_concrete_gcd_lcm` | concrete | **1.67 ms** (4.41 MiB) | **1.94 ms** (4.41 MiB) | **1.76 ms** (4.90 MiB) | **53.19 ms** (54.72 MiB) | **703.89 ms** (104.63 MiB) | **540.06 ms** (339.83 MiB) | **116.20 ms** (325.75 MiB) | **190.74 ms** (675.06 MiB) | **27.87 ms** (44.06 MiB) | **15.59 ms** (219.14 MiB) | **31.77 ms** (22.77 MiB) |
+| `17_neg_overflow_midpoint` | negative | **1.74 ms** (6.85 MiB) | **2.23 ms** (6.85 MiB) | **1.72 ms** (4.55 MiB) | **39.85 ms** (49.16 MiB) | **659.41 ms** (95.65 MiB) | **515.56 ms** (344.63 MiB) | **106.30 ms** (321.65 MiB) | **183.68 ms** (673.01 MiB) | **128.65 ms** (165.83 MiB) | **40.40 ms** (251.90 MiB) | **31.65 ms** (22.79 MiB) |
+| `18_neg_oob_index` | negative | **1.53 ms** (4.10 MiB) | **1.78 ms** (4.10 MiB) | **1.60 ms** (4.49 MiB) | **33.21 ms** (45.14 MiB) | **661.71 ms** (95.53 MiB) | **505.09 ms** (343.79 MiB) | **117.49 ms** (321.52 MiB) | **184.71 ms** (671.97 MiB) | **125.10 ms** (161.42 MiB) | **35.38 ms** (244.02 MiB) | **30.61 ms** (22.64 MiB) |
 
 ## Geometric-Mean Ratio vs Dewdrop (`--prove-only`)
 
 | Verifier | Geo-mean time vs Dewdrop | Cases compared |
 | --- | ---: | ---: |
-| Dewdrop (`dew prove`) | 1.29x | 10/10 |
-| CleverLang (`clever prove`) | 63.53x | 10/10 |
-| Dafny | 330.89x | 10/10 |
-| Verus (Rust) | 251.66x | 10/10 |
-| Lean 4 | 91.95x | 10/10 |
-| slean (Lean 4) | 118.83x | 10/10 |
-| bee-lean (Lean 4) | 51.64x | 10/10 |
-| CBMC (C) | 19.84x | 10/10 |
+| Dewdrop (`dew prove`) | 1.20x | 18/18 |
+| Dewdrop (Lean 4) | 1.06x | 18/18 |
+| CleverLang (`clever prove`) | 62.84x | 18/18 |
+| Dafny | 349.53x | 18/18 |
+| Verus (Rust) | 279.02x | 18/18 |
+| Lean 4 | 83.95x | 18/18 |
+| slean (Lean 4) | 115.89x | 18/18 |
+| bee-lean (Lean 4) | 53.51x | 18/18 |
+| Doppio (Lean 4) | 17.02x | 18/18 |
+| CBMC (C) | 24.60x | 18/18 |
 
 ## Scale Benchmark: Full `self_host/` Compiler (115 files, 0 `assume`s)
 
-- `dewdrop-dew --prove-only --prove-strict` (115 files, zero emitted bytes): **3716.21 ms** median (min 3705.38 ms, max 3786.26 ms), peak RSS **37.30 MiB**
+- `dewdrop-dew --prove-only --prove-strict` (115 files, zero emitted bytes): **2429.63 ms** median (min 2417.18 ms, max 2481.21 ms), peak RSS **37.00 MiB**

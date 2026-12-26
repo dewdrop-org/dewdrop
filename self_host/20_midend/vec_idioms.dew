@@ -7,13 +7,8 @@
 // ============================================================================
 
 const VEC_IDIOM_DP_ROW_STEP: U32 = 1
-const VEC_IDIOM_EDIT_DIST_ROW: U32 = 2
-const VEC_IDIOM_RADIX_HIST_U32: U32 = 3
-const VEC_IDIOM_RADIX_HIST_U64_HI2: U32 = 4
 const VEC_IDIOM_BASE64_ENC12: U32 = 5
 const VEC_IDIOM_BASE64_DEC4: U32 = 6
-const VEC_IDIOM_U8_PACK3TO4: U32 = 7
-const VEC_IDIOM_U8_UNPACK4TO3: U32 = 8
 const VEC_IDIOM_BYTE_LUT: U32 = 9
 const VEC_IDIOM_MATRIX_SLP: U32 = 10
 const VEC_IDIOM_BITBOARD_LIFE: U32 = 11
@@ -219,10 +214,46 @@ fn vi_try_strided_u8_store(ctx: VecPlanCtx, prof: TargetProfile, cand_accs: Word
     true
 }
 
+// Follow up to 4 hops of empty forward OP_EDGE trampoline blocks within (blk_in, lb).
+// Returns the canonical join OP_BLOCK < lb, or 0u32 if an edge exits/loops/carries moves or falls through.
+local fn vi_dp_resolve_join(tape: Words, blk_in: U32, lb: U32) -> U32 {
+    returns(j => j == 0u32 || j < lb)
+    var cur = blk_in;
+    var hops = 0u32;
+    while hops < 4u32 && cur >= TAPE_FIRST_ROW && cur < lb && tape[cur] == OP_BLOCK {
+        invariant hops <= 4u32;
+        decreases 4u32 - hops;
+        var r = cur + TAPE_STRIDE;
+        var next = 0u32;
+        while r < lb {
+            let op = tape[r];
+            if vp_is_meta_op(op) { r = r + TAPE_STRIDE; continue; }
+            if op == OP_EDGE {
+                let tgt = tape[r + 2];
+                if tgt > cur && tgt < lb && tape[r + 3] == 0u32 && tape[tgt] == OP_BLOCK {
+                    next = tgt;
+                } else {
+                    return 0u32;
+                }
+            } else if op == OP_BLOCK {
+                return 0u32;
+            }
+            break;
+        }
+        if next == 0u32 { return cur; }
+        cur = next;
+        hops = hops + 1u32;
+    }
+    if cur >= TAPE_FIRST_ROW && cur < lb && tape[cur] == OP_BLOCK { cur } else { 0u32 }
+}
+
 // Classify what a DP-row-step branch target block executes:
-// 1 = OR store, 2 = DIAG store, 3 = ZERO store, 4 = nested OP_BRANCH, 0 = other/invalid.
-fn vi_dp_block_kind(tape: Words, blk: U32, lb: U32, or_store: U32, diag_store: U32, zero_store: U32) -> U32 {
-    returns(k => k <= 4u32)
+// Returns u32_pair(kind, join_blk) where kind:
+//   1 = OR store, 2 = DIAG store, 3 = ZERO store, 4 = nested OP_BRANCH, 0 = other/invalid.
+// For kinds 1..3, requires the store block to end cleanly with an OP_EDGE (no edge moves)
+// reaching a canonical join OP_BLOCK < lb (following empty trampoline blocks).
+fn vi_dp_block_kind(tape: Words, blk: U32, lb: U32, or_store: U32, diag_store: U32, zero_store: U32) -> U64 {
+    returns(res => u32_low(res) <= 4u32)
     var cur = blk;
     var hops = 0u32;
     while hops < 3u32 && cur >= TAPE_FIRST_ROW && cur < lb && tape[cur] == OP_BLOCK {
@@ -230,28 +261,41 @@ fn vi_dp_block_kind(tape: Words, blk: U32, lb: U32, or_store: U32, diag_store: U
         decreases 3u32 - hops;
         var r = cur + TAPE_STRIDE;
         var followed = false;
+        var found_kind = 0u32;
         while r < lb {
-            if r == or_store { return 1u32; }
-            if r == diag_store { return 2u32; }
-            if r == zero_store { return 3u32; }
+            invariant found_kind <= 3u32;
+            if r == or_store || r == diag_store || r == zero_store {
+                if found_kind != 0u32 { return 0u64; }
+                found_kind = if r == or_store { 1u32 } else if r == diag_store { 2u32 } else { 3u32 };
+                r = r + TAPE_STRIDE;
+                continue;
+            }
             let op = tape[r];
-            if op == OP_BRANCH { return 4u32; }
+            if op == OP_BRANCH {
+                if found_kind != 0u32 { return 0u64; }
+                return u32_pair(4u32, 0u32);
+            }
             if op == OP_EDGE {
                 let next = tape[r + 2];
-                if next > cur && next < lb && tape[next] == OP_BLOCK {
-                    cur = next;
-                    followed = true;
-                    break;
+                if next <= cur || next >= lb || tape[r + 3] != 0u32 || tape[next] != OP_BLOCK {
+                    return 0u64;
                 }
-                return 0u32;
+                if found_kind != 0u32 {
+                    let join = vi_dp_resolve_join(tape, next, lb);
+                    if join == 0u32 { return 0u64; }
+                    return u32_pair(found_kind & 3u32, join);
+                }
+                cur = next;
+                followed = true;
+                break;
             }
-            if op == OP_BLOCK { return 0u32; }
+            if op == OP_BLOCK { return 0u64; }
             r = r + TAPE_STRIDE;
         }
-        if !followed { return 0u32; }
+        if !followed { return 0u64; }
         hops = hops + 1u32;
     }
-    0u32
+    0u64
 }
 
 fn vi_try_strided_u8_store_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr: U32, vplans: Words, plan_idx_buf: Words) -> Bool {
@@ -265,12 +309,15 @@ fn vi_try_strided_u8_store_raw(tape: Words, tidx: Words, prof: TargetProfile, hd
         br = br + TAPE_STRIDE;
     }
     if br >= lb { return false; }
-    let body = tape[br + 2]; let exit_blk = tape[br + 6];
+    let body = tape[br + 2]; var exit_blk = tape[br + 6];
     if body <= br || body >= lb || tape[body] != OP_BLOCK || exit_blk >= tape.length { return false; }
     if exit_blk <= lb {
         if exit_blk <= br || exit_blk >= body || tape[exit_blk] != OP_BLOCK { return false; }
         let xe = vi_single_edge_in_blk(tape, exit_blk, body);
-        if xe == 0u32 || tape[xe + 2] <= lb { return false; }
+        if xe == 0u32 || tape[xe + 3] != 0u32 || tape[xe + 6] != 0u32 { return false; }
+        let xt = tape[xe + 2];
+        if xt <= lb || xt >= tape.length || tape[xt] != OP_BLOCK { return false; }
+        exit_blk = xt;
     }
     let cond = vi_u(tape, br, 1); let cop = tape[cond];
     if cop != OP_I32_LE_U && cop != OP_I32_LT_U { return false; }
@@ -405,7 +452,9 @@ fn vi_try_dp_row_step(ctx: VecPlanCtx, prof: TargetProfile, cand_accs: Words, vp
                     return false;
                 }
             }
-        } else if op != OP_BLOCK && op != OP_EDGE && op != OP_I32_SUB && op != OP_I32_ADD &&
+        } else if op == OP_EDGE {
+            if tape[r + 2] <= body || tape[r + 2] >= lb || tape[r + 3] != 0u32 { return false; }
+        } else if op != OP_BLOCK && op != OP_I32_SUB && op != OP_I32_ADD &&
             op != OP_I32_OR && op != OP_I32_EQ && op != OP_I32_NE && op != OP_I32_AND &&
             op != OP_U32_FROM_U8 && op != OP_REBRAND {
             return false;
@@ -482,17 +531,27 @@ fn vi_try_dp_row_step(ctx: VecPlanCtx, prof: TargetProfile, cand_accs: Words, vp
     var diag_inv0 = 0u32;
     var diag_inv1 = 0u32;
     var saw_zero_miss = false;
+    var shared_join = 0u32;
     var bi = 0u32;
     while bi < branches.length {
         let br = branches[bi];
         let cmp = unalias(tape, tape[br + 1]);
         let cop = tape[cmp];
         if cop == OP_I32_OR {
-            let match_kind = vi_dp_block_kind(tape, tape[br + 2], lb, or_store, diag_store, zero_store);
-            let miss_kind = vi_dp_block_kind(tape, tape[br + 6], lb, or_store, diag_store, zero_store);
-            if match_kind != 2u32 { return false; }
-            if miss_kind == 3u32 { saw_zero_miss = true; }
-            else if miss_kind != 4u32 { return false; }
+            let match_res = vi_dp_block_kind(tape, tape[br + 2], lb, or_store, diag_store, zero_store);
+            let miss_res = vi_dp_block_kind(tape, tape[br + 6], lb, or_store, diag_store, zero_store);
+            let match_kind = u32_low(match_res);
+            let match_join = u32_high(match_res);
+            let miss_kind = u32_low(miss_res);
+            let miss_join = u32_high(miss_res);
+            if match_kind != 2u32 || match_join == 0u32 { return false; }
+            if shared_join == 0u32 { shared_join = match_join; }
+            else if shared_join != match_join { return false; }
+            if miss_kind == 3u32 {
+                if miss_join == 0u32 { return false; }
+                if shared_join != miss_join { return false; }
+                saw_zero_miss = true;
+            } else if miss_kind != 4u32 { return false; }
             let sub0 = vi_u(tape, cmp, 1); let sub1 = vi_u(tape, cmp, 2); var si_c = 0u32;
             while si_c < 2u32 {
                 let sc_row = if si_c == 0u32 { sub0 } else { sub1 };
@@ -521,12 +580,21 @@ fn vi_try_dp_row_step(ctx: VecPlanCtx, prof: TargetProfile, cand_accs: Words, vp
             if pat_scale == 0u32 && !vp_is_u8_range_safe(tape, inv_r) { return false; }
             let match_blk = if cop == OP_I32_EQ { tape[br + 2] } else { tape[br + 6] };
             let miss_blk = if cop == OP_I32_EQ { tape[br + 6] } else { tape[br + 2] };
-            let match_kind = vi_dp_block_kind(tape, match_blk, lb, or_store, diag_store, zero_store);
-            let miss_kind = vi_dp_block_kind(tape, miss_blk, lb, or_store, diag_store, zero_store);
+            let match_res = vi_dp_block_kind(tape, match_blk, lb, or_store, diag_store, zero_store);
+            let miss_res = vi_dp_block_kind(tape, miss_blk, lb, or_store, diag_store, zero_store);
+            let match_kind = u32_low(match_res);
+            let match_join = u32_high(match_res);
+            let miss_kind = u32_low(miss_res);
+            let miss_join = u32_high(miss_res);
             if match_kind == 1u32 {
-                if diag_inv0 != 0u32 || (star_inv != 0u32 && star_inv != inv_r) { return false; }
+                if match_join == 0u32 || diag_inv0 != 0u32 || (star_inv != 0u32 && star_inv != inv_r) { return false; }
+                if shared_join == 0u32 { shared_join = match_join; }
+                else if shared_join != match_join { return false; }
                 star_inv = inv_r;
             } else if match_kind == 2u32 {
+                if match_join == 0u32 { return false; }
+                if shared_join == 0u32 { shared_join = match_join; }
+                else if shared_join != match_join { return false; }
                 if diag_inv0 == 0u32 || diag_inv0 == inv_r { diag_inv0 = inv_r; }
                 else if diag_inv1 == 0u32 || diag_inv1 == inv_r { diag_inv1 = inv_r; }
                 else { return false; }
@@ -534,6 +602,7 @@ fn vi_try_dp_row_step(ctx: VecPlanCtx, prof: TargetProfile, cand_accs: Words, vp
                 return false;
             }
             if miss_kind == 3u32 {
+                if miss_join == 0u32 || shared_join != miss_join { return false; }
                 saw_zero_miss = true;
             } else if miss_kind != 4u32 {
                 return false;
@@ -576,12 +645,15 @@ fn vi_try_bitscan_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr: U32, v
         br = br + TAPE_STRIDE;
     }
     if br >= lb { return false; }
-    let body = tape[br + 2]; let exit_blk = tape[br + 6];
+    let body = tape[br + 2]; var exit_blk = tape[br + 6];
     if body <= br || body >= lb || tape[body] != OP_BLOCK || exit_blk >= tape.length { return false; }
     if exit_blk <= lb {
         if exit_blk <= br || exit_blk >= body || tape[exit_blk] != OP_BLOCK { return false; }
         let xe = vi_single_edge_in_blk(tape, exit_blk, body);
-        if xe == 0u32 || tape[xe + 2] <= lb { return false; }
+        if xe == 0u32 || tape[xe + 3] != 0u32 || tape[xe + 6] != 0u32 { return false; }
+        let xt = tape[xe + 2];
+        if xt <= lb || xt >= tape.length || tape[xt] != OP_BLOCK { return false; }
+        exit_blk = xt;
     }
     let cond = vi_u(tape, br, 1);
     if (tape[cond] != OP_I32_LT_U && tape[cond] != OP_I32_LT_S) || tape[cond + 4] > lb { return false; }
@@ -877,12 +949,15 @@ fn vi_try_outer_escape(tape: Words, tidx: Words, prof: TargetProfile, hdr: U32, 
         br = br + TAPE_STRIDE;
     }
     if br >= lb { return false; }
-    let body = tape[br + 2]; let exit_blk = tape[br + 6];
+    let body = tape[br + 2]; var exit_blk = tape[br + 6];
     if body <= br || body >= lb || tape[body] != OP_BLOCK || exit_blk >= tape.length { return false; }
     if exit_blk <= lb {
         if exit_blk <= br || exit_blk >= body || tape[exit_blk] != OP_BLOCK { return false; }
         let xe = vi_single_edge_in_blk(tape, exit_blk, body);
-        if xe == 0u32 || tape[xe + 2] <= lb { return false; }
+        if xe == 0u32 || tape[xe + 3] != 0u32 || tape[xe + 6] != 0u32 { return false; }
+        let xt = tape[xe + 2];
+        if xt <= lb || xt >= tape.length || tape[xt] != OP_BLOCK { return false; }
+        exit_blk = xt;
     }
     let cond = vi_u(tape, br, 1);
     if (tape[cond] != OP_I32_LT_U && tape[cond] != OP_I32_LT_S) || tape[cond + 4] > lb { return false; }
@@ -1171,12 +1246,15 @@ fn vi_fused_parse_one(tape: Words, tidx: Words, hdr: U32, res: ViFusedOut) -> Bo
         br = br + TAPE_STRIDE;
     }
     if br >= lb { return false; }
-    let body = tape[br + 2]; let exit_blk = tape[br + 6];
+    let body = tape[br + 2]; var exit_blk = tape[br + 6];
     if body <= br || body >= lb || tape[body] != OP_BLOCK || exit_blk >= tape.length { return false; }
     if exit_blk <= lb {
         if exit_blk <= br || exit_blk >= body || tape[exit_blk] != OP_BLOCK { return false; }
         let xe = vi_single_edge_in_blk(tape, exit_blk, body);
-        if xe == 0u32 || tape[xe + 2] <= lb { return false; }
+        if xe == 0u32 || tape[xe + 3] != 0u32 || tape[xe + 6] != 0u32 { return false; }
+        let xt = tape[xe + 2];
+        if xt <= lb || xt >= tape.length || tape[xt] != OP_BLOCK { return false; }
+        exit_blk = xt;
     }
     let cond = vi_u(tape, br, 1);
     if tape[cond] != OP_I32_LT_U || tape[cond + 4] > lb { return false; }
@@ -1206,6 +1284,11 @@ fn vi_fused_parse_one(tape: Words, tidx: Words, hdr: U32, res: ViFusedOut) -> Bo
         mv = tape[mv + 2];
     }
     if i_upd == 0u32 || s_phi == 0u32 || acc_phi == 0u32 { return false; }
+    if i_upd <= body || i_upd >= lb ||
+        tape[s_phi + 4] > lb || tape[i_phi + 4] > lb ||
+        tape[s_upd + 4] > lb || tape[i_upd + 4] > lb {
+        return false;
+    }
     let is_sel = tape[acc_mphi] == OP_SELECT;
     let merge_blk = if is_sel { 0u32 } else { tape[acc_mphi + 2] };
     if !is_sel && (merge_blk <= body || merge_blk >= lb || tape[merge_blk] != OP_BLOCK || i_upd <= merge_blk) { return false; }
@@ -1278,7 +1361,7 @@ fn vi_fused_parse_one(tape: Words, tidx: Words, hdr: U32, res: ViFusedOut) -> Bo
             let mnode = if tape[rr] == OP_CONST { rr } else { l };
             var wi = 0u32; var fw = U32_MAX;
             while wi < w_row.length { if w_row[wi] == wr { fw = wi; break; } wi = wi + 1; }
-            if fw == U32_MAX { return false; }
+            if fw == U32_MAX || w_msk[fw] != U32_MAX { return false; }
             let mlo = u32_low(vi_c(tape, mnode)); var cid = u64_cs.length >> 1; var ci = 0u32;
             while ci < cid {
                 if u64_cs[ci << 1] == mlo && u64_cs[(ci << 1) + 1] == 0u32 { cid = ci; break; }
@@ -1388,6 +1471,14 @@ fn vi_fused_parse_one(tape: Words, tidx: Words, hdr: U32, res: ViFusedOut) -> Bo
             fmv = tape[fmv + 2];
         }
         if !ef_ok { return false; }
+        if tape[acc_mphi + 4] > lb || merge_blk + TAPE_STRIDE > lb { return false; }
+        var mr = merge_blk + TAPE_STRIDE;
+        while lb - mr >= TAPE_STRIDE {
+            invariant mr <= lb;
+            decreases lb - mr;
+            if mr != acc_mphi && mr != i_upd && !vp_is_meta_op(tape[mr]) { return false; }
+            mr = mr + TAPE_STRIDE;
+        }
     }
 
     var s_upd_node = U32_MAX; k = 0u32;
@@ -1461,7 +1552,11 @@ fn vi_try_fused_loops_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr0: U
     while lk < 4u32 {
         let gap = vi_fused_parse_gap(tape, cur_exit);
         if gap == U64_MAX { return 0u32; }
-        let hdr_k = u32_low(gap); let edge_k = u32_high(gap); let out_k: Array<U32> = [];
+        let hdr_k = u32_low(gap); let edge_k = u32_high(gap);
+        if edge_k < TAPE_FIRST_ROW || edge_k >= tape.length ||
+            tape[edge_k] != OP_EDGE || tape[edge_k + 2] != hdr_k { return 0u32; }
+        if !vp_loop_entry_ok(tape, tidx, hdr_k, 160u32) { return 0u32; }
+        let out_k: Array<U32> = [];
         let nodes_k: Array<U32> = []; let u64_cs_k: Array<U32> = []; let f64_invs_k: Array<U32> = [];
         if !vi_fused_parse_one(tape, tidx, hdr_k, ViFusedOut::{ out: &out_k; nodes: &nodes_k; u64_cs: &u64_cs_k; f64_invs: &f64_invs_k }) { return 0u32; }
         var ik = false; var ak = false; var sk = 0u32;
@@ -5495,7 +5590,9 @@ fn vi_try_dp_row_step_u8_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr:
             if !vi_is_inv(tape, bp, hdr) { return false; }
             if dst_ptr == 0u32 { dst_ptr = bp; dst_rep = r; } else if dst_ptr != bp { return false; }
             stores.push(r); stores.push(vi_u(tape, r, 2));
-        } else if op != OP_BLOCK && op != OP_EDGE && op != OP_PHI &&
+        } else if op == OP_EDGE {
+            if tape[r + 2] <= body || tape[r + 2] >= lb || tape[r + 3] != 0u32 { return false; }
+        } else if op != OP_BLOCK && op != OP_PHI &&
             op != OP_I32_SUB && op != OP_I32_ADD && op != OP_I32_OR && op != OP_I32_AND &&
             op != OP_I32_EQ && op != OP_I32_NE && op != OP_U32_FROM_U8 && op != OP_REBRAND &&
             op != OP_I64_EXTEND_I32_U && op != OP_I64_ADD {
@@ -5571,6 +5668,7 @@ fn vi_try_dp_row_step_u8_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr:
 
     var star_inv = 0u32; var diag_inv0 = 0u32; var diag_inv1 = 0u32;
     var saw_zero_miss = false;
+    var shared_join = 0u32;
     var bi = 0u32;
     while bi < branches.length {
         let b_r = branches[bi];
@@ -5582,19 +5680,30 @@ fn vi_try_dp_row_step_u8_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr:
         let inv_r = if cl == pat_load && vi_is_inv(tape, cr, hdr) { cr }
             else if cr == pat_load && vi_is_inv(tape, cl, hdr) { cl }
             else { 0u32 };
-        if inv_r == 0u32 { return false; }
-        let mk = vi_dp_block_kind(tape, tape[b_r + 2], lb, or_store, diag_store, zero_store);
-        let nk = vi_dp_block_kind(tape, tape[b_r + 6], lb, or_store, diag_store, zero_store);
+        if inv_r == 0u32 || !vp_is_u8_range_safe(tape, inv_r) { return false; }
+        let mres = vi_dp_block_kind(tape, tape[b_r + 2], lb, or_store, diag_store, zero_store);
+        let nres = vi_dp_block_kind(tape, tape[b_r + 6], lb, or_store, diag_store, zero_store);
+        let mk = u32_low(mres);
+        let mjoin = u32_high(mres);
+        let nk = u32_low(nres);
+        let njoin = u32_high(nres);
         if mk == 1u32 {
-            if star_inv != 0u32 || diag_inv0 != 0u32 { return false; }
+            if mjoin == 0u32 || star_inv != 0u32 || diag_inv0 != 0u32 { return false; }
+            if shared_join == 0u32 { shared_join = mjoin; }
+            else if shared_join != mjoin { return false; }
             star_inv = inv_r;
         } else if mk == 2u32 {
+            if mjoin == 0u32 { return false; }
+            if shared_join == 0u32 { shared_join = mjoin; }
+            else if shared_join != mjoin { return false; }
             if diag_inv0 == 0u32 { diag_inv0 = inv_r; }
             else if diag_inv1 == 0u32 { diag_inv1 = inv_r; }
             else { return false; }
         } else { return false; }
-        if nk == 3u32 { saw_zero_miss = true; }
-        else if nk != 4u32 { return false; }
+        if nk == 3u32 {
+            if njoin == 0u32 || shared_join != njoin { return false; }
+            saw_zero_miss = true;
+        } else if nk != 4u32 { return false; }
         bi = bi + 1u32;
     }
     if star_inv == 0u32 || diag_inv0 == 0u32 || !saw_zero_miss { return false; }
@@ -5690,37 +5799,34 @@ fn vi_try_tri_raster_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr: U32
     if px_upd == 0u32 || e_upd[0] == 0u32 || e_upd[1] == 0u32 || e_upd[2] == 0u32 { return false; }
 
     // Scan body for single guard branch `((e0 | e1 | e2) >= 0)` (or `>> 31 == 0`) -> `fb[row + px] ^= col`.
+    // Reject raw C pointer framebuffers (`OP_MEM_LOAD`/`OP_MEM_STORE`) because unconditional
+    // vector RMW on false lanes causes SIGSEGV on NULL/RO/short buffers and C11 data races.
     var gbr = 0u32; var ld_r = 0u32; var st_r = 0u32; var xor_r = 0u32;
-    var is_raw_fb = false;
     var r = body + TAPE_STRIDE;
     while r < lb {
         let op = tape[r];
-        if vp_is_meta_op(op) || r == px_upd || r == e_upd[0] || r == e_upd[1] || r == e_upd[2] ||
-            op == OP_BLOCK || op == OP_EDGE || op == OP_ARG_LINK {
+        if op == OP_EDGE {
+            if tape[r + 2] <= body || tape[r + 2] >= lb || tape[r + 3] != 0u32 { return false; }
             r = r + TAPE_STRIDE; continue;
         }
-        if op == OP_CALL { return false; }
-        if op != OP_MEM_STORE && tape[r + 4] > lb { return false; }
+        if vp_is_meta_op(op) || r == px_upd || r == e_upd[0] || r == e_upd[1] || r == e_upd[2] ||
+            op == OP_BLOCK || op == OP_ARG_LINK {
+            r = r + TAPE_STRIDE; continue;
+        }
+        if op == OP_CALL || op == OP_MEM_LOAD || op == OP_MEM_STORE { return false; }
+        if tape[r + 4] > lb { return false; }
         if op == OP_BRANCH {
             if gbr != 0u32 { return false; }
             gbr = r;
         } else if op == OP_RUNTIME_CALL {
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
-            if (svc == SVC_VIEW_GET32 || svc == SVC_ARRAY_GET32) && !native_slot_call_is_u8(tape, r) && ld_r == 0u32 && !is_raw_fb {
+            if (svc == SVC_VIEW_GET32 || svc == SVC_ARRAY_GET32) && !native_slot_call_is_u8(tape, r) && ld_r == 0u32 {
                 ld_r = r;
-            } else if (svc == SVC_VIEW_SET32 || svc == SVC_ARRAY_SET32) && !native_slot_call_is_u8(tape, r) && st_r == 0u32 && !is_raw_fb {
+            } else if (svc == SVC_VIEW_SET32 || svc == SVC_ARRAY_SET32) && !native_slot_call_is_u8(tape, r) && st_r == 0u32 {
                 st_r = r;
             } else {
                 return false;
             }
-        } else if op == OP_MEM_LOAD {
-            let lmf = mem_op_flags(tape, r);
-            if (lmf & 15u32) != 4u32 || (lmf & VI_RAW_STORE_BAD_FLAGS) != 0u32 || ld_r != 0u32 || (st_r != 0u32 && !is_raw_fb) { return false; }
-            ld_r = r; is_raw_fb = true;
-        } else if op == OP_MEM_STORE {
-            let smf = mem_op_flags(tape, r);
-            if (smf & 15u32) != 4u32 || (smf & VI_RAW_STORE_BAD_FLAGS) != 0u32 || st_r != 0u32 || (ld_r != 0u32 && !is_raw_fb) { return false; }
-            st_r = r; is_raw_fb = true;
         } else if op == OP_I32_XOR {
             if xor_r != 0u32 { return false; }
             xor_r = r;
@@ -5773,34 +5879,43 @@ fn vi_try_tri_raster_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr: U32
 
     let t_blk = if true_is_ge0 { tape[gbr + 2] } else { tape[gbr + 6] };
     let f_blk = if true_is_ge0 { tape[gbr + 6] } else { tape[gbr + 2] };
-    if t_blk <= gbr || f_blk <= gbr || t_blk >= lb || f_blk >= lb { return false; }
-    if ld_r <= t_blk || st_r <= ld_r || (t_blk < f_blk && st_r >= f_blk) { return false; }
-    // Verify store address == load address == `fb[row + px]` and value == `ld ^ col`.
-    var fb_ptr = 0u32;
-    var idx_r = 0u32;
-    if is_raw_fb {
-        let ap_l = vi_raw_u32_addr(tape, tape[ld_r + 1]);
-        let ap_s = vi_raw_u32_addr(tape, tape[st_r + 1]);
-        if ap_l == U64_MAX || ap_s == U64_MAX || u32_low(ap_l) != u32_low(ap_s) || u32_high(ap_l) != u32_high(ap_s) {
-            return false;
-        }
-        fb_ptr = u32_low(ap_l);
-        idx_r = u32_high(ap_l);
-        if vi_u(tape, st_r, 2) != xor_r { return false; }
-    } else {
-        let la0 = tape[ld_r + 2]; let la1 = if la0 >= TAPE_FIRST_ROW { tape[la0 + 2] } else { 0u32 };
-        let sa0 = tape[st_r + 2]; let sa1 = if sa0 >= TAPE_FIRST_ROW { tape[sa0 + 2] } else { 0u32 };
-        let sa2 = if sa1 >= TAPE_FIRST_ROW { tape[sa1 + 2] } else { 0u32 };
-        if la0 < TAPE_FIRST_ROW || la1 < TAPE_FIRST_ROW || tape[la1 + 2] != 0u32 ||
-            sa0 < TAPE_FIRST_ROW || sa1 < TAPE_FIRST_ROW || sa2 < TAPE_FIRST_ROW || tape[sa2 + 2] != 0u32 {
-            return false;
-        }
-        fb_ptr = vi_u(tape, la0, 1);
-        if fb_ptr != vi_u(tape, sa0, 1) { return false; }
-        idx_r = vi_u(tape, la1, 1);
-        if idx_r != vi_u(tape, sa1, 1) { return false; }
-        if vi_u(tape, sa2, 1) != xor_r { return false; }
+    if t_blk <= gbr || f_blk <= gbr || t_blk >= lb || f_blk >= lb || t_blk == f_blk ||
+        tape[t_blk] != OP_BLOCK || tape[f_blk] != OP_BLOCK { return false; }
+    var t_edge = 0u32;
+    var tr = t_blk + TAPE_STRIDE;
+    while tr < lb {
+        let top = tape[tr];
+        if top == OP_EDGE { t_edge = tr; break; }
+        if top == OP_BLOCK || top == OP_BRANCH { return false; }
+        tr = tr + TAPE_STRIDE;
     }
+    if t_edge == 0u32 || tape[t_edge + 3] != 0u32 { return false; }
+    let join_blk = tape[t_edge + 2];
+    if join_blk <= t_edge || join_blk >= lb || tape[join_blk] != OP_BLOCK { return false; }
+    if ld_r <= t_blk || ld_r >= t_edge || xor_r <= ld_r || xor_r >= t_edge || st_r <= xor_r || st_r >= t_edge {
+        return false;
+    }
+    if (px_upd > t_blk && px_upd < t_edge) || (e_upd[0] > t_blk && e_upd[0] < t_edge) ||
+        (e_upd[1] > t_blk && e_upd[1] < t_edge) || (e_upd[2] > t_blk && e_upd[2] < t_edge) {
+        return false;
+    }
+    if f_blk != join_blk {
+        let f_edge = vi_single_edge_in_blk(tape, f_blk, lb);
+        if f_edge == 0u32 || tape[f_edge + 2] != join_blk || tape[f_edge + 3] != 0u32 { return false; }
+    }
+    // Verify store address == load address == `fb[row + px]` and value == `ld ^ col`.
+    let la0 = tape[ld_r + 2]; let la1 = if la0 >= TAPE_FIRST_ROW { tape[la0 + 2] } else { 0u32 };
+    let sa0 = tape[st_r + 2]; let sa1 = if sa0 >= TAPE_FIRST_ROW { tape[sa0 + 2] } else { 0u32 };
+    let sa2 = if sa1 >= TAPE_FIRST_ROW { tape[sa1 + 2] } else { 0u32 };
+    if la0 < TAPE_FIRST_ROW || la1 < TAPE_FIRST_ROW || tape[la1 + 2] != 0u32 ||
+        sa0 < TAPE_FIRST_ROW || sa1 < TAPE_FIRST_ROW || sa2 < TAPE_FIRST_ROW || tape[sa2 + 2] != 0u32 {
+        return false;
+    }
+    let fb_ptr = vi_u(tape, la0, 1);
+    if fb_ptr != vi_u(tape, sa0, 1) { return false; }
+    var idx_r = vi_u(tape, la1, 1);
+    if idx_r != vi_u(tape, sa1, 1) { return false; }
+    if vi_u(tape, sa2, 1) != xor_r { return false; }
     if !vi_is_inv(tape, fb_ptr, hdr) { return false; }
     if idx_r >= TAPE_FIRST_ROW && tape[idx_r] == OP_REBRAND { idx_r = vi_u(tape, idx_r, 1); }
     var row_inv = 0u32;
@@ -5822,7 +5937,7 @@ fn vi_try_tri_raster_raw(tape: Words, tidx: Words, prof: TargetProfile, hdr: U32
 
     let hinfo: Array<U32> = [hdr, lb, br, body, exit_blk, px_phi, px_upd, max_x, 1u32, VPLAN_FLAG_SIGNED_CMP | VPLAN_FLAG_INCLUSIVE_LE];
     let inv_phis: Array<U32> = [];
-    let sflags = VSTREAM_FLAG_READ | VSTREAM_FLAG_WRITE | (if is_raw_fb { VSTREAM_FLAG_RAW_PTR } else { 0u32 });
+    let sflags = VSTREAM_FLAG_READ | VSTREAM_FLAG_WRITE;
     let streams: Array<U32> = [fb_ptr, row_inv, VI_DB, VI_DB, 2u32, sflags, ld_r, 0u32];
     let invs: Array<U32> = [e_step[0], 0u32, e_step[1], 0u32, e_step[2], 0u32, col_inv, 0u32];
     let inds: Array<U32> = [

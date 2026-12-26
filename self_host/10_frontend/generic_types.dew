@@ -32,11 +32,94 @@ fn builtin_impl_mask(ty: U32) -> U32 {
     0
 }
 
+const IMPL_HASH_STRIDE: U32 = 3
+
+local fn impl_hash_probe(module: Words, hdr: U32, ty: U32) -> U32 {
+    returns(off => ty != 0u32 || off == 0u32)
+    if ty == 0u32 || hdr == 0u32 { return 0u32; }
+    let cap = module[hdr + AUX_IMPL_CAP];
+    if cap == 0u32 { return 0u32; }
+    let tbl = module[hdr + AUX_IMPL_TBL];
+    let mask = cap - 1u32;
+    let x = ty ^ (ty >> 16u32);
+    let y = x * 2246822519u32;
+    var slot = (y ^ (y >> 13u32)) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let p = tbl + slot * IMPL_HASH_STRIDE;
+        let cur = module[p];
+        if cur == 0u32 { return 0u32; }
+        if cur == ty { return p; }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    0u32
+}
+
+local fn impl_hash_grow(module: Words, hdr: U32) -> Unit {
+    let old_tbl = module[hdr + AUX_IMPL_TBL];
+    let old_cap = module[hdr + AUX_IMPL_CAP];
+    let new_cap = if old_cap == 0u32 { 32u32 } else { old_cap << 1u32 };
+    if new_cap == 0u32 || new_cap > 0x0200_0000u32 { return; }
+    let new_tbl = module.length;
+    append_zero_words(module, new_cap * IMPL_HASH_STRIDE);
+    let mask = new_cap - 1u32;
+    var i = 0u32;
+    while i < old_cap {
+        invariant i <= old_cap
+        decreases old_cap - i
+        let op = old_tbl + i * IMPL_HASH_STRIDE;
+        let k = module[op];
+        if k != 0u32 {
+            let m = module[op + 1u32];
+            let h = module[op + 2u32];
+            let x = k ^ (k >> 16u32);
+            let y = x * 2246822519u32;
+            var slot = (y ^ (y >> 13u32)) & mask;
+            var probes = 0u32;
+            while probes < new_cap {
+                invariant probes <= new_cap
+                decreases new_cap - probes
+                let np = new_tbl + slot * IMPL_HASH_STRIDE;
+                if module[np] == 0u32 {
+                    module[np] = k;
+                    module[np + 1u32] = m;
+                    module[np + 2u32] = h;
+                    break;
+                }
+                slot = (slot + 1u32) & mask;
+                probes = probes + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    module[hdr + AUX_IMPL_TBL] = new_tbl;
+    module[hdr + AUX_IMPL_CAP] = new_cap;
+    prove module[hdr + AUX_IMPL_TBL] == new_tbl && module[hdr + AUX_IMPL_CAP] == new_cap
+}
+
 fn find_impl_fn(module: Words, cls: U32, ty: U32) -> U32 {
     let info = module_info(module);
     let hit = module[info + MOD_INFO_IMPL_ANY_MASK] & cls;
     if hit == 0 { return 0; }
     prove hit != 0u32
+    let hdr = module_aux_hdr(module);
+    if hdr != 0u32 && module[hdr + AUX_IMPL_CAP] != 0u32 {
+        let p = impl_hash_probe(module, hdr, ty);
+        if p == 0u32 || (module[p + 1u32] & cls) == 0u32 { return 0u32; }
+        var node = module[p + 2u32];
+        var steps = 0u32;
+        while node != 0u32 && steps < 32u32 {
+            invariant steps <= 32u32
+            decreases 32u32 - steps
+            if module[node] == cls { return module[node + 2u32]; }
+            node = module[node + 4u32];
+            steps = steps + 1u32;
+        }
+        return 0u32;
+    }
     var node = module[info + MOD_INFO_IMPL_LIST];
     while node != 0 {
         if module[node] == cls && module[node + 1] == ty { return module[node + 2]; }
@@ -51,10 +134,16 @@ fn type_impl_mask(module: Words, ty: U32) -> U32 {
     var mask = builtin_impl_mask(base);
     let info = module_info(module);
     if module[info + MOD_INFO_IMPL_ANY_MASK] != 0 {
-        var node = module[info + MOD_INFO_IMPL_LIST];
-        while node != 0 {
-            if module[node + 1] == base { mask = mask | module[node]; }
-            node = module[node + 3];
+        let hdr = module_aux_hdr(module);
+        if hdr != 0u32 && module[hdr + AUX_IMPL_CAP] != 0u32 {
+            let p = impl_hash_probe(module, hdr, base);
+            if p != 0u32 { mask = mask | module[p + 1u32]; }
+        } else {
+            var node = module[info + MOD_INFO_IMPL_LIST];
+            while node != 0 {
+                if module[node + 1] == base { mask = mask | module[node]; }
+                node = module[node + 3];
+            }
         }
     }
     if is_ref {
@@ -66,16 +155,62 @@ fn type_impl_mask(module: Words, ty: U32) -> U32 {
 }
 
 fn register_impl_entry(module: Words, cls: U32, ty: U32, fn_row: U32) -> Bool {
+    if ty == 0u32 { return false; }
     if (builtin_impl_mask(ty) & cls) != 0 { return false; }
     if find_impl_fn(module, cls, ty) != 0 { return false; }
     let info = module_info(module);
+    let hdr = module_aux_hdr(module);
+    var slot_p = 0u32;
+    var prev_ty_head = 0u32;
+    if hdr != 0u32 {
+        var cap = module[hdr + AUX_IMPL_CAP];
+        let cnt = module[hdr + AUX_IMPL_CNT];
+        if cap == 0u32 || ((cnt + 1u32) << 1u32) >= cap {
+            impl_hash_grow(module, hdr);
+            cap = module[hdr + AUX_IMPL_CAP];
+        }
+        if cap != 0u32 {
+            let tbl = module[hdr + AUX_IMPL_TBL];
+            let mask = cap - 1u32;
+            let x = ty ^ (ty >> 16u32);
+            let y = x * 2246822519u32;
+            var slot = (y ^ (y >> 13u32)) & mask;
+            var probes = 0u32;
+            while probes < cap {
+                invariant probes <= cap
+                decreases cap - probes
+                let p = tbl + slot * IMPL_HASH_STRIDE;
+                let cur = module[p];
+                if cur == 0u32 {
+                    module[p] = ty;
+                    module[p + 1u32] = 0u32;
+                    module[p + 2u32] = 0u32;
+                    module[hdr + AUX_IMPL_CNT] = cnt + 1u32;
+                    slot_p = p;
+                    break;
+                }
+                if cur == ty {
+                    slot_p = p;
+                    prev_ty_head = module[p + 2u32];
+                    break;
+                }
+                slot = (slot + 1u32) & mask;
+                probes = probes + 1u32;
+            }
+        }
+    }
     let node = module.length;
     module.push(cls);
     module.push(ty);
     module.push(fn_row);
     module.push(module[info + MOD_INFO_IMPL_LIST]);
-    module[info + MOD_INFO_IMPL_LIST] = node;
+    module.push(prev_ty_head);
+    if slot_p != 0u32 {
+        module[slot_p + 1u32] = module[slot_p + 1u32] | cls;
+        module[slot_p + 2u32] = node;
+    }
     module[info + MOD_INFO_IMPL_ANY_MASK] = module[info + MOD_INFO_IMPL_ANY_MASK] | cls;
+    module[info + MOD_INFO_IMPL_LIST] = node;
     prove module[info + MOD_INFO_IMPL_LIST] == node
     true
 }

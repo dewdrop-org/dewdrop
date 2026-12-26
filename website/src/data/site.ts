@@ -7,8 +7,8 @@ export const SITE = {
   url: 'https://dewdrop.sh',
   docsDomain: 'docs.dewdrop.sh',
   docsUrl: 'https://docs.dewdrop.sh',
-  version: 'v0.6.0',
-  releaseDate: '2026-12-24',
+  version: 'v0.7.0',
+  releaseDate: '2026-12-25',
   repo: 'jtenner/dewdrop',
   githubUrl: 'https://github.com/jtenner/dewdrop',
   releasesUrl: 'https://github.com/jtenner/dewdrop/releases',
@@ -16,7 +16,7 @@ export const SITE = {
   npmUrl: 'https://www.npmjs.com/package/@dewlang/cli',
   discordUrl: 'https://discord.gg/8UC9CGxBQg',
   kofiUrl: 'https://ko-fi.com/jtenner',
-  licenseName: 'MITNC-1.0 (MIT + NO CLAUDE)',
+  licenseName: 'MIT',
   licenseUrl: 'https://github.com/jtenner/dewdrop/blob/master/LICENSE',
 } as const;
 

@@ -43,7 +43,6 @@ LEGACY_SSA_OPT_ALLOWLIST: dict[str, set[str]] = {
         "x86_base_home_unwritten",
         "x86_base_unclobbered",
         "x86_find_action",
-        "x86_known_idx_piece_v3",
         "x86_known_idx_simple",
         "x86_u32_add_no_wrap",
         "x86_u32_const_upper_term",

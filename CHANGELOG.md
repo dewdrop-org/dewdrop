@@ -6,6 +6,33 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.7.0] — 2026-12-25
+
+Major frontends, formal verification, OS kernel compilation, IR architecture, optimizer, and open-source licensing release: native Lean 4 frontend & CIC kernel, CBMC-style C99 formal verification (`--prove-c-ub`), DewOS kernel compiler & `dewlink`, strongly-typed 8×32-bit `InstructionTape`, multi-register returns & unused diagnostics, 9+ codebase soundness/audit cycles, refreshed 13-language/linker/formal/CLI benchmarks, Offstage Apple Silicon macOS CI, and standard OSI-approved MIT licensing.
+
+### Highlights
+
+- **Native Lean 4 frontend, straight-to-proof prover, CIC kernel & LSP Infoview (`#238`, `#243`)**:
+  - Added a direct-to-SSA/proof `.lean` frontend (UTF-8 lexer, scope/import resolver, Init/Std prelude, subtypes/`Fin`/`do`-notation, typeclasses, unification/notations, bidirectional Dew interop, and LSP Infoview).
+  - Implemented a pure-Dew GoalStack tactic engine, CDCL+RUP `bv_decide`, `K_CORE` Farkas/ring/congruence verifiers, dependent CIC kernel/WHNF checker, and 57 adversarial TCB + CP14 soundness tests.
+- **Native CBMC-style C99 formal verification (`--prove-c-ub`) & Pass D optimizer promotion (`#240`)**:
+  - Extended `dew cc` with native CBMC-style C99 formal verification and undefined-behavior proofs (`--prove-c-ub`) backed directly by Dewdrop's `K_CORE` verifier, promoting certified facts into Pass D optimization.
+- **DewOS kernel compiler, `dewlink` & 64-bit `K_CORE` prover upgrades (`#239`)**:
+  - Delivered DewOS bare-metal kernel compilation support, standalone `dewlink` linking improvements, and 64-bit `K_CORE` prover enhancements.
+- **Strongly-typed 8×32-bit `InstructionTape`, multi-register returns & unused diagnostics (`#232`, `#235`, `#237`, `#245`)**:
+  - Introduced strongly-typed 8×32-bit `TapeItem` / `InstructionTape` with stride-8 runtime kernels and migrated `verify_ir` and `ir_dump` with full `--prove-strict` compliance (`#235`).
+  - Shipped multi-register returns across the IR, all 4 backends, and `dew cc`, nested SROA, unit-enum unwrapping, paired SIMD+SWAR `dwjq` tail-skip and packed/ref probe optimizations, and unused-item diagnostics (`--warn-unused` + LSP `W002`–`W005`) (`#232`, `#237`, `#245`).
+- **Deep audit hardening, prover compaction & `-7.2k` LOC consolidation (`#232`, `#237`, `#246`, `#247`, `#250`)**:
+  - Completed 9+ multi-agent bug/soundness sweep cycles across `self_host/`, `runtime/`, `stdlib/`, `tooling/`, and `dewbug/`: post-emit clobber detector upgrades, prover scratch-slot reclamation across loops/DAG phases, mini-tape tombstone compaction & structural callee-return matching, and net `-7.2k` LOC codebase consolidation.
+- **13-language algorithmic, 18-case formal, `dewlink` vs `mold`/`lld`, and CLI benchmark refresh (`#231`, `#233`, `#234`, `#236`, `#241`, `#243`, `#244`, `#245`, `#248`)**:
+  - Expanded the 16-suite, **131-case** algorithmic suite to **13 toolchains** (adding Kujo 1.11, k1, CleverLang, and Kova v0.2.0): Dewdrop **0.98×** vs Clang 23 (`1.00×`), Goose (`0.99×`), k1 (`1.02×`), Rust (`1.04×`), Blood (`1.08×`), Zig (`1.10×`), Dewdrop C (`1.11×`), CleverLang (`1.25×`), Kova (`1.81×`), Faun (`2.25×`), UltraLang (`5.85×`).
+  - Added the **`dewlink` vs `mold v3.1.0` / `ld.lld` / `ld.bfd`** linker suite (**0.56×** geomean vs `mold`, **0.57×** vs `ld.lld`, **0.41×** vs `ld.bfd`, and **0.18×** on small workloads) and expanded the **18-case formal verification** suite (native Dewdrop Lean 4, Doppio, `bee-lean`, `slean`, CleverLang) plus Kova `kjq` in CLI benchmarks and CLI RSS/build UI charts.
+- **Standard MIT License & Offstage Apple Silicon macOS CI (`#249`, `#251`)**:
+  - Switched Dewdrop back to the standard OSI-approved **MIT License** across `LICENSE`, npm `@dewlang/cli`, VS Code extension, and website metadata.
+  - Migrated `macos-aarch64` GitHub Actions jobs across `self-host.yml`, `runtime-foundation.yml`, and `release.yml` to Offstage Apple Silicon (`offstage-macos`) runners with automatic `macos-15` fallback for external fork PRs.
+
+---
+
 ## [0.6.0] — 2026-12-24
 
 Major formal verification, optimizer, C99 (`dew cc`), stdlib, and reliability release: Lean-style Phases 1–6 verification parity, 38×–53× faster prover with preserved post-proof inlining/folding, Waves C1–C33 optimizer & SWAR/Eisel-Lemire parser wins, 10 structural soundness/ergonomics upgrades, 10x/8x codebase hardening sweeps, and native RISC-V 64 self-compilation fix.

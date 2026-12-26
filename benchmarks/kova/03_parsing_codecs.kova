@@ -1,0 +1,1163 @@
+import std
+
+// ============================================================================
+// Shared helpers
+// ============================================================================
+fn fnv_bytes(b: []u8, n: usize) u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..<n {
+        h = (h ^ u64(b[i])) *% 1099511628211
+    }
+    return h
+}
+
+fn append_pad2(s: mut String, v: usize) {
+    s->push(u8('0') + u8((v / 10) % 10))
+    s->push(u8('0') + u8(v % 10))
+}
+
+fn append_pad3(s: mut String, v: usize) {
+    s->push(u8('0') + u8((v / 100) % 10))
+    s->push(u8('0') + u8((v / 10) % 10))
+    s->push(u8('0') + u8(v % 10))
+}
+
+fn append_pad4(s: mut String, v: usize) {
+    s->push(u8('0') + u8((v / 1000) % 10))
+    s->push(u8('0') + u8((v / 100) % 10))
+    s->push(u8('0') + u8((v / 10) % 10))
+    s->push(u8('0') + u8(v % 10))
+}
+
+// ============================================================================
+// 1. JSON Parsing (Idiomatic Scanner vs SIMD-accelerated Structural Scanner)
+// ============================================================================
+struct JsonState {
+    buf: List<u8>,
+    len: usize,
+    cls: [256]u8,
+    is_num: [256]u8,
+    last: u64,
+}
+
+fn JsonState.new() JsonState {
+    var s: String = ""
+    s->reserve(160_000)
+    s->push('[')
+    for i in 0..<1000 {
+        if i > 0 {
+            s->push(',')
+        }
+        let active: String
+        if (i & 1) == 0 {
+            active = "true"
+        } else {
+            active = "false"
+        }
+        s->append(
+            "{\"id\":${i * 17 + 3},\"name\":\"user_${i}_\\\"ok\\\"\",\"active\":${active},\"score\":${i % 100}.${i % 10},\"tags\":[${i},${i + 1},${i + 2}],\"meta\":{\"k\":${i % 7},\"nil\":null}}",
+        )
+    }
+    s->push(']')
+    let raw: []u8 = s.bytes()
+    let len: usize = raw.len()
+    var buf: List<u8> = List<u8>.filled(len + 64, 0)
+    buf[0..<len] = raw
+    var cls: [256]u8 = [256]u8.filled(0)
+    cls[usize('{')] = 1
+    cls[usize('}')] = 2
+    cls[usize('[')] = 3
+    cls[usize(']')] = 4
+    cls[usize('"')] = 5
+    cls[usize('-')] = 6
+    for d in usize('0')..=usize('9') {
+        cls[d] = 6
+    }
+    cls[usize('t')] = 7
+    cls[usize('f')] = 8
+    cls[usize('n')] = 9
+
+    var is_num: [256]u8 = [256]u8.filled(0)
+    for d in usize('0')..=usize('9') {
+        is_num[d] = 1
+    }
+    is_num[usize('.')] = 1
+    is_num[usize('e')] = 1
+    is_num[usize('E')] = 1
+    is_num[usize('+')] = 1
+    is_num[usize('-')] = 1
+    return JsonState{ buf: own buf, len: len, cls: cls, is_num: is_num, last: 0 }
+}
+
+fn json_tok_hash(chk: u64, kind: u32, start: u32, end: u32) u64 {
+    return chk *% 1315423911 +% u64(kind) *% 1000003 +% u64(start) *% 31 +% u64(end)
+}
+
+fn (st: mut JsonState)->bench_json_idiomatic(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(st.len)))
+    var chk: u64 = 0
+    var i: usize = 0
+    for i < n {
+        let c: u8 = st.buf[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ':' || c == ',' {
+            i += 1
+            continue
+        }
+        let start: u32 = u32(i)
+        let kind: u32
+        if c == '{' {
+            kind = 1
+            i += 1
+        } else if c == '}' {
+            kind = 2
+            i += 1
+        } else if c == '[' {
+            kind = 3
+            i += 1
+        } else if c == ']' {
+            kind = 4
+            i += 1
+        } else if c == '"' {
+            kind = 5
+            i += 1
+            for i < n {
+                let sc: u8 = st.buf[i]
+                if sc == '\\' {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if sc == '"' {
+                    break
+                }
+            }
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            kind = 6
+            i += 1
+            for i < n {
+                let nc: u8 = st.buf[i]
+                if (
+                    (nc >= '0' && nc <= '9')
+                    || nc == '.'
+                    || nc == 'e'
+                    || nc == 'E'
+                    || nc == '+'
+                    || nc == '-'
+                ) {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        } else if c == 't' {
+            kind = 7
+            i += 4
+        } else if c == 'f' {
+            kind = 8
+            i += 5
+        } else if c == 'n' {
+            kind = 9
+            i += 4
+        } else {
+            i += 1
+            continue
+        }
+        chk = json_tok_hash(chk, kind, start, u32(i))
+    }
+    st.last = chk
+    return chk
+}
+
+// Fast lookup-table + 16-byte SIMD string scanner JSON tokenizer
+fn (st: mut JsonState)->bench_json_optimized(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(st.len)))
+    let v_quote: u8x16 = u8x16.filled('"')
+    let v_bs: u8x16 = u8x16.filled('\\')
+
+    var chk: u64 = 0
+    var i: usize = 0
+    for i < n {
+        let kind: u8 = st.cls[usize(st.buf[i])]
+        if kind == 0 {
+            i += 1
+            continue
+        }
+        let start: u32 = u32(i)
+        if kind == 5 {
+            i += 1
+            for i < n {
+                let chunk: u8x16 = u8x16.load(st.buf[i..<(i + 16)])
+                let special: mask8x16 = (chunk == v_quote) | (chunk == v_bs)
+                let hit: ?usize = special.first()
+                if hit == null {
+                    i += 16
+                    if i > n {
+                        i = n
+                    }
+                    continue
+                }
+                let pos: usize = i + hit
+                if pos >= n {
+                    i = n
+                    break
+                }
+                if st.buf[pos] == '\\' {
+                    i = pos + 2
+                } else {
+                    i = pos + 1
+                    break
+                }
+            }
+            chk = chk *% 1315423911 +% 5000015 +% u64(start) *% 31 +% u64(i)
+        } else if kind == 6 {
+            i += 1
+            for i < n && st.is_num[usize(st.buf[i])] != 0 {
+                i += 1
+            }
+            chk = chk *% 1315423911 +% 6000018 +% u64(start) *% 31 +% u64(i)
+        } else if kind <= 4 {
+            i += 1
+            chk = chk *% 1315423911 +% u64(kind) *% 1000003 +% u64(start) *% 31 +% u64(i)
+        } else if kind == 7 {
+            i += 4
+            chk = chk *% 1315423911 +% 7000021 +% u64(start) *% 31 +% u64(i)
+        } else if kind == 8 {
+            i += 5
+            chk = chk *% 1315423911 +% 8000024 +% u64(start) *% 31 +% u64(i)
+        } else {
+            i += 4
+            chk = chk *% 1315423911 +% 9000027 +% u64(start) *% 31 +% u64(i)
+        }
+    }
+    st.last = chk
+    return chk
+}
+
+// ============================================================================
+// 2. CSV Parsing & Aggregation (20,000 rows x 6 columns)
+// ============================================================================
+struct CsvState {
+    buf: List<u8>,
+    len: usize,
+    last: u64,
+}
+
+fn CsvState.new() CsvState {
+    var s: String = ""
+    s->reserve(1_200_000)
+    for i in 0..<20000 {
+        s->append(
+            "${i + 1},${1000 + (i % 900)},\"item_${i}, tag_${i % 13}\",${i * 7 + 1},${i * 13 + 2},${i * 29 + 3}\n",
+        )
+    }
+    let raw: []u8 = s.bytes()
+    let len: usize = raw.len()
+    var buf: List<u8> = List<u8>.filled(len + 64, 0)
+    buf[0..<len] = raw
+    return CsvState{ buf: own buf, len: len, last: 0 }
+}
+
+fn (st: mut CsvState)->bench_csv_idiomatic(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(st.len)))
+    var sum: u64 = 0
+    var i: usize = 0
+    for i < n {
+        if st.buf[i] == '"' {
+            i += 1
+            let start: usize = i
+            for i < n && st.buf[i] != '"' {
+                i += 1
+            }
+            sum += u64(i - start)
+            if i < n {
+                i += 1
+            }
+            if i < n && (st.buf[i] == ',' || st.buf[i] == '\n') {
+                i += 1
+            }
+        } else {
+            var val: u64 = 0
+            for i < n && st.buf[i] != ',' && st.buf[i] != '\n' {
+                val = val * 10 + u64(st.buf[i] - '0')
+                i += 1
+            }
+            sum += val
+            if i < n {
+                i += 1
+            }
+        }
+    }
+    st.last = sum
+    return sum
+}
+
+fn csv_eight_digits(word: u64) u64 {
+    let digits: u64 = word & 0x0f0f0f0f0f0f0f0f
+    let pairs: u64 = ((digits *% 2561) >> 8) & 0x00ff00ff00ff00ff
+    let quads: u64 = ((pairs *% 6553601) >> 16) & 0x0000ffff0000ffff
+    return (quads *% 42949672960001) >> 32
+}
+
+fn (st: mut CsvState)->bench_csv_optimized(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(st.len)))
+    let v_quote: u8x32 = u8x32.filled('"')
+    let v_comma: u8x32 = u8x32.filled(',')
+    let v_nl: u8x32 = u8x32.filled('\n')
+    var sum: u64 = 0
+    var i: usize = 0
+    for i < n {
+        // Fast path: 2 integer cols + 1 quoted col + 3 integer cols in two 32-byte SIMD scans
+        let c0: u8x32 = u8x32.load(st.buf[i..<(i + 32)])
+        let m_c0: mask8x32 = c0 == v_comma
+        let p0_opt: ?usize = m_c0.first()
+        let m_q0: mask8x32 = c0 == v_quote
+        let q0_opt: ?usize = m_q0.first()
+        if p0_opt != null && q0_opt != null {
+            let p0: usize = p0_opt
+            let q0: usize = q0_opt
+            if p0 > 0 && p0 <= 8 && q0 > p0 + 1 && q0 <= p0 + 10 && st.buf[i + q0 - 1] == ',' {
+                let d1: usize = q0 - p0 - 2
+                if d1 > 0 && d1 <= 8 {
+                    let m_q1: mask8x32 = m_q0 & (~mask8x32.lanes_below(q0 + 1))
+                    let q1_opt: ?usize = m_q1.first()
+                    if q1_opt != null {
+                        let q1: usize = q1_opt
+                        let w0: u64 = u64.from_little_endian(st.buf[i..<(i + 8)])
+                        let w1: u64 = u64.from_little_endian(st.buf[(i + p0 + 1)..<(i + p0 + 9)])
+                        let v0: u64 = csv_eight_digits(w0 << u64((8 - p0) << 3))
+                        let v1: u64 = csv_eight_digits(w1 << u64((8 - d1) << 3))
+                        let slen: u64 = u64(q1 - q0 - 1)
+                        let rest: usize = i + q1 + 2
+                        let c1: u8x32 = u8x32.load(st.buf[rest..<(rest + 32)])
+                        let m_sep: mask8x32 = (c1 == v_comma) | (c1 == v_nl)
+                        let r0_opt: ?usize = m_sep.first()
+                        if r0_opt != null {
+                            let r0: usize = r0_opt
+                            let m_sep1: mask8x32 = m_sep & (~mask8x32.lanes_below(r0 + 1))
+                            let r1_opt: ?usize = m_sep1.first()
+                            if r1_opt != null {
+                                let r1: usize = r1_opt
+                                let m_sep2: mask8x32 = m_sep1 & (~mask8x32.lanes_below(r1 + 1))
+                                let r2_opt: ?usize = m_sep2.first()
+                                if r2_opt != null {
+                                    let r2: usize = r2_opt
+                                    let d4: usize = r1 - r0 - 1
+                                    let d5: usize = r2 - r1 - 1
+                                    if r0 > 0 && r0 <= 8 && d4 > 0 && d4 <= 8 && d5 > 0 && d5 <= 8 {
+                                        let w3: u64 = u64.from_little_endian(
+                                            st.buf[rest..<(rest + 8)],
+                                        )
+                                        let w4: u64 = u64.from_little_endian(
+                                            st.buf[(rest + r0 + 1)..<(rest + r0 + 9)],
+                                        )
+                                        let w5: u64 = u64.from_little_endian(
+                                            st.buf[(rest + r1 + 1)..<(rest + r1 + 9)],
+                                        )
+                                        let v3: u64 = csv_eight_digits(w3 << u64((8 - r0) << 3))
+                                        let v4: u64 = csv_eight_digits(w4 << u64((8 - d4) << 3))
+                                        let v5: u64 = csv_eight_digits(w5 << u64((8 - d5) << 3))
+                                        sum += v0 + v1 + slen + v3 + v4 + v5
+                                        i = rest + r2 + 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // General fallback
+        if st.buf[i] == '"' {
+            i += 1
+            let start: usize = i
+            for i < n && st.buf[i] != '"' {
+                i += 1
+            }
+            sum += u64(i - start)
+            if i < n {
+                i += 1
+            }
+        } else {
+            var val: u64 = 0
+            for i < n {
+                let d: u32 = u32(st.buf[i]) -% u32('0')
+                if d > 9 {
+                    break
+                }
+                val = val * 10 + u64(d)
+                i += 1
+            }
+            sum += val
+        }
+        if i < n {
+            i += 1
+        }
+    }
+    st.last = sum
+    return sum
+}
+
+// ============================================================================
+// 3. Base64 Encode + Decode Roundtrip (128 KiB)
+// ============================================================================
+const B64_LEN: usize = 131072
+const B64_ALPHABET: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+struct B64State {
+    src: List<u8>,
+    enc: List<u8>,
+    dec: List<u8>,
+    dec_tab: [256]u8,
+    enc12: List<u32>,
+    dec4: List<u32>,
+}
+
+fn B64State.new() B64State {
+    var src: List<u8> = List<u8>.filled(B64_LEN + 32, 0)
+    let enc: List<u8> = List<u8>.filled((B64_LEN / 3 + 2) * 4 + 32, 0)
+    let dec: List<u8> = List<u8>.filled(B64_LEN + 32, 0)
+    for i in 0..<B64_LEN {
+        src[i] = u8.wrap(((i * 131 + 17) ^ (i >> 4)) & 255)
+    }
+    let alpha: []u8 = B64_ALPHABET.bytes()
+    var dec_tab: [256]u8 = [256]u8.filled(0)
+    for i in 0..<64 {
+        dec_tab[usize(alpha[i])] = u8(i)
+    }
+    var enc12: List<u32> = List<u32>.filled(4096, 0)
+    for i in 0..<4096 {
+        enc12[i] = u32(alpha[i >> 6]) | (u32(alpha[i & 63]) << 8)
+    }
+    var dec4: List<u32> = List<u32>.filled(1024, 0)
+    for i in 0..<256 {
+        let v: u32 = u32(dec_tab[i])
+        dec4[i] = v << 2
+        dec4[256 + i] = (v >> 4) | ((v & 15) << 12)
+        dec4[512 + i] = ((v >> 2) << 8) | ((v & 3) << 22)
+        dec4[768 + i] = v << 16
+    }
+    return B64State{
+        src: own src,
+        enc: own enc,
+        dec: own dec,
+        dec_tab: dec_tab,
+        enc12: own enc12,
+        dec4: own dec4,
+    }
+}
+
+fn (st: mut B64State)->bench_base64_idiomatic(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(B64_LEN)))
+    let alpha: []u8 = B64_ALPHABET.bytes()
+    var i: usize = 0
+    var j: usize = 0
+    for i + 3 <= n {
+        let v: u32 = (u32(st.src[i]) << 16) | (u32(st.src[i + 1]) << 8) | u32(st.src[i + 2])
+        st.enc[j] = alpha[usize((v >> 18) & 63)]
+        st.enc[j + 1] = alpha[usize((v >> 12) & 63)]
+        st.enc[j + 2] = alpha[usize((v >> 6) & 63)]
+        st.enc[j + 3] = alpha[usize(v & 63)]
+        j += 4
+        i += 3
+    }
+    if i < n {
+        let b0: u32 = u32(st.src[i])
+        let b1: u32
+        if i + 1 < n {
+            b1 = u32(st.src[i + 1])
+        } else {
+            b1 = 0
+        }
+        st.enc[j] = alpha[usize(b0 >> 2)]
+        st.enc[j + 1] = alpha[usize(((b0 & 3) << 4) | (b1 >> 4))]
+        if i + 1 < n {
+            st.enc[j + 2] = alpha[usize((b1 & 15) << 2)]
+        } else {
+            st.enc[j + 2] = '='
+        }
+        st.enc[j + 3] = '='
+        j += 4
+    }
+    let enc_len: usize = j
+    var d: usize = 0
+    var k: usize = 0
+    for k < enc_len {
+        let a: u32 = u32(st.dec_tab[usize(st.enc[k])])
+        let b: u32 = u32(st.dec_tab[usize(st.enc[k + 1])])
+        let c: u32
+        if st.enc[k + 2] == '=' {
+            c = 0
+        } else {
+            c = u32(st.dec_tab[usize(st.enc[k + 2])])
+        }
+        let e: u32
+        if st.enc[k + 3] == '=' {
+            e = 0
+        } else {
+            e = u32(st.dec_tab[usize(st.enc[k + 3])])
+        }
+        st.dec[d] = u8.wrap((a << 2) | (b >> 4))
+        d += 1
+        if st.enc[k + 2] != '=' {
+            st.dec[d] = u8.wrap(((b & 15) << 4) | (c >> 2))
+            d += 1
+        }
+        if st.enc[k + 3] != '=' {
+            st.dec[d] = u8.wrap(((c & 3) << 6) | e)
+            d += 1
+        }
+        k += 4
+    }
+    return fnv_bytes(st.dec, d) ^ u64(enc_len)
+}
+
+fn (st: mut B64State)->bench_base64_optimized(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(B64_LEN)))
+    let full_blocks: usize = n / 24
+    var i: usize = 0
+    var j: usize = 0
+    for _ in 0..<full_blocks {
+        let w0: u64 = u64.from_little_endian(st.src[i..<(i + 8)])
+        let w1: u64 = u64.from_little_endian(st.src[(i + 8)..<(i + 16)])
+        let w2: u64 = u64.from_little_endian(st.src[(i + 16)..<(i + 24)])
+
+        let a0: u32 = u32.wrap(w0)
+        let t0: u32 = ((a0 & 255) << 16) | (a0 & 65280) | ((a0 >> 16) & 255)
+        let e0: u32 = st.enc12[usize((t0 >> 12) & 4095)] | (st.enc12[usize(t0 & 4095)] << 16)
+        let a1: u32 = u32.wrap(w0 >> 24)
+        let t1: u32 = ((a1 & 255) << 16) | (a1 & 65280) | ((a1 >> 16) & 255)
+        let e1: u32 = st.enc12[usize((t1 >> 12) & 4095)] | (st.enc12[usize(t1 & 4095)] << 16)
+        st.enc[j..<(j + 8)] = u64.to_little_endian(u64(e0) | (u64(e1) << 32))
+
+        let a2: u32 = u32.wrap((w0 >> 48) | (w1 << 16))
+        let t2: u32 = ((a2 & 255) << 16) | (a2 & 65280) | ((a2 >> 16) & 255)
+        let e2: u32 = st.enc12[usize((t2 >> 12) & 4095)] | (st.enc12[usize(t2 & 4095)] << 16)
+        let a3: u32 = u32.wrap(w1 >> 8)
+        let t3: u32 = ((a3 & 255) << 16) | (a3 & 65280) | ((a3 >> 16) & 255)
+        let e3: u32 = st.enc12[usize((t3 >> 12) & 4095)] | (st.enc12[usize(t3 & 4095)] << 16)
+        st.enc[(j + 8)..<(j + 16)] = u64.to_little_endian(u64(e2) | (u64(e3) << 32))
+
+        let a4: u32 = u32.wrap(w1 >> 32)
+        let t4: u32 = ((a4 & 255) << 16) | (a4 & 65280) | ((a4 >> 16) & 255)
+        let e4: u32 = st.enc12[usize((t4 >> 12) & 4095)] | (st.enc12[usize(t4 & 4095)] << 16)
+        let a5: u32 = u32.wrap((w1 >> 56) | (w2 << 8))
+        let t5: u32 = ((a5 & 255) << 16) | (a5 & 65280) | ((a5 >> 16) & 255)
+        let e5: u32 = st.enc12[usize((t5 >> 12) & 4095)] | (st.enc12[usize(t5 & 4095)] << 16)
+        st.enc[(j + 16)..<(j + 24)] = u64.to_little_endian(u64(e4) | (u64(e5) << 32))
+
+        let a6: u32 = u32.wrap(w2 >> 16)
+        let t6: u32 = ((a6 & 255) << 16) | (a6 & 65280) | ((a6 >> 16) & 255)
+        let e6: u32 = st.enc12[usize((t6 >> 12) & 4095)] | (st.enc12[usize(t6 & 4095)] << 16)
+        let a7: u32 = u32.wrap(w2 >> 40)
+        let t7: u32 = ((a7 & 255) << 16) | (a7 & 65280) | ((a7 >> 16) & 255)
+        let e7: u32 = st.enc12[usize((t7 >> 12) & 4095)] | (st.enc12[usize(t7 & 4095)] << 16)
+        st.enc[(j + 24)..<(j + 32)] = u64.to_little_endian(u64(e6) | (u64(e7) << 32))
+
+        i += 24
+        j += 32
+    }
+    for i + 3 <= n {
+        let r: u32 = u32.from_little_endian(st.src[i..<(i + 4)])
+        let v: u32 = ((r & 255) << 16) | (r & 65280) | ((r >> 16) & 255)
+        let e: u32 = st.enc12[usize((v >> 12) & 4095)] | (st.enc12[usize(v & 4095)] << 16)
+        st.enc[j..<(j + 4)] = u32.to_little_endian(e)
+        i += 3
+        j += 4
+    }
+    if i < n {
+        let b0: u32 = u32(st.src[i])
+        let b1: u32
+        if i + 1 < n {
+            b1 = u32(st.src[i + 1])
+        } else {
+            b1 = 0
+        }
+        let lo0: u32 = st.enc12[usize(((b0 << 4) | (b1 >> 4)) & 4095)]
+        let c2: u32
+        if i + 1 < n {
+            c2 = st.enc12[usize((b1 & 15) << 2)] >> 8
+        } else {
+            c2 = u32('=')
+        }
+        let e: u32 = lo0 | (c2 << 16) | (u32('=') << 24)
+        st.enc[j..<(j + 4)] = u32.to_little_endian(e)
+        j += 4
+    }
+
+    let enc_len: usize = j
+    let body: usize
+    if enc_len >= 4 {
+        body = enc_len - 4
+    } else {
+        body = 0
+    }
+    let dec_blocks: usize = body >> 5
+    var d: usize = 0
+    var k: usize = 0
+    for _ in 0..<dec_blocks {
+        let ew0: u64 = u64.from_little_endian(st.enc[k..<(k + 8)])
+        let ew1: u64 = u64.from_little_endian(st.enc[(k + 8)..<(k + 16)])
+        let ew2: u64 = u64.from_little_endian(st.enc[(k + 16)..<(k + 24)])
+        let ew3: u64 = u64.from_little_endian(st.enc[(k + 24)..<(k + 32)])
+
+        let q0: u32 = u32.wrap(ew0)
+        let q1: u32 = u32.wrap(ew0 >> 32)
+        let q2: u32 = u32.wrap(ew1)
+        let q3: u32 = u32.wrap(ew1 >> 32)
+        let q4: u32 = u32.wrap(ew2)
+        let q5: u32 = u32.wrap(ew2 >> 32)
+        let q6: u32 = u32.wrap(ew3)
+        let q7: u32 = u32.wrap(ew3 >> 32)
+
+        let d0: u32 = (
+            st.dec4[usize(q0 & 255)]
+            | st.dec4[usize(256 + ((q0 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q0 >> 16) & 255))]
+            | st.dec4[usize(768 + (q0 >> 24))]
+        )
+        let d1: u32 = (
+            st.dec4[usize(q1 & 255)]
+            | st.dec4[usize(256 + ((q1 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q1 >> 16) & 255))]
+            | st.dec4[usize(768 + (q1 >> 24))]
+        )
+        let d2: u32 = (
+            st.dec4[usize(q2 & 255)]
+            | st.dec4[usize(256 + ((q2 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q2 >> 16) & 255))]
+            | st.dec4[usize(768 + (q2 >> 24))]
+        )
+        let dw0: u64 = u64(d0 | (d1 << 24)) | (u64((d1 >> 8) | (d2 << 16)) << 32)
+        st.dec[d..<(d + 8)] = u64.to_little_endian(dw0)
+
+        let d3: u32 = (
+            st.dec4[usize(q3 & 255)]
+            | st.dec4[usize(256 + ((q3 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q3 >> 16) & 255))]
+            | st.dec4[usize(768 + (q3 >> 24))]
+        )
+        let d4: u32 = (
+            st.dec4[usize(q4 & 255)]
+            | st.dec4[usize(256 + ((q4 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q4 >> 16) & 255))]
+            | st.dec4[usize(768 + (q4 >> 24))]
+        )
+        let d5: u32 = (
+            st.dec4[usize(q5 & 255)]
+            | st.dec4[usize(256 + ((q5 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q5 >> 16) & 255))]
+            | st.dec4[usize(768 + (q5 >> 24))]
+        )
+        let dw1: u64 = u64((d2 >> 16) | (d3 << 8)) | (u64(d4 | (d5 << 24)) << 32)
+        st.dec[(d + 8)..<(d + 16)] = u64.to_little_endian(dw1)
+
+        let d6: u32 = (
+            st.dec4[usize(q6 & 255)]
+            | st.dec4[usize(256 + ((q6 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q6 >> 16) & 255))]
+            | st.dec4[usize(768 + (q6 >> 24))]
+        )
+        let d7: u32 = (
+            st.dec4[usize(q7 & 255)]
+            | st.dec4[usize(256 + ((q7 >> 8) & 255))]
+            | st.dec4[usize(512 + ((q7 >> 16) & 255))]
+            | st.dec4[usize(768 + (q7 >> 24))]
+        )
+        let dw2: u64 = u64((d5 >> 8) | (d6 << 16)) | (u64((d6 >> 16) | (d7 << 8)) << 32)
+        st.dec[(d + 16)..<(d + 24)] = u64.to_little_endian(dw2)
+
+        k += 32
+        d += 24
+    }
+    for k < enc_len {
+        let q: u32 = u32.from_little_endian(st.enc[k..<(k + 4)])
+        let c2: u32 = (q >> 16) & 255
+        let c3: u32 = q >> 24
+        let out3: u32 = (
+            st.dec4[usize(q & 255)]
+            | st.dec4[usize(256 + ((q >> 8) & 255))]
+            | st.dec4[usize(512 + c2)]
+            | st.dec4[usize(768 + c3)]
+        )
+        st.dec[d..<(d + 4)] = u32.to_little_endian(out3)
+        d += 1
+        if c2 != u32('=') {
+            d += 1
+        }
+        if c3 != u32('=') {
+            d += 1
+        }
+        k += 4
+    }
+    return fnv_bytes(st.dec, d) ^ u64(enc_len)
+}
+
+// ============================================================================
+// 4. LZ77-style Hash Compression + Decompression (128 KiB structured text)
+// ============================================================================
+const LZ_LEN: usize = 131072
+
+struct LzState {
+    src: List<u8>,
+    cmp: List<u8>,
+    dec: List<u8>,
+}
+
+fn LzState.new() LzState {
+    var src: List<u8> = List<u8>.filled(LZ_LEN + 32, 0)
+    let cmp: List<u8> = List<u8>.filled(LZ_LEN * 2 + 32, 0)
+    let dec: List<u8> = List<u8>.filled(LZ_LEN + 32, 0)
+    var pos: usize = 0
+    var id: usize = 0
+    var line: String = ""
+    line->reserve(96)
+    for pos < LZ_LEN {
+        line->clear()
+        line->append("2026-12-03 INFO worker=")
+        append_pad2(mut line, id % 16)
+        line->append(" status=ok latency=")
+        append_pad3(mut line, (id * 37) % 250)
+        line->append("ms req=")
+        append_pad4(mut line, id % 1000)
+        line->push('\n')
+        let lb: []u8 = line.bytes()
+        var rem: usize = LZ_LEN - pos
+        if lb.len() < rem {
+            rem = lb.len()
+        }
+        src[pos..<(pos + rem)] = lb[0..<rem]
+        pos += rem
+        id += 1
+    }
+    return LzState{ src: own src, cmp: own cmp, dec: own dec }
+}
+
+fn lz_hash4(s: []u8, off: usize) usize {
+    let v: u32 = (
+        u32(s[off]) | (u32(s[off + 1]) << 8) | (u32(s[off + 2]) << 16) | (u32(s[off + 3]) << 24)
+    )
+    return usize((v *% 2654435761) >> 20)
+}
+
+fn first_diff_byte(diff: u64) usize {
+    var x: u64 = diff
+    var n: usize = 0
+    if (x & 0xFFFFFFFF) == 0 {
+        n += 4
+        x >>= 32
+    }
+    if (x & 0xFFFF) == 0 {
+        n += 2
+        x >>= 16
+    }
+    if (x & 0xFF) == 0 {
+        n += 1
+    }
+    return n
+}
+
+fn (st: mut LzState)->bench_lz_idiomatic(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(LZ_LEN)))
+    var htab: [4096]i32 = [4096]i32.filled(-1)
+    var out: usize = 0
+    var i: usize = 0
+    var lit_start: usize = 0
+    for i + 4 <= n {
+        let h: usize = lz_hash4(st.src, i)
+        let prev: i32 = htab[h]
+        htab[h] = i32(i)
+        if prev >= 0 {
+            let pu: usize = usize(prev)
+            if (
+                i - pu <= 65535
+                && st.src[pu] == st.src[i]
+                && st.src[pu + 1] == st.src[i + 1]
+                && st.src[pu + 2] == st.src[i + 2]
+                && st.src[pu + 3] == st.src[i + 3]
+            ) {
+                for lit_start < i {
+                    var run: usize = i - lit_start
+                    if run > 128 {
+                        run = 128
+                    }
+                    st.cmp[out] = u8(run - 1)
+                    out += 1
+                    for k in 0..<run {
+                        st.cmp[out] = st.src[lit_start + k]
+                        out += 1
+                    }
+                    lit_start += run
+                }
+                var mlen: usize = 4
+                for mlen < 131 && i + mlen < n && st.src[pu + mlen] == st.src[i + mlen] {
+                    mlen += 1
+                }
+                let dist: u32 = u32(i - pu)
+                st.cmp[out] = u8(128 + (mlen - 4))
+                st.cmp[out + 1] = u8(dist & 255)
+                st.cmp[out + 2] = u8((dist >> 8) & 255)
+                out += 3
+                i += mlen
+                lit_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    for lit_start < n {
+        var run: usize = n - lit_start
+        if run > 128 {
+            run = 128
+        }
+        st.cmp[out] = u8(run - 1)
+        out += 1
+        for k in 0..<run {
+            st.cmp[out] = st.src[lit_start + k]
+            out += 1
+        }
+        lit_start += run
+    }
+
+    var d: usize = 0
+    var p: usize = 0
+    for p < out {
+        let tag: u8 = st.cmp[p]
+        p += 1
+        if tag < 128 {
+            let run: usize = usize(tag) + 1
+            for _ in 0..<run {
+                st.dec[d] = st.cmp[p]
+                d += 1
+                p += 1
+            }
+        } else {
+            let mlen: usize = usize(tag - 128) + 4
+            let dist: usize = usize(st.cmp[p]) | (usize(st.cmp[p + 1]) << 8)
+            p += 2
+            let src_pos: usize = d - dist
+            for k in 0..<mlen {
+                st.dec[d] = st.dec[src_pos + k]
+                d += 1
+            }
+        }
+    }
+    return (u64(out) *% 1000003) ^ fnv_bytes(st.dec, d)
+}
+
+fn (st: mut LzState)->bench_lz_optimized(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(LZ_LEN)))
+    var htab: [4096]i32 = [4096]i32.filled(-1)
+    var out: usize = 0
+    var i: usize = 0
+    var lit_start: usize = 0
+    for i + 4 <= n {
+        let v: u32 = u32.from_little_endian(st.src[i..<(i + 4)])
+        let h: usize = usize((v *% 2654435761) >> 20)
+        let prev: i32 = htab[h]
+        htab[h] = i32(i)
+        if prev >= 0 {
+            let pu: usize = usize(prev)
+            if i - pu <= 65535 && u32.from_little_endian(st.src[pu..<(pu + 4)]) == v {
+                for lit_start < i {
+                    var run: usize = i - lit_start
+                    if run > 128 {
+                        run = 128
+                    }
+                    st.cmp[out] = u8(run - 1)
+                    out += 1
+                    st.cmp[out..<(out + run)] = st.src[lit_start..<(lit_start + run)]
+                    out += run
+                    lit_start += run
+                }
+                var mlen: usize = 4
+                var max_len: usize = n - i
+                if max_len > 131 {
+                    max_len = 131
+                }
+                var matched: bool = false
+                for mlen + 8 <= max_len {
+                    let a: u64 = u64.from_little_endian(st.src[(pu + mlen)..<(pu + mlen + 8)])
+                    let b: u64 = u64.from_little_endian(st.src[(i + mlen)..<(i + mlen + 8)])
+                    if a != b {
+                        mlen += first_diff_byte(a ^ b)
+                        matched = true
+                        break
+                    }
+                    mlen += 8
+                }
+                if !matched {
+                    for mlen < max_len && st.src[pu + mlen] == st.src[i + mlen] {
+                        mlen += 1
+                    }
+                }
+                let dist: u32 = u32(i - pu)
+                st.cmp[out] = u8(128 + (mlen - 4))
+                st.cmp[out + 1] = u8(dist & 255)
+                st.cmp[out + 2] = u8((dist >> 8) & 255)
+                out += 3
+                i += mlen
+                lit_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    for lit_start < n {
+        var run: usize = n - lit_start
+        if run > 128 {
+            run = 128
+        }
+        st.cmp[out] = u8(run - 1)
+        out += 1
+        st.cmp[out..<(out + run)] = st.src[lit_start..<(lit_start + run)]
+        out += run
+        lit_start += run
+    }
+
+    var d: usize = 0
+    var p: usize = 0
+    for p < out {
+        let tag: u8 = st.cmp[p]
+        p += 1
+        if tag < 128 {
+            let run: usize = usize(tag) + 1
+            st.dec[d..<(d + run)] = st.cmp[p..<(p + run)]
+            d += run
+            p += run
+        } else {
+            let mlen: usize = usize(tag - 128) + 4
+            let dist: usize = usize(u16.from_little_endian(st.cmp[p..<(p + 2)]))
+            p += 2
+            let src_pos: usize = d - dist
+            if dist >= 8 {
+                var k: usize = 0
+                for k < mlen {
+                    let w: u64 = u64.from_little_endian(st.dec[(src_pos + k)..<(src_pos + k + 8)])
+                    st.dec[(d + k)..<(d + k + 8)] = u64.to_little_endian(w)
+                    k += 8
+                }
+                d += mlen
+            } else {
+                for k in 0..<mlen {
+                    st.dec[d] = st.dec[src_pos + k]
+                    d += 1
+                }
+            }
+        }
+    }
+    return (u64(out) *% 1000003) ^ fnv_bytes(st.dec, d)
+}
+
+// ============================================================================
+// 5. Arithmetic Expression Parser + Evaluator (5,000 expressions)
+// ============================================================================
+struct ExprState {
+    buf: List<u8>,
+    len: usize,
+    last: u64,
+}
+
+fn ExprState.new() ExprState {
+    var s: String = ""
+    s->reserve(256_000)
+    for i in 0..<5000 {
+        let a: usize = 10 + (i % 89)
+        let b: usize = 3 + (i % 19)
+        let c: usize = 1 + (i % 47)
+        let d: usize = 2 + (i % 7)
+        let e: usize = 50 + (i % 50)
+        let f: usize = 1 + (i % 29)
+        let g: usize = 2 + (i % 13)
+        let h: usize = 11 + (i % 37)
+        s->append("((${a}*${b}-${c})/${d}+(${e}-${f})*${g})-(${h}+${a})/(${d}+1)\n")
+    }
+    let raw: []u8 = s.bytes()
+    let len: usize = raw.len()
+    var buf: List<u8> = List<u8>.filled(len, 0)
+    buf[0..<len] = raw
+    return ExprState{ buf: own buf, len: len, last: 0 }
+}
+
+fn parse_factor(s: []u8, pos: mut usize, len: usize) i64 {
+    if s[pos] == '(' {
+        pos.* += 1
+        let v: i64 = parse_expr(s, mut pos, len)
+        if pos < len && s[pos] == ')' {
+            pos.* += 1
+        }
+        return v
+    }
+    if s[pos] == '-' {
+        pos.* += 1
+        return -parse_factor(s, mut pos, len)
+    }
+    var v: i64 = 0
+    for pos < len && s[pos] >= '0' && s[pos] <= '9' {
+        v = v * 10 + i64(s[pos] - '0')
+        pos.* += 1
+    }
+    return v
+}
+
+fn parse_term(s: []u8, pos: mut usize, len: usize) i64 {
+    var v: i64 = parse_factor(s, mut pos, len)
+    for pos < len {
+        let op: u8 = s[pos]
+        if op == '*' {
+            pos.* += 1
+            v *= parse_factor(s, mut pos, len)
+        } else if op == '/' {
+            pos.* += 1
+            v /= parse_factor(s, mut pos, len)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+fn parse_expr(s: []u8, pos: mut usize, len: usize) i64 {
+    var v: i64 = parse_term(s, mut pos, len)
+    for pos < len {
+        let op: u8 = s[pos]
+        if op == '+' {
+            pos.* += 1
+            v += parse_term(s, mut pos, len)
+        } else if op == '-' {
+            pos.* += 1
+            v -= parse_term(s, mut pos, len)
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+fn (st: mut ExprState)->bench_expr_idiomatic(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(st.len)))
+    var pos: usize = 0
+    var sum: i64 = 0
+    for pos < n {
+        sum += parse_expr(st.buf, mut pos, n) + 100000
+        if pos < n && st.buf[pos] == '\n' {
+            pos += 1
+        }
+    }
+    let res: u64 = u64.wrap(sum)
+    st.last = res
+    return res
+}
+
+fn (st: mut ExprState)->bench_expr_optimized(bb: mut u64) u64 {
+    let n: usize = usize(black_box_u64(mut bb, u64(st.len)))
+    var vals: [32]i64 = [32]i64.filled(0)
+    var ops: [32]u32 = [32]u32.filled(0)
+    var i: usize = 0
+    var sum: i64 = 0
+    var value: i64 = 0
+    var depth: usize = 0
+    var top: u32 = 0
+    for i < n {
+        var c: u32 = u32(st.buf[i])
+        i += 1
+        let d0: u32 = c -% u32('0')
+        if d0 <= 9 {
+            value = i64(d0)
+            for i < n {
+                c = u32(st.buf[i])
+                i += 1
+                let digit: u32 = c -% u32('0')
+                if digit > 9 {
+                    break
+                }
+                value = value * 10 + i64(digit)
+            }
+            if c -% u32('0') <= 9 {
+                c = u32('\n')
+            }
+        }
+        if c == u32('(') {
+            let slot: usize = depth & 31
+            vals[slot] = value
+            ops[slot] = top
+            depth += 1
+            top = u32('(')
+            value = 0
+            continue
+        }
+        let high: bool = c == u32('*') || c == u32('/')
+        for top != 0 && top != u32('(') {
+            if high && top != u32('*') && top != u32('/') {
+                break
+            }
+            depth -= 1
+            let slot: usize = depth & 31
+            let lhs: i64 = vals[slot]
+            if top == u32('+') {
+                value = lhs + value
+            } else if top == u32('-') {
+                value = lhs - value
+            } else if top == u32('*') {
+                value = lhs * value
+            } else {
+                value = lhs / value
+            }
+            top = ops[slot]
+        }
+        if c == u32(')') {
+            depth -= 1
+            top = ops[depth & 31]
+            continue
+        }
+        if c == u32('\n') {
+            sum += value + 100000
+            value = 0
+            depth = 0
+            top = 0
+            continue
+        }
+        let slot: usize = depth & 31
+        vals[slot] = value
+        ops[slot] = top
+        depth += 1
+        top = c
+        value = 0
+    }
+    let res: u64 = u64.wrap(sum)
+    st.last = res
+    return res
+}
+
+fn main(io: std::Io) !std::IoError {
+    var bb: u64 = 0
+    var js: JsonState = JsonState.new()
+    var cs: CsvState = CsvState.new()
+    var bs: B64State = B64State.new()
+    var ls: LzState = LzState.new()
+    var es: ExprState = ExprState.new()
+    try bench_run_with(
+        "json_parse",
+        "idiomatic",
+        JsonState.bench_json_idiomatic,
+        mut js,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "json_parse",
+        "optimized",
+        JsonState.bench_json_optimized,
+        mut js,
+        mut bb,
+        io,
+    )
+    try bench_run_with("csv_parse", "idiomatic", CsvState.bench_csv_idiomatic, mut cs, mut bb, io)
+    try bench_run_with("csv_parse", "optimized", CsvState.bench_csv_optimized, mut cs, mut bb, io)
+    try bench_run_with("base64", "idiomatic", B64State.bench_base64_idiomatic, mut bs, mut bb, io)
+    try bench_run_with("base64", "optimized", B64State.bench_base64_optimized, mut bs, mut bb, io)
+    try bench_run_with("lz_compress", "idiomatic", LzState.bench_lz_idiomatic, mut ls, mut bb, io)
+    try bench_run_with("lz_compress", "optimized", LzState.bench_lz_optimized, mut ls, mut bb, io)
+    try bench_run_with("expr_eval", "idiomatic", ExprState.bench_expr_idiomatic, mut es, mut bb, io)
+    try bench_run_with("expr_eval", "optimized", ExprState.bench_expr_optimized, mut es, mut bb, io)
+}

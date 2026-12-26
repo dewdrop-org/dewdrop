@@ -1,0 +1,1407 @@
+import std
+import std::math
+import std::simd
+
+// Suite 14: Halide Image Pipelines & 2D Stencils
+// 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid: f64 generic blur vs u32 branchless SIMD blur + fused fixed-point slice)
+// 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB: full-frame multi-stage vs L1 rolling-row fused pipeline)
+// 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch: O(R) clamped vs padded L1 sliding-window + SIMD weight)
+// 4. jacobi_2d      (256x256 f64 x 30 steps: full-grid ping-pong vs 2-step L1 wavefront fusion + SIMD 4-wide stencil)
+
+// ============================================================================
+// 1. Bilateral Grid (256x256 image, cell=8, levels=16, depth=17, width=34)
+// ============================================================================
+const BG_N: usize = 256
+const BG_CELL: usize = 8
+const BG_LEVELS: usize = 16
+const BG_DEPTH: usize = 17
+const BG_W: usize = 34
+const BG_CELLS: usize = BG_W * BG_W * BG_DEPTH
+
+struct BgState {
+    image: List<u8>,
+    s0: List<u32>,
+    s1: List<u32>,
+    c0: List<u32>,
+    c1: List<u32>,
+    last_chk: u64,
+}
+
+fn BgState.new() BgState {
+    var image: List<u8> = List<u8>.filled(BG_N * BG_N, 0)
+    var seed: u64 = 42
+    for y in 0..<BG_N {
+        for x in 0..<BG_N {
+            let square: i32 = i32(((x / 32 + y / 32) % 2) * 128)
+            let noise: i32 = i32(splitmix64_next(mut seed) >> 59)
+            var value: i32 = (i32(x + y) * 96) / i32(BG_N) + square + noise - 16
+            if value < 0 {
+                value = 0
+            }
+            if value > 255 {
+                value = 255
+            }
+            image[y * BG_N + x] = u8(value)
+        }
+    }
+    let s0: List<u32> = List<u32>.filled(BG_CELLS + 8, 0)
+    let s1: List<u32> = List<u32>.filled(BG_CELLS + 8, 0)
+    let c0: List<u32> = List<u32>.filled(BG_CELLS + 8, 0)
+    let c1: List<u32> = List<u32>.filled(BG_CELLS + 8, 0)
+    return BgState{ image: own image, s0: own s0, s1: own s1, c0: own c0, c1: own c1, last_chk: 0 }
+}
+
+fn bg_blur_idi(from: []f64, to: mut []f64, cells: usize, stride: usize, extent: usize) {
+    let weights: [5]f64 = [1.0, 4.0, 6.0, 4.0, 1.0]
+    let ext_i: isize = isize(extent)
+    let str_i: isize = isize(stride)
+    for i in 0..<cells {
+        let at: isize = isize((i / stride) % extent)
+        var sum: f64 = 0.0
+        var k: isize = -2
+        for k <= 2 {
+            let pos: isize = at + k
+            if pos >= 0 && pos < ext_i {
+                sum += weights[usize(k + 2)] * from[usize(isize(i) + k * str_i)]
+            }
+            k += 1
+        }
+        to[i] = sum
+    }
+}
+
+fn bg_blur_grid_idi(grid: mut []f64, blurred: mut []f64) {
+    bg_blur_idi(grid, mut blurred, BG_CELLS, 1, BG_DEPTH)
+    bg_blur_idi(blurred, mut grid, BG_CELLS, BG_DEPTH, BG_W)
+    bg_blur_idi(grid, mut blurred, BG_CELLS, BG_DEPTH * BG_W, BG_W)
+}
+
+fn bg_lerp(a: f64, b: f64, t: f64) f64 {
+    return a + (b - a) * t
+}
+
+fn bg_sample_idi(grid: []f64, x: usize, y: usize, k: usize) f64 {
+    var i: usize = ((y / BG_CELL) * BG_W + x / BG_CELL) * BG_DEPTH + k / BG_LEVELS
+    let across: usize = BG_DEPTH
+    let down: usize = BG_W * BG_DEPTH
+    let tx: f64 = f64(x % BG_CELL) / f64(BG_CELL)
+    let ty: f64 = f64(y % BG_CELL) / f64(BG_CELL)
+    let tz: f64 = f64(k % BG_LEVELS) / f64(BG_LEVELS)
+    let low: f64 = bg_lerp(
+        bg_lerp(grid[i], grid[i + across], tx),
+        bg_lerp(grid[i + down], grid[i + down + across], tx),
+        ty,
+    )
+    i += 1
+    let high: f64 = bg_lerp(
+        bg_lerp(grid[i], grid[i + across], tx),
+        bg_lerp(grid[i + down], grid[i + down + across], tx),
+        ty,
+    )
+    return bg_lerp(low, high, tz)
+}
+
+fn (st: mut BgState)->bench_bilateral_grid_idiomatic(_: mut u64) u64 {
+    var sums: List<f64> = List<f64>.filled(BG_CELLS, 0.0)
+    var counts: List<f64> = List<f64>.filled(BG_CELLS, 0.0)
+    var blurred_sums: List<f64> = List<f64>.filled(BG_CELLS, 0.0)
+    var blurred_counts: List<f64> = List<f64>.filled(BG_CELLS, 0.0)
+
+    for y in 0..<BG_N {
+        for x in 0..<BG_N {
+            let k: usize = usize(st.image[y * BG_N + x])
+            let i: usize = (
+                (((y + BG_CELL / 2) / BG_CELL) * BG_W + (x + BG_CELL / 2) / BG_CELL) * BG_DEPTH
+                + (k + BG_LEVELS / 2) / BG_LEVELS
+            )
+            sums[i] += f64(k)
+            counts[i] += 1.0
+        }
+    }
+
+    bg_blur_grid_idi(mut sums, mut blurred_sums)
+    bg_blur_grid_idi(mut counts, mut blurred_counts)
+
+    var total: u64 = 0
+    var change: u64 = 0
+    for y in 0..<BG_N {
+        for x in 0..<BG_N {
+            let k: usize = usize(st.image[y * BG_N + x])
+            let smoothed: f64 = (
+                bg_sample_idi(blurred_sums, x, y, k) / bg_sample_idi(blurred_counts, x, y, k)
+            )
+            let rounded: i32 = i32(math::trunc(smoothed + 0.5))
+            total += u64(rounded)
+            let diff: i32 = rounded - i32(k)
+            if diff < 0 {
+                change += u64(-diff)
+            } else {
+                change += u64(diff)
+            }
+        }
+    }
+    st.last_chk = (total << 32) ^ change
+    return st.last_chk
+}
+
+fn bg_blur_u32_opt(grid: mut []u32, tmp: mut []u32) {
+    let v1: u32x8 = u32x8.filled(1)
+    let v2: u32x8 = u32x8.filled(2)
+
+    // Pass 1: Z axis (stride 1, extent 17)
+    let n_xy: usize = BG_W * BG_W
+    for xy in 0..<n_xy {
+        let base: usize = xy * BG_DEPTH
+        tmp[base] = 6 *% grid[base] +% 4 *% grid[base + 1] +% grid[base + 2]
+        tmp[base + 1] = (
+            4 *% grid[base] +% 6 *% grid[base + 1] +% 4 *% grid[base + 2] +% grid[base + 3]
+        )
+        for z in 2..<(BG_DEPTH - 2) {
+            let p: usize = base + z
+            tmp[p] = grid[p - 2] +% 4 *% (grid[p - 1] +% grid[p + 1]) +% 6 *% grid[p] +% grid[p + 2]
+        }
+        tmp[base + BG_DEPTH - 2] = (
+            grid[base + BG_DEPTH - 4]
+            +% 4 *% grid[base + BG_DEPTH - 3]
+            +% 6 *% grid[base + BG_DEPTH - 2]
+            +% 4 *% grid[base + BG_DEPTH - 1]
+        )
+        tmp[base + BG_DEPTH - 1] = (
+            grid[base + BG_DEPTH - 3]
+            +% 4 *% grid[base + BG_DEPTH - 2]
+            +% 6 *% grid[base + BG_DEPTH - 1]
+        )
+    }
+
+    // Pass 2: X axis (stride 17, extent BG_W)
+    let row_stride: usize = BG_W * BG_DEPTH
+    for gy in 0..<BG_W {
+        let rbase: usize = gy * row_stride
+        for z in 0..<BG_DEPTH {
+            let p: usize = rbase + z
+            grid[p] = 6 *% tmp[p] +% 4 *% tmp[p + BG_DEPTH] +% tmp[p + 2 * BG_DEPTH]
+            grid[p + BG_DEPTH] = (
+                4 *% tmp[p]
+                +% 6 *% tmp[p + BG_DEPTH]
+                +% 4 *% tmp[p + 2 * BG_DEPTH]
+                +% tmp[p + 3 * BG_DEPTH]
+            )
+        }
+        for gx in 2..<(BG_W - 2) {
+            let p: usize = rbase + gx * BG_DEPTH
+            var z: usize = 0
+            for z + 8 <= BG_DEPTH {
+                let pm2: usize = p - 2 * BG_DEPTH + z
+                let pm1: usize = p - BG_DEPTH + z
+                let pc0: usize = p + z
+                let pp1: usize = p + BG_DEPTH + z
+                let pp2: usize = p + 2 * BG_DEPTH + z
+                let m2: u32x8 = u32x8.load(tmp[pm2..<(pm2 + 8)])
+                let m1: u32x8 = u32x8.load(tmp[pm1..<(pm1 + 8)])
+                let c0: u32x8 = u32x8.load(tmp[pc0..<(pc0 + 8)])
+                let p1: u32x8 = u32x8.load(tmp[pp1..<(pp1 + 8)])
+                let p2: u32x8 = u32x8.load(tmp[pp2..<(pp2 + 8)])
+                let s1: u32x8 = m2 +% p2
+                let s4: u32x8 = (m1 +% p1) << v2
+                let s6: u32x8 = (c0 << v2) +% (c0 << v1)
+                ((s1 +% s4) +% s6).store(mut grid[pc0..<(pc0 + 8)])
+                z += 8
+            }
+            for z < BG_DEPTH {
+                let q: usize = p + z
+                grid[q] = (
+                    tmp[q - 2 * BG_DEPTH]
+                    +% 4 *% (tmp[q - BG_DEPTH] +% tmp[q + BG_DEPTH])
+                    +% 6 *% tmp[q]
+                    +% tmp[q + 2 * BG_DEPTH]
+                )
+                z += 1
+            }
+        }
+        let base_e: usize = rbase + (BG_W - 2) * BG_DEPTH
+        for z in 0..<BG_DEPTH {
+            let q: usize = base_e + z
+            grid[q] = (
+                tmp[q - 2 * BG_DEPTH]
+                +% 4 *% tmp[q - BG_DEPTH]
+                +% 6 *% tmp[q]
+                +% 4 *% tmp[q + BG_DEPTH]
+            )
+            grid[q + BG_DEPTH] = tmp[q - BG_DEPTH] +% 4 *% tmp[q] +% 6 *% tmp[q + BG_DEPTH]
+        }
+    }
+
+    // Pass 3: Y axis (stride BG_W * BG_DEPTH, extent BG_W)
+    for i in 0..<row_stride {
+        tmp[i] = 6 *% grid[i] +% 4 *% grid[row_stride + i] +% grid[2 * row_stride + i]
+        tmp[row_stride + i] = (
+            4 *% grid[i]
+            +% 6 *% grid[row_stride + i]
+            +% 4 *% grid[2 * row_stride + i]
+            +% grid[3 * row_stride + i]
+        )
+    }
+    for gy in 2..<(BG_W - 2) {
+        let p: usize = gy * row_stride
+        var i: usize = 0
+        for i + 8 <= row_stride {
+            let pm2: usize = p - 2 * row_stride + i
+            let pm1: usize = p - row_stride + i
+            let pc0: usize = p + i
+            let pp1: usize = p + row_stride + i
+            let pp2: usize = p + 2 * row_stride + i
+            let m2: u32x8 = u32x8.load(grid[pm2..<(pm2 + 8)])
+            let m1: u32x8 = u32x8.load(grid[pm1..<(pm1 + 8)])
+            let c0: u32x8 = u32x8.load(grid[pc0..<(pc0 + 8)])
+            let p1: u32x8 = u32x8.load(grid[pp1..<(pp1 + 8)])
+            let p2: u32x8 = u32x8.load(grid[pp2..<(pp2 + 8)])
+            let s1: u32x8 = m2 +% p2
+            let s4: u32x8 = (m1 +% p1) << v2
+            let s6: u32x8 = (c0 << v2) +% (c0 << v1)
+            ((s1 +% s4) +% s6).store(mut tmp[pc0..<(pc0 + 8)])
+            i += 8
+        }
+        for i < row_stride {
+            let q: usize = p + i
+            tmp[q] = (
+                grid[q - 2 * row_stride]
+                +% 4 *% (grid[q - row_stride] +% grid[q + row_stride])
+                +% 6 *% grid[q]
+                +% grid[q + 2 * row_stride]
+            )
+            i += 1
+        }
+    }
+    let base_y: usize = (BG_W - 2) * row_stride
+    for i in 0..<row_stride {
+        let q: usize = base_y + i
+        tmp[q] = (
+            grid[q - 2 * row_stride]
+            +% 4 *% grid[q - row_stride]
+            +% 6 *% grid[q]
+            +% 4 *% grid[q + row_stride]
+        )
+        tmp[q + row_stride] = grid[q - row_stride] +% 4 *% grid[q] +% 6 *% grid[q + row_stride]
+    }
+}
+
+fn bg_opt_run(img: []u8, s0: mut []u32, s1: mut []u32, c0: mut []u32, c1: mut []u32) u64 {
+    let vzero: u32x8 = u32x8.filled(0)
+    var zi: usize = 0
+    for zi + 8 <= BG_CELLS {
+        vzero.store(mut s0[zi..<(zi + 8)])
+        vzero.store(mut c0[zi..<(zi + 8)])
+        zi += 8
+    }
+    for zi < BG_CELLS {
+        s0[zi] = 0
+        c0[zi] = 0
+        zi += 1
+    }
+
+    for y in 0..<BG_N {
+        let gy_base: usize = ((y + 4) >> 3) * BG_W
+        let row_off: usize = y * BG_N
+        for x in 0..<BG_N {
+            let k: u32 = u32(img[row_off + x])
+            let idx: usize = (gy_base + ((x + 4) >> 3)) * BG_DEPTH + usize((k + 8) >> 4)
+            s0[idx] +%= k
+            c0[idx] +%= 1
+        }
+    }
+
+    bg_blur_u32_opt(mut s0, mut s1)
+    bg_blur_u32_opt(mut c0, mut c1)
+
+    let across: usize = BG_DEPTH
+    let down: usize = BG_W * BG_DEPTH
+    var total: u64 = 0
+    var change: u64 = 0
+
+    for y in 0..<BG_N {
+        let gy_base: usize = (y >> 3) * BG_W
+        let fy: u64 = u64(y & 7)
+        let iy: u64 = 8 - fy
+        let row_off: usize = y * BG_N
+        for x in 0..<BG_N {
+            let k: usize = usize(img[row_off + x])
+            let fx: u64 = u64(x & 7)
+            let ix: u64 = 8 - fx
+            let fz: u64 = u64(k & 15)
+            let iz: u64 = 16 - fz
+            let idx: usize = (gy_base + (x >> 3)) * BG_DEPTH + (k >> 4)
+
+            let s_low: u64 = (
+                (u64(s1[idx]) *% ix +% u64(s1[idx + across]) *% fx) *% iy
+                +% (u64(s1[idx + down]) *% ix +% u64(s1[idx + down + across]) *% fx) *% fy
+            )
+            let s_hi: u64 = (
+                (u64(s1[idx + 1]) *% ix +% u64(s1[idx + 1 + across]) *% fx) *% iy
+                +% (u64(s1[idx + 1 + down]) *% ix +% u64(s1[idx + 1 + down + across]) *% fx) *% fy
+            )
+            let s_val: u64 = s_low *% iz +% s_hi *% fz
+
+            let c_low: u64 = (
+                (u64(c1[idx]) *% ix +% u64(c1[idx + across]) *% fx) *% iy
+                +% (u64(c1[idx + down]) *% ix +% u64(c1[idx + down + across]) *% fx) *% fy
+            )
+            let c_hi: u64 = (
+                (u64(c1[idx + 1]) *% ix +% u64(c1[idx + 1 + across]) *% fx) *% iy
+                +% (u64(c1[idx + 1 + down]) *% ix +% u64(c1[idx + 1 + down + across]) *% fx) *% fy
+            )
+            let c_val: u64 = c_low *% iz +% c_hi *% fz
+
+            let smoothed: f64 = f64(i64(s_val)) / f64(i64(c_val))
+            let rounded: i32 = i32(math::trunc(smoothed + 0.5))
+            total += u64(rounded)
+            let diff: i32 = rounded - i32(k)
+            if diff < 0 {
+                change += u64(-diff)
+            } else {
+                change += u64(diff)
+            }
+        }
+    }
+    return (total << 32) ^ change
+}
+
+fn (st: mut BgState)->bench_bilateral_grid_optimized(_: mut u64) u64 {
+    st.last_chk = bg_opt_run(st.image, mut st.s0, mut st.s1, mut st.c0, mut st.c1)
+    return st.last_chk
+}
+
+// ============================================================================
+// 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+// ============================================================================
+const CP_N: usize = 384
+const CP_P: usize = (CP_N - 4) / 2
+const CP_M: usize = CP_N - 12
+
+struct CpState {
+    raw: List<u16>,
+    curve: [1024]u8,
+    gr: List<u16>,
+    rr: List<u16>,
+    bb: List<u16>,
+    gb: List<u16>,
+    g_r: List<u16>,
+    g_b: List<u16>,
+    rgb: List<u8>,
+    vblur: List<u8>,
+    last_chk: u64,
+}
+
+fn CpState.new() CpState {
+    var raw: List<u16> = List<u16>.filled(CP_N * CP_N, 0)
+    var state: u64 = 0
+    for y in 0..<CP_N {
+        for x in 0..<CP_N {
+            var base: usize = 0
+            if (x & 1) == (y & 1) {
+                base = 32 + (768 * y) / CP_N
+            } else if (y & 1) == 0 {
+                base = 32 + (768 * x) / CP_N
+            } else {
+                base = 32 + (384 * (x + y)) / CP_N
+            }
+            if ((x / 32 + y / 32) & 1) == 1 {
+                base += 160
+            }
+            let r: u64 = splitmix64_next(mut state)
+            if (r >> 54) == 0 {
+                raw[y * CP_N + x] = 1023
+            } else {
+                raw[y * CP_N + x] = u16(base + usize(r & 63))
+            }
+        }
+    }
+
+    var curve: [1024]u8 = [1024]u8.filled(0)
+    let b: f64 = 2.0 - math::sqrt(2.0)
+    let a: f64 = 2.0 - 2.0 * b
+    for v in 0..<1024 {
+        if v <= 25 {
+            curve[v] = 0
+            continue
+        }
+        let g: f64 = math::sqrt(f64(v - 25) / 998.0)
+        let z: f64
+        if g > 0.5 {
+            let h: f64 = 1.0 - g
+            z = 1.0 - (a * h * h + b * h)
+        } else {
+            z = a * g * g + b * g
+        }
+        curve[v] = u8(math::trunc(z * 255.0 + 0.5))
+    }
+
+    let gr: List<u16> = List<u16>.filled(4 * CP_P, 0)
+    let rr: List<u16> = List<u16>.filled(4 * CP_P, 0)
+    let bb: List<u16> = List<u16>.filled(4 * CP_P, 0)
+    let gb: List<u16> = List<u16>.filled(4 * CP_P, 0)
+    let g_r: List<u16> = List<u16>.filled(4 * CP_P, 0)
+    let g_b: List<u16> = List<u16>.filled(4 * CP_P, 0)
+    let rgb: List<u8> = List<u8>.filled(4 * CP_M * 3, 0)
+    let vblur: List<u8> = List<u8>.filled(CP_M * 3, 0)
+    return CpState{
+        raw: own raw,
+        curve: curve,
+        gr: own gr,
+        rr: own rr,
+        bb: own bb,
+        gb: own gb,
+        g_r: own g_r,
+        g_b: own g_b,
+        rgb: own rgb,
+        vblur: own vblur,
+        last_chk: 0,
+    }
+}
+
+fn cp_max(a: i32, b: i32) i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn cp_min(a: i32, b: i32) i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn cp_abs(a: i32) i32 {
+    if a < 0 {
+        return -a
+    }
+    return a
+}
+
+fn cp_avg(a: i32, b: i32) i32 {
+    return (a + b + 1) >> 1
+}
+
+fn cp_suppressed(raw: []u16, x: usize, y: usize) u16 {
+    let i: usize = y * CP_N + x
+    let brightest: i32 = cp_max(
+        cp_max(i32(raw[i - 2]), i32(raw[i + 2])),
+        cp_max(i32(raw[i - 2 * CP_N]), i32(raw[i + 2 * CP_N])),
+    )
+    return u16(cp_min(i32(raw[i]), brightest))
+}
+
+fn cp_green(along: i32, along_next: i32, across: i32, across_next: i32) u16 {
+    if cp_abs(across - across_next) < cp_abs(along - along_next) {
+        return u16(cp_avg(across, across_next))
+    }
+    return u16(cp_avg(along, along_next))
+}
+
+fn cp_put(curve: []u8, out: mut []u8, off: usize, r: i32, g: i32, b: i32) {
+    let v0: i32 = (-10220 + 548 * r - 103 * g + 7 * b) >> 8
+    let v1: i32 = (-7254 - 96 * r + 373 * g + 61 * b) >> 8
+    let v2: i32 = (-5562 - 30 * r - 260 * g + 882 * b) >> 8
+    out[off] = curve[usize(cp_min(cp_max(v0, 0), 1023))]
+    out[off + 1] = curve[usize(cp_min(cp_max(v1, 0), 1023))]
+    out[off + 2] = curve[usize(cp_min(cp_max(v2, 0), 1023))]
+}
+
+fn (st: mut CpState)->bench_camera_pipe_idiomatic(_: mut u64) u64 {
+    let plane_len: usize = CP_P * CP_P
+    var gr: List<u16> = List<u16>.filled(plane_len, 0)
+    var rr: List<u16> = List<u16>.filled(plane_len, 0)
+    var bb: List<u16> = List<u16>.filled(plane_len, 0)
+    var gb: List<u16> = List<u16>.filled(plane_len, 0)
+
+    for y in 0..<CP_P {
+        for x in 0..<CP_P {
+            let i: usize = y * CP_P + x
+            let rx: usize = 2 * x + 2
+            let ry: usize = 2 * y + 2
+            gr[i] = cp_suppressed(st.raw, rx, ry)
+            rr[i] = cp_suppressed(st.raw, rx + 1, ry)
+            bb[i] = cp_suppressed(st.raw, rx, ry + 1)
+            gb[i] = cp_suppressed(st.raw, rx + 1, ry + 1)
+        }
+    }
+
+    var g_r: List<u16> = List<u16>.filled(plane_len, 0)
+    var g_b: List<u16> = List<u16>.filled(plane_len, 0)
+    for y in 1..<(CP_P - 1) {
+        for x in 1..<(CP_P - 1) {
+            let i: usize = y * CP_P + x
+            g_r[i] = cp_green(i32(gb[i - CP_P]), i32(gb[i]), i32(gr[i + 1]), i32(gr[i]))
+            g_b[i] = cp_green(i32(gr[i + CP_P]), i32(gr[i]), i32(gb[i - 1]), i32(gb[i]))
+        }
+    }
+
+    var image: List<u8> = List<u8>.filled(CP_M * CP_M * 3, 0)
+    for y in 2..<(CP_P - 2) {
+        for x in 2..<(CP_P - 2) {
+            let i: usize = y * CP_P + x
+            let r_gr: i32 = (
+                i32(gr[i])
+                - cp_avg(i32(g_r[i]), i32(g_r[i - 1]))
+                + cp_avg(i32(rr[i - 1]), i32(rr[i]))
+            )
+            let b_gr: i32 = (
+                i32(gr[i])
+                - cp_avg(i32(g_b[i]), i32(g_b[i - CP_P]))
+                + cp_avg(i32(bb[i]), i32(bb[i - CP_P]))
+            )
+            let r_gb: i32 = (
+                i32(gb[i])
+                - cp_avg(i32(g_r[i]), i32(g_r[i + CP_P]))
+                + cp_avg(i32(rr[i]), i32(rr[i + CP_P]))
+            )
+            let b_gb: i32 = (
+                i32(gb[i])
+                - cp_avg(i32(g_b[i]), i32(g_b[i + 1]))
+                + cp_avg(i32(bb[i]), i32(bb[i + 1]))
+            )
+
+            let down_left: usize = i + CP_P - 1
+            var r_b: i32 = (
+                i32(g_b[i])
+                - cp_avg(i32(g_r[i]), i32(g_r[down_left]))
+                + cp_avg(i32(rr[i]), i32(rr[down_left]))
+            )
+            if (
+                cp_abs(i32(rr[i]) - i32(rr[down_left]))
+                >= cp_abs(i32(rr[i - 1]) - i32(rr[i + CP_P]))
+            ) {
+                r_b = (
+                    i32(g_b[i])
+                    - cp_avg(i32(g_r[i - 1]), i32(g_r[i + CP_P]))
+                    + cp_avg(i32(rr[i - 1]), i32(rr[i + CP_P]))
+                )
+            }
+            let up_right: usize = i - CP_P + 1
+            var b_r: i32 = (
+                i32(g_r[i])
+                - cp_avg(i32(g_b[i]), i32(g_b[up_right]))
+                + cp_avg(i32(bb[i]), i32(bb[up_right]))
+            )
+            if (
+                cp_abs(i32(bb[i]) - i32(bb[up_right])) >= cp_abs(i32(bb[i + 1]) - i32(bb[i - CP_P]))
+            ) {
+                b_r = (
+                    i32(g_r[i])
+                    - cp_avg(i32(g_b[i + 1]), i32(g_b[i - CP_P]))
+                    + cp_avg(i32(bb[i + 1]), i32(bb[i - CP_P]))
+                )
+            }
+
+            let out: usize = ((2 * y - 4) * CP_M + (2 * x - 4)) * 3
+            cp_put(st.curve, mut image, out, r_gr, i32(gr[i]), b_gr)
+            cp_put(st.curve, mut image, out + 3, i32(rr[i]), i32(g_r[i]), b_r)
+            cp_put(st.curve, mut image, out + 3 * CP_M, r_b, i32(g_b[i]), i32(bb[i]))
+            cp_put(st.curve, mut image, out + 3 * CP_M + 3, r_gb, i32(gb[i]), b_gb)
+        }
+    }
+
+    var s0: u64 = 0
+    var s1: u64 = 0
+    var s2: u64 = 0
+    var hash: u64 = 0xcbf29ce484222325
+    let stride: usize = CP_M * 3
+    for y in 1..<(CP_M - 1) {
+        for x in 1..<(CP_M - 1) {
+            for c in 0..<3 {
+                let at: usize = (y * CP_M + x) * 3 + c
+                let b0: i32 = cp_avg(
+                    cp_avg(i32(image[at - 3 - stride]), i32(image[at - 3 + stride])),
+                    i32(image[at - 3]),
+                )
+                let b1: i32 = cp_avg(
+                    cp_avg(i32(image[at - stride]), i32(image[at + stride])),
+                    i32(image[at]),
+                )
+                let b2: i32 = cp_avg(
+                    cp_avg(i32(image[at + 3 - stride]), i32(image[at + 3 + stride])),
+                    i32(image[at + 3]),
+                )
+                let unsharp: i32 = cp_avg(cp_avg(b0, b2), b1)
+                let v: i32 = cp_min(cp_max(2 * i32(image[at]) - unsharp, 0), 255)
+                if c == 0 {
+                    s0 += u64(v)
+                } else if c == 1 {
+                    s1 += u64(v)
+                } else {
+                    s2 += u64(v)
+                }
+                hash = (hash ^ u64(v)) *% 0x100000001b3
+            }
+        }
+    }
+    st.last_chk = hash ^ (s0 +% (s1 << 16) +% (s2 << 32))
+    return st.last_chk
+}
+
+fn cp_stage1_row(
+    raw: []u16,
+    gr: mut []u16,
+    rr: mut []u16,
+    bb: mut []u16,
+    gb: mut []u16,
+    py: usize,
+) {
+    let slot_off: usize = (py & 3) * CP_P
+    let r0_off: usize = (2 * py + 2) * CP_N
+    let r1_off: usize = r0_off + CP_N
+    for x in 0..<CP_P {
+        let rx: usize = 2 * x + 2
+        let p0: usize = r0_off + rx
+        let br0: i32 = cp_max(
+            cp_max(i32(raw[p0 - 2]), i32(raw[p0 + 2])),
+            cp_max(i32(raw[p0 - 2 * CP_N]), i32(raw[p0 + 2 * CP_N])),
+        )
+        gr[slot_off + x] = u16(cp_min(i32(raw[p0]), br0))
+
+        let p01: usize = p0 + 1
+        let br1: i32 = cp_max(
+            cp_max(i32(raw[p01 - 2]), i32(raw[p01 + 2])),
+            cp_max(i32(raw[p01 - 2 * CP_N]), i32(raw[p01 + 2 * CP_N])),
+        )
+        rr[slot_off + x] = u16(cp_min(i32(raw[p01]), br1))
+
+        let p1: usize = r1_off + rx
+        let bb0: i32 = cp_max(
+            cp_max(i32(raw[p1 - 2]), i32(raw[p1 + 2])),
+            cp_max(i32(raw[p1 - 2 * CP_N]), i32(raw[p1 + 2 * CP_N])),
+        )
+        bb[slot_off + x] = u16(cp_min(i32(raw[p1]), bb0))
+
+        let p11: usize = p1 + 1
+        let bg1: i32 = cp_max(
+            cp_max(i32(raw[p11 - 2]), i32(raw[p11 + 2])),
+            cp_max(i32(raw[p11 - 2 * CP_N]), i32(raw[p11 + 2 * CP_N])),
+        )
+        gb[slot_off + x] = u16(cp_min(i32(raw[p11]), bg1))
+    }
+}
+
+fn cp_stage2_row(gr: []u16, gb: []u16, g_r: mut []u16, g_b: mut []u16, py: usize) {
+    let sm: usize = ((py - 1) & 3) * CP_P
+    let s0: usize = (py & 3) * CP_P
+    let sp: usize = ((py + 1) & 3) * CP_P
+    for x in 1..<(CP_P - 1) {
+        g_r[s0 + x] = cp_green(
+            i32(gb[sm + x]),
+            i32(gb[s0 + x]),
+            i32(gr[s0 + x + 1]),
+            i32(gr[s0 + x]),
+        )
+        g_b[s0 + x] = cp_green(
+            i32(gr[sp + x]),
+            i32(gr[s0 + x]),
+            i32(gb[s0 + x - 1]),
+            i32(gb[s0 + x]),
+        )
+    }
+}
+
+fn cp_sharpen_row(
+    prev: []u8,
+    cur: []u8,
+    next: []u8,
+    vb: mut []u8,
+    s0: mut u64,
+    s1: mut u64,
+    s2: mut u64,
+    hash: mut u64,
+) {
+    let len: usize = CP_M * 3
+    for k in 0..<len {
+        let a: i32 = (i32(prev[k]) + i32(next[k]) + 1) >> 1
+        vb[k] = u8((a + i32(cur[k]) + 1) >> 1)
+    }
+    var h: u64 = hash
+    var c0: u64 = s0
+    var c1: u64 = s1
+    var c2: u64 = s2
+    for x in 1..<(CP_M - 1) {
+        let o: usize = x * 3
+        let u0: i32 = (((i32(vb[o - 3]) + i32(vb[o + 3]) + 1) >> 1) + i32(vb[o]) + 1) >> 1
+        let v0: i32 = cp_min(cp_max(2 * i32(cur[o]) - u0, 0), 255)
+        let u1: i32 = (((i32(vb[o - 2]) + i32(vb[o + 4]) + 1) >> 1) + i32(vb[o + 1]) + 1) >> 1
+        let v1: i32 = cp_min(cp_max(2 * i32(cur[o + 1]) - u1, 0), 255)
+        let u2: i32 = (((i32(vb[o - 1]) + i32(vb[o + 5]) + 1) >> 1) + i32(vb[o + 2]) + 1) >> 1
+        let v2: i32 = cp_min(cp_max(2 * i32(cur[o + 2]) - u2, 0), 255)
+        c0 += u64(v0)
+        c1 += u64(v1)
+        c2 += u64(v2)
+        h = (h ^ u64(v0)) *% 0x100000001b3
+        h = (h ^ u64(v1)) *% 0x100000001b3
+        h = (h ^ u64(v2)) *% 0x100000001b3
+    }
+    s0.* = c0
+    s1.* = c1
+    s2.* = c2
+    hash.* = h
+}
+
+fn cp_opt_run(
+    raw: []u16,
+    curve: []u8,
+    gr: mut []u16,
+    rr: mut []u16,
+    bb: mut []u16,
+    gb: mut []u16,
+    g_r: mut []u16,
+    g_b: mut []u16,
+    rgb: mut []u8,
+    vblur: mut []u8,
+) u64 {
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 0)
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 1)
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 2)
+    cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, 3)
+    cp_stage2_row(gr, gb, mut g_r, mut g_b, 1)
+    cp_stage2_row(gr, gb, mut g_r, mut g_b, 2)
+
+    var s0: u64 = 0
+    var s1: u64 = 0
+    var s2: u64 = 0
+    var hash: u64 = 0xcbf29ce484222325
+    let row_bytes: usize = CP_M * 3
+
+    for y in 2..<(CP_P - 2) {
+        cp_stage1_row(raw, mut gr, mut rr, mut bb, mut gb, y + 2)
+        cp_stage2_row(gr, gb, mut g_r, mut g_b, y + 1)
+
+        let sm: usize = ((y - 1) & 3) * CP_P
+        let sc: usize = (y & 3) * CP_P
+        let sp: usize = ((y + 1) & 3) * CP_P
+
+        let ry0: usize = 2 * y - 4
+        let ry1: usize = ry0 + 1
+        let out0_off: usize = (ry0 & 3) * row_bytes
+        let out1_off: usize = (ry1 & 3) * row_bytes
+
+        for x in 2..<(CP_P - 2) {
+            let grv: i32 = i32(gr[sc + x])
+            let rrv: i32 = i32(rr[sc + x])
+            let bbv: i32 = i32(bb[sc + x])
+            let gbv: i32 = i32(gb[sc + x])
+            let gr_v: i32 = i32(g_r[sc + x])
+            let gb_v: i32 = i32(g_b[sc + x])
+
+            let r_gr: i32 = (
+                grv - cp_avg(gr_v, i32(g_r[sc + x - 1])) + cp_avg(i32(rr[sc + x - 1]), rrv)
+            )
+            let b_gr: i32 = grv - cp_avg(gb_v, i32(g_b[sm + x])) + cp_avg(bbv, i32(bb[sm + x]))
+            let r_gb: i32 = gbv - cp_avg(gr_v, i32(g_r[sp + x])) + cp_avg(rrv, i32(rr[sp + x]))
+            let b_gb: i32 = (
+                gbv - cp_avg(gb_v, i32(g_b[sc + x + 1])) + cp_avg(bbv, i32(bb[sc + x + 1]))
+            )
+
+            let r_b: i32
+            if cp_abs(rrv - i32(rr[sp + x - 1])) < cp_abs(i32(rr[sc + x - 1]) - i32(rr[sp + x])) {
+                r_b = gb_v - cp_avg(gr_v, i32(g_r[sp + x - 1])) + cp_avg(rrv, i32(rr[sp + x - 1]))
+            } else {
+                r_b = (
+                    gb_v
+                    - cp_avg(i32(g_r[sc + x - 1]), i32(g_r[sp + x]))
+                    + cp_avg(i32(rr[sc + x - 1]), i32(rr[sp + x]))
+                )
+            }
+
+            let b_r: i32
+            if cp_abs(bbv - i32(bb[sm + x + 1])) < cp_abs(i32(bb[sc + x + 1]) - i32(bb[sm + x])) {
+                b_r = gr_v - cp_avg(gb_v, i32(g_b[sm + x + 1])) + cp_avg(bbv, i32(bb[sm + x + 1]))
+            } else {
+                b_r = (
+                    gr_v
+                    - cp_avg(i32(g_b[sc + x + 1]), i32(g_b[sm + x]))
+                    + cp_avg(i32(bb[sc + x + 1]), i32(bb[sm + x]))
+                )
+            }
+
+            let ox: usize = (2 * x - 4) * 3
+            cp_put(curve, mut rgb, out0_off + ox, r_gr, grv, b_gr)
+            cp_put(curve, mut rgb, out0_off + ox + 3, rrv, gr_v, b_r)
+            cp_put(curve, mut rgb, out1_off + ox, r_b, gb_v, bbv)
+            cp_put(curve, mut rgb, out1_off + ox + 3, r_gb, gbv, b_gb)
+        }
+
+        if ry0 >= 2 {
+            let p0: usize = ((ry0 - 2) & 3) * row_bytes
+            let p1: usize = ((ry0 - 1) & 3) * row_bytes
+            cp_sharpen_row(
+                rgb[p0..<(p0 + row_bytes)],
+                rgb[p1..<(p1 + row_bytes)],
+                rgb[out0_off..<(out0_off + row_bytes)],
+                mut vblur,
+                mut s0,
+                mut s1,
+                mut s2,
+                mut hash,
+            )
+        }
+        if ry1 >= 2 {
+            let p0: usize = ((ry1 - 2) & 3) * row_bytes
+            let p1: usize = ((ry1 - 1) & 3) * row_bytes
+            cp_sharpen_row(
+                rgb[p0..<(p0 + row_bytes)],
+                rgb[p1..<(p1 + row_bytes)],
+                rgb[out1_off..<(out1_off + row_bytes)],
+                mut vblur,
+                mut s0,
+                mut s1,
+                mut s2,
+                mut hash,
+            )
+        }
+    }
+
+    return hash ^ (s0 +% (s1 << 16) +% (s2 << 32))
+}
+
+fn (st: mut CpState)->bench_camera_pipe_optimized(_: mut u64) u64 {
+    st.last_chk = cp_opt_run(
+        st.raw,
+        st.curve,
+        mut st.gr,
+        mut st.rr,
+        mut st.bb,
+        mut st.gb,
+        mut st.g_r,
+        mut st.g_b,
+        mut st.rgb,
+        mut st.vblur,
+    )
+    return st.last_chk
+}
+
+// ============================================================================
+// 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+// ============================================================================
+const NL_N: usize = 96
+const NL_RADIUS: usize = 3
+const NL_SIDE: usize = 7
+const NL_P: usize = NL_N + 2 * NL_RADIUS
+const NL_PAD: usize = NL_N + 4 * NL_RADIUS
+const NL_RING_STRIDE: usize = 112
+
+struct NlState {
+    image: List<f64>,
+    padded: List<f64>,
+    sums: List<f64>,
+    weights: List<f64>,
+    diff_ring: List<f64>,
+    col_sum: List<f64>,
+    pref: List<f64>,
+    last_chk: u64,
+}
+
+fn nl_clamp(i: isize, n: isize) usize {
+    if i < 0 {
+        return 0
+    }
+    if i >= n {
+        return usize(n - 1)
+    }
+    return usize(i)
+}
+
+fn nl_pixel(img: []f64, x: isize, y: isize) f64 {
+    return img[nl_clamp(y, isize(NL_N)) * NL_N + nl_clamp(x, isize(NL_N))]
+}
+
+fn nl_weight(dist: f64) f64 {
+    var w: f64 = 1.0 - dist / 180.0
+    if w < 0.0 {
+        return 0.0
+    }
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    return w
+}
+
+fn NlState.new() NlState {
+    var image: List<f64> = List<f64>.filled(NL_N * NL_N, 0.0)
+    var seed: u64 = 42
+    for y in 0..<NL_N {
+        for x in 0..<NL_N {
+            let grad: usize = (768 * (x + y)) / (2 * NL_N)
+            let noise: usize = usize(splitmix64_next(mut seed) >> 56)
+            let q: usize = grad + noise
+            image[y * NL_N + x] = f64(q) * (1.0 / 1024.0)
+        }
+    }
+    var padded: List<f64> = List<f64>.filled(NL_PAD * NL_PAD, 0.0)
+    for y in 0..<NL_PAD {
+        let sy: usize = nl_clamp(isize(y) - isize(2 * NL_RADIUS), isize(NL_N))
+        for x in 0..<NL_PAD {
+            let sx: usize = nl_clamp(isize(x) - isize(2 * NL_RADIUS), isize(NL_N))
+            padded[y * NL_PAD + x] = image[sy * NL_N + sx]
+        }
+    }
+    let sums: List<f64> = List<f64>.filled(NL_N * NL_N, 0.0)
+    let weights: List<f64> = List<f64>.filled(NL_N * NL_N, 0.0)
+    let diff_ring: List<f64> = List<f64>.filled(8 * NL_RING_STRIDE, 0.0)
+    let col_sum: List<f64> = List<f64>.filled(NL_RING_STRIDE, 0.0)
+    let pref: List<f64> = List<f64>.filled(NL_RING_STRIDE, 0.0)
+    return NlState{
+        image: own image,
+        padded: own padded,
+        sums: own sums,
+        weights: own weights,
+        diff_ring: own diff_ring,
+        col_sum: own col_sum,
+        pref: own pref,
+        last_chk: 0,
+    }
+}
+
+fn (st: mut NlState)->bench_nl_means_idiomatic(_: mut u64) u64 {
+    var differences: List<f64> = List<f64>.filled(NL_P * NL_P, 0.0)
+    var columns: List<f64> = List<f64>.filled(NL_N * NL_P, 0.0)
+    var sums: List<f64> = List<f64>.filled(NL_N * NL_N, 0.0)
+    var weights: List<f64> = List<f64>.filled(NL_N * NL_N, 0.0)
+
+    let rad_i: isize = isize(NL_RADIUS)
+    var dy: isize = -rad_i
+    for dy <= rad_i {
+        var dx: isize = -rad_i
+        for dx <= rad_i {
+            for y in 0..<NL_P {
+                let yi: isize = isize(y) - rad_i
+                for x in 0..<NL_P {
+                    let xi: isize = isize(x) - rad_i
+                    let d: f64 = nl_pixel(st.image, xi, yi) - nl_pixel(st.image, xi + dx, yi + dy)
+                    differences[y * NL_P + x] = d * d
+                }
+            }
+            for y in 0..<NL_N {
+                for x in 0..<NL_P {
+                    var s: f64 = 0.0
+                    for t in 0..<NL_SIDE {
+                        s += differences[(y + t) * NL_P + x]
+                    }
+                    columns[y * NL_P + x] = s
+                }
+            }
+            for y in 0..<NL_N {
+                for x in 0..<NL_N {
+                    var dist: f64 = 0.0
+                    for t in 0..<NL_SIDE {
+                        dist += columns[y * NL_P + x + t]
+                    }
+                    let w: f64 = nl_weight(dist)
+                    sums[y * NL_N + x] += w * nl_pixel(st.image, isize(x) + dx, isize(y) + dy)
+                    weights[y * NL_N + x] += w
+                }
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+
+    var sum: u64 = 0
+    for i in 0..<(NL_N * NL_N) {
+        sum += u64(math::trunc(sums[i] / weights[i] * 255.0 + 0.5))
+    }
+    st.last_chk = sum
+    return st.last_chk
+}
+
+fn (st: mut NlState)->bench_nl_means_optimized(_: mut u64) u64 {
+    let v_one: f64x4 = f64x4.filled(1.0)
+    let v_zero: f64x4 = f64x4.filled(0.0)
+    let v_180: f64x4 = f64x4.filled(180.0)
+
+    var zi: usize = 0
+    for zi < NL_N * NL_N {
+        v_zero.store(mut st.sums[zi..<(zi + 4)])
+        v_zero.store(mut st.weights[zi..<(zi + 4)])
+        zi += 4
+    }
+
+    let rad_i: isize = isize(NL_RADIUS)
+    var dy: isize = -rad_i
+    for dy <= rad_i {
+        var dx: isize = -rad_i
+        for dx <= rad_i {
+            if dx == 0 && dy == 0 {
+                var i: usize = 0
+                for i < NL_N * NL_N {
+                    let s: f64x4 = (
+                        f64x4.load(st.sums[i..<(i + 4)]) + f64x4.load(st.image[i..<(i + 4)])
+                    )
+                    s.store(mut st.sums[i..<(i + 4)])
+                    let w: f64x4 = f64x4.load(st.weights[i..<(i + 4)]) + v_one
+                    w.store(mut st.weights[i..<(i + 4)])
+                    i += 4
+                }
+                dx += 1
+                continue
+            }
+
+            for x in 0..<NL_P {
+                st.col_sum[x] = 0.0
+            }
+            for ry in 0..<NL_SIDE {
+                let a_off: usize = (ry + NL_RADIUS) * NL_PAD + NL_RADIUS
+                let b_off: usize = usize(isize(ry + NL_RADIUS) + dy) * NL_PAD + usize(rad_i + dx)
+                let dr_off: usize = (ry & 7) * NL_RING_STRIDE
+                var x: usize = 0
+                for x + 4 <= NL_P {
+                    let d: f64x4 = (
+                        f64x4.load(st.padded[(a_off + x)..<(a_off + x + 4)])
+                        - f64x4.load(st.padded[(b_off + x)..<(b_off + x + 4)])
+                    )
+                    let d2: f64x4 = d * d
+                    d2.store(mut st.diff_ring[(dr_off + x)..<(dr_off + x + 4)])
+                    let cs: f64x4 = f64x4.load(st.col_sum[x..<(x + 4)]) + d2
+                    cs.store(mut st.col_sum[x..<(x + 4)])
+                    x += 4
+                }
+                for x < NL_P {
+                    let d: f64 = st.padded[a_off + x] - st.padded[b_off + x]
+                    let d2: f64 = d * d
+                    st.diff_ring[dr_off + x] = d2
+                    st.col_sum[x] += d2
+                    x += 1
+                }
+            }
+
+            for y in 0..<NL_N {
+                if y > 0 {
+                    let add_y: usize = y + NL_SIDE - 1
+                    let a_off: usize = (add_y + NL_RADIUS) * NL_PAD + NL_RADIUS
+                    let b_off: usize = (
+                        usize(isize(add_y + NL_RADIUS) + dy) * NL_PAD + usize(rad_i + dx)
+                    )
+                    let new_off: usize = (add_y & 7) * NL_RING_STRIDE
+                    let old_off: usize = ((y - 1) & 7) * NL_RING_STRIDE
+                    var x: usize = 0
+                    for x + 4 <= NL_P {
+                        let d: f64x4 = (
+                            f64x4.load(st.padded[(a_off + x)..<(a_off + x + 4)])
+                            - f64x4.load(st.padded[(b_off + x)..<(b_off + x + 4)])
+                        )
+                        let d2: f64x4 = d * d
+                        let old_v: f64x4 = f64x4.load(
+                            st.diff_ring[(old_off + x)..<(old_off + x + 4)],
+                        )
+                        d2.store(mut st.diff_ring[(new_off + x)..<(new_off + x + 4)])
+                        let cs: f64x4 = (f64x4.load(st.col_sum[x..<(x + 4)]) - old_v) + d2
+                        cs.store(mut st.col_sum[x..<(x + 4)])
+                        x += 4
+                    }
+                    for x < NL_P {
+                        let d: f64 = st.padded[a_off + x] - st.padded[b_off + x]
+                        let d2: f64 = d * d
+                        let old_v: f64 = st.diff_ring[old_off + x]
+                        st.diff_ring[new_off + x] = d2
+                        st.col_sum[x] = (st.col_sum[x] - old_v) + d2
+                        x += 1
+                    }
+                }
+
+                var acc: f64 = 0.0
+                st.pref[0] = 0.0
+                for px in 0..<NL_P {
+                    acc += st.col_sum[px]
+                    st.pref[px + 1] = acc
+                }
+
+                let row_off: usize = y * NL_N
+                let nbr_off: usize = (
+                    usize(isize(y + 2 * NL_RADIUS) + dy) * NL_PAD + usize(2 * rad_i + dx)
+                )
+                var x: usize = 0
+                for x + 8 <= NL_N {
+                    let vd0: f64x4 = (
+                        f64x4.load(st.pref[(x + NL_SIDE)..<(x + NL_SIDE + 4)])
+                        - f64x4.load(st.pref[x..<(x + 4)])
+                    )
+                    let vd1: f64x4 = (
+                        f64x4.load(st.pref[(x + 4 + NL_SIDE)..<(x + 4 + NL_SIDE + 4)])
+                        - f64x4.load(st.pref[(x + 4)..<(x + 8)])
+                    )
+                    var vw0: f64x4 = simd::max(v_one - vd0 / v_180, v_zero)
+                    var vw1: f64x4 = simd::max(v_one - vd1 / v_180, v_zero)
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+                    vw0 = vw0 * vw0
+                    vw1 = vw1 * vw1
+
+                    let ro0: usize = row_off + x
+                    let no0: usize = nbr_off + x
+                    (
+                        f64x4.load(st.sums[ro0..<(ro0 + 4)])
+                        + vw0 * f64x4.load(st.padded[no0..<(no0 + 4)])
+                    ).store(mut st.sums[ro0..<(ro0 + 4)])
+                    (f64x4.load(st.weights[ro0..<(ro0 + 4)]) + vw0).store(
+                        mut st.weights[ro0..<(ro0 + 4)],
+                    )
+
+                    let ro1: usize = ro0 + 4
+                    let no1: usize = no0 + 4
+                    (
+                        f64x4.load(st.sums[ro1..<(ro1 + 4)])
+                        + vw1 * f64x4.load(st.padded[no1..<(no1 + 4)])
+                    ).store(mut st.sums[ro1..<(ro1 + 4)])
+                    (f64x4.load(st.weights[ro1..<(ro1 + 4)]) + vw1).store(
+                        mut st.weights[ro1..<(ro1 + 4)],
+                    )
+                    x += 8
+                }
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+
+    var sum: u64 = 0
+    for i in 0..<(NL_N * NL_N) {
+        sum += u64(math::trunc(st.sums[i] / st.weights[i] * 255.0 + 0.5))
+    }
+    return sum
+}
+
+// ============================================================================
+// 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 full ping-pong steps)
+// ============================================================================
+const JAC_N: usize = 256
+const JAC_STEPS: usize = 30
+
+struct JacState {
+    init_a: List<f64>,
+    init_b: List<f64>,
+    a: List<f64>,
+    b_ring: List<f64>,
+    last_chk: u64,
+}
+
+fn JacState.new() JacState {
+    var init_a: List<f64> = List<f64>.filled(JAC_N * JAC_N, 0.0)
+    var init_b: List<f64> = List<f64>.filled(JAC_N * JAC_N, 0.0)
+    let inv_n: f64 = 1.0 / f64(JAC_N)
+    for i in 0..<JAC_N {
+        for j in 0..<JAC_N {
+            init_a[i * JAC_N + j] = f64(i * (j + 2) + 2) * inv_n
+            init_b[i * JAC_N + j] = f64(i * (j + 3) + 3) * inv_n
+        }
+    }
+    let a: List<f64> = List<f64>.filled(JAC_N * JAC_N, 0.0)
+    let b_ring: List<f64> = List<f64>.filled(3 * JAC_N, 0.0)
+    return JacState{
+        init_a: own init_a,
+        init_b: own init_b,
+        a: own a,
+        b_ring: own b_ring,
+        last_chk: 0,
+    }
+}
+
+fn jac_step_idi(from: []f64, to: mut []f64) {
+    for i in 1..<(JAC_N - 1) {
+        let r: usize = i * JAC_N
+        for j in 1..<(JAC_N - 1) {
+            to[r + j] = (
+                0.2
+                * (
+                    (((from[r + j] + from[r + j - 1]) + from[r + j + 1]) + from[r + JAC_N + j])
+                    + from[r - JAC_N + j]
+                )
+            )
+        }
+    }
+}
+
+fn (st: mut JacState)->bench_jacobi_2d_idiomatic(_: mut u64) u64 {
+    var a: List<f64> = st.init_a.clone()
+    var b: List<f64> = st.init_b.clone()
+
+    for _ in 0..<JAC_STEPS {
+        jac_step_idi(a, mut b)
+        jac_step_idi(b, mut a)
+    }
+
+    var sum: f64 = 0.0
+    for i in 0..<(JAC_N * JAC_N) {
+        sum += a[i]
+    }
+    st.last_chk = u64(math::trunc((sum / f64(JAC_N * JAC_N)) * 1000000.0 + 0.5))
+    return st.last_chk
+}
+
+fn jac_stencil_row_opt(r_up: []f64, r_mid: []f64, r_dn: []f64, dst: mut []f64) {
+    let v02: f64x4 = f64x4.filled(0.2)
+    var j: usize = 1
+    for j + 4 <= JAC_N - 1 {
+        let vc: f64x4 = f64x4.load(r_mid[j..<(j + 4)])
+        let vl: f64x4 = f64x4.load(r_mid[(j - 1)..<(j + 3)])
+        let vr: f64x4 = f64x4.load(r_mid[(j + 1)..<(j + 5)])
+        let vd: f64x4 = f64x4.load(r_dn[j..<(j + 4)])
+        let vu: f64x4 = f64x4.load(r_up[j..<(j + 4)])
+        let s: f64x4 = (((vc + vl) + vr) + vd) + vu
+        (v02 * s).store(mut dst[j..<(j + 4)])
+        j += 4
+    }
+    for j < JAC_N - 1 {
+        dst[j] = 0.2 * ((((r_mid[j] + r_mid[j - 1]) + r_mid[j + 1]) + r_dn[j]) + r_up[j])
+        j += 1
+    }
+}
+
+fn (st: mut JacState)->bench_jacobi_2d_optimized(_: mut u64) u64 {
+    var ci: usize = 0
+    for ci < JAC_N * JAC_N {
+        f64x4.load(st.init_a[ci..<(ci + 4)]).store(mut st.a[ci..<(ci + 4)])
+        ci += 4
+    }
+
+    let bot_off: usize = (JAC_N - 1) * JAC_N
+    for _ in 0..<JAC_STEPS {
+        var o_prev: usize = 0
+        var o_cur: usize = JAC_N
+        var o_next: usize = 2 * JAC_N
+
+        var k: usize = 0
+        for k < JAC_N {
+            f64x4.load(st.init_b[k..<(k + 4)]).store(mut st.b_ring[(o_prev + k)..<(o_prev + k + 4)])
+            k += 4
+        }
+        st.b_ring[o_cur] = st.init_b[JAC_N]
+        st.b_ring[o_cur + JAC_N - 1] = st.init_b[2 * JAC_N - 1]
+        jac_stencil_row_opt(
+            st.a[0..<JAC_N],
+            st.a[JAC_N..<(2 * JAC_N)],
+            st.a[(2 * JAC_N)..<(3 * JAC_N)],
+            mut st.b_ring[o_cur..<(o_cur + JAC_N)],
+        )
+
+        for i in 2..<(JAC_N - 1) {
+            st.b_ring[o_next] = st.init_b[i * JAC_N]
+            st.b_ring[o_next + JAC_N - 1] = st.init_b[i * JAC_N + JAC_N - 1]
+            jac_stencil_row_opt(
+                st.a[((i - 1) * JAC_N)..<(i * JAC_N)],
+                st.a[(i * JAC_N)..<((i + 1) * JAC_N)],
+                st.a[((i + 1) * JAC_N)..<((i + 2) * JAC_N)],
+                mut st.b_ring[o_next..<(o_next + JAC_N)],
+            )
+            jac_stencil_row_opt(
+                st.b_ring[o_prev..<(o_prev + JAC_N)],
+                st.b_ring[o_cur..<(o_cur + JAC_N)],
+                st.b_ring[o_next..<(o_next + JAC_N)],
+                mut st.a[((i - 1) * JAC_N)..<(i * JAC_N)],
+            )
+            let tmp: usize = o_prev
+            o_prev = o_cur
+            o_cur = o_next
+            o_next = tmp
+        }
+        jac_stencil_row_opt(
+            st.b_ring[o_prev..<(o_prev + JAC_N)],
+            st.b_ring[o_cur..<(o_cur + JAC_N)],
+            st.init_b[bot_off..<(bot_off + JAC_N)],
+            mut st.a[((JAC_N - 2) * JAC_N)..<((JAC_N - 1) * JAC_N)],
+        )
+    }
+
+    var vsum: f64x4 = f64x4.filled(0.0)
+    var p: usize = 0
+    for p < JAC_N * JAC_N {
+        vsum = vsum + f64x4.load(st.a[p..<(p + 4)])
+        p += 4
+    }
+    return u64(math::trunc((vsum.sum() / f64(JAC_N * JAC_N)) * 1000000.0 + 0.5))
+}
+
+fn main(io: std::Io) !std::IoError {
+    var bb: u64 = 0
+    var bg: BgState = BgState.new()
+    var cp: CpState = CpState.new()
+    var nl: NlState = NlState.new()
+    var jac: JacState = JacState.new()
+
+    try bench_run_with(
+        "bilateral_grid",
+        "idiomatic",
+        BgState.bench_bilateral_grid_idiomatic,
+        mut bg,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "bilateral_grid",
+        "optimized",
+        BgState.bench_bilateral_grid_optimized,
+        mut bg,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "camera_pipe",
+        "idiomatic",
+        CpState.bench_camera_pipe_idiomatic,
+        mut cp,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "camera_pipe",
+        "optimized",
+        CpState.bench_camera_pipe_optimized,
+        mut cp,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "nl_means",
+        "idiomatic",
+        NlState.bench_nl_means_idiomatic,
+        mut nl,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "nl_means",
+        "optimized",
+        NlState.bench_nl_means_optimized,
+        mut nl,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "jacobi_2d",
+        "idiomatic",
+        JacState.bench_jacobi_2d_idiomatic,
+        mut jac,
+        mut bb,
+        io,
+    )
+    try bench_run_with(
+        "jacobi_2d",
+        "optimized",
+        JacState.bench_jacobi_2d_optimized,
+        mut jac,
+        mut bb,
+        io,
+    )
+}
