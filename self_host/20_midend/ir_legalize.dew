@@ -1,0 +1,465 @@
+// Shared DewIR Mid-End Legalization Pass (Layer 20).
+//
+// Canonicalizes ISA-agnostic DewIR emitted by any frontend (Dew, C99, Lean, K1, Zig, ...)
+// before backend planning and codegen, preserving the parallel debug side-table (`dbg`)
+// and `OP_DEBUG` rows so `--opt=release --debug-info=full` stays `.text` byte-identical
+// to `--opt=release`.
+//
+// Legalizations handled here:
+//   1. Explicit 3-operand scalar FMA (`OP_F32_FMADD`..`OP_F64_FMSUB` with `tape[r+3] >= TAPE_FIRST_ROW`):
+//      - On non-HW-FMA targets (Wasm32, x86-64 baseline without v3): lowers to pure-SSA
+//        exact IEEE-754 FMA (Boldo-Melquiond F64 round-to-odd for F32; Dekker TwoProd +
+//        TwoSum with Inf/NaN guard for F64).
+//      - On HW-FMA native targets (x86-64 v3, AArch64, RV64): `ir_legalize_fma_for_hw`
+//        converts 3-operand `(a, b, c)` rows into the backend tombstoned-mul form
+//        (`mul = OP_TOMBSTONE(a, b)`, `fma = OP_F*_FM*(c, mul, 0)`) right before liveness.
+//   2. `OP_MEM_STORE` of `TY_BOOL` with missing width metadata: normalizes width to 1 byte.
+//   3. `OP_I32_WRAP_I64`: canonicalizes in-place to `OP_U32_LOW` for uniform 4-ISA handling.
+//   4. `OP_ATOMIC_LOAD/STORE/RMW/CAS` on single-threaded Wasm32 (`LEGALIZE_FLAG_WASM`):
+//      lowers to volatile `OP_MEM_LOAD` + pure-SSA ALU/select + volatile `OP_MEM_STORE`.
+//
+// Fast-path guarantee: functions without rows requiring legalization return immediately
+// after a single linear opcode check with zero allocations.
+
+const LEGALIZE_FLAG_HW_FMA: U32 = 1
+const LEGALIZE_FLAG_WASM: U32 = 2
+
+local fn legalize_row_needs_wasm_atomic(tape: Words, row: U32, is_wasm: Bool) -> Bool {
+    returns(r => !r || is_wasm)
+    if !is_wasm { return false; }
+    let op = tape[row];
+    op >= OP_ATOMIC_LOAD && op <= OP_ATOMIC_CAS
+}
+
+local fn legalize_row_needs_soft_fma(tape: Words, row: U32, has_hw_fma: Bool) -> Bool {
+    returns(r => !r || !has_hw_fma)
+    if has_hw_fma { return false; }
+    let op = tape[row];
+    if !native_fma_op(op) { return false; }
+    let op3 = tape[row + 3];
+    op3 >= TAPE_FIRST_ROW && op3 < tape.length && (op3 % TAPE_STRIDE) == 0u32
+}
+
+local fn legalize_row_needs_hw_fma(tape: Words, row: U32) -> Bool {
+    let op = tape[row];
+    if !native_fma_op(op) { return false; }
+    let op3 = tape[row + 3];
+    if op3 < TAPE_FIRST_ROW || op3 >= tape.length { return false; }
+    prove op3 >= TAPE_FIRST_ROW && op3 < tape.length
+    (op3 % TAPE_STRIDE) == 0u32
+}
+
+local fn legalize_emit_row(out: Words, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    let row = out.length;
+    out.push(op);
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(0u32);
+    out.push(0u32);
+    out.push(0u32);
+    out[row + 6u32] = ty;
+    prove out[row + 6u32] == ty
+    row
+}
+
+local fn legalize_emit_const(out: Words, ty: U32, bits: U64) -> U32 {
+    let row = out.length;
+    let lo = u32_low(bits);
+    let hi = u32_high(bits);
+    out.push(OP_CONST);
+    out.push(lo);
+    out.push(hi);
+    out.push(0u32);
+    out.push(0u32);
+    out.push(0u32);
+    out.push(0u32);
+    out[row + 6u32] = ty;
+    prove out[row + 6u32] == ty
+    row
+}
+
+local fn legalize_emit_select(out: Words, cond: U32, yes_v: U32, no_v: U32, ty: U32) -> U32 {
+    let row = legalize_emit_row(out, OP_SELECT, yes_v, no_v, cond, ty);
+    out[row + 6u32] = ty;
+    prove out[row + 6u32] == ty
+    row
+}
+
+local fn legalize_emit_mem_store(out: Words, addr: U32, val: U32, flags: U32) -> U32 {
+    let row = legalize_emit_row(out, OP_MEM_STORE, addr, val, 0u32, TY_UNIT);
+    out[row + 4] = flags;
+    prove out[row + 4] == flags
+    row
+}
+
+local fn legalize_atomic_rmw_alu(subop: U32, is64: Bool) -> U32 {
+    returns(op => op == OP_I32_ADD || op == OP_I64_ADD || op == OP_I32_SUB || op == OP_I64_SUB ||
+        op == OP_I32_AND || op == OP_I64_AND || op == OP_I32_OR || op == OP_I64_OR ||
+        op == OP_I32_XOR || op == OP_I64_XOR)
+    if subop == 1u32 { return if is64 { OP_I64_ADD } else { OP_I32_ADD }; }
+    if subop == 2u32 { return if is64 { OP_I64_SUB } else { OP_I32_SUB }; }
+    if subop == 3u32 { return if is64 { OP_I64_AND } else { OP_I32_AND }; }
+    if subop == 4u32 { return if is64 { OP_I64_OR } else { OP_I32_OR }; }
+    if is64 { OP_I64_XOR } else { OP_I32_XOR }
+}
+
+local fn legalize_emit_wasm_atomic(tape: Words, out: Words, remap: Words, r: U32, end: U32) -> U32 {
+    let op = tape[r];
+    let flags = tape[r + 1];
+    let l0 = tape[r + 2];
+    let rty = tape[r + 6];
+    let width = flags & 15u32;
+    prove width <= 15u32
+    if l0 < TAPE_FIRST_ROW || l0 >= end {
+        return legalize_emit_const(out, if op == OP_ATOMIC_STORE { TY_UNIT } else { rty }, 0u64);
+    }
+    prove l0 >= TAPE_FIRST_ROW && l0 < end
+    let addr = remap[row_index(unalias(tape, tape[l0 + 1]))];
+    if op == OP_ATOMIC_LOAD {
+        let ld_flags = width | (flags & MEM_FLAG_SIGNED) | MEM_FLAG_VOLATILE;
+        return legalize_emit_row(out, OP_MEM_LOAD, addr, ld_flags, 0u32, rty);
+    }
+    let l1 = tape[l0 + 2];
+    if l1 < TAPE_FIRST_ROW || l1 >= end {
+        return legalize_emit_const(out, if op == OP_ATOMIC_STORE { TY_UNIT } else { rty }, 0u64);
+    }
+    let a1 = remap[row_index(unalias(tape, tape[l1 + 1]))];
+    let st_flags = width | MEM_FLAG_VOLATILE;
+    if op == OP_ATOMIC_STORE {
+        return legalize_emit_mem_store(out, addr, a1, st_flags);
+    }
+    let signed_bit = if rty == TY_I8 || rty == TY_I16 { MEM_FLAG_SIGNED } else { 0u32 };
+    let ld_flags = width | signed_bit | MEM_FLAG_VOLATILE;
+    let is64 = rty == TY_U64 || rty == TY_I64 || rty == TY_USIZE64 || rty == TY_ISIZE64;
+    let old_v = legalize_emit_row(out, OP_MEM_LOAD, addr, ld_flags, 0u32, rty);
+    if op == OP_ATOMIC_RMW {
+        let subop = (flags >> 4u32) & 15u32;
+        let nxt_v = if subop == 0u32 { a1 } else {
+            legalize_emit_row(out, legalize_atomic_rmw_alu(subop, is64), old_v, a1, 0u32, rty)
+        };
+        let _ = legalize_emit_mem_store(out, addr, nxt_v, st_flags);
+        return old_v;
+    }
+    // OP_ATOMIC_CAS: a1 = expected, a2 = desired
+    let l2 = tape[l1 + 2];
+    if l2 < TAPE_FIRST_ROW || l2 >= end { return old_v; }
+    let a2 = remap[row_index(unalias(tape, tape[l2 + 1]))];
+    let eq_op = if is64 { OP_I64_EQ } else { OP_I32_EQ };
+    let eq_v = legalize_emit_row(out, eq_op, old_v, a1, 0u32, TY_BOOL);
+    let nxt_v = legalize_emit_select(out, eq_v, a2, old_v, rty);
+    let _ = legalize_emit_mem_store(out, addr, nxt_v, st_flags);
+    old_v
+}
+
+// Exact IEEE-754 binary32 FMA via F64 exact product + TwoSum + Boldo-Melquiond round-to-odd.
+// Zero branches; bit-identical to hardware FMA for all normal, subnormal, tie, zero, Inf, NaN inputs.
+local fn legalize_emit_soft_fma_f32(out: Words, op: U32, a: U32, b: U32, c: U32) -> U32 {
+    let da0 = legalize_emit_row(out, OP_F64_PROMOTE_F32, a, 0u32, 0u32, TY_F64);
+    let db = legalize_emit_row(out, OP_F64_PROMOTE_F32, b, 0u32, 0u32, TY_F64);
+    let dc0 = legalize_emit_row(out, OP_F64_PROMOTE_F32, c, 0u32, 0u32, TY_F64);
+    let da = if op == OP_F32_FNMADD { legalize_emit_row(out, OP_F64_NEG, da0, 0u32, 0u32, TY_F64) } else { da0 };
+    let dc = if op == OP_F32_FMSUB { legalize_emit_row(out, OP_F64_NEG, dc0, 0u32, 0u32, TY_F64) } else { dc0 };
+    // Exact product in f64 (24 + 24 = 48 bits <= 53-bit significand)
+    let p = legalize_emit_row(out, OP_F64_MUL, da, db, 0u32, TY_F64);
+    // TwoSum(p, dc): s = p + dc, e = exact rounding error
+    let s = legalize_emit_row(out, OP_F64_ADD, p, dc, 0u32, TY_F64);
+    let v = legalize_emit_row(out, OP_F64_SUB, s, p, 0u32, TY_F64);
+    let s_sub_v = legalize_emit_row(out, OP_F64_SUB, s, v, 0u32, TY_F64);
+    let e1 = legalize_emit_row(out, OP_F64_SUB, p, s_sub_v, 0u32, TY_F64);
+    let e2 = legalize_emit_row(out, OP_F64_SUB, dc, v, 0u32, TY_F64);
+    let e = legalize_emit_row(out, OP_F64_ADD, e1, e2, 0u32, TY_F64);
+
+    // Round-to-odd adjustment on s when e != 0.0, s is finite, and LSB(s) == 0.
+    let fzero = legalize_emit_const(out, TY_F64, 0u64);
+    let e_nz = legalize_emit_row(out, OP_F64_NE, e, fzero, 0u32, TY_BOOL);
+    let e_fin = legalize_emit_row(out, OP_F64_EQ, e, e, 0u32, TY_BOOL);
+    let sb = legalize_emit_row(out, OP_I64_REINTERPRET_F64, s, 0u32, 0u32, TY_U64);
+    let c1 = legalize_emit_const(out, TY_U64, 1u64);
+    let lsb = legalize_emit_row(out, OP_I64_AND, sb, c1, 0u32, TY_U64);
+    let z64 = legalize_emit_const(out, TY_U64, 0u64);
+    let is_even = legalize_emit_row(out, OP_I64_EQ, lsb, z64, 0u32, TY_BOOL);
+    let exp_mask = legalize_emit_const(out, TY_U64, 0x7FF0_0000_0000_0000u64);
+    let s_exp = legalize_emit_row(out, OP_I64_AND, sb, exp_mask, 0u32, TY_U64);
+    let s_fin = legalize_emit_row(out, OP_I64_NE, s_exp, exp_mask, 0u32, TY_BOOL);
+    let c_a = legalize_emit_row(out, OP_I32_AND, e_nz, e_fin, 0u32, TY_BOOL);
+    let c_b = legalize_emit_row(out, OP_I32_AND, is_even, s_fin, 0u32, TY_BOOL);
+    let need_adj = legalize_emit_row(out, OP_I32_AND, c_a, c_b, 0u32, TY_BOOL);
+
+    let e_pos = legalize_emit_row(out, OP_F64_GT, e, fzero, 0u32, TY_BOOL);
+    let s_pos = legalize_emit_row(out, OP_F64_GT, s, fzero, 0u32, TY_BOOL);
+    let same_sign = legalize_emit_row(out, OP_I32_EQ, e_pos, s_pos, 0u32, TY_BOOL);
+    let sb_inc = legalize_emit_row(out, OP_I64_ADD, sb, c1, 0u32, TY_U64);
+    let sb_dec = legalize_emit_row(out, OP_I64_SUB, sb, c1, 0u32, TY_U64);
+    let sb_odd = legalize_emit_select(out, same_sign, sb_inc, sb_dec, TY_U64);
+    let sb_final = legalize_emit_select(out, need_adj, sb_odd, sb, TY_U64);
+    let s_odd = legalize_emit_row(out, OP_F64_REINTERPRET_I64, sb_final, 0u32, 0u32, TY_F64);
+    let res = legalize_emit_row(out, OP_F32_DEMOTE_F64, s_odd, 0u32, 0u32, TY_F32);
+    out[res + 6u32] = TY_F32;
+    prove out[res + 6u32] == TY_F32
+    res
+}
+
+// IEEE-754 binary64 software FMA via Dekker/Veltkamp TwoProd + TwoSum with Inf/NaN guard.
+local fn legalize_emit_soft_fma_f64(out: Words, op: U32, a0: U32, b: U32, c0: U32) -> U32 {
+    let a = if op == OP_F64_FNMADD { legalize_emit_row(out, OP_F64_NEG, a0, 0u32, 0u32, TY_F64) } else { a0 };
+    let c = if op == OP_F64_FMSUB { legalize_emit_row(out, OP_F64_NEG, c0, 0u32, 0u32, TY_F64) } else { c0 };
+    let p = legalize_emit_row(out, OP_F64_MUL, a, b, 0u32, TY_F64);
+    let s = legalize_emit_row(out, OP_F64_ADD, p, c, 0u32, TY_F64);
+    // Veltkamp split constant 2^27 + 1 = 134217729.0 (0x41A0_0000_0200_0000)
+    let split = legalize_emit_const(out, TY_F64, 0x41A0_0000_0200_0000u64);
+    let ca = legalize_emit_row(out, OP_F64_MUL, a, split, 0u32, TY_F64);
+    let ca_sub_a = legalize_emit_row(out, OP_F64_SUB, ca, a, 0u32, TY_F64);
+    let ah = legalize_emit_row(out, OP_F64_SUB, ca, ca_sub_a, 0u32, TY_F64);
+    let al = legalize_emit_row(out, OP_F64_SUB, a, ah, 0u32, TY_F64);
+    let cb = legalize_emit_row(out, OP_F64_MUL, b, split, 0u32, TY_F64);
+    let cb_sub_b = legalize_emit_row(out, OP_F64_SUB, cb, b, 0u32, TY_F64);
+    let bh = legalize_emit_row(out, OP_F64_SUB, cb, cb_sub_b, 0u32, TY_F64);
+    let bl = legalize_emit_row(out, OP_F64_SUB, b, bh, 0u32, TY_F64);
+    let ah_bh = legalize_emit_row(out, OP_F64_MUL, ah, bh, 0u32, TY_F64);
+    let t0 = legalize_emit_row(out, OP_F64_SUB, ah_bh, p, 0u32, TY_F64);
+    let ah_bl = legalize_emit_row(out, OP_F64_MUL, ah, bl, 0u32, TY_F64);
+    let t1 = legalize_emit_row(out, OP_F64_ADD, t0, ah_bl, 0u32, TY_F64);
+    let al_bh = legalize_emit_row(out, OP_F64_MUL, al, bh, 0u32, TY_F64);
+    let t2 = legalize_emit_row(out, OP_F64_ADD, t1, al_bh, 0u32, TY_F64);
+    let al_bl = legalize_emit_row(out, OP_F64_MUL, al, bl, 0u32, TY_F64);
+    let pe = legalize_emit_row(out, OP_F64_ADD, t2, al_bl, 0u32, TY_F64);
+    // TwoSum(p, c)
+    let v = legalize_emit_row(out, OP_F64_SUB, s, p, 0u32, TY_F64);
+    let s_sub_v = legalize_emit_row(out, OP_F64_SUB, s, v, 0u32, TY_F64);
+    let se1 = legalize_emit_row(out, OP_F64_SUB, p, s_sub_v, 0u32, TY_F64);
+    let se2 = legalize_emit_row(out, OP_F64_SUB, c, v, 0u32, TY_F64);
+    let se = legalize_emit_row(out, OP_F64_ADD, se1, se2, 0u32, TY_F64);
+    let err = legalize_emit_row(out, OP_F64_ADD, pe, se, 0u32, TY_F64);
+    let res_fin = legalize_emit_row(out, OP_F64_ADD, s, err, 0u32, TY_F64);
+    // Use Dekker-corrected sum iff err is finite (err - err == 0.0), else fall back to s (preserves Inf/NaN).
+    let err_diff = legalize_emit_row(out, OP_F64_SUB, err, err, 0u32, TY_F64);
+    let fzero = legalize_emit_const(out, TY_F64, 0u64);
+    let err_ok = legalize_emit_row(out, OP_F64_EQ, err_diff, fzero, 0u32, TY_BOOL);
+    let res0 = legalize_emit_select(out, err_ok, res_fin, s, TY_F64);
+    // Exact underflow-to-zero sign preservation: if a != 0 && b != 0 && p == 0.0 && c == 0.0,
+    // exact product a*b is nonzero with sign(p), so fma(a, b, +-0.0) rounds to p (preserving -0.0).
+    let a_nz = legalize_emit_row(out, OP_F64_NE, a, fzero, 0u32, TY_BOOL);
+    let b_nz = legalize_emit_row(out, OP_F64_NE, b, fzero, 0u32, TY_BOOL);
+    let p_z = legalize_emit_row(out, OP_F64_EQ, p, fzero, 0u32, TY_BOOL);
+    let c_z = legalize_emit_row(out, OP_F64_EQ, c, fzero, 0u32, TY_BOOL);
+    let u1 = legalize_emit_row(out, OP_I32_AND, a_nz, b_nz, 0u32, TY_BOOL);
+    let u2 = legalize_emit_row(out, OP_I32_AND, p_z, c_z, 0u32, TY_BOOL);
+    let underflow_z = legalize_emit_row(out, OP_I32_AND, u1, u2, 0u32, TY_BOOL);
+    let res = legalize_emit_select(out, underflow_z, p, res0, TY_F64);
+    out[res + 6u32] = TY_F64;
+    prove out[res + 6u32] == TY_F64
+    res
+}
+
+local fn legalize_reloc_row_words(out: Words, new_row: U32, mask: U32, remap: Words, old_end: U32) -> Unit {
+    var f = 1u32;
+    while f <= 6u32 {
+        invariant f >= 1u32 && f <= 7u32
+        decreases 7u32 - f
+        if (mask & (1u32 << f)) != 0u32 {
+            let v = out[new_row + f];
+            if v >= TAPE_FIRST_ROW && v < old_end && row_index(v) * TAPE_STRIDE == v {
+                let rv = remap[row_index(v)];
+                if rv != 0u32 { out[new_row + f] = rv; }
+            }
+        }
+        f = f + 1u32;
+    }
+}
+
+// Pre-plan SSA legalization: runs on full SSA tapes for both native and Wasm targets.
+// Currently legalizes:
+//   - `OP_I32_WRAP_I64` -> `OP_U32_LOW` (in-place, zero allocation)
+//   - `OP_MEM_STORE` of `TY_BOOL` missing explicit byte-width (in-place, zero allocation)
+//   - Explicit 3-operand FMA on non-HW-FMA targets (Wasm32, x86-64 baseline)
+//   - `OP_ATOMIC_LOAD/STORE/RMW/CAS` on Wasm32 (`LEGALIZE_FLAG_WASM`)
+fn ir_legalize_function(tape: Words, result_in: U32, target_flags: U32, dbg: Words) -> U32 {
+    let end = tape.length;
+    if end <= TAPE_FIRST_ROW { return result_in; }
+    let has_hw_fma = (target_flags & LEGALIZE_FLAG_HW_FMA) != 0u32;
+    let is_wasm = (target_flags & LEGALIZE_FLAG_WASM) != 0u32;
+    var need_rewrite = false;
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        let op = tape[r];
+        if op == OP_I32_WRAP_I64 {
+            tape[r] = OP_U32_LOW;
+        } else if op == OP_MEM_STORE {
+            let val = tape[r + 2];
+            if val >= TAPE_FIRST_ROW && val < end && tape[val + 6] == TY_BOOL && (tape[r + 4] & 15u32) == 0u32 {
+                tape[r + 4] = (tape[r + 4] & (U32_MAX ^ 15u32)) | 1u32;
+            }
+        } else if !need_rewrite && (legalize_row_needs_soft_fma(tape, r, has_hw_fma) || legalize_row_needs_wasm_atomic(tape, r, is_wasm)) {
+            need_rewrite = true;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !need_rewrite { return result_in; }
+
+    let n_rows = row_index(end);
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    let anchor_buf: Array<U32> = [];
+    let anchor = &anchor_buf;
+    let out_buf: Array<U32> = [];
+    let out = &out_buf;
+    append_zero_words(remap, n_rows + 1u32);
+    append_zero_words(anchor, n_rows + 1u32);
+    var hi = 0u32;
+    while hi < TAPE_FIRST_ROW {
+        invariant hi <= TAPE_FIRST_ROW
+        decreases TAPE_FIRST_ROW - hi
+        out.push(tape[hi]);
+        hi = hi + 1u32;
+    }
+    let reloc_rows_buf: Array<U32> = [];
+    let reloc_masks_buf: Array<U32> = [];
+    let reloc_rows = &reloc_rows_buf;
+    let reloc_masks = &reloc_masks_buf;
+
+    r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        let ri = row_index(r);
+        if legalize_row_needs_soft_fma(tape, r, has_hw_fma) {
+            let op = tape[r];
+            let a = remap[row_index(unalias(tape, tape[r + 1]))];
+            let b = remap[row_index(unalias(tape, tape[r + 2]))];
+            let c = remap[row_index(unalias(tape, tape[r + 3]))];
+            let res_row = if op >= OP_F64_FMADD {
+                legalize_emit_soft_fma_f64(out, op, a, b, c)
+            } else {
+                legalize_emit_soft_fma_f32(out, op, a, b, c)
+            };
+            remap[ri] = res_row;
+            anchor[ri] = res_row;
+        } else if legalize_row_needs_wasm_atomic(tape, r, is_wasm) {
+            let res_row = legalize_emit_wasm_atomic(tape, out, remap, r, end);
+            remap[ri] = res_row;
+            anchor[ri] = res_row;
+        } else {
+            let nr = out.length;
+            let mask = native_licm_reloc_mask(tape, r);
+            out.push(tape[r]);
+            out.push(tape[r + 1]);
+            out.push(tape[r + 2]);
+            out.push(tape[r + 3]);
+            out.push(tape[r + 4]);
+            out.push(tape[r + 5]);
+            out.push(tape[r + 6]);
+            remap[ri] = nr;
+            anchor[ri] = nr;
+            if mask != 0u32 {
+                reloc_rows.push(nr);
+                reloc_masks.push(mask);
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    let n_reloc = reloc_rows.length;
+    var k = 0u32;
+    while k < n_reloc {
+        invariant k <= n_reloc
+        decreases n_reloc - k
+        legalize_reloc_row_words(out, reloc_rows[k], reloc_masks[k], remap, end);
+        k = k + 1u32;
+    }
+    midend_remap_header(out, anchor, end);
+    let flags = MIDEND_FIN_UNALIAS_RES | (if (out[6] & TAPE_FLAG_CONTROL) != 0u32 { MIDEND_FIN_RELABEL_CTRL } else { 0u32 });
+    midend_finish_tape_rebuild(tape, out, remap, anchor, dbg, u32_pair(result_in, flags))
+}
+
+// Pre-demand hardware FMA legalization (runs right after pre-liveness compaction and right
+// before `demand()` in `plan_scalar.dew` on HW-FMA native targets: x86-64 v3, AArch64, RV64).
+// Converts explicit 3-operand `(a, b, c)` FMA rows into the backend tombstoned-mul form:
+//   mul_row: [OP_TOMBSTONE, a, b, 0, 0, 0, ty]
+//   fma_row: [OP_F*_FM*,    c, mul_row, 0, 0, 0, ty]
+fn ir_legalize_fma_for_hw(tape: Words, result_in: U32, dbg: Words) -> U32 {
+    let end = tape.length;
+    if end <= TAPE_FIRST_ROW { return result_in; }
+    var has_explicit = false;
+    var r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        if legalize_row_needs_hw_fma(tape, r) {
+            has_explicit = true;
+            break;
+        }
+        r = r + TAPE_STRIDE;
+    }
+    if !has_explicit { return result_in; }
+
+    let n_rows = row_index(end);
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    let anchor_buf: Array<U32> = [];
+    let anchor = &anchor_buf;
+    let out_buf: Array<U32> = [];
+    let out = &out_buf;
+    append_zero_words(remap, n_rows + 1u32);
+    append_zero_words(anchor, n_rows + 1u32);
+    var hi = 0u32;
+    while hi < TAPE_FIRST_ROW {
+        invariant hi <= TAPE_FIRST_ROW
+        decreases TAPE_FIRST_ROW - hi
+        out.push(tape[hi]);
+        hi = hi + 1u32;
+    }
+    let reloc_rows_buf: Array<U32> = [];
+    let reloc_masks_buf: Array<U32> = [];
+    let reloc_rows = &reloc_rows_buf;
+    let reloc_masks = &reloc_masks_buf;
+
+    r = TAPE_FIRST_ROW;
+    while end - r >= TAPE_STRIDE {
+        invariant r <= end
+        decreases end - r
+        let ri = row_index(r);
+        if legalize_row_needs_hw_fma(tape, r) {
+            let op = tape[r];
+            let a = remap[row_index(unalias(tape, tape[r + 1]))];
+            let b = remap[row_index(unalias(tape, tape[r + 2]))];
+            let c = remap[row_index(unalias(tape, tape[r + 3]))];
+            let ty = tape[r + 6];
+            let mul_row = legalize_emit_row(out, OP_TOMBSTONE, a, b, 0u32, ty);
+            let fma_row = legalize_emit_row(out, op, c, mul_row, 0u32, ty);
+            remap[ri] = fma_row;
+            anchor[ri] = fma_row;
+        } else {
+            let nr = out.length;
+            let mask = native_licm_reloc_mask(tape, r);
+            out.push(tape[r]);
+            out.push(tape[r + 1]);
+            out.push(tape[r + 2]);
+            out.push(tape[r + 3]);
+            out.push(tape[r + 4]);
+            out.push(tape[r + 5]);
+            out.push(tape[r + 6]);
+            remap[ri] = nr;
+            anchor[ri] = nr;
+            if mask != 0u32 {
+                reloc_rows.push(nr);
+                reloc_masks.push(mask);
+            }
+        }
+        r = r + TAPE_STRIDE;
+    }
+
+    let n_reloc = reloc_rows.length;
+    var k = 0u32;
+    while k < n_reloc {
+        invariant k <= n_reloc
+        decreases n_reloc - k
+        legalize_reloc_row_words(out, reloc_rows[k], reloc_masks[k], remap, end);
+        k = k + 1u32;
+    }
+    midend_remap_header(out, anchor, end);
+    let flags = MIDEND_FIN_UNALIAS_RES | (if (out[6] & TAPE_FLAG_CONTROL) != 0u32 { MIDEND_FIN_RELABEL_CTRL } else { 0u32 });
+    midend_finish_tape_rebuild(tape, out, remap, anchor, dbg, u32_pair(result_in, flags))
+}

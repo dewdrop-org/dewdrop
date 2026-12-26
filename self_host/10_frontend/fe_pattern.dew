@@ -1,0 +1,645 @@
+// Direct-to-SSA Shared Frontend Infrastructure — Layer 10:
+// Reusable flat pattern condition emitters, finite-domain enum/bool coverage
+// checker, interval sort-and-merge exhaustiveness/reachability verifier, and
+// compact 8-word arm descriptor table for Zig `switch`, K1 `match`/`is`, and
+// future frontends.
+//
+// Zero AST, zero recursion, zero scratch copies, every function <= 6 params.
+// Layer 10 purity: depends only on `00_schema/*` and earlier `10_frontend/*`.
+
+// ============================================================================
+// Pattern Verdict, Arm Descriptor & Flag Constants
+// ============================================================================
+
+// Exhaustiveness / reachability check results
+const FE_PAT_OK: U32 = 0u32
+const FE_PAT_NON_EXHAUSTIVE: U32 = 1u32
+const FE_PAT_UNREACHABLE: U32 = 2u32
+
+// Compact arm descriptor table layout (stride 8 words):
+//   [kind, lo_lo, lo_hi, hi_lo, hi_hi, body_s, body_e, flags]
+const FE_PAT_ARM_KIND: U32 = 0u32
+const FE_PAT_ARM_LO_LO: U32 = 1u32
+const FE_PAT_ARM_LO_HI: U32 = 2u32
+const FE_PAT_ARM_HI_LO: U32 = 3u32
+const FE_PAT_ARM_HI_HI: U32 = 4u32
+const FE_PAT_ARM_BODY_S: U32 = 5u32
+const FE_PAT_ARM_BODY_E: U32 = 6u32
+const FE_PAT_ARM_FLAGS: U32 = 7u32
+const FE_PAT_ARM_STRIDE: U32 = 8u32
+
+// Arm pattern kinds (`FE_PAT_KIND_*`)
+const FE_PAT_KIND_WILDCARD: U32 = 0u32
+const FE_PAT_KIND_INT_VAL: U32 = 1u32
+const FE_PAT_KIND_INT_RANGE: U32 = 2u32
+const FE_PAT_KIND_OPT_NULL: U32 = 3u32
+const FE_PAT_KIND_OPT_SOME: U32 = 4u32
+const FE_PAT_KIND_ENUM_TAG: U32 = 5u32
+
+// Arm and domain flags (`FE_PAT_FLAG_*`)
+const FE_PAT_FLAG_SIGNED: U32 = 1u32
+const FE_PAT_FLAG_HAS_GUARD: U32 = 2u32
+const FE_PAT_FLAG_OPEN_ENUM: U32 = 4u32
+const FE_PAT_FLAG_EXCLUSIVE_HI: U32 = 8u32
+
+// Interval scratch stride (4 words: `[lo_lo, lo_hi, hi_lo, hi_hi]`)
+const FE_PAT_IV_STRIDE: U32 = 4u32
+
+// ============================================================================
+// Domain Key & Order Helpers
+// ============================================================================
+
+local fn fe_pat_type_mask(bits: U32) -> U64 {
+    returns(m => (bits != 0u32 || m == 0u64) && (bits < 64u32 || m == U64_MAX))
+    if bits == 0u32 { return 0u64; }
+    if bits >= 64u32 { return U64_MAX; }
+    prove bits >= 1u32 && bits < 64u32
+    (1u64 << u64_from_u32(bits)) - 1u64
+}
+
+// Map a signed `bits`-wide two's-complement integer (`1..64`) into an
+// order-preserving unsigned key in `[0, (1 << bits) - 1]` (or `[0, U64_MAX]`).
+fn fe_pat_signed_key(val: U64, bits: U32) -> U64 {
+    returns(k => bits != 0u32 || k == 0u64)
+    if bits == 0u32 { return 0u64; }
+    if bits >= 64u32 { return val ^ U64_SIGN_BIT; }
+    prove bits >= 1u32 && bits < 64u32
+    let mask = (1u64 << u64_from_u32(bits)) - 1u64;
+    let sbit = 1u64 << u64_from_u32(bits - 1u32);
+    (val & mask) ^ sbit
+}
+
+// Biased unsigned domain upper bound for an integer of `bits` width (`0..64`).
+fn fe_pat_domain_max_key(bits: U32) -> U64 {
+    returns(m => (bits != 0u32 || m == 0u64) && (bits < 64u32 || m == U64_MAX))
+    if bits == 0u32 { return 0u64; }
+    if bits >= 64u32 { return U64_MAX; }
+    prove bits >= 1u32 && bits < 64u32
+    fe_pat_type_mask(bits)
+}
+
+local fn fe_pat_order_key(val: U64, bits: U32, is_signed: Bool) -> U64 {
+    if is_signed { return fe_pat_signed_key(val, bits); }
+    let mask = fe_pat_type_mask(bits);
+    let masked = val & mask;
+    prove masked <= mask
+    masked
+}
+
+// ============================================================================
+// Flat Range, Value, Optional & Enum Tag Match Condition Builders
+// ============================================================================
+
+// Emit `scrut == val` as a `TY_BOOL` SSA row with exact width handling.
+fn fe_pat_emit_int_eq_cond(tape: Words, scrut: U32, val: U64, dew_ty: U32) -> U32 {
+    let bits = fe_int_bits(dew_ty);
+    let eff_bits = if bits == 0u32 { 32u32 } else { bits };
+    prove eff_bits != 0u32
+    let wide = bits == 64u32;
+    let wval = wrap_int_value(dew_ty, val);
+    let mask = fe_pat_type_mask(eff_bits);
+
+    if scrut >= TAPE_FIRST_ROW && scrut < tape.length && tape[scrut] == OP_CONST {
+        let sv = constant_bits_at(tape, scrut) & mask;
+        let tv = wval & mask;
+        prove sv <= mask && tv <= mask
+        return constant_node(tape, TY_BOOL, if sv == tv { 1u64 } else { 0u64 });
+    }
+
+    if wide {
+        return value_node(tape, OP_I64_EQ, scrut, constant_node(tape, dew_ty, wval), TY_BOOL);
+    }
+    if bits == 8u32 || bits == 16u32 {
+        let sg = fe_is_signed_dew(dew_ty);
+        let cty = if sg { TY_I32 } else { TY_U32 };
+        let cval = if sg { wval } else { wval & mask };
+        return value_node(tape, OP_I32_EQ, scrut, constant_node(tape, cty, cval), TY_BOOL);
+    }
+    value_node(tape, OP_I32_EQ, scrut, constant_node(tape, dew_ty, wval), TY_BOOL)
+}
+
+// Emit a single unsigned range test `(x - lo) <=u (hi - lo)` for inclusive `[lo, hi]`.
+// Works identically for signed and unsigned 8/16/32/64-bit integer types via two's-complement
+// wrap-around arithmetic, with constant-folding and zero-lower-bound fast paths.
+fn fe_pat_emit_int_range_cond(tape: Words, scrut: U32, lo: U64, hi: U64, dew_ty: U32) -> U32 {
+    let raw_bits = fe_int_bits(dew_ty);
+    let bits = if raw_bits == 0u32 { 32u32 } else { raw_bits };
+    let wide = bits == 64u32;
+    let sg = fe_is_signed_dew(dew_ty);
+    let mask = fe_pat_type_mask(bits);
+
+    let klo = fe_pat_order_key(lo, bits, sg);
+    let khi = fe_pat_order_key(hi, bits, sg);
+    if klo > khi {
+        return constant_node(tape, TY_BOOL, 0u64);
+    }
+    if klo == khi {
+        return fe_pat_emit_int_eq_cond(tape, scrut, lo, dew_ty);
+    }
+
+    let span = khi - klo;
+    prove klo <= khi && klo != khi && bits != 0u32
+    if span == mask {
+        return constant_node(tape, TY_BOOL, 1u64);
+    }
+
+    let lo_masked = lo & mask;
+    if scrut >= TAPE_FIRST_ROW && scrut < tape.length && tape[scrut] == OP_CONST {
+        let sv = constant_bits_at(tape, scrut) & mask;
+        let diff_c = (sv - lo_masked) & mask;
+        return constant_node(tape, TY_BOOL, if diff_c <= span { 1u64 } else { 0u64 });
+    }
+
+    // Unsigned lower bound == 0: single `scrut <=u hi` comparison without subtraction
+    if !sg && lo_masked == 0u64 {
+        if wide {
+            return value_node(tape, OP_I64_LE_U, scrut, constant_node(tape, TY_U64, span), TY_BOOL);
+        }
+        let sc_u = if bits < 32u32 {
+            value_node(tape, OP_I32_AND, scrut, constant_node(tape, TY_U32, mask), TY_U32)
+        } else {
+            scrut
+        };
+        return value_node(tape, OP_I32_LE_U, sc_u, constant_node(tape, TY_U32, span), TY_BOOL);
+    }
+
+    if wide {
+        let diff = value_node(tape, OP_I64_SUB, scrut, constant_node(tape, TY_U64, lo_masked), TY_U64);
+        return value_node(tape, OP_I64_LE_U, diff, constant_node(tape, TY_U64, span), TY_BOOL);
+    }
+
+    let diff0 = value_node(tape, OP_I32_SUB, scrut, constant_node(tape, TY_U32, lo_masked), TY_U32);
+    let diff = if bits < 32u32 {
+        value_node(tape, OP_I32_AND, diff0, constant_node(tape, TY_U32, mask), TY_U32)
+    } else {
+        diff0
+    };
+    value_node(tape, OP_I32_LE_U, diff, constant_node(tape, TY_U32, span), TY_BOOL)
+}
+
+// Niche-aware optional null check (`?T == null` / `:none`).
+fn fe_pat_emit_opt_is_null(tape: Words, module: Words, opt_ty: U32, scrut: U32) -> U32 {
+    let niche = fe_ty_extra(module, opt_ty) & FE_OPT_FLAG_NICHE_NULL;
+    prove niche <= FE_OPT_FLAG_NICHE_NULL
+    if fe_ty_kind(module, opt_ty) == FETK_OPT && niche != 0u32 {
+        let dty = fe_ty_dew(module, opt_ty);
+        let eq_op = if fe_ptr_size(module) == 8u32 { OP_I64_EQ } else { OP_I32_EQ };
+        return value_node(tape, eq_op, scrut, constant_node(tape, dty, 0u64), TY_BOOL);
+    }
+    let tag = fe_emit_enum_tag(tape, module, opt_ty, scrut);
+    value_node(tape, OP_I32_EQ, tag, constant_node(tape, TY_U32, 0u64), TY_BOOL)
+}
+
+// Emit discriminant tag equality `tag(scrut) == tag_val` for enums, error unions,
+// optionals, and tagged unions.
+fn fe_pat_emit_tag_eq(tape: Words, module: Words, enum_ty: U32, scrut: U32, tag_val: U32) -> U32 {
+    let niche = fe_ty_extra(module, enum_ty) & FE_OPT_FLAG_NICHE_NULL;
+    prove niche <= FE_OPT_FLAG_NICHE_NULL
+    if fe_ty_kind(module, enum_ty) == FETK_OPT && niche != 0u32 {
+        let is_null = fe_pat_emit_opt_is_null(tape, module, enum_ty, scrut);
+        if tag_val == 0u32 { return is_null; }
+        if tag_val == 1u32 { return value_node(tape, OP_I32_EQZ, is_null, 0u32, TY_BOOL); }
+        return constant_node(tape, TY_BOOL, 0u64);
+    }
+    let tag = fe_emit_enum_tag(tape, module, enum_ty, scrut);
+    value_node(tape, OP_I32_EQ, tag, constant_node(tape, TY_U32, u64_from_u32(tag_val)), TY_BOOL)
+}
+
+// ============================================================================
+// Finite-Domain Enum / Bool Bitset Coverage Checker
+// ============================================================================
+
+// Set `variant_idx` in `mask_words` (growing as needed).
+// Returns `true` if `variant_idx` was already marked seen (duplicate pattern).
+fn fe_pat_bitset_set(mask_words: Words, variant_idx: U32) -> Bool {
+    let word = variant_idx >> 5u32;
+    let target = word + 1u32;
+    let bit = 1u32 << (variant_idx & 31u32);
+    var cur_len = mask_words.length;
+    while cur_len < target {
+        decreases target - cur_len
+        mask_words.push(0u32);
+        cur_len = cur_len + 1u32;
+    }
+    let already = (mask_words[word] & bit) != 0u32;
+    mask_words[word] = mask_words[word] | bit;
+    already
+}
+
+// Verify coverage of a finite discrete domain (`n_variants` enums, tagged unions, bools).
+// - Closed domain (`!is_open`): full coverage without wildcard -> `FE_PAT_OK`, full coverage
+//   with wildcard -> `FE_PAT_UNREACHABLE`, partial without wildcard -> `FE_PAT_NON_EXHAUSTIVE`.
+// - Open/partial enum (`is_open`): wildcard is always required and always reachable.
+fn fe_pat_check_enum_coverage(
+    n_variants: U32,
+    is_open: Bool,
+    seen_mask_words: Words,
+    has_wildcard: Bool
+) -> U32 {
+    returns(res => res <= FE_PAT_UNREACHABLE)
+    if is_open {
+        return if has_wildcard { FE_PAT_OK } else { FE_PAT_NON_EXHAUSTIVE };
+    }
+    if n_variants == 0u32 {
+        return if has_wildcard { FE_PAT_UNREACHABLE } else { FE_PAT_OK };
+    }
+    var covered = 0u32;
+    var i = 0u32;
+    while i < n_variants {
+        invariant i <= n_variants
+        decreases n_variants - i
+        let w = i >> 5u32;
+        if w < seen_mask_words.length {
+            if (seen_mask_words[w] & (1u32 << (i & 31u32))) != 0u32 {
+                covered = covered + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    if covered == n_variants {
+        return if has_wildcard { FE_PAT_UNREACHABLE } else { FE_PAT_OK };
+    }
+    if has_wildcard { FE_PAT_OK } else { FE_PAT_NON_EXHAUSTIVE }
+}
+
+// ============================================================================
+// Integer Interval Sort & Merge Exhaustiveness Checker (Iterative O(N log N))
+// ============================================================================
+
+local fn fe_pat_iv_lo(buf: Words, idx: U32) -> U64 {
+    let b = idx * FE_PAT_IV_STRIDE;
+    let lo = buf[b];
+    let hi = buf[b + 1u32];
+    let out = u32_pair(lo, hi);
+    prove u32_low(out) == lo && u32_high(out) == hi
+    out
+}
+
+local fn fe_pat_iv_hi(buf: Words, idx: U32) -> U64 {
+    let b = idx * FE_PAT_IV_STRIDE;
+    let lo = buf[b + 2u32];
+    let hi = buf[b + 3u32];
+    let out = u32_pair(lo, hi);
+    prove u32_low(out) == lo && u32_high(out) == hi
+    out
+}
+
+local fn fe_pat_iv_gt(buf: Words, a: U32, b: U32) -> Bool {
+    let alo = fe_pat_iv_lo(buf, a);
+    let blo = fe_pat_iv_lo(buf, b);
+    if alo != blo { return alo > blo; }
+    prove alo == blo
+    fe_pat_iv_hi(buf, a) > fe_pat_iv_hi(buf, b)
+}
+
+local fn fe_pat_iv_swap(buf: Words, a: U32, b: U32) -> Unit {
+    if a == b { return; }
+    prove a != b
+    let ba = a * FE_PAT_IV_STRIDE;
+    let bb = b * FE_PAT_IV_STRIDE;
+    let t0 = buf[ba];
+    let t1 = buf[ba + 1u32];
+    let t2 = buf[ba + 2u32];
+    let t3 = buf[ba + 3u32];
+    buf[ba] = buf[bb];
+    buf[ba + 1u32] = buf[bb + 1u32];
+    buf[ba + 2u32] = buf[bb + 2u32];
+    buf[ba + 3u32] = buf[bb + 3u32];
+    buf[bb] = t0;
+    buf[bb + 1u32] = t1;
+    buf[bb + 2u32] = t2;
+    buf[bb + 3u32] = t3;
+    prove buf[bb] == t0 && buf[bb + 3u32] == t3
+}
+
+local fn fe_pat_iv_sift_down(buf: Words, start: U32, count: U32) -> Unit {
+    var root = start;
+    var steps = 0u32;
+    while steps < count {
+        invariant steps <= count
+        decreases count - steps
+        steps = steps + 1u32;
+        if root >= count / 2u32 { break; }
+        let left = root * 2u32 + 1u32;
+        if left >= count { break; }
+        var largest = root;
+        if fe_pat_iv_gt(buf, left, largest) { largest = left; }
+        let right = left + 1u32;
+        if right < count && fe_pat_iv_gt(buf, right, largest) { largest = right; }
+        if largest == root { break; }
+        fe_pat_iv_swap(buf, root, largest);
+        root = largest;
+    }
+}
+
+// Iterative zero-recursion O(N log N) heapsort on `[lo_lo, lo_hi, hi_lo, hi_hi]` intervals.
+local fn fe_pat_iv_sort(buf: Words, n: U32) -> Unit {
+    if n <= 1u32 { return; }
+    var i = n / 2u32;
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        fe_pat_iv_sift_down(buf, i, n);
+    }
+    var end = n;
+    while end > 1u32 {
+        decreases end
+        end = end - 1u32;
+        fe_pat_iv_swap(buf, 0u32, end);
+        fe_pat_iv_sift_down(buf, 0u32, end);
+    }
+}
+
+// Sort & merge inclusive unsigned `U64` intervals `[lo, hi]` (4 words each in
+// `intervals_lo_hi`) over `[domain_lo, domain_hi]` to verify full coverage AND
+// flag overlapping, duplicate, out-of-domain, or dead-wildcard arms.
+fn fe_pat_check_int_intervals(
+    intervals_lo_hi: Words,
+    domain_lo: U64,
+    domain_hi: U64,
+    has_wildcard: Bool
+) -> U32 {
+    returns(res => res <= FE_PAT_UNREACHABLE)
+    let raw_n = intervals_lo_hi.length / FE_PAT_IV_STRIDE;
+    if domain_lo > domain_hi {
+        return if raw_n > 0u32 || has_wildcard { FE_PAT_UNREACHABLE } else { FE_PAT_OK };
+    }
+    if raw_n == 0u32 {
+        return if has_wildcard { FE_PAT_OK } else { FE_PAT_NON_EXHAUSTIVE };
+    }
+
+    let work_buf: Array<U32> = [];
+    let work = &work_buf;
+    var has_unreachable = false;
+    var i = 0u32;
+    while i < raw_n {
+        invariant i <= raw_n
+        decreases raw_n - i
+        let b = i * FE_PAT_IV_STRIDE;
+        var lo = u32_pair(intervals_lo_hi[b], intervals_lo_hi[b + 1u32]);
+        var hi = u32_pair(intervals_lo_hi[b + 2u32], intervals_lo_hi[b + 3u32]);
+        if lo > hi || hi < domain_lo || lo > domain_hi {
+            has_unreachable = true;
+            i = i + 1u32;
+            continue;
+        }
+        if lo < domain_lo { lo = domain_lo; }
+        if hi > domain_hi { hi = domain_hi; }
+        work.push(u32_low(lo));
+        work.push(u32_high(lo));
+        work.push(u32_low(hi));
+        work.push(u32_high(hi));
+        i = i + 1u32;
+    }
+
+    let n = work.length / FE_PAT_IV_STRIDE;
+    if n == 0u32 {
+        return if has_unreachable { FE_PAT_UNREACHABLE } else if has_wildcard { FE_PAT_OK } else { FE_PAT_NON_EXHAUSTIVE };
+    }
+
+    fe_pat_iv_sort(work, n);
+
+    var cur_lo = fe_pat_iv_lo(work, 0u32);
+    var cur_hi = fe_pat_iv_hi(work, 0u32);
+    var has_gap = cur_lo > domain_lo;
+    var k = 1u32;
+    while k < n {
+        invariant k <= n
+        decreases n - k
+        let nlo = fe_pat_iv_lo(work, k);
+        let nhi = fe_pat_iv_hi(work, k);
+        if nlo <= cur_hi {
+            has_unreachable = true;
+            if nhi > cur_hi { cur_hi = nhi; }
+        } else if cur_hi < U64_MAX && nlo == cur_hi + 1u64 {
+            cur_hi = nhi;
+        } else {
+            has_gap = true;
+            cur_lo = nlo;
+            cur_hi = nhi;
+        }
+        k = k + 1u32;
+    }
+    if cur_hi < domain_hi {
+        has_gap = true;
+    }
+
+    if has_unreachable { return FE_PAT_UNREACHABLE; }
+    if !has_gap {
+        return if has_wildcard { FE_PAT_UNREACHABLE } else { FE_PAT_OK };
+    }
+    if has_wildcard { FE_PAT_OK } else { FE_PAT_NON_EXHAUSTIVE }
+}
+
+// ============================================================================
+// Compact Reusable Arm Descriptor Table (`fe_pat_arm_table_*`)
+// ============================================================================
+
+// Append an arm descriptor `[kind, lo_lo, lo_hi, hi_lo, hi_hi, body_s, body_e, flags]`.
+// `kind_flags` packs `u32_pair(kind, flags)`.
+// Returns the 0-based arm index.
+fn fe_pat_arm_table_push(
+    arms: Words,
+    kind_flags: U64,
+    lo_val: U64,
+    hi_val: U64,
+    body_span: U64
+) -> U32 {
+    let kind = u32_low(kind_flags);
+    let flags = u32_high(kind_flags);
+    let lo_lo = u32_low(lo_val);
+    let lo_hi = u32_high(lo_val);
+    let hi_lo = u32_low(hi_val);
+    let hi_hi = u32_high(hi_val);
+    let body_s = u32_low(body_span);
+    let body_e = u32_high(body_span);
+    let before = arms.length;
+    let idx = before >> 3u32;
+    prove idx <= before
+    arms.push(kind);   // FE_PAT_ARM_KIND
+    arms.push(lo_lo);  // FE_PAT_ARM_LO_LO
+    arms.push(lo_hi);  // FE_PAT_ARM_LO_HI
+    arms.push(hi_lo);  // FE_PAT_ARM_HI_LO
+    arms.push(hi_hi);  // FE_PAT_ARM_HI_HI
+    arms.push(body_s); // FE_PAT_ARM_BODY_S
+    arms.push(body_e); // FE_PAT_ARM_BODY_E
+    arms.push(flags);  // FE_PAT_ARM_FLAGS
+    idx
+}
+
+fn fe_pat_arm_count(arms: Words) -> U32 {
+    returns(c => c <= arms.length)
+    arms.length >> 3u32
+}
+
+fn fe_pat_arm_kind(arms: Words, idx: U32) -> U32 {
+    let b = idx * FE_PAT_ARM_STRIDE;
+    let end = b + FE_PAT_ARM_STRIDE;
+    if end > arms.length { return FE_PAT_KIND_WILDCARD; }
+    prove end <= arms.length
+    arms[b + FE_PAT_ARM_KIND]
+}
+
+fn fe_pat_arm_lo(arms: Words, idx: U32) -> U64 {
+    let b = idx * FE_PAT_ARM_STRIDE;
+    let end = b + FE_PAT_ARM_STRIDE;
+    if end > arms.length { return 0u64; }
+    prove end <= arms.length
+    u32_pair(arms[b + FE_PAT_ARM_LO_LO], arms[b + FE_PAT_ARM_LO_HI])
+}
+
+fn fe_pat_arm_hi(arms: Words, idx: U32) -> U64 {
+    let b = idx * FE_PAT_ARM_STRIDE;
+    let end = b + FE_PAT_ARM_STRIDE;
+    if end > arms.length { return 0u64; }
+    prove end <= arms.length
+    u32_pair(arms[b + FE_PAT_ARM_HI_LO], arms[b + FE_PAT_ARM_HI_HI])
+}
+
+fn fe_pat_arm_body(arms: Words, idx: U32) -> U64 {
+    let b = idx * FE_PAT_ARM_STRIDE;
+    let end = b + FE_PAT_ARM_STRIDE;
+    if end > arms.length { return 0u64; }
+    prove end <= arms.length
+    u32_pair(arms[b + FE_PAT_ARM_BODY_S], arms[b + FE_PAT_ARM_BODY_E])
+}
+
+fn fe_pat_arm_flags(arms: Words, idx: U32) -> U32 {
+    let b = idx * FE_PAT_ARM_STRIDE;
+    let end = b + FE_PAT_ARM_STRIDE;
+    if end > arms.length { return 0u32; }
+    prove end <= arms.length
+    arms[b + FE_PAT_ARM_FLAGS]
+}
+
+// Check exhaustiveness and reachability of a full arm descriptor table over
+// `[domain_lo, domain_hi]` with `domain_flags` (`FE_PAT_FLAG_SIGNED`, `FE_PAT_FLAG_OPEN_ENUM`).
+// - Any arm following an unguarded wildcard is `FE_PAT_UNREACHABLE`.
+// - Guarded arms (`FE_PAT_FLAG_HAS_GUARD`) do not contribute to exhaustiveness.
+// - Duplicate / overlapping unguarded arms or dead wildcards return `FE_PAT_UNREACHABLE`.
+// - Missing domain coverage without an unguarded wildcard returns `FE_PAT_NON_EXHAUSTIVE`.
+fn fe_pat_arm_table_check(
+    arms: Words,
+    domain_lo: U64,
+    domain_hi: U64,
+    domain_flags: U32
+) -> U32 {
+    returns(res => res <= FE_PAT_UNREACHABLE)
+    let n = arms.length / FE_PAT_ARM_STRIDE;
+    let is_signed = (domain_flags & FE_PAT_FLAG_SIGNED) != 0u32;
+    let is_open = (domain_flags & FE_PAT_FLAG_OPEN_ENUM) != 0u32;
+    let eff_dlo = if is_signed { domain_lo ^ U64_SIGN_BIT } else { domain_lo };
+    let eff_dhi = if is_signed { domain_hi ^ U64_SIGN_BIT } else { domain_hi };
+
+    let iv_buf: Array<U32> = [];
+    let ivs = &iv_buf;
+    var has_wild = false;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if has_wild { return FE_PAT_UNREACHABLE; }
+        let b = i * FE_PAT_ARM_STRIDE;
+        let kind = arms[b + FE_PAT_ARM_KIND];
+        let aflags = arms[b + FE_PAT_ARM_FLAGS];
+        let guarded = (aflags & FE_PAT_FLAG_HAS_GUARD) != 0u32;
+
+        if kind == FE_PAT_KIND_WILDCARD {
+            if !guarded { has_wild = true; }
+            i = i + 1u32;
+            continue;
+        }
+        if guarded {
+            i = i + 1u32;
+            continue;
+        }
+
+        var lo = 0u64;
+        var hi = 0u64;
+        if kind == FE_PAT_KIND_OPT_NULL {
+            lo = 0u64;
+            hi = 0u64;
+        } else if kind == FE_PAT_KIND_OPT_SOME {
+            lo = 1u64;
+            hi = 1u64;
+        } else if kind == FE_PAT_KIND_INT_VAL || kind == FE_PAT_KIND_ENUM_TAG {
+            let raw = u32_pair(arms[b + FE_PAT_ARM_LO_LO], arms[b + FE_PAT_ARM_LO_HI]);
+            lo = if is_signed { raw ^ U64_SIGN_BIT } else { raw };
+            hi = lo;
+        } else {
+            let rlo = u32_pair(arms[b + FE_PAT_ARM_LO_LO], arms[b + FE_PAT_ARM_LO_HI]);
+            let rhi = u32_pair(arms[b + FE_PAT_ARM_HI_LO], arms[b + FE_PAT_ARM_HI_HI]);
+            lo = if is_signed { rlo ^ U64_SIGN_BIT } else { rlo };
+            hi = if is_signed { rhi ^ U64_SIGN_BIT } else { rhi };
+            if (aflags & FE_PAT_FLAG_EXCLUSIVE_HI) != 0u32 {
+                if hi <= lo { return FE_PAT_UNREACHABLE; }
+                hi = hi - 1u64;
+            }
+        }
+        ivs.push(u32_low(lo));
+        ivs.push(u32_high(lo));
+        ivs.push(u32_low(hi));
+        ivs.push(u32_high(hi));
+        i = i + 1u32;
+    }
+
+    if is_open {
+        // Open/partial enums require a wildcard and never mark the wildcard dead,
+        // while still rejecting duplicate or out-of-range variant intervals.
+        if !has_wild { return FE_PAT_NON_EXHAUSTIVE; }
+        let check_no_wild = fe_pat_check_int_intervals(ivs, eff_dlo, eff_dhi, false);
+        return if check_no_wild == FE_PAT_UNREACHABLE { FE_PAT_UNREACHABLE } else { FE_PAT_OK };
+    }
+    fe_pat_check_int_intervals(ivs, eff_dlo, eff_dhi, has_wild)
+}
+
+// Emit the `TY_BOOL` match condition for arm `idx` in `arms` against
+// `scrut_pair = u32_pair(scrut_row, scrut_fe_ty)`.
+fn fe_pat_emit_arm_cond(
+    tape: Words,
+    module: Words,
+    arms: Words,
+    idx: U32,
+    scrut_pair: U64
+) -> U32 {
+    let b = idx * FE_PAT_ARM_STRIDE;
+    let end = b + FE_PAT_ARM_STRIDE;
+    if end > arms.length {
+        return constant_node(tape, TY_BOOL, 0u64);
+    }
+    prove end <= arms.length
+    let kind = arms[b + FE_PAT_ARM_KIND];
+    let aflags = arms[b + FE_PAT_ARM_FLAGS];
+    let scrut = u32_low(scrut_pair);
+    let scrut_ty = u32_high(scrut_pair);
+    let dew_ty = fe_ty_dew(module, scrut_ty);
+
+    if kind == FE_PAT_KIND_WILDCARD {
+        return constant_node(tape, TY_BOOL, 1u64);
+    }
+    if kind == FE_PAT_KIND_OPT_NULL {
+        return fe_pat_emit_opt_is_null(tape, module, scrut_ty, scrut);
+    }
+    if kind == FE_PAT_KIND_OPT_SOME {
+        let is_null = fe_pat_emit_opt_is_null(tape, module, scrut_ty, scrut);
+        return value_node(tape, OP_I32_EQZ, is_null, 0u32, TY_BOOL);
+    }
+    if kind == FE_PAT_KIND_ENUM_TAG {
+        let tag_val = arms[b + FE_PAT_ARM_LO_LO];
+        return fe_pat_emit_tag_eq(tape, module, scrut_ty, scrut, tag_val);
+    }
+    let lo = u32_pair(arms[b + FE_PAT_ARM_LO_LO], arms[b + FE_PAT_ARM_LO_HI]);
+    if kind == FE_PAT_KIND_INT_VAL {
+        return fe_pat_emit_int_eq_cond(tape, scrut, lo, dew_ty);
+    }
+    var hi = u32_pair(arms[b + FE_PAT_ARM_HI_LO], arms[b + FE_PAT_ARM_HI_HI]);
+    if (aflags & FE_PAT_FLAG_EXCLUSIVE_HI) != 0u32 {
+        let bits = fe_int_bits(dew_ty);
+        let sg = fe_is_signed_dew(dew_ty);
+        let klo = fe_pat_order_key(lo, if bits == 0u32 { 32u32 } else { bits }, sg);
+        let khi = fe_pat_order_key(hi, if bits == 0u32 { 32u32 } else { bits }, sg);
+        if khi <= klo { return constant_node(tape, TY_BOOL, 0u64); }
+        hi = hi - 1u64;
+    }
+    fe_pat_emit_int_range_cond(tape, scrut, lo, hi, dew_ty)
+}

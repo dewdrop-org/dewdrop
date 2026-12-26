@@ -758,6 +758,18 @@ check-lean: dew
 check-lean-smoke: dew
     {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --smoke
 
+# Verify the zero-AST direct-to-SSA state-machine K1 frontend (`fixtures/k1/`).
+check-k1: dew
+    {{ quote(PYTHON) }} scripts/check_k1.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
+
+# Verify the zero-AST direct-to-SSA state-machine Zig frontend (`fixtures/zig/`) across 4 targets.
+check-zig: self-host dewlink
+    {{ quote(PYTHON) }} scripts/check_zig.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
+
+# Verify DewIR capability flags, legalization pass, and 4-target parity (x86_64, wasm32, aarch64, riscv64).
+check-dewir-parity: self-host dewlink
+    {{ quote(PYTHON) }} scripts/check_dewir_parity.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
+
 # Formally verify all 99 self_host/ compiler modules with `--prove-strict` across x86_64 and wasm32.
 check-self-host-prove: self-host
     {{ quote(PYTHON) }} scripts/check_formal_verification.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --self-host-only
@@ -981,7 +993,7 @@ ci-bootstrap-self-host:
     if command -v zig >/dev/null 2>&1; then echo "zig must not be installed" >&2; exit 1; fi
     if command -v goose >/dev/null 2>&1; then echo "goose must not be installed" >&2; exit 1; fi
     test ! -e build/dewdrop-dew && test ! -e build/cache
-    test -z "$(git ls-files '*.zig' ':!benchmarks/zig/**')"
+    test -z "$(git ls-files '*.zig' ':!benchmarks/zig/**' ':!fixtures/zig/**')"
     sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
     exec_log="${RUNNER_TEMP:-$PWD/build}/dew-exec.log"
     strace -f -e trace=execve -o "$exec_log" env DEW_SEED_COMPILER="$PWD/build/seed/dewdrop" {{ quote(just_executable()) }} self-host

@@ -1,0 +1,363 @@
+// Direct-to-SSA Shared Frontend Infrastructure — Layer 10:
+// Flat, order-independent declaration dependency graph stored inside
+// `MOD_INFO_FE_STATE` (`FES_DG_BUCKETS`, 512-bucket hash table, 12-word `FEDN_*` records).
+//
+// Zero AST, zero recursion: demand-driven resolution uses an explicit caller-owned
+// `[node_id, stage]` work stack (`stk: Words`) with deterministic cycle detection.
+// Layer 10 purity: depends only on `00_schema/*` and earlier `10_frontend/*`.
+
+// ============================================================================
+// Declaration Graph Record Layout (`FEDN_*`, 12 words in `module`)
+// ============================================================================
+
+const FEDN_NEXT_HASH: U32 = 0u32
+const FEDN_KIND: U32 = 1u32
+const FEDN_STATE: U32 = 2u32
+const FEDN_SCOPE_HASH: U32 = 3u32
+const FEDN_NAME_S: U32 = 4u32
+const FEDN_NAME_E: U32 = 5u32
+const FEDN_SPAN_S: U32 = 6u32
+const FEDN_SPAN_E: U32 = 7u32
+const FEDN_MOD_ROW: U32 = 8u32
+const FEDN_FE_TY: U32 = 9u32
+const FEDN_VAL_LO: U32 = 10u32
+const FEDN_VAL_HI: U32 = 11u32
+const FEDN_WORDS: U32 = 12u32
+
+// Declaration kinds (`FEDK_*`) & bitmasks (`FEDK_MASK_*`)
+const FEDK_TYPE: U32 = 1u32
+const FEDK_CONST: U32 = 2u32
+const FEDK_VAR: U32 = 3u32
+const FEDK_FN: U32 = 4u32
+const FEDK_META: U32 = 5u32
+const FEDK_USING: U32 = 6u32
+const FEDK_TEST: U32 = 7u32
+
+const FEDK_MASK_TYPE: U32 = 2u32        // 1 << FEDK_TYPE
+const FEDK_MASK_CONST: U32 = 4u32       // 1 << FEDK_CONST
+const FEDK_MASK_VAR: U32 = 8u32         // 1 << FEDK_VAR
+const FEDK_MASK_FN: U32 = 16u32         // 1 << FEDK_FN
+const FEDK_MASK_META: U32 = 32u32       // 1 << FEDK_META
+const FEDK_MASK_USING: U32 = 64u32      // 1 << FEDK_USING
+const FEDK_MASK_TEST: U32 = 128u32      // 1 << FEDK_TEST
+const FEDK_MASK_ANY: U32 = 0xFFFF_FFFFu32
+
+// Resolution states (`FEDS_*`)
+const FEDS_UNVISITED: U32 = 0u32
+const FEDS_IN_PROGRESS: U32 = 1u32
+const FEDS_RESOLVED: U32 = 2u32
+const FEDS_ERROR: U32 = 3u32
+
+// Demand results (`FE_DG_*`)
+const FE_DG_READY: U32 = 0u32
+const FE_DG_NEED_RESOLVE: U32 = 1u32
+const FE_DG_CYCLE: U32 = 2u32
+const FE_DG_ERR: U32 = 3u32
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+local fn fe_dg_bucket(scope_hash: U32, ns: U32, ne: U32) -> U32 {
+    returns(b => b <= FES_DG_BUCKET_MASK)
+    let nh = fe_span_hash(ns, ne);
+    let h = (scope_hash ^ nh) * 16777619u32;
+    (h ^ (h >> 16u32) ^ (h >> 9u32)) & FES_DG_BUCKET_MASK
+}
+
+local fn fe_dg_valid(module: Words, node_id: U32) -> Bool {
+    returns(ok => !ok || node_id != 0u32)
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return false; }
+    prove node_id != 0u32 && end <= module.length
+    true
+}
+
+local fn fe_dg_kind_matches(kind: U32, kind_mask: U32) -> Bool {
+    returns(ok => kind_mask != 0u32 || ok)
+    if kind_mask == 0u32 || kind_mask == FEDK_MASK_ANY { return true; }
+    if kind >= 32u32 { return false; }
+    prove kind < 32u32
+    (kind_mask & (1u32 << kind)) != 0u32
+}
+
+fn fe_dg_kind_bit(kind: U32) -> U32 {
+    returns(b => kind < 32u32 || b == 0u32)
+    if kind >= 32u32 { return 0u32; }
+    prove kind < 32u32
+    1u32 << kind
+}
+
+// ============================================================================
+// Registration & Lookup (`fe_dg_register`, `fe_dg_lookup`)
+// ============================================================================
+
+// Register a declaration node in the flat 512-bucket hash graph.
+// `kind_scope` packs `u32_pair(kind, scope_hash)`.
+// `name_span` packs `u32_pair(name_s, name_e)`.
+// `body_span` packs `u32_pair(span_s, span_e)`.
+// Returns the node's `module` offset (`node_id > 0`), or `0` on failure.
+fn fe_dg_register(
+    module: Words,
+    kind_scope: U64,
+    name_span: U64,
+    body_span: U64,
+    mod_row: U32
+) -> U32 {
+    let base = fe_state_ensure(module);
+    let base_end = base + FES_WORDS;
+    if base == 0u32 || base_end > module.length { return 0u32; }
+    let buckets = module[base + FES_DG_BUCKETS];
+    let bkt_end = buckets + FES_DG_BUCKET_COUNT;
+    if buckets == 0u32 || bkt_end > module.length { return 0u32; }
+    prove base != 0u32 && base_end <= module.length && buckets != 0u32 && bkt_end <= module.length
+
+    let kind = u32_low(kind_scope);
+    let scope_hash = u32_high(kind_scope);
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let bs = u32_low(body_span);
+    let be = u32_high(body_span);
+    let bkt = fe_dg_bucket(scope_hash, ns, ne);
+    let prev = module[buckets + bkt];
+
+    let node_id = module.length;
+    module.push(prev);          // FEDN_NEXT_HASH
+    module.push(kind);          // FEDN_KIND
+    module.push(FEDS_UNVISITED); // FEDN_STATE
+    module.push(scope_hash);    // FEDN_SCOPE_HASH
+    module.push(ns);            // FEDN_NAME_S
+    module.push(ne);            // FEDN_NAME_E
+    module.push(bs);            // FEDN_SPAN_S
+    module.push(be);            // FEDN_SPAN_E
+    module.push(mod_row);       // FEDN_MOD_ROW
+    module.push(0u32);          // FEDN_FE_TY
+    module.push(0u32);          // FEDN_VAL_LO
+    module.push(0u32);          // FEDN_VAL_HI
+
+    module[buckets + bkt] = node_id;
+    module[base + FES_DG_HEAD] = node_id;
+    module[base + FES_DG_COUNT] = module[base + FES_DG_COUNT] + 1u32;
+    node_id
+}
+
+// Look up a declaration by `(scope_hash, name_span, kind_mask)` in O(1) expected time.
+// `kind_mask == 0` or `FEDK_MASK_ANY` matches any `FEDK_*`; otherwise bit `1 << kind` is tested.
+// Returns `node_id` or `0` if not found.
+fn fe_dg_lookup(module: Words, scope_hash: U32, name_span: U64, kind_mask: U32) -> U32 {
+    let base = fe_state_base(module);
+    if base == 0u32 || base + FES_WORDS > module.length { return 0u32; }
+    let buckets = module[base + FES_DG_BUCKETS];
+    if buckets == 0u32 || buckets + FES_DG_BUCKET_COUNT > module.length { return 0u32; }
+
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let bkt = fe_dg_bucket(scope_hash, ns, ne);
+    var cur = module[buckets + bkt];
+    var rem = module[base + FES_DG_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        if !fe_dg_valid(module, cur) { break; }
+        if module[cur + FEDN_SCOPE_HASH] == scope_hash &&
+            fe_dg_kind_matches(module[cur + FEDN_KIND], kind_mask) &&
+            fe_span_eq(module[cur + FEDN_NAME_S], module[cur + FEDN_NAME_E], ns, ne) {
+            return cur;
+        }
+        cur = module[cur + FEDN_NEXT_HASH];
+        rem = rem - 1u32;
+    }
+    0u32
+}
+
+// ============================================================================
+// Iterative Demand-Driven Resolution (`fe_dg_demand`, `fe_dg_finish`, `fe_dg_fail`)
+// ============================================================================
+
+// Demand resolution of `node_id` without recursion:
+// - `FE_DG_READY`: already resolved (`fe_dg_ty` / `fe_dg_val` populated).
+// - `FE_DG_NEED_RESOLVE`: marked `FEDS_IN_PROGRESS` and `[node_id, 0]` pushed onto `stk`.
+// - `FE_DG_CYCLE`: already `FEDS_IN_PROGRESS` on active resolution stack.
+// - `FE_DG_ERR`: invalid node or previously failed (`FEDS_ERROR`).
+fn fe_dg_demand(module: Words, node_id: U32, stk: Words) -> U32 {
+    returns(res => res <= FE_DG_ERR)
+    if !fe_dg_valid(module, node_id) { return FE_DG_ERR; }
+    let st = module[node_id + FEDN_STATE];
+    if st == FEDS_RESOLVED { return FE_DG_READY; }
+    if st == FEDS_IN_PROGRESS { return FE_DG_CYCLE; }
+    if st == FEDS_ERROR { return FE_DG_ERR; }
+
+    module[node_id + FEDN_STATE] = FEDS_IN_PROGRESS;
+    stk.push(node_id);
+    stk.push(0u32);
+    FE_DG_NEED_RESOLVE
+}
+
+// Mark `node_id` resolved with `(fe_ty, val)` and pop `[node_id, _]` from top of `stk`.
+fn fe_dg_finish(module: Words, node_id: U32, fe_ty: U32, val: U64, stk: Words) -> Unit {
+    if !fe_dg_valid(module, node_id) { return; }
+    module[node_id + FEDN_FE_TY] = fe_ty;
+    module[node_id + FEDN_VAL_LO] = u32_low(val);
+    module[node_id + FEDN_VAL_HI] = u32_high(val);
+    module[node_id + FEDN_STATE] = FEDS_RESOLVED;
+    prove module[node_id + FEDN_STATE] == FEDS_RESOLVED
+    let n = stk.length;
+    if n >= 2u32 && stk[n - 2u32] == node_id {
+        stk.truncate(n - 2u32);
+    }
+}
+
+// Mark `node_id` failed (`FEDS_ERROR`) and pop `[node_id, _]` from top of `stk`.
+fn fe_dg_fail(module: Words, node_id: U32, stk: Words) -> Unit {
+    if !fe_dg_valid(module, node_id) { return; }
+    module[node_id + FEDN_STATE] = FEDS_ERROR;
+    prove module[node_id + FEDN_STATE] == FEDS_ERROR
+    let n = stk.length;
+    if n >= 2u32 && stk[n - 2u32] == node_id {
+        stk.truncate(n - 2u32);
+    }
+}
+
+// ============================================================================
+// Explicit Work-Stack Helpers (`stk` stores `[node_id, stage]` pairs)
+// ============================================================================
+
+fn fe_dg_stk_depth(stk: Words) -> U32 {
+    returns(d => d <= stk.length)
+    stk.length >> 1u32
+}
+
+fn fe_dg_stk_top_node(stk: Words) -> U32 {
+    returns(r => stk.length >= 2u32 || r == 0u32)
+    let n = stk.length;
+    if n < 2u32 { return 0u32; }
+    prove n >= 2u32
+    stk[n - 2u32]
+}
+
+fn fe_dg_stk_top_stage(stk: Words) -> U32 {
+    returns(r => stk.length >= 2u32 || r == 0u32)
+    let n = stk.length;
+    if n < 2u32 { return 0u32; }
+    prove n >= 2u32
+    stk[n - 1u32]
+}
+
+fn fe_dg_stk_set_stage(stk: Words, stage: U32) -> Unit {
+    let n = stk.length;
+    if n < 2u32 { return; }
+    let idx = n - 1u32;
+    stk[idx] = stage;
+    prove n >= 2u32 && stk[idx] == stage
+}
+
+// ============================================================================
+// Node Accessors & Mutators
+// ============================================================================
+
+fn fe_dg_kind(module: Words, node_id: U32) -> U32 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u32; }
+    prove node_id != 0u32 && end <= module.length
+    module[node_id + FEDN_KIND]
+}
+
+fn fe_dg_state(module: Words, node_id: U32) -> U32 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return FEDS_ERROR; }
+    prove node_id != 0u32 && end <= module.length
+    module[node_id + FEDN_STATE]
+}
+
+fn fe_dg_scope_hash(module: Words, node_id: U32) -> U32 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u32; }
+    prove node_id != 0u32 && end <= module.length
+    module[node_id + FEDN_SCOPE_HASH]
+}
+
+fn fe_dg_name(module: Words, node_id: U32) -> U64 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u64; }
+    prove node_id != 0u32 && end <= module.length
+    u32_pair(module[node_id + FEDN_NAME_S], module[node_id + FEDN_NAME_E])
+}
+
+fn fe_dg_span(module: Words, node_id: U32) -> U64 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u64; }
+    prove node_id != 0u32 && end <= module.length
+    u32_pair(module[node_id + FEDN_SPAN_S], module[node_id + FEDN_SPAN_E])
+}
+
+fn fe_dg_mod_row(module: Words, node_id: U32) -> U32 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u32; }
+    prove node_id != 0u32 && end <= module.length
+    module[node_id + FEDN_MOD_ROW]
+}
+
+fn fe_dg_ty(module: Words, node_id: U32) -> U32 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u32; }
+    prove node_id != 0u32 && end <= module.length
+    module[node_id + FEDN_FE_TY]
+}
+
+fn fe_dg_val(module: Words, node_id: U32) -> U64 {
+    let end = node_id + FEDN_WORDS;
+    if node_id == 0u32 || end > module.length { return 0u64; }
+    prove node_id != 0u32 && end <= module.length
+    u32_pair(module[node_id + FEDN_VAL_LO], module[node_id + FEDN_VAL_HI])
+}
+
+fn fe_dg_set_ty(module: Words, node_id: U32, fe_ty: U32) -> Unit {
+    if !fe_dg_valid(module, node_id) { return; }
+    module[node_id + FEDN_FE_TY] = fe_ty;
+    prove module[node_id + FEDN_FE_TY] == fe_ty
+}
+
+fn fe_dg_set_mod_row(module: Words, node_id: U32, mod_row: U32) -> Unit {
+    if !fe_dg_valid(module, node_id) { return; }
+    module[node_id + FEDN_MOD_ROW] = mod_row;
+    prove module[node_id + FEDN_MOD_ROW] == mod_row
+}
+
+fn fe_dg_count(module: Words) -> U32 {
+    let base = fe_state_base(module);
+    let end = base + FES_WORDS;
+    if base == 0u32 || end > module.length { return 0u32; }
+    prove base != 0u32 && end <= module.length
+    module[base + FES_DG_COUNT]
+}
+
+// Collect all registered declaration nodes matching `kind_mask` into `out_nodes`.
+// Returns the number of nodes appended.
+fn fe_dg_collect_all(module: Words, kind_mask: U32, out_nodes: Words) -> U32 {
+    let base = fe_state_base(module);
+    if base == 0u32 || base + FES_WORDS > module.length { return 0u32; }
+    let buckets = module[base + FES_DG_BUCKETS];
+    if buckets == 0u32 || buckets + FES_DG_BUCKET_COUNT > module.length { return 0u32; }
+    let total = module[base + FES_DG_COUNT];
+    if total == 0u32 { return 0u32; }
+
+    var added = 0u32;
+    var bi = 0u32;
+    while bi < FES_DG_BUCKET_COUNT {
+        invariant bi <= FES_DG_BUCKET_COUNT
+        decreases FES_DG_BUCKET_COUNT - bi
+        var cur = module[buckets + bi];
+        var rem = total;
+        while rem > 0u32 && cur != 0u32 {
+            decreases rem
+            if !fe_dg_valid(module, cur) { break; }
+            if fe_dg_kind_matches(module[cur + FEDN_KIND], kind_mask) {
+                out_nodes.push(cur);
+                added = added + 1u32;
+            }
+            cur = module[cur + FEDN_NEXT_HASH];
+            rem = rem - 1u32;
+        }
+        bi = bi + 1u32;
+    }
+    added
+}
