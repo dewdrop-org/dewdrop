@@ -854,11 +854,15 @@ fast_entry dh_source_scan_token
     .size __wrap_dh_source_scan_token, .-__wrap_dh_source_scan_token
 
 passthrough ds_compiler_clean_tape
+passthrough ds_compiler_clean_tape_items
 passthrough ds_compiler_load_tape
+passthrough ds_compiler_load_tape_items
 passthrough ds_compiler_save_tape
+passthrough ds_compiler_save_tape_items
 passthrough ds_compiler_append_tape_item
 passthrough ds_compiler_item_mask
 passthrough ds_compiler_unalias_item
+passthrough dd_ref_probe
 passthrough dd_array
 passthrough ds_compiler_append_zeros
 passthrough ds_compiler_copy_words

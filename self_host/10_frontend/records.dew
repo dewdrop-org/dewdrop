@@ -847,6 +847,44 @@ fn ref_pow2_shift(words: U32) -> U32 {
     s
 }
 
+local fn try_fold_write_rhs_safe_node(tape: &InstructionTape, scan: U32, r: U32) -> Bool {
+    let n = tape.len();
+    if scan >= n { return false; }
+    prove scan < n
+    let sop = (&tape.items[scan]).kind.raw();
+    if sop == OP_CONST || sop == OP_TOMBSTONE {
+        return true;
+    }
+    let p1 = (&tape.items[scan]).prop_1;
+    let p2 = (&tape.items[scan]).prop_2;
+    if sop == OP_RUNTIME_CALL {
+        if p2 == r { return false; }
+        let svc = p1 & RUNTIME_SVC_MASK;
+        return svc == SVC_REF_GET32 || svc == SVC_REF_GET64 ||
+            svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+            svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+            svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+            svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64;
+    }
+    if p1 == r { return false; }
+    if sop == OP_ALIAS || sop == OP_REBRAND || sop == OP_BOOL_PROOF ||
+        sop == OP_U32_LOW || sop == OP_U32_HIGH || sop == OP_U32_FROM_U8 ||
+        sop == OP_OBJECT_LOAD || sop == OP_I32_WRAP_I64 ||
+        sop == OP_I64_EXTEND_I32_S || sop == OP_I64_EXTEND_I32_U {
+        return true;
+    }
+    if p2 == r { return false; }
+    if sop == OP_SELECT {
+        return (&tape.items[scan]).prop_3 != r;
+    }
+    if sop == OP_ARG_LINK || sop == OP_U32_PAIR || sop == OP_GUARD_BOUNDS {
+        return true;
+    }
+    if sop >= OP_I32_EQ && sop <= OP_I64_GE_U { return true; }
+    if (sop >= OP_I32_ADD && sop <= OP_I32_MUL) || (sop >= OP_I32_AND && sop <= OP_I32_SHR_U) { return true; }
+    (sop >= OP_I64_ADD && sop <= OP_I64_MUL) || (sop >= OP_I64_AND && sop <= OP_I64_SHR_U)
+}
+
 // Fold a syntactically fresh, non-escaping temporary `(&arr[idx]).field` /
 // `(&arr[idx]).field = val` on a power-of-two inline struct array (e.g., 8-word
 // TapeItem) directly into `guard.bounds(idx, wlen >> shift)` +
@@ -861,9 +899,13 @@ fn try_fold_temp_array_elem_ref(tape: &InstructionTape, root_ref: U32, word_off:
     while scan < n_nodes {
         invariant scan <= n_nodes
         decreases n_nodes - scan
-        if (&tape.items[scan]).kind.raw() != OP_DEBUG { return 0u64; }
-        let dlinks = debug_tape_link_mask((&tape.items[scan]).prop_1);
-        if (dlinks & 32u32) != 0u32 && (&tape.items[scan]).prop_5 == r { return 0u64; }
+        let sop = (&tape.items[scan]).kind.raw();
+        if sop == OP_DEBUG {
+            let dlinks = debug_tape_link_mask((&tape.items[scan]).prop_1);
+            if (dlinks & 32u32) != 0u32 && (&tape.items[scan]).prop_5 == r { return 0u64; }
+        } else if !is_write || !try_fold_write_rhs_safe_node(tape, scan, r) {
+            return 0u64;
+        }
         scan = scan + 1u32;
     }
     if (&tape.items[r]).kind.raw() != OP_RUNTIME_CALL || ((&tape.items[r]).prop_1 & RUNTIME_SVC_MASK) != SVC_ARRAY_REF { return 0u64; }
@@ -884,22 +926,78 @@ fn try_fold_temp_array_elem_ref(tape: &InstructionTape, root_ref: U32, word_off:
     let handle = (&tape.items[a0]).prop_1;
     let pos = (&tape.items[a1]).prop_1;
     if (&tape.items[pos]).item_type.raw() != TY_U32 { return 0u64; }
-    // Safe: `r` is the very last node on the tape, so zero nodes reference it.
-    tape_tombstone_it(tape, r);
-    tape_tombstone_it(tape, a0);
-    tape_tombstone_it(tape, a1);
-    tape_tombstone_it(tape, a2);
+    // Safe: `r` is the very last non-debug node on the tape, so zero nodes reference it.
+    if r + 1u32 == n_nodes && a0 + 1u32 == r && a1 + 2u32 == r && a2 + 3u32 == r {
+        if tape.last_effect.raw() == r { tape.last_effect = NodeId::NodeId(a2 - 1u32); }
+        tape.truncate(a2);
+    } else {
+        tape_tombstone_it(tape, r);
+        tape_tombstone_it(tape, a0);
+        tape_tombstone_it(tape, a1);
+        tape_tombstone_it(tape, a2);
+    }
+    let pos_u = unalias_it(tape, pos);
+    let need_exact_len = is_write && (word_off == 0u32 || width_words != 1u32);
+    let max_el = 1u32 << (31u32 - shift);
+    if !need_exact_len && pos_u >= TAPE_FIRST_NODE && pos_u < tape.len() &&
+        (&tape.items[pos_u]).kind.raw() == OP_CONST {
+        let pv = constant_bits_at(tape, pos_u);
+        if pv < u32_pair(max_el, 0u32) {
+            let widx_c = constant_node(tape, TY_U32, (pv << u32_pair(shift, 0u32)) + u32_pair(word_off, 0u32));
+            return u32_pair(handle, widx_c);
+        }
+    }
+    if !need_exact_len {
+        var found_shl = 0u32;
+        var found_gb = false;
+        let back_lim = tape.len();
+        var back = back_lim;
+        var steps = 0u32;
+        while back > TAPE_FIRST_NODE && steps < 32u32 {
+            invariant back <= back_lim && steps <= 32u32
+            decreases back
+            back = back - 1u32;
+            let bop = (&tape.items[back]).kind.raw();
+            if bop == OP_DEBUG || bop == OP_TOMBSTONE { continue; }
+            if bop == OP_BLOCK || bop == OP_BRANCH || bop == OP_EDGE ||
+                bop == OP_RETURN || bop == OP_TRAP || bop == OP_MATCH_TABLE {
+                break;
+            }
+            if found_shl == 0u32 && bop == OP_I32_SHL {
+                let sl = unalias_it(tape, (&tape.items[back]).prop_1);
+                let sr = unalias_it(tape, (&tape.items[back]).prop_2);
+                if sl == pos_u && sr >= TAPE_FIRST_NODE && (&tape.items[sr]).kind.raw() == OP_CONST &&
+                    constant_bits_at(tape, sr) == u32_pair(shift, 0u32) {
+                    found_shl = back;
+                }
+            } else if found_shl != 0u32 && bop == OP_GUARD_BOUNDS {
+                let gl = unalias_it(tape, (&tape.items[back]).prop_1);
+                let gr = unalias_it(tape, (&tape.items[back]).prop_2);
+                if gl == pos_u && gr >= TAPE_FIRST_NODE && (&tape.items[gr]).kind.raw() == OP_CONST &&
+                    constant_bits_at(tape, gr) <= u32_pair(max_el, 0u32) {
+                    found_gb = true;
+                    break;
+                }
+            }
+            steps = steps + 1u32;
+        }
+        if found_shl != 0u32 && found_gb {
+            let widx_r = if word_off == 0u32 { found_shl } else { lower_operation(tape, 43, found_shl, constant_node(tape, TY_U32, u32_pair(word_off, 0u32))) };
+            return u32_pair(handle, widx_r);
+        }
+    }
     let shift_node = constant_node(tape, TY_U32, u32_pair(shift, 0u32));
     tape.header_add_flag(TAPE_FLAG_GUARD);
-    if is_write {
+    if need_exact_len {
         let wlen = runtime_one(tape, SVC_ARRAY_LEN32, handle, TY_U32);
         let elen = lower_operation(tape, 62, wlen, shift_node);
         let _ = guard_node(tape, OP_GUARD_BOUNDS, pos, elen);
     } else {
-        // For reads, guarding `pos < (1 << (31 - shift))` prevents u32 wrap in `pos << shift`
-        // and matches `dd_array_ref`'s `off64 < 2^31` bound; `SVC_ARRAY_GET32` then enforces
-        // exact `< wlen` (which equals `elem_count << shift`).
-        let max_elems = constant_node(tape, TY_U32, u32_pair(1u32 << (31u32 - shift), 0u32));
+        // Guarding `pos < (1 << (31 - shift))` prevents u32 wrap in `pos << shift`
+        // and matches `dd_array_ref`'s `off64 < 2^31` bound; `SVC_ARRAY_GET32` /
+        // `SVC_ARRAY_SET32` (at `word_off != 0`, which can never equal `elem_count << shift`)
+        // then enforces exact `< wlen`.
+        let max_elems = constant_node(tape, TY_U32, u32_pair(max_el, 0u32));
         let _ = guard_node(tape, OP_GUARD_BOUNDS, pos, max_elems);
     }
     let base_w = lower_operation(tape, 60, pos, shift_node);
@@ -910,6 +1008,49 @@ fn try_fold_temp_array_elem_ref(tape: &InstructionTape, root_ref: U32, word_off:
 fn ref_load_inline_scalar(module: Words, tape: &InstructionTape, root_ref: U32, word_off: U32, ty: U32) -> U32 {
     let wide = elem_is_wide(module, ty);
     if !wide {
+        if word_off == 0u32 && owned_array(ty) {
+            let root_u = unalias_rebrand(tape, root_ref);
+            let rty = repr_type(module, (&tape.items[root_ref]).item_type.raw());
+            var immut_arr0 = false;
+            if nominal_ref(rty) {
+                let nom_tgt = nominal_ref_target(rty);
+                if nominal_type(nom_tgt) {
+                    let sh = nom_tgt - TY_NOMINAL_BASE;
+                    if module[sh + MOD_FN_KIND] == MOD_KIND_STRUCT && module[sh + MOD_FN_CALLS_HEAD] != 0u32 && module[sh + MOD_FN_ARITY] != 0u32 {
+                        let f0 = module[sh + MOD_FN_CALLS_HEAD];
+                        if (module[f0 + 3] & 511u32) == 0u32 && module[f0] <= module[f0 + 1] {
+                            immut_arr0 = true;
+                        }
+                    }
+                }
+            }
+            if immut_arr0 {
+                let back_lim2 = tape.len();
+                var back = back_lim2;
+                var steps = 0u32;
+                while back > TAPE_FIRST_NODE && steps < 32u32 {
+                    invariant back <= back_lim2 && steps <= 32u32
+                    decreases back
+                    back = back - 1u32;
+                    let bop = (&tape.items[back]).kind.raw();
+                    if bop == OP_DEBUG || bop == OP_TOMBSTONE { continue; }
+                    if bop == OP_BLOCK || bop == OP_BRANCH || bop == OP_EDGE ||
+                        bop == OP_RETURN || bop == OP_TRAP || bop == OP_MATCH_TABLE ||
+                        bop == OP_OBJECT_REPLACE {
+                        break;
+                    }
+                    if bop == OP_RUNTIME_CALL && ((&tape.items[back]).prop_1 & RUNTIME_SVC_MASK) == SVC_REF_GET32 &&
+                        (&tape.items[back]).item_type.raw() == ty {
+                        let ba = (&tape.items[back]).prop_2;
+                        if ba >= TAPE_FIRST_NODE && ba < tape.len() &&
+                            unalias_rebrand(tape, (&tape.items[ba]).prop_1) == root_u {
+                            return back;
+                        }
+                    }
+                    steps = steps + 1u32;
+                }
+            }
+        }
         let w = runtime_one(tape, SVC_REF_GET32, ref_word_at(tape, root_ref, word_off), float_storage(ty));
         return reinterpret_float(tape, w, ty);
     }
