@@ -14903,6 +14903,111 @@ def check_prover_scratch_reclamation_regressions(compiler: Path, tmp: Path) -> N
     )
 
 
+def check_callee_returns_binding_collision_regressions(compiler: Path, tmp: Path) -> None:
+    """Regression: `bind_scalar` hash-collision `OP_TOMBSTONE` rows (or `OP_BINDING` / `OP_DEBUG`)
+    in `returns(...)` mini-tapes must never break `pdrv_callee_returns_matches_caller`."""
+    reg_dir = tmp / "callee_returns_binding_collision"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+
+    base = [
+        "extern fn unknown_u64() -> U64;",
+        "pub fn add_sat(base_ns: U64, delta_ns: U64) -> U64 {",
+        "    returns(res => res >= base_ns)",
+        "    returns(res => res >= delta_ns)",
+        "    let _ = unknown_u64();",
+        "    if base_ns > 0xFFFF_FFFF_FFFF_FFFFu64 - delta_ns {",
+        "        return 0xFFFF_FFFF_FFFF_FFFFu64;",
+        "    }",
+        "    base_ns + delta_ns",
+        "}",
+    ]
+    # Sweep 400 functions so `MOD_INFO_BINDING_GEN` deterministically hits `next` vs `a0..a4`/`delta_ns`
+    # bucket collisions in `bind_scalar` (which previously injected `OP_TOMBSTONE` into the mini-tape).
+    pos_lines = list(base)
+    for i in range(400):
+        pos_lines += [
+            f"pub fn c_{i}(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64, delta_ns: U64) -> U64 {{",
+            "    returns(next => next >= delta_ns)",
+            "    let cur = unknown_u64() ^ a0 ^ a1 ^ a2 ^ a3 ^ a4;",
+            "    let next = add_sat(cur, delta_ns);",
+            "    let _ = unknown_u64();",
+            "    next",
+            "}",
+        ]
+    pos_lines += [
+        "pub fn chained_caller(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64, delta_ns: U64) -> U64 {",
+        "    returns(now => now >= delta_ns)",
+        "    let now = c_375(a0, a1, a2, a3, a4, delta_ns);",
+        "    let _ = unknown_u64();",
+        "    now",
+        "}",
+    ]
+    pos_src = reg_dir / "binding_collision_returns.dew"
+    pos_src.write_text("\n".join(pos_lines) + "\n")
+
+    for label, extra in [("default", []), ("debug-full", ["--debug-info=full"])]:
+        r_pos = run(
+            [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", *extra, str(pos_src)],
+            check=False,
+        )
+        if r_pos.returncode != 0:
+            raise RuntimeError(
+                f"binding_collision_returns ({label}) failed (rc={r_pos.returncode}):\n{r_pos.stderr}"
+            )
+
+    # Negative soundness checks: mismatched predicates or arg mappings must still fail closed (`rc=4`).
+    neg_cases = [
+        (
+            "stronger_gt",
+            [
+                "pub fn bad_gt(delta_ns: U64) -> U64 {",
+                "    returns(next => next > delta_ns)",
+                "    let cur = unknown_u64();",
+                "    let next = add_sat(cur, delta_ns);",
+                "    next",
+                "}",
+            ],
+        ),
+        (
+            "wrong_arg",
+            [
+                "pub fn bad_arg(a: U64, b: U64) -> U64 {",
+                "    returns(next => next >= b)",
+                "    let next = add_sat(a, a);",
+                "    next",
+                "}",
+            ],
+        ),
+        (
+            "shifted_bound",
+            [
+                "pub fn bad_shift(delta_ns: U64) -> U64 {",
+                "    returns(next => next >= delta_ns + 1u64)",
+                "    let cur = unknown_u64();",
+                "    let next = add_sat(cur, delta_ns);",
+                "    next",
+                "}",
+            ],
+        ),
+    ]
+    for name, body in neg_cases:
+        neg_src = reg_dir / f"neg_{name}.dew"
+        neg_src.write_text("\n".join(base + body) + "\n")
+        r_neg = run(
+            [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(neg_src)],
+            check=False,
+        )
+        if r_neg.returncode != 4:
+            raise RuntimeError(
+                f"Expected rc=4 for negative callee returns case {name}, got rc={r_neg.returncode}:\n{r_neg.stderr}"
+            )
+
+    print(
+        "  [ok] Callee returns binding-collision & mini-tape compaction regressions passed "
+        "(400-fn cur_gen sweep + chained caller + --debug-info=full + 3 negative soundness checks)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -14954,6 +15059,7 @@ def main() -> int:
             check_dewos1_early_return_conjunction(compiler, tmp)
             check_c2w2a_prover_soundness_regressions(compiler, dew_cli, tmp)
             check_prover_scratch_reclamation_regressions(compiler, tmp)
+            check_callee_returns_binding_collision_regressions(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)
