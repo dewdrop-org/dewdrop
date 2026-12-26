@@ -37,4 +37,4 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 
 ## License
 
-Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/dewdrop-org/dewdrop/blob/master/LICENSE) (bundled as `LICENSE.txt` in the published VSIX).
+Licensed under the [MIT License](https://github.com/dewdrop-org/dewdrop/blob/master/LICENSE) (bundled as `LICENSE.txt` in the published VSIX).
