@@ -145,6 +145,13 @@ def main() -> int:
             [str(ROOT / "fixtures/dewir/parity_fma.k1"), str(ROOT / "stdlib/k1_rt.dew")],
             tmp,
         )
+        verify_fixture(
+            args.compiler,
+            args.dewlink,
+            "parity_atomics",
+            [str(ROOT / "fixtures/dewir/parity_atomics.dew")],
+            tmp,
+        )
     print("check-dewir-parity ok: all DewIR contract & 4-target parity checks passed")
     return 0
 
