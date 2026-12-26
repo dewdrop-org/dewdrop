@@ -509,6 +509,77 @@ local fn x86_imap_uabs_pair(tape: &InstructionTape, sel_row: U32, elem_kind: U32
     if ok { u32_pair(ca, cb) } else { 0u64 }
 }
 
+local fn x86_imap_peel_borrow(tape: &InstructionTape, h_in: U32) -> U32 {
+    let n = tape.len();
+    var h = map_unalias(tape, h_in);
+    var steps = 0u32;
+    while steps < 8u32 && h >= TAPE_FIRST_NODE && h < n && (&tape.items[h]).kind.raw() == OP_RUNTIME_CALL {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        let svc = (&tape.items[h]).prop_1 & RUNTIME_SVC_MASK;
+        let a0 = (&tape.items[h]).prop_2;
+        if (svc != SVC_ARRAY_BORROW && svc != SVC_ARRAY_REF) || a0 < TAPE_FIRST_NODE || a0 >= n { break; }
+        h = map_unalias(tape, (&tape.items[a0]).prop_1);
+        steps = steps + 1u32;
+    }
+    h
+}
+
+local fn x86_imap_handles_disjoint(tape: &InstructionTape, hi_raw: U32, hj_raw: U32) -> Bool {
+    returns(r => r || !r)
+    let n = tape.len();
+    let hi = x86_imap_peel_borrow(tape, hi_raw);
+    let hj = x86_imap_peel_borrow(tape, hj_raw);
+    if hi < TAPE_FIRST_NODE || hi >= n || hj < TAPE_FIRST_NODE || hj >= n || hi == hj { return false; }
+    let op_i = (&tape.items[hi]).kind.raw();
+    let op_j = (&tape.items[hj]).kind.raw();
+    let si = (&tape.items[hi]).prop_1 & RUNTIME_SVC_MASK;
+    let sj = (&tape.items[hj]).prop_1 & RUNTIME_SVC_MASK;
+    let loc_i = op_i == OP_OBJECT_ALLOC || (op_i == OP_RUNTIME_CALL && (si == SVC_ARRAY_NEW || si == SVC_ARRAY_NEW_U8));
+    let loc_j = op_j == OP_OBJECT_ALLOC || (op_j == OP_RUNTIME_CALL && (sj == SVC_ARRAY_NEW || sj == SVC_ARRAY_NEW_U8));
+    let par_i = op_i == OP_PARAM;
+    let par_j = op_j == OP_PARAM;
+    if (loc_i && (loc_j || par_j)) || (par_i && loc_j) { return true; }
+    par_i && par_j && tape.flags.has(TAPE_FLAG_DISTINCT_REF_PARAMS)
+}
+
+local fn x86_imap_reg_dead_after(plan: Words, start_pe: U32, reg: U32) -> Bool {
+    returns(ok => !ok || reg < IMAP_WORK_REGS)
+    let plen = plan.length;
+    if reg >= IMAP_WORK_REGS || start_pe > plen { return false; }
+    var k = start_pe;
+    while k < plen && plen - k >= 4u32 {
+        invariant k <= plen
+        decreases plen - k
+        let pk = plan[k];
+        let pd = plan[k + 1u32];
+        let pa1 = plan[k + 2u32];
+        let pa2 = plan[k + 3u32];
+        if pk == VEC_PLAN_LOAD {
+            if pd == reg { return true; }
+        } else if pk == VEC_PLAN_STORE {
+            if pd == reg { return false; }
+        } else if pk == VEC_PLAN_SHIFT {
+            if (pa1 & 15u32) == reg { return false; }
+            if pd == reg { return true; }
+        } else if pk == IMAP_PLAN_SAR {
+            if pa1 == reg { return false; }
+            if pd == reg { return true; }
+        } else if pk == IMAP_PLAN_NOT {
+            if pa1 == reg || pa2 == reg { return false; }
+            if pd == reg { return true; }
+        } else if pk == IMAP_PLAN_BLEND {
+            if pa1 == reg || (pa2 & 15u32) == reg || ((pa2 >> 8) & 15u32) == reg { return false; }
+            if pd == reg { return true; }
+        } else {
+            if (pa2 & 15u32) == reg || ((pa2 >> 8) & 15u32) == reg { return false; }
+            if pd == reg { return true; }
+        }
+        k = k + 4u32;
+    }
+    true
+}
+
 fn x86_imap_emit_vshift(code: Words, elem_kind: U32, vshape: U32, dst_r: U32, a1: U32, a2: U32) -> Unit {
     let sh_op = a1 & 255;
     let mask_r = (a1 >> 8) & 15;
@@ -1257,6 +1328,26 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
     }
     let span_extra = if max_all_disp > min_all_disp { max_all_disp - min_all_disp } else { 0u32 };
     if num_streams > 1 {
+        var need_alias = false;
+        si = 0;
+        while si < num_streams && !need_alias {
+            if (dst_stream_mask & (1u32 << si)) != 0 {
+                let hi = probes[streams[si * 4u32] + 1u32];
+                var sj = 0u32;
+                while sj < num_streams {
+                    if sj != si && ((dst_stream_mask & (1u32 << sj)) == 0 || sj > si) {
+                        let hj = probes[streams[sj * 4u32] + 1u32];
+                        if !x86_imap_handles_disjoint(tape, hi, hj) {
+                            need_alias = true;
+                            break;
+                        }
+                    }
+                    sj = sj + 1;
+                }
+            }
+            si = si + 1;
+        }
+        if need_alias {
         x86_move(code, X86_REG_R15, X86_REG_R12, true);
         if span_extra != 0 {
             x86_gp_add_sub_imm(code, X86_REG_R15, X86_GRP_ADD, span_extra, true);
@@ -1267,12 +1358,15 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
         si = 0;
         while si < num_streams {
             if (dst_stream_mask & (1u32 << si)) != 0 {
+                let hi = probes[streams[si * 4u32] + 1u32];
                 let dreg = x86_imap_stream_reg(si);
                 let dd = dst_disp_by_stream[si];
                 let d_same = streams[si * 4u32 + 2u32] == dd && streams[si * 4u32 + 3u32] == dd;
                 var sj = 0u32;
                 while sj < num_streams {
                     if sj != si && ((dst_stream_mask & (1u32 << sj)) == 0 || sj > si) {
+                        let hj = probes[streams[sj * 4u32] + 1u32];
+                        if !x86_imap_handles_disjoint(tape, hi, hj) {
                         let sreg = x86_imap_stream_reg(sj);
                         let same_disp_only = d_same &&
                             streams[sj * 4u32 + 2u32] == dd && streams[sj * 4u32 + 3u32] == dd;
@@ -1290,11 +1384,13 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
                         x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R15);
                         alias_fails.push(native_jump(code, X86_JCC_JB));
                         if same_ok != 0 { native_patch_jump(code, same_ok, code[0]); }
+                        }
                     }
                     sj = sj + 1;
                 }
             }
             si = si + 1;
+        }
         }
     }
 
@@ -1308,6 +1404,27 @@ fn x86_int_map_prefix(code: Words, tape: &InstructionTape, hdr_cursor: U64, prob
         let dst_r = plan[pe + 1];
         let a1 = plan[pe + 2];
         let a2 = plan[pe + 3];
+        if kind == VEC_PLAN_LOAD && dst_r < IMAP_WORK_REGS && pe + 7u32 < plan.length && plan[pe + 4u32] == VEC_PLAN_BIN {
+            let dst2 = plan[pe + 5u32];
+            let vop2 = plan[pe + 6u32];
+            let a2_2 = plan[pe + 7u32];
+            let lr2 = a2_2 & 15u32;
+            let rr2 = (a2_2 >> 8) & 15u32;
+            let op_ok = vop2 == OP_VEC_ADD || vop2 == OP_VEC_MUL || vop2 == OP_VEC_AND ||
+                vop2 == OP_VEC_OR || vop2 == OP_VEC_XOR || (vop2 == OP_VEC_SUB && rr2 == dst_r);
+            if op_ok && (lr2 == dst_r || rr2 == dst_r) && lr2 != rr2 &&
+                (dst2 == dst_r || x86_imap_reg_dead_after(&plan, pe + 8u32, dst_r)) {
+                let fspec = x86_vex_vec_bin_spec(vop2, vshape);
+                if fspec != 0u32 {
+                    let src1 = if lr2 == dst_r { rr2 } else { lr2 };
+                    x86_vex_vec_bin_sib(code, fspec, dst2, src1,
+                        x86_imap_stream_reg(a1) | (X86_REG_RAX << 8) | (scale << 16),
+                        x86_vec_disp_bytes(a2, scale));
+                    pe = pe + 8u32;
+                    continue;
+                }
+            }
+        }
         if kind == VEC_PLAN_LOAD || kind == VEC_PLAN_STORE {
             x86_vex_vec_mem_sib(code, dst_r, x86_imap_stream_reg(a1) | (X86_REG_RAX << 8) | (scale << 16),
                 x86_vec_disp_bytes(a2, scale), kind == VEC_PLAN_STORE);
