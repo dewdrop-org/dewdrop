@@ -12448,6 +12448,15 @@ fn native_len_svc_preserves_len(svc: U32) -> Bool {
         svc == SVC_ARRAY_RESERVE || svc == SVC_ARRAY_SLOT || svc == SVC_VIEW_SLOT
 }
 
+local fn native_len_svc_non_shrinking(svc: U32) -> Bool {
+    returns(r => r || !r)
+    native_len_svc_preserves_len(svc) ||
+        svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64
+}
+
 fn native_len_unwrap_arr_root(tape: &InstructionTape, id_in: U32) -> U32 {
     let n_nodes = tape.len();
     var cur = nso_unalias_it(tape, id_in);
@@ -12606,15 +12615,17 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
     let lens_buf: Array<U32> = [];
     let svcs_buf: Array<U32> = [];
     let mut_buf: Array<U32> = [];
+    let mut_sh_buf: Array<U32> = [];
     let arrs = &arrs_buf;
     let roots = &roots_buf;
     let lens = &lens_buf;
     let svcs = &svcs_buf;
     let mutated = &mut_buf;
+    let mutated_shrink = &mut_sh_buf;
     // Entry-block guards: stride 4: [arr_idx, cmp_op, rhs_const_id, is_lhs_len]
     let g_buf: Array<U32> = [];
     let guards = &g_buf;
-    // Caller-enforced parameter minimum lengths: stride 2: [arr_idx, min_len]
+    // Minimum lengths (caller facts & entry append-zeros): stride 3: [arr_idx, min_len, after_row]
     let fn_mg_buf: Array<U32> = [];
     let fn_min_guards = &fn_mg_buf;
 
@@ -12658,9 +12669,11 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                         lens.push(0u32);
                         svcs.push(0u32);
                         mutated.push(0u32);
+                        mutated_shrink.push(0u32);
                     }
                     fn_min_guards.push(found);
                     fn_min_guards.push(val);
+                    fn_min_guards.push(0u32);
                 }
                 fact = module[fact + GUARD_FACT_NEXT];
             }
@@ -12679,7 +12692,48 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
             entry_end = r;
             break;
         }
-        if op == OP_RUNTIME_CALL {
+        if op == OP_CALL {
+            let callee = (&tape.items[r]).prop_1;
+            if (module[callee + MOD_FN_EFFECTS] & DECL_APPEND_ZEROS_BIT) != 0u32 && arrs.length < 16u32 && fn_min_guards.length < 48u32 {
+                let a0_link = (&tape.items[r]).prop_2;
+                let a1_link = if a0_link >= TAPE_FIRST_NODE && a0_link < r { (&tape.items[a0_link]).prop_2 } else { 0u32 };
+                if a1_link >= TAPE_FIRST_NODE && a1_link < r {
+                    let own = native_len_unwrap_arr_root(tape, (&tape.items[a0_link]).prop_1);
+                    let cnt_n = nso_unalias_it(tape, (&tape.items[a1_link]).prop_1);
+                    if own >= TAPE_FIRST_NODE && own < r && native_len_is_fresh_local_arr_it(tape, own) &&
+                        cnt_n >= TAPE_FIRST_NODE && cnt_n < r && (&tape.items[cnt_n]).kind.raw() == OP_CONST {
+                        let cnt64 = nso_const_bits_it(tape, cnt_n);
+                        if cnt64 > 0u64 && cnt64 <= 268435456u64 {
+                            let own_ty = (&tape.items[own]).item_type.raw();
+                            let wide = is_wide(repr_type(module, array_element_in(module, own_ty)));
+                            let elems = if wide { u32_low(cnt64) >> 1u32 } else { u32_low(cnt64) };
+                            if elems != 0u32 {
+                                let na = arrs.length;
+                                var found = na;
+                                var i = 0u32;
+                                while i < na {
+                                    invariant i <= na
+                                    decreases na - i
+                                    if arrs[i] == own && svcs[i] == 0u32 { found = i; break; }
+                                    i = i + 1u32;
+                                }
+                                if found == na {
+                                    arrs.push(own);
+                                    roots.push(own);
+                                    lens.push(0u32);
+                                    svcs.push(0u32);
+                                    mutated.push(0u32);
+                                    mutated_shrink.push(0u32);
+                                }
+                                fn_min_guards.push(found);
+                                fn_min_guards.push(elems);
+                                fn_min_guards.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
             let svc = (&tape.items[r]).prop_1 & RUNTIME_SVC_MASK;
             let al = (&tape.items[r]).prop_2;
             if native_len_svc_is_len(svc) && al >= TAPE_FIRST_NODE && al < r && (&tape.items[al]).kind.raw() == OP_ARG_LINK {
@@ -12700,6 +12754,7 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                         lens.push(r);
                         svcs.push(svc);
                         mutated.push(0u32);
+                        mutated_shrink.push(0u32);
                     }
                 }
             }
@@ -12744,8 +12799,9 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
         ei_init = ei_init + 1u32;
     }
 
-    // 2. Verify which tracked arrays are provably length-immutable across the entire function.
+    // 2. Verify which tracked arrays are provably length-immutable / non-shrinking across the function.
     var any_non_fresh_call = false;
+    var any_non_fresh_shrink_call = false;
     var r2 = TAPE_FIRST_NODE;
     while r2 < n_nodes {
         invariant r2 >= TAPE_FIRST_NODE && r2 <= n_nodes
@@ -12758,6 +12814,8 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
         if op == OP_CALL {
             let callee = (&tape.items[r2]).prop_1;
             let callee_safe = native_ro_callee(module, callee) || native_non_resizing_callee(module, callee);
+            let callee_no_shrink = callee_safe || native_non_shrinking_callee(module, callee) ||
+                (module[callee + MOD_FN_EFFECTS] & DECL_APPEND_ZEROS_BIT) != 0u32;
             let cty = (&tape.items[r2]).item_type.raw();
             let ret_non_scalar = !integer_type(cty) && !float_type(cty) && cty != TY_BOOL && cty != TY_UNIT;
             if !callee_safe || ret_non_scalar {
@@ -12771,6 +12829,7 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                         decreases n_arrs - i
                         if arrs[i] == av || roots[i] == av || roots[i] == av_root {
                             if !callee_safe { mutated[i] = 1u32; }
+                            if !callee_no_shrink { mutated_shrink[i] = 1u32; }
                             if ret_non_scalar { escaped[i] = 1u32; }
                         }
                         i = i + 1u32;
@@ -12780,6 +12839,7 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                         if !integer_type(av_ty) && !float_type(av_ty) && av_ty != TY_BOOL {
                             if !native_len_is_fresh_local_arr_it(tape, av_root) {
                                 any_non_fresh_call = true;
+                                if !callee_no_shrink { any_non_fresh_shrink_call = true; }
                             }
                         }
                     }
@@ -12823,12 +12883,14 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                 decreases n_arrs - i
                 if arrs[i] == sv || roots[i] == sv || roots[i] == sv_root {
                     mutated[i] = 1u32;
+                    mutated_shrink[i] = 1u32;
                 }
                 i = i + 1u32;
             }
         } else if op == OP_RUNTIME_CALL {
             let svc = (&tape.items[r2]).prop_1 & RUNTIME_SVC_MASK;
             if !native_len_svc_preserves_len(svc) {
+                let svc_no_shrink = native_len_svc_non_shrinking(svc);
                 let al0 = (&tape.items[r2]).prop_2;
                 let set_owner = if al0 >= TAPE_FIRST_NODE && al0 < r2 && (&tape.items[al0]).kind.raw() == OP_ARG_LINK {
                     native_len_unwrap_arr_root(tape, nso_unalias_it(tape, (&tape.items[al0]).prop_1))
@@ -12841,6 +12903,7 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                     decreases n_arrs - i
                     if set_owner == 0u32 || !native_len_arr_disjoint_from_set_it(tape, roots[i], set_owner) {
                         mutated[i] = 1u32;
+                        if !svc_no_shrink { mutated_shrink[i] = 1u32; }
                     }
                     i = i + 1u32;
                 }
@@ -12854,6 +12917,15 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
             invariant i <= n_arrs
             decreases n_arrs - i
             if !native_len_is_fresh_local_arr_it(tape, roots[i]) || escaped[i] != 0u32 { mutated[i] = 1u32; }
+            i = i + 1u32;
+        }
+    }
+    if any_non_fresh_shrink_call {
+        var i = 0u32;
+        while i < n_arrs {
+            invariant i <= n_arrs
+            decreases n_arrs - i
+            if !native_len_is_fresh_local_arr_it(tape, roots[i]) || escaped[i] != 0u32 { mutated_shrink[i] = 1u32; }
             i = i + 1u32;
         }
     }
@@ -12909,10 +12981,13 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                             invariant gi <= n_guards
                             decreases n_guards - gi
                             let ai = guards[gi];
-                            if mutated[ai] == 0u32 && guards[gi + 1] == cop {
+                            let is_lhs = guards[gi + 3] != 0u32;
+                            let is_mono_lb = (is_lhs && (cop == OP_I32_GE_U || cop == OP_I32_GT_U)) ||
+                                (!is_lhs && (cop == OP_I32_LE_U || cop == OP_I32_LT_U));
+                            let g_safe = if is_mono_lb { mutated_shrink[ai] == 0u32 } else { mutated[ai] == 0u32 };
+                            if g_safe && guards[gi + 1] == cop {
                                 let c_id = guards[gi + 2];
                                 let c_bits = nso_const_bits_it(tape, c_id);
-                                let is_lhs = guards[gi + 3] != 0u32;
                                 if is_lhs && cl == lens[ai] && cr >= TAPE_FIRST_NODE && cr < cmp &&
                                     (&tape.items[cr]).kind.raw() == OP_CONST && nso_const_bits_it(tape, cr) == c_bits {
                                     killed_guard = true;
@@ -12944,21 +13019,24 @@ fn native_elim_redundant_len_guards(tape: &InstructionTape, module: Words, fn_ro
                             let lal = (&tape.items[len_r]).prop_2;
                             if native_len_svc_is_len(lsvc) && lal >= TAPE_FIRST_NODE && lal < len_r && (&tape.items[lal]).kind.raw() == OP_ARG_LINK {
                                 let larr = nso_unalias_it(tape, (&tape.items[lal]).prop_1);
+                                let larr_root = native_len_unwrap_arr_root(tape, larr);
                                 let c_val = nso_const_bits_it(tape, c_id);
                                 var fi = 0u32;
-                                while n_fn_mg - fi >= 2u32 {
+                                while n_fn_mg - fi >= 3u32 {
                                     invariant fi <= n_fn_mg
                                     decreases n_fn_mg - fi
                                     let ai = fn_min_guards[fi];
                                     let min_len = fn_min_guards[fi + 1];
-                                    if mutated[ai] == 0u32 && arrs[ai] == larr &&
+                                    let after_r = fn_min_guards[fi + 2];
+                                    if mutated_shrink[ai] == 0u32 && r3 > after_r &&
+                                        (arrs[ai] == larr || roots[ai] == larr_root) &&
                                         native_len_svc_matches_param_width(module, (&tape.items[larr]).item_type.raw(), lsvc) &&
                                         native_len_guard_implied(cop, c_val, is_lhs_len, min_len) {
                                         killed_guard = true;
                                         cand_len_r = len_r;
                                         break;
                                     }
-                                    fi = fi + 2u32;
+                                    fi = fi + 3u32;
                                 }
                             }
                         }
