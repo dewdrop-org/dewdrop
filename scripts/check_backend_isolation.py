@@ -40,12 +40,7 @@ SSA_OPT_FORBIDDEN_RC_CONST = re.compile(
 LEGACY_SSA_OPT_ALLOWLIST: dict[str, set[str]] = {
     "x86": {
         "X86_NON_SHRINK_SVC_ALLOW_MASK",
-        "x86_base_home_unwritten",
-        "x86_base_unclobbered",
         "x86_find_action",
-        "x86_u32_add_no_wrap",
-        "x86_u32_const_upper_term",
-        "x86_u32_sub_no_underflow",
     },
     "arm": {
         "arm_blk",
