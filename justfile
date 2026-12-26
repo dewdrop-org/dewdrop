@@ -762,6 +762,10 @@ check-lean-smoke: dew
 check-k1: dew
     {{ quote(PYTHON) }} scripts/check_k1.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
 
+# Verify the zero-AST direct-to-SSA state-machine Zig frontend (`fixtures/zig/`) across 4 targets.
+check-zig: self-host dewlink
+    {{ quote(PYTHON) }} scripts/check_zig.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
+
 # Verify DewIR capability flags, legalization pass, and 4-target parity (x86_64, wasm32, aarch64, riscv64).
 check-dewir-parity: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_dewir_parity.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
