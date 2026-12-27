@@ -1290,3 +1290,955 @@ pub fn zig_rt_f64_to_f16(x: F64) -> U32 {
     let round_up = rem > half || (rem == half && (hm & 1u32) != 0u32);
     sign | (if round_up { hm + 1u32 } else { hm })
 }
+
+// Zig Euclidean/floored float `@mod(a, b)` for `b > 0`: result in `[0, b)`.
+pub fn zig_rt_f64_mod(a: F64, b: F64) -> F64 {
+    let eb = (reinterpret::<U64>(b) >> 52u64) & 2047u64;
+    prove eb <= 2047u64
+    if zrt_f64_is_nan(a) || zrt_f64_is_nan(b) || b <= 0.0 || zrt_f64_is_inf(a) { return zrt_f64_nan(); }
+    if zrt_f64_is_inf(b) { return if a < 0.0 { zrt_f64_pos_inf() } else { a }; }
+    var r = zig_rt_f64_rem(a, b);
+    if r < 0.0 {
+        r = r + b;
+        if r == b { r = 0.0; }
+    }
+    if r == 0.0 { return 0.0; }
+    r
+}
+
+// ============================================================================
+// Arbitrary-Precision N-Bit Wide Integer Runtime Kernels (1..4096 bits)
+// ============================================================================
+// All buffers are little-endian with exact byte width `nbytes = (bits + 7) / 8`,
+// never reading or writing past `nbytes` (safe for `i96` = 12B, `u200` = 25B, etc.).
+
+local fn zrt_wide_clamp_bits(bits: U32) -> U32 {
+    returns(r => r <= 4096u32)
+    if bits > 4096u32 { 4096u32 } else { bits }
+}
+
+local fn zrt_wide_nlimbs(bits: U32) -> U32 {
+    returns(r => r <= 64u32)
+    let b = zrt_wide_clamp_bits(bits);
+    (b + 63u32) >> 6u32
+}
+
+local fn zrt_wide_top_mask(bits: U32) -> U64 {
+    let rem = bits & 63u32;
+    prove rem <= 63u32
+    if rem == 0u32 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << u64_from_u32(rem)) - 1u64 }
+}
+
+local fn zrt_wide_load_limb(addr: USize, idx: U32, nbytes: U32) -> U64 {
+    let off = idx * 8u32;
+    if off >= nbytes { return 0u64; }
+    let rem = nbytes - off;
+    let base = addr + usize_from_u32(off);
+    if rem >= 8u32 {
+        prove rem >= 8u32
+        return unsafe { raw_read::<U64>(base) };
+    }
+    var v = 0u64;
+    var k = 0u32;
+    while k < rem {
+        invariant k <= rem
+        decreases rem - k
+        let b = unsafe { raw_read::<U8>(base + usize_from_u32(k)) };
+        v = v | (u64_from_u32(u32_from_u8(b)) << u64_from_u32(k * 8u32));
+        k = k + 1u32;
+    }
+    v
+}
+
+local fn zrt_wide_store_limb(addr: USize, idx: U32, val: U64, nbytes: U32) -> Unit {
+    let off = idx * 8u32;
+    if off >= nbytes { return; }
+    let rem = nbytes - off;
+    let base = addr + usize_from_u32(off);
+    if rem >= 8u32 {
+        prove rem >= 8u32
+        unsafe { raw_write::<U64>(base, val); }
+        return;
+    }
+    var k = 0u32;
+    while k < rem {
+        invariant k <= rem
+        decreases rem - k
+        let byte_v = u8_from_u32_trunc(u32_low((val >> u64_from_u32(k * 8u32)) & 255u64));
+        unsafe { raw_write::<U8>(base + usize_from_u32(k), byte_v); }
+        k = k + 1u32;
+    }
+}
+
+local fn zrt_wide_load_arr(addr: USize, bits: U32, out: &Array<U64>) -> U32 {
+    let b = zrt_wide_clamp_bits(bits);
+    let nl = zrt_wide_nlimbs(b);
+    let nb = (b + 7u32) >> 3u32;
+    let tmask = zrt_wide_top_mask(b);
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        var w = zrt_wide_load_limb(addr, i, nb);
+        if i + 1u32 == nl { w = w & tmask; }
+        out.push(w);
+        i = i + 1u32;
+    }
+    nl
+}
+
+local fn zrt_wide_store_arr(addr: USize, bits: U32, vals: &Array<U64>) -> Unit {
+    let b = zrt_wide_clamp_bits(bits);
+    let nl = zrt_wide_nlimbs(b);
+    let nb = (b + 7u32) >> 3u32;
+    let tmask = zrt_wide_top_mask(b);
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        var w = if i < vals.length { vals[i] } else { 0u64 };
+        if i + 1u32 == nl { w = w & tmask; }
+        zrt_wide_store_limb(addr, i, w, nb);
+        i = i + 1u32;
+    }
+}
+
+local fn zrt_wide_arr_get_bit(vals: &Array<U64>, bit: U32) -> U32 {
+    returns(r => r <= 1u32)
+    let li = bit >> 6u32;
+    if li >= vals.length { return 0u32; }
+    let bi = bit & 63u32;
+    prove bi <= 63u32
+    u32_low((vals[li] >> u64_from_u32(bi)) & 1u64)
+}
+
+local fn zrt_wide_arr_neg(vals: &Array<U64>, bits: U32) -> Unit {
+    let nl = vals.length;
+    if nl == 0u32 { return; }
+    let tmask = zrt_wide_top_mask(bits);
+    var carry = 1u64;
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        let inv = vals[i] ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+        let sum = inv + carry;
+        carry = if sum < inv { 1u64 } else { 0u64 };
+        vals[i] = if i + 1u32 == nl { sum & tmask } else { sum };
+        i = i + 1u32;
+    }
+}
+
+local fn zrt_wide_arr_cmp_u(a: &Array<U64>, b: &Array<U64>) -> I32 {
+    let na = a.length;
+    let nb = b.length;
+    var i = if na > nb { na } else { nb };
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        let va = if i < na { a[i] } else { 0u64 };
+        let vb = if i < nb { b[i] } else { 0u64 };
+        if va < vb { return -1i32; }
+        if va > vb { return 1i32; }
+    }
+    0i32
+}
+
+pub fn zig_rt_wide_cmp(a: USize, b: USize, bits: U32, is_signed: U32) -> I32 {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0i32; }
+    prove cb >= 1u32 && cb <= 4096u32
+    let va: Array<U64> = [];
+    let vb: Array<U64> = [];
+    let _ = zrt_wide_load_arr(a, cb, &va);
+    let _ = zrt_wide_load_arr(b, cb, &vb);
+    if is_signed != 0u32 {
+        let sa = zrt_wide_arr_get_bit(&va, cb - 1u32);
+        let sb = zrt_wide_arr_get_bit(&vb, cb - 1u32);
+        if sa != sb { return if sa != 0u32 { -1i32 } else { 1i32 }; }
+    }
+    zrt_wide_arr_cmp_u(&va, &vb)
+}
+
+pub fn zig_rt_wide_add_ovf(dst: USize, a: USize, b: USize, bits: U32, is_signed: U32) -> U32 {
+    returns(r => r <= 1u32)
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0u32; }
+    let va: Array<U64> = [];
+    let vb: Array<U64> = [];
+    let res: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    let _ = zrt_wide_load_arr(b, cb, &vb);
+    let tmask = zrt_wide_top_mask(cb);
+    var carry = 0u64;
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        let wa = if i < va.length { va[i] } else { 0u64 };
+        let wb = if i < vb.length { vb[i] } else { 0u64 };
+        let s1 = wa + wb;
+        let c1 = if s1 < wa { 1u64 } else { 0u64 };
+        let s2 = s1 + carry;
+        let c2 = if s2 < s1 { 1u64 } else { 0u64 };
+        if i + 1u32 == nl && (cb & 63u32) != 0u32 {
+            let masked = s2 & tmask;
+            carry = if (s2 >> u64_from_u32(cb & 63u32)) != 0u64 || c1 != 0u64 || c2 != 0u64 { 1u64 } else { 0u64 };
+            res.push(masked);
+        } else {
+            carry = c1 + c2;
+            res.push(s2);
+        }
+        i = i + 1u32;
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+    if is_signed != 0u32 {
+        let sa = zrt_wide_arr_get_bit(&va, cb - 1u32);
+        let sb = zrt_wide_arr_get_bit(&vb, cb - 1u32);
+        let sr = zrt_wide_arr_get_bit(&res, cb - 1u32);
+        return if sa == sb && sr != sa { 1u32 } else { 0u32 };
+    }
+    if carry != 0u64 { 1u32 } else { 0u32 }
+}
+
+pub fn zig_rt_wide_sub_ovf(dst: USize, a: USize, b: USize, bits: U32, is_signed: U32) -> U32 {
+    returns(r => r <= 1u32)
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0u32; }
+    let va: Array<U64> = [];
+    let vb: Array<U64> = [];
+    let res: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    let _ = zrt_wide_load_arr(b, cb, &vb);
+    let tmask = zrt_wide_top_mask(cb);
+    var borrow = 0u64;
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        let wa = if i < va.length { va[i] } else { 0u64 };
+        let wb = if i < vb.length { vb[i] } else { 0u64 };
+        let d1 = wa - wb;
+        let b1 = if wa < wb { 1u64 } else { 0u64 };
+        let d2 = d1 - borrow;
+        let b2 = if d1 < borrow { 1u64 } else { 0u64 };
+        if i + 1u32 == nl && (cb & 63u32) != 0u32 {
+            res.push(d2 & tmask);
+            borrow = if (d2 >> u64_from_u32(cb & 63u32)) != 0u64 || b1 != 0u64 || b2 != 0u64 { 1u64 } else { 0u64 };
+        } else {
+            res.push(d2);
+            borrow = b1 + b2;
+        }
+        i = i + 1u32;
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+    if is_signed != 0u32 {
+        let sa = zrt_wide_arr_get_bit(&va, cb - 1u32);
+        let sb = zrt_wide_arr_get_bit(&vb, cb - 1u32);
+        let sr = zrt_wide_arr_get_bit(&res, cb - 1u32);
+        return if sa != sb && sr != sa { 1u32 } else { 0u32 };
+    }
+    if borrow != 0u64 { 1u32 } else { 0u32 }
+}
+
+// Schoolbook 32-bit half-limb full multiply (`prod` has `2 * n32` 32-bit limbs) with exact signed/unsigned overflow check.
+pub fn zig_rt_wide_mul_ovf(dst: USize, a: USize, b: USize, bits: U32, is_signed: U32) -> U32 {
+    returns(r => r <= 1u32)
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0u32; }
+    let va: Array<U64> = [];
+    let vb: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    let _ = zrt_wide_load_arr(b, cb, &vb);
+    var neg_res = false;
+    if is_signed != 0u32 {
+        let sa = zrt_wide_arr_get_bit(&va, cb - 1u32) != 0u32;
+        let sb = zrt_wide_arr_get_bit(&vb, cb - 1u32) != 0u32;
+        if sa { zrt_wide_arr_neg(&va, cb); }
+        if sb { zrt_wide_arr_neg(&vb, cb); }
+        neg_res = sa != sb;
+    }
+    let n32 = nl * 2u32;
+    let p32: Array<U64> = [];
+    var k = 0u32;
+    let p_len = n32 * 2u32;
+    while k < p_len {
+        invariant k <= p_len
+        decreases p_len - k
+        p32.push(0u64);
+        k = k + 1u32;
+    }
+    var i = 0u32;
+    while i < n32 {
+        invariant i <= n32
+        decreases n32 - i
+        let ai_w = if (i >> 1u32) < va.length { va[i >> 1u32] } else { 0u64 };
+        let ai = if (i & 1u32) == 0u32 { ai_w & 0xFFFF_FFFFu64 } else { ai_w >> 32u64 };
+        var carry = 0u64;
+        var j = 0u32;
+        while j < n32 {
+            invariant j <= n32
+            decreases n32 - j
+            let bj_w = if (j >> 1u32) < vb.length { vb[j >> 1u32] } else { 0u64 };
+            let bj = if (j & 1u32) == 0u32 { bj_w & 0xFFFF_FFFFu64 } else { bj_w >> 32u64 };
+            let idx = i + j;
+            if idx < p32.length {
+                let cur = p32[idx] + ai * bj + carry;
+                p32[idx] = cur & 0xFFFF_FFFFu64;
+                carry = cur >> 32u64;
+            }
+            j = j + 1u32;
+        }
+        let end_idx = i + n32;
+        if end_idx < p32.length { p32[end_idx] = p32[end_idx] + carry; }
+        i = i + 1u32;
+    }
+    // Reconstruct full 2*nl 64-bit product limbs
+    let full: Array<U64> = [];
+    var m = 0u32;
+    let nl2 = nl * 2u32;
+    while m < nl2 {
+        invariant m <= nl2
+        decreases nl2 - m
+        let lo = if m * 2u32 < p32.length { p32[m * 2u32] } else { 0u64 };
+        let hi = if m * 2u32 + 1u32 < p32.length { p32[m * 2u32 + 1u32] } else { 0u64 };
+        full.push(lo | (hi << 32u64));
+        m = m + 1u32;
+    }
+    if neg_res {
+        zrt_wide_arr_neg(&full, cb * 2u32);
+    }
+    let res: Array<U64> = [];
+    var ri = 0u32;
+    while ri < nl {
+        invariant ri <= nl
+        decreases nl - ri
+        res.push(if ri < full.length { full[ri] } else { 0u64 });
+        ri = ri + 1u32;
+    }
+    let tmask = zrt_wide_top_mask(cb);
+    if nl > 0u32 && nl - 1u32 < res.length { res[nl - 1u32] = res[nl - 1u32] & tmask; }
+    zrt_wide_store_arr(dst, cb, &res);
+    // Check overflow: bits [cb .. 2*cb) must all equal 0 (unsigned) or sign_bit (signed)
+    let exp_bit = if is_signed != 0u32 { zrt_wide_arr_get_bit(&res, cb - 1u32) } else { 0u32 };
+    let lim_b = cb * 2u32;
+    var bit_k = if cb > lim_b { lim_b } else { cb };
+    while bit_k < lim_b {
+        invariant bit_k <= lim_b
+        decreases lim_b - bit_k
+        if zrt_wide_arr_get_bit(&full, bit_k) != exp_bit { return 1u32; }
+        bit_k = bit_k + 1u32;
+    }
+    0u32
+}
+
+pub fn zig_rt_wide_shl_ovf(dst: USize, a: USize, shift: U32, bits: U32, is_signed: U32) -> U32 {
+    returns(r => r <= 1u32)
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0u32; }
+    let va: Array<U64> = [];
+    let res: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        res.push(0u64);
+        i = i + 1u32;
+    }
+    var b = 0u32;
+    while b < cb {
+        invariant b <= cb
+        decreases cb - b
+        if b >= shift {
+            let bit_v = zrt_wide_arr_get_bit(&va, b - shift);
+            if bit_v != 0u32 && (b >> 6u32) < res.length {
+                res[b >> 6u32] = res[b >> 6u32] | (1u64 << u64_from_u32(b & 63u32));
+            }
+        }
+        b = b + 1u32;
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+    if shift == 0u32 { return 0u32; }
+    let exp_hi = if is_signed != 0u32 { zrt_wide_arr_get_bit(&res, cb - 1u32) } else { 0u32 };
+    let chk_lo = if shift >= cb { 0u32 } else { cb - shift };
+    var ck = if chk_lo > cb { cb } else { chk_lo };
+    while ck < cb {
+        invariant ck <= cb
+        decreases cb - ck
+        if zrt_wide_arr_get_bit(&va, ck) != exp_hi { return 1u32; }
+        ck = ck + 1u32;
+    }
+    0u32
+}
+
+pub fn zig_rt_wide_shr(dst: USize, a: USize, shift: U32, bits: U32, is_signed: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return; }
+    let va: Array<U64> = [];
+    let res: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        res.push(0u64);
+        i = i + 1u32;
+    }
+    let sgn_fill = if is_signed != 0u32 { zrt_wide_arr_get_bit(&va, cb - 1u32) } else { 0u32 };
+    var b = 0u32;
+    while b < cb {
+        invariant b <= cb
+        decreases cb - b
+        let bit_v = if b + shift < cb { zrt_wide_arr_get_bit(&va, b + shift) } else { sgn_fill };
+        if bit_v != 0u32 && (b >> 6u32) < res.length {
+            res[b >> 6u32] = res[b >> 6u32] | (1u64 << u64_from_u32(b & 63u32));
+        }
+        b = b + 1u32;
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+}
+
+// Restoring binary long division for 1..4096-bit ints.
+// `mode`: 0=unsigned, 1=signed trunc/rem, 2=signed floor/mod, 3=signed ceil.
+pub fn zig_rt_wide_divrem(q_dst: USize, r_dst: USize, a: USize, b: USize, bits: U32, mode: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return; }
+    let va: Array<U64> = [];
+    let vb: Array<U64> = [];
+    let q: Array<U64> = [];
+    let r: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    let _ = zrt_wide_load_arr(b, cb, &vb);
+    var zi = 0u32;
+    while zi < nl {
+        invariant zi <= nl
+        decreases nl - zi
+        q.push(0u64);
+        r.push(0u64);
+        zi = zi + 1u32;
+    }
+    var sa = false;
+    var sb = false;
+    if mode != 0u32 {
+        sa = zrt_wide_arr_get_bit(&va, cb - 1u32) != 0u32;
+        sb = zrt_wide_arr_get_bit(&vb, cb - 1u32) != 0u32;
+        if sa { zrt_wide_arr_neg(&va, cb); }
+        if sb { zrt_wide_arr_neg(&vb, cb); }
+    }
+    // Check divisor == 0 -> trap cleanly (matches Zig safety)
+    var b_nz = false;
+    var bi = 0u32;
+    while bi < nl {
+        invariant bi <= nl
+        decreases nl - bi
+        if bi < vb.length && vb[bi] != 0u64 { b_nz = true; }
+        bi = bi + 1u32;
+    }
+    if !b_nz {
+        let _ = 1u32 / 0u32;
+        return;
+    }
+    // Binary long division: iterate bit = cb-1 down to 0
+    var step = cb;
+    while step > 0u32 {
+        decreases step
+        step = step - 1u32;
+        // r = (r << 1) | bit(va, step)
+        var carry = u64_from_u32(zrt_wide_arr_get_bit(&va, step));
+        var k = 0u32;
+        while k < nl {
+            invariant k <= nl
+            decreases nl - k
+            if k < r.length {
+                let w = r[k];
+                let nc = w >> 63u64;
+                r[k] = (w << 1u64) | carry;
+                carry = nc;
+            }
+            k = k + 1u32;
+        }
+        if carry != 0u64 || zrt_wide_arr_cmp_u(&r, &vb) >= 0i32 {
+            var borrow = 0u64;
+            var j = 0u32;
+            while j < nl {
+                invariant j <= nl
+                decreases nl - j
+                if j < r.length && j < vb.length {
+                    let rw = r[j];
+                    let bw = vb[j];
+                    let d1 = rw - bw;
+                    let b1 = if rw < bw { 1u64 } else { 0u64 };
+                    let d2 = d1 - borrow;
+                    let b2 = if d1 < borrow { 1u64 } else { 0u64 };
+                    r[j] = d2;
+                    borrow = b1 + b2;
+                }
+                j = j + 1u32;
+            }
+            let qi = step >> 6u32;
+            if qi < q.length {
+                q[qi] = q[qi] | (1u64 << u64_from_u32(step & 63u32));
+            }
+        }
+    }
+    var r_nz = false;
+    var ri = 0u32;
+    while ri < nl {
+        invariant ri <= nl
+        decreases nl - ri
+        if ri < r.length && r[ri] != 0u64 { r_nz = true; }
+        ri = ri + 1u32;
+    }
+    if mode != 0u32 {
+        let neg_q = sa != sb;
+        if neg_q { zrt_wide_arr_neg(&q, cb); }
+        if sa { zrt_wide_arr_neg(&r, cb); }
+        // mode 2: divFloor / mod -> if neg_q && r_nz: q -= 1, r += signed_b
+        if mode == 2u32 && neg_q && r_nz {
+            // q -= 1
+            var br = 1u64;
+            var j = 0u32;
+            while j < nl {
+                invariant j <= nl
+                decreases nl - j
+                if j < q.length {
+                    let qw = q[j];
+                    q[j] = qw - br;
+                    br = if qw < br { 1u64 } else { 0u64 };
+                }
+                j = j + 1u32;
+            }
+            // r = r + b_orig (reload b_orig into vb)
+            if sb { zrt_wide_arr_neg(&vb, cb); }
+            var cr = 0u64;
+            var j2 = 0u32;
+            while j2 < nl {
+                invariant j2 <= nl
+                decreases nl - j2
+                if j2 < r.length && j2 < vb.length {
+                    let s1 = r[j2] + vb[j2];
+                    let c1 = if s1 < r[j2] { 1u64 } else { 0u64 };
+                    let s2 = s1 + cr;
+                    let c2 = if s2 < s1 { 1u64 } else { 0u64 };
+                    r[j2] = s2;
+                    cr = c1 + c2;
+                }
+                j2 = j2 + 1u32;
+            }
+        } else if mode == 3u32 && !neg_q && r_nz {
+            // divCeil: if !neg_q && r_nz: q += 1
+            var cr = 1u64;
+            var j = 0u32;
+            while j < nl {
+                invariant j <= nl
+                decreases nl - j
+                if j < q.length {
+                    let s = q[j] + cr;
+                    cr = if s < q[j] { 1u64 } else { 0u64 };
+                    q[j] = s;
+                }
+                j = j + 1u32;
+            }
+        }
+    }
+    if q_dst != 0usize { zrt_wide_store_arr(q_dst, cb, &q); }
+    if r_dst != 0usize { zrt_wide_store_arr(r_dst, cb, &r); }
+}
+
+// `op`: 0=not, 1=and, 2=or, 3=xor, 4=bitrev, 5=bswap, 6=abs, 7=min_u, 8=max_u, 9=min_s, 10=max_s
+pub fn zig_rt_wide_bitop(dst: USize, a: USize, b: USize, bits: U32, op: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return; }
+    let va: Array<U64> = [];
+    let nl = zrt_wide_load_arr(a, cb, &va);
+    if op == 0u32 {
+        var i = 0u32;
+        while i < nl {
+            invariant i <= nl
+            decreases nl - i
+            if i < va.length { va[i] = va[i] ^ 0xFFFF_FFFF_FFFF_FFFFu64; }
+            i = i + 1u32;
+        }
+        zrt_wide_store_arr(dst, cb, &va);
+        return;
+    }
+    if op == 1u32 || op == 2u32 || op == 3u32 {
+        let vb: Array<U64> = [];
+        let _ = zrt_wide_load_arr(b, cb, &vb);
+        var i = 0u32;
+        while i < nl {
+            invariant i <= nl
+            decreases nl - i
+            if i < va.length && i < vb.length {
+                if op == 1u32 { va[i] = va[i] & vb[i]; }
+                else if op == 2u32 { va[i] = va[i] | vb[i]; }
+                else { va[i] = va[i] ^ vb[i]; }
+            }
+            i = i + 1u32;
+        }
+        zrt_wide_store_arr(dst, cb, &va);
+        return;
+    }
+    if op == 4u32 {
+        let res: Array<U64> = [];
+        var zi = 0u32;
+        while zi < nl {
+            invariant zi <= nl
+            decreases nl - zi
+            res.push(0u64);
+            zi = zi + 1u32;
+        }
+        var k = 0u32;
+        while k < cb {
+            invariant k <= cb
+            decreases cb - k
+            if zrt_wide_arr_get_bit(&va, k) != 0u32 {
+                let dbit = cb - 1u32 - k;
+                let di = dbit >> 6u32;
+                if di < res.length { res[di] = res[di] | (1u64 << u64_from_u32(dbit & 63u32)); }
+            }
+            k = k + 1u32;
+        }
+        zrt_wide_store_arr(dst, cb, &res);
+        return;
+    }
+    if op == 5u32 {
+        let nb = (cb + 7u32) >> 3u32;
+        let bytes: Array<U8> = [];
+        var k = 0u32;
+        while k < nb {
+            invariant k <= nb
+            decreases nb - k
+            bytes.push(unsafe { raw_read::<U8>(a + usize_from_u32(k)) });
+            k = k + 1u32;
+        }
+        var j = 0u32;
+        while j < nb {
+            invariant j <= nb
+            decreases nb - j
+            let src_idx = nb - 1u32 - j;
+            if src_idx < bytes.length {
+                unsafe { raw_write::<U8>(dst + usize_from_u32(j), bytes[src_idx]); }
+            }
+            j = j + 1u32;
+        }
+        return;
+    }
+    if op == 6u32 {
+        if zrt_wide_arr_get_bit(&va, cb - 1u32) != 0u32 { zrt_wide_arr_neg(&va, cb); }
+        zrt_wide_store_arr(dst, cb, &va);
+        return;
+    }
+    if op >= 7u32 && op <= 10u32 {
+        let is_sg = if op >= 9u32 { 1u32 } else { 0u32 };
+        let is_max = op == 8u32 || op == 10u32;
+        let cmp = zig_rt_wide_cmp(a, b, cb, is_sg);
+        let pick_b = if is_max { cmp < 0i32 } else { cmp > 0i32 };
+        if pick_b {
+            let vb: Array<U64> = [];
+            let _ = zrt_wide_load_arr(b, cb, &vb);
+            zrt_wide_store_arr(dst, cb, &vb);
+        } else {
+            zrt_wide_store_arr(dst, cb, &va);
+        }
+    }
+}
+
+// `op`: 0=clz, 1=ctz, 2=popCount
+pub fn zig_rt_wide_count(a: USize, bits: U32, op: U32) -> U32 {
+    returns(r => r <= 4096u32)
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0u32; }
+    let va: Array<U64> = [];
+    let _ = zrt_wide_load_arr(a, cb, &va);
+    if op == 0u32 {
+        var k = 0u32;
+        while k < cb {
+            invariant k <= cb
+            invariant k <= 4096u32
+            decreases cb - k
+            if zrt_wide_arr_get_bit(&va, cb - 1u32 - k) != 0u32 { return k; }
+            k = k + 1u32;
+        }
+        return cb;
+    }
+    if op == 1u32 {
+        var k = 0u32;
+        while k < cb {
+            invariant k <= cb
+            invariant k <= 4096u32
+            decreases cb - k
+            if zrt_wide_arr_get_bit(&va, k) != 0u32 { return k; }
+            k = k + 1u32;
+        }
+        return cb;
+    }
+    var cnt = 0u32;
+    var k = 0u32;
+    while k < cb {
+        invariant k <= cb
+        decreases cb - k
+        if zrt_wide_arr_get_bit(&va, k) != 0u32 { cnt = cnt + 1u32; }
+        k = k + 1u32;
+    }
+    if cnt > 4096u32 { 4096u32 } else { cnt }
+}
+
+pub fn zig_rt_wide_from_f64(dst: USize, v: F64, bits: U32, is_signed: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return; }
+    let nl = zrt_wide_nlimbs(cb);
+    let res: Array<U64> = [];
+    var zi = 0u32;
+    while zi < nl {
+        invariant zi <= nl
+        decreases nl - zi
+        res.push(0u64);
+        zi = zi + 1u32;
+    }
+    let fb = reinterpret::<U64>(v);
+    let neg = (fb >> 63u64) != 0u64;
+    let exp = u32_low((fb >> 52u64) & 2047u64);
+    let mant = (fb & 0x000F_FFFF_FFFF_FFFFu64) | 0x0010_0000_0000_0000u64;
+    prove exp <= 2047u32
+    if exp >= 1023u32 && exp < 2047u32 {
+        let e = exp - 1023u32;
+        if e <= 52u32 {
+            let shifted = mant >> u64_from_u32(52u32 - e);
+            if res.length > 0u32 { res[0] = shifted; }
+        } else {
+            let lsh = e - 52u32;
+            var k = 0u32;
+            while k < 53u32 {
+                invariant k <= 53u32
+                decreases 53u32 - k
+                if ((mant >> u64_from_u32(k)) & 1u64) != 0u64 {
+                    let pos = k + lsh;
+                    if pos < cb && (pos >> 6u32) < res.length {
+                        res[pos >> 6u32] = res[pos >> 6u32] | (1u64 << u64_from_u32(pos & 63u32));
+                    }
+                }
+                k = k + 1u32;
+            }
+        }
+        if neg && is_signed != 0u32 {
+            zrt_wide_arr_neg(&res, cb);
+        }
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+}
+
+pub fn zig_rt_wide_to_f64(a: USize, bits: U32, is_signed: U32) -> F64 {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return 0.0; }
+    let va: Array<U64> = [];
+    let _ = zrt_wide_load_arr(a, cb, &va);
+    var neg = false;
+    if is_signed != 0u32 && zrt_wide_arr_get_bit(&va, cb - 1u32) != 0u32 {
+        neg = true;
+        zrt_wide_arr_neg(&va, cb);
+    }
+    // Find MSB position
+    var msb = cb;
+    var k = cb;
+    while k > 0u32 {
+        decreases k
+        k = k - 1u32;
+        if zrt_wide_arr_get_bit(&va, k) != 0u32 { msb = k; break; }
+    }
+    if msb >= cb { return 0.0; }
+    if msb >= 1024u32 { return if neg { zrt_f64_neg_inf() } else { zrt_f64_pos_inf() }; }
+    // Extract top 53 bits + round-to-nearest-even
+    var mant = 0u64;
+    var j = 0u32;
+    while j < 53u32 {
+        invariant j <= 53u32
+        decreases 53u32 - j
+        if j <= msb {
+            let bit_v = zrt_wide_arr_get_bit(&va, msb - j);
+            if bit_v != 0u32 { mant = mant | (1u64 << u64_from_u32(52u32 - j)); }
+        }
+        j = j + 1u32;
+    }
+    var round_up = false;
+    if msb >= 53u32 {
+        let guard_pos = msb - 53u32;
+        if zrt_wide_arr_get_bit(&va, guard_pos) != 0u32 {
+            var sticky = false;
+            var sk = 0u32;
+            while sk < guard_pos {
+                invariant sk <= guard_pos
+                decreases guard_pos - sk
+                if zrt_wide_arr_get_bit(&va, sk) != 0u32 { sticky = true; break; }
+                sk = sk + 1u32;
+            }
+            if sticky || (mant & 1u64) != 0u64 { round_up = true; }
+        }
+    }
+    var exp_f = msb + 1023u32;
+    if round_up {
+        mant = mant + 1u64;
+        if (mant & 0x0020_0000_0000_0000u64) != 0u64 {
+            mant = mant >> 1u64;
+            exp_f = exp_f + 1u32;
+        }
+    }
+    if exp_f >= 2047u32 { return if neg { zrt_f64_neg_inf() } else { zrt_f64_pos_inf() }; }
+    let sign_b = if neg { 0x8000_0000_0000_0000u64 } else { 0u64 };
+    reinterpret::<F64>(sign_b | (u64_from_u32(exp_f) << 52u64) | (mant & 0x000F_FFFF_FFFF_FFFFu64))
+}
+
+// ============================================================================
+// IEEE-754 binary128 (f128) & x87 80-bit extended (f80) Conversion Helpers
+// ============================================================================
+
+pub fn zig_rt_f128_from_f64(dst: USize, x: F64) -> Unit {
+    let bits = reinterpret::<U64>(x);
+    let sign = bits & 0x8000_0000_0000_0000u64;
+    let exp = u32_low((bits >> 52u64) & 2047u64);
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    prove exp <= 2047u32
+    var hi = sign;
+    var lo = 0u64;
+    if exp == 0u32 {
+        if mant != 0u64 {
+            var m = mant;
+            var e = 0u32;
+            var steps = 0u32;
+            while steps < 52u32 && (m & 0x0010_0000_0000_0000u64) == 0u64 {
+                invariant steps <= 52u32
+                decreases 52u32 - steps
+                m = m << 1u64;
+                e = e + 1u32;
+                steps = steps + 1u32;
+            }
+            let frac = m & 0x000F_FFFF_FFFF_FFFFu64;
+            let qexp = 16383u32 - 1022u32 - e;
+            hi = sign | (u64_from_u32(qexp) << 48u64) | (frac >> 4u64);
+            lo = (frac & 15u64) << 60u64;
+        }
+    } else if exp == 2047u32 {
+        hi = sign | 0x7FFF_0000_0000_0000u64 | (mant >> 4u64);
+        lo = (mant & 15u64) << 60u64;
+    } else {
+        let qexp = exp + (16383u32 - 1023u32);
+        hi = sign | (u64_from_u32(qexp) << 48u64) | (mant >> 4u64);
+        lo = (mant & 15u64) << 60u64;
+    }
+    unsafe {
+        raw_write::<U64>(dst, lo);
+        raw_write::<U64>(dst + 8usize, hi);
+    }
+}
+
+pub fn zig_rt_f128_to_f64(src: USize) -> F64 {
+    let lo = unsafe { raw_read::<U64>(src) };
+    let hi = unsafe { raw_read::<U64>(src + 8usize) };
+    let sign = hi & 0x8000_0000_0000_0000u64;
+    let exp = u32_low((hi >> 48u64) & 0x7FFFu64);
+    let mhi = hi & 0x0000_FFFF_FFFF_FFFFu64;
+    prove exp <= 32767u32
+    if exp == 32767u32 {
+        if mhi == 0u64 && lo == 0u64 { return reinterpret::<F64>(sign | 0x7FF0_0000_0000_0000u64); }
+        let qm = ((mhi << 4u64) | (lo >> 60u64)) | 0x0008_0000_0000_0000u64;
+        return reinterpret::<F64>(sign | 0x7FF0_0000_0000_0000u64 | (qm & 0x000F_FFFF_FFFF_FFFFu64));
+    }
+    if exp == 0u32 { return reinterpret::<F64>(sign); }
+    let e = reinterpret::<I32>(exp) - 16383i32;
+    if e > 1023i32 { return reinterpret::<F64>(sign | 0x7FF0_0000_0000_0000u64); }
+    if e < -1075i32 { return reinterpret::<F64>(sign); }
+    var mant52 = (mhi << 4u64) | (lo >> 60u64);
+    let rem60 = lo & 0x0FFF_FFFF_FFFF_FFFFu64;
+    if e >= -1022i32 {
+        let half60 = 0x0800_0000_0000_0000u64;
+        let round_up = rem60 > half60 || (rem60 == half60 && (mant52 & 1u64) != 0u64);
+        var fexp = reinterpret::<U32>(e + 1023i32);
+        if round_up {
+            mant52 = mant52 + 1u64;
+            if (mant52 & 0x0010_0000_0000_0000u64) != 0u64 {
+                mant52 = 0u64;
+                fexp = fexp + 1u32;
+            }
+        }
+        return reinterpret::<F64>(sign | (u64_from_u32(fexp) << 52u64) | (mant52 & 0x000F_FFFF_FFFF_FFFFu64));
+    }
+    let sig = 0x0010_0000_0000_0000u64 | mant52;
+    let sh = reinterpret::<U32>(-1022i32 - e);
+    if sh >= 54u32 { return reinterpret::<F64>(sign); }
+    let dm = sig >> u64_from_u32(sh);
+    reinterpret::<F64>(sign | dm)
+}
+
+pub fn zig_rt_f80_from_f64(dst: USize, x: F64) -> Unit {
+    let bits = reinterpret::<U64>(x);
+    let sign = u32_low((bits >> 48u64) & 0x8000u64);
+    let exp = u32_low((bits >> 52u64) & 2047u64);
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    prove exp <= 2047u32
+    var sig = 0u64;
+    var se = sign;
+    if exp == 0u32 {
+        if mant != 0u64 {
+            var m = mant;
+            var e = 0u32;
+            var steps = 0u32;
+            while steps < 52u32 && (m & 0x0010_0000_0000_0000u64) == 0u64 {
+                invariant steps <= 52u32
+                decreases 52u32 - steps
+                m = m << 1u64;
+                e = e + 1u32;
+                steps = steps + 1u32;
+            }
+            sig = m << 11u64;
+            se = sign | (16383u32 - 1022u32 - e);
+        }
+    } else if exp == 2047u32 {
+        se = sign | 0x7FFFu32;
+        sig = 0x8000_0000_0000_0000u64 | (mant << 11u64);
+    } else {
+        se = sign | (exp + (16383u32 - 1023u32));
+        sig = 0x8000_0000_0000_0000u64 | (mant << 11u64);
+    }
+    unsafe {
+        raw_write::<U64>(dst, sig);
+        raw_write::<U8>(dst + 8usize, u8_from_u32_trunc(se & 255u32));
+        raw_write::<U8>(dst + 9usize, u8_from_u32_trunc((se >> 8u32) & 255u32));
+    }
+}
+
+pub fn zig_rt_f80_to_f64(src: USize) -> F64 {
+    let sig = unsafe { raw_read::<U64>(src) };
+    let b0 = u32_from_u8(unsafe { raw_read::<U8>(src + 8usize) });
+    let b1 = u32_from_u8(unsafe { raw_read::<U8>(src + 9usize) });
+    let se = b0 | (b1 << 8u32);
+    let sign = u64_from_u32((se >> 15u32) & 1u32) << 63u64;
+    let exp = se & 0x7FFFu32;
+    prove exp <= 32767u32
+    if exp == 32767u32 {
+        let frac = sig & 0x7FFF_FFFF_FFFF_FFFFu64;
+        if frac == 0u64 { return reinterpret::<F64>(sign | 0x7FF0_0000_0000_0000u64); }
+        return reinterpret::<F64>(sign | 0x7FF8_0000_0000_0000u64 | ((frac >> 11u64) & 0x000F_FFFF_FFFF_FFFFu64));
+    }
+    if exp == 0u32 && sig == 0u64 { return reinterpret::<F64>(sign); }
+    let e = reinterpret::<I32>(exp) - 16383i32;
+    if e > 1023i32 { return reinterpret::<F64>(sign | 0x7FF0_0000_0000_0000u64); }
+    if e < -1075i32 { return reinterpret::<F64>(sign); }
+    let frac = sig & 0x7FFF_FFFF_FFFF_FFFFu64;
+    var mant52 = frac >> 11u64;
+    let rem11 = frac & 0x7FFu64;
+    if e >= -1022i32 {
+        let round_up = rem11 > 0x400u64 || (rem11 == 0x400u64 && (mant52 & 1u64) != 0u64);
+        var fexp = reinterpret::<U32>(e + 1023i32);
+        if round_up {
+            mant52 = mant52 + 1u64;
+            if (mant52 & 0x0010_0000_0000_0000u64) != 0u64 {
+                mant52 = 0u64;
+                fexp = fexp + 1u32;
+            }
+        }
+        return reinterpret::<F64>(sign | (u64_from_u32(fexp) << 52u64) | (mant52 & 0x000F_FFFF_FFFF_FFFFu64));
+    }
+    let dm = (0x0010_0000_0000_0000u64 | mant52) >> u64_from_u32(reinterpret::<U32>(-1022i32 - e));
+    reinterpret::<F64>(sign | dm)
+}
