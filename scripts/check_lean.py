@@ -4,19 +4,27 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
 BUNDLED_STDLIB_LEAN = [
+    "stdlib/lean/Init/Core.lean",
+    "stdlib/lean/Init/Logic.lean",
     "stdlib/lean/Init/Data/Nat.lean",
     "stdlib/lean/Init/Data/Int.lean",
     "stdlib/lean/Init/Data/BitVec.lean",
     "stdlib/lean/Init/Data/List.lean",
     "stdlib/lean/Init/Data/Array.lean",
+    "stdlib/lean/Init/Data/Option.lean",
+    "stdlib/lean/Init/Data/Prod.lean",
+    "stdlib/lean/Init/Data/Sum.lean",
+    "stdlib/lean/Init/Data/String.lean",
     "stdlib/lean/Std/Data/HashMap.lean",
     "stdlib/lean/Init.lean",
 ]
@@ -35,6 +43,8 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp17_phase3_exec.lean", 0),
     ("fixtures/lean/cp18_phase4_tactics.lean", None),
     ("fixtures/lean/cp19_phase5_macros_meta.lean", 0),
+    ("fixtures/lean/cp20_phase6_lake_mathlib.lean", 0),
+    ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -324,6 +334,22 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
         for rel in FORMAL_BENCH_LEAN_NEGATIVE:
             _check_file_exists(rel)
             check(f"bench-neg {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=4)
+
+        # 8. `.dewolean` binary summary cache (miss -> write -> hit -> invalidation)
+        with tempfile.TemporaryDirectory(prefix="dewolean_cache_") as cdir:
+            cenv = dict(os.environ)
+            cenv["DEW_LEAN_CACHE_DIR"] = cdir
+            cmd_c = [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/lake_demo/src/Main.lean"]
+            r1 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+            dewolean_files = list(Path(cdir).glob("*.dewolean"))
+            r2 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+            if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1 and dewolean_files[0].stat().st_size == 32:
+                passed += 1
+            else:
+                failed += 1
+                msg = f"FAIL [.dewolean cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files}\n"
+                failures.append(msg)
+                sys.stderr.write(msg)
 
     elapsed = time.monotonic() - t_start
     mode = "smoke" if smoke else "full"
