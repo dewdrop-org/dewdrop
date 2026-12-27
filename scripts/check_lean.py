@@ -47,6 +47,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp21_wave7_elab_unify.lean", 0),
     ("fixtures/lean/cp22_wave8_kernel_complete.lean", 0),
     ("fixtures/lean/cp23_wave9_typeclasses.lean", 0),
+    ("fixtures/lean/cp24_wave10_exec_runtime.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
