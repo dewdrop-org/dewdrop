@@ -48,6 +48,7 @@ NON_AUTO_MODULES = frozenset({
     "libc_stdio",
     "libc_scanf",
     "k1_posix",
+    "zig_rt",
 })
 
 # Internal extern "rt" helpers in stdlib that are implementation details, not public API.

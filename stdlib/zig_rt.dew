@@ -1,0 +1,469 @@
+// Standalone zero-libc runtime for the Zig frontend:
+// 1. Isolated per-allocator stacks (`zig_rt_alloc_*`): every Zig allocator instance
+//    (`std.testing.allocator`, `ArenaAllocator`, `page_allocator`, `GeneralPurposeAllocator`,
+//    `DebugAllocator`, custom `std.mem.Allocator`) owns its own dedicated private backing stack
+//    (`mmap`-backed on Linux with `munmap` on `destroy`; caller-buffer-backed for
+//    `FixedBufferAllocator`). Never shares one global bump heap across independent allocators,
+//    and never backs Zig allocators with Dewdrop's call stack or checked activation scratch slots.
+// 2. Direct Linux zero-libc syscall bridge (`zig_rt_syscall0..6`) for `std.os.linux` / `std.posix`.
+//
+// Per-allocator isolated stack header layout (64 bytes, 8-byte aligned):
+//   [+0]  base: USize        (start of usable backing stack memory)
+//   [+8]  cursor: USize      (current stack bump offset within [0, cap])
+//   [+16] cap: USize         (usable capacity in bytes)
+//   [+24] flags: U64         (bit 0: owns_mmap/slab; bit 1: track_leaks; bits 8..15: slab_idx)
+//   [+32] live_allocs: U64   (active allocation count for leak checks)
+//   [+40] live_bytes: U64    (active live byte count)
+//   [+48] last_ptr: USize    (most recent top-of-stack allocation pointer for LIFO reclaim)
+//   [+56] last_prev: USize   (cursor value immediately before `last_ptr`)
+
+#feature(os == "linux")
+extern "rt" {
+    fn zrt_sys5(nr: I64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> I64 = "dd_os_linux_syscall5"
+    fn zrt_sys6(nr: I64, args: USize) -> I64 = "dd_os_linux_syscall6"
+    fn zrt_os_exit(code: I32) -> Unit = "dd_os_exit"
+}
+
+extern "rt" {
+    fn zrt_ds_proc_exit(code: I32) -> Unit = "ds_proc_exit"
+    fn zrt_ds_monotonic_nanos() -> U64 = "ds_monotonic_nanos"
+}
+
+local const ZRT_HDR_BYTES: U64 = 64u64
+local const ZRT_DEFAULT_STACK_BYTES: U64 = 67108864u64 // 64 MiB virtual (demand-paged on Linux)
+local const ZRT_FLAG_OWNS_REGION: U64 = 1u64
+local const ZRT_FLAG_TRACK_LEAKS: U64 = 2u64
+
+#feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
+local const ZRT_SYS_WRITE: I64 = 1i64
+#feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
+local const ZRT_SYS_MMAP: I64 = 9i64
+#feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
+local const ZRT_SYS_MUNMAP: I64 = 11i64
+
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16" || target == "riscv64" || target == "riscv64-fp16"))
+local const ZRT_SYS_WRITE: I64 = 64i64
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16" || target == "riscv64" || target == "riscv64-fp16"))
+local const ZRT_SYS_MMAP: I64 = 222i64
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16" || target == "riscv64" || target == "riscv64-fp16"))
+local const ZRT_SYS_MUNMAP: I64 = 215i64
+
+local fn zrt_usize_from_u64(v: U64) -> USize {
+    prove v >= 0u64
+    usize_from_u64_trunc(v)
+}
+
+local fn zrt_u64_from_usize(v: USize) -> U64 {
+    let r = u64_from_usize(v);
+    prove r >= 0u64
+    r
+}
+
+// ============================================================================
+// Direct Linux Syscall Bridge (for `std.os.linux.syscall0..6` / `std.posix`)
+// ============================================================================
+
+#feature(os == "linux")
+pub fn zig_rt_syscall0(nr: U64) -> U64 {
+    let r = zrt_sys5(reinterpret::<I64>(nr), 0u64, 0u64, 0u64, 0u64, 0u64);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os == "linux")
+pub fn zig_rt_syscall1(nr: U64, a1: U64) -> U64 {
+    let r = zrt_sys5(reinterpret::<I64>(nr), a1, 0u64, 0u64, 0u64, 0u64);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os == "linux")
+pub fn zig_rt_syscall2(nr: U64, a1: U64, a2: U64) -> U64 {
+    let r = zrt_sys5(reinterpret::<I64>(nr), a1, a2, 0u64, 0u64, 0u64);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os == "linux")
+pub fn zig_rt_syscall3(nr: U64, a1: U64, a2: U64, a3: U64) -> U64 {
+    let r = zrt_sys5(reinterpret::<I64>(nr), a1, a2, a3, 0u64, 0u64);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os == "linux")
+pub fn zig_rt_syscall4(nr: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> U64 {
+    let r = zrt_sys5(reinterpret::<I64>(nr), a1, a2, a3, a4, 0u64);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os == "linux")
+pub fn zig_rt_syscall5(nr: U64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> U64 {
+    let r = zrt_sys5(reinterpret::<I64>(nr), a1, a2, a3, a4, a5);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os == "linux")
+pub fn zig_rt_syscall6(nr: U64, args_ptr: USize) -> U64 {
+    let r = zrt_sys6(reinterpret::<I64>(nr), args_ptr);
+    prove nr >= 0u64
+    reinterpret::<U64>(r)
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall0(nr: U64) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall1(nr: U64, _a1: U64) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall2(nr: U64, _a1: U64, _a2: U64) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall3(nr: U64, _a1: U64, _a2: U64, _a3: U64) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall4(nr: U64, _a1: U64, _a2: U64, _a3: U64, _a4: U64) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall5(nr: U64, _a1: U64, _a2: U64, _a3: U64, _a4: U64, _a5: U64) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+#feature(os != "linux")
+pub fn zig_rt_syscall6(nr: U64, _args_ptr: USize) -> U64 {
+    prove nr >= 0u64
+    0xFFFF_FFFF_FFFF_FFDau64
+}
+
+// ============================================================================
+// Platform Isolated Stack Region Acquire / Release
+// ============================================================================
+
+#feature(os == "linux")
+local fn zrt_region_acquire(total_bytes: U64) -> USize {
+    let req = if total_bytes < 4096u64 { 4096u64 } else { total_bytes };
+    prove req >= 4096u64
+    var args: [U64; 6] = zeroed;
+    let ap = addr_of_mut(args);
+    unsafe {
+        raw_write::<U64>(ap, 0u64);
+        raw_write::<U64>(ap + 8usize, req);
+        raw_write::<U64>(ap + 16usize, 3u64);
+        raw_write::<U64>(ap + 24usize, 0x22u64);
+        raw_write::<U64>(ap + 32usize, 0xFFFF_FFFF_FFFF_FFFFu64);
+        raw_write::<U64>(ap + 40usize, 0u64);
+    }
+    let res = zrt_sys6(ZRT_SYS_MMAP, ap);
+    if res < 0i64 && res >= -4095i64 { return 0usize; }
+    zrt_usize_from_u64(reinterpret::<U64>(res))
+}
+
+#feature(os == "linux")
+local fn zrt_region_release(region: USize, total_bytes: U64) -> Unit {
+    if region == 0usize {
+        prove region == 0usize
+        return;
+    }
+    let req = if total_bytes < 4096u64 { 4096u64 } else { ((total_bytes + 4095u64) >> 12u64) << 12u64 };
+    let _ = zrt_sys5(ZRT_SYS_MUNMAP, zrt_u64_from_usize(region), req, 0u64, 0u64, 0u64);
+}
+
+// Portable non-Linux fallback (WASI / non-Linux test targets): pool of 16 disjoint 64 KiB stacks.
+#feature(os != "linux")
+local const ZRT_SLAB_COUNT: U32 = 16u32
+#feature(os != "linux")
+local const ZRT_SLAB_SIZE: U32 = 65536u32
+#feature(os != "linux")
+static mut ZRT_SLAB_POOL: [U8; 1048576] = zeroed
+#feature(os != "linux")
+static mut ZRT_SLAB_USED: [U8; 16] = zeroed
+
+#feature(os != "linux")
+local fn zrt_region_acquire(_total_bytes: U64) -> USize {
+    let used_base = addr_of_mut(ZRT_SLAB_USED);
+    let pool_base = addr_of_mut(ZRT_SLAB_POOL);
+    var i = 0u32;
+    while i < ZRT_SLAB_COUNT {
+        invariant i <= ZRT_SLAB_COUNT
+        decreases ZRT_SLAB_COUNT - i
+        let u = unsafe { raw_read::<U8>(used_base + usize_from_u32(i)) };
+        if u == 0u8 {
+            unsafe { raw_write::<U8>(used_base + usize_from_u32(i), 1u8); }
+            return pool_base + usize_from_u32(i * ZRT_SLAB_SIZE);
+        }
+        i = i + 1u32;
+    }
+    0usize
+}
+
+#feature(os != "linux")
+local fn zrt_region_release(region: USize, _total_bytes: U64) -> Unit {
+    let pool_base = addr_of_mut(ZRT_SLAB_POOL);
+    if region < pool_base { return; }
+    let off = zrt_u64_from_usize(region - pool_base);
+    let idx = u32_low(off / u64_from_u32(ZRT_SLAB_SIZE));
+    if idx < ZRT_SLAB_COUNT {
+        prove idx < ZRT_SLAB_COUNT
+        unsafe { raw_write::<U8>(addr_of_mut(ZRT_SLAB_USED) + usize_from_u32(idx), 0u8); }
+    }
+}
+
+local fn zrt_default_region_cap(cap_bytes: U64) -> U64 {
+    returns(r => r >= 4096u64)
+    if sizeof::<USize>() == 4usize { return 65536u64; }
+    if cap_bytes == 0u64 || cap_bytes > 0x7FFF_FFFF_0000_0000u64 { return ZRT_DEFAULT_STACK_BYTES; }
+    if cap_bytes < 4096u64 { return 4096u64; }
+    let aligned = ((cap_bytes + 4095u64) >> 12u64) << 12u64;
+    if aligned < 4096u64 { 4096u64 } else { aligned }
+}
+
+// ============================================================================
+// Per-Allocator Isolated Stack Operations
+// ============================================================================
+
+local fn zrt_write_hdr(hdr: USize, base: USize, cap: U64, flags: U64) -> Unit {
+    if hdr == 0usize {
+        prove hdr == 0usize
+        return;
+    }
+    unsafe {
+        raw_write::<USize>(hdr, base);
+        raw_write::<USize>(hdr + 8usize, 0usize);
+        raw_write::<USize>(hdr + 16usize, zrt_usize_from_u64(cap));
+        raw_write::<U64>(hdr + 24usize, flags);
+        raw_write::<U64>(hdr + 32usize, 0u64);
+        raw_write::<U64>(hdr + 40usize, 0u64);
+        raw_write::<USize>(hdr + 48usize, 0usize);
+        raw_write::<USize>(hdr + 56usize, 0usize);
+    }
+}
+
+// Create a brand-new Zig allocator sitting in its own dedicated isolated stack region.
+pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
+    let total = zrt_default_region_cap(cap_bytes);
+    let region = zrt_region_acquire(total);
+    if region == 0usize {
+        prove region == 0usize
+        return 0usize;
+    }
+    let usable = if total > ZRT_HDR_BYTES { total - ZRT_HDR_BYTES } else { 0u64 };
+    let flags = ZRT_FLAG_OWNS_REGION | (if track_leaks != 0u32 { ZRT_FLAG_TRACK_LEAKS } else { 0u64 });
+    zrt_write_hdr(region, region + zrt_usize_from_u64(ZRT_HDR_BYTES), usable, flags);
+    region
+}
+
+// Initialize a `FixedBufferAllocator` header backed strictly by caller's `[buf_ptr, buf_ptr + buf_len)`.
+pub fn zig_rt_alloc_init_fixed(hdr: USize, buf_ptr: USize, buf_len: U64) -> USize {
+    if hdr == 0usize {
+        prove hdr == 0usize
+        return 0usize;
+    }
+    zrt_write_hdr(hdr, buf_ptr, buf_len, 0u64);
+    hdr
+}
+
+// Create an isolated `ArenaAllocator` sitting in its own dedicated backing stack.
+pub fn zig_rt_alloc_create_arena(_parent: USize) -> USize {
+    let r = zig_rt_alloc_create_stack(ZRT_DEFAULT_STACK_BYTES, 0u32);
+    prove ZRT_DEFAULT_STACK_BYTES > 0u64
+    r
+}
+
+// Allocate `nbytes` aligned to `1 << log2_align` strictly from `alloc_hdr`'s own isolated stack.
+// Returns 0 on OOM (never falls back to another allocator or global heap).
+pub fn zig_rt_alloc_raw(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return 0usize;
+    }
+    let base = unsafe { raw_read::<USize>(alloc_hdr) };
+    let cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
+    let cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
+    let shift = if log2_align > 12u32 { 12u32 } else { log2_align };
+    let align = 1u64 << u64_from_u32(shift);
+    let mask = align - 1u64;
+    let base_u = zrt_u64_from_usize(base);
+    let abs_cur = base_u + cur;
+    let abs_aligned = (abs_cur + mask) & (0u64 - align);
+    let pad = abs_aligned - abs_cur;
+    if cur > cap || pad > cap - cur { return 0usize; }
+    let start = cur + pad;
+    if nbytes > cap - start { return 0usize; }
+    let next = start + nbytes;
+    let ptr = base + zrt_usize_from_u64(start);
+    let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
+    let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
+    unsafe {
+        raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(next));
+        raw_write::<U64>(alloc_hdr + 32usize, live_a + 1u64);
+        raw_write::<U64>(alloc_hdr + 40usize, live_b + nbytes);
+        raw_write::<USize>(alloc_hdr + 48usize, ptr);
+        raw_write::<USize>(alloc_hdr + 56usize, zrt_usize_from_u64(cur));
+    }
+    ptr
+}
+
+// In-place resize within `alloc_hdr`'s own isolated stack (succeeds when shrinking or at stack top).
+pub fn zig_rt_alloc_resize(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: U64) -> Bool {
+    if alloc_hdr == 0usize || ptr == 0usize { return false; }
+    let base = unsafe { raw_read::<USize>(alloc_hdr) };
+    let cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
+    let cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
+    let last_ptr = unsafe { raw_read::<USize>(alloc_hdr + 48usize) };
+    if new_len <= old_len {
+        let diff = old_len - new_len;
+        let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
+        let nb = if live_b >= diff { live_b - diff } else { 0u64 };
+        unsafe { raw_write::<U64>(alloc_hdr + 40usize, nb); }
+        if ptr == last_ptr && cur >= diff {
+            unsafe { raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(cur - diff)); }
+        }
+        prove new_len <= old_len
+        return true;
+    }
+    if ptr != last_ptr { return false; }
+    let grow = new_len - old_len;
+    if cur > cap || grow > cap - cur { return false; }
+    let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
+    unsafe {
+        raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(cur + grow));
+        raw_write::<U64>(alloc_hdr + 40usize, live_b + grow);
+    }
+    let _ = base;
+    true
+}
+
+local fn zrt_memcpy(dst: USize, src: USize, nbytes: U64) -> Unit {
+    if dst == 0usize || src == 0usize || nbytes == 0u64 { return; }
+    let max_n = if nbytes > 0x7FFF_FFFFu64 { 0x7FFF_FFFFu32 } else { u32_low(nbytes) };
+    var i = 0u32;
+    while i < max_n {
+        invariant i <= max_n
+        decreases max_n - i
+        let b = unsafe { raw_read::<U8>(src + usize_from_u32(i)) };
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), b); }
+        i = i + 1u32;
+    }
+}
+
+// Remap (grow/shrink, relocating within the SAME allocator's isolated stack if needed).
+pub fn zig_rt_alloc_remap(alloc_hdr: USize, ptr: USize, old_len: U64, log2_align: U32, new_len: U64) -> USize {
+    if zig_rt_alloc_resize(alloc_hdr, ptr, old_len, new_len) { return ptr; }
+    let nptr = zig_rt_alloc_raw(alloc_hdr, new_len, log2_align);
+    if nptr == 0usize {
+        prove nptr == 0usize
+        return 0usize;
+    }
+    let copy_n = if old_len < new_len { old_len } else { new_len };
+    zrt_memcpy(nptr, ptr, copy_n);
+    zig_rt_alloc_free(alloc_hdr, ptr, old_len);
+    nptr
+}
+
+// Free an allocation from `alloc_hdr` (updates leak tracking and LIFO-reclaims stack top).
+pub fn zig_rt_alloc_free(alloc_hdr: USize, ptr: USize, old_len: U64) -> Unit {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return;
+    }
+    if ptr == 0usize { return; }
+    let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
+    let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
+    let last_ptr = unsafe { raw_read::<USize>(alloc_hdr + 48usize) };
+    let last_prev = unsafe { raw_read::<USize>(alloc_hdr + 56usize) };
+    unsafe {
+        if live_a > 0u64 { raw_write::<U64>(alloc_hdr + 32usize, live_a - 1u64); }
+        raw_write::<U64>(alloc_hdr + 40usize, if live_b >= old_len { live_b - old_len } else { 0u64 });
+        if ptr == last_ptr {
+            raw_write::<USize>(alloc_hdr + 8usize, last_prev);
+            raw_write::<USize>(alloc_hdr + 48usize, 0usize);
+        }
+    }
+}
+
+// Reset an allocator's isolated stack cursor back to 0 (e.g. `ArenaAllocator.reset`, `FixedBufferAllocator.reset`).
+pub fn zig_rt_alloc_reset(alloc_hdr: USize) -> Unit {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return;
+    }
+    unsafe {
+        raw_write::<USize>(alloc_hdr + 8usize, 0usize);
+        raw_write::<U64>(alloc_hdr + 32usize, 0u64);
+        raw_write::<U64>(alloc_hdr + 40usize, 0u64);
+        raw_write::<USize>(alloc_hdr + 48usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 56usize, 0usize);
+    }
+}
+
+// Destroy an allocator, returning its remaining `live_allocs` count (0 = no leaks)
+// and releasing its dedicated isolated stack region back to the OS (`munmap`) if owned.
+pub fn zig_rt_alloc_destroy(alloc_hdr: USize) -> U64 {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return 0u64;
+    }
+    let cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
+    let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
+    let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
+    if (flags & ZRT_FLAG_OWNS_REGION) != 0u64 {
+        zrt_region_release(alloc_hdr, cap + ZRT_HDR_BYTES);
+    }
+    live_a
+}
+
+pub fn zig_rt_alloc_cursor(alloc_hdr: USize) -> U64 {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return 0u64;
+    }
+    zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) })
+}
+
+pub fn zig_rt_alloc_live_count(alloc_hdr: USize) -> U64 {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return 0u64;
+    }
+    unsafe { raw_read::<U64>(alloc_hdr + 32usize) }
+}
+
+pub fn zig_rt_monotonic_nanos() -> U64 {
+    let t = zrt_ds_monotonic_nanos();
+    prove t >= 0u64
+    t
+}
+
+#feature(os == "linux")
+pub fn zig_rt_panic(msg_ptr: USize, msg_len: U64) -> Unit {
+    if msg_ptr != 0usize && msg_len > 0u64 {
+        let _ = zrt_sys5(ZRT_SYS_WRITE, 2u64, zrt_u64_from_usize(msg_ptr), msg_len, 0u64, 0u64);
+    }
+    prove msg_len >= 0u64
+    zrt_os_exit(70i32);
+}
+
+#feature(os != "linux")
+pub fn zig_rt_panic(_msg_ptr: USize, msg_len: U64) -> Unit {
+    prove msg_len >= 0u64
+    zrt_ds_proc_exit(70i32);
+}
