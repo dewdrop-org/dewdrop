@@ -2394,6 +2394,13 @@ local fn zig_parse_type_prefixes(
             p = te;
             continue;
         }
+        if tk == FETOK_OP && fe_tok_is2(tok, 42u32, 42u32) {
+            wraps.push(1u32); wraps.push(0u32); wraps.push(0u32);
+            let p_next_star = u32_low(tok) + 1u32;
+            if p_next_star <= p || p_next_star > e { break; }
+            p = p_next_star;
+            continue;
+        }
         if tk == FETOK_OP && fe_tok_is1(tok, 42u32) {
             var pflags = 0u32;
             p = te;
@@ -2636,6 +2643,624 @@ fn zig_resolve_type_info_step(module: Words, scope_hash: U32, cur_ty: U32, chain
     ty
 }
 
+// Resolve peer type across 1+ Zig types (comptime_int/float, widening ints/floats, null -> ?T, string/many-ptr).
+fn zig_peer_type_resolve(module: Words, tys: Words) -> U32 {
+    returns(r => r <= U32_MAX)
+    let n = tys.length;
+    if n == 0u32 { return FETY_VOID; }
+    var res = tys[0];
+    var saw_null = res == FETY_VOID;
+    var i = 1u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let t = tys[i];
+        if t == 0u32 { i = i + 1u32; continue; }
+        if t == FETY_VOID {
+            saw_null = true;
+            if res != 0u32 && res != FETY_VOID && fe_ty_kind(module, res) != FETK_OPT {
+                res = fe_make_opt_ty(module, res);
+            }
+            i = i + 1u32;
+            continue;
+        }
+        if res == 0u32 || res == FETY_VOID {
+            res = if saw_null && fe_ty_kind(module, t) != FETK_OPT { fe_make_opt_ty(module, t) } else { t };
+            i = i + 1u32;
+            continue;
+        }
+        if res == t { i = i + 1u32; continue; }
+        // comptime_int / comptime_float yield to concrete numeric peer
+        if res == FETY_COMPTIME_INT || res == FETY_COMPTIME_FLOAT {
+            res = t;
+            i = i + 1u32;
+            continue;
+        }
+        if t == FETY_COMPTIME_INT || t == FETY_COMPTIME_FLOAT {
+            i = i + 1u32;
+            continue;
+        }
+        // Optional absorbs non-optional
+        if fe_ty_kind(module, t) == FETK_OPT && fe_ty_kind(module, res) != FETK_OPT {
+            res = t;
+            i = i + 1u32;
+            continue;
+        }
+        if fe_ty_kind(module, res) == FETK_OPT && fe_ty_kind(module, t) != FETK_OPT {
+            i = i + 1u32;
+            continue;
+        }
+        // Many-pointer `[*:0]const u8` / `[*]const u8` absorbs string literal / slice
+        let rk = fe_ty_kind(module, res);
+        let tk = fe_ty_kind(module, t);
+        if tk == FETK_PTR && (fe_ty_extra(module, t) & FE_PTR_FLAG_MANY) != 0u32 &&
+            (rk == FETK_SLICE || (rk == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, res)) == FETK_ARRAY)) {
+            res = t;
+            i = i + 1u32;
+            continue;
+        }
+        if rk == FETK_PTR && (fe_ty_extra(module, res) & FE_PTR_FLAG_MANY) != 0u32 &&
+            (tk == FETK_SLICE || (tk == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, t)) == FETK_ARRAY)) {
+            i = i + 1u32;
+            continue;
+        }
+        // Float widening: f16/f32 < f64
+        let rd = fe_ty_dew(module, res);
+        let td = fe_ty_dew(module, t);
+        if fe_is_float_dew(rd) && fe_is_float_dew(td) {
+            let rb = if rd == TY_F32 { 32u32 } else { 64u32 };
+            let tb = if td == TY_F32 { 32u32 } else { 64u32 };
+            if tb > rb { res = t; }
+            i = i + 1u32;
+            continue;
+        }
+        // Integer widening: pick wider bit width (or signed if equal)
+        let r_int = fe_is_int_dew(rd) || rk == FETK_BIT_INT;
+        let t_int = fe_is_int_dew(td) || tk == FETK_BIT_INT;
+        if r_int && t_int {
+            let rb = if rk == FETK_BIT_INT { fe_ty_aux(module, res) } else { fe_int_bits(rd) };
+            let tb = if tk == FETK_BIT_INT { fe_ty_aux(module, t) } else { fe_int_bits(td) };
+            if tb > rb { res = t; }
+            i = i + 1u32;
+            continue;
+        }
+        i = i + 1u32;
+    }
+    res
+}
+
+// Resolve a simple type span (`prim`, `*T`, `[*c]T`, `[]T`, `?T`, `Named`, `@This()`) without recursing into `zig_resolve_type_core`.
+local fn zig_resolve_simple_type_span(module: Words, scope_hash: U32, span: U64) -> U32 {
+    returns(r => r <= U32_MAX)
+    let s = u32_low(span);
+    let e = u32_high(span);
+    if s >= e { return 0u32; }
+    let tinfo: Array<U32> = [0u32, 0u32];
+    let wraps: Array<U32> = [];
+    let p = zig_parse_type_prefixes(module, scope_hash, span, &wraps);
+    let tok0 = zig_scan_full(p, e, &tinfo);
+    var base = 0u32;
+    if tinfo[0] == FETOK_AT_IDENT && zig_builtin_id(tok0) == ZIGBI_THIS {
+        base = fe_tenv_lookup(module, tok0);
+        if base == 0u32 {
+            let ozm = zig_find_zty_by_scope(module, scope_hash);
+            if ozm != 0u32 { base = module[ozm + ZTY_FE_TY]; }
+        }
+    } else if tinfo[0] == FETOK_IDENT {
+        base = zig_resolve_prim_kw(module, tok0);
+        if base == 0u32 {
+            let te = fe_tenv_lookup(module, tok0);
+            if te != 0u32 && !fe_ty_is_static_int(te) { base = te; }
+        }
+        if base == 0u32 {
+            let zm = zig_find_type_by_name(module, scope_hash, tok0);
+            if zm != 0u32 && module[zm + ZTY_FE_TY] != 0u32 { base = module[zm + ZTY_FE_TY]; }
+        }
+        if base == 0u32 {
+            let gm = zig_find_global_by_name(module, scope_hash, tok0);
+            if gm != 0u32 && (module[gm + ZGLB_FLAGS] & ZGLBF_TYPE_ALIAS) != 0u32 {
+                base = module[gm + ZGLB_FE_TY];
+            }
+        }
+    }
+    if base == 0u32 { return 0u32; }
+    zig_apply_type_wraps(module, base, &wraps)
+}
+
+// Pure, zero-side-effect static type inference for a single `@TypeOf(expr)` argument span.
+local fn zig_infer_typeof_expr(module: Words, scope_hash: U32, span: U64) -> U32 {
+    returns(r => r <= U32_MAX)
+    var s = u32_low(span);
+    var e = u32_high(span);
+    if s >= e { return 0u32; }
+    let tinfo: Array<U32> = [0u32, 0u32];
+    let cval: Array<U32> = [0u32, 0u32];
+
+    // Strip outer parens
+    var unwrap_rem = 8u32;
+    while unwrap_rem > 0u32 && s < e {
+        decreases unwrap_rem
+        unwrap_rem = unwrap_rem - 1u32;
+        let t0_u = zig_scan_full(s, e, &tinfo);
+        if tinfo[0] == FETOK_OP && fe_tok_is1(t0_u, 40u32) {
+            let rp_u = zig_skip_balanced(t0_u, e, ZIG_DELIM_PAREN);
+            let aft_u = zig_scan_full(rp_u, e, &tinfo);
+            if tinfo[0] == FETOK_EOF && rp_u > u32_high(t0_u) {
+                s = u32_high(t0_u);
+                e = rp_u - 1u32;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Check top-level `catch` / `orelse` (strip RHS and record unwrap mode)
+    var strip_err = false;
+    var strip_opt = false;
+    var sp_c = if s > e { e } else { s };
+    while sp_c < e {
+        invariant sp_c <= e
+        decreases e - sp_c
+        let ct = zig_scan_full(sp_c, e, &tinfo);
+        if tinfo[0] == FETOK_EOF { break; }
+        if tinfo[0] == FETOK_OP {
+            if fe_tok_is1(ct, 40u32) {
+                let np = zig_skip_balanced(ct, e, ZIG_DELIM_PAREN);
+                if np <= sp_c || np > e { break; }
+                sp_c = np; continue;
+            }
+            if fe_tok_is1(ct, 91u32) {
+                let np = zig_skip_balanced(ct, e, ZIG_DELIM_BRACKET);
+                if np <= sp_c || np > e { break; }
+                sp_c = np; continue;
+            }
+            if fe_tok_is1(ct, 123u32) {
+                let np = zig_skip_balanced(ct, e, ZIG_DELIM_BRACE);
+                if np <= sp_c || np > e { break; }
+                sp_c = np; continue;
+            }
+        } else if tinfo[0] == FETOK_IDENT {
+            let ckw = zig_kw_id(ct);
+            if ckw == ZIGKW_CATCH { strip_err = true; e = u32_low(ct); break; }
+            if ckw == ZIGKW_ORELSE { strip_opt = true; e = u32_low(ct); break; }
+        }
+        let cn = u32_high(ct);
+        if cn <= sp_c || cn > e { break; }
+        sp_c = cn;
+    }
+
+    // Check leading `&` (address-of)
+    var wrap_addr = false;
+    var cur = if s > e { e } else { s };
+    let tok0 = zig_scan_full(cur, e, &tinfo);
+    if tinfo[0] == FETOK_OP && fe_tok_is1(tok0, 38u32) {
+        wrap_addr = true;
+        cur = u32_high(tok0);
+    }
+    let head = zig_scan_full(cur, e, &tinfo);
+    let htk = tinfo[0];
+    if htk == FETOK_EOF { return 0u32; }
+    var pos = u32_high(head);
+    var cur_ty = 0u32;
+    var cur_fm = 0u32;
+    var cur_ns_scope = 0u32;
+
+    if htk == FETOK_OP && fe_tok_is1(head, 40u32) {
+        // Parenthesized base expression like `(T{}).a` or `(@as(T, x)).f`
+        let rp_p = zig_skip_balanced(head, e, ZIG_DELIM_PAREN);
+        let in_s_p = u32_high(head);
+        let in_e_p = if rp_p > in_s_p { rp_p - 1u32 } else { in_s_p };
+        let it_p = zig_scan_full(in_s_p, in_e_p, &tinfo);
+        if tinfo[0] == FETOK_IDENT {
+            let icl = zig_unquote_ident(it_p);
+            let ite = fe_tenv_lookup(module, icl);
+            if ite != 0u32 && !fe_ty_is_static_int(ite) { cur_ty = ite; }
+            else {
+                let izm_p = zig_find_type_by_name(module, scope_hash, icl);
+                if izm_p != 0u32 { cur_ty = module[izm_p + ZTY_FE_TY]; }
+                else {
+                    let igm_p = zig_find_global_by_name(module, scope_hash, icl);
+                    if igm_p != 0u32 { cur_ty = module[igm_p + ZGLB_FE_TY]; }
+                }
+            }
+            let czm_p = zig_find_type_meta(module, cur_ty);
+            if czm_p != 0u32 { cur_ns_scope = module[czm_p + ZTY_METHODS_SCOPE]; }
+        }
+        pos = rp_p;
+    } else if htk == FETOK_INT {
+        cur_ty = FETY_COMPTIME_INT;
+    } else if htk == FETOK_FLOAT {
+        cur_ty = FETY_COMPTIME_FLOAT;
+    } else if htk == FETOK_STRING || htk == FETOK_ALT_STRING {
+        cur_ty = fe_make_slice_ty(module, TY_U8, FE_SLICE_FLAG_CONST | FE_SLICE_FLAG_SENTINEL);
+    } else if htk == FETOK_CHAR {
+        cur_ty = FETY_COMPTIME_INT;
+    } else if htk == FETOK_AT_IDENT {
+        let bi = zig_builtin_id(head);
+        let lp = zig_scan_full(pos, e, &tinfo);
+        if tinfo[0] == FETOK_OP && fe_tok_is1(lp, 40u32) {
+            let rp = zig_skip_balanced(lp, e, ZIG_DELIM_PAREN);
+            let as_s = u32_high(lp);
+            let as_e = if rp > as_s { rp - 1u32 } else { as_s };
+            pos = rp;
+            if bi == ZIGBI_AS {
+                let ss_a: Array<U32> = [];
+                let se_a: Array<U32> = [];
+                if zig_split_comma_spans(as_s, as_e, &ss_a, &se_a) >= 1u32 {
+                    cur_ty = zig_resolve_simple_type_span(module, scope_hash, u32_pair(ss_a[0], se_a[0]));
+                }
+            } else if bi == ZIGBI_SIZE_OF || bi == ZIGBI_ALIGN_OF || bi == ZIGBI_BIT_SIZE_OF || bi == ZIGBI_OFFSET_OF || bi == ZIGBI_BIT_OFFSET_OF {
+                cur_ty = FETY_COMPTIME_INT;
+            } else if bi == ZIGBI_TYPE_NAME || bi == ZIGBI_TAG_NAME || bi == ZIGBI_ERROR_NAME {
+                cur_ty = fe_make_slice_ty(module, TY_U8, FE_SLICE_FLAG_CONST | FE_SLICE_FLAG_SENTINEL);
+            } else if bi == ZIGBI_THIS {
+                let ozm = zig_find_zty_by_scope(module, scope_hash);
+                if ozm != 0u32 { cur_ty = module[ozm + ZTY_FE_TY]; cur_ns_scope = module[ozm + ZTY_METHODS_SCOPE]; }
+            }
+        }
+    } else if htk == FETOK_IDENT {
+        let hkw = zig_kw_id(head);
+        if hkw == ZIGKW_NULL { cur_ty = FETY_VOID; }
+        else if hkw == ZIGKW_TRUE || hkw == ZIGKW_FALSE { cur_ty = TY_BOOL; }
+        else if hkw == ZIGKW_UNDEFINED { cur_ty = FETY_VOID; }
+        else {
+            let clean = zig_unquote_ident(head);
+            let te_v = fe_tenv_lookup(module, clean);
+            if te_v == ZIG_TENV_NULL_VAL {
+                cur_ty = FETY_VOID;
+            } else if te_v >= ZIG_TENV_FN_BASE && te_v < ZIG_TENV_NULL_VAL {
+                cur_fm = te_v - ZIG_TENV_FN_BASE;
+            } else if fe_ty_is_static_int(te_v) {
+                cur_ty = FETY_COMPTIME_INT;
+            } else if te_v != 0u32 {
+                cur_ty = te_v;
+                let tzm = zig_find_type_meta(module, te_v);
+                if tzm != 0u32 { cur_ns_scope = module[tzm + ZTY_METHODS_SCOPE]; }
+            } else {
+                let gm = zig_find_global_by_name(module, scope_hash, clean);
+                if gm != 0u32 {
+                    cur_ty = module[gm + ZGLB_FE_TY];
+                    if (module[gm + ZGLB_FLAGS] & ZGLBF_NAMESPACE) != 0u32 {
+                        let nh = module[gm + ZGLB_VAL_LO];
+                        if (nh & ZNS_ZTY_BIT) != 0u32 {
+                            let nzm = nh & 0x7FFF_FFFFu32;
+                            if nzm + ZTY_WORDS <= module.length { cur_ns_scope = module[nzm + ZTY_METHODS_SCOPE]; }
+                        }
+                    }
+                } else {
+                    let fm = zig_find_fn_by_name(module, scope_hash, clean);
+                    if fm != 0u32 {
+                        cur_fm = fm;
+                    } else {
+                        let zm = zig_find_type_by_name(module, scope_hash, clean);
+                        if zm != 0u32 {
+                            cur_ty = module[zm + ZTY_FE_TY];
+                            cur_ns_scope = module[zm + ZTY_METHODS_SCOPE];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Iterative postfix chain: `(args...)`, `.*`, `.?`, `.field`/`.method`, `[idx]`
+    var p_rem = 16u32;
+    while pos < e && p_rem > 0u32 {
+        decreases p_rem
+        p_rem = p_rem - 1u32;
+        let pt = zig_scan_full(pos, e, &tinfo);
+        if tinfo[0] == FETOK_EOF { break; }
+        if tinfo[0] == FETOK_OP && fe_tok_is1(pt, 40u32) {
+            let rp_c = zig_skip_balanced(pt, e, ZIG_DELIM_PAREN);
+            let cas = u32_high(pt);
+            let cae = if rp_c > cas { rp_c - 1u32 } else { cas };
+            if cur_fm != 0u32 && cur_fm + ZFN_WORDS <= module.length {
+                var rty_f = module[cur_fm + ZFN_RET_FETY];
+                if rty_f == 0u32 {
+                    // Generic fn return type: bind leading `comptime T: type` args into temp `fe_tenv` and resolve `ZFN_RET_S..E`
+                    let saved_te_f = fe_tenv_len(module);
+                    let ps_f: Array<U32> = [];
+                    let pe_f: Array<U32> = [];
+                    let np_f = zig_split_comma_spans(module[cur_fm + ZFN_PARAMS_S], module[cur_fm + ZFN_PARAMS_E], &ps_f, &pe_f);
+                    let as_f: Array<U32> = [];
+                    let ae_f: Array<U32> = [];
+                    let na_f = zig_split_comma_spans(cas, cae, &as_f, &ae_f);
+                    var fi_f = 0u32;
+                    while fi_f < np_f && fi_f < na_f {
+                        invariant fi_f <= np_f
+                        decreases np_f - fi_f
+                        let p0_f = zig_scan_full(ps_f[fi_f], pe_f[fi_f], &tinfo);
+                        if tinfo[0] == FETOK_IDENT && zig_kw_id(p0_f) == ZIGKW_COMPTIME {
+                            let pn_f = zig_unquote_ident(zig_scan_full(u32_high(p0_f), pe_f[fi_f], &tinfo));
+                            let at_f = zig_resolve_simple_type_span(module, scope_hash, u32_pair(as_f[fi_f], ae_f[fi_f]));
+                            if at_f != 0u32 { let _ = fe_tenv_push(module, pn_f, at_f); }
+                        } else if tinfo[0] == FETOK_IDENT {
+                            let col_f = zig_scan_full(u32_high(p0_f), pe_f[fi_f], &tinfo);
+                            if tinfo[0] == FETOK_OP && fe_tok_is1(col_f, 58u32) {
+                                let pty_f = zig_scan_full(u32_high(col_f), pe_f[fi_f], &tinfo);
+                                if tinfo[0] == FETOK_IDENT && zig_kw_id(pty_f) == ZIGKW_ANYTYPE {
+                                    // Bind `anytype` param name to inferred arg type (`&S{...}` -> `*S`, `0` -> `comptime_int`, etc.)
+                                    var arg_s_f = as_f[fi_f];
+                                    let arg_e_f = ae_f[fi_f];
+                                    var is_ref_a = false;
+                                    var at0_f = zig_scan_full(arg_s_f, arg_e_f, &tinfo);
+                                    if tinfo[0] == FETOK_OP && fe_tok_is1(at0_f, 38u32) {
+                                        is_ref_a = true;
+                                        at0_f = zig_scan_full(u32_high(at0_f), arg_e_f, &tinfo);
+                                    }
+                                    var a_fe = 0u32;
+                                    if tinfo[0] == FETOK_INT { a_fe = FETY_COMPTIME_INT; }
+                                    else if tinfo[0] == FETOK_FLOAT { a_fe = FETY_COMPTIME_FLOAT; }
+                                    else if tinfo[0] == FETOK_STRING { a_fe = fe_make_slice_ty(module, TY_U8, FE_SLICE_FLAG_CONST | FE_SLICE_FLAG_SENTINEL); }
+                                    else if tinfo[0] == FETOK_IDENT {
+                                        let acl = zig_unquote_ident(at0_f);
+                                        a_fe = fe_tenv_lookup(module, acl);
+                                        if a_fe == 0u32 || fe_ty_is_static_int(a_fe) {
+                                            let azm_a = zig_find_type_by_name(module, scope_hash, acl);
+                                            if azm_a != 0u32 { a_fe = module[azm_a + ZTY_FE_TY]; }
+                                            else {
+                                                let agm_a = zig_find_global_by_name(module, scope_hash, acl);
+                                                if agm_a != 0u32 { a_fe = module[agm_a + ZGLB_FE_TY]; }
+                                            }
+                                        }
+                                    }
+                                    if is_ref_a && a_fe != 0u32 { a_fe = fe_make_ptr_ty(module, a_fe, 0u32); }
+                                    if a_fe != 0u32 { let _ = fe_tenv_push(module, zig_unquote_ident(p0_f), a_fe); }
+                                }
+                            }
+                        }
+                        fi_f = fi_f + 1u32;
+                    }
+                    let rs_f = module[cur_fm + ZFN_RET_S];
+                    let re_f = module[cur_fm + ZFN_RET_E];
+                    let rt0_f = zig_scan_full(rs_f, re_f, &tinfo);
+                    if tinfo[0] == FETOK_AT_IDENT && zig_builtin_id(rt0_f) == ZIGBI_TYPE_OF {
+                        let lp_rf = zig_scan_full(u32_high(rt0_f), re_f, &tinfo);
+                        if tinfo[0] == FETOK_OP && fe_tok_is1(lp_rf, 40u32) {
+                            let rp_rf = zig_skip_balanced(lp_rf, re_f, ZIG_DELIM_PAREN);
+                            let in_s_rf = u32_high(lp_rf);
+                            let in_e_rf = if rp_rf > in_s_rf { rp_rf - 1u32 } else { in_s_rf };
+                            // Inline non-recursive resolution of `@TypeOf(arg0, arg1, ...)` return type
+                            let rss_rf: Array<U32> = [];
+                            let rse_rf: Array<U32> = [];
+                            let nr_rf = zig_split_comma_spans(in_s_rf, in_e_rf, &rss_rf, &rse_rf);
+                            let rtys_rf: Array<U32> = [];
+                            let fsc_rf = module[cur_fm + ZFN_SCOPE_HASH];
+                            var ri_rf = 0u32;
+                            while ri_rf < nr_rf {
+                                invariant ri_rf <= nr_rf
+                                decreases nr_rf - ri_rf
+                                let rs_i = rss_rf[ri_rf];
+                                let re_i = rse_rf[ri_rf];
+                                let h0_i = zig_scan_full(rs_i, re_i, &tinfo);
+                                var r_cur_t = 0u32;
+                                var r_cur_fm = 0u32;
+                                var r_cur_sc = 0u32;
+                                var r_pos = u32_high(h0_i);
+                                if tinfo[0] == FETOK_IDENT {
+                                    let hcl_i = zig_unquote_ident(h0_i);
+                                    let hte_i = fe_tenv_lookup(module, hcl_i);
+                                    if hte_i != 0u32 && !fe_ty_is_static_int(hte_i) {
+                                        r_cur_t = hte_i;
+                                        let hzm_i = zig_find_type_meta(module, hte_i);
+                                        if hzm_i != 0u32 { r_cur_sc = module[hzm_i + ZTY_METHODS_SCOPE]; }
+                                    } else {
+                                        r_cur_fm = zig_find_fn_by_name(module, fsc_rf, hcl_i);
+                                        if r_cur_fm == 0u32 { r_cur_fm = zig_find_fn_by_name(module, 0u32, hcl_i); }
+                                    }
+                                }
+                                var r_rem = 8u32;
+                                while r_pos < re_i && r_rem > 0u32 {
+                                    decreases r_rem
+                                    r_rem = r_rem - 1u32;
+                                    let rp_t = zig_scan_full(r_pos, re_i, &tinfo);
+                                    if tinfo[0] == FETOK_EOF { break; }
+                                    if tinfo[0] == FETOK_OP && fe_tok_is1(rp_t, 40u32) {
+                                        let rrp = zig_skip_balanced(rp_t, re_i, ZIG_DELIM_PAREN);
+                                        if r_cur_fm != 0u32 && r_cur_fm + ZFN_WORDS <= module.length {
+                                            r_cur_t = module[r_cur_fm + ZFN_RET_FETY];
+                                            if r_cur_t == 0u32 {
+                                                r_cur_t = zig_resolve_simple_type_span(
+                                                    module,
+                                                    module[r_cur_fm + ZFN_SCOPE_HASH],
+                                                    u32_pair(module[r_cur_fm + ZFN_RET_S], module[r_cur_fm + ZFN_RET_E])
+                                                );
+                                            }
+                                            r_cur_fm = 0u32;
+                                            let rzm_i = zig_find_type_meta(module, r_cur_t);
+                                            r_cur_sc = if rzm_i != 0u32 { module[rzm_i + ZTY_METHODS_SCOPE] } else { 0u32 };
+                                        }
+                                        if rrp <= r_pos || rrp > re_i { break; }
+                                        r_pos = rrp; continue;
+                                    }
+                                    if tinfo[0] == FETOK_OP && fe_tok_is2(rp_t, 46u32, 42u32) {
+                                        if fe_ty_kind(module, r_cur_t) == FETK_PTR {
+                                            r_cur_t = fe_ty_inner(module, r_cur_t);
+                                            let rzm_d = zig_find_type_meta(module, r_cur_t);
+                                            r_cur_sc = if rzm_d != 0u32 { module[rzm_d + ZTY_METHODS_SCOPE] } else { 0u32 };
+                                        }
+                                        r_pos = u32_high(rp_t); continue;
+                                    }
+                                    if tinfo[0] == FETOK_OP && fe_tok_is1(rp_t, 46u32) {
+                                        let rft = zig_scan_full(u32_high(rp_t), re_i, &tinfo);
+                                        if tinfo[0] != FETOK_IDENT && tinfo[0] != FETOK_AT_IDENT { break; }
+                                        let rfcl = zig_unquote_ident(rft);
+                                        let rlt = if fe_ty_kind(module, r_cur_t) == FETK_PTR { fe_ty_inner(module, r_cur_t) } else { r_cur_t };
+                                        let rlzm = zig_find_type_meta(module, rlt);
+                                        let rmsc = if r_cur_sc != 0u32 { r_cur_sc } else if rlzm != 0u32 { module[rlzm + ZTY_METHODS_SCOPE] } else { 0u32 };
+                                        var r_hit = false;
+                                        if rmsc != 0u32 {
+                                            let rmfn = zig_find_fn_by_name(module, rmsc, rfcl);
+                                            if rmfn != 0u32 && module[rmfn + ZFN_SCOPE_HASH] == rmsc { r_cur_fm = rmfn; r_hit = true; }
+                                        }
+                                        if !r_hit && rlzm != 0u32 {
+                                            let rfi = zig_find_field_idx(module, rlzm, rfcl);
+                                            if rfi != U32_MAX {
+                                                r_cur_t = module[module[rlzm + ZTY_FIELDS_OFF] + rfi * ZFLD_STRIDE + ZFLD_FETY];
+                                                r_hit = true;
+                                            }
+                                        }
+                                        r_pos = u32_high(rft); continue;
+                                    }
+                                    break;
+                                }
+                                if r_cur_t != 0u32 { rtys_rf.push(r_cur_t); }
+                                ri_rf = ri_rf + 1u32;
+                            }
+                            if rtys_rf.length > 0u32 { rty_f = zig_peer_type_resolve(module, &rtys_rf); }
+                        }
+                    } else {
+                        rty_f = zig_resolve_simple_type_span(module, module[cur_fm + ZFN_SCOPE_HASH], u32_pair(rs_f, re_f));
+                    }
+                    fe_tenv_pop(module, saved_te_f);
+                }
+                cur_ty = rty_f;
+                cur_fm = 0u32;
+                let rzm = zig_find_type_meta(module, cur_ty);
+                cur_ns_scope = if rzm != 0u32 { module[rzm + ZTY_METHODS_SCOPE] } else { 0u32 };
+            }
+            if rp_c <= pos || rp_c > e { break; }
+            pos = rp_c;
+            continue;
+        }
+        if tinfo[0] == FETOK_OP && fe_tok_is2(pt, 46u32, 42u32) {
+            if fe_ty_kind(module, cur_ty) == FETK_PTR {
+                cur_ty = fe_ty_inner(module, cur_ty);
+                let dzm = zig_find_type_meta(module, cur_ty);
+                cur_ns_scope = if dzm != 0u32 { module[dzm + ZTY_METHODS_SCOPE] } else { 0u32 };
+            }
+            pos = u32_high(pt);
+            continue;
+        }
+        if tinfo[0] == FETOK_OP && fe_tok_is2(pt, 46u32, 63u32) {
+            if fe_ty_kind(module, cur_ty) == FETK_OPT {
+                cur_ty = fe_ty_inner(module, cur_ty);
+                let ozm_p = zig_find_type_meta(module, cur_ty);
+                cur_ns_scope = if ozm_p != 0u32 { module[ozm_p + ZTY_METHODS_SCOPE] } else { 0u32 };
+            }
+            pos = u32_high(pt);
+            continue;
+        }
+        if tinfo[0] == FETOK_OP && fe_tok_is1(pt, 123u32) {
+            // Struct literal `T{ ... }` — keep `cur_ty` as `T`!
+            let rb_l = zig_skip_balanced(pt, e, ZIG_DELIM_BRACE);
+            if rb_l <= pos || rb_l > e { break; }
+            pos = rb_l;
+            continue;
+        }
+        if tinfo[0] == FETOK_OP && fe_tok_is1(pt, 46u32) {
+            let ft = zig_scan_full(u32_high(pt), e, &tinfo);
+            if tinfo[0] != FETOK_IDENT && tinfo[0] != FETOK_AT_IDENT { break; }
+            let fcl = zig_unquote_ident(ft);
+            let look_ty = if fe_ty_kind(module, cur_ty) == FETK_PTR { fe_ty_inner(module, cur_ty) } else { cur_ty };
+            let lzm = zig_find_type_meta(module, look_ty);
+            let mscope = if cur_ns_scope != 0u32 { cur_ns_scope } else if lzm != 0u32 { module[lzm + ZTY_METHODS_SCOPE] } else { 0u32 };
+            var matched_m = false;
+            if mscope != 0u32 {
+                let mfn = zig_find_fn_by_name(module, mscope, fcl);
+                if mfn != 0u32 && module[mfn + ZFN_SCOPE_HASH] == mscope {
+                    cur_fm = mfn;
+                    matched_m = true;
+                }
+            }
+            if !matched_m && lzm != 0u32 {
+                let fidx = zig_find_field_idx(module, lzm, fcl);
+                if fidx != U32_MAX {
+                    cur_ty = module[module[lzm + ZTY_FIELDS_OFF] + fidx * ZFLD_STRIDE + ZFLD_FETY];
+                    let fzm = zig_find_type_meta(module, cur_ty);
+                    cur_ns_scope = if fzm != 0u32 { module[fzm + ZTY_METHODS_SCOPE] } else { 0u32 };
+                    matched_m = true;
+                }
+            }
+            if !matched_m && fe_span_eq_str(fcl, "len") && (fe_ty_kind(module, cur_ty) == FETK_SLICE || fe_ty_kind(module, cur_ty) == FETK_ARRAY) {
+                cur_ty = target_usize_type(module);
+                matched_m = true;
+            }
+            if !matched_m && mscope != 0u32 {
+                let mg = zig_find_global_by_name(module, mscope, fcl);
+                if mg != 0u32 && module[mg + ZGLB_SCOPE_HASH] == mscope {
+                    cur_ty = module[mg + ZGLB_FE_TY];
+                    matched_m = true;
+                }
+            }
+            pos = u32_high(ft);
+            continue;
+        }
+        if tinfo[0] == FETOK_OP && fe_tok_is1(pt, 91u32) {
+            let rb_i = zig_skip_balanced(pt, e, ZIG_DELIM_BRACKET);
+            let is_i = u32_high(pt);
+            let ie_i = if rb_i > is_i { rb_i - 1u32 } else { is_i };
+            // Check whether `[...]` is a slice `a[s..e]` vs an index `a[i]`
+            var is_slice_op = false;
+            var sp_sl = if is_i > ie_i { ie_i } else { is_i };
+            while sp_sl < ie_i {
+                invariant sp_sl <= ie_i
+                decreases ie_i - sp_sl
+                let st_sl = zig_scan_full(sp_sl, ie_i, &tinfo);
+                if tinfo[0] == FETOK_EOF { break; }
+                if tinfo[0] == FETOK_OP && fe_tok_is2(st_sl, 46u32, 46u32) { is_slice_op = true; break; }
+                let sn_sl = u32_high(st_sl);
+                if sn_sl <= sp_sl || sn_sl > ie_i { break; }
+                sp_sl = sn_sl;
+            }
+            let k_i = fe_ty_kind(module, cur_ty);
+            if is_slice_op {
+                var sl_el = cur_ty;
+                if k_i == FETK_SLICE || k_i == FETK_ARRAY || k_i == FETK_VECTOR {
+                    sl_el = fe_ty_inner(module, cur_ty);
+                } else if k_i == FETK_PTR {
+                    let pi_s = fe_ty_inner(module, cur_ty);
+                    sl_el = if fe_ty_kind(module, pi_s) == FETK_ARRAY { fe_ty_inner(module, pi_s) } else { pi_s };
+                }
+                cur_ty = fe_make_slice_ty(module, sl_el, 0u32);
+            } else if k_i == FETK_SLICE || k_i == FETK_ARRAY || k_i == FETK_VECTOR {
+                cur_ty = fe_ty_inner(module, cur_ty);
+            } else if k_i == FETK_PTR {
+                let pi_t = fe_ty_inner(module, cur_ty);
+                cur_ty = if fe_ty_kind(module, pi_t) == FETK_ARRAY { fe_ty_inner(module, pi_t) } else { pi_t };
+            } else {
+                let tzm_i = zig_find_type_meta(module, cur_ty);
+                if tzm_i != 0u32 && zig_eval_simple_const_int(module, scope_hash, u32_pair(is_i, ie_i), &cval) {
+                    let fidx_t = cval[0];
+                    if fidx_t < module[tzm_i + ZTY_FIELD_COUNT] {
+                        cur_ty = module[module[tzm_i + ZTY_FIELDS_OFF] + fidx_t * ZFLD_STRIDE + ZFLD_FETY];
+                    }
+                }
+            }
+            let izm_p = zig_find_type_meta(module, cur_ty);
+            cur_ns_scope = if izm_p != 0u32 { module[izm_p + ZTY_METHODS_SCOPE] } else { 0u32 };
+            if rb_i <= pos || rb_i > e { break; }
+            pos = rb_i;
+            continue;
+        }
+        break;
+    }
+
+    if strip_err && fe_ty_kind(module, cur_ty) == FETK_ERR_UNION { cur_ty = fe_ty_inner(module, cur_ty); }
+    if strip_opt && fe_ty_kind(module, cur_ty) == FETK_OPT { cur_ty = fe_ty_inner(module, cur_ty); }
+    if wrap_addr && cur_ty != 0u32 { cur_ty = fe_make_ptr_ty(module, cur_ty, 0u32); }
+    cur_ty
+}
+
+fn zig_resolve_typeof_args(module: Words, scope_hash: U32, as_s: U32, as_e: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let ss: Array<U32> = [];
+    let se: Array<U32> = [];
+    let n = zig_split_comma_spans(as_s, as_e, &ss, &se);
+    if n == 0u32 { return 0u32; }
+    let tys: Array<U32> = [];
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let t = zig_infer_typeof_expr(module, scope_hash, u32_pair(ss[i], se[i]));
+        if t == 0u32 { return 0u32; }
+        tys.push(t);
+        i = i + 1u32;
+    }
+    zig_peer_type_resolve(module, &tys)
+}
+
 local fn zig_resolve_type_core(module: Words, scope_hash: U32, span: U64) -> U32 {
     let s = u32_low(span);
     let e = u32_high(span);
@@ -2762,21 +3387,10 @@ local fn zig_resolve_type_core(module: Words, scope_hash: U32, span: U64) -> U32
             let lp_to = zig_scan_full(u32_high(tok0), e, &tinfo);
             if tinfo[0] == FETOK_OP && fe_tok_is1(lp_to, 40u32) {
                 let rp_to = zig_skip_balanced(lp_to, e, ZIG_DELIM_PAREN);
-                let in_e = if rp_to > u32_high(lp_to) { rp_to - 1u32 } else { u32_high(lp_to) };
-                let inner_to = zig_scan_full(u32_high(lp_to), in_e, &tinfo);
-                if tinfo[0] == FETOK_IDENT {
-                    var te_to = fe_tenv_lookup(module, zig_unquote_ident(inner_to));
-                    if te_to != 0u32 && !fe_ty_is_static_int(te_to) {
-                        let aft_to = zig_scan_full(u32_high(inner_to), in_e, &tinfo);
-                        if tinfo[0] == FETOK_OP && fe_tok_is1(aft_to, 91u32) {
-                            let k_to = fe_ty_kind(module, te_to);
-                            if k_to == FETK_SLICE || k_to == FETK_ARRAY || k_to == FETK_VECTOR || k_to == FETK_PTR {
-                                te_to = fe_ty_inner(module, te_to);
-                            }
-                        }
-                        base_ty = te_to;
-                    }
-                }
+                let in_s = u32_high(lp_to);
+                let in_e = if rp_to > in_s { rp_to - 1u32 } else { in_s };
+                let to_res = zig_resolve_typeof_args(module, scope_hash, in_s, in_e);
+                if to_res != 0u32 { base_ty = to_res; }
             }
         } else if bi == ZIGBI_THIS {
             let te_self = fe_tenv_lookup(module, tok0);
@@ -3380,6 +3994,34 @@ local fn zig_resolve_type_core(module: Words, scope_hash: U32, span: U64) -> U32
                 }
             }
             if base_ty == 0u32 {
+                // Check pre-instantiated type-ctor call `H(*@This())` cached in `fe_ginst` (non-recursive!)
+                let lp_gc = zig_scan_full(u32_high(tok0), e, &tinfo);
+                if tinfo[0] == FETOK_OP && fe_tok_is1(lp_gc, 40u32) {
+                    let fn_gc = zig_find_fn_by_name(module, scope_hash, tok0);
+                    if fn_gc != 0u32 && (module[fn_gc + ZFN_FLAGS] & ZFNF_TYPE_CTOR) != 0u32 {
+                        let rp_gc = zig_skip_balanced(lp_gc, e, ZIG_DELIM_PAREN);
+                        let gs_gc: Array<U32> = [];
+                        let ge_gc: Array<U32> = [];
+                        let ng_gc = zig_split_comma_spans(u32_high(lp_gc), if rp_gc > u32_high(lp_gc) { rp_gc - 1u32 } else { u32_high(lp_gc) }, &gs_gc, &ge_gc);
+                        let gargs_gc: Array<U32> = [];
+                        var gi_gc = 0u32;
+                        var ok_gc = ng_gc > 0u32;
+                        while ok_gc && gi_gc < ng_gc {
+                            invariant gi_gc <= ng_gc
+                            decreases ng_gc - gi_gc
+                            let gt_gc = zig_resolve_simple_type_span(module, scope_hash, u32_pair(gs_gc[gi_gc], ge_gc[gi_gc]));
+                            if gt_gc == 0u32 { ok_gc = false; break; }
+                            gargs_gc.push(gt_gc);
+                            gi_gc = gi_gc + 1u32;
+                        }
+                        if ok_gc {
+                            let hit_gc = fe_ginst_lookup(module, fn_gc, &gargs_gc);
+                            if hit_gc != 0u32 { base_ty = hit_gc; }
+                        }
+                    }
+                }
+            }
+            if base_ty == 0u32 {
                 let prim = zig_resolve_prim_kw(module, tok0);
                 if prim != 0u32 {
                     base_ty = prim;
@@ -3728,6 +4370,17 @@ local fn zig_resolve_enum_or_union(module: Words, zmeta: U32) -> U32 {
     }
 
     var tag_ty = TY_U32;
+    let u_child_scope = module[zmeta + ZTY_METHODS_SCOPE];
+    if kind == ZTYK_UNION && module[zmeta + ZTY_ABI_MODE] != FE_ABI_ZIG_PACKED && module[zmeta + ZTY_FE_TY] == 0u32 {
+        let pre_u = fe_intern_compound(
+            module,
+            u32_pair(FETK_MEM_STRUCT, 0u32),
+            u32_pair(0u32, target_usize_type(module)),
+            u32_pair(0u32, 1u32),
+            zmeta
+        );
+        module[zmeta + ZTY_FE_TY] = pre_u;
+    }
     if kind == ZTYK_ENUM && ts < te {
         let rt = zig_resolve_type_core(module, scope, u32_pair(ts, te));
         if rt != 0u32 { tag_ty = fe_ty_dew(module, rt); }
@@ -3854,7 +4507,10 @@ local fn zig_resolve_enum_or_union(module: Words, zmeta: U32) -> U32 {
                 up = un;
             }
             p = up;
-            let resolved_p = zig_resolve_type_core(module, scope, u32_pair(ps, pe));
+            var resolved_p = zig_resolve_type_core(module, u_child_scope, u32_pair(ps, pe));
+            if resolved_p == 0u32 && u_child_scope != scope {
+                resolved_p = zig_resolve_type_core(module, scope, u32_pair(ps, pe));
+            }
             if resolved_p == 0u32 {
                 all_resolved = false;
             } else {
@@ -4790,10 +5446,64 @@ fn zig_register_local_type(
         module[zmeta + ZTY_DG_NODE] = dg;
     }
 
-    let res_fe_ty = zig_ensure_type_resolved(module, zmeta);
-    if u32_low(kind_abi) != ZTYK_ERROR_SET && bs < be {
+    let k_lt = u32_low(kind_abi);
+    let abi_lt = u32_high(kind_abi);
+    let need_pre_lt = (k_lt == ZTYK_STRUCT || (k_lt == ZTYK_UNION && abi_lt != FE_ABI_ZIG_PACKED)) && bs < be;
+    if need_pre_lt {
+        // Pre-intern placeholder `fe_ty` so methods/type-ctors inside `S1`/`U1` see `@This()`!
+        let pre_lt = fe_intern_compound(
+            module,
+            u32_pair(FETK_MEM_STRUCT, 0u32),
+            u32_pair(0u32, target_usize_type(module)),
+            u32_pair(0u32, 1u32),
+            zmeta
+        );
+        module[zmeta + ZTY_FE_TY] = pre_lt;
+        zig_register_inst_methods(module, body_span, child_scope, pre_lt, 0u64);
+    }
+    var res_fe_ty = zig_ensure_type_resolved(module, zmeta);
+    if !need_pre_lt && k_lt != ZTYK_ERROR_SET && bs < be {
         zig_register_inst_methods(module, body_span, child_scope, res_fe_ty, 0u64);
     }
+    if res_fe_ty == 0u32 && need_pre_lt {
+        // Pre-instantiate any type-constructor field types like `f0: H(*@This())` into `fe_ginst` and re-resolve!
+        let ti_lt: Array<U32> = [0u32, 0u32];
+        var cp_lt = bs;
+        while cp_lt < be {
+            invariant cp_lt <= be
+            decreases be - cp_lt
+            let tk_lt = zig_scan_full(cp_lt, be, &ti_lt);
+            if ti_lt[0] == FETOK_EOF { break; }
+            if ti_lt[0] == FETOK_OP && fe_tok_is1(tk_lt, 58u32) {
+                let fs_lt = u32_high(tk_lt);
+                var fp_lt = if fs_lt > be { be } else { fs_lt };
+                var fe_lt = be;
+                while fp_lt < be {
+                    invariant fp_lt <= be
+                    decreases be - fp_lt
+                    let ft_lt = zig_scan_full(fp_lt, be, &ti_lt);
+                    if ti_lt[0] == FETOK_EOF { fe_lt = fp_lt; break; }
+                    if ti_lt[0] == FETOK_OP {
+                        if fe_tok_is1(ft_lt, 44u32) || fe_tok_is1(ft_lt, 61u32) { fe_lt = u32_low(ft_lt); break; }
+                        if fe_tok_is1(ft_lt, 40u32) {
+                            let np_lt = zig_skip_balanced(ft_lt, be, ZIG_DELIM_PAREN);
+                            if np_lt <= fp_lt || np_lt > be { break; }
+                            fp_lt = np_lt; continue;
+                        }
+                    }
+                    let fn_lt = u32_high(ft_lt);
+                    if fn_lt <= fp_lt || fn_lt > be { break; }
+                    fp_lt = fn_lt;
+                }
+                let _ = zig_resolve_type_expr(module, child_scope, u32_pair(fs_lt, fe_lt));
+            }
+            let cn_lt = u32_high(tk_lt);
+            if cn_lt <= cp_lt || cn_lt > be { break; }
+            cp_lt = cn_lt;
+        }
+        res_fe_ty = zig_ensure_type_resolved(module, zmeta);
+    }
+    let _ = res_fe_ty;
     zmeta
 }
 
@@ -5325,16 +6035,27 @@ fn zig_instantiate_generic_fn(
         invariant pi <= np
         decreases np - pi
         let p0 = zig_scan_full(ps_arr[pi], pe_arr[pi], &tinfo);
+        var is_ct_rt_any = false;
         if tinfo[0] == FETOK_IDENT && zig_kw_id(p0) == ZIGKW_COMPTIME {
-            pi = pi + 1u32;
-            continue;
+            let pn_ct = zig_scan_full(u32_high(p0), pe_arr[pi], &tinfo);
+            let col_ct = zig_scan_full(u32_high(pn_ct), pe_arr[pi], &tinfo);
+            let pty_ct = if tinfo[0] == FETOK_OP && fe_tok_is1(col_ct, 58u32) { zig_scan_full(u32_high(col_ct), pe_arr[pi], &tinfo) } else { 0u64 };
+            let is_any_ct = tinfo[0] == FETOK_IDENT && zig_kw_id(pty_ct) == ZIGKW_ANYTYPE;
+            let tv_ct = if is_any_ct { fe_tenv_lookup(module, zig_unquote_ident(pn_ct)) } else { 0u32 };
+            if is_any_ct && tv_ct != 0u32 && tv_ct != FETY_TYPE_TYPE && tv_ct != FETY_VOID && !fe_ty_is_static_int(tv_ct) {
+                is_ct_rt_any = true;
+            } else {
+                pi = pi + 1u32;
+                continue;
+            }
         }
-        let col = zig_scan_full(u32_high(p0), pe_arr[pi], &tinfo);
+        let p_id_tok = if is_ct_rt_any { zig_scan_full(u32_high(p0), pe_arr[pi], &tinfo) } else { p0 };
+        let col = zig_scan_full(u32_high(p_id_tok), pe_arr[pi], &tinfo);
         var ns = 0u32;
         var ne = 0u32;
         var pt_s = ps_arr[pi];
         if tinfo[0] == FETOK_OP && fe_tok_is1(col, 58u32) {
-            let cn = zig_unquote_ident(p0);
+            let cn = zig_unquote_ident(p_id_tok);
             ns = u32_low(cn);
             ne = u32_high(cn);
             pt_s = u32_high(col);
