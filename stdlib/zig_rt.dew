@@ -2242,3 +2242,414 @@ pub fn zig_rt_f80_to_f64(src: USize) -> F64 {
     let dm = (0x0010_0000_0000_0000u64 | mant52) >> u64_from_u32(reinterpret::<U32>(-1022i32 - e));
     reinterpret::<F64>(sign | dm)
 }
+
+local fn zrt_wide_neg_arr(v: &Array<U64>, cb: U32) -> Unit {
+    let nl = v.length;
+    let tmask = zrt_wide_top_mask(cb);
+    var carry = 1u64;
+    var i = 0u32;
+    while i < nl {
+        invariant i <= nl
+        decreases nl - i
+        let inv = (v[i] ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+        let s = inv + carry;
+        carry = if s < inv { 1u64 } else { 0u64 };
+        v[i] = if i + 1u32 == nl && (cb & 63u32) != 0u32 { s & tmask } else { s };
+        i = i + 1u32;
+    }
+}
+
+local fn zrt_wide_find_msb(v: &Array<U64>, cb: U32) -> U32 {
+    returns(r => r <= cb)
+    var p = cb;
+    while p > 0u32 {
+        invariant p <= cb
+        decreases p
+        p = p - 1u32;
+        if zrt_wide_arr_get_bit(v, p) != 0u32 { return p; }
+    }
+    cb
+}
+
+// Exact integer (1..4096 bits) -> IEEE-754 binary128 (`f128`, 16-byte LE: lo at +0, hi at +8).
+pub fn zig_rt_f128_from_wide(dst: USize, src: USize, bits: U32, is_signed: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 {
+        unsafe { raw_write::<U64>(dst, 0u64); raw_write::<U64>(dst + 8usize, 0u64); }
+        return;
+    }
+    prove cb >= 1u32 && cb <= 4096u32
+    let va: Array<U64> = [];
+    let _ = zrt_wide_load_arr(src, cb, &va);
+    var sign = 0u64;
+    if is_signed != 0u32 && zrt_wide_arr_get_bit(&va, cb - 1u32) != 0u32 {
+        sign = 0x8000_0000_0000_0000u64;
+        zrt_wide_neg_arr(&va, cb);
+    }
+    let msb = zrt_wide_find_msb(&va, cb);
+    if msb >= cb {
+        unsafe { raw_write::<U64>(dst, 0u64); raw_write::<U64>(dst + 8usize, 0u64); }
+        return;
+    }
+    var qexp = 16383u32 + msb;
+    var sig_hi = 0u64;
+    var sig_lo = 0u64;
+    var k = 0u32;
+    while k < 113u32 {
+        invariant k <= 113u32
+        decreases 113u32 - k
+        if k <= msb {
+            let bit = zrt_wide_arr_get_bit(&va, msb - k);
+            if bit != 0u32 {
+                let bpos = 112u32 - k;
+                if bpos >= 64u32 {
+                    sig_hi = sig_hi | (1u64 << u64_from_u32(bpos - 64u32));
+                } else {
+                    sig_lo = sig_lo | (1u64 << u64_from_u32(bpos));
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+    if msb > 112u32 {
+        let rbit = zrt_wide_arr_get_bit(&va, msb - 113u32);
+        var sticky = 0u32;
+        var sb = msb - 113u32;
+        while sb > 0u32 {
+            invariant sb <= msb
+            decreases sb
+            sb = sb - 1u32;
+            if zrt_wide_arr_get_bit(&va, sb) != 0u32 { sticky = 1u32; break; }
+        }
+        if rbit != 0u32 && (sticky != 0u32 || (sig_lo & 1u64) != 0u64) {
+            sig_lo = sig_lo + 1u64;
+            if sig_lo == 0u64 { sig_hi = sig_hi + 1u64; }
+            if (sig_hi & 0x0002_0000_0000_0000u64) != 0u64 {
+                sig_hi = 0x0001_0000_0000_0000u64;
+                sig_lo = 0u64;
+                qexp = qexp + 1u32;
+            }
+        }
+    }
+    let hi = sign | (u64_from_u32(qexp & 0x7FFFu32) << 48u64) | (sig_hi & 0x0000_FFFF_FFFF_FFFFu64);
+    unsafe {
+        raw_write::<U64>(dst, sig_lo);
+        raw_write::<U64>(dst + 8usize, hi);
+    }
+}
+
+// Exact IEEE-754 binary128 -> integer (1..4096 bits, truncating toward zero).
+pub fn zig_rt_f128_to_wide(dst: USize, src: USize, bits: U32, is_signed: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return; }
+    prove cb >= 1u32 && cb <= 4096u32
+    let nl = (cb + 63u32) >> 6u32;
+    let res: Array<U64> = [];
+    var zi = 0u32;
+    while zi < nl {
+        invariant zi <= nl
+        decreases nl - zi
+        res.push(0u64);
+        zi = zi + 1u32;
+    }
+    let lo = unsafe { raw_read::<U64>(src) };
+    let hi = unsafe { raw_read::<U64>(src + 8usize) };
+    let sign = (hi >> 63u64) & 1u64;
+    let exp = u32_low((hi >> 48u64) & 0x7FFFu64);
+    if exp < 16383u32 || exp == 32767u32 {
+        zrt_wide_store_arr(dst, cb, &res);
+        return;
+    }
+    let e = exp - 16383u32;
+    let sig_hi = 0x0001_0000_0000_0000u64 | (hi & 0x0000_FFFF_FFFF_FFFFu64);
+    var k = 0u32;
+    while k < 113u32 {
+        invariant k <= 113u32
+        decreases 113u32 - k
+        if e + k >= 112u32 {
+            let pos = e + k - 112u32;
+            if pos < cb {
+                let bit = if k >= 64u32 {
+                    (sig_hi >> u64_from_u32(k - 64u32)) & 1u64
+                } else {
+                    (lo >> u64_from_u32(k)) & 1u64
+                };
+                if bit != 0u64 {
+                    let li = pos >> 6u32;
+                    if li < res.length {
+                        res[li] = res[li] | (1u64 << u64_from_u32(pos & 63u32));
+                    }
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+    if sign != 0u64 && is_signed != 0u32 {
+        zrt_wide_neg_arr(&res, cb);
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+}
+
+// IEEE-754 binary128 rounding: op 0=trunc, 1=floor, 2=ceil, 3=round (ties away from zero).
+pub fn zig_rt_f128_round_op(dst: USize, src: USize, op: U32) -> Unit {
+    let lo = unsafe { raw_read::<U64>(src) };
+    let hi = unsafe { raw_read::<U64>(src + 8usize) };
+    let sign = hi & 0x8000_0000_0000_0000u64;
+    let exp = u32_low((hi >> 48u64) & 0x7FFFu64);
+    prove exp <= 32767u32
+    if exp >= 16495u32 {
+        unsafe { raw_write::<U64>(dst, lo); raw_write::<U64>(dst + 8usize, hi); }
+        return;
+    }
+    if exp < 16383u32 {
+        let is_zero = exp == 0u32 && (hi & 0x0000_FFFF_FFFF_FFFFu64) == 0u64 && lo == 0u64;
+        if is_zero {
+            unsafe { raw_write::<U64>(dst, lo); raw_write::<U64>(dst + 8usize, hi); }
+            return;
+        }
+        var out_hi = sign;
+        if op == 1u32 && sign != 0u64 { out_hi = 0xBFFF_0000_0000_0000u64; }
+        else if op == 2u32 && sign == 0u64 { out_hi = 0x3FFF_0000_0000_0000u64; }
+        else if op == 3u32 && exp == 16382u32 { out_hi = sign | 0x3FFF_0000_0000_0000u64; }
+        unsafe { raw_write::<U64>(dst, 0u64); raw_write::<U64>(dst + 8usize, out_hi); }
+        return;
+    }
+    let fb = 16495u32 - exp;
+    prove fb >= 1u32 && fb <= 112u32
+    var t_lo = lo;
+    var t_hi = hi;
+    var had_frac = false;
+    var half_bit = false;
+    if fb < 64u32 {
+        let fmask = (1u64 << u64_from_u32(fb)) - 1u64;
+        had_frac = (lo & fmask) != 0u64;
+        half_bit = ((lo >> u64_from_u32(fb - 1u32)) & 1u64) != 0u64;
+        t_lo = lo & (fmask ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+    } else if fb == 64u32 {
+        had_frac = lo != 0u64;
+        half_bit = (lo >> 63u64) != 0u64;
+        t_lo = 0u64;
+    } else {
+        let hfb = fb - 64u32;
+        let hmask = (1u64 << u64_from_u32(hfb)) - 1u64;
+        had_frac = lo != 0u64 || (hi & hmask) != 0u64;
+        half_bit = ((hi >> u64_from_u32(hfb - 1u32)) & 1u64) != 0u64;
+        t_lo = 0u64;
+        t_hi = hi & (hmask ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+    }
+    let inc = (op == 1u32 && sign != 0u64 && had_frac) ||
+        (op == 2u32 && sign == 0u64 && had_frac) ||
+        (op == 3u32 && half_bit);
+    if inc {
+        if fb < 64u32 {
+            let add_lo = 1u64 << u64_from_u32(fb);
+            let n_lo = t_lo + add_lo;
+            if n_lo < t_lo { t_hi = t_hi + 1u64; }
+            t_lo = n_lo;
+        } else {
+            t_hi = t_hi + (1u64 << u64_from_u32(fb - 64u32));
+        }
+    }
+    unsafe { raw_write::<U64>(dst, t_lo); raw_write::<U64>(dst + 8usize, t_hi); }
+}
+
+// IEEE-754 binary128 compare: -1 (<), 0 (==), 1 (>), 2 (unordered / NaN).
+pub fn zig_rt_f128_cmp(a: USize, b: USize) -> I32 {
+    returns(r => r >= -1i32 && r <= 2i32)
+    let alo = unsafe { raw_read::<U64>(a) };
+    let ahi = unsafe { raw_read::<U64>(a + 8usize) };
+    let blo = unsafe { raw_read::<U64>(b) };
+    let bhi = unsafe { raw_read::<U64>(b + 8usize) };
+    let amag = ahi & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let bmag = bhi & 0x7FFF_FFFF_FFFF_FFFFu64;
+    if (amag > 0x7FFF_0000_0000_0000u64 || (amag == 0x7FFF_0000_0000_0000u64 && alo != 0u64)) ||
+        (bmag > 0x7FFF_0000_0000_0000u64 || (bmag == 0x7FFF_0000_0000_0000u64 && blo != 0u64)) {
+        return 2i32;
+    }
+    if amag == 0u64 && alo == 0u64 && bmag == 0u64 && blo == 0u64 { return 0i32; }
+    let sa = ahi >> 63u64;
+    let sb = bhi >> 63u64;
+    if sa != sb { return if sa != 0u64 { -1i32 } else { 1i32 }; }
+    let cmp_m = if amag != bmag {
+        if amag < bmag { -1i32 } else { 1i32 }
+    } else if alo != blo {
+        if alo < blo { -1i32 } else { 1i32 }
+    } else { 0i32 };
+    if sa != 0u64 { -cmp_m } else { cmp_m }
+}
+
+// Exact integer (1..4096 bits) -> x87 80-bit extended (`f80`, 10 active bytes + 6 zero pad bytes).
+pub fn zig_rt_f80_from_wide(dst: USize, src: USize, bits: U32, is_signed: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 {
+        unsafe { raw_write::<U64>(dst, 0u64); raw_write::<U64>(dst + 8usize, 0u64); }
+        return;
+    }
+    prove cb >= 1u32 && cb <= 4096u32
+    let va: Array<U64> = [];
+    let _ = zrt_wide_load_arr(src, cb, &va);
+    var sign = 0u32;
+    if is_signed != 0u32 && zrt_wide_arr_get_bit(&va, cb - 1u32) != 0u32 {
+        sign = 0x8000u32;
+        zrt_wide_neg_arr(&va, cb);
+    }
+    let msb = zrt_wide_find_msb(&va, cb);
+    if msb >= cb {
+        unsafe { raw_write::<U64>(dst, 0u64); raw_write::<U64>(dst + 8usize, 0u64); }
+        return;
+    }
+    var qexp = 16383u32 + msb;
+    var sig = 0u64;
+    var k = 0u32;
+    while k < 64u32 {
+        invariant k <= 64u32
+        decreases 64u32 - k
+        if k <= msb && zrt_wide_arr_get_bit(&va, msb - k) != 0u32 {
+            sig = sig | (1u64 << u64_from_u32(63u32 - k));
+        }
+        k = k + 1u32;
+    }
+    if msb > 63u32 {
+        let rbit = zrt_wide_arr_get_bit(&va, msb - 64u32);
+        var sticky = 0u32;
+        var sb = msb - 64u32;
+        while sb > 0u32 {
+            invariant sb <= msb
+            decreases sb
+            sb = sb - 1u32;
+            if zrt_wide_arr_get_bit(&va, sb) != 0u32 { sticky = 1u32; break; }
+        }
+        if rbit != 0u32 && (sticky != 0u32 || (sig & 1u64) != 0u64) {
+            sig = sig + 1u64;
+            if sig == 0u64 {
+                sig = 0x8000_0000_0000_0000u64;
+                qexp = qexp + 1u32;
+            }
+        }
+    }
+    let se = sign | (qexp & 0x7FFFu32);
+    unsafe {
+        raw_write::<U64>(dst, sig);
+        raw_write::<U64>(dst + 8usize, u64_from_u32(se));
+    }
+}
+
+// Exact x87 80-bit extended -> integer (1..4096 bits, truncating toward zero).
+pub fn zig_rt_f80_to_wide(dst: USize, src: USize, bits: U32, is_signed: U32) -> Unit {
+    let cb = zrt_wide_clamp_bits(bits);
+    if cb == 0u32 { return; }
+    prove cb >= 1u32 && cb <= 4096u32
+    let nl = (cb + 63u32) >> 6u32;
+    let res: Array<U64> = [];
+    var zi = 0u32;
+    while zi < nl {
+        invariant zi <= nl
+        decreases nl - zi
+        res.push(0u64);
+        zi = zi + 1u32;
+    }
+    let sig = unsafe { raw_read::<U64>(src) };
+    let b0 = u32_from_u8(unsafe { raw_read::<U8>(src + 8usize) });
+    let b1 = u32_from_u8(unsafe { raw_read::<U8>(src + 9usize) });
+    let se = b0 | (b1 << 8u32);
+    let sign = (se >> 15u32) & 1u32;
+    let exp = se & 0x7FFFu32;
+    if exp < 16383u32 || exp == 32767u32 {
+        zrt_wide_store_arr(dst, cb, &res);
+        return;
+    }
+    let e = exp - 16383u32;
+    var k = 0u32;
+    while k < 64u32 {
+        invariant k <= 64u32
+        decreases 64u32 - k
+        if e + k >= 63u32 {
+            let pos = e + k - 63u32;
+            if pos < cb && ((sig >> u64_from_u32(k)) & 1u64) != 0u64 {
+                let li = pos >> 6u32;
+                if li < res.length {
+                    res[li] = res[li] | (1u64 << u64_from_u32(pos & 63u32));
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+    if sign != 0u32 && is_signed != 0u32 {
+        zrt_wide_neg_arr(&res, cb);
+    }
+    zrt_wide_store_arr(dst, cb, &res);
+}
+
+// x87 80-bit extended rounding: op 0=trunc, 1=floor, 2=ceil, 3=round (ties away from zero).
+pub fn zig_rt_f80_round_op(dst: USize, src: USize, op: U32) -> Unit {
+    let sig = unsafe { raw_read::<U64>(src) };
+    let b0 = u32_from_u8(unsafe { raw_read::<U8>(src + 8usize) });
+    let b1 = u32_from_u8(unsafe { raw_read::<U8>(src + 9usize) });
+    let se = b0 | (b1 << 8u32);
+    let sign = se & 0x8000u32;
+    let exp = se & 0x7FFFu32;
+    prove exp <= 32767u32
+    if exp >= 16446u32 {
+        unsafe { raw_write::<U64>(dst, sig); raw_write::<U64>(dst + 8usize, u64_from_u32(se)); }
+        return;
+    }
+    if exp < 16383u32 {
+        if exp == 0u32 && sig == 0u64 {
+            unsafe { raw_write::<U64>(dst, 0u64); raw_write::<U64>(dst + 8usize, u64_from_u32(sign)); }
+            return;
+        }
+        var out_sig = 0u64;
+        var out_se = sign;
+        if (op == 1u32 && sign != 0u32) || (op == 2u32 && sign == 0u32) || (op == 3u32 && exp == 16382u32) {
+            out_sig = 0x8000_0000_0000_0000u64;
+            out_se = sign | 16383u32;
+        }
+        unsafe { raw_write::<U64>(dst, out_sig); raw_write::<U64>(dst + 8usize, u64_from_u32(out_se)); }
+        return;
+    }
+    let fb = 16446u32 - exp;
+    prove fb >= 1u32 && fb <= 63u32
+    let fmask = (1u64 << u64_from_u32(fb)) - 1u64;
+    let had_frac = (sig & fmask) != 0u64;
+    let half_bit = ((sig >> u64_from_u32(fb - 1u32)) & 1u64) != 0u64;
+    var t_sig = sig & (fmask ^ 0xFFFF_FFFF_FFFF_FFFFu64);
+    var t_exp = exp;
+    let inc = (op == 1u32 && sign != 0u32 && had_frac) ||
+        (op == 2u32 && sign == 0u32 && had_frac) ||
+        (op == 3u32 && half_bit);
+    if inc {
+        let n_sig = t_sig + (1u64 << u64_from_u32(fb));
+        if n_sig < t_sig {
+            t_sig = 0x8000_0000_0000_0000u64;
+            t_exp = t_exp + 1u32;
+        } else {
+            t_sig = n_sig;
+        }
+    }
+    unsafe { raw_write::<U64>(dst, t_sig); raw_write::<U64>(dst + 8usize, u64_from_u32(sign | (t_exp & 0x7FFFu32))); }
+}
+
+// x87 80-bit extended compare: -1 (<), 0 (==), 1 (>), 2 (unordered / NaN).
+pub fn zig_rt_f80_cmp(a: USize, b: USize) -> I32 {
+    returns(r => r >= -1i32 && r <= 2i32)
+    let asig = unsafe { raw_read::<U64>(a) };
+    let ase = u32_from_u8(unsafe { raw_read::<U8>(a + 8usize) }) | (u32_from_u8(unsafe { raw_read::<U8>(a + 9usize) }) << 8u32);
+    let bsig = unsafe { raw_read::<U64>(b) };
+    let bse = u32_from_u8(unsafe { raw_read::<U8>(b + 8usize) }) | (u32_from_u8(unsafe { raw_read::<U8>(b + 9usize) }) << 8u32);
+    let aexp = ase & 0x7FFFu32;
+    let bexp = bse & 0x7FFFu32;
+    if (aexp == 32767u32 && (asig & 0x7FFF_FFFF_FFFF_FFFFu64) != 0u64) ||
+        (bexp == 32767u32 && (bsig & 0x7FFF_FFFF_FFFF_FFFFu64) != 0u64) {
+        return 2i32;
+    }
+    if aexp == 0u32 && asig == 0u64 && bexp == 0u32 && bsig == 0u64 { return 0i32; }
+    let sa = ase >> 15u32;
+    let sb = bse >> 15u32;
+    if sa != sb { return if sa != 0u32 { -1i32 } else { 1i32 }; }
+    let cmp_m = if aexp != bexp {
+        if aexp < bexp { -1i32 } else { 1i32 }
+    } else if asig != bsig {
+        if asig < bsig { -1i32 } else { 1i32 }
+    } else { 0i32 };
+    if sa != 0u32 { -cmp_m } else { cmp_m }
+}
