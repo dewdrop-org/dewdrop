@@ -44,6 +44,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp18_phase4_tactics.lean", None),
     ("fixtures/lean/cp19_phase5_macros_meta.lean", 0),
     ("fixtures/lean/cp20_phase6_lake_mathlib.lean", 0),
+    ("fixtures/lean/cp21_wave7_elab_unify.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -84,6 +85,7 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp19_neg_throw_elab.lean", 4),
     ("fixtures/lean/cp19_neg_bad_check.lean", 4),
     ("fixtures/lean/cp19_neg_bad_guard.lean", 4),
+    ("fixtures/lean/cp21_neg_bad_eq_arms.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
