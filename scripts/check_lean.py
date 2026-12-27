@@ -116,6 +116,33 @@ FORMAL_BENCH_LEAN_NEGATIVE = [
     "benchmarks/formal/lean/18_neg_oob_index.lean",
 ]
 
+CORPUS_PROOFS = [
+    ("fixtures/lean/corpus/01_nat_induction_add_comm.lean", None),
+    ("fixtures/lean/corpus/02_nat_induction_mul_distrib.lean", None),
+    ("fixtures/lean/corpus/03_even_odd_inductive_family.lean", None),
+    ("fixtures/lean/corpus/04_indexed_vec_append.lean", None),
+    ("fixtures/lean/corpus/05_quotient_setoid_funext.lean", None),
+    ("fixtures/lean/corpus/06_universe_polymorphic_category.lean", None),
+    ("fixtures/lean/corpus/07_intuitionistic_logic_tautologies.lean", None),
+    ("fixtures/lean/corpus/08_church_numerals_dependent.lean", None),
+    ("fixtures/lean/corpus/09_leibniz_equality_transport.lean", None),
+    ("fixtures/lean/corpus/10_gauss_sum_binomial_rings.lean", None),
+    ("fixtures/lean/corpus/11_cauchy_schwarz_amgm_inequalities.lean", None),
+    ("fixtures/lean/corpus/12_bitvec_crypto_identities.lean", None),
+    ("fixtures/lean/corpus/13_binary_search_invariants.lean", None),
+    ("fixtures/lean/corpus/14_euclid_gcd_termination.lean", None),
+    ("fixtures/lean/corpus/15_sorting_partition_invariants.lean", None),
+    ("fixtures/lean/corpus/16_hashmap_spec_algebra.lean", None),
+    ("fixtures/lean/corpus/17_subtype_fin_refinements.lean", None),
+    ("fixtures/lean/corpus/18_typeclass_monoid_semiring.lean", 0),
+    ("fixtures/lean/corpus/19_metaprogramming_custom_prover.lean", None),
+    ("fixtures/lean/corpus/20_conv_rewrite_chains.lean", None),
+    ("fixtures/lean/corpus/21_boolean_sat_decidability.lean", None),
+    ("fixtures/lean/corpus/22_list_map_append_algebra.lean", None),
+    ("fixtures/lean/corpus/23_state_machine_safety.lean", None),
+    ("fixtures/lean/corpus/24_fixed_point_combinators_exec.lean", 0),
+]
+
 INTEROP_PAIRS = [
     (
         "lean->dew (forward)",
@@ -180,7 +207,7 @@ def _check_file_exists(rel: str) -> Path:
     return path
 
 
-def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
+def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = False) -> int:
     t_start = time.monotonic()
     passed = 0
     failed = 0
@@ -210,7 +237,13 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
     dew_str = str(dew)
     comp_args = ["--compiler", str(compiler)]
 
-    if smoke:
+    if corpus_only:
+        for rel, run_rc in CORPUS_PROOFS:
+            _check_file_exists(rel)
+            check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+    elif smoke:
         smoke_pos = [
             ("fixtures/lean/cp3_expr_types.lean", None),
             ("fixtures/lean/cp4_decls_match.lean", None),
@@ -221,6 +254,12 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
             check(f"prove {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
             if run_rc is not None:
                 check(f"run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        for rel, run_rc in CORPUS_PROOFS:
+            _check_file_exists(rel)
+            check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
 
         _check_file_exists("fixtures/lean/entry_main.lean")
         check(
@@ -351,8 +390,15 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
                 failures.append(msg)
                 sys.stderr.write(msg)
 
+        # 9. 24-proof complex Lean 4 corpus smoke suite
+        for rel, run_rc in CORPUS_PROOFS:
+            _check_file_exists(rel)
+            check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
     elapsed = time.monotonic() - t_start
-    mode = "smoke" if smoke else "full"
+    mode = "corpus" if corpus_only else ("smoke" if smoke else "full")
     if failed:
         print(
             f"check_lean ({mode}): FAILED ({failed} failed, {passed} passed in {elapsed:.2f}s)",
@@ -383,7 +429,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="Run the fast Tier 0 Lean smoke subset (< 5s).",
+        help="Run the fast Tier 0 Lean smoke subset + 24-proof corpus (< 5s).",
+    )
+    parser.add_argument(
+        "--corpus",
+        action="store_true",
+        help="Run the 24-proof complex Lean 4 corpus smoke test.",
     )
     args = parser.parse_args(argv)
 
@@ -396,7 +447,7 @@ def main(argv: list[str]) -> int:
         print(f"error: dew CLI binary not found: {dew}", file=sys.stderr)
         return 2
 
-    return run_suite(compiler, dew, smoke=args.smoke)
+    return run_suite(compiler, dew, smoke=args.smoke, corpus_only=args.corpus)
 
 
 if __name__ == "__main__":

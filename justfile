@@ -754,9 +754,13 @@ check-formal-verify: dew
 check-lean: dew
     {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
 
-# Fast Tier 0 Lean 4 frontend & interop smoke check (< 5s).
+# Fast Tier 0 Lean 4 frontend, 24-proof corpus & interop smoke check (< 5s).
 check-lean-smoke: dew
     {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --smoke
+
+# Run the 24-proof complex Lean 4 corpus smoke suite.
+check-lean-corpus: dew
+    {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --corpus
 
 # Verify the zero-AST direct-to-SSA state-machine K1 frontend (`fixtures/k1/`).
 check-k1: dew
