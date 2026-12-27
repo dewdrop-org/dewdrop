@@ -72,15 +72,19 @@ def assert_no_assume_statements(src_path: Path, rel_label: str) -> None:
             raise RuntimeError(f"forbidden `assume` shortcut in {rel_label}:{lineno}: {rline.strip()}")
 
 
+_TCB_PROOF_CHECK_SOURCES = [
+    str(ROOT / "self_host/00_schema/host_abi.dew"),
+    str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
+    str(ROOT / "self_host/00_schema/module_table.dew"),
+    str(ROOT / "self_host/00_schema/native_bytes.dew"),
+    str(ROOT / "self_host/00_schema/tape_core.dew"),
+    str(ROOT / "self_host/00_schema/instruction_tape.dew"),
+    str(ROOT / "self_host/00_schema/eval_semantics.dew"),
+    str(ROOT / "self_host/20_midend/proof_check.dew"),
+]
+
+
 _TCB_HARNESS_PREAMBLE = """
-type Words = &Array<U32>
-
-fn module_info(m: Words) -> U32 { m[0] + m[1] }
-fn compiler_phase(tag: U32) -> U32 { let _ = tag; 0 }
-fn pure_instruction(op: U32) -> Bool { let _ = op; false }
-fn packed_mem_op(op: U32) -> Bool { let _ = op; false }
-fn native_effect_op(op: U32) -> Bool { let _ = op; false }
-
 fn eval_kind_from_ty(ty: U32) -> U32 {
     if ty == TY_BOOL { return 1u32; }
     if ty == TY_U8 { return 2u32; }
@@ -94,6 +98,17 @@ fn eval_kind_from_ty(ty: U32) -> U32 {
     if ty == TY_I16 { return 14u32; }
     if ty == TY_U16 { return 15u32; }
     0u32
+}
+
+fn tcb_push_row(tape: &InstructionTape, op: U32, a: U32, b: U32, c: U32, d: U32, e: U32, w6: U32) -> U32 {
+    let is_nonval = op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_BLOCK ||
+        op == OP_DEBUG || op == OP_BINDING || op == OP_MUTABLE_SNAPSHOT || op == OP_LOOP_CONTEXT ||
+        op == OP_TAG_FACT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_PATTERN_STATE ||
+        op == OP_GENERIC_BINDINGS || op == OP_OBJECT_STORE || op == OP_OBJECT_REGION;
+    let is_p6_imm = op == OP_SELECT || op == OP_BYTES_COUNT || op == OP_VEC_REPLACE || op == OP_VEC_SHUFFLE;
+    let p6 = if is_nonval { w6 } else if is_p6_imm { c } else { 0u32 };
+    let ity = if is_nonval { TY_VOID } else { w6 };
+    tape.push_item(u32_pair(op, a), u32_pair(b, c), u32_pair(d, e), u32_pair(p6, ity))
 }
 
 fn mk_fact(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32) -> U32 {
@@ -122,17 +137,11 @@ def check_adversarial_tcb(dew_cli: Path, tmp: Path) -> None:
     harness.write_text(
         _TCB_HARNESS_PREAMBLE
         + """
-fn mk_const_tape(tape: &Array<U32>, val: U32) -> U32 {
-    // Minimal 7-word header + 1 OP_CONST row at row 7
-    tape.push(0); tape.push(0); tape.push(0); tape.push(0);
-    tape.push(0); tape.push(0); tape.push(0);
-    let r = tape.length;
-    tape.push(OP_CONST); tape.push(val); tape.push(0); tape.push(0);
-    tape.push(0); tape.push(0); tape.push(TY_U32);
-    r
+fn mk_const_tape(tape: &InstructionTape, val: U32) -> U32 {
+    tcb_push_row(tape, OP_CONST, val, 0u32, 0u32, 0u32, 0u32, TY_U32)
 }
 
-fn run_case_valid(tape: Words, c42: U32, err: Words) -> U32 {
+fn run_case_valid(tape: &InstructionTape, c42: U32, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
     let f0 = mk_fact(&ft, PFACT_UINTERVAL, c42, 0, 42u32, 42u32);
@@ -145,7 +154,7 @@ fn run_case_valid(tape: Words, c42: U32, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_const(tape: Words, c42: U32, err: Words) -> U32 {
+fn run_case_forged_const(tape: &InstructionTape, c42: U32, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
     let f0 = mk_fact(&ft, PFACT_UINTERVAL, c42, 0, 99u32, 99u32);
@@ -156,7 +165,7 @@ fn run_case_forged_const(tape: Words, c42: U32, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_weaken(tape: Words, c42: U32, err: Words) -> U32 {
+fn run_case_forged_weaken(tape: &InstructionTape, c42: U32, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
     let f0 = mk_fact(&ft, PFACT_UINTERVAL, c42, 0, 0u32, 100u32);
@@ -169,12 +178,12 @@ fn run_case_forged_weaken(tape: Words, c42: U32, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_trans_mid(tape: Words, err: Words) -> U32 {
+fn run_case_forged_trans_mid(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 0, 0);
-    let f1 = mk_fact(&ft, PFACT_REL_LT, 21u32, 28u32, 0, 0);
-    let f2 = mk_fact(&ft, PFACT_REL_LT, 7u32, 28u32, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 2u32, 3u32, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_LT, 4u32, 5u32, 0, 0);
+    let f2 = mk_fact(&ft, PFACT_REL_LT, 2u32, 5u32, 0, 0);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f1, U32_MAX, U32_MAX);
     push_step(&pt, PF_REL_TRANS, f2, f0, f1);
@@ -184,22 +193,22 @@ fn run_case_forged_trans_mid(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_undef_discharge(tape: Words, err: Words) -> U32 {
+fn run_case_undef_discharge(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 2u32, 3u32, 0, 0);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, tape, err) { return 18u32; }
     if err[0] != PCHK_ERR_UNDEF_REF { return 19u32; }
     0u32
 }
 
-fn run_case_forged_induct(tape: Words, err: Words) -> U32 {
+fn run_case_forged_induct(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0, 0, 0);
-    let f1 = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0, 1, 0);
-    let f2 = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0, 2, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0, 1, 0);
+    let f2 = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0, 2, 0);
     push_step(&pt, PF_ARITH_TRANSFER, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_LOOP_INDUCT, f2, f0, f1);
     push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
@@ -208,12 +217,12 @@ fn run_case_forged_induct(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_measure(tape: Words, err: Words) -> U32 {
+fn run_case_forged_measure(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LE, 7u32, 0, 0, 0);
-    let f1 = mk_fact(&ft, PFACT_REL_LT, 7u32, 0, 0, 0);
-    let f2 = mk_fact(&ft, PFACT_REL_LT, 7u32, 0, 1, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LE, 2u32, 0, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_LT, 2u32, 0, 0, 0);
+    let f2 = mk_fact(&ft, PFACT_REL_LT, 2u32, 0, 1, 0);
     push_step(&pt, PF_ARITH_TRANSFER, f1, U32_MAX, U32_MAX);
     push_step(&pt, PF_MEASURE_DEC, f2, f0, f1);
     push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
@@ -222,10 +231,10 @@ fn run_case_forged_measure(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_unclosed_ob(tape: Words, err: Words) -> U32 {
+fn run_case_unclosed_ob(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0, 0, 0);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 2u32, tape, err) { return 24u32; }
@@ -233,10 +242,10 @@ fn run_case_unclosed_ob(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_bad_op(tape: Words, err: Words) -> U32 {
+fn run_case_bad_op(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0, 0, 0);
     push_step(&pt, 99u32, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, tape, err) { return 26u32; }
@@ -244,12 +253,12 @@ fn run_case_bad_op(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_valid_trans(tape: Words, err: Words) -> U32 {
+fn run_case_valid_trans(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 0, 0);
-    let f1 = mk_fact(&ft, PFACT_REL_LE, 14u32, 21u32, 0, 0);
-    let f2 = mk_fact(&ft, PFACT_REL_LT, 7u32, 21u32, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 2u32, 3u32, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_LE, 3u32, 4u32, 0, 0);
+    let f2 = mk_fact(&ft, PFACT_REL_LT, 2u32, 4u32, 0, 0);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f1, U32_MAX, U32_MAX);
     push_step(&pt, PF_REL_TRANS, f2, f0, f1);
@@ -259,12 +268,12 @@ fn run_case_valid_trans(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_trans_strong(tape: Words, err: Words) -> U32 {
+fn run_case_forged_trans_strong(tape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LE, 7u32, 14u32, 0, 0);
-    let f1 = mk_fact(&ft, PFACT_REL_LE, 14u32, 21u32, 0, 0);
-    let f2 = mk_fact(&ft, PFACT_REL_LT, 7u32, 21u32, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LE, 2u32, 3u32, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_LE, 3u32, 4u32, 0, 0);
+    let f2 = mk_fact(&ft, PFACT_REL_LT, 2u32, 4u32, 0, 0);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f1, U32_MAX, U32_MAX);
     push_step(&pt, PF_REL_TRANS, f2, f0, f1);
@@ -274,58 +283,51 @@ fn run_case_forged_trans_strong(tape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn mk_arith_tape(tape: &Array<U32>) -> U32 {
-    // 7-word header + r7=OP_PARAM(0) + r14=OP_CONST(42) + r21=OP_I32_ADD(r14,r14) + r28=OP_CONST(U32_MAX) + r35=OP_I32_ADD(r28,r14)
-    tape.push(0); tape.push(0); tape.push(0); tape.push(0);
-    tape.push(0); tape.push(0); tape.push(0);
-    let r_p0 = tape.length;
-    tape.push(OP_PARAM); tape.push(0u32); tape.push(0); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
-    let r_c42 = tape.length;
-    tape.push(OP_CONST); tape.push(42u32); tape.push(0); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
-    let r_add = tape.length;
-    tape.push(OP_I32_ADD); tape.push(r_c42); tape.push(r_c42); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
-    let r_cmax = tape.length;
-    tape.push(OP_CONST); tape.push(U32_MAX); tape.push(0); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
-    let r_ovf = tape.length;
-    tape.push(OP_I32_ADD); tape.push(r_cmax); tape.push(r_c42); tape.push(0); tape.push(0); tape.push(0); tape.push(TY_U32);
+fn mk_arith_tape(tape: &InstructionTape) -> U32 {
+    // n2=OP_PARAM(0), n3=OP_CONST(42), n4=OP_I32_ADD(n3,n3), n5=OP_CONST(U32_MAX), n6=OP_I32_ADD(n5,n3)
+    let r_p0 = tcb_push_row(tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let r_c42 = tcb_push_row(tape, OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let r_add = tcb_push_row(tape, OP_I32_ADD, r_c42, r_c42, 0u32, 0u32, 0u32, TY_U32);
+    let r_cmax = tcb_push_row(tape, OP_CONST, U32_MAX, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let r_ovf = tcb_push_row(tape, OP_I32_ADD, r_cmax, r_c42, 0u32, 0u32, 0u32, TY_U32);
     let _ = (r_p0, r_add, r_ovf);
     r_c42
 }
 
-fn run_case_forged_const_nonconst(atape: Words, err: Words) -> U32 {
+fn run_case_forged_const_nonconst(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 42u32, 42u32);
-    push_step(&pt, PF_CONST, f0, 7u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, f0, 2u32, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 31u32; }
     if err[0] != PCHK_ERR_BAD_CONST { return 32u32; }
     0u32
 }
 
-fn run_case_forged_const_badkind(atape: Words, err: Words) -> U32 {
+fn run_case_forged_const_badkind(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LT, 14u32, 7u32, 0, 0);
-    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 3u32, 2u32, 0, 0);
+    push_step(&pt, PF_CONST, f0, 3u32, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 33u32; }
     if err[0] != PCHK_ERR_BAD_CONST { return 34u32; }
     0u32
 }
 
-fn run_case_forged_const_misaligned(atape: Words, err: Words) -> U32 {
+fn run_case_forged_const_misaligned(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 8u32, 0, 0u32, 0u32);
-    push_step(&pt, PF_CONST, f0, 8u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 1u32, 0, 0u32, 0u32);
+    push_step(&pt, PF_CONST, f0, 1u32, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 35u32; }
     if err[0] != PCHK_ERR_BAD_CONST { return 36u32; }
     0u32
 }
 
-fn run_case_forged_discharge_nowitness(atape: Words, err: Words) -> U32 {
+fn run_case_forged_discharge_nowitness(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
     push_step(&pt, PF_DISCHARGE, 0u32, U32_MAX, U32_MAX);
@@ -334,11 +336,11 @@ fn run_case_forged_discharge_nowitness(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_weaken_rel_swap(atape: Words, err: Words) -> U32 {
+fn run_case_forged_weaken_rel_swap(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 0, 0);
-    let f1 = mk_fact(&ft, PFACT_REL_LT, 14u32, 7u32, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 2u32, 3u32, 0, 0);
+    let f1 = mk_fact(&ft, PFACT_REL_LT, 3u32, 2u32, 0, 0);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_WEAKEN, f1, f0, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f1, U32_MAX);
@@ -347,12 +349,12 @@ fn run_case_forged_weaken_rel_swap(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_join_narrow(atape: Words, err: Words) -> U32 {
+fn run_case_forged_join_narrow(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 0u32, 10u32);
-    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 20u32, 30u32);
-    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 5u32, 25u32);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 0u32, 10u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 20u32, 30u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 5u32, 25u32);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f1, U32_MAX, U32_MAX);
     push_step(&pt, PF_JOIN, f2, f0, f1);
@@ -362,10 +364,10 @@ fn run_case_forged_join_narrow(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_arith_noprem(atape: Words, err: Words) -> U32 {
+fn run_case_forged_arith_noprem(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 0u32);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0, 0u32, 0u32);
     push_step(&pt, PF_ARITH_TRANSFER, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 43u32; }
@@ -374,16 +376,14 @@ fn run_case_forged_arith_noprem(atape: Words, err: Words) -> U32 {
 }
 
 fn run_case_unary_bitcount_kcore(err: Words) -> U32 {
-    let t_clz: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_CLZ, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t_clz = InstructionTape::new();
+    let _ = tcb_push_row(&t_clz, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t_clz, OP_I32_CLZ, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     // 1. Valid CLZ [0..32] for full U32 input.
     let ft1: Array<U32> = [];
     let pt1: Array<U32> = [];
-    let p0 = mk_fact(&ft1, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
-    let r0 = mk_fact(&ft1, PFACT_UINTERVAL, 14u32, 0u32, 0u32, 32u32);
+    let p0 = mk_fact(&ft1, PFACT_UINTERVAL, 2u32, 0u32, 0u32, U32_MAX);
+    let r0 = mk_fact(&ft1, PFACT_UINTERVAL, 3u32, 0u32, 0u32, 32u32);
     push_step(&pt1, PF_ASSUME_PRE, p0, U32_MAX, U32_MAX);
     push_step(&pt1, PF_ARITH_TRANSFER, r0, p0, U32_MAX);
     push_step(&pt1, PF_DISCHARGE, 0u32, r0, U32_MAX);
@@ -391,8 +391,8 @@ fn run_case_unary_bitcount_kcore(err: Words) -> U32 {
     // 2. Forged CLZ [0..31] when input can be 0 MUST fail with PCHK_ERR_BAD_ARITH.
     let ft2: Array<U32> = [];
     let pt2: Array<U32> = [];
-    let p1 = mk_fact(&ft2, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
-    let r1 = mk_fact(&ft2, PFACT_UINTERVAL, 14u32, 0u32, 0u32, 31u32);
+    let p1 = mk_fact(&ft2, PFACT_UINTERVAL, 2u32, 0u32, 0u32, U32_MAX);
+    let r1 = mk_fact(&ft2, PFACT_UINTERVAL, 3u32, 0u32, 0u32, 31u32);
     push_step(&pt2, PF_ASSUME_PRE, p1, U32_MAX, U32_MAX);
     push_step(&pt2, PF_ARITH_TRANSFER, r1, p1, U32_MAX);
     push_step(&pt2, PF_DISCHARGE, 0u32, r1, U32_MAX);
@@ -400,42 +400,38 @@ fn run_case_unary_bitcount_kcore(err: Words) -> U32 {
     // 3. Valid CLZ [0..31] when input is [1..U32_MAX].
     let ft3: Array<U32> = [];
     let pt3: Array<U32> = [];
-    let p2 = mk_fact(&ft3, PFACT_UINTERVAL, 7u32, 0u32, 1u32, U32_MAX);
-    let r2 = mk_fact(&ft3, PFACT_UINTERVAL, 14u32, 0u32, 0u32, 31u32);
+    let p2 = mk_fact(&ft3, PFACT_UINTERVAL, 2u32, 0u32, 1u32, U32_MAX);
+    let r2 = mk_fact(&ft3, PFACT_UINTERVAL, 3u32, 0u32, 0u32, 31u32);
     push_step(&pt3, PF_ASSUME_PRE, p2, U32_MAX, U32_MAX);
     push_step(&pt3, PF_ARITH_TRANSFER, r2, p2, U32_MAX);
     push_step(&pt3, PF_DISCHARGE, 0u32, r2, U32_MAX);
     if !proof_check_tape(&pt3, &ft3, 1u32, &t_clz, err) || err[0] != PCHK_OK { return 243u32; }
     // 4. Forged POPCNT [1..32] when input can be 0 MUST fail with PCHK_ERR_BAD_ARITH.
-    let t_pop: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_POPCNT, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t_pop = InstructionTape::new();
+    let _ = tcb_push_row(&t_pop, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t_pop, OP_I32_POPCNT, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     let ft4: Array<U32> = [];
     let pt4: Array<U32> = [];
-    let p3 = mk_fact(&ft4, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
-    let r3 = mk_fact(&ft4, PFACT_UINTERVAL, 14u32, 0u32, 1u32, 32u32);
+    let p3 = mk_fact(&ft4, PFACT_UINTERVAL, 2u32, 0u32, 0u32, U32_MAX);
+    let r3 = mk_fact(&ft4, PFACT_UINTERVAL, 3u32, 0u32, 1u32, 32u32);
     push_step(&pt4, PF_ASSUME_PRE, p3, U32_MAX, U32_MAX);
     push_step(&pt4, PF_ARITH_TRANSFER, r3, p3, U32_MAX);
     push_step(&pt4, PF_DISCHARGE, 0u32, r3, U32_MAX);
     if proof_check_tape(&pt4, &ft4, 1u32, &t_pop, err) || err[0] != PCHK_ERR_BAD_ARITH { return 244u32; }
     // 5. Forged CTZ [0..31] when input can be 0 MUST fail with PCHK_ERR_BAD_ARITH.
-    let t_ctz: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_CTZ, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t_ctz = InstructionTape::new();
+    let _ = tcb_push_row(&t_ctz, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t_ctz, OP_I32_CTZ, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     if proof_check_tape(&pt2, &ft2, 1u32, &t_ctz, err) || err[0] != PCHK_ERR_BAD_ARITH { return 245u32; }
     0u32
 }
 
-fn run_case_forged_arith_tight(atape: Words, err: Words) -> U32 {
+fn run_case_forged_arith_tight(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 80u32);
-    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0, 0u32, 80u32);
+    push_step(&pt, PF_CONST, f0, 3u32, U32_MAX);
     push_step(&pt, PF_ARITH_TRANSFER, f1, f0, f0);
     push_step(&pt, PF_DISCHARGE, 0u32, f1, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 45u32; }
@@ -443,14 +439,14 @@ fn run_case_forged_arith_tight(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_arith_overflow(atape: Words, err: Words) -> U32 {
+fn run_case_forged_arith_overflow(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0, U32_MAX, U32_MAX);
-    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0, 0u32, 100u32);
-    push_step(&pt, PF_CONST, f0, 28u32, U32_MAX);
-    push_step(&pt, PF_CONST, f1, 14u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 5u32, 0, U32_MAX, U32_MAX);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0, 0u32, 100u32);
+    push_step(&pt, PF_CONST, f0, 5u32, U32_MAX);
+    push_step(&pt, PF_CONST, f1, 3u32, U32_MAX);
     push_step(&pt, PF_ARITH_TRANSFER, f2, f0, f1);
     push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 47u32; }
@@ -458,11 +454,11 @@ fn run_case_forged_arith_overflow(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_induct_phase(atape: Words, err: Words) -> U32 {
+fn run_case_forged_induct_phase(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_base = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32);
-    let f_inv = mk_fact(&ft, PFACT_REL_EQ, 7u32, 0u32, 2u32, 0u32);
+    let f_base = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32);
+    let f_inv = mk_fact(&ft, PFACT_REL_EQ, 2u32, 0u32, 2u32, 0u32);
     push_step(&pt, PF_ARITH_TRANSFER, f_base, U32_MAX, U32_MAX);
     push_step(&pt, PF_LOOP_INDUCT, f_inv, f_base, f_base);
     push_step(&pt, PF_DISCHARGE, 0u32, f_inv, U32_MAX);
@@ -471,12 +467,12 @@ fn run_case_forged_induct_phase(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_measure_no_lt(atape: Words, err: Words) -> U32 {
+fn run_case_forged_measure_no_lt(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_lb = mk_fact(&ft, PFACT_REL_LE, 7u32, 0u32, 0u32, 0u32);
-    let f_not_lt = mk_fact(&ft, PFACT_REL_LE, 7u32, 0u32, 0u32, 0u32);
-    let f_term = mk_fact(&ft, PFACT_REL_LT, 7u32, 0u32, 1u32, 0u32);
+    let f_lb = mk_fact(&ft, PFACT_REL_LE, 2u32, 0u32, 0u32, 0u32);
+    let f_not_lt = mk_fact(&ft, PFACT_REL_LE, 2u32, 0u32, 0u32, 0u32);
+    let f_term = mk_fact(&ft, PFACT_REL_LT, 2u32, 0u32, 1u32, 0u32);
     push_step(&pt, PF_ARITH_TRANSFER, f_lb, U32_MAX, U32_MAX);
     push_step(&pt, PF_ARITH_TRANSFER, f_not_lt, U32_MAX, U32_MAX);
     push_step(&pt, PF_MEASURE_DEC, f_term, f_lb, f_not_lt);
@@ -486,10 +482,10 @@ fn run_case_forged_measure_no_lt(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_empty_interval(atape: Words, err: Words) -> U32 {
+fn run_case_forged_empty_interval(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 100u32, 10u32);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 100u32, 10u32);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 53u32; }
@@ -497,15 +493,15 @@ fn run_case_forged_empty_interval(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_valid_kcore_chain(atape: Words, err: Words) -> U32 {
+fn run_case_valid_kcore_chain(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 84u32, 84u32);
-    let f1b = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 42u32, 84u32);
-    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 42u32, 84u32);
-    let f3 = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 100u32);
-    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0, 84u32, 84u32);
+    let f1b = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0, 42u32, 84u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0, 42u32, 84u32);
+    let f3 = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0, 0u32, 100u32);
+    push_step(&pt, PF_CONST, f0, 3u32, U32_MAX);
     push_step(&pt, PF_ARITH_TRANSFER, f1, f0, f0);
     push_step(&pt, PF_WEAKEN, f1b, f1, U32_MAX);
     push_step(&pt, PF_JOIN, f2, f1, f1b);
@@ -516,7 +512,7 @@ fn run_case_valid_kcore_chain(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_bad_shape_pt(atape: Words, err: Words) -> U32 {
+fn run_case_bad_shape_pt(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [PF_CONST, 0u32];
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 57u32; }
@@ -524,7 +520,7 @@ fn run_case_bad_shape_pt(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_bad_shape_ft(atape: Words, err: Words) -> U32 {
+fn run_case_bad_shape_ft(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [PFACT_UINTERVAL, 7u32];
     let pt: Array<U32> = [];
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 59u32; }
@@ -532,32 +528,32 @@ fn run_case_bad_shape_ft(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_bad_dst(atape: Words, err: Words) -> U32 {
+fn run_case_bad_dst(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let _ = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    push_step(&pt, PF_CONST, 9u32, 14u32, U32_MAX);
+    let _ = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, 9u32, 3u32, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 61u32; }
     if err[0] != PCHK_ERR_BAD_DST { return 62u32; }
     0u32
 }
 
-fn run_case_bad_ob_oob(atape: Words, err: Words) -> U32 {
+fn run_case_bad_ob_oob(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, f0, 3u32, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 1u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 63u32; }
     if err[0] != PCHK_ERR_BAD_OB { return 64u32; }
     0u32
 }
 
-fn run_case_bad_ob_double_discharge(atape: Words, err: Words) -> U32 {
+fn run_case_bad_ob_double_discharge(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    push_step(&pt, PF_CONST, f0, 14u32, U32_MAX);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    push_step(&pt, PF_CONST, f0, 3u32, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     push_step(&pt, PF_DISCHARGE, 0u32, f0, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 65u32; }
@@ -565,7 +561,7 @@ fn run_case_bad_ob_double_discharge(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_budget_obs(atape: Words, err: Words) -> U32 {
+fn run_case_budget_obs(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
     if proof_check_tape(&pt, &ft, 70000u32, atape, err) { return 67u32; }
@@ -573,14 +569,14 @@ fn run_case_budget_obs(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_join_diff_tgt(atape: Words, err: Words) -> U32 {
+fn run_case_forged_join_diff_tgt(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 10u32);
-    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 42u32, 42u32);
-    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 42u32);
+    let f0 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 10u32, 10u32);
+    let f1 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0, 42u32, 42u32);
+    let f2 = mk_fact(&ft, PFACT_UINTERVAL, 2u32, 0, 10u32, 42u32);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
-    push_step(&pt, PF_CONST, f1, 14u32, U32_MAX);
+    push_step(&pt, PF_CONST, f1, 3u32, U32_MAX);
     push_step(&pt, PF_JOIN, f2, f0, f1);
     push_step(&pt, PF_DISCHARGE, 0u32, f2, U32_MAX);
     if proof_check_tape(&pt, &ft, 1u32, atape, err) { return 69u32; }
@@ -588,13 +584,13 @@ fn run_case_forged_join_diff_tgt(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_induct_non_eq(atape: Words, err: Words) -> U32 {
+fn run_case_forged_induct_non_eq(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_base = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32);
-    let f_step = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 1u32, 100u32);
-    let f_inv = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32);
-    push_step(&pt, PF_CONST, f_base, 14u32, U32_MAX);
+    let f_base = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0u32, 42u32, 42u32);
+    let f_step = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0u32, 1u32, 100u32);
+    let f_inv = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0u32, 2u32, 2u32);
+    push_step(&pt, PF_CONST, f_base, 3u32, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_step, f_base, U32_MAX);
     push_step(&pt, PF_LOOP_INDUCT, f_inv, f_base, f_step);
     push_step(&pt, PF_DISCHARGE, 0u32, f_inv, U32_MAX);
@@ -604,37 +600,36 @@ fn run_case_forged_induct_non_eq(atape: Words, err: Words) -> U32 {
 }
 
 fn run_case_forged_const_bad_types(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0);
-    // r7: TY_F32, r14: TY_I64, r21: TY_BOOL with 2, r28: TY_I8 with 255
-    t.push(OP_CONST); t.push(0x3F80_0000u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_F32);
-    t.push(OP_CONST); t.push(1u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_I64);
-    t.push(OP_CONST); t.push(2u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_BOOL);
-    t.push(OP_CONST); t.push(255u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_I8);
+    let t = InstructionTape::new();
+    // n2: TY_F32, n3: TY_I64, n4: TY_BOOL with 2, n5: TY_I8 with 255
+    let _ = tcb_push_row(&t, OP_CONST, 0x3F80_0000u32, 0u32, 0u32, 0u32, 0u32, TY_F32);
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I64);
+    let _ = tcb_push_row(&t, OP_CONST, 2u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL);
+    let _ = tcb_push_row(&t, OP_CONST, 255u32, 0u32, 0u32, 0u32, 0u32, TY_I8);
     // Reject TY_F32
     let ft0: Array<U32> = []; let pt0: Array<U32> = [];
-    let f0 = mk_fact(&ft0, PFACT_UINTERVAL, 7u32, 0, 0x3F80_0000u32, 0x3F80_0000u32);
-    push_step(&pt0, PF_CONST, f0, 7u32, U32_MAX);
+    let f0 = mk_fact(&ft0, PFACT_UINTERVAL, 2u32, 0, 0x3F80_0000u32, 0x3F80_0000u32);
+    push_step(&pt0, PF_CONST, f0, 2u32, U32_MAX);
     if proof_check_tape(&pt0, &ft0, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 73u32; }
     // Reject TY_I64 as 32-bit PFACT_SINTERVAL
     let ft1: Array<U32> = []; let pt1: Array<U32> = [];
-    let f1 = mk_fact(&ft1, PFACT_SINTERVAL, 14u32, 0, 1u32, 1u32);
-    push_step(&pt1, PF_CONST, f1, 14u32, U32_MAX);
+    let f1 = mk_fact(&ft1, PFACT_SINTERVAL, 3u32, 0, 1u32, 1u32);
+    push_step(&pt1, PF_CONST, f1, 3u32, U32_MAX);
     if proof_check_tape(&pt1, &ft1, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 74u32; }
     // Reject TY_BOOL with imm=2
     let ft2: Array<U32> = []; let pt2: Array<U32> = [];
-    let f2 = mk_fact(&ft2, PFACT_UINTERVAL, 21u32, 0, 2u32, 2u32);
-    push_step(&pt2, PF_CONST, f2, 21u32, U32_MAX);
+    let f2 = mk_fact(&ft2, PFACT_UINTERVAL, 4u32, 0, 2u32, 2u32);
+    push_step(&pt2, PF_CONST, f2, 4u32, U32_MAX);
     if proof_check_tape(&pt2, &ft2, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 75u32; }
     // Reject TY_I8(255) claimed as +255 instead of -1 (0xFFFF_FFFF)
     let ft3: Array<U32> = []; let pt3: Array<U32> = [];
-    let f3 = mk_fact(&ft3, PFACT_SINTERVAL, 28u32, 0, 255u32, 255u32);
-    push_step(&pt3, PF_CONST, f3, 28u32, U32_MAX);
+    let f3 = mk_fact(&ft3, PFACT_SINTERVAL, 5u32, 0, 255u32, 255u32);
+    push_step(&pt3, PF_CONST, f3, 5u32, U32_MAX);
     if proof_check_tape(&pt3, &ft3, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_CONST { return 76u32; }
     0u32
 }
 
-fn run_case_forged_const_row_wrap(atape: Words, err: Words) -> U32 {
+fn run_case_forged_const_row_wrap(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
     let f0 = mk_fact(&ft, PFACT_UINTERVAL, 0xFFFF_FFFCu32, 0, 0u32, 0u32);
@@ -644,20 +639,20 @@ fn run_case_forged_const_row_wrap(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_rel_irrefl(atape: Words, err: Words) -> U32 {
+fn run_case_forged_rel_irrefl(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_REL_LT, 7u32, 7u32, 0, 0);
+    let f0 = mk_fact(&ft, PFACT_REL_LT, 2u32, 2u32, 0, 0);
     push_step(&pt, PF_REL_INTRO, f0, U32_MAX, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 79u32; }
     if err[0] != PCHK_ERR_MALFORMED_FACT { return 80u32; }
     0u32
 }
 
-fn run_case_forged_sinterval_wrap(atape: Words, err: Words) -> U32 {
+fn run_case_forged_sinterval_wrap(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f0 = mk_fact(&ft, PFACT_SINTERVAL, 7u32, 0, 1u32, 0xFFFF_FFFFu32);
+    let f0 = mk_fact(&ft, PFACT_SINTERVAL, 2u32, 0, 1u32, 0xFFFF_FFFFu32);
     push_step(&pt, PF_ASSUME_PRE, f0, U32_MAX, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 81u32; }
     if err[0] != PCHK_ERR_MALFORMED_FACT { return 82u32; }
@@ -665,18 +660,17 @@ fn run_case_forged_sinterval_wrap(atape: Words, err: Words) -> U32 {
 }
 
 fn run_case_forged_arith_swapped(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0);
-    t.push(OP_CONST); t.push(10u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
-    t.push(OP_CONST); t.push(3u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
-    t.push(OP_I32_SUB); t.push(7u32); t.push(14u32); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    let t = InstructionTape::new();
+    let c10 = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let c3 = tcb_push_row(&t, OP_CONST, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let sub = tcb_push_row(&t, OP_I32_SUB, c10, c3, 0u32, 0u32, 0u32, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_a = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 10u32);
-    let f_b = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 3u32, 3u32);
-    let f_sub = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 0xFFFF_FFFFu32);
-    push_step(&pt, PF_CONST, f_a, 7u32, U32_MAX);
-    push_step(&pt, PF_CONST, f_b, 14u32, U32_MAX);
+    let f_a = mk_fact(&ft, PFACT_UINTERVAL, c10, 0, 10u32, 10u32);
+    let f_b = mk_fact(&ft, PFACT_UINTERVAL, c3, 0, 3u32, 3u32);
+    let f_sub = mk_fact(&ft, PFACT_UINTERVAL, sub, 0, 0u32, 0xFFFF_FFFFu32);
+    push_step(&pt, PF_CONST, f_a, c10, U32_MAX);
+    push_step(&pt, PF_CONST, f_b, c3, U32_MAX);
     // Swapped premise order (f_b, f_a) must be rejected!
     push_step(&pt, PF_ARITH_TRANSFER, f_sub, f_b, f_a);
     if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 83u32; }
@@ -685,17 +679,16 @@ fn run_case_forged_arith_swapped(err: Words) -> U32 {
 }
 
 fn run_case_forged_arith_div0(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0); t.push(0);
-    t.push(OP_CONST); t.push(10u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
-    t.push(OP_PARAM); t.push(0u32); t.push(0); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
-    t.push(OP_I32_DIV_U); t.push(7u32); t.push(14u32); t.push(0); t.push(0); t.push(0); t.push(TY_U32);
+    let t = InstructionTape::new();
+    let c10 = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let p0 = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let dv = tcb_push_row(&t, OP_I32_DIV_U, c10, p0, 0u32, 0u32, 0u32, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_a = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0, 10u32, 10u32);
-    let f_b = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0, 0u32, 5u32);
-    let f_div = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0, 0u32, 10u32);
-    push_step(&pt, PF_CONST, f_a, 7u32, U32_MAX);
+    let f_a = mk_fact(&ft, PFACT_UINTERVAL, c10, 0, 10u32, 10u32);
+    let f_b = mk_fact(&ft, PFACT_UINTERVAL, p0, 0, 0u32, 5u32);
+    let f_div = mk_fact(&ft, PFACT_UINTERVAL, dv, 0, 0u32, 10u32);
+    push_step(&pt, PF_CONST, f_a, c10, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f_b, U32_MAX, U32_MAX);
     push_step(&pt, PF_ARITH_TRANSFER, f_div, f_a, f_b);
     if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 85u32; }
@@ -703,18 +696,18 @@ fn run_case_forged_arith_div0(err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_const_scoped_flags(atape: Words, err: Words) -> U32 {
-    let ft: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, PFACT_SCOPE_RETURN];
-    let pt: Array<U32> = [PF_CONST, 0u32, 14u32, U32_MAX];
+fn run_case_forged_const_scoped_flags(atape: &InstructionTape, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 3u32, 0u32, 42u32, 42u32, PFACT_SCOPE_RETURN];
+    let pt: Array<U32> = [PF_CONST, 0u32, 3u32, U32_MAX];
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 87u32; }
     if err[0] != PCHK_ERR_BAD_CONST { return 88u32; }
     0u32
 }
 
-fn run_case_forged_arith_premise_flags(atape: Words, err: Words) -> U32 {
+fn run_case_forged_arith_premise_flags(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, PFACT_SCOPE_SOME_PAYLOAD,
-        PFACT_UINTERVAL, 21u32, 0u32, 84u32, 84u32, 0u32
+        PFACT_UINTERVAL, 3u32, 0u32, 42u32, 42u32, PFACT_SCOPE_SOME_PAYLOAD,
+        PFACT_UINTERVAL, 4u32, 0u32, 84u32, 84u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -726,17 +719,15 @@ fn run_case_forged_arith_premise_flags(atape: Words, err: Words) -> U32 {
 }
 
 fn run_case_forged_arith_bool_rty(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_ADD, 7u32, 7u32, 0u32, 0u32, 0u32, TY_BOOL
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 2u32, 0u32, 0u32, 0u32, TY_BOOL); // n3
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 2u32, 2u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_ARITH_TRANSFER, 1u32, 0u32, 0u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 91u32; }
@@ -745,19 +736,17 @@ fn run_case_forged_arith_bool_rty(err: Words) -> U32 {
 }
 
 fn run_case_forged_arith_cyclic(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_ARITH_TRANSFER, 2u32, 0u32, 1u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 93u32; }
@@ -765,10 +754,10 @@ fn run_case_forged_arith_cyclic(err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_weaken_phase_tag(atape: Words, err: Words) -> U32 {
+fn run_case_forged_weaken_phase_tag(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_EQ, 7u32, 14u32, 2u32, 0u32, 0u32
+        PFACT_REL_EQ, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 2u32, 3u32, 2u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -779,40 +768,40 @@ fn run_case_forged_weaken_phase_tag(atape: Words, err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_double_def_dst(atape: Words, err: Words) -> U32 {
-    let ft: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, 0u32];
+fn run_case_forged_double_def_dst(atape: &InstructionTape, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 3u32, 0u32, 42u32, 42u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 14u32, U32_MAX,
-        PF_CONST, 0u32, 14u32, U32_MAX
+        PF_CONST, 0u32, 3u32, U32_MAX,
+        PF_CONST, 0u32, 3u32, U32_MAX
     ];
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 97u32; }
     if err[0] != PCHK_ERR_BAD_DST { return 98u32; }
     0u32
 }
 
-fn run_case_forged_bad_a2_unary(atape: Words, err: Words) -> U32 {
-    let ft: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, 0u32];
-    let pt: Array<U32> = [PF_CONST, 0u32, 14u32, 12345u32];
+fn run_case_forged_bad_a2_unary(atape: &InstructionTape, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_UINTERVAL, 3u32, 0u32, 42u32, 42u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 3u32, 12345u32];
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 99u32; }
     if err[0] != PCHK_ERR_UNDEF_REF { return 100u32; }
     0u32
 }
 
-fn run_case_forged_known_bits_contradict(atape: Words, err: Words) -> U32 {
-    let ft: Array<U32> = [PFACT_KNOWN_BITS, 14u32, 0u32, 0xFFu32, 0x01u32, 0u32];
+fn run_case_forged_known_bits_contradict(atape: &InstructionTape, err: Words) -> U32 {
+    let ft: Array<U32> = [PFACT_KNOWN_BITS, 3u32, 0u32, 0xFFu32, 0x01u32, 0u32];
     let pt: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
     if proof_check_tape(&pt, &ft, 0u32, atape, err) { return 101u32; }
     if err[0] != PCHK_ERR_MALFORMED_FACT { return 102u32; }
     0u32
 }
 
-fn run_case_forged_measure_weaken_lb(atape: Words, err: Words) -> U32 {
+fn run_case_forged_measure_weaken_lb(atape: &InstructionTape, err: Words) -> U32 {
     // Forging `f_lb` (REL_LE) by weakening `f_dec` (REL_LT, phase 1) MUST be rejected by phase tags!
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_dec = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 1u32, 0u32);
-    let f_lb_fake = mk_fact(&ft, PFACT_REL_LE, 7u32, 14u32, 1u32, 0u32);
-    let f_term = mk_fact(&ft, PFACT_REL_LT, 7u32, 14u32, 2u32, 0u32);
+    let f_dec = mk_fact(&ft, PFACT_REL_LT, 2u32, 3u32, 1u32, 0u32);
+    let f_lb_fake = mk_fact(&ft, PFACT_REL_LE, 2u32, 3u32, 1u32, 0u32);
+    let f_term = mk_fact(&ft, PFACT_REL_LT, 2u32, 3u32, 2u32, 0u32);
     push_step(&pt, PF_ARITH_TRANSFER, f_dec, U32_MAX, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_lb_fake, f_dec, U32_MAX);
     push_step(&pt, PF_MEASURE_DEC, f_term, f_lb_fake, f_dec);
@@ -823,29 +812,25 @@ fn run_case_forged_measure_weaken_lb(atape: Words, err: Words) -> U32 {
 }
 
 fn run_case_forged_const_noncanon_u8(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8
-    ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
-    let pt: Array<U32> = [PF_CONST, 0u32, 7u32, U32_MAX];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // n2
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 2u32, U32_MAX];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 105u32; }
     if err[0] != PCHK_ERR_BAD_CONST { return 106u32; }
     0u32
 }
 
 fn run_case_forged_arith_bool_add(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_I32_ADD, 7u32, 7u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // n2
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 2u32, 0u32, 0u32, 0u32, TY_U32); // n3
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 2u32, 2u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 2u32, 2u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_ARITH_TRANSFER, 1u32, 0u32, 0u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) { return 107u32; }
@@ -853,44 +838,42 @@ fn run_case_forged_arith_bool_add(err: Words) -> U32 {
     0u32
 }
 
-fn run_case_forged_interval_aux_and_flags(atape: Words, err: Words) -> U32 {
+fn run_case_forged_interval_aux_and_flags(atape: &InstructionTape, err: Words) -> U32 {
     // Reject non-zero aux_row on PFACT_UINTERVAL
-    let ft1: Array<U32> = [PFACT_UINTERVAL, 14u32, 7u32, 42u32, 42u32, 0u32];
+    let ft1: Array<U32> = [PFACT_UINTERVAL, 3u32, 2u32, 42u32, 42u32, 0u32];
     let pt1: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
     if proof_check_tape(&pt1, &ft1, 0u32, atape, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 109u32; }
     // Reject unknown high flag bits (> 0xF)
-    let ft2: Array<U32> = [PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 16u32];
+    let ft2: Array<U32> = [PFACT_REL_EQ, 2u32, 3u32, 0u32, 0u32, 16u32];
     let pt2: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
     if proof_check_tape(&pt2, &ft2, 0u32, atape, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 110u32; }
     0u32
 }
 
 fn run_case_forged_sarith_overflow(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0x7FFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_I32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0x7FFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n3
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 3u32, 0u32, 0u32, 0u32, TY_I32); // n4
     let ft: Array<U32> = [
-        PFACT_SINTERVAL, 7u32, 0u32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32, 0u32,
-        PFACT_SINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_SINTERVAL, 21u32, 0u32, 0u32, 0x7FFF_FFFFu32, 0u32
+        PFACT_SINTERVAL, 2u32, 0u32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32, 0u32,
+        PFACT_SINTERVAL, 3u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_SINTERVAL, 4u32, 0u32, 0u32, 0x7FFF_FFFFu32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_ARITH_TRANSFER, 2u32, 0u32, 1u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 111u32; }
     0u32
 }
 
-fn run_case_forged_rel_intro_overlap(atape: Words, err: Words) -> U32 {
+fn run_case_forged_rel_intro_overlap(atape: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 10u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 5u32, 10u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -904,25 +887,23 @@ fn run_case_forged_rel_intro_overlap(atape: Words, err: Words) -> U32 {
 fn run_case_forged_phi_join_backedge(err: Words) -> U32 {
     // 2-arm OP_PHI where BOTH values (c0, c1) are defined before blk28,
     // so rejection strictly tests the loop-backedge guard (`e1 >= blk28`)!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c1
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 28u32, 49u32, 42u32,   // 21: mv0 (c0 -> phi42, edge=28, next_phi=49)
-        OP_EDGE, 0u32, 35u32, 21u32, 0u32, 21u32, 0u32,        // 28: e0 (-> blk35)
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 35: blk35
-        OP_PHI, 21u32, 35u32, 0u32, 0u32, 0u32, TY_U32,        // 42: phi42
-        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 56u32, 0u32, 42u32,   // 49: mv1 (c1 -> phi42, edge=56)
-        OP_EDGE, 0u32, 35u32, 49u32, 0u32, 49u32, 0u32         // 56: e1 (backedge >= blk35!)
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: c0
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: c1
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 5u32, 8u32, 7u32); // 21: mv0 (c0 -> phi42, edge=28, next_phi=49)
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 6u32, 4u32, 0u32, 4u32, 0u32); // 28: e0 (-> blk35)
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // 35: blk35
+    let _ = tcb_push_row(&t, OP_PHI, 4u32, 6u32, 0u32, 0u32, 0u32, TY_U32); // 42: phi42
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 3u32, 0u32, 0u32, 9u32, 0u32, 7u32); // 49: mv1 (c1 -> phi42, edge=56)
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 6u32, 8u32, 0u32, 8u32, 0u32); // 56: e1 (backedge >= blk35!)
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 42u32, 0u32, 0u32, 1u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_JOIN, 2u32, 0u32, 1u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 113u32; }
@@ -930,20 +911,18 @@ fn run_case_forged_phi_join_backedge(err: Words) -> U32 {
 }
 
 fn run_case_forged_bound_discharge_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     // Obligation 0: `prove r7 < 10u32` (false for 42!)
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LT_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 42u32, 42u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 42u32, 42u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 114u32; }
@@ -953,21 +932,19 @@ fn run_case_forged_bound_discharge_mismatch(err: Words) -> U32 {
 fn run_case_forged_select_wrong_slot(err: Words) -> U32 {
     // OP_SELECT has canonical slots [cond=word1, yes=word2, no=word3];
     // forging PF_JOIN using word1 (cond) & word2 (yes) instead of word2 & word3 MUST fail!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,       // 7: cond
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: yes=5
-        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 21: no=99
-        OP_SELECT, 7u32, 14u32, 21u32, 0u32, 0u32, TY_U32      // 28: select(7, 14, 21)
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // 7: cond
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: yes=5
+    let _ = tcb_push_row(&t, OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: no=99
+    let _ = tcb_push_row(&t, OP_SELECT, 2u32, 3u32, 4u32, 0u32, 0u32, TY_U32); // 28: select(7, 14, 21)
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 28u32, 0u32, 1u32, 5u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 5u32, 0u32, 1u32, 5u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_JOIN, 2u32, 0u32, 1u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 115u32; }
@@ -976,17 +953,15 @@ fn run_case_forged_select_wrong_slot(err: Words) -> U32 {
 
 fn run_case_forged_bound_unverified_pre(err: Words) -> U32 {
     // PF_ASSUME_PRE on param r7 claiming [0, 5] WITHOUT a backing POB_REQUIRES MUST NOT stay K_CORE!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 5u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 5u32, 0u32];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
@@ -999,22 +974,20 @@ fn run_case_forged_bound_unverified_pre(err: Words) -> U32 {
 
 fn run_case_forged_bound_early_and_tail_ret(err: Words) -> U32 {
     // Function with early OP_RETURN(c1) AND tail fallthrough (c99) MUST NOT verify POB_RETURNS(ret <= 10) via single_ret!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c1
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: early return c1
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 21: blk
-        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32        // 28: tail fallthrough c99
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: c1
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: early return c1
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 21: blk
+    let _ = tcb_push_row(&t, OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 28: tail fallthrough c99
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        28u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 28u32, 14u32, 0u32,
+        5u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 5u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
         OP_I32_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1024,17 +997,15 @@ fn run_case_forged_bound_early_and_tail_ret(err: Words) -> U32 {
 
 fn run_case_forged_bound_pside_wrap(err: Words) -> U32 {
     // Overflowing `mlen = 0xFFFF_FFF8` in pside MUST fail closed cleanly without U32 wraparound trap!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, 7u32, 7u32, 0xFFFF_FFF8u32, 0u32
+        2u32, POB_PROVE, 0u32, 0u32, 2u32, 2u32, 0xFFFF_FFF8u32, 0u32
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1044,28 +1015,26 @@ fn run_case_forged_bound_pside_wrap(err: Words) -> U32 {
 
 fn run_case_forged_phi_3pred(err: Words) -> U32 {
     // 3-predecessor OP_PHI trying a 2-arm PF_JOIN MUST be rejected (`PCHK_ERR_BAD_JOIN`)!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: c0
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 14: c1
-        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 21: c99
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 42u32, 77u32,   // 28: mv0
-        OP_EDGE, 0u32, 70u32, 28u32, 0u32, 28u32, 0u32,        // 35: e0 -> blk70
-        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 49u32, 56u32, 77u32,  // 42: mv1
-        OP_EDGE, 0u32, 70u32, 42u32, 0u32, 42u32, 0u32,        // 49: e1 -> blk70
-        OP_EDGE_MOVE, 21u32, 0u32, 0u32, 63u32, 0u32, 77u32,   // 56: mv2 (third pred!)
-        OP_EDGE, 0u32, 70u32, 56u32, 0u32, 56u32, 0u32,        // 63: e2 -> blk70
-        OP_BLOCK, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32,          // 70: blk70 (3 preds!)
-        OP_PHI, 28u32, 70u32, 0u32, 0u32, 0u32, TY_U32         // 77: phi77
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: c0
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: c1
+    let _ = tcb_push_row(&t, OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: c99
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 6u32, 7u32, 12u32); // 28: mv0
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 11u32, 5u32, 0u32, 5u32, 0u32); // 35: e0 -> blk70
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 3u32, 0u32, 0u32, 8u32, 9u32, 12u32); // 42: mv1
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 11u32, 7u32, 0u32, 7u32, 0u32); // 49: e1 -> blk70
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 4u32, 0u32, 0u32, 10u32, 0u32, 12u32); // 56: mv2 (third pred!)
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 11u32, 9u32, 0u32, 9u32, 0u32); // 63: e2 -> blk70
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32); // 70: blk70 (3 preds!)
+    let _ = tcb_push_row(&t, OP_PHI, 5u32, 11u32, 0u32, 0u32, 0u32, TY_U32); // 77: phi77
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 77u32, 0u32, 0u32, 1u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 12u32, 0u32, 0u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_JOIN, 2u32, 0u32, 1u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 119u32; }
@@ -1074,20 +1043,18 @@ fn run_case_forged_phi_3pred(err: Words) -> U32 {
 
 fn run_case_forged_bound_witness_trap(err: Words) -> U32 {
     // Mini-tape containing an explicit `OP_TRAP` MUST NOT be discharged by `proof_check_tape_bound`!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 21u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 2u32, 21u32, 0u32,
         OP_TRAP, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LT_U, 2u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1097,21 +1064,19 @@ fn run_case_forged_bound_witness_trap(err: Words) -> U32 {
 
 fn run_case_forged_bound_div0_mini(err: Words) -> U32 {
     // R5-K1a: Mini-tape containing trapping `OP_I32_DIV_U(1, 0)` MUST NOT pass `proof_check_tape_bound`!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 7u32, 28u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 2u32, 28u32, 0u32,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
         OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
         OP_I32_DIV_U, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_U32,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1121,22 +1086,20 @@ fn run_case_forged_bound_div0_mini(err: Words) -> U32 {
 
 fn run_case_forged_bound_unreachable_cond(err: Words) -> U32 {
     // R5-K1b: Straight-line `cond = OP_CONST 1` inside an unreachable branch block MUST NOT pass!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 7u32, 35u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 21u32, 2u32, 35u32, 0u32,
         OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
         OP_BRANCH, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 28u32,
         OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
         OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1146,13 +1109,11 @@ fn run_case_forged_bound_unreachable_cond(err: Words) -> U32 {
 
 fn run_case_unbound_kcore_obs_zero(err: Words) -> U32 {
     // R5-K3: Unbound `proof_check_tape` (`pside = []`) MUST report `kcore_obs == 0` (never > 0)!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let empty_ps: Array<U32> = [];
@@ -1162,46 +1123,41 @@ fn run_case_unbound_kcore_obs_zero(err: Words) -> U32 {
     0u32
 }
 
-fn mk_branch_clamp_tape(t: &Array<U32>) -> Unit {
+fn mk_branch_clamp_tape(t: &InstructionTape) -> Unit {
     // r7=param x, r14=c10, r21=(x<10), r28=br(yes=35,no=56), r35=yes_blk, r42=mv0, r49=e0,
     // r56=no_blk, r63=mv1, r70=e1, r77=join_blk, r84=phi84, r91=ret
-    let src: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 56u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 49u32, 63u32, 84u32,
-        OP_EDGE, 0u32, 77u32, 42u32, 0u32, 42u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 70u32, 0u32, 84u32,
-        OP_EDGE, 0u32, 77u32, 63u32, 0u32, 63u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,
-        OP_PHI, 42u32, 77u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 84u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    var i = 0u32;
-    while i < src.length { t.push(src[i]); i = i + 1u32; }
+    let _ = tcb_push_row(t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL);
+    let _ = tcb_push_row(t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 9u32);
+    let _ = tcb_push_row(t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32);
+    let _ = tcb_push_row(t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 8u32, 10u32, 13u32);
+    let _ = tcb_push_row(t, OP_EDGE, 0u32, 12u32, 7u32, 0u32, 7u32, 0u32);
+    let _ = tcb_push_row(t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32);
+    let _ = tcb_push_row(t, OP_EDGE_MOVE, 3u32, 0u32, 0u32, 11u32, 0u32, 13u32);
+    let _ = tcb_push_row(t, OP_EDGE, 0u32, 12u32, 10u32, 0u32, 10u32, 0u32);
+    let _ = tcb_push_row(t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32);
+    let _ = tcb_push_row(t, OP_PHI, 7u32, 12u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_RETURN, 13u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
 }
 
 fn run_case_valid_branch_refine_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        91u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 91u32, 14u32, 0u32,
+        14u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 14u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
         OP_I32_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 84u32, 0u32, 0u32, 10u32, 0u32
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 13u32, 0u32, 0u32, 10u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 14u32, U32_MAX,
-        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_CONST, 0u32, 3u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_JOIN, 2u32, 1u32, 0u32,
         PF_DISCHARGE, 0u32, 2u32, U32_MAX
     ];
@@ -1213,37 +1169,37 @@ fn run_case_valid_branch_refine_kcore(err: Words) -> U32 {
 
 fn run_case_forged_branch_wrong_polarity(err: Words) -> U32 {
     // Forging `x in [0, 9]` on the FALSE (`no_blk=56`) arm of `x < 10` MUST fail with PCHK_ERR_BAD_BRANCH!
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 56u32, 0u32, 9u32, PFACT_SCOPE_ROW];
-    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 9u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 127u32; }
     0u32
 }
 
 fn run_case_forged_branch_global_leak(err: Words) -> U32 {
     // Forging `PF_BRANCH_REFINE` with global `flags == 0` instead of `PFACT_SCOPE_ROW` MUST fail!
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 9u32, 0u32];
-    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 9u32, 0u32];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 128u32; }
     0u32
 }
 
 fn run_case_forged_branch_cross_blk_discharge(err: Words) -> U32 {
     // Using a `yes_blk(35)`-scoped fact to discharge a `POB_PROVE` anchored inside `no_blk(63)` MUST fail!
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        63u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 63u32, 14u32, 0u32,
+        10u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 10u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LT_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 129u32; }
@@ -1252,17 +1208,17 @@ fn run_case_forged_branch_cross_blk_discharge(err: Words) -> U32 {
 
 fn run_case_forged_branch_returns_leak(err: Words) -> U32 {
     // Using a `yes_blk(35)`-scoped fact to discharge `POB_RETURNS` directly MUST fail!
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        91u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 91u32, 14u32, 0u32,
+        14u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 14u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 130u32; }
@@ -1271,63 +1227,59 @@ fn run_case_forged_branch_returns_leak(err: Words) -> U32 {
 
 fn run_case_forged_branch_multipred_target(err: Words) -> U32 {
     // Branch targeting a block with 2 incoming predecessors MUST be rejected with PCHK_ERR_BAD_BRANCH!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: x
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: c10
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,   // 21: x < 10
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 42u32,      // 28: br(yes=35, no=42)
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 35: blk35 (2 preds: br28 + e49!)
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 42: blk42
-        OP_EDGE, 0u32, 35u32, 0u32, 0u32, 0u32, 0u32           // 49: edge -> blk35!
-    ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
-    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: c10
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x < 10
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 7u32); // 28: br(yes=35, no=42)
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // 35: blk35 (2 preds: br28 + e49!)
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 42: blk42
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 6u32, 0u32, 0u32, 0u32, 0u32); // 49: edge -> blk35!
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 131u32; }
     0u32
 }
 
 fn run_case_forged_branch_not_branch_row(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW];
-    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 21u32 | U32_SIGN_BIT];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 4u32 | U32_SIGN_BIT];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 132u32; }
     0u32
 }
 
 fn run_case_forged_branch_idx_after_truncate(err: Words) -> U32 {
     // Forging `PFACT_IDX_LT_LEN(i, xs)` when `SVC_ARRAY_TRUNCATE` occurs between `SVC_ARRAY_LEN32` and `OP_BRANCH` MUST fail!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,                          // 0: hdr
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,                  // 7: xs
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,                    // 14: idx
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,                   // 21: arg(xs)
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 21u32, 0u32, 0u32, 0u32, TY_U32, // 28: len = xs.length
-        OP_I32_LT_U, 14u32, 28u32, 0u32, 0u32, 0u32, TY_BOOL,              // 35: idx < len
-        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 21u32, 0u32, 0u32, 0u32, TY_VOID, // 42: truncate!
-        OP_BRANCH, 35u32, 56u32, 0u32, 0u32, 0u32, 63u32,                  // 49: br(yes=56, no=63)
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                      // 56: yes_blk
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                       // 63: no_blk
-    ];
-    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 14u32, 7u32, 56u32, 0u32, PFACT_SCOPE_ROW];
-    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 49u32 | U32_SIGN_BIT];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 7: xs
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: idx
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // 21: arg(xs)
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 28: len = xs.length
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 3u32, 5u32, 0u32, 0u32, 0u32, TY_BOOL); // 35: idx < len
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 4u32, 0u32, 0u32, 0u32, TY_VOID); // 42: truncate!
+    let _ = tcb_push_row(&t, OP_BRANCH, 6u32, 9u32, 0u32, 0u32, 0u32, 10u32); // 49: br(yes=56, no=63)
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 56: yes_blk
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 63: no_blk
+    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 3u32, 2u32, 9u32, 0u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 8u32 | U32_SIGN_BIT];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_BRANCH { return 133u32; }
     0u32
 }
 
 fn run_case_forged_branch_phi_wrong_arm_scope(err: Words) -> U32 {
     // Forging `PF_JOIN` on `OP_PHI` using a `no_blk(56)`-scoped fact on the `yes_blk(35)` arm MUST fail!
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_branch_clamp_tape(&t);
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 56u32, 10u32, U32_MAX, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 84u32, 0u32, 10u32, U32_MAX, 0u32
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 9u32, 10u32, U32_MAX, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 13u32, 0u32, 10u32, U32_MAX, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 14u32, U32_MAX,
-        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32,
+        PF_CONST, 0u32, 3u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 5u32,
         PF_JOIN, 2u32, 1u32, 0u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 134u32; }
@@ -1336,70 +1288,63 @@ fn run_case_forged_branch_phi_wrong_arm_scope(err: Words) -> U32 {
 
 fn run_case_forged_branch_arith_global_launder(err: Words) -> U32 {
     // Laundering a `yes_blk(35)`-scoped interval through `PF_ARITH_TRANSFER` into a global fact MUST fail!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,        // 7: x
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 14: c10
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,   // 21: x < 10
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,      // 28: br(yes=35, no=49)
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 35: yes_blk
-        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,     // 42: x + 10
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32           // 49: no_blk
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: c10
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x < 10
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br(yes=35, no=49)
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: yes_blk
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // 42: x + 10
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: no_blk
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 42u32, 0u32, 10u32, 19u32, 0u32
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 7u32, 0u32, 10u32, 19u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 14u32, U32_MAX,
-        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_CONST, 0u32, 3u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_ARITH_TRANSFER, 2u32, 1u32, 0u32
     ];
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_ARITH { return 135u32; }
     0u32
 }
 
-fn mk_countup_loop_tape(t: &Array<U32>, init_c: U32, step_c: U32, cmp_op: U32) -> Unit {
-    let src: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, init_c, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, step_c, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 84u32, 49u32,
-        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,
-        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U32,
-        cmp_op, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_I32_ADD, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,
-        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    var i = 0u32;
-    while i < src.length { t.push(src[i]); i = i + 1u32; }
+fn mk_countup_loop_tape(t: &InstructionTape, init_c: U32, step_c: U32, cmp_op: U32) -> Unit {
+    let _ = tcb_push_row(t, OP_CONST, init_c, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_CONST, step_c, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 6u32, 13u32, 8u32);
+    let _ = tcb_push_row(t, OP_EDGE, 0u32, 7u32, 5u32, 0u32, 5u32, 0u32);
+    let _ = tcb_push_row(t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32);
+    let _ = tcb_push_row(t, OP_PHI, 5u32, 7u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, cmp_op, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL);
+    let _ = tcb_push_row(t, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 15u32);
+    let _ = tcb_push_row(t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32);
+    let _ = tcb_push_row(t, OP_I32_ADD, 8u32, 4u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(t, OP_EDGE_MOVE, 12u32, 0u32, 0u32, 14u32, 0u32, 8u32);
+    let _ = tcb_push_row(t, OP_EDGE, 0u32, 7u32, 13u32, 0u32, 13u32, 0u32);
+    let _ = tcb_push_row(t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32);
+    let _ = tcb_push_row(t, OP_RETURN, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
 }
 
 fn run_case_valid_loop_induct_and_measure_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_countup_loop_tape(&t, 0u32, 1u32, OP_I32_LT_U);
     let pside: Array<U32> = [
         2u32, 0u32, 2u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        42u32, POB_DECREASES, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I32_SUB, 14u32, 49u32, 0u32, 0u32, 0u32, TY_U32
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I32_LE_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL,
+        7u32, POB_DECREASES, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I32_SUB, 3u32, 8u32, 0u32, 0u32, 0u32, TY_U32
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LE, 42u32, 1u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 1u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 1u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LE, 7u32, 1u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 1u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 1u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1418,32 +1363,30 @@ fn run_case_valid_loop_induct_and_measure_kcore(err: Words) -> U32 {
 }
 
 fn run_case_valid_measure_countdown_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 84u32, 49u32,
-        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,
-        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_GT_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_I32_SUB, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,
-        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 6u32, 13u32, 8u32); // n5
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 7u32, 5u32, 0u32, 5u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t, OP_PHI, 5u32, 7u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t, OP_I32_GT_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n9
+    let _ = tcb_push_row(&t, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 15u32); // n10
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n11
+    let _ = tcb_push_row(&t, OP_I32_SUB, 8u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // n12
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 12u32, 0u32, 0u32, 14u32, 0u32, 8u32); // n13
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 7u32, 13u32, 0u32, 13u32, 0u32); // n14
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n15
+    let _ = tcb_push_row(&t, OP_RETURN, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n16
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_DECREASES, 0u32, 0u32, 49u32, 42u32, 0u32, 0u32
+        7u32, POB_DECREASES, 0u32, 0u32, 8u32, 7u32, 0u32, 0u32
     ];
     let ft: Array<U32> = [
-        PFACT_REL_LE, 42u32, 0u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 0u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 0u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
+        PFACT_REL_LE, 7u32, 0u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 0u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 0u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1458,18 +1401,18 @@ fn run_case_valid_measure_countdown_kcore(err: Words) -> U32 {
 }
 
 fn run_case_forged_loop_induct_bad_init(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_countup_loop_tape(&t, 10u32, 1u32, OP_I32_LT_U);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 42u32, 14u32, 0u32,
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
         OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 49u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 8u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1482,17 +1425,17 @@ fn run_case_forged_loop_induct_bad_init(err: Words) -> U32 {
 }
 
 fn run_case_forged_loop_induct_bad_backedge(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_countup_loop_tape(&t, 0u32, 2u32, OP_I32_LT_U);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I32_LE_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1505,17 +1448,17 @@ fn run_case_forged_loop_induct_bad_backedge(err: Words) -> U32 {
 }
 
 fn run_case_forged_loop_induct_bad_guard(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_countup_loop_tape(&t, 0u32, 1u32, OP_I32_LE_U);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I32_LE_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1528,35 +1471,33 @@ fn run_case_forged_loop_induct_bad_guard(err: Words) -> U32 {
 }
 
 fn run_case_forged_loop_induct_arr_mutated(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 42u32, 105u32, 56u32,
-        OP_EDGE, 0u32, 49u32, 35u32, 0u32, 35u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,
-        OP_PHI, 35u32, 49u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 28u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 56u32, 63u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 70u32, 84u32, 0u32, 0u32, 0u32, 119u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 28u32, 0u32, 0u32, 0u32, TY_VOID,
-        OP_I32_ADD, 56u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 98u32, 0u32, 0u32, 112u32, 0u32, 56u32,
-        OP_EDGE, 0u32, 49u32, 105u32, 0u32, 105u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n3
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 7u32, 16u32, 9u32); // n6
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 8u32, 6u32, 0u32, 6u32, 0u32); // n7
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // n8
+    let _ = tcb_push_row(&t, OP_PHI, 6u32, 8u32, 0u32, 0u32, 0u32, TY_U32); // n9
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 5u32, 0u32, 0u32, 0u32, TY_U32); // n10
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 9u32, 10u32, 0u32, 0u32, 0u32, TY_BOOL); // n11
+    let _ = tcb_push_row(&t, OP_BRANCH, 11u32, 13u32, 0u32, 0u32, 0u32, 18u32); // n12
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n13
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 5u32, 0u32, 0u32, 0u32, TY_VOID); // n14
+    let _ = tcb_push_row(&t, OP_I32_ADD, 9u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // n15
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 15u32, 0u32, 0u32, 17u32, 0u32, 9u32); // n16
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 8u32, 16u32, 0u32, 16u32, 0u32); // n17
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n18
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        49u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 49u32, 7u32, 0u32,
-        OP_I32_LE_U, 56u32, 63u32, 0u32, 0u32, 0u32, TY_BOOL
+        8u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 8u32, 7u32, 0u32,
+        OP_I32_LE_U, 9u32, 10u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 49u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 49u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 49u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 8u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 8u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 8u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1569,16 +1510,16 @@ fn run_case_forged_loop_induct_arr_mutated(err: Words) -> U32 {
 }
 
 fn run_case_forged_measure_wrong_dir(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_countup_loop_tape(&t, 0u32, 1u32, OP_I32_LT_U);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_DECREASES, 0u32, 0u32, 49u32, 42u32, 0u32, 0u32
+        7u32, POB_DECREASES, 0u32, 0u32, 8u32, 7u32, 0u32, 0u32
     ];
     let ft: Array<U32> = [
-        PFACT_REL_LE, 42u32, 0u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 0u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 0u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
+        PFACT_REL_LE, 7u32, 0u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 0u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 0u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1591,32 +1532,30 @@ fn run_case_forged_measure_wrong_dir(err: Words) -> U32 {
 }
 
 fn run_case_forged_measure_unguarded_sub(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 84u32, 49u32,
-        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,
-        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_NE, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_I32_SUB, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,
-        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 99u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 6u32, 13u32, 8u32); // n5
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 7u32, 5u32, 0u32, 5u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t, OP_PHI, 5u32, 7u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t, OP_I32_NE, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n9
+    let _ = tcb_push_row(&t, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 15u32); // n10
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n11
+    let _ = tcb_push_row(&t, OP_I32_SUB, 8u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // n12
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 12u32, 0u32, 0u32, 14u32, 0u32, 8u32); // n13
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 7u32, 13u32, 0u32, 13u32, 0u32); // n14
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n15
+    let _ = tcb_push_row(&t, OP_RETURN, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n16
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_DECREASES, 0u32, 0u32, 49u32, 42u32, 0u32, 0u32
+        7u32, POB_DECREASES, 0u32, 0u32, 8u32, 7u32, 0u32, 0u32
     ];
     let ft: Array<U32> = [
-        PFACT_REL_LE, 42u32, 0u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 0u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
-        PFACT_REL_LT, 42u32, 0u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
+        PFACT_REL_LE, 7u32, 0u32 | U32_SIGN_BIT, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 0u32 | U32_SIGN_BIT, 1u32, 0u32, 0u32,
+        PFACT_REL_LT, 7u32, 0u32 | U32_SIGN_BIT, 2u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1629,21 +1568,19 @@ fn run_case_forged_measure_unguarded_sub(err: Words) -> U32 {
 }
 
 fn run_case_valid_import_call_scalar_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 26u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 200u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
         77u32, 0u32, PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, PFACT_SCOPE_RETURN
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 200u32, 0u32];
     let pt: Array<U32> = [
-        PF_IMPORT_CALL_FACT, 0u32, 7u32, 0u32,
+        PF_IMPORT_CALL_FACT, 0u32, 2u32, 0u32,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1653,72 +1590,64 @@ fn run_case_valid_import_call_scalar_kcore(err: Words) -> U32 {
 }
 
 fn run_case_forged_import_call_wrong_callee(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 0u32, 4u32,
         88u32, 0u32, PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, PFACT_SCOPE_RETURN
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, 0u32];
-    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 7u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 200u32, 0u32];
+    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 2u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 148u32; }
     0u32
 }
 
 fn run_case_forged_import_call_tight_interval(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 0u32, 4u32,
         77u32, 0u32, PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, PFACT_SCOPE_RETURN
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 100u32, 0u32];
-    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 7u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 100u32, 0u32];
+    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 2u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 149u32; }
     0u32
 }
 
 fn run_case_forged_import_call_non_return_contract(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         2u32, 0u32, 0u32, 4u32,
         77u32, 0u32, PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, PFACT_SCOPE_PARAM
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 200u32, 0u32];
-    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 7u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 200u32, 0u32];
+    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 2u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 150u32; }
     0u32
 }
 
 fn run_case_valid_and_forged_import_call_enum_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 35u32, 0u32, 0u32, 0u32, 0u32,
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 55u32, 28u32, 0u32, 0u32, 0u32, TY_VOID,
-        OP_OBJECT_LOAD, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_EQ, 49u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 84u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_OBJECT_LOAD, 14u32, 1u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32); // n3
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 6u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_CALL, 55u32, 5u32, 0u32, 0u32, 0u32, TY_VOID); // n7
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t, OP_I32_EQ, 8u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // n9
+    let _ = tcb_push_row(&t, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 13u32); // n10
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n11
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 3u32, 1u32, 0u32, 0u32, 0u32, TY_U32); // n12
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n13
     let pside: Array<U32> = [
         2u32, 0u32, 0u32, 4u32,
         55u32, 1u32, PFACT_TAG_IDX_LT_LEN, 0u32, 1u32, 0u32, 0u32, PFACT_SCOPE_RETURN
     ];
-    let ft_ok: Array<U32> = [PFACT_IDX_LT_LEN, 77u32, 7u32, 70u32, 0u32, PFACT_SCOPE_ROW];
-    let pt_ok: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 42u32, 0u32];
+    let ft_ok: Array<U32> = [PFACT_IDX_LT_LEN, 12u32, 2u32, 11u32, 0u32, PFACT_SCOPE_ROW];
+    let pt_ok: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 7u32, 0u32];
     let err6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if !proof_check_tape_bound(&pt_ok, &ft_ok, 0u32, &t, &pside, &err6) { return 151u32; }
     if err6[2] != 1u32 { return 152u32; }
@@ -1727,51 +1656,47 @@ fn run_case_valid_and_forged_import_call_enum_kcore(err: Words) -> U32 {
         55u32, 1u32, PFACT_TAG_IDX_LT_LEN, 1u32, 1u32, 0u32, 0u32, PFACT_SCOPE_RETURN
     ];
     if proof_check_tape_bound(&pt_ok, &ft_ok, 0u32, &t, &pside_badtag, err) || err[0] != PCHK_ERR_BAD_CALL { return 153u32; }
-    let t_trunc: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 35u32, 0u32, 0u32, 0u32, 0u32,
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 55u32, 28u32, 0u32, 0u32, 0u32, TY_VOID,
-        OP_OBJECT_LOAD, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_EQ, 49u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 91u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 28u32, 0u32, 0u32, 0u32, TY_VOID,
-        OP_OBJECT_LOAD, 14u32, 1u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
-    ];
-    let ft_tr: Array<U32> = [PFACT_IDX_LT_LEN, 84u32, 7u32, 70u32, 0u32, PFACT_SCOPE_ROW];
+    let t_trunc = InstructionTape::new();
+    let _ = tcb_push_row(&t_trunc, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t_trunc, OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32); // n3
+    let _ = tcb_push_row(&t_trunc, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t_trunc, OP_ARG_LINK, 2u32, 6u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t_trunc, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t_trunc, OP_CALL, 55u32, 5u32, 0u32, 0u32, 0u32, TY_VOID); // n7
+    let _ = tcb_push_row(&t_trunc, OP_OBJECT_LOAD, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t_trunc, OP_I32_EQ, 8u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // n9
+    let _ = tcb_push_row(&t_trunc, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 14u32); // n10
+    let _ = tcb_push_row(&t_trunc, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n11
+    let _ = tcb_push_row(&t_trunc, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 5u32, 0u32, 0u32, 0u32, TY_VOID); // n12
+    let _ = tcb_push_row(&t_trunc, OP_OBJECT_LOAD, 3u32, 1u32, 0u32, 0u32, 0u32, TY_U32); // n13
+    let _ = tcb_push_row(&t_trunc, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n14
+    let ft_tr: Array<U32> = [PFACT_IDX_LT_LEN, 13u32, 2u32, 11u32, 0u32, PFACT_SCOPE_ROW];
     if proof_check_tape_bound(&pt_ok, &ft_tr, 0u32, &t_trunc, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 154u32; }
     0u32
 }
 
 fn run_case_forged_idx_lt_len_after_truncate_discharge(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 14u32, 28u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 35u32, 49u32, 0u32, 0u32, 0u32, 70u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 21u32, 0u32, 0u32, 0u32, TY_VOID,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n4
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 4u32, 0u32, 0u32, 0u32, TY_U32); // n5
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 3u32, 5u32, 0u32, 0u32, 0u32, TY_BOOL); // n6
+    let _ = tcb_push_row(&t, OP_BRANCH, 6u32, 8u32, 0u32, 0u32, 0u32, 11u32); // n7
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n8
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 4u32, 0u32, 0u32, 0u32, TY_VOID); // n9
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n10
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n11
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        63u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 63u32, 21u32, 0u32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        10u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 10u32, 21u32, 0u32,
+        OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32,
         OP_RUNTIME_CALL, SVC_ARRAY_LEN32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 14u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LT_U, 3u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
-    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 14u32, 7u32, 49u32, 0u32, PFACT_SCOPE_ROW];
+    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 3u32, 2u32, 8u32, 0u32, PFACT_SCOPE_ROW];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 42u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 7u32 | U32_SIGN_BIT,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 155u32; }
@@ -1780,30 +1705,28 @@ fn run_case_forged_idx_lt_len_after_truncate_discharge(err: Words) -> U32 {
 
 fn run_case_valid_and_forged_rel_arith_kcore(err: Words) -> U32 {
     // r7=a(U32), r14=b(U32), r21=a&b, r28=a|b, r35=a>>b, r42=a%b, r49=a-b
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_AND, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_OR, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_SHR_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_REM_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_I32_AND, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_I32_OR, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n5
+    let _ = tcb_push_row(&t, OP_I32_SHR_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n6
+    let _ = tcb_push_row(&t, OP_I32_REM_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n7
+    let _ = tcb_push_row(&t, OP_I32_SUB, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n8
     let ps: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        14u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 14u32, 14u32, 0u32,
+        3u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 3u32, 14u32, 0u32,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_GE_U, 14u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_GE_U, 3u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 14u32, 0u32, 1u32, U32_MAX, 0u32,
-        PFACT_REL_LE, 21u32, 7u32, 0u32, 1u32, 0u32,
-        PFACT_REL_LE, 7u32, 28u32, 0u32, 1u32, 0u32,
-        PFACT_REL_LE, 35u32, 7u32, 0u32, 1u32, 0u32,
-        PFACT_REL_LT, 42u32, 14u32, 0u32, 1u32, 0u32
+        PFACT_UINTERVAL, 3u32, 0u32, 1u32, U32_MAX, 0u32,
+        PFACT_REL_LE, 4u32, 2u32, 0u32, 1u32, 0u32,
+        PFACT_REL_LE, 2u32, 5u32, 0u32, 1u32, 0u32,
+        PFACT_REL_LE, 6u32, 2u32, 0u32, 1u32, 0u32,
+        PFACT_REL_LT, 7u32, 3u32, 0u32, 1u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -1816,53 +1739,51 @@ fn run_case_valid_and_forged_rel_arith_kcore(err: Words) -> U32 {
     ];
     if !proof_check_tape_bound(&pt, &ft, 1u32, &t, &ps, &e6) || e6[2] != 5u32 { return 156u32; }
     // Forged 1: REM_U without b >= 1 premise -> PCHK_ERR_BAD_ARITH
-    let ft_bad1: Array<U32> = [PFACT_REL_LT, 42u32, 14u32, 0u32, 1u32, 0u32];
+    let ft_bad1: Array<U32> = [PFACT_REL_LT, 7u32, 3u32, 0u32, 1u32, 0u32];
     let pt_bad1: Array<U32> = [PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt_bad1, &ft_bad1, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 157u32; }
     // Forged 2: flipped OR direction `(a | b) <= a` -> PCHK_ERR_BAD_ARITH
-    let ft_bad2: Array<U32> = [PFACT_REL_LE, 28u32, 7u32, 0u32, 1u32, 0u32];
+    let ft_bad2: Array<U32> = [PFACT_REL_LE, 5u32, 2u32, 0u32, 1u32, 0u32];
     if proof_check_tape_bound(&pt_bad1, &ft_bad2, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 158u32; }
     // Forged 3: SUB without `b <= a` premise -> PCHK_ERR_BAD_ARITH
-    let ft_bad3: Array<U32> = [PFACT_REL_LE, 49u32, 7u32, 0u32, 1u32, 0u32];
+    let ft_bad3: Array<U32> = [PFACT_REL_LE, 8u32, 2u32, 0u32, 1u32, 0u32];
     if proof_check_tape_bound(&pt_bad1, &ft_bad3, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 159u32; }
     0u32
 }
 
 fn run_case_valid_and_forged_loop64_kcore(err: Words) -> U32 {
     // 64-bit unsigned loop: var i: U64 = 0; while i < n { invariant i <= n; decreases n - i; i = i + 1u64; }
-    let t64: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,                    // 0
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U64,              // 7: n
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U64,              // 14: 0
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U64,              // 21: 1
-        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 35u32, 84u32, 49u32,        // 28: mv0
-        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,              // 35: e_pre
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,                // 42: b_hdr
-        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U64,              // 49: phi i
-        OP_I64_LT_U, 49u32, 7u32, 0u32, 0u32, 0u32, TY_BOOL,         // 56: i < n
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,            // 63: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b_body
-        OP_I64_ADD, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U64,          // 77: i + 1
-        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,         // 84: mv1
-        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,              // 91: e_back
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_exit
-        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U64             // 105: ret
-    ];
+    let t64 = InstructionTape::new();
+    let _ = tcb_push_row(&t64, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U64); // 7: n
+    let _ = tcb_push_row(&t64, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U64); // 14: 0
+    let _ = tcb_push_row(&t64, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U64); // 21: 1
+    let _ = tcb_push_row(&t64, OP_EDGE_MOVE, 3u32, 0u32, 0u32, 6u32, 13u32, 8u32); // 28: mv0
+    let _ = tcb_push_row(&t64, OP_EDGE, 0u32, 7u32, 5u32, 0u32, 5u32, 0u32); // 35: e_pre
+    let _ = tcb_push_row(&t64, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // 42: b_hdr
+    let _ = tcb_push_row(&t64, OP_PHI, 5u32, 7u32, 0u32, 0u32, 0u32, TY_U64); // 49: phi i
+    let _ = tcb_push_row(&t64, OP_I64_LT_U, 8u32, 2u32, 0u32, 0u32, 0u32, TY_BOOL); // 56: i < n
+    let _ = tcb_push_row(&t64, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 15u32); // 63: br
+    let _ = tcb_push_row(&t64, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 70: b_body
+    let _ = tcb_push_row(&t64, OP_I64_ADD, 8u32, 4u32, 0u32, 0u32, 0u32, TY_U64); // 77: i + 1
+    let _ = tcb_push_row(&t64, OP_EDGE_MOVE, 12u32, 0u32, 0u32, 14u32, 0u32, 8u32); // 84: mv1
+    let _ = tcb_push_row(&t64, OP_EDGE, 0u32, 7u32, 13u32, 0u32, 13u32, 0u32); // 91: e_back
+    let _ = tcb_push_row(&t64, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 98: b_exit
+    let _ = tcb_push_row(&t64, OP_RETURN, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U64); // 105: ret
     let pside: Array<U32> = [
         2u32, 0u32, 2u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I64_LE_U, 49u32, 7u32, 0u32, 0u32, 0u32, TY_BOOL,
-        42u32, POB_DECREASES, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I64_SUB, 7u32, 49u32, 0u32, 0u32, 0u32, TY_U64
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I64_LE_U, 8u32, 2u32, 0u32, 0u32, 0u32, TY_BOOL,
+        7u32, POB_DECREASES, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I64_SUB, 2u32, 8u32, 0u32, 0u32, 0u32, TY_U64
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LE, 42u32, 1u32 | U32_SIGN_BIT, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 42u32, 1u32 | U32_SIGN_BIT, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 42u32, 1u32 | U32_SIGN_BIT, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LE, 7u32, 1u32 | U32_SIGN_BIT, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 7u32, 1u32 | U32_SIGN_BIT, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 7u32, 1u32 | U32_SIGN_BIT, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -1877,47 +1798,45 @@ fn run_case_valid_and_forged_loop64_kcore(err: Words) -> U32 {
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if !proof_check_tape_bound(&pt, &ft, 2u32, &t64, &pside, &e6) || e6[4] != 2u32 { return 160u32; }
     // Forged: wrong 32-bit OP_I32_ADD on 64-bit loop -> PCHK_ERR_BAD_INDUCT
-    t64[77] = OP_I32_ADD;
+    (&t64.items[12u32]).kind = ItemKind::ItemKind(OP_I32_ADD);
     if proof_check_tape_bound(&pt, &ft, 2u32, &t64, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 161u32; }
     // Forged: step +2 on 64-bit loop -> PCHK_ERR_BAD_INDUCT
-    t64[77] = OP_I64_ADD;
-    t64[22] = 2u32;
+    (&t64.items[12u32]).kind = ItemKind::ItemKind(OP_I64_ADD);
+    (&t64.items[4u32]).prop_1 = 2u32;
     if proof_check_tape_bound(&pt, &ft, 2u32, &t64, &pside, err) || err[0] != PCHK_ERR_BAD_INDUCT { return 162u32; }
     0u32
 }
 
 fn run_case_valid_and_forged_case_split_kcore(err: Words) -> U32 {
     // if x < 10 { [0..9] } else { [10..20] } => PF_CASE_SPLIT yields global [0..20] in K_CORE!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 14: 10
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,         // 21: x < 10
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42: return x
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56: return x
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: 10
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x < 10
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42: return x
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56: return x
     let ps: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 7u32, 49u32, 10u32, 20u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 2u32, 8u32, 10u32, 20u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
-        PF_BRANCH_REFINE, 2u32, 1u32, 28u32 | U32_SIGN_BIT,
-        PF_BRANCH_REFINE, 3u32, 1u32, 28u32,
+        PF_BRANCH_REFINE, 2u32, 1u32, 5u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 3u32, 1u32, 5u32,
         PF_CASE_SPLIT, 4u32, 2u32, 3u32
     ];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1927,8 +1846,8 @@ fn run_case_valid_and_forged_case_split_kcore(err: Words) -> U32 {
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
-        PF_BRANCH_REFINE, 2u32, 1u32, 28u32 | U32_SIGN_BIT,
-        PF_BRANCH_REFINE, 3u32, 1u32, 28u32,
+        PF_BRANCH_REFINE, 2u32, 1u32, 5u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 3u32, 1u32, 5u32,
         PF_CASE_SPLIT, 4u32, 2u32, 2u32
     ];
     if proof_check_tape_bound(&pt_same, &ft, 1u32, &t, &ps, err) || err[0] != PCHK_ERR_BAD_JOIN { return 164u32; }
@@ -1940,25 +1859,23 @@ fn run_case_valid_and_forged_case_split_kcore(err: Words) -> U32 {
 
 fn run_case_valid_and_forged_post_join_kcore(err: Words) -> U32 {
     // 2-return function returning const 5 or const 12 -> PF_POST_JOIN yields [5..12] in K_CORE!
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,             // 7: cond
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: 5
-        OP_CONST, 12u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 21: 12
-        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 49u32,             // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 42: return 5
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 56: return 12
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // 7: cond
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: 5
+    let _ = tcb_push_row(&t, OP_CONST, 12u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: 12
+    let _ = tcb_push_row(&t, OP_BRANCH, 2u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42: return 5
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56: return 12
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 21u32, 0u32, 12u32, 12u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 12u32, PFACT_SCOPE_RETURN
+        PFACT_UINTERVAL, 3u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 4u32, 0u32, 12u32, 12u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 5u32, 12u32, PFACT_SCOPE_RETURN
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 14u32, U32_MAX,
-        PF_CONST, 1u32, 21u32, U32_MAX,
+        PF_CONST, 0u32, 3u32, U32_MAX,
+        PF_CONST, 1u32, 4u32, U32_MAX,
         PF_POST_JOIN, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -1969,52 +1886,48 @@ fn run_case_valid_and_forged_post_join_kcore(err: Words) -> U32 {
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_JOIN { return 167u32; }
     // Forged 2: 3-return function with uncovered 3rd OP_RETURN -> PCHK_ERR_BAD_JOIN
     ft[2u32 * PFACT_REC_STRIDE + 4u32] = 12u32;
-    let t3: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 12u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 49u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t3 = InstructionTape::new();
+    let _ = tcb_push_row(&t3, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // n2
+    let _ = tcb_push_row(&t3, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t3, OP_CONST, 12u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t3, OP_BRANCH, 2u32, 6u32, 0u32, 0u32, 0u32, 8u32); // n5
+    let _ = tcb_push_row(&t3, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t3, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n7
+    let _ = tcb_push_row(&t3, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n8
+    let _ = tcb_push_row(&t3, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n9
+    let _ = tcb_push_row(&t3, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n10
     if proof_check_tape_bound(&pt, &ft, 0u32, &t3, &empty, err) || err[0] != PCHK_ERR_BAD_JOIN { return 168u32; }
     0u32
 }
 
 // Wave E (#1): external OP_EDGE in a later block (> lb) jumping back into loop body must fail K_CORE!
 fn run_case_forged_loop_external_reentry(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: 0
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: n
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 1
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 35u32, 84u32, 49u32,         // 28: mv0
-        OP_EDGE, 0u32, 42u32, 28u32, 0u32, 28u32, 0u32,              // 35: e_pre
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,                // 42: b_hdr
-        OP_PHI, 28u32, 42u32, 0u32, 0u32, 0u32, TY_U32,              // 49: phi i
-        OP_I32_LT_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,        // 56: i < n
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 98u32,            // 63: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b_body
-        OP_I32_ADD, 49u32, 21u32, 0u32, 0u32, 0u32, TY_U32,          // 77: i + 1
-        OP_EDGE_MOVE, 77u32, 0u32, 0u32, 91u32, 0u32, 49u32,         // 84: mv1
-        OP_EDGE, 0u32, 42u32, 84u32, 0u32, 84u32, 0u32,              // 91: e_back
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_exit
-        OP_EDGE, 0u32, 70u32, 0u32, 0u32, 0u32, 0u32,                // 105: forged jump into b_body!
-        OP_RETURN, 49u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 112: ret
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: 0
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: n
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: 1
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 6u32, 13u32, 8u32); // 28: mv0
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 7u32, 5u32, 0u32, 5u32, 0u32); // 35: e_pre
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // 42: b_hdr
+    let _ = tcb_push_row(&t, OP_PHI, 5u32, 7u32, 0u32, 0u32, 0u32, TY_U32); // 49: phi i
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 56: i < n
+    let _ = tcb_push_row(&t, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 15u32); // 63: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 70: b_body
+    let _ = tcb_push_row(&t, OP_I32_ADD, 8u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 77: i + 1
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 12u32, 0u32, 0u32, 14u32, 0u32, 8u32); // 84: mv1
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 7u32, 13u32, 0u32, 13u32, 0u32); // 91: e_back
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 98: b_exit
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 11u32, 0u32, 0u32, 0u32, 0u32); // 105: forged jump into b_body!
+    let _ = tcb_push_row(&t, OP_RETURN, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 112: ret
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I32_LE_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -2028,25 +1941,23 @@ fn run_case_forged_loop_external_reentry(err: Words) -> U32 {
 
 // Wave E (#2): PF_POST_JOIN reusing a single branch-scoped premise for both OP_RETURNs must fail!
 fn run_case_forged_post_join_wrong_arm_scope(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 14: 10
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,         // 21: x < 10
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42: return x (x < 10)
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56: return x (x >= 10!)
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: 10
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x < 10
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42: return x (x < 10)
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56: return x (x >= 10!)
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX, 0u32,
-        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 9u32, PFACT_SCOPE_RETURN
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, U32_MAX, 0u32,
+        PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 9u32, PFACT_SCOPE_RETURN
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
-        PF_BRANCH_REFINE, 1u32, 0u32, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 1u32, 0u32, 5u32 | U32_SIGN_BIT,
         PF_POST_JOIN, 2u32, 1u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -2056,36 +1967,34 @@ fn run_case_forged_post_join_wrong_arm_scope(err: Words) -> U32 {
 
 // Wave E (#3): array truncated AFTER pre-loop arr.length and BEFORE loop header must fail PF_LOOP_INDUCT!
 fn run_case_forged_loop_pre_header_arr_mut(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: 0
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 14: arr
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 1
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,            // 28: arg(arr)
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 28u32, 0u32, 0u32, 0u32, TY_U32,      // 35: stale len!
-        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 28u32, 0u32, 0u32, 0u32, TY_VOID,  // 42: truncate BEFORE loop!
-        OP_EDGE_MOVE, 7u32, 0u32, 0u32, 56u32, 112u32, 70u32,        // 49: mv0
-        OP_EDGE, 0u32, 63u32, 49u32, 0u32, 49u32, 0u32,              // 56: e_pre
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,                // 63: b_hdr
-        OP_PHI, 49u32, 63u32, 0u32, 0u32, 0u32, TY_U32,              // 70: phi i
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 28u32, 0u32, 0u32, 0u32, TY_U32,      // 77: fresh len
-        OP_I32_LT_U, 70u32, 35u32, 0u32, 0u32, 0u32, TY_BOOL,        // 84: i < stale_len
-        OP_BRANCH, 84u32, 98u32, 0u32, 0u32, 0u32, 126u32,           // 91: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_body
-        OP_I32_ADD, 70u32, 21u32, 0u32, 0u32, 0u32, TY_U32,          // 105: i + 1
-        OP_EDGE_MOVE, 105u32, 0u32, 0u32, 119u32, 0u32, 70u32,       // 112: mv1
-        OP_EDGE, 0u32, 63u32, 112u32, 0u32, 112u32, 0u32,            // 119: e_back
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                 // 126: b_exit
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: 0
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 14: arr
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: 1
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // 28: arg(arr)
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 5u32, 0u32, 0u32, 0u32, TY_U32); // 35: stale len!
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 5u32, 0u32, 0u32, 0u32, TY_VOID); // 42: truncate BEFORE loop!
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 2u32, 0u32, 0u32, 9u32, 17u32, 11u32); // 49: mv0
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 10u32, 8u32, 0u32, 8u32, 0u32); // 56: e_pre
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32); // 63: b_hdr
+    let _ = tcb_push_row(&t, OP_PHI, 8u32, 10u32, 0u32, 0u32, 0u32, TY_U32); // 70: phi i
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 5u32, 0u32, 0u32, 0u32, TY_U32); // 77: fresh len
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 11u32, 6u32, 0u32, 0u32, 0u32, TY_BOOL); // 84: i < stale_len
+    let _ = tcb_push_row(&t, OP_BRANCH, 13u32, 15u32, 0u32, 0u32, 0u32, 19u32); // 91: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 98: b_body
+    let _ = tcb_push_row(&t, OP_I32_ADD, 11u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 105: i + 1
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 16u32, 0u32, 0u32, 18u32, 0u32, 11u32); // 112: mv1
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 10u32, 17u32, 0u32, 17u32, 0u32); // 119: e_back
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 126: b_exit
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        63u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 63u32, 7u32, 0u32,
-        OP_I32_LE_U, 70u32, 77u32, 0u32, 0u32, 0u32, TY_BOOL
+        10u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 10u32, 7u32, 0u32,
+        OP_I32_LE_U, 11u32, 12u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 63u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 63u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 63u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 10u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 10u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 10u32, 0u32, 2u32, 1u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -2099,21 +2008,19 @@ fn run_case_forged_loop_pre_header_arr_mut(err: Words) -> U32 {
 
 // Wave E (#4): proof_check_tape_certify MUST export ONLY K_CORE (state_buf == 2) facts, never K_EXT!
 fn run_case_certify_excludes_kext_facts() -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 14: 42
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: 42
     let empty: Array<U32> = [];
     // Case A: unbacked PF_ASSUME_PRE [1..10] -> K_EXT (state == 1), MUST export 0 facts!
-    let ft_ext: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 10u32, 0u32];
+    let ft_ext: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 1u32, 10u32, 0u32];
     let pt_ext: Array<U32> = [PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX];
     let cert_ext: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if !proof_check_tape_certify(&pt_ext, &ft_ext, 0u32, &t, &empty, &cert_ext) { return 172u32; }
     if cert_ext[2] != 0u32 || cert_ext.length != 6u32 { return 173u32; }
     // Case B: PF_CONST [42..42] -> K_CORE (state == 2), MUST export 1 fact (6 + 6 = 12 words)!
-    let ft_core: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 42u32, 42u32, 0u32];
-    let pt_core: Array<U32> = [PF_CONST, 0u32, 14u32, U32_MAX];
+    let ft_core: Array<U32> = [PFACT_UINTERVAL, 3u32, 0u32, 42u32, 42u32, 0u32];
+    let pt_core: Array<U32> = [PF_CONST, 0u32, 3u32, U32_MAX];
     let cert_core: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if !proof_check_tape_certify(&pt_core, &ft_core, 0u32, &t, &empty, &cert_core) { return 174u32; }
     if cert_core[2] != 1u32 || cert_core.length != 12u32 { return 175u32; }
@@ -2123,21 +2030,19 @@ fn run_case_certify_excludes_kext_facts() -> U32 {
 // Wave E (#9 + #32): PF_ASSUME_PRE PFACT_ARR_MIN_LEN with float const OR mutated host len MUST NOT get K_CORE!
 fn run_case_forged_arr_pre_float_and_mutated_host() -> U32 {
     // #9: float 1.0f32 constant in POB_REQUIRES comparing against arr.length
-    let t_flt: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32              // 14: arg(arr)
-    ];
+    let t_flt = InstructionTape::new();
+    let _ = tcb_push_row(&t_flt, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 7: arr
+    let _ = tcb_push_row(&t_flt, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // 14: arg(arr)
     let ps_flt: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 21u32, 0u32,
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, 0u32, 0u32, 0u32, TY_U32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 2u32, 21u32, 0u32,
+        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 3u32, 0u32, 0u32, 0u32, TY_U32,
         OP_CONST, 0x3F80_0000u32, 0u32, 0u32, 0u32, 0u32, TY_F32,
         OP_I32_GE_U, PSIDE_LOCAL_TAG, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft_min: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_ARR_MIN_LEN, 7u32, 0u32, 1u32, 0u32, 0u32
+        PFACT_ARR_MIN_LEN, 2u32, 0u32, 1u32, 0u32, 0u32
     ];
     let pt_min: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -2149,18 +2054,16 @@ fn run_case_forged_arr_pre_float_and_mutated_host() -> U32 {
     if e6[2] != 0u32 || e6.length != 6u32 { return 177u32; }
 
     // #32: host tag==0 SVC_ARRAY_LEN32 on an array mutated by SVC_ARRAY_PUSH32 -> NOT K_CORE!
-    let t_mut: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,             // 14: arg(arr)
-        OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 14u32, 0u32, 0u32, 0u32, TY_VOID,   // 21: push
-        OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, 0u32, 0u32, 0u32, TY_U32      // 28: post-push len!
-    ];
+    let t_mut = InstructionTape::new();
+    let _ = tcb_push_row(&t_mut, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 7: arr
+    let _ = tcb_push_row(&t_mut, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // 14: arg(arr)
+    let _ = tcb_push_row(&t_mut, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 3u32, 0u32, 0u32, 0u32, TY_VOID); // 21: push
+    let _ = tcb_push_row(&t_mut, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 3u32, 0u32, 0u32, 0u32, TY_U32); // 28: post-push len!
     let ps_mut: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_GE_U, 28u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_GE_U, 5u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let e6b: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if !proof_check_tape_certify(&pt_min, &ft_min, 1u32, &t_mut, &ps_mut, &e6b) { return 178u32; }
@@ -2170,15 +2073,13 @@ fn run_case_forged_arr_pre_float_and_mutated_host() -> U32 {
 
 // Wave E (#10): synthetic PF_LOOP_INDUCT lo==2 marker fed into relational PF_ARITH_TRANSFER OP_I32_SUB -> PCHK_ERR_BAD_ARITH!
 fn run_case_forged_rel_arith_synthetic_lo2(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: a
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: b
-        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32            // 21: a - b
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: a
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: b
+    let _ = tcb_push_row(&t, OP_I32_SUB, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // 21: a - b
     let ft: Array<U32> = [
-        PFACT_REL_LE, 14u32, 7u32, 2u32, 1u32, 0u32,                 // synthetic lo==2!
-        PFACT_REL_LE, 21u32, 7u32, 0u32, 0u32, 0u32
+        PFACT_REL_LE, 3u32, 2u32, 2u32, 1u32, 0u32, // synthetic lo==2!
+        PFACT_REL_LE, 4u32, 2u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -2192,60 +2093,54 @@ fn run_case_forged_rel_arith_synthetic_lo2(err: Words) -> U32 {
 // Wave E (#11): PF_IMPORT_CALL_FACT enum sret_obj that is OP_PARAM or escaped via OP_OBJECT_SLICE -> PCHK_ERR_BAD_CALL!
 fn run_case_forged_import_call_enum_sret_alias(err: Words) -> U32 {
     // Case A: sret_obj (row 14) is OP_PARAM instead of OP_OBJECT_ALLOC
-    let t_param: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, 16385u32,            // 14: aliased param sret!
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 0
-        OP_ARG_LINK, 7u32, 35u32, 0u32, 0u32, 0u32, 0u32,            // 28
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,            // 35
-        OP_CALL, 55u32, 28u32, 0u32, 0u32, 0u32, TY_VOID,            // 42
-        OP_OBJECT_LOAD, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 49
-        OP_I32_EQ, 49u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,          // 56
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 84u32,            // 63
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70
-        OP_OBJECT_LOAD, 14u32, 1u32, 0u32, 0u32, 0u32, TY_U32,       // 77
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                 // 84
-    ];
+    let t_param = InstructionTape::new();
+    let _ = tcb_push_row(&t_param, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 7: arr
+    let _ = tcb_push_row(&t_param, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, 16385u32); // 14: aliased param sret!
+    let _ = tcb_push_row(&t_param, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: 0
+    let _ = tcb_push_row(&t_param, OP_ARG_LINK, 2u32, 6u32, 0u32, 0u32, 0u32, 0u32); // 28
+    let _ = tcb_push_row(&t_param, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // 35
+    let _ = tcb_push_row(&t_param, OP_CALL, 55u32, 5u32, 0u32, 0u32, 0u32, TY_VOID); // 42
+    let _ = tcb_push_row(&t_param, OP_OBJECT_LOAD, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 49
+    let _ = tcb_push_row(&t_param, OP_I32_EQ, 8u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // 56
+    let _ = tcb_push_row(&t_param, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 13u32); // 63
+    let _ = tcb_push_row(&t_param, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 70
+    let _ = tcb_push_row(&t_param, OP_OBJECT_LOAD, 3u32, 1u32, 0u32, 0u32, 0u32, TY_U32); // 77
+    let _ = tcb_push_row(&t_param, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 84
     let pside: Array<U32> = [
         2u32, 0u32, 0u32, 4u32,
         55u32, 1u32, PFACT_TAG_IDX_LT_LEN, 0u32, 1u32, 0u32, 0u32, PFACT_SCOPE_RETURN
     ];
-    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 77u32, 7u32, 70u32, 0u32, PFACT_SCOPE_ROW];
-    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 42u32, 0u32];
+    let ft: Array<U32> = [PFACT_IDX_LT_LEN, 12u32, 2u32, 11u32, 0u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_IMPORT_CALL_FACT, 0u32, 7u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t_param, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 181u32; }
 
     // Case B: sret_obj is OP_OBJECT_ALLOC but escaped via OP_OBJECT_SLICE before payload load!
-    let t_esc: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: arr
-        OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32,     // 14: alloc
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: 0
-        OP_ARG_LINK, 7u32, 35u32, 0u32, 0u32, 0u32, 0u32,            // 28
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,            // 35
-        OP_CALL, 55u32, 28u32, 0u32, 0u32, 0u32, TY_VOID,            // 42
-        OP_OBJECT_SLICE, 14u32, 0u32, 0u32, 0u32, 0u32, 16385u32,    // 49: escapes sret_obj!
-        OP_OBJECT_LOAD, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,       // 56
-        OP_I32_EQ, 56u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,          // 63
-        OP_BRANCH, 63u32, 77u32, 0u32, 0u32, 0u32, 91u32,            // 70
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 77
-        OP_OBJECT_LOAD, 14u32, 1u32, 0u32, 0u32, 0u32, TY_U32,       // 84
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32                 // 91
-    ];
-    let ft_esc: Array<U32> = [PFACT_IDX_LT_LEN, 84u32, 7u32, 77u32, 0u32, PFACT_SCOPE_ROW];
+    let t_esc = InstructionTape::new();
+    let _ = tcb_push_row(&t_esc, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 7: arr
+    let _ = tcb_push_row(&t_esc, OP_OBJECT_ALLOC, 0u32, 2u32, 0u32, 0u32, 0u32, 16385u32); // 14: alloc
+    let _ = tcb_push_row(&t_esc, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: 0
+    let _ = tcb_push_row(&t_esc, OP_ARG_LINK, 2u32, 6u32, 0u32, 0u32, 0u32, 0u32); // 28
+    let _ = tcb_push_row(&t_esc, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // 35
+    let _ = tcb_push_row(&t_esc, OP_CALL, 55u32, 5u32, 0u32, 0u32, 0u32, TY_VOID); // 42
+    let _ = tcb_push_row(&t_esc, OP_OBJECT_SLICE, 3u32, 0u32, 0u32, 0u32, 0u32, 16385u32); // 49: escapes sret_obj!
+    let _ = tcb_push_row(&t_esc, OP_OBJECT_LOAD, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56
+    let _ = tcb_push_row(&t_esc, OP_I32_EQ, 9u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // 63
+    let _ = tcb_push_row(&t_esc, OP_BRANCH, 10u32, 12u32, 0u32, 0u32, 0u32, 14u32); // 70
+    let _ = tcb_push_row(&t_esc, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 77
+    let _ = tcb_push_row(&t_esc, OP_OBJECT_LOAD, 3u32, 1u32, 0u32, 0u32, 0u32, TY_U32); // 84
+    let _ = tcb_push_row(&t_esc, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 91
+    let ft_esc: Array<U32> = [PFACT_IDX_LT_LEN, 13u32, 2u32, 12u32, 0u32, PFACT_SCOPE_ROW];
     if proof_check_tape_bound(&pt, &ft_esc, 0u32, &t_esc, &pside, err) || err[0] != PCHK_ERR_BAD_CALL { return 182u32; }
     0u32
 }
 
 // Wave E (#33): non-canonical OP_CONST(0x100, TY_U8) (canonical 0!) as divisor -> PCHK_ERR_BAD_ARITH!
 fn run_case_forged_rel_arith_noncanon_u8_div(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U8,               // 7: a
-        OP_CONST, 256u32, 0u32, 0u32, 0u32, 0u32, TY_U8,             // 14: non-canonical 0x100!
-        OP_I32_DIV_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U8           // 21: a / 0!
-    ];
-    let ft: Array<U32> = [PFACT_REL_LE, 21u32, 7u32, 0u32, 1u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // 7: a
+    let _ = tcb_push_row(&t, OP_CONST, 256u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // 14: non-canonical 0x100!
+    let _ = tcb_push_row(&t, OP_I32_DIV_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U8); // 21: a / 0!
+    let ft: Array<U32> = [PFACT_REL_LE, 4u32, 2u32, 0u32, 1u32, 0u32];
     let pt: Array<U32> = [PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_ARITH { return 183u32; }
@@ -2254,17 +2149,17 @@ fn run_case_forged_rel_arith_noncanon_u8_div(err: Words) -> U32 {
 
 // Wave E (#34): bogus PFACT_SCOPE_RETURN flag on PF_LOOP_INDUCT dst -> PCHK_ERR_BAD_INDUCT!
 fn run_case_forged_induct_scope_return_flag(err: Words) -> U32 {
-    let t: Array<U32> = [];
+    let t = InstructionTape::new();
     mk_countup_loop_tape(&t, 0u32, 1u32, OP_I32_LT_U);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        42u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 42u32, 7u32, 0u32,
-        OP_I32_LE_U, 49u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL
+        7u32, POB_INVARIANT, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        OP_I32_LE_U, 8u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 42u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 42u32, 0u32, 2u32, 1u32, PFACT_SCOPE_RETURN
+        PFACT_REL_EQ, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 1u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 7u32, 0u32, 2u32, 1u32, PFACT_SCOPE_RETURN
     ];
     let pt: Array<U32> = [
         PF_ARITH_TRANSFER, 0u32, U32_MAX, U32_MAX,
@@ -2278,18 +2173,16 @@ fn run_case_forged_induct_scope_return_flag(err: Words) -> U32 {
 
 // Phase 1 (#1): valid 0-req PF_LEMMA_INST via OP_CALL in tape -> PASS, K_CORE.
 fn run_case_valid_lemma_inst_0req_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 4u32, 0u32 | (0xFFFFu32 << 16)];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     let _ = err;
     if !proof_check_tape_certify(&pt, &ft, 0u32, &t, &pside, &e6) { return 185u32; }
@@ -2299,24 +2192,22 @@ fn run_case_valid_lemma_inst_0req_kcore(err: Words) -> U32 {
 
 // Phase 1 (#2): valid 1-req PF_LEMMA_INST with K_CORE PF_CONST witness -> PASS, K_CORE.
 fn run_case_valid_lemma_inst_1req_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
         77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
     ];
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_LEMMA_INST, 1u32, 21u32, 0u32 | (0u32 << 16)
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_LEMMA_INST, 1u32, 4u32, 0u32 | (0u32 << 16)
     ];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     let _ = err;
@@ -2327,14 +2218,12 @@ fn run_case_valid_lemma_inst_1req_kcore(err: Words) -> U32 {
 
 // Phase 1 (#3): valid 2-req curried PF_LEMMA_INST (PFACT_LEMMA_PRE -> conclusion) -> PASS, K_CORE.
 fn run_case_valid_lemma_inst_2req_curried_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 28u32, 0u32, 0u32, 0u32, 0u32,
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 21u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 8u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 5u32, 0u32, 0u32, 0u32, 0u32); // n4
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 4u32, 0u32, 0u32, 0u32, TY_UNIT); // n6
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 2u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (2u32 << 16),
@@ -2342,15 +2231,15 @@ fn run_case_valid_lemma_inst_2req_curried_kcore(err: Words) -> U32 {
         77u32, 1u32, PFACT_UINTERVAL, 1u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
     ];
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 8u32, 8u32, 0u32,
-        PFACT_LEMMA_PRE, 35u32, 0u32, 1u32, 0u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 8u32, 8u32, 0u32,
+        PFACT_LEMMA_PRE, 6u32, 0u32, 1u32, 0u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
-        PF_LEMMA_INST, 2u32, 35u32, 0u32 | (0u32 << 16),
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
+        PF_LEMMA_INST, 2u32, 6u32, 0u32 | (0u32 << 16),
         PF_LEMMA_INST, 3u32, 2u32, 0x8000u32 | 1u32
     ];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -2362,18 +2251,16 @@ fn run_case_valid_lemma_inst_2req_curried_kcore(err: Words) -> U32 {
 
 // Phase 1 (#4): valid POB_LEMMA_CALL (U32_SIGN_BIT | ob_id in pside) -> PASS, K_CORE.
 fn run_case_valid_lemma_inst_pob_call_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         10u32, 0u32, 1u32, 26u32,
-        7u32, POB_LEMMA_CALL, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        2u32, POB_LEMMA_CALL, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
+        OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32,
         OP_CALL, 77u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_UNIT,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 255u32, 0u32];
     let pt: Array<U32> = [
         PF_LEMMA_INST, 0u32, U32_SIGN_BIT | 0u32, 0u32 | (0xFFFFu32 << 16),
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
@@ -2387,61 +2274,55 @@ fn run_case_valid_lemma_inst_pob_call_kcore(err: Words) -> U32 {
 
 // Phase 1 (#5): forged self-instantiation (callee_id == pside[0]) -> PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_self_inst(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
     let pside: Array<U32> = [
         77u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 4u32, 0u32 | (0xFFFFu32 << 16)];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 193u32; }
     0u32
 }
 
 // Phase 1 (#6): forged missing requires (req_count == 1 with req0_fid == 0xFFFF) -> PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_missing_req(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
         77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 4u32, 0u32 | (0xFFFFu32 << 16)];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 194u32; }
     0u32
 }
 
 // Phase 1 (#7): forged K_EXT-tainted requires witness (PF_ASSUME_USER) -> PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_kext_req(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
         77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
     ];
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 10u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 10u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_USER, 0u32, U32_MAX, U32_MAX,
-        PF_LEMMA_INST, 1u32, 21u32, 0u32 | (0u32 << 16)
+        PF_LEMMA_INST, 1u32, 4u32, 0u32 | (0u32 << 16)
     ];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 195u32; }
     0u32
@@ -2449,30 +2330,28 @@ fn run_case_forged_lemma_kext_req(err: Words) -> U32 {
 
 // Phase 1 (#8): forged too-weak requires witness (caller K_CORE [0,20], lemma requires [0,10]) -> PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_weak_req(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
     let pside: Array<U32> = [
         10u32, 0u32, 1u32, 26u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
         77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
-        PF_LEMMA_INST, 2u32, 21u32, 0u32 | (1u32 << 16)
+        PF_LEMMA_INST, 2u32, 4u32, 0u32 | (1u32 << 16)
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 196u32; }
     0u32
@@ -2480,59 +2359,55 @@ fn run_case_forged_lemma_weak_req(err: Words) -> U32 {
 
 // Phase 1 (#9): forged wrong argument substitution (args[1] instead of args[0]) AND wrong callee_id -> PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_wrong_arg_and_callee(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 28u32, 0u32, 0u32, 0u32, 0u32,
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 21u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 5u32, 0u32, 0u32, 0u32, 0u32); // n4
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 4u32, 0u32, 0u32, 0u32, TY_UNIT); // n6
     // Subcase A: conclusion claims r14 (args[1]) while contract tgt_ord == 0 (args[0] = r7).
     let pside_a: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 2u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
     ];
-    let ft_a: Array<U32> = [PFACT_UINTERVAL, 14u32, 0u32, 0u32, 255u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 35u32, 0u32 | (0xFFFFu32 << 16)];
+    let ft_a: Array<U32> = [PFACT_UINTERVAL, 3u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 6u32, 0u32 | (0xFFFFu32 << 16)];
     if proof_check_tape_bound(&pt, &ft_a, 0u32, &t, &pside_a, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 197u32; }
     // Subcase B: contract callee_id == 88 while OP_CALL targets 77.
     let pside_b: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         88u32, 2u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
     ];
-    let ft_b: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
+    let ft_b: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 255u32, 0u32];
     if proof_check_tape_bound(&pt, &ft_b, 0u32, &t, &pside_b, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 198u32; }
     0u32
 }
 
 // Phase 1 (#10): forged scope leak (branch-scoped K_CORE req witness -> global fl == 0 conclusion) -> PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_scope_leak(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 63u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 42u32, 0u32, 0u32, 0u32, TY_UNIT,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n4
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 10u32); // n5
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 7u32, 0u32, 0u32, 0u32, TY_UNIT); // n8
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n9
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n10
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n11
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 20u32, PFACT_SCOPE_LEMMA | (1u32 << 16),
         77u32, 0u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 10u32, PFACT_SCOPE_LEMMA_REQ
     ];
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 35u32, 0u32, 9u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32
+        PFACT_UINTERVAL, 2u32, 6u32, 0u32, 9u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
-        PF_LEMMA_INST, 1u32, 49u32, 0u32 | (0u32 << 16)
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
+        PF_LEMMA_INST, 1u32, 8u32, 0u32 | (0u32 << 16)
     ];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 199u32; }
     0u32
@@ -2540,14 +2415,12 @@ fn run_case_forged_lemma_scope_leak(err: Words) -> U32 {
 
 // Phase 1 (#11): forged malformed contract table (stray REQ or truncated req entries) -> PCHK_ERR_BAD_SHAPE.
 fn run_case_forged_lemma_malformed_contract_table(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 0u32, 255u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 0u32, 255u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 4u32, 0u32 | (0xFFFFu32 << 16)];
     // Subcase A: stray PFACT_SCOPE_LEMMA_REQ without preceding PFACT_SCOPE_LEMMA header.
     let pside_stray: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
@@ -2566,20 +2439,18 @@ fn run_case_forged_lemma_malformed_contract_table(err: Words) -> U32 {
 
 // Reviewer 3 P0-1: PF_DISCHARGE(0, f_const, U32_MAX) on POB_LEMMA_CALL must fail with PCHK_ERR_BAD_OB.
 fn run_case_forged_pob_lemma_call_const_witness(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
     let pside: Array<U32> = [
         10u32, 0u32, 1u32, 26u32,
-        7u32, POB_LEMMA_CALL, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        2u32, POB_LEMMA_CALL, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
+        OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32,
         OP_CALL, 77u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_UNIT,
         77u32, 1u32, PFACT_UINTERVAL, 0u32, 0u32, 0u32, 255u32, PFACT_SCOPE_LEMMA
     ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32];
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_OB { return 202u32; }
@@ -2588,50 +2459,44 @@ fn run_case_forged_pob_lemma_call_const_witness(err: Words) -> U32 {
 
 // Reviewer 3 P0-2: global (fl == 0) PF_LEMMA_INST concluding PFACT_ARR_MIN_LEN with SVC_ARRAY_TRUNCATE must fail.
 fn run_case_forged_lemma_inst_global_arr_trunc(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 14u32, 0u32, 0u32, 0u32, TY_UNIT,
-        OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 14u32, 0u32, 0u32, 0u32, TY_VOID
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n3
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 3u32, 0u32, 0u32, 0u32, TY_UNIT); // n4
+    let _ = tcb_push_row(&t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 3u32, 0u32, 0u32, 0u32, TY_VOID); // n5
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 1u32, PFACT_ARR_MIN_LEN, 0u32, 0u32, 1u32, 0u32, PFACT_SCOPE_LEMMA
     ];
-    let ft: Array<U32> = [PFACT_ARR_MIN_LEN, 7u32, 0u32, 1u32, 0u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 21u32, 0u32 | (0xFFFFu32 << 16)];
+    let ft: Array<U32> = [PFACT_ARR_MIN_LEN, 2u32, 0u32, 1u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 4u32, 0u32 | (0xFFFFu32 << 16)];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 203u32; }
     0u32
 }
 
 // Reviewer 3 P0-3: PF_LEMMA_INST concluding PFACT_REL_LT on TY_I32 signed args must fail with PCHK_ERR_BAD_LEMMA.
 fn run_case_forged_lemma_inst_rel_lt_signed(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_ARG_LINK, 7u32, 28u32, 0u32, 0u32, 0u32, 0u32,
-        OP_ARG_LINK, 14u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 21u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n3
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 2u32, 5u32, 0u32, 0u32, 0u32, 0u32); // n4
+    let _ = tcb_push_row(&t, OP_ARG_LINK, 3u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 4u32, 0u32, 0u32, 0u32, TY_UNIT); // n6
     let pside: Array<U32> = [
         10u32, 0u32, 0u32, 4u32,
         77u32, 2u32, PFACT_REL_LT, 0u32, 1u32, 0u32, 0u32, PFACT_SCOPE_LEMMA
     ];
-    let ft: Array<U32> = [PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32];
-    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 35u32, 0u32 | (0xFFFFu32 << 16)];
+    let ft: Array<U32> = [PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32];
+    let pt: Array<U32> = [PF_LEMMA_INST, 0u32, 6u32, 0u32 | (0xFFFFu32 << 16)];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_LEMMA { return 204u32; }
     0u32
 }
 
 // Phase 2 (#1): valid reflexivity PF_CONG(f_eq, U32_MAX, U32_MAX) for r == r -> PASS, K_CORE.
 fn run_case_valid_cong_refl_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_REL_EQ, 7u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let ft: Array<U32> = [PFACT_REL_EQ, 2u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -2643,14 +2508,12 @@ fn run_case_valid_cong_refl_kcore(err: Words) -> U32 {
 
 // Phase 2 (#2): valid commutativity PF_CONG(f_eq, U32_MAX, U32_MAX) for OP_I32_ADD(p0, p1) == OP_I32_ADD(p1, p0) -> PASS, K_CORE.
 fn run_case_valid_cong_comm_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_ADD, 14u32, 7u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_REL_EQ, 21u32, 28u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_I32_ADD, 3u32, 2u32, 0u32, 0u32, 0u32, TY_U32); // n5
+    let ft: Array<U32> = [PFACT_REL_EQ, 4u32, 5u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -2662,23 +2525,21 @@ fn run_case_valid_cong_comm_kcore(err: Words) -> U32 {
 
 // Phase 2 (#3): valid symmetry PF_CONG(f_yx, f_xy, U32_MAX) -> PASS, K_CORE.
 fn run_case_valid_cong_sym_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 21: x == y
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 56
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 14u32, 7u32, 35u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 3u32, 2u32, 6u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_CONG, 1u32, 0u32, U32_MAX
     ];
     let empty: Array<U32> = [];
@@ -2691,26 +2552,24 @@ fn run_case_valid_cong_sym_kcore(err: Words) -> U32 {
 
 // Phase 2 (#4): valid binary congruence PF_CONG(f_add_eq, f_xy, U32_MAX) for OP_I32_ADD(x, c) == OP_I32_ADD(y, c) -> PASS, K_CORE.
 fn run_case_valid_cong_bin_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: c
-        OP_I32_ADD, 7u32, 21u32, 0u32, 0u32, 0u32, TY_U32,           // 28: x + c
-        OP_I32_ADD, 14u32, 21u32, 0u32, 0u32, 0u32, TY_U32,          // 35: y + c
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 42: x == y
-        OP_BRANCH, 42u32, 56u32, 0u32, 0u32, 0u32, 70u32,            // 49: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 56: b_yes
-        OP_RETURN, 28u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 63
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b_no
-        OP_RETURN, 35u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 77
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: c
+    let _ = tcb_push_row(&t, OP_I32_ADD, 2u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 28: x + c
+    let _ = tcb_push_row(&t, OP_I32_ADD, 3u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 35: y + c
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 42: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 7u32, 9u32, 0u32, 0u32, 0u32, 11u32); // 49: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 56: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 63
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 70: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 6u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 77
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 56u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 28u32, 35u32, 56u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 2u32, 3u32, 9u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 5u32, 6u32, 9u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 49u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 8u32 | U32_SIGN_BIT,
         PF_CONG, 1u32, 0u32, U32_MAX
     ];
     let empty: Array<U32> = [];
@@ -2723,34 +2582,32 @@ fn run_case_valid_cong_bin_kcore(err: Words) -> U32 {
 
 // Phase 2 (#5): valid interval transport PF_CONG(f_y_iv, f_xy, f_x_iv) transferring x in [0, 10] to y in [0, 10] -> PASS, K_CORE.
 fn run_case_valid_cong_interval_transport_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 21: x == y
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 42
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 10u32, 0u32,
-        PFACT_REL_EQ, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 14u32, 35u32, 0u32, 10u32, PFACT_SCOPE_ROW
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 10u32, 0u32,
+        PFACT_REL_EQ, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 3u32, 6u32, 0u32, 10u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
-        PF_BRANCH_REFINE, 2u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 2u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_CONG, 3u32, 2u32, 1u32
     ];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -2762,14 +2619,12 @@ fn run_case_valid_cong_interval_transport_kcore(err: Words) -> U32 {
 
 // Phase 2 (#6): forged non-commutative swap OP_I32_SUB(p0, p1) == OP_I32_SUB(p1, p0) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_sub_comm(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_SUB, 14u32, 7u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_REL_EQ, 21u32, 28u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_I32_SUB, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_I32_SUB, 3u32, 2u32, 0u32, 0u32, 0u32, TY_U32); // n5
+    let ft: Array<U32> = [PFACT_REL_EQ, 4u32, 5u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_CONG { return 215u32; }
@@ -2778,26 +2633,24 @@ fn run_case_forged_cong_sub_comm(err: Words) -> U32 {
 
 // Phase 2 (#7): forged division congruence on trapping OP_I32_DIV_U -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_div_u(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_CONST, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: c
-        OP_I32_DIV_U, 7u32, 21u32, 0u32, 0u32, 0u32, TY_U32,         // 28: x / c
-        OP_I32_DIV_U, 14u32, 21u32, 0u32, 0u32, 0u32, TY_U32,        // 35: y / c
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 42: x == y
-        OP_BRANCH, 42u32, 56u32, 0u32, 0u32, 0u32, 70u32,            // 49: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 56: b_yes
-        OP_RETURN, 28u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 63
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b_no
-        OP_RETURN, 35u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 77
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_CONST, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: c
+    let _ = tcb_push_row(&t, OP_I32_DIV_U, 2u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 28: x / c
+    let _ = tcb_push_row(&t, OP_I32_DIV_U, 3u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // 35: y / c
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 42: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 7u32, 9u32, 0u32, 0u32, 0u32, 11u32); // 49: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 56: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 63
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 70: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 6u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 77
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 56u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 28u32, 35u32, 56u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 2u32, 3u32, 9u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 5u32, 6u32, 9u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 49u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 8u32 | U32_SIGN_BIT,
         PF_CONG, 1u32, 0u32, U32_MAX
     ];
     let empty: Array<U32> = [];
@@ -2807,11 +2660,9 @@ fn run_case_forged_cong_div_u(err: Words) -> U32 {
 
 // Phase 2 (#8): forged float equality PF_CONG on TY_F32 (NaN breaks reflexivity) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_f32_eq(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32
-    ];
-    let ft: Array<U32> = [PFACT_REL_EQ, 7u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32); // n2
+    let ft: Array<U32> = [PFACT_REL_EQ, 2u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_CONG { return 217u32; }
@@ -2820,34 +2671,32 @@ fn run_case_forged_cong_f32_eq(err: Words) -> U32 {
 
 // Phase 2 (#9): forged scope leak using branch-scoped x == y to derive global (fl == 0) y in [0, 10] -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_scope_leak(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 21: x == y
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 42
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 10u32, 0u32,
-        PFACT_REL_EQ, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 14u32, 0u32, 0u32, 10u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 10u32, 0u32,
+        PFACT_REL_EQ, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 3u32, 0u32, 0u32, 10u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
-        PF_BRANCH_REFINE, 2u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 2u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_CONG, 3u32, 2u32, 1u32
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_CONG { return 218u32; }
@@ -2856,34 +2705,32 @@ fn run_case_forged_cong_scope_leak(err: Words) -> U32 {
 
 // Phase 2 (#10): forged tightening in interval transport (x in [0, 20] -> y in [0, 10]) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_interval_tighten(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 21: x == y
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 42
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32              // 56
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I32_LE_U, 2u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL, 7u32, 0u32, 0u32, 20u32, 0u32,
-        PFACT_REL_EQ, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 14u32, 35u32, 0u32, 10u32, PFACT_SCOPE_ROW
+        PFACT_UINTERVAL, 2u32, 0u32, 0u32, 20u32, 0u32,
+        PFACT_REL_EQ, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 3u32, 6u32, 0u32, 10u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_ASSUME_PRE, 1u32, U32_MAX, U32_MAX,
-        PF_BRANCH_REFINE, 2u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 2u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_CONG, 3u32, 2u32, 1u32
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &t, &pside, err) || err[0] != PCHK_ERR_BAD_CONG { return 219u32; }
@@ -2892,25 +2739,23 @@ fn run_case_forged_cong_interval_tighten(err: Words) -> U32 {
 
 // Phase 2 (#11): Case A3 valid pure unary congruence PF_CONG(OP_I32_EQZ(x) == OP_I32_EQZ(y), f_xy, U32_MAX) -> PASS, K_CORE.
 fn run_case_valid_cong_unary_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: x
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: y
-        OP_I32_EQZ, 7u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,           // 21: eqz(x)
-        OP_I32_EQZ, 14u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,          // 28: eqz(y)
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 35: x == y
-        OP_BRANCH, 35u32, 49u32, 0u32, 0u32, 0u32, 63u32,            // 42: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_yes
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,           // 56
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 63: b_no
-        OP_RETURN, 28u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL            // 70
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: x
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: y
+    let _ = tcb_push_row(&t, OP_I32_EQZ, 2u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: eqz(x)
+    let _ = tcb_push_row(&t, OP_I32_EQZ, 3u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // 28: eqz(y)
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 35: x == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 6u32, 8u32, 0u32, 0u32, 0u32, 10u32); // 42: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // 56
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 63: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 5u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // 70
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 49u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_EQ, 21u32, 28u32, 49u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 2u32, 3u32, 8u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_EQ, 4u32, 5u32, 8u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 42u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 7u32 | U32_SIGN_BIT,
         PF_CONG, 1u32, 0u32, U32_MAX
     ];
     let empty: Array<U32> = [];
@@ -2923,25 +2768,23 @@ fn run_case_valid_cong_unary_kcore(err: Words) -> U32 {
 
 // Phase 2 (#12): Case B valid PFACT_SINTERVAL transport -> PASS, K_CORE.
 fn run_case_valid_cong_sinterval_transport_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0xFFFF_FFFBu32, 0u32, 0u32, 0u32, 0u32, TY_I32,   // 7: -5i32
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32,              // 14: y
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 21: -5 == y
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_I32,            // 42
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_I32              // 56
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0xFFFF_FFFBu32, 0u32, 0u32, 0u32, 0u32, TY_I32); // 7: -5i32
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // 14: y
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: -5 == y
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // 42
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // 56
     let ft: Array<U32> = [
-        PFACT_SINTERVAL, 7u32, 0u32, 0xFFFF_FFFBu32, 0xFFFF_FFFBu32, 0u32,
-        PFACT_REL_EQ, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_SINTERVAL, 14u32, 35u32, 0xFFFF_FFFBu32, 0xFFFF_FFFBu32, PFACT_SCOPE_ROW
+        PFACT_SINTERVAL, 2u32, 0u32, 0xFFFF_FFFBu32, 0xFFFF_FFFBu32, 0u32,
+        PFACT_REL_EQ, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_SINTERVAL, 3u32, 6u32, 0xFFFF_FFFBu32, 0xFFFF_FFFBu32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_CONG, 2u32, 1u32, 0u32
     ];
     let empty: Array<U32> = [];
@@ -2954,25 +2797,23 @@ fn run_case_valid_cong_sinterval_transport_kcore(err: Words) -> U32 {
 
 // Phase 2 (#13): Case B forged PFACT_SINTERVAL -> PFACT_UINTERVAL mismatch -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_sinterval_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0xFFFF_FFFBu32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_I32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0xFFFF_FFFBu32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n3
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n4
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // n5
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n7
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n8
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n9
     let ft: Array<U32> = [
-        PFACT_SINTERVAL, 7u32, 0u32, 0xFFFF_FFFBu32, 0xFFFF_FFFBu32, 0u32,
-        PFACT_REL_EQ, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_UINTERVAL, 14u32, 35u32, 0u32, 0xFFFF_FFFFu32, PFACT_SCOPE_ROW
+        PFACT_SINTERVAL, 2u32, 0u32, 0xFFFF_FFFBu32, 0xFFFF_FFFBu32, 0u32,
+        PFACT_REL_EQ, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_UINTERVAL, 3u32, 6u32, 0u32, 0xFFFF_FFFFu32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_BRANCH_REFINE, 1u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_CONG, 2u32, 1u32, 0u32
     ];
     let empty: Array<U32> = [];
@@ -2982,36 +2823,34 @@ fn run_case_forged_cong_sinterval_mismatch(err: Words) -> U32 {
 
 // Phase 2 (#14): Case C valid PFACT_REL_LT / PFACT_REL_LE / PFACT_REL_NE transport -> PASS, K_CORE.
 fn run_case_valid_cong_rel_transport_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: a = 5
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 14: b = 10
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: c
-        OP_I32_EQ, 14u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,          // 28: b == c
-        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 56u32,            // 35: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 42: b_yes
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 49
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 56: b_no
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 63
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: a = 5
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: b = 10
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: c
+    let _ = tcb_push_row(&t, OP_I32_EQ, 3u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // 28: b == c
+    let _ = tcb_push_row(&t, OP_BRANCH, 5u32, 7u32, 0u32, 0u32, 0u32, 9u32); // 35: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 42: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 49
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 56: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 63
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_LE, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_NE, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_EQ, 14u32, 21u32, 42u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 7u32, 21u32, 42u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LE, 7u32, 21u32, 42u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_NE, 7u32, 21u32, 42u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LE, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_NE, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 3u32, 4u32, 7u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 2u32, 4u32, 7u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LE, 2u32, 4u32, 7u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_NE, 2u32, 4u32, 7u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_REL_INTRO, 2u32, 0u32, 1u32,
         PF_REL_INTRO, 3u32, 0u32, 1u32,
         PF_REL_INTRO, 4u32, 0u32, 1u32,
-        PF_BRANCH_REFINE, 5u32, U32_MAX, 35u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 5u32, U32_MAX, 6u32 | U32_SIGN_BIT,
         PF_CONG, 6u32, 5u32, 2u32,
         PF_CONG, 7u32, 5u32, 3u32,
         PF_CONG, 8u32, 5u32, 4u32
@@ -3026,30 +2865,28 @@ fn run_case_valid_cong_rel_transport_kcore(err: Words) -> U32 {
 
 // Phase 2 (#15): Case C forged reversed polarity (a < b, b == c => c < a) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_rel_polarity_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_EQ, 14u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 56u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t, OP_I32_EQ, 3u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // n5
+    let _ = tcb_push_row(&t, OP_BRANCH, 5u32, 7u32, 0u32, 0u32, 0u32, 9u32); // n6
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n9
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n10
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_EQ, 14u32, 21u32, 42u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 21u32, 7u32, 42u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 3u32, 4u32, 7u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 4u32, 2u32, 7u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_REL_INTRO, 2u32, 0u32, 1u32,
-        PF_BRANCH_REFINE, 3u32, U32_MAX, 35u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 3u32, U32_MAX, 6u32 | U32_SIGN_BIT,
         PF_CONG, 4u32, 3u32, 2u32
     ];
     let empty: Array<U32> = [];
@@ -3059,28 +2896,26 @@ fn run_case_forged_cong_rel_polarity_mismatch(err: Words) -> U32 {
 
 // Phase 2 (#16): Case C forged mismatched type in relation transport (b: U32, d: I32) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_rel_type_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_I32_EQ, 14u32, 21u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 56u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n4
+    let _ = tcb_push_row(&t, OP_I32_EQ, 3u32, 4u32, 0u32, 0u32, 0u32, TY_BOOL); // n5
+    let _ = tcb_push_row(&t, OP_BRANCH, 5u32, 7u32, 0u32, 0u32, 0u32, 9u32); // n6
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n8
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n9
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n10
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_EQ, 14u32, 21u32, 0u32, 0u32, 0u32,
-        PFACT_REL_LT, 7u32, 21u32, 0u32, 0u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 3u32, 4u32, 0u32, 0u32, 0u32,
+        PFACT_REL_LT, 2u32, 4u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_REL_INTRO, 2u32, 0u32, 1u32,
         PF_ASSUME_PRE, 3u32, U32_MAX, U32_MAX,
         PF_CONG, 4u32, 3u32, 2u32
@@ -3092,16 +2927,14 @@ fn run_case_forged_cong_rel_type_mismatch(err: Words) -> U32 {
 
 // Phase 2 (#17): Forged PF_CONG on OP_BLOCK and OP_TRAP -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_block_trap(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_TRAP, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = t.push_item(u32_pair(OP_BLOCK, 0u32), 0u64, 0u64, u32_pair(0u32, TY_U32));
+    let _ = tcb_push_row(&t, OP_TRAP, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     let empty: Array<U32> = [];
-    let ft1: Array<U32> = [PFACT_REL_EQ, 7u32, 7u32, 0u32, 0u32, 0u32];
+    let ft1: Array<U32> = [PFACT_REL_EQ, 2u32, 2u32, 0u32, 0u32, 0u32];
     let pt1: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     if proof_check_tape_bound(&pt1, &ft1, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_CONG { return 229u32; }
-    let ft2: Array<U32> = [PFACT_REL_EQ, 14u32, 14u32, 0u32, 0u32, 0u32];
+    let ft2: Array<U32> = [PFACT_REL_EQ, 3u32, 3u32, 0u32, 0u32, 0u32];
     let pt2: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     if proof_check_tape_bound(&pt2, &ft2, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_CONG { return 230u32; }
     0u32
@@ -3109,16 +2942,14 @@ fn run_case_forged_cong_block_trap(err: Words) -> U32 {
 
 // Phase 2 (#18): Forged PF_CONG on OP_REBRAND from TY_F32 -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_rebrand_f32(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32,              // 7: f0: F32
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_F32,              // 14: f1: F32
-        OP_REBRAND, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 21
-        OP_REBRAND, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32            // 28
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32); // 7: f0: F32
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_F32); // 14: f1: F32
+    let _ = tcb_push_row(&t, OP_REBRAND, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21
+    let _ = tcb_push_row(&t, OP_REBRAND, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 28
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_EQ, 21u32, 28u32, 0u32, 0u32, 0u32
+        PFACT_REL_EQ, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 4u32, 5u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -3131,12 +2962,10 @@ fn run_case_forged_cong_rebrand_f32(err: Words) -> U32 {
 
 // Phase 2 (#19): Forged PF_CONG on non-canonical OP_CONST (0x105 on TY_U8) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_noncanon_const(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8,
-        OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8
-    ];
-    let ft: Array<U32> = [PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 0x105u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // n3
+    let ft: Array<U32> = [PFACT_REL_EQ, 2u32, 3u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_CONG { return 232u32; }
@@ -3145,12 +2974,10 @@ fn run_case_forged_cong_noncanon_const(err: Words) -> U32 {
 
 // Phase 2 (#20): Forged PF_CONG on OP_CALL -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_call(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CALL, 77u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let ft: Array<U32> = [PFACT_REL_EQ, 2u32, 3u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_CONG, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_CONG { return 233u32; }
@@ -3159,16 +2986,14 @@ fn run_case_forged_cong_call(err: Words) -> U32 {
 
 // Phase 2 (#21): Forged PF_CONG with mismatched operand types (U32 vs I32) -> PCHK_ERR_BAD_CONG.
 fn run_case_forged_cong_operand_type_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_I32_EQZ, 7u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_I32_EQZ, 14u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n3
+    let _ = tcb_push_row(&t, OP_I32_EQZ, 2u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // n4
+    let _ = tcb_push_row(&t, OP_I32_EQZ, 3u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL); // n5
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 0u32, 0u32, 0u32,
-        PFACT_REL_EQ, 21u32, 28u32, 0u32, 0u32, 0u32
+        PFACT_REL_EQ, 2u32, 3u32, 0u32, 0u32, 0u32,
+        PFACT_REL_EQ, 4u32, 5u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -3181,19 +3006,17 @@ fn run_case_forged_cong_operand_type_mismatch(err: Words) -> U32 {
 
 // Phase 2 (#22): Forged PF_REL_INTRO with mismatched row types (TY_U32 vs TY_U8) -> PCHK_ERR_BAD_TRANS.
 fn run_case_forged_rel_intro_type_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U8
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // n3
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_REL_INTRO, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3203,12 +3026,10 @@ fn run_case_forged_rel_intro_type_mismatch(err: Words) -> U32 {
 
 // Phase 3 (#1): Valid Mode 1 structural enum subterm PF_WELL_FOUNDED_IND -> PASS, K_CORE.
 fn run_case_valid_wf_ind_enum_subterm_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,            // 7: enum param
-        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16384u32       // 14: subterm load
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // 7: enum param
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 1u32, 0u32, 0u32, 0u32, 16384u32); // 14: subterm load
+    let ft: Array<U32> = [PFACT_REL_LT, 3u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     let e6: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -3220,23 +3041,21 @@ fn run_case_valid_wf_ind_enum_subterm_kcore(err: Words) -> U32 {
 
 // Phase 3 (#2): Valid Mode 2 unsigned scalar PF_WELL_FOUNDED_IND -> PASS, K_CORE.
 fn run_case_valid_wf_ind_unsigned_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: m_new
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: m_old
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,         // 21: m_new < m_old
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,            // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 35: b_yes
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,             // 42
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b_no
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 56
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: m_new
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: m_old
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 21: m_new < m_old
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // 28: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 35: b_yes
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 42
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b_no
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 56
     let ft: Array<U32> = [
-        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_LT, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_WELL_FOUNDED_IND, 1u32, U32_MAX, 0u32
     ];
     let empty: Array<U32> = [];
@@ -3249,19 +3068,17 @@ fn run_case_valid_wf_ind_unsigned_kcore(err: Words) -> U32 {
 
 // Phase 3 (#3): Valid Mode 3 signed non-negative PFACT_SINTERVAL separation -> PASS, K_CORE.
 fn run_case_valid_wf_ind_signed_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32,              // 7: m_new = 4
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32               // 14: m_old = 5
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // 7: m_new = 4
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // 14: m_old = 5
     let ft: Array<U32> = [
-        PFACT_SINTERVAL, 7u32, 0u32, 4u32, 4u32, 0u32,
-        PFACT_SINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_SINTERVAL, 2u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_SINTERVAL, 3u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3274,19 +3091,17 @@ fn run_case_valid_wf_ind_signed_kcore(err: Words) -> U32 {
 
 // Phase 3 (#4): Valid Mode 4a unsigned PFACT_UINTERVAL separation -> PASS, K_CORE.
 fn run_case_valid_wf_ind_uinterval_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: m_new = 3
-        OP_CONST, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32               // 14: m_old = 7
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: m_new = 3
+    let _ = tcb_push_row(&t, OP_CONST, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: m_old = 7
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 3u32, 3u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 7u32, 7u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 3u32, 3u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 7u32, 7u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3299,32 +3114,30 @@ fn run_case_valid_wf_ind_uinterval_kcore(err: Words) -> U32 {
 
 // Phase 3 (#5): Valid Mode 4b lexicographic 2-component (EQ + LT) -> PASS, K_CORE.
 fn run_case_valid_wf_ind_lex_kcore(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 7: c0_new
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 14: c0_old
-        OP_PARAM, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 21: m_new
-        OP_PARAM, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32,              // 28: m_old
-        OP_I32_EQ, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,           // 35: c0_new == c0_old
-        OP_BRANCH, 35u32, 49u32, 0u32, 0u32, 0u32, 98u32,            // 42: br1 -> b1 / b_no1
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 49: b1
-        OP_I32_LT_U, 21u32, 28u32, 0u32, 0u32, 0u32, TY_BOOL,        // 56: m_new < m_old
-        OP_BRANCH, 56u32, 70u32, 0u32, 0u32, 0u32, 84u32,            // 63: br2 -> b2 / b_no2
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 70: b2
-        OP_RETURN, 21u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 77
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 84: b_no2
-        OP_RETURN, 28u32, 0u32, 0u32, 0u32, 0u32, TY_U32,            // 91
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,                // 98: b_no1
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32             // 105
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 7: c0_new
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 14: c0_old
+    let _ = tcb_push_row(&t, OP_PARAM, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 21: m_new
+    let _ = tcb_push_row(&t, OP_PARAM, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 28: m_old
+    let _ = tcb_push_row(&t, OP_I32_EQ, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // 35: c0_new == c0_old
+    let _ = tcb_push_row(&t, OP_BRANCH, 6u32, 8u32, 0u32, 0u32, 0u32, 15u32); // 42: br1 -> b1 / b_no1
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 49: b1
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 4u32, 5u32, 0u32, 0u32, 0u32, TY_BOOL); // 56: m_new < m_old
+    let _ = tcb_push_row(&t, OP_BRANCH, 9u32, 11u32, 0u32, 0u32, 0u32, 13u32); // 63: br2 -> b2 / b_no2
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 70: b2
+    let _ = tcb_push_row(&t, OP_RETURN, 4u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 77
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 84: b_no2
+    let _ = tcb_push_row(&t, OP_RETURN, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 91
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // 98: b_no1
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // 105
     let ft: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 14u32, 49u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 21u32, 28u32, 70u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 21u32, 28u32, 70u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_EQ, 2u32, 3u32, 8u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 4u32, 5u32, 11u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 4u32, 5u32, 11u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 42u32 | U32_SIGN_BIT,
-        PF_BRANCH_REFINE, 1u32, U32_MAX, 63u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 7u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 1u32, U32_MAX, 10u32 | U32_SIGN_BIT,
         PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3337,12 +3150,10 @@ fn run_case_valid_wf_ind_lex_kcore(err: Words) -> U32 {
 
 // Phase 3 (#6): Forged structural subterm via OP_ALIAS only (no OP_OBJECT_LOAD) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_alias_only(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_ALIAS, 7u32, 0u32, 0u32, 0u32, 0u32, 16384u32
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_ALIAS, 2u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n3
+    let ft: Array<U32> = [PFACT_REL_LT, 3u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 246u32; }
@@ -3351,19 +3162,17 @@ fn run_case_forged_wf_ind_alias_only(err: Words) -> U32 {
 
 // Phase 3 (#7): Forged signed negative m_new (-1i32 < 5i32) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_signed_neg(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n3
     let ft: Array<U32> = [
-        PFACT_SINTERVAL, 7u32, 0u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32,
-        PFACT_SINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_SINTERVAL, 2u32, 0u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32,
+        PFACT_SINTERVAL, 3u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3373,19 +3182,17 @@ fn run_case_forged_wf_ind_signed_neg(err: Words) -> U32 {
 
 // Phase 3 (#8): Forged signed non-decreasing (5i32 vs 4i32, hi1 >= lo2) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_signed_nondec(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32,
-        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_I32); // n3
     let ft: Array<U32> = [
-        PFACT_SINTERVAL, 7u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_SINTERVAL, 14u32, 0u32, 4u32, 4u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_SINTERVAL, 2u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_SINTERVAL, 3u32, 0u32, 4u32, 4u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3395,23 +3202,21 @@ fn run_case_forged_wf_ind_signed_nondec(err: Words) -> U32 {
 
 // Phase 3 (#9): Forged unsigned PFACT_REL_LE instead of PFACT_REL_LT -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_rel_le(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LE_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_I32_LE_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n4
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // n5
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n7
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n8
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n9
     let ft: Array<U32> = [
-        PFACT_REL_LE, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW
+        PFACT_REL_LE, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_WELL_FOUNDED_IND, 1u32, U32_MAX, 0u32
     ];
     let empty: Array<U32> = [];
@@ -3421,19 +3226,17 @@ fn run_case_forged_wf_ind_rel_le(err: Words) -> U32 {
 
 // Phase 3 (#10): Forged mismatched types (TY_U8 vs TY_U32) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_type_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U8,
-        OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_CONST, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U8); // n2
+    let _ = tcb_push_row(&t, OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
     let ft: Array<U32> = [
-        PFACT_UINTERVAL, 7u32, 0u32, 2u32, 2u32, 0u32,
-        PFACT_UINTERVAL, 14u32, 0u32, 5u32, 5u32, 0u32,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_UINTERVAL, 2u32, 0u32, 2u32, 2u32, 0u32,
+        PFACT_UINTERVAL, 3u32, 0u32, 5u32, 5u32, 0u32,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
+        PF_CONST, 1u32, 3u32, U32_MAX,
         PF_WELL_FOUNDED_IND, 2u32, 0u32, 1u32
     ];
     let empty: Array<U32> = [];
@@ -3443,12 +3246,10 @@ fn run_case_forged_wf_ind_type_mismatch(err: Words) -> U32 {
 
 // Phase 3 (#11): Forged float TY_F32 measure -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_float_measure(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32,
-        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, TY_F32
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_F32); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 1u32, 0u32, 0u32, 0u32, TY_F32); // n3
+    let ft: Array<U32> = [PFACT_REL_LT, 3u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 251u32; }
@@ -3457,23 +3258,21 @@ fn run_case_forged_wf_ind_float_measure(err: Words) -> U32 {
 
 // Phase 3 (#12): Forged scope escape (block-scoped premise producing global dst) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_scope_escape(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_LT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 21u32, 35u32, 0u32, 0u32, 0u32, 49u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t, OP_I32_LT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n4
+    let _ = tcb_push_row(&t, OP_BRANCH, 4u32, 6u32, 0u32, 0u32, 0u32, 8u32); // n5
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n6
+    let _ = tcb_push_row(&t, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n7
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n8
+    let _ = tcb_push_row(&t, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n9
     let ft: Array<U32> = [
-        PFACT_REL_LT, 7u32, 14u32, 35u32, 0u32, PFACT_SCOPE_ROW,
-        PFACT_REL_LT, 7u32, 14u32, 0u32, 0u32, 0u32
+        PFACT_REL_LT, 2u32, 3u32, 6u32, 0u32, PFACT_SCOPE_ROW,
+        PFACT_REL_LT, 2u32, 3u32, 0u32, 0u32, 0u32
     ];
     let pt: Array<U32> = [
-        PF_BRANCH_REFINE, 0u32, U32_MAX, 28u32 | U32_SIGN_BIT,
+        PF_BRANCH_REFINE, 0u32, U32_MAX, 5u32 | U32_SIGN_BIT,
         PF_WELL_FOUNDED_IND, 1u32, U32_MAX, 0u32
     ];
     let empty: Array<U32> = [];
@@ -3483,12 +3282,10 @@ fn run_case_forged_wf_ind_scope_escape(err: Words) -> U32 {
 
 // Phase 3 (#13 / P0-1a): Forged structural subterm loading offset 0 (enum tag) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_tag_offset0(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_OBJECT_LOAD, 7u32, 0u32, 0u32, 0u32, 0u32, 16384u32
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n3
+    let ft: Array<U32> = [PFACT_REL_LT, 3u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 253u32; }
@@ -3497,12 +3294,10 @@ fn run_case_forged_wf_ind_tag_offset0(err: Words) -> U32 {
 
 // Phase 3 (#14 / P0-1b): Forged structural subterm at non-zero offset with mismatched type -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_subterm_type_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16385u32
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 1u32, 0u32, 0u32, 0u32, 16385u32); // n3
+    let ft: Array<U32> = [PFACT_REL_LT, 3u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 254u32; }
@@ -3511,12 +3306,10 @@ fn run_case_forged_wf_ind_subterm_type_mismatch(err: Words) -> U32 {
 
 // Phase 3 (#15 / P0-2a): Forged structural subterm on TY_NOMINAL_REF_BASE (&Nominal) param -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_nominal_ref_param(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_NOMINAL_REF_BASE,
-        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, TY_NOMINAL_REF_BASE
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 14u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_NOMINAL_REF_BASE); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 1u32, 0u32, 0u32, 0u32, TY_NOMINAL_REF_BASE); // n3
+    let ft: Array<U32> = [PFACT_REL_LT, 3u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 255u32; }
@@ -3525,13 +3318,11 @@ fn run_case_forged_wf_ind_nominal_ref_param(err: Words) -> U32 {
 
 // Phase 3 (#16 / P0-2b): Forged structural subterm on mutated nominal (OP_OBJECT_STORE on param_row) -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_mutated_nominal(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_OBJECT_STORE, 7u32, 1u32, 7u32, 0u32, 0u32, TY_VOID,
-        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16384u32
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 21u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_STORE, 2u32, 1u32, 2u32, 0u32, 0u32, TY_VOID); // n3
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 1u32, 0u32, 0u32, 0u32, 16384u32); // n4
+    let ft: Array<U32> = [PFACT_REL_LT, 4u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 7u32; }
@@ -3540,14 +3331,12 @@ fn run_case_forged_wf_ind_mutated_nominal(err: Words) -> U32 {
 
 // Phase 3 (#17 / P1-4): Forged structural subterm via spoofed OP_PHI with orphan/unlinked OP_EDGE_MOVE -> PCHK_ERR_BAD_WF_IND.
 fn run_case_forged_wf_ind_spoofed_phi(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_OBJECT_LOAD, 7u32, 1u32, 0u32, 0u32, 0u32, 16384u32,
-        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 0u32, 0u32, 28u32,
-        OP_PHI, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32
-    ];
-    let ft: Array<U32> = [PFACT_REL_LT, 28u32, 7u32, 0u32, 0u32, 0u32];
+    let t = InstructionTape::new();
+    let _ = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n2
+    let _ = tcb_push_row(&t, OP_OBJECT_LOAD, 2u32, 1u32, 0u32, 0u32, 0u32, 16384u32); // n3
+    let _ = tcb_push_row(&t, OP_EDGE_MOVE, 3u32, 0u32, 0u32, 0u32, 0u32, 5u32); // n4
+    let _ = tcb_push_row(&t, OP_PHI, 0u32, 0u32, 0u32, 0u32, 0u32, 16384u32); // n5
+    let ft: Array<U32> = [PFACT_REL_LT, 5u32, 2u32, 0u32, 0u32, 0u32];
     let pt: Array<U32> = [PF_WELL_FOUNDED_IND, 0u32, U32_MAX, U32_MAX];
     let empty: Array<U32> = [];
     if proof_check_tape_bound(&pt, &ft, 0u32, &t, &empty, err) || err[0] != PCHK_ERR_BAD_WF_IND { return 8u32; }
@@ -3556,28 +3345,26 @@ fn run_case_forged_wf_ind_spoofed_phi(err: Words) -> U32 {
 
 // Wave 3 (Item 4): Mini-tape structural CFG/acyclicity/operand-bounds & forbidden-op validation in K_CORE.
 fn run_case_forged_mini_tape_validation(err: Words) -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 7u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 10u32, 10u32, 0u32];
+    let tape = InstructionTape::new();
+    let _ = tcb_push_row(&tape, OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&tape, OP_RETURN, 2u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 10u32, 10u32, 0u32];
     let pt: Array<U32> = [
-        PF_CONST, 0u32, 7u32, U32_MAX,
+        PF_CONST, 0u32, 2u32, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX
     ];
     // (a) Forged forward/cyclic local operand reference (local 0 references local 7 before definition)
     let ps_fwd: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 14u32, 0u32,
-        OP_I32_LT_U, 7u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 2u32, 14u32, 0u32,
+        OP_I32_LT_U, 2u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, 0u32, TY_BOOL,
         OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &ps_fwd, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 210u32; }
     // (b) Forged out-of-bounds host row reference (row 777 > tape.length)
     let ps_oob: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 14u32, 0u32,
         OP_CONST, 20u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
         OP_I32_LT_U, 777u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
@@ -3585,7 +3372,7 @@ fn run_case_forged_mini_tape_validation(err: Words) -> U32 {
     // (c) Forged backward OP_BRANCH in mini-tape (targets local 0 from local 14)
     let ps_bbr: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 21u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 2u32, 21u32, 0u32,
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
         OP_BRANCH, PSIDE_LOCAL_TAG | 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG
@@ -3594,7 +3381,7 @@ fn run_case_forged_mini_tape_validation(err: Words) -> U32 {
     // (d) Forged forbidden OP_CALL_INDIRECT inside mini-tape
     let ps_ind: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 7u32, 7u32, 0u32,
+        2u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG, 2u32, 7u32, 0u32,
         OP_CALL_INDIRECT, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL
     ];
     if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &ps_ind, err) || err[0] != PCHK_ERR_BAD_SHAPE { return 213u32; }
@@ -3603,12 +3390,10 @@ fn run_case_forged_mini_tape_validation(err: Words) -> U32 {
 
 // Wave 3 (Item 4): K_CORE lemma-summary claim filter rejects inverted intervals, OOB param ordinals, and irreflexive `<`.
 fn run_case_forged_lemma_claim_filter(err: Words) -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
-    let ft: Array<U32> = [PFACT_UINTERVAL, 7u32, 0u32, 1u32, 1u32, 0u32];
-    let pt: Array<U32> = [PF_CONST, 0u32, 7u32, U32_MAX];
+    let tape = InstructionTape::new();
+    let _ = tcb_push_row(&tape, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let ft: Array<U32> = [PFACT_UINTERVAL, 2u32, 0u32, 1u32, 1u32, 0u32];
+    let pt: Array<U32> = [PF_CONST, 0u32, 2u32, U32_MAX];
     // (a) Forged inverted UINTERVAL (lo=10 > hi=5) in PFACT_SCOPE_LEMMA contract
     let ps_inv: Array<U32> = [
         100u32, 0u32, 0u32, 4u32,
@@ -3645,24 +3430,22 @@ fn run_case_valid_and_forged_kcore_recur_measure(err: Words) -> U32 {
     //   r70: OP_RETURN(63)
     //   r77: OP_BLOCK (no)
     //   r84: OP_RETURN(14)
-    let t_ok: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_GT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 77u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_I32_SUB, 7u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 49u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 100u32, 56u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 63u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t_ok = InstructionTape::new();
+    let _ = tcb_push_row(&t_ok, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t_ok, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t_ok, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t_ok, OP_I32_GT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n5
+    let _ = tcb_push_row(&t_ok, OP_BRANCH, 5u32, 7u32, 0u32, 0u32, 0u32, 12u32); // n6
+    let _ = tcb_push_row(&t_ok, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t_ok, OP_I32_SUB, 2u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t_ok, OP_ARG_LINK, 8u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n9
+    let _ = tcb_push_row(&t_ok, OP_CALL, 100u32, 9u32, 0u32, 0u32, 0u32, TY_U32); // n10
+    let _ = tcb_push_row(&t_ok, OP_RETURN, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n11
+    let _ = tcb_push_row(&t_ok, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n12
+    let _ = tcb_push_row(&t_ok, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n13
     let ps_ok: Array<U32> = [
         100u32, 0u32, 1u32, 0u32,
-        0u32, POB_DECREASES, 0u32, 0u32, PSIDE_PARAM_TAG | 0u32, 7u32, 0u32, 0u32
+        0u32, POB_DECREASES, 0u32, 0u32, PSIDE_PARAM_TAG | 0u32, 2u32, 0u32, 0u32
     ];
     let ft_ok: Array<U32> = [
         PFACT_REL_LE, 0u32, U32_SIGN_BIT | 0u32, 0u32, 0u32, 0u32,
@@ -3680,35 +3463,31 @@ fn run_case_valid_and_forged_kcore_recur_measure(err: Words) -> U32 {
     if e_ok[2] != 1u32 || e_ok[4] != 1u32 { return 218u32; }
 
     // Forged (a): self-recursive call passes `n` unchanged (`r7` instead of `r49`) -> PCHK_ERR_BAD_MEASURE!
-    let t_same: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_GT_U, 7u32, 14u32, 0u32, 0u32, 0u32, TY_BOOL,
-        OP_BRANCH, 28u32, 42u32, 0u32, 0u32, 0u32, 77u32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_I32_SUB, 7u32, 21u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 7u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 100u32, 56u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 63u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t_same = InstructionTape::new();
+    let _ = tcb_push_row(&t_same, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t_same, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t_same, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t_same, OP_I32_GT_U, 2u32, 3u32, 0u32, 0u32, 0u32, TY_BOOL); // n5
+    let _ = tcb_push_row(&t_same, OP_BRANCH, 5u32, 7u32, 0u32, 0u32, 0u32, 12u32); // n6
+    let _ = tcb_push_row(&t_same, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n7
+    let _ = tcb_push_row(&t_same, OP_I32_SUB, 2u32, 4u32, 0u32, 0u32, 0u32, TY_U32); // n8
+    let _ = tcb_push_row(&t_same, OP_ARG_LINK, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n9
+    let _ = tcb_push_row(&t_same, OP_CALL, 100u32, 9u32, 0u32, 0u32, 0u32, TY_U32); // n10
+    let _ = tcb_push_row(&t_same, OP_RETURN, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n11
+    let _ = tcb_push_row(&t_same, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32); // n12
+    let _ = tcb_push_row(&t_same, OP_RETURN, 3u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n13
     if proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &t_same, &ps_ok, err) || err[0] != PCHK_ERR_BAD_MEASURE {
         return 219u32;
     }
 
     // Forged (b): unguarded `f(n - 1)` (no `n > 0` branch; underflows on `n == 0`) -> PCHK_ERR_BAD_MEASURE!
-    let t_unguarded: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_I32_SUB, 7u32, 14u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_ARG_LINK, 21u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 100u32, 28u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 35u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let t_unguarded = InstructionTape::new();
+    let _ = tcb_push_row(&t_unguarded, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n2
+    let _ = tcb_push_row(&t_unguarded, OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n3
+    let _ = tcb_push_row(&t_unguarded, OP_I32_SUB, 2u32, 3u32, 0u32, 0u32, 0u32, TY_U32); // n4
+    let _ = tcb_push_row(&t_unguarded, OP_ARG_LINK, 4u32, 0u32, 0u32, 0u32, 0u32, 0u32); // n5
+    let _ = tcb_push_row(&t_unguarded, OP_CALL, 100u32, 5u32, 0u32, 0u32, 0u32, TY_U32); // n6
+    let _ = tcb_push_row(&t_unguarded, OP_RETURN, 6u32, 0u32, 0u32, 0u32, 0u32, TY_U32); // n7
     if proof_check_tape_bound(&pt_ok, &ft_ok, 1u32, &t_unguarded, &ps_ok, err) || err[0] != PCHK_ERR_BAD_MEASURE {
         return 220u32;
     }
@@ -3716,9 +3495,9 @@ fn run_case_valid_and_forged_kcore_recur_measure(err: Words) -> U32 {
 }
 
 export fn main() -> U32 {
-    let tape: Array<U32> = [];
+    let tape = InstructionTape::new();
     let c42 = mk_const_tape(&tape, 42u32);
-    let atape: Array<U32> = [];
+    let atape = InstructionTape::new();
     let _ = mk_arith_tape(&atape);
     let err: Array<U32> = [0, 0];
     var r = run_case_valid(&tape, c42, &err); if r != 0 { return r; }
@@ -3884,12 +3663,7 @@ export fn main() -> U32 {
     )
     out_bin = tmp / "tcb_forged_proof_check"
     # Compile minimal 00_schema + proof_check + harness directly into a native binary
-    sources = [
-        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
-        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
-        str(ROOT / "self_host/20_midend/proof_check.dew"),
-        str(harness),
-    ]
+    sources = _TCB_PROOF_CHECK_SOURCES + [str(harness)]
     res = run([str(dew_cli), "build", "-o", str(out_bin)] + sources, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"TCB harness build failed:\n{res.stderr}")
@@ -3901,15 +3675,12 @@ export fn main() -> U32 {
     harness_p4.write_text(
         _TCB_HARNESS_PREAMBLE
         + """
-fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row(t: &InstructionTape, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    tcb_push_row(t, op, a, b, 0u32, 0u32, 0u32, ty)
 }
 
-fn mk_quant_tape(t: &Array<U32>) -> Unit {
-    // r7=const 0, r14=const 10, r21=param 60 (quant), r28=param 0 (host), r35=const 5, r42=param 56 (skolem)
-    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
+fn mk_quant_tape(t: &InstructionTape) -> Unit {
+    // n2=const 0, n3=const 10, n4=param 60 (quant), n5=param 0 (host), n6=const 5, n7=param 56 (skolem)
     let _ = push_row(t, OP_CONST, 0u32, 0u32, TY_U32);
     let _ = push_row(t, OP_CONST, 10u32, 0u32, TY_U32);
     let _ = push_row(t, OP_PARAM, 60u32, 0u32, TY_U32);
@@ -3918,56 +3689,53 @@ fn mk_quant_tape(t: &Array<U32>) -> Unit {
     let _ = push_row(t, OP_PARAM, 56u32, 0u32, TY_U32);
 }
 
-fn mk_arr_push_tape(t: &Array<U32>) -> Unit {
-    // r7=param 0 (arr), r14=arg(r7), r21=LEN(r14), r28=const 9, r35=arg(r7), r42=PUSH32(r35), r49=arg(r7), r56=LEN(r49)
-    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
+fn mk_arr_push_tape(t: &InstructionTape) -> Unit {
+    // n2=param 0 (arr), n3=arg(n2), n4=LEN(n3), n5=const 9, n6=arg(n2), n7=PUSH32(n6), n8=arg(n2), n9=LEN(n8)
+    let p0 = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let a0 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a0, TY_U32);
     let _ = push_row(t, OP_CONST, 9u32, 0u32, TY_U32);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 35u32, TY_UNIT);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 49u32, TY_U32);
+    let a1 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, a1, TY_UNIT);
+    let a2 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a2, TY_U32);
 }
 
-fn mk_arr_call_tape(t: &Array<U32>) -> Unit {
-    // r7=param 0 (arr), r14=arg(r7), r21=LEN(r14), r28=OP_CALL(0), r35=arg(r7), r42=LEN(r35)
-    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
+fn mk_arr_call_tape(t: &InstructionTape) -> Unit {
+    // n2=param 0 (arr), n3=arg(n2), n4=LEN(n3), n5=OP_CALL(0), n6=arg(n2), n7=LEN(n6)
+    let p0 = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let a0 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a0, TY_U32);
     let _ = push_row(t, OP_CALL, 0u32, 0u32, TY_UNIT);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 35u32, TY_U32);
+    let a1 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a1, TY_U32);
 }
 
-fn mk_arr_trunc_tape(t: &Array<U32>) -> Unit {
-    // r7=param 0 (arr), r14=arg(r7), r21=LEN(r14), r28=arg(r7), r35=TRUNCATE(r28), r42=arg(r7), r49=LEN(r42)
-    let _ = push_row(t, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, 28u32, TY_UNIT);
-    let _ = push_row(t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 42u32, TY_U32);
+fn mk_arr_trunc_tape(t: &InstructionTape) -> Unit {
+    // n2=param 0 (arr), n3=arg(n2), n4=LEN(n3), n5=arg(n2), n6=TRUNCATE(n5), n7=arg(n2), n8=LEN(n7)
+    let p0 = push_row(t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let a0 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a0, TY_U32);
+    let a1 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE, a1, TY_UNIT);
+    let a2 = push_row(t, OP_ARG_LINK, p0, 0u32, 0u32);
+    let _ = push_row(t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a2, TY_U32);
 }
 
 // 1. Valid PF_FORALL_INTRO + PF_FORALL_INST (bounded AND unbounded)
-fn run_p4_valid_forall_intro_inst(qt: Words, err: Words) -> U32 {
+fn run_p4_valid_forall_intro_inst(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
-    let f_fa_b = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
-    let f_c5 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
-    let f_rng = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
-    let f_inst_b = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, U32_MAX);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0u32, 0u32, U32_MAX);
+    let f_fa_b = mk_fact(&ft, PFACT_QUANT_FORALL, 2u32, 3u32, f_body, TY_U32);
+    let f_c5 = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 5u32, 5u32);
+    let f_rng = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, 9u32);
+    let f_inst_b = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, U32_MAX);
     let f_fa_u = mk_fact(&ft, PFACT_QUANT_FORALL, 0u32, 0u32, f_body, TY_U32);
-    let f_inst_u = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
+    let f_inst_u = mk_fact(&ft, PFACT_UINTERVAL, 5u32, 0u32, 0u32, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa_b, U32_MAX, f_body);
-    push_step(&pt, PF_CONST, f_c5, 35u32, U32_MAX);
+    push_step(&pt, PF_CONST, f_c5, 6u32, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_rng, f_c5, U32_MAX);
     push_step(&pt, PF_FORALL_INST, f_inst_b, f_fa_b, f_rng);
     push_step(&pt, PF_FORALL_INTRO, f_fa_u, U32_MAX, f_body);
@@ -3980,11 +3748,11 @@ fn run_p4_valid_forall_intro_inst(qt: Words, err: Words) -> U32 {
 }
 
 // 2. Forged PF_FORALL_INTRO with K_EXT body fact -> PCHK_ERR_BAD_QUANT
-fn run_p4_forged_forall_intro_kext_body(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_forall_intro_kext_body(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, 100u32);
-    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0u32, 0u32, 100u32);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 2u32, 3u32, f_body, TY_U32);
     // Tightened PF_ASSUME_PRE without POB_REQUIRES produces a valid K_EXT fact (not K_CORE).
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
@@ -3994,11 +3762,11 @@ fn run_p4_forged_forall_intro_kext_body(qt: Words, err: Words) -> U32 {
 }
 
 // 3. Forged PF_FORALL_INTRO over non-quantifier OP_PARAM(0) -> PCHK_ERR_BAD_QUANT
-fn run_p4_forged_forall_intro_non_quant_param(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_forall_intro_non_quant_param(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
-    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 5u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 2u32, 3u32, f_body, TY_U32);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
     if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 15u32; }
@@ -4007,16 +3775,16 @@ fn run_p4_forged_forall_intro_non_quant_param(qt: Words, err: Words) -> U32 {
 }
 
 // 4. Forged PF_FORALL_INST out-of-range witness -> PCHK_ERR_BAD_QUANT
-fn run_p4_forged_forall_inst_oob(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_forall_inst_oob(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
-    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
-    let f_c10 = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 10u32, 10u32);
-    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 14u32, 0u32, 0u32, U32_MAX);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 2u32, 3u32, f_body, TY_U32);
+    let f_c10 = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0u32, 10u32, 10u32);
+    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 3u32, 0u32, 0u32, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
-    push_step(&pt, PF_CONST, f_c10, 14u32, U32_MAX);
+    push_step(&pt, PF_CONST, f_c10, 3u32, U32_MAX);
     push_step(&pt, PF_FORALL_INST, f_inst, f_fa, f_c10);
     if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 17u32; }
     if err[0] != PCHK_ERR_BAD_QUANT { return 18u32; }
@@ -4024,17 +3792,17 @@ fn run_p4_forged_forall_inst_oob(qt: Words, err: Words) -> U32 {
 }
 
 // 5. Forged PF_FORALL_INST strengthening body bounds -> PCHK_ERR_BAD_QUANT
-fn run_p4_forged_forall_inst_strengthen(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_forall_inst_strengthen(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
-    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
-    let f_c5 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
-    let f_rng = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
-    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 50u32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 2u32, 3u32, f_body, TY_U32);
+    let f_c5 = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 5u32, 5u32);
+    let f_rng = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, 9u32);
+    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, 50u32);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
-    push_step(&pt, PF_CONST, f_c5, 35u32, U32_MAX);
+    push_step(&pt, PF_CONST, f_c5, 6u32, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_rng, f_c5, U32_MAX);
     push_step(&pt, PF_FORALL_INST, f_inst, f_fa, f_rng);
     if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 19u32; }
@@ -4043,14 +3811,14 @@ fn run_p4_forged_forall_inst_strengthen(qt: Words, err: Words) -> U32 {
 }
 
 // 6. Valid PF_EXISTS_INTRO + PF_EXISTS_ELIM into Skolem OP_PARAM(56)
-fn run_p4_valid_exists_intro_elim(qt: Words, err: Words) -> U32 {
+fn run_p4_valid_exists_intro_elim(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
-    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_body, TY_U32);
-    let f_sk = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 0u32, 9u32);
-    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 5u32, 5u32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, 9u32);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 2u32, 3u32, f_body, TY_U32);
+    let f_sk = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0u32, 0u32, 9u32);
+    push_step(&pt, PF_CONST, f_w, 6u32, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_body, f_w, U32_MAX);
     push_step(&pt, PF_EXISTS_INTRO, f_ex, f_w, f_body);
     push_step(&pt, PF_EXISTS_ELIM, f_sk, f_ex, U32_MAX);
@@ -4061,13 +3829,13 @@ fn run_p4_valid_exists_intro_elim(qt: Words, err: Words) -> U32 {
 }
 
 // 7. Forged PF_EXISTS_INTRO mismatched witness rows between a1 and a2 -> PCHK_ERR_BAD_QUANT
-fn run_p4_forged_exists_intro_mismatch(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_exists_intro_mismatch(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
-    let f_other = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
-    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_other, TY_U32);
-    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 5u32, 5u32);
+    let f_other = mk_fact(&ft, PFACT_UINTERVAL, 5u32, 0u32, 0u32, U32_MAX);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 2u32, 3u32, f_other, TY_U32);
+    push_step(&pt, PF_CONST, f_w, 6u32, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f_other, U32_MAX, U32_MAX);
     push_step(&pt, PF_EXISTS_INTRO, f_ex, f_w, f_other);
     if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 23u32; }
@@ -4076,14 +3844,14 @@ fn run_p4_forged_exists_intro_mismatch(qt: Words, err: Words) -> U32 {
 }
 
 // 8. Forged PF_EXISTS_ELIM targeting non-Skolem OP_PARAM(0) -> PCHK_ERR_BAD_QUANT
-fn run_p4_forged_exists_elim_non_skolem(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_exists_elim_non_skolem(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
-    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_body, TY_U32);
-    let f_bad_sk = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, 9u32);
-    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 5u32, 5u32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, 9u32);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 2u32, 3u32, f_body, TY_U32);
+    let f_bad_sk = mk_fact(&ft, PFACT_UINTERVAL, 5u32, 0u32, 0u32, 9u32);
+    push_step(&pt, PF_CONST, f_w, 6u32, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_body, f_w, U32_MAX);
     push_step(&pt, PF_EXISTS_INTRO, f_ex, f_w, f_body);
     push_step(&pt, PF_EXISTS_ELIM, f_bad_sk, f_ex, U32_MAX);
@@ -4093,17 +3861,17 @@ fn run_p4_forged_exists_elim_non_skolem(qt: Words, err: Words) -> U32 {
 }
 
 // 9. Valid PF_OLD_SNAP (scalar OP_PARAM identity AND entry SVC_ARRAY_LEN32 with exact 1 push)
-fn run_p4_valid_old_snap(qt: Words, ap: Words, err: Words) -> U32 {
+fn run_p4_valid_old_snap(qt: &InstructionTape, ap: &InstructionTape, err: Words) -> U32 {
     let ft0: Array<U32> = [];
     let pt0: Array<U32> = [];
-    let f_s = mk_fact(&ft0, PFACT_OLD_SNAP, 28u32, 28u32, 0u32, 0u32);
+    let f_s = mk_fact(&ft0, PFACT_OLD_SNAP, 5u32, 5u32, 0u32, 0u32);
     push_step(&pt0, PF_OLD_SNAP, f_s, U32_MAX, U32_MAX);
     push_step(&pt0, PF_DISCHARGE, 0u32, f_s, U32_MAX);
     if !proof_check_tape(&pt0, &ft0, 1u32, qt, err) || err[0] != PCHK_OK { return 27u32; }
 
     let ft1: Array<U32> = [];
     let pt1: Array<U32> = [];
-    let f_a = mk_fact(&ft1, PFACT_OLD_SNAP, 56u32, 21u32, 1u32, 1u32);
+    let f_a = mk_fact(&ft1, PFACT_OLD_SNAP, 9u32, 4u32, 1u32, 1u32);
     push_step(&pt1, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
     push_step(&pt1, PF_DISCHARGE, 0u32, f_a, U32_MAX);
     if !proof_check_tape(&pt1, &ft1, 1u32, ap, err) || err[0] != PCHK_OK { return 28u32; }
@@ -4111,10 +3879,10 @@ fn run_p4_valid_old_snap(qt: Words, ap: Words, err: Words) -> U32 {
 }
 
 // 10. Forged PF_OLD_SNAP claiming 0 delta after SVC_ARRAY_PUSH32 -> PCHK_ERR_BAD_OLD_SNAP
-fn run_p4_forged_old_snap_zero_after_push(ap: Words, err: Words) -> U32 {
+fn run_p4_forged_old_snap_zero_after_push(ap: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 56u32, 21u32, 0u32, 0u32);
+    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 9u32, 4u32, 0u32, 0u32);
     push_step(&pt, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, ap, err) { return 29u32; }
     if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 30u32; }
@@ -4122,32 +3890,32 @@ fn run_p4_forged_old_snap_zero_after_push(ap: Words, err: Words) -> U32 {
 }
 
 // 11. Forged PF_OLD_SNAP with intervening OP_CALL / SVC_ARRAY_TRUNCATE -> PCHK_ERR_BAD_OLD_SNAP
-fn run_p4_forged_old_snap_call_and_trunc(ac: Words, at: Words, err: Words) -> U32 {
+fn run_p4_forged_old_snap_call_and_trunc(ac: &InstructionTape, at: &InstructionTape, err: Words) -> U32 {
     let ft0: Array<U32> = [];
     let pt0: Array<U32> = [];
-    let f0 = mk_fact(&ft0, PFACT_OLD_SNAP, 42u32, 21u32, 0u32, 0u32);
+    let f0 = mk_fact(&ft0, PFACT_OLD_SNAP, 7u32, 4u32, 0u32, 0u32);
     push_step(&pt0, PF_OLD_SNAP, f0, U32_MAX, U32_MAX);
     if proof_check_tape(&pt0, &ft0, 0u32, ac, err) || err[0] != PCHK_ERR_BAD_OLD_SNAP { return 31u32; }
 
     let ft1: Array<U32> = [];
     let pt1: Array<U32> = [];
-    let f1 = mk_fact(&ft1, PFACT_OLD_SNAP, 49u32, 21u32, 0u32, 0u32);
+    let f1 = mk_fact(&ft1, PFACT_OLD_SNAP, 8u32, 4u32, 0u32, 0u32);
     push_step(&pt1, PF_OLD_SNAP, f1, U32_MAX, U32_MAX);
     if proof_check_tape(&pt1, &ft1, 0u32, at, err) || err[0] != PCHK_ERR_BAD_OLD_SNAP { return 32u32; }
     0u32
 }
 
 // 12. Forged PF_OLD_SNAP with min_delta > max_delta (PCHK_ERR_MALFORMED_FACT) OR non-entry entry_row (PCHK_ERR_BAD_OLD_SNAP)
-fn run_p4_forged_old_snap_bad_bounds_and_nonentry(ap: Words, err: Words) -> U32 {
+fn run_p4_forged_old_snap_bad_bounds_and_nonentry(ap: &InstructionTape, err: Words) -> U32 {
     let ft0: Array<U32> = [];
     let pt0: Array<U32> = [];
-    let f0 = mk_fact(&ft0, PFACT_OLD_SNAP, 56u32, 21u32, 2u32, 1u32);
+    let f0 = mk_fact(&ft0, PFACT_OLD_SNAP, 9u32, 4u32, 2u32, 1u32);
     push_step(&pt0, PF_OLD_SNAP, f0, U32_MAX, U32_MAX);
     if proof_check_tape(&pt0, &ft0, 0u32, ap, err) || err[0] != PCHK_ERR_MALFORMED_FACT { return 33u32; }
 
     let ft1: Array<U32> = [];
     let pt1: Array<U32> = [];
-    let f1 = mk_fact(&ft1, PFACT_OLD_SNAP, 56u32, 56u32, 0u32, 0u32);
+    let f1 = mk_fact(&ft1, PFACT_OLD_SNAP, 9u32, 9u32, 0u32, 0u32);
     push_step(&pt1, PF_OLD_SNAP, f1, U32_MAX, U32_MAX);
     if proof_check_tape(&pt1, &ft1, 0u32, ap, err) || err[0] != PCHK_ERR_BAD_OLD_SNAP { return 34u32; }
     0u32
@@ -4159,28 +3927,25 @@ fn mk_fact_fl(ft: &Array<U32>, k: U32, tgt: U32, aux: U32, lo: U32, hi: U32, fl:
     id
 }
 
-fn push_branch(t: &Array<U32>, cond: U32, yes_blk: U32, no_blk: U32) -> U32 {
-    let r = t.length;
-    t.push(OP_BRANCH); t.push(cond); t.push(yes_blk); t.push(0u32); t.push(0u32); t.push(0u32); t.push(no_blk);
-    r
+fn push_branch(t: &InstructionTape, cond: U32, yes_blk: U32, no_blk: U32) -> U32 {
+    tcb_push_row(t, OP_BRANCH, cond, yes_blk, 0u32, 0u32, 0u32, no_blk)
 }
 
 // 13. Forged PF_BRANCH_REFINE on quantifier OP_PARAM(60) -> PF_FORALL_INTRO
 fn run_p4_forged_branch_refine_q_forall(err: Words) -> U32 {
-    let bt: Array<U32> = [];
-    let _ = push_row(&bt, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(&bt, OP_CONST, 0u32, 0u32, TY_U32);
-    let _ = push_row(&bt, OP_CONST, 10u32, 0u32, TY_U32);
-    let _ = push_row(&bt, OP_PARAM, 60u32, 0u32, TY_U32);
-    let _ = push_row(&bt, OP_I32_LT_U, 21u32, 14u32, TY_BOOL);
-    let _ = push_branch(&bt, 28u32, 42u32, 49u32);
+    let bt = InstructionTape::new();
+    let c0 = push_row(&bt, OP_CONST, 0u32, 0u32, TY_U32);
+    let c10 = push_row(&bt, OP_CONST, 10u32, 0u32, TY_U32);
+    let q = push_row(&bt, OP_PARAM, 60u32, 0u32, TY_U32);
+    let cmp = push_row(&bt, OP_I32_LT_U, q, c10, TY_BOOL);
+    let br = push_branch(&bt, cmp, 7u32, 8u32);
     let _ = push_row(&bt, OP_BLOCK, 0u32, 0u32, 0u32);
     let _ = push_row(&bt, OP_BLOCK, 0u32, 0u32, 0u32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_br = mk_fact_fl(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, 9u32, PFACT_SCOPE_ROW);
-    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_br, TY_U32);
-    push_step(&pt, PF_BRANCH_REFINE, f_br, U32_MAX, 35u32 | U32_SIGN_BIT);
+    let f_br = mk_fact_fl(&ft, PFACT_UINTERVAL, q, 0u32, 0u32, 9u32, PFACT_SCOPE_ROW);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, c0, c10, f_br, TY_U32);
+    push_step(&pt, PF_BRANCH_REFINE, f_br, U32_MAX, br | U32_SIGN_BIT);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_br);
     if proof_check_tape(&pt, &ft, 0u32, &bt, err) { return 35u32; }
     if err[0] != PCHK_ERR_BAD_BRANCH && err[0] != PCHK_ERR_BAD_QUANT { return 36u32; }
@@ -4188,11 +3953,11 @@ fn run_p4_forged_branch_refine_q_forall(err: Words) -> U32 {
 }
 
 // 14. Forged PFACT_SCOPE_ROW PF_FORALL_INTRO
-fn run_p4_forged_scoped_forall_intro(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_scoped_forall_intro(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
-    let f_fa = mk_fact_fl(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32, PFACT_SCOPE_ROW);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 4u32, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact_fl(&ft, PFACT_QUANT_FORALL, 2u32, 3u32, f_body, TY_U32, PFACT_SCOPE_ROW);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
     if proof_check_tape(&pt, &ft, 0u32, qt, err) { return 37u32; }
@@ -4201,17 +3966,17 @@ fn run_p4_forged_scoped_forall_intro(qt: Words, err: Words) -> U32 {
 }
 
 // 15. Forged duplicate PF_EXISTS_ELIM reusing OP_PARAM(56) for two distinct PFACT_QUANT_EXISTS
-fn run_p4_forged_dup_skolem_elim(qt: Words, err: Words) -> U32 {
+fn run_p4_forged_dup_skolem_elim(qt: &InstructionTape, err: Words) -> U32 {
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 5u32, 5u32);
-    let f_b1 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, 9u32);
-    let f_ex1 = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_b1, TY_U32);
-    let f_b2 = mk_fact(&ft, PFACT_UINTERVAL, 35u32, 0u32, 0u32, U32_MAX);
-    let f_ex2 = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_b2, TY_U32);
-    let f_sk1 = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 0u32, 9u32);
-    let f_sk2 = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 0u32, U32_MAX);
-    push_step(&pt, PF_CONST, f_w, 35u32, U32_MAX);
+    let f_w = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 5u32, 5u32);
+    let f_b1 = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, 9u32);
+    let f_ex1 = mk_fact(&ft, PFACT_QUANT_EXISTS, 2u32, 3u32, f_b1, TY_U32);
+    let f_b2 = mk_fact(&ft, PFACT_UINTERVAL, 6u32, 0u32, 0u32, U32_MAX);
+    let f_ex2 = mk_fact(&ft, PFACT_QUANT_EXISTS, 2u32, 3u32, f_b2, TY_U32);
+    let f_sk1 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0u32, 0u32, 9u32);
+    let f_sk2 = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
+    push_step(&pt, PF_CONST, f_w, 6u32, U32_MAX);
     push_step(&pt, PF_WEAKEN, f_b1, f_w, U32_MAX);
     push_step(&pt, PF_EXISTS_INTRO, f_ex1, f_w, f_b1);
     push_step(&pt, PF_WEAKEN, f_b2, f_w, U32_MAX);
@@ -4225,19 +3990,18 @@ fn run_p4_forged_dup_skolem_elim(qt: Words, err: Words) -> U32 {
 
 // 16. Forged PF_OLD_SNAP across aliasing param push (xs, ys with PUSH32(ys))
 fn run_p4_forged_old_cross_param_alias(err: Words) -> U32 {
-    let xt: Array<U32> = [];
-    let _ = push_row(&xt, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(&xt, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(&xt, OP_PARAM, 1u32, 0u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(&xt, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 21u32, TY_U32);
-    let _ = push_row(&xt, OP_ARG_LINK, 14u32, 0u32, 0u32);
-    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 35u32, TY_UNIT);
-    let _ = push_row(&xt, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 49u32, TY_U32);
+    let xt = InstructionTape::new();
+    let xs = push_row(&xt, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let ys = push_row(&xt, OP_PARAM, 1u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let a0 = push_row(&xt, OP_ARG_LINK, xs, 0u32, 0u32);
+    let l0 = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a0, TY_U32);
+    let a1 = push_row(&xt, OP_ARG_LINK, ys, 0u32, 0u32);
+    let _ = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, a1, TY_UNIT);
+    let a2 = push_row(&xt, OP_ARG_LINK, xs, 0u32, 0u32);
+    let l1 = push_row(&xt, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a2, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 56u32, 28u32, 0u32, 0u32);
+    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, l1, l0, 0u32, 0u32);
     push_step(&pt, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, &xt, err) { return 41u32; }
     if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 42u32; }
@@ -4246,19 +4010,18 @@ fn run_p4_forged_old_cross_param_alias(err: Words) -> U32 {
 
 // 17. Forged PF_OLD_SNAP across OP_PHI(xs, xs) push alias
 fn run_p4_forged_old_phi_alias(err: Words) -> U32 {
-    let pt_t: Array<U32> = [];
-    let _ = push_row(&pt_t, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(&pt_t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(&pt_t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 14u32, TY_U32);
-    let _ = push_row(&pt_t, OP_PHI, 7u32, 7u32, TY_ARRAY_BASE + 1u32);
-    let _ = push_row(&pt_t, OP_ARG_LINK, 28u32, 0u32, 0u32);
-    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, 35u32, TY_UNIT);
-    let _ = push_row(&pt_t, OP_ARG_LINK, 7u32, 0u32, 0u32);
-    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, 49u32, TY_U32);
+    let pt_t = InstructionTape::new();
+    let xs = push_row(&pt_t, OP_PARAM, 0u32, 0u32, TY_ARRAY_BASE + 1u32);
+    let a0 = push_row(&pt_t, OP_ARG_LINK, xs, 0u32, 0u32);
+    let l0 = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a0, TY_U32);
+    let phi = push_row(&pt_t, OP_PHI, xs, xs, TY_ARRAY_BASE + 1u32);
+    let a1 = push_row(&pt_t, OP_ARG_LINK, phi, 0u32, 0u32);
+    let _ = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_PUSH32, a1, TY_UNIT);
+    let a2 = push_row(&pt_t, OP_ARG_LINK, xs, 0u32, 0u32);
+    let l1 = push_row(&pt_t, OP_RUNTIME_CALL, SVC_ARRAY_LEN32, a2, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, 56u32, 21u32, 0u32, 0u32);
+    let f_a = mk_fact(&ft, PFACT_OLD_SNAP, l1, l0, 0u32, 0u32);
     push_step(&pt, PF_OLD_SNAP, f_a, U32_MAX, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, &pt_t, err) { return 43u32; }
     if err[0] != PCHK_ERR_BAD_OLD_SNAP { return 44u32; }
@@ -4267,18 +4030,17 @@ fn run_p4_forged_old_phi_alias(err: Words) -> U32 {
 
 // 18. Forged PF_FORALL_INST passing K_CORE PFACT_SINTERVAL witness for unsigned TY_U32
 fn run_p4_forged_forall_inst_signed_on_u32(err: Words) -> U32 {
-    let st: Array<U32> = [];
-    let _ = push_row(&st, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(&st, OP_CONST, 0u32, 0u32, TY_U32);
-    let _ = push_row(&st, OP_CONST, 10u32, 0u32, TY_U32);
-    let _ = push_row(&st, OP_PARAM, 60u32, 0u32, TY_U32);
-    let _ = push_row(&st, OP_PARAM, 0u32, 0u32, TY_I32);
+    let st = InstructionTape::new();
+    let c0 = push_row(&st, OP_CONST, 0u32, 0u32, TY_U32);
+    let c10 = push_row(&st, OP_CONST, 10u32, 0u32, TY_U32);
+    let q = push_row(&st, OP_PARAM, 60u32, 0u32, TY_U32);
+    let p0 = push_row(&st, OP_PARAM, 0u32, 0u32, TY_I32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
-    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, 7u32, 14u32, f_body, TY_U32);
-    let f_srng = mk_fact(&ft, PFACT_SINTERVAL, 28u32, 0u32, U32_SIGN_BIT, 0x7FFF_FFFFu32);
-    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, 28u32, 0u32, 0u32, U32_MAX);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, q, 0u32, 0u32, U32_MAX);
+    let f_fa = mk_fact(&ft, PFACT_QUANT_FORALL, c0, c10, f_body, TY_U32);
+    let f_srng = mk_fact(&ft, PFACT_SINTERVAL, p0, 0u32, U32_SIGN_BIT, 0x7FFF_FFFFu32);
+    let f_inst = mk_fact(&ft, PFACT_UINTERVAL, p0, 0u32, 0u32, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_FORALL_INTRO, f_fa, U32_MAX, f_body);
     push_step(&pt, PF_ASSUME_PRE, f_srng, U32_MAX, U32_MAX);
@@ -4290,19 +4052,18 @@ fn run_p4_forged_forall_inst_signed_on_u32(err: Words) -> U32 {
 
 // 19. Forged Mode 2 PF_EXISTS_ELIM with empty range (lo >= hi)
 fn run_p4_forged_exists_elim_empty_range(err: Words) -> U32 {
-    let et: Array<U32> = [];
-    let _ = push_row(&et, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(&et, OP_CONST, 10u32, 0u32, TY_U32);
-    let _ = push_row(&et, OP_CONST, 5u32, 0u32, TY_U32);
-    let _ = push_row(&et, OP_PARAM, 60u32, 0u32, TY_U32);
+    let et = InstructionTape::new();
+    let c10 = push_row(&et, OP_CONST, 10u32, 0u32, TY_U32);
+    let c5 = push_row(&et, OP_CONST, 5u32, 0u32, TY_U32);
+    let q = push_row(&et, OP_PARAM, 60u32, 0u32, TY_U32);
     let _ = push_row(&et, OP_PARAM, 0u32, 0u32, TY_U32);
     let _ = push_row(&et, OP_CONST, 5u32, 0u32, TY_U32);
-    let _ = push_row(&et, OP_PARAM, 56u32, 0u32, TY_U32);
+    let sk = push_row(&et, OP_PARAM, 56u32, 0u32, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_body = mk_fact(&ft, PFACT_UINTERVAL, 21u32, 0u32, 0u32, U32_MAX);
-    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, 7u32, 14u32, f_body, TY_U32);
-    let f_sk = mk_fact(&ft, PFACT_UINTERVAL, 42u32, 0u32, 5u32, 10u32);
+    let f_body = mk_fact(&ft, PFACT_UINTERVAL, q, 0u32, 0u32, U32_MAX);
+    let f_ex = mk_fact(&ft, PFACT_QUANT_EXISTS, c10, c5, f_body, TY_U32);
+    let f_sk = mk_fact(&ft, PFACT_UINTERVAL, sk, 0u32, 5u32, 10u32);
     push_step(&pt, PF_ASSUME_PRE, f_body, U32_MAX, U32_MAX);
     push_step(&pt, PF_ASSUME_PRE, f_ex, U32_MAX, U32_MAX);
     push_step(&pt, PF_EXISTS_ELIM, f_sk, f_ex, U32_MAX);
@@ -4313,15 +4074,14 @@ fn run_p4_forged_exists_elim_empty_range(err: Words) -> U32 {
 
 // 20. Forged PF_OLD_SNAP Case 1b OP_I32_ADD with overflowing ehi (no-wrap violation)
 fn run_p4_forged_old_add_wrap(err: Words) -> U32 {
-    let wt: Array<U32> = [];
-    let _ = push_row(&wt, 0u32, 0u32, 0u32, 0u32);
-    let _ = push_row(&wt, OP_PARAM, 0u32, 0u32, TY_U32);
-    let _ = push_row(&wt, OP_CONST, 10u32, 0u32, TY_U32);
-    let _ = push_row(&wt, OP_I32_ADD, 7u32, 14u32, TY_U32);
+    let wt = InstructionTape::new();
+    let p0 = push_row(&wt, OP_PARAM, 0u32, 0u32, TY_U32);
+    let c10 = push_row(&wt, OP_CONST, 10u32, 0u32, TY_U32);
+    let add = push_row(&wt, OP_I32_ADD, p0, c10, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f_e = mk_fact(&ft, PFACT_UINTERVAL, 7u32, 0u32, 0u32, U32_MAX);
-    let f_old = mk_fact(&ft, PFACT_OLD_SNAP, 21u32, 7u32, 10u32, 10u32);
+    let f_e = mk_fact(&ft, PFACT_UINTERVAL, p0, 0u32, 0u32, U32_MAX);
+    let f_old = mk_fact(&ft, PFACT_OLD_SNAP, add, p0, 10u32, 10u32);
     push_step(&pt, PF_ASSUME_PRE, f_e, U32_MAX, U32_MAX);
     push_step(&pt, PF_OLD_SNAP, f_old, f_e, U32_MAX);
     if proof_check_tape(&pt, &ft, 0u32, &wt, err) { return 49u32; }
@@ -4330,10 +4090,10 @@ fn run_p4_forged_old_add_wrap(err: Words) -> U32 {
 }
 
 export fn main() -> U32 {
-    let qt: Array<U32> = []; mk_quant_tape(&qt);
-    let ap: Array<U32> = []; mk_arr_push_tape(&ap);
-    let ac: Array<U32> = []; mk_arr_call_tape(&ac);
-    let at: Array<U32> = []; mk_arr_trunc_tape(&at);
+    let qt = InstructionTape::new(); mk_quant_tape(&qt);
+    let ap = InstructionTape::new(); mk_arr_push_tape(&ap);
+    let ac = InstructionTape::new(); mk_arr_call_tape(&ac);
+    let at = InstructionTape::new(); mk_arr_trunc_tape(&at);
     let err: Array<U32> = [0u32, 0u32];
     var r = run_p4_valid_forall_intro_inst(&qt, &err); if r != 0u32 { return r; }
     r = run_p4_forged_forall_intro_kext_body(&qt, &err); if r != 0u32 { return r; }
@@ -4360,12 +4120,7 @@ export fn main() -> U32 {
 """
     )
     out_p4 = tmp / "tcb_forged_phase4"
-    sources_p4 = [
-        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
-        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
-        str(ROOT / "self_host/20_midend/proof_check.dew"),
-        str(harness_p4),
-    ]
+    sources_p4 = _TCB_PROOF_CHECK_SOURCES + [str(harness_p4)]
     res_p4 = run([str(dew_cli), "build", "-o", str(out_p4)] + sources_p4, check=False)
     if res_p4.returncode != 0:
         raise RuntimeError(f"Phase 4 TCB harness build failed:\n{res_p4.stderr}")
@@ -4378,23 +4133,18 @@ export fn main() -> U32 {
     harness_p5.write_text(
         _TCB_HARNESS_PREAMBLE
         + """
-fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row(t: &InstructionTape, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    tcb_push_row(t, op, a, b, 0u32, 0u32, 0u32, ty)
 }
 
-fn push_row4(t: &Array<U32>, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(op); t.push(a); t.push(b); t.push(c); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row4(t: &InstructionTape, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    tcb_push_row(t, op, a, b, c, 0u32, 0u32, ty)
 }
 
 // 1. Valid PF_LINEAR_CERT Mode A: x + c == c + x => x == x (MathInt)
 //    Derives the premise via genuine K_CORE PF_RING_CERT (add commutativity).
 fn run_p5_valid_linear_cancel(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let c = push_row4(&t, OP_MATH_CONST, 5u32, 0u32, 0u32, TY_MATH_INT);
     let xc = push_row(&t, OP_MATH_ADD, x, c, TY_MATH_INT);
@@ -4412,8 +4162,7 @@ fn run_p5_valid_linear_cancel(err: Words) -> U32 {
 
 // 2. Valid PF_LINEAR_CERT Mode B: x < y => x + c < y + c (MathInt + U32 with K_CORE PFACT_NO_WRAP)
 fn run_p5_valid_linear_monotone_math(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row4(&t, OP_MATH_CONST, 2u32, 0u32, 0u32, TY_MATH_INT);
     let y = push_row4(&t, OP_MATH_CONST, 5u32, 0u32, 0u32, TY_MATH_INT);
     let c = push_row4(&t, OP_MATH_CONST, 3u32, 0u32, 0u32, TY_MATH_INT);
@@ -4448,8 +4197,7 @@ fn run_p5_valid_linear_monotone_math(err: Words) -> U32 {
 
 // 3. Valid PF_LINEAR_CERT Modes C & D: sum + positive scaling (MathInt)
 fn run_p5_valid_linear_sum_and_scale(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x1 = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_INT);
     let y1 = push_row4(&t, OP_MATH_CONST, 4u32, 0u32, 0u32, TY_MATH_INT);
     let x2 = push_row4(&t, OP_MATH_CONST, 3u32, 0u32, 0u32, TY_MATH_INT);
@@ -4475,8 +4223,7 @@ fn run_p5_valid_linear_sum_and_scale(err: Words) -> U32 {
 
 // 4. Forged PF_LINEAR_CERT with K_EXT premise -> PCHK_ERR_BAD_LINEAR
 fn run_p5_forged_linear_kext_premise(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let c = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_INT);
@@ -4496,8 +4243,7 @@ fn run_p5_forged_linear_kext_premise(err: Words) -> U32 {
 //    Derives K_CORE PFACT_REL_LT(2, 5) via PF_CONST + PF_REL_INTRO so the reject is specifically
 //    for the missing PFACT_NO_WRAP premise (not an early K_EXT rejection).
 fn run_p5_forged_linear_u32_add_no_nowrap(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_CONST, 2u32, 0u32, TY_U32);
     let y = push_row(&t, OP_CONST, 5u32, 0u32, TY_U32);
     let c = push_row(&t, OP_CONST, 1u32, 0u32, TY_U32);
@@ -4519,8 +4265,7 @@ fn run_p5_forged_linear_u32_add_no_nowrap(err: Words) -> U32 {
 
 // 6. Forged PF_LINEAR_CERT scaling by 0 for strict LT -> PCHK_ERR_BAD_LINEAR
 fn run_p5_forged_linear_scale_zero_lt(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_INT);
     let y = push_row4(&t, OP_MATH_CONST, 2u32, 0u32, 0u32, TY_MATH_INT);
     let c0 = push_row4(&t, OP_MATH_CONST, 0u32, 0u32, 0u32, TY_MATH_INT);
@@ -4538,8 +4283,7 @@ fn run_p5_forged_linear_scale_zero_lt(err: Words) -> U32 {
 
 // 7. Forged PF_LINEAR_CERT scaling by -1 for LE -> PCHK_ERR_BAD_LINEAR
 fn run_p5_forged_linear_scale_neg_le(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_INT);
     let y = push_row4(&t, OP_MATH_CONST, 2u32, 0u32, 0u32, TY_MATH_INT);
     let cn1 = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 1u32, TY_MATH_INT);
@@ -4557,8 +4301,7 @@ fn run_p5_forged_linear_scale_neg_le(err: Words) -> U32 {
 
 // 8. Valid PF_RING_CERT on MathInt, U32, and U64
 fn run_p5_valid_ring_math_and_u32(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_INT);
@@ -4589,8 +4332,7 @@ fn run_p5_valid_ring_math_and_u32(err: Words) -> U32 {
 
 // 9. Forged PF_RING_CERT non-identity (a + b == a * b) -> PCHK_ERR_BAD_RING
 fn run_p5_forged_ring_non_identity(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let add_ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_INT);
@@ -4605,8 +4347,7 @@ fn run_p5_forged_ring_non_identity(err: Words) -> U32 {
 
 // 10. Forged PF_RING_CERT wrong-width op (OP_I32_ADD on TY_U64) -> PCHK_ERR_BAD_RING
 fn run_p5_forged_ring_wrong_width_op(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
     let ab = push_row(&t, OP_I32_ADD, a, b, TY_U64);
@@ -4621,8 +4362,7 @@ fn run_p5_forged_ring_wrong_width_op(err: Words) -> U32 {
 
 // 11. Forged PF_RING_CERT subtraction on TY_MATH_NAT -> PCHK_ERR_BAD_RING
 fn run_p5_forged_ring_mathnat_sub(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
     let sub_xy = push_row(&t, OP_MATH_SUB, x, y, TY_MATH_NAT);
@@ -4637,8 +4377,7 @@ fn run_p5_forged_ring_mathnat_sub(err: Words) -> U32 {
 
 // 12. Valid PF_BITVEC_CERT identities + ordering + known-bits transfer
 fn run_p5_valid_bitvec_eq_and_le(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U32);
     let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U32);
     let xy = push_row(&t, OP_I32_XOR, x, y, TY_U32);
@@ -4688,8 +4427,7 @@ fn run_p5_valid_bitvec_eq_and_le(err: Words) -> U32 {
 
 // 13. Forged PF_BITVEC_CERT non-identity (x & y == x | y) -> PCHK_ERR_BAD_BITVEC
 fn run_p5_forged_bitvec_non_identity(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U32);
     let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U32);
     let a = push_row(&t, OP_I32_AND, x, y, TY_U32);
@@ -4704,8 +4442,7 @@ fn run_p5_forged_bitvec_non_identity(err: Words) -> U32 {
 
 // 14. Forged PF_BITVEC_CERT signed I32 (x & y) <= x -> PCHK_ERR_BAD_BITVEC
 fn run_p5_forged_bitvec_signed_and_le(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I32);
     let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_I32);
     let a = push_row(&t, OP_I32_AND, x, y, TY_I32);
@@ -4719,8 +4456,7 @@ fn run_p5_forged_bitvec_signed_and_le(err: Words) -> U32 {
 
 // 15. Forged PF_BITVEC_CERT OOB shift (k = 32 on U32) -> PCHK_ERR_BAD_BITVEC
 fn run_p5_forged_bitvec_oob_shift(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U32);
     let c32 = push_row(&t, OP_CONST, 32u32, 0u32, TY_U32);
     let c0 = push_row(&t, OP_CONST, 0u32, 0u32, TY_U32);
@@ -4737,8 +4473,7 @@ fn run_p5_forged_bitvec_oob_shift(err: Words) -> U32 {
 
 // 16. Forged PF_BITVEC_CERT contradicting PFACT_KNOWN_BITS -> PCHK_ERR_BAD_BITVEC or PCHK_ERR_MALFORMED_FACT
 fn run_p5_forged_bitvec_known_bits_contradict(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 0x10u32, 0u32, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -4751,8 +4486,7 @@ fn run_p5_forged_bitvec_known_bits_contradict(err: Words) -> U32 {
 
 // 17. Forged PF_BITVEC_CERT wrong known-bit (k0=0x10 on const 0x10) -> PCHK_ERR_BAD_BITVEC
 fn run_p5_forged_bitvec_known_bits_wrong_bit(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 0x10u32, 0u32, TY_U32);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -4767,8 +4501,7 @@ fn run_p5_valid_math_axioms(err: Words) -> U32 {
     let seq_ty = TY_MATH_SEQ_BASE + 1u32;
     let set_ty = TY_MATH_SET_BASE + 1u32;
     let map_ty = TY_MATH_MAP_BASE + 1u32;
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let n = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let mc0 = push_row4(&t, OP_MATH_CONST, 0u32, 0u32, 0u32, TY_MATH_NAT);
     let mc1 = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_NAT);
@@ -4845,8 +4578,7 @@ fn run_p5_valid_math_axioms(err: Words) -> U32 {
 
 // 19. Forged PF_MATH_AXIOM PFACT_MATH_NONNEG on negative const (sign=1) -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_nonneg_neg_const(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let neg1 = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 1u32, TY_MATH_INT);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -4858,8 +4590,7 @@ fn run_p5_forged_math_nonneg_neg_const(err: Words) -> U32 {
 
 // 20. Forged PF_MATH_AXIOM PFACT_MATH_NONNEG on TY_MATH_INT param -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_nonneg_math_int_param(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -4872,8 +4603,7 @@ fn run_p5_forged_math_nonneg_math_int_param(err: Words) -> U32 {
 // 21. Forged PF_MATH_AXIOM Map::get(Map::set(m, k1, v), k2) == Map::get(m, k2) without k1 != k2 -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_map_get_no_ne(err: Words) -> U32 {
     let map_ty = TY_MATH_MAP_BASE + 1u32;
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let m = push_row(&t, OP_PARAM, 0u32, 0u32, map_ty);
     let k1 = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U32);
     let k2 = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U32);
@@ -4892,8 +4622,7 @@ fn run_p5_forged_math_map_get_no_ne(err: Words) -> U32 {
 // 22. Forged PF_MATH_AXIOM Seq::get(Seq::push(s, v), i) == Seq::get(s, i) without i < s.len() -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_seq_get_no_lt(err: Words) -> U32 {
     let seq_ty = TY_MATH_SEQ_BASE + 1u32;
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let s = push_row(&t, OP_PARAM, 0u32, 0u32, seq_ty);
     let v = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U32);
     let i = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_NAT);
@@ -4911,8 +4640,7 @@ fn run_p5_forged_math_seq_get_no_lt(err: Words) -> U32 {
 // 23. Forged PF_MATH_AXIOM Set::remove(s, x).contains(x) == true -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_set_remove_true(err: Words) -> U32 {
     let set_ty = TY_MATH_SET_BASE + 1u32;
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let s = push_row(&t, OP_PARAM, 0u32, 0u32, set_ty);
     let x = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U32);
     let sr = push_row(&t, OP_SET_REMOVE, s, x, set_ty);
@@ -4927,8 +4655,7 @@ fn run_p5_forged_math_set_remove_true(err: Words) -> U32 {
 
 // 24. Proof-only math facts MUST NOT leak into proof_check_tape_certify output
 fn run_p5_math_export_excluded(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let n = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -4944,8 +4671,7 @@ fn run_p5_math_export_excluded(err: Words) -> U32 {
 
 // 25. Forged PF_MATH_AXIOM PFACT_MATH_NONNEG on negative OP_MATH_CONST typed TY_MATH_NAT -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_nonneg_neg_nat_const(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let neg_nat = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 1u32, TY_MATH_NAT);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -4957,8 +4683,7 @@ fn run_p5_forged_math_nonneg_neg_nat_const(err: Words) -> U32 {
 
 // 26. Forged PF_MATH_AXIOM Case C (0 <= OP_MATH_NEG(c1, TY_MATH_NAT)) -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_le_neg_nat(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let z = push_row4(&t, OP_MATH_CONST, 0u32, 0u32, 0u32, TY_MATH_NAT);
     let c1 = push_row4(&t, OP_MATH_CONST, 1u32, 0u32, 0u32, TY_MATH_NAT);
     let neg1 = push_row(&t, OP_MATH_NEG, c1, 0u32, TY_MATH_NAT);
@@ -4972,8 +4697,7 @@ fn run_p5_forged_math_le_neg_nat(err: Words) -> U32 {
 
 // 27. Forged PF_MATH_AXIOM PFACT_MATH_NONNEG on OP_MATH_FROM_INT(signed I32, TY_MATH_NAT) -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_nonneg_from_signed_nat(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let s32 = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I32);
     let fnat = push_row(&t, OP_MATH_FROM_INT, s32, 0u32, TY_MATH_NAT);
     let ft: Array<U32> = [];
@@ -4987,8 +4711,7 @@ fn run_p5_forged_math_nonneg_from_signed_nat(err: Words) -> U32 {
 // 28. Forged PF_MATH_AXIOM Case B (OP_SEQ_PUSH(s, invalid_v_row)) -> PCHK_ERR_BAD_MATH
 fn run_p5_forged_math_seq_push_invalid_v(err: Words) -> U32 {
     let seq_ty = TY_MATH_SEQ_BASE + 1u32;
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let s = push_row(&t, OP_PARAM, 0u32, 0u32, seq_ty);
     let ps = push_row(&t, OP_SEQ_PUSH, s, 9999u32, seq_ty);
     let ls = push_row(&t, OP_SEQ_LEN, s, 0u32, TY_MATH_NAT);
@@ -5036,12 +4759,7 @@ export fn main() -> U32 {
 """
     )
     out_p5 = tmp / "tcb_forged_phase5"
-    sources_p5 = [
-        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
-        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
-        str(ROOT / "self_host/20_midend/proof_check.dew"),
-        str(harness_p5),
-    ]
+    sources_p5 = _TCB_PROOF_CHECK_SOURCES + [str(harness_p5)]
     res_p5 = run([str(dew_cli), "build", "-o", str(out_p5)] + sources_p5, check=False)
     if res_p5.returncode != 0:
         raise RuntimeError(f"Phase 5 TCB harness build failed:\n{res_p5.stderr}")
@@ -5053,28 +4771,20 @@ export fn main() -> U32 {
     harness_i64.write_text(
         _TCB_HARNESS_PREAMBLE
         + """
-fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row(t: &InstructionTape, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    tcb_push_row(t, op, a, b, 0u32, 0u32, 0u32, ty)
 }
 
-fn push_row_br(t: &Array<U32>, cond: U32, yes_b: U32, no_b: U32) -> U32 {
-    let r = t.length;
-    t.push(OP_BRANCH); t.push(cond); t.push(yes_b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(no_b);
-    r
+fn push_row_br(t: &InstructionTape, cond: U32, yes_b: U32, no_b: U32) -> U32 {
+    tcb_push_row(t, OP_BRANCH, cond, yes_b, 0u32, 0u32, 0u32, no_b)
 }
 
-fn push_row_blk(t: &Array<U32>, n_preds: U32) -> U32 {
-    let r = t.length;
-    t.push(OP_BLOCK); t.push(0u32); t.push(0u32); t.push(n_preds); t.push(0u32); t.push(0u32); t.push(0u32);
-    r
+fn push_row_blk(t: &InstructionTape, n_preds: U32) -> U32 {
+    tcb_push_row(t, OP_BLOCK, 0u32, 0u32, n_preds, 0u32, 0u32, 0u32)
 }
 
-fn push_row_sel(t: &Array<U32>, tv: U32, fv: U32, cond: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(OP_SELECT); t.push(tv); t.push(fv); t.push(cond); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row_sel(t: &InstructionTape, tv: U32, fv: U32, cond: U32, ty: U32) -> U32 {
+    tcb_push_row(t, OP_SELECT, tv, fv, cond, 0u32, 0u32, ty)
 }
 
 fn mk_iv64(ft: &Array<U32>, k_fl: U32, tgt: U32, aux: U32, lo64: U64, hi64: U64) -> U32 {
@@ -5098,21 +4808,20 @@ fn mk_iv64(ft: &Array<U32>, k_fl: U32, tgt: U32, aux: U32, lo64: U64, hi64: U64)
 
 // 1. Valid 64-bit K_CORE end-to-end derivation + contiguous 2-slot export
 fn run_i64_01_valid_e2e_certify() -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let p0 = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);           // 7
     let c2 = push_row(&t, OP_CONST, 0u32, 2u32, TY_U64);           // 14: 0x2_0000_0000
     let add = push_row(&t, OP_I64_ADD, p0, c2, TY_U64);            // 21
     let c10 = push_row(&t, OP_CONST, 10u32, 0u32, TY_U32);         // 28
     let ext = push_row(&t, OP_I64_EXTEND_I32_U, c10, 0u32, TY_U64);// 35
     let sum = push_row(&t, OP_I64_ADD, add, ext, TY_U64);          // 42
-    let _ = push_row(&t, OP_RETURN, sum, 0u32, TY_U64);            // 49
+    let ret = push_row(&t, OP_RETURN, sum, 0u32, TY_U64);          // 8
     let pside: Array<U32> = [
         2u32, 0u32, 2u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        p0, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, p0, 14u32, 0u32,
         OP_CONST, 0u32, 1u32, 0u32, 0u32, 0u32, TY_U64,
-        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
-        49u32, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 49u32, 14u32, 0u32,
+        OP_I64_LE_U, p0, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        ret, POB_RETURNS, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, ret, 14u32, 0u32,
         OP_CONST, 100u32, 3u32, 0u32, 0u32, 0u32, TY_U64,
         OP_I64_LE_U, PSIDE_PARAM_TAG | PSIDE_RET_BINDER_ORD, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
@@ -5147,8 +4856,7 @@ fn run_i64_01_valid_e2e_certify() -> U32 {
 
 // 2. Forged PF_CONST bad hi word (unsigned & signed) -> PCHK_ERR_BAD_CONST
 fn run_i64_02_forged_const_bad_hi(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let cu = push_row(&t, OP_CONST, 5u32, 2u32, TY_U64);
     let cs = push_row(&t, OP_CONST, 5u32, 0xFFFF_FFFFu32, TY_I64);
     let ft1: Array<U32> = [];
@@ -5166,8 +4874,7 @@ fn run_i64_02_forged_const_bad_hi(err: Words) -> U32 {
 
 // 3. Forged orphan PFACT_INTERVAL64_HI as dst -> PCHK_ERR_MALFORMED_FACT
 fn run_i64_03_forged_orphan_hi_dst(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 5u32, 1u32, TY_U64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5179,8 +4886,7 @@ fn run_i64_03_forged_orphan_hi_dst(err: Words) -> U32 {
 
 // 4. Forged reference to companion slot id+1 (state==4) as premise -> PCHK_ERR_UNDEF_REF
 fn run_i64_04_forged_companion_ref_premise(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 5u32, 1u32, TY_U64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5194,8 +4900,7 @@ fn run_i64_04_forged_companion_ref_premise(err: Words) -> U32 {
 
 // 5. Forged overwrite of companion slot id+1 as dst -> PCHK_ERR_BAD_DST
 fn run_i64_05_forged_companion_overwrite(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 5u32, 1u32, TY_U64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5208,8 +4913,7 @@ fn run_i64_05_forged_companion_overwrite(err: Words) -> U32 {
 
 // 6. Forged companion slot mismatch (wrong target/kind) -> PCHK_ERR_MALFORMED_FACT
 fn run_i64_06_forged_companion_mismatch(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 5u32, 1u32, TY_U64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5222,8 +4926,7 @@ fn run_i64_06_forged_companion_mismatch(err: Words) -> U32 {
 
 // 7. Forged lo64 > hi64 unsigned -> PCHK_ERR_MALFORMED_FACT
 fn run_i64_07_forged_lo_gt_hi_unsigned(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let p = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5235,8 +4938,7 @@ fn run_i64_07_forged_lo_gt_hi_unsigned(err: Words) -> U32 {
 
 // 8. Forged lo64 > hi64 signed (I64_MAX .. I64_MIN) -> PCHK_ERR_MALFORMED_FACT
 fn run_i64_08_forged_lo_gt_hi_signed(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let p = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5248,8 +4950,7 @@ fn run_i64_08_forged_lo_gt_hi_signed(err: Words) -> U32 {
 
 // 9. Forged 64-bit OP_I64_ADD overflow -> PCHK_ERR_BAD_ARITH
 fn run_i64_09_forged_u64_add_ovf(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_CONST, U32_MAX, U32_MAX, TY_U64);
     let b = push_row(&t, OP_CONST, 1u32, 0u32, TY_U64);
     let s = push_row(&t, OP_I64_ADD, a, b, TY_U64);
@@ -5267,8 +4968,7 @@ fn run_i64_09_forged_u64_add_ovf(err: Words) -> U32 {
 
 // 10. Forged 64-bit OP_I64_SUB underflow -> PCHK_ERR_BAD_ARITH
 fn run_i64_10_forged_u64_sub_underflow(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_CONST, 5u32, 0u32, TY_U64);
     let b = push_row(&t, OP_CONST, 10u32, 0u32, TY_U64);
     let d = push_row(&t, OP_I64_SUB, a, b, TY_U64);
@@ -5286,8 +4986,7 @@ fn run_i64_10_forged_u64_sub_underflow(err: Words) -> U32 {
 
 // 11. Forged 64-bit OP_I64_MUL overflow -> PCHK_ERR_BAD_ARITH
 fn run_i64_11_forged_u64_mul_ovf(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_CONST, 0u32, 1u32, TY_U64);
     let b = push_row(&t, OP_CONST, 0u32, 1u32, TY_U64);
     let m = push_row(&t, OP_I64_MUL, a, b, TY_U64);
@@ -5305,8 +5004,7 @@ fn run_i64_11_forged_u64_mul_ovf(err: Words) -> U32 {
 
 // 12. Forged 64-bit OP_I64_SHL overflow -> PCHK_ERR_BAD_ARITH
 fn run_i64_12_forged_u64_shl_ovf(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_CONST, 0u32, U32_SIGN_BIT, TY_U64);
     let b = push_row(&t, OP_CONST, 1u32, 0u32, TY_U64);
     let sh = push_row(&t, OP_I64_SHL, a, b, TY_U64);
@@ -5324,8 +5022,7 @@ fn run_i64_12_forged_u64_shl_ovf(err: Words) -> U32 {
 
 // 13. Forged 64-bit OP_I64_DIV_U / OP_I64_REM_U with zero divisor -> PCHK_ERR_BAD_ARITH
 fn run_i64_13_forged_u64_div_zero(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_CONST, 10u32, 0u32, TY_U64);
     let b = push_row(&t, OP_CONST, 0u32, 0u32, TY_U64);
     let q = push_row(&t, OP_I64_DIV_U, a, b, TY_U64);
@@ -5353,8 +5050,7 @@ fn run_i64_13_forged_u64_div_zero(err: Words) -> U32 {
 
 // 14. Forged 64-bit signed ADD/SUB overflow (I64_MAX+1 and I64_MIN-1) -> PCHK_ERR_BAD_ARITH
 fn run_i64_14_forged_s64_add_sub_ovf(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let cmax = push_row(&t, OP_CONST, U32_MAX, 0x7FFF_FFFFu32, TY_I64);
     let cmin = push_row(&t, OP_CONST, 0u32, U32_SIGN_BIT, TY_I64);
     let c1 = push_row(&t, OP_CONST, 1u32, 0u32, TY_I64);
@@ -5383,8 +5079,7 @@ fn run_i64_14_forged_s64_add_sub_ovf(err: Words) -> U32 {
 
 // 15. Forged 64-bit signed DIV_S with divisor -1 (I64_MIN / -1) -> PCHK_ERR_BAD_ARITH
 fn run_i64_15_forged_s64_div_neg(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let cmin = push_row(&t, OP_CONST, 0u32, U32_SIGN_BIT, TY_I64);
     let cm1 = push_row(&t, OP_CONST, U32_MAX, U32_MAX, TY_I64);
     let q = push_row(&t, OP_I64_DIV_S, cmin, cm1, TY_I64);
@@ -5402,8 +5097,7 @@ fn run_i64_15_forged_s64_div_neg(err: Words) -> U32 {
 
 // 16. Forged 64-bit PF_WEAKEN tightening -> PCHK_ERR_BAD_WEAKEN
 fn run_i64_16_forged_weaken_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 0u32, 5u32, TY_U64);
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5417,8 +5111,7 @@ fn run_i64_16_forged_weaken_64(err: Words) -> U32 {
 
 // 17. Forged 64-bit PF_JOIN on OP_SELECT missing hull -> PCHK_ERR_BAD_JOIN
 fn run_i64_17_forged_join_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let cond = push_row(&t, OP_PARAM, 0u32, 0u32, TY_BOOL);
     let c1 = push_row(&t, OP_CONST, 0u32, 1u32, TY_U64);
     let c9 = push_row(&t, OP_CONST, 0u32, 9u32, TY_U64);
@@ -5437,12 +5130,11 @@ fn run_i64_17_forged_join_64(err: Words) -> U32 {
 
 // 18. Forged 64-bit PF_BRANCH_REFINE tighter than branch cond -> PCHK_ERR_BAD_BRANCH
 fn run_i64_18_forged_branch_refine_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);              // 7
     let c10 = push_row(&t, OP_CONST, 0u32, 10u32, TY_U64);           // 14: 0xA_0000_0000
     let cmp = push_row(&t, OP_I64_LT_U, x, c10, TY_BOOL);            // 21
-    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let br = push_row_br(&t, cmp, 6u32, 8u32);                       // 5
     let byes = push_row_blk(&t, 1u32);                               // 35
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);                // 42
     let _ = push_row_blk(&t, 1u32);                                  // 49
@@ -5458,15 +5150,14 @@ fn run_i64_18_forged_branch_refine_64(err: Words) -> U32 {
 
 // 19. Forged 64-bit PF_ASSUME_PRE tighter than POB_REQUIRES MUST NOT earn K_CORE
 fn run_i64_19_forged_assume_pre_64() -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        x, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, x, 14u32, 0u32,
         OP_CONST, 0u32, 10u32, 0u32, 0u32, 0u32, TY_U64,
-        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I64_LE_U, x, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5486,12 +5177,11 @@ fn run_i64_19_forged_assume_pre_64() -> U32 {
 
 // 20. Forged 64-bit PF_CASE_SPLIT with non-covering arms -> PCHK_ERR_BAD_JOIN
 fn run_i64_20_forged_case_split_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);              // 7
     let c10 = push_row(&t, OP_CONST, 0u32, 10u32, TY_U64);           // 14
     let cmp = push_row(&t, OP_I64_LT_U, x, c10, TY_BOOL);            // 21
-    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let br = push_row_br(&t, cmp, 6u32, 8u32);                       // 5
     let byes = push_row_blk(&t, 1u32);                               // 35
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);                // 42
     let bno = push_row_blk(&t, 1u32);                                // 49
@@ -5511,12 +5201,11 @@ fn run_i64_20_forged_case_split_64(err: Words) -> U32 {
 
 // 21. Forged 64-bit PF_POST_JOIN tighter than return hull -> PCHK_ERR_BAD_JOIN
 fn run_i64_21_forged_post_join_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_PARAM, 0u32, 0u32, TY_BOOL);             // 7
     let c1 = push_row(&t, OP_CONST, 0u32, 1u32, TY_U64);             // 14
     let c5 = push_row(&t, OP_CONST, 0u32, 5u32, TY_U64);             // 21
-    let _ = push_row_br(&t, c, 35u32, 49u32);                        // 28
+    let _ = push_row_br(&t, c, 6u32, 8u32);                          // 5
     let _ = push_row_blk(&t, 1u32);                                  // 35
     let _ = push_row(&t, OP_RETURN, c1, 0u32, TY_U64);               // 42
     let _ = push_row_blk(&t, 1u32);                                  // 49
@@ -5535,8 +5224,7 @@ fn run_i64_21_forged_post_join_64(err: Words) -> U32 {
 
 // 22. Forged 64-bit PF_IMPORT_CALL_FACT tighter than contract -> PCHK_ERR_BAD_CALL
 fn run_i64_22_forged_import_call_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let call_r = push_row(&t, OP_CALL, 77u32, 0u32, TY_U64);
     let _ = push_row(&t, OP_RETURN, call_r, 0u32, TY_U64);
     // pside with 1 contract at offset 4: [callee=77, arity=0, PFACT_UINTERVAL64, lo_lo=0, lo_hi=1, hi_lo=0, hi_hi=5, PFACT_SCOPE_RETURN]
@@ -5564,15 +5252,14 @@ fn run_i64_22_forged_import_call_64(err: Words) -> U32 {
 
 // 23. Forged 64-bit PF_DISCHARGE non-entailing interval -> PCHK_ERR_BAD_OB
 fn run_i64_23_forged_discharge_64() -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 0u32, 2u32, TY_U64);
     let _ = push_row(&t, OP_RETURN, c, 0u32, TY_U64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        c, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, c, 14u32, 0u32,
         OP_CONST, 0u32, 1u32, 0u32, 0u32, 0u32, TY_U64,
-        OP_I64_LT_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I64_LT_U, c, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5586,8 +5273,7 @@ fn run_i64_23_forged_discharge_64() -> U32 {
 
 // 24. Forged type mismatches: UINTERVAL64 on TY_I64, SINTERVAL64 on TY_U64, UINTERVAL on TY_U64 -> PCHK_ERR_BAD_CONST
 fn run_i64_24_forged_type_mismatch_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let cu = push_row(&t, OP_CONST, 5u32, 0u32, TY_U64);
     let cs = push_row(&t, OP_CONST, 5u32, 0u32, TY_I64);
     let ft1: Array<U32> = [];
@@ -5610,8 +5296,7 @@ fn run_i64_24_forged_type_mismatch_64(err: Words) -> U32 {
 
 // 25. Forged PFACT_UINTERVAL64 at final slot n_facts - 1 -> PCHK_ERR_BAD_DST
 fn run_i64_25_forged_final_slot_dst(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 5u32, 0u32, TY_U64);
     let ft: Array<U32> = [PFACT_UINTERVAL64, c, 0u32, 5u32, 5u32, 0u32];
     let pt: Array<U32> = [];
@@ -5622,8 +5307,7 @@ fn run_i64_25_forged_final_slot_dst(err: Words) -> U32 {
 
 // 26. Forged 2-slot dst=0 overlapping already-defined 1-slot dst=1 -> PCHK_ERR_BAD_DST
 fn run_i64_26_forged_overlap_slot1(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c32 = push_row(&t, OP_CONST, 5u32, 0u32, TY_U32);
     let c64 = push_row(&t, OP_CONST, 5u32, 0u32, TY_U64);
     let ft: Array<U32> = [
@@ -5639,12 +5323,11 @@ fn run_i64_26_forged_overlap_slot1(err: Words) -> U32 {
 
 // 27. Forged companion slot aux/flags mismatch -> PCHK_ERR_MALFORMED_FACT
 fn run_i64_27_forged_companion_aux_flags(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);              // 7
     let c10 = push_row(&t, OP_CONST, 0u32, 10u32, TY_U64);           // 14
     let cmp = push_row(&t, OP_I64_LT_U, x, c10, TY_BOOL);            // 21
-    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let br = push_row_br(&t, cmp, 6u32, 8u32);                       // 5
     let byes = push_row_blk(&t, 1u32);                               // 35
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);                // 42
     let bno = push_row_blk(&t, 1u32);                                // 49
@@ -5668,8 +5351,7 @@ fn run_i64_27_forged_companion_aux_flags(err: Words) -> U32 {
 
 // 28. Forged 64-bit unary transfers (EXTEND_I32_U/S, CLZ/CTZ/POPCNT) with tighter bounds -> PCHK_ERR_BAD_ARITH
 fn run_i64_28_forged_unary_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let pu32 = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U32);
     let ps32 = push_row(&t, OP_PARAM, 1u32, 0u32, TY_I32);
     let pu64 = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U64);
@@ -5723,8 +5405,7 @@ fn run_i64_28_forged_unary_64(err: Words) -> U32 {
 
 // 29. Forged 64-bit PF_REL_INTRO overlapping intervals -> PCHK_ERR_BAD_TRANS
 fn run_i64_29_forged_rel_intro_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
     let ft: Array<U32> = [];
@@ -5741,8 +5422,7 @@ fn run_i64_29_forged_rel_intro_64(err: Words) -> U32 {
 
 // 30. Forged 64-bit SHR_U/SHR_S with shift >= 64 or -1, and REM_S with divisor <= 0 -> PCHK_ERR_BAD_ARITH
 fn run_i64_30_forged_shr_and_rem_s_64(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let u10 = push_row(&t, OP_CONST, 10u32, 0u32, TY_U64);
     let u64c = push_row(&t, OP_CONST, 64u32, 0u32, TY_U64);
     let shru = push_row(&t, OP_I64_SHR_U, u10, u64c, TY_U64);
@@ -5809,29 +5489,27 @@ fn run_i64_30_forged_shr_and_rem_s_64(err: Words) -> U32 {
 
 // 31. Forged 64-bit OP_PHI PF_JOIN tighter bounds -> PCHK_ERR_BAD_JOIN
 fn run_i64_31_forged_phi_join_64(err: Words) -> U32 {
-    let t: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,              // 0: hdr
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,       // 7: cond
-        OP_CONST, 0u32, 1u32, 0u32, 0u32, 0u32, TY_U64,        // 14: c1
-        OP_CONST, 0u32, 9u32, 0u32, 0u32, 0u32, TY_U64,        // 21: c9
-        OP_BRANCH, 7u32, 35u32, 0u32, 0u32, 0u32, 56u32,       // 28: br
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 35: b_yes
-        OP_EDGE_MOVE, 14u32, 0u32, 0u32, 49u32, 63u32, 84u32,  // 42: mv0
-        OP_EDGE, 0u32, 77u32, 42u32, 0u32, 42u32, 0u32,        // 49: e0
-        OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,          // 56: b_no
-        OP_EDGE_MOVE, 21u32, 0u32, 0u32, 70u32, 0u32, 84u32,   // 63: mv1
-        OP_EDGE, 0u32, 77u32, 63u32, 0u32, 63u32, 0u32,        // 70: e1
-        OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32,          // 77: b_join
-        OP_PHI, 42u32, 77u32, 0u32, 0u32, 0u32, TY_U64,        // 84: phi
-        OP_RETURN, 84u32, 0u32, 0u32, 0u32, 0u32, TY_U64       // 91: ret
-    ];
+    let t = InstructionTape::new();
+    let cond = tcb_push_row(&t, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL);        // 2: cond
+    let c1 = tcb_push_row(&t, OP_CONST, 0u32, 1u32, 0u32, 0u32, 0u32, TY_U64);           // 3: c1
+    let c9 = tcb_push_row(&t, OP_CONST, 0u32, 9u32, 0u32, 0u32, 0u32, TY_U64);           // 4: c9
+    let _ = tcb_push_row(&t, OP_BRANCH, cond, 6u32, 0u32, 0u32, 0u32, 9u32);             // 5: br
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32);              // 6: b_yes
+    let mv0 = tcb_push_row(&t, OP_EDGE_MOVE, c1, 0u32, 0u32, 8u32, 10u32, 13u32);        // 7: mv0
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 12u32, mv0, 0u32, mv0, 0u32);                // 8: e0
+    let _ = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32);              // 9: b_no
+    let mv1 = tcb_push_row(&t, OP_EDGE_MOVE, c9, 0u32, 0u32, 11u32, 0u32, 13u32);        // 10: mv1
+    let _ = tcb_push_row(&t, OP_EDGE, 0u32, 12u32, mv1, 0u32, mv1, 0u32);                // 11: e1
+    let bjoin = tcb_push_row(&t, OP_BLOCK, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32);          // 12: b_join
+    let phi = tcb_push_row(&t, OP_PHI, mv0, bjoin, 0u32, 0u32, 0u32, TY_U64);            // 13: phi
+    let _ = tcb_push_row(&t, OP_RETURN, phi, 0u32, 0u32, 0u32, 0u32, TY_U64);            // 14: ret
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
-    let f1 = mk_iv64(&ft, PFACT_UINTERVAL64, 14u32, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0001_0000_0000u64);
-    let f9 = mk_iv64(&ft, PFACT_UINTERVAL64, 21u32, 0u32, 0x0000_0009_0000_0000u64, 0x0000_0009_0000_0000u64);
-    let fbad = mk_iv64(&ft, PFACT_UINTERVAL64, 84u32, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0008_FFFF_FFFFu64);
-    push_step(&pt, PF_CONST, f1, 14u32, U32_MAX);
-    push_step(&pt, PF_CONST, f9, 21u32, U32_MAX);
+    let f1 = mk_iv64(&ft, PFACT_UINTERVAL64, c1, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0001_0000_0000u64);
+    let f9 = mk_iv64(&ft, PFACT_UINTERVAL64, c9, 0u32, 0x0000_0009_0000_0000u64, 0x0000_0009_0000_0000u64);
+    let fbad = mk_iv64(&ft, PFACT_UINTERVAL64, phi, 0u32, 0x0000_0001_0000_0000u64, 0x0000_0008_FFFF_FFFFu64);
+    push_step(&pt, PF_CONST, f1, c1, U32_MAX);
+    push_step(&pt, PF_CONST, f9, c9, U32_MAX);
     push_step(&pt, PF_JOIN, fbad, f1, f9);
     if proof_check_tape(&pt, &ft, 0u32, &t, err) || err[0] != PCHK_ERR_BAD_JOIN { return 49u32; }
     0u32
@@ -5839,18 +5517,17 @@ fn run_i64_31_forged_phi_join_64(err: Words) -> U32 {
 
 // 32. Forged non-conjunctive OP_SELECT (no_val != 0) & non-monotonic OP_SELECT operands -> rejected / K_EXT
 fn run_i64_32_forged_nonconj_select() -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64); // 7
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_U64);   // 14
     // Subcase A: POB_REQUIRES with OP_SELECT(yes=x<=10, no=const_1, cond=x>=5) — NOT a conjunction!
     let pside_a: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 35u32, 7u32, 42u32, 0u32,
+        x, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 35u32, x, 42u32, 0u32,
         OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                           // 0: 5
-        OP_I64_GE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,            // 7: x >= 5
+        OP_I64_GE_U, x, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,               // 7: x >= 5
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                          // 14: 10
-        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, TY_BOOL,    // 21: x <= 10
+        OP_I64_LE_U, x, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, TY_BOOL,       // 21: x <= 10
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                          // 28: const true (forged no_val!)
         OP_SELECT, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 28u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, TY_BOOL // 35
     ];
@@ -5866,16 +5543,15 @@ fn run_i64_32_forged_nonconj_select() -> U32 {
     if !proof_check_tape_certify(&pt_a, &ft_a, 1u32, &t, &pside_a, &cert_a) { return 50u32; }
     if cert_a[2] != 0u32 || cert_a.length != 6u32 { return 51u32; }
     // Subcase B: POB_PROVE discharge with OP_SELECT(no_val = const_1) MUST fail PCHK_ERR_BAD_OB!
-    let t_b: Array<U32> = [];
-    let _ = push_row(&t_b, 0u32, 0u32, 0u32, 0u32);
+    let t_b = InstructionTape::new();
     let c7 = push_row(&t_b, OP_CONST, 7u32, 0u32, TY_U64);
     let pside_b: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 35u32, 7u32, 42u32, 0u32,
+        c7, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 35u32, c7, 42u32, 0u32,
         OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U64,
-        OP_I64_GE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_I64_GE_U, c7, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U64,
-        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, TY_BOOL,
+        OP_I64_LE_U, c7, PSIDE_LOCAL_TAG | 14u32, 0u32, 0u32, 0u32, TY_BOOL,
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,
         OP_SELECT, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 28u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, TY_BOOL
     ];
@@ -5889,13 +5565,13 @@ fn run_i64_32_forged_nonconj_select() -> U32 {
     // Subcase C (P2-2): OP_SELECT referencing a local operand at offset > cval MUST fail!
     let pside_c: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, 7u32, 42u32, 0u32,
+        c7, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 14u32, c7, 42u32, 0u32,
         OP_CONST, 5u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                            // 0
-        OP_I64_GE_U, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,             // 7
+        OP_I64_GE_U, c7, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL,               // 7
         OP_SELECT, PSIDE_LOCAL_TAG | 35u32, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 0u32, TY_BOOL, // 14 (uses 21 & 35 > 14!)
         OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                           // 21
         OP_CONST, 10u32, 0u32, 0u32, 0u32, 0u32, TY_U64,                           // 28
-        OP_I64_LE_U, 7u32, PSIDE_LOCAL_TAG | 28u32, 0u32, 0u32, 0u32, TY_BOOL      // 35
+        OP_I64_LE_U, c7, PSIDE_LOCAL_TAG | 28u32, 0u32, 0u32, 0u32, TY_BOOL        // 35
     ];
     let err_c: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt_b, &ft_b, 1u32, &t_b, &pside_c, &err_c) || (err_c[0] != PCHK_ERR_BAD_SHAPE && err_c[0] != PCHK_ERR_BAD_OB) { return 53u32; }
@@ -5904,8 +5580,7 @@ fn run_i64_32_forged_nonconj_select() -> U32 {
 
 // 33. Forged signed 64-bit PF_WEAKEN tightening -> PCHK_ERR_BAD_WEAKEN
 fn run_i64_33_forged_s64_weaken(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_CONST, 0xFFFF_FFFBu32, U32_MAX, TY_I64); // -5i64
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -5919,12 +5594,11 @@ fn run_i64_33_forged_s64_weaken(err: Words) -> U32 {
 
 // 34. Forged signed 64-bit PF_BRANCH_REFINE tighter than branch cond -> PCHK_ERR_BAD_BRANCH
 fn run_i64_34_forged_s64_branch_refine(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I64);              // 7
     let cm10 = push_row(&t, OP_CONST, 0xFFFF_FFF6u32, U32_MAX, TY_I64); // 14: -10i64
     let cmp = push_row(&t, OP_I64_LT_S, x, cm10, TY_BOOL);           // 21
-    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let br = push_row_br(&t, cmp, 6u32, 8u32);                       // 5
     let byes = push_row_blk(&t, 1u32);                               // 35
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_I64);                // 42
     let _ = push_row_blk(&t, 1u32);                                  // 49
@@ -5940,12 +5614,11 @@ fn run_i64_34_forged_s64_branch_refine(err: Words) -> U32 {
 
 // 35. Forged signed 64-bit PF_CASE_SPLIT tighter than hull -> PCHK_ERR_BAD_JOIN
 fn run_i64_35_forged_s64_case_split(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I64);              // 7
     let c0 = push_row(&t, OP_CONST, 0u32, 0u32, TY_I64);             // 14
     let cmp = push_row(&t, OP_I64_LT_S, x, c0, TY_BOOL);             // 21
-    let br = push_row_br(&t, cmp, 35u32, 49u32);                     // 28
+    let br = push_row_br(&t, cmp, 6u32, 8u32);                       // 5
     let byes = push_row_blk(&t, 1u32);                               // 35
     let _ = push_row(&t, OP_RETURN, x, 0u32, TY_I64);                // 42
     let bno = push_row_blk(&t, 1u32);                                // 49
@@ -5964,12 +5637,11 @@ fn run_i64_35_forged_s64_case_split(err: Words) -> U32 {
 
 // 36. Forged signed 64-bit PF_POST_JOIN tighter hull & forged wrong target_row (P2-3) -> PCHK_ERR_BAD_JOIN
 fn run_i64_36_forged_s64_post_join(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let c = push_row(&t, OP_PARAM, 0u32, 0u32, TY_BOOL);               // 7
     let cm5 = push_row(&t, OP_CONST, 0xFFFF_FFFBu32, U32_MAX, TY_I64); // 14: -5i64
     let c10 = push_row(&t, OP_CONST, 10u32, 0u32, TY_I64);             // 21: 10i64
-    let _ = push_row_br(&t, c, 35u32, 49u32);                          // 28
+    let _ = push_row_br(&t, c, 6u32, 8u32);                            // 5
     let _ = push_row_blk(&t, 1u32);                                    // 35
     let _ = push_row(&t, OP_RETURN, cm5, 0u32, TY_I64);                // 42
     let _ = push_row_blk(&t, 1u32);                                    // 49
@@ -5999,8 +5671,7 @@ fn run_i64_36_forged_s64_post_join(err: Words) -> U32 {
 
 // 37. Forged signed 64-bit PF_IMPORT_CALL_FACT tighter than contract -> PCHK_ERR_BAD_CALL
 fn run_i64_37_forged_s64_import_call() -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let call_r = push_row(&t, OP_CALL, 77u32, 0u32, TY_I64);
     let _ = push_row(&t, OP_RETURN, call_r, 0u32, TY_I64);
     // Contract: [-100i64, 100i64]
@@ -6026,15 +5697,14 @@ fn run_i64_37_forged_s64_import_call() -> U32 {
 
 // 38. Forged signed 64-bit PF_DISCHARGE non-entailing interval -> PCHK_ERR_BAD_OB
 fn run_i64_38_forged_s64_discharge() -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let cm1 = push_row(&t, OP_CONST, U32_MAX, U32_MAX, TY_I64); // -1i64
     let _ = push_row(&t, OP_RETURN, cm1, 0u32, TY_I64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        7u32, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 7u32, 14u32, 0u32,
+        cm1, POB_PROVE, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, cm1, 14u32, 0u32,
         OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_I64,
-        OP_I64_GE_S, 7u32, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
+        OP_I64_GE_S, cm1, PSIDE_LOCAL_TAG, 0u32, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [];
     let pt: Array<U32> = [];
@@ -6091,12 +5761,7 @@ export fn main() -> U32 {
 """
     )
     out_i64 = tmp / "tcb_forged_interval64"
-    sources_i64 = [
-        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
-        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
-        str(ROOT / "self_host/20_midend/proof_check.dew"),
-        str(harness_i64),
-    ]
+    sources_i64 = _TCB_PROOF_CHECK_SOURCES + [str(harness_i64)]
     res_i64 = run([str(dew_cli), "build", "-o", str(out_i64)] + sources_i64, check=False)
     if res_i64.returncode != 0:
         raise RuntimeError(f"64-bit K_CORE interval TCB harness build failed:\n{res_i64.stderr}")
@@ -6112,16 +5777,12 @@ def check_adversarial_lean_kcore_tcb(compiler: Path, dew_cli: Path, tmp: Path) -
     harness_w4.write_text(
         _TCB_HARNESS_PREAMBLE
         + """
-fn push_row(t: &Array<U32>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(op); t.push(a); t.push(b); t.push(0u32); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row(t: &InstructionTape, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    tcb_push_row(t, op, a, b, 0u32, 0u32, 0u32, ty)
 }
 
-fn push_row4(t: &Array<U32>, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
-    let r = t.length;
-    t.push(op); t.push(a); t.push(b); t.push(c); t.push(0u32); t.push(0u32); t.push(ty);
-    r
+fn push_row4(t: &InstructionTape, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    tcb_push_row(t, op, a, b, c, 0u32, 0u32, ty)
 }
 
 fn push_b(buf: &Array<U32>, val: U64) -> Unit {
@@ -6478,8 +6139,7 @@ fn run_r12_forged_bad_stride() -> U32 {
 
 // T1: valid PF_LINEAR_CERT OP_MATH_NAT_SUB monotonicity (a ∸ b <= a on TY_MATH_NAT)
 fn run_t01_valid_nat_sub_le(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
     let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
@@ -6493,8 +6153,7 @@ fn run_t01_valid_nat_sub_le(err: Words) -> U32 {
 
 // T2: valid PF_LINEAR_CERT PFACT_MATH_NONNEG for NAT_SUB/DIV/MOD/POW on TY_MATH_NAT and proven TY_MATH_INT
 fn run_t02_valid_math_nonneg_ops(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
     let ns = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
@@ -6529,8 +6188,7 @@ fn run_t02_valid_math_nonneg_ops(err: Words) -> U32 {
 
 // T3: valid PF_RING_CERT algebraic cancellation on I32 and MathInt
 fn run_t03_valid_ring_cancel(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_I32);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_I32);
     let ab = push_row(&t, OP_I32_ADD, a, b, TY_I32);
@@ -6576,8 +6234,7 @@ fn run_t03_valid_ring_cancel(err: Words) -> U32 {
 
 // T4: valid PF_RING_CERT sound Nat.sub identities (a ∸ 0 == a, a ∸ a == 0, (a + b) ∸ b == a)
 fn run_t04_valid_ring_nat_sub(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
     let z0 = push_row4(&t, OP_MATH_CONST, 0u32, 0u32, 0u32, TY_MATH_NAT);
@@ -6599,8 +6256,7 @@ fn run_t04_valid_ring_nat_sub(err: Words) -> U32 {
 
 // T5: valid PF_CONG on OP_MATH_ADD/SUB/MUL/DIV/MOD/POW/NAT_SUB from K_CORE PFACT_REL_EQ
 fn run_t05_valid_cong_math_ops(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
@@ -6655,8 +6311,7 @@ fn run_t05_valid_cong_math_ops(err: Words) -> U32 {
 
 // T6: valid PF_CONG on OP_I64_* and OP_SELECT from K_CORE PFACT_REL_EQ
 fn run_t06_valid_cong_i64_and_select(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let x = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
     let y = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
     let z = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U64);
@@ -6690,8 +6345,7 @@ fn run_t06_valid_cong_i64_and_select(err: Words) -> U32 {
 
 // T7: forged PF_RING_CERT (a ∸ b) + b == a on TY_MATH_NAT -> PCHK_ERR_BAD_RING
 fn run_t07_forged_ring_nat_sub_add(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
     let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
@@ -6706,8 +6360,7 @@ fn run_t07_forged_ring_nat_sub_add(err: Words) -> U32 {
 
 // T8: forged PF_LINEAR_CERT OP_MATH_NAT_SUB without TY_MATH_NAT (on TY_MATH_INT) -> PCHK_ERR_BAD_LINEAR
 fn run_t08_forged_linear_nat_sub_non_nat(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_INT);
@@ -6721,8 +6374,7 @@ fn run_t08_forged_linear_nat_sub_non_nat(err: Words) -> U32 {
 
 // T9: forged PF_LINEAR_CERT reversed a <= a ∸ b -> PCHK_ERR_BAD_LINEAR
 fn run_t09_forged_linear_nat_sub_rev(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_NAT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_NAT);
     let sub_ab = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_NAT);
@@ -6736,8 +6388,7 @@ fn run_t09_forged_linear_nat_sub_rev(err: Words) -> U32 {
 
 // T10: forged PF_LINEAR_CERT PFACT_MATH_NONNEG on TY_MATH_INT OP_MATH_DIV without premises -> PCHK_ERR_BAD_LINEAR
 fn run_t10_forged_linear_nonneg_int_div(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let dv = push_row(&t, OP_MATH_DIV, a, b, TY_MATH_INT);
@@ -6751,8 +6402,7 @@ fn run_t10_forged_linear_nonneg_int_div(err: Words) -> U32 {
 
 // T11: forged PF_LINEAR_CERT PFACT_MATH_NONNEG on TY_MATH_INT OP_MATH_POW with K_EXT premises -> PCHK_ERR_BAD_LINEAR
 fn run_t11_forged_linear_nonneg_kext(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let pw = push_row(&t, OP_MATH_POW, a, b, TY_MATH_INT);
@@ -6770,8 +6420,7 @@ fn run_t11_forged_linear_nonneg_kext(err: Words) -> U32 {
 
 // T12: forged PF_CONG on OP_MATH_ADD with uncertified K_EXT premise -> PCHK_ERR_BAD_CONG
 fn run_t12_forged_cong_math_kext(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
@@ -6789,8 +6438,7 @@ fn run_t12_forged_cong_math_kext(err: Words) -> U32 {
 
 // T13: forged PF_CONG on OP_SELECT with uncertified K_EXT premise -> PCHK_ERR_BAD_CONG
 fn run_t13_forged_cong_select_kext(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_U64);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_U64);
     let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_U64);
@@ -6809,8 +6457,7 @@ fn run_t13_forged_cong_select_kext(err: Words) -> U32 {
 
 // T14: forged PF_CONG mismatched opcodes (OP_MATH_ADD vs OP_MATH_MUL) -> PCHK_ERR_BAD_CONG
 fn run_t14_forged_cong_mismatched_op(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let ab = push_row(&t, OP_MATH_ADD, a, b, TY_MATH_INT);
@@ -6829,8 +6476,7 @@ fn run_t14_forged_cong_mismatched_op(err: Words) -> U32 {
 
 // T15: forged PF_CONG non-commutative OP_MATH_SUB swap -> PCHK_ERR_BAD_CONG
 fn run_t15_forged_cong_math_sub_comm(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let s1 = push_row(&t, OP_MATH_SUB, a, b, TY_MATH_INT);
@@ -6845,8 +6491,7 @@ fn run_t15_forged_cong_math_sub_comm(err: Words) -> U32 {
 
 // T16: forged PF_CONG OP_MATH_NAT_SUB typed TY_MATH_INT -> PCHK_ERR_BAD_CONG
 fn run_t16_forged_cong_nat_sub_on_int(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let s1 = push_row(&t, OP_MATH_NAT_SUB, a, b, TY_MATH_INT);
@@ -6861,8 +6506,7 @@ fn run_t16_forged_cong_nat_sub_on_int(err: Words) -> U32 {
 
 // T17: forged PF_RING_CERT dropped term / wrong operand ((a + b) - c == a) -> PCHK_ERR_BAD_RING
 fn run_t17_forged_ring_dropped_term(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let c = push_row(&t, OP_PARAM, 2u32, 0u32, TY_MATH_INT);
@@ -6878,8 +6522,7 @@ fn run_t17_forged_ring_dropped_term(err: Words) -> U32 {
 
 // T18: forged PF_MATH_AXIOM PFACT_MATH_NONNEG on TY_MATH_INT OP_MATH_DIV with K_EXT premise -> PCHK_ERR_BAD_MATH
 fn run_t18_forged_math_axiom_div_kext(err: Words) -> U32 {
-    let t: Array<U32> = [];
-    let _ = push_row(&t, 0u32, 0u32, 0u32, 0u32);
+    let t = InstructionTape::new();
     let a = push_row(&t, OP_PARAM, 0u32, 0u32, TY_MATH_INT);
     let b = push_row(&t, OP_PARAM, 1u32, 0u32, TY_MATH_INT);
     let dv = push_row(&t, OP_MATH_DIV, a, b, TY_MATH_INT);
@@ -6949,12 +6592,7 @@ export fn main() -> U32 {
 """
     )
     out_w4 = tmp / "tcb_forged_wave4_kcore"
-    sources_w4 = [
-        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
-        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
-        str(ROOT / "self_host/20_midend/proof_check.dew"),
-        str(harness_w4),
-    ]
+    sources_w4 = _TCB_PROOF_CHECK_SOURCES + [str(harness_w4)]
     res_w4 = run([str(dew_cli), "build", "-o", str(out_w4)] + sources_w4, check=False)
     if res_w4.returncode != 0:
         raise RuntimeError(f"Wave 4 K_CORE TCB harness build failed:\n{res_w4.stderr}")
@@ -7020,20 +6658,18 @@ def check_adversarial_cbmc_tcb(dew_cli: Path, tmp: Path) -> None:
         + """
 // 1. Valid PF_PTR_PRE (PFACT_PTR_NONNULL & PFACT_PTR_VALID with PTR_OK_READ|PTR_OK_FRESH) -> true, err == 0
 fn run_c01_valid_ptr_pre_fresh() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
         OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ | PTR_OK_FRESH, 0u32, 0u32, TY_BOOL
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG, PTR_OK_READ | PTR_OK_FRESH, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_PTR_NONNULL, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ | PTR_OK_FRESH, PFACT_SCOPE_PARAM
+        PFACT_PTR_NONNULL, p0, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ | PTR_OK_FRESH, PFACT_SCOPE_PARAM
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -7049,8 +6685,8 @@ fn run_c01_valid_ptr_pre_fresh() -> U32 {
     var saw_val = false;
     var ei = 6u32;
     while ei + PFACT_REC_STRIDE <= cert.length {
-        if cert[ei] == PFACT_PTR_NONNULL && cert[ei + 1u32] == 7u32 { saw_nn = true; }
-        if cert[ei] == PFACT_PTR_VALID && cert[ei + 1u32] == 7u32 &&
+        if cert[ei] == PFACT_PTR_NONNULL && cert[ei + 1u32] == p0 { saw_nn = true; }
+        if cert[ei] == PFACT_PTR_VALID && cert[ei + 1u32] == p0 &&
             cert[ei + 3u32] == 16u32 && cert[ei + 4u32] == (PTR_OK_READ | PTR_OK_FRESH) {
             saw_val = true;
         }
@@ -7062,14 +6698,12 @@ fn run_c01_valid_ptr_pre_fresh() -> U32 {
 
 // 2. Forged PF_PTR_PRE with no matching POB_REQUIRES -> PCHK_ERR_BAD_PTR (27)
 fn run_c02_forged_ptr_pre_no_requires() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
     // (a) Empty pside (0 obligations)
     let pside_empty: Array<U32> = [2u32, 0u32, 0u32, 0u32];
     let ft: Array<U32> = [
-        PFACT_PTR_NONNULL, 7u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM
+        PFACT_PTR_NONNULL, p0, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM
     ];
     let pt: Array<U32> = [
         PF_PTR_PRE, 0u32, 0u32, U32_MAX
@@ -7092,18 +6726,16 @@ fn run_c02_forged_ptr_pre_no_requires() -> U32 {
 
 // 3. Forged PF_PTR_PRE claiming PTR_OK_FRESH when OP_PROOF_PTR_OK only asserts PTR_OK_READ -> PCHK_ERR_BAD_PTR (27)
 fn run_c03_forged_ptr_pre_fresh_escalation() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
         OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ | PTR_OK_FRESH, PFACT_SCOPE_PARAM
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ | PTR_OK_FRESH, PFACT_SCOPE_PARAM
     ];
     let pt: Array<U32> = [
         PF_PTR_PRE, 0u32, 0u32, U32_MAX
@@ -7120,10 +6752,8 @@ fn run_c03_forged_ptr_pre_fresh_escalation() -> U32 {
 //    (b) Crafted 3rd OP_EDGE into phi_owner -> PCHK_ERR_BAD_PTR (27)
 //    (c) Crafted fallthrough bypass into phi_owner (non-terminator before phi_owner) -> PCHK_ERR_BAD_PTR (27)
 fn run_c04_forged_ptr_split_and_phi() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
     // (a) Valid short-circuit && OP_PHI baseline: mlen = 98 (14 mini-rows, phi at 91, phi_owner at 84)
     let pside_ok: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
@@ -7134,7 +6764,7 @@ fn run_c04_forged_ptr_split_and_phi() -> U32 {
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 21: c1
         OP_BRANCH, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 35u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 63u32, // 28
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 35: b_yes
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,     // 42: c2
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,       // 42: c2
         OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 42u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 91u32, // 49
         OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 84u32, PSIDE_LOCAL_TAG | 49u32, 0u32, 0u32, TY_VOID,   // 56: c2_edge
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 63: b_no
@@ -7145,7 +6775,7 @@ fn run_c04_forged_ptr_split_and_phi() -> U32 {
     ];
     let ft_ok: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM
     ];
     let pt_ok: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -7167,7 +6797,7 @@ fn run_c04_forged_ptr_split_and_phi() -> U32 {
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 21
         OP_BRANCH, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 35u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 63u32, // 28
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 35
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,     // 42
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,       // 42
         OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 42u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, // 49
         OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, PSIDE_LOCAL_TAG | 49u32, 0u32, 0u32, TY_VOID,    // 56
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 63
@@ -7193,7 +6823,7 @@ fn run_c04_forged_ptr_split_and_phi() -> U32 {
         OP_CONST, 1u32, 0u32, 0u32, 0u32, 0u32, TY_BOOL,                                     // 21
         OP_BRANCH, PSIDE_LOCAL_TAG | 21u32, PSIDE_LOCAL_TAG | 35u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 63u32, // 28
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 35
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,     // 42
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG | 7u32, PTR_OK_READ, 0u32, 0u32, TY_BOOL,       // 42
         OP_EDGE_MOVE, PSIDE_LOCAL_TAG | 42u32, 0u32, 0u32, 0u32, 0u32, PSIDE_LOCAL_TAG | 105u32, // 49
         OP_EDGE, 0u32, PSIDE_LOCAL_TAG | 98u32, PSIDE_LOCAL_TAG | 49u32, 0u32, 0u32, TY_VOID,    // 56
         OP_BLOCK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_VOID,                                     // 63
@@ -7213,30 +6843,28 @@ fn run_c04_forged_ptr_split_and_phi() -> U32 {
 
 // 5. Valid PF_PTR_BOUNDS (PFACT_PTR_OFFSET_OK within PFACT_PTR_VALID bounds) -> true, err == 0
 fn run_c05_valid_ptr_bounds() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_I64_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_USIZE64
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let c4 = tcb_push_row(&tape, OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let add = tcb_push_row(&tape, OP_I64_ADD, p0, c4, 0u32, 0u32, 0u32, TY_USIZE64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
         OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
     ];
     let ft: Array<U32> = [
         PFACT_REL_EQ, 2u32, 0u32, 0u32, 0u32, PFACT_SCOPE_PARAM,
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL64, 14u32, 0u32, 4u32, 4u32, 0u32,
-        PFACT_INTERVAL64_HI, 14u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_PTR_OFFSET_OK, 21u32, 7u32, 8u32, PTR_OK_READ, 0u32
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL64, c4, 0u32, 4u32, 4u32, 0u32,
+        PFACT_INTERVAL64_HI, c4, 0u32, 0u32, 0u32, 0u32,
+        PFACT_PTR_OFFSET_OK, add, p0, 8u32, PTR_OK_READ, 0u32
     ];
     let pt: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
         PF_DISCHARGE, 0u32, 0u32, U32_MAX,
         PF_PTR_PRE, 1u32, 0u32, U32_MAX,
-        PF_CONST, 2u32, 14u32, U32_MAX,
+        PF_CONST, 2u32, c4, U32_MAX,
         PF_PTR_BOUNDS, 4u32, 1u32, 2u32
     ];
     let err: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -7248,28 +6876,26 @@ fn run_c05_valid_ptr_bounds() -> U32 {
 
 // 6. Forged PF_PTR_BOUNDS: (a) off + width > len, (b) requesting PTR_OK_WRITE from PTR_OK_READ -> PCHK_ERR_BAD_PTR (27)
 fn run_c06_forged_ptr_bounds_oob_and_mode() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_I64_ADD, 7u32, 14u32, 0u32, 0u32, 0u32, TY_USIZE64
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let c4 = tcb_push_row(&tape, OP_CONST, 4u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let add = tcb_push_row(&tape, OP_I64_ADD, p0, c4, 0u32, 0u32, 0u32, TY_USIZE64);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_REQUIRES, 0u32, 0u32, PSIDE_LOCAL_TAG | 7u32, 0u32, 14u32, 0u32,
         OP_CONST, 16u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_PROOF_PTR_OK, 7u32, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
+        OP_PROOF_PTR_OK, p0, PSIDE_LOCAL_TAG, PTR_OK_READ, 0u32, 0u32, TY_BOOL
     ];
     // (a) off(4) + width(16) = 20 > len(16) -> PCHK_ERR_BAD_PTR
     let ft_oob: Array<U32> = [
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL64, 14u32, 0u32, 4u32, 4u32, 0u32,
-        PFACT_INTERVAL64_HI, 14u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_PTR_OFFSET_OK, 21u32, 7u32, 16u32, PTR_OK_READ, 0u32
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL64, c4, 0u32, 4u32, 4u32, 0u32,
+        PFACT_INTERVAL64_HI, c4, 0u32, 0u32, 0u32, 0u32,
+        PFACT_PTR_OFFSET_OK, add, p0, 16u32, PTR_OK_READ, 0u32
     ];
     let pt: Array<U32> = [
         PF_PTR_PRE, 0u32, 0u32, U32_MAX,
-        PF_CONST, 1u32, 14u32, U32_MAX,
+        PF_CONST, 1u32, c4, U32_MAX,
         PF_PTR_BOUNDS, 3u32, 0u32, 1u32
     ];
     let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -7278,10 +6904,10 @@ fn run_c06_forged_ptr_bounds_oob_and_mode() -> U32 {
     }
     // (b) PTR_OK_WRITE requested from PTR_OK_READ-only PFACT_PTR_VALID -> PCHK_ERR_BAD_PTR
     let ft_mode: Array<U32> = [
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_UINTERVAL64, 14u32, 0u32, 4u32, 4u32, 0u32,
-        PFACT_INTERVAL64_HI, 14u32, 0u32, 0u32, 0u32, 0u32,
-        PFACT_PTR_OFFSET_OK, 21u32, 7u32, 4u32, PTR_OK_WRITE, 0u32
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_UINTERVAL64, c4, 0u32, 4u32, 4u32, 0u32,
+        PFACT_INTERVAL64_HI, c4, 0u32, 0u32, 0u32, 0u32,
+        PFACT_PTR_OFFSET_OK, add, p0, 4u32, PTR_OK_WRITE, 0u32
     ];
     let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt, &ft_mode, 1u32, &tape, &pside, &e2) || e2[0] != PCHK_ERR_BAD_PTR {
@@ -7295,18 +6921,16 @@ fn run_c06_forged_ptr_bounds_oob_and_mode() -> U32 {
 //        CANNOT discharge POB_PTR_BOUNDS (rejected with PCHK_ERR_BAD_OB = 8).
 //    (b) PF_PTR_BOUNDS citing non-PFACT_PTR_VALID premise -> PCHK_ERR_BAD_PTR (27).
 fn run_c07_forged_ptr_bounds_kext_premise() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_MEM_LOAD, 7u32, 4u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let ml = tcb_push_row(&tape, OP_MEM_LOAD, p0, 4u32, 0u32, 0u32, 0u32, TY_U32);
     let pside_ob: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
-        14u32, POB_PTR_BOUNDS, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32
+        ml, POB_PTR_BOUNDS, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32
     ];
     let ft_ext: Array<U32> = [
-        PFACT_PTR_VALID, 7u32, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
-        PFACT_PTR_OFFSET_OK, 7u32, 7u32, 4u32, PTR_OK_READ, 0u32
+        PFACT_PTR_VALID, p0, 0u32, 16u32, PTR_OK_READ, PFACT_SCOPE_PARAM,
+        PFACT_PTR_OFFSET_OK, p0, p0, 4u32, PTR_OK_READ, 0u32
     ];
     let pt_disch: Array<U32> = [
         PF_ASSUME_PRE, 0u32, U32_MAX, U32_MAX,
@@ -7330,8 +6954,8 @@ fn run_c07_forged_ptr_bounds_kext_premise() -> U32 {
     }
     // (b) Non-PFACT_PTR_VALID premise -> PCHK_ERR_BAD_PTR (27)
     let ft_wrong: Array<U32> = [
-        PFACT_REL_EQ, 7u32, 7u32, 0u32, 0u32, 0u32,
-        PFACT_PTR_OFFSET_OK, 7u32, 7u32, 4u32, PTR_OK_READ, 0u32
+        PFACT_REL_EQ, p0, p0, 0u32, 0u32, 0u32,
+        PFACT_PTR_OFFSET_OK, p0, p0, 4u32, PTR_OK_READ, 0u32
     ];
     let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt_nodisch, &ft_wrong, 0u32, &tape, &pside_none, &e2) || e2[0] != PCHK_ERR_BAD_PTR {
@@ -7342,12 +6966,10 @@ fn run_c07_forged_ptr_bounds_kext_premise() -> U32 {
 
 // 8. Valid PF_FRAME_CHECK (PFACT_MEM_ASSIGNS with PFACT_ASSIGNS_NO_BARRIER_BIT on pure read-only fn) -> true, err == 0
 fn run_c08_valid_frame_no_barrier() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_MEM_LOAD, 7u32, 4u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_RETURN, 14u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let tape = InstructionTape::new();
+    let p0 = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let ml = tcb_push_row(&tape, OP_MEM_LOAD, p0, 4u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(&tape, OP_RETURN, ml, 0u32, 0u32, 0u32, 0u32, TY_UNIT);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
@@ -7380,13 +7002,11 @@ fn run_c08_valid_frame_no_barrier() -> U32 {
 //    (a) written_mask = 1u32 omits param 1 (rejected on written_mask)
 //    (b) written_mask = 3u32 matches param 1 while POB_ASSIGNS only permits param 0 (explicitly exercises assigns_mask)
 fn run_c09_forged_frame_unassigned_param() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64,
-        OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32,
-        OP_MEM_STORE, 14u32, 21u32, 0u32, 4u32, 0u32, TY_UNIT
-    ];
+    let tape = InstructionTape::new();
+    let _ = tcb_push_row(&tape, OP_PARAM, 0u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let p1 = tcb_push_row(&tape, OP_PARAM, 1u32, 0u32, 0u32, 0u32, 0u32, TY_USIZE64);
+    let c42 = tcb_push_row(&tape, OP_CONST, 42u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
+    let _ = tcb_push_row(&tape, OP_MEM_STORE, p1, c42, 0u32, 4u32, 0u32, TY_UNIT);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_ASSIGNS, 0u32, 0u32, PSIDE_PARAM_TAG, 4u32, 0u32, 0u32
@@ -7415,10 +7035,8 @@ fn run_c09_forged_frame_unassigned_param() -> U32 {
 
 // 10. Forged PF_FRAME_CHECK claiming PFACT_ASSIGNS_NO_BARRIER_BIT on a function containing OP_MEM_FENCE -> PCHK_ERR_BAD_FRAME (28)
 fn run_c10_forged_frame_no_barrier_fence() -> U32 {
-    let tape: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_MEM_FENCE, 0u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let tape = InstructionTape::new();
+    let _ = tcb_push_row(&tape, OP_MEM_FENCE, 0u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT);
     let pside: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
@@ -7449,19 +7067,15 @@ fn run_c11_forged_frame_no_barrier_rt_and_scratch() -> U32 {
         PF_FRAME_CHECK, 0u32, U32_MAX, U32_MAX
     ];
     // (a) OP_RUNTIME_CALL (even read-only SVC_MARK)
-    let tape_rt: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_RUNTIME_CALL, SVC_MARK, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let tape_rt = InstructionTape::new();
+    let _ = tcb_push_row(&tape_rt, OP_RUNTIME_CALL, SVC_MARK, 0u32, 0u32, 0u32, 0u32, TY_U32);
     let e1: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 1u32, &tape_rt, &pside, &e1) || e1[0] != PCHK_ERR_BAD_FRAME {
         return 20u32;
     }
     // (b) OP_SCRATCH_MARK
-    let tape_sm: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_SCRATCH_MARK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let tape_sm = InstructionTape::new();
+    let _ = tcb_push_row(&tape_sm, OP_SCRATCH_MARK, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
     let e2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 1u32, &tape_sm, &pside, &e2) || e2[0] != PCHK_ERR_BAD_FRAME {
         return 21u32;
@@ -7473,10 +7087,8 @@ fn run_c11_forged_frame_no_barrier_rt_and_scratch() -> U32 {
 //     (a) Out-of-range flags in fact_table -> PCHK_ERR_MALFORMED_FACT (15)
 //     (b) Out-of-range flags in callee contract in pside -> PCHK_ERR_BAD_FRAME (28)
 fn run_c12_forged_frame_oob_flags() -> U32 {
-    let tape_ro: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32
-    ];
+    let tape_ro = InstructionTape::new();
+    let _ = tcb_push_row(&tape_ro, OP_CONST, 0u32, 0u32, 0u32, 0u32, 0u32, TY_U32);
     let pside_ro: Array<U32> = [
         2u32, 0u32, 1u32, 0u32,
         0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY
@@ -7492,10 +7104,8 @@ fn run_c12_forged_frame_oob_flags() -> U32 {
         return 22u32;
     }
     // (b) Out-of-range flags in callee 99 contract in pside -> PCHK_ERR_BAD_FRAME (28)
-    let tape_call: Array<U32> = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        OP_CALL, 99u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT
-    ];
+    let tape_call = InstructionTape::new();
+    let _ = tcb_push_row(&tape_call, OP_CALL, 99u32, 0u32, 0u32, 0u32, 0u32, TY_UNIT);
     let pside_call_oob: Array<U32> = [
         2u32, 0u32, 1u32, 12u32,
         0u32, POB_ASSIGNS, 0u32, 0u32, 0u32, 0u32, 0u32, PASSIGNS_FLAG_EMPTY,
@@ -7529,12 +7139,7 @@ export fn main() -> U32 {
 """
     )
     out_cbmc = tmp / "tcb_forged_cbmc_ptr_frame"
-    sources_cbmc = [
-        str(ROOT / "self_host/00_schema/ir_opcodes.dew"),
-        str(ROOT / "self_host/00_schema/eval_semantics.dew"),
-        str(ROOT / "self_host/20_midend/proof_check.dew"),
-        str(harness_cbmc),
-    ]
+    sources_cbmc = _TCB_PROOF_CHECK_SOURCES + [str(harness_cbmc)]
     res_cbmc = run([str(dew_cli), "build", "-o", str(out_cbmc)] + sources_cbmc, check=False)
     if res_cbmc.returncode != 0:
         raise RuntimeError(f"CBMC ptr/frame TCB harness build failed:\n{res_cbmc.stderr}")

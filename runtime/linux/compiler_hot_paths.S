@@ -224,6 +224,39 @@ fast_entry dd_borrow_array
 slow_tail dd_borrow_array
 
 .p2align 4
+fast_entry dd_ref_probe
+    context .Lslow_dd_ref_probe
+    test %edi, %edi
+    js .Lslow_dd_ref_probe
+    cmp $4, %esi
+    jb .Lslow_dd_ref_probe
+    mov %rdi, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r10
+    not %eax
+    test %eax, %eax
+    jz .Lslow_dd_ref_probe
+    cmp %eax, 8(%r10)
+    jne .Lslow_dd_ref_probe
+    testl $0xa0000000, 4(%r10)
+    jnz .Lslow_dd_ref_probe
+    mov (%r10), %ecx
+    mov %edi, %edx
+    cmp %ecx, %edx
+    ja .Lslow_dd_ref_probe
+    sub %edx, %ecx
+    lea -3(%rsi), %r11d
+    cmp %ecx, %r11d
+    ja .Lslow_dd_ref_probe
+    mov 16(%r10), %rax
+    lea (%rax,%rdx,4), %rax
+    ret
+slow_tail dd_ref_probe
+
+.p2align 4
 fast_entry dd_ref_get
     context .Lslow_dd_ref_get
     mov %rdi, %rax
@@ -625,6 +658,2410 @@ fast_entry ds_compiler_clean_tape
 slow_tail ds_compiler_clean_tape
 
 .p2align 4
+fast_entry ds_compiler_clean_tape_items
+    slot .Lslow_ds_compiler_clean_tape_items
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_clean_tape_items
+    mov (%r10), %ecx              /* len_words */
+    cmp $16, %ecx
+    jb .Lslow_ds_compiler_clean_tape_items
+    test $7, %ecx
+    jnz .Lslow_ds_compiler_clean_tape_items
+    shr $3, %ecx                  /* count items */
+    mov 16(%r10), %r8             /* base */
+    mov %ecx, %r9d
+    shl $5, %r9
+    add %r8, %r9                  /* stop = base + count*32 */
+    xor %edx, %edx                /* has_edge_move_or_tomb = 0 */
+    lea 64(%r8), %rax             /* ptr = base + 64 (idx = 2) */
+    cmp %r9, %rax
+    jae .Lci_done
+.p2align 4
+.Lci_loop:
+    mov (%rax), %esi
+    cmp $38, %esi
+    ja .Lci_next
+    cmp $27, %esi
+    je .Lci_flag
+    cmp $3, %esi
+    je .Lci_alias
+    cmp $23, %esi
+    jb .Lci_next
+    cmp $36, %esi
+    je .Lci_flag
+    cmp $23, %esi
+    je .Lci_edge
+    cmp $38, %esi
+    je .Lci_mphi
+.Lci_next:
+    add $32, %rax
+    cmp %r9, %rax
+    jb .Lci_loop
+    test %edx, %edx
+    jz .Lci_done
+    lea 64(%r8), %rax
+.p2align 4
+.Lci_mv_loop:
+    mov (%rax), %esi
+    cmp $27, %esi
+    je .Lci_mv_zero
+    cmp $36, %esi
+    jne .Lci_mv_next
+    mov 16(%rax), %esi            /* edge */
+    mov 24(%rax), %r10d           /* phi */
+    cmp $2, %esi
+    jb .Lci_mv_zero
+    cmp $2, %r10d
+    jb .Lci_mv_zero
+    cmp %ecx, %esi
+    jae .Lci_mv_zero
+    cmp %ecx, %r10d
+    jae .Lci_mv_zero
+    shl $5, %rsi
+    shl $5, %r10
+    cmpl $23, (%r8,%rsi)
+    jne .Lci_mv_zero
+    cmpl $38, (%r8,%r10)
+    je .Lci_mv_next
+.Lci_mv_zero:
+    movl $0, 4(%rax)
+    movq $0, 8(%rax)
+    movq $0, 16(%rax)
+    movq $0, 24(%rax)
+.Lci_mv_next:
+    add $32, %rax
+    cmp %r9, %rax
+    jb .Lci_mv_loop
+.Lci_done:
+    xor %eax, %eax
+    ret
+.Lci_flag:
+    mov $1, %edx
+    jmp .Lci_next
+.Lci_alias:
+    movq $0, 8(%rax)
+    movq $0, 16(%rax)
+    movl $0, 24(%rax)
+    jmp .Lci_next
+.Lci_edge:
+    mov 12(%rax), %esi            /* move */
+    test %esi, %esi
+    jz .Lci_next
+    push %rdi
+    push %rbx
+    push %rbp
+    push %r12
+    xor %ebx, %ebx                /* head = 0 */
+    xor %ebp, %ebp                /* tail = 0 */
+    mov %ecx, %r12d               /* step budget = count */
+.Lci_edge_walk:
+    test %r12d, %r12d
+    jz .Lci_edge_abort
+    dec %r12d
+    cmp $2, %esi
+    jb .Lci_edge_abort
+    cmp %ecx, %esi
+    jae .Lci_edge_abort
+    mov %esi, %r10d
+    shl $5, %r10
+    add %r8, %r10                 /* mptr = base + mv*32 */
+    mov (%r10), %r11d
+    cmp $36, %r11d
+    je .Lci_edge_is_mv
+    cmp $27, %r11d
+    jne .Lci_edge_abort
+    mov 8(%r10), %r11d
+    jmp .Lci_edge_skip
+.Lci_edge_is_mv:
+    mov 24(%r10), %edi            /* phi */
+    cmp %ecx, %edi
+    jae .Lci_edge_abort
+    mov 8(%r10), %r11d            /* next */
+    cmp $2, %edi
+    jb .Lci_edge_skip
+    shl $5, %rdi
+    cmpl $38, (%r8,%rdi)
+    jne .Lci_edge_skip
+    mov 16(%r10), %edi            /* edge */
+    shl $5, %rdi
+    add %r8, %rdi
+    cmp %rax, %rdi
+    jne .Lci_edge_skip
+    movl $0, 8(%r10)
+    mov %ebp, 12(%r10)
+    test %ebp, %ebp
+    jz .Lci_edge_head
+    mov %ebp, %edi
+    shl $5, %rdi
+    mov %esi, 8(%r8,%rdi)
+    jmp .Lci_edge_tail
+.Lci_edge_head:
+    mov %esi, %ebx
+.Lci_edge_tail:
+    mov %esi, %ebp
+.Lci_edge_skip:
+    mov %r11d, %esi
+    test %esi, %esi
+    jnz .Lci_edge_walk
+    mov %ebx, 12(%rax)
+    mov %ebp, 20(%rax)
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %rdi
+    jmp .Lci_next
+.Lci_edge_abort:
+    movl $-1, 12(%rax)
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %rdi
+    jmp .Lslow_ds_compiler_clean_tape_items
+.Lci_mphi:
+    mov 4(%rax), %esi             /* move */
+    test %esi, %esi
+    jz .Lci_next
+    push %rdi
+    push %rbx
+    push %rbp
+    push %r12
+    xor %ebx, %ebx                /* head = 0 */
+    xor %ebp, %ebp                /* tail = 0 */
+    mov %ecx, %r12d               /* step budget = count */
+.Lci_mphi_walk:
+    test %r12d, %r12d
+    jz .Lci_mphi_abort
+    dec %r12d
+    cmp $2, %esi
+    jb .Lci_mphi_abort
+    cmp %ecx, %esi
+    jae .Lci_mphi_abort
+    mov %esi, %r10d
+    shl $5, %r10
+    add %r8, %r10                 /* mptr */
+    mov (%r10), %r11d
+    cmp $36, %r11d
+    je .Lci_mphi_is_mv
+    cmp $27, %r11d
+    jne .Lci_mphi_abort
+    mov 20(%r10), %r11d
+    jmp .Lci_mphi_skip
+.Lci_mphi_is_mv:
+    mov 16(%r10), %edi            /* edge */
+    cmp %ecx, %edi
+    jae .Lci_mphi_abort
+    mov 20(%r10), %r11d           /* next */
+    cmp $2, %edi
+    jb .Lci_mphi_skip
+    shl $5, %rdi
+    cmpl $23, (%r8,%rdi)
+    jne .Lci_mphi_skip
+    mov 24(%r10), %edi            /* phi */
+    shl $5, %rdi
+    add %r8, %rdi
+    cmp %rax, %rdi
+    jne .Lci_mphi_skip
+    movl $0, 20(%r10)
+    test %ebp, %ebp
+    jz .Lci_mphi_head
+    mov %ebp, %edi
+    shl $5, %rdi
+    mov %esi, 20(%r8,%rdi)
+    jmp .Lci_mphi_tail
+.Lci_mphi_head:
+    mov %esi, %ebx
+.Lci_mphi_tail:
+    mov %esi, %ebp
+.Lci_mphi_skip:
+    mov %r11d, %esi
+    test %esi, %esi
+    jnz .Lci_mphi_walk
+    mov %ebx, 4(%rax)
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %rdi
+    jmp .Lci_next
+.Lci_mphi_abort:
+    movl $-1, 4(%rax)
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %rdi
+    jmp .Lslow_ds_compiler_clean_tape_items
+slow_tail ds_compiler_clean_tape_items
+
+.p2align 4
+fast_entry ds_compiler_load_tape_items
+    cmpl $-1, %edi
+    jne .Lslow_ds_compiler_load_tape_items
+    cmpl $-1, %edx
+    jne .Lslow_ds_compiler_load_tape_items
+    context .Lslow_ds_compiler_load_tape_items
+    /* Resolve input slot (%rdi -> %r8) */
+    mov %rdi, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r8
+    not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_load_tape_items
+    cmp %eax, 8(%r8)
+    jne .Lslow_ds_compiler_load_tape_items
+    /* Resolve output slot (%rdx -> %r9) */
+    mov %rdx, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r9
+    not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_load_tape_items
+    cmp %eax, 8(%r9)
+    jne .Lslow_ds_compiler_load_tape_items
+    cmp %r8, %r9
+    je .Lslow_ds_compiler_load_tape_items
+    testl $0x20000000, 4(%r8)
+    jnz .Lslow_ds_compiler_load_tape_items
+    testl $0x20000000, 4(%r9)
+    jnz .Lslow_ds_compiler_load_tape_items
+    /* Header bounds check */
+    mov (%r8), %eax
+    mov %esi, %esi
+    cmp %eax, %esi
+    ja .Lslow_ds_compiler_load_tape_items
+    sub %esi, %eax
+    cmp $3, %eax
+    jb .Lslow_ds_compiler_load_tape_items
+    mov 16(%r8), %rcx
+    lea (%rcx,%rsi,4), %rcx
+    mov 4(%rcx), %r10d            /* count_items */
+    mov 8(%rcx), %r8d             /* bytes */
+    cmp $2, %r10d
+    jb .Lslow_ds_compiler_load_tape_items
+    cmp $536870911, %r10d
+    ja .Lslow_ds_compiler_load_tape_items
+    test %r8d, %r8d
+    jz .Lslow_ds_compiler_load_tape_items
+    /* words = 3 + ((bytes + 3) >> 2) */
+    lea 3(%r8), %r11
+    shr $2, %r11
+    add $3, %r11
+    cmp %rax, %r11
+    ja .Lslow_ds_compiler_load_tape_items
+    /* bytes <= count_items * 35 */
+    imul $35, %r10, %rax
+    cmp %rax, %r8
+    ja .Lslow_ds_compiler_load_tape_items
+    /* output position aligned to 8 words and no U32 overflow */
+    mov (%r9), %eax               /* position */
+    test $7, %eax
+    jnz .Lslow_ds_compiler_load_tape_items
+    mov %r10d, %r11d
+    shl $3, %r11d                 /* add_words */
+    add %eax, %r11d               /* new_pos */
+    jc .Lslow_ds_compiler_load_tape_items
+    /* return value = result_id | ((start + words) << 32) */
+    lea 3(%r8), %r11
+    shr $2, %r11
+    add $3, %r11
+    add %esi, %r11d
+    shl $32, %r11
+    mov (%rcx), %eax
+    or %rax, %r11
+
+    push %rbx
+    push %rbp
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    sub $56, %rsp
+    mov %rdi, 0(%rsp)
+    mov %rsi, 8(%rsp)
+    mov %rdx, 16(%rsp)
+    mov %r9, 24(%rsp)
+    mov %r11, 32(%rsp)
+    mov (%r9), %eax               /* position */
+    mov %r10d, %edx
+    shl $3, %edx
+    add %eax, %edx                /* new_pos */
+    mov %edx, 40(%rsp)
+    mov %eax, 44(%rsp)
+
+    lea 12(%rcx), %r13            /* data */
+    lea (%r13,%r8), %r14          /* end */
+    mov %r10d, %r12d              /* count_items */
+
+    cmp 12(%r9), %edx
+    jbe .Lli_cap_ok
+    mov %r9, %rdi
+    mov %edx, %esi
+    call ds_compiler_grow_slot
+    mov 24(%rsp), %r9
+    mov 44(%rsp), %eax
+.Lli_cap_ok:
+    mov 16(%r9), %rbx
+    lea (%rbx,%rax,4), %rbx       /* dest */
+    shl $5, %r12
+    add %rbx, %r12                /* stop = dest + count_items*32 */
+    xor %ebp, %ebp                /* idx = 0 */
+    xor %r15d, %r15d              /* zero constant */
+    lea .Lli_jt(%rip), %r8
+
+.p2align 4
+.Lli_loop:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %eax
+    inc %r13
+    movslq (%r8,%rax,4), %rcx
+    add %r8, %rcx
+    jmp *%rcx
+
+.p2align 4
+.Lli_next:
+    add $32, %rbx
+    inc %ebp
+    cmp %r12, %rbx
+    jb .Lli_loop
+
+.Lli_done:
+    cmp %r14, %r13
+    jne .Lli_abort
+    mov 24(%rsp), %r9
+    mov 40(%rsp), %edx
+    mov %edx, (%r9)
+    mov 32(%rsp), %rax
+    add $56, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    ret
+
+.Lli_abort:
+    mov 0(%rsp), %rdi
+    mov 8(%rsp), %rsi
+    mov 16(%rsp), %rdx
+    add $56, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    jmp .Lslow_ds_compiler_load_tape_items
+
+/* --- Tag handlers for ds_compiler_load_tape_items --- */
+
+/* 16..63: OP_ARG_LINK 1-byte */
+.p2align 4
+.Lli_arg1:
+    sub $16, %eax
+    mov %eax, %ecx
+    shr $4, %ecx
+    and $15, %eax
+    inc %eax
+    mov %ebp, %edx
+    sub %eax, %edx
+    movl $5, (%rbx)
+    mov %edx, 4(%rbx)
+    xor %edx, %edx
+    lea (%rbp,%rcx), %eax
+    test %ecx, %ecx
+    cmovnz %eax, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 70..85: OP_CONST 0, ty = b0-70 */
+.p2align 4
+.Lli_c0:
+    sub $70, %eax
+    mov %r15, (%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 86..101: OP_CONST 1, ty = b0-86 */
+.p2align 4
+.Lli_c1:
+    sub $86, %eax
+    mov %r15d, (%rbx)
+    movl $1, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 102..117: OP_CONST u8, ty = b0-102 */
+.p2align 4
+.Lli_c8:
+    cmp %r14, %r13
+    jae .Lli_abort
+    sub $102, %eax
+    movzbl (%r13), %edx
+    inc %r13
+    mov %r15d, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 118..133: OP_CONST u16, ty = b0-118 */
+.p2align 4
+.Lli_c16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    sub $118, %eax
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %r15d, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 134..149: OP_ALIAS(3) d8, ty = b0-134 */
+.p2align 4
+.Lli_alias:
+    cmp %r14, %r13
+    jae .Lli_abort
+    sub $134, %eax
+    movzbl (%r13), %ecx
+    inc %r13
+    mov %ebp, %edx
+    sub %ecx, %edx
+    movl $3, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 150..165: unary op8, d8, ty = b0-150 */
+.p2align 4
+.Lli_un:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    sub $150, %eax
+    movzbl (%r13), %edx
+    movzbl 1(%r13), %esi
+    mov %rcx, %r13
+    mov %edx, (%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 166..181: binary op8, d1_8, d2_8, ty = b0-166 */
+.p2align 4
+.Lli_bin:
+    lea 3(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    sub $166, %eax
+    movzbl (%r13), %edx
+    movzbl 1(%r13), %esi
+    movzbl 2(%r13), %edi
+    mov %rcx, %r13
+    mov %edx, (%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %edi, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 184..199: OP_RUNTIME_CALL(28) svc8, d8, ty = b0-184 */
+.p2align 4
+.Lli_rt:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    sub $184, %eax
+    movzbl (%r13), %edx
+    movzbl 1(%r13), %esi
+    mov %rcx, %r13
+    movl $28, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 206..221: OP_PARAM(1) idx8, ty = b0-206 */
+.p2align 4
+.Lli_param:
+    cmp %r14, %r13
+    jae .Lli_abort
+    sub $206, %eax
+    movzbl (%r13), %edx
+    inc %r13
+    movl $1, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 222..237: OP_PHI(38) w1=0, d8, ty = b0-222 */
+.p2align 4
+.Lli_phi:
+    cmp %r14, %r13
+    jae .Lli_abort
+    sub $222, %eax
+    movzbl (%r13), %ecx
+    inc %r13
+    mov %ebp, %edx
+    sub %ecx, %edx
+    movl $38, (%rbx)
+    mov %r15d, 4(%rbx)
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 1..12, 14: fixed 1-byte op */
+.Lli_fixed:
+    lea .Lli_fixed_ops(%rip), %rcx
+    movzbl (%rcx,%rax), %edx
+    movzbl 16(%rcx,%rax), %esi
+    mov %rdx, (%rbx)
+    mov %r15d, 8(%rbx)
+    mov %esi, 12(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 13, 15: RLE run of 27 or 59 */
+.Lli_rle:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %ecx
+    inc %r13
+    test %ecx, %ecx
+    jz .Lli_abort
+    mov %rcx, %rdx
+    shl $5, %rdx
+    mov %r12, %rsi
+    sub %rbx, %rsi
+    cmp %rsi, %rdx
+    ja .Lli_abort
+    mov $27, %edx
+    mov $59, %esi
+    cmp $13, %eax
+    cmovne %esi, %edx
+.Lli_rle_lp:
+    mov %rdx, (%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    add $32, %rbx
+    inc %ebp
+    dec %ecx
+    jnz .Lli_rle_lp
+    cmp %r12, %rbx
+    jb .Lli_loop
+    jmp .Lli_done
+
+/* 64..66: OP_ARG_LINK 2-byte */
+.Lli_arg2:
+    cmp %r14, %r13
+    jae .Lli_abort
+    sub $64, %eax
+    movzbl (%r13), %ecx
+    inc %r13
+    mov %ebp, %edx
+    sub %ecx, %edx
+    movl $5, (%rbx)
+    mov %edx, 4(%rbx)
+    xor %edx, %edx
+    lea (%rbp,%rax), %ecx
+    test %eax, %eax
+    cmovnz %ecx, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 67: OP_ARG_LINK u16, u16 */
+.Lli_arg67:
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    movzwl 2(%r13), %esi
+    mov %rcx, %r13
+    movl $5, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %rsi, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 68: OP_ARG_LINK u16, 0 */
+.Lli_arg68:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    movl $5, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 182: OP_PHI(38) w7=u8, w2=idx-u8, w1=u16 */
+.Lli_182:
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzbl 1(%r13), %esi
+    movzwl 2(%r13), %edx
+    mov %rcx, %r13
+    movl $38, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 183: OP_EDGE_MOVE(36) compact */
+.Lli_183:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %esi
+    inc %r13
+    movl $36, (%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    test $1, %esi
+    jz .Lli_183_w1_16
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %ecx
+    inc %r13
+    mov %ebp, %edx
+    sub %ecx, %edx
+    mov %edx, 4(%rbx)
+    jmp .Lli_183_w2
+.Lli_183_w1_16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 4(%rbx)
+.Lli_183_w2:
+    test $2, %esi
+    jz .Lli_183_w3
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %ecx
+    inc %r13
+    lea (%rbp,%rcx), %edx
+    mov %edx, 8(%rbx)
+.Lli_183_w3:
+    test $4, %esi
+    jz .Lli_183_w4
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %ecx
+    inc %r13
+    mov %ebp, %edx
+    sub %ecx, %edx
+    mov %edx, 12(%rbx)
+.Lli_183_w4:
+    test $8, %esi
+    jz .Lli_183_w4_16
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %ecx
+    inc %r13
+    lea (%rbp,%rcx), %edx
+    mov %edx, 16(%rbx)
+    jmp .Lli_183_w5
+.Lli_183_w4_16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 16(%rbx)
+.Lli_183_w5:
+    test $16, %esi
+    jz .Lli_183_w6
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 20(%rbx)
+.Lli_183_w6:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 24(%rbx)
+    jmp .Lli_next
+
+/* 200: OP_EDGE(23) w2=u16 */
+.Lli_200:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    movl $23, (%rbx)
+    mov %r15d, 4(%rbx)
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 201: OP_EDGE(23) w2=u16, w3=idx-u8, w5=idx-u8 */
+.Lli_201:
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    movzbl 2(%r13), %esi
+    movzbl 3(%r13), %edi
+    mov %rcx, %r13
+    movl $23, (%rbx)
+    mov %r15d, 4(%rbx)
+    mov %edx, 8(%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 12(%rbx)
+    mov %r15d, 16(%rbx)
+    mov %ebp, %edx
+    sub %edi, %edx
+    mov %edx, 20(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 202: OP_EDGE(23) w2=u16, w3=u16, w5=u16 */
+.Lli_202:
+    lea 6(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    movzwl 2(%r13), %esi
+    movzwl 4(%r13), %edi
+    mov %rcx, %r13
+    movl $23, (%rbx)
+    mov %r15d, 4(%rbx)
+    mov %edx, 8(%rbx)
+    mov %esi, 12(%rbx)
+    mov %r15d, 16(%rbx)
+    mov %edi, 20(%rbx)
+    mov %r15, 24(%rbx)
+    jmp .Lli_next
+
+/* 204: OP_BRANCH(22) w1=idx-u8, w2=idx+1, w6=u16 */
+.Lli_204:
+    lea 3(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %esi
+    movzwl 1(%r13), %edi
+    mov %rcx, %r13
+    movl $22, (%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 4(%rbx)
+    lea 1(%rbp), %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %rdi, 24(%rbx)
+    jmp .Lli_next
+
+/* 205: OP_BRANCH(22) w1=idx-u8, w2=u16, w6=u16 */
+.Lli_205:
+    lea 5(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %esi
+    movzwl 1(%r13), %edx
+    movzwl 3(%r13), %edi
+    mov %rcx, %r13
+    movl $22, (%rbx)
+    mov %ebp, %ecx
+    sub %esi, %ecx
+    mov %ecx, 4(%rbx)
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %rdi, 24(%rbx)
+    jmp .Lli_next
+
+/* 238: OP_CALL(4) w7=u8, w1=u16 */
+.Lli_238:
+    lea 3(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzwl 1(%r13), %edx
+    mov %rcx, %r13
+    movl $4, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 239: OP_CALL(4) w7=u8, w2=idx-u8, w1=u16 */
+.Lli_239:
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzbl 1(%r13), %esi
+    movzwl 2(%r13), %edx
+    mov %rcx, %r13
+    movl $4, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 240: OP_CALL(4) w7=u8, w2=idx-u8, w1=u32 */
+.Lli_240:
+    lea 6(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzbl 1(%r13), %esi
+    mov 2(%r13), %edx
+    mov %rcx, %r13
+    movl $4, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 241: OP_CALL(4) w7=u8, w1=u32 */
+.Lli_241:
+    lea 5(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    mov 1(%r13), %edx
+    mov %rcx, %r13
+    movl $4, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 242: OP_CONST(0) w7=u8, w1=u32 */
+.Lli_242:
+    lea 5(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    mov 1(%r13), %edx
+    mov %rcx, %r13
+    mov %r15d, (%rbx)
+    mov %edx, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 243: OP_OBJECT_STORE(12) w1=idx-u8, w2=idx-u8, w6=u8 */
+.Lli_243:
+    lea 3(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %esi
+    movzbl 1(%r13), %edi
+    movzbl 2(%r13), %eax
+    mov %rcx, %r13
+    movl $12, (%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %edi, %edx
+    mov %rdx, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %rax, 24(%rbx)
+    jmp .Lli_next
+
+/* 244: OP_OBJECT_LOAD(13) w7=u8, w1=idx-u8, w2=u8 */
+.Lli_244:
+    lea 3(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzbl 1(%r13), %esi
+    movzbl 2(%r13), %edi
+    mov %rcx, %r13
+    movl $13, (%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 4(%rbx)
+    mov %rdi, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15d, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 245: compact generic (op8, subtag for w1, w2, w7) */
+.Lli_245:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzbl 1(%r13), %esi
+    mov %rcx, %r13
+    mov %rax, (%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    mov %esi, %eax
+    and $3, %eax
+    jz .Lli_245_k2
+    cmp $3, %eax
+    je .Lli_245_k1_16
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %edx
+    inc %r13
+    cmp $1, %eax
+    jne .Lli_245_k1_st
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    mov %ecx, %edx
+.Lli_245_k1_st:
+    mov %edx, 4(%rbx)
+    jmp .Lli_245_k2
+.Lli_245_k1_16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 4(%rbx)
+.Lli_245_k2:
+    mov %esi, %eax
+    shr $2, %eax
+    and $3, %eax
+    jz .Lli_245_k7
+    cmp $3, %eax
+    je .Lli_245_k2_16
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %edx
+    inc %r13
+    cmp $1, %eax
+    jne .Lli_245_k2_st
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    mov %ecx, %edx
+.Lli_245_k2_st:
+    mov %edx, 8(%rbx)
+    jmp .Lli_245_k7
+.Lli_245_k2_16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 8(%rbx)
+.Lli_245_k7:
+    mov %esi, %eax
+    shr $4, %eax
+    and $3, %eax
+    jz .Lli_next
+    cmp $1, %eax
+    je .Lli_245_k7_8
+    cmp $2, %eax
+    je .Lli_245_k7_16
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    mov (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 28(%rbx)
+    jmp .Lli_next
+.Lli_245_k7_8:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %edx
+    inc %r13
+    mov %edx, 28(%rbx)
+    jmp .Lli_next
+.Lli_245_k7_16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 28(%rbx)
+    jmp .Lli_next
+
+/* 246: OP_CALL(4) compact generic */
+.Lli_246:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %esi
+    inc %r13
+    movl $4, (%rbx)
+    mov %r15d, 4(%rbx)
+    mov %r15, 8(%rbx)
+    mov %r15, 16(%rbx)
+    mov %r15, 24(%rbx)
+    mov %esi, %eax
+    and $3, %eax
+    jz .Lli_246_k2
+    cmp $1, %eax
+    je .Lli_246_k1_8
+    cmp $2, %eax
+    je .Lli_246_k1_16
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    mov (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 4(%rbx)
+    jmp .Lli_246_k2
+.Lli_246_k1_8:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %edx
+    inc %r13
+    mov %edx, 4(%rbx)
+    jmp .Lli_246_k2
+.Lli_246_k1_16:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    mov %edx, 4(%rbx)
+.Lli_246_k2:
+    test $12, %esi
+    jz .Lli_245_k7
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %ecx
+    inc %r13
+    mov %ebp, %edx
+    sub %ecx, %edx
+    mov %edx, 8(%rbx)
+    jmp .Lli_245_k7
+
+/* 247: OP_SELECT(35) w7=u8, w1=idx-u8, w2=idx-u8, c=idx-u8 (w3=w6=c) */
+.Lli_247:
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzbl (%r13), %eax
+    movzbl 1(%r13), %esi
+    movzbl 2(%r13), %edi
+    movzbl 3(%r13), %r9d
+    mov %rcx, %r13
+    movl $35, (%rbx)
+    mov %ebp, %edx
+    sub %esi, %edx
+    mov %edx, 4(%rbx)
+    mov %ebp, %edx
+    sub %edi, %edx
+    mov %edx, 8(%rbx)
+    mov %ebp, %edx
+    sub %r9d, %edx
+    mov %edx, 12(%rbx)
+    mov %r15, 16(%rbx)
+    mov %edx, 24(%rbx)
+    mov %eax, 28(%rbx)
+    jmp .Lli_next
+
+/* 0: generic 16-bit tag + 8 variable-width words */
+.Lli_gen:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %esi           /* tag */
+    mov %rcx, %r13
+    xor %edi, %edi                /* byte offset 0..28 */
+.Lli_gen_lp:
+    mov %esi, %eax
+    and $3, %eax
+    jz .Lli_gen_z
+    cmp $1, %eax
+    je .Lli_gen_1
+    cmp $2, %eax
+    je .Lli_gen_2
+    lea 4(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    mov (%r13), %edx
+    mov %rcx, %r13
+    jmp .Lli_gen_st
+.Lli_gen_1:
+    cmp %r14, %r13
+    jae .Lli_abort
+    movzbl (%r13), %edx
+    inc %r13
+    jmp .Lli_gen_st
+.Lli_gen_2:
+    lea 2(%r13), %rcx
+    cmp %r14, %rcx
+    ja .Lli_abort
+    movzwl (%r13), %edx
+    mov %rcx, %r13
+    jmp .Lli_gen_st
+.Lli_gen_z:
+    xor %edx, %edx
+.Lli_gen_st:
+    mov %edx, (%rbx,%rdi)
+    shr $2, %esi
+    add $4, %rdi
+    cmp $32, %rdi
+    jb .Lli_gen_lp
+    jmp .Lli_next
+
+.p2align 4
+.Lli_fixed_ops:
+    .byte 0, 27, 57, 59, 2, 37, 39, 45, 21, 21, 21, 27, 46, 0, 58, 0
+    .byte 0,  0,  0,  0, 0,  0,  0,  0,  0,  1,  2,  1,  0, 0,  0, 0
+
+.p2align 4
+.Lli_jt:
+    .long .Lli_gen - .Lli_jt      /* 0 */
+    .long .Lli_fixed - .Lli_jt    /* 1 */
+    .long .Lli_fixed - .Lli_jt    /* 2 */
+    .long .Lli_fixed - .Lli_jt    /* 3 */
+    .long .Lli_fixed - .Lli_jt    /* 4 */
+    .long .Lli_fixed - .Lli_jt    /* 5 */
+    .long .Lli_fixed - .Lli_jt    /* 6 */
+    .long .Lli_fixed - .Lli_jt    /* 7 */
+    .long .Lli_fixed - .Lli_jt    /* 8 */
+    .long .Lli_fixed - .Lli_jt    /* 9 */
+    .long .Lli_fixed - .Lli_jt    /* 10 */
+    .long .Lli_fixed - .Lli_jt    /* 11 */
+    .long .Lli_fixed - .Lli_jt    /* 12 */
+    .long .Lli_rle - .Lli_jt      /* 13 */
+    .long .Lli_fixed - .Lli_jt    /* 14 */
+    .long .Lli_rle - .Lli_jt      /* 15 */
+    .rept 48
+    .long .Lli_arg1 - .Lli_jt     /* 16..63 */
+    .endr
+    .long .Lli_arg2 - .Lli_jt     /* 64 */
+    .long .Lli_arg2 - .Lli_jt     /* 65 */
+    .long .Lli_arg2 - .Lli_jt     /* 66 */
+    .long .Lli_arg67 - .Lli_jt    /* 67 */
+    .long .Lli_arg68 - .Lli_jt    /* 68 */
+    .long .Lli_abort - .Lli_jt    /* 69 */
+    .rept 16
+    .long .Lli_c0 - .Lli_jt       /* 70..85 */
+    .endr
+    .rept 16
+    .long .Lli_c1 - .Lli_jt       /* 86..101 */
+    .endr
+    .rept 16
+    .long .Lli_c8 - .Lli_jt       /* 102..117 */
+    .endr
+    .rept 16
+    .long .Lli_c16 - .Lli_jt      /* 118..133 */
+    .endr
+    .rept 16
+    .long .Lli_alias - .Lli_jt    /* 134..149 */
+    .endr
+    .rept 16
+    .long .Lli_un - .Lli_jt       /* 150..165 */
+    .endr
+    .rept 16
+    .long .Lli_bin - .Lli_jt      /* 166..181 */
+    .endr
+    .long .Lli_182 - .Lli_jt      /* 182 */
+    .long .Lli_183 - .Lli_jt      /* 183 */
+    .rept 16
+    .long .Lli_rt - .Lli_jt       /* 184..199 */
+    .endr
+    .long .Lli_200 - .Lli_jt      /* 200 */
+    .long .Lli_201 - .Lli_jt      /* 201 */
+    .long .Lli_202 - .Lli_jt      /* 202 */
+    .long .Lli_abort - .Lli_jt    /* 203 */
+    .long .Lli_204 - .Lli_jt      /* 204 */
+    .long .Lli_205 - .Lli_jt      /* 205 */
+    .rept 16
+    .long .Lli_param - .Lli_jt    /* 206..221 */
+    .endr
+    .rept 16
+    .long .Lli_phi - .Lli_jt      /* 222..237 */
+    .endr
+    .long .Lli_238 - .Lli_jt      /* 238 */
+    .long .Lli_239 - .Lli_jt      /* 239 */
+    .long .Lli_240 - .Lli_jt      /* 240 */
+    .long .Lli_241 - .Lli_jt      /* 241 */
+    .long .Lli_242 - .Lli_jt      /* 242 */
+    .long .Lli_243 - .Lli_jt      /* 243 */
+    .long .Lli_244 - .Lli_jt      /* 244 */
+    .long .Lli_245 - .Lli_jt      /* 245 */
+    .long .Lli_246 - .Lli_jt      /* 246 */
+    .long .Lli_247 - .Lli_jt      /* 247 */
+    .rept 8
+    .long .Lli_abort - .Lli_jt    /* 248..255 */
+    .endr
+slow_tail ds_compiler_load_tape_items
+
+.p2align 4
+fast_entry ds_compiler_save_tape_items
+    cmpl $-1, %edi
+    jne .Lslow_ds_compiler_save_tape_items
+    cmpl $-1, %esi
+    jne .Lslow_ds_compiler_save_tape_items
+    context .Lslow_ds_compiler_save_tape_items
+    /* Resolve output slot (%rdi -> %r8) */
+    mov %rdi, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r8
+    not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_save_tape_items
+    cmp %eax, 8(%r8)
+    jne .Lslow_ds_compiler_save_tape_items
+    /* Resolve input slot (%rsi -> %r9) */
+    mov %rsi, %rax
+    shr $32, %rax
+    mov %eax, %r11d
+    and $255, %r11d
+    shl $5, %r11d
+    lea 512(%r10,%r11), %r9
+    not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_save_tape_items
+    cmp %eax, 8(%r9)
+    jne .Lslow_ds_compiler_save_tape_items
+    cmp %r8, %r9
+    je .Lslow_ds_compiler_save_tape_items
+    testl $0x20000000, 4(%r8)
+    jnz .Lslow_ds_compiler_save_tape_items
+    testl $0x20000000, 4(%r9)
+    jnz .Lslow_ds_compiler_save_tape_items
+    /* Validate count_items >= 2, in_words >= 16, (in_words & 7) == 0, count_items <= in_words >> 3 */
+    cmp $2, %ecx
+    jb .Lslow_ds_compiler_save_tape_items
+    mov (%r9), %eax
+    cmp $16, %eax
+    jb .Lslow_ds_compiler_save_tape_items
+    test $7, %eax
+    jnz .Lslow_ds_compiler_save_tape_items
+    shr $3, %eax
+    cmp %eax, %ecx
+    ja .Lslow_ds_compiler_save_tape_items
+    /* capacity = start + 3 + ((count_items * 35 + 3) >> 2) <= U32_MAX */
+    mov %ecx, %eax
+    imul $35, %rax, %rax
+    add $3, %rax
+    shr $2, %rax
+    add $3, %rax
+    mov (%r8), %r10d              /* start */
+    add %r10, %rax                /* capacity */
+    mov %eax, %r11d
+    cmp %r11, %rax
+    jne .Lslow_ds_compiler_save_tape_items
+
+    push %rbx
+    push %rbp
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    sub $40, %rsp
+    mov %r8, 0(%rsp)              /* output slot */
+    mov %r10d, 8(%rsp)            /* start */
+    mov %edx, 12(%rsp)            /* result_id */
+    mov %ecx, 16(%rsp)            /* count_items */
+    mov 16(%r9), %r12             /* source = input base */
+
+    cmp 12(%r8), %eax
+    jbe .Lsi_cap_ok
+    mov %r8, %rdi
+    mov %eax, %esi
+    call ds_compiler_grow_slot
+    mov 0(%rsp), %r8
+    mov 8(%rsp), %r10d
+    mov 16(%rsp), %ecx
+.Lsi_cap_ok:
+    mov 16(%r8), %r14
+    lea (%r14,%r10,4), %r14       /* header */
+    lea 12(%r14), %r15            /* first */
+    mov %r15, %rbx                /* data */
+    mov %ecx, %r13d
+    shl $5, %r13
+    add %r12, %r13                /* stop = source + count_items*32 */
+    xor %ebp, %ebp                /* idx = 0 */
+
+.p2align 4
+.Lsi_loop:
+    cmp %r13, %r12
+    jae .Lsi_done
+    mov (%r12), %eax              /* w0 */
+    cmp $2, %ebp
+    jb .Lsi_generic
+    /* Check fast stripped ops before reading w1..w7 */
+    cmp $59, %eax
+    je .Lsi_strip59
+    cmp $57, %eax
+    je .Lsi_strip57
+    cmp $58, %eax
+    je .Lsi_strip58
+    cmp $2, %eax
+    je .Lsi_strip2
+    cmp $37, %eax
+    je .Lsi_strip37
+    cmp $39, %eax
+    je .Lsi_strip39
+    cmp $45, %eax
+    je .Lsi_strip45
+    /* Check z3456 = (w3|w4|w5|w6) == 0 via two 64-bit loads */
+    mov 12(%r12), %r9
+    or 20(%r12), %r9
+    jnz .Lsi_nonz3456
+    mov 4(%r12), %edx             /* w1 */
+    mov 8(%r12), %esi             /* w2 */
+    mov 28(%r12), %edi            /* w7 */
+    /* Hot #1: OP_ARG_LINK (w0 == 5, w7 == 0) */
+    cmp $5, %eax
+    je .Lsi_arglink
+    /* Hot #2: OP_CONST (w0 == 0, w2 == 0, w7 <= 15) */
+    test %eax, %eax
+    jz .Lsi_const
+    /* Hot #3: OP_TOMBSTONE (w0 == 27, w1|w2|w7 == 0) */
+    cmp $27, %eax
+    je .Lsi_tomb
+    /* Hot #4: OP_RUNTIME_CALL (w0 == 28) */
+    cmp $28, %eax
+    je .Lsi_rtcall
+    /* Hot #5: OP_ALIAS (w0 == 3) */
+    cmp $3, %eax
+    je .Lsi_alias
+    /* Hot #6: OP_CALL (w0 == 4) */
+    cmp $4, %eax
+    je .Lsi_call
+    /* Hot #7: OP_PARAM (w0 == 1) */
+    cmp $1, %eax
+    je .Lsi_param
+    /* Hot #8: OP_PHI (w0 == 38) */
+    cmp $38, %eax
+    je .Lsi_phi
+    /* Hot #9: OP_OBJECT_LOAD (w0 == 13) */
+    cmp $13, %eax
+    je .Lsi_objload
+    /* Hot #10: OP_EDGE empty (w0 == 23) */
+    cmp $23, %eax
+    je .Lsi_edge200
+    /* OP_BLOCK(21) empty or OP_OBJECT_ELIDED(46) empty */
+    cmp $21, %eax
+    je .Lsi_blk21_z
+    cmp $46, %eax
+    je .Lsi_elided46
+.Lsi_z_uni_bin:
+    /* Unary (150..165) / Binary (166..181) when w0<=255, w7<=15 */
+    cmp $255, %eax
+    ja .Lsi_generic
+    cmp $15, %edi
+    ja .Lsi_try245
+    cmp %ebp, %edx
+    jae .Lsi_try245
+    mov %ebp, %ecx
+    sub %edx, %ecx                /* d1 = idx - w1 */
+    cmp $255, %ecx
+    ja .Lsi_try245
+    test %esi, %esi
+    jnz .Lsi_z_bin
+    lea 150(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %al, 1(%rbx)
+    mov %cl, 2(%rbx)
+    add $3, %rbx
+    jmp .Lsi_next
+.Lsi_z_bin:
+    cmp %ebp, %esi
+    jae .Lsi_try245
+    mov %ebp, %r9d
+    sub %esi, %r9d                /* d2 = idx - w2 */
+    cmp $255, %r9d
+    ja .Lsi_try245
+    lea 166(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %al, 1(%rbx)
+    mov %cl, 2(%rbx)
+    mov %r9b, 3(%rbx)
+    add $4, %rbx
+    jmp .Lsi_next
+
+.p2align 4
+.Lsi_next:
+    add $32, %r12
+    inc %ebp
+    jmp .Lsi_loop
+
+.Lsi_strip2:
+    movb $4, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_strip37:
+    movb $5, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_strip39:
+    movb $6, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_strip45:
+    movb $7, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_strip57:
+    movb $2, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_strip58:
+    movb $14, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_strip59:
+    mov $1, %ecx
+    add $32, %r12
+    inc %ebp
+.Lsi_s59_lp:
+    cmp %r13, %r12
+    jae .Lsi_s59_end
+    cmp $255, %ecx
+    jae .Lsi_s59_end
+    cmpl $59, (%r12)
+    jne .Lsi_s59_end
+    inc %ecx
+    add $32, %r12
+    inc %ebp
+    jmp .Lsi_s59_lp
+.Lsi_s59_end:
+    cmp $1, %ecx
+    jne .Lsi_s59_rle
+    movb $3, (%rbx)
+    inc %rbx
+    jmp .Lsi_loop
+.Lsi_s59_rle:
+    movb $15, (%rbx)
+    mov %cl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_loop
+
+.p2align 4
+.Lsi_arglink:
+    test %edi, %edi
+    jnz .Lsi_z_uni_bin
+    cmp %ebp, %edx
+    jae .Lsi_arg_u16
+    mov %ebp, %ecx
+    sub %edx, %ecx                /* d = idx - w1 */
+    cmp $255, %ecx
+    ja .Lsi_arg_u16
+    xor %r8d, %r8d                /* lnk = 0 */
+    test %esi, %esi
+    jz .Lsi_arg_d
+    lea 1(%rbp), %r9d
+    cmp %r9d, %esi
+    je .Lsi_arg_lnk1
+    lea 2(%rbp), %r9d
+    cmp %r9d, %esi
+    jne .Lsi_arg_u16
+    mov $2, %r8d
+    jmp .Lsi_arg_d
+.Lsi_arg_lnk1:
+    mov $1, %r8d
+.Lsi_arg_d:
+    cmp $16, %ecx
+    ja .Lsi_arg_d255
+    shl $4, %r8d
+    lea 15(%r8,%rcx), %r8d
+    mov %r8b, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_arg_d255:
+    add $64, %r8d
+    mov %r8b, (%rbx)
+    mov %cl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+.Lsi_arg_u16:
+    cmp $65535, %edx
+    ja .Lsi_generic
+    test %esi, %esi
+    jnz .Lsi_arg_67
+    movb $68, (%rbx)
+    mov %dx, 1(%rbx)
+    add $3, %rbx
+    jmp .Lsi_next
+.Lsi_arg_67:
+    cmp $65535, %esi
+    ja .Lsi_generic
+    movb $67, (%rbx)
+    mov %dx, 1(%rbx)
+    mov %si, 3(%rbx)
+    add $5, %rbx
+    jmp .Lsi_next
+
+.p2align 4
+.Lsi_const:
+    test %esi, %esi
+    jnz .Lsi_try245
+    cmp $15, %edi
+    ja .Lsi_try245
+    test %edx, %edx
+    jnz .Lsi_c_nz
+    lea 70(%rdi), %r8d
+    mov %r8b, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_c_nz:
+    cmp $1, %edx
+    jne .Lsi_c_gt1
+    lea 86(%rdi), %r8d
+    mov %r8b, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_c_gt1:
+    cmp $255, %edx
+    ja .Lsi_c_gt8
+    lea 102(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %dl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+.Lsi_c_gt8:
+    cmp $65535, %edx
+    ja .Lsi_c_32
+    lea 118(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %dx, 1(%rbx)
+    add $3, %rbx
+    jmp .Lsi_next
+.Lsi_c_32:
+    movb $242, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %edx, 2(%rbx)
+    add $6, %rbx
+    jmp .Lsi_next
+
+.Lsi_tomb:
+    mov %edx, %r8d
+    or %esi, %r8d
+    or %edi, %r8d
+    jnz .Lsi_z_uni_bin
+    mov $1, %ecx
+    add $32, %r12
+    inc %ebp
+.Lsi_tomb_lp:
+    cmp %r13, %r12
+    jae .Lsi_tomb_end
+    cmp $255, %ecx
+    jae .Lsi_tomb_end
+    cmpl $27, (%r12)
+    jne .Lsi_tomb_end
+    mov 4(%r12), %r9
+    or 12(%r12), %r9
+    or 20(%r12), %r9
+    jnz .Lsi_tomb_end
+    cmpl $0, 28(%r12)
+    jne .Lsi_tomb_end
+    inc %ecx
+    add $32, %r12
+    inc %ebp
+    jmp .Lsi_tomb_lp
+.Lsi_tomb_end:
+    cmp $1, %ecx
+    jne .Lsi_tomb_rle
+    movb $1, (%rbx)
+    inc %rbx
+    jmp .Lsi_loop
+.Lsi_tomb_rle:
+    movb $13, (%rbx)
+    mov %cl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_loop
+
+.Lsi_rtcall:
+    cmp $15, %edi
+    ja .Lsi_try245
+    cmp $255, %edx
+    ja .Lsi_try245
+    cmp %ebp, %esi
+    jae .Lsi_try245
+    mov %ebp, %ecx
+    sub %esi, %ecx
+    cmp $255, %ecx
+    ja .Lsi_try245
+    lea 184(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %dl, 1(%rbx)
+    mov %cl, 2(%rbx)
+    add $3, %rbx
+    jmp .Lsi_next
+
+.Lsi_alias:
+    cmp $15, %edi
+    ja .Lsi_try245
+    test %esi, %esi
+    jnz .Lsi_z_uni_bin
+    cmp %ebp, %edx
+    jae .Lsi_try245
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_try245
+    lea 134(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %cl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+
+.Lsi_call:
+    test %esi, %esi
+    jz .Lsi_call_noarg
+    cmp %ebp, %esi
+    jae .Lsi_try245
+    mov %ebp, %ecx
+    sub %esi, %ecx
+    cmp $255, %ecx
+    ja .Lsi_try245
+    cmp $15, %edi
+    ja .Lsi_call246
+    cmp $65535, %edx
+    ja .Lsi_call240
+    movb $239, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %cl, 2(%rbx)
+    mov %dx, 3(%rbx)
+    add $5, %rbx
+    jmp .Lsi_next
+.Lsi_call240:
+    movb $240, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %cl, 2(%rbx)
+    mov %edx, 3(%rbx)
+    add $7, %rbx
+    jmp .Lsi_next
+.Lsi_call_noarg:
+    cmp $15, %edi
+    ja .Lsi_call246
+    cmp $65535, %edx
+    ja .Lsi_call241
+    movb $238, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %dx, 2(%rbx)
+    add $4, %rbx
+    jmp .Lsi_next
+.Lsi_call241:
+    movb $241, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %edx, 2(%rbx)
+    add $6, %rbx
+    jmp .Lsi_next
+.Lsi_call246:
+    /* Tag 246: w0=4, z3456, w2==0 or d2<=255 */
+    xor %r8d, %r8d                /* k1 */
+    test %edx, %edx
+    jz .Lsi_246_k2
+    mov $1, %r8d
+    cmp $255, %edx
+    jbe .Lsi_246_k2
+    mov $2, %r8d
+    cmp $65535, %edx
+    jbe .Lsi_246_k2
+    mov $3, %r8d
+.Lsi_246_k2:
+    xor %r9d, %r9d                /* k2 */
+    test %esi, %esi
+    jz .Lsi_246_k7
+    mov $1, %r9d
+.Lsi_246_k7:
+    xor %r10d, %r10d              /* k7 */
+    test %edi, %edi
+    jz .Lsi_246_emit
+    mov $1, %r10d
+    cmp $255, %edi
+    jbe .Lsi_246_emit
+    mov $2, %r10d
+    cmp $65535, %edi
+    jbe .Lsi_246_emit
+    mov $3, %r10d
+.Lsi_246_emit:
+    movb $246, (%rbx)
+    mov %r9d, %r11d
+    shl $2, %r11d
+    or %r8d, %r11d
+    mov %r10d, %eax
+    shl $4, %eax
+    or %eax, %r11d
+    mov %r11b, 1(%rbx)
+    add $2, %rbx
+    cmp $1, %r8d
+    jb .Lsi_246_w2
+    je .Lsi_246_w1_1
+    cmp $2, %r8d
+    je .Lsi_246_w1_2
+    mov %edx, (%rbx)
+    add $4, %rbx
+    jmp .Lsi_246_w2
+.Lsi_246_w1_1:
+    mov %dl, (%rbx)
+    inc %rbx
+    jmp .Lsi_246_w2
+.Lsi_246_w1_2:
+    mov %dx, (%rbx)
+    add $2, %rbx
+.Lsi_246_w2:
+    test %r9d, %r9d
+    jz .Lsi_246_w7
+    mov %cl, (%rbx)
+    inc %rbx
+.Lsi_246_w7:
+    cmp $1, %r10d
+    jb .Lsi_next
+    je .Lsi_246_w7_1
+    cmp $2, %r10d
+    je .Lsi_246_w7_2
+    mov %edi, (%rbx)
+    add $4, %rbx
+    jmp .Lsi_next
+.Lsi_246_w7_1:
+    mov %dil, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+.Lsi_246_w7_2:
+    mov %di, (%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+
+.Lsi_param:
+    cmp $15, %edi
+    ja .Lsi_try245
+    test %esi, %esi
+    jnz .Lsi_z_uni_bin
+    cmp $255, %edx
+    ja .Lsi_try245
+    lea 206(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %dl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+
+.Lsi_phi:
+    cmp $15, %edi
+    ja .Lsi_try245
+    cmp %ebp, %esi
+    jae .Lsi_try245
+    mov %ebp, %ecx
+    sub %esi, %ecx
+    cmp $255, %ecx
+    ja .Lsi_try245
+    test %edx, %edx
+    jnz .Lsi_phi182
+    lea 222(%rdi), %r8d
+    mov %r8b, (%rbx)
+    mov %cl, 1(%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+.Lsi_phi182:
+    cmp $65535, %edx
+    ja .Lsi_try245
+    movb $182, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %cl, 2(%rbx)
+    mov %dx, 3(%rbx)
+    add $5, %rbx
+    jmp .Lsi_next
+
+.Lsi_objload:
+    cmp $15, %edi
+    ja .Lsi_try245
+    cmp $255, %esi
+    ja .Lsi_z_uni_bin
+    cmp %ebp, %edx
+    jae .Lsi_try245
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_try245
+    movb $244, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %cl, 2(%rbx)
+    mov %sil, 3(%rbx)
+    add $4, %rbx
+    jmp .Lsi_next
+
+.Lsi_edge200:
+    test %edx, %edx
+    jnz .Lsi_z_uni_bin
+    test %edi, %edi
+    jnz .Lsi_z_uni_bin
+    cmp $65535, %esi
+    ja .Lsi_generic
+    movb $200, (%rbx)
+    mov %si, 1(%rbx)
+    add $3, %rbx
+    jmp .Lsi_next
+
+.Lsi_blk21_z:
+    mov %edx, %r8d
+    or %esi, %r8d
+    or %edi, %r8d
+    jnz .Lsi_z_uni_bin
+    movb $8, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+
+.Lsi_elided46:
+    mov %edx, %r8d
+    or %esi, %r8d
+    or %edi, %r8d
+    jnz .Lsi_z_uni_bin
+    movb $12, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+
+.Lsi_try245:
+    cmp $255, %eax
+    ja .Lsi_generic
+    cmp $65535, %edx
+    ja .Lsi_generic
+    cmp $65535, %esi
+    ja .Lsi_generic
+    xor %r8d, %r8d                /* k1 */
+    test %edx, %edx
+    jz .Lsi_245_k2
+    cmp %ebp, %edx
+    jae .Lsi_245_k1_a
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_245_k1_a
+    mov $1, %r8d
+    jmp .Lsi_245_k2
+.Lsi_245_k1_a:
+    mov $2, %r8d
+    cmp $255, %edx
+    jbe .Lsi_245_k2
+    mov $3, %r8d
+.Lsi_245_k2:
+    xor %r9d, %r9d                /* k2 */
+    test %esi, %esi
+    jz .Lsi_245_k7
+    cmp %ebp, %esi
+    jae .Lsi_245_k2_a
+    mov %ebp, %r11d
+    sub %esi, %r11d
+    cmp $255, %r11d
+    ja .Lsi_245_k2_a
+    mov $1, %r9d
+    jmp .Lsi_245_k7
+.Lsi_245_k2_a:
+    mov $2, %r9d
+    cmp $255, %esi
+    jbe .Lsi_245_k7
+    mov $3, %r9d
+.Lsi_245_k7:
+    xor %r10d, %r10d              /* k7 */
+    test %edi, %edi
+    jz .Lsi_245_emit
+    mov $1, %r10d
+    cmp $255, %edi
+    jbe .Lsi_245_emit
+    mov $2, %r10d
+    cmp $65535, %edi
+    jbe .Lsi_245_emit
+    mov $3, %r10d
+.Lsi_245_emit:
+    movb $245, (%rbx)
+    mov %al, 1(%rbx)
+    mov %r9d, %eax
+    shl $2, %eax
+    or %r8d, %eax
+    mov %r10d, %r11d
+    shl $4, %r11d
+    or %r11d, %eax
+    mov %al, 2(%rbx)
+    add $3, %rbx
+    cmp $1, %r8d
+    jb .Lsi_245_w2
+    je .Lsi_245_w1_d
+    cmp $2, %r8d
+    je .Lsi_245_w1_1
+    mov %dx, (%rbx)
+    add $2, %rbx
+    jmp .Lsi_245_w2
+.Lsi_245_w1_d:
+    mov %cl, (%rbx)
+    inc %rbx
+    jmp .Lsi_245_w2
+.Lsi_245_w1_1:
+    mov %dl, (%rbx)
+    inc %rbx
+.Lsi_245_w2:
+    cmp $1, %r9d
+    jb .Lsi_246_w7
+    je .Lsi_245_w2_d
+    cmp $2, %r9d
+    je .Lsi_245_w2_1
+    mov %si, (%rbx)
+    add $2, %rbx
+    jmp .Lsi_246_w7
+.Lsi_245_w2_d:
+    mov %ebp, %eax
+    sub %esi, %eax
+    mov %al, (%rbx)
+    inc %rbx
+    jmp .Lsi_246_w7
+.Lsi_245_w2_1:
+    mov %sil, (%rbx)
+    inc %rbx
+    jmp .Lsi_246_w7
+
+.Lsi_nonz3456:
+    /* w3..w6 not all zero */
+    mov 4(%r12), %edx             /* w1 */
+    mov 8(%r12), %esi             /* w2 */
+    mov 28(%r12), %edi            /* w7 */
+    cmp $21, %eax
+    je .Lsi_nz_21
+    cmp $27, %eax
+    je .Lsi_nz_27
+    cmp $22, %eax
+    je .Lsi_nz_22
+    cmp $23, %eax
+    je .Lsi_nz_23
+    cmp $12, %eax
+    je .Lsi_nz_12
+    cmp $35, %eax
+    je .Lsi_nz_35
+    cmp $36, %eax
+    je .Lsi_nz_36
+    jmp .Lsi_generic
+
+.Lsi_nz_21:
+    mov %edx, %ecx
+    or %esi, %ecx
+    or %edi, %ecx
+    or 16(%r12), %ecx
+    or 20(%r12), %ecx
+    or 24(%r12), %ecx
+    jnz .Lsi_generic
+    mov 12(%r12), %ecx
+    cmp $2, %ecx
+    ja .Lsi_generic
+    add $8, %ecx
+    mov %cl, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+
+.Lsi_nz_27:
+    mov %edx, %ecx
+    or %esi, %ecx
+    or %edi, %ecx
+    or 16(%r12), %ecx
+    or 20(%r12), %ecx
+    or 24(%r12), %ecx
+    jnz .Lsi_generic
+    cmpl $1, 12(%r12)
+    jne .Lsi_generic
+    movb $11, (%rbx)
+    inc %rbx
+    jmp .Lsi_next
+
+.Lsi_nz_22:
+    test %edi, %edi
+    jnz .Lsi_generic
+    mov 12(%r12), %ecx
+    or 16(%r12), %ecx
+    or 20(%r12), %ecx
+    jnz .Lsi_generic
+    cmp %ebp, %edx
+    jae .Lsi_generic
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_generic
+    mov 24(%r12), %r8d            /* w6 */
+    cmp $65535, %r8d
+    ja .Lsi_generic
+    lea 1(%rbp), %r9d
+    cmp %r9d, %esi
+    jne .Lsi_nz_22_205
+    movb $204, (%rbx)
+    mov %cl, 1(%rbx)
+    mov %r8w, 2(%rbx)
+    add $4, %rbx
+    jmp .Lsi_next
+.Lsi_nz_22_205:
+    cmp $65535, %esi
+    ja .Lsi_generic
+    movb $205, (%rbx)
+    mov %cl, 1(%rbx)
+    mov %si, 2(%rbx)
+    mov %r8w, 4(%rbx)
+    add $6, %rbx
+    jmp .Lsi_next
+
+.Lsi_nz_23:
+    mov %edx, %ecx
+    or %edi, %ecx
+    or 16(%r12), %ecx
+    or 24(%r12), %ecx
+    jnz .Lsi_generic
+    cmp $65535, %esi
+    ja .Lsi_generic
+    mov 12(%r12), %r8d            /* w3 */
+    mov 20(%r12), %r9d            /* w5 */
+    cmp $65535, %r8d
+    ja .Lsi_generic
+    cmp $65535, %r9d
+    ja .Lsi_generic
+    cmp %ebp, %r8d
+    jae .Lsi_nz_23_202
+    cmp %ebp, %r9d
+    jae .Lsi_nz_23_202
+    mov %ebp, %ecx
+    sub %r8d, %ecx
+    cmp $255, %ecx
+    ja .Lsi_nz_23_202
+    mov %ebp, %r10d
+    sub %r9d, %r10d
+    cmp $255, %r10d
+    ja .Lsi_nz_23_202
+    movb $201, (%rbx)
+    mov %si, 1(%rbx)
+    mov %cl, 3(%rbx)
+    mov %r10b, 4(%rbx)
+    add $5, %rbx
+    jmp .Lsi_next
+.Lsi_nz_23_202:
+    movb $202, (%rbx)
+    mov %si, 1(%rbx)
+    mov %r8w, 3(%rbx)
+    mov %r9w, 5(%rbx)
+    add $7, %rbx
+    jmp .Lsi_next
+
+.Lsi_nz_12:
+    test %edi, %edi
+    jnz .Lsi_generic
+    mov 12(%r12), %ecx
+    or 16(%r12), %ecx
+    or 20(%r12), %ecx
+    jnz .Lsi_generic
+    cmp %ebp, %edx
+    jae .Lsi_generic
+    cmp %ebp, %esi
+    jae .Lsi_generic
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_generic
+    mov %ebp, %r8d
+    sub %esi, %r8d
+    cmp $255, %r8d
+    ja .Lsi_generic
+    mov 24(%r12), %r9d
+    cmp $255, %r9d
+    ja .Lsi_generic
+    movb $243, (%rbx)
+    mov %cl, 1(%rbx)
+    mov %r8b, 2(%rbx)
+    mov %r9b, 3(%rbx)
+    add $4, %rbx
+    jmp .Lsi_next
+
+.Lsi_nz_35:
+    cmp $15, %edi
+    ja .Lsi_generic
+    mov 16(%r12), %ecx
+    or 20(%r12), %ecx
+    jnz .Lsi_generic
+    mov 12(%r12), %r8d
+    cmp 24(%r12), %r8d
+    jne .Lsi_generic
+    cmp %ebp, %edx
+    jae .Lsi_generic
+    cmp %ebp, %esi
+    jae .Lsi_generic
+    cmp %ebp, %r8d
+    jae .Lsi_generic
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_generic
+    mov %ebp, %r9d
+    sub %esi, %r9d
+    cmp $255, %r9d
+    ja .Lsi_generic
+    mov %ebp, %r10d
+    sub %r8d, %r10d
+    cmp $255, %r10d
+    ja .Lsi_generic
+    movb $247, (%rbx)
+    mov %dil, 1(%rbx)
+    mov %cl, 2(%rbx)
+    mov %r9b, 3(%rbx)
+    mov %r10b, 4(%rbx)
+    add $5, %rbx
+    jmp .Lsi_next
+
+.Lsi_nz_36:
+    test %edi, %edi
+    jnz .Lsi_generic
+    mov 12(%r12), %r8d            /* w3 */
+    mov 16(%r12), %r9d            /* w4 */
+    mov 20(%r12), %r10d           /* w5 */
+    mov 24(%r12), %r11d           /* w6 */
+    mov %edx, %ecx
+    or %esi, %ecx
+    or %r8d, %ecx
+    or %r9d, %ecx
+    or %r10d, %ecx
+    or %r11d, %ecx
+    cmp $65535, %ecx
+    ja .Lsi_generic
+    xor %eax, %eax                /* mask */
+    /* f1: w1 < idx && idx - w1 <= 255 */
+    cmp %ebp, %edx
+    jae .Lsi_36_f2
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    cmp $255, %ecx
+    ja .Lsi_36_f2
+    or $1, %eax
+.Lsi_36_f2:
+    test %esi, %esi
+    jz .Lsi_36_f3
+    cmp %ebp, %esi
+    jbe .Lsi_generic
+    mov %esi, %ecx
+    sub %ebp, %ecx
+    cmp $255, %ecx
+    ja .Lsi_generic
+    or $2, %eax
+.Lsi_36_f3:
+    test %r8d, %r8d
+    jz .Lsi_36_f4
+    cmp %ebp, %r8d
+    jae .Lsi_generic
+    mov %ebp, %ecx
+    sub %r8d, %ecx
+    cmp $255, %ecx
+    ja .Lsi_generic
+    or $4, %eax
+.Lsi_36_f4:
+    cmp %ebp, %r9d
+    jbe .Lsi_36_f5
+    mov %r9d, %ecx
+    sub %ebp, %ecx
+    cmp $255, %ecx
+    ja .Lsi_36_f5
+    or $8, %eax
+.Lsi_36_f5:
+    test %r10d, %r10d
+    jz .Lsi_36_emit
+    or $16, %eax
+.Lsi_36_emit:
+    movb $183, (%rbx)
+    mov %al, 1(%rbx)
+    add $2, %rbx
+    test $1, %eax
+    jz .Lsi_36_w1_16
+    mov %ebp, %ecx
+    sub %edx, %ecx
+    mov %cl, (%rbx)
+    inc %rbx
+    jmp .Lsi_36_w2
+.Lsi_36_w1_16:
+    mov %dx, (%rbx)
+    add $2, %rbx
+.Lsi_36_w2:
+    test $2, %eax
+    jz .Lsi_36_w3
+    mov %esi, %ecx
+    sub %ebp, %ecx
+    mov %cl, (%rbx)
+    inc %rbx
+.Lsi_36_w3:
+    test $4, %eax
+    jz .Lsi_36_w4
+    mov %ebp, %ecx
+    sub %r8d, %ecx
+    mov %cl, (%rbx)
+    inc %rbx
+.Lsi_36_w4:
+    test $8, %eax
+    jz .Lsi_36_w4_16
+    mov %r9d, %ecx
+    sub %ebp, %ecx
+    mov %cl, (%rbx)
+    inc %rbx
+    jmp .Lsi_36_w5
+.Lsi_36_w4_16:
+    mov %r9w, (%rbx)
+    add $2, %rbx
+.Lsi_36_w5:
+    test $16, %eax
+    jz .Lsi_36_w6
+    mov %r10w, (%rbx)
+    add $2, %rbx
+.Lsi_36_w6:
+    mov %r11w, (%rbx)
+    add $2, %rbx
+    jmp .Lsi_next
+
+/* Generic lossless fallback: tag 0 + u16 mask + varint fields */
+.p2align 4
+.Lsi_generic:
+    movb $0, (%rbx)
+    xor %eax, %eax                /* tag */
+    xor %ecx, %ecx                /* shift = 0..14 */
+    xor %r8d, %r8d                /* byte off = 0..28 */
+.Lsi_gen_m:
+    mov (%r12,%r8), %edx
+    test %edx, %edx
+    jz .Lsi_gen_mn
+    mov $1, %esi
+    cmp $255, %edx
+    jbe .Lsi_gen_mo
+    mov $2, %esi
+    cmp $65535, %edx
+    jbe .Lsi_gen_mo
+    mov $3, %esi
+.Lsi_gen_mo:
+    shl %cl, %esi
+    or %esi, %eax
+.Lsi_gen_mn:
+    add $2, %ecx
+    add $4, %r8
+    cmp $32, %r8
+    jb .Lsi_gen_m
+    mov %ax, 1(%rbx)
+    add $3, %rbx
+    xor %r8d, %r8d
+.Lsi_gen_w:
+    test %eax, %eax
+    jz .Lsi_next
+    mov %eax, %ecx
+    and $3, %ecx
+    jz .Lsi_gen_wn
+    mov (%r12,%r8), %edx
+    cmp $1, %ecx
+    je .Lsi_gen_w1
+    cmp $2, %ecx
+    je .Lsi_gen_w2
+    mov %edx, (%rbx)
+    add $4, %rbx
+    jmp .Lsi_gen_wn
+.Lsi_gen_w1:
+    mov %dl, (%rbx)
+    inc %rbx
+    jmp .Lsi_gen_wn
+.Lsi_gen_w2:
+    mov %dx, (%rbx)
+    add $2, %rbx
+.Lsi_gen_wn:
+    shr $2, %eax
+    add $4, %r8
+    jmp .Lsi_gen_w
+
+.Lsi_done:
+    mov %rbx, %rax
+    sub %r15, %rax                /* bytes */
+    mov %eax, %ecx
+    neg %ecx
+    and $3, %ecx
+    jz .Lsi_pad_done
+.Lsi_pad_lp:
+    movb $0, (%rbx)
+    inc %rbx
+    dec %ecx
+    jnz .Lsi_pad_lp
+.Lsi_pad_done:
+    mov 12(%rsp), %edx            /* result_id */
+    mov 16(%rsp), %ecx            /* count_items */
+    mov %edx, (%r14)
+    mov %ecx, 4(%r14)
+    mov %eax, 8(%r14)             /* bytes */
+    lea 3(%rax), %r9
+    shr $2, %r9
+    add $3, %r9                   /* words */
+    mov 8(%rsp), %eax             /* start */
+    lea (%rax,%r9), %edx          /* start + words */
+    mov 0(%rsp), %r8              /* output slot */
+    mov %edx, (%r8)
+    add $40, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    ret
+slow_tail ds_compiler_save_tape_items
+
+.p2align 4
 fast_entry dd_array
     context .Lslow_dd_array
     mov (%r10), %eax
@@ -909,12 +3346,11 @@ fast_entry ds_compiler_unalias_item
     mov %rax, %r9
     shl $5, %r9
     mov (%r8,%r9), %edx
-    cmp $3, %edx
-    je .Lunai_enter
     cmp $51, %edx
-    je .Lunai_enter
-    cmp $4, %edx
-    je .Lunai_enter
+    ja .Lunai_done
+    movabs $0x0008000000000018, %r10
+    bt %rdx, %r10
+    jc .Lunai_enter
     ret
 .Lunai_enter:
     mov %ecx, %r11d
@@ -956,7 +3392,262 @@ slow_tail ds_compiler_unalias_item
 
 .p2align 4
 fast_entry ds_compiler_item_mask
-    jmp .Lslow_ds_compiler_item_mask
+    slot .Lslow_ds_compiler_item_mask
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_item_mask
+    mov (%r10), %r9d
+    test $7, %r9d
+    jnz .Lslow_ds_compiler_item_mask
+    shr $3, %r9d
+    cmp %r9d, %esi
+    ja .Lslow_ds_compiler_item_mask
+    mov 16(%r10), %r10
+    mov %esi, %esi
+    mov %r9d, %r9d
+    shl $5, %r9
+    shl $5, %rsi
+    add %r10, %r9
+    add %rsi, %r10
+    xor %eax, %eax
+    cmp %r9, %r10
+    jae .Lim_done
+    mov $1, %r11d
+    test %rcx, %rcx
+    jnz .Lim_loop
+    cmp $128, %r8d
+    jb .Lim_loop
+    /* Branchless high==0, above>=128 fast path (~99% of all calls). */
+    xor %edi, %edi
+    lea 1024(%r10), %rcx
+    cmp $-1, %r8d
+    je .Lim_lo_dispatch
+    cmp %r9, %rcx
+    ja .Lim_lo_tail
+    xor %r9d, %r9d
+    test %rdx, %rdx
+    jz .Lim_ab_full
+    jmp .Lim_hi0_full
+.Lim_lo_dispatch:
+    test %rdx, %rdx
+    jz .Lim_done
+    lea -1(%rdx), %rsi
+    test %rdx, %rsi
+    jz .Lim_sb_dispatch
+    cmp %r9, %rcx
+    ja .Lim_lo_tail_only
+    xor %r9d, %r9d
+    jmp .Lim_lo_full
+.Lim_sb_dispatch:
+    bsf %rdx, %rdx
+    cmp %r9, %rcx
+    ja .Lim_sb_tail
+    xor %r9d, %r9d
+.p2align 4
+.Lim_sb_full:
+    xor %ecx, %ecx
+    cmp %edx, (%r10)
+    cmove %r11d, %ecx
+    or %ecx, %eax
+    xor %ecx, %ecx
+    cmp %edx, 32(%r10)
+    cmove %r11d, %ecx
+    or %ecx, %r9d
+    shl $2, %r11d
+    xor %ecx, %ecx
+    cmp %edx, 64(%r10)
+    cmove %r11d, %ecx
+    or %ecx, %eax
+    xor %ecx, %ecx
+    cmp %edx, 96(%r10)
+    cmove %r11d, %ecx
+    or %ecx, %r9d
+    add $128, %r10
+    shl $2, %r11d
+    jnz .Lim_sb_full
+    add %r9d, %r9d
+    or %r9d, %eax
+    ret
+.p2align 4
+.Lim_sb_tail:
+    xor %ecx, %ecx
+    cmp %edx, (%r10)
+    cmove %r11d, %ecx
+    or %ecx, %eax
+    add $32, %r10
+    add %r11d, %r11d
+    jz .Lim_done
+    cmp %r9, %r10
+    jb .Lim_sb_tail
+    ret
+.p2align 4
+.Lim_ab_full:
+    xor %ecx, %ecx
+    cmp %r8d, (%r10)
+    cmovae %r11d, %ecx
+    or %ecx, %eax
+    xor %ecx, %ecx
+    cmp %r8d, 32(%r10)
+    cmovae %r11d, %ecx
+    or %ecx, %r9d
+    shl $2, %r11d
+    xor %ecx, %ecx
+    cmp %r8d, 64(%r10)
+    cmovae %r11d, %ecx
+    or %ecx, %eax
+    xor %ecx, %ecx
+    cmp %r8d, 96(%r10)
+    cmovae %r11d, %ecx
+    or %ecx, %r9d
+    add $128, %r10
+    shl $2, %r11d
+    jnz .Lim_ab_full
+    add %r9d, %r9d
+    or %r9d, %eax
+    ret
+.p2align 4
+.Lim_lo_tail_only:
+    mov (%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    or %ecx, %eax
+    add $32, %r10
+    add %r11d, %r11d
+    jz .Lim_done
+    cmp %r9, %r10
+    jb .Lim_lo_tail_only
+    ret
+.p2align 4
+.Lim_lo_full:
+    mov (%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    or %ecx, %eax
+    mov 32(%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    or %ecx, %r9d
+    shl $2, %r11d
+    mov 64(%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    or %ecx, %eax
+    mov 96(%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    or %ecx, %r9d
+    add $128, %r10
+    shl $2, %r11d
+    jnz .Lim_lo_full
+    add %r9d, %r9d
+    or %r9d, %eax
+    ret
+.p2align 4
+.Lim_hi0_full:
+    mov (%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    cmp %r8d, %esi
+    cmovae %r11d, %ecx
+    or %ecx, %eax
+    mov 32(%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    cmp %r8d, %esi
+    cmovae %r11d, %ecx
+    or %ecx, %r9d
+    shl $2, %r11d
+    mov 64(%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    cmp %r8d, %esi
+    cmovae %r11d, %ecx
+    or %ecx, %eax
+    mov 96(%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    cmp %r8d, %esi
+    cmovae %r11d, %ecx
+    or %ecx, %r9d
+    add $128, %r10
+    shl $2, %r11d
+    jnz .Lim_hi0_full
+    add %r9d, %r9d
+    or %r9d, %eax
+    ret
+.p2align 4
+.Lim_lo_tail:
+    mov (%r10), %esi
+    xor %ecx, %ecx
+    bt %rsi, %rdx
+    cmovc %r11d, %ecx
+    cmp $64, %esi
+    cmovae %edi, %ecx
+    cmp %r8d, %esi
+    cmovae %r11d, %ecx
+    or %ecx, %eax
+    add $32, %r10
+    add %r11d, %r11d
+    jz .Lim_done
+    cmp %r9, %r10
+    jb .Lim_lo_tail
+    ret
+.p2align 4
+.Lim_loop:
+    mov (%r10), %esi
+    cmp $64, %esi
+    jae .Lim_ge64
+    bt %rsi, %rdx
+    jnc .Lim_next
+    or %r11d, %eax
+    jmp .Lim_next
+.Lim_ge64:
+    cmp $128, %esi
+    jae .Lim_ge128
+    bt %rsi, %rcx
+    jnc .Lim_next
+    or %r11d, %eax
+    jmp .Lim_next
+.Lim_ge128:
+    cmp $-1, %r8d
+    je .Lim_next
+    cmp %r8d, %esi
+    jb .Lim_next
+    or %r11d, %eax
+.Lim_next:
+    add $32, %r10
+    add %r11d, %r11d
+    jz .Lim_done
+    cmp %r9, %r10
+    jb .Lim_loop
+.Lim_done:
+    ret
 slow_tail ds_compiler_item_mask
 
 .p2align 4
