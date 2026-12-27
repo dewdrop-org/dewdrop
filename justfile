@@ -770,6 +770,10 @@ check-k1: dew
 check-zig: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_zig.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
 
+# Verify the zero-AST direct-to-SSA Rust frontend, SSA-tape borrow checker, and 6-language `#repr(rust)` interop across 4 targets.
+check-rust: self-host dewlink
+    {{ quote(PYTHON) }} scripts/check_rust.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
+
 # Verify DewIR capability flags, legalization pass, and 4-target parity (x86_64, wasm32, aarch64, riscv64).
 check-dewir-parity: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_dewir_parity.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink

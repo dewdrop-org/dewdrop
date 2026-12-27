@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Verify the zero-AST direct-to-SSA Rust frontend, SSA-tape borrow checker,
+and 6-language `#repr(rust)` compile-time interop across 4 targets."""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(cmd, *, cwd=ROOT, env=None, timeout=45):
+    res = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"command failed (exit {res.returncode}): {' '.join(map(str, cmd))}\n"
+            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
+    return res
+
+
+def extract_text_bytes(obj_path: Path) -> bytes:
+    objcopy = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+    if not objcopy:
+        raise RuntimeError("llvm-objcopy or objcopy is required for .text byte-identity check")
+    out_bin = obj_path.with_suffix(".text.bin")
+    run([objcopy, "-O", "binary", "--only-section=.text", str(obj_path), str(out_bin)])
+    return out_bin.read_bytes()
+
+
+def verify_rust_fixture(compiler: str, dewlink: str, name: str, inputs: list[str], tmp: Path):
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+
+    # 1. Native x86_64 release + --verify-ir + execute
+    obj_rel = tmp / f"{name}.o"
+    exe = tmp / f"{name}"
+    with open(obj_rel, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", *inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"{name} x86_64 compile failed: {res.stderr.decode(errors='replace')}")
+    run(
+        [dewlink, "--target", "x86_64", "--os", "linux", "--compiler", compiler, str(obj_rel), "-o", str(exe)],
+        env=env,
+    )
+    run([str(exe)], timeout=15)
+
+    # 2. --opt=release --debug-info=full .text byte-identity
+    obj_dbg = tmp / f"{name}_dbg.o"
+    with open(obj_dbg, "wb") as f:
+        res = subprocess.run(
+            [
+                compiler,
+                "--opt=release",
+                "--debug-info=full",
+                "--verify-ir",
+                "--target",
+                "x86_64",
+                "--os",
+                "linux",
+                *inputs,
+            ],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"{name} debug-info=full compile failed: {res.stderr.decode(errors='replace')}")
+    rel_bytes = extract_text_bytes(obj_rel)
+    dbg_bytes = extract_text_bytes(obj_dbg)
+    if rel_bytes != dbg_bytes:
+        raise RuntimeError(f"{name}: .text mismatch between --opt=release and --opt=release --debug-info=full")
+
+    # 3. wasm32-wasi + --verify-ir + execute with wasmtime
+    wasm_raw = tmp / f"{name}.wasm"
+    wasm_linked = tmp / f"{name}_linked.wasm"
+    with open(wasm_raw, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--verify-ir", "--opt=release", "--target", "wasm32-wasi", *inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"{name} wasm32-wasi compile failed: {res.stderr.decode(errors='replace')}")
+    run([dewlink, "--target", "wasm32-wasi", "--compiler", compiler, str(wasm_raw), "-o", str(wasm_linked)], env=env)
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+    run([wasmtime, str(wasm_linked)], timeout=15)
+
+    # 4. Cross-ISA --verify-ir compile for aarch64 and riscv64
+    for arch in ("aarch64", "riscv64"):
+        obj_cross = tmp / f"{name}_{arch}.o"
+        with open(obj_cross, "wb") as f:
+            res = subprocess.run(
+                [compiler, "--verify-ir", "--opt=release", "--target", arch, "--os", "linux", *inputs],
+                cwd=ROOT,
+                stdout=f,
+                stderr=subprocess.PIPE,
+                timeout=45,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(f"{name} {arch} compile failed: {res.stderr.decode(errors='replace')}")
+
+    print(
+        f"  [ok] {name}: x86_64 (run + debug .text eq, {len(rel_bytes)} B) "
+        f"+ wasm32-wasi (run) + aarch64 + riscv64"
+    )
+
+
+def verify_ir_dump_opcodes(compiler: str):
+    res = run([compiler, "--dump-ir", "fixtures/rust/rust_core.rs"])
+    out = res.stdout
+    for needle in ("borrow.", "fat_ptr.", ".sat_add_u", ".bitrev"):
+        if needle not in out:
+            raise RuntimeError(f"--dump-ir of rust_core.rs missing expected DewIR opcode `{needle}`")
+    print("  [ok] --dump-ir: verified borrow.*, fat_ptr.*, .sat_add_u, .bitrev opcodes")
+
+
+def verify_negative_borrow_fixture(compiler: str, path: str):
+    res = subprocess.run(
+        [compiler, "--target", "x86_64", "--os", "linux", path],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if res.returncode == 0:
+        raise RuntimeError(f"negative borrow-checker fixture unexpectedly succeeded: {path}")
+    print(f"  [ok] negative borrow-check rejected: {Path(path).name} (exit {res.returncode})")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
+    ap.add_argument("--dewlink", default=str(ROOT / "build" / "dewlink"))
+    args = ap.parse_args()
+
+    print("check-rust: verifying zero-AST Rust frontend + SSA-tape borrow checker + 6-lang #repr(rust) interop...")
+    verify_ir_dump_opcodes(args.compiler)
+
+    fixtures = [
+        ("rust_core", ["fixtures/rust/rust_core.rs"]),
+        ("rust_borrow_ok", ["fixtures/rust/rust_borrow_ok.rs"]),
+        (
+            "interop_6lang_repr_rust",
+            [
+                "fixtures/rust/interop_dew.dew",
+                "fixtures/rust/interop_rust.rs",
+                "fixtures/rust/interop_c.c",
+                "fixtures/rust/interop_zig.zig",
+                "fixtures/rust/interop_k1.k1",
+                "fixtures/rust/interop_lean.lean",
+            ],
+        ),
+    ]
+
+    neg_fixtures = [
+        "fixtures/rust/neg_use_after_move.rs",
+        "fixtures/rust/neg_mut_conflict.rs",
+        "fixtures/rust/neg_shared_mut_conflict.rs",
+        "fixtures/rust/neg_assign_borrowed.rs",
+        "fixtures/rust/neg_escape_local.rs",
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="dew_check_rust_") as td:
+        tmp = Path(td)
+        for name, inputs in fixtures:
+            verify_rust_fixture(args.compiler, args.dewlink, name, inputs, tmp)
+
+    for nf in neg_fixtures:
+        verify_negative_borrow_fixture(args.compiler, nf)
+
+    print("check-rust: all Rust frontend, SSA-tape borrow-checker, and 6-language #repr(rust) parity gates passed!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
