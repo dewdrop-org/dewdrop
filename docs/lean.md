@@ -86,13 +86,13 @@ dew run interop_lean_consumer.lean interop_dew_defs.dew
 Dewdrop ships Lean libraries in two complementary forms so both `.lean` and `.dew` code share one verified foundation:
 
 ### Bundled Lean 4 Prelude & Data Modules (`stdlib/lean/`)
-Resolved automatically by `import Init`, `import Init.*`, `import Std.*`, and `import Lean.*` (21 modules verified under `dew lean --prove-strict` with zero `sorry` or `assume`):
+Resolved automatically by `import Init`, `import Init.*`, `import Std.*`, and `import Lean.*` (**45 modules** verified under `dew lean --prove-strict` with zero `sorry` or `assume`):
 
-- `stdlib/lean/Init.lean`, `Init/Prelude.lean`, `Init/Core.lean`, `Init/Logic.lean` — Umbrella prelude, universe-polymorphic `id`/`comp`, `Ordering`, propositional/predicate logic, and classical axioms (`Classical.em`, `Classical.byContradiction`).
-- `stdlib/lean/Init/Data/` — `Bool.lean`, `Nat.lean`, `Nat/Lemmas.lean` (PA3/PA4 & arithmetic), `Int.lean`, `BitVec.lean`, `List.lean`, `List/Lemmas.lean`, `Array.lean`, `Option.lean`, `Prod.lean`, `Sum.lean`, `String.lean`.
-- `stdlib/lean/Init/Control/Monad.lean` — `Functor` / `Applicative` / `Monad` class hierarchy & `Option` laws.
-- `stdlib/lean/Std/Data/` — `HashMap.lean`, `RBMap.lean`, `DHashMap.lean`.
-- `stdlib/lean/Lean/Meta.lean` — Standard `MetaM`/`TacticM` custom proof tactics.
+- `stdlib/lean/Init.lean`, `Init/Prelude.lean`, `Init/Core.lean`, `Init/Logic.lean`, `Init/Classical.lean`, `Init/Coe.lean`, `Init/Notation.lean`, `Init/SimpLemmas.lean`, `Init/WF.lean`, `Init/ByCases.lean`, `Init/PropLemmas.lean`
+- `stdlib/lean/Init/Data/` — `Bool`, `Nat`, `Nat/Lemmas`, `Int`, `UInt`, `BitVec`, `Char`, `Float`, `ByteArray`, `Fin`, `Subtype`, `Range`, `Ord`, `Hashable`, `List`, `List/Lemmas`, `Array`, `Option`, `Prod`, `Sum`, `String`
+- `stdlib/lean/Init/Control/` — `Monad`, `Except`, `State`, `Reader`, `Id`
+- `stdlib/lean/Std/Data/` — `HashMap`, `RBMap`, `DHashMap`, `TreeMap`, `HashSet`
+- `stdlib/lean/Lean/` — `Meta`, `Expr`, `Elab/Tactic`
 
 ### Auto-Resolved Dewdrop `stdlib/lean_*.dew` Modules
 Exposed directly to `.dew` programs (and shared with lowered `.lean` code) via Dewdrop's standard auto-resolution (`fixtures/stdlib/lean_stdlib.dew`, `fixtures/stdlib/lean_bigint.dew`, `fixtures/stdlib/lean_rc.dew`):
@@ -153,28 +153,28 @@ Dewdrop enforces a strict separation between untrusted proof search (`K_EXT`) an
 
 ## 7. Full Lean 4 Capabilities & Soundness Guarantees
 
-Dewdrop implements all 12 waves of native Lean 4 compatibility while remaining zero-AST, zero-tracing-GC, and 100% self-hosted:
+Dewdrop implements all **15 waves** of native Lean 4 compatibility while remaining zero-AST, zero-tracing-GC, and 100% self-hosted:
 
-- **Trusted CIC Kernel (`cic_kernel.dew`, `cic_whnf.dew`):** 1..8 universe-parameter polymorphism, `Quot`/`Quot.sound` + kernel-proved `funext`, tracked classical axioms (`propext`, `Classical.choice`, `Classical.em`, `Classical.byContradiction`), strictly-positive nested (`RoseTree`, `OptChain`) & mutual inductives, `opaque`/`@[irreducible]` transparency barriers, general structure η-reduction, and O(1) `Nat` kernel fast-path.
-- **Tabled SLG Typeclasses & Coercions (`lean_tc.dew`, `lean_cic_elab.dew`):** Cycle-safe tabled SLG resolution (including 4-level recursive instances like `BEq (List (Option (Prod Nat Bool)))`), multi-parameter classes + `outParam`, superclass `extends`, priority ordering, standalone `deriving instance`, operator desugaring (`+`, `*`, `a[i]`, `OfNat`, `CoeFun`), and BFS transitive coercion chaining.
-- **Zero-GC Executable Runtime (`lean_expr.dew`, `stdlib/lean_bigint.dew`, `stdlib/lean_rc.dew`):** Full `do`-notation (`repeat`, `unless`, strided `for i in [a:b:step]`, nested `(← expr)`, zero-cost SSA `try`/`throw`/`catch`/`finally`), scoped `let rec`, nested `{ s with a.b := v }` updates, `Float`/`Char`/`ByteArray`, arbitrary-precision `LeanBigNat`/`LeanBigInt`, and minimal Perceus RC + FBIP reuse.
-- **Proof-Term Tactics, `MetaM`/`TacticM`, Commands & Lake:** Kernel-verified `tauto`, `by_contra`, `by_cases`, `rcases`/`obtain`, pure zero-axiom `nofun`/`nomatch`/`injection`, `rwa`, `calc`, `conv`, `induction ... generalizing` (`Nat`/`List`/`Option`/`Bool`), hygienic `macro`/`elab` (`synthInstance`, `mkFreshExprMVar`, `instantiateMVars`, `elabTerm`, `isProp`/`isType`, `isDefEq`, `try`/`catch`), commands (`#check`, `#check_failure`, `#print`, `#print axioms`, `#reduce`, `#guard`, `#guard_msgs`), `open scoped`/`hiding`/`renaming`, `lakefile.toml`/`lakefile.lean`/`lake-manifest.json`/`lean-toolchain`/`LEAN_PATH` resolution, and 64-byte `.dewolean` v2 verified binary environment caching (`DEW_LEAN_CACHE_DIR`).
-- **Logical Soundness (Always Enforced):** Inconsistent `Type : Type`, non-strictly-positive nested/mutual inductives, Prop large elimination, forged `elab` terms, unsatisfied `#check_failure`, cyclic typeclass instances, and unproved `[UNDECIDED]` goals always fail closed with exit code `4`.
+- **Trusted CIC Kernel (`cic_kernel.dew`, `cic_whnf.dew`):** 1..8 universe-parameter polymorphism, multi-index inductive families (`nindices <= 8`, e.g., `RTC`, `BigStep`, `Vec`, `Even`, `Eq`) with kernel-verified `I.rec`, `Quot`/`Quot.sound` + kernel-proved `funext`, tracked classical axioms (`propext`, `Classical.choice`, `Classical.em`, `Classical.byContradiction`), strictly-positive nested (`RoseTree`, `OptChain`) & mutual inductives, `opaque`/`@[irreducible]` transparency barriers, general structure η-reduction, and O(1) `Nat` kernel fast-path.
+- **Tabled SLG Typeclasses & Coercions (`lean_tc.dew`, `lean_cic_elab.dew`):** Cycle-safe tabled SLG resolution (including 4-level recursive instances like `BEq (List (Option (Prod Nat Bool)))` + `inferInstance`/`inferInstanceAs`), multi-parameter classes + `outParam`, superclass `extends`, priority ordering, standalone `deriving instance`, operator desugaring (`+`, `*`, `a[i]`, `OfNat`, `CoeFun`), and BFS transitive coercion chaining.
+- **Zero-GC Executable Runtime (`lean_expr.dew`, `stdlib/lean_bigint.dew`, `stdlib/lean_rc.dew`):** Full `do`-notation (`Id.run do`, `repeat`, `unless`, strided `for i in [a:b:step]`, nested `(← expr)`, zero-cost single-pass SSA `try`/`throw`/`catch`/`finally`), scoped `let rec`, nested `{ s with a.b := v }` updates, `Bool.true`/`Bool.false`, `Float`/`Char`/`ByteArray`, arbitrary-precision `LeanBigNat`/`LeanBigInt`, and minimal Perceus RC + FBIP reuse.
+- **Proof-Term Tactics, `MetaM`/`Expr`/`Qq`, Commands, `.olean` & `dew lake`:** Kernel-verified `tauto`, `aesop`, `grind`, `push_neg`, `contrapose`, `simpa`, `exacts`, `by_contra`, `by_cases`, `rcases`/`obtain`, pure zero-axiom `nofun`/`nomatch`/`injection`, `rwa`, `calc`, `conv`, `induction ... generalizing` (`Nat`/`List`/`Option`/`Bool`), hygienic `declare_syntax_cat`/`syntax`/`macro`/`macro_rules`/`elab`/`elab_rules` + `Qq` (`q(...)`) + `Lean.Expr`/`MetaM` (`mkEqRefl`, `mkEqSymm`, `mkEqTrans`, `mkCongrArg`, `mkEq`, `mkArrow`, `Expr.const`, `Expr.app`, `Expr.getAppFn`, `check`, `synthInstance`, `trySynthInstance`, `mkFreshExprMVar`, `instantiateMVars`, `elabTerm`, `isProp`/`isType`/`isApp`/`isForall`/`isLambda`, `isDefEq`, `assignExprMVar`, `try`/`catch`), commands (`#check`, `#check_failure`, `#print`, `#print axioms`, `#reduce`, `#guard`, `#guard_msgs`), `open scoped`/`hiding`/`renaming`, `dew lake [build|check|run]` with `lakefile.toml`/`lakefile.lean`/`lake-manifest.json`/`lean-toolchain`/`LEAN_PATH`, and native 72-byte Lean 4 `.olean` + 64-byte `.dewolean` v2 verified binary caching.
+- **Logical Soundness (Always Enforced):** Inconsistent `Type : Type`, non-strictly-positive nested/mutual/multi-index inductives, Prop large elimination, forged `elab`/`Expr` terms, failed `MetaM` `check`, unsatisfied `#check_failure`, cyclic typeclass instances, and unproved `[UNDECIDED]` goals always fail closed with exit code `4`.
 
 ---
 
 ## 8. Verification Gates
 
 ```sh
-# Full Lean 4 frontend, 21 stdlib/lean modules, 40-proof conformance corpus, Lake/.dewolean v2, negatives & interop
+# Full Lean 4 suite: 45 stdlib/lean modules, 60-proof conformance corpus, dew lake + .olean/.dewolean v2, negatives & interop
 just check-lean
 
-# Fast Tier 0 Lean 4 smoke gate + 40-proof corpus (runs inside `just check-tier0`)
+# Fast Tier 0 Lean 4 smoke gate + 60-proof corpus (runs inside `just check-tier0`)
 just check-lean-smoke
 
-# Standalone 40-proof conformance corpus smoke test
+# Standalone 60-proof conformance corpus smoke test
 just check-lean-corpus
 
-# VS Code LSP & `.lean` Infoview tests
-just check-language-service
+# Pure-Dew Lake workspace build (emits .olean + .dewolean v2)
+./build/dew lake build fixtures/lean/lake_demo
 ```

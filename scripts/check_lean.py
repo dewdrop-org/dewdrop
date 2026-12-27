@@ -130,6 +130,8 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp25_neg_check_failure_ok.lean", 4),
     ("fixtures/lean/cp25_neg_bad_nomatch.lean", 4),
     ("fixtures/lean/cp26_neg_meta_check_bad.lean", 4),
+    ("fixtures/lean/cp27_neg_bad_exacts.lean", 4),
+    ("fixtures/lean/cp27_neg_bad_multiidx_ctor.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
@@ -203,6 +205,26 @@ CORPUS_PROOFS = [
     ("fixtures/lean/corpus/38_graph_reachability_order_theory.lean", None),
     ("fixtures/lean/corpus/39_bitvec_aes_crc_invariants.lean", None),
     ("fixtures/lean/corpus/40_conformance_mega_capstone.lean", 0),
+    ("fixtures/lean/corpus/41_multi_index_rtc_confluence.lean", None),
+    ("fixtures/lean/corpus/42_multi_index_bigstep_semantics.lean", None),
+    ("fixtures/lean/corpus/43_metam_expr_equality_suite.lean", None),
+    ("fixtures/lean/corpus/44_qq_typed_quotations_macros.lean", None),
+    ("fixtures/lean/corpus/45_mathlib_push_neg_contrapose.lean", None),
+    ("fixtures/lean/corpus/46_classical_drinker_and_choice.lean", None),
+    ("fixtures/lean/corpus/47_monad_transformers_laws.lean", None),
+    ("fixtures/lean/corpus/48_dependent_vec_head_tail.lean", None),
+    ("fixtures/lean/corpus/49_acc_well_founded_order.lean", None),
+    ("fixtures/lean/corpus/50_algebra_lagrange_quadruple.lean", None),
+    ("fixtures/lean/corpus/51_quotient_funext_setoid.lean", None),
+    ("fixtures/lean/corpus/52_universe_poly_bifunctor.lean", None),
+    ("fixtures/lean/corpus/53_nested_mutual_trees_exec.lean", 0),
+    ("fixtures/lean/corpus/54_slg_infer_instance_diamond.lean", None),
+    ("fixtures/lean/corpus/55_bitvec_overflow_safe_arith.lean", None),
+    ("fixtures/lean/corpus/56_refinement_fin_ringbuffer.lean", None),
+    ("fixtures/lean/corpus/57_induction_generalizing_list.lean", None),
+    ("fixtures/lean/corpus/58_custom_syntax_pratt_macros.lean", None),
+    ("fixtures/lean/corpus/59_full_do_try_catch_loops_exec.lean", 0),
+    ("fixtures/lean/corpus/60_full_lean4_grand_finale.lean", 0),
 ]
 
 INTEROP_PAIRS = [

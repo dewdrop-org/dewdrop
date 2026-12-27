@@ -1,16 +1,19 @@
 # Full Lean 4 Support Architecture & Phased Roadmap
 
-**Status:** Phases 1–6 & Waves 7–12 Complete (`feat/full-lean4-phase1-cic-elaboration`, PR #262)  
+**Status:** Phases 1–6 & Waves 7–15 Complete (`feat/full-lean4-phase1-cic-elaboration`, PR #262)  
 **Target:** 100% Lean 4 language, dependent type theory, tactic/proof-term elaboration, executable runtime, metaprogramming (`MetaM`/`TacticM`/`Elab`), and `Lake`/`Init`/`Std`/Mathlib-grade compatibility—implemented natively in Dewdrop (zero external proof assistants, zero external toolchains, strict fail-closed soundness).
 
-### Completed Waves Summary (Waves 1–12)
+### Completed Waves Summary (Waves 1–15)
 - **Phases 1–6 (Waves 1–6):** Real `cic_kernel.dew` integration (`lean_cic_elab.dew`), dependent elaboration, `Quot`/`funext`/classical axioms, zero-GC executable runtime + Perceus RC (`stdlib/lean_rc.dew`), CIC proof-term tactics (`conv`, `rw`, `apply`, `cases`, `induction`), hygienic `macro`/`elab` & `MetaM`/`TacticM`, Lake resolution + `.dewolean` cache, and initial 24-proof corpus.
 - **Wave 7:** Full 1..8 universe-parameter inference, named arguments `(x := e)`, `@f` explicit application, auto-implicits, and dependent equation compiler.
 - **Wave 8:** Kernel completeness — O(1) `Nat` kernel fast-path, general structure η-reduction, strictly-positive nested (`RoseTree`, `OptChain`) & mutual inductives, `opaque`/`@[irreducible]` transparency barriers.
-- **Wave 9:** Tabled SLG typeclasses (CIC + executable, cycle detection, 4-level recursive containers), multi-param + `outParam`, 28 operator classes (`HAdd`..`GetElem`/`Monad`), BFS transitive coercions, standalone `deriving instance`.
-- **Wave 10:** Arbitrary-precision `stdlib/lean_bigint.dew` (`2^100`, `50!`), Perceus RC closures & trees, full `do`-notation (`repeat`, `unless`, strided `[a:b:s]`, nested `(← expr)`, zero-cost SSA `try`/`throw`/`catch`/`finally`), `let rec`, nested `{ s with a.b := v }`, `Float`/`Char`/`ByteArray`.
+- **Wave 9:** Tabled SLG typeclasses (CIC + executable, cycle detection, 4-level recursive containers, `inferInstance`/`inferInstanceAs`), multi-param + `outParam`, 28 operator classes (`HAdd`..`GetElem`/`Monad`), BFS transitive coercions, standalone `deriving instance`.
+- **Wave 10:** Arbitrary-precision `stdlib/lean_bigint.dew` (`2^100`, `50!`), Perceus RC closures & trees, full `do`-notation (`Id.run do`, `repeat`, `unless`, strided `[a:b:s]`, nested `(← expr)`, zero-cost single-pass SSA `try`/`throw`/`catch`/`finally`), `let rec`, nested `{ s with a.b := v }`, `Bool.true`/`Bool.false`, `Float`/`Char`/`ByteArray`.
 - **Wave 11:** Classical axioms (`Classical.em`, `Classical.byContradiction`), kernel-verified `tauto`, `by_contra`, `by_cases`, `rcases`/`obtain`, pure zero-axiom `nofun`/`nomatch`/`injection`, `rwa`, `calc`, `induction ... generalizing` + `List`/`Option` induction, MetaM `synthInstance`/`mkFreshExprMVar`/`instantiateMVars`/`elabTerm`/`isProp`/`isType`/`try`/`catch`, `#check_failure`, `#guard_msgs`, `open scoped`/`hiding`/`renaming`.
-- **Wave 12:** Expanded `stdlib/lean/` to 21 verified modules (`Init`/`Std`/`Lean`), `.dewolean` v2 64-byte binary environment cache + `LEAN_PATH`/`lean-toolchain` Lake discovery, and expanded conformance corpus to 40 complex verified proofs.
+- **Wave 12:** `.dewolean` v2 64-byte binary environment cache + `LEAN_PATH`/`lean-toolchain` Lake discovery, expanded stdlib and 40-proof corpus.
+- **Wave 13:** Multi-index inductive families (`nindices <= 8`, e.g., `RTC`, `BigStep`), `Qq` (`q(...)`/`Q(...)`), full `Lean.Expr`/`MetaM` builders (`mkEqRefl`/`mkEqSymm`/`mkEqTrans`/`mkCongrArg`/`mkEq`/`mkArrow`/`Expr.const`/`Expr.app`/`Expr.getAppFn`/`check`/`trySynthInstance`/`assignExprMVar`/`isApp`/`isForall`/`isLambda`), and Mathlib tactics (`aesop`/`grind`/`contrapose`/`push_neg`/`simpa`/`exacts`).
+- **Wave 14:** Native 72-byte Lean 4 `.olean` wire-format serializer/validator, `dew lake [build|check|run]` subcommand, and **45 verified `Init`/`Std`/`Lean` modules** under `stdlib/lean/`.
+- **Wave 15:** Expanded conformance corpus to **60 complex verified proofs** + adversarial soundness tests (`223` total checks in `just check-lean`).
 
 ---
 
