@@ -30,7 +30,11 @@ instance [CorpEq α] : CorpEq (List α) where
 
 def corpCheckEq {α : Type} [CorpEq α] (x y : α) : Bool := CorpEq.ceq x y
 
--- 4-level SLG synthesis: `CorpEq (List (Option (Prod Nat Bool)))`
+-- 4-level SLG synthesis: `CorpEq (List (Option (Prod Nat Bool)))` via both `inferInstance` & method call!
+theorem corp_nested_infer_inst : CorpEq (List (Option (Prod Nat Bool))) := inferInstance
+
+theorem corp_nested_infer_inst_as : CorpEq (Option Nat) := inferInstanceAs (CorpEq (Option Nat))
+
 theorem corp_nested_slg_true :
     corpCheckEq (List.cons (Option.some (Prod.mk 9 true)) List.nil)
                 (List.cons (Option.some (Prod.mk 9 true)) List.nil) = true := rfl

@@ -7,7 +7,7 @@ instance : CorpDefault Nat where
   dval := 99
 
 instance : CorpDefault Bool where
-  dval := true
+  dval := Bool.true
 
 macro "corp_auto_close" : tactic => `(tactic| first | rfl | assumption | tauto)
 

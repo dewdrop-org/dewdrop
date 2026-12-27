@@ -50,8 +50,15 @@ def testDoPipeline : IO UInt64 := do
 theorem corp_do_arith_check (a b : UInt64) (ha : a <= 1000) (hb : b <= 1000) : a + b <= 2000 := by
   omega
 
+def pureIdRunDemo : UInt64 := Id.run do
+  let mut s : UInt64 := 0
+  for i in [1:6:1] do
+    s := s + i
+  return s
+
 def main : IO UInt32 := do
   let r ← testDoPipeline
+  let id_r := pureIdRunDemo
   let mut ba : ByteArray := ByteArray.empty
   ba := ByteArray.push ba 65
   ba := ByteArray.push ba 66
@@ -59,7 +66,7 @@ def main : IO UInt32 := do
   let f := Float.abs (0.0 - 3.5)
   let f_ok := Float.toUInt64 f == 3
   let c_ok := Char.isDigit (Char.ofNat 55) && Char.isAlpha (Char.ofNat 90)
-  if r == 246 && bsz == 2 && f_ok && c_ok then
+  if r == 246 && id_r == 15 && bsz == 2 && f_ok && c_ok then
     return 0
   else
     return 1
