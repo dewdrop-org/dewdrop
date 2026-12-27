@@ -1,0 +1,297 @@
+// Pure-Dew `.zig` transitive `@import("...")` discovery (iterative BFS with
+// O(1) `StringMap<U64>` deduplication and Windows/POSIX path normalization).
+//
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/fs.dew,
+//           stdlib/files.dew, stdlib/path.dew, stdlib/env.dew, stdlib/hash.dew.
+
+const ZIG_RESOLVE_MAX_FILE_BYTES: U32 = 16777216u32
+const ZIG_RESOLVE_MAX_FILES: U32 = 4096u32
+
+local fn zr_is_space(b: U8) -> Bool {
+    returns(r => !r || b <= b' ')
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+local fn zr_is_regular_file(path: &Array<U8>) -> Bool {
+    let plen = path.length;
+    if plen == 0u32 { return false; }
+    prove plen > 0u32
+    match dir_stat_bytes(fs_cwd(), path) {
+        Ok(fs_st) => fs_st.kind is FileKind::Regular
+        Err(_) => false
+    }
+}
+
+local fn zr_buf_eq_str(buf: &Array<U8>, s: String) -> Bool {
+    if s == null || buf.length != s.len { return false; }
+    let n = s.len;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if buf[i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn zr_match_at_import(buf: &Array<U8>, pos: U32) -> Bool {
+    returns(r => !r || buf.length >= 7u32)
+    let n = buf.length;
+    if n < 7u32 { return false; }
+    let lim = n - 7u32;
+    if pos > lim { return false; }
+    prove n >= 7u32 && pos <= lim
+    buf[pos] == b'@' &&
+        buf[pos + 1u32] == b'i' &&
+        buf[pos + 2u32] == b'm' &&
+        buf[pos + 3u32] == b'p' &&
+        buf[pos + 4u32] == b'o' &&
+        buf[pos + 5u32] == b'r' &&
+        buf[pos + 6u32] == b't'
+}
+
+local fn zr_skip_line(buf: &Array<U8>, start: U32, n: U32) -> U32 {
+    if start >= n { return n; }
+    var i = start;
+    while i < n && buf[i] != b'\n' {
+        invariant i <= n
+        decreases n - i
+        i = i + 1u32;
+    }
+    i
+}
+
+local fn zr_skip_quoted(buf: &Array<U8>, start: U32, n: U32, q: U8) -> U32 {
+    if start >= n { return n; }
+    var i = start;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let ch = buf[i];
+        if ch == b'\\' && n - i >= 2u32 {
+            i = i + 2u32;
+            continue;
+        }
+        i = i + 1u32;
+        if ch == q || ch == b'\n' { break; }
+    }
+    i
+}
+
+local fn zr_scan_at_import(content: &Array<U8>, i: U32, n: U32, out_specs: &Array<U8>) -> U32 {
+    if n < 7u32 { return i; }
+    let lim = n - 7u32;
+    if i > lim { return i; }
+    var p = i + 7u32;
+    while p < n && zr_is_space(content[p]) {
+        invariant p <= n
+        decreases n - p
+        p = p + 1u32;
+    }
+    if p >= n { return i; }
+    if content[p] != b'(' { return i; }
+    p = p + 1u32;
+    while p < n && zr_is_space(content[p]) {
+        invariant p <= n
+        decreases n - p
+        p = p + 1u32;
+    }
+    if p >= n { return i; }
+    if content[p] != b'"' { return i; }
+    p = p + 1u32;
+    let s_start = p;
+    var esc = false;
+    while p < n && content[p] != b'\n' {
+        invariant p <= n
+        decreases n - p
+        let ch = content[p];
+        if !esc && ch == b'"' { break; }
+        esc = !esc && ch == b'\\';
+        p = p + 1u32;
+    }
+    if p < n && content[p] == b'"' && p > s_start {
+        let _ = bytes_slice_append(out_specs, content, s_start, p);
+        out_specs.push(0u8);
+    }
+    if p < n { p = p + 1u32; }
+    p
+}
+
+// Single-pass linear scan extracting all `@import("...")` string literal specs
+// from Zig source `content`, skipping `//` comments, `\\` multiline strings,
+// `"..."` string literals, and `'...'` char literals.
+// Appends NUL-terminated specs into `out_specs`.
+pub fn zig_scan_imports(content: &Array<U8>, out_specs: &Array<U8>) -> Unit {
+    let n = content.length;
+    var i = 0u32;
+    var steps = 0u32;
+    while i < n && steps < n {
+        invariant steps <= n
+        decreases n - steps
+        steps = steps + 1u32;
+        let c = content[i];
+        var nxt = i + 1u32;
+        if n - i >= 2u32 && ((c == b'/' && content[i + 1u32] == b'/') ||
+            (c == b'\\' && content[i + 1u32] == b'\\')) {
+            nxt = zr_skip_line(content, i + 2u32, n);
+        } else if c == b'"' || c == b'\'' {
+            nxt = zr_skip_quoted(content, i + 1u32, n, c);
+        } else if c == b'@' && n - i >= 7u32 && zr_match_at_import(content, i) {
+            nxt = zr_scan_at_import(content, i, n, out_specs);
+        }
+        if nxt > i && nxt <= n {
+            i = nxt;
+        } else {
+            i = i + 1u32;
+        }
+    }
+}
+
+local fn zr_push_if_new(
+    cand: &Array<U8>,
+    seen: &StringMap<U64>,
+    out_files: &Array<U8>,
+    norm_buf: &Array<U8>
+) -> Bool {
+    let clen = cand.length;
+    if clen == 0u32 { return false; }
+    prove clen > 0u32
+    cli_buf_clear(norm_buf);
+    let _ = Path::normalize(cand, norm_buf);
+    if norm_buf.length == 0u32 { return false; }
+    if seen.contains_slice(norm_buf, 0u32, norm_buf.length) { return false; }
+    if !zr_is_regular_file(norm_buf) { return false; }
+    let _ = seen.put_slice(norm_buf, 0u32, norm_buf.length, 1u64);
+    let _ = bytes_slice_append(out_files, norm_buf, 0u32, norm_buf.length);
+    out_files.push(0u8);
+    true
+}
+
+// Expand transitive `.zig` `@import(...)` dependencies starting from NUL-packed
+// `entries` using optional `zig_lib_dir` (or `$ZIG_LIB_DIR` env var fallback).
+// Appends normalized, deduplicated NUL-packed `.zig` paths into `out_files`.
+// Returns total discovered file count.
+pub fn zig_resolve_imports_many(
+    entries: &Array<U8>,
+    zig_lib_dir: &Array<U8>,
+    out_files: &Array<U8>
+) -> U32 {
+    let eff_lib: Array<U8> = [];
+    if zig_lib_dir.length > 0u32 {
+        let _ = bytes_slice_append(&eff_lib, zig_lib_dir, 0u32, zig_lib_dir.length);
+    } else {
+        let _ = Env::get("ZIG_LIB_DIR", &eff_lib);
+    }
+
+    let seen = StringMap::<U64>::with_capacity(256u32);
+    let cur: Array<U8> = [];
+    let norm: Array<U8> = [];
+    let file_buf: Array<U8> = [];
+    let specs: Array<U8> = [];
+    let spec: Array<U8> = [];
+    let dir_buf: Array<U8> = [];
+    let joined: Array<U8> = [];
+
+    // Seed BFS queue with explicit CLI `.zig` entries
+    var count = 0u32;
+    var epos = 0u32;
+    let elen = entries.length;
+    var e_steps = 0u32;
+    while epos < elen && e_steps < elen {
+        invariant e_steps <= elen
+        decreases elen - e_steps
+        e_steps = e_steps + 1u32;
+        var eend = epos;
+        while eend < elen && entries[eend] != 0u8 {
+            invariant eend <= elen
+            decreases elen - eend
+            eend = eend + 1u32;
+        }
+        if eend > epos {
+            cli_buf_clear(&cur);
+            let _ = bytes_slice_append(&cur, entries, epos, eend);
+            cli_buf_clear(&norm);
+            let _ = Path::normalize(&cur, &norm);
+            if norm.length > 0u32 && !seen.contains_slice(&norm, 0u32, norm.length) {
+                let _ = seen.put_slice(&norm, 0u32, norm.length, 1u64);
+                let _ = bytes_slice_append(out_files, &norm, 0u32, norm.length);
+                out_files.push(0u8);
+                count = count + 1u32;
+            }
+        }
+        epos = if eend < elen { eend + 1u32 } else { elen };
+    }
+
+    // Iterative BFS over NUL-packed `out_files`
+    var qpos = 0u32;
+    var steps = 0u32;
+    while qpos < out_files.length && steps < ZIG_RESOLVE_MAX_FILES {
+        invariant steps <= ZIG_RESOLVE_MAX_FILES
+        decreases ZIG_RESOLVE_MAX_FILES - steps
+        steps = steps + 1u32;
+        let qlen = out_files.length;
+        var qend = qpos;
+        while qend < qlen && out_files[qend] != 0u8 {
+            invariant qend <= qlen
+            decreases qlen - qend
+            qend = qend + 1u32;
+        }
+        cli_buf_clear(&cur);
+        if qend > qpos {
+            let _ = bytes_slice_append(&cur, out_files, qpos, qend);
+        }
+        qpos = if qend < qlen { qend + 1u32 } else { qend };
+        if cur.length == 0u32 { continue; }
+
+        cli_buf_clear(&file_buf);
+        if !Files::read_path(&cur, &file_buf, ZIG_RESOLVE_MAX_FILE_BYTES) {
+            continue;
+        }
+        cli_buf_clear(&specs);
+        zig_scan_imports(&file_buf, &specs);
+
+        cli_buf_clear(&dir_buf);
+        let _ = Path::dirname(&cur, &dir_buf);
+
+        var spos = 0u32;
+        let slen = specs.length;
+        var s_steps = 0u32;
+        while spos < slen && count < ZIG_RESOLVE_MAX_FILES && s_steps < slen {
+            invariant s_steps <= slen
+            decreases slen - s_steps
+            s_steps = s_steps + 1u32;
+            var send = spos;
+            while send < slen && specs[send] != 0u8 {
+                invariant send <= slen
+                decreases slen - send
+                send = send + 1u32;
+            }
+            if send > spos {
+                cli_buf_clear(&spec);
+                let _ = bytes_slice_append(&spec, &specs, spos, send);
+                if zr_buf_eq_str(&spec, "std") {
+                    if eff_lib.length > 0u32 {
+                        cli_buf_clear(&joined);
+                        let _ = Path::join_str(&eff_lib, "std/std.zig", &joined);
+                        if zr_push_if_new(&joined, &seen, out_files, &norm) {
+                            count = count + 1u32;
+                        }
+                    }
+                } else if Path::has_suffix(&spec, ".zig") {
+                    cli_buf_clear(&joined);
+                    if Path::is_abs(&spec) {
+                        let _ = bytes_slice_append(&joined, &spec, 0u32, spec.length);
+                    } else {
+                        let _ = Path::join(&dir_buf, &spec, &joined);
+                    }
+                    if zr_push_if_new(&joined, &seen, out_files, &norm) {
+                        count = count + 1u32;
+                    }
+                }
+            }
+            spos = if send < slen { send + 1u32 } else { slen };
+        }
+    }
+    count
+}
