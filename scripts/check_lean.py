@@ -30,6 +30,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp8_automation.lean", None),
     ("fixtures/lean/cp9_bv_decide_sat.lean", None),
     ("fixtures/lean/cp10_kcore_certs.lean", None),
+    ("fixtures/lean/cp15_cic_dependent_elab.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -54,6 +55,13 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp14_neg_forged_ring.lean", 4),
     ("fixtures/lean/cp14_neg_forged_bv.lean", 4),
     ("fixtures/lean/cp14_neg_forged_decide.lean", 4),
+    ("fixtures/lean/cp15_neg_indirect_nonpos.lean", 4),
+    ("fixtures/lean/cp15_neg_type_in_type.lean", 4),
+    ("fixtures/lean/cp15_neg_ctor_universe.lean", 4),
+    ("fixtures/lean/cp15_neg_ill_typed_proof.lean", 4),
+    ("fixtures/lean/cp15_neg_bad_rfl.lean", 4),
+    ("fixtures/lean/cp15_neg_bad_even.lean", 4),
+    ("fixtures/lean/cp15_neg_prop_large_elim.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
