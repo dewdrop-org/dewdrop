@@ -1783,8 +1783,94 @@ local fn fe_dce_kill_dead_allocas(
     killed
 }
 
+local fn fe_dce_may_alloc_scratch(tape: &InstructionTape, id: U32) -> Bool {
+    let op = (&tape.items[id]).kind.raw();
+    if op == OP_OBJECT_ALLOC || op == OP_OBJECT_COPY || op == OP_OBJECT_REGION ||
+        op == OP_OBJECT_REPLACE || op == OP_RUNTIME_CALL {
+        return true;
+    }
+    let is_call = op == OP_CALL || op == OP_CALL_INDIRECT;
+    if is_call {
+        prove is_call
+        let ty = (&tape.items[id]).item_type.raw();
+        let is_scalar = (ty <= TY_ISIZE32 && ty != TY_STRING && ty != TY_STR_VIEW && ty != TY_TABLE_REF) ||
+            (ty >= TY_VEC_FIRST && ty <= TY_VEC_LAST);
+        return !is_scalar;
+    }
+    false
+}
+
+// Pass 1b of `fe_dce_tape`: eliminate no-op `OP_SCRATCH_RESTORE` nodes when no
+// scratch-allocating op (or loop control) intervenes since their `OP_SCRATCH_MARK`,
+// and delete any `OP_SCRATCH_MARK` with zero surviving `OP_SCRATCH_RESTORE` users.
+local fn fe_dce_kill_noop_scratch(tape: &InstructionTape, n_nodes: U32) -> U32 {
+    if n_nodes <= TAPE_FIRST_NODE { return 0u32; }
+    let alloc_pfx: Array<U32> = [];
+    let loop_pfx: Array<U32> = [];
+    let mark_uses: Array<U32> = [];
+    let _ = append_zero_words(&alloc_pfx, n_nodes + 1u32);
+    let _ = append_zero_words(&loop_pfx, n_nodes + 1u32);
+    let _ = append_zero_words(&mark_uses, n_nodes);
+
+    var a_acc = 0u32;
+    var l_acc = 0u32;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        alloc_pfx[id] = a_acc;
+        loop_pfx[id] = l_acc;
+        let op = (&tape.items[id]).kind.raw();
+        if op != OP_TOMBSTONE {
+            if fe_dce_may_alloc_scratch(tape, id) { a_acc = a_acc + 1u32; }
+            if op == OP_LOOP_CONTEXT || op == OP_EDGE { l_acc = l_acc + 1u32; }
+        }
+        id = id + 1u32;
+    }
+    alloc_pfx[n_nodes] = a_acc;
+    loop_pfx[n_nodes] = l_acc;
+
+    var killed = 0u32;
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_SCRATCH_RESTORE {
+            let m = (&tape.items[id]).prop_1;
+            var is_noop = a_acc == 0u32;
+            if !is_noop && m >= TAPE_FIRST_NODE && m < id && (&tape.items[m]).kind.raw() == OP_SCRATCH_MARK {
+                let m1 = m + 1u32;
+                if alloc_pfx[id] == alloc_pfx[m1] && loop_pfx[id] == loop_pfx[m1] {
+                    is_noop = true;
+                }
+            }
+            if is_noop {
+                fe_dce_tombstone(tape, id);
+                killed = killed + 1u32;
+            } else if m >= TAPE_FIRST_NODE && m < n_nodes {
+                mark_uses[m] = mark_uses[m] + 1u32;
+            }
+        }
+        id = id + 1u32;
+    }
+
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if (&tape.items[id]).kind.raw() == OP_SCRATCH_MARK && mark_uses[id] == 0u32 {
+            fe_dce_tombstone(tape, id);
+            killed = killed + 1u32;
+        }
+        id = id + 1u32;
+    }
+    killed
+}
+
 // Language-agnostic linear SSA tape DCE:
 //   Pass 1: Eliminate write-only `OP_STACK_ALLOCA` slots, their dead stores, and dead memsets.
+//   Pass 1b: Eliminate no-op `OP_SCRATCH_MARK`/`OP_SCRATCH_RESTORE` pairs and unused marks.
 //   Pass 2: Backward live-value marking (2 sweeps for loop phis) + tombstoning of dead pure
 //           nodes, dead non-volatile stack loads, and dead `OP_ARG_LINK` chains.
 // Preserves `OP_DEBUG` nodes so `--opt=release --debug-info=full` stays `.text` byte-identical.
@@ -1802,11 +1888,14 @@ fn fe_dce_tape(tape: &InstructionTape, tail_val: U32) -> U32 {
 
     var id = TAPE_FIRST_NODE;
     var has_alloca = false;
+    var has_scratch = false;
     while id < n_nodes {
         invariant id >= TAPE_FIRST_NODE && id <= n_nodes
         decreases n_nodes - id
         let op = (&tape.items[id]).kind.raw();
-        if op == OP_STACK_ALLOCA {
+        if op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
+            has_scratch = true;
+        } else if op == OP_STACK_ALLOCA {
             base_slot[id] = id;
             has_alloca = true;
         } else if op == OP_ALIAS {
@@ -1835,6 +1924,9 @@ fn fe_dce_tape(tape: &InstructionTape, tail_val: U32) -> U32 {
     } else {
         0u32
     };
+    if has_scratch {
+        killed = killed + fe_dce_kill_noop_scratch(tape, n_nodes);
+    }
 
     let live: Array<U32> = [];
     let _ = append_zero_words(&live, bit_words);
