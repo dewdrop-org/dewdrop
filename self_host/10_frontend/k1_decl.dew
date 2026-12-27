@@ -3084,20 +3084,27 @@ local fn k1d_finalize_fn(module: Words, abs_meta: U32) -> Unit {
     }
     module[abs_meta + KFN_RET_K1TY] = ret_kty;
 
-    // Store user parameter metadata triples `[name_s, name_e, k1_ty]`
-    let user_arity = if is_main { 0u32 } else { pns.length };
-    if user_arity > 0u32 {
+    // Store user parameter metadata triples `[name_s, name_e, k1_ty]`.
+    // Preserve `fn main(argc: u32, argv: ptr)` metadata so `k1_lower_function` can bind them from `__libc_argc`/`__libc_argv`
+    // while keeping Dewdrop's `dw_main()` ABI at 0 formal parameters.
+    let meta_arity = pns.length;
+    if meta_arity > 0u32 {
         let pmeta_off = module.length;
         var pi = 0u32;
-        while pi < user_arity {
-            decreases user_arity - pi
+        while pi < meta_arity {
+            decreases meta_arity - pi
             module.push(pns[pi]);
             module.push(pne[pi]);
             module.push(pk_tys[pi]);
             pi = pi + 1u32;
         }
         module[abs_meta + KFN_PARAM_META] = pmeta_off;
+        if is_main {
+            let mc = if meta_arity > 4u32 { 4u32 } else { meta_arity };
+            module[abs_meta + KFN_ATTRS] = module[abs_meta + KFN_ATTRS] | (mc << 25u32);
+        }
     }
+    let user_arity = if is_main { 0u32 } else { pns.length };
 
     // Write finalized Dew signature into `module[frow]` (with optional leading `sret: usize` param)
     // Skip mutating `module[frow]` when `frow` is an already-defined Dew `pub fn` bridged by `@extern(...)`!
@@ -3532,6 +3539,10 @@ fn k1_finalize_fn_signatures(module: Words) -> U32 {
         crem_rl = crem_rl - 1u32;
     }
 
+    // Pass 1d: Reject direct non-indirected recursive type layout cycles (concrete and generic structs).
+    let cyc_err = k1d_check_layout_cycles(module, &type_metas);
+    if cyc_err != 0u32 { return cyc_err; }
+
     // Pass 2: Finalize global constants in declaration order
     let glb_metas: Array<U32> = [];
     var gcur = module[kbase + KS_GLOBAL_HEAD];
@@ -3583,6 +3594,107 @@ fn k1_finalize_fn_signatures(module: Words) -> U32 {
         decreases fi
         fi = fi - 1u32;
         k1d_finalize_fn(module, fn_metas[fi]);
+    }
+    0u32
+}
+
+local fn k1d_check_one_type_cycle(module: Words, abs: U32) -> U32 {
+    if abs + KTYD_WORDS > module.length || module[abs + KTYD_KIND] != K1DK_STRUCT { return 0u32; }
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    let is_gen = (module[abs + KTYD_FLAGS] & KTYD_FLAG_GENERIC) != 0u32;
+    if is_gen {
+        let ns = module[abs + KTYD_NAME_S];
+        let ne = module[abs + KTYD_NAME_E];
+        let bs = module[abs + KTYD_BODY_S];
+        let be = module[abs + KTYD_BODY_E];
+        if bs >= be { return 0u32; }
+        var p = bs;
+        while p < be {
+            invariant p <= be
+            decreases be - p
+            let t = k1_scan_full(p, be, &info);
+            if info[0] == K1TOK_EOF { break; }
+            let te = u32_high(t);
+            if te <= p || te > be { break; }
+            p = te;
+            if info[0] == K1TOK_OP && info[1] == K1OP_COLON {
+                var fp = p;
+                var ft = k1_scan_full(fp, be, &info);
+                var indir = false;
+                var fsteps = 0u32;
+                while fsteps < 4u32 && info[0] == K1TOK_OP && (info[1] == K1OP_QUESTION || info[1] == K1OP_STAR) {
+                    decreases 4u32 - fsteps
+                    fsteps = fsteps + 1u32;
+                    if info[1] == K1OP_STAR { indir = true; }
+                    let nfp = u32_high(ft);
+                    if nfp <= fp || nfp > be { break; }
+                    fp = nfp;
+                    ft = k1_scan_full(fp, be, &info);
+                }
+                if !indir && info[0] == K1TOK_IDENT && k1_span_eq(u32_low(ft), u32_high(ft), ns, ne) {
+                    return u32_low(ft) + 1u32;
+                }
+            }
+        }
+        return 0u32;
+    }
+    let start_sh = module[abs + KTYD_ROW];
+    if start_sh == 0u32 || start_sh + MOD_FN_STRIDE > module.length { return 0u32; }
+    let work: Array<U32> = [start_sh];
+    let seen: Array<U32> = [];
+    var wi = 0u32;
+    var steps = 0u32;
+    while wi < work.length && steps < 64u32 {
+        decreases 64u32 - steps
+        let sh = work[wi];
+        wi = wi + 1u32;
+        steps = steps + 1u32;
+        let nf = module[sh + MOD_FN_ARITY];
+        let fb = module[sh + MOD_FN_CALLS_HEAD];
+        var fi = 0u32;
+        while fi < nf && fb + fi * 4u32 + 2u32 < module.length {
+            decreases nf - fi
+            var fk = module[fb + fi * 4u32 + 2u32];
+            var arr_d = 0u32;
+            while arr_d < 8u32 && k1_ty_kind(module, fk) == K1TK_ARRAY && k1_ty_aux(module, fk) > 0u32 {
+                decreases 8u32 - arr_d
+                arr_d = arr_d + 1u32;
+                fk = k1_ty_inner(module, fk);
+            }
+            if k1_ty_kind(module, fk) == K1TK_MEM_STRUCT {
+                let nsh = k1_ty_aux(module, fk);
+                if nsh == start_sh { return module[abs + KTYD_NAME_S] + 1u32; }
+                if nsh != 0u32 && nsh + MOD_FN_STRIDE <= module.length && work.length < 64u32 {
+                    var dup = false;
+                    var si = 0u32;
+                    while si < seen.length {
+                        decreases seen.length - si
+                        if seen[si] == nsh { dup = true; break; }
+                        si = si + 1u32;
+                    }
+                    if !dup {
+                        seen.push(nsh);
+                        work.push(nsh);
+                    }
+                }
+            }
+            fi = fi + 1u32;
+        }
+    }
+    0u32
+}
+
+// Reject direct (non-pointer) recursive struct layout cycles (e.g. `red -> black -> green -> red`
+// and generic `type node[t] = { value: t, next: node[t] }`). Returns error pos+1 or 0.
+local fn k1d_check_layout_cycles(module: Words, type_metas: Words) -> U32 {
+    let n_tm = type_metas.length;
+    var ti = 0u32;
+    while ti < n_tm {
+        invariant ti <= n_tm
+        decreases n_tm - ti
+        let err = k1d_check_one_type_cycle(module, type_metas[ti]);
+        if err != 0u32 { return err; }
+        ti = ti + 1u32;
     }
     0u32
 }

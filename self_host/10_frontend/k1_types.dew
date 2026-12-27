@@ -2438,33 +2438,68 @@ fn k1_scalar_byte_size(dew_ty: U32) -> U32 {
     8u32
 }
 
-// Non-recursive check whether a K1 type is uninhabited (`never` or struct containing an uninhabited field).
+// Non-recursive check whether a K1 type is uninhabited (`never`, struct with an uninhabited field,
+// non-empty array of uninhabited elements, or enum where every variant payload is uninhabited).
 fn k1_is_uninhabited(module: Words, kty: U32) -> Bool {
     if kty == K1TY_NEVER { prove kty == K1TY_NEVER; return true; }
-    if k1_ty_kind(module, kty) != K1TK_MEM_STRUCT { return false; }
-    let shape = k1_ty_aux(module, kty);
-    if shape == 0u32 || shape + MOD_FN_STRIDE > module.length { return false; }
-    let nf = module[shape + MOD_FN_ARITY];
-    let fb = module[shape + MOD_FN_CALLS_HEAD];
-    var i = 0u32;
-    while i < nf && fb + i * 4u32 + 2u32 < module.length {
-        decreases nf - i
-        let fk = module[fb + i * 4u32 + 2u32];
-        if fk == K1TY_NEVER { return true; }
-        if k1_ty_kind(module, fk) == K1TK_MEM_STRUCT {
-            let s2 = k1_ty_aux(module, fk);
-            if s2 != 0u32 && s2 + MOD_FN_STRIDE <= module.length {
-                let nf2 = module[s2 + MOD_FN_ARITY];
-                let fb2 = module[s2 + MOD_FN_CALLS_HEAD];
-                var j = 0u32;
-                while j < nf2 && fb2 + j * 4u32 + 2u32 < module.length {
-                    decreases nf2 - j
-                    if module[fb2 + j * 4u32 + 2u32] == K1TY_NEVER { return true; }
-                    j = j + 1u32;
+    let init_tk = k1_ty_kind(module, kty);
+    if init_tk != K1TK_MEM_STRUCT && init_tk != K1TK_ARRAY && init_tk != K1TK_ENUM { return false; }
+    // Iterative bounded worklist: any-uninhabited (`AND` for structs/arrays, `ALL` for enums via flat pass)
+    let work: Array<U32> = [kty];
+    var head = 0u32;
+    var steps = 0u32;
+    while head < work.length && steps < 64u32 {
+        decreases 64u32 - steps
+        let cur = work[head];
+        head = head + 1u32;
+        steps = steps + 1u32;
+        if cur == K1TY_NEVER { return true; }
+        let tk = k1_ty_kind(module, cur);
+        if tk == K1TK_ARRAY {
+            let alen = k1_ty_aux(module, cur);
+            if alen > 0u32 && work.length < 64u32 {
+                work.push(k1_ty_inner(module, cur));
+            }
+        } else if tk == K1TK_MEM_STRUCT {
+            let shape = k1_ty_aux(module, cur);
+            if shape != 0u32 && shape + MOD_FN_STRIDE <= module.length {
+                let nf = module[shape + MOD_FN_ARITY];
+                let fb = module[shape + MOD_FN_CALLS_HEAD];
+                var i = 0u32;
+                while i < nf && fb + i * 4u32 + 2u32 < module.length {
+                    decreases nf - i
+                    let fk = module[fb + i * 4u32 + 2u32];
+                    if fk == K1TY_NEVER { return true; }
+                    let ftk = k1_ty_kind(module, fk);
+                    if (ftk == K1TK_MEM_STRUCT || ftk == K1TK_ARRAY || ftk == K1TK_ENUM) && work.length < 64u32 {
+                        work.push(fk);
+                    }
+                    i = i + 1u32;
+                }
+            }
+        } else if tk == K1TK_ENUM {
+            let ex = k1_ty_extra(module, cur);
+            if ex > 1u32 && ex + KTYD_WORDS <= module.length {
+                let sh = module[ex + KTYD_ROW];
+                let fk_off = module[ex + KTYD_FIELD_K1TYS];
+                if sh != 0u32 && sh + MOD_FN_STRIDE <= module.length {
+                    let nv = module[sh + MOD_FN_ARITY];
+                    if nv == 0u32 { return true; }
+                    if fk_off != 0u32 && fk_off + nv <= module.length {
+                        var all_never = true;
+                        var vi = 0u32;
+                        while vi < nv {
+                            invariant vi <= nv
+                            decreases nv - vi
+                            let vk = module[fk_off + vi];
+                            if vk != K1TY_NEVER { all_never = false; break; }
+                            vi = vi + 1u32;
+                        }
+                        if all_never { return true; }
+                    }
                 }
             }
         }
-        i = i + 1u32;
     }
     false
 }
@@ -3766,9 +3801,9 @@ fn k1_builtin_scalar_ty(tok: U64) -> U32 {
 // Parse a K1 type starting at `pos < limit` iteratively using an explicit wrapper stack.
 // `self_ty` is used when `self` appears inside `ns for T` / `impl`.
 // Writes `[after_pos, resolved_dew_ty]` into `out` and returns `k1_ty` (or 0 on failure).
-// Parse a compile-time integer type argument (e.g. `16`, `n`, `k1/simd-bytes`, `vector/simd-lanes-16`).
+// Parse a single compile-time integer atom (e.g. `16`, `n`, `k1/simd-bytes`, `vector/simd-lanes-16`).
 // Returns `u32_pair(value, end_pos)` with `end_pos > start` on success, or `0u64` if not a static int.
-fn k1_eval_static_int_arg(start: U32, end: U32, module: Words) -> U64 {
+local fn k1_eval_static_int_atom(start: U32, end: U32, module: Words) -> U64 {
     if start >= end {
         prove start >= end
         return 0u64;
@@ -3817,6 +3852,37 @@ fn k1_eval_static_int_arg(start: U32, end: U32, module: Words) -> U64 {
         }
     }
     0u64
+}
+
+// Parse a compile-time integer type argument, supporting `+`, `-`, `*`, `/` arithmetic (e.g. `n + 1`, `k1/simd-bytes * 2`).
+fn k1_eval_static_int_arg(start: U32, end: U32, module: Words) -> U64 {
+    let first = k1_eval_static_int_atom(start, end, module);
+    if first == 0u64 { return 0u64; }
+    var acc = u32_low(first);
+    var cur = u32_high(first);
+    var steps = 0u32;
+    while cur < end && steps < 16u32 {
+        decreases 16u32 - steps
+        steps = steps + 1u32;
+        let op = k1_scan(cur, end);
+        if k1_tok_empty(op) { break; }
+        let is_add = k1_tok_is1(op, 43u32);
+        let is_sub = k1_tok_is1(op, 45u32);
+        let is_mul = k1_tok_is1(op, 42u32);
+        let is_div = k1_tok_is1(op, 47u32);
+        if !is_add && !is_sub && !is_mul && !is_div { break; }
+        let rhs = k1_eval_static_int_atom(u32_high(op), end, module);
+        if rhs == 0u64 { break; }
+        let rv = u32_low(rhs);
+        let next_p = u32_high(rhs);
+        if next_p <= cur { break; }
+        if is_add { acc = acc + rv; }
+        else if is_sub { acc = if acc >= rv { acc - rv } else { 0u32 }; }
+        else if is_mul { acc = acc * rv; }
+        else if is_div { acc = if rv != 0u32 { acc / rv } else { 0u32 }; }
+        cur = next_p;
+    }
+    u32_pair(acc, cur)
 }
 
 local fn k1_parse_type_count(start: U32, end: U32, module: Words) -> U32 {
