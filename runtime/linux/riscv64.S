@@ -19,13 +19,16 @@ _start:
 #endif
     ld a0, 0(sp)
     addi a1, sp, 8
+    slli t0, a0, 3
+    add t0, a1, t0
+    addi t0, t0, 8
+    la t1, environ
+    sd t0, 0(t1)
     call dd_main
     tail dd_os_exit
 #ifdef DEW_DEBUG_UNWIND
     .cfi_endproc
 #endif
-.Lmain_tls:
-    nop
 .size _start, .-_start
 #endif
 
@@ -112,5 +115,96 @@ dd_os_exit:
     li a7, 94                       # exit_group
     ecall
     ebreak
+
+.globl dd_os_linux_syscall5
+dd_os_linux_syscall5:
+    mv a7, a0
+    mv a0, a1
+    mv a1, a2
+    mv a2, a3
+    mv a3, a4
+    mv a4, a5
+    li a5, 0
+    ecall
+    ret
+
+.globl dd_os_linux_syscall6
+dd_os_linux_syscall6:
+    mv a7, a0
+    mv t0, a1
+    ld a0, 0(t0)
+    ld a1, 8(t0)
+    ld a2, 16(t0)
+    ld a3, 24(t0)
+    ld a4, 32(t0)
+    ld a5, 40(t0)
+    ecall
+    ret
+
+.globl dd_os_linux_fork
+dd_os_linux_fork:
+    li a0, 17                       # SIGCHLD
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a7, 220                      # SYS_clone
+    ecall
+    ret
+
+.globl dd_os_linux_environ
+dd_os_linux_environ:
+#ifndef DEW_HOST_LIBC
+    la t0, environ
+    ld a0, 0(t0)
+#else
+    li a0, 0
+#endif
+    ret
+
+.globl dd_os_linux_thread_start
+dd_os_linux_thread_start:
+    andi a0, a0, -16
+    addi a0, a0, -32
+    sd a1, 0(a0)                    # fn_ptr
+    sd a2, 8(a0)                    # arg
+    sd a4, 16(a0)                   # tls_ptr
+    mv a1, a0                       # child_stack
+    li a0, 0x003D0F00               # CLONE flags
+    mv a2, a3                       # ptid
+    mv t0, a3                       # save ctid
+    mv a3, a4                       # tls
+    mv a4, t0                       # ctid
+    li a7, 220                      # SYS_clone
+    ecall
+    bnez a0, 1f
+    mv s0, zero
+    ld t0, 0(sp)
+    ld a0, 8(sp)
+    ld s1, 16(sp)
+    addi sp, sp, 32
+    jalr t0
+    sd a0, 24(s1)
+    li a0, 0
+    li a7, 93                       # SYS_exit (thread-only)
+    ecall
+    ebreak
+1:  ret
+
+.section .data
+.balign 8
+.Lmain_tls:
+    .quad .Lmain_tls
+    .quad 0
+    .long 0
+    .long 0xD3E77150
+    .quad 0
+    .quad 0
+#ifndef DEW_HOST_LIBC
+.globl environ
+.balign 8
+environ:
+    .quad 0
+#endif
 
 .section .note.GNU-stack,"",@progbits

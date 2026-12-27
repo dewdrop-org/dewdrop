@@ -9,7 +9,8 @@ _start:
 #endif
     mov x29, xzr
     mov x30, xzr
-    adr x9, .Lmain_tls
+    adrp x9, .Lmain_tls
+    add x9, x9, :lo12:.Lmain_tls
     msr tpidr_el0, x9
 #if defined(DEW_DEBUG_INSPECT)
     mov x0, sp
@@ -17,13 +18,15 @@ _start:
 #endif
     ldr x0, [sp]
     add x1, sp, #8
+    add x2, x1, x0, lsl #3
+    add x2, x2, #8
+    adrp x3, environ
+    str x2, [x3, :lo12:environ]
     bl dd_main
     b dd_os_exit
 #ifdef DEW_DEBUG_UNWIND
     .cfi_endproc
 #endif
-.Lmain_tls:
-    nop
 .size _start, .-_start
 #endif
 
@@ -103,4 +106,95 @@ dd_os_exit:
     svc #0
     brk #0
 
+.globl dd_os_linux_syscall5
+dd_os_linux_syscall5:
+    mov x8, x0
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    mov x3, x4
+    mov x4, x5
+    mov x5, xzr
+    svc #0
+    ret
+
+.globl dd_os_linux_syscall6
+dd_os_linux_syscall6:
+    mov x8, x0
+    mov x9, x1
+    ldr x0, [x9, #0]
+    ldr x1, [x9, #8]
+    ldr x2, [x9, #16]
+    ldr x3, [x9, #24]
+    ldr x4, [x9, #32]
+    ldr x5, [x9, #40]
+    svc #0
+    ret
+
+.globl dd_os_linux_fork
+dd_os_linux_fork:
+    mov x0, #17                    // SIGCHLD
+    mov x1, xzr
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, xzr
+    mov x8, #220                   // SYS_clone
+    svc #0
+    ret
+
+.globl dd_os_linux_environ
+dd_os_linux_environ:
+#ifndef DEW_HOST_LIBC
+    adrp x0, environ
+    ldr x0, [x0, :lo12:environ]
+#else
+    mov x0, xzr
+#endif
+    ret
+
+.globl dd_os_linux_thread_start
+dd_os_linux_thread_start:
+    and x0, x0, #-16
+    sub x0, x0, #32
+    str x1, [x0, #0]               // fn_ptr
+    str x2, [x0, #8]               // arg
+    str x4, [x0, #16]              // tls_ptr
+    mov x1, x0                     // child_stack
+    movz x0, #0x0f00
+    movk x0, #0x003d, lsl #16      // CLONE flags
+    mov x2, x3                     // ptid
+    mov x5, x3                     // save ctid
+    mov x3, x4                     // tls
+    mov x4, x5                     // ctid
+    mov x8, #220                   // SYS_clone
+    svc #0
+    cbnz x0, 1f
+    mov x29, xzr
+    ldr x9, [sp, #0]
+    ldr x0, [sp, #8]
+    ldr x19, [sp, #16]
+    add sp, sp, #32
+    blr x9
+    str x0, [x19, #24]
+    mov x0, xzr
+    mov x8, #93                    // SYS_exit (thread-only)
+    svc #0
+    brk #0
+1:  ret
+
+.section .data
+.balign 8
+.Lmain_tls:
+    .quad .Lmain_tls
+    .quad 0
+    .long 0
+    .long 0xD3E77150
+    .quad 0
+    .quad 0
+#ifndef DEW_HOST_LIBC
+.globl environ
+.balign 8
+environ:
+    .quad 0
+#endif
 .section .note.GNU-stack,"",%progbits

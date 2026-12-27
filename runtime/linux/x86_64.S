@@ -23,6 +23,8 @@ _start:
 #endif
     mov (%r12), %rdi
     lea 8(%r12), %rsi
+    lea 16(%r12,%rdi,8), %rax
+    mov %rax, environ(%rip)
     call dd_main
     mov %eax, %edi
     jmp dd_os_exit
@@ -89,6 +91,79 @@ dd_os_exit:
     mov $231, %eax                 # exit_group
     syscall
     ud2
+
+.globl dd_os_linux_syscall5
+dd_os_linux_syscall5:
+    mov %rdi, %rax
+    mov %rsi, %rdi
+    mov %rdx, %rsi
+    mov %rcx, %rdx
+    mov %r8, %r10
+    mov %r9, %r8
+    xor %r9d, %r9d
+    syscall
+    ret
+
+.globl dd_os_linux_syscall6
+dd_os_linux_syscall6:
+    mov %rdi, %rax
+    mov %rsi, %r11
+    mov 0(%r11), %rdi
+    mov 8(%r11), %rsi
+    mov 16(%r11), %rdx
+    mov 24(%r11), %r10
+    mov 32(%r11), %r8
+    mov 40(%r11), %r9
+    syscall
+    ret
+
+.globl dd_os_linux_fork
+dd_os_linux_fork:
+    mov $17, %edi                  # SIGCHLD
+    xor %esi, %esi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    xor %r8d, %r8d
+    mov $56, %eax                  # SYS_clone
+    syscall
+    ret
+
+.globl dd_os_linux_environ
+dd_os_linux_environ:
+#ifndef DEW_HOST_LIBC
+    mov environ(%rip), %rax
+#else
+    xor %eax, %eax
+#endif
+    ret
+
+.globl dd_os_linux_thread_start
+dd_os_linux_thread_start:
+    and $-16, %rdi
+    sub $32, %rdi
+    mov %rsi, 0(%rdi)              # fn_ptr
+    mov %rdx, 8(%rdi)              # arg
+    mov %r8, 16(%rdi)              # tls_ptr
+    mov %rdi, %rsi                 # child_stack
+    mov $0x003D0F00, %edi          # CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT_SETTID|CHILD_CLEARTID
+    mov %rcx, %rdx                 # parent_tidptr
+    mov %rcx, %r10                 # child_tidptr
+    mov $56, %eax                  # SYS_clone
+    syscall
+    test %rax, %rax
+    jne 1f
+    xor %ebp, %ebp
+    mov 0(%rsp), %rax
+    mov 8(%rsp), %rdi
+    mov 16(%rsp), %rbx
+    add $32, %rsp
+    call *%rax
+    mov %rax, 24(%rbx)
+    xor %edi, %edi
+    mov $60, %eax                  # SYS_exit (thread-only)
+    syscall
+    ud2
+1:  ret
 
 .p2align 4
 .globl dd_os_memset
@@ -284,4 +359,14 @@ dd_os_memmove:
 .Lmain_tls:
     .quad .Lmain_tls
     .quad 0
+    .long 0
+    .long 0xD3E77150
+    .quad 0
+    .quad 0
+#ifndef DEW_HOST_LIBC
+.globl environ
+.balign 8
+environ:
+    .quad 0
+#endif
 .section .note.GNU-stack,"",@progbits

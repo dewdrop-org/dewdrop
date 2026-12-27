@@ -21,7 +21,7 @@ MANIFEST_PATH = STDLIB_DIR / "manifest.json"
 
 # Target-specific raw ABI modules whose top-level names conflict with
 # portable stdlib modules (`args_get`).
-CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet"})
+CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet", "k1_posix"})
 
 # Modules that must NEVER be auto-included into flat root scope:
 # - wasi, facet: raw target ABI modules
@@ -47,6 +47,7 @@ NON_AUTO_MODULES = frozenset({
     "libc_printf",
     "libc_stdio",
     "libc_scanf",
+    "k1_posix",
 })
 
 # Internal extern "rt" helpers in stdlib that are implementation details, not public API.
@@ -271,7 +272,7 @@ def build_manifest(stdlib_dir: Path = STDLIB_DIR) -> dict:
             if ident in own:
                 continue
             owner = sym_owner.get(ident)
-            if owner is not None and owner != stem and (stem.startswith("libc_") or not owner.startswith("libc_")):
+            if owner is not None and owner != stem and (stem.startswith("libc_") or stem == "k1_posix" or not owner.startswith("libc_")):
                 deps.add(owner)
         direct_deps[stem] = sorted(deps)
 
