@@ -57,6 +57,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp23_wave9_typeclasses.lean", 0),
     ("fixtures/lean/cp24_wave10_exec_runtime.lean", 0),
     ("fixtures/lean/cp25_wave11_meta_tactics.lean", 0),
+    ("fixtures/lean/cp26_wave13_metam_expr_multiidx.lean", None),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -104,6 +105,7 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp23_neg_tc_cycle.lean", 4),
     ("fixtures/lean/cp25_neg_check_failure_ok.lean", 4),
     ("fixtures/lean/cp25_neg_bad_nomatch.lean", 4),
+    ("fixtures/lean/cp26_neg_meta_check_bad.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
