@@ -45,6 +45,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp19_phase5_macros_meta.lean", 0),
     ("fixtures/lean/cp20_phase6_lake_mathlib.lean", 0),
     ("fixtures/lean/cp21_wave7_elab_unify.lean", 0),
+    ("fixtures/lean/cp22_wave8_kernel_complete.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -86,6 +87,9 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp19_neg_bad_check.lean", 4),
     ("fixtures/lean/cp19_neg_bad_guard.lean", 4),
     ("fixtures/lean/cp21_neg_bad_eq_arms.lean", 4),
+    ("fixtures/lean/cp22_neg_nested_contra.lean", 4),
+    ("fixtures/lean/cp22_neg_mutual_nonpos.lean", 4),
+    ("fixtures/lean/cp22_neg_opaque_unfold.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
