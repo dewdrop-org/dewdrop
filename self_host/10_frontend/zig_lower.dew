@@ -214,6 +214,7 @@ const ZCF_WHILE_META: U32 = 37u32    // [kind, else_s, else_e, ecap_s, ecap_e, r
 const ZCF_WHILE_ELSE: U32 = 38u32    // [kind, lctx, br, esnap, body_s, body_e, cap_s, cap_e, cond_v, cond_ty]
 const ZCF_FOR_META: U32 = 39u32      // [kind, else_s, else_e, lbl_s, lbl_e, res_fe, fflags, prev_lim, after_pos, 0]
 const ZCF_FOR_ELSE: U32 = 40u32      // [kind, lctx, br, esnap, body_s, body_e, idx_b, elem_s, elem_e, idx_s]
+const ZCF_ANON_TUPLE: U32 = 41u32    // [kind, body_s, body_e, item_idx, saved_vstk, saved_exp, after_rb, prev_lim, 0, 0]
 
 // ============================================================================
 // 2. Stack Push/Pop, Local Variable Table, & Memory/Bitfield Helpers
@@ -7182,6 +7183,161 @@ local fn zl_lit_advance_item(
     true
 }
 
+// Iteratively lower an untyped anonymous tuple/struct literal `.{ e0, e1, ... }` (e.g. `anytype` arg
+// or `const t = .{ ... };`), synthesizing an exact `ZTYK_STRUCT` layout from the lowered element types.
+local fn zl_anon_tuple_step(
+    ctx: &ZigCtx,
+    body_span: U64,
+    idx_saved: U64,
+    exp_after: U64,
+    prev_lim: U32
+) -> Bool {
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let bs = u32_low(body_span);
+    let be = u32_high(body_span);
+    let idx = u32_low(idx_saved);
+    let saved_vstk = u32_high(idx_saved);
+    let saved_exp = u32_low(exp_after);
+    let after_rb = u32_high(exp_after);
+    let is_arr: Array<U32> = [];
+    let ie_arr: Array<U32> = [];
+    let n_it = zig_split_comma_spans(bs, be, &is_arr, &ie_arr);
+    let tinfo: Array<U32> = [0u32, 0u32];
+
+    if idx < n_it {
+        var vs = is_arr[idx];
+        let ve = ie_arr[idx];
+        let d0 = zig_scan_full(vs, ve, &tinfo);
+        if tinfo[0] == FETOK_OP && fe_tok_is1(d0, 46u32) {
+            let f0 = zig_scan_full(u32_high(d0), ve, &tinfo);
+            let eq0 = zig_scan_full(u32_high(f0), ve, &tinfo);
+            if tinfo[0] == FETOK_OP && fe_tok_is1(eq0, 61u32) { vs = u32_high(eq0); }
+        }
+        zl_cf_push(
+            ctx,
+            u32_pair(ZCF_ANON_TUPLE, bs),
+            u32_pair(be, idx),
+            u32_pair(saved_vstk, saved_exp),
+            u32_pair(after_rb, prev_lim),
+            0u64
+        );
+        ctx.meta[ZM_EXP_FETY] = 0u32;
+        zl_push_op(ctx, ZOP_SENTINEL, 0u32, vs, 0u32);
+        ctx.meta[ZM_POS] = vs;
+        ctx.meta[ZM_LIMIT] = ve;
+        ctx.meta[ZM_STATE] = ZSM_EXPR_ATOM;
+        return true;
+    }
+
+    let t_rows: Array<U32> = [];
+    let t_tys: Array<U32> = [];
+    let t_lvks: Array<U32> = [];
+    let t_lvs: Array<U32> = [];
+    let vlen = ctx.vstk.length;
+    var vi = if saved_vstk > vlen { vlen } else { saved_vstk };
+    while vlen - vi >= ZV_STRIDE {
+        invariant vi <= vlen
+        decreases vlen - vi
+        t_rows.push(ctx.vstk[vi]);
+        t_tys.push(ctx.vstk[vi + 1u32]);
+        t_lvks.push(ctx.vstk[vi + 2u32]);
+        t_lvs.push(ctx.vstk[vi + 3u32]);
+        vi = vi + ZV_STRIDE;
+    }
+    if saved_vstk < ctx.vstk.length { ctx.vstk.truncate(saved_vstk); }
+
+    let azm = zig_register_anon_lit_type(module, ctx.meta[ZM_SCOPE_HASH], 0u64, body_span);
+    if azm == 0u32 || azm + ZTY_WORDS > module.length {
+        ctx.meta[ZM_EXP_FETY] = saved_exp;
+        let fb = fe_emit_alloca(tape, module, 8u32, 8u32, true);
+        zl_push_v(ctx, fb, TY_I64, ZLV_MEM_ADDR, fb);
+        ctx.meta[ZM_POS] = after_rb;
+        ctx.meta[ZM_LIMIT] = prev_lim;
+        ctx.meta[ZM_STATE] = ZSM_EXPR_POST;
+        return true;
+    }
+    let foff = module[azm + ZTY_FIELDS_OFF];
+    let fcnt = module[azm + ZTY_FIELD_COUNT];
+    var cur_off = 0u32;
+    var max_al = 1u32;
+    var fi = 0u32;
+    while fi < fcnt {
+        invariant fi <= fcnt && max_al >= 1u32
+        decreases fcnt - fi
+        let fty = if fi < t_tys.length && t_tys[fi] != 0u32 { t_tys[fi] } else { TY_I64 };
+        let fsz0 = if fty == FETY_TYPE_TYPE { 4u32 }
+            else if zl_is_wide_int(module, fty) { zl_wide_bytes(module, fty) }
+            else { fe_ty_size(module, fty) };
+        let fsz = if fsz0 == U32_MAX { 8u32 } else { fsz0 };
+        let fal0 = if fty == FETY_TYPE_TYPE { 4u32 }
+            else if zl_is_wide_int(module, fty) { 16u32 }
+            else { fe_ty_align(module, fty) };
+        let fal = if fal0 == 0u32 { 1u32 } else { fal0 };
+        if fal > max_al { max_al = fal; }
+        if fsz > 0u32 { cur_off = layout_align_up_checked(cur_off, fal); }
+        let fb = foff + fi * ZFLD_STRIDE;
+        if fb + ZFLD_STRIDE <= module.length {
+            module[fb + ZFLD_FETY] = fty;
+            module[fb + ZFLD_BYTE_OFF] = cur_off;
+            module[fb + ZFLD_BIT_WIDTH] = if fsz <= 536870911u32 { fsz * 8u32 } else { 64u32 };
+        }
+        cur_off = cur_off + fsz;
+        fi = fi + 1u32;
+    }
+    let total_sz = if cur_off == 0u32 { 0u32 } else { layout_align_up_checked(cur_off, max_al) };
+    let uty = target_usize_type(module);
+    let tup_fe = fe_intern_compound(
+        module,
+        u32_pair(FETK_MEM_STRUCT, 0u32),
+        u32_pair(0u32, uty),
+        u32_pair(total_sz, max_al),
+        azm
+    );
+    module[azm + ZTY_SIZE] = total_sz;
+    module[azm + ZTY_ALIGN] = max_al;
+    module[azm + ZTY_FE_TY] = tup_fe;
+
+    let alloc_sz = if total_sz == 0u32 { 8u32 } else { total_sz };
+    let eff_al = if max_al == 0u32 { 1u32 } else { max_al };
+    prove alloc_sz >= 1u32 && eff_al >= 1u32
+    let slot = fe_emit_alloca(tape, module, alloc_sz, eff_al, true);
+    var si = 0u32;
+    while si < fcnt {
+        invariant si <= fcnt
+        decreases fcnt - si
+        let fb = foff + si * ZFLD_STRIDE;
+        if fb + ZFLD_STRIDE <= module.length && si < t_rows.length {
+            let fty = module[fb + ZFLD_FETY];
+            let boff = module[fb + ZFLD_BYTE_OFF];
+            let fsz0 = if fty == FETY_TYPE_TYPE { 4u32 }
+                else if zl_is_wide_int(module, fty) { zl_wide_bytes(module, fty) }
+                else { fe_ty_size(module, fty) };
+            let vr = t_rows[si];
+            if fsz0 > 0u32 && fsz0 != U32_MAX && zl_is_ssa_row(tape, vr) {
+                let faddr = zl_addr_offset(tape, module, slot, boff);
+                if zig_fe_ty_is_mem_agg(module, fty) || zl_is_wide_int(module, fty) {
+                    let src_p = if t_lvks[si] == ZLV_MEM_ADDR && zl_is_ssa_row(tape, t_lvs[si]) { t_lvs[si] } else { vr };
+                    let _ = zl_mem_copy(tape, module, faddr, src_p, constant_node(tape, uty, u64_from_u32(fsz0)));
+                } else {
+                    let fdew = zl_scalar_or_vec_dew(module, fty);
+                    var v_st = vr;
+                    let vd = (&tape.items[v_st]).item_type.raw();
+                    if vd != fdew { v_st = zl_coerce_scalar(tape, module, v_st, vd, fdew); }
+                    let _ = zl_mem_store(tape, module, faddr, v_st, u32_pair(fdew, 0u32));
+                }
+            }
+        }
+        si = si + 1u32;
+    }
+    ctx.meta[ZM_EXP_FETY] = saved_exp;
+    zl_push_v(ctx, slot, tup_fe, ZLV_MEM_ADDR, slot);
+    ctx.meta[ZM_POS] = after_rb;
+    ctx.meta[ZM_LIMIT] = prev_lim;
+    ctx.meta[ZM_STATE] = ZSM_EXPR_POST;
+    true
+}
+
 // Iteratively evaluate a comptime packed struct/union `.{ ... }` default initializer into its packed `U64` bits.
 local fn zl_eval_packed_def_bits(module: Words, scope: U32, root_zm: U32, root_span: U64) -> U64 {
     returns(r => r <= U64_MAX)
@@ -11775,14 +11931,18 @@ local fn zl_step_atom(ctx: &ZigCtx) -> Unit {
             let rb = zig_skip_balanced(tok, limit, ZIG_DELIM_BRACE);
             let bs = te;
             let be = if rb > bs { rb - 1u32 } else { bs };
-            var l_ty = if ctx.meta[ZM_EXP_FETY] != 0u32 { ctx.meta[ZM_EXP_FETY] } else { TY_I64 };
-            if ctx.meta[ZM_EXP_FETY] == 0u32 {
+            let cur_exp = ctx.meta[ZM_EXP_FETY];
+            if cur_exp == 0u32 || cur_exp == FETY_ANYTYPE {
                 let it0 = zig_scan_full(bs, be, &tinfo);
                 if tinfo[0] == FETOK_AT_IDENT && zig_builtin_id(it0) == ZIGBI_SRC {
-                    l_ty = fe_make_array_ty(module, zig_src_loc_fety(module), 1u32, 0u32);
+                    let l_ty = fe_make_array_ty(module, zig_src_loc_fety(module), 1u32, 0u32);
+                    let _ = zl_begin_init_lit(ctx, l_ty, u32_pair(bs, be), u32_pair(rb, limit));
+                    return;
                 }
+                let _ = zl_anon_tuple_step(ctx, u32_pair(bs, be), u32_pair(0u32, ctx.vstk.length), u32_pair(cur_exp, rb), limit);
+                return;
             }
-            let _ = zl_begin_init_lit(ctx, l_ty, u32_pair(bs, be), u32_pair(rb, limit));
+            let _ = zl_begin_init_lit(ctx, cur_exp, u32_pair(bs, be), u32_pair(rb, limit));
             return;
         }
         if fe_tok_is1(tok, 123u32) {
@@ -12635,7 +12795,7 @@ local fn zl_step_post(ctx: &ZigCtx) -> Unit {
                 let p0_col = zig_scan_full(u32_high(p0_t), p0_e_arr[0], &tinfo);
                 if tinfo[0] == FETOK_OP && fe_tok_is1(p0_col, 58u32) {
                     let p0_ty = zig_resolve_type_expr(module, module[fm + ZFN_SCOPE_HASH], u32_pair(u32_high(p0_col), p0_e_arr[0]));
-                    if p0_ty != 0u32 && p0_ty != FETY_ANYTYPE { ctx.meta[ZM_EXP_FETY] = p0_ty; }
+                    ctx.meta[ZM_EXP_FETY] = if p0_ty != 0u32 && p0_ty != FETY_ANYTYPE { p0_ty } else { 0u32 };
                 }
             }
         }
@@ -13970,7 +14130,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
                 let ua_c = module[a0 + ZFN_USER_ARITY];
                 if pm_c != 0u32 && next_ai < ua_c && pm_c + next_ai * ZPM_STRIDE + ZPM_FETY < module.length {
                     let pfe_c = module[pm_c + next_ai * ZPM_STRIDE + ZPM_FETY];
-                    if pfe_c != 0u32 && pfe_c != FETY_ANYTYPE { ctx.meta[ZM_EXP_FETY] = pfe_c; }
+                    ctx.meta[ZM_EXP_FETY] = if pfe_c != 0u32 && pfe_c != FETY_ANYTYPE { pfe_c } else { 0u32 };
                 }
             }
             zl_cf_push(
@@ -14109,6 +14269,10 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
     if kind == ZCF_LIT_ITEM {
         let fargs_l: Array<U32> = [a0, a1, a2, a3, a4, a5, a6, a7, a8];
         zl_lit_deliver_item(ctx, &fargs_l);
+        return;
+    }
+    if kind == ZCF_ANON_TUPLE {
+        let _ = zl_anon_tuple_step(ctx, u32_pair(a0, a1), u32_pair(a2 + 1u32, a3), u32_pair(a4, a5), a6);
         return;
     }
     if kind == ZCF_STD_CALL_ARG {
