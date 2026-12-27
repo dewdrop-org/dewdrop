@@ -1,7 +1,16 @@
 # Full Lean 4 Support Architecture & Phased Roadmap
 
-**Status:** Phase 1 Active (`feat/full-lean4-phase1-cic-elaboration`)  
+**Status:** Phases 1–6 & Waves 7–12 Complete (`feat/full-lean4-phase1-cic-elaboration`, PR #262)  
 **Target:** 100% Lean 4 language, dependent type theory, tactic/proof-term elaboration, executable runtime, metaprogramming (`MetaM`/`TacticM`/`Elab`), and `Lake`/`Init`/`Std`/Mathlib-grade compatibility—implemented natively in Dewdrop (zero external proof assistants, zero external toolchains, strict fail-closed soundness).
+
+### Completed Waves Summary (Waves 1–12)
+- **Phases 1–6 (Waves 1–6):** Real `cic_kernel.dew` integration (`lean_cic_elab.dew`), dependent elaboration, `Quot`/`funext`/classical axioms, zero-GC executable runtime + Perceus RC (`stdlib/lean_rc.dew`), CIC proof-term tactics (`conv`, `rw`, `apply`, `cases`, `induction`), hygienic `macro`/`elab` & `MetaM`/`TacticM`, Lake resolution + `.dewolean` cache, and initial 24-proof corpus.
+- **Wave 7:** Full 1..8 universe-parameter inference, named arguments `(x := e)`, `@f` explicit application, auto-implicits, and dependent equation compiler.
+- **Wave 8:** Kernel completeness — O(1) `Nat` kernel fast-path, general structure η-reduction, strictly-positive nested (`RoseTree`, `OptChain`) & mutual inductives, `opaque`/`@[irreducible]` transparency barriers.
+- **Wave 9:** Tabled SLG typeclasses (CIC + executable, cycle detection, 4-level recursive containers), multi-param + `outParam`, 28 operator classes (`HAdd`..`GetElem`/`Monad`), BFS transitive coercions, standalone `deriving instance`.
+- **Wave 10:** Arbitrary-precision `stdlib/lean_bigint.dew` (`2^100`, `50!`), Perceus RC closures & trees, full `do`-notation (`repeat`, `unless`, strided `[a:b:s]`, nested `(← expr)`, zero-cost SSA `try`/`throw`/`catch`/`finally`), `let rec`, nested `{ s with a.b := v }`, `Float`/`Char`/`ByteArray`.
+- **Wave 11:** Classical axioms (`Classical.em`, `Classical.byContradiction`), kernel-verified `tauto`, `by_contra`, `by_cases`, `rcases`/`obtain`, pure zero-axiom `nofun`/`nomatch`/`injection`, `rwa`, `calc`, `induction ... generalizing` + `List`/`Option` induction, MetaM `synthInstance`/`mkFreshExprMVar`/`instantiateMVars`/`elabTerm`/`isProp`/`isType`/`try`/`catch`, `#check_failure`, `#guard_msgs`, `open scoped`/`hiding`/`renaming`.
+- **Wave 12:** Expanded `stdlib/lean/` to 21 verified modules (`Init`/`Std`/`Lean`), `.dewolean` v2 64-byte binary environment cache + `LEAN_PATH`/`lean-toolchain` Lake discovery, and expanded conformance corpus to 40 complex verified proofs.
 
 ---
 

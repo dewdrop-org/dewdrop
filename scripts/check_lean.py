@@ -14,18 +14,26 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 BUNDLED_STDLIB_LEAN = [
+    "stdlib/lean/Init/Prelude.lean",
     "stdlib/lean/Init/Core.lean",
     "stdlib/lean/Init/Logic.lean",
+    "stdlib/lean/Init/Data/Bool.lean",
     "stdlib/lean/Init/Data/Nat.lean",
+    "stdlib/lean/Init/Data/Nat/Lemmas.lean",
     "stdlib/lean/Init/Data/Int.lean",
     "stdlib/lean/Init/Data/BitVec.lean",
     "stdlib/lean/Init/Data/List.lean",
+    "stdlib/lean/Init/Data/List/Lemmas.lean",
     "stdlib/lean/Init/Data/Array.lean",
     "stdlib/lean/Init/Data/Option.lean",
     "stdlib/lean/Init/Data/Prod.lean",
     "stdlib/lean/Init/Data/Sum.lean",
     "stdlib/lean/Init/Data/String.lean",
+    "stdlib/lean/Init/Control/Monad.lean",
     "stdlib/lean/Std/Data/HashMap.lean",
+    "stdlib/lean/Std/Data/RBMap.lean",
+    "stdlib/lean/Std/Data/DHashMap.lean",
+    "stdlib/lean/Lean/Meta.lean",
     "stdlib/lean/Init.lean",
 ]
 
@@ -153,6 +161,22 @@ CORPUS_PROOFS = [
     ("fixtures/lean/corpus/22_list_map_append_algebra.lean", None),
     ("fixtures/lean/corpus/23_state_machine_safety.lean", None),
     ("fixtures/lean/corpus/24_fixed_point_combinators_exec.lean", 0),
+    ("fixtures/lean/corpus/25_peano_axioms_pa3_pa4.lean", None),
+    ("fixtures/lean/corpus/26_classical_logic_peirce_drinker.lean", None),
+    ("fixtures/lean/corpus/27_existential_skolem_witnesses.lean", None),
+    ("fixtures/lean/corpus/28_nested_rosetree_induction.lean", None),
+    ("fixtures/lean/corpus/29_mutual_even_odd_parity.lean", None),
+    ("fixtures/lean/corpus/30_slg_typeclass_hierarchy.lean", 0),
+    ("fixtures/lean/corpus/31_opaque_abstraction_barriers.lean", None),
+    ("fixtures/lean/corpus/32_list_option_injectivity_algebra.lean", None),
+    ("fixtures/lean/corpus/33_monad_do_effects_and_let_rec.lean", 0),
+    ("fixtures/lean/corpus/34_dependent_higher_order_polymorphism.lean", None),
+    ("fixtures/lean/corpus/35_metam_tacticm_custom_automation.lean", None),
+    ("fixtures/lean/corpus/36_calc_and_rwa_algebraic_chains.lean", None),
+    ("fixtures/lean/corpus/37_number_theory_divisibility_modular.lean", None),
+    ("fixtures/lean/corpus/38_graph_reachability_order_theory.lean", None),
+    ("fixtures/lean/corpus/39_bitvec_aes_crc_invariants.lean", None),
+    ("fixtures/lean/corpus/40_conformance_mega_capstone.lean", 0),
 ]
 
 INTEROP_PAIRS = [
@@ -394,15 +418,24 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             r1 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
             dewolean_files = list(Path(cdir).glob("*.dewolean"))
             r2 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-            if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1 and dewolean_files[0].stat().st_size == 32:
+            dewolean_ok = False
+            if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1:
+                raw = dewolean_files[0].read_bytes()
+                if len(raw) == 64 and raw[:4] == b"DWLN":
+                    ver = int.from_bytes(raw[4:8], "little")
+                    flags = int.from_bytes(raw[8:12], "little")
+                    fcnt = int.from_bytes(raw[12:16], "little")
+                    dcnt = int.from_bytes(raw[32:36], "little")
+                    dewolean_ok = (ver == 2 and (flags & 1) == 1 and fcnt >= 1 and dcnt >= 1)
+            if dewolean_ok:
                 passed += 1
             else:
                 failed += 1
-                msg = f"FAIL [.dewolean cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files}\n"
+                msg = f"FAIL [.dewolean v2 cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files}\n"
                 failures.append(msg)
                 sys.stderr.write(msg)
 
-        # 9. 24-proof complex Lean 4 corpus smoke suite
+        # 9. 40-proof complex Lean 4 conformance corpus suite
         for rel, run_rc in CORPUS_PROOFS:
             _check_file_exists(rel)
             check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
