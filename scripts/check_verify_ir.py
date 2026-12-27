@@ -1940,7 +1940,7 @@ def check_wasm_dead_tee_consumer(compiler: Path, work: Path) -> None:
                 f"{res.stderr.decode('utf-8', 'replace')}"
             )
         out_wasm.write_bytes(res.stdout)
-        run = run_cmd([wasmtime, "--invoke", "main", str(out_wasm)], timeout=15)
+        run = run_cmd([wasmtime, "-O", "memory-reservation=67108864", "-O", "memory-guard-size=0", "--invoke", "main", str(out_wasm)], timeout=15)
         out = run.stdout.decode("utf-8", "replace").strip()
         if run.returncode != 0 or out != "0":
             raise AssertionError(

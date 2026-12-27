@@ -329,6 +329,8 @@ def check_native_target(args, work, runtime, target):
 def check_wasm(args, work, runtime):
     config = wasmtime.Config()
     config.wasm_multi_memory = True
+    config.memory_reservation = 64 * 1024 * 1024
+    config.memory_guard_size = 0
     engine = wasmtime.Engine(config)
 
     def build(fixture, *options, target="wasm32-wasi", engine=engine):
@@ -379,6 +381,8 @@ def check_wasm(args, work, runtime):
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False
     scalar_config.wasm_simd = False
+    scalar_config.memory_reservation = 64 * 1024 * 1024
+    scalar_config.memory_guard_size = 0
     scalar_engine = wasmtime.Engine(scalar_config)
     scalar_fixture = build("checked/utf8.dew", "--no-vectors", engine=scalar_engine)
     assert run_wasi(scalar_engine, scalar_fixture, work) == (42, b"", b"")
