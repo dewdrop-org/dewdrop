@@ -674,6 +674,177 @@ local fn pchk_arr_mutated_in_range(tape: &InstructionTape, start_row: U32, end_r
     false
 }
 
+local fn pchk_svc_is_local_arr_op(svc: U32) -> Bool {
+    returns(ok => !ok || svc >= SVC_ARRAY_LEN32)
+    svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+        svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 || svc == SVC_ARRAY_GET_WORDS ||
+        svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 || svc == SVC_ARRAY_SET_WORDS ||
+        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 || svc == SVC_ARRAY_PUSH_WORDS ||
+        svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_RESERVE
+}
+
+// True iff executing `row < end_row` is guaranteed to return/trap or jump `>= end_row`
+// without any subsequent backedge re-entering `(arr_row .. row]` (so `row` cannot reach `[row..end_row)`
+// for the same allocation `arr_row`).
+fn pchk_row_cannot_reach_range(tape: &InstructionTape, row: U32, arr_row: U32, end_row: U32) -> Bool {
+    returns(ok => !ok || row < end_row)
+    let tlen = tape.len();
+    if row >= end_row || end_row > tlen { return false; }
+    var r = row + 1u32;
+    var exits_past = false;
+    while r < end_row && r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            return true;
+        }
+        if op == OP_EDGE {
+            let tgt = (&tape.items[r]).prop_2;
+            if tgt >= end_row { exits_past = true; break; }
+            return false;
+        }
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_MATCH_TABLE {
+            return false;
+        }
+        r = r + 1u32;
+    }
+    if !exits_past { return false; }
+    // Ensure no later backedge in `[end_row..tlen)` jumps back into `(arr_row .. row]`.
+    var br = end_row;
+    while br < tlen {
+        invariant br <= tlen
+        decreases tlen - br
+        let bop = (&tape.items[br]).kind.raw();
+        if bop == OP_EDGE {
+            let t = (&tape.items[br]).prop_2;
+            if t > arr_row && t <= row { return false; }
+        } else if bop == OP_BRANCH {
+            let t1 = (&tape.items[br]).prop_2;
+            let t2 = (&tape.items[br]).prop_6;
+            if (t1 > arr_row && t1 <= row) || (t2 > arr_row && t2 <= row) { return false; }
+        }
+        br = br + 1u32;
+    }
+    true
+}
+
+// Fail-closed kernel check: true iff `arr_row` is a fresh local `SVC_ARRAY_NEW*` that never
+// aliases or escapes along any execution path reaching `[TAPE_FIRST_NODE..end_row)`.
+fn pchk_arr_is_unescaped_until(tape: &InstructionTape, arr_row: U32, end_row: U32) -> Bool {
+    returns(ok => !ok || arr_row >= TAPE_FIRST_NODE)
+    let tlen = tape.len();
+    if arr_row < TAPE_FIRST_NODE || arr_row >= tlen { return false; }
+    let lim = if end_row > tlen { tlen } else { end_row };
+    if lim <= TAPE_FIRST_NODE { return false; }
+    if (&tape.items[arr_row]).kind.raw() != OP_RUNTIME_CALL { return false; }
+    let rsvc = (&tape.items[arr_row]).prop_1 & RUNTIME_SVC_MASK;
+    if rsvc != SVC_ARRAY_NEW && rsvc != SVC_ARRAY_NEW_U8 { return false; }
+    var r = TAPE_FIRST_NODE;
+    while r < lim {
+        invariant r <= lim
+        decreases lim - r
+        let op = (&tape.items[r]).kind.raw();
+        if pchk_op_is_raw_effect(op) {
+            if !pchk_row_cannot_reach_range(tape, r, arr_row, lim) { return false; }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[r]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_TASK_SPAWN {
+                if !pchk_row_cannot_reach_range(tape, r, arr_row, lim) { return false; }
+            } else {
+                let allow_a0 = pchk_svc_is_local_arr_op(svc);
+                var lk = (&tape.items[r]).prop_2;
+                var idx = 0u32;
+                var bad = false;
+                while lk != 0u32 && idx < 40u32 {
+                    invariant idx <= 40u32
+                    decreases 40u32 - idx
+                    if !pchk_row_valid(tape, lk) || (&tape.items[lk]).kind.raw() != OP_ARG_LINK { bad = true; break; }
+                    if (&tape.items[lk]).prop_1 == arr_row && !(allow_a0 && idx == 0u32) { bad = true; break; }
+                    lk = (&tape.items[lk]).prop_2;
+                    idx = idx + 1u32;
+                }
+                if lk != 0u32 { bad = true; }
+                if bad && !pchk_row_cannot_reach_range(tape, r, arr_row, lim) { return false; }
+            }
+        } else if op == OP_CALL {
+            if pchk_call_mentions_obj(tape, r, arr_row) &&
+                !pchk_row_cannot_reach_range(tape, r, arr_row, lim) {
+                return false;
+            }
+        } else if op != OP_ARG_LINK && op != OP_DEBUG && op != OP_BINDING && op != OP_TOMBSTONE &&
+            op != OP_BLOCK && op != OP_EDGE && op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 {
+            if (&tape.items[r]).prop_1 == arr_row || (&tape.items[r]).prop_2 == arr_row ||
+                (&tape.items[r]).prop_3 == arr_row || (&tape.items[r]).prop_6 == arr_row {
+                if !pchk_row_cannot_reach_range(tape, r, arr_row, lim) { return false; }
+            }
+        }
+        r = r + 1u32;
+    }
+    true
+}
+
+fn pchk_arr_is_unescaped_local(tape: &InstructionTape, arr_row: U32) -> Bool {
+    returns(ok => !ok || arr_row >= TAPE_FIRST_NODE)
+    pchk_arr_is_unescaped_until(tape, arr_row, tape.len())
+}
+
+// Fail-closed owner-aware array mutation check for `K_CORE`.
+// Fast-paths when no array is mutated in `[start_row..end_row)`; otherwise proves `arr_owner`
+// cannot be mutated in `[start_row..end_row)` because either:
+//   (a) `arr_owner` itself is an unescaped fresh local through `end_row` and never mutated directly, OR
+//   (b) every length-mutating instruction in `[start_row..end_row)` targets a distinct unescaped fresh local `a0 != arr_owner`
+//       (with zero calls, raw effects, ref-sets, or object-replaces in `[start_row..end_row)`).
+fn pchk_arr_mutated_for_owner(
+    tape: &InstructionTape,
+    arr_owner: U32,
+    start_row: U32,
+    end_row: U32,
+    shrink_only: Bool
+) -> Bool {
+    returns(m => m || !m)
+    if !pchk_arr_mutated_in_range(tape, start_row, end_row) { return false; }
+    if arr_owner < TAPE_FIRST_NODE { return true; }
+    let tlen = tape.len();
+    if end_row > tlen { return true; }
+    if start_row >= end_row { return false; }
+    let owner_unescaped = pchk_arr_is_unescaped_until(tape, arr_owner, end_row);
+    var r = start_row;
+    while r < end_row && r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = (&tape.items[r]).kind.raw();
+        if pchk_op_is_raw_effect(op) { return true; }
+        if !owner_unescaped && (op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_OBJECT_REPLACE || op == OP_OBJECT_REGION) {
+            return true;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[r]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_TASK_SPAWN { return true; }
+            if !owner_unescaped && (svc == SVC_REF_SET32 || svc == SVC_REF_SET64) { return true; }
+            let is_shrink = svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_SET_WORDS;
+            let is_push = pchk_row_is_arr_push(tape, r);
+            if is_shrink || (!shrink_only && is_push) {
+                let lk = (&tape.items[r]).prop_2;
+                if !pchk_row_valid(tape, lk) || (&tape.items[lk]).kind.raw() != OP_ARG_LINK { return true; }
+                let a0 = (&tape.items[lk]).prop_1;
+                if a0 == arr_owner { return true; }
+                if !owner_unescaped && !pchk_arr_is_unescaped_until(tape, a0, end_row) { return true; }
+            }
+        }
+        r = r + 1u32;
+    }
+    false
+}
+
+local fn pchk_row_pushes_arr(tape: &InstructionTape, r: U32, arr_owner: U32) -> Bool {
+    returns(ok => !ok || arr_owner >= TAPE_FIRST_NODE)
+    if arr_owner < TAPE_FIRST_NODE || !pchk_row_is_arr_push(tape, r) { return false; }
+    let lk = (&tape.items[r]).prop_2;
+    pchk_row_valid(tape, lk) && (&tape.items[lk]).kind.raw() == OP_ARG_LINK &&
+        (&tape.items[lk]).prop_1 == arr_owner
+}
+
 local fn pchk_arr_mutated_in_range_cfg(tape: &InstructionTape, blk_cfg: Words, start_row: U32, end_row: U32) -> Bool {
     returns(m => m || !m)
     let tlen = tape.len();
@@ -3028,11 +3199,11 @@ local fn pchk_same_loop_lim(tape: &InstructionTape, hdr_lb: U64, row_a: U32, con
     if !is_ca {
         let oa = pchk_arr_len_owner(tape, row_a);
         let ob = pchk_arr_len_owner(tape, row_b);
-        if oa != 0u32 && oa == ob && !pchk_arr_mutated_in_range(tape, hdr, lb + 1u32) {
+        if oa != 0u32 && oa == ob && !pchk_arr_mutated_for_owner(tape, oa, hdr, lb + 1u32, false) {
             let lo_row = pchk_u32_min(row_a, row_b);
             let hi_row = pchk_u32_max(row_a, row_b);
-            if pchk_arr_mutated_in_range(tape, lo_row + 1u32, hi_row) { return false; }
-            if lo_row < hdr && pchk_arr_mutated_in_range(tape, lo_row + 1u32, lb + 1u32) {
+            if pchk_arr_mutated_for_owner(tape, oa, lo_row + 1u32, hi_row, false) { return false; }
+            if lo_row < hdr && pchk_arr_mutated_for_owner(tape, oa, lo_row + 1u32, lb + 1u32, false) {
                 return false;
             }
             return true;
@@ -3174,13 +3345,13 @@ local fn pchk_resolve_loop_lim(
         }
         let own = pchk_arr_len_owner(tape, hr);
         if hr < hdr {
-            let unmut_own = if own != 0u32 && !pchk_arr_mutated_in_range(tape, hr + 1u32, lb + 1u32) {
+            let unmut_own = if own != 0u32 && !pchk_arr_mutated_for_owner(tape, own, hr + 1u32, lb + 1u32, false) {
                 own
             } else { 0u32 };
             out[0] = hr; out[1] = 0u32; out[2] = 0u32; out[3] = unmut_own;
             return true;
         }
-        if own != 0u32 && hr <= lb && !pchk_arr_mutated_in_range(tape, hdr, lb + 1u32) {
+        if own != 0u32 && hr <= lb && !pchk_arr_mutated_for_owner(tape, own, hdr, lb + 1u32, false) {
             out[0] = hr; out[1] = 0u32; out[2] = 0u32; out[3] = own;
             return true;
         }
@@ -3202,7 +3373,7 @@ local fn pchk_resolve_loop_lim(
                             let akv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
                             if pchk_resolve_mini_opnd(tape, pside, rec, pside[mbase + ao + 1], 0u32, &akv) == 1u32 {
                                 let arr_r = akv[0];
-                                if pchk_arr_mutated_in_range(tape, hdr, lb + 1u32) { return false; }
+                                if pchk_arr_mutated_for_owner(tape, arr_r, hdr, lb + 1u32, false) { return false; }
                                 // Prefer a host `SVC_ARRAY_LEN*(arr_r)` row inside `[hdr..lb]`.
                                 let tlen = tape.len();
                                 if hdr <= tlen {
@@ -3224,7 +3395,7 @@ local fn pchk_resolve_loop_lim(
                                         invariant lr2 <= tlen
                                         decreases tlen - lr2
                                         if pchk_arr_len_owner(tape, lr2) == arr_r &&
-                                            !pchk_arr_mutated_in_range(tape, lr2 + 1u32, lb + 1u32) {
+                                            !pchk_arr_mutated_for_owner(tape, arr_r, lr2 + 1u32, lb + 1u32, false) {
                                             out[0] = lr2; out[1] = 0u32; out[2] = 0u32; out[3] = arr_r;
                                             return true;
                                         }
@@ -3527,6 +3698,239 @@ local fn pchk_valid_kcore_recur_measure_dec(tape: &InstructionTape, pside: Words
     true
 }
 
+// True iff entering `blk` with `false_row == false` is guaranteed to exit `[hdr..lb]`
+// (directly via `pchk_loop_arm_exits` or through a short-circuit `&&` `OP_EDGE` -> `OP_PHI` -> `OP_BRANCH` chain).
+local fn pchk_loop_false_arm_exits(tape: &InstructionTape, hdr_lb: U64, blk_in: U32, false_row_in: U32) -> Bool {
+    let hdr = u32_low(hdr_lb);
+    let lb = u32_high(hdr_lb);
+    let tlen = tape.len();
+    if lb >= tlen { return false; }
+    var blk = blk_in;
+    var frow = false_row_in;
+    var hops = 0u32;
+    while hops < 4u32 {
+        invariant hops <= 4u32
+        decreases 4u32 - hops
+        if pchk_loop_arm_exits(tape, hdr, lb, blk) { return true; }
+        if !pchk_row_valid(tape, blk) || (&tape.items[blk]).kind.raw() != OP_BLOCK || blk <= hdr || blk > lb {
+            return false;
+        }
+        // Scan `blk` for an unconditional `OP_EDGE` with no side effects.
+        var edge_r = 0u32;
+        var r = blk + 1u32;
+        if r > lb { return false; }
+        while r < tlen && r <= lb {
+            invariant r <= tlen
+            decreases tlen - r
+            let op = (&tape.items[r]).kind.raw();
+            if op == OP_EDGE { edge_r = r; break; }
+            if op == OP_EDGE_MOVE || op == OP_CONST || op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_BINDING {
+                r = r + 1u32;
+                continue;
+            }
+            return false;
+        }
+        if edge_r == 0u32 { return false; }
+        let tgt = (&tape.items[edge_r]).prop_2;
+        if tgt <= blk || tgt > lb || !pchk_row_valid(tape, tgt) || (&tape.items[tgt]).kind.raw() != OP_BLOCK {
+            return false;
+        }
+        let br2 = pchk_find_hdr_branch(tape, tgt, lb);
+        if br2 == 0u32 { return false; }
+        let phi_r = (&tape.items[br2]).prop_1;
+        if !pchk_row_valid(tape, phi_r) || (&tape.items[phi_r]).kind.raw() != OP_PHI || (&tape.items[phi_r]).prop_2 != tgt {
+            return false;
+        }
+        let sv = pchk_edge_phi_src(tape, edge_r, phi_r);
+        let sv_is_false = sv == frow ||
+            (pchk_row_valid(tape, sv) && (&tape.items[sv]).kind.raw() == OP_CONST &&
+             (&tape.items[sv]).item_type.raw() == TY_BOOL && (&tape.items[sv]).prop_1 == 0u32);
+        if !sv_is_false { return false; }
+        blk = (&tape.items[br2]).prop_6;
+        frow = phi_r;
+        hops = hops + 1u32;
+    }
+    false
+}
+
+// True iff `hdr` (or a single-predecessor `&&` header guard chain inside `[hdr..lb]`) proves
+// `arr_owner.length < lim` before any push to `arr_owner` on loop body entry.
+fn pchk_loop_hdr_guards_arr_len_lt(
+    tape: &InstructionTape,
+    hdr_lb: U64,
+    arr_owner: U32,
+    lim_row: U32,
+    lim_const: U64
+) -> Bool {
+    returns(ok => !ok || arr_owner >= TAPE_FIRST_NODE)
+    let hdr = u32_low(hdr_lb);
+    let lb = u32_high(hdr_lb);
+    let tlen = tape.len();
+    if lb >= tlen { return false; }
+    if arr_owner < TAPE_FIRST_NODE || hdr >= tlen || lb >= tlen || hdr > lb { return false; }
+    var cur_blk = hdr;
+    var depth = 0u32;
+    while depth < 4u32 && cur_blk >= hdr && cur_blk <= lb {
+        invariant depth <= 4u32
+        decreases 4u32 - depth
+        let br = pchk_find_hdr_branch(tape, cur_blk, lb);
+        if br == 0u32 { return false; }
+        // No push to `arr_owner` allowed before this header guard branch.
+        var sr = cur_blk + 1u32;
+        if sr > br { sr = br; }
+        while sr < br {
+            invariant sr <= br
+            decreases br - sr
+            if pchk_row_pushes_arr(tape, sr, arr_owner) { return false; }
+            sr = sr + 1u32;
+        }
+        let yes_b = (&tape.items[br]).prop_2;
+        let no_b = (&tape.items[br]).prop_6;
+        let cr = (&tape.items[br]).prop_1;
+        let yes_exits = pchk_loop_arm_exits(tape, hdr, lb, yes_b);
+        let no_exits = pchk_loop_false_arm_exits(tape, hdr_lb, no_b, cr);
+        if yes_exits == no_exits { return false; }
+        let need_true = no_exits;
+        if pchk_row_valid(tape, cr) && cr < br {
+            let raw_op = (&tape.items[cr]).kind.raw();
+            let is_32 = raw_op >= OP_I32_EQ && raw_op <= OP_I32_GE_U;
+            let is_64 = raw_op >= OP_I64_EQ && raw_op <= OP_I64_GE_U;
+            if (is_32 || is_64) && (&tape.items[cr]).item_type.raw() == TY_BOOL {
+                let op = if need_true { raw_op } else { pchk_negate_cmp_op(raw_op) };
+                let ra = (&tape.items[cr]).prop_1;
+                let rb = (&tape.items[cr]).prop_2;
+                if (op == OP_I32_LT_U || op == OP_I64_LT_U) && ra >= cur_blk && ra < br &&
+                    pchk_arr_len_owner(tape, ra) == arr_owner &&
+                    pchk_same_loop_lim(tape, hdr_lb, lim_row, lim_const, rb) {
+                    return true;
+                }
+                if (op == OP_I32_GT_U || op == OP_I64_GT_U) && rb >= cur_blk && rb < br &&
+                    pchk_arr_len_owner(tape, rb) == arr_owner &&
+                    pchk_same_loop_lim(tape, hdr_lb, lim_row, lim_const, ra) {
+                    return true;
+                }
+            }
+        }
+        let stay_b = if no_exits { yes_b } else { no_b };
+        if stay_b <= br || stay_b > lb || (&tape.items[stay_b]).kind.raw() != OP_BLOCK { return false; }
+        // Require `stay_b` has `br` as its sole predecessor inside `[hdr..lb]`.
+        var pr = hdr;
+        while pr <= lb && pr < tlen {
+            invariant pr <= tlen
+            decreases tlen - pr
+            if pr != br {
+                let pop = (&tape.items[pr]).kind.raw();
+                if pop == OP_EDGE && (&tape.items[pr]).prop_2 == stay_b { return false; }
+                if pop == OP_BRANCH && ((&tape.items[pr]).prop_2 == stay_b || (&tape.items[pr]).prop_6 == stay_b) { return false; }
+            }
+            pr = pr + 1u32;
+        }
+        cur_blk = stay_b;
+        depth = depth + 1u32;
+    }
+    false
+}
+
+local fn pchk_merge_push_state(seen: Words, min_p: Words, max_p: Words, idx: U32, cmin: U32, cmax: U32) -> Unit {
+    if idx >= seen.length || idx >= min_p.length || idx >= max_p.length { return; }
+    prove idx < seen.length && idx < min_p.length && idx < max_p.length
+    if seen[idx] == 0u32 {
+        seen[idx] = 1u32;
+        min_p[idx] = cmin;
+        max_p[idx] = cmax;
+    } else {
+        if cmin < min_p[idx] { min_p[idx] = cmin; }
+        if cmax > max_p[idx] { max_p[idx] = cmax; }
+    }
+}
+
+// Fail-closed K_CORE dataflow over `[hdr..lb]`: returns true iff EVERY CFG path from `hdr`
+// to EVERY backedge targeting `hdr` executes EXACTLY ONE `arr_owner.push(...)` (so
+// `arr_owner.length` advances by exactly +1 per iteration with zero underflow on `lim - arr.length`).
+fn pchk_loop_arr_exact_push1(tape: &InstructionTape, hdr: U32, lb: U32, arr_owner: U32) -> Bool {
+    returns(ok => !ok || arr_owner >= TAPE_FIRST_NODE)
+    let tlen = tape.len();
+    if arr_owner < TAPE_FIRST_NODE || hdr >= tlen || lb >= tlen || hdr >= lb { return false; }
+    let span = lb - hdr + 1u32;
+    if span > 4096u32 { return false; }
+    let seen: Array<U32> = [];
+    let min_p: Array<U32> = [];
+    let max_p: Array<U32> = [];
+    let _ = append_zero_words(&seen, span);
+    let _ = append_zero_words(&min_p, span);
+    let _ = append_zero_words(&max_p, span);
+    seen[0] = 1u32;
+    var cur_live = true;
+    var cur_min = 0u32;
+    var cur_max = 0u32;
+    var saw_back = false;
+    var r = hdr;
+    while r <= lb && r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK && r > hdr {
+            let off = r - hdr;
+            if cur_live {
+                pchk_merge_push_state(&seen, &min_p, &max_p, off, cur_min, cur_max);
+            }
+            cur_live = seen[off] != 0u32;
+            cur_min = min_p[off];
+            cur_max = max_p[off];
+        } else if cur_live {
+            if pchk_row_pushes_arr(tape, r, arr_owner) {
+                if cur_max >= 1u32 { return false; }
+                cur_min = cur_min + 1u32;
+                cur_max = cur_max + 1u32;
+            } else if op == OP_EDGE {
+                let tgt = (&tape.items[r]).prop_2;
+                if tgt == hdr {
+                    if cur_min != 1u32 || cur_max != 1u32 { return false; }
+                    saw_back = true;
+                } else if tgt > hdr && tgt <= lb {
+                    if tgt <= r {
+                        // Allow an inner loop backedge ONLY if zero pushes to `arr_owner` occur inside `[tgt..r]`.
+                        var ir = tgt;
+                        while ir <= r && ir < tlen {
+                            invariant ir <= tlen
+                            decreases tlen - ir
+                            if pchk_row_pushes_arr(tape, ir, arr_owner) { return false; }
+                            ir = ir + 1u32;
+                        }
+                    } else {
+                        pchk_merge_push_state(&seen, &min_p, &max_p, tgt - hdr, cur_min, cur_max);
+                    }
+                }
+                cur_live = false;
+            } else if op == OP_BRANCH {
+                let t1 = (&tape.items[r]).prop_2;
+                let t2 = (&tape.items[r]).prop_6;
+                if t1 == hdr {
+                    if cur_min != 1u32 || cur_max != 1u32 { return false; }
+                    saw_back = true;
+                } else if t1 > hdr && t1 <= lb {
+                    if t1 <= r { return false; }
+                    pchk_merge_push_state(&seen, &min_p, &max_p, t1 - hdr, cur_min, cur_max);
+                }
+                if t2 == hdr {
+                    if cur_min != 1u32 || cur_max != 1u32 { return false; }
+                    saw_back = true;
+                } else if t2 > hdr && t2 <= lb {
+                    if t2 <= r { return false; }
+                    pchk_merge_push_state(&seen, &min_p, &max_p, t2 - hdr, cur_min, cur_max);
+                }
+                cur_live = false;
+            } else if op == OP_MATCH_TABLE {
+                return false;
+            } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+                cur_live = false;
+            }
+        }
+        r = r + 1u32;
+    }
+    saw_back
+}
+
 // Kernel-verified `K_CORE` `PF_MEASURE_DEC` directly against `tape` and `pside[ob_recs[ob_id]]` (`POB_DECREASES`).
 // Supports unsigned 32-bit and 64-bit loop countdown (`decreases phi`), count-up difference (`decreases lim - phi`),
 // and pure self-recursive parameter decrease (`hdr == 0`, `decreases param`).
@@ -3630,9 +4034,25 @@ local fn pchk_valid_kcore_measure_dec(
     if !pchk_resolve_loop_lim(tape, pside, rec, pside[mr + 1], hdr_lb, &lim) { return false; }
     let lim_const = u32_pair(lim[1], lim[2]);
     let phi_kv: Array<U32> = [0u32, 0u32, 0u32, 0u32];
-    if pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &phi_kv) != 1u32 { return false; }
+    if pchk_resolve_mini_opnd(tape, pside, rec, pside[mr + 2], 0u32, &phi_kv) != 1u32 {
+        // Form 3: Growing fresh-local array difference measure `decreases lim - arr.length`.
+        let arr_own = pchk_mini_arr_len_owner(tape, pside, rec, pside[mr + 2]);
+        if arr_own < TAPE_FIRST_NODE || arr_own >= hdr { return false; }
+        if !pchk_arr_is_unescaped_local(tape, arr_own) { return false; }
+        if pchk_arr_mutated_for_owner(tape, arr_own, hdr, lb + 1u32, true) { return false; }
+        if !pchk_loop_hdr_guards_arr_len_lt(tape, hdr_lb, arr_own, lim[0], lim_const) { return false; }
+        return pchk_loop_arr_exact_push1(tape, hdr, lb, arr_own);
+    }
     let phi_row = phi_kv[0];
-    if (&tape.items[phi_row]).kind.raw() != OP_PHI || (&tape.items[phi_row]).prop_2 != hdr { return false; }
+    if (&tape.items[phi_row]).kind.raw() != OP_PHI || (&tape.items[phi_row]).prop_2 != hdr {
+        // Also accept a host `SVC_ARRAY_LEN*` row as the growing subtrahend.
+        let arr_own = pchk_arr_len_owner(tape, phi_row);
+        if arr_own < TAPE_FIRST_NODE || arr_own >= hdr { return false; }
+        if !pchk_arr_is_unescaped_local(tape, arr_own) { return false; }
+        if pchk_arr_mutated_for_owner(tape, arr_own, hdr, lb + 1u32, true) { return false; }
+        if !pchk_loop_hdr_guards_arr_len_lt(tape, hdr_lb, arr_own, lim[0], lim_const) { return false; }
+        return pchk_loop_arr_exact_push1(tape, hdr, lb, arr_own);
+    }
     if (is_64 && phi_kv[1] != TY_U64 && phi_kv[1] != TY_USIZE64) ||
         (!is_64 && phi_kv[1] != TY_U32 && phi_kv[1] != TY_USIZE32) { return false; }
     if !pchk_loop_hdr_guards_lt(tape, hdr_lb, phi_row, lim[0], lim_const) { return false; }
