@@ -51,6 +51,25 @@ local fn zr_match_at_import(buf: &Array<U8>, pos: U32) -> Bool {
         buf[pos + 6u32] == b't'
 }
 
+local fn zr_match_at_embed(buf: &Array<U8>, pos: U32) -> Bool {
+    returns(r => !r || buf.length >= 10u32)
+    let n = buf.length;
+    if n < 10u32 { return false; }
+    let lim = n - 10u32;
+    if pos > lim { return false; }
+    prove n >= 10u32 && pos <= lim
+    buf[pos] == b'@' &&
+        buf[pos + 1u32] == b'e' &&
+        buf[pos + 2u32] == b'm' &&
+        buf[pos + 3u32] == b'b' &&
+        buf[pos + 4u32] == b'e' &&
+        buf[pos + 5u32] == b'd' &&
+        buf[pos + 6u32] == b'F' &&
+        buf[pos + 7u32] == b'i' &&
+        buf[pos + 8u32] == b'l' &&
+        buf[pos + 9u32] == b'e'
+}
+
 local fn zr_skip_line(buf: &Array<U8>, start: U32, n: U32) -> U32 {
     if start >= n { return n; }
     var i = start;
@@ -79,11 +98,11 @@ local fn zr_skip_quoted(buf: &Array<U8>, start: U32, n: U32, q: U8) -> U32 {
     i
 }
 
-local fn zr_scan_at_import(content: &Array<U8>, i: U32, n: U32, out_specs: &Array<U8>) -> U32 {
-    if n < 7u32 { return i; }
-    let lim = n - 7u32;
+local fn zr_scan_at_str_arg(content: &Array<U8>, i: U32, kw_len: U32, n: U32, out_specs: &Array<U8>) -> U32 {
+    if n < kw_len { return i; }
+    let lim = n - kw_len;
     if i > lim { return i; }
-    var p = i + 7u32;
+    var p = i + kw_len;
     while p < n && zr_is_space(content[p]) {
         invariant p <= n
         decreases n - p
@@ -123,6 +142,17 @@ local fn zr_scan_at_import(content: &Array<U8>, i: U32, n: U32, out_specs: &Arra
 // `"..."` string literals, and `'...'` char literals.
 // Appends NUL-terminated specs into `out_specs`.
 pub fn zig_scan_imports(content: &Array<U8>, out_specs: &Array<U8>) -> Unit {
+    let dummy_embeds: Array<U8> = [];
+    prove dummy_embeds.length == 0u32
+    zig_scan_imports_and_embeds(content, out_specs, &dummy_embeds);
+}
+
+// Single-pass scan extracting both `@import("...")` and `@embedFile("...")` specs.
+pub fn zig_scan_imports_and_embeds(
+    content: &Array<U8>,
+    out_imports: &Array<U8>,
+    out_embeds: &Array<U8>
+) -> Unit {
     let n = content.length;
     var i = 0u32;
     var steps = 0u32;
@@ -137,8 +167,12 @@ pub fn zig_scan_imports(content: &Array<U8>, out_specs: &Array<U8>) -> Unit {
             nxt = zr_skip_line(content, i + 2u32, n);
         } else if c == b'"' || c == b'\'' {
             nxt = zr_skip_quoted(content, i + 1u32, n, c);
-        } else if c == b'@' && n - i >= 7u32 && zr_match_at_import(content, i) {
-            nxt = zr_scan_at_import(content, i, n, out_specs);
+        } else if c == b'@' {
+            if n - i >= 7u32 && zr_match_at_import(content, i) {
+                nxt = zr_scan_at_str_arg(content, i, 7u32, n, out_imports);
+            } else if n - i >= 10u32 && zr_match_at_embed(content, i) {
+                nxt = zr_scan_at_str_arg(content, i, 10u32, n, out_embeds);
+            }
         }
         if nxt > i && nxt <= n {
             i = nxt;
@@ -189,6 +223,8 @@ pub fn zig_resolve_imports_many(
     let norm: Array<U8> = [];
     let file_buf: Array<U8> = [];
     let specs: Array<U8> = [];
+    let embed_specs: Array<U8> = [];
+    let embed_files: Array<U8> = [];
     let spec: Array<U8> = [];
     let dir_buf: Array<U8> = [];
     let joined: Array<U8> = [];
@@ -242,14 +278,15 @@ pub fn zig_resolve_imports_many(
             let _ = bytes_slice_append(&cur, out_files, qpos, qend);
         }
         qpos = if qend < qlen { qend + 1u32 } else { qend };
-        if cur.length == 0u32 { continue; }
+        if cur.length == 0u32 || !Path::has_suffix(&cur, ".zig") { continue; }
 
         cli_buf_clear(&file_buf);
         if !Files::read_path(&cur, &file_buf, ZIG_RESOLVE_MAX_FILE_BYTES) {
             continue;
         }
         cli_buf_clear(&specs);
-        zig_scan_imports(&file_buf, &specs);
+        cli_buf_clear(&embed_specs);
+        zig_scan_imports_and_embeds(&file_buf, &specs, &embed_specs);
 
         cli_buf_clear(&dir_buf);
         let _ = Path::dirname(&cur, &dir_buf);
@@ -288,10 +325,53 @@ pub fn zig_resolve_imports_many(
                     if zr_push_if_new(&joined, &seen, out_files, &norm) {
                         count = count + 1u32;
                     }
+                } else if Path::has_suffix(&spec, ".zon") {
+                    cli_buf_clear(&joined);
+                    if Path::is_abs(&spec) {
+                        let _ = bytes_slice_append(&joined, &spec, 0u32, spec.length);
+                    } else {
+                        let _ = Path::join(&dir_buf, &spec, &joined);
+                    }
+                    if zr_push_if_new(&joined, &seen, &embed_files, &norm) {
+                        count = count + 1u32;
+                    }
                 }
             }
             spos = if send < slen { send + 1u32 } else { slen };
         }
+
+        // Also resolve `@embedFile("...")` relative asset paths into `embed_files`
+        var empos = 0u32;
+        let emlen = embed_specs.length;
+        var em_steps = 0u32;
+        while empos < emlen && count < ZIG_RESOLVE_MAX_FILES && em_steps < emlen {
+            invariant em_steps <= emlen
+            decreases emlen - em_steps
+            em_steps = em_steps + 1u32;
+            var emend = empos;
+            while emend < emlen && embed_specs[emend] != 0u8 {
+                invariant emend <= emlen
+                decreases emlen - emend
+                emend = emend + 1u32;
+            }
+            if emend > empos {
+                cli_buf_clear(&spec);
+                let _ = bytes_slice_append(&spec, &embed_specs, empos, emend);
+                cli_buf_clear(&joined);
+                if Path::is_abs(&spec) {
+                    let _ = bytes_slice_append(&joined, &spec, 0u32, spec.length);
+                } else {
+                    let _ = Path::join(&dir_buf, &spec, &joined);
+                }
+                if zr_push_if_new(&joined, &seen, &embed_files, &norm) {
+                    count = count + 1u32;
+                }
+            }
+            empos = if emend < emlen { emend + 1u32 } else { emlen };
+        }
+    }
+    if embed_files.length > 0u32 {
+        let _ = bytes_slice_append(out_files, &embed_files, 0u32, embed_files.length);
     }
     count
 }
