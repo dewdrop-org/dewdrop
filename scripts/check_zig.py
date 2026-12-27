@@ -105,7 +105,7 @@ def verify_zig_fixture(compiler: str, dewlink: str, name: str, inputs: list[str]
     wasmtime = shutil.which("wasmtime")
     if not wasmtime:
         raise RuntimeError("wasmtime is required for wasm32-wasi execution")
-    run([wasmtime, str(wasm_linked)], timeout=15)
+    run([wasmtime, "-O", "memory-reservation=67108864", "-O", "memory-guard-size=0", str(wasm_linked)], timeout=15)
 
     # 4. Cross-ISA --verify-ir compile for aarch64 and riscv64
     for arch in ("aarch64", "riscv64"):
