@@ -1,0 +1,331 @@
+// Minimal Deterministic Perceus Reference Counting + FBIP In-Place Reuse Runtime
+// (`stdlib/lean_rc.dew`) for escaping boxed Lean 4 inductive values (`List`, `Tree`, `Expr`).
+//
+// Zero tracing GC, zero `malloc`, zero runtime overhead for non-escaping DewIR values:
+//   - Tagged value encoding (matching Lean 4):
+//       bit 0 == 1  -> unboxed 63-bit immediate scalar (zero RC traffic!)
+//       bit 0 == 0  -> 1-based slab word offset `ptr` (0 = null / empty)
+//   - Boxed heap node layout in contiguous `slab: Array<U64>`:
+//       slab[off + 0] = (rc << 16) | (tag & 0xFFFF)
+//       slab[off + 1] = nfields (0..8)
+//       slab[off + 2 + i] = payload field i (tagged scalar or child ptr)
+//   - O(1) arity-indexed intrusive free-list (`free_head[0..8]`): `rc == 0` pushes the node
+//     immediately for reuse without any GC pause; `rc == 1` (`reuse_or_alloc`) mutates in-place
+//     (FBIP — Functional But In-Place) with zero allocation.
+//
+// Standalone module (zero dependencies on other stdlib files).
+// Verified under `--prove-strict` with zero `assume` statements.
+
+pub const LEAN_RC_MAX_ARITY: U32 = 8u32
+pub const LEAN_RC_HDR_WORDS: U32 = 2u32
+pub const LEAN_RC_TAG_MASK: U64 = 0xFFFFu64
+pub const LEAN_RC_SHIFT: U64 = 16u64
+pub const LEAN_RC_DEC_LIMIT: U32 = 1024u32
+
+pub struct LeanRcHeap {
+    slab: Array<U64>;
+    free_head: Array<U32>;
+    stats: Array<U32>;
+}
+
+pub fn LeanRcHeap::live_count(heap: &LeanRcHeap) -> U32 {
+    let st = heap.stats;
+    let n = st.length;
+    if n < 1u32 { return 0u32; }
+    prove n >= 1u32
+    st[0u32]
+}
+
+pub fn LeanRcHeap::reuse_count(heap: &LeanRcHeap) -> U32 {
+    let st = heap.stats;
+    let n = st.length;
+    if n < 2u32 { return 0u32; }
+    prove n >= 2u32
+    st[1u32]
+}
+
+pub fn LeanRcHeap::box_scalar(v: U64) -> U64 {
+    let r = (v << 1u64) | 1u64;
+    prove (r & 1u64) == 1u64 by bitvec
+    r
+}
+
+pub fn LeanRcHeap::unbox_scalar(v: U64) -> U64 {
+    returns(r => r == (v >> 1u64))
+    v >> 1u64
+}
+
+pub fn LeanRcHeap::is_scalar(v: U64) -> Bool {
+    let low = v & 1u64;
+    prove low <= 1u64 by bitvec
+    low == 1u64
+}
+
+pub fn LeanRcHeap::is_boxed(v: U64) -> Bool {
+    let low = v & 1u64;
+    prove low <= 1u64 by bitvec
+    v >= 2u64 && low == 0u64
+}
+
+pub fn LeanRcHeap::new() -> LeanRcHeap {
+    let slab: Array<U64> = [0u64, 0u64];
+    let fh: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let st: Array<U32> = [0u32, 0u32];
+    prove LEAN_RC_MAX_ARITY == 8u32
+    LeanRcHeap::{ slab: slab; free_head: fh; stats: st }
+}
+
+local fn lean_rc_ptr_off(ptr: U64, slen: U32) -> U32 {
+    if ptr < 2u64 || (ptr & 1u64) != 0u64 || ptr > 0x7FFF_FFFFu64 { return 0u32; }
+    let off = u32_low(ptr);
+    if off < 2u32 || slen < LEAN_RC_HDR_WORDS || off > slen - LEAN_RC_HDR_WORDS { return 0u32; }
+    prove off >= 2u32 && slen >= LEAN_RC_HDR_WORDS
+    off
+}
+
+pub fn LeanRcHeap::alloc(heap: &LeanRcHeap, tag: U32, nfields: U32) -> U64 {
+    if nfields > LEAN_RC_MAX_ARITY { return 0u64; }
+    let hdr_word = (1u64 << LEAN_RC_SHIFT) | (u64_from_u32(tag) & LEAN_RC_TAG_MASK);
+    let flen = heap.free_head.length;
+    if nfields < flen {
+        let head = heap.free_head[nfields];
+        let slen0 = heap.slab.length;
+        if head >= 2u32 && head <= slen0 && slen0 - head >= LEAN_RC_HDR_WORDS + nfields {
+            let next_free = u32_low(heap.slab[head]);
+            heap.free_head[nfields] = next_free;
+            heap.slab[head] = hdr_word;
+            heap.slab[head + 1u32] = u64_from_u32(nfields);
+            var zi = 0u32;
+            while zi < nfields {
+                invariant zi <= nfields
+                decreases nfields - zi
+                let slot = head + LEAN_RC_HDR_WORDS + zi;
+                if slot < heap.slab.length { heap.slab[slot] = 0u64; }
+                zi = zi + 1u32;
+            }
+            if heap.stats.length >= 2u32 {
+                heap.stats[0u32] = heap.stats[0u32] + 1u32;
+                heap.stats[1u32] = heap.stats[1u32] + 1u32;
+            }
+            return u64_from_u32(head);
+        }
+    }
+    // Ensure slab offset is even (>= 2) so bit 0 == 0 distinguishes boxed pointers from scalars!
+    if (heap.slab.length & 1u32) != 0u32 {
+        heap.slab.push(0u64);
+    }
+    let off = heap.slab.length;
+    if off < 2u32 || off > 0x3FFF_0000u32 { return 0u64; }
+    heap.slab.push(hdr_word);
+    heap.slab.push(u64_from_u32(nfields));
+    var i = 0u32;
+    while i < nfields {
+        invariant i <= nfields
+        decreases nfields - i
+        heap.slab.push(0u64);
+        i = i + 1u32;
+    }
+    if (heap.slab.length & 1u32) != 0u32 {
+        heap.slab.push(0u64);
+    }
+    if heap.stats.length >= 1u32 {
+        heap.stats[0u32] = heap.stats[0u32] + 1u32;
+    }
+    u64_from_u32(off)
+}
+
+pub fn LeanRcHeap::get_rc(heap: &LeanRcHeap, ptr: U64) -> U32 {
+    let sl = heap.slab;
+    let slen = sl.length;
+    let off = lean_rc_ptr_off(ptr, slen);
+    if off == 0u32 || off >= slen { return 0u32; }
+    prove off < slen
+    u32_low(sl[off] >> LEAN_RC_SHIFT)
+}
+
+pub fn LeanRcHeap::is_unique(heap: &LeanRcHeap, ptr: U64) -> Bool {
+    let rc = LeanRcHeap::get_rc(heap, ptr);
+    prove LEAN_RC_SHIFT == 16u64
+    rc == 1u32
+}
+
+pub fn LeanRcHeap::get_tag(heap: &LeanRcHeap, ptr: U64) -> U32 {
+    let sl = heap.slab;
+    let slen = sl.length;
+    let off = lean_rc_ptr_off(ptr, slen);
+    if off == 0u32 || off >= slen { return 0u32; }
+    prove off < slen
+    u32_low(sl[off] & LEAN_RC_TAG_MASK)
+}
+
+pub fn LeanRcHeap::get_field(heap: &LeanRcHeap, ptr: U64, idx: U32) -> U64 {
+    let slen = heap.slab.length;
+    let off = lean_rc_ptr_off(ptr, slen);
+    if off == 0u32 || idx >= LEAN_RC_MAX_ARITY { return 0u64; }
+    let nf = u32_low(heap.slab[off + 1u32]);
+    if idx >= nf || slen - off <= LEAN_RC_HDR_WORDS + idx { return 0u64; }
+    prove idx < LEAN_RC_MAX_ARITY
+    heap.slab[off + LEAN_RC_HDR_WORDS + idx]
+}
+
+pub fn LeanRcHeap::set_field(heap: &LeanRcHeap, ptr: U64, idx: U32, val: U64) -> Unit {
+    let slen = heap.slab.length;
+    let off = lean_rc_ptr_off(ptr, slen);
+    if off == 0u32 || idx >= LEAN_RC_MAX_ARITY { return; }
+    let nf = u32_low(heap.slab[off + 1u32]);
+    if idx >= nf || slen - off <= LEAN_RC_HDR_WORDS + idx { return; }
+    prove idx < LEAN_RC_MAX_ARITY
+    heap.slab[off + LEAN_RC_HDR_WORDS + idx] = val;
+}
+
+pub fn LeanRcHeap::inc(heap: &LeanRcHeap, ptr: U64) -> Unit {
+    let sl = heap.slab;
+    let slen = sl.length;
+    let off = lean_rc_ptr_off(ptr, slen);
+    if off == 0u32 || off >= slen { return; }
+    let cur = sl[off];
+    let rc = cur >> LEAN_RC_SHIFT;
+    if rc == 0u64 || rc >= 0xFFFF_FFFFu64 { return; }
+    let tag = cur & LEAN_RC_TAG_MASK;
+    prove off < slen
+    sl[off] = ((rc + 1u64) << LEAN_RC_SHIFT) | tag;
+}
+
+// Deterministic Perceus `dec`: decrements `rc`; on `rc == 0`, iteratively pushes boxed
+// children onto a bounded workstack and returns the freed node to its O(1) arity free-list.
+pub fn LeanRcHeap::dec(heap: &LeanRcHeap, ptr: U64) -> Unit {
+    if !LeanRcHeap::is_boxed(ptr) { return; }
+    let work: Array<U64> = [ptr];
+    var wi = 0u32;
+    while wi < work.length && wi < LEAN_RC_DEC_LIMIT {
+        invariant wi <= LEAN_RC_DEC_LIMIT
+        decreases LEAN_RC_DEC_LIMIT - wi
+        let cur_ptr = work[wi];
+        wi = wi + 1u32;
+        let slen = heap.slab.length;
+        let off = lean_rc_ptr_off(cur_ptr, slen);
+        if off == 0u32 { continue; }
+        let hdr = heap.slab[off];
+        let rc = hdr >> LEAN_RC_SHIFT;
+        if rc == 0u64 { continue; }
+        if rc > 1u64 {
+            heap.slab[off] = ((rc - 1u64) << LEAN_RC_SHIFT) | (hdr & LEAN_RC_TAG_MASK);
+            continue;
+        }
+        // `rc == 1` -> free immediately! Queue boxed children, then push onto O(1) free-list.
+        let nf = u32_low(heap.slab[off + 1u32]);
+        let cap_nf = if nf <= LEAN_RC_MAX_ARITY { nf } else { LEAN_RC_MAX_ARITY };
+        var fi = 0u32;
+        while fi < cap_nf {
+            invariant fi <= cap_nf
+            decreases cap_nf - fi
+            if slen - off > LEAN_RC_HDR_WORDS + fi {
+                let child = heap.slab[off + LEAN_RC_HDR_WORDS + fi];
+                if LeanRcHeap::is_boxed(child) && work.length < LEAN_RC_DEC_LIMIT {
+                    work.push(child);
+                }
+                heap.slab[off + LEAN_RC_HDR_WORDS + fi] = 0u64;
+            }
+            fi = fi + 1u32;
+        }
+        if cap_nf < heap.free_head.length {
+            let prev_free = heap.free_head[cap_nf];
+            heap.slab[off] = u64_from_u32(prev_free);
+            heap.free_head[cap_nf] = off;
+        } else {
+            heap.slab[off] = 0u64;
+        }
+        if heap.stats.length >= 1u32 && heap.stats[0u32] > 0u32 {
+            heap.stats[0u32] = heap.stats[0u32] - 1u32;
+        }
+    }
+}
+
+// Perceus FBIP (Functional But In-Place) reuse:
+//   - If `ptr` is uniquely owned (`rc == 1`) with matching arity `nfields`, mutates its tag
+//     IN PLACE with ZERO allocation (incrementing `reuse_count`)!
+//   - Otherwise decrements `ptr` and allocates a fresh node.
+pub fn LeanRcHeap::reuse_or_alloc(heap: &LeanRcHeap, ptr: U64, new_tag: U32, nfields: U32) -> U64 {
+    let slen = heap.slab.length;
+    let off = lean_rc_ptr_off(ptr, slen);
+    if off != 0u32 && off < slen {
+        let hdr = heap.slab[off];
+        let rc = hdr >> LEAN_RC_SHIFT;
+        let nf = u32_low(heap.slab[off + 1u32]);
+        if rc == 1u64 && nf == nfields {
+            prove off < slen
+            heap.slab[off] = (1u64 << LEAN_RC_SHIFT) | (u64_from_u32(new_tag) & LEAN_RC_TAG_MASK);
+            if heap.stats.length >= 2u32 {
+                heap.stats[1u32] = heap.stats[1u32] + 1u32;
+            }
+            return ptr;
+        }
+    }
+    LeanRcHeap::dec(heap, ptr);
+    prove LEAN_RC_MAX_ARITY == 8u32
+    LeanRcHeap::alloc(heap, new_tag, nfields)
+}
+
+// Boxed recursive `List` constructor (`tag = 1`, `fields = [head, tail]`) on Perceus RC slab.
+pub fn LeanRcHeap::cons(heap: &LeanRcHeap, head: U64, tail: U64) -> U64 {
+    let p = LeanRcHeap::alloc(heap, 1u32, 2u32);
+    if p == 0u64 { return 0u64; }
+    LeanRcHeap::set_field(heap, p, 0u32, head);
+    LeanRcHeap::set_field(heap, p, 1u32, tail);
+    prove LEAN_RC_HDR_WORDS == 2u32
+    p
+}
+
+// FBIP in-place list map (`xs.map (· + delta)`): reuses EVERY node in place when unique (`rc == 1`),
+// performing ZERO new slab allocations!
+pub fn LeanRcHeap::list_map_add(heap: &LeanRcHeap, head_ptr: U64, delta: U64) -> U64 {
+    var cur = head_ptr;
+    var steps = 0u32;
+    while LeanRcHeap::is_boxed(cur) && steps < LEAN_RC_DEC_LIMIT {
+        invariant steps <= LEAN_RC_DEC_LIMIT
+        decreases LEAN_RC_DEC_LIMIT - steps
+        steps = steps + 1u32;
+        let hv = LeanRcHeap::get_field(heap, cur, 0u32);
+        let tl = LeanRcHeap::get_field(heap, cur, 1u32);
+        if LeanRcHeap::is_unique(heap, cur) {
+            let unb = LeanRcHeap::unbox_scalar(hv);
+            let reused = LeanRcHeap::reuse_or_alloc(heap, cur, 1u32, 2u32);
+            LeanRcHeap::set_field(heap, reused, 0u32, LeanRcHeap::box_scalar(unb + delta));
+            LeanRcHeap::set_field(heap, reused, 1u32, tl);
+        }
+        cur = tl;
+    }
+    head_ptr
+}
+
+spec fn lean_rc_test_fbip_and_reclaim() -> Bool {
+    let h = LeanRcHeap::new();
+    let n1 = LeanRcHeap::cons(&h, LeanRcHeap::box_scalar(10u64), 0u64);
+    let n2 = LeanRcHeap::cons(&h, LeanRcHeap::box_scalar(20u64), n1);
+    if LeanRcHeap::live_count(&h) != 2u32 { return false; }
+    // Unique FBIP map-add: reuses both nodes in-place without allocating!
+    let mapped = LeanRcHeap::list_map_add(&h, n2, 5u64);
+    if LeanRcHeap::live_count(&h) != 2u32 || LeanRcHeap::reuse_count(&h) != 2u32 { return false; }
+    let v2 = LeanRcHeap::unbox_scalar(LeanRcHeap::get_field(&h, mapped, 0u32));
+    let next_p = LeanRcHeap::get_field(&h, mapped, 1u32);
+    let v1 = LeanRcHeap::unbox_scalar(LeanRcHeap::get_field(&h, next_p, 0u32));
+    if v2 != 25u64 || v1 != 15u64 { return false; }
+    // Share `mapped`, dec once (still live!), dec twice (reclaimed to 0 live!)
+    LeanRcHeap::inc(&h, mapped);
+    if LeanRcHeap::is_unique(&h, mapped) { return false; }
+    LeanRcHeap::dec(&h, mapped);
+    if LeanRcHeap::live_count(&h) != 2u32 || !LeanRcHeap::is_unique(&h, mapped) { return false; }
+    LeanRcHeap::dec(&h, mapped);
+    if LeanRcHeap::live_count(&h) != 0u32 { return false; }
+    // Next alloc pops from O(1) free-list (LIFO: `n1` was freed last, so `n3 == n1`)
+    let n3 = LeanRcHeap::cons(&h, LeanRcHeap::box_scalar(99u64), 0u64);
+    LeanRcHeap::live_count(&h) == 1u32 && n3 == n1
+}
+
+proof "lean_rc Perceus RC and FBIP invariants" {
+    prove LeanRcHeap::is_scalar(LeanRcHeap::box_scalar(42u64))
+    prove LeanRcHeap::unbox_scalar(LeanRcHeap::box_scalar(42u64)) == 42u64
+    prove !LeanRcHeap::is_boxed(LeanRcHeap::box_scalar(42u64))
+    prove LeanRcHeap::is_boxed(2u64) && !LeanRcHeap::is_boxed(0u64)
+    prove lean_rc_test_fbip_and_reclaim()
+}

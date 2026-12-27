@@ -32,6 +32,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp10_kcore_certs.lean", None),
     ("fixtures/lean/cp15_cic_dependent_elab.lean", None),
     ("fixtures/lean/cp16_phase2_cic_tc.lean", 0),
+    ("fixtures/lean/cp17_phase3_exec.lean", 0),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
