@@ -2,11 +2,17 @@
 -- Re-exports `Init.Data.*` and provides core `Ordering`, `Bool`, and `Prod` helpers & proofs.
 -- Verified under `dew lean --prove-strict` with zero `sorry` or `assume`.
 
+import Init.Core
+import Init.Logic
 import Init.Data.Nat
 import Init.Data.Int
 import Init.Data.BitVec
 import Init.Data.List
 import Init.Data.Array
+import Init.Data.Option
+import Init.Data.Prod
+import Init.Data.Sum
+import Init.Data.String
 
 -- --- Core Ordering type & helpers ---
 
