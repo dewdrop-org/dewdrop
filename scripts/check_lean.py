@@ -33,6 +33,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp15_cic_dependent_elab.lean", None),
     ("fixtures/lean/cp16_phase2_cic_tc.lean", 0),
     ("fixtures/lean/cp17_phase3_exec.lean", 0),
+    ("fixtures/lean/cp18_phase4_tactics.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -66,6 +67,8 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp15_neg_prop_large_elim.lean", 4),
     ("fixtures/lean/cp16_neg_bad_quot.lean", 4),
     ("fixtures/lean/cp16_neg_3uparam_arity.lean", 4),
+    ("fixtures/lean/cp18_neg_bad_rw.lean", 4),
+    ("fixtures/lean/cp18_neg_bad_exact.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
