@@ -151,6 +151,13 @@ def main() -> int:
             [str(ROOT / "fixtures/zig/zig_interop.dew"), str(ROOT / "fixtures/zig/zig_interop_lib.zig")],
             tmp,
         )
+        verify_zig_fixture(
+            args.compiler,
+            args.dewlink,
+            "zig_allocators",
+            [str(ROOT / "stdlib/zig_rt.dew"), str(ROOT / "fixtures/zig/zig_allocators.zig")],
+            tmp,
+        )
     print("check-zig ok: all Zig frontend & Dew+Zig interop checks passed across 4 targets")
     return 0
 
