@@ -31,6 +31,11 @@ local fn legalize_row_needs_wasm_atomic(tape: &InstructionTape, id: U32, is_wasm
     op >= OP_ATOMIC_LOAD && op <= OP_ATOMIC_CAS
 }
 
+local fn legalize_row_needs_dewir_ext(tape: &InstructionTape, id: U32) -> Bool {
+    let op = (&tape.items[id]).kind.raw();
+    dewir_ext_op(op)
+}
+
 local fn legalize_row_needs_soft_fma(tape: &InstructionTape, id: U32, has_hw_fma: Bool) -> Bool {
     returns(r => !r || !has_hw_fma)
     if has_hw_fma { return false; }
@@ -89,6 +94,244 @@ local fn legalize_emit_select(out: &InstructionTape, cond: U32, yes_v: U32, no_v
 local fn legalize_emit_mem_store(out: &InstructionTape, addr: U32, val: U32, flags: U32) -> U32 {
     returns(r => r <= U32_MAX)
     out.push_item(u32_pair(OP_MEM_STORE, addr), u32_pair(val, 0u32), u32_pair(flags, 0u32), u32_pair(0u32, TY_UNIT))
+}
+
+local fn legalize_ptr_bytes(ty: U32) -> U32 {
+    returns(b => b == 4u32 || b == 8u32)
+    if ty == TY_USIZE64 || ty == TY_ISIZE64 || ty == TY_U64 || ty == TY_I64 { 8u32 } else { 4u32 }
+}
+
+local fn legalize_int_bits(ty: U32) -> U32 {
+    returns(b => b == 8u32 || b == 16u32 || b == 32u32 || b == 64u32)
+    if ty == TY_I8 || ty == TY_U8 || ty == TY_BOOL { return 8u32; }
+    if ty == TY_I16 || ty == TY_U16 { return 16u32; }
+    if ty == TY_I64 || ty == TY_U64 || ty == TY_USIZE64 || ty == TY_ISIZE64 { return 64u32; }
+    32u32
+}
+
+local fn legalize_rebrand_if_needed(out: &InstructionTape, row: U32, cur_ty: U32, dst_ty: U32) -> U32 {
+    if cur_ty == dst_ty { return row; }
+    legalize_emit_row(out, OP_REBRAND, row, 0u32, 0u32, dst_ty)
+}
+
+// Legalize `OP_ARITH_SAT(a, b, subop)` to exact branchless SSA across all 4 targets.
+local fn legalize_emit_arith_sat(out: &InstructionTape, a: U32, b: U32, subop: U32, ty: U32) -> U32 {
+    let bits = legalize_int_bits(ty);
+    let is_signed = subop == SAT_ADD_S || subop == SAT_SUB_S || subop == SAT_MUL_S;
+    if bits == 64u32 {
+        let wt = if is_signed { TY_I64 } else { TY_U64 };
+        let va = legalize_rebrand_if_needed(out, a, ty, wt);
+        let vb = legalize_rebrand_if_needed(out, b, ty, wt);
+        var res = va;
+        if subop == SAT_ADD_U {
+            let s = legalize_emit_row(out, OP_I64_ADD, va, vb, 0u32, TY_U64);
+            let ov = legalize_emit_row(out, OP_I64_LT_U, s, va, 0u32, TY_BOOL);
+            res = legalize_emit_select(out, ov, legalize_emit_const(out, TY_U64, U64_MAX), s, TY_U64);
+        } else if subop == SAT_SUB_U {
+            let s = legalize_emit_row(out, OP_I64_SUB, va, vb, 0u32, TY_U64);
+            let ov = legalize_emit_row(out, OP_I64_LT_U, va, vb, 0u32, TY_BOOL);
+            res = legalize_emit_select(out, ov, legalize_emit_const(out, TY_U64, 0u64), s, TY_U64);
+        } else if subop == SAT_MUL_U {
+            let lo = legalize_emit_row(out, OP_I64_MUL, va, vb, 0u32, TY_U64);
+            let hi = legalize_emit_row(out, OP_U64_MUL_HI, va, vb, 0u32, TY_U64);
+            let ov = legalize_emit_row(out, OP_I64_NE, hi, legalize_emit_const(out, TY_U64, 0u64), 0u32, TY_BOOL);
+            res = legalize_emit_select(out, ov, legalize_emit_const(out, TY_U64, U64_MAX), lo, TY_U64);
+        } else if subop == SAT_ADD_S {
+            let z = legalize_emit_const(out, TY_I64, 0u64);
+            let s = legalize_emit_row(out, OP_I64_ADD, va, vb, 0u32, TY_I64);
+            let x1 = legalize_emit_row(out, OP_I64_XOR, va, s, 0u32, TY_I64);
+            let x2 = legalize_emit_row(out, OP_I64_XOR, vb, s, 0u32, TY_I64);
+            let ov = legalize_emit_row(out, OP_I64_LT_S, legalize_emit_row(out, OP_I64_AND, x1, x2, 0u32, TY_I64), z, 0u32, TY_BOOL);
+            let a_neg = legalize_emit_row(out, OP_I64_LT_S, va, z, 0u32, TY_BOOL);
+            let sat = legalize_emit_select(out, a_neg, legalize_emit_const(out, TY_I64, U64_SIGN_BIT), legalize_emit_const(out, TY_I64, 0x7FFF_FFFF_FFFF_FFFFu64), TY_I64);
+            res = legalize_emit_select(out, ov, sat, s, TY_I64);
+        } else if subop == SAT_SUB_S {
+            let z = legalize_emit_const(out, TY_I64, 0u64);
+            let s = legalize_emit_row(out, OP_I64_SUB, va, vb, 0u32, TY_I64);
+            let x1 = legalize_emit_row(out, OP_I64_XOR, va, vb, 0u32, TY_I64);
+            let x2 = legalize_emit_row(out, OP_I64_XOR, va, s, 0u32, TY_I64);
+            let ov = legalize_emit_row(out, OP_I64_LT_S, legalize_emit_row(out, OP_I64_AND, x1, x2, 0u32, TY_I64), z, 0u32, TY_BOOL);
+            let a_neg = legalize_emit_row(out, OP_I64_LT_S, va, z, 0u32, TY_BOOL);
+            let sat = legalize_emit_select(out, a_neg, legalize_emit_const(out, TY_I64, U64_SIGN_BIT), legalize_emit_const(out, TY_I64, 0x7FFF_FFFF_FFFF_FFFFu64), TY_I64);
+            res = legalize_emit_select(out, ov, sat, s, TY_I64);
+        } else {
+            let z = legalize_emit_const(out, TY_I64, 0u64);
+            let lo = legalize_emit_row(out, OP_I64_MUL, va, vb, 0u32, TY_I64);
+            let hi = legalize_emit_row(out, OP_I64_MUL_HI_S, va, vb, 0u32, TY_I64);
+            let sext = legalize_emit_row(out, OP_I64_SHR_S, lo, legalize_emit_const(out, TY_I64, 63u64), 0u32, TY_I64);
+            let ov = legalize_emit_row(out, OP_I64_NE, hi, sext, 0u32, TY_BOOL);
+            let neg_p = legalize_emit_row(out, OP_I64_LT_S, legalize_emit_row(out, OP_I64_XOR, va, vb, 0u32, TY_I64), z, 0u32, TY_BOOL);
+            let sat = legalize_emit_select(out, neg_p, legalize_emit_const(out, TY_I64, U64_SIGN_BIT), legalize_emit_const(out, TY_I64, 0x7FFF_FFFF_FFFF_FFFFu64), TY_I64);
+            res = legalize_emit_select(out, ov, sat, lo, TY_I64);
+        }
+        return legalize_rebrand_if_needed(out, res, wt, ty);
+    }
+
+    if bits == 32u32 {
+        let wt = if is_signed { TY_I32 } else { TY_U32 };
+        let va = legalize_rebrand_if_needed(out, a, ty, wt);
+        let vb = legalize_rebrand_if_needed(out, b, ty, wt);
+        var res = va;
+        if subop == SAT_ADD_U {
+            let s = legalize_emit_row(out, OP_I32_ADD, va, vb, 0u32, TY_U32);
+            let ov = legalize_emit_row(out, OP_I32_LT_U, s, va, 0u32, TY_BOOL);
+            res = legalize_emit_select(out, ov, legalize_emit_const(out, TY_U32, 0xFFFF_FFFFu64), s, TY_U32);
+        } else if subop == SAT_SUB_U {
+            let s = legalize_emit_row(out, OP_I32_SUB, va, vb, 0u32, TY_U32);
+            let ov = legalize_emit_row(out, OP_I32_LT_U, va, vb, 0u32, TY_BOOL);
+            res = legalize_emit_select(out, ov, legalize_emit_const(out, TY_U32, 0u64), s, TY_U32);
+        } else if subop == SAT_MUL_U {
+            let a64 = legalize_emit_row(out, OP_I64_EXTEND_I32_U, va, 0u32, 0u32, TY_U64);
+            let b64 = legalize_emit_row(out, OP_I64_EXTEND_I32_U, vb, 0u32, 0u32, TY_U64);
+            let p64 = legalize_emit_row(out, OP_I64_MUL, a64, b64, 0u32, TY_U64);
+            let mx64 = legalize_emit_const(out, TY_U64, 0xFFFF_FFFFu64);
+            let ov = legalize_emit_row(out, OP_I64_GT_U, p64, mx64, 0u32, TY_BOOL);
+            let cl = legalize_emit_select(out, ov, mx64, p64, TY_U64);
+            res = legalize_emit_row(out, OP_U32_LOW, cl, 0u32, 0u32, TY_U32);
+        } else if subop == SAT_ADD_S || subop == SAT_SUB_S || subop == SAT_MUL_S {
+            let a64 = legalize_emit_row(out, OP_I64_EXTEND_I32_S, va, 0u32, 0u32, TY_I64);
+            let b64 = legalize_emit_row(out, OP_I64_EXTEND_I32_S, vb, 0u32, 0u32, TY_I64);
+            let op64 = if subop == SAT_ADD_S { OP_I64_ADD } else if subop == SAT_SUB_S { OP_I64_SUB } else { OP_I64_MUL };
+            let r64 = legalize_emit_row(out, op64, a64, b64, 0u32, TY_I64);
+            let lo64 = legalize_emit_const(out, TY_I64, 0xFFFF_FFFF_8000_0000u64);
+            let hi64 = legalize_emit_const(out, TY_I64, 0x0000_0000_7FFF_FFFFu64);
+            let is_lo = legalize_emit_row(out, OP_I64_LT_S, r64, lo64, 0u32, TY_BOOL);
+            let is_hi = legalize_emit_row(out, OP_I64_GT_S, r64, hi64, 0u32, TY_BOOL);
+            let c1 = legalize_emit_select(out, is_lo, lo64, r64, TY_I64);
+            let c2 = legalize_emit_select(out, is_hi, hi64, c1, TY_I64);
+            res = legalize_emit_row(out, OP_U32_LOW, c2, 0u32, 0u32, TY_I32);
+        }
+        return legalize_rebrand_if_needed(out, res, wt, ty);
+    }
+
+    // 8-bit and 16-bit saturating ops via 32-bit exact widening + clamp
+    if !is_signed {
+        let mask_v = if bits == 8u32 { 255u64 } else { 65535u64 };
+        let mc = legalize_emit_const(out, TY_U32, mask_v);
+        let ua = legalize_emit_row(out, OP_I32_AND, legalize_rebrand_if_needed(out, a, ty, TY_U32), mc, 0u32, TY_U32);
+        let ub = legalize_emit_row(out, OP_I32_AND, legalize_rebrand_if_needed(out, b, ty, TY_U32), mc, 0u32, TY_U32);
+        var res = ua;
+        if subop == SAT_SUB_U {
+            let ov = legalize_emit_row(out, OP_I32_LT_U, ua, ub, 0u32, TY_BOOL);
+            let diff = legalize_emit_row(out, OP_I32_SUB, ua, ub, 0u32, TY_U32);
+            res = legalize_emit_select(out, ov, legalize_emit_const(out, TY_U32, 0u64), diff, TY_U32);
+        } else {
+            let op32 = if subop == SAT_ADD_U { OP_I32_ADD } else { OP_I32_MUL };
+            let r32 = legalize_emit_row(out, op32, ua, ub, 0u32, TY_U32);
+            let ov = legalize_emit_row(out, OP_I32_GT_U, r32, mc, 0u32, TY_BOOL);
+            res = legalize_emit_select(out, ov, mc, r32, TY_U32);
+        }
+        return legalize_rebrand_if_needed(out, res, TY_U32, ty);
+    }
+
+    let sh_c = legalize_emit_const(out, TY_I32, if bits == 8u32 { 24u64 } else { 16u64 });
+    let sa0 = legalize_emit_row(out, OP_I32_SHL, legalize_rebrand_if_needed(out, a, ty, TY_I32), sh_c, 0u32, TY_I32);
+    let sa = legalize_emit_row(out, OP_I32_SHR_S, sa0, sh_c, 0u32, TY_I32);
+    let sb0 = legalize_emit_row(out, OP_I32_SHL, legalize_rebrand_if_needed(out, b, ty, TY_I32), sh_c, 0u32, TY_I32);
+    let sb = legalize_emit_row(out, OP_I32_SHR_S, sb0, sh_c, 0u32, TY_I32);
+    let op32 = if subop == SAT_ADD_S { OP_I32_ADD } else if subop == SAT_SUB_S { OP_I32_SUB } else { OP_I32_MUL };
+    let r32 = legalize_emit_row(out, op32, sa, sb, 0u32, TY_I32);
+    let lo_c = legalize_emit_const(out, TY_I32, if bits == 8u32 { 0xFFFF_FF80u64 } else { 0xFFFF_8000u64 });
+    let hi_c = legalize_emit_const(out, TY_I32, if bits == 8u32 { 127u64 } else { 32767u64 });
+    let is_lo = legalize_emit_row(out, OP_I32_LT_S, r32, lo_c, 0u32, TY_BOOL);
+    let is_hi = legalize_emit_row(out, OP_I32_GT_S, r32, hi_c, 0u32, TY_BOOL);
+    let c1 = legalize_emit_select(out, is_lo, lo_c, r32, TY_I32);
+    let c2 = legalize_emit_select(out, is_hi, hi_c, c1, TY_I32);
+    legalize_rebrand_if_needed(out, c2, TY_I32, ty)
+}
+
+// Legalize `OP_BIT_REV(val, width)` via O(log W) SWAR swaps + bswap across all 4 targets.
+local fn legalize_emit_bit_rev(out: &InstructionTape, val: U32, width: U32, ty: U32) -> U32 {
+    let w = if width == 8u32 || width == 16u32 || width == 32u32 || width == 64u32 { width } else { legalize_int_bits(ty) };
+    if w == 64u32 {
+        let v0 = legalize_rebrand_if_needed(out, val, ty, TY_U64);
+        let b0 = legalize_emit_row(out, OP_I64_BSWAP, v0, 0u32, 0u32, TY_U64);
+        let m4 = legalize_emit_const(out, TY_U64, 0x0F0F_0F0F_0F0F_0F0Fu64);
+        let c4 = legalize_emit_const(out, TY_U64, 4u64);
+        let p4a = legalize_emit_row(out, OP_I64_SHL, legalize_emit_row(out, OP_I64_AND, b0, m4, 0u32, TY_U64), c4, 0u32, TY_U64);
+        let p4b = legalize_emit_row(out, OP_I64_AND, legalize_emit_row(out, OP_I64_SHR_U, b0, c4, 0u32, TY_U64), m4, 0u32, TY_U64);
+        let b1 = legalize_emit_row(out, OP_I64_OR, p4a, p4b, 0u32, TY_U64);
+        let m2 = legalize_emit_const(out, TY_U64, 0x3333_3333_3333_3333u64);
+        let c2 = legalize_emit_const(out, TY_U64, 2u64);
+        let p2a = legalize_emit_row(out, OP_I64_SHL, legalize_emit_row(out, OP_I64_AND, b1, m2, 0u32, TY_U64), c2, 0u32, TY_U64);
+        let p2b = legalize_emit_row(out, OP_I64_AND, legalize_emit_row(out, OP_I64_SHR_U, b1, c2, 0u32, TY_U64), m2, 0u32, TY_U64);
+        let b2 = legalize_emit_row(out, OP_I64_OR, p2a, p2b, 0u32, TY_U64);
+        let m1 = legalize_emit_const(out, TY_U64, 0x5555_5555_5555_5555u64);
+        let c1 = legalize_emit_const(out, TY_U64, 1u64);
+        let p1a = legalize_emit_row(out, OP_I64_SHL, legalize_emit_row(out, OP_I64_AND, b2, m1, 0u32, TY_U64), c1, 0u32, TY_U64);
+        let p1b = legalize_emit_row(out, OP_I64_AND, legalize_emit_row(out, OP_I64_SHR_U, b2, c1, 0u32, TY_U64), m1, 0u32, TY_U64);
+        let b3 = legalize_emit_row(out, OP_I64_OR, p1a, p1b, 0u32, TY_U64);
+        return legalize_rebrand_if_needed(out, b3, TY_U64, ty);
+    }
+    let v0 = legalize_rebrand_if_needed(out, val, ty, TY_U32);
+    let b0 = if w == 32u32 {
+        legalize_emit_row(out, OP_I32_BSWAP, v0, 0u32, 0u32, TY_U32)
+    } else if w == 16u32 {
+        let bs = legalize_emit_row(out, OP_I32_BSWAP, v0, 0u32, 0u32, TY_U32);
+        legalize_emit_row(out, OP_I32_SHR_U, bs, legalize_emit_const(out, TY_U32, 16u64), 0u32, TY_U32)
+    } else {
+        legalize_emit_row(out, OP_I32_AND, v0, legalize_emit_const(out, TY_U32, 255u64), 0u32, TY_U32)
+    };
+    let m4 = legalize_emit_const(out, TY_U32, if w == 8u32 { 0x0Fu64 } else if w == 16u32 { 0x0F0Fu64 } else { 0x0F0F_0F0Fu64 });
+    let c4 = legalize_emit_const(out, TY_U32, 4u64);
+    let p4a = legalize_emit_row(out, OP_I32_SHL, legalize_emit_row(out, OP_I32_AND, b0, m4, 0u32, TY_U32), c4, 0u32, TY_U32);
+    let p4b = legalize_emit_row(out, OP_I32_AND, legalize_emit_row(out, OP_I32_SHR_U, b0, c4, 0u32, TY_U32), m4, 0u32, TY_U32);
+    let b1 = legalize_emit_row(out, OP_I32_OR, p4a, p4b, 0u32, TY_U32);
+    let m2 = legalize_emit_const(out, TY_U32, if w == 8u32 { 0x33u64 } else if w == 16u32 { 0x3333u64 } else { 0x3333_3333u64 });
+    let c2 = legalize_emit_const(out, TY_U32, 2u64);
+    let p2a = legalize_emit_row(out, OP_I32_SHL, legalize_emit_row(out, OP_I32_AND, b1, m2, 0u32, TY_U32), c2, 0u32, TY_U32);
+    let p2b = legalize_emit_row(out, OP_I32_AND, legalize_emit_row(out, OP_I32_SHR_U, b1, c2, 0u32, TY_U32), m2, 0u32, TY_U32);
+    let b2 = legalize_emit_row(out, OP_I32_OR, p2a, p2b, 0u32, TY_U32);
+    let m1 = legalize_emit_const(out, TY_U32, if w == 8u32 { 0x55u64 } else if w == 16u32 { 0x5555u64 } else { 0x5555_5555u64 });
+    let c1 = legalize_emit_const(out, TY_U32, 1u64);
+    let p1a = legalize_emit_row(out, OP_I32_SHL, legalize_emit_row(out, OP_I32_AND, b2, m1, 0u32, TY_U32), c1, 0u32, TY_U32);
+    let p1b = legalize_emit_row(out, OP_I32_AND, legalize_emit_row(out, OP_I32_SHR_U, b2, c1, 0u32, TY_U32), m1, 0u32, TY_U32);
+    var b3 = legalize_emit_row(out, OP_I32_OR, p1a, p1b, 0u32, TY_U32);
+    if ty == TY_I8 || ty == TY_I16 {
+        let sh = legalize_emit_const(out, TY_I32, if ty == TY_I8 { 24u64 } else { 16u64 });
+        let s1 = legalize_emit_row(out, OP_I32_SHL, legalize_rebrand_if_needed(out, b3, TY_U32, TY_I32), sh, 0u32, TY_I32);
+        let s2 = legalize_emit_row(out, OP_I32_SHR_S, s1, sh, 0u32, TY_I32);
+        return legalize_rebrand_if_needed(out, s2, TY_I32, ty);
+    }
+    legalize_rebrand_if_needed(out, b3, TY_U32, ty)
+}
+
+local fn legalize_mark_fat_escapes(tape: &InstructionTape, result_in: U32, fat_esc: Words) -> Unit {
+    let n_nodes = tape.len();
+    let r_un = tape.unalias(NodeId::NodeId(result_in)).raw();
+    if r_un >= TAPE_FIRST_NODE && r_un < n_nodes && (&tape.items[r_un]).kind.raw() == OP_FAT_PTR_MAKE {
+        fat_esc[r_un] = 1u32;
+    }
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op != OP_FAT_PTR_DATA && op != OP_FAT_PTR_META && op != OP_TOMBSTONE && op != OP_DEBUG {
+            let mask = native_licm_reloc_mask_it(tape, id);
+            var f = 1u32;
+            while f <= 6u32 {
+                invariant f >= 1u32 && f <= 7u32
+                decreases 7u32 - f
+                if (mask & (1u32 << f)) != 0u32 {
+                    let v = tape.node_get_prop(NodeId::NodeId(id), f);
+                    let uv = tape.unalias(NodeId::NodeId(v)).raw();
+                    if uv >= TAPE_FIRST_NODE && uv < n_nodes && (&tape.items[uv]).kind.raw() == OP_FAT_PTR_MAKE {
+                        fat_esc[uv] = 1u32;
+                    }
+                }
+                f = f + 1u32;
+            }
+            if op == OP_CALL && (&tape.items[id]).prop_5 >= U32_SIGN_BIT {
+                let fa = (&tape.items[id]).prop_5 & U32_LOW31_MASK;
+                let ufa = tape.unalias(NodeId::NodeId(fa)).raw();
+                if ufa >= TAPE_FIRST_NODE && ufa < n_nodes && (&tape.items[ufa]).kind.raw() == OP_FAT_PTR_MAKE {
+                    fat_esc[ufa] = 1u32;
+                }
+            }
+        }
+        id = id + 1u32;
+    }
 }
 
 local fn legalize_atomic_rmw_alu(subop: U32, is64: Bool) -> U32 {
@@ -298,6 +541,7 @@ fn ir_legalize_function(tape: &InstructionTape, result_in: U32, target_flags: U3
     let has_hw_fma = (target_flags & LEGALIZE_FLAG_HW_FMA) != 0u32;
     let is_wasm = (target_flags & LEGALIZE_FLAG_WASM) != 0u32;
     var need_rewrite = false;
+    var has_fat_ptr = false;
     var id = TAPE_FIRST_NODE;
     while id < n_nodes {
         invariant id >= TAPE_FIRST_NODE && id <= n_nodes
@@ -312,8 +556,13 @@ fn ir_legalize_function(tape: &InstructionTape, result_in: U32, target_flags: U3
                 ((&tape.items[id]).prop_4 & 15u32) == 0u32 {
                 (&tape.items[id]).prop_4 = ((&tape.items[id]).prop_4 & (U32_MAX ^ 15u32)) | 1u32;
             }
-        } else if !need_rewrite && (legalize_row_needs_soft_fma(tape, id, has_hw_fma) || legalize_row_needs_wasm_atomic(tape, id, is_wasm)) {
-            need_rewrite = true;
+        } else {
+            if op == OP_FAT_PTR_MAKE { has_fat_ptr = true; }
+            if !need_rewrite && (legalize_row_needs_soft_fma(tape, id, has_hw_fma) ||
+                legalize_row_needs_wasm_atomic(tape, id, is_wasm) ||
+                legalize_row_needs_dewir_ext(tape, id)) {
+                need_rewrite = true;
+            }
         }
         id = id + 1u32;
     }
@@ -323,10 +572,19 @@ fn ir_legalize_function(tape: &InstructionTape, result_in: U32, target_flags: U3
     let remap = &remap_buf;
     let anchor_buf: Array<U32> = [];
     let anchor = &anchor_buf;
+    let fat_esc_buf: Array<U32> = [];
+    let fat_data_buf: Array<U32> = [];
+    let fat_meta_buf: Array<U32> = [];
     let out_val = InstructionTape::new();
     let out = &out_val;
     append_zero_words(remap, n_nodes + 1u32);
     append_zero_words(anchor, n_nodes + 1u32);
+    if has_fat_ptr {
+        append_zero_words(&fat_esc_buf, n_nodes + 1u32);
+        append_zero_words(&fat_data_buf, n_nodes + 1u32);
+        append_zero_words(&fat_meta_buf, n_nodes + 1u32);
+        legalize_mark_fat_escapes(tape, result_in, &fat_esc_buf);
+    }
     remap[TAPE_UNIT_NODE] = TAPE_UNIT_NODE;
     anchor[TAPE_UNIT_NODE] = TAPE_UNIT_NODE;
     legalize_copy_header_it(out, tape);
@@ -356,6 +614,80 @@ fn ir_legalize_function(tape: &InstructionTape, result_in: U32, target_flags: U3
             anchor[id] = res_id;
         } else if legalize_row_needs_wasm_atomic(tape, id, is_wasm) {
             let res_id = legalize_emit_wasm_atomic(tape, out, remap, id, n_nodes);
+            remap[id] = res_id;
+            anchor[id] = res_id;
+        } else if legalize_row_needs_dewir_ext(tape, id) {
+            let op = (&tape.items[id]).kind.raw();
+            let ty = (&tape.items[id]).item_type.raw();
+            let ua = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_1)).raw();
+            let a = if ua < n_nodes { remap[ua] } else { 0u32 };
+            var res_id = TAPE_UNIT_NODE;
+            if op == OP_FAT_PTR_MAKE {
+                let ub = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_2)).raw();
+                let b = if ub < n_nodes { remap[ub] } else { 0u32 };
+                if has_fat_ptr {
+                    fat_data_buf[id] = a;
+                    fat_meta_buf[id] = b;
+                }
+                if has_fat_ptr && fat_esc_buf[id] != 0u32 {
+                    let psz = legalize_ptr_bytes(ty);
+                    let desc = (&tape.items[id]).prop_3;
+                    out.header_add_flag(TAPE_FLAG_HAS_ALLOCA);
+                    out.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+                    let slot = legalize_emit_row(out, OP_STACK_ALLOCA, desc, 0u32, 0u32, ty);
+                    let _ = legalize_emit_mem_store(out, slot, a, psz);
+                    let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+                    let off_c = legalize_emit_const(out, ty, u64_from_u32(psz));
+                    let meta_addr = legalize_emit_row(out, add_op, slot, off_c, 0u32, ty);
+                    let _ = legalize_emit_mem_store(out, meta_addr, b, psz);
+                    res_id = slot;
+                } else {
+                    res_id = legalize_emit_row(out, OP_TOMBSTONE, 0u32, 0u32, 0u32, TY_VOID);
+                }
+            } else if op == OP_FAT_PTR_DATA {
+                if has_fat_ptr && ua >= TAPE_FIRST_NODE && ua < n_nodes && fat_data_buf[ua] >= TAPE_FIRST_NODE {
+                    res_id = fat_data_buf[ua];
+                } else {
+                    let psz = legalize_ptr_bytes(ty);
+                    res_id = legalize_emit_row(out, OP_MEM_LOAD, a, psz, 0u32, ty);
+                }
+            } else if op == OP_FAT_PTR_META {
+                if has_fat_ptr && ua >= TAPE_FIRST_NODE && ua < n_nodes && fat_meta_buf[ua] >= TAPE_FIRST_NODE {
+                    res_id = fat_meta_buf[ua];
+                } else {
+                    let psz = legalize_ptr_bytes(ty);
+                    let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+                    let off_c = legalize_emit_const(out, ty, u64_from_u32(psz));
+                    let meta_addr = legalize_emit_row(out, add_op, a, off_c, 0u32, ty);
+                    res_id = legalize_emit_row(out, OP_MEM_LOAD, meta_addr, psz, 0u32, ty);
+                }
+            } else if op == OP_ARITH_SAT {
+                let ub = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_2)).raw();
+                let b = if ub < n_nodes { remap[ub] } else { 0u32 };
+                let subop = (&tape.items[id]).prop_3;
+                res_id = legalize_emit_arith_sat(out, a, b, subop, ty);
+            } else if op == OP_BIT_REV {
+                let bw = (&tape.items[id]).prop_2;
+                res_id = legalize_emit_bit_rev(out, a, bw, ty);
+            } else if op == OP_U64_SUB_BORROW {
+                let ub = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_2)).raw();
+                let b = if ub < n_nodes { remap[ub] } else { 0u32 };
+                let lt = legalize_emit_row(out, OP_I64_LT_U, a, b, 0u32, TY_BOOL);
+                res_id = legalize_emit_row(out, OP_I64_EXTEND_I32_U, lt, 0u32, 0u32, TY_U64);
+            } else if op == OP_BORROW_LOAN {
+                // Zero-overhead erasure: verified loan remaps directly to the underlying place address.
+                res_id = a;
+            } else if op == OP_BORROW_MOVE || op == OP_BORROW_USE || op == OP_BORROW_END {
+                res_id = legalize_emit_row(out, OP_TOMBSTONE, 0u32, 0u32, 0u32, TY_VOID);
+            } else {
+                // OP_ASSUME_HINT
+                if ua >= TAPE_FIRST_NODE && ua < n_nodes && (&tape.items[ua]).kind.raw() == OP_CONST &&
+                    (&tape.items[ua]).prop_1 == 0u32 && (&tape.items[ua]).prop_2 == 0u32 {
+                    res_id = legalize_emit_row(out, OP_UNREACHABLE, 0u32, 0u32, 0u32, TY_UNIT);
+                } else {
+                    res_id = legalize_emit_row(out, OP_TOMBSTONE, 0u32, 0u32, 0u32, TY_VOID);
+                }
+            }
             remap[id] = res_id;
             anchor[id] = res_id;
         } else {
