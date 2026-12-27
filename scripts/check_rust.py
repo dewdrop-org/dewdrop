@@ -150,13 +150,82 @@ def verify_negative_borrow_fixture(compiler: str, path: str):
     print(f"  [ok] negative borrow-check rejected: {Path(path).name} (exit {res.returncode})")
 
 
+def verify_cargo_6lang_interop(dew_cli: str, compiler: str, tmp: Path):
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+    cargo_inputs = [
+        "fixtures/rust/cargo_interop/main.dew",
+        "fixtures/rust/cargo_interop/caller_rs.rs",
+        "fixtures/rust/cargo_interop/caller_c.c",
+        "fixtures/rust/cargo_interop/caller_zig.zig",
+        "fixtures/rust/cargo_interop/caller_k1.k1",
+        "fixtures/rust/cargo_interop/caller_lean.lean",
+    ]
+
+    # 1. Native x86_64 release + --verify-ir + execute via `dew build`
+    exe = tmp / "cargo_6lang"
+    obj_rel = tmp / "cargo_6lang.o"
+    obj_dbg = tmp / "cargo_6lang_dbg.o"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(exe), *cargo_inputs],
+        env=env,
+    )
+    run([str(exe)], timeout=15)
+
+    # 2. --opt=release --debug-info=full .text byte-identity with Cargo crate bundled
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(obj_rel), *cargo_inputs],
+        env=env,
+    )
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--debug-info=full", "--target", "x86_64", "--os", "linux", "-o", str(obj_dbg), *cargo_inputs],
+        env=env,
+    )
+    rel_bytes = extract_text_bytes(obj_rel)
+    dbg_bytes = extract_text_bytes(obj_dbg)
+    if rel_bytes != dbg_bytes:
+        raise RuntimeError("cargo_6lang_interop: .text mismatch between --opt=release and --opt=release --debug-info=full")
+
+    # 3. Pure-Dew (0 `.rs` CLI args) auto-discovering Cargo.toml + wasm32-wasi execution under Wasmtime
+    wasm_exe = tmp / "cargo_6lang.wasm"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "wasm32-wasi", "-o", str(wasm_exe), *cargo_inputs],
+        env=env,
+    )
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+    run([wasmtime, str(wasm_exe)], timeout=15)
+
+    dew_only_exe = tmp / "cargo_dew_only"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(dew_only_exe), "fixtures/rust/cargo_interop/dew_only.dew"],
+        env=env,
+    )
+    run([str(dew_only_exe)], timeout=15)
+
+    # 4. Cross-ISA --verify-ir compile for aarch64 and riscv64
+    for arch in ("aarch64", "riscv64"):
+        obj_cross = tmp / f"cargo_6lang_{arch}.o"
+        run(
+            [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--target", arch, "--os", "linux", "-o", str(obj_cross), *cargo_inputs],
+            env=env,
+        )
+
+    print(
+        f"  [ok] cargo_6lang_interop (Cargo.toml + Cargo.lock + vendor/ -> 6 langs + pure-Dew): "
+        f"x86_64 (run + debug .text eq, {len(rel_bytes)} B) + wasm32-wasi (run) + aarch64 + riscv64"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
     ap.add_argument("--dewlink", default=str(ROOT / "build" / "dewlink"))
+    ap.add_argument("--dew", default=str(ROOT / "build" / "dew"))
     args = ap.parse_args()
 
-    print("check-rust: verifying zero-AST Rust frontend + SSA-tape borrow checker + 6-lang #repr(rust) interop...")
+    print("check-rust: verifying zero-AST Rust frontend + SSA-tape borrow checker + 6-lang #repr(rust) + Cargo interop...")
     verify_ir_dump_opcodes(args.compiler)
 
     fixtures = [
@@ -187,11 +256,12 @@ def main() -> int:
         tmp = Path(td)
         for name, inputs in fixtures:
             verify_rust_fixture(args.compiler, args.dewlink, name, inputs, tmp)
+        verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
 
     for nf in neg_fixtures:
         verify_negative_borrow_fixture(args.compiler, nf)
 
-    print("check-rust: all Rust frontend, SSA-tape borrow-checker, and 6-language #repr(rust) parity gates passed!")
+    print("check-rust: all Rust frontend, SSA-tape borrow-checker, Cargo package, and 6-language #repr(rust) parity gates passed!")
     return 0
 
 
