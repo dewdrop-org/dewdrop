@@ -7,15 +7,19 @@
 //    and never backs Zig allocators with Dewdrop's call stack or checked activation scratch slots.
 // 2. Direct Linux zero-libc syscall bridge (`zig_rt_syscall0..6`) for `std.os.linux` / `std.posix`.
 //
-// Per-allocator isolated stack header layout (64 bytes, 8-byte aligned):
-//   [+0]  base: USize        (start of usable backing stack memory)
-//   [+8]  cursor: USize      (current stack bump offset within [0, cap])
-//   [+16] cap: USize         (usable capacity in bytes)
-//   [+24] flags: U64         (bit 0: owns_mmap/slab; bit 1: track_leaks; bits 8..15: slab_idx)
-//   [+32] live_allocs: U64   (active allocation count for leak checks)
-//   [+40] live_bytes: U64    (active live byte count)
-//   [+48] last_ptr: USize    (most recent top-of-stack allocation pointer for LIFO reclaim)
-//   [+56] last_prev: USize   (cursor value immediately before `last_ptr`)
+// Per-allocator isolated stack header layout:
+//   [+0]  base: USize           (start of usable backing memory in ACTIVE chunk)
+//   [+8]  cursor: USize         (current stack bump offset within [0, cap] in ACTIVE chunk)
+//   [+16] cap: USize            (usable capacity in bytes of ACTIVE chunk)
+//   [+24] flags: U64            (bit 0: owns_mmap/slab; bit 1: track_leaks)
+//   [+32] live_allocs: U64      (active allocation count for leak checks)
+//   [+40] live_bytes: U64       (active live byte count)
+//   [+48] last_ptr: USize       (most recent top-of-stack allocation pointer for LIFO reclaim)
+//   [+56] last_prev: USize      (cursor value immediately before `last_ptr`)
+// Owned allocators (`flags & ZRT_FLAG_OWNS_REGION != 0`) extend the header to 96 bytes:
+//   [+64] first_cap: U64        (usable capacity of the initial chunk for `reset`/`destroy`)
+//   [+72] extra_chunks: USize   (linked list of chained `mmap` chunks: `[+0] next`, `[+8] total_bytes`)
+//   [+80] next_chunk_bytes: U64 (geometric growth chunk size; scales smoothly past 1 GiB+)
 
 #feature(os == "linux")
 extern "rt" {
@@ -32,7 +36,9 @@ extern "rt" {
 }
 
 local const ZRT_HDR_BYTES: U64 = 64u64
-local const ZRT_DEFAULT_STACK_BYTES: U64 = 67108864u64 // 64 MiB virtual (demand-paged on Linux)
+local const ZRT_OWNED_HDR_BYTES: U64 = 96u64
+local const ZRT_DEFAULT_STACK_BYTES: U64 = 4194304u64     // 4 MiB initial virtual chunk; chains smoothly past 1 GiB+
+local const ZRT_MAX_AUTO_CHUNK: U64 = 1073741824u64       // Auto-doubling caps at 1 GiB/chunk (larger single allocs still allowed)
 local const ZRT_FLAG_OWNS_REGION: U64 = 1u64
 local const ZRT_FLAG_TRACK_LEAKS: U64 = 2u64
 
@@ -229,13 +235,74 @@ local fn zrt_region_release(region: USize, _total_bytes: U64) -> Unit {
     }
 }
 
+local fn zrt_page_align(n: U64) -> U64 {
+    returns(r => r >= 4096u64)
+    if n < 4096u64 { return 4096u64; }
+    if n > 0xFFFF_FFFF_FFFF_F000u64 { return 0xFFFF_FFFF_FFFF_F000u64; }
+    let aligned = ((n + 4095u64) >> 12u64) << 12u64;
+    if aligned < 4096u64 { 4096u64 } else { aligned }
+}
+
 local fn zrt_default_region_cap(cap_bytes: U64) -> U64 {
     returns(r => r >= 4096u64)
     if sizeof::<USize>() == 4usize { return 65536u64; }
-    if cap_bytes == 0u64 || cap_bytes > 0x7FFF_FFFF_0000_0000u64 { return ZRT_DEFAULT_STACK_BYTES; }
-    if cap_bytes < 4096u64 { return 4096u64; }
-    let aligned = ((cap_bytes + 4095u64) >> 12u64) << 12u64;
-    if aligned < 4096u64 { 4096u64 } else { aligned }
+    if cap_bytes == 0u64 { return ZRT_DEFAULT_STACK_BYTES; }
+    zrt_page_align(cap_bytes)
+}
+
+local fn zrt_chain_new_chunk(alloc_hdr: USize, nbytes: U64, align: U64) -> Bool {
+    if alloc_hdr == 0usize || sizeof::<USize>() == 4usize { return false; }
+    if nbytes > 0x7FFF_FFFF_FFFF_0000u64 || align > 65536u64 { return false; }
+    let min_req = nbytes + align + 16u64;
+    let next_sz = unsafe { raw_read::<U64>(alloc_hdr + 80usize) };
+    let base_sz = if next_sz < ZRT_DEFAULT_STACK_BYTES { ZRT_DEFAULT_STACK_BYTES } else { next_sz };
+    let req_aligned = zrt_page_align(min_req);
+    let chunk_sz = if req_aligned > base_sz { req_aligned } else { base_sz };
+    let chunk = zrt_region_acquire(chunk_sz);
+    if chunk == 0usize {
+        prove chunk == 0usize
+        return false;
+    }
+    let old_extra = unsafe { raw_read::<USize>(alloc_hdr + 72usize) };
+    let grown_next = if chunk_sz >= ZRT_MAX_AUTO_CHUNK {
+        ZRT_MAX_AUTO_CHUNK
+    } else if chunk_sz * 2u64 > ZRT_MAX_AUTO_CHUNK {
+        ZRT_MAX_AUTO_CHUNK
+    } else {
+        chunk_sz * 2u64
+    };
+    let usable = if chunk_sz > 16u64 { chunk_sz - 16u64 } else { 0u64 };
+    unsafe {
+        raw_write::<USize>(chunk, old_extra);
+        raw_write::<U64>(chunk + 8usize, chunk_sz);
+        raw_write::<USize>(alloc_hdr, chunk + 16usize);
+        raw_write::<USize>(alloc_hdr + 8usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 16usize, zrt_usize_from_u64(usable));
+        raw_write::<USize>(alloc_hdr + 48usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 56usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 72usize, chunk);
+        raw_write::<U64>(alloc_hdr + 80usize, grown_next);
+    }
+    true
+}
+
+local fn zrt_release_extra_chunks(alloc_hdr: USize) -> Unit {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return;
+    }
+    var ch = unsafe { raw_read::<USize>(alloc_hdr + 72usize) };
+    var steps = 0u32;
+    while ch != 0usize && steps < 65536u32 {
+        invariant steps <= 65536u32
+        decreases 65536u32 - steps
+        let nxt = unsafe { raw_read::<USize>(ch) };
+        let sz = unsafe { raw_read::<U64>(ch + 8usize) };
+        zrt_region_release(ch, sz);
+        ch = nxt;
+        steps = steps + 1u32;
+    }
+    unsafe { raw_write::<USize>(alloc_hdr + 72usize, 0usize); }
 }
 
 // ============================================================================
@@ -267,9 +334,22 @@ pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
         prove region == 0usize
         return 0usize;
     }
-    let usable = if total > ZRT_HDR_BYTES { total - ZRT_HDR_BYTES } else { 0u64 };
+    let usable = if total > ZRT_OWNED_HDR_BYTES { total - ZRT_OWNED_HDR_BYTES } else { 0u64 };
     let flags = ZRT_FLAG_OWNS_REGION | (if track_leaks != 0u32 { ZRT_FLAG_TRACK_LEAKS } else { 0u64 });
-    zrt_write_hdr(region, region + zrt_usize_from_u64(ZRT_HDR_BYTES), usable, flags);
+    let init_next = if total < ZRT_DEFAULT_STACK_BYTES {
+        ZRT_DEFAULT_STACK_BYTES
+    } else if total > ZRT_MAX_AUTO_CHUNK {
+        ZRT_MAX_AUTO_CHUNK
+    } else {
+        total
+    };
+    zrt_write_hdr(region, region + zrt_usize_from_u64(ZRT_OWNED_HDR_BYTES), usable, flags);
+    unsafe {
+        raw_write::<U64>(region + 64usize, usable);
+        raw_write::<USize>(region + 72usize, 0usize);
+        raw_write::<U64>(region + 80usize, init_next);
+        raw_write::<U64>(region + 88usize, 0u64);
+    }
     region
 }
 
@@ -305,25 +385,37 @@ pub fn zig_rt_page_size() -> U64 {
 }
 
 // Allocate `nbytes` aligned to `1 << log2_align` strictly from `alloc_hdr`'s own isolated stack.
+// Owned Linux allocators dynamically chain new `mmap` chunks on demand (scaling past 1 GiB+).
 // Supports up to 64 KiB (`log2_align <= 16`) alignment; returns 0 on OOM.
 pub fn zig_rt_alloc_raw(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize {
     if alloc_hdr == 0usize {
         prove alloc_hdr == 0usize
         return 0usize;
     }
-    let base = unsafe { raw_read::<USize>(alloc_hdr) };
-    let cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
-    let cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
     let shift = if log2_align > 16u32 { 16u32 } else { log2_align };
     let align = 1u64 << u64_from_u32(shift);
     let mask = align - 1u64;
-    let base_u = zrt_u64_from_usize(base);
-    let abs_cur = base_u + cur;
-    let abs_aligned = (abs_cur + mask) & (0u64 - align);
-    let pad = abs_aligned - abs_cur;
-    if cur > cap || pad > cap - cur { return 0usize; }
+    var base = unsafe { raw_read::<USize>(alloc_hdr) };
+    var cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
+    var cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
+    var base_u = zrt_u64_from_usize(base);
+    var abs_cur = base_u + cur;
+    var abs_aligned = (abs_cur + mask) & (0u64 - align);
+    var pad = abs_aligned - abs_cur;
+    if cur > cap || pad > cap - cur || nbytes > cap - (cur + pad) {
+        let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
+        if (flags & ZRT_FLAG_OWNS_REGION) == 0u64 { return 0usize; }
+        if !zrt_chain_new_chunk(alloc_hdr, nbytes, align) { return 0usize; }
+        base = unsafe { raw_read::<USize>(alloc_hdr) };
+        cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
+        cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
+        base_u = zrt_u64_from_usize(base);
+        abs_cur = base_u + cur;
+        abs_aligned = (abs_cur + mask) & (0u64 - align);
+        pad = abs_aligned - abs_cur;
+        if cur > cap || pad > cap - cur || nbytes > cap - (cur + pad) { return 0usize; }
+    }
     let start = cur + pad;
-    if nbytes > cap - start { return 0usize; }
     let next = start + nbytes;
     let ptr = base + zrt_usize_from_u64(start);
     let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
@@ -370,14 +462,14 @@ pub fn zig_rt_alloc_resize(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: 
 
 local fn zrt_memcpy(dst: USize, src: USize, nbytes: U64) -> Unit {
     if dst == 0usize || src == 0usize || nbytes == 0u64 { return; }
-    let max_n = if nbytes > 0x7FFF_FFFFu64 { 0x7FFF_FFFFu32 } else { u32_low(nbytes) };
-    var i = 0u32;
-    while i < max_n {
-        invariant i <= max_n
-        decreases max_n - i
-        let b = unsafe { raw_read::<U8>(src + usize_from_u32(i)) };
-        unsafe { raw_write::<U8>(dst + usize_from_u32(i), b); }
-        i = i + 1u32;
+    var i = 0u64;
+    while i < nbytes {
+        invariant i <= nbytes
+        decreases nbytes - i
+        let off = zrt_usize_from_u64(i);
+        let b = unsafe { raw_read::<U8>(src + off) };
+        unsafe { raw_write::<U8>(dst + off, b); }
+        i = i + 1u64;
     }
 }
 
@@ -422,10 +514,28 @@ pub fn zig_rt_alloc_free(alloc_hdr: USize, ptr: USize, old_len: U64) -> Unit {
 }
 
 // Reset an allocator's isolated stack cursor back to 0 (e.g. `ArenaAllocator.reset`, `FixedBufferAllocator.reset`).
+// Releases any extra chained `mmap` chunks back to the OS cleanly.
 pub fn zig_rt_alloc_reset(alloc_hdr: USize) -> Unit {
     if alloc_hdr == 0usize {
         prove alloc_hdr == 0usize
         return;
+    }
+    let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
+    if (flags & ZRT_FLAG_OWNS_REGION) != 0u64 {
+        zrt_release_extra_chunks(alloc_hdr);
+        let first_cap = unsafe { raw_read::<U64>(alloc_hdr + 64usize) };
+        let init_next = if first_cap + ZRT_OWNED_HDR_BYTES < ZRT_DEFAULT_STACK_BYTES {
+            ZRT_DEFAULT_STACK_BYTES
+        } else if first_cap + ZRT_OWNED_HDR_BYTES > ZRT_MAX_AUTO_CHUNK {
+            ZRT_MAX_AUTO_CHUNK
+        } else {
+            first_cap + ZRT_OWNED_HDR_BYTES
+        };
+        unsafe {
+            raw_write::<USize>(alloc_hdr, alloc_hdr + zrt_usize_from_u64(ZRT_OWNED_HDR_BYTES));
+            raw_write::<USize>(alloc_hdr + 16usize, zrt_usize_from_u64(first_cap));
+            raw_write::<U64>(alloc_hdr + 80usize, init_next);
+        }
     }
     unsafe {
         raw_write::<USize>(alloc_hdr + 8usize, 0usize);
@@ -437,17 +547,18 @@ pub fn zig_rt_alloc_reset(alloc_hdr: USize) -> Unit {
 }
 
 // Destroy an allocator, returning its remaining `live_allocs` count (0 = no leaks)
-// and releasing its dedicated isolated stack region back to the OS (`munmap`) if owned.
+// and releasing its dedicated isolated stack region and all chained chunks back to the OS (`munmap`).
 pub fn zig_rt_alloc_destroy(alloc_hdr: USize) -> U64 {
     if alloc_hdr == 0usize {
         prove alloc_hdr == 0usize
         return 0u64;
     }
-    let cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
     let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
     let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
     if (flags & ZRT_FLAG_OWNS_REGION) != 0u64 {
-        zrt_region_release(alloc_hdr, cap + ZRT_HDR_BYTES);
+        zrt_release_extra_chunks(alloc_hdr);
+        let first_cap = unsafe { raw_read::<U64>(alloc_hdr + 64usize) };
+        zrt_region_release(alloc_hdr, first_cap + ZRT_OWNED_HDR_BYTES);
     }
     live_a
 }

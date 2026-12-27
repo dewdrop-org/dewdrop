@@ -1,6 +1,12 @@
 // Standalone runtime support helpers for the K1 frontend (`println`, `print`, `std/time`).
 // Zero dependencies on other stdlib modules; links on-demand `ds_writer_*` and `ds_monotonic_nanos`.
 
+#feature(os == "linux")
+extern "rt" {
+    fn k1_rt_sys5(nr: I64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> I64 = "dd_os_linux_syscall5"
+    fn k1_rt_sys6(nr: I64, args: USize) -> I64 = "dd_os_linux_syscall6"
+}
+
 extern "rt" {
     fn k1_ds_writer_init(w: &Array<U64>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_writer_init"
     fn k1_ds_writer_flush(w: &Array<U64>) -> I32 = "ds_writer_flush"
@@ -140,9 +146,38 @@ pub fn k1_rt_print_nl() -> Unit {
 // ============================================================================
 // Cross-ISA Bump Allocator & Raw-Byte String Runtime (`{ data: ptr, len: size }`)
 // ============================================================================
+// On Linux, `k1_rt_alloc` and `k1_platform_mem_reserve` are backed by lazy chained
+// `mmap` chunks (zero upfront static `.bss` footprint, scales past 1 GiB+).
+// On non-Linux (WASI / portable), uses a compact 16 MiB static fallback buffer.
 
-local const K1_RT_HEAP_BYTES: U32 = 100663296u32
-static mut K1_RT_HEAP: [U8; 100663296] = zeroed
+#feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
+local const K1_RT_SYS_MMAP: I64 = 9i64
+#feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
+local const K1_RT_SYS_MUNMAP: I64 = 11i64
+
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16" || target == "riscv64" || target == "riscv64-fp16"))
+local const K1_RT_SYS_MMAP: I64 = 222i64
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16" || target == "riscv64" || target == "riscv64-fp16"))
+local const K1_RT_SYS_MUNMAP: I64 = 215i64
+
+#feature(os == "linux")
+local const K1_RT_INIT_CHUNK_BYTES: U64 = 4194304u64
+#feature(os == "linux")
+local const K1_RT_MAX_AUTO_CHUNK: U64 = 1073741824u64
+#feature(os == "linux")
+local static mut K1_RT_MMAP_BASE: USize = 0usize
+#feature(os == "linux")
+local static mut K1_RT_MMAP_POS: U64 = 0u64
+#feature(os == "linux")
+local static mut K1_RT_MMAP_CAP: U64 = 0u64
+#feature(os == "linux")
+local static mut K1_RT_MMAP_NEXT: U64 = 4194304u64
+
+#feature(os != "linux")
+local const K1_RT_HEAP_BYTES: U32 = 16777216u32
+#feature(os != "linux")
+static mut K1_RT_HEAP: [U8; 16777216] = zeroed
+#feature(os != "linux")
 static mut K1_RT_HEAP_POS: U32 = 0u32
 
 local const K1_RT_GLOBALS_BYTES: U32 = 1048576u32
@@ -162,6 +197,96 @@ local fn k1_rt_usize_from_u32(v: U32) -> USize {
     usize_from_u32(v)
 }
 
+#feature(os == "linux")
+local fn k1_rt_page_align(n: U64) -> U64 {
+    returns(r => r >= 4096u64)
+    if n < 4096u64 { return 4096u64; }
+    if n > 0xFFFF_FFFF_FFFF_F000u64 { return 0xFFFF_FFFF_FFFF_F000u64; }
+    let aligned = ((n + 4095u64) >> 12u64) << 12u64;
+    if aligned < 4096u64 { 4096u64 } else { aligned }
+}
+
+#feature(os == "linux")
+local fn k1_rt_linux_mmap(total_bytes: U64) -> USize {
+    let raw = k1_rt_page_align(total_bytes);
+    let req = if raw < 4096u64 { 4096u64 } else { raw };
+    prove req >= 4096u64
+    var args: [U64; 6] = zeroed;
+    let ap = addr_of_mut(args);
+    unsafe {
+        raw_write::<U64>(ap, 0u64);
+        raw_write::<U64>(ap + 8usize, req);
+        raw_write::<U64>(ap + 16usize, 3u64);
+        raw_write::<U64>(ap + 24usize, 0x22u64);
+        raw_write::<U64>(ap + 32usize, 0xFFFF_FFFF_FFFF_FFFFu64);
+        raw_write::<U64>(ap + 40usize, 0u64);
+    }
+    let res = k1_rt_sys6(K1_RT_SYS_MMAP, ap);
+    if res < 0i64 && res >= -4095i64 { return 0usize; }
+    usize_from_u64_trunc(reinterpret::<U64>(res))
+}
+
+#feature(os == "linux")
+local fn k1_rt_linux_munmap(base: USize, total_bytes: U64) -> Unit {
+    if base == 0usize {
+        prove base == 0usize
+        return;
+    }
+    if total_bytes == 0u64 { return; }
+    let req = k1_rt_page_align(total_bytes);
+    let _ = k1_rt_sys5(K1_RT_SYS_MUNMAP, u64_from_usize(base), req, 0u64, 0u64, 0u64);
+}
+
+#feature(os == "linux")
+pub fn k1_rt_alloc(size: I64, align: I64) -> USize {
+    let req_i = if size <= 0i64 { 1i64 } else { size };
+    let req = reinterpret::<U64>(req_i);
+    var al = if align <= 1i64 { 1u64 } else if align > 4096i64 { 4096u64 } else { reinterpret::<U64>(align) };
+    if (al & (al - 1u64)) != 0u64 { al = 8u64; }
+    let mask = al - 1u64;
+    let base_ptr = addr_of_mut(K1_RT_MMAP_BASE);
+    let pos_ptr = addr_of_mut(K1_RT_MMAP_POS);
+    let cap_ptr = addr_of_mut(K1_RT_MMAP_CAP);
+    let nxt_ptr = addr_of_mut(K1_RT_MMAP_NEXT);
+    var base = unsafe { raw_read::<USize>(base_ptr) };
+    var cur = unsafe { raw_read::<U64>(pos_ptr) };
+    var cap = unsafe { raw_read::<U64>(cap_ptr) };
+    var aligned = if cur <= 0xFFFF_FFFF_FFFF_F000u64 { (cur + mask) & (0u64 - al) } else { cur };
+    if base == 0usize || aligned > cap || cap - aligned < req {
+        let next_sz = unsafe { raw_read::<U64>(nxt_ptr) };
+        let auto_sz = if next_sz < K1_RT_INIT_CHUNK_BYTES { K1_RT_INIT_CHUNK_BYTES } else { next_sz };
+        // Dedicated `mmap` for single allocations larger than half the chunk size (including > 1 GiB).
+        if req >= (auto_sz >> 1u64) {
+            let mreq = if req < 4096u64 { 4096u64 } else { req };
+            prove mreq >= 4096u64
+            return k1_rt_linux_mmap(mreq);
+        }
+        let fresh = k1_rt_linux_mmap(auto_sz);
+        if fresh == 0usize { return 0usize; }
+        let grown = if auto_sz >= K1_RT_MAX_AUTO_CHUNK {
+            K1_RT_MAX_AUTO_CHUNK
+        } else if auto_sz * 2u64 > K1_RT_MAX_AUTO_CHUNK {
+            K1_RT_MAX_AUTO_CHUNK
+        } else {
+            auto_sz * 2u64
+        };
+        unsafe {
+            raw_write::<USize>(base_ptr, fresh);
+            raw_write::<U64>(pos_ptr, 0u64);
+            raw_write::<U64>(cap_ptr, auto_sz);
+            raw_write::<U64>(nxt_ptr, grown);
+        }
+        base = fresh;
+        cur = 0u64;
+        cap = auto_sz;
+        aligned = 0u64;
+    }
+    let next = aligned + req;
+    unsafe { raw_write::<U64>(pos_ptr, next); }
+    base + usize_from_u64_trunc(aligned)
+}
+
+#feature(os != "linux")
 pub fn k1_rt_alloc(size: I64, align: I64) -> USize {
     let req_i = if size <= 0i64 { 1i64 } else { size };
     if req_i > 2097152i64 { return 0usize; }
@@ -522,8 +647,35 @@ pub fn k1_rt_list_grow(lp: USize, esz: I64, eal: I64) -> USize {
     data + k1_rt_usize_from_u32(u32_low(reinterpret::<U64>(off_i)))
 }
 
+#feature(os == "linux")
+pub fn k1_platform_mem_reserve(min_size: I64) -> USize {
+    let raw = if min_size <= 0i64 { 4096u64 } else { reinterpret::<U64>(min_size) };
+    let req = if raw < 4096u64 { 4096u64 } else { raw };
+    prove req >= 4096u64
+    k1_rt_linux_mmap(req)
+}
+
+#feature(os == "linux")
+pub fn k1_platform_mem_commit(base: USize, len: I64) -> Unit {
+    prove base >= 0usize
+    let _ = base;
+    let _ = len;
+}
+
+#feature(os == "linux")
+pub fn k1_platform_mem_release(base: USize, len: I64) -> Unit {
+    if base == 0usize {
+        prove base == 0usize
+        return;
+    }
+    if len <= 0i64 { return; }
+    k1_rt_linux_munmap(base, reinterpret::<U64>(len));
+}
+
+#feature(os != "linux")
 local static mut K1_RT_MEM_FREE: USize = 0usize
 
+#feature(os != "linux")
 local fn k1_rt_zero_qwords(base: USize, nbytes: I64) -> Unit {
     if base == 0usize || nbytes <= 0i64 || nbytes > 1048576i64 { return; }
     let words = u32_low(reinterpret::<U64>(nbytes)) >> 3u32;
@@ -536,6 +688,7 @@ local fn k1_rt_zero_qwords(base: USize, nbytes: I64) -> Unit {
     }
 }
 
+#feature(os != "linux")
 pub fn k1_platform_mem_reserve(min_size: I64) -> USize {
     let raw_eff = if min_size <= 0i64 { 16i64 } else if min_size > 1048576i64 { 1048576i64 } else { min_size };
     let eff = (raw_eff + 15i64) & (0i64 - 16i64);
@@ -579,12 +732,14 @@ pub fn k1_platform_mem_reserve(min_size: I64) -> USize {
     hdr + 16usize
 }
 
+#feature(os != "linux")
 pub fn k1_platform_mem_commit(base: USize, len: I64) -> Unit {
     prove base >= 0usize
     let _ = base;
     let _ = len;
 }
 
+#feature(os != "linux")
 pub fn k1_platform_mem_release(base: USize, len: I64) -> Unit {
     let _ = len;
     let heap_lo = addr_of_mut(K1_RT_HEAP) + 16usize;
@@ -605,7 +760,7 @@ pub fn k1_platform_mem_release(base: USize, len: I64) -> Unit {
 
 pub fn k1_platform_heap_alloc(sz: I64) -> USize {
     let req = if sz < 0i64 { 0i64 } else { sz };
-    if req > 1048500i64 { return 0usize; }
+    if req > 0x7FFF_FFFF_FFFF_0000i64 { return 0usize; }
     let hdr = k1_rt_alloc(req + 16i64, 16i64);
     if hdr == 0usize { return 0usize; }
     prove hdr != 0usize
@@ -619,16 +774,16 @@ pub fn k1_platform_heap_realloc(old_ptr: USize, new_size: I64) -> USize {
     if np == 0usize { return 0usize; }
     let old_sz = unsafe { raw_read::<I64>(old_ptr - 16usize) };
     let copy_i = if old_sz < new_size { old_sz } else { new_size };
-    if copy_i > 0i64 && copy_i <= 1048500i64 {
-        let n = u32_low(reinterpret::<U64>(copy_i));
-        var i = 0u32;
+    if copy_i > 0i64 {
+        let n = reinterpret::<U64>(copy_i);
+        var i = 0u64;
         while i < n {
             invariant i <= n
             decreases n - i
-            let off = k1_rt_usize_from_u32(i);
+            let off = usize_from_u64_trunc(i);
             let b = unsafe { raw_read::<U8>(old_ptr + off) };
             unsafe { raw_write::<U8>(np + off, b); }
-            i = i + 1u32;
+            i = i + 1u64;
         }
     }
     np
