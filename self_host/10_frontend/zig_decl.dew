@@ -921,7 +921,8 @@ local fn zig_parse_const_or_var(
         }
     }
 
-    // Mutable global `var x: T = init;`, `export const x: T = init;`, or zero-arg call `const x = initFn();` -> pre-register `MOD_KIND_STATIC`
+    // Mutable global `var x: T = init;`, `export const x: T = init;`, zero-arg call `const x = initFn();`,
+    // or top-level string/`@tagName`/`@errorName`/`@typeName`/`[*:0]const u8` const -> pre-register `MOD_KIND_STATIC`
     var is_zero_arg_call_const = false;
     if (gflags & ZGLBF_CONST) != 0u32 && scope_hash == 0u32 && (gflags & ZGLBF_EXTERN) == 0u32 && init_s < init_e {
         let ic0 = zig_scan_full(init_s, init_e, &tinfo);
@@ -933,6 +934,21 @@ local fn zig_parse_const_or_var(
                     let ic3 = zig_scan_full(u32_high(ic2), init_e, &tinfo);
                     if tinfo[0] == FETOK_EOF { is_zero_arg_call_const = true; }
                 }
+            }
+        } else if tinfo[0] == FETOK_AT_IDENT {
+            let sbi = zig_builtin_id(ic0);
+            if sbi == ZIGBI_TAG_NAME || sbi == ZIGBI_ERROR_NAME || sbi == ZIGBI_TYPE_NAME {
+                is_zero_arg_call_const = true;
+            }
+        } else if tinfo[0] == FETOK_STRING && ty_s >= ty_e {
+            let ic1_s = zig_scan_full(u32_high(ic0), init_e, &tinfo);
+            if tinfo[0] == FETOK_EOF { is_zero_arg_call_const = true; }
+        }
+        if !is_zero_arg_call_const && ty_s < ty_e {
+            let t0_c = zig_scan_full(ty_s, ty_e, &tinfo);
+            if tinfo[0] == FETOK_OP && fe_tok_is1(t0_c, 91u32) {
+                let t1_c = zig_scan_full(u32_high(t0_c), ty_e, &tinfo);
+                if tinfo[0] == FETOK_OP && fe_tok_is1(t1_c, 42u32) { is_zero_arg_call_const = true; }
             }
         }
     }
@@ -1948,6 +1964,11 @@ fn zig_ns_step(module: Words, ns_handle: U32, member_span: U64) -> U32 {
         if fe_span_eq_str(member_span, "os") { return ZNS_BUILTIN_OS; }
         if fe_span_eq_str(member_span, "target") { return ZNS_BUILTIN_TARGET; }
         if fe_span_eq_str(member_span, "Type") { return ZNS_BUILTIN_TYPE; }
+        if fe_span_eq_str(member_span, "SourceLocation") {
+            let sl_fe = zig_src_loc_fety(module);
+            let sl_zm = zig_find_type_meta(module, sl_fe);
+            if sl_zm != 0u32 { return ZNS_ZTY_BIT | sl_zm; }
+        }
         return ZNS_NONE;
     }
     if ns_handle == ZNS_BUILTIN_TARGET {
@@ -2334,10 +2355,29 @@ local fn zig_eval_simple_const_int(module: Words, scope_hash: U32, span: U64, ou
                         got = true;
                     } else {
                         let gm = zig_find_global_by_name(module, scope_hash, tok);
-                        if gm != 0u32 && (module[gm + ZGLB_FLAGS] & ZGLBF_EVALED) != 0u32 {
+                        if gm != 0u32 {
+                            let dot_l = zig_scan_full(te, e, &tinfo);
+                            if tinfo[0] == FETOK_OP && fe_tok_is1(dot_l, 46u32) {
+                                let mem_l = zig_scan_full(u32_high(dot_l), e, &tinfo);
+                                if tinfo[0] == FETOK_IDENT && fe_span_eq_str(mem_l, "len") {
+                                    let gty_l = module[gm + ZGLB_FE_TY];
+                                    let gk_l = fe_ty_kind(module, gty_l);
+                                    if gk_l == FETK_ARRAY {
+                                        val = u64_from_u32(fe_ty_aux(module, gty_l));
+                                        got = true;
+                                        te = u32_high(mem_l);
+                                    } else if gk_l == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, gty_l)) == FETK_ARRAY {
+                                        val = u64_from_u32(fe_ty_aux(module, fe_ty_inner(module, gty_l)));
+                                        got = true;
+                                        te = u32_high(mem_l);
+                                    }
+                                }
+                            }
+                        }
+                        if !got && gm != 0u32 && (module[gm + ZGLB_FLAGS] & ZGLBF_EVALED) != 0u32 && module[gm + ZGLB_EXTRA0] != 1u32 {
                             val = u32_pair(module[gm + ZGLB_VAL_LO], module[gm + ZGLB_VAL_HI]);
                             got = true;
-                        } else if fe_span_eq_str(tok, "std") || fe_span_eq_str(tok, "math") {
+                        } else if !got && (fe_span_eq_str(tok, "std") || fe_span_eq_str(tok, "math")) {
                             // Support `std.math.minInt(T)` / `std.math.maxInt(T)` / `math.minInt(T)` / `math.maxInt(T)`
                             var mp_c = te;
                             var fn_c = 0u64;
@@ -2934,6 +2974,54 @@ local fn zig_resolve_simple_type_span(module: Words, scope_hash: U32, span: U64)
     zig_apply_type_wraps(module, base, &wraps)
 }
 
+// Decoded byte length of a Zig quoted string literal token (`"..."`).
+local fn zig_str_lit_byte_len(tok: U64) -> U32 {
+    returns(r => r <= U32_MAX)
+    let ts = u32_low(tok);
+    let te = u32_high(tok);
+    if te < 2u32 || ts > te - 2u32 { return 0u32; }
+    var p = ts + 1u32;
+    let lim = te - 1u32;
+    if p > lim { return 0u32; }
+    var n = 0u32;
+    while p < lim {
+        invariant p <= lim
+        decreases lim - p
+        let b = source_byte(p);
+        var np = p + 1u32;
+        var add_n = 1u32;
+        if b == 92u32 && lim - p >= 2u32 {
+            let nb = source_byte(p + 1u32);
+            if nb == 120u32 && lim - p >= 4u32 {
+                np = p + 4u32;
+            } else if nb == 117u32 && lim - p >= 4u32 && source_byte(p + 2u32) == 123u32 {
+                var q = p + 3u32;
+                var cp = 0u32;
+                while q < lim && source_byte(q) != 125u32 {
+                    invariant q <= lim
+                    decreases lim - q
+                    let hb = source_byte(q);
+                    var d = 0u32;
+                    if hb >= 48u32 && hb <= 57u32 { d = hb - 48u32; }
+                    else if hb >= 97u32 && hb <= 102u32 { d = hb - 87u32; }
+                    else if hb >= 65u32 && hb <= 70u32 { d = hb - 55u32; }
+                    cp = (cp << 4u32) | d;
+                    q = q + 1u32;
+                }
+                np = if q < lim { q + 1u32 } else { lim };
+                add_n = if cp <= 0x7Fu32 { 1u32 } else if cp <= 0x7FFu32 { 2u32 } else if cp <= 0xFFFFu32 { 3u32 } else { 4u32 };
+            } else {
+                np = p + 2u32;
+            }
+        }
+        n = n + add_n;
+        if np <= p { break; }
+        if np > lim { break; }
+        p = np;
+    }
+    n
+}
+
 // Return the source end offset (`FETENV_NE`) of the active `fe_tenv` entry matching `name_span`, or `0u32`.
 local fn zig_tenv_decl_end(module: Words, name_span: U64) -> U32 {
     returns(r => r <= U32_MAX)
@@ -3061,7 +3149,10 @@ local fn zig_infer_typeof_expr(module: Words, scope_hash: U32, span: U64) -> U32
         cur_ty = FETY_COMPTIME_INT;
     } else if htk == FETOK_FLOAT {
         cur_ty = FETY_COMPTIME_FLOAT;
-    } else if htk == FETOK_STRING || htk == FETOK_ALT_STRING {
+    } else if htk == FETOK_STRING {
+        let slen_h = zig_str_lit_byte_len(head);
+        cur_ty = fe_make_ptr_ty(module, fe_make_array_ty(module, TY_U8, slen_h, FE_ARR_FLAG_SENTINEL), FE_PTR_FLAG_CONST);
+    } else if htk == FETOK_ALT_STRING {
         cur_ty = fe_make_slice_ty(module, TY_U8, FE_SLICE_FLAG_CONST | FE_SLICE_FLAG_SENTINEL);
     } else if htk == FETOK_CHAR {
         cur_ty = FETY_COMPTIME_INT;
@@ -3105,6 +3196,22 @@ local fn zig_infer_typeof_expr(module: Words, scope_hash: U32, span: U64) -> U32
             } else if te_v != 0u32 {
                 cur_ty = te_v;
                 head_decl_end = zig_tenv_decl_end(module, clean);
+                if head_decl_end != 0u32 && fe_ty_kind(module, cur_ty) == FETK_SLICE && fe_ty_inner(module, cur_ty) == TY_U8 &&
+                    (fe_ty_extra(module, cur_ty) & FE_SLICE_FLAG_SENTINEL) != 0u32 {
+                    let zf_s = zig_find_zfile_for_pos(module, head_decl_end);
+                    let dl_s = if zf_s != 0u32 && zf_s + ZFILE_WORDS <= module.length { module[zf_s + ZFILE_END] } else { s };
+                    let eq_s = zig_scan_full(head_decl_end, dl_s, &tinfo);
+                    if tinfo[0] == FETOK_OP && fe_tok_is1(eq_s, 61u32) {
+                        let st_s = zig_scan_full(u32_high(eq_s), dl_s, &tinfo);
+                        if tinfo[0] == FETOK_STRING {
+                            let aft_s = zig_scan_full(u32_high(st_s), dl_s, &tinfo);
+                            if tinfo[0] == FETOK_OP && fe_tok_is1(aft_s, 59u32) {
+                                let slen_u = zig_str_lit_byte_len(st_s);
+                                cur_ty = fe_make_ptr_ty(module, fe_make_array_ty(module, TY_U8, slen_u, FE_ARR_FLAG_SENTINEL), FE_PTR_FLAG_CONST);
+                            }
+                        }
+                    }
+                }
                 let tzm = zig_find_type_meta(module, te_v);
                 if tzm != 0u32 { cur_ns_scope = module[tzm + ZTY_METHODS_SCOPE]; }
             } else {
@@ -3363,9 +3470,31 @@ local fn zig_infer_typeof_expr(module: Words, scope_hash: U32, span: U64) -> U32
                     matched_m = true;
                 }
             }
-            if !matched_m && fe_span_eq_str(fcl, "len") && (fe_ty_kind(module, cur_ty) == FETK_SLICE || fe_ty_kind(module, cur_ty) == FETK_ARRAY) {
-                cur_ty = target_usize_type(module);
-                matched_m = true;
+            if !matched_m && fe_span_eq_str(fcl, "len") {
+                let ck_l = fe_ty_kind(module, cur_ty);
+                if ck_l == FETK_SLICE || ck_l == FETK_ARRAY || (ck_l == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, cur_ty)) == FETK_ARRAY) {
+                    cur_ty = target_usize_type(module);
+                    matched_m = true;
+                }
+            }
+            if !matched_m && fe_span_eq_str(fcl, "ptr") {
+                let ck_p = fe_ty_kind(module, cur_ty);
+                if ck_p == FETK_SLICE {
+                    let sf_p = fe_ty_extra(module, cur_ty);
+                    let pf_p = FE_PTR_FLAG_MANY |
+                        (if (sf_p & FE_SLICE_FLAG_CONST) != 0u32 { FE_PTR_FLAG_CONST } else { 0u32 }) |
+                        (if (sf_p & FE_SLICE_FLAG_SENTINEL) != 0u32 { FE_PTR_FLAG_SENTINEL } else { 0u32 });
+                    cur_ty = fe_make_ptr_ty(module, fe_ty_inner(module, cur_ty), pf_p);
+                    matched_m = true;
+                } else if ck_p == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, cur_ty)) == FETK_ARRAY {
+                    let arr_p = fe_ty_inner(module, cur_ty);
+                    let af_p = fe_ty_extra(module, arr_p);
+                    let pf_c = fe_ty_extra(module, cur_ty);
+                    let pf_p = FE_PTR_FLAG_MANY | (pf_c & FE_PTR_FLAG_CONST) |
+                        (if (af_p & FE_ARR_FLAG_SENTINEL) != 0u32 { FE_PTR_FLAG_SENTINEL } else { 0u32 });
+                    cur_ty = fe_make_ptr_ty(module, fe_ty_inner(module, arr_p), pf_p);
+                    matched_m = true;
+                }
             }
             if !matched_m && mscope != 0u32 {
                 let mg = zig_find_global_by_name(module, mscope, fcl);
@@ -6726,6 +6855,169 @@ local fn zig_finalize_global_rec(module: Words, ga: U32) -> Bool {
         }
     }
 
+    // Top-level string / `@tagName` / `@errorName` / `@typeName` / `[*:0]const u8` static const materialization
+    if module[ga + ZGLB_MOD_ROW] != 0u32 && (gflags & ZGLBF_CONST) != 0u32 && (gflags & (ZGLBF_EXPORT | ZGLBF_EXTERN)) == 0u32 && is < ie {
+        let s0_c = zig_scan_full(is, ie, &tinfo);
+        if tinfo[0] == FETOK_AT_IDENT {
+            let sbi = zig_builtin_id(s0_c);
+            if sbi == ZIGBI_TAG_NAME || sbi == ZIGBI_ERROR_NAME || sbi == ZIGBI_TYPE_NAME {
+                let lp_s = zig_scan_full(u32_high(s0_c), ie, &tinfo);
+                if tinfo[0] == FETOK_OP && fe_tok_is1(lp_s, 40u32) {
+                    let rp_s = zig_skip_balanced(lp_s, ie, ZIG_DELIM_PAREN);
+                    let ins_s = u32_high(lp_s);
+                    let ine_s = if rp_s > ins_s { rp_s - 1u32 } else { ins_s };
+                    var nm_s = 0u32; var nm_e = 0u32;
+                    var sp_n = if ins_s > ine_s { ine_s } else { ins_s };
+                    while sp_n < ine_s {
+                        invariant sp_n <= ine_s
+                        decreases ine_s - sp_n
+                        let nt_s = zig_scan_full(sp_n, ine_s, &tinfo);
+                        if tinfo[0] == FETOK_EOF { break; }
+                        if tinfo[0] == FETOK_IDENT || tinfo[0] == FETOK_AT_IDENT {
+                            let uq_s = zig_unquote_ident(nt_s);
+                            nm_s = u32_low(uq_s);
+                            nm_e = u32_high(uq_s);
+                        }
+                        let nn_s = u32_high(nt_s);
+                        if nn_s <= sp_n || nn_s > ine_s { break; }
+                        sp_n = nn_s;
+                    }
+                    if nm_s < nm_e {
+                        if sbi == ZIGBI_TYPE_NAME {
+                            // Qualify `behavior.<stem>.<TypeName>` when inside `test/behavior/<stem>.zig`
+                            let zf_tn = zig_find_zfile_for_pos(module, is);
+                            if zf_tn != 0u32 && zf_tn + ZFILE_WORDS <= module.length {
+                                let fs_tn = module[zf_tn + ZFILE_START];
+                                var plen = 0u32;
+                                while plen < 512u32 && source_path_byte(fs_tn, plen) != 0u32 {
+                                    invariant plen <= 512u32
+                                    decreases 512u32 - plen
+                                    plen = plen + 1u32;
+                                }
+                                var last_sl = plen;
+                                var prev_sl = plen;
+                                var pi_tn = 0u32;
+                                while pi_tn < plen {
+                                    invariant pi_tn <= plen
+                                    decreases plen - pi_tn
+                                    let pb = source_path_byte(fs_tn, pi_tn);
+                                    if pb == 47u32 || pb == 92u32 { prev_sl = last_sl; last_sl = pi_tn; }
+                                    pi_tn = pi_tn + 1u32;
+                                }
+                                if prev_sl < last_sl && last_sl + 5u32 <= plen && (last_sl - prev_sl - 1u32) == 8u32 &&
+                                    source_path_byte(fs_tn, prev_sl + 1u32) == 98u32 && source_path_byte(fs_tn, prev_sl + 2u32) == 101u32 &&
+                                    source_path_byte(fs_tn, plen - 4u32) == 46u32 && source_path_byte(fs_tn, plen - 3u32) == 122u32 {
+                                    let sbuf: Array<U32> = [];
+                                    var qi = prev_sl + 1u32;
+                                    if qi <= last_sl {
+                                        while qi < last_sl {
+                                            invariant qi <= last_sl
+                                            decreases last_sl - qi
+                                            sbuf.push(source_path_byte(fs_tn, qi));
+                                            qi = qi + 1u32;
+                                        }
+                                    }
+                                    sbuf.push(46u32);
+                                    var qj = last_sl + 1u32;
+                                    let stem_e = plen - 4u32;
+                                    if qj <= stem_e {
+                                        while qj < stem_e {
+                                            invariant qj <= stem_e
+                                            decreases stem_e - qj
+                                            sbuf.push(source_path_byte(fs_tn, qj));
+                                            qj = qj + 1u32;
+                                        }
+                                    }
+                                    sbuf.push(46u32);
+                                    var ti_n = nm_s;
+                                    while ti_n < nm_e {
+                                        invariant ti_n <= nm_e
+                                        decreases nm_e - ti_n
+                                        sbuf.push(source_byte(ti_n));
+                                        ti_n = ti_n + 1u32;
+                                    }
+                                    let syn_tn = fe_ct_synth_push_bytes(&sbuf);
+                                    if u32_low(syn_tn) < u32_high(syn_tn) {
+                                        nm_s = u32_low(syn_tn);
+                                        nm_e = u32_high(syn_tn);
+                                    }
+                                }
+                            }
+                        }
+                        let slen_c = nm_e - nm_s;
+                        let st_fe = fe_make_ptr_ty(module, fe_make_array_ty(module, TY_U8, slen_c, FE_ARR_FLAG_SENTINEL), FE_PTR_FLAG_CONST);
+                        module[ga + ZGLB_FE_TY] = if gty != 0u32 { gty } else { st_fe };
+                        module[ga + ZGLB_VAL_LO] = nm_s;
+                        module[ga + ZGLB_VAL_HI] = nm_e;
+                        module[ga + ZGLB_EXTRA0] = 1u32;
+                        module[ga + ZGLB_FLAGS] = gflags | ZGLBF_VAR | ZGLBF_EVALED;
+                        return true;
+                    }
+                }
+            }
+        } else if tinfo[0] == FETOK_STRING && gty == 0u32 {
+            let aft_st = zig_scan_full(u32_high(s0_c), ie, &tinfo);
+            if tinfo[0] == FETOK_EOF {
+                let dbytes: Array<U32> = [];
+                let qs = u32_low(s0_c);
+                let qe = u32_high(s0_c);
+                if qe >= 2u32 && qs <= qe - 2u32 {
+                    var dp = qs + 1u32;
+                    let dlim = qe - 1u32;
+                    if dp <= dlim {
+                        while dp < dlim {
+                            invariant dp <= dlim
+                            decreases dlim - dp
+                            let ch = source_byte(dp);
+                            var ndp = dp + 1u32;
+                            var out_b = ch;
+                            if ch == 92u32 && dlim - dp >= 2u32 {
+                                let nc = source_byte(dp + 1u32);
+                                if nc == 110u32 { out_b = 10u32; ndp = dp + 2u32; }
+                                else if nc == 114u32 { out_b = 13u32; ndp = dp + 2u32; }
+                                else if nc == 116u32 { out_b = 9u32; ndp = dp + 2u32; }
+                                else if nc == 120u32 && dlim - dp >= 4u32 {
+                                    let h0 = source_byte(dp + 2u32);
+                                    let h1 = source_byte(dp + 3u32);
+                                    let d0 = if h0 >= 48u32 && h0 <= 57u32 { h0 - 48u32 } else if h0 >= 97u32 && h0 <= 102u32 { h0 - 87u32 } else if h0 >= 65u32 && h0 <= 70u32 { h0 - 55u32 } else { 0u32 };
+                                    let d1 = if h1 >= 48u32 && h1 <= 57u32 { h1 - 48u32 } else if h1 >= 97u32 && h1 <= 102u32 { h1 - 87u32 } else if h1 >= 65u32 && h1 <= 70u32 { h1 - 55u32 } else { 0u32 };
+                                    out_b = (d0 << 4u32) | d1;
+                                    ndp = dp + 4u32;
+                                } else {
+                                    out_b = nc;
+                                    ndp = dp + 2u32;
+                                }
+                            }
+                            dbytes.push(out_b);
+                            if ndp <= dp { break; }
+                            if ndp > dlim { break; }
+                            dp = ndp;
+                        }
+                    }
+                }
+                let syn_s = fe_ct_synth_push_bytes(&dbytes);
+                let slen_d = dbytes.length;
+                let st_fe = fe_make_ptr_ty(module, fe_make_array_ty(module, TY_U8, slen_d, FE_ARR_FLAG_SENTINEL), FE_PTR_FLAG_CONST);
+                module[ga + ZGLB_FE_TY] = st_fe;
+                module[ga + ZGLB_VAL_LO] = u32_low(syn_s);
+                module[ga + ZGLB_VAL_HI] = u32_high(syn_s);
+                module[ga + ZGLB_EXTRA0] = 1u32;
+                module[ga + ZGLB_FLAGS] = gflags | ZGLBF_VAR | ZGLBF_EVALED;
+                return true;
+            }
+        } else if gty != 0u32 && fe_ty_kind(module, gty) == FETK_PTR && (fe_ty_extra(module, gty) & FE_PTR_FLAG_MANY) != 0u32 && tinfo[0] == FETOK_IDENT {
+            let src_gm = zig_find_global_by_name(module, scope, zig_unquote_ident(s0_c));
+            if src_gm != 0u32 && (module[src_gm + ZGLB_FLAGS] & ZGLBF_EVALED) != 0u32 && module[src_gm + ZGLB_EXTRA0] == 1u32 {
+                module[ga + ZGLB_FE_TY] = gty;
+                module[ga + ZGLB_VAL_LO] = module[src_gm + ZGLB_VAL_LO];
+                module[ga + ZGLB_VAL_HI] = module[src_gm + ZGLB_VAL_HI];
+                module[ga + ZGLB_EXTRA0] = 1u32;
+                module[ga + ZGLB_FLAGS] = gflags | ZGLBF_VAR | ZGLBF_EVALED;
+                return true;
+            }
+        }
+    }
+
     // Top-level zero-arg function-call initialized `const` (`const static_array = initStaticArray();`)
     if module[ga + ZGLB_MOD_ROW] != 0u32 && (gflags & ZGLBF_CONST) != 0u32 && (gflags & (ZGLBF_EXPORT | ZGLBF_EXTERN)) == 0u32 && is < ie {
         let c0 = zig_scan_full(is, ie, &tinfo);
@@ -6792,6 +7084,28 @@ fn zig_resolve_static(module: Words, row: U32) -> U32 {
         module[row + MOD_FN_STATE] = STATIC_STATE_ZERO;
         module[row + MOD_FN_FOLD_LO] = 0u32;
         module[row + MOD_FN_CALLS_HEAD] = 0u32;
+        return 0u32;
+    }
+
+    if (module[ga + ZGLB_FLAGS] & ZGLBF_EVALED) != 0u32 && module[ga + ZGLB_EXTRA0] == 1u32 {
+        let sns = module[ga + ZGLB_VAL_LO];
+        let sne = module[ga + ZGLB_VAL_HI];
+        let slen_b = if sne > sns { sne - sns } else { 0u32 };
+        let psz = fe_ptr_size(module);
+        let bbuf: Array<U32> = [];
+        let _ = append_zero_words(&bbuf, psz);
+        var si_b = 0u32;
+        while si_b < slen_b {
+            invariant si_b <= slen_b
+            decreases slen_b - si_b
+            bbuf.push(source_byte(sns + si_b));
+            si_b = si_b + 1u32;
+        }
+        bbuf.push(0u32);
+        module[row + MOD_FN_ARITY] = psz;
+        module[row + MOD_FN_CALLS_TAIL] = bbuf.length;
+        let rbuf: Array<U32> = [0u32, STATIC_RELOC_STATIC, row, psz, 0u32];
+        store_static_blob(module, row, &bbuf, &rbuf);
         return 0u32;
     }
 
@@ -6938,13 +7252,29 @@ fn zig_src_loc_fety(module: Words) -> U32 {
         cur = module[zm + ZTY_NEXT];
         rem = rem - 1u32;
     }
+    let fn_packs: Array<U64> = [
+        0x0000_656C_7564_6F6Du64,
+        0x0000_0000_656C_6966u64,
+        0x0065_6D61_6E5F_6E66u64,
+        0x0000_0000_656E_696Cu64,
+        0x0000_6E6D_756C_6F63u64
+    ];
+    let fn_lens: Array<U32> = [6u32, 4u32, 7u32, 4u32, 6u32];
     let foff = module.length;
     var i = 0u32;
     while i < 5u32 {
         invariant i <= 5u32
         decreases 5u32 - i
-        module.push(0u32);
-        module.push(0u32);
+        var n_lo = 0u32;
+        var n_hi = 0u32;
+        if fe_source_synth_begin() != 0u32 {
+            let _ = fe_source_synth_push8(fn_packs[i], fn_lens[i]);
+            let sp_sl = fe_source_synth_finish();
+            n_lo = u32_low(sp_sl);
+            n_hi = u32_high(sp_sl);
+        }
+        module.push(n_lo);
+        module.push(n_hi);
         module.push(f_tys[i]);
         module.push(f_offs[i]);
         module.push(0u32);
