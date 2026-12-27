@@ -17,11 +17,27 @@ BUNDLED_STDLIB_LEAN = [
     "stdlib/lean/Init/Prelude.lean",
     "stdlib/lean/Init/Core.lean",
     "stdlib/lean/Init/Logic.lean",
+    "stdlib/lean/Init/Classical.lean",
+    "stdlib/lean/Init/Coe.lean",
+    "stdlib/lean/Init/Notation.lean",
+    "stdlib/lean/Init/SimpLemmas.lean",
+    "stdlib/lean/Init/WF.lean",
+    "stdlib/lean/Init/ByCases.lean",
+    "stdlib/lean/Init/PropLemmas.lean",
     "stdlib/lean/Init/Data/Bool.lean",
     "stdlib/lean/Init/Data/Nat.lean",
     "stdlib/lean/Init/Data/Nat/Lemmas.lean",
     "stdlib/lean/Init/Data/Int.lean",
+    "stdlib/lean/Init/Data/UInt.lean",
     "stdlib/lean/Init/Data/BitVec.lean",
+    "stdlib/lean/Init/Data/Char.lean",
+    "stdlib/lean/Init/Data/Float.lean",
+    "stdlib/lean/Init/Data/ByteArray.lean",
+    "stdlib/lean/Init/Data/Fin.lean",
+    "stdlib/lean/Init/Data/Subtype.lean",
+    "stdlib/lean/Init/Data/Range.lean",
+    "stdlib/lean/Init/Data/Ord.lean",
+    "stdlib/lean/Init/Data/Hashable.lean",
     "stdlib/lean/Init/Data/List.lean",
     "stdlib/lean/Init/Data/List/Lemmas.lean",
     "stdlib/lean/Init/Data/Array.lean",
@@ -30,10 +46,18 @@ BUNDLED_STDLIB_LEAN = [
     "stdlib/lean/Init/Data/Sum.lean",
     "stdlib/lean/Init/Data/String.lean",
     "stdlib/lean/Init/Control/Monad.lean",
+    "stdlib/lean/Init/Control/Except.lean",
+    "stdlib/lean/Init/Control/State.lean",
+    "stdlib/lean/Init/Control/Reader.lean",
+    "stdlib/lean/Init/Control/Id.lean",
     "stdlib/lean/Std/Data/HashMap.lean",
     "stdlib/lean/Std/Data/RBMap.lean",
     "stdlib/lean/Std/Data/DHashMap.lean",
+    "stdlib/lean/Std/Data/TreeMap.lean",
+    "stdlib/lean/Std/Data/HashSet.lean",
     "stdlib/lean/Lean/Meta.lean",
+    "stdlib/lean/Lean/Expr.lean",
+    "stdlib/lean/Lean/Elab/Tactic.lean",
     "stdlib/lean/Init.lean",
 ]
 
@@ -419,11 +443,13 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             cmd_c = [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/lake_demo/src/Main.lean"]
             r1 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
             dewolean_files = list(Path(cdir).glob("*.dewolean"))
+            olean_files = list(Path(cdir).glob("*.olean"))
             r2 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
             dewolean_ok = False
-            if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1:
+            if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1 and len(olean_files) == 1:
                 raw = dewolean_files[0].read_bytes()
-                if len(raw) == 64 and raw[:4] == b"DWLN":
+                oraw = olean_files[0].read_bytes()
+                if len(raw) == 64 and raw[:4] == b"DWLN" and len(oraw) == 72 and oraw[:5] == b"olean" and oraw[5] == 2:
                     ver = int.from_bytes(raw[4:8], "little")
                     flags = int.from_bytes(raw[8:12], "little")
                     fcnt = int.from_bytes(raw[12:16], "little")
@@ -433,9 +459,20 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
                 passed += 1
             else:
                 failed += 1
-                msg = f"FAIL [.dewolean v2 cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files}\n"
+                msg = f"FAIL [.dewolean v2 + .olean cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files} olean={olean_files}\n"
                 failures.append(msg)
                 sys.stderr.write(msg)
+
+        # 8b. `dew lake build` end-to-end Lake workspace driver test
+        check(
+            "dew lake build fixtures/lean/lake_demo",
+            [dew_str, "lake", "build", *comp_args, "fixtures/lean/lake_demo"],
+            expect_rc=0,
+        )
+        lake_cache = ROOT / "fixtures" / "lean" / "lake_demo" / ".lake"
+        if lake_cache.exists():
+            import shutil
+            shutil.rmtree(lake_cache, ignore_errors=True)
 
         # 9. 40-proof complex Lean 4 conformance corpus suite
         for rel, run_rc in CORPUS_PROOFS:
