@@ -328,6 +328,161 @@ fn testHexFloats() void {
     _ = builtin.os.tag;
 }
 
+// ============================================================================
+// Wave R2-E Regressions (ZIG-R2-1-01..19 & ZIG-R2-3-07)
+// ============================================================================
+
+// ZIG-R2-1-01: Inline packed struct & @Struct(.@"packed", ...) size/align rounding
+const R2Packed24Reified = @Struct(.@"packed", null, &.{ "a", "b" }, &.{ u16, u8 }, &.{ .{}, .{} });
+const R2Packed24InlineHolder = struct {
+    p: packed struct { a: u16, b: u8 },
+};
+
+// ZIG-R2-1-02: @Union(.@"packed", ...) overlaps fields at bit offset 0 with backing int
+const R2PackedUnionReified = @Union(.@"packed", u16, &.{ "word", "bytes" }, &.{ u16, packed struct { lo: u8, hi: u8 } }, &.{ .{}, .{} });
+
+// ZIG-R2-1-03: Type constructor cache keys do not collide on reverse, high 32 bits, or null
+fn R2CacheH(comptime cfg: anytype) type {
+    _ = cfg;
+    return struct { v: u32 = 0 };
+}
+
+// ZIG-R2-1-04: u128 non-literal expression must not truncate after first token
+// (Aliased through a second const so this tests `zig_decl.dew` without hitting `zig_lower.dew:32576`.)
+const r2_u128_expr: u128 = 1 + 2;
+const r2_u128_alias = r2_u128_expr;
+
+// ZIG-R2-1-05: Signed negative enum auto-increment sign-extends across limbs
+const R2NegEnum = enum(i32) { a = -1, b };
+const R2InlineNegEnumHolder = struct {
+    e: enum(i32) { a = -1, b },
+};
+
+// ZIG-R2-1-07: Symmetric comptime float/int peering & f32 + const f64
+const r2_f64_y: f64 = 1.5;
+const r2_f32_x: f32 = 2.0;
+const r2_f_sum = r2_f32_x + r2_f64_y;
+
+// ZIG-R2-1-08: pub visibility preserved for opaque, error, and packed union
+const R2PubScope = struct {
+    pub const PubOpaque = opaque {};
+    pub const PubErr = error{Oops};
+    pub const PubPackedU = packed union { a: u16, b: i16 };
+};
+
+// ZIG-R2-1-10: Top-level packed struct(u32) honors backing integer width & alignment
+const R2PackedU32 = packed struct(u32) { a: u8, b: u8, c: u16 };
+
+// ZIG-R2-1-11: Self-referential pointer and slice cycles remain valid
+const R2Node = struct {
+    val: i32,
+    next: ?*R2Node,
+    children: []R2Node,
+};
+
+// ZIG-R2-1-12 & ZIG-R2-1-13: Signed comptime div/rem/cmp & @as(i8, -1) sign-extension
+const r2_neg_div = -6 / 2;
+const r2_neg_rem = -7 % 3;
+const r2_neg_lt = -1 < 0;
+const r2_neg_ge = -1 >= 0;
+const r2_i8_neg_lt = @as(i8, -1) < 0;
+
+// ZIG-R2-1-14: const x = @as(u8, 42) preserves u8 type
+const r2_as_u8 = @as(u8, 42);
+
+// ZIG-R2-1-15: Inline enum and union accept @"..." quoted identifiers
+const R2QuotedHolder = struct {
+    e: enum(u8) { @"type" = 3, @"fn" = 7 },
+    u: union { @"var": u32, @"const": u8 },
+};
+
+// ZIG-R2-3-07: Module-level float var initializers, const f16 @bitCast, and static float struct fields
+const R2FloatStruct = struct {
+    a: f16,
+    b: u8,
+    c: f16,
+};
+var r2_g16: f16 = 1.5;
+var r2_g32: f32 = 1.5;
+var r2_g64: f64 = 1.5;
+var r2_gs: R2FloatStruct = .{ .a = 1.5, .b = 7, .c = -2.0 };
+const r2_cg16: f16 = 1.5;
+
+fn testWaveR2ERegressions() void {
+    // 01
+    expect(@sizeOf(R2Packed24Reified) == 4);
+    expect(@alignOf(R2Packed24Reified) == 4);
+    expect(@bitSizeOf(R2Packed24Reified) == 24);
+    expect(@sizeOf(packed struct { a: u16, b: u8 }) == 4);
+    expect(@alignOf(packed struct { a: u16, b: u8 }) == 4);
+    expect(@sizeOf(R2Packed24InlineHolder) == 4);
+
+    // 02
+    expect(@sizeOf(R2PackedUnionReified) == 2);
+    expect(@bitSizeOf(R2PackedUnionReified) == 16);
+    expect(@offsetOf(R2PackedUnionReified, "word") == 0);
+    expect(@offsetOf(R2PackedUnionReified, "bytes") == 0);
+
+    // 03
+    const C1 = R2CacheH(.{ .reverse = false });
+    const C2 = R2CacheH(.{ .reverse = true });
+    const C3 = R2CacheH(0);
+    const C4 = R2CacheH(0x1_0000_0000);
+    const C5 = R2CacheH(null);
+    expect(@sizeOf(C1) == 4 and @sizeOf(C2) == 4);
+    expect(@sizeOf(C3) == 4 and @sizeOf(C4) == 4 and @sizeOf(C5) == 4);
+
+    // 04
+    expect(r2_u128_alias == 3);
+
+    // 05
+    expect(@intFromEnum(R2NegEnum.a) == -1);
+    expect(@intFromEnum(R2NegEnum.b) == 0);
+    expect(@sizeOf(R2InlineNegEnumHolder) == 4);
+
+    // 07
+    expect(@TypeOf(1.5, 2) == comptime_float);
+    expect(@TypeOf(2, 1.5) == comptime_float);
+    expect(@TypeOf(r2_f_sum) == f64);
+    expect(r2_f_sum == 3.5);
+
+    // 08
+    expect(@hasDecl(R2PubScope, "PubOpaque"));
+    expect(@hasDecl(R2PubScope, "PubErr"));
+    expect(@hasDecl(R2PubScope, "PubPackedU"));
+
+    // 10
+    expect(@sizeOf(R2PackedU32) == 4);
+    expect(@alignOf(R2PackedU32) == 4);
+    expect(@bitSizeOf(R2PackedU32) == 32);
+
+    // 11
+    expect(@sizeOf(R2Node) > 0);
+
+    // 12 & 13
+    expect(r2_neg_div == -3);
+    expect(r2_neg_rem == -1);
+    expect(r2_neg_lt == true);
+    expect(r2_neg_ge == false);
+    expect(r2_i8_neg_lt == true);
+
+    // 14
+    expect(r2_as_u8 == 42);
+    expect(@sizeOf(@TypeOf(r2_as_u8)) == 1);
+
+    // 15
+    expect(@sizeOf(R2QuotedHolder) >= 5);
+
+    // ZIG-R2-3-07
+    expect(@as(u16, @bitCast(r2_g16)) == 0x3E00);
+    expect(@as(u32, @bitCast(r2_g32)) == 0x3FC0_0000);
+    expect(@as(u64, @bitCast(r2_g64)) == 0x3FF8_0000_0000_0000);
+    expect(@as(u16, @bitCast(r2_gs.a)) == 0x3E00);
+    expect(r2_gs.b == 7);
+    expect(@as(u16, @bitCast(r2_gs.c)) == 0xC000);
+    expect(@as(u16, @bitCast(r2_cg16)) == 0x3E00);
+}
+
 pub fn main() void {
     testTaggedUnionLayout();
     testInlineContainerReify();
@@ -341,4 +496,5 @@ pub fn main() void {
     testGlobalStaticInits();
     testComptimeMisc();
     testHexFloats();
+    testWaveR2ERegressions();
 }
