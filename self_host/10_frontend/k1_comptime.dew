@@ -439,6 +439,7 @@ local fn k1_ct_rt_sb_ensure(heap: Words, sb: U32, extra: U64) -> Bool {
     if heap[K1_CT_H_ERR] != K1_CT_ERR_OK { return false; }
     if (len & U64_SIGN_BIT) != 0u64 || (cap & U64_SIGN_BIT) != 0u64 ||
         extra > 131072u64 || len > 131072u64 {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
         return false;
     }
     let need = len + extra;
@@ -1014,6 +1015,7 @@ local fn k1_ct_me_src_verify(module: Words, eh: U32, exp_t: U32, expr_bytes: Wor
         }
         cur = module[cur];
     }
+    if cur != 0u32 { return 2u32; }
     0u32
 }
 
@@ -1046,6 +1048,7 @@ local fn k1_ct_rt_list_reserve(heap: Words, lp: U32, min_cap: U64, esz: U64, eal
     if (cap & U64_SIGN_BIT) == 0u64 && min_cap <= cap { return; }
     if (len & U64_SIGN_BIT) != 0u64 || (cap & U64_SIGN_BIT) != 0u64 ||
         (esz & U64_SIGN_BIT) != 0u64 || min_cap > 65536u64 || esz > 4096u64 {
+        heap[K1_CT_H_ERR] = K1_CT_ERR_OOM_FUEL;
         return;
     }
     var new_cap = if cap < 4u64 { 4u64 } else { cap };
@@ -3862,18 +3865,19 @@ local fn k1_ct_try_rt_call(
     let u1 = if has_k1_sret { a2 } else { a1 };
     let u2 = if has_k1_sret { a3 } else { a2 };
     let uargc = if has_k1_sret { if argc > 0u32 { argc - 1u32 } else { 0u32 } } else { argc };
-    let is_tid_recv = kmeta != 0u32 &&
+    let is_be = kmeta != 0u32 && (module[kmeta + KFN_ATTRS] & (KFN_ATTR_BUILTIN | KFN_ATTR_EXTERN)) != 0u32;
+    let is_tid_recv = is_be &&
         feature_word(u32_pair(module[kmeta + KFN_RECV_TYPE_S], module[kmeta + KFN_RECV_TYPE_E]), "type-id");
     let types_ns = k1_span_hash_str("types");
     let meta_ns = k1_span_hash_str("meta");
-    let is_types_fn = kmeta == 0u32 ||
+    let is_types_fn = kmeta == 0u32 || (is_be && (
         (module[kmeta + KFN_ATTRS] & KFN_ATTR_BUILTIN) != 0u32 ||
         module[kmeta + KFN_NS_HASH] == types_ns ||
-        k1_ns_parent_of(module, module[kmeta + KFN_NS_HASH]) == types_ns;
-    let is_meta_fn = kmeta == 0u32 ||
+        k1_ns_parent_of(module, module[kmeta + KFN_NS_HASH]) == types_ns));
+    let is_meta_fn = kmeta == 0u32 || (is_be && (
         (module[kmeta + KFN_ATTRS] & KFN_ATTR_BUILTIN) != 0u32 ||
         module[kmeta + KFN_NS_HASH] == meta_ns ||
-        k1_ns_parent_of(module, module[kmeta + KFN_NS_HASH]) == meta_ns;
+        k1_ns_parent_of(module, module[kmeta + KFN_NS_HASH]) == meta_ns));
     let ptr_sz = if target_is_64bit(module) { 8u32 } else { 4u32 };
 
     // Compiler reflection `@builtin` methods on `type-id` (`spell`, `name`, `info`, `impl-of`)
@@ -6674,19 +6678,16 @@ local fn k1_ct_alloc_rt_mem(tape: &InstructionTape, module: Words, fn_row: U32, 
 }
 
 local fn k1_ct_alloc_baked(tape: &InstructionTape, module: Words, fn_row: U32, bytes: U32, align: U32) -> U32 {
-    let kbase = k1_base_of(module);
-    if fn_row != 0u32 && kbase != 0u32 && kbase + KS_WORDS <= module.length && module[kbase + KS_RTTI_INFO_ROW] == fn_row {
-        return k1_ct_alloc_rt_mem(tape, module, fn_row, bytes, align);
-    }
     let sz = if bytes == 0u32 { 8u32 } else { bytes };
     let al = if align == 0u32 { 8u32 } else { align };
     prove sz > 0u32 && al > 0u32
-    make_stack_alloca(tape, module, u32_pair(sz, al), false)
+    k1_ct_alloc_rt_mem(tape, module, fn_row, sz, al)
 }
 
-// Non-recursive field patcher for `K1TK_MEM_STRUCT` values whose flat bytes were already
-// copied from `heap` into `u32_high(root_src_dst)`: relocates embedded `string` / `span` /
-// `buffer` / `list` / `array` / `enum` / `opt` / `result` / nested struct fields.
+// Unified non-recursive worklist deep-baker for K1 values whose flat bytes at `csrc`
+// were already copied into `cdst` (except `K1TK_STRING`/`K1TK_SPAN`/`K1TK_BUFFER`/`K1TK_LIST`
+// which write their own headers). Fails closed (`return false`) for any unsupported or invalid
+// field/payload so NO raw comptime VM heap pointer can EVER escape to runtime!
 local fn k1_ct_patch_mem_struct_fields(
     tape: &InstructionTape,
     module: Words,
@@ -6701,18 +6702,284 @@ local fn k1_ct_patch_mem_struct_fields(
     let wl_src: Array<U32> = [u32_low(root_src_dst)];
     let wl_dst: Array<U32> = [u32_high(root_src_dst)];
     var steps = 0u32;
-    while wl_ty.length > 0u32 && steps < 512u32 {
-        invariant steps <= 512u32
-        decreases 512u32 - steps
+    while wl_ty.length > 0u32 && steps < 2048u32 {
+        invariant steps <= 2048u32
+        decreases 2048u32 - steps
         steps = steps + 1u32;
         let li = wl_ty.length - 1u32;
-        if li >= wl_src.length || li >= wl_dst.length { break; }
+        if li >= wl_src.length || li >= wl_dst.length { return false; }
         let ck = wl_ty[li];
         let csrc = wl_src[li];
         let cdst = wl_dst[li];
         let _ = reset_words(&wl_ty, li);
         let _ = reset_words(&wl_src, li);
         let _ = reset_words(&wl_dst, li);
+        if ck == 0u32 || k1_ct_ty_is_plain_bytes(module, ck) { continue; }
+        let ctk = k1_ty_kind(module, ck);
+        if ctk == K1TK_STRING {
+            if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, csrc, cdst) { return false; }
+            continue;
+        }
+        if ctk == K1TK_SPAN || ctk == K1TK_BUFFER || ctk == K1TK_LIST {
+            let sek = k1_ty_inner(module, ck);
+            if k1_ct_ty_is_plain_bytes(module, sek) || k1_ty_kind(module, sek) == K1TK_STRING {
+                if !k1_ct_bake_leaf_span_into_mem(tape, module, fn_row, heap, ck, u32_pair(csrc, cdst)) { return false; }
+            } else {
+                let shdr = if ctk == K1TK_LIST { 24u32 } else { 16u32 };
+                let sloff = if ctk == K1TK_LIST { 16u32 } else { 8u32 };
+                if csrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, csrc, shdr) { return false; }
+                let sdp_v = k1_ct_heap_load(heap, csrc, ptr_sz, false);
+                let scnt_v = k1_ct_heap_load(heap, csrc + sloff, 8u32, false);
+                if heap[K1_CT_H_ERR] != K1_CT_ERR_OK || u32_high(sdp_v) != 0u32 ||
+                    (scnt_v & U64_SIGN_BIT) != 0u64 || u32_high(scnt_v) != 0u32 {
+                    return false;
+                }
+                let scnt = u32_low(scnt_v);
+                let sesz = k1_ty_byte_size(module, sek);
+                let seal = k1_ty_byte_align(module, sek);
+                let eff_al = if seal == 0u32 { 1u32 } else { seal };
+                let sstr = if sesz == 0u32 { 0u32 } else { ((sesz + eff_al - 1u32) / eff_al) * eff_al };
+                if scnt == 0u32 || sstr == 0u32 {
+                    let _ = mem_store_node(tape, cdst, constant_node(tape, uty, 0u64), ptr_sz);
+                    let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, cdst, 8u32), constant_node(tape, TY_I64, if ctk == K1TK_LIST { 0u64 } else { scnt_v }), 8u32);
+                    if ctk == K1TK_LIST {
+                        let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, cdst, 16u32), constant_node(tape, TY_I64, scnt_v), 8u32);
+                    }
+                } else {
+                    if scnt > 1024u32 || sstr > K1_CT_HEAP_MAX_BYTES / scnt { return false; }
+                    let stot = scnt * sstr;
+                    let sdp = u32_low(sdp_v);
+                    if sdp < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, sdp, stot) { return false; }
+                    let sbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, stot, eff_al);
+                    let sbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, sdp, stot);
+                    if sbp == 0u32 { return false; }
+                    k1_emit_mem_copy(tape, module, sbuf, sbp, stot);
+                    var si_s = 0u32;
+                    while si_s < scnt {
+                        invariant si_s <= scnt
+                        decreases scnt - si_s
+                        wl_ty.push(sek);
+                        wl_src.push(sdp + si_s * sstr);
+                        wl_dst.push(k1_ct_ptr_add(tape, module, sbuf, si_s * sstr));
+                        si_s = si_s + 1u32;
+                    }
+                    let _ = mem_store_node(tape, cdst, sbuf, ptr_sz);
+                    let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, cdst, 8u32), constant_node(tape, TY_I64, scnt_v), 8u32);
+                    if ctk == K1TK_LIST {
+                        let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, cdst, 16u32), constant_node(tape, TY_I64, scnt_v), 8u32);
+                    }
+                }
+            }
+            continue;
+        }
+        if ctk == K1TK_FNPTR {
+            if csrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, csrc, ptr_sz) { return false; }
+            let frow_f = u32_low(k1_ct_heap_load(heap, csrc, ptr_sz, false));
+            let fdty_f = k1_ty_to_dew(module, ck);
+            if frow_f == 0u32 {
+                let _ = mem_store_node(tape, cdst, constant_node(tape, uty, 0u64), ptr_sz);
+            } else if frow_f < module.length {
+                mark_address_taken(module, frow_f);
+                record_recursion_address(module, frow_f, fdty_f);
+                record_invoke(module, fn_row, frow_f);
+                tape.header_add_flag(16384u32);
+                let faddr_f = value_node(tape, OP_ADDR_FUNC, frow_f, 0u32, fdty_f);
+                let _ = mem_store_node(tape, cdst, faddr_f, ptr_sz);
+            } else {
+                return false;
+            }
+            continue;
+        }
+        if ctk == K1TK_PTR || k1_is_opt_niche(module, ck) {
+            if csrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, csrc, ptr_sz) { return false; }
+            let p_np = u32_low(k1_ct_heap_load(heap, csrc, ptr_sz, false));
+            if p_np == 0u32 {
+                let _ = mem_store_node(tape, cdst, constant_node(tape, uty, 0u64), ptr_sz);
+                continue;
+            }
+            if p_np < K1_CT_HEAP_BASE { return false; }
+            let pte = if ctk == K1TK_PTR { k1_ty_inner(module, ck) } else { k1_ty_inner(module, k1_ty_inner(module, ck)) };
+            if pte == 0u32 || pte == TY_UNIT || pte == K1TY_NEVER { return false; }
+            let pte_tk = k1_ty_kind(module, pte);
+            if pte_tk == K1TK_SPAN || pte_tk == K1TK_BUFFER || pte_tk == K1TK_LIST {
+                let hdr_p = if pte_tk == K1TK_LIST { 24u32 } else { 16u32 };
+                let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, hdr_p, 8u32);
+                let _ = mem_store_node(tape, cdst, pbuf, ptr_sz);
+                wl_ty.push(pte);
+                wl_src.push(p_np);
+                wl_dst.push(pbuf);
+                continue;
+            }
+            if pte_tk == K1TK_STRING {
+                let sbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, ptr_sz + 8u32, 8u32);
+                let _ = mem_store_node(tape, cdst, sbuf, ptr_sz);
+                wl_ty.push(pte);
+                wl_src.push(p_np);
+                wl_dst.push(sbuf);
+                continue;
+            }
+            let pte_sz = k1_ty_byte_size(module, pte);
+            let pte_al = k1_ty_byte_align(module, pte);
+            if pte_sz == 0u32 {
+                let zp = k1_ct_alloc_rt_mem(tape, module, fn_row, 8u32, 8u32);
+                let _ = mem_store_node(tape, cdst, zp, ptr_sz);
+                continue;
+            }
+            if pte_sz > K1_CT_HEAP_MAX_BYTES || !k1_ct_heap_range_ok(heap, p_np, pte_sz) { return false; }
+            let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, pte_sz, if pte_al == 0u32 { 8u32 } else { pte_al });
+            let pbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, p_np, pte_sz);
+            if pbp == 0u32 { return false; }
+            k1_emit_mem_copy(tape, module, pbuf, pbp, pte_sz);
+            let _ = mem_store_node(tape, cdst, pbuf, ptr_sz);
+            if !k1_ct_ty_is_plain_bytes(module, pte) {
+                wl_ty.push(pte);
+                wl_src.push(p_np);
+                wl_dst.push(pbuf);
+            }
+            continue;
+        }
+        if ctk == K1TK_OPT {
+            if csrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, csrc, 1u32) { return false; }
+            let tag_o = u32_low(k1_ct_heap_load(heap, csrc, 1u32, false));
+            if tag_o != 0u32 {
+                let poff_o = k1_opt_pay_off(module, ck);
+                let in_o = k1_ty_inner(module, ck);
+                if in_o != 0u32 && !k1_ct_ty_is_plain_bytes(module, in_o) {
+                    wl_ty.push(in_o);
+                    wl_src.push(csrc + poff_o);
+                    wl_dst.push(k1_ct_ptr_add(tape, module, cdst, poff_o));
+                }
+            }
+            continue;
+        }
+        if ctk == K1TK_ENUM || ctk == K1TK_RESULT {
+            let elo_e: Array<U32> = [1u32, 0u32, 0u32, 1u32, 1u32];
+            k1_enum_mem_layout(module, ck, &elo_e);
+            let tsz_e = elo_e[0u32];
+            let poff_e = elo_e[1u32];
+            if csrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, csrc, tsz_e) { return false; }
+            let tag_e = u32_low(k1_ct_heap_load(heap, csrc, tsz_e, false));
+            var pk_e = 0u32;
+            if ctk == K1TK_RESULT {
+                pk_e = if tag_e == 0u32 { k1_ty_inner(module, ck) } else { k1_ty_extra(module, ck) };
+            } else {
+                let esh = k1_ty_aux(module, ck);
+                let ekm = k1_ty_extra(module, ck);
+                let epk_off = if ekm > 1u32 && ekm + KTYD_WORDS <= module.length { module[ekm + KTYD_FIELD_K1TYS] } else { 0u32 };
+                let env = if esh != 0u32 && esh + MOD_FN_STRIDE <= module.length { module[esh + MOD_FN_ARITY] } else { 0u32 };
+                var evc = if esh != 0u32 && esh + MOD_FN_STRIDE <= module.length { module[esh + MOD_FN_CALLS_HEAD] } else { 0u32 };
+                var evi = 0u32;
+                while evi < env && evc + 5u32 < module.length {
+                    invariant evi <= env
+                    decreases env - evi
+                    if module[evc + K1_VAR_OFF_TAG] == tag_e {
+                        if module[evc + K1_VAR_OFF_HAS_PAY] != 0u32 && epk_off != 0u32 && epk_off + evi < module.length {
+                            pk_e = module[epk_off + evi];
+                        }
+                        break;
+                    }
+                    evc = module[evc + K1_VAR_OFF_NEXT];
+                    evi = evi + 1u32;
+                }
+            }
+            if pk_e != 0u32 && (!k1_ct_ty_is_plain_bytes(module, pk_e) || k1_is_mem_agg(module, pk_e)) {
+                let psrc_e = csrc + poff_e;
+                let pdst_e = k1_ct_ptr_add(tape, module, cdst, poff_e);
+                let ptk_e = k1_ty_kind(module, pk_e);
+                if ptk_e == K1TK_STRING {
+                    if !k1_ct_heap_range_ok(heap, psrc_e, ptr_sz) { return false; }
+                    let p_se = u32_low(k1_ct_heap_load(heap, psrc_e, ptr_sz, false));
+                    if p_se == 0u32 {
+                        let _ = mem_store_node(tape, pdst_e, constant_node(tape, uty, 0u64), ptr_sz);
+                    } else if p_se >= K1_CT_HEAP_BASE {
+                        let sbuf_e = k1_ct_alloc_rt_mem(tape, module, fn_row, ptr_sz + 8u32, 8u32);
+                        let _ = mem_store_node(tape, pdst_e, sbuf_e, ptr_sz);
+                        wl_ty.push(pk_e);
+                        wl_src.push(p_se);
+                        wl_dst.push(sbuf_e);
+                    } else {
+                        return false;
+                    }
+                } else if ptk_e == K1TK_FNPTR || ptk_e == K1TK_PTR || k1_is_opt_niche(module, pk_e) {
+                    wl_ty.push(pk_e);
+                    wl_src.push(psrc_e);
+                    wl_dst.push(pdst_e);
+                } else if k1_is_mem_agg(module, pk_e) {
+                    if !k1_ct_heap_range_ok(heap, psrc_e, ptr_sz) { return false; }
+                    let p_ct = u32_low(k1_ct_heap_load(heap, psrc_e, ptr_sz, false));
+                    if p_ct == 0u32 {
+                        let _ = mem_store_node(tape, pdst_e, constant_node(tape, uty, 0u64), ptr_sz);
+                    } else if p_ct >= K1_CT_HEAP_BASE {
+                        if ptk_e == K1TK_DYN || ptk_e == K1TK_CLOSURE { return false; }
+                        if ptk_e == K1TK_SPAN || ptk_e == K1TK_BUFFER || ptk_e == K1TK_LIST {
+                            let hdr_ep = if ptk_e == K1TK_LIST { 24u32 } else { 16u32 };
+                            let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, hdr_ep, 8u32);
+                            let _ = mem_store_node(tape, pdst_e, pbuf, ptr_sz);
+                            wl_ty.push(pk_e);
+                            wl_src.push(p_ct);
+                            wl_dst.push(pbuf);
+                        } else {
+                            let psz_e = k1_ty_byte_size(module, pk_e);
+                            let pal_e = k1_ty_byte_align(module, pk_e);
+                            if psz_e == 0u32 {
+                                let zp = k1_ct_alloc_rt_mem(tape, module, fn_row, 8u32, 8u32);
+                                let _ = mem_store_node(tape, pdst_e, zp, ptr_sz);
+                            } else if psz_e <= K1_CT_HEAP_MAX_BYTES && k1_ct_heap_range_ok(heap, p_ct, psz_e) {
+                                let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, psz_e, if pal_e == 0u32 { 8u32 } else { pal_e });
+                                let pbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, p_ct, psz_e);
+                                if pbp == 0u32 { return false; }
+                                k1_emit_mem_copy(tape, module, pbuf, pbp, psz_e);
+                                let _ = mem_store_node(tape, pdst_e, pbuf, ptr_sz);
+                                if !k1_ct_ty_is_plain_bytes(module, pk_e) {
+                                    wl_ty.push(pk_e);
+                                    wl_src.push(p_ct);
+                                    wl_dst.push(pbuf);
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if ctk == K1TK_ARRAY {
+            let aek = k1_ty_inner(module, ck);
+            let acnt = k1_ty_aux(module, ck);
+            let ast = k1_ty_extra(module, ck);
+            if acnt > 1024u32 { return false; }
+            if !k1_ct_ty_is_plain_bytes(module, aek) {
+                if k1_ty_kind(module, aek) == K1TK_STRING {
+                    var ai = 0u32;
+                    while ai < acnt {
+                        invariant ai <= acnt
+                        decreases acnt - ai
+                        let aslot = k1_ct_ptr_add(tape, module, cdst, ai * ast);
+                        if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, csrc + ai * ast, aslot) {
+                            return false;
+                        }
+                        ai = ai + 1u32;
+                    }
+                } else {
+                    var ai = 0u32;
+                    while ai < acnt {
+                        invariant ai <= acnt
+                        decreases acnt - ai
+                        wl_ty.push(aek);
+                        wl_src.push(csrc + ai * ast);
+                        wl_dst.push(k1_ct_ptr_add(tape, module, cdst, ai * ast));
+                        ai = ai + 1u32;
+                    }
+                }
+            }
+            continue;
+        }
+        if ctk != K1TK_MEM_STRUCT { return false; }
         let shape = k1_ty_aux(module, ck);
         if shape == 0u32 || shape + MOD_FN_STRIDE > module.length { return false; }
         let fbase = module[shape + MOD_FN_CALLS_HEAD];
@@ -6721,88 +6988,48 @@ local fn k1_ct_patch_mem_struct_fields(
         if fcnt == 2u32 && fbase + 7u32 < module.length && module[fbase + 6u32] == K1TY_RAW_PTR &&
             feature_word(u32_pair(module[fbase], module[fbase + 1u32]), "type-id") &&
             feature_word(u32_pair(module[fbase + 4u32], module[fbase + 5u32]), "value") {
-            if csrc >= K1_CT_HEAP_BASE && k1_ct_heap_range_ok(heap, csrc, 8u32 + ptr_sz) {
-                let any_tid = u32_low(k1_ct_heap_load(heap, csrc, 8u32, false));
-                let any_ptr = u32_low(k1_ct_heap_load(heap, csrc + 8u32, ptr_sz, false));
-                let dst_vp = k1_ct_ptr_add(tape, module, cdst, 8u32);
-                if any_tid == 0u32 || any_ptr < K1_CT_HEAP_BASE {
-                    let _ = mem_store_node(tape, dst_vp, constant_node(tape, uty, 0u64), ptr_sz);
+            if csrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, csrc, 8u32 + ptr_sz) { return false; }
+            let any_tid = u32_low(k1_ct_heap_load(heap, csrc, 8u32, false));
+            let any_ptr = u32_low(k1_ct_heap_load(heap, csrc + 8u32, ptr_sz, false));
+            let dst_vp = k1_ct_ptr_add(tape, module, cdst, 8u32);
+            if any_tid == 0u32 || any_ptr == 0u32 {
+                let _ = mem_store_node(tape, dst_vp, constant_node(tape, uty, 0u64), ptr_sz);
+            } else if any_ptr >= K1_CT_HEAP_BASE {
+                let asz0 = k1_ty_byte_size(module, any_tid);
+                let aal0 = k1_ty_byte_align(module, any_tid);
+                let asz = if asz0 == 0u32 { 8u32 } else { asz0 };
+                let aal = if aal0 == 0u32 { 8u32 } else { aal0 };
+                let atk = k1_ty_kind(module, any_tid);
+                if atk == K1TK_STRING {
+                    let abuf = k1_ct_alloc_rt_mem(tape, module, fn_row, ptr_sz + 8u32, 8u32);
+                    let _ = mem_store_node(tape, dst_vp, abuf, ptr_sz);
+                    wl_ty.push(any_tid);
+                    wl_src.push(any_ptr);
+                    wl_dst.push(abuf);
+                } else if atk == K1TK_SPAN || atk == K1TK_BUFFER || atk == K1TK_LIST {
+                    let hdr_ap = if atk == K1TK_LIST { 24u32 } else { 16u32 };
+                    let abuf = k1_ct_alloc_rt_mem(tape, module, fn_row, hdr_ap, 8u32);
+                    let _ = mem_store_node(tape, dst_vp, abuf, ptr_sz);
+                    wl_ty.push(any_tid);
+                    wl_src.push(any_ptr);
+                    wl_dst.push(abuf);
                 } else {
-                    let asz0 = k1_ty_byte_size(module, any_tid);
-                    let aal0 = k1_ty_byte_align(module, any_tid);
-                    let asz = if asz0 == 0u32 { 8u32 } else { asz0 };
-                    let aal = if aal0 == 0u32 { 8u32 } else { aal0 };
                     let abuf = k1_ct_alloc_rt_mem(tape, module, fn_row, asz, aal);
-                    if asz0 > 0u32 && k1_ct_heap_range_ok(heap, any_ptr, asz0) {
+                    if asz0 > 0u32 {
+                        if !k1_ct_heap_range_ok(heap, any_ptr, asz0) { return false; }
                         let abp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, any_ptr, asz0);
                         if abp == 0u32 { return false; }
                         k1_emit_mem_copy(tape, module, abuf, abp, asz0);
                     }
                     let _ = mem_store_node(tape, dst_vp, abuf, ptr_sz);
-                    let atk = k1_ty_kind(module, any_tid);
-                    if atk == K1TK_MEM_STRUCT {
+                    if !k1_ct_ty_is_plain_bytes(module, any_tid) {
                         wl_ty.push(any_tid);
                         wl_src.push(any_ptr);
                         wl_dst.push(abuf);
-                    } else if atk == K1TK_STRING {
-                        if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, any_ptr, abuf) { return false; }
-                    } else if atk == K1TK_ENUM {
-                        let elo_a: Array<U32> = [1u32, 0u32, 0u32, 1u32, 1u32];
-                        k1_enum_mem_layout(module, any_tid, &elo_a);
-                        if k1_ct_heap_range_ok(heap, any_ptr, elo_a[0u32]) {
-                            let tag_a = u32_low(k1_ct_heap_load(heap, any_ptr, elo_a[0u32], false));
-                            let esh_a = k1_ty_aux(module, any_tid);
-                            let ekm_a = k1_ty_extra(module, any_tid);
-                            let epk_a = if ekm_a > 1u32 && ekm_a + KTYD_WORDS <= module.length { module[ekm_a + KTYD_FIELD_K1TYS] } else { 0u32 };
-                            let env_a = if esh_a != 0u32 && esh_a + MOD_FN_STRIDE <= module.length { module[esh_a + MOD_FN_ARITY] } else { 0u32 };
-                            var evc_a = if esh_a != 0u32 && esh_a + MOD_FN_STRIDE <= module.length { module[esh_a + MOD_FN_CALLS_HEAD] } else { 0u32 };
-                            var pk_a = 0u32;
-                            var evi_a = 0u32;
-                            while evi_a < env_a && evc_a + 5u32 < module.length {
-                                invariant evi_a <= env_a
-                                decreases env_a - evi_a
-                                if module[evc_a + K1_VAR_OFF_TAG] == tag_a {
-                                    if module[evc_a + K1_VAR_OFF_HAS_PAY] != 0u32 && epk_a != 0u32 && epk_a + evi_a < module.length {
-                                        pk_a = module[epk_a + evi_a];
-                                    }
-                                    break;
-                                }
-                                evc_a = module[evc_a + K1_VAR_OFF_NEXT];
-                                evi_a = evi_a + 1u32;
-                            }
-                            if pk_a != 0u32 {
-                                let psrc_a = any_ptr + elo_a[1u32];
-                                let pdst_a = k1_ct_ptr_add(tape, module, abuf, elo_a[1u32]);
-                                if k1_ty_kind(module, pk_a) == K1TK_STRING {
-                                    if !k1_ct_heap_range_ok(heap, psrc_a, ptr_sz) { return false; }
-                                    let p_sa = u32_low(k1_ct_heap_load(heap, psrc_a, ptr_sz, false));
-                                    if p_sa >= K1_CT_HEAP_BASE {
-                                        let sbuf_a = k1_ct_alloc_rt_mem(tape, module, fn_row, ptr_sz + 8u32, 8u32);
-                                        if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, p_sa, sbuf_a) { return false; }
-                                        let _ = mem_store_node(tape, pdst_a, sbuf_a, ptr_sz);
-                                    }
-                                } else if k1_ty_kind(module, pk_a) == K1TK_MEM_STRUCT {
-                                    if !k1_ct_heap_range_ok(heap, psrc_a, ptr_sz) { return false; }
-                                    let p_ma = u32_low(k1_ct_heap_load(heap, psrc_a, ptr_sz, false));
-                                    if p_ma >= K1_CT_HEAP_BASE {
-                                        let msz_a = k1_ty_byte_size(module, pk_a);
-                                        let mal_a = k1_ty_byte_align(module, pk_a);
-                                        let mbuf_a = k1_ct_alloc_rt_mem(tape, module, fn_row, if msz_a == 0u32 { 8u32 } else { msz_a }, if mal_a == 0u32 { 8u32 } else { mal_a });
-                                        if msz_a > 0u32 && k1_ct_heap_range_ok(heap, p_ma, msz_a) {
-                                            let mbp_a = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, p_ma, msz_a);
-                                            if mbp_a == 0u32 { return false; }
-                                            k1_emit_mem_copy(tape, module, mbuf_a, mbp_a, msz_a);
-                                        }
-                                        let _ = mem_store_node(tape, pdst_a, mbuf_a, ptr_sz);
-                                        wl_ty.push(pk_a);
-                                        wl_src.push(p_ma);
-                                        wl_dst.push(mbuf_a);
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
+            } else {
+                return false;
             }
             continue;
         }
@@ -6814,257 +7041,9 @@ local fn k1_ct_patch_mem_struct_fields(
             let fk = module[fd + 2u32];
             let foff = module[fd + 3u32];
             if !k1_ct_ty_is_plain_bytes(module, fk) {
-                let ftk = k1_ty_kind(module, fk);
-                let fsrc = csrc + foff;
-                let fdst = k1_ct_ptr_add(tape, module, cdst, foff);
-                if ftk == K1TK_STRING {
-                    if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, fsrc, fdst) { return false; }
-                } else if ftk == K1TK_SPAN || ftk == K1TK_BUFFER || ftk == K1TK_LIST {
-                    let sek = k1_ty_inner(module, fk);
-                    if k1_ct_ty_is_plain_bytes(module, sek) || k1_ty_kind(module, sek) == K1TK_STRING {
-                        if !k1_ct_bake_leaf_span_into_mem(tape, module, fn_row, heap, fk, u32_pair(fsrc, fdst)) { return false; }
-                    } else if k1_ty_kind(module, sek) == K1TK_MEM_STRUCT {
-                        let shdr = if ftk == K1TK_LIST { 24u32 } else { 16u32 };
-                        let sloff = if ftk == K1TK_LIST { 16u32 } else { 8u32 };
-                        if fsrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, fsrc, shdr) { return false; }
-                        let sdp_v = k1_ct_heap_load(heap, fsrc, ptr_sz, false);
-                        let scnt_v = k1_ct_heap_load(heap, fsrc + sloff, 8u32, false);
-                        let scnt = u32_low(scnt_v);
-                        let sesz = k1_ty_byte_size(module, sek);
-                        let seal = k1_ty_byte_align(module, sek);
-                        let sstr = if sesz == 0u32 { 0u32 } else { ((sesz + seal - 1u32) / seal) * seal };
-                        if scnt == 0u32 || sstr == 0u32 {
-                            let _ = mem_store_node(tape, fdst, constant_node(tape, uty, 0u64), ptr_sz);
-                            let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, fdst, 8u32), constant_node(tape, TY_I64, if ftk == K1TK_LIST { 0u64 } else { scnt_v }), 8u32);
-                            if ftk == K1TK_LIST {
-                                let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, fdst, 16u32), constant_node(tape, TY_I64, scnt_v), 8u32);
-                            }
-                        } else {
-                            if scnt > 256u32 || sstr > K1_CT_HEAP_MAX_BYTES / scnt { return false; }
-                            let stot = scnt * sstr;
-                            let sdp = u32_low(sdp_v);
-                            if sdp < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, sdp, stot) { return false; }
-                            let sbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, stot, seal);
-                            let sbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, sdp, stot);
-                            if sbp == 0u32 { return false; }
-                            k1_emit_mem_copy(tape, module, sbuf, sbp, stot);
-                            var si_s = 0u32;
-                            while si_s < scnt {
-                                invariant si_s <= scnt
-                                decreases scnt - si_s
-                                wl_ty.push(sek);
-                                wl_src.push(sdp + si_s * sstr);
-                                wl_dst.push(k1_ct_ptr_add(tape, module, sbuf, si_s * sstr));
-                                si_s = si_s + 1u32;
-                            }
-                            let _ = mem_store_node(tape, fdst, sbuf, ptr_sz);
-                            let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, fdst, 8u32), constant_node(tape, TY_I64, scnt_v), 8u32);
-                            if ftk == K1TK_LIST {
-                                let _ = mem_store_node(tape, k1_ct_ptr_add(tape, module, fdst, 16u32), constant_node(tape, TY_I64, scnt_v), 8u32);
-                            }
-                        }
-                    } else {
-                        return false;
-                    }
-                } else if ftk == K1TK_FNPTR {
-                    if fsrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, fsrc, ptr_sz) { return false; }
-                    let frow_f = u32_low(k1_ct_heap_load(heap, fsrc, ptr_sz, false));
-                    let fdty_f = k1_ty_to_dew(module, fk);
-                    if frow_f == 0u32 {
-                        let _ = mem_store_node(tape, fdst, constant_node(tape, uty, 0u64), ptr_sz);
-                    } else if frow_f < module.length {
-                        mark_address_taken(module, frow_f);
-                        record_recursion_address(module, frow_f, fdty_f);
-                        record_invoke(module, fn_row, frow_f);
-                        tape.header_add_flag(16384u32);
-                        let faddr_f = value_node(tape, OP_ADDR_FUNC, frow_f, 0u32, fdty_f);
-                        let _ = mem_store_node(tape, fdst, faddr_f, ptr_sz);
-                    } else {
-                        return false;
-                    }
-                } else if ftk == K1TK_MEM_STRUCT {
-                    wl_ty.push(fk);
-                    wl_src.push(fsrc);
-                    wl_dst.push(fdst);
-                } else if ftk == K1TK_OPT {
-                    if k1_is_opt_niche(module, fk) {
-                        if fsrc >= K1_CT_HEAP_BASE && k1_ct_heap_range_ok(heap, fsrc, ptr_sz) {
-                            let p_np = u32_low(k1_ct_heap_load(heap, fsrc, ptr_sz, false));
-                            if p_np >= K1_CT_HEAP_BASE {
-                                let pte = k1_ty_inner(module, k1_ty_inner(module, fk));
-                                let pte_sz = k1_ty_byte_size(module, pte);
-                                let pte_al = k1_ty_byte_align(module, pte);
-                                if pte_sz > 0u32 && pte_sz <= K1_CT_HEAP_MAX_BYTES && k1_ct_heap_range_ok(heap, p_np, pte_sz) {
-                                    let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, pte_sz, if pte_al == 0u32 { 8u32 } else { pte_al });
-                                    let pbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, p_np, pte_sz);
-                                    if pbp == 0u32 { return false; }
-                                    k1_emit_mem_copy(tape, module, pbuf, pbp, pte_sz);
-                                    let _ = mem_store_node(tape, fdst, pbuf, ptr_sz);
-                                    if k1_ty_kind(module, pte) == K1TK_MEM_STRUCT {
-                                        wl_ty.push(pte);
-                                        wl_src.push(p_np);
-                                        wl_dst.push(pbuf);
-                                    } else if k1_ty_kind(module, pte) == K1TK_STRING {
-                                        if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, p_np, pbuf) { return false; }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        var cur_ok = fk;
-                        var cur_osrc = fsrc;
-                        var cur_odst = fdst;
-                        var odepth = 0u32;
-                        while k1_ty_kind(module, cur_ok) == K1TK_OPT && !k1_is_opt_niche(module, cur_ok) && odepth < 8u32 {
-                            invariant odepth <= 8u32
-                            decreases 8u32 - odepth
-                            odepth = odepth + 1u32;
-                            if cur_osrc < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, cur_osrc, 1u32) { cur_ok = 0u32; break; }
-                            let tag_o = u32_low(k1_ct_heap_load(heap, cur_osrc, 1u32, false));
-                            if tag_o == 0u32 { cur_ok = 0u32; break; }
-                            let poff_o = k1_opt_pay_off(module, cur_ok);
-                            cur_ok = k1_ty_inner(module, cur_ok);
-                            cur_osrc = cur_osrc + poff_o;
-                            cur_odst = k1_ct_ptr_add(tape, module, cur_odst, poff_o);
-                        }
-                        if cur_ok != 0u32 && !k1_ct_ty_is_plain_bytes(module, cur_ok) {
-                            let ptk_o = k1_ty_kind(module, cur_ok);
-                            if ptk_o == K1TK_STRING {
-                                if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, cur_osrc, cur_odst) { return false; }
-                            } else if ptk_o == K1TK_MEM_STRUCT {
-                                wl_ty.push(cur_ok);
-                                wl_src.push(cur_osrc);
-                                wl_dst.push(cur_odst);
-                            } else if ptk_o == K1TK_SPAN || ptk_o == K1TK_BUFFER || ptk_o == K1TK_LIST {
-                                if !k1_ct_bake_leaf_span_into_mem(tape, module, fn_row, heap, cur_ok, u32_pair(cur_osrc, cur_odst)) { return false; }
-                            } else if ptk_o == K1TK_FNPTR {
-                                if !k1_ct_heap_range_ok(heap, cur_osrc, ptr_sz) { return false; }
-                                let frow_o = u32_low(k1_ct_heap_load(heap, cur_osrc, ptr_sz, false));
-                                let fdty_o = k1_ty_to_dew(module, cur_ok);
-                                if frow_o == 0u32 {
-                                    let _ = mem_store_node(tape, cur_odst, constant_node(tape, uty, 0u64), ptr_sz);
-                                } else if frow_o < module.length {
-                                    mark_address_taken(module, frow_o);
-                                    record_recursion_address(module, frow_o, fdty_o);
-                                    record_invoke(module, fn_row, frow_o);
-                                    tape.header_add_flag(16384u32);
-                                    let faddr_o = value_node(tape, OP_ADDR_FUNC, frow_o, 0u32, fdty_o);
-                                    let _ = mem_store_node(tape, cur_odst, faddr_o, ptr_sz);
-                                } else {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                } else if ftk == K1TK_ENUM || ftk == K1TK_RESULT {
-                    let elo_e: Array<U32> = [1u32, 0u32, 0u32, 1u32, 1u32];
-                    k1_enum_mem_layout(module, fk, &elo_e);
-                    let tsz_e = elo_e[0u32];
-                    let poff_e = elo_e[1u32];
-                    if fsrc >= K1_CT_HEAP_BASE && k1_ct_heap_range_ok(heap, fsrc, tsz_e) {
-                        let tag_e = u32_low(k1_ct_heap_load(heap, fsrc, tsz_e, false));
-                        var pk_e = 0u32;
-                        if ftk == K1TK_OPT {
-                            if tag_e != 0u32 { pk_e = k1_ty_inner(module, fk); }
-                        } else if ftk == K1TK_RESULT {
-                            pk_e = if tag_e == 0u32 { k1_ty_inner(module, fk) } else { k1_ty_extra(module, fk) };
-                        } else {
-                            let esh = k1_ty_aux(module, fk);
-                            let ekm = k1_ty_extra(module, fk);
-                            let epk_off = if ekm > 1u32 && ekm + KTYD_WORDS <= module.length { module[ekm + KTYD_FIELD_K1TYS] } else { 0u32 };
-                            let env = if esh != 0u32 && esh + MOD_FN_STRIDE <= module.length { module[esh + MOD_FN_ARITY] } else { 0u32 };
-                            var evc = if esh != 0u32 && esh + MOD_FN_STRIDE <= module.length { module[esh + MOD_FN_CALLS_HEAD] } else { 0u32 };
-                            var evi = 0u32;
-                            while evi < env && evc + 5u32 < module.length {
-                                invariant evi <= env
-                                decreases env - evi
-                                if module[evc + K1_VAR_OFF_TAG] == tag_e {
-                                    if module[evc + K1_VAR_OFF_HAS_PAY] != 0u32 && epk_off != 0u32 && epk_off + evi < module.length {
-                                        pk_e = module[epk_off + evi];
-                                    }
-                                    break;
-                                }
-                                evc = module[evc + K1_VAR_OFF_NEXT];
-                                evi = evi + 1u32;
-                            }
-                        }
-                        if pk_e != 0u32 && (!k1_ct_ty_is_plain_bytes(module, pk_e) || k1_is_mem_agg(module, pk_e)) {
-                            let psrc_e = fsrc + poff_e;
-                            let pdst_e = k1_ct_ptr_add(tape, module, fdst, poff_e);
-                            let ptk_e = k1_ty_kind(module, pk_e);
-                            if ptk_e == K1TK_STRING {
-                                if !k1_ct_heap_range_ok(heap, psrc_e, ptr_sz) { return false; }
-                                let p_se = u32_low(k1_ct_heap_load(heap, psrc_e, ptr_sz, false));
-                                if p_se >= K1_CT_HEAP_BASE {
-                                    let sbuf_e = k1_ct_alloc_rt_mem(tape, module, fn_row, ptr_sz + 8u32, 8u32);
-                                    if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, p_se, sbuf_e) { return false; }
-                                    let _ = mem_store_node(tape, pdst_e, sbuf_e, ptr_sz);
-                                }
-                            } else if ptk_e == K1TK_FNPTR {
-                                if !k1_ct_heap_range_ok(heap, psrc_e, ptr_sz) { return false; }
-                                let frow_p = u32_low(k1_ct_heap_load(heap, psrc_e, ptr_sz, false));
-                                let fdty_p = k1_ty_to_dew(module, pk_e);
-                                if frow_p == 0u32 {
-                                    let _ = mem_store_node(tape, pdst_e, constant_node(tape, uty, 0u64), ptr_sz);
-                                } else if frow_p < module.length {
-                                    mark_address_taken(module, frow_p);
-                                    record_recursion_address(module, frow_p, fdty_p);
-                                    record_invoke(module, fn_row, frow_p);
-                                    tape.header_add_flag(16384u32);
-                                    let faddr_p = value_node(tape, OP_ADDR_FUNC, frow_p, 0u32, fdty_p);
-                                    let _ = mem_store_node(tape, pdst_e, faddr_p, ptr_sz);
-                                } else {
-                                    return false;
-                                }
-                            } else if k1_is_mem_agg(module, pk_e) {
-                                if !k1_ct_heap_range_ok(heap, psrc_e, ptr_sz) { return false; }
-                                let p_ct = u32_low(k1_ct_heap_load(heap, psrc_e, ptr_sz, false));
-                                if p_ct >= K1_CT_HEAP_BASE {
-                                    let psz_e = k1_ty_byte_size(module, pk_e);
-                                    let pal_e = k1_ty_byte_align(module, pk_e);
-                                    if psz_e == 0u32 {
-                                        let zp = k1_ct_alloc_rt_mem(tape, module, fn_row, 8u32, 8u32);
-                                        let _ = mem_store_node(tape, pdst_e, zp, ptr_sz);
-                                    } else if ptk_e == K1TK_MEM_STRUCT {
-                                        if !k1_ct_heap_range_ok(heap, p_ct, psz_e) { return false; }
-                                        let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, psz_e, pal_e);
-                                        let pbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, p_ct, psz_e);
-                                        if pbp == 0u32 { return false; }
-                                        k1_emit_mem_copy(tape, module, pbuf, pbp, psz_e);
-                                        let _ = mem_store_node(tape, pdst_e, pbuf, ptr_sz);
-                                        wl_ty.push(pk_e);
-                                        wl_src.push(p_ct);
-                                        wl_dst.push(pbuf);
-                                    } else if ptk_e == K1TK_SPAN || ptk_e == K1TK_BUFFER || ptk_e == K1TK_LIST {
-                                        let pbuf = k1_ct_alloc_rt_mem(tape, module, fn_row, psz_e, 8u32);
-                                        if !k1_ct_bake_leaf_span_into_mem(tape, module, fn_row, heap, pk_e, u32_pair(p_ct, pbuf)) { return false; }
-                                        let _ = mem_store_node(tape, pdst_e, pbuf, ptr_sz);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if ftk == K1TK_ARRAY {
-                    let aek = k1_ty_inner(module, fk);
-                    let acnt = k1_ty_aux(module, fk);
-                    let ast = k1_ty_extra(module, fk);
-                    if k1_ty_kind(module, aek) == K1TK_STRING && acnt <= 1024u32 {
-                        var ai = 0u32;
-                        while ai < acnt {
-                            invariant ai <= acnt
-                            decreases acnt - ai
-                            let aslot = k1_ct_ptr_add(tape, module, fdst, ai * ast);
-                            if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, fsrc + ai * ast, aslot) {
-                                return false;
-                            }
-                            ai = ai + 1u32;
-                        }
-                    } else {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
+                wl_ty.push(fk);
+                wl_src.push(csrc + foff);
+                wl_dst.push(k1_ct_ptr_add(tape, module, cdst, foff));
             }
             fi = fi + 1u32;
         }
@@ -7187,75 +7166,8 @@ local fn k1_ct_bake_mem_agg(
     if bp == 0u32 { return 0u32; }
     k1_emit_mem_copy(tape, module, dst, bp, sz);
     if !k1_ct_ty_is_plain_bytes(module, kty) {
-        if tk == K1TK_MEM_STRUCT {
+        if tk == K1TK_MEM_STRUCT || tk == K1TK_OPT || tk == K1TK_ENUM || tk == K1TK_RESULT {
             if !k1_ct_patch_mem_struct_fields(tape, module, fn_row, heap, kty, u32_pair(val_lo, dst)) { return 0u32; }
-        } else if tk == K1TK_OPT {
-            var cur_bo = kty;
-            var psrc_bo = val_lo;
-            var pdst_bo = dst;
-            var bdep = 0u32;
-            while k1_ty_kind(module, cur_bo) == K1TK_OPT && !k1_is_opt_niche(module, cur_bo) && bdep < 8u32 {
-                invariant bdep <= 8u32
-                decreases 8u32 - bdep
-                bdep = bdep + 1u32;
-                if psrc_bo < K1_CT_HEAP_BASE || !k1_ct_heap_range_ok(heap, psrc_bo, 1u32) { cur_bo = 0u32; break; }
-                let tag_bo = u32_low(k1_ct_heap_load(heap, psrc_bo, 1u32, false));
-                if tag_bo == 0u32 { cur_bo = 0u32; break; }
-                let poff_bo = k1_opt_pay_off(module, cur_bo);
-                cur_bo = k1_ty_inner(module, cur_bo);
-                psrc_bo = psrc_bo + poff_bo;
-                pdst_bo = k1_ct_ptr_add(tape, module, pdst_bo, poff_bo);
-            }
-            if cur_bo != 0u32 && !k1_ct_ty_is_plain_bytes(module, cur_bo) {
-                let itk_bo = k1_ty_kind(module, cur_bo);
-                let ptr_sz_bo = if target_is_64bit(module) { 8u32 } else { 4u32 };
-                let uty_bo = target_usize_type(module);
-                if itk_bo == K1TK_STRING {
-                    if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, psrc_bo, pdst_bo) { return 0u32; }
-                } else if itk_bo == K1TK_MEM_STRUCT {
-                    if !k1_ct_patch_mem_struct_fields(tape, module, fn_row, heap, cur_bo, u32_pair(psrc_bo, pdst_bo)) { return 0u32; }
-                } else if itk_bo == K1TK_SPAN || itk_bo == K1TK_BUFFER || itk_bo == K1TK_LIST {
-                    if !k1_ct_bake_span_into_mem(tape, module, fn_row, heap, cur_bo, u32_pair(psrc_bo, pdst_bo)) { return 0u32; }
-                } else if itk_bo == K1TK_FNPTR {
-                    if !k1_ct_heap_range_ok(heap, psrc_bo, ptr_sz_bo) { return 0u32; }
-                    let frow_bo = u32_low(k1_ct_heap_load(heap, psrc_bo, ptr_sz_bo, false));
-                    let fdty_bo = k1_ty_to_dew(module, cur_bo);
-                    if frow_bo == 0u32 {
-                        let _ = mem_store_node(tape, pdst_bo, constant_node(tape, uty_bo, 0u64), ptr_sz_bo);
-                    } else if frow_bo < module.length {
-                        mark_address_taken(module, frow_bo);
-                        record_recursion_address(module, frow_bo, fdty_bo);
-                        record_invoke(module, fn_row, frow_bo);
-                        tape.header_add_flag(16384u32);
-                        let faddr_bo = value_node(tape, OP_ADDR_FUNC, frow_bo, 0u32, fdty_bo);
-                        let _ = mem_store_node(tape, pdst_bo, faddr_bo, ptr_sz_bo);
-                    } else {
-                        return 0u32;
-                    }
-                } else if itk_bo == K1TK_PTR || k1_is_opt_niche(module, cur_bo) {
-                    if !k1_ct_heap_range_ok(heap, psrc_bo, ptr_sz_bo) { return 0u32; }
-                    let pp_bo = u32_low(k1_ct_heap_load(heap, psrc_bo, ptr_sz_bo, false));
-                    if pp_bo >= K1_CT_HEAP_BASE {
-                        let pte_bo = if itk_bo == K1TK_PTR { k1_ty_inner(module, cur_bo) } else { k1_ty_inner(module, k1_ty_inner(module, cur_bo)) };
-                        let pte_sz = k1_ty_byte_size(module, pte_bo);
-                        let pte_al = k1_ty_byte_align(module, pte_bo);
-                        if pte_sz > 0u32 && pte_sz <= K1_CT_HEAP_MAX_BYTES && k1_ct_heap_range_ok(heap, pp_bo, pte_sz) {
-                            let pbuf = k1_ct_alloc_baked(tape, module, fn_row, pte_sz, if pte_al == 0u32 { 8u32 } else { pte_al });
-                            let pbp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, pp_bo, pte_sz);
-                            if pbp == 0u32 { return 0u32; }
-                            k1_emit_mem_copy(tape, module, pbuf, pbp, pte_sz);
-                            let _ = mem_store_node(tape, pdst_bo, pbuf, ptr_sz_bo);
-                            if k1_ty_kind(module, pte_bo) == K1TK_MEM_STRUCT {
-                                if !k1_ct_patch_mem_struct_fields(tape, module, fn_row, heap, pte_bo, u32_pair(pp_bo, pbuf)) { return 0u32; }
-                            } else if k1_ty_kind(module, pte_bo) == K1TK_STRING {
-                                if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, pp_bo, pbuf) { return 0u32; }
-                            }
-                        }
-                    }
-                } else {
-                    return 0u32;
-                }
-            }
         } else if tk == K1TK_ARRAY {
             let elem_kty = k1_ty_inner(module, kty);
             let cnt = k1_ty_aux(module, kty);
@@ -7271,10 +7183,8 @@ local fn k1_ct_bake_mem_agg(
                     if !k1_ct_bake_str_into_mem(tape, module, fn_row, heap, val_lo + i * st, slot_p) { return 0u32; }
                 } else if etk == K1TK_SPAN || etk == K1TK_BUFFER || etk == K1TK_LIST {
                     if !k1_ct_bake_span_into_mem(tape, module, fn_row, heap, elem_kty, u32_pair(val_lo + i * st, slot_p)) { return 0u32; }
-                } else if etk == K1TK_MEM_STRUCT {
-                    if !k1_ct_patch_mem_struct_fields(tape, module, fn_row, heap, elem_kty, u32_pair(val_lo + i * st, slot_p)) { return 0u32; }
                 } else {
-                    return 0u32;
+                    if !k1_ct_patch_mem_struct_fields(tape, module, fn_row, heap, elem_kty, u32_pair(val_lo + i * st, slot_p)) { return 0u32; }
                 }
                 i = i + 1u32;
             }
@@ -7422,36 +7332,40 @@ fn k1_ct_emit_baked_value(
         return 0u32;
     }
 
-    // 3. Typed pointer `*T` and niche nullable pointer `?*T`: bake pointee if it points into comptime heap
+    // 3. Typed pointer `*T` and niche nullable pointer `?*T`: deep-bake pointee (never leak raw VM heap pointers!)
     if tk == K1TK_PTR || k1_is_opt_niche(module, kty) {
         if val_lo == 0u32 && val_hi == 0u32 { return constant_node(tape, dty, 0u64); }
-        if heap.length >= K1_CT_HEAP_HDR_WORDS && val_hi == 0u32 && val_lo >= K1_CT_HEAP_BASE {
-            let inner = if tk == K1TK_PTR { k1_ty_inner(module, kty) } else { k1_ty_inner(module, k1_ty_inner(module, kty)) };
-            if inner != 0u32 && inner != TY_UNIT && inner != K1TY_NEVER {
-                if k1_is_mem_agg(module, inner) {
-                    let baked = k1_ct_bake_mem_agg(tape, module, fn_row, heap, inner, val_lo);
-                    if baked != 0u32 { return rebrand_value(tape, baked, dty); }
-                } else if k1_ty_kind(module, inner) == K1TK_STRING {
-                    let ssz = k1_ty_byte_size(module, inner);
-                    let dst = k1_ct_alloc_baked(tape, module, fn_row, ssz, 8u32);
-                    if k1_ct_bake_str_into_mem(tape, module, fn_row, heap, val_lo, dst) {
-                        return rebrand_value(tape, dst, dty);
-                    }
-                } else if k1_ct_ty_is_plain_bytes(module, inner) {
-                    let isz = k1_ty_byte_size(module, inner);
-                    let ial = k1_ty_byte_align(module, inner);
-                    if isz > 0u32 && isz <= K1_CT_HEAP_MAX_BYTES && k1_ct_heap_range_ok(heap, val_lo, isz) {
-                        let dst = k1_ct_alloc_baked(tape, module, fn_row, isz, ial);
-                        let bp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, val_lo, isz);
-                        if bp != 0u32 {
-                            k1_emit_mem_copy(tape, module, dst, bp, isz);
-                            return rebrand_value(tape, dst, dty);
-                        }
-                    }
-                }
+        if heap.length < K1_CT_HEAP_HDR_WORDS || val_hi != 0u32 || val_lo < K1_CT_HEAP_BASE { return 0u32; }
+        let inner = if tk == K1TK_PTR { k1_ty_inner(module, kty) } else { k1_ty_inner(module, k1_ty_inner(module, kty)) };
+        if inner == 0u32 || inner == TY_UNIT || inner == K1TY_NEVER { return 0u32; }
+        if k1_is_mem_agg(module, inner) {
+            let baked = k1_ct_bake_mem_agg(tape, module, fn_row, heap, inner, val_lo);
+            if baked != 0u32 { return rebrand_value(tape, baked, dty); }
+            return 0u32;
+        }
+        if k1_ty_kind(module, inner) == K1TK_STRING {
+            let ssz = k1_ty_byte_size(module, inner);
+            let dst = k1_ct_alloc_baked(tape, module, fn_row, ssz, 8u32);
+            if k1_ct_bake_str_into_mem(tape, module, fn_row, heap, val_lo, dst) {
+                return rebrand_value(tape, dst, dty);
+            }
+            return 0u32;
+        }
+        let isz = k1_ty_byte_size(module, inner);
+        let ial = k1_ty_byte_align(module, inner);
+        if isz > 0u32 && isz <= K1_CT_HEAP_MAX_BYTES && k1_ct_heap_range_ok(heap, val_lo, isz) {
+            let dst = k1_ct_alloc_baked(tape, module, fn_row, isz, ial);
+            let bp = k1_ct_emit_heap_blob_ptr(tape, module, fn_row, heap, val_lo, isz);
+            if bp == 0u32 { return 0u32; }
+            k1_emit_mem_copy(tape, module, dst, bp, isz);
+            if k1_ct_ty_is_plain_bytes(module, inner) {
+                return rebrand_value(tape, dst, dty);
+            }
+            if k1_ct_patch_mem_struct_fields(tape, module, fn_row, heap, inner, u32_pair(val_lo, dst)) {
+                return rebrand_value(tape, dst, dty);
             }
         }
-        return constant_node(tape, dty, v64);
+        return 0u32;
     }
 
     if heap.length < K1_CT_HEAP_HDR_WORDS { return 0u32; }
