@@ -218,6 +218,72 @@ def verify_cargo_6lang_interop(dew_cli: str, compiler: str, tmp: Path):
     )
 
 
+def verify_proc_macro_6lang_interop(dew_cli: str, compiler: str, tmp: Path) -> None:
+    """Verify FeCtVm-interpreted Cargo `[lib] proc-macro = true` crate (`#[proc_macro_derive]`,
+    `#[proc_macro_attribute]`, item & expr `#[proc_macro]`, plus helper fns via YIELD_NEED_CALLEE)
+    linked at compile time with Dew, Rust, C99, Zig, K1, and Lean 4 across all 4 targets."""
+    pm_inputs = [
+        "--cargo",
+        "fixtures/rust/proc_macro_interop/Cargo.toml",
+        "fixtures/rust/proc_macro_interop/lib_rust.rs",
+        "fixtures/rust/proc_macro_interop/caller_c.c",
+        "fixtures/rust/proc_macro_interop/caller_zig.zig",
+        "fixtures/rust/proc_macro_interop/caller_k1.k1",
+        "fixtures/rust/proc_macro_interop/caller_lean.lean",
+        "fixtures/rust/proc_macro_interop/main.dew",
+    ]
+    env = dict(os.environ)
+    env["DEW_COMPILER"] = compiler
+
+    # 1. Native x86_64 Linux build + run with --verify-ir
+    exe = tmp / "pm_6lang_x86_64"
+    obj_rel = tmp / "pm_6lang_rel.o"
+    obj_dbg = tmp / "pm_6lang_dbg.o"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(exe), *pm_inputs],
+        env=env,
+    )
+    run([str(exe)], timeout=15)
+
+    # 2. --opt=release --debug-info=full .text byte-identity
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(obj_rel), *pm_inputs],
+        env=env,
+    )
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--debug-info=full", "--target", "x86_64", "--os", "linux", "-o", str(obj_dbg), *pm_inputs],
+        env=env,
+    )
+    rel_bytes = extract_text_bytes(obj_rel)
+    dbg_bytes = extract_text_bytes(obj_dbg)
+    if rel_bytes != dbg_bytes:
+        raise RuntimeError("proc_macro_6lang_interop: .text mismatch between --opt=release and --opt=release --debug-info=full")
+
+    # 3. wasm32-wasi build + Wasmtime execution
+    wasm_exe = tmp / "pm_6lang.wasm"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "wasm32-wasi", "-o", str(wasm_exe), *pm_inputs],
+        env=env,
+    )
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+    run([wasmtime, str(wasm_exe)], timeout=15)
+
+    # 4. Cross-ISA --verify-ir compile for aarch64 and riscv64
+    for arch in ("aarch64", "riscv64"):
+        obj_cross = tmp / f"pm_6lang_{arch}.o"
+        run(
+            [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--target", arch, "--os", "linux", "-o", str(obj_cross), *pm_inputs],
+            env=env,
+        )
+
+    print(
+        f"  [ok] proc_macro_6lang_interop (FeCtVm Cargo proc-macro -> 6 langs): "
+        f"x86_64 (run + debug .text eq, {len(rel_bytes)} B) + wasm32-wasi (run) + aarch64 + riscv64"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -257,6 +323,7 @@ def main() -> int:
         for name, inputs in fixtures:
             verify_rust_fixture(args.compiler, args.dewlink, name, inputs, tmp)
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
+        verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
 
     for nf in neg_fixtures:
         verify_negative_borrow_fixture(args.compiler, nf)
