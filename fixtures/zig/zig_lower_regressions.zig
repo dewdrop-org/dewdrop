@@ -1140,6 +1140,225 @@ fn testRound3ControlFlowAndAlloc() void {
     expect(al2.resize(b, 32));
 }
 
+fn r35ErrDeferInner(log: *u32) error{A}!void {
+    errdefer {
+        defer log.* = log.* * 10 + 2;
+        log.* = log.* * 10 + 1;
+    }
+    return error.A;
+}
+
+fn r35MemcpyArrSlice(d: *[3]u8, s: []const u8) void {
+    @memcpy(d, s);
+}
+
+fn r35MemmoveArrSlice(d: []u8, s: *const [3]u8) void {
+    @memmove(d, s);
+}
+
+fn r35SentSliceOpt(s: []const ?*u8, hi: usize) []const ?*u8 {
+    return s[0..hi :null];
+}
+
+fn r35SentSliceU64(s: []const u64, hi: usize) []const u64 {
+    return s[0..hi :0x1_0000_0001];
+}
+
+fn r35DeferPreAndInner() u32 {
+    var x: u32 = 10;
+    {
+        defer {
+            const inner: u32 = 5;
+            x += inner;
+        }
+        const later: u32 = 99;
+        _ = later;
+    }
+    return x;
+}
+
+const R35Pair = struct { a: u32, b: u32 };
+
+fn testRound3WaveGLowerPart2() void {
+    // ZIG-R3-5-01: continue inside nested labeled blocks
+    var i1: u32 = 0;
+    var sum1: u32 = 0;
+    while (i1 < 4) : (i1 += 1) {
+        a: {
+            b: {
+                if (i1 == 2) continue;
+                break :b;
+            }
+            sum1 += 1;
+            break :a;
+        }
+    }
+    expect(sum1 == 3);
+
+    // ZIG-R3-5-02: continue inside labeled block expression (with defer unwind)
+    var i2: u32 = 0;
+    var acc2: u32 = 0;
+    var def2: u32 = 0;
+    while (i2 < 4) : (i2 += 1) {
+        const v: u32 = blk: {
+            defer def2 += 1;
+            if (i2 == 2) continue;
+            break :blk i2 * 10;
+        };
+        acc2 += v;
+    }
+    expect(acc2 == 40 and def2 == 4);
+
+    // ZIG-R3-5-03: valid constant-bounds slices on arrays
+    const a4 = [4]u8{ 10, 20, 30, 0 };
+    const s4 = a4[0..4];
+    expect(s4.len == 4 and s4[0] == 10 and s4[3] == 0);
+    const s3z = a4[0..3 :0];
+    expect(s3z.len == 3 and s3z[2] == 30);
+
+    // ZIG-R3-5-04: sentinel slice on ?*u8 with :null
+    var x0: u8 = 7;
+    const opts = [3]?*u8{ &x0, &x0, null };
+    const os_c = opts[0..2 :null];
+    expect(os_c.len == 2);
+    const os_d = r35SentSliceOpt(opts[0..], 2);
+    expect(os_d.len == 2);
+
+    // ZIG-R3-5-05: 64-bit sentinel slice preserves upper 32 bits
+    const u64s = [3]u64{ 11, 22, 0x1_0000_0001 };
+    const u64_c = u64s[0..2 :0x1_0000_0001];
+    expect(u64_c.len == 2 and u64_c[1] == 22);
+    const u64_d = r35SentSliceU64(u64s[0..], 2);
+    expect(u64_d.len == 2 and u64_d[0] == 11);
+
+    // ZIG-R3-5-06: @memcpy / @memmove mixing *[N]T and []T (matching len)
+    var d3 = [3]u8{ 0, 0, 0 };
+    const src3 = [3]u8{ 4, 5, 6 };
+    r35MemcpyArrSlice(&d3, src3[0..]);
+    expect(d3[0] == 4 and d3[2] == 6);
+    var d3b = [3]u8{ 0, 0, 0 };
+    r35MemmoveArrSlice(d3b[0..], &d3);
+    expect(d3b[0] == 4 and d3b[1] == 5 and d3b[2] == 6);
+
+    // ZIG-R3-5-07: valid @shuffle
+    const sha = @Vector(4, i32){ 10, 20, 30, 40 };
+    const shb = @Vector(4, i32){ 100, 200, 300, 400 };
+    const shr = @shuffle(i32, sha, shb, [4]i32{ 3, -1, 0, -4 });
+    expect(shr[0] == 40 and shr[1] == 100 and shr[2] == 10 and shr[3] == 400);
+
+    // ZIG-R3-5-08: wide @Vector(64, u32) -> @Vector(64, u8) @intCast
+    const wu32: @Vector(64, u32) = @splat(200);
+    const wu8: @Vector(64, u8) = @intCast(wu32);
+    expect(wu8[0] == 200 and wu8[63] == 200);
+
+    // ZIG-R3-5-09: wide @Vector(64, f32) -> @Vector(64, i32) @intFromFloat
+    const wf32: @Vector(64, f32) = @splat(42.5);
+    const wi32: @Vector(64, i32) = @intFromFloat(wf32);
+    expect(wi32[0] == 42 and wi32[63] == 42);
+
+    // ZIG-R3-5-10: inline for continue inside if + defer unwinding
+    var ilog: u32 = 0;
+    inline for (.{ u8, u16, u32 }, 0..) |_, ii| {
+        ilog += 100;
+        if (ii == 1) continue;
+        ilog += 1;
+    }
+    expect(ilog == 302);
+    var idlog: u32 = 0;
+    inline for (.{ 0, 1, 2 }) |k| {
+        defer idlog += 10;
+        if (k == 1) continue;
+        idlog += 1;
+    }
+    expect(idlog == 32);
+
+    // ZIG-R3-5-11: inner defer inside errdefer executes
+    var elog: u32 = 0;
+    r35ErrDeferInner(&elog) catch {};
+    expect(elog == 12);
+
+    // ZIG-R3-5-13: defer sees pre-defer & inner locals
+    expect(r35DeferPreAndInner() == 15);
+
+    // ZIG-R3-5-14: checked vector +,-,* and wrapping +%,-%,*%
+    const va = @Vector(4, u8){ 1, 200, 3, 4 };
+    const vb = @Vector(4, u8){ 2, 10, 4, 5 };
+    const vadd = va + vb;
+    expect(vadd[0] == 3 and vadd[1] == 210 and vadd[3] == 9);
+    const vwrap = va +% @Vector(4, u8){ 0, 100, 0, 0 };
+    expect(vwrap[1] == 44);
+
+    // ZIG-R3-5-15: @reduce on @Vector(128, f128) & f80
+    const vf128: @Vector(128, f128) = @splat(1.0);
+    expect(@reduce(.Add, vf128) == 128.0);
+    const vf80: @Vector(128, f80) = @splat(1.0);
+    expect(@reduce(.Add, vf80) == 128.0);
+
+    // ZIG-R3-5-16: @mulAdd on @Vector(128, f128) & f80
+    const ma128 = @mulAdd(@Vector(128, f128), @as(@Vector(128, f128), @splat(2.0)), @as(@Vector(128, f128), @splat(3.0)), @as(@Vector(128, f128), @splat(4.0)));
+    expect(ma128[0] == 10.0 and ma128[63] == 10.0 and ma128[127] == 10.0);
+    const ma80 = @mulAdd(@Vector(128, f80), @as(@Vector(128, f80), @splat(2.0)), @as(@Vector(128, f80), @splat(3.0)), @as(@Vector(128, f80), @splat(4.0)));
+    expect(ma80[0] == 10.0 and ma80[127] == 10.0);
+
+    // ZIG-R3-5-17: @reduce on >32-bit bit-int vector wraps at bit width
+    const v33 = @Vector(4, u33){ 0x1_FFFF_FFFF, 2, 0, 0 };
+    expect(@reduce(.Add, v33) == 1);
+
+    // ZIG-R3-5-18: @intCast @Vector(4, u128) -> @Vector(4, u32)
+    const vu128 = @Vector(4, u128){ 10, 20, 30, 40 };
+    const vu32: @Vector(4, u32) = @intCast(vu128);
+    expect(vu32[0] == 10 and vu32[3] == 40);
+
+    // ZIG-R3-5-19: @intFromFloat @Vector(4, f64) -> @Vector(4, u128)
+    const vf64_w = @Vector(4, f64){ 1.0, 2.0, 3.0, 4.0 };
+    const vu128_f: @Vector(4, u128) = @intFromFloat(vf64_w);
+    expect(vu128_f[0] == 1 and vu128_f[3] == 4);
+
+    // ZIG-R3-5-20: @floatCast @Vector(64, f16) <-> @Vector(64, f32)
+    const wf16: @Vector(64, f16) = @splat(3.5);
+    const wf32_c: @Vector(64, f32) = @floatCast(wf16);
+    expect(wf32_c[0] == 3.5 and wf32_c[63] == 3.5);
+    const wf16_back: @Vector(64, f16) = @floatCast(wf32_c);
+    expect(wf16_back[0] == 3.5 and wf16_back[63] == 3.5);
+
+    // ZIG-R3-5-21: @atomicRmw f32/f64 .Min/.Max IEEE-754 minNum/maxNum with NaN
+    var af32: f32 = 5.0;
+    const nan32: f32 = std.math.nan(f32);
+    expect(@atomicRmw(f32, &af32, .Min, nan32, .seq_cst) == 5.0);
+    expect(af32 == 5.0);
+    expect(@atomicRmw(f32, &af32, .Max, nan32, .seq_cst) == 5.0);
+    expect(af32 == 5.0);
+    var af64: f64 = 5.0;
+    const nan64: f64 = std.math.nan(f64);
+    expect(@atomicRmw(f64, &af64, .Min, nan64, .seq_cst) == 5.0);
+    expect(af64 == 5.0);
+    expect(@atomicRmw(f64, &af64, .Max, nan64, .seq_cst) == 5.0);
+    expect(af64 == 5.0);
+    af64 = nan64;
+    _ = @atomicRmw(f64, &af64, .Min, 5.0, .seq_cst);
+    expect(af64 == 5.0);
+
+    // ZIG-R3-5-22/23/24: valid atomic orderings & ops
+    var au32: u32 = 1;
+    @atomicStore(u32, &au32, 2, .release);
+    expect(@atomicLoad(u32, &au32, .acquire) == 2);
+    expect(@cmpxchgStrong(u32, &au32, 2, 3, .acq_rel, .acquire) == null);
+    expect(au32 == 3);
+    var apair = R35Pair{ .a = 1, .b = 2 };
+    const prev_p = @atomicRmw(R35Pair, &apair, .Xchg, R35Pair{ .a = 7, .b = 8 }, .seq_cst);
+    expect(prev_p.a == 1 and apair.a == 7 and apair.b == 8);
+
+    // ZIG-R3-5-25: valid @reduce on bool & float
+    const vb4 = @Vector(4, bool){ true, false, true, true };
+    expect(!@reduce(.And, vb4) and @reduce(.Or, vb4) and @reduce(.Xor, vb4));
+
+    // ZIG-R3-5-26: valid @select with @Vector(N, bool) & [N]bool
+    const sl_a = @Vector(4, u32){ 1, 2, 3, 4 };
+    const sl_b = @Vector(4, u32){ 10, 20, 30, 40 };
+    const sl_r = @select(u32, @Vector(4, bool){ true, false, true, false }, sl_a, sl_b);
+    expect(sl_r[0] == 1 and sl_r[1] == 20 and sl_r[2] == 3 and sl_r[3] == 40);
+}
+
 pub fn main() void {
     testSaturatingAndOverflow();
     testErrorsOptionalsAndSret();
@@ -1151,4 +1370,5 @@ pub fn main() void {
     testRound2WaveG();
     testRound3ArithmeticAndFloats();
     testRound3ControlFlowAndAlloc();
+    testRound3WaveGLowerPart2();
 }
