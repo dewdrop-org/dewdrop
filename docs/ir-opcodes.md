@@ -245,3 +245,22 @@ Cross-target first-class SSA opcodes for vector lane shuffle/swizzle, bitwise ve
 ### Proof Tape (`PROOF_TAPE`) & Verified Fact Bit
 
 Under `--prove`, `self_host/00_schema/proof_tape.dew` and `self_host/00_schema/ir_opcodes.dew` define the flat 4-word `PROOF_TAPE` (`PF_STRIDE = 4`: `[pf_op, dst_fact, a1, a2]`, opcodes `PF_CONST..PF_DISCHARGE = 1..17`), fact kinds (`PFACT_* = 1..13`), obligation kinds (`POB_* = 0..11`), and verdicts (`PVERDICT_* = 0..2`) checked linearly by `proof_check.dew`. Once verified, `proof_opt_bridge.dew` marks proven bounds-checked runtime calls with `RUNTIME_SVC_PROVEN_BOUNDS_BIT = 512` so backends elide redundant bounds checks (see [docs/formal-verification.md](formal-verification.md)).
+
+## Multi-Language Fat Pointers, Saturating/Bitrev & SSA-Tape Borrow-Checking Opcodes (`216..226`)
+
+Shared DewIR extended primitives lowered across all 4 targets (`x86_64`, `aarch64`, `riscv64`, `wasm32`) and used by the zero-AST Rust frontend (`self_host/10_frontend/rs_*.dew`) and SSA-tape NLL borrow checker (`self_host/20_midend/borrow_check.dew`):
+
+| ID | Constant | Classification | Disassembly / Semantics |
+| --- | --- | --- | --- |
+| `216` | `OP_FAT_PTR_MAKE` | `IR_PROP_PURE` | `$id = fat_ptr.make $data, $meta` — pair `{data_ptr, meta_word}` (slice len or `dyn Trait` vtable ptr) |
+| `217` | `OP_FAT_PTR_DATA` | `IR_PROP_PURE` | `$id = fat_ptr.data $fp` — extract data pointer (folds to `$data` on `OP_FAT_PTR_MAKE`) |
+| `218` | `OP_FAT_PTR_META` | `IR_PROP_PURE` | `$id = fat_ptr.meta $fp` — extract metadata word (folds to `$meta` on `OP_FAT_PTR_MAKE`) |
+| `219` | `OP_ARITH_SAT` | `IR_PROP_PURE` | `$id = <ty>.sat_{add,sub}_{u,s} $a, $b` — saturating unsigned/signed add & sub (`SAT_*` subops) |
+| `220` | `OP_BIT_REV` | `IR_PROP_PURE` | `$id = <ty>.bitrev $val` — bit-reversal (`u8`/`u16`/`u32`/`u64`) |
+| `222` | `OP_ASSUME_HINT` | `IR_PROP_META` | Non-trapping optimizer/niche assumption hint; erased in `ir_legalize.dew` |
+| `223` | `OP_BORROW_LOAN` (`OP_BORROW_FIRST`) | `IR_PROP_EFFECT` | `$id = borrow.loan $place, <flags>` — create shared/mut/two-phase/reborrow/raw loan on byte range `[off, off+len)` |
+| `224` | `OP_BORROW_MOVE` | `IR_PROP_EFFECT` | `borrow.move $place, <flags>` — mark whole or partial byte range `[off, off+len)` moved |
+| `225` | `OP_BORROW_USE` | `IR_PROP_EFFECT` | `borrow.use $place, <flags>` — read/write/reinit/drop conflict & move-state check on `[off, off+len)` |
+| `226` | `OP_BORROW_END` (`OP_BORROW_LAST`) | `IR_PROP_EFFECT` | `borrow.end $loan` — explicit lexical loan release |
+
+After `borrow_check_module` verifies a function's borrow graph and promotes non-escaping `&mut` loads/stores to `MEM_FLAG_RESTRICT` (`noalias`), it rewrites `OP_BORROW_LOAN -> OP_ALIAS` and `OP_BORROW_MOVE/USE/END -> OP_TOMBSTONE` (unless `--dump-ir` is active) so downstream `mem2reg` promotes Rust locals directly to SSA registers with zero runtime cost.

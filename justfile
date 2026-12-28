@@ -1055,6 +1055,7 @@ ci-core:
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-lean
+    {{ quote(just_executable()) }} check-rust
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
 
@@ -1065,6 +1066,7 @@ ci-release-core:
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-lean
+    {{ quote(just_executable()) }} check-rust
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
@@ -1188,6 +1190,7 @@ pre-pr: self-host check-stdlib-manifest check-layers check-backend-isolation che
     {{ quote(just_executable()) }} check-dewbug
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-cross
+    {{ quote(just_executable()) }} check-rust
     {{ quote(just_executable()) }} check-cli
 
 # Build and install the self-hosted compiler and standalone CLI tools into ~/.dewdrop and ~/.local/bin.
