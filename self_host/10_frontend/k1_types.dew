@@ -6055,6 +6055,10 @@ local fn k1_parse_type_inner(pos: U32, limit: U32, module: Words, ns_hash: U32, 
             if !has_ns {
                 let bsc = k1_builtin_scalar_ty(seg_tok);
                 if bsc != 0u32 { base_ty = if bsc == TY_STRING { k1_make_str_ty(module) } else { bsc }; break; }
+                if feature_word(seg_tok, "ordering") {
+                    base_ty = k1_make_ordering_ty(module);
+                    break;
+                }
             }
             let eff_ns_in = if abs_root { 0u32 } else { ns_hash };
             var sym = if has_ns {
@@ -8160,26 +8164,235 @@ fn k1_get_or_create_eq_fn(module: Words, ekty: U32) -> U32 {
     frow
 }
 
-fn k1_check_cast_compat(module: Words, src_kty: U32, dst_kty: U32, is_narrow: Bool) -> Bool {
-    if src_kty == 0u32 || dst_kty == 0u32 || src_kty == dst_kty {
+// Lossless K1 scalar widening: same signedness & wider (`u8->u64`, `i8->i64`), or unsigned -> strictly wider signed (`u8->i16/i32/i64`, `u16->i32/i64`, `u32->i64`), or `f32 -> f64`.
+fn k1_scalar_widens_lossless(module: Words, src_k: U32, dst_k: U32) -> Bool {
+    if src_k == dst_k {
+        prove src_k == dst_k
+        return true;
+    }
+    if src_k == TY_F32 && dst_k == TY_F64 { return true; }
+    if !k1_is_int_dew(src_k) || !k1_is_int_dew(dst_k) { return false; }
+    let sd = repr_type(module, src_k);
+    let dd = repr_type(module, dst_k);
+    if sd == dd { return true; }
+    let sb = k1_int_bits(sd);
+    let db = k1_int_bits(dd);
+    let ss = k1_is_signed_dew(sd);
+    let ds = k1_is_signed_dew(dd);
+    if ss == ds { return sb <= db; }
+    !ss && ds && sb < db
+}
+
+// Helper: check whether `kty` is a 0-field empty struct (`type heap = {}`, `type c-varargs = {}`, etc.)
+fn k1_is_empty_struct(module: Words, kty: U32) -> Bool {
+    let tk = k1_ty_kind(module, kty);
+    if tk != K1TK_STRUCT && tk != K1TK_MEM_STRUCT { return false; }
+    let sh = k1_ty_aux(module, kty);
+    if sh == 0u32 { return false; }
+    prove sh != 0u32
+    if sh + MOD_FN_STRIDE > module.length { return false; }
+    module[sh + MOD_FN_ARITY] == 0u32
+}
+
+// Strict iterative assignability check (`got_kty` assignable to `exp_kty`), zero recursion, fail-closed.
+fn k1_types_assignable(module: Words, got_kty: U32, exp_kty: U32) -> Bool {
+    if exp_kty == 0u32 || exp_kty == K1TY_ANY_FN { return true; }
+    if got_kty == K1TY_NEVER { return true; }
+    if got_kty == 0u32 { return false; }
+
+    var cur_g = got_kty;
+    var cur_e = exp_kty;
+    var depth = 0u32;
+    while depth < 8u32 {
+        invariant depth <= 8u32
+        decreases 8u32 - depth
+        depth = depth + 1u32;
+        if cur_g >= K1TY_STATIC_INT_BASE { cur_g = TY_I64; }
+        if cur_e >= K1TY_STATIC_INT_BASE { cur_e = TY_I64; }
+        if k1_ty_kind(module, cur_g) == K1TK_STATIC_VAL { cur_g = k1_ty_inner(module, cur_g); }
+        if k1_ty_kind(module, cur_e) == K1TK_STATIC_VAL { cur_e = k1_ty_inner(module, cur_e); }
+        if cur_g == cur_e || cur_e == 0u32 || cur_g == K1TY_NEVER || cur_e == K1TY_ANY_FN { return true; }
+        if cur_g == 0u32 { return false; }
+        if cur_g == K1TY_ATOMIC_ORD_LIT && cur_e == K1TY_ATOMIC_ORD { return true; }
+        if k1_is_str_ty(module, cur_g) || k1_is_str_ty(module, cur_e) {
+            return k1_is_str_ty(module, cur_g) && k1_is_str_ty(module, cur_e);
+        }
+        if cur_g == TY_BOOL || cur_e == TY_BOOL { return cur_g == TY_BOOL && cur_e == TY_BOOL; }
+        if cur_g == TY_UNIT || cur_e == TY_UNIT {
+            return (cur_g == TY_UNIT || k1_is_empty_struct(module, cur_g)) &&
+                (cur_e == TY_UNIT || k1_is_empty_struct(module, cur_e));
+        }
+
+        let gtk = k1_ty_kind(module, cur_g);
+        let etk = k1_ty_kind(module, cur_e);
+
+        // Primitive scalars (exact match or lossless widening only; no narrowing, no signed->unsigned, no bool<->int, no int<->float)
+        if gtk == 0u32 && etk == 0u32 {
+            return k1_scalar_widens_lossless(module, cur_g, cur_e);
+        }
+        // `T` implicitly lifts to `?T`; `?T` -> `?U` checks inner
+        if etk == K1TK_OPT {
+            let ei = k1_ty_inner(module, cur_e);
+            if gtk == K1TK_OPT {
+                let gi = k1_ty_inner(module, cur_g);
+                if gi == 0u32 || ei == 0u32 { return true; }
+                cur_g = gi;
+                cur_e = ei;
+                continue;
+            }
+            if ei == 0u32 { return true; }
+            cur_e = ei;
+            continue;
+        }
+        if gtk == K1TK_OPT { return false; }
+
+        // `result[T, E]`
+        if etk == K1TK_RESULT || gtk == K1TK_RESULT {
+            if etk != K1TK_RESULT || gtk != K1TK_RESULT { return false; }
+            let g_ok = k1_ty_inner(module, cur_g);
+            let e_ok = k1_ty_inner(module, cur_e);
+            let g_er = k1_ty_extra(module, cur_g);
+            let e_er = k1_ty_extra(module, cur_e);
+            if g_ok != 0u32 && e_ok != 0u32 && g_ok != e_ok &&
+                !(k1_is_str_ty(module, g_ok) && k1_is_str_ty(module, e_ok)) { return false; }
+            if g_er != 0u32 && e_er != 0u32 && g_er != e_er &&
+                !(k1_is_str_ty(module, g_er) && k1_is_str_ty(module, e_er)) { return false; }
+            return true;
+        }
+
+        // Pointers `*T` / `ptr` (`*T` is invariant in K1: `*handle2` must NOT coerce to `*{ index: size }`!)
+        if etk == K1TK_PTR || gtk == K1TK_PTR {
+            if cur_e == K1TY_RAW_PTR && gtk == K1TK_PTR { return true; }
+            if etk != K1TK_PTR || gtk != K1TK_PTR { return false; }
+            let gi_p = k1_ty_inner(module, cur_g);
+            let ei_p = k1_ty_inner(module, cur_e);
+            if gi_p == ei_p || ei_p == 0u32 { return true; }
+            if k1_is_str_ty(module, gi_p) && k1_is_str_ty(module, ei_p) { return true; }
+            if (gi_p == TY_UNIT || k1_is_empty_struct(module, gi_p)) && (ei_p == TY_UNIT || k1_is_empty_struct(module, ei_p)) { return true; }
+            return false;
+        }
+
+        // Function pointers & callables (detailed check performed by `k1_coerce_callable_to_fnptr`)
+        if etk == K1TK_FNPTR {
+            return gtk == K1TK_FNPTR || gtk == K1TK_NAMED_FN || gtk == K1TK_CLOSURE;
+        }
+
+        // Enums (nominal distinctness; anonymous structural enum target accepts structurally matching nominal enum)
+        if etk == K1TK_ENUM || gtk == K1TK_ENUM {
+            if etk != K1TK_ENUM || gtk != K1TK_ENUM { return false; }
+            if cur_g == cur_e { return true; }
+            let e_meta = k1_ty_extra(module, cur_e);
+            let e_is_anon = e_meta <= 1u32 || (e_meta + KTYD_WORDS <= module.length && module[e_meta + KTYD_NAME_S] >= module[e_meta + KTYD_NAME_E]);
+            if !e_is_anon { return false; }
+            if k1_ty_byte_size(module, cur_g) != k1_ty_byte_size(module, cur_e) { return false; }
+            let g_sh = k1_ty_aux(module, cur_g);
+            let e_sh = k1_ty_aux(module, cur_e);
+            if g_sh == 0u32 || e_sh == 0u32 || g_sh + MOD_FN_STRIDE > module.length || e_sh + MOD_FN_STRIDE > module.length { return false; }
+            let g_vc = module[g_sh + MOD_FN_ARITY];
+            let e_vc = module[e_sh + MOD_FN_ARITY];
+            if g_vc != e_vc { return false; }
+            let g_vb = module[g_sh + MOD_FN_CALLS_HEAD];
+            let e_vb = module[e_sh + MOD_FN_CALLS_HEAD];
+            let g_meta = k1_ty_extra(module, cur_g);
+            let g_pk = if g_meta > 1u32 && g_meta + KTYD_WORDS <= module.length { module[g_meta + KTYD_FIELD_K1TYS] } else { 0u32 };
+            let e_pk = if e_meta > 1u32 && e_meta + KTYD_WORDS <= module.length { module[e_meta + KTYD_FIELD_K1TYS] } else { 0u32 };
+            var gvd = g_vb;
+            var evd = e_vb;
+            var vi = 0u32;
+            while vi < g_vc {
+                invariant vi <= g_vc
+                decreases g_vc - vi
+                if gvd == 0u32 || evd == 0u32 || gvd + 5u32 >= module.length || evd + 5u32 >= module.length { return false; }
+                if !k1_span_eq(module[gvd], module[gvd + 1u32], module[evd], module[evd + 1u32]) { return false; }
+                if module[gvd + 2u32] != module[evd + 2u32] { return false; }
+                if g_pk != 0u32 && e_pk != 0u32 && g_pk + vi < module.length && e_pk + vi < module.length {
+                    if module[g_pk + vi] != module[e_pk + vi] { return false; }
+                }
+                gvd = module[gvd + 4u32];
+                evd = module[evd + 4u32];
+                vi = vi + 1u32;
+            }
+            return true;
+        }
+
+        // Structs (nominal distinctness + packed/union match + structural check for anonymous target structs)
+        if (etk == K1TK_MEM_STRUCT || etk == K1TK_STRUCT) && (gtk == K1TK_MEM_STRUCT || gtk == K1TK_STRUCT) {
+            if k1_is_empty_struct(module, cur_g) && k1_is_empty_struct(module, cur_e) { return true; }
+            if k1_is_packed_struct(module, cur_g) != k1_is_packed_struct(module, cur_e) { return false; }
+            if k1_is_union_ty(module, cur_g) != k1_is_union_ty(module, cur_e) { return false; }
+            let g_nom = k1_ty_extra(module, cur_g);
+            let e_nom = k1_ty_extra(module, cur_e);
+            if e_nom > 1u32 { return cur_g == cur_e; }
+            let g_sh = k1_ty_aux(module, cur_g);
+            let e_sh = k1_ty_aux(module, cur_e);
+            if g_sh == 0u32 || e_sh == 0u32 || g_sh + MOD_FN_STRIDE > module.length || e_sh + MOD_FN_STRIDE > module.length { return false; }
+            let g_fc = module[g_sh + MOD_FN_ARITY];
+            let e_fc = module[e_sh + MOD_FN_ARITY];
+            if g_fc != e_fc { return false; }
+            let g_fb = module[g_sh + MOD_FN_CALLS_HEAD];
+            let e_fb = module[e_sh + MOD_FN_CALLS_HEAD];
+            var fi = 0u32;
+            while fi < g_fc {
+                invariant fi <= g_fc
+                decreases g_fc - fi
+                let gfd = g_fb + fi * 4u32;
+                let efd = e_fb + fi * 4u32;
+                if gfd + 3u32 >= module.length || efd + 3u32 >= module.length { return false; }
+                if !k1_span_eq(module[gfd], module[gfd + 1u32], module[efd], module[efd + 1u32]) { return false; }
+                let gfk = module[gfd + 2u32];
+                let efk = module[efd + 2u32];
+                if gfk != efk && !(k1_is_str_ty(module, gfk) && k1_is_str_ty(module, efk)) &&
+                    !(k1_ty_kind(module, gfk) == 0u32 && k1_ty_kind(module, efk) == 0u32 &&
+                      repr_type(module, gfk) == repr_type(module, efk) && k1_is_int_dew(gfk) && k1_is_int_dew(efk)) {
+                    return false;
+                }
+                fi = fi + 1u32;
+            }
+            return true;
+        }
+
+        // Fixed arrays & SIMD vectors
+        if etk == K1TK_ARRAY || etk == K1TK_VECTOR {
+            if gtk != etk || k1_ty_aux(module, cur_g) != k1_ty_aux(module, cur_e) { return false; }
+            cur_g = k1_ty_inner(module, cur_g);
+            cur_e = k1_ty_inner(module, cur_e);
+            continue;
+        }
+
+        // `span[T]`, `list[T]`, `buffer[T]`, `atomic/cell[T]`
+        if etk == K1TK_SPAN || etk == K1TK_LIST || etk == K1TK_BUFFER || etk == K1TK_ATOMIC_CELL {
+            if gtk == etk || (etk == K1TK_SPAN && (gtk == K1TK_ARRAY || gtk == K1TK_LIST || gtk == K1TK_BUFFER)) {
+                let gi = k1_ty_inner(module, cur_g);
+                let ei = k1_ty_inner(module, cur_e);
+                if gi == 0u32 || ei == 0u32 { return true; }
+                cur_g = gi;
+                cur_e = ei;
+                continue;
+            }
+            return false;
+        }
+
+        // `dyn` trait/fn objects
+        if etk == K1TK_DYN && gtk == K1TK_DYN {
+            return k1_ty_inner(module, cur_g) == k1_ty_inner(module, cur_e);
+        }
+
+        return false;
+    }
+    false
+}
+
+fn k1_check_cast_compat(module: Words, src_kty_in: U32, dst_kty_in: U32, is_narrow: Bool) -> Bool {
+    let src_kty = if k1_ty_kind(module, src_kty_in) == K1TK_STATIC_VAL { k1_ty_inner(module, src_kty_in) } else { src_kty_in };
+    let dst_kty = if k1_ty_kind(module, dst_kty_in) == K1TK_STATIC_VAL { k1_ty_inner(module, dst_kty_in) } else { dst_kty_in };
+    if src_kty == 0u32 || dst_kty == 0u32 || src_kty == dst_kty || src_kty == K1TY_NEVER {
         return true;
     }
     let stk = k1_ty_kind(module, src_kty);
     let dtk = k1_ty_kind(module, dst_kty);
-    if stk == K1TK_FNPTR && dtk == K1TK_FNPTR {
-        let skp = k1_ty_aux(module, src_kty);
-        let dkp = k1_ty_aux(module, dst_kty);
-        if skp != 0u32 && dkp != 0u32 && skp < module.length && dkp < module.length {
-            let s_var = (module[skp] & U32_SIGN_BIT) != 0u32;
-            let d_var = (module[dkp] & U32_SIGN_BIT) != 0u32;
-            if s_var != d_var || (module[skp] & U32_LOW31_MASK) != (module[dkp] & U32_LOW31_MASK) {
-                return false;
-            }
-        }
-    }
     // Raw pointer casts
     if dst_kty == K1TY_RAW_PTR {
-        return stk == K1TK_PTR || (stk == K1TK_OPT && k1_ty_kind(module, k1_ty_inner(module, src_kty)) == K1TK_PTR) || src_kty == K1TY_RAW_PTR;
+        return stk == K1TK_PTR || stk == K1TK_FNPTR || (stk == K1TK_OPT && k1_ty_kind(module, k1_ty_inner(module, src_kty)) == K1TK_PTR) || src_kty == K1TY_RAW_PTR;
     }
     if src_kty == K1TY_RAW_PTR {
         if dtk == K1TK_PTR { return is_narrow; }
@@ -8235,9 +8448,11 @@ fn k1_check_cast_compat(module: Words, src_kty: U32, dst_kty: U32, is_narrow: Bo
         let skp = k1_ty_aux(module, src_kty);
         let dkp = k1_ty_aux(module, dst_kty);
         if skp == 0u32 || dkp == 0u32 || skp >= module.length || dkp >= module.length { return true; }
-        let sar = module[skp];
-        let dar = module[dkp];
-        if sar != dar { return false; }
+        let s_var = (module[skp] & U32_SIGN_BIT) != 0u32;
+        let d_var = (module[dkp] & U32_SIGN_BIT) != 0u32;
+        let sar = module[skp] & U32_LOW31_MASK;
+        let dar = module[dkp] & U32_LOW31_MASK;
+        if s_var != d_var || sar != dar { return false; }
         let sret = k1_ty_to_dew(module, k1_ty_inner(module, src_kty));
         let dret = k1_ty_to_dew(module, k1_ty_inner(module, dst_kty));
         if (sret == TY_F32 || sret == TY_F64) != (dret == TY_F32 || dret == TY_F64) { return false; }
@@ -8250,8 +8465,7 @@ fn k1_check_cast_compat(module: Words, src_kty: U32, dst_kty: U32, is_narrow: Bo
             let dp = k1_ty_to_dew(module, dpk);
             if (sp == TY_F32 || sp == TY_F64) != (dp == TY_F32 || dp == TY_F64) { return false; }
             if !is_narrow {
-                if (sp == TY_U8 && dp == TY_I8) || (sp == TY_I8 && dp == TY_U8) ||
-                    (sp == TY_U16 && dp == TY_I16) || (sp == TY_I16 && dp == TY_U16) { return false; }
+                if (k1_is_int_dew(sp) && k1_is_int_dew(dp) && k1_is_signed_dew(sp) != k1_is_signed_dew(dp)) { return false; }
                 // Contravariant param check: `dst_param` must safely widen to `src_param`!
                 if dpk == K1TY_RAW_PTR && spk != K1TY_RAW_PTR { return false; }
                 if k1_ty_kind(module, spk) == K1TK_PTR && k1_ty_kind(module, dpk) == K1TK_PTR {
@@ -8284,14 +8498,28 @@ fn k1_check_cast_compat(module: Words, src_kty: U32, dst_kty: U32, is_narrow: Bo
         if !is_narrow && d_nv < s_nv { return false; }
         return true;
     }
-    // Signed -> unsigned widening rejected in safe `.as`
+    // Strict allowlist for scalar conversions (fail-closed!)
     let sd = k1_ty_to_dew(module, src_kty);
     let dd = k1_ty_to_dew(module, dst_kty);
-    if !is_narrow && (sd == TY_I8 || sd == TY_I16 || sd == TY_I32 || sd == TY_I64) &&
-        (dd == TY_U8 || dd == TY_U16 || dd == TY_U32 || dd == TY_U64) {
-        return false;
+    // Enum/tag/char/bool -> integer
+    if (stk == K1TK_ENUM || stk == K1TK_ENUM_TAG || src_kty == K1TY_CHAR || src_kty == K1TY_ORDERING || src_kty == TY_BOOL) &&
+        dtk == 0u32 && k1_is_int_dew(dst_kty) {
+        return true;
     }
-    true
+    // Integer -> char
+    if stk == 0u32 && k1_is_int_dew(src_kty) && dst_kty == K1TY_CHAR {
+        return true;
+    }
+    // Integer/Float <-> Integer/Float
+    let s_num = stk == 0u32 && (k1_is_int_dew(src_kty) || src_kty == TY_F32 || src_kty == TY_F64);
+    let d_num = dtk == 0u32 && (k1_is_int_dew(dst_kty) || dst_kty == TY_F32 || dst_kty == TY_F64);
+    if s_num && d_num {
+        if !is_narrow && k1_is_int_dew(sd) && k1_is_int_dew(dd) && k1_is_signed_dew(sd) && !k1_is_signed_dew(dd) {
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 fn k1_span_hash_str(s: String) -> U32 {

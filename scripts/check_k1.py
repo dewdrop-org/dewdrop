@@ -37,6 +37,7 @@ def main() -> int:
 
     repo = Path(__file__).resolve().parent.parent
     dew = str((repo / args.dew).resolve()) if not os.path.isabs(args.dew) else args.dew
+    compiler = str((repo / args.compiler).resolve()) if not os.path.isabs(args.compiler) else args.compiler
     fixtures_dir = repo / "fixtures" / "k1"
     fixtures = sorted(fixtures_dir.glob("*.k1"))
     if not fixtures:
@@ -78,7 +79,11 @@ def main() -> int:
         if not verify_repr_k1_and_linking(dew, repo, tmp):
             return 1
 
-    print(f"check-k1 PASSED ({len(fixtures)} fixtures + #repr(k1) & linking)")
+        # 5. Strict K1 type-checking negative suite & #static comptime regression tests
+        if not verify_k1_typecheck_and_comptime(compiler, dew, repo, tmp):
+            return 1
+
+    print(f"check-k1 PASSED ({len(fixtures)} fixtures + #repr(k1) & linking + strict typecheck & comptime)")
     return 0
 
 
@@ -331,6 +336,95 @@ pub fn main() -> I32 {
                 print(f"FAIL: upstream k1 .o run (rc={ures.returncode})\n{ures.stderr}{ures.stdout}", file=sys.stderr)
                 return False
             print("PASS: upstream k1 .o binary ABI interop with #repr(k1)")
+    return True
+
+
+def verify_k1_typecheck_and_comptime(compiler: str, dew: str, repo: Path, tmp: Path) -> bool:
+    neg_dir = tmp / "neg_k1"
+    neg_dir.mkdir()
+    k1_rt = str((repo / "stdlib" / "k1_rt.dew").resolve())
+    neg_cases = [
+        ("if_int", "fn main(): i32 { if 7 { return 1i32 }; 0i32 }"),
+        ("while_int", "fn main(): i32 { while 7 { break }; 0i32 }"),
+        ("require_int", "fn main(): i32 { require 7 else return 1i32; 0i32 }"),
+        ("and_int_lhs", "fn main(): i32 { let _ = 7 and true; 0i32 }"),
+        ("or_int_rhs", "fn main(): i32 { let _ = false or 7; 0i32 }"),
+        ("not_int", "fn main(): i32 { let _ = not 7; 0i32 }"),
+        ("assert_int", "fn main(): i32 { assert(7); 0i32 }"),
+        ("match_guard_int", "fn main(): i32 { let x = 1; let _ = if x is { n if 7 -> n, _ -> 0 }; 0i32 }"),
+        ("let_bool_int", "fn main(): i32 { let _b: bool = 7; 0i32 }"),
+        ("let_narrow_i64_i32", "fn main(): i32 { let a: i64 = 1; let _b: i32 = a; 0i32 }"),
+        ("let_sign_flip", "fn main(): i32 { let a: i32 = 1; let _b: u32 = a; 0i32 }"),
+        ("let_str_to_int", 'fn main(): i32 { let _x: i64 = "hi"; 0i32 }'),
+        ("let_u8_ovf", "fn main(): i32 { let _x: u8 = 256; 0i32 }"),
+        ("let_neg_u8", "fn main(): i32 { let _x: u8 = -1; 0i32 }"),
+        ("let_no_init", "fn main(): i32 { let _x: i64; 0i32 }"),
+        ("let_unknown_ty", "fn main(): i32 { let _x: NoSuchType = 1; 0i32 }"),
+        ("assign_rvalue", "fn main(): i32 { 7 = 8; 0i32 }"),
+        ("assign_mismatch", 'fn main(): i32 { let x: i64 = 1; x = "bad"; 0i32 }'),
+        ("ret_mismatch", "fn f(): i32 { let x: i64 = 1; x }\nfn main(): i32 { f() }"),
+        ("ret_missing", "fn f(): i32 { let _x = 1 }\nfn main(): i32 { f() }"),
+        ("call_too_few", "fn f(a: i64, b: i64): i64 { a + b }\nfn main(): i32 { let _ = f(1); 0i32 }"),
+        ("call_too_many", "fn f(a: i64): i64 { a }\nfn main(): i32 { let _ = f(1, 2); 0i32 }"),
+        ("call_arg_mismatch", 'fn f(a: i64): i64 { a }\nfn main(): i32 { let _ = f("no"); 0i32 }'),
+        ("nominal_struct", "type a = { x: i64 }\ntype b = { x: i64 }\nfn f(v: a): i64 { v.x }\nfn main(): i32 { let v: b = .{ x = 1 }; let _ = f(v); 0i32 }"),
+        ("bool_add", "fn main(): i32 { let _ = true + true; 0i32 }"),
+        ("bool_eq_int", "fn main(): i32 { let _ = true == 7; 0i32 }"),
+        ("signed_unsigned_add", "fn main(): i32 { let a: i32 = 1; let b: u32 = 2; let _ = a + b; 0i32 }"),
+        ("int_float_add", "fn main(): i32 { let a: i64 = 1; let b: f64 = 2.0; let _ = a + b; 0i32 }"),
+        ("neg_bool", "fn main(): i32 { let _ = -true; 0i32 }"),
+        ("if_branch_mismatch", 'fn main(): i32 { let _ = if true { 1 } else { "x" }; 0i32 }'),
+        ("if_value_no_else", "fn main(): i32 { let _x: i64 = if true { 1 }; 0i32 }"),
+        ("match_non_exhaustive", "type c = either { a, b }\nfn f(x: c): i64 { if x is { :a -> 1 } }\nfn main(): i32 { let _ = f(:a); 0i32 }"),
+        ("match_arm_mismatch", 'type c = either { a, b }\nfn f(x: c): i64 { if x is { :a -> 1, :b -> "x" } }\nfn main(): i32 { let _ = f(:a); 0i32 }'),
+        ("is_null_int", "fn main(): i32 { let x: i64 = 0; let _ = x is null; 0i32 }"),
+        ("deref_non_ptr", "fn main(): i32 { let x: i64 = 42; let _ = x.*; 0i32 }"),
+        ("cast_str_int", 'fn main(): i32 { let _ = "hi".as[i64]; 0i32 }'),
+        ("break_outside", "fn main(): i32 { break; 0i32 }"),
+        ("for_non_iter", "fn main(): i32 { for x in 42 { let _ = x }; 0i32 }"),
+        ("match_scope_leak", "type o = either { none, some(i64) }\nfn main(): i32 { let v: o = :some(5); if v is { :some leaked -> let _ = leaked, :none -> {} }; let _ = leaked; 0i32 }"),
+        ("static_fuel_oom", "fn fib(n: i64): i64 { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main(): i32 { let _x: i64 = #static fib(35); 0i32 }"),
+        ("static_trap", "fn main(): i32 { let _x: i64 = #static { assert(false); 1 }; 0i32 }"),
+    ]
+    for name, src in neg_cases:
+        f_k1 = neg_dir / f"{name}.k1"
+        f_k1.write_text(src + "\n", encoding="utf-8")
+        res = run_cmd([compiler, "--target", "x86_64", "--os", "linux", k1_rt, str(f_k1)], cwd=repo, timeout=10)
+        if res.returncode == 0 or res.returncode not in (1, 2):
+            print(
+                f"FAIL: negative K1 case '{name}' expected clean compile rejection (rc=1), got rc={res.returncode}\n{res.stderr}",
+                file=sys.stderr,
+            )
+            return False
+
+    # Positive comptime regression: fib(25) and fib(29) both in-function and top-level `#static`
+    fib_k1 = neg_dir / "comptime_fib29.k1"
+    fib_k1.write_text(
+        """fn fib(n: i64): i64 {
+  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+let TOP_FIB29: i64 = #static fib(29)
+fn main(): i32 {
+  let a: i64 = #static fib(25)
+  let b: i64 = #static fib(29)
+  if a != 75025 { return 1i32 }
+  if b != 514229 { return 2i32 }
+  if TOP_FIB29 != 514229 { return 3i32 }
+  0i32
+}
+""",
+        encoding="utf-8",
+    )
+    fib_bin = neg_dir / "comptime_fib29"
+    bres = run_cmd([dew, "build", "--verify-ir", "-o", str(fib_bin), str(fib_k1)], cwd=repo, timeout=15)
+    if bres.returncode != 0:
+        print(f"FAIL: comptime fib(29) build (rc={bres.returncode})\n{bres.stderr}{bres.stdout}", file=sys.stderr)
+        return False
+    eres = run_cmd([str(fib_bin)], cwd=repo, timeout=5)
+    if eres.returncode != 0:
+        print(f"FAIL: comptime fib(29) run (rc={eres.returncode})\n{eres.stderr}{eres.stdout}", file=sys.stderr)
+        return False
+    print(f"PASS: strict K1 type-check ({len(neg_cases)} negative cases) + #static fib(29) comptime")
     return True
 
 
