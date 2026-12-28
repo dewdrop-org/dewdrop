@@ -12439,6 +12439,7 @@ local fn zl_emit_alloc_method(ctx: &ZigCtx, recv_v: Words, fname: U64, args_span
 }
 
 // Lower `asm [volatile] ("syscall" : outputs : inputs : clobbers)` directly to `zig_rt_syscall0..6`.
+#locality("cold")
 local fn zl_lower_asm_simple(ctx: &ZigCtx, tmpl: U64, ins: U32, ine: U32, rp: U32) -> Bool {
     let tape = ctx.tape;
     let module = ctx.module;
@@ -12838,6 +12839,135 @@ local fn zl_lower_asm_wasm_line(ctx: &ZigCtx, ls_le: U64, in_h: Words, in_r: Wor
 }
 
 #locality("cold")
+local fn zl_lower_asm_x86_line(ctx: &ZigCtx, ls_le: U64, in_h: Words, in_r: Words, wstate: Words) -> Unit {
+    // Handle x86 AT&T `cmp[q|l]? %[rhs], %[lhs]` and `cmov<cc>[q|l]? %[src], %[dst]` via branchless `OP_SELECT`.
+    let ls0 = u32_low(ls_le);
+    let le0 = u32_high(ls_le);
+    if ls0 >= le0 || wstate.length < 6u32 { return; }
+    let tape = ctx.tape;
+    let module = ctx.module;
+    let tinfo: Array<U32> = [0u32, 0u32];
+    let n_in = if in_h.length < in_r.length { in_h.length } else { in_r.length };
+    var seg_s = ls0;
+    while seg_s < le0 {
+        invariant seg_s <= le0
+        decreases le0 - seg_s
+        var seg_e = seg_s;
+        var next_s = le0;
+        while seg_e < le0 {
+            invariant seg_e <= le0
+            decreases le0 - seg_e
+            let b = source_byte(seg_e);
+            if b == 59u32 { next_s = seg_e + 1u32; break; }
+            if b == 92u32 && seg_e + 1u32 < le0 && source_byte(seg_e + 1u32) == 110u32 { next_s = seg_e + 2u32; break; }
+            seg_e = seg_e + 1u32;
+        }
+        let w0 = zig_scan_full(seg_s, seg_e, &tinfo);
+        if tinfo[0] == FETOK_IDENT {
+            let ws = u32_low(w0);
+            let we = u32_high(w0);
+            let is_cmp = fe_span_eq_str(w0, "cmp") || fe_span_eq_str(w0, "cmpq") || fe_span_eq_str(w0, "cmpl");
+            let is_cmov = ws + 5u32 <= we && source_byte(ws) == 99u32 && source_byte(ws + 1u32) == 109u32 &&
+                source_byte(ws + 2u32) == 111u32 && source_byte(ws + 3u32) == 118u32;
+            if is_cmp || is_cmov {
+                var op_h0 = 0u32; var op_h1 = 0u32; var got_ops = 0u32;
+                var xp = if we > seg_e { seg_e } else { we };
+                while xp < seg_e && got_ops < 2u32 {
+                    invariant xp <= seg_e
+                    decreases seg_e - xp
+                    let xt = zig_scan_full(xp, seg_e, &tinfo);
+                    if tinfo[0] == FETOK_EOF { break; }
+                    if tinfo[0] == FETOK_OP && fe_tok_is1(xt, 91u32) {
+                        let xnm = zig_scan_full(u32_high(xt), seg_e, &tinfo);
+                        if tinfo[0] == FETOK_IDENT {
+                            let xh = fe_span_hash(u32_low(xnm), u32_high(xnm));
+                            if got_ops == 0u32 { op_h0 = xh; } else { op_h1 = xh; }
+                            got_ops = got_ops + 1u32;
+                        }
+                    }
+                    let xn = u32_high(xt);
+                    if xn <= xp || xn > seg_e { break; }
+                    xp = xn;
+                }
+                if got_ops == 2u32 {
+                    var v0 = if op_h0 == wstate[0] && wstate[1] != 0u32 { wstate[1] } else { 0u32 };
+                    var v1 = if op_h1 == wstate[0] && wstate[1] != 0u32 { wstate[1] } else { 0u32 };
+                    var ki = 0u32;
+                    while ki < n_in {
+                        invariant ki <= n_in
+                        decreases n_in - ki
+                        if v0 == 0u32 && in_h[ki] == op_h0 { v0 = in_r[ki]; }
+                        if v1 == 0u32 && in_h[ki] == op_h1 { v1 = in_r[ki]; }
+                        ki = ki + 1u32;
+                    }
+                    if is_cmp {
+                        if v0 != 0u32 && v1 != 0u32 {
+                            // AT&T `cmp rhs, lhs` compares `lhs` against `rhs`
+                            wstate[3] = v1;
+                            wstate[4] = v0;
+                            wstate[5] = if fe_span_eq_str(w0, "cmpl") { 1u32 } else if fe_span_eq_str(w0, "cmpq") { 0u32 } else { 2u32 };
+                        }
+                    } else {
+                        let lhs_v = wstate[3];
+                        let rhs_v = wstate[4];
+                        if lhs_v != 0u32 && rhs_v != 0u32 && v0 != 0u32 && v1 != 0u32 {
+                            let cs = ws + 4u32;
+                            var ce = we;
+                            if ce >= cs + 2u32 {
+                                let lb_c = source_byte(ce - 1u32);
+                                if lb_c == 113u32 || (lb_c == 108u32 && !fe_span_eq_str(u32_pair(cs, ce), "nl")) {
+                                    ce = ce - 1u32;
+                                }
+                            }
+                            let cc = u32_pair(cs, ce);
+                            let lhs_d = if zl_is_ssa_row(tape, lhs_v) { (&tape.items[lhs_v]).item_type.raw() } else { TY_U64 };
+                            let rhs_d = if zl_is_ssa_row(tape, rhs_v) { (&tape.items[rhs_v]).item_type.raw() } else { TY_U64 };
+                            let is32 = wstate[5] == 1u32 || (wstate[5] == 2u32 &&
+                                lhs_d != TY_U64 && lhs_d != TY_I64 && rhs_d != TY_U64 && rhs_d != TY_I64);
+                            var cmp_op = 0u32;
+                            var is_sg = false;
+                            if fe_span_eq_str(cc, "be") || fe_span_eq_str(cc, "na") { cmp_op = if is32 { OP_I32_LE_U } else { OP_I64_LE_U }; }
+                            else if fe_span_eq_str(cc, "b") || fe_span_eq_str(cc, "c") || fe_span_eq_str(cc, "nae") { cmp_op = if is32 { OP_I32_LT_U } else { OP_I64_LT_U }; }
+                            else if fe_span_eq_str(cc, "a") || fe_span_eq_str(cc, "nbe") { cmp_op = if is32 { OP_I32_GT_U } else { OP_I64_GT_U }; }
+                            else if fe_span_eq_str(cc, "ae") || fe_span_eq_str(cc, "nb") || fe_span_eq_str(cc, "nc") { cmp_op = if is32 { OP_I32_GE_U } else { OP_I64_GE_U }; }
+                            else if fe_span_eq_str(cc, "e") || fe_span_eq_str(cc, "z") { cmp_op = if is32 { OP_I32_EQ } else { OP_I64_EQ }; }
+                            else if fe_span_eq_str(cc, "ne") || fe_span_eq_str(cc, "nz") { cmp_op = if is32 { OP_I32_NE } else { OP_I64_NE }; }
+                            else if fe_span_eq_str(cc, "l") || fe_span_eq_str(cc, "nge") { cmp_op = if is32 { OP_I32_LT_S } else { OP_I64_LT_S }; is_sg = true; }
+                            else if fe_span_eq_str(cc, "le") || fe_span_eq_str(cc, "ng") { cmp_op = if is32 { OP_I32_LE_S } else { OP_I64_LE_S }; is_sg = true; }
+                            else if fe_span_eq_str(cc, "g") || fe_span_eq_str(cc, "nle") { cmp_op = if is32 { OP_I32_GT_S } else { OP_I64_GT_S }; is_sg = true; }
+                            else if fe_span_eq_str(cc, "ge") || fe_span_eq_str(cc, "nl") { cmp_op = if is32 { OP_I32_GE_S } else { OP_I64_GE_S }; is_sg = true; }
+                            if cmp_op != 0u32 {
+                                let cmp_d = if is32 { if is_sg { TY_I32 } else { TY_U32 } } else if is_sg { TY_I64 } else { TY_U64 };
+                                let lc = zl_coerce_or_zero(tape, module, lhs_v, cmp_d);
+                                let rc = zl_coerce_or_zero(tape, module, rhs_v, cmp_d);
+                                let cond = value_node(tape, cmp_op, lc, rc, TY_BOOL);
+                                let dst_d = if zl_is_ssa_row(tape, v1) { (&tape.items[v1]).item_type.raw() } else { TY_U64 };
+                                let sc = zl_coerce_or_zero(tape, module, v0, dst_d);
+                                let sel = value_node_imm(tape, OP_SELECT, sc, v1, cond, dst_d);
+                                if op_h1 == wstate[0] {
+                                    wstate[1] = sel;
+                                } else {
+                                    var kj = 0u32;
+                                    while kj < n_in {
+                                        invariant kj <= n_in
+                                        decreases n_in - kj
+                                        if in_h[kj] == op_h1 { in_r[kj] = sel; break; }
+                                        kj = kj + 1u32;
+                                    }
+                                }
+                                wstate[2] = wstate[2] + 1u32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if next_s <= seg_s || next_s > le0 { break; }
+        seg_s = next_s;
+    }
+}
+
+#locality("cold")
 local fn zl_lower_asm_wasm(ctx: &ZigCtx, ins: U32, ine: U32, rp: U32) -> Bool {
     let tape = ctx.tape;
     let module = ctx.module;
@@ -12867,10 +12997,11 @@ local fn zl_lower_asm_wasm(ctx: &ZigCtx, ins: U32, ine: U32, rp: U32) -> Bool {
         if sn <= sp || sn > ine { break; }
         sp = sn;
     }
-    // Parse output operand `[name] "=r" (-> RetTy)` or `(var)`
+    // Parse output operand `[name] "=r"/"+" (-> RetTy)` or `(var)`
     var out_h = 0u32;
     var ret_ty = FETY_VOID;
     var out_lb = U32_MAX;
+    var out_is_rw = false;
     if out_s < out_e {
         var po = out_s;
         while po < out_e {
@@ -12881,6 +13012,8 @@ local fn zl_lower_asm_wasm(ctx: &ZigCtx, ins: U32, ine: U32, rp: U32) -> Bool {
             if tinfo[0] == FETOK_OP && fe_tok_is1(ot, 91u32) {
                 let onm = zig_scan_full(u32_high(ot), out_e, &tinfo);
                 if tinfo[0] == FETOK_IDENT { out_h = fe_span_hash(u32_low(onm), u32_high(onm)); }
+            } else if tinfo[0] == FETOK_STRING && u32_high(ot) > u32_low(ot) + 2u32 && source_byte(u32_low(ot) + 1u32) == 43u32 {
+                out_is_rw = true;
             } else if tinfo[0] == FETOK_OP && fe_tok_is1(ot, 40u32) {
                 let orp = zig_skip_balanced(ot, out_e, ZIG_DELIM_PAREN);
                 let ops = u32_high(ot);
@@ -12947,9 +13080,21 @@ local fn zl_lower_asm_wasm(ctx: &ZigCtx, ins: U32, ine: U32, rp: U32) -> Bool {
             ii = ii + 1u32;
         }
     }
-    // Execute Wasm instructions from `FETOK_ALT_STRING` / `FETOK_STRING` template tokens on a virtual SSA stack
+    // Execute Wasm / x86 cmp+cmov instructions from `FETOK_ALT_STRING` / `FETOK_STRING` template tokens
     let vst_r: Array<U32> = [];
-    let wstate: Array<U32> = [out_h, 0u32, 0u32];
+    var init_out = 0u32;
+    if out_is_rw && out_lb != U32_MAX {
+        let lsl0 = ctx.locs[out_lb + ZLOC_SLOT];
+        let ld0 = fe_ty_dew(module, ctx.locs[out_lb + ZLOC_FETY]);
+        init_out = if (ctx.locs[out_lb + ZLOC_FLAGS] & ZLOCF_MEM) != 0u32 {
+            zl_mem_load(tape, module, lsl0, ld0, 0u32)
+        } else if zl_is_ssa_row(tape, lsl0) {
+            (&tape.items[lsl0]).prop_3
+        } else {
+            constant_node(tape, ld0, 0u64)
+        };
+    }
+    let wstate: Array<U32> = [out_h, init_out, 0u32, 0u32, 0u32, 0u32];
     var tp = if ins > tmpl_e { tmpl_e } else { ins };
     while tp < tmpl_e {
         invariant tp <= tmpl_e
@@ -12988,7 +13133,11 @@ local fn zl_lower_asm_wasm(ctx: &ZigCtx, ins: U32, ine: U32, rp: U32) -> Bool {
                 ls = ls + 2u32;
             }
             if ls < le {
+                let prev_n = wstate[2];
                 zl_lower_asm_wasm_line(ctx, u32_pair(ls, le), &in_h, &in_r, &vst_r, &wstate);
+                if wstate[2] == prev_n {
+                    zl_lower_asm_x86_line(ctx, u32_pair(ls, le), &in_h, &in_r, &wstate);
+                }
             }
             let next_lp = if le < be_t { le + 1u32 } else { be_t };
             if next_lp <= lp_cur || next_lp > be_t { break; }
@@ -13016,6 +13165,7 @@ local fn zl_lower_asm_wasm(ctx: &ZigCtx, ins: U32, ine: U32, rp: U32) -> Bool {
     true
 }
 
+#locality("cold")
 local fn zl_lower_asm_expr(ctx: &ZigCtx, asm_te: U32, limit: U32) -> Bool {
     let tape = ctx.tape;
     let module = ctx.module;
