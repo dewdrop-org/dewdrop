@@ -189,6 +189,34 @@ NEGATIVE_ZIG_CASES = [
     ("static_call_add8_overflow", "fn add8(a: u8, b: u8) u8 { return a + b; } const g = add8(200, 100); pub fn main() void { if (g == 0) unreachable; }"),
     ("comptime_div_zero", "const x = 10 / 0; pub fn main() void { if (x == 0) unreachable; }"),
     ("comptime_mod_zero", "const x = 10 % 0; pub fn main() void { if (x == 0) unreachable; }"),
+    # Round-2 Wave R2-E & R2-F negative regressions
+    ("r2_06_enum_wrap128", "const E = enum(u8) { a = 0x1_0000_0000_0000_0000_0000_0000_0000_0000 }; pub fn main() void { _ = @sizeOf(E); }"),
+    ("r2_07_decl_u32_i32", "const T = @TypeOf(@as(u32, 1), @as(i32, -1)); pub fn main() void { _ = @sizeOf(T); }"),
+    ("r2_07_decl_f32_i32", "var f: f32 = 1.0; var i: i32 = 1; const T = @TypeOf(f, i); pub fn main() void { _ = @sizeOf(T); }"),
+    ("r2_09_enum_overflow", "const E = enum(u8) { a = 256 }; pub fn main() void { _ = @sizeOf(E); }"),
+    ("r2_09_enum_neg_unsigned", "const E = enum(u8) { a = -1 }; pub fn main() void { _ = @sizeOf(E); }"),
+    ("r2_09_enum_autoinc_overflow", "const E = enum(u8) { a = 255, b }; pub fn main() void { _ = @sizeOf(E); }"),
+    ("r2_09_enum_dup_tag", "const E = enum(u8) { a = 1, b = 1 }; pub fn main() void { _ = @sizeOf(E); }"),
+    ("r2_09_enum_dup_name", "const E = enum(u8) { a = 1, a = 2 }; pub fn main() void { _ = @sizeOf(E); }"),
+    ("r2_10_packed_underfill", "const P = packed struct(u32) { a: u8, b: u8 }; pub fn main() void { _ = @sizeOf(P); }"),
+    ("r2_10_packed_overfill", "const P = packed struct(u8) { a: u8, b: u8 }; pub fn main() void { _ = @sizeOf(P); }"),
+    ("r2_11_self_cycle", "const A = struct { a: A }; pub fn main() void { _ = @sizeOf(A); }"),
+    ("r2_11_mutual_cycle", "const A = struct { b: B }; const B = struct { a: A }; pub fn main() void { _ = @sizeOf(A); }"),
+    ("r2_11_3cycle", "const A = struct { b: B }; const B = struct { c: C }; const C = struct { a: [2]A }; pub fn main() void { _ = @sizeOf(A); }"),
+    ("r2_12_shl64", "const x = 1 << 64; pub fn main() void { if (x == 0) unreachable; }"),
+    ("r2_16_bin_digit2", "const x = 0b102; pub fn main() void { _ = x; }"),
+    ("r2_16_hex_digitg", "const x = 0x1g; pub fn main() void { _ = x; }"),
+    ("r2_16_oct_digit8", "const x = 0o78; pub fn main() void { _ = x; }"),
+    ("r2_16_u128_overflow", "const x: u128 = 0x1_0000_0000_0000_0000_0000_0000_0000_0005; pub fn main() void { _ = x; }"),
+    ("r2_16_hex_float_2dots", "const x: f64 = 0x1.2.3p0; pub fn main() void { _ = x; }"),
+    ("r2_16_hex_float_neg_2dots", "const x: f64 = -0x1.2.3p0; pub fn main() void { _ = x; }"),
+    ("r2_16_hex_float_empty_exp", "const x: f64 = 0x1.8p; pub fn main() void { _ = x; }"),
+    ("r2_17_dup_struct_field", "const S = struct { a: u8, a: u32 }; pub fn main() void { _ = @sizeOf(S); }"),
+    ("r2_18_struct_len_mismatch", 'const S = @Struct(.auto, null, &.{ "a", "b" }, &.{ u32 }, &.{ .{}, .{} }); pub fn main() void { _ = @sizeOf(S); }'),
+    ("r2_18_struct_bad_ty", 'const S = @Struct(.auto, null, &.{ "a" }, &.{ NoSuchType }, &.{ .{} }); pub fn main() void { _ = @sizeOf(S); }'),
+    ("r2_18_enum_len_mismatch", 'const E = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 0 }); pub fn main() void { _ = @sizeOf(E); }'),
+    ("r2_switch_f16", "pub fn main() void { var x: f16 = 1.5; _ = &x; const r: u8 = switch (x) { 1.5 => 1, else => 2 }; _ = r; }"),
+    ("r2_switch_f32", "pub fn main() void { var x: f32 = 1.5; _ = &x; const r: u8 = switch (x) { 1.5 => 1, else => 2 }; _ = r; }"),
 ]
 
 
@@ -271,6 +299,56 @@ TRAP_ZIG_CASES = [
     ("trap_shift_oob_bw", "fn f(a: u32, s: u6) u32 { return a << @intCast(s); } pub fn main() void { _ = f(1, 32); }"),
     ("trap_slice_reversed", "fn f(lo: usize, hi: usize) void { var arr = [_]u8{ 1, 2, 3, 4 }; _ = arr[lo..hi]; } pub fn main() void { f(3, 1); }"),
     ("trap_slice_oob_hi", "fn f(lo: usize, hi: usize) void { var arr = [_]u8{ 1, 2, 3, 4 }; _ = arr[lo..hi]; } pub fn main() void { f(1, 9); }"),
+    # Round-2 Wave R2-A, R2-B, R2-F runtime safety traps
+    ("r2_2_15_i7_min_div_m1", "fn f(a: i7, b: i7) i7 { return a / b; } pub fn main() u8 { return @as(u8, @intCast(@as(i32, f(-64, -1)) + 100)); }"),
+    ("r2_2_15_i33_min_div_m1", "fn f(a: i33, b: i33) i33 { return a / b; } pub fn main() u8 { return @as(u8, @intCast(@as(i64, f(-4294967296, -1)) & 255)); }"),
+    (
+        "r2_6_08_fba_nontail_double_free",
+        "const std = @import(\"std\");\n"
+        "pub fn main() !void {\n"
+        "    var buf: [256]u8 = undefined;\n"
+        "    var fba = std.heap.FixedBufferAllocator.init(&buf);\n"
+        "    const alloc = fba.allocator();\n"
+        "    const a = try alloc.alloc(u8, 16);\n"
+        "    const b = try alloc.alloc(u8, 16);\n"
+        "    const c = try alloc.alloc(u8, 16);\n"
+        "    _ = .{ b, c };\n"
+        "    alloc.free(a);\n"
+        "    alloc.free(a);\n"
+        "}",
+    ),
+    ("r2_2_01_u64_add_ovf", "pub fn main() void { var x: u64 = @as(u64, 0xFFFF_FFFF_FFFF_FFFF) + 1; _ = &x; }"),
+    ("r2_2_01_i64_add_ovf", "pub fn main() void { var x: i64 = @as(i64, 0x7FFF_FFFF_FFFF_FFFF) + 1; _ = &x; }"),
+    ("r2_2_01_u64_sub_ovf", "pub fn main() void { var x: u64 = @as(u64, 0x8000_0000_0000_0000) - @as(u64, 0x8000_0000_0000_0001); _ = &x; }"),
+    ("r2_2_02_shl_trunc_u32", "pub fn main() void { var a: u8 = 1; var b: u32 = 256; _ = .{ &a, &b }; const x = a << b; _ = x; }"),
+    ("r2_2_02_shr_trunc_u32", "pub fn main() void { var a: u8 = 1; var b: u32 = 256; _ = .{ &a, &b }; const x = a >> b; _ = x; }"),
+    ("r2_2_03_shl_ovf_trunc", "pub fn main() void { var a: u8 = 1; var b: u32 = 256; _ = .{ &a, &b }; const x = @shlWithOverflow(a, b); _ = x; }"),
+    ("r2_2_04_const_shl_u7", "pub fn main() void { var a: u7 = 1; _ = &a; const x = a << 7; _ = x; }"),
+    ("r2_2_04_const_shl_u8", "pub fn main() void { var a: u8 = 1; _ = &a; const x = a << 8; _ = x; }"),
+    ("r2_2_04_const_shl_u32", "pub fn main() void { var a: u32 = 1; _ = &a; const x = a << 32; _ = x; }"),
+    ("r2_2_05_const_neg_i8", "pub fn main() void { const x: i8 = -@as(i8, -128); _ = x; }"),
+    ("r2_2_05_const_neg_i32", "pub fn main() void { const x: i32 = -@as(i32, -2147483648); _ = x; }"),
+    ("r2_2_05_const_neg_i64", "pub fn main() void { var x: i64 = -@as(i64, -9223372036854775808); _ = &x; }"),
+    ("r2_2_06_rt_neg_i7", "pub fn main() void { var a: i7 = -64; _ = &a; const x = -a; _ = x; }"),
+    ("r2_2_06_rt_neg_i1", "pub fn main() void { var a: i1 = -1; _ = &a; const x = -a; _ = x; }"),
+    ("r2_2_09_wide4_add_ovf", "pub fn main() void { var a: u200 = (~@as(u200, 0)); var b: u200 = 1; _ = .{ &a, &b }; const x = a + b; _ = x; }"),
+    ("r2_2_09_wide4_sub_ovf", "pub fn main() void { var a: u200 = 0; var b: u200 = 1; _ = .{ &a, &b }; const x = a - b; _ = x; }"),
+    ("r2_2_09_wide4_mul_ovf", "pub fn main() void { var a: u200 = @as(u200, 1) << 150; var b: u200 = @as(u200, 1) << 60; _ = .{ &a, &b }; const x = a * b; _ = x; }"),
+    ("r2_2_10_wide_neg_i128", "pub fn main() void { var a: i128 = @as(i128, 1) << 127; _ = &a; const x = -a; _ = x; }"),
+    ("r2_2_10_wide_neg_i200", "pub fn main() void { var a: i200 = @as(i200, 1) << 199; _ = &a; const x = -a; _ = x; }"),
+    ("r2_2_11_u128_div0", "pub fn main() void { var a: u128 = 5; var b: u128 = 0; _ = .{ &a, &b }; const x = a / b; _ = x; }"),
+    ("r2_2_11_u128_rem0", "pub fn main() void { var a: u128 = 5; var b: u128 = 0; _ = .{ &a, &b }; const x = a % b; _ = x; }"),
+    ("r2_2_11_i128_min_div_neg1", "pub fn main() void { var a: i128 = @as(i128, 1) << 127; var b: i128 = -1; _ = .{ &a, &b }; const x = a / b; _ = x; }"),
+    ("r2_2_12_u256_to_u64", "pub fn main() void { var a: u256 = @as(u256, 1) << 128; _ = &a; const x: u64 = @intCast(a); _ = x; }"),
+    ("r2_2_12_i64_neg_to_u128", "pub fn main() void { var a: i64 = -1; _ = &a; const x: u128 = @intCast(a); _ = x; }"),
+    ("r2_2_12_u128_hi_to_i128", "pub fn main() void { var a: u128 = @as(u128, 1) << 127; _ = &a; const x: i128 = @intCast(a); _ = x; }"),
+    ("r2_2_13_u128_shl_exact", "pub fn main() void { var a: u128 = 3; var b: u7 = 127; _ = .{ &a, &b }; const x = @shlExact(a, b); _ = x; }"),
+    ("r2_2_13_u128_shr_exact", "pub fn main() void { var a: u128 = 3; var b: u7 = 1; _ = .{ &a, &b }; const x = @shrExact(a, b); _ = x; }"),
+    ("r2_2_16_signed_mod_neg", "pub fn main() void { var a: i32 = 5; var b: i32 = -3; _ = .{ &a, &b }; const x = @mod(a, b); _ = x; }"),
+    ("r2_2_17_opt_aligncast", "pub fn main() void { var buf: [16]u8 align(8) = @splat(0); const p: ?*align(1) u8 = @ptrCast(&buf[1]); const q: ?*align(8) u8 = @alignCast(p); _ = q; }"),
+    ("r2_2_17_nested_aligncast", "pub fn main() void { var buf: [16]u8 align(8) = @splat(0); const p: *align(1) u8 = @ptrCast(&buf[1]); const q: *align(8) u64 = @ptrCast(@alignCast(p)); _ = q; }"),
+    ("r2_2_17_align512", "pub fn main() void { var buf: [1024]u8 align(512) = @splat(0); const p: *align(1) u8 = @ptrCast(&buf[256]); const q: *align(512) u8 = @alignCast(p); _ = q; }"),
+    ("r2_2_17_align4096", "pub fn main() void { var buf: [8192]u8 align(4096) = @splat(0); const p: *align(1) u8 = @ptrCast(&buf[256]); const q: *align(4096) u8 = @alignCast(p); _ = q; }"),
 ]
 
 
@@ -355,6 +433,11 @@ def verify_zig_scanner_and_driver(compiler: str, dewlink: str, tmp: Path):
         [str(fs_asset), str(c_asset), str(emb_zig)],
         sd_dir,
     )
+
+    # Round-2 ZIG-R2-6-01: Wasm32 string-literal indexing (rodata vs stack memory)
+    wstr_zig = sd_dir / "wasm_str_idx.zig"
+    wstr_zig.write_text('pub fn main() void {\n    const s = "abc";\n    if (s[0] != 97 or s[2] != 99) @trap();\n}\n', encoding="utf-8")
+    verify_zig_fixture(compiler, dewlink, "zig_wasm_str_idx", [str(wstr_zig)], sd_dir)
 
 
 def main() -> int:
