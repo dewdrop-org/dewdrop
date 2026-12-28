@@ -14613,6 +14613,90 @@ def check_callee_returns_binding_collision_regressions(compiler: Path, tmp: Path
     )
 
 
+def check_window_sub_bound_regressions(compiler: Path, tmp: Path) -> None:
+    """Verify `PFACT_WINDOW_FIT` discharges duplicate `lim - off >= stride` / `> k` goals in mini-tapes."""
+    reg_dir = tmp / "window_sub_bounds"
+    reg_dir.mkdir(exist_ok=True)
+    pos_src = reg_dir / "pos.dew"
+    pos_src.write_text(
+        "pub fn u32_tok_guard(tok: U64) -> Bool {\n"
+        "    let first = u32_low(tok);\n"
+        "    let stop = u32_high(tok);\n"
+        "    if stop <= first || stop - first < 6u32 { return false; }\n"
+        "    prove stop - first >= 6u32;\n"
+        "    prove stop - first > 5u32;\n"
+        "    true\n"
+        "}\n"
+        "pub fn u64_sym_guard(lo: U64, hi: U64, k: U64) -> Bool {\n"
+        "    if hi < lo || hi - lo < k { return false; }\n"
+        "    prove hi - lo >= k;\n"
+        "    true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for target in ("x86_64", "wasm32-wasi"):
+        r_pos = run(
+            [str(compiler), f"--target={target}", "--prove-only", "--prove-strict", str(pos_src)],
+            check=False,
+        )
+        if r_pos.returncode != 0:
+            raise RuntimeError(
+                f"window_sub_bounds positive ({target}) failed (rc={r_pos.returncode}):\n{r_pos.stderr}"
+            )
+
+    neg_cases = [
+        (
+            "stronger_const",
+            "pub fn bad(tok: U64) -> Bool {\n"
+            "    let first = u32_low(tok);\n"
+            "    let stop = u32_high(tok);\n"
+            "    if stop <= first || stop - first < 6u32 { return false; }\n"
+            "    prove stop - first >= 7u32;\n"
+            "    true\n"
+            "}\n",
+        ),
+        (
+            "strict_gt_eq",
+            "pub fn bad(tok: U64) -> Bool {\n"
+            "    let first = u32_low(tok);\n"
+            "    let stop = u32_high(tok);\n"
+            "    if stop <= first || stop - first < 6u32 { return false; }\n"
+            "    prove stop - first > 6u32;\n"
+            "    true\n"
+            "}\n",
+        ),
+        (
+            "swapped_sub",
+            "pub fn bad(first: U32, stop: U32) -> Bool {\n"
+            "    if stop <= first || stop - first < 6u32 { return false; }\n"
+            "    prove first - stop >= 6u32;\n"
+            "    true\n"
+            "}\n",
+        ),
+        (
+            "wrong_base",
+            "pub fn bad(first: U32, other: U32, stop: U32) -> Bool {\n"
+            "    if stop <= first || stop - first < 6u32 { return false; }\n"
+            "    prove stop - other >= 6u32;\n"
+            "    true\n"
+            "}\n",
+        ),
+    ]
+    for name, src in neg_cases:
+        neg_src = reg_dir / f"neg_{name}.dew"
+        neg_src.write_text(src, encoding="utf-8")
+        r_neg = run(
+            [str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(neg_src)],
+            check=False,
+        )
+        if r_neg.returncode != 4:
+            raise RuntimeError(
+                f"Expected rc=4 for negative window_sub_bounds case {name}, got rc={r_neg.returncode}:\n{r_neg.stderr}"
+            )
+
+    print("  [ok] PFACT_WINDOW_FIT subtraction mini-tape regressions passed (2 targets + 4 adversarial negatives)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -14665,6 +14749,7 @@ def main() -> int:
             check_c2w2a_prover_soundness_regressions(compiler, dew_cli, tmp)
             check_prover_scratch_reclamation_regressions(compiler, tmp)
             check_callee_returns_binding_collision_regressions(compiler, tmp)
+            check_window_sub_bound_regressions(compiler, tmp)
             check_self_host_prove(compiler, tmp)
             check_cli_tools_prove(compiler)
             check_runtime_prove(compiler, tmp)

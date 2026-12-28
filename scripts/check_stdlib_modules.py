@@ -26,6 +26,7 @@ LIBRARY_FILES = {
     "collections": ("types", "swar", "btree", "bitset", "arena", "lru", "disjoint_set", "fenwick", "trie", "fast_sort", "bloom"),
     "fs": ("files", "bytes"),
     "http": ("http", "bytes"),
+    "k1_posix": ("libc_errno", "libc_malloc", "k1_posix"),
     "lean_stdlib": ("lean_core", "lean_nat", "lean_int", "lean_bitvec", "lean_list"),
     "net": ("net", "bytes"),
 }
@@ -152,7 +153,7 @@ def main():
                 run(dewlink_command("linux-x86_64", obj, native, "--compiler", compiler))
                 run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--runtime-dew", compiler, *link_flags))
                 run((native,), status=status, cwd=mod_work, timeout=15)
-                run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=mod_work, timeout=15)
+                run((args.wasmtime, "run", "-W", "multi-memory=y", "-O", "memory-reservation=67108864", "-O", "memory-guard-size=0", "--dir=.", *wasm_flags, command), status=status, cwd=mod_work, timeout=15)
                 messages.append(f"{name}: passed on Linux x86-64 and WASI")
                 if name == "option":
                     opt_test_sources = (

@@ -250,7 +250,7 @@ def check_max_recursion_depth(compiler, td):
                 rb = run([str(dew_bin()), "build", "--compiler", str(compiler),
                           "--target", "wasm32-wasi", *flags, "-o", str(wasi_out), str(src)], timeout=60)
                 assert rb.returncode == 0, (label, depth, rb.stderr.decode())
-                rr = run([wt, str(wasi_out)], timeout=30)
+                rr = run([wt, "-O", "memory-reservation=67108864", "-O", "memory-guard-size=0", str(wasi_out)], timeout=30)
                 if should_trap:
                     assert rr.returncode == 70, (label, depth, rr.returncode, rr.stderr.decode())
                     assert b"recursion limit exhausted" in rr.stderr, (label, rr.stderr)
@@ -264,7 +264,7 @@ def check_max_recursion_depth(compiler, td):
                 rpl = run([sys.executable, str(ROOT / "scripts/link_wasm.py"),
                            "--runtime-dew", str(compiler), str(raw_wasi), str(py_wasi)], timeout=60)
                 assert rpl.returncode == 0, rpl.stderr.decode()
-                rr2 = run([wt, str(py_wasi)], timeout=30)
+                rr2 = run([wt, "-O", "memory-reservation=67108864", "-O", "memory-guard-size=0", str(py_wasi)], timeout=30)
                 if should_trap:
                     assert rr2.returncode == 70, (label, depth, rr2.returncode, rr2.stderr.decode())
                 else:
@@ -390,7 +390,7 @@ def check_max_scratch_slots(compiler, td):
                 rbw = run([str(dew_bin()), "build", "--compiler", str(compiler),
                            "--target", "wasm32-wasi", *flags, "-o", str(wasi_out), str(src)], timeout=60)
                 assert rbw.returncode == 0, (label, count, rbw.stderr.decode())
-                rrw = run([wt, str(wasi_out)], timeout=30)
+                rrw = run([wt, "-O", "memory-reservation=67108864", "-O", "memory-guard-size=0", str(wasi_out)], timeout=30)
                 if should_trap:
                     assert rrw.returncode == 70, (label, count, rrw.returncode, rrw.stderr.decode())
                     assert b"scratch capacity exhausted" in rrw.stderr, (label, rrw.stderr)

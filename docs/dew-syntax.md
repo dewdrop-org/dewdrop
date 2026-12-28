@@ -199,7 +199,10 @@ module          = (feature-test* locality-hint? decl-attr* declaration)*
 feature-test    = "#feature" "(" feature-or ")"
 locality-hint   = "#locality" "(" string-literal ")"
 decl-attr       = "#non_zero"
-                | "#repr" "(" ("C" | "packed" | "transparent" | "k1") ")"
+                | "#noreturn"
+                | "#noinline"
+                | "#cold"
+                | "#repr" "(" ("C" | "packed" | "transparent" | "k1" | "zig") ")"
                 | "#align" "(" integer-literal ")"
                 | "#section" "(" string-literal ")"
                 | "#impl" "(" impl-class ")"
@@ -648,6 +651,13 @@ template's group.
 `group_id` contiguously across files and packages. Keep hot groups compact
 (typically under L1 instruction cache capacity) so unrelated cold code does not
 dilute the cluster. On Wasm targets, `#locality` is validated and ignored.
+
+Use `#cold` to mark rarely executed functions (error/trap paths, fallback
+emitters). `#cold` places the function (and its generic instantiations) in the
+cold tail of `.text` on native targets and implies `#noinline` so its body is
+not inlined into hot callers. `#noinline` suppresses inlining without moving
+the function out of its normal `.text` neighborhood. (`#locality("cold")` is
+retained as a compatibility alias for `#cold`.)
 
 ### 2.6 Capability decorators (`#impl`) and type-variable constraints
 

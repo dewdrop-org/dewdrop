@@ -105,6 +105,8 @@ class Host:
     def __init__(self, path):
         config = wasmtime.Config()
         config.wasm_multi_memory = True
+        config.memory_reservation = 8 * 1024 * 1024
+        config.memory_guard_size = 0
         engine = wasmtime.Engine(config)
         module = wasmtime.Module.from_file(engine, path)
         self.store = wasmtime.Store(engine)

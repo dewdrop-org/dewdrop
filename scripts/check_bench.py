@@ -242,6 +242,13 @@ def _check_locality_end_to_end(work: Path) -> None:
         ('#locality("s")\nstruct S { x: U32 }\npub fn main() -> U32 { 0 }\n', "on struct"),
         ('#locality("e")\nextern fn foo() -> U32;\npub fn main() -> U32 { 0 }\n', "on extern"),
         ('#locality("b")\nbench "nope" { 1u32 }\n', "on bench"),
+        ('#cold\n#cold\npub fn main() -> U32 { 0 }\n', "duplicate #cold"),
+        ('#cold\nstruct S { x: U32 }\npub fn main() -> U32 { 0 }\n', "#cold on struct"),
+        ('#cold\nstatic X: U32 = 1u32;\npub fn main() -> U32 { 0 }\n', "#cold on static"),
+        ('#cold\nextern fn foo() -> U32;\npub fn main() -> U32 { 0 }\n', "#cold on extern"),
+        ('#locality("hot")\n#cold\npub fn main() -> U32 { 0 }\n', "#cold with #locality"),
+        ('#cold\n#section(".text.x")\npub fn main() -> U32 { 0 }\n', "#cold with #section"),
+        ('#noinline\nextern fn foo() -> U32;\npub fn main() -> U32 { 0 }\n', "#noinline on extern"),
     ]
     for idx, (code, label) in enumerate(bad_cases):
         p = loc_dir / f"bad_{idx}.dew"
@@ -332,6 +339,44 @@ def _check_locality_end_to_end(work: Path) -> None:
         check=True,
     )
     subprocess.run([str(dbg_exe)], check=True)
+
+    # 9c2. #cold and #noinline placement + non-inlining verification
+    cold_src = loc_dir / "cold_attr.dew"
+    cold_src.write_text(
+        '#cold\n'
+        'fn rare_err(x: U32) -> U32 { x + 11u32 }\n'
+        '#cold\n'
+        'fn rare_gen<t>(x: t) -> t { x }\n'
+        '#noinline\n'
+        'fn hot_noinline(x: U32) -> U32 { x + 3u32 }\n'
+        'fn hot_helper(x: U32) -> U32 { hot_noinline(x) + 1u32 }\n'
+        'pub fn main() -> U32 {\n'
+        '    let seed = black_box(10u32);\n'
+        '    let a = hot_helper(seed);\n'
+        '    let b = if a == 999u32 { rare_err(rare_gen(a)) } else { 0u32 };\n'
+        '    if a == 14u32 && b == 0u32 { 0u32 } else { 1u32 }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    cold_o = loc_dir / "cold_attr.o"
+    with cold_o.open("wb") as fp:
+        subprocess.run([str(COMPILER), "--target=x86_64", "--os=linux", str(cold_src)], stdout=fp, check=True)
+    cold_exe = loc_dir / "cold_attr"
+    subprocess.run(
+        dewlink_command("linux-x86_64", cold_o, cold_exe, "--compiler", COMPILER),
+        cwd=ROOT,
+        check=True,
+    )
+    cold_nm = subprocess.check_output(["llvm-nm", "--numeric-sort", str(cold_o)], text=True)
+    cold_addrs = {line.split()[2]: int(line.split()[0], 16) for line in cold_nm.splitlines() if len(line.split()) == 3}
+    assert "dw_hot_helper" not in cold_addrs, f"expected unannotated tiny helper to inline: {cold_addrs}"
+    assert "dw_rare_err" in cold_addrs, f"expected #cold fn not inlined: {cold_addrs}"
+    assert "dw_rare_gen" in cold_addrs, f"expected generic #cold fn not inlined: {cold_addrs}"
+    assert "dw_hot_noinline" in cold_addrs, f"expected #noinline fn not inlined: {cold_addrs}"
+    assert cold_addrs["dw_hot_noinline"] < cold_addrs["dw_rare_err"], f"expected #cold fn after hot #noinline fn: {cold_addrs}"
+    assert cold_addrs["dw_main"] < cold_addrs["dw_rare_err"], f"expected #cold fn after hot main in .text: {cold_addrs}"
+    assert cold_addrs["dw_main"] < cold_addrs["dw_rare_gen"], f"expected generic #cold fn after hot main in .text: {cold_addrs}"
+    subprocess.run([str(cold_exe)], check=True)
 
     # 9d. ./dew bench current-package locality warning & suppression
     spacer = "fn cold_spacer(x: U32) -> U32 {\n    var v = x;\n" + "".join(
