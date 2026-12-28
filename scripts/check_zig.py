@@ -221,6 +221,22 @@ TRAP_ZIG_CASES = [
         "pub fn main() void { var x: f64 = -5.0; const y: u128 = @intFromFloat(x); _ = y; }",
     ),
     (
+        "trap_nan_f64_to_i128",
+        "fn f(x: f64) i128 { return @intFromFloat(x / x); } pub fn main() void { _ = f(0.0); }",
+    ),
+    (
+        "trap_inf_f64_to_u128",
+        "fn f(x: f64) u128 { return @intFromFloat(x / 0.0); } pub fn main() void { _ = f(1.0); }",
+    ),
+    (
+        "trap_approx_eq_abs_neg_tol",
+        "const std = @import(\"std\"); fn f(t: f64) bool { return std.math.approxEqAbs(f64, 1.0, 1.0, t); } pub fn main() void { _ = f(-0.1); }",
+    ),
+    (
+        "trap_approx_eq_rel_zero_tol",
+        "const std = @import(\"std\"); fn f(t: f64) bool { return std.math.approxEqRel(f64, 1.0, 1.0, t); } pub fn main() void { _ = f(0.0); }",
+    ),
+    (
         "trap_i128_min_div_neg1",
         "pub fn main() void { var a: i128 = -170141183460469231731687303715884105728; var b: i128 = -1; const q = @divTrunc(a, b); _ = q; }",
     ),

@@ -293,8 +293,91 @@ fn testAtomicsSimdAndSlicing() void {
     expect('A' + 200 == 265);
 }
 
+fn bitCastWrapper16(x: f16) u16 {
+    return @bitCast(x);
+}
+
+fn testF16Regressions() void {
+    // ZIG2-09: true 2-byte IEEE-754 binary16 layout, @typeInfo, and bit-exact sNaN bitcast
+    comptime {
+        if (@sizeOf(f16) != 2) @compileError("expected @sizeOf(f16) == 2");
+        if (@alignOf(f16) != 2) @compileError("expected @alignOf(f16) == 2");
+        if (@bitSizeOf(f16) != 16) @compileError("expected @bitSizeOf(f16) == 16");
+        if (@typeInfo(f16).float.bits != 16) @compileError("expected f16 bits == 16");
+    }
+    const snan_c = std.math.snan(f16);
+    expect(@as(u16, @bitCast(snan_c)) == 0x7D00);
+    expect(bitCastWrapper16(snan_c) == 0x7D00);
+    var snan_v = std.math.snan(f16);
+    _ = &snan_v;
+    expect(bitCastWrapper16(snan_v) == 0x7D00);
+
+    var nz: f16 = -@as(f16, 0.0);
+    _ = &nz;
+    expect(@as(u16, @bitCast(nz)) == 0x8000);
+
+    var a: f16 = 5.5;
+    var b: f16 = 2.5;
+    var c: f16 = 6.25;
+    _ = .{ &a, &b, &c };
+    expect(a + b == 8.0);
+    expect(a - b == 3.0);
+    expect(@mulAdd(f16, a, b, c) == 20.0);
+    expect(@abs(-a) == 5.5);
+    expect(@sqrt(@as(f16, 9.0)) == 3.0);
+    expect(@min(a, b) == 2.5);
+    expect(@max(std.math.nan(f16), b) == 2.5);
+
+    var v1: @Vector(4, f16) = .{ 1.5, 2.5, 3.5, 4.5 };
+    var v2: @Vector(4, f16) = .{ 0.5, 1.5, 2.5, 3.5 };
+    _ = .{ &v1, &v2 };
+    const vs = v1 + v2;
+    expect(vs[0] == 2.0 and vs[3] == 8.0);
+
+    const vec32: @Vector(4, f32) = [4]f16{ a, 1.5, 0.0, 0.0 };
+    expect(vec32[0] == 5.5 and vec32[1] == 1.5);
+
+    // +/-inf equality & approxEqRel/approxEqAbs across f16/f32/f64
+    var pinf16: f16 = std.math.inf(f16);
+    var ninf16: f16 = -std.math.inf(f16);
+    var pinf64: f64 = std.math.inf(f64);
+    var ninf64: f64 = -std.math.inf(f64);
+    _ = .{ &pinf16, &ninf16, &pinf64, &ninf64 };
+    expect(pinf16 == pinf16 and ninf16 == ninf16 and pinf16 != ninf16);
+    expect(pinf64 == pinf64 and ninf64 == ninf64 and pinf64 != ninf64);
+    expect(std.math.approxEqAbs(f16, pinf16, pinf16, 0.01));
+    expect(std.math.approxEqAbs(f16, ninf16, ninf16, 0.01));
+    expect(!std.math.approxEqAbs(f16, pinf16, ninf16, 0.01));
+    expect(std.math.approxEqRel(f16, pinf16, pinf16, 0.01));
+    expect(std.math.approxEqRel(f16, ninf16, ninf16, 0.01));
+
+    // @reduce and vector @div*/@rem/@mod on @Vector(4, f16)
+    expect(@reduce(.Add, v1) == 12.0);
+    expect(@reduce(.Min, v1) == 1.5);
+    expect(@reduce(.Max, v1) == 4.5);
+    var vd1: @Vector(4, f16) = .{ 4.0, -4.0, 4.0, -4.0 };
+    var vd2: @Vector(4, f16) = .{ 1.0, 2.0, -1.0, -2.0 };
+    var vm2: @Vector(4, f16) = .{ 1.0, 2.0, 0.5, 3.0 };
+    _ = .{ &vd1, &vd2, &vm2 };
+    const qex = @divExact(vd1, vd2);
+    expect(qex[0] == 4.0 and qex[1] == -2.0 and qex[2] == -4.0 and qex[3] == 2.0);
+    const vrm = @rem(vd1, vm2);
+    const vmd = @mod(vd1, vm2);
+    expect(vrm[0] == 0.0 and vrm[3] == -1.0);
+    expect(vmd[0] == 0.0 and vmd[3] == 2.0);
+
+    // Guarded @intFromFloat across signed/unsigned/wide targets
+    var fv_pos: f64 = 42.9;
+    var fv_neg: f64 = -128.75;
+    _ = .{ &fv_pos, &fv_neg };
+    expect(@as(u32, @intFromFloat(fv_pos)) == 42);
+    expect(@as(i8, @intFromFloat(fv_neg)) == -128);
+    expect(@as(u128, @intFromFloat(fv_pos)) == 42);
+}
+
 pub fn main() void {
     testSaturatingAndOverflow();
     testErrorsOptionalsAndSret();
     testAtomicsSimdAndSlicing();
+    testF16Regressions();
 }
