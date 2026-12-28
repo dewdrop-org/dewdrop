@@ -203,5 +203,13 @@ fn main() -> i32 {
     let m = Meter(99);
     if m.0 != 99 { return 24; }
 
+    // 12. >32-bit unsuffixed hex literals (crates.io fnv-1.0.7 regression)
+    let mut fh: u64 = 0xcbf29ce484222325;
+    let msg = b"hello";
+    for bi in 0..msg.len() {
+        fh = (fh ^ (msg[bi] as u64)).wrapping_mul(0x100000001b3);
+    }
+    if fh != 0xa430d84680aabd0b { return 25; }
+
     0
 }
