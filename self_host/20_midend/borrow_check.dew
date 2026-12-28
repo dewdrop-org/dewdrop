@@ -222,6 +222,28 @@ local fn bc_any_active_loan(
     false
 }
 
+local fn bc_record_blk_moved(blk_reach: Words, blk_head: Words, blk_nodes: Words, blk: U32, moved: Words) -> Unit {
+    if blk >= blk_reach.length || blk >= blk_head.length { return; }
+    blk_reach[blk] = 1u32;
+    let n_ent = moved.length / BC_MOVE_STRIDE;
+    var i = 0u32;
+    while i < n_ent {
+        invariant i <= n_ent
+        decreases n_ent - i
+        let mi = i * BC_MOVE_STRIDE;
+        let al = moved[mi + BC_MOVE_ALLOCA];
+        if al != 0u32 {
+            let idx_n = blk_nodes.length / 4u32 + 1u32;
+            blk_nodes.push(blk_head[blk]);
+            blk_nodes.push(al);
+            blk_nodes.push(moved[mi + BC_MOVE_OFF]);
+            blk_nodes.push(moved[mi + BC_MOVE_LEN]);
+            blk_head[blk] = idx_n;
+        }
+        i = i + 1u32;
+    }
+}
+
 // Verify a single SSA tape containing `OP_BORROW_*` opcodes.
 // Returns `BORROW_ERR_NONE` (0) on success, or `BORROW_ERR_*` with `err_out = [code, span_pos]`.
 fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words) -> U32 {
@@ -506,16 +528,27 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         }
     }
 
-    // Pass 3: Forward Move, Re-init, Loop-Backedge Replay & Disjoint Field Aliasing Check
+    // Pass 3: Forward CFG-Aware Move, Re-init, Loop-Backedge Replay & Disjoint Field Aliasing Check
     let active_buf: Array<U32> = [];
     let moved_buf: Array<U32> = [];
     let loop_replayed_buf: Array<U32> = [];
+    // Per-block live incoming moved-state lists: `blk_head[blk]` -> linked nodes in `blk_nodes` (`[next, al, off, len]`),
+    // `blk_reach[blk]`: 0 = not reached yet, 1 = reached by at least one live predecessor.
+    let blk_reach_buf: Array<U32> = [];
+    let blk_head_buf: Array<U32> = [];
+    let blk_nodes_buf: Array<U32> = [];
     let active = &active_buf;
     let moved = &moved_buf;
     let loop_replayed = &loop_replayed_buf;
+    let blk_reach = &blk_reach_buf;
+    let blk_head = &blk_head_buf;
+    let blk_nodes = &blk_nodes_buf;
     let _ = append_zero_words(loop_replayed, n_nodes);
+    let _ = append_zero_words(blk_reach, n_nodes);
+    let _ = append_zero_words(blk_head, n_nodes);
 
     id = TAPE_FIRST_NODE;
+    var cur_dead = false;
     var steps_left = if n_nodes <= 1073741823u32 { n_nodes * 4u32 } else { U32_MAX };
     while id < n_nodes && steps_left > 0u32 {
         invariant id >= TAPE_FIRST_NODE && id <= n_nodes
@@ -525,6 +558,52 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         let p1 = (&tape.items[id]).prop_1;
         let p2 = (&tape.items[id]).prop_2;
         let p3 = (&tape.items[id]).prop_3;
+
+        if op == OP_BLOCK {
+            if blk_reach[id] != 0u32 {
+                // Restore union of live incoming moved sets for this block (unless replaying a loop backedge!)
+                if loop_replayed[id] == 0u32 {
+                    moved.truncate(0u32);
+                    var cn = blk_head[id];
+                    var csteps = blk_nodes.length / 4u32;
+                    while cn != 0u32 && csteps > 0u32 {
+                        decreases csteps
+                        csteps = csteps - 1u32;
+                        let nb = (cn - 1u32) * 4u32;
+                        if nb + 4u32 > blk_nodes.length { break; }
+                        bc_push_moved(moved, blk_nodes[nb + 1u32], blk_nodes[nb + 2u32], blk_nodes[nb + 3u32]);
+                        cn = blk_nodes[nb];
+                    }
+                }
+                cur_dead = false;
+            }
+            id = id + 1u32;
+            continue;
+        }
+        if cur_dead {
+            id = id + 1u32;
+            continue;
+        }
+
+        if op == OP_BRANCH {
+            // Propagate current `moved` state to both `then_blk` (`prop_2`) and `else_blk` (`prop_6`)
+            let t_blk = p2;
+            let e_blk = (&tape.items[id]).prop_6;
+            if t_blk >= TAPE_FIRST_NODE && t_blk < n_nodes {
+                bc_record_blk_moved(blk_reach, blk_head, blk_nodes, t_blk, moved);
+            }
+            if e_blk >= TAPE_FIRST_NODE && e_blk < n_nodes {
+                bc_record_blk_moved(blk_reach, blk_head, blk_nodes, e_blk, moved);
+            }
+            cur_dead = true;
+            id = id + 1u32;
+            continue;
+        }
+        if op == OP_RETURN || op == OP_TRAP {
+            cur_dead = true;
+            id = id + 1u32;
+            continue;
+        }
 
         if op == OP_BORROW_MOVE {
             let al = if p1 >= TAPE_FIRST_NODE && p1 < n_nodes { root_al[p1] } else { 0u32 };
@@ -604,12 +683,20 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
                 }
             }
         } else if op == OP_EDGE {
-            // Replay loop body once across backedge (`prop_2` target `OP_BLOCK` < `id`) if any move survives
-            if p2 >= TAPE_FIRST_NODE && p2 < id && loop_replayed[p2] == 0u32 && bc_has_any_moved(moved) {
-                loop_replayed[p2] = 1u32;
-                id = p2;
-                continue;
+            if p2 >= TAPE_FIRST_NODE && p2 < n_nodes {
+                if p2 < id {
+                    // Replay loop body once across backedge (`prop_2` target `OP_BLOCK` < `id`) if any move survives
+                    if loop_replayed[p2] == 0u32 && bc_has_any_moved(moved) {
+                        loop_replayed[p2] = 1u32;
+                        id = p2;
+                        continue;
+                    }
+                } else {
+                    // Forward edge: union current `moved` state into target block's incoming state
+                    bc_record_blk_moved(blk_reach, blk_head, blk_nodes, p2, moved);
+                }
             }
+            cur_dead = true;
         }
         id = id + 1u32;
     }
