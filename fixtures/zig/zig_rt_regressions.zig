@@ -265,3 +265,60 @@ test "ZIG-R2-6-08: non-owned FixedBufferAllocator non-tail free, reset, and reus
     try expectEqual(@as(u64, 0), zig_rt_alloc_live_count(hdr));
     try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(hdr));
 }
+
+test "ZIG-R3-6-02: FBA freed-pointer tracking survives >256 frees in another FBA" {
+    var hdr1_buf: [64]u8 = undefined;
+    var back1: [256]u8 = undefined;
+    const fba1 = zig_rt_alloc_init_fixed(@intFromPtr(&hdr1_buf), @intFromPtr(&back1), 256);
+    var hdr2_buf: [64]u8 = undefined;
+    var back2: [16384]u8 = undefined;
+    const fba2 = zig_rt_alloc_init_fixed(@intFromPtr(&hdr2_buf), @intFromPtr(&back2), 16384);
+    try expect(fba1 != 0 and fba2 != 0);
+
+    const victim = zig_rt_alloc_raw(fba1, 16, 3);
+    const keep1 = zig_rt_alloc_raw(fba1, 16, 3);
+    try expect(victim != 0 and keep1 != 0);
+    zig_rt_alloc_free(fba1, victim, 16);
+    try expectEqual(@as(u64, 1), zig_rt_alloc_live_count(fba1));
+
+    var i: usize = 0;
+    while (i < 260) : (i += 1) {
+        const p = zig_rt_alloc_raw(fba2, 16, 3);
+        try expect(p != 0);
+        const q = zig_rt_alloc_raw(fba2, 16, 3);
+        try expect(q != 0);
+        zig_rt_alloc_free(fba2, p, 16);
+        zig_rt_alloc_free(fba2, q, 16);
+    }
+    try expectEqual(@as(u64, 0), zig_rt_alloc_live_count(fba2));
+
+    zig_rt_alloc_free(fba1, keep1, 16);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(fba1));
+    try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(fba2));
+}
+
+test "ZIG-R3-6-03: FixedBufferAllocator freeing two zero-sized allocations succeeds" {
+    var hdr_buf: [64]u8 = undefined;
+    var backing: [128]u8 = undefined;
+    const hdr = zig_rt_alloc_init_fixed(@intFromPtr(&hdr_buf), @intFromPtr(&backing), 128);
+    try expect(hdr != 0);
+
+    const z1 = zig_rt_alloc_raw(hdr, 0, 0);
+    const z2 = zig_rt_alloc_raw(hdr, 0, 0);
+    try expect(z1 != 0 and z2 != 0);
+    try expectEqual(@as(u64, 2), zig_rt_alloc_live_count(hdr));
+
+    zig_rt_alloc_free(hdr, z1, 0);
+    zig_rt_alloc_free(hdr, z2, 0);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_live_count(hdr));
+
+    // Also verify zero-sized alloc/free mixed with non-zero alloc preserves tracking
+    const a = zig_rt_alloc_raw(hdr, 16, 3);
+    const z3 = zig_rt_alloc_raw(hdr, 0, 0);
+    const z4 = zig_rt_alloc_raw(hdr, 0, 0);
+    try expect(a != 0 and z3 != 0 and z4 != 0);
+    zig_rt_alloc_free(hdr, z3, 0);
+    zig_rt_alloc_free(hdr, z4, 0);
+    zig_rt_alloc_free(hdr, a, 16);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(hdr));
+}

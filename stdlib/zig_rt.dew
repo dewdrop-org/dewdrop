@@ -433,20 +433,28 @@ pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
     region
 }
 
-local const ZRT_FBA_FREED_CAP: U32 = 256u32
-static mut ZRT_FBA_FREED_HDR: [USize; 256] = zeroed
-static mut ZRT_FBA_FREED_PTR: [USize; 256] = zeroed
+local const ZRT_FBA_FREED_CAP: U32 = 4096u32
+static mut ZRT_FBA_FREED_HDR: [USize; 4096] = zeroed
+static mut ZRT_FBA_FREED_PTR: [USize; 4096] = zeroed
 static mut ZRT_FBA_FREED_CURSOR: U32 = 0u32
+static mut ZRT_FBA_FREED_HIGH: U32 = 0u32
+
+local fn zrt_fba_high_unlocked() -> U32 {
+    returns(h => h <= ZRT_FBA_FREED_CAP)
+    let raw_h = unsafe { raw_read::<U32>(addr_of_mut(ZRT_FBA_FREED_HIGH)) };
+    if raw_h > ZRT_FBA_FREED_CAP { ZRT_FBA_FREED_CAP } else { raw_h }
+}
 
 local fn zrt_fba_clear_hdr_unlocked(hdr: USize) -> Unit {
     if hdr == 0usize { return; }
     let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
     let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
     let esz = sizeof::<USize>();
+    let high = zrt_fba_high_unlocked();
     var i = 0u32;
-    while i < ZRT_FBA_FREED_CAP {
-        invariant i <= ZRT_FBA_FREED_CAP
-        decreases ZRT_FBA_FREED_CAP - i
+    while i < high {
+        invariant i <= high
+        decreases high - i
         let off = usize_from_u32(i) * esz;
         if unsafe { raw_read::<USize>(hb + off) } == hdr {
             unsafe {
@@ -459,21 +467,22 @@ local fn zrt_fba_clear_hdr_unlocked(hdr: USize) -> Unit {
 }
 
 local fn zrt_fba_clear_range_unlocked(hdr: USize, start: USize, nbytes: U64) -> Unit {
-    if hdr == 0usize { return; }
+    if hdr == 0usize || nbytes == 0u64 { return; }
     let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
     let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
     let esz = sizeof::<USize>();
+    let high = zrt_fba_high_unlocked();
     let start_u = zrt_u64_from_usize(start);
     let max_u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
     let end_u = if nbytes <= max_u64 - start_u { start_u + nbytes } else { max_u64 };
     var i = 0u32;
-    while i < ZRT_FBA_FREED_CAP {
-        invariant i <= ZRT_FBA_FREED_CAP
-        decreases ZRT_FBA_FREED_CAP - i
+    while i < high {
+        invariant i <= high
+        decreases high - i
         let off = usize_from_u32(i) * esz;
         if unsafe { raw_read::<USize>(hb + off) } == hdr {
             let p_u = zrt_u64_from_usize(unsafe { raw_read::<USize>(pb + off) });
-            if p_u == start_u || (p_u >= start_u && p_u < end_u) {
+            if p_u >= start_u && p_u < end_u {
                 unsafe {
                     raw_write::<USize>(hb + off, 0usize);
                     raw_write::<USize>(pb + off, 0usize);
@@ -489,10 +498,11 @@ local fn zrt_fba_is_freed_unlocked(hdr: USize, ptr: USize) -> Bool {
     let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
     let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
     let esz = sizeof::<USize>();
+    let high = zrt_fba_high_unlocked();
     var i = 0u32;
-    while i < ZRT_FBA_FREED_CAP {
-        invariant i <= ZRT_FBA_FREED_CAP
-        decreases ZRT_FBA_FREED_CAP - i
+    while i < high {
+        invariant i <= high
+        decreases high - i
         let off = usize_from_u32(i) * esz;
         if unsafe { raw_read::<USize>(hb + off) } == hdr && unsafe { raw_read::<USize>(pb + off) } == ptr {
             return true;
@@ -507,10 +517,12 @@ local fn zrt_fba_record_freed_unlocked(hdr: USize, ptr: USize) -> Unit {
     let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
     let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
     let esz = sizeof::<USize>();
+    let high = zrt_fba_high_unlocked();
+    // 1. Reuse any cleared slot within the active prefix.
     var i = 0u32;
-    while i < ZRT_FBA_FREED_CAP {
-        invariant i <= ZRT_FBA_FREED_CAP
-        decreases ZRT_FBA_FREED_CAP - i
+    while i < high {
+        invariant i <= high
+        decreases high - i
         let off = usize_from_u32(i) * esz;
         if unsafe { raw_read::<USize>(hb + off) } == 0usize {
             unsafe {
@@ -521,11 +533,39 @@ local fn zrt_fba_record_freed_unlocked(hdr: USize, ptr: USize) -> Unit {
         }
         i = i + 1u32;
     }
+    // 2. Append at the high-water mark while space remains.
+    if high < ZRT_FBA_FREED_CAP {
+        let off = usize_from_u32(high) * esz;
+        unsafe {
+            raw_write::<USize>(hb + off, hdr);
+            raw_write::<USize>(pb + off, ptr);
+            raw_write::<U32>(addr_of_mut(ZRT_FBA_FREED_HIGH), high + 1u32);
+        }
+        return;
+    }
+    // 3. Table full: evict an existing entry owned by the same `hdr` first so heavy
+    //    churn in one FixedBufferAllocator cannot evict another allocator's records.
     let cp = addr_of_mut(ZRT_FBA_FREED_CURSOR);
-    let idx = unsafe { raw_read::<U32>(cp) } % ZRT_FBA_FREED_CAP;
-    unsafe {
-        raw_write::<U32>(cp, idx + 1u32);
+    let start = unsafe { raw_read::<U32>(cp) } % ZRT_FBA_FREED_CAP;
+    var step = 0u32;
+    while step < ZRT_FBA_FREED_CAP {
+        invariant step <= ZRT_FBA_FREED_CAP
+        decreases ZRT_FBA_FREED_CAP - step
+        let idx = (start + step) % ZRT_FBA_FREED_CAP;
         let off = usize_from_u32(idx) * esz;
+        if unsafe { raw_read::<USize>(hb + off) } == hdr {
+            unsafe {
+                raw_write::<U32>(cp, (idx + 1u32) % ZRT_FBA_FREED_CAP);
+                raw_write::<USize>(pb + off, ptr);
+            }
+            return;
+        }
+        step = step + 1u32;
+    }
+    // 4. Fallback: this `hdr` has no entries in the table yet; replace at cursor.
+    unsafe {
+        raw_write::<U32>(cp, (start + 1u32) % ZRT_FBA_FREED_CAP);
+        let off = usize_from_u32(start) * esz;
         raw_write::<USize>(hb + off, hdr);
         raw_write::<USize>(pb + off, ptr);
     }
@@ -616,10 +656,12 @@ local fn zig_rt_alloc_raw_unlocked(alloc_hdr: USize, nbytes: U64, log2_align: U3
         raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(next));
         raw_write::<U64>(alloc_hdr + 32usize, live_a + 1u64);
         raw_write::<U64>(alloc_hdr + 40usize, live_b + nbytes);
-        raw_write::<USize>(alloc_hdr + 48usize, ptr);
-        raw_write::<USize>(alloc_hdr + 56usize, zrt_usize_from_u64(cur));
+        if is_owned || nbytes > 0u64 {
+            raw_write::<USize>(alloc_hdr + 48usize, ptr);
+            raw_write::<USize>(alloc_hdr + 56usize, zrt_usize_from_u64(cur));
+        }
     }
-    if !is_owned {
+    if !is_owned && nbytes > 0u64 {
         zrt_fba_clear_range_unlocked(alloc_hdr, ptr, nbytes);
     }
     ptr
@@ -761,6 +803,13 @@ pub fn zig_rt_alloc_free(alloc_hdr: USize, ptr: USize, old_len: U64) -> Unit {
                 raw_write::<USize>(alloc_hdr + 48usize, 0usize);
                 raw_write::<USize>(alloc_hdr + 56usize, 0usize);
             }
+        }
+        zrt_alloc_unlock();
+        return;
+    }
+    if old_len == 0u64 {
+        if live_a > 0u64 {
+            unsafe { raw_write::<U64>(alloc_hdr + 32usize, live_a - 1u64); }
         }
         zrt_alloc_unlock();
         return;
