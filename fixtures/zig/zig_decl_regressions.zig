@@ -1,0 +1,344 @@
+const builtin = @import("builtin");
+
+fn expect(ok: bool) void {
+    if (!ok) unreachable;
+}
+
+// ZIG2-01: Tagged union exact tag size/align (u8 and u64 tags)
+const TagU8 = union(enum(u8)) {
+    a: u8,
+    b: u8,
+};
+
+const TagU64 = union(enum(u64)) {
+    a: u64,
+    b: u64,
+};
+
+fn testTaggedUnionLayout() void {
+    expect(@sizeOf(TagU8) == 2);
+    expect(@alignOf(TagU8) == 1);
+    expect(@sizeOf(TagU64) == 16);
+    expect(@alignOf(TagU64) == 8);
+
+    const x: TagU64 = .{ .b = 0x1122334455667788 };
+    expect(@intFromEnum(x) == 1);
+    expect(x.b == 0x1122334455667788);
+
+    const y: TagU8 = .{ .b = 42 };
+    expect(@intFromEnum(y) == 1);
+    expect(y.b == 42);
+}
+
+// ZIG2-02: Inline non-empty struct inside @Struct / @Tuple
+const NestedReified = @Struct(.auto, null, &.{ "x", "y" }, &.{ struct { a: u32, b: u32 }, u32 }, &.{ .{}, .{} });
+const NestedTuple = @Tuple(&.{ struct { a: u32, b: u32 }, u32 });
+
+fn testInlineContainerReify() void {
+    expect(@offsetOf(NestedReified, "y") == 8);
+    expect(@sizeOf(NestedReified) == 12);
+    expect(@sizeOf(NestedTuple) == 12);
+    var p: NestedReified = .{ .x = .{ .a = 10, .b = 20 }, .y = 30 };
+    expect(p.x.a == 10 and p.x.b == 20 and p.y == 30);
+    p.y = 99;
+    expect(p.x.a == 10 and p.x.b == 20 and p.y == 99);
+}
+
+// ZIG2-03: @Struct(.@"packed", ...)
+const PackedReified = @Struct(.@"packed", null, &.{ "a", "b", "c" }, &.{ u4, u4, u8 }, &.{ .{}, .{}, .{} });
+
+fn testPackedStructReify() void {
+    expect(@bitSizeOf(PackedReified) == 16);
+    expect(@sizeOf(PackedReified) == 2);
+    const p: PackedReified = .{ .a = 5, .b = 9, .c = 0xAB };
+    expect(p.a == 5 and p.b == 9 and p.c == 0xAB);
+}
+
+// ZIG2-04: @Union reification tag size/align/payload offset
+const UTag = enum(u8) { num = 1, word = 2 };
+const ReifiedUnion = @Union(.auto, UTag, &.{ "num", "word" }, &.{ u32, u32 }, &.{ .{}, .{} });
+
+fn testUnionReify() void {
+    expect(@sizeOf(ReifiedUnion) == 8);
+    expect(@alignOf(ReifiedUnion) == 4);
+    const u: ReifiedUnion = .{ .word = 0xCAFEBABE };
+    expect(@intFromEnum(u) == 2);
+    expect(u.word == 0xCAFEBABE);
+}
+
+// ZIG2-05: enum(u128) auto-increment past 64 bits
+const WideEnum = enum(u128) {
+    a = 0x1_0000_0000_0000_0000,
+    b,
+};
+
+// ZIG2-06: auto-sized top-level and inline enums with discriminants >= 2^32
+const AutoWideEnum = enum {
+    lo = 0,
+    hi = 0x1_0000_0000,
+};
+
+const InlineWideEnumHolder = struct {
+    e: enum {
+        z = 0,
+        big = 0x1_0000_0001,
+    },
+};
+
+// ZIG2-07: @Enum reification preserving 64-bit discriminants
+const ReifiedEnum64 = @Enum(u64, .exhaustive, &.{ "a", "b" }, &.{ 0x1_0000_0001, 0x2_0000_0002 });
+
+fn testWideEnums() void {
+    expect(@intFromEnum(WideEnum.b) == 0x1_0000_0000_0000_0001);
+    expect(@sizeOf(AutoWideEnum) >= 5);
+    expect(@intFromEnum(AutoWideEnum.hi) == 0x1_0000_0000);
+    expect(@intFromEnum(AutoWideEnum.lo) == 0);
+    expect(@sizeOf(InlineWideEnumHolder) >= 5);
+    expect(@intFromEnum(ReifiedEnum64.a) == 0x1_0000_0001);
+    expect(@intFromEnum(ReifiedEnum64.b) == 0x2_0000_0002);
+    expect(@intFromEnum(ReifiedEnum64.a) != @intFromEnum(ReifiedEnum64.b));
+}
+
+// ZIG2-08 & ZIG2-10: Inline packed struct with alias, @Int, u128 align 16
+const Nibble = u4;
+const InlinePackedHolder = struct {
+    p: packed struct {
+        a: Nibble,
+        b: @Int(.unsigned, 4),
+        c: u8,
+    },
+    wide: packed struct {
+        lo: u64,
+        hi: u64,
+    },
+};
+
+fn testInlinePacked() void {
+    expect(@sizeOf(InlinePackedHolder) >= 18);
+    expect(@alignOf(packed struct { lo: u64, hi: u64 }) == 16);
+}
+
+// ZIG2-11: Inline union field align(N)
+const InlineAlignedUnion = union {
+    a: u8 align(16),
+    b: u32,
+};
+
+// ZIG2-12: align(>511)
+var aligned_buf: [16]u8 align(1024) = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+fn testAligns() void {
+    expect(@alignOf(InlineAlignedUnion) == 16);
+    const p: *align(1024) u8 = &aligned_buf[0];
+    expect(p.* == 1);
+}
+
+// ZIG3-01: Generic type-constructor cache keys for struct & enum literals
+fn Holder(comptime cfg: anytype) type {
+    _ = cfg;
+    return struct { v: u32 = 0 };
+}
+
+fn Sized(comptime n: u32) type {
+    return struct { buf: [n]u8 };
+}
+
+fn testTctorCacheKeys() void {
+    const H1 = Holder(.{ .x = 1 });
+    const H2 = Holder(.{ .x = 2 });
+    const H1b = Holder(.{ .x = 1 });
+    expect(H1 == H1b);
+    expect(@sizeOf(H1) == 4 and @sizeOf(H2) == 4);
+
+    // Distinct-layout generic instantiations compare unequal.
+    // (Note: identical-layout `H(.{ .x = 1 }) != H(.{ .x = 2 })` also requires
+    // nominal `type ==` comparison in `zig_lower.dew`, outside Wave 2D scope.)
+    expect(Sized(1) != Sized(2));
+    expect(Sized(3) == Sized(3));
+
+    const E1 = Holder(.alpha);
+    const E2 = Holder(.beta);
+    expect(@sizeOf(E1) == 4 and @sizeOf(E2) == 4);
+}
+
+// ZIG3-02: Comptime expression precedence & left-to-right associativity
+const prec_bits = @typeInfo(u8).int.bits * 2 + 1;
+const assoc_sub = @typeInfo(u8).int.bits - 3 - 2;
+const assoc_div = @typeInfo(u8).int.bits / 2 * 3;
+
+fn testComptimePrecAssoc() void {
+    expect(prec_bits == 17);
+    expect(assoc_sub == 3);
+    expect(assoc_div == 12);
+}
+
+// ZIG3-03: Global static struct/array/slice/nested/positional defaults
+const InnerS = struct {
+    x: u32 = 11,
+    y: u32 = 22,
+};
+const OuterS = struct {
+    a: u32 = 7,
+    inner: InnerS = .{},
+    tag: []const u8 = "ok",
+    arr: [2]u32 = .{ 3, 4 },
+};
+const global_outer: OuterS = .{ .inner = .{ .x = 99 } };
+var global_arr_structs: [2]InnerS = .{ .{ .x = 5 }, .{} };
+const global_pos: InnerS = .{ 44, 55 };
+
+fn testGlobalStaticInits() void {
+    expect(global_outer.a == 7);
+    expect(global_outer.inner.x == 99);
+    expect(global_outer.inner.y == 22);
+    expect(global_arr_structs[0].x == 5);
+    expect(global_arr_structs[0].y == 22);
+    expect(global_arr_structs[1].x == 11);
+    expect(global_arr_structs[1].y == 22);
+    expect(global_pos.x == 44 and global_pos.y == 55);
+}
+
+// ZIG3-04: Valid static call and @as within bounds
+fn add8(a: u8, b: u8) u8 {
+    return a + b;
+}
+const ok_add8 = add8(100, 50);
+const ok_as8 = @as(u8, 255);
+
+// ZIG3-05: Comptime opt.? + 5 and (opt) orelse 99
+const comptime_opt: ?u32 = 10;
+const opt_plus = comptime_opt.? + 5;
+const opt_orelse = (comptime_opt) orelse 99;
+
+// ZIG3-06: Comptime @max/@min unsigned & negative switch ranges
+const u64_max_val: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const max_u64 = @max(u64_max_val, 1);
+const min_u64 = @min(u64_max_val, 1);
+const neg_sw_val: i32 = -5;
+const neg_sw_res = switch (neg_sw_val) {
+    -10...0 => 42,
+    else => 0,
+};
+
+// ZIG3-07: export fn inside generic container & export const alias
+fn GenExport(comptime T: type) type {
+    return struct {
+        export fn wave2d_my_add(a: T, b: T) T {
+            return a + b;
+        }
+    };
+}
+const _gen_exp_inst = GenExport(i32);
+extern fn wave2d_my_add(a: i32, b: i32) i32;
+
+// ZIG3-08: zig_tctor_scan_body if (cond) and braced branches
+fn CondType(comptime flag: bool) type {
+    if (flag) {
+        return struct { a: u32, b: u32 };
+    } else {
+        return struct { a: u8 };
+    }
+}
+
+// ZIG3-09: Untagged union has zero tag bytes
+const UntaggedU = union {
+    a: u32,
+    b: u8,
+};
+
+// ZIG3-10: Global @tagName / @errorName
+const Color = enum { red, green, blue };
+const g_color: Color = .green;
+const g_color_name = @tagName(g_color);
+const MyErr = error{Boom};
+const g_err: MyErr!u32 = error.Boom;
+const g_err_name = @errorName(g_err);
+
+// ZIG3-11: @typeInfo for f80/f128/comptime_int, @hasDecl hides private types
+const VisContainer = struct {
+    const PrivateT = struct { x: u32 };
+    pub const PublicT = struct { x: u32 };
+};
+
+// ZIG3-12: @as(bool, false) or true, global 1 < 2, global \u{41}
+const g_bool_or = @as(bool, false) or true;
+const g_cmp_bool = 1 < 2;
+const g_u41 = "\u{41}";
+
+fn testComptimeMisc() void {
+    expect(ok_add8 == 150);
+    expect(ok_as8 == 255);
+    expect(opt_plus == 15);
+    expect(opt_orelse == 10);
+    expect(max_u64 == 0xFFFF_FFFF_FFFF_FFFF);
+    expect(min_u64 == 1);
+    expect(neg_sw_res == 42);
+    expect(wave2d_my_add(19, 23) == 42);
+    expect(@sizeOf(CondType(true)) == 8);
+    expect(@sizeOf(CondType(false)) == 1);
+    expect(@sizeOf(UntaggedU) == 4);
+    expect(g_color_name.len == 5 and g_color_name[0] == 'g');
+    expect(g_err_name.len == 4 and g_err_name[0] == 'B');
+    expect(@typeInfo(f80).float.bits == 80);
+    expect(@typeInfo(f128).float.bits == 128);
+    expect(@hasDecl(VisContainer, "PublicT"));
+    expect(!@hasDecl(VisContainer, "PrivateT"));
+    expect(g_bool_or == true);
+    expect(g_cmp_bool == true);
+    expect(@TypeOf(g_cmp_bool) == bool);
+    expect(g_u41.len == 1 and g_u41[0] == 0x41);
+    _ = _gen_exp_inst;
+}
+
+// ZIG5-08: Hex floats with >15 integer hex digits and exact IEEE-754 round-to-nearest-even
+fn testHexFloats() void {
+    // 16 integer hex digits: 0x1000000000000000p0 == 2^60
+    const big_hex: f64 = 0x1000000000000000p0;
+    const big_bits: u64 = @bitCast(big_hex);
+    expect(big_bits == 0x43B0_0000_0000_0000);
+
+    // 17 integer hex digits: 0x10000000000000000p0 == 2^64
+    const big17: f64 = 0x10000000000000000p0;
+    expect(@as(u64, @bitCast(big17)) == 0x43F0_0000_0000_0000);
+
+    // Exact halfway, even LSB -> rounds down (stays even)
+    const tie_even: f64 = 0x1.00000000000008p0;
+    expect(@as(u64, @bitCast(tie_even)) == 0x3FF0_0000_0000_0000);
+
+    // Exact halfway, odd LSB -> rounds up (to even)
+    const tie_odd: f64 = 0x1.00000000000018p0;
+    expect(@as(u64, @bitCast(tie_odd)) == 0x3FF0_0000_0000_0002);
+
+    // Slightly above halfway -> rounds up
+    const above_half: f64 = 0x1.0000000000000801p0;
+    expect(@as(u64, @bitCast(above_half)) == 0x3FF0_0000_0000_0001);
+
+    // f32 round-to-nearest-even
+    const f32_tie_even: f32 = 0x1.000001p0;
+    expect(@as(u32, @bitCast(f32_tie_even)) == 0x3F80_0000);
+    const f32_tie_odd: f32 = 0x1.000003p0;
+    expect(@as(u32, @bitCast(f32_tie_odd)) == 0x3F80_0002);
+
+    // Subnormal round-to-nearest-even
+    const sub_even: f64 = 0x1p-1075;
+    expect(@as(u64, @bitCast(sub_even)) == 0);
+    const sub_up: f64 = 0x1.0000000000001p-1075;
+    expect(@as(u64, @bitCast(sub_up)) == 1);
+
+    _ = builtin.os.tag;
+}
+
+pub fn main() void {
+    testTaggedUnionLayout();
+    testInlineContainerReify();
+    testPackedStructReify();
+    testUnionReify();
+    testWideEnums();
+    testInlinePacked();
+    testAligns();
+    testTctorCacheKeys();
+    testComptimePrecAssoc();
+    testGlobalStaticInits();
+    testComptimeMisc();
+    testHexFloats();
+}

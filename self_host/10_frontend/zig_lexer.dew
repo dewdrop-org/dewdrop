@@ -346,11 +346,23 @@ fn zig_parse_float_bits(tok: U64, dew_ty: U32) -> U64 {
     let fty = if dew_ty == TY_F32 { TY_F32 } else { TY_F64 };
     if e - s >= 2u32 && source_byte(s) == 48u32 && (source_byte(s + 1u32) | 32u32) == 120u32 {
         // Hexadecimal floating-point literal: 0x<hex>[.<hex>][p|P[+-]<dec>]
+        // Exact bit-shifting collector + IEEE-754 round-to-nearest-even for f32 and f64.
+        let is_f32 = fty == TY_F32;
+        let sig_bits = if is_f32 { 24u32 } else { 53u32 };
+        let mant_bits = sig_bits - 1u32;
+        let exp_bias = if is_f32 { 127i32 } else { 1023i32 };
+        let min_exp = if is_f32 { -126i32 } else { -1022i32 };
+        let max_exp = if is_f32 { 127i32 } else { 1023i32 };
+        let inf_bits = if is_f32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 };
+
         var p = s + 2u32;
-        var mant = 0u64;
-        var frac_bits = 0u32;
+        var sig = 0u64;
+        var bits_collected = 0u32;
+        var round_bit = 0u32;
+        var sticky = 0u32;
         var seen_dot = false;
-        var sig_digits = 0u32;
+        var started = false;
+        var exp_bits = 0i32;
         while p < e {
             invariant p <= e
             decreases e - p
@@ -360,12 +372,31 @@ fn zig_parse_float_bits(tok: U64, dew_ty: U32) -> U64 {
             if c == 112u32 || c == 80u32 { p = p + 1u32; break; }
             let d = fe_hex_digit(c);
             if d >= 16u32 { break; }
-            if sig_digits < 15u32 {
-                mant = (mant << 4u64) | u64_from_u32(d);
-                if mant != 0u64 { sig_digits = sig_digits + 1u32; }
-                if seen_dot { frac_bits = frac_bits + 4u32; }
-            } else if !seen_dot {
-                if frac_bits >= 4u32 { frac_bits = frac_bits - 4u32; }
+            var bi = 4u32;
+            while bi > 0u32 {
+                invariant bi <= 4u32
+                decreases bi
+                bi = bi - 1u32;
+                let bit = (d >> bi) & 1u32;
+                if !started {
+                    if seen_dot && exp_bits > -1000000i32 { exp_bits = exp_bits - 1i32; }
+                    if bit != 0u32 {
+                        started = true;
+                        sig = 1u64;
+                        bits_collected = 1u32;
+                    }
+                } else {
+                    if !seen_dot && exp_bits < 1000000i32 { exp_bits = exp_bits + 1i32; }
+                    if bits_collected < sig_bits {
+                        sig = (sig << 1u64) | u64_from_u32(bit);
+                        bits_collected = bits_collected + 1u32;
+                    } else if bits_collected == sig_bits {
+                        round_bit = bit;
+                        bits_collected = bits_collected + 1u32;
+                    } else if bit != 0u32 {
+                        sticky = 1u32;
+                    }
+                }
             }
             p = p + 1u32;
         }
@@ -377,7 +408,7 @@ fn zig_parse_float_bits(tok: U64, dew_ty: U32) -> U64 {
                 p = p + 1u32;
             }
         }
-        var exp_mag = 0u32;
+        var exp_mag = 0i32;
         if p > e { p = e; }
         while p < e {
             invariant p <= e
@@ -385,33 +416,54 @@ fn zig_parse_float_bits(tok: U64, dew_ty: U32) -> U64 {
             let c = source_byte(p);
             if c == 95u32 { p = p + 1u32; continue; }
             if !fe_is_digit(c) { break; }
-            if exp_mag < 10000u32 { exp_mag = exp_mag * 10u32 + (c - 48u32); }
+            if exp_mag < 1000000i32 { exp_mag = exp_mag * 10i32 + reinterpret::<I32>(c - 48u32); }
             p = p + 1u32;
         }
-        if mant == 0u64 { return 0u64; }
-        let exp2_s = (if exp_neg { 0u32 - exp_mag } else { exp_mag }) - frac_bits;
-        var fv = eval_f64_from_u64(mant);
-        var rem_e = exp2_s;
-        var steps = 0u32;
-        while rem_e != 0u32 && steps < 32u32 {
-            invariant steps <= 32u32
-            decreases 32u32 - steps
-            steps = steps + 1u32;
-            if (rem_e & U32_SIGN_BIT) != 0u32 {
-                let m = 0u32 - rem_e;
-                let st = if m > 64u32 { 64u32 } else { m };
-                fv = fv * reinterpret::<F64>(u64_from_u32(1023u32 - st) << 52u64);
-                rem_e = rem_e + st;
-            } else {
-                let st = if rem_e > 64u32 { 64u32 } else { rem_e };
-                fv = fv * reinterpret::<F64>(u64_from_u32(1023u32 + st) << 52u64);
-                rem_e = rem_e - st;
+        if !started { return 0u64; }
+        if bits_collected < sig_bits {
+            let pad = sig_bits - bits_collected;
+            sig = sig << u64_from_u32(pad);
+        }
+        let exp_p = if exp_neg { 0i32 - exp_mag } else { exp_mag };
+        var unbiased_exp = exp_bits + exp_p;
+        if unbiased_exp > max_exp { return inf_bits; }
+        if unbiased_exp < min_exp {
+            let shift_i = min_exp - unbiased_exp;
+            if shift_i > reinterpret::<I32>(sig_bits + 1u32) { return 0u64; }
+            let shift = reinterpret::<U32>(shift_i);
+            if shift == sig_bits + 1u32 { return 0u64; }
+            let old_tail = if round_bit != 0u32 || sticky != 0u32 { 1u32 } else { 0u32 };
+            var sh_i = 0u32;
+            while sh_i < shift {
+                invariant sh_i <= shift
+                decreases shift - sh_i
+                if round_bit != 0u32 { sticky = 1u32; }
+                round_bit = u32_low(sig) & 1u32;
+                sig = sig >> 1u64;
+                sh_i = sh_i + 1u32;
+            }
+            if old_tail != 0u32 { sticky = 1u32; }
+            if round_bit != 0u32 && (sticky != 0u32 || (sig & 1u64) != 0u64) {
+                sig = sig + 1u64;
+            }
+            let norm_top = 1u64 << u64_from_u32(mant_bits);
+            if sig >= norm_top {
+                return 1u64 << u64_from_u32(mant_bits);
+            }
+            return sig;
+        }
+        if round_bit != 0u32 && (sticky != 0u32 || (sig & 1u64) != 0u64) {
+            sig = sig + 1u64;
+            let carry_bit = 1u64 << u64_from_u32(sig_bits);
+            if sig >= carry_bit {
+                sig = sig >> 1u64;
+                unbiased_exp = unbiased_exp + 1i32;
+                if unbiased_exp > max_exp { return inf_bits; }
             }
         }
-        if fty == TY_F32 {
-            return u64_from_u32(eval_f32_bits_from_f64(fv));
-        }
-        return reinterpret::<U64>(fv);
+        let biased_exp = reinterpret::<U32>(unbiased_exp + exp_bias);
+        let mant_mask = (1u64 << u64_from_u32(mant_bits)) - 1u64;
+        return (u64_from_u32(biased_exp) << u64_from_u32(mant_bits)) | (sig & mant_mask);
     }
     let err_slot: Array<U32> = [0u32];
     fp_parse_decimal_bits(tok, fty, true, &err_slot[0])
