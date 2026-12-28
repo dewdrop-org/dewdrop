@@ -217,6 +217,22 @@ NEGATIVE_ZIG_CASES = [
     ("r2_18_enum_len_mismatch", 'const E = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 0 }); pub fn main() void { _ = @sizeOf(E); }'),
     ("r2_switch_f16", "pub fn main() void { var x: f16 = 1.5; _ = &x; const r: u8 = switch (x) { 1.5 => 1, else => 2 }; _ = r; }"),
     ("r2_switch_f32", "pub fn main() void { var x: f32 = 1.5; _ = &x; const r: u8 = switch (x) { 1.5 => 1, else => 2 }; _ = r; }"),
+    # Round-2 Wave R2-G negative regressions
+    ("r2_4_03_enum_nonex", "const E = enum { a, b }; pub fn main() u8 { var x: E = .a; _ = &x; return switch (x) { .a => 1 }; }"),
+    ("r2_4_03_enum_dup", "const E = enum { a, b }; pub fn main() u8 { var x: E = .a; _ = &x; return switch (x) { .a => 1, .a => 2, .b => 3 }; }"),
+    ("r2_4_03_err_nonex", "const E = error{ A, B }; fn f(e: E) u8 { return switch (e) { error.A => 1 }; } pub fn main() u8 { return f(error.A); }"),
+    ("r2_4_03_err_dup", "const E = error{ A, B }; fn f(e: E) u8 { return switch (e) { error.A => 1, error.A => 2, error.B => 3 }; } pub fn main() u8 { return f(error.A); }"),
+    ("r2_4_07_ptrcast_opt_const", "pub fn main() u8 { const x: u32 = 1; const p: ?*const u32 = &x; const q: ?*u32 = @ptrCast(p); _ = q; return 0; }"),
+    ("r2_4_10_const_opt_unwrap_mut", "const S = struct { a: u32 }; pub fn main() u8 { const x: ?S = S{ .a = 1 }; x.?.a = 2; return 0; }"),
+    ("r2_4_10_const_opt_ptr_mut", "pub fn main() u8 { const x: ?u32 = 1; const p: *u32 = &x.?; p.* = 2; return 0; }"),
+    ("r2_4_10_const_if_ptr_cap", "pub fn main() u8 { const x: ?u32 = 1; if (x) |*p| { p.* = 2; } return 0; }"),
+    ("r2_4_10_const_switch_ptr_cap", "const U = union(enum) { a: u32 }; pub fn main() u8 { const u = U{ .a = 1 }; switch (u) { .a => |*p| { p.* = 2; } } return 0; }"),
+    ("r2_4_19_non_opt_orelse", "pub fn main() u8 { const x: u32 = 1; return @intCast(x orelse 2); }"),
+    ("r2_5_10_atomic_rmw_bogus", "pub fn main() u8 { var x: u128 = 1; _ = @atomicRmw(u128, &x, .BogusOp, 2, .seq_cst); return 0; }"),
+    ("r2_5_12_atomic_load_release", "pub fn main() u8 { var x: u32 = 1; return @intCast(@atomicLoad(u32, &x, .release)); }"),
+    ("r2_5_20_reduce_bogus", "pub fn main() u8 { const v: @Vector(4, u32) = .{ 1, 2, 3, 4 }; return @intCast(@reduce(.Bogus, v)); }"),
+    ("r2e_dup3_typeof_mix", "pub fn main() u8 { var a: u32 = 1; var b: f32 = 2.0; _ = .{ &a, &b }; const T = @TypeOf(a, b); return @sizeOf(T); }"),
+    ("r2e_dup4_bad_hex_float", "pub fn main() u8 { const x: f64 = 0x1.2.3p0; _ = x; return 0; }"),
 ]
 
 
@@ -344,11 +360,23 @@ TRAP_ZIG_CASES = [
     ("r2_2_12_u128_hi_to_i128", "pub fn main() void { var a: u128 = @as(u128, 1) << 127; _ = &a; const x: i128 = @intCast(a); _ = x; }"),
     ("r2_2_13_u128_shl_exact", "pub fn main() void { var a: u128 = 3; var b: u7 = 127; _ = .{ &a, &b }; const x = @shlExact(a, b); _ = x; }"),
     ("r2_2_13_u128_shr_exact", "pub fn main() void { var a: u128 = 3; var b: u7 = 1; _ = .{ &a, &b }; const x = @shrExact(a, b); _ = x; }"),
-    ("r2_2_16_signed_mod_neg", "pub fn main() void { var a: i32 = 5; var b: i32 = -3; _ = .{ &a, &b }; const x = @mod(a, b); _ = x; }"),
+    ("r2_2_16_signed_mod_zero", "pub fn main() void { var a: i32 = 5; var b: i32 = 0; _ = .{ &a, &b }; const x = @mod(a, b); _ = x; }"),
     ("r2_2_17_opt_aligncast", "pub fn main() void { var buf: [16]u8 align(8) = @splat(0); const p: ?*align(1) u8 = @ptrCast(&buf[1]); const q: ?*align(8) u8 = @alignCast(p); _ = q; }"),
     ("r2_2_17_nested_aligncast", "pub fn main() void { var buf: [16]u8 align(8) = @splat(0); const p: *align(1) u8 = @ptrCast(&buf[1]); const q: *align(8) u64 = @ptrCast(@alignCast(p)); _ = q; }"),
     ("r2_2_17_align512", "pub fn main() void { var buf: [1024]u8 align(512) = @splat(0); const p: *align(1) u8 = @ptrCast(&buf[256]); const q: *align(512) u8 = @alignCast(p); _ = q; }"),
     ("r2_2_17_align4096", "pub fn main() void { var buf: [8192]u8 align(4096) = @splat(0); const p: *align(1) u8 = @ptrCast(&buf[256]); const q: *align(4096) u8 = @alignCast(p); _ = q; }"),
+    # Round-2 Wave R2-G runtime safety traps
+    ("r2_4_08_aligncast_opt", "pub fn main() u8 { var buf: [8]u8 = undefined; const p: ?*align(1) u32 = @ptrCast(&buf[1]); const q: ?*u32 = @alignCast(p); _ = q; return 0; }"),
+    ("r2_4_09_cptr_unwrap_null", "pub fn main() u8 { var p: [*c]u32 = null; _ = &p; const q = p.?; _ = q; return 0; }"),
+    ("r2_5_06_memcpy_slices", "pub fn main() u8 { var a = [_]u32{ 1, 2 }; var b = [_]u32{ 3, 4, 5 }; var sa: []u32 = &a; var sb: []const u32 = &b; _ = .{ &sa, &sb }; @memcpy(sa, sb); return 0; }"),
+    ("r2_5_06_memmove_slices", "pub fn main() u8 { var a = [_]u32{ 1, 2 }; var b = [_]u32{ 3, 4, 5 }; var sa: []u32 = &a; var sb: []const u32 = &b; _ = .{ &sa, &sb }; @memmove(sa, sb); return 0; }"),
+    ("r2_5_06_memcpy_dyn_len", "pub fn main() u8 { var a = [_]u32{ 1, 2 }; var b = [_]u32{ 3, 4, 5 }; var n: usize = 2; var m: usize = 3; _ = .{ &a, &b, &n, &m }; @memcpy(a[0..n], b[0..m]); return 0; }"),
+    ("r2_5_06_memmove_dyn_len", "pub fn main() u8 { var a = [_]u32{ 1, 2 }; var b = [_]u32{ 3, 4, 5 }; var n: usize = 2; var m: usize = 3; _ = .{ &a, &b, &n, &m }; @memmove(a[0..n], b[0..m]); return 0; }"),
+    ("r2_5_07_sentinel_slice_bad_const", "pub fn main() u8 { const arr = [_]u8{ 'a', 'b', 'c', 'd' }; const n: usize = 3; const s = arr[0..n :0]; return s[0]; }"),
+    ("r2_5_07_sentinel_slice_bad_dyn", "pub fn main() u8 { var arr = [_]u8{ 'a', 'b', 'c', 'd' }; var n: usize = 3; _ = .{ &arr, &n }; const s = arr[0..n :0]; return s[0]; }"),
+    ("r2_5_08_multi_for_mismatch", "pub fn main() u8 { var a = [_]u8{ 1, 2 }; var b = [_]u8{ 3, 4, 5 }; _ = .{ &a, &b }; var s: u8 = 0; for (a[0..], b[0..]) |x, y| s +%= x +% y; return s; }"),
+    ("r2_5_19_vec_intcast_trap", "pub fn main() u8 { var v: @Vector(4, i32) = .{ 1, 2, 300, 4 }; _ = &v; const w: @Vector(4, u8) = @intCast(v); return w[0]; }"),
+    ("r2_5_19_vec_intfromfloat_trap", "pub fn main() u8 { var v: @Vector(4, f32) = .{ 1.0, 2.0, -5.0, 4.0 }; _ = &v; const w: @Vector(4, u32) = @intFromFloat(v); return @intCast(w[0]); }"),
 ]
 
 
