@@ -16,14 +16,53 @@
 struct RsCtx {
     module: Words;
     tape: &InstructionTape;
-    locs: Words;    // stride 8: [ns, ne, slot_addr, fe_ty, flags, depth, drop_fn, orig_sz]
-    drops: Words;   // stride 4: [depth, slot_addr, drop_fn, fe_ty]
-    loops: Words;   // fe_loop_* table (stride 8)
-    cf: Words;      // continuation stack (stride 10)
-    vstk: Words;    // operand/lvalue stack (stride 6: [row, fe_ty, lvk, lv_addr, lv_off, lv_len])
-    ostk: Words;    // Pratt operator stack (stride 4: [op, prec, pos, extra])
-    meta: Words;    // 20 scalar words (`RM_*`)
+    locs: Words;     // stride 8: [ns, ne, slot_addr, fe_ty, flags, depth, drop_fn, orig_sz]
+    drops: Words;    // stride 4: [depth, slot_addr, drop_fn, fe_ty]
+    loops: Words;    // fe_loop_* table (stride 8)
+    cf: Words;       // continuation stack (stride 10)
+    vstk: Words;     // operand/lvalue stack (stride 6: [row, fe_ty, lvk, lv_addr, lv_off, lv_len])
+    ostk: Words;     // Pratt operator stack (stride 4: [op, prec, pos, extra])
+    meta: Words;     // 20 scalar words (`RM_*`)
+    closures: Words; // stride 10: [ps, pe, bs, be, ret_fe, is_move, cap_off, cap_cnt, scope, self_ty]
+    caps: Words;     // stride 5: [ns, ne, slot, fe_ty, flags]
+    iters: Words;    // stride 8: [kind, p0, p1, p2, p3, p4, p5, p6]
 }
+
+// Closure descriptor (`ctx.closures`, stride 10) & capture (`ctx.caps`, stride 5)
+const RCL_PS: U32 = 0u32
+const RCL_PE: U32 = 1u32
+const RCL_BS: U32 = 2u32
+const RCL_BE: U32 = 3u32
+const RCL_RET_FE: U32 = 4u32
+const RCL_IS_MOVE: U32 = 5u32
+const RCL_CAP_OFF: U32 = 6u32
+const RCL_CAP_CNT: U32 = 7u32
+const RCL_SCOPE: U32 = 8u32
+const RCL_SELF_TY: U32 = 9u32
+const RCL_STRIDE: U32 = 10u32
+const RCAP_STRIDE: U32 = 5u32
+
+// Fused zero-allocation iterator pipeline descriptor (`ctx.iters`, stride 8)
+const RITER_STRIDE: U32 = 8u32
+const RITER_RANGE: U32 = 1u32      // [kind, start_n, end_n, elem_ty, is_incl, is_rev, step_n, 0]
+const RITER_SLICE: U32 = 2u32      // [kind, data_ptr, len_n, elem_ty, is_ref, is_rev, step_n, is_mut]
+const RITER_MAP: U32 = 3u32        // [kind, parent, rcl_id, 0, 0, 0, 0, 0]
+const RITER_FILTER: U32 = 4u32     // [kind, parent, rcl_id, 0, 0, 0, 0, 0]
+const RITER_ENUMERATE: U32 = 5u32  // [kind, parent, 0, 0, 0, 0, 0, 0]
+const RITER_TAKE: U32 = 6u32       // [kind, parent, limit_n, 0, 0, 0, 0, 0]
+const RITER_SKIP: U32 = 7u32       // [kind, parent, skip_n, 0, 0, 0, 0, 0]
+const RITER_ZIP: U32 = 8u32        // [kind, parent_a, parent_b, 0, 0, 0, 0, 0]
+
+// Fused iterator consumer kinds (`RCONS_*`)
+const RCONS_FOR: U32 = 1u32
+const RCONS_FOLD: U32 = 2u32
+const RCONS_SUM: U32 = 3u32
+const RCONS_COUNT: U32 = 4u32
+const RCONS_ANY: U32 = 5u32
+const RCONS_ALL: U32 = 6u32
+const RCONS_FIND: U32 = 7u32
+const RCONS_COLLECT: U32 = 8u32
+const RCONS_FOR_EACH: U32 = 9u32
 
 const RM_FN_ROW: U32 = 0u32
 const RM_FN_META: U32 = 1u32
@@ -336,6 +375,15 @@ local fn rl_coerce(ctx: &RsCtx, val: U32, src_ty: U32, dst_ty: U32) -> U32 {
                 constant_node(tape, target_usize_type(module), 0u64)
             };
             return fe_emit_fat_ptr_make(tape, module, val, vt_ptr);
+        }
+    }
+    // Non-capturing closure coercion `FETK_CLOSURE -> FETK_FNPTR`
+    if fe_ty_kind(module, src_ty) == FETK_CLOSURE && fe_ty_kind(module, dst_ty) == FETK_FNPTR {
+        let rcl_id = fe_ty_aux(module, src_ty);
+        let frow = rl_synth_closure_fn_row(ctx, rcl_id, fe_ty_inner(module, dst_ty));
+        if frow != 0u32 {
+            mark_address_taken(module, frow);
+            return value_node(tape, OP_ADDR_FUNC, frow, 0u32, target_usize_type(module));
         }
     }
     if rs_ty_is_mem_agg(module, dst_ty) || rs_ty_is_mem_agg(module, src_ty) { return val; }
@@ -658,6 +706,30 @@ local fn rl_apply_top_op(ctx: &RsCtx) -> Bool {
         return true;
     }
 
+    // String / `&str` equality via `rust_rt_mem_eq`!
+    if (op == RPO_EQ || op == RPO_NE) &&
+        (lhs[1] == RSTY_STR_SLICE || lhs[1] == RSTY_STRING) &&
+        (rhs[1] == RSTY_STR_SLICE || rhs[1] == RSTY_STRING) {
+        let uty_s = target_usize_type(module);
+        let psz_s = fe_ptr_size(module);
+        let lp = if lhs[1] == RSTY_STRING { fe_emit_mem_load(tape, module, lhs[0], uty_s, 0u32) } else { fe_emit_fat_ptr_data(tape, module, lhs[0]) };
+        let ll = if lhs[1] == RSTY_STRING { fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, lhs[0], psz_s), uty_s, 0u32) } else { fe_emit_fat_ptr_meta(tape, module, lhs[0]) };
+        let rp = if rhs[1] == RSTY_STRING { fe_emit_mem_load(tape, module, rhs[0], uty_s, 0u32) } else { fe_emit_fat_ptr_data(tape, module, rhs[0]) };
+        let rl = if rhs[1] == RSTY_STRING { fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, rhs[0], psz_s), uty_s, 0u32) } else { fe_emit_fat_ptr_meta(tape, module, rhs[0]) };
+        let eq_op = if psz_s == 8u32 { OP_I64_EQ } else { OP_I32_EQ };
+        let len_eq = value_node(tape, eq_op, ll, rl, TY_BOOL);
+        let bfb: Array<U32> = [0u32, 0u32];
+        rl_open_branch(tape, module, len_eq, &bfb);
+        let ca: Array<U32> = [lp, rp, ll];
+        let meq = rl_call_rt(ctx, "rust_rt_mem_eq", &ca, TY_BOOL);
+        let ye = rl_branch_to_else(tape, bfb[1], bfb[0], meq, 0u32);
+        let ne = value_node(tape, OP_EDGE, constant_node(tape, TY_BOOL, 0u64), 0u32, 0u32);
+        let eqv = join_branch_edges(tape, module, ye, ne, TY_BOOL, bfb[0]);
+        let fv = if op == RPO_NE { value_node(tape, OP_I32_EQZ, eqv, 0u32, TY_BOOL) } else { eqv };
+        rl_push_v(ctx, fv, TY_BOOL, RLV_NONE, 0u64, 0u32);
+        return true;
+    }
+
     // Operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `PartialEq`)
     // and auto-derived `#[derive(PartialEq)]` structural equality on user structs/enums!
     if rs_ty_is_mem_agg(module, lhs[1]) {
@@ -769,6 +841,909 @@ local fn rl_emit_call_by_meta(ctx: &RsCtx, fm: U32, arg_vals: Words, arg_tys: Wo
         return u32_pair(rl_load_val(ctx, sret_slot, ret_fe), ret_fe);
     }
     u32_pair(cres, ret_fe)
+}
+
+// ============================================================================
+// 5B. Zero-Libc Runtime (`rust_rt_*`) Callers, `Vec`/`String`/`HashMap`/`format!`
+// ============================================================================
+
+local fn rl_find_pub_fn_str(module: Words, name: String) -> U32 {
+    if module.length < 2u32 { return 0u32; }
+    let slots = module[0];
+    let capacity = module[1];
+    if capacity == 0u32 { return 0u32; }
+    let hash = ns_string_hash64(name);
+    let mask = capacity - 1u32;
+    let hbase = module[module_info(module) + MOD_INFO_SYM_HASHES];
+    let lo = u32_low(hash);
+    let hi = u32_high(hash);
+    var slot = lo & mask;
+    prove slot <= mask
+    var steps = 0u32;
+    while steps < capacity {
+        invariant steps <= capacity
+        decreases capacity - steps
+        let row = module[slots + slot];
+        if row == 0u32 { return 0u32; }
+        let hidx = hbase + (slot << 1);
+        if module[hidx] == lo && module[hidx + 1u32] == hi &&
+            module[row + MOD_FN_KIND] <= MOD_KIND_EXTERN &&
+            feature_word(u32_pair(module[row], module[row + MOD_FN_NAME_END]), name) {
+            return row;
+        }
+        slot = (slot + 1u32) & mask;
+        steps = steps + 1u32;
+    }
+    0u32
+}
+
+local fn rl_call_rt(ctx: &RsCtx, name: String, args: Words, fallback_ty: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let frow = rl_find_pub_fn_str(module, name);
+    if frow == 0u32 {
+        return constant_node(tape, fallback_ty, 0u64);
+    }
+    fe_emit_direct_call(tape, module, ctx.meta[RM_FN_ROW], frow, args)
+}
+
+// Coerce scalar/pointer value to `U64` for `HashMap<K, V>` runtime helpers.
+local fn rl_to_u64_key(ctx: &RsCtx, val: U32, ty: U32) -> U32 {
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let dty = rs_ty_dew(module, ty);
+    prove TY_U64 != TY_UNIT
+    if dty == TY_U64 { return val; }
+    fe_coerce_dew(tape, module, val, dty, TY_U64)
+}
+
+// Emit `Vec<T>::push(&mut hdr, elem_val)` onto a 3-word `{ptr, len, cap}` slot.
+local fn rl_emit_vec_push(ctx: &RsCtx, hdr_addr: U32, elem_ty: U32, elem_val: U32) -> Unit {
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let mul_op = if psz == 8u32 { OP_I64_MUL } else { OP_I32_MUL };
+    let esz = rs_ty_size(module, elem_ty);
+    let eal = rs_ty_align(module, elem_ty);
+    let eff_esz = if esz == 0u32 { 1u32 } else { esz };
+    let eff_eal = if eal == 0u32 { 1u32 } else { eal };
+    prove eff_esz >= 1u32 && eff_eal >= 1u32
+    let len_addr = fe_emit_addr_offset(tape, module, hdr_addr, psz);
+    let cur_len = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+    let next_len = value_node(tape, add_op, cur_len, constant_node(tape, uty, 1u64), uty);
+    let rargs: Array<U32> = [
+        hdr_addr,
+        next_len,
+        constant_node(tape, uty, u64_from_u32(eff_esz)),
+        constant_node(tape, uty, u64_from_u32(eff_eal))
+    ];
+    let buf = rl_call_rt(ctx, "rust_rt_vec_ensure_cap", &rargs, uty);
+    let boff = value_node(tape, mul_op, cur_len, constant_node(tape, uty, u64_from_u32(eff_esz)), uty);
+    let dst = value_node(tape, add_op, buf, boff, uty);
+    rl_store_val(ctx, dst, elem_val, elem_ty);
+    let _ = fe_emit_mem_store(tape, module, len_addr, next_len, u32_pair(uty, 0u32));
+}
+
+// Emit `format!` / `println!` / `print!` / `eprintln!` format-string interpolation.
+// If `to_string` is true, appends into `dst_str_slot` (`String` 3-word header);
+// otherwise prints directly via `rust_rt_print_*` helpers.
+local fn rl_emit_format(ctx: &RsCtx, ins: U32, ine: U32, dst_str_slot: U32, append_nl: Bool) -> Unit {
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    let fmt_tok = rs_scan_full(ins, ine, &tinfo);
+    if tinfo[0] != RSTOK_STRING || u32_high(fmt_tok) < u32_low(fmt_tok) + 2u32 {
+        if append_nl && dst_str_slot == 0u32 {
+            let ea: Array<U32> = [];
+            let _ = rl_call_rt(ctx, "rust_rt_print_nl", &ea, TY_UNIT);
+        }
+        return;
+    }
+    // Lower all format arguments after the format string
+    let avals: Array<U32> = [];
+    let atys: Array<U32> = [];
+    let cm0 = rl_find_delim(u32_high(fmt_tok), ine, RSOP_COMMA, 0u32);
+    var ac = if cm0 < ine { cm0 + 1u32 } else { ine };
+    let sub_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    if ac > ine { ac = ine; }
+    while ac < ine && avals.length < 16u32 {
+        invariant ac <= ine
+        decreases ine - ac
+        let sep = rl_find_delim(ac, ine, RSOP_COMMA, 0u32);
+        let chk = rs_scan_full(ac, sep, &tinfo);
+        if tinfo[0] == RSTOK_EOF { break; }
+        if rl_lower_range_into(ctx, ac, sep, true, &sub_v) {
+            avals.push(sub_v[0]);
+            atys.push(sub_v[1]);
+        }
+        let nxt = if sep < ine { sep + 1u32 } else { ine };
+        if nxt <= ac || nxt > ine { break; }
+        ac = nxt;
+    }
+
+    // Walk format string bytes between quotes, emitting literal chunks & `{}` / `{:?}` args
+    let fs = u32_low(fmt_tok) + 1u32;
+    let fe = u32_high(fmt_tok) - 1u32;
+    var p = fs;
+    if p > fe { p = fe; }
+    var chunk_s = p;
+    var arg_i = 0u32;
+    while p < fe {
+        invariant p <= fe
+        decreases fe - p
+        let b0 = source_byte(p);
+        let b1 = if p + 1u32 < fe { source_byte(p + 1u32) } else { 0u32 };
+        if b0 == 123u32 && b1 != 123u32 {
+            // Flush literal prefix `[chunk_s, p)` via clean synthetic quoted span
+            if p > chunk_s {
+                let qbuf0: Array<U32> = [34u32];
+                var ci0 = chunk_s;
+                while ci0 < p && qbuf0.length < 4096u32 {
+                    invariant ci0 <= p
+                    decreases p - ci0
+                    qbuf0.push(source_byte(ci0));
+                    ci0 = ci0 + 1u32;
+                }
+                qbuf0.push(34u32);
+                let qsp0 = fe_ct_synth_push_bytes(&qbuf0);
+                let lit_fp0 = rl_emit_str_lit(ctx, qsp0);
+                let lptr = fe_emit_fat_ptr_data(tape, module, lit_fp0);
+                let llen = fe_emit_fat_ptr_meta(tape, module, lit_fp0);
+                if dst_str_slot != 0u32 {
+                    let ca: Array<U32> = [dst_str_slot, lptr, llen];
+                    let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+                } else {
+                    let ca: Array<U32> = [lptr, llen];
+                    let _ = rl_call_rt(ctx, "rust_rt_print_bytes", &ca, TY_UNIT);
+                }
+            }
+            // Advance past matching `}`
+            var q = p + 1u32;
+            while q < fe && source_byte(q) != 125u32 {
+                invariant q <= fe
+                decreases fe - q
+                q = q + 1u32;
+            }
+            if q < fe { q = q + 1u32; }
+            // Emit argument `arg_i`
+            if arg_i < avals.length {
+                let av = avals[arg_i];
+                let at = atys[arg_i];
+                let ad = rs_ty_dew(module, at);
+                if at == RSTY_STR_SLICE {
+                    let dp = fe_emit_fat_ptr_data(tape, module, av);
+                    let ln = fe_emit_fat_ptr_meta(tape, module, av);
+                    if dst_str_slot != 0u32 {
+                        let ca: Array<U32> = [dst_str_slot, dp, ln];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+                    } else {
+                        let ca: Array<U32> = [dp, ln];
+                        let _ = rl_call_rt(ctx, "rust_rt_print_bytes", &ca, TY_UNIT);
+                    }
+                } else if at == RSTY_STRING {
+                    let dp = fe_emit_mem_load(tape, module, av, uty, 0u32);
+                    let ln = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, av, psz), uty, 0u32);
+                    if dst_str_slot != 0u32 {
+                        let ca: Array<U32> = [dst_str_slot, dp, ln];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+                    } else {
+                        let ca: Array<U32> = [dp, ln];
+                        let _ = rl_call_rt(ctx, "rust_rt_print_bytes", &ca, TY_UNIT);
+                    }
+                } else if at == TY_BOOL {
+                    if dst_str_slot != 0u32 {
+                        let ca: Array<U32> = [dst_str_slot, av];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_bool", &ca, TY_UNIT);
+                    } else {
+                        let ca: Array<U32> = [av];
+                        let _ = rl_call_rt(ctx, "rust_rt_print_bool", &ca, TY_UNIT);
+                    }
+                } else if at == RSTY_CHAR {
+                    if dst_str_slot != 0u32 {
+                        let ca: Array<U32> = [dst_str_slot, av];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_byte", &ca, TY_UNIT);
+                    }
+                } else if fe_is_signed_dew(ad) {
+                    let v64 = fe_coerce_dew(tape, module, av, ad, TY_I64);
+                    if dst_str_slot != 0u32 {
+                        let ca: Array<U32> = [dst_str_slot, v64];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_i64", &ca, TY_UNIT);
+                    } else {
+                        let ca: Array<U32> = [v64];
+                        let _ = rl_call_rt(ctx, "rust_rt_print_i64", &ca, TY_UNIT);
+                    }
+                } else {
+                    let v64 = fe_coerce_dew(tape, module, av, ad, TY_U64);
+                    if dst_str_slot != 0u32 {
+                        let ca: Array<U32> = [dst_str_slot, v64];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_u64", &ca, TY_UNIT);
+                    } else {
+                        let ca: Array<U32> = [v64];
+                        let _ = rl_call_rt(ctx, "rust_rt_print_u64", &ca, TY_UNIT);
+                    }
+                }
+                arg_i = arg_i + 1u32;
+            }
+            if q <= p || q > fe {
+                p = fe;
+                chunk_s = fe;
+                break;
+            }
+            p = q;
+            chunk_s = q;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    if fe > chunk_s {
+        // Intern raw substring bytes cleanly via synthetic quoted span
+        let qbuf: Array<U32> = [34u32];
+        var ci = chunk_s;
+        while ci < fe && qbuf.length < 4096u32 {
+            invariant ci <= fe
+            decreases fe - ci
+            qbuf.push(source_byte(ci));
+            ci = ci + 1u32;
+        }
+        qbuf.push(34u32);
+        let qsp = fe_ct_synth_push_bytes(&qbuf);
+        let lit_fp = rl_emit_str_lit(ctx, qsp);
+        let lptr = fe_emit_fat_ptr_data(tape, module, lit_fp);
+        let llen = fe_emit_fat_ptr_meta(tape, module, lit_fp);
+        if dst_str_slot != 0u32 {
+            let ca: Array<U32> = [dst_str_slot, lptr, llen];
+            let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+        } else {
+            let ca: Array<U32> = [lptr, llen];
+            let _ = rl_call_rt(ctx, "rust_rt_print_bytes", &ca, TY_UNIT);
+        }
+    }
+    if append_nl && dst_str_slot == 0u32 {
+        let ea: Array<U32> = [];
+        let _ = rl_call_rt(ctx, "rust_rt_print_nl", &ea, TY_UNIT);
+    }
+}
+
+// ============================================================================
+// 5C. Zero-AST Closures & Fused Chained Iterator Pipeline
+// ============================================================================
+
+// Synthesize a standalone `MOD_KIND_FN` row for a non-capturing closure coerced to `fn(...) -> Ret`.
+local fn rl_synth_closure_fn_row(ctx: &RsCtx, rcl_id: U32, fallback_ret: U32) -> U32 {
+    let cl = ctx.closures;
+    let cb = rcl_id * RCL_STRIDE;
+    if cb + RCL_STRIDE > cl.length { return 0u32; }
+    let module = ctx.module;
+    let rbase = ctx.meta[RM_RBASE];
+    if rbase == 0u32 { return 0u32; }
+    let ps = cl[cb + RCL_PS];
+    let pe = cl[cb + RCL_PE];
+    let bs = cl[cb + RCL_BS];
+    let be = cl[cb + RCL_BE];
+    let ret_fe = if cl[cb + RCL_RET_FE] != 0u32 { cl[cb + RCL_RET_FE] } else if fallback_ret != 0u32 { fallback_ret } else { TY_I64 };
+    prove RCL_STRIDE == 10u32
+    let info = module_info(module);
+    let mrow = module.length;
+    let _ = store_declaration(module, 0u64, u32_pair(0u32, MOD_KIND_FN), 0u64, u32_pair(ps, pe), u32_pair(bs, be));
+    let _ = append_zero_words(module, 4u32);
+    let gtail = module[info + MOD_INFO_GEN_FN_TAIL];
+    if gtail == 0u32 { module[info + MOD_INFO_GEN_FN_HEAD] = mrow; }
+    else { module[gtail + 26u32] = mrow; }
+    module[info + MOD_INFO_GEN_FN_TAIL] = mrow;
+    module[mrow + MOD_FN_SIG_FLAGS] = module[mrow + MOD_FN_SIG_FLAGS] | MOD_FLAG_RECURSIVE;
+    record_decl_extra_flag(module, mrow, DECL_EXTRA_RUST_FN | DECL_EXTRA_FLAT_MEM);
+
+    let nfm = module.length;
+    let _ = append_zero_words(module, RFN_WORDS);
+    module[nfm + RFN_NEXT] = module[rbase + RS_FN_HEAD];
+    module[nfm + RFN_MOD_ROW] = mrow;
+    module[nfm + RFN_SCOPE] = cl[cb + RCL_SCOPE];
+    module[nfm + RFN_PARAMS_S] = ps;
+    module[nfm + RFN_PARAMS_E] = pe;
+    module[nfm + RFN_BODY_S] = bs;
+    module[nfm + RFN_BODY_E] = be;
+    module[nfm + RFN_FLAGS] = RFNF_MONO;
+    module[nfm + RFN_RET_FETY] = ret_fe;
+    module[rbase + RS_FN_HEAD] = nfm - rbase;
+    module[rbase + RS_FN_COUNT] = module[rbase + RS_FN_COUNT] + 1u32;
+    rs_finalize_fn_sig(module, nfm);
+    if module[nfm + RFN_RET_FETY] == TY_UNIT && ret_fe != TY_UNIT {
+        module[nfm + RFN_RET_FETY] = ret_fe;
+        module[mrow + MOD_FN_RETURN_TYPE] = rs_ty_dew(module, ret_fe);
+    }
+    mrow
+}
+
+// Inline-lower a closure invocation `clos(arg_vals...)` with zero heap allocation and full capture support!
+local recursive fn rl_call_closure(ctx: &RsCtx, rcl_id: U32, arg_vals: Words, arg_tys: Words) -> U64 {
+    let cl = ctx.closures;
+    let cb = rcl_id * RCL_STRIDE;
+    if cb + RCL_STRIDE > cl.length { return u32_pair(constant_node(ctx.tape, TY_UNIT, 0u64), TY_UNIT); }
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let ps = cl[cb + RCL_PS];
+    let pe = cl[cb + RCL_PE];
+    let bs = cl[cb + RCL_BS];
+    let be = cl[cb + RCL_BE];
+    let ret_fe = cl[cb + RCL_RET_FE];
+    let cap_off = cl[cb + RCL_CAP_OFF];
+    let cap_cnt = cl[cb + RCL_CAP_CNT];
+
+    let saved_locs = ctx.locs.length;
+    // Expose captured locals (direct slot pointers for Fn/FnMut, or copied move-slots for `move |...|`)
+    var ci = 0u32;
+    while ci < cap_cnt {
+        invariant ci <= cap_cnt
+        decreases cap_cnt - ci
+        let kb = (cap_off + ci) * RCAP_STRIDE;
+        if kb + RCAP_STRIDE <= ctx.caps.length {
+            let ns = ctx.caps[kb];
+            let ne = ctx.caps[kb + 1u32];
+            let cslot = ctx.caps[kb + 2u32];
+            let cty = ctx.caps[kb + 3u32];
+            let cfl = ctx.caps[kb + 4u32];
+            let _ = rl_loc_push(ctx, u32_pair(ns, ne), cslot, cty, (cfl & RLOCF_MUT) != 0u32);
+        }
+        ci = ci + 1u32;
+    }
+
+    // Bind closure parameters `p0[: T0], p1[: T1], ...` (supports pattern destructuring too!)
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    let de: Array<U32> = [0u32];
+    var pc = ps;
+    var ai = 0u32;
+    if pc > pe { pc = pe; }
+    while pc < pe && ai < arg_vals.length {
+        invariant pc <= pe
+        decreases pe - pc
+        let sep = rl_find_delim(pc, pe, RSOP_COMMA, 0u32);
+        let chk = rs_scan_full(pc, sep, &tinfo);
+        if tinfo[0] != RSTOK_EOF {
+            let col = rl_find_delim(pc, sep, RSOP_COLON, 0u32);
+            let pat_e = if col < sep { col } else { sep };
+            var pty = arg_tys[ai];
+            if col < sep {
+                let parsed_t = rs_parse_type(module, cl[cb + RCL_SCOPE], cl[cb + RCL_SELF_TY], u32_pair(col + 1u32, sep), &de);
+                if parsed_t != 0u32 { pty = parsed_t; }
+            }
+            let av = rl_coerce(ctx, arg_vals[ai], arg_tys[ai], pty);
+            rl_pat_bind(ctx, u32_pair(pc, pat_e), av, pty, 0u32);
+            ai = ai + 1u32;
+        }
+        let nxt = if sep < pe { sep + 1u32 } else { pe };
+        if nxt <= pc || nxt > pe { break; }
+        pc = nxt;
+    }
+
+    let out_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let saved_exp = ctx.meta[RM_EXP_FETY];
+    ctx.meta[RM_EXP_FETY] = ret_fe;
+    let _ = rl_lower_range_into(ctx, bs, be, true, &out_v);
+    ctx.meta[RM_EXP_FETY] = saved_exp;
+    ctx.locs.truncate(saved_locs);
+
+    let eff_rty = if ret_fe != 0u32 { ret_fe } else { out_v[1] };
+    let eff_rv = if ret_fe != 0u32 { rl_coerce(ctx, out_v[0], out_v[1], ret_fe) } else { out_v[0] };
+    u32_pair(eff_rv, eff_rty)
+}
+
+local fn rl_push_iter_node(ctx: &RsCtx, kind: U32, p0: U32, p1: U32, p2: U32, p3: U32) -> U32 {
+    let it = ctx.iters;
+    let id = it.length / RITER_STRIDE;
+    prove RITER_STRIDE == 8u32
+    it.push(kind);
+    it.push(p0);
+    it.push(p1);
+    it.push(p2);
+    it.push(p3);
+    it.push(0u32);
+    it.push(0u32);
+    it.push(0u32);
+    let uty = target_usize_type(ctx.module);
+    let psz = fe_ptr_size(ctx.module);
+    fe_intern_compound(ctx.module, u32_pair(FETK_ITER, 0u32), u32_pair(id, uty), u32_pair(psz, psz), 0u32)
+}
+
+// Compute the yielded element `fe_ty` of an iterator pipeline node without emitting code.
+local recursive fn rl_iter_elem_ty(ctx: &RsCtx, iter_id: U32, depth: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let it = ctx.iters;
+    let ib = iter_id * RITER_STRIDE;
+    if depth >= 16u32 || ib + RITER_STRIDE > it.length { return TY_I64; }
+    let module = ctx.module;
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let kd = it[ib];
+    if kd == RITER_RANGE { return it[ib + 3u32]; }
+    if kd == RITER_SLICE {
+        let elem = it[ib + 3u32];
+        if it[ib + 4u32] != 0u32 {
+            let pflags = if it[ib + 7u32] != 0u32 { 0u32 } else { FE_PTR_FLAG_CONST };
+            return fe_intern_compound(module, u32_pair(FETK_PTR, elem), u32_pair(0u32, uty), u32_pair(psz, psz), pflags);
+        }
+        return elem;
+    }
+    if kd == RITER_FILTER || kd == RITER_TAKE || kd == RITER_SKIP {
+        return rl_iter_elem_ty(ctx, it[ib + 1u32], depth + 1u32);
+    }
+    if kd == RITER_MAP {
+        let rcl_id = it[ib + 2u32];
+        let cb = rcl_id * RCL_STRIDE;
+        if cb + RCL_STRIDE <= ctx.closures.length && ctx.closures[cb + RCL_RET_FE] != 0u32 {
+            return ctx.closures[cb + RCL_RET_FE];
+        }
+        return rl_iter_elem_ty(ctx, it[ib + 1u32], depth + 1u32);
+    }
+    if kd == RITER_ENUMERATE {
+        let inner_t = rl_iter_elem_ty(ctx, it[ib + 1u32], depth + 1u32);
+        let esz: Array<U32> = [psz, rs_ty_size(module, inner_t)];
+        let eal: Array<U32> = [psz, rs_ty_align(module, inner_t)];
+        let offs: Array<U32> = [];
+        let sa: Array<U32> = [0u32, 1u32];
+        let _ = fe_layout_struct_fields(&esz, &eal, FE_ABI_RUST, &offs, &sa);
+        let rm = module.length;
+        let _ = append_zero_words(module, RTY_WORDS);
+        let foff = module.length;
+        module.push(0u32); module.push(0u32); module.push(uty); module.push(offs[0]);
+        module.push(0u32); module.push(0u32); module.push(0u32); module.push(0u32);
+        module.push(0u32); module.push(0u32); module.push(inner_t); module.push(offs[1]);
+        module.push(1u32); module.push(0u32); module.push(0u32); module.push(0u32);
+        module[rm + RTY_KIND] = RTYK_TUPLE;
+        module[rm + RTY_ABI_MODE] = FE_ABI_RUST;
+        module[rm + RTY_SIZE] = sa[0];
+        module[rm + RTY_ALIGN] = sa[1];
+        module[rm + RTY_FIELDS_OFF] = foff;
+        module[rm + RTY_FIELD_COUNT] = 2u32;
+        module[rm + RTY_STATE] = 2u32;
+        let tty = fe_intern_compound(module, u32_pair(FETK_MEM_STRUCT, 0u32), u32_pair(rm, uty), u32_pair(sa[0], sa[1]), 0u32);
+        module[rm + RTY_FE_TY] = tty;
+        return tty;
+    }
+    if kd == RITER_ZIP {
+        let ta = rl_iter_elem_ty(ctx, it[ib + 1u32], depth + 1u32);
+        let tb = rl_iter_elem_ty(ctx, it[ib + 2u32], depth + 1u32);
+        let esz: Array<U32> = [rs_ty_size(module, ta), rs_ty_size(module, tb)];
+        let eal: Array<U32> = [rs_ty_align(module, ta), rs_ty_align(module, tb)];
+        let offs: Array<U32> = [];
+        let sa: Array<U32> = [0u32, 1u32];
+        let _ = fe_layout_struct_fields(&esz, &eal, FE_ABI_RUST, &offs, &sa);
+        let rm = module.length;
+        let _ = append_zero_words(module, RTY_WORDS);
+        let foff = module.length;
+        module.push(0u32); module.push(0u32); module.push(ta); module.push(offs[0]);
+        module.push(0u32); module.push(0u32); module.push(0u32); module.push(0u32);
+        module.push(0u32); module.push(0u32); module.push(tb); module.push(offs[1]);
+        module.push(1u32); module.push(0u32); module.push(0u32); module.push(0u32);
+        module[rm + RTY_KIND] = RTYK_TUPLE;
+        module[rm + RTY_ABI_MODE] = FE_ABI_RUST;
+        module[rm + RTY_SIZE] = sa[0];
+        module[rm + RTY_ALIGN] = sa[1];
+        module[rm + RTY_FIELDS_OFF] = foff;
+        module[rm + RTY_FIELD_COUNT] = 2u32;
+        module[rm + RTY_STATE] = 2u32;
+        let tty = fe_intern_compound(module, u32_pair(FETK_MEM_STRUCT, 0u32), u32_pair(rm, uty), u32_pair(sa[0], sa[1]), 0u32);
+        module[rm + RTY_FE_TY] = tty;
+        return tty;
+    }
+    TY_I64
+}
+
+// Pack a 2-tuple `(v0, v1)` into a stack alloca with a `RTYK_TUPLE` type.
+local fn rl_pack_pair(ctx: &RsCtx, v0: U32, t0: U32, v1: U32, t1: U32) -> U64 {
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let uty = target_usize_type(module);
+    let esz: Array<U32> = [rs_ty_size(module, t0), rs_ty_size(module, t1)];
+    let eal: Array<U32> = [rs_ty_align(module, t0), rs_ty_align(module, t1)];
+    let offs: Array<U32> = [];
+    let sa: Array<U32> = [0u32, 1u32];
+    let _ = fe_layout_struct_fields(&esz, &eal, FE_ABI_RUST, &offs, &sa);
+    let slot = fe_emit_alloca(tape, module, if sa[0] == 0u32 { 1u32 } else { sa[0] }, sa[1], false);
+    let rm = module.length;
+    let _ = append_zero_words(module, RTY_WORDS);
+    let foff = module.length;
+    module.push(0u32); module.push(0u32); module.push(t0); module.push(offs[0]);
+    module.push(0u32); module.push(0u32); module.push(0u32); module.push(0u32);
+    module.push(0u32); module.push(0u32); module.push(t1); module.push(offs[1]);
+    module.push(1u32); module.push(0u32); module.push(0u32); module.push(0u32);
+    module[rm + RTY_KIND] = RTYK_TUPLE;
+    module[rm + RTY_ABI_MODE] = FE_ABI_RUST;
+    module[rm + RTY_SIZE] = sa[0];
+    module[rm + RTY_ALIGN] = sa[1];
+    module[rm + RTY_FIELDS_OFF] = foff;
+    module[rm + RTY_FIELD_COUNT] = 2u32;
+    module[rm + RTY_STATE] = 2u32;
+    let tty = fe_intern_compound(module, u32_pair(FETK_MEM_STRUCT, 0u32), u32_pair(rm, uty), u32_pair(sa[0], sa[1]), 0u32);
+    module[rm + RTY_FE_TY] = tty;
+    rl_store_val(ctx, fe_emit_addr_offset(tape, module, slot, offs[0]), v0, t0);
+    rl_store_val(ctx, fe_emit_addr_offset(tape, module, slot, offs[1]), v1, t1);
+    prove RTY_WORDS == 22u32
+    u32_pair(slot, tty)
+}
+
+// Extract the root `step`-th element of a base source (`RITER_RANGE` or `RITER_SLICE`),
+// returning `u32_pair(elem_val, elem_ty)` and computing `total_steps` into `out_len[0]`.
+local fn rl_iter_source_len(ctx: &RsCtx, src_id: U32) -> U32 {
+    let it = ctx.iters;
+    let ib = src_id * RITER_STRIDE;
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let sub_op = if psz == 8u32 { OP_I64_SUB } else { OP_I32_SUB };
+    let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let div_op = if psz == 8u32 { OP_I64_DIV_U } else { OP_I32_DIV_U };
+    let gt_op = if psz == 8u32 { OP_I64_GT_U } else { OP_I32_GT_U };
+    let kd = it[ib];
+    var raw_len = constant_node(tape, uty, 0u64);
+    var step_n = it[ib + 6u32];
+    if kd == RITER_SLICE {
+        raw_len = it[ib + 2u32];
+    } else if kd == RITER_RANGE {
+        let s_n = it[ib + 1u32];
+        let e_n = it[ib + 2u32];
+        let rty = it[ib + 3u32];
+        let rdew = rs_ty_dew(module, rty);
+        let is_incl = it[ib + 4u32] != 0u32;
+        let cmp_op = if is_incl { FE_BIN_LE } else { FE_BIN_LT };
+        let ok_r = u32_low(fe_emit_scalar_binop(tape, module, fe_pack_op_mode(cmp_op, FE_ARITH_WRAP), u32_pair(s_n, rdew), u32_pair(e_n, rdew)));
+        let diff_s = u32_low(fe_emit_scalar_binop(tape, module, fe_pack_op_mode(FE_BIN_SUB, FE_ARITH_WRAP), u32_pair(e_n, rdew), u32_pair(s_n, rdew)));
+        let diff_u = fe_coerce_dew(tape, module, diff_s, rdew, uty);
+        let cnt_u = if is_incl { value_node(tape, add_op, diff_u, constant_node(tape, uty, 1u64), uty) } else { diff_u };
+        raw_len = tape.new_select(NodeId::NodeId(cnt_u), NodeId::NodeId(constant_node(tape, uty, 0u64)), NodeId::NodeId(ok_r), TypeInfo::TypeInfo(uty)).raw();
+    }
+    if step_n != 0u32 {
+        // ceil(raw_len / step) = raw_len > 0 ? (raw_len - 1) / step + 1 : 0
+        let pos = value_node(tape, gt_op, raw_len, constant_node(tape, uty, 0u64), TY_BOOL);
+        let m1 = value_node(tape, sub_op, raw_len, constant_node(tape, uty, 1u64), uty);
+        let q = value_node(tape, div_op, m1, step_n, uty);
+        let q1 = value_node(tape, add_op, q, constant_node(tape, uty, 1u64), uty);
+        return tape.new_select(NodeId::NodeId(q1), NodeId::NodeId(constant_node(tape, uty, 0u64)), NodeId::NodeId(pos), TypeInfo::TypeInfo(uty)).raw();
+    }
+    prove RITER_STRIDE == 8u32
+    raw_len
+}
+
+local fn rl_iter_source_elem(ctx: &RsCtx, src_id: U32, raw_idx: U32, raw_len: U32) -> U64 {
+    let it = ctx.iters;
+    let ib = src_id * RITER_STRIDE;
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let mul_op = if psz == 8u32 { OP_I64_MUL } else { OP_I32_MUL };
+    let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let sub_op = if psz == 8u32 { OP_I64_SUB } else { OP_I32_SUB };
+    let kd = it[ib];
+    let is_rev = it[ib + 5u32] != 0u32;
+    let step_n = it[ib + 6u32];
+    let eff_step = if step_n != 0u32 { step_n } else { constant_node(tape, uty, 1u64) };
+    let scaled = if step_n != 0u32 { value_node(tape, mul_op, raw_idx, eff_step, uty) } else { raw_idx };
+    if kd == RITER_SLICE {
+        let data_ptr = it[ib + 1u32];
+        let slen = it[ib + 2u32];
+        let elem = it[ib + 3u32];
+        let is_ref = it[ib + 4u32] != 0u32;
+        let is_mut = it[ib + 7u32] != 0u32;
+        let pos_i = if is_rev {
+            value_node(tape, sub_op, value_node(tape, sub_op, slen, constant_node(tape, uty, 1u64), uty), scaled, uty)
+        } else { scaled };
+        let esz = rs_ty_size(module, elem);
+        let boff = value_node(tape, mul_op, pos_i, constant_node(tape, uty, u64_from_u32(if esz == 0u32 { 1u32 } else { esz })), uty);
+        let eptr = value_node(tape, add_op, data_ptr, boff, uty);
+        if is_ref {
+            let pflags = if is_mut { 0u32 } else { FE_PTR_FLAG_CONST };
+            let pty = fe_intern_compound(module, u32_pair(FETK_PTR, elem), u32_pair(0u32, uty), u32_pair(psz, psz), pflags);
+            return u32_pair(eptr, pty);
+        }
+        return u32_pair(rl_load_val(ctx, eptr, elem), elem);
+    }
+    // `RITER_RANGE`
+    let s_n = it[ib + 1u32];
+    let e_n = it[ib + 2u32];
+    let rty = it[ib + 3u32];
+    let rdew = rs_ty_dew(module, rty);
+    let is_incl = it[ib + 4u32] != 0u32;
+    let sc_r = fe_coerce_dew(tape, module, scaled, uty, rdew);
+    if is_rev {
+        let top = if is_incl { e_n } else {
+            u32_low(fe_emit_scalar_binop(tape, module, fe_pack_op_mode(FE_BIN_SUB, FE_ARITH_WRAP), u32_pair(e_n, rdew), u32_pair(constant_node(tape, rdew, 1u64), rdew)))
+        };
+        let rv = u32_low(fe_emit_scalar_binop(tape, module, fe_pack_op_mode(FE_BIN_SUB, FE_ARITH_WRAP), u32_pair(top, rdew), u32_pair(sc_r, rdew)));
+        return u32_pair(rv, rty);
+    }
+    let _ = raw_len;
+    let fv = u32_low(fe_emit_scalar_binop(tape, module, fe_pack_op_mode(FE_BIN_ADD, FE_ARITH_WRAP), u32_pair(s_n, rdew), u32_pair(sc_r, rdew)));
+    prove RITER_STRIDE == 8u32
+    u32_pair(fv, rty)
+}
+
+// Fuse an arbitrary chain of iterator adapters into ONE zero-allocation SSA loop and execute the consumer!
+local recursive fn rl_run_iter_pipeline(
+    ctx: &RsCtx,
+    iter_id: U32,
+    cons_kind: U32,
+    init_v_ty: U64,
+    clos_or_pat: U64,
+    body_span: U64
+) -> U64 {
+    let it = ctx.iters;
+    let module = ctx.module;
+    let tape = ctx.tape;
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+    let lt_op = if psz == 8u32 { OP_I64_LT_U } else { OP_I32_LT_U };
+    let ge_op = if psz == 8u32 { OP_I64_GE_U } else { OP_I32_GE_U };
+
+    // 1. Unwind adapter chain `[outermost .. innermost]` down to root source (`RANGE` / `SLICE` / `ZIP`)
+    let chain: Array<U32> = [];
+    var cur_id = iter_id;
+    var steps = 0u32;
+    while steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        steps = steps + 1u32;
+        let ib = cur_id * RITER_STRIDE;
+        if ib + RITER_STRIDE > it.length { break; }
+        let kd = it[ib];
+        if kd == RITER_RANGE || kd == RITER_SLICE || kd == RITER_ZIP { break; }
+        chain.push(cur_id);
+        cur_id = it[ib + 1u32];
+    }
+    let root_id = cur_id;
+    let rb = root_id * RITER_STRIDE;
+    if rb + RITER_STRIDE > it.length { return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT); }
+    let root_k = it[rb];
+    var total_len = constant_node(tape, uty, 0u64);
+    if root_k == RITER_ZIP {
+        let la = rl_iter_source_len(ctx, it[rb + 1u32]);
+        let lb = rl_iter_source_len(ctx, it[rb + 2u32]);
+        let a_lt = value_node(tape, lt_op, la, lb, TY_BOOL);
+        total_len = tape.new_select(NodeId::NodeId(la), NodeId::NodeId(lb), NodeId::NodeId(a_lt), TypeInfo::TypeInfo(uty)).raw();
+    } else {
+        total_len = rl_iter_source_len(ctx, root_id);
+    }
+
+    // 2. Allocate per-adapter state slots (for `enumerate`, `skip`, `take`) & consumer accumulator slot
+    let state_slots: Array<U32> = [];
+    var ci = 0u32;
+    while ci < chain.length {
+        invariant ci <= chain.length
+        decreases chain.length - ci
+        let ak = it[chain[ci] * RITER_STRIDE];
+        if ak == RITER_ENUMERATE || ak == RITER_SKIP || ak == RITER_TAKE {
+            let ss = fe_emit_alloca(tape, module, psz, psz, false);
+            rl_store_val(ctx, ss, constant_node(tape, uty, 0u64), uty);
+            state_slots.push(ss);
+        } else {
+            state_slots.push(0u32);
+        }
+        ci = ci + 1u32;
+    }
+
+    let raw_idx_slot = fe_emit_alloca(tape, module, psz, psz, false);
+    rl_store_val(ctx, raw_idx_slot, constant_node(tape, uty, 0u64), uty);
+
+    var out_ty = TY_UNIT;
+    var acc_slot = 0u32;
+    if cons_kind == RCONS_FOLD {
+        out_ty = u32_high(init_v_ty);
+        let asz = rs_ty_size(module, out_ty);
+        acc_slot = fe_emit_alloca(tape, module, if asz == 0u32 { 1u32 } else { asz }, rs_ty_align(module, out_ty), false);
+        rl_store_val(ctx, acc_slot, u32_low(init_v_ty), out_ty);
+    } else if cons_kind == RCONS_SUM {
+        out_ty = if ctx.meta[RM_EXP_FETY] != 0u32 { ctx.meta[RM_EXP_FETY] } else { rl_iter_elem_ty(ctx, iter_id, 0u32) };
+        if fe_ty_kind(module, out_ty) == FETK_PTR { out_ty = fe_ty_inner(module, out_ty); }
+        let sdew = rs_ty_dew(module, out_ty);
+        let asz = rs_ty_size(module, out_ty);
+        acc_slot = fe_emit_alloca(tape, module, if asz == 0u32 { 1u32 } else { asz }, rs_ty_align(module, out_ty), false);
+        rl_store_val(ctx, acc_slot, constant_node(tape, sdew, 0u64), out_ty);
+    } else if cons_kind == RCONS_COUNT {
+        out_ty = uty;
+        acc_slot = fe_emit_alloca(tape, module, psz, psz, false);
+        rl_store_val(ctx, acc_slot, constant_node(tape, uty, 0u64), uty);
+    } else if cons_kind == RCONS_ANY || cons_kind == RCONS_ALL {
+        out_ty = TY_BOOL;
+        acc_slot = fe_emit_alloca(tape, module, 1u32, 1u32, false);
+        rl_store_val(ctx, acc_slot, constant_node(tape, TY_BOOL, if cons_kind == RCONS_ALL { 1u64 } else { 0u64 }), TY_BOOL);
+    } else if cons_kind == RCONS_FIND {
+        let elem_t = rl_iter_elem_ty(ctx, iter_id, 0u32);
+        out_ty = fe_make_opt_ty(module, elem_t);
+        let osz = rs_ty_size(module, out_ty);
+        acc_slot = fe_emit_alloca(tape, module, if osz == 0u32 { 1u32 } else { osz }, rs_ty_align(module, out_ty), false);
+        rl_store_val(ctx, acc_slot, fe_emit_opt_none(tape, module, out_ty), out_ty);
+    } else if cons_kind == RCONS_COLLECT {
+        let exp_v = ctx.meta[RM_EXP_FETY];
+        let elem_t = if fe_ty_kind(module, exp_v) == FETK_LIST { fe_ty_inner(module, exp_v) } else { rl_iter_elem_ty(ctx, iter_id, 0u32) };
+        out_ty = fe_intern_compound(module, u32_pair(FETK_LIST, elem_t), u32_pair(0u32, uty), u32_pair(psz * 3u32, psz), 0u32);
+        acc_slot = fe_emit_alloca(tape, module, psz * 3u32, psz, true);
+    }
+
+    // 3. Open the single fused SSA loop!
+    let pbuf: Array<U32> = [0u32];
+    let lctx = rl_open_loop(tape, module, &pbuf);
+    let prev_flags = pbuf[0];
+    let _ = fe_loop_push(ctx.loops, u32_pair(lctx, 3u32), 0u64, 0u64, u32_pair(TY_UNIT, ctx.meta[RM_DEPTH] + 1u32));
+    let cur_raw = rl_load_val(ctx, raw_idx_slot, uty);
+    let lcond = value_node(tape, lt_op, cur_raw, total_len, TY_BOOL);
+    rl_loop_cond_guard(tape, lctx, lcond);
+    // Advance raw index immediately so any `continue` (from `filter`/`skip` or user body) advances cleanly!
+    let nxt_raw = value_node(tape, add_op, cur_raw, constant_node(tape, uty, 1u64), uty);
+    rl_store_val(ctx, raw_idx_slot, nxt_raw, uty);
+
+    // Extract root element
+    var elem_pair = 0u64;
+    if root_k == RITER_ZIP {
+        let ea = rl_iter_source_elem(ctx, it[rb + 1u32], cur_raw, total_len);
+        let eb = rl_iter_source_elem(ctx, it[rb + 2u32], cur_raw, total_len);
+        elem_pair = rl_pack_pair(ctx, u32_low(ea), u32_high(ea), u32_low(eb), u32_high(eb));
+    } else {
+        elem_pair = rl_iter_source_elem(ctx, root_id, cur_raw, total_len);
+    }
+    var cur_v = u32_low(elem_pair);
+    var cur_ty = u32_high(elem_pair);
+
+    // Apply adapters innermost -> outermost (`chain[len-1]` down to `chain[0]`)
+    let open_bfs: Array<U32> = [];
+    let open_yes_e: Array<U32> = [];
+    var ai = chain.length;
+    while ai > 0u32 {
+        decreases ai
+        ai = ai - 1u32;
+        let aid = chain[ai];
+        let ab = aid * RITER_STRIDE;
+        let ak = it[ab];
+        if ak == RITER_SKIP {
+            let ss = state_slots[ai];
+            let sk = rl_load_val(ctx, ss, uty);
+            let sk_lim = it[ab + 2u32];
+            let need_skip = value_node(tape, lt_op, sk, sk_lim, TY_BOOL);
+            let bfb: Array<U32> = [0u32, 0u32];
+            rl_open_branch(tape, module, need_skip, &bfb);
+            rl_store_val(ctx, ss, value_node(tape, add_op, sk, constant_node(tape, uty, 1u64), uty), uty);
+            let _ = loop_edge(tape, lctx, true);
+            let _ = rl_branch_to_else(tape, bfb[1], bfb[0], 0u32, 1u32);
+            let ne = value_node(tape, OP_EDGE, constant_node(tape, TY_UNIT, 0u64), 0u32, 0u32);
+            let _ = join_branch_edges(tape, module, 0u32, ne, TY_UNIT, bfb[0]);
+        } else if ak == RITER_TAKE {
+            let ss = state_slots[ai];
+            let tk_c = rl_load_val(ctx, ss, uty);
+            let tk_lim = it[ab + 2u32];
+            let done_t = value_node(tape, ge_op, tk_c, tk_lim, TY_BOOL);
+            let bfb: Array<U32> = [0u32, 0u32];
+            rl_open_branch(tape, module, done_t, &bfb);
+            let _ = loop_edge(tape, lctx, false);
+            let _ = rl_branch_to_else(tape, bfb[1], bfb[0], 0u32, 1u32);
+            let ne = value_node(tape, OP_EDGE, constant_node(tape, TY_UNIT, 0u64), 0u32, 0u32);
+            let _ = join_branch_edges(tape, module, 0u32, ne, TY_UNIT, bfb[0]);
+            rl_store_val(ctx, ss, value_node(tape, add_op, tk_c, constant_node(tape, uty, 1u64), uty), uty);
+        } else if ak == RITER_FILTER {
+            let rcl_id = it[ab + 2u32];
+            // Pass `&cur_v` if closure expects ref OR `cur_v` directly (auto-deref works on both!)
+            let fargs: Array<U32> = [cur_v];
+            let ftys: Array<U32> = [cur_ty];
+            let pred = rl_call_closure(ctx, rcl_id, &fargs, &ftys);
+            let p_bool = fe_coerce_dew(tape, module, u32_low(pred), rs_ty_dew(module, u32_high(pred)), TY_BOOL);
+            let not_p = value_node(tape, OP_I32_EQZ, p_bool, 0u32, TY_BOOL);
+            let bfb: Array<U32> = [0u32, 0u32];
+            rl_open_branch(tape, module, not_p, &bfb);
+            let _ = loop_edge(tape, lctx, true);
+            let _ = rl_branch_to_else(tape, bfb[1], bfb[0], 0u32, 1u32);
+            let ne = value_node(tape, OP_EDGE, constant_node(tape, TY_UNIT, 0u64), 0u32, 0u32);
+            let _ = join_branch_edges(tape, module, 0u32, ne, TY_UNIT, bfb[0]);
+        } else if ak == RITER_MAP {
+            let rcl_id = it[ab + 2u32];
+            let margs: Array<U32> = [cur_v];
+            let mtys: Array<U32> = [cur_ty];
+            let mapped = rl_call_closure(ctx, rcl_id, &margs, &mtys);
+            cur_v = u32_low(mapped);
+            cur_ty = u32_high(mapped);
+        } else if ak == RITER_ENUMERATE {
+            let ss = state_slots[ai];
+            let ec = rl_load_val(ctx, ss, uty);
+            rl_store_val(ctx, ss, value_node(tape, add_op, ec, constant_node(tape, uty, 1u64), uty), uty);
+            let ep = rl_pack_pair(ctx, ec, uty, cur_v, cur_ty);
+            cur_v = u32_low(ep);
+            cur_ty = u32_high(ep);
+        }
+    }
+    let _ = open_bfs.length;
+    let _ = open_yes_e.length;
+
+    // 4. Execute terminal consumer body on `(cur_v, cur_ty)`
+    if cons_kind == RCONS_FOR {
+        let saved_d = ctx.meta[RM_DEPTH];
+        let saved_l = ctx.locs.length;
+        ctx.meta[RM_DEPTH] = saved_d + 1u32;
+        rl_pat_bind(ctx, clos_or_pat, cur_v, cur_ty, 0u32);
+        let bv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        let _ = rl_lower_range_into(ctx, u32_low(body_span), u32_high(body_span), false, &bv);
+        if ctx.meta[RM_TERMINATED] == 0u32 {
+            rl_emit_drops(ctx, saved_d + 1u32, true);
+            let _ = loop_edge(tape, lctx, true);
+        }
+        ctx.meta[RM_TERMINATED] = 0u32;
+        ctx.meta[RM_DEPTH] = saved_d;
+        ctx.locs.truncate(saved_l);
+    } else if cons_kind == RCONS_FOLD {
+        let cur_acc = rl_load_val(ctx, acc_slot, out_ty);
+        let fargs: Array<U32> = [cur_acc, cur_v];
+        let ftys: Array<U32> = [out_ty, cur_ty];
+        let nxt_acc = rl_call_closure(ctx, u32_low(clos_or_pat), &fargs, &ftys);
+        rl_store_val(ctx, acc_slot, rl_coerce(ctx, u32_low(nxt_acc), u32_high(nxt_acc), out_ty), out_ty);
+        let _ = loop_edge(tape, lctx, true);
+    } else if cons_kind == RCONS_SUM {
+        let sdew = rs_ty_dew(module, out_ty);
+        let cur_acc = rl_load_val(ctx, acc_slot, out_ty);
+        let item_v = if fe_ty_kind(module, cur_ty) == FETK_PTR { rl_load_val(ctx, cur_v, fe_ty_inner(module, cur_ty)) } else { cur_v };
+        let item_t = if fe_ty_kind(module, cur_ty) == FETK_PTR { fe_ty_inner(module, cur_ty) } else { cur_ty };
+        let item_c = rl_coerce(ctx, item_v, item_t, out_ty);
+        let sum_n = u32_low(fe_emit_scalar_binop(tape, module, fe_pack_op_mode(FE_BIN_ADD, FE_ARITH_WRAP), u32_pair(cur_acc, sdew), u32_pair(item_c, sdew)));
+        rl_store_val(ctx, acc_slot, sum_n, out_ty);
+        let _ = loop_edge(tape, lctx, true);
+    } else if cons_kind == RCONS_COUNT {
+        let cur_c = rl_load_val(ctx, acc_slot, uty);
+        rl_store_val(ctx, acc_slot, value_node(tape, add_op, cur_c, constant_node(tape, uty, 1u64), uty), uty);
+        let _ = loop_edge(tape, lctx, true);
+    } else if cons_kind == RCONS_ANY || cons_kind == RCONS_ALL {
+        let fargs: Array<U32> = [cur_v];
+        let ftys: Array<U32> = [cur_ty];
+        let pr = rl_call_closure(ctx, u32_low(clos_or_pat), &fargs, &ftys);
+        let pb = fe_coerce_dew(tape, module, u32_low(pr), rs_ty_dew(module, u32_high(pr)), TY_BOOL);
+        let stop_c = if cons_kind == RCONS_ANY { pb } else { value_node(tape, OP_I32_EQZ, pb, 0u32, TY_BOOL) };
+        let bfb: Array<U32> = [0u32, 0u32];
+        rl_open_branch(tape, module, stop_c, &bfb);
+        rl_store_val(ctx, acc_slot, constant_node(tape, TY_BOOL, if cons_kind == RCONS_ANY { 1u64 } else { 0u64 }), TY_BOOL);
+        let _ = loop_edge(tape, lctx, false);
+        let _ = rl_branch_to_else(tape, bfb[1], bfb[0], 0u32, 1u32);
+        let ne = value_node(tape, OP_EDGE, constant_node(tape, TY_UNIT, 0u64), 0u32, 0u32);
+        let _ = join_branch_edges(tape, module, 0u32, ne, TY_UNIT, bfb[0]);
+        let _ = loop_edge(tape, lctx, true);
+    } else if cons_kind == RCONS_FIND {
+        let fargs: Array<U32> = [cur_v];
+        let ftys: Array<U32> = [cur_ty];
+        let pr = rl_call_closure(ctx, u32_low(clos_or_pat), &fargs, &ftys);
+        let pb = fe_coerce_dew(tape, module, u32_low(pr), rs_ty_dew(module, u32_high(pr)), TY_BOOL);
+        let bfb: Array<U32> = [0u32, 0u32];
+        rl_open_branch(tape, module, pb, &bfb);
+        let pay = rl_coerce(ctx, cur_v, cur_ty, fe_ty_inner(module, out_ty));
+        rl_store_val(ctx, acc_slot, fe_emit_opt_some(tape, module, out_ty, pay), out_ty);
+        let _ = loop_edge(tape, lctx, false);
+        let _ = rl_branch_to_else(tape, bfb[1], bfb[0], 0u32, 1u32);
+        let ne = value_node(tape, OP_EDGE, constant_node(tape, TY_UNIT, 0u64), 0u32, 0u32);
+        let _ = join_branch_edges(tape, module, 0u32, ne, TY_UNIT, bfb[0]);
+        let _ = loop_edge(tape, lctx, true);
+    } else if cons_kind == RCONS_COLLECT {
+        let elem_t = fe_ty_inner(module, out_ty);
+        let iv = if fe_ty_kind(module, cur_ty) == FETK_PTR && fe_ty_kind(module, elem_t) != FETK_PTR {
+            rl_load_val(ctx, cur_v, fe_ty_inner(module, cur_ty))
+        } else { cur_v };
+        let it_s = if fe_ty_kind(module, cur_ty) == FETK_PTR && fe_ty_kind(module, elem_t) != FETK_PTR {
+            fe_ty_inner(module, cur_ty)
+        } else { cur_ty };
+        rl_emit_vec_push(ctx, acc_slot, elem_t, rl_coerce(ctx, iv, it_s, elem_t));
+        let _ = loop_edge(tape, lctx, true);
+    } else if cons_kind == RCONS_FOR_EACH {
+        let fargs: Array<U32> = [cur_v];
+        let ftys: Array<U32> = [cur_ty];
+        let _ = rl_call_closure(ctx, u32_low(clos_or_pat), &fargs, &ftys);
+        let _ = loop_edge(tape, lctx, true);
+    }
+
+    // 5. Close loop and return final consumer value
+    let _ = loop_done(tape, lctx);
+    let _ = fe_loop_pop(ctx.loops);
+    tape.header_set_flags(TapeFlags::TapeFlags((tape.header_get_flags().raw() & (U32_MAX ^ 4u32)) | (prev_flags & 4u32)));
+    if acc_slot != 0u32 {
+        return u32_pair(rl_load_val(ctx, acc_slot, out_ty), out_ty);
+    }
+    u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT)
 }
 
 // Emit built-in primitive / slice / option / result / atomic / dyn-trait method call.
@@ -979,6 +1954,308 @@ local fn rl_try_builtin_method(
         }
     }
 
+    // 0C. Fused Chained Iterator Pipeline (`FETK_ITER`) adapters & terminal consumers
+    if tk == FETK_ITER {
+        let iter_id = fe_ty_aux(module, recv_ty);
+        let ib = iter_id * RITER_STRIDE;
+        if feature_word(mname, "rev") && ib + RITER_STRIDE <= ctx.iters.length {
+            let kd = ctx.iters[ib];
+            if kd == RITER_RANGE || kd == RITER_SLICE {
+                ctx.iters[ib + 5u32] = if ctx.iters[ib + 5u32] != 0u32 { 0u32 } else { 1u32 };
+            }
+            return u32_pair(recv_val, recv_ty);
+        }
+        if feature_word(mname, "step_by") && arg_vals.length >= 1u32 && ib + RITER_STRIDE <= ctx.iters.length {
+            let step_u = rl_coerce(ctx, arg_vals[0], arg_tys[0], uty);
+            ctx.iters[ib + 6u32] = step_u;
+            return u32_pair(recv_val, recv_ty);
+        }
+        if feature_word(mname, "enumerate") {
+            let nty = rl_push_iter_node(ctx, RITER_ENUMERATE, iter_id, 0u32, 0u32, 0u32);
+            return u32_pair(constant_node(tape, uty, 0u64), nty);
+        }
+        if feature_word(mname, "map") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_CLOSURE {
+            let nty = rl_push_iter_node(ctx, RITER_MAP, iter_id, fe_ty_aux(module, arg_tys[0]), 0u32, 0u32);
+            return u32_pair(constant_node(tape, uty, 0u64), nty);
+        }
+        if feature_word(mname, "filter") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_CLOSURE {
+            let nty = rl_push_iter_node(ctx, RITER_FILTER, iter_id, fe_ty_aux(module, arg_tys[0]), 0u32, 0u32);
+            return u32_pair(constant_node(tape, uty, 0u64), nty);
+        }
+        if feature_word(mname, "take") && arg_vals.length >= 1u32 {
+            let lim_u = rl_coerce(ctx, arg_vals[0], arg_tys[0], uty);
+            let nty = rl_push_iter_node(ctx, RITER_TAKE, iter_id, lim_u, 0u32, 0u32);
+            return u32_pair(constant_node(tape, uty, 0u64), nty);
+        }
+        if feature_word(mname, "skip") && arg_vals.length >= 1u32 {
+            let sk_u = rl_coerce(ctx, arg_vals[0], arg_tys[0], uty);
+            let nty = rl_push_iter_node(ctx, RITER_SKIP, iter_id, sk_u, 0u32, 0u32);
+            return u32_pair(constant_node(tape, uty, 0u64), nty);
+        }
+        if feature_word(mname, "zip") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_ITER {
+            let nty = rl_push_iter_node(ctx, RITER_ZIP, iter_id, fe_ty_aux(module, arg_tys[0]), 0u32, 0u32);
+            return u32_pair(constant_node(tape, uty, 0u64), nty);
+        }
+        if feature_word(mname, "fold") && arg_vals.length >= 2u32 && fe_ty_kind(module, arg_tys[1]) == FETK_CLOSURE {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_FOLD, u32_pair(arg_vals[0], arg_tys[0]), u64_from_u32(fe_ty_aux(module, arg_tys[1])), 0u64);
+        }
+        if feature_word(mname, "sum") {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_SUM, 0u64, 0u64, 0u64);
+        }
+        if feature_word(mname, "count") {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_COUNT, 0u64, 0u64, 0u64);
+        }
+        if feature_word(mname, "any") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_CLOSURE {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_ANY, 0u64, u64_from_u32(fe_ty_aux(module, arg_tys[0])), 0u64);
+        }
+        if feature_word(mname, "all") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_CLOSURE {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_ALL, 0u64, u64_from_u32(fe_ty_aux(module, arg_tys[0])), 0u64);
+        }
+        if feature_word(mname, "find") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_CLOSURE {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_FIND, 0u64, u64_from_u32(fe_ty_aux(module, arg_tys[0])), 0u64);
+        }
+        if feature_word(mname, "collect") {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_COLLECT, 0u64, 0u64, 0u64);
+        }
+        if feature_word(mname, "for_each") && arg_vals.length >= 1u32 && fe_ty_kind(module, arg_tys[0]) == FETK_CLOSURE {
+            return rl_run_iter_pipeline(ctx, iter_id, RCONS_FOR_EACH, 0u64, u64_from_u32(fe_ty_aux(module, arg_tys[0])), 0u64);
+        }
+        if feature_word(mname, "into_iter") {
+            return u32_pair(recv_val, recv_ty);
+        }
+    }
+
+    // 0D. Zero-libc `Vec<T>` (`FETK_LIST`) methods
+    let inner_rt = if tk == FETK_PTR { fe_ty_inner(module, recv_ty) } else { recv_ty };
+    let inner_rk = fe_ty_kind(module, inner_rt);
+    if inner_rk == FETK_LIST {
+        let psz = fe_ptr_size(module);
+        let elem = fe_ty_inner(module, inner_rt);
+        let esz = rs_ty_size(module, elem);
+        let sub_op = if psz == 8u32 { OP_I64_SUB } else { OP_I32_SUB };
+        let mul_op = if psz == 8u32 { OP_I64_MUL } else { OP_I32_MUL };
+        let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+        let eqz_op = if psz == 8u32 { OP_I64_EQZ } else { OP_I32_EQZ };
+        let len_addr = fe_emit_addr_offset(tape, module, recv_val, psz);
+        let cap_addr = fe_emit_addr_offset(tape, module, recv_val, psz * 2u32);
+        if feature_word(mname, "push") && arg_vals.length >= 1u32 {
+            let ev = rl_coerce(ctx, arg_vals[0], arg_tys[0], elem);
+            rl_emit_vec_push(ctx, recv_val, elem, ev);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(mname, "pop") {
+            let oty = fe_make_opt_ty(module, elem);
+            let cur_len = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            let non_empty = value_node(tape, OP_I32_EQZ, value_node(tape, eqz_op, cur_len, 0u32, TY_BOOL), 0u32, TY_BOOL);
+            let bfb: Array<U32> = [0u32, 0u32];
+            rl_open_branch(tape, module, non_empty, &bfb);
+            let new_len = value_node(tape, sub_op, cur_len, constant_node(tape, uty, 1u64), uty);
+            let _ = fe_emit_mem_store(tape, module, len_addr, new_len, u32_pair(uty, 0u32));
+            let ptr = fe_emit_mem_load(tape, module, recv_val, uty, 0u32);
+            let boff = value_node(tape, mul_op, new_len, constant_node(tape, uty, u64_from_u32(if esz == 0u32 { 1u32 } else { esz })), uty);
+            let val = rl_load_val(ctx, value_node(tape, add_op, ptr, boff, uty), elem);
+            let some_v = fe_emit_opt_some(tape, module, oty, val);
+            let ye = rl_branch_to_else(tape, bfb[1], bfb[0], some_v, 0u32);
+            let none_v = fe_emit_opt_none(tape, module, oty);
+            let ne = value_node(tape, OP_EDGE, none_v, 0u32, 0u32);
+            return u32_pair(join_branch_edges(tape, module, ye, ne, rs_ty_dew(module, oty), bfb[0]), oty);
+        }
+        if feature_word(mname, "len") {
+            return u32_pair(fe_emit_mem_load(tape, module, len_addr, uty, 0u32), uty);
+        }
+        if feature_word(mname, "capacity") {
+            return u32_pair(fe_emit_mem_load(tape, module, cap_addr, uty, 0u32), uty);
+        }
+        if feature_word(mname, "is_empty") {
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            return u32_pair(value_node(tape, eqz_op, ln, 0u32, TY_BOOL), TY_BOOL);
+        }
+        if feature_word(mname, "clear") {
+            let _ = fe_emit_mem_store(tape, module, len_addr, constant_node(tape, uty, 0u64), u32_pair(uty, 0u32));
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(mname, "as_ptr") || feature_word(mname, "as_mut_ptr") {
+            let dp = fe_emit_mem_load(tape, module, recv_val, uty, 0u32);
+            let pty = fe_intern_compound(module, u32_pair(FETK_PTR, elem), u32_pair(0u32, uty), u32_pair(psz, psz), FE_PTR_FLAG_C);
+            return u32_pair(dp, pty);
+        }
+        if feature_word(mname, "as_slice") || feature_word(mname, "as_mut_slice") {
+            let dp = fe_emit_mem_load(tape, module, recv_val, uty, 0u32);
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            let sfl = if feature_word(mname, "as_mut_slice") { 0u32 } else { FE_SLICE_FLAG_CONST };
+            let sty = fe_intern_compound(module, u32_pair(FETK_SLICE, elem), u32_pair(0u32, uty), u32_pair(psz * 2u32, psz), sfl);
+            return u32_pair(fe_emit_fat_ptr_make(tape, module, dp, ln), sty);
+        }
+        if feature_word(mname, "extend_from_slice") && arg_vals.length >= 1u32 {
+            let sfp = arg_vals[0];
+            let sty_a = arg_tys[0];
+            let stk = fe_ty_kind(module, sty_a);
+            var sdp = 0u32;
+            var sln = 0u32;
+            if stk == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, sty_a)) == FETK_ARRAY {
+                let arr_t = fe_ty_inner(module, sty_a);
+                sdp = sfp;
+                sln = constant_node(tape, uty, u64_from_u32(fe_ty_aux(module, arr_t)));
+            } else if stk == FETK_ARRAY {
+                sdp = sfp;
+                sln = constant_node(tape, uty, u64_from_u32(fe_ty_aux(module, sty_a)));
+            } else if stk == FETK_LIST || (stk == FETK_PTR && fe_ty_kind(module, fe_ty_inner(module, sty_a)) == FETK_LIST) {
+                sdp = fe_emit_mem_load(tape, module, sfp, uty, 0u32);
+                sln = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, sfp, psz), uty, 0u32);
+            } else {
+                sdp = fe_emit_fat_ptr_data(tape, module, sfp);
+                sln = fe_emit_fat_ptr_meta(tape, module, sfp);
+            }
+            let idx_s = fe_emit_alloca(tape, module, psz, psz, false);
+            rl_store_val(ctx, idx_s, constant_node(tape, uty, 0u64), uty);
+            let pbuf: Array<U32> = [0u32];
+            let lctx = rl_open_loop(tape, module, &pbuf);
+            let prev_fl = pbuf[0];
+            let ci = rl_load_val(ctx, idx_s, uty);
+            let lt_op = if psz == 8u32 { OP_I64_LT_U } else { OP_I32_LT_U };
+            rl_loop_cond_guard(tape, lctx, value_node(tape, lt_op, ci, sln, TY_BOOL));
+            let boff = value_node(tape, mul_op, ci, constant_node(tape, uty, u64_from_u32(if esz == 0u32 { 1u32 } else { esz })), uty);
+            let ev = rl_load_val(ctx, value_node(tape, add_op, sdp, boff, uty), elem);
+            rl_emit_vec_push(ctx, recv_val, elem, ev);
+            rl_store_val(ctx, idx_s, value_node(tape, add_op, ci, constant_node(tape, uty, 1u64), uty), uty);
+            let _ = loop_edge(tape, lctx, true);
+            let _ = loop_done(tape, lctx);
+            tape.header_set_flags(TapeFlags::TapeFlags((tape.header_get_flags().raw() & (U32_MAX ^ 4u32)) | (prev_fl & 4u32)));
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(mname, "iter") || feature_word(mname, "iter_mut") || feature_word(mname, "into_iter") {
+            let dp = fe_emit_mem_load(tape, module, recv_val, uty, 0u32);
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            let is_into = feature_word(mname, "into_iter");
+            let is_mut = feature_word(mname, "iter_mut");
+            let ity = rl_push_iter_node(ctx, RITER_SLICE, dp, ln, elem, if is_into { 0u32 } else { 1u32 });
+            if is_mut {
+                let id = fe_ty_aux(module, ity);
+                ctx.iters[id * RITER_STRIDE + 7u32] = 1u32;
+            }
+            return u32_pair(constant_node(tape, uty, 0u64), ity);
+        }
+    }
+
+    // 0E. Zero-libc owned `String` (`RSTY_STRING`) methods
+    if inner_rt == RSTY_STRING {
+        let psz = fe_ptr_size(module);
+        let eqz_op = if psz == 8u32 { OP_I64_EQZ } else { OP_I32_EQZ };
+        let len_addr = fe_emit_addr_offset(tape, module, recv_val, psz);
+        if feature_word(mname, "push_str") && arg_vals.length >= 1u32 {
+            let sp = arg_vals[0];
+            let sdp = if arg_tys[0] == RSTY_STRING { fe_emit_mem_load(tape, module, sp, uty, 0u32) } else { fe_emit_fat_ptr_data(tape, module, sp) };
+            let sln = if arg_tys[0] == RSTY_STRING { fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, sp, psz), uty, 0u32) } else { fe_emit_fat_ptr_meta(tape, module, sp) };
+            let ca: Array<U32> = [recv_val, sdp, sln];
+            let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(mname, "push") && arg_vals.length >= 1u32 {
+            let ch = rl_coerce(ctx, arg_vals[0], arg_tys[0], TY_U32);
+            let ca: Array<U32> = [recv_val, ch];
+            let _ = rl_call_rt(ctx, "rust_rt_string_push_byte", &ca, TY_UNIT);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(mname, "len") {
+            return u32_pair(fe_emit_mem_load(tape, module, len_addr, uty, 0u32), uty);
+        }
+        if feature_word(mname, "is_empty") {
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            return u32_pair(value_node(tape, eqz_op, ln, 0u32, TY_BOOL), TY_BOOL);
+        }
+        if feature_word(mname, "clear") {
+            let _ = fe_emit_mem_store(tape, module, len_addr, constant_node(tape, uty, 0u64), u32_pair(uty, 0u32));
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if feature_word(mname, "as_str") {
+            let dp = fe_emit_mem_load(tape, module, recv_val, uty, 0u32);
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            return u32_pair(fe_emit_fat_ptr_make(tape, module, dp, ln), RSTY_STR_SLICE);
+        }
+        if feature_word(mname, "as_bytes") {
+            let dp = fe_emit_mem_load(tape, module, recv_val, uty, 0u32);
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            let bsty = fe_intern_compound(module, u32_pair(FETK_SLICE, TY_U8), u32_pair(0u32, uty), u32_pair(psz * 2u32, psz), FE_SLICE_FLAG_CONST);
+            return u32_pair(fe_emit_fat_ptr_make(tape, module, dp, ln), bsty);
+        }
+    }
+
+    // 0F. Zero-libc `HashMap<K, V>` (`FETK_MAP`) methods
+    if inner_rk == FETK_MAP {
+        let psz = fe_ptr_size(module);
+        let k_ty = fe_ty_inner(module, inner_rt);
+        let v_ty = fe_ty_extra(module, inner_rt);
+        let eqz_op = if psz == 8u32 { OP_I64_EQZ } else { OP_I32_EQZ };
+        let len_addr = fe_emit_addr_offset(tape, module, recv_val, psz * 3u32);
+        if feature_word(mname, "insert") && arg_vals.length >= 2u32 {
+            let kv = rl_to_u64_key(ctx, arg_vals[0], arg_tys[0]);
+            let vv = rl_to_u64_key(ctx, arg_vals[1], arg_tys[1]);
+            let ca: Array<U32> = [recv_val, kv, vv];
+            let _ = rl_call_rt(ctx, "rust_rt_map_insert", &ca, TY_BOOL);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+        if (feature_word(mname, "get") || feature_word(mname, "remove")) && arg_vals.length >= 1u32 {
+            let is_rem = feature_word(mname, "remove");
+            let ka = if fe_ty_kind(module, arg_tys[0]) == FETK_PTR { rl_load_val(ctx, arg_vals[0], fe_ty_inner(module, arg_tys[0])) } else { arg_vals[0] };
+            let kt = if fe_ty_kind(module, arg_tys[0]) == FETK_PTR { fe_ty_inner(module, arg_tys[0]) } else { arg_tys[0] };
+            let kv = rl_to_u64_key(ctx, ka, kt);
+            let out_slot = fe_emit_alloca(tape, module, 8u32, 8u32, true);
+            let ca: Array<U32> = [recv_val, kv, out_slot];
+            let hit = rl_call_rt(ctx, if is_rem { "rust_rt_map_remove" } else { "rust_rt_map_get" }, &ca, TY_BOOL);
+            let oty = fe_make_opt_ty(module, v_ty);
+            let bfb: Array<U32> = [0u32, 0u32];
+            rl_open_branch(tape, module, hit, &bfb);
+            let raw64 = fe_emit_mem_load(tape, module, out_slot, TY_U64, 0u32);
+            let val = fe_coerce_dew(tape, module, raw64, TY_U64, rs_ty_dew(module, v_ty));
+            let some_v = fe_emit_opt_some(tape, module, oty, val);
+            let ye = rl_branch_to_else(tape, bfb[1], bfb[0], some_v, 0u32);
+            let none_v = fe_emit_opt_none(tape, module, oty);
+            let ne = value_node(tape, OP_EDGE, none_v, 0u32, 0u32);
+            let _ = k_ty;
+            return u32_pair(join_branch_edges(tape, module, ye, ne, rs_ty_dew(module, oty), bfb[0]), oty);
+        }
+        if feature_word(mname, "contains_key") && arg_vals.length >= 1u32 {
+            let ka = if fe_ty_kind(module, arg_tys[0]) == FETK_PTR { rl_load_val(ctx, arg_vals[0], fe_ty_inner(module, arg_tys[0])) } else { arg_vals[0] };
+            let kt = if fe_ty_kind(module, arg_tys[0]) == FETK_PTR { fe_ty_inner(module, arg_tys[0]) } else { arg_tys[0] };
+            let kv = rl_to_u64_key(ctx, ka, kt);
+            let ca: Array<U32> = [recv_val, kv, constant_node(tape, uty, 0u64)];
+            return u32_pair(rl_call_rt(ctx, "rust_rt_map_get", &ca, TY_BOOL), TY_BOOL);
+        }
+        if feature_word(mname, "len") {
+            return u32_pair(fe_emit_mem_load(tape, module, len_addr, uty, 0u32), uty);
+        }
+        if feature_word(mname, "is_empty") {
+            let ln = fe_emit_mem_load(tape, module, len_addr, uty, 0u32);
+            return u32_pair(value_node(tape, eqz_op, ln, 0u32, TY_BOOL), TY_BOOL);
+        }
+        if feature_word(mname, "clear") {
+            let ca: Array<U32> = [recv_val];
+            let _ = rl_call_rt(ctx, "rust_rt_map_clear", &ca, TY_UNIT);
+            return u32_pair(constant_node(tape, TY_UNIT, 0u64), TY_UNIT);
+        }
+    }
+
+    // 0G. Fixed array `[T; N]` `.iter()` / `.iter_mut()` / `.into_iter()` / `.len()`
+    if inner_rk == FETK_ARRAY {
+        let psz = fe_ptr_size(module);
+        let elem = fe_ty_inner(module, inner_rt);
+        let alen = constant_node(tape, uty, u64_from_u32(fe_ty_aux(module, inner_rt)));
+        if feature_word(mname, "len") {
+            return u32_pair(alen, uty);
+        }
+        if feature_word(mname, "iter") || feature_word(mname, "iter_mut") || feature_word(mname, "into_iter") {
+            let is_into = feature_word(mname, "into_iter");
+            let is_mut = feature_word(mname, "iter_mut");
+            let ity = rl_push_iter_node(ctx, RITER_SLICE, recv_val, alen, elem, if is_into { 0u32 } else { 1u32 });
+            if is_mut {
+                let id = fe_ty_aux(module, ity);
+                ctx.iters[id * RITER_STRIDE + 7u32] = 1u32;
+            }
+            let _ = psz;
+            return u32_pair(constant_node(tape, uty, 0u64), ity);
+        }
+    }
+
     // 1. Slice / `&str` / `ChunksExact` methods (`.len()`, `.is_empty()`, `.as_ptr()`, `.as_bytes()`, `.parse()`, `.split_at()`, `.iter()`, `.chunks_exact()`, `.remainder()`)
     if recv_ty == RSTY_STR_SLICE || tk == FETK_SLICE {
         let sextra = if tk == FETK_SLICE { fe_ty_extra(module, recv_ty) } else { 0u32 };
@@ -1018,6 +2295,14 @@ local fn rl_try_builtin_method(
             let bsty = fe_intern_compound(module, u32_pair(FETK_SLICE, TY_U8), u32_pair(0u32, uty), u32_pair(psz * 2u32, psz), FE_SLICE_FLAG_CONST);
             return u32_pair(recv_val, bsty);
         }
+        if recv_ty == RSTY_STR_SLICE && feature_word(mname, "to_string") {
+            let dp = fe_emit_fat_ptr_data(tape, module, recv_val);
+            let ln = fe_emit_fat_ptr_meta(tape, module, recv_val);
+            let sslot = fe_emit_alloca(tape, module, psz * 3u32, psz, true);
+            let ca: Array<U32> = [sslot, dp, ln];
+            let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+            return u32_pair(sslot, RSTY_STRING);
+        }
         if recv_ty == RSTY_STR_SLICE && feature_word(mname, "parse") {
             let dp = fe_emit_fat_ptr_data(tape, module, recv_val);
             let ln = fe_emit_fat_ptr_meta(tape, module, recv_val);
@@ -1025,9 +2310,16 @@ local fn rl_try_builtin_method(
             let ca: Array<U32> = [dp, ln];
             return u32_pair(fe_emit_direct_call(tape, module, ctx.meta[RM_FN_ROW], irow, &ca), RSTY_TOKEN_STREAM);
         }
-        if feature_word(mname, "iter") {
-            let ity = fe_intern_compound(module, u32_pair(FETK_SLICE, elem), u32_pair(0u32, uty), u32_pair(psz * 2u32, psz), FE_SLICE_FLAG_CONST | FE_SLICE_FLAG_ITER);
-            return u32_pair(recv_val, ity);
+        if feature_word(mname, "iter") || feature_word(mname, "iter_mut") {
+            let dp = fe_emit_fat_ptr_data(tape, module, recv_val);
+            let ln = fe_emit_fat_ptr_meta(tape, module, recv_val);
+            let is_mut = feature_word(mname, "iter_mut");
+            let ity = rl_push_iter_node(ctx, RITER_SLICE, dp, ln, elem, 1u32);
+            if is_mut {
+                let id = fe_ty_aux(module, ity);
+                ctx.iters[id * RITER_STRIDE + 7u32] = 1u32;
+            }
+            return u32_pair(constant_node(tape, uty, 0u64), ity);
         }
         if feature_word(mname, "split_at") && arg_vals.length >= 1u32 {
             let dp = fe_emit_fat_ptr_data(tape, module, recv_val);
@@ -1301,6 +2593,7 @@ local fn rl_find_delim(pos: U32, limit: U32, stop_op1: U32, stop_op2: U32) -> U3
     returns(r => r <= limit)
     let tinfo: Array<U32> = [0u32, 0u32, 0u32];
     var cur = pos;
+    var expect_atom = true;
     if cur > limit { cur = limit; }
     while cur < limit {
         invariant cur <= limit
@@ -1313,14 +2606,42 @@ local fn rl_find_delim(pos: U32, limit: U32, stop_op1: U32, stop_op2: U32) -> U3
                 let p = u32_low(t);
                 return if p > limit { limit } else { p };
             }
+            // Skip closure parameter list `|a, b|` when `|` starts an atom (never bitwise `a | b`)!
+            if op == RSOP_PIPE && expect_atom && stop_op1 != RSOP_PIPE && stop_op2 != RSOP_PIPE {
+                var pc = u32_high(t);
+                if pc > limit { pc = limit; }
+                while pc < limit {
+                    invariant pc <= limit
+                    decreases limit - pc
+                    let pt = rs_scan_full(pc, limit, &tinfo);
+                    if tinfo[0] == RSTOK_EOF { pc = limit; break; }
+                    if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_PIPE {
+                        pc = u32_high(pt);
+                        break;
+                    }
+                    let pn = if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN { rs_skip_balanced(pt, limit, RS_DELIM_PAREN) }
+                        else if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LBRACKET { rs_skip_balanced(pt, limit, RS_DELIM_BRACKET) }
+                        else if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LBRACE { rs_skip_balanced(pt, limit, RS_DELIM_BRACE) }
+                        else { u32_high(pt) };
+                    if pn <= pc || pn > limit { pc = limit; break; }
+                    pc = pn;
+                }
+                if pc <= cur || pc > limit { return limit; }
+                cur = pc;
+                expect_atom = true;
+                continue;
+            }
             let nxt = if op == RSOP_LPAREN { rs_skip_balanced(t, limit, RS_DELIM_PAREN) }
                 else if op == RSOP_LBRACKET { rs_skip_balanced(t, limit, RS_DELIM_BRACKET) }
                 else if op == RSOP_LBRACE { rs_skip_balanced(t, limit, RS_DELIM_BRACE) }
                 else { u32_high(t) };
+            expect_atom = op != RSOP_LPAREN && op != RSOP_LBRACKET && op != RSOP_LBRACE &&
+                op != RSOP_RPAREN && op != RSOP_RBRACKET && op != RSOP_RBRACE;
             if nxt <= cur || nxt > limit { return limit; }
             cur = nxt;
             continue;
         }
+        expect_atom = tinfo[0] == RSTOK_IDENT && (tinfo[1] == RSKW_MOVE || tinfo[1] == RSKW_RETURN || tinfo[1] == RSKW_ELSE || tinfo[1] == RSKW_IN);
         let nxt = u32_high(t);
         if nxt <= cur || nxt > limit { return limit; }
         cur = nxt;
@@ -1340,14 +2661,11 @@ local fn rl_emit_str_lit(ctx: &RsCtx, tok: U64) -> U32 {
     let ent = zig_intern_str(module, ctx.meta[RM_FN_ROW], qtok, false);
     let nbytes = module[ent + 2u32];
     let len_n = constant_node(tape, uty, u64_from_u32(nbytes));
-    if target_is_64bit(module) {
-        let lit = value_node(tape, OP_BYTES_LITERAL, ent, 0u32, TY_STRING);
-        let ptr = emit_fixed_bytes_raw_ptr(tape, module, lit);
-        return fe_emit_fat_ptr_make(tape, module, ptr, len_n);
+    if !target_is_64bit(module) {
+        wasm_mark_host_stack(module);
     }
-    // Wasm32: `OP_BYTES_LITERAL` with `TY_USIZE32` places raw bytes directly in flat linear memory 0!
-    wasm_mark_host_stack(module);
-    let ptr = value_node(tape, OP_BYTES_LITERAL, ent, 0u32, uty);
+    let lit = value_node(tape, OP_BYTES_LITERAL, ent, 0u32, TY_STRING);
+    let ptr = emit_fixed_bytes_raw_ptr(tape, module, lit);
     fe_emit_fat_ptr_make(tape, module, ptr, len_n)
 }
 
@@ -2500,25 +3818,36 @@ local recursive fn rl_step_stmt(ctx: &RsCtx, v_mark: U32) -> Bool {
             }
         }
 
-        // `for [&]var in start..end { body }`, `for [&]var in start..=end { body }`, or `for [&]var in iter_expr { body }`
+        // `for pat in start..end { body }`, `for pat in start..=end { body }`, or `for pat in iter_expr { body }`
         if kw == RSKW_FOR {
-            var vt = rs_scan_full(u32_high(tok), lim, &tinfo);
-            var is_ref_pat = false;
-            if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_AMP {
-                is_ref_pat = true;
-                vt = rs_scan_full(u32_high(vt), lim, &tinfo);
-            }
-            let in_t = rs_scan_full(u32_high(vt), lim, &tinfo);
-            if tinfo[0] == RSTOK_IDENT && tinfo[1] == RSKW_IN {
+            let pat_s = u32_high(tok);
+            let in_p = rl_pat_find_top_kw(pat_s, lim, RSKW_IN);
+            let in_t = rs_scan_full(in_p, lim, &tinfo);
+            if in_p < lim && tinfo[0] == RSTOK_IDENT && tinfo[1] == RSKW_IN {
+                let pat_e = in_p;
+                var vt = rs_scan_full(pat_s, pat_e, &tinfo);
+                var is_ref_pat = false;
+                if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_AMP {
+                    is_ref_pat = true;
+                    vt = rs_scan_full(u32_high(vt), pat_e, &tinfo);
+                }
                 let lb = rl_find_delim(u32_high(in_t), lim, RSOP_LBRACE, 0u32);
                 let b_tok = rs_scan_full(lb, lim, &tinfo);
                 if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LBRACE {
                     let cl = rs_skip_balanced(b_tok, lim, RS_DELIM_BRACE);
                     let bs = u32_high(b_tok);
                     let be = if cl > bs { cl - 1u32 } else { bs };
-                    // Split `start..end` / `start..=end`, or lower general slice/chunks_exact iterator
+                    // Split simple `start..end` / `start..=end` (without outer parens/adapters), or lower general iterator!
                     let dd_p = rl_find_delim(u32_high(in_t), lb, RSOP_DOTDOT, RSOP_DOTDOTEQ);
-                    if dd_p < lb {
+                    var is_simple_vt = false;
+                    if !is_ref_pat && tinfo[0] == RSTOK_OP {
+                        let vt_chk = rs_scan_full(pat_s, pat_e, &tinfo);
+                        if tinfo[0] == RSTOK_IDENT {
+                            let _ = rs_scan_full(u32_high(vt_chk), pat_e, &tinfo);
+                            is_simple_vt = tinfo[0] == RSTOK_EOF;
+                        }
+                    }
+                    if dd_p < lb && is_simple_vt {
                         let dd_t = rs_scan_full(dd_p, lb, &tinfo);
                         let is_incl = if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_DOTDOTEQ { 1u32 } else { 0u32 };
                         let end_s = u32_high(dd_t);
@@ -2536,11 +3865,29 @@ local recursive fn rl_step_stmt(ctx: &RsCtx, v_mark: U32) -> Bool {
                         ctx.meta[RM_STATE] = RSM_EXPR_ATOM;
                         return true;
                     }
-                    // General iterator `for [&]var in iter_expr { body }` (ChunksExact, slice.iter(), slice, array)
+                    // General iterator `for pat in iter_expr { body }` (FETK_ITER, Vec, TokenStream, ChunksExact, slice, array)
                     let iv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
                     if rl_lower_range_into(ctx, u32_high(in_t), lb, true, &iv) {
                         let ity = iv[1];
                         let itk = fe_ty_kind(module, ity);
+                        // 1. Fused chained iterator pipeline (`FETK_ITER`)!
+                        if itk == FETK_ITER {
+                            let _ = rl_run_iter_pipeline(ctx, fe_ty_aux(module, ity), RCONS_FOR, 0u64, u32_pair(pat_s, pat_e), u32_pair(bs, be));
+                            ctx.meta[RM_POS] = cl;
+                            return true;
+                        }
+                        // 2. `Vec<T>` / `&Vec<T>` / `&mut Vec<T>`!
+                        let v_inner = if itk == FETK_PTR { fe_ty_inner(module, ity) } else { ity };
+                        if fe_ty_kind(module, v_inner) == FETK_LIST {
+                            let dp = fe_emit_mem_load(tape, module, iv[0], uty, 0u32);
+                            let ln = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, iv[0], psz), uty, 0u32);
+                            let elem_v = fe_ty_inner(module, v_inner);
+                            let is_ref_v = itk == FETK_PTR;
+                            let v_ity = rl_push_iter_node(ctx, RITER_SLICE, dp, ln, elem_v, if is_ref_v { 1u32 } else { 0u32 });
+                            let _ = rl_run_iter_pipeline(ctx, fe_ty_aux(module, v_ity), RCONS_FOR, 0u64, u32_pair(pat_s, pat_e), u32_pair(bs, be));
+                            ctx.meta[RM_POS] = cl;
+                            return true;
+                        }
                         let iex = if itk == FETK_SLICE { fe_ty_extra(module, ity) } else { 0u32 };
                         let is_chunks = itk == FETK_SLICE && (iex & FE_SLICE_FLAG_CHUNKS) != 0u32;
                         let is_ts_iter = ity == RSTY_TOKEN_STREAM;
@@ -2921,6 +4268,87 @@ local recursive fn rl_step_atom(ctx: &RsCtx) -> Bool {
             return true;
         }
 
+        // Closure literal: `[move] |params| [-> Ret] body` or `[move] || [-> Ret] body`
+        let is_move_cl = tk == RSTOK_IDENT && sub == RSKW_MOVE;
+        let cl_tok = if is_move_cl { rs_scan_full(u32_high(tok), lim, &tinfo) } else { tok };
+        if (is_move_cl && tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_PIPE || tinfo[1] == RSOP_PIPEPIPE)) ||
+            (!is_move_cl && tk == RSTOK_OP && (sub == RSOP_PIPE || sub == RSOP_PIPEPIPE)) {
+            let is_empty_cl = if is_move_cl { tinfo[1] == RSOP_PIPEPIPE } else { sub == RSOP_PIPEPIPE };
+            var ps_cl = u32_high(cl_tok);
+            var pe_cl = ps_cl;
+            var after_p = ps_cl;
+            if !is_empty_cl {
+                pe_cl = rl_find_delim(ps_cl, lim, RSOP_PIPE, 0u32);
+                after_p = if pe_cl < lim { pe_cl + 1u32 } else { lim };
+            }
+            var ret_cl = 0u32;
+            let rt_t = rs_scan_full(after_p, lim, &tinfo);
+            if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_ARROW {
+                let de_cl: Array<U32> = [0u32];
+                ret_cl = rs_parse_type(module, ctx.meta[RM_SCOPE], ctx.meta[RM_SELF_TY], u32_pair(u32_high(rt_t), lim), &de_cl);
+                after_p = de_cl[0];
+            }
+            let bt_cl = rs_scan_full(after_p, lim, &tinfo);
+            var bs_cl = after_p;
+            var be_cl = lim;
+            var end_cl = lim;
+            if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LBRACE {
+                let bcl = rs_skip_balanced(bt_cl, lim, RS_DELIM_BRACE);
+                bs_cl = u32_low(bt_cl);
+                be_cl = bcl;
+                end_cl = bcl;
+            } else {
+                // Expression body ends at top-level `,` / `;` / `)` / `]` / `}` / `lim`
+                let sep_c = rl_find_delim(after_p, lim, RSOP_COMMA, RSOP_SEMI);
+                be_cl = sep_c;
+                end_cl = sep_c;
+            }
+            // Snapshot currently visible outer locals into `ctx.caps` (copying values for `move`)
+            let cap_off = ctx.caps.length / RCAP_STRIDE;
+            let nlocs = ctx.locs.length / RLOC_STRIDE;
+            var li_c = 0u32;
+            while li_c < nlocs {
+                invariant li_c <= nlocs
+                decreases nlocs - li_c
+                let lb = li_c * RLOC_STRIDE;
+                let c_ns = ctx.locs[lb + RLOC_NS];
+                let c_ne = ctx.locs[lb + RLOC_NE];
+                var c_slot = ctx.locs[lb + RLOC_SLOT];
+                let c_ty = ctx.locs[lb + RLOC_FETY];
+                let c_fl = ctx.locs[lb + RLOC_FLAGS];
+                if is_move_cl && c_ty != 0u32 && fe_ty_kind(module, c_ty) != FETK_CLOSURE && fe_ty_kind(module, c_ty) != FETK_ITER {
+                    let csz = rs_ty_size(module, c_ty);
+                    let cal = rs_ty_align(module, c_ty);
+                    let mslot = fe_emit_alloca(tape, module, if csz == 0u32 { 1u32 } else { csz }, if cal == 0u32 { 1u32 } else { cal }, false);
+                    let cv = rl_load_val(ctx, c_slot, c_ty);
+                    rl_store_val(ctx, mslot, cv, c_ty);
+                    c_slot = mslot;
+                }
+                ctx.caps.push(c_ns);
+                ctx.caps.push(c_ne);
+                ctx.caps.push(c_slot);
+                ctx.caps.push(c_ty);
+                ctx.caps.push(c_fl);
+                li_c = li_c + 1u32;
+            }
+            let rcl_id = ctx.closures.length / RCL_STRIDE;
+            ctx.closures.push(ps_cl);
+            ctx.closures.push(pe_cl);
+            ctx.closures.push(bs_cl);
+            ctx.closures.push(be_cl);
+            ctx.closures.push(ret_cl);
+            ctx.closures.push(if is_move_cl { 1u32 } else { 0u32 });
+            ctx.closures.push(cap_off);
+            ctx.closures.push(nlocs);
+            ctx.closures.push(ctx.meta[RM_SCOPE]);
+            ctx.closures.push(ctx.meta[RM_SELF_TY]);
+            let cty = fe_intern_compound(module, u32_pair(FETK_CLOSURE, ret_cl), u32_pair(rcl_id, uty), u32_pair(psz, psz), 0u32);
+            rl_push_v(ctx, constant_node(tape, uty, u64_from_u32(rcl_id)), cty, RLV_NONE, 0u64, 0u32);
+            ctx.meta[RM_POS] = end_cl;
+            ctx.meta[RM_STATE] = RSM_EXPR_POST;
+            return true;
+        }
+
         // Block expression `{ ... }` or `unsafe { ... }`
         if (tk == RSTOK_OP && sub == RSOP_LBRACE) || (tk == RSTOK_IDENT && sub == RSKW_UNSAFE) {
             let is_uns = tk == RSTOK_IDENT && sub == RSKW_UNSAFE;
@@ -3118,10 +4546,17 @@ local recursive fn rl_step_atom(ctx: &RsCtx) -> Bool {
             return true;
         }
         if tk == RSTOK_FLOAT {
-            let is_f32 = u32_high(tok) >= u32_low(tok) + 3u32 && source_byte(u32_high(tok) - 3u32) == 102u32 && source_byte(u32_high(tok) - 2u32) == 51u32;
-            let fty = if is_f32 { TY_F32 } else { TY_F64 };
+            let fs = u32_low(tok);
+            var fe = u32_high(tok);
+            let is_f32 = fe >= fs + 3u32 && source_byte(fe - 3u32) == 102u32 && source_byte(fe - 2u32) == 51u32 && source_byte(fe - 1u32) == 50u32;
+            let is_f64 = fe >= fs + 3u32 && source_byte(fe - 3u32) == 102u32 && source_byte(fe - 2u32) == 54u32 && source_byte(fe - 1u32) == 52u32;
+            if is_f32 || is_f64 {
+                fe = fe - 3u32;
+                if fe > fs && source_byte(fe - 1u32) == 95u32 { fe = fe - 1u32; }
+            }
+            let fty = if is_f32 { TY_F32 } else if is_f64 { TY_F64 } else if ctx.meta[RM_EXP_FETY] == TY_F32 { TY_F32 } else { TY_F64 };
             tape.header_add_flag(TAPE_FLAG_HAS_FLOAT);
-            let c = constant_node(tape, fty, zig_parse_float_bits(tok, fty));
+            let c = constant_node(tape, fty, zig_parse_float_bits(u32_pair(fs, fe), fty));
             rl_push_v(ctx, c, fty, RLV_NONE, 0u64, 0u32);
             ctx.meta[RM_POS] = u32_high(tok);
             ctx.meta[RM_STATE] = RSM_EXPR_POST;
@@ -3211,6 +4646,67 @@ local recursive fn rl_step_atom_ident(ctx: &RsCtx, tok: U64, lim: U32) -> Bool {
                 } else if feature_word(tok, "panic") || feature_word(tok, "unreachable") || feature_word(tok, "todo") {
                     let _ = value_node(tape, OP_TRAP, GUARD_REASON_ASSERT, 0u32, TY_UNIT);
                     rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), FETY_NEVER, RLV_NONE, 0u64, 0u32);
+                } else if feature_word(tok, "vec") {
+                    // `vec![]`, `vec![a, b, c]`, `vec![val; count]` -> zero-libc `Vec<T>`!
+                    let saved_exp = ctx.meta[RM_EXP_FETY];
+                    var elem_ty = if fe_ty_kind(module, saved_exp) == FETK_LIST { fe_ty_inner(module, saved_exp) } else { 0u32 };
+                    let semi_v = rl_find_delim(ins, ine, RSOP_SEMI, 0u32);
+                    let vslot = fe_emit_alloca(tape, module, psz * 3u32, psz, true);
+                    if semi_v < ine {
+                        ctx.meta[RM_EXP_FETY] = elem_ty;
+                        let val_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                        let cnt_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                        let _ = rl_lower_range_into(ctx, ins, semi_v, true, &val_v);
+                        ctx.meta[RM_EXP_FETY] = uty;
+                        let _ = rl_lower_range_into(ctx, semi_v + 1u32, ine, true, &cnt_v);
+                        if elem_ty == 0u32 { elem_ty = if val_v[1] != 0u32 { val_v[1] } else { TY_I32 }; }
+                        let ev = rl_coerce(ctx, val_v[0], val_v[1], elem_ty);
+                        let cnt_u = rl_coerce(ctx, cnt_v[0], cnt_v[1], uty);
+                        let idx_s = fe_emit_alloca(tape, module, psz, psz, false);
+                        rl_store_val(ctx, idx_s, constant_node(tape, uty, 0u64), uty);
+                        let pbuf: Array<U32> = [0u32];
+                        let lctx = rl_open_loop(tape, module, &pbuf);
+                        let prev_fl = pbuf[0];
+                        let ci = rl_load_val(ctx, idx_s, uty);
+                        let lt_op = if psz == 8u32 { OP_I64_LT_U } else { OP_I32_LT_U };
+                        let add_op = if psz == 8u32 { OP_I64_ADD } else { OP_I32_ADD };
+                        rl_loop_cond_guard(tape, lctx, value_node(tape, lt_op, ci, cnt_u, TY_BOOL));
+                        rl_emit_vec_push(ctx, vslot, elem_ty, ev);
+                        rl_store_val(ctx, idx_s, value_node(tape, add_op, ci, constant_node(tape, uty, 1u64), uty), uty);
+                        let _ = loop_edge(tape, lctx, true);
+                        let _ = loop_done(tape, lctx);
+                        tape.header_set_flags(TapeFlags::TapeFlags((tape.header_get_flags().raw() & (U32_MAX ^ 4u32)) | (prev_fl & 4u32)));
+                    } else {
+                        var ec = ins;
+                        if ec > ine { ec = ine; }
+                        while ec < ine {
+                            invariant ec <= ine
+                            decreases ine - ec
+                            let sep = rl_find_delim(ec, ine, RSOP_COMMA, 0u32);
+                            let chk = rs_scan_full(ec, sep, &tinfo);
+                            if tinfo[0] == RSTOK_EOF { break; }
+                            ctx.meta[RM_EXP_FETY] = elem_ty;
+                            if rl_lower_range_into(ctx, ec, sep, true, &sub_v) {
+                                if elem_ty == 0u32 && sub_v[1] != 0u32 { elem_ty = sub_v[1]; }
+                                rl_emit_vec_push(ctx, vslot, elem_ty, rl_coerce(ctx, sub_v[0], sub_v[1], elem_ty));
+                            }
+                            let nxt_ec = if sep < ine { sep + 1u32 } else { ine };
+                            if nxt_ec <= ec || nxt_ec > ine { break; }
+                            ec = nxt_ec;
+                        }
+                        if elem_ty == 0u32 { elem_ty = TY_I64; }
+                    }
+                    ctx.meta[RM_EXP_FETY] = saved_exp;
+                    let vty = fe_intern_compound(module, u32_pair(FETK_LIST, elem_ty), u32_pair(0u32, uty), u32_pair(psz * 3u32, psz), 0u32);
+                    rl_push_v(ctx, vslot, vty, RLV_ADDR, u32_pair(vslot, 0u32), psz * 3u32);
+                } else if feature_word(tok, "format") {
+                    let sslot = fe_emit_alloca(tape, module, psz * 3u32, psz, true);
+                    rl_emit_format(ctx, ins, ine, sslot, false);
+                    rl_push_v(ctx, sslot, RSTY_STRING, RLV_ADDR, u32_pair(sslot, 0u32), psz * 3u32);
+                } else if feature_word(tok, "println") || feature_word(tok, "print") || feature_word(tok, "eprintln") {
+                    let add_nl = !feature_word(tok, "print");
+                    rl_emit_format(ctx, ins, ine, 0u32, add_nl);
+                    rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
                 } else {
                     // Comptime-interpreted `#[proc_macro]` (expression position via `FeCtVm`)!
                     let pm_rec = rs_find_pmac(module, RPMK_FN, u32_low(tok), u32_high(tok));
@@ -3337,6 +4833,231 @@ local recursive fn rl_step_atom_ident(ctx: &RsCtx, tok: U64, lim: U32) -> Bool {
                     ctx.meta[RM_POS] = cl;
                     ctx.meta[RM_STATE] = RSM_EXPR_POST;
                     return true;
+                }
+
+                // `Vec::new()` / `Vec::with_capacity(n)`
+                if seg_prev != 0u64 && feature_word(seg_prev, "Vec") && tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                    let cl = rs_skip_balanced(after_p, lim, RS_DELIM_PAREN);
+                    let ins = u32_high(after_p);
+                    let ine = if cl > ins { cl - 1u32 } else { ins };
+                    var elem_ty = if fe_ty_kind(module, ctx.meta[RM_EXP_FETY]) == FETK_LIST { fe_ty_inner(module, ctx.meta[RM_EXP_FETY]) } else { TY_I64 };
+                    if turbo_s < turbo_e {
+                        let de_v: Array<U32> = [0u32];
+                        let pt = rs_parse_type(module, ctx.meta[RM_SCOPE], ctx.meta[RM_SELF_TY], u32_pair(turbo_s, turbo_e), &de_v);
+                        if pt != 0u32 { elem_ty = pt; }
+                    }
+                    let vslot = fe_emit_alloca(tape, module, psz * 3u32, psz, true);
+                    if feature_word(seg_last, "with_capacity") {
+                        let cv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                        let _ = rl_lower_range_into(ctx, ins, ine, true, &cv);
+                        let cap_u = rl_coerce(ctx, cv[0], cv[1], uty);
+                        let esz = rs_ty_size(module, elem_ty);
+                        let eal = rs_ty_align(module, elem_ty);
+                        let ca: Array<U32> = [vslot, cap_u, constant_node(tape, uty, u64_from_u32(if esz == 0u32 { 1u32 } else { esz })), constant_node(tape, uty, u64_from_u32(if eal == 0u32 { 1u32 } else { eal }))];
+                        let _ = rl_call_rt(ctx, "rust_rt_vec_ensure_cap", &ca, uty);
+                    }
+                    let vty = fe_intern_compound(module, u32_pair(FETK_LIST, elem_ty), u32_pair(0u32, uty), u32_pair(psz * 3u32, psz), 0u32);
+                    rl_push_v(ctx, vslot, vty, RLV_ADDR, u32_pair(vslot, 0u32), psz * 3u32);
+                    ctx.meta[RM_POS] = cl;
+                    ctx.meta[RM_STATE] = RSM_EXPR_POST;
+                    return true;
+                }
+
+                // `String::new()` / `String::from(s)`
+                if seg_prev != 0u64 && feature_word(seg_prev, "String") && tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                    let cl = rs_skip_balanced(after_p, lim, RS_DELIM_PAREN);
+                    let ins = u32_high(after_p);
+                    let ine = if cl > ins { cl - 1u32 } else { ins };
+                    let sslot = fe_emit_alloca(tape, module, psz * 3u32, psz, true);
+                    if feature_word(seg_last, "from") {
+                        let sv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                        let _ = rl_lower_range_into(ctx, ins, ine, true, &sv);
+                        let sdp = if sv[1] == RSTY_STRING { fe_emit_mem_load(tape, module, sv[0], uty, 0u32) } else { fe_emit_fat_ptr_data(tape, module, sv[0]) };
+                        let sln = if sv[1] == RSTY_STRING { fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, sv[0], psz), uty, 0u32) } else { fe_emit_fat_ptr_meta(tape, module, sv[0]) };
+                        let ca: Array<U32> = [sslot, sdp, sln];
+                        let _ = rl_call_rt(ctx, "rust_rt_string_push_bytes", &ca, TY_UNIT);
+                    }
+                    rl_push_v(ctx, sslot, RSTY_STRING, RLV_ADDR, u32_pair(sslot, 0u32), psz * 3u32);
+                    ctx.meta[RM_POS] = cl;
+                    ctx.meta[RM_STATE] = RSM_EXPR_POST;
+                    return true;
+                }
+
+                // `Box::new(val)` / `Box::into_raw(b)` / `Box::from_raw(p)`
+                if seg_prev != 0u64 && feature_word(seg_prev, "Box") && tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                    let cl = rs_skip_balanced(after_p, lim, RS_DELIM_PAREN);
+                    let ins = u32_high(after_p);
+                    let ine = if cl > ins { cl - 1u32 } else { ins };
+                    let bv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                    let saved_exp = ctx.meta[RM_EXP_FETY];
+                    let exp_inner = if fe_ty_kind(module, saved_exp) == FETK_PTR { fe_ty_inner(module, saved_exp) } else { 0u32 };
+                    if feature_word(seg_last, "new") {
+                        ctx.meta[RM_EXP_FETY] = exp_inner;
+                        let _ = rl_lower_range_into(ctx, ins, ine, true, &bv);
+                        ctx.meta[RM_EXP_FETY] = saved_exp;
+                        let inner_ty = if exp_inner != 0u32 { exp_inner } else { bv[1] };
+                        let iv = rl_coerce(ctx, bv[0], bv[1], inner_ty);
+                        let sz = rs_ty_size(module, inner_ty);
+                        let al = rs_ty_align(module, inner_ty);
+                        let ca: Array<U32> = [constant_node(tape, uty, u64_from_u32(if sz == 0u32 { 1u32 } else { sz })), constant_node(tape, uty, u64_from_u32(if al == 0u32 { 1u32 } else { al }))];
+                        let hptr = rl_call_rt(ctx, "rust_rt_alloc", &ca, uty);
+                        rl_store_val(ctx, hptr, iv, inner_ty);
+                        let bty = fe_intern_compound(module, u32_pair(FETK_PTR, inner_ty), u32_pair(0u32, uty), u32_pair(psz, psz), 1024u32);
+                        rl_push_v(ctx, hptr, bty, RLV_NONE, 0u64, 0u32);
+                    } else if feature_word(seg_last, "into_raw") {
+                        let _ = rl_lower_range_into(ctx, ins, ine, true, &bv);
+                        let inner_ty = if fe_ty_kind(module, bv[1]) == FETK_PTR { fe_ty_inner(module, bv[1]) } else { TY_U8 };
+                        let pty = fe_intern_compound(module, u32_pair(FETK_PTR, inner_ty), u32_pair(0u32, uty), u32_pair(psz, psz), FE_PTR_FLAG_C);
+                        rl_push_v(ctx, bv[0], pty, RLV_NONE, 0u64, 0u32);
+                    } else if feature_word(seg_last, "from_raw") {
+                        let _ = rl_lower_range_into(ctx, ins, ine, true, &bv);
+                        let inner_ty = if fe_ty_kind(module, bv[1]) == FETK_PTR { fe_ty_inner(module, bv[1]) } else { TY_U8 };
+                        let bty = fe_intern_compound(module, u32_pair(FETK_PTR, inner_ty), u32_pair(0u32, uty), u32_pair(psz, psz), 1024u32);
+                        rl_push_v(ctx, bv[0], bty, RLV_NONE, 0u64, 0u32);
+                    }
+                    ctx.meta[RM_POS] = cl;
+                    ctx.meta[RM_STATE] = RSM_EXPR_POST;
+                    return true;
+                }
+
+                // `HashMap::new()`
+                if seg_prev != 0u64 && feature_word(seg_prev, "HashMap") && feature_word(seg_last, "new") &&
+                    tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                    let cl = rs_skip_balanced(after_p, lim, RS_DELIM_PAREN);
+                    var mty = if fe_ty_kind(module, ctx.meta[RM_EXP_FETY]) == FETK_MAP {
+                        ctx.meta[RM_EXP_FETY]
+                    } else {
+                        fe_intern_compound(module, u32_pair(FETK_MAP, TY_I64), u32_pair(0u32, uty), u32_pair(psz * 5u32, psz), TY_I64)
+                    };
+                    if turbo_s < turbo_e {
+                        let de_m: Array<U32> = [0u32];
+                        let kt = rs_parse_type(module, ctx.meta[RM_SCOPE], ctx.meta[RM_SELF_TY], u32_pair(turbo_s, turbo_e), &de_m);
+                        let cm_m = rs_scan_full(de_m[0], turbo_e, &tinfo);
+                        let vt = if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_COMMA {
+                            rs_parse_type(module, ctx.meta[RM_SCOPE], ctx.meta[RM_SELF_TY], u32_pair(u32_high(cm_m), turbo_e), &de_m)
+                        } else { TY_I64 };
+                        if kt != 0u32 && vt != 0u32 {
+                            mty = fe_intern_compound(module, u32_pair(FETK_MAP, kt), u32_pair(0u32, uty), u32_pair(psz * 5u32, psz), vt);
+                        }
+                    }
+                    let mslot = fe_emit_alloca(tape, module, psz * 5u32, psz, true);
+                    rl_push_v(ctx, mslot, mty, RLV_ADDR, u32_pair(mslot, 0u32), psz * 5u32);
+                    ctx.meta[RM_POS] = cl;
+                    ctx.meta[RM_STATE] = RSM_EXPR_POST;
+                    return true;
+                }
+
+                // `core::mem::{swap, replace, take, drop, transmute}` & `core::ptr::{read, write, copy, copy_nonoverlapping, null, null_mut}`
+                if seg_prev != 0u64 && (feature_word(seg_prev, "mem") || feature_word(seg_prev, "ptr")) &&
+                    tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                    let is_mem = feature_word(seg_prev, "mem");
+                    let is_std_op = (is_mem && (feature_word(seg_last, "swap") || feature_word(seg_last, "replace") || feature_word(seg_last, "take") || feature_word(seg_last, "drop") || feature_word(seg_last, "transmute"))) ||
+                        (!is_mem && (feature_word(seg_last, "read") || feature_word(seg_last, "write") || feature_word(seg_last, "copy") || feature_word(seg_last, "copy_nonoverlapping") || feature_word(seg_last, "null") || feature_word(seg_last, "null_mut")));
+                    if is_std_op {
+                        let cl = rs_skip_balanced(after_p, lim, RS_DELIM_PAREN);
+                        let ins = u32_high(after_p);
+                        let ine = if cl > ins { cl - 1u32 } else { ins };
+                        let av: Array<U32> = [];
+                        let at: Array<U32> = [];
+                        let sub_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                        var ac = ins;
+                        if ac > ine { ac = ine; }
+                        while ac < ine && av.length < 4u32 {
+                            invariant ac <= ine
+                            decreases ine - ac
+                            let sep = rl_find_delim(ac, ine, RSOP_COMMA, 0u32);
+                            let chk = rs_scan_full(ac, sep, &tinfo);
+                            if tinfo[0] == RSTOK_EOF { break; }
+                            if rl_lower_range_into(ctx, ac, sep, true, &sub_v) {
+                                av.push(sub_v[0]);
+                                at.push(sub_v[1]);
+                            }
+                            let nxt_ac = if sep < ine { sep + 1u32 } else { ine };
+                            if nxt_ac <= ac || nxt_ac > ine { break; }
+                            ac = nxt_ac;
+                        }
+                        if is_mem && feature_word(seg_last, "swap") && av.length >= 2u32 {
+                            let inner_t = if fe_ty_kind(module, at[0]) == FETK_PTR { fe_ty_inner(module, at[0]) } else { TY_I64 };
+                            let sz = rs_ty_size(module, inner_t);
+                            let al = rs_ty_align(module, inner_t);
+                            let tmp = fe_emit_alloca(tape, module, if sz == 0u32 { 1u32 } else { sz }, if al == 0u32 { 1u32 } else { al }, false);
+                            rl_store_val(ctx, tmp, rl_load_val(ctx, av[0], inner_t), inner_t);
+                            rl_store_val(ctx, av[0], rl_load_val(ctx, av[1], inner_t), inner_t);
+                            rl_store_val(ctx, av[1], rl_load_val(ctx, tmp, inner_t), inner_t);
+                            rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
+                        } else if is_mem && feature_word(seg_last, "replace") && av.length >= 2u32 {
+                            let inner_t = if fe_ty_kind(module, at[0]) == FETK_PTR { fe_ty_inner(module, at[0]) } else { at[1] };
+                            let old_v = rl_load_val(ctx, av[0], inner_t);
+                            let sz = rs_ty_size(module, inner_t);
+                            let al = rs_ty_align(module, inner_t);
+                            let saved = fe_emit_alloca(tape, module, if sz == 0u32 { 1u32 } else { sz }, if al == 0u32 { 1u32 } else { al }, false);
+                            rl_store_val(ctx, saved, old_v, inner_t);
+                            rl_store_val(ctx, av[0], rl_coerce(ctx, av[1], at[1], inner_t), inner_t);
+                            rl_push_v(ctx, rl_load_val(ctx, saved, inner_t), inner_t, RLV_NONE, 0u64, 0u32);
+                        } else if is_mem && feature_word(seg_last, "take") && av.length >= 1u32 {
+                            let inner_t = if fe_ty_kind(module, at[0]) == FETK_PTR { fe_ty_inner(module, at[0]) } else { TY_I64 };
+                            let sz = rs_ty_size(module, inner_t);
+                            let al = rs_ty_align(module, inner_t);
+                            let saved = fe_emit_alloca(tape, module, if sz == 0u32 { 1u32 } else { sz }, if al == 0u32 { 1u32 } else { al }, false);
+                            rl_store_val(ctx, saved, rl_load_val(ctx, av[0], inner_t), inner_t);
+                            if rs_ty_is_mem_agg(module, inner_t) {
+                                let z = fe_emit_alloca(tape, module, if sz == 0u32 { 1u32 } else { sz }, if al == 0u32 { 1u32 } else { al }, true);
+                                rl_store_val(ctx, av[0], z, inner_t);
+                            } else {
+                                rl_store_val(ctx, av[0], constant_node(tape, rs_ty_dew(module, inner_t), 0u64), inner_t);
+                            }
+                            rl_push_v(ctx, rl_load_val(ctx, saved, inner_t), inner_t, RLV_NONE, 0u64, 0u32);
+                        } else if is_mem && feature_word(seg_last, "drop") {
+                            rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
+                        } else if is_mem && feature_word(seg_last, "transmute") && av.length >= 1u32 {
+                            var dst_t = ctx.meta[RM_EXP_FETY];
+                            if turbo_s < turbo_e {
+                                let cm_t = rl_find_delim(turbo_s, turbo_e, RSOP_COMMA, 0u32);
+                                let de_t: Array<U32> = [0u32];
+                                let ts = if cm_t < turbo_e { cm_t + 1u32 } else { turbo_s };
+                                let pt = rs_parse_type(module, ctx.meta[RM_SCOPE], ctx.meta[RM_SELF_TY], u32_pair(ts, turbo_e), &de_t);
+                                if pt != 0u32 { dst_t = pt; }
+                            }
+                            if dst_t == 0u32 { dst_t = at[0]; }
+                            let sz = rs_ty_size(module, dst_t);
+                            let al = rs_ty_align(module, dst_t);
+                            let tslot = fe_emit_alloca(tape, module, if sz < 8u32 { 8u32 } else { sz }, if al < 8u32 { 8u32 } else { al }, true);
+                            rl_store_val(ctx, tslot, av[0], at[0]);
+                            rl_push_v(ctx, rl_load_val(ctx, tslot, dst_t), dst_t, RLV_NONE, 0u64, 0u32);
+                        } else if !is_mem && feature_word(seg_last, "read") && av.length >= 1u32 {
+                            let inner_t = if fe_ty_kind(module, at[0]) == FETK_PTR { fe_ty_inner(module, at[0]) } else { TY_U8 };
+                            rl_push_v(ctx, rl_load_val(ctx, av[0], inner_t), inner_t, RLV_NONE, 0u64, 0u32);
+                        } else if !is_mem && feature_word(seg_last, "write") && av.length >= 2u32 {
+                            let inner_t = if fe_ty_kind(module, at[0]) == FETK_PTR { fe_ty_inner(module, at[0]) } else { at[1] };
+                            rl_store_val(ctx, av[0], rl_coerce(ctx, av[1], at[1], inner_t), inner_t);
+                            rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
+                        } else if !is_mem && (feature_word(seg_last, "copy") || feature_word(seg_last, "copy_nonoverlapping")) && av.length >= 3u32 {
+                            let inner_t = if fe_ty_kind(module, at[0]) == FETK_PTR { fe_ty_inner(module, at[0]) } else { TY_U8 };
+                            let esz = rs_ty_size(module, inner_t);
+                            let mul_op = if psz == 8u32 { OP_I64_MUL } else { OP_I32_MUL };
+                            let nbytes = value_node(tape, mul_op, rl_coerce(ctx, av[2], at[2], uty), constant_node(tape, uty, u64_from_u32(if esz == 0u32 { 1u32 } else { esz })), uty);
+                            let ca: Array<U32> = [av[1], av[0], nbytes];
+                            let _ = rl_call_rt(ctx, "rust_rt_mem_move", &ca, TY_UNIT);
+                            rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
+                        } else if !is_mem && (feature_word(seg_last, "null") || feature_word(seg_last, "null_mut")) {
+                            var inner_t = TY_U8;
+                            if turbo_s < turbo_e {
+                                let de_p: Array<U32> = [0u32];
+                                let pt = rs_parse_type(module, ctx.meta[RM_SCOPE], ctx.meta[RM_SELF_TY], u32_pair(turbo_s, turbo_e), &de_p);
+                                if pt != 0u32 { inner_t = pt; }
+                            } else if fe_ty_kind(module, ctx.meta[RM_EXP_FETY]) == FETK_PTR {
+                                inner_t = fe_ty_inner(module, ctx.meta[RM_EXP_FETY]);
+                            }
+                            let pfl = FE_PTR_FLAG_C | (if feature_word(seg_last, "null") { FE_PTR_FLAG_CONST } else { 0u32 });
+                            let pty = fe_intern_compound(module, u32_pair(FETK_PTR, inner_t), u32_pair(0u32, uty), u32_pair(psz, psz), pfl);
+                            rl_push_v(ctx, constant_node(tape, uty, 0u64), pty, RLV_NONE, 0u64, 0u32);
+                        } else {
+                            rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
+                        }
+                        ctx.meta[RM_POS] = cl;
+                        ctx.meta[RM_STATE] = RSM_EXPR_POST;
+                        return true;
+                    }
                 }
 
                 // `Delimiter::None|Parenthesis|Brace|Bracket` (comptime `proc_macro::Delimiter`)
@@ -3791,24 +5512,29 @@ local recursive fn rl_step_atom_ident(ctx: &RsCtx, tok: U64, lim: U32) -> Bool {
                         let cres = fe_emit_direct_call(tape, module, ctx.meta[RM_FN_ROW], ext_row, &avals);
                         rl_push_v(ctx, cres, rty_dew, RLV_NONE, 0u64, 0u32);
                     } else {
-                        // Indirect call through local function-pointer variable!
+                        // Direct call on local closure OR indirect call through local function-pointer variable!
                         let li = rl_loc_find(ctx, u32_low(tok), u32_high(tok));
                         if li != U32_MAX {
                             let lb = li * RLOC_STRIDE;
                             let fpty = ctx.locs[lb + RLOC_FETY];
-                            let fpv = rl_load_val(ctx, ctx.locs[lb + RLOC_SLOT], fpty);
-                            let ret_fe = if fe_ty_kind(module, fpty) == FETK_FNPTR { fe_ty_inner(module, fpty) } else { TY_I64 };
-                            let ctys: Array<U32> = [];
-                            var ci = 0u32;
-                            while ci < atys.length {
-                                invariant ci <= atys.length
-                                decreases atys.length - ci
-                                ctys.push(rs_ty_dew(module, atys[ci]));
-                                ci = ci + 1u32;
+                            if fe_ty_kind(module, fpty) == FETK_CLOSURE {
+                                let cr = rl_call_closure(ctx, fe_ty_aux(module, fpty), &avals, &atys);
+                                rl_push_v(ctx, u32_low(cr), u32_high(cr), RLV_NONE, 0u64, 0u32);
+                            } else {
+                                let fpv = rl_load_val(ctx, ctx.locs[lb + RLOC_SLOT], fpty);
+                                let ret_fe = if fe_ty_kind(module, fpty) == FETK_FNPTR { fe_ty_inner(module, fpty) } else { TY_I64 };
+                                let ctys: Array<U32> = [];
+                                var ci = 0u32;
+                                while ci < atys.length {
+                                    invariant ci <= atys.length
+                                    decreases atys.length - ci
+                                    ctys.push(rs_ty_dew(module, atys[ci]));
+                                    ci = ci + 1u32;
+                                }
+                                let fpty_dew = intern_fnptr_type(module, rs_ty_dew(module, ret_fe), 0u32, &ctys);
+                                let cres = fe_emit_indirect_call(tape, module, fpv, fpty_dew, &avals);
+                                rl_push_v(ctx, cres, ret_fe, RLV_NONE, 0u64, 0u32);
                             }
-                            let fpty_dew = intern_fnptr_type(module, rs_ty_dew(module, ret_fe), 0u32, &ctys);
-                            let cres = fe_emit_indirect_call(tape, module, fpv, fpty_dew, &avals);
-                            rl_push_v(ctx, cres, ret_fe, RLV_NONE, 0u64, 0u32);
                         } else {
                             rl_push_v(ctx, constant_node(tape, TY_UNIT, 0u64), TY_UNIT, RLV_NONE, 0u64, 0u32);
                         }
@@ -3827,9 +5553,11 @@ local recursive fn rl_step_atom_ident(ctx: &RsCtx, tok: U64, lim: U32) -> Bool {
                 let lty = ctx.locs[lb + RLOC_FETY];
                 let lsz = ctx.locs[lb + RLOC_SZ];
                 let lfl = ctx.locs[lb + RLOC_FLAGS];
-                // Peek ahead: if immediately followed by `=`, `.`, `&` (on ostk), skip move!
-                let is_ref_pending = ctx.ostk.length >= 4u32 && (ctx.ostk[ctx.ostk.length - 4u32] == RPO_REF || ctx.ostk[ctx.ostk.length - 4u32] == RPO_REF_MUT || ctx.ostk[ctx.ostk.length - 4u32] == RPO_RAW_REF || ctx.ostk[ctx.ostk.length - 4u32] == RPO_DEREF);
+                // Peek ahead: if immediately followed by `=`, `.`, `[`, `==`, `!=`, or `&` / `==` / `!=` on ostk, borrow instead of moving!
+                let top_op = if ctx.ostk.length >= 4u32 { ctx.ostk[ctx.ostk.length - 4u32] } else { 0u32 };
+                let is_ref_pending = top_op == RPO_REF || top_op == RPO_REF_MUT || top_op == RPO_RAW_REF || top_op == RPO_DEREF || top_op == RPO_EQ || top_op == RPO_NE;
                 let is_assign_lhs = tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_EQ || tinfo[1] == RSOP_DOT || tinfo[1] == RSOP_LBRACKET ||
+                    tinfo[1] == RSOP_EQEQ || tinfo[1] == RSOP_NE ||
                     (tinfo[1] >= RSOP_PLUSEQ && tinfo[1] <= RSOP_SHREQ));
                 if !is_ref_pending && !is_assign_lhs {
                     if (lfl & RLOCF_COPY) != 0u32 {
@@ -3867,6 +5595,7 @@ local recursive fn rl_step_atom_ident(ctx: &RsCtx, tok: U64, lim: U32) -> Bool {
             // Function item as function pointer value
             let fm_ref = rs_find_fn_by_name(module, ctx.meta[RM_SCOPE], 0u32, u32_low(tok), u32_high(tok));
             if fm_ref != 0u32 && module[fm_ref + RFN_MOD_ROW] != 0u32 {
+                mark_address_taken(module, module[fm_ref + RFN_MOD_ROW]);
                 let faddr = value_node(tape, OP_ADDR_FUNC, module[fm_ref + RFN_MOD_ROW], 0u32, uty);
                 let fpty = fe_intern_compound(module, u32_pair(FETK_FNPTR, module[fm_ref + RFN_RET_FETY]), u32_pair(0u32, uty), u32_pair(psz, psz), 0u32);
                 rl_push_v(ctx, faddr, fpty, RLV_NONE, 0u64, 0u32);
@@ -4092,6 +5821,11 @@ local recursive fn rl_step_post(ctx: &RsCtx) -> Bool {
                     data_ptr = if top_v[2] == RLV_ADDR && top_v[3] != 0u32 { top_v[3] } else { bptr };
                     len_n = constant_node(tape, uty, u64_from_u32(fe_ty_aux(module, bty)));
                     has_len = true;
+                } else if fe_ty_kind(module, bty) == FETK_LIST {
+                    elem_ty = fe_ty_inner(module, bty);
+                    data_ptr = fe_emit_mem_load(tape, module, bptr, uty, 0u32);
+                    len_n = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, bptr, psz), uty, 0u32);
+                    has_len = true;
                 }
                 let idx_u = rl_coerce(ctx, idx_v[0], idx_v[1], uty);
                 if has_len {
@@ -4186,6 +5920,30 @@ local recursive fn rl_step_infix(ctx: &RsCtx) -> Bool {
     let lim = ctx.meta[RM_LIMIT];
     if true {
         let tok = rs_scan_full(pos, lim, &tinfo);
+        // Range expression `start..end` / `start..=end` -> zero-allocation `FETK_ITER` (`RITER_RANGE`)!
+        if tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_DOTDOT || tinfo[1] == RSOP_DOTDOTEQ) {
+            let is_incl = if tinfo[1] == RSOP_DOTDOTEQ { 1u32 } else { 0u32 };
+            while ctx.ostk.length >= 4u32 && ctx.ostk[ctx.ostk.length - 4u32] != RPO_SENTINEL {
+                if !rl_apply_top_op(ctx) { break; }
+            }
+            let lhs_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+            if rl_pop_v(ctx, &lhs_v) {
+                let rhs_v: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+                let saved_exp = ctx.meta[RM_EXP_FETY];
+                ctx.meta[RM_EXP_FETY] = lhs_v[1];
+                let _ = rl_lower_range_into(ctx, u32_high(tok), lim, true, &rhs_v);
+                ctx.meta[RM_EXP_FETY] = saved_exp;
+                let rty = if lhs_v[1] != 0u32 && lhs_v[1] != FETY_COMPTIME_INT { lhs_v[1] } else if rhs_v[1] != 0u32 { rhs_v[1] } else { TY_I64 };
+                let s_n = rl_coerce(ctx, lhs_v[0], lhs_v[1], rty);
+                let e_n = rl_coerce(ctx, rhs_v[0], rhs_v[1], rty);
+                let ity = rl_push_iter_node(ctx, RITER_RANGE, s_n, e_n, rty, is_incl);
+                rl_push_v(ctx, constant_node(tape, target_usize_type(module), 0u64), ity, RLV_NONE, 0u64, 0u32);
+                ctx.meta[RM_POS] = lim;
+                ctx.meta[RM_STATE] = RSM_EXPR_POST;
+                return true;
+            }
+        }
+
         // Assignment & compound assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
         if tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_EQ || (tinfo[1] >= RSOP_PLUSEQ && tinfo[1] <= RSOP_SHREQ)) {
             while ctx.ostk.length >= 4u32 && ctx.ostk[ctx.ostk.length - 4u32] != RPO_SENTINEL {
@@ -4938,6 +6696,9 @@ fn rs_lower_function(row: U32, module: Words, tape: &InstructionTape) -> U64 {
     let vstk_buf: Array<U32> = [];
     let ostk_buf: Array<U32> = [];
     let meta_buf: Array<U32> = [];
+    let closures_buf: Array<U32> = [];
+    let caps_buf: Array<U32> = [];
+    let iters_buf: Array<U32> = [];
     let _ = append_zero_words(&meta_buf, RM_WORDS);
 
     let ctx_val = RsCtx::{
@@ -4950,6 +6711,9 @@ fn rs_lower_function(row: U32, module: Words, tape: &InstructionTape) -> U64 {
         vstk: &vstk_buf;
         ostk: &ostk_buf;
         meta: &meta_buf;
+        closures: &closures_buf;
+        caps: &caps_buf;
+        iters: &iters_buf;
     };
     let ctx = &ctx_val;
 
