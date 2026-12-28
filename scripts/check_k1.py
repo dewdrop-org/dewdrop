@@ -451,6 +451,71 @@ def verify_k1_typecheck_and_comptime(compiler: str, dew: str, repo: Path, tmp: P
         ("unexposed_use", "ns a { fn secret(): int { 7 } }\nns b { use a/secret }\nfn main(): i32 { b/secret(); 0 }"),
         ("bad_char_escape", "fn main(): i32 { let c: char = '\\q'; 0 }"),
         ("and_is_leak_after", "fn main(): i32 { let o: ?i32 = :none; let _ok = o is :some(v) and v > 0i32; v }"),
+        # Round-2 K1 negative regressions (Waves R2-C, R2-D + shorthand struct field)
+        ("r2_1_01_arr_u8_u64", "fn f(a: array[u8, 4]): array[u64, 4] { a }\nfn main(): i32 { let a: array[u8, 4] = [1u8, 2u8, 3u8, 4u8]; let _ = f(a); 0 }"),
+        ("r2_1_01_arr_span_u64", "fn f(a: array[u8, 8]): span[u64] { a }\nfn main(): i32 { let a: array[u8, 8] = [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]; let _ = f(a); 0 }"),
+        ("r2_1_01_span_opt", "fn f(s: span[i32]): span[?i32] { s }\nfn main(): i32 { let a: array[i32, 2] = [1i32, 2i32]; let _ = f(a); 0 }"),
+        ("r2_1_01_list_u8_u64", "fn f(l: list[u8]): list[u64] { l }\nfn main(): i32 { let l: list[u8] = []; let _ = f(l); 0 }"),
+        ("r2_1_03_dyn_targs_bind", "ns t {\n  ability Get[t] { fn get(self): t }\n  type Box = { v: i32 }\n  impl Get[i32] for Box { fn get(self): i32 { self.v } }\n  fn main(): i32 {\n    let b = Box.{ v = 1i32 }\n    let d: dyn[Get[i32]] = b.&.to-dyn[Get[i32]]()\n    let d2: dyn[Get[string]] = d\n    0\n  }\n}"),
+        ("r2_1_03_dyn_targs_param", "ns t {\n  ability Get[t] { fn get(self): t }\n  type Box = { v: i32 }\n  impl Get[i32] for Box { fn get(self): i32 { self.v } }\n  fn take(x: dyn[Get[string]]): i32 { 0 }\n  fn main(): i32 {\n    let b = Box.{ v = 1i32 }\n    let d: dyn[Get[i32]] = b.&.to-dyn[Get[i32]]()\n    take(d)\n  }\n}"),
+        ("r2_1_04_cycle_result", "type bad = { x: result[bad, i32] }\nfn main(): i32 { 0 }"),
+        ("r2_1_04_cycle_enum_result", "type bad = either { A(result[bad, i32]), B }\nfn main(): i32 { 0 }"),
+        ("r2_1_05_ptr_to_rawptr_ptr", "fn f(p: *i64): *ptr { p.as[*ptr] }\nfn main(): i32 { let x: i64 = 1; let _ = f(x.&); 0 }"),
+        ("r2_1_05_nested_prefix", "type InnerA = { x: i64 }\ntype InnerB = { x: f64 }\ntype OuterA = { i: InnerA, tail: i64 }\ntype OuterB = { i: InnerB, tail: i64 }\nfn f(a: *OuterA): *OuterB { a.as[*OuterB] }\nfn main(): i32 { let a = OuterA.{ i = .{ x = 1 }, tail = 2 }; let _ = f(a.&); 0 }"),
+        ("r2_1_05_fnptr_str", "fn id(x: i64): i64 { x }\nfn f(p: *fn(i64) -> i64): *fn(string) -> i64 { p.as[*fn(string) -> i64] }\nfn main(): i32 { let _ = f(id.&); 0 }"),
+        ("r2_1_05_enum_pay", "type EA = either(u32) { A(i64), B }\ntype EB = either(u32) { A(string), B }\nfn f(e: EA): EB { e.as[EB] }\nfn main(): i32 { let _ = f(:B); 0 }"),
+        ("r2_1_05_struct_val", "type SA = { x: i64 }\ntype SB = { y: f64 }\nfn f(a: SA): SB { a.as[SB] }\nfn main(): i32 { let _ = f(.{ x = 1 }); 0 }"),
+        ("r2_1_06_anon_unknown", "fn f(x: { a: NoSuchType }): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_06_result_unknown", "fn f(x: result[i32, NoSuchType]): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_06_atomic_unknown", "fn f(x: atomic/cell[NoSuchType]): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_08_arr_underflow", "type A = array[u8, 1 - 2]\nfn f(x: A): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_08_arr_bogus_rhs", "type A = array[u8, 4 + bogus]\nfn f(x: A): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_08_arr_bogus", "type A = array[u8, bogus]\nfn f(x: A): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_09_dyn_missing_arg", "ability PairAbi[a, b] { fn get(self): a }\nfn f(x: dyn[PairAbi[i32]]): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_09_dyn_unknown_arg", "ability Get[t] { fn get(self): t }\nfn f(x: dyn[Get[NoSuchType]]): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_10_dup_anon_field", "fn f(x: { a: i32, a: i64 }): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_10_dup_gen_field", "type pair[t] = { x: t, x: i64 }\nfn f(p: pair[i32]): i32 { p.x }\nfn main(): i32 { let _ = f(.{ x = 1i32, x = 2 }); 0 }"),
+        ("r2_1_11_dup_impl_ws", "ability Into[t] { fn into(self): t }\ntype Box = { v: i32 }\nimpl Into[i32] for Box { fn into(self): i32 { self.v } }\nimpl Into[ i32 ] for Box { fn into(self): i32 { self.v } }\nfn main(): i32 { 0 }"),
+        ("r2_1_11_dup_impl_alias", "ability Into[t] { fn into(self): t }\ntype MyI32 = i32\ntype Box = { v: i32 }\nimpl Into[i32] for Box { fn into(self): i32 { self.v } }\nimpl Into[MyI32] for Box { fn into(self): i32 { self.v } }\nfn main(): i32 { 0 }"),
+        ("r2_1_12_cross_ns_leak", "ns secret { fn hidden-val(): i32 { 42 } }\nns caller { fn use-it(): i32 { hidden-val() } }\nfn main(): i32 { caller/use-it() }"),
+        ("r2_1_13_enum_sym_tag", "type E = either(i32) { A = 0, B = bogus_ident }\nfn main(): i32 { 0 }"),
+        ("r2_1_13_enum_neg_sym", "type E = either(i32) { A = -foo }\nfn main(): i32 { 0 }"),
+        ("r2_1_13_enum_str_tag", "type E = either(string) { A, B }\nfn main(): i32 { 0 }"),
+        ("r2_1_13_enum_pay_garbage", "type E = either { A(i32 bogus_trailing), B }\nfn main(): i32 { 0 }"),
+        ("r2_1_14_opaque_bogus", "type O = opaque[bogus, bogus]\nfn f(x: O): i32 { 0 }\nfn main(): i32 { 0 }"),
+        ("r2_1_14_dup_fn_param", "fn f(a: i32, a: i32): i32 { a }\nfn main(): i32 { 0 }"),
+        ("r2_1_14_varargs_non_extern", "fn f(a: i32, c-varargs): i32 { a }\nfn main(): i32 { 0 }"),
+        ("r2_1_14_varargs_non_trail", "@extern fn f(c-varargs, a: i32): i32\nfn main(): i32 { 0 }"),
+        ("r2_2_01_dup_then_missing", "type C = either { a, b, c }\nfn f(x: C): i64 { if x is { :a -> 1, :a -> 2 } }\nfn main(): i32 { f(:a).as[i32] }"),
+        ("r2_2_03_str_on_i64", 'fn f(x: i64): i64 { if x is { "hi" -> 1, _ -> 0 } }\nfn main(): i32 { f(1).as[i32] }'),
+        ("r2_2_03_flt_on_i64", "fn f(x: i64): i64 { if x is { 1.5 -> 1, _ -> 0 } }\nfn main(): i32 { f(1).as[i32] }"),
+        ("r2_2_03_bool_on_i64", "fn f(x: i64): i64 { if x is { true -> 1, _ -> 0 } }\nfn main(): i32 { f(1).as[i32] }"),
+        ("r2_2_03_char_on_i64", "fn f(x: i64): i64 { if x is { 'a' -> 1, _ -> 0 } }\nfn main(): i32 { f(1).as[i32] }"),
+        ("r2_2_04_or_some_none", "fn f(o: ?i64): i64 { if o is { :some(v) or :none -> v } }\nfn main(): i32 { f(:none).as[i32] }"),
+        ("r2_2_04_or_none_some", "fn f(o: ?i64): i64 { if o is { :none or :some(v) -> v } }\nfn main(): i32 { f(:none).as[i32] }"),
+        ("r2_2_04_or_diff_names", "type E = either { a(i64), b(i64) }\nfn f(e: E): i64 { if e is { :a(x) or :b(y) -> x } }\nfn main(): i32 { f(:a(1)).as[i32] }"),
+        ("r2_2_04_or_lit_bind", "type E = either { a(i64), b(i64) }\nfn f(e: E): i64 { if e is { :a(1) or :b(x) -> x, _ -> 0 } }\nfn main(): i32 { f(:a(1)).as[i32] }"),
+        ("r2_2_05_is_eq_false", "fn main(): i32 { let o: ?i64 = :none; if (o is :some(v)) == false { return v.as[i32] }; 0i32 }"),
+        ("r2_2_05_req_ne_true", "fn main(): i32 { let o: ?i64 = :none; require (o is :some(v)) != true else { return 1i32 }; v.as[i32] }"),
+        ("r2_2_05_while_eq_false", "fn main(): i32 { let o: ?i64 = :none; while (o is :some(v)) == false { return v.as[i32] }; 0i32 }"),
+        ("r2_2_06_unmatched_type_match", "fn f(x: i32): i64 { if x is { type[i64](v) -> v } }\nfn main(): i32 { f(1i32).as[i32] }"),
+        ("r2_2_07_neg_ident", "fn f(x: i64): i64 { if x is { -n -> n, _ -> 0 } }\nfn main(): i32 { f(1).as[i32] }"),
+        ("r2_2_07_trailing_tok", "fn f(x: i64): i64 { if x is { x y -> x, _ -> 0 } }\nfn main(): i32 { f(1).as[i32] }"),
+        ("r2_3_01_unbound_tparam", "type S = { v: i64 }\nimpl S { fn id[t](self): i64 { 1 } }\nfn main(): i32 { let s = S.{ v = 1 }; let _ = s.id(); 0i32 }"),
+        ("r2_3_02_method_where_fail", "ability Foo { fn foo(self): i64 }\ntype S = { v: i64 }\ntype NoFoo = { a: i64 }\nimpl S { fn need[t](self, x: t): i64 where t: Foo { x.foo() } }\nfn main(): i32 { let s = S.{ v = 1 }; let _ = s.need(NoFoo.{ a = 2 }); 0i32 }"),
+        ("r2_3_02_method_inline_fail", "ability Foo { fn foo(self): i64 }\ntype S = { v: i64 }\ntype NoFoo = { a: i64 }\nimpl S { fn need[t: Foo](self, x: t): i64 { x.foo() } }\nfn main(): i32 { let s = S.{ v = 1 }; let _ = s.need(NoFoo.{ a = 2 }); 0i32 }"),
+        ("r2_3_04_missing_method", 'fn main(): i32 { let s = "hi"; let _ = s.nonexistent(123); 0i32 }'),
+        ("r2_3_04_missing_starts_with", "fn main(): i32 { let x = 42; let _ = x.starts-with(123); 0i32 }"),
+        ("r2_3_06_immut_global_scalar_assign", "let GD: i64 = 1\nfn main(): i32 { GD = 99; 0i32 }"),
+        ("r2_3_06_immut_global_struct", "type Box = { x: i64 }\nlet GB: Box = Box.{ x = 1 }\nfn main(): i32 { GB.x = 99; 0i32 }"),
+        ("r2_3_06_immut_global_arr", "type Wrap = { arr: array[i64, 2] }\nlet GW: Wrap = Wrap.{ arr = [1, 2] }\nfn main(): i32 { GW.arr.[0] = 99; 0i32 }"),
+        ("r2_3_07_addr_immut_global_scalar", "let GD: i64 = 1\nfn main(): i32 { GD.&.* = 99; 0i32 }"),
+        ("r2_3_07_addr_const_global", "let GC: i64 = 10\nfn main(): i32 { GC.&.* = 99; 0i32 }"),
+        ("r2_3_07_addr_immut_global_struct", "type Box = { x: i64 }\nlet GB: Box = Box.{ x = 1 }\nfn main(): i32 { GB.&.x = 99; 0i32 }"),
+        ("r2_3_08_free_generic_bound_diag", "ability Foo { fn foo(self): i64 }\ntype NoFoo = { a: i64 }\nfn need[t: Foo](x: t): i64 { x.foo() }\nfn main(): i32 { let _ = need(NoFoo.{ a = 1 }); 0i32 }"),
+        ("r2_4_cas_res_bad_field", "fn main(): i32 { let x: i64 = 1; let cr = atomic/cmpxchg(x.&, 1, 2); let _ = cr.value; 0i32 }"),
+        ("r2_5_04_baked_dyn_fail", "ability Show { fn show(self): i64 }\ntype S = { v: i64 }\nimpl Show for S { fn show(self): i64 { self.v } }\nfn main(): i32 { let d: dyn[Show] = #static { let s = S.{ v = 7 }; s.to-dyn[Show]() }; let _ = d; 0i32 }"),
+        ("r2_shorthand_undef_field", "fn main(): i32 { let x: ?i32 = :some(1i32); if x is :some(v) or true .{ v }; 0i32 }"),
     ]
     for name, src in neg_cases:
         f_k1 = neg_dir / f"{name}.k1"
@@ -501,6 +566,9 @@ fn main(): i32 {
         ("res_bang_main", "fn main(): i32 { let r: result[i32, i32] = :err(5i32); r.! }"),
         ("res_bang_callee", "fn unwrap(r: result[i32, i32]): i32 { r.! }\nfn main(): i32 { unwrap(:err(5i32)) }"),
         ("arr_oob_2p32", "let ARR: array[i64, 3] = [10, 20, 30]\nfn main(): i32 { ARR.[4294967296].as[i32] }"),
+        ("r2_4_07_u16_rmw_off3", "fn main(): i32 { let buf: array[u8, 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]; let p = buf.&.as[ptr].add-bytes(3).ref[u16]; let _ = atomic/fetch-add(p, 1u16); 0i32 }"),
+        ("r2_4_07_u16_cmpxchg_off3", "fn main(): i32 { let buf: array[u8, 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]; let p = buf.&.as[ptr].add-bytes(3).ref[u16]; let _ = atomic/cmpxchg(p, 0u16, 1u16); 0i32 }"),
+        ("r2_4_07_u16_rmw_off1", "fn main(): i32 { let buf: array[u8, 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]; let p = buf.&.as[ptr].add-bytes(1).ref[u16]; let _ = atomic/fetch-add(p, 1u16); 0i32 }"),
     ]
     for name, src in trap_cases:
         tf = neg_dir / f"trap_{name}.k1"
@@ -513,6 +581,84 @@ fn main(): i32 {
         eres = run_cmd([str(tb)], cwd=repo, timeout=5)
         if eres.returncode != 70:
             print(f"FAIL: K1 trap case '{name}' expected exit 70, got rc={eres.returncode}", file=sys.stderr)
+            return False
+
+    # Round-2 K1-R2-4-06: unsigned div/rem-by-zero under --opt=release must print "trap: division by zero" (not expired array handle)
+    for name, op in [("u64_div0_rel", "/"), ("u64_rem0_rel", "%")]:
+        tf = neg_dir / f"trap_{name}.k1"
+        tb = neg_dir / f"trap_{name}"
+        tf.write_text(f'fn f(a: u64, b: u64): u64 {{ a {op} b }}\nfn main(): i32 {{ println("${{f(1u64, 0u64)}}"); 0 }}\n', encoding="utf-8")
+        bres = run_cmd([dew, "build", "--opt=release", "--verify-ir", "-o", str(tb), str(tf)], cwd=repo, timeout=30)
+        if bres.returncode != 0:
+            print(f"FAIL: K1 trap case '{name}' build failed (rc={bres.returncode})\n{bres.stderr}{bres.stdout}", file=sys.stderr)
+            return False
+        eres = run_cmd([str(tb)], cwd=repo, timeout=5)
+        if eres.returncode != 70 or "trap: division by zero" not in eres.stderr:
+            print(f"FAIL: K1 trap case '{name}' expected exit 70 + 'trap: division by zero', got rc={eres.returncode} stderr={eres.stderr!r}", file=sys.stderr)
+            return False
+
+    # Round-2 K1-R2-4-01: IEEE-754 exact fmod (NaN on %0 / inf%, large-ratio exact reduction)
+    fmod_k1 = neg_dir / "ieee_fmod.k1"
+    fmod_bin = neg_dir / "ieee_fmod"
+    fmod_k1.write_text(
+        'fn f64_rem(a: f64, b: f64): f64 { a % b }\n'
+        'fn f32_rem(a: f32, b: f32): f32 { a % b }\n'
+        'fn main(): i32 {\n'
+        '  println("${f64_rem(1.0, 0.0)}");\n'
+        '  println("${f64_rem(1.0 / 0.0, 3.0)}");\n'
+        '  println("${f64_rem(1e30, 3.0)}");\n'
+        '  println("${f32_rem(1e20f32, 3.0f32)}");\n'
+        '  0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    fres = run_cmd([dew, "build", "--opt=release", "--verify-ir", "-o", str(fmod_bin), str(fmod_k1)], cwd=repo, timeout=30)
+    if fres.returncode != 0:
+        print(f"FAIL: K1 IEEE fmod build failed (rc={fres.returncode})\n{fres.stderr}", file=sys.stderr)
+        return False
+    frun = run_cmd([str(fmod_bin)], cwd=repo, timeout=5)
+    if frun.returncode != 0 or frun.stdout.strip().splitlines() != ["nan", "nan", "1.000000", "2.000000"]:
+        print(f"FAIL: K1 IEEE fmod unexpected output rc={frun.returncode} stdout={frun.stdout!r}", file=sys.stderr)
+        return False
+
+    # Round-2 K1-R2-6-01: Wasm32 string literals & #static array
+    wstr_k1 = neg_dir / "wasm_str_static.k1"
+    wstr_wasm = neg_dir / "wasm_str_static.wasm"
+    wstr_k1.write_text(
+        'let ST_ARR: array[int, 3] = #static { [10, 20, 30] }\n'
+        'fn main(): i32 {\n'
+        '  println("hello");\n'
+        '  if "hello" == "world" { print(1); } else { print(0); };\n'
+        '  println("");\n'
+        '  print(ST_ARR.[0]);\n'
+        '  0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    wres = run_cmd([dew, "build", "--target", "wasm32-wasi", "--verify-ir", "-o", str(wstr_wasm), str(wstr_k1)], cwd=repo, timeout=30)
+    if wres.returncode != 0:
+        print(f"FAIL: K1 Wasm32 string/static build failed (rc={wres.returncode})\n{wres.stderr}", file=sys.stderr)
+        return False
+    wrun = run_cmd(["wasmtime", str(wstr_wasm)], cwd=repo, timeout=10)
+    if wrun.returncode != 0 or wrun.stdout.strip().splitlines() != ["hello", "0", "10"]:
+        print(f"FAIL: K1 Wasm32 string/static expected ['hello','0','10'], got rc={wrun.returncode} stdout={wrun.stdout!r}", file=sys.stderr)
+        return False
+
+    # Round-2 ZIG-R2-3-01: x86 BW_PLAN_CMP_GUARD forwarded-RHS float assert regression
+    for name, dsrc in [
+        ("fp_cmp_guard_f64", "export fn chk1(a: F64, b: F64, c: F64, d: F64) -> I32 { assert(a == (b * c + d)); 0i32 }\nexport fn main() -> I32 { chk1(99.0, 2.0, 3.0, 4.0) }\n"),
+        ("fp_cmp_guard_f32", "export fn chk2(a: F32, b: F32, c: F32) -> I32 { assert(a == (b + c)); 0i32 }\nexport fn main() -> I32 { chk2(99.0f32, 2.0f32, 3.0f32) }\n"),
+    ]:
+        df = neg_dir / f"{name}.dew"
+        db = neg_dir / f"{name}"
+        df.write_text(dsrc, encoding="utf-8")
+        dres = run_cmd([dew, "build", "--opt=release", "--verify-ir", "-o", str(db), str(df)], cwd=repo, timeout=30)
+        if dres.returncode != 0:
+            print(f"FAIL: Dew FP cmp-guard '{name}' build failed (rc={dres.returncode})\n{dres.stderr}", file=sys.stderr)
+            return False
+        drun = run_cmd([str(db)], cwd=repo, timeout=5)
+        if drun.returncode != 70:
+            print(f"FAIL: Dew FP cmp-guard '{name}' expected exit 70, got rc={drun.returncode}", file=sys.stderr)
             return False
 
     str_no_rt = neg_dir / "str_eq_no_rt.k1"
