@@ -527,6 +527,306 @@ fn testRound2Allocators() void {
     }
 }
 
+const R2G_ErrA = error{ E1, E2 };
+const R2G_ErrB = error{ E2, E3 };
+const R2G_ErrC = error{ E3, E4 };
+const R2G_ErrM_AB = R2G_ErrA || R2G_ErrB;
+const R2G_ErrM_3 = error{ E1 } || error{ E2 } || error{ E3 };
+const R2G_ErrM_3P = (error{ E1 } || error{ E2 } || error{ E3 });
+const R2G_Err123 = error{ E1, E2, E3 };
+const R2G_Big80 = struct { data: [80]u8 };
+
+const R2G_U128_SUM: u128 = 1 + 2;
+const R2G_F128_SUB: f128 = 0x1p-16383;
+
+var r2g_defer_log: u32 = 0;
+
+fn r2gErrVec(flag: bool) R2G_ErrA!@Vector(4, i32) {
+    if (flag) return error.E1;
+    return .{ 1, 2, 3, 4 };
+}
+
+fn r2gOptVec(flag: bool) ?@Vector(4, i32) {
+    if (flag) return null;
+    return .{ 5, 6, 7, 8 };
+}
+
+fn r2gTryErrdeferBare(flag: bool) R2G_ErrA!void {
+    r2g_defer_log = 0;
+    errdefer r2g_defer_log += 10;
+    try r2gFailOrOk(flag);
+}
+
+fn r2gFailOrOk(flag: bool) R2G_ErrA!void {
+    if (flag) return error.E2;
+}
+
+fn r2gErrdeferCapture(flag: bool) R2G_ErrA!void {
+    r2g_defer_log = 0;
+    errdefer |err| {
+        if (err == error.E2) r2g_defer_log = 42;
+    }
+    try r2gFailOrOk(flag);
+}
+
+fn r2gIfElseErr(flag: bool) u32 {
+    const eu: R2G_ErrA!u32 = if (flag) error.E2 else 7;
+    return if (eu) |_| 1 else |e| if (e == error.E2) 99 else 2;
+}
+
+fn r2gIfNamedErr(c: bool) R2G_ErrA!u32 {
+    return if (c) error.E1 else 12;
+}
+
+fn r2gDepRet(comptime a: bool, comptime b: bool) if (a and b) u16 else u32 {
+    return 7;
+}
+
+fn r2gNestedEu() E!(E2!u64) {
+    return makeErrVal();
+}
+
+fn r2gMutateOptPtr(p: *u32) void {
+    p.* = 77;
+}
+
+fn r2gOptCapEarlyRet(x: *?u32) u32 {
+    if (x.*) |*p| {
+        r2gMutateOptPtr(p);
+        return 1;
+    }
+    return 0;
+}
+
+fn r2gBlockDefer() u32 {
+    r2g_defer_log = 0;
+    {
+        const x: u32 = 42;
+        defer r2g_defer_log = x;
+    }
+    return r2g_defer_log;
+}
+
+fn r2gExprBreakLabel(flag: bool) u32 {
+    r2g_defer_log = 0;
+    const v: u32 = blk: {
+        defer r2g_defer_log += 5;
+        if (flag) break :blk 100;
+        break :blk 20;
+    };
+    return v + r2g_defer_log;
+}
+
+fn r2gExprContinueWhile() u32 {
+    var i: u32 = 0;
+    var sum: u32 = 0;
+    while (i < 6) : (i += 1) {
+        const cur: u32 = if (i % 2 == 0) continue else i;
+        sum += cur;
+    }
+    return sum;
+}
+
+fn r2gExprContinueFor() u32 {
+    const items = [_]u32{ 1, 2, 3, 4, 5 };
+    var sum: u32 = 0;
+    for (items) |it| {
+        const cur: u32 = if (it == 3) continue else it;
+        sum += cur;
+    }
+    return sum;
+}
+
+fn r2gSwitchErrUnion(id: u64) !i32 {
+    return switch (id) {
+        1 => r2gGetAnyErrInt(),
+        2 => {
+            const x = try r2gGetAnyErrInt();
+            _ = x;
+            return try r2gGetAnyErrInt();
+        },
+        else => error.E1,
+    };
+}
+
+fn r2gGetAnyErrInt() anyerror!i32 {
+    return 0;
+}
+
+fn testRound2WaveG() void {
+    // R2-E duplicates: u128 constant expr & f128 subnormal hex literal
+    expect(R2G_U128_SUM == 3);
+    expect(R2G_F128_SUB > 0.0);
+
+    // ZIG-R2-4-01: if (eu) |_| expr else |e| preserves capture e
+    expect(r2gIfElseErr(true) == 99);
+    expect(r2gIfElseErr(false) == 1);
+
+    // ZIG-R2-4-02: E!@Vector & ?@Vector caller-owned sret
+    const ev = r2gErrVec(false) catch unreachable;
+    expect(ev[0] == 1 and ev[3] == 4);
+    if (r2gErrVec(true)) |_| expect(false) else |e| expect(e == error.E1);
+    const ov = r2gOptVec(false);
+    expect(ov != null and ov.?[0] == 5 and ov.?[3] == 8);
+    expect(r2gOptVec(true) == null);
+
+    // ZIG-R2-4-04: while (c_ptr) |p|
+    var cw_arr = [_]u32{ 7, 9 };
+    var cp: [*c]u32 = &cw_arr;
+    var cw_seen: u32 = 0;
+    while (cp) |p| {
+        cw_seen = p.*;
+        cp = null;
+    }
+    expect(cw_seen == 7);
+
+    // ZIG-R2-4-05 / 06 (and ZIG-R2-5-04 / 05): try + errdefer & errdefer |err|
+    if (r2gTryErrdeferBare(true)) |_| expect(false) else |_| {}
+    expect(r2g_defer_log == 10);
+    if (r2gErrdeferCapture(true)) |_| expect(false) else |_| {}
+    expect(r2g_defer_log == 42);
+
+    // ZIG-R2-4-11: scalar if (opt) |*p| writeback + local aliasing
+    var opt_er: ?u32 = 10;
+    expect(r2gOptCapEarlyRet(&opt_er) == 1);
+    expect(opt_er.? == 77);
+    var opt_al: ?u32 = 10;
+    if (opt_al) |*p| {
+        p.* = 42;
+        expect(opt_al.? == 42);
+    }
+    expect(opt_al.? == 42);
+
+    // ZIG-R2-4-12: E2!u32 -> E1!(E2!u64) preserves nested error union
+    const ne_outer = r2gNestedEu() catch unreachable;
+    const ne_val = ne_outer catch unreachable;
+    expect(ne_val == 55);
+
+    // ZIG-R2-4-13: if (c) named_err else val
+    if (r2gIfNamedErr(true)) |_| expect(false) else |e| expect(e == error.E1);
+    expect((r2gIfNamedErr(false) catch unreachable) == 12);
+
+    // ZIG-R2-4-14: dependent if return type
+    const dr1 = r2gDepRet(true, false);
+    const dr2 = r2gDepRet(true, true);
+    expect(@sizeOf(@TypeOf(dr1)) == 4);
+    expect(@sizeOf(@TypeOf(dr2)) == 2);
+
+    // ZIG-R2-4-15: merged error-set equality (global, paren, 3-way, dup, local)
+    expect(R2G_ErrM_AB == R2G_Err123);
+    expect(R2G_ErrM_3 == R2G_Err123);
+    expect(R2G_ErrM_3P == R2G_Err123);
+    expect((R2G_ErrA || R2G_ErrB) == R2G_Err123);
+    expect((R2G_ErrA || R2G_ErrB || R2G_ErrC) == error{ E1, E2, E3, E4 });
+    expect((error{ E1 } || error{ E1 }) == error{ E1 });
+    {
+        const LA = error{ E1 };
+        const LB = error{ E2 };
+        const LM = LA || LB;
+        expect(LM == error{ E1, E2 });
+        expect((LA || LB) == error{ E1, E2 });
+    }
+
+    // ZIG-R2-4-16: inline for with if (...) continue;
+    var ifor_sum: u32 = 0;
+    inline for (.{ 1, 2, 3, 4 }) |x| {
+        if (x % 2 == 0) continue;
+        ifor_sum += x;
+    }
+    expect(ifor_sum == 4);
+
+    // ZIG-R2-4-17: optional equality on >64B struct & >=4-deep nested optionals
+    var b1 = R2G_Big80{ .data = @splat(1) };
+    var b2 = R2G_Big80{ .data = @splat(1) };
+    b2.data[79] = 2;
+    const ob1: ?R2G_Big80 = b1;
+    const ob2: ?R2G_Big80 = b2;
+    expect(ob1 == ob1);
+    expect(!(ob1 == ob2));
+    const n4_a: ????u32 = 9;
+    const n4_b: ????u32 = 9;
+    const n4_c: ????u32 = @as(???u32, null);
+    expect(n4_a == n4_b);
+    expect(!(n4_a == n4_c));
+
+    // ZIG-R2-5-01 / 02 / 03: block defer, expr continue, expr break :label
+    expect(r2gBlockDefer() == 42);
+    expect(r2gExprBreakLabel(true) == 105);
+    expect(r2gExprContinueWhile() == 9);
+    expect(r2gExprContinueFor() == 12);
+
+    // ZIG-R2-5-09 / 10 / 11: @atomicRmw floats & u128, @cmpxchgStrong >64B
+    var af32: f32 = 1.5;
+    const af32_old = @atomicRmw(f32, &af32, .Add, 2.5, .seq_cst);
+    expect(af32_old == 1.5 and af32 == 4.0);
+    var af64: f64 = 10.0;
+    const af64_old = @atomicRmw(f64, &af64, .Sub, 3.5, .seq_cst);
+    expect(af64_old == 10.0 and af64 == 6.5);
+    var au128: u128 = 100;
+    const au128_old = @atomicRmw(u128, &au128, .Add, 23, .seq_cst);
+    expect(au128_old == 100 and au128 == 123);
+    var cb1 = R2G_Big80{ .data = @splat(3) };
+    var cb_exp = R2G_Big80{ .data = @splat(3) };
+    var cb_new = R2G_Big80{ .data = @splat(7) };
+    cb_exp.data[79] = 4;
+    expect(@cmpxchgStrong(R2G_Big80, &cb1, cb_exp, cb_new, .seq_cst, .seq_cst) != null);
+    cb_exp.data[79] = 3;
+    expect(@cmpxchgStrong(R2G_Big80, &cb1, cb_exp, cb_new, .seq_cst, .seq_cst) == null);
+    expect(cb1.data[79] == 7);
+
+    // ZIG-R2-5-13 / 14 / 15 / 16 / 17 / 18 / 19: SIMD wide/bool/f16 ops
+    const su_m: @Vector(2, bool) = .{ true, false };
+    const su_a: @Vector(2, u128) = .{ 11, 22 };
+    const su_b: @Vector(2, u128) = .{ 33, 44 };
+    const su_r = @select(u128, su_m, su_a, su_b);
+    expect(su_r[0] == 11 and su_r[1] == 44);
+    var bv64: @Vector(64, bool) = @splat(false);
+    bv64[0] = true;
+    bv64[63] = true;
+    const bu64: u64 = @bitCast(bv64);
+    expect(bu64 == ((@as(u64, 1) << 63) | 1));
+    const rv64: @Vector(64, bool) = @bitCast(bu64);
+    expect(rv64[0] and rv64[63] and !rv64[1]);
+    const w8: @Vector(128, u8) = @splat(1);
+    expect(@reduce(.Add, w8) == 128);
+    const sp16: @Vector(4, f16) = @splat(3.5);
+    expect(sp16[0] == 3.5 and sp16[3] == 3.5);
+    const fc16: @Vector(4, f32) = @floatCast(sp16);
+    expect(fc16[0] == 3.5 and fc16[3] == 3.5);
+    const w4u: @Vector(4, u4) = .{ 10, 10, 0, 0 };
+    expect(@reduce(.Add, w4u) == 4);
+
+    // Behavior restorations: ir_block_deps, slice sentinel with maxInt, vector u64 sat add,
+    // if/switch peer coercion, and switch_on_captured_error addr-of.
+    expect((r2gSwitchErrUnion(1) catch unreachable) == 0);
+    expect((r2gSwitchErrUnion(2) catch unreachable) == 0);
+
+    const sent = std.math.maxInt(u16);
+    const sarr: [3]u16 = .{ 1, 2, sent };
+    const ssl = sarr[0..2 :@intCast(sent)];
+    expect(ssl[2] == sent and ssl.len == 2);
+
+    const u64max = std.math.maxInt(u64);
+    var satv: @Vector(4, u64) = .{ 1, u64max - 1, u64max / 2, u64max };
+    satv +|= .{ u64max - 1, 1, u64max / 2, u64max };
+    expect(satv[2] == u64max - 1);
+
+    var a_opt_v: ?@Vector(3, u32) = .{ 0, 1, 2 };
+    var b_v: @Vector(3, u32) = .{ 3, 4, 5 };
+    var t_cond = true;
+    _ = .{ &a_opt_v, &b_v, &t_cond };
+    const peer_r2 = if (t_cond) b_v else a_opt_v;
+    expect(peer_r2 != null and peer_r2.?[0] == 3);
+
+    var sw_eu: anyerror!usize = 0;
+    _ = &sw_eu;
+    const sw_ptr = &(if (sw_eu) |*v| v.* else |e| switch (e) {
+        else => unreachable,
+    });
+    sw_ptr.* += 1;
+    expect((sw_eu catch unreachable) == 1);
+}
+
 pub fn main() void {
     testSaturatingAndOverflow();
     testErrorsOptionalsAndSret();
@@ -535,4 +835,5 @@ pub fn main() void {
     testRound2ArithmeticAndWide();
     testRound2F16AndVec();
     testRound2Allocators();
+    testRound2WaveG();
 }
