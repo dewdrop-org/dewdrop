@@ -301,6 +301,32 @@ NEGATIVE_ZIG_CASES = [
     ("r3_catch_non_eu", 'pub fn main() void { const x: i32 = 1; _ = x catch 0; }'),
     ("r3_try_non_eu", 'pub fn foo() anyerror!i32 { const x: i32 = 1; return try x; } pub fn main() void { _ = foo() catch 0; }'),
     ("r3_embed_missing", 'const data = @embedFile("does_not_exist.txt"); pub fn main() void { _ = data; }'),
+    # Round-3 Wave R3-G negative regressions (ZIG-R3-5-01..26)
+    ("r3g2_defer_return_expr", "fn f() u32 { defer return 42; return 1; } pub fn main() void { _ = f(); }"),
+    ("r3g2_defer_return_blk", "fn f() u32 { defer { return 2; } return 1; } pub fn main() void { _ = f(); }"),
+    ("r3g2_defer_later_local", "pub fn main() void { var got: u32 = 0; { defer got = later; const later: u32 = 5; _ = later; } _ = got; }"),
+    ("r3g2_const_slice_oob", "pub fn main() void { const a = [4]u8{ 1, 2, 3, 4 }; const s = a[0..5]; _ = s; }"),
+    ("r3g2_const_slice_sent_oob", "pub fn main() void { const a = [4]u8{ 1, 2, 3, 0 }; const s = a[0..4 :0]; _ = s; }"),
+    ("r3g2_atomic_store_acquire", "pub fn main() void { var x: u32 = 0; @atomicStore(u32, &x, 1, .acquire); }"),
+    ("r3g2_atomic_store_acq_rel", "pub fn main() void { var x: u32 = 0; @atomicStore(u32, &x, 1, .acq_rel); }"),
+    ("r3g2_atomic_store_bogus_ord", "pub fn main() void { var x: u32 = 0; @atomicStore(u32, &x, 1, .bogus_ord); }"),
+    ("r3g2_cmpxchg_strong_bogus_succ", "pub fn main() void { var x: u32 = 0; _ = @cmpxchgStrong(u32, &x, 0, 1, .bogus_ord, .monotonic); }"),
+    ("r3g2_cmpxchg_strong_bogus_fail", "pub fn main() void { var x: u32 = 0; _ = @cmpxchgStrong(u32, &x, 0, 1, .seq_cst, .bogus_ord); }"),
+    ("r3g2_cmpxchg_strong_fail_release", "pub fn main() void { var x: u32 = 0; _ = @cmpxchgStrong(u32, &x, 0, 1, .seq_cst, .release); }"),
+    ("r3g2_cmpxchg_weak_fail_acq_rel", "pub fn main() void { var x: u32 = 0; _ = @cmpxchgWeak(u32, &x, 0, 1, .seq_cst, .acq_rel); }"),
+    ("r3g2_atomic_rmw_float_and", "pub fn main() void { var x: f32 = 1.0; _ = @atomicRmw(f32, &x, .And, 2.0, .seq_cst); }"),
+    ("r3g2_atomic_rmw_float_or", "pub fn main() void { var x: f64 = 1.0; _ = @atomicRmw(f64, &x, .Or, 2.0, .seq_cst); }"),
+    ("r3g2_atomic_rmw_float_xor", "pub fn main() void { var x: f32 = 1.0; _ = @atomicRmw(f32, &x, .Xor, 2.0, .seq_cst); }"),
+    ("r3g2_atomic_rmw_float_nand", "pub fn main() void { var x: f64 = 1.0; _ = @atomicRmw(f64, &x, .Nand, 2.0, .seq_cst); }"),
+    ("r3g2_atomic_rmw_struct_add", "const S = struct { a: u32, b: u32 }; pub fn main() void { var s = S{ .a = 1, .b = 2 }; _ = @atomicRmw(S, &s, .Add, S{ .a = 1, .b = 1 }, .seq_cst); }"),
+    ("r3g2_reduce_bool_add", "pub fn main() void { const v = @Vector(4, bool){ true, false, true, false }; _ = @reduce(.Add, v); }"),
+    ("r3g2_reduce_bool_mul", "pub fn main() void { const v = @Vector(4, bool){ true, false, true, false }; _ = @reduce(.Mul, v); }"),
+    ("r3g2_reduce_bool_min", "pub fn main() void { const v = @Vector(4, bool){ true, false, true, false }; _ = @reduce(.Min, v); }"),
+    ("r3g2_reduce_bool_max", "pub fn main() void { const v = @Vector(4, bool){ true, false, true, false }; _ = @reduce(.Max, v); }"),
+    ("r3g2_reduce_f32_and", "pub fn main() void { const v = @Vector(4, f32){ 1.0, 2.0, 3.0, 4.0 }; _ = @reduce(.And, v); }"),
+    ("r3g2_reduce_f64_or", "pub fn main() void { const v = @Vector(4, f64){ 1.0, 2.0, 3.0, 4.0 }; _ = @reduce(.Or, v); }"),
+    ("r3g2_reduce_f128_xor", "pub fn main() void { const v: @Vector(4, f128) = @splat(1.0); _ = @reduce(.Xor, v); }"),
+    ("r3g2_select_scalar_bool", "pub fn main() void { const a = @Vector(4, u32){ 1, 2, 3, 4 }; const b = @Vector(4, u32){ 5, 6, 7, 8 }; _ = @select(u32, true, a, b); }"),
 ]
 
 
@@ -477,6 +503,20 @@ TRAP_ZIG_CASES = [
     ("r3_i8_min_div_neg1", 'pub fn main() void { const a: i8 = -128; const b: i8 = -1; _ = a / b; }'),
     ("r3_enum_from_int_wide_oob", 'const E = enum(u8) { a = 0, b = 1 }; pub fn main() void { var x: u128 = 999; _ = &x; const e: E = @enumFromInt(x); _ = e; }'),
     ("r3_enum_from_int_wide_backed_oob", 'const W = enum(u128) { a = 1, b = 1 << 80 }; pub fn main() void { var x: u128 = 2; _ = &x; const e: W = @enumFromInt(x); _ = e; }'),
+    # Round-3 Wave R3-G runtime safety traps (ZIG-R3-5-01..26)
+    ("r3g2_sent_slice_opt_null_trap", "fn f(s: []const ?*u8, hi: usize) []const ?*u8 { return s[0..hi :null]; } pub fn main() void { var x: u8 = 1; const arr = [3]?*u8{ &x, &x, &x }; _ = f(arr[0..], 2); }"),
+    ("r3g2_sent_slice_u64_hi_bits_trap", "fn f(s: []const u64, hi: usize) []const u64 { return s[0..hi :0x1_0000_0001]; } pub fn main() void { const arr = [3]u64{ 10, 20, 1 }; _ = f(arr[0..], 2); }"),
+    ("r3g2_memcpy_ptr_arr_slice_mismatch_trap", "fn f(d: *[3]u8, s: []const u8) void { @memcpy(d, s); } pub fn main() void { var d = [3]u8{ 0, 0, 0 }; const s = [2]u8{ 1, 2 }; f(&d, s[0..]); }"),
+    ("r3g2_memmove_slice_ptr_arr_mismatch_trap", "fn f(d: []u8, s: *const [3]u8) void { @memmove(d, s); } pub fn main() void { var d = [2]u8{ 0, 0 }; const s = [3]u8{ 1, 2, 3 }; f(d[0..], &s); }"),
+    ("r3g2_shuffle_mask_oob_pos_trap", "pub fn main() void { const a = @Vector(4, i32){ 1, 2, 3, 4 }; const b = @Vector(4, i32){ 5, 6, 7, 8 }; const r = @shuffle(i32, a, b, [4]i32{ 0, 1, 2, 99 }); _ = r; }"),
+    ("r3g2_shuffle_mask_oob_neg_trap", "pub fn main() void { const a = @Vector(4, i32){ 1, 2, 3, 4 }; const b = @Vector(4, i32){ 5, 6, 7, 8 }; const r = @shuffle(i32, a, b, [4]i32{ 0, 1, 2, -5 }); _ = r; }"),
+    ("r3g2_wide_vec_intcast_oob_trap", "pub fn main() void { var a: @Vector(64, u32) = @splat(10); a[63] = 300; const b: @Vector(64, u8) = @intCast(a); _ = b; }"),
+    ("r3g2_wide_vec_intfromfloat_nan_trap", "pub fn main() void { var a: @Vector(64, f32) = @splat(1.0); a[63] = @as(f32, 0.0) / @as(f32, 0.0); const b: @Vector(64, i32) = @intFromFloat(a); _ = b; }"),
+    ("r3g2_vec_add_ovf_trap", "pub fn main() void { const a = @Vector(4, u8){ 1, 200, 3, 4 }; const b = @Vector(4, u8){ 1, 100, 3, 4 }; const c = a + b; _ = c; }"),
+    ("r3g2_vec_sub_ovf_trap", "pub fn main() void { const a = @Vector(4, u8){ 1, 2, 3, 4 }; const b = @Vector(4, u8){ 0, 5, 0, 0 }; const c = a - b; _ = c; }"),
+    ("r3g2_vec_mul_ovf_trap", "pub fn main() void { const a = @Vector(4, u8){ 1, 20, 3, 4 }; const b = @Vector(4, u8){ 1, 20, 1, 1 }; const c = a * b; _ = c; }"),
+    ("r3g2_vec_u128_intcast_oob_trap", "pub fn main() void { var a = @Vector(4, u128){ 1, 2, 3, 4 }; a[2] = @as(u128, 1) << 40; const b: @Vector(4, u32) = @intCast(a); _ = b; }"),
+    ("r3g2_vec_f64_u128_neg_trap", "pub fn main() void { var a = @Vector(4, f64){ 1.0, 2.0, -1.0, 4.0 }; const b: @Vector(4, u128) = @intFromFloat(a); _ = b; }"),
 ]
 
 
