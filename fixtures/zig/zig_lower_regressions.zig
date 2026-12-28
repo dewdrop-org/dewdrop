@@ -375,9 +375,164 @@ fn testF16Regressions() void {
     expect(@as(u128, @intFromFloat(fv_pos)) == 42);
 }
 
+fn takeAnyErrF16(x: anyerror!f16) u16 {
+    const v = x catch return 0;
+    return @bitCast(v);
+}
+
+fn takeOptF16(x: ?f16) u16 {
+    const v = x orelse return 0;
+    return @bitCast(v);
+}
+
+var g_f16_assign: f16 = 0.0;
+
+fn testRound2ArithmeticAndWide() void {
+    // ZIG-R2-2-01: u64::MAX +| 1 saturates (does not big_hi fold)
+    var u64m: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    _ = &u64m;
+    expect((u64m +| 1) == 0xFFFF_FFFF_FFFF_FFFF);
+    expect((@as(u64, 0xFFFF_FFFF_FFFF_FFFF) +| 1) == 0xFFFF_FFFF_FFFF_FFFF);
+
+    // ZIG-R2-2-07: i70 saturating left shift
+    var s70: i70 = 1;
+    var sh69: u7 = 69;
+    var sh70: u7 = 70;
+    _ = .{ &s70, &sh69, &sh70 };
+    const max70: i70 = @intCast((@as(u70, 1) << 69) - 1);
+    expect((s70 <<| sh69) == max70);
+    expect((s70 <<| sh70) == max70);
+    expect((@as(i70, -1) <<| sh69) == (@as(i70, 1) << 69));
+
+    // ZIG-R2-2-08: u128 <<| (1<<64) honors high shift-count word
+    var u128v: u128 = 1;
+    var sh_big: u128 = @as(u128, 1) << 64;
+    _ = .{ &u128v, &sh_big };
+    const u128_max: u128 = ~@as(u128, 0);
+    expect((u128v <<| sh_big) == u128_max);
+
+    // ZIG-R2-2-14: mixed-signedness wide comparisons
+    var wi128_pos: i128 = 1;
+    var wi128_neg: i128 = -1;
+    var wu128_hi: u128 = (@as(u128, 1) << 127) + 5;
+    _ = .{ &wi128_pos, &wi128_neg, &wu128_hi };
+    expect(wi128_pos < wu128_hi);
+    expect(wu128_hi > wi128_pos);
+    expect(wi128_neg < wu128_hi);
+    expect(wu128_hi > wi128_neg);
+    expect(wi128_neg != wu128_hi);
+    expect(!(wi128_neg == wu128_hi));
+
+    // ZIG-R2-2-17: nullable @alignCast passes on null and aligned pointer
+    const null_p1: ?*align(1) u8 = null;
+    const null_p8: ?*align(8) u8 = @alignCast(null_p1);
+    expect(null_p8 == null);
+    var al_buf: [16]u8 align(8) = @splat(0);
+    const al_opt1: ?*align(1) u8 = @ptrCast(&al_buf[0]);
+    const al_opt8: ?*align(8) u8 = @alignCast(al_opt1);
+    expect(al_opt8 != null);
+    const al_nested: *align(8) u64 = @ptrCast(@alignCast(al_opt1.?));
+    al_nested.* = 0x1234_5678_9ABC_DEF0;
+    expect(al_nested.* == 0x1234_5678_9ABC_DEF0);
+}
+
+fn testRound2F16AndVec() void {
+    // ZIG-R2-3-02: assigning float literal through *f16 and global f16
+    var lf16: f16 = 0.0;
+    const pf16: *f16 = &lf16;
+    pf16.* = 2.5;
+    expect(@as(u16, @bitCast(lf16)) == 0x4100);
+    g_f16_assign = 2.5;
+    expect(@as(u16, @bitCast(g_f16_assign)) == 0x4100);
+
+    // ZIG-R2-3-03: float literal directly to anyerror!f16 / ?f16
+    expect(takeAnyErrF16(1.5) == 0x3E00);
+    expect(takeOptF16(1.5) == 0x3E00);
+
+    // ZIG-R2-3-04: @bitCast(@Vector(4, f16)) to u64
+    var v4_f16: @Vector(4, f16) = .{ 1.0, 2.0, -1.0, 0.5 };
+    _ = &v4_f16;
+    const v4_bits: u64 = @bitCast(v4_f16);
+    expect(v4_bits == 0x3800_BC00_4000_3C00);
+
+    // ZIG-R2-3-06: @Vector(80, f16) beyond 64-lane cap
+    var v80_a: @Vector(80, f16) = @splat(1.0);
+    var v80_b: @Vector(80, f16) = @splat(0.5);
+    v80_a[79] = 4.0;
+    v80_b[79] = 2.0;
+    _ = .{ &v80_a, &v80_b };
+    const v80_sum = v80_a + v80_b;
+    expect(v80_sum[0] == 1.5 and v80_sum[79] == 6.0);
+    const v80_neg = -v80_a;
+    expect(v80_neg[79] == -4.0);
+    const v80_abs = @abs(v80_neg);
+    expect(v80_abs[79] == 4.0);
+    const v80_sq = @sqrt(v80_a);
+    expect(v80_sq[79] == 2.0);
+    const v80_mx = @max(v80_a, v80_b);
+    expect(v80_mx[0] == 1.0 and v80_mx[79] == 4.0);
+    expect(@reduce(.Add, v80_a) == 83.0);
+    expect(std.meta.eql(v80_a, v80_a));
+    var v80_c = v80_a;
+    v80_c[79] = 5.0;
+    expect(!std.meta.eql(v80_a, v80_c));
+    const v80_ma = @mulAdd(@Vector(80, f16), v80_a, v80_b, v80_b);
+    expect(v80_ma[0] == 1.0 and v80_ma[79] == 10.0);
+
+    // ZIG-R2-3-08: @mulAdd(f16) single rounding (no f32 double-rounding)
+    var ma_x: f16 = 7.0;
+    var ma_y: f16 = 293.0;
+    var ma_z: f16 = @bitCast(@as(u16, 0x8001));
+    _ = .{ &ma_x, &ma_y, &ma_z };
+    const ma_r = @mulAdd(f16, ma_x, ma_y, ma_z);
+    expect(@as(u16, @bitCast(ma_r)) == 0x6801);
+
+    // ZIG-R2-3-09: @max/@min/@rem/@mod mixing f16 and f32/f64 widen properly
+    var h16: f16 = 1.0;
+    var w32: f32 = 1.0001;
+    var w64: f64 = 1.00000001;
+    _ = .{ &h16, &w32, &w64 };
+    expect(@max(h16, w32) == w32);
+    expect(@min(h16, w32) == 1.0);
+    expect(@max(h16, w64) == w64);
+    expect(@rem(w32, h16) != 0.0);
+}
+
+fn testRound2Allocators() void {
+    var fba_buf: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const alloc = fba.allocator();
+
+    // ZIG-R2-6-02: overflowing cnt * stride returns error.OutOfMemory
+    var huge_cnt: usize = (@as(usize, 1) << (@bitSizeOf(usize) - 3)) + 1;
+    _ = &huge_cnt;
+    if (alloc.alloc(u64, huge_cnt)) |_| {
+        expect(false);
+    } else |err| {
+        expect(err == error.OutOfMemory);
+    }
+
+    // ZIG-R2-6-04: dupe on *const [N]T copies N elements
+    const arr = [_]u8{ 'h', 'e', 'l', 'l', 'o' };
+    const duped = alloc.dupe(u8, &arr) catch unreachable;
+    expect(duped.len == 5 and duped[0] == 'h' and duped[4] == 'o');
+
+    // ZIG-R2-6-03: dupe OOM does not crash with SIGSEGV
+    var big_arr: [80]u8 = @splat(9);
+    _ = &big_arr;
+    if (alloc.dupe(u8, &big_arr)) |_| {
+        expect(false);
+    } else |err| {
+        expect(err == error.OutOfMemory);
+    }
+}
+
 pub fn main() void {
     testSaturatingAndOverflow();
     testErrorsOptionalsAndSret();
     testAtomicsSimdAndSlicing();
     testF16Regressions();
+    testRound2ArithmeticAndWide();
+    testRound2F16AndVec();
+    testRound2Allocators();
 }
