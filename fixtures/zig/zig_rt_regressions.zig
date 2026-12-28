@@ -137,3 +137,131 @@ test "ZIG6-04 and ZIG6-08: wide float conversions and signed wide div/rem" {
     try expectEqual(@as(i128, -15), @divFloor(a, b));
     try expectEqual(@as(i128, 5), @mod(a, b));
 }
+
+extern fn zig_rt_f64_sin(x: f64) f64;
+extern fn zig_rt_f64_cos(x: f64) f64;
+extern fn zig_rt_f64_tan(x: f64) f64;
+extern fn zig_rt_f128_to_f64(src: usize) f64;
+extern fn zig_rt_f80_to_f64(src: usize) f64;
+extern fn zig_rt_alloc_init_fixed(hdr: usize, buf_ptr: usize, buf_len: u64) usize;
+extern fn zig_rt_alloc_reset(alloc_hdr: usize) void;
+
+fn ulpDiffF64(a: f64, b: f64) u64 {
+    const ab: u64 = @bitCast(a);
+    const bb: u64 = @bitCast(b);
+    return if (ab >= bb) ab - bb else bb - ab;
+}
+
+test "ZIG-R2-6-05: sin/cos/tan Payne-Hanek range reduction on large arguments" {
+    const xs = [_]f64{ 1e10, 1e16, 1e20, 1e100, 1e300, -1e20, 1.7976931348623157e308 };
+    const exp_sin = [_]u64{
+        0xBFDF_334C_7896_A4E3,
+        0x3FE8_F334_432E_BBA5,
+        0xBFE4_A5E6_05FD_6450,
+        0xBFD8_5C5E_5B92_9359,
+        0xBFEA_2C16_B010_E385,
+        0x3FE4_A5E6_05FD_6450,
+        0x3F74_52FC_98B3_4E97,
+    };
+    const exp_cos = [_]u64{
+        0x3FEB_F098_901C_931A,
+        0xBFE4_0991_E398_DBFC,
+        0x3FE8_7272_0FC6_0D3D,
+        0x3FED_9757_4968_41F5,
+        0xBFE2_6990_22AD_C4C1,
+        0x3FE8_7272_0FC6_0D3D,
+        0xBFEF_FFE6_2ECF_AB75,
+    };
+    const exp_tan = [_]u64{
+        0xBFE1_DE00_0F44_3F50,
+        0xBFF3_EC3A_FB04_22DF,
+        0xBFEB_06FB_BE99_5394,
+        0xBFDA_5807_D6F7_6F7D,
+        0x3FF6_BE41_1F37_AC77,
+        0x3FEB_06FB_BE99_5394,
+        0xBF74_530C_FE72_9484,
+    };
+    var i: usize = 0;
+    while (i < xs.len) : (i += 1) {
+        const s = zig_rt_f64_sin(xs[i]);
+        const c = zig_rt_f64_cos(xs[i]);
+        const t = zig_rt_f64_tan(xs[i]);
+        try expect(s >= -1.0 and s <= 1.0);
+        try expect(c >= -1.0 and c <= 1.0);
+        try expect(ulpDiffF64(s, @as(f64, @bitCast(exp_sin[i]))) <= 2);
+        try expect(ulpDiffF64(c, @as(f64, @bitCast(exp_cos[i]))) <= 2);
+        try expect(ulpDiffF64(t, @as(f64, @bitCast(exp_tan[i]))) <= 2);
+    }
+}
+
+test "ZIG-R2-6-06: zig_rt_f128_to_f64 subnormal round-to-nearest-even" {
+    // 1. 2^-1075 * 1.5 -> 0x0000_0000_0000_0001
+    var v1: [2]u64 = .{ 0, (@as(u64, 0x3BCC) << 48) | (@as(u64, 1) << 47) };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0001), @as(u64, @bitCast(zig_rt_f128_to_f64(@intFromPtr(&v1)))));
+
+    // 2. 2^-1075 exact halfway tie -> 0 (even)
+    var v_tie0: [2]u64 = .{ 0, @as(u64, 0x3BCC) << 48 };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0000), @as(u64, @bitCast(zig_rt_f128_to_f64(@intFromPtr(&v_tie0)))));
+
+    // 3. 2^-1075 + 1 f128 ULP (sticky bit) -> 1
+    var v_stk: [2]u64 = .{ 1, @as(u64, 0x3BCC) << 48 };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0001), @as(u64, @bitCast(zig_rt_f128_to_f64(@intFromPtr(&v_stk)))));
+
+    // 4. 2^-1074 * 1.5 exact tie between 1 and 2 ULPs -> 0x0000_0000_0000_0002 (even)
+    var v2: [2]u64 = .{ 0, (@as(u64, 0x3BCD) << 48) | (@as(u64, 1) << 47) };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0002), @as(u64, @bitCast(zig_rt_f128_to_f64(@intFromPtr(&v2)))));
+
+    // 5. 0x3C00_FFFF_FFFF_FFFF_F800_0000_0000_0000 -> carries into min normal 0x0010_0000_0000_0000
+    var v3: [2]u64 = .{ 0xF800_0000_0000_0000, 0x3C00_FFFF_FFFF_FFFF };
+    try expectEqual(@as(u64, 0x0010_0000_0000_0000), @as(u64, @bitCast(zig_rt_f128_to_f64(@intFromPtr(&v3)))));
+
+    // 6. Negative -2^-1075 * 1.5 -> -DBL_TRUE_MIN (0x8000_0000_0000_0001)
+    var vneg: [2]u64 = .{ 0, 0x8000_0000_0000_0000 | (@as(u64, 0x3BCC) << 48) | (@as(u64, 1) << 47) };
+    try expectEqual(@as(u64, 0x8000_0000_0000_0001), @as(u64, @bitCast(zig_rt_f128_to_f64(@intFromPtr(&vneg)))));
+}
+
+test "ZIG-R2-6-07: zig_rt_f80_to_f64 subnormal round-to-nearest-even" {
+    // 1. 2^-1075 * 1.5 -> 0x0000_0000_0000_0001
+    var b1: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0xC0, 0xCC, 0x3B, 0, 0, 0, 0, 0, 0 };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0001), @as(u64, @bitCast(zig_rt_f80_to_f64(@intFromPtr(&b1)))));
+
+    // 2. 2^-1075 exact tie -> 0 (even)
+    var b_tie0: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0x80, 0xCC, 0x3B, 0, 0, 0, 0, 0, 0 };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0000), @as(u64, @bitCast(zig_rt_f80_to_f64(@intFromPtr(&b_tie0)))));
+
+    // 3. 2^-1074 * 1.5 exact tie -> 0x0000_0000_0000_0002 (even)
+    var b2: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0xC0, 0xCD, 0x3B, 0, 0, 0, 0, 0, 0 };
+    try expectEqual(@as(u64, 0x0000_0000_0000_0002), @as(u64, @bitCast(zig_rt_f80_to_f64(@intFromPtr(&b2)))));
+
+    // 4. 0x3C00_FFFF_FFFF_FFFF_FC00 -> carries into min normal 0x0010_0000_0000_0000
+    var b3: [16]u8 = .{ 0x00, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x3C, 0, 0, 0, 0, 0, 0 };
+    try expectEqual(@as(u64, 0x0010_0000_0000_0000), @as(u64, @bitCast(zig_rt_f80_to_f64(@intFromPtr(&b3)))));
+}
+
+test "ZIG-R2-6-08: non-owned FixedBufferAllocator non-tail free, reset, and reuse" {
+    var hdr_buf: [64]u8 = undefined;
+    var backing: [512]u8 = undefined;
+    const hdr = zig_rt_alloc_init_fixed(@intFromPtr(&hdr_buf), @intFromPtr(&backing), 512);
+    try expect(hdr != 0);
+
+    const a = zig_rt_alloc_raw(hdr, 32, 3);
+    const b = zig_rt_alloc_raw(hdr, 32, 3);
+    const c = zig_rt_alloc_raw(hdr, 32, 3);
+    try expect(a != 0 and b != 0 and c != 0);
+    try expectEqual(@as(u64, 3), zig_rt_alloc_live_count(hdr));
+
+    zig_rt_alloc_free(hdr, a, 32);
+    zig_rt_alloc_free(hdr, b, 32);
+    zig_rt_alloc_free(hdr, c, 32);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_live_count(hdr));
+
+    // Reset clears freed-pointer tracking so reused addresses are accepted cleanly
+    zig_rt_alloc_reset(hdr);
+    const a2 = zig_rt_alloc_raw(hdr, 32, 3);
+    const b2 = zig_rt_alloc_raw(hdr, 32, 3);
+    try expect(a2 != 0 and b2 != 0);
+    zig_rt_alloc_free(hdr, b2, 32);
+    zig_rt_alloc_free(hdr, a2, 32);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_live_count(hdr));
+    try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(hdr));
+}

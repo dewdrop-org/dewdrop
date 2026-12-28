@@ -433,6 +433,104 @@ pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
     region
 }
 
+local const ZRT_FBA_FREED_CAP: U32 = 256u32
+static mut ZRT_FBA_FREED_HDR: [USize; 256] = zeroed
+static mut ZRT_FBA_FREED_PTR: [USize; 256] = zeroed
+static mut ZRT_FBA_FREED_CURSOR: U32 = 0u32
+
+local fn zrt_fba_clear_hdr_unlocked(hdr: USize) -> Unit {
+    if hdr == 0usize { return; }
+    let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
+    let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
+    let esz = sizeof::<USize>();
+    var i = 0u32;
+    while i < ZRT_FBA_FREED_CAP {
+        invariant i <= ZRT_FBA_FREED_CAP
+        decreases ZRT_FBA_FREED_CAP - i
+        let off = usize_from_u32(i) * esz;
+        if unsafe { raw_read::<USize>(hb + off) } == hdr {
+            unsafe {
+                raw_write::<USize>(hb + off, 0usize);
+                raw_write::<USize>(pb + off, 0usize);
+            }
+        }
+        i = i + 1u32;
+    }
+}
+
+local fn zrt_fba_clear_range_unlocked(hdr: USize, start: USize, nbytes: U64) -> Unit {
+    if hdr == 0usize { return; }
+    let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
+    let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
+    let esz = sizeof::<USize>();
+    let start_u = zrt_u64_from_usize(start);
+    let max_u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+    let end_u = if nbytes <= max_u64 - start_u { start_u + nbytes } else { max_u64 };
+    var i = 0u32;
+    while i < ZRT_FBA_FREED_CAP {
+        invariant i <= ZRT_FBA_FREED_CAP
+        decreases ZRT_FBA_FREED_CAP - i
+        let off = usize_from_u32(i) * esz;
+        if unsafe { raw_read::<USize>(hb + off) } == hdr {
+            let p_u = zrt_u64_from_usize(unsafe { raw_read::<USize>(pb + off) });
+            if p_u == start_u || (p_u >= start_u && p_u < end_u) {
+                unsafe {
+                    raw_write::<USize>(hb + off, 0usize);
+                    raw_write::<USize>(pb + off, 0usize);
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+}
+
+local fn zrt_fba_is_freed_unlocked(hdr: USize, ptr: USize) -> Bool {
+    if hdr == 0usize || ptr == 0usize { return false; }
+    let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
+    let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
+    let esz = sizeof::<USize>();
+    var i = 0u32;
+    while i < ZRT_FBA_FREED_CAP {
+        invariant i <= ZRT_FBA_FREED_CAP
+        decreases ZRT_FBA_FREED_CAP - i
+        let off = usize_from_u32(i) * esz;
+        if unsafe { raw_read::<USize>(hb + off) } == hdr && unsafe { raw_read::<USize>(pb + off) } == ptr {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn zrt_fba_record_freed_unlocked(hdr: USize, ptr: USize) -> Unit {
+    if hdr == 0usize || ptr == 0usize { return; }
+    let hb = addr_of_mut(ZRT_FBA_FREED_HDR);
+    let pb = addr_of_mut(ZRT_FBA_FREED_PTR);
+    let esz = sizeof::<USize>();
+    var i = 0u32;
+    while i < ZRT_FBA_FREED_CAP {
+        invariant i <= ZRT_FBA_FREED_CAP
+        decreases ZRT_FBA_FREED_CAP - i
+        let off = usize_from_u32(i) * esz;
+        if unsafe { raw_read::<USize>(hb + off) } == 0usize {
+            unsafe {
+                raw_write::<USize>(hb + off, hdr);
+                raw_write::<USize>(pb + off, ptr);
+            }
+            return;
+        }
+        i = i + 1u32;
+    }
+    let cp = addr_of_mut(ZRT_FBA_FREED_CURSOR);
+    let idx = unsafe { raw_read::<U32>(cp) } % ZRT_FBA_FREED_CAP;
+    unsafe {
+        raw_write::<U32>(cp, idx + 1u32);
+        let off = usize_from_u32(idx) * esz;
+        raw_write::<USize>(hb + off, hdr);
+        raw_write::<USize>(pb + off, ptr);
+    }
+}
+
 // Initialize a `FixedBufferAllocator` header backed strictly by caller's `[buf_ptr, buf_ptr + buf_len)`.
 pub fn zig_rt_alloc_init_fixed(hdr: USize, buf_ptr: USize, buf_len: U64) -> USize {
     if hdr == 0usize {
@@ -440,6 +538,7 @@ pub fn zig_rt_alloc_init_fixed(hdr: USize, buf_ptr: USize, buf_len: U64) -> USiz
         return 0usize;
     }
     zrt_alloc_lock();
+    zrt_fba_clear_hdr_unlocked(hdr);
     zrt_write_hdr(hdr, buf_ptr, buf_len, 0u64);
     zrt_alloc_unlock();
     hdr
@@ -519,6 +618,9 @@ local fn zig_rt_alloc_raw_unlocked(alloc_hdr: USize, nbytes: U64, log2_align: U3
         raw_write::<U64>(alloc_hdr + 40usize, live_b + nbytes);
         raw_write::<USize>(alloc_hdr + 48usize, ptr);
         raw_write::<USize>(alloc_hdr + 56usize, zrt_usize_from_u64(cur));
+    }
+    if !is_owned {
+        zrt_fba_clear_range_unlocked(alloc_hdr, ptr, nbytes);
     }
     ptr
 }
@@ -663,11 +765,12 @@ pub fn zig_rt_alloc_free(alloc_hdr: USize, ptr: USize, old_len: U64) -> Unit {
         zrt_alloc_unlock();
         return;
     }
-    if live_a == 0u64 || (last_ptr == 0usize && ptr == last_prev) {
+    if live_a == 0u64 || zrt_fba_is_freed_unlocked(alloc_hdr, ptr) || (last_ptr == 0usize && ptr == last_prev) {
         zrt_alloc_unlock();
         zrt_trap();
         return;
     }
+    zrt_fba_record_freed_unlocked(alloc_hdr, ptr);
     unsafe {
         raw_write::<U64>(alloc_hdr + 32usize, live_a - 1u64);
         raw_write::<U64>(alloc_hdr + 40usize, if live_b >= old_len { live_b - old_len } else { 0u64 });
@@ -706,6 +809,8 @@ pub fn zig_rt_alloc_reset(alloc_hdr: USize) -> Unit {
             raw_write::<USize>(alloc_hdr + 16usize, zrt_usize_from_u64(first_cap));
             raw_write::<U64>(alloc_hdr + 80usize, init_next);
         }
+    } else {
+        zrt_fba_clear_hdr_unlocked(alloc_hdr);
     }
     unsafe {
         raw_write::<USize>(alloc_hdr + 8usize, 0usize);
@@ -731,6 +836,8 @@ pub fn zig_rt_alloc_destroy(alloc_hdr: USize) -> U64 {
         zrt_release_extra_chunks_unlocked(alloc_hdr);
         let first_cap = unsafe { raw_read::<U64>(alloc_hdr + 64usize) };
         zrt_region_release_unlocked(alloc_hdr, first_cap + ZRT_OWNED_HDR_BYTES);
+    } else {
+        zrt_fba_clear_hdr_unlocked(alloc_hdr);
     }
     zrt_alloc_unlock();
     live_a
@@ -1376,37 +1483,241 @@ local fn zrt_cos_poly_dd(r_hi: F64, r_lo: F64) -> F64 {
     t + (((1.0 - t) - hz) + r2 * r2 * p - r_hi * r_lo)
 }
 
-pub fn zig_rt_f64_sin(x: F64) -> F64 {
-    if !zrt_f64_is_finite(x) { return zrt_f64_nan(); }
-    if x == 0.0 { return x; }
-    let shift = 6755399441055744.0;
-    let z = x * 0.63661977236758134308 + shift;
-    let q = u32_low(reinterpret::<U64>(z)) & 3u32;
+// Exact 56-limb (1344-bit) representation of 2/pi in base 2^24 for Payne-Hanek range reduction.
+local fn zrt_two_over_pi(idx: U32) -> U32 {
+    match idx {
+        0u32 => 0xA2F983u32;  1u32 => 0x6E4E44u32;  2u32 => 0x1529FCu32;  3u32 => 0x2757D1u32
+        4u32 => 0xF534DDu32;  5u32 => 0xC0DB62u32;  6u32 => 0x95993Cu32;  7u32 => 0x439041u32
+        8u32 => 0xFE5163u32;  9u32 => 0xABDEBBu32; 10u32 => 0xC561B7u32; 11u32 => 0x246E3Au32
+       12u32 => 0x424DD2u32; 13u32 => 0xE00649u32; 14u32 => 0x2EEA09u32; 15u32 => 0xD1921Cu32
+       16u32 => 0xFE1DEBu32; 17u32 => 0x1CB129u32; 18u32 => 0xA73EE8u32; 19u32 => 0x8235F5u32
+       20u32 => 0x2EBB44u32; 21u32 => 0x84E99Cu32; 22u32 => 0x7026B4u32; 23u32 => 0x5F7E41u32
+       24u32 => 0x3991D6u32; 25u32 => 0x398353u32; 26u32 => 0x39F49Cu32; 27u32 => 0x845F8Bu32
+       28u32 => 0xBDF928u32; 29u32 => 0x3B1FF8u32; 30u32 => 0x97FFDEu32; 31u32 => 0x05980Fu32
+       32u32 => 0xEF2F11u32; 33u32 => 0x8B5A0Au32; 34u32 => 0x6D1F6Du32; 35u32 => 0x367ECFu32
+       36u32 => 0x27CB09u32; 37u32 => 0xB74F46u32; 38u32 => 0x3F669Eu32; 39u32 => 0x5FEA2Du32
+       40u32 => 0x7527BAu32; 41u32 => 0xC7EBE5u32; 42u32 => 0xF17B3Du32; 43u32 => 0x0739F7u32
+       44u32 => 0x8A5292u32; 45u32 => 0xEA6BFBu32; 46u32 => 0x5FB11Fu32; 47u32 => 0x8D5D08u32
+       48u32 => 0x560330u32; 49u32 => 0x46FC7Bu32; 50u32 => 0x6BABF0u32; 51u32 => 0xCFBC20u32
+       52u32 => 0x9AF436u32; 53u32 => 0x1DA9E3u32; 54u32 => 0x91615Eu32; 55u32 => 0xE61B08u32
+        _ => 0u32
+    }
+}
+
+local fn zrt_f64_two_prod(a: F64, b: F64, lo_out: USize) -> F64 {
+    let p = a * b;
+    let c = 134217729.0; // 2^27 + 1 (Veltkamp split)
+    let ta = c * a;
+    let ah = ta - (ta - a);
+    let al = a - ah;
+    let tb = c * b;
+    let bh = tb - (tb - b);
+    let bl = b - bh;
+    let err = (((ah * bh - p) + ah * bl) + al * bh) + al * bl;
+    unsafe { raw_write::<F64>(lo_out, err); }
+    p
+}
+
+// Payne-Hanek reduction of non-negative finite normal `ax` modulo pi/2.
+// Writes reduced angle `(r_hi, r_lo)` in `[-pi/4, pi/4]` and returns quadrant `q` in `[0, 3]`.
+local fn zrt_rem_pio2_large(ax: F64, r_hi_out: USize, r_lo_out: USize) -> U32 {
+    returns(q => q <= 3u32)
+    let bits = reinterpret::<U64>(ax);
+    let exp_biased = u32_low((bits >> 52u64) & 2047u64);
+    let mant = (bits & 0x000F_FFFF_FFFF_FFFFu64) | 0x0010_0000_0000_0000u64;
+    let e = reinterpret::<I32>(exp_biased) - 1075i32;
+
+    var j_int: I32 = e / 24i32;
+    var s_i: I32 = e - j_int * 24i32;
+    if s_i < 0i32 {
+        j_int = j_int - 1i32;
+        s_i = s_i + 24i32;
+    }
+    let s = reinterpret::<U32>(s_i);
+
+    let m0 = mant & 0xFFFFFFu64;
+    let m1 = (mant >> 24u64) & 0xFFFFFFu64;
+    let m2 = mant >> 48u64;
+
+    var acc_buf: [U64; 13] = zeroed;
+    let acc_p = addr_of_mut(acc_buf);
+    var r = 0u32;
+    while r < 13u32 {
+        invariant r <= 13u32
+        decreases 13u32 - r
+        var sum = 0u64;
+        let jb = reinterpret::<I32>(r) + j_int - 1i32;
+        if jb >= 0i32 && jb < 56i32 {
+            sum = sum + m0 * u64_from_u32(zrt_two_over_pi(reinterpret::<U32>(jb)));
+        }
+        let jb1 = jb + 1i32;
+        if jb1 >= 0i32 && jb1 < 56i32 {
+            sum = sum + m1 * u64_from_u32(zrt_two_over_pi(reinterpret::<U32>(jb1)));
+        }
+        let jb2 = jb + 2i32;
+        if jb2 >= 0i32 && jb2 < 56i32 {
+            sum = sum + m2 * u64_from_u32(zrt_two_over_pi(reinterpret::<U32>(jb2)));
+        }
+        unsafe { raw_write::<U64>(acc_p + usize_from_u32(r) * 8usize, sum); }
+        r = r + 1u32;
+    }
+
+    var out_buf: [U32; 13] = zeroed;
+    let out_p = addr_of_mut(out_buf);
+    var carry = 0u64;
+    var ri = 13u32;
+    while ri > 0u32 {
+        invariant ri <= 13u32
+        decreases ri
+        ri = ri - 1u32;
+        let v = unsafe { raw_read::<U64>(acc_p + usize_from_u32(ri) * 8usize) } + carry;
+        unsafe { raw_write::<U32>(out_p + usize_from_u32(ri) * 4usize, u32_low(v & 0xFFFFFFu64)); }
+        carry = v >> 24u64;
+    }
+
+    if s > 0u32 {
+        let rs = 24u32 - s;
+        var si = 0u32;
+        while si < 12u32 {
+            invariant si <= 12u32
+            decreases 12u32 - si
+            let cur = unsafe { raw_read::<U32>(out_p + usize_from_u32(si) * 4usize) };
+            let nxt = unsafe { raw_read::<U32>(out_p + usize_from_u32(si + 1u32) * 4usize) };
+            let shv = ((cur << s) | (nxt >> rs)) & 0xFFFFFFu32;
+            unsafe { raw_write::<U32>(out_p + usize_from_u32(si) * 4usize, shv); }
+            si = si + 1u32;
+        }
+        let last = unsafe { raw_read::<U32>(out_p + 48usize) };
+        unsafe { raw_write::<U32>(out_p + 48usize, (last << s) & 0xFFFFFFu32); }
+    }
+
+    var q = unsafe { raw_read::<U32>(out_p) } & 3u32;
+    var neg_f = false;
+    let frac0 = unsafe { raw_read::<U32>(out_p + 4usize) };
+    if frac0 >= 0x800000u32 {
+        q = (q + 1u32) & 3u32;
+        neg_f = true;
+        var nc = 1u32;
+        var ni = 10u32;
+        while ni >= 1u32 {
+            invariant ni <= 10u32
+            decreases ni
+            let fv = unsafe { raw_read::<U32>(out_p + usize_from_u32(ni) * 4usize) };
+            let nv = (0xFFFFFFu32 - fv) + nc;
+            unsafe { raw_write::<U32>(out_p + usize_from_u32(ni) * 4usize, nv & 0xFFFFFFu32); }
+            nc = nv >> 24u32;
+            ni = ni - 1u32;
+        }
+    }
+
+    var first = 1u32;
+    while first <= 10u32 && unsafe { raw_read::<U32>(out_p + usize_from_u32(first) * 4usize) } == 0u32 {
+        invariant first <= 11u32
+        decreases 11u32 - first
+        first = first + 1u32;
+    }
+    if first > 10u32 {
+        unsafe {
+            raw_write::<F64>(r_hi_out, 0.0);
+            raw_write::<F64>(r_lo_out, 0.0);
+        }
+        prove q <= 3u32
+        return q;
+    }
+
+    var fh = zrt_f64_from_u32(unsafe { raw_read::<U32>(out_p + usize_from_u32(first) * 4usize) });
+    var fl = 0.0;
+    var k = 1u32;
+    while k <= 4u32 && first + k <= 10u32 {
+        invariant k <= 5u32
+        decreases 5u32 - k
+        let lv = unsafe { raw_read::<U32>(out_p + usize_from_u32(first + k) * 4usize) };
+        let tk = zrt_f64_from_u32(lv) * zrt_f64_pow2_i32(0i32 - reinterpret::<I32>(k * 24u32));
+        let sm = fh + tk;
+        let bb = sm - fh;
+        fl = fl + ((fh - (sm - bb)) + (tk - bb));
+        fh = sm;
+        k = k + 1u32;
+    }
+    let sn = fh + fl;
+    let fln = fl - (sn - fh);
+    let sc = zrt_f64_pow2_i32(0i32 - reinterpret::<I32>(first * 24u32));
+    let f_hi = sn * sc;
+    let f_lo = fln * sc;
+
+    let pio2_hi = reinterpret::<F64>(0x3FF921FB54442D18u64);
+    let pio2_lo = reinterpret::<F64>(0x3C91A62633145C07u64);
+    var p_hi = 0.0;
+    var p_lo = 0.0;
+    let afh = reinterpret::<F64>(reinterpret::<U64>(f_hi) & 0x7FFF_FFFF_FFFF_FFFFu64);
+    if afh >= zrt_f64_pow2_i32(-900i32) {
+        p_hi = zrt_f64_two_prod(f_hi, pio2_hi, addr_of_mut(p_lo));
+    } else {
+        p_hi = f_hi * pio2_hi;
+        p_lo = 0.0;
+    }
+    let p_lo2 = p_lo + (f_hi * pio2_lo + f_lo * pio2_hi);
+    var r_hi = p_hi + p_lo2;
+    var r_lo = p_lo2 - (r_hi - p_hi);
+    if neg_f {
+        r_hi = 0.0 - r_hi;
+        r_lo = 0.0 - r_lo;
+    }
+    unsafe {
+        raw_write::<F64>(r_hi_out, r_hi);
+        raw_write::<F64>(r_lo_out, r_lo);
+    }
     prove q <= 3u32
+    q
+}
+
+local fn zrt_f64_rem_pio2(ax: F64, r_hi_out: USize, r_lo_out: USize) -> U32 {
+    returns(q => q <= 3u32)
+    let exp_biased = u32_low((reinterpret::<U64>(ax) >> 52u64) & 2047u64);
+    if exp_biased >= 1042u32 {
+        return zrt_rem_pio2_large(ax, r_hi_out, r_lo_out);
+    }
+    let shift = 6755399441055744.0;
+    let z = ax * 0.63661977236758134308 + shift;
+    let q = u32_low(reinterpret::<U64>(z)) & 3u32;
     let qf = z - shift;
-    let t1 = x - qf * 1.57079632673412561417;
+    let t1 = ax - qf * 1.57079632673412561417;
     let w = qf * 6.07710050630396597660e-11;
     let r_hi = t1 - w;
     let r_lo = ((t1 - r_hi) - w) - qf * 2.02226624879595063154e-21;
-    match q {
+    unsafe {
+        raw_write::<F64>(r_hi_out, r_hi);
+        raw_write::<F64>(r_lo_out, r_lo);
+    }
+    prove q <= 3u32
+    q
+}
+
+pub fn zig_rt_f64_sin(x: F64) -> F64 {
+    if !zrt_f64_is_finite(x) { return zrt_f64_nan(); }
+    if x == 0.0 { return x; }
+    let neg = (reinterpret::<U64>(x) >> 63u64) != 0u64;
+    let ax = reinterpret::<F64>(reinterpret::<U64>(x) & 0x7FFF_FFFF_FFFF_FFFFu64);
+    var r_hi = 0.0;
+    var r_lo = 0.0;
+    let q = zrt_f64_rem_pio2(ax, addr_of_mut(r_hi), addr_of_mut(r_lo));
+    prove q <= 3u32
+    let mag = match q {
         0u32 => zrt_sin_poly_dd(r_hi, r_lo)
         1u32 => zrt_cos_poly_dd(r_hi, r_lo)
         2u32 => 0.0 - zrt_sin_poly_dd(r_hi, r_lo)
         _ => 0.0 - zrt_cos_poly_dd(r_hi, r_lo)
-    }
+    };
+    if neg { 0.0 - mag } else { mag }
 }
 
 pub fn zig_rt_f64_cos(x: F64) -> F64 {
     if !zrt_f64_is_finite(x) { return zrt_f64_nan(); }
-    let shift = 6755399441055744.0;
-    let z = x * 0.63661977236758134308 + shift;
-    let q = u32_low(reinterpret::<U64>(z)) & 3u32;
+    let ax = reinterpret::<F64>(reinterpret::<U64>(x) & 0x7FFF_FFFF_FFFF_FFFFu64);
+    var r_hi = 0.0;
+    var r_lo = 0.0;
+    let q = zrt_f64_rem_pio2(ax, addr_of_mut(r_hi), addr_of_mut(r_lo));
     prove q <= 3u32
-    let qf = z - shift;
-    let t1 = x - qf * 1.57079632673412561417;
-    let w = qf * 6.07710050630396597660e-11;
-    let r_hi = t1 - w;
-    let r_lo = ((t1 - r_hi) - w) - qf * 2.02226624879595063154e-21;
     match q {
         0u32 => zrt_cos_poly_dd(r_hi, r_lo)
         1u32 => 0.0 - zrt_sin_poly_dd(r_hi, r_lo)
@@ -1418,18 +1729,16 @@ pub fn zig_rt_f64_cos(x: F64) -> F64 {
 pub fn zig_rt_f64_tan(x: F64) -> F64 {
     if !zrt_f64_is_finite(x) { return zrt_f64_nan(); }
     if x == 0.0 { return x; }
-    let shift = 6755399441055744.0;
-    let z = x * 0.63661977236758134308 + shift;
-    let q = u32_low(reinterpret::<U64>(z)) & 3u32;
+    let neg = (reinterpret::<U64>(x) >> 63u64) != 0u64;
+    let ax = reinterpret::<F64>(reinterpret::<U64>(x) & 0x7FFF_FFFF_FFFF_FFFFu64);
+    var r_hi = 0.0;
+    var r_lo = 0.0;
+    let q = zrt_f64_rem_pio2(ax, addr_of_mut(r_hi), addr_of_mut(r_lo));
     prove q <= 3u32
-    let qf = z - shift;
-    let t1 = x - qf * 1.57079632673412561417;
-    let w = qf * 6.07710050630396597660e-11;
-    let r_hi = t1 - w;
-    let r_lo = ((t1 - r_hi) - w) - qf * 2.02226624879595063154e-21;
     let s = zrt_sin_poly_dd(r_hi, r_lo);
     let c = zrt_cos_poly_dd(r_hi, r_lo);
-    if (q & 1u32) == 0u32 { s / c } else { (0.0 - c) / s }
+    let mag = if (q & 1u32) == 0u32 { s / c } else { (0.0 - c) / s };
+    if neg { 0.0 - mag } else { mag }
 }
 
 // IEEE-754 binary16 (in low 16 bits of U32) -> binary64 conversion.
@@ -2429,7 +2738,14 @@ pub fn zig_rt_f128_to_f64(src: USize) -> F64 {
     let sig = 0x0010_0000_0000_0000u64 | mant52;
     let sh = reinterpret::<U32>(-1022i32 - e);
     if sh >= 54u32 { return reinterpret::<F64>(sign); }
-    let dm = sig >> u64_from_u32(sh);
+    let sh64 = u64_from_u32(sh);
+    var dm = sig >> sh64;
+    let rem = sig & ((1u64 << sh64) - 1u64);
+    let half = 1u64 << (sh64 - 1u64);
+    let sticky = rem60 != 0u64;
+    if rem > half || (rem == half && (sticky || (dm & 1u64) != 0u64)) {
+        dm = dm + 1u64;
+    }
     reinterpret::<F64>(sign | dm)
 }
 
@@ -2502,7 +2818,17 @@ pub fn zig_rt_f80_to_f64(src: USize) -> F64 {
         }
         return reinterpret::<F64>(sign | (u64_from_u32(fexp) << 52u64) | (mant52 & 0x000F_FFFF_FFFF_FFFFu64));
     }
-    let dm = (0x0010_0000_0000_0000u64 | mant52) >> u64_from_u32(reinterpret::<U32>(-1022i32 - e));
+    let sig53 = 0x0010_0000_0000_0000u64 | mant52;
+    let sh = reinterpret::<U32>(-1022i32 - e);
+    if sh >= 54u32 { return reinterpret::<F64>(sign); }
+    let sh64 = u64_from_u32(sh);
+    var dm = sig53 >> sh64;
+    let rem = sig53 & ((1u64 << sh64) - 1u64);
+    let half = 1u64 << (sh64 - 1u64);
+    let sticky = rem11 != 0u64;
+    if rem > half || (rem == half && (sticky || (dm & 1u64) != 0u64)) {
+        dm = dm + 1u64;
+    }
     reinterpret::<F64>(sign | dm)
 }
 
