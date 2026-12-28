@@ -134,7 +134,7 @@ fn test_vec_string_box_map() -> bool {
     let b = Box::new(Pair { a: 11, b: 31 });
     if b.a + b.b != 42 { return false; }
     let raw = Box::into_raw(b);
-    let b2 = Box::from_raw(raw);
+    let b2 = unsafe { Box::from_raw(raw) };
     if (*b2).a != 11 || (*b2).b != 31 { return false; }
 
     // 4. `HashMap<K, V>` (with > 20 entries to exercise automatic table growth!)
@@ -170,7 +170,7 @@ fn test_core_mem_ptr() -> bool {
     let taken = core::mem::take(&mut a);
     if taken != 99 || a != 0 { return false; }
 
-    let bits: u64 = core::mem::transmute::<f64, u64>(1.0f64);
+    let bits: u64 = unsafe { core::mem::transmute::<f64, u64>(1.0f64) };
     if bits != 0x3FF0_0000_0000_0000u64 { return false; }
 
     // `core::ptr::{read, write, copy, copy_nonoverlapping, null}`

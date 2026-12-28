@@ -138,16 +138,115 @@ def verify_ir_dump_opcodes(compiler: str):
 
 
 def verify_negative_borrow_fixture(compiler: str, path: str):
+    inputs = ["stdlib/rust_rt.dew", path] if "Box::" in Path(ROOT / path).read_text() else [path]
     res = subprocess.run(
-        [compiler, "--target", "x86_64", "--os", "linux", path],
+        [compiler, "--target", "x86_64", "--os", "linux", *inputs],
         cwd=ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         timeout=30,
     )
     if res.returncode == 0:
-        raise RuntimeError(f"negative borrow-checker fixture unexpectedly succeeded: {path}")
-    print(f"  [ok] negative borrow-check rejected: {Path(path).name} (exit {res.returncode})")
+        raise RuntimeError(f"negative borrow/unsafe fixture unexpectedly succeeded: {path}")
+    print(f"  [ok] negative borrow/unsafe rejected: {Path(path).name} (exit {res.returncode})")
+
+
+def verify_runtime_trap_fixture(compiler: str, dewlink: str, path: str, tmp: Path):
+    name = Path(path).stem
+    inputs = ["stdlib/rust_rt.dew", path]
+    obj = tmp / f"{name}.o"
+    exe = tmp / name
+    with open(obj, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", *inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"trap fixture compile failed ({name}): {res.stderr.decode(errors='replace')}")
+    run([dewlink, "-o", str(exe), str(obj)])
+    r_nat = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, timeout=15)
+    if r_nat.returncode != 70:
+        raise RuntimeError(f"trap fixture {name} expected native exit 70, got {r_nat.returncode}")
+
+    # Also verify Wasm32-WASI deterministically traps (non-zero exit)
+    wasm_raw = tmp / f"{name}_raw.wasm"
+    wasm_linked = tmp / f"{name}_linked.wasm"
+    with open(wasm_raw, "wb") as f:
+        res_w = subprocess.run(
+            [compiler, "--verify-ir", "--opt=release", "--target", "wasm32-wasi", *inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res_w.returncode != 0:
+        raise RuntimeError(f"trap fixture wasm compile failed ({name}): {res_w.stderr.decode(errors='replace')}")
+    run(
+        [
+            str(ROOT / "scripts" / "dew-python"),
+            str(ROOT / "scripts" / "link_wasm.py"),
+            "--runtime-dew",
+            compiler,
+            str(wasm_raw),
+            str(wasm_linked),
+        ]
+    )
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi trap verification")
+    r_wasm = subprocess.run([wasmtime, str(wasm_linked)], cwd=ROOT, capture_output=True, timeout=15)
+    if r_wasm.returncode == 0:
+        raise RuntimeError(f"trap fixture {name} unexpectedly succeeded on wasm32-wasi (exit 0)")
+    print(f"  [ok] runtime trap verified: {Path(path).name} (x86_64 exit 70 + wasm32-wasi trap)")
+
+
+def verify_rust_unit_tests(compiler: str, dewlink: str, tmp: Path):
+    inputs = ["stdlib/rust_rt.dew", "fixtures/rust/rust_unit_tests.rs"]
+    obj = tmp / "rust_unit_tests.o"
+    exe = tmp / "rust_unit_tests"
+    with open(obj, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--test", "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", *inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"rust_unit_tests --test x86_64 compile failed: {res.stderr.decode(errors='replace')}")
+    run([dewlink, "-o", str(exe), str(obj)])
+    run([str(exe)], timeout=15)
+
+    wasm_raw = tmp / "rust_unit_tests_raw.wasm"
+    wasm_linked = tmp / "rust_unit_tests_linked.wasm"
+    with open(wasm_raw, "wb") as f:
+        res_w = subprocess.run(
+            [compiler, "--test", "--verify-ir", "--opt=release", "--target", "wasm32-wasi", *inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res_w.returncode != 0:
+        raise RuntimeError(f"rust_unit_tests --test wasm compile failed: {res_w.stderr.decode(errors='replace')}")
+    run(
+        [
+            str(ROOT / "scripts" / "dew-python"),
+            str(ROOT / "scripts" / "link_wasm.py"),
+            "--runtime-dew",
+            compiler,
+            str(wasm_raw),
+            str(wasm_linked),
+        ]
+    )
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+    run([wasmtime, str(wasm_linked)], timeout=15)
+    print("  [ok] rust_unit_tests (--test #[test] + #[cfg(test)]): x86_64 (run) + wasm32-wasi (run)")
 
 
 def verify_cargo_6lang_interop(dew_cli: str, compiler: str, tmp: Path):
@@ -300,6 +399,7 @@ def main() -> int:
         ("rust_patterns_macros", ["fixtures/rust/rust_patterns_macros.rs"]),
         ("rust_traits_generics", ["fixtures/rust/rust_traits_generics.rs"]),
         ("rust_closures_iter_std", ["stdlib/rust_rt.dew", "fixtures/rust/rust_closures_iter_std.rs"]),
+        ("rust_borrow_deep_ok", ["stdlib/rust_rt.dew", "fixtures/rust/rust_borrow_deep_ok.rs"]),
         (
             "interop_6lang_repr_rust",
             [
@@ -319,14 +419,32 @@ def main() -> int:
         "fixtures/rust/neg_shared_mut_conflict.rs",
         "fixtures/rust/neg_assign_borrowed.rs",
         "fixtures/rust/neg_escape_local.rs",
+        "fixtures/rust/neg_overlap_field_mut.rs",
+        "fixtures/rust/neg_partial_move_whole.rs",
+        "fixtures/rust/neg_loop_move_no_reinit.rs",
+        "fixtures/rust/neg_escape_struct_ref.rs",
+        "fixtures/rust/neg_unsafe_raw_deref.rs",
+        "fixtures/rust/neg_unsafe_static_mut.rs",
+    ]
+
+    trap_fixtures = [
+        "fixtures/rust/trap_slice_oob.rs",
+        "fixtures/rust/trap_vec_oob.rs",
+        "fixtures/rust/trap_none_unwrap.rs",
+        "fixtures/rust/trap_err_unwrap.rs",
+        "fixtures/rust/trap_assert_fail.rs",
+        "fixtures/rust/trap_div_zero.rs",
     ]
 
     with tempfile.TemporaryDirectory(prefix="dew_check_rust_") as td:
         tmp = Path(td)
         for name, inputs in fixtures:
             verify_rust_fixture(args.compiler, args.dewlink, name, inputs, tmp)
+        verify_rust_unit_tests(args.compiler, args.dewlink, tmp)
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
         verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
+        for tf in trap_fixtures:
+            verify_runtime_trap_fixture(args.compiler, args.dewlink, tf, tmp)
 
     for nf in neg_fixtures:
         verify_negative_borrow_fixture(args.compiler, nf)

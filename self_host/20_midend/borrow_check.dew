@@ -85,12 +85,57 @@ local fn bc_clear_moved(moved: Words, al: U32, off: U32, len: U32) -> Unit {
     while i <= n && n - i >= BC_MOVE_STRIDE {
         invariant i <= n
         decreases n - i
-        if moved[i + BC_MOVE_ALLOCA] == al &&
-            bc_ranges_overlap(moved[i + BC_MOVE_OFF], moved[i + BC_MOVE_LEN], off, len) {
-            moved[i + BC_MOVE_ALLOCA] = 0u32;
+        if moved[i + BC_MOVE_ALLOCA] == al {
+            let m_off = moved[i + BC_MOVE_OFF];
+            let m_len = moved[i + BC_MOVE_LEN];
+            if len == 0u32 {
+                moved[i + BC_MOVE_ALLOCA] = 0u32;
+            } else if m_len != 0u32 && bc_ranges_overlap(m_off, m_len, off, len) {
+                let m_end = m_off + m_len;
+                let r_end = off + len;
+                let has_pre = off > m_off;
+                let has_suf = r_end < m_end;
+                if !has_pre && !has_suf {
+                    moved[i + BC_MOVE_ALLOCA] = 0u32;
+                } else if has_pre && !has_suf {
+                    moved[i + BC_MOVE_LEN] = off - m_off;
+                } else if !has_pre && has_suf {
+                    moved[i + BC_MOVE_OFF] = r_end;
+                    moved[i + BC_MOVE_LEN] = m_end - r_end;
+                } else {
+                    moved[i + BC_MOVE_LEN] = off - m_off;
+                    moved.push(al);
+                    moved.push(r_end);
+                    moved.push(m_end - r_end);
+                }
+            }
         }
         i = i + BC_MOVE_STRIDE;
     }
+}
+
+local fn bc_has_any_moved(moved: Words) -> Bool {
+    let n = moved.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_MOVE_STRIDE {
+        invariant i <= n
+        decreases n - i
+        if moved[i + BC_MOVE_ALLOCA] != 0u32 { return true; }
+        i = i + BC_MOVE_STRIDE;
+    }
+    false
+}
+
+local fn bc_loan_already_active(active: Words, lid: U32) -> Bool {
+    let n = active.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_LOAN_STRIDE {
+        invariant i <= n
+        decreases n - i
+        if active[i + BC_LOAN_ID] == lid { return true; }
+        i = i + BC_LOAN_STRIDE;
+    }
+    false
 }
 
 local fn bc_push_moved(moved: Words, al: U32, off: U32, len: U32) -> Unit {
@@ -134,8 +179,9 @@ local fn bc_check_active_conflict(
         invariant i <= n
         decreases n - i
         let end_id = active[i + BC_LOAN_END];
-        if end_id >= cur_id && active[i + BC_LOAN_ALLOCA] == al {
-            let act_lid = active[i + BC_LOAN_ID];
+        let start_id = active[i + BC_LOAN_ID];
+        if start_id <= cur_id && end_id >= cur_id && active[i + BC_LOAN_ALLOCA] == al {
+            let act_lid = start_id;
             if !bc_is_loan_or_ancestor(loan_parent, allow_loan, act_lid) &&
                 bc_ranges_overlap(active[i + BC_LOAN_OFF], active[i + BC_LOAN_LEN], off, len) {
                 let act_mut = (active[i + BC_LOAN_FLAGS] & BORROW_FLAG_MUT) != 0u32;
@@ -164,7 +210,8 @@ local fn bc_any_active_loan(
     while i <= n && n - i >= BC_LOAN_STRIDE {
         invariant i <= n
         decreases n - i
-        if active[i + BC_LOAN_END] >= cur_id &&
+        if active[i + BC_LOAN_ID] <= cur_id &&
+            active[i + BC_LOAN_END] >= cur_id &&
             active[i + BC_LOAN_ALLOCA] == al &&
             !bc_is_loan_or_ancestor(loan_parent, allow_loan, active[i + BC_LOAN_ID]) &&
             bc_ranges_overlap(active[i + BC_LOAN_OFF], active[i + BC_LOAN_LEN], off, len) {
@@ -200,18 +247,24 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
     let loan_end_buf: Array<U32> = [];
     let loan_parent_buf: Array<U32> = [];
     let slot_loan_buf: Array<U32> = [];
+    let slot_local_ref_buf: Array<U32> = [];
+    let is_param_ptr_buf: Array<U32> = [];
     let root_al = &root_al_buf;
     let place_off = &place_off_buf;
     let loan_src = &loan_src_buf;
     let loan_end = &loan_end_buf;
     let loan_parent = &loan_parent_buf;
     let slot_loan = &slot_loan_buf;
+    let slot_local_ref = &slot_local_ref_buf;
+    let is_param_ptr = &is_param_ptr_buf;
     let _ = append_zero_words(root_al, n_nodes);
     let _ = append_zero_words(place_off, n_nodes);
     let _ = append_zero_words(loan_src, n_nodes);
     let _ = append_zero_words(loan_end, n_nodes);
     let _ = append_zero_words(loan_parent, n_nodes);
     let _ = append_zero_words(slot_loan, n_nodes);
+    let _ = append_zero_words(slot_local_ref, n_nodes);
+    let _ = append_zero_words(is_param_ptr, n_nodes);
 
     // Pass 1: Place provenance, local ref-slot propagation & local-alloca escape detection
     id = TAPE_FIRST_NODE;
@@ -221,40 +274,114 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         let op = (&tape.items[id]).kind.raw();
         let p1 = (&tape.items[id]).prop_1;
         let p2 = (&tape.items[id]).prop_2;
-        if op == OP_STACK_ALLOCA {
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            is_param_ptr[id] = 1u32;
+        } else if op == OP_STACK_ALLOCA {
             root_al[id] = id;
             place_off[id] = 0u32;
         } else if op == OP_MEM_STORE {
-            if p1 >= TAPE_FIRST_NODE && p1 < id && root_al[p1] == p1 && place_off[p1] == 0u32 {
-                slot_loan[p1] = if p2 >= TAPE_FIRST_NODE && p2 < id { loan_src[p2] } else { 0u32 };
+            let p2_lid = if p2 >= TAPE_FIRST_NODE && p2 < id {
+                let l2 = loan_src[p2];
+                if l2 != 0u32 && root_al[l2] != 0u32 { l2 } else { slot_local_ref[p2] }
+            } else { 0u32 };
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                if root_al[p1] == p1 && place_off[p1] == 0u32 {
+                    slot_loan[p1] = if p2 >= TAPE_FIRST_NODE && p2 < id { loan_src[p2] } else { 0u32 };
+                    if p2 >= TAPE_FIRST_NODE && p2 < id && is_param_ptr[p2] != 0u32 {
+                        is_param_ptr[p1] = 2u32;
+                    }
+                }
+                if p2_lid != 0u32 {
+                    if root_al[p1] != 0u32 {
+                        slot_local_ref[root_al[p1]] = p2_lid;
+                    } else if is_param_ptr[p1] == 1u32 {
+                        // Storing a reference to a local alloca into sret or an `&mut` out-param!
+                        return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[p2_lid]).prop_3);
+                    }
+                }
+            }
+        } else if op == OP_MEM_BULK && (p1 == 0u32 || p1 == 1u32) {
+            if p2 >= TAPE_FIRST_NODE && p2 < id && (&tape.items[p2]).kind.raw() == OP_ARG_LINK {
+                let dst = (&tape.items[p2]).prop_1;
+                let l2 = (&tape.items[p2]).prop_2;
+                if l2 >= TAPE_FIRST_NODE && l2 < id && (&tape.items[l2]).kind.raw() == OP_ARG_LINK {
+                    let src = (&tape.items[l2]).prop_1;
+                    let src_lid = if src >= TAPE_FIRST_NODE && src < id {
+                        if slot_local_ref[src] != 0u32 { slot_local_ref[src] }
+                        else if root_al[src] != 0u32 { slot_local_ref[root_al[src]] }
+                        else { 0u32 }
+                    } else { 0u32 };
+                    if src_lid != 0u32 && dst >= TAPE_FIRST_NODE && dst < id {
+                        if root_al[dst] != 0u32 {
+                            slot_local_ref[root_al[dst]] = src_lid;
+                        } else if is_param_ptr[dst] == 1u32 {
+                            return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[src_lid]).prop_3);
+                        }
+                    }
+                }
+            }
+        } else if op == OP_OBJECT_STORE {
+            if p1 >= TAPE_FIRST_NODE && p1 < id && p2 >= TAPE_FIRST_NODE && p2 < id {
+                let l2 = loan_src[p2];
+                let esc_l = if l2 != 0u32 && root_al[l2] != 0u32 { l2 } else { slot_local_ref[p2] };
+                if esc_l != 0u32 { slot_local_ref[p1] = esc_l; }
             }
         } else if op == OP_MEM_LOAD {
-            if p1 >= TAPE_FIRST_NODE && p1 < id && root_al[p1] == p1 && place_off[p1] == 0u32 && slot_loan[p1] != 0u32 {
-                let sl = slot_loan[p1];
-                loan_src[id] = sl;
-                root_al[id] = root_al[sl];
-                place_off[id] = place_off[sl];
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                if root_al[p1] == p1 && place_off[p1] == 0u32 {
+                    if slot_loan[p1] != 0u32 {
+                        let sl = slot_loan[p1];
+                        loan_src[id] = sl;
+                        root_al[id] = root_al[sl];
+                        place_off[id] = place_off[sl];
+                    }
+                    if is_param_ptr[p1] == 2u32 {
+                        is_param_ptr[id] = 1u32;
+                    }
+                }
+                if root_al[p1] != 0u32 && slot_local_ref[root_al[p1]] != 0u32 {
+                    slot_local_ref[id] = slot_local_ref[root_al[p1]];
+                }
             }
-        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_FAT_PTR_DATA {
+        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_FAT_PTR_DATA || op == OP_U32_LOW || op == OP_U32_HIGH {
             if p1 >= TAPE_FIRST_NODE && p1 < id {
                 root_al[id] = root_al[p1];
                 place_off[id] = place_off[p1];
                 loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
+                if is_param_ptr[p1] == 1u32 { is_param_ptr[id] = 1u32; }
+            }
+        } else if op == OP_U32_PAIR {
+            if p1 >= TAPE_FIRST_NODE && p1 < id && (loan_src[p1] != 0u32 || slot_local_ref[p1] != 0u32) {
+                root_al[id] = root_al[p1];
+                place_off[id] = place_off[p1];
+                loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
+            } else if p2 >= TAPE_FIRST_NODE && p2 < id && (loan_src[p2] != 0u32 || slot_local_ref[p2] != 0u32) {
+                root_al[id] = root_al[p2];
+                place_off[id] = place_off[p2];
+                loan_src[id] = loan_src[p2];
+                slot_local_ref[id] = slot_local_ref[p2];
             }
         } else if op == OP_FAT_PTR_MAKE {
             if p1 >= TAPE_FIRST_NODE && p1 < id {
                 root_al[id] = root_al[p1];
                 place_off[id] = place_off[p1];
                 loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
             }
         } else if op == OP_I64_ADD || op == OP_I32_ADD {
-            if p1 >= TAPE_FIRST_NODE && p1 < id && root_al[p1] != 0u32 {
-                root_al[id] = root_al[p1];
-                loan_src[id] = loan_src[p1];
-                if p2 >= TAPE_FIRST_NODE && p2 < id && (&tape.items[p2]).kind.raw() == OP_CONST {
-                    place_off[id] = place_off[p1] + (&tape.items[p2]).prop_1;
-                } else {
-                    place_off[id] = place_off[p1];
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                if root_al[p1] != 0u32 {
+                    root_al[id] = root_al[p1];
+                    loan_src[id] = loan_src[p1];
+                    if p2 >= TAPE_FIRST_NODE && p2 < id && (&tape.items[p2]).kind.raw() == OP_CONST {
+                        place_off[id] = place_off[p1] + (&tape.items[p2]).prop_1;
+                    } else {
+                        place_off[id] = place_off[p1];
+                    }
+                } else if is_param_ptr[p1] == 1u32 {
+                    is_param_ptr[id] = 1u32;
                 }
             }
         } else if op == OP_BORROW_LOAN {
@@ -273,33 +400,42 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         } else if op == OP_SELECT {
             let a_ok = p1 >= TAPE_FIRST_NODE && p1 < id;
             let b_ok = p2 >= TAPE_FIRST_NODE && p2 < id;
-            if a_ok && root_al[p1] != 0u32 {
+            if a_ok && (root_al[p1] != 0u32 || slot_local_ref[p1] != 0u32) {
                 root_al[id] = root_al[p1];
                 place_off[id] = place_off[p1];
                 loan_src[id] = loan_src[p1];
-            } else if b_ok && root_al[p2] != 0u32 {
+                slot_local_ref[id] = slot_local_ref[p1];
+            } else if b_ok && (root_al[p2] != 0u32 || slot_local_ref[p2] != 0u32) {
                 root_al[id] = root_al[p2];
                 place_off[id] = place_off[p2];
                 loan_src[id] = loan_src[p2];
+                slot_local_ref[id] = slot_local_ref[p2];
             }
         } else if op == OP_RETURN {
             let rv = if p1 >= TAPE_FIRST_NODE && p1 < id { p1 } else { 0u32 };
-            if rv != 0u32 && loan_src[rv] != 0u32 && root_al[rv] != 0u32 {
-                let lid = loan_src[rv];
-                let sp = (&tape.items[lid]).prop_3;
-                return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, sp);
+            if rv != 0u32 {
+                let esc_l = if loan_src[rv] != 0u32 && root_al[rv] != 0u32 { loan_src[rv] }
+                    else if slot_local_ref[rv] != 0u32 { slot_local_ref[rv] }
+                    else if root_al[rv] != 0u32 { slot_local_ref[root_al[rv]] }
+                    else { 0u32 };
+                if esc_l != 0u32 {
+                    return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[esc_l]).prop_3);
+                }
             }
         }
         id = id + 1u32;
     }
-    if result_id >= TAPE_FIRST_NODE && result_id < n_nodes &&
-        loan_src[result_id] != 0u32 && root_al[result_id] != 0u32 {
-        let lid = loan_src[result_id];
-        return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[lid]).prop_3);
+    if result_id >= TAPE_FIRST_NODE && result_id < n_nodes {
+        let esc_r = if loan_src[result_id] != 0u32 && root_al[result_id] != 0u32 { loan_src[result_id] }
+            else if slot_local_ref[result_id] != 0u32 { slot_local_ref[result_id] }
+            else if root_al[result_id] != 0u32 { slot_local_ref[root_al[result_id]] }
+            else { 0u32 };
+        if esc_r != 0u32 {
+            return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[esc_r]).prop_3);
+        }
     }
 
     // Pass 2: NLL Backward Liveness over SSA uses + loop back-edge extension
-    let loop_starts: Array<U32> = [];
     id = TAPE_FIRST_NODE;
     while id < n_nodes {
         invariant id >= TAPE_FIRST_NODE && id <= n_nodes
@@ -307,9 +443,7 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         let op = (&tape.items[id]).kind.raw();
         let p1 = (&tape.items[id]).prop_1;
         let p2 = (&tape.items[id]).prop_2;
-        if op == OP_LOOP_CONTEXT {
-            loop_starts.push(id);
-        } else if op == OP_BORROW_END {
+        if op == OP_BORROW_END {
             bc_extend_loan_use(loan_src, loan_end, p1, id, n_nodes);
         } else if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_BINDING {
             let mask = native_licm_reloc_mask_it(tape, id);
@@ -337,13 +471,16 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
                     mv = (&tape.items[mv]).prop_2;
                 }
             }
+            if op == OP_BORROW_USE {
+                bc_extend_loan_use(loan_src, loan_end, p1, id, n_nodes);
+            }
             if op == OP_BORROW_LOAN && (p2 & BORROW_FLAG_REBORROW) != 0u32 {
                 bc_extend_loan_use(loan_src, loan_end, p1, id, n_nodes);
             }
         }
-        // Extend loans live across a loop header back-edge
-        if op == OP_EDGE && loop_starts.length > 0u32 {
-            let tgt = p1;
+        // Extend loans live across a loop header back-edge (`OP_EDGE` target `OP_BLOCK` is `prop_2`)
+        if op == OP_EDGE {
+            let tgt = p2;
             if tgt >= TAPE_FIRST_NODE && tgt < id {
                 var li = TAPE_FIRST_NODE;
                 while li < tgt {
@@ -358,17 +495,32 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         }
         id = id + 1u32;
     }
+    // Propagate child reborrow liveness up to ancestor parent loans
+    id = n_nodes;
+    while id > TAPE_FIRST_NODE {
+        decreases id
+        id = id - 1u32;
+        let par = loan_parent[id];
+        if par >= TAPE_FIRST_NODE && par < n_nodes && loan_end[id] > loan_end[par] {
+            loan_end[par] = loan_end[id];
+        }
+    }
 
-    // Pass 3: Forward Move, Re-init & Disjoint Field Aliasing Check
+    // Pass 3: Forward Move, Re-init, Loop-Backedge Replay & Disjoint Field Aliasing Check
     let active_buf: Array<U32> = [];
     let moved_buf: Array<U32> = [];
+    let loop_replayed_buf: Array<U32> = [];
     let active = &active_buf;
     let moved = &moved_buf;
+    let loop_replayed = &loop_replayed_buf;
+    let _ = append_zero_words(loop_replayed, n_nodes);
 
     id = TAPE_FIRST_NODE;
-    while id < n_nodes {
+    var steps_left = if n_nodes <= 1073741823u32 { n_nodes * 4u32 } else { U32_MAX };
+    while id < n_nodes && steps_left > 0u32 {
         invariant id >= TAPE_FIRST_NODE && id <= n_nodes
-        decreases n_nodes - id
+        decreases steps_left
+        steps_left = steps_left - 1u32;
         let op = (&tape.items[id]).kind.raw();
         let p1 = (&tape.items[id]).prop_1;
         let p2 = (&tape.items[id]).prop_2;
@@ -403,9 +555,22 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
                     return bc_record_err(err_out, BORROW_ERR_ASSIGN_BORROWED, p3);
                 }
             } else {
-                // Read or Drop: reject if moved
+                // Read or Drop: reject if moved or conflicting with an active exclusive `&mut` loan
                 if bc_is_moved(moved, al, off, len) {
                     return bc_record_err(err_out, BORROW_ERR_USE_AFTER_MOVE, p3);
+                }
+                if !is_im && (p2 & BORROW_USE_DROP) == 0u32 {
+                    let rconf = bc_check_active_conflict(
+                        active,
+                        loan_parent,
+                        id,
+                        u32_pair(al, off),
+                        u32_pair(len, 0u32),
+                        cur_lid
+                    );
+                    if rconf != BORROW_ERR_NONE {
+                        return bc_record_err(err_out, rconf, p3);
+                    }
                 }
             }
         } else if op == OP_BORROW_LOAN {
@@ -418,23 +583,32 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
                 if bc_is_moved(moved, al, off, len) {
                     return bc_record_err(err_out, BORROW_ERR_BORROW_MOVED, p3);
                 }
-                let conflict = bc_check_active_conflict(
-                    active,
-                    loan_parent,
-                    id,
-                    u32_pair(al, off),
-                    u32_pair(len, want_mut),
-                    parent_lid
-                );
-                if conflict != BORROW_ERR_NONE {
-                    return bc_record_err(err_out, conflict, p3);
+                if !bc_loan_already_active(active, id) {
+                    let conflict = bc_check_active_conflict(
+                        active,
+                        loan_parent,
+                        id,
+                        u32_pair(al, off),
+                        u32_pair(len, want_mut),
+                        parent_lid
+                    );
+                    if conflict != BORROW_ERR_NONE {
+                        return bc_record_err(err_out, conflict, p3);
+                    }
+                    active.push(id);
+                    active.push(al);
+                    active.push(off);
+                    active.push(len);
+                    active.push(p2);
+                    active.push(loan_end[id]);
                 }
-                active.push(id);
-                active.push(al);
-                active.push(off);
-                active.push(len);
-                active.push(p2);
-                active.push(loan_end[id]);
+            }
+        } else if op == OP_EDGE {
+            // Replay loop body once across backedge (`prop_2` target `OP_BLOCK` < `id`) if any move survives
+            if p2 >= TAPE_FIRST_NODE && p2 < id && loop_replayed[p2] == 0u32 && bc_has_any_moved(moved) {
+                loop_replayed[p2] = 1u32;
+                id = p2;
+                continue;
             }
         }
         id = id + 1u32;
@@ -471,12 +645,60 @@ fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words)
         id = id + 1u32;
     }
     if promoted && err_out.length >= 2u32 { err_out[1] = 1u32; }
+    // Mark bit 1 (`2u32`) in `err_out[1]` to signal `has_borrow == true` to caller for post-check erasure.
+    if err_out.length >= 2u32 { err_out[1] = err_out[1] | 2u32; }
     BORROW_ERR_NONE
+}
+
+// Zero-overhead post-verification erasure: rewrite `OP_BORROW_LOAN` -> `OP_ALIAS(place_addr)`
+// and `OP_BORROW_MOVE`/`OP_BORROW_USE`/`OP_BORROW_END` -> `OP_TOMBSTONE`, then compact via
+// `normalize_tape_with_debug_it` + `label_control` so downstream `mem2reg` can promote all
+// Rust locals to SSA registers while keeping `--opt=release --debug-info=full` `.text`-identical.
+local fn bc_erase_and_save(module: Words, row: U32, tape: &InstructionTape, res_id: U32) -> Unit {
+    let n_nodes = tape.len();
+    if n_nodes < TAPE_FIRST_NODE { return (); }
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_BORROW_LOAN {
+            (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+            (&tape.items[id]).prop_2 = 0u32;
+            (&tape.items[id]).prop_3 = 0u32;
+            (&tape.items[id]).prop_4 = 0u32;
+            (&tape.items[id]).prop_5 = 0u32;
+            (&tape.items[id]).prop_6 = 0u32;
+        } else if op == OP_BORROW_MOVE || op == OP_BORROW_USE || op == OP_BORROW_END {
+            (&tape.items[id]).kind = ItemKind::ItemKind(OP_TOMBSTONE);
+            (&tape.items[id]).prop_1 = 0u32;
+            (&tape.items[id]).prop_2 = 0u32;
+            (&tape.items[id]).prop_3 = 0u32;
+            (&tape.items[id]).prop_4 = 0u32;
+            (&tape.items[id]).prop_5 = 0u32;
+            (&tape.items[id]).prop_6 = 0u32;
+            (&tape.items[id]).item_type = TypeInfo::void();
+        }
+        id = id + 1u32;
+    }
+    let dbg_buf: Array<U32> = [];
+    let has_dbg = debug_side_load_it(module, row, &dbg_buf, n_nodes);
+    let new_res = normalize_tape_with_debug_it(tape, NodeId::NodeId(res_id), &dbg_buf).raw();
+    if tape.header_has_flag(TAPE_FLAG_CONTROL) {
+        let _ = label_control(tape);
+    }
+    if has_dbg {
+        debug_side_save_it(module, row, &dbg_buf, tape.len());
+    }
+    let saved = save_body_it(module, tape, NodeId::NodeId(new_res));
+    if saved != 0u32 {
+        module[row + MOD_FN_BODY_STORE] = saved;
+    }
 }
 
 // Module-wide borrow-check driver (Layer 20, called from Layer 40 `module.dew`).
 // Zero cost (1 branch, 0 allocations) when `FE_CAP_HAS_BORROW` is unset.
-fn borrow_check_module(module: Words, end: U32, error_out: Words) -> U32 {
+fn borrow_check_module(module: Words, end: U32, error_out: Words, keep_borrow_ops: Bool) -> U32 {
     let info = module_info(module);
     if info + MOD_INFO_FRONTEND_CAPS >= module.length { return 0u32; }
     if (module[info + MOD_INFO_FRONTEND_CAPS] & FE_CAP_HAS_BORROW) == 0u32 { return 0u32; }
@@ -505,7 +727,9 @@ fn borrow_check_module(module: Words, end: U32, error_out: Words) -> U32 {
                 error_out[1] = pos;
                 return pos + 1u32;
             }
-            if bc_err[1] != 0u32 {
+            if !keep_borrow_ops && (bc_err[1] & 2u32) != 0u32 {
+                bc_erase_and_save(module, row, tape, res_id);
+            } else if (bc_err[1] & 1u32) != 0u32 {
                 let saved = save_body_it(module, tape, NodeId::NodeId(res_id));
                 if saved != 0u32 {
                     module[row + MOD_FN_BODY_STORE] = saved;
@@ -532,7 +756,9 @@ fn borrow_check_module(module: Words, end: U32, error_out: Words) -> U32 {
                 error_out[1] = pos;
                 return pos + 1u32;
             }
-            if bc_err[1] != 0u32 {
+            if !keep_borrow_ops && (bc_err[1] & 2u32) != 0u32 {
+                bc_erase_and_save(module, gcur, tape, res_id);
+            } else if (bc_err[1] & 1u32) != 0u32 {
                 let saved = save_body_it(module, tape, NodeId::NodeId(res_id));
                 if saved != 0u32 {
                     module[gcur + MOD_FN_BODY_STORE] = saved;
