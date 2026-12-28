@@ -569,6 +569,12 @@ fn main(): i32 {
         ("r2_4_07_u16_rmw_off3", "fn main(): i32 { let buf: array[u8, 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]; let p = buf.&.as[ptr].add-bytes(3).ref[u16]; let _ = atomic/fetch-add(p, 1u16); 0i32 }"),
         ("r2_4_07_u16_cmpxchg_off3", "fn main(): i32 { let buf: array[u8, 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]; let p = buf.&.as[ptr].add-bytes(3).ref[u16]; let _ = atomic/cmpxchg(p, 0u16, 1u16); 0i32 }"),
         ("r2_4_07_u16_rmw_off1", "fn main(): i32 { let buf: array[u8, 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]; let p = buf.&.as[ptr].add-bytes(1).ref[u16]; let _ = atomic/fetch-add(p, 1u16); 0i32 }"),
+        # Round-3 K1-R3-3-01: 64-bit OP_GUARD_BOUNDS (>= 2^32 index must trap, never 32-bit truncate)
+        ("r3_gb_array", 'fn idx_a(a: *array[u8, 4], i: u64): u8 { a.[i] }\nfn main(): i32 { let a: array[u8, 4] = [1u8, 2u8, 3u8, 4u8]; let i: u64 = 4294967296u64; println("${idx_a(a.&, i)}"); 0 }'),
+        ("r3_gb_list", 'fn idx_l(xs: *list[u8], i: u64): u8 { xs.[i] }\nfn main(): i32 { let xs: list[u8] = list/empty(); xs.append(1u8); xs.append(2u8); let i: u64 = 4294967296u64; println("${idx_l(xs.&, i)}"); 0 }'),
+        ("r3_gb_span", 'fn idx_s(s: span[u8], i: u64): u8 { s.[i] }\nfn main(): i32 { let xs: list[u8] = list/empty(); xs.append(1u8); xs.append(2u8); let s: span[u8] = .{ buffer = xs.buffer, len = xs.len }; let i: u64 = 4294967296u64; println("${idx_s(s, i)}"); 0 }'),
+        ("r3_gb_buffer", 'fn idx_b(b: buffer[u8], i: u64): u8 { b.[i] }\nfn main(): i32 { let xs: list[u8] = list/empty(); xs.append(1u8); xs.append(2u8); let i: u64 = 4294967296u64; println("${idx_b(xs.buffer, i)}"); 0 }'),
+        ("r3_gb_string", 'fn idx_st(s: string, i: u64): char { s.[i] }\nfn main(): i32 { let s: string = "abcd"; let i: u64 = 4294967296u64; println("${idx_st(s, i)}"); 0 }'),
     ]
     for name, src in trap_cases:
         tf = neg_dir / f"trap_{name}.k1"
@@ -931,6 +937,19 @@ pub fn main() -> I32 {
     // 8d. Invalid service returns EAI_SERVICE (-8).
     let _ = put_str(svc_p, "badport");
     if getaddrinfo(0usize, svc_p, hp, ao) != -8i32 { return 91i32; }
+    // 8e. K1-R3-6-03: unsupported ai_family returns EAI_FAMILY (-6); gai_strerror differentiates codes.
+    let _ = put_str(svc_p, "80");
+    unsafe { raw_write::<I32>(hp + 4usize, 1i32); } // AF_UNIX
+    if getaddrinfo(0usize, svc_p, hp, ao) != -6i32 { return 92i32; }
+    unsafe { raw_write::<I32>(hp + 4usize, 17i32); } // AF_PACKET
+    if getaddrinfo(0usize, svc_p, hp, ao) != -6i32 { return 93i32; }
+    let es6 = gai_strerror(-6i32);
+    if es6 == 0usize { return 94i32; }
+    let c6 = unsafe { raw_read::<U8>(es6) };
+    let es8 = gai_strerror(-8i32);
+    if es8 == 0usize { return 94i32; }
+    let c8 = unsafe { raw_read::<U8>(es8) };
+    if c6 == c8 { return 94i32; }
 
     // 9. getentropy bounds and valid read.
     if getentropy(addr_of_mut(RAND_BUF), 16usize) != 0i32 { return 95i32; }

@@ -377,6 +377,31 @@ TRAP_ZIG_CASES = [
     ("r2_5_08_multi_for_mismatch", "pub fn main() u8 { var a = [_]u8{ 1, 2 }; var b = [_]u8{ 3, 4, 5 }; _ = .{ &a, &b }; var s: u8 = 0; for (a[0..], b[0..]) |x, y| s +%= x +% y; return s; }"),
     ("r2_5_19_vec_intcast_trap", "pub fn main() u8 { var v: @Vector(4, i32) = .{ 1, 2, 300, 4 }; _ = &v; const w: @Vector(4, u8) = @intCast(v); return w[0]; }"),
     ("r2_5_19_vec_intfromfloat_trap", "pub fn main() u8 { var v: @Vector(4, f32) = .{ 1.0, 2.0, -5.0, 4.0 }; _ = &v; const w: @Vector(4, u32) = @intFromFloat(v); return @intCast(w[0]); }"),
+    # Round-3 Wave R3-A runtime safety trap
+    (
+        "r3_6_02_fba_double_free_after_churn",
+        "const std = @import(\"std\");\n"
+        "pub fn main() !void {\n"
+        "    var buf1: [256]u8 = undefined;\n"
+        "    var buf2: [16384]u8 = undefined;\n"
+        "    var fba1 = std.heap.FixedBufferAllocator.init(&buf1);\n"
+        "    var fba2 = std.heap.FixedBufferAllocator.init(&buf2);\n"
+        "    const a1 = fba1.allocator();\n"
+        "    const a2 = fba2.allocator();\n"
+        "    const victim = try a1.alloc(u8, 16);\n"
+        "    const keep1 = try a1.alloc(u8, 16);\n"
+        "    _ = keep1;\n"
+        "    a1.free(victim);\n"
+        "    var i: usize = 0;\n"
+        "    while (i < 260) : (i += 1) {\n"
+        "        const p = try a2.alloc(u8, 16);\n"
+        "        const q = try a2.alloc(u8, 16);\n"
+        "        _ = q;\n"
+        "        a2.free(p);\n"
+        "    }\n"
+        "    a1.free(victim);\n"
+        "}",
+    ),
 ]
 
 
