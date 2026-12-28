@@ -298,6 +298,7 @@ def main() -> int:
         ("rust_core", ["fixtures/rust/rust_core.rs"]),
         ("rust_borrow_ok", ["fixtures/rust/rust_borrow_ok.rs"]),
         ("rust_patterns_macros", ["fixtures/rust/rust_patterns_macros.rs"]),
+        ("rust_traits_generics", ["fixtures/rust/rust_traits_generics.rs"]),
         (
             "interop_6lang_repr_rust",
             [
