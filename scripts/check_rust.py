@@ -383,6 +383,68 @@ def verify_proc_macro_6lang_interop(dew_cli: str, compiler: str, tmp: Path) -> N
     )
 
 
+def verify_cargo_build_rs_workspace(dew_cli: str, compiler: str, tmp: Path) -> None:
+    """Verify Cargo `[workspace]` + `[workspace.dependencies]` + feature unification +
+    `FeCtVm`-interpreted `build.rs` (`cargo:rustc-cfg`, `cargo:rustc-env`, virtual `OUT_DIR`
+    `include!`) + renamed & glob `pub use` re-exports called from all 6 languages across 4 targets."""
+    ws_inputs = [
+        "--cargo",
+        "fixtures/rust/cargo_build_rs_workspace/Cargo.toml",
+        "fixtures/rust/cargo_build_rs_workspace/main.dew",
+        "fixtures/rust/cargo_build_rs_workspace/caller_rs.rs",
+        "fixtures/rust/cargo_build_rs_workspace/caller_c.c",
+        "fixtures/rust/cargo_build_rs_workspace/caller_zig.zig",
+        "fixtures/rust/cargo_build_rs_workspace/caller_k1.k1",
+        "fixtures/rust/cargo_build_rs_workspace/caller_lean.lean",
+    ]
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+
+    exe = tmp / "ws_6lang"
+    obj_rel = tmp / "ws_6lang.o"
+    obj_dbg = tmp / "ws_6lang_dbg.o"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(exe), *ws_inputs],
+        env=env,
+    )
+    run([str(exe)], timeout=15)
+
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", "-o", str(obj_rel), *ws_inputs],
+        env=env,
+    )
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--debug-info=full", "--target", "x86_64", "--os", "linux", "-o", str(obj_dbg), *ws_inputs],
+        env=env,
+    )
+    rel_bytes = extract_text_bytes(obj_rel)
+    dbg_bytes = extract_text_bytes(obj_dbg)
+    if rel_bytes != dbg_bytes:
+        raise RuntimeError("cargo_build_rs_workspace: .text mismatch between --opt=release and --opt=release --debug-info=full")
+
+    wasm_exe = tmp / "ws_6lang.wasm"
+    run(
+        [dew_cli, "build", "--compiler", compiler, "--verify-ir", "--opt=release", "--target", "wasm32-wasi", "-o", str(wasm_exe), *ws_inputs],
+        env=env,
+    )
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+    run([wasmtime, str(wasm_exe)], timeout=15)
+
+    for arch in ("aarch64", "riscv64"):
+        obj_cross = tmp / f"ws_6lang_{arch}.o"
+        run(
+            [dew_cli, "build", "--compiler", compiler, "--emit-obj", "--verify-ir", "--opt=release", "--target", arch, "--os", "linux", "-o", str(obj_cross), *ws_inputs],
+            env=env,
+        )
+
+    print(
+        f"  [ok] cargo_build_rs_workspace (Cargo [workspace] + FeCtVm build.rs + feature unification + pub use -> 6 langs): "
+        f"x86_64 (run + debug .text eq, {len(rel_bytes)} B) + wasm32-wasi (run) + aarch64 + riscv64"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -443,6 +505,7 @@ def main() -> int:
         verify_rust_unit_tests(args.compiler, args.dewlink, tmp)
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
         verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
+        verify_cargo_build_rs_workspace(args.dew, args.compiler, tmp)
         for tf in trap_fixtures:
             verify_runtime_trap_fixture(args.compiler, args.dewlink, tf, tmp)
 
