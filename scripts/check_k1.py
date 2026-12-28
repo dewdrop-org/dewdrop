@@ -16,6 +16,7 @@ EXPECTED = {
     "types_and_match.k1": "types_and_match OK: m=13 cw=60 area=190 opt=10",
     "collections_and_ptrs.k1": "collections_and_ptrs OK: w=300 arr=17 cnt=120 root=6",
     "tag_index.k1": "tag_index OK: sum=11846256",
+    "k1_rt_regressions.k1": "k1_rt_regressions OK: len=140000 first=7 mid=393223 last=420004 rv=2.000000 nz=-0.000000",
 }
 
 
@@ -83,7 +84,11 @@ def main() -> int:
         if not verify_k1_typecheck_and_comptime(compiler, dew, repo, tmp):
             return 1
 
-    print(f"check-k1 PASSED ({len(fixtures)} fixtures + #repr(k1) & linking + strict typecheck & comptime)")
+        # 6. Direct K1-6 runtime & POSIX regression suite (native + cross-target compile checks)
+        if not verify_k1_rt_and_posix_regressions(dew, repo, tmp):
+            return 1
+
+    print(f"check-k1 PASSED ({len(fixtures)} fixtures + #repr(k1) & linking + strict typecheck & comptime + K1-6 rt/posix)")
     return 0
 
 
@@ -425,6 +430,335 @@ fn main(): i32 {
         print(f"FAIL: comptime fib(29) run (rc={eres.returncode})\n{eres.stderr}{eres.stdout}", file=sys.stderr)
         return False
     print(f"PASS: strict K1 type-check ({len(neg_cases)} negative cases) + #static fib(29) comptime")
+    return True
+
+
+def verify_k1_rt_and_posix_regressions(dew: str, repo: Path, tmp: Path) -> bool:
+    reg_dir = tmp / "k1_rt_posix_reg"
+    reg_dir.mkdir()
+    k1_rt = str((repo / "stdlib" / "k1_rt.dew").resolve())
+    k1_posix = str((repo / "stdlib" / "k1_posix.dew").resolve())
+    libc_errno = str((repo / "stdlib" / "libc_errno.dew").resolve())
+    libc_malloc = str((repo / "stdlib" / "libc_malloc.dew").resolve())
+
+    # Part A: Native Linux x86_64 harness calling k1_rt.dew + k1_posix.dew directly.
+    test_dew = reg_dir / "reg.dew"
+    test_dew.write_text(
+        """static mut LIST_HDR: [U64; 3] = [0u64, 0u64, 0u64]
+static mut SRET_BUF: [U64; 2] = [0u64, 0u64]
+static mut F64_OUT: [U64; 1] = [0u64]
+static mut HINTS_BUF: [U64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+static mut AI_OUT: [U64; 1] = [0u64]
+static mut DIR_FAKE: [U8; 4112] = zeroed
+static mut RAND_BUF: [U8; 32] = zeroed
+static mut STR_BUF_A: [U8; 128] = zeroed
+static mut STR_BUF_B: [U8; 128] = zeroed
+
+local fn put_str(dst: USize, s: String) -> I64 {
+    let n = s.len;
+    var i: U32 = 0u32;
+    while i < n && i < 127u32 {
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), s[i]); }
+        i = i + 1u32;
+    }
+    unsafe { raw_write::<U8>(dst + usize_from_u32(i), 0u8); }
+    i64_from_i32(reinterpret::<I32>(i))
+}
+
+local fn check_parse_bits(s: String, expected_bits: U64) -> Bool {
+    let p = addr_of_mut(STR_BUF_A);
+    let len = put_str(p, s);
+    let sret = addr_of_mut(SRET_BUF);
+    let out = addr_of_mut(F64_OUT);
+    unsafe {
+        raw_write::<U64>(out, 0xDEAD_BEEF_CAFE_BABEu64);
+        ffc_parse_double(sret, len, p, out);
+        let err = raw_read::<U32>(sret + 8usize);
+        let got = raw_read::<U64>(out);
+        if err != 0u32 { return false; }
+        got == expected_bits
+    }
+}
+
+local fn check_parse_err_preserves(s: String) -> Bool {
+    let p = addr_of_mut(STR_BUF_A);
+    let len = put_str(p, s);
+    let sret = addr_of_mut(SRET_BUF);
+    let out = addr_of_mut(F64_OUT);
+    unsafe {
+        let sentinel = 0x1234_5678_9ABC_DEF0u64;
+        raw_write::<U64>(out, sentinel);
+        ffc_parse_double(sret, len, p, out);
+        let err = raw_read::<U32>(sret + 8usize);
+        let got = raw_read::<U64>(out);
+        err != 0u32 && got == sentinel
+    }
+}
+
+local fn check_print_f64_str(val: F64, expected: String) -> Bool {
+    var fds_buf: [I32; 2] = zeroed;
+    let fp = addr_of_mut(fds_buf);
+    if pipe(fp) != 0i32 { return false; }
+    let rfd = unsafe { raw_read::<I32>(fp) };
+    let wfd = unsafe { raw_read::<I32>(fp + 4usize) };
+    let saved = fcntl(1i32, 0i32, 0u64); // F_DUPFD
+    if saved < 0i32 { let _ = close(rfd); let _ = close(wfd); return false; }
+    let _ = dup2(wfd, 1i32);
+    let _ = close(wfd);
+    k1_rt_print_f64(val);
+    let _ = dup2(saved, 1i32);
+    let _ = close(saved);
+    var buf: [U8; 64] = zeroed;
+    let n = read(rfd, addr_of_mut(buf), 64usize);
+    let _ = close(rfd);
+    let ep = addr_of_mut(STR_BUF_B);
+    let elen = put_str(ep, expected);
+    if n != elen { return false; }
+    k1_rt_mem_eq(addr_of_mut(buf), ep, n)
+}
+
+pub fn main() -> I32 {
+    // 1. K1-6-01 & K1-6-02: list reserve/grow strictly past 1 MiB (140,000 * 8 = 1,120,000 bytes).
+    let lp = addr_of_mut(LIST_HDR);
+    let n_elems: I64 = 140000i64;
+    var i: I64 = 0i64;
+    while i < n_elems {
+        let slot = k1_rt_list_grow(lp, 8i64, 8i64);
+        if slot == 0usize { return 1i32; }
+        unsafe { raw_write::<I64>(slot, i * 3i64 + 7i64); }
+        i = i + 1i64;
+    }
+    let data0 = unsafe { raw_read::<USize>(lp) };
+    if unsafe { raw_read::<I64>(data0) } != 7i64 { return 2i32; }
+    if unsafe { raw_read::<I64>(data0 + 139999usize * 8usize) } != 139999i64 * 3i64 + 7i64 { return 3i32; }
+    // Force a reserve where current len * stride > 1 MiB (140,000 * 8 = 1.12 MiB > 1 MiB).
+    k1_rt_list_reserve(lp, 300000i64, 8i64, 8i64);
+    let data1 = unsafe { raw_read::<USize>(lp) };
+    let cap1 = unsafe { raw_read::<I64>(lp + 8usize) };
+    if cap1 < 300000i64 { return 4i32; }
+    if unsafe { raw_read::<I64>(data1) } != 7i64 { return 5i32; }
+    if unsafe { raw_read::<I64>(data1 + 131072usize * 8usize) } != 131072i64 * 3i64 + 7i64 { return 6i32; }
+    if unsafe { raw_read::<I64>(data1 + 139999usize * 8usize) } != 139999i64 * 3i64 + 7i64 { return 7i32; }
+
+    // 2. K1-6-04: ffc_parse_double exact IEEE-754 rounding + nan/inf + no clobber on error.
+    if !check_parse_bits("1.7976931348623157e308", 0x7FEF_FFFF_FFFF_FFFFu64) { return 10i32; } // DBL_MAX
+    if !check_parse_bits("1.7976931348623158e308", 0x7FEF_FFFF_FFFF_FFFFu64) { return 11i32; } // still rounds to DBL_MAX
+    if !check_parse_bits("1.7976931348623159e308", 0x7FF0_0000_0000_0000u64) { return 12i32; } // +inf overflow
+    if !check_parse_bits("2.2250738585072014e-308", 0x0010_0000_0000_0000u64) { return 13i32; } // DBL_MIN
+    if !check_parse_bits("4.9406564584124654e-324", 0x0000_0000_0000_0001u64) { return 14i32; } // DBL_TRUE_MIN
+    if !check_parse_bits("-0.0", 0x8000_0000_0000_0000u64) { return 15i32; }
+    if !check_parse_bits("inf", 0x7FF0_0000_0000_0000u64) { return 16i32; }
+    if !check_parse_bits("+INF", 0x7FF0_0000_0000_0000u64) { return 17i32; }
+    if !check_parse_bits("-infinity", 0xFFF0_0000_0000_0000u64) { return 18i32; }
+    if !check_parse_bits("NaN", 0x7FF8_0000_0000_0000u64) { return 19i32; }
+    if !check_parse_bits("-nan", 0xFFF8_0000_0000_0000u64) { return 20i32; }
+    if !check_parse_err_preserves("not_a_number") { return 21i32; }
+    if !check_parse_err_preserves("+") { return 22i32; }
+    if !check_parse_err_preserves("") { return 23i32; }
+    // Trailing incomplete exponent "1.5e+" rolls back end_ptr to index 3.
+    let sp = addr_of_mut(STR_BUF_A);
+    let _ = put_str(sp, "1.5e+");
+    unsafe {
+        let sret = addr_of_mut(SRET_BUF);
+        let out = addr_of_mut(F64_OUT);
+        ffc_parse_double(sret, 5i64, sp, out);
+        if raw_read::<U32>(sret + 8usize) != 0u32 { return 24i32; }
+        if raw_read::<USize>(sret) != sp + 3usize { return 25i32; }
+        if raw_read::<U64>(out) != 0x3FF8_0000_0000_0000u64 { return 26i32; }
+    }
+
+    // 3. K1-6-07 & K1-6-08: mem_eq, str_eq, str_cmp (NULL guard + >1 MiB), str_contains (>16 MiB).
+    let buf_len: I64 = 1200000i64;
+    let ba = k1_rt_alloc(buf_len, 8i64);
+    let bb = k1_rt_alloc(buf_len, 8i64);
+    if ba == 0usize || bb == 0usize { return 30i32; }
+    unsafe {
+        raw_write::<U8>(ba + 1199999usize, 65u8);
+        raw_write::<U8>(bb + 1199999usize, 66u8);
+    }
+    if k1_rt_mem_eq(ba, bb, buf_len) { return 31i32; }
+    if k1_rt_str_eq(ba, buf_len, bb, buf_len) { return 32i32; }
+    if k1_rt_str_cmp(ba, buf_len, bb, buf_len) != -1i32 { return 33i32; }
+    if k1_rt_str_cmp(0usize, 5i64, ba, 5i64) != -1i32 { return 34i32; }
+    if k1_rt_str_cmp(ba, 5i64, 0usize, 5i64) != 1i32 { return 35i32; }
+    if k1_rt_str_cmp(0usize, 5i64, 0usize, 5i64) != 0i32 { return 36i32; }
+    let np = addr_of_mut(STR_BUF_A);
+    let _ = put_str(np, "Z");
+    unsafe { raw_write::<U8>(ba + 1199990usize, 90u8); }
+    if !k1_rt_str_contains(ba, buf_len, np, 1i64) { return 37i32; }
+    // Also test >16 MiB buffer for str_eq / str_cmp / str_contains.
+    let big_len: I64 = 17000000i64;
+    let big_a = k1_rt_alloc(big_len, 8i64);
+    let big_b = k1_rt_alloc(big_len, 8i64);
+    if big_a == 0usize || big_b == 0usize { return 38i32; }
+    unsafe {
+        raw_write::<U8>(big_a + 16999999usize, 88u8);
+        raw_write::<U8>(big_b + 16999999usize, 89u8);
+    }
+    if k1_rt_str_eq(big_a, big_len, big_b, big_len) { return 39i32; }
+    if k1_rt_str_cmp(big_a, big_len, big_b, big_len) != -1i32 { return 40i32; }
+    let _ = put_str(np, "X");
+    if !k1_rt_str_contains(big_a, big_len, np, 1i64) { return 41i32; }
+
+    // 4. K1-6-12: StringBuilder past 1 MiB.
+    let sb = k1_rt_sb_new();
+    k1_rt_sb_push_bytes(sb, ba, buf_len);
+    k1_rt_sb_push_char(sb, 81u8);
+    if k1_rt_sb_len(sb) != buf_len + 1i64 { return 45i32; }
+    let sbd = k1_rt_sb_data(sb);
+    if unsafe { raw_read::<U8>(sbd + 1199999usize) } != 65u8 { return 46i32; }
+    if unsafe { raw_read::<U8>(sbd + 1200000usize) } != 81u8 { return 47i32; }
+
+    // 5. K1-6-05: k1_platform_io_write writes full >1 MiB payload to a real fd.
+    let pp = addr_of_mut(STR_BUF_A);
+    let _ = put_str(pp, "/dev/null");
+    let nfd = open(pp, 1i32, 0u32); // O_WRONLY
+    if nfd < 0i32 { return 50i32; }
+    let wn = k1_platform_io_write(nfd, ba, buf_len);
+    let _ = close(nfd);
+    if wn != buf_len { return 51i32; }
+
+    // 6. K1-6-11: k1_rt_print_f64 formatting (carry, -0.0, nan, inf, -inf).
+    if !check_print_f64_str(1.9999999, "2.000000") { return 60i32; }
+    if !check_print_f64_str(reinterpret::<F64>(0x8000_0000_0000_0000u64), "-0.000000") { return 61i32; }
+    if !check_print_f64_str(reinterpret::<F64>(0x7FF8_0000_0000_0000u64), "nan") { return 62i32; }
+    if !check_print_f64_str(reinterpret::<F64>(0x7FF0_0000_0000_0000u64), "inf") { return 63i32; }
+    if !check_print_f64_str(reinterpret::<F64>(0xFFF0_0000_0000_0000u64), "-inf") { return 64i32; }
+
+    // 7. K1-6-09: readdir rejects malformed d_reclen without OOB read.
+    let df = addr_of_mut(DIR_FAKE);
+    unsafe {
+        raw_write::<I32>(df, -1i32);
+        raw_write::<U32>(df + 4usize, 0u32);
+        raw_write::<U32>(df + 8usize, 32u32);
+        raw_write::<U16>(df + 16usize + 16usize, 64u16); // reclen 64 > end - pos (32)
+    }
+    if readdir(df) != 0usize { return 70i32; }
+    unsafe {
+        raw_write::<U32>(df + 4usize, 0u32);
+        raw_write::<U32>(df + 8usize, 32u32);
+        raw_write::<U16>(df + 16usize + 16usize, 8u16); // reclen 8 < header 19
+    }
+    if readdir(df) != 0usize { return 71i32; }
+
+    // 8. K1-6-10: getaddrinfo numeric port, AI_PASSIVE, IPv6 "::1", invalid service.
+    let hp = addr_of_mut(HINTS_BUF);
+    let ao = addr_of_mut(AI_OUT);
+    let host_p = addr_of_mut(STR_BUF_A);
+    let svc_p = addr_of_mut(STR_BUF_B);
+    let _ = put_str(svc_p, "8080");
+    // 8a. AI_PASSIVE + NULL host + AF_INET + port 8080 -> 0.0.0.0:8080
+    unsafe {
+        raw_write::<I32>(hp, 1i32); // AI_PASSIVE
+        raw_write::<I32>(hp + 4usize, 2i32); // AF_INET
+        raw_write::<I32>(hp + 8usize, 1i32); // SOCK_STREAM
+        if getaddrinfo(0usize, svc_p, hp, ao) != 0i32 { return 80i32; }
+        let ai = raw_read::<USize>(ao);
+        let sa = raw_read::<USize>(ai + 24usize);
+        if raw_read::<U8>(sa + 2usize) != 0x1Fu8 || raw_read::<U8>(sa + 3usize) != 0x90u8 { return 81i32; }
+        if raw_read::<U8>(sa + 4usize) != 0u8 || raw_read::<U8>(sa + 7usize) != 0u8 { return 82i32; }
+        freeaddrinfo(ai);
+    }
+    // 8b. AI_PASSIVE + NULL host + AF_INET6 + port 8080 -> :::8080
+    unsafe {
+        raw_write::<I32>(hp, 1i32);
+        raw_write::<I32>(hp + 4usize, 10i32); // AF_INET6
+        if getaddrinfo(0usize, svc_p, hp, ao) != 0i32 { return 83i32; }
+        let ai = raw_read::<USize>(ao);
+        let sa = raw_read::<USize>(ai + 24usize);
+        if raw_read::<I32>(ai + 4usize) != 10i32 { return 84i32; }
+        if raw_read::<U8>(sa + 2usize) != 0x1Fu8 || raw_read::<U8>(sa + 3usize) != 0x90u8 { return 85i32; }
+        if raw_read::<U8>(sa + 23usize) != 0u8 { return 86i32; }
+        freeaddrinfo(ai);
+    }
+    // 8c. "::1" + port 443
+    let _ = put_str(host_p, "::1");
+    let _ = put_str(svc_p, "443");
+    unsafe {
+        raw_write::<I32>(hp, 0i32);
+        raw_write::<I32>(hp + 4usize, 0i32); // AF_UNSPEC
+        if getaddrinfo(host_p, svc_p, hp, ao) != 0i32 { return 87i32; }
+        let ai = raw_read::<USize>(ao);
+        let sa = raw_read::<USize>(ai + 24usize);
+        if raw_read::<I32>(ai + 4usize) != 10i32 { return 88i32; }
+        if raw_read::<U8>(sa + 2usize) != 0x01u8 || raw_read::<U8>(sa + 3usize) != 0xBBu8 { return 89i32; }
+        if raw_read::<U8>(sa + 23usize) != 1u8 { return 90i32; }
+        freeaddrinfo(ai);
+    }
+    // 8d. Invalid service returns EAI_SERVICE (-8).
+    let _ = put_str(svc_p, "badport");
+    if getaddrinfo(0usize, svc_p, hp, ao) != -8i32 { return 91i32; }
+
+    // 9. getentropy bounds and valid read.
+    if getentropy(addr_of_mut(RAND_BUF), 16usize) != 0i32 { return 95i32; }
+    if getentropy(addr_of_mut(RAND_BUF), 300usize) != -1i32 { return 96i32; }
+    if getentropy(0usize, 8usize) != -1i32 { return 97i32; }
+
+    // 10. opendir/closedir on /tmp.
+    let _ = put_str(host_p, "/tmp");
+    let d = opendir(host_p);
+    if d == 0usize { return 98i32; }
+    if readdir(d) == 0usize { let _ = closedir(d); return 99i32; }
+    let _ = closedir(d);
+
+    0i32
+}
+""",
+        encoding="utf-8",
+    )
+    reg_bin = reg_dir / "reg"
+    bres = run_cmd(
+        [dew, "build", "--verify-ir", "-o", str(reg_bin), k1_rt, libc_errno, libc_malloc, k1_posix, str(test_dew)],
+        cwd=repo,
+        timeout=30,
+    )
+    if bres.returncode != 0:
+        print(f"FAIL: K1-6 rt/posix regression build (rc={bres.returncode})\n{bres.stderr}{bres.stdout}", file=sys.stderr)
+        return False
+    eres = run_cmd([str(reg_bin)], cwd=repo, timeout=15)
+    if eres.returncode != 0:
+        print(f"FAIL: K1-6 rt/posix regression run (rc={eres.returncode})\n{eres.stderr}{eres.stdout}", file=sys.stderr)
+        return False
+
+    # Part B: Cross-target compilation checks (aarch64, riscv64 Linux) for k1_rt.dew + k1_posix.dew.
+    for tgt in ("aarch64", "riscv64"):
+        obj = reg_dir / f"k1_posix_{tgt}.o"
+        cres = run_cmd(
+            [dew, "build", "--target", tgt, "--os", "linux", "--emit-obj", "--verify-ir", "-o", str(obj),
+             k1_rt, libc_errno, libc_malloc, k1_posix, str(test_dew)],
+            cwd=repo,
+            timeout=30,
+        )
+        if cres.returncode != 0:
+            print(f"FAIL: K1-6 cross-compile {tgt} (rc={cres.returncode})\n{cres.stderr}{cres.stdout}", file=sys.stderr)
+            return False
+
+    # Part C: Scanner interpolation regression (K1-6-06): nested `${...}` and `//` comment with `}`/`"` inside `${...}`.
+    interp_k1 = reg_dir / "k1_interp_scanner.k1"
+    interp_k1.write_text(
+        'fn main(): i32 {\n'
+        '  let a: string = "outer ${"inner ${1 + 2}"}"\n'
+        '  let b: string = "val=${\n'
+        '    // } "\n'
+        '    40 + 2\n'
+        '  }"\n'
+        '  println(a)\n'
+        '  println(b)\n'
+        '  0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    interp_bin = reg_dir / "k1_interp_scanner"
+    ires = run_cmd([dew, "build", "--verify-ir", "-o", str(interp_bin), str(interp_k1)], cwd=repo, timeout=30)
+    if ires.returncode != 0:
+        print(f"FAIL: K1-6-06 nested interpolation build (rc={ires.returncode})\n{ires.stderr}{ires.stdout}", file=sys.stderr)
+        return False
+    irun = run_cmd([str(interp_bin)], cwd=repo, timeout=10)
+    if irun.returncode != 0 or irun.stdout.strip() != "outer inner 3\nval=42":
+        print(f"FAIL: K1-6-06 nested interpolation run (rc={irun.returncode}, out={irun.stdout!r})", file=sys.stderr)
+        return False
+
+    print("PASS: K1-6 runtime, POSIX & scanner regressions (x86_64 run + aarch64/riscv64 cross-compile + --verify-ir)")
     return True
 
 

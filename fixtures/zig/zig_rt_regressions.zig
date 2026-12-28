@@ -1,0 +1,139 @@
+const std = @import("std");
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+
+extern fn zig_rt_alloc_create_stack(cap_bytes: u64, track_leaks: u32) usize;
+extern fn zig_rt_alloc_raw(alloc_hdr: usize, nbytes: u64, log2_align: u32) usize;
+extern fn zig_rt_alloc_free(alloc_hdr: usize, ptr: usize, old_len: u64) void;
+extern fn zig_rt_alloc_remap(alloc_hdr: usize, ptr: usize, old_len: u64, log2_align: u32, new_len: u64) usize;
+extern fn zig_rt_alloc_destroy(alloc_hdr: usize) u64;
+extern fn zig_rt_alloc_live_count(alloc_hdr: usize) u64;
+extern fn zig_rt_vtable_alloc(ctx: usize, len: usize, alignment: u32, ret_addr: usize) usize;
+extern fn zig_rt_wide_shr(dst: usize, a: usize, shift: u32, bits: u32, is_signed: u32) void;
+
+test "ZIG6-02: allocator alignment honors valid aligns and rejects oversized log2_align" {
+    const hdr = zig_rt_alloc_create_stack(65536, 1);
+    try expect(hdr != 0);
+
+    // Valid alignments: 1, 8, 16, 64, 4096 bytes
+    const p1 = zig_rt_alloc_raw(hdr, 7, 0);
+    try expect(p1 != 0);
+    const p8 = zig_rt_alloc_raw(hdr, 13, 3);
+    try expect(p8 != 0 and (p8 % 8) == 0);
+    const p16 = zig_rt_alloc_raw(hdr, 24, 4);
+    try expect(p16 != 0 and (p16 % 16) == 0);
+    const p64 = zig_rt_alloc_raw(hdr, 32, 6);
+    try expect(p64 != 0 and (p64 % 64) == 0);
+    const p4k = zig_rt_alloc_raw(hdr, 64, 12);
+    try expect(p4k != 0 and (p4k % 4096) == 0);
+
+    // Oversized alignments (> 16, i.e., > 64 KiB) MUST return 0 (OOM), never misaligned ptr
+    try expectEqual(@as(usize, 0), zig_rt_alloc_raw(hdr, 16, 17));
+    try expectEqual(@as(usize, 0), zig_rt_alloc_raw(hdr, 16, 20));
+    try expectEqual(@as(usize, 0), zig_rt_alloc_raw(hdr, 16, 31));
+    try expectEqual(@as(usize, 0), zig_rt_alloc_raw(hdr, 16, 63));
+    try expectEqual(@as(usize, 0), zig_rt_vtable_alloc(hdr, 16, 20, 0));
+    try expectEqual(@as(usize, 0), zig_rt_vtable_alloc(hdr, 16, 0xFF00 | 17, 0));
+
+    zig_rt_alloc_free(hdr, p4k, 64);
+    zig_rt_alloc_free(hdr, p64, 32);
+    zig_rt_alloc_free(hdr, p16, 24);
+    zig_rt_alloc_free(hdr, p8, 13);
+    zig_rt_alloc_free(hdr, p1, 7);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(hdr));
+}
+
+test "ZIG6-02: high alignment 64 KiB works on 64-bit Linux" {
+    if (@import("builtin").os.tag == .linux and @sizeOf(usize) == 8) {
+        const hdr = zig_rt_alloc_create_stack(262144, 1);
+        try expect(hdr != 0);
+        const p64k = zig_rt_alloc_raw(hdr, 128, 16);
+        try expect(p64k != 0 and (p64k % 65536) == 0);
+        zig_rt_alloc_free(hdr, p64k, 128);
+        try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(hdr));
+    }
+}
+
+test "ZIG6-03: alloc/free/remap reuse without overlapping live blocks" {
+    const hdr = zig_rt_alloc_create_stack(65536, 1);
+    try expect(hdr != 0);
+
+    const a = zig_rt_alloc_raw(hdr, 32, 3);
+    const b = zig_rt_alloc_raw(hdr, 32, 3);
+    try expect(a != 0 and b != 0 and a != b);
+    try expect(b >= a + 32 or a >= b + 32);
+
+    // Free non-top block `a`, verify `b` remains live and next alloc `c` does not overlap `b`
+    zig_rt_alloc_free(hdr, a, 32);
+    try expectEqual(@as(u64, 1), zig_rt_alloc_live_count(hdr));
+
+    const c = zig_rt_alloc_raw(hdr, 32, 3);
+    try expect(c != 0 and c != b);
+    try expect(c >= b + 32 or b >= c + 32);
+
+    // Remap `c` with oversized alignment fails cleanly without losing live count
+    try expectEqual(@as(usize, 0), zig_rt_alloc_remap(hdr, c, 32, 20, 64));
+    try expectEqual(@as(u64, 2), zig_rt_alloc_live_count(hdr));
+
+    // Remap `b` to larger size relocates and frees old `b`
+    const b2 = zig_rt_alloc_remap(hdr, b, 32, 3, 96);
+    try expect(b2 != 0);
+    try expectEqual(@as(u64, 2), zig_rt_alloc_live_count(hdr));
+
+    zig_rt_alloc_free(hdr, b2, 96);
+    zig_rt_alloc_free(hdr, c, 32);
+    try expectEqual(@as(u64, 0), zig_rt_alloc_destroy(hdr));
+}
+
+test "ZIG6-07: wide right shift handles huge shift counts without U32 wraparound" {
+    var src: [4]u64 = .{ 0xDEAD_BEEF_1234_5678, 0x0123_4567_89AB_CDEF, 0, 0 };
+    var dst: [4]u64 = .{ 1, 1, 1, 1 };
+
+    // Logical shift right by 0xFFFF_FFFF must yield 0 (not wrap b + shift < cb)
+    zig_rt_wide_shr(@intFromPtr(&dst), @intFromPtr(&src), 0xFFFF_FFFF, 128, 0);
+    try expectEqual(@as(u64, 0), dst[0]);
+    try expectEqual(@as(u64, 0), dst[1]);
+
+    // Shift by 0xFFFF_FFFE and 0xFFFF_FF80 (would wrap with b=2 or b=128)
+    dst[0] = 0x5555;
+    dst[1] = 0xAAAA;
+    zig_rt_wide_shr(@intFromPtr(&dst), @intFromPtr(&src), 0xFFFF_FFFE, 128, 0);
+    try expectEqual(@as(u64, 0), dst[0]);
+    try expectEqual(@as(u64, 0), dst[1]);
+
+    // Arithmetic shift right of negative 128-bit value by 0xFFFF_FFFF fills with all 1s
+    var neg_src: [2]u64 = .{ 0x1234, 0x8000_0000_0000_0000 };
+    var neg_dst: [2]u64 = .{ 0, 0 };
+    zig_rt_wide_shr(@intFromPtr(&neg_dst), @intFromPtr(&neg_src), 0xFFFF_FFFF, 128, 1);
+    try expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFF), neg_dst[0]);
+    try expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFF), neg_dst[1]);
+
+    // Normal shift by 64 bits
+    zig_rt_wide_shr(@intFromPtr(&dst), @intFromPtr(&src), 64, 128, 0);
+    try expectEqual(@as(u64, 0x0123_4567_89AB_CDEF), dst[0]);
+    try expectEqual(@as(u64, 0), dst[1]);
+}
+
+test "ZIG6-04 and ZIG6-08: wide float conversions and signed wide div/rem" {
+    // -0.0 -> u128 == 0
+    var neg_zero: f64 = -0.0;
+    const u_from_nz: u128 = @intFromFloat(neg_zero);
+    try expectEqual(@as(u128, 0), u_from_nz);
+
+    // Positive float -> u128 and i128
+    var pos: f64 = 42.75;
+    try expectEqual(@as(u128, 42), @as(u128, @intFromFloat(pos)));
+    try expectEqual(@as(i128, 42), @as(i128, @intFromFloat(pos)));
+
+    // Negative float -> i128
+    var neg: f64 = -123.9;
+    try expectEqual(@as(i128, -123), @as(i128, @intFromFloat(neg)));
+
+    // Signed i128 div/rem normal & negative cases
+    var a: i128 = -100;
+    var b: i128 = 7;
+    try expectEqual(@as(i128, -14), @divTrunc(a, b));
+    try expectEqual(@as(i128, -2), @rem(a, b));
+    try expectEqual(@as(i128, -15), @divFloor(a, b));
+    try expectEqual(@as(i128, 5), @mod(a, b));
+}

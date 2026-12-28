@@ -201,6 +201,114 @@ def verify_zig_negative(compiler: str, tmp: Path):
     print(f"  [ok] zig_negative: {len(NEGATIVE_ZIG_CASES)}/{len(NEGATIVE_ZIG_CASES)} invalid programs rejected cleanly (rc=1)")
 
 
+TRAP_ZIG_CASES = [
+    (
+        "trap_neg_f64_to_u128",
+        "pub fn main() void { var x: f64 = -5.0; const y: u128 = @intFromFloat(x); _ = y; }",
+    ),
+    (
+        "trap_i128_min_div_neg1",
+        "pub fn main() void { var a: i128 = -170141183460469231731687303715884105728; var b: i128 = -1; const q = @divTrunc(a, b); _ = q; }",
+    ),
+    (
+        "trap_double_free",
+        "const std = @import(\"std\");\n"
+        "pub fn main() !void {\n"
+        "    var gpa = std.heap.GeneralPurposeAllocator(.{}){};\n"
+        "    const alloc = gpa.allocator();\n"
+        "    const a = try alloc.alloc(u8, 16);\n"
+        "    const b = try alloc.alloc(u8, 16);\n"
+        "    _ = b;\n"
+        "    alloc.free(a);\n"
+        "    alloc.free(a);\n"
+        "}",
+    ),
+]
+
+
+def verify_zig_traps(compiler: str, dewlink: str, tmp: Path):
+    trap_dir = tmp / "traps"
+    trap_dir.mkdir(exist_ok=True)
+    zig_rt = str(ROOT / "stdlib/zig_rt.dew")
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+    failed = []
+    for name, src in TRAP_ZIG_CASES:
+        p = trap_dir / f"{name}.zig"
+        p.write_text(src + "\n", encoding="utf-8")
+        obj = trap_dir / f"{name}.o"
+        exe = trap_dir / f"{name}"
+        with open(obj, "wb") as f:
+            rc = subprocess.run(
+                [compiler, "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", zig_rt, str(p)],
+                cwd=ROOT,
+                stdout=f,
+                stderr=subprocess.PIPE,
+                timeout=45,
+            )
+        if rc.returncode != 0:
+            failed.append((name, f"compile rc={rc.returncode} {rc.stderr.decode(errors='replace').strip()[:120]}"))
+            continue
+        run(
+            [dewlink, "--target", "x86_64", "--os", "linux", "--compiler", compiler, str(obj), "-o", str(exe)],
+            env=env,
+        )
+        rr = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True, timeout=5)
+        if rr.returncode != 70:
+            failed.append((name, f"expected trap exit 70, got rc={rr.returncode}"))
+    if failed:
+        lines = [f"  {n}: {msg}" for n, msg in failed]
+        raise RuntimeError(f"Zig runtime trap suite failed ({len(failed)}/{len(TRAP_ZIG_CASES)}):\n" + "\n".join(lines))
+    print(f"  [ok] zig_traps: {len(TRAP_ZIG_CASES)}/{len(TRAP_ZIG_CASES)} trap checks exited 70")
+
+
+def verify_zig_scanner_and_driver(compiler: str, dewlink: str, tmp: Path):
+    sd_dir = tmp / "scanner_driver"
+    sd_dir.mkdir(exist_ok=True)
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+
+    # ZIG6-05 (bare \r after // comment) + ZIG6-09 (long \u{...} char literal) + ZIG6-11 (&&x on non-x86_64)
+    cr_zig = sd_dir / "scanner_reg.zig"
+    cr_src = (
+        "fn expect(ok: bool) void { if (!ok) unreachable; }\r"
+        "pub fn main() void {\r"
+        "    // bare CR comment with brace }\r"
+        "    const ch = '\\u{000000000000000001}';\r"
+        "    expect(ch == 1);\r"
+        "    var x: u32 = 42;\r"
+        "    const p = &x;\r"
+        "    const pp = &&x;\r"
+        "    expect(p.* == 42 and pp.*.* == 42);\r"
+        "}\r"
+    )
+    cr_zig.write_bytes(cr_src.encode("utf-8"))
+    verify_zig_fixture(compiler, dewlink, "zig_scanner_reg", [str(cr_zig)], sd_dir)
+
+    # ZIG6-10 (@embedFile passed BEFORE .zig file, and assets starting with `freestanding;` / `# 1 "..."`)
+    fs_asset = sd_dir / "fs_asset.txt"
+    fs_asset.write_text("freestanding; hello\n", encoding="utf-8")
+    c_asset = sd_dir / "c_marker_asset.txt"
+    c_asset.write_text('# 1 "not_c.c"\nhello\n', encoding="utf-8")
+    emb_zig = sd_dir / "embed_order.zig"
+    emb_zig.write_text(
+        'const a = @embedFile("fs_asset.txt");\n'
+        'const b = @embedFile("c_marker_asset.txt");\n'
+        'pub fn main() void {\n'
+        '    if (a.len != 20 or a[0] != \'f\') unreachable;\n'
+        '    if (b.len != 20 or b[0] != \'#\') unreachable;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    verify_zig_fixture(
+        compiler,
+        dewlink,
+        "zig_embed_order",
+        [str(fs_asset), str(c_asset), str(emb_zig)],
+        sd_dir,
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -239,7 +347,16 @@ def main() -> int:
             [str(ROOT / "stdlib/zig_rt.dew"), str(ROOT / "fixtures/zig/zig_typecheck_regressions.zig")],
             tmp,
         )
+        verify_zig_fixture(
+            args.compiler,
+            args.dewlink,
+            "zig_rt_regressions",
+            [str(ROOT / "fixtures/zig/zig_rt_regressions.zig"), str(ROOT / "stdlib/zig_rt.dew")],
+            tmp,
+        )
         verify_zig_negative(args.compiler, tmp)
+        verify_zig_traps(args.compiler, args.dewlink, tmp)
+        verify_zig_scanner_and_driver(args.compiler, args.dewlink, tmp)
     print("check-zig ok: all Zig frontend & Dew+Zig interop checks passed across 4 targets")
     return 0
 

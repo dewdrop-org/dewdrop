@@ -37,10 +37,46 @@ extern "rt" {
 
 local const ZRT_HDR_BYTES: U64 = 64u64
 local const ZRT_OWNED_HDR_BYTES: U64 = 96u64
+local const ZRT_BLOCK_HDR_BYTES: U64 = 16u64
+local const ZRT_BLOCK_LIVE_MAGIC: U64 = 0x5A52_544C_4956_4531u64
+local const ZRT_BLOCK_FREED_MAGIC: U64 = 0x5A52_5446_5245_4531u64
+local const ZRT_MAX_LOG2_ALIGN: U32 = 16u32
 local const ZRT_DEFAULT_STACK_BYTES: U64 = 4194304u64     // 4 MiB initial virtual chunk; chains smoothly past 1 GiB+
 local const ZRT_MAX_AUTO_CHUNK: U64 = 1073741824u64       // Auto-doubling caps at 1 GiB/chunk (larger single allocs still allowed)
 local const ZRT_FLAG_OWNS_REGION: U64 = 1u64
 local const ZRT_FLAG_TRACK_LEAKS: U64 = 2u64
+
+#feature(target != "wasm32-unknown" && target != "wasm32-wasi" && target != "wasm32-js" && target != "wasm32-unknown-fp16" && target != "wasm32-wasi-fp16" && target != "wasm32-js-fp16")
+static mut ZRT_ALLOC_LOCK: U32 = 0u32
+
+#feature(target != "wasm32-unknown" && target != "wasm32-wasi" && target != "wasm32-js" && target != "wasm32-unknown-fp16" && target != "wasm32-wasi-fp16" && target != "wasm32-js-fp16")
+local fn zrt_alloc_lock() -> Unit {
+    prove sizeof::<U32>() == 4usize && alignof::<U32>() == 4usize;
+    let lock_addr = addr_of_mut(ZRT_ALLOC_LOCK);
+    while unsafe { atomic_cas::<U32>(lock_addr, 0u32, 1u32, 1u32, 0u32) } != 0u32 {
+    }
+}
+
+#feature(target != "wasm32-unknown" && target != "wasm32-wasi" && target != "wasm32-js" && target != "wasm32-unknown-fp16" && target != "wasm32-wasi-fp16" && target != "wasm32-js-fp16")
+local fn zrt_alloc_unlock() -> Unit {
+    prove sizeof::<U32>() == 4usize && alignof::<U32>() == 4usize;
+    let lock_addr = addr_of_mut(ZRT_ALLOC_LOCK);
+    unsafe { atomic_store::<U32>(lock_addr, 0u32, 2u32); }
+}
+
+#feature(target == "wasm32-unknown" || target == "wasm32-wasi" || target == "wasm32-js" || target == "wasm32-unknown-fp16" || target == "wasm32-wasi-fp16" || target == "wasm32-js-fp16")
+local fn zrt_alloc_lock() -> Unit {
+    let _ = 0u32;
+}
+
+#feature(target == "wasm32-unknown" || target == "wasm32-wasi" || target == "wasm32-js" || target == "wasm32-unknown-fp16" || target == "wasm32-wasi-fp16" || target == "wasm32-js-fp16")
+local fn zrt_alloc_unlock() -> Unit {
+    let _ = 0u32;
+}
+
+local fn zrt_trap() -> Unit {
+    zig_rt_panic(0usize, 0u64);
+}
 
 #feature(os == "linux" && (target == "x86_64" || target == "x86_64-fp16"))
 local const ZRT_SYS_WRITE: I64 = 1i64
@@ -167,7 +203,7 @@ pub fn zig_rt_syscall6(nr: U64, _args_ptr: USize) -> U64 {
 // ============================================================================
 
 #feature(os == "linux")
-local fn zrt_region_acquire(total_bytes: U64) -> USize {
+local fn zrt_region_acquire_unlocked(total_bytes: U64) -> USize {
     let req = if total_bytes < 4096u64 { 4096u64 } else { total_bytes };
     prove req >= 4096u64
     var args: [U64; 6] = zeroed;
@@ -186,7 +222,7 @@ local fn zrt_region_acquire(total_bytes: U64) -> USize {
 }
 
 #feature(os == "linux")
-local fn zrt_region_release(region: USize, total_bytes: U64) -> Unit {
+local fn zrt_region_release_unlocked(region: USize, total_bytes: U64) -> Unit {
     if region == 0usize {
         prove region == 0usize
         return;
@@ -196,17 +232,19 @@ local fn zrt_region_release(region: USize, total_bytes: U64) -> Unit {
 }
 
 // Portable non-Linux fallback (WASI / non-Linux test targets): pool of 16 disjoint 64 KiB stacks.
+// Backed by `[U64; 131072]` (exact same 1 MiB) so every slab start is 8-byte aligned.
 #feature(os != "linux")
 local const ZRT_SLAB_COUNT: U32 = 16u32
 #feature(os != "linux")
 local const ZRT_SLAB_SIZE: U32 = 65536u32
 #feature(os != "linux")
-static mut ZRT_SLAB_POOL: [U8; 1048576] = zeroed
+static mut ZRT_SLAB_POOL: [U64; 131072] = zeroed
 #feature(os != "linux")
 static mut ZRT_SLAB_USED: [U8; 16] = zeroed
 
 #feature(os != "linux")
-local fn zrt_region_acquire(_total_bytes: U64) -> USize {
+local fn zrt_region_acquire_unlocked(total_bytes: U64) -> USize {
+    if total_bytes > u64_from_u32(ZRT_SLAB_SIZE) { return 0usize; }
     let used_base = addr_of_mut(ZRT_SLAB_USED);
     let pool_base = addr_of_mut(ZRT_SLAB_POOL);
     var i = 0u32;
@@ -224,7 +262,7 @@ local fn zrt_region_acquire(_total_bytes: U64) -> USize {
 }
 
 #feature(os != "linux")
-local fn zrt_region_release(region: USize, _total_bytes: U64) -> Unit {
+local fn zrt_region_release_unlocked(region: USize, _total_bytes: U64) -> Unit {
     let pool_base = addr_of_mut(ZRT_SLAB_POOL);
     if region < pool_base { return; }
     let off = zrt_u64_from_usize(region - pool_base);
@@ -243,6 +281,7 @@ local fn zrt_page_align(n: U64) -> U64 {
     if aligned < 4096u64 { 4096u64 } else { aligned }
 }
 
+#feature(os == "linux")
 local fn zrt_default_region_cap(cap_bytes: U64) -> U64 {
     returns(r => r >= 4096u64)
     if sizeof::<USize>() == 4usize { return 65536u64; }
@@ -250,15 +289,22 @@ local fn zrt_default_region_cap(cap_bytes: U64) -> U64 {
     zrt_page_align(cap_bytes)
 }
 
-local fn zrt_chain_new_chunk(alloc_hdr: USize, nbytes: U64, align: U64) -> Bool {
+#feature(os != "linux")
+local fn zrt_default_region_cap(_cap_bytes: U64) -> U64 {
+    returns(r => r >= 4096u64)
+    u64_from_u32(ZRT_SLAB_SIZE)
+}
+
+#feature(os == "linux")
+local fn zrt_chain_new_chunk_unlocked(alloc_hdr: USize, nbytes: U64, align: U64) -> Bool {
     if alloc_hdr == 0usize || sizeof::<USize>() == 4usize { return false; }
     if nbytes > 0x7FFF_FFFF_FFFF_0000u64 || align > 65536u64 { return false; }
-    let min_req = nbytes + align + 16u64;
+    let min_req = nbytes + align + 32u64;
     let next_sz = unsafe { raw_read::<U64>(alloc_hdr + 80usize) };
     let base_sz = if next_sz < ZRT_DEFAULT_STACK_BYTES { ZRT_DEFAULT_STACK_BYTES } else { next_sz };
     let req_aligned = zrt_page_align(min_req);
     let chunk_sz = if req_aligned > base_sz { req_aligned } else { base_sz };
-    let chunk = zrt_region_acquire(chunk_sz);
+    let chunk = zrt_region_acquire_unlocked(chunk_sz);
     if chunk == 0usize {
         prove chunk == 0usize
         return false;
@@ -286,7 +332,34 @@ local fn zrt_chain_new_chunk(alloc_hdr: USize, nbytes: U64, align: U64) -> Bool 
     true
 }
 
-local fn zrt_release_extra_chunks(alloc_hdr: USize) -> Unit {
+#feature(os != "linux")
+local fn zrt_chain_new_chunk_unlocked(alloc_hdr: USize, nbytes: U64, align: U64) -> Bool {
+    if alloc_hdr == 0usize { return false; }
+    let slab_sz = u64_from_u32(ZRT_SLAB_SIZE);
+    if nbytes > slab_sz || align > slab_sz || align > 65536u64 { return false; }
+    if nbytes > slab_sz - align || nbytes + align > slab_sz - 32u64 { return false; }
+    let chunk = zrt_region_acquire_unlocked(slab_sz);
+    if chunk == 0usize {
+        prove chunk == 0usize
+        return false;
+    }
+    let old_extra = unsafe { raw_read::<USize>(alloc_hdr + 72usize) };
+    let usable = slab_sz - 16u64;
+    unsafe {
+        raw_write::<USize>(chunk, old_extra);
+        raw_write::<U64>(chunk + 8usize, slab_sz);
+        raw_write::<USize>(alloc_hdr, chunk + 16usize);
+        raw_write::<USize>(alloc_hdr + 8usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 16usize, zrt_usize_from_u64(usable));
+        raw_write::<USize>(alloc_hdr + 48usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 56usize, 0usize);
+        raw_write::<USize>(alloc_hdr + 72usize, chunk);
+        raw_write::<U64>(alloc_hdr + 80usize, slab_sz);
+    }
+    true
+}
+
+local fn zrt_release_extra_chunks_unlocked(alloc_hdr: USize) -> Unit {
     if alloc_hdr == 0usize {
         prove alloc_hdr == 0usize
         return;
@@ -298,7 +371,7 @@ local fn zrt_release_extra_chunks(alloc_hdr: USize) -> Unit {
         decreases 65536u32 - steps
         let nxt = unsafe { raw_read::<USize>(ch) };
         let sz = unsafe { raw_read::<U64>(ch + 8usize) };
-        zrt_region_release(ch, sz);
+        zrt_region_release_unlocked(ch, sz);
         ch = nxt;
         steps = steps + 1u32;
     }
@@ -326,10 +399,9 @@ local fn zrt_write_hdr(hdr: USize, base: USize, cap: U64, flags: U64) -> Unit {
     }
 }
 
-// Create a brand-new Zig allocator sitting in its own dedicated isolated stack region.
-pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
+local fn zig_rt_alloc_create_stack_unlocked(cap_bytes: U64, track_leaks: U32) -> USize {
     let total = zrt_default_region_cap(cap_bytes);
-    let region = zrt_region_acquire(total);
+    let region = zrt_region_acquire_unlocked(total);
     if region == 0usize {
         prove region == 0usize
         return 0usize;
@@ -353,13 +425,23 @@ pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
     region
 }
 
+// Create a brand-new Zig allocator sitting in its own dedicated isolated stack region.
+pub fn zig_rt_alloc_create_stack(cap_bytes: U64, track_leaks: U32) -> USize {
+    zrt_alloc_lock();
+    let region = zig_rt_alloc_create_stack_unlocked(cap_bytes, track_leaks);
+    zrt_alloc_unlock();
+    region
+}
+
 // Initialize a `FixedBufferAllocator` header backed strictly by caller's `[buf_ptr, buf_ptr + buf_len)`.
 pub fn zig_rt_alloc_init_fixed(hdr: USize, buf_ptr: USize, buf_len: U64) -> USize {
     if hdr == 0usize {
         prove hdr == 0usize
         return 0usize;
     }
+    zrt_alloc_lock();
     zrt_write_hdr(hdr, buf_ptr, buf_len, 0u64);
+    zrt_alloc_unlock();
     hdr
 }
 
@@ -384,36 +466,43 @@ pub fn zig_rt_page_size() -> U64 {
     4096u64
 }
 
-// Allocate `nbytes` aligned to `1 << log2_align` strictly from `alloc_hdr`'s own isolated stack.
-// Owned Linux allocators dynamically chain new `mmap` chunks on demand (scaling past 1 GiB+).
-// Supports up to 64 KiB (`log2_align <= 16`) alignment; returns 0 on OOM.
-pub fn zig_rt_alloc_raw(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize {
+local fn zig_rt_alloc_raw_unlocked(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize {
     if alloc_hdr == 0usize {
         prove alloc_hdr == 0usize
         return 0usize;
     }
-    let shift = if log2_align > 16u32 { 16u32 } else { log2_align };
-    let align = 1u64 << u64_from_u32(shift);
-    let mask = align - 1u64;
+    if log2_align > ZRT_MAX_LOG2_ALIGN { return 0usize; }
+    let align = 1u64 << u64_from_u32(log2_align);
+    let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
+    let is_owned = (flags & ZRT_FLAG_OWNS_REGION) != 0u64;
+    let hdr_pad = if is_owned { ZRT_BLOCK_HDR_BYTES } else { 0u64 };
+    let eff_align = if is_owned && align < 8u64 { 8u64 } else { align };
+    let mask = eff_align - 1u64;
+    let not_mask = mask ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    let max_u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
     var base = unsafe { raw_read::<USize>(alloc_hdr) };
     var cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
     var cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
     var base_u = zrt_u64_from_usize(base);
-    var abs_cur = base_u + cur;
-    var abs_aligned = (abs_cur + mask) & (0u64 - align);
-    var pad = abs_aligned - abs_cur;
-    if cur > cap || pad > cap - cur || nbytes > cap - (cur + pad) {
-        let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
-        if (flags & ZRT_FLAG_OWNS_REGION) == 0u64 { return 0usize; }
-        if !zrt_chain_new_chunk(alloc_hdr, nbytes, align) { return 0usize; }
+    if cur > cap || hdr_pad > max_u64 - cur || base_u > max_u64 - (cur + hdr_pad) { return 0usize; }
+    var abs_min = base_u + cur + hdr_pad;
+    if abs_min > max_u64 - mask { return 0usize; }
+    var abs_aligned = (abs_min + mask) & not_mask;
+    var pad = abs_aligned - (base_u + cur);
+    if pad > cap - cur || nbytes > cap - (cur + pad) {
+        if !is_owned { return 0usize; }
+        if !zrt_chain_new_chunk_unlocked(alloc_hdr, nbytes, eff_align) { return 0usize; }
         base = unsafe { raw_read::<USize>(alloc_hdr) };
         cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
         cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
         base_u = zrt_u64_from_usize(base);
-        abs_cur = base_u + cur;
-        abs_aligned = (abs_cur + mask) & (0u64 - align);
-        pad = abs_aligned - abs_cur;
-        if cur > cap || pad > cap - cur || nbytes > cap - (cur + pad) { return 0usize; }
+        if cur > cap || hdr_pad > max_u64 - cur || base_u > max_u64 - (cur + hdr_pad) { return 0usize; }
+        abs_min = base_u + cur + hdr_pad;
+        if abs_min > max_u64 - mask { return 0usize; }
+        abs_aligned = (abs_min + mask) & not_mask;
+        pad = abs_aligned - (base_u + cur);
+        if pad > cap - cur || nbytes > cap - (cur + pad) { return 0usize; }
     }
     let start = cur + pad;
     let next = start + nbytes;
@@ -421,6 +510,10 @@ pub fn zig_rt_alloc_raw(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize
     let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
     let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
     unsafe {
+        if is_owned {
+            raw_write::<U64>(ptr - 16usize, ZRT_BLOCK_LIVE_MAGIC);
+            raw_write::<U64>(ptr - 8usize, nbytes);
+        }
         raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(next));
         raw_write::<U64>(alloc_hdr + 32usize, live_a + 1u64);
         raw_write::<U64>(alloc_hdr + 40usize, live_b + nbytes);
@@ -430,10 +523,30 @@ pub fn zig_rt_alloc_raw(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize
     ptr
 }
 
-// In-place resize within `alloc_hdr`'s own isolated stack (succeeds when shrinking or at stack top).
-pub fn zig_rt_alloc_resize(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: U64) -> Bool {
+// Allocate `nbytes` aligned to `1 << log2_align` strictly from `alloc_hdr`'s own isolated stack.
+// Owned Linux allocators dynamically chain new `mmap` chunks on demand (scaling past 1 GiB+).
+// Supports up to 64 KiB (`log2_align <= 16`) alignment; returns 0 on unsupported align or OOM.
+pub fn zig_rt_alloc_raw(alloc_hdr: USize, nbytes: U64, log2_align: U32) -> USize {
+    if alloc_hdr == 0usize {
+        prove alloc_hdr == 0usize
+        return 0usize;
+    }
+    if log2_align > ZRT_MAX_LOG2_ALIGN { return 0usize; }
+    zrt_alloc_lock();
+    let ptr = zig_rt_alloc_raw_unlocked(alloc_hdr, nbytes, log2_align);
+    zrt_alloc_unlock();
+    ptr
+}
+
+local fn zig_rt_alloc_resize_unlocked(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: U64) -> Bool {
     if alloc_hdr == 0usize || ptr == 0usize { return false; }
-    let base = unsafe { raw_read::<USize>(alloc_hdr) };
+    let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
+    let is_owned = (flags & ZRT_FLAG_OWNS_REGION) != 0u64;
+    if is_owned {
+        if zrt_u64_from_usize(ptr) < ZRT_BLOCK_HDR_BYTES { return false; }
+        let magic = unsafe { raw_read::<U64>(ptr - 16usize) };
+        if magic != ZRT_BLOCK_LIVE_MAGIC { return false; }
+    }
     let cur = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
     let cap = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 16usize) });
     let last_ptr = unsafe { raw_read::<USize>(alloc_hdr + 48usize) };
@@ -441,9 +554,12 @@ pub fn zig_rt_alloc_resize(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: 
         let diff = old_len - new_len;
         let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
         let nb = if live_b >= diff { live_b - diff } else { 0u64 };
-        unsafe { raw_write::<U64>(alloc_hdr + 40usize, nb); }
-        if ptr == last_ptr && cur >= diff {
-            unsafe { raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(cur - diff)); }
+        unsafe {
+            if is_owned { raw_write::<U64>(ptr - 8usize, new_len); }
+            raw_write::<U64>(alloc_hdr + 40usize, nb);
+            if ptr == last_ptr && cur >= diff {
+                raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(cur - diff));
+            }
         }
         prove new_len <= old_len
         return true;
@@ -453,11 +569,20 @@ pub fn zig_rt_alloc_resize(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: 
     if cur > cap || grow > cap - cur { return false; }
     let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
     unsafe {
+        if is_owned { raw_write::<U64>(ptr - 8usize, new_len); }
         raw_write::<USize>(alloc_hdr + 8usize, zrt_usize_from_u64(cur + grow));
         raw_write::<U64>(alloc_hdr + 40usize, live_b + grow);
     }
-    let _ = base;
     true
+}
+
+// In-place resize within `alloc_hdr`'s own isolated stack (succeeds when shrinking or at stack top).
+pub fn zig_rt_alloc_resize(alloc_hdr: USize, ptr: USize, old_len: U64, new_len: U64) -> Bool {
+    if alloc_hdr == 0usize || ptr == 0usize { return false; }
+    zrt_alloc_lock();
+    let ok = zig_rt_alloc_resize_unlocked(alloc_hdr, ptr, old_len, new_len);
+    zrt_alloc_unlock();
+    ok
 }
 
 local fn zrt_memcpy(dst: USize, src: USize, nbytes: U64) -> Unit {
@@ -480,8 +605,14 @@ pub fn zig_rt_alloc_remap(alloc_hdr: USize, ptr: USize, old_len: U64, log2_align
         prove new_len == 0u64
         return 0usize;
     }
-    if zig_rt_alloc_resize(alloc_hdr, ptr, old_len, new_len) { return ptr; }
-    let nptr = zig_rt_alloc_raw(alloc_hdr, new_len, log2_align);
+    if log2_align > ZRT_MAX_LOG2_ALIGN { return 0usize; }
+    zrt_alloc_lock();
+    if zig_rt_alloc_resize_unlocked(alloc_hdr, ptr, old_len, new_len) {
+        zrt_alloc_unlock();
+        return ptr;
+    }
+    let nptr = zig_rt_alloc_raw_unlocked(alloc_hdr, new_len, log2_align);
+    zrt_alloc_unlock();
     if nptr == 0usize {
         prove nptr == 0usize
         return 0usize;
@@ -492,25 +623,63 @@ pub fn zig_rt_alloc_remap(alloc_hdr: USize, ptr: USize, old_len: U64, log2_align
     nptr
 }
 
-// Free an allocation from `alloc_hdr` (updates leak tracking and LIFO-reclaims stack top).
+// Free an allocation from `alloc_hdr` (detects double-free, updates leak tracking, and LIFO-reclaims stack top).
 pub fn zig_rt_alloc_free(alloc_hdr: USize, ptr: USize, old_len: U64) -> Unit {
     if alloc_hdr == 0usize {
         prove alloc_hdr == 0usize
         return;
     }
     if ptr == 0usize { return; }
+    zrt_alloc_lock();
+    let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
+    let is_owned = (flags & ZRT_FLAG_OWNS_REGION) != 0u64;
     let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
     let live_b = unsafe { raw_read::<U64>(alloc_hdr + 40usize) };
     let last_ptr = unsafe { raw_read::<USize>(alloc_hdr + 48usize) };
     let last_prev = unsafe { raw_read::<USize>(alloc_hdr + 56usize) };
+    if is_owned {
+        if zrt_u64_from_usize(ptr) < ZRT_BLOCK_HDR_BYTES {
+            zrt_alloc_unlock();
+            zrt_trap();
+            return;
+        }
+        let magic = unsafe { raw_read::<U64>(ptr - 16usize) };
+        if magic != ZRT_BLOCK_LIVE_MAGIC {
+            zrt_alloc_unlock();
+            zrt_trap();
+            return;
+        }
+        let blk_sz = unsafe { raw_read::<U64>(ptr - 8usize) };
+        unsafe {
+            raw_write::<U64>(ptr - 16usize, ZRT_BLOCK_FREED_MAGIC);
+            if live_a > 0u64 { raw_write::<U64>(alloc_hdr + 32usize, live_a - 1u64); }
+            raw_write::<U64>(alloc_hdr + 40usize, if live_b >= blk_sz { live_b - blk_sz } else { 0u64 });
+            if ptr == last_ptr {
+                raw_write::<USize>(alloc_hdr + 8usize, last_prev);
+                raw_write::<USize>(alloc_hdr + 48usize, 0usize);
+                raw_write::<USize>(alloc_hdr + 56usize, 0usize);
+            }
+        }
+        zrt_alloc_unlock();
+        return;
+    }
+    if live_a == 0u64 || (last_ptr == 0usize && ptr == last_prev) {
+        zrt_alloc_unlock();
+        zrt_trap();
+        return;
+    }
     unsafe {
-        if live_a > 0u64 { raw_write::<U64>(alloc_hdr + 32usize, live_a - 1u64); }
+        raw_write::<U64>(alloc_hdr + 32usize, live_a - 1u64);
         raw_write::<U64>(alloc_hdr + 40usize, if live_b >= old_len { live_b - old_len } else { 0u64 });
         if ptr == last_ptr {
             raw_write::<USize>(alloc_hdr + 8usize, last_prev);
             raw_write::<USize>(alloc_hdr + 48usize, 0usize);
+            raw_write::<USize>(alloc_hdr + 56usize, ptr);
+        } else if last_ptr == 0usize {
+            raw_write::<USize>(alloc_hdr + 56usize, ptr);
         }
     }
+    zrt_alloc_unlock();
 }
 
 // Reset an allocator's isolated stack cursor back to 0 (e.g. `ArenaAllocator.reset`, `FixedBufferAllocator.reset`).
@@ -520,9 +689,10 @@ pub fn zig_rt_alloc_reset(alloc_hdr: USize) -> Unit {
         prove alloc_hdr == 0usize
         return;
     }
+    zrt_alloc_lock();
     let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
     if (flags & ZRT_FLAG_OWNS_REGION) != 0u64 {
-        zrt_release_extra_chunks(alloc_hdr);
+        zrt_release_extra_chunks_unlocked(alloc_hdr);
         let first_cap = unsafe { raw_read::<U64>(alloc_hdr + 64usize) };
         let init_next = if first_cap + ZRT_OWNED_HDR_BYTES < ZRT_DEFAULT_STACK_BYTES {
             ZRT_DEFAULT_STACK_BYTES
@@ -544,6 +714,7 @@ pub fn zig_rt_alloc_reset(alloc_hdr: USize) -> Unit {
         raw_write::<USize>(alloc_hdr + 48usize, 0usize);
         raw_write::<USize>(alloc_hdr + 56usize, 0usize);
     }
+    zrt_alloc_unlock();
 }
 
 // Destroy an allocator, returning its remaining `live_allocs` count (0 = no leaks)
@@ -553,13 +724,15 @@ pub fn zig_rt_alloc_destroy(alloc_hdr: USize) -> U64 {
         prove alloc_hdr == 0usize
         return 0u64;
     }
+    zrt_alloc_lock();
     let flags = unsafe { raw_read::<U64>(alloc_hdr + 24usize) };
     let live_a = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
     if (flags & ZRT_FLAG_OWNS_REGION) != 0u64 {
-        zrt_release_extra_chunks(alloc_hdr);
+        zrt_release_extra_chunks_unlocked(alloc_hdr);
         let first_cap = unsafe { raw_read::<U64>(alloc_hdr + 64usize) };
-        zrt_region_release(alloc_hdr, first_cap + ZRT_OWNED_HDR_BYTES);
+        zrt_region_release_unlocked(alloc_hdr, first_cap + ZRT_OWNED_HDR_BYTES);
     }
+    zrt_alloc_unlock();
     live_a
 }
 
@@ -568,7 +741,10 @@ pub fn zig_rt_alloc_cursor(alloc_hdr: USize) -> U64 {
         prove alloc_hdr == 0usize
         return 0u64;
     }
-    zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) })
+    zrt_alloc_lock();
+    let c = zrt_u64_from_usize(unsafe { raw_read::<USize>(alloc_hdr + 8usize) });
+    zrt_alloc_unlock();
+    c
 }
 
 pub fn zig_rt_alloc_live_count(alloc_hdr: USize) -> U64 {
@@ -576,7 +752,10 @@ pub fn zig_rt_alloc_live_count(alloc_hdr: USize) -> U64 {
         prove alloc_hdr == 0usize
         return 0u64;
     }
-    unsafe { raw_read::<U64>(alloc_hdr + 32usize) }
+    zrt_alloc_lock();
+    let n = unsafe { raw_read::<U64>(alloc_hdr + 32usize) };
+    zrt_alloc_unlock();
+    n
 }
 
 // ============================================================================
@@ -588,27 +767,33 @@ local static mut ZRT_PAGE_STACK: [USize; 1] = zeroed
 
 // Dedicated isolated stack exclusively for `std.testing.allocator` (never shared with `page_allocator`).
 pub fn zig_rt_get_testing_stack() -> USize {
+    zrt_alloc_lock();
     let slot = addr_of_mut(ZRT_TESTING_STACK);
     let cur = unsafe { raw_read::<USize>(slot) };
     if cur != 0usize {
+        zrt_alloc_unlock();
         prove cur != 0usize
         return cur;
     }
-    let fresh = zig_rt_alloc_create_stack(ZRT_DEFAULT_STACK_BYTES, 1u32);
+    let fresh = zig_rt_alloc_create_stack_unlocked(ZRT_DEFAULT_STACK_BYTES, 1u32);
     unsafe { raw_write::<USize>(slot, fresh); }
+    zrt_alloc_unlock();
     fresh
 }
 
 // Dedicated isolated stack exclusively for `std.heap.page_allocator` (never shared with `testing.allocator`).
 pub fn zig_rt_get_page_stack() -> USize {
+    zrt_alloc_lock();
     let slot = addr_of_mut(ZRT_PAGE_STACK);
     let cur = unsafe { raw_read::<USize>(slot) };
     if cur != 0usize {
+        zrt_alloc_unlock();
         prove cur != 0usize
         return cur;
     }
-    let fresh = zig_rt_alloc_create_stack(ZRT_DEFAULT_STACK_BYTES, 0u32);
+    let fresh = zig_rt_alloc_create_stack_unlocked(ZRT_DEFAULT_STACK_BYTES, 0u32);
     unsafe { raw_write::<USize>(slot, fresh); }
+    zrt_alloc_unlock();
     fresh
 }
 
@@ -621,6 +806,7 @@ pub fn zig_rt_vtable_alloc(ctx: USize, len: USize, alignment: U32, _ret_addr: US
     let n = zrt_u64_from_usize(len);
     let l2 = alignment & 63u32;
     prove n >= 0u64 && l2 <= 63u32
+    if l2 > ZRT_MAX_LOG2_ALIGN { return 0usize; }
     zig_rt_alloc_raw(ctx, n, l2)
 }
 
@@ -643,6 +829,7 @@ pub fn zig_rt_vtable_remap(ctx: USize, mem_slice: USize, alignment: U32, new_len
     let old_len = zrt_u64_from_usize(unsafe { raw_read::<USize>(mem_slice + sizeof::<USize>()) });
     let l2 = alignment & 63u32;
     prove l2 <= 63u32
+    if new_len != 0usize && l2 > ZRT_MAX_LOG2_ALIGN { return 0usize; }
     zig_rt_alloc_remap(ctx, ptr, old_len, l2, zrt_u64_from_usize(new_len))
 }
 
@@ -1709,7 +1896,7 @@ pub fn zig_rt_wide_shr(dst: USize, a: USize, shift: U32, bits: U32, is_signed: U
     while b < cb {
         invariant b <= cb
         decreases cb - b
-        let bit_v = if b + shift < cb { zrt_wide_arr_get_bit(&va, b + shift) } else { sgn_fill };
+        let bit_v = if shift < cb && b < cb - shift { zrt_wide_arr_get_bit(&va, b + shift) } else { sgn_fill };
         if bit_v != 0u32 && (b >> 6u32) < res.length {
             res[b >> 6u32] = res[b >> 6u32] | (1u64 << u64_from_u32(b & 63u32));
         }
@@ -1755,8 +1942,35 @@ pub fn zig_rt_wide_divrem(q_dst: USize, r_dst: USize, a: USize, b: USize, bits: 
         bi = bi + 1u32;
     }
     if !b_nz {
-        let _ = 1u32 / 0u32;
+        zrt_trap();
         return;
+    }
+    // Check signed MIN_INT / -1 overflow -> trap cleanly (matches Zig safety)
+    if mode != 0u32 && sa && sb {
+        var b_is_one = vb.length > 0u32 && vb[0] == 1u64;
+        var ovi = 1u32;
+        while ovi < nl {
+            invariant ovi <= nl
+            decreases nl - ovi
+            if ovi < vb.length && vb[ovi] != 0u64 { b_is_one = false; }
+            ovi = ovi + 1u32;
+        }
+        if b_is_one {
+            let top_li = (cb - 1u32) >> 6u32;
+            let top_bit = 1u64 << u64_from_u32((cb - 1u32) & 63u32);
+            var a_is_min = top_li < va.length && va[top_li] == top_bit;
+            var ami = 0u32;
+            while ami < nl {
+                invariant ami <= nl
+                decreases nl - ami
+                if ami != top_li && ami < va.length && va[ami] != 0u64 { a_is_min = false; }
+                ami = ami + 1u32;
+            }
+            if a_is_min {
+                zrt_trap();
+                return;
+            }
+        }
     }
     // Binary long division: iterate bit = cb-1 down to 0
     var step = cb;
@@ -2021,8 +2235,26 @@ pub fn zig_rt_wide_from_f64(dst: USize, v: F64, bits: U32, is_signed: U32) -> Un
     let exp = u32_low((fb >> 52u64) & 2047u64);
     let mant = (fb & 0x000F_FFFF_FFFF_FFFFu64) | 0x0010_0000_0000_0000u64;
     prove exp <= 2047u32
-    if exp >= 1023u32 && exp < 2047u32 {
+    if exp == 2047u32 {
+        zrt_trap();
+        return;
+    }
+    if exp >= 1023u32 {
         let e = exp - 1023u32;
+        if is_signed == 0u32 {
+            if neg || e >= cb {
+                zrt_trap();
+                return;
+            }
+        } else if !neg {
+            if e >= cb - 1u32 {
+                zrt_trap();
+                return;
+            }
+        } else if e >= cb {
+            zrt_trap();
+            return;
+        }
         if e <= 52u32 {
             let shifted = mant >> u64_from_u32(52u32 - e);
             if res.length > 0u32 { res[0] = shifted; }
@@ -2042,6 +2274,18 @@ pub fn zig_rt_wide_from_f64(dst: USize, v: F64, bits: U32, is_signed: U32) -> Un
             }
         }
         if neg && is_signed != 0u32 {
+            if e == cb - 1u32 {
+                var ck = 0u32;
+                while ck < cb - 1u32 {
+                    invariant ck <= cb - 1u32
+                    decreases (cb - 1u32) - ck
+                    if zrt_wide_arr_get_bit(&res, ck) != 0u32 {
+                        zrt_trap();
+                        return;
+                    }
+                    ck = ck + 1u32;
+                }
+            }
             zrt_wide_arr_neg(&res, cb);
         }
     }
@@ -2375,11 +2619,29 @@ pub fn zig_rt_f128_to_wide(dst: USize, src: USize, bits: U32, is_signed: U32) ->
     let hi = unsafe { raw_read::<U64>(src + 8usize) };
     let sign = (hi >> 63u64) & 1u64;
     let exp = u32_low((hi >> 48u64) & 0x7FFFu64);
-    if exp < 16383u32 || exp == 32767u32 {
+    if exp == 32767u32 {
+        zrt_trap();
+        return;
+    }
+    if exp < 16383u32 {
         zrt_wide_store_arr(dst, cb, &res);
         return;
     }
     let e = exp - 16383u32;
+    if is_signed == 0u32 {
+        if sign != 0u64 || e >= cb {
+            zrt_trap();
+            return;
+        }
+    } else if sign == 0u64 {
+        if e >= cb - 1u32 {
+            zrt_trap();
+            return;
+        }
+    } else if e >= cb {
+        zrt_trap();
+        return;
+    }
     let sig_hi = 0x0001_0000_0000_0000u64 | (hi & 0x0000_FFFF_FFFF_FFFFu64);
     var k = 0u32;
     while k < 113u32 {
@@ -2404,6 +2666,18 @@ pub fn zig_rt_f128_to_wide(dst: USize, src: USize, bits: U32, is_signed: U32) ->
         k = k + 1u32;
     }
     if sign != 0u64 && is_signed != 0u32 {
+        if e == cb - 1u32 {
+            var ck = 0u32;
+            while ck < cb - 1u32 {
+                invariant ck <= cb - 1u32
+                decreases (cb - 1u32) - ck
+                if zrt_wide_arr_get_bit(&res, ck) != 0u32 {
+                    zrt_trap();
+                    return;
+                }
+                ck = ck + 1u32;
+            }
+        }
         zrt_wide_neg_arr(&res, cb);
     }
     zrt_wide_store_arr(dst, cb, &res);
@@ -2573,11 +2847,29 @@ pub fn zig_rt_f80_to_wide(dst: USize, src: USize, bits: U32, is_signed: U32) -> 
     let se = b0 | (b1 << 8u32);
     let sign = (se >> 15u32) & 1u32;
     let exp = se & 0x7FFFu32;
-    if exp < 16383u32 || exp == 32767u32 {
+    if exp == 32767u32 {
+        zrt_trap();
+        return;
+    }
+    if exp < 16383u32 {
         zrt_wide_store_arr(dst, cb, &res);
         return;
     }
     let e = exp - 16383u32;
+    if is_signed == 0u32 {
+        if sign != 0u32 || e >= cb {
+            zrt_trap();
+            return;
+        }
+    } else if sign == 0u32 {
+        if e >= cb - 1u32 {
+            zrt_trap();
+            return;
+        }
+    } else if e >= cb {
+        zrt_trap();
+        return;
+    }
     var k = 0u32;
     while k < 64u32 {
         invariant k <= 64u32
@@ -2594,6 +2886,18 @@ pub fn zig_rt_f80_to_wide(dst: USize, src: USize, bits: U32, is_signed: U32) -> 
         k = k + 1u32;
     }
     if sign != 0u32 && is_signed != 0u32 {
+        if e == cb - 1u32 {
+            var ck = 0u32;
+            while ck < cb - 1u32 {
+                invariant ck <= cb - 1u32
+                decreases (cb - 1u32) - ck
+                if zrt_wide_arr_get_bit(&res, ck) != 0u32 {
+                    zrt_trap();
+                    return;
+                }
+                ck = ck + 1u32;
+            }
+        }
         zrt_wide_neg_arr(&res, cb);
     }
     zrt_wide_store_arr(dst, cb, &res);

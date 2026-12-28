@@ -270,10 +270,24 @@ pub fn posix_madvise(addr: USize, len: USize, advice: I32) -> I32 {
 
 // --- Files, Directories, Poll, Fcntl ---
 
+#feature(os == "linux" && (target == "aarch64" || target == "aarch64-fp16"))
+local const K1P_O_DIRECTORY: I32 = 0x4000i32
+#feature(os == "linux" && target != "aarch64" && target != "aarch64-fp16")
+local const K1P_O_DIRECTORY: I32 = 0x10000i32
+
+#feature(os == "linux")
+local const K1P_O_CREAT: I32 = 0x40i32
+#feature(os == "linux")
+local const K1P_O_CLOEXEC: I32 = 0x80000i32
+#feature(os == "linux")
+local const K1P_O_TMPFILE_RAW: I32 = 0x400000i32
+
 #feature(os == "linux")
 pub fn open(path: USize, oflag: I32, mode: U32) -> I32 {
     prove SYS_OPENAT >= 0i64;
-    let m = if (oflag & 0x40i32) != 0i32 { k1p_u64_u32(mode) } else { 0u64 };
+    let tmpfile_mask = K1P_O_TMPFILE_RAW | K1P_O_DIRECTORY;
+    let need_mode = ((oflag & K1P_O_CREAT) != 0i32) || ((oflag & tmpfile_mask) == tmpfile_mask);
+    let m = if need_mode { k1p_u64_u32(mode) } else { 0u64 };
     k1p_ret_i32(k1p_sys5(SYS_OPENAT, AT_FDCWD_U64, k1p_u64_usize(path), k1p_u64_i32(oflag), m, 0u64))
 }
 
@@ -391,8 +405,9 @@ pub fn poll(fds: USize, nfds: U64, timeout_ms: I32) -> I32 {
 #feature(os == "linux")
 pub fn opendir(path: USize) -> USize {
     prove 4112usize >= 16usize;
-    // O_RDONLY | O_DIRECTORY (0x10000) | O_CLOEXEC (0x80000)
-    let fd = k1p_ret_i32(k1p_sys5(SYS_OPENAT, AT_FDCWD_U64, k1p_u64_usize(path), 0x90000u64, 0u64, 0u64));
+    // O_RDONLY | O_DIRECTORY (0x4000 on aarch64, 0x10000 on x86_64/riscv64) | O_CLOEXEC (0x80000)
+    let oflags = k1p_u64_i32(K1P_O_DIRECTORY | K1P_O_CLOEXEC);
+    let fd = k1p_ret_i32(k1p_sys5(SYS_OPENAT, AT_FDCWD_U64, k1p_u64_usize(path), oflags, 0u64, 0u64));
     if fd < 0i32 { return 0usize; }
     let dir = malloc(4112usize);
     if dir == 0usize {
@@ -416,10 +431,17 @@ pub fn readdir(dir: USize) -> USize {
     let fd = unsafe { raw_read::<I32>(dir) };
     var pos = unsafe { raw_read::<U32>(dir + 4usize) };
     var end = unsafe { raw_read::<U32>(dir + 8usize) };
+    if end > 4096u32 { end = 4096u32; }
     let buf = dir + 16usize;
     if pos >= end {
         let n = k1p_ret_i64(k1p_sys5(SYS_GETDENTS64, k1p_u64_i32(fd), k1p_u64_usize(buf), 4096u64, 0u64, 0u64));
-        if n <= 0i64 { return 0usize; }
+        if n <= 0i64 || n > 4096i64 {
+            unsafe {
+                raw_write::<U32>(dir + 4usize, 0u32);
+                raw_write::<U32>(dir + 8usize, 0u32);
+            }
+            return 0usize;
+        }
         pos = 0u32;
         end = u32_low(libc_u64_i64(n));
         unsafe {
@@ -427,9 +449,16 @@ pub fn readdir(dir: USize) -> USize {
             raw_write::<U32>(dir + 8usize, end);
         }
     }
+    if end - pos < 19u32 {
+        unsafe { raw_write::<U32>(dir + 4usize, end); }
+        return 0usize;
+    }
     let entry = buf + usize_from_u32(pos);
     let reclen = u32_from_u16(unsafe { raw_read::<U16>(entry + 16usize) });
-    if reclen == 0u32 { return 0usize; }
+    if reclen < 19u32 || reclen > end - pos {
+        unsafe { raw_write::<U32>(dir + 4usize, end); }
+        return 0usize;
+    }
     unsafe { raw_write::<U32>(dir + 4usize, pos + reclen); }
     entry
 }
@@ -465,12 +494,16 @@ pub fn getentropy(buf: USize, count: USize) -> I32 {
         libc_set_errno(LIBC_EIO);
         return -1i32;
     }
+    if count > 0usize && buf == 0usize {
+        libc_set_errno(14i32); // EFAULT
+        return -1i32;
+    }
     prove count <= 256usize;
     var done: USize = 0usize;
     var steps: U32 = 0u32;
-    while done < count && steps < 64u32 {
-        invariant steps <= 64u32;
-        decreases 64u32 - steps;
+    while done < count && steps < 512u32 {
+        invariant steps <= 512u32;
+        decreases 512u32 - steps;
         let rem = count - done;
         let n = k1p_sys5(SYS_GETRANDOM, k1p_u64_usize(buf + done), k1p_u64_usize(rem), 0u64, 0u64, 0u64);
         if n < 0i64 {
@@ -481,10 +514,22 @@ pub fn getentropy(buf: USize, count: USize) -> I32 {
             let _ = k1p_ret_i64(n);
             return -1i32;
         }
-        done = done + usize_from_u64_trunc(libc_u64_i64(n));
+        if n == 0i64 {
+            libc_set_errno(LIBC_EIO);
+            return -1i32;
+        }
+        let got = usize_from_u64_trunc(libc_u64_i64(n));
+        if got > rem {
+            libc_set_errno(LIBC_EIO);
+            return -1i32;
+        }
+        done = done + got;
         steps = steps + 1u32;
     }
-    if done < count { return -1i32; }
+    if done < count {
+        libc_set_errno(LIBC_EIO);
+        return -1i32;
+    }
     0i32
 }
 
@@ -709,23 +754,185 @@ pub fn getsockname(fd: I32, addr: USize, addrlen: USize) -> I32 {
 //   +0 ai_flags (i32), +4 ai_family (i32), +8 ai_socktype (i32), +12 ai_protocol (i32),
 //   +16 ai_addrlen (u32), +24 ai_addr (ptr), +32 ai_canonname (ptr), +40 ai_next (ptr)
 #feature(os == "linux")
-local fn k1p_alloc_ai_v4(o0: U8, o1: U8, o2: U8, o3: U8, socktype: I32) -> USize {
+local fn k1p_alloc_ai_v4(ip4_be: U32, port: U16, socktype: I32, protocol: I32) -> USize {
     prove 48usize + 16usize == 64usize;
     let mem = calloc(1usize, 64usize);
     if mem == 0usize { return 0usize; }
     let sa = mem + 48usize;
+    let pu = u32_from_u16(port);
     unsafe {
         raw_write::<I32>(mem + 4usize, 2i32); // AF_INET
         raw_write::<I32>(mem + 8usize, if socktype != 0i32 { socktype } else { 1i32 });
+        raw_write::<I32>(mem + 12usize, protocol);
         raw_write::<U32>(mem + 16usize, 16u32);
         raw_write::<USize>(mem + 24usize, sa);
         raw_write::<U16>(sa, 2u16); // AF_INET
-        raw_write::<U8>(sa + 4usize, o0);
-        raw_write::<U8>(sa + 5usize, o1);
-        raw_write::<U8>(sa + 6usize, o2);
-        raw_write::<U8>(sa + 7usize, o3);
+        raw_write::<U8>(sa + 2usize, u8_from_u32_trunc((pu >> 8u32) & 0xFFu32));
+        raw_write::<U8>(sa + 3usize, u8_from_u32_trunc(pu & 0xFFu32));
+        raw_write::<U8>(sa + 4usize, u8_from_u32_trunc((ip4_be >> 24u32) & 0xFFu32));
+        raw_write::<U8>(sa + 5usize, u8_from_u32_trunc((ip4_be >> 16u32) & 0xFFu32));
+        raw_write::<U8>(sa + 6usize, u8_from_u32_trunc((ip4_be >> 8u32) & 0xFFu32));
+        raw_write::<U8>(sa + 7usize, u8_from_u32_trunc(ip4_be & 0xFFu32));
     }
     mem
+}
+
+// Allocate one Linux `struct addrinfo` (48 B) + inline `sockaddr_in6` (28 B) = 80 B.
+#feature(os == "linux")
+local fn k1p_alloc_ai_v6(addr: &Array<U8>, port: U16, socktype: I32, protocol: I32) -> USize {
+    prove 48usize + 28usize <= 80usize;
+    if addr.length < 16u32 { return 0usize; }
+    let mem = calloc(1usize, 80usize);
+    if mem == 0usize { return 0usize; }
+    let sa = mem + 48usize;
+    let pu = u32_from_u16(port);
+    unsafe {
+        raw_write::<I32>(mem + 4usize, 10i32); // AF_INET6
+        raw_write::<I32>(mem + 8usize, if socktype != 0i32 { socktype } else { 1i32 });
+        raw_write::<I32>(mem + 12usize, protocol);
+        raw_write::<U32>(mem + 16usize, 28u32);
+        raw_write::<USize>(mem + 24usize, sa);
+        raw_write::<U16>(sa, 10u16); // AF_INET6
+        raw_write::<U8>(sa + 2usize, u8_from_u32_trunc((pu >> 8u32) & 0xFFu32));
+        raw_write::<U8>(sa + 3usize, u8_from_u32_trunc(pu & 0xFFu32));
+    }
+    var i: U32 = 0u32;
+    while i < 16u32 {
+        invariant i <= 16u32;
+        decreases 16u32 - i;
+        unsafe { raw_write::<U8>(sa + 8usize + usize_from_u32(i), addr[i]); }
+        i = i + 1u32;
+    }
+    mem
+}
+
+#feature(os == "linux")
+local fn k1p_parse_port(p: USize, out: &Array<U16>) -> Bool {
+    if out.length < 1u32 { return false; }
+    if p == 0usize {
+        out[0] = 0u16;
+        return true;
+    }
+    let b0 = unsafe { raw_read::<U8>(p) };
+    if b0 == 0u8 {
+        out[0] = 0u16;
+        return true;
+    }
+    var val: U32 = 0u32;
+    var i: U32 = 0u32;
+    while i < 6u32 {
+        invariant i <= 6u32;
+        decreases 6u32 - i;
+        let b = unsafe { raw_read::<U8>(p + usize_from_u32(i)) };
+        if b == 0u8 { break; }
+        if b < 48u8 || b > 57u8 { return false; }
+        val = val * 10u32 + u32_from_u8(b - 48u8);
+        if val > 65535u32 { return false; }
+        i = i + 1u32;
+    }
+    if i == 0u32 || unsafe { raw_read::<U8>(p + usize_from_u32(i)) } != 0u8 { return false; }
+    out[0] = u16_from_u32_trunc(val);
+    true
+}
+
+#feature(os == "linux")
+local fn k1p_hex_val(b: U8) -> I32 {
+    if b >= 48u8 && b <= 57u8 { return reinterpret::<I32>(u32_from_u8(b - 48u8)); }
+    if b >= 97u8 && b <= 102u8 { return reinterpret::<I32>(u32_from_u8(b - 87u8)); }
+    if b >= 65u8 && b <= 70u8 { return reinterpret::<I32>(u32_from_u8(b - 55u8)); }
+    -1i32
+}
+
+#feature(os == "linux")
+local fn k1p_parse_ipv6(p: USize, out: &Array<U8>) -> Bool {
+    if p == 0usize || out.length < 16u32 { return false; }
+    var z: U32 = 0u32;
+    while z < 16u32 {
+        invariant z <= 16u32;
+        decreases 16u32 - z;
+        out[z] = 0u8;
+        z = z + 1u32;
+    }
+    let head: Array<U16> = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16];
+    let tail: Array<U16> = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16];
+    var nh: U32 = 0u32;
+    var nt: U32 = 0u32;
+    var saw_dc = false;
+    var idx: U32 = 0u32;
+    let b0 = unsafe { raw_read::<U8>(p) };
+    if b0 == 0u8 { return false; }
+    if b0 == 58u8 {
+        if unsafe { raw_read::<U8>(p + 1usize) } != 58u8 { return false; }
+        saw_dc = true;
+        idx = 2u32;
+        if unsafe { raw_read::<U8>(p + 2usize) } == 0u8 { return true; }
+    }
+    var steps: U32 = 0u32;
+    while steps < 16u32 {
+        invariant steps <= 16u32;
+        decreases 16u32 - steps;
+        var grp: U32 = 0u32;
+        var digs: U32 = 0u32;
+        while digs < 5u32 {
+            invariant digs <= 5u32;
+            decreases 5u32 - digs;
+            let hv = k1p_hex_val(unsafe { raw_read::<U8>(p + usize_from_u32(idx)) });
+            if hv < 0i32 { break; }
+            grp = (grp << 4u32) | reinterpret::<U32>(hv);
+            idx = idx + 1u32;
+            digs = digs + 1u32;
+        }
+        if digs == 0u32 || digs > 4u32 { return false; }
+        if saw_dc {
+            if nt >= 8u32 { return false; }
+            tail[nt] = u16_from_u32_trunc(grp);
+            nt = nt + 1u32;
+        } else {
+            if nh >= 8u32 { return false; }
+            head[nh] = u16_from_u32_trunc(grp);
+            nh = nh + 1u32;
+        }
+        let sep = unsafe { raw_read::<U8>(p + usize_from_u32(idx)) };
+        if sep == 0u8 { break; }
+        if sep != 58u8 { return false; }
+        idx = idx + 1u32;
+        let nxt = unsafe { raw_read::<U8>(p + usize_from_u32(idx)) };
+        if nxt == 58u8 {
+            if saw_dc { return false; }
+            saw_dc = true;
+            idx = idx + 1u32;
+            if unsafe { raw_read::<U8>(p + usize_from_u32(idx)) } == 0u8 { break; }
+        } else if nxt == 0u8 {
+            return false;
+        }
+        steps = steps + 1u32;
+    }
+    if saw_dc {
+        if nh + nt >= 8u32 { return false; }
+    } else {
+        if nh != 8u32 { return false; }
+    }
+    var hi: U32 = 0u32;
+    while hi < nh {
+        invariant hi <= nh;
+        decreases nh - hi;
+        let v = u32_from_u16(head[hi]);
+        out[hi * 2u32] = u8_from_u32_trunc((v >> 8u32) & 0xFFu32);
+        out[hi * 2u32 + 1u32] = u8_from_u32_trunc(v & 0xFFu32);
+        hi = hi + 1u32;
+    }
+    let tail_start = 8u32 - nt;
+    var ti: U32 = 0u32;
+    while ti < nt {
+        invariant ti <= nt;
+        decreases nt - ti;
+        let v = u32_from_u16(tail[ti]);
+        let dst = (tail_start + ti) * 2u32;
+        out[dst] = u8_from_u32_trunc((v >> 8u32) & 0xFFu32);
+        out[dst + 1u32] = u8_from_u32_trunc(v & 0xFFu32);
+        ti = ti + 1u32;
+    }
+    true
 }
 
 #feature(os == "linux")
@@ -778,21 +985,58 @@ local fn k1p_parse_ipv4(p: USize, out: &Array<U8>) -> Bool {
 
 #feature(os == "linux")
 pub fn getaddrinfo(host: USize, service: USize, hints: USize, res_out: USize) -> I32 {
-    returns(r => r == 0i32 || r == -2i32 || r == -10i32)
-    let _ = service;
+    returns(r => r == 0i32 || r == -2i32 || r == -8i32 || r == -10i32)
     if res_out == 0usize { return -2i32; }
     unsafe { raw_write::<USize>(res_out, 0usize); }
-    if host == 0usize { return -2i32; }
+    if host == 0usize && service == 0usize { return -2i32; }
+    let port_buf: Array<U16> = [0u16];
+    if !k1p_parse_port(service, &port_buf) { return -8i32; } // EAI_SERVICE
+    let port = port_buf[0];
+    let flags = if hints != 0usize { unsafe { raw_read::<I32>(hints) } } else { 0i32 };
+    let family = if hints != 0usize { unsafe { raw_read::<I32>(hints + 4usize) } } else { 0i32 };
     let socktype = if hints != 0usize { unsafe { raw_read::<I32>(hints + 8usize) } } else { 1i32 };
+    let protocol = if hints != 0usize { unsafe { raw_read::<I32>(hints + 12usize) } } else { 0i32 };
+    if host == 0usize {
+        let passive = (flags & 1i32) != 0i32; // AI_PASSIVE
+        if family == 10i32 {
+            let v6: Array<U8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, if passive { 0u8 } else { 1u8 }];
+            let ai = k1p_alloc_ai_v6(&v6, port, socktype, protocol);
+            if ai == 0usize { return -10i32; }
+            unsafe { raw_write::<USize>(res_out, ai); }
+            return 0i32;
+        }
+        let ip4 = if passive { 0u32 } else { 0x7F00_0001u32 };
+        let ai = k1p_alloc_ai_v4(ip4, port, socktype, protocol);
+        if ai == 0usize { return -10i32; }
+        unsafe { raw_write::<USize>(res_out, ai); }
+        return 0i32;
+    }
     if k1p_cstr_eq_lit(host, "localhost") {
-        let ai = k1p_alloc_ai_v4(127u8, 0u8, 0u8, 1u8, socktype);
+        if family == 10i32 {
+            let v6: Array<U8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8];
+            let ai = k1p_alloc_ai_v6(&v6, port, socktype, protocol);
+            if ai == 0usize { return -10i32; }
+            unsafe { raw_write::<USize>(res_out, ai); }
+            return 0i32;
+        }
+        let ai = k1p_alloc_ai_v4(0x7F00_0001u32, port, socktype, protocol);
         if ai == 0usize { return -10i32; }
         unsafe { raw_write::<USize>(res_out, ai); }
         return 0i32;
     }
     let octs: Array<U8> = [0u8, 0u8, 0u8, 0u8];
     if k1p_parse_ipv4(host, &octs) {
-        let ai = k1p_alloc_ai_v4(octs[0], octs[1], octs[2], octs[3], socktype);
+        if family == 10i32 { return -2i32; }
+        let ip4 = (u32_from_u8(octs[0]) << 24u32) | (u32_from_u8(octs[1]) << 16u32) | (u32_from_u8(octs[2]) << 8u32) | u32_from_u8(octs[3]);
+        let ai = k1p_alloc_ai_v4(ip4, port, socktype, protocol);
+        if ai == 0usize { return -10i32; }
+        unsafe { raw_write::<USize>(res_out, ai); }
+        return 0i32;
+    }
+    let v6_buf: Array<U8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    if k1p_parse_ipv6(host, &v6_buf) {
+        if family == 2i32 { return -2i32; }
+        let ai = k1p_alloc_ai_v6(&v6_buf, port, socktype, protocol);
         if ai == 0usize { return -10i32; }
         unsafe { raw_write::<USize>(res_out, ai); }
         return 0i32;
@@ -858,9 +1102,65 @@ pub fn inotify_add_watch(fd: I32, path: USize, mask: U32) -> I32 {
 //   [+32] tid (U32, cleared & futex-woken by kernel via CLONE_CHILD_CLEARTID)
 //   [+40] mmap base (USize)
 //   [+48] mmap size (USize)
+//   [+56] ctx base (USize)
+//   [+64] ctx size (USize)
+//   [+72] detached reap list next (USize)
+#feature(os == "linux")
+local static mut K1P_DETACH_LOCK: U32 = 0u32
+#feature(os == "linux")
+local static mut K1P_DETACHED_HEAD: USize = 0usize
+
+#feature(os == "linux")
+local fn k1p_free_thread_mem(thread: USize) -> Unit {
+    let ctx = unsafe { raw_read::<USize>(thread + 56usize) };
+    let ctx_bytes = unsafe { raw_read::<USize>(thread + 64usize) };
+    let base = unsafe { raw_read::<USize>(thread + 40usize) };
+    let total = unsafe { raw_read::<USize>(thread + 48usize) };
+    if ctx != 0usize && ctx_bytes != 0usize {
+        let _ = munmap(ctx, ctx_bytes);
+    }
+    if base != 0usize && total != 0usize {
+        let _ = munmap(base, total);
+    }
+}
+
+#feature(os == "linux")
+local fn k1p_reap_detached() -> Unit {
+    let lock_ptr = addr_of_mut(K1P_DETACH_LOCK);
+    let head_ptr = addr_of_mut(K1P_DETACHED_HEAD);
+    while unsafe { atomic_cas::<U32>(lock_ptr, 0u32, 1u32, 1u32, 0u32) } != 0u32 {
+    }
+    var cur = unsafe { raw_read::<USize>(head_ptr) };
+    var prev: USize = 0usize;
+    var ready: USize = 0usize;
+    while cur != 0usize {
+        let nxt = unsafe { raw_read::<USize>(cur + 72usize) };
+        let tid = unsafe { atomic_load::<U32>(cur + 32usize, 1u32) };
+        if tid == 0u32 {
+            if prev == 0usize {
+                unsafe { raw_write::<USize>(head_ptr, nxt); }
+            } else {
+                unsafe { raw_write::<USize>(prev + 72usize, nxt); }
+            }
+            unsafe { raw_write::<USize>(cur + 72usize, ready); }
+            ready = cur;
+        } else {
+            prev = cur;
+        }
+        cur = nxt;
+    }
+    unsafe { atomic_store::<U32>(lock_ptr, 0u32, 2u32); }
+    while ready != 0usize {
+        let nxt = unsafe { raw_read::<USize>(ready + 72usize) };
+        k1p_free_thread_mem(ready);
+        ready = nxt;
+    }
+}
+
 #feature(os == "linux")
 pub fn pthread_create(out_thread: USize, attrs: USize, start_routine: USize, input: USize) -> I32 {
     let _ = attrs;
+    k1p_reap_detached();
     let total: USize = 1048576usize;
     prove total >= 4096usize;
     let base = mmap(0usize, total, 3i32, 0x22i32, -1i32, 0i64);
@@ -890,6 +1190,7 @@ pub fn pthread_create(out_thread: USize, attrs: USize, start_routine: USize, inp
         raw_write::<USize>(tls + 48usize, total);
         raw_write::<USize>(tls + 56usize, ctx);
         raw_write::<USize>(tls + 64usize, ctx_bytes);
+        raw_write::<USize>(tls + 72usize, 0usize);
     }
     let tid = k1p_thread_start(stack_top, start_routine, input, tls + 32usize, tls);
     if tid <= 0i64 {
@@ -917,23 +1218,30 @@ pub fn pthread_join(thread: USize, retval_out: USize) -> I32 {
         let rv = unsafe { raw_read::<USize>(thread + 24usize) };
         unsafe { raw_write::<USize>(retval_out, rv); }
     }
-    let ctx = unsafe { raw_read::<USize>(thread + 56usize) };
-    let ctx_bytes = unsafe { raw_read::<USize>(thread + 64usize) };
-    let base = unsafe { raw_read::<USize>(thread + 40usize) };
-    let total = unsafe { raw_read::<USize>(thread + 48usize) };
-    if ctx != 0usize && ctx_bytes != 0usize {
-        let _ = munmap(ctx, ctx_bytes);
-    }
-    if base != 0usize && total != 0usize {
-        let _ = munmap(base, total);
-    }
+    k1p_free_thread_mem(thread);
     0i32
 }
 
 #feature(os == "linux")
 pub fn pthread_detach(thread: USize) -> I32 {
-    returns(r => r == 0i32)
-    let _ = thread;
+    returns(r => r == 0i32 || r == LIBC_EINVAL)
+    if thread == 0usize { return LIBC_EINVAL; }
+    k1p_reap_detached();
+    let tid = unsafe { atomic_load::<U32>(thread + 32usize, 1u32) };
+    if tid == 0u32 {
+        k1p_free_thread_mem(thread);
+        return 0i32;
+    }
+    let lock_ptr = addr_of_mut(K1P_DETACH_LOCK);
+    let head_ptr = addr_of_mut(K1P_DETACHED_HEAD);
+    while unsafe { atomic_cas::<U32>(lock_ptr, 0u32, 1u32, 1u32, 0u32) } != 0u32 {
+    }
+    let old_head = unsafe { raw_read::<USize>(head_ptr) };
+    unsafe {
+        raw_write::<USize>(thread + 72usize, old_head);
+        raw_write::<USize>(head_ptr, thread);
+        atomic_store::<U32>(lock_ptr, 0u32, 2u32);
+    }
     0i32
 }
 

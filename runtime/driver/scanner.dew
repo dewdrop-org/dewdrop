@@ -676,7 +676,8 @@ local fn k1_utf8_check_prefix(ptr: Address, end_at: U32, count: U32, utf8_bits: 
 
 #feature(target == "x86_64")
 local fn k1_skip_line_comment(start: U32, limit: U32) -> U32 {
-    let v_nl = simd_splat<U8x16>(10u8);
+    let v_lf = simd_splat<U8x16>(10u8);
+    let v_cr = simd_splat<U8x16>(13u8);
     var pos = start;
     while pos < limit {
         let win = source_window(pos);
@@ -688,12 +689,17 @@ local fn k1_skip_line_comment(start: U32, limit: U32) -> U32 {
             decreases count - at
             let p = ptr + u32_pair(at, 0u32);
             let v = reinterpret<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8u64)));
-            let nl = simd_movemask(simd_cmpeq(v, v_nl)) & 65535u32;
+            let nl = simd_movemask(simd_or(simd_cmpeq(v, v_lf), simd_cmpeq(v, v_cr))) & 65535u32;
             let u8b = simd_movemask(v) & 65535u32;
             if nl != 0u32 {
                 let off = k1_ctz16(nl);
                 if u8b != 0u32 { let _ = k1_utf8_check_prefix(p, off, count - at, u8b); }
-                return pos + at + off + 1u32;
+                let hit = pos + at + off;
+                let hb = raw_load8(p + u32_pair(off, 0u32));
+                if hb == 13u32 && hit + 1u32 < limit && dh_source_byte(hit + 1u32) == 10u32 {
+                    return hit + 2u32;
+                }
+                return hit + 1u32;
             }
             if u8b != 0u32 { let _ = k1_utf8_check_prefix(p, 16u32, count - at, u8b); }
             at = at + 16u32;
@@ -702,7 +708,15 @@ local fn k1_skip_line_comment(start: U32, limit: U32) -> U32 {
         while at < count {
             invariant at <= count
             decreases count - at
-            if raw_load8(ptr + u32_pair(at, 0u32)) == 10u32 { return pos + at + 1u32; }
+            let b = raw_load8(ptr + u32_pair(at, 0u32));
+            if b == 10u32 { return pos + at + 1u32; }
+            if b == 13u32 {
+                let hit = pos + at;
+                if hit + 1u32 < limit && dh_source_byte(hit + 1u32) == 10u32 {
+                    return hit + 2u32;
+                }
+                return hit + 1u32;
+            }
             at = at + 1u32;
         }
         pos = pos + count;
@@ -714,7 +728,14 @@ local fn k1_skip_line_comment(start: U32, limit: U32) -> U32 {
 local fn k1_skip_line_comment(start: U32, limit: U32) -> U32 {
     returns(r => r <= limit)
     let nl = dh_source_line_end(start, limit);
-    if nl < limit { nl + 1u32 } else { limit }
+    if nl < limit {
+        if dh_source_byte(nl) == 13u32 && limit - nl >= 2u32 && dh_source_byte(nl + 1u32) == 10u32 {
+            return nl + 2u32;
+        }
+        nl + 1u32
+    } else {
+        limit
+    }
 }
 
 // Scan until `\n` or `\r` (exclusive) for Zig `\\...` multiline string literals.
@@ -904,15 +925,18 @@ local fn fe_skip_block_comment(start: U32, limit: U32) -> U64 {
 }
 
 // SIMD 16-byte string (`"..."` or `` `...` ``) scanner with optional `${...}` interpolation
-// (`allow_interp`) and parallel UTF-8 check.
+// (`allow_interp`) supporting arbitrarily nested interpolated strings and `//` / `/* */` comments.
 #feature(target == "x86_64")
 local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp: Bool) -> U32 {
     let v_del = if delim == 34u32 { simd_splat<U8x16>(34u8) } else { simd_splat<U8x16>(96u8) };
     let v_bs = simd_splat<U8x16>(92u8);
     let v_dlr = if allow_interp { simd_splat<U8x16>(36u8) } else { v_bs };
     var pos = open_pos + 1u32;
+    var cur_delim = delim;
     var interp_depth = 0u32;
-    var nested_delim = 0u32;
+    var stack_depth = 0u32;
+    var stk_delims = 0u64;
+    var stk_braces = 0u64;
     while pos < limit {
         let win = source_window(pos);
         let count = driver_min(window_remaining(win, pos), limit - pos);
@@ -923,7 +947,7 @@ local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp:
             invariant at <= count
             decreases count - at
             var cur_at = at;
-            if interp_depth == 0u32 && nested_delim == 0u32 && count - at >= 16u32 {
+            if interp_depth == 0u32 && stack_depth == 0u32 && count - at >= 16u32 {
                 let p = ptr + u32_pair(at, 0u32);
                 let v = reinterpret<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8u64)));
                 let sp = simd_movemask(simd_or(simd_cmpeq(v, v_del), simd_or(simd_cmpeq(v, v_bs), simd_cmpeq(v, v_dlr)))) & 65535u32;
@@ -940,36 +964,69 @@ local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp:
             }
             if cur_at < at || cur_at >= count { break; }
             let c = raw_load8(ptr + u32_pair(cur_at, 0u32));
-            if nested_delim != 0u32 {
-                if c == 92u32 && (pos + cur_at) + 1u32 < limit {
-                    if count - cur_at >= 2u32 { at = cur_at + 2u32; } else { pos = pos + cur_at + 2u32; jumped = true; break; }
-                    continue;
-                }
-                at = cur_at + 1u32;
-                if c == nested_delim { nested_delim = 0u32; }
-                continue;
-            }
+            let abs_pos = pos + cur_at;
             if interp_depth > 0u32 {
                 if c == 123u32 { interp_depth = interp_depth + 1u32; at = cur_at + 1u32; continue; }
                 if c == 125u32 { interp_depth = interp_depth - 1u32; at = cur_at + 1u32; continue; }
-                if c == 34u32 || c == 96u32 || c == 39u32 { nested_delim = c; at = cur_at + 1u32; continue; }
+                if c == 47u32 && abs_pos + 1u32 < limit {
+                    let nb = if cur_at + 1u32 < count { raw_load8(ptr + u32_pair(cur_at + 1u32, 0u32)) } else { dh_source_byte(abs_pos + 1u32) };
+                    if nb == 47u32 {
+                        pos = k1_skip_line_comment(abs_pos + 2u32, limit);
+                        jumped = true;
+                        break;
+                    }
+                    if nb == 42u32 {
+                        pos = u32_low(fe_skip_block_comment(abs_pos + 2u32, limit));
+                        jumped = true;
+                        break;
+                    }
+                }
+                if c == 39u32 {
+                    if limit - abs_pos >= 4u32 && dh_source_byte(abs_pos + 1u32) == 92u32 && dh_source_byte(abs_pos + 3u32) == 39u32 {
+                        if count - cur_at >= 4u32 { at = cur_at + 4u32; } else { pos = abs_pos + 4u32; jumped = true; break; }
+                        continue;
+                    }
+                    if limit - abs_pos >= 3u32 && dh_source_byte(abs_pos + 1u32) != 39u32 && dh_source_byte(abs_pos + 2u32) == 39u32 {
+                        if count - cur_at >= 3u32 { at = cur_at + 3u32; } else { pos = abs_pos + 3u32; jumped = true; break; }
+                        continue;
+                    }
+                    at = cur_at + 1u32;
+                    continue;
+                }
+                if (c == 34u32 || c == 96u32) && stack_depth < 8u32 {
+                    let sh = u64_from_u32(stack_depth * 8u32);
+                    let bd = if interp_depth > 255u32 { 255u32 } else { interp_depth };
+                    stk_delims = (stk_delims & ((255u64 << sh) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (u64_from_u32(cur_delim) << sh);
+                    stk_braces = (stk_braces & ((255u64 << sh) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (u64_from_u32(bd) << sh);
+                    stack_depth = stack_depth + 1u32;
+                    cur_delim = c;
+                    interp_depth = 0u32;
+                    at = cur_at + 1u32;
+                    continue;
+                }
                 at = cur_at + 1u32;
                 continue;
             }
-            if c == 92u32 && (pos + cur_at) + 1u32 < limit {
-                if count - cur_at >= 2u32 { at = cur_at + 2u32; } else { pos = pos + cur_at + 2u32; jumped = true; break; }
+            if c == 92u32 && abs_pos + 1u32 < limit {
+                if count - cur_at >= 2u32 { at = cur_at + 2u32; } else { pos = abs_pos + 2u32; jumped = true; break; }
                 continue;
             }
-            if allow_interp && c == 36u32 && (pos + cur_at) + 1u32 < limit {
-                let nb = if cur_at + 1u32 < count { raw_load8(ptr + u32_pair(cur_at + 1u32, 0u32)) } else { dh_source_byte(pos + cur_at + 1u32) };
+            if allow_interp && c == 36u32 && abs_pos + 1u32 < limit {
+                let nb = if cur_at + 1u32 < count { raw_load8(ptr + u32_pair(cur_at + 1u32, 0u32)) } else { dh_source_byte(abs_pos + 1u32) };
                 if nb == 123u32 {
                     interp_depth = 1u32;
-                    if count - cur_at >= 2u32 { at = cur_at + 2u32; } else { pos = pos + cur_at + 2u32; jumped = true; break; }
+                    if count - cur_at >= 2u32 { at = cur_at + 2u32; } else { pos = abs_pos + 2u32; jumped = true; break; }
                     continue;
                 }
             }
             at = cur_at + 1u32;
-            if c == delim { return pos + at; }
+            if c == cur_delim {
+                if stack_depth == 0u32 { return pos + at; }
+                stack_depth = stack_depth - 1u32;
+                let sh = u64_from_u32(stack_depth * 8u32);
+                cur_delim = u32_low((stk_delims >> sh) & 255u64);
+                interp_depth = u32_low((stk_braces >> sh) & 255u64);
+            }
         }
         if !jumped { pos = pos + count; }
     }
@@ -980,22 +1037,54 @@ local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp:
 local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp: Bool) -> U32 {
     if open_pos >= limit { return limit; }
     var pos = open_pos + 1u32;
+    var cur_delim = delim;
     var interp_depth = 0u32;
-    var nested_delim = 0u32;
+    var stack_depth = 0u32;
+    var stk_delims = 0u64;
+    var stk_braces = 0u64;
     while pos < limit {
         invariant pos <= limit
         decreases limit - pos
         let c = dh_source_byte(pos);
-        if nested_delim != 0u32 {
-            if c == 92u32 && limit - pos >= 2u32 { pos = pos + 2u32; continue; }
-            pos = pos + 1u32;
-            if c == nested_delim { nested_delim = 0u32; }
-            continue;
-        }
         if interp_depth > 0u32 {
             if c == 123u32 { interp_depth = interp_depth + 1u32; pos = pos + 1u32; continue; }
             if c == 125u32 { interp_depth = interp_depth - 1u32; pos = pos + 1u32; continue; }
-            if c == 34u32 || c == 96u32 || c == 39u32 { nested_delim = c; pos = pos + 1u32; continue; }
+            if c == 47u32 && limit - pos >= 2u32 {
+                let nb = dh_source_byte(pos + 1u32);
+                if nb == 47u32 {
+                    let nxt = k1_skip_line_comment(pos + 2u32, limit);
+                    if nxt > pos && nxt <= limit { pos = nxt; } else { pos = limit; }
+                    continue;
+                }
+                if nb == 42u32 {
+                    let nxt = u32_low(fe_skip_block_comment(pos + 2u32, limit));
+                    if nxt > pos && nxt <= limit { pos = nxt; } else { pos = limit; }
+                    continue;
+                }
+            }
+            if c == 39u32 {
+                if limit - pos >= 4u32 && dh_source_byte(pos + 1u32) == 92u32 && dh_source_byte(pos + 3u32) == 39u32 {
+                    pos = pos + 4u32;
+                    continue;
+                }
+                if limit - pos >= 3u32 && dh_source_byte(pos + 1u32) != 39u32 && dh_source_byte(pos + 2u32) == 39u32 {
+                    pos = pos + 3u32;
+                    continue;
+                }
+                pos = pos + 1u32;
+                continue;
+            }
+            if (c == 34u32 || c == 96u32) && stack_depth < 8u32 {
+                let sh = u64_from_u32(stack_depth * 8u32);
+                let bd = if interp_depth > 255u32 { 255u32 } else { interp_depth };
+                stk_delims = (stk_delims & ((255u64 << sh) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (u64_from_u32(cur_delim) << sh);
+                stk_braces = (stk_braces & ((255u64 << sh) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (u64_from_u32(bd) << sh);
+                stack_depth = stack_depth + 1u32;
+                cur_delim = c;
+                interp_depth = 0u32;
+                pos = pos + 1u32;
+                continue;
+            }
             pos = pos + 1u32;
             continue;
         }
@@ -1006,7 +1095,13 @@ local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp:
             continue;
         }
         pos = pos + 1u32;
-        if c == delim { return pos; }
+        if c == cur_delim {
+            if stack_depth == 0u32 { return pos; }
+            stack_depth = stack_depth - 1u32;
+            let sh = u64_from_u32(stack_depth * 8u32);
+            cur_delim = u32_low((stk_delims >> sh) & 255u64);
+            interp_depth = u32_low((stk_braces >> sh) & 255u64);
+        }
     }
     limit
 }
@@ -1014,16 +1109,15 @@ local fn fe_scan_string_end(open_pos: U32, limit: U32, delim: U32, allow_interp:
 // Zig character literal scanner supporting `'a'`, `'\n'`, `'\xNN'`, `'\u{...}'`, and UTF-8.
 local fn fe_scan_zig_char_end(pos: U32, limit: U32) -> U32 {
     if pos >= limit { return limit; }
-    let end_cap = if limit - pos > 16u32 { pos + 16u32 } else { limit };
     var p = pos + 1u32;
-    if p >= end_cap { return end_cap; }
-    while p < end_cap {
-        invariant p <= end_cap
-        decreases end_cap - p
+    if p >= limit { return limit; }
+    while p < limit {
+        invariant p <= limit
+        decreases limit - p
         let c = dh_source_byte(p);
         if c == 10u32 || c == 13u32 { return pos + 1u32; }
         if c == 92u32 {
-            if end_cap - p < 2u32 { return pos + 1u32; }
+            if limit - p < 2u32 { return pos + 1u32; }
             p = p + 2u32;
             continue;
         }
@@ -1188,7 +1282,7 @@ export fn dh_source_fe_scan_token(start: U32, limit: U32, dialect_flags: U32) ->
                 if b1 == 47u32 {
                     flags = flags | 1u32;
                     let after = k1_skip_line_comment(pos + 2u32, limit);
-                    if after > pos + 2u32 && dh_source_byte(after - 1u32) == 10u32 { flags = flags | 2u32; }
+                    if after > pos + 2u32 && (dh_source_byte(after - 1u32) == 10u32 || dh_source_byte(after - 1u32) == 13u32) { flags = flags | 2u32; }
                     pos = after;
                     continue;
                 }
