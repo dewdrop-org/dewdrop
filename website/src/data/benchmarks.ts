@@ -18590,6 +18590,13 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
       "highlight": false
     },
     {
+      "name": "Rocq",
+      "ratio": "39.9× slower",
+      "detail": "77 ms · 77 MiB",
+      "pct": 64,
+      "highlight": false
+    },
+    {
       "name": "bee-lean (Lean 4)",
       "ratio": "53.5× slower",
       "detail": "125 ms · 160 MiB",
@@ -18605,28 +18612,28 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
     },
     {
       "name": "Lean 4",
-      "ratio": "84.0× slower",
+      "ratio": "83.9× slower",
       "detail": "133 ms · 327 MiB",
       "pct": 77,
       "highlight": false
     },
     {
       "name": "slean (Lean 4)",
-      "ratio": "115.9× slower",
+      "ratio": "115.8× slower",
       "detail": "196 ms · 672 MiB",
       "pct": 82,
       "highlight": false
     },
     {
       "name": "Verus (Rust)",
-      "ratio": "279.0× slower",
+      "ratio": "278.7× slower",
       "detail": "539 ms · 342 MiB",
       "pct": 96,
       "highlight": false
     },
     {
       "name": "Dafny",
-      "ratio": "349.5× slower",
+      "ratio": "349.2× slower",
       "detail": "668 ms · 96 MiB",
       "pct": 100,
       "highlight": false
@@ -18636,12 +18643,12 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
 };
 
 export const SELF_VERIFY_STATS: SelfVerifyStats = {
-  "totalFiles": 393,
-  "selfHostFiles": 115,
+  "totalFiles": 418,
+  "selfHostFiles": 134,
   "layers": [
     {
       "layer": "self_host/",
-      "files": "115 / 115",
+      "files": "134 / 134",
       "scope": "Dew and C99 compiler and proof checker"
     },
     {
@@ -18651,12 +18658,12 @@ export const SELF_VERIFY_STATS: SelfVerifyStats = {
     },
     {
       "layer": "stdlib/",
-      "files": "84 / 84",
+      "files": "89 / 89",
       "scope": "Standard library, proof stdlib, and bundled C library modules"
     },
     {
       "layer": "tooling/",
-      "files": "76 / 76",
+      "files": "77 / 77",
       "scope": "CLI, linker, formatter, test runner, and language server"
     },
     {
