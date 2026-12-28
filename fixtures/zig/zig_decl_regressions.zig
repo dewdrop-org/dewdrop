@@ -483,6 +483,162 @@ fn testWaveR2ERegressions() void {
     expect(@as(u16, @bitCast(r2_cg16)) == 0x3E00);
 }
 
+// ============================================================================
+// Wave R3-E Regressions (ZIG-R3-1-01..20 & ZIG-R3-2-02)
+// ============================================================================
+
+// ZIG-R3-1-01: Negative i128 global literal & expression sign-extension
+const r3_i128_neg1: i128 = -1;
+const r3_i128_neg42: i128 = -42;
+const r3_i128_expr: i128 = 0 - 1;
+
+// ZIG-R3-1-02: f128 subnormal hex float single round-to-nearest-even
+const r3_f128_sub: f128 = 0x1.0000000000000000000000000000c0p-16383;
+
+// ZIG-R3-1-03: f16 hex float single rounding (no double-rounding via f64)
+const r3_f16_1: f16 = 0x1.002000000000001p0;
+const r3_f16_sub: f16 = 0x1.000000000000001p-25;
+
+// ZIG-R3-1-04: Large / high-range u64 comptime args in type constructors
+fn R3U64Box(comptime n: u64) type {
+    return struct {
+        pub const v: u64 = n;
+    };
+}
+
+// ZIG-R3-1-05: Domain-tagged child_scope prevents Box(null)/Box(.forward)/Box(0) collision
+fn R3TagBox(comptime x: anytype) type {
+    _ = x;
+    return struct {
+        pub const id: u32 = 1;
+    };
+}
+
+// ZIG-R3-1-06: Mixed signed/unsigned const comparisons
+const r3_mix_gt = 0xFFFF_FFFF_FFFF_FFFF > -1;
+const r3_mix_lt = -1 < 0xFFFF_FFFF_FFFF_FFFF;
+const r3_mix_eq = 0xFFFF_FFFF_FFFF_FFFF == -1;
+const r3_mix_pos_gt = @as(u64, 10) > @as(i32, 5);
+
+// ZIG-R3-1-07: union(enum) field: Type = tag syncs auto-increment
+const R3UnionAutoTag = union(enum) {
+    a: u32 = 10,
+    b: u32,
+};
+
+// ZIG-R3-1-08: packed struct > 128 bits rounds size up to alignment multiple
+const R3PackedBig = packed struct { a: u128, b: u8 };
+const R3PackedBigReified = @Struct(.@"packed", null, &.{ "a", "b" }, &.{ u128, u8 }, &.{ .{}, .{} });
+const R3PackedBigInlineHolder = struct {
+    p: packed struct { a: u128, b: u8 },
+};
+
+// ZIG-R3-1-09: Valid wide signed enum(i200) min = -(1 << 199)
+const R3EnumI200 = enum(i200) {
+    min = -(1 << 199),
+    zero = 0,
+};
+
+// ZIG-R3-1-12: Valid self-referential generic type constructor via optional pointer
+fn R3OkNode(comptime T: type) type {
+    return struct {
+        x: T,
+        next: ?*R3OkNode(T),
+    };
+}
+
+// ZIG-R3-1-13 & ZIG-R3-1-14: Valid packed union & exact-width packed struct(T)
+const R3ValidPackedUnion = packed union(u16) { a: u16, b: i16 };
+const R3ValidPackedU16 = packed struct(u16) { lo: u8, hi: u8 };
+const R3ValidPackedReifiedU16 = @Struct(.@"packed", u16, &.{ "lo", "hi" }, &.{ u8, u8 }, &.{ .{}, .{} });
+
+// ZIG-R3-1-19: String/slice comptime arg in type constructor
+fn R3StrBox(comptime s: []const u8) type {
+    return struct {
+        pub const n = s.len;
+    };
+}
+
+// ZIG-R3-2-02: Aligned slice preserves align(N) for @alignCast
+var r3_aligned_buf: [16]u8 align(8) = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+fn testWaveR3ERegressions() void {
+    // 01
+    expect(r3_i128_neg1 == -1);
+    expect(r3_i128_neg42 == -42);
+    expect(r3_i128_expr == -1);
+
+    // 02
+    const f128_bits: u128 = @bitCast(r3_f128_sub);
+    expect(f128_bits == 0x0000_8000_0000_0000_0000_0000_0000_0000);
+
+    // 03
+    expect(@as(u16, @bitCast(r3_f16_1)) == 0x3C01);
+    expect(@as(u16, @bitCast(r3_f16_sub)) == 0x0001);
+
+    // 04
+    expect(R3U64Box(0x1_0000_0000).v == 0x1_0000_0000);
+    expect(R3U64Box(0x4000_0000).v == 0x4000_0000);
+    expect(R3U64Box(0x5E00_0000).v == 0x5E00_0000);
+
+    // 05
+    expect(@sizeOf(R3TagBox(null)) == 0 and @sizeOf(R3TagBox(0)) == 0 and @sizeOf(R3TagBox(.forward)) == 0);
+    expect(R3TagBox(null) == R3TagBox(null));
+    expect(R3TagBox(.forward) == R3TagBox(.forward));
+
+    // 06
+    expect(r3_mix_gt == true);
+    expect(r3_mix_lt == true);
+    expect(r3_mix_eq == false);
+    expect(r3_mix_pos_gt == true);
+
+    // 07
+    const ut: R3UnionAutoTag = .{ .b = 77 };
+    expect(@intFromEnum(ut) == 11);
+    expect(ut.b == 77);
+
+    // 08
+    expect(@sizeOf(R3PackedBig) == 32);
+    expect(@alignOf(R3PackedBig) == 16);
+    expect(@sizeOf(R3PackedBig) % @alignOf(R3PackedBig) == 0);
+    expect(@sizeOf(R3PackedBigReified) == 32);
+    expect(@alignOf(R3PackedBigReified) == 16);
+    expect(@sizeOf(R3PackedBigInlineHolder) == 32);
+
+    // 09
+    expect(@intFromEnum(R3EnumI200.zero) == 0);
+    expect(@intFromEnum(R3EnumI200.min) == -(1 << 199));
+
+    // 11 (valid peer types)
+    expect(@TypeOf(@as(i16, 1), @as(u8, 2)) == i16);
+    expect(@TypeOf(@as(u8, 1), @as(u16, 2)) == u16);
+
+    // 12
+    expect(@sizeOf(R3OkNode(u32)) > 0);
+
+    // 13 & 14
+    expect(@sizeOf(R3ValidPackedUnion) == 2);
+    expect(@sizeOf(R3ValidPackedU16) == 2);
+    expect(@sizeOf(R3ValidPackedReifiedU16) == 2);
+
+    // 15
+    expect(@bitSizeOf(u65535) == 65535);
+
+    // 19
+    expect(R3StrBox("hello").n == 5);
+
+    // 20 (valid underscore literals)
+    const ok_hex: u32 = 0x1_23;
+    const ok_dec: u32 = 1_000;
+    const ok_flt: f64 = 0x1.0_0p0;
+    expect(ok_hex == 0x123 and ok_dec == 1000 and ok_flt == 1.0);
+
+    // ZIG-R3-2-02 (aligned slice @alignCast succeeds)
+    const base_sl: []u8 = r3_aligned_buf[0..8];
+    const al_sl: []align(8) u8 = @alignCast(base_sl);
+    expect(al_sl.len == 8 and al_sl[0] == 1);
+}
+
 pub fn main() void {
     testTaggedUnionLayout();
     testInlineContainerReify();
@@ -497,4 +653,5 @@ pub fn main() void {
     testComptimeMisc();
     testHexFloats();
     testWaveR2ERegressions();
+    testWaveR3ERegressions();
 }
