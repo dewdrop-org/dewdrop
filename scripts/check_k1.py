@@ -390,6 +390,67 @@ def verify_k1_typecheck_and_comptime(compiler: str, dew: str, repo: Path, tmp: P
         ("match_scope_leak", "type o = either { none, some(i64) }\nfn main(): i32 { let v: o = :some(5); if v is { :some leaked -> let _ = leaked, :none -> {} }; let _ = leaked; 0i32 }"),
         ("static_fuel_oom", "fn fib(n: i64): i64 { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main(): i32 { let _x: i64 = #static fib(35); 0i32 }"),
         ("static_trap", "fn main(): i32 { let _x: i64 = #static { assert(false); 1 }; 0i32 }"),
+        # Wave 2B-2 negative regressions
+        ("dot_non_exh", "type c = either { r, g, b }\nfn f(x: c): i64 { if x is { .r -> 1 } }\nfn main(): i32 { f(.r).as[i32] }"),
+        ("null_non_exh", "fn f(x: ?i32): i64 { if x is { null -> 1 } }\nfn main(): i32 { f(:none).as[i32] }"),
+        ("bogus_variant", "type c = either { r, g }\nfn main(): i32 { let x: c = :r; if x is :bogus { 1i32 } else { 0i32 } }"),
+        ("bogus_field", "type pt = { x: i64 }\nfn main(): i32 { let p = pt.{ x = 1 }; if p is .{ bogus = 99 } { 1i32 } else { 0i32 } }"),
+        ("coalesce_int", "fn main(): i32 { let _ = (42:i32) ? 99; 0i32 }"),
+        ("coalesce_rhs_mismatch", 'fn main(): i32 { let o: ?i32 = :none; let _ = o ? "bad"; 0i32 }'),
+        ("or_bind_mismatch", 'type p = { x: i64, y: string }\nfn f(v: p): i64 { if v is { .{ x = a } or .{ y = a } -> 1 } }\nfn main(): i32 { f(p.{ x = 1, y = "hi" }).as[i32] }'),
+        ("is_not_leak", "fn main(): i32 { let o: ?i32 = :none; if not (o is :some(v)) { return v }; 0i32 }"),
+        ("is_let_leak", "fn main(): i32 { let o: ?i32 = :none; let _ok = o is :some(v); v }"),
+        ("bang_on_int", "fn main(): i32 { let x: i32 = 42i32; x.! }"),
+        ("defer_break", "fn main(): i32 { loop { defer { break }; break }; 0i32 }"),
+        ("defer_continue", "fn main(): i32 { for i in 0.until(3) { defer { continue } }; 0i32 }"),
+        ("defer_return", "fn f(): i32 { defer { return 1i32 }; 0i32 }\nfn main(): i32 { f() }"),
+        ("continue_outside", "fn main(): i32 { continue; 0i32 }"),
+        ("break_bad_label", "fn main(): i32 { loop { break @nope }; 0i32 }"),
+        ("loop_break_mismatch", 'fn main(): i32 { let _ = loop { if true { break 1 } else { break "x" } }; 0i32 }'),
+        ("loop_bare_and_val", "fn f(c: bool): i64 { loop { if c { break } else { break 77 } } }\nfn main(): i32 { f(true).as[i32] }"),
+        ("sret_missing_ret", "type big = { a: i64, b: i64, c: i64 }\nfn f(): big { let _x = 1 }\nfn main(): i32 { let _ = f(); 0i32 }"),
+        ("defer_r_leak", "fn f(): i64 { defer r. { let _ = later }; let later: i64 = 9; 1 }\nfn main(): i32 { f().as[i32] }"),
+        ("assign_immut_glb", "let G: i64 = 1\nfn main(): i32 { G = 2; 0i32 }"),
+        ("clo_nonexistent", "fn main(): i32 { let _f = fn[nonexistent](). 1; 0i32 }"),
+        ("let_semi_no_init", "fn main(): i32 { let x: i32; 42i32 }"),
+        ("foo_seek_end", "fn main(): i32 { let _ = foo/SEEK_END; 0i32 }"),
+        ("i8_200", "fn main(): i32 { let _x: i8 = 200; 0i32 }"),
+        # Wave 2B-1 negative regressions (generics, abilities, layouts, comptime, lexer)
+        ("blanket_bound_fail", "ability A { fn a(self): int }\nability B { fn b(self): int }\nimpl[t: A] B for t { fn b(self): int { 1 } }\ntype NeedB[t: B] = { x: t }\ntype NoA = { v: int }\nfn main(): i32 { let x: NeedB[NoA] = .{ x = .{ v = 1 } }; 0 }"),
+        ("into_targs_mismatch", "ability Into[out] { fn into-val(self): out }\ntype S = { v: int }\nimpl Into[int] for S { fn into-val(self): int { self.v } }\ntype NeedStr[t: Into[string]] = { x: t }\nfn main(): i32 { let x: NeedStr[S] = .{ x = .{ v = 1 } }; 0 }"),
+        ("ptr_impl_not_val", "ability Foo { fn foo(self): int }\ntype S = { v: int }\nimpl Foo for *S { fn foo(self): int { self.v } }\ntype NeedFoo[t: Foo] = { x: t }\nfn main(): i32 { let x: NeedFoo[S] = .{ x = .{ v = 1 } }; 0 }"),
+        ("nested_generic_bound", "ability Must { fn m(self): int }\ntype Inner[t: Must] = { x: t }\ntype Outer[t] = { inn: Inner[t] }\ntype Nope = { v: int }\nfn main(): i32 { let o: Outer[Nope] = .{ inn = .{ x = .{ v = 1 } } }; 0 }"),
+        ("impl_where_type_inst", "ability A { fn a(self): int }\nability B { fn b(self): int }\nimpl[t] B for t where t: A { fn b(self): int { 1 } }\ntype Nope = { v: int }\ntype NeedB[t: B] = { x: t }\nfn main(): i32 { let x: NeedB[Nope] = .{ x = .{ v = 1 } }; 0 }"),
+        ("impl_where_fn_call", "ability A { fn a(self): int }\nability B { fn b(self): int }\nimpl[t] B for t where t: A { fn b(self): int { 1 } }\ntype Nope = { v: int }\nfn f[t: B](x: t): int { x.b() }\nfn main(): i32 { let _ = f(Nope.{ v = 1 }); 0 }"),
+        ("five_params_wrong_arity", "type Five[a, b, c, d, e] = { a: a, b: b, c: c, d: d, e: e }\nfn main(): i32 { let x: Five[int, int, int, int] = .{ a = 1, b = 2, c = 3, d = 4, e = 5 }; 0 }"),
+        ("either_dup_name", "type E = either { a, b, a }\nfn main(): i32 { 0 }"),
+        ("either_dup_tag", "type E = either(u8) { a = 1, b = 1 }\nfn main(): i32 { 0 }"),
+        ("either_tag_ovf", "type E = either(u8) { a = 256, b = 1000 }\nfn main(): i32 { 0 }"),
+        ("either_tag_auto_ovf", "type E = either(u8) { a = 255, b }\nfn main(): i32 { 0 }"),
+        ("dup_struct_field", "type S = { x: int, x: int }\nfn main(): i32 { 0 }"),
+        ("dup_impl", "ability Foo { fn foo(self): int }\ntype S = { x: int }\nimpl Foo for S { fn foo(self): int { 1 } }\nimpl Foo for S { fn foo(self): int { 2 } }\nfn main(): i32 { 0 }"),
+        ("either_self_cycle", "type E = either { a(E), b }\nfn main(): i32 { 0 }"),
+        ("struct_enum_cycle", "type S = { e: E }\ntype E = either { s(S), none }\nfn main(): i32 { 0 }"),
+        ("generic_array_cycle", "type G[t] = { a: array[G[t], 2], v: t }\nfn main(): i32 { 0 }"),
+        ("generic_mutual_cycle", "type A[t] = { b: B[t] }\ntype B[t] = { a: A[t] }\nfn main(): i32 { 0 }"),
+        ("unknown_field_ty", "type S = { a: Bogus, b: int }\nfn main(): i32 { 0 }"),
+        ("unknown_param_ty", "fn f(a: Bogus): int { 0 }\nfn main(): i32 { 0 }"),
+        ("unknown_ret_ty", "fn f(): Bogus { 0 }\nfn main(): i32 { 0 }"),
+        ("unknown_global_ty", "let G: Bogus = 0\nfn main(): i32 { 0 }"),
+        ("unknown_enum_payload", "type E = either { a(Bogus), b }\nfn main(): i32 { 0 }"),
+        ("obj_safe_ret_self", "ability Clone { fn clone(self): self }\nfn f(d: dyn[Clone]): int { 0 }\nfn main(): i32 { 0 }"),
+        ("obj_safe_generic_fn", "ability Gen { fn id[t](self, x: t): t }\nfn f(d: dyn[Gen]): int { 0 }\nfn main(): i32 { 0 }"),
+        ("int_gt_u64", "fn main(): i32 { let x = 99999999999999999999999; 0 }"),
+        ("u8_ovf", "fn main(): i32 { let x: u8 = 0x101u8; 0 }"),
+        ("i8_ovf", "fn main(): i32 { let x: i8 = 128i8; 0 }"),
+        ("bad_octal", "fn main(): i32 { let x = 0o89; 0 }"),
+        ("bad_binary", "fn main(): i32 { let x = 0b102; 0 }"),
+        ("bad_suffix", "fn main(): i32 { let x = 123abc; 0 }"),
+        ("static_div_zero", "fn main(): i32 { let x: int = #static { 10 / 0 }; 0 }"),
+        ("static_i64min_div_m1", "fn main(): i32 { let a: i64 = -9223372036854775808i64; let b: i64 = -1i64; let x: i64 = #static { a / b }; 0 }"),
+        ("unexposed_use", "ns a { fn secret(): int { 7 } }\nns b { use a/secret }\nfn main(): i32 { b/secret(); 0 }"),
+        ("bad_char_escape", "fn main(): i32 { let c: char = '\\q'; 0 }"),
+        ("and_is_leak_after", "fn main(): i32 { let o: ?i32 = :none; let _ok = o is :some(v) and v > 0i32; v }"),
     ]
     for name, src in neg_cases:
         f_k1 = neg_dir / f"{name}.k1"
@@ -430,6 +491,42 @@ fn main(): i32 {
         print(f"FAIL: comptime fib(29) run (rc={eres.returncode})\n{eres.stderr}{eres.stdout}", file=sys.stderr)
         return False
     print(f"PASS: strict K1 type-check ({len(neg_cases)} negative cases) + #static fib(29) comptime")
+
+    # Wave 2B-2 runtime trap checks (expect deterministic trap exit 70) + standalone str_eq without k1_rt
+    trap_cases = [
+        ("i64_min_div_m1", "fn d(a: i64, b: i64): i64 { a / b }\nfn main(): i32 { d(i64/min-value, -1).as[i32] }"),
+        ("i32_min_div_m1", "fn d(a: i32, b: i32): i32 { a / b }\nfn main(): i32 { d(i32/min-value, -1i32) }"),
+        ("i8_min_div_m1", "fn d(a: i8, b: i8): i8 { a / b }\nfn main(): i32 { d(i8/min-value, -1i8).as[i32] }"),
+        ("i64_min_rem_m1", "fn d(a: i64, b: i64): i64 { a % b }\nfn main(): i32 { d(i64/min-value, -1).as[i32] }"),
+        ("res_bang_main", "fn main(): i32 { let r: result[i32, i32] = :err(5i32); r.! }"),
+        ("res_bang_callee", "fn unwrap(r: result[i32, i32]): i32 { r.! }\nfn main(): i32 { unwrap(:err(5i32)) }"),
+        ("arr_oob_2p32", "let ARR: array[i64, 3] = [10, 20, 30]\nfn main(): i32 { ARR.[4294967296].as[i32] }"),
+    ]
+    for name, src in trap_cases:
+        tf = neg_dir / f"trap_{name}.k1"
+        tb = neg_dir / f"trap_{name}"
+        tf.write_text(src + "\n", encoding="utf-8")
+        bres = run_cmd([dew, "build", "--verify-ir", "-o", str(tb), str(tf)], cwd=repo, timeout=30)
+        if bres.returncode != 0:
+            print(f"FAIL: K1 trap case '{name}' build failed (rc={bres.returncode})\n{bres.stderr}{bres.stdout}", file=sys.stderr)
+            return False
+        eres = run_cmd([str(tb)], cwd=repo, timeout=5)
+        if eres.returncode != 70:
+            print(f"FAIL: K1 trap case '{name}' expected exit 70, got rc={eres.returncode}", file=sys.stderr)
+            return False
+
+    str_no_rt = neg_dir / "str_eq_no_rt.k1"
+    str_no_rt_bin = neg_dir / "str_eq_no_rt"
+    str_no_rt.write_text('fn main(): i32 { if "xyz" == "abc" { 1i32 } else { 0i32 } }\n', encoding="utf-8")
+    sres = run_cmd([dew, "build", "--no-auto-stdlib", "--verify-ir", "-o", str(str_no_rt_bin), str(str_no_rt)], cwd=repo, timeout=30)
+    if sres.returncode != 0:
+        print(f"FAIL: K1-3-01 standalone str_eq build failed (rc={sres.returncode})\n{sres.stderr}", file=sys.stderr)
+        return False
+    srun = run_cmd([str(str_no_rt_bin)], cwd=repo, timeout=5)
+    if srun.returncode != 0:
+        print(f"FAIL: K1-3-01 standalone str_eq expected rc=0, got rc={srun.returncode}", file=sys.stderr)
+        return False
+    print(f"PASS: K1 runtime traps ({len(trap_cases)}/{len(trap_cases)} exit 70) + standalone str_eq")
     return True
 
 

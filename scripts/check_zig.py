@@ -175,6 +175,20 @@ NEGATIVE_ZIG_CASES = [
     ("ptr_add", "pub fn main() void { var x: i32 = 1; const p: *i32 = &x; _ = p + p; }"),
     ("mixed_sign_add", "pub fn main() void { var a: i32 = 1; var b: u32 = 2; _ = a + b; }"),
     ("opt_eq_void", "pub fn main() void { var o: ?i32 = 5; _ = (o == {}); }"),
+    # Wave 2E negative regressions
+    ("ptrcast_non_ptr", "pub fn main() void { var x: u64 = 1; const p: *u8 = @ptrCast(x); _ = p; }"),
+    ("constcast_non_ptr", "pub fn main() void { var x: u64 = 1; const p: *u8 = @constCast(x); _ = p; }"),
+    # Wave 2D negative regressions (layouts, enums, packed, comptime)
+    ("inline_enum_dup", "const S = struct { e: enum(u8) { a = 1, b = 1 } }; pub fn main() void { _ = @sizeOf(S); }"),
+    ("inline_enum_overflow", "const S = struct { e: enum(u8) { a = 300 } }; pub fn main() void { _ = @sizeOf(S); }"),
+    ("inline_packed_overflow", "const S = struct { p: packed struct(u8) { a: u4, b: u8 } }; pub fn main() void { _ = @sizeOf(S); }"),
+    ("inline_struct_unknown_ty", "const S = struct { t: struct { x: NoSuchType } }; pub fn main() void { _ = @sizeOf(S); }"),
+    ("reified_enum_overflow", 'const E = @Enum(u8, .exhaustive, &.{ "a" }, &.{ 300 }); pub fn main() void { _ = @sizeOf(E); }'),
+    ("reified_enum_dup", 'const E = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 7, 7 }); pub fn main() void { _ = @sizeOf(E); }'),
+    ("global_as_u8_300", "const g = @as(u8, 300); pub fn main() void { if (g == 0) unreachable; }"),
+    ("static_call_add8_overflow", "fn add8(a: u8, b: u8) u8 { return a + b; } const g = add8(200, 100); pub fn main() void { if (g == 0) unreachable; }"),
+    ("comptime_div_zero", "const x = 10 / 0; pub fn main() void { if (x == 0) unreachable; }"),
+    ("comptime_mod_zero", "const x = 10 % 0; pub fn main() void { if (x == 0) unreachable; }"),
 ]
 
 
@@ -223,6 +237,24 @@ TRAP_ZIG_CASES = [
         "    alloc.free(a);\n"
         "}",
     ),
+    # Wave 2E runtime safety traps (ZIG1-08, ZIG1-09, ZIG5-12)
+    ("trap_ovf_u3", "fn f(a: u3, b: u3) u3 { return a + b; } pub fn main() void { _ = f(5, 5); }"),
+    ("trap_ovf_i7", "fn f(a: i7, b: i7) i7 { return a + b; } pub fn main() void { _ = f(50, 50); }"),
+    ("trap_ovf_u128", "fn f(a: u128, b: u128) u128 { return a + b; } pub fn main() void { _ = f(0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF, 1); }"),
+    ("trap_ovf_i128_sub", "fn f(a: i128, b: i128) i128 { return a - b; } pub fn main() void { _ = f(-170141183460469231731687303715884105728, 1); }"),
+    ("trap_ovf_u64", "fn f(a: u64, b: u64) u64 { return a + b; } pub fn main() void { _ = f(0xFFFF_FFFF_FFFF_FFFF, 1); }"),
+    ("trap_intcast_neg_u8", "fn f(x: i32) u8 { return @intCast(x); } pub fn main() void { _ = f(-1); }"),
+    ("trap_intcast_oob_u8", "fn f(x: u32) u8 { return @intCast(x); } pub fn main() void { _ = f(300); }"),
+    ("trap_intfromfloat_nan", "fn f(x: f64) i32 { return @intFromFloat(x / x); } pub fn main() void { _ = f(0.0); }"),
+    ("trap_intfromfloat_inf", "fn f(x: f64) u32 { return @intFromFloat(x / 0.0); } pub fn main() void { _ = f(1.0); }"),
+    ("trap_enumfromint_bad", "const Color = enum(u8) { r = 0, g = 1 }; fn f(v: u8) Color { return @enumFromInt(v); } pub fn main() void { _ = f(9); }"),
+    ("trap_aligncast_bad", "pub fn main() void { var buf: [16]u8 = undefined; const p: *const u8 = &buf[1]; const q: *align(4) const u8 = @alignCast(p); _ = q; }"),
+    ("trap_divexact_rem", "fn f(a: u32, b: u32) u32 { return @divExact(a, b); } pub fn main() void { _ = f(7, 2); }"),
+    ("trap_shlexact_loss", "fn f(a: u8, s: u3) u8 { return @shlExact(a, s); } pub fn main() void { _ = f(0x80, 1); }"),
+    ("trap_shrexact_loss", "fn f(a: u8, s: u3) u8 { return @shrExact(a, s); } pub fn main() void { _ = f(3, 1); }"),
+    ("trap_shift_oob_bw", "fn f(a: u32, s: u6) u32 { return a << @intCast(s); } pub fn main() void { _ = f(1, 32); }"),
+    ("trap_slice_reversed", "fn f(lo: usize, hi: usize) void { var arr = [_]u8{ 1, 2, 3, 4 }; _ = arr[lo..hi]; } pub fn main() void { f(3, 1); }"),
+    ("trap_slice_oob_hi", "fn f(lo: usize, hi: usize) void { var arr = [_]u8{ 1, 2, 3, 4 }; _ = arr[lo..hi]; } pub fn main() void { f(1, 9); }"),
 ]
 
 
@@ -352,6 +384,20 @@ def main() -> int:
             args.dewlink,
             "zig_rt_regressions",
             [str(ROOT / "fixtures/zig/zig_rt_regressions.zig"), str(ROOT / "stdlib/zig_rt.dew")],
+            tmp,
+        )
+        verify_zig_fixture(
+            args.compiler,
+            args.dewlink,
+            "zig_lower_regressions",
+            [str(ROOT / "stdlib/zig_rt.dew"), str(ROOT / "fixtures/zig/zig_lower_regressions.zig")],
+            tmp,
+        )
+        verify_zig_fixture(
+            args.compiler,
+            args.dewlink,
+            "zig_decl_regressions",
+            [str(ROOT / "stdlib/zig_rt.dew"), str(ROOT / "fixtures/zig/zig_decl_regressions.zig")],
             tmp,
         )
         verify_zig_negative(args.compiler, tmp)
