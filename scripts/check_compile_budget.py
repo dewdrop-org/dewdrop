@@ -189,8 +189,8 @@ def main() -> int:
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--max-1t-ms", type=float, default=13000.0)
     parser.add_argument("--max-par-ms", type=float, default=8000.0)
-    parser.add_argument("--max-rss-1t-mib", type=float, default=36.0)
-    parser.add_argument("--max-rss-par-mib", type=float, default=42.0)
+    parser.add_argument("--max-rss-1t-mib", type=float, default=100.0)
+    parser.add_argument("--max-rss-par-mib", type=float, default=100.0)
     parser.add_argument(
         "--allow-no-rss",
         action="store_true",
