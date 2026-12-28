@@ -282,6 +282,25 @@ NEGATIVE_ZIG_CASES = [
     ("r3_20_hex_flt_before_p_under", "const x: f64 = 0x1.0_p0;\npub fn main() void { _ = x; }"),
     ("r3_20_hex_flt_int_under_p", "const x: f64 = 0x1_p0;\npub fn main() void { _ = x; }"),
     ("r3_20_i64_min_div_neg1", "const x: i64 = (-9223372036854775807 - 1) / -1;\npub fn main() void { _ = x; }"),
+    # Round-3 Wave R3-F negative regressions (ZIG-R3-4 & ZIG-R3-6)
+    ("r3_ptrcast_strip_const_c", 'pub fn main() void { const x: i32 = 1; const p: *const i32 = &x; const q: [*c]i32 = @ptrCast(p); _ = q; }'),
+    ("r3_ptrcast_nested_const", 'pub fn main() void { const x: i32 = 1; const p: *const i32 = &x; const pp: *const *const i32 = &p; const qq: *const *i32 = @ptrCast(pp); _ = qq; }'),
+    ("r3_switch_const_ptr_cap", 'const U = union(enum) { a: i32, b: u32 }; const S = struct { u: U }; pub fn main() void { const s = S{ .u = .{ .a = 1 } }; const sp: *const S = &s; switch (sp.u) { .a => |*p| p.* = 99, .b => {} } }'),
+    ("r3_err_ret_subset", 'const A = error{X}; pub fn foo() A!i32 { return error.NotInA; } pub fn main() void { _ = foo() catch 0; }'),
+    ("r3_err_param_narrow", 'const Small = error{A}; const Big = error{A, B}; fn f(e: Small) void { _ = e; } pub fn main() void { const b: Big = error.B; f(b); }'),
+    ("r3_err_union_narrow", 'const Small = error{A}; const Big = error{A, B}; fn f(x: Big!i32) Small!i32 { return x; } pub fn main() void { _ = f(1) catch 0; }'),
+    ("r3_err_if_ret_subset", 'const A = error{E1}; fn bad(c: bool) A!u32 { return if (c) error.NotInA else 12; } pub fn main() void { _ = bad(true) catch 0; }'),
+    ("r3_switch_dup_err", 'const E = error{A, B}; pub fn main() void { const e: E = error.A; switch (e) { error.A, error.A => {}, else => {} } }'),
+    ("r3_switch_dup_enum34", 'const E34 = enum(u8) { v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31,v32,v33 }; pub fn main() void { const e: E34 = .v33; switch (e) { .v33 => {}, .v33 => {}, else => {} } }'),
+    ("r3_switch_nonex_enum34", 'const E34 = enum(u8) { v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31,v32,v33 }; pub fn main() void { const e: E34 = .v0; switch (e) { .v0 => {} } }'),
+    ("r3_switch_nonex_bool", 'pub fn main() void { var b = true; _ = &b; switch (b) { true => {} } }'),
+    ("r3_switch_nonex_int", 'pub fn main() void { var x: u8 = 1; _ = &x; switch (x) { 0 => {} } }'),
+    ("r3_switch_rev_range", 'pub fn main() void { var x: u8 = 2; _ = &x; switch (x) { 5...1 => {}, else => {} } }'),
+    ("r3_switch_overlap_range", 'pub fn main() void { var x: u8 = 4; _ = &x; switch (x) { 1...5 => {}, 3...7 => {}, else => {} } }'),
+    ("r3_unwrap_non_opt", 'pub fn main() void { const x: i32 = 1; _ = x.?; }'),
+    ("r3_catch_non_eu", 'pub fn main() void { const x: i32 = 1; _ = x catch 0; }'),
+    ("r3_try_non_eu", 'pub fn foo() anyerror!i32 { const x: i32 = 1; return try x; } pub fn main() void { _ = foo() catch 0; }'),
+    ("r3_embed_missing", 'const data = @embedFile("does_not_exist.txt"); pub fn main() void { _ = data; }'),
 ]
 
 
@@ -454,6 +473,10 @@ TRAP_ZIG_CASES = [
     # Round-3 Wave R3-E runtime safety traps (ZIG-R3-2-02)
     ("r3_2_02_slice_aligncast", "pub fn main() void { var buf: [16]u8 align(8) = undefined; const s: []u8 = buf[1..9]; const a: []align(8) u8 = @alignCast(s); _ = a; }"),
     ("r3_2_02_opt_slice_aligncast", "pub fn main() void { var buf: [16]u8 align(8) = undefined; const s: ?[]u8 = buf[1..9]; const a: ?[]align(8) u8 = @alignCast(s); _ = a; }"),
+    # Round-3 Wave R3-F runtime safety traps (ZIG-R3-2)
+    ("r3_i8_min_div_neg1", 'pub fn main() void { const a: i8 = -128; const b: i8 = -1; _ = a / b; }'),
+    ("r3_enum_from_int_wide_oob", 'const E = enum(u8) { a = 0, b = 1 }; pub fn main() void { var x: u128 = 999; _ = &x; const e: E = @enumFromInt(x); _ = e; }'),
+    ("r3_enum_from_int_wide_backed_oob", 'const W = enum(u128) { a = 1, b = 1 << 80 }; pub fn main() void { var x: u128 = 2; _ = &x; const e: W = @enumFromInt(x); _ = e; }'),
 ]
 
 
