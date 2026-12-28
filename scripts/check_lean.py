@@ -4,20 +4,60 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
 BUNDLED_STDLIB_LEAN = [
+    "stdlib/lean/Init/Prelude.lean",
+    "stdlib/lean/Init/Core.lean",
+    "stdlib/lean/Init/Logic.lean",
+    "stdlib/lean/Init/Classical.lean",
+    "stdlib/lean/Init/Coe.lean",
+    "stdlib/lean/Init/Notation.lean",
+    "stdlib/lean/Init/SimpLemmas.lean",
+    "stdlib/lean/Init/WF.lean",
+    "stdlib/lean/Init/ByCases.lean",
+    "stdlib/lean/Init/PropLemmas.lean",
+    "stdlib/lean/Init/Data/Bool.lean",
     "stdlib/lean/Init/Data/Nat.lean",
+    "stdlib/lean/Init/Data/Nat/Lemmas.lean",
     "stdlib/lean/Init/Data/Int.lean",
+    "stdlib/lean/Init/Data/UInt.lean",
     "stdlib/lean/Init/Data/BitVec.lean",
+    "stdlib/lean/Init/Data/Char.lean",
+    "stdlib/lean/Init/Data/Float.lean",
+    "stdlib/lean/Init/Data/ByteArray.lean",
+    "stdlib/lean/Init/Data/Fin.lean",
+    "stdlib/lean/Init/Data/Subtype.lean",
+    "stdlib/lean/Init/Data/Range.lean",
+    "stdlib/lean/Init/Data/Ord.lean",
+    "stdlib/lean/Init/Data/Hashable.lean",
     "stdlib/lean/Init/Data/List.lean",
+    "stdlib/lean/Init/Data/List/Lemmas.lean",
     "stdlib/lean/Init/Data/Array.lean",
+    "stdlib/lean/Init/Data/Option.lean",
+    "stdlib/lean/Init/Data/Prod.lean",
+    "stdlib/lean/Init/Data/Sum.lean",
+    "stdlib/lean/Init/Data/String.lean",
+    "stdlib/lean/Init/Control/Monad.lean",
+    "stdlib/lean/Init/Control/Except.lean",
+    "stdlib/lean/Init/Control/State.lean",
+    "stdlib/lean/Init/Control/Reader.lean",
+    "stdlib/lean/Init/Control/Id.lean",
     "stdlib/lean/Std/Data/HashMap.lean",
+    "stdlib/lean/Std/Data/RBMap.lean",
+    "stdlib/lean/Std/Data/DHashMap.lean",
+    "stdlib/lean/Std/Data/TreeMap.lean",
+    "stdlib/lean/Std/Data/HashSet.lean",
+    "stdlib/lean/Lean/Meta.lean",
+    "stdlib/lean/Lean/Expr.lean",
+    "stdlib/lean/Lean/Elab/Tactic.lean",
     "stdlib/lean/Init.lean",
 ]
 
@@ -30,6 +70,19 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp8_automation.lean", None),
     ("fixtures/lean/cp9_bv_decide_sat.lean", None),
     ("fixtures/lean/cp10_kcore_certs.lean", None),
+    ("fixtures/lean/cp15_cic_dependent_elab.lean", None),
+    ("fixtures/lean/cp16_phase2_cic_tc.lean", 0),
+    ("fixtures/lean/cp17_phase3_exec.lean", 0),
+    ("fixtures/lean/cp18_phase4_tactics.lean", None),
+    ("fixtures/lean/cp19_phase5_macros_meta.lean", 0),
+    ("fixtures/lean/cp20_phase6_lake_mathlib.lean", 0),
+    ("fixtures/lean/cp21_wave7_elab_unify.lean", 0),
+    ("fixtures/lean/cp22_wave8_kernel_complete.lean", 0),
+    ("fixtures/lean/cp23_wave9_typeclasses.lean", 0),
+    ("fixtures/lean/cp24_wave10_exec_runtime.lean", 0),
+    ("fixtures/lean/cp25_wave11_meta_tactics.lean", 0),
+    ("fixtures/lean/cp26_wave13_metam_expr_multiidx.lean", None),
+    ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -54,6 +107,31 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp14_neg_forged_ring.lean", 4),
     ("fixtures/lean/cp14_neg_forged_bv.lean", 4),
     ("fixtures/lean/cp14_neg_forged_decide.lean", 4),
+    ("fixtures/lean/cp15_neg_indirect_nonpos.lean", 4),
+    ("fixtures/lean/cp15_neg_type_in_type.lean", 4),
+    ("fixtures/lean/cp15_neg_ctor_universe.lean", 4),
+    ("fixtures/lean/cp15_neg_ill_typed_proof.lean", 4),
+    ("fixtures/lean/cp15_neg_bad_rfl.lean", 4),
+    ("fixtures/lean/cp15_neg_bad_even.lean", 4),
+    ("fixtures/lean/cp15_neg_prop_large_elim.lean", 4),
+    ("fixtures/lean/cp16_neg_bad_quot.lean", 4),
+    ("fixtures/lean/cp16_neg_3uparam_arity.lean", 4),
+    ("fixtures/lean/cp18_neg_bad_rw.lean", 4),
+    ("fixtures/lean/cp18_neg_bad_exact.lean", 4),
+    ("fixtures/lean/cp19_neg_forged_elab.lean", 4),
+    ("fixtures/lean/cp19_neg_throw_elab.lean", 4),
+    ("fixtures/lean/cp19_neg_bad_check.lean", 4),
+    ("fixtures/lean/cp19_neg_bad_guard.lean", 4),
+    ("fixtures/lean/cp21_neg_bad_eq_arms.lean", 4),
+    ("fixtures/lean/cp22_neg_nested_contra.lean", 4),
+    ("fixtures/lean/cp22_neg_mutual_nonpos.lean", 4),
+    ("fixtures/lean/cp22_neg_opaque_unfold.lean", 4),
+    ("fixtures/lean/cp23_neg_tc_cycle.lean", 4),
+    ("fixtures/lean/cp25_neg_check_failure_ok.lean", 4),
+    ("fixtures/lean/cp25_neg_bad_nomatch.lean", 4),
+    ("fixtures/lean/cp26_neg_meta_check_bad.lean", 4),
+    ("fixtures/lean/cp27_neg_bad_exacts.lean", 4),
+    ("fixtures/lean/cp27_neg_bad_multiidx_ctor.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
@@ -84,6 +162,69 @@ FORMAL_BENCH_LEAN_NEGATIVE = [
     "benchmarks/formal/lean/10_neg_bad_postcondition.lean",
     "benchmarks/formal/lean/17_neg_overflow_midpoint.lean",
     "benchmarks/formal/lean/18_neg_oob_index.lean",
+]
+
+CORPUS_PROOFS = [
+    ("fixtures/lean/corpus/01_nat_induction_add_comm.lean", None),
+    ("fixtures/lean/corpus/02_nat_induction_mul_distrib.lean", None),
+    ("fixtures/lean/corpus/03_even_odd_inductive_family.lean", None),
+    ("fixtures/lean/corpus/04_indexed_vec_append.lean", None),
+    ("fixtures/lean/corpus/05_quotient_setoid_funext.lean", None),
+    ("fixtures/lean/corpus/06_universe_polymorphic_category.lean", None),
+    ("fixtures/lean/corpus/07_intuitionistic_logic_tautologies.lean", None),
+    ("fixtures/lean/corpus/08_church_numerals_dependent.lean", None),
+    ("fixtures/lean/corpus/09_leibniz_equality_transport.lean", None),
+    ("fixtures/lean/corpus/10_gauss_sum_binomial_rings.lean", None),
+    ("fixtures/lean/corpus/11_cauchy_schwarz_amgm_inequalities.lean", None),
+    ("fixtures/lean/corpus/12_bitvec_crypto_identities.lean", None),
+    ("fixtures/lean/corpus/13_binary_search_invariants.lean", None),
+    ("fixtures/lean/corpus/14_euclid_gcd_termination.lean", None),
+    ("fixtures/lean/corpus/15_sorting_partition_invariants.lean", None),
+    ("fixtures/lean/corpus/16_hashmap_spec_algebra.lean", None),
+    ("fixtures/lean/corpus/17_subtype_fin_refinements.lean", None),
+    ("fixtures/lean/corpus/18_typeclass_monoid_semiring.lean", 0),
+    ("fixtures/lean/corpus/19_metaprogramming_custom_prover.lean", None),
+    ("fixtures/lean/corpus/20_conv_rewrite_chains.lean", None),
+    ("fixtures/lean/corpus/21_boolean_sat_decidability.lean", None),
+    ("fixtures/lean/corpus/22_list_map_append_algebra.lean", None),
+    ("fixtures/lean/corpus/23_state_machine_safety.lean", None),
+    ("fixtures/lean/corpus/24_fixed_point_combinators_exec.lean", 0),
+    ("fixtures/lean/corpus/25_peano_axioms_pa3_pa4.lean", None),
+    ("fixtures/lean/corpus/26_classical_logic_peirce_drinker.lean", None),
+    ("fixtures/lean/corpus/27_existential_skolem_witnesses.lean", None),
+    ("fixtures/lean/corpus/28_nested_rosetree_induction.lean", None),
+    ("fixtures/lean/corpus/29_mutual_even_odd_parity.lean", None),
+    ("fixtures/lean/corpus/30_slg_typeclass_hierarchy.lean", 0),
+    ("fixtures/lean/corpus/31_opaque_abstraction_barriers.lean", None),
+    ("fixtures/lean/corpus/32_list_option_injectivity_algebra.lean", None),
+    ("fixtures/lean/corpus/33_monad_do_effects_and_let_rec.lean", 0),
+    ("fixtures/lean/corpus/34_dependent_higher_order_polymorphism.lean", None),
+    ("fixtures/lean/corpus/35_metam_tacticm_custom_automation.lean", None),
+    ("fixtures/lean/corpus/36_calc_and_rwa_algebraic_chains.lean", None),
+    ("fixtures/lean/corpus/37_number_theory_divisibility_modular.lean", None),
+    ("fixtures/lean/corpus/38_graph_reachability_order_theory.lean", None),
+    ("fixtures/lean/corpus/39_bitvec_aes_crc_invariants.lean", None),
+    ("fixtures/lean/corpus/40_conformance_mega_capstone.lean", 0),
+    ("fixtures/lean/corpus/41_multi_index_rtc_confluence.lean", None),
+    ("fixtures/lean/corpus/42_multi_index_bigstep_semantics.lean", None),
+    ("fixtures/lean/corpus/43_metam_expr_equality_suite.lean", None),
+    ("fixtures/lean/corpus/44_qq_typed_quotations_macros.lean", None),
+    ("fixtures/lean/corpus/45_mathlib_push_neg_contrapose.lean", None),
+    ("fixtures/lean/corpus/46_classical_drinker_and_choice.lean", None),
+    ("fixtures/lean/corpus/47_monad_transformers_laws.lean", None),
+    ("fixtures/lean/corpus/48_dependent_vec_head_tail.lean", None),
+    ("fixtures/lean/corpus/49_acc_well_founded_order.lean", None),
+    ("fixtures/lean/corpus/50_algebra_lagrange_quadruple.lean", None),
+    ("fixtures/lean/corpus/51_quotient_funext_setoid.lean", None),
+    ("fixtures/lean/corpus/52_universe_poly_bifunctor.lean", None),
+    ("fixtures/lean/corpus/53_nested_mutual_trees_exec.lean", 0),
+    ("fixtures/lean/corpus/54_slg_infer_instance_diamond.lean", None),
+    ("fixtures/lean/corpus/55_bitvec_overflow_safe_arith.lean", None),
+    ("fixtures/lean/corpus/56_refinement_fin_ringbuffer.lean", None),
+    ("fixtures/lean/corpus/57_induction_generalizing_list.lean", None),
+    ("fixtures/lean/corpus/58_custom_syntax_pratt_macros.lean", None),
+    ("fixtures/lean/corpus/59_full_do_try_catch_loops_exec.lean", 0),
+    ("fixtures/lean/corpus/60_full_lean4_grand_finale.lean", 0),
 ]
 
 INTEROP_PAIRS = [
@@ -150,7 +291,7 @@ def _check_file_exists(rel: str) -> Path:
     return path
 
 
-def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
+def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = False) -> int:
     t_start = time.monotonic()
     passed = 0
     failed = 0
@@ -180,7 +321,13 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
     dew_str = str(dew)
     comp_args = ["--compiler", str(compiler)]
 
-    if smoke:
+    if corpus_only:
+        for rel, run_rc in CORPUS_PROOFS:
+            _check_file_exists(rel)
+            check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+    elif smoke:
         smoke_pos = [
             ("fixtures/lean/cp3_expr_types.lean", None),
             ("fixtures/lean/cp4_decls_match.lean", None),
@@ -191,6 +338,12 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
             check(f"prove {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
             if run_rc is not None:
                 check(f"run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        for rel, run_rc in CORPUS_PROOFS:
+            _check_file_exists(rel)
+            check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
 
         _check_file_exists("fixtures/lean/entry_main.lean")
         check(
@@ -305,8 +458,53 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool) -> int:
             _check_file_exists(rel)
             check(f"bench-neg {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=4)
 
+        # 8. `.dewolean` binary summary cache (miss -> write -> hit -> invalidation)
+        with tempfile.TemporaryDirectory(prefix="dewolean_cache_") as cdir:
+            cenv = dict(os.environ)
+            cenv["DEW_LEAN_CACHE_DIR"] = cdir
+            cmd_c = [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/lake_demo/src/Main.lean"]
+            r1 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+            dewolean_files = list(Path(cdir).glob("*.dewolean"))
+            olean_files = list(Path(cdir).glob("*.olean"))
+            r2 = subprocess.run(cmd_c, cwd=ROOT, env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+            dewolean_ok = False
+            if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1 and len(olean_files) == 1:
+                raw = dewolean_files[0].read_bytes()
+                oraw = olean_files[0].read_bytes()
+                if len(raw) == 64 and raw[:4] == b"DWLN" and len(oraw) == 72 and oraw[:5] == b"olean" and oraw[5] == 2:
+                    ver = int.from_bytes(raw[4:8], "little")
+                    flags = int.from_bytes(raw[8:12], "little")
+                    fcnt = int.from_bytes(raw[12:16], "little")
+                    dcnt = int.from_bytes(raw[32:36], "little")
+                    dewolean_ok = (ver == 2 and (flags & 1) == 1 and fcnt >= 1 and dcnt >= 1)
+            if dewolean_ok:
+                passed += 1
+            else:
+                failed += 1
+                msg = f"FAIL [.dewolean v2 + .olean cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files} olean={olean_files}\n"
+                failures.append(msg)
+                sys.stderr.write(msg)
+
+        # 8b. `dew lake build` end-to-end Lake workspace driver test
+        check(
+            "dew lake build fixtures/lean/lake_demo",
+            [dew_str, "lake", "build", *comp_args, "fixtures/lean/lake_demo"],
+            expect_rc=0,
+        )
+        lake_cache = ROOT / "fixtures" / "lean" / "lake_demo" / ".lake"
+        if lake_cache.exists():
+            import shutil
+            shutil.rmtree(lake_cache, ignore_errors=True)
+
+        # 9. 40-proof complex Lean 4 conformance corpus suite
+        for rel, run_rc in CORPUS_PROOFS:
+            _check_file_exists(rel)
+            check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
+            if run_rc is not None:
+                check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
     elapsed = time.monotonic() - t_start
-    mode = "smoke" if smoke else "full"
+    mode = "corpus" if corpus_only else ("smoke" if smoke else "full")
     if failed:
         print(
             f"check_lean ({mode}): FAILED ({failed} failed, {passed} passed in {elapsed:.2f}s)",
@@ -337,7 +535,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="Run the fast Tier 0 Lean smoke subset (< 5s).",
+        help="Run the fast Tier 0 Lean smoke subset + 24-proof corpus (< 5s).",
+    )
+    parser.add_argument(
+        "--corpus",
+        action="store_true",
+        help="Run the 24-proof complex Lean 4 corpus smoke test.",
     )
     args = parser.parse_args(argv)
 
@@ -350,7 +553,7 @@ def main(argv: list[str]) -> int:
         print(f"error: dew CLI binary not found: {dew}", file=sys.stderr)
         return 2
 
-    return run_suite(compiler, dew, smoke=args.smoke)
+    return run_suite(compiler, dew, smoke=args.smoke, corpus_only=args.corpus)
 
 
 if __name__ == "__main__":

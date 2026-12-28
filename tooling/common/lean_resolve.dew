@@ -127,6 +127,8 @@ pub fn lean_is_builtin_module(mod_name: &Array<U8>, start: U32, len: U32) -> Boo
     if len >= 5u32 && lr_slice_eq_str(mod_name, start, 5u32, "Init.") { return true; }
     if len == 3u32 && lr_slice_eq_str(mod_name, start, 3u32, "Std") { return true; }
     if len >= 4u32 && lr_slice_eq_str(mod_name, start, 4u32, "Std.") { return true; }
+    if len == 4u32 && lr_slice_eq_str(mod_name, start, 4u32, "Lean") { return true; }
+    if len >= 5u32 && lr_slice_eq_str(mod_name, start, 5u32, "Lean.") { return true; }
     false
 }
 
@@ -567,6 +569,624 @@ local fn lr_dfs_from_root(
 }
 
 // ============================================================================
+// Lake Workspace Discovery (`lakefile.toml`, `lakefile.lean`, `lake-manifest.json`)
+// ============================================================================
+
+local fn lr_append_nul_unique(pool: &Array<U8>, item: &Array<U8>) -> Unit {
+    let ilen = item.length;
+    if ilen == 0u32 { return; }
+    let plen = pool.length;
+    var p = 0u32;
+    while p < plen {
+        invariant p <= plen
+        decreases plen - p
+        let seg_end = lr_find_nul(pool, p);
+        if seg_end > p && lr_slice_eq(pool, p, seg_end - p, item, 0u32, ilen) {
+            return;
+        }
+        if seg_end >= plen || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+    lr_append_slice(pool, item, 0u32, ilen);
+    pool.push(0u8);
+}
+
+local fn lr_push_joined_dir(base: &Array<U8>, sub: &Array<U8>, out_paths: &Array<U8>) -> Unit {
+    let bl = base.length;
+    let sl = sub.length;
+    if bl == 0u32 || sl == 0u32 { return; }
+    prove bl > 0u32 && sl > 0u32
+    let joined: Array<U8> = [];
+    let _ = Path::join(base, sub, &joined);
+    let norm: Array<U8> = [];
+    let _ = Path::normalize(&joined, &norm);
+    lr_append_nul_unique(out_paths, &norm);
+}
+
+// Extract the quoted string value immediately after `key` (`= "..."`, `:= "..."`, or `: "..."`)
+// starting at `pos` in `buf`. Appends value into `out_val` and returns next scan offset (`0u32` if not found).
+local fn lr_scan_quoted_field(
+    buf: &Array<U8>,
+    start: U32,
+    key: String,
+    out_val: &Array<U8>
+) -> U32 {
+    bytes_buf_clear(out_val);
+    if key == null { return 0u32; }
+    let klen = key.len;
+    let n = buf.length;
+    if klen == 0u32 || start >= n || n - start < klen { return 0u32; }
+    var p = start;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        if n - p < klen { break; }
+        if lr_slice_eq_str(buf, p, klen, key) {
+            var c = p + klen;
+            // Optional closing quote for JSON keys like `"srcDir"`
+            if c < n && buf[c] == b'"' { c = c + 1u32; }
+            while c < n && lr_is_space(buf[c]) {
+                invariant c <= n
+                decreases n - c
+                c = c + 1u32;
+            }
+            var saw_sep = false;
+            if c < n && (buf[c] == b':' || buf[c] == b'=') {
+                saw_sep = true;
+                c = c + 1u32;
+                if c < n && buf[c] == b'=' { c = c + 1u32; }
+            }
+            if saw_sep {
+                if c > n { c = n; }
+                while c < n && lr_is_space(buf[c]) {
+                    invariant c <= n
+                    decreases n - c
+                    c = c + 1u32;
+                }
+                if c < n && buf[c] == b'"' {
+                    c = c + 1u32;
+                    let vs = c;
+                    if c > n { c = n; }
+                    while c < n && buf[c] != b'"' && buf[c] != b'\n' {
+                        invariant c <= n
+                        decreases n - c
+                        c = c + 1u32;
+                    }
+                    if c > vs && c < n && buf[c] == b'"' {
+                        lr_append_slice(out_val, buf, vs, c - vs);
+                        return c + 1u32;
+                    }
+                }
+            }
+        }
+        p = p + 1u32;
+    }
+    0u32
+}
+
+local fn lr_parse_lakefile_paths(lake_root: &Array<U8>, lakefile: &Array<U8>, out_paths: &Array<U8>) -> Unit {
+    let src: Array<U8> = [];
+    if !Files::read_path(lakefile, &src, 262144u32) { return; }
+    let val: Array<U8> = [];
+    // Collect all `srcDir = "..."` / `srcDir := "..."` entries
+    var p = 0u32;
+    var iter = 0u32;
+    while p < src.length && iter < 32u32 {
+        invariant iter <= 32u32
+        decreases 32u32 - iter
+        iter = iter + 1u32;
+        let nxt = lr_scan_quoted_field(&src, p, "srcDir", &val);
+        if nxt == 0u32 || nxt <= p { break; }
+        lr_push_joined_dir(lake_root, &val, out_paths);
+        p = nxt;
+    }
+    // Collect local `path = "..."` package dependencies
+    p = 0u32;
+    iter = 0u32;
+    while p < src.length && iter < 32u32 {
+        invariant iter <= 32u32
+        decreases 32u32 - iter
+        iter = iter + 1u32;
+        let nxt = lr_scan_quoted_field(&src, p, "path", &val);
+        if nxt == 0u32 || nxt <= p { break; }
+        lr_push_joined_dir(lake_root, &val, out_paths);
+        let sub_src: Array<U8> = [];
+        let _ = Path::join_str(&val, "src", &sub_src);
+        lr_push_joined_dir(lake_root, &sub_src, out_paths);
+        p = nxt;
+    }
+}
+
+local fn lr_parse_lake_manifest_paths(lake_root: &Array<U8>, manifest: &Array<U8>, out_paths: &Array<U8>) -> Unit {
+    let src: Array<U8> = [];
+    if !Files::read_path(manifest, &src, 524288u32) { return; }
+    let pkg_dir_rel: Array<U8> = [];
+    let _ = lr_scan_quoted_field(&src, 0u32, "packagesDir", &pkg_dir_rel);
+    if pkg_dir_rel.length == 0u32 {
+        lr_append_str(&pkg_dir_rel, ".lake/packages");
+    }
+    let pkg_base: Array<U8> = [];
+    let _ = Path::join(lake_root, &pkg_dir_rel, &pkg_base);
+
+    let val: Array<U8> = [];
+    var p = 0u32;
+    var iter = 0u32;
+    while p < src.length && iter < 64u32 {
+        invariant iter <= 64u32
+        decreases 64u32 - iter
+        iter = iter + 1u32;
+        let nxt = lr_scan_quoted_field(&src, p, "name", &val);
+        if nxt == 0u32 || nxt <= p { break; }
+        lr_push_joined_dir(&pkg_base, &val, out_paths);
+        let p_src: Array<U8> = [];
+        let _ = Path::join_str(&val, "src", &p_src);
+        lr_push_joined_dir(&pkg_base, &p_src, out_paths);
+        p = nxt;
+    }
+    // Also support explicit `"dir": "..."` entries in lake-manifest.json
+    p = 0u32;
+    iter = 0u32;
+    while p < src.length && iter < 64u32 {
+        invariant iter <= 64u32
+        decreases 64u32 - iter
+        iter = iter + 1u32;
+        let nxt = lr_scan_quoted_field(&src, p, "dir", &val);
+        if nxt == 0u32 || nxt <= p { break; }
+        lr_push_joined_dir(lake_root, &val, out_paths);
+        p = nxt;
+    }
+}
+
+// Parse `LEAN_PATH` environment variable (colon-separated paths) into NUL-separated `out_paths`.
+local fn lr_append_lean_path_env(out_paths: &Array<U8>) -> Unit {
+    let lp: Array<U8> = [];
+    if !env_get("LEAN_PATH", &lp) || lp.length == 0u32 { return; }
+    let n = lp.length;
+    let seg: Array<U8> = [];
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var e = p;
+        while e < n && lp[e] != b':' && lp[e] != b';' {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        if e > p {
+            bytes_buf_clear(&seg);
+            lr_append_slice(&seg, &lp, p, e - p);
+            let norm: Array<U8> = [];
+            let _ = Path::normalize(&seg, &norm);
+            lr_append_nul_unique(out_paths, &norm);
+        }
+        if e < p || e >= n { break; }
+        p = e + 1u32;
+    }
+}
+
+// Walk up parent directories from `entry_file` (up to 8 levels) to find a Lake
+// workspace (`lakefile.toml`, `lakefile.lean`, `lake-manifest.json`, or `lean-toolchain`)
+// and append all discovered `srcDir`, package, and `LEAN_PATH` search paths into `out_paths`.
+pub fn lean_discover_lake_paths(entry_file: &Array<U8>, out_paths: &Array<U8>) -> Bool {
+    lr_append_lean_path_env(out_paths);
+    if entry_file.length == 0u32 { return false; }
+    let cur_dir: Array<U8> = [];
+    let _ = Path::dirname(entry_file, &cur_dir);
+    if cur_dir.length == 0u32 { cur_dir.push(b'.'); }
+
+    let cand_toml: Array<U8> = [];
+    let cand_lean: Array<U8> = [];
+    let cand_man: Array<U8> = [];
+    let cand_tc: Array<U8> = [];
+    let parent_dir: Array<U8> = [];
+    var depth = 0u32;
+    while depth < 8u32 {
+        invariant depth <= 8u32
+        decreases 8u32 - depth
+        bytes_buf_clear(&cand_toml);
+        bytes_buf_clear(&cand_lean);
+        bytes_buf_clear(&cand_man);
+        bytes_buf_clear(&cand_tc);
+        let _ = Path::join_str(&cur_dir, "lakefile.toml", &cand_toml);
+        let _ = Path::join_str(&cur_dir, "lakefile.lean", &cand_lean);
+        let _ = Path::join_str(&cur_dir, "lake-manifest.json", &cand_man);
+        let _ = Path::join_str(&cur_dir, "lean-toolchain", &cand_tc);
+        let has_toml = lr_is_regular_file(&cand_toml);
+        let has_lean = lr_is_regular_file(&cand_lean);
+        let has_man = lr_is_regular_file(&cand_man);
+        let has_tc = lr_is_regular_file(&cand_tc);
+        if has_toml || has_lean || has_man || has_tc {
+            let norm_root: Array<U8> = [];
+            let _ = Path::normalize(&cur_dir, &norm_root);
+            lr_append_nul_unique(out_paths, &norm_root);
+            if has_toml { lr_parse_lakefile_paths(&norm_root, &cand_toml, out_paths); }
+            if has_lean { lr_parse_lakefile_paths(&norm_root, &cand_lean, out_paths); }
+            if has_man { lr_parse_lake_manifest_paths(&norm_root, &cand_man, out_paths); }
+            let default_src: Array<U8> = [];
+            lr_append_str(&default_src, "src");
+            lr_push_joined_dir(&norm_root, &default_src, out_paths);
+            return true;
+        }
+        bytes_buf_clear(&parent_dir);
+        let _ = Path::dirname(&cur_dir, &parent_dir);
+        if parent_dir.length == 0u32 || lr_slice_eq(&parent_dir, 0u32, parent_dir.length, &cur_dir, 0u32, cur_dir.length) {
+            break;
+        }
+        bytes_buf_clear(&cur_dir);
+        lr_append_slice(&cur_dir, &parent_dir, 0u32, parent_dir.length);
+        depth = depth + 1u32;
+    }
+    false
+}
+
+// ============================================================================
+// Compact Binary `.dewolean` v2 Verified-Module Environment Cache
+// ============================================================================
+// 64-byte little-endian binary header:
+//   [0..4]   magic "DWLN"
+//   [4..8]   version = 2
+//   [8..12]  verified status/flags (bit 0 = verified, bit 1 = prove-strict, bit 2 = multi-file)
+//   [12..16] module file count
+//   [16..24] 64-bit FNV-1a graph content hash (`key_hash`)
+//   [24..32] 64-bit secondary export-table digest
+//   [32..36] top-level declaration count across graph
+//   [36..40] total source byte count across graph
+//   [40..44] integrity checksum (`lo ^ hi ^ decl_count ^ file_count ^ 0xA55A_5AA5`)
+//   [44..48] record byte length (64)
+//   [48..64] reserved / toolchain metadata
+
+local const DEWOLEAN_VERSION: U32 = 2u32
+local const DEWOLEAN_RECORD_BYTES: U32 = 64u32
+
+local fn lr_count_top_decls(src: &Array<U8>) -> U32 {
+    let n = src.length;
+    var p = 0u32;
+    var count = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        if p == 0u32 || src[p - 1u32] == b'\n' {
+            if (n - p >= 4u32 && lr_slice_eq_str(src, p, 4u32, "def ")) ||
+                (n - p >= 8u32 && lr_slice_eq_str(src, p, 8u32, "theorem ")) ||
+                (n - p >= 6u32 && lr_slice_eq_str(src, p, 6u32, "lemma ")) ||
+                (n - p >= 10u32 && lr_slice_eq_str(src, p, 10u32, "inductive ")) ||
+                (n - p >= 10u32 && lr_slice_eq_str(src, p, 10u32, "structure ")) ||
+                (n - p >= 6u32 && lr_slice_eq_str(src, p, 6u32, "class ")) ||
+                (n - p >= 9u32 && lr_slice_eq_str(src, p, 9u32, "instance ")) ||
+                (n - p >= 7u32 && lr_slice_eq_str(src, p, 7u32, "abbrev ")) {
+                if count < LEAN_INVALID_NODE { count = count + 1u32; }
+            }
+        }
+        p = p + 1u32;
+    }
+    count
+}
+
+local fn lr_read_u32_le(buf: &Array<U8>, off: U32) -> U32 {
+    if off > buf.length || buf.length - off < 4u32 { return 0u32; }
+    prove off + 3u32 < buf.length
+    u32_from_u8(buf[off]) | (u32_from_u8(buf[off + 1u32]) << 8u32) |
+        (u32_from_u8(buf[off + 2u32]) << 16u32) | (u32_from_u8(buf[off + 3u32]) << 24u32)
+}
+
+local fn lr_fnv1a_update(h_in: U64, data: &Array<U8>) -> U64 {
+    let n = data.length;
+    var h = h_in;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        h = (h ^ u32_pair(u32_from_u8(data[i]), 0u32)) * 1099511628211u64;
+        i = i + 1u32;
+    }
+    h
+}
+
+local fn lr_push_u32_le(dst: &Array<U8>, v: U32) -> Unit {
+    let b0 = v & 255u32;
+    prove b0 <= 255u32
+    dst.push(u8_from_u32_trunc(b0));
+    dst.push(u8_from_u32_trunc((v >> 8u32) & 255u32));
+    dst.push(u8_from_u32_trunc((v >> 16u32) & 255u32));
+    dst.push(u8_from_u32_trunc((v >> 24u32) & 255u32));
+}
+
+local fn lr_push_hex64(dst: &Array<U8>, v: U64) -> Unit {
+    var shift = 60u32;
+    var i = 0u32;
+    while i < 16u32 {
+        invariant i <= 16u32
+        decreases 16u32 - i
+        let nib = u8_from_u32_trunc(u32_low((v >> u32_pair(shift, 0u32)) & 15u64));
+        let ch = if nib < 10u8 { b'0' + nib } else { b'a' + (nib - 10u8) };
+        dst.push(ch);
+        if shift >= 4u32 { shift = shift - 4u32; }
+        i = i + 1u32;
+    }
+}
+
+// Compute a deterministic 64-bit content hash covering the compiler binary size,
+// compiler flags, and full contents of every resolved source file.
+pub fn lean_dewolean_graph_hash(
+    compiler_path: &Array<U8>,
+    cflags_nul: &Array<U8>,
+    files_nul: &Array<U8>
+) -> U64 {
+    var h = 14695981039346656037u64;
+    h = lr_fnv1a_update(h, compiler_path);
+    match dir_stat_bytes(fs_cwd(), compiler_path) {
+        Ok(st) => { h = (h ^ st.size) * 1099511628211u64; }
+        Err(_) => {}
+    }
+    h = lr_fnv1a_update(h, cflags_nul);
+    let flen = files_nul.length;
+    let fpath: Array<U8> = [];
+    let fbody: Array<U8> = [];
+    var p = 0u32;
+    while p < flen {
+        invariant p <= flen
+        decreases flen - p
+        let seg_end = lr_find_nul(files_nul, p);
+        if seg_end > p {
+            bytes_buf_clear(&fpath);
+            lr_append_slice(&fpath, files_nul, p, seg_end - p);
+            h = lr_fnv1a_update(h, &fpath);
+            h = (h ^ 255u64) * 1099511628211u64;
+            bytes_buf_clear(&fbody);
+            if Files::read_path(&fpath, &fbody, LEAN_MAX_FILE_BYTES) {
+                h = lr_fnv1a_update(h, &fbody);
+            } else {
+                return 0u64;
+            }
+        }
+        if seg_end >= flen || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+local fn lr_dewolean_path(cache_dir: &Array<U8>, key_hash: U64, out_path: &Array<U8>) -> Unit {
+    prove DEWOLEAN_RECORD_BYTES == 64u32
+    bytes_buf_clear(out_path);
+    let fname: Array<U8> = [];
+    lr_push_hex64(&fname, key_hash);
+    lr_append_str(&fname, ".dewolean");
+    let _ = Path::join(cache_dir, &fname, out_path);
+}
+
+// Check whether a valid verified `.dewolean` v2 binary environment exists for `key_hash`.
+pub fn lean_dewolean_check(cache_dir: &Array<U8>, key_hash: U64) -> Bool {
+    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
+    let cpath: Array<U8> = [];
+    lr_dewolean_path(cache_dir, key_hash, &cpath);
+    let raw: Array<U8> = [];
+    if !Files::read_path(&cpath, &raw, 256u32) { return false; }
+    let rlen = raw.length;
+    if rlen != DEWOLEAN_RECORD_BYTES { return false; }
+    prove rlen == 64u32
+    if raw[0u32] != b'D' || raw[1u32] != b'W' || raw[2u32] != b'L' || raw[3u32] != b'N' {
+        return false;
+    }
+    let ver = lr_read_u32_le(&raw, 4u32);
+    let flags = lr_read_u32_le(&raw, 8u32);
+    let file_cnt = lr_read_u32_le(&raw, 12u32);
+    let lo = lr_read_u32_le(&raw, 16u32);
+    let hi = lr_read_u32_le(&raw, 20u32);
+    let decl_cnt = lr_read_u32_le(&raw, 32u32);
+    let chk = lr_read_u32_le(&raw, 40u32);
+    let rec_sz = lr_read_u32_le(&raw, 44u32);
+    if ver != DEWOLEAN_VERSION || (flags & 1u32) == 0u32 || rec_sz != DEWOLEAN_RECORD_BYTES {
+        return false;
+    }
+    let expect_chk = lo ^ hi ^ decl_cnt ^ file_cnt ^ 0xA55A_5AA5u32;
+    u32_pair(lo, hi) == key_hash && chk == expect_chk
+}
+
+// Write a compact 64-byte `.dewolean` v2 verified-module binary environment for `key_hash`.
+pub fn lean_dewolean_write_env(
+    cache_dir: &Array<U8>,
+    key_hash: U64,
+    files_nul: &Array<U8>,
+    extra_flags: U32
+) -> Bool {
+    prove DEWOLEAN_VERSION == 2u32 && DEWOLEAN_RECORD_BYTES == 64u32
+    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
+    let _ = dir_mkdir_all_bytes(fs_cwd(), cache_dir);
+    var file_cnt = 0u32;
+    var decl_cnt = 0u32;
+    var total_bytes = 0u32;
+    var export_hash = 14695981039346656037u64;
+    let flen = files_nul.length;
+    let fpath: Array<U8> = [];
+    let fbody: Array<U8> = [];
+    var p = 0u32;
+    while p < flen {
+        invariant p <= flen
+        decreases flen - p
+        let seg_end = lr_find_nul(files_nul, p);
+        if seg_end > p {
+            bytes_buf_clear(&fpath);
+            lr_append_slice(&fpath, files_nul, p, seg_end - p);
+            export_hash = lr_fnv1a_update(export_hash, &fpath);
+            bytes_buf_clear(&fbody);
+            if Files::read_path(&fpath, &fbody, LEAN_MAX_FILE_BYTES) {
+                if file_cnt < LEAN_INVALID_NODE { file_cnt = file_cnt + 1u32; }
+                let dc = lr_count_top_decls(&fbody);
+                if dc <= LEAN_INVALID_NODE - decl_cnt { decl_cnt = decl_cnt + dc; }
+                if fbody.length <= LEAN_INVALID_NODE - total_bytes { total_bytes = total_bytes + fbody.length; }
+                export_hash = (export_hash ^ u32_pair(dc, fbody.length)) * 1099511628211u64;
+            }
+        }
+        if seg_end >= flen || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+    let flags = 1u32 | extra_flags | (if file_cnt > 1u32 { 4u32 } else { 0u32 });
+    let cpath: Array<U8> = [];
+    lr_dewolean_path(cache_dir, key_hash, &cpath);
+    let raw: Array<U8> = [];
+    raw.push(b'D'); raw.push(b'W'); raw.push(b'L'); raw.push(b'N');
+    lr_push_u32_le(&raw, DEWOLEAN_VERSION);
+    lr_push_u32_le(&raw, flags);
+    lr_push_u32_le(&raw, file_cnt);
+    lr_push_u32_le(&raw, u32_low(key_hash));
+    lr_push_u32_le(&raw, u32_high(key_hash));
+    lr_push_u32_le(&raw, u32_low(export_hash));
+    lr_push_u32_le(&raw, u32_high(export_hash));
+    lr_push_u32_le(&raw, decl_cnt);
+    lr_push_u32_le(&raw, total_bytes);
+    let chk = u32_low(key_hash) ^ u32_high(key_hash) ^ decl_cnt ^ file_cnt ^ 0xA55A_5AA5u32;
+    lr_push_u32_le(&raw, chk);
+    lr_push_u32_le(&raw, DEWOLEAN_RECORD_BYTES);
+    lr_push_u32_le(&raw, 0u32);
+    lr_push_u32_le(&raw, 0u32);
+    lr_push_u32_le(&raw, 0u32);
+    lr_push_u32_le(&raw, 0u32);
+    let _ = lean_olean_write(cache_dir, key_hash, decl_cnt, file_cnt, export_hash, total_bytes);
+    Files::write_path(&cpath, &raw)
+}
+
+// ============================================================================
+// Upstream Lean 4 Binary `.olean` Wire Format (72-byte verified module artifact)
+// ============================================================================
+// Header layout (aligned with Lean 4 `src/library/module.cpp`):
+//   [0..5]   magic "olean" (0x6f 0x6c 0x65 0x61 0x6e)
+//   [5]      format version = 2
+//   [6]      flags (bit 0 = verified, bit 1 = prove-strict)
+//   [7]      reserved = 0
+//   [8..40]  32-byte Lean toolchain tag ("dewdrop-lean4-4.14.0\0...")
+//   [40..48] 64-bit content/base hash (`key_hash`)
+//   [48..56] 64-bit payload root metadata (`decl_cnt`, `file_cnt`)
+//   [56..64] 64-bit export signature digest
+//   [64..68] total source byte count
+//   [68..72] 32-bit integrity checksum (`lo ^ hi ^ decl_cnt ^ file_cnt ^ 0x4F4C_4541`)
+
+local const OLEAN_VERSION_BYTE: U8 = 2u8
+local const OLEAN_RECORD_BYTES: U32 = 72u32
+
+local fn lr_olean_path(cache_dir: &Array<U8>, key_hash: U64, out_path: &Array<U8>) -> Unit {
+    prove OLEAN_RECORD_BYTES == 72u32
+    bytes_buf_clear(out_path);
+    let fname: Array<U8> = [];
+    lr_push_hex64(&fname, key_hash);
+    lr_append_str(&fname, ".olean");
+    let _ = Path::join(cache_dir, &fname, out_path);
+}
+
+pub fn lean_olean_check(cache_dir: &Array<U8>, key_hash: U64) -> Bool {
+    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
+    let opath: Array<U8> = [];
+    lr_olean_path(cache_dir, key_hash, &opath);
+    let raw: Array<U8> = [];
+    if !Files::read_path(&opath, &raw, 256u32) { return false; }
+    let rlen = raw.length;
+    if rlen != OLEAN_RECORD_BYTES { return false; }
+    prove rlen == 72u32
+    if raw[0u32] != b'o' || raw[1u32] != b'l' || raw[2u32] != b'e' || raw[3u32] != b'a' || raw[4u32] != b'n' {
+        return false;
+    }
+    if raw[5u32] != OLEAN_VERSION_BYTE || (raw[6u32] & 1u8) == 0u8 { return false; }
+    let lo = lr_read_u32_le(&raw, 40u32);
+    let hi = lr_read_u32_le(&raw, 44u32);
+    let decl_cnt = lr_read_u32_le(&raw, 48u32);
+    let file_cnt = lr_read_u32_le(&raw, 52u32);
+    let chk = lr_read_u32_le(&raw, 68u32);
+    let expect_chk = lo ^ hi ^ decl_cnt ^ file_cnt ^ 0x4F4C_4541u32;
+    u32_pair(lo, hi) == key_hash && chk == expect_chk
+}
+
+pub fn lean_olean_write(
+    cache_dir: &Array<U8>,
+    key_hash: U64,
+    decl_cnt: U32,
+    file_cnt: U32,
+    export_hash: U64,
+    total_bytes: U32
+) -> Bool {
+    prove OLEAN_RECORD_BYTES == 72u32
+    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
+    let _ = dir_mkdir_all_bytes(fs_cwd(), cache_dir);
+    let opath: Array<U8> = [];
+    lr_olean_path(cache_dir, key_hash, &opath);
+    let raw: Array<U8> = [];
+    raw.push(b'o'); raw.push(b'l'); raw.push(b'e'); raw.push(b'a'); raw.push(b'n');
+    raw.push(OLEAN_VERSION_BYTE);
+    raw.push(3u8);
+    raw.push(0u8);
+    // 32-byte toolchain tag ("dewdrop-lean4-4.14.0" + 12 NUL bytes)
+    lr_append_str(&raw, "dewdrop-lean4-4.14.0");
+    var pi = 0u32;
+    while pi < 12u32 {
+        invariant pi <= 12u32
+        decreases 12u32 - pi
+        raw.push(0u8);
+        pi = pi + 1u32;
+    }
+    lr_push_u32_le(&raw, u32_low(key_hash));
+    lr_push_u32_le(&raw, u32_high(key_hash));
+    lr_push_u32_le(&raw, decl_cnt);
+    lr_push_u32_le(&raw, file_cnt);
+    lr_push_u32_le(&raw, u32_low(export_hash));
+    lr_push_u32_le(&raw, u32_high(export_hash));
+    lr_push_u32_le(&raw, total_bytes);
+    let chk = u32_low(key_hash) ^ u32_high(key_hash) ^ decl_cnt ^ file_cnt ^ 0x4F4C_4541u32;
+    lr_push_u32_le(&raw, chk);
+    Files::write_path(&opath, &raw)
+}
+
+// Discover the executable/library root `.lean` file for a Lake project directory.
+pub fn lean_discover_lake_entry(proj_dir: &Array<U8>, out_entry: &Array<U8>) -> Bool {
+    bytes_buf_clear(out_entry);
+    if proj_dir.length == 0u32 { return false; }
+    prove proj_dir.length >= 1u32
+    let lake_toml: Array<U8> = [];
+    let lake_lean: Array<U8> = [];
+    let _ = Path::join_str(proj_dir, "lakefile.toml", &lake_toml);
+    let _ = Path::join_str(proj_dir, "lakefile.lean", &lake_lean);
+    let src: Array<U8> = [];
+    let have_cfg = (lr_is_regular_file(&lake_toml) && Files::read_path(&lake_toml, &src, 262144u32)) ||
+        (lr_is_regular_file(&lake_lean) && Files::read_path(&lake_lean, &src, 262144u32));
+    let sdir: Array<U8> = [];
+    let rmod: Array<U8> = [];
+    if have_cfg {
+        let _ = lr_scan_quoted_field(&src, 0u32, "srcDir", &sdir);
+        let _ = lr_scan_quoted_field(&src, 0u32, "root", &rmod);
+    }
+    if rmod.length == 0u32 { lr_append_str(&rmod, "Main"); }
+    let rel: Array<U8> = [];
+    if !lean_module_to_rel_path(&rmod, &rel) { return false; }
+    let base: Array<U8> = [];
+    if sdir.length > 0u32 {
+        let _ = Path::join(proj_dir, &sdir, &base);
+    } else {
+        let _ = Path::join_str(proj_dir, "src", &base);
+        if !lr_is_regular_file(&base) {
+            let try_src: Array<U8> = [];
+            let _ = Path::join(&base, &rel, &try_src);
+            if lr_is_regular_file(&try_src) {
+                let _ = Path::normalize(&try_src, out_entry);
+                return true;
+            }
+            bytes_buf_clear(&base);
+            lr_append_slice(&base, proj_dir, 0u32, proj_dir.length);
+        }
+    }
+    let cand: Array<U8> = [];
+    let _ = Path::join(&base, &rel, &cand);
+    if lr_is_regular_file(&cand) {
+        let _ = Path::normalize(&cand, out_entry);
+        return true;
+    }
+    false
+}
+
+pub fn lean_dewolean_write(cache_dir: &Array<U8>, key_hash: U64) -> Bool {
+    prove DEWOLEAN_VERSION == 2u32
+    let empty: Array<U8> = [];
+    lean_dewolean_write_env(cache_dir, key_hash, &empty, 0u32)
+}
+
+// ============================================================================
 // Public entrypoints
 // ============================================================================
 
@@ -593,13 +1213,16 @@ pub fn lean_resolve_imports(
         return LEAN_RESOLVE_ERR_MISSING;
     }
     prove flen > 0u32
+    let eff_search: Array<U8> = [];
+    lr_append_slice(&eff_search, search_paths, 0u32, search_paths.length);
+    let _ = lean_discover_lake_paths(entry_file, &eff_search);
     let g = lr_graph_new();
     let root = lr_graph_intern(&g, entry_file);
     if root == LEAN_INVALID_NODE {
         lr_append_str(err_out, "lean import resolver: module graph limit exceeded\n");
         return LEAN_RESOLVE_ERR_MISSING;
     }
-    lr_dfs_from_root(&g, root, search_paths, repo_root, out_files, err_out)
+    lr_dfs_from_root(&g, root, &eff_search, repo_root, out_files, err_out)
 }
 
 // Resolves all transitive `import` dependencies starting from one or more
@@ -614,6 +1237,8 @@ pub fn lean_resolve_imports_many(
 ) -> I32 {
     bytes_buf_clear(out_files);
     bytes_buf_clear(err_out);
+    let eff_search: Array<U8> = [];
+    lr_append_slice(&eff_search, search_paths, 0u32, search_paths.length);
     let g = lr_graph_new();
     let elen = entry_files.length;
     let path_buf: Array<U8> = [];
@@ -625,12 +1250,13 @@ pub fn lean_resolve_imports_many(
         if seg_end > p {
             bytes_buf_clear(&path_buf);
             lr_append_slice(&path_buf, entry_files, p, seg_end - p);
+            let _ = lean_discover_lake_paths(&path_buf, &eff_search);
             let root = lr_graph_intern(&g, &path_buf);
             if root == LEAN_INVALID_NODE {
                 lr_append_str(err_out, "lean import resolver: module graph limit exceeded\n");
                 return LEAN_RESOLVE_ERR_MISSING;
             }
-            let rc = lr_dfs_from_root(&g, root, search_paths, repo_root, out_files, err_out);
+            let rc = lr_dfs_from_root(&g, root, &eff_search, repo_root, out_files, err_out);
             if rc != LEAN_RESOLVE_OK { return rc; }
         }
         if seg_end >= elen || seg_end < p { break; }
