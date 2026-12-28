@@ -827,6 +827,319 @@ fn testRound2WaveG() void {
     expect((sw_eu catch unreachable) == 1);
 }
 
+// ============================================================================
+// Wave R3-F regressions (ZIG-R3-2/3/4/6)
+// ============================================================================
+
+const R3ErrSmall = error{ A };
+const R3ErrBig = error{ A, B };
+
+const R3F16Struct = struct {
+    a: f16,
+    b: f16 = 1.5,
+};
+
+const R3F16Union = union(enum) {
+    h: f16,
+    i: u32,
+};
+
+var r3_g_f16_arr: [3]f16 = .{ 1.0, -2.0, 0.5 };
+var r3_g_f16_opt: ?f16 = 3.5;
+var r3_g_f16_eu: anyerror!f16 = 2.25;
+var r3_g_f32_arr: [3]f32 = .{ 1.25, -2.5, 4.0 };
+
+const R3PadStruct = struct {
+    a: u8,
+    b: u64,
+};
+
+const R3Enum34 = enum(u8) {
+    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9,
+    v10, v11, v12, v13, v14, v15, v16, v17, v18, v19,
+    v20, v21, v22, v23, v24, v25, v26, v27, v28, v29,
+    v30, v31, v32, v33,
+};
+
+const R3SwUnion = union(enum) {
+    a: u32,
+    b: i32,
+};
+
+fn r3RetOptF16(v: f32) ?f16 {
+    return @floatCast(v);
+}
+
+fn r3RetEuF16(v: f32) anyerror!f16 {
+    return @floatCast(v);
+}
+
+fn r3RetNestedOptEu(mode: u8) anyerror!??i32 {
+    if (mode == 0) return null;
+    if (mode == 1) return @as(?i32, null);
+    if (mode == 2) return @as(?i32, 42);
+    return error.Boom;
+}
+
+fn r3TryVecErrdefer(fail: bool, flag: *bool) anyerror!@Vector(4, i32) {
+    errdefer flag.* = true;
+    const v = try (if (fail) @as(anyerror!@Vector(4, i32), error.Boom) else @as(anyerror!@Vector(4, i32), .{ 1, 2, 3, 4 }));
+    return v;
+}
+
+fn r3RetOptWideVec(some: bool) ?@Vector(8, i64) {
+    if (!some) return null;
+    return .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+}
+
+fn r3RetEuWideVec(ok: bool) anyerror!@Vector(8, i64) {
+    if (!ok) return error.Boom;
+    return .{ 10, 20, 30, 40, 50, 60, 70, 80 };
+}
+
+fn r3RetOptF16Vec(some: bool) ?@Vector(4, f16) {
+    if (!some) return null;
+    return @splat(3.5);
+}
+
+fn r3RetEuF16Vec(ok: bool) anyerror!@Vector(4, f16) {
+    if (!ok) return error.Boom;
+    return @splat(3.5);
+}
+
+fn r3WidenErr(x: R3ErrSmall!i32) R3ErrBig!i32 {
+    return try x;
+}
+
+fn r3SwitchInlineElse(u: R3SwUnion) i64 {
+    return switch (u) {
+        inline else => |v| @as(i64, v),
+    };
+}
+
+fn r3SwitchEnum34(e: R3Enum34) u8 {
+    return switch (e) {
+        .v0 => 0, .v1 => 1, .v2 => 2, .v3 => 3, .v4 => 4, .v5 => 5, .v6 => 6, .v7 => 7,
+        .v8 => 8, .v9 => 9, .v10 => 10, .v11 => 11, .v12 => 12, .v13 => 13, .v14 => 14, .v15 => 15,
+        .v16 => 16, .v17 => 17, .v18 => 18, .v19 => 19, .v20 => 20, .v21 => 21, .v22 => 22, .v23 => 23,
+        .v24 => 24, .v25 => 25, .v26 => 26, .v27 => 27, .v28 => 28, .v29 => 29, .v30 => 30, .v31 => 31,
+        .v32 => 32, .v33 => 33,
+    };
+}
+
+fn testRound3ArithmeticAndFloats() void {
+    // ZIG-R3-2-01: const-folded narrow signed div/floor/ceil/rem
+    const dt: i8 = @divTrunc(@as(i8, -5), @as(i8, 2));
+    const df: i8 = @divFloor(@as(i8, -5), @as(i8, 2));
+    const dc: i8 = @divCeil(@as(i8, -5), @as(i8, 2));
+    const rm: i8 = @rem(@as(i8, -5), @as(i8, 2));
+    expect(dt == -2 and df == -3 and dc == -2 and rm == -1);
+
+    // ZIG-R3-2-03: @shlWithOverflow wide/u64 shift count
+    var s64: u64 = 64;
+    _ = &s64;
+    const sh1 = @shlWithOverflow(@as(u64, 1), @as(u6, 1));
+    expect(sh1[0] == 2 and sh1[1] == 0);
+    const sh_w: u128 = 1;
+    var sh_c: u128 = 2;
+    _ = &sh_c;
+    const sh2 = @shlWithOverflow(sh_w, @as(u7, @intCast(sh_c)));
+    expect(sh2[0] == 4 and sh2[1] == 0);
+
+    // ZIG-R3-2-04: @intCast signed wide int -> u64 (>= 2^63)
+    var w_hi: i128 = 1 << 63;
+    var w_max: i128 = 0xFFFF_FFFF_FFFF_FFFF;
+    _ = .{ &w_hi, &w_max };
+    const u_hi: u64 = @intCast(w_hi);
+    const u_max: u64 = @intCast(w_max);
+    expect(u_hi == (1 << 63) and u_max == 0xFFFF_FFFF_FFFF_FFFF);
+
+    // ZIG-R3-2-05: @enumFromInt valid path on narrow and wide-backed enums
+    const SmallEnum = enum(u8) { zero = 0, one = 1 };
+    const wide_in: u128 = 1;
+    expect(@as(SmallEnum, @enumFromInt(wide_in)) == SmallEnum.one);
+    const WideEnum = enum(u128) { a = 1, b = 1 << 80 };
+    const we: WideEnum = @enumFromInt(@as(u128, 1) << 80);
+    expect(we == WideEnum.b);
+
+    // ZIG-R3-3-01: f16 materialization in structs, unions, defaults, opt/eu, arrays, .? =
+    const hs = R3F16Struct{ .a = 2.5 };
+    expect(hs.a == 2.5 and hs.b == 1.5);
+    const hu = R3F16Union{ .h = -3.5 };
+    expect(hu.h == -3.5);
+    var mo: ?f16 = 1.0;
+    mo.? = 1.5;
+    expect(mo.? == 1.5);
+    expect(r3RetOptF16(2.5).? == 2.5);
+    expect((r3RetEuF16(-1.5) catch unreachable) == -1.5);
+    const oa: [2]?f16 = .{ 1.5, null };
+    const ea: [2]anyerror!f16 = .{ 2.5, error.Boom };
+    expect(oa[0].? == 1.5 and oa[1] == null);
+    expect((ea[0] catch unreachable) == 2.5);
+
+    // ZIG-R3-3-02: float unary @floor/@ceil/@trunc on vector > 32 lanes
+    var vf64: @Vector(40, f32) = @splat(2.75);
+    vf64[39] = 3.25;
+    const vf_fl = @floor(vf64);
+    const vf_cl = @ceil(vf64);
+    const vf_tr = @trunc(vf64);
+    expect(vf_fl[0] == 2.0 and vf_fl[39] == 3.0);
+    expect(vf_cl[0] == 3.0 and vf_cl[39] == 4.0);
+    expect(vf_tr[0] == 2.0 and vf_tr[39] == 3.0);
+
+    // ZIG-R3-3-03: f128 overflow -> +-Inf (not NaN) and RNE tie-to-even
+    const f128_max = std.math.floatMax(f128);
+    const f128_inf = f128_max + f128_max;
+    expect(std.math.isInf(f128_inf) and !std.math.isNan(f128_inf));
+    const one128: f128 = 1.0;
+    const half_ulp: f128 = @bitCast((@as(u128, 0x3FFF - 113) << 112));
+    const tie_even = one128 + half_ulp;
+    expect(@as(u128, @bitCast(tie_even)) == @as(u128, @bitCast(one128)));
+
+    // ZIG-R3-3-04: std.math.isInf on f80/f128 directly
+    const f80_inf = std.math.inf(f80);
+    const f80_fin: f80 = 1.0;
+    expect(std.math.isInf(f80_inf) and !std.math.isInf(f80_fin));
+    expect(std.math.isInf(std.math.inf(f128)) and !std.math.isInf(one128));
+
+    // ZIG-R3-3-05: f128 -> f16 single rounding (no double rounding via f64)
+    const d128_bits: u128 = (@as(u128, 0x3FFF) << 112) | (@as(u128, 1) << 101) | 1;
+    const d128: f128 = @bitCast(d128_bits);
+    const h16: f16 = @floatCast(d128);
+    expect(@as(u16, @bitCast(h16)) == 0x3C01);
+
+    // ZIG-R3-3-06: f128 -> f80 precision & approxEqAbs on f128
+    var dyn128: f128 = @bitCast((@as(u128, 0x3FFF) << 112) | (@as(u128, 1) << 49));
+    _ = &dyn128;
+    const v80: f80 = @floatCast(dyn128);
+    const rt128: f128 = @floatCast(v80);
+    expect(@as(u128, @bitCast(rt128)) == @as(u128, @bitCast(dyn128)));
+    expect(std.math.approxEqAbs(f128, dyn128, rt128, 0.0));
+
+    // ZIG-R3-3-07: global var f16/f32 arrays, ?f16, anyerror!f16
+    expect(r3_g_f16_arr[0] == 1.0 and r3_g_f16_arr[1] == -2.0 and r3_g_f16_arr[2] == 0.5);
+    expect(r3_g_f16_opt.? == 3.5);
+    expect((r3_g_f16_eu catch unreachable) == 2.25);
+    expect(r3_g_f32_arr[0] == 1.25 and r3_g_f32_arr[1] == -2.5 and r3_g_f32_arr[2] == 4.0);
+
+    // ZIG-R3-3-08: anonymous struct array loop with f16 @floatCast
+    const cases = [_]struct { f: f32 }{ .{ .f = 1.5 }, .{ .f = 2.5 } };
+    var sum: f32 = 0.0;
+    for (cases, 0..) |c, i| {
+        const h: f16 = @floatCast(c.f);
+        if (i == 0) expect(h == 1.5);
+        if (i == 1) expect(h == 2.5);
+        sum += @floatCast(h);
+    }
+    expect(sum == 4.0);
+}
+
+fn testRound3ControlFlowAndAlloc() void {
+    // ZIG-R3-4-04: try on E!@Vector with errdefer
+    var ed_flag = false;
+    const tv = r3TryVecErrdefer(false, &ed_flag) catch unreachable;
+    expect(tv[0] == 1 and tv[3] == 4 and !ed_flag);
+    const tv_e = r3TryVecErrdefer(true, &ed_flag);
+    const tv_ok = if (tv_e) |_| true else |_| false;
+    expect(!tv_ok and ed_flag);
+
+    // ZIG-R3-4-05 & ZIG-R3-6-08: ?@Vector(8, i64), E!@Vector(8, i64), ?@Vector(4, f16), E!@Vector(4, f16)
+    const wvo = r3RetOptWideVec(true).?;
+    expect(wvo[0] == 1 and wvo[7] == 8);
+    expect(r3RetOptWideVec(false) == null);
+    const wve = r3RetEuWideVec(true) catch unreachable;
+    expect(wve[0] == 10 and wve[7] == 80);
+    const hvo = r3RetOptF16Vec(true).?;
+    expect(@as(u16, @bitCast(hvo[0])) == 0x4300 and @as(u16, @bitCast(hvo[3])) == 0x4300);
+    const hve = r3RetEuF16Vec(true) catch unreachable;
+    expect(@as(u16, @bitCast(hve[0])) == 0x4300 and @as(u16, @bitCast(hve[3])) == 0x4300);
+
+    // ZIG-R3-4-06: error set widening allowed
+    expect((r3WidenErr(7) catch unreachable) == 7);
+
+    // ZIG-R3-4-07: E!??i32 distinguishes null vs some(null) vs some(42) vs error
+    const n0 = r3RetNestedOptEu(0) catch unreachable;
+    const n1 = r3RetNestedOptEu(1) catch unreachable;
+    const n2 = r3RetNestedOptEu(2) catch unreachable;
+    expect(n0 == null);
+    expect(n1 != null and n1.? == null);
+    expect(n2 != null and n2.? != null and n2.?.? == 42);
+
+    // ZIG-R3-4-08/09/10: nested optional vec eq, mixed signedness, struct padding ignored
+    const ov1: ??@Vector(2, i32) = @as(?@Vector(2, i32), .{ 1, 2 });
+    const ov2: ??@Vector(2, i32) = @as(?@Vector(2, i32), .{ 1, 2 });
+    const ov3: ??@Vector(2, i32) = @as(?@Vector(2, i32), .{ 1, 3 });
+    expect(ov1 == ov2 and !(ov1 == ov3));
+    const ms_a: ??i32 = @as(?i32, -1);
+    const ms_b: ??u32 = @as(?u32, 0xFFFFFFFF);
+    expect(!(ms_a == ms_b));
+    var ps1: R3PadStruct = undefined;
+    var ps2: R3PadStruct = undefined;
+    @memset(std.mem.asBytes(&ps1), 0xAA);
+    @memset(std.mem.asBytes(&ps2), 0x55);
+    ps1.a = 7; ps1.b = 99;
+    ps2.a = 7; ps2.b = 99;
+    const ops1: ?R3PadStruct = ps1;
+    const ops2: ?R3PadStruct = ps2;
+    expect(ops1 == ops2);
+
+    // ZIG-R3-4-11: if (x) |*p| aliasing & writeback on ?i32 and E!i32
+    var ox: ?i32 = 10;
+    if (ox) |*p| {
+        p.* = 25;
+        expect(ox.? == 25);
+    }
+    expect(ox.? == 25);
+    var ex: anyerror!i32 = 3;
+    if (ex) |*p| {
+        p.* = 17;
+    } else |_| unreachable
+    expect((ex catch unreachable) == 17);
+
+    // ZIG-R3-4-12: inline for break stops subsequent iterations
+    var brk_sum: u32 = 0;
+    const vals = [_]u32{ 1, 2, 3, 4, 5 };
+    inline for (vals) |v| {
+        if (v == 3) break;
+        brk_sum += v;
+    }
+    expect(brk_sum == 3);
+
+    // ZIG-R3-4-13/14: inline else switch & >=32-variant enum switch
+    expect(r3SwitchInlineElse(.{ .a = 9 }) == 9);
+    expect(r3SwitchInlineElse(.{ .b = -4 }) == -4);
+    expect(r3SwitchEnum34(.v33) == 33);
+
+    // ZIG-R3-4-18: legacy 2-arg @ptrCast and @intCast
+    var v32: u32 = 77;
+    const pv = @ptrCast(*u32, @as(*anyopaque, &v32));
+    pv.* = 88;
+    expect(v32 == 88);
+    const i8v = @intCast(u8, @as(u32, 42));
+    expect(i8v == 42);
+
+    // ZIG-R3-6-01/04/05/06: realloc(0), dupe string literal, 64 KiB alignedAlloc, resize local slice
+    var fba_buf: [262144]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const al = fba.allocator();
+    const dstr = al.dupe(u8, "hello") catch unreachable;
+    expect(dstr.len == 5 and dstr[0] == 'h' and dstr[4] == 'o');
+    const r0 = al.realloc(dstr, 0) catch unreachable;
+    expect(r0.len == 0);
+    const a64k = al.alignedAlloc(u8, .@"65536", 16) catch unreachable;
+    const a64k_p = @intFromPtr(a64k.ptr);
+    expect(a64k_p != 0 and a64k_p % 65536 == 0);
+    const over = al.alignedAlloc(u8, .@"131072", 16);
+    const over_ok = if (over) |_| true else |_| false;
+    expect(!over_ok);
+    var fba2_buf: [256]u8 = undefined;
+    var fba2 = std.heap.FixedBufferAllocator.init(&fba2_buf);
+    const al2 = fba2.allocator();
+    const blk = al2.alloc(u8, 8) catch unreachable;
+    const b = blk[0..8];
+    expect(al2.resize(b, 32));
+}
+
 pub fn main() void {
     testSaturatingAndOverflow();
     testErrorsOptionalsAndSret();
@@ -836,4 +1149,6 @@ pub fn main() void {
     testRound2F16AndVec();
     testRound2Allocators();
     testRound2WaveG();
+    testRound3ArithmeticAndFloats();
+    testRound3ControlFlowAndAlloc();
 }
