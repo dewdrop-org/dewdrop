@@ -267,6 +267,7 @@ local fn k1_loc_find_lim(loc_tab: Words, bounds: U64, ns: U32, ne: U32) -> U32 {
         i = i - 4u32;
         let ls = loc_tab[i];
         let le = loc_tab[i + 1u32];
+        if ls == U32_MAX { continue; }
         if ls == 0u32 && le == 0u32 {
             if is_it { return i; }
         } else if ls == 0u32 && le == 1u32 {
@@ -419,13 +420,17 @@ local fn k1_emit_const_global_index(tape: &InstructionTape, module: Words, calle
         prove count == 0u32
         return u32_pair(constant_node(tape, elem_dew, 0u64), elem_kty);
     }
-    // Constant index fast fold!
+    // Constant index fast fold! (Check full 64-bit bounds so `ARR.[4294967296]` never truncates to `ARR.[0]`!)
     if (&tape.items[idx_row]).kind.raw() == OP_CONST {
-        let ci = u32_low(constant_bits_at(tape, idx_row));
-        if ci < count {
+        let ci64 = constant_bits_at(tape, idx_row);
+        if ci64 < u64_from_u32(count) {
+            let ci = u32_low(ci64);
             let v = u32_pair(module[arr_off + ci * 2u32], module[arr_off + ci * 2u32 + 1u32]);
             return u32_pair(constant_node(tape, elem_dew, v), elem_kty);
         }
+        tape.flags = TapeFlags::TapeFlags(tape.flags.raw() | TAPE_FLAG_TRAP);
+        let _ = value_node(tape, OP_TRAP, GUARD_REASON_BOUNDS, 0u32, 0u32);
+        return u32_pair(constant_node(tape, elem_dew, 0u64), elem_kty);
     }
     let esz = k1_scalar_byte_size(repr_type(module, elem_dew));
     if target_is_64bit(module) && (esz == 1u32 || esz == 2u32 || esz == 4u32 || esz == 8u32) {
@@ -464,8 +469,12 @@ local fn k1_emit_const_global_index(tape: &InstructionTape, module: Words, calle
         let eptr = value_node(tape, OP_I64_ADD, base_p, boff, uty);
         return u32_pair(k1_emit_ptr_load(tape, module, caller, eptr, elem_kty), elem_kty);
     }
-    // Fallback for Wasm32
-    let idx32 = k1_coerce_dew(tape, module, idx_row, (&tape.items[idx_row]).item_type.raw(), TY_U32);
+    // Fallback for Wasm32 (check full 64-bit bounds before narrowing to U32!)
+    let idx_raw_ty = (&tape.items[idx_row]).item_type.raw();
+    if idx_raw_ty == TY_I64 || idx_raw_ty == TY_U64 {
+        let _ = guard_node(tape, OP_GUARD_BOUNDS, idx_row, constant_node(tape, TY_U64, u64_from_u32(count)));
+    }
+    let idx32 = k1_coerce_dew(tape, module, idx_row, idx_raw_ty, TY_U32);
     let _ = guard_node(tape, OP_GUARD_BOUNDS, idx32, constant_node(tape, TY_U32, u64_from_u32(count)));
     var acc = constant_node(tape, elem_dew, u32_pair(module[arr_off], module[arr_off + 1u32]));
     var i = 1u32;
@@ -3554,7 +3563,7 @@ local fn k1_emit_closure_lit(tape: &InstructionTape, module: Words, fn_tok: U64,
                         let al_c = k1_ty_byte_align(module, lk_c);
                         let sl_c = make_stack_alloca(tape, module, u32_pair(if sz_c == 0u32 { 8u32 } else { sz_c }, al_c), false);
                         k1_emit_ptr_store(tape, module, sl_c, (&tape.items[brow_c]).prop_3, lk_c);
-                        if spec_depth == 0u32 { loc_tab[li_c + 2u32] = sl_c | U32_SIGN_BIT; }
+                        if spec_depth == 0u32 && (tape.flags.raw() & 4u32) == 0u32 { loc_tab[li_c + 2u32] = sl_c | U32_SIGN_BIT; }
                         cv_r = sl_c;
                     }
                     cv_k = k1_make_ptr_ty(module, lk_c);
@@ -3566,6 +3575,9 @@ local fn k1_emit_closure_lit(tape: &InstructionTape, module: Words, fn_tok: U64,
                     }
                 }
                 c_ns.push(cn_s); c_ne.push(cn_e); c_vk.push(cv_k); c_vr.push(cv_r);
+            } else {
+                io[4] = cn_s; io[5] = U32_MAX; io[6] = 0u32;
+                return 1u64;
             }
             if after_ct <= cp_c || after_ct > cap_e { break; }
             cp_c = after_ct;
@@ -3752,6 +3764,61 @@ struct K1LowerCf {
     me_cache: Words;
     match_mut: Words;
     match_loc: Words;
+}
+
+local fn k1_span_has_addr_of(start: U32, lim: U32, ns: U32, ne: U32) -> Bool {
+    if start >= lim || ns >= ne { return false; }
+    let info: Array<U32> = [0u32, 0u32, 0u32];
+    let info2: Array<U32> = [0u32, 0u32, 0u32];
+    var p = start;
+    var steps = 0u32;
+    while p < lim && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        let t = k1_scan_full(p, lim, &info);
+        if info[0] == K1TOK_EOF { break; }
+        let tn = u32_high(t);
+        if info[0] == K1TOK_IDENT && k1_span_eq(u32_low(t), tn, ns, ne) {
+            if tn + 1u32 < lim && source_byte(tn) == 46u32 && source_byte(tn + 1u32) == 38u32 {
+                return true;
+            }
+            let d = k1_scan_full(tn, lim, &info2);
+            if info2[0] == K1TOK_OP && info2[1] == K1OP_DOT {
+                let am = k1_scan_full(u32_high(d), lim, &info2);
+                if info2[0] == K1TOK_OP && info2[1] == K1OP_AMP && (info2[2] & (K1F_WS | K1F_NL)) == 0u32 {
+                    return true;
+                }
+            }
+        }
+        if tn <= p || tn > lim { break; }
+        p = tn;
+    }
+    false
+}
+
+local fn k1l_is_pos_pat_ctx(cf: &K1LowerCf) -> Bool {
+    var i = cf.kind.length;
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        let fk = cf.kind[i];
+        if fk == K1CF_EXPR_FRAME || fk == K1CF_PAREN { continue; }
+        if fk == K1CF_SHORT_CIRCUIT && cf.a[i] == 0u32 { continue; }
+        if fk == K1CF_IF_COND || fk == K1CF_WHILE_COND || fk == K1CF_REQUIRE { return true; }
+        return false;
+    }
+    false
+}
+
+local fn k1l_active_defer_cf(cf: &K1LowerCf) -> U32 {
+    var i = cf.kind.length;
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        if cf.kind[i] == K1CF_DEFER_RUN { return i; }
+    }
+    U32_MAX
 }
 
 #locality("cold")
@@ -4291,6 +4358,10 @@ local fn k1l_step_stmt(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBuf) -> Un
 
     // `return [expr]`
     if kind == K1TOK_IDENT && kw == K1KW_RETURN {
+        if st[K1L_DEFER_ACTIVE] > 0u32 {
+            k1l_fail_diag(ctx, u32_low(tok), 225u32, 14u32);
+            if st[K1L_SPEC_DEPTH] == 0u32 { return; }
+        }
         st[K1L_POS] = tok_e;
         let nxt = k1_scan_full(st[K1L_POS], st[K1L_LIMIT], tinfo);
         if tinfo[0] == K1TOK_EOF || (tinfo[2] & K1F_NL) != 0u32 ||
@@ -4350,7 +4421,7 @@ local fn k1l_step_stmt(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBuf) -> Un
                 target_lp = li; break;
             }
         }
-        if target_lp == U32_MAX {
+        if target_lp == U32_MAX || (st[K1L_DEFER_ACTIVE] > 0u32 && lp_tab[target_lp + 6u32] <= k1l_active_defer_cf(cf)) {
             k1l_fail_diag(ctx, u32_low(tok), 225u32, 14u32);
             if st[K1L_SPEC_DEPTH] == 0u32 { return; }
         }
@@ -4405,7 +4476,7 @@ local fn k1l_step_stmt(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBuf) -> Un
                 target_lp = li; break;
             }
         }
-        if target_lp == U32_MAX {
+        if target_lp == U32_MAX || (st[K1L_DEFER_ACTIVE] > 0u32 && lp_tab[target_lp + 6u32] <= k1l_active_defer_cf(cf)) {
             k1l_fail_diag(ctx, u32_low(tok), 225u32, 14u32);
             if st[K1L_SPEC_DEPTH] == 0u32 { return; }
         }
@@ -5422,7 +5493,14 @@ local fn k1l_step_prefix_ident(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
                     let edew = k1_ty_to_dew(module, tkty);
                     let shape = edew - TY_NOMINAL_BASE;
                     if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
-                        ex_vrow.push(constant_node(tape, edew, u64_from_u32(tag_v)));
+                        let tinfo_e1 = k1_enum_tag_info(module, tkty);
+                        let is_u64_e1 = ((tinfo_e1 >> 2u32) & 15u32) == 8u32;
+                        let cty_e1 = if is_u64_e1 { if (tinfo_e1 & 2u32) != 0u32 { TY_I64 } else { TY_U64 } } else { edew };
+                        let tv_e1 = if is_u64_e1 {
+                            if module[shape + MOD_FN_INDEX] == TY_U32 { module[shape + MOD_FN_INDEX] = cty_e1; }
+                            k1_enum_variant_tag_u64(module, tkty, 0u32, fout[0])
+                        } else { u64_from_u32(tag_v) };
+                        ex_vrow.push(constant_node(tape, cty_e1, tv_e1));
                         ex_vkty.push(tkty);
                         ex_lvk.push(K1LV_NONE); ex_lvt.push(0u32); ex_lva.push(0u32);
                         st[K1L_SM] = K1SM_EXPR_POSTFIX;
@@ -6039,13 +6117,14 @@ local fn k1l_step_prefix_ident(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
                 let ne_gi = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
                 let _ = join_edges(tape, ye_gi, ne_gi, 0u32, 0u32);
             }
+            let g_ro = if (module[gabs + KGLB_FLAGS] & KGLB_FLAG_MUTABLE) == 0u32 { 1u32 } else { 0u32 };
             if k1_is_mem_agg(module, gkty) {
                 ex_vrow.push(gptr); ex_vkty.push(gkty);
-                ex_lvk.push(K1LV_PTR); ex_lvt.push(gptr); ex_lva.push(0u32);
+                ex_lvk.push(K1LV_PTR); ex_lvt.push(gptr); ex_lva.push(g_ro);
             } else {
                 let loaded = k1_emit_ptr_load(tape, module, fn_row, gptr, gkty);
                 ex_vrow.push(loaded); ex_vkty.push(gkty);
-                ex_lvk.push(K1LV_PTR); ex_lvt.push(gptr); ex_lva.push(0u32);
+                ex_lvk.push(K1LV_PTR); ex_lvt.push(gptr); ex_lva.push(g_ro);
             }
             st[K1L_SM] = K1SM_EXPR_POSTFIX;
             return;
@@ -6872,7 +6951,14 @@ local fn k1l_step_prefix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBuf) -> 
             let edew = k1_ty_to_dew(module, exp_kty);
             let shape = edew - TY_NOMINAL_BASE;
             if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
-                ex_vrow.push(constant_node(tape, edew, u64_from_u32(tag_v)));
+                let tinfo_e2 = k1_enum_tag_info(module, exp_kty);
+                let is_u64_e2 = ((tinfo_e2 >> 2u32) & 15u32) == 8u32;
+                let cty_e2 = if is_u64_e2 { if (tinfo_e2 & 2u32) != 0u32 { TY_I64 } else { TY_U64 } } else { edew };
+                let tv_e2 = if is_u64_e2 {
+                    if module[shape + MOD_FN_INDEX] == TY_U32 { module[shape + MOD_FN_INDEX] = cty_e2; }
+                    k1_enum_variant_tag_u64(module, exp_kty, 0u32, fout[0])
+                } else { u64_from_u32(tag_v) };
+                ex_vrow.push(constant_node(tape, cty_e2, tv_e2));
                 ex_vkty.push(exp_kty);
                 ex_lvk.push(K1LV_NONE); ex_lvt.push(0u32); ex_lva.push(0u32);
                 st[K1L_SM] = K1SM_EXPR_POSTFIX;
@@ -6970,6 +7056,10 @@ local fn k1l_step_prefix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBuf) -> 
         tmp_a7[0] = st[K1L_LIMIT]; tmp_a7[1] = st[K1L_LOC_MIN]; tmp_a7[2] = st[K1L_LOC_LIM];
         tmp_a7[3] = st[K1L_SPEC_DEPTH]; tmp_a7[4] = tok_e; tmp_a7[5] = 0u32; tmp_a7[6] = 0u32;
         if k1_emit_closure_lit(tape, module, u32_pair(fn_row, u32_low(tok)), u32_pair(st[K1L_NS_H], st[K1L_SELF_TY]), loc_tab, tmp_a7) != 0u64 {
+            if tmp_a7[5] == U32_MAX {
+                k1l_fail_diag(ctx, tmp_a7[4], 210u32, 14u32);
+                if st[K1L_SPEC_DEPTH] == 0u32 { return; }
+            }
             let clo_k_lit = tmp_a7[6];
             let cap_k_lit = k1_ty_inner(module, clo_k_lit);
             let kclo_lit = k1_ty_aux(module, clo_k_lit);
@@ -7427,7 +7517,7 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                 ex_lva[vtop] = 0u32;
                 return;
             }
-            // `.!` unwrap `?T` or `result[T, E]`
+            // `.!` unwrap `?T` or `result[T, E]` (explicit trap branch guarantees exit 70 in both `main` and callees!)
             if tinfo2[0] == K1TOK_OP && tinfo2[1] == K1OP_BANG {
                 st[K1L_POS] = u32_high(dt);
                 let rr = ex_vrow[vtop];
@@ -7435,7 +7525,14 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                 if k1_ty_kind(module, rk) == K1TK_OPT {
                     let inner_k = k1_ty_inner(module, rk);
                     let ok = k1_emit_opt_is_some(tape, module, rr, rk);
-                    let _ = guard_node(tape, OP_GUARD_TRUE, ok, 0u32);
+                    tape.flags = TapeFlags::TapeFlags(tape.flags.raw() | TAPE_FLAG_CONTROL | TAPE_FLAG_TRAP);
+                    let br_u = value_node(tape, OP_BRANCH, ok, 0u32, 0u32);
+                    (&tape.items[br_u]).prop_6 = begin_region(tape);
+                    let _ = value_node(tape, OP_TRAP, GUARD_REASON_ASSERT, 0u32, 0u32);
+                    let dead_u = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                    (&tape.items[br_u]).prop_2 = begin_region(tape);
+                    let ok_u = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                    let _ = join_edges(tape, ok_u, dead_u, 0u32, 0u32);
                     let val = k1_emit_opt_payload(tape, module, fn_row, rr, rk);
                     ex_vrow[vtop] = val; ex_vkty[vtop] = inner_k;
                     ex_lvk[vtop] = K1LV_NONE;
@@ -7443,7 +7540,14 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                     let ok_k = k1_ty_inner(module, rk);
                     let tag = value_node(tape, OP_OBJECT_LOAD, rr, 0u32, TY_U32);
                     let ok = value_node(tape, OP_I32_EQ, tag, constant_node(tape, TY_U32, 0u64), TY_BOOL);
-                    let _ = guard_node(tape, OP_GUARD_TRUE, ok, 0u32);
+                    tape.flags = TapeFlags::TapeFlags(tape.flags.raw() | TAPE_FLAG_CONTROL | TAPE_FLAG_TRAP);
+                    let br_u = value_node(tape, OP_BRANCH, ok, 0u32, 0u32);
+                    (&tape.items[br_u]).prop_6 = begin_region(tape);
+                    let _ = value_node(tape, OP_TRAP, GUARD_REASON_ASSERT, 0u32, 0u32);
+                    let dead_u = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                    (&tape.items[br_u]).prop_2 = begin_region(tape);
+                    let ok_u = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                    let _ = join_edges(tape, ok_u, dead_u, 0u32, 0u32);
                     let val = k1_load_field_words(module, tape, fn_row, rr, 1u32, k1_ty_to_dew(module, ok_k));
                     ex_vrow[vtop] = val; ex_vkty[vtop] = ok_k;
                     ex_lvk[vtop] = K1LV_NONE;
@@ -7510,7 +7614,8 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                     let al = k1_ty_byte_align(module, rk);
                     let slot = make_stack_alloca(tape, module, u32_pair(if sz == 0u32 { 8u32 } else { sz }, al), false);
                     k1_emit_ptr_store(tape, module, slot, rr, rk);
-                    if st[K1L_SPEC_DEPTH] == 0u32 && li_loc + 2u32 < loc_tab.length && loc_tab[li_loc + 2u32] == lt {
+                    if st[K1L_SPEC_DEPTH] == 0u32 && (tape.flags.raw() & 4u32) == 0u32 && ctx.lp_tab.length == 0u32 &&
+                        li_loc + 2u32 < loc_tab.length && loc_tab[li_loc + 2u32] == lt {
                         loc_tab[li_loc + 2u32] = slot | U32_SIGN_BIT;
                     }
                     ex_vrow[vtop] = slot;
@@ -8005,17 +8110,19 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                     k1l_fail_diag(ctx, pat_s, pe_code, scrut_buf[3]);
                     if st[K1L_SPEC_DEPTH] == 0u32 { return; }
                 }
-                // Bind newly matched pattern variables into `loc_tab`
-                let pb_slots = pat_binds.length / 4u32;
-                var bs = 0u32;
-                while bs < pb_slots {
-                    decreases pb_slots - bs
-                    let bi = bs * 4u32;
-                    let b = bind_scalar(tape, module, pat_binds[bi], pat_binds[bi + 1u32], pat_binds[bi + 2u32]);
-                    (&tape.items[b]).prop_6 = 1u32;
-                    loc_tab.push(pat_binds[bi]); loc_tab.push(pat_binds[bi + 1u32]);
-                    loc_tab.push(b); loc_tab.push(pat_binds[bi + 3u32]);
-                    bs = bs + 1u32;
+                // Bind newly matched pattern variables ONLY in positive binding contexts (`if`, `while`, `require`, `and` RHS)
+                if k1l_is_pos_pat_ctx(cf) {
+                    let pb_slots = pat_binds.length / 4u32;
+                    var bs = 0u32;
+                    while bs < pb_slots {
+                        decreases pb_slots - bs
+                        let bi = bs * 4u32;
+                        let b = bind_scalar(tape, module, pat_binds[bi], pat_binds[bi + 1u32], pat_binds[bi + 2u32]);
+                        (&tape.items[b]).prop_6 = 1u32;
+                        loc_tab.push(pat_binds[bi]); loc_tab.push(pat_binds[bi + 1u32]);
+                        loc_tab.push(b); loc_tab.push(pat_binds[bi + 3u32]);
+                        bs = bs + 1u32;
+                    }
                 }
                 ex_vrow[vtop] = cmp_row; ex_vkty[vtop] = TY_BOOL; ex_lvk[vtop] = K1LV_NONE;
                 return;
@@ -8354,6 +8461,10 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                 if sc_kind == 2u32 {
                     let nt_q = k1_scan_full(st[K1L_POS], st[K1L_LIMIT], tinfo2);
                     if tinfo2[0] == K1TOK_IDENT && tinfo2[1] == K1KW_RETURN {
+                        if st[K1L_DEFER_ACTIVE] > 0u32 {
+                            k1l_fail_diag(ctx, u32_low(nt_q), 225u32, 14u32);
+                            if st[K1L_SPEC_DEPTH] == 0u32 { return; }
+                        }
                         st[K1L_POS] = u32_high(nt_q);
                         let after_rq = k1_scan_full(st[K1L_POS], st[K1L_LIMIT], tinfo);
                         let bare_rq = tinfo[0] == K1TOK_EOF || (tinfo[2] & K1F_NL) != 0u32 ||
@@ -8364,6 +8475,11 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                                 let _ = loop_edge(tape, inline_ctx_q[inline_ctx_q.length - 2u32], false);
                             } else {
                                 let rv_q = if st[K1L_IS_MAIN] != 0u32 { constant_node(tape, TY_I32, 0u64) } else { 1u32 };
+                                if defer_tab.length >= 6u32 && st[K1L_DEFER_ACTIVE] == 0u32 {
+                                    k1l_push_cf(cf, u32_pair(K1CF_DEFER_RUN, 1u32), u32_pair(rv_q, if st[K1L_IS_MAIN] != 0u32 { TY_I32 } else { TY_UNIT }), u32_pair(defer_tab.length, 0u32), u32_pair(st[K1L_POS], st[K1L_LIMIT]), u32_pair(u32_low(nt_q), 0u32));
+                                    st[K1L_SM] = K1SM_DELIVER;
+                                    return;
+                                }
                                 let prep_q = prepare_return(tape, rv_q, module, fn_row, u32_low(nt_q));
                                 if u32_high(prep_q) != U32_MAX {
                                     let pr_q = u32_low(prep_q);
@@ -8388,8 +8504,50 @@ local fn k1l_step_postfix_infix(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerB
                         let is_br_q = tinfo2[1] == K1KW_BREAK;
                         st[K1L_POS] = u32_high(nt_q);
                         let lp_tab_q = ctx.lp_tab;
-                        if lp_tab_q.length >= 8u32 {
+                        if lp_tab_q.length < 8u32 {
+                            k1l_fail_diag(ctx, u32_low(nt_q), 225u32, 14u32);
+                            if st[K1L_SPEC_DEPTH] == 0u32 { return; }
+                        } else {
                             let lpi_q = lp_tab_q.length - 8u32;
+                            let stop_dq = lp_tab_q[lpi_q + 6u32];
+                            if st[K1L_DEFER_ACTIVE] > 0u32 && stop_dq <= k1l_active_defer_cf(cf) {
+                                k1l_fail_diag(ctx, u32_low(nt_q), 225u32, 14u32);
+                                if st[K1L_SPEC_DEPTH] == 0u32 { return; }
+                            }
+                            if is_br_q {
+                                let aft_bq = k1_scan_full(st[K1L_POS], st[K1L_LIMIT], tinfo);
+                                let bare_bq = tinfo[0] == K1TOK_EOF || (tinfo[2] & K1F_NL) != 0u32 ||
+                                    (tinfo[0] == K1TOK_OP && (tinfo[1] == K1OP_RBRACE || tinfo[1] == K1OP_SEMI || tinfo[1] == K1OP_COMMA || tinfo[1] == K1OP_RPAREN));
+                                if !bare_bq {
+                                    k1l_push_cf6(cf, u32_pair(K1CF_BREAK, lpi_q), u32_pair(0u32, 0u32), u32_pair(0u32, 0u32), 0u32);
+                                    st[K1L_CUR_EXP_KTY] = lp_tab_q[lpi_q + 7u32];
+                                    st[K1L_CUR_MIN_PREC] = 0u32;
+                                    st[K1L_SM] = K1SM_EXPR_START;
+                                    return;
+                                }
+                            }
+                            if defer_tab.length >= 6u32 && defer_tab[defer_tab.length - 6u32] >= stop_dq {
+                                k1l_push_cf(cf, u32_pair(K1CF_DEFER_RUN, if is_br_q { 2u32 } else { 3u32 }), u32_pair(1u32, TY_UNIT), u32_pair(defer_tab.length, stop_dq), u32_pair(st[K1L_POS], st[K1L_LIMIT]), u32_pair(lpi_q, 0u32));
+                                st[K1L_SM] = K1SM_DELIVER;
+                                return;
+                            }
+                            if !is_br_q {
+                                let lkind_q = lp_tab_q[lpi_q + 1u32];
+                                let sbind_q = lp_tab_q[lpi_q + 2u32];
+                                let ibind_q = lp_tab_q[lpi_q + 3u32];
+                                if lkind_q == 1u32 {
+                                    let sv_q = (&tape.items[sbind_q]).prop_3;
+                                    let sty_q = (&tape.items[sv_q]).item_type.raw();
+                                    write_mutable(tape, module, sbind_q, value_node(tape, OP_I64_ADD, sv_q, constant_node(tape, sty_q, 1u64), sty_q));
+                                    if ibind_q != 0u32 {
+                                        let iv_q = (&tape.items[ibind_q]).prop_3;
+                                        write_mutable(tape, module, ibind_q, value_node(tape, OP_I64_ADD, iv_q, constant_node(tape, TY_I64, 1u64), TY_I64));
+                                    }
+                                } else if lkind_q == 2u32 && ibind_q != 0u32 {
+                                    let iv_q = (&tape.items[ibind_q]).prop_3;
+                                    write_mutable(tape, module, ibind_q, value_node(tape, OP_I64_ADD, iv_q, constant_node(tape, TY_I64, 1u64), TY_I64));
+                                }
+                            }
                             let _ = loop_edge(tape, lp_tab_q[lpi_q], !is_br_q);
                         }
                         st[K1L_TERMINATED] = 1u32;
@@ -9662,6 +9820,28 @@ local fn k1l_deliver_defer_interp(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1Lowe
             if st[K1L_SPEC_DEPTH] == 0u32 { return; }
         }
         let gcond = if st[K1L_CUR_VKTY] == TY_BOOL { st[K1L_CUR_VROW] } else { constant_node(tape, TY_BOOL, 0u64) };
+        // Snapshot outer mutable modifications performed during the guard before branching!
+        if cf_kind.length > 0u32 && cf_kind[cf_kind.length - 1u32] == K1CF_MATCH_ARM {
+            let mbf_g = cf_e[cf_kind.length - 1u32];
+            if mbf_g != 0u32 {
+                var mi_g = (&tape.items[mbf_g]).prop_2;
+                var ml_g = 0u32;
+                while mi_g != 0u32 && ml_g < 256u32 {
+                    invariant ml_g <= 256u32
+                    decreases 256u32 - ml_g
+                    ml_g = ml_g + 1u32;
+                    let mb_g = (&tape.items[mi_g]).prop_1;
+                    let mv_g = (&tape.items[mb_g]).prop_3;
+                    if mv_g != (&tape.items[mi_g]).prop_3 {
+                        cf.match_mut.push(mbf_g | U32_SIGN_BIT);
+                        cf.match_mut.push(0u32);
+                        cf.match_mut.push(mb_g);
+                        cf.match_mut.push(mv_g);
+                    }
+                    mi_g = (&tape.items[mi_g]).prop_2;
+                }
+            }
+        }
         let gbr = value_node(tape, OP_BRANCH, gcond, 0u32, 0u32);
         (&tape.items[gbr]).prop_2 = begin_region(tape);
         // Replace top of match_brs? Pack secondary guard branch in `match_brs` with U32_SIGN_BIT so arm-finish joins BOTH!
@@ -9693,11 +9873,34 @@ local fn k1l_deliver_defer_interp(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1Lowe
         let aux = cf_h[top];
         let extra = cf_i[top];
 
-        // Restore lexical loc_search_lim if returning from a defer body
+        // Restore lexical loc_search_lim (and any masked post-defer locals) if returning from a defer body
         if loc_lim_stk.length > 0u32 && st[K1L_DEFER_ACTIVE] > 0u32 {
             st[K1L_DEFER_ACTIVE] = st[K1L_DEFER_ACTIVE] - 1u32;
-            st[K1L_LOC_LIM] = loc_lim_stk[loc_lim_stk.length - 1u32];
+            let saved_ll = loc_lim_stk[loc_lim_stk.length - 1u32];
             let _ = reset_words(loc_lim_stk, loc_lim_stk.length - 1u32);
+            if (saved_ll & U32_SIGN_BIT) != 0u32 {
+                let real_ll = saved_ll & U32_LOW31_MASK;
+                if cf.match_loc.length >= 2u32 {
+                    let old_len_d = cf.match_loc[cf.match_loc.length - 1u32];
+                    let snap_d = cf.match_loc[cf.match_loc.length - 2u32];
+                    let _ = reset_words(cf.match_loc, cf.match_loc.length - 2u32);
+                    var ri_d = old_len_d;
+                    while ri_d >= 4u32 && ri_d > snap_d && ri_d - 4u32 >= snap_d && cf.match_loc.length >= 2u32 {
+                        decreases ri_d
+                        ri_d = ri_d - 4u32;
+                        let se_d = cf.match_loc[cf.match_loc.length - 1u32];
+                        let ss_d = cf.match_loc[cf.match_loc.length - 2u32];
+                        let _ = reset_words(cf.match_loc, cf.match_loc.length - 2u32);
+                        if ri_d + 1u32 < loc_tab.length {
+                            loc_tab[ri_d] = ss_d;
+                            loc_tab[ri_d + 1u32] = se_d;
+                        }
+                    }
+                }
+                st[K1L_LOC_LIM] = real_ll;
+            } else {
+                st[K1L_LOC_LIM] = saved_ll;
+            }
         }
         st[K1L_TERMINATED] = 0u32;
 
@@ -9711,19 +9914,37 @@ local fn k1l_deliver_defer_interp(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1Lowe
             let be = defer_tab[next_di + 4u32];
             let snap_loc = defer_tab[next_di + 5u32];
 
-            loc_lim_stk.push(st[K1L_LOC_LIM]);
+            let prev_ll_d = st[K1L_LOC_LIM];
             st[K1L_DEFER_ACTIVE] = st[K1L_DEFER_ACTIVE] + 1u32;
             // Push a block frame for the defer body
             let blk_sc = tape.scope.raw();
             let blk_loc = loc_tab.length;
             if bs < be {
-                // Return-value binder `defer r. ...`: bind `r` temporarily!
+                // Return-value binder `defer r. ...`: mask post-defer locals `[snap_loc..blk_loc)` instead of clearing `K1L_LOC_LIM = 0`!
                 let defer_rk = if exit_kind == 4u32 { ret_kty } else { saved_rk };
+                if snap_loc < blk_loc {
+                    var mi_d = snap_loc;
+                    while mi_d < blk_loc && blk_loc - mi_d > 3u32 {
+                        invariant mi_d <= blk_loc
+                        decreases blk_loc - mi_d
+                        cf.match_loc.push(loc_tab[mi_d]);
+                        cf.match_loc.push(loc_tab[mi_d + 1u32]);
+                        loc_tab[mi_d] = U32_MAX;
+                        loc_tab[mi_d + 1u32] = U32_MAX;
+                        mi_d = mi_d + 4u32;
+                    }
+                    cf.match_loc.push(snap_loc);
+                    cf.match_loc.push(blk_loc);
+                    loc_lim_stk.push(prev_ll_d | U32_SIGN_BIT);
+                } else {
+                    loc_lim_stk.push(prev_ll_d);
+                }
                 let rb = bind_scalar(tape, module, bs, be, saved_rv);
                 (&tape.items[rb]).prop_6 = 1u32;
                 loc_tab.push(bs); loc_tab.push(be); loc_tab.push(rb); loc_tab.push(defer_rk);
-                st[K1L_LOC_LIM] = 0u32; // allow newly bound `r`
+                st[K1L_LOC_LIM] = 0u32; // post-defer locals are masked; `r` and pre-defer locals are visible!
             } else {
+                loc_lim_stk.push(prev_ll_d);
                 st[K1L_LOC_LIM] = snap_loc;
             }
             k1l_push_cf(cf, u32_pair(K1CF_BLOCK, saved_l), u32_pair(blk_sc, blk_loc), u32_pair(TY_UNIT, 1u32), u32_pair(TY_UNIT, 0u32), u32_pair(0u32, saved_p));
@@ -9790,24 +10011,37 @@ local fn k1l_deliver_defer_interp(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1Lowe
             st[K1L_TERMINATED] = 1u32;
             st[K1L_CUR_VROW] = 0u32; st[K1L_CUR_VKTY] = TY_UNIT;
             let ptop = cf_kind.length - 1u32;
-            if cf_kind[ptop] == K1CF_BLOCK || cf_kind[ptop] == K1CF_FN_ROOT { cf_h[ptop] = 1u32; }
-            st[K1L_SM] = K1SM_STMT;
+            if cf_kind[ptop] == K1CF_BLOCK || cf_kind[ptop] == K1CF_FN_ROOT {
+                cf_h[ptop] = 1u32;
+                st[K1L_SM] = K1SM_STMT;
+            } else {
+                st[K1L_SM] = K1SM_DELIVER;
+            }
             return;
         }
         if exit_kind == 2u32 {
             // Break exit
             if aux != U32_MAX && aux + 7u32 < lp_tab.length {
                 let e = loop_edge(tape, lp_tab[aux], false);
-                if saved_rk != TY_UNIT && saved_rk != 0u32 {
+                if saved_rk != TY_UNIT && saved_rk != 0u32 && saved_rk != K1TY_NEVER {
+                    let prev_bk_d = lp_tab[aux + 7u32];
+                    if prev_bk_d != 0u32 && !k1_types_assignable(module, saved_rk, prev_bk_d) {
+                        k1l_fail_diag(ctx, st[K1L_POS], 218u32, 14u32);
+                        if st[K1L_SPEC_DEPTH] == 0u32 { return; }
+                    }
                     (&tape.items[e]).prop_1 = saved_rv;
-                    lp_tab[aux + 7u32] = saved_rk;
+                    lp_tab[aux + 7u32] = if prev_bk_d != 0u32 { prev_bk_d } else { saved_rk };
                 }
             }
             st[K1L_TERMINATED] = 1u32;
             st[K1L_CUR_VROW] = 0u32; st[K1L_CUR_VKTY] = TY_UNIT;
             let ptop = cf_kind.length - 1u32;
-            if cf_kind[ptop] == K1CF_BLOCK || cf_kind[ptop] == K1CF_FN_ROOT { cf_h[ptop] = 1u32; }
-            st[K1L_SM] = K1SM_STMT;
+            if cf_kind[ptop] == K1CF_BLOCK || cf_kind[ptop] == K1CF_FN_ROOT {
+                cf_h[ptop] = 1u32;
+                st[K1L_SM] = K1SM_STMT;
+            } else {
+                st[K1L_SM] = K1SM_DELIVER;
+            }
             return;
         }
         if exit_kind == 3u32 {
@@ -9834,8 +10068,12 @@ local fn k1l_deliver_defer_interp(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1Lowe
             st[K1L_TERMINATED] = 1u32;
             st[K1L_CUR_VROW] = 0u32; st[K1L_CUR_VKTY] = TY_UNIT;
             let ptop = cf_kind.length - 1u32;
-            if cf_kind[ptop] == K1CF_BLOCK || cf_kind[ptop] == K1CF_FN_ROOT { cf_h[ptop] = 1u32; }
-            st[K1L_SM] = K1SM_STMT;
+            if cf_kind[ptop] == K1CF_BLOCK || cf_kind[ptop] == K1CF_FN_ROOT {
+                cf_h[ptop] = 1u32;
+                st[K1L_SM] = K1SM_STMT;
+            } else {
+                st[K1L_SM] = K1SM_DELIVER;
+            }
             return;
         }
         if exit_kind == 4u32 {
@@ -10443,7 +10681,7 @@ local fn k1l_deliver_stmt_expr(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
         k1l_pop_cf(cf);
         let eq = k1_scan_full(st[K1L_POS], st[K1L_LIMIT], tinfo);
         if tinfo[0] == K1TOK_OP && tinfo[1] == K1OP_EQ && (tinfo[2] & K1F_NL) == 0u32 {
-            if st[K1L_CUR_LVK] == K1LV_NONE {
+            if st[K1L_CUR_LVK] == K1LV_NONE || (st[K1L_CUR_LVK] == K1LV_PTR && st[K1L_CUR_LVA] == 1u32) {
                 k1l_fail_diag(ctx, u32_low(eq), DIAG_C_NOT_LVALUE, 14u32);
                 if st[K1L_SPEC_DEPTH] == 0u32 { return; }
             }
@@ -10530,17 +10768,28 @@ local fn k1l_deliver_stmt_expr(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
         }
         if !k1_tok_is1(u32_pair(ns, ne), 95u32) {
             if final_r <= 1u32 { final_r = constant_node(tape, TY_UNIT, 0u64); }
-            let b = bind_scalar(tape, module, ns, ne, final_r);
-            if final_k != TY_UNIT && final_k != 0u32 { (&tape.items[b]).prop_6 = 1u32; }
-            let idx_l = loc_tab.length;
-            loc_tab.push(ns); loc_tab.push(ne); loc_tab.push(b); loc_tab.push(final_k);
-            if is_ret_var {
-                st[K1L_RET_VAR_BIND] = b;
-                st[K1L_RET_VAR_LOC_I] = idx_l;
-            }
-            if is_ctx_var {
-                ctx_tab.push(b); ctx_tab.push(final_k); ctx_tab.push(ctx_abi_s);
-                ctx_tab.push(ctx_abi_e); ctx_tab.push(idx_l); ctx_tab.push(st[K1L_NS_H]);
+            var idx_l = loc_tab.length;
+            if st[K1L_SPEC_DEPTH] == 0u32 && !is_ret_var && !is_ctx_var &&
+                final_k != 0u32 && final_k != TY_UNIT && !k1_is_mem_agg(module, final_k) &&
+                k1_span_has_addr_of(st[K1L_POS], st[K1L_LIMIT], ns, ne) {
+                // Pre-allocate dominating stack slot at declaration so `x.&` / `[x.&]` in branches never leave untaken paths uninitialized!
+                let sz_a = k1_ty_byte_size(module, final_k);
+                let al_a = k1_ty_byte_align(module, final_k);
+                let sl_a = make_stack_alloca(tape, module, u32_pair(if sz_a == 0u32 { 8u32 } else { sz_a }, al_a), false);
+                k1_emit_ptr_store(tape, module, sl_a, final_r, final_k);
+                loc_tab.push(ns); loc_tab.push(ne); loc_tab.push(sl_a | U32_SIGN_BIT); loc_tab.push(final_k);
+            } else {
+                let b = bind_scalar(tape, module, ns, ne, final_r);
+                if final_k != TY_UNIT && final_k != 0u32 { (&tape.items[b]).prop_6 = 1u32; }
+                loc_tab.push(ns); loc_tab.push(ne); loc_tab.push(b); loc_tab.push(final_k);
+                if is_ret_var {
+                    st[K1L_RET_VAR_BIND] = b;
+                    st[K1L_RET_VAR_LOC_I] = idx_l;
+                }
+                if is_ctx_var {
+                    ctx_tab.push(b); ctx_tab.push(final_k); ctx_tab.push(ctx_abi_s);
+                    ctx_tab.push(ctx_abi_e); ctx_tab.push(idx_l); ctx_tab.push(st[K1L_NS_H]);
+                }
             }
         }
         if sm_let != 0u32 && !k1_val_uses_scratch(tape, module, final_r) &&
@@ -11364,6 +11613,8 @@ local fn k1l_deliver_ctrl(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBuf) ->
                 var ev = (&tape.items[ec]).prop_1;
                 (&tape.items[ec]).prop_1 = 0u32;
                 if ev <= 1u32 || (&tape.items[ev]).item_type.raw() != join_dew {
+                    k1l_fail_diag(ctx, cl, 218u32, 14u32);
+                    if st[K1L_SPEC_DEPTH] == 0u32 { return; }
                     ev = constant_node(tape, join_dew, 0u64);
                 }
                 let _ = edge_move(tape, ec, phi, ev);
@@ -14922,9 +15173,12 @@ local fn k1_merge_or_pat_binds(
     tape: &InstructionTape,
     module: Words,
     pat_binds: Words,
-    prev_pb: U32,
-    one_c: U32
+    prev_info: U64,
+    prev_cond: U32,
+    err_out: Words
 ) -> Unit {
+    let prev_pb = u32_low(prev_info);
+    let always_prev = u32_high(prev_info) != 0u32;
     let total_pb = pat_binds.length;
     if prev_pb == 0u32 || total_pb <= prev_pb { return; }
     let prev_slots = prev_pb / 4u32;
@@ -14950,10 +15204,14 @@ local fn k1_merge_or_pat_binds(
             if o_pb + 3u32 >= pat_binds.length { break; }
             if k1_span_eq(pat_binds[o_pb], pat_binds[o_pb + 1u32], n_ns, n_ne) {
                 let o_vr = pat_binds[o_pb + 2u32];
-                let o_dty = (&tape.items[o_vr]).item_type.raw();
-                let n_dty = (&tape.items[n_vr]).item_type.raw();
-                let eff_nvr = if n_dty != o_dty { k1_coerce_dew(tape, module, n_vr, n_dty, o_dty) } else { n_vr };
-                pat_binds[o_pb + 2u32] = value_node_imm(tape, OP_SELECT, eff_nvr, o_vr, one_c, o_dty);
+                let o_vk = pat_binds[o_pb + 3u32];
+                if !k1_types_assignable(module, n_vk, o_vk) || !k1_types_assignable(module, o_vk, n_vk) {
+                    err_out[0] = 14u32;
+                } else if !always_prev && prev_cond != 0u32 {
+                    let o_dty = (&tape.items[o_vr]).item_type.raw();
+                    // Left-to-right priority: keep `o_vr` when an earlier alternative already matched!
+                    pat_binds[o_pb + 2u32] = value_node_imm(tape, OP_SELECT, o_vr, n_vr, prev_cond, o_dty);
+                }
                 merged_pb = true;
                 break;
             }
@@ -15734,7 +15992,7 @@ local fn k1l_deliver_lit_match(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
             if p_br != 0u32 || g_br != 0u32 {
                 had_wild = false;
                 if p_br != 0u32 && g_br != 0u32 {
-                    // Join both pattern-false and guard-false into one fallthrough region!
+                    // Join both pattern-false and guard-false into one fallthrough region, preserving guard mutations!
                     (&tape.items[p_br]).prop_6 = begin_region(tape);
                     let pe1 = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
                     (&tape.items[g_br]).prop_6 = begin_region(tape);
@@ -15742,10 +16000,77 @@ local fn k1l_deliver_lit_match(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
                     let fall_blk = begin_region(tape);
                     (&tape.items[pe1]).prop_2 = fall_blk;
                     (&tape.items[pe2]).prop_2 = fall_blk;
+                    // Drain any guard-mutation entries for `bframe | U32_SIGN_BIT` (even beneath arm-body entries!) and merge via phi
+                    let saved_arm_m: Array<U32> = [];
+                    while cf.match_mut.length >= 4u32 && (cf.match_mut[cf.match_mut.length - 4u32] & U32_LOW31_MASK) == bframe {
+                        let gl = cf.match_mut.length - 4u32;
+                        let tag_f = cf.match_mut[gl];
+                        let e_f = cf.match_mut[gl + 1u32];
+                        let mb_f = cf.match_mut[gl + 2u32];
+                        let gv_f = cf.match_mut[gl + 3u32];
+                        let _ = reset_words(cf.match_mut, gl);
+                        if tag_f == bframe {
+                            saved_arm_m.push(tag_f); saved_arm_m.push(e_f); saved_arm_m.push(mb_f); saved_arm_m.push(gv_f);
+                            continue;
+                        }
+                        var mi_f = (&tape.items[bframe]).prop_2;
+                        var ml_f = 0u32;
+                        while mi_f != 0u32 && ml_f < 256u32 {
+                            invariant ml_f <= 256u32
+                            decreases 256u32 - ml_f
+                            ml_f = ml_f + 1u32;
+                            if (&tape.items[mi_f]).prop_1 == mb_f {
+                                let pre_f = (&tape.items[mi_f]).prop_3;
+                                let pty_f = (&tape.items[gv_f]).item_type.raw();
+                                let phi_f = make_phi(tape, module, fall_blk, pty_f);
+                                let _ = edge_move(tape, pe1, phi_f, pre_f);
+                                let _ = edge_move(tape, pe2, phi_f, gv_f);
+                                (&tape.items[mb_f]).prop_3 = phi_f;
+                                (&tape.items[mi_f]).prop_3 = phi_f;
+                                break;
+                            }
+                            mi_f = (&tape.items[mi_f]).prop_2;
+                        }
+                    }
+                    while saved_arm_m.length >= 4u32 {
+                        let sl_m = saved_arm_m.length - 4u32;
+                        cf.match_mut.push(saved_arm_m[sl_m]); cf.match_mut.push(saved_arm_m[sl_m + 1u32]);
+                        cf.match_mut.push(saved_arm_m[sl_m + 2u32]); cf.match_mut.push(saved_arm_m[sl_m + 3u32]);
+                        let _ = reset_words(&saved_arm_m, sl_m);
+                    }
                 } else if p_br != 0u32 {
                     (&tape.items[p_br]).prop_6 = begin_region(tape);
                 } else {
                     (&tape.items[g_br]).prop_6 = begin_region(tape);
+                    let saved_arm_m2: Array<U32> = [];
+                    while cf.match_mut.length >= 4u32 && (cf.match_mut[cf.match_mut.length - 4u32] & U32_LOW31_MASK) == bframe {
+                        let gl = cf.match_mut.length - 4u32;
+                        let tag_f = cf.match_mut[gl];
+                        let e_f = cf.match_mut[gl + 1u32];
+                        let mb_f = cf.match_mut[gl + 2u32];
+                        let gv_f = cf.match_mut[gl + 3u32];
+                        let _ = reset_words(cf.match_mut, gl);
+                        if tag_f == bframe {
+                            saved_arm_m2.push(tag_f); saved_arm_m2.push(e_f); saved_arm_m2.push(mb_f); saved_arm_m2.push(gv_f);
+                            continue;
+                        }
+                        (&tape.items[mb_f]).prop_3 = gv_f;
+                        var mi_f = (&tape.items[bframe]).prop_2;
+                        var ml_f = 0u32;
+                        while mi_f != 0u32 && ml_f < 256u32 {
+                            invariant ml_f <= 256u32
+                            decreases 256u32 - ml_f
+                            ml_f = ml_f + 1u32;
+                            if (&tape.items[mi_f]).prop_1 == mb_f { (&tape.items[mi_f]).prop_3 = gv_f; break; }
+                            mi_f = (&tape.items[mi_f]).prop_2;
+                        }
+                    }
+                    while saved_arm_m2.length >= 4u32 {
+                        let sl_m2 = saved_arm_m2.length - 4u32;
+                        cf.match_mut.push(saved_arm_m2[sl_m2]); cf.match_mut.push(saved_arm_m2[sl_m2 + 1u32]);
+                        cf.match_mut.push(saved_arm_m2[sl_m2 + 2u32]); cf.match_mut.push(saved_arm_m2[sl_m2 + 3u32]);
+                        let _ = reset_words(&saved_arm_m2, sl_m2);
+                    }
                 }
             }
             // Restore `loc_tab` to pre-match depth so arm pattern bindings never leak across arms or past match!
@@ -16030,7 +16355,8 @@ local fn k1l_deliver_lit_match(ctx: &K1LowerCtx, cf: &K1LowerCf, buf: &K1LowerBu
             }
             let prev_pb = pat_binds.length;
             let one_c = k1_emit_pattern_match(tape, module, fn_row, scrut_buf, u32_pair(alt_s, alt_e), pat_binds);
-            k1_merge_or_pat_binds(tape, module, pat_binds, prev_pb, one_c);
+            k1_merge_or_pat_binds(tape, module, pat_binds, u32_pair(prev_pb, if is_always_true { 1u32 } else { 0u32 }), cond_row, err_buf);
+            if err_buf[0] != 0u32 && scrut_buf[3] == 0u32 { scrut_buf[3] = err_buf[0]; }
             if (&tape.items[one_c]).kind.raw() == OP_CONST && constant_bits_at(tape, one_c) == 1u64 {
                 is_always_true = true;
                 cond_row = 0u32;
@@ -16648,12 +16974,81 @@ local fn k1l_find_pub_fn(module: Words, name: String) -> U32 {
     0u32
 }
 
+local fn k1_sync_all_enum64_repr(module: Words, kbase: U32) -> Unit {
+    if kbase == 0u32 || kbase + KS_WORDS > module.length { return; }
+    var any_u64 = false;
+    var cur = module[kbase + KS_COMPOUND_HEAD];
+    var rem = module[kbase + KS_COMPOUND_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        if cur + KCTY_WORDS > module.length { break; }
+        if module[cur + KCTY_KIND] == K1TK_ENUM {
+            let ekty = K1TY_EXT_BASE + cur;
+            let sh = module[cur + KCTY_AUX];
+            if sh != 0u32 && sh + MOD_FN_STRIDE <= module.length &&
+                (module[sh + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 {
+                let ti = k1_enum_tag_info(module, ekty);
+                if ((ti >> 2u32) & 15u32) == 8u32 {
+                    any_u64 = true;
+                    if module[sh + MOD_FN_INDEX] == TY_U32 {
+                        module[sh + MOD_FN_INDEX] = if (ti & 2u32) != 0u32 { TY_I64 } else { TY_U64 };
+                    }
+                }
+            }
+        }
+        cur = module[cur + KCTY_NEXT];
+        rem = rem - 1u32;
+    }
+    if !any_u64 { return; }
+    var fcur = module[kbase + KS_FN_HEAD];
+    var frem = module[kbase + KS_FN_COUNT];
+    while frem > 0u32 && fcur != 0u32 {
+        decreases frem
+        let fm = kbase + fcur;
+        if fm + KFN_WORDS > module.length { break; }
+        let frow = module[fm + KFN_ROW];
+        if frow != 0u32 && frow + MOD_FN_STRIDE <= module.length {
+            let rty = module[frow + MOD_FN_RETURN_TYPE];
+            if nominal_type(rty) {
+                let rsh = rty - TY_NOMINAL_BASE;
+                if rsh + MOD_FN_STRIDE <= module.length &&
+                    (module[rsh + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 &&
+                    (module[rsh + MOD_FN_INDEX] == TY_U64 || module[rsh + MOD_FN_INDEX] == TY_I64) {
+                    module[frow + MOD_FN_RETURN_TYPE] = module[rsh + MOD_FN_INDEX];
+                }
+            }
+            let ar = module[frow + MOD_FN_ARITY];
+            let ptbl = module[frow + 19u32];
+            if ptbl != 0u32 && ar > 0u32 && ptbl + ar <= module.length {
+                var pi_s = 0u32;
+                while pi_s < ar {
+                    invariant pi_s <= ar
+                    decreases ar - pi_s
+                    let pt_s = module[ptbl + pi_s];
+                    if nominal_type(pt_s) {
+                        let psh = pt_s - TY_NOMINAL_BASE;
+                        if psh + MOD_FN_STRIDE <= module.length &&
+                            (module[psh + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 &&
+                            (module[psh + MOD_FN_INDEX] == TY_U64 || module[psh + MOD_FN_INDEX] == TY_I64) {
+                            module[ptbl + pi_s] = module[psh + MOD_FN_INDEX];
+                        }
+                    }
+                    pi_s = pi_s + 1u32;
+                }
+            }
+        }
+        fcur = module[fm + KFN_NEXT];
+        frem = frem - 1u32;
+    }
+}
+
 fn k1_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64 {
     let kbase = k1_base_of(module);
     if kbase == 0u32 {
         prove kbase == 0u32
         return expression_error(module[fn_row]);
     }
+    k1_sync_all_enum64_repr(module, kbase);
     let abs_meta = k1_find_fn_meta(module, fn_row);
     if abs_meta == 0u32 { return expression_error(module[fn_row]); }
     if (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & 3u32) != 0u32 {
@@ -16865,7 +17260,9 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64 
         let pty = parameter_type(module, fn_row, pi);
         let eff_ty = repr_type(module, pty);
         let op = if narrow_int_type(eff_ty) { OP_PARAM_U8 } else { OP_PARAM };
-        let prow = value_node(tape, op, pi + param_shift, 0u32, pty);
+        let param_ty_em = if (eff_ty == TY_U64 || eff_ty == TY_I64) && nominal_type(pty) &&
+            (module[pty - TY_NOMINAL_BASE + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32 { eff_ty } else { pty };
+        let prow = value_node(tape, op, pi + param_shift, 0u32, param_ty_em);
         let ui = if has_k1_sret { pi - 1u32 } else { pi };
         if is_dyn_synth_p && ui == 0u32 {
             dyn_state_param = prow;
@@ -17087,6 +17484,30 @@ fn k1_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64 
         let tail_b = u32_low(prep_b);
         let _ = retain_regions(tape, module, fn_row, tail_b);
         return u32_pair(tail_b, 0u32);
+    }
+
+    // Pre-promote any scalar function parameter whose address (`x.&` / `[x.&]`) is taken anywhere in the body!
+    if (fn_attrs & KFN_ATTR_META_TMP) == 0u32 && body_s < body_e {
+        var pi_a = 0u32;
+        let lt_len_a = loc_tab.length;
+        while pi_a < lt_len_a && lt_len_a - pi_a > 3u32 {
+            invariant pi_a <= lt_len_a
+            decreases lt_len_a - pi_a
+            let pns_a = loc_tab[pi_a];
+            let pne_a = loc_tab[pi_a + 1u32];
+            let pb_a = loc_tab[pi_a + 2u32];
+            let pk_a = loc_tab[pi_a + 3u32];
+            if pns_a < pne_a && (pb_a & U32_SIGN_BIT) == 0u32 &&
+                pk_a != 0u32 && pk_a != TY_UNIT && !k1_is_mem_agg(module, pk_a) &&
+                k1_span_has_addr_of(body_s, body_e, pns_a, pne_a) {
+                let sz_p = k1_ty_byte_size(module, pk_a);
+                let al_p = k1_ty_byte_align(module, pk_a);
+                let sl_p = make_stack_alloca(tape, module, u32_pair(if sz_p == 0u32 { 8u32 } else { sz_p }, al_p), false);
+                k1_emit_ptr_store(tape, module, sl_p, (&tape.items[pb_a]).prop_3, pk_a);
+                loc_tab[pi_a + 2u32] = sl_p | U32_SIGN_BIT;
+            }
+            pi_a = pi_a + 4u32;
+        }
     }
 
     // Explicit State Machine Stacks (flat parallel arrays — zero heap objects, zero AST!)
