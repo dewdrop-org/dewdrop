@@ -139,12 +139,134 @@ fn rv_byte_reduction(code: Words, tape: &InstructionTape, row: U32, op: U32) -> 
         rv_i(code, 0, 0, 0, 11, 19);                    // li a1, 0
     }
     let counting = byte_count_opcode(op);
-    let sum = op == 192 || op == 196 || counting;
-    let needle = if counting { (&tape.items[row]).prop_6 } else { 0u32 };
-    let scalar_f3: U32 = if sum { 0u32 } else if op == 193u32 { 7u32 } else if op == 194u32 { 6u32 } else { 4u32 };
-    prove scalar_f3 <= 7u32;
+    let sum = op == OP_BYTES_REDUCE_SUM || op == OP_BYTES_REDUCE_SUM_U64 || counting;
+    let needle = if counting { (&tape.items[row]).prop_6 & 255u32 } else { 0u32 };
+    let scalar_f3: U32 = if sum { 0u32 } else if op == OP_BYTES_REDUCE_AND { 7u32 } else if op == OP_BYTES_REDUCE_OR { 6u32 } else { 4u32 };
+    prove scalar_f3 <= 7u32 && needle <= 255u32;
     if (code[1] & RV_FLAG_RVV) == 0 {
-        rv_i(code, if op == 193 { 255u32 } else { 0u32 }, 0, 0, 12, 19);
+        // 64-bit aligned SWAR byte reduction (strictly 8B-aligned `ld` to avoid U74 traps).
+        // Uses only the reserved RV64 scratch set: t0(5), t1(6), t2(7), a0(10), a1(11), a2(12), t3(28), t4(29).
+        rv_i(code, if op == OP_BYTES_REDUCE_AND { 255u32 } else { 0u32 }, 0, 0, 12, 19); // li a2, init
+        rv_emit_zext_w(code, 11, 11);                  // zero-extend a1 (count) to U64
+        rv_i(code, 8, 11, 3, 5, 19);                   // sltiu t0, a1, 8
+        let skip_short = rv_branch_cond_regs(code, 133, 5, 0, 0, false); // bnez t0, .scalar_tail
+        rv_i(code, 4, 10, 0, 10, 19);                  // addi a0, a0, 4 (direct byte ptr)
+        rv_i(code, 7, 10, 7, 5, 19);                   // andi t0, a0, 7
+        let peel_done_j = rv_branch_cond_regs(code, 132, 5, 0, 0, false); // beqz t0, .peel_done
+        let peel_pc = code[0];
+        rv_i(code, 0, 10, 4, 5, 3);                    // lbu t0, 0(a0)
+        if counting {
+            rv_i(code, needle, 5, 4, 5, 19);           // xori t0, t0, needle
+            rv_i(code, 1, 5, 3, 5, 19);                // sltiu t0, t0, 1
+        }
+        rv_r(code, 0, 5, 12, scalar_f3, (12u32 << 7) | (if sum { 59u32 } else { 51u32 }));
+        rv_i(code, 1, 10, 0, 10, 19);                  // addi a0, a0, 1
+        rv_i(code, 4095, 11, 0, 11, 19);               // addi a1, a1, -1
+        rv_i(code, 7, 10, 7, 5, 19);                   // andi t0, a0, 7
+        rv_branch_cond_regs(code, 133, 5, 0, peel_pc - code[0], false); // bnez t0, .peel_loop
+        rv_patch_jump(code, peel_done_j, code[0]);
+        // (a0 & 7) == 0 is guaranteed; skip word loop if < 8 bytes remain.
+        rv_i(code, 8, 11, 3, 5, 19);                   // sltiu t0, a1, 8
+        let skip_after_peel = rv_branch_cond_regs(code, 133, 5, 0, 0, false); // bnez t0, .swar_exit
+        if counting {
+            // Carry-free byte equality: x = w ^ pat; m = ~(((x & 0x7F..7F) + 0x7F..7F) | x | 0x7F..7F)
+            rv_u(code, 0x01010u32, 28, 55);                // lui t3, 0x01010
+            rv_i(code, 257, 28, 0, 28, 19);                // addi t3, t3, 0x101
+            rv_i(code, 32, 28, 1, 5, 19);                  // slli t0, t3, 32
+            rv_r(code, 0, 5, 28, 6, (28u32 << 7) | 51u32); // or t3, t3, t0 (0x0101..01)
+            rv_i(code, needle, 0, 0, 6, 19);               // li t1, needle
+            rv_r(code, 1, 28, 6, 0, (6u32 << 7) | 51u32);  // mul t1, t1, t3 (pat)
+            rv_i(code, 7, 28, 1, 7, 19);                   // slli t2, t3, 7 (0x8080..80)
+            rv_i(code, 4095, 7, 4, 7, 19);                 // xori t2, t2, -1 (0x7F7F..7F)
+            rv_i(code, 4088, 11, 7, 5, 19);                // andi t0, a1, -8
+            rv_r(code, 0, 5, 10, 0, (29u32 << 7) | 51u32); // add t4, a0, t0 (end_ptr)
+            rv_i(code, 7, 11, 7, 11, 19);                  // andi a1, a1, 7 (tail count)
+            let has_zbb = (code[1] & RV_FLAG_NO_ZBB) == 0u32;
+            let cnt_loop = code[0];
+            rv_i(code, 0, 10, 3, 5, 3);                    // ld t0, 0(a0)
+            rv_r(code, 0, 6, 5, 4, (5u32 << 7) | 51u32);   // xor t0, t0, t1 (x)
+            rv_r(code, 0, 7, 5, 7, (28u32 << 7) | 51u32);  // and t3, t0, t2 (x & 7F)
+            rv_r(code, 0, 7, 28, 0, (28u32 << 7) | 51u32); // add t3, t3, t2 ((x & 7F) + 7F)
+            rv_r(code, 0, 5, 28, 6, (5u32 << 7) | 51u32);  // or t0, t3, t0 (y)
+            rv_r(code, 0, 7, 5, 6, (5u32 << 7) | 51u32);   // or t0, t0, t2 (y | 7F)
+            rv_i(code, 4095, 5, 4, 5, 19);                 // xori t0, t0, -1 (m = ~y & 80)
+            if has_zbb {
+                rv_cpop(code, 5, 5);                       // cpop t0, t0
+            } else {
+                rv_i(code, 7, 5, 5, 5, 19);                // srli t0, t0, 7
+                rv_i(code, 4095, 7, 4, 28, 19);            // xori t3, t2, -1 (0x8080..80)
+                rv_i(code, 7, 28, 5, 28, 19);              // srli t3, t3, 7 (0x0101..01)
+                rv_r(code, 1, 28, 5, 0, (5u32 << 7) | 51u32); // mul t0, t0, t3
+                rv_i(code, 56, 5, 5, 5, 19);               // srli t0, t0, 56
+            }
+            rv_r(code, 0, 5, 12, 0, (12u32 << 7) | 59u32); // addw a2, a2, t0
+            rv_i(code, 8, 10, 0, 10, 19);                  // addi a0, a0, 8
+            rv_branch_cond_regs(code, 130, 10, 29, cnt_loop - code[0], false); // bltu a0, t4, cnt_loop
+        } else if sum {
+            // Even/odd byte split into four 16-bit lanes in chunks of <= 128 words (1024 B):
+            // max lane value = 128 * (255 + 255) = 65280 < 65536 (zero inter-lane carry).
+            rv_u(code, 0x00FF0u32, 28, 55);                // lui t3, 0x00FF0
+            rv_i(code, 255, 28, 0, 28, 19);                // addi t3, t3, 0x0FF
+            rv_i(code, 32, 28, 1, 5, 19);                  // slli t0, t3, 32
+            rv_r(code, 0, 5, 28, 6, (28u32 << 7) | 51u32); // or t3, t3, t0 (0x00FF..00FF)
+            let sum_outer = code[0];
+            rv_i(code, 0, 0, 0, 6, 19);                    // li t1, 0 (4x16b lane acc)
+            rv_i(code, 4088, 11, 7, 5, 19);                // andi t0, a1, -8
+            rv_i(code, 1024, 0, 0, 7, 19);                 // li t2, 1024
+            rv_branch_cond_regs(code, 130, 5, 7, 8, false); // bltu t0, t2, +8
+            rv_i(code, 0, 7, 0, 5, 19);                    // mv t0, t2
+            rv_r(code, 0, 5, 10, 0, (29u32 << 7) | 51u32); // add t4, a0, t0 (chunk_end)
+            rv_r(code, 32, 5, 11, 0, (11u32 << 7) | 51u32); // sub a1, a1, t0
+            let sum_inner = code[0];
+            rv_i(code, 0, 10, 3, 5, 3);                    // ld t0, 0(a0)
+            rv_r(code, 0, 28, 5, 7, (7u32 << 7) | 51u32);  // and t2, t0, t3 (even bytes)
+            rv_i(code, 8, 5, 5, 5, 19);                    // srli t0, t0, 8
+            rv_r(code, 0, 7, 6, 0, (6u32 << 7) | 51u32);   // add t1, t1, t2
+            rv_r(code, 0, 28, 5, 7, (5u32 << 7) | 51u32);  // and t0, t0, t3 (odd bytes)
+            rv_i(code, 8, 10, 0, 10, 19);                  // addi a0, a0, 8
+            rv_r(code, 0, 5, 6, 0, (6u32 << 7) | 51u32);   // add t1, t1, t0
+            rv_branch_cond_regs(code, 130, 10, 29, sum_inner - code[0], false); // bltu a0, t4, sum_inner
+            // Exact overflow-free horizontal fold of the four 16-bit lanes in t1:
+            rv_i(code, 32, 6, 5, 5, 19);                   // srli t0, t1, 32 ((L3<<16)|L2)
+            rv_i(code, 16, 6, 5, 7, 19);                   // srli t2, t1, 16 (...|L1)
+            rv_i(code, 48, 6, 1, 6, 19);                   // slli t1, t1, 48
+            rv_i(code, 48, 6, 5, 6, 19);                   // srli t1, t1, 48 (L0)
+            rv_i(code, 48, 7, 1, 7, 19);                   // slli t2, t2, 48
+            rv_i(code, 48, 7, 5, 7, 19);                   // srli t2, t2, 48 (L1)
+            rv_r(code, 0, 7, 6, 0, (6u32 << 7) | 51u32);   // add t1, t1, t2 (L0+L1)
+            rv_i(code, 16, 5, 5, 7, 19);                   // srli t2, t0, 16 (L3)
+            rv_i(code, 48, 5, 1, 5, 19);                   // slli t0, t0, 48
+            rv_i(code, 48, 5, 5, 5, 19);                   // srli t0, t0, 48 (L2)
+            rv_r(code, 0, 7, 5, 0, (5u32 << 7) | 51u32);   // add t0, t0, t2 (L2+L3)
+            rv_r(code, 0, 5, 6, 0, (6u32 << 7) | 51u32);   // add t1, t1, t0 (L0+L1+L2+L3)
+            rv_r(code, 0, 6, 12, 0, (12u32 << 7) | 59u32); // addw a2, a2, t1
+            rv_i(code, 8, 11, 3, 5, 19);                   // sltiu t0, a1, 8
+            rv_branch_cond_regs(code, 132, 5, 0, sum_outer - code[0], false); // beqz t0, sum_outer
+        } else {
+            // Bitwise AND / OR / XOR: 64-bit word reduction + 3-step horizontal fold.
+            rv_i(code, if op == OP_BYTES_REDUCE_AND { 4095u32 } else { 0u32 }, 0, 0, 6, 19); // li t1, -1 or 0
+            rv_i(code, 4088, 11, 7, 5, 19);                // andi t0, a1, -8
+            rv_r(code, 0, 5, 10, 0, (7u32 << 7) | 51u32);  // add t2, a0, t0 (end_ptr)
+            rv_i(code, 7, 11, 7, 11, 19);                  // andi a1, a1, 7 (tail count)
+            let bit_loop = code[0];
+            rv_i(code, 0, 10, 3, 5, 3);                    // ld t0, 0(a0)
+            rv_r(code, 0, 5, 6, scalar_f3, (6u32 << 7) | 51u32); // and/or/xor t1, t1, t0
+            rv_i(code, 8, 10, 0, 10, 19);                  // addi a0, a0, 8
+            rv_branch_cond_regs(code, 130, 10, 7, bit_loop - code[0], false); // bltu a0, t2, bit_loop
+            var shift = 32u32;
+            while shift >= 8 {
+                invariant shift <= 32u32;
+                decreases shift;
+                rv_i(code, shift, 6, 5, 5, 19);            // srli t0, t1, shift
+                rv_r(code, 0, 5, 6, scalar_f3, (6u32 << 7) | 51u32);
+                shift = shift >> 1;
+            }
+            rv_i(code, 255, 6, 7, 6, 19);                  // andi t1, t1, 255
+            rv_r(code, 0, 6, 12, scalar_f3, (12u32 << 7) | 51u32); // combine into a2
+        }
+        rv_patch_jump(code, skip_after_peel, code[0]);
+        rv_i(code, 4092, 10, 0, 10, 19); // addi a0, a0, -4 (restore ptr for 4(a0) scalar tail)
+        rv_patch_jump(code, skip_short, code[0]);
     } else {
         rv_i(code, 0, 0, 0, 12, 19); // li a2, 0
         if counting {
