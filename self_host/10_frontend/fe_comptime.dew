@@ -165,6 +165,10 @@ const FE_CT_H_LIT_COUNT: U32 = 6u32
 const FE_CT_H_STATIC_HEAD: U32 = 7u32
 const FE_CT_H_STATIC_COUNT: U32 = 8u32
 const FE_CT_H_FLAGS: U32 = 9u32
+const FE_CT_H_LIT_BUCKETS: U32 = 10u32
+const FE_CT_H_STATIC_BUCKETS: U32 = 11u32
+const FE_CT_CACHE_BUCKET_COUNT: U32 = 128u32
+const FE_CT_CACHE_BUCKET_MASK: U32 = 127u32
 
 // VM yield/completion status codes (`fe_ct_vm_step` return value & `heap[FE_CT_H_ERR]`)
 const FE_CT_STATUS_OK: U32 = 0u32
@@ -434,24 +438,6 @@ fn fe_ct_heap_read_bytes(heap: Words, addr: U32, len: U32, out: Words) -> Bool {
     true
 }
 
-// Write `src.length` bytes (`src[i] & 255u32`) into VM heap at `addr`.
-fn fe_ct_heap_write_bytes(heap: Words, addr: U32, src: Words) -> Bool {
-    let len = src.length;
-    if len == 0u32 { return true; }
-    if !fe_ct_heap_range_ok(heap, addr, len) {
-        if heap.length >= FE_CT_HEAP_HDR_WORDS { heap[FE_CT_H_ERR] = FE_CT_STATUS_TRAP; }
-        return false;
-    }
-    var i = 0u32;
-    while i < len {
-        invariant i <= len
-        decreases len - i
-        fe_ct_heap_write_u8_raw(heap, addr + i, src[i] & 255u32);
-        i = i + 1u32;
-    }
-    true
-}
-
 // Intern an `OP_BYTES_LITERAL` entry (`module[blob_off..blob_off+10]`) into the VM heap once.
 // Layout in VM heap: `[16B cache node][4B or 8B Dewdrop length header][payload bytes...][0u8]`.
 // Returns the VM heap pointer to the Dewdrop length header (matching `OP_BYTES_LEN`/`OP_BYTES_ADDR`/`OP_BYTES_LOAD8`),
@@ -460,19 +446,23 @@ fn fe_ct_heap_intern_blob(heap: Words, module: Words, blob_off: U32, byte_len: U
     if heap.length < FE_CT_HEAP_HDR_WORDS || blob_off == 0u32 || blob_off + 10u32 > module.length {
         return 0u32;
     }
-    // Check heap-resident intern cache list (`[next, blob_off, byte_len, hdr_addr]`)
-    var cur = heap[FE_CT_H_LIT_HEAD];
-    var rem = heap[FE_CT_H_LIT_COUNT];
-    while rem > 0u32 && cur >= FE_CT_HEAP_BASE {
-        decreases rem
-        if !fe_ct_heap_range_ok(heap, cur, 16u32) { break; }
-        let c_off = u32_low(fe_ct_heap_load(heap, cur + 4u32, 4u32, false));
-        let c_len = u32_low(fe_ct_heap_load(heap, cur + 8u32, 4u32, false));
-        if c_off == blob_off && c_len == byte_len {
-            return u32_low(fe_ct_heap_load(heap, cur + 12u32, 4u32, false));
+    // Check heap-resident hash-bucketed intern cache (`[next, blob_off, byte_len, hdr_addr]`)
+    var lit_tbl = heap[FE_CT_H_LIT_BUCKETS];
+    let lit_b = (((blob_off * 2654435761u32) ^ (byte_len * 2246822519u32)) >> 4u32) & FE_CT_CACHE_BUCKET_MASK;
+    if lit_tbl >= FE_CT_HEAP_BASE && fe_ct_heap_range_ok(heap, lit_tbl, FE_CT_CACHE_BUCKET_COUNT * 4u32) {
+        var cur = u32_low(fe_ct_heap_load(heap, lit_tbl + lit_b * 4u32, 4u32, false));
+        var rem = heap[FE_CT_H_LIT_COUNT];
+        while rem > 0u32 && cur >= FE_CT_HEAP_BASE {
+            decreases rem
+            if !fe_ct_heap_range_ok(heap, cur, 16u32) { break; }
+            let c_off = u32_low(fe_ct_heap_load(heap, cur + 4u32, 4u32, false));
+            let c_len = u32_low(fe_ct_heap_load(heap, cur + 8u32, 4u32, false));
+            if c_off == blob_off && c_len == byte_len {
+                return u32_low(fe_ct_heap_load(heap, cur + 12u32, 4u32, false));
+            }
+            cur = u32_low(fe_ct_heap_load(heap, cur, 4u32, false));
+            rem = rem - 1u32;
         }
-        cur = u32_low(fe_ct_heap_load(heap, cur, 4u32, false));
-        rem = rem - 1u32;
     }
 
     let cursor = module[blob_off];
@@ -481,24 +471,32 @@ fn fe_ct_heap_intern_blob(heap: Words, module: Words, blob_off: U32, byte_len: U
     let extent_bytes = if byte_len != 0u32 { byte_len } else { rec_extent };
     let mode = module[blob_off + 6u32];
     let header = if mode == 4u32 { module[blob_off + 7u32] } else { extent_bytes };
-    let align8 = (module[blob_off + 8u32] & U32_SIGN_BIT) != 0u32;
-    let hdr_sz = if align8 { 8u32 } else { 4u32 };
+    // `emit_literal_payload` always writes a 4-byte length header followed directly by
+    // `extent_bytes` (align8 wide arrays already include their 4-byte padding word in the blob).
+    let hdr_sz = 4u32;
 
     if extent_bytes > FE_CT_HEAP_MAX_BYTES - 16u32 - hdr_sz - 1u32 {
         heap[FE_CT_H_ERR] = FE_CT_STATUS_OOM_FUEL;
         return 0u32;
+    }
+    if lit_tbl < FE_CT_HEAP_BASE {
+        lit_tbl = fe_ct_heap_alloc(heap, FE_CT_CACHE_BUCKET_COUNT * 4u32, 4u32);
+        if lit_tbl == 0u32 { return 0u32; }
+        heap[FE_CT_H_LIT_BUCKETS] = lit_tbl;
     }
     let rec_addr = fe_ct_heap_alloc(heap, 16u32 + hdr_sz + extent_bytes + 1u32, 8u32);
     if rec_addr == 0u32 { return 0u32; }
     let hdr_addr = rec_addr + 16u32;
     let data_addr = hdr_addr + hdr_sz;
 
-    // Link cache node
-    let prev_head = heap[FE_CT_H_LIT_HEAD];
+    // Link cache node into bucket
+    let bslot = lit_tbl + lit_b * 4u32;
+    let prev_head = u32_low(fe_ct_heap_load(heap, bslot, 4u32, false));
     let _ = fe_ct_heap_store(heap, rec_addr, 4u32, u64_from_u32(prev_head));
     let _ = fe_ct_heap_store(heap, rec_addr + 4u32, 4u32, u64_from_u32(blob_off));
     let _ = fe_ct_heap_store(heap, rec_addr + 8u32, 4u32, u64_from_u32(byte_len));
     let _ = fe_ct_heap_store(heap, rec_addr + 12u32, 4u32, u64_from_u32(hdr_addr));
+    let _ = fe_ct_heap_store(heap, bslot, 4u32, u64_from_u32(rec_addr));
     heap[FE_CT_H_LIT_HEAD] = rec_addr;
     heap[FE_CT_H_LIT_COUNT] = heap[FE_CT_H_LIT_COUNT] + 1u32;
 
@@ -585,17 +583,21 @@ local fn fe_ct_heap_intern_static(heap: Words, module: Words, static_row: U32) -
     if heap.length < FE_CT_HEAP_HDR_WORDS || static_row == 0u32 || static_row + MOD_FN_STRIDE > module.length {
         return 0u32;
     }
-    var cur = heap[FE_CT_H_STATIC_HEAD];
-    var rem = heap[FE_CT_H_STATIC_COUNT];
-    while rem > 0u32 && cur >= FE_CT_HEAP_BASE {
-        decreases rem
-        if !fe_ct_heap_range_ok(heap, cur, 12u32) { break; }
-        let srow = u32_low(fe_ct_heap_load(heap, cur + 4u32, 4u32, false));
-        if srow == static_row {
-            return u32_low(fe_ct_heap_load(heap, cur + 8u32, 4u32, false));
+    var st_tbl = heap[FE_CT_H_STATIC_BUCKETS];
+    let st_b = ((static_row * 2654435761u32) >> 4u32) & FE_CT_CACHE_BUCKET_MASK;
+    if st_tbl >= FE_CT_HEAP_BASE && fe_ct_heap_range_ok(heap, st_tbl, FE_CT_CACHE_BUCKET_COUNT * 4u32) {
+        var cur = u32_low(fe_ct_heap_load(heap, st_tbl + st_b * 4u32, 4u32, false));
+        var rem = heap[FE_CT_H_STATIC_COUNT];
+        while rem > 0u32 && cur >= FE_CT_HEAP_BASE {
+            decreases rem
+            if !fe_ct_heap_range_ok(heap, cur, 12u32) { break; }
+            let srow = u32_low(fe_ct_heap_load(heap, cur + 4u32, 4u32, false));
+            if srow == static_row {
+                return u32_low(fe_ct_heap_load(heap, cur + 8u32, 4u32, false));
+            }
+            cur = u32_low(fe_ct_heap_load(heap, cur, 4u32, false));
+            rem = rem - 1u32;
         }
-        cur = u32_low(fe_ct_heap_load(heap, cur, 4u32, false));
-        rem = rem - 1u32;
     }
 
     var sz = 8u32;
@@ -615,14 +617,21 @@ local fn fe_ct_heap_intern_static(heap: Words, module: Words, static_row: U32) -
         heap[FE_CT_H_ERR] = FE_CT_STATUS_OOM_FUEL;
         return 0u32;
     }
+    if st_tbl < FE_CT_HEAP_BASE {
+        st_tbl = fe_ct_heap_alloc(heap, FE_CT_CACHE_BUCKET_COUNT * 4u32, 4u32);
+        if st_tbl == 0u32 { return 0u32; }
+        heap[FE_CT_H_STATIC_BUCKETS] = st_tbl;
+    }
     let rec_addr = fe_ct_heap_alloc(heap, 16u32 + sz, 8u32);
     if rec_addr == 0u32 { return 0u32; }
     let data_addr = rec_addr + 16u32;
 
-    let prev_head = heap[FE_CT_H_STATIC_HEAD];
+    let sbslot = st_tbl + st_b * 4u32;
+    let prev_head = u32_low(fe_ct_heap_load(heap, sbslot, 4u32, false));
     let _ = fe_ct_heap_store(heap, rec_addr, 4u32, u64_from_u32(prev_head));
     let _ = fe_ct_heap_store(heap, rec_addr + 4u32, 4u32, u64_from_u32(static_row));
     let _ = fe_ct_heap_store(heap, rec_addr + 8u32, 4u32, u64_from_u32(data_addr));
+    let _ = fe_ct_heap_store(heap, sbslot, 4u32, u64_from_u32(rec_addr));
     heap[FE_CT_H_STATIC_HEAD] = rec_addr;
     heap[FE_CT_H_STATIC_COUNT] = heap[FE_CT_H_STATIC_COUNT] + 1u32;
 
@@ -1823,7 +1832,9 @@ local fn fe_ct_eval_ctrl_op(
         return fe_ct_pop_frame(vm, rval, rdty, out_res);
     }
     if op == OP_MATCH_TABLE {
-        let idx = u32_low(fe_ct_val_read(val_pool, vbase, tlen, a));
+        let idx_v = fe_ct_val_read(val_pool, vbase, tlen, a);
+        if u32_high(idx_v) != 0u32 { return FE_CT_STATUS_TRAP; }
+        let idx = u32_low(idx_v);
         if b >= TAPE_FIRST_NODE && b < tlen && tape_pool[tbase + (b << TAPE_ITEM_SHIFT)] == OP_MATCH_ENTRY {
             let cnt = tape_pool[tbase + (b << TAPE_ITEM_SHIFT) + 1u32];
             if idx < cnt {
@@ -2031,7 +2042,11 @@ local fn fe_ct_eval_mem_op(vm: FeCtVm, module: Words, fb: U32, pc: U32) -> U32 {
     }
     if op == OP_OBJECT_SLICE || op == OP_DEFERRED_SLICE {
         let obj_v = fe_ct_val_read(val_pool, vbase, tlen, a);
-        fe_ct_val_write(val_pool, vbase, tlen, pc, obj_v + u32_pair((b & 511u32) * 4u32, 0u32));
+        if u32_high(obj_v) != 0u32 { return FE_CT_STATUS_TRAP; }
+        let off_b = (b & 511u32) * 4u32;
+        let base_lo = u32_low(obj_v);
+        if base_lo < FE_CT_HEAP_BASE || base_lo > U32_MAX - off_b { return FE_CT_STATUS_TRAP; }
+        fe_ct_val_write(val_pool, vbase, tlen, pc, u32_pair(base_lo + off_b, 0u32));
         return FE_CT_DISP_CONTINUE;
     }
     if op == OP_OBJECT_REPLACE {
@@ -2080,7 +2095,15 @@ local fn fe_ct_eval_mem_op(vm: FeCtVm, module: Words, fb: U32, pc: U32) -> U32 {
         let dst_off = (p6 & 511u32) * 4u32;
         let src_off = ((p6 >> 9u32) & 511u32) * 4u32;
         let nwords = p6 >> 18u32;
-        if !fe_ct_heap_copy(heap, u32_low(dst_v) + dst_off, u32_low(src_v) + src_off, nwords * 4u32) {
+        if u32_high(dst_v) != 0u32 || u32_high(src_v) != 0u32 { return FE_CT_STATUS_TRAP; }
+        let da = u32_low(dst_v);
+        let sa = u32_low(src_v);
+        if da < FE_CT_HEAP_BASE || sa < FE_CT_HEAP_BASE ||
+            da > U32_MAX - dst_off || sa > U32_MAX - src_off ||
+            nwords > FE_CT_HEAP_MAX_BYTES / 4u32 {
+            return FE_CT_STATUS_TRAP;
+        }
+        if !fe_ct_heap_copy(heap, da + dst_off, sa + src_off, nwords * 4u32) {
             return FE_CT_STATUS_TRAP;
         }
         return FE_CT_DISP_CONTINUE;
@@ -2650,7 +2673,7 @@ fn fe_ct_vm_step(vm: FeCtVm, module: Words, out_res: Words) -> U32 {
                 sr = if x == 0u64 || y == 0u64 { 0u64 }
                     else if w == 64u32 { if eval_u64_mul_hi(x, y) != 0u64 { U64_MAX } else { x * y } }
                     else { let p = x * y; if p > mx { mx } else { p } };
-            } else {
+            } else if sub == SAT_ADD_S || sub == SAT_SUB_S || sub == SAT_MUL_S {
                 let is_sub = sub == SAT_SUB_S;
                 let is_mul = sub == SAT_MUL_S;
                 let smin = if w == 8u32 { 0xFFFF_FFFF_FFFF_FF80u64 } else if w == 16u32 { 0xFFFF_FFFF_FFFF_8000u64 }
@@ -2677,6 +2700,11 @@ fn fe_ct_vm_step(vm: FeCtVm, module: Words, out_res: Words) -> U32 {
                     let ov = hi != sext || (lo ^ U64_SIGN_BIT) < (smin ^ U64_SIGN_BIT) || (lo ^ U64_SIGN_BIT) > (smax ^ U64_SIGN_BIT);
                     sr = if ov { if ((x ^ y) & U64_SIGN_BIT) != 0u64 { smin } else { smax } } else { lo };
                 }
+            } else {
+                heap[FE_CT_H_FUEL] = fuel;
+                meta[FE_CT_M_STATUS] = FE_CT_STATUS_UNSUPPORTED;
+                fe_ct_write_out(out_res, 0u32, 0u32, 0u32, 0u32);
+                return FE_CT_STATUS_UNSUPPORTED;
             }
             fe_ct_val_write(val_pool, vbase, tlen, pc, sr);
             continue;
