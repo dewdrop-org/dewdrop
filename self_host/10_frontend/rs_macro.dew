@@ -1,0 +1,712 @@
+// Direct-to-SSA Rust Declarative Macro Engine — Layer 10 (`rs_macro.dew`)
+//
+// Zero-AST multi-arm `macro_rules!` matcher & transcriber:
+//   - Multi-arm matching: `(pat) => { tmpl };`, `[pat] => (tmpl);`, `{pat} => [tmpl];`
+//   - Fragment specifiers: `:ident`, `:literal`, `:tt`, `:block`, `:vis`, `:ty`,
+//     `:expr`, `:pat`, `:stmt`, `:meta`, `:item`, `:path`, `:lifetime`
+//   - Repetitions: `$( ... )*`, `$( ... )+`, `$( ... )?` with optional separators
+//     (and optional trailing separator in matched inputs)
+//   - Nested delimiter groups `(...)`, `[...]`, `{...}` in patterns & templates
+//   - Splices expanded Rust tokens directly into Dewdrop's synthetic source buffer
+//     (`fe_ct_synth_push_bytes`) for item, statement, and expression positions.
+
+local const RS_DM_MAX_DEPTH: U32 = 12u32
+local const RS_DM_MAX_BINDS: U32 = 512u32
+local const RS_DM_MAX_OUT: U32 = 131072u32
+local const RS_DM_MAX_STEPS: U32 = 4096u32
+
+// Binding entry stride = 6: [name_s, name_e, val_s, val_e, rep_idx, rep_group]
+// Scalar captures use `rep_idx = U32_MAX`; repeated captures use `rep_idx = 0, 1, ...`
+local const RDM_B_NS: U32 = 0u32
+local const RDM_B_NE: U32 = 1u32
+local const RDM_B_VS: U32 = 2u32
+local const RDM_B_VE: U32 = 3u32
+local const RDM_B_RIDX: U32 = 4u32
+local const RDM_B_RGRP: U32 = 5u32
+local const RDM_B_STRIDE: U32 = 6u32
+
+// ============================================================================
+// 1. Token & Delimiter Helpers
+// ============================================================================
+
+local fn rs_dm_delim_kind(op_sub: U32) -> U32 {
+    returns(dk => dk <= RS_DELIM_BRACE)
+    if op_sub == RSOP_LPAREN { return RS_DELIM_PAREN; }
+    if op_sub == RSOP_LBRACKET { return RS_DELIM_BRACKET; }
+    if op_sub == RSOP_LBRACE { return RS_DELIM_BRACE; }
+    0u32
+}
+
+local fn rs_dm_is_open_delim(tk: U32, sub: U32) -> Bool {
+    returns(ok => !ok || tk == RSTOK_OP)
+    tk == RSTOK_OP && (sub == RSOP_LPAREN || sub == RSOP_LBRACKET || sub == RSOP_LBRACE)
+}
+
+local fn rs_dm_tok_eq(a: U64, b: U64) -> Bool {
+    returns(ok => !ok || u32_high(a) >= u32_low(a))
+    let as0 = u32_low(a);
+    let ae0 = u32_high(a);
+    let bs0 = u32_low(b);
+    let be0 = u32_high(b);
+    if ae0 < as0 || be0 < bs0 { return false; }
+    fe_span_eq(as0, ae0, bs0, be0)
+}
+
+local fn rs_dm_trim(s0: U32, e0: U32) -> U64 {
+    var s = s0;
+    var e = e0;
+    if s > e { return 0u64; }
+    while s < e {
+        invariant s <= e
+        decreases e - s
+        let b = source_byte(s);
+        if b == 32u32 || b == 9u32 || b == 10u32 || b == 13u32 { s = s + 1u32; }
+        else { break; }
+    }
+    let sf = s;
+    if sf >= e { return u32_pair(sf, e); }
+    while e > sf {
+        invariant e >= sf
+        decreases e - sf
+        let b = source_byte(e - 1u32);
+        if b == 32u32 || b == 9u32 || b == 10u32 || b == 13u32 { e = e - 1u32; }
+        else { break; }
+    }
+    u32_pair(sf, e)
+}
+
+local fn rs_dm_bind_push(
+    binds: Words,
+    name_span: U64,
+    val_span: U64,
+    rep_idx: U32,
+    rep_grp: U32
+) -> Bool {
+    if binds.length == 0u32 { binds.push(0u32); }
+    let count = (binds.length - 1u32) / RDM_B_STRIDE;
+    if count >= RS_DM_MAX_BINDS { return false; }
+    prove count < RS_DM_MAX_BINDS
+    binds.push(u32_low(name_span));
+    binds.push(u32_high(name_span));
+    binds.push(u32_low(val_span));
+    binds.push(u32_high(val_span));
+    binds.push(rep_idx);
+    binds.push(rep_grp);
+    true
+}
+
+local fn rs_dm_push_span_bytes(out: Words, span: U64) -> Unit {
+    var p = u32_low(span);
+    let e = u32_high(span);
+    if p >= e { return; }
+    // Insert a single space separator when two adjacent identifier/number bytes would fuse.
+    if out.length > 0u32 && out.length < RS_DM_MAX_OUT {
+        let prev = out[out.length - 1u32];
+        let next = source_byte(p);
+        let prev_w = (prev >= 48u32 && prev <= 57u32) || (prev >= 65u32 && prev <= 90u32) ||
+            (prev >= 97u32 && prev <= 122u32) || prev == 95u32;
+        let next_w = (next >= 48u32 && next <= 57u32) || (next >= 65u32 && next <= 90u32) ||
+            (next >= 97u32 && next <= 122u32) || next == 95u32;
+        if prev_w && next_w { out.push(32u32); }
+    }
+    while p < e && out.length < RS_DM_MAX_OUT {
+        invariant p <= e
+        decreases e - p
+        out.push(source_byte(p));
+        p = p + 1u32;
+    }
+}
+
+// ============================================================================
+// 2. Fragment Specifier Capture (`:ident`, `:literal`, `:tt`, `:ty`, `:expr`, ...)
+// ============================================================================
+
+// Match a single fragment specifier starting at `in_pos..in_end`, stopping before
+// `follow_tok` (or `extra_stop` when inside a repetition with separator).
+// Writes `[val_s, val_e, next_in_pos]` into `out3` and returns true on match.
+local fn rs_dm_match_fragment(
+    frag_tok: U64,
+    in_span: U64,
+    follow_tok: U64,
+    extra_stop: U64,
+    out3: Words
+) -> Bool {
+    let in_s = u32_low(in_span);
+    let in_e = u32_high(in_span);
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    if in_s >= in_e {
+        if feature_word(frag_tok, "vis") {
+            out3[0] = in_s; out3[1] = in_s; out3[2] = in_s;
+            return true;
+        }
+        return false;
+    }
+    let t0 = rs_scan_full(in_s, in_e, &tinfo);
+    if tinfo[0] == RSTOK_EOF {
+        if feature_word(frag_tok, "vis") {
+            out3[0] = in_s; out3[1] = in_s; out3[2] = in_s;
+            return true;
+        }
+        return false;
+    }
+
+    // `:ident`
+    if feature_word(frag_tok, "ident") {
+        if tinfo[0] != RSTOK_IDENT { return false; }
+        out3[0] = u32_low(t0); out3[1] = u32_high(t0); out3[2] = u32_high(t0);
+        return true;
+    }
+    // `:lifetime`
+    if feature_word(frag_tok, "lifetime") {
+        if tinfo[0] != RSTOK_LIFETIME { return false; }
+        out3[0] = u32_low(t0); out3[1] = u32_high(t0); out3[2] = u32_high(t0);
+        return true;
+    }
+    // `:literal`
+    if feature_word(frag_tok, "literal") {
+        if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_MINUS {
+            let t1 = rs_scan_full(u32_high(t0), in_e, &tinfo);
+            if tinfo[0] == RSTOK_INT || tinfo[0] == RSTOK_FLOAT {
+                out3[0] = u32_low(t0); out3[1] = u32_high(t1); out3[2] = u32_high(t1);
+                return true;
+            }
+            return false;
+        }
+        if tinfo[0] == RSTOK_INT || tinfo[0] == RSTOK_FLOAT || tinfo[0] == RSTOK_CHAR ||
+            tinfo[0] == RSTOK_BYTE_CHAR || tinfo[0] == RSTOK_STRING || tinfo[0] == RSTOK_RAW_STR ||
+            tinfo[0] == RSTOK_BYTE_STR || tinfo[0] == RSTOK_C_STR ||
+            (tinfo[0] == RSTOK_IDENT && (tinfo[1] == RSKW_TRUE || tinfo[1] == RSKW_FALSE)) {
+            out3[0] = u32_low(t0); out3[1] = u32_high(t0); out3[2] = u32_high(t0);
+            return true;
+        }
+        return false;
+    }
+    // `:block`
+    if feature_word(frag_tok, "block") {
+        if tinfo[0] != RSTOK_OP || tinfo[1] != RSOP_LBRACE { return false; }
+        let cl = rs_skip_balanced(t0, in_e, RS_DELIM_BRACE);
+        out3[0] = u32_low(t0); out3[1] = cl; out3[2] = cl;
+        return true;
+    }
+    // `:tt`
+    if feature_word(frag_tok, "tt") {
+        var end_tt = u32_high(t0);
+        if rs_dm_is_open_delim(tinfo[0], tinfo[1]) {
+            end_tt = rs_skip_balanced(t0, in_e, rs_dm_delim_kind(tinfo[1]));
+        }
+        out3[0] = u32_low(t0); out3[1] = end_tt; out3[2] = end_tt;
+        return true;
+    }
+    // `:vis`
+    if feature_word(frag_tok, "vis") {
+        if tinfo[0] == RSTOK_IDENT && tinfo[1] == RSKW_PUB {
+            var ve = u32_high(t0);
+            let nt = rs_scan_full(ve, in_e, &tinfo);
+            if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                ve = rs_skip_balanced(nt, in_e, RS_DELIM_PAREN);
+            }
+            out3[0] = u32_low(t0); out3[1] = ve; out3[2] = ve;
+            return true;
+        }
+        out3[0] = in_s; out3[1] = in_s; out3[2] = in_s;
+        return true;
+    }
+
+    // `:expr`, `:ty`, `:pat`, `:stmt`, `:meta`, `:item`, `:path`:
+    // Consume balanced tokens until top-level `follow_tok`, `extra_stop`, or a
+    // Rust fragment-boundary delimiter (e.g. `,` / `;` / `=>` for `:expr`).
+    let is_ty = feature_word(frag_tok, "ty");
+    let is_expr = feature_word(frag_tok, "expr");
+    let is_pat = feature_word(frag_tok, "pat");
+    let is_stmt = feature_word(frag_tok, "stmt");
+    let has_follow = u32_high(follow_tok) > u32_low(follow_tok);
+    let has_extra = u32_high(extra_stop) > u32_low(extra_stop);
+    var cur = u32_low(t0);
+    if cur > in_e { cur = in_e; }
+    var last_e = cur;
+    var angle_d = 0u32;
+    while cur < in_e {
+        invariant cur <= in_e
+        decreases in_e - cur
+        let t = rs_scan_full(cur, in_e, &tinfo);
+        if tinfo[0] == RSTOK_EOF { break; }
+        if angle_d == 0u32 {
+            if has_follow && rs_dm_tok_eq(t, follow_tok) { break; }
+            if has_extra && rs_dm_tok_eq(t, extra_stop) { break; }
+            if tinfo[0] == RSTOK_OP {
+                let op = tinfo[1];
+                if is_expr && (op == RSOP_COMMA || op == RSOP_SEMI || op == RSOP_FAT_ARROW) { break; }
+                if is_ty && (op == RSOP_COMMA || op == RSOP_SEMI || op == RSOP_EQ || op == RSOP_FAT_ARROW || op == RSOP_LBRACE) { break; }
+                if is_pat && (op == RSOP_COMMA || op == RSOP_SEMI || op == RSOP_EQ || op == RSOP_FAT_ARROW) { break; }
+                if is_stmt && (op == RSOP_SEMI || op == RSOP_COMMA || op == RSOP_FAT_ARROW) {
+                    if op == RSOP_SEMI { last_e = u32_high(t); }
+                    break;
+                }
+            }
+        }
+        if is_ty && tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LT {
+            angle_d = angle_d + 1u32;
+        } else if is_ty && tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_GT && angle_d > 0u32 {
+            angle_d = angle_d - 1u32;
+        }
+        let nxt = if rs_dm_is_open_delim(tinfo[0], tinfo[1]) {
+            rs_skip_balanced(t, in_e, rs_dm_delim_kind(tinfo[1]))
+        } else { u32_high(t) };
+        if nxt <= cur || nxt > in_e { break; }
+        last_e = nxt;
+        cur = nxt;
+    }
+    let tr = rs_dm_trim(u32_low(t0), last_e);
+    if u32_high(tr) <= u32_low(tr) { return false; }
+    out3[0] = u32_low(tr);
+    out3[1] = u32_high(tr);
+    out3[2] = last_e;
+    true
+}
+
+// ============================================================================
+// 3. Pattern Sequence Matcher (Handles Literal Tokens, Fragments, Delimiters, `$(...)*+`)
+// ============================================================================
+
+// Match `pat_span` against `in_span` (optionally stopping at `extra_stop` when inside a repetition).
+// On success returns `next_in_pos + 1` (so `0u32` means match failure).
+// `rep_info = u32_pair(rep_idx, rep_grp)` (`rep_idx == U32_MAX` outside repetitions).
+local recursive fn rs_dm_match_seq(
+    pat_span: U64,
+    in_span: U64,
+    extra_stop: U64,
+    rep_info: U64,
+    binds: Words,
+    depth: U32
+) -> U32 {
+    if depth >= RS_DM_MAX_DEPTH || binds.length == 0u32 { return 0u32; }
+    if binds[0] >= RS_DM_MAX_STEPS { return 0u32; }
+    binds[0] = binds[0] + 1u32;
+    let pat_s = u32_low(pat_span);
+    let pat_e = u32_high(pat_span);
+    let in_s = u32_low(in_span);
+    let in_e = u32_high(in_span);
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    let iinfo: Array<U32> = [0u32, 0u32, 0u32];
+    let frag_out: Array<U32> = [0u32, 0u32, 0u32];
+    let saved_binds = binds.length;
+
+    var pc = pat_s;
+    var ic = in_s;
+    if pc > pat_e { pc = pat_e; }
+    if ic > in_e { ic = in_e; }
+
+    while pc < pat_e {
+        invariant pc <= pat_e
+        decreases pat_e - pc
+        if binds[0] >= RS_DM_MAX_STEPS {
+            binds.truncate(saved_binds);
+            return 0u32;
+        }
+        binds[0] = binds[0] + 1u32;
+        let pt = rs_scan_full(pc, pat_e, &tinfo);
+        if tinfo[0] == RSTOK_EOF { break; }
+
+        // `$` metavariable capture `$name:frag` OR repetition `$( ... ) [sep] * | + | ?`
+        if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_DOLLAR {
+            let nt = rs_scan_full(u32_high(pt), pat_e, &tinfo);
+            // Repetition `$( sub_pat ) [sep] * | + | ?`
+            if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                let cl = rs_skip_balanced(nt, pat_e, RS_DELIM_PAREN);
+                let sub_s = u32_high(nt);
+                let sub_e = if cl > sub_s { cl - 1u32 } else { sub_s };
+                var after_rep = cl;
+                var sep_tok = 0u64;
+                var rep_op = RSOP_STAR;
+                let r1 = rs_scan_full(cl, pat_e, &tinfo);
+                if tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_STAR || tinfo[1] == RSOP_PLUS || tinfo[1] == RSOP_QUESTION) {
+                    rep_op = tinfo[1];
+                    after_rep = u32_high(r1);
+                } else if tinfo[0] != RSTOK_EOF {
+                    sep_tok = r1;
+                    let r2 = rs_scan_full(u32_high(r1), pat_e, &tinfo);
+                    if tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_STAR || tinfo[1] == RSOP_PLUS || tinfo[1] == RSOP_QUESTION) {
+                        rep_op = tinfo[1];
+                        after_rep = u32_high(r2);
+                    } else {
+                        binds.truncate(saved_binds);
+                        return 0u32;
+                    }
+                } else {
+                    binds.truncate(saved_binds);
+                    return 0u32;
+                }
+                // Determine follow token after the repetition so fragment captures stop cleanly
+                let after_follow = rs_scan_full(after_rep, pat_e, &tinfo);
+                let sub_stop = if u32_high(sep_tok) > u32_low(sep_tok) { sep_tok }
+                    else if tinfo[0] != RSTOK_EOF { after_follow }
+                    else { extra_stop };
+                // O(1) first-token lookahead of `sub_pat`: if it starts with a literal/delimiter
+                // token (not `$`), break immediately when `peek_in` does not match!
+                let first_sub_info: Array<U32> = [0u32, 0u32, 0u32];
+                let first_sub = rs_scan_full(sub_s, sub_e, &first_sub_info);
+                let first_sub_lit = first_sub_info[0] != RSTOK_EOF &&
+                    !(first_sub_info[0] == RSTOK_OP && first_sub_info[1] == RSOP_DOLLAR);
+                let rgrp = sub_s;
+                var rcnt = 0u32;
+                var rsteps = 0u32;
+                while ic < in_e && rsteps < 128u32 {
+                    invariant rsteps <= 128u32
+                    decreases 128u32 - rsteps
+                    rsteps = rsteps + 1u32;
+                    if binds[0] >= RS_DM_MAX_STEPS { break; }
+                    // Stop if upcoming input token matches `after_follow` (and we aren't mid-sep)
+                    let peek_in = rs_scan_full(ic, in_e, &iinfo);
+                    if iinfo[0] == RSTOK_EOF { break; }
+                    if u32_high(after_follow) > u32_low(after_follow) && rs_dm_tok_eq(peek_in, after_follow) {
+                        break;
+                    }
+                    if first_sub_lit && !rs_dm_tok_eq(peek_in, first_sub) {
+                        break;
+                    }
+                    let b_mark = binds.length;
+                    let mres = rs_dm_match_seq(
+                        u32_pair(sub_s, sub_e),
+                        u32_pair(ic, in_e),
+                        sub_stop,
+                        u32_pair(rcnt, rgrp),
+                        binds,
+                        depth + 1u32
+                    );
+                    if mres == 0u32 {
+                        binds.truncate(b_mark);
+                        break;
+                    }
+                    let next_ic = mres - 1u32;
+                    if next_ic <= ic {
+                        binds.truncate(b_mark);
+                        break;
+                    }
+                    ic = next_ic;
+                    rcnt = rcnt + 1u32;
+                    if rep_op == RSOP_QUESTION { break; }
+                    if u32_high(sep_tok) > u32_low(sep_tok) {
+                        let sp_in = rs_scan_full(ic, in_e, &iinfo);
+                        if iinfo[0] != RSTOK_EOF && rs_dm_tok_eq(sp_in, sep_tok) {
+                            ic = u32_high(sp_in);
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if binds[0] >= RS_DM_MAX_STEPS {
+                    binds.truncate(saved_binds);
+                    return 0u32;
+                }
+                if rep_op == RSOP_PLUS && rcnt == 0u32 {
+                    binds.truncate(saved_binds);
+                    return 0u32;
+                }
+                if after_rep <= pc || after_rep > pat_e { break; }
+                pc = after_rep;
+                continue;
+            }
+
+            // Metavariable capture `$name : frag`
+            if tinfo[0] == RSTOK_IDENT {
+                let col = rs_scan_full(u32_high(nt), pat_e, &tinfo);
+                if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_COLON {
+                    let frag = rs_scan_full(u32_high(col), pat_e, &tinfo);
+                    if tinfo[0] != RSTOK_IDENT {
+                        binds.truncate(saved_binds);
+                        return 0u32;
+                    }
+                    let next_pc = u32_high(frag);
+                    let ftok = rs_scan_full(next_pc, pat_e, &tinfo);
+                    let follow = if tinfo[0] != RSTOK_EOF && !(tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_DOLLAR) {
+                        ftok
+                    } else { 0u64 };
+                    if !rs_dm_match_fragment(frag, u32_pair(ic, in_e), follow, extra_stop, &frag_out) {
+                        binds.truncate(saved_binds);
+                        return 0u32;
+                    }
+                    let _ = rs_dm_bind_push(
+                        binds,
+                        nt,
+                        u32_pair(frag_out[0], frag_out[1]),
+                        u32_low(rep_info),
+                        u32_high(rep_info)
+                    );
+                    ic = frag_out[2];
+                    if next_pc <= pc || next_pc > pat_e { break; }
+                    pc = next_pc;
+                    continue;
+                }
+            }
+            binds.truncate(saved_binds);
+            return 0u32;
+        }
+
+        // Nested delimiter group `( ... )`, `[ ... ]`, `{ ... }`
+        if rs_dm_is_open_delim(tinfo[0], tinfo[1]) {
+            let pdk = rs_dm_delim_kind(tinfo[1]);
+            let p_op = tinfo[1];
+            let p_cl = rs_skip_balanced(pt, pat_e, pdk);
+            let it = rs_scan_full(ic, in_e, &iinfo);
+            if iinfo[0] != RSTOK_OP || iinfo[1] != p_op {
+                binds.truncate(saved_binds);
+                return 0u32;
+            }
+            let i_cl = rs_skip_balanced(it, in_e, pdk);
+            let p_ins = u32_high(pt);
+            let p_ine = if p_cl > p_ins { p_cl - 1u32 } else { p_ins };
+            let i_ins = u32_high(it);
+            let i_ine = if i_cl > i_ins { i_cl - 1u32 } else { i_ins };
+            let sub_r = rs_dm_match_seq(u32_pair(p_ins, p_ine), u32_pair(i_ins, i_ine), 0u64, rep_info, binds, depth + 1u32);
+            if sub_r == 0u32 {
+                binds.truncate(saved_binds);
+                return 0u32;
+            }
+            // Ensure entire inner group was consumed
+            let rem_in = rs_scan_full(sub_r - 1u32, i_ine, &iinfo);
+            let _ = rem_in;
+            if iinfo[0] != RSTOK_EOF {
+                binds.truncate(saved_binds);
+                return 0u32;
+            }
+            ic = i_cl;
+            if p_cl <= pc || p_cl > pat_e { break; }
+            pc = p_cl;
+            continue;
+        }
+
+        // Literal token match
+        let it = rs_scan_full(ic, in_e, &iinfo);
+        if iinfo[0] == RSTOK_EOF || !rs_dm_tok_eq(pt, it) {
+            binds.truncate(saved_binds);
+            return 0u32;
+        }
+        ic = u32_high(it);
+        let next_pc = u32_high(pt);
+        if next_pc <= pc || next_pc > pat_e { break; }
+        pc = next_pc;
+    }
+    ic + 1u32
+}
+
+// ============================================================================
+// 4. Template Transcriber (Substitutes `$var` and `$( ... ) [sep] * | + | ?`)
+// ============================================================================
+
+local fn rs_dm_lookup_bind(binds: Words, name_span: U64, cur_rep: U32) -> U64 {
+    if binds.length <= 1u32 { return 0u64; }
+    let n = (binds.length - 1u32) / RDM_B_STRIDE;
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    var scalar_hit = 0u64;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let b = 1u32 + i * RDM_B_STRIDE;
+        if fe_span_eq(binds[b + RDM_B_NS], binds[b + RDM_B_NE], ns, ne) {
+            let ri = binds[b + RDM_B_RIDX];
+            let vspan = u32_pair(binds[b + RDM_B_VS], binds[b + RDM_B_VE]);
+            if cur_rep != U32_MAX && ri == cur_rep {
+                return vspan;
+            }
+            if ri == U32_MAX {
+                scalar_hit = vspan;
+            }
+        }
+        i = i + 1u32;
+    }
+    scalar_hit
+}
+
+local fn rs_dm_find_rep_count(binds: Words, sub_span: U64) -> U32 {
+    let s0 = u32_low(sub_span);
+    let e0 = u32_high(sub_span);
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    let n = if binds.length > 1u32 { (binds.length - 1u32) / RDM_B_STRIDE } else { 0u32 };
+    var cur = s0;
+    if cur > e0 { cur = e0; }
+    while cur < e0 {
+        invariant cur <= e0
+        decreases e0 - cur
+        let t = rs_scan_full(cur, e0, &tinfo);
+        if tinfo[0] == RSTOK_EOF { break; }
+        if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_DOLLAR {
+            let nt = rs_scan_full(u32_high(t), e0, &tinfo);
+            if tinfo[0] == RSTOK_IDENT {
+                var cnt = 0u32;
+                var bi = 0u32;
+                while bi < n {
+                    invariant bi <= n
+                    decreases n - bi
+                    let b = 1u32 + bi * RDM_B_STRIDE;
+                    if binds[b + RDM_B_RIDX] != U32_MAX &&
+                        fe_span_eq(binds[b + RDM_B_NS], binds[b + RDM_B_NE], u32_low(nt), u32_high(nt)) {
+                        cnt = cnt + 1u32;
+                    }
+                    bi = bi + 1u32;
+                }
+                if cnt > 0u32 { return cnt; }
+            }
+        }
+        let nxt = u32_high(t);
+        if nxt <= cur || nxt > e0 { break; }
+        cur = nxt;
+    }
+    0u32
+}
+
+local recursive fn rs_dm_transcribe(
+    tmpl_span: U64,
+    binds: Words,
+    cur_rep: U32,
+    out: Words,
+    depth: U32
+) -> Unit {
+    if depth >= RS_DM_MAX_DEPTH { return; }
+    let s0 = u32_low(tmpl_span);
+    let e0 = u32_high(tmpl_span);
+    if s0 >= e0 { return; }
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    var cur = s0;
+    var copied = s0;
+    while cur < e0 && out.length < RS_DM_MAX_OUT {
+        invariant cur <= e0
+        decreases e0 - cur
+        let t = rs_scan_full(cur, e0, &tinfo);
+        if tinfo[0] == RSTOK_EOF { break; }
+        if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_DOLLAR {
+            // Flush literal bytes before `$`
+            if u32_low(t) > copied {
+                rs_dm_push_span_bytes(out, u32_pair(copied, u32_low(t)));
+            }
+            let nt = rs_scan_full(u32_high(t), e0, &tinfo);
+            if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_LPAREN {
+                let cl = rs_skip_balanced(nt, e0, RS_DELIM_PAREN);
+                let sub_s = u32_high(nt);
+                let sub_e = if cl > sub_s { cl - 1u32 } else { sub_s };
+                var after_rep = cl;
+                var sep_tok = 0u64;
+                let r1 = rs_scan_full(cl, e0, &tinfo);
+                if tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_STAR || tinfo[1] == RSOP_PLUS || tinfo[1] == RSOP_QUESTION) {
+                    after_rep = u32_high(r1);
+                } else if tinfo[0] != RSTOK_EOF {
+                    sep_tok = r1;
+                    let r2 = rs_scan_full(u32_high(r1), e0, &tinfo);
+                    if tinfo[0] == RSTOK_OP && (tinfo[1] == RSOP_STAR || tinfo[1] == RSOP_PLUS || tinfo[1] == RSOP_QUESTION) {
+                        after_rep = u32_high(r2);
+                    }
+                }
+                let rcnt = rs_dm_find_rep_count(binds, u32_pair(sub_s, sub_e));
+                var ri = 0u32;
+                while ri < rcnt && out.length < RS_DM_MAX_OUT {
+                    invariant ri <= rcnt
+                    decreases rcnt - ri
+                    if ri > 0u32 && u32_high(sep_tok) > u32_low(sep_tok) {
+                        rs_dm_push_span_bytes(out, sep_tok);
+                    }
+                    rs_dm_transcribe(u32_pair(sub_s, sub_e), binds, ri, out, depth + 1u32);
+                    ri = ri + 1u32;
+                }
+                copied = after_rep;
+                if after_rep <= cur || after_rep > e0 { break; }
+                cur = after_rep;
+                continue;
+            }
+            if tinfo[0] == RSTOK_IDENT {
+                if !feature_word(nt, "crate") {
+                    let bval = rs_dm_lookup_bind(binds, nt, cur_rep);
+                    if u32_high(bval) > u32_low(bval) {
+                        rs_dm_push_span_bytes(out, bval);
+                    }
+                }
+                let next_c = u32_high(nt);
+                copied = next_c;
+                if next_c <= cur || next_c > e0 { break; }
+                cur = next_c;
+                continue;
+            }
+        }
+        let nxt = u32_high(t);
+        if nxt <= cur || nxt > e0 { break; }
+        cur = nxt;
+    }
+    if e0 > copied {
+        rs_dm_push_span_bytes(out, u32_pair(copied, e0));
+    }
+}
+
+// ============================================================================
+// 5. Public Entry Point: Expand `macro_rules!` into Synthetic Source Span
+// ============================================================================
+
+// Match `call_span` against every arm of `mac_rec` in order and transcribe the
+// first matching arm into `dh_source_synth` via `fe_ct_synth_push_bytes`.
+// Returns `u32_pair(syn_s, syn_e)` or `0u64` if no arm matched.
+fn rs_expand_declarative_macro(module: Words, mac_rec: U32, call_span: U64) -> U64 {
+    if mac_rec == 0u32 || mac_rec + RMAC_WORDS > module.length { return 0u64; }
+    let mbs = module[mac_rec + RMAC_BODY_S];
+    let mbe = module[mac_rec + RMAC_BODY_E];
+    if mbs >= mbe { return 0u64; }
+
+    let tinfo: Array<U32> = [0u32, 0u32, 0u32];
+    // `binds[0]` tracks total matcher steps across all arms of this macro invocation.
+    let binds: Array<U32> = [0u32];
+    let out_bytes: Array<U32> = [];
+    var cur = mbs;
+    while cur < mbe {
+        invariant cur <= mbe
+        decreases mbe - cur
+        if binds[0] >= RS_DM_MAX_STEPS { return 0u64; }
+        let pt = rs_scan_full(cur, mbe, &tinfo);
+        if tinfo[0] == RSTOK_EOF { break; }
+        if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_SEMI {
+            let np = u32_high(pt);
+            if np <= cur || np > mbe { break; }
+            cur = np;
+            continue;
+        }
+        if !rs_dm_is_open_delim(tinfo[0], tinfo[1]) {
+            let np = u32_high(pt);
+            if np <= cur || np > mbe { break; }
+            cur = np;
+            continue;
+        }
+        let p_cl = rs_skip_balanced(pt, mbe, rs_dm_delim_kind(tinfo[1]));
+        let pat_s = u32_high(pt);
+        let pat_e = if p_cl > pat_s { p_cl - 1u32 } else { pat_s };
+        let fa = rs_scan_full(p_cl, mbe, &tinfo);
+        if tinfo[0] != RSTOK_OP || tinfo[1] != RSOP_FAT_ARROW {
+            if p_cl <= cur || p_cl > mbe { break; }
+            cur = p_cl;
+            continue;
+        }
+        let bt = rs_scan_full(u32_high(fa), mbe, &tinfo);
+        if !rs_dm_is_open_delim(tinfo[0], tinfo[1]) {
+            let np = u32_high(bt);
+            if np <= cur || np > mbe { break; }
+            cur = np;
+            continue;
+        }
+        let b_cl = rs_skip_balanced(bt, mbe, rs_dm_delim_kind(tinfo[1]));
+        let tmpl_s = u32_high(bt);
+        let tmpl_e = if b_cl > tmpl_s { b_cl - 1u32 } else { tmpl_s };
+
+        binds.truncate(1u32);
+        let mres = rs_dm_match_seq(u32_pair(pat_s, pat_e), call_span, 0u64, u32_pair(U32_MAX, 0u32), &binds, 0u32);
+        if mres != 0u32 {
+            // Confirm entire `call_span` was consumed
+            let rem_t = rs_scan_full(mres - 1u32, u32_high(call_span), &tinfo);
+            let _ = rem_t;
+            if tinfo[0] == RSTOK_EOF {
+                let _ = reset_words(&out_bytes, 0u32);
+                rs_dm_transcribe(u32_pair(tmpl_s, tmpl_e), &binds, U32_MAX, &out_bytes, 0u32);
+                if out_bytes.length == 0u32 { return 0u64; }
+                return fe_ct_synth_push_bytes(&out_bytes);
+            }
+        }
+        if b_cl <= cur || b_cl > mbe { break; }
+        cur = b_cl;
+    }
+    0u64
+}

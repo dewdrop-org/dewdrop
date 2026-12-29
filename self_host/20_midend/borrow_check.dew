@@ -1,0 +1,1570 @@
+// Layer 20 — Language-Agnostic SSA-Tape NLL Borrow Checker (`borrow_check.dew`)
+//
+// Operates directly on pre-`mem2reg` 7-word DewIR SSA tapes containing first-class
+// borrow-checking opcodes (`OP_BORROW_LOAN`, `OP_BORROW_MOVE`, `OP_BORROW_USE`,
+// `OP_BORROW_END`). Zero AST, zero MIR, zero recursion, O(single-function) transient
+// memory freed immediately after checking each function.
+//
+// Four linear/dataflow passes per borrow-annotated function:
+//   1. Place Provenance & Dangling Local Reference Check (`BORROW_ERR_ESCAPE_LOCAL`):
+//      Traces `OP_STACK_ALLOCA` + constant field offsets through `OP_ALIAS`, `OP_REBRAND`,
+//      `OP_BORROW_LOAN`, `OP_FAT_PTR_MAKE/DATA`, `OP_PHI`, and `OP_SELECT`.
+//   2. Non-Lexical Lifetime (NLL) Backward Liveness:
+//      Computes exact `[def_id, last_use_id]` intervals for every `OP_BORROW_LOAN`,
+//      extending across `OP_LOOP_CONTEXT` back-edges and respecting `OP_BORROW_END`.
+//   3. Forward Move, Re-init & Disjoint Field Aliasing Verification:
+//      Checks use-after-move, borrow-of-moved, `&mut` exclusivity, `&` vs `&mut`
+//      conflicts, assignment while borrowed, and move while borrowed over byte ranges
+//      `[off, off + len)` so disjoint struct fields can be borrowed simultaneously.
+//   4. Automatic `noalias` (`MEM_FLAG_RESTRICT`) Promotion:
+//      Tags `OP_MEM_LOAD`/`OP_MEM_STORE` through verified exclusive `&mut` loans with
+//      `MEM_FLAG_RESTRICT` so the mid-end gets exclusivity optimization for free.
+//
+// Fast-path guarantee: returns immediately in O(1) with zero allocations when
+// `FE_CAP_HAS_BORROW` is unset on the module.
+
+const BC_LOAN_ID: U32 = 0u32
+const BC_LOAN_ALLOCA: U32 = 1u32
+const BC_LOAN_OFF: U32 = 2u32
+const BC_LOAN_LEN: U32 = 3u32
+const BC_LOAN_FLAGS: U32 = 4u32
+const BC_LOAN_END: U32 = 5u32
+const BC_LOAN_BLK_STATE: U32 = 6u32
+const BC_LOAN_STRIDE: U32 = 7u32
+
+const BC_MOVE_ALLOCA: U32 = 0u32
+const BC_MOVE_OFF: U32 = 1u32
+const BC_MOVE_LEN: U32 = 2u32
+const BC_MOVE_STRIDE: U32 = 3u32
+
+local fn bc_ranges_overlap(off1: U32, len1: U32, off2: U32, len2: U32) -> Bool {
+    returns(ok => (len1 != 0u32 && len2 != 0u32) || ok)
+    if len1 == 0u32 || len2 == 0u32 { return true; }
+    let e1 = off1 + len1;
+    let e2 = off2 + len2;
+    off1 < e2 && off2 < e1
+}
+
+local fn bc_record_err(err_out: Words, code: U32, span_pos: U32) -> U32 {
+    returns(r => r == code)
+    if err_out.length >= 2u32 {
+        err_out[0] = code;
+        err_out[1] = span_pos;
+    }
+    code
+}
+
+local fn bc_extend_loan_use(loan_src: Words, loan_end: Words, node: U32, use_id: U32, n_nodes: U32) -> Unit {
+    if node < TAPE_FIRST_NODE || node >= n_nodes { return; }
+    prove node >= TAPE_FIRST_NODE && node < n_nodes
+    let lid = loan_src[node];
+    if lid >= TAPE_FIRST_NODE && lid < n_nodes && use_id > loan_end[lid] {
+        loan_end[lid] = use_id;
+    }
+}
+
+local fn bc_is_moved(moved: Words, al: U32, off: U32, len: U32) -> Bool {
+    if al == 0u32 { return false; }
+    let n = moved.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_MOVE_STRIDE {
+        invariant i <= n
+        decreases n - i
+        if moved[i + BC_MOVE_ALLOCA] == al &&
+            bc_ranges_overlap(moved[i + BC_MOVE_OFF], moved[i + BC_MOVE_LEN], off, len) {
+            return true;
+        }
+        i = i + BC_MOVE_STRIDE;
+    }
+    false
+}
+
+local fn bc_clear_moved(moved: Words, al: U32, off: U32, len: U32) -> Unit {
+    if al == 0u32 { return; }
+    let n = moved.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_MOVE_STRIDE {
+        invariant i <= n
+        decreases n - i
+        if moved[i + BC_MOVE_ALLOCA] == al {
+            let m_off = moved[i + BC_MOVE_OFF];
+            let m_len = moved[i + BC_MOVE_LEN];
+            if len == 0u32 {
+                moved[i + BC_MOVE_ALLOCA] = 0u32;
+            } else if m_len != 0u32 && bc_ranges_overlap(m_off, m_len, off, len) {
+                let m_end = m_off + m_len;
+                let r_end = off + len;
+                let has_pre = off > m_off;
+                let has_suf = r_end < m_end;
+                if !has_pre && !has_suf {
+                    moved[i + BC_MOVE_ALLOCA] = 0u32;
+                } else if has_pre && !has_suf {
+                    moved[i + BC_MOVE_LEN] = off - m_off;
+                } else if !has_pre && has_suf {
+                    moved[i + BC_MOVE_OFF] = r_end;
+                    moved[i + BC_MOVE_LEN] = m_end - r_end;
+                } else {
+                    moved[i + BC_MOVE_LEN] = off - m_off;
+                    moved.push(al);
+                    moved.push(r_end);
+                    moved.push(m_end - r_end);
+                }
+            }
+        }
+        i = i + BC_MOVE_STRIDE;
+    }
+}
+
+local fn bc_has_any_moved(moved: Words) -> Bool {
+    let n = moved.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_MOVE_STRIDE {
+        invariant i <= n
+        decreases n - i
+        if moved[i + BC_MOVE_ALLOCA] != 0u32 { return true; }
+        i = i + BC_MOVE_STRIDE;
+    }
+    false
+}
+
+local fn bc_loan_already_active(active: Words, lid: U32) -> Bool {
+    let n = active.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_LOAN_STRIDE {
+        invariant i <= n
+        decreases n - i
+        if active[i + BC_LOAN_ID] == lid { return true; }
+        i = i + BC_LOAN_STRIDE;
+    }
+    false
+}
+
+local fn bc_push_moved(moved: Words, al: U32, off: U32, len: U32) -> Unit {
+    if al == 0u32 { return; }
+    prove al != 0u32
+    let n = moved.length;
+    var free_i = U32_MAX;
+    var i = 0u32;
+    while i <= n && n - i >= BC_MOVE_STRIDE {
+        invariant i <= n
+        decreases n - i
+        let ma = moved[i + BC_MOVE_ALLOCA];
+        if ma == al && moved[i + BC_MOVE_OFF] == off && moved[i + BC_MOVE_LEN] == len {
+            return;
+        }
+        if ma == 0u32 && free_i == U32_MAX {
+            free_i = i;
+        }
+        i = i + BC_MOVE_STRIDE;
+    }
+    if free_i != U32_MAX && free_i <= n && n - free_i >= BC_MOVE_STRIDE {
+        moved[free_i + BC_MOVE_ALLOCA] = al;
+        moved[free_i + BC_MOVE_OFF] = off;
+        moved[free_i + BC_MOVE_LEN] = len;
+        return;
+    }
+    moved.push(al);
+    moved.push(off);
+    moved.push(len);
+}
+
+local fn bc_can_hold_ref_ty(dty: U32, uty: U32) -> Bool {
+    returns(r => dty != uty || r)
+    dty == uty || dty == TY_U64 || dty == TY_I64 || dty == TY_USIZE64 || dty == TY_ISIZE64 ||
+        dty == TY_USIZE32 || dty == TY_ISIZE32 || dty >= 1024u32
+}
+
+local fn bc_is_loan_or_ancestor(loan_parent: Words, lid: U32, candidate: U32) -> Bool {
+    var cur = lid;
+    var steps = 0u32;
+    while cur != 0u32 && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        if cur == candidate { return true; }
+        if cur >= loan_parent.length { return false; }
+        cur = loan_parent[cur];
+        steps = steps + 1u32;
+    }
+    false
+}
+
+local fn bc_cfg_add_pred(pred_head: Words, pred_nodes: Words, dst_blk: U32, src_blk: U32) -> Unit {
+    if dst_blk >= pred_head.length || pred_nodes.length >= 2000000000u32 { return; }
+    let idx_1 = pred_nodes.length / 2u32 + 1u32;
+    prove idx_1 >= 1u32
+    pred_nodes.push(pred_head[dst_blk]);
+    pred_nodes.push(src_blk);
+    pred_head[dst_blk] = idx_1;
+}
+
+local fn bc_cfg_bit_get(cfg_live: Words, base: U32, lidx0: U32, blk: U32, blk_words: U32) -> Bool {
+    returns(r => !r || (blk_words > 0u32 && lidx0 <= 1024u32 && blk_words <= 128u32))
+    let w = blk >> 5u32;
+    if w >= blk_words || blk_words == 0u32 { return false; }
+    if lidx0 > 1024u32 || blk_words > 128u32 { return false; }
+    let off = lidx0 * blk_words + w;
+    if base > U32_MAX - off { return false; }
+    let idx = base + off;
+    if idx >= cfg_live.length { return false; }
+    (cfg_live[idx] & (1u32 << (blk & 31u32))) != 0u32
+}
+
+local fn bc_cfg_bit_set(cfg_live: Words, base: U32, lidx0: U32, blk: U32, blk_words: U32) -> Bool {
+    returns(r => !r || (blk_words > 0u32 && lidx0 <= 1024u32 && blk_words <= 128u32))
+    let w = blk >> 5u32;
+    if w >= blk_words || blk_words == 0u32 { return false; }
+    if lidx0 > 1024u32 || blk_words > 128u32 { return false; }
+    let off = lidx0 * blk_words + w;
+    if base > U32_MAX - off { return false; }
+    let idx = base + off;
+    if idx >= cfg_live.length { return false; }
+    let bit = 1u32 << (blk & 31u32);
+    let old = cfg_live[idx];
+    if (old & bit) != 0u32 { return false; }
+    cfg_live[idx] = old | bit;
+    true
+}
+
+local fn bc_cfg_mark_use(loan_src: Words, loan_parent: Words, loan_idx: Words, cfg_live: Words, node_use_blk: U64) -> Unit {
+    if cfg_live.length < 6u32 { return; }
+    let node = u32_low(node_use_blk);
+    let use_blk = u32_high(node_use_blk);
+    if node < TAPE_FIRST_NODE || node >= loan_src.length { return; }
+    let n_blks = cfg_live[0];
+    let blk_words = cfg_live[1];
+    let n_loans = cfg_live[2];
+    let in_base = cfg_live[3];
+    if use_blk >= n_blks || blk_words == 0u32 { return; }
+    var cur = loan_src[node];
+    var steps = 0u32;
+    while cur >= TAPE_FIRST_NODE && cur < loan_idx.length && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        let l1 = loan_idx[cur];
+        if l1 > 0u32 && l1 <= n_loans {
+            let lidx0 = l1 - 1u32;
+            if 6u32 + lidx0 < cfg_live.length && cfg_live[6u32 + lidx0] != use_blk {
+                let _ = bc_cfg_bit_set(cfg_live, in_base, lidx0, use_blk, blk_words);
+            }
+        }
+        if cur >= loan_parent.length { break; }
+        cur = loan_parent[cur];
+        steps = steps + 1u32;
+    }
+}
+
+local fn bc_cfg_mark_exit_use(loan_src: Words, loan_parent: Words, loan_idx: Words, cfg_live: Words, node_use_blk: U64) -> Unit {
+    if cfg_live.length < 6u32 { return; }
+    let node = u32_low(node_use_blk);
+    let use_blk = u32_high(node_use_blk);
+    if node < TAPE_FIRST_NODE || node >= loan_src.length { return; }
+    let n_blks = cfg_live[0];
+    let blk_words = cfg_live[1];
+    let n_loans = cfg_live[2];
+    let in_base = cfg_live[3];
+    let out_base = cfg_live[4];
+    if use_blk >= n_blks || blk_words == 0u32 { return; }
+    var cur = loan_src[node];
+    var steps = 0u32;
+    while cur >= TAPE_FIRST_NODE && cur < loan_idx.length && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        let l1 = loan_idx[cur];
+        if l1 > 0u32 && l1 <= n_loans {
+            let lidx0 = l1 - 1u32;
+            let _ = bc_cfg_bit_set(cfg_live, out_base, lidx0, use_blk, blk_words);
+            if 6u32 + lidx0 < cfg_live.length && cfg_live[6u32 + lidx0] != use_blk {
+                let _ = bc_cfg_bit_set(cfg_live, in_base, lidx0, use_blk, blk_words);
+            }
+        }
+        if cur >= loan_parent.length { break; }
+        cur = loan_parent[cur];
+        steps = steps + 1u32;
+    }
+}
+
+local fn bc_cfg_propagate_liveness(cfg_live: Words, pred_head: Words, pred_nodes: Words) -> Unit {
+    if cfg_live.length < 6u32 { return; }
+    let n_blks = cfg_live[0];
+    let blk_words = cfg_live[1];
+    let n_loans = cfg_live[2];
+    let in_base = cfg_live[3];
+    let out_base = cfg_live[4];
+    if n_blks == 0u32 || blk_words == 0u32 || n_loans == 0u32 { return; }
+    if n_loans > 1024u32 || blk_words > 128u32 { return; }
+    let max_pn = pred_nodes.length / 2u32;
+    let wl_buf: Array<U32> = [];
+    let wl = &wl_buf;
+    var l = 0u32;
+    while l < n_loans {
+        invariant l <= n_loans
+        decreases n_loans - l
+        let def_blk = if 6u32 + l < cfg_live.length { cfg_live[6u32 + l] } else { U32_MAX };
+        wl.truncate(0u32);
+        var w = 0u32;
+        while w < blk_words {
+            invariant w <= blk_words
+            decreases blk_words - w
+            let off = l * blk_words + w;
+            if in_base <= U32_MAX - off && in_base + off < cfg_live.length {
+                var bits = cfg_live[in_base + off];
+                var bit_i = 0u32;
+                while bits != 0u32 && bit_i < 32u32 {
+                    invariant bit_i <= 32u32
+                    decreases 32u32 - bit_i
+                    if (bits & 1u32) != 0u32 {
+                        let b = (w << 5u32) + bit_i;
+                        if b < n_blks { wl.push(b); }
+                    }
+                    bits = bits >> 1u32;
+                    bit_i = bit_i + 1u32;
+                }
+            }
+            w = w + 1u32;
+        }
+        var whead = 0u32;
+        var pops_left = n_blks;
+        while whead < wl.length && pops_left > 0u32 {
+            invariant pops_left <= n_blks
+            decreases pops_left
+            let b = wl[whead];
+            whead = whead + 1u32;
+            pops_left = pops_left - 1u32;
+            if b < pred_head.length {
+                var pe = pred_head[b];
+                var psteps = max_pn;
+                while pe != 0u32 && psteps > 0u32 {
+                    decreases psteps
+                    psteps = psteps - 1u32;
+                    if pe > max_pn { break; }
+                    let pb = (pe - 1u32) * 2u32;
+                    if pb + 1u32 >= pred_nodes.length { break; }
+                    let pred = pred_nodes[pb + 1u32];
+                    if pred < n_blks {
+                        let _ = bc_cfg_bit_set(cfg_live, out_base, l, pred, blk_words);
+                        if pred != def_blk && bc_cfg_bit_set(cfg_live, in_base, l, pred, blk_words) {
+                            wl.push(pred);
+                        }
+                    }
+                    pe = pred_nodes[pb];
+                }
+            }
+        }
+        l = l + 1u32;
+    }
+}
+
+local fn bc_cfg_loan_blk_state(cfg_live: Words, loan_idx: Words, lid: U32, cur_blk: U32) -> U32 {
+    returns(r => r <= 3u32)
+    if cfg_live.length < 6u32 { return 3u32; }
+    if lid < TAPE_FIRST_NODE || lid >= loan_idx.length { return 3u32; }
+    let n_blks = cfg_live[0];
+    let blk_words = cfg_live[1];
+    let n_loans = cfg_live[2];
+    let in_base = cfg_live[3];
+    let out_base = cfg_live[4];
+    let l1 = loan_idx[lid];
+    if l1 == 0u32 || l1 > n_loans || cur_blk >= n_blks { return 3u32; }
+    let lidx0 = l1 - 1u32;
+    let def_blk = if 6u32 + lidx0 < cfg_live.length { cfg_live[6u32 + lidx0] } else { U32_MAX };
+    if cur_blk != def_blk && !bc_cfg_bit_get(cfg_live, in_base, lidx0, cur_blk, blk_words) {
+        return 0u32;
+    }
+    if bc_cfg_bit_get(cfg_live, out_base, lidx0, cur_blk, blk_words) {
+        return 2u32;
+    }
+    1u32
+}
+
+local fn bc_refresh_active_blk_state(active: Words, cfg_live: Words, loan_idx: Words, cur_blk: U32) -> Unit {
+    if cfg_live.length < 6u32 { return; }
+    let n = active.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_LOAN_STRIDE {
+        invariant i <= n
+        decreases n - i
+        let lid = active[i + BC_LOAN_ID];
+        active[i + BC_LOAN_BLK_STATE] = bc_cfg_loan_blk_state(cfg_live, loan_idx, lid, cur_blk);
+        i = i + BC_LOAN_STRIDE;
+    }
+}
+
+local fn bc_block_exits_without_loan(
+    tape: &InstructionTape,
+    loan_src: Words,
+    loan_parent: Words,
+    cur_act: U64,
+    end_flags: U64
+) -> Bool {
+    let cur_id = u32_low(cur_act);
+    let act_lid = u32_high(cur_act);
+    let act_end = u32_low(end_flags);
+    let live_out_dead = u32_high(end_flags) != 0u32;
+    let n_nodes = tape.len();
+    if cur_id >= n_nodes { return live_out_dead; }
+    var k = cur_id + 1u32;
+    while k < n_nodes {
+        invariant k <= n_nodes
+        decreases n_nodes - k
+        let kop = (&tape.items[k]).kind.raw();
+        if kop == OP_TRAP || kop == OP_UNREACHABLE { return true; }
+        if kop == OP_RETURN {
+            let rv = (&tape.items[k]).prop_1;
+            if rv >= TAPE_FIRST_NODE && rv < loan_src.length &&
+                bc_is_loan_or_ancestor(loan_parent, loan_src[rv], act_lid) {
+                return false;
+            }
+            return true;
+        }
+        if kop == OP_EDGE {
+            var mv = (&tape.items[k]).prop_3;
+            var mrem = 64u32;
+            while mrem > 0u32 && mv >= TAPE_FIRST_NODE && mv < n_nodes {
+                decreases mrem
+                let mv_v = (&tape.items[mv]).prop_1;
+                if mv_v >= TAPE_FIRST_NODE && mv_v < loan_src.length &&
+                    bc_is_loan_or_ancestor(loan_parent, loan_src[mv_v], act_lid) {
+                    return false;
+                }
+                mv = (&tape.items[mv]).prop_2;
+                mrem = mrem - 1u32;
+            }
+            if live_out_dead { return true; }
+            let dst = (&tape.items[k]).prop_2;
+            if dst > k && dst < n_nodes && act_end < dst {
+                return true;
+            }
+            return false;
+        }
+        if kop == OP_BRANCH {
+            let cond = (&tape.items[k]).prop_1;
+            if cond >= TAPE_FIRST_NODE && cond < loan_src.length &&
+                bc_is_loan_or_ancestor(loan_parent, loan_src[cond], act_lid) {
+                return false;
+            }
+            return live_out_dead;
+        }
+        if kop == OP_BLOCK { return live_out_dead; }
+        if kop != OP_TOMBSTONE && kop != OP_DEBUG && kop != OP_BINDING {
+            let mask = native_licm_reloc_mask_it(tape, k);
+            var f = 1u32;
+            while f <= 6u32 {
+                invariant f >= 1u32 && f <= 7u32
+                decreases 7u32 - f
+                if (mask & (1u32 << f)) != 0u32 {
+                    let v = tape.node_get_prop(NodeId::NodeId(k), f);
+                    if v >= TAPE_FIRST_NODE && v < loan_src.length &&
+                        bc_is_loan_or_ancestor(loan_parent, loan_src[v], act_lid) {
+                        return false;
+                    }
+                }
+                f = f + 1u32;
+            }
+            if kop == OP_CALL || kop == OP_RUNTIME_CALL || packed_mem_op(kop) || native_effect_arg_link_op(kop) || kop == OP_VEC_SELECT {
+                var link = (&tape.items[k]).prop_2;
+                var rem = 32u32;
+                while rem > 0u32 && link >= TAPE_FIRST_NODE && link < n_nodes && (&tape.items[link]).kind.raw() == OP_ARG_LINK {
+                    decreases rem
+                    let av = (&tape.items[link]).prop_1;
+                    if av >= TAPE_FIRST_NODE && av < loan_src.length &&
+                        bc_is_loan_or_ancestor(loan_parent, loan_src[av], act_lid) {
+                        return false;
+                    }
+                    link = (&tape.items[link]).prop_2;
+                    rem = rem - 1u32;
+                }
+            }
+            if kop == OP_BORROW_USE || kop == OP_BORROW_END ||
+                (kop == OP_BORROW_LOAN && ((&tape.items[k]).prop_2 & BORROW_FLAG_RAW) == 0u32 &&
+                 ((&tape.items[k]).prop_2 & BORROW_FLAG_REBORROW) != 0u32) {
+                let bp = (&tape.items[k]).prop_1;
+                if bp >= TAPE_FIRST_NODE && bp < loan_src.length &&
+                    bc_is_loan_or_ancestor(loan_parent, loan_src[bp], act_lid) {
+                    return false;
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+    live_out_dead
+}
+
+local fn bc_check_active_conflict(
+    tape: &InstructionTape,
+    active: Words,
+    loan_src: Words,
+    loan_parent: Words,
+    cur_al_off: U64,
+    len_mut_allow: U64
+) -> U32 {
+    let cur_id = u32_low(cur_al_off);
+    let al = u32_high(cur_al_off);
+    let off = u32_low(len_mut_allow) >> 16u32;
+    let len = u32_low(len_mut_allow) & 65535u32;
+    let want_mut = (u32_high(len_mut_allow) & U32_SIGN_BIT) != 0u32;
+    let allow_loan = u32_high(len_mut_allow) & (U32_SIGN_BIT - 1u32);
+    if al == 0u32 { return BORROW_ERR_NONE; }
+    let n = active.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_LOAN_STRIDE {
+        invariant i <= n
+        decreases n - i
+        let blk_st = active[i + BC_LOAN_BLK_STATE];
+        let end_id = active[i + BC_LOAN_END];
+        let start_id = active[i + BC_LOAN_ID];
+        let live_here = blk_st != 0u32 && (blk_st == 2u32 || (end_id >= cur_id && (blk_st == 1u32 || start_id <= cur_id)));
+        if live_here && active[i + BC_LOAN_ALLOCA] == al {
+            let act_lid = start_id;
+            if !bc_is_loan_or_ancestor(loan_parent, allow_loan, act_lid) &&
+                bc_ranges_overlap(active[i + BC_LOAN_OFF], active[i + BC_LOAN_LEN], off, len) {
+                let act_mut = (active[i + BC_LOAN_FLAGS] & BORROW_FLAG_MUT) != 0u32;
+                let exits_dead = if blk_st == 2u32 {
+                    false
+                } else {
+                    bc_block_exits_without_loan(
+                        tape,
+                        loan_src,
+                        loan_parent,
+                        u32_pair(cur_id, act_lid),
+                        u32_pair(end_id, if blk_st == 1u32 { 1u32 } else { 0u32 })
+                    )
+                };
+                if (want_mut || act_mut) && !exits_dead {
+                    if want_mut { return BORROW_ERR_MUT_CONFLICT; }
+                    return BORROW_ERR_SHARED_CONFLICT;
+                }
+            }
+        }
+        i = i + BC_LOAN_STRIDE;
+    }
+    BORROW_ERR_NONE
+}
+
+local fn bc_any_active_loan(
+    tape: &InstructionTape,
+    active: Words,
+    loan_src: Words,
+    loan_parent: Words,
+    cur_al_off: U64,
+    len_allow: U64
+) -> Bool {
+    let cur_id = u32_low(cur_al_off);
+    let al = u32_high(cur_al_off);
+    let off = u32_low(len_allow) >> 16u32;
+    let len = u32_low(len_allow) & 65535u32;
+    let allow_loan = u32_high(len_allow);
+    if al == 0u32 { return false; }
+    let n = active.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_LOAN_STRIDE {
+        invariant i <= n
+        decreases n - i
+        let blk_st = active[i + BC_LOAN_BLK_STATE];
+        let act_lid = active[i + BC_LOAN_ID];
+        let end_id = active[i + BC_LOAN_END];
+        let live_here = blk_st != 0u32 && (blk_st == 2u32 || (end_id >= cur_id && (blk_st == 1u32 || act_lid <= cur_id)));
+        if live_here &&
+            active[i + BC_LOAN_ALLOCA] == al &&
+            !bc_is_loan_or_ancestor(loan_parent, allow_loan, act_lid) &&
+            bc_ranges_overlap(active[i + BC_LOAN_OFF], active[i + BC_LOAN_LEN], off, len) {
+            let exits_dead = if blk_st == 2u32 {
+                false
+            } else {
+                bc_block_exits_without_loan(
+                    tape,
+                    loan_src,
+                    loan_parent,
+                    u32_pair(cur_id, act_lid),
+                    u32_pair(end_id, if blk_st == 1u32 { 1u32 } else { 0u32 })
+                )
+            };
+            if !exits_dead { return true; }
+        }
+        i = i + BC_LOAN_STRIDE;
+    }
+    false
+}
+
+local fn bc_blk_has_moved(blk_head: Words, blk_nodes: Words, blk: U32, al: U32, off: U32, len: U32) -> Bool {
+    if blk >= blk_head.length { return false; }
+    let max_n = blk_nodes.length / 4u32;
+    var cn = blk_head[blk];
+    var csteps = max_n;
+    while cn != 0u32 && csteps > 0u32 {
+        decreases csteps
+        csteps = csteps - 1u32;
+        if cn > max_n { break; }
+        let nb = (cn - 1u32) * 4u32;
+        if blk_nodes[nb + 1u32] == al && blk_nodes[nb + 2u32] == off && blk_nodes[nb + 3u32] == len {
+            return true;
+        }
+        cn = blk_nodes[nb];
+    }
+    false
+}
+
+local fn bc_record_blk_moved(blk_reach: Words, blk_head: Words, blk_nodes: Words, blk: U32, moved: Words) -> Unit {
+    if blk >= blk_reach.length || blk >= blk_head.length { return; }
+    blk_reach[blk] = 1u32;
+    let n_ent = moved.length / BC_MOVE_STRIDE;
+    var i = 0u32;
+    while i < n_ent {
+        invariant i <= n_ent
+        decreases n_ent - i
+        let mi = i * BC_MOVE_STRIDE;
+        let al = moved[mi + BC_MOVE_ALLOCA];
+        if al != 0u32 {
+            let moff = moved[mi + BC_MOVE_OFF];
+            let mlen = moved[mi + BC_MOVE_LEN];
+            if !bc_blk_has_moved(blk_head, blk_nodes, blk, al, moff, mlen) {
+                let idx_n = blk_nodes.length / 4u32 + 1u32;
+                blk_nodes.push(blk_head[blk]);
+                blk_nodes.push(al);
+                blk_nodes.push(moff);
+                blk_nodes.push(mlen);
+                blk_head[blk] = idx_n;
+            }
+        }
+        i = i + 1u32;
+    }
+}
+
+local fn bc_blk_has_loan(blk_lhead: Words, blk_lnodes: Words, blk: U32, lid: U32) -> Bool {
+    if blk >= blk_lhead.length { return false; }
+    let max_n = blk_lnodes.length / 2u32;
+    var ln = blk_lhead[blk];
+    var lsteps = max_n;
+    while ln != 0u32 && lsteps > 0u32 {
+        decreases lsteps
+        lsteps = lsteps - 1u32;
+        if ln > max_n { break; }
+        let lb = (ln - 1u32) * 2u32;
+        if blk_lnodes[lb + 1u32] == lid { return true; }
+        ln = blk_lnodes[lb];
+    }
+    false
+}
+
+local fn bc_record_blk_loans(blk_lhead: Words, blk_lnodes: Words, blk: U32, active: Words, cur_id: U32) -> Unit {
+    if blk >= blk_lhead.length { return; }
+    let n = active.length;
+    var i = 0u32;
+    while i <= n && n - i >= BC_LOAN_STRIDE {
+        invariant i <= n
+        decreases n - i
+        let lid = active[i + BC_LOAN_ID];
+        let end_id = active[i + BC_LOAN_END];
+        let blk_st = active[i + BC_LOAN_BLK_STATE];
+        if lid != 0u32 && (blk_st == 2u32 || (blk_st == 3u32 && end_id >= cur_id)) && !bc_blk_has_loan(blk_lhead, blk_lnodes, blk, lid) {
+            let idx_n = blk_lnodes.length / 2u32 + 1u32;
+            blk_lnodes.push(blk_lhead[blk]);
+            blk_lnodes.push(lid);
+            blk_lhead[blk] = idx_n;
+        }
+        i = i + BC_LOAN_STRIDE;
+    }
+}
+
+local fn bc_prune_backedge_loans(active: Words, cur_id: U32) -> U32 {
+    let n = active.length;
+    var rd = 0u32;
+    var wr = 0u32;
+    while rd <= n && n - rd >= BC_LOAN_STRIDE {
+        invariant rd <= n && wr <= rd
+        decreases n - rd
+        let lid = active[rd + BC_LOAN_ID];
+        let end_id = active[rd + BC_LOAN_END];
+        let blk_st = active[rd + BC_LOAN_BLK_STATE];
+        let keep = lid != 0u32 && (blk_st == 2u32 || ((blk_st == 1u32 || blk_st == 3u32) && end_id >= cur_id));
+        if keep {
+            if wr != rd {
+                active[wr + BC_LOAN_ID] = lid;
+                active[wr + BC_LOAN_ALLOCA] = active[rd + BC_LOAN_ALLOCA];
+                active[wr + BC_LOAN_OFF] = active[rd + BC_LOAN_OFF];
+                active[wr + BC_LOAN_LEN] = active[rd + BC_LOAN_LEN];
+                active[wr + BC_LOAN_FLAGS] = active[rd + BC_LOAN_FLAGS];
+                active[wr + BC_LOAN_END] = end_id;
+                active[wr + BC_LOAN_BLK_STATE] = blk_st;
+            }
+            wr = wr + BC_LOAN_STRIDE;
+        }
+        rd = rd + BC_LOAN_STRIDE;
+    }
+    active.truncate(wr);
+    wr
+}
+
+// Verify a single SSA tape containing `OP_BORROW_*` opcodes.
+// Returns `BORROW_ERR_NONE` (0) on success, or `BORROW_ERR_*` with `err_out = [code, span_pos]`.
+fn borrow_check_function(tape: &InstructionTape, result_id: U32, err_out: Words) -> U32 {
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return BORROW_ERR_NONE; }
+
+    var has_borrow = false;
+    var uty = TY_U64;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let sop = (&tape.items[id]).kind.raw();
+        if sop == OP_BORROW_LOAN || sop == OP_STACK_ALLOCA {
+            uty = (&tape.items[id]).item_type.raw();
+        }
+        if dewir_borrow_op(sop) {
+            has_borrow = true;
+            if sop == OP_BORROW_LOAN { break; }
+        }
+        id = id + 1u32;
+    }
+    if !has_borrow { return BORROW_ERR_NONE; }
+
+    let root_al_buf: Array<U32> = [];
+    let place_off_buf: Array<U32> = [];
+    let loan_src_buf: Array<U32> = [];
+    let loan_end_buf: Array<U32> = [];
+    let loan_parent_buf: Array<U32> = [];
+    let slot_loan_buf: Array<U32> = [];
+    let slot_local_ref_buf: Array<U32> = [];
+    let slot_local_ref_off_buf: Array<U32> = [];
+    let is_param_ptr_buf: Array<U32> = [];
+    let root_al = &root_al_buf;
+    let place_off = &place_off_buf;
+    let loan_src = &loan_src_buf;
+    let loan_end = &loan_end_buf;
+    let loan_parent = &loan_parent_buf;
+    let slot_loan = &slot_loan_buf;
+    let slot_local_ref = &slot_local_ref_buf;
+    let slot_local_ref_off = &slot_local_ref_off_buf;
+    let is_param_ptr = &is_param_ptr_buf;
+    let _ = append_zero_words(root_al, n_nodes);
+    let _ = append_zero_words(place_off, n_nodes);
+    let _ = append_zero_words(loan_src, n_nodes);
+    let _ = append_zero_words(loan_end, n_nodes);
+    let _ = append_zero_words(loan_parent, n_nodes);
+    let _ = append_zero_words(slot_loan, n_nodes);
+    let _ = append_zero_words(slot_local_ref, n_nodes);
+    let _ = append_zero_words(slot_local_ref_off, n_nodes);
+    let _ = append_zero_words(is_param_ptr, n_nodes);
+
+    // Pass 1: Place provenance, local ref-slot propagation & local-alloca escape detection
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        let p1 = (&tape.items[id]).prop_1;
+        let p2 = (&tape.items[id]).prop_2;
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            is_param_ptr[id] = 1u32;
+        } else if op == OP_STACK_ALLOCA {
+            root_al[id] = id;
+            place_off[id] = 0u32;
+        } else if op == OP_MEM_STORE {
+            let p2_lid = if p2 >= TAPE_FIRST_NODE && p2 < id {
+                let l2 = loan_src[p2];
+                if l2 != 0u32 && root_al[l2] != 0u32 { l2 } else { slot_local_ref[p2] }
+            } else { 0u32 };
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                if root_al[p1] == p1 && place_off[p1] == 0u32 {
+                    slot_loan[p1] = if p2 >= TAPE_FIRST_NODE && p2 < id { loan_src[p2] } else { 0u32 };
+                    if p2 >= TAPE_FIRST_NODE && p2 < id && p2_lid == 0u32 &&
+                        slot_local_ref[p2] == 0u32 && root_al[p2] == 0u32 && is_param_ptr[p2] == 1u32 {
+                        is_param_ptr[p1] = 2u32;
+                    } else if p2_lid != 0u32 {
+                        is_param_ptr[p1] = 0u32;
+                    }
+                }
+                if p2_lid != 0u32 {
+                    if root_al[p1] != 0u32 {
+                        let dst_al = root_al[p1];
+                        let st_off = place_off[p1];
+                        is_param_ptr[dst_al] = 0u32;
+                        if slot_local_ref[dst_al] == 0u32 {
+                            slot_local_ref[dst_al] = p2_lid;
+                            slot_local_ref_off[dst_al] = st_off;
+                        } else if slot_local_ref_off[dst_al] != st_off {
+                            slot_local_ref_off[dst_al] = U32_MAX;
+                        }
+                    } else if is_param_ptr[p1] == 1u32 {
+                        // Storing a reference to a local alloca into sret or an `&mut` out-param!
+                        return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[p2_lid]).prop_3);
+                    }
+                }
+            }
+        } else if op == OP_MEM_BULK && (p1 == 0u32 || p1 == 1u32) {
+            if p2 >= TAPE_FIRST_NODE && p2 < id && (&tape.items[p2]).kind.raw() == OP_ARG_LINK {
+                let dst = (&tape.items[p2]).prop_1;
+                let l2 = (&tape.items[p2]).prop_2;
+                if l2 >= TAPE_FIRST_NODE && l2 < id && (&tape.items[l2]).kind.raw() == OP_ARG_LINK {
+                    let src = (&tape.items[l2]).prop_1;
+                    let l3 = (&tape.items[l2]).prop_2;
+                    let copy_len = if l3 >= TAPE_FIRST_NODE && l3 < id && (&tape.items[l3]).kind.raw() == OP_ARG_LINK {
+                        let len_node = (&tape.items[l3]).prop_1;
+                        if len_node >= TAPE_FIRST_NODE && len_node < id &&
+                            (&tape.items[len_node]).kind.raw() == OP_CONST &&
+                            (&tape.items[len_node]).prop_2 == 0u32 {
+                            (&tape.items[len_node]).prop_1
+                        } else { 0u32 }
+                    } else { 0u32 };
+                    let s_al = if src >= TAPE_FIRST_NODE && src < id { root_al[src] } else { 0u32 };
+                    let raw_src_lid = if s_al != 0u32 && s_al < n_nodes {
+                        slot_local_ref[s_al]
+                    } else { 0u32 };
+                    let raw_ref_off = if s_al != 0u32 && s_al < n_nodes {
+                        slot_local_ref_off[s_al]
+                    } else { U32_MAX };
+                    let ptr_sz = if uty == TY_USIZE64 || uty == TY_U64 { 8u32 } else { 4u32 };
+                    let src_lid = if raw_src_lid != 0u32 && s_al != 0u32 && s_al < n_nodes &&
+                        raw_ref_off != U32_MAX && copy_len > 0u32 {
+                        let src_off = place_off[src];
+                        if bc_ranges_overlap(raw_ref_off, ptr_sz, src_off, copy_len) { raw_src_lid } else { 0u32 }
+                    } else {
+                        raw_src_lid
+                    };
+                    if src_lid == 0u32 && src >= TAPE_FIRST_NODE && src < id && is_param_ptr[src] != 0u32 &&
+                        dst >= TAPE_FIRST_NODE && dst < id && root_al[dst] == dst && place_off[dst] == 0u32 {
+                        is_param_ptr[dst] = 2u32;
+                    }
+                    if src_lid != 0u32 && dst >= TAPE_FIRST_NODE && dst < id {
+                        if root_al[dst] != 0u32 {
+                            let dst_al = root_al[dst];
+                            let src_off = place_off[src];
+                            is_param_ptr[dst_al] = 0u32;
+                            let eff_off = if raw_ref_off != U32_MAX && raw_ref_off >= src_off &&
+                                raw_ref_off - src_off < copy_len &&
+                                raw_ref_off - src_off <= U32_MAX - place_off[dst] {
+                                place_off[dst] + (raw_ref_off - src_off)
+                            } else {
+                                U32_MAX
+                            };
+                            if slot_local_ref[dst_al] == 0u32 {
+                                slot_local_ref[dst_al] = src_lid;
+                                slot_local_ref_off[dst_al] = eff_off;
+                            } else if slot_local_ref_off[dst_al] != eff_off {
+                                slot_local_ref_off[dst_al] = U32_MAX;
+                            }
+                        } else if is_param_ptr[dst] == 1u32 {
+                            return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[src_lid]).prop_3);
+                        }
+                    }
+                }
+            }
+        } else if op == OP_OBJECT_STORE {
+            if p1 >= TAPE_FIRST_NODE && p1 < id && p2 >= TAPE_FIRST_NODE && p2 < id {
+                let l2 = loan_src[p2];
+                let esc_l = if l2 != 0u32 && root_al[l2] != 0u32 { l2 } else { slot_local_ref[p2] };
+                if esc_l != 0u32 {
+                    slot_local_ref[p1] = esc_l;
+                    slot_local_ref_off[p1] = U32_MAX;
+                }
+            }
+        } else if op == OP_MEM_LOAD {
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                if root_al[p1] == p1 && place_off[p1] == 0u32 {
+                    if is_param_ptr[p1] == 2u32 {
+                        is_param_ptr[id] = 1u32;
+                        root_al[id] = 0u32;
+                        if slot_loan[p1] != 0u32 && root_al[slot_loan[p1]] == 0u32 {
+                            loan_src[id] = slot_loan[p1];
+                        }
+                    } else if slot_loan[p1] != 0u32 {
+                        let sl = slot_loan[p1];
+                        loan_src[id] = sl;
+                        root_al[id] = root_al[sl];
+                        place_off[id] = place_off[sl];
+                    }
+                } else if root_al[p1] != 0u32 && is_param_ptr[root_al[p1]] == 2u32 && slot_local_ref[root_al[p1]] == 0u32 {
+                    is_param_ptr[id] = 1u32;
+                    root_al[id] = 0u32;
+                }
+                if is_param_ptr[p1] != 0u32 {
+                    is_param_ptr[id] = 1u32;
+                    root_al[id] = 0u32;
+                }
+                let load_ty = (&tape.items[id]).item_type.raw();
+                if root_al[p1] != 0u32 && slot_local_ref[root_al[p1]] != 0u32 && bc_can_hold_ref_ty(load_ty, uty) {
+                    let s_al = root_al[p1];
+                    let s_off = slot_local_ref_off[s_al];
+                    let load_off = place_off[p1];
+                    if s_off == U32_MAX || s_off == load_off {
+                        slot_local_ref[id] = slot_local_ref[s_al];
+                        slot_local_ref_off[id] = U32_MAX;
+                    }
+                }
+            }
+        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_FAT_PTR_DATA || op == OP_U32_LOW || op == OP_U32_HIGH {
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                root_al[id] = root_al[p1];
+                place_off[id] = place_off[p1];
+                loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
+                slot_local_ref_off[id] = slot_local_ref_off[p1];
+                if is_param_ptr[p1] == 1u32 { is_param_ptr[id] = 1u32; }
+            }
+        } else if op == OP_U32_PAIR {
+            if p1 >= TAPE_FIRST_NODE && p1 < id && (loan_src[p1] != 0u32 || slot_local_ref[p1] != 0u32) {
+                root_al[id] = root_al[p1];
+                place_off[id] = place_off[p1];
+                loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
+                slot_local_ref_off[id] = slot_local_ref_off[p1];
+            } else if p2 >= TAPE_FIRST_NODE && p2 < id && (loan_src[p2] != 0u32 || slot_local_ref[p2] != 0u32) {
+                root_al[id] = root_al[p2];
+                place_off[id] = place_off[p2];
+                loan_src[id] = loan_src[p2];
+                slot_local_ref[id] = slot_local_ref[p2];
+                slot_local_ref_off[id] = slot_local_ref_off[p2];
+            }
+            if (p1 >= TAPE_FIRST_NODE && p1 < id && is_param_ptr[p1] == 1u32) ||
+                (p2 >= TAPE_FIRST_NODE && p2 < id && is_param_ptr[p2] == 1u32) {
+                is_param_ptr[id] = 1u32;
+            }
+        } else if op == OP_FAT_PTR_MAKE {
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                root_al[id] = root_al[p1];
+                place_off[id] = place_off[p1];
+                loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
+                slot_local_ref_off[id] = slot_local_ref_off[p1];
+                if is_param_ptr[p1] == 1u32 { is_param_ptr[id] = 1u32; }
+            }
+        } else if op == OP_I64_ADD || op == OP_I32_ADD {
+            if p1 >= TAPE_FIRST_NODE && p1 < id {
+                if root_al[p1] != 0u32 {
+                    root_al[id] = root_al[p1];
+                    loan_src[id] = loan_src[p1];
+                    if p2 >= TAPE_FIRST_NODE && p2 < id && (&tape.items[p2]).kind.raw() == OP_CONST {
+                        place_off[id] = place_off[p1] + (&tape.items[p2]).prop_1;
+                    } else {
+                        place_off[id] = place_off[p1];
+                    }
+                } else if is_param_ptr[p1] == 1u32 {
+                    is_param_ptr[id] = 1u32;
+                }
+            }
+        } else if op == OP_BORROW_LOAN {
+            if (p2 & BORROW_FLAG_RAW) != 0u32 {
+                // Raw-pointer reborrow (`&*raw_ptr` / `&mut *raw_ptr` in `unsafe`):
+                // unbounded/caller provenance; does not participate in NLL loan conflicts or local-escape checks.
+                root_al[id] = 0u32;
+                place_off[id] = 0u32;
+                loan_src[id] = 0u32;
+                is_param_ptr[id] = 1u32;
+            } else {
+                let fl_off = p2 >> BORROW_OFF_SHIFT;
+                if p1 >= TAPE_FIRST_NODE && p1 < id {
+                    if is_param_ptr[p1] == 1u32 && slot_local_ref[p1] == 0u32 {
+                        root_al[id] = 0u32;
+                        place_off[id] = 0u32;
+                        is_param_ptr[id] = 1u32;
+                    } else {
+                        root_al[id] = root_al[p1];
+                        place_off[id] = place_off[p1] + fl_off;
+                    }
+                }
+                loan_src[id] = id;
+                loan_end[id] = id;
+                if (p2 & BORROW_FLAG_REBORROW) != 0u32 && p1 >= TAPE_FIRST_NODE && p1 < id {
+                    loan_parent[id] = loan_src[p1];
+                }
+            }
+        } else if op == OP_SELECT {
+            let a_ok = p1 >= TAPE_FIRST_NODE && p1 < id;
+            let b_ok = p2 >= TAPE_FIRST_NODE && p2 < id;
+            if a_ok && (root_al[p1] != 0u32 || slot_local_ref[p1] != 0u32) {
+                root_al[id] = root_al[p1];
+                place_off[id] = place_off[p1];
+                loan_src[id] = loan_src[p1];
+                slot_local_ref[id] = slot_local_ref[p1];
+                slot_local_ref_off[id] = slot_local_ref_off[p1];
+            } else if b_ok && (root_al[p2] != 0u32 || slot_local_ref[p2] != 0u32) {
+                root_al[id] = root_al[p2];
+                place_off[id] = place_off[p2];
+                loan_src[id] = loan_src[p2];
+                slot_local_ref[id] = slot_local_ref[p2];
+                slot_local_ref_off[id] = slot_local_ref_off[p2];
+            } else if (a_ok && is_param_ptr[p1] == 1u32) || (b_ok && is_param_ptr[p2] == 1u32) {
+                is_param_ptr[id] = 1u32;
+            }
+        } else if op == OP_RETURN {
+            let rv = if p1 >= TAPE_FIRST_NODE && p1 < id { p1 } else { 0u32 };
+            if rv != 0u32 {
+                let esc_l = if loan_src[rv] != 0u32 && root_al[rv] != 0u32 { loan_src[rv] }
+                    else if slot_local_ref[rv] != 0u32 { slot_local_ref[rv] }
+                    else if root_al[rv] != 0u32 { slot_local_ref[root_al[rv]] }
+                    else { 0u32 };
+                if esc_l != 0u32 {
+                    return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[esc_l]).prop_3);
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    if result_id >= TAPE_FIRST_NODE && result_id < n_nodes {
+        let esc_r = if loan_src[result_id] != 0u32 && root_al[result_id] != 0u32 { loan_src[result_id] }
+            else if slot_local_ref[result_id] != 0u32 { slot_local_ref[result_id] }
+            else if root_al[result_id] != 0u32 { slot_local_ref[root_al[result_id]] }
+            else { 0u32 };
+        if esc_r != 0u32 {
+            return bc_record_err(err_out, BORROW_ERR_ESCAPE_LOCAL, (&tape.items[esc_r]).prop_3);
+        }
+    }
+
+    // Build compact CFG block map & safe-loan index for O(B + E) backward NLL liveness.
+    let blk_id_of_buf: Array<U32> = [];
+    let loan_idx_buf: Array<U32> = [];
+    let pred_head_buf: Array<U32> = [];
+    let pred_nodes_buf: Array<U32> = [];
+    let cfg_live_buf: Array<U32> = [];
+    let blk_id_of = &blk_id_of_buf;
+    let loan_idx = &loan_idx_buf;
+    let pred_head = &pred_head_buf;
+    let pred_nodes = &pred_nodes_buf;
+    let cfg_live = &cfg_live_buf;
+    let _ = append_zero_words(blk_id_of, n_nodes);
+    let _ = append_zero_words(loan_idx, n_nodes);
+    var n_blks = 1u32;
+    var n_loans = 0u32;
+    var has_match_table = false;
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_BLOCK && id > TAPE_FIRST_NODE {
+            if n_blks < U32_MAX { n_blks = n_blks + 1u32; }
+        }
+        let b_cur = n_blks - 1u32;
+        blk_id_of[id] = b_cur;
+        if op == OP_MATCH_TABLE {
+            has_match_table = true;
+        } else if op == OP_BORROW_LOAN && ((&tape.items[id]).prop_2 & BORROW_FLAG_RAW) == 0u32 {
+            if n_loans < U32_MAX { n_loans = n_loans + 1u32; }
+            loan_idx[id] = n_loans;
+        }
+        id = id + 1u32;
+    }
+
+    let blk_words = if n_blks <= 4096u32 { (n_blks + 31u32) / 32u32 } else { 0u32 };
+    let use_cfg_live = !has_match_table && n_blks > 1u32 && n_loans > 0u32 &&
+        n_blks <= 4096u32 && n_loans <= 1024u32 &&
+        blk_words > 0u32 && blk_words <= 128u32 && n_loans * blk_words <= 65536u32;
+    if use_cfg_live {
+        let bits_words = n_loans * blk_words;
+        let in_base = 6u32 + n_loans;
+        let out_base = in_base + bits_words;
+        let total_cfg = out_base + bits_words;
+        let _ = append_zero_words(cfg_live, total_cfg);
+        let _ = append_zero_words(pred_head, n_blks);
+        cfg_live[0] = n_blks;
+        cfg_live[1] = blk_words;
+        cfg_live[2] = n_loans;
+        cfg_live[3] = in_base;
+        cfg_live[4] = out_base;
+        cfg_live[5] = 0u32;
+        // Record `def_blk[l]` and build CFG predecessor adjacency list in one linear pass.
+        var blk_term = false;
+        var prev_blk = 0u32;
+        id = TAPE_FIRST_NODE;
+        while id < n_nodes {
+            invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+            decreases n_nodes - id
+            let op = (&tape.items[id]).kind.raw();
+            let cur_b = blk_id_of[id];
+            if op == OP_BLOCK && id > TAPE_FIRST_NODE {
+                if !blk_term {
+                    bc_cfg_add_pred(pred_head, pred_nodes, cur_b, prev_blk);
+                }
+                blk_term = false;
+                prev_blk = cur_b;
+            } else if op == OP_BORROW_LOAN && loan_idx[id] > 0u32 && loan_idx[id] <= n_loans {
+                let dslot = 6u32 + (loan_idx[id] - 1u32);
+                if dslot < cfg_live.length { cfg_live[dslot] = cur_b; }
+            }
+            if !blk_term {
+                if op == OP_BRANCH {
+                    let t_blk = (&tape.items[id]).prop_2;
+                    let e_blk = (&tape.items[id]).prop_6;
+                    if t_blk >= TAPE_FIRST_NODE && t_blk < n_nodes {
+                        bc_cfg_add_pred(pred_head, pred_nodes, blk_id_of[t_blk], cur_b);
+                    }
+                    if e_blk >= TAPE_FIRST_NODE && e_blk < n_nodes {
+                        bc_cfg_add_pred(pred_head, pred_nodes, blk_id_of[e_blk], cur_b);
+                    }
+                    blk_term = true;
+                } else if op == OP_EDGE {
+                    let tgt = (&tape.items[id]).prop_2;
+                    if tgt >= TAPE_FIRST_NODE && tgt < n_nodes {
+                        bc_cfg_add_pred(pred_head, pred_nodes, blk_id_of[tgt], cur_b);
+                    }
+                    blk_term = true;
+                } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+                    blk_term = true;
+                }
+            }
+            id = id + 1u32;
+        }
+    }
+
+    // Pass 2: NLL Backward Liveness over SSA uses + loop back-edge extension + CFG bitset liveness
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        let p1 = (&tape.items[id]).prop_1;
+        let p2 = (&tape.items[id]).prop_2;
+        let use_blk = blk_id_of[id];
+        if op == OP_BORROW_END {
+            bc_extend_loan_use(loan_src, loan_end, p1, id, n_nodes);
+            bc_cfg_mark_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(p1, use_blk));
+        } else if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_BINDING {
+            let mask = native_licm_reloc_mask_it(tape, id);
+            var f = 1u32;
+            while f <= 6u32 {
+                invariant f >= 1u32 && f <= 7u32
+                decreases 7u32 - f
+                if (mask & (1u32 << f)) != 0u32 {
+                    let v = tape.node_get_prop(NodeId::NodeId(id), f);
+                    bc_extend_loan_use(loan_src, loan_end, v, id, n_nodes);
+                    bc_cfg_mark_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(v, use_blk));
+                }
+                f = f + 1u32;
+            }
+            if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_arg_link_op(op) || op == OP_VEC_SELECT {
+                var link = p2;
+                while link >= TAPE_FIRST_NODE && link < n_nodes && (&tape.items[link]).kind.raw() == OP_ARG_LINK {
+                    let av = (&tape.items[link]).prop_1;
+                    bc_extend_loan_use(loan_src, loan_end, av, id, n_nodes);
+                    bc_cfg_mark_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(av, use_blk));
+                    link = (&tape.items[link]).prop_2;
+                }
+            }
+            if op == OP_EDGE {
+                var mv = (&tape.items[id]).prop_3;
+                while mv >= TAPE_FIRST_NODE && mv < n_nodes {
+                    let sv = (&tape.items[mv]).prop_1;
+                    bc_extend_loan_use(loan_src, loan_end, sv, id, n_nodes);
+                    bc_cfg_mark_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(sv, use_blk));
+                    mv = (&tape.items[mv]).prop_2;
+                }
+            }
+            if op == OP_BORROW_USE {
+                bc_extend_loan_use(loan_src, loan_end, p1, id, n_nodes);
+                bc_cfg_mark_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(p1, use_blk));
+            }
+            if op == OP_BORROW_LOAN && (p2 & BORROW_FLAG_RAW) == 0u32 && (p2 & BORROW_FLAG_REBORROW) != 0u32 {
+                bc_extend_loan_use(loan_src, loan_end, p1, id, n_nodes);
+                bc_cfg_mark_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(p1, use_blk));
+            }
+        }
+        // Extend loans live across a loop header back-edge (`OP_EDGE` target `OP_BLOCK` is `prop_2`)
+        if op == OP_EDGE {
+            let tgt = p2;
+            if tgt >= TAPE_FIRST_NODE && tgt < id {
+                var li = TAPE_FIRST_NODE;
+                while li < tgt {
+                    invariant li >= TAPE_FIRST_NODE && li <= tgt
+                    decreases tgt - li
+                    if loan_end[li] >= tgt && loan_end[li] < id {
+                        loan_end[li] = id;
+                    }
+                    li = li + 1u32;
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    if result_id >= TAPE_FIRST_NODE && result_id < n_nodes {
+        bc_extend_loan_use(loan_src, loan_end, result_id, n_nodes - 1u32, n_nodes);
+        bc_cfg_mark_exit_use(loan_src, loan_parent, loan_idx, cfg_live, u32_pair(result_id, blk_id_of[n_nodes - 1u32]));
+    }
+    if use_cfg_live {
+        bc_cfg_propagate_liveness(cfg_live, pred_head, pred_nodes);
+    }
+    // Propagate child reborrow liveness up to ancestor parent loans
+    id = n_nodes;
+    while id > TAPE_FIRST_NODE {
+        decreases id
+        id = id - 1u32;
+        let par = loan_parent[id];
+        if par >= TAPE_FIRST_NODE && par < n_nodes && loan_end[id] > loan_end[par] {
+            loan_end[par] = loan_end[id];
+        }
+    }
+
+    // Pass 3: Forward CFG-Aware Move, Re-init, Loop-Backedge Replay & Disjoint Field Aliasing Check
+    let active_buf: Array<U32> = [];
+    let moved_buf: Array<U32> = [];
+    let loop_replayed_buf: Array<U32> = [];
+    // Per-block live incoming moved-state lists: `blk_head[blk]` -> linked nodes in `blk_nodes` (`[next, al, off, len]`),
+    // `blk_reach[blk]`: 0 = not reached yet, 1 = reached by at least one live predecessor.
+    let blk_reach_buf: Array<U32> = [];
+    let blk_head_buf: Array<U32> = [];
+    let blk_nodes_buf: Array<U32> = [];
+    let blk_lhead_buf: Array<U32> = [];
+    let blk_lnodes_buf: Array<U32> = [];
+    let active = &active_buf;
+    let moved = &moved_buf;
+    let loop_replayed = &loop_replayed_buf;
+    let blk_reach = &blk_reach_buf;
+    let blk_head = &blk_head_buf;
+    let blk_nodes = &blk_nodes_buf;
+    let blk_lhead = &blk_lhead_buf;
+    let blk_lnodes = &blk_lnodes_buf;
+    let _ = append_zero_words(loop_replayed, n_nodes);
+    let _ = append_zero_words(blk_reach, n_nodes);
+    let _ = append_zero_words(blk_head, n_nodes);
+    let _ = append_zero_words(blk_lhead, n_nodes);
+
+    id = TAPE_FIRST_NODE;
+    var cur_dead = false;
+    var steps_left = if n_nodes <= 1073741823u32 { n_nodes * 4u32 } else { U32_MAX };
+    while id < n_nodes && steps_left > 0u32 {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases steps_left
+        steps_left = steps_left - 1u32;
+        let op = (&tape.items[id]).kind.raw();
+        let p1 = (&tape.items[id]).prop_1;
+        let p2 = (&tape.items[id]).prop_2;
+        let p3 = (&tape.items[id]).prop_3;
+
+        if op == OP_BLOCK {
+            let cur_blk = blk_id_of[id];
+            if !cur_dead && id > TAPE_FIRST_NODE && blk_reach[id] != 0u32 && loop_replayed[id] == 0u32 {
+                bc_record_blk_moved(blk_reach, blk_head, blk_nodes, id, moved);
+                bc_record_blk_loans(blk_lhead, blk_lnodes, id, active, id);
+            }
+            if blk_reach[id] != 0u32 {
+                // Restore union of live incoming moved & active loan sets for this block (unless replaying a loop backedge!)
+                if loop_replayed[id] == 0u32 {
+                    moved.truncate(0u32);
+                    var cn = blk_head[id];
+                    var csteps = blk_nodes.length / 4u32;
+                    while cn != 0u32 && csteps > 0u32 {
+                        decreases csteps
+                        csteps = csteps - 1u32;
+                        let nb = (cn - 1u32) * 4u32;
+                        if nb + 4u32 > blk_nodes.length { break; }
+                        bc_push_moved(moved, blk_nodes[nb + 1u32], blk_nodes[nb + 2u32], blk_nodes[nb + 3u32]);
+                        cn = blk_nodes[nb];
+                    }
+                    active.truncate(0u32);
+                    var ln = blk_lhead[id];
+                    var lsteps = blk_lnodes.length / 2u32;
+                    while ln != 0u32 && lsteps > 0u32 {
+                        decreases lsteps
+                        lsteps = lsteps - 1u32;
+                        let lb = (ln - 1u32) * 2u32;
+                        if lb + 2u32 > blk_lnodes.length { break; }
+                        let lid = blk_lnodes[lb + 1u32];
+                        let lst = bc_cfg_loan_blk_state(cfg_live, loan_idx, lid, cur_blk);
+                        if lid >= TAPE_FIRST_NODE && lid < n_nodes && lst != 0u32 &&
+                            (lst == 2u32 || loan_end[lid] >= id) && !bc_loan_already_active(active, lid) {
+                            let lp2 = (&tape.items[lid]).prop_2;
+                            active.push(lid);
+                            active.push(root_al[lid]);
+                            active.push(place_off[lid]);
+                            active.push((lp2 >> BORROW_LEN_SHIFT) & BORROW_LEN_MASK);
+                            active.push(lp2);
+                            active.push(loan_end[lid]);
+                            active.push(lst);
+                        }
+                        ln = blk_lnodes[lb];
+                    }
+                } else {
+                    bc_refresh_active_blk_state(active, cfg_live, loan_idx, cur_blk);
+                }
+                cur_dead = false;
+            } else if !cur_dead {
+                bc_refresh_active_blk_state(active, cfg_live, loan_idx, cur_blk);
+            }
+            id = id + 1u32;
+            continue;
+        }
+        if cur_dead {
+            id = id + 1u32;
+            continue;
+        }
+
+        if op == OP_BRANCH {
+            // Propagate current `moved` and `active` loan state to both `then_blk` (`prop_2`) and `else_blk` (`prop_6`)
+            let t_blk = p2;
+            let e_blk = (&tape.items[id]).prop_6;
+            if t_blk >= TAPE_FIRST_NODE && t_blk < n_nodes {
+                bc_record_blk_moved(blk_reach, blk_head, blk_nodes, t_blk, moved);
+                bc_record_blk_loans(blk_lhead, blk_lnodes, t_blk, active, id);
+            }
+            if e_blk >= TAPE_FIRST_NODE && e_blk < n_nodes {
+                bc_record_blk_moved(blk_reach, blk_head, blk_nodes, e_blk, moved);
+                bc_record_blk_loans(blk_lhead, blk_lnodes, e_blk, active, id);
+            }
+            cur_dead = true;
+            id = id + 1u32;
+            continue;
+        }
+        if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            cur_dead = true;
+            id = id + 1u32;
+            continue;
+        }
+
+        if op == OP_BORROW_MOVE {
+            let al = if p1 >= TAPE_FIRST_NODE && p1 < n_nodes { root_al[p1] } else { 0u32 };
+            let off = (if p1 >= TAPE_FIRST_NODE && p1 < n_nodes { place_off[p1] } else { 0u32 }) + (p2 >> BORROW_OFF_SHIFT);
+            let len = (p2 >> BORROW_LEN_SHIFT) & BORROW_LEN_MASK;
+            if bc_is_moved(moved, al, off, len) {
+                return bc_record_err(err_out, BORROW_ERR_USE_AFTER_MOVE, p3);
+            }
+            if bc_any_active_loan(tape, active, loan_src, loan_parent, u32_pair(id, al), u32_pair((off << 16u32) | (len & 65535u32), 0u32)) {
+                return bc_record_err(err_out, BORROW_ERR_MOVE_BORROWED, p3);
+            }
+            bc_push_moved(moved, al, off, len);
+        } else if op == OP_BORROW_USE {
+            let al = if p1 >= TAPE_FIRST_NODE && p1 < n_nodes { root_al[p1] } else { 0u32 };
+            let off = (if p1 >= TAPE_FIRST_NODE && p1 < n_nodes { place_off[p1] } else { 0u32 }) + (p2 >> BORROW_OFF_SHIFT);
+            let len = (p2 >> BORROW_LEN_SHIFT) & BORROW_LEN_MASK;
+            let cur_lid = if p1 >= TAPE_FIRST_NODE && p1 < n_nodes { loan_src[p1] } else { 0u32 };
+            let is_reinit = (p2 & BORROW_USE_REINIT) != 0u32;
+            let is_write = (p2 & BORROW_USE_WRITE) != 0u32;
+            let is_im = (p2 & BORROW_USE_INTERIOR_MUT) != 0u32;
+            if is_reinit {
+                if !is_im && bc_any_active_loan(tape, active, loan_src, loan_parent, u32_pair(id, al), u32_pair((off << 16u32) | (len & 65535u32), cur_lid)) {
+                    return bc_record_err(err_out, BORROW_ERR_ASSIGN_BORROWED, p3);
+                }
+                bc_clear_moved(moved, al, off, len);
+            } else if is_write {
+                if !is_im && bc_any_active_loan(tape, active, loan_src, loan_parent, u32_pair(id, al), u32_pair((off << 16u32) | (len & 65535u32), cur_lid)) {
+                    return bc_record_err(err_out, BORROW_ERR_ASSIGN_BORROWED, p3);
+                }
+            } else {
+                // Read or Drop: reject if moved or conflicting with an active exclusive `&mut` loan
+                if bc_is_moved(moved, al, off, len) {
+                    return bc_record_err(err_out, BORROW_ERR_USE_AFTER_MOVE, p3);
+                }
+                if !is_im && (p2 & BORROW_USE_DROP) == 0u32 {
+                    let rconf = bc_check_active_conflict(
+                        tape,
+                        active,
+                        loan_src,
+                        loan_parent,
+                        u32_pair(id, al),
+                        u32_pair((off << 16u32) | (len & 65535u32), cur_lid & (U32_SIGN_BIT - 1u32))
+                    );
+                    if rconf != BORROW_ERR_NONE {
+                        return bc_record_err(err_out, rconf, p3);
+                    }
+                }
+            }
+        } else if op == OP_BORROW_LOAN {
+            if (p2 & BORROW_FLAG_RAW) == 0u32 {
+                let al = root_al[id];
+                let off = place_off[id];
+                let len = (p2 >> BORROW_LEN_SHIFT) & BORROW_LEN_MASK;
+                let want_mut = if (p2 & BORROW_FLAG_MUT) != 0u32 { 1u32 } else { 0u32 };
+                let parent_lid = loan_parent[id];
+                if bc_is_moved(moved, al, off, len) {
+                    return bc_record_err(err_out, BORROW_ERR_BORROW_MOVED, p3);
+                }
+                if !bc_loan_already_active(active, id) {
+                    let hi_pack = (parent_lid & (U32_SIGN_BIT - 1u32)) | (if want_mut != 0u32 { U32_SIGN_BIT } else { 0u32 });
+                    let conflict = bc_check_active_conflict(
+                        tape,
+                        active,
+                        loan_src,
+                        loan_parent,
+                        u32_pair(id, al),
+                        u32_pair((off << 16u32) | (len & 65535u32), hi_pack)
+                    );
+                    if conflict != BORROW_ERR_NONE {
+                        return bc_record_err(err_out, conflict, p3);
+                    }
+                    let new_lst = bc_cfg_loan_blk_state(cfg_live, loan_idx, id, blk_id_of[id]);
+                    active.push(id);
+                    active.push(al);
+                    active.push(off);
+                    active.push(len);
+                    active.push(p2);
+                    active.push(loan_end[id]);
+                    active.push(new_lst);
+                }
+            }
+        } else if op == OP_EDGE {
+            if p2 >= TAPE_FIRST_NODE && p2 < n_nodes {
+                if p2 < id {
+                    // Replay loop body once across backedge (`prop_2` target `OP_BLOCK` < `id`) if any move or live loan survives
+                    if loop_replayed[p2] == 0u32 {
+                        let _ = bc_prune_backedge_loans(active, id);
+                        if bc_has_any_moved(moved) || active.length > 0u32 {
+                            loop_replayed[p2] = 1u32;
+                            id = p2;
+                            continue;
+                        }
+                    }
+                } else {
+                    // Forward edge: union current `moved` & `active` loan state into target block's incoming state
+                    bc_record_blk_moved(blk_reach, blk_head, blk_nodes, p2, moved);
+                    bc_record_blk_loans(blk_lhead, blk_lnodes, p2, active, id);
+                }
+            }
+            cur_dead = true;
+        }
+        id = id + 1u32;
+    }
+
+    // Pass 4: Promote verified exclusive `&mut` loads/stores to `MEM_FLAG_RESTRICT` (`noalias`)
+    var promoted = false;
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            let addr = (&tape.items[id]).prop_1;
+            if addr >= TAPE_FIRST_NODE && addr < n_nodes {
+                let lid = loan_src[addr];
+                if lid >= TAPE_FIRST_NODE && lid < n_nodes &&
+                    root_al[lid] == 0u32 &&
+                    ((&tape.items[lid]).prop_2 & (BORROW_FLAG_MUT | BORROW_FLAG_RAW)) == BORROW_FLAG_MUT {
+                    if op == OP_MEM_LOAD {
+                        if ((&tape.items[id]).prop_2 & MEM_FLAG_RESTRICT) == 0u32 {
+                            (&tape.items[id]).prop_2 = (&tape.items[id]).prop_2 | MEM_FLAG_RESTRICT;
+                            promoted = true;
+                        }
+                    } else {
+                        if ((&tape.items[id]).prop_4 & MEM_FLAG_RESTRICT) == 0u32 {
+                            (&tape.items[id]).prop_4 = (&tape.items[id]).prop_4 | MEM_FLAG_RESTRICT;
+                            promoted = true;
+                        }
+                    }
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    if promoted && err_out.length >= 2u32 { err_out[1] = 1u32; }
+    // Mark bit 1 (`2u32`) in `err_out[1]` to signal `has_borrow == true` to caller for post-check erasure.
+    if err_out.length >= 2u32 { err_out[1] = err_out[1] | 2u32; }
+    BORROW_ERR_NONE
+}
+
+// Zero-overhead post-verification erasure: rewrite `OP_BORROW_LOAN` -> `OP_ALIAS(place_addr)`
+// and `OP_BORROW_MOVE`/`OP_BORROW_USE`/`OP_BORROW_END` -> `OP_TOMBSTONE`, then compact via
+// `normalize_tape_with_debug_it` + `label_control` so downstream `mem2reg` can promote all
+// Rust locals to SSA registers while keeping `--opt=release --debug-info=full` `.text`-identical.
+local fn bc_erase_and_save(module: Words, row: U32, tape: &InstructionTape, res_id: U32) -> Unit {
+    let n_nodes = tape.len();
+    if n_nodes < TAPE_FIRST_NODE { return (); }
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_BORROW_LOAN {
+            (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+            (&tape.items[id]).prop_2 = 0u32;
+            (&tape.items[id]).prop_3 = 0u32;
+            (&tape.items[id]).prop_4 = 0u32;
+            (&tape.items[id]).prop_5 = 0u32;
+            (&tape.items[id]).prop_6 = 0u32;
+        } else if op == OP_BORROW_MOVE || op == OP_BORROW_USE || op == OP_BORROW_END {
+            (&tape.items[id]).kind = ItemKind::ItemKind(OP_TOMBSTONE);
+            (&tape.items[id]).prop_1 = 0u32;
+            (&tape.items[id]).prop_2 = 0u32;
+            (&tape.items[id]).prop_3 = 0u32;
+            (&tape.items[id]).prop_4 = 0u32;
+            (&tape.items[id]).prop_5 = 0u32;
+            (&tape.items[id]).prop_6 = 0u32;
+            (&tape.items[id]).item_type = TypeInfo::void();
+        }
+        id = id + 1u32;
+    }
+    let dbg_buf: Array<U32> = [];
+    let has_dbg = debug_side_load_it(module, row, &dbg_buf, n_nodes);
+    let new_res = normalize_tape_with_debug_it(tape, NodeId::NodeId(res_id), &dbg_buf).raw();
+    if tape.header_has_flag(TAPE_FLAG_CONTROL) {
+        let _ = label_control(tape);
+    }
+    if has_dbg {
+        debug_side_save_it(module, row, &dbg_buf, tape.len());
+    }
+    let saved = save_body_it(module, tape, NodeId::NodeId(new_res));
+    if saved != 0u32 {
+        module[row + MOD_FN_BODY_STORE] = saved;
+    }
+}
+
+// Module-wide borrow-check driver (Layer 20, called from Layer 40 `module.dew`).
+// Zero cost (1 branch, 0 allocations) when `FE_CAP_HAS_BORROW` is unset.
+fn borrow_check_module(module: Words, end: U32, error_out: Words, keep_borrow_ops: Bool) -> U32 {
+    let info = module_info(module);
+    if info + MOD_INFO_FRONTEND_CAPS >= module.length { return 0u32; }
+    if (module[info + MOD_INFO_FRONTEND_CAPS] & FE_CAP_HAS_BORROW) == 0u32 { return 0u32; }
+
+    let tape_val = InstructionTape::new();
+    let tape = &tape_val;
+    let bc_err: Array<U32> = [0u32, 0u32];
+    var row = 2u32;
+    if row > end { row = end; }
+    while row <= end && end - row >= MOD_FN_STRIDE {
+        invariant row <= end
+        decreases end - row
+        let kind = module[row + MOD_FN_KIND];
+        let cached = module[row + MOD_FN_BODY_STORE];
+        if kind < MOD_KIND_EXTERN && cached != 0u32 &&
+            (module[row + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 {
+            tape.reset();
+            let loaded = load_body_extent_it(module, cached, tape);
+            let res_id = u32_low(loaded);
+            bc_err[0] = 0u32;
+            bc_err[1] = 0u32;
+            let st = borrow_check_function(tape, res_id, &bc_err);
+            if st != BORROW_ERR_NONE {
+                let pos = if bc_err[1] != 0u32 { bc_err[1] } else { module[row] };
+                error_out[0] = 900u32 + st;
+                error_out[1] = pos;
+                return pos + 1u32;
+            }
+            if !keep_borrow_ops && (bc_err[1] & 2u32) != 0u32 {
+                bc_erase_and_save(module, row, tape, res_id);
+            } else if (bc_err[1] & 1u32) != 0u32 {
+                let saved = save_body_it(module, tape, NodeId::NodeId(res_id));
+                if saved != 0u32 {
+                    module[row + MOD_FN_BODY_STORE] = saved;
+                }
+            }
+        }
+        row = row + MOD_FN_STRIDE;
+    }
+    var gcur = module[info + MOD_INFO_GEN_FN_HEAD];
+    var grem = 4096u32;
+    while gcur != 0u32 && gcur + 27u32 <= module.length && grem > 0u32 {
+        decreases grem
+        let cached = module[gcur + MOD_FN_BODY_STORE];
+        if cached != 0u32 && (module[gcur + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 {
+            tape.reset();
+            let loaded = load_body_extent_it(module, cached, tape);
+            let res_id = u32_low(loaded);
+            bc_err[0] = 0u32;
+            bc_err[1] = 0u32;
+            let st = borrow_check_function(tape, res_id, &bc_err);
+            if st != BORROW_ERR_NONE {
+                let pos = if bc_err[1] != 0u32 { bc_err[1] } else { module[gcur] };
+                error_out[0] = 900u32 + st;
+                error_out[1] = pos;
+                return pos + 1u32;
+            }
+            if !keep_borrow_ops && (bc_err[1] & 2u32) != 0u32 {
+                bc_erase_and_save(module, gcur, tape, res_id);
+            } else if (bc_err[1] & 1u32) != 0u32 {
+                let saved = save_body_it(module, tape, NodeId::NodeId(res_id));
+                if saved != 0u32 {
+                    module[gcur + MOD_FN_BODY_STORE] = saved;
+                }
+            }
+        }
+        gcur = module[gcur + 26u32];
+        grem = grem - 1u32;
+    }
+    0u32
+}

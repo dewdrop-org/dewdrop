@@ -1,0 +1,764 @@
+// Standalone zero-libc runtime support helpers for the Rust frontend
+// (`println!`, `print!`, `Box`/`Vec` allocation, slice equality, monotonic clock, panic).
+// Zero dependencies on other stdlib modules; links on-demand `ds_writer_*`,
+// `ds_monotonic_nanos`, and `ds_proc_exit`.
+
+extern "rt" {
+    fn rust_ds_writer_init(w: &Array<U64>, kind: U32, handle: U32, cap: U32) -> U32 = "ds_writer_init"
+    fn rust_ds_writer_flush(w: &Array<U64>) -> I32 = "ds_writer_flush"
+    fn rust_ds_writer_write_byte(w: &Array<U64>, byte: U32) -> I32 = "ds_writer_write_byte"
+    fn rust_ds_writer_write_dec_u64(w: &Array<U64>, value: U64) -> I32 = "ds_writer_write_dec_u64"
+    fn rust_ds_writer_write_dec_i64(w: &Array<U64>, value: I64) -> I32 = "ds_writer_write_dec_i64"
+    fn rust_ds_monotonic_nanos() -> U64 = "ds_monotonic_nanos"
+    fn rust_ds_proc_exit(code: I32) -> Unit = "ds_proc_exit"
+}
+
+pub fn rust_rt_monotonic_nanos() -> U64 {
+    let t = rust_ds_monotonic_nanos();
+    prove t >= 0u64
+    t
+}
+
+pub fn rust_rt_panic(code: I32) -> Unit {
+    let exit_c = if code == 0i32 { 101i32 } else { code };
+    prove exit_c != 0i32
+    rust_ds_proc_exit(exit_c);
+}
+
+pub fn rust_rt_print_bytes(ptr: USize, len: USize) -> Unit {
+    if ptr == 0usize || len == 0usize { return; }
+    let w: Array<U64> = [];
+    let _ = rust_ds_writer_init(&w, 2u32, 1u32, 256u32);
+    let max_n = if len > 1048576usize { 1048576usize } else { len };
+    var i = 0usize;
+    while i < max_n {
+        invariant i <= max_n
+        decreases max_n - i
+        let b = unsafe { raw_read::<U8>(ptr + i) };
+        let _ = rust_ds_writer_write_byte(&w, u32_from_u8(b));
+        i = i + 1usize;
+    }
+    let _ = rust_ds_writer_flush(&w);
+}
+
+pub fn rust_rt_print_nl() -> Unit {
+    let w: Array<U64> = [];
+    prove w.length == 0u32
+    let _ = rust_ds_writer_init(&w, 2u32, 1u32, 16u32);
+    let _ = rust_ds_writer_write_byte(&w, 10u32);
+    let _ = rust_ds_writer_flush(&w);
+}
+
+pub fn rust_rt_println_bytes(ptr: USize, len: USize) -> Unit {
+    prove len == 0usize || len >= 1usize
+    rust_rt_print_bytes(ptr, len);
+    rust_rt_print_nl();
+}
+
+pub fn rust_rt_print_i64(v: I64) -> Unit {
+    let w: Array<U64> = [];
+    prove w.length == 0u32
+    let _ = rust_ds_writer_init(&w, 2u32, 1u32, 64u32);
+    let _ = rust_ds_writer_write_dec_i64(&w, v);
+    let _ = rust_ds_writer_flush(&w);
+}
+
+pub fn rust_rt_print_u64(v: U64) -> Unit {
+    let w: Array<U64> = [];
+    prove w.length == 0u32
+    let _ = rust_ds_writer_init(&w, 2u32, 1u32, 64u32);
+    let _ = rust_ds_writer_write_dec_u64(&w, v);
+    let _ = rust_ds_writer_flush(&w);
+}
+
+pub fn rust_rt_print_bool(b: Bool) -> Unit {
+    let w: Array<U64> = [];
+    prove w.length == 0u32
+    let _ = rust_ds_writer_init(&w, 2u32, 1u32, 16u32);
+    if b {
+        let _ = rust_ds_writer_write_byte(&w, 116u32);
+        let _ = rust_ds_writer_write_byte(&w, 114u32);
+        let _ = rust_ds_writer_write_byte(&w, 117u32);
+        let _ = rust_ds_writer_write_byte(&w, 101u32);
+    } else {
+        let _ = rust_ds_writer_write_byte(&w, 102u32);
+        let _ = rust_ds_writer_write_byte(&w, 97u32);
+        let _ = rust_ds_writer_write_byte(&w, 108u32);
+        let _ = rust_ds_writer_write_byte(&w, 115u32);
+        let _ = rust_ds_writer_write_byte(&w, 101u32);
+    }
+    let _ = rust_ds_writer_flush(&w);
+}
+
+// ============================================================================
+// Cross-ISA Zero-Libc Bump/Tip-Reclaiming Allocator (Native + Wasm32)
+// ============================================================================
+
+local const RUST_RT_HEAP_BYTES: U32 = 67108864u32
+static mut RUST_RT_HEAP: [U8; 67108864] = zeroed
+static mut RUST_RT_HEAP_POS: U32 = 0u32
+
+local fn rust_rt_u32_from_usize_clamped(v: USize, cap: U32) -> U32 {
+    let cap_u = usize_from_u32(cap);
+    if v >= cap_u { return cap; }
+    var lo = 0u32;
+    var hi = cap;
+    while lo < hi {
+        invariant lo <= hi && hi <= cap
+        decreases hi - lo
+        let mid = lo + ((hi - lo) >> 1u32);
+        if usize_from_u32(mid) < v { lo = mid + 1u32; } else { hi = mid; }
+    }
+    lo
+}
+
+pub fn rust_rt_alloc(size: USize, align: USize) -> USize {
+    let req = if size == 0usize { 1u32 } else { rust_rt_u32_from_usize_clamped(size, RUST_RT_HEAP_BYTES) };
+    if req >= RUST_RT_HEAP_BYTES { return 0usize; }
+    prove req < RUST_RT_HEAP_BYTES
+    var al = if align <= 1usize { 1u32 } else { rust_rt_u32_from_usize_clamped(align, 64u32) };
+    if (al & (al - 1u32)) != 0u32 { al = 8u32; }
+    let mask = al - 1u32;
+    let pos_ptr = addr_of_mut(RUST_RT_HEAP_POS);
+    let cur = unsafe { raw_read::<U32>(pos_ptr) };
+    if cur > RUST_RT_HEAP_BYTES { return 0usize; }
+    let aligned = (cur + mask) & (0u32 - al);
+    if aligned > RUST_RT_HEAP_BYTES || RUST_RT_HEAP_BYTES - aligned < req {
+        return 0usize;
+    }
+    let next = aligned + req;
+    unsafe { raw_write::<U32>(pos_ptr, next); }
+    addr_of_mut(RUST_RT_HEAP) + usize_from_u32(aligned)
+}
+
+pub fn rust_rt_dealloc(ptr: USize, size: USize, align: USize) -> Unit {
+    let _ = align;
+    if ptr == 0usize || size == 0usize { return; }
+    let base = addr_of_mut(RUST_RT_HEAP);
+    if ptr < base { return; }
+    prove ptr >= base
+    let req = rust_rt_u32_from_usize_clamped(size, RUST_RT_HEAP_BYTES);
+    let pos_ptr = addr_of_mut(RUST_RT_HEAP_POS);
+    let cur = unsafe { raw_read::<U32>(pos_ptr) };
+    if cur <= RUST_RT_HEAP_BYTES && cur >= req {
+        let off = ptr - base;
+        if off <= usize_from_u32(cur) && usize_from_u32(cur) - off == usize_from_u32(req) {
+            unsafe { raw_write::<U32>(pos_ptr, cur - req); }
+        }
+    }
+}
+
+pub fn rust_rt_realloc(ptr: USize, old_sz: USize, align: USize, new_sz: USize) -> USize {
+    if ptr == 0usize { return rust_rt_alloc(new_sz, align); }
+    if new_sz <= old_sz { return ptr; }
+    let base = addr_of_mut(RUST_RT_HEAP);
+    let old_n = rust_rt_u32_from_usize_clamped(old_sz, RUST_RT_HEAP_BYTES);
+    let new_n = rust_rt_u32_from_usize_clamped(new_sz, RUST_RT_HEAP_BYTES);
+    if new_n >= RUST_RT_HEAP_BYTES { return 0usize; }
+    let pos_ptr = addr_of_mut(RUST_RT_HEAP_POS);
+    let cur = unsafe { raw_read::<U32>(pos_ptr) };
+    if ptr >= base && cur <= RUST_RT_HEAP_BYTES && cur >= old_n {
+        let off = ptr - base;
+        let delta = new_n - old_n;
+        if off <= usize_from_u32(cur) && usize_from_u32(cur) - off == usize_from_u32(old_n) && RUST_RT_HEAP_BYTES - cur >= delta {
+            unsafe { raw_write::<U32>(pos_ptr, cur + delta); }
+            return ptr;
+        }
+    }
+    let fresh = rust_rt_alloc(new_sz, align);
+    if fresh == 0usize { return 0usize; }
+    var i = 0u32;
+    while i < old_n {
+        invariant i <= old_n
+        decreases old_n - i
+        let off = usize_from_u32(i);
+        let b = unsafe { raw_read::<U8>(ptr + off) };
+        unsafe { raw_write::<U8>(fresh + off, b); }
+        i = i + 1u32;
+    }
+    fresh
+}
+
+pub fn rust_rt_mem_eq(a: USize, b: USize, len: USize) -> Bool {
+    if len == 0usize || a == b { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    let n = rust_rt_u32_from_usize_clamped(len, 1048576u32);
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let off = usize_from_u32(i);
+        if unsafe { raw_read::<U8>(a + off) } != unsafe { raw_read::<U8>(b + off) } {
+            return false;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn rust_rt_mem_cmp(a: USize, b: USize, len: USize) -> I32 {
+    if len == 0usize || a == b { return 0i32; }
+    if a == 0usize { return -1i32; }
+    if b == 0usize { return 1i32; }
+    let n = rust_rt_u32_from_usize_clamped(len, 1048576u32);
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let off = usize_from_u32(i);
+        let ba = unsafe { raw_read::<U8>(a + off) };
+        let bb = unsafe { raw_read::<U8>(b + off) };
+        if ba < bb { return -1i32; }
+        if ba > bb { return 1i32; }
+        i = i + 1u32;
+    }
+    0i32
+}
+
+pub fn rust_rt_mem_move(dst: USize, src: USize, nbytes: USize) -> Unit {
+    if dst == src || nbytes == 0usize || dst == 0usize || src == 0usize { return; }
+    let n = rust_rt_u32_from_usize_clamped(nbytes, RUST_RT_HEAP_BYTES);
+    if dst < src {
+        var i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            let off = usize_from_u32(i);
+            let b = unsafe { raw_read::<U8>(src + off) };
+            unsafe { raw_write::<U8>(dst + off, b); }
+            i = i + 1u32;
+        }
+    } else {
+        var i = n;
+        while i > 0u32 {
+            invariant i <= n
+            decreases i
+            i = i - 1u32;
+            let off = usize_from_u32(i);
+            let b = unsafe { raw_read::<U8>(src + off) };
+            unsafe { raw_write::<U8>(dst + off, b); }
+        }
+    }
+}
+
+// ============================================================================
+// Portable `Vec<T>` & `String` 3-Word Header `{ptr, len, cap}` Runtime Helpers
+// ============================================================================
+
+pub fn rust_rt_vec_ensure_cap(hdr_ptr: USize, need_cap: USize, elem_sz: USize, elem_al: USize) -> USize {
+    if hdr_ptr == 0usize { return 0usize; }
+    let wsz = sizeof::<USize>();
+    let cur_ptr = unsafe { raw_read::<USize>(hdr_ptr) };
+    let cur_cap = unsafe { raw_read::<USize>(hdr_ptr + wsz + wsz) };
+    if cur_cap >= need_cap && cur_ptr != 0usize {
+        prove cur_ptr != 0usize
+        return cur_ptr;
+    }
+    let esz = if elem_sz == 0usize { 1usize } else { elem_sz };
+    let max_cap = usize_from_u32(RUST_RT_HEAP_BYTES) / esz;
+    if cur_cap > max_cap || need_cap > max_cap { return 0usize; }
+    var new_cap = if cur_cap < 8usize {
+        if max_cap < 8usize { max_cap } else { 8usize }
+    } else if cur_cap <= max_cap / 2usize {
+        cur_cap + cur_cap
+    } else {
+        max_cap
+    };
+    if new_cap < need_cap { new_cap = need_cap; }
+    if esz != 0usize && new_cap > (usize_from_u32(RUST_RT_HEAP_BYTES) / esz) { return 0usize; }
+    let old_bytes = cur_cap * esz;
+    let new_bytes = new_cap * esz;
+    let next_ptr = if cur_ptr == 0usize {
+        rust_rt_alloc(new_bytes, elem_al)
+    } else {
+        rust_rt_realloc(cur_ptr, old_bytes, elem_al, new_bytes)
+    };
+    if next_ptr == 0usize { return 0usize; }
+    unsafe {
+        raw_write::<USize>(hdr_ptr, next_ptr);
+        raw_write::<USize>(hdr_ptr + wsz + wsz, new_cap);
+    }
+    next_ptr
+}
+
+pub fn rust_rt_string_push_bytes(hdr_ptr: USize, src: USize, slen: USize) -> Unit {
+    if hdr_ptr == 0usize || src == 0usize || slen == 0usize { return; }
+    let wsz = sizeof::<USize>();
+    let cur_len = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    if slen > usize_from_u32(RUST_RT_HEAP_BYTES) || cur_len > usize_from_u32(RUST_RT_HEAP_BYTES) - slen { return; }
+    let need = cur_len + slen;
+    let buf = rust_rt_vec_ensure_cap(hdr_ptr, need, 1usize, 1usize);
+    if buf == 0usize { return; }
+    let n = rust_rt_u32_from_usize_clamped(slen, 1048576u32);
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let off = usize_from_u32(i);
+        let b = unsafe { raw_read::<U8>(src + off) };
+        unsafe { raw_write::<U8>(buf + cur_len + off, b); }
+        i = i + 1u32;
+    }
+    unsafe { raw_write::<USize>(hdr_ptr + wsz, cur_len + usize_from_u32(n)); }
+}
+
+pub fn rust_rt_string_push_byte(hdr_ptr: USize, ch: U32) -> Unit {
+    if hdr_ptr == 0usize { return; }
+    let wsz = sizeof::<USize>();
+    let cur_len = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    if cur_len >= usize_from_u32(RUST_RT_HEAP_BYTES) { return; }
+    let buf = rust_rt_vec_ensure_cap(hdr_ptr, cur_len + 1usize, 1usize, 1usize);
+    if buf == 0usize { return; }
+    prove buf != 0usize
+    unsafe {
+        raw_write::<U8>(buf + cur_len, u8_from_u32_trunc(ch & 255u32));
+        raw_write::<USize>(hdr_ptr + wsz, cur_len + 1usize);
+    }
+}
+
+pub fn rust_rt_string_push_u64(hdr_ptr: USize, val: U64) -> Unit {
+    if hdr_ptr == 0usize { return; }
+    if val == 0u64 {
+        rust_rt_string_push_byte(hdr_ptr, 48u32);
+        return;
+    }
+    let digs: Array<U32> = [];
+    var n = val;
+    var steps = 0u32;
+    while n > 0u64 && steps < 24u32 {
+        invariant steps <= 24u32
+        decreases 24u32 - steps
+        digs.push(u32_low(n % 10u64) + 48u32);
+        n = n / 10u64;
+        steps = steps + 1u32;
+    }
+    var i = digs.length;
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        rust_rt_string_push_byte(hdr_ptr, digs[i]);
+    }
+}
+
+pub fn rust_rt_string_push_i64(hdr_ptr: USize, val: I64) -> Unit {
+    if hdr_ptr == 0usize { return; }
+    if val < 0i64 {
+        rust_rt_string_push_byte(hdr_ptr, 45u32);
+        let mag = 0u64 - u64_from_i64_bits(val);
+        prove mag >= 0u64
+        rust_rt_string_push_u64(hdr_ptr, mag);
+        return;
+    }
+    let pos = u64_from_i64_bits(val);
+    prove pos >= 0u64
+    rust_rt_string_push_u64(hdr_ptr, pos);
+}
+
+pub fn rust_rt_string_push_bool(hdr_ptr: USize, b: Bool) -> Unit {
+    if hdr_ptr == 0usize { return; }
+    prove hdr_ptr != 0usize
+    if b {
+        rust_rt_string_push_byte(hdr_ptr, 116u32);
+        rust_rt_string_push_byte(hdr_ptr, 114u32);
+        rust_rt_string_push_byte(hdr_ptr, 117u32);
+        rust_rt_string_push_byte(hdr_ptr, 101u32);
+    } else {
+        rust_rt_string_push_byte(hdr_ptr, 102u32);
+        rust_rt_string_push_byte(hdr_ptr, 97u32);
+        rust_rt_string_push_byte(hdr_ptr, 108u32);
+        rust_rt_string_push_byte(hdr_ptr, 115u32);
+        rust_rt_string_push_byte(hdr_ptr, 101u32);
+    }
+}
+
+// ============================================================================
+// Portable Open-Addressing `HashMap<K, V>` 5-Word Header `{keys, vals, states, len, cap}`
+// ============================================================================
+
+local fn rust_rt_hash_u64(k: U64) -> U64 {
+    var x = k ^ 0x9E37_79B9_7F4A_7C15u64;
+    x = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64;
+    x = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64;
+    let h = x ^ (x >> 31u64);
+    prove h <= 0xFFFF_FFFF_FFFF_FFFFu64
+    h
+}
+
+local fn rust_rt_map_grow(hdr_ptr: USize, new_cap: U32) -> Bool {
+    if hdr_ptr == 0usize || new_cap == 0u32 || new_cap > 131072u32 { return false; }
+    let wsz = sizeof::<USize>();
+    let old_k = unsafe { raw_read::<USize>(hdr_ptr) };
+    let old_v = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    let old_s = unsafe { raw_read::<USize>(hdr_ptr + wsz * 2usize) };
+    let old_cap_u = unsafe { raw_read::<USize>(hdr_ptr + wsz * 4usize) };
+    let old_cap = rust_rt_u32_from_usize_clamped(old_cap_u, 131072u32);
+
+    let nk = rust_rt_alloc(usize_from_u32(new_cap) * 8usize, 8usize);
+    let nv = rust_rt_alloc(usize_from_u32(new_cap) * 8usize, 8usize);
+    let ns = rust_rt_alloc(usize_from_u32(new_cap), 1usize);
+    if nk == 0usize || nv == 0usize || ns == 0usize { return false; }
+    var zi = 0u32;
+    while zi < new_cap {
+        invariant zi <= new_cap
+        decreases new_cap - zi
+        unsafe { raw_write::<U8>(ns + usize_from_u32(zi), 0u8); }
+        zi = zi + 1u32;
+    }
+
+    let mask = new_cap - 1u32;
+    var nlen = 0u32;
+    var oi = 0u32;
+    while oi < old_cap && old_k != 0usize && old_v != 0usize && old_s != 0usize {
+        invariant oi <= old_cap
+        decreases old_cap - oi
+        let st = unsafe { raw_read::<U8>(old_s + usize_from_u32(oi)) };
+        if st == 1u8 {
+            let k = unsafe { raw_read::<U64>(old_k + usize_from_u32(oi) * 8usize) };
+            let v = unsafe { raw_read::<U64>(old_v + usize_from_u32(oi) * 8usize) };
+            var idx = u32_low(rust_rt_hash_u64(k)) & mask;
+            var probes = 0u32;
+            while probes < new_cap {
+                invariant probes <= new_cap
+                decreases new_cap - probes
+                if unsafe { raw_read::<U8>(ns + usize_from_u32(idx)) } != 1u8 {
+                    unsafe {
+                        raw_write::<U64>(nk + usize_from_u32(idx) * 8usize, k);
+                        raw_write::<U64>(nv + usize_from_u32(idx) * 8usize, v);
+                        raw_write::<U8>(ns + usize_from_u32(idx), 1u8);
+                    }
+                    nlen = nlen + 1u32;
+                    break;
+                }
+                idx = (idx + 1u32) & mask;
+                probes = probes + 1u32;
+            }
+        }
+        oi = oi + 1u32;
+    }
+    unsafe {
+        raw_write::<USize>(hdr_ptr, nk);
+        raw_write::<USize>(hdr_ptr + wsz, nv);
+        raw_write::<USize>(hdr_ptr + wsz * 2usize, ns);
+        raw_write::<USize>(hdr_ptr + wsz * 3usize, usize_from_u32(nlen));
+        raw_write::<USize>(hdr_ptr + wsz * 4usize, usize_from_u32(new_cap));
+    }
+    true
+}
+
+pub fn rust_rt_map_insert(hdr_ptr: USize, key: U64, val: U64) -> Bool {
+    if hdr_ptr == 0usize { return false; }
+    let wsz = sizeof::<USize>();
+    var cur_len = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 3usize) }, 131072u32);
+    var cur_cap = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 4usize) }, 131072u32);
+    if cur_cap == 0u32 || (cur_len + 1u32) * 10u32 >= cur_cap * 7u32 {
+        if cur_cap >= 131072u32 { return false; }
+        let next_cap = if cur_cap == 0u32 { 16u32 } else { cur_cap * 2u32 };
+        if next_cap > 131072u32 { return false; }
+        if !rust_rt_map_grow(hdr_ptr, next_cap) { return false; }
+        cur_len = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 3usize) }, 131072u32);
+        cur_cap = next_cap;
+    }
+    let kp = unsafe { raw_read::<USize>(hdr_ptr) };
+    let vp = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    let sp = unsafe { raw_read::<USize>(hdr_ptr + wsz * 2usize) };
+    if kp == 0usize || vp == 0usize || sp == 0usize || cur_cap == 0u32 { return false; }
+    let mask = cur_cap - 1u32;
+    var idx = u32_low(rust_rt_hash_u64(key)) & mask;
+    var first_tomb = cur_cap;
+    var probes = 0u32;
+    while probes < cur_cap {
+        invariant probes <= cur_cap
+        decreases cur_cap - probes
+        let st = unsafe { raw_read::<U8>(sp + usize_from_u32(idx)) };
+        if st == 0u8 {
+            let slot = if first_tomb < cur_cap { first_tomb } else { idx };
+            unsafe {
+                raw_write::<U64>(kp + usize_from_u32(slot) * 8usize, key);
+                raw_write::<U64>(vp + usize_from_u32(slot) * 8usize, val);
+                raw_write::<U8>(sp + usize_from_u32(slot), 1u8);
+                raw_write::<USize>(hdr_ptr + wsz * 3usize, usize_from_u32(cur_len + 1u32));
+            }
+            return true;
+        }
+        if st == 1u8 && unsafe { raw_read::<U64>(kp + usize_from_u32(idx) * 8usize) } == key {
+            unsafe { raw_write::<U64>(vp + usize_from_u32(idx) * 8usize, val); }
+            return true;
+        }
+        if st == 2u8 && first_tomb == cur_cap { first_tomb = idx; }
+        idx = (idx + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    if first_tomb < cur_cap {
+        unsafe {
+            raw_write::<U64>(kp + usize_from_u32(first_tomb) * 8usize, key);
+            raw_write::<U64>(vp + usize_from_u32(first_tomb) * 8usize, val);
+            raw_write::<U8>(sp + usize_from_u32(first_tomb), 1u8);
+            raw_write::<USize>(hdr_ptr + wsz * 3usize, usize_from_u32(cur_len + 1u32));
+        }
+        return true;
+    }
+    false
+}
+
+pub fn rust_rt_map_get(hdr_ptr: USize, key: U64, out_val_ptr: USize) -> Bool {
+    if hdr_ptr == 0usize { return false; }
+    let wsz = sizeof::<USize>();
+    let kp = unsafe { raw_read::<USize>(hdr_ptr) };
+    let vp = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    let sp = unsafe { raw_read::<USize>(hdr_ptr + wsz * 2usize) };
+    let cur_cap = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 4usize) }, 131072u32);
+    if kp == 0usize || vp == 0usize || sp == 0usize || cur_cap == 0u32 { return false; }
+    let mask = cur_cap - 1u32;
+    var idx = u32_low(rust_rt_hash_u64(key)) & mask;
+    var probes = 0u32;
+    while probes < cur_cap {
+        invariant probes <= cur_cap
+        decreases cur_cap - probes
+        let st = unsafe { raw_read::<U8>(sp + usize_from_u32(idx)) };
+        if st == 0u8 { return false; }
+        if st == 1u8 && unsafe { raw_read::<U64>(kp + usize_from_u32(idx) * 8usize) } == key {
+            if out_val_ptr != 0usize {
+                let v = unsafe { raw_read::<U64>(vp + usize_from_u32(idx) * 8usize) };
+                unsafe { raw_write::<U64>(out_val_ptr, v); }
+            }
+            return true;
+        }
+        idx = (idx + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    false
+}
+
+pub fn rust_rt_map_remove(hdr_ptr: USize, key: U64, out_val_ptr: USize) -> Bool {
+    if hdr_ptr == 0usize { return false; }
+    let wsz = sizeof::<USize>();
+    let kp = unsafe { raw_read::<USize>(hdr_ptr) };
+    let vp = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    let sp = unsafe { raw_read::<USize>(hdr_ptr + wsz * 2usize) };
+    let cur_len = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 3usize) }, 131072u32);
+    let cur_cap = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 4usize) }, 131072u32);
+    if kp == 0usize || vp == 0usize || sp == 0usize || cur_cap == 0u32 { return false; }
+    let mask = cur_cap - 1u32;
+    var idx = u32_low(rust_rt_hash_u64(key)) & mask;
+    var probes = 0u32;
+    while probes < cur_cap {
+        invariant probes <= cur_cap
+        decreases cur_cap - probes
+        let st = unsafe { raw_read::<U8>(sp + usize_from_u32(idx)) };
+        if st == 0u8 { return false; }
+        if st == 1u8 && unsafe { raw_read::<U64>(kp + usize_from_u32(idx) * 8usize) } == key {
+            if out_val_ptr != 0usize {
+                let v = unsafe { raw_read::<U64>(vp + usize_from_u32(idx) * 8usize) };
+                unsafe { raw_write::<U64>(out_val_ptr, v); }
+            }
+            unsafe { raw_write::<U8>(sp + usize_from_u32(idx), 2u8); }
+            if cur_len > 0u32 {
+                unsafe { raw_write::<USize>(hdr_ptr + wsz * 3usize, usize_from_u32(cur_len - 1u32)); }
+            }
+            return true;
+        }
+        idx = (idx + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    false
+}
+
+pub fn rust_rt_map_clear(hdr_ptr: USize) -> Unit {
+    if hdr_ptr == 0usize { return; }
+    let wsz = sizeof::<USize>();
+    let sp = unsafe { raw_read::<USize>(hdr_ptr + wsz * 2usize) };
+    let cur_cap = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 4usize) }, 131072u32);
+    if sp != 0usize {
+        var i = 0u32;
+        while i < cur_cap {
+            invariant i <= cur_cap
+            decreases cur_cap - i
+            unsafe { raw_write::<U8>(sp + usize_from_u32(i), 0u8); }
+            i = i + 1u32;
+        }
+    }
+    unsafe { raw_write::<USize>(hdr_ptr + wsz * 3usize, 0usize); }
+}
+
+local fn rust_rt_map_find_val_ptr(hdr_ptr: USize, key: U64) -> USize {
+    if hdr_ptr == 0usize { return 0usize; }
+    let wsz = sizeof::<USize>();
+    let kp = unsafe { raw_read::<USize>(hdr_ptr) };
+    let vp = unsafe { raw_read::<USize>(hdr_ptr + wsz) };
+    let sp = unsafe { raw_read::<USize>(hdr_ptr + wsz * 2usize) };
+    let cur_cap = rust_rt_u32_from_usize_clamped(unsafe { raw_read::<USize>(hdr_ptr + wsz * 4usize) }, 131072u32);
+    if kp == 0usize || vp == 0usize || sp == 0usize || cur_cap == 0u32 { return 0usize; }
+    let mask = cur_cap - 1u32;
+    var idx = u32_low(rust_rt_hash_u64(key)) & mask;
+    var probes = 0u32;
+    while probes < cur_cap {
+        invariant probes <= cur_cap
+        decreases cur_cap - probes
+        let st = unsafe { raw_read::<U8>(sp + usize_from_u32(idx)) };
+        if st == 0u8 { return 0usize; }
+        if st == 1u8 && unsafe { raw_read::<U64>(kp + usize_from_u32(idx) * 8usize) } == key {
+            return vp + usize_from_u32(idx) * 8usize;
+        }
+        idx = (idx + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    0usize
+}
+
+pub fn rust_rt_map_entry_ptr(
+    hdr_ptr: USize,
+    key: U64,
+    default_val: U64,
+    val_sz: U32,
+    insert_if_missing: U32
+) -> USize {
+    let _ = val_sz;
+    if hdr_ptr == 0usize { return 0usize; }
+    prove hdr_ptr != 0usize
+    let existing = rust_rt_map_find_val_ptr(hdr_ptr, key);
+    if existing != 0usize { return existing; }
+    if insert_if_missing == 0u32 { return 0usize; }
+    if !rust_rt_map_insert(hdr_ptr, key, default_val) { return 0usize; }
+    rust_rt_map_find_val_ptr(hdr_ptr, key)
+}
+
+// ============================================================================
+// UTF-8 Validation & Radix Integer Formatting Kernels
+// ============================================================================
+
+local fn rust_rt_utf8_err(idx: USize, err_len: U64) -> U64 {
+    let hi = (err_len + 1u64) << 32u64;
+    let lo = u64_from_usize(idx) & 0xFFFF_FFFFu64;
+    let res = hi | lo;
+    prove res <= 0xFFFF_FFFF_FFFF_FFFFu64
+    res
+}
+
+// Validate UTF-8 bytes at `ptr[0..len]` per Rust `core::str::from_utf8` semantics.
+// Encoding:
+//   - `0u64` => valid UTF-8.
+//   - non-zero => invalid UTF-8 at byte offset `valid_up_to = res & 0xFFFF_FFFFu64`,
+//     with `raw_err = (res >> 32u64) - 1u64`:
+//       * `raw_err == 0u64` => incomplete sequence at EOF (`Utf8Error::error_len() == None`)
+//       * `raw_err in 1..=3` => maximal invalid prefix length (`Utf8Error::error_len() == Some(raw_err)`)
+pub fn rust_rt_utf8_validate(ptr: USize, len: USize) -> U64 {
+    if len == 0usize { return 0u64; }
+    if ptr == 0usize { return rust_rt_utf8_err(0usize, 1u64); }
+    var i: USize = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let b0 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i) });
+        var step: USize = 1usize;
+        if b0 < 0x80u32 {
+            step = 1usize;
+        } else if b0 < 0xC2u32 {
+            return rust_rt_utf8_err(i, 1u64);
+        } else if b0 <= 0xDFu32 {
+            if len - i < 2usize { return rust_rt_utf8_err(i, 0u64); }
+            let b1 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i + 1usize) });
+            if (b1 & 0xC0u32) != 0x80u32 { return rust_rt_utf8_err(i, 1u64); }
+            step = 2usize;
+        } else if b0 <= 0xEFu32 {
+            if len - i < 2usize { return rust_rt_utf8_err(i, 0u64); }
+            let b1 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i + 1usize) });
+            let b1_ok = if b0 == 0xE0u32 {
+                b1 >= 0xA0u32 && b1 <= 0xBFu32
+            } else if b0 == 0xEDu32 {
+                b1 >= 0x80u32 && b1 <= 0x9Fu32
+            } else {
+                (b1 & 0xC0u32) == 0x80u32
+            };
+            if !b1_ok { return rust_rt_utf8_err(i, 1u64); }
+            if len - i < 3usize { return rust_rt_utf8_err(i, 0u64); }
+            let b2 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i + 2usize) });
+            if (b2 & 0xC0u32) != 0x80u32 { return rust_rt_utf8_err(i, 2u64); }
+            step = 3usize;
+        } else if b0 <= 0xF4u32 {
+            if len - i < 2usize { return rust_rt_utf8_err(i, 0u64); }
+            let b1 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i + 1usize) });
+            let b1_ok = if b0 == 0xF0u32 {
+                b1 >= 0x90u32 && b1 <= 0xBFu32
+            } else if b0 == 0xF4u32 {
+                b1 >= 0x80u32 && b1 <= 0x8Fu32
+            } else {
+                (b1 & 0xC0u32) == 0x80u32
+            };
+            if !b1_ok { return rust_rt_utf8_err(i, 1u64); }
+            if len - i < 3usize { return rust_rt_utf8_err(i, 0u64); }
+            let b2 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i + 2usize) });
+            if (b2 & 0xC0u32) != 0x80u32 { return rust_rt_utf8_err(i, 2u64); }
+            if len - i < 4usize { return rust_rt_utf8_err(i, 0u64); }
+            let b3 = u32_from_u8(unsafe { raw_read::<U8>(ptr + i + 3usize) });
+            if (b3 & 0xC0u32) != 0x80u32 { return rust_rt_utf8_err(i, 3u64); }
+            step = 4usize;
+        } else {
+            return rust_rt_utf8_err(i, 1u64);
+        }
+        if step > len - i { break; }
+        i = i + step;
+    }
+    0u64
+}
+
+pub fn rust_rt_string_push_radix(
+    dst_ptr: USize,
+    val: U64,
+    base: U32,
+    width: U32,
+    flags: U32
+) -> Unit {
+    if dst_ptr == 0usize { return; }
+    let radix: U32 = if base == 2u32 || base == 8u32 || base == 10u32 || base == 16u32 {
+        base
+    } else {
+        10u32
+    };
+    let radix64: U64 = u64_from_u32(radix);
+    let upper = (flags & 1u32) != 0u32;
+    let pad_ch: U32 = if (flags & 2u32) != 0u32 { 48u32 } else { 32u32 };
+
+    var digs: [U8; 64] = zeroed;
+    let dptr = addr_of_mut(digs);
+    var ndigs: U32 = 0u32;
+    if val == 0u64 {
+        unsafe { raw_write::<U8>(dptr, 48u8); }
+        ndigs = 1u32;
+    } else {
+        var n = val;
+        while n > 0u64 && ndigs < 64u32 {
+            invariant ndigs <= 64u32
+            decreases 64u32 - ndigs
+            let d = u32_low(n % radix64);
+            let ch = if d < 10u32 {
+                48u32 + d
+            } else if upper {
+                55u32 + d
+            } else {
+                87u32 + d
+            };
+            unsafe { raw_write::<U8>(dptr + usize_from_u32(ndigs), u8_from_u32_trunc(ch)); }
+            n = n / radix64;
+            ndigs = ndigs + 1u32;
+        }
+    }
+
+    let clamped_w = if width > 1048576u32 { 1048576u32 } else { width };
+    if clamped_w > ndigs {
+        var pad_rem = clamped_w - ndigs;
+        while pad_rem > 0u32 {
+            decreases pad_rem
+            rust_rt_string_push_byte(dst_ptr, pad_ch);
+            pad_rem = pad_rem - 1u32;
+        }
+    }
+
+    var i = ndigs;
+    while i > 0u32 {
+        invariant i <= ndigs
+        decreases i
+        i = i - 1u32;
+        let b = unsafe { raw_read::<U8>(dptr + usize_from_u32(i)) };
+        rust_rt_string_push_byte(dst_ptr, u32_from_u8(b));
+    }
+}

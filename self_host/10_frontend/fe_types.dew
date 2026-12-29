@@ -26,6 +26,7 @@ const FES_WL_HEAD: U32 = 10u32      // 2-phase cycle-breaking worklist head (`FE
 const FES_WL_TAIL: U32 = 11u32      // 2-phase cycle-breaking worklist tail (`FEWL_*`)
 const FES_WL_COUNT: U32 = 12u32     // pending items in 2-phase worklist
 const FES_GINST_BUCKETS: U32 = 13u32 // lazy offset in `module` to 1024-word generic instantiation hash table
+const FES_FAT_DESC: U32 = 14u32     // cached immutable OP_STACK_ALLOCA descriptor for 2-word fat pointers
 const FES_WORDS: U32 = 24u32
 
 const FES_CTY_BUCKET_COUNT: U32 = 2048u32
@@ -91,6 +92,9 @@ const FETK_DYN: U32 = 14u32
 const FETK_STATIC_VAL: U32 = 15u32
 const FETK_ATOMIC_CELL: U32 = 16u32
 const FETK_BIT_INT: U32 = 17u32
+const FETK_CLOSURE: U32 = 18u32
+const FETK_ITER: U32 = 19u32
+const FETK_MAP: U32 = 20u32
 
 // Pointer, Optional, Slice, Array, and Bit-Int flags (`EXTRA` word)
 const FE_PTR_FLAG_CONST: U32 = 1u32
@@ -101,6 +105,7 @@ const FE_PTR_FLAG_C: U32 = 16u32
 const FE_PTR_FLAG_SENTINEL: U32 = 32u32
 
 const FE_OPT_FLAG_NICHE_NULL: U32 = 1u32
+const FE_OPT_FLAG_MEM_AGG: U32 = 2u32
 
 const FE_SLICE_FLAG_CONST: U32 = 1u32
 const FE_SLICE_FLAG_SENTINEL: U32 = 2u32
@@ -118,6 +123,7 @@ const FE_ABI_UNION: U32 = 4u32
 const FE_ABI_K1: U32 = 5u32
 const FE_ABI_ZIG: U32 = 6u32
 const FE_ABI_ZIG_PACKED: U32 = 7u32
+const FE_ABI_RUST: U32 = 8u32
 
 // Generic instantiation cache record (`FEGINST_*`, 5-word header + `NARGS` args)
 const FEGINST_NEXT: U32 = 0u32
@@ -255,6 +261,9 @@ fn fe_ty_dew(module: Words, fe_ty: U32) -> U32 {
     if fe_ty == FETY_COMPTIME_INT { return TY_I64; }
     if fe_ty == FETY_COMPTIME_FLOAT { return TY_F64; }
     if fe_ty == FETY_ERROR_SET || fe_ty == FETY_F16 { return TY_U16; }
+    if fe_ty == 0x0FFF_0012u32 { return TY_U32; }
+    if fe_ty == 0x0FFF_0015u32 || fe_ty == 0x0FFF_0016u32 { return TY_U64; }
+    if fe_ty >= 0x0FFF_0010u32 && fe_ty <= 0x0FFF_0014u32 { return target_usize_type(module); }
     fe_ty
 }
 
@@ -286,6 +295,11 @@ fn fe_ty_size(module: Words, fe_ty: U32) -> U32 {
     if fe_ty == FETY_COMPTIME_INT || fe_ty == FETY_COMPTIME_FLOAT || fe_ty >= FETY_STATIC_INT_BASE {
         return 8u32;
     }
+    if fe_ty == 0x0FFF_0010u32 || fe_ty == 0x0FFF_0011u32 { return 16u32; }
+    if fe_ty == 0x0FFF_0012u32 { return 4u32; }
+    if fe_ty == 0x0FFF_0013u32 { return fe_ptr_size(module) * 2u32; }
+    if fe_ty == 0x0FFF_0014u32 { return fe_ptr_size(module) * 3u32; }
+    if fe_ty == 0x0FFF_0015u32 || fe_ty == 0x0FFF_0016u32 { return 8u32; }
     if fe_ty_is_ext(fe_ty) {
         let off = fe_ty_ext_off(fe_ty);
         let end = off + FECTY_WORDS;
@@ -318,6 +332,10 @@ fn fe_ty_align(module: Words, fe_ty: U32) -> U32 {
     if fe_ty == FETY_RAW_PTR { return fe_ptr_size(module); }
     if fe_ty == FETY_F80 || fe_ty == FETY_F128 { return 16u32; }
     if fe_ty == FETY_ERROR_SET || fe_ty == FETY_F16 { return 2u32; }
+    if fe_ty == 0x0FFF_0010u32 || fe_ty == 0x0FFF_0011u32 { return 16u32; }
+    if fe_ty == 0x0FFF_0012u32 { return 4u32; }
+    if fe_ty == 0x0FFF_0013u32 || fe_ty == 0x0FFF_0014u32 { return fe_ptr_size(module); }
+    if fe_ty == 0x0FFF_0015u32 || fe_ty == 0x0FFF_0016u32 { return 8u32; }
     if fe_ty_is_ext(fe_ty) {
         let off = fe_ty_ext_off(fe_ty);
         if off + FECTY_WORDS <= module.length {
@@ -431,8 +449,14 @@ fn fe_intern_compound(
 }
 
 // O(1) lookup of an existing `FETK_OPT` / `FETK_ERR_UNION` compound type by `(kind, inner, extra)`
-// before synthesizing a new Dew enum shape.
-local fn fe_find_compound_by_kie(module: Words, kind: U32, inner: U32, extra: U32) -> U32 {
+// and representation mode (`want_mem`: true for inline-memory aggregates, false for Dew enum shapes).
+local fn fe_find_compound_by_kie_mode(
+    module: Words,
+    kind: U32,
+    inner: U32,
+    extra: U32,
+    want_mem: Bool
+) -> U32 {
     let base = fe_state_base(module);
     if base == 0u32 || base + FES_WORDS > module.length { return 0u32; }
     let buckets = module[base + FES_CTY_BUCKETS];
@@ -444,16 +468,24 @@ local fn fe_find_compound_by_kie(module: Words, kind: U32, inner: U32, extra: U3
     var rem = total;
     while rem > 0u32 && cur != 0u32 {
         decreases rem
-        if cur + FECTY_WORDS > module.length { break; }
+        if cur > module.length || module.length - cur < FECTY_WORDS { break; }
         if module[cur + FECTY_KIND] == kind &&
             module[cur + FECTY_INNER] == inner &&
-            module[cur + FECTY_EXTRA] == extra {
+            module[cur + FECTY_EXTRA] == extra &&
+            (!nominal_type(module[cur + FECTY_DEW_TY])) == want_mem {
             return FETY_EXT_BASE + cur;
         }
         cur = module[cur + FECTY_NEXT_HASH];
         rem = rem - 1u32;
     }
     0u32
+}
+
+// O(1) lookup of an existing `FETK_OPT` / `FETK_ERR_UNION` compound type by `(kind, inner, extra)`
+// before synthesizing a new Dew enum shape.
+local fn fe_find_compound_by_kie(module: Words, kind: U32, inner: U32, extra: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    fe_find_compound_by_kie_mode(module, kind, inner, extra, false)
 }
 
 // ============================================================================
@@ -529,8 +561,9 @@ fn fe_layout_struct_fields(
         return true;
     }
 
-    // Zig auto-layout: descending alignment via stable insertion sort on index permutation
-    if abi_mode == FE_ABI_ZIG {
+    // Zig / Rust auto-layout: descending alignment via stable insertion sort on index permutation
+    // (`FE_ABI_RUST` breaks alignment ties by descending size, then ascending declaration order).
+    if abi_mode == FE_ABI_ZIG || abi_mode == FE_ABI_RUST {
         let order_buf: Array<U32> = [];
         let order = &order_buf;
         var i = 0u32;
@@ -546,12 +579,19 @@ fn fe_layout_struct_fields(
             decreases n - si
             let key_idx = order[si];
             let key_al = if field_aligns[key_idx] == 0u32 { 1u32 } else { field_aligns[key_idx] };
+            let key_sz = field_sizes[key_idx];
             var j = si;
             while j > 0u32 {
                 decreases j
                 let prev_idx = order[j - 1u32];
                 let prev_al = if field_aligns[prev_idx] == 0u32 { 1u32 } else { field_aligns[prev_idx] };
-                if prev_al >= key_al { break; }
+                let prev_sz = field_sizes[prev_idx];
+                let in_order = if abi_mode == FE_ABI_RUST {
+                    prev_al > key_al || (prev_al == key_al && prev_sz >= key_sz)
+                } else {
+                    prev_al >= key_al
+                };
+                if in_order { break; }
                 order[j] = prev_idx;
                 j = j - 1u32;
             }
@@ -756,6 +796,7 @@ fn fe_synth_enum_shape(
     module[shape + MOD_FN_STATE] = 2u32;
     if !any_payload {
         module[shape + MOD_FN_SIG_FLAGS] = SHAPE_UNIT_ENUM;
+        module[shape + MOD_FN_INDEX] = TY_U32;
     }
     shape
 }
@@ -778,6 +819,99 @@ fn fe_ty_is_nonnull_niche(module: Words, fe_ty: U32) -> Bool {
         return nullable == 0u32;
     }
     false
+}
+
+fn fe_opt_is_mem_agg(module: Words, opt_ty: U32) -> Bool {
+    let kind = fe_ty_kind(module, opt_ty);
+    if kind != FETK_OPT { return false; }
+    let masked = fe_ty_extra(module, opt_ty) & FE_OPT_FLAG_MEM_AGG;
+    prove kind == FETK_OPT && masked <= FE_OPT_FLAG_MEM_AGG
+    masked != 0u32
+}
+
+fn fe_err_union_is_mem_agg(module: Words, eu_ty: U32) -> Bool {
+    let kind = fe_ty_kind(module, eu_ty);
+    if kind != FETK_ERR_UNION { return false; }
+    prove kind == FETK_ERR_UNION
+    !nominal_type(fe_ty_dew(module, eu_ty))
+}
+
+fn fe_opt_eu_pay_off(module: Words, fe_ty: U32) -> U32 {
+    returns(off => off >= 4u32)
+    let off = fe_ty_aux(module, fe_ty);
+    if off < 4u32 { 4u32 } else { off }
+}
+
+fn fe_mem_pay_size(module: Words, fe_ty: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    var sz = fe_ty_size(module, fe_ty);
+    let dty = fe_ty_dew(module, fe_ty);
+    if nominal_type(dty) {
+        let shape = dty - TY_NOMINAL_BASE;
+        if shape <= module.length && module.length - shape >= MOD_FN_STRIDE {
+            prove shape + MOD_FN_STRIDE <= module.length
+            let is_unit_enum = module[shape + MOD_FN_KIND] == MOD_KIND_ENUM &&
+                (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32;
+            if !is_unit_enum {
+                let words = module[shape + MOD_FN_CALLS_TAIL];
+                if words <= 0x3FFF_FFFFu32 {
+                    let nom_sz = words * 4u32;
+                    if nom_sz > sz { sz = nom_sz; }
+                }
+            }
+        }
+    }
+    sz
+}
+
+fn fe_mem_pay_align(module: Words, fe_ty: U32) -> U32 {
+    returns(al => al >= 1u32)
+    var al = fe_ty_align(module, fe_ty);
+    let dty = fe_ty_dew(module, fe_ty);
+    if nominal_type(dty) {
+        let shape = dty - TY_NOMINAL_BASE;
+        if shape <= module.length && module.length - shape >= MOD_FN_STRIDE {
+            let is_unit_enum = module[shape + MOD_FN_KIND] == MOD_KIND_ENUM &&
+                (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32;
+            if !is_unit_enum && al < 4u32 {
+                al = 4u32;
+            }
+        }
+    }
+    al
+}
+
+fn fe_ty_is_fat_ptr_pay(module: Words, fe_ty: U32) -> Bool {
+    if fe_ty == 0x0FFF_0013u32 {
+        prove fe_ty == 0x0FFF_0013u32
+        return true;
+    }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk == FETK_DYN {
+        prove tk == FETK_DYN
+        return true;
+    }
+    if tk != FETK_SLICE { return false; }
+    let psz = fe_ptr_size(module);
+    prove tk == FETK_SLICE && psz >= 4u32 && psz <= 8u32
+    fe_ty_size(module, fe_ty) == psz * 2u32
+}
+
+fn fe_ty_is_mem_agg_pay(module: Words, fe_ty: U32) -> Bool {
+    if fe_ty == 0x0FFF_0010u32 || fe_ty == 0x0FFF_0011u32 ||
+        fe_ty == 0x0FFF_0013u32 || fe_ty == 0x0FFF_0014u32 {
+        prove fe_ty >= 0x0FFF_0010u32 && fe_ty <= 0x0FFF_0014u32
+        return true;
+    }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk == FETK_MEM_STRUCT || tk == FETK_ARRAY || tk == FETK_SLICE ||
+        tk == FETK_LIST || tk == FETK_MAP || tk == FETK_DYN || tk == FETK_ATOMIC_CELL {
+        return true;
+    }
+    if (tk == FETK_STRUCT || tk == FETK_ENUM) && !nominal_type(fe_ty_dew(module, fe_ty)) {
+        return true;
+    }
+    fe_opt_is_mem_agg(module, fe_ty) || fe_err_union_is_mem_agg(module, fe_ty)
 }
 
 fn fe_make_ptr_ty(module: Words, inner_ty: U32, ptr_flags: U32) -> U32 {
@@ -859,6 +993,52 @@ fn fe_make_err_union_ty(module: Words, ok_ty: U32, err_ty: U32) -> U32 {
     let res_sz = if raw_sz == U32_MAX { U32_MAX } else { layout_align_up_checked(raw_sz, res_al) };
     let dew_ty = shape + TY_NOMINAL_BASE;
     fe_intern_compound(module, u32_pair(FETK_ERR_UNION, ok_ty), u32_pair(shape, dew_ty), u32_pair(res_sz, res_al), err_ty)
+}
+
+fn fe_make_opt_mem_ty(module: Words, inner_ty: U32) -> U32 {
+    let cached = fe_find_compound_by_kie_mode(module, FETK_OPT, inner_ty, FE_OPT_FLAG_MEM_AGG, true);
+    if cached != 0u32 { return cached; }
+
+    let in_sz = fe_mem_pay_size(module, inner_ty);
+    let in_al = fe_mem_pay_align(module, inner_ty);
+    let opt_al = if in_al > 4u32 { in_al } else { 4u32 };
+    prove opt_al >= 4u32
+    let pay_off = layout_align_up_checked(4u32, opt_al);
+    let raw_sz = if pay_off == U32_MAX { U32_MAX } else { layout_add_checked(pay_off, in_sz) };
+    let opt_sz = if raw_sz == U32_MAX { U32_MAX } else { layout_align_up_checked(raw_sz, opt_al) };
+    let uty = target_usize_type(module);
+    fe_intern_compound(
+        module,
+        u32_pair(FETK_OPT, inner_ty),
+        u32_pair(pay_off, uty),
+        u32_pair(opt_sz, opt_al),
+        FE_OPT_FLAG_MEM_AGG
+    )
+}
+
+fn fe_make_err_union_mem_ty(module: Words, ok_ty: U32, err_ty: U32) -> U32 {
+    let cached = fe_find_compound_by_kie_mode(module, FETK_ERR_UNION, ok_ty, err_ty, true);
+    if cached != 0u32 { return cached; }
+
+    let ok_sz = fe_mem_pay_size(module, ok_ty);
+    let err_sz = fe_mem_pay_size(module, err_ty);
+    let ok_al = fe_mem_pay_align(module, ok_ty);
+    let err_al = fe_mem_pay_align(module, err_ty);
+    let max_psz = if ok_sz > err_sz { ok_sz } else { err_sz };
+    let max_pal = if ok_al > err_al { ok_al } else { err_al };
+    let res_al = if max_pal > 4u32 { max_pal } else { 4u32 };
+    prove max_psz >= ok_sz && max_psz >= err_sz && res_al >= 4u32
+    let pay_off = layout_align_up_checked(4u32, res_al);
+    let raw_sz = if pay_off == U32_MAX { U32_MAX } else { layout_add_checked(pay_off, max_psz) };
+    let res_sz = if raw_sz == U32_MAX { U32_MAX } else { layout_align_up_checked(raw_sz, res_al) };
+    let uty = target_usize_type(module);
+    fe_intern_compound(
+        module,
+        u32_pair(FETK_ERR_UNION, ok_ty),
+        u32_pair(pay_off, uty),
+        u32_pair(res_sz, res_al),
+        err_ty
+    )
 }
 
 fn fe_make_slice_ty(module: Words, elem_ty: U32, slice_flags: U32) -> U32 {
@@ -960,7 +1140,7 @@ local fn fe_ginst_hash(template_id: U32, args: Words) -> U32 {
     idx
 }
 
-local fn fe_ginst_find_rec(module: Words, template_id: U32, args: Words) -> U32 {
+fn fe_ginst_find_rec(module: Words, template_id: U32, args: Words) -> U32 {
     let base = fe_state_base(module);
     if base == 0u32 || base + FES_WORDS > module.length { return 0u32; }
     let buckets = module[base + FES_GINST_BUCKETS];

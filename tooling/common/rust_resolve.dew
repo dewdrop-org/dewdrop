@@ -1,0 +1,2830 @@
+// Pure-Dew Cargo package (`Cargo.toml` / `Cargo.lock` / `vendor/` /
+// `$CARGO_HOME/registry/src/*/`) and multi-file Rust `mod foo;` resolver.
+//
+// Zero external dependencies, zero libc, every function <= 6 params,
+// verifiable under `--prove-strict`.
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/fs.dew,
+//           stdlib/files.dew, stdlib/path.dew, stdlib/env.dew.
+
+pub const RUST_RESOLVE_OK: I32 = 0i32
+pub const RUST_RESOLVE_ERR_MANIFEST: I32 = 1i32
+pub const RUST_RESOLVE_ERR_MISSING: I32 = 2i32
+pub const RUST_RESOLVE_ERR_IO: I32 = 3i32
+
+local const RR_MAX_FILE_BYTES: U32 = 16777216u32
+local const RR_MAX_CRATES: U32 = 128u32
+local const RR_MAX_MOD_DEPTH: U32 = 16u32
+local const RR_NONE: U32 = 4294967295u32
+
+proof "Rust Cargo resolver status invariants" {
+    prove RUST_RESOLVE_OK == 0i32
+    prove RUST_RESOLVE_ERR_MANIFEST == 1i32
+    prove RUST_RESOLVE_ERR_MISSING == 2i32
+    prove RUST_RESOLVE_ERR_IO == 3i32
+}
+
+// ============================================================================
+// Byte / Slice / Packed-List Helpers
+// ============================================================================
+
+local fn rr_is_space(b: U8) -> Bool {
+    returns(r => !r || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+local fn rr_is_hspace(b: U8) -> Bool {
+    returns(r => !r || b == b' ' || b == b'\t')
+    b == b' ' || b == b'\t'
+}
+
+local fn rr_is_ident_start(b: U8) -> Bool {
+    returns(r => !r || b >= b'A')
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
+}
+
+local fn rr_is_ident_cont(b: U8) -> Bool {
+    returns(r => !r || b >= b'-')
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+        (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
+}
+
+local fn rr_is_rs_ident_cont(b: U8) -> Bool {
+    returns(r => !r || b >= b'0')
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+        (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+local fn rr_append_str(dst: &Array<U8>, s: String) -> Unit {
+    if s == null { return; }
+    let n = s.len;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        dst.push(s[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn rr_append_slice(dst: &Array<U8>, src: &Array<U8>, start: U32, len: U32) -> Unit {
+    let slen = src.length;
+    if len == 0u32 || start >= slen { return; }
+    let end = if len <= slen - start { start + len } else { slen };
+    if end > start {
+        prove end > start
+        let _ = bytes_slice_append(dst, src, start, end);
+    }
+}
+
+local fn rr_append_crate_ident(dst: &Array<U8>, src: &Array<U8>, start: U32, len: U32) -> Unit {
+    let slen = src.length;
+    if len == 0u32 || start >= slen { return; }
+    let eff = if len <= slen - start { len } else { slen - start };
+    var i = 0u32;
+    while i < eff {
+        invariant i <= eff
+        decreases eff - i
+        let b = src[start + i];
+        dst.push(if b == b'-' { b'_' } else { b });
+        i = i + 1u32;
+    }
+}
+
+local fn rr_slice_eq_str(buf: &Array<U8>, off: U32, len: U32, s: String) -> Bool {
+    if s == null || len != s.len { return false; }
+    if off > buf.length || len > buf.length - off { return false; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        if buf[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn rr_buf_eq(a: &Array<U8>, b: &Array<U8>) -> Bool {
+    let n = a.length;
+    if n != b.length { return false; }
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if a[i] != b[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn rr_buf_gt(a: &Array<U8>, b: &Array<U8>) -> Bool {
+    let al = a.length;
+    let bl = b.length;
+    let lim = if al < bl { al } else { bl };
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        if a[i] != b[i] { return a[i] > b[i]; }
+        i = i + 1u32;
+    }
+    al > bl
+}
+
+local fn rr_buf_starts_with(buf: &Array<U8>, prefix: &Array<U8>) -> Bool {
+    let plen = prefix.length;
+    if buf.length < plen { return false; }
+    var i = 0u32;
+    while i < plen {
+        invariant i <= plen
+        decreases plen - i
+        if buf[i] != prefix[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn rr_is_regular_file(path: &Array<U8>) -> Bool {
+    let plen = path.length;
+    if plen == 0u32 { return false; }
+    prove plen > 0u32
+    match dir_stat_bytes(fs_cwd(), path) {
+        Ok(st) => st.kind is FileKind::Regular
+        Err(_) => false
+    }
+}
+
+local fn rr_is_dir(path: &Array<U8>) -> Bool {
+    let plen = path.length;
+    if plen == 0u32 { return false; }
+    prove plen > 0u32
+    match dir_stat_bytes(fs_cwd(), path) {
+        Ok(st) => st.kind is FileKind::Directory
+        Err(_) => false
+    }
+}
+
+local fn rr_pack_push(packed: &Array<U8>, item: &Array<U8>) -> Unit {
+    let ilen = item.length;
+    if ilen > 0u32 {
+        prove ilen > 0u32
+        rr_append_slice(packed, item, 0u32, ilen);
+    }
+    packed.push(0u8);
+}
+
+local fn rr_pack_count(packed: &Array<U8>) -> U32 {
+    let n = packed.length;
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if packed[i] == 0u8 { cnt = cnt + 1u32; }
+        i = i + 1u32;
+    }
+    cnt
+}
+
+local fn rr_find_nul(buf: &Array<U8>, start: U32) -> U32 {
+    let n = buf.length;
+    if start >= n { return n; }
+    let rem = n - start;
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem
+        decreases rem - i
+        if buf[start + i] == 0u8 { return start + i; }
+        i = i + 1u32;
+    }
+    n
+}
+
+local fn rr_pack_get(packed: &Array<U8>, idx: U32, out: &Array<U8>) -> Bool {
+    bytes_buf_clear(out);
+    let n = packed.length;
+    var cur = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let end = rr_find_nul(packed, i);
+        if end < i || end > n { break; }
+        if cur == idx {
+            rr_append_slice(out, packed, i, end - i);
+            return true;
+        }
+        cur = cur + 1u32;
+        let ni = if end < n { end + 1u32 } else { n };
+        if ni <= i || ni > n { break; }
+        i = ni;
+    }
+    false
+}
+
+local fn rr_pack_contains(packed: &Array<U8>, needle: &Array<U8>) -> Bool {
+    let cnt = rr_pack_count(packed);
+    let item: Array<U8> = [];
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        if rr_pack_get(packed, i, &item) && rr_buf_eq(&item, needle) { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn rr_append_u32_dec(dst: &Array<U8>, v: U32) -> Unit {
+    let digs: Array<U8> = [];
+    var n = v;
+    if n == 0u32 { digs.push(b'0'); }
+    var steps = 0u32;
+    while n > 0u32 && steps < 10u32 {
+        invariant steps <= 10u32
+        decreases 10u32 - steps
+        digs.push(u8_from_u32_trunc(48u32 + (n % 10u32)));
+        n = n / 10u32;
+        steps = steps + 1u32;
+    }
+    var i = digs.length;
+    while i > 0u32 {
+        decreases i
+        i = i - 1u32;
+        dst.push(digs[i]);
+    }
+}
+
+// ============================================================================
+// Minimal TOML Primitives for `Cargo.toml` & `Cargo.lock`
+// ============================================================================
+
+local fn rr_toml_skip_hspace(buf: &Array<U8>, pos: U32, end: U32) -> U32 {
+    returns(r => r <= end)
+    var p = if pos > end { end } else { pos };
+    while p < end && rr_is_hspace(buf[p]) {
+        invariant p <= end
+        decreases end - p
+        p = p + 1u32;
+    }
+    p
+}
+
+local fn rr_toml_find_eol(buf: &Array<U8>, pos: U32, n: U32) -> U32 {
+    returns(r => r <= n)
+    var p = if pos > n { n } else { pos };
+    while p < n && buf[p] != b'\n' {
+        invariant p <= n
+        decreases n - p
+        p = p + 1u32;
+    }
+    p
+}
+
+// Parse a TOML quoted string (`"..."` or `'...'`) starting at `pos`, writing unquoted bytes into `out`.
+// Returns index right after closing quote, or `pos` if not a string.
+local fn rr_toml_parse_str(buf: &Array<U8>, pos: U32, end: U32, out: &Array<U8>) -> U32 {
+    returns(r => r <= end)
+    bytes_buf_clear(out);
+    if pos >= end || end > buf.length { return if pos > end { end } else { pos }; }
+    let q = buf[pos];
+    if q != b'"' && q != b'\'' { return pos; }
+    var p = pos + 1u32;
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let b = buf[p];
+        if b == q { return p + 1u32; }
+        if q == b'"' && b == b'\\' && end - p >= 2u32 {
+            p = p + 1u32;
+            out.push(buf[p]);
+            p = p + 1u32;
+            continue;
+        }
+        out.push(b);
+        p = p + 1u32;
+    }
+    end
+}
+
+// Parse a TOML string array `["a", "b"]` (single or multi-line, skipping `#` comments)
+// starting at `[`, appending comma-separated items to `out_csv`.
+local fn rr_toml_parse_str_list(buf: &Array<U8>, pos: U32, end: U32, out_csv: &Array<U8>) -> U32 {
+    returns(r => r <= end)
+    if pos >= end || end > buf.length || buf[pos] != b'[' {
+        return if pos > end { end } else { pos };
+    }
+    var p = pos + 1u32;
+    let item: Array<U8> = [];
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let b = buf[p];
+        if b == b']' { return p + 1u32; }
+        if b == b'#' {
+            let eol = rr_toml_find_eol(buf, p, end);
+            let np = if eol < end { eol + 1u32 } else { end };
+            if np <= p || np > end { break; }
+            p = np;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let nxt = rr_toml_parse_str(buf, p, end, &item);
+            if item.length > 0u32 {
+                if out_csv.length > 0u32 { out_csv.push(b','); }
+                rr_append_slice(out_csv, &item, 0u32, item.length);
+            }
+            if nxt <= p || nxt > end { break; }
+            p = nxt;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    end
+}
+
+local fn rr_csv_contains(csv: &Array<U8>, needle: &Array<U8>) -> Bool {
+    if needle.length == 0u32 { return false; }
+    let n = csv.length;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var e = p;
+        while e < n && csv[e] != b',' {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        if e - p == needle.length {
+            var eq = true;
+            var k = 0u32;
+            while k < needle.length {
+                invariant k <= needle.length
+                decreases needle.length - k
+                if csv[p + k] != needle[k] { eq = false; break; }
+                k = k + 1u32;
+            }
+            if eq { return true; }
+        }
+        let np = if e < n { e + 1u32 } else { n };
+        if np <= p || np > n { break; }
+        p = np;
+    }
+    false
+}
+
+local fn rr_csv_add_unique_flag(dst_csv: &Array<U8>, feat: &Array<U8>) -> Bool {
+    let flen = feat.length;
+    if flen == 0u32 { return false; }
+    prove flen > 0u32
+    if rr_csv_contains(dst_csv, feat) { return false; }
+    if dst_csv.length > 0u32 { dst_csv.push(b','); }
+    rr_append_slice(dst_csv, feat, 0u32, flen);
+    true
+}
+
+local fn rr_csv_merge_flag(dst_csv: &Array<U8>, src_csv: &Array<U8>) -> Bool {
+    let n = src_csv.length;
+    let tok: Array<U8> = [];
+    var changed = false;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var e = p;
+        while e < n && src_csv[e] != b',' {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        bytes_buf_clear(&tok);
+        rr_append_slice(&tok, src_csv, p, e - p);
+        if rr_csv_add_unique_flag(dst_csv, &tok) { changed = true; }
+        let np = if e < n { e + 1u32 } else { n };
+        if np <= p || np > n { break; }
+        p = np;
+    }
+    changed
+}
+
+// Append a CSV feature name into `dst_csv` only if not already present (dedup).
+local fn rr_csv_add_unique(dst_csv: &Array<U8>, feat: &Array<U8>) -> Unit {
+    if feat.length == 0u32 { return; }
+    let n = dst_csv.length;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var e = p;
+        while e < n && dst_csv[e] != b',' {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        if e - p == feat.length {
+            var eq = true;
+            var k = 0u32;
+            while k < feat.length {
+                invariant k <= feat.length
+                decreases feat.length - k
+                if dst_csv[p + k] != feat[k] { eq = false; break; }
+                k = k + 1u32;
+            }
+            if eq { return; }
+        }
+        let np = if e < n { e + 1u32 } else { n };
+        if np <= p || np > n { break; }
+        p = np;
+    }
+    if dst_csv.length > 0u32 { dst_csv.push(b','); }
+    rr_append_slice(dst_csv, feat, 0u32, feat.length);
+}
+
+local fn rr_csv_merge(dst_csv: &Array<U8>, src_csv: &Array<U8>) -> Unit {
+    let n = src_csv.length;
+    let tok: Array<U8> = [];
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var e = p;
+        while e < n && src_csv[e] != b',' {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        bytes_buf_clear(&tok);
+        rr_append_slice(&tok, src_csv, p, e - p);
+        rr_csv_add_unique(dst_csv, &tok);
+        let np = if e < n { e + 1u32 } else { n };
+        if np <= p || np > n { break; }
+        p = np;
+    }
+}
+
+// ============================================================================
+// Cargo.lock Parser (`[[package]]` -> packed `name\0version\0...`)
+// ============================================================================
+
+local fn rr_parse_cargo_lock(lock_path: &Array<U8>, out_pairs: &Array<U8>) -> Unit {
+    if !rr_is_regular_file(lock_path) { return; }
+    let data: Array<U8> = [];
+    if !read_path(lock_path, &data, RR_MAX_FILE_BYTES) { return; }
+    let n = data.length;
+    var p = 0u32;
+    var in_pkg = false;
+    let cur_name: Array<U8> = [];
+    let cur_ver: Array<U8> = [];
+    let val: Array<U8> = [];
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let eol = rr_toml_find_eol(&data, p, n);
+        let le = if eol > p && data[eol - 1u32] == b'\r' { eol - 1u32 } else { eol };
+        let s = rr_toml_skip_hspace(&data, p, le);
+        if s < le && data[s] != b'#' {
+            if data[s] == b'[' {
+                if in_pkg && cur_name.length > 0u32 && cur_ver.length > 0u32 {
+                    rr_pack_push(out_pairs, &cur_name);
+                    rr_pack_push(out_pairs, &cur_ver);
+                }
+                bytes_buf_clear(&cur_name);
+                bytes_buf_clear(&cur_ver);
+                in_pkg = rr_slice_eq_str(&data, s, if le - s >= 11u32 { 11u32 } else { le - s }, "[[package]]");
+            } else if in_pkg {
+                var ke = s;
+                while ke < le && rr_is_ident_cont(data[ke]) {
+                    invariant ke <= le
+                    decreases le - ke
+                    ke = ke + 1u32;
+                }
+                let eqp = rr_toml_skip_hspace(&data, ke, le);
+                if eqp < le && data[eqp] == b'=' {
+                    let vp = rr_toml_skip_hspace(&data, eqp + 1u32, le);
+                    if rr_slice_eq_str(&data, s, ke - s, "name") {
+                        let _ = rr_toml_parse_str(&data, vp, le, &cur_name);
+                    } else if rr_slice_eq_str(&data, s, ke - s, "version") {
+                        let _ = rr_toml_parse_str(&data, vp, le, &cur_ver);
+                    }
+                    let _ = &val;
+                }
+            }
+        }
+        let np = if eol < n { eol + 1u32 } else { n };
+        if np <= p || np > n { break; }
+        p = np;
+    }
+    if in_pkg && cur_name.length > 0u32 && cur_ver.length > 0u32 {
+        rr_pack_push(out_pairs, &cur_name);
+        rr_pack_push(out_pairs, &cur_ver);
+    }
+}
+
+local fn rr_lock_lookup(lock_pairs: &Array<U8>, pkg_name: &Array<U8>, out_ver: &Array<U8>) -> Bool {
+    bytes_buf_clear(out_ver);
+    let cnt = rr_pack_count(lock_pairs);
+    let k: Array<U8> = [];
+    var i = 0u32;
+    while cnt - i >= 2u32 {
+        invariant i <= cnt
+        decreases cnt - i
+        if rr_pack_get(lock_pairs, i, &k) && rr_buf_eq(&k, pkg_name) {
+            return rr_pack_get(lock_pairs, i + 1u32, out_ver);
+        }
+        i = i + 2u32;
+    }
+    false
+}
+
+// ============================================================================
+// Cargo.toml Parser (Deps + [lib] + [features] + [workspace])
+// ============================================================================
+// Each emitted dependency occupies 6 packed items in `out_deps`:
+//   [0] alias_name, [1] pkg_name, [2] version_req, [3] path_rel,
+//   [4] "<df><opt><ws>" (3 bytes: '1'/'0' each), [5] features_csv
+
+local fn rr_parse_inline_dep_table(
+    buf: &Array<U8>,
+    span: U64,
+    out_pkg: &Array<U8>,
+    out_ver: &Array<U8>,
+    out_path: &Array<U8>,
+    out_feats_flags: &Array<U8>
+) -> Unit {
+    // `out_feats_flags` receives: [0]=def('1'/'0'), [1]=opt('0'/'1'), [2]=ws('0'/'1'), [3..]=CSV features.
+    let s0 = u32_low(span);
+    let e0 = u32_high(span);
+    bytes_buf_clear(out_feats_flags);
+    if s0 >= e0 || e0 > buf.length {
+        out_feats_flags.push(b'1');
+        out_feats_flags.push(b'0');
+        out_feats_flags.push(b'0');
+        return;
+    }
+    var def_feats = true;
+    var is_opt = false;
+    var is_ws = false;
+    let feats: Array<U8> = [];
+    let tmp: Array<U8> = [];
+    var p = s0;
+    while p < e0 {
+        invariant p <= e0
+        decreases e0 - p
+        let b = buf[p];
+        if rr_is_space(b) || b == b',' || b == b'{' || b == b'}' {
+            p = p + 1u32;
+            continue;
+        }
+        let ks = p;
+        var ke = ks;
+        while ke < e0 && rr_is_ident_cont(buf[ke]) {
+            invariant ke <= e0
+            decreases e0 - ke
+            ke = ke + 1u32;
+        }
+        let eqp = rr_toml_skip_hspace(buf, ke, e0);
+        var next_p = if ke > ks { ke } else { ks + 1u32 };
+        if eqp < e0 && buf[eqp] == b'=' {
+            let vp = rr_toml_skip_hspace(buf, eqp + 1u32, e0);
+            if vp >= e0 { break; }
+            if buf[vp] == b'"' || buf[vp] == b'\'' {
+                let nxt = rr_toml_parse_str(buf, vp, e0, &tmp);
+                if rr_slice_eq_str(buf, ks, ke - ks, "version") {
+                    bytes_buf_clear(out_ver);
+                    rr_append_slice(out_ver, &tmp, 0u32, tmp.length);
+                } else if rr_slice_eq_str(buf, ks, ke - ks, "path") {
+                    bytes_buf_clear(out_path);
+                    rr_append_slice(out_path, &tmp, 0u32, tmp.length);
+                } else if rr_slice_eq_str(buf, ks, ke - ks, "package") {
+                    bytes_buf_clear(out_pkg);
+                    rr_append_slice(out_pkg, &tmp, 0u32, tmp.length);
+                }
+                next_p = nxt;
+            } else if buf[vp] == b'[' {
+                next_p = rr_toml_parse_str_list(buf, vp, e0, &feats);
+            } else {
+                var ve = vp;
+                while ve < e0 && rr_is_ident_cont(buf[ve]) {
+                    invariant ve <= e0
+                    decreases e0 - ve
+                    ve = ve + 1u32;
+                }
+                if rr_slice_eq_str(buf, ks, ke - ks, "default-features") {
+                    if rr_slice_eq_str(buf, vp, ve - vp, "false") { def_feats = false; }
+                } else if rr_slice_eq_str(buf, ks, ke - ks, "optional") {
+                    if rr_slice_eq_str(buf, vp, ve - vp, "true") { is_opt = true; }
+                } else if rr_slice_eq_str(buf, ks, ke - ks, "workspace") {
+                    if rr_slice_eq_str(buf, vp, ve - vp, "true") { is_ws = true; }
+                }
+                next_p = if ve > vp { ve } else { vp + 1u32 };
+            }
+        }
+        if next_p <= p || next_p > e0 { break; }
+        p = next_p;
+    }
+    out_feats_flags.push(if def_feats { b'1' } else { b'0' });
+    out_feats_flags.push(if is_opt { b'1' } else { b'0' });
+    out_feats_flags.push(if is_ws { b'1' } else { b'0' });
+    rr_append_slice(out_feats_flags, &feats, 0u32, feats.length);
+}
+
+local fn rr_flush_sec_dep(
+    alias: &Array<U8>,
+    pkg: &Array<U8>,
+    ver: &Array<U8>,
+    path: &Array<U8>,
+    flags_feats: &Array<U8>,
+    out_deps: &Array<U8>
+) -> Unit {
+    let alen = alias.length;
+    if alen == 0u32 { return; }
+    prove alen > 0u32
+    let eff_pkg: Array<U8> = [];
+    if pkg.length > 0u32 { rr_append_slice(&eff_pkg, pkg, 0u32, pkg.length); }
+    else { rr_append_slice(&eff_pkg, alias, 0u32, alias.length); }
+    rr_pack_push(out_deps, alias);
+    rr_pack_push(out_deps, &eff_pkg);
+    rr_pack_push(out_deps, ver);
+    rr_pack_push(out_deps, path);
+    let df: Array<U8> = [];
+    df.push(if flags_feats.length > 0u32 && flags_feats[0u32] == b'0' { b'0' } else { b'1' });
+    let opt_raw = if flags_feats.length > 1u32 { flags_feats[1u32] } else { b'0' };
+    df.push(if opt_raw == b'1' || opt_raw == b'3' { b'1' } else { b'0' });
+    df.push(if flags_feats.length > 2u32 && flags_feats[2u32] == b'1' { b'1' } else { b'0' });
+    df.push(if opt_raw == b'2' || opt_raw == b'3' { b'1' } else { b'0' });
+    rr_pack_push(out_deps, &df);
+    let fcsv: Array<U8> = [];
+    if flags_feats.length > 3u32 {
+        rr_append_slice(&fcsv, flags_feats, 3u32, flags_feats.length - 3u32);
+    }
+    rr_pack_push(out_deps, &fcsv);
+}
+
+// Parse a `Cargo.toml`:
+// - `out_meta`: packed [0]=pkg_name, [1]=lib_name, [2]=lib_path, [3]=default_feats_csv,
+//               [4]=is_proc_macro('1'/'0'), [5]=pkg_version, [6]=build_setting("0"=false,""=auto,else path)
+// - `out_deps`: 6-item stride dependency records (including `optional = true` & `workspace = true`,
+//               plus `[dev-dependencies]` tagged with `df[3] == '1'` when `include_dev_deps` is true)
+// - `out_feat_defs`: packed pairs [feat_name, rhs_csv, ...] from `[features]`
+local fn rr_parse_cargo_toml(
+    toml_path: &Array<U8>,
+    out_meta: &Array<U8>,
+    out_deps: &Array<U8>,
+    out_feat_defs: &Array<U8>,
+    include_dev_deps: Bool
+) -> Bool {
+    bytes_buf_clear(out_meta);
+    bytes_buf_clear(out_feat_defs);
+    let data: Array<U8> = [];
+    if !read_path(toml_path, &data, RR_MAX_FILE_BYTES) { return false; }
+
+    let pkg_name: Array<U8> = [];
+    let pkg_ver: Array<U8> = [];
+    let build_cfg: Array<U8> = [];
+    let lib_name: Array<U8> = [];
+    let lib_path: Array<U8> = [];
+    let def_feats: Array<U8> = [];
+    var is_proc_macro = false;
+
+    // Active `[dependencies.<alias>]` / `[dev-dependencies.<alias>]` accumulator
+    let sdep_alias: Array<U8> = [];
+    let sdep_pkg: Array<U8> = [];
+    let sdep_ver: Array<U8> = [];
+    let sdep_path: Array<U8> = [];
+    let sdep_ff: Array<U8> = []; // [0]=def, [1]=opt/dev('0'=req,'1'=opt,'2'=dev,'3'=dev+opt), [2]=ws, [3..]=csv
+
+    // Section kind: 0=other, 1=package, 2=lib, 3=features, 4=[dev-]dependencies, 5=[dev-]dependencies.<name>
+    var sec = 0u32;
+    var sec_is_dev = false;
+    let tmp: Array<U8> = [];
+    let tmp_pkg: Array<U8> = [];
+    let tmp_ver: Array<U8> = [];
+    let tmp_path: Array<U8> = [];
+    let tmp_ff: Array<U8> = [];
+    let key_buf: Array<U8> = [];
+
+    let n = data.length;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let eol = rr_toml_find_eol(&data, p, n);
+        let le = if eol > p && data[eol - 1u32] == b'\r' { eol - 1u32 } else { eol };
+        let s = rr_toml_skip_hspace(&data, p, le);
+        var next_pos = if eol < n { eol + 1u32 } else { n };
+        if s < le && data[s] != b'#' {
+            if data[s] == b'[' {
+                if sec == 5u32 {
+                    if sec_is_dev && sdep_ff.length >= 2u32 {
+                        sdep_ff[1u32] = if sdep_ff[1u32] == b'1' { b'3' } else { b'2' };
+                    }
+                    rr_flush_sec_dep(&sdep_alias, &sdep_pkg, &sdep_ver, &sdep_path, &sdep_ff, out_deps);
+                    bytes_buf_clear(&sdep_alias);
+                }
+                var rb = s + 1u32;
+                while rb < le && data[rb] != b']' {
+                    invariant rb <= le
+                    decreases le - rb
+                    rb = rb + 1u32;
+                }
+                let hlen = if rb > s + 1u32 { rb - (s + 1u32) } else { 0u32 };
+                sec_is_dev = false;
+                if rr_slice_eq_str(&data, s + 1u32, hlen, "package") { sec = 1u32; }
+                else if rr_slice_eq_str(&data, s + 1u32, hlen, "lib") { sec = 2u32; }
+                else if rr_slice_eq_str(&data, s + 1u32, hlen, "features") { sec = 3u32; }
+                else if rr_slice_eq_str(&data, s + 1u32, hlen, "dependencies") { sec = 4u32; }
+                else if include_dev_deps && rr_slice_eq_str(&data, s + 1u32, hlen, "dev-dependencies") {
+                    sec = 4u32;
+                    sec_is_dev = true;
+                } else if hlen > 13u32 && rr_slice_eq_str(&data, s + 1u32, 13u32, "dependencies.") {
+                    sec = 5u32;
+                    bytes_buf_clear(&sdep_alias);
+                    rr_append_slice(&sdep_alias, &data, s + 14u32, hlen - 13u32);
+                    bytes_buf_clear(&sdep_pkg);
+                    bytes_buf_clear(&sdep_ver);
+                    bytes_buf_clear(&sdep_path);
+                    bytes_buf_clear(&sdep_ff);
+                    sdep_ff.push(b'1');
+                    sdep_ff.push(b'0');
+                    sdep_ff.push(b'0');
+                } else if include_dev_deps && hlen > 17u32 && rr_slice_eq_str(&data, s + 1u32, 17u32, "dev-dependencies.") {
+                    sec = 5u32;
+                    sec_is_dev = true;
+                    bytes_buf_clear(&sdep_alias);
+                    rr_append_slice(&sdep_alias, &data, s + 18u32, hlen - 17u32);
+                    bytes_buf_clear(&sdep_pkg);
+                    bytes_buf_clear(&sdep_ver);
+                    bytes_buf_clear(&sdep_path);
+                    bytes_buf_clear(&sdep_ff);
+                    sdep_ff.push(b'1');
+                    sdep_ff.push(b'0');
+                    sdep_ff.push(b'0');
+                } else { sec = 0u32; }
+            } else if sec != 0u32 {
+                var ke = s;
+                while ke < le && rr_is_ident_cont(data[ke]) {
+                    invariant ke <= le
+                    decreases le - ke
+                    ke = ke + 1u32;
+                }
+                let eqp = rr_toml_skip_hspace(&data, ke, le);
+                if ke > s && eqp < le && data[eqp] == b'=' {
+                    let vp = rr_toml_skip_hspace(&data, eqp + 1u32, le);
+                    if sec == 1u32 {
+                        if rr_slice_eq_str(&data, s, ke - s, "name") { let _ = rr_toml_parse_str(&data, vp, le, &pkg_name); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "version") { let _ = rr_toml_parse_str(&data, vp, le, &pkg_ver); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "build") {
+                            if vp < le && (data[vp] == b'"' || data[vp] == b'\'') {
+                                let _ = rr_toml_parse_str(&data, vp, le, &build_cfg);
+                            } else if le - vp >= 5u32 && rr_slice_eq_str(&data, vp, 5u32, "false") {
+                                bytes_buf_clear(&build_cfg);
+                                build_cfg.push(b'0');
+                            }
+                        }
+                    } else if sec == 2u32 {
+                        if rr_slice_eq_str(&data, s, ke - s, "name") { let _ = rr_toml_parse_str(&data, vp, le, &lib_name); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "path") { let _ = rr_toml_parse_str(&data, vp, le, &lib_path); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "proc-macro") {
+                            if le - vp >= 4u32 && rr_slice_eq_str(&data, vp, 4u32, "true") {
+                                is_proc_macro = true;
+                            }
+                        }
+                    } else if sec == 3u32 && vp < le && data[vp] == b'[' {
+                        bytes_buf_clear(&key_buf);
+                        rr_append_slice(&key_buf, &data, s, ke - s);
+                        bytes_buf_clear(&tmp);
+                        let end_arr = rr_toml_parse_str_list(&data, vp, n, &tmp);
+                        if end_arr > next_pos {
+                            let eol2 = rr_toml_find_eol(&data, end_arr, n);
+                            next_pos = if eol2 < n { eol2 + 1u32 } else { n };
+                        }
+                        if rr_slice_eq_str(&data, s, ke - s, "default") {
+                            rr_csv_merge(&def_feats, &tmp);
+                        }
+                        rr_pack_push(out_feat_defs, &key_buf);
+                        rr_pack_push(out_feat_defs, &tmp);
+                    } else if sec == 4u32 && vp < le {
+                        bytes_buf_clear(&key_buf);
+                        rr_append_slice(&key_buf, &data, s, ke - s);
+                        if data[vp] == b'"' || data[vp] == b'\'' {
+                            let _ = rr_toml_parse_str(&data, vp, le, &tmp_ver);
+                            bytes_buf_clear(&tmp_path);
+                            bytes_buf_clear(&tmp_ff);
+                            tmp_ff.push(b'1');
+                            tmp_ff.push(if sec_is_dev { b'2' } else { b'0' });
+                            tmp_ff.push(b'0');
+                            rr_flush_sec_dep(&key_buf, &key_buf, &tmp_ver, &tmp_path, &tmp_ff, out_deps);
+                        } else if data[vp] == b'{' {
+                            bytes_buf_clear(&tmp_pkg);
+                            bytes_buf_clear(&tmp_ver);
+                            bytes_buf_clear(&tmp_path);
+                            rr_parse_inline_dep_table(&data, u32_pair(vp, le), &tmp_pkg, &tmp_ver, &tmp_path, &tmp_ff);
+                            if sec_is_dev && tmp_ff.length >= 2u32 {
+                                tmp_ff[1u32] = if tmp_ff[1u32] == b'1' { b'3' } else { b'2' };
+                            }
+                            rr_flush_sec_dep(&key_buf, &tmp_pkg, &tmp_ver, &tmp_path, &tmp_ff, out_deps);
+                        }
+                    } else if sec == 5u32 && vp < le {
+                        if rr_slice_eq_str(&data, s, ke - s, "version") { let _ = rr_toml_parse_str(&data, vp, le, &sdep_ver); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "path") { let _ = rr_toml_parse_str(&data, vp, le, &sdep_path); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "package") { let _ = rr_toml_parse_str(&data, vp, le, &sdep_pkg); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "default-features") {
+                            if le - vp >= 5u32 && rr_slice_eq_str(&data, vp, 5u32, "false") && sdep_ff.length >= 1u32 {
+                                sdep_ff[0u32] = b'0';
+                            }
+                        } else if rr_slice_eq_str(&data, s, ke - s, "optional") {
+                            if le - vp >= 4u32 && rr_slice_eq_str(&data, vp, 4u32, "true") && sdep_ff.length >= 2u32 {
+                                sdep_ff[1u32] = b'1';
+                            }
+                        } else if rr_slice_eq_str(&data, s, ke - s, "workspace") {
+                            if le - vp >= 4u32 && rr_slice_eq_str(&data, vp, 4u32, "true") && sdep_ff.length >= 3u32 {
+                                sdep_ff[2u32] = b'1';
+                            }
+                        } else if rr_slice_eq_str(&data, s, ke - s, "features") && data[vp] == b'[' {
+                            bytes_buf_clear(&tmp);
+                            let end_arr = rr_toml_parse_str_list(&data, vp, n, &tmp);
+                            if end_arr > next_pos {
+                                let eol2 = rr_toml_find_eol(&data, end_arr, n);
+                                next_pos = if eol2 < n { eol2 + 1u32 } else { n };
+                            }
+                            if tmp.length > 0u32 {
+                                if sdep_ff.length > 3u32 { sdep_ff.push(b','); }
+                                rr_append_slice(&sdep_ff, &tmp, 0u32, tmp.length);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if next_pos <= p || next_pos > n { break; }
+        p = next_pos;
+    }
+    if sec == 5u32 {
+        if sec_is_dev && sdep_ff.length >= 2u32 {
+            sdep_ff[1u32] = if sdep_ff[1u32] == b'1' { b'3' } else { b'2' };
+        }
+        rr_flush_sec_dep(&sdep_alias, &sdep_pkg, &sdep_ver, &sdep_path, &sdep_ff, out_deps);
+    }
+
+    rr_pack_push(out_meta, &pkg_name);
+    rr_pack_push(out_meta, &lib_name);
+    rr_pack_push(out_meta, &lib_path);
+    rr_pack_push(out_meta, &def_feats);
+    let pm_s: Array<U8> = [];
+    pm_s.push(if is_proc_macro { b'1' } else { b'0' });
+    rr_pack_push(out_meta, &pm_s);
+    rr_pack_push(out_meta, &pkg_ver);
+    rr_pack_push(out_meta, &build_cfg);
+    true
+}
+
+local fn rr_expand_workspace_member(ws_dir: &Array<U8>, mtok: &Array<U8>, out_members: &Array<U8>) -> Unit {
+    let mdir: Array<U8> = [];
+    let mnorm: Array<U8> = [];
+    let sub_ent: Array<U8> = [];
+    let cand_dir: Array<U8> = [];
+    let cand_toml: Array<U8> = [];
+    let base_rel: Array<U8> = [];
+    let tlen = mtok.length;
+    if tlen >= 2u32 && mtok[tlen - 1u32] == b'*' && mtok[tlen - 2u32] == b'/' {
+        rr_append_slice(&base_rel, mtok, 0u32, tlen - 2u32);
+        let _ = Path::join(ws_dir, &base_rel, &mdir);
+        match dir_iter_open_bytes(fs_cwd(), &mdir) {
+            Ok(it) => {
+                var steps = 0u32;
+                while steps < 256u32 {
+                    invariant steps <= 256u32
+                    decreases 256u32 - steps
+                    let next_step = steps + 1u32;
+                    bytes_buf_clear(&sub_ent);
+                    var done = false;
+                    match dir_iter_next(it, &sub_ent) {
+                        Ok(opt) => {
+                            match opt {
+                                Option::Some(_) => {
+                                    if sub_ent.length > 0u32 && sub_ent[0u32] != b'.' {
+                                        bytes_buf_clear(&cand_dir);
+                                        let _ = Path::join(&mdir, &sub_ent, &cand_dir);
+                                        bytes_buf_clear(&cand_toml);
+                                        let _ = Path::join_str(&cand_dir, "Cargo.toml", &cand_toml);
+                                        if rr_is_regular_file(&cand_toml) {
+                                            bytes_buf_clear(&mnorm);
+                                            let _ = Path::normalize(&cand_dir, &mnorm);
+                                            rr_pack_push(out_members, &mnorm);
+                                        }
+                                    }
+                                }
+                                Option::None => { done = true; }
+                            }
+                        }
+                        Err(_) => { done = true; }
+                    }
+                    if done { break; }
+                    steps = next_step;
+                }
+                let _ = dir_iter_close(it);
+            }
+            Err(_) => {}
+        }
+    } else if tlen > 0u32 {
+        prove tlen > 0u32
+        let _ = Path::join(ws_dir, mtok, &mdir);
+        let _ = Path::normalize(&mdir, &mnorm);
+        let _ = Path::join_str(&mnorm, "Cargo.toml", &cand_toml);
+        if rr_is_regular_file(&cand_toml) {
+            rr_pack_push(out_members, &mnorm);
+        }
+    }
+}
+
+// Parse `[workspace]` `members = [...]` (expanding trailing `/*` globs) and
+// `[workspace.dependencies]` (6-stride packed records) from a Cargo.toml.
+// Returns true iff a `[workspace]` section was found.
+local fn rr_parse_workspace_info(
+    toml_path: &Array<U8>,
+    out_members: &Array<U8>,
+    out_ws_deps: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_members);
+    bytes_buf_clear(out_ws_deps);
+    let data: Array<U8> = [];
+    if !read_path(toml_path, &data, RR_MAX_FILE_BYTES) { return false; }
+    let ws_dir: Array<U8> = [];
+    Path::dirname(toml_path, &ws_dir);
+
+    var has_ws = false;
+    var sec = 0u32; // 1=[workspace], 2=[workspace.dependencies], 3=[workspace.dependencies.<name>]
+    let raw_members_csv: Array<U8> = [];
+    let sdep_alias: Array<U8> = [];
+    let sdep_pkg: Array<U8> = [];
+    let sdep_ver: Array<U8> = [];
+    let sdep_path: Array<U8> = [];
+    let sdep_ff: Array<U8> = [];
+    let key_buf: Array<U8> = [];
+    let tmp_pkg: Array<U8> = [];
+    let tmp_ver: Array<U8> = [];
+    let tmp_path: Array<U8> = [];
+    let tmp_ff: Array<U8> = [];
+    let tmp: Array<U8> = [];
+
+    let n = data.length;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let eol = rr_toml_find_eol(&data, p, n);
+        let le = if eol > p && data[eol - 1u32] == b'\r' { eol - 1u32 } else { eol };
+        let s = rr_toml_skip_hspace(&data, p, le);
+        var next_pos = if eol < n { eol + 1u32 } else { n };
+        if s < le && data[s] != b'#' {
+            if data[s] == b'[' {
+                if sec == 3u32 {
+                    rr_flush_sec_dep(&sdep_alias, &sdep_pkg, &sdep_ver, &sdep_path, &sdep_ff, out_ws_deps);
+                    bytes_buf_clear(&sdep_alias);
+                }
+                var rb = s + 1u32;
+                while rb < le && data[rb] != b']' {
+                    invariant rb <= le
+                    decreases le - rb
+                    rb = rb + 1u32;
+                }
+                let hlen = if rb > s + 1u32 { rb - (s + 1u32) } else { 0u32 };
+                if rr_slice_eq_str(&data, s + 1u32, hlen, "workspace") {
+                    sec = 1u32;
+                    has_ws = true;
+                } else if rr_slice_eq_str(&data, s + 1u32, hlen, "workspace.dependencies") {
+                    sec = 2u32;
+                    has_ws = true;
+                } else if hlen > 23u32 && rr_slice_eq_str(&data, s + 1u32, 23u32, "workspace.dependencies.") {
+                    sec = 3u32;
+                    has_ws = true;
+                    bytes_buf_clear(&sdep_alias);
+                    rr_append_slice(&sdep_alias, &data, s + 24u32, hlen - 23u32);
+                    bytes_buf_clear(&sdep_pkg);
+                    bytes_buf_clear(&sdep_ver);
+                    bytes_buf_clear(&sdep_path);
+                    bytes_buf_clear(&sdep_ff);
+                    sdep_ff.push(b'1');
+                    sdep_ff.push(b'0');
+                    sdep_ff.push(b'0');
+                } else { sec = 0u32; }
+            } else if sec != 0u32 {
+                var ke = s;
+                while ke < le && rr_is_ident_cont(data[ke]) {
+                    invariant ke <= le
+                    decreases le - ke
+                    ke = ke + 1u32;
+                }
+                let eqp = rr_toml_skip_hspace(&data, ke, le);
+                if ke > s && eqp < le && data[eqp] == b'=' {
+                    let vp = rr_toml_skip_hspace(&data, eqp + 1u32, le);
+                    if sec == 1u32 && rr_slice_eq_str(&data, s, ke - s, "members") && vp < le && data[vp] == b'[' {
+                        let end_arr = rr_toml_parse_str_list(&data, vp, n, &raw_members_csv);
+                        if end_arr > next_pos {
+                            let eol2 = rr_toml_find_eol(&data, end_arr, n);
+                            next_pos = if eol2 < n { eol2 + 1u32 } else { n };
+                        }
+                    } else if sec == 2u32 && vp < le {
+                        bytes_buf_clear(&key_buf);
+                        rr_append_slice(&key_buf, &data, s, ke - s);
+                        if data[vp] == b'"' || data[vp] == b'\'' {
+                            let _ = rr_toml_parse_str(&data, vp, le, &tmp_ver);
+                            bytes_buf_clear(&tmp_path);
+                            bytes_buf_clear(&tmp_ff);
+                            tmp_ff.push(b'1');
+                            tmp_ff.push(b'0');
+                            tmp_ff.push(b'0');
+                            rr_flush_sec_dep(&key_buf, &key_buf, &tmp_ver, &tmp_path, &tmp_ff, out_ws_deps);
+                        } else if data[vp] == b'{' {
+                            bytes_buf_clear(&tmp_pkg);
+                            bytes_buf_clear(&tmp_ver);
+                            bytes_buf_clear(&tmp_path);
+                            rr_parse_inline_dep_table(&data, u32_pair(vp, le), &tmp_pkg, &tmp_ver, &tmp_path, &tmp_ff);
+                            rr_flush_sec_dep(&key_buf, &tmp_pkg, &tmp_ver, &tmp_path, &tmp_ff, out_ws_deps);
+                        }
+                    } else if sec == 3u32 && vp < le {
+                        if rr_slice_eq_str(&data, s, ke - s, "version") { let _ = rr_toml_parse_str(&data, vp, le, &sdep_ver); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "path") { let _ = rr_toml_parse_str(&data, vp, le, &sdep_path); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "package") { let _ = rr_toml_parse_str(&data, vp, le, &sdep_pkg); }
+                        else if rr_slice_eq_str(&data, s, ke - s, "default-features") {
+                            if le - vp >= 5u32 && rr_slice_eq_str(&data, vp, 5u32, "false") && sdep_ff.length >= 1u32 {
+                                sdep_ff[0u32] = b'0';
+                            }
+                        } else if rr_slice_eq_str(&data, s, ke - s, "features") && data[vp] == b'[' {
+                            bytes_buf_clear(&tmp);
+                            let end_arr = rr_toml_parse_str_list(&data, vp, n, &tmp);
+                            if end_arr > next_pos {
+                                let eol2 = rr_toml_find_eol(&data, end_arr, n);
+                                next_pos = if eol2 < n { eol2 + 1u32 } else { n };
+                            }
+                            if tmp.length > 0u32 {
+                                if sdep_ff.length > 3u32 { sdep_ff.push(b','); }
+                                rr_append_slice(&sdep_ff, &tmp, 0u32, tmp.length);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if next_pos <= p || next_pos > n { break; }
+        p = next_pos;
+    }
+    if sec == 3u32 {
+        rr_flush_sec_dep(&sdep_alias, &sdep_pkg, &sdep_ver, &sdep_path, &sdep_ff, out_ws_deps);
+    }
+
+    // Expand `members` CSV entries into concrete normalized member directories
+    let mn = raw_members_csv.length;
+    var mp = 0u32;
+    let mtok: Array<U8> = [];
+    while mp < mn {
+        invariant mp <= mn
+        decreases mn - mp
+        var me = mp;
+        while me < mn && raw_members_csv[me] != b',' {
+            invariant me <= mn
+            decreases mn - me
+            me = me + 1u32;
+        }
+        bytes_buf_clear(&mtok);
+        rr_append_slice(&mtok, &raw_members_csv, mp, me - mp);
+        rr_expand_workspace_member(&ws_dir, &mtok, out_members);
+        let nmp = if me < mn { me + 1u32 } else { mn };
+        if nmp <= mp || nmp > mn { break; }
+        mp = nmp;
+    }
+    has_ws
+}
+
+// ============================================================================
+// Crate Directory Locator (`path` -> `vendor/` -> `$CARGO_HOME/registry/src/*/`)
+// ============================================================================
+
+local fn rr_clean_ver_prefix(ver_req: &Array<U8>, out: &Array<U8>) -> Unit {
+    bytes_buf_clear(out);
+    let n = ver_req.length;
+    var i = 0u32;
+    while i < n && (ver_req[i] == b'^' || ver_req[i] == b'~' || ver_req[i] == b'=' ||
+        ver_req[i] == b'>' || ver_req[i] == b'<' || ver_req[i] == b' ') {
+        invariant i <= n
+        decreases n - i
+        i = i + 1u32;
+    }
+    while i < n && ((ver_req[i] >= b'0' && ver_req[i] <= b'9') || ver_req[i] == b'.' || ver_req[i] == b'-') {
+        invariant i <= n
+        decreases n - i
+        out.push(ver_req[i]);
+        i = i + 1u32;
+    }
+}
+
+local fn rr_parse_semver(buf: &Array<U8>, start: U32, out_parts: &Array<U32>) -> U32 {
+    let n = buf.length;
+    if out_parts.length < 3u32 { return 0u32; }
+    out_parts[0u32] = 0u32;
+    out_parts[1u32] = 0u32;
+    out_parts[2u32] = 0u32;
+    if start >= n || buf[start] < b'0' || buf[start] > b'9' { return 0u32; }
+    var p = start;
+    var comp = 0u32;
+    while comp < 3u32 {
+        invariant comp <= 3u32
+        decreases 3u32 - comp
+        if p >= n || buf[p] < b'0' || buf[p] > b'9' { return comp; }
+        var v = 0u32;
+        var digs = 0u32;
+        while p < n && buf[p] >= b'0' && buf[p] <= b'9' && digs < 9u32 {
+            invariant p <= n && digs <= 9u32
+            decreases 9u32 - digs
+            v = v * 10u32 + u32_from_u8(buf[p] - b'0');
+            p = p + 1u32;
+            digs = digs + 1u32;
+        }
+        out_parts[comp] = v;
+        comp = comp + 1u32;
+        if p < n && buf[p] == b'.' {
+            p = p + 1u32;
+        } else {
+            p = n;
+        }
+    }
+    comp
+}
+
+local fn rr_semver_gt(a: &Array<U8>, b: &Array<U8>, off: U32) -> Bool {
+    let pa: Array<U32> = [0u32, 0u32, 0u32];
+    let pb: Array<U32> = [0u32, 0u32, 0u32];
+    let ca = rr_parse_semver(a, off, &pa);
+    let cb = rr_parse_semver(b, off, &pb);
+    if ca > 0u32 && cb > 0u32 {
+        prove ca > 0u32 && cb > 0u32
+        if pa[0u32] != pb[0u32] { return pa[0u32] > pb[0u32]; }
+        if pa[1u32] != pb[1u32] { return pa[1u32] > pb[1u32]; }
+        if pa[2u32] != pb[2u32] { return pa[2u32] > pb[2u32]; }
+    }
+    rr_buf_gt(a, b)
+}
+
+local fn rr_semver_compat(req_ver: &Array<U8>, cand_name: &Array<U8>, ver_off: U32) -> Bool {
+    let pc: Array<U32> = [0u32, 0u32, 0u32];
+    let cc = rr_parse_semver(cand_name, ver_off, &pc);
+    if cc == 0u32 { return false; }
+    prove cc > 0u32
+    if req_ver.length == 0u32 { return true; }
+    let pr: Array<U32> = [0u32, 0u32, 0u32];
+    let rc = rr_parse_semver(req_ver, 0u32, &pr);
+    if rc == 0u32 { return true; }
+    if rc == 1u32 { return pc[0u32] == pr[0u32]; }
+    if pr[0u32] > 0u32 {
+        return pc[0u32] == pr[0u32] &&
+            (pc[1u32] > pr[1u32] || (pc[1u32] == pr[1u32] && pc[2u32] >= pr[2u32]));
+    }
+    if pr[1u32] > 0u32 {
+        return pc[0u32] == 0u32 && pc[1u32] == pr[1u32] && pc[2u32] >= pr[2u32];
+    }
+    pc[0u32] == 0u32 && pc[1u32] == 0u32 && pc[2u32] >= pr[2u32]
+}
+
+local fn rr_scan_registry_index_pass(
+    idx_dir: &Array<U8>,
+    pkg_name: &Array<U8>,
+    ver_clean: &Array<U8>,
+    out_dir: &Array<U8>
+) -> Bool {
+    // 1. Exact `<idx_dir>/<pkg>-<ver_clean>` fast path
+    if ver_clean.length > 0u32 {
+        let exact: Array<U8> = [];
+        rr_append_slice(&exact, pkg_name, 0u32, pkg_name.length);
+        exact.push(b'-');
+        rr_append_slice(&exact, ver_clean, 0u32, ver_clean.length);
+        let cand: Array<U8> = [];
+        let _ = Path::join(idx_dir, &exact, &cand);
+        if rr_is_dir(&cand) {
+            bytes_buf_clear(out_dir);
+            rr_append_slice(out_dir, &cand, 0u32, cand.length);
+            return true;
+        }
+    }
+    // 2. Cargo caret semver match against `<pkg>-<digit>...`, falling back to highest cached version
+    let pref: Array<U8> = [];
+    rr_append_slice(&pref, pkg_name, 0u32, pkg_name.length);
+    pref.push(b'-');
+    let ver_off = pref.length;
+    match dir_iter_open_bytes(fs_cwd(), idx_dir) {
+        Ok(it) => {
+            let best_compat: Array<U8> = [];
+            let best_any: Array<U8> = [];
+            let name: Array<U8> = [];
+            var steps = 0u32;
+            while steps < 8192u32 {
+                invariant steps <= 8192u32
+                decreases 8192u32 - steps
+                steps = steps + 1u32;
+                bytes_buf_clear(&name);
+                match dir_iter_next(it, &name) {
+                    Ok(opt) => {
+                        match opt {
+                            Option::Some(ent) => {
+                                let _ = ent;
+                                if rr_buf_starts_with(&name, &pref) && name.length > ver_off &&
+                                    name[ver_off] >= b'0' && name[ver_off] <= b'9' {
+                                    if rr_semver_compat(ver_clean, &name, ver_off) {
+                                        if best_compat.length == 0u32 || rr_semver_gt(&name, &best_compat, ver_off) {
+                                            bytes_buf_clear(&best_compat);
+                                            rr_append_slice(&best_compat, &name, 0u32, name.length);
+                                        }
+                                    }
+                                    if best_any.length == 0u32 || rr_semver_gt(&name, &best_any, ver_off) {
+                                        bytes_buf_clear(&best_any);
+                                        rr_append_slice(&best_any, &name, 0u32, name.length);
+                                    }
+                                }
+                            }
+                            Option::None => { break; }
+                        }
+                    }
+                    Err(_) => { break; }
+                }
+            }
+            let _ = dir_iter_close(it);
+            let chosen: Array<U8> = [];
+            if best_compat.length > 0u32 {
+                rr_append_slice(&chosen, &best_compat, 0u32, best_compat.length);
+            } else if best_any.length > 0u32 {
+                rr_append_slice(&chosen, &best_any, 0u32, best_any.length);
+            }
+            if chosen.length > 0u32 {
+                let cand: Array<U8> = [];
+                let _ = Path::join(idx_dir, &chosen, &cand);
+                if rr_is_dir(&cand) {
+                    bytes_buf_clear(out_dir);
+                    rr_append_slice(out_dir, &cand, 0u32, cand.length);
+                    return true;
+                }
+            }
+            false
+        }
+        Err(_) => false
+    }
+}
+
+local fn rr_scan_registry_index(
+    idx_dir: &Array<U8>,
+    pkg_name: &Array<U8>,
+    ver_clean: &Array<U8>,
+    out_dir: &Array<U8>
+) -> Bool {
+    if rr_scan_registry_index_pass(idx_dir, pkg_name, ver_clean, out_dir) {
+        return true;
+    }
+    // Retry with `-` <-> `_` swapped (Cargo treats hyphens and underscores as equivalent in crate names)
+    let alt: Array<U8> = [];
+    let n = pkg_name.length;
+    var has_swap = false;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let b = pkg_name[i];
+        if b == b'_' {
+            alt.push(b'-');
+            has_swap = true;
+        } else if b == b'-' {
+            alt.push(b'_');
+            has_swap = true;
+        } else {
+            alt.push(b);
+        }
+        i = i + 1u32;
+    }
+    if has_swap {
+        return rr_scan_registry_index_pass(idx_dir, &alt, ver_clean, out_dir);
+    }
+    false
+}
+
+local fn rr_locate_crate_dir(
+    root_dir: &Array<U8>,
+    decl_dir: &Array<U8>,
+    pkg_name: &Array<U8>,
+    ver_req: &Array<U8>,
+    path_rel: &Array<U8>,
+    out_dir: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_dir);
+    // 1. Explicit `path = "..."`
+    if path_rel.length > 0u32 {
+        let joined: Array<U8> = [];
+        if Path::is_abs(path_rel) { rr_append_slice(&joined, path_rel, 0u32, path_rel.length); }
+        else { let _ = Path::join(decl_dir, path_rel, &joined); }
+        let norm: Array<U8> = [];
+        let _ = Path::normalize(&joined, &norm);
+        if rr_is_dir(&norm) {
+            rr_append_slice(out_dir, &norm, 0u32, norm.length);
+            return true;
+        }
+    }
+    let ver_clean: Array<U8> = [];
+    rr_clean_ver_prefix(ver_req, &ver_clean);
+
+    // 2. Local `<root_dir>/vendor/<pkg>-<ver>` or `<root_dir>/vendor/<pkg>`
+    let vdir: Array<U8> = [];
+    let _ = Path::join_str(root_dir, "vendor", &vdir);
+    if rr_is_dir(&vdir) {
+        if ver_clean.length > 0u32 {
+            let vn: Array<U8> = [];
+            rr_append_slice(&vn, pkg_name, 0u32, pkg_name.length);
+            vn.push(b'-');
+            rr_append_slice(&vn, &ver_clean, 0u32, ver_clean.length);
+            let vc: Array<U8> = [];
+            let _ = Path::join(&vdir, &vn, &vc);
+            if rr_is_dir(&vc) {
+                rr_append_slice(out_dir, &vc, 0u32, vc.length);
+                return true;
+            }
+        }
+        let vc2: Array<U8> = [];
+        let _ = Path::join(&vdir, pkg_name, &vc2);
+        if rr_is_dir(&vc2) {
+            rr_append_slice(out_dir, &vc2, 0u32, vc2.length);
+            return true;
+        }
+    }
+
+    // 3. `$CARGO_HOME/registry/src/*` or `$HOME/.cargo/registry/src/*`
+    let cargo_home: Array<U8> = [];
+    if !env_get("CARGO_HOME", &cargo_home) || cargo_home.length == 0u32 {
+        let home: Array<U8> = [];
+        if env_get("HOME", &home) && home.length > 0u32 {
+            let _ = Path::join_str(&home, ".cargo", &cargo_home);
+        }
+    }
+    if cargo_home.length > 0u32 {
+        let reg_src: Array<U8> = [];
+        let _ = Path::join_str(&cargo_home, "registry/src", &reg_src);
+        if rr_is_dir(&reg_src) {
+            match dir_iter_open_bytes(fs_cwd(), &reg_src) {
+                Ok(it) => {
+                    let sub: Array<U8> = [];
+                    let idx_full: Array<U8> = [];
+                    var found = false;
+                    var steps = 0u32;
+                    while steps < 256u32 {
+                        invariant steps <= 256u32
+                        decreases 256u32 - steps
+                        steps = steps + 1u32;
+                        bytes_buf_clear(&sub);
+                        match dir_iter_next(it, &sub) {
+                            Ok(opt) => {
+                                match opt {
+                                    Option::Some(_) => {
+                                        if sub.length > 0u32 && sub[0u32] != b'.' {
+                                            bytes_buf_clear(&idx_full);
+                                            let _ = Path::join(&reg_src, &sub, &idx_full);
+                                            if rr_is_dir(&idx_full) && rr_scan_registry_index(&idx_full, pkg_name, &ver_clean, out_dir) {
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Option::None => { break; }
+                                }
+                            }
+                            Err(_) => { break; }
+                        }
+                    }
+                    let _ = dir_iter_close(it);
+                    if found { return true; }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Recursive Out-of-Line `mod foo;` / `#[path = "..."] mod foo;` Bundler
+// ============================================================================
+
+local fn rr_skip_rs_line_comment(src: &Array<U8>, pos: U32, n: U32) -> U32 {
+    returns(r => r <= n)
+    var p = if pos > n { n } else { pos };
+    while p < n && src[p] != b'\n' {
+        invariant p <= n
+        decreases n - p
+        p = p + 1u32;
+    }
+    p
+}
+
+local fn rr_skip_rs_block_comment(src: &Array<U8>, pos: U32, n: U32) -> U32 {
+    returns(r => r <= n)
+    var p = if pos > n { n } else { pos };
+    var depth = 1u32;
+    while p < n && depth > 0u32 {
+        invariant p <= n
+        decreases n - p
+        var np = p + 1u32;
+        if src[p] == b'/' && n - p >= 2u32 && src[p + 1u32] == b'*' {
+            depth = depth + 1u32;
+            np = p + 2u32;
+        } else if src[p] == b'*' && n - p >= 2u32 && src[p + 1u32] == b'/' {
+            depth = depth - 1u32;
+            np = p + 2u32;
+        }
+        if np <= p || np > n { break; }
+        p = np;
+    }
+    p
+}
+
+local fn rr_skip_rs_ws_and_comments(src: &Array<U8>, pos: U32, n: U32) -> U32 {
+    returns(r => r <= n)
+    var p = if pos > n { n } else { pos };
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let b = src[p];
+        var np = p;
+        if rr_is_space(b) {
+            np = p + 1u32;
+        } else if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'/' {
+            np = rr_skip_rs_line_comment(src, p + 2u32, n);
+        } else if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'*' {
+            np = rr_skip_rs_block_comment(src, p + 2u32, n);
+        }
+        if np <= p || np > n { break; }
+        p = np;
+    }
+    p
+}
+
+local fn rr_skip_rs_string(src: &Array<U8>, pos: U32, n: U32) -> U32 {
+    returns(r => r <= n)
+    if pos >= n { return n; }
+    if src[pos] != b'"' { return pos; }
+    var p = pos + 1u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let b = src[p];
+        if b == b'\\' && n - p >= 2u32 { p = p + 2u32; continue; }
+        p = p + 1u32;
+        if b == b'"' { return p; }
+    }
+    n
+}
+
+local fn rr_skip_balanced_brackets(src: &Array<U8>, pos: U32, n: U32, open_b: U8, close_b: U8) -> U32 {
+    returns(r => r <= n)
+    if pos >= n { return n; }
+    if src[pos] != open_b { return pos; }
+    var p = pos + 1u32;
+    var depth = 1u32;
+    while p < n && depth > 0u32 {
+        invariant p <= n
+        decreases n - p
+        let b = src[p];
+        if b == b'"' {
+            let np = rr_skip_rs_string(src, p, n);
+            if np <= p || np > n { return n; }
+            p = np;
+            continue;
+        }
+        if b == open_b { depth = depth + 1u32; }
+        else if b == close_b { depth = depth - 1u32; }
+        p = p + 1u32;
+    }
+    if p > n { n } else { p }
+}
+
+local fn rr_find_top_comma(src: &Array<U8>, start: U32, end: U32) -> U32 {
+    returns(r => r <= end)
+    let slen = src.length;
+    let lim = if end > slen { slen } else { end };
+    var p = if start > lim { lim } else { start };
+    while p < lim {
+        invariant p <= lim
+        decreases lim - p
+        let ws_end = rr_skip_rs_ws_and_comments(src, p, lim);
+        if ws_end < p || ws_end >= lim { return lim; }
+        let b = src[ws_end];
+        if b == b',' { return ws_end; }
+        if b == b'"' {
+            let np = rr_skip_rs_string(src, ws_end, lim);
+            if np <= p || np > lim { return lim; }
+            p = np;
+            continue;
+        }
+        if b == b'(' {
+            let np = rr_skip_balanced_brackets(src, ws_end, lim, b'(', b')');
+            if np <= p || np > lim { return lim; }
+            p = np;
+            continue;
+        }
+        if b == b'[' {
+            let np = rr_skip_balanced_brackets(src, ws_end, lim, b'[', b']');
+            if np <= p || np > lim { return lim; }
+            p = np;
+            continue;
+        }
+        if b == b'{' {
+            let np = rr_skip_balanced_brackets(src, ws_end, lim, b'{', b'}');
+            if np <= p || np > lim { return lim; }
+            p = np;
+            continue;
+        }
+        let np = ws_end + 1u32;
+        if np <= p || np > lim { return lim; }
+        p = np;
+    }
+    lim
+}
+
+// Evaluate a Rust `cfg(...)` condition for Linux x86-64 module-path resolution.
+local recursive fn rr_eval_cfg_expr(
+    src: &Array<U8>,
+    start: U32,
+    end: U32,
+    depth: U32,
+    include_cfg_test: Bool
+) -> Bool {
+    if depth >= 16u32 { return false; }
+    let slen = src.length;
+    let lim = if end > slen { slen } else { end };
+    let s = rr_skip_rs_ws_and_comments(src, if start > lim { lim } else { start }, lim);
+    if s >= lim || !rr_is_ident_start(src[s]) { return false; }
+    var ie = s + 1u32;
+    while ie < lim && rr_is_rs_ident_cont(src[ie]) {
+        invariant ie <= lim
+        decreases lim - ie
+        ie = ie + 1u32;
+    }
+    let klen = ie - s;
+    let after = rr_skip_rs_ws_and_comments(src, ie, lim);
+    if after < lim && src[after] == b'(' {
+        let cl = rr_skip_balanced_brackets(src, after, lim, b'(', b')');
+        let ins = after + 1u32;
+        let ine = if cl > ins && cl <= lim && src[cl - 1u32] == b')' { cl - 1u32 } else { ins };
+        if rr_slice_eq_str(src, s, klen, "not") {
+            return !rr_eval_cfg_expr(src, ins, ine, depth + 1u32, include_cfg_test);
+        }
+        if rr_slice_eq_str(src, s, klen, "all") || rr_slice_eq_str(src, s, klen, "any") {
+            let is_all = rr_slice_eq_str(src, s, klen, "all");
+            var cur = ins;
+            if cur > ine { cur = ine; }
+            while cur < ine {
+                invariant cur <= ine
+                decreases ine - cur
+                let item_s = rr_skip_rs_ws_and_comments(src, cur, ine);
+                if item_s >= ine { break; }
+                let comma = rr_find_top_comma(src, item_s, ine);
+                let sub = rr_eval_cfg_expr(src, item_s, comma, depth + 1u32, include_cfg_test);
+                if is_all && !sub { return false; }
+                if !is_all && sub { return true; }
+                let nxt = if comma < ine { comma + 1u32 } else { ine };
+                if nxt <= cur || nxt > ine { break; }
+                cur = nxt;
+            }
+            return is_all;
+        }
+        return false;
+    }
+    if after < lim && src[after] == b'=' {
+        let vp = rr_skip_rs_ws_and_comments(src, after + 1u32, lim);
+        if vp >= lim || src[vp] != b'"' { return false; }
+        let ve = rr_skip_rs_string(src, vp, lim);
+        if ve <= vp || ve - vp < 2u32 || ve > lim || src[ve - 1u32] != b'"' { return false; }
+        let vs = vp + 1u32;
+        let vlen = (ve - 1u32) - vs;
+        if rr_slice_eq_str(src, s, klen, "target_os") {
+            return rr_slice_eq_str(src, vs, vlen, "linux");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_family") {
+            return rr_slice_eq_str(src, vs, vlen, "unix");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_arch") {
+            return rr_slice_eq_str(src, vs, vlen, "x86_64");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_vendor") {
+            return rr_slice_eq_str(src, vs, vlen, "unknown");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_env") {
+            return rr_slice_eq_str(src, vs, vlen, "gnu");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_pointer_width") {
+            return rr_slice_eq_str(src, vs, vlen, "64");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_endian") {
+            return rr_slice_eq_str(src, vs, vlen, "little");
+        }
+        if rr_slice_eq_str(src, s, klen, "target_has_atomic") {
+            return rr_slice_eq_str(src, vs, vlen, "8") ||
+                rr_slice_eq_str(src, vs, vlen, "16") ||
+                rr_slice_eq_str(src, vs, vlen, "32") ||
+                rr_slice_eq_str(src, vs, vlen, "64") ||
+                rr_slice_eq_str(src, vs, vlen, "ptr");
+        }
+        return false;
+    }
+    if rr_slice_eq_str(src, s, klen, "true") { return true; }
+    if rr_slice_eq_str(src, s, klen, "false") { return false; }
+    if rr_slice_eq_str(src, s, klen, "unix") { return true; }
+    if rr_slice_eq_str(src, s, klen, "windows") { return false; }
+    if rr_slice_eq_str(src, s, klen, "test") { return include_cfg_test; }
+    false
+}
+
+// Parse `(<cond>, ..., path = "<file>", ...)` from `#[cfg_attr(...)]` and write `<file>`
+// into `out_path` when `<cond>` holds for Linux x86-64.
+local recursive fn rr_parse_cfg_attr_path(
+    src: &Array<U8>,
+    after_name: U32,
+    ine: U32,
+    depth: U32,
+    include_cfg_test: Bool,
+    out_path: &Array<U8>
+) -> Unit {
+    if depth >= 8u32 { return; }
+    let slen = src.length;
+    let lim = if ine > slen { slen } else { ine };
+    let lp = rr_skip_rs_ws_and_comments(src, if after_name > lim { lim } else { after_name }, lim);
+    if lp >= lim || src[lp] != b'(' { return; }
+    let rp = rr_skip_balanced_brackets(src, lp, lim, b'(', b')');
+    let cs = lp + 1u32;
+    let ce = if rp > cs && rp <= lim && src[rp - 1u32] == b')' { rp - 1u32 } else { cs };
+    let comma = rr_find_top_comma(src, cs, ce);
+    if comma >= ce { return; }
+    if !rr_eval_cfg_expr(src, cs, comma, 0u32, include_cfg_test) { return; }
+    var cur = comma + 1u32;
+    while cur < ce {
+        invariant cur <= ce
+        decreases ce - cur
+        let item_s = rr_skip_rs_ws_and_comments(src, cur, ce);
+        if item_s >= ce { break; }
+        let item_e = rr_find_top_comma(src, item_s, ce);
+        if item_s < item_e && rr_is_ident_start(src[item_s]) {
+            var ie = item_s + 1u32;
+            while ie < item_e && rr_is_rs_ident_cont(src[ie]) {
+                invariant ie <= item_e
+                decreases item_e - ie
+                ie = ie + 1u32;
+            }
+            let alen = ie - item_s;
+            if rr_slice_eq_str(src, item_s, alen, "path") {
+                let eq = rr_skip_rs_ws_and_comments(src, ie, item_e);
+                if eq < item_e && src[eq] == b'=' {
+                    let q = rr_skip_rs_ws_and_comments(src, eq + 1u32, item_e);
+                    if q < item_e && (src[q] == b'"' || src[q] == b'\'') {
+                        let _ = rr_toml_parse_str(src, q, item_e, out_path);
+                        return;
+                    }
+                }
+            } else if rr_slice_eq_str(src, item_s, alen, "cfg_attr") {
+                rr_parse_cfg_attr_path(src, ie, item_e, depth + 1u32, include_cfg_test, out_path);
+            }
+        }
+        let nxt = if item_e < ce { item_e + 1u32 } else { ce };
+        if nxt <= cur || nxt > ce { break; }
+        cur = nxt;
+    }
+}
+
+local fn rr_find_submod_file(
+    cur_file: &Array<U8>,
+    mod_name: &Array<U8>,
+    explicit_path: &Array<U8>,
+    out_file: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_file);
+    let elen = explicit_path.length;
+    let dir: Array<U8> = [];
+    Path::dirname(cur_file, &dir);
+    if elen > 0u32 {
+        prove elen > 0u32
+        let p: Array<U8> = [];
+        let _ = Path::join(&dir, explicit_path, &p);
+        if rr_is_regular_file(&p) {
+            rr_append_slice(out_file, &p, 0u32, p.length);
+            return true;
+        }
+        return false;
+    }
+    // Check `<dir>/<mod_name>.rs` and `<dir>/<mod_name>/mod.rs`
+    let f1: Array<U8> = [];
+    rr_append_slice(&f1, mod_name, 0u32, mod_name.length);
+    rr_append_str(&f1, ".rs");
+    let c1: Array<U8> = [];
+    let _ = Path::join(&dir, &f1, &c1);
+    if rr_is_regular_file(&c1) {
+        rr_append_slice(out_file, &c1, 0u32, c1.length);
+        return true;
+    }
+    let c2_dir: Array<U8> = [];
+    let _ = Path::join(&dir, mod_name, &c2_dir);
+    let c2: Array<U8> = [];
+    let _ = Path::join_str(&c2_dir, "mod.rs", &c2);
+    if rr_is_regular_file(&c2) {
+        rr_append_slice(out_file, &c2, 0u32, c2.length);
+        return true;
+    }
+    // Non-root module `<dir>/<stem>.rs` -> `<dir>/<stem>/<mod_name>.rs`
+    let base: Array<U8> = [];
+    Path::basename(cur_file, &base);
+    if base.length > 3u32 && Path::has_suffix(&base, ".rs") &&
+        !rr_slice_eq_str(&base, 0u32, base.length, "lib.rs") &&
+        !rr_slice_eq_str(&base, 0u32, base.length, "main.rs") &&
+        !rr_slice_eq_str(&base, 0u32, base.length, "mod.rs") {
+        let stem: Array<U8> = [];
+        rr_append_slice(&stem, &base, 0u32, base.length - 3u32);
+        let sub_dir: Array<U8> = [];
+        let _ = Path::join(&dir, &stem, &sub_dir);
+        let c3: Array<U8> = [];
+        let _ = Path::join(&sub_dir, &f1, &c3);
+        if rr_is_regular_file(&c3) {
+            rr_append_slice(out_file, &c3, 0u32, c3.length);
+            return true;
+        }
+        let c4_dir: Array<U8> = [];
+        let _ = Path::join(&sub_dir, mod_name, &c4_dir);
+        let c4: Array<U8> = [];
+        let _ = Path::join_str(&c4_dir, "mod.rs", &c4);
+        if rr_is_regular_file(&c4) {
+            rr_append_slice(out_file, &c4, 0u32, c4.length);
+            return true;
+        }
+    }
+    false
+}
+
+// Recursively inline out-of-line `mod foo;` declarations inside `cur_file` into `out_buf`.
+// Sets `out_expanded[0] = 1u32` if at least one out-of-line `mod` was expanded.
+local recursive fn rr_bundle_rs_file(
+    cur_file: &Array<U8>,
+    depth: U32,
+    include_cfg_test: Bool,
+    out_buf: &Array<U8>,
+    out_expanded: &Array<U32>
+) -> Bool {
+    if depth >= RR_MAX_MOD_DEPTH { return false; }
+    let src: Array<U8> = [];
+    if !read_path(cur_file, &src, RR_MAX_FILE_BYTES) { return false; }
+    let n = src.length;
+    var p = 0u32;
+    var copied = 0u32;
+    var last_cfg_test = false;
+    let attr_path: Array<U8> = [];
+    let mname: Array<U8> = [];
+    let sub_file: Array<U8> = [];
+
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let ws_end = rr_skip_rs_ws_and_comments(&src, p, n);
+        if ws_end < p || ws_end >= n { break; }
+        let b = src[ws_end];
+        if b == b'"' {
+            last_cfg_test = false;
+            bytes_buf_clear(&attr_path);
+            let np = rr_skip_rs_string(&src, ws_end, n);
+            if np <= p || np > n { break; }
+            p = np;
+            continue;
+        }
+        if b == b'\'' {
+            // Skip char literal `'a'` or `'\n'` without confusing with lifetime `'a`
+            var np = ws_end + 1u32;
+            if np < n && src[np] == b'\\' && n - np >= 3u32 && src[np + 2u32] == b'\'' { np = np + 3u32; }
+            else if np < n && n - np >= 2u32 && src[np + 1u32] == b'\'' { np = np + 2u32; }
+            if np <= p || np > n { break; }
+            p = np;
+            continue;
+        }
+        if b == b'#' && n - ws_end >= 2u32 && src[ws_end + 1u32] == b'[' {
+            let cl = rr_skip_balanced_brackets(&src, ws_end + 1u32, n, b'[', b']');
+            // Detect `#[cfg(test)]`, `#[path = "..."]`, or `#[cfg_attr(<cond>, path = "...")]`
+            let ine = if cl > 0u32 { cl - 1u32 } else { cl };
+            let ins = rr_skip_rs_ws_and_comments(&src, ws_end + 2u32, ine);
+            if ins < ine && rr_is_ident_start(src[ins]) {
+                var ae = ins + 1u32;
+                while ae < ine && rr_is_rs_ident_cont(src[ae]) {
+                    invariant ae <= ine
+                    decreases ine - ae
+                    ae = ae + 1u32;
+                }
+                let alen = ae - ins;
+                if rr_slice_eq_str(&src, ins, alen, "cfg") {
+                    let lp = rr_skip_rs_ws_and_comments(&src, ae, ine);
+                    if lp < ine && src[lp] == b'(' {
+                        let arg = rr_skip_rs_ws_and_comments(&src, lp + 1u32, ine);
+                        if ine - arg >= 4u32 && rr_slice_eq_str(&src, arg, 4u32, "test") {
+                            last_cfg_test = true;
+                        }
+                    }
+                } else if rr_slice_eq_str(&src, ins, alen, "cfg_attr") {
+                    rr_parse_cfg_attr_path(&src, ae, ine, 0u32, include_cfg_test, &attr_path);
+                } else if rr_slice_eq_str(&src, ins, alen, "path") {
+                    let eq = rr_skip_rs_ws_and_comments(&src, ae, ine);
+                    if eq < ine && src[eq] == b'=' {
+                        let q = rr_skip_rs_ws_and_comments(&src, eq + 1u32, ine);
+                        if q < ine && (src[q] == b'"' || src[q] == b'\'') {
+                            let _ = rr_toml_parse_str(&src, q, ine, &attr_path);
+                        }
+                    }
+                }
+            }
+            if cl <= p || cl > n { break; }
+            p = cl;
+            continue;
+        }
+        if rr_is_ident_start(b) {
+            var ie = ws_end + 1u32;
+            while ie < n && rr_is_rs_ident_cont(src[ie]) {
+                invariant ie <= n
+                decreases n - ie
+                ie = ie + 1u32;
+            }
+            // Skip `pub` / `pub(...)` while preserving `last_cfg_test` and `attr_path`!
+            if rr_slice_eq_str(&src, ws_end, ie - ws_end, "pub") {
+                var np = rr_skip_rs_ws_and_comments(&src, ie, n);
+                if np < n && src[np] == b'(' {
+                    np = rr_skip_balanced_brackets(&src, np, n, b'(', b')');
+                }
+                if np <= p || np > n { break; }
+                p = np;
+                continue;
+            }
+            if rr_slice_eq_str(&src, ws_end, ie - ws_end, "mod") {
+                let ms = rr_skip_rs_ws_and_comments(&src, ie, n);
+                if ms < n && rr_is_ident_start(src[ms]) {
+                    var me = ms + 1u32;
+                    while me < n && rr_is_rs_ident_cont(src[me]) {
+                        invariant me <= n
+                        decreases n - me
+                        me = me + 1u32;
+                    }
+                    let after_m = rr_skip_rs_ws_and_comments(&src, me, n);
+                    if after_m < n && src[after_m] == b';' && (include_cfg_test || !last_cfg_test) {
+                        bytes_buf_clear(&mname);
+                        rr_append_slice(&mname, &src, ms, me - ms);
+                        if rr_find_submod_file(cur_file, &mname, &attr_path, &sub_file) {
+                            // Emit everything up to `after_m` (just before `;`), then inline `{ ... }`!
+                            if after_m > copied {
+                                rr_append_slice(out_buf, &src, copied, after_m - copied);
+                            }
+                            rr_append_str(out_buf, " {\n");
+                            let _ = rr_bundle_rs_file(&sub_file, depth + 1u32, include_cfg_test, out_buf, out_expanded);
+                            rr_append_str(out_buf, "\n}\n");
+                            copied = after_m + 1u32;
+                            if out_expanded.length > 0u32 { out_expanded[0u32] = 1u32; }
+                        }
+                        last_cfg_test = false;
+                        bytes_buf_clear(&attr_path);
+                        let np = after_m + 1u32;
+                        if np <= p || np > n { break; }
+                        p = np;
+                        continue;
+                    }
+                }
+            }
+            last_cfg_test = false;
+            bytes_buf_clear(&attr_path);
+            if ie <= p || ie > n { break; }
+            p = ie;
+            continue;
+        }
+        last_cfg_test = false;
+        bytes_buf_clear(&attr_path);
+        p = ws_end + 1u32;
+    }
+    if n > copied {
+        rr_append_slice(out_buf, &src, copied, n - copied);
+    }
+    true
+}
+
+// ============================================================================
+// Top-Level Cargo & Multi-File Rust Resolver Entry Point
+// ============================================================================
+
+local fn rr_find_manifest_for_project(
+    project: &Array<U8>,
+    explicit_cargo: &Array<U8>,
+    sources: &Array<U8>,
+    out_manifest: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_manifest);
+    let elen = explicit_cargo.length;
+    if elen > 0u32 {
+        prove elen > 0u32
+        if rr_is_regular_file(explicit_cargo) {
+            rr_append_slice(out_manifest, explicit_cargo, 0u32, explicit_cargo.length);
+            return true;
+        }
+        let cand: Array<U8> = [];
+        let _ = Path::join_str(explicit_cargo, "Cargo.toml", &cand);
+        if rr_is_regular_file(&cand) {
+            rr_append_slice(out_manifest, &cand, 0u32, cand.length);
+            return true;
+        }
+        return false;
+    }
+    // 1. `<project>/Cargo.toml`
+    let p1: Array<U8> = [];
+    let _ = Path::join_str(project, "Cargo.toml", &p1);
+    if rr_is_regular_file(&p1) {
+        rr_append_slice(out_manifest, &p1, 0u32, p1.length);
+        return true;
+    }
+    // 2. Directory (and parent dir) of the first source file
+    let first: Array<U8> = [];
+    if rr_pack_get(sources, 0u32, &first) && first.length > 0u32 {
+        let full: Array<U8> = [];
+        if Path::is_abs(&first) { rr_append_slice(&full, &first, 0u32, first.length); }
+        else { let _ = Path::join(project, &first, &full); }
+        let d1: Array<U8> = [];
+        Path::dirname(&full, &d1);
+        let c1: Array<U8> = [];
+        let _ = Path::join_str(&d1, "Cargo.toml", &c1);
+        if rr_is_regular_file(&c1) {
+            rr_append_slice(out_manifest, &c1, 0u32, c1.length);
+            return true;
+        }
+        let d2: Array<U8> = [];
+        Path::dirname(&d1, &d2);
+        if d2.length > 0u32 && !rr_buf_eq(&d2, &d1) {
+            let c2: Array<U8> = [];
+            let _ = Path::join_str(&d2, "Cargo.toml", &c2);
+            if rr_is_regular_file(&c2) {
+                rr_append_slice(out_manifest, &c2, 0u32, c2.length);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Look up an alias in `[workspace.dependencies]` (6-stride packed records).
+local fn rr_ws_dep_lookup(
+    ws_deps: &Array<U8>,
+    alias: &Array<U8>,
+    out_pkg: &Array<U8>,
+    out_ver: &Array<U8>,
+    out_path: &Array<U8>,
+    out_ff: &Array<U8>
+) -> Bool {
+    let nd = rr_pack_count(ws_deps) / 6u32;
+    let a: Array<U8> = [];
+    var i = 0u32;
+    while i < nd {
+        invariant i <= nd
+        decreases nd - i
+        if rr_pack_get(ws_deps, i * 6u32, &a) && rr_buf_eq(&a, alias) {
+            let _ = rr_pack_get(ws_deps, i * 6u32 + 1u32, out_pkg);
+            let _ = rr_pack_get(ws_deps, i * 6u32 + 2u32, out_ver);
+            let _ = rr_pack_get(ws_deps, i * 6u32 + 3u32, out_path);
+            let df_b: Array<U8> = [];
+            let fc_b: Array<U8> = [];
+            let _ = rr_pack_get(ws_deps, i * 6u32 + 4u32, &df_b);
+            let _ = rr_pack_get(ws_deps, i * 6u32 + 5u32, &fc_b);
+            bytes_buf_clear(out_ff);
+            out_ff.push(if df_b.length > 0u32 { df_b[0u32] } else { b'1' });
+            rr_append_slice(out_ff, &fc_b, 0u32, fc_b.length);
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Find index of `ident` inside `packed`, or `RR_NONE` if absent.
+local fn rr_pack_index_of(packed: &Array<U8>, needle: &Array<U8>) -> U32 {
+    let cnt = rr_pack_count(packed);
+    let item: Array<U8> = [];
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        if rr_pack_get(packed, i, &item) && rr_buf_eq(&item, needle) { return i; }
+        i = i + 1u32;
+    }
+    RR_NONE
+}
+
+// Replace item `idx` inside a NUL-packed array `packed` with `new_val`.
+local fn rr_pack_set(packed: &Array<U8>, idx: U32, new_val: &Array<U8>) -> Unit {
+    let cnt = rr_pack_count(packed);
+    let tmp: Array<U8> = [];
+    let item: Array<U8> = [];
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        if i == idx {
+            rr_pack_push(&tmp, new_val);
+        } else if rr_pack_get(packed, i, &item) {
+            rr_pack_push(&tmp, &item);
+        }
+        i = i + 1u32;
+    }
+    bytes_buf_clear(packed);
+    rr_append_slice(packed, &tmp, 0u32, tmp.length);
+}
+
+// Expand a crate's `[features]` rules against `active_feats` (mutating `active_feats`),
+// collecting activated optional dependency aliases into `out_opt_deps_csv` and
+// cross-crate feature forwards (`dep_alias/feat` or `dep_alias?/feat`) into `out_dep_fwds`
+// (packed triples `[dep_alias, weak('0'/'1'), feat_name]`).
+local fn rr_expand_crate_feature_rhs(
+    rhs: &Array<U8>,
+    active_feats: &Array<U8>,
+    out_opt_deps_csv: &Array<U8>,
+    out_dep_fwds: &Array<U8>
+) -> Bool {
+    let tok: Array<U8> = [];
+    let dep_a: Array<U8> = [];
+    let dep_f: Array<U8> = [];
+    let weak_b: Array<U8> = [];
+    let rn = rhs.length;
+    var changed = false;
+    var rp = 0u32;
+    while rp < rn {
+        invariant rp <= rn
+        decreases rn - rp
+        var re = rp;
+        while re < rn && rhs[re] != b',' {
+            invariant re <= rn
+            decreases rn - re
+            re = re + 1u32;
+        }
+        bytes_buf_clear(&tok);
+        rr_append_slice(&tok, rhs, rp, re - rp);
+        let tlen = tok.length;
+        if tlen > 4u32 && rr_slice_eq_str(&tok, 0u32, 4u32, "dep:") {
+            bytes_buf_clear(&dep_a);
+            rr_append_slice(&dep_a, &tok, 4u32, tlen - 4u32);
+            if rr_csv_add_unique_flag(out_opt_deps_csv, &dep_a) { changed = true; }
+        } else {
+            // Check for `/` (`alias/feat` or `alias?/feat`)
+            var slash = tlen;
+            var si = 0u32;
+            while si < tlen {
+                invariant si <= tlen
+                decreases tlen - si
+                if tok[si] == b'/' { slash = si; break; }
+                si = si + 1u32;
+            }
+            if slash < tlen && slash > 0u32 {
+                let is_weak = tok[slash - 1u32] == b'?';
+                let alen = if is_weak { slash - 1u32 } else { slash };
+                bytes_buf_clear(&dep_a);
+                rr_append_slice(&dep_a, &tok, 0u32, alen);
+                bytes_buf_clear(&dep_f);
+                rr_append_slice(&dep_f, &tok, slash + 1u32, tlen - (slash + 1u32));
+                if !is_weak {
+                    if rr_csv_add_unique_flag(out_opt_deps_csv, &dep_a) { changed = true; }
+                }
+                bytes_buf_clear(&weak_b);
+                weak_b.push(if is_weak { b'1' } else { b'0' });
+                rr_pack_push(out_dep_fwds, &dep_a);
+                rr_pack_push(out_dep_fwds, &weak_b);
+                rr_pack_push(out_dep_fwds, &dep_f);
+            } else if tlen > 0u32 {
+                if rr_csv_add_unique_flag(active_feats, &tok) { changed = true; }
+                if rr_csv_add_unique_flag(out_opt_deps_csv, &tok) { changed = true; }
+            }
+        }
+        let nrp = if re < rn { re + 1u32 } else { rn };
+        if nrp <= rp || nrp > rn { break; }
+        rp = nrp;
+    }
+    changed
+}
+
+local fn rr_expand_crate_features_once(
+    feat_defs: &Array<U8>,
+    active_feats: &Array<U8>,
+    out_opt_deps_csv: &Array<U8>,
+    out_dep_fwds: &Array<U8>
+) -> Bool {
+    let nf = rr_pack_count(feat_defs) / 2u32;
+    let fname: Array<U8> = [];
+    let rhs: Array<U8> = [];
+    var changed = false;
+    var fi = 0u32;
+    while fi < nf {
+        invariant fi <= nf
+        decreases nf - fi
+        if rr_pack_get(feat_defs, fi * 2u32, &fname) && rr_csv_contains(active_feats, &fname) {
+            let _ = rr_pack_get(feat_defs, fi * 2u32 + 1u32, &rhs);
+            if rr_expand_crate_feature_rhs(&rhs, active_feats, out_opt_deps_csv, out_dep_fwds) {
+                changed = true;
+            }
+        }
+        fi = fi + 1u32;
+    }
+    changed
+}
+
+local fn rr_expand_crate_features(
+    feat_defs: &Array<U8>,
+    active_feats: &Array<U8>,
+    out_opt_deps_csv: &Array<U8>,
+    out_dep_fwds: &Array<U8>
+) -> Bool {
+    var any_changed = false;
+    var iter = 0u32;
+    while iter < 16u32 {
+        invariant iter <= 16u32
+        decreases 16u32 - iter
+        if !rr_expand_crate_features_once(feat_defs, active_feats, out_opt_deps_csv, out_dep_fwds) {
+            break;
+        }
+        any_changed = true;
+        iter = iter + 1u32;
+    }
+    any_changed
+}
+
+// Register or merge features into a discovered crate entry in the unified crate table.
+// `reg_idents`, `reg_dirs`, `reg_feats`, `reg_meta7` (7 items/crate): parallel packed tables.
+local fn rr_register_crate_entry(
+    crate_ident: &Array<U8>,
+    crate_dir: &Array<U8>,
+    add_feats_csv: &Array<U8>,
+    use_default_feats: Bool,
+    reg_idents: &Array<U8>,
+    reg_dirs: &Array<U8>
+) -> U32 {
+    let _ = add_feats_csv;
+    let _ = use_default_feats;
+    let existing = rr_pack_index_of(reg_idents, crate_ident);
+    if existing != RR_NONE { return existing; }
+    let idx = rr_pack_count(reg_idents);
+    if idx >= RR_MAX_CRATES { return RR_NONE; }
+    prove idx < RR_MAX_CRATES
+    rr_pack_push(reg_idents, crate_ident);
+    rr_pack_push(reg_dirs, crate_dir);
+    idx
+}
+
+// Emit bundled `bs_crate_<ident>.rs` (if the crate has a `build.rs`) and
+// `pm_crate_<ident>.rs` / `crate_<ident>.rs` into `pp_dir`, pushing generated paths to `out_files`.
+local fn rr_emit_bundled_crate(
+    pp_dir: &Array<U8>,
+    crate_ident: &Array<U8>,
+    crate_dir: &Array<U8>,
+    unified_feats: &Array<U8>,
+    out_files: &Array<U8>,
+    err_buf: &Array<U8>
+) -> I32 {
+    returns(rc => rc >= RUST_RESOLVE_OK && rc <= RUST_RESOLVE_ERR_IO)
+    let crate_toml: Array<U8> = [];
+    let _ = Path::join_str(crate_dir, "Cargo.toml", &crate_toml);
+    let meta: Array<U8> = [];
+    let deps_unused: Array<U8> = [];
+    let fdefs_unused: Array<U8> = [];
+    let has_ct = rr_parse_cargo_toml(&crate_toml, &meta, &deps_unused, &fdefs_unused, false);
+
+    let pkg_name: Array<U8> = [];
+    let lib_rel: Array<U8> = [];
+    let pm_flag: Array<U8> = [];
+    let pkg_ver: Array<U8> = [];
+    let build_cfg: Array<U8> = [];
+    if has_ct {
+        let _ = rr_pack_get(&meta, 0u32, &pkg_name);
+        let _ = rr_pack_get(&meta, 2u32, &lib_rel);
+        let _ = rr_pack_get(&meta, 4u32, &pm_flag);
+        let _ = rr_pack_get(&meta, 5u32, &pkg_ver);
+        let _ = rr_pack_get(&meta, 6u32, &build_cfg);
+    }
+    if pkg_name.length == 0u32 { rr_append_slice(&pkg_name, crate_ident, 0u32, crate_ident.length); }
+    if pkg_ver.length == 0u32 { rr_append_str(&pkg_ver, "0.1.0"); }
+    if lib_rel.length == 0u32 { rr_append_str(&lib_rel, "src/lib.rs"); }
+    let lib_full: Array<U8> = [];
+    let _ = Path::join(crate_dir, &lib_rel, &lib_full);
+    if !rr_is_regular_file(&lib_full) {
+        // Binary-only workspace member (no src/lib.rs): skip silently
+        return RUST_RESOLVE_OK;
+    }
+
+    let is_pm = pm_flag.length > 0u32 && pm_flag[0u32] == b'1';
+
+    // Detect `build.rs` (unless `build = false`, encoded as "0")
+    var has_bs = false;
+    let bs_full: Array<U8> = [];
+    if !(build_cfg.length == 1u32 && build_cfg[0u32] == b'0') {
+        if build_cfg.length > 0u32 {
+            let _ = Path::join(crate_dir, &build_cfg, &bs_full);
+        } else {
+            let _ = Path::join_str(crate_dir, "build.rs", &bs_full);
+        }
+        if rr_is_regular_file(&bs_full) {
+            has_bs = true;
+            let bs_buf: Array<U8> = [];
+            rr_append_str(&bs_buf, "#[dew_cargo_build_script(\"");
+            rr_append_slice(&bs_buf, crate_ident, 0u32, crate_ident.length);
+            rr_append_str(&bs_buf, "\", \"");
+            rr_append_slice(&bs_buf, &pkg_name, 0u32, pkg_name.length);
+            rr_append_str(&bs_buf, "\", \"");
+            rr_append_slice(&bs_buf, &pkg_ver, 0u32, pkg_ver.length);
+            rr_append_str(&bs_buf, "\", \"");
+            rr_append_slice(&bs_buf, unified_feats, 0u32, unified_feats.length);
+            rr_append_str(&bs_buf, "\")]\nmod __dew_build_script_");
+            rr_append_slice(&bs_buf, crate_ident, 0u32, crate_ident.length);
+            rr_append_str(&bs_buf, " {\n");
+            let bs_exp: Array<U32> = [0u32];
+            if !rr_bundle_rs_file(&bs_full, 0u32, false, &bs_buf, &bs_exp) {
+                rr_append_str(err_buf, "dew: failed to bundle Cargo build.rs for crate: ");
+                rr_append_slice(err_buf, crate_ident, 0u32, crate_ident.length);
+                err_buf.push(b'\n');
+                return RUST_RESOLVE_ERR_IO;
+            }
+            rr_append_str(&bs_buf, "\n}\n");
+            let bs_name: Array<U8> = [];
+            rr_append_str(&bs_name, "bs_crate_");
+            rr_append_slice(&bs_name, crate_ident, 0u32, crate_ident.length);
+            rr_append_str(&bs_name, ".rs");
+            let bs_out: Array<U8> = [];
+            let _ = Path::join(pp_dir, &bs_name, &bs_out);
+            if !write_path(&bs_out, &bs_buf) {
+                rr_append_str(err_buf, "dew: failed to write bundled build.rs file\n");
+                return RUST_RESOLVE_ERR_IO;
+            }
+            rr_pack_push(out_files, &bs_out);
+        }
+    }
+
+    let bundled: Array<U8> = [];
+    rr_append_str(&bundled, "#[dew_cargo_crate(\"");
+    rr_append_slice(&bundled, crate_ident, 0u32, crate_ident.length);
+    rr_append_str(&bundled, "\", \"");
+    rr_append_slice(&bundled, unified_feats, 0u32, unified_feats.length);
+    if is_pm { rr_append_str(&bundled, "\", proc_macro)]\npub mod "); }
+    else if has_bs { rr_append_str(&bundled, "\", deferred)]\npub mod "); }
+    else { rr_append_str(&bundled, "\")]\npub mod "); }
+    rr_append_slice(&bundled, crate_ident, 0u32, crate_ident.length);
+    rr_append_str(&bundled, " {\n");
+    let exp_flag: Array<U32> = [0u32];
+    if !rr_bundle_rs_file(&lib_full, 0u32, false, &bundled, &exp_flag) {
+        rr_append_str(err_buf, "dew: failed to bundle Cargo crate: ");
+        rr_append_slice(err_buf, crate_ident, 0u32, crate_ident.length);
+        err_buf.push(b'\n');
+        return RUST_RESOLVE_ERR_IO;
+    }
+    rr_append_str(&bundled, "\n}\n");
+
+    let out_name: Array<U8> = [];
+    rr_append_str(&out_name, if is_pm { "pm_crate_" } else { "crate_" });
+    rr_append_slice(&out_name, crate_ident, 0u32, crate_ident.length);
+    rr_append_str(&out_name, ".rs");
+    let out_file: Array<U8> = [];
+    let _ = Path::join(pp_dir, &out_name, &out_file);
+    if !write_path(&out_file, &bundled) {
+        rr_append_str(err_buf, "dew: failed to write bundled Cargo crate file\n");
+        return RUST_RESOLVE_ERR_IO;
+    }
+    rr_pack_push(out_files, &out_file);
+    RUST_RESOLVE_OK
+}
+
+// Helper: seed workspace members in its own frame so its scratch arrays reclaim LIFO.
+local fn rr_seed_ws_members(
+    ws_members: &Array<U8>,
+    reg_idents: &Array<U8>,
+    reg_dirs: &Array<U8>,
+    reg_feats: &Array<U8>,
+    reg_def_applied: &Array<U8>
+) -> Unit {
+    let nm = rr_pack_count(ws_members);
+    let mdir: Array<U8> = [];
+    let mtoml: Array<U8> = [];
+    let mmeta: Array<U8> = [];
+    let mdeps: Array<U8> = [];
+    let mfdefs: Array<U8> = [];
+    let mpkg: Array<U8> = [];
+    let mlib: Array<U8> = [];
+    let mdef: Array<U8> = [];
+    let mident: Array<U8> = [];
+    var mi = 0u32;
+    while mi < nm {
+        invariant mi <= nm
+        decreases nm - mi
+        if rr_pack_get(ws_members, mi, &mdir) {
+            bytes_buf_clear(&mtoml);
+            let _ = Path::join_str(&mdir, "Cargo.toml", &mtoml);
+            bytes_buf_clear(&mdeps);
+            if rr_parse_cargo_toml(&mtoml, &mmeta, &mdeps, &mfdefs, false) {
+                let _ = rr_pack_get(&mmeta, 0u32, &mpkg);
+                let _ = rr_pack_get(&mmeta, 1u32, &mlib);
+                let _ = rr_pack_get(&mmeta, 3u32, &mdef);
+                bytes_buf_clear(&mident);
+                if mlib.length > 0u32 { rr_append_crate_ident(&mident, &mlib, 0u32, mlib.length); }
+                else { rr_append_crate_ident(&mident, &mpkg, 0u32, mpkg.length); }
+                if mident.length > 0u32 && rr_pack_index_of(reg_idents, &mident) == RR_NONE {
+                    let _ = rr_register_crate_entry(&mident, &mdir, &mdef, true, reg_idents, reg_dirs);
+                    rr_pack_push(reg_feats, &mdef);
+                    reg_def_applied.push(b'1');
+                }
+            }
+        }
+        mi = mi + 1u32;
+    }
+}
+
+// Helper: parse a crate's `Cargo.toml` and merge its `[features].default` into `existing_f`.
+// Runs in its own frame so temporary TOML scratch arrays reclaim LIFO on every crate.
+local fn rr_merge_crate_default_feats(crate_dir: &Array<U8>, existing_f: &Array<U8>) -> Bool {
+    let ctoml: Array<U8> = [];
+    let _ = Path::join_str(crate_dir, "Cargo.toml", &ctoml);
+    let dm: Array<U8> = [];
+    let dd: Array<U8> = [];
+    let dfd: Array<U8> = [];
+    if rr_parse_cargo_toml(&ctoml, &dm, &dd, &dfd, false) {
+        let ddef: Array<U8> = [];
+        if rr_pack_get(&dm, 3u32, &ddef) {
+            let dlen = ddef.length;
+            if dlen > 0u32 {
+                prove dlen > 0u32
+                return rr_csv_merge_flag(existing_f, &ddef);
+            }
+        }
+    }
+    false
+}
+
+// Resolve Cargo dependencies (`[workspace]`, `[workspace.dependencies]`, feature unification,
+// `build.rs`, `Cargo.lock`, `vendor/`, `$CARGO_HOME/registry/src/`) and expand out-of-line
+// `mod foo;` declarations in user `.rs` files into `pp_dir`.
+// Prepends bundled Cargo files (`bs_crate_*.rs`, `pm_crate_*.rs`, `crate_*.rs`) into `sources`
+// so all 6 languages share one compilation unit with every Cargo crate.
+pub fn rust_resolve_cargo_and_modules(
+    project: &Array<U8>,
+    explicit_cargo: &Array<U8>,
+    pp_dir: &Array<U8>,
+    sources: &Array<U8>,
+    err_buf: &Array<U8>
+) -> I32 {
+    prove true
+    rust_resolve_cargo_and_modules_ex(project, explicit_cargo, pp_dir, sources, err_buf, false)
+}
+
+pub fn rust_resolve_cargo_and_modules_ex(
+    project: &Array<U8>,
+    explicit_cargo: &Array<U8>,
+    pp_dir: &Array<U8>,
+    sources: &Array<U8>,
+    err_buf: &Array<U8>,
+    include_dev_deps: Bool
+) -> I32 {
+    bytes_buf_clear(err_buf);
+    let manifest: Array<U8> = [];
+    let has_manifest = rr_find_manifest_for_project(project, explicit_cargo, sources, &manifest);
+    if explicit_cargo.length > 0u32 && !has_manifest {
+        rr_append_str(err_buf, "dew: Cargo.toml not found at --cargo path: ");
+        rr_append_slice(err_buf, explicit_cargo, 0u32, explicit_cargo.length);
+        err_buf.push(b'\n');
+        return RUST_RESOLVE_ERR_MANIFEST;
+    }
+
+    let crate_files: Array<U8> = [];
+    let root_feats: Array<U8> = [];
+    if has_manifest {
+        let root_dir: Array<U8> = [];
+        Path::dirname(&manifest, &root_dir);
+
+        // Detect `[workspace]` in `manifest` OR an enclosing parent `Cargo.toml`
+        let ws_root_dir: Array<U8> = [];
+        rr_append_slice(&ws_root_dir, &root_dir, 0u32, root_dir.length);
+        let ws_members: Array<U8> = [];
+        let ws_deps: Array<U8> = [];
+        var is_ws_root = rr_parse_workspace_info(&manifest, &ws_members, &ws_deps);
+        if !is_ws_root {
+            let p1: Array<U8> = [];
+            let pt: Array<U8> = [];
+            let p2: Array<U8> = [];
+            Path::dirname(&root_dir, &p1);
+            var up = 0u32;
+            while up < 2u32 && p1.length > 0u32 {
+                invariant up <= 2u32
+                decreases 2u32 - up
+                up = up + 1u32;
+                bytes_buf_clear(&pt);
+                let _ = Path::join_str(&p1, "Cargo.toml", &pt);
+                if rr_is_regular_file(&pt) && rr_parse_workspace_info(&pt, &ws_members, &ws_deps) {
+                    bytes_buf_clear(&ws_root_dir);
+                    rr_append_slice(&ws_root_dir, &p1, 0u32, p1.length);
+                    break;
+                }
+                bytes_buf_clear(&p2);
+                Path::dirname(&p1, &p2);
+                if rr_buf_eq(&p2, &p1) { break; }
+                bytes_buf_clear(&p1);
+                rr_append_slice(&p1, &p2, 0u32, p2.length);
+            }
+        }
+
+        let lock_path: Array<U8> = [];
+        let _ = Path::join_str(&ws_root_dir, "Cargo.lock", &lock_path);
+        let lock_pairs: Array<U8> = [];
+        rr_parse_cargo_lock(&lock_path, &lock_pairs);
+
+        let root_meta: Array<U8> = [];
+        let root_deps: Array<U8> = [];
+        let root_fdefs: Array<U8> = [];
+        if !rr_parse_cargo_toml(&manifest, &root_meta, &root_deps, &root_fdefs, include_dev_deps) {
+            rr_append_str(err_buf, "dew: failed to read Cargo.toml\n");
+            return RUST_RESOLVE_ERR_MANIFEST;
+        }
+        let root_pkg: Array<U8> = [];
+        let _ = rr_pack_get(&root_meta, 0u32, &root_pkg);
+        let _ = rr_pack_get(&root_meta, 3u32, &root_feats);
+        let root_opt_deps: Array<U8> = [];
+        let root_dep_fwds: Array<U8> = [];
+        let _ = rr_expand_crate_features(&root_fdefs, &root_feats, &root_opt_deps, &root_dep_fwds);
+
+        // Unified crate table: parallel packed lists (`reg_idents`, `reg_dirs`, `reg_feats`)
+        let reg_idents: Array<U8> = [];
+        let reg_dirs: Array<U8> = [];
+        let reg_feats: Array<U8> = [];
+        let reg_def_applied: Array<U8> = []; // '1'/'0' per crate
+        let reg_is_dev: Array<U8> = [];      // '1' if only reachable via root `[dev-dependencies]`
+
+        // Seed workspace members when invoked on a workspace root `Cargo.toml`
+        if is_ws_root {
+            rr_seed_ws_members(&ws_members, &reg_idents, &reg_dirs, &reg_feats, &reg_def_applied);
+            let n_seed = reg_def_applied.length;
+            var si_dev = 0u32;
+            while si_dev < n_seed {
+                invariant si_dev <= n_seed
+                decreases n_seed - si_dev
+                reg_is_dev.push(b'0');
+                si_dev = si_dev + 1u32;
+            }
+        }
+
+        // Fixed-point dependency discovery + feature unification across root & all crates
+        let cur_deps: Array<U8> = [];
+        let cur_fdefs: Array<U8> = [];
+        let cur_meta: Array<U8> = [];
+        let cur_feats: Array<U8> = [];
+        let cur_opt_deps: Array<U8> = [];
+        let cur_dep_fwds: Array<U8> = [];
+        let cur_dir: Array<U8> = [];
+        let cur_toml: Array<U8> = [];
+        let d_alias: Array<U8> = [];
+        let d_pkg: Array<U8> = [];
+        let d_ver: Array<U8> = [];
+        let d_path: Array<U8> = [];
+        let d_flags: Array<U8> = [];
+        let d_fcsv: Array<U8> = [];
+        let w_pkg: Array<U8> = [];
+        let w_ver: Array<U8> = [];
+        let w_path: Array<U8> = [];
+        let w_ff: Array<U8> = [];
+        let wf_sub: Array<U8> = [];
+        let locked_ver: Array<U8> = [];
+        let eff_dir: Array<U8> = [];
+        let eff_ident: Array<U8> = [];
+        let eff_feats: Array<U8> = [];
+        let eff_decl_dir: Array<U8> = [];
+        let fwd_a: Array<U8> = [];
+        let fwd_w: Array<U8> = [];
+        let fwd_f: Array<U8> = [];
+        let existing_f: Array<U8> = [];
+        let empty_b: Array<U8> = [];
+
+        var round = 0u32;
+        while round < 32u32 {
+            invariant round <= 32u32
+            decreases 32u32 - round
+            let next_round = round + 1u32;
+            var changed = false;
+            let ncrates = rr_pack_count(&reg_idents);
+            let nsrc_lim = if ncrates < RR_MAX_CRATES { ncrates + 1u32 } else { RR_MAX_CRATES + 1u32 };
+            // `src_i == 0` processes root manifest deps; `src_i == 1..ncrates` processes registered crates.
+            var src_i = 0u32;
+            while src_i < nsrc_lim {
+                invariant src_i <= nsrc_lim
+                decreases nsrc_lim - src_i
+                let next_src = src_i + 1u32;
+                bytes_buf_clear(&cur_deps);
+                bytes_buf_clear(&cur_fdefs);
+                bytes_buf_clear(&cur_feats);
+                bytes_buf_clear(&cur_opt_deps);
+                bytes_buf_clear(&cur_dep_fwds);
+                bytes_buf_clear(&cur_dir);
+                var src_is_dev = false;
+                if src_i == 0u32 {
+                    rr_append_slice(&cur_deps, &root_deps, 0u32, root_deps.length);
+                    rr_append_slice(&cur_feats, &root_feats, 0u32, root_feats.length);
+                    rr_append_slice(&cur_opt_deps, &root_opt_deps, 0u32, root_opt_deps.length);
+                    rr_append_slice(&cur_dep_fwds, &root_dep_fwds, 0u32, root_dep_fwds.length);
+                    rr_append_slice(&cur_dir, &root_dir, 0u32, root_dir.length);
+                } else {
+                    let ci = src_i - 1u32;
+                    src_is_dev = ci < reg_is_dev.length && reg_is_dev[ci] == b'1';
+                    let _ = rr_pack_get(&reg_dirs, ci, &cur_dir);
+                    let _ = rr_pack_get(&reg_feats, ci, &cur_feats);
+                    bytes_buf_clear(&cur_toml);
+                    let _ = Path::join_str(&cur_dir, "Cargo.toml", &cur_toml);
+                    if rr_parse_cargo_toml(&cur_toml, &cur_meta, &cur_deps, &cur_fdefs, false) {
+                        if rr_expand_crate_features(&cur_fdefs, &cur_feats, &cur_opt_deps, &cur_dep_fwds) {
+                            rr_pack_set(&reg_feats, ci, &cur_feats);
+                            changed = true;
+                        }
+                    }
+                }
+
+                let nd = rr_pack_count(&cur_deps) / 6u32;
+                var di = 0u32;
+                while di < nd {
+                    invariant di <= nd
+                    decreases nd - di
+                    let next_di = di + 1u32;
+                    let _ = rr_pack_get(&cur_deps, di * 6u32, &d_alias);
+                    let _ = rr_pack_get(&cur_deps, di * 6u32 + 1u32, &d_pkg);
+                    let _ = rr_pack_get(&cur_deps, di * 6u32 + 2u32, &d_ver);
+                    let _ = rr_pack_get(&cur_deps, di * 6u32 + 3u32, &d_path);
+                    let _ = rr_pack_get(&cur_deps, di * 6u32 + 4u32, &d_flags);
+                    let _ = rr_pack_get(&cur_deps, di * 6u32 + 5u32, &d_fcsv);
+
+                    var df_on = !(d_flags.length > 0u32 && d_flags[0u32] == b'0');
+                    let is_opt = d_flags.length > 1u32 && d_flags[1u32] == b'1';
+                    let is_ws_dep = d_flags.length > 2u32 && d_flags[2u32] == b'1';
+                    let is_dev_dep = src_is_dev || (d_flags.length > 3u32 && d_flags[3u32] == b'1');
+                    if is_opt && !rr_csv_contains(&cur_opt_deps, &d_alias) {
+                        di = di + 1u32;
+                        continue;
+                    }
+                    if is_dev_dep && root_pkg.length > 0u32 && rr_buf_eq(&d_pkg, &root_pkg) {
+                        di = di + 1u32;
+                        continue;
+                    }
+
+                    bytes_buf_clear(&eff_decl_dir);
+                    rr_append_slice(&eff_decl_dir, &cur_dir, 0u32, cur_dir.length);
+                    bytes_buf_clear(&eff_feats);
+                    rr_csv_merge(&eff_feats, &d_fcsv);
+
+                    if is_ws_dep {
+                        if rr_ws_dep_lookup(&ws_deps, &d_alias, &w_pkg, &w_ver, &w_path, &w_ff) {
+                            if w_pkg.length > 0u32 { bytes_buf_clear(&d_pkg); rr_append_slice(&d_pkg, &w_pkg, 0u32, w_pkg.length); }
+                            if w_ver.length > 0u32 { bytes_buf_clear(&d_ver); rr_append_slice(&d_ver, &w_ver, 0u32, w_ver.length); }
+                            if w_path.length > 0u32 {
+                                bytes_buf_clear(&d_path);
+                                rr_append_slice(&d_path, &w_path, 0u32, w_path.length);
+                                bytes_buf_clear(&eff_decl_dir);
+                                rr_append_slice(&eff_decl_dir, &ws_root_dir, 0u32, ws_root_dir.length);
+                            }
+                            if w_ff.length > 0u32 && w_ff[0u32] == b'0' { df_on = false; }
+                            if w_ff.length > 1u32 {
+                                bytes_buf_clear(&wf_sub);
+                                rr_append_slice(&wf_sub, &w_ff, 1u32, w_ff.length - 1u32);
+                                rr_csv_merge(&eff_feats, &wf_sub);
+                            }
+                        }
+                    }
+
+                    // Merge any forwarded `d_alias/feat` or `d_alias?/feat` features from parent
+                    let nfw = rr_pack_count(&cur_dep_fwds) / 3u32;
+                    var fi = 0u32;
+                    while fi < nfw {
+                        invariant fi <= nfw
+                        decreases nfw - fi
+                        if rr_pack_get(&cur_dep_fwds, fi * 3u32, &fwd_a) && rr_buf_eq(&fwd_a, &d_alias) {
+                            let _ = rr_pack_get(&cur_dep_fwds, fi * 3u32 + 1u32, &fwd_w);
+                            let _ = rr_pack_get(&cur_dep_fwds, fi * 3u32 + 2u32, &fwd_f);
+                            let _ = rr_csv_add_unique_flag(&eff_feats, &fwd_f);
+                        }
+                        fi = fi + 1u32;
+                    }
+
+                    bytes_buf_clear(&eff_ident);
+                    rr_append_crate_ident(&eff_ident, &d_alias, 0u32, d_alias.length);
+                    if eff_ident.length == 0u32 { di = di + 1u32; continue; }
+
+                    var cidx = rr_pack_index_of(&reg_idents, &eff_ident);
+                    if cidx == RR_NONE {
+                        bytes_buf_clear(&locked_ver);
+                        if rr_lock_lookup(&lock_pairs, &d_pkg, &locked_ver) && locked_ver.length > 0u32 {
+                            bytes_buf_clear(&d_ver);
+                            rr_append_slice(&d_ver, &locked_ver, 0u32, locked_ver.length);
+                        }
+                        if !rr_locate_crate_dir(&ws_root_dir, &eff_decl_dir, &d_pkg, &d_ver, &d_path, &eff_dir) {
+                            if is_dev_dep {
+                                di = di + 1u32;
+                                continue;
+                            }
+                            rr_append_str(err_buf, "dew: could not locate Cargo crate '");
+                            rr_append_slice(err_buf, &d_pkg, 0u32, d_pkg.length);
+                            rr_append_str(err_buf, "' (checked path, vendor/, and $CARGO_HOME/registry/src/)\n");
+                            return RUST_RESOLVE_ERR_MISSING;
+                        }
+                        cidx = rr_register_crate_entry(&eff_ident, &eff_dir, &eff_feats, df_on, &reg_idents, &reg_dirs);
+                        if cidx != RR_NONE {
+                            rr_pack_push(&reg_feats, &empty_b);
+                            reg_def_applied.push(b'0');
+                            reg_is_dev.push(if is_dev_dep { b'1' } else { b'0' });
+                            changed = true;
+                        }
+                    } else if !is_dev_dep && cidx < reg_is_dev.length && reg_is_dev[cidx] == b'1' {
+                        reg_is_dev[cidx] = b'0';
+                        changed = true;
+                    }
+
+                    if cidx != RR_NONE && cidx < reg_def_applied.length {
+                        let _ = rr_pack_get(&reg_feats, cidx, &existing_f);
+                        var fchg = rr_csv_merge_flag(&existing_f, &eff_feats);
+                        if df_on && reg_def_applied[cidx] == b'0' {
+                            reg_def_applied[cidx] = b'1';
+                            let _ = rr_pack_get(&reg_dirs, cidx, &eff_dir);
+                            if rr_merge_crate_default_feats(&eff_dir, &existing_f) { fchg = true; }
+                        }
+                        if fchg {
+                            rr_pack_set(&reg_feats, cidx, &existing_f);
+                            changed = true;
+                        }
+                    }
+                    di = next_di;
+                }
+                src_i = next_src;
+            }
+            if !changed { break; }
+            round = next_round;
+        }
+
+        // Phase 2: Emit bundled `bs_crate_*.rs`, `pm_crate_*.rs`, and `crate_*.rs` files
+        let total_c = rr_pack_count(&reg_idents);
+        var ci2 = 0u32;
+        while ci2 < total_c {
+            invariant ci2 <= total_c
+            decreases total_c - ci2
+            let _ = rr_pack_get(&reg_idents, ci2, &eff_ident);
+            let _ = rr_pack_get(&reg_dirs, ci2, &eff_dir);
+            let _ = rr_pack_get(&reg_feats, ci2, &eff_feats);
+            let erc = rr_emit_bundled_crate(pp_dir, &eff_ident, &eff_dir, &eff_feats, &crate_files, err_buf);
+            if erc != RUST_RESOLVE_OK { return erc; }
+            ci2 = ci2 + 1u32;
+        }
+        let _ = root_pkg;
+    }
+
+    // Order: build scripts (`bs_crate_*.rs`) first, proc-macros (`pm_crate_*.rs`) second,
+    // regular crates (`crate_*.rs`) third, then user sources.
+    let nsrc = rr_pack_count(sources);
+    let rebuilt: Array<U8> = [];
+    let nc = rr_pack_count(&crate_files);
+    let item: Array<U8> = [];
+    let bname: Array<U8> = [];
+    let bs_pref: Array<U8> = [];
+    rr_append_str(&bs_pref, "bs_crate_");
+    let pm_pref: Array<U8> = [];
+    rr_append_str(&pm_pref, "pm_crate_");
+    var pass = 0u32;
+    while pass < 3u32 {
+        invariant pass <= 3u32
+        decreases 3u32 - pass
+        var ci = 0u32;
+        while ci < nc {
+            invariant ci <= nc
+            decreases nc - ci
+            if rr_pack_get(&crate_files, ci, &item) {
+                bytes_buf_clear(&bname);
+                Path::basename(&item, &bname);
+                let is_bs_file = rr_buf_starts_with(&bname, &bs_pref);
+                let is_pm_file = rr_buf_starts_with(&bname, &pm_pref);
+                if (pass == 0u32 && is_bs_file) ||
+                    (pass == 1u32 && is_pm_file) ||
+                    (pass == 2u32 && !is_bs_file && !is_pm_file) {
+                    rr_pack_push(&rebuilt, &item);
+                }
+            }
+            ci = ci + 1u32;
+        }
+        pass = pass + 1u32;
+    }
+
+    let full_in: Array<U8> = [];
+    let ubuf: Array<U8> = [];
+    let uname: Array<U8> = [];
+    let ufile: Array<U8> = [];
+    let uexp: Array<U32> = [0u32];
+    var root_feats_emitted = false;
+    var changed = nc > 0u32;
+    var si = 0u32;
+    while si < nsrc {
+        invariant si <= nsrc
+        decreases nsrc - si
+        if rr_pack_get(sources, si, &item) {
+            if Path::has_suffix(&item, ".rs") && pp_dir.length > 0u32 {
+                bytes_buf_clear(&full_in);
+                if Path::is_abs(&item) { rr_append_slice(&full_in, &item, 0u32, item.length); }
+                else { let _ = Path::join(project, &item, &full_in); }
+                bytes_buf_clear(&ubuf);
+                let prepend_rfeats = !root_feats_emitted && root_feats.length > 0u32;
+                if prepend_rfeats {
+                    rr_append_str(&ubuf, "#![dew_cargo_root_features(\"");
+                    rr_append_slice(&ubuf, &root_feats, 0u32, root_feats.length);
+                    rr_append_str(&ubuf, "\")]\n");
+                }
+                uexp[0u32] = 0u32;
+                if rr_bundle_rs_file(&full_in, 0u32, include_dev_deps, &ubuf, &uexp) && (uexp[0u32] != 0u32 || prepend_rfeats) {
+                    if prepend_rfeats { root_feats_emitted = true; }
+                    bytes_buf_clear(&uname);
+                    rr_append_str(&uname, "user_rs_");
+                    rr_append_u32_dec(&uname, si);
+                    rr_append_str(&uname, ".rs");
+                    bytes_buf_clear(&ufile);
+                    let _ = Path::join(pp_dir, &uname, &ufile);
+                    if !write_path(&ufile, &ubuf) {
+                        rr_append_str(err_buf, "dew: failed to write bundled Rust source\n");
+                        return RUST_RESOLVE_ERR_IO;
+                    }
+                    rr_pack_push(&rebuilt, &ufile);
+                    changed = true;
+                    si = si + 1u32;
+                    continue;
+                }
+            }
+            rr_pack_push(&rebuilt, &item);
+        }
+        si = si + 1u32;
+    }
+
+    if changed {
+        bytes_buf_clear(sources);
+        rr_append_slice(sources, &rebuilt, 0u32, rebuilt.length);
+    }
+    RUST_RESOLVE_OK
+}
+
+// Discover the root entry source (`[lib].path`, `src/lib.rs`, or `src/main.rs`) for a Cargo crate.
+// Writes the resolved file path into `out_entry` and returns true if found.
+pub fn rust_discover_crate_entry(
+    project: &Array<U8>,
+    explicit_cargo: &Array<U8>,
+    out_entry: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_entry);
+    let empty_srcs: Array<U8> = [];
+    let manifest: Array<U8> = [];
+    if !rr_find_manifest_for_project(project, explicit_cargo, &empty_srcs, &manifest) {
+        return false;
+    }
+    let root_dir: Array<U8> = [];
+    Path::dirname(&manifest, &root_dir);
+
+    let meta: Array<U8> = [];
+    let deps_unused: Array<U8> = [];
+    let fdefs_unused: Array<U8> = [];
+    let lib_rel: Array<U8> = [];
+    if rr_parse_cargo_toml(&manifest, &meta, &deps_unused, &fdefs_unused, false) {
+        let _ = rr_pack_get(&meta, 2u32, &lib_rel);
+    }
+    let cand: Array<U8> = [];
+    if lib_rel.length > 0u32 {
+        prove lib_rel.length > 0u32
+        let _ = Path::join(&root_dir, &lib_rel, &cand);
+        if rr_is_regular_file(&cand) {
+            rr_append_slice(out_entry, &cand, 0u32, cand.length);
+            return true;
+        }
+        bytes_buf_clear(&cand);
+    }
+    let _ = Path::join_str(&root_dir, "src/lib.rs", &cand);
+    if rr_is_regular_file(&cand) {
+        rr_append_slice(out_entry, &cand, 0u32, cand.length);
+        return true;
+    }
+    bytes_buf_clear(&cand);
+    let _ = Path::join_str(&root_dir, "src/main.rs", &cand);
+    if rr_is_regular_file(&cand) {
+        rr_append_slice(out_entry, &cand, 0u32, cand.length);
+        return true;
+    }
+    false
+}
+
+// Fast check: returns true if Cargo resolution or Rust out-of-line `mod` bundling needs a `pp_dir`.
+pub fn rust_needs_temp_dir(
+    project: &Array<U8>,
+    explicit_cargo: &Array<U8>,
+    sources: &Array<U8>
+) -> Bool {
+    if explicit_cargo.length > 0u32 { return true; }
+    let manifest: Array<U8> = [];
+    if rr_find_manifest_for_project(project, explicit_cargo, sources, &manifest) { return true; }
+    // Check if any source is `.rs` (so out-of-line `mod foo;` can be expanded if present)
+    let n = rr_pack_count(sources);
+    let item: Array<U8> = [];
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if rr_pack_get(sources, i, &item) && Path::has_suffix(&item, ".rs") { return true; }
+        i = i + 1u32;
+    }
+    false
+}

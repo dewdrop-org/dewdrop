@@ -770,6 +770,10 @@ check-k1: dew
 check-zig: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_zig.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
 
+# Verify the zero-AST direct-to-SSA Rust frontend, SSA-tape borrow checker, and 6-language `#repr(rust)` interop across 4 targets.
+check-rust: self-host dewlink dew
+    {{ quote(PYTHON) }} scripts/check_rust.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink --dew build/dew
+
 # Verify DewIR capability flags, legalization pass, and 4-target parity (x86_64, wasm32, aarch64, riscv64).
 check-dewir-parity: self-host dewlink
     {{ quote(PYTHON) }} scripts/check_dewir_parity.py --compiler {{ quote(SELF_HOST_EXE) }} --dewlink build/dewlink
@@ -997,7 +1001,7 @@ ci-bootstrap-self-host:
     if command -v zig >/dev/null 2>&1; then echo "zig must not be installed" >&2; exit 1; fi
     if command -v goose >/dev/null 2>&1; then echo "goose must not be installed" >&2; exit 1; fi
     test ! -e build/dewdrop-dew && test ! -e build/cache
-    test -z "$(git ls-files '*.zig' ':!benchmarks/zig/**' ':!fixtures/zig/**')"
+    test -z "$(git ls-files '*.zig' ':!benchmarks/zig/**' ':!fixtures/zig/**' ':!fixtures/rust/**')"
     sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
     exec_log="${RUNNER_TEMP:-$PWD/build}/dew-exec.log"
     strace -f -e trace=execve -o "$exec_log" env DEW_SEED_COMPILER="$PWD/build/seed/dewdrop" {{ quote(just_executable()) }} self-host
@@ -1051,6 +1055,7 @@ ci-core:
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-lean
+    {{ quote(just_executable()) }} check-rust
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
 
@@ -1061,6 +1066,7 @@ ci-release-core:
     {{ quote(PYTHON) }} scripts/check_dew_tests.py
     {{ quote(just_executable()) }} check-c
     {{ quote(just_executable()) }} check-lean
+    {{ quote(just_executable()) }} check-rust
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-npm-cli
     {{ quote(just_executable()) }} check-vsix
@@ -1184,6 +1190,7 @@ pre-pr: self-host check-stdlib-manifest check-layers check-backend-isolation che
     {{ quote(just_executable()) }} check-dewbug
     {{ quote(just_executable()) }} check-language-service
     {{ quote(just_executable()) }} check-cross
+    {{ quote(just_executable()) }} check-rust
     {{ quote(just_executable()) }} check-cli
 
 # Build and install the self-hosted compiler and standalone CLI tools into ~/.dewdrop and ~/.local/bin.
