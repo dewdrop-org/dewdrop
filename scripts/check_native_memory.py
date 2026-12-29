@@ -2021,9 +2021,9 @@ export fn vec_a() -> U64 { 1u64 }
 export fn vec_b() -> U64 { 2u64 }
 """
     )
-    for pad_arch, bad_tok, good_tok in (
-        ("aarch64", "udf", "d503201f"),
-        ("riscv64", "unimp", "00000013"),
+    for pad_arch, bad_tok, good_toks in (
+        ("aarch64", "udf", ("d503201f", "1f 20 03 d5")),
+        ("riscv64", "unimp", ("00000013", "13 00 00 00")),
     ):
         vo = td / f"wishlist4_pad_{pad_arch}.o"
         rvp = run(
@@ -2035,7 +2035,9 @@ export fn vec_b() -> U64 { 2u64 }
         rdp = run(["llvm-objdump", "-d", str(vo)], capture_output=True, text=True)
         assert rdp.returncode == 0
         assert bad_tok not in rdp.stdout, f"illegal zero padding ({bad_tok}) in {pad_arch} aligned section:\n{rdp.stdout}"
-        assert good_tok in rdp.stdout, f"missing ISA NOP ({good_tok}) in {pad_arch} aligned section:\n{rdp.stdout}"
+        assert any(tok in rdp.stdout for tok in good_toks), (
+            f"missing ISA NOP ({good_toks}) in {pad_arch} aligned section:\n{rdp.stdout}"
+        )
 
     # Verify ZERO R_X86_64_32 relocations (higher-half safe)!
     for check_obj in (k4_ao, k4_bo):
