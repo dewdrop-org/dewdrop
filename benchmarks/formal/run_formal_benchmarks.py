@@ -42,6 +42,7 @@ ALL_LANGS = [
     "slean",
     "bee_lean",
     "doppio",
+    "rocq",
     "cbmc",
     "frama_c",
 ]
@@ -57,6 +58,7 @@ LANG_LABELS = {
     "slean": "slean (Lean 4)",
     "bee_lean": "bee-lean (Lean 4)",
     "doppio": "Doppio (Lean 4)",
+    "rocq": "Rocq",
     "cbmc": "CBMC (C)",
     "frama_c": "Frama-C / WP (C)",
 }
@@ -449,6 +451,17 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
             ),
             "version": None,
         },
+        "rocq": {
+            "bin": _find_tool(
+                "ROCQ",
+                "rocq",
+                ["rocq/**/bin/rocq"],
+                extra_paths=[
+                    Path.home() / ".local" / "bin" / "rocq",
+                ],
+            ),
+            "version": None,
+        },
         "cbmc": {"bin": _find_tool("CBMC", "cbmc", ["cbmc/**/bin/cbmc"]), "version": None},
         "frama_c": {"bin": _find_tool("FRAMA_C", "frama-c"), "version": None},
     }
@@ -461,6 +474,7 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "verus": ["--version"],
         "kani": ["--version"],
         "lean": ["--version"],
+        "rocq": ["--version"],
         "cbmc": ["--version"],
         "frama_c": ["-version"],
     }
@@ -667,6 +681,9 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang in ("bee_lean", "doppio"):
         src = OUT_DIR / "bee_lean" / f"{cid}.ndjson"
         return [bin_path, str(src)], src
+    if lang == "rocq":
+        src = FORMAL_DIR / "rocq" / f"{cid}.v"
+        return [bin_path, "compile", "-q", "-noglob", str(src)], src
     if lang == "cbmc":
         src = FORMAL_DIR / "cbmc" / f"{cid}.c"
         cmd = [bin_path, "--bounds-check", "--div-by-zero-check"]
@@ -721,6 +738,12 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0 and "verdict 0" in combined
         return rc != 0 and ("verdict 1" in combined or "verdict 2" in combined)
+    if lang == "rocq":
+        if expect_pass:
+            return rc == 0
+        return rc != 0 and "Error:" in combined and any(
+            tok in combined for tok in ("Tactic failure", "Cannot solve", "Unable to unify", "incomplete proof", "No applicable tactic")
+        )
     if lang == "kani":
         if expect_pass:
             return rc == 0 and ("VERIFICATION:- SUCCESSFUL" in combined or "Complete - 0 failed" in combined)
@@ -763,6 +786,12 @@ def measure_command(
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 out_manifest = Path(td) / "out.proofs.json"
                 run_cmd_args = run_cmd_args + ["--cache", str(cache_dir), "-o", str(out_manifest)]
+            elif lang == "rocq":
+                src_path = Path(run_cmd_args[-1]).resolve()
+                link_v = Path(td) / f"Bench_{case['id']}.v"
+                out_vo = Path(td) / f"Bench_{case['id']}.vo"
+                os.symlink(src_path, link_v)
+                run_cmd_args = run_cmd_args[:-1] + ["-o", str(out_vo), str(link_v)]
             if usr_time:
                 full_cmd = [usr_time, "-f", "__RSS_KIB__=%M"] + run_cmd_args
             else:
@@ -843,12 +872,13 @@ def measure_self_host_prove_only(bin_path: str, runs: int, warmup: int, env: dic
     return res
 
 
-def parse_existing_results_md(md_path: Path) -> tuple[dict[str, str], dict[str, dict[str, dict]]]:
-    """Parse previously recorded verifier versions and per-case latency/RSS from RESULTS.md."""
+def parse_existing_results_md(md_path: Path) -> tuple[dict[str, str], dict[str, dict[str, dict]], dict | None]:
+    """Parse previously recorded verifier versions, per-case latency/RSS, and scale benchmark from RESULTS.md."""
     versions: dict[str, str] = {}
     measurements: dict[str, dict[str, dict]] = {}
+    self_host: dict | None = None
     if not md_path.is_file():
-        return versions, measurements
+        return versions, measurements, self_host
     section = ""
     lat_cols: list[str | None] = []
     for raw_line in md_path.read_text(encoding="utf-8").splitlines():
@@ -860,8 +890,26 @@ def parse_existing_results_md(md_path: Path) -> tuple[dict[str, str], dict[str, 
             section = "lat"
             lat_cols = []
             continue
+        if line.startswith("## Scale Benchmark"):
+            section = "scale"
+            continue
         if line.startswith("## "):
             section = ""
+            continue
+        if section == "scale":
+            m_sh = re.search(
+                r"\((\d+)\s+files,.*?\*\*([0-9.]+)\s*ms\*\*\s+median\s+\(min\s+([0-9.]+)\s*ms,\s+max\s+([0-9.]+)\s*ms\)(?:,\s+peak\s+RSS\s+\*\*([0-9.]+)\s*MiB\*\*)?",
+                line,
+            )
+            if m_sh:
+                self_host = {
+                    "status": "ok",
+                    "file_count": int(m_sh.group(1)),
+                    "median_ms": float(m_sh.group(2)),
+                    "min_ms": float(m_sh.group(3)),
+                    "max_ms": float(m_sh.group(4)),
+                    "rss_mib": float(m_sh.group(5)) if m_sh.group(5) else None,
+                }
             continue
         if not line.startswith("|"):
             continue
@@ -889,7 +937,7 @@ def parse_existing_results_md(md_path: Path) -> tuple[dict[str, str], dict[str, 
                         "median_ms": float(m.group(1)),
                         "rss_mib": float(m.group(2)) if m.group(2) else None,
                     }
-    return versions, measurements
+    return versions, measurements, self_host
 
 
 def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:
@@ -1069,12 +1117,14 @@ def main() -> int:
     report_tools = {k: dict(v) for k, v in tools.items()}
     report_measurements = {k: dict(v) for k, v in measurements.items()}
     if args.merge_existing:
-        prev_versions, prev_measurements = parse_existing_results_md(FORMAL_DIR / "RESULTS.md")
+        prev_versions, prev_measurements, prev_self_host = parse_existing_results_md(FORMAL_DIR / "RESULTS.md")
         for lang, prev_cases in prev_measurements.items():
             if lang not in report_measurements and prev_cases:
                 report_measurements[lang] = prev_cases
                 if lang in prev_versions and not report_tools[lang].get("version"):
                     report_tools[lang]["version"] = prev_versions[lang]
+        if sh_result is None and prev_self_host is not None:
+            sh_result = prev_self_host
         report_langs = [lang for lang in ALL_LANGS if lang in report_measurements]
 
     payload = {
