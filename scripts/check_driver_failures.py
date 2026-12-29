@@ -34,6 +34,8 @@ def verify_native(compiler):
 
 
 def verify_wasi(engine, module, mode):
+    import wasmtime
+
     store = wasmtime.Store(engine)
     linker = wasmtime.Linker(engine)
     output = {1: bytearray(), 2: bytearray()}
