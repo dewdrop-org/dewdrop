@@ -352,6 +352,33 @@ pub fn main() -> U32 {
     )
 
 
+def check_straight_line_ref_devirt(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
+    """Regression test: straight-line Dew function with inlined ref-devirtualized OP_OBJECT_LOAD
+    must record RT_GET (dd_get / rt.get) in MOD_FN_BODY_FLAGS on both x86-64 and Wasm32."""
+    src = tmp / "straight_line_ref_devirt.dew"
+    src.write_text(
+        """
+struct Box<t> { mut val: t }
+fn Box::set<t>(self: &Box<t>, v: t) -> Unit { self.val = v }
+fn Box::get<t>(self: &Box<t>) -> t { self.val }
+pub fn main() -> U32 {
+    let bx = Box::<U64>::{ val: 40u64 }
+    bx.set(42u64)
+    let bxr: &Box<U64> = &bx
+    u32_low(bxr.get()) - 42u32
+}
+""",
+        encoding="utf-8",
+    )
+    nat = build_and_run_native(compiler, tmp, "straight_line_ref_devirt", src, arch="x86_64", extra_flags=["--opt=release"])
+    assert nat is not None and nat.returncode == 0, f"x86-64 straight-line ref devirt failed: {nat}"
+    wsm = build_and_run_wasm(compiler, tmp, "straight_line_ref_devirt", src, extra_flags=["--opt=release"])
+    assert wsm.returncode == 0, f"wasm32 straight-line ref devirt failed: {wsm}"
+    wasm_validate = shutil.which("wasm-validate")
+    if wasm_validate:
+        run([wasm_validate, str(tmp / "straight_line_ref_devirt-cmd.wasm")])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -363,10 +390,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="dew-struct-borrows-") as td:
         tmp = pathlib.Path(td)
         check_positive_all_targets(compiler, tmp)
+        check_straight_line_ref_devirt(compiler, tmp)
         check_ir_zero_copy_and_single_block(compiler, tmp)
         check_stale_traps(compiler, tmp)
         check_negative_compile(compiler, tmp)
-    print("struct-borrows ok: 4-target positive, IR 0-copy + single-block match, debug-info .text parity, 6 stale/oob exit-70 traps, and 8 negative compile checks passed")
+    print("struct-borrows ok: 4-target positive, straight-line ref-devirt, IR 0-copy + single-block match, debug-info .text parity, 6 stale/oob exit-70 traps, and 8 negative compile checks passed")
     return 0
 
 
