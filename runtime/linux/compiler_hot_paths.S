@@ -1010,6 +1010,7 @@ fast_entry ds_compiler_load_tape_items
     add %rbx, %r12                /* stop = dest + count_items*32 */
     xor %ebp, %ebp                /* idx = 0 */
     xor %r15d, %r15d              /* zero constant */
+    pxor %xmm0, %xmm0             /* 128-bit zero for batch-zeroing */
     lea .Lli_jt(%rip), %r8
 
 .p2align 4
@@ -1077,31 +1078,28 @@ fast_entry ds_compiler_load_tape_items
     test %ecx, %ecx
     cmovnz %eax, %edx
     mov %rdx, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15, 24(%rbx)
+    movdqu %xmm0, 16(%rbx)
     jmp .Lli_next
 
 /* 70..85: OP_CONST 0, ty = b0-70 */
 .p2align 4
 .Lli_c0:
     sub $70, %eax
-    mov %r15, (%rbx)
-    mov %r15, 8(%rbx)
+    shl $32, %rax
+    movdqu %xmm0, (%rbx)
     mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 86..101: OP_CONST 1, ty = b0-86 */
 .p2align 4
 .Lli_c1:
     sub $86, %eax
+    shl $32, %rax
     mov %r15d, (%rbx)
     movl $1, 4(%rbx)
-    mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    movdqu %xmm0, 8(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 102..117: OP_CONST u8, ty = b0-102 */
@@ -1110,14 +1108,13 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %r13
     jae .Lli_abort
     sub $102, %eax
+    shl $32, %rax
     movzbl (%r13), %edx
     inc %r13
     mov %r15d, (%rbx)
     mov %edx, 4(%rbx)
-    mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    movdqu %xmm0, 8(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 118..133: OP_CONST u16, ty = b0-118 */
@@ -1127,14 +1124,13 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %rcx
     ja .Lli_abort
     sub $118, %eax
+    shl $32, %rax
     movzwl (%r13), %edx
     mov %rcx, %r13
     mov %r15d, (%rbx)
     mov %edx, 4(%rbx)
-    mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    movdqu %xmm0, 8(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 134..149: OP_ALIAS(3) d8, ty = b0-134 */
@@ -1143,16 +1139,15 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %r13
     jae .Lli_abort
     sub $134, %eax
+    shl $32, %rax
     movzbl (%r13), %ecx
     inc %r13
     mov %ebp, %edx
     sub %ecx, %edx
     movl $3, (%rbx)
     mov %edx, 4(%rbx)
-    mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    movdqu %xmm0, 8(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 150..165: unary op8, d8, ty = b0-150 */
@@ -1162,6 +1157,7 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %rcx
     ja .Lli_abort
     sub $150, %eax
+    shl $32, %rax
     movzbl (%r13), %edx
     movzbl 1(%r13), %esi
     mov %rcx, %r13
@@ -1169,10 +1165,8 @@ fast_entry ds_compiler_load_tape_items
     mov %ebp, %edx
     sub %esi, %edx
     mov %edx, 4(%rbx)
-    mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    movdqu %xmm0, 8(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 166..181: binary op8, d1_8, d2_8, ty = b0-166 */
@@ -1182,6 +1176,7 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %rcx
     ja .Lli_abort
     sub $166, %eax
+    shl $32, %rax
     movzbl (%r13), %edx
     movzbl 1(%r13), %esi
     movzbl 2(%r13), %edi
@@ -1194,8 +1189,7 @@ fast_entry ds_compiler_load_tape_items
     sub %edi, %edx
     mov %rdx, 8(%rbx)
     mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 184..199: OP_RUNTIME_CALL(28) svc8, d8, ty = b0-184 */
@@ -1205,6 +1199,7 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %rcx
     ja .Lli_abort
     sub $184, %eax
+    shl $32, %rax
     movzbl (%r13), %edx
     movzbl 1(%r13), %esi
     mov %rcx, %r13
@@ -1214,8 +1209,7 @@ fast_entry ds_compiler_load_tape_items
     sub %esi, %edx
     mov %rdx, 8(%rbx)
     mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 206..221: OP_PARAM(1) idx8, ty = b0-206 */
@@ -1224,14 +1218,13 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %r13
     jae .Lli_abort
     sub $206, %eax
+    shl $32, %rax
     movzbl (%r13), %edx
     inc %r13
     movl $1, (%rbx)
     mov %edx, 4(%rbx)
-    mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    movdqu %xmm0, 8(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 222..237: OP_PHI(38) w1=0, d8, ty = b0-222 */
@@ -1240,6 +1233,7 @@ fast_entry ds_compiler_load_tape_items
     cmp %r14, %r13
     jae .Lli_abort
     sub $222, %eax
+    shl $32, %rax
     movzbl (%r13), %ecx
     inc %r13
     mov %ebp, %edx
@@ -1248,8 +1242,7 @@ fast_entry ds_compiler_load_tape_items
     mov %r15d, 4(%rbx)
     mov %rdx, 8(%rbx)
     mov %r15, 16(%rbx)
-    mov %r15d, 24(%rbx)
-    mov %eax, 28(%rbx)
+    mov %rax, 24(%rbx)
     jmp .Lli_next
 
 /* 1..12, 14: fixed 1-byte op */
@@ -1260,8 +1253,7 @@ fast_entry ds_compiler_load_tape_items
     mov %rdx, (%rbx)
     mov %r15d, 8(%rbx)
     mov %esi, 12(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15, 24(%rbx)
+    movdqu %xmm0, 16(%rbx)
     jmp .Lli_next
 
 /* 13, 15: RLE run of 27 or 59 */
@@ -1285,8 +1277,7 @@ fast_entry ds_compiler_load_tape_items
 .Lli_rle_lp:
     mov %rdx, (%rbx)
     mov %r15, 8(%rbx)
-    mov %r15, 16(%rbx)
-    mov %r15, 24(%rbx)
+    movdqu %xmm0, 16(%rbx)
     add $32, %rbx
     inc %ebp
     dec %ecx
@@ -1836,11 +1827,15 @@ fast_entry ds_compiler_load_tape_items
     ja .Lli_abort
     movzwl (%r13), %esi           /* tag */
     mov %rcx, %r13
+    movdqu %xmm0, (%rbx)
+    movdqu %xmm0, 16(%rbx)
     xor %edi, %edi                /* byte offset 0..28 */
 .Lli_gen_lp:
+    test %esi, %esi
+    jz .Lli_next
     mov %esi, %eax
     and $3, %eax
-    jz .Lli_gen_z
+    jz .Lli_gen_next
     cmp $1, %eax
     je .Lli_gen_1
     cmp $2, %eax
@@ -1850,29 +1845,26 @@ fast_entry ds_compiler_load_tape_items
     ja .Lli_abort
     mov (%r13), %edx
     mov %rcx, %r13
-    jmp .Lli_gen_st
+    mov %edx, (%rbx,%rdi)
+    jmp .Lli_gen_next
 .Lli_gen_1:
     cmp %r14, %r13
     jae .Lli_abort
     movzbl (%r13), %edx
     inc %r13
-    jmp .Lli_gen_st
+    mov %edx, (%rbx,%rdi)
+    jmp .Lli_gen_next
 .Lli_gen_2:
     lea 2(%r13), %rcx
     cmp %r14, %rcx
     ja .Lli_abort
     movzwl (%r13), %edx
     mov %rcx, %r13
-    jmp .Lli_gen_st
-.Lli_gen_z:
-    xor %edx, %edx
-.Lli_gen_st:
     mov %edx, (%rbx,%rdi)
+.Lli_gen_next:
     shr $2, %esi
     add $4, %rdi
-    cmp $32, %rdi
-    jb .Lli_gen_lp
-    jmp .Lli_next
+    jmp .Lli_gen_lp
 
 .p2align 4
 .Lli_fixed_ops:
@@ -2007,14 +1999,14 @@ fast_entry ds_compiler_save_tape_items
     shr $3, %eax
     cmp %eax, %ecx
     ja .Lslow_ds_compiler_save_tape_items
-    /* capacity = start + 3 + ((count_items * 35 + 3) >> 2) <= U32_MAX */
+    /* init_cap = start + 3 + ((count_items * 6 + 64 + 3) >> 2) <= U32_MAX */
     mov %ecx, %eax
-    imul $35, %rax, %rax
-    add $3, %rax
+    lea (%rax,%rax,2), %rax       /* count_items * 3 */
+    lea 67(,%rax,2), %rax         /* count_items * 6 + 64 + 3 */
     shr $2, %rax
     add $3, %rax
     mov (%r8), %r10d              /* start */
-    add %r10, %rax                /* capacity */
+    add %r10, %rax                /* init_cap */
     mov %eax, %r11d
     cmp %r11, %rax
     jne .Lslow_ds_compiler_save_tape_items
@@ -2025,11 +2017,13 @@ fast_entry ds_compiler_save_tape_items
     push %r13
     push %r14
     push %r15
-    sub $40, %rsp
+    sub $56, %rsp
     mov %r8, 0(%rsp)              /* output slot */
     mov %r10d, 8(%rsp)            /* start */
     mov %edx, 12(%rsp)            /* result_id */
     mov %ecx, 16(%rsp)            /* count_items */
+    mov %rdi, 32(%rsp)            /* cache */
+    mov %rsi, 40(%rsp)            /* tape */
     mov 16(%r9), %r12             /* source = input base */
 
     cmp 12(%r8), %eax
@@ -2042,6 +2036,9 @@ fast_entry ds_compiler_save_tape_items
     mov 16(%rsp), %ecx
 .Lsi_cap_ok:
     mov 16(%r8), %r14
+    mov 12(%r8), %eax             /* slot capacity in words */
+    lea -40(%r14,%rax,4), %rax    /* safe_limit = base + cap*4 - 40 */
+    mov %rax, 24(%rsp)
     lea (%r14,%r10,4), %r14       /* header */
     lea 12(%r14), %r15            /* first */
     mov %r15, %rbx                /* data */
@@ -2054,6 +2051,8 @@ fast_entry ds_compiler_save_tape_items
 .Lsi_loop:
     cmp %r13, %r12
     jae .Lsi_done
+    cmp 24(%rsp), %rbx
+    ja .Lsi_grow
     mov (%r12), %eax              /* w0 */
     cmp $2, %ebp
     jb .Lsi_generic
@@ -3026,9 +3025,62 @@ fast_entry ds_compiler_save_tape_items
     add $4, %r8
     jmp .Lsi_gen_w
 
+.Lsi_grow:
+    mov %rbx, %rax
+    sub %r15, %rax                /* written bytes */
+    mov %rax, 48(%rsp)
+    mov %r13, %rdx
+    sub %r12, %rdx
+    shr $5, %rdx                  /* rem_items */
+    shl $3, %rdx                  /* rem_items * 8 */
+    lea 131(%rax,%rdx), %rdx      /* written + rem_items*8 + 128 + 3 */
+    shr $2, %rdx
+    add $3, %rdx
+    mov 8(%rsp), %r10d            /* start */
+    add %r10, %rdx                /* need_cap */
+    mov %edx, %r11d
+    cmp %r11, %rdx
+    jne .Lsi_abort
+    lea 3(%rax), %rax
+    shr $2, %rax
+    lea 3(%r10,%rax), %eax        /* start + 3 + ((written + 3) >> 2) */
+    mov 0(%rsp), %rdi             /* output slot */
+    mov %eax, (%rdi)              /* preserve already-written bytes across expand_slot */
+    mov %edx, %esi
+    call ds_compiler_grow_slot
+    mov 0(%rsp), %r8
+    mov 8(%rsp), %r10d
+    mov %r10d, (%r8)
+    mov 16(%r8), %r14
+    mov 12(%r8), %eax
+    lea -40(%r14,%rax,4), %rax
+    mov %rax, 24(%rsp)
+    lea (%r14,%r10,4), %r14       /* updated header */
+    lea 12(%r14), %r15            /* updated first */
+    mov 48(%rsp), %rax            /* written */
+    lea (%r15,%rax), %rbx         /* updated data */
+    jmp .Lsi_loop
+
+.Lsi_abort:
+    mov 32(%rsp), %rdi
+    mov 40(%rsp), %rsi
+    mov 12(%rsp), %edx
+    mov 16(%rsp), %ecx
+    add $56, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    jmp .Lslow_ds_compiler_save_tape_items
+
 .Lsi_done:
     mov %rbx, %rax
     sub %r15, %rax                /* bytes */
+    mov %eax, %r11d
+    cmp %r11, %rax
+    jne .Lsi_abort
     mov %eax, %ecx
     neg %ecx
     and $3, %ecx
@@ -3039,19 +3091,23 @@ fast_entry ds_compiler_save_tape_items
     dec %ecx
     jnz .Lsi_pad_lp
 .Lsi_pad_done:
+    lea 3(%rax), %r9
+    shr $2, %r9
+    add $3, %r9                   /* words */
+    mov 8(%rsp), %edx             /* start */
+    lea (%rdx,%r9), %r10          /* start + words */
+    mov %r10d, %r11d
+    cmp %r11, %r10
+    jne .Lsi_abort
     mov 12(%rsp), %edx            /* result_id */
     mov 16(%rsp), %ecx            /* count_items */
     mov %edx, (%r14)
     mov %ecx, 4(%r14)
     mov %eax, 8(%r14)             /* bytes */
-    lea 3(%rax), %r9
-    shr $2, %r9
-    add $3, %r9                   /* words */
-    mov 8(%rsp), %eax             /* start */
-    lea (%rax,%r9), %edx          /* start + words */
     mov 0(%rsp), %r8              /* output slot */
-    mov %edx, (%r8)
-    add $40, %rsp
+    mov %r10d, (%r8)
+    mov 8(%rsp), %eax             /* start */
+    add $56, %rsp
     pop %r15
     pop %r14
     pop %r13
