@@ -429,17 +429,85 @@ fn emit_section(name: U32, kind: U32, flags: U32, extent: U64, links: U64, sizes
     emit_little(u32_low(sizes), 8); emit_little(u32_high(sizes), 8)
 }
 
+// Collect cold external runtime service indices that get one module-local 5-byte `jmp rel32`
+// thunk at the end of `.text` on x86-64 (`group_count == 0`) so cold calls resolve PC-relatively
+// with zero `.rela.text` entries per call site.
+local fn elf_collect_cold_thunks(module: Words, routines: Words, thunk_syms: Words, thunk_svcs: Words) -> Unit {
+    if freestanding_module(module) || routines.length < 64u32 { return; }
+    let rflags = runtime_flags(module);
+    // Bitmask of cold slow-path/trap runtime service IDs (0..46):
+    // 8=grow, 9=get32, 10=set32, 11=push32, 13=get64, 14=set64, 15=push64, 17=borrow,
+    // 21=vget32, 22=vget64, 23=vset32, 24=vset64, 25=vpush32, 26=vpush64,
+    // 27=rget32, 28=rset32, 29=rget64, 30=rset64, 33=numeric_trap.
+    let cold_svc_mask: U64 = (1u64 << 8u64) | (1u64 << 9u64) | (1u64 << 10u64) | (1u64 << 11u64) |
+        (1u64 << 13u64) | (1u64 << 14u64) | (1u64 << 15u64) | (1u64 << 17u64) |
+        (1u64 << 21u64) | (1u64 << 22u64) | (1u64 << 23u64) | (1u64 << 24u64) |
+        (1u64 << 25u64) | (1u64 << 26u64) | (1u64 << 27u64) | (1u64 << 28u64) |
+        (1u64 << 29u64) | (1u64 << 30u64) | (1u64 << 33u64);
+    var svc = 8u32;
+    while svc <= 33u32 {
+        invariant svc <= 34u32
+        decreases 34u32 - svc
+        if ((cold_svc_mask >> u32_pair(svc, 0u32)) & 1u64) != 0u64 && service_present(rflags, svc) {
+            let idx = runtime_index(rflags, svc);
+            var is_defined = false;
+            var oi = 0u32;
+            while oi < routines.length {
+                let row = routines[oi];
+                if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && module[row + MOD_FN_INDEX] == idx {
+                    is_defined = true;
+                    break;
+                }
+                oi = oi + 1u32;
+            }
+            if !is_defined {
+                thunk_syms.push(idx);
+                thunk_svcs.push(svc);
+            }
+        }
+        svc = svc + 1u32;
+    }
+}
+
+local fn elf_emit_cold_thunk_syms(table: Words, strings: Words, thunk_svcs: Words, thunk_base: U32) -> Unit {
+    let n = thunk_svcs.length;
+    var ti = 0u32;
+    while ti < n {
+        invariant ti <= n
+        decreases n - ti
+        let name = runtime_name(thunk_svcs[ti]);
+        let start = strings[0];
+        let next = start + 12u32 + name.len;
+        strings[0] = next;
+        prove strings[0] == next;
+        if strings[1] != 0u32 {
+            bytes(".Lthunk_dd_");
+            bytes(name);
+            artifact_word(0);
+        }
+        // STB_LOCAL (0) | STT_FUNC (2), shndx = 1 (.text)
+        let _ = elf_symbol(table, start, 65538u32, thunk_base + ti * 5u32, 5u32);
+        ti = ti + 1u32;
+    }
+}
+
 // After a native routine has encoded, its declaration stores the byte
 // offset in .text (+11), the retired cache location (+12), the end of its
 // fixups (+13), its cached byte count (+16), and its total byte count (+17).
 // The spill offset is in +4, the first fixup in +5, and a suffix placed
 // in another retired tape has its word offset in +7.
-fn patch_native_text(module: Words, routines: Words, overflow: Words, fixups: Words, layout: U64) -> U64 {
+fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_base: U32) -> U64 {
+    let module = ctx.module;
+    let routines = ctx.routines;
+    let overflow = ctx.overflow;
+    let fixups = ctx.fixups;
     let addresses: Array<U32> = [];
     let end = routines.length;
     var max_idx = 0u32;
     var ordinal = 0u32;
     while ordinal < end {
+        invariant ordinal <= end
+        decreases end - ordinal
         let row = routines[ordinal];
         if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN {
             let index = module[row + MOD_FN_INDEX];
@@ -447,8 +515,14 @@ fn patch_native_text(module: Words, routines: Words, overflow: Words, fixups: Wo
         }
         ordinal = ordinal + 1;
     }
-    if end != 0 {
-        prove end > 0u32;
+    var ti = 0u32;
+    while ti < thunk_syms.length {
+        invariant ti <= thunk_syms.length
+        decreases thunk_syms.length - ti
+        if thunk_syms[ti] > max_idx { max_idx = thunk_syms[ti]; }
+        ti = ti + 1u32;
+    }
+    if end != 0 || thunk_syms.length != 0u32 {
         let _ = append_zero_words(&addresses, max_idx + 1);
     }
     ordinal = 0;
@@ -459,12 +533,20 @@ fn patch_native_text(module: Words, routines: Words, overflow: Words, fixups: Wo
         }
         ordinal = ordinal + 1;
     }
+    ti = 0u32;
+    while ti < thunk_syms.length {
+        let sym_idx = thunk_syms[ti];
+        if sym_idx < addresses.length && addresses[sym_idx] == 0u32 {
+            addresses[sym_idx] = thunk_base + ti * 5u32 + 1u32;
+        }
+        ti = ti + 1u32;
+    }
 
     let data = u32_low(layout);
     let arch = u32_high(layout);
     let mod_payload = module[module_info(module) + 4];
     var payload = 0u32;
-    var relocations = 0u32;
+    var relocations = thunk_syms.length;
     ordinal = 0;
     while ordinal < end {
         let row = routines[ordinal];
@@ -560,19 +642,12 @@ fn emit_text_pad(count: U32, arch: U32) -> U32 {
 
 fn elf_fn_align(module: Words, row: U32) -> U32 {
     returns(r => r >= 1u32)
-    var entry = module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS];
-    if entry == 0u32 { return 1u32; }
+    if module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS] == 0u32 { return 1u32; }
     let target = if specialized_routine(module, row) { module[row + 24] } else { row };
-    while entry != 0u32 {
-        if module[entry] == target {
-            let enc = (module[entry + 1] >> DECL_EXTRA_ALIGN_SHIFT) & DECL_EXTRA_ALIGN_MASK;
-            if enc != 0u32 && enc <= 31u32 {
-                let al = 1u32 << (enc - 1u32);
-                if al >= 1u32 { return al; }
-            }
-            return 1u32;
-        }
-        entry = module[entry + 2];
+    let enc = (decl_fast_flags_get(module, target) >> DECL_EXTRA_ALIGN_SHIFT) & DECL_EXTRA_ALIGN_MASK;
+    if enc != 0u32 && enc <= 31u32 {
+        let al = 1u32 << (enc - 1u32);
+        if al >= 1u32 { return al; }
     }
     1u32
 }
@@ -865,8 +940,9 @@ fn encode_native_into(module: Words, row_target: U64, fixups: Words, scratch_tap
         if float_type(ty) { native_fp_move(code, native_fp_reg(code, 0), ret, true, is_wide(ty)); }
         else if rv_target(code) && (ty == 1 || ty == 2) { rv_i(code, 0, ret, 0, ret, 27); } // sext.w a0, a0 (LP64D)
         native_leaf_return(code);
-        if (module[module_info(module) + 7] & 16) != 0 && !arm_target(code) && !rv_target(code) && (module[module_info(module) + 25] & 4) == 0 {
-            while (code[0] & 63) != 0 { code_bytes(code, X86_OP_INT3, 1); }
+        if (module[module_info(module) + 7] & 16) != 0 && !arm_target(code) && !rv_target(code) && (module[module_info(module) + 25] & 4) == 0 &&
+            !decl_has_extra_flag(module, row, DECL_EXTRA_COLD) {
+            while (code[0] & 7u32) != 0u32 { code_bytes(code, X86_OP_INT3, 1); }
         }
     } else {
         let body_words = module[packed + 1];
@@ -1821,7 +1897,17 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
             }
         }
     }
-    let code0 = extents[0];
+    let orig_code0 = extents[0];
+    let thunk_syms_buf: Array<U32> = [];
+    let thunk_svcs_buf: Array<U32> = [];
+    let thunk_syms = &thunk_syms_buf;
+    let thunk_svcs = &thunk_svcs_buf;
+    if group_count == 0u32 && arch == TARGET_ARCH_X86_64 {
+        elf_collect_cold_thunks(module, routines, thunk_syms, thunk_svcs);
+    }
+    let thunk_bytes = thunk_syms.length * 5u32;
+    if thunk_bytes > 2147483647u32 - orig_code0 { return 1; }
+    let code0 = orig_code0 + thunk_bytes;
     let data = align_to(code0, 4);
     if data > 2147483647u32 { return 1; }
     let rel_and_layout: Array<U32> = [data, arch];
@@ -1831,7 +1917,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     if group_count != 0 {
         payload = patch_native_text_locality(module, routines, overflow, fixups, index_groups, &rel_and_layout);
     } else {
-        let layout = patch_native_text(module, routines, overflow, fixups, u32_pair(data, arch));
+        let layout = patch_native_text(&ctx, u32_pair(data, arch), thunk_syms, orig_code0);
         rel_and_layout[2] = u32_low(layout);
         payload = u32_high(layout);
     }
@@ -1910,6 +1996,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     }
     let text_sec_sym = if group_count != 0 { 1u32 } else { symbols[0] };
     if group_count == 0 && any_lit_reloc { elf_symbol(&symbols, 0, 65539u32, 0, 0); } // STT_SECTION (3), shndx = 1 (.text)
+    if group_count == 0 && thunk_svcs.length != 0u32 { elf_emit_cold_thunk_syms(&symbols, &names, thunk_svcs, orig_code0); }
     let globals = symbols[0];
     let total_symbols = elf_symbols_locality_globals(module, &symbols, &names, indices, routines, index_groups);
 
@@ -2028,6 +2115,11 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     if text0_off > 64u32 { zero_bytes(text0_off - 64u32); }
     if group_count == 0 {
         emit_native_text(module, routines, overflow, arch);
+        var ti_t = 0u32;
+        while ti_t < thunk_syms.length {
+            artifact_chunk(0x0000_0000_0000_00E9u64, 5u32); // jmp rel32
+            ti_t = ti_t + 1u32;
+        }
     } else {
         emit_native_text_group(module, group_routines, overflow, u32_pair(group_offsets[0], group_offsets[1]), arch);
     }
@@ -2045,6 +2137,15 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     // Emit .rela.text and optional .rela.text.locality.* sections
     if group_count == 0 {
         emit_native_relocations(module, routines, fixups, indices, u32_pair(arch, first_anchor));
+        var ti_r = 0u32;
+        while ti_r < thunk_syms.length {
+            let sym_i = indices[thunk_syms[ti_r]];
+            assert(sym_i != 0u32);
+            emit_little(orig_code0 + ti_r * 5u32 + 1u32, 8);
+            artifact_chunk(u32_pair(4u32, sym_i), 8); // R_X86_64_PLT32
+            artifact_chunk(18446744073709551612u64, 8); // addend = -4
+            ti_r = ti_r + 1u32;
+        }
     } else {
         let rela_meta: Array<U32> = [arch, 0, data, first_anchor, 0, 0];
         g = 0;
@@ -2065,12 +2166,14 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
         else { elf_rv_anchors_locality(module, group_offsets, group_routines, fixups, index_groups, &symbols); }
     }
     if group_count == 0 && any_lit_reloc { elf_symbol(&symbols, 0, 65539u32, 0, 0); }
+    if group_count == 0 && thunk_svcs.length != 0u32 { elf_emit_cold_thunk_syms(&symbols, &names, thunk_svcs, orig_code0); }
     elf_symbols_locality_globals(module, &symbols, &names, indices, routines, index_groups);
 
     // Emit .strtab
     symbols[0] = 0; symbols[1] = 0; names[0] = 1; names[1] = 1;
     artifact_word(0);
     elf_symbols_locality_locals(module, &symbols, &names, indices, routines, index_groups);
+    if group_count == 0 && thunk_svcs.length != 0u32 { elf_emit_cold_thunk_syms(&symbols, &names, thunk_svcs, orig_code0); }
     elf_symbols_locality_globals(module, &symbols, &names, indices, routines, index_groups);
 
     // Emit .shstrtab
@@ -2817,6 +2920,7 @@ fn emit_par_large_waves(module: Words, routines: Words, target: U32, bufs: &Emit
     // (< 64K) heads at the front, paired with smaller LARGE jobs from the tail (`ltail`) so all
     // workers stay saturated without stacking heavy working sets.
     let wave_rows: Array<U32> = [];
+    let huge_cap = if max_workers >= 4u32 { max_workers >> 1u32 } else { 2u32 };
     var hpos = 0u32;
     var lpos = 0u32;
     var ltail = large_n;
@@ -2861,9 +2965,9 @@ fn emit_par_large_waves(module: Words, routines: Words, target: U32, bufs: &Emit
             l_heads_in_wave = 0u32;
             h_max = 0u32;
         }
-        let take_huge = hpos < huge_n && (h_in_wave < 2u32 || !has_large);
+        let take_huge = hpos < huge_n && (h_in_wave < huge_cap || !has_large);
         if take_huge {
-            if h_in_wave >= 2u32 && wave_rows.length != 0u32 {
+            if h_in_wave >= huge_cap && wave_rows.length != 0u32 {
                 let err = emit_par_large_one_wave(module, &wave_rows, u32_pair(target, wsum), max_workers, bufs);
                 if err != 0u32 { return err; }
                 let _ = reset_words(&wave_rows, 0);
@@ -2991,15 +3095,13 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
     if can_par { precompute_par_emit_callees(module, routines); }
     // Loop padding and debug emission need the final offset inside the text section.
     if !skip_prepass {
-        let large_scratch_val = InstructionTape::new();
-        let large_scratch = &large_scratch_val;
         if can_par {
             let par_bufs = EmitParBufs::{
                 overflow: &overflow;
                 patches: &patches;
                 spans: &spans;
                 scratch_code: scratch_code;
-                scratch_tape: large_scratch;
+                scratch_tape: scratch_tape;
             };
             let lerr = emit_par_large_waves(module, routines, target, &par_bufs);
             if lerr != 0u32 { return lerr; }
@@ -3009,7 +3111,7 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                 if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && (module[row + 14] & 1) != 0 {
                     let packed = module[row + 11];
                     if packed != 0 && module[packed + 1] >= ELF_LARGE_BODY_WORDS {
-                        let err = emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, large_scratch);
+                        let err = emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape);
                         if err != 0u32 { return err; }
                     }
                 }
