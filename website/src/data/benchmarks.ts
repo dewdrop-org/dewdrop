@@ -18643,13 +18643,13 @@ export const FORMAL_BENCHMARKS: FormalBenchSummary = {
 };
 
 export const SELF_VERIFY_STATS: SelfVerifyStats = {
-  "totalFiles": 418,
-  "selfHostFiles": 134,
+  "totalFiles": 426,
+  "selfHostFiles": 140,
   "layers": [
     {
       "layer": "self_host/",
-      "files": "134 / 134",
-      "scope": "Dew and C99 compiler and proof checker"
+      "files": "140 / 140",
+      "scope": "Multi-language compiler (Dew, Rust, Zig, C99, Lean 4, K1) and proof checker"
     },
     {
       "layer": "runtime/",
@@ -18658,12 +18658,12 @@ export const SELF_VERIFY_STATS: SelfVerifyStats = {
     },
     {
       "layer": "stdlib/",
-      "files": "89 / 89",
+      "files": "90 / 90",
       "scope": "Standard library, proof stdlib, and bundled C library modules"
     },
     {
       "layer": "tooling/",
-      "files": "77 / 77",
+      "files": "78 / 78",
       "scope": "CLI, linker, formatter, test runner, and language server"
     },
     {

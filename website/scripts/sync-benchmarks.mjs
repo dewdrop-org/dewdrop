@@ -839,7 +839,7 @@ function loadSelfVerifyStats() {
   const scrCount = countDewFiles(path.join(repoRoot, 'scripts', 'dew'));
 
   const layers = [
-    { layer: 'self_host/', files: `${shCount} / ${shCount}`, scope: 'Dew and C99 compiler and proof checker' },
+    { layer: 'self_host/', files: `${shCount} / ${shCount}`, scope: 'Multi-language compiler (Dew, Rust, Zig, C99, Lean 4, K1) and proof checker' },
     { layer: 'runtime/', files: `${rtCount} / ${rtCount}`, scope: 'Checked runtime, memory regions, I/O, and networking' },
     { layer: 'stdlib/', files: `${stdCount} / ${stdCount}`, scope: 'Standard library, proof stdlib, and bundled C library modules' },
     { layer: 'tooling/', files: `${toolCount} / ${toolCount}`, scope: 'CLI, linker, formatter, test runner, and language server' },

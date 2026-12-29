@@ -1,3 +1,4 @@
+import { SELF_VERIFY_STATS } from './benchmarks';
 import { STDLIB_MODULES } from './stdlib';
 
 export interface DocTableRow {
@@ -55,7 +56,7 @@ export const DOC_PAGES: DocPage[] = [
     group: 'Getting Started',
     title: 'Installation & Quickstart',
     shortTitle: 'Installation',
-    lead: 'Install Dewdrop in one command, write a small program, and compile it for your target machine or WebAssembly.',
+    lead: 'Install Dewdrop in one command and compile Dew, Rust, Zig, C99, Lean 4, or K1 straight to static native binaries or WebAssembly.',
     sections: [
       {
         id: 'install',
@@ -93,32 +94,37 @@ mise use -g github:jtenner/dewdrop`,
       },
       {
         id: 'compile-commands',
-        heading: 'Targets & inspection',
+        heading: 'Targets, languages & inspection',
         paragraphs: [
-          'Dewdrop compiles through a single direct-to-SSA pipeline into four target architectures—all sharing the same `VEC_PLAN` auto-vectorizer—plus first-class IR dumps and self-hosted native debugging.',
+          'Dewdrop lowers Dew (`.dew`), Rust (`.rs` / Cargo), Zig 0.17.1 (`.zig`), C99 (`.c`), Lean 4 (`.lean` / Lake), and K1 (`.k1`) directly into one shared 8×32-bit `InstructionTape` SSA IR — no AST, no LLVM — targeting four ISAs with unified `VEC_PLAN` auto-vectorization and built-in formal verification.',
         ],
         table: {
           headers: ['Command', 'Target / Mode', 'Output'],
           rows: [
             {
-              col1: 'dew compile --target=x86_64 -o hello.o hello.dew',
-              col2: 'x86_64 ELF64 / Mach-O / PE',
-              col3: '4-phase backward emitter using x86-64-v3 (AVX2, FMA, BMI) by default; static zero-libc Linux via `dewlink`.',
+              col1: 'dew build -o app main.dew | main.rs | main.zig | main.k1',
+              col2: 'Static Native (x86-64 / AArch64 / RV64)',
+              col3: 'Compiles and links static executables (zero libc on Linux via `dewlink`) with AVX2/FMA, NEON, or RV64GC+Zba/Zbb (`--rvv` opt-in).',
             },
             {
-              col1: 'dew compile --target=aarch64 -o hello.o hello.dew',
-              col2: 'aarch64 ELF64 / Mach-O',
-              col3: '4-phase backward emitter with 128-bit NEON auto-vectorization for Linux, Android, and Apple Silicon.',
+              col1: 'dew test --cargo Cargo.toml',
+              col2: 'Rust Cargo & Polyglot Tests',
+              col3: 'Runs Rust `#[test]` suites (with SSA-tape NLL borrow checking and `FeCtVm` `build.rs`/proc-macros), Dew `test`, Zig `test`, and K1 `@test` blocks.',
             },
             {
-              col1: 'dew compile --target=riscv64 -o hello.o hello.dew',
-              col2: 'riscv64 LP64D',
-              col3: '4-phase backward emitter with Zba/Zbb bitmanip enabled by default (`--no-zba --no-zbb` for pure RV64GC; `--rvv` for VLEN-agnostic RVV 1.0).',
+              col1: 'dew cc -O3 -o hello hello.c',
+              col2: 'C99 Direct-to-SSA',
+              col3: 'Preprocesses (`c_pp.dew`) and compiles C99 directly into the shared SSA tape with demand-resolved pure-Dew `libc_*` modules (add `--prove-c-ub` for UB verification).',
+            },
+            {
+              col1: 'dew lean --prove-strict proof.lean',
+              col2: 'Native Lean 4 / Lake',
+              col3: 'Checks and compiles native `.lean` files with the built-in CIC kernel, tactics, and `.olean` cache (or `dew lake build` for Lake workspaces).',
             },
             {
               col1: 'dew compile --target=wasm32-wasi -o hello.wasm hello.dew',
               col2: 'WASI Preview 1/2',
-              col3: 'Standalone WebAssembly module with shared `VEC_PLAN` 128-bit Wasm SIMD.',
+              col3: 'Standalone WebAssembly module with `VEC_PLAN` 128-bit Wasm SIMD and curated `wasm-opt` release passes.',
             },
             {
               col1: 'dew build --target=wasm-js -o dist/hello hello.dew',
@@ -128,17 +134,12 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew prove --prove-strict hello.dew',
               col2: 'Formal Verification',
-              col3: 'Verifies first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`) through the trusted linear `K_CORE` proof-tape kernel with zero codegen and zero `assume`s (exit `4` on failure).',
-            },
-            {
-              col1: 'dew cc -O3 -o hello hello.c',
-              col2: 'C99 Direct-to-SSA',
-              col3: 'Preprocesses (`c_pp.dew`) and compiles C99 directly into the shared SSA tape with demand-resolved pure-Dew `libc_*` modules.',
+              col3: 'Verifies first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`) through the linear `K_CORE` proof-tape kernel with zero codegen and zero `assume`s (exit `4` on failure).',
             },
             {
               col1: 'dew dump ir hello.dew',
               col2: 'SSA Tape IR',
-              col3: 'Prints the optimized 7-word SSA tape (add `--no-optimize` for raw lowering or `--guards` to inspect guard elision).',
+              col3: 'Prints the optimized `InstructionTape` SSA IR (add `--no-optimize` for raw lowering or `--guards` to inspect guard elision).',
             },
           ],
         },
@@ -161,12 +162,17 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew build / dew run [FILE ...]',
               col2: 'dew + dewlink',
-              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), accepts mixed `.c` + `.dew` inputs, supports `--prove`, and links static ELF64/Mach-O/PE or bare-metal ELF64 with executable DCE.',
+              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), accepts mixed `.dew`, `.rs`, `.zig`, `.c`, `.lean`, and `.k1` inputs (`--cargo`, `--zig-lib-dir`, `--lean-path`), supports `--prove`, and links static ELF64/Mach-O/PE or bare-metal ELF64 with DCE.',
             },
             {
               col1: 'dew cc [CC OPTIONS] [FILE ...]',
               col2: 'dew (C99 frontend)',
-              col3: 'Direct-to-SSA C99 compiler with streaming preprocessor (`-E`, `-c`, `-O0..-O3`, `-g`, `-I`, `-D`, `-U`, `-ffreestanding`) and 11 demand-resolved pure-Dew `libc_*` modules.',
+              col3: 'Direct-to-SSA C99 compiler with streaming preprocessor (`-E`, `-c`, `-O0..-O3`, `-g`, `-I`, `-D`, `-U`, `-ffreestanding`, `--prove-c-ub`) and 11 demand-resolved pure-Dew `libc_*` modules.',
+            },
+            {
+              col1: 'dew lean / dew lake [DIR]',
+              col2: 'dew (Lean 4 frontend)',
+              col3: 'Checks and compiles native `.lean` modules (`--lean-path`, `--prove-strict`, `--check`, `--emit-obj`) or discovers and builds Lake workspaces (`lakefile.toml`/`lakefile.lean`) with `.olean`/`.dewolean` caching.',
             },
             {
               col1: 'dew prove [--prove-strict] [FILE ...]',
@@ -179,9 +185,9 @@ mise use -g github:jtenner/dewdrop`,
               col3: '100% self-hosted DWARF/PDB/DAP debugger (compile with `--debug-info=line` or `--debug-info=full`; `--opt=release --debug-info=full` emits byte-identical `.text`).',
             },
             {
-              col1: 'dew test path/to/file.dew',
+              col1: 'dew test [--cargo Cargo.toml] [FILE ...]',
               col2: 'dewtest',
-              col3: 'Runs every `test "..." { ... }` block natively or on WASI.',
+              col3: 'Polyglot test runner executing Dew `test "..."`, Rust `#[test]` (including Cargo crates/workspaces), Zig `test`, and K1 `@test` blocks natively or on WASI.',
             },
             {
               col1: 'dew bench path/to/bench.dew',
@@ -1191,7 +1197,7 @@ console.log(formatted.text);`,
     group: 'Language Guide',
     title: 'Formal Verification (`--prove` / `--prove-strict`)',
     shortTitle: 'Formal Verification',
-    lead: 'Dewdrop formally verifies 100% of its own codebase (363/363 .dew files, 0 assumes) natively using first-class contracts, a linear K_CORE proof-tape kernel, and zero external proof assistants.',
+    lead: `Dewdrop formally verifies 100% of its own codebase (${SELF_VERIFY_STATS.totalFiles}/${SELF_VERIFY_STATS.totalFiles} .dew files, 0 assumes) natively — plus C99 UB (--prove-c-ub) and native Lean 4 (.lean) — using a linear K_CORE proof-tape kernel and zero external proof assistants.`,
     sections: [
       {
         id: 'overview',
@@ -1238,11 +1244,11 @@ console.log(formatted.text);`,
       },
       {
         id: 'self-verified',
-        heading: '100% self-verified codebase (363/363 files · T1/T2/T3)',
+        heading: `100% self-verified codebase (${SELF_VERIFY_STATS.totalFiles}/${SELF_VERIFY_STATS.totalFiles} files · T1/T2/T3)`,
         paragraphs: [
-          'Every `.dew` file in Dewdrop—**368/368 files** across `self_host/` (100), `runtime/` (87), `stdlib/` (78), `tooling/` (74), `dewbug/` (16), and `scripts/dew/` (13)—passes `dew prove --prove-strict` with **0 `assume` statements** and **no external proof assistants**.',
-          'All three overarching soundness theorems—**T1** (Core Language Type Soundness + M1–M8 operational memory-safety models), **T2** (`K_CORE` linear kernel soundness + 110/110 adversarial forged-tape rejections across all 17 `PCHK_ERR_*` codes), and **T3** (Source ↔ SSA Tape ↔ real `K_CORE`-bound Pass D & `VEC_PLAN` refinement)—are proven natively in Dew (**138 lemmas**: 73 universal symbolic + 65 BMC, 9 `proof` blocks) against the single shared semantics in `self_host/00_schema/eval_semantics.dew`.',
-          'On the 18-case formal verification benchmark suite (`benchmarks/formal/RESULTS.md`), Dewdrop (`--prove-only`) verifies contracts in **~1.6 ms / 4.0 MiB RSS** median — with Dewdrop’s native Lean 4 frontend (`dewdrop-dew --prove-only --prove-strict` on the same `.lean` files) matching it at **1.06×** (**~1.7 ms / 4.4 MiB RSS**), **17.0×** faster than Doppio, **24.6×** faster than CBMC, **39.9×** faster than Rocq, **53.5×** faster than `bee-lean`, **62.8×** faster than CleverLang, **83.9×** faster than Lean 4, **115.8×** faster than `slean`, **278.7×** faster than Verus, and **349.2×** faster than Dafny — and verifies the full 115-file `self_host/` compiler (`--prove-strict`) in **~2.43 s / 37.0 MiB RSS**.',
+          `Every \`.dew\` file in Dewdrop — **${SELF_VERIFY_STATS.totalFiles}/${SELF_VERIFY_STATS.totalFiles} files** across ${SELF_VERIFY_STATS.layers.map((l) => `\`${l.layer}\` (${l.files.split(' ')[0]})`).join(', ')} — passes \`dew prove --prove-strict\` with **0 \`assume\` statements** and **no external proof assistants**.`,
+          'All three overarching soundness theorems — **T1** (Core Language Type Soundness + M1–M8 operational memory-safety models), **T2** (`K_CORE` linear kernel soundness + 110/110 adversarial forged-tape rejections across all 17 `PCHK_ERR_*` codes), and **T3** (Source ↔ SSA Tape ↔ real `K_CORE`-bound Pass D & `VEC_PLAN` refinement) — are proven natively in Dew (**138 lemmas**: 73 universal symbolic + 65 BMC, 9 `proof` blocks) against the single shared semantics in `self_host/00_schema/eval_semantics.dew`.',
+          'On the 18-case formal verification benchmark suite (`benchmarks/formal/RESULTS.md`), Dewdrop (`--prove-only`) verifies contracts in **~1.6 ms / 4.0 MiB RSS** median — with Dewdrop’s native Lean 4 frontend matching it at **1.06×** (**~1.8 ms / 4.4 MiB RSS**), **17.0×** faster than Doppio, **24.6×** faster than CBMC, **39.9×** faster than Rocq 9.3.0, **53.5×** faster than `bee-lean`, **62.8×** faster than CleverLang, **83.9×** faster than Lean 4, **115.8×** faster than `slean`, **278.7×** faster than Verus, and **349.2×** faster than Dafny. In v0.8.0, Wave 4P optimization passes further cut `--prove-strict` wall time by **2.3×**.',
         ],
       },
       {
@@ -1291,11 +1297,101 @@ dew build --opt=release --prove -o build/app src/main.dew`,
     ],
   },
   {
+    slug: 'multi-language',
+    group: 'Standard Library & Targets',
+    title: 'Rust, Zig, Lean 4 & K1 Frontends',
+    shortTitle: 'Rust, Zig, Lean 4 & K1',
+    lead: 'Dewdrop v0.8.0 compiles Rust, Zig 0.17.1, Lean 4, K1, C99, and Dew through one unified zero-AST DewIR SSA tape — with the top 500 Rust libraries and top 500 Zig libraries compiling and testing cleanly.',
+    sections: [
+      {
+        id: 'overview',
+        heading: 'One SSA tape, six languages',
+        paragraphs: [
+          'Every frontend in Dewdrop lowers source files directly into the shared `InstructionTape` SSA IR (`fe_*`) without constructing an AST or invoking LLVM. All six languages share the same `mem2reg`, inliner, `VEC_PLAN` SIMD vectorizer, backward native register allocators (`x86_64`, `aarch64`, `riscv64`), WebAssembly backend, and `dewlink` static linker.',
+          'You can also link and call across languages in a single compilation unit using universal `#repr(C)`, `#repr(rust)`, and `#repr(k1)` struct layouts.',
+        ],
+        table: {
+          headers: ['Frontend', 'CLI invocation', 'Highlights'],
+          rows: [
+            {
+              col1: 'Rust (.rs / Cargo)',
+              col2: 'dew build / dew test --cargo Cargo.toml',
+              col3: 'Top 500 crates compile & test. Zero-AST Layer-20 SSA-tape NLL borrow checker, `macro_rules!`, `FeCtVm`-interpreted `build.rs` & proc-macros, generics/traits/closures, `#repr(rust)`, and zero-libc `stdlib/rust_rt.dew`.',
+            },
+            {
+              col1: 'Zig 0.17.1 (.zig)',
+              col2: 'dew build / dew test [--zig-lib-dir DIR] main.zig',
+              col3: 'Top 500 Zig libraries compile & test. Full `comptime` and type-returning generics direct to SSA, 115/115 Zig behavior tests, 16/16 benchmark suites, and 4-target native/Wasm parity.',
+            },
+            {
+              col1: 'Lean 4 (.lean / Lake)',
+              col2: 'dew lean / dew lake [build|check|run]',
+              col3: 'Native dependent CIC kernel, elaborator, parametric SLG typeclasses, proof-term tactics (`conv`, combinators), `MetaM`/`Qq`, `.olean`/`.dewolean` cache, 45 Lean stdlib modules, and bidirectional Dew interop.',
+            },
+            {
+              col1: 'K1 (.k1)',
+              col2: 'dew build / dew test main.k1',
+              col3: '84/84 suite1 & 20/20 stdlib conformance, abilities/impls, Maranget pattern matching, `#repr(k1)`, `@test` runner, and zero-libc `:posix-linux`.',
+            },
+            {
+              col1: 'C99 (.c)',
+              col2: 'dew cc -O3 -o app main.c',
+              col3: 'Streaming preprocessor, 22 bundled headers, 11 pure-Dew `libc_*` modules, static zero-libc Linux binaries, and `--prove-c-ub` UB verification.',
+            },
+          ],
+        },
+      },
+      {
+        id: 'rust-cargo',
+        heading: 'Compiling & testing Rust and Cargo projects',
+        paragraphs: [
+          'Pass standalone `.rs` files directly to `dew build`, `dew run`, `dew check`, or `dew test`, or point `--cargo` at a `Cargo.toml` or workspace directory. Dewdrop’s pure-Dew Cargo resolver handles dependencies, workspaces, `#[cfg]` feature unification, `pub use` re-exports, and `FeCtVm`-executed `build.rs` and proc-macros without invoking `rustc` or `cargo`.',
+        ],
+        code: {
+          filename: 'rust_cli.sh',
+          lang: 'sh',
+          source: `# Build and run a standalone Rust binary (static, zero host libc on Linux)
+dew build -o app src/main.rs
+dew run src/main.rs
+
+# Run a Cargo crate or workspace test suite natively
+dew test --cargo Cargo.toml
+
+# Cross-compile Rust directly to AArch64, RISC-V 64, or WASI
+dew build --target=aarch64 --os=linux -o app-arm64 --cargo Cargo.toml
+dew build --target=wasm32-wasi -o app.wasm src/main.rs`,
+        },
+      },
+      {
+        id: 'zig-lean-k1',
+        heading: 'Compiling Zig 0.17.1, Lean 4 & K1',
+        paragraphs: [
+          'Source files are routed automatically by extension (`.zig`, `.lean`, `.k1`, `.rs`, `.c`, `.dew`). For Zig projects using custom stdlib paths pass `--zig-lib-dir`; for Lean 4 projects pass `--lean-path` or use `dew lake` to discover `lakefile.toml`/`lakefile.lean` workspaces.',
+        ],
+        code: {
+          filename: 'polyglot_cli.sh',
+          lang: 'sh',
+          source: `# Build or test Zig 0.17.1 sources
+dew build -o app main.zig
+dew test main.zig
+
+# Verify or compile Lean 4 files and Lake workspaces
+dew lean --prove-strict proof.lean
+dew lake build ./my_lean_project
+
+# Build or test K1 programs
+dew build -o app main.k1
+dew test main.k1`,
+        },
+      },
+    ],
+  },
+  {
     slug: 'c99-compiler',
     group: 'Standard Library & Targets',
     title: 'C99 Frontend & Pure-Dew libc (`dew cc`)',
     shortTitle: 'C99 (`dew cc`)',
-    lead: 'Compile C99 translation units—and mixed `.c` + `.dew` programs—directly into Dewdrop’s 7-word SSA tape with zero AST, a streaming C99 preprocessor, 22 bundled headers, and 11 demand-resolved pure-Dew `libc_*` modules.',
+    lead: 'Compile C99 translation units — and mixed `.c` + `.dew`/`.rs`/`.zig` programs — directly into Dewdrop’s `InstructionTape` SSA IR with zero AST, a streaming C99 preprocessor, 22 bundled headers, 11 pure-Dew `libc_*` modules, and `--prove-c-ub` UB verification.',
     sections: [
       {
         id: 'usage',
@@ -1337,7 +1433,7 @@ dew cc -c -ffreestanding -O2 -o kernel.o kernel.c`,
     title: 'Standard Library Reference',
     shortTitle: `stdlib (${STDLIB_MODULES.length} modules)`,
     monoLabel: true,
-    lead: `Dewdrop includes ${STDLIB_MODULES.length} source modules (63 Dew stdlib modules plus 11 pure-Dew C99 \`libc_*\` modules for \`dew cc\`) covering collections, packed byte buffers, \`StrView\`/UTF-8, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, math, atomics, and freestanding primitives. Select any module below or in the left sidebar to browse every type, constant, function, and parameter.`,
+    lead: `Dewdrop includes ${STDLIB_MODULES.length} documented standard library modules (Dew core modules, proof helpers, pure-Dew C99 \`libc_*\` modules, and language runtimes) covering collections, packed byte buffers, \`StrView\`/UTF-8, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, math, atomics, and freestanding primitives.`,
     sections: [
       {
         id: 'usage',

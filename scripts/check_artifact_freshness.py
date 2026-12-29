@@ -128,18 +128,19 @@ def main() -> int:
     print("Checking dependency-aware artifact freshness...")
     check_stdlib_manifest_staleness()
 
-    # Verify representative build recipes across native tools, disassembler, package tool, and language service
+    # Verify representative fast native tool recipes for both no-op and stale rebuild freshness.
+    # Avoid forcing a double rebuild of `language-service` (which recompiles the full 140-file
+    # compiler to `dewdrop.wasm` twice, costing ~95s for no additional signal beyond the tool checks).
     check_recipe_freshness("dewfmt", ROOT / "build/dewfmt", ROOT / "tooling/fmt/dew_fmt.dew")
     check_recipe_freshness("dewdis", ROOT / "build/dewdis", ROOT / "tooling/dis/main.dew")
     check_recipe_freshness("dewpkg", ROOT / "build/dewpkg", ROOT / "tooling/dewpkg/main.dew")
-    check_recipe_freshness(
-        "language-service",
-        ROOT / "build/language-service/dew-language.wasm",
-        ROOT / "tooling/analysis/queries.dew",
-    )
 
-    # Also verify no-op freshness for dewbug and dew (without unnecessary expensive full rebuilds)
-    for recipe, out in (("dew", ROOT / "build/dew"), ("dewbug", ROOT / "build/dewbug")):
+    # Also verify no-op freshness for dew, dewbug, and (when already built) language-service.
+    noop_targets = [("dew", ROOT / "build/dew"), ("dewbug", ROOT / "build/dewbug")]
+    ls_out = ROOT / "build/language-service/dew-language.wasm"
+    if ls_out.is_file():
+        noop_targets.append(("language-service", ls_out))
+    for recipe, out in noop_targets:
         run(["just", recipe])
         st1 = out.stat()
         _, ms = run(["just", recipe])

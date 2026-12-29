@@ -6,6 +6,36 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.8.0] — Unreleased
+
+Major polyglot compiler architecture, native Rust & Zig 0.17.1 & full Lean 4 & K1 frontends, complete `InstructionTape` migration, Rocq 9.3.0 formal benchmarks, and compiler/Wasm/prover performance & hardening release.
+
+### Highlights
+
+- **Unified zero-AST DewIR multi-frontend compiler architecture (`#242`)**:
+  - Built the shared Layer-10 zero-AST frontend substrate (`fe_scan_simd.dew`, `fe_types.dew`, `fe_decl_graph.dew`, `fe_builder.dew`, `fe_pattern.dew`, and universal yield/resume DewIR SSA VM `fe_comptime.dew`), Layer-20 ISA-neutral legalization (`ir_legalize.dew`), and unified `native_bw_core.dew` (extracting 32 target-neutral backward-emitter helpers across x86-64, AArch64, and RV64, `-1,694` lines).
+  - Added 4-bit source language tags, `#repr(zig)` descending-alignment layout, Wasm32 atomic legalization, and 5-way `just check-dewir-parity` verification (`FeCtVm` + 4 ISAs).
+- **Complete `InstructionTape` (`Array<TapeItem>`) migration & mid-end/x86-64 speedups (`#253`)**:
+  - Migrated all 5 compiler layers (`00_schema/`..`40_driver/`, frontend, mid-end, proof subsystem, and all 4 backends) natively onto strongly-typed 8×32-bit `InstructionTape` (`TapeItem`) and retired legacy stride-7 tape bridges.
+  - Landed Waves 2A–2H mid-end and x86-64 optimizations (caller-seeded length-guard elimination, secondary IV bounds, RO slot-base caching, AVX2 load+ALU/FMA/reduce fusion, 3-row rotate 1-step forwarding): **+2.48% overall** on the 16-suite (131-case) corpus and **-13.2% compile peak RSS**.
+- **Full native Lean 4 compatibility across all 15 waves (`#262`)**:
+  - Completed the zero-AST native Lean 4 frontend and proof engine: universe-polymorphic dependent CIC kernel & WHNF checker (`cic_kernel.dew`, `cic_whnf.dew`, `lean_cic_elab.dew`), tabled SLG typeclass synthesis, proof-term tactics (`omega`, `ring`, `bv_decide`, `aesop`, `grind`, `simp`, `conv`, `induction`), hygienic macros + `MetaM`/`Expr`/`Qq`, `dew lake [build|check|run]` workspace driver, native 72-byte `.olean` + 64-byte `.dewolean` v2 verified binary caching, **45** `stdlib/lean/` modules, `stdlib/lean_bigint.dew` / `stdlib/lean_rc.dew`, and a 60-proof conformance corpus (`just check-lean`, `just check-lean-smoke`).
+- **Full direct-to-SSA Zig 0.17.1 & K1 frontends (`#263`)**:
+  - Completed the zero-AST **Zig 0.17.1** frontend (`zig_lexer.dew`, `zig_decl.dew`, `zig_lower.dew`) with `FeCtVm` `comptime` generics/reflection, `@import`/`@embedFile`/`.zon` resolution (`--zig-lib-dir` / `$ZIG_LIB_DIR`), isolated per-allocator backing stacks (`stdlib/zig_rt.dew`), `#repr(zig)`, and polyglot `dew test`—passing **115/115 upstream Zig 0.17.1 behavior tests**, **16/16 Zig benchmark suites**, **162 negative + 76 trap checks across 4 targets**, and **compiling and testing the top 500 Zig libraries cleanly** (`just check-zig`).
+  - Completed the zero-AST **K1** frontend on `fe_*` (`k1_*.dew`, `#repr(k1)`, `stdlib/k1_rt.dew`, zero-libc Linux `:posix-linux` in `stdlib/k1_posix.dew`) passing **84/84 K1 `suite1` conformance** and **20/20 K1 stdlib suites** (`just check-k1`).
+- **Zero-AST Rust frontend, SSA-tape NLL borrow checker, Cargo/`FeCtVm`, `#repr(rust)` & polyglot `dew test` (`#265`)**:
+  - Added the zero-AST **Rust** frontend (`rs_lexer.dew`, `rs_decl.dew`, `rs_macro.dew`, `rs_proc_macro.dew`, `rs_lower.dew`), Layer-20 CFG-sensitive SSA-tape NLL borrow checker (`borrow_check.dew`, with complete post-verify marker erasure), pure-Dew Cargo & workspace resolver (`--cargo Cargo.toml`, caret semver, feature unification, `vendor/`, `$CARGO_HOME/registry/src/`), `FeCtVm`-interpreted `build.rs` scripts and `proc-macro = true` crates, zero-AST multi-arm `macro_rules!`, zero-libc `stdlib/rust_rt.dew`, and polyglot `dew test` (`#[test]` for Rust/Cargo alongside Dew, Zig, and K1)—**compiling and testing the top 500 Rust libraries cleanly** (`just check-rust`).
+  - Wired universal **`#repr(rust)`** layout directives across all six frontends (Dew `#repr(rust)`, Rust `#[repr(Rust)]`, C99 `__attribute__((repr_rust))`, Zig `extern "rust" struct`, K1 `@repr(rust)`, Lean 4 `@[repr(rust)]`), verified by 6-language compile-time interop into one zero-libc binary across all 4 targets.
+- **Rocq 9.3.0 added to 18-case formal verification benchmarks (`#264`)**:
+  - Added **Rocq 9.3.0** to [`benchmarks/formal/RESULTS.md`](benchmarks/formal/RESULTS.md) alongside Doppio, CBMC, `bee-lean`, CleverLang, Lean 4, `slean`, Verus, and Dafny: Dewdrop (`--prove-only`) is **39.89× faster than Rocq 9.3.0** (and **17.0×–349.2× faster** across all 9 external verifiers) at ~3.7–4.4 MiB peak RSS.
+- **General improvement, hardening & performance sweep (`#266`)**:
+  - Landed **100+ verified bug fixes** across all layers (schema, Dew/C99/Rust/Zig/K1/Lean frontends, CIC/prover, mid-end/borrow checker, all 4 backends + 9 new register-clobber detector fault classes totaling 104 cases, runtime, stdlib, tooling, and `dewbug`) while keeping **426/426 `.dew` files** (140 `self_host/`, 88 `runtime/`, 90 `stdlib/`, 78 `tooling/`, 16 `dewbug/`, 14 `scripts/dew/`) 100% self-verified under `--prove-strict` with zero `assume`s.
+  - Achieved **-28% compile peak RSS** (worker/driver memory cuts, free-span recycling, chunked `return_facts`, O(1) indices, identical-tape folding), **2.3× faster `--prove-strict` proofs**, and **1.53× faster Wasm32** (Wasm32 tail calls, `VEC_IDIOM`/prefix-scan/2x-GEMM SIMD emitters, 32-bit slot pointers, `v3_inline` for Wasm32, curated `wasm-opt` release passes).
+- **Documentation, website & fast PR CI overhaul**:
+  - Added dedicated frontend guides ([`docs/rust.md`](docs/rust.md), [`docs/zig.md`](docs/zig.md), [`docs/k1.md`](docs/k1.md)), refreshed all repository docs and the `dewdrop.sh` website for the 6-language v0.8.0 compiler, and streamlined PR CI by decoupling `build` from cross-platform staging, cutting redundant `5×` full self-rebuild sampling and double `language-service` rebuilds, parallelizing verification suites, and scoping slow cross-OS runners to `master`/nightly/release.
+
+---
+
 ## [0.7.0] — 2026-12-25
 
 Major frontends, formal verification, OS kernel compilation, IR architecture, optimizer, and open-source licensing release: native Lean 4 frontend & CIC kernel, CBMC-style C99 formal verification (`--prove-c-ub`), DewOS kernel compiler & `dewlink`, strongly-typed 8×32-bit `InstructionTape`, multi-register returns & unused diagnostics, 9+ codebase soundness/audit cycles, refreshed 13-language/linker/formal/CLI benchmarks, Offstage Apple Silicon macOS CI, and standard OSI-approved MIT licensing.

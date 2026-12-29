@@ -4,13 +4,16 @@ This document specifies the Dew source compatibility profile implemented by
 the compiler in this repository. Dew resembles Goose, but it is a distinct
 language and this document, not Goose syntax, defines the accepted profile.
 
-The self-hosted compiler in `self_host/` (99 files across five numbered layers;
+The self-hosted compiler in `self_host/` (140 files across five numbered layers;
 the legacy Goose Stage-0 bootstrap in `compiler/` was retired after `v0.1.0` at
 tag `bootstrap-goose-final`) emits WebAssembly (`wasm32-wasi`, `wasm32-unknown`,
 `wasm32-js` ESM bundles) and little-endian ELF64 objects for x86-64, AArch64,
-and RV64, and compiles its own complete 98-file source to a byte-identical
-fixed point. It also includes a direct-to-SSA C99 frontend (`dew cc`; see
-[docs/c99.md](c99.md)) and first-class `--prove` formal verification (see
+and RV64, and compiles its own complete 140-file source to a byte-identical
+fixed point. Alongside Dew, it hosts five additional zero-AST frontends on the
+same `InstructionTape` IR—[C99](c99.md) (`dew cc`), [Rust](rust.md) (`.rs` /
+`--cargo`), [Zig 0.17.1](zig.md) (`.zig`), [Lean 4](lean.md) (`dew lean` /
+`dew lake`), and [K1](k1.md) (`.k1`)—plus first-class `--prove` /
+`--prove-strict` formal verification (see
 [docs/formal-verification.md](formal-verification.md)). Section 13 records the
 extensions intentionally excluded from the compatibility profile.
 
@@ -202,7 +205,7 @@ decl-attr       = "#non_zero"
                 | "#noreturn"
                 | "#noinline"
                 | "#cold"
-                | "#repr" "(" ("C" | "packed" | "transparent" | "k1" | "zig") ")"
+                | "#repr" "(" ("C" | "packed" | "transparent" | "union" | "k1" | "zig" | "rust" | "Rust") ")"
                 | "#align" "(" integer-literal ")"
                 | "#section" "(" string-literal ")"
                 | "#impl" "(" impl-class ")"
@@ -1794,6 +1797,17 @@ Struct and enum declarations may carry layout attributes:
   and enums (compact `u8`/`u16`/`u32` tag at offset 0 followed by naturally
   aligned payload union, compatible with both Dewdrop-compiled `.k1` files and
   upstream `k1` object files).
+- `#repr(zig)` — Zig ABI layout for structs (fields sorted by descending
+  alignment, preserving declaration order on ties) and enums (compact
+  `u8`/`u16`/`u32` tag at offset 0 followed by naturally aligned payload union).
+- `#repr(rust)` *(alias `#repr(Rust)`)* — Rust ABI layout for structs (fields
+  sorted by descending alignment, then descending size, then declaration order)
+  and enums (compact `u8`/`u16`/`u32` tag at offset 0 followed by naturally
+  aligned payload union), shared identically across all six frontends
+  (Dew `#repr(rust)`, Rust `#[repr(Rust)]`, C99 `__attribute__((repr_rust))`,
+  Zig `extern "rust" struct`, K1 `@repr(rust)`, Lean 4 `@[repr(rust)]`).
+- `#repr(union)` — C-style overlapping union layout (all fields at offset 0,
+  size rounded up to max field alignment).
 - `#align(N)` — raises type or `static` alignment to power-of-two `N` (up to
   65536; e.g., `#align(4096)` for page tables and slab pages).
 - `#non_zero` — marks a single-field scalar wrapper as carrying a non-zero
@@ -1911,12 +1925,14 @@ Verification failures (or any unproven function / `assume` under
 Strictly `K_CORE` kernel-certified facts flow into the optimizer
 (`proof_opt_bridge.dew`). See the normative
 [Formal Verification Specification](formal-verification.md) for the proof-tape
-kernel, overarching T1/T2/T3 theorems, and 363/363 full-repository
+kernel, overarching T1/T2/T3 theorems, and 426/426 full-repository
 self-verification coverage.
 
-For compiling C99 translation units (and mixed `.c` + `.dew` programs,
-including `#repr(union)` layouts and pure-Dew `libc_*` modules) through the
-same direct-to-SSA pipeline, see [C99 Frontend & Pure-Dew libc (`dew cc`)](c99.md).
+For compiling other languages directly through the same zero-AST DewIR
+`InstructionTape` pipeline (including cross-language interop in one zero-libc
+binary), see [C99 (`dew cc`)](c99.md), [Rust (`*.rs` / `--cargo`)](rust.md),
+[Zig 0.17.1 (`*.zig`)](zig.md), [Lean 4 (`dew lean` / `dew lake`)](lean.md),
+and [K1 (`*.k1`)](k1.md).
 
 The exact-record, callback, conditional-native, and executable-code forms are
 historical low-level compiler facilities, not evidence for traits, source imports,

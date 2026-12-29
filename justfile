@@ -72,18 +72,52 @@ check-stdlib-manifest:
     {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py --check
 
 check profile_caps_flags="": dew dewtest check-stdlib-manifest
-    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
-        --wasm-validate {{ quote(WASM_VALIDATE) }}
-    {{ quote(PYTHON) }} scripts/check_feature_flags.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_local_visibility.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_unary_ref_types.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_str_view.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_byte_char_literals.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_struct_borrows.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_profile_caps.py --compiler {{ quote(SELF_HOST_EXE) }} {{ profile_caps_flags }}
-    {{ quote(PYTHON) }} scripts/check_impl_decorators.py --compiler {{ quote(SELF_HOST_EXE) }} --dewtest build/dewtest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_logs=$(mktemp -d build/.check.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
+    py={{ quote(PYTHON) }}
+    comp={{ quote(SELF_HOST_EXE) }}
+    wasm_val={{ quote(WASM_VALIDATE) }}
+    run_wave() {
+        local pids=() names=()
+        while [[ $# -gt 0 ]]; do
+            local name="$1"; shift
+            local cmd=()
+            while [[ $# -gt 0 && "$1" != "--" ]]; do
+                cmd+=("$1"); shift
+            done
+            if [[ $# -gt 0 && "$1" == "--" ]]; then shift; fi
+            "${cmd[@]}" >"$tmp_logs/$name.log" 2>&1 &
+            pids+=($!)
+            names+=("$name")
+        done
+        local failed=0
+        for i in "${!pids[@]}"; do
+            local rc=0
+            wait "${pids[$i]}" || rc=$?
+            cat "$tmp_logs/${names[$i]}.log"
+            if [[ "$rc" -ne 0 ]]; then
+                echo "check FAILED in ${names[$i]} (rc=$rc)" >&2
+                failed=1
+            fi
+        done
+        return "$failed"
+    }
+    run_wave \
+        stdlib "$py" scripts/check_stdlib.py --compiler "$comp" --wasm-validate "$wasm_val" -- \
+        feature_flags "$py" scripts/check_feature_flags.py --compiler "$comp" -- \
+        opaque_newtypes "$py" scripts/check_opaque_newtypes.py --compiler "$comp" -- \
+        type_namespaced "$py" scripts/check_type_namespaced_functions.py --compiler "$comp"
+    run_wave \
+        local_vis "$py" scripts/check_local_visibility.py --compiler "$comp" -- \
+        unary_ref "$py" scripts/check_unary_ref_types.py --compiler "$comp" -- \
+        str_view "$py" scripts/check_str_view.py --compiler "$comp" -- \
+        byte_char "$py" scripts/check_byte_char_literals.py --compiler "$comp"
+    run_wave \
+        struct_borrows "$py" scripts/check_struct_borrows.py --compiler "$comp" -- \
+        profile_caps "$py" scripts/check_profile_caps.py --compiler "$comp" {{ profile_caps_flags }} -- \
+        impl_decorators "$py" scripts/check_impl_decorators.py --compiler "$comp" --dewtest build/dewtest
 
 check-stdlib: self-host dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
@@ -391,23 +425,55 @@ check-dewpkg: dewpkg dewtest
 
 # Run all native Dew CLI & tool unit tests and CLI consistency checks.
 check-cli: tools check-stdlib-manifest
-    build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
-    {{ quote(PYTHON) }} scripts/check_run_cache.py
-    build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
-    build/dewtest fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
-    build/dewtest --target=wasm32-wasi fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
-    build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
-    build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
-    build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
-    build/dewtest tooling/cli/tests_elf_wasm.dew tooling/common/byte_pack.dew tooling/cli/elf_wasm.dew tooling/cli/checked_runtime.dew tooling/cli/wasm_debug.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
-    build/dewtest tooling/cli/tests_elf_linker.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
-    build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
-    build/dewtest tooling/cli/tests_c_pp.dew tooling/common/c_pp.dew @scripts/dew/std_deps.rsp
-    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
-    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
-    {{ quote(PYTHON) }} scripts/check_stdlib_auto_resolve.py
-    {{ quote(PYTHON) }} scripts/check_dewdis.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_artifact_freshness.py
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_logs=$(mktemp -d build/.check-cli.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
+    py={{ quote(PYTHON) }}
+    comp={{ quote(SELF_HOST_EXE) }}
+    pids=()
+    names=()
+    launch() {
+        local name="$1"; shift
+        ( set -euo pipefail; "$@" ) >"$tmp_logs/$name.log" 2>&1 &
+        pids+=($!)
+        names+=("$name")
+    }
+    launch unit_a bash -euo pipefail -c '
+        build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
+        build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
+        build/dewtest fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
+        build/dewtest --target=wasm32-wasi fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
+        build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
+        build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
+    '
+    launch unit_b bash -euo pipefail -c '
+        build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
+        build/dewtest tooling/cli/tests_elf_wasm.dew tooling/common/byte_pack.dew tooling/cli/elf_wasm.dew tooling/cli/checked_runtime.dew tooling/cli/wasm_debug.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
+        build/dewtest tooling/cli/tests_elf_linker.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+        build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+        build/dewtest tooling/cli/tests_c_pp.dew tooling/common/c_pp.dew @scripts/dew/std_deps.rsp
+    '
+    launch cli_consistency build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
+    launch cli_misc bash -euo pipefail -c '
+        "$1" scripts/check_run_cache.py
+        build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
+        "$1" scripts/check_stdlib_auto_resolve.py
+        "$1" scripts/check_dewdis.py --compiler "$2"
+    ' _ "$py" "$comp"
+    failed=0
+    for i in "${!pids[@]}"; do
+        rc=0
+        wait "${pids[$i]}" || rc=$?
+        cat "$tmp_logs/${names[$i]}.log"
+        if [[ "$rc" -ne 0 ]]; then
+            echo "check-cli FAILED in ${names[$i]} (rc=$rc)" >&2
+            failed=1
+        fi
+    done
+    if [[ "$failed" -ne 0 ]]; then exit 1; fi
+    # Run freshness check last because it temporarily bumps source mtimes.
+    "$py" scripts/check_artifact_freshness.py
 
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]
@@ -501,6 +567,7 @@ _link-self-host-rebuild: dewlink dewtest
 check-self-host-parity: dewtest
     build/dewtest self-host-native --compiler {{ quote(SELF_PARITY_COMPILER) }} \
         --fixtures {{ quote(SELF_PARITY_FIXTURES) }} --rebuild --rebuild-native-all \
+        --samples {{ quote(env("DEW_SELF_HOST_SAMPLES", "1")) }} \
         --probe {{ quote(SELF_PARITY_PROBE) }} \
         --execution-probe-directory {{ quote(SELF_PARITY_PROBE_DIRECTORY) }} \
         --execution-probe-suffix {{ quote(SELF_PARITY_PROBE_SUFFIX) }} --report {{ quote(SELF_PARITY_REPORT) }}
@@ -701,8 +768,8 @@ check-native-memory: self-host dewlink dew
     {{ quote(PYTHON) }} scripts/check_wave1_prereqs.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify the opt-in SSA IR verifier (--verify-ir), fault-injection checks, and capacity guards.
-check-verify-ir: dewlink
-    {{ quote(PYTHON) }} scripts/check_verify_ir.py --compiler {{ quote(SELF_HOST_EXE) }}
+check-verify-ir *args: dewlink
+    {{ quote(PYTHON) }} scripts/check_verify_ir.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Verify mid-end VEC_PLAN IR, TargetProfile vector capability/cost gating, and cross-target parity.
 check-vec-loop-plan: dewlink
@@ -857,19 +924,28 @@ check-proofs-fast: dewlink
 
 # Tier 0 — Fast PR Gate (< 60s): compile budget, SSA verifier, debug-info .text byte-identity,
 # clobber, numbered layers, IR schema, x86 backward coverage, fast self-host parity, checked runtime,
-# and proof fixtures.
-check-tier0 checked_runtime_flags="": self-host dewlink dew dewtest
+# and proof fixtures. Pass `mode="full"` for full 6-config self_host --verify-ir + PR #95 fault injection.
+check-tier0 checked_runtime_flags="" mode="fast": self-host dewlink dew dewtest
     #!/usr/bin/env bash
     set -euo pipefail
     t_start=$(date +%s)
+    mode={{ quote(mode) }}
     # 1. Run compile-budget isolated first (dd_copy == 0, w=0 == default parity, RSS & latency)
     #    so concurrent CPU load never perturbs latency measurements.
-    {{ quote(just_executable()) }} check-compile-budget
+    if [[ "$mode" == full ]]; then
+        {{ quote(just_executable()) }} check-compile-budget
+    else
+        {{ quote(just_executable()) }} check-compile-budget --samples 1
+    fi
     # 2. Run --verify-ir in parallel with the remaining fast Tier 0 invariant checks.
     tmp_logs=$(mktemp -d build/.tier0.XXXXXX)
     trap 'rm -rf -- "$tmp_logs"' EXIT
     (
-        {{ quote(just_executable()) }} check-verify-ir
+        if [[ "$mode" == full ]]; then
+            {{ quote(just_executable()) }} check-verify-ir
+        else
+            {{ quote(just_executable()) }} check-verify-ir --fast
+        fi
     ) >"$tmp_logs/verify-ir.log" 2>&1 &
     pid_verify=$!
     (
@@ -899,8 +975,45 @@ check-tier0 checked_runtime_flags="": self-host dewlink dew dewtest
     t_end=$(date +%s)
     printf 'check-tier0 PASSED in %ds\n' "$((t_end - t_start))"
 
+# CI Tier 0 — Fast PR Gate (< 60s) paired with parallel `checks-formal` and `checks-stdlib-runtime` jobs.
+ci-tier0: self-host dewlink dew dewtest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    t_start=$(date +%s)
+    {{ quote(just_executable()) }} check-compile-budget --samples 1
+    tmp_logs=$(mktemp -d build/.ci-tier0.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
+    (
+        {{ quote(just_executable()) }} check-verify-ir --fast
+    ) >"$tmp_logs/verify-ir.log" 2>&1 &
+    pid_verify=$!
+    (
+        set -euo pipefail
+        {{ quote(just_executable()) }} check-self-host-native
+        {{ quote(just_executable()) }} check-layers
+        {{ quote(just_executable()) }} check-backend-isolation
+        {{ quote(just_executable()) }} check-ir-schema
+        {{ quote(just_executable()) }} check-x86-backward-coverage
+        {{ quote(just_executable()) }} check-clobber
+        {{ quote(just_executable()) }} check-proofs-fast
+        {{ quote(just_executable()) }} check-lean-smoke
+    ) >"$tmp_logs/fast.log" 2>&1 &
+    pid_fast=$!
+    rc_fast=0
+    wait "$pid_fast" || rc_fast=$?
+    cat "$tmp_logs/fast.log"
+    rc_verify=0
+    wait "$pid_verify" || rc_verify=$?
+    cat "$tmp_logs/verify-ir.log"
+    if [[ "$rc_fast" -ne 0 || "$rc_verify" -ne 0 ]]; then
+        echo "ci-tier0 FAILED (fast=$rc_fast, verify-ir=$rc_verify)" >&2
+        exit 1
+    fi
+    t_end=$(date +%s)
+    printf 'ci-tier0 PASSED in %ds\n' "$((t_end - t_start))"
+
 # CI helper: install Ubuntu runner dependencies and verify/extract cached tool archives.
-# Profiles: build | core | release-core | full | foundation
+# Profiles: bootstrap | formal | build | core | release-core | full | foundation
 ci-setup-ubuntu profile="core":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -916,39 +1029,50 @@ ci-setup-ubuntu profile="core":
     sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
     sudo apt-get update
     case "$profile" in
+        bootstrap)
+            sudo apt-get install -y --no-install-recommends clang lld llvm strace libssl-dev
+            ;;
+        formal)
+            sudo apt-get install -y --no-install-recommends clang lld llvm
+            ;;
         build)
-            python -m pip install -r requirements-check.txt
-            sudo apt-get install -y clang lld llvm strace libssl-dev time
+            python3 -c "import wasmtime" 2>/dev/null || python3 -m pip install -q -r requirements-check.txt
+            sudo apt-get install -y --no-install-recommends clang lld llvm strace libssl-dev time
             ;;
         core|release-core)
-            python -m pip install -r requirements-check.txt
-            sudo apt-get install -y clang lld llvm libssl-dev time
+            python3 -c "import wasmtime" 2>/dev/null || python3 -m pip install -q -r requirements-check.txt
+            sudo apt-get install -y --no-install-recommends clang lld llvm libssl-dev time
             ;;
         full)
-            python -m pip install -r requirements-check.txt
-            sudo apt-get install -y clang lld llvm libssl-dev time
+            python3 -c "import wasmtime" 2>/dev/null || python3 -m pip install -q -r requirements-check.txt
+            sudo apt-get install -y --no-install-recommends clang lld llvm libssl-dev time
             ;;
         foundation)
-            sudo apt-get install -y clang lld llvm wabt python3-venv
+            sudo apt-get install -y --no-install-recommends clang lld llvm wabt python3-venv
             python3 -m venv "$runner_temp/foundation-env"
-            "$runner_temp/foundation-env/bin/python" -m pip install -r requirements-check.txt
+            "$runner_temp/foundation-env/bin/python" -m pip install -q -r requirements-check.txt
             ;;
         *)
             echo "ci-setup-ubuntu: unknown profile '$profile'" >&2
             exit 2
             ;;
     esac
-
-    # Pinned Binaryen 134.a (all profiles)
-    archive=binaryen-version_134.a-x86_64-linux.tar.gz
-    if [[ ! -f "$downloads/$archive" ]]; then
-        curl --fail --location --retry 3 --output "$downloads/$archive" \
-            "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/$archive"
+    if [[ "$profile" != foundation && -n "${GITHUB_ENV:-}" ]]; then
+        echo "PYTHON=$(command -v python3)" >> "$GITHUB_ENV"
     fi
-    printf '%s  %s\n' '1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd' "$downloads/$archive" | sha256sum --check
-    tar -xf "$downloads/$archive" -C "$runner_temp"
-    if [[ -n "${GITHUB_PATH:-}" ]]; then
-        echo "$runner_temp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+
+    # Pinned Binaryen 134.a (profiles that invoke wasm-merge or wasm-opt)
+    if [[ "$profile" != bootstrap && "$profile" != formal ]]; then
+        archive=binaryen-version_134.a-x86_64-linux.tar.gz
+        if [[ ! -f "$downloads/$archive" ]]; then
+            curl --fail --location --retry 3 --output "$downloads/$archive" \
+                "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/$archive"
+        fi
+        printf '%s  %s\n' '1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd' "$downloads/$archive" | sha256sum --check
+        tar -xf "$downloads/$archive" -C "$runner_temp"
+        if [[ -n "${GITHUB_PATH:-}" ]]; then
+            echo "$runner_temp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+        fi
     fi
 
     # Pinned QEMU 10.2.1 + WASI adapter v51.0.1 (full and foundation profiles)
@@ -986,13 +1110,17 @@ ci-setup-ubuntu profile="core":
         fi
     fi
 
-    # Restore executable bits and current timestamps on downloaded self-host binaries.
-    for bin in build/dewdrop-dew build/dewlink build/dew build/dewtest build/dewfuzz build/dewtapefuzz; do
+    # Restore executable bits and unified fresh timestamps on all downloaded self-host binaries.
+    existing_bins=()
+    for bin in build/dewdrop-dew build/dewlink build/dew build/dewtest build/dewfmt build/dewbench build/dewdis build/dewpkg build/dewbug build/dewfuzz build/dewtapefuzz; do
         if [[ -f "$bin" ]]; then
             chmod +x "$bin"
-            touch "$bin"
+            existing_bins+=("$bin")
         fi
     done
+    if [[ "${#existing_bins[@]}" -gt 0 ]]; then
+        touch "${existing_bins[@]}"
+    fi
 
 # CI helper: bootstrap fixed-point self-hosted compiler from latest seed without Zig/Goose.
 ci-bootstrap-self-host:
@@ -1012,29 +1140,56 @@ ci-bootstrap-self-host:
     {{ quote(just_executable()) }} dewtest
 
 # CI helper: verify stripped release + self-rebuild parity and stage multi-platform artifacts.
-# Modes: pr | release
+# Modes: pr | master | release
 ci-stage-artifacts mode="pr":
     #!/usr/bin/env bash
     set -euo pipefail
     mode={{ quote(mode) }}
     {{ quote(just_executable()) }} release-linux
-    {{ quote(just_executable()) }} check-self-host-native-rebuild
-    mkdir -p artifacts/linux-x86_64 artifacts/wasi artifacts/formatter
-    cp build/dewdrop-dew-stripped artifacts/linux-x86_64/dewdrop-stripped
-    cp -R build/self-rebuild/fixtures artifacts/fixtures
-    cp build/self-rebuild/dewdrop.wasi.wasm artifacts/wasi/dewdrop.wasi.wasm
-    {{ quote(PYTHON) }} scripts/check_driver_failures.py --native build/dewdrop-dew --wasi artifacts/wasi/dewdrop.wasi.wasm
     if [[ "$mode" == pr ]]; then
-        {{ quote(just_executable()) }} tools
-        build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew -- -o artifacts/formatter/dew-language.mjs --no-validate
-        {{ quote(PYTHON) }} scripts/package_release.py build/dewdrop-dew-stripped artifacts/packages/dewdrop-linux-x86_64-stripped.zip --native-cli build/dew
-        {{ quote(PYTHON) }} scripts/package_release.py artifacts/wasi/dewdrop.wasi.wasm artifacts/packages/dewdrop-wasi.zip --wasi
+        build/dewtest self-host-native --prepare-with build/dewdrop-dew --fixtures build/self-rebuild/fixtures
+        {{ quote(PYTHON) }} scripts/ci.py prepare-pr-fixtures \
+            --compiler build/dewdrop-dew \
+            --fixtures build/self-rebuild/fixtures \
+            --targets x86_64 aarch64
+        mkdir -p artifacts/linux-x86_64
+        cp build/dewdrop-dew-stripped artifacts/linux-x86_64/dewdrop-stripped
+        cp -R build/self-rebuild/fixtures artifacts/fixtures
+        {{ quote(PYTHON) }} scripts/check_driver_failures.py --native build/dewdrop-dew
         build/dew stage-artifacts \
             --compiler build/dewdrop-dew \
             --fixtures artifacts/fixtures \
-            --artifacts artifacts
+            --artifacts artifacts \
+            --platform linux-x86_64 \
+            --platform macos-aarch64 \
+            --platform windows-x86_64
+        cp LICENSE artifacts/LICENSE
+    elif [[ "$mode" == master ]]; then
+        {{ quote(just_executable()) }} check-self-host-rebuild
+        {{ quote(just_executable()) }} _link-self-host-rebuild
+        {{ quote(just_executable()) }} _check-self-host-fp
+        mkdir -p artifacts/linux-x86_64 artifacts/wasi
+        cp build/dewdrop-dew-stripped artifacts/linux-x86_64/dewdrop-stripped
+        cp -R build/self-rebuild/fixtures artifacts/fixtures
+        cp build/self-rebuild/dewdrop.wasi.wasm artifacts/wasi/dewdrop.wasi.wasm
+        {{ quote(PYTHON) }} scripts/check_driver_failures.py --native build/dewdrop-dew --wasi artifacts/wasi/dewdrop.wasi.wasm
+        build/dew stage-artifacts \
+            --compiler build/dewdrop-dew \
+            --fixtures artifacts/fixtures \
+            --artifacts artifacts \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-aarch64 \
+            --platform macos-x86_64 \
+            --platform windows-x86_64
         cp LICENSE artifacts/LICENSE
     elif [[ "$mode" == release ]]; then
+        {{ quote(just_executable()) }} check-self-host-native-rebuild
+        mkdir -p artifacts/linux-x86_64 artifacts/wasi artifacts/formatter
+        cp build/dewdrop-dew-stripped artifacts/linux-x86_64/dewdrop-stripped
+        cp -R build/self-rebuild/fixtures artifacts/fixtures
+        cp build/self-rebuild/dewdrop.wasi.wasm artifacts/wasi/dewdrop.wasi.wasm
+        {{ quote(PYTHON) }} scripts/check_driver_failures.py --native build/dewdrop-dew --wasi artifacts/wasi/dewdrop.wasi.wasm
         build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew -- -o artifacts/formatter/dew-language.mjs
         build/dew stage-artifacts \
             --compiler build/dewdrop-dew \
@@ -1048,16 +1203,38 @@ ci-stage-artifacts mode="pr":
         exit 2
     fi
 
-# CI Tier 1: Core compiler, CLI, and test checks (paired with check-tier0 in PR CI).
-ci-core:
+# CI Tier 1: Core compiler, CLI, and test checks (paired with ci-tier0 in PR CI).
+ci-core include_packaging="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
     {{ quote(just_executable()) }} check --require-tools
     {{ quote(just_executable()) }} check-cli
-    {{ quote(PYTHON) }} scripts/check_dew_tests.py
+    tmp_logs=$(mktemp -d build/.ci-core.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
+    ( {{ quote(PYTHON) }} scripts/check_dew_tests.py ) >"$tmp_logs/dew-tests.log" 2>&1 &
+    pid_dt=$!
+    ( {{ quote(just_executable()) }} check-lean ) >"$tmp_logs/lean.log" 2>&1 &
+    pid_lean=$!
+    ( {{ quote(just_executable()) }} check-rust ) >"$tmp_logs/rust.log" 2>&1 &
+    pid_rust=$!
+    failed=0
+    for pair in "dew-tests:$pid_dt" "lean:$pid_lean" "rust:$pid_rust"; do
+        name="${pair%%:*}"
+        pid="${pair##*:}"
+        rc=0
+        wait "$pid" || rc=$?
+        cat "$tmp_logs/$name.log"
+        if [[ "$rc" -ne 0 ]]; then
+            echo "ci-core FAILED in $name (rc=$rc)" >&2
+            failed=1
+        fi
+    done
+    if [[ "$failed" -ne 0 ]]; then exit 1; fi
     {{ quote(just_executable()) }} check-c
-    {{ quote(just_executable()) }} check-lean
-    {{ quote(just_executable()) }} check-rust
-    {{ quote(just_executable()) }} check-npm-cli
-    {{ quote(just_executable()) }} check-vsix
+    if [[ {{ quote(include_packaging) }} == true ]]; then
+        {{ quote(just_executable()) }} check-npm-cli
+        {{ quote(just_executable()) }} check-vsix
+    fi
 
 # CI Release Gate 1: Core, CLI, language service, npm CLI, and VSIX checks.
 ci-release-core:
@@ -1073,12 +1250,31 @@ ci-release-core:
 
 # CI Tier 1: Stdlib, runtime, tasks, and I/O checks.
 ci-stdlib-runtime:
-    {{ quote(just_executable()) }} check-stdlib-modules --check-wasi-compiler
-    {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
-    {{ quote(just_executable()) }} check-scoped-tasks
-    {{ quote(just_executable()) }} check-checked-runtime --require-emulators
-    {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
-    {{ quote(just_executable()) }} check-io-net-tls-wasi2
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_logs=$(mktemp -d build/.ci-stdlib.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
+    (
+        {{ quote(just_executable()) }} check-stdlib-modules
+    ) >"$tmp_logs/stdlib.log" 2>&1 &
+    pid_std=$!
+    (
+        set -euo pipefail
+        {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
+        {{ quote(just_executable()) }} check-scoped-tasks
+        {{ quote(just_executable()) }} check-checked-runtime --require-emulators
+        {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
+        {{ quote(just_executable()) }} check-io-net-tls-wasi2
+    ) >"$tmp_logs/runtime.log" 2>&1 &
+    pid_rt=$!
+    rc_std=0; wait "$pid_std" || rc_std=$?
+    cat "$tmp_logs/stdlib.log"
+    rc_rt=0; wait "$pid_rt" || rc_rt=$?
+    cat "$tmp_logs/runtime.log"
+    if [[ "$rc_std" -ne 0 || "$rc_rt" -ne 0 ]]; then
+        echo "ci-stdlib-runtime FAILED (stdlib=$rc_std, runtime=$rc_rt)" >&2
+        exit 1
+    fi
 
 # CI Release Gate 1: Stdlib, checked runtime, foundation, tasks, and I/O checks.
 ci-release-stdlib-runtime:
@@ -1098,22 +1294,40 @@ ci-release-stdlib-runtime:
 ci-targets-tooling mode="pr":
     #!/usr/bin/env bash
     set -euo pipefail
-    {{ quote(just_executable()) }} check-encoders
-    {{ quote(just_executable()) }} check-cross
-    {{ quote(just_executable()) }} check-wasm-runtime
-    if [[ {{ quote(mode) }} == release ]]; then
-        {{ quote(just_executable()) }} check-wasm-js
-    fi
-    {{ quote(just_executable()) }} check-desktop
-    {{ quote(just_executable()) }} check-foreign-imports
-    {{ quote(just_executable()) }} check-native-ffi
+    tmp_logs=$(mktemp -d build/.ci-targets.XXXXXX)
+    trap 'rm -rf -- "$tmp_logs"' EXIT
     {{ quote(just_executable()) }} dewbug
     wasmtime_bin="${WASMTIME:-$(command -v wasmtime || mise which wasmtime 2>/dev/null || echo wasmtime)}"
-    {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime "$wasmtime_bin"
+    (
+        {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime "$wasmtime_bin"
+    ) >"$tmp_logs/dewbug.log" 2>&1 &
+    pid_dbg=$!
+    (
+        set -euo pipefail
+        {{ quote(just_executable()) }} check-encoders
+        {{ quote(just_executable()) }} check-cross
+        {{ quote(just_executable()) }} check-wasm-runtime
+        if [[ {{ quote(mode) }} == release ]]; then
+            {{ quote(just_executable()) }} check-wasm-js
+        fi
+        {{ quote(just_executable()) }} check-desktop
+        {{ quote(just_executable()) }} check-foreign-imports
+        {{ quote(just_executable()) }} check-native-ffi
+    ) >"$tmp_logs/targets.log" 2>&1 &
+    pid_tgt=$!
+    rc_tgt=0; wait "$pid_tgt" || rc_tgt=$?
+    cat "$tmp_logs/targets.log"
+    rc_dbg=0; wait "$pid_dbg" || rc_dbg=$?
+    cat "$tmp_logs/dewbug.log"
+    if [[ "$rc_tgt" -ne 0 || "$rc_dbg" -ne 0 ]]; then
+        echo "ci-targets-tooling FAILED (targets=$rc_tgt, dewbug=$rc_dbg)" >&2
+        exit 1
+    fi
 
 # CI Nightly / Release: Full 4-ISA QEMU/Wasmtime verification matrix.
 ci-nightly-matrix:
-    {{ quote(just_executable()) }} check-tier0 --require-emulators
+    {{ quote(just_executable()) }} check-tier0 --require-emulators full
+    {{ quote(just_executable()) }} check-self-host-rebuild
     {{ quote(just_executable()) }} check-encoders
     {{ quote(just_executable()) }} check-cross
     {{ quote(just_executable()) }} check-vec-loop-plan

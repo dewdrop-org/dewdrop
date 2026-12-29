@@ -120,6 +120,8 @@ def main():
     parser.add_argument("--wasi-sockets-adapter", type=Path, default=default_wasi_sockets_adapter())
     parser.add_argument("modules", nargs="*")
     parser.add_argument("--check-wasi-compiler", action="store_true")
+    parser.add_argument("--wasi-compiler", type=Path,
+                        help="reuse a prebuilt WASI compiler command module with --check-wasi-compiler")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     with tempfile.TemporaryDirectory(prefix="dewdrop-stdlib-") as directory:
@@ -245,11 +247,14 @@ def main():
                     print(line, flush=True)
 
         if args.check_wasi_compiler:
-            artifact = work / "compiler.wasm"
-            linked = work / "compiler-command.wasm"
-            with artifact.open("wb") as output:
-                run((compiler, "--target=wasm32-wasi", *source_files(executable=True)), stdout=output)
-            run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--compiler-host", "--runtime-dew", compiler))
+            if args.wasi_compiler is not None:
+                linked = args.wasi_compiler.resolve(strict=True)
+            else:
+                artifact = work / "compiler.wasm"
+                linked = work / "compiler-command.wasm"
+                with artifact.open("wb") as output:
+                    run((compiler, "--target=wasm32-wasi", *source_files(executable=True)), stdout=output)
+                run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--compiler-host", "--runtime-dew", compiler))
             paths = (FIXTURES / "hash.dew", *library_sources("hash"))
             expected = run((compiler, "--target=wasm32-wasi", *paths), capture_output=True).stdout
             relative = tuple(path.relative_to(ROOT) for path in paths)

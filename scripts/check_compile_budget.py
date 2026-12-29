@@ -38,17 +38,43 @@ def check_zero_dd_copy(compiler: Path) -> int:
     objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
     if not objdump:
         raise AssertionError("Neither llvm-objdump nor objdump found on PATH")
-    dis = subprocess.check_output([objdump, "-d", str(compiler)], text=True)
-    sym_re = re.compile(r"^[0-9a-fA-F]+\s+<?([^>.\s][^>:\s]*)>?:$", re.M)
-    raw_symbols = set(sym_re.findall(dis))
-    norm_symbols = {s[1:] if s.startswith("_") else s for s in raw_symbols}
-    if not raw_symbols or not ({"main", "start", "dw_main"} & norm_symbols or any(s.startswith("dw_") for s in norm_symbols)):
+    sym_re = re.compile(r"^[0-9a-fA-F]+\s+<?([^>.\s][^>:\s]*)>?:$")
+    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*(?:<|[\s,])(?:_|__wrap_|__real_)?dd_copy(?=@|>|\+|\s|$)")
+    symbol_count = 0
+    has_expected_symbol = False
+    hits: list[str] = []
+    proc = subprocess.Popen(
+        [objdump, "-d", "--no-show-raw-insn", str(compiler)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        for line in proc.stdout:
+            if line.endswith(":\n") or line.endswith(":"):
+                m = sym_re.match(line.rstrip("\r\n"))
+                if m:
+                    symbol_count += 1
+                    if not has_expected_symbol:
+                        sym = m.group(1)
+                        norm = sym[1:] if sym.startswith("_") else sym
+                        if norm in ("main", "start", "dw_main") or norm.startswith("dw_"):
+                            has_expected_symbol = True
+            elif "dd_copy" in line and call_re.search(line):
+                hits.append(line.strip())
+    finally:
+        proc.stdout.close()
+        stderr_txt = proc.stderr.read()
+        proc.stderr.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise AssertionError(f"{objdump} failed ({rc}):\n{stderr_txt}")
+    if symbol_count == 0 or not has_expected_symbol:
         raise AssertionError(
             f"Cannot audit dd_copy calls in {compiler}: binary appears stripped or lacks function symbols "
-            f"(found {len(raw_symbols)} non-section symbol(s)); pass an unstripped compiler binary"
+            f"(found {symbol_count} non-section symbol(s)); pass an unstripped compiler binary"
         )
-    call_re = re.compile(r"\b(?:callq?|bl|jal|jalr)\b.*(?:<|[\s,])(?:_|__wrap_|__real_)?dd_copy(?=@|>|\+|\s|$)")
-    hits = [line.strip() for line in dis.splitlines() if call_re.search(line)]
     if hits:
         sample = "\n  ".join(hits[:10])
         raise AssertionError(f"Found {len(hits)} unintended dd_copy call site(s) in {compiler}:\n  {sample}")

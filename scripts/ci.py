@@ -98,7 +98,7 @@ def cmd_setup_apt(arguments: list[str]) -> int:
     _ci_run(["sudo", "apt-get", "update"])
     pkgs = [p for p in args.packages.split() if p]
     if pkgs:
-        _ci_run(["sudo", "apt-get", "install", "-y", *pkgs])
+        _ci_run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *pkgs])
 
     if args.qemu:
         runner_temp = Path(os.environ.get("RUNNER_TEMP") or str(ROOT / "build"))
@@ -168,12 +168,15 @@ def cmd_verify_native(arguments: list[str]) -> int:
         if not is_windows:
             _ci_chmod_x([plat_dir / f"{name}{suffix}" for name in probe_names])
         env = {**os.environ, "DEWLINK": str(dewlink.resolve())}
+        # In PR mode, verify host-arch self-host parity (1 sample) + all 37 core fixtures,
+        # 17 rebuild fixtures, 73 rejected inputs, multi-file tests, trap probe, and all
+        # 15 execution probes instead of 45x full self-compiles (--rebuild-native-all x 5).
         _ci_run([
             dewtest, "self-host-native",
             "--compiler", binary,
             "--fixtures", artifacts / "fixtures",
-            "--rebuild",
-            "--rebuild-native-all",
+            "--rebuild-native", arch,
+            "--samples", "1",
             "--probe", probe,
             "--execution-probe-directory", plat_dir,
             "--execution-probe-suffix", suffix,
@@ -272,6 +275,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
             "--fixtures", artifacts / "fixtures",
             "--rebuild",
             "--rebuild-native-all",
+            "--samples", "1",
             "--probe", probe,
             "--execution-probe-directory", plat_dir,
             "--execution-probe-suffix", "",
@@ -322,6 +326,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
         "--fixtures", artifacts / "fixtures",
         "--rebuild",
         "--rebuild-native-all",
+        "--samples", "1",
         "--probe", probe,
         "--execution-probe-directory", plat_dir,
         "--execution-probe-suffix", suffix,
@@ -345,13 +350,137 @@ def cmd_verify_native(arguments: list[str]) -> int:
     return 0
 
 
+_PR_REBUILD_CASES = (
+    "simd-lanes",
+    "simd-loops",
+    "simd-fp16",
+    "nested-aggregates",
+    "generic-types",
+    "generic-functions",
+    "growable-arrays",
+    "dot-calls",
+    "guarded-patterns",
+    "recursive-aggregates",
+    "return-facts",
+    "generic-matrix",
+    "pattern-edges",
+    "recursion-limits",
+    "loop-carried-branches",
+    "guard-call-arguments",
+    "prelude",
+)
+
+_PACKAGE_SOURCE_FILES = (
+    (
+        "app/main.dew",
+        "enum Option<t> { Local(t) }\n"
+        "pub fn main() -> U32 {\n"
+        "    let box: MathBox<U32> = wrap(5u32);\n"
+        "    let left = plus(identity(box.value), 2);\n"
+        "    let local: Option<U32> = Option::Local(left);\n"
+        "    let outcome: Result<U32, U32> = triple(7);\n"
+        "    let right = match outcome { Result::Ok(value) => value; Result::Err(_) => 0 };\n"
+        "    match local { Option::Local(value) => value + right }\n"
+        "}\n",
+    ),
+    (
+        "math/types.dew",
+        "struct MathBox<t> { value: t }\n"
+        "fn wrap<t>(x: t) -> MathBox<t> { MathBox::{ value: x } }\n"
+        "fn identity<t>(x: t) -> t { x }\n"
+        "fn unused(x: U32) -> U32 { x + 1 }\n"
+        "pub fn twice(x: U32) -> U32 { x * 2 }\n",
+    ),
+    (
+        "math/math.dew",
+        "fn plus(value: U32, addend: U32) -> U32 {\n"
+        "    let adjustment: Result<U32, U32> = plus_one(addend);\n"
+        "    match adjustment { Result::Ok(n) => twice(value) + n + 8; Result::Err(_) => 0 }\n"
+        "}\n",
+    ),
+    (
+        "base/base.dew",
+        "fn plus_one(value: U32) -> Result<U32, U32> { Result::Ok(identity(value) + 1) }\n",
+    ),
+    (
+        "more/more.dew",
+        "fn helper(x: U32) -> U32 { x * 3 }\n"
+        "fn triple(x: U32) -> Result<U32, U32> { Result::Ok(helper(x)) }\n",
+    ),
+)
+
+
+def cmd_prepare_pr_fixtures(arguments: list[str]) -> int:
+    """Populate native reference objects in fixtures dir without running the slow Wasmtime rebuild."""
+    parser = argparse.ArgumentParser(prog="scripts/ci.py prepare-pr-fixtures")
+    parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--fixtures", type=Path, required=True)
+    parser.add_argument("--targets", nargs="+", default=["x86_64", "aarch64"])
+    args = parser.parse_args(arguments)
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from self_host_matrix import combined_source, native_host_os
+
+    compiler = args.compiler.resolve(strict=True)
+    fixtures = args.fixtures.resolve()
+    fixtures.mkdir(parents=True, exist_ok=True)
+    host_os = native_host_os()
+    os_flag = f"--os={host_os}"
+
+    (fixtures / "host-os.txt").write_text(f"{host_os}\n", encoding="utf-8")
+    combined_path = fixtures / "complete-compiler.dew"
+    combined_path.write_text(combined_source(executable=True), encoding="utf-8")
+
+    pkg_dir = fixtures / "package-sources"
+    pkg_paths: list[Path] = []
+    for rel, content in _PACKAGE_SOURCE_FILES:
+        p = pkg_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        pkg_paths.append(p)
+
+    def _compile_stdin(src: Path, out: Path, flags: list[str]) -> None:
+        with src.open("rb") as fin, out.open("wb") as fout:
+            res = subprocess.run([str(compiler), *flags], stdin=fin, stdout=fout, stderr=subprocess.PIPE)
+        if res.returncode != 0:
+            raise RuntimeError(f"compile failed for {out.name}: {res.stderr.decode('utf-8', 'replace')}")
+
+    def _compile_files(srcs: list[Path], out: Path, flags: list[str]) -> None:
+        with out.open("wb") as fout:
+            res = subprocess.run(
+                [str(compiler), *flags, *[str(s) for s in srcs]],
+                stdout=fout,
+                stderr=subprocess.PIPE,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(f"compile failed for {out.name}: {res.stderr.decode('utf-8', 'replace')}")
+
+    jobs: list[tuple] = []
+    for target in args.targets:
+        jobs.append((_compile_stdin, combined_path, fixtures / f"complete-compiler.{target}.o", [f"--target={target}", os_flag]))
+        jobs.append((_compile_files, pkg_paths, fixtures / f"package-sources.{target}.o", [f"--target={target}", os_flag]))
+        for name in _PR_REBUILD_CASES:
+            tflag = f"--target={target}-fp16" if name == "simd-fp16" else f"--target={target}"
+            jobs.append((_compile_stdin, fixtures / f"{name}.dew", fixtures / f"{name}.{target}.o", [tflag, os_flag]))
+
+    workers = min(len(jobs), max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(fn, src, out, flags) for fn, src, out, flags in jobs]
+        for fut in futs:
+            fut.result()
+    print(f"Prepared native PR reference fixtures for targets {', '.join(args.targets)} ({len(jobs)} objects)")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
-        print("usage: scripts/ci.py {setup-apt,verify-native} [OPTIONS]")
+        print("usage: scripts/ci.py {setup-apt,prepare-pr-fixtures,verify-native} [OPTIONS]")
         return 0 if argv else 2
     sub, rest = argv[0], argv[1:]
     if sub == "setup-apt":
         return cmd_setup_apt(rest)
+    if sub == "prepare-pr-fixtures":
+        return cmd_prepare_pr_fixtures(rest)
     if sub == "verify-native":
         return cmd_verify_native(rest)
     print(f"scripts/ci.py: unknown subcommand {sub!r}", file=sys.stderr)

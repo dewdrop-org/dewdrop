@@ -1,14 +1,14 @@
 export const SITE = {
   name: 'dewdrop',
-  title: 'Dewdrop — A fast, self-hosted systems language',
+  title: 'Dewdrop — One fast direct-to-SSA compiler for Dew, Rust, Zig, C99, Lean 4 & K1',
   description:
-    'Dewdrop is a self-hosted systems language compiling directly to native binaries and WebAssembly, with bounded memory regions and built-in formal verification.',
+    'Zero-AST direct-to-SSA compiler for Dew, Rust, Zig, C99, Lean 4, and K1. Top 500 Rust crates and top 500 Zig libraries compile and test cleanly, with static zero-libc binaries and built-in formal verification.',
   domain: 'dewdrop.sh',
   url: 'https://dewdrop.sh',
   docsDomain: 'docs.dewdrop.sh',
   docsUrl: 'https://docs.dewdrop.sh',
-  version: 'v0.7.0',
-  releaseDate: '2026-12-25',
+  version: 'v0.8.0',
+  releaseDate: '2026-12-29',
   repo: 'jtenner/dewdrop',
   githubUrl: 'https://github.com/jtenner/dewdrop',
   releasesUrl: 'https://github.com/jtenner/dewdrop/releases',
@@ -32,161 +32,93 @@ export const INSTALL_METHODS: InstallMethod[] = [
     id: 'unix',
     label: 'macOS / Linux',
     command: 'curl -fsSL https://dewdrop.sh/install.sh | sh',
-    note: 'Installs the compiler, CLI tools, and standard library for Linux and macOS (x86-64, AArch64, and RISC-V 64).',
+    note: 'Static compiler, linker, debugger, formatter, and stdlib for Linux & macOS (x86-64, AArch64, RISC-V 64).',
   },
   {
     id: 'npm',
     label: 'npm',
     command: 'npm install -g @dewlang/cli',
-    note: 'Installs the WebAssembly CLI, formatter, and Node.js API with no native dependencies.',
+    note: 'Zero-dependency WebAssembly CLI, formatter, and Node.js API.',
   },
   {
     id: 'mise',
     label: 'mise',
     command: 'mise use -g github:jtenner/dewdrop',
-    note: 'Installs and pins the latest Dewdrop release through mise.',
+    note: 'Installs and pins the latest Dewdrop release via mise.',
   },
   {
     id: 'windows',
     label: 'Windows',
     command: 'irm https://dewdrop.sh/install.ps1 | iex',
-    note: 'Installs the native Windows x86-64 toolchain and standard library in PowerShell.',
+    note: 'Native Windows x86-64 toolchain and stdlib via PowerShell.',
   },
 ];
 
-export interface ToolchainItem {
+export interface FrontendShowcase {
   name: string;
-  role: string;
+  ext: string;
+  badge?: string;
+  command: string;
   summary: string;
 }
 
-export const TOOLCHAIN_ITEMS: ToolchainItem[] = [
+export const SUPPORTED_FRONTENDS: FrontendShowcase[] = [
   {
-    name: 'dew',
-    role: 'Compiler & CLI',
-    summary: 'Builds, runs, tests, and benchmarks Dew and C99 projects, checks proofs, and resolves standard library modules automatically.',
+    name: 'Rust',
+    ext: '.rs · Cargo',
+    badge: 'Top 500 crates pass',
+    command: 'dew test --cargo Cargo.toml',
+    summary:
+      'Zero-AST SSA-tape NLL borrow checker, macro_rules!, FeCtVm build.rs & proc-macros, #repr(rust), and zero-libc runtime.',
   },
   {
-    name: 'dewlink',
-    role: 'Linker',
-    summary: 'Built-in linker for Linux, macOS, Windows, and bare-metal binaries with dead-code elimination.',
+    name: 'Zig 0.17.1',
+    ext: '.zig',
+    badge: 'Top 500 libs pass',
+    command: 'dew build -o app main.zig',
+    summary:
+      'Full comptime & generics direct to SSA — 115/115 Zig behavior tests, 16/16 benchmark suites, and 4-target native/Wasm output.',
   },
   {
-    name: 'dewbug',
-    role: 'Debugger',
-    summary: 'Native debugger supporting DWARF, PDB, and editor integration via the Debug Adapter Protocol.',
+    name: 'Dew',
+    ext: '.dew',
+    badge: '0.98× vs Clang -O3',
+    command: 'dew build --prove app.dew',
+    summary:
+      'Bounded-region systems language with no GC, checked &T borrows, VEC_PLAN SIMD, and first-class formal proofs.',
   },
   {
-    name: 'dewtest',
-    role: 'Test Runner',
-    summary: 'Runs built-in test blocks natively on Linux, macOS, and Windows, or under WASI.',
+    name: 'C99',
+    ext: '.c',
+    command: 'dew cc -O3 -o app main.c',
+    summary:
+      'Streaming preprocessor, 22 bundled headers, demand-resolved pure-Dew libc (zero host libc on Linux), and --prove-c-ub.',
   },
   {
-    name: 'dewbench',
-    role: 'Benchmarks',
-    summary: 'Runs built-in benchmark blocks with saved baselines, comparisons, and JSON output.',
+    name: 'Lean 4',
+    ext: '.lean · Lake',
+    command: 'dew lean --prove-strict proof.lean',
+    summary:
+      'Native CIC kernel, elaborator, tactics, MetaM/Qq, .olean/Lake driver (dew lake), and ~1.8 ms proof checking.',
   },
   {
-    name: 'dewfmt',
-    role: 'Formatter',
-    summary: 'Fast source formatter available as a native binary and inside the VS Code extension.',
-  },
-  {
-    name: 'dewdis',
-    role: 'Disassembler',
-    summary: 'Disassembles compiled outputs into annotated WebAssembly text or native assembly.',
+    name: 'K1',
+    ext: '.k1',
+    command: 'dew build -o app main.k1',
+    summary:
+      'Direct-to-SSA K1 compiler (84/84 suite1, 20/20 stdlib) with abilities, pattern matching, #repr(k1), and zero-libc Linux.',
   },
 ];
 
-export interface PipelineStage {
-  id: string;
-  step: string;
-  title: string;
-  shortTitle: string;
-  badge: string;
-  summary: string;
-  highlights: string[];
-  artifacts: string[];
-}
-
-export const PIPELINE_STAGES: PipelineStage[] = [
-  {
-    id: 'source',
-    step: '01',
-    title: 'Dew & C99 Frontend',
-    shortTitle: 'Frontend',
-    badge: 'Sliding Windows',
-    summary:
-      'Reads Dew packages and C99 source files through two fixed-size sliding windows, tracking tokens as byte offsets without building a token tree.',
-    highlights: [
-      'Compiles multi-file Dew packages and C99 code through the same compiler',
-      'Includes a streaming C preprocessor and a bundled C standard library',
-      'Handles compile-time flags, feature toggles, and source diagnostics in one pass',
-    ],
-    artifacts: ['scanner.dew', 'lexer.dew', 'c_lexer.dew', 'proof_lower.dew'],
-  },
-  {
-    id: 'ssa-tape',
-    step: '02',
-    title: 'Direct-to-SSA Tape',
-    shortTitle: 'SSA Tape IR',
-    badge: 'Compact IR',
-    summary:
-      'Lowers source code directly into a flat, function-local SSA tape alongside separate debug and proof tables.',
-    highlights: [
-      'Stores instructions in a compact fixed-width table to keep memory usage low',
-      'Replays proof records through a small standalone linear checker when verification is enabled',
-      'Keeps debug metadata separate so adding debug info produces the same machine code',
-    ],
-    artifacts: ['scalar_tape.dew', 'ir_opcodes.dew', 'proof_check.dew'],
-  },
-  {
-    id: 'mid-end',
-    step: '03',
-    title: 'Shared Mid-End',
-    shortTitle: 'Mid-End',
-    badge: '4 Targets',
-    summary:
-      'Runs SSA optimizations, proof-guided check removal, and auto-vectorization once before handing off to target backends.',
-    highlights: [
-      'Handles inlining, SSA promotion, and loop vectorization for AVX2, NEON, RVV, and Wasm SIMD',
-      'Uses only verified proof facts to eliminate redundant bounds and safety checks',
-      'Tracks value lifetimes to avoid unnecessary copies',
-    ],
-    artifacts: ['mem2reg.dew', 'native_ssa_opt.dew', 'proof_opt_bridge.dew'],
-  },
-  {
-    id: 'backends',
-    step: '04',
-    title: 'Native & WebAssembly Backends',
-    shortTitle: 'Backends',
-    badge: '4 Backends',
-    summary:
-      'Generates machine code for x86-64, AArch64, and RISC-V 64 using backward register-allocating emitters, alongside a dedicated WebAssembly backend.',
-    highlights: [
-      'x86-64: targets AVX2, FMA, and BMI by default',
-      'AArch64: 128-bit NEON vectorization for Linux, Android, and Apple Silicon',
-      'RISC-V 64: RV64GC with bitmanip extensions, optional RVV 1.0 vectors, and bare-metal kernel output',
-      'WebAssembly: compact locals and fast linear-memory paths for WASI and browsers',
-    ],
-    artifacts: ['x86_backward.dew', 'aarch64_backward.dew', 'rv64_backward.dew', 'wasm_opt.dew'],
-  },
-  {
-    id: 'link',
-    step: '05',
-    title: 'Static Linking',
-    shortTitle: 'Linking',
-    badge: 'Standalone',
-    summary:
-      'Builds standalone native executables and bare-metal images directly, linking only the runtime code your program uses.',
-    highlights: [
-      'Produces static Linux executables for both Dew and C99 with no libc dependency',
-      'Strips unused functions automatically and supports custom section grouping',
-      'Bootstraps itself to a byte-identical binary natively and under Wasmtime',
-    ],
-    artifacts: ['dewlink', 'runtime/checked/', 'stdlib/libc_*.dew'],
-  },
-];
+export const TOOLCHAIN_STRIP = [
+  'dew',
+  'dewlink',
+  'dewbug',
+  'dewtest',
+  'dewbench',
+  'dewfmt',
+  'dewdis',
+] as const;
 
 export function docsHref(slug?: string): string {
   if (import.meta.env.DEV) {

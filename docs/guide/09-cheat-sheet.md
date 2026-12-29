@@ -13,7 +13,15 @@ dew check main.dew                               # Type-check without emitting o
 dew prove main.dew                               # Verify formal contracts standalone (zero codegen, exit 4 on failure)
 dew prove --prove-strict main.dew                # Require 100% function proof coverage with 0 assumes
 dew build --opt=release --prove -o app main.dew  # Verify proofs + promote K_CORE verified facts into optimizer
-dew cc -O3 -o hello hello.c                      # Compile C99 direct-to-SSA with pure-Dew libc (`-E`, `-c`, `-I`, `-D`, `-U`)
+dew run main.rs                                  # Compile & run Rust direct-to-SSA with NLL borrow checking
+dew build --cargo Cargo.toml -o app src/main.rs  # Build Cargo crate/workspace (FeCtVm build.rs + proc-macros)
+dew test --cargo Cargo.toml                      # Run Rust #[test] suite natively or on Wasm32
+dew run main.zig                                 # Compile & run Zig 0.17.1 (`--zig-lib-dir` / `$ZIG_LIB_DIR`)
+dew test main.zig                                # Run Zig `test` blocks natively or on Wasm32
+dew cc -O3 -o hello hello.c                      # Compile C99 direct-to-SSA with pure-Dew libc (`-E`, `-c`, `--prove-c-ub`)
+dew lean --prove-strict proofs.lean              # Verify Lean 4 proofs natively (`--lean-path DIR`)
+dew lake build ./my_lean_project                 # Pure-Dew Lake workspace build (.olean + .dewolean v2)
+dew run app.k1                                   # Compile & run K1 direct-to-SSA (or `dew test app.k1`)
 ./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
 ./dew < main.dew > app.o                           # Compile from seekable stdin (native only)
 ./dew --target=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (RV64GC + Zba/Zbb default)
@@ -21,7 +29,7 @@ dew cc -O3 -o hello hello.c                      # Compile C99 direct-to-SSA wit
 ./dew --target=riscv64 --rvv main.dew > rv.o  # Opt into VLEN-agnostic RVV 1.0 auto-vectorization
 ./dew --target=wasm32-wasi main.dew > app.wasm     # Compile to WASI core Wasm module
 ./dew --target=aarch64 --os=macos main.dew > a.o   # Cross-compile with explicit OS feature
-./dew -Dmode=fast main.dew > app.o                 # Pass custom #feature flag
+./dew -Fmode=fast main.dew > app.o                 # Pass typed #feature flag (-D defines compile-time const)
 ./dew --profile=large main.dew > app.o             # Raise caps (or --profile=compact / --max-*=N)
 ./dew compile --no-auto-stdlib main.dew > app.o    # Disable automatic stdlib resolution
 ./dew --verify-ir main.dew > app.o                 # Run SSA IR invariant verifier
@@ -63,7 +71,8 @@ for supported targets, warning counts, and a combined example.
 | **Arrays & Refs** | `Array<T>`, `&Array<T>`, `&T` | `&T` is a generational checked reference. `T` in `Array<T>` can be any scalar/float/narrow/target int, `String`, scalar/`String` `&T`, or fixed-layout inline struct/enum/tuple. Structs may own `Array<T>` fields (deep copy/replace). `Array<U8>` is packed 1B/elem (64B aligned + 64B zeroed slack). Arrays copy on call; pass `&arr` to borrow (dot-calls auto-borrow `Array<T>` → `&Array<T>`). |
 | **Products** | `(T, U, ...)` | 2–4 scalar fields; destructure with `let (a, b) = pair`. Use `struct` for larger/nested aggregates. |
 | **Structs / Enums** | `struct S<t> { mut a: t; b: U32 }` / `enum E<t> { A; B(t); C { x: t } }` | Separate named fields with newlines or `;` (never commas). Construct with `S::{ a: 1; b: 2 }` or `{ a: 1; b: 2 }` (contextual). `Option<T>` & `Result<T, E>` are in the prelude; `Option::*` / `option_*` combinators live in `stdlib/option.dew`. |
-| **SIMD** | `V128`, `I8x16`..`U64x2`, `F16x8`, `F32x4`, `F64x2` | Append `-fp16` to `-Dtarget` for packed FP16 arithmetic. |
+| **SIMD** | `V128`, `I8x16`..`U64x2`, `F16x8`, `F32x4`, `F64x2` | Append `-fp16` to `--target` for packed FP16 arithmetic. |
+| **Layout** | `#repr(C\|packed\|transparent\|union\|k1\|zig\|rust)` | `#repr(rust)` / `#repr(zig)` reorder fields by descending alignment; shared across all 6 frontends. |
 
 ---
 

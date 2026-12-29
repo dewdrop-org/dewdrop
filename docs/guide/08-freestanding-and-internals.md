@@ -55,16 +55,16 @@ Dewdrop is intentionally built **without an Abstract Syntax Tree (AST)**. Every 
 
 ```mermaid
 flowchart LR
-    src["Source Files (Dew + C99)<br/>(2 sliding windows: 32 KiB / 4 KiB)"]
-    lex["Lexer + #feature<br/>(zero-alloc offset pairs)"]
-    decl["Pass 1: Declaration Index<br/>(module.dew, symbol hash table)"]
-    types["Type & Layout Resolution<br/>(structs, enums, generics, aliases)"]
-    tape["Pass 2: Direct-to-SSA Tape<br/>(7-word rows, no AST)"]
-    prove["Optional --prove Verifier<br/>(proof_side + linear proof_check +<br/>JIT + proof_opt_bridge)"]
-    opt["Analysis & Pure-SSA Rewrites<br/>(mem2reg, inlining, range/variant proofs,<br/>DCE, VEC_PLAN, return-fact fixed-point)"]
+    src["Source Files (Dew, C99, Rust, Zig, Lean 4, K1)<br/>(2 sliding windows: 32 KiB / 4 KiB)"]
+    lex["SIMD Lexer + fe_* Substrate<br/>(zero-alloc offset pairs, FeCtVm)"]
+    decl["Pass 1: Declaration Index<br/>(module.dew, fe_decl_graph)"]
+    types["Type & Layout Resolution<br/>(fe_types, #repr(C|k1|zig|rust))"]
+    tape["Pass 2: Direct-to-SSA InstructionTape<br/>(8x32-bit TapeItem, no AST)"]
+    prove["Optional --prove / CIC / Borrow Check<br/>(proof_side + K_CORE + borrow_check)"]
+    opt["Legalization & Pure-SSA Rewrites<br/>(ir_legalize, mem2reg, inlining,<br/>DCE, VEC_PLAN, return-fact fixed-point)"]
     pack["Packed Retained Tapes<br/>(width-tag compressed bytes)"]
     reach["Task Validation &<br/>Reachability Pruning"]
-    emit["Backend Emission<br/>(Wasm + wasm_opt / x86-64 /<br/>AArch64 / RV64 ELF)"]
+    emit["Backend Emission<br/>(native_bw_core: x86-64/AArch64/RV64<br/>+ Wasm32 SIMD/tail-calls)"]
 
     src --> lex --> decl --> types --> tape --> prove --> opt --> pack --> reach --> emit
 ```
@@ -72,28 +72,28 @@ flowchart LR
 ### Four key engineering ideas
 
 1. **Zero-allocation lexing over sliding source windows:**
-   The driver (`runtime/driver/scanner.dew`) stitches all input files into one virtual 32-bit offset space separated by virtual `\n` bytes and caches just **two source windows** (32 KiB for the first file or files > 64 KiB; 4 KiB for smaller files). Tokens in `self_host/10_frontend/lexer.dew` are packed `(start, end)` `U64` byte-offset pairs—lexing allocates nothing.
-2. **Direct-to-SSA 7-word tape:**
-   Parsing emits SSA instructions directly into a flat 7-word-per-row working tape (`self_host/10_frontend/scalar_tape.dew`). There is never a tree of heap-allocated AST nodes.
+   The driver (`runtime/driver/scanner.dew`) stitches all input files into one virtual 32-bit offset space separated by virtual `\n` bytes, tags files with 4-bit language IDs (`.dew`, `.c`, `.rs`, `.zig`, `.lean`, `.k1`), and caches just **two source windows** (32 KiB for the first file or files > 64 KiB; 4 KiB for smaller files). Tokens in `self_host/10_frontend/lexer.dew` and `fe_scan_simd.dew` are packed `(start, end)` `U64` byte-offset pairs—lexing allocates nothing.
+2. **Direct-to-SSA 8×32-bit `InstructionTape` (`TapeItem`):**
+   Every frontend lowers directly into a flat, strongly-typed `Array<TapeItem>` (`self_host/00_schema/instruction_tape.dew`) with dense 0-based `NodeId` indexing. There is never a tree of heap-allocated AST nodes.
 3. **Compressed retained tapes (`ds_compiler_save_tape` / `ds_compiler_load_tape`):**
-   After analyzing each function (and specializing generics on demand), the compiler packs its 7-word rows using a 2-bit-per-field width tag (dropping zero fields and parser-only metadata) into a compact byte buffer. Once reachability and interprocedural return/argument facts (`return_facts.dew`) converge, each reachable function is decoded on the fly into the target backend—and the native backend even **reuses the packed tape memory** for emitted machine code (`reuse_native_span` in `elf.dew`)!
+   After analyzing each function (and specializing generics on demand), the compiler packs its rows using a 2-bit-per-field width tag (dropping zero fields and parser-only metadata) into a compact byte buffer. Once reachability and interprocedural return/argument facts (`return_facts.dew`) converge, each reachable function is decoded on the fly into the target backend—and the native backend even **reuses the packed tape memory** for emitted machine code (`reuse_native_span` in `elf.dew`) and folds identical tapes (`elf_fold_identical_tapes`)!
 4. **Linear scaling & tiny footprint:**
    On a Ryzen 7 8845HS (Linux x86-64 release build, historical 40-file snapshot measured 2026-12-02 in [`docs/retained-tape-scaling.md`](../retained-tape-scaling.md#full-compiler-self-build-2026-12-02)):
-   - Compiling the historical **40-file** self-hosted compiler (~714 KiB of Dew source) took **102.13 ms median** to `wasm32-wasi` and **107.48 ms median** to `x86-64`, using **1,984 KiB (1.94 MiB) peak RSS** (run `just check-compile-budget` to measure the current 99-file compiler).
+   - Compiling the historical **40-file** self-hosted compiler (~714 KiB of Dew source) took **102.13 ms median** to `wasm32-wasi` and **107.48 ms median** to `x86-64`, using **1,984 KiB (1.94 MiB) peak RSS** (run `just check-compile-budget` to measure the current 140-file polyglot compiler; v0.8.0's `InstructionTape` and driver/mid-end sweeps cut compile peak RSS by **-13.2%** and **-28%** respectively).
    - On the synthetic retained-tape scaling benchmark (`docs/retained-tape-scaling.md`), compiling **16,384** distinct public routines takes **196 ms** (5.96 MiB RSS) for Wasm and **223 ms** (8.05 MiB RSS) for x86-64—linear at ~12–14 µs and ~336–450 bytes of RSS per routine.
 
 ---
 
 ## 3. Codebase Map: Navigating `self_host/`
 
-All **99** source files in `self_host/sources.txt`, partitioned into five strictly ordered numbered layers (`00_schema/`..`40_driver/`, enforced by `just check-layers`):
+All **140** source files in `self_host/sources.txt`, partitioned into five strictly ordered numbered layers (`00_schema/`..`40_driver/`, enforced by `just check-layers`):
 
 | Layer | Files | What to Look Here For |
 | --- | --- | --- |
-| **`00_schema/`** *(11 files)* | `host_abi.dew`, `ir_opcodes.dew`, `module_table.dew`, `native_bytes.dew`, `tape_core.dew`, `wasm_runtime.dew`, `debug_tape.dew`, `eval_semantics.dew`, `proof_tape.dew`, `verify_ir.dew`, `tape_normalize.dew` | Single-source-of-truth SSA schema constants, host ABI `extern` hooks, shared module/tape/buffer/runtime descriptors, parallel debug (`dbg`) & proof (`proof_side`) side-tables, shared scalar semantics (`eval_semantics.dew`, shared with `dewbug`), post-frontend normalization, and opt-in `--verify-ir` / `--verify-after-each-pass` verifier |
-| **`10_frontend/`** *(37 files)* | `lexer.dew`, `features.dew`, `freestanding.dew`, `scalar_types.dew`, `float_bits.dew`, `simd.dew`, `range_proofs.dew`, `records.dew`, `tuples.dew`, `enums.dew`, `native_layout.dew`, `native_ptr.dew`, `control.dew`, `guards.dew`, `type_syntax.dew`, `generic_types.dew`, `generic_routines.dew`, `arrays.dew`, `byte_sequences.dew`, `variables.dew`, `tasks.dew`, `loops.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `match.dew`, `scalar_tape.dew`, `parser.dew`, `proof_lower.dew`, `frontend_facts.dew`, `copy_elision.dew`, `tape_loader.dew`, `c_lexer.dew`, `c_types.dew`, `c_decl.dew`, `c_expr.dew`, `c_stmt.dew`, `module_eval.dew` | Token scanning, `#feature` skipping, Dew parser & direct-to-SSA lowering, native direct-to-SSA C99 frontend (`c_*.dew`), `--prove` contract lowering (`proof_lower.dew`), exact base-$2^{32}$ decimal-to-IEEE-754 float parsing, types/generics/`&T`/`local`, `#repr`/`#align` layouts, `unsafe` raw pointers/atomics/RV64 S-mode ops, top-of-function `guard`, loop rewrites & SIMD byte reductions, last-use `OP_OBJECT_COPY` elision, `--tape-ir` direct loader, and declaration/body evaluation |
-| **`20_midend/`** *(16 files)* | `ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `mem2reg.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `proof_check.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_eval.dew`, `proof_opt_bridge.dew`, `language_soundness.dew`, `ir_dump.dew` | Shared SSA value-range/bounds analysis, interprocedural return-fact ranges & array min-length propagation, $O(N)$ `TapeIndex`, segmented liveness, `mem2reg` stack-slot promotion, `TargetProfile`-gated pure-SSA passes (inlining, LICM/IVSR, if-conversion, CSE, empty-block threading), recursive TCO/shrink-wrapping/self-inlining, unified 4-ISA `VEC_PLAN` & idioms, `--prove` trusted linear proof-tape kernel + abstract/induction/eval provers + `K_CORE` optimizer fact bridge + T1/T2/T3 soundness proofs (`language_soundness.dew`), and `--dump-ir` tape disassembler |
-| **`30_backends/`** *(32 files)* | Shared: `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `native_map.dew`, `native_raw.dew`, `native_ptr_emit.dew`, `byte_reduction.dew`, `plan_scalar.dew`, `native_tape.dew`, `native_debug.dew`, `native_debug_types.dew`, `elf.dew`, `proof_jit.dew`<br>`x86`: `x86.dew`, `x86_schedule.dew`, `x86_abi.dew`, `x86_peepholes.dew`, `x86_vec_emit.dew`, `x86_backward.dew`<br>`aarch64`: `aarch64.dew`, `native_aarch64.dew`, `aarch64_vec_emit.dew`, `aarch64_backward.dew`<br>`rv64`: `riscv64.dew`, `native_rv64.dew`, `rv64_vec_emit.dew`, `rv64_backward.dew`<br>`wasm`: `wasm_vec_emit.dew`, `wasm_encode.dew`, `wasm_opt.dew`, `js_abi.dew`, `scalar_wasm.dew` | Strictly isolated target encoders & 4-phase backward emitters (x86-64, AArch64, RV64GC + Zba/Zbb + S-mode + RVV 1.0), thin `VEC_PLAN` emitters (AVX2/NEON/RVV 1.0/Wasm `v128`), Wasm optimizer & linear-scan fixed-home local coalescing (`wasm_opt.dew`), sandboxed W^X proof JIT (`proof_jit.dew`), register-clobber & spill planning, `.dew.debug` / `.debug_dew_types` / ELF64 writers, core Wasm binary writer, and `wasm32-js` (`DEWJS01`) ESM metadata |
+| **`00_schema/`** *(13 files)* | `host_abi.dew`, `ir_opcodes.dew`, `module_table.dew`, `native_bytes.dew`, `tape_core.dew`, `instruction_tape.dew`, `wasm_runtime.dew`, `debug_tape.dew`, `eval_semantics.dew`, `proof_tape.dew`, `cic_tape.dew`, `verify_ir.dew`, `tape_normalize.dew` | Single-source-of-truth SSA schema constants, strongly-typed 8×32-bit `TapeItem` / `InstructionTape`, host ABI `extern` hooks, parallel debug (`dbg`), proof (`proof_side`), and proof-only CIC (`cic_tape`) arenas, shared scalar semantics (`eval_semantics.dew`, shared with `dewbug`), post-frontend normalization, and opt-in `--verify-ir` / `--verify-after-each-pass` verifier |
+| **`10_frontend/`** *(67 files)* | Shared substrate: `fe_scan_simd.dew`, `fe_types.dew`, `fe_decl_graph.dew`, `fe_builder.dew`, `fe_pattern.dew`, `fe_comptime.dew`<br>Dew (31 files): `lexer.dew`, `parser.dew`, `scalar_tape.dew`, `native_layout.dew`, `proof_lower.dew`, `copy_elision.dew`, `tape_loader.dew`, `module_eval.dew`, ...<br>C99 (5): `c_{lexer,types,decl,expr,stmt}.dew`<br>Rust (5): `rs_{lexer,decl,macro,proc_macro,lower}.dew`<br>Zig (3): `zig_{lexer,decl,lower}.dew`<br>Lean 4 (9): `lean_{lexer,scope,types,expr,decl,match,tactic,tc,unify}.dew`<br>K1 (7): `k1_{lexer,decl,types,comptime,pattern,emit,lower}.dew` | Shared zero-AST `fe_*` substrate and universal `FeCtVm` SSA comptime VM powering all six zero-AST frontends (Dew, C99, Rust, Zig 0.17.1, Lean 4, K1), `#repr(C\|packed\|transparent\|union\|k1\|zig\|rust)` native layouts, `unsafe` raw pointers/atomics/RV64 S-mode ops, `--prove` lowering, last-use `OP_OBJECT_COPY` elision, and `--tape-ir` direct loader |
+| **`20_midend/`** *(24 files)* | `ir_legalize.dew`, `borrow_check.dew`, `ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `mem2reg.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `proof_check.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_eval.dew`, `proof_goal_stack.dew`, `proof_tactics.dew`, `proof_sat.dew`, `proof_opt_bridge.dew`, `cic_whnf.dew`, `cic_kernel.dew`, `lean_cic_elab.dew`, `language_soundness.dew`, `ir_dump.dew` | ISA-neutral DewIR legalization (`ir_legalize.dew`), Layer-20 CFG-sensitive SSA-tape NLL borrow checker (`borrow_check.dew`), SSA analysis & `TargetProfile`-gated pure-SSA passes (`mem2reg`, inlining, LICM/IVSR, if-conversion, CSE, `VEC_PLAN`), `--prove` trusted linear `K_CORE` kernel + tactics + CDCL/RUP SAT + Lean 4 CIC kernel/elaborator + `K_CORE` optimizer bridge + T1/T2/T3 soundness theorems, and `--dump-ir` tape disassembler |
+| **`30_backends/`** *(33 files)* | Shared: `native_bw_core.dew`, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `native_map.dew`, `native_raw.dew`, `native_ptr_emit.dew`, `byte_reduction.dew`, `plan_scalar.dew`, `native_tape.dew`, `native_debug.dew`, `native_debug_types.dew`, `elf.dew`, `proof_jit.dew`<br>`x86`: `x86*.dew` (6) · `aarch64`: `aarch64*.dew`, `native_aarch64.dew` (4) · `rv64`: `riscv64.dew`, `rv64*.dew`, `native_rv64.dew` (4) · `wasm`: `wasm_*.dew`, `js_abi.dew`, `scalar_wasm.dew` (5) | Unified `native_bw_core.dew` 4-phase backward emitters (x86-64, AArch64, RV64GC + Zba/Zbb + S-mode + RVV 1.0), thin `VEC_PLAN` emitters (AVX2/NEON/RVV 1.0/Wasm `v128`), Wasm optimizer with tail calls, 32-bit slot pointers & `VEC_IDIOM`/GEMM SIMD (`wasm_opt.dew`, `wasm_vec_emit.dew`), sandboxed W^X proof JIT (`proof_jit.dew`), register-clobber verifier, identical-tape folding (`elf.dew`), `.dew.debug` / ELF64 writers, and `wasm32-js` (`DEWJS01`) metadata |
 | **`40_driver/`** *(3 files)* | `module.dew`, `proof_driver.dew`, `main.dew` | Top-level compilation pipeline orchestration (`compile_module`), `--prove` verification scheduling (`proof_driver.dew`), and executable entry point & diagnostics (`main`) |
 
 ---
@@ -134,9 +134,9 @@ The legacy Goose Stage-0 bootstrap (`compiler/*.goose`) was retired after `v0.1.
 
 | Capability | Self-Hosted (`build/dewdrop-dew` via `./dew`) |
 | --- | --- |
-| **CLI style** | `dew [SUBCOMMAND] [OPTS] [SRC ...]` — 100% compiled Dew CLI (auto-discovers `dew.json` + stdlib modules; includes `dew cc` C99 driver; bare invocation compiles to stdout) |
-| **Frontends** | Native direct-to-SSA Dew frontend + direct-to-SSA C99 frontend (`dew cc`, streaming preprocessor `c_pp.dew`, 11 pure-Dew `libc_*` modules) |
-| **Formal verification (`--prove` / `--prove-strict`)** | First-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`), trusted linear `K_CORE` proof-tape kernel (`proof_check.dew`), gas-metered W^X proof JIT, strictly `K_CORE`-bound optimizer fact bridge (`proof_opt_bridge.dew`), and 363/363 full-repo `--prove-strict` self-verification |
+| **CLI style** | `dew [SUBCOMMAND] [OPTS] [SRC ...]` — 100% compiled Dew CLI (auto-discovers `dew.json` + Cargo + Lake + stdlib modules; includes `dew cc`, `dew lean`, `dew lake`, `dew prove`, and polyglot `dew test`; bare invocation compiles to stdout) |
+| **Frontends** | Six zero-AST direct-to-SSA frontends sharing `fe_*` & `FeCtVm`: **Dew**, **C99** (`dew cc`), **Rust** (`.rs` / `--cargo`, SSA-tape NLL borrow checker, top-500 crates.io), **Zig 0.17.1** (`.zig`, isolated allocators, 115/115 behavior + top-500 Zig libs), **Lean 4** (`dew lean`/`dew lake`, CIC kernel, tactics, `MetaM`/`Qq`, `.olean`), and **K1** (`.k1`, 84/84 `suite1` + 20/20 stdlib) |
+| **Formal verification (`--prove` / `--prove-strict`)** | First-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`), CBMC-style C99 `--prove-c-ub`, full native Lean 4 CIC prover, trusted linear `K_CORE` proof-tape kernel (`proof_check.dew`), gas-metered W^X proof JIT, strictly `K_CORE`-bound optimizer fact bridge (`proof_opt_bridge.dew`), and 426/426 full-repo `--prove-strict` self-verification |
 | **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC + Zba/Zbb default; `--rvv` for RVV 1.0; OpenSBI S-mode kernels), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), all with 4-ISA `VEC_PLAN` auto-vectorization |
 | **Function parameters** | Up to 32 parameters (stack spill + target-aware warning >6 x86-64 / >8 AArch64 & RV64) |
 | **Methods & namespaces** | Type-namespaced functions (`fn Type::name<t>(...) -> Ret`), first-parameter dot calls, and automatic `T` ↔ `&T` value/ref aliasing |
@@ -158,7 +158,12 @@ Run `just --list` for all recipes. Key verification gates:
 just pre-pr                         # CI-critical local meta-gate
 just check                          # Stdlib, feature flags, opaque/newtypes, methods, local, &T, and profile caps
 just check-c                        # Native C99 frontend (`dew cc`), streaming preprocessor & pure-Dew libc suite
-just check-formal-verify            # First-class `--prove` formal verification, proof-tape & optimizer fact bridge
+just check-rust                     # Native Rust frontend, SSA-tape NLL borrow checker, Cargo/FeCtVm & 6-lang interop
+just check-zig                      # Native Zig 0.17.1 frontend (4 targets, negative diagnostics, traps & Dew interop)
+just check-k1                       # Native K1 frontend conformance, runtime helpers & regressions
+just check-lean                     # Full native Lean 4 suite (45 stdlib/lean modules, 60-proof corpus, dew lake, interop)
+just check-dewir-parity             # 5-way DewIR parity (FeCtVm comptime + 4 ISAs)
+just check-formal-verify            # First-class `--prove` formal verification, proof-tape & 426/426 full-repo self-verification
 just check-verify-ir                # Opt-in SSA IR verifier (--verify-ir) & capacity guards
 just check-vec-loop-plan            # Mid-end VEC_PLAN IR, TargetProfile gating & 4-ISA parity
 just check-backend-isolation        # Cross-backend isolation boundaries in self_host/
