@@ -58,22 +58,22 @@ Ratios use per-call medians over cases where both languages produced matching ch
 
 | Suite | C Build / Size | Rust Build / Size | Zig Build / Size | Goose Build / Size | Faun Build / Size | Blood Build / Size | UltraLang Build / Size | Dewdrop Build / Size | Dewdrop C Build / Size |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `01_float_sci` | 432 ms / 66.6 KiB | 2975 ms / 466.6 KiB | 648 ms / 85.7 KiB | 1501 ms / 74.9 KiB | 305 ms / 80.7 KiB | 733 ms / 197.6 KiB | 16 ms / 114.2 KiB | 647 ms / 484.1 KiB | 417 ms / 600.7 KiB |
-| `02_int_crypto` | 464 ms / 66.6 KiB | 2356 ms / 451.3 KiB | 639 ms / 86.7 KiB | 530 ms / 74.5 KiB | 319 ms / 96.8 KiB | 476 ms / 197.6 KiB | 16 ms / 114.0 KiB | 379 ms / 467.7 KiB | 428 ms / 600.5 KiB |
-| `03_parsing_codecs` | 384 ms / 67.5 KiB | 2387 ms / 452.0 KiB | 1418 ms / 119.9 KiB | 529 ms / 91.5 KiB | 254 ms / 96.8 KiB | 486 ms / 213.7 KiB | 8 ms / 65.5 KiB | 399 ms / 516.5 KiB | 439 ms / 601.0 KiB |
-| `04_sorting_search` | 344 ms / 51.2 KiB | 2293 ms / 453.4 KiB | 920 ms / 87.8 KiB | 549 ms / 75.6 KiB | 169 ms / 80.7 KiB | 581 ms / 246.2 KiB | 6 ms / 65.8 KiB | 441 ms / 598.3 KiB | 420 ms / 584.8 KiB |
-| `05_graphs` | 176 ms / 51.0 KiB | 2150 ms / 435.6 KiB | 793 ms / 118.8 KiB | 586 ms / 74.5 KiB | 164 ms / 80.7 KiB | 516 ms / 213.7 KiB | 7 ms / 49.3 KiB | 410 ms / 532.9 KiB | 419 ms / 584.4 KiB |
-| `06_stdlib_collections` | 423 ms / 67.6 KiB | 2598 ms / 470.8 KiB | 884 ms / 88.8 KiB | 566 ms / 91.3 KiB | 270 ms / 129.1 KiB | 526 ms / 229.3 KiB | 7 ms / 65.7 KiB | 403 ms / 516.9 KiB | 443 ms / 601.0 KiB |
-| `07_numerical_linalg` | 424 ms / 51.0 KiB | 2237 ms / 434.2 KiB | 559 ms / 86.6 KiB | 577 ms / 74.2 KiB | 195 ms / 64.6 KiB | 468 ms / 197.5 KiB | 12 ms / 81.7 KiB | 371 ms / 467.7 KiB | 423 ms / 584.5 KiB |
-| `08_codecs_hashing` | 318 ms / 50.4 KiB | 2189 ms / 434.8 KiB | 496 ms / 69.5 KiB | 514 ms / 74.4 KiB | 163 ms / 64.6 KiB | 470 ms / 197.5 KiB | 5 ms / 49.3 KiB | 377 ms / 467.8 KiB | 417 ms / 584.5 KiB |
-| `09_dp_search` | 359 ms / 51.3 KiB | 2179 ms / 434.3 KiB | 528 ms / 86.8 KiB | 544 ms / 74.2 KiB | 190 ms / 80.7 KiB | 469 ms / 197.6 KiB | 6 ms / 49.4 KiB | 369 ms / 467.8 KiB | 423 ms / 584.6 KiB |
-| `10_text_encoding` | 211 ms / 52.0 KiB | 2335 ms / 450.9 KiB | 646 ms / 90.0 KiB | 983 ms / 91.4 KiB | 219 ms / 80.7 KiB | 476 ms / 213.7 KiB | 7 ms / 65.7 KiB | 385 ms / 500.3 KiB | 418 ms / 601.6 KiB |
-| `11_geometry_spatial` | 390 ms / 51.9 KiB | 2298 ms / 451.8 KiB | 8232 ms / 404.2 KiB | 767 ms / 91.2 KiB | 216 ms / 80.7 KiB | 481 ms / 213.7 KiB | 7 ms / 65.7 KiB | 413 ms / 565.4 KiB | 428 ms / 585.4 KiB |
-| `12_math_sim` | 395 ms / 67.6 KiB | 2310 ms / 450.3 KiB | 721 ms / 87.0 KiB | 437 ms / 74.5 KiB | 217 ms / 80.7 KiB | 471 ms / 197.5 KiB | 15 ms / 97.9 KiB | 378 ms / 467.7 KiB | 421 ms / 601.0 KiB |
-| `13_automata_sat` | 264 ms / 67.8 KiB | 2312 ms / 450.9 KiB | 559 ms / 87.9 KiB | 924 ms / 90.6 KiB | 333 ms / 129.1 KiB | 492 ms / 213.8 KiB | 8 ms / 65.6 KiB | 387 ms / 500.1 KiB | 426 ms / 601.2 KiB |
-| `14_image_halide` | 633 ms / 67.8 KiB | 2534 ms / 451.2 KiB | 662 ms / 87.1 KiB | 852 ms / 91.3 KiB | 413 ms / 129.1 KiB | 497 ms / 229.8 KiB | 16 ms / 114.5 KiB | 398 ms / 516.2 KiB | 430 ms / 601.6 KiB |
-| `15_crypto_combinatorics` | 503 ms / 67.3 KiB | 2347 ms / 451.3 KiB | 949 ms / 103.6 KiB | 876 ms / 90.7 KiB | 401 ms / 129.1 KiB | 496 ms / 213.8 KiB | 17 ms / 114.2 KiB | 401 ms / 516.1 KiB | 430 ms / 601.1 KiB |
-| `16_runtime_dispatch` | 507 ms / 68.4 KiB | 2519 ms / 453.6 KiB | 916 ms / 103.6 KiB | 1623 ms / 107.5 KiB | 352 ms / 129.1 KiB | 502 ms / 213.8 KiB | 18 ms / 130.8 KiB | 403 ms / 580.8 KiB | 438 ms / 602.0 KiB |
+| `01_float_sci` | 432 ms / 66.6 KiB | 2975 ms / 466.6 KiB | 648 ms / 85.7 KiB | 1501 ms / 74.9 KiB | 305 ms / 80.7 KiB | 1315 ms / 214.3 KiB | 16 ms / 114.2 KiB | 647 ms / 484.1 KiB | 417 ms / 600.7 KiB |
+| `02_int_crypto` | 464 ms / 66.6 KiB | 2356 ms / 451.3 KiB | 639 ms / 86.7 KiB | 530 ms / 74.5 KiB | 319 ms / 96.8 KiB | 708 ms / 214.4 KiB | 16 ms / 114.0 KiB | 379 ms / 467.7 KiB | 428 ms / 600.5 KiB |
+| `03_parsing_codecs` | 384 ms / 67.5 KiB | 2387 ms / 452.0 KiB | 1418 ms / 119.9 KiB | 529 ms / 91.5 KiB | 254 ms / 96.8 KiB | 869 ms / 230.5 KiB | 8 ms / 65.5 KiB | 399 ms / 516.5 KiB | 439 ms / 601.0 KiB |
+| `04_sorting_search` | 344 ms / 51.2 KiB | 2293 ms / 453.4 KiB | 920 ms / 87.8 KiB | 549 ms / 75.6 KiB | 169 ms / 80.7 KiB | 893 ms / 262.9 KiB | 6 ms / 65.8 KiB | 441 ms / 598.3 KiB | 420 ms / 584.8 KiB |
+| `05_graphs` | 176 ms / 51.0 KiB | 2150 ms / 435.6 KiB | 793 ms / 118.8 KiB | 586 ms / 74.5 KiB | 164 ms / 80.7 KiB | 798 ms / 214.3 KiB | 7 ms / 49.3 KiB | 410 ms / 532.9 KiB | 419 ms / 584.4 KiB |
+| `06_stdlib_collections` | 423 ms / 67.6 KiB | 2598 ms / 470.8 KiB | 884 ms / 88.8 KiB | 566 ms / 91.3 KiB | 270 ms / 129.1 KiB | 938 ms / 262.9 KiB | 7 ms / 65.7 KiB | 403 ms / 516.9 KiB | 443 ms / 601.0 KiB |
+| `07_numerical_linalg` | 424 ms / 51.0 KiB | 2237 ms / 434.2 KiB | 559 ms / 86.6 KiB | 577 ms / 74.2 KiB | 195 ms / 64.6 KiB | 679 ms / 214.3 KiB | 12 ms / 81.7 KiB | 371 ms / 467.7 KiB | 423 ms / 584.5 KiB |
+| `08_codecs_hashing` | 318 ms / 50.4 KiB | 2189 ms / 434.8 KiB | 496 ms / 69.5 KiB | 514 ms / 74.4 KiB | 163 ms / 64.6 KiB | 609 ms / 214.3 KiB | 5 ms / 49.3 KiB | 377 ms / 467.8 KiB | 417 ms / 584.5 KiB |
+| `09_dp_search` | 359 ms / 51.3 KiB | 2179 ms / 434.3 KiB | 528 ms / 86.8 KiB | 544 ms / 74.2 KiB | 190 ms / 80.7 KiB | 613 ms / 214.4 KiB | 6 ms / 49.4 KiB | 369 ms / 467.8 KiB | 423 ms / 584.6 KiB |
+| `10_text_encoding` | 211 ms / 52.0 KiB | 2335 ms / 450.9 KiB | 646 ms / 90.0 KiB | 983 ms / 91.4 KiB | 219 ms / 80.7 KiB | 875 ms / 230.5 KiB | 7 ms / 65.7 KiB | 385 ms / 500.3 KiB | 418 ms / 601.6 KiB |
+| `11_geometry_spatial` | 390 ms / 51.9 KiB | 2298 ms / 451.8 KiB | 8232 ms / 404.2 KiB | 767 ms / 91.2 KiB | 216 ms / 80.7 KiB | 850 ms / 230.5 KiB | 7 ms / 65.7 KiB | 413 ms / 565.4 KiB | 428 ms / 585.4 KiB |
+| `12_math_sim` | 395 ms / 67.6 KiB | 2310 ms / 450.3 KiB | 721 ms / 87.0 KiB | 437 ms / 74.5 KiB | 217 ms / 80.7 KiB | 724 ms / 214.3 KiB | 15 ms / 97.9 KiB | 378 ms / 467.7 KiB | 421 ms / 601.0 KiB |
+| `13_automata_sat` | 264 ms / 67.8 KiB | 2312 ms / 450.9 KiB | 559 ms / 87.9 KiB | 924 ms / 90.6 KiB | 333 ms / 129.1 KiB | 824 ms / 230.6 KiB | 8 ms / 65.6 KiB | 387 ms / 500.1 KiB | 426 ms / 601.2 KiB |
+| `14_image_halide` | 633 ms / 67.8 KiB | 2534 ms / 451.2 KiB | 662 ms / 87.1 KiB | 852 ms / 91.3 KiB | 413 ms / 129.1 KiB | 1121 ms / 246.6 KiB | 16 ms / 114.5 KiB | 398 ms / 516.2 KiB | 430 ms / 601.6 KiB |
+| `15_crypto_combinatorics` | 503 ms / 67.3 KiB | 2347 ms / 451.3 KiB | 949 ms / 103.6 KiB | 876 ms / 90.7 KiB | 401 ms / 129.1 KiB | 1182 ms / 230.6 KiB | 17 ms / 114.2 KiB | 401 ms / 516.1 KiB | 430 ms / 601.1 KiB |
+| `16_runtime_dispatch` | 507 ms / 68.4 KiB | 2519 ms / 453.6 KiB | 916 ms / 103.6 KiB | 1623 ms / 107.5 KiB | 352 ms / 129.1 KiB | 932 ms / 230.6 KiB | 18 ms / 130.8 KiB | 403 ms / 580.8 KiB | 438 ms / 602.0 KiB |
 
 ## Floating-Point & Scientific Computing (`01_float_sci`)
 
