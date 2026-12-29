@@ -1973,7 +1973,40 @@ def main():
         rt_res = subprocess.run(dewlink_command("linux-x86_64", rt_obj, work / "custom_rt", "--compiler", str(Path(args.compiler).resolve())),
                                 cwd=work, capture_output=True, text=True, timeout=30)
         assert rt_res.returncode != 0 and "unresolved native extern namespace" in rt_res.stderr, (rt_res.returncode, rt_res.stderr)
-        print("  [ok] Wave 3D regression checks passed (#57, #61 via dewbug)")
+
+        # CLI flag regression checks: --help / -h / --version / unknown option must exit
+        # immediately without blocking on stdin (even when stdin is kept open).
+        dewbug_bin = ROOT / "build" / "dewbug"
+        if dewbug_bin.exists():
+            def _run_open_stdin(cli_args: list[str]) -> tuple[int, str, str]:
+                p = subprocess.Popen(
+                    [str(dewbug_bin), *cli_args],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    rc = p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    raise AssertionError(f"dewbug {' '.join(cli_args)} hung waiting on open stdin")
+                finally:
+                    if p.stdin:
+                        p.stdin.close()
+                out = p.stdout.read() if p.stdout else ""
+                err = p.stderr.read() if p.stderr else ""
+                return rc, out, err
+
+            for flag in ("--help", "-h"):
+                rc, out, err = _run_open_stdin([flag])
+                assert rc == 0 and "Usage:" in out and "--stdio" in out, (flag, rc, out, err)
+            rc, out, err = _run_open_stdin(["--version"])
+            assert rc == 0 and "dewbug" in out, (rc, out, err)
+            rc, out, err = _run_open_stdin(["--definitely-invalid-flag"])
+            assert rc == 2 and "unknown option" in err, (rc, out, err)
+        print("  [ok] Wave 3D regression checks passed (#57, #61 via dewbug, CLI --help/--version)")
 
     print("100% self-hosted dewbug verification PASSED.")
 
