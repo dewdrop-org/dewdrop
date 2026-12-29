@@ -56,9 +56,12 @@ _rv64_halt:
 
 .section .text,"ax",@progbits
 
-/* Direct-mode S-mode trap vector: saves all 16 caller-saved GPRs + sstatus
- * into a 144-byte (16-byte aligned) frame, calls k_trap_handler(scause, sepc, stval)
- * which returns the resume sepc in a0, restores state, and executes sret.
+/* Direct-mode S-mode trap vector (S-mode-only kernel invariant: traps are taken
+ * directly on the current kernel `sp` without a U-mode `sscratch` stack switch).
+ * Saves all 16 caller-saved GPRs + sstatus + s0 into a 144-byte (16-byte aligned)
+ * frame, and when sstatus.FS != 0 (bits 14:13) also saves caller-saved LP64D FP
+ * regs (ft0..ft11, fa0..fa7) + fcsr into an additional 176-byte (16-byte aligned)
+ * frame. Calls k_trap_handler(scause, sepc, stval), restores state, and executes sret.
  */
 .balign 4
 .globl _rv64_trap_entry
@@ -82,13 +85,71 @@ _rv64_trap_entry:
     sd      t6,  120(sp)
     csrr    t0, sstatus
     sd      t0,  128(sp)
+    sd      s0,  136(sp)
+
+    /* If sstatus.FS (bits 14:13, mask 0x6000) != 0, save LP64D caller-saved FP regs + fcsr. */
+    li      t1, 0x6000
+    and     s0, t0, t1
+    beqz    s0, .Ltrap_no_fp_save
+    addi    sp, sp, -176
+    fsd     ft0,    0(sp)
+    fsd     ft1,    8(sp)
+    fsd     ft2,   16(sp)
+    fsd     ft3,   24(sp)
+    fsd     ft4,   32(sp)
+    fsd     ft5,   40(sp)
+    fsd     ft6,   48(sp)
+    fsd     ft7,   56(sp)
+    fsd     fa0,   64(sp)
+    fsd     fa1,   72(sp)
+    fsd     fa2,   80(sp)
+    fsd     fa3,   88(sp)
+    fsd     fa4,   96(sp)
+    fsd     fa5,  104(sp)
+    fsd     fa6,  112(sp)
+    fsd     fa7,  120(sp)
+    fsd     ft8,  128(sp)
+    fsd     ft9,  136(sp)
+    fsd     ft10, 144(sp)
+    fsd     ft11, 152(sp)
+    frcsr   t1
+    sd      t1,   160(sp)
+.Ltrap_no_fp_save:
 
     csrr    a0, scause
     csrr    a1, sepc
     csrr    a2, stval
     call    k_trap_handler
 
-    /* Restore sstatus (with SIE=0 from trap entry) before writing sepc. */
+    /* Restore caller-saved FP state if it was saved on entry. */
+    beqz    s0, .Ltrap_no_fp_restore
+    ld      t1,   160(sp)
+    fscsr   t1
+    fld     ft0,    0(sp)
+    fld     ft1,    8(sp)
+    fld     ft2,   16(sp)
+    fld     ft3,   24(sp)
+    fld     ft4,   32(sp)
+    fld     ft5,   40(sp)
+    fld     ft6,   48(sp)
+    fld     ft7,   56(sp)
+    fld     fa0,   64(sp)
+    fld     fa1,   72(sp)
+    fld     fa2,   80(sp)
+    fld     fa3,   88(sp)
+    fld     fa4,   96(sp)
+    fld     fa5,  104(sp)
+    fld     fa6,  112(sp)
+    fld     fa7,  120(sp)
+    fld     ft8,  128(sp)
+    fld     ft9,  136(sp)
+    fld     ft10, 144(sp)
+    fld     ft11, 152(sp)
+    addi    sp, sp, 176
+.Ltrap_no_fp_restore:
+
+    /* Restore s0 and sstatus (with SIE=0 from trap entry) before writing sepc. */
+    ld      s0,  136(sp)
     ld      t0,  128(sp)
     csrw    sstatus, t0
     csrw    sepc, a0
