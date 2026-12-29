@@ -6,7 +6,7 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
-## [0.8.0] — Unreleased
+## [0.8.0] — 2026-12-29
 
 Major polyglot compiler architecture, native Rust & Zig 0.17.1 & full Lean 4 & K1 frontends, complete `InstructionTape` migration, Rocq 9.3.0 formal benchmarks, and compiler/Wasm/prover performance & hardening release.
 
@@ -31,8 +31,10 @@ Major polyglot compiler architecture, native Rust & Zig 0.17.1 & full Lean 4 & K
 - **General improvement, hardening & performance sweep (`#266`)**:
   - Landed **100+ verified bug fixes** across all layers (schema, Dew/C99/Rust/Zig/K1/Lean frontends, CIC/prover, mid-end/borrow checker, all 4 backends + 9 new register-clobber detector fault classes totaling 104 cases, runtime, stdlib, tooling, and `dewbug`) while keeping **426/426 `.dew` files** (140 `self_host/`, 88 `runtime/`, 90 `stdlib/`, 78 `tooling/`, 16 `dewbug/`, 14 `scripts/dew/`) 100% self-verified under `--prove-strict` with zero `assume`s.
   - Achieved **-28% compile peak RSS** (worker/driver memory cuts, free-span recycling, chunked `return_facts`, O(1) indices, identical-tape folding), **2.3× faster `--prove-strict` proofs**, and **1.53× faster Wasm32** (Wasm32 tail calls, `VEC_IDIOM`/prefix-scan/2x-GEMM SIMD emitters, 32-bit slot pointers, `v3_inline` for Wasm32, curated `wasm-opt` release passes).
-- **Documentation, website & fast PR CI overhaul**:
+- **Documentation, website, benchmarks, RV64GC SWAR & fast PR CI overhaul (`#267`)**:
   - Added dedicated frontend guides ([`docs/rust.md`](docs/rust.md), [`docs/zig.md`](docs/zig.md), [`docs/k1.md`](docs/k1.md)), refreshed all repository docs and the `dewdrop.sh` website for the 6-language v0.8.0 compiler, and streamlined PR CI by decoupling `build` from cross-platform staging, cutting redundant `5×` full self-rebuild sampling and double `language-service` rebuilds, parallelizing verification suites, and scoping slow cross-OS runners to `master`/nightly/release.
+  - Upgraded Blood to `v0.0.26` across native FFI, formal, algorithmic, and CLI suites; brought `dew_rs`, `dew_zig`, and `dew_k1` to full 16/16 benchmark parity (`131/131` exact checksums) and published fresh multi-platform benchmarks (`x86_64`, Apple M1 `macos-aarch64`, VisionFive 2 `riscv64`).
+  - Added non-RVV RV64GC SWAR/scalar explicit SIMD fallback, 128-bit target Zig wide-vector lowering, RV64 8-byte/4-byte runtime alignment prologs + 4B→8B SWAR `ds_hex_encode`, 64-bit aligned SWAR `OP_BYTES_REDUCE_*` / `VPK_SKIP_SCAN` / U8 `VPK_MAP_DAG` RV64GC backend fast paths, and non-blocking `dewbug --help`/`--version` CLI handling.
 
 ---
 
