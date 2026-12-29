@@ -147,8 +147,10 @@ const LTC_HDR_FLAGS: U32 = 11u32
 const LTC_HDR_EXTRA_BASE: U32 = 12u32
 const LTC_HDR_MEMO_BASE: U32 = 13u32
 const LTC_HDR_MEMO_EPOCH: U32 = 14u32
-const LTC_HDR_RESERVED: U32 = 15u32
+const LTC_HDR_METH_IDX: U32 = 15u32
 const LTC_HDR_WORDS: U32 = 16u32
+const LTC_METH_IDX_BUCKETS: U32 = 128u32
+const LTC_METH_IDX_MASK: U32 = 127u32
 
 // Instance extra table (`LTC_MAX_INSTANCES = 256`, stride 4 words, 1-based `inst_id`):
 //   [target_ty2, out_ty, cond_cls2, flags2]
@@ -391,7 +393,7 @@ fn ltc_ensure_header(module: Words) -> U32 {
     module[hdr + LTC_HDR_EXTRA_BASE] = extra_base;
     module[hdr + LTC_HDR_MEMO_BASE] = memo_base;
     module[hdr + LTC_HDR_MEMO_EPOCH] = 1u32;
-    module[hdr + LTC_HDR_RESERVED] = 0u32;
+    module[hdr + LTC_HDR_METH_IDX] = 0u32;
 
     module[lbase + LS_TC_HEADER] = hdr;
     prove module[lbase + LS_TC_HEADER] == hdr
@@ -725,6 +727,21 @@ local fn ltc_alloc_class(
     cid
 }
 
+local fn ltc_method_hash_bucket(mname_span: U64) -> U32 {
+    returns(b => b <= LTC_METH_IDX_MASK)
+    let ms = u32_low(mname_span);
+    let me = u32_high(mname_span);
+    let tag = if ms == 0u32 { me } else { ltc_builtin_method_tag(mname_span) };
+    let h = if tag != LTC_BIMETH_NONE {
+        (tag * 2654435761u32) >> 25u32
+    } else {
+        fe_span_hash(ms, me)
+    };
+    let b = h & LTC_METH_IDX_MASK;
+    prove b <= LTC_METH_IDX_MASK
+    b
+}
+
 local fn ltc_add_class_method(
     module: Words,
     hdr: U32,
@@ -755,6 +772,20 @@ local fn ltc_add_class_method(
     module[coff + LTC_CLS_METH_HEAD] = mid;
     module[coff + LTC_CLS_METH_CNT] = module[coff + LTC_CLS_METH_CNT] + 1u32;
     module[hdr + LTC_HDR_METH_CNT] = mid;
+    // Record `(mid, cls_id)` in 128-bucket method-name index for O(1) unqualified dispatch
+    var midx = module[hdr + LTC_HDR_METH_IDX];
+    if midx == 0u32 {
+        midx = module.length;
+        let _ = append_zero_words(module, LTC_METH_IDX_BUCKETS);
+        module[hdr + LTC_HDR_METH_IDX] = midx;
+    }
+    let mb = ltc_method_hash_bucket(mname_span);
+    if midx + mb < module.length {
+        let mnode = module.length;
+        module.push(module[midx + mb]);
+        module.push(mid);
+        module[midx + mb] = mnode;
+    }
     mid
 }
 
@@ -834,6 +865,28 @@ fn ltc_is_class_method(module: Words, name_span: U64) -> Bool {
         if cid != 0u32 {
             let mspan = u32_pair(dot + 1u32, ne);
             return ltc_find_class_method(module, hdr, cid, mspan) != 0u32;
+        }
+        return false;
+    }
+    let midx = module[hdr + LTC_HDR_METH_IDX];
+    if midx != 0u32 && midx + LTC_METH_IDX_BUCKETS <= module.length {
+        let mb = ltc_method_hash_bucket(name_span);
+        let meth_base = module[hdr + LTC_HDR_METH_BASE];
+        var mnode = module[midx + mb];
+        var steps = 0u32;
+        while mnode != 0u32 && steps < LTC_MAX_METHODS {
+            invariant steps <= LTC_MAX_METHODS
+            decreases LTC_MAX_METHODS - steps
+            steps = steps + 1u32;
+            if mnode + 2u32 > module.length { break; }
+            let mid = module[mnode + 1u32];
+            mnode = module[mnode];
+            if mid != 0u32 && mid <= LTC_MAX_METHODS {
+                let moff = ltc_meth_off(meth_base, mid);
+                if ltc_method_name_matches(module[moff + LTC_METH_NAME_S], module[moff + LTC_METH_NAME_E], name_span) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -1222,18 +1275,6 @@ local fn ltc_instantiate_method_sig_multi(
         }
     }
     if ret_ty != 0u32 { ret_ty } else { fallback_ty }
-}
-
-local fn ltc_instantiate_method_sig(
-    sig_span: U64,
-    tparam_span: U64,
-    target_ty: U32,
-    module: Words,
-    out_params: Words
-) -> U32 {
-    let t_arr: Array<U32> = [target_ty];
-    prove LTC_MAX_PARAMS == 32u32
-    ltc_instantiate_method_sig_multi(sig_span, tparam_span, &t_arr, module, out_params)
 }
 
 // Populate default parameter & return types for built-in classes (single & multi-param)
@@ -3081,8 +3122,50 @@ fn ltc_resolve_method_call(module: Words, name_span: U64, arg_ty: U32) -> U32 {
         return 0u32;
     }
 
-    // 2. Unqualified call `m` — search all classes declaring `m`, picking highest-priority instance
+    // 2. Unqualified call `m` — probe 128-bucket method-name index directly, picking highest-priority instance
     let inst_base = module[hdr + LTC_HDR_INST_BASE];
+    let midx = module[hdr + LTC_HDR_METH_IDX];
+    if midx != 0u32 && midx + LTC_METH_IDX_BUCKETS <= module.length {
+        let mb = ltc_method_hash_bucket(name_span);
+        let meth_base = module[hdr + LTC_HDR_METH_BASE];
+        var best_fn = 0u32;
+        var best_prio = 0u32;
+        var seen_cls = 0u64;
+        var mnode = module[midx + mb];
+        var steps = 0u32;
+        while mnode != 0u32 && steps < LTC_MAX_METHODS {
+            invariant steps <= LTC_MAX_METHODS
+            decreases LTC_MAX_METHODS - steps
+            steps = steps + 1u32;
+            if mnode + 2u32 > module.length { break; }
+            let mid = module[mnode + 1u32];
+            mnode = module[mnode];
+            if mid == 0u32 || mid > LTC_MAX_METHODS { continue; }
+            let moff = ltc_meth_off(meth_base, mid);
+            let cid = module[moff + LTC_METH_CLS_ID];
+            if cid == 0u32 || cid > LTC_MAX_CLASSES { continue; }
+            if ltc_is_visited(seen_cls, cid) { continue; }
+            if !ltc_method_name_matches(module[moff + LTC_METH_NAME_S], module[moff + LTC_METH_NAME_E], name_span) {
+                continue;
+            }
+            seen_cls = seen_cls | ltc_cls_bit(cid);
+            let res = ltc_resolve_in_class_chain(module, hdr, cid, name_span, arg_ty);
+            let frow = u32_low(res);
+            if frow != 0u32 {
+                let inst_id = u32_high(res);
+                let prio = if inst_id != 0u32 && inst_id <= LTC_MAX_INSTANCES {
+                    module[ltc_inst_off(inst_base, inst_id) + LTC_INST_PRIO]
+                } else {
+                    LTC_DEFAULT_PRIO
+                };
+                if best_fn == 0u32 || ltc_prio_beats(prio, best_prio) {
+                    best_fn = frow;
+                    best_prio = prio;
+                }
+            }
+        }
+        return ltc_ensure_fn_evaluated(module, best_fn);
+    }
     let cls_cnt = module[hdr + LTC_HDR_CLS_CNT];
     let cap = if cls_cnt < LTC_MAX_CLASSES { cls_cnt } else { LTC_MAX_CLASSES };
     var best_fn = 0u32;
@@ -3322,28 +3405,6 @@ fn ltc_resolve_of_nat(module: Words, target_ty: U32) -> U32 {
 }
 
 // Look up a direct registered `Coe from_ty to_ty` conversion `fn_row` (`0u32` if none).
-fn ltc_lookup_coercion(module: Words, from_ty: U32, to_ty: U32) -> U32 {
-    if from_ty == 0u32 || to_ty == 0u32 || from_ty == to_ty { return 0u32; }
-    let hdr = ltc_header_of(module);
-    if hdr == 0u32 { return 0u32; }
-    let coe_base = module[hdr + LTC_HDR_COE_BASE];
-    let coe_cnt = module[hdr + LTC_HDR_COE_CNT];
-    let ccap = if coe_cnt < LTC_MAX_COES { coe_cnt } else { LTC_MAX_COES };
-    var idx = 0u32;
-    while idx < ccap {
-        invariant idx <= ccap
-        decreases ccap - idx
-        let coff = ltc_coe_off(coe_base, idx);
-        if module[coff + LTC_COE_KIND] == LTC_COE_VAL &&
-            module[coff + LTC_COE_FROM_TY] == from_ty &&
-            module[coff + LTC_COE_TO_TY] == to_ty {
-            return ltc_ensure_fn_evaluated(module, module[coff + LTC_COE_FN_ROW]);
-        }
-        idx = idx + 1u32;
-    }
-    0u32
-}
-
 local fn ltc_has_u32(arr: Words, val: U32) -> Bool {
     let n = arr.length;
     var i = 0u32;
@@ -3449,6 +3510,7 @@ fn ltc_lookup_coe_fun(module: Words, from_ty: U32) -> U32 {
 
 // Check whether executable `fn_row` has a parameter/return type pair covered by a
 // registered `Coe` chain or a parameter covered by a registered `CoeFun`.
+#locality("cold")
 fn ltc_fn_uses_coe(module: Words, fn_row: U32) -> Bool {
     prove LTC_MAX_COES == 64u32
     if fn_row == 0u32 || fn_row + MOD_FN_STRIDE > module.length { return false; }
@@ -3541,7 +3603,7 @@ proof "lean_tc monomorphized synthesis invariants" {
     prove ltc_depth_ok(0u32) && ltc_depth_ok(31u32) && !ltc_depth_ok(32u32) && !ltc_depth_ok(64u32)
 
     // 2. Table stride arithmetic & exact capacity sizing
-    prove LTC_HDR_RESERVED + 1u32 == LTC_HDR_WORDS
+    prove LTC_HDR_METH_IDX + 1u32 == LTC_HDR_WORDS
     prove LTC_XINST_FLAGS2 + 1u32 == LTC_XINST_STRIDE
     prove LTC_MAX_INSTANCES * LTC_XINST_STRIDE == LTC_XINST_TABLE_WORDS
     prove LTC_MEMO_SLOTS * LTC_MEMO_STRIDE == LTC_MEMO_TABLE_WORDS

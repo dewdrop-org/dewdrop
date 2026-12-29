@@ -38,11 +38,10 @@ local fn x86_sched_restore_item(tape: &InstructionTape, id: U32, saved: Words, s
 }
 
 fn x86_schedule_enabled(tape: &InstructionTape, target: U32, module: Words) -> Bool {
-    let arch = target & TARGET_ARCH_MASK;
-    if arch == 0 { return false; }
-    prove arch != 0u32;
-    (target & PLAN_TARGET_FAST_X86_BIT) == 0 &&
-        !tape.is_debug_preserved() && (module[module_info(module) + 43] & 4) == 0
+    let fast = target & PLAN_TARGET_FAST_X86_BIT;
+    if fast != 0u32 { return false; }
+    prove fast == 0u32;
+    !tape.is_debug_preserved() && (module[module_info(module) + 43] & 4) == 0
 }
 
 // Distance for the 16-row forwarding budget.
@@ -242,9 +241,11 @@ struct X86SchedDp {
     sizes: Words;
     best: Words;
     choice: Words;
+    min_peak: U32;
 }
 
 fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words, positions: Words, dp: X86SchedDp) -> Bool {
+    let min_peak = dp.min_peak;
     if n == 0 { return false; }
     if n > 14 { return false; }
     prove n >= 1u32 && n <= 14u32;
@@ -295,7 +296,8 @@ fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words,
         original = x86_schedule_cost(original, x86_schedule_pressure(&values, (2u32 << i) - 1));
         i = i + 1;
     }
-    if original >> 16 < 6 { return false; }
+    let orig_peak = original >> 16;
+    if orig_peak < min_peak { return false; }
 
     // Precompute O(1) incremental live-count transitions per instruction:
     //   def_live[i] = 1 iff instruction i defines a value with at least one use.
@@ -330,9 +332,64 @@ fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words,
         i = i + 1;
     }
 
-    // Optimize area at the smallest feasible peak. A single lexicographic
-    // best prefix per subset would be unsound: a later peak can hide an
-    // earlier peak difference while its accumulated area still matters.
+    let base_in = x86_schedule_pressure(&values, 0);
+    // Fast O(n^2) greedy min-live pre-filter: if greedy already brings peak below `min_peak`
+    // (or achieves the trivial lower bound `base_in`) and beats `original`, apply directly without 2^n DP.
+    let greedy_ord: Array<U32> = [];
+    var g_mask = 0u32;
+    var g_live = base_in;
+    var g_cost = 0u32;
+    var g_step = 0u32;
+    while g_step < n {
+        invariant g_step <= n
+        decreases n - g_step
+        var pick = n;
+        var pick_live = U32_MAX;
+        var gi = 0u32;
+        while gi < n {
+            let gbit = 1u32 << gi;
+            if (g_mask & gbit) == 0u32 && (g_mask & deps[gi]) == deps[gi] {
+                var lv = g_live + def_live[gi];
+                let k1 = kill1[gi];
+                if k1 != U32_MAX && (g_mask & k1) == k1 { lv = lv - 1u32; }
+                let k2 = kill2[gi];
+                if k2 != U32_MAX && (g_mask & k2) == k2 { lv = lv - 1u32; }
+                if lv < pick_live {
+                    pick_live = lv;
+                    pick = gi;
+                }
+            }
+            gi = gi + 1u32;
+        }
+        if pick >= n { break; }
+        greedy_ord.push(pick);
+        g_mask = g_mask | (1u32 << pick);
+        g_live = pick_live;
+        g_cost = x86_schedule_cost(g_cost, g_live);
+        g_step = g_step + 1u32;
+    }
+    if greedy_ord.length == n && g_cost < original && ((g_cost >> 16) < min_peak || (g_cost >> 16) <= base_in) {
+        if positions.length == 0 {
+            var row = 0u32;
+            while row < tlen { positions.push(row); row = row + 1u32; }
+        }
+        let saved: Array<U32> = [];
+        append_zero_words(&saved, n << 3);
+        i = 0;
+        while i < n { x86_sched_save_item(&saved, i, tape, rows[i]); i = i + 1; }
+        i = 0;
+        while i < n {
+            let src = greedy_ord[i];
+            positions[rows[src]] = rows[i];
+            x86_sched_restore_item(tape, rows[i], &saved, src);
+            i = i + 1;
+        }
+        return true;
+    }
+
+    // Optimize peak in Pass 1 (recording `choice` on every peak improvement).
+    // When Pass 1 strictly reduces peak below `orig_peak`, reconstruct directly from Pass 1
+    // instead of running a second O(n * 2^n) area pass.
     let sizes = dp.sizes;
     let best = dp.best;
     let choice = dp.choice;
@@ -343,7 +400,7 @@ fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words,
         append_zero_words(best, grow);
         append_zero_words(choice, grow);
     }
-    sizes[0] = 1 + x86_schedule_pressure(&values, 0);
+    sizes[0] = 1 + base_in;
     best[0] = 0u32;
     var mask = 1u32;
     while mask <= full {
@@ -355,6 +412,7 @@ fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words,
     while mask < full {
         if best[mask] != U32_MAX {
             let base_live = sizes[mask] - 1;
+            let b_m = best[mask];
             i = 0;
             while i < n {
                 let bit = 1u32 << i;
@@ -369,8 +427,8 @@ fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words,
                         sizes[to] = 1 + lv;
                     }
                     let live = sizes[to] - 1;
-                    let peak = if best[mask] > live { best[mask] } else { live };
-                    if peak < best[to] { best[to] = peak; }
+                    let peak = if b_m > live { b_m } else { live };
+                    if peak < best[to] { best[to] = peak; choice[to] = i; }
                 }
                 i = i + 1;
             }
@@ -378,25 +436,45 @@ fn x86_schedule_region(tape: &InstructionTape, rows: Words, n: U32, last: Words,
         mask = mask + 1;
     }
     let peak = best[full];
-    mask = 1;
-    while mask <= full { best[mask] = U32_MAX; mask = mask + 1; }
-    mask = 0;
-    while mask < full {
-        if best[mask] != U32_MAX {
+    if peak >= orig_peak {
+        if greedy_ord.length == n && g_cost < original {
+            if positions.length == 0 {
+                var row = 0u32;
+                while row < tlen { positions.push(row); row = row + 1u32; }
+            }
+            let saved: Array<U32> = [];
+            append_zero_words(&saved, n << 3);
+            i = 0;
+            while i < n { x86_sched_save_item(&saved, i, tape, rows[i]); i = i + 1; }
             i = 0;
             while i < n {
-                let bit = 1u32 << i;
-                let to = mask | bit;
-                if (mask & bit) == 0 && (mask & deps[i]) == deps[i] && sizes[to] - 1 <= peak {
-                    let area = best[mask] + sizes[to] - 1;
-                    if area < best[to] { best[to] = area; choice[to] = i; }
-                }
+                let src = greedy_ord[i];
+                positions[rows[src]] = rows[i];
+                x86_sched_restore_item(tape, rows[i], &saved, src);
                 i = i + 1;
             }
+            return true;
         }
-        mask = mask + 1;
+        mask = 1;
+        while mask <= full { best[mask] = U32_MAX; mask = mask + 1; }
+        mask = 0;
+        while mask < full {
+            if best[mask] != U32_MAX {
+                i = 0;
+                while i < n {
+                    let bit = 1u32 << i;
+                    let to = mask | bit;
+                    if (mask & bit) == 0 && (mask & deps[i]) == deps[i] && sizes[to] - 1 <= peak {
+                        let area = best[mask] + sizes[to] - 1;
+                        if area < best[to] { best[to] = area; choice[to] = i; }
+                    }
+                    i = i + 1;
+                }
+            }
+            mask = mask + 1;
+        }
+        if ((peak << 16) | best[full]) >= original { return false; }
     }
-    if ((peak << 16) | best[full]) >= original { return false; }
     if positions.length == 0 {
         var row = 0u32;
         while row < tlen { positions.push(row); row = row + 1u32; }
@@ -722,7 +800,9 @@ fn x86_count_uses_and_last(tape: &InstructionTape, result: U32, uses: Words, las
     }
 }
 
-fn x86_sink_pure_run(tape: &InstructionTape, rows: Words, count: U32, uses: Words, last: Words, positions: Words) -> Unit {
+fn x86_sink_pure_run(tape: &InstructionTape, rows: Words, count_flags: U32, uses: Words, last: Words, positions: Words) -> Unit {
+    let stack_mode = (count_flags & U32_SIGN_BIT) != 0u32;
+    let count = count_flags & U32_LOW31_MASK;
     if count < 3 { return; }
     prove count >= 3u32;
     let end = tape.len();
@@ -810,15 +890,19 @@ fn x86_sink_pure_run(tape: &InstructionTape, rows: Words, count: U32, uses: Word
             hi_c = hi_c - 1;
         }
 
-        // Only sink vector-to-scalar chains containing OP_VEC_MOVEMASK to avoid perturbing pure scalar scheduling.
+        // Native mode sinks vector-to-scalar chains containing OP_VEC_MOVEMASK;
+        // Wasm mode sinks any pure single-use scalar chain that does not increase local pressure.
         let u_is_vec = vector_type((&tape.items[rows[k]]).item_type.raw());
-        var has_mm = false;
-        var mci = 0u32;
-        while mci < clen {
-            if (&tape.items[rows[c_idx[mci]]]).kind.raw() == OP_VEC_MOVEMASK { has_mm = true; break; }
-            mci = mci + 1;
+        if u_is_vec { continue; }
+        if !stack_mode {
+            var has_mm = false;
+            var mci = 0u32;
+            while mci < clen {
+                if (&tape.items[rows[c_idx[mci]]]).kind.raw() == OP_VEC_MOVEMASK { has_mm = true; break; }
+                mci = mci + 1;
+            }
+            if !has_mm { continue; }
         }
-        if !has_mm || u_is_vec { continue; }
         // Check pressure safety on all external non-const operands of the chain.
         var ext_n = 0u32;
         var ext_same = 0u32;
@@ -880,7 +964,7 @@ fn x86_sink_pure_run(tape: &InstructionTape, rows: Words, count: U32, uses: Word
             }
             ci = ci + 1;
         }
-        if ext_same != 0 || !(ext_other == 0 || (ext_other == 1 && !u_is_vec && ext_other_vec)) {
+        if ext_same != 0 || (if stack_mode { ext_other != 0 } else { !(ext_other == 0 || (ext_other == 1 && !u_is_vec && ext_other_vec)) }) {
             continue;
         }
 
@@ -926,8 +1010,10 @@ fn x86_sink_pure_run(tape: &InstructionTape, rows: Words, count: U32, uses: Word
     }
 }
 
-fn x86_sink_pure_single_use(tape: &InstructionTape, result: U32, dbg: Words, uses: Words, last: Words) -> U32 {
+fn x86_sink_pure_single_use(tape: &InstructionTape, result_flags: U32, dbg: Words, uses: Words, last: Words) -> U32 {
     returns(r => r <= 3u32)
+    let stack_mode = (result_flags & U32_SIGN_BIT) != 0u32;
+    let result = result_flags & U32_LOW31_MASK;
     let end = tape.len();
     if end < TAPE_FIRST_NODE + 3u32 { return 0u32; }
     let positions_buf: Array<U32> = [];
@@ -943,19 +1029,19 @@ fn x86_sink_pure_single_use(tape: &InstructionTape, result: U32, dbg: Words, use
     var row = TAPE_FIRST_NODE;
     while row <= end {
         let op = if row == end { U32_MAX } else { (&tape.items[row]).kind.raw() };
-        if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_RETURN { has_any_call = true; }
+        if op == OP_CALL || op == OP_RUNTIME_CALL { has_any_call = true; }
         let anchored = row == result || row == entry;
         let issue = !anchored && x86_pure_sink_op(op);
         let gap = x86_schedule_gap(op);
         if count == 64 || (!issue && (!gap || anchored)) {
-            if count >= 3 && run_has_mm {
+            if count >= 3 && (stack_mode || run_has_mm) {
                 if !counted {
                     append_zero_words(uses, end);
                     append_zero_words(last, end);
                     x86_count_uses_and_last(tape, result, uses, last);
                     counted = true;
                 }
-                x86_sink_pure_run(tape, rows, count, uses, last, positions);
+                x86_sink_pure_run(tape, rows, count | (if stack_mode { U32_SIGN_BIT } else { 0u32 }), uses, last, positions);
             }
             count = 0;
             run_has_mm = false;
@@ -987,9 +1073,9 @@ fn x86_sink_late_across_calls(
     uses: Words,
     last: Words,
     counts_valid: Bool
-) -> Unit {
+) -> Bool {
     let end = tape.len();
-    if end < TAPE_FIRST_NODE + 4u32 { return; }
+    if end < TAPE_FIRST_NODE + 4u32 { return false; }
     prove end >= TAPE_FIRST_NODE + 4u32;
     let n_rows = end;
     if !counts_valid {
@@ -1078,25 +1164,32 @@ fn x86_sink_late_across_calls(
             let no_anchor: Array<U32> = [];
             debug_side_remap_it(dbg, &no_anchor, pos, end, true);
         }
+        return true;
     }
+    false
 }
 
-fn x86_schedule_blocks(tape: &InstructionTape, result: U32, dbg: Words) -> Bool {
+fn x86_schedule_blocks(tape: &InstructionTape, result: U32, dbg: Words, min_peak_in: U32) -> Bool {
+    let stack_mode = (min_peak_in & U32_SIGN_BIT) != 0u32;
+    let min_peak = min_peak_in & U32_LOW31_MASK;
     let sink_uses_buf: Array<U32> = [];
     let sink_last_buf: Array<U32> = [];
-    let sink_flags = x86_sink_pure_single_use(tape, result, dbg, &sink_uses_buf, &sink_last_buf);
+    let sink_flags = x86_sink_pure_single_use(tape, result | (if stack_mode { U32_SIGN_BIT } else { 0u32 }), dbg, &sink_uses_buf, &sink_last_buf);
     prove sink_flags <= 3u32;
+    var late_sunk = false;
     if (sink_flags & 1) != 0 {
-        x86_sink_late_across_calls(tape, result, dbg, &sink_uses_buf, &sink_last_buf, (sink_flags & 2) != 0);
+        late_sunk = x86_sink_late_across_calls(tape, result, dbg, &sink_uses_buf, &sink_last_buf, (sink_flags & 2) != 0);
     }
     let end = tape.len();
-    let last: Array<U32> = [];
+    let last_ready = !late_sunk && sink_last_buf.length == end;
+    let last = &sink_last_buf;
+    if !last_ready { reset_words(last, 0); }
     let positions: Array<U32> = [];
     let rows: Array<U32> = [];
     let dp_sizes: Array<U32> = [];
     let dp_best: Array<U32> = [];
     let dp_choice: Array<U32> = [];
-    let dp = X86SchedDp::{ sizes: &dp_sizes; best: &dp_best; choice: &dp_choice };
+    let dp = X86SchedDp::{ sizes: &dp_sizes; best: &dp_best; choice: &dp_choice; min_peak: min_peak };
     append_zero_words(&rows, 14);
     var count = 0u32;
     var span = 0u32;
@@ -1111,14 +1204,14 @@ fn x86_schedule_blocks(tape: &InstructionTape, result: U32, dbg: Words) -> Bool 
             var reordered = false;
             if count >= 4 {
                 if last.length == 0 {
-                    append_zero_words(&last, end);
-                    x86_schedule_references(tape, &last, false);
+                    append_zero_words(last, end);
+                    x86_schedule_references(tape, last, false);
                     if result >= TAPE_FIRST_NODE && result < end { last[result] = end; }
                 }
-                reordered = x86_schedule_region(tape, &rows, count, &last, &positions, dp);
+                reordered = x86_schedule_region(tape, &rows, count, last, &positions, dp);
             }
-            if !reordered && count >= 2 {
-                x86_sink_disp_add_for_call(tape, &rows, count, row, &last, &positions);
+            if !stack_mode && !reordered && count >= 2 {
+                x86_sink_disp_add_for_call(tape, &rows, count, row, last, &positions);
                 if last.length != 0 && result >= TAPE_FIRST_NODE && result < end { last[result] = end; }
             }
             count = 0;
@@ -1288,6 +1381,22 @@ fn x86_request_late(tape: &InstructionTape, ring: Words, use_at: U32, value: U32
     value
 }
 
+local fn x86_sched_prev_real_op(tape: &InstructionTape, before: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    var r = before;
+    while r > TAPE_FIRST_NODE {
+        decreases r
+        r = r - 1u32;
+        let op = (&tape.items[r]).kind.raw();
+        if op != OP_CONST && op != OP_ARG_LINK && op != OP_DEBUG && op != OP_TOMBSTONE && op != OP_EDGE_MOVE && op != OP_MUTABLE_SNAPSHOT && op != OP_LOOP_CONTEXT &&
+            op != OP_PATTERN_STATE && op != OP_PATTERN_BINDING && op != OP_UNREACHABLE && op != OP_BOOL_PROOF && op != OP_TAG_FACT &&
+            op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
+            return op;
+        }
+    }
+    0u32
+}
+
 const THREAD_CAND_STRIDE: U32 = 2
 
 fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -> Bool {
@@ -1316,7 +1425,7 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
                     if sop == OP_PHI {
                         if (&tape.items[scan]).prop_2 != row { ok = false; break; }
                         phi_cnt = phi_cnt + 1;
-                    } else if sop != OP_CONST && sop != OP_ARG_LINK && sop != OP_TOMBSTONE && sop != OP_EDGE_MOVE && sop != OP_MUTABLE_SNAPSHOT && sop != OP_LOOP_CONTEXT &&
+                    } else if sop != OP_CONST && sop != OP_ARG_LINK && sop != OP_DEBUG && sop != OP_TOMBSTONE && sop != OP_EDGE_MOVE && sop != OP_MUTABLE_SNAPSHOT && sop != OP_LOOP_CONTEXT &&
                         sop != OP_PATTERN_STATE && sop != OP_PATTERN_BINDING && sop != OP_UNREACHABLE && sop != OP_BOOL_PROOF && sop != OP_TAG_FACT && sop != OP_RANGE_FACT && sop != OP_RANGE_SCOPE && sop != OP_PLANNER_BARRIER {
                         ok = false;
                         break;
@@ -1324,8 +1433,11 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
                     scan = scan + 1u32;
                 }
                 if ok && term != 0 && (&tape.items[term]).prop_6 == 0 && (&tape.items[term]).prop_2 != 0 && (&tape.items[term]).prop_2 != row {
+                    let tgt_row = (&tape.items[term]).prop_2;
+                    let fwd_non_loop = tgt_row > row && tgt_row < orig_end && (&tape.items[tgt_row]).kind.raw() == OP_BLOCK && (&tape.items[tgt_row]).prop_2 == 0;
+                    let direct_ok = phi_cnt >= 2 || (fwd_non_loop && (phi_cnt == 1 || (&tape.items[term]).prop_3 != 0));
                     cands.push(row);
-                    cands.push(term | (if phi_cnt >= 2 { U32_SIGN_BIT } else { 0u32 }));
+                    cands.push(term | (if direct_ok { U32_SIGN_BIT } else { 0u32 }));
                 }
             }
             bmask = bmask >> 1;
@@ -1404,24 +1516,31 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
         ci = ci + THREAD_CAND_STRIDE;
     }
     // Preserve short 2-arm if/else diamond merges so x86_try_cmov_diamond can lower them to CMOV.
-    var row = TAPE_FIRST_NODE;
-    while row < orig_end {
-        if (&tape.items[row]).kind.raw() == OP_BRANCH {
-            let y = (&tape.items[row]).prop_2;
-            let n = (&tape.items[row]).prop_6;
-            if y > row && n > row && y != n && y < orig_end && n < orig_end &&
-                (&tape.items[y]).kind.raw() == OP_BLOCK && (&tape.items[n]).kind.raw() == OP_BLOCK &&
-                (&tape.items[y]).prop_2 == 0 && (&tape.items[n]).prop_2 == 0 {
-                let ey = x86_short_arm_edge_it(tape, y, orig_end);
-                let en = x86_short_arm_edge_it(tape, n, orig_end);
-                if ey != 0 && en != 0 && (&tape.items[ey]).prop_2 == (&tape.items[en]).prop_2 {
-                    let m = (&tape.items[ey]).prop_2;
-                    if m < orig_end && edge_of[m] != 0 { edge_of[m] = 0; }
+    var br_batch = TAPE_FIRST_NODE;
+    while br_batch < orig_end {
+        var br_mask = tape.item_mask(NodeId::NodeId(br_batch), MASK_OP_BRANCH, 0u64, U32_MAX);
+        var br_row = br_batch;
+        while br_mask != 0u32 {
+            if (br_mask & 1u32) != 0u32 && br_row < orig_end {
+                let y = (&tape.items[br_row]).prop_2;
+                let n = (&tape.items[br_row]).prop_6;
+                if y > br_row && n > br_row && y != n && y < orig_end && n < orig_end &&
+                    (&tape.items[y]).kind.raw() == OP_BLOCK && (&tape.items[n]).kind.raw() == OP_BLOCK &&
+                    (&tape.items[y]).prop_2 == 0 && (&tape.items[n]).prop_2 == 0 {
+                    let ey = x86_short_arm_edge_it(tape, y, orig_end);
+                    let en = x86_short_arm_edge_it(tape, n, orig_end);
+                    if ey != 0 && en != 0 && (&tape.items[ey]).prop_2 == (&tape.items[en]).prop_2 {
+                        let m = (&tape.items[ey]).prop_2;
+                        if m < orig_end && edge_of[m] != 0 { edge_of[m] = 0; }
+                    }
                 }
             }
+            br_mask = br_mask >> 1;
+            br_row = br_row + 1u32;
         }
-        row = row + 1u32;
+        br_batch = br_batch + 32u32;
     }
+    var row = TAPE_FIRST_NODE;
     // Disqualify any candidate block whose mutable phis are referenced outside its terminating edge.
     if result_node >= TAPE_FIRST_NODE && result_node < orig_end {
         let ru = x86_sched_unalias(tape, result_node);
@@ -1442,7 +1561,7 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
                     edge_of[b] = 0;
                 }
             }
-        } else if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK && op != OP_TOMBSTONE && op != OP_MUTABLE_SNAPSHOT && op != OP_PHI &&
+        } else if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK && op != OP_DEBUG && op != OP_TOMBSTONE && op != OP_MUTABLE_SNAPSHOT && op != OP_PHI &&
             op != OP_LOOP_CONTEXT && op != OP_PATTERN_BINDING && op != OP_UNREACHABLE && op != OP_BOOL_PROOF && op != OP_TAG_FACT && op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
             let lmask = x86_schedule_links(tape, row);
             var off = 1u32;
@@ -1474,14 +1593,28 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
     }
     let edge_list_buf: Array<U32> = [];
     let edge_list = &edge_list_buf;
-    row = TAPE_FIRST_NODE;
-    while row < orig_end {
-        if (&tape.items[row]).kind.raw() == OP_EDGE && (&tape.items[row]).prop_6 == 0 {
-            let eb = (&tape.items[row]).prop_2;
-            if eb >= TAPE_FIRST_NODE && eb < orig_end && edge_of[eb] != 0 { edge_list.push(row); }
+    var el_batch = TAPE_FIRST_NODE;
+    while el_batch < orig_end {
+        var el_mask = tape.item_mask(NodeId::NodeId(el_batch), MASK_OP_EDGE, 0u64, U32_MAX);
+        var el_row = el_batch;
+        while el_mask != 0u32 {
+            if (el_mask & 1u32) != 0u32 && el_row < orig_end && (&tape.items[el_row]).prop_6 == 0 {
+                let eb = (&tape.items[el_row]).prop_2;
+                if eb >= TAPE_FIRST_NODE && eb < orig_end && edge_of[eb] != 0 { edge_list.push(el_row); }
+            }
+            el_mask = el_mask >> 1;
+            el_row = el_row + 1u32;
         }
-        row = row + 1u32;
+        el_batch = el_batch + 32u32;
     }
+    if edge_list.length == 0 { return false; }
+    let phi_to_src_buf: Array<U32> = [];
+    let phi_stamp_buf: Array<U32> = [];
+    let phi_to_src = &phi_to_src_buf;
+    let phi_stamp = &phi_stamp_buf;
+    append_zero_words(phi_to_src, orig_end);
+    append_zero_words(phi_stamp, orig_end);
+    var gen = 0u32;
     let pairs_buf: Array<U32> = [];
     let pairs = &pairs_buf;
     var any_changed = false;
@@ -1498,42 +1631,34 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
                 let term = edge_of[b];
                 let target = (&tape.items[term]).prop_2;
                 if target != 0 && target != b && term != row {
+                    gen = gen + 1u32;
+                    var im_idx = (&tape.items[row]).prop_3;
+                    while im_idx >= TAPE_FIRST_NODE && im_idx < tape.len() {
+                        let dp = (&tape.items[im_idx]).prop_6;
+                        if dp < orig_end {
+                            phi_to_src[dp] = (&tape.items[im_idx]).prop_1;
+                            phi_stamp[dp] = gen;
+                        }
+                        im_idx = (&tape.items[im_idx]).prop_2;
+                    }
                     var all_ok = true;
+                    reset_words(pairs, 0);
                     var em = (&tape.items[term]).prop_3;
                     while em >= TAPE_FIRST_NODE && em < tape.len() {
-                        let raw_esrc = (&tape.items[em]).prop_1;
-                        let esrc = x86_sched_unalias(tape, raw_esrc);
+                        var rsrc = (&tape.items[em]).prop_1;
+                        let esrc = x86_sched_unalias(tape, rsrc);
                         if esrc >= TAPE_FIRST_NODE && esrc < orig_end && (&tape.items[esrc]).kind.raw() == OP_PHI && (&tape.items[esrc]).prop_2 == b {
-                            var found = false;
-                            var im = (&tape.items[row]).prop_3;
-                            while im >= TAPE_FIRST_NODE && im < tape.len() {
-                                if (&tape.items[im]).prop_6 == esrc { found = true; break; }
-                                im = (&tape.items[im]).prop_2;
-                            }
-                            if !found { all_ok = false; break; }
-                        } else if (raw_esrc > b && raw_esrc < term) || (esrc > b && esrc < term) {
+                            if phi_stamp[esrc] != gen { all_ok = false; break; }
+                            rsrc = phi_to_src[esrc];
+                        } else if (rsrc > b && rsrc < term) || (esrc > b && esrc < term) {
                             all_ok = false;
                             break;
                         }
+                        pairs.push((&tape.items[em]).prop_6);
+                        pairs.push(rsrc);
                         em = (&tape.items[em]).prop_2;
                     }
                     if all_ok {
-                        reset_words(pairs, 0);
-                        em = (&tape.items[term]).prop_3;
-                        while em >= TAPE_FIRST_NODE && em < tape.len() {
-                            var rsrc = (&tape.items[em]).prop_1;
-                            let esrc = x86_sched_unalias(tape, rsrc);
-                            if esrc >= TAPE_FIRST_NODE && esrc < orig_end && (&tape.items[esrc]).kind.raw() == OP_PHI && (&tape.items[esrc]).prop_2 == b {
-                                var im = (&tape.items[row]).prop_3;
-                                while im >= TAPE_FIRST_NODE && im < tape.len() {
-                                    if (&tape.items[im]).prop_6 == esrc { rsrc = (&tape.items[im]).prop_1; break; }
-                                    im = (&tape.items[im]).prop_2;
-                                }
-                            }
-                            pairs.push((&tape.items[em]).prop_6);
-                            pairs.push(rsrc);
-                            em = (&tape.items[em]).prop_2;
-                        }
                         var old_im = (&tape.items[row]).prop_3;
                         while old_im >= TAPE_FIRST_NODE && old_im < tape.len() {
                             (&tape.items[old_im]).prop_4 = 0u32;
@@ -1596,7 +1721,7 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
     row = TAPE_FIRST_NODE;
     while row < orig_end {
         if (&tape.items[row]).kind.raw() == OP_BLOCK && edge_of[row] != 0 && inc[row] == 0 {
-            let prev = x86_prev_real_op_it(tape, row);
+            let prev = x86_sched_prev_real_op(tape, row);
             if prev == OP_BRANCH || prev == OP_EDGE || prev == OP_RETURN || prev == OP_TRAP || prev == OP_UNREACHABLE {
                 kills.push(row);
             }
@@ -1650,13 +1775,14 @@ fn x86_thread_passthrough_phi_blocks(tape: &InstructionTape, result_node: U32) -
     true
 }
 
-fn x86_schedule_late(tape: &InstructionTape) -> Unit {
-    x86_absorb_branch_compares_it(tape);
+fn x86_schedule_late_ex(tape: &InstructionTape, wasm: Bool) -> Unit {
+    if !wasm && tape.header_has_flag(TAPE_FLAG_CONTROL) { x86_absorb_branch_compares_it(tape); }
+    let tlen = tape.len();
+    let min_dist = LATE_SCHED_MIN_DIST_WORDS / TAPE_STRIDE;
+    if tlen <= TAPE_FIRST_NODE + min_dist { return; }
     let pending: Array<U32> = [];
     var next = 0u32;
-    let tlen = tape.len();
     var row = tlen;
-    if row <= TAPE_FIRST_NODE { return; }
     prove row > TAPE_FIRST_NODE;
     while row > TAPE_FIRST_NODE {
         row = row - 1u32;
@@ -1669,7 +1795,7 @@ fn x86_schedule_late(tape: &InstructionTape) -> Unit {
             if right > next { next = right; }
         } else if op == OP_BRANCH {
             let pred = (&tape.items[row]).prop_1;
-            if !fused_branch_compare_it(tape, pred) {
+            if wasm || !fused_branch_compare_it(tape, pred) {
                 let c = x86_request_late(tape, &pending, row, pred);
                 if c > next { next = c; }
             }
@@ -1691,5 +1817,12 @@ fn x86_schedule_late(tape: &InstructionTape) -> Unit {
             }
         }
     }
+}
+
+fn x86_schedule_late(tape: &InstructionTape) -> Unit {
+    let tlen = tape.len();
+    if tlen <= TAPE_FIRST_NODE { return; }
+    prove tlen > TAPE_FIRST_NODE;
+    x86_schedule_late_ex(tape, false);
 }
 

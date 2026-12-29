@@ -450,9 +450,12 @@ fn x86_clobber_fp_raw_mask(tape: &InstructionTape, row: U32, is_v3: Bool) -> U32
         let px = x86_xmm_home_reg_it(tape, pri_n);
         let sx = x86_xmm_home_reg_it(tape, sec_n);
         let sec_is_c = (&tape.items[clob_unalias(tape, sec_n)]).kind.raw() == OP_CONST;
+        let sec_clob_xmm1 = sx == 0u32 && (sec_is_c || native_home_of_it(tape, sec_n) == 0u32 ||
+            (!exch && native_forwarded_it(tape, p2) && !native_forwarded_it(tape, p1)) ||
+            (exch && native_forwarded_it(tape, p1)));
         var fcm = 0u32;
-        if px != 1u32 && !(px != 0u32 && sec_is_c) { fcm = fcm | (1u32 << 16); }
-        if sx == 0u32 && !sec_is_c && native_home_of_it(tape, sec_n) == 0u32 { fcm = fcm | (1u32 << 17); }
+        if px != 1u32 { fcm = fcm | (1u32 << 16); }
+        if sec_clob_xmm1 { fcm = fcm | (1u32 << 17); }
         return fcm;
     }
     0u32
@@ -617,11 +620,16 @@ fn x86_clobber_raw_op_mask_core(tape: &InstructionTape, module: Words, row: U32,
         let m_bc = (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX);
         return if op == OP_I32_POPCNT || op == OP_I64_POPCNT { m_bc } else { m_bc | (1u32 << X86_REG_RDX) };
     }
-    if is_v3 && (op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U ||
-        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U) {
+    if op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U ||
+        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U || scalar_rotate_op(op) {
         let sr = clob_unalias(tape, (&tape.items[row]).prop_2);
-        if (&tape.items[sr]).kind.raw() != OP_CONST && !narrow_int_type(rty) && native_home_of_it(tape, sr) == 0u32 {
-            return 1u32 << X86_REG_RDX;
+        if (&tape.items[sr]).kind.raw() != OP_CONST {
+            if !is_v3 || narrow_int_type(rty) || scalar_rotate_op(op) {
+                return (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX);
+            }
+            if native_home_of_it(tape, sr) == 0u32 {
+                return 1u32 << X86_REG_RDX;
+            }
         }
         return 0u32;
     }
@@ -831,6 +839,18 @@ fn x86_clobber_raw_op_mask_ctx(ctx: &X86ClobberCtx, row: U32) -> U32 {
                 }
                 return lm;
             }
+        }
+    }
+    if x86_v3(ctx.code) && (op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U ||
+        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U) {
+        let rty_s = (&tape.items[row]).item_type.raw();
+        let sr = clob_unalias(tape, (&tape.items[row]).prop_2);
+        if (&tape.items[sr]).kind.raw() != OP_CONST && !narrow_int_type(rty_s) {
+            let srh = native_home_of_it(tape, sr);
+            if srh == 0u32 || x86_home_reg(ctx.code, srh - 1u32) >= X86_REG_NONE {
+                return 1u32 << X86_REG_RDX;
+            }
+            return 0u32;
         }
     }
     x86_clobber_raw_op_mask_core(tape, ctx.module, row, x86_v3(ctx.code))
@@ -1209,12 +1229,58 @@ fn x86_clobber_push_hist(owners: Words, base: U32, reg: U32, prev: U32, prev_lu:
     owners.push(prev_lu);
 }
 
+local fn x86_clobber_ref_stub_last_use(ctx: &X86ClobberCtx, loops: Words, value: U32, base_lu: U32) -> U32 {
+    let actions = ctx.actions;
+    let probes = ctx.probes;
+    let alen = actions.length;
+    let plen = probes.length;
+    if alen == 0u32 || plen == 0u32 { return base_lu; }
+    let tape = ctx.tape;
+    var lu = base_lu;
+    var ai = 0u32;
+    while alen - ai >= 3u32 {
+        invariant ai <= alen;
+        decreases alen - ai;
+        let aflags = actions[ai + 2u32];
+        if (aflags & U32_SIGN_BIT) == 0u32 {
+            let pi = actions[ai + 1u32];
+            if pi + 2u32 < plen && (probes[pi + 2u32] & PROBE_REF_BIT) != 0u32 {
+                if clob_unalias(tape, probes[pi + 1u32]) == value {
+                    let arow = actions[ai];
+                    if arow > lu { lu = arow; }
+                }
+            }
+        }
+        ai = ai + 3u32;
+    }
+    if lu > base_lu {
+        var li = 0u32;
+        let llen = loops.length;
+        while llen - li >= 2u32 {
+            invariant li <= llen;
+            decreases llen - li;
+            let hdr = loops[li];
+            let back = loops[li + 1u32];
+            if value < hdr && lu >= hdr && lu < back { lu = back; }
+            li = li + 2u32;
+        }
+    }
+    lu
+}
+
 fn x86_clobber_owner_ok(tape: &InstructionTape, prev: U32, value: U32, at: U32, result_node: U32) -> Bool {
     let tlen = tape.len();
     if prev >= tlen { return false; }
     prove prev < tlen;
     if x86_clobber_vec_reinterpret_alias(tape, prev, value) { return true; }
     clobber_dead_after_exact(tape, prev, at, result_node)
+}
+
+local fn x86_clobber_owner_ok_ctx(ctx: &X86ClobberCtx, loops: Words, prev: U32, value: U32, at: U32, result_node: U32) -> Bool {
+    let stub_lu = x86_clobber_ref_stub_last_use(ctx, loops, prev, 0u32);
+    if stub_lu >= at { return false; }
+    prove stub_lu < at;
+    x86_clobber_owner_ok(ctx.tape, prev, value, at, result_node)
 }
 
 fn x86_clobber_claim(ctx: &X86ClobberCtx, owners: Words, live_until: Words, loops: Words, value_at: U64) -> U32 {
@@ -1226,7 +1292,7 @@ fn x86_clobber_claim(ctx: &X86ClobberCtx, owners: Words, live_until: Words, loop
     let reg = x86_clobber_home(code, tape, value);
     if reg >= 32 { return 0; }
     prove reg < 32u32;
-    let lu = x86_clobber_last_use(tape, loops, value, at);
+    let lu = x86_clobber_ref_stub_last_use(ctx, loops, value, x86_clobber_last_use(tape, loops, value, at));
     if live_until[reg] > at {
         let olen = owners.length;
         let res_node = if olen > 32 { owners[32] } else { 0u32 };
@@ -1235,7 +1301,7 @@ fn x86_clobber_claim(ctx: &X86ClobberCtx, owners: Words, live_until: Words, loop
             if lu > live_until[reg] { live_until[reg] = lu; }
             return 0;
         }
-        if !x86_clobber_owner_ok(tape, prev, value, at, res_node) {
+        if !x86_clobber_owner_ok_ctx(ctx, loops, prev, value, at, res_node) {
             return 128 + reg;
         }
         // Also verify against any earlier still-active lifetime-hole owners of `reg`.
@@ -1258,7 +1324,7 @@ fn x86_clobber_claim(ctx: &X86ClobberCtx, owners: Words, live_until: Words, loop
                     let _ = reset_words(owners, olen_c);
                 } else {
                     if owners[hi] == reg && owners[hi + 2] > at {
-                        if !x86_clobber_owner_ok(tape, owners[hi + 1], value, at, res_node) {
+                        if !x86_clobber_owner_ok_ctx(ctx, loops, owners[hi + 1], value, at, res_node) {
                             return 128 + reg;
                         }
                     }
@@ -2377,64 +2443,173 @@ fn rv_compute_probe_spans(tape: &InstructionTape, probes: Words, actions: Words,
     }
     // Extend parent probe slot spans to any PROBE_SUB_BIT child probe before loop widening
     // so parent-slot registers remain tracked live across enclosing loop backedges.
+    // Index non-sub probes by unaliased handle so lookup is O(deg(handle)) instead of O(P^2).
+    var has_sub_probe = false;
     pi = 0u32;
     while pi < plen {
         invariant pi <= plen;
         decreases plen - pi;
         if plen - pi < PROBE_STRIDE { break; }
-        let pf_sub = probes[pi + 2];
-        if (pf_sub & PROBE_SUB_BIT) != 0u32 {
-            let parent_slot = pf_sub >> PROBE_SUB_PARENT_SHIFT;
-            let sub_at = probes[pi];
-            let sub_h = clob_unalias(tape, probes[pi + 1]);
-            var best_pj = U32_MAX;
-            var pj = 0u32;
-            while pj < plen {
-                invariant pj <= plen;
-                decreases plen - pj;
-                if plen - pj < PROBE_STRIDE { break; }
-                let pf_par = probes[pj + 2];
-                if (pf_par & (PROBE_SUB_BIT | PROBE_MIN_LEN_BIT)) == 0u32 &&
-                    probes[pj + 3] == parent_slot &&
-                    clob_unalias(tape, probes[pj + 1]) == sub_h &&
-                    probes[pj] <= sub_at {
-                    if best_pj == U32_MAX || probes[pj] >= probes[best_pj] { best_pj = pj; }
-                }
-                pj = pj + PROBE_STRIDE;
-            }
-            if best_pj != U32_MAX {
-                let sj = 1u32 + (best_pj / PROBE_STRIDE) * 5u32;
-                if sub_at > spans[sj + 3] { spans[sj + 3] = sub_at; }
-            }
-        }
+        if (probes[pi + 2] & PROBE_SUB_BIT) != 0u32 { has_sub_probe = true; break; }
         pi = pi + PROBE_STRIDE;
+    }
+    if has_sub_probe {
+        let ph_head_buf: Array<U32> = [];
+        let ph_next_buf: Array<U32> = [];
+        let ph_head = &ph_head_buf;
+        let ph_next = &ph_next_buf;
+        append_zero_words(ph_head, tlen);
+        append_zero_words(ph_next, n);
+        var pk = 0u32;
+        pi = 0u32;
+        while pi < plen && pk < n {
+            invariant pk <= n;
+            decreases n - pk;
+            if plen - pi < PROBE_STRIDE { break; }
+            if (probes[pi + 2] & (PROBE_SUB_BIT | PROBE_MIN_LEN_BIT)) == 0u32 {
+                let ph = clob_unalias(tape, probes[pi + 1]);
+                if ph < tlen {
+                    ph_next[pk] = ph_head[ph];
+                    ph_head[ph] = pk + 1u32;
+                }
+            }
+            pi = pi + PROBE_STRIDE;
+            pk = pk + 1u32;
+        }
+        pi = 0u32;
+        while pi < plen {
+            invariant pi <= plen;
+            decreases plen - pi;
+            if plen - pi < PROBE_STRIDE { break; }
+            let pf_sub = probes[pi + 2];
+            if (pf_sub & PROBE_SUB_BIT) != 0u32 {
+                let parent_slot = pf_sub >> PROBE_SUB_PARENT_SHIFT;
+                let sub_at = probes[pi];
+                let sub_h = clob_unalias(tape, probes[pi + 1]);
+                var best_pj = U32_MAX;
+                var cur = if sub_h < tlen { ph_head[sub_h] } else { 0u32 };
+                while cur != 0u32 {
+                    let pj = (cur - 1u32) * PROBE_STRIDE;
+                    if probes[pj + 3] == parent_slot && probes[pj] <= sub_at {
+                        if best_pj == U32_MAX || probes[pj] >= probes[best_pj] { best_pj = pj; }
+                    }
+                    cur = ph_next[cur - 1u32];
+                }
+                if best_pj != U32_MAX {
+                    let sj = 1u32 + (best_pj / PROBE_STRIDE) * 5u32;
+                    if sub_at > spans[sj + 3] { spans[sj + 3] = sub_at; }
+                }
+            }
+            pi = pi + PROBE_STRIDE;
+        }
     }
     let loops_buf: Array<U32> = [];
     let loops = &loops_buf;
-    var r = TAPE_FIRST_NODE;
-    while r < tlen {
-        if (&tape.items[r]).kind.raw() == 23 && (&tape.items[r]).prop_2 < r {
-            loops.push((&tape.items[r]).prop_2);
-            loops.push(r);
+    var lbatch = TAPE_FIRST_NODE;
+    while lbatch < tlen {
+        var lmask = tape.item_mask(NodeId::NodeId(lbatch), MASK_OP_EDGE, 0u64, U32_MAX);
+        var lr = lbatch;
+        while lmask != 0u32 {
+            if (lmask & 1u32) != 0u32 && lr < tlen && (&tape.items[lr]).prop_2 < lr {
+                tidx_push_loop_interval(loops, (&tape.items[lr]).prop_2, lr);
+            }
+            lmask = lmask >> 1u32;
+            lr = lr + 1u32;
         }
-        r = r + 1u32;
+        lbatch = lbatch + 32u32;
     }
-    var widened = true;
-    while widened {
-        widened = false;
+    if loops.length != 0u32 {
+        // Sort loops by header ascending, then build O(L) parent/enclosing-loop table for O(depth) widening.
+        var lsi = 2u32;
+        while lsi < loops.length {
+            let lh_k = loops[lsi];
+            let le_k = loops[lsi + 1u32];
+            var lsj = lsi;
+            while lsj >= 2u32 && loops[lsj - 2u32] > lh_k {
+                loops[lsj] = loops[lsj - 2u32];
+                loops[lsj + 1u32] = loops[lsj - 1u32];
+                lsj = lsj - 2u32;
+            }
+            loops[lsj] = lh_k;
+            loops[lsj + 1u32] = le_k;
+            lsi = lsi + 2u32;
+        }
+        let n_l = loops.length >> 1;
+        let lpar_buf: Array<U32> = [];
+        let lpar = &lpar_buf;
+        append_zero_words(lpar, n_l);
+        var nested_ok = true;
         var li = 0u32;
-        while li < loops.length {
-            let ls = loops[li];
-            let le = loops[li + 1];
+        while li < n_l {
+            let ls = loops[li << 1];
+            let le = loops[(li << 1) + 1u32];
+            var p = li;
+            while p > 0u32 {
+                p = p - 1u32;
+                let pe = loops[(p << 1) + 1u32];
+                if pe >= le { lpar[li] = p + 1u32; break; }
+                if pe >= ls { nested_ok = false; break; }
+            }
+            if !nested_ok { break; }
+            li = li + 1u32;
+        }
+        if nested_ok {
+            let lencl_buf: Array<U32> = [];
+            let lencl = &lencl_buf;
+            append_zero_words(lencl, tlen + 1u32);
+            li = 0u32;
+            while li < n_l {
+                var r_e = loops[li << 1];
+                let r_stop = loops[(li << 1) + 1u32];
+                while r_e <= r_stop && r_e <= tlen {
+                    lencl[r_e] = li + 1u32;
+                    r_e = r_e + 1u32;
+                }
+                li = li + 1u32;
+            }
             var i = 0u32;
             while i < n {
-                let si = 1u32 + i * 5;
+                let si = 1u32 + i * 5u32;
                 let ps = spans[si];
-                if ps < ls && spans[si + 3] >= ls && spans[si + 3] < le { spans[si + 3] = le; widened = true; }
-                if ps < ls && spans[si + 4] >= ls && spans[si + 4] < le { spans[si + 4] = le; widened = true; }
-                i = i + 1;
+                var e3 = spans[si + 3u32];
+                var c3 = if e3 <= tlen { lencl[e3] } else { 0u32 };
+                while c3 != 0u32 {
+                    let ci = c3 - 1u32;
+                    if ps >= loops[ci << 1] { break; }
+                    if loops[(ci << 1) + 1u32] > e3 { e3 = loops[(ci << 1) + 1u32]; }
+                    c3 = lpar[ci];
+                }
+                spans[si + 3u32] = e3;
+                var e4 = spans[si + 4u32];
+                var c4 = if e4 <= tlen { lencl[e4] } else { 0u32 };
+                while c4 != 0u32 {
+                    let ci = c4 - 1u32;
+                    if ps >= loops[ci << 1] { break; }
+                    if loops[(ci << 1) + 1u32] > e4 { e4 = loops[(ci << 1) + 1u32]; }
+                    c4 = lpar[ci];
+                }
+                spans[si + 4u32] = e4;
+                i = i + 1u32;
             }
-            li = li + 2;
+        } else {
+            var widened = true;
+            while widened {
+                widened = false;
+                var li2 = 0u32;
+                while li2 < loops.length {
+                    let ls = loops[li2];
+                    let le = loops[li2 + 1u32];
+                    var i = 0u32;
+                    while i < n {
+                        let si = 1u32 + i * 5u32;
+                        let ps = spans[si];
+                        if ps < ls && spans[si + 3u32] >= ls && spans[si + 3u32] < le { spans[si + 3u32] = le; widened = true; }
+                        if ps < ls && spans[si + 4u32] >= ls && spans[si + 4u32] < le { spans[si + 4u32] = le; widened = true; }
+                        i = i + 1u32;
+                    }
+                    li2 = li2 + 2u32;
+                }
+            }
         }
     }
     rv_sort_probe_spans(spans, n);
@@ -2461,6 +2636,19 @@ fn rv_compute_probe_spans(tape: &InstructionTape, probes: Words, actions: Words,
     }
     let act_skip_buf: Array<U32> = [];
     let act_skip = &act_skip_buf;
+    let rfa_len = actions.length;
+    var rfa = 0u32;
+    while rfa_len - rfa >= 3u32 {
+        invariant rfa <= rfa_len;
+        decreases rfa_len - rfa;
+        if (actions[rfa + 2u32] & U32_SIGN_BIT) == 0u32 {
+            let rf_pi = actions[rfa + 1u32];
+            if rf_pi + 2u32 < probes.length && (probes[rf_pi + 2u32] & PROBE_REF_BIT) != 0u32 {
+                rv_touch_hlast(spans, h_base, probes[rf_pi + 1u32], actions[rfa], tape);
+            }
+        }
+        rfa = rfa + 3u32;
+    }
     if !actions_sorted && actions.length != 0 {
         let _ = append_zero_words(act_skip, tlen);
         var asi = 0u32;
@@ -2475,7 +2663,7 @@ fn rv_compute_probe_spans(tape: &InstructionTape, probes: Words, actions: Words,
         }
     }
     var ac = 0u32;
-    r = TAPE_FIRST_NODE;
+    var r = TAPE_FIRST_NODE;
     while r < tlen {
         let op = (&tape.items[r]).kind.raw();
         if op == OP_MEM_LOAD || op == OP_MEM_STORE {
@@ -2991,6 +3179,29 @@ struct VecChunkCheckCtx {
     vplans: Words;
 }
 
+// Classify AArch64 Data Processing (Scalar FP / AdvSIMD, op0 == 7 || op0 == 15) destination kind:
+//   0 = flags-only (FCMP/FCMPE/FCCMP/FCCMPE for S/D/H)
+//   1 = GP register write to Rd (FMOV FP->GP incl. FP16, FCVT{N,P,M,A,Z}{S,U}, FJCVTZS, UMOV/SMOV)
+//   2 = FP/SIMD register write to Vd
+local fn arm_fp_op_dest_kind(w: U32) -> U32 {
+    returns(r => r <= 2u32)
+    if (w & 0x7F3F_FC00u32) == 0x1E26_0000u32 ||
+        (w & 0xFFFF_FC00u32) == 0x9EAE_0000u32 ||
+        (w & 0xBFE0_FC00u32) == 0x0E00_3C00u32 ||
+        (w & 0xBFE0_FC00u32) == 0x0E00_2C00u32 ||
+        (w & 0x7F26_FC00u32) == 0x1E20_0000u32 ||
+        (w & 0x7F3E_FC00u32) == 0x1E24_0000u32 ||
+        (w & 0x7F3E_0000u32) == 0x1E18_0000u32 ||
+        (w & 0xFFFF_FC00u32) == 0x1E7E_0000u32 {
+        return 1u32;
+    }
+    if (w & 0xFF20_FC07u32) == 0x1E20_2000u32 ||
+        (w & 0xFF20_0C00u32) == 0x1E20_0400u32 {
+        return 0u32;
+    }
+    2u32
+}
+
 fn arm_vec_chunk_check_gp(allowed: U32, paired_gp: U32, gp_save_pc: Words, gp_rest_pc: Words, rd_tag: U64) -> U32 {
     returns(r => r < 1056u32 && (r == 0u32 || r >= 1024u32))
     let rd = u32_low(rd_tag);
@@ -3295,6 +3506,7 @@ fn native_arm_vec_chunk_check_clobbers_ex(ctx: &VecChunkCheckCtx, pc_span: U64, 
         sr = sr + 1u32;
     }
     var sp_delta = 0u32;
+    var prev_vec_ovw = 0u32;
     pc = b0;
     while end_pc - pc >= 4u32 {
         invariant pc <= end_pc;
@@ -3303,6 +3515,26 @@ fn native_arm_vec_chunk_check_clobbers_ex(ctx: &VecChunkCheckCtx, pc_span: U64, 
         if wi < clen {
             let w = chunk_code[wi];
             let tag = (pc - b0) + 1u32;
+            // Detect NEON FMA alias clobber (`H08-4`): `orr vD.16b, vA.16b, vA.16b` (vD != vA) or
+            // `fneg vD, vA` immediately followed by `fmla`/`fmls vD, vX, vY` where vD == vX || vD == vY.
+            if (w & 0xBF20_FC00u32) == 0x0E20_CC00u32 {
+                let fvd = w & 31u32;
+                let fvn = (w >> 5) & 31u32;
+                let fvm = (w >> 16) & 31u32;
+                if prev_vec_ovw == (fvd | 32u32) && (fvd == fvn || fvd == fvm) {
+                    return 1056u32 + fvd;
+                }
+                prev_vec_ovw = 0u32;
+            } else if (w & 0xFFE0_FC00u32) == 0x4EA0_1C00u32 {
+                let ovd = w & 31u32;
+                let ovn = (w >> 5) & 31u32;
+                let ovm = (w >> 16) & 31u32;
+                prev_vec_ovw = if ovn == ovm && ovd != ovn { ovd | 32u32 } else { 0u32 };
+            } else if (w & 0xBFBF_FC00u32) == 0x2EA0_F800u32 {
+                prev_vec_ovw = (w & 31u32) | 32u32;
+            } else {
+                prev_vec_ovw = 0u32;
+            }
             let sp_res = arm_chunk_sp_step(w, sp_delta);
             if u32_high(sp_res) == 0u32 { return 1024u32 + 31u32; }
             sp_delta = u32_low(sp_res);
@@ -3398,15 +3630,11 @@ fn native_arm_vec_chunk_check_clobbers_ex(ctx: &VecChunkCheckCtx, pc_span: U64, 
                     }
                 }
             } else if op0 == 7u32 || op0 == 15u32 {
-                // FP/NEON -> GP transfers (`fmov rd, dn`, `fmov xd, vn.d[1]`, `umov`/`smov`, `fcvtzs`/`fcvtzu`).
-                if (w & 0x7FBF_FC00u32) == 0x1E26_0000u32 ||
-                    (w & 0xFFFF_FC00u32) == 0x9EAE_0000u32 ||
-                    (w & 0xBFE0_FC00u32) == 0x0E00_3C00u32 ||
-                    (w & 0xBFE0_FC00u32) == 0x0E00_2C00u32 ||
-                    (w & 0x7F3E_FC00u32) == 0x1E38_0000u32 {
+                let fp_dk = arm_fp_op_dest_kind(w);
+                if fp_dk == 1u32 {
                     let e_fg = arm_vec_chunk_check_gp(allowed, paired_gp, gp_save_pc, gp_rest_pc, u32_pair(w & 31u32, tag));
                     if e_fg >= 1024u32 { return e_fg; }
-                } else if (w & 0x7F20_FC00u32) != 0x1E20_2000u32 {
+                } else if fp_dk == 2u32 {
                     let e_fp = arm_vec_chunk_check_fp(fp_allowed, paired_fp, fp_save_pc, fp_rest_pc, u32_pair(w & 31u32, tag));
                     if e_fp >= 1056u32 { return e_fp; }
                 }
@@ -4063,6 +4291,9 @@ fn x86_decode_0f_row(code: Words, pc: U32, op_pc: U32, end_pc: U32, pflags: U32,
             } else if op3 == 0xF1u32 {
                 wm3 = 0u32;
                 if mod_f != 3u32 && mb3 != 0u32 { fl3 = fl3 | (gp_st << 22); }
+            } else if op3 == 0xF6u32 {
+                if !has_66 && !has_f3 { return 0u32; }
+                wm3 = 1u32 << reg_f;
             } else {
                 fl3 = fl3 | 16u32;
                 if op3 != 0x17u32 { wm3 = 1u32 << (16u32 + reg_f); }
@@ -4300,16 +4531,22 @@ fn x86_decode_1b_row(code: Words, pc: U32, op_pc: U32, end_pc: U32, pflags: U32,
         return next_pc;
     }
     if op == 0x68u32 {
-        let il = if has_66 { 2u32 } else { 4u32 };
+        let is_p16 = has_66 && !rex_w;
+        let il = if is_p16 { 2u32 } else { 4u32 };
         if end_pc - op_pc < 1u32 + il { return 0u32; }
         let next_pc = op_pc + 1u32 + il;
-        x86_emit_dec_row(insns, u32_pair(pc, next_pc), u32_pair(0u32, (CLOBBER_SP_ADD << 13) | (1u32 << 16) | (4u32 << 22)), u32_pair(U32_MAX, 0xFFFF_FFF8u32), 0u32);
+        let sp_d = if is_p16 { 0xFFFF_FFFEu32 } else { 0xFFFF_FFF8u32 };
+        let st_c = if is_p16 { 2u32 } else { 4u32 };
+        x86_emit_dec_row(insns, u32_pair(pc, next_pc), u32_pair(0u32, (CLOBBER_SP_ADD << 13) | (1u32 << 16) | (st_c << 22)), u32_pair(U32_MAX, sp_d), 0u32);
         return next_pc;
     }
     if op == 0x6Au32 {
         if end_pc - op_pc < 2u32 { return 0u32; }
         let next_pc = op_pc + 2u32;
-        x86_emit_dec_row(insns, u32_pair(pc, next_pc), u32_pair(0u32, (CLOBBER_SP_ADD << 13) | (1u32 << 16) | (4u32 << 22)), u32_pair(U32_MAX, 0xFFFF_FFF8u32), 0u32);
+        let is_p16 = has_66 && !rex_w;
+        let sp_d = if is_p16 { 0xFFFF_FFFEu32 } else { 0xFFFF_FFF8u32 };
+        let st_c = if is_p16 { 2u32 } else { 4u32 };
+        x86_emit_dec_row(insns, u32_pair(pc, next_pc), u32_pair(0u32, (CLOBBER_SP_ADD << 13) | (1u32 << 16) | (st_c << 22)), u32_pair(U32_MAX, sp_d), 0u32);
         return next_pc;
     }
     if (op >= 0x70u32 && op <= 0x7Fu32) || op == 0xE3u32 {
@@ -4389,7 +4626,7 @@ fn x86_decode_1b_row(code: Words, pc: U32, op_pc: U32, end_pc: U32, pflags: U32,
         x86_emit_dec_row(insns, u32_pair(pc, next_pc), u32_pair(0u32, CLOBBER_K_TRAP), u32_pair(U32_MAX, 0u32), 0u32);
         return next_pc;
     }
-    if op == 0xEEu32 || op == 0xEFu32 || op == 0xFAu32 || op == 0xFBu32 || op == 0xFCu32 || op == 0xFDu32 {
+    if op == 0xEEu32 || op == 0xEFu32 || op == 0xF5u32 || op == 0xFAu32 || op == 0xFBu32 || op == 0xFCu32 || op == 0xFDu32 {
         let next_pc = op_pc + 1u32;
         x86_emit_dec_row(insns, u32_pair(pc, next_pc), u32_pair(0u32, 0u32), u32_pair(U32_MAX, 0u32), 0u32);
         return next_pc;
@@ -4851,6 +5088,312 @@ fn x86_invalidate_popped_slots(cur_slots: Words, new_sp: U32, saved_gp_fp: U64) 
         r = r + 1u32;
     }
     u32_pair(sgp, sfp)
+}
+
+// Decode whether an x86-64 instruction at `[pc, end_pc)` reads GP register `reg_idx`
+// (`!is_xmm`) or XMM register `reg_idx` (`is_xmm`). Used by forwarded-operand clobber checks.
+local fn x86_insn_reads_fwd_reg(code: Words, op_pc: U32, end_pc: U32, pflags: U32, reg_idx: U32, is_xmm: Bool) -> Bool {
+    returns(ok => ok || !ok)
+    if op_pc >= end_pc { return false; }
+    let op = code_byte_at(code, op_pc);
+    let rex_r = (pflags >> 2) & 1u32;
+    let rex_x = (pflags >> 1) & 1u32;
+    let rex_b = pflags & 1u32;
+    if !is_xmm {
+        // push r64 (0x50..0x57)
+        if op >= 0x50u32 && op <= 0x57u32 {
+            return ((rex_b << 3) | (op & 7u32)) == reg_idx;
+        }
+        // mov r/m, r (0x88/0x89) or mov r, r/m (0x8A/0x8B/0x63) or lea (0x8D) or ALU r/m, r / r, r/m
+        if op == 0x88u32 || op == 0x89u32 || op == 0x8Au32 || op == 0x8Bu32 || op == 0x63u32 || op == 0x8Du32 ||
+            (op <= 0x3Bu32 && (op & 7u32) <= 3u32) {
+            let mpc = op_pc + 1u32;
+            if mpc >= end_pc { return false; }
+            let modrm = code_byte_at(code, mpc);
+            let mod_f = (modrm >> 6) & 3u32;
+            let reg_f = (rex_r << 3) | ((modrm >> 3) & 7u32);
+            let rm_f = (rex_b << 3) | (modrm & 7u32);
+            if op == 0x88u32 || op == 0x89u32 {
+                if reg_f == reg_idx { return true; }
+            } else if op == 0x8Au32 || op == 0x8Bu32 || op == 0x63u32 {
+                if mod_f == 3u32 && rm_f == reg_idx { return true; }
+            } else if op != 0x8Du32 {
+                if reg_f == reg_idx { return true; }
+                if mod_f == 3u32 && rm_f == reg_idx { return true; }
+            }
+            if mod_f != 3u32 {
+                let rm3 = modrm & 7u32;
+                if rm3 == 4u32 {
+                    if mpc + 1u32 < end_pc {
+                        let sib = code_byte_at(code, mpc + 1u32);
+                        let base = (rex_b << 3) | (sib & 7u32);
+                        let idx_r = (rex_x << 3) | ((sib >> 3) & 7u32);
+                        if !(mod_f == 0u32 && (sib & 7u32) == 5u32) && base == reg_idx { return true; }
+                        if idx_r != 4u32 && idx_r == reg_idx { return true; }
+                    }
+                } else if !(mod_f == 0u32 && rm3 == 5u32) && rm_f == reg_idx {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // 0x0F movzx/movsx/cmov/etc.
+        if op == 0x0Fu32 && op_pc + 2u32 < end_pc {
+            let op2 = code_byte_at(code, op_pc + 1u32);
+            let modrm = code_byte_at(code, op_pc + 2u32);
+            let mod_f = (modrm >> 6) & 3u32;
+            let rm_f = (rex_b << 3) | (modrm & 7u32);
+            if (op2 == 0xB6u32 || op2 == 0xB7u32 || op2 == 0xBEu32 || op2 == 0xBFu32 || (op2 >= 0x40u32 && op2 <= 0x4Fu32)) &&
+                mod_f == 3u32 && rm_f == reg_idx {
+                return true;
+            }
+        }
+        return false;
+    }
+    // XMM register read check (SSE 0x0F and VEX 0xC4/0xC5).
+    if op == 0x0Fu32 && op_pc + 2u32 < end_pc {
+        let op2 = code_byte_at(code, op_pc + 1u32);
+        let modrm = code_byte_at(code, op_pc + 2u32);
+        let mod_f = (modrm >> 6) & 3u32;
+        let reg_f = (rex_r << 3) | ((modrm >> 3) & 7u32);
+        let rm_f = (rex_b << 3) | (modrm & 7u32);
+        if op2 == 0x10u32 || op2 == 0x28u32 || op2 == 0x6Fu32 {
+            return mod_f == 3u32 && rm_f == reg_idx;
+        }
+        if op2 == 0x11u32 || op2 == 0x29u32 || op2 == 0x7Eu32 || op2 == 0x7Fu32 || op2 == 0xD6u32 {
+            return reg_f == reg_idx;
+        }
+        if op2 == 0x2Eu32 || op2 == 0x2Fu32 || (op2 >= 0x51u32 && op2 <= 0x5Fu32) {
+            return reg_f == reg_idx || (mod_f == 3u32 && rm_f == reg_idx);
+        }
+        return false;
+    }
+    if op == 0xC5u32 && op_pc + 3u32 < end_pc {
+        let v1 = code_byte_at(code, op_pc + 1u32);
+        let vop = code_byte_at(code, op_pc + 2u32);
+        let modrm = code_byte_at(code, op_pc + 3u32);
+        let vr = if (v1 & 128u32) == 0u32 { 1u32 } else { 0u32 };
+        let vvvv = ((v1 >> 3) & 15u32) ^ 15u32;
+        let mod_f = (modrm >> 6) & 3u32;
+        let reg_f = (vr << 3) | ((modrm >> 3) & 7u32);
+        let rm_f = modrm & 7u32;
+        if vop == 0x10u32 || vop == 0x28u32 || vop == 0x6Fu32 {
+            return (mod_f == 3u32 && rm_f == reg_idx) || (vop == 0x10u32 && mod_f == 3u32 && vvvv == reg_idx);
+        }
+        if vop == 0x11u32 || vop == 0x29u32 || vop == 0x7Eu32 || vop == 0x7Fu32 || vop == 0xD6u32 {
+            return reg_f == reg_idx;
+        }
+        return false;
+    }
+    if op == 0xC4u32 && op_pc + 4u32 < end_pc {
+        let v1 = code_byte_at(code, op_pc + 1u32);
+        let v2 = code_byte_at(code, op_pc + 2u32);
+        let vop = code_byte_at(code, op_pc + 3u32);
+        let modrm = code_byte_at(code, op_pc + 4u32);
+        let vr = if (v1 & 128u32) == 0u32 { 1u32 } else { 0u32 };
+        let vb = if (v1 & 32u32) == 0u32 { 1u32 } else { 0u32 };
+        let vvvv = ((v2 >> 3) & 15u32) ^ 15u32;
+        let mod_f = (modrm >> 6) & 3u32;
+        let reg_f = (vr << 3) | ((modrm >> 3) & 7u32);
+        let rm_f = (vb << 3) | (modrm & 7u32);
+        if vop == 0x10u32 || vop == 0x28u32 || vop == 0x6Fu32 {
+            return (mod_f == 3u32 && rm_f == reg_idx) || (vop == 0x10u32 && mod_f == 3u32 && vvvv == reg_idx);
+        }
+        if vop == 0x11u32 || vop == 0x29u32 || vop == 0x7Eu32 || vop == 0x7Fu32 || vop == 0xD6u32 {
+            return reg_f == reg_idx;
+        }
+    }
+    false
+}
+
+// Post-emit verifier for `native_call_node` forwarded inputs (`H07-1` indexed RAW_STORE
+// clobbering forwarded RAX, and `H07-5` win64_var clobbering live-in XMM0..XMM2 before
+// a later float arg reads it).
+#locality("cold")
+fn x86_clobber_check_call_fwd(ins: Words, tape: &InstructionTape, module: Words, row: U32) -> U32 {
+    returns(r => r < 192u32 && (r == 0u32 || r >= 128u32))
+    let tlen = tape.len();
+    if ins.length < 2u32 || row < TAPE_FIRST_NODE || row >= tlen { return 0u32; }
+    let end_pc = ins[0];
+    if end_pc == 0u32 { return 0u32; }
+    if (&tape.items[row]).kind.raw() != OP_CALL { return 0u32; }
+    let callee = (&tape.items[row]).prop_1;
+    let is_ext = module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN;
+    let raw = if is_ext { module[callee + MOD_FN_BODY_STORE] } else { 0u32 };
+
+    // H07-1: Indexed RAW_STORE8/32/64 with forwarded `val` in RAX must read RAX before overwriting RAX.
+    if is_ext && (raw == RAW_STORE8 || raw == RAW_STORE32 || raw == RAW_STORE64) && !tape.is_debug_preserved() {
+        let idxp = x86_raw_idx_parts_it(tape, row, module);
+        if idxp != 0u64 {
+            let l0 = (&tape.items[row]).prop_2;
+            let l1 = if l0 >= TAPE_FIRST_NODE && l0 < tlen { (&tape.items[l0]).prop_2 } else { 0u32 };
+            if l1 >= TAPE_FIRST_NODE && l1 < tlen {
+                let idx_n = clob_unalias(tape, u32_high(idxp));
+                let val_n = clob_unalias(tape, (&tape.items[l1]).prop_1);
+                if native_forwarded_it(tape, val_n) && val_n != idx_n {
+                    let dec: Array<U32> = [];
+                    var pc = 0u32;
+                    while pc < end_pc {
+                        invariant pc <= end_pc;
+                        decreases end_pc - pc;
+                        let pre = x86_scan_prefixes(ins, pc, end_pc);
+                        let op_pc = u32_low(pre);
+                        let pflags = u32_high(pre);
+                        if op_pc >= end_pc { break; }
+                        let _ = reset_words(&dec, 0u32);
+                        let next_pc = x86_decode_1b_row(ins, pc, op_pc, end_pc, pflags, &dec);
+                        if next_pc <= pc || next_pc > end_pc || dec.length < 8u32 { break; }
+                        if x86_insn_reads_fwd_reg(ins, op_pc, next_pc, pflags, X86_REG_RAX, false) {
+                            return 0u32;
+                        }
+                        if (dec[2] & (1u32 << X86_REG_RAX)) != 0u32 {
+                            return 128u32 + X86_REG_RAX;
+                        }
+                        pc = next_pc;
+                    }
+                }
+            }
+        }
+        return 0u32;
+    }
+
+    // H07-5: Win64 variadic call with live-in XMM arg j > 0 whose source XMM register sreg < j
+    // is targeted by an earlier float arg k == sreg (different value) must read xmm[sreg] before writing it.
+    let win_abi = (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & PLATFORM_FLAG_WIN_ABI) != 0u32;
+    if raw == 0u32 && win_abi && is_variadic_fn(module, callee) {
+        let aval: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+        let aflt: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+        let asrc: Array<U32> = [32u32, 32u32, 32u32, 32u32];
+        var scan = (&tape.items[row]).prop_2;
+        var ord = 0u32;
+        while scan != 0u32 && ord < 4u32 {
+            invariant ord <= 4u32;
+            decreases 4u32 - ord;
+            if scan < TAPE_FIRST_NODE || scan >= tlen { break; }
+            let sv = clob_unalias(tape, (&tape.items[scan]).prop_1);
+            aval[ord] = sv;
+            let sty = (&tape.items[sv]).item_type.raw();
+            if float_type(sty) {
+                aflt[ord] = 1u32;
+                let sop = (&tape.items[sv]).kind.raw();
+                let sp5 = (&tape.items[sv]).prop_5;
+                var sreg = 32u32;
+                if sop == OP_CONST {
+                    if sp5 >= HOME_XMM_TAG { sreg = sp5 & 15u32; }
+                } else if sop == OP_CALL {
+                    if sp5 == 0u32 && x86_float_in_xmm0(tape, sv) { sreg = 0u32; }
+                } else {
+                    let sh = if sop == OP_PARAM && sp5 < HOME_XMM_TAG { (&tape.items[sv]).prop_1 } else { sp5 };
+                    if sh >= HOME_XMM_TAG { sreg = sh & 15u32; }
+                    else if sop != OP_PARAM && sh == 0u32 && x86_float_in_xmm0(tape, sv) { sreg = 0u32; }
+                }
+                asrc[ord] = sreg;
+            }
+            ord = ord + 1u32;
+            scan = (&tape.items[scan]).prop_2;
+        }
+        if ord > 1u32 {
+        var j = 1u32;
+        while j < ord {
+            invariant j <= ord;
+            decreases ord - j;
+            let sreg = asrc[j];
+            if aflt[j] != 0u32 && sreg < j && sreg < 4u32 && aflt[sreg] != 0u32 && aval[sreg] != aval[j] {
+                if asrc[sreg] == sreg { return 144u32 + sreg; }
+                let dec: Array<U32> = [];
+                var pc = 0u32;
+                var consumed = false;
+                while pc < end_pc {
+                    invariant pc <= end_pc;
+                    decreases end_pc - pc;
+                    let pre = x86_scan_prefixes(ins, pc, end_pc);
+                    let op_pc = u32_low(pre);
+                    let pflags = u32_high(pre);
+                    if op_pc >= end_pc { break; }
+                    let _ = reset_words(&dec, 0u32);
+                    let next_pc = x86_decode_1b_row(ins, pc, op_pc, end_pc, pflags, &dec);
+                    if next_pc <= pc || next_pc > end_pc || dec.length < 8u32 { break; }
+                    if (dec[3] & 15u32) == CLOBBER_K_CALL { break; }
+                    if x86_insn_reads_fwd_reg(ins, op_pc, next_pc, pflags, sreg, true) {
+                        consumed = true;
+                        break;
+                    }
+                    if ((dec[2] >> (16u32 + sreg)) & 1u32) != 0u32 {
+                        return 144u32 + sreg;
+                    }
+                    pc = next_pc;
+                }
+                if !consumed { return 144u32 + sreg; }
+            }
+            j = j + 1u32;
+        }
+        }
+    }
+    0u32
+}
+
+// Post-emit verifier for `bw_emit_edge_moves_bw` (`H07-3`):
+// `move_log` uses stride 4 in emitted execution order: [m_start, m_end, src_val, src_reg].
+// Enforces:
+//   1. No two distinct `src_val`s share the same incoming `src_reg < X86_REG_NONE`.
+//   2. No earlier emitted move overwrites a GP register read as `src_reg` by a later move
+//      (e.g., stack-to-stack fallback clobbering RAX before a later RAX-sourced move).
+#locality("cold")
+fn x86_clobber_check_edge_moves(ins: Words, move_log: Words) -> U32 {
+    returns(r => r < 144u32 && (r == 0u32 || r >= 128u32))
+    let mlen = move_log.length;
+    if ins.length < 2u32 || mlen < 4u32 { return 0u32; }
+    let end_pc = ins[0];
+    let n = mlen >> 2;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n;
+        decreases n - i;
+        let sr_i = move_log[(i << 2) + 3u32];
+        if sr_i < X86_REG_NONE {
+            let sv_i = move_log[(i << 2) + 2u32];
+            var j = i + 1u32;
+            while j < n {
+                invariant j <= n;
+                decreases n - j;
+                if move_log[(j << 2) + 3u32] == sr_i && move_log[(j << 2) + 2u32] != sv_i {
+                    return 128u32 + sr_i;
+                }
+                j = j + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    let dec: Array<U32> = [];
+    var written_gp = 0u32;
+    i = 0u32;
+    while i < n {
+        invariant i <= n;
+        decreases n - i;
+        let ms = move_log[i << 2];
+        let me = move_log[(i << 2) + 1u32];
+        let sr = move_log[(i << 2) + 3u32];
+        if sr < X86_REG_NONE && ((written_gp >> sr) & 1u32) != 0u32 {
+            return 128u32 + sr;
+        }
+        let lim = if me <= end_pc { me } else { end_pc };
+        var pc = if ms <= lim { ms } else { lim };
+        while pc < lim {
+            invariant pc <= lim;
+            decreases lim - pc;
+            let pre = x86_scan_prefixes(ins, pc, lim);
+            let op_pc = u32_low(pre);
+            let pflags = u32_high(pre);
+            if op_pc >= lim { break; }
+            let _ = reset_words(&dec, 0u32);
+            let next_pc = x86_decode_1b_row(ins, pc, op_pc, lim, pflags, &dec);
+            if next_pc <= pc || next_pc > lim || dec.length < 8u32 { break; }
+            written_gp = written_gp | (dec[2] & 0xFFFFu32);
+            pc = next_pc;
+        }
+        i = i + 1u32;
+    }
+    0u32
 }
 
 // Post-emit whole-function x86-64 machine-code verifier.
@@ -5570,6 +6113,7 @@ fn arm_invalidate_popped_slots(cur_slots: Words, new_sp: U32, saved_gp_fp: U64) 
 //   - `STXR`/`STLXR`/`STXP`/`STLXP`/`CAS`/`CASP` status register `Ws` write tracking
 //   - `MRS`/`FMOV Xd, Vn.D[1]`/`UMOV`/`SMOV`/`FCVT*`/`LD1..LD4`/writeback `Rn` & `x16/x17` self-clobber
 //   - 16-byte SP alignment at `BL`/`BLR`, exact SP balance at `RET`, and fail-closed unknown-opcode rejection (`1151`)
+#locality("cold")
 fn native_arm_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_span: U64, saved_masks: U64) -> U32 {
     returns(r => r < 1152u32 && (r == 0u32 || r >= 1024u32))
     let fn_start_pc = u32_low(pc_span);
@@ -5698,6 +6242,9 @@ fn native_arm_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
         var x16_fd = if reachable { bb_st_buf[bbase + 10u32] } else { CLOBBER_SP_UNKNOWN };
         var x17_c = CLOBBER_SP_UNKNOWN;
         var prev_scratch_write = 0u32;
+        var prev_vec_ovw = 0u32;
+        var x8_imm_st = 0u32;
+        var sret_x8_live = reachable && bb == 0u32 && fn_row != 0u32 && fn_uses_sret(module, fn_row);
         var sk = 0u32;
         while sk < 21u32 {
             invariant sk <= 21u32;
@@ -5726,6 +6273,54 @@ fn native_arm_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
             let op0 = (w >> 25) & 15u32;
             let br = arm_decode_branch_info(w, idx);
             let kind = u32_low(br);
+            // Detect NEON FMA alias clobber (`H08-4`) in whole-function ARM64 code.
+            if (w & 0xBF20_FC00u32) == 0x0E20_CC00u32 {
+                let fvd = w & 31u32;
+                let fvn = (w >> 5) & 31u32;
+                let fvm = (w >> 16) & 31u32;
+                if prev_vec_ovw == (fvd | 32u32) && (fvd == fvn || fvd == fvm) {
+                    return 1056u32 + fvd;
+                }
+                prev_vec_ovw = 0u32;
+            } else if (w & 0xFFE0_FC00u32) == 0x4EA0_1C00u32 {
+                let ovd = w & 31u32;
+                let ovn = (w >> 5) & 31u32;
+                let ovm = (w >> 16) & 31u32;
+                prev_vec_ovw = if ovn == ovm && ovd != ovn { ovd | 32u32 } else { 0u32 };
+            } else if (w & 0xBFBF_FC00u32) == 0x2EA0_F800u32 {
+                prev_vec_ovw = (w & 31u32) | 32u32;
+            } else {
+                prev_vec_ovw = 0u32;
+            }
+            // Detect `arm_mem_uimm` `x8` scratch clobber (`H08-14`):
+            // 1) `add xD, x8, x8` immediately after `movz/movk x8` (overwrote base x8 before add).
+            // 2) `str x8/w8, [x16/x17]` immediately after `movz/movk x8; add x16/x17, base, x8` (overwrote rt x8).
+            if x8_imm_st == 1u32 && (w & 0xFFFF_FFE0u32) == 0x8B08_0100u32 {
+                return 1024u32 + 8u32;
+            }
+            if x8_imm_st == 2u32 && (op0 == 12u32 || op0 == 14u32) && (w & (1u32 << 26)) == 0u32 &&
+                (w & 0x00C0_0000u32) == 0u32 && (w & 31u32) == 8u32 {
+                let srn = (w >> 5) & 31u32;
+                if srn == 16u32 || srn == 17u32 { return 1024u32 + 8u32; }
+            }
+            var next_x8_imm_st = 0u32;
+            if (w & 0x7F80_001Fu32) == 0x5280_0008u32 || (w & 0x7F80_001Fu32) == 0x7280_0008u32 {
+                next_x8_imm_st = 1u32;
+            } else if x8_imm_st == 1u32 && (w & 0xFFFF_FC00u32) == 0x8B08_0000u32 {
+                let ard = w & 31u32;
+                if ard == 16u32 || ard == 17u32 { next_x8_imm_st = 2u32; }
+            }
+            if sret_x8_live {
+                // Check if instruction reads x8 (saves or moves sret pointer) before any write to x8.
+                let reads_x8 = if op0 == 4u32 || op0 == 6u32 || op0 == 12u32 || op0 == 14u32 {
+                    ((w >> 5) & 31u32) == 8u32 ||
+                    ((w & (1u32 << 26)) == 0u32 && (w & 0x00C0_0000u32) == 0u32 && (w & 31u32) == 8u32) ||
+                    ((w & 0x3A40_0000u32) == 0x2800_0000u32 && ((w & 31u32) == 8u32 || ((w >> 10) & 31u32) == 8u32))
+                } else if op0 == 8u32 || op0 == 9u32 || op0 == 5u32 || op0 == 13u32 {
+                    ((w >> 5) & 31u32) == 8u32 || (((w >> 16) & 31u32) == 8u32 && (op0 == 5u32 || op0 == 13u32))
+                } else { false };
+                if reads_x8 { sret_x8_live = false; }
+            }
             var cur_gp_w = 0u32;
             var cur_fp_w = 0u32;
             let old_sp = sp_d;
@@ -5939,10 +6534,10 @@ fn native_arm_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
                     sfp = u32_high(inv_v);
                 }
 
-                // Detect intra-instruction `str x16/x17, [x16/x17]` right after writing that scratch reg.
+                // Detect intra-instruction `str x8/x16/x17, [x8/x16/x17]` right after writing that scratch reg.
                 if (op0 == 12u32 || op0 == 14u32) && !is_v && (w & 0x00C0_0000u32) == 0u32 {
                     let srt = w & 31u32;
-                    if (srt == 16u32 || srt == 17u32) && srt == rn && ((prev_scratch_write >> srt) & 1u32) != 0u32 {
+                    if (srt == 8u32 || srt == 16u32 || srt == 17u32) && srt == rn && ((prev_scratch_write >> srt) & 1u32) != 0u32 {
                         return 1024u32 + srt;
                     }
                 }
@@ -6078,14 +6673,11 @@ fn native_arm_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
                     }
                 }
             } else if op0 == 7u32 || op0 == 15u32 {
-                if (w & 0x7FBF_FC00u32) == 0x1E26_0000u32 ||
-                    (w & 0xFFFF_FC00u32) == 0x9EAE_0000u32 ||
-                    (w & 0xBFE0_FC00u32) == 0x0E00_3C00u32 ||
-                    (w & 0xBFE0_FC00u32) == 0x0E00_2C00u32 ||
-                    (w & 0x7F3E_FC00u32) == 0x1E38_0000u32 {
+                let fp_dk = arm_fp_op_dest_kind(w);
+                if fp_dk == 1u32 {
                     let rd = w & 31u32;
                     if rd < 31u32 { cur_gp_w = cur_gp_w | (1u32 << rd); }
-                } else if (w & 0x7F20_FC00u32) != 0x1E20_2000u32 {
+                } else if fp_dk == 2u32 {
                     cur_fp_w = cur_fp_w | (1u32 << (w & 31u32));
                 }
             }
@@ -6127,11 +6719,14 @@ fn native_arm_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
                 if un_fp != 0u32 { return 1056u32 + clobber_first_set_bit32(un_fp); }
             }
 
+            if sret_x8_live && (cur_gp_w & (1u32 << 8)) != 0u32 { return 1024u32 + 8u32; }
+            if kind == CLOBBER_K_CALL || kind == CLOBBER_K_ICALL { sret_x8_live = false; }
             x16_c = next_x16_c;
             x17_c = next_x17_c;
             x16_fd = next_x16_fd;
             fp_d = next_fp_d;
-            prev_scratch_write = cur_gp_w & ((1u32 << 16) | (1u32 << 17));
+            x8_imm_st = next_x8_imm_st;
+            prev_scratch_write = cur_gp_w & ((1u32 << 8) | (1u32 << 16) | (1u32 << 17));
             idx = idx + 1u32;
         }
 
@@ -6329,32 +6924,6 @@ fn rv_invalidate_popped_slots(cur_slots: Words, new_sp: U32, saved_gp_fp: U64) -
     u32_pair(sgp, sfp)
 }
 
-fn rv_track_imm_reg(w: U32, reg: U32, cur_val: U32) -> U32 {
-    let op = w & 127u32;
-    let rd = (w >> 7) & 31u32;
-    prove op <= 127u32 && rd <= 31u32;
-    if rd != reg { return cur_val; }
-    let f3 = (w >> 12) & 7u32;
-    let rs1 = (w >> 15) & 31u32;
-    if op == 0x37u32 { return w & 0xFFFF_F000u32; } // lui
-    if op == 0x13u32 {
-        let imm = rv_sext_i_imm(w);
-        if f3 == 0u32 {
-            if rs1 == 0u32 { return imm; }
-            if rs1 == reg && cur_val != CLOBBER_SP_UNKNOWN { return cur_val + imm; }
-        } else if f3 == 1u32 && rs1 == reg && cur_val != CLOBBER_SP_UNKNOWN {
-            return cur_val << ((w >> 20) & 31u32);
-        } else if f3 == 6u32 && rs1 == reg && cur_val != CLOBBER_SP_UNKNOWN {
-            return cur_val | imm;
-        }
-    } else if op == 0x1Bu32 && f3 == 0u32 {
-        let imm = rv_sext_i_imm(w);
-        if rs1 == 0u32 { return imm; }
-        if rs1 == reg && cur_val != CLOBBER_SP_UNKNOWN { return cur_val + imm; }
-    }
-    CLOBBER_SP_UNKNOWN
-}
-
 fn rv_track_imm_src(w: U32, src_val: U32) -> U32 {
     let op = w & 127u32;
     let f3 = (w >> 12) & 7u32;
@@ -6405,6 +6974,7 @@ fn rv_track_frame_off(w: U32, sp_d: U32, fp_d: U32, rs2_c: U32) -> U32 {
 //   - Per-basic-block RVV `cur_lmul` (reset/conflict on mismatched merges; never leaks across branches)
 //   - Accurate RVV `OP-V` widening (`2 * cur_lmul`), mask/reduction (`1` reg), and whole-reg move rules
 //   - 16-byte SP alignment at `JAL`/`JALR` calls, exact SP balance at `RET`, and fail-closed unknown-opcode rejection (`1151`)
+#locality("cold")
 fn native_rv_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_span: U64, saved_masks: U64) -> U32 {
     returns(r => r < 1152u32 && (r == 0u32 || r >= 1024u32))
     let fn_start_pc = u32_low(pc_span);
@@ -6535,9 +7105,17 @@ fn native_rv_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_spa
         var t0_c = if reachable { bb_st_buf[bbase + 10u32] } else { CLOBBER_SP_UNKNOWN };
         var t1_c = CLOBBER_SP_UNKNOWN;
         var t4_c = CLOBBER_SP_UNKNOWN;
+        var t5_c = CLOBBER_SP_UNKNOWN;
+        var t6_c = CLOBBER_SP_UNKNOWN;
         var t0_fd = CLOBBER_SP_UNKNOWN;
         var t1_fd = CLOBBER_SP_UNKNOWN;
         var t4_fd = CLOBBER_SP_UNKNOWN;
+        var t5_fd = CLOBBER_SP_UNKNOWN;
+        var t6_fd = CLOBBER_SP_UNKNOWN;
+        var prev_w = 0u32;
+        var popcnt_t4_st = 0u32;
+        var bswap_t3_st = 0u32;
+        var bswap_t4_st = 0u32;
         var sk = 0u32;
         while sk < 27u32 {
             invariant sk <= 27u32;
@@ -6573,6 +7151,72 @@ fn native_rv_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_spa
             let f7 = (w >> 25) & 127u32;
             let br = rv_decode_branch_info(code, base_wi, idx);
             let kind = u32_low(br);
+
+            // Detect RV64 `--no-zbb` bitmanip & abs self-clobber (`H08-2`) when input `rs` aliases scratch `t2(7)/t3(28)/t4(29)`.
+            if op == 0x33u32 && f3 == 4u32 && f7 == 0u32 && rs1 == 7u32 && rs2 == 7u32 {
+                // `xor rd, t2, t2` after `srai[w] t2, t2, 31/63` (abs32/abs64 with rl == t2)
+                return 1024u32 + 7u32;
+            }
+            if op == 0x33u32 && f3 == 6u32 && f7 == 5u32 && rs1 == 7u32 && rs2 == 7u32 {
+                // `max rd, t2, t2` after `sub t2, x0, t2` (zbb abs64 with rl == t2)
+                return 1024u32 + 7u32;
+            }
+            if op == 0x33u32 && (f3 == 6u32 || f3 == 7u32) && f7 == 0u32 && rd == 7u32 && rs1 == 28u32 && rs2 == 28u32 {
+                // `or/and t2, t3, t3` (clz_gc / ctz_gc with rs == t3)
+                return 1024u32 + 28u32;
+            }
+            if (op == 0x33u32 || op == 0x3Bu32) && f3 == 0u32 && f7 == 32u32 && rd == 7u32 && rs1 == 28u32 && rs2 == 28u32 {
+                // `sub[w] t2, t3, t3` (popcnt32/64_gc with rs == t3)
+                return 1024u32 + 28u32;
+            }
+            if (prev_w == ((24u32 << 20) | (7u32 << 15) | (1u32 << 12) | (7u32 << 7) | 27u32) &&
+                w == ((24u32 << 20) | (7u32 << 15) | (5u32 << 12) | (28u32 << 7) | 27u32)) ||
+               (prev_w == ((32u32 << 20) | (7u32 << 15) | (1u32 << 12) | (7u32 << 7) | 19u32) &&
+                w == ((32u32 << 20) | (7u32 << 15) | (5u32 << 12) | (28u32 << 7) | 19u32)) {
+                // `slli[w] t2, t2, 24/32; srli[w] t3, t2, 24/32` (bswap_gc with rs == t2)
+                return 1024u32 + 7u32;
+            }
+            if popcnt_t4_st == 2u32 && (op == 0x33u32 || op == 0x3Bu32) && f3 == 0u32 && f7 == 32u32 &&
+                rd == 7u32 && rs1 == 29u32 && rs2 == 28u32 {
+                // `srli[w] t3, t4, 1; ... (write t4) ...; sub[w] t2, t4, t3` (popcnt_gc with rs == t4)
+                return 1024u32 + 29u32;
+            }
+            if bswap_t3_st == 3u32 && w == ((8u32 << 20) | (28u32 << 15) | (1u32 << 12) | (28u32 << 7) | 27u32) {
+                // `slliw t2, t3, 24; srliw t3, t3, 24; or t2, t2, t3; slliw t3, t3, 8` (bswap32_gc with rs == t3)
+                return 1024u32 + 28u32;
+            }
+            if bswap_t4_st == 3u32 && w == ((8u32 << 20) | (29u32 << 15) | (5u32 << 12) | (28u32 << 7) | 27u32) {
+                // `lui t4, 0xff0; and t3, t3, t4; or t2, t2, t3; srliw t3, t4, 8` (bswap32_gc with rs == t4)
+                return 1024u32 + 29u32;
+            }
+            // Advance RV64 bitmanip self-clobber state trackers.
+            if w == ((1u32 << 20) | (29u32 << 15) | (5u32 << 12) | (28u32 << 7) | 19u32) ||
+                w == ((1u32 << 20) | (29u32 << 15) | (5u32 << 12) | (28u32 << 7) | 27u32) {
+                popcnt_t4_st = 1u32;
+            } else if popcnt_t4_st >= 1u32 {
+                if kind == CLOBBER_K_CALL || kind == CLOBBER_K_ICALL { popcnt_t4_st = 0u32; }
+                else if rd == 29u32 && (op == 0x37u32 || op == 0x13u32 || op == 0x1Bu32 || op == 0x33u32) { popcnt_t4_st = 2u32; }
+                else if !(op == 0x33u32 && f3 == 7u32 && f7 == 0u32 && rd == 28u32 && rs1 == 28u32 && rs2 == 29u32) && rd == 28u32 { popcnt_t4_st = 0u32; }
+            }
+            if w == ((24u32 << 20) | (28u32 << 15) | (1u32 << 12) | (7u32 << 7) | 27u32) {
+                bswap_t3_st = 1u32;
+            } else if bswap_t3_st == 1u32 && w == ((24u32 << 20) | (28u32 << 15) | (5u32 << 12) | (28u32 << 7) | 27u32) {
+                bswap_t3_st = 2u32;
+            } else if bswap_t3_st == 2u32 && w == ((28u32 << 20) | (7u32 << 15) | (6u32 << 12) | (7u32 << 7) | 51u32) {
+                bswap_t3_st = 3u32;
+            } else {
+                bswap_t3_st = 0u32;
+            }
+            if w == ((4080u32 << 12) | (29u32 << 7) | 55u32) {
+                bswap_t4_st = 1u32;
+            } else if bswap_t4_st == 1u32 && w == ((29u32 << 20) | (28u32 << 15) | (7u32 << 12) | (28u32 << 7) | 51u32) {
+                bswap_t4_st = 2u32;
+            } else if bswap_t4_st == 2u32 && w == ((28u32 << 20) | (7u32 << 15) | (6u32 << 12) | (7u32 << 7) | 51u32) {
+                bswap_t4_st = 3u32;
+            } else {
+                bswap_t4_st = 0u32;
+            }
+            prev_w = w;
 
             let old_sp = sp_d;
             var cur_gp_w = 0u32;
@@ -6618,6 +7262,8 @@ fn native_rv_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_spa
                 else if rs1 == 5u32 { t0_fd }
                 else if rs1 == 6u32 { t1_fd }
                 else if rs1 == 29u32 { t4_fd }
+                else if rs1 == 30u32 { t5_fd }
+                else if rs1 == 31u32 { t6_fd }
                 else { CLOBBER_SP_UNKNOWN };
 
             if op == 0x23u32 && f3 <= 3u32 && base_d != CLOBBER_SP_UNKNOWN {
@@ -6760,20 +7406,30 @@ fn native_rv_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_spa
                 t0_c = CLOBBER_SP_UNKNOWN;
                 t1_c = CLOBBER_SP_UNKNOWN;
                 t4_c = CLOBBER_SP_UNKNOWN;
+                t5_c = CLOBBER_SP_UNKNOWN;
+                t6_c = CLOBBER_SP_UNKNOWN;
                 t0_fd = CLOBBER_SP_UNKNOWN;
                 t1_fd = CLOBBER_SP_UNKNOWN;
                 t4_fd = CLOBBER_SP_UNKNOWN;
+                t5_fd = CLOBBER_SP_UNKNOWN;
+                t6_fd = CLOBBER_SP_UNKNOWN;
             } else {
                 let prev_t0_c = t0_c;
                 let prev_t1_c = t1_c;
                 let prev_t4_c = t4_c;
+                let prev_t5_c = t5_c;
+                let prev_t6_c = t6_c;
                 let src1_c = if rs1 == 5u32 { prev_t0_c }
                     else if rs1 == 6u32 { prev_t1_c }
                     else if rs1 == 29u32 { prev_t4_c }
+                    else if rs1 == 30u32 { prev_t5_c }
+                    else if rs1 == 31u32 { prev_t6_c }
                     else { CLOBBER_SP_UNKNOWN };
                 let src2_c = if rs2 == 5u32 { prev_t0_c }
                     else if rs2 == 6u32 { prev_t1_c }
                     else if rs2 == 29u32 { prev_t4_c }
+                    else if rs2 == 30u32 { prev_t5_c }
+                    else if rs2 == 31u32 { prev_t6_c }
                     else { CLOBBER_SP_UNKNOWN };
                 if (cur_gp_w & (1u32 << 5)) != 0u32 {
                     t0_c = rv_track_imm_src(w, src1_c);
@@ -6786,6 +7442,14 @@ fn native_rv_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_spa
                 if (cur_gp_w & (1u32 << 29)) != 0u32 {
                     t4_c = rv_track_imm_src(w, src1_c);
                     t4_fd = rv_track_frame_off(w, sp_d, fp_d, src2_c);
+                }
+                if (cur_gp_w & (1u32 << 30)) != 0u32 {
+                    t5_c = rv_track_imm_src(w, src1_c);
+                    t5_fd = rv_track_frame_off(w, sp_d, fp_d, src2_c);
+                }
+                if (cur_gp_w & (1u32 << 31)) != 0u32 {
+                    t6_c = rv_track_imm_src(w, src1_c);
+                    t6_fd = rv_track_frame_off(w, sp_d, fp_d, src2_c);
                 }
             }
 

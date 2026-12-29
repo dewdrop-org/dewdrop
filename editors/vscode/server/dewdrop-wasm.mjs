@@ -216,7 +216,16 @@ export async function compileWithWasm(options = {}) {
       virtualMap.set(normalizeVirtualKey(k), bytes);
     }
   }
-  const preopenRoot = options.preopenDir ? path.resolve(options.preopenDir) : null;
+  const preopenRoot = options.preopenDir
+    ? (() => {
+        const resolved = path.resolve(options.preopenDir);
+        try {
+          return fs.realpathSync(resolved);
+        } catch {
+          return resolved;
+        }
+      })()
+    : null;
 
   const argv = ['dewdrop', ...(options.args || [])];
   const encodedArgs = argv.map((a) => {
@@ -252,12 +261,27 @@ export async function compileWithWasm(options = {}) {
     }
     if (preopenRoot) {
       const candidate = path.resolve(preopenRoot, norm);
-      // Prevent escaping preopen root unless exact path matches
+      // Prevent escaping preopen root (including via symlinks)
       const rel = path.relative(preopenRoot, candidate);
-      if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      if (
+        rel !== '..' &&
+        !rel.startsWith('..' + path.sep) &&
+        !rel.startsWith('../') &&
+        !rel.startsWith('..\\') &&
+        !path.isAbsolute(rel)
+      ) {
         try {
-          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-            return new Uint8Array(fs.readFileSync(candidate));
+          const realCandidate = fs.realpathSync(candidate);
+          const realRel = path.relative(preopenRoot, realCandidate);
+          if (
+            realRel !== '..' &&
+            !realRel.startsWith('..' + path.sep) &&
+            !realRel.startsWith('../') &&
+            !realRel.startsWith('..\\') &&
+            !path.isAbsolute(realRel) &&
+            fs.statSync(realCandidate).isFile()
+          ) {
+            return new Uint8Array(fs.readFileSync(realCandidate));
           }
         } catch {
           return null;

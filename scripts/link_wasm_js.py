@@ -19,6 +19,7 @@ from checked_runtime import (
 from link_wasm import (
     FEATURES,
     HEADER,
+    RELEASE_OPT_PASSES,
     encode,
     exports as read_exports,
     imports as read_imports,
@@ -618,9 +619,15 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     if has_bytes:
         js.append(f"  let bytesTop = {abi['static_bytes_end']};")
         js.append("  function __allocBytes(byteLen) {")
+        js.append("    if (!Number.isSafeInteger(byteLen) || byteLen < 0 || byteLen > 0x7ffffff8) {")
+        js.append("      throw new DewTrapError(`Byte allocation size out of range: ${byteLen}`);")
+        js.append("    }")
         js.append("    const total = (4 + byteLen + 3) & ~3;")
         js.append("    const ptr = bytesTop;")
         js.append("    const needed = ptr + total;")
+        js.append("    if (needed > 0xffffffff) {")
+        js.append("      throw new DewTrapError(`Linear memory byte arena exhausted (needed ${needed} bytes)`);")
+        js.append("    }")
         js.append("    if (needed > rt.$bytes.buffer.byteLength) {")
         js.append("      rt.$bytes.grow(Math.ceil((needed - rt.$bytes.buffer.byteLength) / 65536));")
         js.append("    }")
@@ -630,8 +637,15 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         js.append("  function __hoistString(offset) {")
         js.append("    const ptr = offset >>> 0;")
         js.append("    if (ptr === 0) return null;")
+        js.append("    const bufLen = rt.$bytes.buffer.byteLength;")
+        js.append("    if (ptr + 4 > bufLen) {")
+        js.append("      throw new DewTrapError(`Invalid string slice header at ${ptr} (buffer length ${bufLen})`);")
+        js.append("    }")
         js.append("    const dv = new DataView(rt.$bytes.buffer);")
         js.append("    const len = dv.getUint32(ptr, true);")
+        js.append("    if (ptr + 4 + len > bufLen) {")
+        js.append("      throw new DewTrapError(`Invalid string slice payload at ${ptr} (length ${len}, buffer length ${bufLen})`);")
+        js.append("    }")
         js.append("    return __utf8Dec.decode(new Uint8Array(rt.$bytes.buffer, ptr + 4, len));")
         js.append("  }")
         js.append("  function __lowerString(value) {")
@@ -1172,7 +1186,8 @@ def link_js(args):
 
         combined.write_bytes(replace_exports(combined.read_bytes(), keep_export))
         final = work / "linked.wasm"
-        subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
+        opt_passes = ("--remove-unused-module-elements",) if debug else RELEASE_OPT_PASSES
+        subprocess.run((args.wasm_opt, *FEATURES, *opt_passes,
                         combined, "-o", final), check=True)
         linked_bytes = debug.finalize(final) if debug else final.read_bytes()
 

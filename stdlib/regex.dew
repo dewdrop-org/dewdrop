@@ -545,6 +545,89 @@ local fn re_apply_repeat(
     true
 }
 
+local fn re_inst_reserve_slots(insts: &Array<U32>, inst_len: &Array<U32>, count: U32) -> Bool {
+    let cur = inst_len[0u32];
+    if cur > RE_MAX_INSTS || count > RE_MAX_INSTS { return false; }
+    let total = cur + count;
+    if total > RE_MAX_INSTS { return false; }
+    prove total <= RE_MAX_INSTS;
+    var k = 0u32;
+    while k < count {
+        invariant k <= count
+        decreases count - k
+        if !re_inst_push(insts, inst_len, RE_OP_JMP, 0u32, 0u32) { return false; }
+        k = k + 1u32;
+    }
+    true
+}
+
+// Skips a character class body starting right after `[` and returns the index right after `]` (or pat_len).
+local fn re_skip_class(pattern: &Array<U8>, start: U32) -> U32 {
+    let pat_len = pattern.length;
+    if start >= pat_len { return pat_len; }
+    var i = start;
+    if i < pat_len && pattern[i] == b'^' {
+        i = i + 1u32;
+    }
+    var first = true;
+    while i < pat_len {
+        invariant i <= pat_len
+        decreases pat_len - i
+        let c = pattern[i];
+        if c == b']' && !first {
+            return i + 1u32;
+        }
+        first = false;
+        var next_i = i + 1u32;
+        if c == b'\\' && next_i < pat_len {
+            next_i = next_i + 1u32;
+        }
+        if next_i <= i || next_i > pat_len { break; }
+        i = next_i;
+    }
+    pat_len
+}
+
+// Single O(P) pre-scan counting `|` alternations per group (index 0 = root, 1.. = each `(` in order).
+local fn re_count_group_alts(pattern: &Array<U8>, group_alts: &Array<U32>) -> Unit {
+    let pat_len = pattern.length;
+    group_alts.push(0u32);
+    let stack: Array<U32> = [0u32];
+    var depth = 1u32;
+    var i = 0u32;
+    while i < pat_len {
+        invariant i <= pat_len
+        decreases pat_len - i
+        let ch = pattern[i];
+        var next_i = i + 1u32;
+        if ch == b'\\' {
+            if next_i < pat_len { next_i = next_i + 1u32; }
+        } else if ch == b'[' {
+            next_i = re_skip_class(pattern, i + 1u32);
+        } else if ch == b'(' {
+            let gid = group_alts.length;
+            group_alts.push(0u32);
+            if depth < stack.length {
+                stack[depth] = gid;
+            } else {
+                stack.push(gid);
+            }
+            if depth < 0x7fffffffu32 { depth = depth + 1u32; }
+        } else if ch == b')' {
+            if depth > 1u32 { depth = depth - 1u32; }
+        } else if ch == b'|' {
+            if depth > 0u32 {
+                let cur_gid = stack[depth - 1u32];
+                if cur_gid < group_alts.length {
+                    group_alts[cur_gid] = group_alts[cur_gid] + 1u32;
+                }
+            }
+        }
+        if next_i <= i || next_i > pat_len { break; }
+        i = next_i;
+    }
+}
+
 // Compiles regex pattern bytes into flat Array<U32> bytecode in `prog`.
 // Any previous bytecode in `prog` is invalidated immediately (so a failed compile
 // never silently executes a stale pattern). Returns the instruction count on success.
@@ -555,11 +638,23 @@ local fn regex_compile_bytes(pattern: &Array<U8>, prog: &Array<U32>) -> Result<U
     let inst_len: Array<U32> = [0u32];
     let classes: Array<U32> = [];
 
+    // Pre-count `|` alternations per group so each group reserves its SPLIT header slots up front
+    // and patches them in O(1) on `|`, avoiding O(P^2) instruction shifting.
+    let group_alts: Array<U32> = [];
+    re_count_group_alts(pattern, &group_alts);
+    let root_alts = group_alts[0u32];
+    if root_alts > 0u32 && !re_inst_reserve_slots(&insts, &inst_len, root_alts) {
+        return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, 0u32));
+    }
+
     // Explicit group stack (frame 0 is the root expression)
     let grp_start: Array<U32> = [0u32];
-    let grp_branch_start: Array<U32> = [0u32];
+    let grp_branch_start: Array<U32> = [root_alts];
+    let grp_split_cur: Array<U32> = [0u32];
+    let grp_split_end: Array<U32> = [root_alts];
     let grp_jmp_base: Array<U32> = [0u32];
     let grp_depth: Array<U32> = [1u32];
+    var next_gid = 1u32;
 
     let jmp_stack: Array<U32> = [];
     let jmp_len: Array<U32> = [0u32];
@@ -578,14 +673,25 @@ local fn regex_compile_bytes(pattern: &Array<U8>, prog: &Array<U32>) -> Result<U
                 return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
             }
             let cur_pc = inst_len[0u32];
+            let gid = next_gid;
+            next_gid = next_gid + 1u32;
+            let alts = if gid < group_alts.length { group_alts[gid] } else { 0u32 };
+            if alts > 0u32 && !re_inst_reserve_slots(&insts, &inst_len, alts) {
+                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            }
+            let b_pc = inst_len[0u32];
             let d = grp_depth[0u32];
             if d < grp_start.length {
                 grp_start[d] = cur_pc;
-                grp_branch_start[d] = cur_pc;
+                grp_branch_start[d] = b_pc;
+                grp_split_cur[d] = cur_pc;
+                grp_split_end[d] = b_pc;
                 grp_jmp_base[d] = jmp_len[0u32];
             } else {
                 grp_start.push(cur_pc);
-                grp_branch_start.push(cur_pc);
+                grp_branch_start.push(b_pc);
+                grp_split_cur.push(cur_pc);
+                grp_split_end.push(b_pc);
                 grp_jmp_base.push(jmp_len[0u32]);
             }
             grp_depth[0u32] = d + 1u32;
@@ -616,16 +722,20 @@ local fn regex_compile_bytes(pattern: &Array<U8>, prog: &Array<U32>) -> Result<U
         } else if ch == b'|' {
             let d = grp_depth[0u32] - 1u32;
             let b_start = grp_branch_start[d];
-            if !re_inst_insert_slot(&insts, &inst_len, b_start) {
-                return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
+            let split_pc = grp_split_cur[d];
+            let split_end = grp_split_end[d];
+            if split_pc >= split_end {
+                return Result::Err(re_err(REGEX_ERR_SYNTAX, i));
             }
             let jmp_pc = inst_len[0u32];
             if !re_inst_push(&insts, &inst_len, RE_OP_JMP, 0u32, 0u32) {
                 return Result::Err(re_err(REGEX_ERR_TOO_COMPLEX, i));
             }
             let next_branch = inst_len[0u32];
-            re_set_inst(&insts, b_start, RE_OP_SPLIT, b_start + 1u32, next_branch);
+            let alt_target = if split_pc + 1u32 < split_end { split_pc + 1u32 } else { next_branch };
+            re_set_inst(&insts, split_pc, RE_OP_SPLIT, b_start, alt_target);
             re_push_u32_stack(&jmp_stack, &jmp_len, jmp_pc);
+            grp_split_cur[d] = split_pc + 1u32;
             grp_branch_start[d] = next_branch;
             atom_start = RE_NO_ATOM;
         } else if ch == b'*' || ch == b'+' || ch == b'?' {

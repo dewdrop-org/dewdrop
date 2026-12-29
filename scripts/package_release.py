@@ -107,8 +107,25 @@ class ArchiveWriter:
 def extract_archive(archive_path: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     if is_tar_gz(archive_path):
+        dest_real = os.path.realpath(destination)
         with tarfile.open(archive_path, "r:gz") as tf:
-            tf.extractall(destination, filter="data")
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(destination, filter="data")
+            else:
+                members = tf.getmembers()
+                for m in members:
+                    name = m.name
+                    if not name or os.path.isabs(name) or name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":"):
+                        raise ValueError(f"Unsafe tar member path: {name!r}")
+                    norm_name = name.replace("\\", "/")
+                    if ".." in PurePosixPath(norm_name).parts:
+                        raise ValueError(f"Unsafe tar member traversal: {name!r}")
+                    if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+                        raise ValueError(f"Unsafe special tar member: {name!r}")
+                    target = os.path.realpath(os.path.join(dest_real, norm_name))
+                    if os.path.commonpath([dest_real, target]) != dest_real:
+                        raise ValueError(f"Tar member escapes destination: {name!r}")
+                tf.extractall(destination, members=members)
     else:
         dest_real = os.path.realpath(destination)
         with zipfile.ZipFile(archive_path) as zf:

@@ -1087,8 +1087,8 @@ ci-release-stdlib-runtime:
     {{ quote(just_executable()) }} check-scoped-tasks
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} --require-emulators \
-        --output build/foundation-ci --wasmtime "$(mise which wasmtime)" \
-        --wasm-tools "$(mise which wasm-tools)" \
+        --output build/foundation-ci --wasmtime "${WASMTIME:-$(command -v wasmtime || mise which wasmtime)}" \
+        --wasm-tools "${WASM_TOOLS:-$(command -v wasm-tools || mise which wasm-tools)}" \
         --wasi-adapter "${DEW_WASI_SOCKETS_ADAPTER:-${RUNNER_TEMP:-build}/wasi-adapter.wasm}" \
         --wasm-merge "$(command -v wasm-merge)"
     {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
@@ -1107,8 +1107,9 @@ ci-targets-tooling mode="pr":
     {{ quote(just_executable()) }} check-desktop
     {{ quote(just_executable()) }} check-foreign-imports
     {{ quote(just_executable()) }} check-native-ffi
-    {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime "$(mise which wasmtime)"
     {{ quote(just_executable()) }} dewbug
+    wasmtime_bin="${WASMTIME:-$(command -v wasmtime || mise which wasmtime 2>/dev/null || echo wasmtime)}"
+    {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime "$wasmtime_bin"
 
 # CI Nightly / Release: Full 4-ISA QEMU/Wasmtime verification matrix.
 ci-nightly-matrix:
@@ -1201,12 +1202,16 @@ install: self-host tools
     bin_dir="${DEW_BIN_DIR:-$HOME/.local/bin}"
     mkdir -p "$install_dir" "$bin_dir"
     rm -rf "$install_dir/build" "$install_dir/scripts"
-    cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/dewdrop"
+    tmp_dewdrop="$install_dir/.dewdrop.tmp.$$"
+    cp -f {{ quote(SELF_HOST_EXE) }} "$tmp_dewdrop"
+    chmod +x "$tmp_dewdrop"
+    mv -f "$tmp_dewdrop" "$install_dir/dewdrop"
     for tool in dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
-        cp -f "build/$tool" "$install_dir/$tool"
-        chmod +x "$install_dir/$tool"
+        tmp_tool="$install_dir/.${tool}.tmp.$$"
+        cp -f "build/$tool" "$tmp_tool"
+        chmod +x "$tmp_tool"
+        mv -f "$tmp_tool" "$install_dir/$tool"
     done
-    chmod +x "$install_dir/dewdrop"
     for dir in runtime stdlib; do
         rm -rf "$install_dir/$dir"
         cp -a "$dir" "$install_dir/$dir"

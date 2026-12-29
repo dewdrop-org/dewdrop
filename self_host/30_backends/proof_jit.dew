@@ -146,13 +146,16 @@ local fn pjit_is_sandbox_pure(module: Words, fn_row: U32, tape: &InstructionTape
         if op == OP_BRANCH {
             let y = (&tape.items[id]).prop_2;
             let n = (&tape.items[id]).prop_6;
-            if y <= id || y >= tlen || n <= id || n >= tlen {
+            if y <= id || y >= tlen || n <= id || n >= tlen ||
+                (&tape.items[y]).kind.raw() != OP_BLOCK ||
+                (&tape.items[n]).kind.raw() != OP_BLOCK {
                 return false;
             }
             blk_live = false;
         } else if op == OP_EDGE {
             let tgt = (&tape.items[id]).prop_2;
-            if tgt < TAPE_FIRST_NODE || tgt >= tlen {
+            if tgt < TAPE_FIRST_NODE || tgt >= tlen ||
+                (&tape.items[tgt]).kind.raw() != OP_BLOCK {
                 return false;
             }
             blk_live = false;
@@ -334,8 +337,11 @@ local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
     let info = module_info(module);
     let saved_target = module[info + MOD_INFO_TARGET];
     let saved_dbg_prof = module[info + MOD_INFO_DEBUG_PROFILE];
-    // Never JIT-compile using cross-target or Windows ABI settings; fall back cleanly to `peval_run_fn_env`!
-    if (saved_target & TARGET_ARCH_MASK) != host_arch || (saved_dbg_prof & PLATFORM_FLAG_WIN_ABI) != 0u32 {
+    let saved_arch = saved_target & TARGET_ARCH_MASK;
+    // Allow host-arch JIT for native host target AND for `--target wasm32` (`saved_arch == 0`) on
+    // strictly fixed-width sandbox-pure scalar functions (every counterexample is independently
+    // verified by `peval_run_fn_env`). Never JIT under Windows ABI or other cross-arch targets.
+    if (saved_arch != host_arch && saved_arch != 0u32) || (saved_dbg_prof & PLATFORM_FLAG_WIN_ABI) != 0u32 {
         return 0u32;
     }
     let packed = module[fn_row + MOD_FN_BODY_STORE];
@@ -343,6 +349,22 @@ local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
     let scratch_tape = InstructionTape::new();
     let loaded = load_body_extent_it(module, packed, &scratch_tape);
     if !pjit_is_sandbox_pure(module, fn_row, &scratch_tape) { return 0u32; }
+    if saved_arch == 0u32 {
+        // On `--target wasm32`, additionally require every instruction type to be fixed-width (no Usize/Isize).
+        let stlen = scratch_tape.len();
+        var sr = 0u32;
+        while sr < stlen {
+            invariant sr <= stlen
+            decreases stlen - sr
+            if sr >= TAPE_FIRST_NODE {
+                let rty_i = (&scratch_tape.items[sr]).item_type.raw();
+                if rty_i == TY_USIZE32 || rty_i == TY_ISIZE32 || rty_i == TY_USIZE64 || rty_i == TY_ISIZE64 {
+                    return 0u32;
+                }
+            }
+            sr = sr + 1u32;
+        }
+    }
 
     let ret_ty = repr_type(module, module[fn_row + MOD_FN_RETURN_TYPE]);
     let gas_tape = InstructionTape::new();
@@ -386,14 +408,14 @@ local fn pjit_compile_fn(module: Words, fn_row: U32, out_code: Words) -> U32 {
     // Explicitly whitelist ONLY scalar config words needed by `encode_native`.
     // All table offsets, `*_CAP` fields, and verify/prove/time-passes/debug bits stay 0
     // so `jit_mod` has zero dangling `module`-relative offsets.
-    jit_mod[jinfo + MOD_INFO_TARGET] = saved_target;
+    jit_mod[jinfo + MOD_INFO_TARGET] = if saved_arch == 0u32 { host_arch } else { saved_target };
     jit_mod[jinfo + MOD_INFO_FREESTANDING] = module[info + MOD_INFO_FREESTANDING];
     jit_mod[jinfo + MOD_INFO_DEBUG_PROFILE] = saved_dbg_prof & (U32_MAX ^ (PLATFORM_FLAG_WIN_ABI | 1u32 | 2u32));
     jit_mod[jinfo + MOD_INFO_EXTRA_DECL_FLAGS] = 0u32;
     jit_mod[jinfo + MOD_INFO_SECTION_LIST] = 0u32;
     jit_mod[jinfo + MOD_INFO_LOCALITY_LIST] = 0u32;
     jit_mod[jinfo + MOD_INFO_PROOF_REPORT_BUF] = 0u32;
-    jit_mod[jinfo + MOD_INFO_NATIVE_CHECKS] = module[info + MOD_INFO_NATIVE_CHECKS];
+    jit_mod[jinfo + MOD_INFO_NATIVE_CHECKS] = if saved_arch == 0u32 { 0u32 } else { module[info + MOD_INFO_NATIVE_CHECKS] };
     jit_mod[jinfo + MOD_INFO_KERNEL_FLAGS] = module[info + MOD_INFO_KERNEL_FLAGS] & 7u32;
     jit_mod[jinfo + MOD_INFO_MAX_SPECIALIZATIONS] = module[info + MOD_INFO_MAX_SPECIALIZATIONS];
     jit_mod[jinfo + MOD_INFO_MAX_SCRATCH_SLOTS] = module[info + MOD_INFO_MAX_SCRATCH_SLOTS];
@@ -950,22 +972,51 @@ local fn pjit_eval_mini_lazy_env(
     pjit_eval_mini_cached_env(module, pside, u32_pair(rec, jit_state[2]), jit_blob, param_vals, env)
 }
 
-// JIT-accelerated exhaustive bounded sweep over 0..2 scalar parameters (lazily compiles JIT blob ONCE
-// on `PEVAL_FUEL`, caches all decompressed callee tapes ONCE in `env` across the entire sweep!).
-// `rec_ab` packs `lo = rec`, `hi = (arity << 24) | (budget & 0x00FF_FFFF)`.
-fn pjit_sweep_bounded_domain(
+struct PjitSweepIO {
+    param_bounds: Words;
+    out_cex: Words;
+    env: &PevalEnv;
+}
+
+local fn pjit_reset_peval_transient(env: &PevalEnv) -> Unit {
+    reset_words(env.frame_meta, 0u32);
+    reset_words(env.val_pool, 0u32);
+    reset_words(env.arr_meta, 0u32);
+    reset_words(env.arr_data, 0u32);
+    reset_words(env.obj_meta, 0u32);
+    reset_words(env.obj_data, 0u32);
+    reset_words(env.scratch_args, 0u32);
+    reset_words(env.exp_rows, 0u32);
+    reset_words(env.staged_phis, 0u32);
+    reset_words(env.staged_lo, 0u32);
+    reset_words(env.staged_hi, 0u32);
+    peval_heap_reset(env.c_meta);
+    let mlen = env.c_meta.length;
+    if mlen > 4u32 {
+        prove mlen >= 5u32
+        env.c_meta[4] = 0u32;
+    }
+}
+
+// JIT-accelerated exhaustive bounded sweep over 0..2 scalar parameters reusing a caller-owned
+// `PevalEnv` callee-tape cache across obligations in a `proof "..."` unit.
+fn pjit_sweep_bounded_domain_env(
     module: Words,
     tape: &InstructionTape,
     pside: Words,
     rec_ab: U64,
-    param_bounds: Words,
-    out_cex: Words
+    io: &PjitSweepIO
 ) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
     let rec = u32_low(rec_ab);
     let ab = u32_high(rec_ab);
     let arity = ab >> 24u32;
     let budget = ab & 16777215u32;
     prove arity <= 255u32 && budget <= 16777215u32
+    let param_bounds = io.param_bounds;
+    let out_cex = io.out_cex;
+    let env = io.env;
+    pjit_reset_peval_transient(env);
     let pvals: Array<U32> = [];
     append_zero_words(&pvals, 128);
     let req_recs: Array<U32> = [];
@@ -975,34 +1026,23 @@ fn pjit_sweep_bounded_domain(
     let host_vals: Array<U32> = [];
     let jit_blob: Array<U32> = [];
     let jit_state: Array<U32> = [rec, 0u32, 0u32];
-    let b0: Array<U32> = []; let c_pool: Array<TapeItem> = []; let b2: Array<U32> = [];
-    let b3: Array<U32> = []; let b4: Array<U32> = []; let b5: Array<U32> = [];
-    let b6: Array<U32> = []; let b7: Array<U32> = []; let b8: Array<U32> = [];
-    let scratch_tape = InstructionTape::new(); let b10: Array<U32> = []; let b11: Array<U32> = [];
-    let b12: Array<U32> = []; let b13: Array<U32> = []; let b14: Array<U32> = [];
-    let env = PevalEnv::{
-        c_idx: &b0; c_pool: &c_pool; c_meta: &b2;
-        frame_meta: &b3; val_pool: &b4; arr_meta: &b5; arr_data: &b6;
-        obj_meta: &b7; obj_data: &b8; scratch_tape: &scratch_tape; scratch_args: &b10;
-        exp_rows: &b11; staged_phis: &b12; staged_lo: &b13; staged_hi: &b14;
-    };
 
     let cfg_fuel = pjit_clamp_gas(proof_fuel_limit(module));
     let host_fuel0 = if cfg_fuel < 8192u32 || cfg_fuel > PJIT_DEFAULT_GAS { cfg_fuel } else { 8192u32 };
     let host_fuel1 = if cfg_fuel < 2048u32 || cfg_fuel > PJIT_DEFAULT_GAS { cfg_fuel } else { 2048u32 };
 
     if arity == 0 {
-        let rq0 = pjit_check_requires_env(module, pside, &req_recs, &pvals, &env);
+        let rq0 = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
         if rq0 != PEVAL_OK { return PVERDICT_UNDECIDED; }
         let res0 = if uses_host {
-            let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel0), &env, &host_vals);
+            let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel0), env, &host_vals);
             if hst == PEVAL_TRAP { return PVERDICT_REFUTED; }
             if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
             if hst == PEVAL_EARLY_RETURN { return PVERDICT_PROVEN; }
             if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-            peval_mini_with_host_env(module, pside, u32_pair(rec, 0u32), &pvals, &host_vals, &env)
+            peval_mini_with_host_env(module, pside, u32_pair(rec, 0u32), &pvals, &host_vals, env)
         } else {
-            pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, &env)
+            pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
         };
         let st0 = u32_low(res0);
         if st0 == PEVAL_TRAP || (st0 == PEVAL_OK && u32_high(res0) == 0u32) { return PVERDICT_REFUTED; }
@@ -1018,12 +1058,12 @@ fn pjit_sweep_bounded_domain(
         var x = lo0;
         while x <= hi0 {
             pvals[0] = x; pvals[1] = 0;
-            let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, &env);
+            let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
             if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
             if rq == PEVAL_OK {
                 checked = checked + 1;
                 let res1 = if uses_host {
-                    let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), &env, &host_vals);
+                    let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), env, &host_vals);
                     if hst == PEVAL_TRAP {
                         reset_words(out_cex, 0); out_cex.push(x);
                         return PVERDICT_REFUTED;
@@ -1035,9 +1075,9 @@ fn pjit_sweep_bounded_domain(
                         continue;
                     }
                     if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                    peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, &env)
+                    peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
                 } else {
-                    pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, &env)
+                    pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
                 };
                 let st1 = u32_low(res1);
                 if st1 == PEVAL_TRAP || (st1 == PEVAL_OK && u32_high(res1) == 0u32) {
@@ -1081,7 +1121,7 @@ fn pjit_sweep_bounded_domain(
         while x <= hi0 {
             pvals[0] = x; pvals[1] = 0;
             if req_x.length != 0u32 {
-                let rqx = pjit_check_requires_env(module, pside, &req_x, &pvals, &env);
+                let rqx = pjit_check_requires_env(module, pside, &req_x, &pvals, env);
                 if rqx == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
                 if rqx != PEVAL_OK {
                     if x == hi0 { break; }
@@ -1094,13 +1134,13 @@ fn pjit_sweep_bounded_domain(
                 pvals[0] = x; pvals[1] = 0;
                 pvals[2] = y; pvals[3] = 0;
                 let rq = if req_xy.length != 0u32 {
-                    pjit_check_requires_env(module, pside, &req_xy, &pvals, &env)
+                    pjit_check_requires_env(module, pside, &req_xy, &pvals, env)
                 } else { PEVAL_OK };
                 if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
                 if rq == PEVAL_OK {
                     checked = checked + 1;
                     let res2 = if uses_host {
-                        let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), &env, &host_vals);
+                        let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), env, &host_vals);
                         if hst == PEVAL_TRAP {
                             reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                             return PVERDICT_REFUTED;
@@ -1112,9 +1152,9 @@ fn pjit_sweep_bounded_domain(
                             continue;
                         }
                         if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                        peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, &env)
+                        peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
                     } else {
-                        pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, &env)
+                        pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
                     };
                     let st2 = u32_low(res2);
                     if st2 == PEVAL_TRAP || (st2 == PEVAL_OK && u32_high(res2) == 0u32) {
@@ -1135,6 +1175,33 @@ fn pjit_sweep_bounded_domain(
     PVERDICT_UNDECIDED
 }
 
+// JIT-accelerated exhaustive bounded sweep over 0..2 scalar parameters (lazily compiles JIT blob ONCE
+// on `PEVAL_FUEL`, caches all decompressed callee tapes ONCE in `env` across the entire sweep!).
+// `rec_ab` packs `lo = rec`, `hi = (arity << 24) | (budget & 0x00FF_FFFF)`.
+fn pjit_sweep_bounded_domain(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    rec_ab: U64,
+    param_bounds: Words,
+    out_cex: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let b0: Array<U32> = []; let c_pool: Array<TapeItem> = []; let b2: Array<U32> = [];
+    let b3: Array<U32> = []; let b4: Array<U32> = []; let b5: Array<U32> = [];
+    let b6: Array<U32> = []; let b7: Array<U32> = []; let b8: Array<U32> = [];
+    let scratch_tape = InstructionTape::new(); let b10: Array<U32> = []; let b11: Array<U32> = [];
+    let b12: Array<U32> = []; let b13: Array<U32> = []; let b14: Array<U32> = [];
+    let env = PevalEnv::{
+        c_idx: &b0; c_pool: &c_pool; c_meta: &b2;
+        frame_meta: &b3; val_pool: &b4; arr_meta: &b5; arr_data: &b6;
+        obj_meta: &b7; obj_data: &b8; scratch_tape: &scratch_tape; scratch_args: &b10;
+        exp_rows: &b11; staged_phis: &b12; staged_lo: &b13; staged_hi: &b14;
+    };
+    let io = PjitSweepIO::{ param_bounds: param_bounds; out_cex: out_cex; env: &env; };
+    pjit_sweep_bounded_domain_env(module, tape, pside, rec_ab, &io)
+}
+
 // Build legal canonical probe values strictly inside `ty`'s domain (never synthesizing
 // illegal `Bool = 2` or out-of-range narrow `U8`/`I8`/`U16`/`I16` counterexamples).
 local fn pjit_build_type_probes(ty: U32, raw_lo: U32, raw_hi: U32, include_mid: Bool, out: Words) -> Unit {
@@ -1147,20 +1214,21 @@ local fn pjit_build_type_probes(ty: U32, raw_lo: U32, raw_hi: U32, include_mid: 
         if hi > lo { out.push(hi); }
         return;
     }
-    if ty == TY_I8 {
-        out.push(0u32);
-        out.push(1u32);
-        out.push(127u32);
+    if ty == TY_I8 || ty == TY_I16 {
+        let pos_lim = if ty == TY_I8 { 127u32 } else { 32767u32 };
+        let min_neg = if ty == TY_I8 { 0xFFFF_FF80u32 } else { 0xFFFF_8000u32 };
+        let lo = if raw_lo <= pos_lim { raw_lo } else { pos_lim };
+        let hi = if raw_hi <= pos_lim { raw_hi } else { pos_lim };
+        prove lo <= pos_lim && hi <= pos_lim
+        out.push(lo);
+        if hi > lo { out.push(hi); }
+        if hi > lo && (hi - lo) > 1u32 { out.push(lo + 1u32); }
+        if include_mid && hi > lo && (hi - lo) > 2u32 { out.push(lo + ((hi - lo) >> 1u32)); }
+        if lo != 0u32 { out.push(0u32); }
+        if lo != 1u32 && hi != 1u32 { out.push(1u32); }
+        if lo != pos_lim && hi != pos_lim { out.push(pos_lim); }
         out.push(0xFFFF_FFFFu32);
-        out.push(0xFFFF_FF80u32);
-        return;
-    }
-    if ty == TY_I16 {
-        out.push(0u32);
-        out.push(1u32);
-        out.push(32767u32);
-        out.push(0xFFFF_FFFFu32);
-        out.push(0xFFFF_8000u32);
+        out.push(min_neg);
         return;
     }
     let lim = if ty == TY_U8 { 255u32 } else if ty == TY_U16 { 65535u32 } else { U32_MAX };

@@ -3,6 +3,11 @@ const ARG_FWD_SRC_ORD_OFF: U32 = 2
 const ARG_FWD_DST_OFF: U32 = 3
 const ARG_FWD_DST_ORD_OFF: U32 = 4
 
+const RF_FLAG_RET_LT_PARAM: U32 = 8
+const RF_FLAG_RET_LE_PARAM: U32 = 16
+const RF_FLAG_ARR_EXACT_LEN: U32 = 32
+const RF_PAR_WAVE_WORDS: U32 = 100000
+
 // Recursive return equations start at bottom (MOD_FN_STATE_DEFERRED_BOTTOM).
 // Each unfold adds the constants observed on terminating paths (MOD_FN_STATE_DEFERRED_CONST)
 // or degrades to varying (MOD_FN_STATE_VARYING). Provisional constants cannot escape into callers.
@@ -191,16 +196,31 @@ local fn rf_relocate_cached_node_it(positions: Words, id: U32, n_nodes: U32) -> 
 local fn rf_compact_cached_tape_it(tape: &InstructionTape, result: NodeId, dbg: Words) -> NodeId {
     returns(r => r.raw() <= U32_MAX)
     let n_nodes = tape.len();
-    if n_nodes < 129u32 || !tape.flags.has(TAPE_FLAG_LOOP_REWRITTEN) {
+    if n_nodes < 129u32 {
         return result;
     }
+    let has_lr = tape.flags.has(TAPE_FLAG_LOOP_REWRITTEN);
     var id = TAPE_FIRST_NODE;
     var run = 0u32;
-    while id < n_nodes && run < 5u32 {
-        run = if rf_zero_tombstone_it(tape, id) { run + 1u32 } else { 0u32 };
+    var max_run = 0u32;
+    var tomb_cnt = 0u32;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if rf_zero_tombstone_it(tape, id) {
+            run = run + 1u32;
+            tomb_cnt = tomb_cnt + 1u32;
+            if run > max_run { max_run = run; }
+            if has_lr && max_run >= 5u32 { break; }
+        } else {
+            run = 0u32;
+        }
         id = id + 1u32;
     }
-    if run < 5u32 { return result; }
+    let dense_tombs = (tomb_cnt << 3u32) >= n_nodes;
+    if !(has_lr && max_run >= 5u32) && !dense_tombs {
+        return result;
+    }
 
     let offsets: Array<U32> = [];
     let positions = &offsets;
@@ -275,14 +295,20 @@ local fn rf_compact_cached_tape_it(tape: &InstructionTape, result: NodeId, dbg: 
                 positions[id] = dest;
                 id = id + 1u32;
             }
+            dest = dest + 1u32;
+        } else if dense_tombs && limit > id {
+            while id < limit {
+                positions[id] = dest;
+                id = id + 1u32;
+            }
         } else {
             positions[id] = dest;
             if dest != id {
                 tape.copy_item(NodeId::NodeId(dest), NodeId::NodeId(id));
             }
             id = id + 1u32;
+            dest = dest + 1u32;
         }
-        dest = dest + 1u32;
     }
     if dest == n_nodes { return result; }
     offsets.push(dest);
@@ -326,37 +352,39 @@ local fn rf_compact_cached_tape_it(tape: &InstructionTape, result: NodeId, dbg: 
     NodeId::NodeId(rf_relocate_cached_node_it(positions, result.raw(), n_nodes))
 }
 
-local fn rf_save_body_reuse_it(module: Words, fn_row: U32, tape: &InstructionTape, value: NodeId, dbg: Words) -> U32 {
+local fn rf_save_body_recycle_it(module: Words, fn_val: U64, tape: &InstructionTape, dbg: Words, tmp_pack: Words, free_list: Words) -> U32 {
+    returns(off => off <= U32_MAX)
+    let fn_row = u32_low(fn_val);
+    let value = NodeId::NodeId(u32_high(fn_val));
     if !tape.is_debug_preserved() { tape.clean(); }
     let compacted = rf_compact_cached_tape_it(tape, value, dbg);
     if dbg.length != 0u32 { debug_side_save_it(module, fn_row, dbg, tape.len()); }
-    let tmp_pack_buf: Array<U32> = [];
-    let tmp_pack = &tmp_pack_buf;
+    let _ = reset_words(tmp_pack, 0u32);
     let _ = save_body_it(tmp_pack, tape, compacted);
-    let new_words = tmp_pack.length;
     let old_off = module[fn_row + MOD_FN_BODY_STORE];
-    if old_off != 0u32 && old_off < module.length && module.length - old_off >= 3u32 {
-        let old_bytes = module[old_off + 2u32];
-        if old_bytes <= 0x3FFF_FFF0u32 {
-            let old_words = 3u32 + ((old_bytes + 3u32) >> 2u32);
-            if new_words <= old_words && new_words <= module.length - old_off {
-                prove new_words <= old_words && old_off < module.length
-                if new_words != 0u32 {
-                    let _ = copy_code_words(module, old_off, tmp_pack, 0u32, new_words);
-                }
-                return old_off;
-            }
-        }
-    }
-    let new_off = module.length;
-    if new_words != 0u32 {
-        let _ = copy_code_words(module, new_off, tmp_pack, 0u32, new_words);
-    }
-    new_off
+    mod_span_store(module, free_list, old_off, tmp_pack)
 }
 
-// A late fact leaves the call on the tape and reserves its home field as
-// a tagged reference to a rematerializable constant for its users.
+local fn rf_save_body_reuse_it(module: Words, fn_row: U32, tape: &InstructionTape, value: NodeId, dbg: Words) -> U32 {
+    returns(off => off <= U32_MAX)
+    let tmp_pack_buf: Array<U32> = [];
+    let empty_fl: Array<U32> = [];
+    rf_save_body_recycle_it(module, u32_pair(fn_row, value.raw()), tape, dbg, &tmp_pack_buf, &empty_fl)
+}
+
+local fn rf_callee_pure_total(module: Words, callee: U32) -> Bool {
+    returns(ok => !ok || callee >= 2u32)
+    if callee < 2u32 || callee >= module.length || module.length - callee < MOD_FN_STRIDE { return false; }
+    if total_leaf(module, callee) { return true; }
+    module[callee + MOD_FN_CALLS_HEAD] == 0u32 &&
+        (module[callee + MOD_FN_BODY_FLAGS] & (U32_MAX ^ MOD_BODY_SAVED_TAPE)) == 0u32 &&
+        (module[callee + MOD_FN_EFFECTS] & (3967u32 | MOD_EFFECT_ARR_MUT)) == 0u32
+}
+
+// Effectful or pure constant-returning calls reserve their home field as a tagged
+// rematerializable constant reference for downstream users (keeping `refresh_late_body`
+// byte-identical with immediate lowering; pure/total call folding runs uniformly in
+// `apply_interprocedural_return_facts`).
 fn materialize_call_facts(tape: &InstructionTape, module: Words) -> U32 {
     var count = 0u32;
     let end = tape.len();
@@ -372,8 +400,10 @@ fn materialize_call_facts(tape: &InstructionTape, module: Words) -> U32 {
             if !block_proof_fold && module[callee + MOD_FN_STATE] == MOD_FN_STATE_CONST &&
                 !is_aggregate_repr(module, repr_type(module, module[callee + MOD_FN_RETURN_TYPE])) &&
                 !fn_uses_multi_ret(module, callee) {
-                let cty = (&tape.items[id]).item_type;
-                let value = tape.new_const(u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI]), cty);
+                let value = tape.new_const(
+                    u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI]),
+                    (&tape.items[id]).item_type
+                );
                 (&tape.items[value.raw()]).prop_4 = 1u32; // keep rematerializable constants past dead control tails
                 (&tape.items[id]).prop_5 = U32_SIGN_BIT | value.raw();
                 count = count + 1u32;
@@ -1144,31 +1174,9 @@ fn rf_analyze_array_return(
     let recs_off = solver_buf[1];
     let arity = module[routine + MOD_FN_ARITY];
     var dest = 0u32;
-    let handles_buf: Array<U32> = [];
+    let handles_buf: Array<U32> = [0u32];
     let handles = &handles_buf;
-    var r = TAPE_FIRST_NODE;
-    while r < n_nodes {
-        let op = (&tape.items[r]).kind.raw();
-        if op == OP_PARAM && (&tape.items[r]).prop_1 == arity && owned_array(repr_type(module, (&tape.items[r]).item_type.raw())) {
-            dest = r;
-            break;
-        }
-        r = r + 1u32;
-    }
-    if dest == 0u32 { return 0u64; }
-    handles.push(dest);
-    r = TAPE_FIRST_NODE;
-    while r < n_nodes && handles.length < RF_MAX_HANDLES {
-        let op = (&tape.items[r]).kind.raw();
-        if r != dest && ((op == OP_PARAM && (owned_array(repr_type(module, (&tape.items[r]).item_type.raw())) || array_view(repr_type(module, (&tape.items[r]).item_type.raw())))) ||
-            (op == OP_RUNTIME_CALL && (((&tape.items[r]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW || ((&tape.items[r]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8))) {
-            handles.push(r);
-        }
-        r = r + 1u32;
-    }
-    let hcount = handles.length;
-
-    // Index basic blocks: block 0 starts at TAPE_FIRST_NODE; subsequent blocks start at each OP_BLOCK.
+    // Single pass: locate dest handle, collect other array/view handles, and index basic blocks.
     let blk_of_buf: Array<U32> = [];
     let blk_of = &blk_of_buf;
     append_zero_words(blk_of, n_nodes);
@@ -1177,17 +1185,33 @@ fn rf_analyze_array_return(
     let blk_end_buf: Array<U32> = [];
     let blk_end = &blk_end_buf;
     var cur_b = 0u32;
-    r = TAPE_FIRST_NODE;
+    var r = TAPE_FIRST_NODE;
     while r < n_nodes {
-        if (&tape.items[r]).kind.raw() == OP_BLOCK {
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK {
             blk_end.push(r);
             cur_b = blk_start.length;
             if cur_b >= RF_MAX_BLOCKS { return 0u64; }
             blk_start.push(r);
+        } else if op == OP_PARAM {
+            let pty = repr_type(module, (&tape.items[r]).item_type.raw());
+            if dest == 0u32 && (&tape.items[r]).prop_1 == arity && owned_array(pty) {
+                dest = r;
+                handles[0] = dest;
+            } else if handles.length < RF_MAX_HANDLES && (owned_array(pty) || array_view(pty)) {
+                handles.push(r);
+            }
+        } else if op == OP_RUNTIME_CALL && handles.length < RF_MAX_HANDLES {
+            let svc = (&tape.items[r]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
+                handles.push(r);
+            }
         }
         blk_of[r] = cur_b;
         r = r + 1u32;
     }
+    if dest == 0u32 { return 0u64; }
+    let hcount = handles.length;
     blk_end.push(n_nodes);
     let n_blks = blk_start.length;
 
@@ -1445,7 +1469,60 @@ fn rf_analyze_array_return(
     }
     if !converged { return 0u64; }
     if ret_min == U32_MAX { return u32_pair(1u32, 0u32); } // BOTTOM (no normal return observed yet)
-    if ret_min >= 1u32 { return u32_pair(0u32, ret_min); }
+    if ret_min >= 1u32 {
+        // Exact-length check for single-block straight-line owned-array builders (no loops/branches/unknown pushes).
+        var is_exact = false;
+        if n_blks == 1u32 && !tape.flags.has(TAPE_FLAG_CONTROL) {
+            var exact_ok = true;
+            var exact_len = 0u32;
+            var pos_e = TAPE_FIRST_NODE;
+            while pos_e < n_nodes && exact_ok {
+                invariant pos_e >= TAPE_FIRST_NODE && pos_e <= n_nodes
+                decreases n_nodes - pos_e
+                let eop = (&tape.items[pos_e]).kind.raw();
+                if eop == OP_RUNTIME_CALL {
+                    let esvc = (&tape.items[pos_e]).prop_1 & RUNTIME_SVC_MASK;
+                    if esvc == SVC_ARRAY_PUSH32 || esvc == SVC_ARRAY_PUSH64 ||
+                        esvc == SVC_VIEW_PUSH32 || esvc == SVC_VIEW_PUSH64 {
+                        let ea = (&tape.items[pos_e]).prop_2;
+                        if ea >= TAPE_FIRST_NODE && ea < n_nodes &&
+                            rf_unwrap_array_owner_it(tape, (&tape.items[ea]).prop_1) == dest {
+                            if exact_len < RF_LEN_CAP { exact_len = exact_len + 1u32; } else { exact_ok = false; }
+                        }
+                    } else if esvc == SVC_ARRAY_PUSH_WORDS || esvc == SVC_ARRAY_TRUNCATE {
+                        exact_ok = false;
+                    }
+                } else if eop == OP_CALL {
+                    let ec = (&tape.items[pos_e]).prop_1;
+                    if (module[ec + MOD_FN_EFFECTS] & DECL_APPEND_ZEROS_BIT) != 0u32 {
+                        let a0 = (&tape.items[pos_e]).prop_2;
+                        let a1 = if a0 >= TAPE_FIRST_NODE && a0 < n_nodes { (&tape.items[a0]).prop_2 } else { 0u32 };
+                        if a1 >= TAPE_FIRST_NODE && a1 < n_nodes &&
+                            rf_unwrap_array_owner_it(tape, (&tape.items[a0]).prop_1) == dest {
+                            let cn = tape.unalias(NodeId::NodeId((&tape.items[a1]).prop_1)).raw();
+                            if cn >= TAPE_FIRST_NODE && cn < n_nodes && (&tape.items[cn]).kind.raw() == OP_CONST {
+                                let c64 = tape.const_get_bits(NodeId::NodeId(cn));
+                                if c64 <= 268435456u64 {
+                                    let wide = elem_is_wide(module, array_element_in(module, (&tape.items[dest]).item_type.raw()));
+                                    let elems = if wide { u32_low(c64) >> 1u32 } else { u32_low(c64) };
+                                    if exact_len <= RF_LEN_CAP - elems { exact_len = exact_len + elems; } else { exact_ok = false; }
+                                } else { exact_ok = false; }
+                            } else { exact_ok = false; }
+                        }
+                    } else if !rf_call_disjoint_from_handle_it(tape, module, pos_e, dest) {
+                        exact_ok = false;
+                    }
+                } else if eop == OP_OBJECT_REPLACE || eop == OP_OBJECT_REGION || native_mut_effect_op(eop) {
+                    exact_ok = false;
+                }
+                pos_e = pos_e + 1u32;
+            }
+            if exact_ok && exact_len == ret_min && exact_len < U32_SIGN_BIT {
+                is_exact = true;
+            }
+        }
+        return u32_pair(0u32, if is_exact { ret_min | U32_SIGN_BIT } else { ret_min });
+    }
     0u64
 }
 
@@ -2077,17 +2154,92 @@ fn rf_fast_top_scalar_return(
     false
 }
 
+local fn rf_scalar_param_rel_leaf(tape: &InstructionTape, rv_in: U32, arity: U32, valid_scalar_mask: U32) -> U64 {
+    returns(r => r >= 0u64)
+    if valid_scalar_mask == 0u32 { return 0u64; }
+    let n_nodes = tape.len();
+    let rv = tape.unalias(NodeId::NodeId(rv_in)).raw();
+    if rv < TAPE_FIRST_NODE || rv >= n_nodes { return 0u64; }
+    let op = (&tape.items[rv]).kind.raw();
+    if op == OP_PARAM {
+        let ord = (&tape.items[rv]).prop_1;
+        if ord < arity && ord < 32u32 && (valid_scalar_mask & (1u32 << ord)) != 0u32 {
+            return u32_pair(0u32, 1u32 << ord);
+        }
+        return 0u64;
+    }
+    if op == OP_I32_REM_U || op == OP_I64_REM_U {
+        let rhs = tape.unalias(NodeId::NodeId((&tape.items[rv]).prop_2)).raw();
+        if rhs >= TAPE_FIRST_NODE && rhs < n_nodes && (&tape.items[rhs]).kind.raw() == OP_PARAM {
+            let ord = (&tape.items[rhs]).prop_1;
+            if ord < arity && ord < 32u32 && (valid_scalar_mask & (1u32 << ord)) != 0u32 {
+                let bit = 1u32 << ord;
+                return u32_pair(bit, bit);
+            }
+        }
+    } else if op == OP_I32_AND || op == OP_I64_AND || op == OP_I32_MIN_U || op == OP_I64_MIN_U {
+        var le_m = 0u32;
+        let l = tape.unalias(NodeId::NodeId((&tape.items[rv]).prop_1)).raw();
+        let r = tape.unalias(NodeId::NodeId((&tape.items[rv]).prop_2)).raw();
+        if l >= TAPE_FIRST_NODE && l < n_nodes && (&tape.items[l]).kind.raw() == OP_PARAM {
+            let ord = (&tape.items[l]).prop_1;
+            if ord < arity && ord < 32u32 && (valid_scalar_mask & (1u32 << ord)) != 0u32 { le_m = le_m | (1u32 << ord); }
+        }
+        if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_PARAM {
+            let ord = (&tape.items[r]).prop_1;
+            if ord < arity && ord < 32u32 && (valid_scalar_mask & (1u32 << ord)) != 0u32 { le_m = le_m | (1u32 << ord); }
+        }
+        return u32_pair(0u32, le_m);
+    } else if op == OP_I32_SHR_U || op == OP_I64_SHR_U || op == OP_I32_DIV_U || op == OP_I64_DIV_U {
+        let l = tape.unalias(NodeId::NodeId((&tape.items[rv]).prop_1)).raw();
+        if l >= TAPE_FIRST_NODE && l < n_nodes && (&tape.items[l]).kind.raw() == OP_PARAM {
+            let ord = (&tape.items[l]).prop_1;
+            if ord < arity && ord < 32u32 && (valid_scalar_mask & (1u32 << ord)) != 0u32 {
+                return u32_pair(0u32, 1u32 << ord);
+            }
+        }
+    }
+    0u64
+}
+
+// Compute conservative bitmasks `u32_pair(lt_param_mask, le_param_mask)` for a scalar
+// return value `rv` against unsigned/non-negative scalar parameters (bit j = param j).
+local fn rf_scalar_param_rel_masks(tape: &InstructionTape, rv_in: U32, arity: U32, valid_scalar_mask: U32) -> U64 {
+    returns(r => r >= 0u64)
+    if valid_scalar_mask == 0u32 { return 0u64; }
+    let n_nodes = tape.len();
+    let rv = tape.unalias(NodeId::NodeId(rv_in)).raw();
+    if rv < TAPE_FIRST_NODE || rv >= n_nodes { return 0u64; }
+    if (&tape.items[rv]).kind.raw() == OP_SELECT {
+        let m1 = rf_scalar_param_rel_leaf(tape, (&tape.items[rv]).prop_1, arity, valid_scalar_mask);
+        let m2 = rf_scalar_param_rel_leaf(tape, (&tape.items[rv]).prop_2, arity, valid_scalar_mask);
+        return u32_pair(u32_low(m1) & u32_low(m2), u32_high(m1) & u32_high(m2));
+    }
+    rf_scalar_param_rel_leaf(tape, rv, arity, valid_scalar_mask)
+}
+
+struct RfSolverScratch {
+    facts: Words;
+    row_bot: Words;
+    row_lt: Words;
+    dom_buf: Words;
+    tmp_a: Words;
+    tmp_b: Words;
+    out_res: Words;
+}
+
 // Compute per-node unsigned facts [k0, k1, umin, umax], `row_bot`, and `row_lt` for a scalar-returning function,
 // then meet across all normal returns (`OP_RETURN` and reachable `tail`).
-// Writes [is_bot, flags, umin_lo, umin_hi, umax_lo, umax_hi, lt_mask] into `out_res`.
-fn rf_analyze_scalar_return(
+// Writes [is_bot, flags, umin_lo, umin_hi, umax_lo, umax_hi, lt_mask] into `sc.out_res`.
+fn rf_analyze_scalar_return_sc(
     tape: &InstructionTape,
     module: Words,
     fn_tail: U64,
     rmap: Words,
     solver_buf: Words,
-    out_res: Words,
+    sc: &RfSolverScratch
 ) -> Unit {
+    let out_res = sc.out_res;
     // solver_buf encodes: states_off at [0], recs_off at [1], followed by states[] and recs[]
     let routine = u32_low(fn_tail);
     let tail = u32_high(fn_tail);
@@ -2139,29 +2291,32 @@ fn rf_analyze_scalar_return(
         return;
     }
 
-    let facts_buf: Array<U32> = [];
-    let facts = &facts_buf;
+    let facts = sc.facts;
+    let _ = reset_words(facts, 0u32);
     append_zero_words(facts, n_nodes << 3u32);
-    let row_bot_buf: Array<U32> = [];
-    let row_bot = &row_bot_buf;
+    let row_bot = sc.row_bot;
+    let _ = reset_words(row_bot, 0u32);
     append_zero_words(row_bot, n_nodes);
-    let row_lt_buf: Array<U32> = [];
-    let row_lt = &row_lt_buf;
+    let row_lt = sc.row_lt;
+    let _ = reset_words(row_lt, 0u32);
     append_zero_words(row_lt, n_nodes);
 
-    let dom_buf: Array<U32> = [];
+    let dom_buf = sc.dom_buf;
+    let _ = reset_words(dom_buf, 0u32);
     let dom_ctx = if tape.flags.has(TAPE_FLAG_CONTROL | TAPE_FLAG_GUARD) || g_entry != 0 {
-        rf_build_dom_ctx(tape, module, routine, &dom_buf)
+        rf_build_dom_ctx(tape, module, routine, dom_buf)
     } else {
-        rf_dom_ctx_empty(&dom_buf)
+        rf_dom_ctx_empty(dom_buf)
     };
 
     let states_off = solver_buf[0];
     let recs_off = solver_buf[1];
-    let tmp_a: Array<U32> = [];
-    append_zero_words(&tmp_a, RF_ST_WORDS);
-    let tmp_b: Array<U32> = [];
-    append_zero_words(&tmp_b, RF_ST_WORDS);
+    let tmp_a = sc.tmp_a;
+    let _ = reset_words(tmp_a, 0u32);
+    append_zero_words(tmp_a, RF_ST_WORDS);
+    let tmp_b = sc.tmp_b;
+    let _ = reset_words(tmp_b, 0u32);
+    append_zero_words(tmp_b, RF_ST_WORDS);
     var has_mut_phi = false;
 
     var id = TAPE_FIRST_NODE;
@@ -2351,13 +2506,13 @@ fn rf_analyze_scalar_return(
                         tmp_a[0] = u32_low(tmin0); tmp_a[1] = u32_high(tmin0);
                         tmp_a[2] = u32_low(tmax0); tmp_a[3] = u32_high(tmax0);
                         tmp_a[4] = row_lt[tv];
-                        rf_refine_scalar_cond(tape, tv, sc, true, valid_len_mask, &tmp_a);
+                        rf_refine_scalar_cond(tape, tv, sc, true, valid_len_mask, tmp_a);
 
                         let fmin0 = fact_umin(facts, fv); let fmax0 = fact_umax(facts, fv);
                         tmp_b[0] = u32_low(fmin0); tmp_b[1] = u32_high(fmin0);
                         tmp_b[2] = u32_low(fmax0); tmp_b[3] = u32_high(fmax0);
                         tmp_b[4] = row_lt[fv];
-                        rf_refine_scalar_cond(tape, fv, sc, false, valid_len_mask, &tmp_b);
+                        rf_refine_scalar_cond(tape, fv, sc, false, valid_len_mask, tmp_b);
 
                         if tb != 0u32 {
                             umin = u32_pair(tmp_b[0], tmp_b[1]);
@@ -2399,7 +2554,7 @@ fn rf_analyze_scalar_return(
                         if row_bot[pv] == 0u32 {
                             all_b = false;
                             tmp_a[4] = row_lt[pv];
-                            rf_refine_at_point(tape, dom_ctx, u32_pair(pv, pe), valid_len_mask, facts, &tmp_a);
+                            rf_refine_at_point(tape, dom_ctx, u32_pair(pv, pe), valid_len_mask, facts, tmp_a);
                             let mn = u32_pair(tmp_a[0], tmp_a[1]);
                             let mx = u32_pair(tmp_a[2], tmp_a[3]);
                             if mn < pmin { pmin = mn; }
@@ -2465,7 +2620,7 @@ fn rf_analyze_scalar_return(
                                             if ord < 32u32 && (valid_len_mask & (1u32 << ord)) != 0u32 {
                                                 // Verify len >= 1 (no underflow) via entry fact or dominating guard/branch!
                                                 tmp_a[4] = 0u32;
-                                                rf_refine_at_point(tape, dom_ctx, u32_pair(sl, cand), 0u32, facts, &tmp_a);
+                                                rf_refine_at_point(tape, dom_ctx, u32_pair(sl, cand), 0u32, facts, tmp_a);
                                                 if u32_pair(tmp_a[0], tmp_a[1]) >= 1u64 || (dom_ctx.valid && dom_ctx.data[dom_ctx.pmin_off + ord] >= 1u32) {
                                                     lt_m = lt_m | (1u32 << ord);
                                                 }
@@ -2798,7 +2953,7 @@ fn rf_analyze_scalar_return(
                         if row_bot[cv] == 0u32 {
                             all_bot = false;
                             tmp_a[4] = row_lt[cv];
-                            rf_refine_at_point(tape, dom_ctx, u32_pair(cv, ce), valid_len_mask, facts, &tmp_a);
+                            rf_refine_at_point(tape, dom_ctx, u32_pair(cv, ce), valid_len_mask, facts, tmp_a);
                             let cmn = u32_pair(tmp_a[0], tmp_a[1]);
                             let cmx = u32_pair(tmp_a[2], tmp_a[3]);
                             if cmn < pmin { pmin = cmn; }
@@ -2820,12 +2975,29 @@ fn rf_analyze_scalar_return(
         }
     }
 
+    var valid_scalar_param_mask = 0u32;
+    if (ret_ty == TY_U32 || ret_ty == TY_U64) && omitted_parameters(module, routine) == 0u32 {
+        var spi = 0u32;
+        while spi < 32u32 {
+            invariant spi <= 32u32
+            decreases 32u32 - spi
+            if spi >= arity { break; }
+            let spty = repr_type(module, parameter_type(module, routine, spi));
+            if spty == ret_ty {
+                valid_scalar_param_mask = valid_scalar_param_mask | (1u32 << spi);
+            }
+            spi = spi + 1u32;
+        }
+    }
+
     // Meet across ALL normal return sites: every OP_RETURN and reachable fallthrough `tail`.
     var any_ret = false;
     var all_ret_bot = true;
     var r_min = U64_MAX;
     var r_max = 0u64;
     var r_lt = valid_len_mask;
+    var r_lt_p = valid_scalar_param_mask;
+    var r_le_p = valid_scalar_param_mask;
     id = TAPE_FIRST_NODE;
     while id < n_nodes {
         if (&tape.items[id]).kind.raw() == OP_RETURN {
@@ -2835,16 +3007,21 @@ fn rf_analyze_scalar_return(
                 if row_bot[rv] == 0u32 {
                     all_ret_bot = false;
                     tmp_a[4] = row_lt[rv];
-                    rf_refine_at_point(tape, dom_ctx, u32_pair(rv, id), valid_len_mask, facts, &tmp_a);
+                    rf_refine_at_point(tape, dom_ctx, u32_pair(rv, id), valid_len_mask, facts, tmp_a);
                     let cmn = u32_pair(tmp_a[0], tmp_a[1]);
                     let cmx = u32_pair(tmp_a[2], tmp_a[3]);
                     if cmn < r_min { r_min = cmn; }
                     if cmx > r_max { r_max = cmx; }
                     r_lt = r_lt & tmp_a[4];
+                    if (r_lt_p | r_le_p) != 0u32 {
+                        let rel = rf_scalar_param_rel_masks(tape, rv, arity, r_lt_p | r_le_p);
+                        r_lt_p = r_lt_p & u32_low(rel);
+                        r_le_p = r_le_p & u32_high(rel);
+                    }
                 }
             } else {
                 all_ret_bot = false;
-                r_min = 0u64; r_max = ret_tmax; r_lt = 0u32;
+                r_min = 0u64; r_max = ret_tmax; r_lt = 0u32; r_lt_p = 0u32; r_le_p = 0u32;
             }
         }
         id = id + 1u32;
@@ -2860,16 +3037,21 @@ fn rf_analyze_scalar_return(
                     last_id = last_id - 1u32;
                 }
                 tmp_a[4] = row_lt[rv];
-                rf_refine_at_point(tape, dom_ctx, u32_pair(rv, last_id), valid_len_mask, facts, &tmp_a);
+                rf_refine_at_point(tape, dom_ctx, u32_pair(rv, last_id), valid_len_mask, facts, tmp_a);
                 let cmn = u32_pair(tmp_a[0], tmp_a[1]);
                 let cmx = u32_pair(tmp_a[2], tmp_a[3]);
                 if cmn < r_min { r_min = cmn; }
                 if cmx > r_max { r_max = cmx; }
                 r_lt = r_lt & tmp_a[4];
+                if (r_lt_p | r_le_p) != 0u32 {
+                    let rel = rf_scalar_param_rel_masks(tape, rv, arity, r_lt_p | r_le_p);
+                    r_lt_p = r_lt_p & u32_low(rel);
+                    r_le_p = r_le_p & u32_high(rel);
+                }
             }
         } else {
             all_ret_bot = false;
-            r_min = 0u64; r_max = ret_tmax; r_lt = 0u32;
+            r_min = 0u64; r_max = ret_tmax; r_lt = 0u32; r_lt_p = 0u32; r_le_p = 0u32;
         }
     }
     if !any_ret || all_ret_bot {
@@ -2880,10 +3062,16 @@ fn rf_analyze_scalar_return(
     if r_min > r_max { r_min = 0u64; r_max = ret_tmax; }
     var flags = 0u32;
     if r_min > 0u64 || r_max < ret_tmax { flags = flags | RF_FLAG_RANGE; }
+    var extra_w = 0u32;
     if r_lt != 0 && (ret_ty != TY_I32 || r_max < u32_pair(U32_SIGN_BIT, 0u32)) {
         flags = flags | RF_FLAG_LT_PARAM_LEN;
-    } else {
-        r_lt = 0u32;
+        extra_w = r_lt;
+    } else if r_lt_p != 0u32 {
+        flags = flags | RF_FLAG_RET_LT_PARAM;
+        extra_w = r_lt_p;
+    } else if r_le_p != 0u32 {
+        flags = flags | RF_FLAG_RET_LE_PARAM;
+        extra_w = r_le_p;
     }
     out_res[0] = 0;
     out_res[1] = flags;
@@ -2891,7 +3079,7 @@ fn rf_analyze_scalar_return(
     out_res[3] = u32_high(r_min);
     out_res[4] = u32_low(r_max);
     out_res[5] = u32_high(r_max);
-    out_res[6] = r_lt;
+    out_res[6] = extra_w;
 }
 
 // Monotonic merge with bounded widening for routine `idx` in the interprocedural solver.
@@ -2966,14 +3154,20 @@ fn rf_solver_merge(
     if (old_flags & RF_FLAG_ARR_MIN_LEN) != 0 {
         let old_len = solver_buf[rbase + RF_REC_EXTRA];
         let c_len = if (cflags & RF_FLAG_ARR_MIN_LEN) != 0 { cand[6] } else { 0u32 };
+        if (old_flags & RF_FLAG_ARR_EXACT_LEN) != 0u32 &&
+            ((cflags & RF_FLAG_ARR_EXACT_LEN) == 0u32 || c_len != old_len) {
+            new_flags = new_flags & (U32_MAX ^ RF_FLAG_ARR_EXACT_LEN);
+            changed = true;
+        }
         if c_len == 0 {
-            new_flags = new_flags & (U32_MAX ^ RF_FLAG_ARR_MIN_LEN);
+            new_flags = new_flags & (U32_MAX ^ (RF_FLAG_ARR_MIN_LEN | RF_FLAG_ARR_EXACT_LEN));
             solver_buf[rbase + RF_REC_EXTRA] = 0;
             changed = true;
         } else if c_len < old_len {
             let step = iters[idx] + 1;
             iters[idx] = step;
             solver_buf[rbase + RF_REC_EXTRA] = if step >= 3 { 1u32 } else { c_len };
+            new_flags = new_flags & (U32_MAX ^ RF_FLAG_ARR_EXACT_LEN);
             changed = true;
         }
     }
@@ -2984,6 +3178,26 @@ fn rf_solver_merge(
         if n_lt != old_lt {
             solver_buf[rbase + RF_REC_EXTRA] = n_lt;
             if n_lt == 0 { new_flags = new_flags & (U32_MAX ^ RF_FLAG_LT_PARAM_LEN); }
+            changed = true;
+        }
+    }
+    if (old_flags & RF_FLAG_RET_LT_PARAM) != 0u32 {
+        let old_ltp = solver_buf[rbase + RF_REC_EXTRA];
+        let c_ltp = if (cflags & RF_FLAG_RET_LT_PARAM) != 0u32 { cand[6] } else { 0u32 };
+        let n_ltp = old_ltp & c_ltp;
+        if n_ltp != old_ltp {
+            solver_buf[rbase + RF_REC_EXTRA] = n_ltp;
+            if n_ltp == 0u32 { new_flags = new_flags & (U32_MAX ^ RF_FLAG_RET_LT_PARAM); }
+            changed = true;
+        }
+    }
+    if (old_flags & RF_FLAG_RET_LE_PARAM) != 0u32 {
+        let old_lep = solver_buf[rbase + RF_REC_EXTRA];
+        let c_lep = if (cflags & (RF_FLAG_RET_LE_PARAM | RF_FLAG_RET_LT_PARAM)) != 0u32 { cand[6] } else { 0u32 };
+        let n_lep = old_lep & c_lep;
+        if n_lep != old_lep {
+            solver_buf[rbase + RF_REC_EXTRA] = n_lep;
+            if n_lep == 0u32 { new_flags = new_flags & (U32_MAX ^ RF_FLAG_RET_LE_PARAM); }
             changed = true;
         }
     }
@@ -3071,6 +3285,21 @@ fn rf_solve_parallel_worker(wid: U32) -> U32 {
     let fix_all = &fix_all_buf;
     let tape = InstructionTape::new();
     let cand_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let sc_facts: Array<U32> = [];
+    let sc_bot: Array<U32> = [];
+    let sc_lt: Array<U32> = [];
+    let sc_dom: Array<U32> = [];
+    let sc_ta: Array<U32> = [];
+    let sc_tb: Array<U32> = [];
+    let rf_sc = RfSolverScratch::{
+        facts: &sc_facts;
+        row_bot: &sc_bot;
+        row_lt: &sc_lt;
+        dom_buf: &sc_dom;
+        tmp_a: &sc_ta;
+        tmp_b: &sc_tb;
+        out_res: &cand_buf;
+    };
     while true {
         let j = par_next_job();
         if j == U32_MAX { break; }
@@ -3080,12 +3309,14 @@ fn rf_solve_parallel_worker(wid: U32) -> U32 {
         if owned_array(eff_ret) {
             let ares = rf_analyze_array_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf);
             cand_buf[0] = u32_low(ares);
-            let mlen = u32_high(ares);
-            cand_buf[1] = if mlen >= 1 { RF_FLAG_ARR_MIN_LEN } else { 0u32 };
+            let mraw = u32_high(ares);
+            let mlen = mraw & U32_LOW31_MASK;
+            let mexact = (mraw & U32_SIGN_BIT) != 0u32;
+            cand_buf[1] = if mlen >= 1u32 { RF_FLAG_ARR_MIN_LEN | (if mexact { RF_FLAG_ARR_EXACT_LEN } else { 0u32 }) } else { 0u32 };
             cand_buf[2] = 0; cand_buf[3] = 0; cand_buf[4] = 0; cand_buf[5] = 0;
             cand_buf[6] = mlen;
         } else {
-            rf_analyze_scalar_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &cand_buf);
+            rf_analyze_scalar_return_sc(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &rf_sc);
         }
         let c_off = par_append_words(code_all, &cand_buf);
         let _ = par_record_job(j, u32_pair(wid, c_off), u32_pair(7u32, 0u32), u32_pair(0u32, 0u32), 0u32);
@@ -3203,6 +3434,21 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
 
     let tape = InstructionTape::new();
     let cand_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let ser_sc_facts: Array<U32> = [];
+    let ser_sc_bot: Array<U32> = [];
+    let ser_sc_lt: Array<U32> = [];
+    let ser_sc_dom: Array<U32> = [];
+    let ser_sc_ta: Array<U32> = [];
+    let ser_sc_tb: Array<U32> = [];
+    let ser_rf_sc = RfSolverScratch::{
+        facts: &ser_sc_facts;
+        row_bot: &ser_sc_bot;
+        row_lt: &ser_sc_lt;
+        dom_buf: &ser_sc_dom;
+        tmp_a: &ser_sc_ta;
+        tmp_b: &ser_sc_tb;
+        out_res: &cand_buf;
+    };
 
     // Phase 1: Solve all acyclic DAG functions bottom-up in deterministic topological waves.
     // Every function in a wave has all callees already converged, so the wave is 100% parallel.
@@ -3224,6 +3470,7 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
     }
     let extra_meta_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let extra_tapes_buf: Array<U32> = [];
+    var extra_rmap_ready = false;
     let wave_fns_buf: Array<U32> = [];
     let wave_order_buf: Array<U32> = [];
     let wave_sorted_buf: Array<U32> = [];
@@ -3265,13 +3512,17 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
                     wk = wk + 1;
                 }
                 if par_emit_begin(module, &wave_sorted_buf, PAR_MODE_RF_SOLVE, nw) != 0 {
-                    let _ = reset_words(&extra_tapes_buf, 0);
-                    copy_code_words(&extra_tapes_buf, 0, rmap, 0, rmap.length);
+                    // Copy immutable `rmap` once across all parallel DAG waves; only refresh `solver_buf`.
+                    if !extra_rmap_ready {
+                        let _ = reset_words(&extra_tapes_buf, 0);
+                        copy_code_words(&extra_tapes_buf, 0, rmap, 0, rmap.length);
+                        extra_meta_buf[3] = 0u32;
+                        extra_meta_buf[4] = rmap.length;
+                        extra_meta_buf[8] = rmap.length;
+                        extra_meta_buf[9] = solver_buf.length;
+                        extra_rmap_ready = true;
+                    }
                     copy_code_words(&extra_tapes_buf, rmap.length, solver_buf, 0, solver_buf.length);
-                    extra_meta_buf[3] = 0u32;
-                    extra_meta_buf[4] = rmap.length;
-                    extra_meta_buf[8] = rmap.length;
-                    extra_meta_buf[9] = solver_buf.length;
                     let _ = par_set_extra(&extra_meta_buf, &extra_tapes_buf);
                     let _ = par_run(nw);
                     wk = 0;
@@ -3298,12 +3549,14 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
                 if owned_array(eff_ret) {
                     let ares = rf_analyze_array_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf);
                     cand_buf[0] = u32_low(ares);
-                    let mlen = u32_high(ares);
-                    cand_buf[1] = if mlen >= 1 { RF_FLAG_ARR_MIN_LEN } else { 0u32 };
+                    let mraw = u32_high(ares);
+                    let mlen = mraw & U32_LOW31_MASK;
+                    let mexact = (mraw & U32_SIGN_BIT) != 0u32;
+                    cand_buf[1] = if mlen >= 1u32 { RF_FLAG_ARR_MIN_LEN | (if mexact { RF_FLAG_ARR_EXACT_LEN } else { 0u32 }) } else { 0u32 };
                     cand_buf[2] = 0; cand_buf[3] = 0; cand_buf[4] = 0; cand_buf[5] = 0;
                     cand_buf[6] = mlen;
                 } else {
-                    rf_analyze_scalar_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &cand_buf);
+                    rf_analyze_scalar_return_sc(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &ser_rf_sc);
                 }
                 let _ = rf_solver_merge(module, f, idx, &cand_buf, solver_buf, iters);
                 wk = wk + 1;
@@ -3384,12 +3637,14 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
         if owned_array(eff_ret) {
             let ares = rf_analyze_array_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf);
             cand_buf[0] = u32_low(ares);
-            let mlen = u32_high(ares);
-            cand_buf[1] = if mlen >= 1 { RF_FLAG_ARR_MIN_LEN } else { 0u32 };
+            let mraw = u32_high(ares);
+            let mlen = mraw & U32_LOW31_MASK;
+            let mexact = (mraw & U32_SIGN_BIT) != 0u32;
+            cand_buf[1] = if mlen >= 1u32 { RF_FLAG_ARR_MIN_LEN | (if mexact { RF_FLAG_ARR_EXACT_LEN } else { 0u32 }) } else { 0u32 };
             cand_buf[2] = 0; cand_buf[3] = 0; cand_buf[4] = 0; cand_buf[5] = 0;
             cand_buf[6] = mlen;
         } else {
-            rf_analyze_scalar_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &cand_buf);
+            rf_analyze_scalar_return_sc(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &ser_rf_sc);
         }
         if rf_solver_merge(module, f, idx, &cand_buf, solver_buf, iters) {
             var u = uhead[idx];
@@ -3597,28 +3852,65 @@ fn rf_same_block_no_ctrl_it(tape: &InstructionTape, from_id: NodeId, to_id: Node
 
 // Legacy stride-7 wrapper kept for unmigrated 30_backends/ callers until Wave M4.
 
+local fn rf_caller_exact_len_valid_it(tape: &InstructionTape, module: Words, own: U32, kcall: U32, use_id: U32) -> Bool {
+    returns(ok => !ok || kcall < use_id)
+    let n_nodes = tape.len();
+    if kcall < TAPE_FIRST_NODE || kcall >= use_id || use_id >= n_nodes { return false; }
+    var id = kcall + 1u32;
+    while id < use_id {
+        invariant id <= use_id
+        decreases use_id - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_BLOCK || op == OP_EDGE || op == OP_BRANCH || op == OP_MATCH_TABLE ||
+            op == OP_OBJECT_REPLACE || op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION ||
+            native_mut_effect_op(op) {
+            return false;
+        }
+        if op == OP_CALL {
+            let c = (&tape.items[id]).prop_1;
+            if !total_leaf(module, c) && !rf_call_disjoint_from_handle_it(tape, module, id, own) {
+                return false;
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 ||
+                svc == SVC_ARRAY_PUSH_WORDS || svc == SVC_ARRAY_TRUNCATE {
+                let args = (&tape.items[id]).prop_2;
+                if args < TAPE_FIRST_NODE || args >= n_nodes { return false; }
+                let aown = rf_unwrap_array_owner_it(tape, (&tape.items[args]).prop_1);
+                if aown == own { return false; }
+            }
+        }
+        id = id + 1u32;
+    }
+    true
+}
+
 // Returns u32_pair(status, new_result): status=0 unchanged, 1 rewritten (tape+dbg ready), 2 verify error.
 fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_target: U64, result_in: NodeId, dbg: Words) -> U64 {
     returns(res => u32_low(res) <= 2u32)
     let caller = u32_low(caller_target);
     let target = u32_high(caller_target);
     let n_nodes = tape.len();
-    if n_nodes <= TAPE_FIRST_NODE || tape.is_debug_preserved() ||
-        !tape.flags.has(TAPE_FLAG_GUARD | TAPE_FLAG_CONTROL) {
+    if n_nodes <= TAPE_FIRST_NODE || tape.is_debug_preserved() {
         return 0u64;
     }
     let facts_buf: Array<U32> = [];
     let facts = &facts_buf;
     append_zero_words(facts, n_nodes << 3u32);
-    // Track per-node call-established `id < owner.length` (0 = none) and
-    // array handle minimum length established by callee, indexed directly by `sret_h`:
-    // `arr_klen_head[h]` -> 1-based offset into `arr_klen` stride-3 `[call_id, min_len, next_1based]`.
+    // Track per-node call-established `id < owner.length` (0 = none), `id < val` (from RF_FLAG_RET_LT_PARAM),
+    // and array handle minimum/exact length established by callee, indexed directly by `sret_h`:
+    // `arr_klen_head[h]` -> 1-based offset into `arr_klen` stride-3 `[call_id, min_len | (exact<<31), next_1based]`.
     let lt_owner_buf: Array<U32> = [];
     let lt_owner = &lt_owner_buf;
     append_zero_words(lt_owner, n_nodes);
     let lt_call_buf: Array<U32> = [];
     let lt_call = &lt_call_buf;
     append_zero_words(lt_call, n_nodes);
+    let lt_val_buf: Array<U32> = [];
+    let lt_val = &lt_val_buf;
+    append_zero_words(lt_val, n_nodes);
     let arr_klen_head_buf: Array<U32> = [];
     let arr_klen_head = &arr_klen_head_buf;
     let arr_klen_buf: Array<U32> = [];
@@ -3631,6 +3923,7 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
     append_zero_words(&tmp_b, RF_ST_WORDS);
 
     var rewrote = false;
+    var stamped_bounds = false;
     var folded_branch = false;
     var id = TAPE_FIRST_NODE;
     while id < n_nodes {
@@ -3657,6 +3950,26 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
             id = id + 1u32;
             continue;
         }
+        if op == OP_GUARD_DIV_OVERFLOW {
+            let lhs_d = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_1)).raw();
+            let rhs_d = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_2)).raw();
+            if lhs_d >= TAPE_FIRST_NODE && lhs_d < id && rhs_d >= TAPE_FIRST_NODE && rhs_d < id {
+                let lty = (&tape.items[lhs_d]).item_type.raw();
+                let wide_d = lty == TY_I64 || lty == TY_U64;
+                let sbit_d = if wide_d { U64_SIGN_BIT } else { u32_pair(U32_SIGN_BIT, 0u32) };
+                let all_ones_d = if wide_d { U64_MAX } else { u32_pair(U32_MAX, 0u32) };
+                let lhs_safe = fact_umax(facts, lhs_d) < sbit_d || fact_umin(facts, lhs_d) > sbit_d ||
+                    (fact_k0(facts, lhs_d) & sbit_d) != 0u64;
+                let rhs_safe = fact_umax(facts, rhs_d) < all_ones_d ||
+                    (fact_k0(facts, rhs_d) & all_ones_d) != 0u64;
+                if lhs_safe || rhs_safe {
+                    tape.node_tombstone(NodeId::NodeId(id));
+                    rewrote = true;
+                }
+            }
+            id = id + 1u32;
+            continue;
+        }
         if op == OP_GUARD_TRUE {
             let cond = tape.unalias(NodeId::NodeId((&tape.items[id]).prop_1)).raw();
             if cond >= TAPE_FIRST_NODE && cond < id && (&tape.items[cond]).kind.raw() == OP_CONST && tape.const_get_bits(NodeId::NodeId(cond)) != 0u64 {
@@ -3672,6 +3985,8 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
             var proven = false;
             if idx >= TAPE_FIRST_NODE && idx < id && bnd >= TAPE_FIRST_NODE && bnd < id {
                 if fact_umax(facts, idx) < fact_umin(facts, bnd) {
+                    proven = true;
+                } else if lt_val[idx] != 0u32 && lt_val[idx] == bnd {
                     proven = true;
                 } else if lt_owner[idx] != 0u32 {
                     let bown = rf_len_node_owner(tape, bnd);
@@ -3742,11 +4057,46 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
             }
         } else if op == OP_CALL {
             let callee = (&tape.items[id]).prop_1;
+            let block_proof_fold = proof_enabled(module) &&
+                (proof_side_has(module, callee) || proof_fn_registry_kind(module, callee) == POB_SPEC_FN);
+            if !tape.is_debug_preserved() && !block_proof_fold &&
+                module[callee + MOD_FN_STATE] == MOD_FN_STATE_CONST &&
+                rf_callee_pure_total(module, callee) &&
+                !is_aggregate_repr(module, repr_type(module, module[callee + MOD_FN_RETURN_TYPE])) &&
+                !fn_uses_multi_ret(module, callee) {
+                let flo = module[callee + MOD_FN_FOLD_LO];
+                let fhi = module[callee + MOD_FN_FOLD_HI];
+                var arg = (&tape.items[id]).prop_2;
+                var asteps = 0u32;
+                while arg >= TAPE_FIRST_NODE && arg < id && (&tape.items[arg]).kind.raw() == OP_ARG_LINK && asteps < n_nodes {
+                    invariant asteps <= n_nodes
+                    decreases n_nodes - asteps
+                    let nxt = (&tape.items[arg]).prop_2;
+                    tape.node_tombstone(NodeId::NodeId(arg));
+                    arg = nxt;
+                    asteps = asteps + 1u32;
+                }
+                (&tape.items[id]).kind = ItemKind::ItemKind(OP_CONST);
+                (&tape.items[id]).prop_1 = flo;
+                (&tape.items[id]).prop_2 = fhi;
+                (&tape.items[id]).prop_3 = 0u32;
+                (&tape.items[id]).prop_4 = 1u32;
+                (&tape.items[id]).prop_5 = 0u32;
+                (&tape.items[id]).prop_6 = 0u32;
+                tape.header_add_flag(TAPE_FLAG_LOOP_REWRITTEN);
+                rewrote = true;
+                if is_int {
+                    let cv = u32_pair(flo, fhi);
+                    k1 = cv; k0 = cv ^ U64_MAX; umin = cv; umax = cv;
+                    handled = true;
+                }
+            } else {
             let rec = ret_fact_lookup(module, callee);
             if rec != 0 {
                 let rflags = module[rec + RF_REC_FLAGS];
                 if (rflags & RF_FLAG_ARR_MIN_LEN) != 0 {
                     let mlen = module[rec + RF_REC_EXTRA];
+                    let is_ex = (rflags & RF_FLAG_ARR_EXACT_LEN) != 0u32 && mlen < U32_SIGN_BIT;
                     let sret_h = rf_call_last_arg_it(tape, NodeId::NodeId(id)).raw();
                     if mlen >= 1 && sret_h >= TAPE_FIRST_NODE && sret_h < id &&
                         (&tape.items[sret_h]).kind.raw() == OP_RUNTIME_CALL &&
@@ -3755,7 +4105,7 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
                         if arr_klen_head.length == 0u32 { append_zero_words(arr_klen_head, n_nodes); }
                         let entry = arr_klen.length;
                         arr_klen.push(id);
-                        arr_klen.push(mlen);
+                        arr_klen.push(if is_ex { mlen | U32_SIGN_BIT } else { mlen });
                         arr_klen.push(arr_klen_head[sret_h]);
                         arr_klen_head[sret_h] = entry + 1u32;
                     }
@@ -3784,13 +4134,43 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
                         }
                         j = j + 1u32;
                     }
+                } else if is_int && (rflags & (RF_FLAG_RET_LT_PARAM | RF_FLAG_RET_LE_PARAM)) != 0u32 && omitted_parameters(module, callee) == 0u32 {
+                    let rpm = module[rec + RF_REC_EXTRA];
+                    let is_strict = (rflags & RF_FLAG_RET_LT_PARAM) != 0u32;
+                    var j = 0u32;
+                    while j < 32u32 {
+                        if (rpm & (1u32 << j)) != 0u32 {
+                            let aval = tape.unalias(rf_call_arg_at_it(tape, NodeId::NodeId(id), j)).raw();
+                            if aval >= TAPE_FIRST_NODE && aval < id {
+                                if is_strict { lt_val[id] = aval; }
+                                let amx = fact_umax(facts, aval);
+                                let bound_mx = if is_strict && amx > 0u64 { amx - 1u64 } else { amx };
+                                if bound_mx < umax {
+                                    umax = bound_mx;
+                                    handled = true;
+                                }
+                                if is_strict {
+                                    let aown = rf_len_node_owner(tape, aval);
+                                    if aown >= TAPE_FIRST_NODE && aown < n_nodes {
+                                        lt_owner[id] = aown;
+                                        lt_call[id] = aval;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        j = j + 1u32;
+                    }
                 }
             }
-        } else if op == OP_RUNTIME_CALL && is_int {
-            let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
-            if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
-                svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let raw_svc = (&tape.items[id]).prop_1;
+            let svc = raw_svc & RUNTIME_SVC_MASK;
+            if is_int && (svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+                svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64) {
                 umax = u32_pair(RF_LEN_CAP, 0u32);
+                var exact_fold = 0u32;
                 let own = rf_len_node_owner(tape, id);
                 if arr_klen_head.length != 0u32 && own >= TAPE_FIRST_NODE && own < n_nodes {
                     let klim = arr_klen.length;
@@ -3802,16 +4182,85 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
                         let ki = cur - 1u32;
                         if ki + 2u32 >= klim { break; }
                         let kcall = arr_klen[ki];
+                        let raw_ml = arr_klen[ki + 1u32];
+                        let ml_val = raw_ml & U32_LOW31_MASK;
                         if kcall < id &&
                             !rf_caller_has_shrink_between_idx(tape, module, shrink_idx, own, u32_pair(kcall, id)) {
-                            let ml64 = u32_pair(arr_klen[ki + 1u32], 0u32);
+                            let ml64 = u32_pair(ml_val, 0u32);
                             if ml64 > umin { umin = ml64; }
+                            if (raw_ml & U32_SIGN_BIT) != 0u32 && exact_fold == 0u32 &&
+                                rf_caller_exact_len_valid_it(tape, module, own, kcall, id) {
+                                exact_fold = ml_val;
+                            }
                         }
                         cur = arr_klen[ki + 2u32];
                         ksteps = ksteps + 1u32;
                     }
                 }
+                if exact_fold != 0u32 && id != result_in.raw() {
+                    var arg = (&tape.items[id]).prop_2;
+                    while arg >= TAPE_FIRST_NODE && arg < id && (&tape.items[arg]).kind.raw() == OP_ARG_LINK {
+                        let nxt = (&tape.items[arg]).prop_2;
+                        tape.node_tombstone(NodeId::NodeId(arg));
+                        arg = nxt;
+                    }
+                    (&tape.items[id]).kind = ItemKind::ItemKind(OP_CONST);
+                    (&tape.items[id]).prop_1 = exact_fold;
+                    (&tape.items[id]).prop_2 = 0u32;
+                    (&tape.items[id]).prop_3 = 0u32;
+                    (&tape.items[id]).prop_4 = 0u32;
+                    (&tape.items[id]).prop_5 = 0u32;
+                    (&tape.items[id]).prop_6 = 0u32;
+                    rewrote = true;
+                    let ev = u32_pair(exact_fold, 0u32);
+                    k1 = ev; k0 = ev ^ U64_MAX; umin = ev; umax = ev;
+                }
                 handled = true;
+            } else if (raw_svc & RUNTIME_SVC_PROVEN_BOUNDS_BIT) == 0u32 &&
+                (svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+                 svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                 svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                 svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64) {
+                let a0 = (&tape.items[id]).prop_2;
+                let a1 = if a0 >= TAPE_FIRST_NODE && a0 < id && (&tape.items[a0]).kind.raw() == OP_ARG_LINK { (&tape.items[a0]).prop_2 } else { 0u32 };
+                if a1 >= TAPE_FIRST_NODE && a1 < id && (&tape.items[a1]).kind.raw() == OP_ARG_LINK {
+                    let own = rf_unwrap_array_owner_it(tape, (&tape.items[a0]).prop_1);
+                    let idx_n = tape.unalias(NodeId::NodeId((&tape.items[a1]).prop_1)).raw();
+                    if own >= TAPE_FIRST_NODE && own < n_nodes && idx_n >= TAPE_FIRST_NODE && idx_n < id {
+                        var in_bounds = false;
+                        if lt_owner[idx_n] == own && lt_call[idx_n] < id {
+                            let oty = repr_type(module, (&tape.items[own]).item_type.raw());
+                            if byte_sequence(oty) || !rf_caller_has_shrink_between_idx(tape, module, shrink_idx, own, u32_pair(lt_call[idx_n], id)) {
+                                in_bounds = true;
+                            }
+                        }
+                        if !in_bounds && arr_klen_head.length != 0u32 {
+                            let idx_mx = fact_umax(facts, idx_n);
+                            let klim = arr_klen.length;
+                            var cur = arr_klen_head[own];
+                            var ksteps = 0u32;
+                            while cur != 0u32 && ksteps < klim {
+                                invariant ksteps <= klim
+                                decreases klim - ksteps
+                                let ki = cur - 1u32;
+                                if ki + 2u32 >= klim { break; }
+                                let kcall = arr_klen[ki];
+                                let ml_val = arr_klen[ki + 1u32] & U32_LOW31_MASK;
+                                if kcall < id && idx_mx < u32_pair(ml_val, 0u32) &&
+                                    !rf_caller_has_shrink_between_idx(tape, module, shrink_idx, own, u32_pair(kcall, id)) {
+                                    in_bounds = true;
+                                    break;
+                                }
+                                cur = arr_klen[ki + 2u32];
+                                ksteps = ksteps + 1u32;
+                            }
+                        }
+                        if in_bounds {
+                            (&tape.items[id]).prop_1 = raw_svc | RUNTIME_SVC_PROVEN_BOUNDS_BIT;
+                            stamped_bounds = true;
+                        }
+                    }
+                }
             }
         } else if op == OP_SELECT {
             let s_ty = (&tape.items[id]).item_type.raw();
@@ -3971,6 +4420,29 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
                     k1 = ak1 & bk1; k0 = ak0 | bk0; umin = k1;
                     umax = if amax < bmax { amax } else { bmax };
                     if (k0 ^ U64_MAX) < umax { umax = k0 ^ U64_MAX; }
+                    if id != result_in.raw() {
+                        if (&tape.items[r]).kind.raw() == OP_CONST && (&tape.items[l]).item_type.raw() == ty &&
+                            ((ak0 | bmin) & op_mask) == op_mask {
+                            (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+                            (&tape.items[id]).prop_1 = l;
+                            (&tape.items[id]).prop_2 = 0u32;
+                            (&tape.items[id]).prop_3 = 0u32;
+                            (&tape.items[id]).prop_4 = 0u32;
+                            (&tape.items[id]).prop_5 = 0u32;
+                            (&tape.items[id]).prop_6 = 0u32;
+                            rewrote = true;
+                        } else if (&tape.items[l]).kind.raw() == OP_CONST && (&tape.items[r]).item_type.raw() == ty &&
+                            ((bk0 | amin) & op_mask) == op_mask {
+                            (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+                            (&tape.items[id]).prop_1 = r;
+                            (&tape.items[id]).prop_2 = 0u32;
+                            (&tape.items[id]).prop_3 = 0u32;
+                            (&tape.items[id]).prop_4 = 0u32;
+                            (&tape.items[id]).prop_5 = 0u32;
+                            (&tape.items[id]).prop_6 = 0u32;
+                            rewrote = true;
+                        }
+                    }
                 } else if norm == OP_I32_OR {
                     k1 = ak1 | bk1; k0 = ak0 & bk0;
                     umin = if amin > bmin { amin } else { bmin };
@@ -4140,7 +4612,15 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
         id = id + 1u32;
     }
 
-    if !rewrote && !folded_branch { return 0u64; }
+    if !rewrote && !folded_branch {
+        if !stamped_bounds { return 0u64; }
+        // Bounds-bit-only update: skip heavy canonicalization, dead-pruning, and normalization.
+        let _ = reset_words(dbg, 0u32);
+        if verify_each_pass_enabled(module) && !rf_verify_ir_pass_it(tape, module, caller, result_in, VERIFY_PASS_PROP_FACTS) {
+            return u32_pair(2u32, 0u32);
+        }
+        return u32_pair(1u32, result_in.raw());
+    }
     let _ = reset_words(dbg, 0u32);
     if tape.is_debug_enabled() {
         let _ = debug_side_load_it(module, caller, dbg, tape.len());
@@ -4157,9 +4637,11 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
         return u32_pair(2u32, 0u32);
     }
     res_raw = unalias_it(tape, res_raw);
-    let _ = prune_dead_values_with_debug(tape, res_raw, target, module, dbg);
-    if each_pass && !verify_ir_pass_it(tape, module, caller, NodeId::NodeId(res_raw), VERIFY_PASS_PRUNE_DEAD) {
-        return u32_pair(2u32, 0u32);
+    if folded_branch {
+        let _ = prune_dead_values_with_debug(tape, res_raw, target, module, dbg);
+        if each_pass && !verify_ir_pass_it(tape, module, caller, NodeId::NodeId(res_raw), VERIFY_PASS_PRUNE_DEAD) {
+            return u32_pair(2u32, 0u32);
+        }
     }
     let result = normalize_tape_with_debug_it(tape, NodeId::NodeId(res_raw), dbg);
     if !rf_verify_ir_pass_it(tape, module, caller, result, VERIFY_PASS_REFRESH) {
@@ -4170,10 +4652,17 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
 
 fn rf_apply_parallel_worker(wid: U32) -> U32 {
     returns(st => st <= 1u32)
+    let raw_target = par_target();
+    if (raw_target & U32_BIT30) != 0u32 {
+        return proof_post_round0_parallel_worker(wid);
+    }
+    if (raw_target & 0x2000_0000u32) != 0u32 {
+        return c_midend_mem2reg_parallel_worker(wid);
+    }
     let mod_dummy: Array<U32> = [];
     let module = &mod_dummy;
     if par_borrow_module(module) == 0 { return 1u32; }
-    let target = par_target() & U32_LOW31_MASK;
+    let target = raw_target & U32_LOW31_MASK;
     let code_all_buf: Array<U32> = [];
     let fix_all_buf: Array<U32> = [];
     let code_all = &code_all_buf;
@@ -4213,7 +4702,7 @@ fn rf_apply_parallel_worker(wid: U32) -> U32 {
 fn apply_interprocedural_return_facts(module: Words, routines: Words, target: U32) -> U32 {
     let info = module_info(module);
     if (module[info + MOD_INFO_DEBUG_PROFILE] & 4) != 0 { return 0; } // --no-optimize
-    if module[info + MOD_INFO_RET_FACT_HASH] == 0 { return 0; }
+    let has_rf_hash = module[info + MOD_INFO_RET_FACT_HASH] != 0;
     let cands_buf: Array<U32> = [];
     let cands = &cands_buf;
     var total_words = 0u32;
@@ -4231,7 +4720,9 @@ fn apply_interprocedural_return_facts(module: Words, routines: Words, target: U3
             var calls_fact = false;
             var edge = module[caller + MOD_FN_CALLS_HEAD];
             while edge != 0 {
-                if ret_fact_lookup(module, module[edge]) != 0 {
+                let ce = module[edge];
+                if (has_rf_hash && ret_fact_lookup(module, ce) != 0) ||
+                    (module[ce + MOD_FN_STATE] == MOD_FN_STATE_CONST && rf_callee_pure_total(module, ce)) {
                     calls_fact = true;
                     break;
                 }
@@ -4248,57 +4739,100 @@ fn apply_interprocedural_return_facts(module: Words, routines: Words, target: U3
     let n_cands = cands.length;
     if n_cands == 0 { return 0; }
 
+    let free_list_buf: Array<U32> = [];
+    append_zero_words(&free_list_buf, 32u32);
+    let free_list = &free_list_buf;
+
     let max_workers = par_emit_workers();
     if n_cands >= 2 && total_words >= 4000 && max_workers > 1 && !time_passes_detail(module) && !verify_ir_enabled(module) {
         prewarm_non_shrinking_callees(module, routines);
-        var nw = max_workers;
-        if n_cands < nw { nw = n_cands; }
-        let by_work = total_words / 2000;
-        if by_work < nw { nw = if by_work < 2 { 2u32 } else { by_work }; }
         let order_buf: Array<U32> = [];
         i = 0;
         while i < n_cands { order_buf.push(i); i = i + 1; }
         rf_sort_par_jobs(module, cands, &order_buf);
-        let sorted_buf: Array<U32> = [];
-        let job_of_buf: Array<U32> = [];
-        append_zero_words(&job_of_buf, n_cands);
-        i = 0;
-        while i < n_cands {
-            let orig = order_buf[i];
-            sorted_buf.push(cands[orig]);
-            job_of_buf[orig] = i;
-            i = i + 1;
-        }
-        if par_emit_begin(module, &sorted_buf, PAR_MODE_RF_APPLY_BIT | target, nw) != 0 {
-            let _ = par_run(nw);
-            let out_code_buf: Array<U32> = [];
-            let out_dbg_buf: Array<U32> = [];
-            let out_code = &out_code_buf;
-            let out_dbg = &out_dbg_buf;
-            i = 0;
-            while i < n_cands {
-                let caller = cands[i];
-                let _ = reset_words(out_dbg, 0);
-                let res = par_load_job(job_of_buf[i], out_code, out_dbg);
-                let st = u32_low(res);
-                if st == 2 {
-                    let _ = par_emit_end();
-                    return u32_high(res);
-                }
-                if st == 1 {
-                    if out_dbg.length != 0 { debug_side_save(module, caller, out_dbg); }
-                    let old_off = module[caller + MOD_FN_BODY_STORE];
-                    let old_avail = if old_off != 0u32 { 3u32 + ((module[old_off + 2u32] + 3u32) >> 2) } else { 0u32 };
-                    let final_off = if old_off != 0u32 && out_code.length <= old_avail { old_off } else { module.length };
-                    if out_code.length != 0 { copy_code_words(module, final_off, out_code, 0, out_code.length); }
-                    module[caller + MOD_FN_BODY_STORE] = final_off;
-                    module[caller + MOD_FN_BODY_FLAGS] = module[caller + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
-                }
-                i = i + 1;
+        let chunk_fns_buf: Array<U32> = [];
+        let out_code_buf: Array<U32> = [];
+        let out_dbg_buf: Array<U32> = [];
+        let out_code = &out_code_buf;
+        let out_dbg = &out_dbg_buf;
+        let ser_tape = InstructionTape::new();
+        let ser_dbg_buf: Array<U32> = [];
+        let ser_pack_buf: Array<U32> = [];
+        var cpos = 0u32;
+        var cstep = 0u32;
+        while cpos < n_cands && cstep < n_cands {
+            invariant cstep <= n_cands
+            decreases n_cands - cstep
+            cstep = cstep + 1u32;
+            let _ = reset_words(&chunk_fns_buf, 0u32);
+            let cf0 = cands[order_buf[cpos]];
+            chunk_fns_buf.push(cf0);
+            var chunk_w = rf_par_body_weight(module, cf0);
+            cpos = cpos + 1u32;
+            while cpos < n_cands {
+                invariant cpos <= n_cands
+                decreases n_cands - cpos
+                let cf = cands[order_buf[cpos]];
+                let cw = rf_par_body_weight(module, cf);
+                if cw > RF_PAR_WAVE_WORDS || chunk_w > RF_PAR_WAVE_WORDS - cw { break; }
+                chunk_fns_buf.push(cf);
+                chunk_w = chunk_w + cw;
+                cpos = cpos + 1u32;
             }
-            let _ = par_emit_end();
-            return 0;
+            let clen = chunk_fns_buf.length;
+            var ran_chunk_par = false;
+            if clen >= 2u32 && chunk_w >= 4000u32 {
+                var nw = max_workers;
+                if clen < nw { nw = clen; }
+                let by_work = chunk_w / 2000u32;
+                if by_work < nw { nw = if by_work < 2u32 { 2u32 } else { by_work }; }
+                if par_emit_begin(module, &chunk_fns_buf, PAR_MODE_RF_APPLY_BIT | target, nw) != 0 {
+                    let _ = par_run(nw);
+                    var j = 0u32;
+                    while j < clen {
+                        invariant j <= clen
+                        decreases clen - j
+                        let caller = chunk_fns_buf[j];
+                        let _ = reset_words(out_dbg, 0u32);
+                        let res = par_load_job(j, out_code, out_dbg);
+                        let st = u32_low(res);
+                        if st == 2u32 {
+                            let _ = par_emit_end();
+                            return u32_high(res);
+                        }
+                        if st == 1u32 {
+                            if out_dbg.length != 0u32 { debug_side_save(module, caller, out_dbg); }
+                            let old_off = module[caller + MOD_FN_BODY_STORE];
+                            let final_off = mod_span_store(module, free_list, old_off, out_code);
+                            module[caller + MOD_FN_BODY_STORE] = final_off;
+                            module[caller + MOD_FN_BODY_FLAGS] = module[caller + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+                        }
+                        j = j + 1u32;
+                    }
+                    let _ = par_emit_end();
+                    ran_chunk_par = true;
+                }
+            }
+            if !ran_chunk_par {
+                var j = 0u32;
+                while j < clen {
+                    invariant j <= clen
+                    decreases clen - j
+                    let caller = chunk_fns_buf[j];
+                    let result = load_body_it(module, module[caller + MOD_FN_BODY_STORE], &ser_tape);
+                    let res = rf_apply_caller_guards_core(&ser_tape, module, u32_pair(caller, target), result, &ser_dbg_buf);
+                    let st = u32_low(res);
+                    if st == 2u32 { return module[caller] + 1u32; }
+                    if st == 1u32 {
+                        let final_off = rf_save_body_recycle_it(module, u32_pair(caller, u32_high(res)), &ser_tape, &ser_dbg_buf, &ser_pack_buf, free_list);
+                        module[caller + MOD_FN_BODY_STORE] = final_off;
+                        module[caller + MOD_FN_BODY_FLAGS] = module[caller + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+                    }
+                    j = j + 1u32;
+                }
+            }
         }
+        return 0u32;
     }
 
     let tape = InstructionTape::new();
@@ -4314,15 +4848,7 @@ fn apply_interprocedural_return_facts(module: Words, routines: Words, target: U3
         let st = u32_low(res);
         if st == 2 { return module[caller] + 1; }
         if st == 1 {
-            if !tape.is_debug_preserved() { tape.clean(); }
-            let compacted = rf_compact_cached_tape_it(&tape, NodeId::NodeId(u32_high(res)), dbg);
-            if dbg.length != 0u32 { debug_side_save_it(module, caller, dbg, tape.len()); }
-            let _ = reset_words(tmp_packed, 0u32);
-            let _ = save_body_it(tmp_packed, &tape, compacted);
-            let old_off = module[caller + MOD_FN_BODY_STORE];
-            let old_avail = if old_off != 0u32 { 3u32 + ((module[old_off + 2u32] + 3u32) >> 2) } else { 0u32 };
-            let final_off = if old_off != 0u32 && tmp_packed.length <= old_avail { old_off } else { module.length };
-            if tmp_packed.length != 0 { copy_code_words(module, final_off, tmp_packed, 0, tmp_packed.length); }
+            let final_off = rf_save_body_recycle_it(module, u32_pair(caller, u32_high(res)), &tape, dbg, tmp_packed, free_list);
             module[caller + MOD_FN_BODY_STORE] = final_off;
             module[caller + MOD_FN_BODY_FLAGS] = module[caller + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
         }

@@ -3004,7 +3004,7 @@ fn native_inline_candidate(tape: &InstructionTape, module: Words, fn_row: U32) -
     let fs_private = fs_mod && module[fn_row + MOD_FN_KIND] == MOD_KIND_FN;
     let tflags_in = module[module_info(module) + MOD_INFO_TARGET];
     let arch_in = tflags_in & TARGET_ARCH_MASK;
-    let v3_inline = (tflags_in & TARGET_V3_BIT) != 0 || arch_in == TARGET_ARCH_AARCH64 || arch_in == TARGET_ARCH_RISCV64;
+    let v3_inline = (tflags_in & TARGET_V3_BIT) != 0 || arch_in == TARGET_ARCH_AARCH64 || arch_in == TARGET_ARCH_RISCV64 || arch_in == TARGET_ARCH_WASM32;
     let max_vals_cap = if v3_inline { 520u32 } else { INLINE_BASE_MAX_VALUES };
     let max_ops_cap = if v3_inline { 360u32 } else { INLINE_BASE_MAX_OPS };
     let is_unit_ret = repr_type(module, ret_ty) == TY_UNIT;
@@ -3053,7 +3053,7 @@ fn native_inline_candidate(tape: &InstructionTape, module: Words, fn_row: U32) -
                 !(code == OP_BOOL_PROOF && v3_inline) {
                 if code == OP_REBRAND {
                     operations = operations + 1;
-                } else if code == OP_CALL && (&tape.items[row]).prop_5 >= U32_SIGN_BIT {
+                } else if code == OP_CALL && (&tape.items[row]).prop_5 >= U32_SIGN_BIT && !vector_type((&tape.items[row]).item_type.raw()) {
                     // Constant-folded zero/pure call; rematerializes as a constant.
                 } else if code == OP_CALL && !fs_mod && !agg_ret &&
                     ext_calls == 0 && !aggregate_type((&tape.items[row]).item_type.raw()) &&
@@ -3239,7 +3239,7 @@ fn native_inline_candidate(tape: &InstructionTape, module: Words, fn_row: U32) -
         return rows <= max_l_rows && values <= max_l_vals && operations != 0 && operations <= max_l_ops;
     }
     if !v3_inline && !fs_private && (mphis != 0 || has_edge_moves) { return false; }
-    if (v3_inline || fs_private) && mphis > 16 { return false; }
+    if (v3_inline || fs_private) && mphis > (if fs_private { 16u32 } else { 8u32 }) { return false; }
     if branches != 0 || jumps != 0 {
         if ext_calls > (if v3_inline { 1u32 } else { 0u32 }) { return false; }
         if guard_ret != 0 {
@@ -3249,10 +3249,13 @@ fn native_inline_candidate(tape: &InstructionTape, module: Words, fn_row: U32) -
                 let bno = (&tape.items[guard_br]).prop_6;
                 if bno <= byes || guard_ret <= byes || guard_ret >= bno { return false; }
             } else {
-                if service_calls > 12 || blocks == 0 || blocks > (if fs_private { 52u32 } else { 32u32 }) { return false; }
+                if service_calls > (if fs_private { 12u32 } else { 8u32 }) || blocks == 0 ||
+                    blocks > (if fs_private { 52u32 } else { 14u32 }) || (!fs_private && branches > 8u32) { return false; }
             }
         } else {
-            if service_calls > (if v3_inline { 12u32 } else { 6u32 }) || branches == 0 || blocks == 0 || blocks > (if fs_private { 52u32 } else { 32u32 }) { return false; }
+            if service_calls > (if fs_private { 12u32 } else if v3_inline { 8u32 } else { 6u32 }) ||
+                branches == 0 || blocks == 0 || blocks > (if fs_private { 52u32 } else { 14u32 }) ||
+                (!fs_private && branches > 8u32) { return false; }
         }
     }
     if fs_private && (branches > 24 || blocks > 52) { return false; }
@@ -3263,8 +3266,9 @@ fn native_inline_candidate(tape: &InstructionTape, module: Words, fn_row: U32) -
     else if ro_agg { if v3_inline { 32u32 } else { 6u32 } }
     else if v3_inline { 32u32 } else { 4u32 };
     if fp_ops > max_fp && operations > 14 { return false; }
-    let max_vals = if fs_private { 260u32 } else if v3_inline { 240u32 } else if small_ro_agg || (branches != 0 && guard_ret == 0) { 160u32 } else { 128u32 };
-    let max_ops = if fs_private { 128u32 } else if v3_inline { 96u32 } else if small_ro_agg { 96u32 } else if (branches != 0 && guard_ret == 0) { 64u32 } else if pure_scalar_fp || agg_ret || fp_ops == 0 { 48u32 } else { 36u32 };
+    let has_cfg_nonloop = branches != 0 || jumps != 0;
+    let max_vals = if fs_private { 260u32 } else if v3_inline { if has_cfg_nonloop { 160u32 } else { 220u32 } } else if small_ro_agg || (branches != 0 && guard_ret == 0) { 160u32 } else { 128u32 };
+    let max_ops = if fs_private { 128u32 } else if v3_inline { if has_cfg_nonloop { 64u32 } else { 96u32 } } else if small_ro_agg { 96u32 } else if (branches != 0 && guard_ret == 0) { 64u32 } else if pure_scalar_fp || agg_ret || fp_ops == 0 { 48u32 } else { 36u32 };
     values <= max_vals && (operations != 0 || ((has_newtype_sig || (branches == 0 && jumps == 0 && (arity == 0 || values >= 2u32))) && values >= 1u32 && values <= 4u32)) && operations <= max_ops
 }
 
@@ -3362,38 +3366,134 @@ fn callee_has_owned_array(module: Words, callee: U32) -> Bool {
     false
 }
 
+// 64-slot decoded-tape cache for small hot inline helpers (<= 48 items) stored in `module`,
+// anchored at `module_aux_hdr(module) + FE_AUX_INLINE_CACHE`. Each directory entry has
+// stride 5: [packed_off, result_node, n_items | (has_loop << 31), data_off, cap_items].
+const INLINE_CACHE_SLOTS: U32 = 64
+const INLINE_CACHE_ENTRY_STRIDE: U32 = 5
+const INLINE_CACHE_MAX_ITEMS: U32 = 48
+
+local fn load_inline_body_cached(module: Words, packed: U32, body: &InstructionTape) -> U64 {
+    let aux = module_aux_hdr(module);
+    if aux == 0u32 || aux + FE_AUX_INLINE_CACHE >= module.length {
+        let res = load_body_it(module, packed, body).raw();
+        let hl = if inline_body_has_loop(body) { 1u32 } else { 0u32 };
+        return u32_pair(res, hl);
+    }
+    var tbl = module[aux + FE_AUX_INLINE_CACHE];
+    let slot = ((packed * BINDING_SALT_PRIME) >> 26u32) & (INLINE_CACHE_SLOTS - 1u32);
+    if tbl != 0u32 {
+        let ent = tbl + slot * INLINE_CACHE_ENTRY_STRIDE;
+        if module[ent] == packed {
+            let res_c = module[ent + 1u32];
+            let meta_c = module[ent + 2u32];
+            let n_items = meta_c & U32_LOW31_MASK;
+            let has_loop_c = meta_c >> 31u32;
+            let data_off = module[ent + 3u32];
+            let _ = body.items.truncate(0u32);
+            var off = data_off;
+            var ii = 0u32;
+            while ii < n_items {
+                invariant ii <= n_items
+                decreases n_items - ii
+                let _ = body.push_item(
+                    u32_pair(module[off], module[off + 1u32]),
+                    u32_pair(module[off + 2u32], module[off + 3u32]),
+                    u32_pair(module[off + 4u32], module[off + 5u32]),
+                    u32_pair(module[off + 6u32], module[off + 7u32])
+                );
+                off = off + 8u32;
+                ii = ii + 1u32;
+            }
+            if body.items.length < 1u32 { body.items.push(TapeItem::zero()); }
+            if body.items.length < TAPE_FIRST_NODE { body.items.push(TapeItem::unit_sentinel()); }
+            body.unpack_header_from_sentinel();
+            body.items[0u32] = TapeItem::zero();
+            return u32_pair(res_c, has_loop_c);
+        }
+    }
+    let res = load_body_it(module, packed, body).raw();
+    let hl = if inline_body_has_loop(body) { 1u32 } else { 0u32 };
+    let n_items = body.len();
+    if n_items >= TAPE_FIRST_NODE && n_items <= INLINE_CACHE_MAX_ITEMS {
+        if tbl == 0u32 {
+            tbl = module.length;
+            append_zero_words(module, INLINE_CACHE_SLOTS * INLINE_CACHE_ENTRY_STRIDE);
+            module[aux + FE_AUX_INLINE_CACHE] = tbl;
+        }
+        let ent = tbl + slot * INLINE_CACHE_ENTRY_STRIDE;
+        var data_off = module[ent + 3u32];
+        let cap_items = module[ent + 4u32];
+        if data_off == 0u32 {
+            let alloc_items = if n_items <= 24u32 { 24u32 } else { INLINE_CACHE_MAX_ITEMS };
+            data_off = module.length;
+            append_zero_words(module, alloc_items * 8u32);
+            module[ent + 3u32] = data_off;
+            module[ent + 4u32] = alloc_items;
+        }
+        if n_items <= module[ent + 4u32] {
+            body.pack_header_into_sentinel();
+            var off = data_off;
+            var ii = 0u32;
+            while ii < n_items {
+                invariant ii <= n_items
+                decreases n_items - ii
+                let it = body.items[ii];
+                module[off] = it.kind.raw();
+                module[off + 1u32] = it.prop_1;
+                module[off + 2u32] = it.prop_2;
+                module[off + 3u32] = it.prop_3;
+                module[off + 4u32] = it.prop_4;
+                module[off + 5u32] = it.prop_5;
+                module[off + 6u32] = it.prop_6;
+                module[off + 7u32] = it.item_type.raw();
+                off = off + 8u32;
+                ii = ii + 1u32;
+            }
+            body.items[0u32] = TapeItem::zero();
+            module[ent] = packed;
+            module[ent + 1u32] = res;
+            module[ent + 2u32] = n_items | (hl << 31u32);
+        }
+    }
+    u32_pair(res, hl)
+}
+
 fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee: U32, first: U32) -> U32 {
     let packed = module[callee + MOD_FN_BODY_STORE];
     if caller == callee || packed == 0 || !inline_can_accept_args(tape, first) || callee_has_owned_array(module, callee) { return 0; }
+    // Check packed body size and caller size BEFORE allocating scratch arrays + LZ-decompressing!
+    let packed_nodes = module[packed + PACKED_BODY_WORDS_OFF];
+    let body_words_est = if packed_nodes > 1u32 { (packed_nodes - 1u32) * TAPE_STRIDE } else { TAPE_STRIDE };
+    let caller_n = non_debug_tape_length(tape, module);
+    let caller_words = if caller_n > 1u32 { (caller_n - 1u32) * TAPE_STRIDE } else { TAPE_STRIDE };
+    let in_loop = tape.loop_ctx.raw() >= TAPE_FIRST_NODE;
+    if body_words_est > 42u32 {
+        let nonloop_cap = if body_words_est <= 84u32 {
+            if in_loop { 32000u32 } else { 14000u32 }
+        } else if body_words_est <= 280u32 {
+            if in_loop { 28000u32 } else { 9800u32 }
+        } else if body_words_est <= 560u32 {
+            if in_loop { 16800u32 } else { 5600u32 }
+        } else {
+            if in_loop { INLINE_LOOP_CALLER_MAX_WORDS } else { 4200u32 }
+        };
+        if caller_words >= nonloop_cap { return 0; }
+    }
     let tflags_in = module[module_info(module) + MOD_INFO_TARGET];
     let arch_in = tflags_in & TARGET_ARCH_MASK;
-    let v3_inline = (tflags_in & TARGET_V3_BIT) != 0 || arch_in == TARGET_ARCH_AARCH64 || arch_in == TARGET_ARCH_RISCV64;
+    let v3_inline = (tflags_in & TARGET_V3_BIT) != 0 || arch_in == TARGET_ARCH_AARCH64 || arch_in == TARGET_ARCH_RISCV64 || arch_in == TARGET_ARCH_WASM32;
     let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
     let is_unit_ret = repr_type(module, ret_ty) == TY_UNIT;
     let nodes = InstructionTape::new();
-    let map: Array<U32> = [0u32, TAPE_UNIT_NODE];
     let body = &nodes;
-    let mapped = &map;
-    let pbr_buf: Array<U32> = [];
-    let pjmp_buf: Array<U32> = [];
-    let pmphi_buf: Array<U32> = [];
-    let borrow_buf: Array<U32> = [];
-    let redge_buf: Array<U32> = [];
-    let rval_buf: Array<U32> = [];
-    let patch_br = &pbr_buf; // [new_br, body_yes, body_no]
-    let patch_jmp = &pjmp_buf; // [new_jmp, body_target, body_phi, body_edge]
-    let patch_mphi = &pmphi_buf; // [new_mphi, body_block]
-    let rewritten_borrows = &borrow_buf;
-    let ret_edges = &redge_buf;
-    let ret_vals = &rval_buf;
-    var last_emitted_term = false;
-    let result = load_body_it(module, packed, body).raw();
+    let loaded = load_inline_body_cached(module, packed, body);
+    let result = u32_low(loaded);
+    let has_loop = u32_high(loaded) != 0u32;
     let body_n = body.len();
     let body_words = if body_n > 1u32 { (body_n - 1u32) * TAPE_STRIDE } else { TAPE_STRIDE };
-    if inline_body_has_loop(body) {
-        let caller_n = non_debug_tape_length(tape, module);
-        let caller_words = if caller_n > 1u32 { (caller_n - 1u32) * TAPE_STRIDE } else { TAPE_STRIDE };
-        if tape.loop_ctx.raw() >= TAPE_FIRST_NODE {
+    if has_loop {
+        if in_loop {
             if caller_words >= INLINE_LOOP_CALLER_MAX_WORDS { return 0; }
             if v3_inline {
                 let has_nested = inline_body_has_nested_loops(body);
@@ -3427,6 +3527,21 @@ fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee:
             if v3_inline && (inline_tape_caller_effects(tape) & 2) != 0 { return 0; }
         }
     }
+    let map: Array<U32> = [0u32, TAPE_UNIT_NODE];
+    let mapped = &map;
+    let pbr_buf: Array<U32> = [];
+    let pjmp_buf: Array<U32> = [];
+    let pmphi_buf: Array<U32> = [];
+    let borrow_buf: Array<U32> = [];
+    let redge_buf: Array<U32> = [];
+    let rval_buf: Array<U32> = [];
+    let patch_br = &pbr_buf; // [new_br, body_yes, body_no]
+    let patch_jmp = &pjmp_buf; // [new_jmp, body_target, body_phi, body_edge]
+    let patch_mphi = &pmphi_buf; // [new_mphi, body_block]
+    let rewritten_borrows = &borrow_buf;
+    let ret_edges = &redge_buf;
+    let ret_vals = &rval_buf;
+    var last_emitted_term = false;
     let blk_tgt_buf: Array<U32> = [];
     let blk_tgt = &blk_tgt_buf;
     var blk_tgt_ready = false;
@@ -3458,7 +3573,6 @@ fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee:
         var value = 0u32;
         if code == OP_CONST {
             value = constant_node(tape, bty, constant_bits_at(body, row));
-            if patch_br.length != 0 || (&body.items[row]).prop_4 == 1u32 { (&tape.items[value]).prop_4 = 1u32; }
         } else if code == OP_BRANCH {
             tape.flags = tape.flags.with(TAPE_FLAG_CONTROL);
             value = value_node(tape, OP_BRANCH, inline_mapped(body, mapped, (&body.items[row]).prop_1), 0, 0);
@@ -3505,7 +3619,7 @@ fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee:
                 ret_vals.push(rval);
             }
             last_emitted_term = true;
-        } else if code == OP_CALL && (&body.items[row]).prop_5 >= U32_SIGN_BIT {
+        } else if code == OP_CALL && (&body.items[row]).prop_5 >= U32_SIGN_BIT && !vector_type((&body.items[row]).item_type.raw()) {
             let folded = (&body.items[row]).prop_5 & U32_LOW31_MASK;
             value = constant_node(tape, bty, constant_bits_at(body, folded));
         } else if code == OP_CALL {
@@ -4021,27 +4135,12 @@ fn lower_call(tape: &InstructionTape, module: Words, routines: U64, arguments: U
         if failure != 0 { return expression_error(failure - 1); }
     }
     record_recursion_call(module, target_raw);
-    let tflags_call = module[module_info(module) + MOD_INFO_TARGET];
-    if ((tflags_call & TARGET_V3_BIT) != 0 || (tflags_call & TARGET_ARCH_MASK) == TARGET_ARCH_AARCH64 || (tflags_call & TARGET_ARCH_MASK) == TARGET_ARCH_RISCV64) &&
-        (!freestanding_module(module) || module[callee + MOD_FN_KIND] == MOD_KIND_FN) &&
-        !tape.is_debug_preserved() && module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
-        (module[callee + MOD_FN_SIG_FLAGS] & DECL_CONST_INLINE_CHECKED_BIT) == 0 &&
-        ((module[callee + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) == 0 || (!freestanding_module(module) && callee >= module[0])) &&
-        !recursive_function(module, callee) && module[callee + MOD_FN_STATE] == MOD_FN_STATE_VARYING &&
-        module[callee + MOD_FN_BODY_STORE] != 0 && (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_INLINE_CANDIDATE) == 0 {
-        module[callee + MOD_FN_SIG_FLAGS] = module[callee + MOD_FN_SIG_FLAGS] | DECL_CONST_INLINE_CHECKED_BIT;
-        let packed_off = module[callee + MOD_FN_BODY_STORE];
-        let packed_nodes = module[packed_off + PACKED_BODY_WORDS_OFF];
-        let packed_words = if packed_nodes > 1u32 { (packed_nodes - 1u32) * TAPE_STRIDE } else { 0u32 };
-        if module[packed_off] != 0u32 && packed_words <= 3640u32 {
-            let cand_buf = InstructionTape::new();
-            let cand_res = load_body_it(module, packed_off, &cand_buf).raw();
-            if cand_res >= TAPE_FIRST_NODE && (&cand_buf.items[cand_res]).kind.raw() == OP_CONST &&
-                !inline_body_has_loop(&cand_buf) &&
-                native_inline_candidate(&cand_buf, module, callee) {
-                module[callee + MOD_FN_EFFECTS] = module[callee + MOD_FN_EFFECTS] | MOD_EFFECT_INLINE_CANDIDATE;
-            }
-        }
+    if !tape.flags.has(TAPE_FLAG_IN_PROOF_EXPR) &&
+        ((module[callee + MOD_FN_EFFECTS] & (MOD_EFFECT_ARG_REPLAY | MOD_EFFECT_ARG_FORWARDED)) != 0 ||
+            (module[callee + MOD_FN_STATE] != MOD_FN_STATE_VARYING &&
+                module[callee + MOD_FN_STATE] != MOD_FN_STATE_CONST &&
+                can_trim_scalar_parameters(module, callee))) {
+        record_argument_inputs(tape, module, caller, callee, first);
     }
     let fs_sret_call = wasm_freestanding_sret_type(module, ty);
     let fs_native_sret_call = freestanding_native_agg_type(module, ty);
@@ -4053,7 +4152,9 @@ fn lower_call(tape: &InstructionTape, module: Words, routines: U64, arguments: U
     if !block_proof_inline && !multi_ret_call && (total_leaf(module, callee) ||
         ((module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_INLINE_CANDIDATE) != 0 && !tape.is_debug_preserved())) {
         let summary = module[callee + MOD_FN_EFFECTS];
-        let leaf_op = if total_leaf(module, callee) { total_leaf_binop_summary(module, callee) } else { 0u32 };
+        let leaf_op = if total_leaf(module, callee) && (module[callee + MOD_FN_SIG_FLAGS] & MOD_FLAG_TOTAL_LEAF_BINOP) != 0u32 {
+            total_leaf_binop_summary(module, callee)
+        } else { 0u32 };
         let op = (leaf_op >> 8) & 255u32;
         if op != 0 {
             let track_inline = tape.is_debug_enabled() && !tape.is_debug_preserved();
@@ -4083,16 +4184,12 @@ fn lower_call(tape: &InstructionTape, module: Words, routines: U64, arguments: U
                 if track_inline { debug_row(tape, 14, u32_low(close), u32_high(close), callee, 0); }
                 return u32_pair(value, u32_high(close));
             }
-            if track_inline && tape.len() == dbg_mark + 1u32 { (&tape.items[dbg_mark]).kind = ItemKind::ItemKind(OP_TOMBSTONE); }
+            if track_inline && tape.len() == dbg_mark + 1u32 { tape.truncate(dbg_mark); }
             if aggregate {
                 first = saved_first;
                 if last_arg != 0 { (&tape.items[last_arg]).prop_2 = 0u32; }
             }
         }
-    }
-    if !tape.flags.has(TAPE_FLAG_IN_PROOF_EXPR) &&
-        (module[callee + MOD_FN_EFFECTS] & (MOD_EFFECT_ARG_REPLAY | MOD_EFFECT_ARG_FORWARDED)) != 0 {
-        record_argument_inputs(tape, module, caller, callee, first);
     }
     let omitted = omitted_parameters(module, callee);
     if omitted != 0 { first = retain_call_arguments(tape, first, omitted); }
@@ -4166,8 +4263,11 @@ fn lower_call(tape: &InstructionTape, module: Words, routines: U64, arguments: U
             tape.flags = tape.flags.with(TAPE_FLAG_PENDING_CALL);
         }
     }
-    let value = if state == MOD_FN_STATE_CONST && !block_proof_inline {
-        constant_node(tape, ty, u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI]))
+    let value = if (state == MOD_FN_STATE_CONST || repr_type(module, ty) == TY_UNIT) && !block_proof_inline {
+        let fold_bits = if state == MOD_FN_STATE_CONST {
+            u32_pair(module[callee + MOD_FN_FOLD_LO], module[callee + MOD_FN_FOLD_HI])
+        } else { 0u64 };
+        constant_node(tape, ty, fold_bits)
     } else { call };
     u32_pair(value, u32_high(close))
 }

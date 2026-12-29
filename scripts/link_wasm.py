@@ -15,7 +15,25 @@ from package_link import package_artifact, package_lock
 
 ROOT = Path(__file__).resolve().parents[1]
 BINDINGS = ROOT / "runtime" / "wasm"
-FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16", "--enable-nontrapping-float-to-int")
+FEATURES = (
+    "--enable-multimemory",
+    "--enable-bulk-memory",
+    "--enable-simd",
+    "--enable-multivalue",
+    "--enable-fp16",
+    "--enable-nontrapping-float-to-int",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-tail-call",
+)
+RELEASE_OPT_PASSES = (
+    "-O1",
+    "--one-caller-inline-max-function-size=20",
+    "--inlining-optimizing",
+    "--simplify-locals-nostructure",
+    "--vacuum",
+    "--remove-unused-module-elements",
+)
 HEADER = b"\0asm\x01\0\0\0"
 COMPILER_HOST = {name: tuple(spec["params"]) for name, spec in COMPILER_HOST_EXPORTS.items()}
 COMPILER_HOST_RESULTS = {name: spec["result"] for name, spec in COMPILER_HOST_EXPORTS.items()}
@@ -690,7 +708,8 @@ def link(args):
 
         combined.write_bytes(replace_exports(combined.read_bytes(), keep_export))
         final = work / "linked.wasm"
-        subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
+        opt_passes = ("--remove-unused-module-elements",) if debug else RELEASE_OPT_PASSES
+        subprocess.run((args.wasm_opt, *FEATURES, *opt_passes,
                         combined, "-o", final), check=True)
         command_bytes = debug.finalize(final) if debug else final.read_bytes()
         check_command(command_bytes, providers_cache, args.allow_import, wasi2=wasi2)

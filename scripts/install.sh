@@ -257,17 +257,18 @@ with zipfile.ZipFile(archive_path) as zf:
     zf.extractall(dest_dir, members=members)
 PY
             elif command -v unzip >/dev/null 2>&1; then
-                if unzip -Z1 "$archive_path" >/dev/null 2>&1; then
-                    unzip -Z -l "$archive_path" | awk 'NR>2 && NF>=9 && $1 ~ /^l/ { exit 1 }' \
-                        || fail "Unsafe symlink member in .zip archive."
-                    unzip -Z1 "$archive_path" | while IFS= read -r member; do
-                        case "$member" in
-                            ""|/*|\\*|?:*|..|../*|*/..|*/../*|*\\..|*..\\*)
-                                fail "Unsafe member path in .zip archive: $member"
-                                ;;
-                        esac
-                    done
+                if ! unzip -Z1 "$archive_path" >/dev/null 2>&1; then
+                    fail "unzip does not support zipinfo (-Z1) required to validate .zip archive members; install python3, Info-ZIP unzip, or bsdtar and retry."
                 fi
+                unzip -Z -l "$archive_path" | awk 'NR>2 && NF>=9 && $1 ~ /^l/ { exit 1 }' \
+                    || fail "Unsafe symlink member in .zip archive."
+                unzip -Z1 "$archive_path" | while IFS= read -r member; do
+                    case "$member" in
+                        ""|/*|\\*|?:*|..|../*|*/..|*/../*|*\\..|*..\\*)
+                            fail "Unsafe member path in .zip archive: $member"
+                            ;;
+                    esac
+                done
                 unzip -q -o "$archive_path" -d "$dest_dir"
             elif command -v bsdtar >/dev/null 2>&1; then
                 bsdtar -tvf "$archive_path" | awk '$1 ~ /^l/ { exit 1 }' \

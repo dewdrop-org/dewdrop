@@ -26,5 +26,6 @@ int *__errno_location(void);
 #define ERANGE  34
 #define ENOSYS  38
 #define ENOTEMPTY 39
+#define EOVERFLOW 75
 
 #endif /* _DEWDROP_ERRNO_H */

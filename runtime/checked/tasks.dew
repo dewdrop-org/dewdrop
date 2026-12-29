@@ -47,6 +47,7 @@ fn task_queue_cell(state: Address, position: U32) -> Address {
     state + 152 + off
 }
 
+#locality("cold")
 fn task_current_local(state: Address) -> Address {
     let key = checked_thread_key();
     if key == 0 { return 0; }
@@ -96,6 +97,7 @@ fn task_set_tls_context(context: Address) -> Unit {
     prove aligned <= 7u64;
 }
 
+#locality("cold")
 fn task_context() -> Address {
     let fast = task_fast_context();
     if fast != 0 {
@@ -113,6 +115,7 @@ fn task_context() -> Address {
     0
 }
 
+#locality("cold")
 fn task_context_or_zero() -> Address {
     let fast = task_fast_context();
     if fast != 0 {
@@ -276,24 +279,35 @@ fn task_new_activation() -> Address {
 }
 
 fn task_reset_context(context: Address) -> Unit {
-    release_roots(context);
-    var off = 128u64;
-    while off < 384u64 {
-        invariant off >= 128u64 && off <= 391u64
-        decreases 391u64 - off
-        raw_store64(context + off, 0);
-        off = off + 8u64;
+    let roots_dirty = raw_load64(context + 128) | raw_load64(context + 160) |
+        raw_load64(context + 192) | raw_load64(context + 224) |
+        raw_load64(context + 256) | raw_load64(context + 288) |
+        raw_load64(context + 320) | raw_load64(context + 352);
+    if roots_dirty != 0u64 {
+        release_roots(context);
+        var off = 128u64;
+        while off < 384u64 {
+            invariant off >= 128u64 && off <= 391u64
+            decreases 391u64 - off
+            raw_store64(context + off, 0);
+            off = off + 8u64;
+        }
     }
     let output = raw_load64(context + 32);
-    if output != 0 {
+    if output != 0u64 {
         let capacity = raw_load32(context + 44);
         if capacity == 65536u32 { checked_finish_output(output); }
         else if capacity != 0 { checked_release_scratch(output, u32_pair(capacity, 0), 0); }
         raw_store64(context + 32, 0);
+        raw_store32(context + 40, 0);
+        raw_store32(context + 44, 0);
+    } else if raw_load32(context + 40) != 0u32 || raw_load32(context + 44) != 0u32 {
+        raw_store32(context + 40, 0);
+        raw_store32(context + 44, 0);
     }
-    raw_store32(context + 40, 0);
-    raw_store32(context + 44, 0);
-    release_arena(context);
+    if raw_load32(context + 4) != 0u32 {
+        release_arena(context);
+    }
 }
 
 #feature(debug_inspection != "on")
@@ -384,11 +398,12 @@ export fn dd_task_worker_main(worker_index: U64) -> U32 {
             task_unlock(state);
             task_finish(task, local);
             // The owner often submits another task just after this result.
-            // Use a bounded poll before parking to avoid a wake round trip.
+            // Use a bounded pause-paced poll before parking to avoid a wake round trip.
             var polls = 0u32;
-            while polls < 16384 && load_relaxed(state + 4) == 0 {
-                invariant polls <= 16384u32
-                decreases 16384u32 - polls
+            while polls < 2048 && load_relaxed(state + 4) == 0 {
+                invariant polls <= 2048u32
+                decreases 2048u32 - polls
+                unsafe { cpu_pause(); }
                 polls = polls + 1;
             }
         } else {
@@ -420,6 +435,60 @@ fn task_free_index(available: U64) -> U32 {
     if (bits & 15) == 0 { index = index + 4; bits = bits >> 4; }
     if (bits & 3) == 0 { index = index + 2; bits = bits >> 2; }
     if (bits & 1) == 0 { index + 1 } else { index }
+}
+
+#feature(debug_inspection != "on")
+fn task_spawn_batch(entry: Address, count_to_spawn: U32, handles_out: Address) -> U32 {
+    returns(r => r <= count_to_spawn)
+    if count_to_spawn == 0u32 { return 0u32; }
+    let state = task_state();
+    let local = task_current_local(state);
+    if local == 0 { checked_trap(61); return 0u32; }
+    let active = raw_load64(local);
+    let context = if active == 0 { checked_owner_context() } else { active };
+    let recursion = raw_load32(context + 8);
+    if local == state + 40 && raw_load32(state + 20) == 0 { task_start(state); }
+    if load_acquire(state + 12) == 0 {
+        var k = 0u32;
+        while k < count_to_spawn {
+            invariant k <= count_to_spawn
+            decreases count_to_spawn - k
+            let h = task_completed(task_execute(local, entry, k + 1u32, 1u32, recursion));
+            raw_store64(handles_out + (u32_pair(k, 0) << 3), h);
+            k = k + 1u32;
+        }
+        return count_to_spawn;
+    }
+    task_lock(state);
+    var qcount = load_relaxed(state + 4);
+    let qlimit = raw_load32(state + 16);
+    var available = raw_load64(state + 32);
+    var spawned = 0u32;
+    while spawned < count_to_spawn && qcount < qlimit && available != 0u64 {
+        invariant spawned <= count_to_spawn
+        decreases count_to_spawn - spawned
+        let index = task_free_index(available);
+        available = available & (available - 1u64);
+        let task = task_record(state, index);
+        let generation = raw_load32(task + 28) + 1u32;
+        raw_store32(task + 28, generation);
+        raw_store64(task + 8, entry);
+        raw_store32(task + 16, spawned + 1u32);
+        raw_store32(task + 20, 1u32);
+        raw_store32(task + 24, recursion);
+        store_release(task, 1u32);
+        raw_store32(task_queue_cell(state, qcount), index);
+        qcount = qcount + 1u32;
+        let handle = u32_pair((index + 1u32) << 1, generation);
+        raw_store64(handles_out + (u32_pair(spawned, 0) << 3), handle);
+        spawned = spawned + 1u32;
+    }
+    raw_store64(state + 32, available);
+    store_relaxed(state + 4, qcount);
+    let sleeping = raw_load32(state + 8) != 0u32;
+    task_unlock(state);
+    if sleeping && spawned != 0u32 { task_wake(state + 4, spawned > 1u32); }
+    spawned
 }
 
 #feature(debug_inspection != "on")
@@ -521,9 +590,10 @@ export fn dd_task_join(handle: U64, outstanding: U32) -> U32 {
     }
     var phase = load_acquire(task);
     var polls = 0u32;
-    while phase == 2 && polls < 512 {
-        invariant polls <= 512u32
-        decreases 512u32 - polls
+    while phase == 2 && polls < 256 {
+        invariant polls <= 256u32
+        decreases 256u32 - polls
+        unsafe { cpu_pause(); }
         phase = load_acquire(task);
         polls = polls + 1;
     }

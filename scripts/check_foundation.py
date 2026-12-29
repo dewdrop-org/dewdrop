@@ -303,7 +303,7 @@ def check_wasm(args, compiler, work, facet):
         run(args.wat2wasm, source, "-o", adapter)
         command.extend((adapter, namespace))
     linked = work / f"{profile}.wasm"
-    run(*command, "--enable-multimemory", "--enable-bulk-memory", "--enable-multivalue", "-o", linked)
+    run(*command, "--enable-multimemory", "--enable-bulk-memory", "--enable-multivalue", "--enable-tail-call", "-o", linked)
     data = linked.read_bytes()
     check_command(data, {})
     public = next(exports(payload) for number, payload in sections(data) if number == 7)
@@ -393,7 +393,7 @@ def check_component(args, compiler, work):
             run(args.wat2wasm, adapter, "-o", binary)
             command.extend((binary, namespace))
         linked = work / "socket-linked.wasm"
-        run(*command, "--enable-multimemory", "--enable-bulk-memory", "-o", linked)
+        run(*command, "--enable-multimemory", "--enable-bulk-memory", "--enable-tail-call", "-o", linked)
         data = linked.read_bytes()
         check_command(data, {})
         host_imports = set(imports(data))

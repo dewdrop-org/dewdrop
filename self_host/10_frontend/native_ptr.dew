@@ -170,6 +170,31 @@ local fn ext_decl_flags_or(module: Words, hdr: U32, row: U32, bits: U32) -> U32 
     0u32
 }
 
+local fn ext_decl_flags_and_not(module: Words, hdr: U32, row: U32, bits: U32) -> Unit {
+    if row == 0u32 || hdr == 0u32 || bits == 0u32 { return; }
+    let cap = module[hdr + AUX_EXT_FLAGS_CAP];
+    if cap == 0u32 { return; }
+    let tbl = module[hdr + AUX_EXT_FLAGS_TBL];
+    let mask = cap - 1u32;
+    let x = row ^ (row >> 16u32);
+    let y = x * 2246822519u32;
+    var slot = (y ^ (y >> 13u32)) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let p = tbl + (slot << 1u32);
+        let cur = module[p];
+        if cur == 0u32 { return; }
+        if cur == row {
+            module[p + 1u32] = module[p + 1u32] & (U32_MAX ^ bits);
+            return;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+}
+
 fn decl_fast_flags_get(module: Words, row: U32) -> U32 {
     returns(v => row != 0u32 || v == 0u32)
     if row == 0u32 { return 0u32; }
@@ -224,6 +249,9 @@ fn clear_decl_extra_flag(module: Words, row: U32, flag: U32) -> Unit {
         if row >= 2u32 && row < end {
             let slot = df + ((row - 2u32) / MOD_FN_STRIDE);
             module[slot] = module[slot] & (U32_MAX ^ f);
+        } else {
+            let hdr = df + ((end - 2u32) / MOD_FN_STRIDE);
+            ext_decl_flags_and_not(module, hdr, row, f);
         }
     }
     let info = module_info(module);
@@ -436,11 +464,42 @@ fn make_stack_alloca(tape: &InstructionTape, module: Words, lay: U64, zero_init:
 
 // --- Typed function pointers: fn(T1, T2, ...) -> R ---
 
+local fn fnptr_sig_hash(arity: U32, ret_ty: U32, cc_flags: U32, params: Words) -> U32 {
+    returns(r => r <= U32_MAX)
+    var h = (arity * 2654435761u32) ^ (ret_ty * 2246822519u32) ^ (cc_flags * 3266489917u32);
+    var p = 0u32;
+    while p < arity {
+        invariant p <= arity
+        decreases arity - p
+        h = ((h << 5u32) | (h >> 27u32)) ^ (params[p] * 2654435761u32);
+        p = p + 1u32;
+    }
+    h ^ (h >> 16u32)
+}
+
+local fn fnptr_desc_hash(module: Words, desc: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let arity = module[desc];
+    let ret_ty = module[desc + 1u32];
+    let cc_flags = module[desc + 2u32];
+    var h = (arity * 2654435761u32) ^ (ret_ty * 2246822519u32) ^ (cc_flags * 3266489917u32);
+    var p = 0u32;
+    while p < arity {
+        invariant p <= arity
+        decreases arity - p
+        h = ((h << 5u32) | (h >> 27u32)) ^ (module[desc + 3u32 + p] * 2654435761u32);
+        p = p + 1u32;
+    }
+    h ^ (h >> 16u32)
+}
+
 fn grow_fnptr_index(module: Words, info: U32) -> Unit {
     let old = module[info + 57];
     let count = module[info + 58];
     let cap = module[info + 59];
     let new_cap = if cap == 0 { 16u32 } else { cap * 2 };
+    let hcap = new_cap * 2u32;
+    let hmask = hcap - 1u32;
     let first = module.length;
     var i = 0u32;
     while i < count {
@@ -449,7 +508,25 @@ fn grow_fnptr_index(module: Words, info: U32) -> Unit {
         module.push(module[old + i]);
         i = i + 1;
     }
-    append_zero_words(module, new_cap - count);
+    // Layout: [0..new_cap-1] = desc pointers, [new_cap..new_cap+hcap-1] = open-addressed hash (idx + 1).
+    append_zero_words(module, (new_cap - count) + hcap);
+    let hbase = first + new_cap;
+    i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        let desc = module[first + i];
+        var slot = fnptr_desc_hash(module, desc) & hmask;
+        var probes = 0u32;
+        while probes < hcap && module[hbase + slot] != 0u32 {
+            invariant probes <= hcap
+            decreases hcap - probes
+            slot = (slot + 1u32) & hmask;
+            probes = probes + 1u32;
+        }
+        if probes < hcap { module[hbase + slot] = i + 1u32; }
+        i = i + 1u32;
+    }
     module[info + 57] = first;
     module[info + 59] = new_cap;
     prove module[info + 57] == first && module[info + 59] == new_cap
@@ -459,24 +536,36 @@ fn intern_fnptr_type(module: Words, ret_ty: U32, cc_flags: U32, params: Words) -
     let info = module_info(module);
     let total = module[info + 58];
     let index_base = module[info + 57];
+    let cap = module[info + 59];
     let arity = params.length;
-    var i = 0u32;
-    while i < total {
-        invariant i <= total
-        decreases total - i
-        let desc = module[index_base + i];
-        if module[desc] == arity && module[desc + 1] == ret_ty && module[desc + 2] == cc_flags {
-            var p = 0u32;
-            var same = true;
-            while p < arity {
-                invariant p <= arity
-                decreases arity - p
-                if module[desc + 3 + p] != params[p] { same = false; break; }
-                p = p + 1;
+    let sig_h = fnptr_sig_hash(arity, ret_ty, cc_flags, params);
+    if total != 0u32 && cap != 0u32 {
+        let hcap = cap * 2u32;
+        let hmask = hcap - 1u32;
+        let hbase = index_base + cap;
+        var slot = sig_h & hmask;
+        var probes = 0u32;
+        while probes < hcap {
+            invariant probes <= hcap
+            decreases hcap - probes
+            let ent = module[hbase + slot];
+            if ent == 0u32 { break; }
+            let idx = ent - 1u32;
+            let desc = module[index_base + idx];
+            if module[desc] == arity && module[desc + 1] == ret_ty && module[desc + 2] == cc_flags {
+                var p = 0u32;
+                var same = true;
+                while p < arity {
+                    invariant p <= arity
+                    decreases arity - p
+                    if module[desc + 3 + p] != params[p] { same = false; break; }
+                    p = p + 1;
+                }
+                if same { return TY_FNPTR_BASE + idx; }
             }
-            if same { return TY_FNPTR_BASE + i; }
+            slot = (slot + 1u32) & hmask;
+            probes = probes + 1u32;
         }
-        i = i + 1;
     }
     if total >= TY_FIXED_ARRAY_BIT - TY_FNPTR_BASE {
         report_capacity_overflow(module, 0, 0, CAP_TBL_FNPTRS, TY_FIXED_ARRAY_BIT - TY_FNPTR_BASE);
@@ -495,8 +584,22 @@ fn intern_fnptr_type(module: Words, ret_ty: U32, cc_flags: U32, params: Words) -
         p = p + 1;
     }
     module.push(0); // optional recursion graph node for this signature
-    module[module[info + 57] + total] = desc;
+    let cur_base = module[info + 57];
+    let cur_cap = module[info + 59];
+    module[cur_base + total] = desc;
     module[info + 58] = total + 1;
+    let hcap2 = cur_cap * 2u32;
+    let hmask2 = hcap2 - 1u32;
+    let hbase2 = cur_base + cur_cap;
+    var islot = sig_h & hmask2;
+    var iprobes = 0u32;
+    while iprobes < hcap2 && module[hbase2 + islot] != 0u32 {
+        invariant iprobes <= hcap2
+        decreases hcap2 - iprobes
+        islot = (islot + 1u32) & hmask2;
+        iprobes = iprobes + 1u32;
+    }
+    if iprobes < hcap2 { module[hbase2 + islot] = total + 1u32; }
     let ty = TY_FNPTR_BASE + total;
     prove ty >= TY_FNPTR_BASE && ty < TY_FIXED_ARRAY_BIT
     ty
