@@ -672,6 +672,7 @@ function loadFormalSummary(meta) {
   const medians = {
     dew: [],
     dew_lean: [],
+    blood: [],
     doppio: [],
     cbmc: [],
     rocq: [],
@@ -685,6 +686,7 @@ function loadFormalSummary(meta) {
   const rssVals = {
     dew: [],
     dew_lean: [],
+    blood: [],
     doppio: [],
     cbmc: [],
     rocq: [],
@@ -700,6 +702,7 @@ function loadFormalSummary(meta) {
     'dewdrop (`--prove-only`)': 'dew',
     'dewdrop (`dew prove`)': 'dew_cli',
     'dewdrop (lean 4)': 'dew_lean',
+    'blood (`blood check`)': 'blood',
     'cleverlang (`clever prove`)': 'clever',
     'dafny': 'dafny',
     'verus (rust)': 'verus',
@@ -778,6 +781,7 @@ function loadFormalSummary(meta) {
   const rawRows = [
     { name: 'Dewdrop', r: 1.0, key: 'dew', fallback: '~1.5 ms · 4.3 MiB', highlight: true, label: '1.0×' },
     { name: 'Dewdrop (Lean 4)', r: ratios['Dewdrop (Lean 4)'] ?? 1.07, key: 'dew_lean', fallback: '~1.5 ms · 4.4 MiB', highlight: true },
+    { name: 'Blood (9/18)', r: ratios['Blood (`blood check`)'] ?? 11.61, key: 'blood', fallback: '19 ms · 65 MiB', highlight: false },
     { name: 'Doppio (Lean 4)', r: ratios['Doppio (Lean 4)'] ?? 17.01, key: 'doppio', fallback: '37 ms · 245 MiB', highlight: false },
     { name: 'CBMC (C)', r: ratios['CBMC (C)'] ?? 24.57, key: 'cbmc', fallback: '33 ms · 23 MiB', highlight: false },
     { name: 'Rocq', r: ratios['Rocq'] ?? 39.89, key: 'rocq', fallback: '77 ms · 77 MiB', highlight: false },

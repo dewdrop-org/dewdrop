@@ -1,10 +1,11 @@
-"""End-to-end native FFI linking checks for C, Zig, and Rust libraries."""
+"""End-to-end native FFI linking checks for C, Zig, Rust, and Blood libraries."""
 
 if not __debug__:
     raise SystemExit("check_native_ffi.py requires assertions; do not run Python with -O")
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -49,6 +50,57 @@ def resolve_toolchain(explicit, binary, mise_tool, version_arg="--version"):
                         return cmd
             except (ValueError, KeyError, TypeError):
                 pass
+    return None
+
+
+def _blood_clean_env():
+    env = os.environ.copy()
+    # Strip unset mise shims (clang / ld.lld) so Blood uses system clang + linker cleanly.
+    clean_dirs = [
+        str(Path.home() / ".local" / "bin"),
+        str(Path.home() / ".blood" / "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    env["PATH"] = ":".join(clean_dirs)
+    if "BLOOD_CC" not in env and Path("/usr/bin/clang").is_file():
+        env["BLOOD_CC"] = "/usr/bin/clang"
+    return env
+
+
+def _probe_blood(candidate, env):
+    if not candidate:
+        return None
+    cand_str = str(candidate)
+    resolved = cand_str if Path(cand_str).is_file() else shutil.which(cand_str)
+    if not resolved:
+        return None
+    try:
+        probe = subprocess.run((resolved, "--version"), capture_output=True, env=env)
+    except OSError:
+        return None
+    if probe.returncode == 0:
+        return (resolved,)
+    return None
+
+
+def resolve_blood_toolchain(explicit):
+    env = _blood_clean_env()
+    if explicit is not None:
+        return _probe_blood(explicit, env)
+    env_blood = os.environ.get("BLOOD")
+    if env_blood:
+        return _probe_blood(env_blood, env)
+    candidates = [
+        shutil.which("blood"),
+        Path.home() / ".local" / "bin" / "blood",
+        Path.home() / ".blood" / "bin" / "blood",
+    ]
+    for cand in candidates:
+        cmd = _probe_blood(cand, env)
+        if cmd:
+            return cmd
     return None
 
 
@@ -584,6 +636,198 @@ pub fn main() -> U32 {
     print("Rust native FFI passed (no_std zero-libc memcmp/bcmp, std catch_unwind + TLS + callbacks, dew.lock + dew test)")
 
 
+def check_blood_ffi(args, blood_cmd, work, platform):
+    b_dir = work / "blood-ffi"
+    b_dir.mkdir()
+    dew_cli = (str(ROOT / "build" / "dew"),)
+    blood_env = _blood_clean_env()
+
+    # 1. Blood staticlib with C-ABI exports, Vec heap allocation, Dew callback, and trap boundary
+    static_pkg = b_dir / "static_pkg"
+    static_pkg.mkdir()
+    (static_pkg / "package.blood").write_text("""Package {
+    name: "bloodffi"
+    src: "."
+    ffi: Ffi {
+        symbols: ["dw_dew_helper", "blood_*"]
+    }
+}
+""", encoding="utf-8")
+    (static_pkg / "lib.blood").write_text("""extern service DewCb {
+    fn dew_helper(v: u32) -> u32 = "dw_dew_helper"
+}
+
+@export("blood_add_mul")
+pub fn blood_add_mul(a: u32, b: u32, c: u32) -> u32 {
+    (a + b) * c
+}
+
+@export("blood_vec_sum")
+pub fn blood_vec_sum(n: u32) -> u64 {
+    let xs: Vec<u64> = Vec.new()
+    for i in 1..=n {
+        let v = i.to_u64()
+        xs.push(v * v)
+    }
+    let acc: u64 = 0
+    for x in xs {
+        acc = acc + x
+    }
+    acc
+}
+
+@export("blood_cb_sum")
+pub fn blood_cb_sum(x: u32, y: u32) -> u32 {
+    provide { DewCb } {
+        let cb = DewCb.dew_helper(x + 1)
+        cb + y
+    }
+}
+
+@export("blood_safe_div")
+pub fn blood_safe_div(a: u32, b: u32) -> u32 {
+    a / b
+}
+""", encoding="utf-8")
+
+    blood_a = b_dir / "libbloodffi.a"
+    blood_h = b_dir / "bloodffi.h"
+    run(*blood_cmd, "load", ".", cwd=static_pkg, env=blood_env, capture_output=True)
+    run(*blood_cmd, "build", "bloodffi", "--release", "--opt", "1",
+        "--emit", "staticlib", "--emit-header", str(blood_h),
+        "-o", str(blood_a), cwd=static_pkg, env=blood_env, capture_output=True)
+
+    header_text = blood_h.read_text(encoding="utf-8")
+    for sym in ("blood_add_mul", "blood_vec_sum", "blood_cb_sum", "blood_safe_div", "blood_last_trap_code"):
+        assert sym in header_text, f"expected {sym} in generated Blood header {blood_h}"
+
+    static_dew = b_dir / "static_app.dew"
+    static_dew.write_text("""
+extern "blood_static" {
+    fn blood_add_mul(a: U32, b: U32, c: U32) -> U32 = "blood_add_mul"
+    fn blood_vec_sum(n: U32) -> U64 = "blood_vec_sum"
+    fn blood_cb_sum(x: U32, y: U32) -> U32 = "blood_cb_sum"
+    fn blood_safe_div(a: U32, b: U32) -> U32 = "blood_safe_div"
+    fn blood_last_trap_code() -> I32 = "blood_last_trap_code"
+    fn blood_thread_enter() -> I32 = "blood_thread_enter"
+    fn blood_thread_leave() -> () = "blood_thread_leave"
+}
+
+export fn dew_helper(v: U32) -> U32 {
+    var xs = [1u32, 2u32, v];
+    xs[0] + xs[1] + xs[2]
+}
+
+pub fn main() -> U32 {
+    assert(blood_thread_enter() == 0i32);
+    assert(blood_add_mul(3, 4, 6) == 42);
+    // 1^2 + 2^2 + 3^2 + 4^2 + 5^2 = 55
+    assert(blood_vec_sum(5) == 55u64);
+    // dew_helper(10 + 1) = 1 + 2 + 11 = 14; + 5 = 19
+    assert(blood_cb_sum(10, 5) == 19);
+    assert(blood_safe_div(20, 4) == 5);
+    assert(blood_last_trap_code() == 0i32);
+    // Division by zero traps inside Blood export boundary, returning 0 and recording trap code
+    assert(blood_safe_div(20, 0) == 0);
+    assert(blood_last_trap_code() != 0i32);
+    // Subsequent valid call succeeds and clears trap code; Dew scratch remains intact
+    assert(blood_add_mul(2, 5, 6) == 42);
+    assert(blood_last_trap_code() == 0i32);
+    var post = [10u32, 20u32, 12u32];
+    assert(post[0] + post[1] + post[2] == 42);
+    blood_thread_leave();
+    42
+}
+""", encoding="utf-8")
+    static_bin = b_dir / "static_app"
+    run(*dew_cli, "build", "--compiler", args.compiler, "-o", static_bin,
+        "--link-provider", "blood_static", blood_a,
+        "--libc", "-lpthread", "-lm", "-ldl", static_dew)
+    run(static_bin, status=42, capture_output=True)
+
+    # 2. Blood cdylib (.so) linked dynamically via --link-provider + rpath
+    shared_pkg = b_dir / "shared_pkg"
+    shared_pkg.mkdir()
+    (shared_pkg / "package.blood").write_text("""Package {
+    name: "bloodso"
+    src: "."
+    ffi: Ffi {
+        symbols: ["blood_shared_*"]
+    }
+}
+""", encoding="utf-8")
+    (shared_pkg / "lib.blood").write_text("""@export("blood_shared_mul")
+pub fn blood_shared_mul(a: u32, b: u32) -> u32 {
+    a * b
+}
+""", encoding="utf-8")
+    blood_so = b_dir / "libbloodso.so"
+    run(*blood_cmd, "load", ".", cwd=shared_pkg, env=blood_env, capture_output=True)
+    run(*blood_cmd, "build", "bloodso", "--release", "--opt", "1",
+        "--emit", "cdylib", "-o", str(blood_so), cwd=shared_pkg, env=blood_env, capture_output=True)
+
+    shared_dew = b_dir / "shared_app.dew"
+    shared_dew.write_text("""
+extern "blood_shared" {
+    fn blood_shared_mul(a: U32, b: U32) -> U32 = "blood_shared_mul"
+}
+pub fn main() -> U32 {
+    blood_shared_mul(6, 7)
+}
+""", encoding="utf-8")
+    shared_bin = b_dir / "shared_app"
+    run(*dew_cli, "build", "--compiler", args.compiler, "-o", shared_bin,
+        "--link-provider", "blood_shared", blood_so,
+        f"--link-arg=-Wl,-rpath,{b_dir}", shared_dew)
+    run(shared_bin, status=42)
+
+    # 3. Blood staticlib via dew.lock + dew.json "native" metadata + `dew test` (zero extra flags!)
+    pkg_dir = b_dir / "blood_pkg"
+    pkg_lib = pkg_dir / "vendor" / "bloodffi" / "lib"
+    pkg_lib.mkdir(parents=True)
+    shutil.copyfile(blood_a, pkg_lib / f"{platform}.a")
+    (pkg_dir / "vendor" / "bloodffi" / "dew.json").write_text(json.dumps({
+        "name": "@fixture/bloodffi",
+        "version": "1.0.0",
+        "native": {
+            "platforms": {
+                platform: {"libc": True, "libs": ["pthread", "m", "dl"]},
+            },
+        },
+    }), encoding="utf-8")
+    lock = pkg_dir / "dew.lock"
+    lock.write_text(json.dumps({
+        "lockfileVersion": 1,
+        "packages": [{"name": "@fixture/bloodffi", "version": "1.0.0", "path": "vendor/bloodffi"}],
+    }), encoding="utf-8")
+    blood_test = pkg_dir / "blood_test.dew"
+    blood_test.write_text("""
+extern "@fixture/bloodffi" {
+    fn blood_add_mul(a: U32, b: U32, c: U32) -> U32 = "blood_add_mul"
+    fn blood_vec_sum(n: U32) -> U64 = "blood_vec_sum"
+    fn blood_cb_sum(x: U32, y: U32) -> U32 = "blood_cb_sum"
+    fn blood_safe_div(a: U32, b: U32) -> U32 = "blood_safe_div"
+    fn blood_last_trap_code() -> I32 = "blood_last_trap_code"
+}
+export fn dew_helper(v: U32) -> U32 {
+    var xs = [1u32, 2u32, v];
+    xs[0] + xs[1] + xs[2]
+}
+test "Blood staticlib Vec, callback, and trap boundary via dew.lock" {
+    assert(blood_add_mul(3, 4, 6) == 42)
+    assert(blood_vec_sum(5) == 55u64)
+    assert(blood_cb_sum(10, 5) == 19)
+    assert(blood_safe_div(20, 4) == 5)
+    assert(blood_last_trap_code() == 0i32)
+    assert(blood_safe_div(20, 0) == 0)
+    assert(blood_last_trap_code() != 0i32)
+}
+""", encoding="utf-8")
+    run(*dew_cli, "test", "--compiler", args.compiler, "--lockfile", lock, blood_test, capture_output=True)
+
+    print("Blood native FFI passed (staticlib Vec + callbacks + trap boundary, cdylib .so, dew.lock + dew test)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -593,9 +837,13 @@ def main():
     parser.add_argument("--readelf", default="readelf")
     parser.add_argument("--foreign-zig", help="path to zig compiler for foreign library tests")
     parser.add_argument("--rustc", help="path to rustc compiler for foreign library tests")
+    parser.add_argument("--blood", help="path to blood compiler for foreign library tests")
     parser.add_argument("--require-all", action="store_true",
                         help="fail if zig or rustc is not available")
+    parser.add_argument("--require-blood", action="store_true",
+                        help="fail if blood is not available")
     args = parser.parse_args()
+    args.compiler = args.compiler.resolve()
 
     if native_host_os() != "linux":
         print(f"Skipping Linux native FFI suite on host OS {native_host_os()}")
@@ -605,11 +853,14 @@ def main():
 
     zig_cmd = resolve_toolchain(args.foreign_zig, "zig", "zig", "version")
     rustc_cmd = resolve_toolchain(args.rustc, "rustc", "rust", "--version")
+    blood_cmd = resolve_blood_toolchain(args.blood) if arch in ("x86_64", "aarch64") else None
     if args.require_all:
         if not zig_cmd:
             raise SystemExit("zig toolchain not found (--require-all)")
         if not rustc_cmd:
             raise SystemExit("rustc toolchain not found (--require-all)")
+    if args.require_blood and not blood_cmd:
+        raise SystemExit("blood toolchain not found (--require-blood)")
 
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-ffi-") as tmp:
         work = Path(tmp)
@@ -623,6 +874,12 @@ def main():
             check_rust_ffi(args, rustc_cmd, work, platform)
         else:
             print("Rust native FFI skipped (rustc not found)")
+        if blood_cmd:
+            check_blood_ffi(args, blood_cmd, work, platform)
+        elif arch not in ("x86_64", "aarch64"):
+            print(f"Blood native FFI skipped (unsupported arch {arch})")
+        else:
+            print("Blood native FFI skipped (blood not found)")
 
 
 if __name__ == "__main__":

@@ -474,16 +474,19 @@ def build_blood(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     )
     shutil.copy2(common, pkg_dir / "bench_common.blood")
     shutil.copy2(src, pkg_dir / f"{suite_id}.blood")
+    db_dir = pkg_dir / ".blood_db"
+    if db_dir.exists():
+        shutil.rmtree(db_dir)
     env = _blood_clean_env(target)
     t0 = time.perf_counter()
-    p_load = subprocess.run([BLOOD, "load", "."], cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_load = subprocess.run([BLOOD, "--db", str(db_dir), "load", "."], cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p_load.returncode != 0:
         raise RuntimeError(
             f"Blood load failed for {suite_id} ({target}):\n"
             f"{p_load.stdout.decode('utf-8', errors='replace')}\n"
             f"{p_load.stderr.decode('utf-8', errors='replace')}"
         )
-    cmd = [BLOOD, "build", "--release", "--opt", "3", "bench.main", "-o", str(out)]
+    cmd = [BLOOD, "--db", str(db_dir), "build", "--release", "--opt", "3", "bench.main", "-o", str(out)]
     if target == "aarch64":
         cmd.extend(["--target", "aarch64-unknown-linux-gnu"])
     p_build = subprocess.run(cmd, cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
