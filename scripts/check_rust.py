@@ -146,8 +146,11 @@ def verify_negative_borrow_fixture(compiler: str, path: str):
         stderr=subprocess.PIPE,
         timeout=30,
     )
-    if res.returncode == 0:
-        raise RuntimeError(f"negative borrow/unsafe fixture unexpectedly succeeded: {path}")
+    if res.returncode != 1:
+        raise RuntimeError(
+            f"negative borrow/unsafe fixture expected exit 1, got {res.returncode}: {path}\n"
+            f"stderr:\n{res.stderr.decode(errors='replace')}"
+        )
     print(f"  [ok] negative borrow/unsafe rejected: {Path(path).name} (exit {res.returncode})")
 
 
@@ -445,6 +448,106 @@ def verify_cargo_build_rs_workspace(dew_cli: str, compiler: str, tmp: Path) -> N
     )
 
 
+def verify_cargo_root_crate_test_scoping(dew_cli: str, compiler: str, tmp: Path) -> None:
+    """Verify that dependency `#[cfg(test)] #[test]` functions are NOT executed when testing
+    the root crate `ws_app` via `dew build --cargo ... --test --verify-ir` and `dew test --cargo ...`,
+    while `ws_app`'s own `#[test]` runs and passes on `x86_64` and `wasm32-wasi`."""
+    ws_copy = tmp / "ws_test_scoping"
+    shutil.copytree(ROOT / "fixtures" / "rust" / "cargo_build_rs_workspace", ws_copy)
+
+    dep_lib = ws_copy / "crates" / "ws_core" / "src" / "lib.rs"
+    dep_lib.write_text(
+        dep_lib.read_text()
+        + "\n#[cfg(test)]\n#[test]\nfn dep_should_not_run() {\n    assert!(false);\n}\n"
+    )
+
+    app_lib = ws_copy / "crates" / "ws_app" / "src" / "lib.rs"
+    app_lib.write_text(
+        app_lib.read_text()
+        + "\n#[test]\nfn test_ws_app_root_runs() {\n    assert_eq!(app_pipeline(2), 231);\n}\n"
+    )
+
+    app_toml = ws_copy / "crates" / "ws_app" / "Cargo.toml"
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+    env["DEW_COMPILER"] = compiler
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+
+    # 1. `dew build --cargo ... --test --verify-ir` on x86_64 + execute
+    exe = tmp / "ws_app_tests_x86_64"
+    run(
+        [
+            dew_cli,
+            "build",
+            "--compiler",
+            compiler,
+            "--cargo",
+            str(app_toml),
+            "--test",
+            "--verify-ir",
+            "--opt=release",
+            "--target",
+            "x86_64",
+            "--os",
+            "linux",
+            "-o",
+            str(exe),
+            str(app_lib),
+        ],
+        env=env,
+    )
+    res_nat = run([str(exe)], timeout=15)
+    if "dep_should_not_run" in res_nat.stdout or "dep_should_not_run" in res_nat.stderr:
+        raise RuntimeError("ws_core dependency test unexpectedly ran in x86_64 dew build --test")
+
+    # 2. `dew build --cargo ... --test --verify-ir` on wasm32-wasi + execute
+    wasm_exe = tmp / "ws_app_tests.wasm"
+    run(
+        [
+            dew_cli,
+            "build",
+            "--compiler",
+            compiler,
+            "--cargo",
+            str(app_toml),
+            "--test",
+            "--verify-ir",
+            "--opt=release",
+            "--target",
+            "wasm32-wasi",
+            "-o",
+            str(wasm_exe),
+            str(app_lib),
+        ],
+        env=env,
+    )
+    res_wasm = run([wasmtime, str(wasm_exe)], timeout=15)
+    if "dep_should_not_run" in res_wasm.stdout or "dep_should_not_run" in res_wasm.stderr:
+        raise RuntimeError("ws_core dependency test unexpectedly ran in wasm32-wasi dew build --test")
+
+    # 3. `dew test --cargo ...` on x86_64 and wasm32-wasi
+    res_dt_nat = run(
+        [dew_cli, "test", "--compiler", compiler, "--cargo", str(app_toml)],
+        env=env,
+    )
+    if "test_ws_app_root_runs" not in res_dt_nat.stdout or "dep_should_not_run" in res_dt_nat.stdout:
+        raise RuntimeError(f"unexpected `dew test --cargo` x86_64 output:\n{res_dt_nat.stdout}")
+
+    res_dt_wasm = run(
+        [dew_cli, "test", "--compiler", compiler, "--cargo", str(app_toml), "--target", "wasm32-wasi"],
+        env=env,
+    )
+    if "test_ws_app_root_runs" not in res_dt_wasm.stdout or "dep_should_not_run" in res_dt_wasm.stdout:
+        raise RuntimeError(f"unexpected `dew test --cargo` wasm32-wasi output:\n{res_dt_wasm.stdout}")
+
+    print(
+        "  [ok] cargo_root_crate_test_scoping (dep #[cfg(test)] skipped, root #[test] ran): "
+        "dew build --test + dew test on x86_64 + wasm32-wasi"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -462,6 +565,9 @@ def main() -> int:
         ("rust_traits_generics", ["fixtures/rust/rust_traits_generics.rs"]),
         ("rust_closures_iter_std", ["stdlib/rust_rt.dew", "fixtures/rust/rust_closures_iter_std.rs"]),
         ("rust_borrow_deep_ok", ["stdlib/rust_rt.dew", "fixtures/rust/rust_borrow_deep_ok.rs"]),
+        ("rust_wave7_cfg_nll_borrow", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_cfg_nll_borrow.rs"]),
+        ("rust_wave7_lowering_types", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_lowering_types.rs"]),
+        ("rust_wave7_stdlib_methods_cfg", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_stdlib_methods_cfg.rs"]),
         (
             "interop_6lang_repr_rust",
             [
@@ -487,6 +593,9 @@ def main() -> int:
         "fixtures/rust/neg_escape_struct_ref.rs",
         "fixtures/rust/neg_unsafe_raw_deref.rs",
         "fixtures/rust/neg_unsafe_static_mut.rs",
+        "fixtures/rust/neg_cfg_branch_move_join.rs",
+        "fixtures/rust/neg_cfg_loop_loan_escape.rs",
+        "fixtures/rust/neg_reborrow_conflict.rs",
     ]
 
     trap_fixtures = [
@@ -506,6 +615,7 @@ def main() -> int:
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
         verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
         verify_cargo_build_rs_workspace(args.dew, args.compiler, tmp)
+        verify_cargo_root_crate_test_scoping(args.dew, args.compiler, tmp)
         for tf in trap_fixtures:
             verify_runtime_trap_fixture(args.compiler, args.dewlink, tf, tmp)
 
