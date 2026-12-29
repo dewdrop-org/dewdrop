@@ -34,6 +34,7 @@ ALL_LANGS = [
     "dew",
     "dew_cli",
     "dew_lean",
+    "blood",
     "clever",
     "dafny",
     "verus",
@@ -50,6 +51,7 @@ LANG_LABELS = {
     "dew": "Dewdrop (`--prove-only`)",
     "dew_cli": "Dewdrop (`dew prove`)",
     "dew_lean": "Dewdrop (Lean 4)",
+    "blood": "Blood (`blood check`)",
     "clever": "CleverLang (`clever prove`)",
     "dafny": "Dafny",
     "verus": "Verus (Rust)",
@@ -248,6 +250,15 @@ CASES = [
 ]
 
 
+def _blood_clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    # Strip unset mise shims (clang-24 / ld.lld) so Blood uses system clang + linker cleanly.
+    clean_dirs = [str(Path.home() / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    env["PATH"] = ":".join(clean_dirs)
+    env["BLOOD_CC"] = os.environ.get("BLOOD_CC", "/usr/bin/clang")
+    return env
+
+
 def _mise_env() -> dict[str, str]:
     env = os.environ.copy()
     cargo_bin = Path.home() / ".cargo" / "bin"
@@ -399,6 +410,18 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "dew": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
         "dew_cli": {"bin": str(DEW_CLI) if DEW_CLI.exists() else None, "version": None},
         "dew_lean": {"bin": str(DEW_COMPILER) if DEW_COMPILER.exists() else None, "version": None},
+        "blood": {
+            "bin": _find_tool(
+                "BLOOD",
+                "blood",
+                ["blood/**/blood"],
+                extra_paths=[
+                    Path.home() / ".local" / "bin" / "blood",
+                    Path.home() / ".local" / "blood" / "blood",
+                ],
+            ),
+            "version": None,
+        },
         "clever": {
             "bin": _find_tool(
                 "CLEVER",
@@ -469,6 +492,7 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "dew": ["--version"],
         "dew_cli": ["--version"],
         "dew_lean": ["--version"],
+        "blood": ["--version"],
         "clever": ["--version"],
         "dafny": ["--version"],
         "verus": ["--version"],
@@ -490,9 +514,10 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
                 info["version"] = _detect_doppio_version(info["bin"])
                 continue
             try:
+                ver_env = _blood_clean_env() if lang == "blood" else env
                 out = subprocess.check_output(
                     [info["bin"]] + version_flags[lang],
-                    env=env,
+                    env=ver_env,
                     stderr=subprocess.STDOUT,
                     text=True,
                     timeout=15,
@@ -663,6 +688,9 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang == "dew_lean":
         src = FORMAL_DIR / "lean" / f"{cid}.lean"
         return [bin_path, "--prove-only", "--prove-strict", str(src)], src
+    if lang == "blood":
+        src = FORMAL_DIR / "blood" / f"{cid}.blood"
+        return [bin_path, "check"], src
     if lang == "clever":
         src = FORMAL_DIR / "clever" / f"{cid}.clvr"
         return [bin_path, "prove", str(src)], src
@@ -704,6 +732,20 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0 and len(stdout) == 0
         return rc == 4 and ("[REFUTED]" in stderr or "[UNDECIDED]" in stderr)
+    if lang == "blood":
+        if expect_pass:
+            return rc == 0 and "ok: check" in combined
+        return rc != 0 and "invalid_const_expression:" in combined and any(
+            tok in combined
+            for tok in (
+                "ensures_violation",
+                "requires_violation",
+                "assertion_failed",
+                "integer_overflow",
+                "division_by_zero",
+                "bounds_check",
+            )
+        )
     if lang == "clever":
         if expect_pass:
             return rc == 0 and "FAILED" not in combined and "proven" in combined
@@ -781,7 +823,22 @@ def measure_command(
     def _run_once() -> tuple[float, float | None, int, str, str]:
         with tempfile.TemporaryDirectory(prefix="formal-cold-") as td:
             run_cmd_args = list(cmd)
-            if lang == "clever":
+            run_cwd = ROOT
+            run_env_local = env
+            if lang == "blood":
+                pkg_dir = Path(td) / "pkg"
+                db_dir = Path(td) / "db"
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                (pkg_dir / "package.blood").write_text(
+                    'Package {\n    name: "bench"\n    src: "."\n    caps: []\n}\n',
+                    encoding="utf-8",
+                )
+                src_path = FORMAL_DIR / "blood" / f"{case['id']}.blood"
+                shutil.copy2(src_path, pkg_dir / src_path.name)
+                run_cmd_args = [run_cmd_args[0], "--db", str(db_dir), "check"]
+                run_cwd = pkg_dir
+                run_env_local = _blood_clean_env()
+            elif lang == "clever":
                 cache_dir = Path(td) / "cache"
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 out_manifest = Path(td) / "out.proofs.json"
@@ -799,8 +856,8 @@ def measure_command(
             t0 = time.perf_counter()
             proc = subprocess.run(
                 full_cmd,
-                cwd=ROOT,
-                env=env,
+                cwd=run_cwd,
+                env=run_env_local,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -972,7 +1029,7 @@ def render_markdown(results: dict, active_langs: list[str], tools: dict) -> str:
         row = [f"`{cid}`", case["category"]]
         for lang in active_langs:
             entry = results["measurements"].get(lang, {}).get(cid)
-            if not entry:
+            if not entry or entry["status"] == "missing":
                 row.append("—")
             elif entry["status"] == "ok":
                 rss = f" ({entry['rss_mib']:.2f} MiB)" if entry.get("rss_mib") is not None else ""
@@ -1121,7 +1178,7 @@ def main() -> int:
         for lang, prev_cases in prev_measurements.items():
             if lang not in report_measurements and prev_cases:
                 report_measurements[lang] = prev_cases
-                if lang in prev_versions and not report_tools[lang].get("version"):
+                if lang in prev_versions:
                     report_tools[lang]["version"] = prev_versions[lang]
         if sh_result is None and prev_self_host is not None:
             sh_result = prev_self_host

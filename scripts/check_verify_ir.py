@@ -92,19 +92,26 @@ def assert_compile_parity(
     return r_base.stdout
 
 
-def check_positive_self_host(compiler: Path) -> dict[str, bytes]:
+def check_positive_self_host(compiler: Path, *, fast: bool = False) -> dict[str, bytes]:
     sh = self_host_sources()
     # `--verify-after-each-pass` is a strict superset of `--verify-ir` (it verifies after every pass
-    # including final verification). Keep `--verify-ir` explicitly exercised on one x86_64 and one
-    # wasm32 config for CLI flag coverage, avoiding 4 redundant full 99-file self_host compiles.
-    configs = [
-        ("self_host x86_64 release", ["--target=x86_64", "--os=linux", "--opt=release"], ("--verify-ir", "--verify-after-each-pass")),
-        ("self_host x86_64 debug", ["--target=x86_64", "--os=linux", "--opt=debug"], ("--verify-after-each-pass",)),
-        ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], ("--verify-after-each-pass",)),
-        ("self_host aarch64 release", ["--target=aarch64", "--os=linux"], ("--verify-after-each-pass",)),
-        ("self_host riscv64 release", ["--target=riscv64", "--os=linux"], ("--verify-after-each-pass",)),
-        ("self_host wasm32-wasi release", ["--target=wasm32-wasi"], ("--verify-ir", "--verify-after-each-pass")),
-    ]
+    # including final verification). Keep `--verify-ir` explicitly exercised on x86_64 (and wasm32
+    # in full mode) for CLI flag coverage, avoiding redundant full 140-file self_host compiles.
+    if fast:
+        configs = [
+            ("self_host x86_64 release", ["--target=x86_64", "--os=linux", "--opt=release"], ("--verify-ir", "--verify-after-each-pass")),
+            ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], ("--verify-after-each-pass",)),
+            ("self_host wasm32-wasi release", ["--target=wasm32-wasi"], ("--verify-after-each-pass",)),
+        ]
+    else:
+        configs = [
+            ("self_host x86_64 release", ["--target=x86_64", "--os=linux", "--opt=release"], ("--verify-ir", "--verify-after-each-pass")),
+            ("self_host x86_64 debug", ["--target=x86_64", "--os=linux", "--opt=debug"], ("--verify-after-each-pass",)),
+            ("self_host x86_64 release+debug-full", ["--target=x86_64", "--os=linux", "--opt=release", "--debug-info=full"], ("--verify-after-each-pass",)),
+            ("self_host aarch64 release", ["--target=aarch64", "--os=linux"], ("--verify-after-each-pass",)),
+            ("self_host riscv64 release", ["--target=riscv64", "--os=linux"], ("--verify-after-each-pass",)),
+            ("self_host wasm32-wasi release", ["--target=wasm32-wasi"], ("--verify-ir", "--verify-after-each-pass")),
+        ]
     workers = min(8, os.cpu_count() or 2)
     cached: dict[str, bytes] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -118,7 +125,7 @@ def check_positive_self_host(compiler: Path) -> dict[str, bytes]:
     return cached
 
 
-def check_positive_fixtures(compiler: Path):
+def check_positive_fixtures(compiler: Path, *, fast: bool = False):
     stdlib_bundle = [
         ROOT / "stdlib/option.dew",
         ROOT / "stdlib/numbers.dew",
@@ -159,10 +166,10 @@ def check_positive_fixtures(compiler: Path):
     ]
     workers = min(8, os.cpu_count() or 2)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [
-            pool.submit(assert_compile_parity, compiler, label, args, srcs)
-            for label, args, srcs in fixture_cases
-        ]
+        futs = []
+        for idx, (label, args, srcs) in enumerate(fixture_cases):
+            vflags = ("--verify-ir", "--verify-after-each-pass") if (not fast or idx < 2) else ("--verify-after-each-pass",)
+            futs.append(pool.submit(assert_compile_parity, compiler, label, args, srcs, verify_flags=vflags))
         for fut in futs:
             fut.result()
 
@@ -2286,6 +2293,11 @@ def check_audit10x_compiler_regressions(compiler: Path, work: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Tier 0 fast mode: check x86_64 release + release/debug-full + wasm32-wasi self_host parity and all unit/regression checks (skip aarch64/riscv64/debug full self_host rebuilds and PR #95 compiler re-bootstrap)",
+    )
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     if not compiler.is_file():
@@ -2294,23 +2306,37 @@ def main() -> int:
     print(f"Running --verify-ir & capacity-guard checks with {compiler}", flush=True)
     with tempfile.TemporaryDirectory(prefix="verify-ir-", dir=ROOT / "build") as tmp:
         work = Path(tmp)
-        cached_self_host = check_positive_self_host(compiler)
-        check_positive_fixtures(compiler)
-        check_synthetic_unit_tests(compiler, work)
-        check_e2e_pr95_fault_injection(compiler, work)
-        check_capacity_overflows(compiler, work)
-        check_indirect_call_no_hoist(compiler, work)
-        check_loop_version_soundness(compiler, work)
-        check_phi_zext_dirty_upper32(compiler, work)
-        check_outer_const_no_orphan_scratch_mark(compiler, work)
-        check_release_debug_text_identity(compiler, work, cached_self_host=cached_self_host)
-        check_wide_string_struct_verify_ir(compiler, work)
-        check_thread_bool_no_orphan_block(compiler, work)
-        check_wasm_dead_tee_consumer(compiler, work)
-        check_aarch64_bitnot_shifted_fusion(compiler, work)
-        check_aarch64_2phi_cmov_forwarded_pred(compiler, work)
-        check_rv64_select_same_arm(compiler, work)
-        check_audit10x_compiler_regressions(compiler, work)
+        cached_self_host = check_positive_self_host(compiler, fast=args.fast)
+        check_positive_fixtures(compiler, fast=args.fast)
+
+        sub_checks: list[tuple[str, object]] = [
+            ("synthetic", lambda d: check_synthetic_unit_tests(compiler, d)),
+            ("capacity", lambda d: check_capacity_overflows(compiler, d)),
+            ("indirect_call", lambda d: check_indirect_call_no_hoist(compiler, d)),
+            ("loop_version", lambda d: check_loop_version_soundness(compiler, d)),
+            ("phi_zext", lambda d: check_phi_zext_dirty_upper32(compiler, d)),
+            ("outer_const", lambda d: check_outer_const_no_orphan_scratch_mark(compiler, d)),
+            ("debug_text_id", lambda d: check_release_debug_text_identity(compiler, d, cached_self_host=cached_self_host)),
+            ("wide_string", lambda d: check_wide_string_struct_verify_ir(compiler, d)),
+            ("thread_bool", lambda d: check_thread_bool_no_orphan_block(compiler, d)),
+            ("wasm_tee", lambda d: check_wasm_dead_tee_consumer(compiler, d)),
+            ("aarch64_bitnot", lambda d: check_aarch64_bitnot_shifted_fusion(compiler, d)),
+            ("aarch64_cmov", lambda d: check_aarch64_2phi_cmov_forwarded_pred(compiler, d)),
+            ("rv64_select", lambda d: check_rv64_select_same_arm(compiler, d)),
+            ("audit10x", lambda d: check_audit10x_compiler_regressions(compiler, d)),
+        ]
+        if not args.fast:
+            sub_checks.insert(1, ("pr95_fault", lambda d: check_e2e_pr95_fault_injection(compiler, d)))
+
+        workers = min(6, os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = []
+            for name, fn in sub_checks:
+                sub_dir = work / f"sub_{name}"
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                futs.append(pool.submit(fn, sub_dir))
+            for fut in futs:
+                fut.result()
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0

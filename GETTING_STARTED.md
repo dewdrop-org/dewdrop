@@ -1,6 +1,6 @@
 # Getting Started with Dewdrop
 
-Get up and running with **Dew** and the self-hosted **Dewdrop** compiler in two minutes.
+Get up and running with **Dew** and the self-hosted, polyglot **Dewdrop** compiler in two minutes.
 
 ---
 
@@ -29,7 +29,7 @@ The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch
   ```
 - **Pin a version or custom directory (macOS / Linux):**
   ```sh
-  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.7.0 --dir "$HOME/.local/dewdrop"
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.8.0 --dir "$HOME/.local/dewdrop"
   ```
 - **Windows environment overrides:**
   ```powershell
@@ -82,7 +82,7 @@ proof "answer equals 42" {
 
 ---
 
-## 3. Run Your Tests
+## 3. Run Tests & Formal Proofs
 
 ```sh
 dew test hello.dew
@@ -112,24 +112,22 @@ dew prove --prove-strict hello.dew
 ### Native executable (zero libc on Linux)
 
 ```sh
-dew hello.dew > hello.o
-dew link hello.o -o hello
+dew build -o hello hello.dew
 ./hello
 echo $?   # 42
 ```
 
-For a one-step build, use `dew build -o hello hello.dew` (`-o hello.exe` on Windows).
+*(For two-step compilation, run `dew compile -o hello.o hello.dew && dew link hello.o -o hello`; use `-o hello.exe` on Windows.)*
 
 ### WebAssembly (WASI Preview 1 or WASI 0.2)
 
 ```sh
-dew --target=wasm32-wasi hello.dew > hello.wasm
-dew link --target wasm32-wasi hello.wasm -o hello-wasi.wasm
+dew build --target=wasm32-wasi -o hello-wasi.wasm hello.dew
 wasmtime run -W multi-memory=y hello-wasi.wasm
 echo $?   # 42
 ```
 
-Use `--target wasm32-wasip2` for a WASI 0.2 component.
+Use `--target=wasm32-wasip2` for an adapter-free WASI 0.2 component.
 
 ### JavaScript / TypeScript ESM bundle (`wasm-js`)
 
@@ -139,7 +137,42 @@ dew build --target=wasm-js -o dist/hello hello.dew
 
 This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to import from Node.js, Deno, Bun, or the browser.
 
-### Console I/O and CLI flags (`stdlib/io.dew`, `stdlib/flags.dew`)
+---
+
+## 5. Multi-Language Compilation (Rust, Zig, C99, Lean 4, K1)
+
+Dewdrop lowers **Dew**, **Rust**, **Zig**, **C99**, **Lean 4**, and **K1** directly into the same SSA `InstructionTape`—so you can build, run, test, and even mix them in one zero-libc binary:
+
+```sh
+# Rust (with SSA-tape NLL borrow checking, Cargo workspaces, FeCtVm build.rs & proc-macros)
+dew run main.rs
+dew build --cargo Cargo.toml -o app src/main.rs
+dew test --cargo Cargo.toml
+
+# Zig 0.17.1 (with comptime generics, @import/@embedFile/.zon, isolated per-allocator stacks)
+dew run main.zig
+dew build --zig-lib-dir /path/to/zig/lib -o app main.zig
+dew test main.zig
+
+# C99 (streaming preprocessor, 27 bundled headers, 11 pure-Dew libc_* modules, --prove-c-ub)
+dew cc -O3 -o hello_c hello.c
+dew cc --prove-only --prove-c-ub util.c
+
+# Lean 4 (native CIC kernel, tactics, MetaM/Qq, Lake workspaces & .olean caching)
+dew lean --prove-strict proofs.lean
+dew lake build ./my_lean_project
+
+# K1 (direct-to-SSA with zero-libc Linux :posix-linux)
+dew run app.k1
+dew test app.k1
+
+# Mix all 6 languages together via universal `#repr(rust)` ABI parity:
+dew run main.dew lib.rs helper.c util.zig kern.k1 spec.lean
+```
+
+---
+
+## 6. Console I/O and CLI Flags (`stdlib/io.dew`, `stdlib/flags.dew`)
 
 Save this as `greet.dew`:
 
@@ -193,7 +226,7 @@ echo "Dew" | dew run greet.dew -- --prefix="Hi, "
 
 ---
 
-## 5. Everyday Tools Built Into `dew`
+## 7. Everyday Tools Built Into `dew`
 
 To install project dependencies on Linux, run `dewpkg install` in a directory
 with a `dew.json` manifest. See the [package guide](docs/dewpkg.md) for a local,
@@ -201,19 +234,23 @@ offline example.
 
 | Task | Command |
 | --- | --- |
-| **Build & run (cached)** | `dew run hello.dew` *(auto-resolves stdlib modules; pass `--` to forward program args)* |
+| **Build & run (cached)** | `dew run hello.dew` *(also accepts `.rs`, `.zig`, `.c`, `.lean`, `.k1`; pass `--` to forward args)* |
 | **Build native / WASI / JS** | `dew build -o hello hello.dew` / `dew build --target=wasm-js -o dist/app app.dew` |
-| **Compile C99 (`dew cc`)** | `dew cc -O3 -o hello hello.c` *(direct-to-SSA C99 frontend + streaming preprocessor + pure-Dew libc)* |
-| **Formal verification** | `dew check --prove hello.dew` / `dew build --prove -o hello hello.dew` *(see [docs/formal-verification.md](docs/formal-verification.md))* |
-| **Type-check only** | `dew check hello.dew` |
+| **Compile Rust / Cargo** | `dew build --cargo Cargo.toml -o app src/main.rs` / `dew test --cargo Cargo.toml` *(see [docs/rust.md](docs/rust.md))* |
+| **Compile Zig 0.17.1** | `dew build [--zig-lib-dir DIR] -o app main.zig` / `dew test main.zig` *(see [docs/zig.md](docs/zig.md))* |
+| **Compile C99 (`dew cc`)** | `dew cc -O3 -o hello hello.c` *(direct-to-SSA C99 + streaming preprocessor + pure-Dew libc; see [docs/c99.md](docs/c99.md))* |
+| **Verify/build Lean 4** | `dew lean --prove-strict proofs.lean` / `dew lake build DIR` *(see [docs/lean.md](docs/lean.md))* |
+| **Compile K1** | `dew run app.k1` / `dew test app.k1` *(see [docs/k1.md](docs/k1.md))* |
+| **Formal verification** | `dew prove --prove-strict hello.dew` / `dew build --prove -o hello hello.dew` *(see [docs/formal-verification.md](docs/formal-verification.md))* |
+| **Type-check only** | `dew check hello.dew` *(works across `.dew`, `.rs`, `.zig`, `.c`, `.lean`, `.k1`)* |
 | **Format code** | `dew fmt hello.dew` *(native compiled binary on Linux, macOS, and Windows; add `--check` for CI)* |
-| **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |
+| **Run polyglot tests** | `dew test` *(auto-discovers Dew projects & Cargo crates; runs Dew, Rust `#[test]`, Zig `test`, and K1 tests)* |
 | **Run benchmarks** | `dew bench` *(runs `bench "..." { ... }` blocks with `black_box`)* |
 | **Debug natively** | `dew debug` *(launches the 100% self-hosted zero-libc `dewbug` DAP debugger)* |
 | **Inspect SSA IR** | `dew dump ir hello.dew` *(add `--guards` or `--no-optimize`)* |
 | **Compile object** | `dew compile -o app.o app.dew` *(auto-resolves stdlib; add `--no-auto-stdlib` to opt out)* |
 
-Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated native debugging via `dewbug`) lives in [`editors/vscode/`](editors/vscode/).
+Editor support (TextMate syntax highlighting, Wasm-backed LSP, Lean/Dew Proof Infoview, formatting, and integrated native debugging via `dewbug`) lives in [`editors/vscode/`](editors/vscode/).
 Other standalone binaries shipped with the toolchain include `dewlink` (linker with bare-metal `--os none` support), `dewdis` (ELF/Wasm disassembler), and Linux `dewpkg` (`dew install`).
 
 ---
@@ -222,8 +259,12 @@ Other standalone binaries shipped with the toolchain include `dewlink` (linker w
 
 - **[Full Getting Started & Project Workflow](docs/guide/01-getting-started.md)** — multi-file packages, writing files, and compiler options
 - **[A Tour of Dew](docs/guide/02-language-tour.md)** — syntax, strict numeric typing, control flow, and `#feature` flags
-- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 74 stdlib modules (console I/O, CLI flags, collections, streams, FS, TCP/UDP, TLS, JSON/YAML/TOML/CSV, crypto, compression, math, atomics/locks, HTTP, and 11 pure-Dew C99 `libc_*` modules)
-- **[C99 Frontend (`dew cc`)](docs/c99.md)** — compiling C99 and mixed `.c` + `.dew` programs direct-to-SSA with pure-Dew libc
-- **[Formal Verification (`--prove`)](docs/formal-verification.md)** — first-class contracts, proof-tape verification, and optimizer fact promotion
+- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 90 stdlib modules (core Dew modules, streams, FS, TCP/UDP, TLS, JSON/YAML/TOML/CSV, crypto, compression, math, atomics/locks, HTTP, 11 pure-Dew C99 `libc_*`, plus Rust/Zig/K1/Lean/proof support modules)
+- **[Rust Frontend & Cargo](docs/rust.md)** — zero-AST Rust, SSA-tape NLL borrow checking, Cargo/`build.rs`/proc-macros, and 6-language `#repr(rust)` interop
+- **[Zig Frontend](docs/zig.md)** — zero-AST Zig 0.17.1, `comptime`, isolated per-allocator stacks, and `#repr(zig)`
+- **[C99 Frontend (`dew cc`)](docs/c99.md)** — compiling C99 and mixed `.c` + `.dew` programs with pure-Dew libc & `--prove-c-ub`
+- **[Lean 4 Frontend & Prover (`dew lean` / `dew lake`)](docs/lean.md)** — native CIC kernel, tactics, `MetaM`/`Qq`, `.olean` caching, and bidirectional Dew interop
+- **[K1 Frontend](docs/k1.md)** — zero-AST K1 with `#repr(k1)` and zero-libc `:posix-linux`
+- **[Formal Verification (`--prove`)](docs/formal-verification.md)** — first-class contracts, `K_CORE` proof-tape verification, and optimizer fact promotion
 - **[Quick Reference & Cheat Sheet](docs/guide/09-cheat-sheet.md)** — everything on one page
 - **[Complete Documentation Hub](docs/README.md)** — guides, debugging, language spec, and internals

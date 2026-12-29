@@ -29,14 +29,16 @@ test "only runs under Wasmtime" {
 }
 ```
 
-### How `dew test` discovers and executes tests
+### How `dew test` discovers and executes tests (Polyglot: Dew, Rust/Cargo, Zig, K1)
 
-1. **Automatic project discovery:** If you pass no file paths, `dew test` walks upward from the current directory to the nearest `dew.json` (falling back to the current directory). It collects:
-   - `src/**/*.dew` (or `<root>/*.dew` if there is no `src/` directory), **plus**
-   - `tests/**/*.dew`, sorted deterministically.
-2. **Explicit file lists & automatic stdlib resolution:** Pass files directly when you want to test a subset—`dew` automatically resolves any referenced `stdlib/*.dew` modules (or reads `"stdlib"` from `dew.json`; pass `--no-auto-stdlib` to opt out):
+1. **Automatic project discovery:** If you pass no file paths, `dew test` walks upward from the current directory to the nearest `dew.json` (falling back to the current directory) and collects `src/**/*.dew` (or `<root>/*.dew`) plus `tests/**/*.dew`. If no `.dew` project is found and a `Cargo.toml` exists (or `--cargo Cargo.toml` is passed), `dew test` automatically discovers the Rust crate entry (`[lib].path`, `src/lib.rs`, or `src/main.rs`) and runs its `#[test]` suite.
+2. **Explicit file lists & polyglot test discovery:** Pass `.dew`, `.rs`, `.zig`, or `.k1` files directly—`dew test` discovers Dew `test "..."`, Rust `#[test]` (including Cargo `[dev-dependencies]`), Zig `test "..."`, and K1 test cases, automatically expanding imports and attaching language runtimes (`rust_rt.dew`, `zig_rt.dew`, `k1_rt.dew`) and stdlib modules (`--no-auto-stdlib` to opt out):
    ```sh
    ./dew test app.dew
+   ./dew test --cargo Cargo.toml
+   ./dew test main.rs
+   ./dew test main.zig
+   ./dew test app.k1
    ```
 3. **Compilation & isolation:** The runner invokes `<compiler> --test` once to compile all active tests into exported test entries (suppressing `main`/`run`), then links and executes each test in its own fresh process in source order. Returning normally passes; trapping (including `assert(false)`) fails that test and continues running the remaining tests.
 
@@ -110,9 +112,9 @@ Format Dew source files with the zero-AST, zero-libc streaming formatter (`tooli
 
 Select output targets with `--target=TARGET` and override the OS seen by `#feature(os == ...)` with `--os=OS`.
 
-### Valid `-Dtarget` and `-Dos` combinations
+### Valid `--target` and `--os` combinations
 
-| `-Dtarget` value | Output Format | Default `-Dos` | Other Allowed `-Dos` |
+| `--target` value | Output Format | Default `--os` | Other Allowed `--os` |
 | --- | --- | --- | --- |
 | `x86_64`, `x86_64-fp16` | Relocatable ELF64 object (x86-64-v3 AVX2/FMA/BMI by default; scalar-only under `--no-simd` / `--profile=kernel`) | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown`, `none` |
 | `aarch64`, `aarch64-fp16` | Relocatable ELF64 object (128-bit NEON auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown`, `none` |
@@ -121,7 +123,7 @@ Select output targets with `--target=TARGET` and override the OS seen by `#featu
 | `wasm32-unknown`, `wasm32-unknown-fp16` | Multi-memory core Wasm module | `unknown` | `facet` |
 | `wasm32-js` (`wasm-js`), `wasm32-js-fp16` *(self-hosted)* | Multi-memory Wasm + `DEWJS01` ESM metadata | `js` | *(only `js`)* |
 
-> **Defaults:** A native self-hosted compiler defaults `-Dtarget` to its own host architecture (`x86_64`, `aarch64`, or `riscv64`). The WASI-hosted compiler defaults to `wasm32-wasi`.
+> **Defaults:** A native self-hosted compiler defaults `--target` to its own host architecture (`x86_64`, `aarch64`, or `riscv64`). The WASI-hosted compiler defaults to `wasm32-wasi`.
 
 ### Platform Capabilities Matrix
 
@@ -224,17 +226,13 @@ Before exiting, the runtime verifies that all scratch slots, recursion frames, c
 
 ---
 
-## 5. Compiling C99 (`dew cc`) & Formal Verification (`--prove`)
+## 5. Polyglot Frontends (Rust, Zig, C99, Lean 4, K1) & Formal Verification (`--prove`)
 
-- **Native C99 frontend (`dew cc`):** Dewdrop compiles C99 source files (and mixed `.c` + `.dew` programs via `dew build`/`run`/`compile`/`check`) directly into its SSA tape using the streaming preprocessor (`tooling/common/c_pp.dew`), 22 bundled headers (`stdlib/libc/include/`), and 11 demand-resolved pure-Dew `libc_*` modules (`stdlib/libc_*.dew`):
-  ```sh
-  dew cc -O3 -o build/hello hello.c
-  dew cc -c -O2 -Iinclude -DNDEBUG -o build/util.o util.c
-  dew cc -E -Iinclude main.c
-  dew cc -O3 --target=aarch64 --os=linux -o build/hello-arm64 hello.c
-  ```
-  Pass `-ffreestanding` to opt out of automatic `libc_*` resolution. Run `just check-c` to verify the C99 conformance and pure-Dew libc suites. See [C99 Frontend & Pure-Dew libc (`dew cc`)](../c99.md).
-- **Formal verification (`--prove` / `--prove-strict`):** Run standalone `dew prove [--prove-strict]` (zero codegen) or pass `--prove` / `--prove-strict` to `dew check`, `dew build`, `dew compile`, or `dew test` to execute first-class contracts (`requires`, `returns`, `invariant`, `decreases`, `prove`, `proof`, `spec fn`, `lemma`, `forall`, `by bmc(N)`) through the trusted linear `K_CORE` proof-tape kernel and promote strictly `K_CORE`-certified facts into the optimizer. All 363/363 `.dew` files in Dewdrop self-verify under `--prove-strict` with zero `assume`s (see [Formal Verification Specification](../formal-verification.md)).
+- **Native Rust frontend (`*.rs`, `--cargo`):** Compiles `.rs` files and Cargo workspaces direct-to-SSA with a Layer-20 SSA-tape NLL borrow checker (`borrow_check.dew`), `FeCtVm`-interpreted `build.rs` and `proc-macro` crates, zero-AST `macro_rules!`, and 6-language `#repr(rust)` interop—compiling and testing the top 500 Rust libraries cleanly (`just check-rust`; see [Rust Frontend](../rust.md)).
+- **Native Zig 0.17.1 frontend (`*.zig`, `--zig-lib-dir`):** Compiles `.zig` files direct-to-SSA with `FeCtVm` `comptime`, isolated per-allocator stacks (`stdlib/zig_rt.dew`), `@import`/`@embedFile`/`.zon`, and `#repr(zig)`—passing 115/115 upstream Zig 0.17.1 behavior tests, 16/16 Zig benchmark suites, and compiling and testing the top 500 Zig libraries (`just check-zig`; see [Zig Frontend](../zig.md)).
+- **Native C99 frontend (`dew cc`):** Compiles C99 source files (and mixed `.c` + `.dew`/`.rs`/`.zig`/`.k1`/`.lean` programs) directly into DewIR using the streaming preprocessor (`tooling/common/c_pp.dew`), 27 bundled headers (`stdlib/libc/include/`), 11 demand-resolved pure-Dew `libc_*` modules, and CBMC-style `--prove-c-ub` verification (`just check-c`; see [C99 Frontend](../c99.md)).
+- **Native Lean 4 (`dew lean` / `dew lake`) & K1 (`*.k1`) frontends:** Full 15-wave native Lean 4 compatibility (CIC kernel, elaborator, tabled SLG typeclasses, tactics, `MetaM`/`Qq`, `.olean`/Lake, 45 `stdlib/lean/` modules, 60-proof corpus; `just check-lean`; see [Lean 4 Frontend](../lean.md)) and zero-AST K1 passing 84/84 `suite1` + 20/20 stdlib (`just check-k1`; see [K1 Frontend](../k1.md)).
+- **Formal verification (`--prove` / `--prove-strict`):** Run standalone `dew prove [--prove-strict]` (zero codegen) or pass `--prove` / `--prove-strict` to `dew check`, `dew build`, `dew compile`, `dew cc`, `dew lean`, or `dew test` to execute first-class contracts through the trusted linear `K_CORE` proof-tape kernel and promote strictly `K_CORE`-certified facts into the optimizer. All **426/426 `.dew` files** in Dewdrop self-verify under `--prove-strict` with zero `assume`s (see [Formal Verification Specification](../formal-verification.md)).
 
 ---
 

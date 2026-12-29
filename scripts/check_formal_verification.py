@@ -10120,44 +10120,45 @@ def check_self_host_prove(compiler: Path, tmp: Path) -> None:
     for rel, src_path in zip(rel_files, sources):
         assert_no_assume_statements(Path(src_path), f"self_host/{rel}")
 
-    t0 = time.monotonic()
     obj_rel = tmp / "self_host_prove_rel.o"
-    with obj_rel.open("wb") as f:
-        r_x86 = subprocess.run(
-            [str(compiler), "--opt=release", "--prove-strict", "--target=x86_64"] + sources,
-            stdout=f,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-    if r_x86.returncode != 0:
-        raise RuntimeError(f"self_host --prove-strict --target=x86_64 failed (rc={r_x86.returncode}):\n{r_x86.stderr}")
-    dt_x86 = time.monotonic() - t0
+    obj_dbg = tmp / "self_host_prove_dbg.o"
 
-    t1 = time.monotonic()
-    r_wasm = subprocess.run(
-        [str(compiler), "--opt=release", "--prove-strict"] + sources,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if r_wasm.returncode != 0:
-        raise RuntimeError(f"self_host --prove-strict (wasm32) failed (rc={r_wasm.returncode}):\n{r_wasm.stderr}")
-    dt_wasm = time.monotonic() - t1
+    def _run_prove(cmd: list[str], out_path: Path | None, label: str) -> float:
+        t_start = time.monotonic()
+        if out_path is not None:
+            with out_path.open("wb") as f:
+                res = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, text=True, check=False)
+        else:
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"{label} failed (rc={res.returncode}):\n{res.stderr}")
+        return time.monotonic() - t_start
+
+    # Run x86_64 release, wasm32 release, and x86_64 release+debug-info=full concurrently.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_x86 = pool.submit(
+            _run_prove,
+            [str(compiler), "--opt=release", "--prove-strict", "--target=x86_64"] + sources,
+            obj_rel,
+            "self_host --prove-strict --target=x86_64",
+        )
+        f_wasm = pool.submit(
+            _run_prove,
+            [str(compiler), "--opt=release", "--prove-strict"] + sources,
+            None,
+            "self_host --prove-strict (wasm32)",
+        )
+        f_dbg = pool.submit(
+            _run_prove,
+            [str(compiler), "--opt=release", "--prove-strict", "--debug-info=full", "--target=x86_64"] + sources,
+            obj_dbg,
+            "self_host --prove-strict --debug-info=full",
+        )
+        dt_x86 = f_x86.result()
+        dt_wasm = f_wasm.result()
+        f_dbg.result()
 
     # Verify --opt=release --prove-strict --debug-info=full emits byte-identical .text to --opt=release --prove-strict
-    obj_dbg = tmp / "self_host_prove_dbg.o"
-    with obj_dbg.open("wb") as f:
-        r_dbg = subprocess.run(
-            [str(compiler), "--opt=release", "--prove-strict", "--debug-info=full", "--target=x86_64"] + sources,
-            stdout=f,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-    if r_dbg.returncode != 0:
-        raise RuntimeError(f"self_host --prove-strict --debug-info=full failed (rc={r_dbg.returncode}):\n{r_dbg.stderr}")
     run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_rel), str(tmp / "sh_rel.text")])
     run([_objcopy_bin(), "-O", "binary", "--only-section=.text", str(obj_dbg), str(tmp / "sh_dbg.text")])
     rel_bytes = (tmp / "sh_rel.text").read_bytes()
@@ -14724,37 +14725,50 @@ def main() -> int:
         elif args.scripts_only:
             check_scripts_dew_prove(compiler)
         else:
-            check_adversarial_tcb(dew_cli, tmp)
-            check_adversarial_lean_kcore_tcb(compiler, dew_cli, tmp)
-            check_adversarial_cbmc_tcb(dew_cli, tmp)
-            check_cbmc_c_proofs(compiler, dew_cli, tmp)
-            check_positive_and_optimizer_parity(compiler, dew_cli, tmp)
-            check_flag_off_byte_identity(compiler, tmp)
-            check_negative_proofs(compiler, tmp)
-            check_prove_strict(compiler, dew_cli, tmp)
-            check_phase1_compositional_lemmas(dew_cli, tmp)
-            check_phase2_generics_cases_calc_rw(dew_cli, tmp)
-            check_phase3_inductive_lemmas(dew_cli, tmp)
-            check_phase4_quantifiers_and_old(dew_cli, tmp)
-            check_phase5_math_types_and_tactics(dew_cli, tmp)
-            check_phase6_lean_parity(dew_cli, tmp)
-            check_prover_regressions(compiler, dew_cli, tmp)
-            check_wave3_prover_ergonomics(compiler, dew_cli, tmp)
-            check_wave4_scratch_and_checked_math(compiler, dew_cli, tmp)
-            check_prove_length_and_bitcount_regressions(compiler, tmp)
-            check_prove_inlining_and_codegen_parity(compiler, tmp)
-            check_warn_unused_diagnostics(compiler, tmp)
-            check_wishlist_item2_64bit_report_and_fuel(compiler, tmp)
-            check_dewos1_early_return_conjunction(compiler, tmp)
-            check_c2w2a_prover_soundness_regressions(compiler, dew_cli, tmp)
-            check_prover_scratch_reclamation_regressions(compiler, tmp)
-            check_callee_returns_binding_collision_regressions(compiler, tmp)
-            check_window_sub_bound_regressions(compiler, tmp)
-            check_self_host_prove(compiler, tmp)
-            check_cli_tools_prove(compiler)
-            check_runtime_prove(compiler, tmp)
-            check_stdlib_prove(compiler, tmp)
-            check_scripts_dew_prove(compiler)
+            suites = [
+                ("adversarial_tcb", lambda d: check_adversarial_tcb(dew_cli, d)),
+                ("adversarial_lean_kcore_tcb", lambda d: check_adversarial_lean_kcore_tcb(compiler, dew_cli, d)),
+                ("adversarial_cbmc_tcb", lambda d: check_adversarial_cbmc_tcb(dew_cli, d)),
+                ("cbmc_c_proofs", lambda d: check_cbmc_c_proofs(compiler, dew_cli, d)),
+                ("positive_and_optimizer_parity", lambda d: check_positive_and_optimizer_parity(compiler, dew_cli, d)),
+                ("flag_off_byte_identity", lambda d: check_flag_off_byte_identity(compiler, d)),
+                ("negative_proofs", lambda d: check_negative_proofs(compiler, d)),
+                ("prove_strict", lambda d: check_prove_strict(compiler, dew_cli, d)),
+                ("phase1_compositional_lemmas", lambda d: check_phase1_compositional_lemmas(dew_cli, d)),
+                ("phase2_generics_cases_calc_rw", lambda d: check_phase2_generics_cases_calc_rw(dew_cli, d)),
+                ("phase3_inductive_lemmas", lambda d: check_phase3_inductive_lemmas(dew_cli, d)),
+                ("phase4_quantifiers_and_old", lambda d: check_phase4_quantifiers_and_old(dew_cli, d)),
+                ("phase5_math_types_and_tactics", lambda d: check_phase5_math_types_and_tactics(dew_cli, d)),
+                ("phase6_lean_parity", lambda d: check_phase6_lean_parity(dew_cli, d)),
+                ("prover_regressions", lambda d: check_prover_regressions(compiler, dew_cli, d)),
+                ("wave3_prover_ergonomics", lambda d: check_wave3_prover_ergonomics(compiler, dew_cli, d)),
+                ("wave4_scratch_and_checked_math", lambda d: check_wave4_scratch_and_checked_math(compiler, dew_cli, d)),
+                ("prove_length_and_bitcount", lambda d: check_prove_length_and_bitcount_regressions(compiler, d)),
+                ("prove_inlining_and_codegen_parity", lambda d: check_prove_inlining_and_codegen_parity(compiler, d)),
+                ("warn_unused_diagnostics", lambda d: check_warn_unused_diagnostics(compiler, d)),
+                ("wishlist_item2_64bit_report_and_fuel", lambda d: check_wishlist_item2_64bit_report_and_fuel(compiler, d)),
+                ("dewos1_early_return_conjunction", lambda d: check_dewos1_early_return_conjunction(compiler, d)),
+                ("c2w2a_prover_soundness", lambda d: check_c2w2a_prover_soundness_regressions(compiler, dew_cli, d)),
+                ("prover_scratch_reclamation", lambda d: check_prover_scratch_reclamation_regressions(compiler, d)),
+                ("callee_returns_binding_collision", lambda d: check_callee_returns_binding_collision_regressions(compiler, d)),
+                ("window_sub_bound", lambda d: check_window_sub_bound_regressions(compiler, d)),
+                ("cli_tools_prove", lambda _d: check_cli_tools_prove(compiler)),
+                ("runtime_prove", lambda d: check_runtime_prove(compiler, d)),
+                ("stdlib_prove", lambda d: check_stdlib_prove(compiler, d)),
+                ("scripts_dew_prove", lambda _d: check_scripts_dew_prove(compiler)),
+            ]
+            workers = min(4, os.cpu_count() or 2)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = []
+                for idx, (name, fn) in enumerate(suites):
+                    sub = tmp / f"suite_{idx:02d}_{name}"
+                    sub.mkdir(parents=True, exist_ok=True)
+                    futs.append((name, pool.submit(fn, sub)))
+                for name, fut in futs:
+                    fut.result()
+            sh_dir = tmp / "self_host_prove"
+            sh_dir.mkdir(parents=True, exist_ok=True)
+            check_self_host_prove(compiler, sh_dir)
     print("All formal verification (`--prove`) checks passed.")
     return 0
 

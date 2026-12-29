@@ -64,6 +64,23 @@ An enum with **exactly one tuple variant containing exactly one payload field** 
 - Allowed on a single-variant enum or struct with one non-zero-sized field.
 - Inherits exact size, alignment, and register ABI of that single field.
 
+### `#repr(union)`
+- Places all fields at byte offset `0`.
+- Alignment is `max(max_field_align, explicit_align)`; size is `max(field_size)` rounded up to a multiple of alignment.
+
+### `#repr(k1)`
+- Structs lay out fields in declaration order with natural alignment and tail padding (matching C and K1 struct layout).
+- Tagged enums use a compact 1-, 2-, or 4-byte discriminant (`u8` for ≤256 variants, `u16` for ≤65536, `u32` otherwise) at offset `0`, followed by naturally aligned payload union (unit-only `#repr(k1)` enums lower to the scalar tag width alone).
+
+### `#repr(zig)`
+- Structs reorder fields by **descending alignment** (breaking ties by declaration order), with tail padding to struct alignment. Matches Zig's default `struct` layout.
+- Tagged enums use the compact 1/2/4-byte discriminant layout above.
+
+### `#repr(rust)` *(alias `#repr(Rust)`)*
+- Structs reorder fields by **descending alignment**, breaking ties by **descending size**, then ascending declaration order, with tail padding to struct alignment (for example `(u8, i64, u16, u8)` packs into `16` bytes / align `8` at offsets `val@0, small@8, tag@10, flags@11` instead of `24` bytes under `#repr(C)`).
+- Tagged enums use the compact 1/2/4-byte discriminant layout above.
+- Shared identically across all six Dewdrop frontends: Dew (`#repr(rust)`), Rust (`#[repr(Rust)]`), C99 (`__attribute__((repr_rust))`), Zig (`extern "rust" struct`), K1 (`@repr(rust)`), and Lean 4 (`@[repr(rust)]`). See [docs/rust.md](rust.md#5-six-language-reprrust-compile-time-interop).
+
 ### `#align(N)`
 - `N` must be a power of two (`1 <= N <= 65536`).
 - Raises the alignment (and therefore tail-padded size) of a struct or static item to at least `N` (e.g., `#align(4096)` for 4 KiB page-table frames and slab pages).

@@ -40,7 +40,7 @@ build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 
 ### Dependency rule
 
-Across all **74** stdlib modules (63 Dew stdlib modules + 11 pure-Dew C99 `libc_*` modules), the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/time.dew`**, **`stdlib/math.dew`**, **`stdlib/fast_sort.dew`**, **`stdlib/ptr.dew`**, **`stdlib/addr.dew`**, and the `libc_*` core modules (`libc_errno.dew`, `libc_malloc.dew`, `libc_ctype.dew`, `libc_posix.dew`, `libc_printf.dew`, `libc_stdio.dew`, `libc_stdlib.dew`):
+Across all **90** stdlib modules (`70` auto-resolved + `20` explicit/frontend-specific: 64 core Dew & proof modules, 11 pure-Dew C99 `libc_*` modules, 7 Lean 4 runtime modules `lean_*.dew`, 2 K1 runtime modules `k1_rt.dew`/`k1_posix.dew`, `rust_rt.dew`, `zig_rt.dew`, `checked_math.dew`, plus `wasi.dew`/`facet.dew` and 5 native systems/kernel modules), the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/time.dew`**, **`stdlib/math.dew`**, **`stdlib/fast_sort.dew`**, **`stdlib/ptr.dew`**, **`stdlib/addr.dew`**, and the `libc_*` core modules (`libc_errno.dew`, `libc_malloc.dew`, `libc_ctype.dew`, `libc_posix.dew`, `libc_printf.dew`, `libc_stdio.dew`, `libc_stdlib.dew`):
 
 | If you use... | Also include |
 | --- | --- |
@@ -636,12 +636,11 @@ Pure-Dew, zero-GC utility modules with `Type::method` namespaces and zero leaked
 
 ---
 
-## 14. Pure-Dew C99 Standard Library (`stdlib/libc_*.dew`)
+## 14. Pure-Dew C99 `libc_*`, Formal Proof & Polyglot Frontend Modules
 
-Eleven `auto: false` modules provide a standalone pure-Dew C99 `libc` paired with 22 bundled headers in `stdlib/libc/include/` for `dew cc` (automatically pulled in on demand unless `-ffreestanding` is passed):
-
-- `libc_ctype.dew`, `libc_errno.dew`, `libc_malloc.dew`, `libc_math.dew`, `libc_posix.dew`, `libc_printf.dew`, `libc_scanf.dew`, `libc_stdio.dew`, `libc_stdlib.dew`, `libc_string.dew`, `libc_time.dew`.
-
-See [C99 Frontend & Pure-Dew libc (`dew cc`)](../c99.md) for flags, headers, and `just check-c`.
+- **Pure-Dew C99 `libc_*` (11 `auto: false` modules + 27 bundled headers in `stdlib/libc/include/`):** `libc_ctype.dew`, `libc_errno.dew`, `libc_malloc.dew`, `libc_math.dew`, `libc_posix.dew`, `libc_printf.dew`, `libc_scanf.dew`, `libc_stdio.dew`, `libc_stdlib.dew`, `libc_string.dew`, `libc_time.dew` (auto-resolved on demand by `dew cc` unless `-ffreestanding` is passed; see [C99 Frontend](../c99.md)).
+- **Proof & checked-math modules (5 modules):** `checked_math.dew`, `proof_arith.dew`, `proof_bitvec.dew`, `proof_seq.dew`, `proof_sort.dew` (see [Formal Verification](../formal-verification.md)).
+- **Lean 4 runtime & bundled prelude (7 `.dew` modules + 45 `.lean` modules in `stdlib/lean/`):** `lean_core.dew`, `lean_nat.dew`, `lean_int.dew`, `lean_bitvec.dew`, `lean_list.dew`, `lean_bigint.dew`, `lean_rc.dew` (auto-attached for `.lean` inputs; see [Lean 4 Frontend](../lean.md)).
+- **Rust, Zig & K1 zero-libc runtime helpers (4 modules):** `rust_rt.dew` (auto-attached for `.rs`), `zig_rt.dew` (isolated per-allocator stacks + Linux syscalls, auto-attached for `.zig`), `k1_rt.dew` (auto-attached for `.k1`), and `k1_posix.dew` (zero-libc `:posix-linux` syscalls). See [Rust](../rust.md), [Zig](../zig.md), and [K1](../k1.md).
 
 **Next:** [Testing, Targets, Linking & Foreign Functions →](06-testing-targets-and-ffi.md)

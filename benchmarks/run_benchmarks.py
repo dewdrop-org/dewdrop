@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import statistics
@@ -84,7 +85,7 @@ KOVA = (
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "dew", "dew_cc"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
@@ -99,6 +100,9 @@ LANG_LABELS = {
     "kova": "Kova",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
+    "dew_rs": "Dewdrop Rust",
+    "dew_zig": "Dewdrop Zig",
+    "dew_k1": "Dewdrop K1",
 }
 FAUN_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64"}
 BLOOD_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
@@ -107,6 +111,9 @@ KUJO_SUPPORTED_TARGETS = {"x86_64"}
 K1_SUPPORTED_TARGETS = {"x86_64"}
 CLEVER_SUPPORTED_TARGETS = {"x86_64"}
 KOVA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
+DEW_RS_SUPPORTED_TARGETS = {"x86_64"}
+DEW_ZIG_SUPPORTED_TARGETS = {"x86_64"}
+DEW_K1_SUPPORTED_TARGETS = {"x86_64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -247,21 +254,34 @@ SUITES = [
     },
 ]
 
-def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -> tuple[int, str, str, float]:
+def run_cmd(
+    cmd: list[str],
+    cwd: Path = ROOT,
+    stdout_path: Path | None = None,
+    timeout_s: int | None = None,
+) -> tuple[int, str, str, float]:
     t0 = time.perf_counter()
-    if stdout_path is not None:
-        with stdout_path.open("wb") as out_f:
-            proc = subprocess.run(cmd, cwd=cwd, stdout=out_f, stderr=subprocess.PIPE)
+    effective_timeout = timeout_s if (timeout_s is not None and timeout_s > 0) else None
+    try:
+        if stdout_path is not None:
+            with stdout_path.open("wb") as out_f:
+                proc = subprocess.run(cmd, cwd=cwd, stdout=out_f, stderr=subprocess.PIPE, timeout=effective_timeout)
+            dt = (time.perf_counter() - t0) * 1000.0
+            return proc.returncode, "", proc.stderr.decode("utf-8", errors="replace"), dt
+        proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=effective_timeout)
         dt = (time.perf_counter() - t0) * 1000.0
-        return proc.returncode, "", proc.stderr.decode("utf-8", errors="replace"), dt
-    proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    dt = (time.perf_counter() - t0) * 1000.0
-    return (
-        proc.returncode,
-        proc.stdout.decode("utf-8", errors="replace"),
-        proc.stderr.decode("utf-8", errors="replace"),
-        dt,
-    )
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", errors="replace"),
+            proc.stderr.decode("utf-8", errors="replace"),
+            dt,
+        )
+    except subprocess.TimeoutExpired as exc:
+        dt = (time.perf_counter() - t0) * 1000.0
+        out_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        note = f"Timed out after {effective_timeout}s"
+        return 124, out_txt, (f"{err_txt}\n{note}" if err_txt else note), dt
 
 
 def _write_exec_script_if_changed(path: Path, content: str) -> None:
@@ -474,16 +494,19 @@ def build_blood(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     )
     shutil.copy2(common, pkg_dir / "bench_common.blood")
     shutil.copy2(src, pkg_dir / f"{suite_id}.blood")
+    db_dir = pkg_dir / ".blood_db"
+    if db_dir.exists():
+        shutil.rmtree(db_dir)
     env = _blood_clean_env(target)
     t0 = time.perf_counter()
-    p_load = subprocess.run([BLOOD, "load", "."], cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_load = subprocess.run([BLOOD, "--db", str(db_dir), "load", "."], cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p_load.returncode != 0:
         raise RuntimeError(
             f"Blood load failed for {suite_id} ({target}):\n"
             f"{p_load.stdout.decode('utf-8', errors='replace')}\n"
             f"{p_load.stderr.decode('utf-8', errors='replace')}"
         )
-    cmd = [BLOOD, "build", "--release", "--opt", "3", "bench.main", "-o", str(out)]
+    cmd = [BLOOD, "--db", str(db_dir), "build", "--release", "--opt", "3", "bench.main", "-o", str(out)]
     if target == "aarch64":
         cmd.extend(["--target", "aarch64-unknown-linux-gnu"])
     p_build = subprocess.run(cmd, cwd=pkg_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -751,6 +774,100 @@ def build_dew_cc(suite_id: str, target: str = "x86_64") -> tuple[Path, float, in
     return out, ms, out.stat().st_size
 
 
+def _resolve_zig_lib_dir() -> str:
+    env_dir = os.environ.get("ZIG_LIB_DIR")
+    if env_dir and (Path(env_dir) / "std" / "std.zig").is_file():
+        return env_dir
+    zig_resolved = shutil.which(ZIG) or ZIG
+    resolved_path = Path(zig_resolved).resolve()
+    for cand in (resolved_path.parent / "lib", resolved_path.parent.parent / "lib"):
+        if (cand / "std" / "std.zig").is_file():
+            return str(cand)
+    rc, out, _, _ = run_cmd([ZIG, "env"])
+    if rc == 0:
+        m = re.search(r'\.lib_dir\s*=\s*"([^"]+)"', out)
+        if m and (Path(m.group(1)) / "std" / "std.zig").is_file():
+            return m.group(1)
+    raise RuntimeError(f"Could not locate Zig stdlib directory near {ZIG!r}; set ZIG_LIB_DIR")
+
+
+def _build_dew_polyglot(
+    lang_slug: str,
+    label: str,
+    srcs: list[Path],
+    extra_args: list[str],
+    suite_id: str,
+    target: str = "x86_64",
+) -> tuple[Path, float, int]:
+    base = (BUILD_DIR / target / lang_slug) if target != "x86_64" else (BUILD_DIR / lang_slug)
+    base.mkdir(parents=True, exist_ok=True)
+    if target == "macos-aarch64":
+        obj = base / f"{suite_id}.o"
+        bundle = base / f"{suite_id}.objects"
+        if bundle.exists():
+            shutil.rmtree(bundle)
+        cmd_c = [
+            str(DEW_CLI), "build", "--opt=release", "--emit-obj",
+            "--target=aarch64", "--os=macos",
+            *extra_args,
+            "-o", str(obj),
+            *[str(s) for s in srcs],
+        ]
+        rc, out_txt, err, ms_c = run_cmd(cmd_c)
+        if rc != 0:
+            raise RuntimeError(f"{label} compile failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+        cmd_l = [
+            str(DEWLINK), str(obj), "-o", str(bundle),
+            "--target", "aarch64", "--os", "macos", "--emit-macos-objects",
+            "--compiler", str(DEW_COMPILER),
+        ]
+        rc, out_txt, err, ms_l = run_cmd(cmd_l)
+        if rc != 0:
+            raise RuntimeError(f"{label} macOS object-emit failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+        return bundle, ms_c + ms_l, 0
+    out = base / suite_id
+    cmd = [
+        str(DEW_CLI), "build", "--opt=release",
+        f"--target={target}", "--os=linux",
+        *extra_args,
+        "-o", str(out),
+        *[str(s) for s in srcs],
+    ]
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"{label} build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_dew_rs(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    return _build_dew_polyglot(
+        "dew_rs", "Dewdrop Rust", [BENCH_DIR / "rust" / f"{suite_id}.rs"], [], suite_id, target
+    )
+
+
+def build_dew_zig(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    zig_lib = _resolve_zig_lib_dir()
+    return _build_dew_polyglot(
+        "dew_zig",
+        "Dewdrop Zig",
+        [BENCH_DIR / "zig" / f"{suite_id}.zig"],
+        ["--zig-lib-dir", zig_lib],
+        suite_id,
+        target,
+    )
+
+
+def build_dew_k1(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    return _build_dew_polyglot(
+        "dew_k1",
+        "Dewdrop K1",
+        [BENCH_DIR / "k1" / "bench_common.k1", BENCH_DIR / "k1" / f"{suite_id}.k1"],
+        [],
+        suite_id,
+        target,
+    )
+
+
 def parse_results(stdout: str) -> list[dict]:
     rows = []
     for line in stdout.splitlines():
@@ -783,6 +900,308 @@ def fmt_time(ns: float) -> str:
     if ns >= 1_000:
         return f"{ns / 1e3:.2f} us"
     return f"{ns:.1f} ns"
+
+
+def parse_time_ns(cell: str) -> int:
+    s = cell.strip()
+    if not s or s == "—" or s == "-":
+        return 0
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(s|ms|us|ns)$", s)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2)
+    scale = {"s": 1e9, "ms": 1e6, "us": 1e3, "ns": 1.0}[unit]
+    return max(1, int(round(val * scale)))
+
+
+_LABEL_TO_LANG: dict[str, str] = {v: k for k, v in LANG_LABELS.items()}
+_LABEL_TO_LANG_LOWER: dict[str, str] = {v.lower(): k for k, v in LANG_LABELS.items()}
+
+
+def _label_to_lang(label: str) -> str | None:
+    s = label.strip()
+    if s in _LABEL_TO_LANG:
+        return _LABEL_TO_LANG[s]
+    low = s.lower()
+    if low in _LABEL_TO_LANG_LOWER:
+        return _LABEL_TO_LANG_LOWER[low]
+    if low in LANG_LABELS:
+        return low
+    return None
+
+
+def _split_md_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def parse_existing_markdown(md_path: Path) -> dict:
+    """Parse an existing RESULTS*.md into the in-memory results structure for --merge-existing."""
+    text = md_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    meta: dict = {
+        "cpu": "unknown",
+        "timing_cpu": None,
+        "languages": [],
+        "suites": [],
+    }
+    builds: dict[str, dict[str, dict]] = defaultdict(dict)
+    runs: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+
+    header_langs: list[str] = []
+    suite_by_id = {s["id"]: s for s in SUITES}
+    seen_sids: set[str] = set()
+
+    section = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        if stripped.startswith("Languages:"):
+            m_langs = re.search(r"Languages:\s*([^.]+)\.", stripped)
+            if m_langs:
+                for tok in m_langs.group(1).split(","):
+                    lang = tok.strip()
+                    if lang in ALL_LANGS and lang not in header_langs:
+                        header_langs.append(lang)
+            i += 1
+            continue
+
+        if stripped.startswith("## "):
+            section = stripped[3:].strip()
+            i += 1
+            continue
+
+        if section == "Environment & Compiler Configuration":
+            m_cpu = re.match(r"^-\s+\*\*CPU\*\*:\s+`([^`]+)`", stripped)
+            if m_cpu:
+                meta["cpu"] = m_cpu.group(1)
+            else:
+                m_ver = re.match(r"^-\s+\*\*([^*]+)\*\*:\s+`([^`]+)`", stripped)
+                if m_ver:
+                    lang = _label_to_lang(m_ver.group(1))
+                    if lang and lang not in ("dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"):
+                        meta[f"{lang}_version"] = m_ver.group(2)
+                else:
+                    m_pin = re.match(r"^All benchmark processes ran on logical CPU (\d+)\.", stripped)
+                    if m_pin:
+                        meta["timing_cpu"] = int(m_pin.group(1))
+            i += 1
+            continue
+
+        if section == "Build Speed & Static Binary Size" and stripped.startswith("|"):
+            hdr = _split_md_row(stripped)
+            col_langs: dict[int, str] = {}
+            for idx, col in enumerate(hdr[1:], start=1):
+                lbl = col[:-len(" Build / Size")].strip() if col.endswith(" Build / Size") else col.strip()
+                lang = _label_to_lang(lbl)
+                if lang:
+                    col_langs[idx] = lang
+            i += 2  # skip header + separator
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cols = _split_md_row(lines[i])
+                if cols:
+                    sid = cols[0].strip().strip("`")
+                    if sid in suite_by_id:
+                        seen_sids.add(sid)
+                        for idx, lang in col_langs.items():
+                            if idx >= len(cols):
+                                continue
+                            cell = cols[idx].strip()
+                            m_b = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*ms\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*KiB$", cell)
+                            if m_b:
+                                builds[lang][sid] = {
+                                    "compile_ms": round(float(m_b.group(1)), 2),
+                                    "binary_bytes": int(round(float(m_b.group(2)) * 1024.0)),
+                                }
+                i += 1
+            continue
+
+        m_suite = re.match(r"^.+?\(`([^`]+)`\)$", section)
+        if m_suite and stripped.startswith("|"):
+            sid = m_suite.group(1)
+            if sid in suite_by_id:
+                seen_sids.add(sid)
+                hdr = _split_md_row(stripped)
+                time_cols: dict[int, str] = {}
+                ratio_cols: dict[int, str] = {}
+                for idx, col in enumerate(hdr[2:], start=2):
+                    if col.startswith("Dew / "):
+                        lang = _label_to_lang(col[len("Dew / "):])
+                        if lang:
+                            ratio_cols[idx] = lang
+                    else:
+                        lang = _label_to_lang(col)
+                        if lang:
+                            time_cols[idx] = lang
+                i += 2  # skip header + separator
+                while i < len(lines) and lines[i].strip().startswith("|"):
+                    cols = _split_md_row(lines[i])
+                    if len(cols) >= 2:
+                        name = cols[0].strip().strip("`")
+                        variant = cols[1].strip().strip("`")
+                        chk_bad = {
+                            lang
+                            for idx, lang in ratio_cols.items()
+                            if idx < len(cols) and cols[idx].strip() == "chk!"
+                        }
+                        for idx, lang in time_cols.items():
+                            if idx >= len(cols):
+                                continue
+                            med_ns = parse_time_ns(cols[idx])
+                            if med_ns > 0:
+                                runs[lang][sid].append(
+                                    {
+                                        "name": name,
+                                        "variant": variant,
+                                        "checksum": 1 if lang in chk_bad else 0,
+                                        "batch": 1,
+                                        "median_ns": med_ns,
+                                        "min_ns": med_ns,
+                                        "p95_ns": med_ns,
+                                        "_chk_mismatch": lang in chk_bad,
+                                    }
+                                )
+                    i += 1
+                continue
+
+        i += 1
+
+    active_langs = [
+        l for l in ALL_LANGS
+        if l in header_langs or bool(runs.get(l)) or bool(builds.get(l))
+    ]
+    meta["languages"] = active_langs
+    meta["suites"] = [s for s in SUITES if s["id"] in seen_sids]
+
+    return {
+        "meta": meta,
+        "builds": {l: dict(builds.get(l, {})) for l in active_langs},
+        "runs": {l: {sid: list(rows) for sid, rows in runs.get(l, {}).items()} for l in active_langs},
+    }
+
+
+def merge_existing_results(existing: dict, fresh: dict) -> dict:
+    """Merge newly measured results into parsed existing RESULTS*.md data."""
+    fresh_langs = set(fresh["meta"]["languages"])
+    existing_langs = set(existing["meta"]["languages"])
+    merged_langs = [l for l in ALL_LANGS if l in fresh_langs or l in existing_langs]
+
+    fresh_sids = {s["id"] for s in fresh["meta"]["suites"]}
+    existing_sids = {s["id"] for s in existing["meta"]["suites"]}
+    merged_suites = [s for s in SUITES if s["id"] in fresh_sids or s["id"] in existing_sids]
+
+    merged_meta = dict(existing["meta"])
+    merged_meta["target"] = fresh["meta"]["target"]
+    if fresh["meta"].get("cpu") and fresh["meta"]["cpu"] != "unknown":
+        merged_meta["cpu"] = fresh["meta"]["cpu"]
+    if fresh["meta"].get("timing_cpu") is not None:
+        merged_meta["timing_cpu"] = fresh["meta"]["timing_cpu"]
+    for lang in merged_langs:
+        vkey = f"{lang}_version"
+        if lang in fresh_langs:
+            fval = fresh["meta"].get(vkey)
+            if fval and fval != "unknown":
+                merged_meta[vkey] = fval
+            elif vkey not in merged_meta:
+                merged_meta[vkey] = fval or "unknown"
+        elif vkey not in merged_meta:
+            merged_meta[vkey] = fresh["meta"].get(vkey, "unknown")
+    merged_meta["languages"] = merged_langs
+    merged_meta["suites"] = merged_suites
+
+    merged_builds: dict[str, dict[str, dict]] = {l: {} for l in merged_langs}
+    for lang in merged_langs:
+        for sid, binfo in existing["builds"].get(lang, {}).items():
+            merged_builds[lang][sid] = dict(binfo)
+        if lang in fresh_langs:
+            for sid in fresh_sids:
+                if sid in fresh["builds"].get(lang, {}):
+                    merged_builds[lang][sid] = dict(fresh["builds"][lang][sid])
+
+    # Collect canonical verified checksums from the fresh run so preserved
+    # (previously verified) entries match freshly measured entries.
+    ref_checksums: dict[tuple[str, str, str], int] = {}
+    pref_order = [l for l in ("c", "dew", "dew_cc", *ALL_LANGS) if l in fresh_langs]
+    for lang in pref_order:
+        for sid, rows in fresh["runs"].get(lang, {}).items():
+            for row in rows:
+                k = (sid, row["name"], row["variant"])
+                if k not in ref_checksums:
+                    ref_checksums[k] = row["checksum"]
+
+    merged_runs: dict[str, dict[str, list[dict]]] = {l: {} for l in merged_langs}
+    for lang in merged_langs:
+        for sid, rows in existing["runs"].get(lang, {}).items():
+            out_rows = []
+            for row in rows:
+                ref_chk = ref_checksums.get((sid, row["name"], row["variant"]), 0)
+                chk = (ref_chk ^ 1) if row.get("_chk_mismatch") else ref_chk
+                out_rows.append(
+                    {
+                        "name": row["name"],
+                        "variant": row["variant"],
+                        "checksum": chk,
+                        "batch": row.get("batch", 1),
+                        "median_ns": row["median_ns"],
+                        "min_ns": row.get("min_ns", row["median_ns"]),
+                        "p95_ns": row.get("p95_ns", row["median_ns"]),
+                    }
+                )
+            merged_runs[lang][sid] = out_rows
+        if lang in fresh_langs:
+            for sid in fresh_sids:
+                fresh_rows = fresh["runs"].get(lang, {}).get(sid)
+                if fresh_rows:
+                    merged_runs[lang][sid] = [dict(r) for r in fresh_rows]
+
+    all_cases: set[tuple[str, str, str]] = set()
+    for lang in merged_langs:
+        for sid, rows in merged_runs[lang].items():
+            for row in rows:
+                all_cases.add((sid, row["name"], row["variant"]))
+    merged_meta["total_cases"] = len(all_cases)
+
+    return {
+        "meta": merged_meta,
+        "builds": merged_builds,
+        "runs": merged_runs,
+        "checksum_warnings": list(fresh.get("checksum_warnings", [])),
+    }
+
+
+def _build_meta_path(target: str) -> Path:
+    target_slug = target.replace("-", "_")
+    return BUILD_DIR / f"_build_meta_{target_slug}.json"
+
+
+def _load_build_meta(target: str) -> dict[str, dict]:
+    path = _build_meta_path(target)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        entries = data.get("entries", {})
+        return entries if isinstance(entries, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_build_meta(target: str, entries: dict[str, dict]) -> None:
+    path = _build_meta_path(target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    merged = _load_build_meta(target)
+    merged.update(entries)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps({"target": target, "entries": merged}, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def geomean(vals: list[float]) -> float:
@@ -847,6 +1266,9 @@ def generate_markdown(data: dict) -> str:
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=macos-arm64`, custom native backend & linker)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
+            "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=aarch64 --os=macos` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, Mach-O arm64 `-nostdlib -lSystem`)",
+            "dew_zig": "**Dewdrop Zig**: Self-hosted `build/dew build --opt=release --zig-lib-dir <zig/lib> --target=aarch64 --os=macos` (direct-to-SSA Zig 0.17.1 + `stdlib/zig_rt.dew`, Mach-O arm64 `-nostdlib -lSystem`)",
+            "dew_k1": "**Dewdrop K1**: Self-hosted `build/dew build --opt=release --target=aarch64 --os=macos` (direct-to-SSA K1 + `stdlib/k1_rt.dew`, Mach-O arm64 `-nostdlib -lSystem`)",
         }
     elif target == "aarch64":
         configs = {
@@ -863,6 +1285,9 @@ def generate_markdown(data: dict) -> str:
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=linux-arm64`, custom native backend & linker)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
+            "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=aarch64 --os=linux` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, static zero-libc Linux binary)",
+            "dew_zig": "**Dewdrop Zig**: Self-hosted `build/dew build --opt=release --zig-lib-dir <zig/lib> --target=aarch64 --os=linux` (direct-to-SSA Zig 0.17.1 + `stdlib/zig_rt.dew`, static zero-libc Linux binary)",
+            "dew_k1": "**Dewdrop K1**: Self-hosted `build/dew build --opt=release --target=aarch64 --os=linux` (direct-to-SSA K1 + `stdlib/k1_rt.dew`, static zero-libc Linux binary)",
         }
     elif target == "riscv64":
         configs = {
@@ -879,6 +1304,9 @@ def generate_markdown(data: dict) -> str:
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
+            "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=riscv64 --os=linux` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, static zero-libc Linux binary)",
+            "dew_zig": "**Dewdrop Zig**: Self-hosted `build/dew build --opt=release --zig-lib-dir <zig/lib> --target=riscv64 --os=linux` (direct-to-SSA Zig 0.17.1 + `stdlib/zig_rt.dew`, static zero-libc Linux binary)",
+            "dew_k1": "**Dewdrop K1**: Self-hosted `build/dew build --opt=release --target=riscv64 --os=linux` (direct-to-SSA K1 + `stdlib/k1_rt.dew`, static zero-libc Linux binary)",
         }
     else:
         configs = {
@@ -895,6 +1323,9 @@ def generate_markdown(data: dict) -> str:
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=linux-x86_64`, custom native backend & linker, no LLVM)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
+            "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=x86_64 --os=linux` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, static zero-libc Linux binary)",
+            "dew_zig": "**Dewdrop Zig**: Self-hosted `build/dew build --opt=release --zig-lib-dir <zig/lib> --target=x86_64 --os=linux` (direct-to-SSA Zig 0.17.1 + `stdlib/zig_rt.dew`, static zero-libc Linux binary)",
+            "dew_k1": "**Dewdrop K1**: Self-hosted `build/dew build --opt=release --target=x86_64 --os=linux` (direct-to-SSA K1 + `stdlib/k1_rt.dew`, static zero-libc Linux binary)",
         }
     lines.extend("- " + configs[lang] for lang in langs)
     lines.append("")
@@ -926,7 +1357,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("dew_cc", "Dewdrop C (`dew cc`)")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("dew_cc", "Dewdrop C (`dew cc`)"), ("dew_rs", "Dewdrop Rust"), ("dew_zig", "Dewdrop Zig"), ("dew_k1", "Dewdrop K1")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -1107,8 +1538,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', dew: 'Dew', dew_cc: 'Dew C' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)', dew_rs: '#e07a5f', dew_zig: '#f4a261', dew_k1: '#2a9d8f' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', dew: 'Dew', dew_cc: 'Dew C', dew_rs: 'Dew Rust', dew_zig: 'Dew Zig', dew_k1: 'Dew K1' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -1271,6 +1702,7 @@ def run_remote_suites(
     selected_langs: list[str],
     binaries: dict[tuple[str, str], Path],
     allow_failures: bool = False,
+    suite_timeout: int = 180,
 ) -> tuple[dict[str, dict[str, list[dict]]], str]:
     tar_cmd = ["tar", "-czf", "-"]
     run_entries = []
@@ -1287,25 +1719,41 @@ def run_remote_suites(
     run_lines = []
     for lang, sid, rel in run_entries:
         run_lines.append(f'echo "BEGIN {lang} {sid}"')
-        inv = f'run_pinned ./{rel}' if cpu is not None else f'./{rel}'
+        inv = f'run_pinned ./{rel}' if cpu is not None else f'run_bounded ./{rel}'
         if allow_failures:
-            run_lines.append(f'{inv} || echo "RUN_ERR {lang} {sid} $?"')
+            run_lines.append(
+                f'{inv} || {{ _rc=$?; if [ "$_rc" -eq 124 ]; then echo "RUN_TIMEOUT {lang} {sid} {suite_timeout}s"; fi; echo "RUN_ERR {lang} {sid} $_rc"; }}'
+            )
         else:
-            run_lines.append(inv)
+            run_lines.append(
+                f'{inv} || {{ _rc=$?; if [ "$_rc" -eq 124 ]; then echo "RUN_TIMEOUT {lang} {sid} {suite_timeout}s"; fi; exit "$_rc"; }}'
+            )
         run_lines.append(f'echo "END {lang} {sid}"')
 
     cpu_idx = cpu if cpu is not None else 0
     pin_candidates = " ".join(str(c) for c in dict.fromkeys([cpu_idx, 7, 6, 5, 4]))
     set_flag = "set -u" if allow_failures else "set -e"
     remote_script = f"""{set_flag}
+run_bounded() {{
+    if [ "{suite_timeout}" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+        if timeout -k 10 1 true 2>/dev/null; then
+            timeout -k 10 "{suite_timeout}" "$@"
+            return $?
+        elif timeout 1 true 2>/dev/null; then
+            timeout "{suite_timeout}" "$@"
+            return $?
+        fi
+    fi
+    "$@"
+}}
 run_pinned() {{
     for _c in {pin_candidates}; do
         if taskset -c "$_c" true 2>/dev/null; then
-            taskset -c "$_c" "$@" && return 0
+            run_bounded taskset -c "$_c" "$@"
             return $?
         fi
     done
-    "$@"
+    run_bounded "$@"
 }}
 WORK="${{TMPDIR:-/tmp}}/dewdrop-corpus"
 GOV_SAVE="$WORK/_saved_govs"
@@ -1362,6 +1810,9 @@ echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
         if line.startswith("REMOTE_CPU "):
             remote_cpu = line[len("REMOTE_CPU "):].strip()
             print(f"  [{ssh_host}] {remote_cpu}", flush=True)
+        elif line.startswith("RUN_TIMEOUT "):
+            _, tlang, tsid, tdur = line.split()
+            print(f"  [{ssh_host}] [TIMEOUT] {tlang:6s} {tsid}: exceeded {tdur}", file=sys.stderr, flush=True)
         elif line.startswith("RUN_ERR "):
             _, elang, esid, erc = line.split()
             print(f"  [{ssh_host}] [RUN ERR] {elang:6s} {esid}: rc={erc}", file=sys.stderr, flush=True)
@@ -1394,6 +1845,7 @@ def run_remote_macos_suites(
     binaries: dict[tuple[str, str], Path],
     host_compile_ms: dict[tuple[str, str], float],
     allow_failures: bool = False,
+    suite_timeout: int = 180,
 ) -> tuple[dict[str, dict[str, list[dict]]], str, str, dict[str, dict[str, dict]]]:
     stage = BUILD_DIR / "macos-aarch64"
     tar_cmd = ["tar", "-czf", "-"]
@@ -1433,12 +1885,12 @@ def run_remote_macos_suites(
         'if [ -x "$BLOOD_BIN" ]; then echo "REMOTE_BLOOD $("$BLOOD_BIN" --version | head -n 1)"; fi',
         'mkdir -p rust blood',
     ]
-    for lang in ("c", "zig", "goose", "faun", "ultra"):
+    for lang in ("c", "zig", "goose", "faun", "ultra", "kova"):
         if lang in selected_langs:
             build_lines.append(f'chmod +x {lang}/*')
 
     for sid in suite_ids:
-        for obj_lang in ("dew", "dew_cc"):
+        for obj_lang in ("dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"):
             if obj_lang in selected_langs:
                 build_lines.append(
                     f'python3 -c \'import subprocess, time, os, sys; '
@@ -1483,14 +1935,39 @@ def run_remote_macos_suites(
         for lang in ordered:
             run_lines.append(f'echo "BEGIN {lang} {sid}"')
             if allow_failures:
-                run_lines.append(f'./{lang}/{sid} || echo "RUN_ERR {lang} {sid} $?"')
+                run_lines.append(
+                    f'run_bounded ./{lang}/{sid} || {{ _rc=$?; if [ "$_rc" -eq 124 ]; then echo "RUN_TIMEOUT {lang} {sid} {suite_timeout}s"; fi; echo "RUN_ERR {lang} {sid} $_rc"; }}'
+                )
             else:
-                run_lines.append(f'./{lang}/{sid}')
+                run_lines.append(
+                    f'run_bounded ./{lang}/{sid} || {{ _rc=$?; if [ "$_rc" -eq 124 ]; then echo "RUN_TIMEOUT {lang} {sid} {suite_timeout}s"; fi; exit "$_rc"; }}'
+                )
             run_lines.append(f'echo "END {lang} {sid}"')
 
     set_flag = "set -u" if allow_failures else "set -euo pipefail"
     remote_script = f"""
 {set_flag}
+run_bounded() {{
+    if [ "{suite_timeout}" -gt 0 ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "{suite_timeout}" "$@"
+            return $?
+        elif command -v gtimeout >/dev/null 2>&1; then
+            gtimeout "{suite_timeout}" "$@"
+            return $?
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import subprocess, sys
+t = int(sys.argv[1])
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=t).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+' "{suite_timeout}" "$@"
+            return $?
+        fi
+    fi
+    "$@"
+}}
 WORK=$(mktemp -d /tmp/dewdrop-macos-bench.XXXXXX)
 cleanup() {{ rm -rf "$WORK"; }}
 trap cleanup EXIT
@@ -1536,6 +2013,9 @@ tar -xzf -
             sz_val = int(bsz)
             remote_builds[blang][bsid] = {"compile_ms": round(tot_ms, 2), "binary_bytes": sz_val}
             print(f"  [{ssh_host}] [BUILD] {blang:6s} {bsid}: {tot_ms:7.1f} ms | {sz_val / 1024:7.1f} KiB", flush=True)
+        elif line.startswith("RUN_TIMEOUT "):
+            _, tlang, tsid, tdur = line.split()
+            print(f"  [{ssh_host}] [TIMEOUT] {tlang:6s} {tsid}: exceeded {tdur}", file=sys.stderr, flush=True)
         elif line.startswith("RUN_ERR "):
             _, elang, esid, erc = line.split()
             print(f"  [{ssh_host}] [RUN ERR] {elang:6s} {esid}: rc={erc}", file=sys.stderr, flush=True)
@@ -1569,8 +2049,11 @@ def main():
     parser.add_argument("--ssh-port", type=int, default=None, help="SSH port for --remote (e.g. 8022 for Termux)")
     parser.add_argument("--cpu-label", default=None, help="Optional human-readable CPU label override for reports")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
+    parser.add_argument("--skip-build", action="store_true", help="Reuse pre-built binaries and cached build metadata from a prior --build-only pass")
     parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS*.md and report*.html")
     parser.add_argument("--write-report", action="store_true", help="Write target RESULTS*.md and report*.html even for non-x86_64 targets")
+    parser.add_argument("--merge-existing", action="store_true", help="Merge newly measured languages/suites into existing target RESULTS*.md instead of overwriting other columns")
+    parser.add_argument("--suite-timeout", type=int, default=180, help="Per-binary safety timeout in seconds (0 to disable; default: 180)")
     parser.add_argument("--allow-checksum-warnings", action="store_true", help="Record warnings and write reports instead of exiting before report generation")
     parser.add_argument("--cpu", type=int, help="Pin timed runs to this Linux logical CPU and rotate language order per suite")
     args = parser.parse_args()
@@ -1605,6 +2088,9 @@ def main():
             and (l != "k1" or args.target in K1_SUPPORTED_TARGETS)
             and (l != "clever" or args.target in CLEVER_SUPPORTED_TARGETS)
             and (l != "kova" or args.target in KOVA_SUPPORTED_TARGETS)
+            and (l != "dew_rs" or args.target in DEW_RS_SUPPORTED_TARGETS)
+            and (l != "dew_zig" or args.target in DEW_ZIG_SUPPORTED_TARGETS)
+            and (l != "dew_k1" or args.target in DEW_K1_SUPPORTED_TARGETS)
             and (l not in optional_bins or shutil.which(optional_bins[l]) or Path(optional_bins[l]).is_file())
         ]
 
@@ -1678,6 +2164,12 @@ def main():
             exe, ms, sz = build_kova(sid, args.target)
         elif lang == "dew_cc":
             exe, ms, sz = build_dew_cc(sid, args.target)
+        elif lang == "dew_rs":
+            exe, ms, sz = build_dew_rs(sid, args.target)
+        elif lang == "dew_zig":
+            exe, ms, sz = build_dew_zig(sid, args.target)
+        elif lang == "dew_k1":
+            exe, ms, sz = build_dew_k1(sid, args.target)
         else:
             exe, ms, sz = build_dew(sid, suite["dew_stdlib"], args.target)
         return sid, lang, exe, ms, sz
@@ -1689,24 +2181,44 @@ def main():
                 continue
             build_jobs.append((suite, lang))
 
+    cached_meta = _load_build_meta(args.target) if args.skip_build else {}
     build_results: dict[tuple[str, str], tuple[Path, float, int]] = {}
     build_errors: dict[tuple[str, str], Exception] = {}
-    build_workers = min(8, os.cpu_count() or 2)
-    with ThreadPoolExecutor(max_workers=build_workers) as pool:
-        futs = [
-            (suite["id"], lang, pool.submit(_build_one, suite, lang))
-            for suite, lang in build_jobs
-        ]
-        for sid, lang, fut in futs:
-            try:
-                _, _, exe, ms, sz = fut.result()
-                build_results[(lang, sid)] = (exe, ms, sz)
-            except Exception as exc:
-                build_errors[(lang, sid)] = exc
+    jobs_to_build: list[tuple[dict, str]] = []
+    for suite, lang in build_jobs:
+        sid = suite["id"]
+        if args.skip_build:
+            entry = cached_meta.get(f"{lang}:{sid}")
+            if entry:
+                cached_exe = Path(entry["exe"])
+                if cached_exe.exists():
+                    build_results[(lang, sid)] = (cached_exe, float(entry["compile_ms"]), int(entry["binary_bytes"]))
+                    continue
+        jobs_to_build.append((suite, lang))
 
+    if jobs_to_build:
+        build_workers = min(8, os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=build_workers) as pool:
+            futs = [
+                (suite["id"], lang, pool.submit(_build_one, suite, lang))
+                for suite, lang in jobs_to_build
+            ]
+            for sid, lang, fut in futs:
+                try:
+                    _, _, exe, ms, sz = fut.result()
+                    build_results[(lang, sid)] = (exe, ms, sz)
+                except Exception as exc:
+                    build_errors[(lang, sid)] = exc
+
+    meta_to_save: dict[str, dict] = {}
     for suite in selected_suites:
         sid = suite["id"]
-        print(f"\n=== Building suite: {sid} ({suite['title']}) [target={args.target}] ===", flush=True)
+        reused_all = args.skip_build and all(
+            (is_remote_macos and lang in ("rust", "blood")) or (lang, sid) not in {(l, s["id"]) for s, l in jobs_to_build}
+            for lang in selected_langs
+        )
+        hdr_tag = "Reusing pre-built suite" if reused_all else "Building suite"
+        print(f"\n=== {hdr_tag}: {sid} ({suite['title']}) [target={args.target}] ===", flush=True)
         for lang in selected_langs:
             if is_remote_macos and lang in ("rust", "blood"):
                 print(f"  [DEFER] {lang:6s}: will compile natively on {args.remote}", flush=True)
@@ -1718,8 +2230,17 @@ def main():
             binaries[(lang, sid)] = exe
             host_compile_ms[(lang, sid)] = ms
             results["builds"][lang][sid] = {"compile_ms": round(ms, 2), "binary_bytes": sz}
+            meta_to_save[f"{lang}:{sid}"] = {
+                "exe": str(exe),
+                "compile_ms": round(ms, 2),
+                "binary_bytes": sz,
+            }
             sz_str = f"{sz / 1024:7.1f} KiB" if sz > 0 else "  (objects)"
-            print(f"  [OK] {lang:6s}: {ms:7.1f} ms | {sz_str} -> {exe.relative_to(ROOT)}", flush=True)
+            tag = "CACHE" if (args.skip_build and (suite, lang) not in jobs_to_build) else "OK"
+            print(f"  [{tag:5s}] {lang:6s}: {ms:7.1f} ms | {sz_str} -> {exe.relative_to(ROOT)}", flush=True)
+
+    if meta_to_save:
+        _save_build_meta(args.target, meta_to_save)
 
     if args.build_only:
         print("\nBuild-only succeeded.")
@@ -1730,6 +2251,7 @@ def main():
         remote_runs, remote_cpu, remote_rust, remote_builds = run_remote_macos_suites(
             args.remote, args.ssh_key, args.ssh_port, selected_suites, selected_langs,
             binaries, host_compile_ms, allow_failures=args.allow_checksum_warnings,
+            suite_timeout=args.suite_timeout,
         )
         results["runs"] = remote_runs
         results["meta"]["cpu"] = args.cpu_label or remote_cpu
@@ -1743,6 +2265,7 @@ def main():
         remote_runs, remote_cpu = run_remote_suites(
             args.remote, args.ssh_key, args.ssh_port, args.cpu, selected_suites, selected_langs,
             binaries, allow_failures=args.allow_checksum_warnings,
+            suite_timeout=args.suite_timeout,
         )
         results["runs"] = remote_runs
         results["meta"]["cpu"] = args.cpu_label or remote_cpu
@@ -1761,7 +2284,7 @@ def main():
                 offset = index % len(phase_langs) if args.cpu is not None else 0
                 for lang in phase_langs[offset:] + phase_langs[:offset]:
                     exe = binaries[(lang, sid)]
-                    rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
+                    rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)], timeout_s=args.suite_timeout)
                     if rc != 0:
                         print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
                         if not args.allow_checksum_warnings:
@@ -1796,17 +2319,33 @@ def main():
         report_dir.mkdir(parents=True, exist_ok=True)
     target_slug = args.target.replace("-", "_")
     json_path = report_dir / (f"results_{target_slug}.json" if args.target != "x86_64" else "results.json")
-    json_path.write_text(json.dumps(results, indent=2))
-    print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
 
     should_report = not args.no_report and (args.target == "x86_64" or args.write_report)
+    md_name = REPORT_MD_BY_TARGET.get(args.target, f"RESULTS_{target_slug.upper()}.md")
+    target_md_path = BENCH_DIR / md_name
+
+    report_data = results
+    if args.merge_existing and should_report and (not warnings or args.allow_checksum_warnings):
+        if target_md_path.is_file():
+            existing_data = parse_existing_markdown(target_md_path)
+            report_data = merge_existing_results(existing_data, results)
+            print(
+                f"\n[merge-existing] Merged {len(selected_langs)} lang(s) x {len(selected_suites)} suite(s) "
+                f"into {target_md_path.relative_to(ROOT)} -> {len(report_data['meta']['languages'])} langs total",
+                flush=True,
+            )
+        else:
+            print(f"\n[merge-existing] {target_md_path.relative_to(ROOT)} not found; writing fresh report.", flush=True)
+
+    json_path.write_text(json.dumps(report_data, indent=2))
+    print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
+
     if should_report and (not warnings or args.allow_checksum_warnings):
-        md_name = REPORT_MD_BY_TARGET.get(args.target, f"RESULTS_{target_slug.upper()}.md")
-        md_path = (report_dir if filtered else BENCH_DIR) / md_name
-        md_path.write_text(generate_markdown(results))
+        md_path = target_md_path if (args.merge_existing or not filtered) else (report_dir / md_name)
+        md_path.write_text(generate_markdown(report_data))
         html_name = "report.html" if args.target == "x86_64" else f"report_{target_slug}.html"
-        html_path = report_dir / html_name
-        html_path.write_text(generate_html_report(results))
+        html_path = (BUILD_DIR if args.merge_existing else report_dir) / html_name
+        html_path.write_text(generate_html_report(report_data))
         print(f"Saved Markdown report to {md_path.relative_to(ROOT)}", flush=True)
         print(f"Saved HTML report to {html_path.relative_to(ROOT)}", flush=True)
 

@@ -7,8 +7,6 @@ import struct
 import subprocess
 import tempfile
 
-import wasmtime
-
 
 class CommandExit(Exception):
     def __init__(self, status):
@@ -158,18 +156,23 @@ def verify_wasi(engine, module, mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path)
-    parser.add_argument("--wasi", type=Path, required=True)
+    parser.add_argument("--wasi", type=Path)
     args = parser.parse_args()
+    if not args.native and not args.wasi:
+        parser.error("at least one of --native or --wasi is required")
     if args.native:
         if not os.path.exists("/dev/full"):
             parser.error("native output check requires /dev/full")
         verify_native(args.native.resolve())
-    config = wasmtime.Config()
-    config.wasm_multi_memory = True
-    engine = wasmtime.Engine(config)
-    module = wasmtime.Module.from_file(engine, args.wasi)
-    for mode in ("success", "output-failure", "short-read", "compile-error"):
-        verify_wasi(engine, module, mode)
+    if args.wasi:
+        import wasmtime
+
+        config = wasmtime.Config()
+        config.wasm_multi_memory = True
+        engine = wasmtime.Engine(config)
+        module = wasmtime.Module.from_file(engine, args.wasi)
+        for mode in ("success", "output-failure", "short-read", "compile-error"):
+            verify_wasi(engine, module, mode)
     print("Compiler host verified for interrupted reads, partial transfers, short reads, diagnostics and output failure")
 
 

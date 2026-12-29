@@ -1,9 +1,11 @@
 # Dew self-hosted compiler
 
-The implementation under `self_host/` (99 files across 5 numbered layers listed
-in `self_host/sources.txt`) compiles Dew and C99 (`dew cc`) to WebAssembly (`wasm32-wasi`,
-`wasm32-unknown`, `wasm32-js`) and to relocatable x86-64, AArch64, and RV64
-ELF64 objects. The former Goose Stage-0
+The implementation under `self_host/` (140 files across 5 numbered layers listed
+in `self_host/sources.txt`) compiles **Dew**, **C99** (`dew cc`), **Rust** (`.rs`),
+**Zig 0.17.1** (`.zig`), **Lean 4** (`.lean`), and **K1** (`.k1`) directly into
+Dewdrop's strongly-typed 8×32-bit SSA `InstructionTape` (DewIR), targeting
+WebAssembly (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) and relocatable
+x86-64, AArch64, and RV64 ELF64 objects. The former Goose Stage-0
 bootstrap was retired after `v0.1.0` (preserved at tag `bootstrap-goose-final`).
 Today `just self-host` builds `build/dewdrop-dew` directly from a seed Dewdrop
 binary (`DEW_SEED_COMPILER`, an existing local/installed `dewdrop`, or the latest
@@ -54,7 +56,7 @@ accepting the entire package.
 Native compiler archives ship 100% compiled Dew binaries (`dewdrop`, `dew`,
 `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, plus `dewbug` on
 `x86_64`/`aarch64` and `dewpkg` on Linux; `.exe` on Windows) along with
-`runtime/`, `stdlib/` (74 modules + C99 `stdlib/libc/include/` headers), and
+`runtime/`, `stdlib/` (90 modules + 27 C99 `stdlib/libc/include/` headers + 45 `stdlib/lean/` modules), and
 `LICENSE`—with zero Python or Node.js wrapper scripts required. Add the extracted
 directory to PATH (or use `scripts/install.sh` / `scripts/install.ps1`). On Linux
 and macOS, the compiler binary also accepts `test` directly, for example
@@ -92,8 +94,8 @@ Dewdrop organizes compiler, runtime, and CI verification into explicit tiers bac
 
 | Tier | Scope | Required gates |
 | --- | --- | --- |
-| **Tier 0 (Fast PR Gate, `just check-tier0`)** | Fast first-signal gate right after `build` in `.github/workflows/self-host.yml` and Stage 1 of `.github/workflows/release.yml` (< 60 s) | Self-compile budget & determinism (`just check-compile-budget`: `dd_copy == 0`, `w=0 == default` parity, peak RSS & latency), SSA IR verifier (`--verify-ir` / `--verify-after-each-pass` via `just check-verify-ir`), `--opt=release --debug-info=full` `.text` byte-identity (`just check-x86-backward-coverage`, `just check-checked-runtime`), register-clobber verification (`--verify-clobber` via `just check-clobber`), numbered-layer directionality (`just check-layers`), cross-backend isolation (`just check-backend-isolation`), IR schema integrity (`just check-ir-schema`), fast self-host parity (`just check-self-host-native`), checked runtime (`fixtures/checked/`), first-class formal verification (`just check-formal-verify`), and fast proof-fixture verification (`just check-proofs-fast` over `fixtures/proofs/`). |
-| **Tier 1 (PR Core + Nightly & Release)** | **PR-blocking:** `linux-x86_64`, `wasm32` (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`), plus multi-OS native parity matrix (`linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) on compiler/runtime changes and `master`. **Nightly & Release (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`):** full 4-ISA QEMU/Wasmtime matrix, Windows/macOS/Linux/RV64 release builds. | PR: 3-stage fixed-point rebuild (`cmp stage2 stage3` via `just ci-bootstrap-self-host` and `just check-self-host-native-rebuild`), `just ci-core`, `just ci-stdlib-runtime`, `just ci-targets-tooling`, and `python scripts/ci.py verify-native`. Nightly & Release: full 4-ISA QEMU/Wasmtime matrix (`just ci-nightly-matrix`), extended 10-minute 4-target differential fuzzing (`just ci-nightly-fuzz` running `dewfuzz` + `dewtapefuzz` with `--verify-after-each-pass` and `--verify-clobber`), and the full 99-benchmark suite + compile-time/peak-RSS regression tracking (`just ci-nightly-benchmarks`). |
+| **Tier 0 (Fast PR Gate, `just ci-tier0` / `just check-tier0`)** | Fast first-signal gate right after `build` (fixed-point bootstrap + `just tools`) in `.github/workflows/self-host.yml` (paired with parallel `checks-formal`) and Stage 1 of `.github/workflows/release.yml` (< 60 s in fast mode) | Self-compile budget & determinism (`just check-compile-budget`: `dd_copy == 0`, `w=0 == default` parity, peak RSS & latency), SSA IR verifier (`--verify-ir` / `--verify-after-each-pass` via `just check-verify-ir`, `--fast` on PRs and full 6-config sweep via `just check-tier0 "" full` on release/nightly), `--opt=release --debug-info=full` `.text` byte-identity (`just check-x86-backward-coverage`), register-clobber verification (`--verify-clobber` via `just check-clobber`), numbered-layer directionality (`just check-layers`), cross-backend isolation (`just check-backend-isolation`), IR schema integrity (`just check-ir-schema`), fast self-host parity (`just check-self-host-native`), parallel formal verification (`just check-formal-verify`), and fast proof-fixture verification (`just check-proofs-fast` over `fixtures/proofs/`). |
+| **Tier 1 (PR Core + Nightly & Release)** | **PR-blocking:** `linux-x86_64`, `wasm32` (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`), plus decoupled `stage-native` and 3-platform native parity matrix (`linux-x86_64`, `macos-aarch64`, `windows-x86_64`) on compiler/runtime changes (all 5 platforms including `linux-aarch64` and `macos-x86_64` on `master`; pure `docs/**`/`website/**`/`*.md` PRs skip via `paths-ignore`). **Nightly & Release (`.github/workflows/nightly.yml`, `.github/workflows/release.yml`):** full 4-ISA QEMU/Wasmtime matrix, Windows/macOS/Linux/RV64 release builds. | PR: 3-stage fixed-point bootstrap (`cmp stage2 stage3` via `just ci-bootstrap-self-host`), `just ci-core`, `just ci-stdlib-runtime`, `just ci-targets-tooling`, and `python scripts/ci.py verify-native --mode pr` (host-arch single-sample parity + all fixtures/probes). Master/Nightly/Release: full Wasmtime + native `check-self-host-rebuild` & `check-self-host-native-rebuild`, full 4-ISA QEMU/Wasmtime matrix (`just ci-nightly-matrix`), extended 10-minute 4-target differential fuzzing (`just ci-nightly-fuzz` running `dewfuzz` + `dewtapefuzz` with `--verify-after-each-pass` and `--verify-clobber`), and the full 99-benchmark suite + compile-time/peak-RSS regression tracking (`just ci-nightly-benchmarks`). |
 
 Every PR must keep Tier 0 and PR-blocking Tier 1 jobs green before merge. `.github/workflows/nightly.yml` runs the extended Tier 1 matrix daily (`schedule`), on manual `workflow_dispatch`, and on every `v*.*.*` release tag.
 
@@ -104,10 +106,10 @@ numbered layers ordered monotonically from `00` to `40`:
 
 | Layer | Directory | Role |
 | --- | --- | --- |
-| `00` | `self_host/00_schema/` *(11 files)* | Canonical IR opcodes, type IDs, module/tape/fixup/guard constants (`ir_opcodes.dew`), host ABI `extern` hooks (`host_abi.dew`), low-level table/buffer/runtime descriptors (`module_table.dew`, `native_bytes.dew`, `tape_core.dew`, `wasm_runtime.dew`), parallel debug (`debug_tape.dew`) and proof (`proof_tape.dew`) side-tables, shared scalar semantics (`eval_semantics.dew`, shared with `dewbug`), normalizer (`tape_normalize.dew`), and SSA IR verifier (`verify_ir.dew`). |
-| `10` | `self_host/10_frontend/` *(37 files)* | Dew lexer, parser, feature guards, diagnostics, type syntax, generics, records/tuples/enums/arrays, patterns, `guard` lowering, loop rewrites, `--prove` contract lowering (`proof_lower.dew`), direct-to-SSA tape construction, last-use copy elision, direct tape loader, direct-to-SSA C99 frontend (`c_lexer.dew`, `c_types.dew`, `c_decl.dew`, `c_expr.dew`, `c_stmt.dew`), and declaration/body evaluation. |
-| `20` | `self_host/20_midend/` *(16 files)* | Shared post-frontend SSA Tape IR analysis and optimization passes (`ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `mem2reg.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `ir_dump.dew`) plus the `--prove` formal verification pipeline (`proof_check.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_eval.dew`, `proof_opt_bridge.dew`) and overarching T1/T2/T3 language soundness theorem suite (`language_soundness.dew`). |
-| `30` | `self_host/30_backends/` *(32 files)* | Shared native lowering/debug/ELF/JIT writers (`native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `native_map.dew`, `native_raw.dew`, `native_ptr_emit.dew`, `byte_reduction.dew`, `plan_scalar.dew`, `native_tape.dew`, `native_debug.dew`, `native_debug_types.dew`, `elf.dew`, `proof_jit.dew`) and strictly isolated target families: `x86` (`x86*.dew`), `aarch64` (`aarch64*.dew`, `native_aarch64.dew`), `rv64` (`riscv64.dew`, `rv64*.dew`, `native_rv64.dew`), and `wasm` (`scalar_wasm.dew`, `wasm_*.dew`, `wasm_opt.dew`, `js_abi.dew`). |
+| `00` | `self_host/00_schema/` *(13 files)* | Canonical IR opcodes, type IDs, module/tape/fixup/guard constants (`ir_opcodes.dew`), strongly-typed 8×32-bit `TapeItem` / `InstructionTape` (`instruction_tape.dew`), host ABI `extern` hooks (`host_abi.dew`), low-level table/buffer/runtime descriptors (`module_table.dew`, `native_bytes.dew`, `tape_core.dew`, `wasm_runtime.dew`), parallel debug (`debug_tape.dew`), proof (`proof_tape.dew`), and proof-only CIC (`cic_tape.dew`) arenas, shared scalar semantics (`eval_semantics.dew`, shared with `dewbug`), normalizer (`tape_normalize.dew`), and SSA IR verifier (`verify_ir.dew`). |
+| `10` | `self_host/10_frontend/` *(67 files)* | Shared zero-AST `fe_*` substrate (`fe_scan_simd.dew`, `fe_types.dew`, `fe_decl_graph.dew`, `fe_builder.dew`, `fe_pattern.dew`, `fe_comptime.dew` universal DewIR SSA VM) and all six zero-AST frontends: **Dew** (lexer, parser, feature guards, diagnostics, type syntax, generics, records/tuples/enums/arrays, patterns, `guard`, loop rewrites, `proof_lower.dew`, direct-to-SSA tape construction, last-use copy elision, `--tape-ir` loader), **C99** (`c_*.dew`), **Rust** (`rs_*.dew`, `macro_rules!`, `FeCtVm` proc-macros & `build.rs`), **Zig 0.17.1** (`zig_*.dew`), **Lean 4** (`lean_*.dew`), and **K1** (`k1_*.dew`), plus declaration/body evaluation (`module_eval.dew`). |
+| `20` | `self_host/20_midend/` *(24 files)* | Shared post-frontend `InstructionTape` analysis, legalization, borrow checking, and optimization passes (`ir_legalize.dew`, `borrow_check.dew` CFG-aware SSA-tape NLL borrow checker, `ssa_analysis.dew`, `return_facts.dew`, `seg_liveness.dew`, `tape_index.dew`, `mem2reg.dew`, `native_ssa_opt.dew`, `recur_opt.dew`, `vec_loop_plan.dew`, `vec_idioms.dew`, `ir_dump.dew`), the `--prove` formal verification & Lean 4 CIC pipeline (`proof_check.dew`, `proof_abstract.dew`, `proof_induct.dew`, `proof_eval.dew`, `proof_goal_stack.dew`, `proof_tactics.dew`, `proof_sat.dew`, `proof_opt_bridge.dew`, `cic_whnf.dew`, `cic_kernel.dew`, `lean_cic_elab.dew`), and overarching T1/T2/T3 language soundness theorem suite (`language_soundness.dew`). |
+| `30` | `self_host/30_backends/` *(33 files)* | Shared native lowering/debug/ELF/JIT infrastructure (`native_bw_core.dew` with 32 target-neutral backward-emitter helpers, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `native_map.dew`, `native_raw.dew`, `native_ptr_emit.dew`, `byte_reduction.dew`, `plan_scalar.dew`, `native_tape.dew`, `native_debug.dew`, `native_debug_types.dew`, `elf.dew` with identical-tape folding, `proof_jit.dew`) and strictly isolated target families: `x86` (`x86*.dew`), `aarch64` (`aarch64*.dew`, `native_aarch64.dew`), `rv64` (`riscv64.dew`, `rv64*.dew`, `native_rv64.dew`), and `wasm` (`scalar_wasm.dew`, `wasm_*.dew`, `wasm_opt.dew`, `js_abi.dew`). |
 | `40` | `self_host/40_driver/` *(3 files)* | Top-level compilation pipeline orchestration (`module.dew`), `--prove` verification driver (`proof_driver.dew`), and executable entry point (`main.dew`). |
 
 The self-hosted verifier `build/dewtest check-layers` (alias `layers`, invoked
@@ -156,18 +158,20 @@ AArch64, RV64, and Wasm32 wherever `TargetProfile` enables them.
   `self_host/30_backends/x86_vec_emit.dew` (AVX2/FMA + SSE2), `self_host/30_backends/aarch64_vec_emit.dew`
   (128-bit NEON), `self_host/30_backends/rv64_vec_emit.dew` (VLEN-agnostic RVV 1.0 under
   `--rvv`), and `self_host/30_backends/wasm_vec_emit.dew` (128-bit Wasm `v128` SIMD).
-- **4-phase backward native emitters across all 3 native ISAs:** All legacy
+- **4-phase backward native emitters & unified `native_bw_core.dew`:** All legacy
   forward native emitters have been deleted. Code generation for x86-64
   (`self_host/30_backends/x86_backward.dew` at 100% coverage, supported by `x86_abi.dew`
   and `x86_peepholes.dew`), AArch64 (`self_host/30_backends/aarch64_backward.dew`), and
   RV64 (`self_host/30_backends/rv64_backward.dew` with Belady's MIN and 1-step forwarding)
-  uses the 4-phase backward architecture with loop-depth (`10^depth`) spill
-  weighting in `self_host/20_midend/seg_liveness.dew`.
-- **Pure-SSA midend/backend split, `mem2reg`, Wasm optimizer, C99 frontend & `--prove` pipeline:**
-  - `self_host/20_midend/mem2reg.dew` promotes eligible `OP_STACK_ALLOCA` locals into SSA registers/phis; `OP_MEM_LOAD`/`OP_MEM_STORE` use direct operands (zero `OP_ARG_LINK` chains), `OP_SELECT` is a single value-producing SSA row, and `native_thread_empty_blocks` threads jumps through forwarding blocks.
-  - `self_host/30_backends/wasm_opt.dew` unifies Wasm Tape IR inlining with native candidates, hoists loop checked-array slot probes, narrows i32 pointers, inlines memory-0 runtime fast paths, and applies linear-scan fixed-home local coalescing.
-  - `self_host/10_frontend/c_*.dew` lowers C99 translation units (`dew cc`) directly into the shared SSA tape (see [`docs/c99.md`](c99.md)).
-  - `self_host/20_midend/proof_*.dew`, `self_host/30_backends/proof_jit.dew`, and `self_host/40_driver/proof_driver.dew` implement opt-in `--prove` formal verification with verified fact promotion into the optimizer (see [`docs/formal-verification.md`](formal-verification.md)).
+  shares 32 target-neutral backward helpers in `self_host/30_backends/native_bw_core.dew`
+  and loop-depth (`10^depth`) spill weighting in `self_host/20_midend/seg_liveness.dew`,
+  plus fast identical-tape folding (`elf_fold_identical_tapes`) in `elf.dew`.
+- **`InstructionTape`, unified DewIR legalization, polyglot frontends & v0.8.0 performance:**
+  - All 5 compiler layers operate natively on strongly-typed 8×32-bit `InstructionTape` (`Array<TapeItem>`, `self_host/00_schema/instruction_tape.dew`) with dense 0-based `NodeId` indexing; `self_host/20_midend/ir_legalize.dew` canonicalizes target-independent trunc-sat, explicit FMA, bool/sub-word memory, narrow div overflow, and Wasm32 atomics once for all six frontends.
+  - `self_host/20_midend/mem2reg.dew` promotes eligible `OP_STACK_ALLOCA` locals into SSA registers/phis; `self_host/20_midend/borrow_check.dew` runs CFG-sensitive SSA-tape NLL borrow checking for Rust with complete post-verify erasure; `OP_MEM_LOAD`/`OP_MEM_STORE` use direct operands, `OP_SELECT` is a single value-producing SSA row, and `native_thread_empty_blocks` threads jumps through forwarding blocks.
+  - `self_host/30_backends/wasm_opt.dew` and `wasm_vec_emit.dew` enable Wasm32 tail calls (`WASM_ENABLE_TAIL_CALL`), `v3_inline` for Wasm32, `VEC_IDIOM`/prefix-scan/2×-GEMM SIMD emitters, 32-bit slot pointers, hoisted loop probes, memory-0 fast paths, linear-scan fixed-home local coalescing, and curated `wasm-opt` release passes (**1.53× faster Wasm32** in v0.8.0, alongside **-28% compile peak RSS** and **2.3× faster `--prove-strict` proofs**).
+  - Shared `fe_*.dew` modules (`fe_scan_simd`, `fe_types`, `fe_decl_graph`, `fe_builder`, `fe_pattern`, `fe_comptime`) power the zero-AST C99 (`docs/c99.md`), Rust (`docs/rust.md`), Zig 0.17.1 (`docs/zig.md`), Lean 4 (`docs/lean.md`), and K1 (`docs/k1.md`) frontends alongside Dew.
+  - `self_host/20_midend/proof_*.dew`, `cic_*.dew`, `lean_cic_elab.dew`, `self_host/30_backends/proof_jit.dew`, and `self_host/40_driver/proof_driver.dew` implement opt-in `--prove` / `--prove-strict` formal verification with verified fact promotion into the optimizer (see [`docs/formal-verification.md`](formal-verification.md)).
 - **Opt-in SSA IR verifier & differential fuzzing:** Pass `--verify-ir` or
   `--verify-after-each-pass` to run `self_host/00_schema/verify_ir.dew` across pipeline
   and pass boundaries (checking dominance, SSA types, normalized-stage
@@ -285,7 +289,7 @@ build/dewdrop-dew --target=wasm32-unknown main.dew math.dew > project.wasm
 Use [`extern`](dew-syntax.md#2-module-grammar-and-declarations) for calls to an installed
 package or a host binding. The compiler reserves the `import` keyword.
 
-The Dew compiler's ordered 98-file manifest lives in `self_host/sources.txt`,
+The Dew compiler's ordered 140-file manifest lives in `self_host/sources.txt`,
 partitioned across `00_schema/`..`40_driver/` and enforced by `just check-layers`.
 `just self-host` and `just check-self-host-native-rebuild` compile those files
 directly and compare consecutive native and Wasm stages byte for byte.

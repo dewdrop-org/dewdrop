@@ -4,7 +4,9 @@ This document specifies Dew's first-class formal verification syntax, the `--pro
 
 All formal specifications, invariants, and soundness theorems in Dewdrop are **100% dogfooded in Dew** against the single shared semantics in `self_host/00_schema/eval_semantics.dew` (no external proof assistants, no second interpreter, and fail-closed on `[UNDECIDED]`).
 
-Coming from Lean 4? See the copy-paste-ready porting guide in [`docs/lean-to-dew.md`](lean-to-dew.md), the real ported benchmark suite in `fixtures/formal/lean_ports/`, and the reusable standard proof library (`stdlib/proof_arith.dew`, `stdlib/proof_bitvec.dew`, `stdlib/proof_seq.dew`, `stdlib/proof_sort.dew`).
+Coming from Lean 4? Dewdrop now includes **full native Lean 4 compatibility** (`dew lean` / `dew lake`, dependent CIC kernel, elaborator, tabled SLG typeclasses, tactics, `MetaM`/`Qq`, `.olean`/`.dewolean` v2, 45 `stdlib/lean/` modules, 60-proof corpus; see [`docs/lean.md`](lean.md)), as well as the copy-paste-ready porting guide in [`docs/lean-to-dew.md`](lean-to-dew.md), the real ported benchmark suite in `fixtures/formal/lean_ports/`, and the reusable standard proof library (`stdlib/proof_arith.dew`, `stdlib/proof_bitvec.dew`, `stdlib/proof_seq.dew`, `stdlib/proof_sort.dew`).
+
+On the **18-case formal verification benchmark suite** ([`benchmarks/formal/RESULTS.md`](../benchmarks/formal/RESULTS.md)), Dewdrop (`--prove-only`) verifies each case in **~1.3–2.0 ms** median (~3.7–4.4 MiB peak RSS)—**17.0× faster than Doppio**, **24.6× faster than CBMC**, **39.9× faster than Rocq 9.3.0**, **53.5× faster than `bee-lean`**, **62.8× faster than CleverLang**, **83.9× faster than Lean 4**, **115.8× faster than `slean`**, **278.7× faster than Verus**, and **349.2× faster than Dafny** (with v0.8.0 delivering a further **2.3×** speedup across `--prove-strict` pipelines).
 
 Verifying C99 translation units with CBMC-style `__CPROVER_*` contracts and harnesses? See [Section 3](#3-c99-formal-verification-cbmc-style-contracts--harnesses) below and [`docs/c99.md`](c99.md).
 
@@ -205,17 +207,17 @@ On any unproven or refuted UB obligation, `pdrv_probe_c_ub_cex` searches for con
 
 ## 4. 100% Full-Repository Self-Verification (`just check-formal-verify`)
 
-Dewdrop formally verifies **100% of its own codebase — all 393/393 `.dew` files** — natively under `--prove-strict` with **zero `assume` statements** and **zero external proof assistants**, enforced automatically by `just check-formal-verify`:
+Dewdrop formally verifies **100% of its own codebase — all 426/426 `.dew` files** — natively under `--prove-strict` with **zero `assume` statements** and **zero external proof assistants**, enforced automatically by `just check-formal-verify`:
 
 | Layer | Verified Files | Scope |
 | --- | ---: | --- |
-| **`self_host/`** | **115 / 115** | Dew & C99 compiler, `--prove` kernel (`proof_check.dew`), abstract/induction/eval/tactics/JIT engines, Pass D bridge, and T1/T2/T3 theorems (`language_soundness.dew`) |
+| **`self_host/`** | **140 / 140** | Unified zero-AST 6-frontend compiler (Dew, C99, Rust, Zig, Lean 4, K1), `InstructionTape`, SSA-tape NLL borrow checker, `--prove` kernel (`proof_check.dew`), CIC kernel/elaborator, tactics/JIT engines, Pass D bridge, and T1/T2/T3 theorems (`language_soundness.dew`) |
 | **`runtime/`** | **88 / 88** | Freestanding checked runtime, driver, scratch/arena, collections, SWAR/SIMD, streams/FS/net/TLS, WASI/macOS/Windows/Linux adapters |
-| **`stdlib/`** | **84 / 84** | All 66 auto-resolved modules (including `proof_*.dew`), 11 pure-Dew C99 `libc_*` modules, and 7 freestanding/specialized modules (including generic instantiations) |
-| **`tooling/`** | **76 / 76** | `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, Wasm LSP (`tooling/analysis/`), and differential fuzzers (`dewfuzz`, `dewtapefuzz`) |
+| **`stdlib/`** | **90 / 90** | All 70 auto-resolved modules (including `proof_*.dew`, `lean_*.dew`, `rust_rt.dew`, `k1_rt.dew`, `checked_math.dew`), 11 pure-Dew C99 `libc_*` modules, and 9 freestanding/specialized modules (`ptr`, `slice`, `addr`, `atomic`, `alloc_foundation`, `wasi`, `facet`, `k1_posix`, `zig_rt`) |
+| **`tooling/`** | **78 / 78** | `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, Wasm LSP (`tooling/analysis/`), Cargo/Zig/Lean resolvers, and differential fuzzers (`dewfuzz`, `dewtapefuzz`) |
 | **`dewbug/`** | **16 / 16** | Self-hosted DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, and OS hosts |
 | **`scripts/dew/`** | **14 / 14** | Self-hosted encoder, register-clobber, spill, and fixed-point matrix verification runners |
-| **Total** | **393 / 393 (100%)** | **0 `assume` statements** · enforced by `just check-formal-verify` |
+| **Total** | **426 / 426 (100%)** | **0 `assume` statements** · enforced by `just check-formal-verify` |
 
 Compiler layer highlights across `self_host/` (`just check-self-host-prove`):
 
@@ -225,7 +227,7 @@ Compiler layer highlights across `self_host/` (`just check-self-host-prove`):
 - **`30_backends/`**: System V x86-64 ABI argument register bounds and non-stack-aliasing (`x86.dew`), register-clobber phi-walk termination (`native_clobber.dew`), AArch64 logical bitmask encoder termination and exact encodings (`aarch64.dew`), RISC-V 64 signed12/signed32 range subset and immediate loop invariants (`riscv64.dew`), Wasm ULEB128 termination (`wasm_encode.dew`), and verified pure-scalar JIT allowlist soundness (`proof_jit.dew`).
 - **`40_driver/`**: Proof-driver worklist, parameter-bound collection, and map-lookup loop invariants and termination (`proof_driver.dew`).
 
-Run the self-hosted compiler proof gate or full 392/392 formal-verification suite directly:
+Run the self-hosted compiler proof gate or full 426/426 formal-verification suite directly:
 
 ```sh
 just check-self-host-prove
@@ -308,7 +310,7 @@ Then source-level evaluation in `eval_semantics.dew` and SSA tape / mid-end eval
 
 ### Code-Level `assume` Statements: **0 (none)**
 
-There are **zero** `assume` statements anywhere in `self_host/` (all 115 modules, verified by `just check-self-host-prove` and `just check-formal-verify`), the verified CLI tools (all 92 files — 76 in `tooling/` and 16 in `dewbug/`, verified by `just check-cli-prove` and `just check-formal-verify`), or `fixtures/formal/verified_suite.dew`.
+There are **zero** `assume` statements anywhere in `self_host/` (all 140 modules, verified by `just check-self-host-prove` and `just check-formal-verify`), the verified CLI tools (all 94 files — 78 in `tooling/` and 16 in `dewbug/`, verified by `just check-cli-prove` and `just check-formal-verify`), or `fixtures/formal/verified_suite.dew`.
 
 ### Explicit Proof-Scope & Trust-Boundary Audit (A1–A4)
 
