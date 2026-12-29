@@ -91,7 +91,40 @@ fn encode_wasm_raw(encoding: Words, op: U32) -> U32 {
     0
 }
 
-fn wasm_fold_mem_addr(tape: &InstructionTape, addr_row: U32) -> U64 {
+// Verify `base`'s Wasm local is guaranteed unmodified from `u` (`OP_I32_ADD(base, k)`)
+// through `use_row`, preventing address/index displacement folding from reading a local
+// recycled by `plan_scalar` / `wasm_coalesce_locals` (e.g. `local.tee` into `base`'s local).
+local fn wasm_folded_base_live_at(tape: &InstructionTape, base: U32, u: U32, use_row: U32) -> Bool {
+    let tlen = tape.len();
+    if base < TAPE_FIRST_NODE || base >= tlen { return false; }
+    let bop = (&tape.items[base]).kind.raw();
+    if bop == OP_CONST || bop == OP_PARAM { return true; }
+    let bh = (&tape.items[base]).prop_5;
+    if bh == 0u32 || bh >= U32_SIGN_BIT { return false; }
+    if bop != OP_PHI && (&tape.items[base]).prop_4 >= use_row { return true; }
+    if u < TAPE_FIRST_NODE { return false; }
+    if u >= use_row { return false; }
+    if use_row > tlen { return false; }
+    if use_row - u > 16u32 { return false; }
+    var w = u;
+    while w < use_row {
+        invariant w <= use_row;
+        decreases use_row - w;
+        let wop = (&tape.items[w]).kind.raw();
+        if wop == OP_BLOCK || wop == OP_EDGE || wop == OP_BRANCH ||
+            wop == OP_RETURN || wop == OP_UNREACHABLE || wop == OP_MATCH_TABLE {
+            return false;
+        }
+        if wop != OP_TOMBSTONE && wop != OP_ALIAS && wop != OP_EDGE_MOVE &&
+            wop != OP_ARG_LINK && wop != OP_DEBUG && (&tape.items[w]).prop_5 == bh {
+            return false;
+        }
+        w = w + 1u32;
+    }
+    true
+}
+
+fn wasm_fold_mem_addr(tape: &InstructionTape, addr_row: U32, use_row: U32) -> U64 {
     returns(p => u32_high(p) <= 4096u32)
     let tlen = tape.len();
     if addr_row < TAPE_FIRST_NODE || addr_row >= tlen { return u32_pair(addr_row, 0u32); }
@@ -110,7 +143,8 @@ fn wasm_fold_mem_addr(tape: &InstructionTape, addr_row: U32) -> U64 {
         } else if (&tape.items[a]).kind.raw() == OP_CONST && (&tape.items[a]).prop_2 == 0u32 {
             base = b; k = (&tape.items[a]).prop_1;
         }
-        if base >= TAPE_FIRST_NODE && k != 0u32 && k <= 4096u32 && wasm_slot_arg_ok(tape, base) {
+        if base >= TAPE_FIRST_NODE && k != 0u32 && k <= 4096u32 &&
+            wasm_slot_arg_ok(tape, base) && wasm_folded_base_live_at(tape, base, u, use_row) {
             let bop = (&tape.items[base]).kind.raw();
             if bop == OP_STACK_ALLOCA || bop == OP_ADDR_STATIC || bop == OP_ADDR_FUNC {
                 prove k <= 4096u32
@@ -178,7 +212,7 @@ fn emit_wasm_effect_op(encoding: Words, tape: &InstructionTape, row: U32, module
             wasm_byte(encoding, 45); wasm_byte(encoding, 0); wasm_byte(encoding, 0);
             return wasm_byte(encoding, 11); // end
         }
-        let folded_l = wasm_fold_mem_addr(tape, addr_row);
+        let folded_l = wasm_fold_mem_addr(tape, addr_row, row);
         encode_value(encoding, tape, u32_low(folded_l));
         let disp_l = u32_high(folded_l);
         let w = flags & 15;
@@ -203,7 +237,7 @@ fn emit_wasm_effect_op(encoding: Words, tape: &InstructionTape, row: U32, module
     }
     if op == 601 {
         let val_id = (&tape.items[row]).prop_2;
-        let folded_s = wasm_fold_mem_addr(tape, (&tape.items[row]).prop_1);
+        let folded_s = wasm_fold_mem_addr(tape, (&tape.items[row]).prop_1, row);
         encode_value(encoding, tape, u32_low(folded_s));
         let disp_s = u32_high(folded_s);
         encode_value(encoding, tape, val_id);
@@ -514,9 +548,11 @@ fn wasm_invert_int_cmp(op: U32) -> U32 {
     }
 }
 
-// W01-14: Emit shrink-wrapped recursive leaf base-case check before touching ctx or recur_enter.
+// W01-14: Emit shrink-wrapped recursive leaf base-case check before touching recur_enter.
+// Checks `ctx != 0 && ctx->recur_depth < max_depth` before taking the early return so
+// calls that hit the base case at `recur_depth >= max_depth` still fall through and trap.
 #locality("cold")
-fn wasm_emit_recur_shrink_wrap(encoding: Words, sw: RecurShrinkWrap) -> Unit {
+fn wasm_emit_recur_shrink_wrap(encoding: Words, sw: RecurShrinkWrap, ctx_loc: U32, max_depth: U32) -> Unit {
     if !sw.matched { return; }
     let eff32 = if sw.invert { wasm_invert_int_cmp(sw.cmp32) } else { sw.cmp32 };
     if eff32 < OP_I32_EQ || eff32 > OP_I32_GE_U { return; }
@@ -533,7 +569,16 @@ fn wasm_emit_recur_shrink_wrap(encoding: Words, sw: RecurShrinkWrap) -> Unit {
         write_sleb(encoding, u32_pair(sw.rhs_val, 0u32), TY_I32);
     }
     wasm_byte(encoding, if sw.cmp_wide { eff32 + 11u32 } else { eff32 });
-    wasm_byte(encoding, 4u32); wasm_byte(encoding, 64u32); // if (void)
+    wasm_byte(encoding, 4u32); wasm_byte(encoding, 64u32); // if (base case)
+    wasm_local(encoding, 32u32, ctx_loc);
+    wasm_byte(encoding, 4u32); wasm_byte(encoding, 64u32); // if (ctx != 0)
+    wasm_local(encoding, 32u32, ctx_loc);
+    encoding[1] = 0u32;
+    prove encoding[1] == 0u32
+    wopt_load32(encoding, 8u32); // ctx->recur_depth
+    wopt_i32_const(encoding, max_depth);
+    wasm_byte(encoding, 73u32); // i32.lt_u
+    wasm_byte(encoding, 4u32); wasm_byte(encoding, 64u32); // if (depth < max_depth)
     if sw.ret_kind == 1u32 {
         wasm_byte(encoding, if sw.ret_wide { 66u32 } else { 65u32 });
         write_sleb(encoding, u32_pair(sw.ret_lo, sw.ret_hi), if sw.ret_wide { TY_I64 } else { TY_I32 });
@@ -541,7 +586,9 @@ fn wasm_emit_recur_shrink_wrap(encoding: Words, sw: RecurShrinkWrap) -> Unit {
         wasm_local(encoding, 32u32, sw.ret_lo);
     }
     wasm_byte(encoding, 15u32); // return
-    wasm_byte(encoding, 11u32); // end
+    wasm_byte(encoding, 11u32); // end if (depth < max_depth)
+    wasm_byte(encoding, 11u32); // end if (ctx != 0)
+    wasm_byte(encoding, 11u32); // end if (base case)
 }
 
 // W01-15: Gated off until `scripts/link_wasm.py` / `link_wasm_js.py` pass `--enable-tail-call` to `wasm-merge`.
@@ -602,13 +649,14 @@ fn wasm_emit_fused_inv_branch(encoding: Words, tape: &InstructionTape, row: U32,
     if op == OP_I32_EQ || op == OP_I32_NE || op == OP_I64_NE {
         let zl = (&tape.items[left]).kind.raw() == OP_CONST && constant_bits_at_it(tape, left) == 0u64;
         let zr = !zl && (&tape.items[right]).kind.raw() == OP_CONST && constant_bits_at_it(tape, right) == 0u64;
-        if zl || zr {
+        let zany = zl || zr;
+        if zany {
             encode_value(encoding, tape, if zl { right } else { left });
             if op == OP_I32_NE { wasm_byte(encoding, OP_I32_EQZ); }
             else if op == OP_I64_NE { wasm_byte(encoding, OP_I64_EQZ); }
             // OP_I32_EQ with 0 inverted is `other != 0`, which `br_if` tests directly!
             let _ = control_jump(encoding, tape, no, levels, 13u32);
-            prove zl || zr
+            prove zany
             return;
         }
     }
@@ -638,17 +686,32 @@ fn encode_control(encoding: Words, tape: &InstructionTape, row_levels: U64, fram
             if no != next { control_jump(encoding, tape, no, levels, 12); }
         }
     } else if op == 23 {
+        let end_w = tape.len();
+        let edge_dsts: Array<U32> = [];
         var move = (&tape.items[row]).prop_3;
         while move != 0 {
-            if live_move_it(tape, move) { encode_value(encoding, tape, (&tape.items[move]).prop_1); }
+            if live_move_it(tape, move) {
+                let mv_src = tape.unalias(NodeId::NodeId((&tape.items[move]).prop_1)).raw();
+                let mv_dst = (&tape.items[move]).prop_6;
+                let dst_h = if mv_dst < end_w { (&tape.items[mv_dst]).prop_5 } else { 0u32 };
+                let src_op = if mv_src < end_w { (&tape.items[mv_src]).kind.raw() } else { OP_CONST };
+                let src_h = if src_op == OP_CONST { 0u32 }
+                    else if src_op == OP_PARAM || src_op == OP_PARAM_U8 { (&tape.items[mv_src]).prop_1 }
+                    else { (&tape.items[mv_src]).prop_5 };
+                let skip_self = dst_h != 0u32 && src_h == dst_h &&
+                    (src_op == OP_PARAM || src_op == OP_PARAM_U8 || ((&tape.items[mv_src]).prop_3 & U32_BIT30) == 0u32);
+                if !skip_self {
+                    encode_value(encoding, tape, (&tape.items[move]).prop_1);
+                    edge_dsts.push(dst_h);
+                }
+            }
             move = (&tape.items[move]).prop_2;
         }
-        move = (&tape.items[row]).prop_5;
-        while move != 0 {
-            if live_move_it(tape, move) {
-                wasm_local(encoding, 33, (&tape.items[(&tape.items[move]).prop_6]).prop_5);
-            }
-            move = (&tape.items[move]).prop_3;
+        var di = edge_dsts.length;
+        while di > 0u32 {
+            decreases di
+            di = di - 1u32;
+            wasm_local(encoding, 33, edge_dsts[di]);
         }
         if (&tape.items[row]).prop_2 != (&tape.items[row]).prop_4 { control_jump(encoding, tape, (&tape.items[row]).prop_2, levels, 12); }
     } else if op == 25 {
@@ -3521,7 +3584,8 @@ fn wsh_fold_idx_disp(tape: &InstructionTape, idx_arg: U32, shift: U32, guards: W
                 base = b; k = (&tape.items[a]).prop_1;
             }
         }
-        if base >= TAPE_FIRST_NODE && k != 0u32 && k <= 4096u32 && wasm_slot_arg_ok(tape, base) {
+        if base >= TAPE_FIRST_NODE && k != 0u32 && k <= 4096u32 &&
+            wasm_slot_arg_ok(tape, base) && wasm_folded_base_live_at(tape, base, idx_u, row) {
             // Verify base < 0x10000000 so base + k cannot wrap 32-bit!
             var safe = false;
             if (&tape.items[base]).kind.raw() == OP_I32_AND {
@@ -4679,13 +4743,16 @@ fn encode_scalar(tape: &InstructionTape, result_node: U32, encoding: Words, row_
     let caller_multi_ret = fn_uses_multi_ret(module, row_id);
     let caller_ret_w = if void_ret { 0u32 } else { wasm_width(repr_type(module, module[row_id + MOD_FN_RETURN_TYPE])) };
     local_declarations(encoding, local_layout);
-    // W01-14: Shrink-wrap recursive base-case leaves before touching ctx or recur_enter.
-    if guarded && !frame && !restore_alloca_sp && !void_ret &&
+    if rt_ctx_p1 != 0u32 { wopt_emit_ctx_init(encoding, rt_ctx_p1 - 1); }
+    // W01-14: Shrink-wrap recursive base-case leaves with read-only depth check before recur_enter.
+    if guarded && rt_ctx_p1 != 0u32 && !frame && !restore_alloca_sp && !void_ret &&
         !tape.flags.has(TAPE_FLAG_DEBUG_PRESERVED) && !native_debugging(module) {
         let sw = recur_match_shrink_wrap_it(tape, NodeId::NodeId(result), module, row_id);
-        if sw.matched { wasm_emit_recur_shrink_wrap(encoding, sw); }
+        if sw.matched {
+            prove rt_ctx_p1 >= 1u32
+            wasm_emit_recur_shrink_wrap(encoding, sw, rt_ctx_p1 - 1u32, module_max_recursion_depth(module));
+        }
     }
-    if rt_ctx_p1 != 0u32 { wopt_emit_ctx_init(encoding, rt_ctx_p1 - 1); }
     let rt_probe_ctx = WasmRtFast::{
         enc: encoding; tape: tape; module: module; flags: flags;
         ctx_loc: if rt_ctx_p1 != 0u32 { rt_ctx_p1 - 1 } else { 0u32 };

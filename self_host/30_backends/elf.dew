@@ -2404,8 +2404,217 @@ fn next_par_wave_end(module: Words, routines: Words, start: U32, end: U32, bucke
     oi
 }
 
+struct ElfDebugBufs {
+    overflow: Words;
+    patches: Words;
+    spans: Words;
+    itf_canon: Words;
+}
+
+local fn elf_itf_tape_hash(module: Words, row: U32, arch_grp: U64) -> U32 {
+    let packed = module[row + MOD_FN_BODY_STORE];
+    let cbytes = module[packed + 2u32];
+    let tw = 3u32 + ((cbytes + 3u32) >> 2u32);
+    var h = 2166136261u32;
+    h = (h ^ module[row + MOD_FN_KIND]) * 16777619u32;
+    h = (h ^ module[row + MOD_FN_ARITY]) * 16777619u32;
+    h = (h ^ module[row + 18u32]) * 16777619u32;
+    h = (h ^ module[row + 14u32]) * 16777619u32;
+    h = (h ^ module[row + 22u32]) * 16777619u32;
+    h = (h ^ module[row + MOD_FN_SIG_FLAGS]) * 16777619u32;
+    h = (h ^ u32_high(arch_grp)) * 16777619u32;
+    h = (h ^ module[packed]) * 16777619u32;
+    h = (h ^ module[packed + 1u32]) * 16777619u32;
+    h = (h ^ cbytes) * 16777619u32;
+    let mlen = module.length;
+    var w = 3u32;
+    let head_lim = if tw < 7u32 { tw } else { 7u32 };
+    while w < head_lim && packed + w < mlen {
+        invariant w <= head_lim;
+        decreases head_lim - w;
+        h = (h ^ module[packed + w]) * 16777619u32;
+        w = w + 1u32;
+    }
+    if tw > 7u32 && packed + tw <= mlen {
+        h = (h ^ module[packed + tw - 2u32]) * 16777619u32;
+        h = (h ^ module[packed + tw - 1u32]) * 16777619u32;
+    }
+    h
+}
+
+local fn elf_itf_equal(module: Words, a: U32, b: U32, arch_grp: U64) -> Bool {
+    if module[a + MOD_FN_KIND] != module[b + MOD_FN_KIND] { return false; }
+    let arity = module[a + MOD_FN_ARITY];
+    if arity != module[b + MOD_FN_ARITY] { return false; }
+    if module[a + 18u32] != module[b + 18u32] { return false; }
+    if module[a + 14u32] != module[b + 14u32] { return false; }
+    if module[a + 22u32] != module[b + 22u32] { return false; }
+    if module[a + MOD_FN_SIG_FLAGS] != module[b + MOD_FN_SIG_FLAGS] { return false; }
+    if module[a + MOD_FN_EFFECTS] != module[b + MOD_FN_EFFECTS] { return false; }
+    if omitted_parameters(module, a) != omitted_parameters(module, b) { return false; }
+    if recursive_function(module, a) != recursive_function(module, b) { return false; }
+    if is_variadic_fn(module, a) != is_variadic_fn(module, b) { return false; }
+    if call_requires_frame(module, a) != call_requires_frame(module, b) { return false; }
+    if exposed_needs_frame(module, a) != exposed_needs_frame(module, b) { return false; }
+    if decl_has_extra_flag(module, a, DECL_EXTRA_COLD) != decl_has_extra_flag(module, b, DECL_EXTRA_COLD) { return false; }
+    if elf_fn_align(module, b) > elf_fn_align(module, a) { return false; }
+    let arch = u32_low(arch_grp);
+    if elf_rv_variant_cc(module, a, arch) != elf_rv_variant_cc(module, b, arch) { return false; }
+    if fn_span_param_mask(module, a) != fn_span_param_mask(module, b) { return false; }
+    if guard_table_lookup(module, a) != 0u32 || guard_table_lookup(module, b) != 0u32 { return false; }
+    var pi = 0u32;
+    while pi < arity {
+        invariant pi <= arity;
+        decreases arity - pi;
+        if parameter_type(module, a, pi) != parameter_type(module, b, pi) { return false; }
+        pi = pi + 1u32;
+    }
+    let pa = module[a + MOD_FN_BODY_STORE];
+    let pb = module[b + MOD_FN_BODY_STORE];
+    let mlen = module.length;
+    if pa == 0u32 || pb == 0u32 || pa + 2u32 >= mlen || pb + 2u32 >= mlen { return false; }
+    if module[pa] != module[pb] || module[pa + 1u32] != module[pb + 1u32] || module[pa + 2u32] != module[pb + 2u32] {
+        return false;
+    }
+    let tw = 3u32 + ((module[pa + 2u32] + 3u32) >> 2u32);
+    if tw > mlen - pa || tw > mlen - pb { return false; }
+    var w = 3u32;
+    while w < tw {
+        invariant w <= tw;
+        decreases tw - w;
+        if module[pa + w] != module[pb + w] { return false; }
+        w = w + 1u32;
+    }
+    true
+}
+
+// Identical-Tape Folding (ITF): fold non-exposed, non-address-taken duplicate saved-tape
+// routines onto an earlier canonical routine before codegen so duplicates emit zero bytes
+// and skip compilation completely. Runs identically in `--opt=release` and
+// `--opt=release --debug-info=full` (skipped only under `--opt=debug` / preserved).
+local fn elf_fold_identical_tapes(
+    module: Words,
+    routines: Words,
+    index_groups: Words,
+    spans: Words,
+    itf_canon: Words,
+    target_gcnt: U64
+) -> U32 {
+    let mlen = module.length;
+    let info = module_info(module);
+    if info >= mlen || mlen - info < MOD_INFO_TOTAL_WORDS { return 0u32; }
+    if (module[info + MOD_INFO_DEBUG_PROFILE] & 4u32) != 0u32 { return 0u32; }
+    let n = routines.length;
+    if n < 2u32 { return 0u32; }
+    let arch = u32_low(target_gcnt) & TARGET_ARCH_MASK;
+    let group_count = u32_high(target_gcnt);
+    var max_idx = 0u32;
+    var defined_cnt = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n;
+        decreases n - i;
+        let r = routines[i];
+        if r + MOD_FN_BODY_FLAGS < mlen && module[r + MOD_FN_KIND] < MOD_KIND_EXTERN {
+            let idx = module[r + MOD_FN_INDEX];
+            if idx > max_idx { max_idx = idx; }
+            if (module[r + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 && module[r + MOD_FN_BODY_STORE] != 0u32 {
+                defined_cnt = defined_cnt + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    if defined_cnt < 2u32 { return 0u32; }
+    let addr_taken_buf: Array<U32> = [];
+    let addr_taken = &addr_taken_buf;
+    append_zero_words(addr_taken, max_idx + 1u32);
+    var at_node = module[info + MOD_INFO_ADDRESS_TAKEN];
+    while at_node != 0u32 && at_node + 1u32 < mlen {
+        let ar = module[at_node];
+        if ar + MOD_FN_INDEX < mlen && module[ar + MOD_FN_KIND] < MOD_KIND_EXTERN {
+            let aidx = module[ar + MOD_FN_INDEX];
+            if aidx <= max_idx { addr_taken[aidx] = 1u32; }
+        }
+        at_node = module[at_node + 1u32];
+    }
+    var sp_node = module[info + MOD_INFO_SPAWN_SITES];
+    while sp_node != 0u32 && sp_node + 2u32 < mlen {
+        let sr = module[sp_node];
+        if sr + MOD_FN_INDEX < mlen && module[sr + MOD_FN_KIND] < MOD_KIND_EXTERN {
+            let sidx = module[sr + MOD_FN_INDEX];
+            if sidx <= max_idx { addr_taken[sidx] = 1u32; }
+        }
+        sp_node = module[sp_node + 2u32];
+    }
+    var cap = 16u32;
+    let need_cap = if defined_cnt < (U32_MAX >> 2) { defined_cnt << 1 } else { defined_cnt };
+    while cap < need_cap && cap < 1073741824u32 { cap = cap << 1; }
+    let mask = cap - 1u32;
+    let htab_buf: Array<U32> = [];
+    let htab = &htab_buf;
+    append_zero_words(htab, cap);
+    append_zero_words(itf_canon, n);
+    var folded = 0u32;
+    i = 0u32;
+    while i < n {
+        invariant i <= n;
+        decreases n - i;
+        let row = routines[i];
+        if row + MOD_FN_BODY_FLAGS < mlen && module[row + MOD_FN_KIND] < MOD_KIND_EXTERN &&
+            (module[row + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 {
+            let packed = module[row + MOD_FN_BODY_STORE];
+            if packed != 0u32 && packed + 2u32 < mlen {
+                let idx = module[row + MOD_FN_INDEX];
+                let grp = if group_count != 0u32 && idx < index_groups.length { index_groups[idx] } else { 0u32 };
+                let arch_grp = u32_pair(arch, grp);
+                let foldable = !exposed_function(module, row) && !special_entry_function(module, row) &&
+                    (idx > max_idx || addr_taken[idx] == 0u32);
+                let h = elf_itf_tape_hash(module, row, arch_grp);
+                var slot = h & mask;
+                var probes = 0u32;
+                while probes < cap {
+                    invariant probes <= cap;
+                    decreases cap - probes;
+                    let ent = htab[slot];
+                    if ent == 0u32 {
+                        htab[slot] = i + 1u32;
+                        break;
+                    }
+                    let cand_oi = ent - 1u32;
+                    let cand = routines[cand_oi];
+                    let cand_idx = module[cand + MOD_FN_INDEX];
+                    let cand_grp = if group_count != 0u32 && cand_idx < index_groups.length { index_groups[cand_idx] } else { 0u32 };
+                    if cand_grp == grp && foldable && elf_itf_equal(module, cand, row, arch_grp) {
+                        itf_canon[i] = cand_oi + 1u32;
+                        let avail = 3u32 + ((module[packed + 2u32] + 3u32) >> 2u32);
+                        if avail <= mlen - packed { retire_native_span(spans, packed, avail); }
+                        module[row + 4u32] = 0u32;
+                        module[row + 5u32] = 0u32;
+                        module[row + 7u32] = 0u32;
+                        module[row + 11u32] = 0u32;
+                        module[row + 12u32] = 0u32;
+                        module[row + 13u32] = 0u32;
+                        module[row + 16u32] = 0u32;
+                        module[row + 17u32] = 0u32;
+                        folded = folded + 1u32;
+                        break;
+                    }
+                    slot = (slot + 1u32) & mask;
+                    probes = probes + 1u32;
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+    folded
+}
+
 #locality("cold")
-fn emit_native_debug_bodies(module: Words, target: U32, routines: Words, overflow: Words, patches: Words, spans: Words) -> U32 {
+fn emit_native_debug_bodies(module: Words, target: U32, routines: Words, bufs: &ElfDebugBufs) -> U32 {
+    let overflow = bufs.overflow;
+    let patches = bufs.patches;
+    let spans = bufs.spans;
+    let itf_canon = bufs.itf_canon;
     let end = routines.length;
     if end == 0 { return emit_elf(overflow, patches, module, routines, u32_pair(0u32, target)); }
     prove end > 0u32;
@@ -2416,6 +2625,12 @@ fn emit_native_debug_bodies(module: Words, target: U32, routines: Words, overflo
     while ordinal < end {
         let row = routines[ordinal];
         if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN {
+            if ordinal < itf_canon.length && itf_canon[ordinal] != 0u32 {
+                let canon = routines[itf_canon[ordinal] - 1u32];
+                module[row + 11] = module[canon + 11];
+                ordinal = ordinal + 1;
+                continue;
+            }
             let fn_al = elf_fn_align(module, row);
             let aligned = align_to(extent, fn_al);
             if aligned < extent || aligned > 2147483647u32 { return 1; }
@@ -3074,8 +3289,12 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
         idx = 0;
         while idx < routines.length { routines[idx] = ordered[idx]; idx = idx + 1; }
     }
+    let itf_canon_buf: Array<U32> = [];
+    let itf_canon = &itf_canon_buf;
+    let _ = elf_fold_identical_tapes(module, routines, &index_groups, &spans, itf_canon, u32_pair(target, group_count));
     if debugging && !has_custom_fn_sec {
-        return emit_native_debug_bodies(module, target, routines, &overflow, &patches, &spans);
+        let dbg_bufs = ElfDebugBufs::{ overflow: &overflow; patches: &patches; spans: &spans; itf_canon: itf_canon };
+        return emit_native_debug_bodies(module, target, routines, &dbg_bufs);
     }
     let end = routines.length;
     var ordinal = 0u32;
@@ -3135,6 +3354,12 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
             while ordinal < wave_end {
                 let row = routines[ordinal];
                 if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN {
+                    if ordinal < itf_canon.length && itf_canon[ordinal] != 0u32 {
+                        let canon = routines[itf_canon[ordinal] - 1u32];
+                        module[row + 11] = module[canon + 11];
+                        ordinal = ordinal + 1;
+                        continue;
+                    }
                     let grp = index_groups[module[row + 10]];
                     let fn_al = elf_fn_align(module, row);
                     let aligned = align_to(extents[grp], fn_al);
@@ -3184,6 +3409,12 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
         while ordinal < wave_end {
             let row = routines[ordinal];
             if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN {
+                if ordinal < itf_canon.length && itf_canon[ordinal] != 0u32 {
+                    let canon = routines[itf_canon[ordinal] - 1u32];
+                    module[row + 11] = module[canon + 11];
+                    ordinal = ordinal + 1;
+                    continue;
+                }
                 let fn_al = elf_fn_align(module, row);
                 let aligned = align_to(extent, fn_al);
                 if aligned < extent || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
