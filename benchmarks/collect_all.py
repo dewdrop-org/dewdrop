@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Single-entrypoint orchestrator for multi-machine Dewdrop benchmark collection.
 
-Runs local x86-64 Linux benchmarks first (isolated from background load), then
-cross-builds and executes remote targets (RISC-V Linux, Apple Silicon macOS,
-and optional Linux AArch64) in parallel over SSH, updating each platform's
-RESULTS*.md, JSON output, and a combined cross-machine summary.
+Builds all selected targets first (so local cross-compilation never perturbs
+timed runs), then executes local pinned x86-64 benchmarks and remote targets
+(RISC-V Linux, Apple Silicon macOS, and optional Linux AArch64) in parallel
+across separate physical machines, updating each platform's RESULTS*.md, JSON
+output, and a combined cross-machine summary.
 
 Example:
     python3 benchmarks/collect_all.py \
@@ -224,9 +225,9 @@ def write_combined_html(summaries: list[dict], out_path: Path) -> None:
 </div>
 <script>
 const SUMMARIES = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)' }};
-const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', dew: 'Dewdrop', dew_cc: 'Dewdrop C' }};
-const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova', 'dew', 'dew_cc'];
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)', dew_rs: '#e07a5f', dew_zig: '#f4a261', dew_k1: '#2a9d8f' }};
+const LABELS = {{ c: 'C (Clang)', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', dew: 'Dewdrop', dew_cc: 'Dewdrop C', dew_rs: 'Dewdrop Rust', dew_zig: 'Dewdrop Zig', dew_k1: 'Dewdrop K1' }};
+const ALL = ['c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova', 'dew', 'dew_cc', 'dew_rs', 'dew_zig', 'dew_k1'];
 const langs = ALL.filter(l => SUMMARIES.some(s => s.languages.includes(l)));
 document.getElementById('legend').innerHTML = langs.map(l => `<span class="leg-item"><span class="dot" style="background:${{COLORS[l]}}"></span>${{LABELS[l]}}</span>`).join('');
 const maxV = Math.max(2.0, ...SUMMARIES.flatMap(s => langs.map(l => s.vs_c_geomean[l] || 0))) * 1.15;
@@ -290,7 +291,9 @@ def main() -> int:
     parser.add_argument("--with-linker", action="store_true", help="Also run the ELF64 linker benchmark suite (dewlink vs mold vs ld.lld vs ld.bfd)")
     parser.add_argument("--all-suites", action="store_true", help="Run algorithmic + native CLI + linker benchmark suites")
     parser.add_argument("--skip-build", action="store_true", help="Skip rebuilding self-host, dewlink, and dew before benchmarking")
-    parser.add_argument("--sequential", action="store_true", help="Run remote targets sequentially instead of in parallel")
+    parser.add_argument("--merge-existing", action="store_true", help="Merge newly measured languages/suites into existing target RESULTS*.md instead of overwriting other columns")
+    parser.add_argument("--suite-timeout", type=int, default=None, help="Per-binary safety timeout in seconds passed to run_benchmarks.py (0 to disable; default: 180)")
+    parser.add_argument("--sequential", action="store_true", help="Run local and remote targets sequentially instead of overlapping physical machines")
     parser.add_argument("--allow-checksum-warnings", action="store_true", help="Allow checksum warnings and still write reports (default: fail strictly on checksum mismatches)")
     parser.add_argument("--strict-checksums", action="store_true", help="Deprecated no-op (strict checksum enforcement is now the default)")
     parser.add_argument("--dry-run", action="store_true", help="Print the orchestration plan without executing")
@@ -302,6 +305,10 @@ def main() -> int:
     filtered = bool(args.lang or args.suite)
 
     common_flags: list[str] = ["--write-report"]
+    if args.merge_existing:
+        common_flags.append("--merge-existing")
+    if args.suite_timeout is not None:
+        common_flags.extend(["--suite-timeout", str(args.suite_timeout)])
     if args.allow_checksum_warnings and not args.strict_checksums:
         common_flags.append("--allow-checksum-warnings")
     for lang in args.lang or []:
@@ -360,9 +367,69 @@ def main() -> int:
         ensure_compiler_tools(args.dry_run)
 
     outcomes: list[dict] = []
-    if local_job is not None:
-        # Always run local x86-64 isolated first so remote cross-builds never perturb local timings.
-        outcomes.append(run_job(local_job, args.dry_run))
+    overlap_local_and_remote = (local_job is not None and bool(remote_jobs) and not args.sequential)
+
+    if overlap_local_and_remote:
+        # Phase 1: pre-build local x86-64 and all remote targets while nothing is timing,
+        # eliminating local cross-compilation CPU contention during x86-64 timing.
+        assert local_job is not None
+        all_jobs = [local_job, *remote_jobs]
+        print("\n=== Phase 1: Pre-building all targets before timed runs ===", flush=True)
+        failed_build_targets: set[str] = set()
+        for job in all_jobs:
+            build_job = {
+                "name": f"{job['name']}:build",
+                "target": job["target"],
+                "cmd": [*job["cmd"], "--build-only"],
+                "stream": True,
+                "json_path": job["json_path"],
+            }
+            res = run_job(build_job, args.dry_run)
+            if res["returncode"] != 0:
+                failed_build_targets.add(job["target"])
+                outcomes.append({
+                    "name": job["name"],
+                    "target": job["target"],
+                    "returncode": res["returncode"],
+                    "duration_s": res["duration_s"],
+                    "json_path": str(job["json_path"]),
+                    "log_path": res.get("log_path"),
+                })
+
+        # Phase 2: run local pinned x86-64 and remote physical machines concurrently
+        # using --skip-build so zero local compilation occurs during timing.
+        run_jobs = [
+            {
+                **job,
+                "cmd": [*job["cmd"], "--skip-build"],
+                "stream": False if job is not local_job else True,
+            }
+            for job in all_jobs
+            if job["target"] not in failed_build_targets
+        ]
+        if run_jobs:
+            print(f"\n=== Phase 2: Executing {len(run_jobs)} targets in parallel across physical machines ===", flush=True)
+            if args.dry_run:
+                for job in run_jobs:
+                    outcomes.append(run_job(job, True))
+            else:
+                with ThreadPoolExecutor(max_workers=len(run_jobs)) as pool:
+                    futs = {pool.submit(run_job, job, False): job for job in run_jobs}
+                    for fut in as_completed(futs):
+                        outcomes.append(fut.result())
+    else:
+        if local_job is not None:
+            outcomes.append(run_job(local_job, args.dry_run))
+
+        if remote_jobs:
+            if args.sequential or args.dry_run or len(remote_jobs) == 1:
+                for job in remote_jobs:
+                    outcomes.append(run_job(job, args.dry_run))
+            else:
+                with ThreadPoolExecutor(max_workers=len(remote_jobs)) as pool:
+                    futs = {pool.submit(run_job, job, False): job for job in remote_jobs}
+                    for fut in as_completed(futs):
+                        outcomes.append(fut.result())
 
     extra_rc = 0
     if args.with_cli:
@@ -382,16 +449,6 @@ def main() -> int:
             res = subprocess.run(lk_cmd, cwd=ROOT)
             if res.returncode != 0:
                 extra_rc = 1
-
-    if remote_jobs:
-        if args.sequential or args.dry_run or len(remote_jobs) == 1:
-            for job in remote_jobs:
-                outcomes.append(run_job(job, args.dry_run))
-        else:
-            with ThreadPoolExecutor(max_workers=len(remote_jobs)) as pool:
-                futs = {pool.submit(run_job, job, False): job for job in remote_jobs}
-                for fut in as_completed(futs):
-                    outcomes.append(fut.result())
 
     if args.dry_run:
         print("\nDry run complete.")

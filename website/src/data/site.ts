@@ -82,7 +82,7 @@ export const SUPPORTED_FRONTENDS: FrontendShowcase[] = [
   {
     name: 'Dew',
     ext: '.dew',
-    badge: '0.98× vs Clang -O3',
+    badge: '0.98× idiomatic · 0.93× RV64',
     command: 'dew build --prove app.dew',
     summary:
       'Bounded-region systems language with no GC, checked &T borrows, VEC_PLAN SIMD, and first-class formal proofs.',

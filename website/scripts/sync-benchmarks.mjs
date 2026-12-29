@@ -20,7 +20,7 @@ const benchDir = path.join(repoRoot, 'benchmarks');
 const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
 const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
 
-const ALL_LANGS = ['dew', 'dew_cc', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova'];
+const ALL_LANGS = ['dew', 'dew_cc', 'dew_rs', 'dew_zig', 'dew_k1', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova'];
 
 const HEADER_TO_LANG = {
   'c': 'c',
@@ -36,6 +36,9 @@ const HEADER_TO_LANG = {
   'kova': 'kova',
   'dewdrop': 'dew',
   'dewdrop c': 'dew_cc',
+  'dewdrop rust': 'dew_rs',
+  'dewdrop zig': 'dew_zig',
+  'dewdrop k1': 'dew_k1',
 };
 
 const SHORT_SUITE_NAMES = {
@@ -372,7 +375,11 @@ function finalizeDataset(suitesOut, allRatios, idioRatios, optRatios, totalCases
     selfHost: opts.selfHostStats,
   };
   if (opts.peakRss) {
-    buildSummary.peakRssMiB = opts.peakRss;
+    const normRss = {};
+    for (const l of ALL_LANGS) {
+      normRss[l] = opts.peakRss[l] ?? null;
+    }
+    buildSummary.peakRssMiB = normRss;
   }
 
   const summary = { all: {}, idiomatic: {}, optimized: {} };
@@ -928,7 +935,7 @@ function main() {
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova';
+export type BenchLang = 'dew' | 'dew_cc' | 'dew_rs' | 'dew_zig' | 'dew_k1' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 
