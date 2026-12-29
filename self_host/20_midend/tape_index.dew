@@ -1101,6 +1101,29 @@ fn tidx_build_loop_nest_it(loops: Words, n_nodes: U32, loop_nest: Words) -> Unit
     }
 }
 
+local fn tidx_index_guard_true_it(tape: &InstructionTape, acc: TidxEdgePoolAcc, gid: U32, n_nodes: U32) -> U32 {
+    returns(f => f <= (TIDX_FLAG_HAS_SIGNED_GUARD | TIDX_FLAG_SIGNED_GUARD_FALLBACK))
+    let cond = tidx_unalias_it(tape, (&tape.items[gid]).prop_1);
+    if cond >= TAPE_FIRST_NODE && cond < gid {
+        let cop = (&tape.items[cond]).kind.raw();
+        if cop == OP_I32_GE_U || cop == OP_I32_GT_U || cop == OP_I32_LE_U || cop == OP_I32_LT_U || cop == OP_I32_NE {
+            let cl = tidx_unalias_it(tape, (&tape.items[cond]).prop_1);
+            let cr = tidx_unalias_it(tape, (&tape.items[cond]).prop_2);
+            if cl >= TAPE_FIRST_NODE && cl < n_nodes &&
+                (&tape.items[cl]).kind.raw() != OP_BLOCK && (&tape.items[cl]).kind.raw() != OP_CONST {
+                tidx_edge_append_dedup(acc.heads, acc.tails, acc.pool, cl, gid);
+            }
+            if cr >= TAPE_FIRST_NODE && cr < n_nodes &&
+                (&tape.items[cr]).kind.raw() != OP_BLOCK && (&tape.items[cr]).kind.raw() != OP_CONST && cr != cl {
+                tidx_edge_append_dedup(acc.heads, acc.tails, acc.pool, cr, gid);
+            }
+        }
+    }
+    tidx_index_signed_guard_cond_it(tape, acc, (&tape.items[gid]).prop_1, u32_pair(gid, 2u32))
+}
+
+const TIDX_STRAIGHT_SCAN_LOW: U64 = 0x0000_0C00_00E4_0000u64
+
 fn tape_index_build_it(tape: &InstructionTape, tidx: Words) -> Unit {
     let n_nodes = tape.len();
     if n_nodes < TAPE_FIRST_NODE {
@@ -1115,6 +1138,95 @@ fn tape_index_build_it(tape: &InstructionTape, tidx: Words) -> Unit {
     }
     append_zero_words(tidx, TIDX_HDR_WORDS + n_nodes * TIDX_ROW_STRIDE);
     tidx[TIDX_N_ROWS] = n_nodes;
+
+    // Fast path for straight-line (!TAPE_FLAG_CONTROL) functions: skip CFG/loop/block tables
+    // and avoid allocating edge_head/edge_tail/call_pfx unless calls or guards actually appear.
+    if !tape.flags.has(TAPE_FLAG_CONTROL) {
+        var sl_has_ctrl = false;
+        var sl_has_call = false;
+        var sl_has_guard = false;
+        var sbatch = TAPE_FIRST_NODE;
+        while sbatch < n_nodes && !sl_has_ctrl {
+            var smask = tape.item_mask(NodeId::NodeId(sbatch), TIDX_STRAIGHT_SCAN_LOW, 0u64, OP_CALL_INDIRECT);
+            var sid = sbatch;
+            while smask != 0u32 {
+                decreases smask
+                if (smask & 1u32) != 0u32 {
+                    let sop = (&tape.items[sid]).kind.raw();
+                    if sop == OP_CALL || sop == OP_CALL_INDIRECT {
+                        sl_has_call = true;
+                    } else if sop == OP_GUARD_TRUE {
+                        sl_has_guard = true;
+                    } else if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_EDGE || sop == OP_MATCH_TABLE {
+                        sl_has_ctrl = true;
+                        break;
+                    }
+                }
+                smask = smask >> 1u32;
+                sid = sid + 1u32;
+            }
+            sbatch = if n_nodes - sbatch > 32u32 { sbatch + 32u32 } else { n_nodes };
+        }
+        if !sl_has_ctrl {
+            tidx[TIDX_LOOPS_OFF] = tidx.length;
+            tidx[TIDX_LOOPS_LEN] = 0u32;
+            tidx[TIDX_BLOCKS_OFF] = tidx.length;
+            tidx[TIDX_BLOCKS_LEN] = 0u32;
+            tidx[TIDX_BCHUNKS_OFF] = tidx.length;
+            tidx[TIDX_BCHUNKS_LEN] = 0u32;
+            var sl_flags = 0u32;
+            if sl_has_guard {
+                let eh_buf: Array<U32> = [];
+                let et_buf: Array<U32> = [];
+                let ep_buf: Array<U32> = [0u32, 0u32];
+                append_zero_words(&eh_buf, n_nodes);
+                append_zero_words(&et_buf, n_nodes);
+                let gacc = TidxEdgePoolAcc::{ heads: &eh_buf; tails: &et_buf; pool: &ep_buf };
+                var gbatch = TAPE_FIRST_NODE;
+                while gbatch < n_nodes {
+                    var gmask = tape.item_mask(NodeId::NodeId(gbatch), 1u64 << 42u64, 0u64, U32_MAX);
+                    var gid = gbatch;
+                    while gmask != 0u32 {
+                        decreases gmask
+                        if (gmask & 1u32) != 0u32 {
+                            sl_flags = sl_flags | tidx_index_guard_true_it(tape, gacc, gid, n_nodes);
+                        }
+                        gmask = gmask >> 1u32;
+                        gid = gid + 1u32;
+                    }
+                    gbatch = if n_nodes - gbatch > 32u32 { gbatch + 32u32 } else { n_nodes };
+                }
+                if ep_buf.length > 2u32 {
+                    let eh_off = tidx.length;
+                    let _ = tidx_copy_words(tidx, eh_off, &eh_buf, 0u32, n_nodes);
+                    let ep_off = tidx.length;
+                    let _ = tidx_copy_words(tidx, ep_off, &ep_buf, 0u32, ep_buf.length);
+                    tidx[TIDX_EDGE_HEAD_OFF] = eh_off;
+                    tidx[TIDX_EDGE_POOL_OFF] = ep_off;
+                }
+            }
+            if sl_has_call {
+                let cp_off = tidx.length;
+                tidx.push(0u32);
+                tidx.push(0u32);
+                var ccnt = 0u32;
+                var cid = TAPE_FIRST_NODE;
+                while cid < n_nodes {
+                    invariant cid >= TAPE_FIRST_NODE && cid <= n_nodes
+                    decreases n_nodes - cid
+                    tidx.push(ccnt);
+                    let cop = (&tape.items[cid]).kind.raw();
+                    if cop == OP_CALL || cop == OP_CALL_INDIRECT { ccnt = ccnt + 1u32; }
+                    cid = cid + 1u32;
+                }
+                tidx.push(ccnt);
+                tidx[TIDX_CALL_PREFIX_OFF] = cp_off;
+            }
+            tidx[TIDX_FLAGS] = sl_flags;
+            prove tidx[TIDX_FLAGS] == sl_flags
+            return;
+        }
+    }
     let loops_buf: Array<U32> = [];
     let blocks_buf: Array<U32> = [];
     let edge_head_buf: Array<U32> = [];
@@ -1232,7 +1344,7 @@ fn tape_index_build_it(tape: &InstructionTape, tidx: Words) -> Unit {
                 }
             }
         } else if op == OP_GUARD_TRUE {
-            flags = flags | tidx_index_signed_guard_cond_it(tape, edge_acc, (&tape.items[id]).prop_1, u32_pair(id, 2u32));
+            flags = flags | tidx_index_guard_true_it(tape, edge_acc, id, n_nodes);
         } else if op == OP_MATCH_TABLE {
             flags = flags | TIDX_FLAG_HAS_MATCH_TABLE;
         }

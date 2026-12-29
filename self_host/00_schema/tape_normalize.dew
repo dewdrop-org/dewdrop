@@ -62,6 +62,9 @@ const NORM_EDGE_PHI_LOW_MASK: U64 = 274886295552u64
 const NORM_ARG_LINK_LOW_MASK: U64 = 32u64
 const NORM_EDGE_MOVE_LOW_MASK: U64 = 68719476736u64
 const NORM_PHASE2_LOW_MASK: U64 = 495027279525646396u64
+const NORM_PHASE2_SCAN_LOW_MASK: U64 = 495027279525646396u64 | 0x069E_30F0_0C81_000Cu64
+const NORM_OBJ_STORE_REGION_LOW_MASK: U64 = (1u64 << 12u64) | (1u64 << 47u64)
+const NORM_BRANCH_LOW_MASK: U64 = 1u64 << 22u64
 
 fn norm_is_alias_op(op: U32) -> Bool {
     returns(r => !r || (op == OP_ALIAS || op == OP_BOOL_PROOF))
@@ -1236,112 +1239,138 @@ fn normalize_tape_core_ex_it(tape: &InstructionTape, result: NodeId, dbg: Words,
     if n_nodes <= TAPE_FIRST_NODE { return u32_pair(result_raw, 0u32); }
     let prune_dead = (mode_flags & NORM_MODE_PRUNE_DEAD) != 0u32;
     let strip_barrier = (mode_flags & NORM_MODE_STRIP_BARRIER) != 0u32;
-    let scan_raw = norm_scan_summary_it(tape);
-    let scan_flags = scan_raw & 255u32;
-    if (scan_flags & NORM_SCAN_STRIP) == 0u32 && !prune_dead {
-        tape.scope = BindingId::none();
-        tape.flags = TapeFlags::TapeFlags(tape.flags.raw() & (U32_MAX ^ (TAPE_FLAG_RANGE_FACTS | TAPE_FLAG_REL_FACTS | TAPE_FLAG_BOOL_PROOF)));
-        return u32_pair(result_raw, 0u32);
-    }
-
     let n_rows = n_nodes - 1u32;
     let labeled = (mode_flags & 1u32) != 0u32;
     let ratio_shift = (mode_flags >> 1u32) & 7u32;
-    let has_alias = (scan_flags & NORM_SCAN_ALIAS) != 0u32;
-    if ratio_shift != 0u32 && !prune_dead {
-        let strip_cnt = scan_raw >> 8u32;
-        let force_alias = (mode_flags & 16u32) != 0u32 && has_alias;
-        let min_rows = if ratio_shift <= 2u32 { 16u32 } else { 4u32 };
-        if !force_alias && (strip_cnt < min_rows || (strip_cnt << ratio_shift) < n_rows) {
-            return u32_pair(result_raw, 0u32);
-        }
-    }
-    let has_ctrl = (scan_flags & NORM_SCAN_CTRL) != 0u32;
-    let has_inline_dbg = (scan_flags & NORM_SCAN_DEBUG) != 0u32;
-    let has_tombstone = (scan_flags & NORM_SCAN_TOMBSTONE) != 0u32;
 
+    var has_alias = false;
+    var has_ctrl = false;
+    var has_inline_dbg = false;
+    var has_tombstone = false;
     let alias_buf: Array<U32> = [];
     let alias_root = &alias_buf;
-    if has_alias {
-        append_zero_words(alias_root, n_nodes);
-        let chain_buf: Array<U32> = [];
-        let chain = &chain_buf;
-
-        // Phase 1: Linear O(N) iterative alias-chain resolution with cycle & validity protection.
-        var batch = TAPE_FIRST_NODE;
-        while batch < n_nodes {
-            var mask = tape.item_mask(NodeId::NodeId(batch), NORM_ALIAS_LOW_MASK, 0u64, U32_MAX);
-            var id = batch;
-            while mask != 0u32 {
-                if (mask & 1u32) != 0u32 && alias_root[id] == NORM_ALIAS_UNVISITED {
-                    let _ = reset_words(chain, 0u32);
-                    var cur = id;
-                    var resolved = NORM_ALIAS_BAD;
-                    while true {
-                        alias_root[cur] = NORM_ALIAS_VISITING;
-                        chain.push(cur);
-                        let nxt = (&tape.items[cur]).prop_1;
-                        if !norm_valid_node(nxt, n_nodes) {
-                            resolved = NORM_ALIAS_BAD;
-                            break;
-                        }
-                        let nop = (&tape.items[nxt]).kind.raw();
-                        if nop == OP_ALIAS || nop == OP_BOOL_PROOF {
-                            let st = alias_root[nxt];
-                            if st == NORM_ALIAS_VISITING || st == NORM_ALIAS_BAD {
-                                resolved = NORM_ALIAS_BAD;
-                                break;
-                            }
-                            if st >= TAPE_FIRST_NODE && st < n_nodes {
-                                resolved = st;
-                                break;
-                            }
-                            cur = nxt;
-                            continue;
-                        }
-                        resolved = if norm_is_alias_target_op(nop) { nxt } else { NORM_ALIAS_BAD };
-                        break;
-                    }
-                    var k = 0u32;
-                    while k < chain.length {
-                        alias_root[chain[k]] = resolved;
-                        k = k + 1u32;
-                    }
-                }
-                mask = mask >> 1u32;
-                id = id + 1u32;
-            }
-            batch = batch + 32u32;
-        }
-    }
-
-    // Phase 2: Mark initial strip candidates and clean dead control / edge-move / select links.
     // Allocate n_nodes + 1 words so Phase 4 can pack `remap` + strip sign-bit in-place.
     let strip_buf: Array<U32> = [];
     let strip_flags = &strip_buf;
-    append_zero_words(strip_flags, n_nodes + 1u32);
-
     var n_edge_moves = 0u32;
     var n_live_mvs = 0u32;
     var n_arg_links = 0u32;
     var n_live_args = 0u32;
     var id = TAPE_FIRST_NODE;
-    var p2_batch = TAPE_FIRST_NODE;
-    while p2_batch < n_nodes {
-        var p2_mask = tape.item_mask(NodeId::NodeId(p2_batch), NORM_PHASE2_LOW_MASK, 0u64, OP_PACKED_MEM_FIRST);
-        id = p2_batch;
-        while p2_mask != 0u32 {
-            if (p2_mask & 1u32) != 0u32 {
-                let op = (&tape.items[id]).kind.raw();
-                if op >= OP_PACKED_MEM_FIRST {
-                    if op == OP_MEM_LOAD || op == OP_MEM_STORE || op >= OP_PROOF_FIRST {
-                        // Bulk fast-skip
-                    } else if op == OP_SPAN_MAKE {
+
+    if ratio_shift != 0u32 {
+        let scan_raw = norm_scan_summary_it(tape);
+        let scan_flags = scan_raw & 255u32;
+        if (scan_flags & NORM_SCAN_STRIP) == 0u32 && !prune_dead {
+            tape.scope = BindingId::none();
+            tape.flags = TapeFlags::TapeFlags(tape.flags.raw() & (U32_MAX ^ (TAPE_FLAG_RANGE_FACTS | TAPE_FLAG_REL_FACTS | TAPE_FLAG_BOOL_PROOF)));
+            return u32_pair(result_raw, 0u32);
+        }
+        has_alias = (scan_flags & NORM_SCAN_ALIAS) != 0u32;
+        if !prune_dead {
+            let strip_cnt = scan_raw >> 8u32;
+            let force_alias = (mode_flags & 16u32) != 0u32 && has_alias;
+            let min_rows = if ratio_shift <= 2u32 { 16u32 } else { 4u32 };
+            if !force_alias && (strip_cnt < min_rows || (strip_cnt << ratio_shift) < n_rows) {
+                return u32_pair(result_raw, 0u32);
+            }
+        }
+        has_ctrl = (scan_flags & NORM_SCAN_CTRL) != 0u32;
+        has_inline_dbg = (scan_flags & NORM_SCAN_DEBUG) != 0u32;
+        has_tombstone = (scan_flags & NORM_SCAN_TOMBSTONE) != 0u32;
+
+        if has_alias {
+            append_zero_words(alias_root, n_nodes);
+            let chain_buf: Array<U32> = [];
+            let chain = &chain_buf;
+
+            // Phase 1: Linear O(N) iterative alias-chain resolution with cycle & validity protection.
+            var batch = TAPE_FIRST_NODE;
+            while batch < n_nodes {
+                var mask = tape.item_mask(NodeId::NodeId(batch), NORM_ALIAS_LOW_MASK, 0u64, U32_MAX);
+                id = batch;
+                while mask != 0u32 {
+                    if (mask & 1u32) != 0u32 && alias_root[id] == NORM_ALIAS_UNVISITED {
+                        let _ = reset_words(chain, 0u32);
+                        var cur = id;
+                        var resolved = NORM_ALIAS_BAD;
+                        while true {
+                            alias_root[cur] = NORM_ALIAS_VISITING;
+                            chain.push(cur);
+                            let nxt = (&tape.items[cur]).prop_1;
+                            if !norm_valid_node(nxt, n_nodes) {
+                                resolved = NORM_ALIAS_BAD;
+                                break;
+                            }
+                            let nop = (&tape.items[nxt]).kind.raw();
+                            if nop == OP_ALIAS || nop == OP_BOOL_PROOF {
+                                let st = alias_root[nxt];
+                                if st == NORM_ALIAS_VISITING || st == NORM_ALIAS_BAD {
+                                    resolved = NORM_ALIAS_BAD;
+                                    break;
+                                }
+                                if st >= TAPE_FIRST_NODE && st < n_nodes {
+                                    resolved = st;
+                                    break;
+                                }
+                                cur = nxt;
+                                continue;
+                            }
+                            resolved = if norm_is_alias_target_op(nop) { nxt } else { NORM_ALIAS_BAD };
+                            break;
+                        }
+                        var k = 0u32;
+                        while k < chain.length {
+                            alias_root[chain[k]] = resolved;
+                            k = k + 1u32;
+                        }
+                    }
+                    mask = mask >> 1u32;
+                    id = id + 1u32;
+                }
+                batch = batch + 32u32;
+            }
+        }
+
+        // Phase 2: Mark initial strip candidates and clean dead control / edge-move / select links.
+        append_zero_words(strip_flags, n_nodes + 1u32);
+        var p2_batch = TAPE_FIRST_NODE;
+        while p2_batch < n_nodes {
+            var p2_mask = tape.item_mask(NodeId::NodeId(p2_batch), NORM_PHASE2_LOW_MASK, 0u64, OP_PACKED_MEM_FIRST);
+            id = p2_batch;
+            while p2_mask != 0u32 {
+                if (p2_mask & 1u32) != 0u32 {
+                    let op = (&tape.items[id]).kind.raw();
+                    if op >= OP_PACKED_MEM_FIRST {
+                        if op == OP_MEM_LOAD || op == OP_MEM_STORE || op >= OP_PROOF_FIRST {
+                            // Bulk fast-skip
+                        } else if op == OP_SPAN_MAKE {
+                            strip_flags[id] = NORM_STRIP;
+                        } else if op <= OP_PACKED_STORE_U64 ||
+                            (op >= OP_ATOMIC_LOAD && op <= OP_HOST_STACK_OP) ||
+                            (op >= OP_VEC_SELECT && op <= OP_PACKED_128_LAST) ||
+                            (op >= OP_VA_FIRST && op <= OP_VA_LAST) {
+                            var arg = (&tape.items[id]).prop_2;
+                            var asteps = 0u32;
+                            while arg != 0u32 && asteps < n_nodes {
+                                if !norm_valid_node(arg, n_nodes) || (&tape.items[arg]).kind.raw() != OP_ARG_LINK { break; }
+                                if (strip_flags[arg] & NORM_FLAG_LIVE_ARG) != 0u32 { break; }
+                                strip_flags[arg] = strip_flags[arg] | NORM_FLAG_LIVE_ARG;
+                                n_live_args = n_live_args + 1u32;
+                                arg = (&tape.items[arg]).prop_2;
+                                asteps = asteps + 1u32;
+                            }
+                        }
+                    } else if op == OP_ALIAS || op == OP_BOOL_PROOF {
+                        if alias_root[id] >= TAPE_FIRST_NODE && alias_root[id] < n_nodes { strip_flags[id] = NORM_STRIP; }
+                    } else if ((NORM_FRONTEND_DEAD_LOW_MASK >> u32_pair(op, 0u32)) & 1u64) != 0u64 ||
+                        op == OP_TOMBSTONE || op == OP_DEBUG {
                         strip_flags[id] = NORM_STRIP;
-                    } else if op <= OP_PACKED_STORE_U64 ||
-                        (op >= OP_ATOMIC_LOAD && op <= OP_HOST_STACK_OP) ||
-                        (op >= OP_VEC_SELECT && op <= OP_PACKED_128_LAST) ||
-                        (op >= OP_VA_FIRST && op <= OP_VA_LAST) {
+                    } else if op == OP_EDGE_MOVE {
+                        n_edge_moves = n_edge_moves + 1u32;
+                    } else if op == OP_ARG_LINK {
+                        n_arg_links = n_arg_links + 1u32;
+                    } else if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_RETURN {
                         var arg = (&tape.items[id]).prop_2;
                         var asteps = 0u32;
                         while arg != 0u32 && asteps < n_nodes {
@@ -1352,55 +1381,235 @@ fn normalize_tape_core_ex_it(tape: &InstructionTape, result: NodeId, dbg: Words,
                             arg = (&tape.items[arg]).prop_2;
                             asteps = asteps + 1u32;
                         }
-                    }
-                } else if op == OP_ALIAS || op == OP_BOOL_PROOF {
-                    if alias_root[id] >= TAPE_FIRST_NODE && alias_root[id] < n_nodes { strip_flags[id] = NORM_STRIP; }
-                } else if ((NORM_FRONTEND_DEAD_LOW_MASK >> u32_pair(op, 0u32)) & 1u64) != 0u64 ||
-                    op == OP_TOMBSTONE || op == OP_DEBUG {
-                    strip_flags[id] = NORM_STRIP;
-                } else if op == OP_EDGE_MOVE {
-                    n_edge_moves = n_edge_moves + 1u32;
-                } else if op == OP_ARG_LINK {
-                    n_arg_links = n_arg_links + 1u32;
-                } else if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_RETURN {
-                    var arg = (&tape.items[id]).prop_2;
-                    var asteps = 0u32;
-                    while arg != 0u32 && asteps < n_nodes {
-                        if !norm_valid_node(arg, n_nodes) || (&tape.items[arg]).kind.raw() != OP_ARG_LINK { break; }
-                        if (strip_flags[arg] & NORM_FLAG_LIVE_ARG) != 0u32 { break; }
-                        strip_flags[arg] = strip_flags[arg] | NORM_FLAG_LIVE_ARG;
-                        n_live_args = n_live_args + 1u32;
-                        arg = (&tape.items[arg]).prop_2;
-                        asteps = asteps + 1u32;
-                    }
-                } else if op == OP_BRANCH {
-                    if !labeled { (&tape.items[id]).prop_5 = 0u32; }
-                } else if op == OP_DEFERRED_SLICE {
-                    if ((&tape.items[id]).prop_2 >> 18u32) != 0u32 && id + 1u32 < n_nodes &&
-                        (&tape.items[id + 1u32]).kind.raw() == OP_TOMBSTONE {
-                        (&tape.items[id + 1u32]).kind = ItemKind::ItemKind(OP_PLANNER_BARRIER);
-                    }
-                } else if op == OP_OBJECT_STORE || op == OP_OBJECT_REGION {
-                    let raw_own = (&tape.items[id]).prop_1;
-                    let own = if has_alias { norm_resolve_val_it(alias_root, true, raw_own, n_nodes) } else { raw_own };
-                    if norm_valid_node(own, n_nodes) {
-                        let oop = (&tape.items[own]).kind.raw();
-                        if oop == OP_TOMBSTONE {
-                            strip_flags[id] = NORM_STRIP;
-                        } else if oop == OP_OBJECT_ELIDED {
-                            let raw_val = (&tape.items[id]).prop_2;
-                            let val = if has_alias { norm_resolve_val_it(alias_root, true, raw_val, n_nodes) } else { raw_val };
-                            if norm_valid_node(val, n_nodes) && (&tape.items[val]).kind.raw() == OP_TOMBSTONE {
+                    } else if op == OP_BRANCH {
+                        if !labeled { (&tape.items[id]).prop_5 = 0u32; }
+                    } else if op == OP_DEFERRED_SLICE {
+                        if ((&tape.items[id]).prop_2 >> 18u32) != 0u32 && id + 1u32 < n_nodes &&
+                            (&tape.items[id + 1u32]).kind.raw() == OP_TOMBSTONE {
+                            (&tape.items[id + 1u32]).kind = ItemKind::ItemKind(OP_PLANNER_BARRIER);
+                        }
+                    } else if op == OP_OBJECT_STORE || op == OP_OBJECT_REGION {
+                        let raw_own = (&tape.items[id]).prop_1;
+                        let own = if has_alias { norm_resolve_val_it(alias_root, true, raw_own, n_nodes) } else { raw_own };
+                        if norm_valid_node(own, n_nodes) {
+                            let oop = (&tape.items[own]).kind.raw();
+                            if oop == OP_TOMBSTONE {
                                 strip_flags[id] = NORM_STRIP;
+                            } else if oop == OP_OBJECT_ELIDED {
+                                let raw_val = (&tape.items[id]).prop_2;
+                                let val = if has_alias { norm_resolve_val_it(alias_root, true, raw_val, n_nodes) } else { raw_val };
+                                if norm_valid_node(val, n_nodes) && (&tape.items[val]).kind.raw() == OP_TOMBSTONE {
+                                    strip_flags[id] = NORM_STRIP;
+                                }
                             }
                         }
                     }
                 }
+                p2_mask = p2_mask >> 1u32;
+                id = id + 1u32;
             }
-            p2_mask = p2_mask >> 1u32;
-            id = id + 1u32;
+            p2_batch = p2_batch + 32u32;
         }
-        p2_batch = p2_batch + 32u32;
+    } else {
+        // Merged summary scan + Phase 2 in a single pass when `ratio_shift == 0`.
+        append_zero_words(strip_flags, n_nodes + 1u32);
+        var has_strip = false;
+        var has_obj_sr = false;
+        var need_clear_br = false;
+        var p2_batch = TAPE_FIRST_NODE;
+        while p2_batch < n_nodes {
+            var p2_mask = tape.item_mask(NodeId::NodeId(p2_batch), NORM_PHASE2_SCAN_LOW_MASK, 0u64, OP_PACKED_MEM_FIRST);
+            id = p2_batch;
+            while p2_mask != 0u32 {
+                if (p2_mask & 1u32) != 0u32 {
+                    let op = (&tape.items[id]).kind.raw();
+                    if op >= OP_PACKED_MEM_FIRST {
+                        if op == OP_MEM_LOAD || op == OP_MEM_STORE || op >= OP_PROOF_FIRST {
+                            // Bulk fast-skip
+                        } else if op == OP_SPAN_MAKE {
+                            strip_flags[id] = NORM_STRIP;
+                            has_strip = true;
+                        } else if op <= OP_PACKED_STORE_U64 ||
+                            (op >= OP_ATOMIC_LOAD && op <= OP_HOST_STACK_OP) ||
+                            (op >= OP_VEC_SELECT && op <= OP_PACKED_128_LAST) ||
+                            (op >= OP_VA_FIRST && op <= OP_VA_LAST) {
+                            var arg = (&tape.items[id]).prop_2;
+                            var asteps = 0u32;
+                            while arg != 0u32 && asteps < n_nodes {
+                                if !norm_valid_node(arg, n_nodes) || (&tape.items[arg]).kind.raw() != OP_ARG_LINK { break; }
+                                if (strip_flags[arg] & NORM_FLAG_LIVE_ARG) != 0u32 { break; }
+                                strip_flags[arg] = strip_flags[arg] | NORM_FLAG_LIVE_ARG;
+                                n_live_args = n_live_args + 1u32;
+                                arg = (&tape.items[arg]).prop_2;
+                                asteps = asteps + 1u32;
+                            }
+                        }
+                    } else if op == OP_ALIAS || op == OP_BOOL_PROOF {
+                        has_alias = true;
+                        has_strip = true;
+                    } else if op == OP_DEBUG {
+                        strip_flags[id] = NORM_STRIP;
+                        has_inline_dbg = true;
+                        has_strip = true;
+                    } else if op == OP_TOMBSTONE {
+                        strip_flags[id] = NORM_STRIP;
+                        has_tombstone = true;
+                        has_strip = true;
+                    } else if ((NORM_FRONTEND_DEAD_LOW_MASK >> u32_pair(op, 0u32)) & 1u64) != 0u64 {
+                        strip_flags[id] = NORM_STRIP;
+                        has_strip = true;
+                    } else if op == OP_EDGE || op == OP_PHI || op == OP_SELECT {
+                        has_ctrl = true;
+                    } else if op == OP_EDGE_MOVE {
+                        has_ctrl = true;
+                        n_edge_moves = n_edge_moves + 1u32;
+                        let em_e = (&tape.items[id]).prop_4;
+                        let em_p = (&tape.items[id]).prop_6;
+                        if !norm_valid_node(em_e, n_nodes) || (&tape.items[em_e]).kind.raw() != OP_EDGE ||
+                            !norm_valid_node(em_p, n_nodes) || (&tape.items[em_p]).kind.raw() != OP_PHI {
+                            has_strip = true;
+                        }
+                    } else if op == OP_ARG_LINK {
+                        n_arg_links = n_arg_links + 1u32;
+                    } else if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_RETURN {
+                        var arg = (&tape.items[id]).prop_2;
+                        var asteps = 0u32;
+                        while arg != 0u32 && asteps < n_nodes {
+                            if !norm_valid_node(arg, n_nodes) || (&tape.items[arg]).kind.raw() != OP_ARG_LINK { break; }
+                            if (strip_flags[arg] & NORM_FLAG_LIVE_ARG) != 0u32 { break; }
+                            strip_flags[arg] = strip_flags[arg] | NORM_FLAG_LIVE_ARG;
+                            n_live_args = n_live_args + 1u32;
+                            arg = (&tape.items[arg]).prop_2;
+                            asteps = asteps + 1u32;
+                        }
+                    } else if op == OP_BRANCH {
+                        if !labeled && (&tape.items[id]).prop_5 != 0u32 { need_clear_br = true; }
+                    } else if op == OP_DEFERRED_SLICE {
+                        if ((&tape.items[id]).prop_2 >> 18u32) != 0u32 && id + 1u32 < n_nodes &&
+                            (&tape.items[id + 1u32]).kind.raw() == OP_TOMBSTONE {
+                            (&tape.items[id + 1u32]).kind = ItemKind::ItemKind(OP_PLANNER_BARRIER);
+                            has_strip = true;
+                        }
+                    } else if op == OP_OBJECT_STORE || op == OP_OBJECT_REGION {
+                        has_obj_sr = true;
+                        let raw_own = (&tape.items[id]).prop_1;
+                        if norm_valid_node(raw_own, n_nodes) {
+                            let oop = (&tape.items[raw_own]).kind.raw();
+                            if oop == OP_TOMBSTONE {
+                                strip_flags[id] = NORM_STRIP;
+                            } else if oop == OP_OBJECT_ELIDED {
+                                let raw_val = (&tape.items[id]).prop_2;
+                                if norm_valid_node(raw_val, n_nodes) && (&tape.items[raw_val]).kind.raw() == OP_TOMBSTONE {
+                                    strip_flags[id] = NORM_STRIP;
+                                }
+                            }
+                        }
+                    }
+                }
+                p2_mask = p2_mask >> 1u32;
+                id = id + 1u32;
+            }
+            p2_batch = p2_batch + 32u32;
+        }
+        if !has_strip && !prune_dead {
+            tape.scope = BindingId::none();
+            tape.flags = TapeFlags::TapeFlags(tape.flags.raw() & (U32_MAX ^ (TAPE_FLAG_RANGE_FACTS | TAPE_FLAG_REL_FACTS | TAPE_FLAG_BOOL_PROOF)));
+            return u32_pair(result_raw, 0u32);
+        }
+        if need_clear_br {
+            var br_batch = TAPE_FIRST_NODE;
+            while br_batch < n_nodes {
+                var br_mask = tape.item_mask(NodeId::NodeId(br_batch), NORM_BRANCH_LOW_MASK, 0u64, U32_MAX);
+                id = br_batch;
+                while br_mask != 0u32 {
+                    if (br_mask & 1u32) != 0u32 { (&tape.items[id]).prop_5 = 0u32; }
+                    br_mask = br_mask >> 1u32;
+                    id = id + 1u32;
+                }
+                br_batch = br_batch + 32u32;
+            }
+        }
+        if has_alias {
+            append_zero_words(alias_root, n_nodes);
+            let chain_buf: Array<U32> = [];
+            let chain = &chain_buf;
+            var batch = TAPE_FIRST_NODE;
+            while batch < n_nodes {
+                var mask = tape.item_mask(NodeId::NodeId(batch), NORM_ALIAS_LOW_MASK, 0u64, U32_MAX);
+                id = batch;
+                while mask != 0u32 {
+                    if (mask & 1u32) != 0u32 {
+                        if alias_root[id] == NORM_ALIAS_UNVISITED {
+                            let _ = reset_words(chain, 0u32);
+                            var cur = id;
+                            var resolved = NORM_ALIAS_BAD;
+                            while true {
+                                alias_root[cur] = NORM_ALIAS_VISITING;
+                                chain.push(cur);
+                                let nxt = (&tape.items[cur]).prop_1;
+                                if !norm_valid_node(nxt, n_nodes) {
+                                    resolved = NORM_ALIAS_BAD;
+                                    break;
+                                }
+                                let nop = (&tape.items[nxt]).kind.raw();
+                                if nop == OP_ALIAS || nop == OP_BOOL_PROOF {
+                                    let st = alias_root[nxt];
+                                    if st == NORM_ALIAS_VISITING || st == NORM_ALIAS_BAD {
+                                        resolved = NORM_ALIAS_BAD;
+                                        break;
+                                    }
+                                    if st >= TAPE_FIRST_NODE && st < n_nodes {
+                                        resolved = st;
+                                        break;
+                                    }
+                                    cur = nxt;
+                                    continue;
+                                }
+                                resolved = if norm_is_alias_target_op(nop) { nxt } else { NORM_ALIAS_BAD };
+                                break;
+                            }
+                            var k = 0u32;
+                            while k < chain.length {
+                                alias_root[chain[k]] = resolved;
+                                k = k + 1u32;
+                            }
+                        }
+                        if alias_root[id] >= TAPE_FIRST_NODE && alias_root[id] < n_nodes {
+                            strip_flags[id] = NORM_STRIP;
+                        }
+                    }
+                    mask = mask >> 1u32;
+                    id = id + 1u32;
+                }
+                batch = batch + 32u32;
+            }
+            if has_obj_sr {
+                var obatch = TAPE_FIRST_NODE;
+                while obatch < n_nodes {
+                    var omask = tape.item_mask(NodeId::NodeId(obatch), NORM_OBJ_STORE_REGION_LOW_MASK, 0u64, U32_MAX);
+                    id = obatch;
+                    while omask != 0u32 {
+                        if (omask & 1u32) != 0u32 && strip_flags[id] == NORM_KEEP {
+                            let own = norm_resolve_val_it(alias_root, true, (&tape.items[id]).prop_1, n_nodes);
+                            if norm_valid_node(own, n_nodes) {
+                                let oop = (&tape.items[own]).kind.raw();
+                                if oop == OP_TOMBSTONE {
+                                    strip_flags[id] = NORM_STRIP;
+                                } else if oop == OP_OBJECT_ELIDED {
+                                    let val = norm_resolve_val_it(alias_root, true, (&tape.items[id]).prop_2, n_nodes);
+                                    if norm_valid_node(val, n_nodes) && (&tape.items[val]).kind.raw() == OP_TOMBSTONE {
+                                        strip_flags[id] = NORM_STRIP;
+                                    }
+                                }
+                            }
+                        }
+                        omask = omask >> 1u32;
+                        id = id + 1u32;
+                    }
+                    obatch = obatch + 32u32;
+                }
+            }
+        }
     }
 
     if n_live_args < n_arg_links {
@@ -1891,6 +2100,7 @@ fn norm_hoist_stack_allocas_ex_it(tape: &InstructionTape, result: NodeId, dbg: W
     let anchor_remap = &anchor_buf;
     let need_anchor = dbg.length != 0u32 || pside.length >= PSIDE_HDR_WORDS;
     if need_anchor { append_zero_words(anchor_remap, n_nodes + 1u32); }
+    let hoist_buf: Array<TapeItem> = [];
     var hoist_dest = insert_at;
     var body_dest = insert_at + hoist_cnt;
     id = TAPE_FIRST_NODE;
@@ -1902,6 +2112,13 @@ fn norm_hoist_stack_allocas_ex_it(tape: &InstructionTape, result: NodeId, dbg: W
             remap[id] = hoist_dest;
             hoist_dest = hoist_dest + 1u32;
             if need_anchor { anchor_remap[id] = body_dest; }
+            let _ = rt_append_tape_item(
+                &hoist_buf,
+                u32_pair((&tape.items[id]).kind.raw(), (&tape.items[id]).prop_1),
+                u32_pair((&tape.items[id]).prop_2, (&tape.items[id]).prop_3),
+                u32_pair((&tape.items[id]).prop_4, (&tape.items[id]).prop_5),
+                u32_pair((&tape.items[id]).prop_6, (&tape.items[id]).item_type.raw())
+            );
         } else {
             remap[id] = body_dest;
             if need_anchor { anchor_remap[id] = body_dest; }
@@ -1912,40 +2129,45 @@ fn norm_hoist_stack_allocas_ex_it(tape: &InstructionTape, result: NodeId, dbg: W
     remap[n_nodes] = n_nodes;
     if need_anchor { anchor_remap[n_nodes] = n_nodes; }
 
-    let tmp_buf: Array<TapeItem> = [];
-    var ti = 0u32;
-    while ti < n_nodes {
-        invariant ti <= n_nodes
-        decreases n_nodes - ti
-        let _ = rt_append_tape_item(&tmp_buf, 0u64, 0u64, 0u64, 0u64);
-        ti = ti + 1u32;
+    // In-place backward shift of non-hoisted items in [insert_at, n_nodes):
+    // write_pos >= rd always holds, so zero full-tape clone buffer is needed.
+    var write_pos = n_nodes;
+    let span = if n_nodes > insert_at { n_nodes - insert_at } else { 0u32 };
+    var rem = span;
+    while rem > 0u32 {
+        invariant rem <= span
+        decreases rem
+        rem = rem - 1u32;
+        let rd = insert_at + rem;
+        if write_pos > 0u32 && write_pos > rd && !(rd >= first_block && (&tape.items[rd]).kind.raw() == OP_STACK_ALLOCA) {
+            write_pos = write_pos - 1u32;
+            if write_pos != rd {
+                (&tape.items[write_pos]).kind = (&tape.items[rd]).kind;
+                (&tape.items[write_pos]).prop_1 = (&tape.items[rd]).prop_1;
+                (&tape.items[write_pos]).prop_2 = (&tape.items[rd]).prop_2;
+                (&tape.items[write_pos]).prop_3 = (&tape.items[rd]).prop_3;
+                (&tape.items[write_pos]).prop_4 = (&tape.items[rd]).prop_4;
+                (&tape.items[write_pos]).prop_5 = (&tape.items[rd]).prop_5;
+                (&tape.items[write_pos]).prop_6 = (&tape.items[rd]).prop_6;
+                (&tape.items[write_pos]).item_type = (&tape.items[rd]).item_type;
+            }
+        }
     }
-    id = TAPE_FIRST_NODE;
-    while id < n_nodes {
-        let dst = remap[id];
-        (&tmp_buf[dst]).kind = (&tape.items[id]).kind;
-        (&tmp_buf[dst]).prop_1 = (&tape.items[id]).prop_1;
-        (&tmp_buf[dst]).prop_2 = (&tape.items[id]).prop_2;
-        (&tmp_buf[dst]).prop_3 = (&tape.items[id]).prop_3;
-        (&tmp_buf[dst]).prop_4 = (&tape.items[id]).prop_4;
-        (&tmp_buf[dst]).prop_5 = (&tape.items[id]).prop_5;
-        (&tmp_buf[dst]).prop_6 = (&tape.items[id]).prop_6;
-        (&tmp_buf[dst]).item_type = (&tape.items[id]).item_type;
-        id = id + 1u32;
-    }
-    var ci = TAPE_FIRST_NODE;
-    while ci < n_nodes {
-        invariant ci <= n_nodes
-        decreases n_nodes - ci
-        (&tape.items[ci]).kind = (&tmp_buf[ci]).kind;
-        (&tape.items[ci]).prop_1 = (&tmp_buf[ci]).prop_1;
-        (&tape.items[ci]).prop_2 = (&tmp_buf[ci]).prop_2;
-        (&tape.items[ci]).prop_3 = (&tmp_buf[ci]).prop_3;
-        (&tape.items[ci]).prop_4 = (&tmp_buf[ci]).prop_4;
-        (&tape.items[ci]).prop_5 = (&tmp_buf[ci]).prop_5;
-        (&tape.items[ci]).prop_6 = (&tmp_buf[ci]).prop_6;
-        (&tape.items[ci]).item_type = (&tmp_buf[ci]).item_type;
-        ci = ci + 1u32;
+    let hlen = hoist_buf.length;
+    var hi = 0u32;
+    while hi < hlen {
+        invariant hi <= hlen
+        decreases hlen - hi
+        let dst = insert_at + hi;
+        (&tape.items[dst]).kind = (&hoist_buf[hi]).kind;
+        (&tape.items[dst]).prop_1 = (&hoist_buf[hi]).prop_1;
+        (&tape.items[dst]).prop_2 = (&hoist_buf[hi]).prop_2;
+        (&tape.items[dst]).prop_3 = (&hoist_buf[hi]).prop_3;
+        (&tape.items[dst]).prop_4 = (&hoist_buf[hi]).prop_4;
+        (&tape.items[dst]).prop_5 = (&hoist_buf[hi]).prop_5;
+        (&tape.items[dst]).prop_6 = (&hoist_buf[hi]).prop_6;
+        (&tape.items[dst]).item_type = (&hoist_buf[hi]).item_type;
+        hi = hi + 1u32;
     }
 
     tape.last_effect = NodeId::NodeId(norm_remap_node(remap, tape.last_effect.raw(), n_nodes));
@@ -2048,6 +2270,105 @@ fn normalize_tape_with_debug_it(tape: &InstructionTape, result: NodeId, dbg: Wor
     let packed = normalize_tape_core_ex_it(tape, result, dbg, 0u32, &empty_pside);
     prove u32_high(packed) <= 1u32
     norm_hoist_stack_allocas_ex_it(tape, NodeId::NodeId(u32_low(packed)), dbg, &empty_pside)
+}
+
+// Persistent 32-bucket free-span recycler for compressed tape spans stored in `module`.
+// Retired spans store intrusive `[next_off, cap_words]` at `module[off .. off + 2]`.
+fn mod_span_bucket(words: U32) -> U32 {
+    returns(b => b < 32u32)
+    var x = words;
+    var b = 0u32;
+    if (x >> 16u32) != 0u32 { b = b + 16u32; x = x >> 16u32; }
+    if (x >> 8u32) != 0u32 { b = b + 8u32; x = x >> 8u32; }
+    if (x >> 4u32) != 0u32 { b = b + 4u32; x = x >> 4u32; }
+    if (x >> 2u32) != 0u32 { b = b + 2u32; x = x >> 2u32; }
+    if (x >> 1u32) != 0u32 { b = b + 1u32; }
+    b
+}
+
+fn mod_span_retire(module: Words, free_list: Words, off: U32, cap: U32) -> Unit {
+    if free_list.length < 32u32 || cap < 3u32 || off == 0u32 || off >= module.length || module.length - off < cap {
+        return;
+    }
+    let b = mod_span_bucket(cap);
+    module[off] = free_list[b];
+    module[off + 1u32] = cap;
+    free_list[b] = off;
+    prove free_list[b] == off
+}
+
+fn mod_span_store(module: Words, free_list: Words, old_off: U32, packed: Words) -> U32 {
+    returns(off => off <= U32_MAX)
+    let new_words = packed.length;
+    if new_words == 0u32 { return old_off; }
+    var old_words = 0u32;
+    if old_off != 0u32 && old_off < module.length && module.length - old_off >= 3u32 {
+        let old_bytes = module[old_off + 2u32];
+        if old_bytes <= 0x3FFF_FFF0u32 {
+            let ow = 3u32 + ((old_bytes + 3u32) >> 2u32);
+            if ow <= module.length - old_off {
+                old_words = ow;
+                if new_words <= ow {
+                    prove new_words <= ow && old_off < module.length
+                    let _ = copy_code_words(module, old_off, packed, 0u32, new_words);
+                    if ow - new_words >= 8u32 && free_list.length >= 32u32 {
+                        mod_span_retire(module, free_list, old_off + new_words, ow - new_words);
+                    }
+                    return old_off;
+                }
+            }
+        }
+    }
+    if old_words >= 3u32 && free_list.length >= 32u32 {
+        mod_span_retire(module, free_list, old_off, old_words);
+    }
+    if free_list.length >= 32u32 {
+        let b0 = mod_span_bucket(new_words);
+        // Search exact bucket `b0` (bounded 8 steps) for a span with cap >= new_words.
+        var prev = 0u32;
+        var cur = free_list[b0];
+        var steps = 0u32;
+        while cur != 0u32 && steps < 8u32 && cur + 1u32 < module.length {
+            invariant steps <= 8u32
+            decreases 8u32 - steps
+            let nxt = module[cur];
+            let cap = module[cur + 1u32];
+            if cap >= new_words && cap <= module.length - cur {
+                if prev == 0u32 { free_list[b0] = nxt; } else { module[prev] = nxt; }
+                let _ = copy_code_words(module, cur, packed, 0u32, new_words);
+                if cap - new_words >= 8u32 {
+                    mod_span_retire(module, free_list, cur + new_words, cap - new_words);
+                }
+                return cur;
+            }
+            prev = cur;
+            cur = nxt;
+            steps = steps + 1u32;
+        }
+        // Any non-empty bucket `b > b0` has guaranteed cap >= 2^b >= new_words.
+        var b = b0 + 1u32;
+        while b < 32u32 {
+            invariant b <= 32u32
+            decreases 32u32 - b
+            let head = free_list[b];
+            if head != 0u32 && head + 1u32 < module.length {
+                let nxt = module[head];
+                let cap = module[head + 1u32];
+                free_list[b] = nxt;
+                if cap >= new_words && cap <= module.length - head {
+                    let _ = copy_code_words(module, head, packed, 0u32, new_words);
+                    if cap - new_words >= 8u32 {
+                        mod_span_retire(module, free_list, head + new_words, cap - new_words);
+                    }
+                    return head;
+                }
+            }
+            b = b + 1u32;
+        }
+    }
+    let new_off = module.length;
+    let _ = copy_code_words(module, new_off, packed, 0u32, new_words);
+    new_off
 }
 
 fn compact_labeled_tape_with_debug_it(tape: &InstructionTape, result: NodeId, dbg: Words, mode_flags: U32) -> U64 {
