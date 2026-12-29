@@ -1087,8 +1087,8 @@ ci-release-stdlib-runtime:
     {{ quote(just_executable()) }} check-scoped-tasks
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} --require-emulators \
-        --output build/foundation-ci --wasmtime "$(mise which wasmtime)" \
-        --wasm-tools "$(mise which wasm-tools)" \
+        --output build/foundation-ci --wasmtime "${WASMTIME:-$(command -v wasmtime || mise which wasmtime)}" \
+        --wasm-tools "${WASM_TOOLS:-$(command -v wasm-tools || mise which wasm-tools)}" \
         --wasi-adapter "${DEW_WASI_SOCKETS_ADAPTER:-${RUNNER_TEMP:-build}/wasi-adapter.wasm}" \
         --wasm-merge "$(command -v wasm-merge)"
     {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}

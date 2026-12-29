@@ -37,8 +37,13 @@ function printUsage() {
 function writeFileAtomic(target, bytes) {
   let mode;
   try {
-    mode = fs.statSync(target).mode;
-  } catch {
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink()) {
+      throw new Error(`refusing to overwrite symlink: ${target}`);
+    }
+    mode = st.mode;
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
     mode = undefined;
   }
   const dir = path.dirname(path.resolve(target));
@@ -114,7 +119,12 @@ async function runFmt(args) {
         if (exitCode === 0) exitCode = 1;
       }
     } else if (res.changed) {
-      writeFileAtomic(target, res.bytes);
+      try {
+        writeFileAtomic(target, res.bytes);
+      } catch (err) {
+        process.stderr.write(`dew fmt: ${target}: ${err.message}\n`);
+        exitCode = 2;
+      }
     }
   }
   return exitCode;
