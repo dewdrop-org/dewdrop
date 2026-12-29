@@ -19,6 +19,7 @@ from checked_runtime import (
 from link_wasm import (
     FEATURES,
     HEADER,
+    RELEASE_OPT_PASSES,
     encode,
     exports as read_exports,
     imports as read_imports,
@@ -1185,7 +1186,8 @@ def link_js(args):
 
         combined.write_bytes(replace_exports(combined.read_bytes(), keep_export))
         final = work / "linked.wasm"
-        subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
+        opt_passes = ("--remove-unused-module-elements",) if debug else RELEASE_OPT_PASSES
+        subprocess.run((args.wasm_opt, *FEATURES, *opt_passes,
                         combined, "-o", final), check=True)
         linked_bytes = debug.finalize(final) if debug else final.read_bytes()
 
