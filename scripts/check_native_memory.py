@@ -1263,13 +1263,19 @@ def check_rv64_opensbi_hello_kernel(compiler, td):
     assert sym_map.get("kmain", 0) > 0x80200000
 
     r_dis = run([
-        "llvm-objdump", "-d", "--mattr=+a,+m,+zba,+zbb,+zicsr,+zifencei", str(kelf),
+        "llvm-objdump", "-d", "--mattr=+a,+m,+f,+d,+zba,+zbb,+zicsr,+zifencei", str(kelf),
     ], capture_output=True, text=True)
     assert r_dis.returncode == 0, f"llvm-objdump failed:\n{r_dis.stderr}"
     dis = r_dis.stdout
     assert "<unknown>" not in dis, "RV64 OpenSBI kernel disassembly contained <unknown>"
+    r_kobj_dis = run([
+        "llvm-objdump", "-d", "--mattr=+a,+m,+f,+d,+zba,+zbb,+zicsr,+zifencei", str(kobj),
+    ], capture_output=True, text=True)
+    assert r_kobj_dis.returncode == 0, f"llvm-objdump on kobj failed:\n{r_kobj_dis.stderr}"
+    kobj_dis = r_kobj_dis.stdout
+    assert "<unknown>" not in kobj_dis, "RV64 OpenSBI Dew kernel object contained <unknown>"
     for fp_tok in ("\tfld\t", "\tfsd\t", "\tfadd.", "\tvset"):
-        assert fp_tok not in dis, f"unexpected FP/SIMD `{fp_tok.strip()}` in RV64 OpenSBI kernel"
+        assert fp_tok not in kobj_dis, f"unexpected FP/SIMD `{fp_tok.strip()}` in RV64 OpenSBI Dew kernel object"
     for ins in (
         "csrci\tsstatus, 0x2", "csrw\tsie, zero", "csrw\tstvec, t0",
         "csrr\ta0, sstatus", "csrr\ta0, satp", "csrw\tsatp, a0",
