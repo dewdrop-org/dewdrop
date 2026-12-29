@@ -511,7 +511,27 @@ local recursive fn rs_dm_match_seq(
 // 4. Template Transcriber (Substitutes `$var` and `$( ... ) [sep] * | + | ?`)
 // ============================================================================
 
-local fn rs_dm_lookup_bind(binds: Words, name_span: U64, rep_stk: Words) -> U64 {
+// Build a 64-bucket chained hash index over frozen `binds` (`bidx[0..64)` = head+1, `bidx[64 + i]` = next+1)
+// so metavariable lookup and repetition counting are O(1) during transcription.
+local fn rs_dm_build_bind_index(binds: Words, bidx: Words) -> Unit {
+    let _ = reset_words(bidx, 0u32);
+    if binds.length <= 1u32 { return; }
+    let n = (binds.length - 1u32) / RDM_B_STRIDE;
+    let _ = append_zero_words(bidx, 64u32 + n);
+    // Walk in reverse so bucket chains preserve forward insertion order (`0, 1, ..., n-1`).
+    var i = n;
+    while i > 0u32 {
+        invariant i <= n
+        decreases i
+        i = i - 1u32;
+        let b = 1u32 + i * RDM_B_STRIDE;
+        let h = fe_span_hash(binds[b + RDM_B_NS], binds[b + RDM_B_NE]) & 63u32;
+        bidx[64u32 + i] = bidx[h];
+        bidx[h] = i + 1u32;
+    }
+}
+
+local fn rs_dm_lookup_bind(binds: Words, bidx: Words, name_span: U64, rep_stk: Words) -> U64 {
     if binds.length <= 1u32 { return 0u64; }
     let n = (binds.length - 1u32) / RDM_B_STRIDE;
     let ns = u32_low(name_span);
@@ -520,6 +540,40 @@ local fn rs_dm_lookup_bind(binds: Words, name_span: U64, rep_stk: Words) -> U64 
     var best_hit = 0u64;
     var best_dep = 0u32;
     var has_best = false;
+    if bidx.length >= 64u32 + n {
+        let h = fe_span_hash(ns, ne) & 63u32;
+        var cur = bidx[h];
+        var steps = 0u32;
+        while cur != 0u32 && steps < n {
+            invariant steps <= n
+            decreases n - steps
+            steps = steps + 1u32;
+            let i = cur - 1u32;
+            if i >= n { break; }
+            let b = 1u32 + i * RDM_B_STRIDE;
+            if fe_span_eq(binds[b + RDM_B_NS], binds[b + RDM_B_NE], ns, ne) {
+                let bdep = binds[b + RDM_B_RDEP];
+                if bdep <= rlen {
+                    var ok_p = true;
+                    var k = 0u32;
+                    while k < bdep {
+                        invariant k <= bdep
+                        decreases bdep - k
+                        if binds[b + RDM_B_R0 + k] != rep_stk[k] { ok_p = false; break; }
+                        k = k + 1u32;
+                    }
+                    if ok_p && (!has_best || bdep >= best_dep) {
+                        best_hit = u32_pair(binds[b + RDM_B_VS], binds[b + RDM_B_VE]);
+                        best_dep = bdep;
+                        has_best = true;
+                        if bdep == rlen { return best_hit; }
+                    }
+                }
+            }
+            cur = bidx[64u32 + i];
+        }
+        return best_hit;
+    }
     var i = 0u32;
     while i < n {
         invariant i <= n
@@ -549,11 +603,42 @@ local fn rs_dm_lookup_bind(binds: Words, name_span: U64, rep_stk: Words) -> U64 
     best_hit
 }
 
-local fn rs_dm_count_var_reps(binds: Words, nt: U64, rep_stk: Words) -> U32 {
+local fn rs_dm_count_var_reps(binds: Words, bidx: Words, nt: U64, rep_stk: Words) -> U32 {
     returns(r => r <= U32_MAX)
     let n = if binds.length > 1u32 { (binds.length - 1u32) / RDM_B_STRIDE } else { 0u32 };
     let rlen = rep_stk.length;
     var max_cnt = 0u32;
+    if bidx.length >= 64u32 + n {
+        let h = fe_span_hash(u32_low(nt), u32_high(nt)) & 63u32;
+        var cur = bidx[h];
+        var steps = 0u32;
+        while cur != 0u32 && steps < n {
+            invariant steps <= n
+            decreases n - steps
+            steps = steps + 1u32;
+            let bi = cur - 1u32;
+            if bi >= n { break; }
+            let b = 1u32 + bi * RDM_B_STRIDE;
+            let bdep = binds[b + RDM_B_RDEP];
+            if bdep > rlen &&
+                fe_span_eq(binds[b + RDM_B_NS], binds[b + RDM_B_NE], u32_low(nt), u32_high(nt)) {
+                var ok_p = true;
+                var k = 0u32;
+                while k < rlen {
+                    invariant k <= rlen
+                    decreases rlen - k
+                    if binds[b + RDM_B_R0 + k] != rep_stk[k] { ok_p = false; break; }
+                    k = k + 1u32;
+                }
+                if ok_p {
+                    let idx_at = binds[b + RDM_B_R0 + rlen];
+                    if idx_at + 1u32 > max_cnt { max_cnt = idx_at + 1u32; }
+                }
+            }
+            cur = bidx[64u32 + bi];
+        }
+        return max_cnt;
+    }
     var bi = 0u32;
     while bi < n {
         invariant bi <= n
@@ -580,7 +665,7 @@ local fn rs_dm_count_var_reps(binds: Words, nt: U64, rep_stk: Words) -> U32 {
     max_cnt
 }
 
-local fn rs_dm_find_rep_count(binds: Words, sub_span: U64, rep_stk: Words) -> U32 {
+local fn rs_dm_find_rep_count(binds: Words, bidx: Words, sub_span: U64, rep_stk: Words) -> U32 {
     returns(r => r <= U32_MAX)
     let s0 = u32_low(sub_span);
     let e0 = u32_high(sub_span);
@@ -595,7 +680,7 @@ local fn rs_dm_find_rep_count(binds: Words, sub_span: U64, rep_stk: Words) -> U3
         if tinfo[0] == RSTOK_OP && tinfo[1] == RSOP_DOLLAR {
             let nt = rs_scan_full(u32_high(t), e0, &tinfo);
             if tinfo[0] == RSTOK_IDENT {
-                let max_cnt = rs_dm_count_var_reps(binds, nt, rep_stk);
+                let max_cnt = rs_dm_count_var_reps(binds, bidx, nt, rep_stk);
                 if max_cnt > 0u32 { return max_cnt; }
             }
         }
@@ -609,6 +694,7 @@ local fn rs_dm_find_rep_count(binds: Words, sub_span: U64, rep_stk: Words) -> U3
 local recursive fn rs_dm_transcribe(
     tmpl_span: U64,
     binds: Words,
+    bidx: Words,
     rep_stk: Words,
     out: Words,
     depth: U32
@@ -651,7 +737,7 @@ local recursive fn rs_dm_transcribe(
                     }
                 }
                 if !has_rep_op { return false; }
-                let rcnt = rs_dm_find_rep_count(binds, u32_pair(sub_s, sub_e), rep_stk);
+                let rcnt = rs_dm_find_rep_count(binds, bidx, u32_pair(sub_s, sub_e), rep_stk);
                 var ri = 0u32;
                 while ri < rcnt && out.length < RS_DM_MAX_OUT {
                     invariant ri <= rcnt
@@ -660,7 +746,7 @@ local recursive fn rs_dm_transcribe(
                         rs_dm_push_span_bytes(out, sep_tok);
                     }
                     rep_stk.push(ri);
-                    let ok_sub = rs_dm_transcribe(u32_pair(sub_s, sub_e), binds, rep_stk, out, depth + 1u32);
+                    let ok_sub = rs_dm_transcribe(u32_pair(sub_s, sub_e), binds, bidx, rep_stk, out, depth + 1u32);
                     rep_stk.truncate(rep_stk.length - 1u32);
                     if !ok_sub { return false; }
                     ri = ri + 1u32;
@@ -673,7 +759,7 @@ local recursive fn rs_dm_transcribe(
             }
             if tinfo[0] == RSTOK_IDENT {
                 if !feature_word(nt, "crate") {
-                    let bval = rs_dm_lookup_bind(binds, nt, rep_stk);
+                    let bval = rs_dm_lookup_bind(binds, bidx, nt, rep_stk);
                     if u32_high(bval) > u32_low(bval) {
                         rs_dm_push_span_bytes(out, bval);
                     }
@@ -763,8 +849,10 @@ fn rs_expand_declarative_macro(module: Words, mac_rec: U32, call_span: U64) -> U
             let _ = rem_t;
             if tinfo[0] == RSTOK_EOF {
                 let _ = reset_words(&out_bytes, 0u32);
+                let bidx: Array<U32> = [];
+                rs_dm_build_bind_index(&binds, &bidx);
                 rep_stk.truncate(0u32);
-                if !rs_dm_transcribe(u32_pair(tmpl_s, tmpl_e), &binds, &rep_stk, &out_bytes, 0u32) { return 0u64; }
+                if !rs_dm_transcribe(u32_pair(tmpl_s, tmpl_e), &binds, &bidx, &rep_stk, &out_bytes, 0u32) { return 0u64; }
                 if out_bytes.length == 0u32 { return 0u64; }
                 return fe_ct_synth_push_bytes(&out_bytes);
             }
