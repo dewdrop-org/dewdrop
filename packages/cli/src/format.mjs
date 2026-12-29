@@ -48,8 +48,17 @@ export async function loadLanguageEngine(explicitPath) {
     return cachedEnginePromise;
   }
   cachedEnginePath = modPath;
-  cachedEnginePromise = import(pathToFileURL(modPath).href).then((mod) => mod.instantiate());
-  return cachedEnginePromise;
+  const promise = import(pathToFileURL(modPath).href)
+    .then((mod) => mod.instantiate())
+    .catch((err) => {
+      if (cachedEnginePromise === promise) {
+        cachedEnginePromise = null;
+        cachedEnginePath = null;
+      }
+      throw err;
+    });
+  cachedEnginePromise = promise;
+  return promise;
 }
 
 /**

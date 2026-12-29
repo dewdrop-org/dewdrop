@@ -30,7 +30,8 @@ int main(int argc, char **argv) {
     while (wait4(child, &status, 0, &usage) < 0) {
         if (errno != EINTR) { perror("wait4"); return 125; }
     }
-    uint64_t elapsed = now_ns() - start;
+    uint64_t end = now_ns();
+    uint64_t elapsed = (start > 0 && end >= start) ? (end - start) : 0;
     uint64_t bytes = usage.ru_maxrss;
 #ifndef __APPLE__
     bytes *= 1024;

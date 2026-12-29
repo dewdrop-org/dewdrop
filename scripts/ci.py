@@ -167,6 +167,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
         ).split()
         if not is_windows:
             _ci_chmod_x([plat_dir / f"{name}{suffix}" for name in probe_names])
+        env = {**os.environ, "DEWLINK": str(dewlink.resolve())}
         _ci_run([
             dewtest, "self-host-native",
             "--compiler", binary,
@@ -177,9 +178,8 @@ def cmd_verify_native(arguments: list[str]) -> int:
             "--execution-probe-directory", plat_dir,
             "--execution-probe-suffix", suffix,
             "--report", "report.json",
-        ])
+        ], env=env)
         _ci_run_stdlib_smoke(stdlib_smoke)
-        env = {**os.environ, "DEWLINK": str(dewlink.resolve())}
         if is_linux and not dewfmt.is_file():
             # Build zero-libc Linux dewfmt using the staged native `dew` + `dewdrop` binary.
             _ci_run([

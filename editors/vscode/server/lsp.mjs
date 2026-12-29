@@ -450,12 +450,18 @@ function resolveStderrFileUri(filePart, fileArgToUri, projectRoot) {
   return null;
 }
 
-export function cacheProofNotesFromStderr(cacheMap, stderr, fileArgToUri = null, projectRoot = null) {
-  // Always clear cached notes for every URI in the compileCheck batch first,
+export function cacheProofNotesFromStderr(
+  cacheMap,
+  stderr,
+  fileArgToUri = null,
+  projectRoot = null,
+  shouldCacheUri = null,
+) {
+  // Always clear cached notes for every fresh URI in the compileCheck batch first,
   // even when stderr is empty, so fixed proofs never keep stale notes.
   if (fileArgToUri instanceof Map) {
     for (const u of fileArgToUri.values()) {
-      if (u) cacheMap.delete(u);
+      if (u && (!shouldCacheUri || shouldCacheUri(u))) cacheMap.delete(u);
     }
   }
   if (!stderr || typeof stderr !== 'string') return;
@@ -466,6 +472,7 @@ export function cacheProofNotesFromStderr(cacheMap, stderr, fileArgToUri = null,
     if (!lm) continue;
     const uriKey = resolveStderrFileUri(lm[1], fileArgToUri, projectRoot);
     if (!uriKey) continue;
+    if (shouldCacheUri && !shouldCacheUri(uriKey)) continue;
     const line0 = Math.max(0, Number(lm[2]) - 1);
     let bucket = cacheMap.get(uriKey);
     if (!bucket) {
@@ -3270,16 +3277,27 @@ export function createLanguageService(dew, notify = () => {}) {
             projectRoot: projectRoot || workspaceDir || null,
           };
         }
+        const openGenSnapshot = new Map();
+        for (const [openUri, openDoc] of openDocs.entries()) {
+          openGenSnapshot.set(openUri, openDoc.gen);
+        }
         return compileWithWasm({
           args: [`--target=${target}`, ...extraArgs, ...fileArgs],
           files: virtualFiles,
           preopenDir: projectRoot || workspaceDir || undefined,
         }).then((res) => {
+          const isUriFresh = (u) => {
+            const cur = openDocs.get(u);
+            const curGen = cur ? cur.gen : null;
+            const snapGen = openGenSnapshot.has(u) ? openGenSnapshot.get(u) : null;
+            return curGen === snapGen;
+          };
           cacheProofNotesFromStderr(
             cachedProofNotes,
             res.stderr,
             fileArgToUri,
             projectRoot || workspaceDir || null,
+            isUriFresh,
           );
           return {
             exitCode: res.exitCode,
@@ -3390,6 +3408,10 @@ export async function startStdioServer(explicitModulePath) {
         send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: err.message } });
         continue;
       }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+        continue;
+      }
       try {
         const result = service.handleMessage(msg);
         if (result && typeof result.then === 'function') {
@@ -3413,7 +3435,7 @@ export async function startStdioServer(explicitModulePath) {
           send({ jsonrpc: '2.0', id: msg.id, result: result === undefined ? null : result });
         }
       } catch (err) {
-        if (msg.id !== undefined) {
+        if (msg?.id !== undefined) {
           send({
             jsonrpc: '2.0',
             id: msg.id,
@@ -3421,7 +3443,7 @@ export async function startStdioServer(explicitModulePath) {
           });
         } else {
           process.stderr.write(
-            `dewdrop-language-service notification error (${msg.method || 'unknown'}): ${err && err.stack ? err.stack : String(err)}\n`,
+            `dewdrop-language-service notification error (${msg?.method || 'unknown'}): ${err && err.stack ? err.stack : String(err)}\n`,
           );
         }
       }

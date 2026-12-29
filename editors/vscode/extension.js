@@ -287,10 +287,15 @@ function windowsBuildTerminal({ command, args, runtime }) {
   const exited = new vscode.EventEmitter();
   let child;
   let cancelled = false;
+  let finished = false;
   function write(text) {
     output.fire(text.replace(/\r?\n/g, '\r\n'));
   }
   function finish(code) {
+    if (finished) {
+      return;
+    }
+    finished = true;
     exited.fire(cancelled ? 1 : (code ?? 1));
     output.dispose();
     exited.dispose();
@@ -312,7 +317,10 @@ function windowsBuildTerminal({ command, args, runtime }) {
       }
       child.stdout.setEncoding('utf8').on('data', write);
       child.stderr.setEncoding('utf8').on('data', write);
-      child.once('error', (error) => write(`Could not start the Dew build: ${error.message}\n`));
+      child.once('error', (error) => {
+        write(`Could not start the Dew build: ${error.message}\n`);
+        finish(1);
+      });
       child.once('close', finish);
     },
     close() {

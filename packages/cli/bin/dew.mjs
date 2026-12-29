@@ -76,9 +76,16 @@ async function runFmt(args) {
     else if (a === '--stdout') toStdout = true;
     else if (a === '-w') toStdout = false;
     else if (a === '--indent') {
-      if (i + 1 >= args.length) return 2;
-      const value = Number(args[++i]);
-      if (!Number.isInteger(value) || value < 1 || value > 8) return 2;
+      if (i + 1 >= args.length) {
+        process.stderr.write('dew fmt: --indent requires an integer between 1 and 8\n');
+        return 2;
+      }
+      const rawIndent = args[++i];
+      const value = Number(rawIndent);
+      if (!Number.isInteger(value) || value < 1 || value > 8) {
+        process.stderr.write(`dew fmt: invalid --indent value "${rawIndent}" (expected integer 1..8)\n`);
+        return 2;
+      }
       indentWidth = value;
     } else {
       files.push(a);
@@ -100,7 +107,7 @@ async function runFmt(args) {
     const res = await formatSource(text, { indentWidth });
     if (isStdin || toStdout) {
       process.stdout.write(res.bytes);
-      if (isStdin && checkOnly && res.changed && exitCode === 0) exitCode = 1;
+      if (checkOnly && res.changed && exitCode === 0) exitCode = 1;
     } else if (checkOnly) {
       if (res.changed) {
         process.stdout.write(`${target}\n`);
