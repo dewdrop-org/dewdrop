@@ -169,21 +169,36 @@ fn wopt_mark_row_operands_stay64(tape: &InstructionTape, end: U32, id: U32, stay
     changed
 }
 
+fn wopt_narrow_opnd(tape: &InstructionTape, opnd: U32, prov: Words, pwrap: Words) -> U32 {
+    returns(r => r <= U32_MAX)
+    let u = tape.unalias(NodeId::NodeId(opnd)).raw();
+    if u < prov.length && prov[u] == 2u32 && u < pwrap.length && pwrap[u] != 0u32 {
+        return pwrap[u];
+    }
+    u
+}
+
 // Wasm32 native i32 pointer / address narrowing pass.
 // Runs in-place on the Tape IR before plan_scalar_with_debug so all U32 <-> U64
-// address widening/narrowing chains (Address = U64 in runtime/checked & driver)
+// address widening/narrowing chains (Address = U64 in runtime/checked & driver),
+// including loop-carried OP_PHI nodes and entry-wrapped OP_PARAM chains,
 // collapse to native 32-bit i32 operations and locals.
+#locality("cold")
 fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U32) -> U32 {
     let end = tape.len();
     if end <= TAPE_FIRST_NODE { return result_in; }
     prove end > TAPE_FIRST_NODE
     var has_target = false;
+    var first_ctrl = end;
     var r = TAPE_FIRST_NODE;
     while r < end {
         let op = (&tape.items[r]).kind.raw();
+        if first_ctrl == end && (op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE ||
+            op == OP_RETURN || op == OP_UNREACHABLE || op == OP_MATCH_TABLE) {
+            first_ctrl = r;
+        }
         if op == OP_U32_LOW || op == OP_I32_WRAP_I64 || op == OP_I64_EQZ || wopt_is_zext32_cmp(op) {
             has_target = true;
-            break;
         }
         r = r + 1u32;
     }
@@ -220,81 +235,184 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
     }
 
     // Pass 1: Identify narrowable 64-bit producers (prov_narrow) and proven zero-extended U32 values (zext32).
-    // prov_narrow[i] == 1 means node i can be rewritten in-place from i64 to i32 (lo32 exact).
-    // zext32[i] == 1 means node i's upper 32 bits are guaranteed 0 (safe for unsigned/eq comparisons).
+    // prov[i] == 1 means node i can be rewritten in-place from i64 to i32 (lo32 exact).
+    // prov[i] == 2 means OP_PARAM i has an entry-block wrap pwrap[i] usable by downstream narrowed ops.
+    // zext[i] == 1 means node i's upper 32 bits are guaranteed 0 (safe for unsigned/eq comparisons).
     let prov_buf: Array<U32> = [];
     let zext_buf: Array<U32> = [];
     let stay_buf: Array<U32> = [];
     let ncmp_buf: Array<U32> = [];
+    let pwrap_buf: Array<U32> = [];
+    let moves_buf: Array<U32> = []; // stride 3: [mv_row, src, dst_phi]
     let prov = &prov_buf;
     let zext = &zext_buf;
     let stay = &stay_buf;
     let ncmp = &ncmp_buf;
+    let pwrap = &pwrap_buf;
+    let moves = &moves_buf;
     append_zero_words(prov, end);
     append_zero_words(zext, end);
     append_zero_words(stay, end);
     append_zero_words(ncmp, end);
+    append_zero_words(pwrap, end);
 
+    var any_phi = false;
     var any_prov = false;
     var any_low_use = false;
+    // Collect entry-block wraps of i64 OP_PARAMs and all OP_EDGE_MOVE -> i64 OP_PHI edges.
     r = TAPE_FIRST_NODE;
     while r < end {
         let op = (&tape.items[r]).kind.raw();
         let ty = (&tape.items[r]).item_type.raw();
-        if wopt_is_plain_i64_type(ty) {
-            if op == OP_CONST {
-                prov[r] = 1u32;
-                if (&tape.items[r]).prop_2 == 0u32 { zext[r] = 1u32; }
+        if r < first_ctrl && (op == OP_U32_LOW || op == OP_I32_WRAP_I64) && wopt_is_plain_i32_type(ty) {
+            let src = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+            if src >= TAPE_FIRST_NODE && src < r && (&tape.items[src]).kind.raw() == OP_PARAM &&
+                wopt_is_plain_i64_type((&tape.items[src]).item_type.raw()) && pwrap[src] == 0u32 {
+                pwrap[src] = r;
+                prov[src] = 2u32;
                 any_prov = true;
-            } else if op == OP_U32_PAIR {
-                let lo = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-                let hi = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
-                if lo >= TAPE_FIRST_NODE && lo < r && wopt_is_plain_i32_type((&tape.items[lo]).item_type.raw()) &&
-                    !narrow_int_type((&tape.items[lo]).item_type.raw()) {
-                    prov[r] = 1u32;
-                    any_prov = true;
-                    if hi >= TAPE_FIRST_NODE && hi < r && (&tape.items[hi]).kind.raw() == OP_CONST && (&tape.items[hi]).prop_1 == 0u32 && (&tape.items[hi]).prop_2 == 0u32 {
-                        zext[r] = 1u32;
-                    }
-                }
-            } else if op == OP_I64_EXTEND_I32_U {
-                let lo = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-                if lo >= TAPE_FIRST_NODE && lo < r && wopt_is_plain_i32_type((&tape.items[lo]).item_type.raw()) &&
-                    !narrow_int_type((&tape.items[lo]).item_type.raw()) {
-                    prov[r] = 1u32;
-                    zext[r] = 1u32;
-                    any_prov = true;
-                }
-            } else if wopt_is_narrowable_i64_binop(op) {
-                let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-                let b = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
-                if a >= TAPE_FIRST_NODE && a < r && b >= TAPE_FIRST_NODE && b < r &&
-                    prov[a] != 0u32 && prov[b] != 0u32 {
-                    prov[r] = 1u32;
-                    any_prov = true;
-                    if (op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR) &&
-                        zext[a] != 0u32 && zext[b] != 0u32 {
-                        zext[r] = 1u32;
-                    }
-                }
-            } else if op == OP_I64_SHL {
-                let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-                let k = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
-                if a >= TAPE_FIRST_NODE && a < r && k >= TAPE_FIRST_NODE && k < r &&
-                    prov[a] != 0u32 && prov[k] != 0u32 &&
-                    (&tape.items[k]).kind.raw() == OP_CONST && (&tape.items[k]).prop_2 == 0u32 && (&tape.items[k]).prop_1 < 32u32 {
-                    prov[r] = 1u32;
+            }
+        } else if op == OP_EDGE_MOVE {
+            let dst = (&tape.items[r]).prop_6;
+            if dst >= TAPE_FIRST_NODE && dst < end && (&tape.items[dst]).kind.raw() == OP_PHI &&
+                wopt_is_plain_i64_type((&tape.items[dst]).item_type.raw()) {
+                let src = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                moves.push(r);
+                moves.push(src);
+                moves.push(dst);
+                if prov[dst] == 0u32 {
+                    prov[dst] = 1u32;
+                    zext[dst] = 1u32;
+                    any_phi = true;
                     any_prov = true;
                 }
             }
-        } else if (op == OP_U32_LOW || op == OP_I32_WRAP_I64) && wopt_is_plain_i32_type(ty) {
+        }
+        r = r + 1u32;
+    }
+
+    // Monotone convergence of prov & zext (handles cyclic OP_PHI chains cleanly).
+    var p_changed = true;
+    var p_iter = 0u32;
+    let p_limit = if any_phi { 8u32 } else { 1u32 };
+    while p_changed && p_iter < p_limit {
+        p_changed = false;
+        p_iter = p_iter + 1u32;
+        r = TAPE_FIRST_NODE;
+        while r < end {
+            let op = (&tape.items[r]).kind.raw();
+            let ty = (&tape.items[r]).item_type.raw();
+            if wopt_is_plain_i64_type(ty) && op != OP_PHI && op != OP_PARAM {
+                var new_p = 0u32;
+                var new_z = 0u32;
+                if op == OP_CONST {
+                    new_p = 1u32;
+                    if (&tape.items[r]).prop_2 == 0u32 { new_z = 1u32; }
+                } else if op == OP_U32_PAIR {
+                    let lo = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                    let hi = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
+                    if lo >= TAPE_FIRST_NODE && lo < r && wopt_is_plain_i32_type((&tape.items[lo]).item_type.raw()) &&
+                        !narrow_int_type((&tape.items[lo]).item_type.raw()) {
+                        new_p = 1u32;
+                        if hi >= TAPE_FIRST_NODE && hi < r && (&tape.items[hi]).kind.raw() == OP_CONST && (&tape.items[hi]).prop_1 == 0u32 && (&tape.items[hi]).prop_2 == 0u32 {
+                            new_z = 1u32;
+                        }
+                    }
+                } else if op == OP_I64_EXTEND_I32_U {
+                    let lo = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                    if lo >= TAPE_FIRST_NODE && lo < r && wopt_is_plain_i32_type((&tape.items[lo]).item_type.raw()) &&
+                        !narrow_int_type((&tape.items[lo]).item_type.raw()) {
+                        new_p = 1u32;
+                        new_z = 1u32;
+                    }
+                } else if wopt_is_narrowable_i64_binop(op) {
+                    let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                    let b = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
+                    if a >= TAPE_FIRST_NODE && a < r && b >= TAPE_FIRST_NODE && b < r &&
+                        prov[a] != 0u32 && prov[b] != 0u32 &&
+                        (prov[a] != 2u32 || r > pwrap[a]) && (prov[b] != 2u32 || r > pwrap[b]) {
+                        new_p = 1u32;
+                        if (op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR) &&
+                            zext[a] != 0u32 && zext[b] != 0u32 {
+                            new_z = 1u32;
+                        }
+                    }
+                } else if op == OP_I64_SHL {
+                    let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                    let k = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
+                    if a >= TAPE_FIRST_NODE && a < r && k >= TAPE_FIRST_NODE && k < r &&
+                        prov[a] != 0u32 && prov[k] == 1u32 && (prov[a] != 2u32 || r > pwrap[a]) &&
+                        (&tape.items[k]).kind.raw() == OP_CONST && (&tape.items[k]).prop_2 == 0u32 && (&tape.items[k]).prop_1 < 32u32 {
+                        new_p = 1u32;
+                    }
+                }
+                if new_p != prov[r] || new_z != zext[r] {
+                    prov[r] = new_p;
+                    zext[r] = new_z;
+                    p_changed = true;
+                }
+                if new_p != 0u32 { any_prov = true; }
+            }
+            r = r + 1u32;
+        }
+        var mi = 0u32;
+        while mi < moves.length {
+            let mrow = moves[mi];
+            let msrc = moves[mi + 1u32];
+            let mdst = moves[mi + 2u32];
+            if prov[mdst] != 0u32 {
+                if msrc < TAPE_FIRST_NODE || msrc >= end || prov[msrc] == 0u32 ||
+                    (prov[msrc] == 2u32 && mrow <= pwrap[msrc]) {
+                    prov[mdst] = 0u32;
+                    zext[mdst] = 0u32;
+                    p_changed = true;
+                } else if zext[mdst] != 0u32 && zext[msrc] == 0u32 {
+                    zext[mdst] = 0u32;
+                    p_changed = true;
+                }
+            }
+            mi = mi + 3u32;
+        }
+    }
+    // If PHI optimistic fixpoint did not converge, drop all PHIs conservatively.
+    if any_phi && p_changed {
+        var mi = 0u32;
+        while mi < moves.length {
+            let mdst = moves[mi + 2u32];
+            prov[mdst] = 0u32;
+            zext[mdst] = 0u32;
+            mi = mi + 3u32;
+        }
+        r = TAPE_FIRST_NODE;
+        while r < end {
+            let op = (&tape.items[r]).kind.raw();
+            if prov[r] == 1u32 && (wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL) {
+                let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                let b = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
+                if prov[a] == 0u32 || prov[b] == 0u32 {
+                    prov[r] = 0u32;
+                    zext[r] = 0u32;
+                } else if zext[r] != 0u32 && (zext[a] == 0u32 || zext[b] == 0u32) {
+                    zext[r] = 0u32;
+                }
+            }
+            r = r + 1u32;
+        }
+    }
+
+    // Identify narrowable consumers (wraps & zext32 comparisons).
+    r = TAPE_FIRST_NODE;
+    while r < end {
+        let op = (&tape.items[r]).kind.raw();
+        let ty = (&tape.items[r]).item_type.raw();
+        if (op == OP_U32_LOW || op == OP_I32_WRAP_I64) && wopt_is_plain_i32_type(ty) {
             let src = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-            if src >= TAPE_FIRST_NODE && src < r && prov[src] != 0u32 {
+            if src >= TAPE_FIRST_NODE && src < r && prov[src] == 1u32 {
                 any_low_use = true;
             }
         } else if op == OP_I64_EQZ {
             let src = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-            if src >= TAPE_FIRST_NODE && src < r && prov[src] != 0u32 && zext[src] != 0u32 {
+            if src >= TAPE_FIRST_NODE && src < r && prov[src] == 1u32 && zext[src] != 0u32 {
                 ncmp[r] = 1u32;
                 any_low_use = true;
             }
@@ -302,7 +420,7 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
             let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
             let b = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
             if a >= TAPE_FIRST_NODE && a < r && b >= TAPE_FIRST_NODE && b < r &&
-                prov[a] != 0u32 && prov[b] != 0u32 &&
+                prov[a] == 1u32 && prov[b] == 1u32 &&
                 zext[a] != 0u32 && zext[b] != 0u32 {
                 ncmp[r] = 1u32;
                 any_low_use = true;
@@ -314,7 +432,7 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
     if any_prov && any_low_use {
         // Seed stay64 with the function return value if it's 64-bit.
         let res_u = tape.unalias(NodeId::NodeId(result_in)).raw();
-        if res_u >= TAPE_FIRST_NODE && res_u < end && prov[res_u] != 0u32 {
+        if res_u >= TAPE_FIRST_NODE && res_u < end && prov[res_u] == 1u32 {
             stay[res_u] = 1u32;
         }
         // Seed stay64 for all non-narrowed consumers (everything except OP_U32_LOW,
@@ -323,13 +441,25 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
         while r < end {
             let op = (&tape.items[r]).kind.raw();
             let is_plain_wrap = (op == OP_U32_LOW || op == OP_I32_WRAP_I64) && wopt_is_plain_i32_type((&tape.items[r]).item_type.raw());
-            if !is_plain_wrap && prov[r] == 0u32 && ncmp[r] == 0u32 {
+            if op == OP_EDGE {
+                var mv = (&tape.items[r]).prop_3;
+                while mv != 0u32 {
+                    let dst_p = (&tape.items[mv]).prop_6;
+                    if dst_p >= end || prov[dst_p] != 1u32 {
+                        let _ = wopt_mark_operand_stay64(tape, end, (&tape.items[mv]).prop_1, stay);
+                    }
+                    mv = (&tape.items[mv]).prop_2;
+                }
+                if (&tape.items[r]).prop_6 != 0u32 && (&tape.items[r]).prop_1 >= TAPE_FIRST_NODE {
+                    let _ = wopt_mark_operand_stay64(tape, end, (&tape.items[r]).prop_1, stay);
+                }
+            } else if !is_plain_wrap && prov[r] == 0u32 && ncmp[r] == 0u32 {
                 let _ = wopt_mark_row_operands_stay64(tape, end, r, stay);
             }
             r = r + 1u32;
         }
         // Fixpoint: propagate stay64 both backward (from stay64 prov rows to their inputs)
-        // and forward (if a prov row's i64 input is stay64, that prov row must also stay64;
+        // and forward (if a prov row's non-param i64 input is stay64, that prov row must also stay64;
         // if an ncmp row's input is stay64, disqualify that ncmp row and mark its other input stay64).
         var fp_changed = true;
         var fp_iter = 0u32;
@@ -340,11 +470,11 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
             r = TAPE_FIRST_NODE;
             while r < end {
                 let op = (&tape.items[r]).kind.raw();
-                if prov[r] != 0u32 && stay[r] == 0u32 {
+                if prov[r] == 1u32 && stay[r] == 0u32 {
                     if wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL {
                         let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
                         let b = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
-                        if stay[a] != 0u32 || stay[b] != 0u32 {
+                        if (prov[a] != 2u32 && stay[a] != 0u32) || (prov[b] != 2u32 && stay[b] != 0u32) {
                             stay[r] = 1u32;
                             fp_changed = true;
                         }
@@ -368,15 +498,32 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
                 }
                 r = r + 1u32;
             }
+            // Forward + backward propagation across OP_PHI incoming moves
+            var mi = 0u32;
+            while mi < moves.length {
+                let msrc = moves[mi + 1u32];
+                let mdst = moves[mi + 2u32];
+                if prov[mdst] == 1u32 {
+                    if stay[mdst] == 0u32 && prov[msrc] != 2u32 && stay[msrc] != 0u32 {
+                        stay[mdst] = 1u32;
+                        fp_changed = true;
+                    } else if stay[mdst] != 0u32 && prov[msrc] != 2u32 {
+                        if wopt_mark_operand_stay64(tape, end, msrc, stay) { fp_changed = true; }
+                    }
+                }
+                mi = mi + 3u32;
+            }
             // Backward propagation from stay64 prov rows to their inputs
             r = end;
             while r > TAPE_FIRST_NODE {
                 r = r - 1u32;
-                if prov[r] != 0u32 && stay[r] != 0u32 {
+                if prov[r] == 1u32 && stay[r] != 0u32 {
                     let op = (&tape.items[r]).kind.raw();
                     if wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL {
-                        if wopt_mark_operand_stay64(tape, end, (&tape.items[r]).prop_1, stay) { fp_changed = true; }
-                        if wopt_mark_operand_stay64(tape, end, (&tape.items[r]).prop_2, stay) { fp_changed = true; }
+                        let a = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
+                        let b = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
+                        if prov[a] != 2u32 && wopt_mark_operand_stay64(tape, end, a, stay) { fp_changed = true; }
+                        if prov[b] != 2u32 && wopt_mark_operand_stay64(tape, end, b, stay) { fp_changed = true; }
                     }
                 }
             }
@@ -384,13 +531,16 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
 
         // Only perform the rewrite if the fixpoint converged cleanly.
         if !fp_changed {
-            // Pass 3: In-place rewrite of every row with prov[r] != 0 && stay[r] == 0,
-            // every ncmp[r] != 0, and every OP_U32_LOW / OP_I32_WRAP_I64 consuming a narrowed row.
+            // Pass 3: In-place rewrite of every row with prov[r] == 1 && stay[r] == 0,
+            // every ncmp[r] != 0, every OP_EDGE_MOVE feeding a narrowed PHI,
+            // and every OP_U32_LOW / OP_I32_WRAP_I64 consuming a narrowed row.
             r = TAPE_FIRST_NODE;
             while r < end {
                 let op = (&tape.items[r]).kind.raw();
-                if prov[r] != 0u32 && stay[r] == 0u32 {
-                    if op == OP_CONST {
+                if prov[r] == 1u32 && stay[r] == 0u32 {
+                    if op == OP_PHI {
+                        (&tape.items[r]).item_type = TypeInfo::TypeInfo(TY_U32);
+                    } else if op == OP_CONST {
                         (&tape.items[r]).prop_2 = 0u32;
                         (&tape.items[r]).item_type = TypeInfo::TypeInfo(TY_U32);
                     } else if op == OP_U32_PAIR || op == OP_I64_EXTEND_I32_U {
@@ -402,9 +552,18 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
                         aliased_any = true;
                     } else if wopt_is_narrowable_i64_binop(op) || op == OP_I64_SHL {
                         (&tape.items[r]).kind = ItemKind::ItemKind(wopt_i64_to_i32_op(op));
-                        (&tape.items[r]).prop_1 = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-                        (&tape.items[r]).prop_2 = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw();
+                        (&tape.items[r]).prop_1 = wopt_narrow_opnd(tape, (&tape.items[r]).prop_1, prov, pwrap);
+                        (&tape.items[r]).prop_2 = wopt_narrow_opnd(tape, (&tape.items[r]).prop_2, prov, pwrap);
                         (&tape.items[r]).item_type = TypeInfo::TypeInfo(TY_U32);
+                    }
+                } else if op == OP_EDGE_MOVE {
+                    let dst_p = (&tape.items[r]).prop_6;
+                    if dst_p < end && prov[dst_p] == 1u32 && stay[dst_p] == 0u32 {
+                        let new_src = wopt_narrow_opnd(tape, (&tape.items[r]).prop_1, prov, pwrap);
+                        if new_src != (&tape.items[r]).prop_1 {
+                            (&tape.items[r]).prop_1 = new_src;
+                            aliased_any = true;
+                        }
                     }
                 } else if ncmp[r] != 0u32 {
                     (&tape.items[r]).kind = ItemKind::ItemKind(wopt_i64_to_i32_op(op));
@@ -412,7 +571,7 @@ fn wasm_narrow_i32_pointers(tape: &InstructionTape, module: Words, result_in: U3
                     if op != OP_I64_EQZ { (&tape.items[r]).prop_2 = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_2)).raw(); }
                 } else if op == OP_U32_LOW || op == OP_I32_WRAP_I64 {
                     let src = tape.unalias(NodeId::NodeId((&tape.items[r]).prop_1)).raw();
-                    if src >= TAPE_FIRST_NODE && src < r && prov[src] != 0u32 && stay[src] == 0u32 {
+                    if src >= TAPE_FIRST_NODE && src < r && prov[src] == 1u32 && stay[src] == 0u32 {
                         let target_src = tape.unalias(NodeId::NodeId(src)).raw();
                         let tty = (&tape.items[target_src]).item_type.raw();
                         let rty = (&tape.items[r]).item_type.raw();
@@ -469,10 +628,11 @@ struct WasmRtFast {
 fn wopt_load32(enc: Words, off: U32) -> Unit {
     enc[1] = 0u32;
     prove enc[1] == 0u32
+    // W01-12: ctx/slot header fields in memory 0 are naturally 4-byte aligned (align=2).
     if off < 128u32 {
-        let _ = code_bytes(enc, 40u32 | (off << 16), 3u32);
+        let _ = code_bytes(enc, 40u32 | (2u32 << 8) | (off << 16), 3u32);
     } else {
-        let _ = code_bytes(enc, 40u32, 2u32);
+        let _ = code_bytes(enc, 40u32 | (2u32 << 8), 2u32);
         write_uleb(enc, off);
     }
 }
@@ -480,10 +640,11 @@ fn wopt_load32(enc: Words, off: U32) -> Unit {
 fn wopt_store32(enc: Words, off: U32) -> Unit {
     enc[1] = 0u32;
     prove enc[1] == 0u32
+    // W01-12: ctx/slot header fields in memory 0 are naturally 4-byte aligned (align=2).
     if off < 128u32 {
-        let _ = code_bytes(enc, 54u32 | (off << 16), 3u32);
+        let _ = code_bytes(enc, 54u32 | (2u32 << 8) | (off << 16), 3u32);
     } else {
-        let _ = code_bytes(enc, 54u32, 2u32);
+        let _ = code_bytes(enc, 54u32 | (2u32 << 8), 2u32);
         write_uleb(enc, off);
     }
 }
@@ -745,18 +906,13 @@ fn wopt_emit_rt_leave(enc: Words, ctx_loc: U32, tmp_loc: U32, leave_idx: U32) ->
     wasm_byte(enc, 11u32);
 }
 
-// Inline memory-0 slot/view probe using cached `ctx_loc`.
-// Sets `slot_loc` to the memory-0 slot pointer on hit, or 0 on miss / mock host
-// (causing every `wsh_emit_action` to fall back cleanly to the exact `rt.*` call).
-fn wopt_emit_slot_probe(rt: &WasmRtFast, handle_row: U32, slot_loc: U32, is_view: Bool) -> Unit {
+// Inner body of slot/view probe assuming `ctx_loc != 0` and `slot_loc` is already 0.
+#locality("cold")
+fn wopt_emit_slot_probe_inner(rt: &WasmRtFast, handle_row: U32, slot_loc: U32, is_view: Bool) -> Unit {
     let enc = rt.enc;
     let tape = rt.tape;
     enc[1] = 0u32;
     prove enc[1] == 0u32
-    wopt_i32_const(enc, 0u32);
-    wasm_local(enc, 33u32, slot_loc);
-    wasm_local(enc, 32u32, rt.ctx_loc);
-    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32); // if ctx != 0
     if !is_view {
         wve_push_val(enc, tape, handle_row);
         wasm_local(enc, 34u32, rt.t0); // h
@@ -822,15 +978,27 @@ fn wopt_emit_slot_probe(rt: &WasmRtFast, handle_row: U32, slot_loc: U32, is_view
         if need_h_chk { wasm_byte(enc, 11u32); }
         wasm_byte(enc, 11u32);
     }
+}
+
+// Inline memory-0 slot/view probe using cached `ctx_loc`.
+// Sets `slot_loc` to the memory-0 slot pointer on hit, or 0 on miss / mock host
+// (causing every `wsh_emit_action` to fall back cleanly to the exact `rt.*` call).
+#locality("cold")
+fn wopt_emit_slot_probe(rt: &WasmRtFast, handle_row: U32, slot_loc: U32, is_view: Bool) -> Unit {
+    let enc = rt.enc;
+    enc[1] = 0u32;
+    prove enc[1] == 0u32
+    wopt_i32_const(enc, 0u32);
+    wasm_local(enc, 33u32, slot_loc);
+    wasm_local(enc, 32u32, rt.ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32); // if ctx != 0
+    wopt_emit_slot_probe_inner(rt, handle_row, slot_loc, is_view);
     wasm_byte(enc, 11u32);
 }
 
-// Inline memory-0 element-reference (`&T`) probe using cached `ctx_loc`.
-// Unpacks `idx = i32.wrap_i64(ref)` into `idx_loc` and sets `slot_loc` to the
-// memory-0 slot pointer when `ctx != 0`, non-arena (`(idx & 0x80000000) == 0`),
-// valid live generation, and non-byte word slot; otherwise sets `slot_loc = 0`
-// so `wsh_emit_action` falls back cleanly to `rt.ref_get` / `rt.ref_set`.
-fn wopt_emit_ref_probe(rt: &WasmRtFast, ref_row: U32, slot_loc: U32, idx_loc: U32) -> Unit {
+// Inner body of element-reference (`&T`) probe assuming `ctx_loc != 0` and `slot_loc` is already 0.
+#locality("cold")
+fn wopt_emit_ref_probe_inner(rt: &WasmRtFast, ref_row: U32, slot_loc: U32, idx_loc: U32) -> Unit {
     let enc = rt.enc;
     let tape = rt.tape;
     let max_s = module_max_scratch_slots(rt.module);
@@ -839,16 +1007,12 @@ fn wopt_emit_ref_probe(rt: &WasmRtFast, ref_row: U32, slot_loc: U32, idx_loc: U3
     prove smask >= 255u32 && smask <= 4095u32
     enc[1] = 0u32;
     prove enc[1] == 0u32
-    wopt_i32_const(enc, 0u32);
-    wasm_local(enc, 33u32, slot_loc);
     wve_push_val(enc, tape, ref_row);
     wasm_local(enc, 34u32, rt.r64);
     wasm_byte(enc, 167u32); // i32.wrap_i64 -> idx
     wasm_local(enc, 34u32, idx_loc);
     wopt_i32_const(enc, 0u32);
     wasm_byte(enc, 78u32); // i32.ge_s (bit 31 clear => scratch slot, not arena)
-    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
-    wasm_local(enc, 32u32, rt.ctx_loc);
     wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
     wasm_local(enc, 32u32, rt.r64);
     let _ = code_bytes(enc, 66u32 | (32u32 << 8) | (136u32 << 16) | (167u32 << 24), 4u32); // i64.const 32; i64.shr_u; i32.wrap_i64
@@ -887,10 +1051,28 @@ fn wopt_emit_ref_probe(rt: &WasmRtFast, ref_row: U32, slot_loc: U32, idx_loc: U3
     wasm_byte(enc, 11u32);
     if need_h_chk { wasm_byte(enc, 11u32); }
     wasm_byte(enc, 11u32);
+}
+
+// Inline memory-0 element-reference (`&T`) probe using cached `ctx_loc`.
+// Unpacks `idx = i32.wrap_i64(ref)` into `idx_loc` and sets `slot_loc` to the
+// memory-0 slot pointer when `ctx != 0`, non-arena (`(idx & 0x80000000) == 0`),
+// valid live generation, and non-byte word slot; otherwise sets `slot_loc = 0`
+// so `wsh_emit_action` falls back cleanly to `rt.ref_get` / `rt.ref_set`.
+#locality("cold")
+fn wopt_emit_ref_probe(rt: &WasmRtFast, ref_row: U32, slot_loc: U32, idx_loc: U32) -> Unit {
+    let enc = rt.enc;
+    enc[1] = 0u32;
+    prove enc[1] == 0u32
+    wopt_i32_const(enc, 0u32);
+    wasm_local(enc, 33u32, slot_loc);
+    wasm_local(enc, 32u32, rt.ctx_loc);
+    wasm_byte(enc, 4u32); wasm_byte(enc, 64u32);
+    wopt_emit_ref_probe_inner(rt, ref_row, slot_loc, idx_loc);
     wasm_byte(enc, 11u32);
 }
 
 // Inline fast path for OP_RUNTIME_CALL recursion-depth and borrow services.
+#locality("cold")
 fn wopt_emit_rt_call(rt: &WasmRtFast, row: U32) -> Bool {
     let tape = rt.tape;
     let svc = (&tape.items[row]).prop_1 & RUNTIME_SVC_MASK;
