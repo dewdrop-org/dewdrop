@@ -873,7 +873,15 @@ recursive fn conditional(bounds: U64, hint: U32, nesting: U32, module: Words, ca
         if shared != 0 { return u32_pair(shared, u32_high(no)); }
     }
     let ty = if result == 1 { 0u32 } else { (&tape.items[result]).item_type.raw() };
-    u32_pair(join_branch_edges(tape, module, yes_edge, no_edge, ty, state), u32_high(no))
+    let joined = join_branch_edges(tape, module, yes_edge, no_edge, ty, state);
+    if !tape.flags.has(TAPE_FLAG_IN_PROOF_EXPR) && pattern == 0 && guard_branch == 0 {
+        if yes_value == 0 && no_value != 0 {
+            assume_pattern(tape, condition, false);
+        } else if no_value == 0 && yes_value != 0 {
+            assume_pattern(tape, condition, true);
+        }
+    }
+    u32_pair(joined, u32_high(no))
 }
 
 fn pre_arm_product(tape: &InstructionTape, first: U32, edge: U32, product: U32) -> U32 {
@@ -1048,7 +1056,34 @@ fn single_edge_move_it(tape: &InstructionTape, edge: U32) -> U32 {
     found
 }
 
-fn thread_incoming_branch(tape: &InstructionTape, edge: U32, result: U32) -> U32 {
+local fn build_last_use_table(tape: &InstructionTape, result: U32, last_use: Words) -> Unit {
+    let end = tape.len();
+    append_zero_words(last_use, end);
+    if result >= TAPE_FIRST_NODE && result < end { last_use[result] = U32_MAX; }
+    var row = TAPE_FIRST_NODE;
+    if row > end { return; }
+    while row < end {
+        invariant row <= end
+        decreases end - row
+        let op = (&tape.items[row]).kind.raw();
+        let mask = cached_link_mask(op);
+        if mask != 0u32 {
+            var input = 1u32;
+            while (mask >> input) != 0u32 {
+                if (mask & (1u32 << input)) != 0u32 {
+                    let v = tape.node_get_prop(NodeId::NodeId(row), input);
+                    if v >= TAPE_FIRST_NODE && v < end && row > last_use[v] {
+                        last_use[v] = row;
+                    }
+                }
+                input = input + 1u32;
+            }
+        }
+        row = row + 1u32;
+    }
+}
+
+fn thread_incoming_branch_fast(tape: &InstructionTape, edge: U32, result: U32, last_use: Words) -> U32 {
     returns(r => r == 0u32)
     let join = (&tape.items[edge]).prop_2;
     let mv = single_edge_move(tape, edge);
@@ -1082,7 +1117,13 @@ fn thread_incoming_branch(tape: &InstructionTape, edge: U32, result: U32) -> U32
     let opcode = (&tape.items[comparison]).kind.raw();
     let taken = equal == (opcode == 70 || opcode == 81);
     let target = if taken { (&tape.items[branch]).prop_2 } else { (&tape.items[branch]).prop_6 };
-    if target <= branch || join_test_escapes(tape, branch, phi, comparison, result) { return 0; }
+    if target <= branch { return 0; }
+    let escapes = if last_use.length >= end {
+        result == phi || result == comparison || last_use[phi] > branch || last_use[comparison] > branch
+    } else {
+        join_test_escapes(tape, branch, phi, comparison, result)
+    };
+    if escapes { return 0; }
     var detach = (&tape.items[edge]).prop_3;
     while detach != 0 {
         (&tape.items[detach]).prop_4 = 0;
@@ -1092,6 +1133,12 @@ fn thread_incoming_branch(tape: &InstructionTape, edge: U32, result: U32) -> U32
     (&tape.items[edge]).prop_5 = 0;
     (&tape.items[edge]).prop_2 = target;
     0
+}
+
+fn thread_incoming_branch(tape: &InstructionTape, edge: U32, result: U32) -> U32 {
+    returns(r => r == 0u32)
+    let empty: Array<U32> = [];
+    thread_incoming_branch_fast(tape, edge, result, &empty)
 }
 
 fn non_debug_tape_length(tape: &InstructionTape, module: Words) -> U32 {
@@ -1116,11 +1163,16 @@ fn thread_incoming_branches(tape: &InstructionTape, result: U32) -> U32 {
     if tape.header_has_flag(131116u32) { return 0; }
     if end > 66u32 && non_debug_span(tape, TAPE_FIRST_NODE, end) > 64u32 { return 0; }
     if end <= TAPE_FIRST_NODE { return 0; }
+    let last_use_buf: Array<U32> = [];
+    let last_use = &last_use_buf;
     var row = TAPE_FIRST_NODE;
     while row < end {
         invariant row <= end
         decreases end - row
-        if (&tape.items[row]).kind.raw() == OP_EDGE && (&tape.items[row]).prop_3 != 0 { thread_incoming_branch(tape, row, result); }
+        if (&tape.items[row]).kind.raw() == OP_EDGE && (&tape.items[row]).prop_3 != 0 {
+            if last_use.length == 0u32 { build_last_use_table(tape, result, last_use); }
+            thread_incoming_branch_fast(tape, row, result, last_use);
+        }
         row = row + 1u32;
     }
     0
@@ -1190,7 +1242,77 @@ fn incoming_phi_value(tape: &InstructionTape, edge: U32, phi: U32) -> U32 {
     0
 }
 
-fn compose_forwarding_edge(tape: &InstructionTape, edge: U32, result: U32) -> U32 {
+local fn build_forward_use_bounds(tape: &InstructionTape, result: U32, min_use: Words, max_use: Words) -> Unit {
+    let end = tape.len();
+    append_zero_words(min_use, end);
+    append_zero_words(max_use, end);
+    var init_i = 0u32;
+    while init_i < end {
+        invariant init_i <= end
+        decreases end - init_i
+        min_use[init_i] = U32_MAX;
+        init_i = init_i + 1u32;
+    }
+    if result >= TAPE_FIRST_NODE && result < end {
+        min_use[result] = 0u32;
+        max_use[result] = U32_MAX;
+    }
+    var row = TAPE_FIRST_NODE;
+    if row > end { return; }
+    while row < end {
+        invariant row <= end
+        decreases end - row
+        let op = (&tape.items[row]).kind.raw();
+        if op == OP_EDGE_MOVE {
+            let edge = (&tape.items[row]).prop_4;
+            if edge != 0u32 {
+                let v = (&tape.items[row]).prop_1;
+                if v >= TAPE_FIRST_NODE && v < end {
+                    if edge < min_use[v] { min_use[v] = edge; }
+                    if edge > max_use[v] { max_use[v] = edge; }
+                }
+            }
+        } else if op == OP_BOOL_PROOF {
+            let v = (&tape.items[row]).prop_1;
+            if v >= TAPE_FIRST_NODE && v < end {
+                if row < min_use[v] { min_use[v] = row; }
+                if row > max_use[v] { max_use[v] = row; }
+            }
+        } else if op != OP_PHI && op != OP_EDGE {
+            let mask = cached_link_mask(op);
+            if mask != 0u32 {
+                var input = 1u32;
+                while (mask >> input) != 0u32 {
+                    if (mask & (1u32 << input)) != 0u32 {
+                        let v = tape.node_get_prop(NodeId::NodeId(row), input);
+                        if v >= TAPE_FIRST_NODE && v < end {
+                            if row < min_use[v] { min_use[v] = row; }
+                            if row > max_use[v] { max_use[v] = row; }
+                        }
+                    }
+                    input = input + 1u32;
+                }
+            }
+        }
+        row = row + 1u32;
+    }
+}
+
+local fn forwarding_values_escape_fast(join: U32, exit: U32, result: U32, min_use: Words, max_use: Words) -> Bool {
+    if forwarding_value(result, join, exit) { return true; }
+    let lim = if exit < min_use.length { exit } else { min_use.length };
+    if join >= lim { return false; }
+    var v = join + 1u32;
+    while v < lim {
+        invariant v <= lim
+        decreases lim - v
+        if min_use[v] < join || max_use[v] > exit { return true; }
+        v = v + 1u32;
+    }
+    false
+}
+
+fn compose_forwarding_edge_fast(tape: &InstructionTape, edge: U32, result: U32, min_use: Words, max_use: Words) -> U32 {
     returns(r => r <= 1u32)
     let join = (&tape.items[edge]).prop_2;
     if join <= edge || (&tape.items[join]).kind.raw() != OP_BLOCK || (&tape.items[edge]).prop_6 != 0 { return 0; }
@@ -1215,7 +1337,12 @@ fn compose_forwarding_edge(tape: &InstructionTape, edge: U32, result: U32) -> U3
         arguments.push(value);
         move = (&tape.items[move]).prop_2;
     }
-    if !substituted || forwarding_values_escape(tape, join, exit, result) { return 0; }
+    let escapes = if min_use.length >= exit {
+        forwarding_values_escape_fast(join, exit, result, min_use, max_use)
+    } else {
+        forwarding_values_escape(tape, join, exit, result)
+    };
+    if !substituted || escapes { return 0; }
 
     // Keep each phi's linked list intact. Its old move no longer belongs to
     // an executable edge, and all replacement sources were resolved above.
@@ -1238,17 +1365,28 @@ fn compose_forwarding_edge(tape: &InstructionTape, edge: U32, result: U32) -> U3
     1
 }
 
+fn compose_forwarding_edge(tape: &InstructionTape, edge: U32, result: U32) -> U32 {
+    returns(r => r <= 1u32)
+    let empty: Array<U32> = [];
+    compose_forwarding_edge_fast(tape, edge, result, &empty, &empty)
+}
+
 fn compose_forwarding_edges(tape: &InstructionTape, result: U32) -> U32 {
     let end = tape.len();
     if end > 130u32 || !tape.header_has_flag(TAPE_FLAG_CONTROL | TAPE_FLAG_MUTABLE | TAPE_FLAG_MATCH_HALF) { return 0; }
     if end <= TAPE_FIRST_NODE { return 0; }
+    let min_use_buf: Array<U32> = [];
+    let max_use_buf: Array<U32> = [];
+    let min_use = &min_use_buf;
+    let max_use = &max_use_buf;
     var changed = 0u32;
     var row = TAPE_FIRST_NODE;
     while row < end {
         invariant row <= end
         decreases end - row
         if (&tape.items[row]).kind.raw() == OP_EDGE && (&tape.items[row]).prop_3 != 0 {
-            changed = changed | compose_forwarding_edge(tape, row, result);
+            if min_use.length == 0u32 { build_forward_use_bounds(tape, result, min_use, max_use); }
+            changed = changed | compose_forwarding_edge_fast(tape, row, result, min_use, max_use);
         }
         row = row + 1u32;
     }
@@ -1607,13 +1745,26 @@ fn lower_select(tape: &InstructionTape, branch: U32) -> U32 {
         // trivial_arm has already ruled out calls, checked reads and other
         // effects. Combine normalized results without a conditional move.
         let cond = unalias_it(tape, test);
-        if pty == TY_BOOL && comparison_bit(tape, cond) &&
-            (left == cond || ((&tape.items[left]).kind.raw() == OP_CONST && constant_bits_at(tape, left) == 1u64)) && comparison_bit(tape, right) {
+        let l_is_c1 = left > 1u32 && (&tape.items[left]).kind.raw() == OP_CONST && constant_bits_at(tape, left) == 1u64;
+        let l_is_c0 = left > 1u32 && (&tape.items[left]).kind.raw() == OP_CONST && constant_bits_at(tape, left) == 0u64;
+        let r_is_c1 = right > 1u32 && (&tape.items[right]).kind.raw() == OP_CONST && constant_bits_at(tape, right) == 1u64;
+        let r_is_c0 = right > 1u32 && (&tape.items[right]).kind.raw() == OP_CONST && constant_bits_at(tape, right) == 0u64;
+        if pty == TY_BOOL && (left == cond || l_is_c1) && (right == cond || r_is_c0) {
+            (&tape.items[phi]).kind = ItemKind::ItemKind(OP_ALIAS);
+            (&tape.items[phi]).prop_1 = test;
+        } else if pty == TY_BOOL && l_is_c0 && right == cond {
+            (&tape.items[phi]).kind = ItemKind::ItemKind(OP_ALIAS);
+            (&tape.items[phi]).prop_1 = left;
+        } else if pty == TY_BOOL && left == cond && r_is_c1 {
+            (&tape.items[phi]).kind = ItemKind::ItemKind(OP_ALIAS);
+            (&tape.items[phi]).prop_1 = right;
+        } else if pty == TY_BOOL && comparison_bit(tape, cond) &&
+            (left == cond || l_is_c1) && comparison_bit(tape, right) {
             (&tape.items[phi]).kind = ItemKind::ItemKind(OP_I32_OR);
             (&tape.items[phi]).prop_1 = cond;
             (&tape.items[phi]).prop_2 = right;
         } else if pty == TY_BOOL && comparison_bit(tape, cond) &&
-            (right == cond || ((&tape.items[right]).kind.raw() == OP_CONST && constant_bits_at(tape, right) == 0u64)) && comparison_bit(tape, left) {
+            (right == cond || r_is_c0) && comparison_bit(tape, left) {
             (&tape.items[phi]).kind = ItemKind::ItemKind(OP_I32_AND);
             (&tape.items[phi]).prop_1 = cond;
             (&tape.items[phi]).prop_2 = left;

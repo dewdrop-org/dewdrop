@@ -869,8 +869,16 @@ local fn try_fold_write_rhs_safe_node(tape: &InstructionTape, scan: U32, r: U32)
     if p1 == r { return false; }
     if sop == OP_ALIAS || sop == OP_REBRAND || sop == OP_BOOL_PROOF ||
         sop == OP_U32_LOW || sop == OP_U32_HIGH || sop == OP_U32_FROM_U8 ||
+        sop == OP_U8_SHR_IMM ||
         sop == OP_OBJECT_LOAD || sop == OP_I32_WRAP_I64 ||
-        sop == OP_I64_EXTEND_I32_S || sop == OP_I64_EXTEND_I32_U {
+        sop == OP_I64_EXTEND_I32_S || sop == OP_I64_EXTEND_I32_U ||
+        sop == OP_F32_NEG || sop == OP_F64_NEG ||
+        sop == OP_F32_ABS || sop == OP_F64_ABS ||
+        sop == OP_F32_SQRT || sop == OP_F64_SQRT ||
+        sop == OP_F32_DEMOTE_F64 || sop == OP_F64_PROMOTE_F32 ||
+        (sop >= OP_F32_CONVERT_I32_S && sop <= OP_F64_CONVERT_I64_U) ||
+        sop == OP_F32_REINTERPRET || sop == OP_F64_REINTERPRET ||
+        sop == OP_I32_REINTERPRET || sop == OP_I64_REINTERPRET {
         return true;
     }
     if p2 == r { return false; }
@@ -881,13 +889,14 @@ local fn try_fold_write_rhs_safe_node(tape: &InstructionTape, scan: U32, r: U32)
         return true;
     }
     if sop >= OP_I32_EQ && sop <= OP_I64_GE_U { return true; }
+    if float_arithmetic(sop) { return true; }
     if (sop >= OP_I32_ADD && sop <= OP_I32_MUL) || (sop >= OP_I32_AND && sop <= OP_I32_SHR_U) { return true; }
     (sop >= OP_I64_ADD && sop <= OP_I64_MUL) || (sop >= OP_I64_AND && sop <= OP_I64_SHR_U)
 }
 
 // Fold a syntactically fresh, non-escaping temporary `(&arr[idx]).field` /
-// `(&arr[idx]).field = val` on a power-of-two inline struct array (e.g., 8-word
-// TapeItem) directly into `guard.bounds(idx, wlen >> shift)` +
+// `(&arr[idx]).field = val` on an inline struct array (both power-of-two and
+// arbitrary word strides up to 512) directly into bounds guard +
 // `SVC_ARRAY_GET32`/`SVC_ARRAY_SET32`, enabling loop slot-hoisting while
 // preserving exact trap-70 OOB semantics and `--debug-info=full` `.text` parity.
 // Returns `u32_pair(handle, widx)` if folded, or `0u64` otherwise.
@@ -920,9 +929,9 @@ fn try_fold_temp_array_elem_ref(tape: &InstructionTape, root_ref: U32, word_off:
     let wraw = (&tape.items[wrow]).prop_1;
     if (wraw & U32_SIGN_BIT) == 0u32 { return 0u64; }
     let words = wraw & U32_LOW31_MASK;
+    if words == 0u32 || words > 512u32 || word_off >= words || width_words > words - word_off { return 0u64; }
     let shift = ref_pow2_shift(words);
-    if shift == 0u32 || shift > 30u32 || word_off >= words || width_words > words - word_off { return 0u64; }
-    prove shift >= 1u32 && shift <= 30u32
+    let is_pow2 = words == 1u32 || (shift >= 1u32 && shift <= 30u32);
     let handle = (&tape.items[a0]).prop_1;
     let pos = (&tape.items[a1]).prop_1;
     if (&tape.items[pos]).item_type.raw() != TY_U32 { return 0u64; }
@@ -939,16 +948,29 @@ fn try_fold_temp_array_elem_ref(tape: &InstructionTape, root_ref: U32, word_off:
     }
     let pos_u = unalias_it(tape, pos);
     let need_exact_len = is_write && (word_off == 0u32 || width_words != 1u32);
-    let max_el = 1u32 << (31u32 - shift);
+    let max_el = if words == 1u32 {
+        U32_SIGN_BIT
+    } else if is_pow2 {
+        1u32 << (31u32 - shift)
+    } else {
+        U32_SIGN_BIT / words
+    };
     if !need_exact_len && pos_u >= TAPE_FIRST_NODE && pos_u < tape.len() &&
         (&tape.items[pos_u]).kind.raw() == OP_CONST {
         let pv = constant_bits_at(tape, pos_u);
         if pv < u32_pair(max_el, 0u32) {
-            let widx_c = constant_node(tape, TY_U32, (pv << u32_pair(shift, 0u32)) + u32_pair(word_off, 0u32));
+            let scaled = if words == 1u32 {
+                pv
+            } else if is_pow2 {
+                pv << u32_pair(shift, 0u32)
+            } else {
+                pv * u32_pair(words, 0u32)
+            };
+            let widx_c = constant_node(tape, TY_U32, scaled + u32_pair(word_off, 0u32));
             return u32_pair(handle, widx_c);
         }
     }
-    if !need_exact_len {
+    if !need_exact_len && is_pow2 && words > 1u32 {
         var found_shl = 0u32;
         var found_gb = false;
         let back_lim = tape.len();
@@ -987,21 +1009,28 @@ fn try_fold_temp_array_elem_ref(tape: &InstructionTape, root_ref: U32, word_off:
             return u32_pair(handle, widx_r);
         }
     }
-    let shift_node = constant_node(tape, TY_U32, u32_pair(shift, 0u32));
     tape.header_add_flag(TAPE_FLAG_GUARD);
     if need_exact_len {
         let wlen = runtime_one(tape, SVC_ARRAY_LEN32, handle, TY_U32);
-        let elen = lower_operation(tape, 62, wlen, shift_node);
+        let elen = if words == 1u32 {
+            wlen
+        } else if is_pow2 {
+            lower_operation(tape, 62, wlen, constant_node(tape, TY_U32, u32_pair(shift, 0u32)))
+        } else {
+            lower_operation(tape, 47, wlen, constant_node(tape, TY_U32, u32_pair(words, 0u32)))
+        };
         let _ = guard_node(tape, OP_GUARD_BOUNDS, pos, elen);
     } else {
-        // Guarding `pos < (1 << (31 - shift))` prevents u32 wrap in `pos << shift`
-        // and matches `dd_array_ref`'s `off64 < 2^31` bound; `SVC_ARRAY_GET32` /
-        // `SVC_ARRAY_SET32` (at `word_off != 0`, which can never equal `elem_count << shift`)
-        // then enforces exact `< wlen`.
         let max_elems = constant_node(tape, TY_U32, u32_pair(max_el, 0u32));
         let _ = guard_node(tape, OP_GUARD_BOUNDS, pos, max_elems);
     }
-    let base_w = lower_operation(tape, 60, pos, shift_node);
+    let base_w = if words == 1u32 {
+        pos
+    } else if is_pow2 {
+        lower_operation(tape, 60, pos, constant_node(tape, TY_U32, u32_pair(shift, 0u32)))
+    } else {
+        lower_operation(tape, 42, pos, constant_node(tape, TY_U32, u32_pair(words, 0u32)))
+    };
     let widx = if word_off == 0u32 { base_w } else { lower_operation(tape, 43, base_w, constant_node(tape, TY_U32, u32_pair(word_off, 0u32))) };
     u32_pair(handle, widx)
 }
@@ -2115,26 +2144,137 @@ fn demanded_parameter_region(tape: &InstructionTape, owner: U32, words: U32) -> 
     first | (span << 9)
 }
 
+// Single-pass O(N) demanded-field bitmask collector across all eligible
+// aggregate parameters of `routine` (replaces O(P * N) per-parameter scans).
+// `p_state` has stride 6 per candidate param: [ord, words, first, end, fields, bad].
+const PREQ_STRIDE: U32 = 6
+
+local fn record_param_region_use(
+    tape: &InstructionTape,
+    row_op: U64,
+    val: U32,
+    p_map: Words,
+    p_state: Words,
+) -> Unit {
+    if val >= p_map.length { return; }
+    let idx1 = p_map[val];
+    if idx1 == 0u32 { return; }
+    prove idx1 >= 1u32;
+    let base = (idx1 - 1u32) * PREQ_STRIDE;
+    if p_state[base + 5u32] != 0u32 { return; }
+    let row = u32_low(row_op);
+    let op = u32_high(row_op);
+    if (&tape.items[row]).prop_1 != val || (op != OP_OBJECT_STORE && op != OP_OBJECT_LOAD) {
+        p_state[base + 5u32] = 1u32;
+        return;
+    }
+    if op == OP_OBJECT_LOAD {
+        let slot = (&tape.items[row]).prop_2;
+        if slot >= p_state[base + 1u32] {
+            p_state[base + 5u32] = 1u32;
+            return;
+        }
+        if slot < p_state[base + 2u32] { p_state[base + 2u32] = slot; }
+        if slot >= p_state[base + 3u32] { p_state[base + 3u32] = slot + 1u32; }
+        p_state[base + 4u32] = p_state[base + 4u32] | (1u32 << slot);
+    } else if (&tape.items[row]).prop_2 == val {
+        p_state[base + 5u32] = 1u32;
+    }
+}
+
 fn record_parameter_regions(tape: &InstructionTape, module: Words, routine: U32, result: U32) -> U32 {
     returns(r => r == 0u32)
     if module[routine + MOD_FN_KIND] != MOD_KIND_FN || module[routine + MOD_FN_FULL_PARAMS] == 0 || recursive_function(module, routine) { return 0; }
     let params_end = tape.params_end.raw();
+    let n_nodes = tape.len();
+    if params_end <= TAPE_FIRST_NODE || params_end > n_nodes { return 0; }
+    let p_state: Array<U32> = [];
+    let p_map: Array<U32> = [];
+    var np = 0u32;
     var row = TAPE_FIRST_NODE;
-    var table = 0u32;
     while row < params_end {
+        invariant row <= params_end
+        decreases params_end - row
         let ty = (&tape.items[row]).item_type.raw();
         if (&tape.items[row]).kind.raw() == OP_PARAM && row != result && inline_aggregate(ty) && !shape_has_owned_array_ty(module, ty) {
             let words = aggregate_words(module, ty);
-            if words > 1 && words <= 32 {
-                let region = demanded_parameter_region(tape, row, words);
-                if region != 0 {
-                    if table == 0 {
-                        let head = module_info(module) + 17;
+            if words > 1u32 && words <= 32u32 {
+                if p_map.length == 0u32 { append_zero_words(&p_map, params_end); }
+                np = np + 1u32;
+                p_state.push((&tape.items[row]).prop_1);
+                p_state.push(words);
+                p_state.push(words);
+                p_state.push(0u32);
+                p_state.push(0u32);
+                p_state.push(0u32);
+                p_map[row] = np;
+            }
+        }
+        row = row + 1u32;
+    }
+    if np == 0u32 { return 0u32; }
+    var scan = TAPE_FIRST_NODE;
+    while scan < n_nodes {
+        invariant scan <= n_nodes
+        decreases n_nodes - scan
+        let op = (&tape.items[scan]).kind.raw();
+        if op == OP_OBJECT_LOAD || op == OP_OBJECT_STORE {
+            let ro = u32_pair(scan, op);
+            record_param_region_use(tape, ro, (&tape.items[scan]).prop_1, &p_map, &p_state);
+            if op == OP_OBJECT_STORE {
+                record_param_region_use(tape, ro, (&tape.items[scan]).prop_2, &p_map, &p_state);
+            }
+        } else if op == OP_BINDING || op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_CONST || op == OP_PARAM ||
+            op == OP_BLOCK || op == OP_PARAM_U8 || op == OP_BYTES_LITERAL || op == OP_PLANNER_BARRIER ||
+            op == OP_UNREACHABLE || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_TAG_FACT {
+            // Cannot consume a scratch aggregate handle.
+        } else if op == OP_SELECT {
+            let ro = u32_pair(scan, op);
+            record_param_region_use(tape, ro, (&tape.items[scan]).prop_1, &p_map, &p_state);
+            record_param_region_use(tape, ro, (&tape.items[scan]).prop_2, &p_map, &p_state);
+            record_param_region_use(tape, ro, (&tape.items[scan]).prop_6, &p_map, &p_state);
+        } else {
+            let p1 = (&tape.items[scan]).prop_1;
+            if p1 < params_end && p_map[p1] != 0u32 && uses_scratch_owner(tape, scan, p1) {
+                p_state[(p_map[p1] - 1u32) * PREQ_STRIDE + 5u32] = 1u32;
+            }
+            let p2 = (&tape.items[scan]).prop_2;
+            if p2 < params_end && p_map[p2] != 0u32 && uses_scratch_owner(tape, scan, p2) {
+                p_state[(p_map[p2] - 1u32) * PREQ_STRIDE + 5u32] = 1u32;
+            }
+            let p3 = (&tape.items[scan]).prop_3;
+            if p3 < params_end && p_map[p3] != 0u32 && uses_scratch_owner(tape, scan, p3) {
+                p_state[(p_map[p3] - 1u32) * PREQ_STRIDE + 5u32] = 1u32;
+            }
+            let p6 = (&tape.items[scan]).prop_6;
+            if p6 < params_end && p_map[p6] != 0u32 && uses_scratch_owner(tape, scan, p6) {
+                p_state[(p_map[p6] - 1u32) * PREQ_STRIDE + 5u32] = 1u32;
+            }
+        }
+        scan = scan + 1u32;
+    }
+    var table = 0u32;
+    var pi = 0u32;
+    while pi < np {
+        invariant pi <= np
+        decreases np - pi
+        let base = pi * PREQ_STRIDE;
+        if p_state[base + 5u32] == 0u32 {
+            let first = p_state[base + 2u32];
+            let end_w = p_state[base + 3u32];
+            let words = p_state[base + 1u32];
+            if first < end_w && end_w - first < words {
+                let span = end_w - first;
+                let interval = p_state[base + 4u32] >> first;
+                if (interval & (interval + 1u32)) == 0u32 {
+                    let region = first | (span << 9u32);
+                    if table == 0u32 {
+                        let head = module_info(module) + MOD_INFO_DEMANDED_REGIONS;
                         let entry = module.length;
                         module.push(routine);
                         module.push(module[head]);
                         table = module.length;
-                        let arity = module[routine + 2];
+                        let arity = module[routine + MOD_FN_ARITY];
                         var ordinal = 0u32;
                         while ordinal < arity {
                             invariant ordinal <= arity
@@ -2143,18 +2283,20 @@ fn record_parameter_regions(tape: &InstructionTape, module: Words, routine: U32,
                             ordinal = ordinal + 1;
                         }
                         module[head] = entry;
+                        module[routine + MOD_FN_SIG_FLAGS] = module[routine + MOD_FN_SIG_FLAGS] | DECL_CONST_INLINE_CHECKED_BIT;
                     }
-                    module[table + (&tape.items[row]).prop_1] = region;
+                    module[table + p_state[base]] = region;
                 }
             }
         }
-        row = row + 1u32;
+        pi = pi + 1u32;
     }
-    0
+    0u32
 }
 
 fn parameter_regions(module: Words, routine: U32) -> U32 {
-    var entry = module[module_info(module) + 17];
+    if (module[routine + MOD_FN_SIG_FLAGS] & DECL_CONST_INLINE_CHECKED_BIT) == 0u32 { return 0u32; }
+    var entry = module[module_info(module) + MOD_INFO_DEMANDED_REGIONS];
     while entry != 0 {
         let found = module[entry];
         if found == routine {
