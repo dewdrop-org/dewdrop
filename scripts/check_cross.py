@@ -20,7 +20,10 @@ RVV_FIXTURES = frozenset({
     "simd-lanes.dew", "simd-loops.dew", "simd-first-class-ops.dew",
     "simd-fp16.dew", "rvv-variant-pressure.dew",
     "shared-mid-end-simd.dew",
-    "checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew",
+})
+RV64_NON_RVV_SIMD_FIXTURES = frozenset({
+    "simd-lanes.dew", "simd-loops.dew", "simd-first-class-ops.dew",
+    "shared-mid-end-simd.dew",
 })
 FIXTURES = (
     "self-host-native.dew", "ir-pruning.dew",
@@ -94,15 +97,20 @@ def check_target(args, work, target, qemu):
         exe = work / f"{target}-{tag}"
         half = fixture == "simd-fp16.dew"
         profile = target + "-fp16" if half else target
-        extra_compile = ("--rvv",) if (not arm and fixture == "simd-loops.dew") else ()
+        extra_compile = ("--rvv",) if (not arm and fixture in RVV_FIXTURES) else ()
         compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, obj, extra_compile)
-        if not arm and fixture == "simd-loops.dew":
-            # Verify default RV64GC (-Drvv=false) does NOT leak RVV instructions into byte reductions.
+        if not arm and fixture in RV64_NON_RVV_SIMD_FIXTURES:
+            # Verify default RV64GC (-Drvv=false) emits zero RVV instructions and passes under rv64,v=false.
             gc_sl_obj = work / f"{target}-gc-{tag}.o"
+            gc_sl_exe = work / f"{target}-gc-{tag}"
             compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, gc_sl_obj)
-            gc_sum_asm = body(args, gc_sl_obj, "sum_bytes", extra_objdump)
-            if b"vsetvli" in gc_sum_asm or b"vsetivli" in gc_sum_asm or b"vwredsumu.vs" in gc_sum_asm:
-                raise AssertionError(f"default RV64GC (-Drvv=false) leaked RVV into sum_bytes in {gc_sl_obj}")
+            gc_asm, _ = run(args.objdump, "-d", *extra_objdump, gc_sl_obj)
+            if b"vsetvli" in gc_asm or b"vsetivli" in gc_asm or b"vwredsumu.vs" in gc_asm or b"vrgather.vv" in gc_asm:
+                raise AssertionError(f"default RV64GC (-Drvv=false) leaked RVV into {fixture} ({gc_sl_obj})")
+            link_program(args, work, target, shared, gc_sl_obj, gc_sl_exe)
+            gc_out, gc_err = run(qemu, "-cpu", "rv64,v=false", gc_sl_exe, status=42)
+            if gc_out or gc_err:
+                raise AssertionError(f"default RV64GC (-Drvv=false) {fixture} produced {gc_out!r} {gc_err!r}")
         header, _ = run(args.readelf, "-hrW", obj)
         if not re.search(rb"Machine:\s+" + machine + rb"\b", header):
             raise AssertionError(f"wrong ELF machine in {obj}")
@@ -155,7 +163,7 @@ def check_target(args, work, target, qemu):
             # Verify --opt=release --debug-info=full emits byte-identical .text to --opt=release.
             dbg_obj = work / f"{target}-{tag}-dbgfull.o"
             compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, dbg_obj,
-                        ("--opt=release", "--debug-info=full"))
+                        (*extra_compile, "--opt=release", "--debug-info=full"))
             rel_text, _ = run(args.readelf, "-x", ".text", obj)
             dbg_text, _ = run(args.readelf, "-x", ".text", dbg_obj)
             if rel_text != dbg_text:
