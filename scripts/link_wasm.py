@@ -521,7 +521,7 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_ent
     if test_entry is not None:
         if not test_entry.startswith(".test.") or test_entry not in functions:
             raise ValueError(f"unknown Dew test entry {test_entry!r}")
-        if functions & {"run", "main"}:
+        if "run" in functions:
             raise ValueError("Dew test entries require a module built with --test")
     elif bench_entry is not None:
         if not bench_entry.startswith(".bench.") or bench_entry not in functions:
