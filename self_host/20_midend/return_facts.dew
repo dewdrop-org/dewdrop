@@ -1174,31 +1174,9 @@ fn rf_analyze_array_return(
     let recs_off = solver_buf[1];
     let arity = module[routine + MOD_FN_ARITY];
     var dest = 0u32;
-    let handles_buf: Array<U32> = [];
+    let handles_buf: Array<U32> = [0u32];
     let handles = &handles_buf;
-    var r = TAPE_FIRST_NODE;
-    while r < n_nodes {
-        let op = (&tape.items[r]).kind.raw();
-        if op == OP_PARAM && (&tape.items[r]).prop_1 == arity && owned_array(repr_type(module, (&tape.items[r]).item_type.raw())) {
-            dest = r;
-            break;
-        }
-        r = r + 1u32;
-    }
-    if dest == 0u32 { return 0u64; }
-    handles.push(dest);
-    r = TAPE_FIRST_NODE;
-    while r < n_nodes && handles.length < RF_MAX_HANDLES {
-        let op = (&tape.items[r]).kind.raw();
-        if r != dest && ((op == OP_PARAM && (owned_array(repr_type(module, (&tape.items[r]).item_type.raw())) || array_view(repr_type(module, (&tape.items[r]).item_type.raw())))) ||
-            (op == OP_RUNTIME_CALL && (((&tape.items[r]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW || ((&tape.items[r]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8))) {
-            handles.push(r);
-        }
-        r = r + 1u32;
-    }
-    let hcount = handles.length;
-
-    // Index basic blocks: block 0 starts at TAPE_FIRST_NODE; subsequent blocks start at each OP_BLOCK.
+    // Single pass: locate dest handle, collect other array/view handles, and index basic blocks.
     let blk_of_buf: Array<U32> = [];
     let blk_of = &blk_of_buf;
     append_zero_words(blk_of, n_nodes);
@@ -1207,17 +1185,33 @@ fn rf_analyze_array_return(
     let blk_end_buf: Array<U32> = [];
     let blk_end = &blk_end_buf;
     var cur_b = 0u32;
-    r = TAPE_FIRST_NODE;
+    var r = TAPE_FIRST_NODE;
     while r < n_nodes {
-        if (&tape.items[r]).kind.raw() == OP_BLOCK {
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK {
             blk_end.push(r);
             cur_b = blk_start.length;
             if cur_b >= RF_MAX_BLOCKS { return 0u64; }
             blk_start.push(r);
+        } else if op == OP_PARAM {
+            let pty = repr_type(module, (&tape.items[r]).item_type.raw());
+            if dest == 0u32 && (&tape.items[r]).prop_1 == arity && owned_array(pty) {
+                dest = r;
+                handles[0] = dest;
+            } else if handles.length < RF_MAX_HANDLES && (owned_array(pty) || array_view(pty)) {
+                handles.push(r);
+            }
+        } else if op == OP_RUNTIME_CALL && handles.length < RF_MAX_HANDLES {
+            let svc = (&tape.items[r]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
+                handles.push(r);
+            }
         }
         blk_of[r] = cur_b;
         r = r + 1u32;
     }
+    if dest == 0u32 { return 0u64; }
+    let hcount = handles.length;
     blk_end.push(n_nodes);
     let n_blks = blk_start.length;
 
@@ -2224,17 +2218,28 @@ local fn rf_scalar_param_rel_masks(tape: &InstructionTape, rv_in: U32, arity: U3
     rf_scalar_param_rel_leaf(tape, rv, arity, valid_scalar_mask)
 }
 
+struct RfSolverScratch {
+    facts: Words;
+    row_bot: Words;
+    row_lt: Words;
+    dom_buf: Words;
+    tmp_a: Words;
+    tmp_b: Words;
+    out_res: Words;
+}
+
 // Compute per-node unsigned facts [k0, k1, umin, umax], `row_bot`, and `row_lt` for a scalar-returning function,
 // then meet across all normal returns (`OP_RETURN` and reachable `tail`).
-// Writes [is_bot, flags, umin_lo, umin_hi, umax_lo, umax_hi, lt_mask] into `out_res`.
-fn rf_analyze_scalar_return(
+// Writes [is_bot, flags, umin_lo, umin_hi, umax_lo, umax_hi, lt_mask] into `sc.out_res`.
+fn rf_analyze_scalar_return_sc(
     tape: &InstructionTape,
     module: Words,
     fn_tail: U64,
     rmap: Words,
     solver_buf: Words,
-    out_res: Words,
+    sc: &RfSolverScratch
 ) -> Unit {
+    let out_res = sc.out_res;
     // solver_buf encodes: states_off at [0], recs_off at [1], followed by states[] and recs[]
     let routine = u32_low(fn_tail);
     let tail = u32_high(fn_tail);
@@ -2286,29 +2291,32 @@ fn rf_analyze_scalar_return(
         return;
     }
 
-    let facts_buf: Array<U32> = [];
-    let facts = &facts_buf;
+    let facts = sc.facts;
+    let _ = reset_words(facts, 0u32);
     append_zero_words(facts, n_nodes << 3u32);
-    let row_bot_buf: Array<U32> = [];
-    let row_bot = &row_bot_buf;
+    let row_bot = sc.row_bot;
+    let _ = reset_words(row_bot, 0u32);
     append_zero_words(row_bot, n_nodes);
-    let row_lt_buf: Array<U32> = [];
-    let row_lt = &row_lt_buf;
+    let row_lt = sc.row_lt;
+    let _ = reset_words(row_lt, 0u32);
     append_zero_words(row_lt, n_nodes);
 
-    let dom_buf: Array<U32> = [];
+    let dom_buf = sc.dom_buf;
+    let _ = reset_words(dom_buf, 0u32);
     let dom_ctx = if tape.flags.has(TAPE_FLAG_CONTROL | TAPE_FLAG_GUARD) || g_entry != 0 {
-        rf_build_dom_ctx(tape, module, routine, &dom_buf)
+        rf_build_dom_ctx(tape, module, routine, dom_buf)
     } else {
-        rf_dom_ctx_empty(&dom_buf)
+        rf_dom_ctx_empty(dom_buf)
     };
 
     let states_off = solver_buf[0];
     let recs_off = solver_buf[1];
-    let tmp_a: Array<U32> = [];
-    append_zero_words(&tmp_a, RF_ST_WORDS);
-    let tmp_b: Array<U32> = [];
-    append_zero_words(&tmp_b, RF_ST_WORDS);
+    let tmp_a = sc.tmp_a;
+    let _ = reset_words(tmp_a, 0u32);
+    append_zero_words(tmp_a, RF_ST_WORDS);
+    let tmp_b = sc.tmp_b;
+    let _ = reset_words(tmp_b, 0u32);
+    append_zero_words(tmp_b, RF_ST_WORDS);
     var has_mut_phi = false;
 
     var id = TAPE_FIRST_NODE;
@@ -2498,13 +2506,13 @@ fn rf_analyze_scalar_return(
                         tmp_a[0] = u32_low(tmin0); tmp_a[1] = u32_high(tmin0);
                         tmp_a[2] = u32_low(tmax0); tmp_a[3] = u32_high(tmax0);
                         tmp_a[4] = row_lt[tv];
-                        rf_refine_scalar_cond(tape, tv, sc, true, valid_len_mask, &tmp_a);
+                        rf_refine_scalar_cond(tape, tv, sc, true, valid_len_mask, tmp_a);
 
                         let fmin0 = fact_umin(facts, fv); let fmax0 = fact_umax(facts, fv);
                         tmp_b[0] = u32_low(fmin0); tmp_b[1] = u32_high(fmin0);
                         tmp_b[2] = u32_low(fmax0); tmp_b[3] = u32_high(fmax0);
                         tmp_b[4] = row_lt[fv];
-                        rf_refine_scalar_cond(tape, fv, sc, false, valid_len_mask, &tmp_b);
+                        rf_refine_scalar_cond(tape, fv, sc, false, valid_len_mask, tmp_b);
 
                         if tb != 0u32 {
                             umin = u32_pair(tmp_b[0], tmp_b[1]);
@@ -2546,7 +2554,7 @@ fn rf_analyze_scalar_return(
                         if row_bot[pv] == 0u32 {
                             all_b = false;
                             tmp_a[4] = row_lt[pv];
-                            rf_refine_at_point(tape, dom_ctx, u32_pair(pv, pe), valid_len_mask, facts, &tmp_a);
+                            rf_refine_at_point(tape, dom_ctx, u32_pair(pv, pe), valid_len_mask, facts, tmp_a);
                             let mn = u32_pair(tmp_a[0], tmp_a[1]);
                             let mx = u32_pair(tmp_a[2], tmp_a[3]);
                             if mn < pmin { pmin = mn; }
@@ -2612,7 +2620,7 @@ fn rf_analyze_scalar_return(
                                             if ord < 32u32 && (valid_len_mask & (1u32 << ord)) != 0u32 {
                                                 // Verify len >= 1 (no underflow) via entry fact or dominating guard/branch!
                                                 tmp_a[4] = 0u32;
-                                                rf_refine_at_point(tape, dom_ctx, u32_pair(sl, cand), 0u32, facts, &tmp_a);
+                                                rf_refine_at_point(tape, dom_ctx, u32_pair(sl, cand), 0u32, facts, tmp_a);
                                                 if u32_pair(tmp_a[0], tmp_a[1]) >= 1u64 || (dom_ctx.valid && dom_ctx.data[dom_ctx.pmin_off + ord] >= 1u32) {
                                                     lt_m = lt_m | (1u32 << ord);
                                                 }
@@ -2945,7 +2953,7 @@ fn rf_analyze_scalar_return(
                         if row_bot[cv] == 0u32 {
                             all_bot = false;
                             tmp_a[4] = row_lt[cv];
-                            rf_refine_at_point(tape, dom_ctx, u32_pair(cv, ce), valid_len_mask, facts, &tmp_a);
+                            rf_refine_at_point(tape, dom_ctx, u32_pair(cv, ce), valid_len_mask, facts, tmp_a);
                             let cmn = u32_pair(tmp_a[0], tmp_a[1]);
                             let cmx = u32_pair(tmp_a[2], tmp_a[3]);
                             if cmn < pmin { pmin = cmn; }
@@ -2999,7 +3007,7 @@ fn rf_analyze_scalar_return(
                 if row_bot[rv] == 0u32 {
                     all_ret_bot = false;
                     tmp_a[4] = row_lt[rv];
-                    rf_refine_at_point(tape, dom_ctx, u32_pair(rv, id), valid_len_mask, facts, &tmp_a);
+                    rf_refine_at_point(tape, dom_ctx, u32_pair(rv, id), valid_len_mask, facts, tmp_a);
                     let cmn = u32_pair(tmp_a[0], tmp_a[1]);
                     let cmx = u32_pair(tmp_a[2], tmp_a[3]);
                     if cmn < r_min { r_min = cmn; }
@@ -3029,7 +3037,7 @@ fn rf_analyze_scalar_return(
                     last_id = last_id - 1u32;
                 }
                 tmp_a[4] = row_lt[rv];
-                rf_refine_at_point(tape, dom_ctx, u32_pair(rv, last_id), valid_len_mask, facts, &tmp_a);
+                rf_refine_at_point(tape, dom_ctx, u32_pair(rv, last_id), valid_len_mask, facts, tmp_a);
                 let cmn = u32_pair(tmp_a[0], tmp_a[1]);
                 let cmx = u32_pair(tmp_a[2], tmp_a[3]);
                 if cmn < r_min { r_min = cmn; }
@@ -3072,6 +3080,32 @@ fn rf_analyze_scalar_return(
     out_res[4] = u32_low(r_max);
     out_res[5] = u32_high(r_max);
     out_res[6] = extra_w;
+}
+
+fn rf_analyze_scalar_return(
+    tape: &InstructionTape,
+    module: Words,
+    fn_tail: U64,
+    rmap: Words,
+    solver_buf: Words,
+    out_res: Words,
+) -> Unit {
+    let sc_facts: Array<U32> = [];
+    let sc_bot: Array<U32> = [];
+    let sc_lt: Array<U32> = [];
+    let sc_dom: Array<U32> = [];
+    let sc_ta: Array<U32> = [];
+    let sc_tb: Array<U32> = [];
+    let sc = RfSolverScratch::{
+        facts: &sc_facts;
+        row_bot: &sc_bot;
+        row_lt: &sc_lt;
+        dom_buf: &sc_dom;
+        tmp_a: &sc_ta;
+        tmp_b: &sc_tb;
+        out_res: out_res;
+    };
+    rf_analyze_scalar_return_sc(tape, module, fn_tail, rmap, solver_buf, &sc);
 }
 
 // Monotonic merge with bounded widening for routine `idx` in the interprocedural solver.
@@ -3277,6 +3311,36 @@ fn rf_solve_parallel_worker(wid: U32) -> U32 {
     let fix_all = &fix_all_buf;
     let tape = InstructionTape::new();
     let cand_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let ser_sc_facts: Array<U32> = [];
+    let ser_sc_bot: Array<U32> = [];
+    let ser_sc_lt: Array<U32> = [];
+    let ser_sc_dom: Array<U32> = [];
+    let ser_sc_ta: Array<U32> = [];
+    let ser_sc_tb: Array<U32> = [];
+    let ser_rf_sc = RfSolverScratch::{
+        facts: &ser_sc_facts;
+        row_bot: &ser_sc_bot;
+        row_lt: &ser_sc_lt;
+        dom_buf: &ser_sc_dom;
+        tmp_a: &ser_sc_ta;
+        tmp_b: &ser_sc_tb;
+        out_res: &cand_buf;
+    };
+    let sc_facts: Array<U32> = [];
+    let sc_bot: Array<U32> = [];
+    let sc_lt: Array<U32> = [];
+    let sc_dom: Array<U32> = [];
+    let sc_ta: Array<U32> = [];
+    let sc_tb: Array<U32> = [];
+    let rf_sc = RfSolverScratch::{
+        facts: &sc_facts;
+        row_bot: &sc_bot;
+        row_lt: &sc_lt;
+        dom_buf: &sc_dom;
+        tmp_a: &sc_ta;
+        tmp_b: &sc_tb;
+        out_res: &cand_buf;
+    };
     while true {
         let j = par_next_job();
         if j == U32_MAX { break; }
@@ -3293,7 +3357,7 @@ fn rf_solve_parallel_worker(wid: U32) -> U32 {
             cand_buf[2] = 0; cand_buf[3] = 0; cand_buf[4] = 0; cand_buf[5] = 0;
             cand_buf[6] = mlen;
         } else {
-            rf_analyze_scalar_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &cand_buf);
+            rf_analyze_scalar_return_sc(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &rf_sc);
         }
         let c_off = par_append_words(code_all, &cand_buf);
         let _ = par_record_job(j, u32_pair(wid, c_off), u32_pair(7u32, 0u32), u32_pair(0u32, 0u32), 0u32);
@@ -3411,6 +3475,21 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
 
     let tape = InstructionTape::new();
     let cand_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let ser_sc_facts: Array<U32> = [];
+    let ser_sc_bot: Array<U32> = [];
+    let ser_sc_lt: Array<U32> = [];
+    let ser_sc_dom: Array<U32> = [];
+    let ser_sc_ta: Array<U32> = [];
+    let ser_sc_tb: Array<U32> = [];
+    let ser_rf_sc = RfSolverScratch::{
+        facts: &ser_sc_facts;
+        row_bot: &ser_sc_bot;
+        row_lt: &ser_sc_lt;
+        dom_buf: &ser_sc_dom;
+        tmp_a: &ser_sc_ta;
+        tmp_b: &ser_sc_tb;
+        out_res: &cand_buf;
+    };
 
     // Phase 1: Solve all acyclic DAG functions bottom-up in deterministic topological waves.
     // Every function in a wave has all callees already converged, so the wave is 100% parallel.
@@ -3518,7 +3597,7 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
                     cand_buf[2] = 0; cand_buf[3] = 0; cand_buf[4] = 0; cand_buf[5] = 0;
                     cand_buf[6] = mlen;
                 } else {
-                    rf_analyze_scalar_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &cand_buf);
+                    rf_analyze_scalar_return_sc(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &ser_rf_sc);
                 }
                 let _ = rf_solver_merge(module, f, idx, &cand_buf, solver_buf, iters);
                 wk = wk + 1;
@@ -3606,7 +3685,7 @@ fn solve_interprocedural_return_facts(module: Words, routines: Words) -> Unit {
             cand_buf[2] = 0; cand_buf[3] = 0; cand_buf[4] = 0; cand_buf[5] = 0;
             cand_buf[6] = mlen;
         } else {
-            rf_analyze_scalar_return(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &cand_buf);
+            rf_analyze_scalar_return_sc(&tape, module, u32_pair(f, tail.raw()), rmap, solver_buf, &ser_rf_sc);
         }
         if rf_solver_merge(module, f, idx, &cand_buf, solver_buf, iters) {
             var u = uhead[idx];
@@ -4614,10 +4693,17 @@ fn rf_apply_caller_guards_core(tape: &InstructionTape, module: Words, caller_tar
 
 fn rf_apply_parallel_worker(wid: U32) -> U32 {
     returns(st => st <= 1u32)
+    let raw_target = par_target();
+    if (raw_target & U32_BIT30) != 0u32 {
+        return proof_post_round0_parallel_worker(wid);
+    }
+    if (raw_target & 0x2000_0000u32) != 0u32 {
+        return c_midend_mem2reg_parallel_worker(wid);
+    }
     let mod_dummy: Array<U32> = [];
     let module = &mod_dummy;
     if par_borrow_module(module) == 0 { return 1u32; }
-    let target = par_target() & U32_LOW31_MASK;
+    let target = raw_target & U32_LOW31_MASK;
     let code_all_buf: Array<U32> = [];
     let fix_all_buf: Array<U32> = [];
     let code_all = &code_all_buf;
