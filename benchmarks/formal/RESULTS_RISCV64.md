@@ -15,6 +15,7 @@ Measured on `riscv64 (StarFive VisionFive 2 JH7110)` (linux-riscv64), `3` runs a
 | Verus (Rust) | not installed | `—` |
 | Kani (Rust) | not installed | `—` |
 | Lean 4 | not installed | `—` |
+| Leaner (Lean 4) | not installed | `—` |
 | Leap (Lean 4) | not installed | `—` |
 | slean (Lean 4) | not installed | `—` |
 | Leap Kernel (Lean 4) | measured | `leap-kernel 0.1.0 (a44b537)` |
@@ -55,11 +56,18 @@ Measured on `riscv64 (StarFive VisionFive 2 JH7110)` (linux-riscv64), `3` runs a
 | `25_leap_same_head` | kernel | — | — | — | **766.31 ms** (32.74 MiB) |
 | `26_leap_same_head_body` | kernel | — | — | — | **449.48 ms** (22.07 MiB) |
 | `27_leap_same_head_stuck` | kernel | — | — | — | **837.00 ms** (32.84 MiB) |
+| `28_leaner_list_reverse` | inductive | — | — | — | **116.45 ms** (8.11 MiB) |
+| `29_leaner_nat_parity` | algebra | **22.59 ms** (4.88 MiB) | **34.59 ms** (4.88 MiB) | — | **601.17 ms** (35.58 MiB) |
+| `30_leaner_mod_linear` | contract | **31.90 ms** (4.88 MiB) | **44.75 ms** (4.88 MiB) | — | **624.69 ms** (36.34 MiB) |
+| `31_leaner_aux_chain` | kernel | — | — | — | **17.32 ms** (6.48 MiB) |
+| `32_leaner_classical_em` | kernel | — | — | **385.86 ms** (4.88 MiB) | **42.03 ms** (8.36 MiB) |
+| `33_leaner_wide_inductive` | kernel | — | — | — | **69.48 ms** (8.11 MiB) |
+| `34_leaner_reduction_rules` | kernel | — | — | — | **36.93 ms** (8.50 MiB) |
 
 ## Geometric-Mean Ratio vs Dewdrop (`--prove-only`)
 
 | Verifier | Geo-mean time vs Dewdrop | Cases compared |
 | --- | ---: | ---: |
-| Dewdrop (`dew prove`) | 1.47x | 22/27 |
-| Dewdrop (Lean 4) | 1.37x | 18/27 |
-| Leap Kernel (Lean 4) | 104.93x | 22/27 |
+| Dewdrop (`dew prove`) | 1.47x | 24/34 |
+| Dewdrop (Lean 4) | 1.37x | 18/34 |
+| Leap Kernel (Lean 4) | 92.40x | 24/34 |

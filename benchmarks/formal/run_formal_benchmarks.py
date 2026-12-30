@@ -2,8 +2,8 @@
 """Run and compare Dewdrop `--prove-only` against leading formal verification toolchains.
 
 Mirrors `benchmarks/run_benchmarks.py`: measures cold verification wall-clock time
-(median, min, max) and peak RSS (MiB via `/usr/bin/time -f %M`) across 18 exact-equivalent
-formal verification benchmarks (15 positive + 3 negative refutations) plus optional
+(median, min, max) and peak RSS (MiB via `/usr/bin/time -f %M`) across 34 exact-equivalent
+and kernel formal verification benchmarks (31 positive + 3 negative refutations) plus optional
 full `self_host/` compiler verification.
 """
 
@@ -40,6 +40,7 @@ ALL_LANGS = [
     "verus",
     "kani",
     "lean",
+    "leaner",
     "leap",
     "slean",
     "leap_kernel",
@@ -59,6 +60,7 @@ LANG_LABELS = {
     "verus": "Verus (Rust)",
     "kani": "Kani (Rust)",
     "lean": "Lean 4",
+    "leaner": "Leaner (Lean 4)",
     "leap": "Leap (Lean 4)",
     "slean": "slean (Lean 4)",
     "leap_kernel": "Leap Kernel (Lean 4)",
@@ -332,6 +334,74 @@ CASES = [
         "bee_lean_decls": ["checkTree"],
         "skip_langs": ["dew_lean"],
     },
+    {
+        "id": "28_leaner_list_reverse",
+        "category": "inductive",
+        "desc": "Leaner example: list length & `List.reverse` involution (`reverse_twice`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["reverse_twice"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "29_leaner_nat_parity",
+        "category": "algebra",
+        "desc": "Leaner tactics (`m13`): inductive parity of consecutive naturals (`n * (n + 1) % 2 = 0`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["consecutive_prod_even"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "30_leaner_mod_linear",
+        "category": "contract",
+        "desc": "Leaner tactics (`m5`, `m6`): modular congruence (`n % 4 = 3 => n % 2 = 1`) & linear system",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["mod4_implies_mod2", "linear_sum_diff"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "31_leaner_aux_chain",
+        "category": "kernel",
+        "desc": "Leaner proof terms (`aux32`): 32-deep `as_aux_lemma` auxiliary declaration chain",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["aux_chain_32"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "32_leaner_classical_em",
+        "category": "kernel",
+        "desc": "Leaner corpus (`classical`): classical excluded middle (`Classical.em` / `Classical.choice`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["em_prop"],
+    },
+    {
+        "id": "33_leaner_wide_inductive",
+        "category": "kernel",
+        "desc": "Leaner kernel test: 16-parameter & dependent recursive inductive constructors (`Wide`, `DependentWide`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["wide_eq", "DependentWide"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "34_leaner_reduction_rules",
+        "category": "kernel",
+        "desc": "Leaner kernel test: 8-ary polymorphic, dependent `Fin`, projection & opaque reduction rules",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": [
+            "rulePoly_nat",
+            "rulePoly_bool",
+            "ruleDependent_eq",
+            "ruleProjection_eq",
+            "ruleOpaque_eq",
+        ],
+        "skip_langs": ["dew_lean"],
+    },
 ]
 
 
@@ -479,6 +549,51 @@ def _detect_slean_version(bin_path: str, env: dict[str, str]) -> str:
     return slean_ver or lean_ver or "slean"
 
 
+def _detect_leaner_version(bin_path: str, env: dict[str, str]) -> str:
+    p = Path(bin_path).resolve()
+    leaner_home: Path | None = None
+    env_lh = os.environ.get("LEANER_HOME")
+    if env_lh and Path(env_lh).is_dir():
+        leaner_home = Path(env_lh).resolve()
+    elif len(p.parents) >= 4 and (p.parents[3] / "bin" / "leaner").is_file():
+        leaner_home = p.parents[3]
+    elif (ROOT / "build" / "formal-tools" / "leaner" / "bin" / "leaner").is_file():
+        leaner_home = (ROOT / "build" / "formal-tools" / "leaner").resolve()
+    elif (Path.home() / ".leaner" / "bin" / "leaner").is_file():
+        leaner_home = (Path.home() / ".leaner").resolve()
+
+    run_env = env.copy()
+    if leaner_home:
+        run_env["LEANER_HOME"] = str(leaner_home)
+    launcher = (leaner_home / "bin" / "leaner") if leaner_home else (p.parent / "leaner")
+    if launcher.is_file():
+        try:
+            out = subprocess.check_output(
+                [str(launcher), "version"],
+                env=run_env,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=15,
+            ).strip()
+            if out:
+                return out.splitlines()[0].strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+    try:
+        out = subprocess.check_output(
+            [bin_path, "--version"],
+            env=run_env,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        ).strip()
+        if out:
+            return f"Leaner ({out.splitlines()[0].strip()})"
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return "Leaner"
+
+
 def _detect_leap_version(bin_path: str, env: dict[str, str]) -> str:
     leap_home, _ = _resolve_leap_paths(bin_path)
     run_env = env.copy()
@@ -604,6 +719,18 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "verus": {"bin": _find_tool("VERUS", "verus", ["verus/**/verus"]), "version": None},
         "kani": {"bin": _find_tool("KANI", "kani", ["kani/**/kani"]), "version": None},
         "lean": {"bin": _find_tool("LEAN", "lean", ["lean/**/bin/lean"]), "version": None},
+        "leaner": {
+            "bin": _find_tool(
+                "LEANER",
+                "leaner-lean",
+                ["leaner/current/bin/lean", "leaner/toolchains/*/bin/lean"],
+                extra_paths=[
+                    ROOT / "build" / "formal-tools" / "leaner" / "current" / "bin" / "lean",
+                    Path.home() / ".leaner" / "current" / "bin" / "lean",
+                ],
+            ),
+            "version": None,
+        },
         "leap": {
             "bin": _find_tool(
                 "LEAP",
@@ -694,6 +821,9 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     }
     for lang, info in tools.items():
         if info["bin"]:
+            if lang == "leaner":
+                info["version"] = _detect_leaner_version(info["bin"], env)
+                continue
             if lang == "leap":
                 info["version"] = _detect_leap_version(info["bin"], env)
                 continue
@@ -905,7 +1035,7 @@ def case_command(lang: str, bin_path: str, case: dict, export_dir: Path | None =
     if lang == "kani":
         src = FORMAL_DIR / "kani" / f"{cid}.rs"
         return [bin_path, str(src)], src
-    if lang in ("lean", "leap", "slean"):
+    if lang in ("lean", "leaner", "leap", "slean"):
         src = FORMAL_DIR / "lean" / f"{cid}.lean"
         return [bin_path, str(src)], src
     if lang == "leap_kernel":
@@ -971,7 +1101,7 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0 and "VERIFICATION SUCCESSFUL" in combined
         return rc != 0 and "VERIFICATION FAILED" in combined
-    if lang in ("lean", "leap", "slean"):
+    if lang in ("lean", "leaner", "leap", "slean"):
         if expect_pass:
             return rc == 0
         return rc != 0 and "error:" in combined and any(
@@ -1492,16 +1622,28 @@ def main() -> int:
     report_measurements = {k: dict(v) for k, v in measurements.items()}
     report_md_path = args.report_md or (FORMAL_DIR / "RESULTS.md")
     report_json_path = args.report_json or (OUT_DIR / "results.json")
+    report_cases = list(selected_cases)
     if args.merge_existing:
         prev_versions, prev_measurements, prev_self_host = parse_existing_results_md(report_md_path)
         for lang, prev_cases in prev_measurements.items():
-            if lang not in report_measurements and prev_cases:
+            if not prev_cases:
+                continue
+            if lang not in report_measurements:
                 report_measurements[lang] = prev_cases
-                if lang in prev_versions:
-                    report_tools[lang]["version"] = prev_versions[lang]
+            else:
+                merged = dict(prev_cases)
+                merged.update(report_measurements[lang])
+                report_measurements[lang] = merged
+            if lang in prev_versions and (
+                not report_tools[lang].get("version") or report_tools[lang]["version"] == "unknown"
+                or (lang not in active_langs)
+            ):
+                report_tools[lang]["version"] = prev_versions[lang]
         if sh_result is None and prev_self_host is not None:
             sh_result = prev_self_host
         report_langs = [lang for lang in ALL_LANGS if lang in report_measurements]
+        if args.case:
+            report_cases = list(CASES)
 
     payload = {
         "host": {
@@ -1511,7 +1653,7 @@ def main() -> int:
         },
         "config": {"runs": args.runs, "warmup": args.warmup, "timeout_s": args.timeout},
         "tools": report_tools,
-        "cases": selected_cases,
+        "cases": report_cases,
         "measurements": report_measurements,
         "self_host_prove_only": sh_result,
     }
