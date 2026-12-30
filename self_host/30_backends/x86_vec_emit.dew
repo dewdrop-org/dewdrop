@@ -805,7 +805,9 @@ fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
     let is_wide_idiom = family == VPK_IDIOM && vplans[plan_off + VPLAN_F_NODE_CNT] != 0u32 &&
         (vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BYTE_LUT ||
          vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BASE64_ENC12 ||
-         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BASE64_DEC4);
+         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BASE64_DEC4 ||
+         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_OUTER_ESCAPE_BITPACK ||
+         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BITSET_COUNT_XOR);
     let idx_is_wide = is_wide((&tape.items[idx_phi]).item_type.raw());
     let wide_idx_ok = idx_is_wide && (family == VPK_MAP_DAG || family == VPK_REDUCE_DAG) &&
         ind_cnt == 1u32 && (pflags_s & VPLAN_FLAG_LIM_SUB) == 0u32 &&
@@ -853,7 +855,8 @@ fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
                     ik_i != VEC_IDIOM_REV_DP_MAX && ik_i != VEC_IDIOM_TRI_RASTER &&
                     ik_i != VEC_IDIOM_BYTE_LUT && ik_i != VEC_IDIOM_BITSET_QUERY &&
                     ik_i != VEC_IDIOM_BASE64_ENC12 && ik_i != VEC_IDIOM_BASE64_DEC4 &&
-                    ik_i != VEC_IDIOM_MATRIX_SLP && ik_i != VEC_IDIOM_BYTE_LIFE_ROW {
+                    ik_i != VEC_IDIOM_MATRIX_SLP && ik_i != VEC_IDIOM_BYTE_LIFE_ROW &&
+                    ik_i != VEC_IDIOM_BITSET_COUNT_XOR {
                     return false;
                 }
             }
@@ -4107,6 +4110,372 @@ fn x86_ve_emit_idiom_outer_escape(ctx: &X86VecCtx) -> U32 {
     1u32
 }
 
+// Emit 8-pixel (2 x 4-lane AVX2 F64x4) bit-packed outer escape-time loop
+// (`VEC_IDIOM_OUTER_ESCAPE_BITPACK`: Mandelbrot with packed byte output, inside count,
+// optional `total_iters`, and optional FNV-1a row hash).
+fn x86_ve_emit_idiom_outer_escape_bitpack(ctx: &X86VecCtx) -> U32 {
+    returns(r => r <= 1u32)
+    if ctx.state[1] == 0u32 { return 0u32; }
+    let code = ctx.code; let tape = ctx.tape;
+    let clen = code.length; if clen < 2u32 { return 0u32; } prove clen >= 2u32;
+    let vplans = ctx.vplans; let poff = ctx.state[0];
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF]; let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+    let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+
+    let n_rows_cnt = vplans[n_off + 1]; let packed = vplans[n_off + 3];
+    let stay_pred = packed & 255u32; let s0_uv = (packed >> 8) & 255u32;
+    let s1_uv = (packed >> 16) & 255u32; let esc_val_v = (packed >> 24) & 255u32;
+    let esc_lim_v = vplans[n_off + VPLAN_NODE_STRIDE + 1];
+    let meta2 = vplans[n_off + VPLAN_NODE_STRIDE + 2];
+    let bp_flags = meta2 >> 8;
+    let neg_x0 = (bp_flags & 1u32) != 0u32;
+    let has_tot = (bp_flags & 2u32) != 0u32;
+    let has_hash = (bp_flags & 4u32) != 0u32;
+    let wide_px = (bp_flags & 8u32) != 0u32;
+    let n_steps = vplans[n_off + VPLAN_NODE_STRIDE + 3];
+    if n_rows_cnt > 14u32 { return 0u32; }
+    let idx_h = (&tape.items[vplans[poff + VPLAN_F_IDX_PHI]]).prop_5;
+    let in_h = (&tape.items[vplans[acc_off]]).prop_5;
+    let by_h = (&tape.items[vplans[acc_off + VPLAN_ACC_STRIDE]]).prop_5;
+    if idx_h == 0u32 || idx_h >= HOME_XMM_TAG || in_h == 0u32 || in_h >= HOME_XMM_TAG || by_h == 0u32 || by_h >= HOME_XMM_TAG {
+        return 0u32;
+    }
+    if has_tot {
+        let th = (&tape.items[vplans[acc_off + 2u32 * VPLAN_ACC_STRIDE]]).prop_5;
+        if th == 0u32 || th >= HOME_XMM_TAG { return 0u32; }
+    }
+    let hash_acc_idx = if has_tot { 3u32 } else { 2u32 };
+    if has_hash {
+        let hh = (&tape.items[vplans[acc_off + hash_acc_idx * VPLAN_ACC_STRIDE]]).prop_5;
+        if hh == 0u32 || hh >= HOME_XMM_TAG { return 0u32; }
+        if !x86_ve_gp_inv_ok(tape, vplans[inv_off + 6u32 * VPLAN_INV_STRIDE]) { return 0u32; }
+    }
+    if !x86_ve_gp_inv_ok(tape, vplans[poff + VPLAN_F_LIM_ROW]) ||
+        !x86_ve_gp_inv_ok(tape, vplans[inv_off + 2u32 * VPLAN_INV_STRIDE]) ||
+        !x86_ve_gp_inv_ok(tape, vplans[inv_off + 5u32 * VPLAN_INV_STRIDE]) {
+        return 0u32;
+    }
+
+    x86_ve_emit_entry(ctx, 8u32);
+    // Require `(idx & 7) == 0` so each 8-pixel iteration emits one whole packed byte.
+    // `x86_ve_emit_entry` leaves `idx` in RAX, `lim` in RDX, and `rem` in RCX.
+    code_bytes(code, 0xA8u32 | (7u32 << 8), 2u32); // testb $7, %al
+    ctx.exits.push(ve_j(code, X86_JCC_JNZ));
+    if wide_px {
+        // Guard `lim <= 0xFFFF_FFFF` so 32-bit `u32(px)` -> `f64` conversion cannot wrap.
+        ve_cmp(code, RDX, u32_pair(U32_MAX, 0u32), true);
+        ctx.exits.push(ve_j(code, X86_JCC_JA));
+    }
+    let entry_exit_cnt = ctx.exits.length;
+    x86_ve_frame_enter(ctx);
+
+    // Compute n8 = rem >> 3, new_idx = idx + (n8 << 3), and initial byte offset idx >> 3.
+    ve_sh(code, X86_SHIFT_SHR, 3u32, true, RCX); ve_slot(code, RCX, 80u32, false);
+    ve_sh(code, X86_SHIFT_SHL, 3u32, true, RCX); ve_slot(code, RCX, 88u32, false);
+    ve_alu(code, OP_I32_ADD, true, RAX, RCX); ve_slot(code, RAX, 72u32, false);
+
+    // Read all scalar invariants BEFORE touching R8..R15.
+    x86_ve_read_gp_ctx(ctx, vplans[inv_off + 2u32 * VPLAN_INV_STRIDE], RAX, false);
+    ve_alu(code, OP_I32_AND, false, RAX, RAX);
+    ctx.exits.push(ve_j(code, X86_JCC_JE));
+    ve_slot(code, RAX, 256u32, false); // max_iter
+
+    x86_ve_read_gp_ctx(ctx, vplans[inv_off + 5u32 * VPLAN_INV_STRIDE], RAX, true); // row_base
+    ve_slot(code, RDX, 64u32, true); // idx
+    ve_sh(code, X86_SHIFT_SHR, 3u32, true, RDX);
+    ve_alu(code, OP_I32_ADD, true, RAX, RDX);
+    ve_slot(code, RAX, 424u32, false); // row_ptr = row_base + (idx >> 3)
+
+    if has_hash {
+        let hash_home = (&tape.items[vplans[acc_off + hash_acc_idx * VPLAN_ACC_STRIDE]]).prop_5;
+        ve_nslot(code, RAX, hash_home, true, true);
+        ve_slot(code, RAX, 272u32, false); // rh_acc
+        x86_ve_read_gp_ctx(ctx, vplans[inv_off + 6u32 * VPLAN_INV_STRIDE], RAX, true);
+        ve_slot(code, RAX, 280u32, false); // hash_mul
+    }
+
+    // Broadcast FP invariants: x0 -> [288], dx -> [320], s0_init -> [352], s1_init -> [384].
+    x86_ve_read_fp_scalar(ctx, vplans[inv_off], YT0, true);
+    x86_ve_broadcast_fp_self(code, YT0, 3u32, true); ve_vrsp(code, YT0, 288u32, false, true);
+    x86_ve_read_fp_scalar(ctx, vplans[inv_off + VPLAN_INV_STRIDE], YT1, true);
+    x86_ve_broadcast_fp_self(code, YT1, 3u32, true); ve_vrsp(code, YT1, 320u32, false, true);
+    x86_ve_read_fp_scalar(ctx, vplans[inv_off + 3u32 * VPLAN_INV_STRIDE], YT0, true);
+    x86_ve_broadcast_fp_self(code, YT0, 3u32, true); ve_vrsp(code, YT0, 352u32, false, true);
+    x86_ve_read_fp_scalar(ctx, vplans[inv_off + 4u32 * VPLAN_INV_STRIDE], YT0, true);
+    x86_ve_broadcast_fp_self(code, YT0, 3u32, true); ve_vrsp(code, YT0, 384u32, false, true);
+    ctx.state[10] = 1u32;
+
+    var si = 0u32;
+    while si < n_steps {
+        invariant si <= n_steps
+        decreases n_steps - si
+        let so = n_off + (2u32 + si) * VPLAN_NODE_STRIDE; let kd = vplans[so + 1];
+        if (kd & 255u32) == 1u32 {
+            let dv = (kd >> 8) & 255u32; let eidx = vplans[so + 2];
+            x86_ve_read_fp_scalar(ctx, vplans[inv_off + (7u32 + eidx) * VPLAN_INV_STRIDE], dv, true);
+            x86_ve_broadcast_fp_self(code, dv, 3u32, true);
+        }
+        si = si + 1u32;
+    }
+
+    // Initialize YMM0 = f64x4(idx + 0, idx + 1, idx + 2, idx + 3) * dx +- x0 (exact IEEE-754 mul then add/sub).
+    ve_slot(code, RAX, 64u32, true); x86_ve_broadcast_gp(code, 0u32, RAX, 2u32, true);
+    ve_imm(code, RAX, u32_pair(0u32, 1u32), true); ve_fp(code, YT0, RAX, true, true);
+    ve_imm(code, RAX, u32_pair(2u32, 3u32), true); ve_fp(code, YT1, RAX, true, true);
+    ve_vbin(code, vsp128(0x6Cu32), YT0, YT0, YT1); ve_vbin(code, vsp128(VOP_VPADDD), 0u32, 0u32, YT0);
+    x86_ve_emit_cast_node(ctx, 0u32, VEC_CAST_U32_TO_F64, 0u32);
+    ve_vrsp(code, YT0, 288u32, true, true); ve_vrsp(code, YT1, 320u32, true, true);
+    ve_vbin(code, vsp(VOP_VMULPD), 0u32, 0u32, YT1);
+    ve_vbin(code, vsp(if neg_x0 { VOP_VSUBPD } else { VOP_VADDPD }), 0u32, 0u32, YT0);
+    ve_vbin(code, vsp(VOP_VADDPD), YT1, YT1, YT1); ve_vbin(code, vsp(VOP_VADDPD), YT1, YT1, YT1);
+    ve_vrsp(code, YT1, 320u32, false, true); // 4.0 * dx
+
+    // Set up R9..R15 working registers (all saved/restored by x86_ve_frame_enter/restore).
+    ve_imm(code, R9, 0xF7B3_D591_E6A2_C480u64, true); // 4-bit nibble reverse LUT
+    ve_imm(code, R10, 0u64, true);                    // inside_acc
+    ve_slot(code, R12, 256u32, true);                 // max_iter
+    ve_imm(code, R13, 0u64, true);                    // tot_acc
+    ve_slot(code, R14, 424u32, true);                 // row_ptr
+    ve_slot(code, R15, 80u32, true);                  // n8
+
+    let cmp_imm = if stay_pred == VEC_CMP_LE_S { 26u32 } else { 25u32 };
+    let _ = x86_align_nops(code, X86_ALIGN_VLOOP); let outer_lp = code[0];
+
+    // Two 4-pixel groups per byte: grp=0 -> high nibble in R11, grp=1 -> low nibble ORed with R11 -> RAX.
+    var grp = 0u32;
+    while grp < 2u32 {
+        invariant grp <= 2u32
+        decreases 2u32 - grp
+        ve_vrsp(code, 1u32, 352u32, true, true); ve_vrsp(code, 2u32, 384u32, true, true);
+        ve_imm(code, R8, 15u64, false); ve_mov(code, RCX, R12, false);
+
+        let _ = x86_align_nops(code, 16u32); let inner_lp = code[0];
+        si = 0u32;
+        while si < n_steps {
+            invariant si <= n_steps
+            decreases n_steps - si
+            let so = n_off + (2u32 + si) * VPLAN_NODE_STRIDE;
+            let kd = vplans[so + 1]; let kind = kd & 255u32;
+            let dv = (kd >> 8) & 255u32; let sop = vplans[so + 2];
+            let sa = vplans[so + 3];
+            if kind == 2u32 { x86_ve_emit_bin_node(ctx, dv, sop | (3u32 << 16) | (1u32 << 20), sa); }
+            else if kind == 3u32 { x86_ve_emit_fma_node(ctx, dv, sop | (3u32 << 8), sa); }
+            si = si + 1u32;
+        }
+        let _ = x86_vex_vcmppd(code, YT0, esc_val_v, esc_lim_v, cmp_imm);
+        let _ = x86_vex_vec_movemask_dst(code, 2u32, true, RAX, YT0);
+        ve_alu(code, OP_I32_AND, false, R8, RAX);
+        let j_all_done = ve_j(code, X86_JCC_JE);
+        if has_tot {
+            let _ = x86_popcnt_rr(code, false, RAX, R8);
+            ve_alu(code, OP_I32_ADD, true, R13, RAX);
+        }
+        let _ = x86_vex_vec_move(code, 1u32, s0_uv, true);
+        let _ = x86_vex_vec_move(code, 2u32, s1_uv, true);
+        ve_sub(code, RCX, 1u32, false);
+        ve_patch(code, ve_j(code, X86_JCC_JNZ), inner_lp);
+
+        ve_patch(code, j_all_done, code[0]);
+        // Advance cx vector by 4 * dx.
+        ve_vrsp(code, YT0, 320u32, true, true);
+        ve_vbin(code, vsp(VOP_VADDPD), 0u32, 0u32, YT0);
+        // Bit-reverse 4-bit active mask R8 using LUT in R9: nib = (R9 >> (R8 * 4)) & 15.
+        ve_mov(code, RCX, R8, false);
+        ve_sh(code, X86_SHIFT_SHL, 2u32, false, RCX);
+        ve_mov(code, RAX, R9, true);
+        code_bytes(code, 0x48u32 | (0xD3u32 << 8) | (0xE8u32 << 16), 3u32); // shrq %cl, %rax
+        code_bytes(code, 0x83u32 | (0xE0u32 << 8) | (15u32 << 16), 3u32);  // andl $15, %eax
+        if grp == 0u32 {
+            ve_sh(code, X86_SHIFT_SHL, 4u32, false, RAX);
+            ve_mov(code, R11, RAX, false);
+        } else {
+            ve_alu(code, OP_I32_OR, false, RAX, R11);
+        }
+        grp = grp + 1u32;
+    }
+
+    // Store packed byte at *row_ptr++, add popcnt(byte) to R10 (inside_acc), update optional FNV hash.
+    let _ = x86_mem_gp_base(code, RAX, R14, 0u32, 8u32); // movb %al, (%r14)
+    ve_add(code, R14, 1u32, true);
+    let _ = x86_popcnt_rr(code, false, RDX, RAX);
+    ve_alu(code, OP_I32_ADD, true, R10, RDX);
+    if has_hash {
+        ve_slot(code, RDX, 272u32, true);
+        ve_alu(code, OP_I32_XOR, true, RDX, RAX);
+        ve_slot(code, RAX, 280u32, true);
+        code_bytes(code, 0x48u32 | (0x0Fu32 << 8) | (0xAFu32 << 16) | (0xD0u32 << 24), 4u32); // imulq %rax, %rdx
+        ve_slot(code, RDX, 272u32, false);
+    }
+    ve_sub(code, R15, 1u32, true);
+    ve_patch(code, ve_j(code, X86_JCC_JNZ), outer_lp);
+
+    // Save accumulators to stack before restoring R8..R15.
+    ve_slot(code, R13, ctx.state[9], false); // tot_acc
+    ve_slot(code, R10, 232u32, false);       // inside_acc
+    x86_ve_frame_restore_regs(ctx, true);
+
+    // Write back updated loop phis using only scratch RAX & RCX.
+    ve_slot(code, RAX, 72u32, true); // new_idx
+    ve_nslot(code, RAX, (&tape.items[vplans[poff + VPLAN_F_IDX_PHI]]).prop_5, false, wide_px);
+    let in_home = (&tape.items[vplans[acc_off]]).prop_5;
+    ve_nslot(code, RAX, in_home, true, true);
+    ve_slot(code, RCX, 232u32, true);
+    ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+    ve_nslot(code, RAX, in_home, false, true);
+    let byte_home = (&tape.items[vplans[acc_off + VPLAN_ACC_STRIDE]]).prop_5;
+    ve_imm(code, RAX, 0u64, false);
+    ve_nslot(code, RAX, byte_home, false, false);
+    if has_tot {
+        let tot_home = (&tape.items[vplans[acc_off + 2u32 * VPLAN_ACC_STRIDE]]).prop_5;
+        ve_nslot(code, RAX, tot_home, true, true);
+        ve_slot(code, RCX, ctx.state[9], true);
+        ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+        ve_nslot(code, RAX, tot_home, false, true);
+    }
+    if has_hash {
+        let hash_home = (&tape.items[vplans[acc_off + hash_acc_idx * VPLAN_ACC_STRIDE]]).prop_5;
+        ve_slot(code, RAX, 272u32, true);
+        ve_nslot(code, RAX, hash_home, false, true);
+    }
+    ve_add(code, RSP, ctx.state[2], true);
+
+    let oe_ex_len = ctx.exits.length;
+    let j_end = ve_j(code, 0u32);
+    if oe_ex_len > entry_exit_cnt {
+        let bail_pc = code[0]; var bi = entry_exit_cnt;
+        while bi < oe_ex_len {
+            invariant bi <= oe_ex_len
+            decreases oe_ex_len - bi
+            ve_patch(code, ctx.exits[bi], bail_pc); bi = bi + 1;
+        }
+        x86_ve_frame_restore_regs(ctx, ctx.state[10] != 0u32);
+        ve_add(code, RSP, ctx.state[2], true);
+    }
+    let done_pc = code[0]; var ei = 0u32;
+    while ei < entry_exit_cnt {
+        invariant ei <= entry_exit_cnt
+        decreases entry_exit_cnt - ei
+        ve_patch(code, ctx.exits[ei], done_pc); ei = ei + 1;
+    }
+    ve_patch(code, j_end, done_pc);
+    1u32
+}
+
+// Emit 64-bit SWAR/BMI bitset count + optional affine-XOR scan (`VEC_IDIOM_BITSET_COUNT_XOR`).
+fn x86_ve_emit_idiom_bitset_count_xor(ctx: &X86VecCtx) -> U32 {
+    returns(r => r <= 1u32)
+    if ctx.state[1] == 0u32 { return 0u32; }
+    let code = ctx.code; let tape = ctx.tape;
+    let clen = code.length; if clen < 2u32 { return 0u32; } prove clen >= 2u32;
+    let vplans = ctx.vplans; let poff = ctx.state[0];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF];
+    let bflags = vplans[n_off + 1];
+    let want_one = (bflags & 1u32) != 0u32;
+    let sh = (bflags >> 4) & 15u32;
+    let add_c = (bflags >> 8) & 15u32;
+    let has_xsum = (bflags & (1u32 << 12)) != 0u32;
+    let wide_k = (bflags & (1u32 << 16)) != 0u32;
+
+    let idx_phi = vplans[poff + VPLAN_F_IDX_PHI];
+    let idx_h = (&tape.items[idx_phi]).prop_5;
+    let cnt_h = (&tape.items[vplans[acc_off]]).prop_5;
+    if idx_h == 0u32 || idx_h >= HOME_XMM_TAG || cnt_h == 0u32 || cnt_h >= HOME_XMM_TAG { return 0u32; }
+    var xsum_h = 0u32;
+    if has_xsum {
+        xsum_h = (&tape.items[vplans[acc_off + VPLAN_ACC_STRIDE]]).prop_5;
+        if xsum_h == 0u32 || xsum_h >= HOME_XMM_TAG { return 0u32; }
+    }
+    if !x86_ve_gp_inv_ok(tape, vplans[poff + VPLAN_F_LIM_ROW]) || !x86_ve_gp_inv_ok(tape, vplans[s_off]) {
+        return 0u32;
+    }
+
+    // Pure GPR loop (no XMM/YMM touched).
+    ctx.state[3] = 0u32;
+    ctx.state[12] = 255u32;
+    x86_ve_emit_entry(ctx, 64u32);
+    x86_ve_frame_enter(ctx);
+
+    // Read base pointer into [96] BEFORE touching R8..R15.
+    x86_ve_read_gp_ctx(ctx, vplans[s_off], RAX, true);
+    ve_slot(code, RAX, 96u32, false);
+
+    // R10 = k_base = idx & ~7, RCX = bit_off = idx & 7, R11 = lim_excl - 64.
+    ve_slot(code, R10, 64u32, true);
+    ve_mov(code, RCX, R10, false);
+    code_bytes(code, 0x83u32 | (0xE1u32 << 8) | (7u32 << 16), 3u32); // andl $7, %ecx
+    code_bytes(code, 0x49u32 | (0x83u32 << 8) | (0xE2u32 << 16) | (0xF8u32 << 24), 4u32); // andq $-8, %r10
+    ve_slot(code, R11, 72u32, true);
+    ve_sub(code, R11, 64u32, true);
+    // R8 = base + (k_base >> 3)
+    ve_slot(code, R8, 96u32, true);
+    ve_mov(code, RDX, R10, true);
+    ve_sh(code, X86_SHIFT_SHR, 3u32, true, RDX);
+    ve_alu(code, OP_I32_ADD, true, R8, RDX);
+    ve_imm(code, R12, 0u64, true); // cnt_acc
+    ve_imm(code, R13, 0u64, true); // xsum_acc
+
+    // First 64-bit word masked by (~0ULL << bit_off) so bits < idx are ignored.
+    code_bytes(code, 0x49u32 | (0x8Bu32 << 8) | (0x00u32 << 16), 3u32); // movq (%r8), %rax
+    if !want_one { let _ = x86_not_r(code, true, RAX); }
+    ve_imm(code, RDX, u32_pair(U32_MAX, U32_MAX), true);
+    code_bytes(code, 0x48u32 | (0xD3u32 << 8) | (0xE2u32 << 16), 3u32); // shlq %cl, %rdx
+    ve_alu(code, OP_I32_AND, true, RAX, RDX);
+    let j_first = ve_j(code, 0u32);
+
+    x86_align_nops(code, X86_ALIGN_VLOOP);
+    let word_lp = code[0];
+    code_bytes(code, 0x49u32 | (0x8Bu32 << 8) | (0x00u32 << 16), 3u32); // movq (%r8), %rax
+    if !want_one { let _ = x86_not_r(code, true, RAX); }
+
+    ve_patch(code, j_first, code[0]);
+    let _ = x86_popcnt_rr(code, true, RDX, RAX);
+    ve_alu(code, OP_I32_ADD, true, R12, RDX);
+    if has_xsum {
+        ve_alu(code, OP_I32_AND, true, RAX, RAX);
+        let j_zero = ve_j(code, X86_JCC_JE);
+        let bit_lp = code[0];
+        let _ = x86_tzcnt_rr(code, true, RDX, RAX);
+        ve_mov(code, RCX, R10, true);
+        ve_alu(code, OP_I32_ADD, true, RCX, RDX);
+        if sh == 1u32 { ve_alu(code, OP_I32_ADD, true, RCX, RCX); }
+        if add_c == 1u32 { ve_add(code, RCX, 1u32, true); }
+        ve_alu(code, OP_I32_XOR, true, R13, RCX);
+        code_bytes(code, 0xC4u32 | (0xE2u32 << 8) | (0xF8u32 << 16) | (0xF3u32 << 24), 4u32); // blsrq %rax, %rax
+        code_bytes(code, 0xC8u32, 1u32);
+        ve_patch(code, ve_j(code, X86_JCC_JNZ), bit_lp);
+        ve_patch(code, j_zero, code[0]);
+    }
+    ve_add(code, R8, 8u32, true);
+    ve_add(code, R10, 64u32, true);
+    ve_alu(code, OP_I32_EQ, true, R10, R11);
+    ve_patch(code, ve_j(code, X86_JCC_JBE), word_lp);
+
+    // Save results before restoring R8..R15.
+    ve_slot(code, R10, 72u32, false);
+    ve_slot(code, R12, 232u32, false);
+    if has_xsum { ve_slot(code, R13, 240u32, false); }
+    x86_ve_frame_restore_regs(ctx, false);
+
+    // Write back updated loop phis using scratch RAX & RCX.
+    ve_slot(code, RAX, 72u32, true);
+    ve_nslot(code, RAX, idx_h, false, wide_k);
+    ve_nslot(code, RAX, cnt_h, true, true);
+    ve_slot(code, RCX, 232u32, true);
+    ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+    ve_nslot(code, RAX, cnt_h, false, true);
+    if has_xsum {
+        ve_nslot(code, RAX, xsum_h, true, true);
+        ve_slot(code, RCX, 240u32, true);
+        ve_alu(code, OP_I32_XOR, true, RAX, RCX);
+        ve_nslot(code, RAX, xsum_h, false, true);
+    }
+    ve_add(code, RSP, ctx.state[2], true);
+    x86_ve_patch_list(code, ctx.exits, code[0]);
+    1u32
+}
+
 fn x86_ve_emit_idiom_fused_loops(ctx: &X86VecCtx) -> U32 {
     if ctx.state[1] == 0u32 { return 0u32; }
     let code = ctx.code; let tape = ctx.tape;
@@ -7044,6 +7413,8 @@ fn x86_ve_emit_idiom(ctx: &X86VecCtx) -> U32 {
     if ikind == VEC_IDIOM_DP_ROW_STEP { return x86_ve_emit_idiom_dp_row_step(ctx); }
     if ikind == VEC_IDIOM_BITSCAN { return x86_ve_emit_idiom_bitscan(ctx); }
     if ikind == VEC_IDIOM_OUTER_ESCAPE { return x86_ve_emit_idiom_outer_escape(ctx); }
+    if ikind == VEC_IDIOM_OUTER_ESCAPE_BITPACK { return x86_ve_emit_idiom_outer_escape_bitpack(ctx); }
+    if ikind == VEC_IDIOM_BITSET_COUNT_XOR { return x86_ve_emit_idiom_bitset_count_xor(ctx); }
     if ikind == VEC_IDIOM_FUSED_LOOPS { return x86_ve_emit_idiom_fused_loops(ctx); }
     if ikind == VEC_IDIOM_BITBOARD_LIFE { return x86_ve_emit_idiom_bitboard_life(ctx); }
     if ikind == VEC_IDIOM_AFFINE_FILTER { return x86_ve_emit_idiom_affine_filter(ctx); }
