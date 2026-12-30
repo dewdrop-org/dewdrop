@@ -103,7 +103,7 @@ fn target_profile_x86_cfg(heavy_opt: Bool, is_v3: Bool, no_simd: Bool) -> Target
         TPROF_RUN_LICM | TPROF_LICM_ALLOW_OUTER | TPROF_DEAD_SIMD_LANES | TPROF_CSE_LOADS | TPROF_IFCONV |
             (if is_v3 { TPROF_IFCONV_FP } else { 0u32 })
     } else { 0u32 };
-    let vflags = if no_simd { 0u32 }
+    let vflags = if no_simd { TPROF_SWAR_SKIP }
         else if is_v3 { TPROF_VEC_AVX2 | TPROF_VEC_FMA | TPROF_VEC_GATHER | TPROF_VEC_SSE2 }
         else { TPROF_VEC_SSE2 };
     let vbits = if no_simd { 0u32 } else if is_v3 { 256u32 } else { 128u32 };
@@ -13251,10 +13251,13 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
     // 9=I32_DIV_U magic2, 10=I32_REM_U magic2, 11=F64_DIV->MUL, 12=F32_DIV->MUL,
     // 13=dominating (x/y, x%y) div-rem fusion,
     // 14=I64_DIV_S magic, 15=I64_REM_S magic, 16=I64_DIV_U magic1, 17=I64_REM_U magic1,
-    // 18=I64_DIV_U magic2, 19=I64_REM_U magic2
+    // 18=I64_DIV_U magic2, 19=I64_REM_U magic2, 20=dominating (x%K, x/K) quotient reuse
     let need_sh_kind: Array<U32> = [];
     // Seen dominating div nodes for (x/y, x%y) fusion: stride 5: [q_row, div_op, x, y, rty]
     let seen_divs: Array<U32> = [];
+    // Seen dominating magic/pow2-signed rem nodes for (x%K, x/K) quotient reuse: stride 5: [rem_row, rem_op, x, y, rty]
+    let seen_rems: Array<U32> = [];
+    var has_rem_q_reuse = false;
     let dr_blk_of_buf: Array<U32> = [];
     let dr_idom_buf: Array<U32> = [];
     let dr_blk_of = &dr_blk_of_buf;
@@ -13879,6 +13882,40 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                             di = di + 5u32;
                         }
                     }
+                    if !fused_divrem && !is_rem && seen_rems.length != 0u32 && l >= TAPE_FIRST_NODE && l < n_nodes && rr >= TAPE_FIRST_NODE && rr < n_nodes {
+                        let want_rem = if op == OP_I32_DIV_S { OP_I32_REM_S }
+                            else if op == OP_I32_DIV_U { OP_I32_REM_U }
+                            else if op == OP_I64_DIV_S { OP_I64_REM_S }
+                            else { OP_I64_REM_U };
+                        if !dr_dom_built {
+                            let _ = nso_build_blk_idom_it(tape, dr_blk_of, dr_idom);
+                            dr_dom_built = true;
+                        }
+                        let rblk2 = dr_blk_of[r];
+                        let rlen = seen_rems.length;
+                        var ri2 = 0u32;
+                        while rlen - ri2 >= 5u32 {
+                            invariant ri2 <= rlen
+                            decreases rlen - ri2
+                            let rq = seen_rems[ri2];
+                            if seen_rems[ri2 + 1u32] == want_rem && seen_rems[ri2 + 4u32] == rty &&
+                                native_same_val_it(tape, seen_rems[ri2 + 2u32], l) &&
+                                native_same_val_it(tape, seen_rems[ri2 + 3u32], rr) &&
+                                rq < r && nso_blk_dominates(dr_idom, dr_blk_of[rq], rblk2) {
+                                need_sh_row.push(r);
+                                need_sh_amt.push(rq);
+                                need_sh_amt_hi.push(0u32);
+                                need_sh_ty.push(rty);
+                                need_sh_lhs.push(l);
+                                need_sh_kind.push(20u32);
+                                has_rem_q_reuse = true;
+                                fused_divrem = true;
+                                break;
+                            }
+                            ri2 = ri2 + 5u32;
+                        }
+                    }
+                    let pre_need_len = need_sh_row.length;
                     if !fused_divrem && l >= TAPE_FIRST_NODE && l < n_nodes && rr >= TAPE_FIRST_NODE && rr < n_nodes && (&tape.items[rr]).kind.raw() == OP_CONST {
                         var kc = nso_const_bits_it(tape, rr);
                         let is64 = op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U;
@@ -13982,6 +14019,17 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                             }
                         }
                     }
+                    if is_rem && need_sh_row.length == pre_need_len + 1u32 && seen_rems.length < 320u32 {
+                        let rk_add = need_sh_kind[pre_need_len];
+                        if rk_add == 4u32 || rk_add == 6u32 || rk_add == 8u32 || rk_add == 10u32 ||
+                            rk_add == 15u32 || rk_add == 17u32 || rk_add == 19u32 {
+                            seen_rems.push(r);
+                            seen_rems.push(op);
+                            seen_rems.push(l);
+                            seen_rems.push(rr);
+                            seen_rems.push(rty);
+                        }
+                    }
                 }
             }
         }
@@ -14011,7 +14059,7 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
         let ahi = need_sh_amt_hi[ni];
         let t = need_sh_ty[ni];
         let kd = need_sh_kind[ni];
-        if kd == 13u32 {
+        if kd == 13u32 || kd == 20u32 {
             need_uid.push(0u32);
             need_uid_sign.push(0u32);
             need_uid_bias.push(0u32);
@@ -14113,6 +14161,9 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
     let uniq_row: Array<U32> = [];
     var ui = 0u32;
     while ui < uniq_amt.length { uniq_row.push(0u32); ui = ui + 1u32; }
+    let rem_q_row_buf: Array<U32> = [];
+    let rem_q_row = &rem_q_row_buf;
+    if has_rem_q_reuse { append_zero_words(rem_q_row, n_nodes + 1u32); }
 
     var inserted = false;
     var nptr = 0u32;
@@ -14137,6 +14188,15 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
             let kd = need_sh_kind[nptr];
             let rty = (&tape.items[r]).item_type.raw();
             let lhs_id = need_sh_lhs[nptr];
+            if kd == 20u32 {
+                // Reverse dominating `(x % K, x / K)` fusion: reuse already-computed quotient `q_r`.
+                let rq_src = need_sh_amt[nptr];
+                let q_exist = rem_q_row[rq_src];
+                remap[r] = q_exist;
+                nptr = nptr + 1u32;
+                r = next_r;
+                continue;
+            }
             if kd == 13u32 {
                 // C2-01-14: Dominating `(x / y, x % y)` fusion -> `x - q * y`.
                 let is64_dr = op == OP_I64_REM_S || op == OP_I64_REM_U;
@@ -14164,6 +14224,7 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                 let sgn_r = nso_push_tagged_val_it(&out, is_orig, OP_I64_SHR_U, u32_pair(lhs_id, c_63), u32_pair(rty, 2u32));
                 let q_r = nso_push_tagged_val_it(&out, is_orig, OP_I64_ADD, u32_pair(q0_r, sgn_r), u32_pair(rty, 0u32));
                 if kd == 15u32 {
+                    if has_rem_q_reuse { rem_q_row[r] = q_r; }
                     let qd = nso_push_tagged_val_it(&out, is_orig, OP_I64_MUL, u32_pair(q_r, c_d), u32_pair(rty, 0u32));
                     let rem_r = nso_push_tagged_val_it(&out, is_orig, OP_I64_SUB, u32_pair(lhs_id, qd), u32_pair(rty, 2u32));
                     remap[r] = rem_r;
@@ -14190,6 +14251,7 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                     q_r = nso_push_tagged_val_it(&out, is_orig, OP_I64_SHR_U, u32_pair(sum_r, c_lg), u32_pair(rty, 0u32));
                 }
                 if kd == 17u32 || kd == 19u32 {
+                    if has_rem_q_reuse { rem_q_row[r] = q_r; }
                     let qd = nso_push_tagged_val_it(&out, is_orig, OP_I64_MUL, u32_pair(q_r, c_d), u32_pair(rty, 0u32));
                     let rem_r = nso_push_tagged_val_it(&out, is_orig, OP_I64_SUB, u32_pair(lhs_id, qd), u32_pair(rty, 2u32));
                     remap[r] = rem_r;
@@ -14222,6 +14284,7 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                     q_r = nso_push_tagged_val_it(&out, is_orig, op_shrs, u32_pair(t1, c_k), u32_pair(rty, 0u32));
                 }
                 if kd == 4u32 {
+                    if has_rem_q_reuse { rem_q_row[r] = q_r; }
                     let qsh = nso_push_tagged_val_it(&out, is_orig, op_shl, u32_pair(q_r, c_k), u32_pair(rty, 0u32));
                     let rem_r = nso_push_tagged_val_it(&out, is_orig, op_sub, u32_pair(lhs_id, qsh), u32_pair(rty, 2u32));
                     remap[r] = rem_r;
@@ -14244,6 +14307,7 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                 let sgn = nso_push_tagged_val_it(&out, is_orig, OP_I32_SHR_U, u32_pair(lhs_id, c_31), u32_pair(rty, 2u32));
                 let q_r = nso_push_tagged_val_it(&out, is_orig, OP_I32_ADD, u32_pair(t32, sgn), u32_pair(rty, 0u32));
                 if kd == 6u32 {
+                    if has_rem_q_reuse { rem_q_row[r] = q_r; }
                     let qd = nso_push_tagged_val_it(&out, is_orig, OP_I32_MUL, u32_pair(q_r, c_d), u32_pair(rty, 0u32));
                     let rem_r = nso_push_tagged_val_it(&out, is_orig, OP_I32_SUB, u32_pair(lhs_id, qd), u32_pair(rty, 2u32));
                     remap[r] = rem_r;
@@ -14271,6 +14335,7 @@ fn native_simplify_cmp_and_mul(tape: &InstructionTape, result_in: U32, prof: Tar
                     q_r = nso_push_tagged_val_it(&out, is_orig, OP_I32_SHR_U, u32_pair(sum_r, c_k), u32_pair(rty, 0u32));
                 }
                 if kd == 8u32 || kd == 10u32 {
+                    if has_rem_q_reuse { rem_q_row[r] = q_r; }
                     let qd = nso_push_tagged_val_it(&out, is_orig, OP_I32_MUL, u32_pair(q_r, c_d), u32_pair(rty, 0u32));
                     let rem_r = nso_push_tagged_val_it(&out, is_orig, OP_I32_SUB, u32_pair(lhs_id, qd), u32_pair(rty, 2u32));
                     remap[r] = rem_r;
