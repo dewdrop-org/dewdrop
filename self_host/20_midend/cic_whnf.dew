@@ -444,48 +444,61 @@ fn cic_term_subst_lvls(arena: CicArena, term: U32, u0: U32, u1: U32, num_lvls: U
 // Application Spine Utilities
 // ============================================================================
 
-// Unwinds `App(...(App(head, a0), ...), ak)` into `out_args = [a0, ..., ak]` (left-to-right).
+// Unwinds `App(...(App(head, a0), ...), ak)` into `out_args[base..]` (left-to-right),
+// reusing `out_args` in-place with zero temporary scratch allocations.
 // Returns `head` (or `0u32` on overflow / invalid term).
 fn cic_unwind_app(arena: CicArena, term: U32, out_args: Words) -> U32 {
     returns(h => h <= CIC_MAX_TERMS)
-    let rev: Array<U32> = [];
+    let base = out_args.length;
     var cur = term;
     var steps = 0u32;
     while steps < CIC_MAX_SPINE && cic_term_valid(arena, cur) && cic_term_tag(arena, cur) == CIC_APP {
         invariant steps <= CIC_MAX_SPINE
         decreases CIC_MAX_SPINE - steps
-        rev.push(cic_term_b(arena, cur));
+        out_args.push(cic_term_b(arena, cur));
         cur = cic_term_a(arena, cur);
         steps = steps + 1u32;
     }
     if steps >= CIC_MAX_SPINE && cic_term_valid(arena, cur) && cic_term_tag(arena, cur) == CIC_APP {
+        let _ = out_args.truncate(base);
         return 0u32;
     }
-    let rlen = rev.length;
-    var i = rlen;
-    while i > 0u32 {
-        invariant i <= rlen
-        decreases i
-        i = i - 1u32;
-        out_args.push(rev[i]);
+    let end_len = out_args.length;
+    if base < end_len {
+        var lo = base;
+        var hi = end_len;
+        while lo < hi && hi - lo > 1u32 {
+            invariant lo <= hi && hi <= end_len
+            decreases hi - lo
+            hi = hi - 1u32;
+            let tmp = out_args[lo];
+            out_args[lo] = out_args[hi];
+            out_args[hi] = tmp;
+            lo = lo + 1u32;
+        }
+    }
+    if cur <= CIC_MAX_TERMS { cur } else { 0u32 }
+}
+
+local fn cic_apply_args_range(arena: CicArena, head: U32, args: Words, start_idx: U32, end_idx: U32) -> U32 {
+    returns(id => id <= CIC_MAX_TERMS)
+    let lim = if end_idx < args.length { end_idx } else { args.length };
+    if start_idx >= lim { return if head <= CIC_MAX_TERMS { head } else { 0u32 }; }
+    var cur = head;
+    var i = start_idx;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        cur = cic_mk_app(arena, cur, args[i]);
+        if cur == 0u32 { return 0u32; }
+        i = i + 1u32;
     }
     if cur <= CIC_MAX_TERMS { cur } else { 0u32 }
 }
 
 fn cic_apply_args(arena: CicArena, head: U32, args: Words, start_idx: U32) -> U32 {
     returns(id => id <= CIC_MAX_TERMS)
-    let alen = args.length;
-    if start_idx >= alen { return if head <= CIC_MAX_TERMS { head } else { 0u32 }; }
-    var cur = head;
-    var i = start_idx;
-    while i < alen {
-        invariant i <= alen
-        decreases alen - i
-        cur = cic_mk_app(arena, cur, args[i]);
-        if cur == 0u32 { return 0u32; }
-        i = i + 1u32;
-    }
-    if cur <= CIC_MAX_TERMS { cur } else { 0u32 }
+    cic_apply_args_range(arena, head, args, start_idx, args.length)
 }
 
 // ============================================================================
@@ -510,10 +523,14 @@ local fn cic_unfold_const(arena: CicArena, head: U32) -> U32 {
     cic_term_subst_lvls(arena, val, cic_term_b(arena, head), cic_term_c(arena, head), nl)
 }
 
-// Attempts ι-reduction of `head args[0..]` where `head = CIC_REC(ind_id, ...)`.
-// Returns reduced term ID on success, or `0u32` if not reducible (stuck).
-local fn cic_reduce_rec(arena: CicArena, head: U32, args: Words, major: U32) -> U32 {
+// Attempts ι-reduction of `head work[abase..aend)` where `head = CIC_REC(ind_id, ...)`.
+// Reuses `work` above `work.length` for major-premise unwinding and restores `work` on return.
+local fn cic_reduce_rec_work(arena: CicArena, head: U32, work: Words, args_span: U64, major: U32) -> U32 {
     returns(id => id <= CIC_MAX_TERMS)
+    let abase = u32_low(args_span);
+    let aend = u32_high(args_span);
+    if aend < abase || aend > work.length { return 0u32; }
+    let alen = aend - abase;
     let ind_id = cic_term_a(arena, head);
     let rdid = cic_env_find_rec(arena, ind_id);
     if rdid == 0u32 { return 0u32; }
@@ -529,14 +546,14 @@ local fn cic_reduce_rec(arena: CicArena, head: U32, args: Words, major: U32) -> 
         return 0u32;
     }
     let major_pos = num_params + num_motives + num_minors + num_indices;
-    if args.length <= major_pos { return 0u32; }
+    if alen <= major_pos { return 0u32; }
 
-    // Unwind major premise (expanding 64-bit Nat literals to Nat.zero / Nat.succ)
-    let margs: Array<U32> = [];
-    var mhead = cic_unwind_app(arena, major, &margs);
+    // Unwind major premise onto shared `work` stack (expanding 64-bit Nat literals to Nat.zero / Nat.succ)
+    let mbase = work.length;
+    var mhead = cic_unwind_app(arena, major, work);
     var ctor_idx = U32_MAX;
     if cic_term_valid(arena, mhead) && cic_term_tag(arena, mhead) == CIC_CTOR {
-        if cic_term_a(arena, mhead) != ind_id { return 0u32; }
+        if cic_term_a(arena, mhead) != ind_id { let _ = work.truncate(mbase); return 0u32; }
         ctor_idx = cic_term_b(arena, mhead);
     } else if ind_id == CIC_BUILTIN_NAT && cic_term_valid(arena, major) &&
         cic_term_tag(arena, major) == CIC_LIT && cic_term_a(arena, major) == CIC_LIT_NAT {
@@ -549,34 +566,36 @@ local fn cic_reduce_rec(arena: CicArena, head: U32, args: Words, major: U32) -> 
             let plo = if nlo == 0u32 { U32_MAX } else { nlo - 1u32 };
             let phi = if nlo == 0u32 { nhi - 1u32 } else { nhi };
             let pred = cic_mk_lit(arena, CIC_LIT_NAT, plo, phi);
-            if pred == 0u32 { return 0u32; }
-            margs.push(pred);
+            if pred == 0u32 { let _ = work.truncate(mbase); return 0u32; }
+            work.push(pred);
         }
     } else {
+        let _ = work.truncate(mbase);
         return 0u32;
     }
 
-    if ctor_idx >= num_minors { return 0u32; }
+    if ctor_idx >= num_minors { let _ = work.truncate(mbase); return 0u32; }
     let cdid = cic_env_find_ctor(arena, ind_id, ctor_idx);
-    if cdid == 0u32 { return 0u32; }
+    if cdid == 0u32 { let _ = work.truncate(mbase); return 0u32; }
     let crow = cic_env_row(arena, cdid);
-    if crow == U32_MAX { return 0u32; }
+    if crow == U32_MAX { let _ = work.truncate(mbase); return 0u32; }
     let ctor_nfields = arena.env[crow + CENV_AUX1];
     let ctor_nparams = arena.env[crow + CENV_AUX2];
-    if ctor_nfields > CIC_MAX_SPINE || ctor_nparams > CIC_MAX_SPINE { return 0u32; }
+    if ctor_nfields > CIC_MAX_SPINE || ctor_nparams > CIC_MAX_SPINE { let _ = work.truncate(mbase); return 0u32; }
     let aux3 = arena.env[crow + CENV_AUX3];
     let rec_mask = aux3 & 0xFFFFu32;
     let idx_field_p1 = (aux3 >> 16u32) & 0xFFu32;
-    if margs.length != ctor_nparams + ctor_nfields { return 0u32; }
+    let mlen = if work.length >= mbase { work.length - mbase } else { 0u32 };
+    if mlen != ctor_nparams + ctor_nfields { let _ = work.truncate(mbase); return 0u32; }
 
     // Select minor premise and apply all constructor fields
-    var res = args[num_params + num_motives + ctor_idx];
+    var res = work[abase + num_params + num_motives + ctor_idx];
     var fj = 0u32;
     while fj < ctor_nfields {
         invariant fj <= ctor_nfields
         decreases ctor_nfields - fj
-        res = cic_mk_app(arena, res, margs[ctor_nparams + fj]);
-        if res == 0u32 { return 0u32; }
+        res = cic_mk_app(arena, res, work[mbase + ctor_nparams + fj]);
+        if res == 0u32 { let _ = work.truncate(mbase); return 0u32; }
         fj = fj + 1u32;
     }
 
@@ -593,28 +612,31 @@ local fn cic_reduce_rec(arena: CicArena, head: U32, args: Words, major: U32) -> 
             while pi < prefix_len {
                 invariant pi <= prefix_len
                 decreases prefix_len - pi
-                ih = cic_mk_app(arena, ih, args[pi]);
-                if ih == 0u32 { return 0u32; }
+                ih = cic_mk_app(arena, ih, work[abase + pi]);
+                if ih == 0u32 { let _ = work.truncate(mbase); return 0u32; }
                 pi = pi + 1u32;
             }
             if num_indices == 1u32 && idx_field_p1 >= 1u32 {
                 let ifield = idx_field_p1 - 1u32;
-                if ifield >= ctor_nfields { return 0u32; }
-                ih = cic_mk_app(arena, ih, margs[ctor_nparams + ifield]);
-                if ih == 0u32 { return 0u32; }
+                if ifield >= ctor_nfields { let _ = work.truncate(mbase); return 0u32; }
+                ih = cic_mk_app(arena, ih, work[mbase + ctor_nparams + ifield]);
+                if ih == 0u32 { let _ = work.truncate(mbase); return 0u32; }
             } else if num_indices > 0u32 {
+                let _ = work.truncate(mbase);
                 return 0u32;
             }
-            ih = cic_mk_app(arena, ih, margs[ctor_nparams + rj]);
-            if ih == 0u32 { return 0u32; }
+            ih = cic_mk_app(arena, ih, work[mbase + ctor_nparams + rj]);
+            if ih == 0u32 { let _ = work.truncate(mbase); return 0u32; }
             res = cic_mk_app(arena, res, ih);
-            if res == 0u32 { return 0u32; }
+            if res == 0u32 { let _ = work.truncate(mbase); return 0u32; }
         }
         rj = rj + 1u32;
     }
 
-    // Re-apply any extra arguments beyond the major premise
-    cic_apply_args(arena, res, args, major_pos + 1u32)
+    // Re-apply any extra arguments beyond the major premise and pop major-premise stack frame
+    let out = cic_apply_args_range(arena, res, work, abase + major_pos + 1u32, aend);
+    let _ = work.truncate(mbase);
+    out
 }
 
 // ============================================================================
@@ -754,7 +776,9 @@ local fn cic_reduce_nat_binop(arena: CicArena, cname: U32, a: U64, b: U64) -> U3
     cic_mk_lit(arena, CIC_LIT_NAT, u32_low(res), u32_high(res))
 }
 
-recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
+// Stack-reusing WHNF reducer: allocates ZERO scratch arrays across arbitrary
+// reduction steps and recursion depths by slicing `work[base..end)` and reusing `lh[0..1]`.
+local recursive fn cic_whnf_work(arena: CicArena, term: U32, fuel: U32, work: Words, lh: Words) -> U32 {
     decreases fuel
     if fuel == 0u32 || !cic_term_valid(arena, term) { return 0u32; }
     var cur = term;
@@ -789,10 +813,11 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
             let field_idx = cic_term_b(arena, cur);
             let sub_fuel = rem - 1u32;
             if sub_fuel >= fuel { return 0u32; }
-            let s = cic_whnf_fuel(arena, cic_term_c(arena, cur), sub_fuel);
+            let s = cic_whnf_work(arena, cic_term_c(arena, cur), sub_fuel, work, lh);
             if s == 0u32 { return 0u32; }
-            let sargs: Array<U32> = [];
-            let shead = cic_unwind_app(arena, s, &sargs);
+            let sbase = work.length;
+            let shead = cic_unwind_app(arena, s, work);
+            let slen = if work.length >= sbase { work.length - sbase } else { 0u32 };
             if cic_term_valid(arena, shead) && cic_term_tag(arena, shead) == CIC_CTOR &&
                 cic_term_a(arena, shead) == type_id {
                 let cdid = cic_env_find_ctor(arena, type_id, cic_term_b(arena, shead));
@@ -802,14 +827,16 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
                         let nfields = arena.env[crow + CENV_AUX1];
                         let nparams = arena.env[crow + CENV_AUX2];
                         if nfields <= CIC_MAX_SPINE && nparams <= CIC_MAX_SPINE &&
-                            sargs.length == nparams + nfields && field_idx < nfields {
-                            cur = sargs[nparams + field_idx];
+                            slen == nparams + nfields && field_idx < nfields {
+                            cur = work[sbase + nparams + field_idx];
+                            let _ = work.truncate(sbase);
                             rem = rem - 1u32;
                             continue;
                         }
                     }
                 }
             }
+            let _ = work.truncate(sbase);
             return cic_mk_proj(arena, type_id, field_idx, s);
         }
 
@@ -829,24 +856,26 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
                     return cur;
                 }
             }
-            let args: Array<U32> = [];
-            let head = cic_unwind_app(arena, cur, &args);
-            if head == 0u32 || args.length == 0u32 { return 0u32; }
+            let abase = work.length;
+            let head = cic_unwind_app(arena, cur, work);
+            let aend = work.length;
+            let alen = if aend >= abase { aend - abase } else { 0u32 };
+            if head == 0u32 || alen == 0u32 { let _ = work.truncate(abase); return 0u32; }
             let htag = cic_term_tag(arena, head);
 
             // β-reduction: `(λ x : A, body) arg ~> body[arg/0]`
             if htag == CIC_LAM {
-                let alen = args.length;
                 var h = head;
                 var ai = 0u32;
                 while ai < alen && cic_term_valid(arena, h) && cic_term_tag(arena, h) == CIC_LAM {
                     invariant ai <= alen
                     decreases alen - ai
-                    h = cic_instantiate(arena, cic_term_c(arena, h), args[ai], 0u32);
-                    if h == 0u32 { return 0u32; }
+                    h = cic_instantiate(arena, cic_term_c(arena, h), work[abase + ai], 0u32);
+                    if h == 0u32 { let _ = work.truncate(abase); return 0u32; }
                     ai = ai + 1u32;
                 }
-                cur = cic_apply_args(arena, h, &args, ai);
+                cur = cic_apply_args_range(arena, h, work, abase + ai, aend);
+                let _ = work.truncate(abase);
                 rem = rem - 1u32;
                 continue;
             }
@@ -854,8 +883,9 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
             // ζ-reduction at head
             if htag == CIC_LETE {
                 let h2 = cic_instantiate(arena, cic_term_d(arena, head), cic_term_c(arena, head), 0u32);
-                if h2 == 0u32 { return 0u32; }
-                cur = cic_apply_args(arena, h2, &args, 0u32);
+                if h2 == 0u32 { let _ = work.truncate(abase); return 0u32; }
+                cur = cic_apply_args_range(arena, h2, work, abase, aend);
+                let _ = work.truncate(abase);
                 rem = rem - 1u32;
                 continue;
             }
@@ -863,26 +893,26 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
             // δ-reduction at head + O(1) kernel `Nat` fast-path + native Lean 4 quotient reduction
             if htag == CIC_CONST {
                 let cname = cic_term_a(arena, head);
-                if cname == CIC_BUILTIN_NAT_PRED && args.length >= 1u32 &&
+                if cname == CIC_BUILTIN_NAT_PRED && alen >= 1u32 &&
                     cic_term_d(arena, head) == 0u32 &&
                     cic_env_find_const(arena, cname) != 0u32 &&
                     cic_env_find_ind(arena, CIC_BUILTIN_NAT) != 0u32 {
                     let sub_fuel = rem - 1u32;
                     if sub_fuel < fuel {
-                        let aw = cic_whnf_fuel(arena, args[0u32], sub_fuel);
-                        let lh_a: Array<U32> = [0u32, 0u32];
-                        if aw != 0u32 && cic_extract_nat64(arena, aw, &lh_a) {
-                            let av = u32_pair(lh_a[0u32], lh_a[1u32]);
+                        let aw = cic_whnf_work(arena, work[abase], sub_fuel, work, lh);
+                        if aw != 0u32 && cic_extract_nat64(arena, aw, lh) {
+                            let av = u32_pair(lh[0u32], lh[1u32]);
                             let pv = if av == 0u64 { 0u64 } else { av - 1u64 };
                             let pr = cic_mk_lit(arena, CIC_LIT_NAT, u32_low(pv), u32_high(pv));
                             if pr != 0u32 {
-                                cur = cic_apply_args(arena, pr, &args, 1u32);
+                                cur = cic_apply_args_range(arena, pr, work, abase + 1u32, aend);
+                                let _ = work.truncate(abase);
                                 rem = rem - 1u32;
                                 continue;
                             }
                         }
                     }
-                } else if cic_is_nat_fast_binop(cname) && args.length >= 2u32 &&
+                } else if cic_is_nat_fast_binop(cname) && alen >= 2u32 &&
                     cic_term_d(arena, head) == 0u32 &&
                     cic_env_find_const(arena, cname) != 0u32 &&
                     cic_env_find_ind(arena, CIC_BUILTIN_NAT) != 0u32 &&
@@ -890,68 +920,73 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
                      cic_env_find_ind(arena, CIC_BUILTIN_BOOL) != 0u32) {
                     let sub_fuel = rem - 1u32;
                     if sub_fuel < fuel {
-                        let aw = cic_whnf_fuel(arena, args[0u32], sub_fuel);
-                        let bw = if aw != 0u32 { cic_whnf_fuel(arena, args[1u32], sub_fuel) } else { 0u32 };
-                        let lh_a: Array<U32> = [0u32, 0u32];
-                        let lh_b: Array<U32> = [0u32, 0u32];
-                        if aw != 0u32 && bw != 0u32 &&
-                            cic_extract_nat64(arena, aw, &lh_a) && cic_extract_nat64(arena, bw, &lh_b) {
-                            let nr = cic_reduce_nat_binop(
-                                arena,
-                                cname,
-                                u32_pair(lh_a[0u32], lh_a[1u32]),
-                                u32_pair(lh_b[0u32], lh_b[1u32])
-                            );
-                            if nr != 0u32 {
-                                cur = cic_apply_args(arena, nr, &args, 2u32);
-                                rem = rem - 1u32;
-                                continue;
+                        let aw = cic_whnf_work(arena, work[abase], sub_fuel, work, lh);
+                        let bw = if aw != 0u32 { cic_whnf_work(arena, work[abase + 1u32], sub_fuel, work, lh) } else { 0u32 };
+                        if aw != 0u32 && bw != 0u32 && cic_extract_nat64(arena, aw, lh) {
+                            let av = u32_pair(lh[0u32], lh[1u32]);
+                            if cic_extract_nat64(arena, bw, lh) {
+                                let bv = u32_pair(lh[0u32], lh[1u32]);
+                                let nr = cic_reduce_nat_binop(arena, cname, av, bv);
+                                if nr != 0u32 {
+                                    cur = cic_apply_args_range(arena, nr, work, abase + 2u32, aend);
+                                    let _ = work.truncate(abase);
+                                    rem = rem - 1u32;
+                                    continue;
+                                }
                             }
                         }
                     }
                 }
                 let unfolded = cic_unfold_const(arena, head);
                 if unfolded != 0u32 {
-                    cur = cic_apply_args(arena, unfolded, &args, 0u32);
+                    cur = cic_apply_args_range(arena, unfolded, work, abase, aend);
+                    let _ = work.truncate(abase);
                     rem = rem - 1u32;
                     continue;
                 }
-                if ((cname == CIC_BUILTIN_QUOT_LIFT && args.length >= 6u32 && cic_term_d(arena, head) == 2u32) ||
-                    (cname == CIC_BUILTIN_QUOT_IND && args.length >= 5u32 && cic_term_d(arena, head) == 1u32)) &&
+                if ((cname == CIC_BUILTIN_QUOT_LIFT && alen >= 6u32 && cic_term_d(arena, head) == 2u32) ||
+                    (cname == CIC_BUILTIN_QUOT_IND && alen >= 5u32 && cic_term_d(arena, head) == 1u32)) &&
                     cic_env_find_const(arena, cname) != 0u32 &&
                     cic_env_find_const(arena, CIC_BUILTIN_QUOT) != 0u32 &&
                     cic_env_find_const(arena, CIC_BUILTIN_QUOT_MK) != 0u32 {
                     let q_pos = if cname == CIC_BUILTIN_QUOT_LIFT { 5u32 } else { 4u32 };
                     let sub_fuel = rem - 1u32;
-                    if sub_fuel >= fuel { return 0u32; }
-                    let qw = cic_whnf_fuel(arena, args[q_pos], sub_fuel);
-                    if qw == 0u32 { return 0u32; }
-                    let qargs: Array<U32> = [];
-                    let qhead = cic_unwind_app(arena, qw, &qargs);
+                    if sub_fuel >= fuel { let _ = work.truncate(abase); return 0u32; }
+                    let qw = cic_whnf_work(arena, work[abase + q_pos], sub_fuel, work, lh);
+                    if qw == 0u32 { let _ = work.truncate(abase); return 0u32; }
+                    let qbase = work.length;
+                    let qhead = cic_unwind_app(arena, qw, work);
+                    let qlen = if work.length >= qbase { work.length - qbase } else { 0u32 };
                     if cic_term_valid(arena, qhead) && cic_term_tag(arena, qhead) == CIC_CONST &&
                         cic_term_a(arena, qhead) == CIC_BUILTIN_QUOT_MK &&
-                        cic_term_d(arena, qhead) == 1u32 && qargs.length == 3u32 {
-                        let applied = cic_mk_app(arena, args[3u32], qargs[2u32]);
-                        if applied == 0u32 { return 0u32; }
-                        cur = cic_apply_args(arena, applied, &args, q_pos + 1u32);
+                        cic_term_d(arena, qhead) == 1u32 && qlen == 3u32 {
+                        let applied = cic_mk_app(arena, work[abase + 3u32], work[qbase + 2u32]);
+                        let _ = work.truncate(qbase);
+                        if applied == 0u32 { let _ = work.truncate(abase); return 0u32; }
+                        cur = cic_apply_args_range(arena, applied, work, abase + q_pos + 1u32, aend);
+                        let _ = work.truncate(abase);
                         rem = rem - 1u32;
                         continue;
                     }
+                    let _ = work.truncate(qbase);
                 }
+                let _ = work.truncate(abase);
                 return cur;
             }
 
             // Projected head reduction
             if htag == CIC_PROJ {
                 let sub_fuel = rem - 1u32;
-                if sub_fuel >= fuel { return 0u32; }
-                let h2 = cic_whnf_fuel(arena, head, sub_fuel);
-                if h2 == 0u32 { return 0u32; }
+                if sub_fuel >= fuel { let _ = work.truncate(abase); return 0u32; }
+                let h2 = cic_whnf_work(arena, head, sub_fuel, work, lh);
+                if h2 == 0u32 { let _ = work.truncate(abase); return 0u32; }
                 if h2 != head {
-                    cur = cic_apply_args(arena, h2, &args, 0u32);
+                    cur = cic_apply_args_range(arena, h2, work, abase, aend);
+                    let _ = work.truncate(abase);
                     rem = rem - 1u32;
                     continue;
                 }
+                let _ = work.truncate(abase);
                 return cur;
             }
 
@@ -969,14 +1004,15 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
                         if np <= CIC_MAX_SPINE && ni <= CIC_MAX_SPINE &&
                             nmot <= CIC_MAX_SPINE && nmin <= CIC_MAX_SPINE {
                             let major_pos = np + nmot + nmin + ni;
-                            if args.length > major_pos {
+                            if alen > major_pos {
                                 let sub_fuel = rem - 1u32;
-                                if sub_fuel >= fuel { return 0u32; }
-                                let maj_w = cic_whnf_fuel(arena, args[major_pos], sub_fuel);
-                                if maj_w == 0u32 { return 0u32; }
-                                let red = cic_reduce_rec(arena, head, &args, maj_w);
+                                if sub_fuel >= fuel { let _ = work.truncate(abase); return 0u32; }
+                                let maj_w = cic_whnf_work(arena, work[abase + major_pos], sub_fuel, work, lh);
+                                if maj_w == 0u32 { let _ = work.truncate(abase); return 0u32; }
+                                let red = cic_reduce_rec_work(arena, head, work, u32_pair(abase, aend), maj_w);
                                 if red != 0u32 {
                                     cur = red;
+                                    let _ = work.truncate(abase);
                                     rem = rem - 1u32;
                                     continue;
                                 }
@@ -984,9 +1020,11 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
                         }
                     }
                 }
+                let _ = work.truncate(abase);
                 return cur;
             }
 
+            let _ = work.truncate(abase);
             return cur;
         }
 
@@ -997,14 +1035,47 @@ recursive fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
     0u32
 }
 
+local fn cic_whnf_needs_work(arena: CicArena, term: U32) -> Bool {
+    returns(r => r || !r)
+    let tag = cic_term_tag(arena, term);
+    if tag == CIC_LETE || tag == CIC_PROJ { return true; }
+    if tag == CIC_CONST { return cic_unfold_const(arena, term) != 0u32; }
+    if tag != CIC_APP { return false; }
+    var peek = cic_term_a(arena, term);
+    var psteps = 0u32;
+    while psteps < CIC_MAX_SPINE && cic_term_valid(arena, peek) && cic_term_tag(arena, peek) == CIC_APP {
+        invariant psteps <= CIC_MAX_SPINE
+        decreases CIC_MAX_SPINE - psteps
+        peek = cic_term_a(arena, peek);
+        psteps = psteps + 1u32;
+    }
+    if psteps < CIC_MAX_SPINE && cic_term_valid(arena, peek) {
+        let ptag = cic_term_tag(arena, peek);
+        if ptag == CIC_CONST {
+            return cic_env_find_const(arena, cic_term_a(arena, peek)) != 0u32;
+        }
+        return ptag == CIC_LAM || ptag == CIC_LETE || ptag == CIC_PROJ || ptag == CIC_REC;
+    }
+    true
+}
+
+fn cic_whnf_fuel(arena: CicArena, term: U32, fuel: U32) -> U32 {
+    returns(id => id <= CIC_MAX_TERMS)
+    if fuel == 0u32 || !cic_term_valid(arena, term) { return 0u32; }
+    if !cic_whnf_needs_work(arena, term) { return term; }
+    let work: Array<U32> = [];
+    let lh: Array<U32> = [0u32, 0u32];
+    let r = cic_whnf_work(arena, term, fuel, &work, &lh);
+    if r <= CIC_MAX_TERMS { r } else { 0u32 }
+}
+
 fn cic_whnf(arena: CicArena, term: U32) -> U32 {
     returns(id => id <= CIC_MAX_TERMS)
     if !cic_term_valid(arena, term) { return 0u32; }
-    let tag = cic_term_tag(arena, term);
-    if tag != CIC_LETE && tag != CIC_CONST && tag != CIC_PROJ && tag != CIC_APP {
-        return term;
-    }
-    let r = cic_whnf_fuel(arena, term, CIC_WHNF_DEFAULT_FUEL);
+    if !cic_whnf_needs_work(arena, term) { return term; }
+    let work: Array<U32> = [];
+    let lh: Array<U32> = [0u32, 0u32];
+    let r = cic_whnf_work(arena, term, CIC_WHNF_DEFAULT_FUEL, &work, &lh);
     if r <= CIC_MAX_TERMS { r } else { 0u32 }
 }
 

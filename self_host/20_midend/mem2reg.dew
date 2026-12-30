@@ -10228,8 +10228,464 @@ local fn dew_inline_has_cand_callee(module: Words, f: U32, dew_view_mask: U32) -
     best
 }
 
+// Single-pass SSA loop-local array hoist & reuse (`dew_hoist_loop_local_arrays_it`).
+//
+// Finds non-escaping `SVC_ARRAY_NEW` / `SVC_ARRAY_NEW_U8` allocations strictly inside loops
+// (in non-recursive functions without `spawn`), hoists each allocation once to its outermost
+// valid loop preheader, and replaces the in-loop allocation with `SVC_ARRAY_TRUNCATE(hoisted, 0, 1)`
+// so the array reuses a single activation scratch slot and warm backing capacity across iterations.
+local fn dew_hoist_safe_arr_recv_svc(svc: U32) -> Bool {
+    returns(ok => !ok || svc <= SVC_ARRAY_RESERVE)
+    svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+        svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+        svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+        svc == SVC_ARRAY_GET_WORDS || svc == SVC_ARRAY_SET_WORDS || svc == SVC_ARRAY_PUSH_WORDS ||
+        svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_RESERVE || svc == SVC_ARRAY_BORROW
+}
+
+local fn dew_hoist_safe_view_svc(svc: U32) -> Bool {
+    returns(ok => !ok || svc <= SVC_VIEW_PUSH64)
+    svc == SVC_VIEW_OPEN || svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 ||
+        svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64
+}
+
+local fn dew_hoist_kill_ref(owner: Words, borrow_of: Words, alive: Words, id: U32, n_nodes: U32) -> Unit {
+    if id < TAPE_FIRST_NODE || id >= n_nodes || id >= owner.length || id >= borrow_of.length { return; }
+    prove id >= TAPE_FIRST_NODE && id < owner.length && id < borrow_of.length
+    let alen = alive.length;
+    let o = owner[id];
+    if o > 0u32 {
+        let oi = o - 1u32;
+        if oi < alen { alive[oi] = 0u32; }
+    }
+    let b = borrow_of[id];
+    if b > 0u32 {
+        let bi = b - 1u32;
+        if bi < alen { alive[bi] = 0u32; }
+    }
+}
+
+local fn dew_hoist_find_site(
+    id: U32,
+    loops_hdr: Words,
+    loops_end: Words,
+    loops_site: Words,
+    sr_pos: Words,
+    sr_mark: Words
+) -> U32 {
+    returns(s => s < id || s == 0u32)
+    let n_loops = loops_hdr.length;
+    let n_sr = sr_pos.length;
+    var li = 0u32;
+    while li < n_loops {
+        invariant li <= n_loops
+        decreases n_loops - li
+        let lh = loops_hdr[li];
+        if lh > id { break; }
+        if id <= loops_end[li] {
+            let ls = loops_site[li];
+            if ls != 0u32 && ls < id {
+                var in_inner_scratch = false;
+                var si2 = 0u32;
+                while si2 < n_sr {
+                    invariant si2 <= n_sr
+                    decreases n_sr - si2
+                    let sp2 = sr_pos[si2];
+                    let mk2 = sr_mark[si2];
+                    if mk2 >= lh && sp2 <= loops_end[li] && id >= mk2 && id <= sp2 {
+                        in_inner_scratch = true;
+                        break;
+                    }
+                    si2 = si2 + 1u32;
+                }
+                if !in_inner_scratch { return ls; }
+            }
+        }
+        li = li + 1u32;
+    }
+    0u32
+}
+
+local fn dew_hoist_loop_local_arrays_it(
+    tape: &InstructionTape,
+    module: Words,
+    fn_row: U32,
+    result_in: NodeId,
+    dbg: Words
+) -> U64 {
+    returns(r => u32_high(r) <= 1u32)
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE || n_nodes > 32768u32 { return u32_pair(result_in.raw(), 0u32); }
+    if recursive_function(module, fn_row) || is_flat_mem_fn(module, fn_row) {
+        return u32_pair(result_in.raw(), 0u32);
+    }
+    if (tape.flags.raw() & (TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP)) == 0u32 {
+        return u32_pair(result_in.raw(), 0u32);
+    }
+
+    // Pass 1: find const insertion point, block IDs, loop headers/backedges, forward preheaders, and scratch restores.
+    let blk_of: Array<U32> = [];
+    let hdr_max_be: Array<U32> = [];
+    let hdr_fwd_cnt: Array<U32> = [];
+    let hdr_fwd_edge: Array<U32> = [];
+    append_zero_words(&blk_of, n_nodes);
+    append_zero_words(&hdr_max_be, n_nodes);
+    append_zero_words(&hdr_fwd_cnt, n_nodes);
+    append_zero_words(&hdr_fwd_edge, n_nodes);
+    let sr_pos: Array<U32> = [];
+    let sr_mark: Array<U32> = [];
+    var const_insert_at = TAPE_FIRST_NODE;
+    var found_insert = false;
+    var has_backedge = false;
+    var cur_blk = 1u32;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_TASK_JOIN_CHECK ||
+            (op == OP_RUNTIME_CALL && ((&tape.items[id]).prop_1 & RUNTIME_SVC_MASK) == SVC_TASK_SPAWN) {
+            return u32_pair(result_in.raw(), 0u32);
+        }
+        if op == OP_BLOCK { cur_blk = cur_blk + 1u32; }
+        blk_of[id] = cur_blk;
+        if !found_insert && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_CONST && op != OP_DEBUG && op != OP_TOMBSTONE {
+            const_insert_at = id;
+            found_insert = true;
+        }
+        if op == OP_SCRATCH_RESTORE {
+            sr_pos.push(id);
+            sr_mark.push((&tape.items[id]).prop_1);
+        } else if op == OP_EDGE {
+            let dst = (&tape.items[id]).prop_2;
+            if dst >= TAPE_FIRST_NODE && dst < n_nodes {
+                if dst < id {
+                    if id > hdr_max_be[dst] { hdr_max_be[dst] = id; }
+                    has_backedge = true;
+                } else if dst > id {
+                    hdr_fwd_cnt[dst] = hdr_fwd_cnt[dst] + 1u32;
+                    hdr_fwd_edge[dst] = id;
+                }
+            }
+            cur_blk = cur_blk + 1u32;
+        } else if op == OP_BRANCH {
+            let d1 = (&tape.items[id]).prop_2;
+            let d2 = (&tape.items[id]).prop_6;
+            if d1 >= TAPE_FIRST_NODE && d1 < n_nodes {
+                if d1 < id {
+                    if id > hdr_max_be[d1] { hdr_max_be[d1] = id; }
+                    has_backedge = true;
+                } else if d1 > id {
+                    hdr_fwd_cnt[d1] = hdr_fwd_cnt[d1] + 1u32;
+                    hdr_fwd_edge[d1] = 0u32;
+                }
+            }
+            if d2 >= TAPE_FIRST_NODE && d2 < n_nodes {
+                if d2 < id {
+                    if id > hdr_max_be[d2] { hdr_max_be[d2] = id; }
+                    has_backedge = true;
+                } else if d2 > id {
+                    hdr_fwd_cnt[d2] = hdr_fwd_cnt[d2] + 1u32;
+                    hdr_fwd_edge[d2] = 0u32;
+                }
+            }
+            cur_blk = cur_blk + 1u32;
+        } else if op == OP_RETURN || op == OP_TRAP {
+            cur_blk = cur_blk + 1u32;
+        }
+        id = id + 1u32;
+    }
+    if !has_backedge || !found_insert { return u32_pair(result_in.raw(), 0u32); }
+
+    // Collect loops in ascending header order (outermost enclosing loop first) and compute each loop's valid preheader site.
+    let loops_hdr: Array<U32> = [];
+    let loops_end: Array<U32> = [];
+    let loops_site: Array<U32> = [];
+    let n_sr = sr_pos.length;
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let bend = hdr_max_be[id];
+        if bend != 0u32 {
+            var site = 0u32;
+            let pe = hdr_fwd_edge[id];
+            if hdr_fwd_cnt[id] == 1u32 && pe >= const_insert_at && pe < id {
+                site = pe;
+                let pe_blk = blk_of[pe];
+                var si = 0u32;
+                while si < n_sr {
+                    invariant si <= n_sr
+                    decreases n_sr - si
+                    let sp = sr_pos[si];
+                    if sp >= id && sp <= bend {
+                        let mk = sr_mark[si];
+                        if mk >= id && mk <= bend {
+                            // In-loop scratch {} block: handled per-candidate below; loop itself stays hoistable.
+                        } else if mk >= const_insert_at && mk < pe && blk_of[mk] == pe_blk {
+                            if mk < site { site = mk; }
+                        } else {
+                            // Restore targets a mark in an outer block before preheader: fail closed.
+                            site = 0u32;
+                            break;
+                        }
+                    }
+                    si = si + 1u32;
+                }
+            }
+            loops_hdr.push(id);
+            loops_end.push(bend);
+            loops_site.push(site);
+        }
+        id = id + 1u32;
+    }
+    let n_loops = loops_hdr.length;
+    if n_loops == 0u32 { return u32_pair(result_in.raw(), 0u32); }
+
+    // Pass 2: collect up to 16 loop-local empty array allocation candidates with valid outermost preheader sites.
+    let cand_id: Array<U32> = [];
+    let cand_svc: Array<U32> = [];
+    let cand_ty: Array<U32> = [];
+    let cand_site: Array<U32> = [];
+    let cand_alive: Array<U32> = [];
+    let owner: Array<U32> = [];
+    let borrow_of: Array<U32> = [];
+    append_zero_words(&owner, n_nodes);
+    append_zero_words(&borrow_of, n_nodes);
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if id >= const_insert_at && cand_id.length < 16u32 {
+            let op = (&tape.items[id]).kind.raw();
+            if op == OP_RUNTIME_CALL && (&tape.items[id]).prop_2 == 0u32 {
+                let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
+                if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
+                    let ty = (&tape.items[id]).item_type.raw();
+                    if owned_array(ty) {
+                        let elem = array_element_in(module, ty);
+                        if !owned_array(elem) && !type_needs_drop(module, elem, 0u32) {
+                            let best_site = dew_hoist_find_site(id, &loops_hdr, &loops_end, &loops_site, &sr_pos, &sr_mark);
+                            if best_site != 0u32 {
+                                let k = cand_id.length;
+                                cand_id.push(id);
+                                cand_svc.push(svc);
+                                cand_ty.push(ty);
+                                cand_site.push(best_site);
+                                cand_alive.push(1u32);
+                                owner[id] = k + 1u32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    if cand_id.length == 0u32 { return u32_pair(result_in.raw(), 0u32); }
+
+    // Pass 3: fail-closed escape & alias check over every row in the tape.
+    let arg_consumed: Array<U32> = [];
+    append_zero_words(&arg_consumed, n_nodes);
+    if result_in.raw() >= TAPE_FIRST_NODE && result_in.raw() < n_nodes {
+        dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, result_in.raw(), n_nodes);
+    }
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        let p1 = (&tape.items[id]).prop_1;
+        let p2 = (&tape.items[id]).prop_2;
+        let p3 = (&tape.items[id]).prop_3;
+        let p4 = (&tape.items[id]).prop_4;
+        let p5 = (&tape.items[id]).prop_5;
+        let p6 = (&tape.items[id]).prop_6;
+        if op == OP_ALIAS || op == OP_REBRAND {
+            if p1 >= TAPE_FIRST_NODE && p1 < n_nodes {
+                if owner[p1] != 0u32 { owner[id] = owner[p1]; }
+                if borrow_of[p1] != 0u32 { borrow_of[id] = borrow_of[p1]; }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = p1 & RUNTIME_SVC_MASK;
+            let safe_recv = dew_hoist_safe_arr_recv_svc(svc);
+            let safe_view = dew_hoist_safe_view_svc(svc);
+            var lk = p2;
+            var ai = 0u32;
+            var steps = 0u32;
+            while lk >= TAPE_FIRST_NODE && lk < n_nodes && steps < 32u32 {
+                invariant steps <= 32u32
+                decreases 32u32 - steps
+                if (&tape.items[lk]).kind.raw() != OP_ARG_LINK { break; }
+                arg_consumed[lk] = 1u32;
+                let av = (&tape.items[lk]).prop_1;
+                if av >= TAPE_FIRST_NODE && av < n_nodes {
+                    let ao = owner[av];
+                    let ab = borrow_of[av];
+                    if ao != 0u32 {
+                        if ai == 0u32 && safe_recv {
+                            if svc == SVC_ARRAY_BORROW { borrow_of[id] = ao; }
+                        } else {
+                            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, av, n_nodes);
+                        }
+                    } else if ab != 0u32 {
+                        if ai == 0u32 && safe_view {
+                            if svc == SVC_VIEW_OPEN { borrow_of[id] = ab; }
+                        } else {
+                            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, av, n_nodes);
+                        }
+                    }
+                }
+                lk = (&tape.items[lk]).prop_2;
+                ai = ai + 1u32;
+                steps = steps + 1u32;
+            }
+        } else if op == OP_CALL {
+            let ret_ty = (&tape.items[id]).item_type.raw();
+            let ret_may_alias = type_can_contain_str_view(module, ret_ty, 0u32) || array_view(ret_ty) || nominal_ref(ret_ty);
+            var lk = p2;
+            var steps = 0u32;
+            while lk >= TAPE_FIRST_NODE && lk < n_nodes && steps < 64u32 {
+                invariant steps <= 64u32
+                decreases 64u32 - steps
+                if (&tape.items[lk]).kind.raw() != OP_ARG_LINK { break; }
+                arg_consumed[lk] = 1u32;
+                let av = (&tape.items[lk]).prop_1;
+                if av >= TAPE_FIRST_NODE && av < n_nodes {
+                    // Owned array passed by value escapes; borrow passed to a callee returning a view/ref may alias backing buffer.
+                    if owner[av] != 0u32 || (borrow_of[av] != 0u32 && ret_may_alias) {
+                        dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, av, n_nodes);
+                    }
+                }
+                lk = (&tape.items[lk]).prop_2;
+                steps = steps + 1u32;
+            }
+        } else if op == OP_ARG_LINK || op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_BINDING ||
+            op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_LOOP_CONTEXT {
+            // Checked via consuming instruction or metadata-only
+        } else {
+            // Fail closed: any other op (OP_RETURN, OP_PHI, OP_EDGE_MOVE, OP_SELECT,
+            // OP_OBJECT_STORE, OP_CALL_INDIRECT, etc.) referencing an owned/borrowed array kills it.
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, p1, n_nodes);
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, p2, n_nodes);
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, p3, n_nodes);
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, p4, n_nodes);
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, p5, n_nodes);
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, p6, n_nodes);
+        }
+        id = id + 1u32;
+    }
+
+    // Also fail closed on any unconsumed OP_ARG_LINK (e.g. multi-return OP_RETURN or OP_CALL_INDIRECT).
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if (&tape.items[id]).kind.raw() == OP_ARG_LINK && arg_consumed[id] == 0u32 {
+            dew_hoist_kill_ref(&owner, &borrow_of, &cand_alive, (&tape.items[id]).prop_1, n_nodes);
+        }
+        id = id + 1u32;
+    }
+
+    // Count surviving candidates
+    let n_cands = cand_id.length;
+    var alive_cnt = 0u32;
+    var ci = 0u32;
+    while ci < n_cands {
+        invariant ci <= n_cands
+        decreases n_cands - ci
+        if cand_alive[ci] != 0u32 { alive_cnt = alive_cnt + 1u32; }
+        ci = ci + 1u32;
+    }
+    if alive_cnt == 0u32 { return u32_pair(result_in.raw(), 0u32); }
+
+    // Pass 4: single-pass tape rebuild hoisting each allocation to its loop preheader and emitting `SVC_ARRAY_TRUNCATE(h, 0, 1)` at each loop site.
+    let out = InstructionTape::new();
+    m2r_copy_tape_header_it(&out, tape);
+    let remap_buf: Array<U32> = [];
+    let anchor_buf: Array<U32> = [];
+    let is_orig_buf: Array<U32> = [];
+    append_zero_words(&remap_buf, n_nodes + 1u32);
+    append_zero_words(&anchor_buf, n_nodes + 1u32);
+    append_zero_words(&is_orig_buf, TAPE_FIRST_NODE);
+    let remap = &remap_buf;
+    let anchor = &anchor_buf;
+    let is_orig = &is_orig_buf;
+    let hoisted_id: Array<U32> = [];
+    append_zero_words(&hoisted_id, n_cands);
+
+    var const_0 = 0u32;
+    var const_1 = 0u32;
+    var emitted_consts = false;
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if !emitted_consts && id == const_insert_at {
+            emitted_consts = true;
+            const_0 = out.push_item(u32_pair(OP_CONST, 0u32), 0u64, 0u64, u32_pair(0u32, TY_U32));
+            is_orig.push(0u32);
+            const_1 = out.push_item(u32_pair(OP_CONST, 1u32), 0u64, 0u64, u32_pair(0u32, TY_U32));
+            is_orig.push(0u32);
+        }
+        var hk = 0u32;
+        while hk < n_cands {
+            invariant hk <= n_cands
+            decreases n_cands - hk
+            if cand_alive[hk] != 0u32 && cand_site[hk] == id {
+                let hrow = out.push_item(u32_pair(OP_RUNTIME_CALL, cand_svc[hk]), 0u64, 0u64, u32_pair(0u32, cand_ty[hk]));
+                is_orig.push(0u32);
+                hoisted_id[hk] = hrow;
+            }
+            hk = hk + 1u32;
+        }
+        let oid = owner[id];
+        if oid > 0u32 && oid - 1u32 < n_cands && cand_id[oid - 1u32] == id && cand_alive[oid - 1u32] != 0u32 {
+            let hrow = hoisted_id[oid - 1u32];
+            let l2 = out.push_item(u32_pair(OP_ARG_LINK, const_1), 0u64, 0u64, 0u64);
+            is_orig.push(0u32);
+            let l1 = out.push_item(u32_pair(OP_ARG_LINK, const_0), u32_pair(l2, 0u32), 0u64, 0u64);
+            is_orig.push(0u32);
+            let l0 = out.push_item(u32_pair(OP_ARG_LINK, hrow), u32_pair(l1, 0u32), 0u64, 0u64);
+            is_orig.push(0u32);
+            let trow = out.push_item(u32_pair(OP_RUNTIME_CALL, SVC_ARRAY_TRUNCATE), u32_pair(l0, 0u32), 0u64, u32_pair(0u32, TY_U32));
+            is_orig.push(0u32);
+            remap[id] = hrow;
+            anchor[id] = trow;
+        } else {
+            let nid = out.push_item(
+                u32_pair((&tape.items[id]).kind.raw(), (&tape.items[id]).prop_1),
+                u32_pair((&tape.items[id]).prop_2, (&tape.items[id]).prop_3),
+                u32_pair((&tape.items[id]).prop_4, (&tape.items[id]).prop_5),
+                u32_pair((&tape.items[id]).prop_6, (&tape.items[id]).item_type.raw())
+            );
+            is_orig.push(1u32);
+            remap[id] = nid;
+            anchor[id] = nid;
+        }
+        id = id + 1u32;
+    }
+
+    let out_end = out.len();
+    remap[n_nodes] = out_end;
+    anchor[n_nodes] = out_end;
+    m2r_reloc_rebuilt_nodes_it(tape, &out, is_orig, remap, u32_pair(out_end, MIDEND_RELOC_UNALIAS | MIDEND_RELOC_CALL_HINT));
+    m2r_remap_header_it(&out, remap, n_nodes);
+    let new_res = m2r_finish_tape_rebuild_it(tape, &out, remap, anchor, dbg, u32_pair(result_in.raw(), MIDEND_FIN_UNALIAS_RES | MIDEND_FIN_RELABEL_CTRL));
+    let rinfo = module_info(module);
+    let trunc_hi = MOD_EFFECT_ARR_TRUNC >> 12u32;
+    module[rinfo + MOD_INFO_SPAN_PROBE_FLAGS] = module[rinfo + MOD_INFO_SPAN_PROBE_FLAGS] | trunc_hi;
+    module[rinfo + MOD_INFO_RUNTIME_FLAGS_HI] = module[rinfo + MOD_INFO_RUNTIME_FLAGS_HI] | trunc_hi;
+    module[fn_row + MOD_FN_EFFECTS] = (module[fn_row + MOD_FN_EFFECTS] | MOD_EFFECT_ARR_MUT) & (U32_MAX ^ MOD_EFFECT_NO_FRAME);
+    u32_pair(new_res.raw(), 1u32)
+}
+
 fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
     if freestanding_module(module) { return; }
+    let old_rt_count = runtime_index(runtime_flags(module), 47u32);
     let itape = InstructionTape::new();
     let dbg_buf: Array<U32> = [];
     let empty_t: Array<U32> = [];
@@ -10250,13 +10706,17 @@ fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
         let next_ri = ri + 1u32;
         let f = routines[ri];
         if module[f + MOD_FN_KIND] < MOD_KIND_EXTERN && !is_flat_mem_fn(module, f) &&
-            module[f + MOD_FN_CALLS_HEAD] != 0u32 &&
             (module[f + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
             module[f + MOD_FN_BODY_STORE] != 0u32 {
             let packed_off = module[f + MOD_FN_BODY_STORE];
             let pwords = module[packed_off + PACKED_BODY_WORDS_OFF];
-            let cand_k = if pwords >= 21u32 && pwords <= 8000u32 { dew_inline_has_cand_callee(module, f, dew_view_mask) } else { 0u32 };
-            if cand_k != 0u32 {
+            let cand_k = if module[f + MOD_FN_CALLS_HEAD] != 0u32 && pwords >= 21u32 && pwords <= 8000u32 {
+                dew_inline_has_cand_callee(module, f, dew_view_mask)
+            } else { 0u32 };
+            let may_hoist_arr = !recursive_function(module, f) &&
+                (((module[f + MOD_FN_BODY_FLAGS] & (1u32 << SVC_ARRAY_NEW)) != 0u32) ||
+                 ((module[f + MOD_FN_EFFECTS] & 256u32) != 0u32));
+            if cand_k != 0u32 || may_hoist_arr {
                 let _ = reset_words(dbg, 0u32);
                 let tail = load_body_it(module, packed_off, &itape);
                 let has_loop = (itape.flags.raw() & (TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP)) != 0u32;
@@ -10264,45 +10724,54 @@ fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
                     if itape.is_debug_enabled() { let _ = debug_side_load_it(module, f, dbg, itape.len()); }
                     var res = tail;
                     var any = false;
-                    var round = 0u32;
-                    while round < 3u32 && itape.len() <= 2048u32 {
-                        invariant round <= 3u32
-                        decreases 3u32 - round
-                        let r1 = midend_inline_calls_once(&itape, module, u32_pair(f, 1u32), res, dbg, &empty_t);
-                        res = NodeId::NodeId(u32_low(r1));
-                        if u32_high(r1) == 0u32 { break; }
-                        any = true;
-                        let phi_fix = dew_place_phis_at_owner_it(&itape, res, dbg);
-                        res = NodeId::NodeId(u32_low(phi_fix));
-                        let sra_r = dew_sra_aggregates_it(&itape, module, res, dbg);
-                        res = NodeId::NodeId(u32_low(sra_r));
-                        let dead_sm1 = dew_cleanup_dead_scratch_marks_it(&itape);
-                        if u32_high(sra_r) != 0u32 || dead_sm1 {
-                            m2r_clear_ctrl_labels_it(&itape);
-                            if itape.flags.has(TAPE_FLAG_CONTROL) {
-                                let _ = compose_forwarding_edges(&itape, res.raw());
+                    if cand_k != 0u32 {
+                        var round = 0u32;
+                        while round < 3u32 && itape.len() <= 2048u32 {
+                            invariant round <= 3u32
+                            decreases 3u32 - round
+                            let r1 = midend_inline_calls_once(&itape, module, u32_pair(f, 1u32), res, dbg, &empty_t);
+                            res = NodeId::NodeId(u32_low(r1));
+                            if u32_high(r1) == 0u32 { break; }
+                            any = true;
+                            let phi_fix = dew_place_phis_at_owner_it(&itape, res, dbg);
+                            res = NodeId::NodeId(u32_low(phi_fix));
+                            let sra_r = dew_sra_aggregates_it(&itape, module, res, dbg);
+                            res = NodeId::NodeId(u32_low(sra_r));
+                            let dead_sm1 = dew_cleanup_dead_scratch_marks_it(&itape);
+                            if u32_high(sra_r) != 0u32 || dead_sm1 {
                                 m2r_clear_ctrl_labels_it(&itape);
-                                let _ = prune_control(&itape);
+                                if itape.flags.has(TAPE_FLAG_CONTROL) {
+                                    let _ = compose_forwarding_edges(&itape, res.raw());
+                                    m2r_clear_ctrl_labels_it(&itape);
+                                    let _ = prune_control(&itape);
+                                }
+                                let _ = canonicalize_nodes(&itape, module, module[module_info(module) + MOD_INFO_TARGET]);
+                                let _ = dew_fold_u64_pair_parts_it(&itape);
+                                res = normalize_tape_with_debug_it(&itape, NodeId::NodeId(m2r_unalias_raw(&itape, res.raw())), dbg);
+                                let _ = m2r_relabel_control_it(&itape);
                             }
-                            let _ = canonicalize_nodes(&itape, module, module[module_info(module) + MOD_INFO_TARGET]);
-                            let _ = dew_fold_u64_pair_parts_it(&itape);
-                            res = normalize_tape_with_debug_it(&itape, NodeId::NodeId(m2r_unalias_raw(&itape, res.raw())), dbg);
-                            let _ = m2r_relabel_control_it(&itape);
-                        }
-                        let fuse_r = dew_fuse_const_tag_match_it(&itape, res, dbg);
-                        res = NodeId::NodeId(u32_low(fuse_r));
-                        let dead_sm2 = if u32_high(fuse_r) != 0u32 { dew_cleanup_dead_scratch_marks_it(&itape) } else { false };
-                        if u32_high(fuse_r) != 0u32 || dead_sm2 {
-                            m2r_clear_ctrl_labels_it(&itape);
-                            if itape.flags.has(TAPE_FLAG_CONTROL | TAPE_FLAG_TRAP) {
-                                if simplify_control(&itape, res.raw()) == 0u32 { res = NodeId::none(); }
+                            let fuse_r = dew_fuse_const_tag_match_it(&itape, res, dbg);
+                            res = NodeId::NodeId(u32_low(fuse_r));
+                            let dead_sm2 = if u32_high(fuse_r) != 0u32 { dew_cleanup_dead_scratch_marks_it(&itape) } else { false };
+                            if u32_high(fuse_r) != 0u32 || dead_sm2 {
+                                m2r_clear_ctrl_labels_it(&itape);
+                                if itape.flags.has(TAPE_FLAG_CONTROL | TAPE_FLAG_TRAP) {
+                                    if simplify_control(&itape, res.raw()) == 0u32 { res = NodeId::none(); }
+                                }
+                                let _ = canonicalize_nodes(&itape, module, module[module_info(module) + MOD_INFO_TARGET]);
+                                let _ = dew_fold_u64_pair_parts_it(&itape);
+                                res = normalize_tape_with_debug_it(&itape, NodeId::NodeId(m2r_unalias_raw(&itape, res.raw())), dbg);
+                                let _ = m2r_relabel_control_it(&itape);
                             }
-                            let _ = canonicalize_nodes(&itape, module, module[module_info(module) + MOD_INFO_TARGET]);
-                            let _ = dew_fold_u64_pair_parts_it(&itape);
-                            res = normalize_tape_with_debug_it(&itape, NodeId::NodeId(m2r_unalias_raw(&itape, res.raw())), dbg);
-                            let _ = m2r_relabel_control_it(&itape);
+                            round = round + 1u32;
                         }
-                        round = round + 1u32;
+                    }
+                    if has_loop && (may_hoist_arr || any) {
+                        let hr = dew_hoist_loop_local_arrays_it(&itape, module, f, res, dbg);
+                        if u32_high(hr) != 0u32 {
+                            res = NodeId::NodeId(u32_low(hr));
+                            any = true;
+                        }
                     }
                     if any {
                         var has_surviving_sm = false;
@@ -10333,6 +10802,46 @@ fn dew_midend_inline_module(module: Words, routines: Words) -> Unit {
             }
         }
         ri = next_ri;
+    }
+    let new_rt_count = runtime_index(runtime_flags(module), 47u32);
+    if new_rt_count != old_rt_count {
+        var idx = new_rt_count;
+        var o1 = 0u32;
+        while o1 < n_routines {
+            invariant o1 <= n_routines
+            decreases n_routines - o1
+            let rr = routines[o1];
+            if module[rr + MOD_FN_KIND] == MOD_KIND_EXTERN {
+                module[rr + MOD_FN_INDEX] = idx;
+                idx = idx + 1u32;
+            }
+            o1 = o1 + 1u32;
+        }
+        var o2 = 0u32;
+        while o2 < n_routines {
+            invariant o2 <= n_routines
+            decreases n_routines - o2
+            let rr = routines[o2];
+            if module[rr + MOD_FN_KIND] != MOD_KIND_EXTERN {
+                module[rr + MOD_FN_INDEX] = idx;
+                idx = idx + 1u32;
+            }
+            o2 = o2 + 1u32;
+        }
+        let end = module[0];
+        if end >= 2u32 {
+            var srow = 2u32;
+            while end - srow >= MOD_FN_STRIDE {
+                invariant srow <= end
+                decreases end - srow
+                if module[srow + MOD_FN_KIND] == MOD_KIND_STATIC &&
+                    (module[srow + MOD_FN_BODY_FLAGS] != 0u32 || (module[srow + MOD_FN_SIG_FLAGS] & 2u32) != 0u32) {
+                    module[srow + MOD_FN_INDEX] = idx;
+                    idx = idx + 1u32;
+                }
+                srow = srow + MOD_FN_STRIDE;
+            }
+        }
     }
 }
 
@@ -10936,7 +11445,11 @@ fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug
 
     // Round 0: collect only functions with actual copy-elision / proof-fact / const-call / inline work,
     // and run them in chunked parallel waves when multi-threading is enabled.
+    // Defer `touched` additions until all Round-0 chunks finish so chunk boundaries never change
+    // which callees Round 0 sees (preserving `w=0`/parallel and `--debug-info=full` byte-identity).
     var round0_changed = false;
+    let r0_new_touched_buf: Array<U32> = [];
+    let r0_new_touched = &r0_new_touched_buf;
     let r0_cands_buf: Array<U32> = [];
     let r0_cands = &r0_cands_buf;
     var r0_words = 0u32;
@@ -10973,23 +11486,20 @@ fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug
             chunk_fns_buf.push(cf0);
             var chunk_w = rf_par_body_weight(module, cf0);
             cpos = cpos + 1u32;
-            while cpos < n_r0 {
+            while cpos < n_r0 && chunk_fns_buf.length < 64u32 {
                 invariant cpos <= n_r0
                 decreases n_r0 - cpos
                 let cf = r0_cands[cpos];
                 let cw = rf_par_body_weight(module, cf);
-                if cw > RF_PAR_WAVE_WORDS || chunk_w > RF_PAR_WAVE_WORDS - cw { break; }
                 chunk_fns_buf.push(cf);
-                chunk_w = chunk_w + cw;
+                chunk_w = if cw > U32_MAX - chunk_w { U32_MAX } else { chunk_w + cw };
                 cpos = cpos + 1u32;
             }
             let clen = chunk_fns_buf.length;
             var ran_par = false;
-            if clen >= 2u32 && chunk_w >= 4000u32 {
+            if clen >= 2u32 {
                 var nw = max_workers;
                 if clen < nw { nw = clen; }
-                let by_work = chunk_w / 2000u32;
-                if by_work < nw { nw = if by_work < 2u32 { 2u32 } else { by_work }; }
                 let par_tag = PAR_MODE_RF_APPLY_BIT | U32_BIT30 | (target & 0x1FFF_FFFFu32);
                 if par_emit_begin(module, &chunk_fns_buf, par_tag, nw) != 0u32 {
                     let _ = par_set_extra(&extra_meta_buf, touched);
@@ -11011,11 +11521,7 @@ fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug
                             proof_post_finish_meta_it(&itape, module, f, target, new_res.raw());
                             module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
                             if (fl & 2u32) != 0u32 {
-                                let _ = proof_post_set_add(touched, f);
-                                let gu = guard_entry_for_unchecked(module, f);
-                                if gu != 0u32 && module[gu + GUARD_ENTRY_CHECKED] != 0u32 {
-                                    let _ = proof_post_set_add(touched, module[gu + GUARD_ENTRY_CHECKED]);
-                                }
+                                r0_new_touched.push(f);
                                 round0_changed = true;
                                 any_module_change = true;
                             }
@@ -11044,11 +11550,7 @@ fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug
                         );
                         module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
                         if (fl & 2u32) != 0u32 {
-                            let _ = proof_post_set_add(touched, f);
-                            let gu = guard_entry_for_unchecked(module, f);
-                            if gu != 0u32 && module[gu + GUARD_ENTRY_CHECKED] != 0u32 {
-                                let _ = proof_post_set_add(touched, module[gu + GUARD_ENTRY_CHECKED]);
-                            }
+                            r0_new_touched.push(f);
                             round0_changed = true;
                             any_module_change = true;
                         }
@@ -11079,17 +11581,26 @@ fn proof_post_optimize_module(module: Words, routines: Words, target: U32, debug
                 );
                 module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
                 if (fl & 2u32) != 0u32 {
-                    let _ = proof_post_set_add(touched, f);
-                    let gu = guard_entry_for_unchecked(module, f);
-                    if gu != 0u32 && module[gu + GUARD_ENTRY_CHECKED] != 0u32 {
-                        let _ = proof_post_set_add(touched, module[gu + GUARD_ENTRY_CHECKED]);
-                    }
+                    r0_new_touched.push(f);
                     round0_changed = true;
                     any_module_change = true;
                 }
             }
             ci0 = ci0 + 1u32;
         }
+    }
+    let n_r0_nt = r0_new_touched.length;
+    var r0_ti = 0u32;
+    while r0_ti < n_r0_nt {
+        invariant r0_ti <= n_r0_nt
+        decreases n_r0_nt - r0_ti
+        let f = r0_new_touched[r0_ti];
+        let _ = proof_post_set_add(touched, f);
+        let gu = guard_entry_for_unchecked(module, f);
+        if gu != 0u32 && module[gu + GUARD_ENTRY_CHECKED] != 0u32 {
+            let _ = proof_post_set_add(touched, module[gu + GUARD_ENTRY_CHECKED]);
+        }
+        r0_ti = r0_ti + 1u32;
     }
 
     var round = if round0_changed { 1u32 } else { 4u32 };

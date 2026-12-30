@@ -82,10 +82,15 @@ KOVA = (
     or (str(ROOT / "build" / "kova-tool" / "kova-linux-x86_64" / "kova") if (ROOT / "build" / "kova-tool" / "kova-linux-x86_64" / "kova").is_file() else None)
     or (str(Path.home() / ".local" / "bin" / "kova") if (Path.home() / ".local" / "bin" / "kova").is_file() else "kova")
 )
+PACE = (
+    os.environ.get("PACE")
+    or shutil.which("pace")
+    or (str(Path.home() / ".local" / "bin" / "pace") if (Path.home() / ".local" / "bin" / "pace").is_file() else "pace")
+)
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"]
+ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "pace", "dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"]
 LANG_LABELS = {
     "c": "C",
     "rust": "Rust",
@@ -98,6 +103,7 @@ LANG_LABELS = {
     "k1": "k1",
     "clever": "CleverLang",
     "kova": "Kova",
+    "pace": "Pace",
     "dew": "Dewdrop",
     "dew_cc": "Dewdrop C",
     "dew_rs": "Dewdrop Rust",
@@ -111,6 +117,7 @@ KUJO_SUPPORTED_TARGETS = {"x86_64"}
 K1_SUPPORTED_TARGETS = {"x86_64"}
 CLEVER_SUPPORTED_TARGETS = {"x86_64"}
 KOVA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
+PACE_SUPPORTED_TARGETS = {"x86_64"}
 DEW_RS_SUPPORTED_TARGETS = {"x86_64"}
 DEW_ZIG_SUPPORTED_TARGETS = {"x86_64"}
 DEW_K1_SUPPORTED_TARGETS = {"x86_64"}
@@ -649,6 +656,54 @@ def build_clever(suite_id: str, target: str = "x86_64") -> tuple[Path, float, in
     return out, ms, out.stat().st_size
 
 
+def _ensure_pace_bb_obj(base: Path) -> Path:
+    bb_c = base / "pace_bench_bb.c"
+    bb_o = base / "pace_bench_bb.o"
+    src = (
+        "#include <stdint.h>\n"
+        'uint64_t bench_bb_u64(uint64_t x) { __asm__ volatile("" : "+r"(x) : : "memory"); return x; }\n'
+        'double bench_bb_f64(double x) { __asm__ volatile("" : "+x"(x) : : "memory"); return x; }\n'
+    )
+    with _WRAPPER_LOCK:
+        base.mkdir(parents=True, exist_ok=True)
+        if not bb_o.is_file() or not bb_c.is_file() or bb_c.read_text(encoding="utf-8") != src:
+            bb_c.write_text(src, encoding="utf-8")
+            subprocess.run([CLANG, "-O3", "-march=x86-64-v3", "-c", str(bb_c), "-o", str(bb_o)], cwd=ROOT, check=True)
+    return bb_o
+
+
+def build_pace(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in PACE_SUPPORTED_TARGETS:
+        raise RuntimeError(f"Pace benchmark runner does not support target {target!r} (supported: {sorted(PACE_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "pace" / f"{suite_id}.pace"
+    common = BENCH_DIR / "pace" / "bench_common.pace"
+    base = (BUILD_DIR / target / "pace") if target != "x86_64" else (BUILD_DIR / "pace")
+    work_dir = base / f"{suite_id}_work"
+    out = base / suite_id
+    work_dir.mkdir(parents=True, exist_ok=True)
+    bb_obj = _ensure_pace_bb_obj(base)
+    combined = work_dir / f"{suite_id}.pace"
+    combined.write_text(common.read_text(encoding="utf-8") + "\n" + src.read_text(encoding="utf-8"), encoding="utf-8")
+    env = os.environ.copy()
+    env["CC"] = CLANG
+    env["CFLAGS"] = "-march=x86-64-v3 -fno-math-errno"
+    env["LDFLAGS"] = str(bb_obj)
+    cmd = [PACE, "build", "--release", f"{suite_id}.pace"]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=work_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ms = (time.perf_counter() - t0) * 1000.0
+    built = work_dir / "build" / suite_id
+    if proc.returncode != 0 or not built.is_file():
+        raise RuntimeError(
+            f"Pace build failed for {suite_id} ({target}):\n"
+            f"{proc.stdout.decode('utf-8', errors='replace')}\n"
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+    shutil.copy2(built, out)
+    out.chmod(0o755)
+    return out, ms, out.stat().st_size
+
+
 def build_kova(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     if target not in KOVA_SUPPORTED_TARGETS:
         raise RuntimeError(f"Kova benchmark runner does not support target {target!r} (supported: {sorted(KOVA_SUPPORTED_TARGETS)})")
@@ -680,6 +735,54 @@ def build_kova(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
             f"{proc.stderr.decode('utf-8', errors='replace')}"
         )
     built = out_dir / "bench"
+    shutil.copy2(built, out)
+    out.chmod(0o755)
+    return out, ms, out.stat().st_size
+
+
+def _ensure_pace_bb_obj(base: Path) -> Path:
+    bb_c = base / "pace_bench_bb.c"
+    bb_o = base / "pace_bench_bb.o"
+    src = (
+        "#include <stdint.h>\n"
+        'uint64_t bench_bb_u64(uint64_t x) { __asm__ volatile("" : "+r"(x) : : "memory"); return x; }\n'
+        'double bench_bb_f64(double x) { __asm__ volatile("" : "+x"(x) : : "memory"); return x; }\n'
+    )
+    with _WRAPPER_LOCK:
+        base.mkdir(parents=True, exist_ok=True)
+        if not bb_o.is_file() or not bb_c.is_file() or bb_c.read_text(encoding="utf-8") != src:
+            bb_c.write_text(src, encoding="utf-8")
+            subprocess.run([CLANG, "-O3", "-march=x86-64-v3", "-c", str(bb_c), "-o", str(bb_o)], cwd=ROOT, check=True)
+    return bb_o
+
+
+def build_pace(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target not in PACE_SUPPORTED_TARGETS:
+        raise RuntimeError(f"Pace benchmark runner does not support target {target!r} (supported: {sorted(PACE_SUPPORTED_TARGETS)})")
+    src = BENCH_DIR / "pace" / f"{suite_id}.pace"
+    common = BENCH_DIR / "pace" / "bench_common.pace"
+    base = (BUILD_DIR / target / "pace") if target != "x86_64" else (BUILD_DIR / "pace")
+    work_dir = base / f"{suite_id}_work"
+    out = base / suite_id
+    work_dir.mkdir(parents=True, exist_ok=True)
+    bb_obj = _ensure_pace_bb_obj(base)
+    combined = work_dir / f"{suite_id}.pace"
+    combined.write_text(common.read_text(encoding="utf-8") + "\n" + src.read_text(encoding="utf-8"), encoding="utf-8")
+    env = os.environ.copy()
+    env["CC"] = CLANG
+    env["CFLAGS"] = "-march=x86-64-v3 -fno-math-errno"
+    env["LDFLAGS"] = str(bb_obj)
+    cmd = [PACE, "build", "--release", f"{suite_id}.pace"]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=work_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ms = (time.perf_counter() - t0) * 1000.0
+    built = work_dir / "build" / suite_id
+    if proc.returncode != 0 or not built.is_file():
+        raise RuntimeError(
+            f"Pace build failed for {suite_id} ({target}):\n"
+            f"{proc.stdout.decode('utf-8', errors='replace')}\n"
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
     shutil.copy2(built, out)
     out.chmod(0o755)
     return out, ms, out.stat().st_size
@@ -1264,6 +1367,7 @@ def generate_markdown(data: dict) -> str:
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=macos-arm64`, custom native backend & linker)",
+            "pace": f"**Pace**: `{data['meta'].get('pace_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=macos` (128-bit NEON, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=macos` (direct-to-SSA C99 + pure-Dew libc, Mach-O arm64 `-nostdlib -lSystem`)",
             "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=aarch64 --os=macos` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, Mach-O arm64 `-nostdlib -lSystem`)",
@@ -1283,6 +1387,7 @@ def generate_markdown(data: dict) -> str:
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=linux-arm64`, custom native backend & linker)",
+            "pace": f"**Pace**: `{data['meta'].get('pace_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=aarch64 --os=linux` (128-bit NEON, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=aarch64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
             "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=aarch64 --os=linux` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, static zero-libc Linux binary)",
@@ -1302,6 +1407,7 @@ def generate_markdown(data: dict) -> str:
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (unsupported on this target)",
+            "pace": f"**Pace**: `{data['meta'].get('pace_version', 'unknown')}` (unsupported on this target)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=riscv64 --os=linux` (RV64GC, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=riscv64 --os=linux` (direct-to-SSA C99 + pure-Dew libc, static zero-libc Linux binary)",
             "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=riscv64 --os=linux` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, static zero-libc Linux binary)",
@@ -1321,6 +1427,7 @@ def generate_markdown(data: dict) -> str:
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (`k1 build --optimize`, `cpu = \"x86-64-v3\"`, LLVM)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (`clever build --release --via-c`, `clang -O3 -march=x86-64-v3 -fno-math-errno`, ThinLTO)",
             "kova": f"**Kova**: `{data['meta'].get('kova_version', 'unknown')}` (`kova build --release --no-cache --target=linux-x86_64`, custom native backend & linker, no LLVM)",
+            "pace": f"**Pace**: `{data['meta'].get('pace_version', 'unknown')}` (`pace build --release`, C11 backend via `clang -O3 -march=x86-64-v3 -fno-math-errno`, mimalloc)",
             "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew --target=x86_64` (x86-64-v3, static zero-libc Linux binary)",
             "dew_cc": "**Dewdrop C**: Self-hosted `build/dew cc -O3 --target=x86_64 --os=linux` (C99 + `<immintrin.h>` AVX2/FMA direct-to-SSA + pure-Dew libc, static zero-libc Linux binary)",
             "dew_rs": "**Dewdrop Rust**: Self-hosted `build/dew build --opt=release --target=x86_64 --os=linux` (direct-to-SSA Rust + `stdlib/rust_rt.dew`, static zero-libc Linux binary)",
@@ -1357,7 +1464,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("dew_cc", "Dewdrop C (`dew cc`)"), ("dew_rs", "Dewdrop Rust"), ("dew_zig", "Dewdrop Zig"), ("dew_k1", "Dewdrop K1")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("pace", "Pace"), ("dew_cc", "Dewdrop C (`dew cc`)"), ("dew_rs", "Dewdrop Rust"), ("dew_zig", "Dewdrop Zig"), ("dew_k1", "Dewdrop K1")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -1538,8 +1645,8 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)', dew_rs: '#e07a5f', dew_zig: '#f4a261', dew_k1: '#2a9d8f' }};
-const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', dew: 'Dew', dew_cc: 'Dew C', dew_rs: 'Dew Rust', dew_zig: 'Dew Zig', dew_k1: 'Dew K1' }};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', faun: 'var(--chart-7, #c678dd)', blood: '#e05263', ultra: '#2bbbad', kujo: '#f59e0b', k1: '#38bdf8', clever: '#8b5cf6', kova: '#10b981', pace: '#06b6d4', dew: 'var(--chart-2)', dew_cc: 'var(--chart-6, #e06c75)', dew_rs: '#e07a5f', dew_zig: '#f4a261', dew_k1: '#2a9d8f' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', faun: 'Faun', blood: 'Blood', ultra: 'UltraLang', kujo: 'Kujo', k1: 'k1', clever: 'CleverLang', kova: 'Kova', pace: 'Pace', dew: 'Dew', dew_cc: 'Dew C', dew_rs: 'Dew Rust', dew_zig: 'Dew Zig', dew_k1: 'Dew K1' }};
 const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
@@ -2078,6 +2185,7 @@ def main():
             "k1": K1,
             "clever": CLEVER,
             "kova": KOVA,
+            "pace": PACE,
         }
         selected_langs = [
             l for l in ALL_LANGS
@@ -2088,6 +2196,7 @@ def main():
             and (l != "k1" or args.target in K1_SUPPORTED_TARGETS)
             and (l != "clever" or args.target in CLEVER_SUPPORTED_TARGETS)
             and (l != "kova" or args.target in KOVA_SUPPORTED_TARGETS)
+            and (l != "pace" or args.target in PACE_SUPPORTED_TARGETS)
             and (l != "dew_rs" or args.target in DEW_RS_SUPPORTED_TARGETS)
             and (l != "dew_zig" or args.target in DEW_ZIG_SUPPORTED_TARGETS)
             and (l != "dew_k1" or args.target in DEW_K1_SUPPORTED_TARGETS)
@@ -2102,6 +2211,7 @@ def main():
     k1_version = get_tool_version([K1, "--version"]) if "k1" in selected_langs else "unknown"
     clever_version = get_tool_version([CLEVER, "--version"]) if "clever" in selected_langs else "unknown"
     kova_version = get_tool_version([KOVA, "--version"]) if "kova" in selected_langs else "unknown"
+    pace_version = get_tool_version([PACE, "--version"]) if "pace" in selected_langs else "unknown"
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
             release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
@@ -2126,6 +2236,7 @@ def main():
             "k1_version": k1_version,
             "clever_version": clever_version,
             "kova_version": kova_version,
+            "pace_version": pace_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },
@@ -2162,6 +2273,8 @@ def main():
             exe, ms, sz = build_clever(sid, args.target)
         elif lang == "kova":
             exe, ms, sz = build_kova(sid, args.target)
+        elif lang == "pace":
+            exe, ms, sz = build_pace(sid, args.target)
         elif lang == "dew_cc":
             exe, ms, sz = build_dew_cc(sid, args.target)
         elif lang == "dew_rs":

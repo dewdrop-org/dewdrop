@@ -20,7 +20,7 @@ const benchDir = path.join(repoRoot, 'benchmarks');
 const buildBenchDir = path.join(repoRoot, 'build', 'benchmarks');
 const outTs = path.join(websiteRoot, 'src', 'data', 'benchmarks.ts');
 
-const ALL_LANGS = ['dew', 'dew_cc', 'dew_rs', 'dew_zig', 'dew_k1', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova'];
+const ALL_LANGS = ['dew', 'dew_cc', 'dew_rs', 'dew_zig', 'dew_k1', 'c', 'rust', 'zig', 'goose', 'faun', 'blood', 'ultra', 'kujo', 'k1', 'clever', 'kova', 'pace'];
 
 const HEADER_TO_LANG = {
   'c': 'c',
@@ -34,6 +34,7 @@ const HEADER_TO_LANG = {
   'k1': 'k1',
   'cleverlang': 'clever',
   'kova': 'kova',
+  'pace': 'pace',
   'dewdrop': 'dew',
   'dewdrop c': 'dew_cc',
   'dewdrop rust': 'dew_rs',
@@ -913,6 +914,7 @@ function main() {
       k1: 'Not benchmarked on macOS arm64',
       clever: 'Not benchmarked on macOS arm64',
       kova: 'Not benchmarked on macOS arm64',
+      pace: 'Not benchmarked on macOS arm64',
     },
     notes: [
       'Apple M1 native arm64 (128-bit NEON across C, Rust, Zig, Goose, Dewdrop, Dewdrop C, Blood)',
@@ -931,6 +933,7 @@ function main() {
       k1: 'No RISC-V 64 target',
       clever: 'No RISC-V 64 target',
       kova: 'No RISC-V 64 target',
+      pace: 'No RISC-V 64 target',
     },
     notes: [
       'VisionFive 2 (SiFive U74) is scalar RV64GC with no RVV vector unit',
@@ -947,7 +950,7 @@ function main() {
 // Sources: benchmarks/RESULTS*.md, benchmarks/cli/RESULTS.md, benchmarks/formal/RESULTS.md,
 // benchmarks/meta.json (plus build/benchmarks/*.json when present locally), and live repo file counts.
 
-export type BenchLang = 'dew' | 'dew_cc' | 'dew_rs' | 'dew_zig' | 'dew_k1' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova';
+export type BenchLang = 'dew' | 'dew_cc' | 'dew_rs' | 'dew_zig' | 'dew_k1' | 'c' | 'rust' | 'zig' | 'goose' | 'faun' | 'blood' | 'ultra' | 'kujo' | 'k1' | 'clever' | 'kova' | 'pace';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
 export type BenchArch = 'x86_64' | 'aarch64' | 'riscv64';
 

@@ -1,0 +1,764 @@
+// Pure-Dew Upstream Lean 4 v2 `.olean` Binary Decoder & Strict Axiom Auditor.
+//
+// Decodes real upstream Lean 4 compacted-region `.olean` files (including Lean 4.35+
+// multi-region module bundles: `.olean`, `.olean.server`, and `.olean.private`):
+//   - Validates the 96-byte v2 header (`"olean"`, ver=2, flags, lean_ver, githash,
+//     `base_addr`, and `root_ptr`).
+//   - Resolves compacted heap pointers across up to 3 regions (`base <= ptr < base + len`)
+//     with bounds-checked little-endian reads (zero raw pointers, zero unsafe).
+//   - Decodes `Lean.ModuleData` (`imports`, `constNames`, `constants`), `Lean.Name`,
+//     `Lean.ConstantInfo` (axiom/defn/thm/opaque/quot/induct/ctor/rec), and iteratively
+//     traverses `Lean.Expr` proof DAGs to audit `sorryAx`, custom axioms, and standard
+//     classical/quotient axioms (`propext`, `Classical.choice`, `Quot.sound`).
+//
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/numbers.dew, stdlib/io.dew,
+//           stdlib/fs.dew, stdlib/files.dew, stdlib/path.dew, tooling/cli/cli_util.dew.
+
+local const OLEAN_HDR_MIN: U32 = 96u32
+local const OLEAN_MAX_FILE_BYTES: U32 = 134217728u32 // 128 MiB cap per .olean region
+local const OLEAN_TAG_ARRAY: U8 = 246u8
+local const OLEAN_TAG_STRING: U8 = 249u8
+local const OLEAN_MAX_EXPR_VISITS: U32 = 262144u32
+local const OLEAN_MAX_WORKSTACK: U32 = 65536u32
+local const OLEAN_SEEN_CAP: U32 = 65536u32 // power of 2
+local const OLEAN_SEEN_MASK: U32 = 65535u32
+
+local const OL_FILES_OK: U32 = 0u32
+local const OL_FILES_ERR: U32 = 1u32
+local const OL_IMPORTS: U32 = 2u32
+local const OL_CONSTS: U32 = 3u32
+local const OL_AXIOMS: U32 = 4u32
+local const OL_DEFNS: U32 = 5u32
+local const OL_THMS: U32 = 6u32
+local const OL_INDUCTS: U32 = 7u32
+local const OL_SORRY: U32 = 8u32
+local const OL_CUSTOM_AX: U32 = 9u32
+local const OL_EXPR_NODES: U32 = 10u32
+local const OL_AX_FLAGS: U32 = 11u32
+
+local fn ol_init_summary(sum: &Array<U64>) -> Unit {
+    var i = 0u32;
+    while i < 12u32 {
+        invariant i <= 12u32
+        decreases 12u32 - i
+        sum.push(0u64);
+        i = i + 1u32;
+    }
+}
+
+local fn ol_read_u32(buf: &Array<U8>, off: U32) -> U32 {
+    if off > buf.length || buf.length - off < 4u32 { return 0u32; }
+    prove off + 3u32 < buf.length
+    u32_from_u8(buf[off]) |
+        (u32_from_u8(buf[off + 1u32]) << 8u32) |
+        (u32_from_u8(buf[off + 2u32]) << 16u32) |
+        (u32_from_u8(buf[off + 3u32]) << 24u32)
+}
+
+local fn ol_read_u64(buf: &Array<U8>, off: U32) -> U64 {
+    if off > buf.length || buf.length - off < 8u32 { return 0u64; }
+    prove off + 7u32 < buf.length
+    let lo = ol_read_u32(buf, off);
+    let hi = ol_read_u32(buf, off + 4u32);
+    u32_pair(lo, hi)
+}
+
+local fn ol_is_scalar(ptr: U64) -> Bool {
+    let bit = ptr & 1u64;
+    prove bit <= 1u64
+    bit == 1u64
+}
+
+local fn ol_valid_header(buf: &Array<U8>) -> Bool {
+    let n = buf.length;
+    if n < OLEAN_HDR_MIN { return false; }
+    prove n >= 96u32
+    buf[0u32] == b'o' && buf[1u32] == b'l' && buf[2u32] == b'e' &&
+        buf[3u32] == b'a' && buf[4u32] == b'n' && buf[5u32] == 2u8
+}
+
+local fn ol_extract_cstr(buf: &Array<U8>, start: U32, max_len: U32, out: &Array<U8>) -> Unit {
+    bytes_buf_clear(out);
+    let n = buf.length;
+    if start >= n { return; }
+    let avail = n - start;
+    let lim = if max_len < avail { max_len } else { avail };
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        let b = buf[start + i];
+        if b == 0u8 { break; }
+        out.push(b);
+        i = i + 1u32;
+    }
+}
+
+local fn ol_buf_ends_with(buf: &Array<U8>, suf: String) -> Bool {
+    let slen = suf.len;
+    if slen == 0u32 || slen > buf.length { return false; }
+    prove slen > 0u32 && slen <= buf.length
+    bytes_buf_ends_with_str(buf, suf)
+}
+
+local fn ol_buf_eq_str(buf: &Array<U8>, s: String) -> Bool {
+    let slen = s.len;
+    if buf.length != slen { return false; }
+    prove buf.length == slen
+    bytes_buf_eq_str(buf, s)
+}
+
+local fn ol_buf_has_prefix(buf: &Array<U8>, pref: String) -> Bool {
+    let plen = pref.len;
+    if buf.length < plen { return false; }
+    prove plen <= buf.length
+    bytes_buf_starts_with_str(buf, pref)
+}
+
+// Resolve a compacted-region pointer against up to 3 loaded buffers (r0=.olean, r1=.server, r2=.private).
+// `bases` holds `[b0, b1, b2]`. Returns packed `(region_idx << 32) | offset`, or `0xFFFF_FFFF_FFFF_FFFFu64`.
+local fn ol_lookup(
+    ptr: U64,
+    r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>,
+    bases: &Array<U64>
+) -> U64 {
+    if ol_is_scalar(ptr) || ptr == 0u64 || bases.length < 3u32 { return 18446744073709551615u64; }
+    prove bases.length >= 3u32
+    let b0 = bases[0u32];
+    let l0 = u32_pair(r0.length, 0u32);
+    if l0 > 0u64 && ptr >= b0 && ptr - b0 < l0 {
+        return u32_pair(u32_low(ptr - b0), 0u32);
+    }
+    let b1 = bases[1u32];
+    let l1 = u32_pair(r1.length, 0u32);
+    if l1 > 0u64 && ptr >= b1 && ptr - b1 < l1 {
+        return u32_pair(u32_low(ptr - b1), 1u32);
+    }
+    let b2 = bases[2u32];
+    let l2 = u32_pair(r2.length, 0u32);
+    if l2 > 0u64 && ptr >= b2 && ptr - b2 < l2 {
+        return u32_pair(u32_low(ptr - b2), 2u32);
+    }
+    18446744073709551615u64
+}
+
+local fn ol_reg_u8(reg: U32, off: U32, r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>) -> U8 {
+    if reg == 0u32 {
+        if off < r0.length { prove off < r0.length; return r0[off]; }
+        return 0u8;
+    }
+    if reg == 1u32 {
+        if off < r1.length { prove off < r1.length; return r1[off]; }
+        return 0u8;
+    }
+    if reg == 2u32 {
+        if off < r2.length { prove off < r2.length; return r2[off]; }
+        return 0u8;
+    }
+    0u8
+}
+
+local fn ol_reg_u64(reg: U32, off: U32, r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>) -> U64 {
+    if reg == 0u32 { prove reg == 0u32; return ol_read_u64(r0, off); }
+    if reg == 1u32 { prove reg == 1u32; return ol_read_u64(r1, off); }
+    if reg == 2u32 { prove reg == 2u32; return ol_read_u64(r2, off); }
+    0u64
+}
+
+local fn ol_reg_len(reg: U32, r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>) -> U32 {
+    if reg == 0u32 { prove reg == 0u32; return r0.length; }
+    if reg == 1u32 { prove reg == 1u32; return r1.length; }
+    if reg == 2u32 { prove reg == 2u32; return r2.length; }
+    0u32
+}
+
+local fn ol_append_lean_string(
+    ptr: U64,
+    r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>,
+    bases: &Array<U64>,
+    out: &Array<U8>
+) -> Bool {
+    let loc = ol_lookup(ptr, r0, r1, r2, bases);
+    if loc == 18446744073709551615u64 { return false; }
+    let reg = u32_high(loc);
+    let off = u32_low(loc);
+    let rlen = ol_reg_len(reg, r0, r1, r2);
+    if off > rlen || rlen - off < 32u32 { return false; }
+    let tag = ol_reg_u8(reg, off + 7u32, r0, r1, r2);
+    if tag != OLEAN_TAG_STRING { return false; }
+    let sz64 = ol_reg_u64(reg, off + 8u32, r0, r1, r2);
+    if sz64 == 0u64 || sz64 > 65536u64 { return false; }
+    let str_len = u32_low(sz64) - 1u32;
+    let data_off = off + 32u32;
+    if data_off > rlen || rlen - data_off < str_len { return false; }
+    var i = 0u32;
+    while i < str_len {
+        invariant i <= str_len
+        decreases str_len - i
+        out.push(ol_reg_u8(reg, data_off + i, r0, r1, r2));
+        i = i + 1u32;
+    }
+    true
+}
+
+// Decode a `Lean.Name` iteratively into `out` (dotted string, max depth 32).
+local fn ol_decode_name(
+    ptr: U64,
+    r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>,
+    bases: &Array<U64>,
+    out: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out);
+    if ol_is_scalar(ptr) || ptr == 0u64 { return true; }
+    let parts_ptr: Array<U64> = [];
+    let parts_kind: Array<U8> = [];
+    var cur = ptr;
+    var depth = 0u32;
+    while depth < 32u32 && !ol_is_scalar(cur) && cur != 0u64 {
+        invariant depth <= 32u32
+        decreases 32u32 - depth
+        let loc = ol_lookup(cur, r0, r1, r2, bases);
+        if loc == 18446744073709551615u64 { return false; }
+        let reg = u32_high(loc);
+        let off = u32_low(loc);
+        let rlen = ol_reg_len(reg, r0, r1, r2);
+        if off > rlen || rlen - off < 24u32 { return false; }
+        let tag = ol_reg_u8(reg, off + 7u32, r0, r1, r2);
+        if tag == 0u8 { break; }
+        if tag != 1u8 && tag != 2u8 { return false; }
+        let pre = ol_reg_u64(reg, off + 8u32, r0, r1, r2);
+        let val = ol_reg_u64(reg, off + 16u32, r0, r1, r2);
+        parts_ptr.push(val);
+        parts_kind.push(tag);
+        cur = pre;
+        depth = depth + 1u32;
+    }
+    let cnt = parts_ptr.length;
+    var idx = cnt;
+    while idx > 0u32 {
+        invariant idx <= cnt
+        decreases idx
+        idx = idx - 1u32;
+        if out.length > 0u32 { out.push(b'.'); }
+        if parts_kind[idx] == 1u8 {
+            if !ol_append_lean_string(parts_ptr[idx], r0, r1, r2, bases, out) {
+                return false;
+            }
+        } else {
+            let num_raw = parts_ptr[idx];
+            if ol_is_scalar(num_raw) {
+                let _ = append_u64_decimal(out, num_raw >> 1u64);
+            } else {
+                out.push(b'?');
+            }
+        }
+    }
+    true
+}
+
+local fn ol_seen_insert(seen: &Array<U64>, ptr: U64) -> Bool {
+    if seen.length != OLEAN_SEEN_CAP { return false; }
+    let h = u32_low((ptr >> 3u64) * 2654435761u64) & OLEAN_SEEN_MASK;
+    var probe = 0u32;
+    while probe < 64u32 {
+        invariant probe <= 64u32
+        decreases 64u32 - probe
+        let slot = (h + probe) & OLEAN_SEEN_MASK;
+        let cur = seen[slot];
+        if cur == ptr { return false; }
+        if cur == 0u64 {
+            seen[slot] = ptr;
+            return true;
+        }
+        probe = probe + 1u32;
+    }
+    false
+}
+
+local fn ol_is_standard_axiom(name: &Array<U8>) -> Bool {
+    if name.length == 0u32 { return false; }
+    prove name.length > 0u32
+    ol_buf_eq_str(name, "propext") ||
+        ol_buf_eq_str(name, "Classical.choice") ||
+        ol_buf_eq_str(name, "Quot.sound") ||
+        ol_buf_eq_str(name, "Lean.ofReduceBool") ||
+        ol_buf_eq_str(name, "Lean.trustCompiler")
+}
+
+local fn ol_stack_push(stack: &Array<U64>, sp: U32, v: U64) -> U32 {
+    if sp < stack.length {
+        prove sp < stack.length
+        stack[sp] = v;
+    } else {
+        stack.push(v);
+    }
+    if sp < 4294967295u32 { sp + 1u32 } else { sp }
+}
+
+// Traverse a `Lean.Expr` DAG iteratively to count nodes and detect `sorryAx` / standard axioms.
+// `state_u64` packs `[b0, b1, b2, expr_nodes, sorry_refs, axiom_flags]`.
+local fn ol_scan_expr(
+    root: U64,
+    r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>,
+    seen: &Array<U64>,
+    state_u64: &Array<U64>
+) -> Unit {
+    if state_u64.length < 6u32 { return; }
+    if ol_is_scalar(root) || root == 0u64 { return; }
+    if !ol_seen_insert(seen, root) { return; }
+    let stack: Array<U64> = [root];
+    var sp = 1u32;
+    let name_buf: Array<U8> = [];
+    var steps = 0u32;
+    while steps < OLEAN_MAX_EXPR_VISITS {
+        invariant steps <= OLEAN_MAX_EXPR_VISITS
+        decreases OLEAN_MAX_EXPR_VISITS - steps
+        if sp == 0u32 { break; }
+        steps = steps + 1u32;
+        sp = sp - 1u32;
+        if sp >= stack.length { break; }
+        let p = stack[sp];
+        let loc = ol_lookup(p, r0, r1, r2, state_u64);
+        if loc == 18446744073709551615u64 { continue; }
+        let reg = u32_high(loc);
+        let off = u32_low(loc);
+        let rlen = ol_reg_len(reg, r0, r1, r2);
+        if off > rlen || rlen - off < 16u32 { continue; }
+        state_u64[3u32] = state_u64[3u32] + 1u64;
+        let tag = ol_reg_u8(reg, off + 7u32, r0, r1, r2);
+        if tag == 4u8 {
+            // Expr.const (declName, us)
+            let nm_ptr = ol_reg_u64(reg, off + 8u32, r0, r1, r2);
+            if ol_decode_name(nm_ptr, r0, r1, r2, state_u64, &name_buf) {
+                if ol_buf_eq_str(&name_buf, "sorryAx") {
+                    state_u64[4u32] = state_u64[4u32] + 1u64;
+                } else if ol_buf_eq_str(&name_buf, "propext") {
+                    state_u64[5u32] = state_u64[5u32] | 1u64;
+                } else if ol_buf_eq_str(&name_buf, "Classical.choice") {
+                    state_u64[5u32] = state_u64[5u32] | 2u64;
+                } else if ol_buf_eq_str(&name_buf, "Quot.sound") {
+                    state_u64[5u32] = state_u64[5u32] | 4u64;
+                }
+            }
+        } else if tag == 5u8 {
+            // Expr.app (fn, arg)
+            if rlen - off >= 24u32 && sp + 2u32 < OLEAN_MAX_WORKSTACK {
+                let c0 = ol_reg_u64(reg, off + 8u32, r0, r1, r2);
+                let c1 = ol_reg_u64(reg, off + 16u32, r0, r1, r2);
+                if !ol_is_scalar(c0) && c0 != 0u64 && ol_seen_insert(seen, c0) { sp = ol_stack_push(&stack, sp, c0); }
+                if !ol_is_scalar(c1) && c1 != 0u64 && ol_seen_insert(seen, c1) { sp = ol_stack_push(&stack, sp, c1); }
+            }
+        } else if tag == 6u8 || tag == 7u8 {
+            // Expr.lam / Expr.forallE (binderName, binderType, body)
+            if rlen - off >= 32u32 && sp + 2u32 < OLEAN_MAX_WORKSTACK {
+                let c0 = ol_reg_u64(reg, off + 16u32, r0, r1, r2);
+                let c1 = ol_reg_u64(reg, off + 24u32, r0, r1, r2);
+                if !ol_is_scalar(c0) && c0 != 0u64 && ol_seen_insert(seen, c0) { sp = ol_stack_push(&stack, sp, c0); }
+                if !ol_is_scalar(c1) && c1 != 0u64 && ol_seen_insert(seen, c1) { sp = ol_stack_push(&stack, sp, c1); }
+            }
+        } else if tag == 8u8 {
+            // Expr.letE (declName, type, value, body)
+            if rlen - off >= 40u32 && sp + 3u32 < OLEAN_MAX_WORKSTACK {
+                let c0 = ol_reg_u64(reg, off + 16u32, r0, r1, r2);
+                let c1 = ol_reg_u64(reg, off + 24u32, r0, r1, r2);
+                let c2 = ol_reg_u64(reg, off + 32u32, r0, r1, r2);
+                if !ol_is_scalar(c0) && c0 != 0u64 && ol_seen_insert(seen, c0) { sp = ol_stack_push(&stack, sp, c0); }
+                if !ol_is_scalar(c1) && c1 != 0u64 && ol_seen_insert(seen, c1) { sp = ol_stack_push(&stack, sp, c1); }
+                if !ol_is_scalar(c2) && c2 != 0u64 && ol_seen_insert(seen, c2) { sp = ol_stack_push(&stack, sp, c2); }
+            }
+        } else if tag == 10u8 {
+            // Expr.mdata (data, expr)
+            if rlen - off >= 24u32 && sp + 1u32 < OLEAN_MAX_WORKSTACK {
+                let c0 = ol_reg_u64(reg, off + 16u32, r0, r1, r2);
+                if !ol_is_scalar(c0) && c0 != 0u64 && ol_seen_insert(seen, c0) { sp = ol_stack_push(&stack, sp, c0); }
+            }
+        } else if tag == 11u8 {
+            // Expr.proj (typeName, idx, struct)
+            if rlen - off >= 32u32 && sp + 1u32 < OLEAN_MAX_WORKSTACK {
+                let c0 = ol_reg_u64(reg, off + 24u32, r0, r1, r2);
+                if !ol_is_scalar(c0) && c0 != 0u64 && ol_seen_insert(seen, c0) { sp = ol_stack_push(&stack, sp, c0); }
+            }
+        }
+    }
+}
+
+// Audit a single upstream Lean 4 v2 `.olean` file (plus optional `.olean.server` & `.olean.private`).
+// Accumulates metrics into 12-word `out_sum` and appends custom axiom names (NUL-separated) into `custom_ax_out`.
+pub fn lean_olean_audit_file(
+    olean_path: &Array<U8>,
+    out_sum: &Array<U64>,
+    custom_ax_out: &Array<U8>,
+    lean_ver_out: &Array<U8>,
+    verbose: Bool
+) -> Bool {
+    if out_sum.length < 12u32 { return false; }
+    let r0: Array<U8> = [];
+    if !Files::read_path(olean_path, &r0, OLEAN_MAX_FILE_BYTES) || !ol_valid_header(&r0) {
+        out_sum[OL_FILES_ERR] = out_sum[OL_FILES_ERR] + 1u64;
+        return false;
+    }
+    let b0 = ol_read_u64(&r0, 80u32);
+    let root0 = ol_read_u64(&r0, 88u32);
+    let flags0 = r0[6u32];
+    if lean_ver_out.length == 0u32 {
+        ol_extract_cstr(&r0, 7u32, 33u32, lean_ver_out);
+    }
+
+    // Load optional `.olean.server` and `.olean.private` companion regions (Lean 4.35+ module system).
+    let srv_path: Array<U8> = [];
+    let _ = cli_buf_append(&srv_path, olean_path);
+    bytes_append_string(&srv_path, ".server");
+    let r1: Array<U8> = [];
+    var b1 = 0u64;
+    if Files::read_path(&srv_path, &r1, OLEAN_MAX_FILE_BYTES) && ol_valid_header(&r1) {
+        b1 = ol_read_u64(&r1, 80u32);
+    } else {
+        bytes_buf_clear(&r1);
+    }
+
+    let priv_path: Array<U8> = [];
+    let _ = cli_buf_append(&priv_path, olean_path);
+    bytes_append_string(&priv_path, ".private");
+    let r2: Array<U8> = [];
+    var b2 = 0u64;
+    var root2 = 0u64;
+    var has_private = false;
+    if Files::read_path(&priv_path, &r2, OLEAN_MAX_FILE_BYTES) && ol_valid_header(&r2) {
+        b2 = ol_read_u64(&r2, 80u32);
+        root2 = ol_read_u64(&r2, 88u32);
+        has_private = true;
+    } else {
+        bytes_buf_clear(&r2);
+    }
+
+    // Choose authoritative root: `.olean.private` holds real proof bodies for Lean 4.35+ module files.
+    let state_u64: Array<U64> = [b0, b1, b2, 0u64, 0u64, 0u64];
+    let active_root = if has_private { root2 } else { root0 };
+    let rloc = ol_lookup(active_root, &r0, &r1, &r2, &state_u64);
+    if rloc == 18446744073709551615u64 {
+        out_sum[OL_FILES_ERR] = out_sum[OL_FILES_ERR] + 1u64;
+        return false;
+    }
+    let rreg = u32_high(rloc);
+    let roff = u32_low(rloc);
+    let rrlen = ol_reg_len(rreg, &r0, &r1, &r2);
+    if roff > rrlen || rrlen - roff < 32u32 {
+        out_sum[OL_FILES_ERR] = out_sum[OL_FILES_ERR] + 1u64;
+        return false;
+    }
+
+    let imports_ptr = ol_reg_u64(rreg, roff + 8u32, &r0, &r1, &r2);
+    let cnames_ptr = ol_reg_u64(rreg, roff + 16u32, &r0, &r1, &r2);
+    let consts_ptr = ol_reg_u64(rreg, roff + 24u32, &r0, &r1, &r2);
+
+    // Count imports
+    let iloc = ol_lookup(imports_ptr, &r0, &r1, &r2, &state_u64);
+    if iloc != 18446744073709551615u64 {
+        let ireg = u32_high(iloc);
+        let ioff = u32_low(iloc);
+        if ol_reg_u8(ireg, ioff + 7u32, &r0, &r1, &r2) == OLEAN_TAG_ARRAY {
+            let icnt = ol_reg_u64(ireg, ioff + 8u32, &r0, &r1, &r2);
+            out_sum[OL_IMPORTS] = out_sum[OL_IMPORTS] + icnt;
+        }
+    }
+
+    let cn_loc = ol_lookup(cnames_ptr, &r0, &r1, &r2, &state_u64);
+    let ci_loc = ol_lookup(consts_ptr, &r0, &r1, &r2, &state_u64);
+    if cn_loc == 18446744073709551615u64 || ci_loc == 18446744073709551615u64 {
+        out_sum[OL_FILES_ERR] = out_sum[OL_FILES_ERR] + 1u64;
+        return false;
+    }
+    let cn_reg = u32_high(cn_loc);
+    let cn_off = u32_low(cn_loc);
+    let ci_reg = u32_high(ci_loc);
+    let ci_off = u32_low(ci_loc);
+    if ol_reg_u8(cn_reg, cn_off + 7u32, &r0, &r1, &r2) != OLEAN_TAG_ARRAY ||
+        ol_reg_u8(ci_reg, ci_off + 7u32, &r0, &r1, &r2) != OLEAN_TAG_ARRAY {
+        out_sum[OL_FILES_ERR] = out_sum[OL_FILES_ERR] + 1u64;
+        return false;
+    }
+    let cn_sz = u32_low(ol_reg_u64(cn_reg, cn_off + 8u32, &r0, &r1, &r2));
+    let ci_sz = u32_low(ol_reg_u64(ci_reg, ci_off + 8u32, &r0, &r1, &r2));
+    let cnt = if cn_sz < ci_sz { cn_sz } else { ci_sz };
+    let cap_cnt = if cnt > 131072u32 { 131072u32 } else { cnt };
+
+    // Shared per-module DAG visited table
+    let seen: Array<U64> = [];
+    var si = 0u32;
+    while si < OLEAN_SEEN_CAP {
+        invariant si <= OLEAN_SEEN_CAP
+        decreases OLEAN_SEEN_CAP - si
+        seen.push(0u64);
+        si = si + 1u32;
+    }
+    let name_buf: Array<U8> = [];
+
+    let is_public_module_stub = (flags0 & 1u8) != 0u8 && !has_private;
+    var mod_thms = 0u32;
+    var mod_axioms = 0u32;
+    var i = 0u32;
+    while i < cap_cnt {
+        invariant i <= cap_cnt
+        decreases cap_cnt - i
+        let cn_ptr = ol_reg_u64(cn_reg, cn_off + 24u32 + i * 8u32, &r0, &r1, &r2);
+        let ci_ptr = ol_reg_u64(ci_reg, ci_off + 24u32 + i * 8u32, &r0, &r1, &r2);
+        let cloc = ol_lookup(ci_ptr, &r0, &r1, &r2, &state_u64);
+        if cloc != 18446744073709551615u64 {
+            let creg = u32_high(cloc);
+            let coff = u32_low(cloc);
+            let ctag = ol_reg_u8(creg, coff + 7u32, &r0, &r1, &r2);
+            out_sum[OL_CONSTS] = out_sum[OL_CONSTS] + 1u64;
+            if ctag == 0u8 {
+                out_sum[OL_AXIOMS] = out_sum[OL_AXIOMS] + 1u64;
+                mod_axioms = mod_axioms + 1u32;
+                if !is_public_module_stub && ol_decode_name(cn_ptr, &r0, &r1, &r2, &state_u64, &name_buf) {
+                    if name_buf.length > 0u32 && !ol_is_standard_axiom(&name_buf) && !ol_buf_has_prefix(&name_buf, "_private.") {
+                        out_sum[OL_CUSTOM_AX] = out_sum[OL_CUSTOM_AX] + 1u64;
+                        if custom_ax_out.length < 4096u32 {
+                            let _ = cli_buf_append(custom_ax_out, &name_buf);
+                            custom_ax_out.push(0u8);
+                        }
+                    }
+                }
+            } else if ctag == 1u8 {
+                out_sum[OL_DEFNS] = out_sum[OL_DEFNS] + 1u64;
+            } else if ctag == 2u8 {
+                out_sum[OL_THMS] = out_sum[OL_THMS] + 1u64;
+                mod_thms = mod_thms + 1u32;
+            } else if ctag == 5u8 {
+                out_sum[OL_INDUCTS] = out_sum[OL_INDUCTS] + 1u64;
+            }
+
+            // Traverse type Expr and (for defn/thm/opaque) value Expr DAG
+            let val_ptr = ol_reg_u64(creg, coff + 8u32, &r0, &r1, &r2);
+            let vloc = ol_lookup(val_ptr, &r0, &r1, &r2, &state_u64);
+            if vloc != 18446744073709551615u64 {
+                let vreg = u32_high(vloc);
+                let voff = u32_low(vloc);
+                let cval_ptr = ol_reg_u64(vreg, voff + 8u32, &r0, &r1, &r2);
+                let cvloc = ol_lookup(cval_ptr, &r0, &r1, &r2, &state_u64);
+                if cvloc != 18446744073709551615u64 {
+                    let cvreg = u32_high(cvloc);
+                    let cvoff = u32_low(cvloc);
+                    let ty_ptr = ol_reg_u64(cvreg, cvoff + 24u32, &r0, &r1, &r2);
+                    ol_scan_expr(ty_ptr, &r0, &r1, &r2, &seen, &state_u64);
+                }
+                if ctag == 1u8 || ctag == 2u8 || ctag == 3u8 {
+                    let body_ptr = ol_reg_u64(vreg, voff + 16u32, &r0, &r1, &r2);
+                    ol_scan_expr(body_ptr, &r0, &r1, &r2, &seen, &state_u64);
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+
+    out_sum[OL_EXPR_NODES] = out_sum[OL_EXPR_NODES] + state_u64[3u32];
+    out_sum[OL_SORRY] = out_sum[OL_SORRY] + state_u64[4u32];
+    out_sum[OL_AX_FLAGS] = out_sum[OL_AX_FLAGS] | state_u64[5u32];
+    out_sum[OL_FILES_OK] = out_sum[OL_FILES_OK] + 1u64;
+
+    if verbose {
+        let line: Array<U8> = [];
+        bytes_append_string(&line, "olean ok: ");
+        let _ = cli_buf_append(&line, olean_path);
+        bytes_append_string(&line, " (consts=");
+        let _ = append_u64_decimal(&line, u32_pair(cap_cnt, 0u32));
+        bytes_append_string(&line, ", thms=");
+        let _ = append_u64_decimal(&line, u32_pair(mod_thms, 0u32));
+        bytes_append_string(&line, ", axioms=");
+        let _ = append_u64_decimal(&line, u32_pair(mod_axioms, 0u32));
+        bytes_append_string(&line, ", sorry=");
+        let _ = append_u64_decimal(&line, state_u64[4u32]);
+        bytes_append_string(&line, ")\n");
+        cli_write_stdout(line.slice(0u32, line.length));
+    }
+    true
+}
+
+// Recursively collect all `.olean` files (excluding `.olean.server` / `.olean.private`)
+// under `root_dir` into NUL-separated `out_paths` using `stdlib/fs.dew`'s `dir_walk_bytes`.
+local fn ol_collect_olean_tree(root_dir: &Array<U8>, out_paths: &Array<U8>) -> U32 {
+    if root_dir.length == 0u32 { return 0u32; }
+    let all_entries: Array<U8> = [];
+    match dir_walk_bytes(fs_cwd(), root_dir, &all_entries) {
+        Ok(_) => {}
+        Err(_) => { return 0u32; }
+    }
+    let alen = all_entries.length;
+    let cur: Array<U8> = [];
+    var p = 0u32;
+    var found = 0u32;
+    while p < alen {
+        invariant p <= alen
+        decreases alen - p
+        var e = p;
+        while e < alen && all_entries[e] != 0u8 {
+            invariant e <= alen
+            decreases alen - e
+            e = e + 1u32;
+        }
+        if e > p {
+            bytes_buf_clear(&cur);
+            let _ = cli_buf_append_slice(&cur, &all_entries, p, e);
+            if ol_buf_ends_with(&cur, ".olean") {
+                let _ = cli_buf_append(out_paths, &cur);
+                out_paths.push(0u8);
+                found = found + 1u32;
+            }
+        }
+        if e < p || e >= alen { break; }
+        p = e + 1u32;
+    }
+    found
+}
+
+local fn ol_print_summary(
+    sum: &Array<U64>,
+    lean_ver: &Array<U8>,
+    custom_ax: &Array<U8>,
+    strict: Bool
+) -> I32 {
+    if sum.length < 12u32 { return 1; }
+    let files_ok = sum[OL_FILES_OK];
+    let files_err = sum[OL_FILES_ERR];
+    let sorry_refs = sum[OL_SORRY];
+    let custom_axioms = sum[OL_CUSTOM_AX];
+    let ax_flags = sum[OL_AX_FLAGS];
+    let saw_propext = (ax_flags & 1u64) != 0u64;
+    let saw_choice = (ax_flags & 2u64) != 0u64;
+    let saw_quot_sound = (ax_flags & 4u64) != 0u64;
+
+    let out: Array<U8> = [];
+    bytes_append_string(&out, "dew olean: ");
+    let _ = append_u64_decimal(&out, files_ok);
+    bytes_append_string(&out, " modules decoded");
+    if lean_ver.length > 0u32 {
+        bytes_append_string(&out, " (Lean ");
+        let _ = cli_buf_append(&out, lean_ver);
+        bytes_append_string(&out, ")");
+    }
+    bytes_append_string(&out, " | consts=");
+    let _ = append_u64_decimal(&out, sum[OL_CONSTS]);
+    bytes_append_string(&out, " thms=");
+    let _ = append_u64_decimal(&out, sum[OL_THMS]);
+    bytes_append_string(&out, " defns=");
+    let _ = append_u64_decimal(&out, sum[OL_DEFNS]);
+    bytes_append_string(&out, " inducts=");
+    let _ = append_u64_decimal(&out, sum[OL_INDUCTS]);
+    bytes_append_string(&out, " expr_nodes=");
+    let _ = append_u64_decimal(&out, sum[OL_EXPR_NODES]);
+    bytes_append_string(&out, " | sorryAx=");
+    let _ = append_u64_decimal(&out, sorry_refs);
+    bytes_append_string(&out, " custom_axioms=");
+    let _ = append_u64_decimal(&out, custom_axioms);
+    if files_err > 0u64 {
+        bytes_append_string(&out, " errors=");
+        let _ = append_u64_decimal(&out, files_err);
+    }
+    bytes_append_string(&out, "\n");
+    if saw_propext || saw_choice || saw_quot_sound || sorry_refs > 0u64 || custom_ax.length > 0u32 {
+        bytes_append_string(&out, "dew olean axioms: [");
+        var first = true;
+        if saw_propext { bytes_append_string(&out, "propext"); first = false; }
+        if saw_choice { if !first { bytes_append_string(&out, ", "); } bytes_append_string(&out, "Classical.choice"); first = false; }
+        if saw_quot_sound { if !first { bytes_append_string(&out, ", "); } bytes_append_string(&out, "Quot.sound"); first = false; }
+        if sorry_refs > 0u64 { if !first { bytes_append_string(&out, ", "); } bytes_append_string(&out, "sorryAx"); first = false; }
+        var p = 0u32;
+        var shown = 0u32;
+        let calen = custom_ax.length;
+        while p < calen && shown < 16u32 {
+            invariant p <= calen
+            decreases calen - p
+            var e = p;
+            while e < calen && custom_ax[e] != 0u8 {
+                invariant e <= calen
+                decreases calen - e
+                e = e + 1u32;
+            }
+            if e > p {
+                if !first { bytes_append_string(&out, ", "); }
+                let _ = cli_buf_append_slice(&out, custom_ax, p, e);
+                first = false;
+                shown = shown + 1u32;
+            }
+            if e < p || e >= calen { break; }
+            p = e + 1u32;
+        }
+        bytes_append_string(&out, "]\n");
+    }
+    cli_write_stdout(out.slice(0u32, out.length));
+
+    if files_err > 0u64 || files_ok == 0u64 {
+        return 1;
+    }
+    if strict && (sorry_refs > 0u64 || custom_axioms > 0u64) {
+        cli_write_stderr_str("dew olean: strict verification failed [UNDECIDED]: sorryAx or custom axioms present in .olean graph\n");
+        return 4;
+    }
+    0
+}
+
+pub fn lean_olean_is_path(path: &Array<U8>) -> Bool {
+    if path.length < 6u32 { return false; }
+    prove path.length >= 6u32
+    ol_buf_ends_with(path, ".olean")
+}
+
+// Audit one or more NUL-separated `.olean` paths from `dew lean [--prove-strict] file.olean ...`.
+pub fn lean_olean_cmd_files(paths_pack: &Array<U8>, strict: Bool) -> I32 {
+    let sum: Array<U64> = [];
+    ol_init_summary(&sum);
+    let custom_ax: Array<U8> = [];
+    let lean_ver: Array<U8> = [];
+    let n = cli_pack_count(paths_pack);
+    let fpath: Array<U8> = [];
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        bytes_buf_clear(&fpath);
+        if cli_pack_get(paths_pack, i, &fpath) {
+            let _ = lean_olean_audit_file(&fpath, &sum, &custom_ax, &lean_ver, n <= 8u32);
+        }
+        i = i + 1u32;
+    }
+    ol_print_summary(&sum, &lean_ver, &custom_ax, strict)
+}
+
+// Audit all built `.olean` modules under `<proj_dir>/.lake/build/lib/lean`.
+pub fn lean_olean_cmd_lake_dir(proj_dir: &Array<U8>, strict: Bool) -> I32 {
+    let lib_dir: Array<U8> = [];
+    let _ = Path::join_str(proj_dir, ".lake/build/lib/lean", &lib_dir);
+    let olean_paths: Array<U8> = [];
+    let found = ol_collect_olean_tree(&lib_dir, &olean_paths);
+    if found == 0u32 {
+        // Fallback: scan proj_dir itself if user pointed directly at a build/lib/lean directory
+        let _ = ol_collect_olean_tree(proj_dir, &olean_paths);
+    }
+    let sum: Array<U64> = [];
+    ol_init_summary(&sum);
+    let custom_ax: Array<U8> = [];
+    let lean_ver: Array<U8> = [];
+    let fpath: Array<U8> = [];
+    var p = 0u32;
+    var iter = 0u32;
+    while iter < 16384u32 {
+        invariant iter <= 16384u32
+        decreases 16384u32 - iter
+        if p >= olean_paths.length { break; }
+        iter = iter + 1u32;
+        var e = p;
+        while e < olean_paths.length && olean_paths[e] != 0u8 {
+            invariant e <= olean_paths.length
+            decreases olean_paths.length - e
+            e = e + 1u32;
+        }
+        if e > p {
+            bytes_buf_clear(&fpath);
+            let _ = cli_buf_append_slice(&fpath, &olean_paths, p, e);
+            let _ = lean_olean_audit_file(&fpath, &sum, &custom_ax, &lean_ver, false);
+        }
+        p = if e < olean_paths.length { e + 1u32 } else { olean_paths.length };
+    }
+    ol_print_summary(&sum, &lean_ver, &custom_ax, strict)
+}
