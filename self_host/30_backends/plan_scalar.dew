@@ -402,6 +402,109 @@ fn plan_elim_dead_struct_stores(tape: &InstructionTape, result_node: U32) -> Boo
     x86_elim_dead_struct_stores_with_esc_it(tape, result_node, esc)
 }
 
+local fn wasm_reverse_cmp_op(op: U32) -> U32 {
+    returns(r => r <= OP_F64_GE)
+    match op {
+        OP_I32_LT_S => OP_I32_GT_S
+        OP_I32_LT_U => OP_I32_GT_U
+        OP_I32_GT_S => OP_I32_LT_S
+        OP_I32_GT_U => OP_I32_LT_U
+        OP_I32_LE_S => OP_I32_GE_S
+        OP_I32_LE_U => OP_I32_GE_U
+        OP_I32_GE_S => OP_I32_LE_S
+        OP_I32_GE_U => OP_I32_LE_U
+        OP_I64_LT_S => OP_I64_GT_S
+        OP_I64_LT_U => OP_I64_GT_U
+        OP_I64_GT_S => OP_I64_LT_S
+        OP_I64_GT_U => OP_I64_LT_U
+        OP_I64_LE_S => OP_I64_GE_S
+        OP_I64_LE_U => OP_I64_GE_U
+        OP_I64_GE_S => OP_I64_LE_S
+        OP_I64_GE_U => OP_I64_LE_U
+        OP_F32_LT => OP_F32_GT
+        OP_F32_GT => OP_F32_LT
+        OP_F32_LE => OP_F32_GE
+        OP_F32_GE => OP_F32_LE
+        OP_F64_LT => OP_F64_GT
+        OP_F64_GT => OP_F64_LT
+        OP_F64_LE => OP_F64_GE
+        OP_F64_GE => OP_F64_LE
+        _ => 0u32
+    }
+}
+
+// Swap operands of a commutative binary op (or reverse an order comparison) when `row` is
+// its RHS and LHS is an unstacked const/param/homed local, letting `row` stay on the Wasm stack.
+local fn wasm_commute_for_stack(tape: &InstructionTape, row: U32, consumer: U32) -> Bool {
+    returns(r => r || !r)
+    if consumer < TAPE_FIRST_NODE || consumer >= tape.len() { return false; }
+    let cop = (&tape.items[consumer]).kind.raw();
+    let p1 = (&tape.items[consumer]).prop_1;
+    let p2 = (&tape.items[consumer]).prop_2;
+    if p2 != row || p1 == row || p1 < TAPE_FIRST_NODE || p1 >= consumer { return false; }
+    let p1op = (&tape.items[p1]).kind.raw();
+    let p1_unstacked = p1op == OP_CONST || p1op == OP_PARAM ||
+        ((&tape.items[p1]).prop_5 != 0u32 && ((&tape.items[p1]).prop_3 & (U32_BIT30 | U32_BIT28)) == 0u32);
+    if !p1_unstacked { return false; }
+    let is_comm = cop == OP_I32_ADD || cop == OP_I32_MUL || cop == OP_I32_AND || cop == OP_I32_OR || cop == OP_I32_XOR ||
+        cop == OP_I32_EQ || cop == OP_I32_NE ||
+        cop == OP_I64_ADD || cop == OP_I64_MUL || cop == OP_I64_AND || cop == OP_I64_OR || cop == OP_I64_XOR ||
+        cop == OP_I64_EQ || cop == OP_I64_NE ||
+        cop == OP_F32_ADD || cop == OP_F32_MUL || cop == OP_F32_EQ || cop == OP_F32_NE ||
+        cop == OP_F64_ADD || cop == OP_F64_MUL || cop == OP_F64_EQ || cop == OP_F64_NE;
+    if is_comm {
+        (&tape.items[consumer]).prop_1 = p2;
+        (&tape.items[consumer]).prop_2 = p1;
+        return true;
+    }
+    let rev = wasm_reverse_cmp_op(cop);
+    if rev != 0u32 {
+        (&tape.items[consumer]).kind = ItemKind::ItemKind(rev);
+        (&tape.items[consumer]).prop_1 = p2;
+        (&tape.items[consumer]).prop_2 = p1;
+        return true;
+    }
+    false
+}
+
+// True void Wasm signature: includes internal non-exported, non-address-taken TY_UNIT functions.
+fn wasm_emit_void_signature(module: Words, row: U32) -> Bool {
+    returns(r => r || !r)
+    if wasm_void_signature(module, row) { return true; }
+    !target_is_64bit(module) &&
+        module[row + MOD_FN_KIND] == MOD_KIND_FN &&
+        !exposed_function(module, row) &&
+        !is_address_taken(module, row) &&
+        !fn_uses_multi_ret(module, row) &&
+        repr_type(module, module[row + MOD_FN_RETURN_TYPE]) == TY_UNIT
+}
+
+local fn wasm_can_stack_nonpure(tape: &InstructionTape, row: U32, op: U32, module: Words) -> Bool {
+    returns(r => r || !r)
+    if pure_instruction(op) && op != 31 && op != 34 { return true; }
+    if op == OP_MEM_LOAD || op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 || op == OP_WASM_GLOBAL_GET {
+        return true;
+    }
+    if op == OP_CALL {
+        let callee = (&tape.items[row]).prop_1;
+        return (&tape.items[row]).prop_5 == 0u32 &&
+            module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+            !wasm_emit_void_signature(module, callee) &&
+            !fn_uses_multi_ret(module, callee) &&
+            !is_variadic_fn(module, callee) &&
+            !(tape.flags.has(TAPE_FLAG_DEBUG) && (tape.flags.raw() & 524288u32) != 0u32);
+    }
+    if op == OP_RUNTIME_CALL {
+        let svc = (&tape.items[row]).prop_1 & RUNTIME_SVC_MASK;
+        return svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+            svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 ||
+            svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+            svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+            svc == SVC_REF_GET32 || svc == SVC_REF_GET64;
+    }
+    false
+}
+
 fn plan_scalar_with_debug(tape: &InstructionTape, result_arity: U64, frame_target: U64, bufs: PlanBufs, module: Words) -> U64 {
     let locals = bufs.locals;
     let dbg = bufs.dbg;
@@ -863,6 +966,15 @@ fn plan_scalar_with_debug(tape: &InstructionTape, result_arity: U64, frame_targe
                 if test != 0 && test != left && test != right { available = release_local_it(tape, test, row, next, available, rel_arity); }
                 if (used & PLAN_HOME_RESERVED_MASK) == 0 && (&tape.items[row]).prop_5 == 0 {
                     let consumer = (&tape.items[row]).prop_4;
+                    if stackify && pending == end && used == 1 &&
+                        (consumer == end ||
+                            ((first_operand_it(tape, consumer) == row || wasm_commute_for_stack(tape, row, consumer)) &&
+                             !((&tape.items[consumer]).kind.raw() == OP_CALL && is_variadic_fn(module, (&tape.items[consumer]).prop_1)))) {
+                        pending = row;
+                        pending_until = consumer;
+                        row = row + 1u32;
+                        continue;
+                    }
                     let ty = (&tape.items[row]).item_type.raw();
                     let home = free_head(available, ty, next);
                     let shared = if used == 1 || ((used & U32_SIGN_BIT) == 0 && consumer < end && (&tape.items[consumer]).kind.raw() == OP_EDGE) {
@@ -955,12 +1067,17 @@ fn plan_scalar_with_debug(tape: &InstructionTape, result_arity: U64, frame_targe
                     continue;
                 }
                 let stack_right = stackify && pending != end && ((&tape.items[pending]).prop_3 & U32_BIT30) == 0 &&
-                    used == 1 && consumer < end && consumer == pending_until && stackable_integer_binary_it(tape, row) &&
-                    stackable_integer_binary_it(tape, consumer) && (&tape.items[consumer]).prop_2 == row &&
+                    used == 1 && consumer < end && consumer == pending_until &&
+                    ((stackable_integer_binary_it(tape, consumer) && (&tape.items[consumer]).prop_2 == row) ||
+                     ((&tape.items[consumer]).kind.raw() == OP_MEM_STORE && (&tape.items[consumer]).prop_2 == row) ||
+                     ((&tape.items[consumer]).kind.raw() == OP_SELECT && (&tape.items[consumer]).prop_2 == row &&
+                      (&tape.items[consumer]).prop_6 != row && (&tape.items[consumer]).prop_6 != pending)) &&
+                    (&tape.items[consumer]).prop_1 == pending &&
                     direct_stack_gap_it(tape, pending, row) && direct_stack_gap_it(tape, row, consumer);
                 if stackify && pending == end && used == 1 &&
-                    (consumer == end || (first_operand_it(tape, consumer) == row &&
-                        !((&tape.items[consumer]).kind.raw() == OP_CALL && is_variadic_fn(module, (&tape.items[consumer]).prop_1)))) {
+                    (consumer == end ||
+                        ((first_operand_it(tape, consumer) == row || wasm_commute_for_stack(tape, row, consumer)) &&
+                         !((&tape.items[consumer]).kind.raw() == OP_CALL && is_variadic_fn(module, (&tape.items[consumer]).prop_1)))) {
                     pending = row;
                     pending_until = consumer;
                     if stackable_integer_binary_it(tape, row) { stackify_nested_right_it(tape, row, consumer); }
@@ -1069,12 +1186,23 @@ fn plan_scalar_with_debug(tape: &InstructionTape, result_arity: U64, frame_targe
                     row = row + 1u32;
                     continue;
                 }
-                if stackify && pure_instruction(op) && op != 31 && op != 34 && pending == end && used == 1 &&
-                    (consumer == end || (first_operand_it(tape, consumer) == row &&
-                        !((&tape.items[consumer]).kind.raw() == OP_CALL && is_variadic_fn(module, (&tape.items[consumer]).prop_1)))) {
+                let can_st_np = stackify && used == 1 && wasm_can_stack_nonpure(tape, row, op, module);
+                let stack_right_np = can_st_np && pending != end && ((&tape.items[pending]).prop_3 & U32_BIT30) == 0 &&
+                    op != OP_CALL && op != OP_RUNTIME_CALL &&
+                    consumer < end && consumer == pending_until &&
+                    ((stackable_integer_binary_it(tape, consumer) && (&tape.items[consumer]).prop_2 == row) ||
+                     ((&tape.items[consumer]).kind.raw() == OP_MEM_STORE && (&tape.items[consumer]).prop_2 == row) ||
+                     ((&tape.items[consumer]).kind.raw() == OP_SELECT && (&tape.items[consumer]).prop_2 == row &&
+                      (&tape.items[consumer]).prop_6 != row && (&tape.items[consumer]).prop_6 != pending)) &&
+                    (&tape.items[consumer]).prop_1 == pending &&
+                    direct_stack_gap_it(tape, pending, row) && direct_stack_gap_it(tape, row, consumer);
+                if can_st_np && pending == end &&
+                    (consumer == end ||
+                        ((first_operand_it(tape, consumer) == row || wasm_commute_for_stack(tape, row, consumer)) &&
+                         !((&tape.items[consumer]).kind.raw() == OP_CALL && is_variadic_fn(module, (&tape.items[consumer]).prop_1)))) {
                     pending = row;
                     pending_until = consumer;
-                } else if (used & PLAN_HOME_RESERVED_MASK) == 0 && !(op == OP_CALL && (&tape.items[row]).prop_5 >= U32_SIGN_BIT) &&
+                } else if !stack_right_np && (used & PLAN_HOME_RESERVED_MASK) == 0 && !(op == OP_CALL && (&tape.items[row]).prop_5 >= U32_SIGN_BIT) &&
                     !(op == OP_CALL_RESULT && (&tape.items[row]).prop_5 != 0) {
                     let ty = (&tape.items[row]).item_type.raw();
                     let fty = if !wasm && (op == OP_CALL || op == OP_CALL_RESULT) && float_type(ty) { TY_U64 } else { ty };
