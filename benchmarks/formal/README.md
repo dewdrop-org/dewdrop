@@ -1,6 +1,6 @@
 # Dewdrop Formal Verification Benchmarks
 
-Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` on `.dew` and `.lean`, plus `dew prove`) against leading formal verification toolchains and Lean 4 kernel checkers on **18 exact-equivalent benchmarks** spanning 7 verification classes:
+Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` on `.dew` and `.lean`, plus `dew prove`) against leading formal verification toolchains and Lean 4 kernel checkers on **27 exact-equivalent and kernel benchmarks** (18 core formal benchmarks + all 9 standalone benchmarks from [Leap](https://github.com/zksecurity/leap)) spanning 8 verification classes:
 
 | # | Case | Class | Property Verified |
 | --- | --- | --- | --- |
@@ -22,6 +22,15 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | 16 | `16_concrete_gcd_lcm` | `concrete` | Executable concrete Euclidean GCD & LCM specification checks |
 | 17 | `17_neg_overflow_midpoint` | `negative` | Classic broken midpoint `(lo + hi) / 2` U32 overflow bug: must be **refuted** |
 | 18 | `18_neg_oob_index` | `negative` | Off-by-one out-of-bounds array index (`xs[xs.length]`): must be **refuted** |
+| 19 | `19_leap_borrow` | `contract` | Leap slice (`Borrow.lean`): 4-limb subtraction carry/borrow equivalence (`borrow = 1 ↔ a < b`) |
+| 20 | `20_leap_enumeration` | `concrete` | Leap slice (`Enumeration.lean`): bounded 128-element digit enumeration (`resolve_max_zero`) |
+| 21 | `21_leap_trace` | `concrete` | Leap slice (`Trace.lean`): KoalaBear field (`p = 2130706433`) 258-step repeated squaring trace certificate |
+| 22 | `22_leap_probe` | `kernel` | Leap slice (`Probe.lean`): kernel conversion probe-after-miss & repeated-head avoidance (`probeAfterMiss`, `probeRepeatedHead`) |
+| 23 | `23_leap_tail` | `kernel` | Leap slice (`Tail.lean`): 2100-deep `passNat` call-chain tail conversion (`tailEq`) |
+| 24 | `24_leap_probe_depth` | `kernel` | Leap fixture (`ProbeDepth.lean`): predecessor-chain conversion depth control (`depthControl`, `depthControlSwapped`) |
+| 25 | `25_leap_same_head` | `kernel` | Leap regression (`SameHead.lean`): exponential `2^13` binary-tree same-head conversion (`checkTree`) |
+| 26 | `26_leap_same_head_body` | `kernel` | Leap regression (`SameHeadBody.lean`): structure-projected `2^13` binary-tree same-head conversion (`SameHeadBody.checkBody`) |
+| 27 | `27_leap_same_head_stuck` | `kernel` | Leap regression (`SameHeadStuck.lean`): stuck-recursor `2^13` binary-tree same-head conversion (`checkTree`) |
 
 ## Included Language Equivalents
 
@@ -35,12 +44,20 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | `verus/` | Verus (Rust) | `verus <file.rs>` |
 | `kani/` | Kani (Rust) | `kani <file.rs>` |
 | `lean/` | Lean 4 | `lean <file.lean>` |
+| `leap/` | [Leap](https://github.com/zksecurity/leap) (`Leap (Lean 4)`) | `leap` (`front/bin/lean <file.lean>` with isolated cold `HOME` cache) |
 | `slean/` | [slean](https://github.com/vjeux/slean) (pure-Rust Lean 4 drop-in) | `slean <file.lean>` (runs `lean/` directly) |
+| `leap/` | [Leap Kernel](https://github.com/zksecurity/leap/tree/main/kernel) (`leap-kernel`) | `leap-kernel < <build/benchmarks/formal/bee_lean/file.ndjson>` (safe-Rust verified Lean 4 kernel; runs on Linux x86-64, macOS ARM64, and Linux RISC-V 64) |
 | `bee_lean/` | [bee-lean](https://github.com/ma4ypic4y/bee-lean) (Lean 4 kernel export checker) | `bee-lean <build/benchmarks/formal/bee_lean/file.ndjson>` (auto-exported via `leanexport` from `lean/`) |
 | `doppio/` | [Doppio](https://leanprover.github.io/doppio/) (verified x86-64 asm Lean 4 kernel checker) | `doppio <build/benchmarks/formal/bee_lean/file.ndjson>` (auto-exported via `leanexport` from `lean/`) |
 | `rocq/` | [Rocq Prover](https://rocq-prover.org/) (formerly Coq) | `rocq compile -q -noglob -o <tmp/Bench_*.vo> <tmp/Bench_*.v>` (`Corelib`-only proofs) |
 | `cbmc/` | CBMC (C) | `cbmc --bounds-check --div-by-zero-check [--unwind N --unwinding-assertions] <file.c>` |
 | `frama_c/` | Frama-C / WP (C + ACSL) | `frama-c -wp -wp-rte -wp-prover alt-ergo,z3 <file.c>` |
+
+## Reports
+
+- **Linux x86-64 (AMD Ryzen 7 8845HS):** [`RESULTS.md`](RESULTS.md)
+- **macOS ARM64 (Apple M1 MacBook Air):** [`RESULTS_MACOS_AARCH64.md`](RESULTS_MACOS_AARCH64.md)
+- **Linux RISC-V 64 (StarFive VisionFive 2 JH7110):** [`RESULTS_RISCV64.md`](RESULTS_RISCV64.md)
 
 ## Running
 

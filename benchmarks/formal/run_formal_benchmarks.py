@@ -27,8 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FORMAL_DIR = Path(__file__).resolve().parent
 OUT_DIR = ROOT / "build" / "benchmarks" / "formal"
 
-DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
-DEW_CLI = ROOT / "build" / "dew"
+DEW_COMPILER = Path(os.environ.get("DEW_COMPILER", str(ROOT / "build" / "dewdrop-dew")))
+DEW_CLI = Path(os.environ.get("DEW_CLI", str(ROOT / "build" / "dew")))
 
 ALL_LANGS = [
     "dew",
@@ -40,7 +40,9 @@ ALL_LANGS = [
     "verus",
     "kani",
     "lean",
+    "leap",
     "slean",
+    "leap_kernel",
     "bee_lean",
     "doppio",
     "rocq",
@@ -57,7 +59,9 @@ LANG_LABELS = {
     "verus": "Verus (Rust)",
     "kani": "Kani (Rust)",
     "lean": "Lean 4",
+    "leap": "Leap (Lean 4)",
     "slean": "slean (Lean 4)",
+    "leap_kernel": "Leap Kernel (Lean 4)",
     "bee_lean": "bee-lean (Lean 4)",
     "doppio": "Doppio (Lean 4)",
     "rocq": "Rocq",
@@ -247,6 +251,87 @@ CASES = [
             "mutate_to": "2",
         },
     },
+    {
+        "id": "19_leap_borrow",
+        "category": "contract",
+        "desc": "Leap slice: 4-limb 256-bit subtraction carry/borrow equivalence (`borrow_eq_one_iff`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["borrow_eq_one_iff"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "20_leap_enumeration",
+        "category": "concrete",
+        "desc": "Leap slice: bounded 128-element digit enumeration (`resolve_max_zero`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["resolve_max_zero"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "21_leap_trace",
+        "category": "concrete",
+        "desc": "Leap slice: KoalaBear repeated squaring trace certificate (`trace_chain`, 258 steps)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["trace_chain"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "22_leap_probe",
+        "category": "kernel",
+        "desc": "Leap slice: kernel conversion probe-after-miss & repeated-head (`probeAfterMiss`, `probeRepeatedHead`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["probeAfterMiss", "probeRepeatedHead"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "23_leap_tail",
+        "category": "kernel",
+        "desc": "Leap slice: 2100-deep call-chain tail conversion (`tailEq`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["tailEq"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "24_leap_probe_depth",
+        "category": "kernel",
+        "desc": "Leap fixture: predecessor-chain conversion depth control (`depthControl`, `depthControlSwapped`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["depthControl", "depthControlSwapped"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "25_leap_same_head",
+        "category": "kernel",
+        "desc": "Leap regression: exponential 2^13 binary-tree same-head conversion (`checkTree`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["checkTree"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "26_leap_same_head_body",
+        "category": "kernel",
+        "desc": "Leap regression: structure-projected 2^13 binary-tree same-head conversion (`SameHeadBody.checkBody`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["SameHeadBody.checkBody"],
+        "skip_langs": ["dew_lean"],
+    },
+    {
+        "id": "27_leap_same_head_stuck",
+        "category": "kernel",
+        "desc": "Leap regression: stuck-recursor 2^13 binary-tree same-head conversion (`checkTree`)",
+        "expect_pass": True,
+        "cbmc_unwind": None,
+        "bee_lean_decls": ["checkTree"],
+        "skip_langs": ["dew_lean"],
+    },
 ]
 
 
@@ -394,6 +479,87 @@ def _detect_slean_version(bin_path: str, env: dict[str, str]) -> str:
     return slean_ver or lean_ver or "slean"
 
 
+def _detect_leap_version(bin_path: str, env: dict[str, str]) -> str:
+    leap_home, _ = _resolve_leap_paths(bin_path)
+    run_env = env.copy()
+    if leap_home:
+        run_env["LEAP_HOME"] = str(leap_home)
+    leap_cli = (leap_home / "bin" / "leap") if leap_home else None
+    if leap_cli and leap_cli.is_file():
+        try:
+            out = subprocess.check_output(
+                [str(leap_cli), "--version"],
+                env=run_env,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=15,
+            ).strip()
+            if out:
+                return out.splitlines()[0].strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+    try:
+        out = subprocess.check_output(
+            [bin_path, "--version"],
+            env=run_env,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        ).strip()
+        if out:
+            return out.splitlines()[0].strip()
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return "leap"
+
+
+def _resolve_leap_paths(bin_path: str) -> tuple[Path | None, Path | None]:
+    """Return (leap_home, toolchains_cache_dir) for a Leap `front/bin/lean` binary."""
+    p = Path(bin_path).resolve()
+    leap_home: Path | None = None
+    env_lh = os.environ.get("LEAP_HOME")
+    if env_lh and Path(env_lh).is_dir():
+        leap_home = Path(env_lh).resolve()
+    elif len(p.parents) >= 3 and (p.parents[2] / "toolchains").is_dir():
+        leap_home = p.parents[2]
+    elif (ROOT / "build" / "formal-tools" / "leap").is_dir():
+        leap_home = (ROOT / "build" / "formal-tools" / "leap").resolve()
+    elif (Path.home() / ".leap").is_dir():
+        leap_home = (Path.home() / ".leap").resolve()
+
+    tc_candidates = []
+    if os.environ.get("LEAP_TOOLCHAINS_DIR"):
+        tc_candidates.append(Path(os.environ["LEAP_TOOLCHAINS_DIR"]))
+    if leap_home:
+        tc_candidates.append(leap_home.parent / f"{leap_home.name}-home" / ".cache" / "leap" / "toolchains")
+    tc_candidates.append(Path.home() / ".cache" / "leap" / "toolchains")
+    toolchains_dir = next((c.resolve() for c in tc_candidates if c.is_dir()), None)
+    return leap_home, toolchains_dir
+
+
+def _detect_leap_kernel_version(bin_path: str) -> str:
+    resolved = Path(bin_path).resolve()
+    for candidate_repo in [
+        resolved.parent,
+        *list(resolved.parents)[:4],
+        ROOT / "build" / "leap-inspect" / "leap",
+    ]:
+        if (candidate_repo / ".git").exists() and (candidate_repo / "kernel" / "Cargo.toml").is_file():
+            try:
+                sha = subprocess.check_output(
+                    ["git", "-C", str(candidate_repo), "rev-parse", "--short", "HEAD"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                if sha:
+                    return f"leap-kernel 0.1.0 ({sha})"
+            except (subprocess.SubprocessError, OSError):
+                pass
+            break
+    return "leap-kernel 0.1.0"
+
+
 def _detect_doppio_version(bin_path: str) -> str:
     import hashlib
     try:
@@ -438,6 +604,18 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
         "verus": {"bin": _find_tool("VERUS", "verus", ["verus/**/verus"]), "version": None},
         "kani": {"bin": _find_tool("KANI", "kani", ["kani/**/kani"]), "version": None},
         "lean": {"bin": _find_tool("LEAN", "lean", ["lean/**/bin/lean"]), "version": None},
+        "leap": {
+            "bin": _find_tool(
+                "LEAP",
+                "leap-lean",
+                ["leap/front/bin/lean"],
+                extra_paths=[
+                    ROOT / "build" / "formal-tools" / "leap" / "front" / "bin" / "lean",
+                    Path.home() / ".leap" / "front" / "bin" / "lean",
+                ],
+            ),
+            "version": None,
+        },
         "slean": {
             "bin": _find_tool(
                 "SLEAN",
@@ -447,6 +625,18 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
                     Path.home() / ".local" / "bin" / "slean",
                     Path.home() / ".local" / "slean" / "bin" / "lean",
                     *sorted(Path.home().glob(".elan/toolchains/*slean*/bin/lean"), reverse=True),
+                ],
+            ),
+            "version": None,
+        },
+        "leap_kernel": {
+            "bin": _find_tool(
+                "LEAP_KERNEL",
+                "leap-kernel",
+                ["leap-kernel/leap-kernel", "leap-kernel/**/leap-kernel"],
+                extra_paths=[
+                    Path.home() / ".local" / "bin" / "leap-kernel",
+                    ROOT / "build" / "formal-tools" / "leap-kernel" / "leap-kernel",
                 ],
             ),
             "version": None,
@@ -504,6 +694,12 @@ def detect_tools(env: dict[str, str]) -> dict[str, dict[str, str | None]]:
     }
     for lang, info in tools.items():
         if info["bin"]:
+            if lang == "leap":
+                info["version"] = _detect_leap_version(info["bin"], env)
+                continue
+            if lang == "leap_kernel":
+                info["version"] = _detect_leap_kernel_version(info["bin"])
+                continue
             if lang == "slean":
                 info["version"] = _detect_slean_version(info["bin"], env)
                 continue
@@ -612,8 +808,10 @@ def ensure_bee_lean_exports(
     lean_bin: str | None,
     env: dict[str, str],
     refresh: bool = False,
+    export_dir: Path | None = None,
+    use_cached_only: bool = False,
 ) -> Path:
-    export_dir = OUT_DIR / "bee_lean"
+    export_dir = export_dir or (OUT_DIR / "bee_lean")
     export_dir.mkdir(parents=True, exist_ok=True)
     to_build: list[dict] = []
     for case in cases:
@@ -624,7 +822,7 @@ def ensure_bee_lean_exports(
             not refresh
             and ndjson.is_file()
             and ndjson.stat().st_size > 0
-            and (not lean_src.exists() or ndjson.stat().st_mtime >= lean_src.stat().st_mtime)
+            and (use_cached_only or not lean_src.exists() or ndjson.stat().st_mtime >= lean_src.stat().st_mtime)
         ):
             continue
         to_build.append(case)
@@ -634,13 +832,16 @@ def ensure_bee_lean_exports(
     leanexport = _find_leanexport(lean_bin, env)
     if not lean_bin or not leanexport:
         raise RuntimeError(
-            "generating bee-lean NDJSON exports requires Lean 4 (`lean`) and `leanexport` "
+            "generating bee-lean/leap-kernel NDJSON exports requires Lean 4 (`lean`) and `leanexport` "
             "(bundled with Lean >= 4.35; run `mise -C benchmarks/formal install`)"
         )
 
-    print(f"Generating {len(to_build)} bee-lean NDJSON export(s) via leanexport into {export_dir} ...")
+    print(f"Generating {len(to_build)} NDJSON export(s) via leanexport into {export_dir} ...")
     with tempfile.TemporaryDirectory(prefix="bee-lean-export-") as td:
         tdp = Path(td)
+        lean_env = env.copy()
+        lean_bin_dir = str(Path(lean_bin).resolve().parent)
+        lean_env["PATH"] = lean_bin_dir + os.pathsep + lean_env.get("PATH", "")
         for case in to_build:
             cid = case["id"]
             decls = case.get("bee_lean_decls") or []
@@ -654,13 +855,13 @@ def ensure_bee_lean_exports(
             subprocess.run(
                 [lean_bin, "-o", f"{mod}.olean", f"{mod}.lean"],
                 cwd=tdp,
-                env=env,
+                env=lean_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=True,
             )
-            exp_env = env.copy()
+            exp_env = lean_env.copy()
             exp_env["LEAN_PATH"] = str(tdp)
             raw = subprocess.check_output(
                 [leanexport, mod, "--"] + decls,
@@ -677,8 +878,9 @@ def ensure_bee_lean_exports(
     return export_dir
 
 
-def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]:
+def case_command(lang: str, bin_path: str, case: dict, export_dir: Path | None = None) -> tuple[list[str], Path]:
     cid = case["id"]
+    ndjson_dir = export_dir or (OUT_DIR / "bee_lean")
     if lang == "dew":
         src = FORMAL_DIR / "dew" / f"{cid}.dew"
         return [bin_path, "--prove-only", str(src)], src
@@ -703,11 +905,14 @@ def case_command(lang: str, bin_path: str, case: dict) -> tuple[list[str], Path]
     if lang == "kani":
         src = FORMAL_DIR / "kani" / f"{cid}.rs"
         return [bin_path, str(src)], src
-    if lang in ("lean", "slean"):
+    if lang in ("lean", "leap", "slean"):
         src = FORMAL_DIR / "lean" / f"{cid}.lean"
         return [bin_path, str(src)], src
+    if lang == "leap_kernel":
+        src = ndjson_dir / f"{cid}.ndjson"
+        return [bin_path], src
     if lang in ("bee_lean", "doppio"):
-        src = OUT_DIR / "bee_lean" / f"{cid}.ndjson"
+        src = ndjson_dir / f"{cid}.ndjson"
         return [bin_path, str(src)], src
     if lang == "rocq":
         src = FORMAL_DIR / "rocq" / f"{cid}.v"
@@ -766,12 +971,16 @@ def verify_outcome(lang: str, case: dict, rc: int, stdout: str, stderr: str) -> 
         if expect_pass:
             return rc == 0 and "VERIFICATION SUCCESSFUL" in combined
         return rc != 0 and "VERIFICATION FAILED" in combined
-    if lang in ("lean", "slean"):
+    if lang in ("lean", "leap", "slean"):
         if expect_pass:
             return rc == 0
         return rc != 0 and "error:" in combined and any(
             tok in combined for tok in ("omega", "could not prove", "unsolved goals", "type mismatch", "tactic")
         )
+    if lang == "leap_kernel":
+        if expect_pass:
+            return rc == 0 and "checked " in stderr
+        return rc == 1
     if lang == "bee_lean":
         if expect_pass:
             return rc == 0
@@ -817,14 +1026,17 @@ def measure_command(
     warmup: int,
     timeout_s: int,
     env: dict[str, str],
+    src_path: Path | None = None,
 ) -> dict:
     usr_time = shutil.which("/usr/bin/time") or ("/usr/bin/time" if Path("/usr/bin/time").exists() else None)
+    is_darwin = platform.system() == "Darwin"
 
     def _run_once() -> tuple[float, float | None, int, str, str]:
         with tempfile.TemporaryDirectory(prefix="formal-cold-") as td:
             run_cmd_args = list(cmd)
             run_cwd = ROOT
             run_env_local = env
+            stdin_file = None
             if lang == "blood":
                 pkg_dir = Path(td) / "pkg"
                 db_dir = Path(td) / "db"
@@ -833,8 +1045,8 @@ def measure_command(
                     'Package {\n    name: "bench"\n    src: "."\n    caps: []\n}\n',
                     encoding="utf-8",
                 )
-                src_path = FORMAL_DIR / "blood" / f"{case['id']}.blood"
-                shutil.copy2(src_path, pkg_dir / src_path.name)
+                b_src = FORMAL_DIR / "blood" / f"{case['id']}.blood"
+                shutil.copy2(b_src, pkg_dir / b_src.name)
                 run_cmd_args = [run_cmd_args[0], "--db", str(db_dir), "check"]
                 run_cwd = pkg_dir
                 run_env_local = _blood_clean_env()
@@ -843,39 +1055,117 @@ def measure_command(
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 out_manifest = Path(td) / "out.proofs.json"
                 run_cmd_args = run_cmd_args + ["--cache", str(cache_dir), "-o", str(out_manifest)]
+            elif lang == "leap":
+                leap_home, tc_dir = _resolve_leap_paths(run_cmd_args[0])
+                cold_home = Path(td) / "home"
+                cold_cache = cold_home / ".cache" / "leap"
+                cold_cache.mkdir(parents=True, exist_ok=True)
+                if tc_dir and tc_dir.is_dir():
+                    os.symlink(tc_dir, cold_cache / "toolchains")
+                run_env_local = env.copy()
+                run_env_local["HOME"] = str(cold_home)
+                if leap_home:
+                    run_env_local["LEAP_HOME"] = str(leap_home)
+            elif lang == "leap_kernel":
+                assert src_path is not None
+                stdin_file = src_path.open("rb")
             elif lang == "rocq":
-                src_path = Path(run_cmd_args[-1]).resolve()
+                r_src = Path(run_cmd_args[-1]).resolve()
                 link_v = Path(td) / f"Bench_{case['id']}.v"
                 out_vo = Path(td) / f"Bench_{case['id']}.vo"
-                os.symlink(src_path, link_v)
+                os.symlink(r_src, link_v)
                 run_cmd_args = run_cmd_args[:-1] + ["-o", str(out_vo), str(link_v)]
-            if usr_time:
-                full_cmd = [usr_time, "-f", "__RSS_KIB__=%M"] + run_cmd_args
-            else:
-                full_cmd = run_cmd_args
-            t0 = time.perf_counter()
-            proc = subprocess.run(
-                full_cmd,
-                cwd=run_cwd,
-                env=run_env_local,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            rss_mib: float | None = None
-            stderr_clean_lines = []
-            for line in proc.stderr.splitlines():
-                if line.startswith("__RSS_KIB__="):
-                    try:
-                        rss_mib = int(line.split("=", 1)[1].strip()) / 1024.0
-                    except ValueError:
-                        pass
+            try:
+                if usr_time and not is_darwin:
+                    full_cmd = [usr_time, "-f", "__RSS_KIB__=%M"] + run_cmd_args
+                    t0 = time.perf_counter()
+                    proc = subprocess.run(
+                        full_cmd,
+                        cwd=run_cwd,
+                        env=run_env_local,
+                        stdin=stdin_file,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    rss_mib: float | None = None
+                    stderr_clean_lines = []
+                    for line in proc.stderr.splitlines():
+                        if line.startswith("__RSS_KIB__="):
+                            try:
+                                rss_mib = int(line.split("=", 1)[1].strip()) / 1024.0
+                            except ValueError:
+                                pass
+                        else:
+                            stderr_clean_lines.append(line)
+                    return dt_ms, rss_mib, proc.returncode, proc.stdout, "\n".join(stderr_clean_lines)
+                elif usr_time and is_darwin:
+                    full_cmd = [usr_time, "-l"] + run_cmd_args
+                    t0 = time.perf_counter()
+                    proc = subprocess.run(
+                        full_cmd,
+                        cwd=run_cwd,
+                        env=run_env_local,
+                        stdin=stdin_file,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    rss_mib = None
+                    stderr_clean_lines = []
+                    for line in proc.stderr.splitlines():
+                        m_rss = re.search(r"(\d+)\s+maximum resident set size", line)
+                        if m_rss:
+                            rss_mib = int(m_rss.group(1)) / (1024.0 * 1024.0)
+                        else:
+                            stderr_clean_lines.append(line)
+                    return dt_ms, rss_mib, proc.returncode, proc.stdout, "\n".join(stderr_clean_lines)
                 else:
-                    stderr_clean_lines.append(line)
-            return dt_ms, rss_mib, proc.returncode, proc.stdout, "\n".join(stderr_clean_lines)
+                    # Fallback (e.g., DietPi Linux without /usr/bin/time): use Popen + wait4 for exact ru_maxrss.
+                    t0 = time.perf_counter()
+                    p = subprocess.Popen(
+                        run_cmd_args,
+                        cwd=run_cwd,
+                        env=run_env_local,
+                        stdin=stdin_file,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    out_b = bytearray()
+                    err_b = bytearray()
+                    import selectors
+                    sel = selectors.DefaultSelector()
+                    assert p.stdout is not None and p.stderr is not None
+                    sel.register(p.stdout, selectors.EVENT_READ, out_b)
+                    sel.register(p.stderr, selectors.EVENT_READ, err_b)
+                    deadline = t0 + timeout_s
+                    while sel.get_map():
+                        rem = deadline - time.perf_counter()
+                        if rem <= 0:
+                            p.kill()
+                            p.wait()
+                            raise subprocess.TimeoutExpired(run_cmd_args, timeout_s)
+                        for key, _ in sel.select(timeout=min(rem, 0.25)):
+                            chunk = os.read(key.fileobj.fileno(), 65536)
+                            if not chunk:
+                                sel.unregister(key.fileobj)
+                            else:
+                                key.data.extend(chunk)
+                    sel.close()
+                    _, status, rusage = os.wait4(p.pid, 0)
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    rc = os.waitstatus_to_exitcode(status)
+                    rss_mib = (rusage.ru_maxrss / (1024.0 * 1024.0)) if is_darwin else (rusage.ru_maxrss / 1024.0)
+                    return dt_ms, rss_mib, rc, out_b.decode("utf-8", "replace"), err_b.decode("utf-8", "replace")
+            finally:
+                if stdin_file is not None:
+                    stdin_file.close()
 
     try:
         for _ in range(warmup):
@@ -1085,15 +1375,23 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=1, help="warmup runs per case (default: 1)")
     ap.add_argument("--timeout", type=int, default=60, help="per-run timeout in seconds (default: 60)")
     ap.add_argument("--include-self-host", action="store_true", help="also benchmark full self_host --prove-only --prove-strict")
-    ap.add_argument("--refresh-exports", action="store_true", help="force regenerating cached bee-lean NDJSON exports")
+    ap.add_argument("--refresh-exports", action="store_true", help="force regenerating cached bee-lean/leap-kernel NDJSON exports")
+    ap.add_argument("--ndjson-dir", type=Path, default=None, help="directory containing cached leanexport .ndjson files")
+    ap.add_argument("--use-cached-exports", action="store_true", help="reuse existing .ndjson files without invoking leanexport")
     ap.add_argument(
         "--merge-existing",
         action="store_true",
         help="when writing RESULTS.md, preserve columns for verifiers not installed in this run",
     )
-    ap.add_argument("--report", action="store_true", help="write benchmarks/formal/RESULTS.md and build/benchmarks/formal/results.json")
+    ap.add_argument("--report", action="store_true", help="write markdown report and JSON results")
+    ap.add_argument("--report-md", type=Path, default=None, help="override output markdown report path (default: benchmarks/formal/RESULTS.md)")
+    ap.add_argument("--report-json", type=Path, default=None, help="override output JSON path (default: build/benchmarks/formal/results.json)")
     ap.add_argument("--list", action="store_true", help="list benchmarks and detected toolchains, then exit")
     args = ap.parse_args()
+
+    export_dir = args.ndjson_dir or (
+        Path(os.environ["FORMAL_NDJSON_DIR"]) if os.environ.get("FORMAL_NDJSON_DIR") else (OUT_DIR / "bee_lean")
+    )
 
     run_env = _mise_env()
     tools = detect_tools(run_env)
@@ -1129,11 +1427,18 @@ def main() -> int:
         print("error: no formal verifiers detected (build dewdrop with `just self-host && just dew`)", file=sys.stderr)
         return 2
 
-    if "bee_lean" in active_langs or "doppio" in active_langs:
+    if any(l in active_langs for l in ("leap_kernel", "bee_lean", "doppio")):
         try:
-            ensure_bee_lean_exports(selected_cases, tools["lean"]["bin"], run_env, refresh=args.refresh_exports)
+            export_dir = ensure_bee_lean_exports(
+                selected_cases,
+                tools["lean"]["bin"],
+                run_env,
+                refresh=args.refresh_exports,
+                export_dir=export_dir,
+                use_cached_only=args.use_cached_exports,
+            )
         except (RuntimeError, subprocess.SubprocessError) as exc:
-            print(f"error preparing bee-lean/doppio exports: {exc}", file=sys.stderr)
+            print(f"error preparing leap-kernel/bee-lean/doppio exports: {exc}", file=sys.stderr)
             return 2
 
     measurements: dict[str, dict[str, dict]] = {}
@@ -1141,21 +1446,33 @@ def main() -> int:
     for lang in active_langs:
         bin_path = tools[lang]["bin"]
         assert bin_path is not None
-        print(f"\n=== {LANG_LABELS[lang]} ({tools[lang]['version'] or bin_path}) ===")
+        print(f"\n=== {LANG_LABELS[lang]} ({tools[lang]['version'] or bin_path}) ===", flush=True)
         measurements[lang] = {}
         for case in selected_cases:
-            cmd, src = case_command(lang, bin_path, case)
+            if lang in case.get("skip_langs", ()):
+                measurements[lang][case["id"]] = {"status": "missing"}
+                continue
+            cmd, src = case_command(lang, bin_path, case, export_dir=export_dir)
             if not src.exists():
                 measurements[lang][case["id"]] = {"status": "missing"}
                 continue
-            res = measure_command(cmd, lang, case, runs=args.runs, warmup=args.warmup, timeout_s=args.timeout, env=run_env)
+            res = measure_command(
+                cmd,
+                lang,
+                case,
+                runs=args.runs,
+                warmup=args.warmup,
+                timeout_s=args.timeout,
+                env=run_env,
+                src_path=src,
+            )
             measurements[lang][case["id"]] = res
             if res["status"] == "ok":
                 rss_s = f"  RSS={res['rss_mib']:5.2f} MiB" if res.get("rss_mib") is not None else ""
-                print(f"  {case['id']:<26} median={res['median_ms']:7.2f} ms (min={res['min_ms']:6.2f}, max={res['max_ms']:6.2f}){rss_s}")
+                print(f"  {case['id']:<26} median={res['median_ms']:7.2f} ms (min={res['min_ms']:6.2f}, max={res['max_ms']:6.2f}){rss_s}", flush=True)
             else:
                 any_fail = True
-                print(f"  {case['id']:<26} FAILED ({res['status']}): {res.get('detail', '')}")
+                print(f"  {case['id']:<26} FAILED ({res['status']}): {res.get('detail', '')}", flush=True)
 
     sh_result = None
     if args.include_self_host and tools["dew"]["bin"]:
@@ -1173,8 +1490,10 @@ def main() -> int:
     report_langs = list(active_langs)
     report_tools = {k: dict(v) for k, v in tools.items()}
     report_measurements = {k: dict(v) for k, v in measurements.items()}
+    report_md_path = args.report_md or (FORMAL_DIR / "RESULTS.md")
+    report_json_path = args.report_json or (OUT_DIR / "results.json")
     if args.merge_existing:
-        prev_versions, prev_measurements, prev_self_host = parse_existing_results_md(FORMAL_DIR / "RESULTS.md")
+        prev_versions, prev_measurements, prev_self_host = parse_existing_results_md(report_md_path)
         for lang, prev_cases in prev_measurements.items():
             if lang not in report_measurements and prev_cases:
                 report_measurements[lang] = prev_cases
@@ -1198,11 +1517,12 @@ def main() -> int:
     }
 
     if args.report:
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        (OUT_DIR / "results.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        report_json_path.parent.mkdir(parents=True, exist_ok=True)
+        report_md_path.parent.mkdir(parents=True, exist_ok=True)
+        report_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         md = render_markdown(payload, report_langs, report_tools)
-        (FORMAL_DIR / "RESULTS.md").write_text(md, encoding="utf-8")
-        print(f"\nWrote {FORMAL_DIR / 'RESULTS.md'} and {OUT_DIR / 'results.json'}")
+        report_md_path.write_text(md, encoding="utf-8")
+        print(f"\nWrote {report_md_path} and {report_json_path}")
 
     return 1 if any_fail else 0
 
