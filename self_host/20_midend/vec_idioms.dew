@@ -27,6 +27,7 @@ const VEC_IDIOM_TRI_RASTER: U32 = 21
 const VEC_IDIOM_BYTE_LIFE_ROW: U32 = 22
 const VEC_IDIOM_OUTER_ESCAPE_BITPACK: U32 = 23
 const VEC_IDIOM_BITSET_COUNT_XOR: U32 = 24
+const VEC_IDIOM_BYTES_COPY_RAW: U32 = 25
 
 const VI_DB: U32 = 65536
 const VI_RAW_STORE_BAD_FLAGS: U32 = 416 // MEM_FLAG_VOLATILE | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT
@@ -9222,6 +9223,176 @@ local fn vi_try_bitset_count_xor_raw(tape: &InstructionTape, tidx: Words, prof: 
     let empty_ctx: Array<U32> = [];
     let ctx = VecPlanCtxIt::{ tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; sec_inds: &empty_ctx; cand_accs: &empty_ctx; streams: &streams; invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes; alloc_fns: 0u64; };
     let meta: Array<U32> = [VPK_IDIOM, pflags, 0u32, target_profile_lanes(prof, 0u32), 0u32, 70u32, 15u32, target_profile_flags(prof)];
+    let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
+    true
+}
+
+
+// Match `while i < lim { raw_write::<U8>(dst + p, s[i]); p += 1; i += 1; }` (and
+// single-IV `raw_write::<U8>(dst + zext(i), s[i])` / `raw_write::<U8>(p, s[i])`)
+// copying immutable `Bytes`/`String` data into a raw byte buffer.
+#locality("cold")
+fn vi_try_bytes_copy_raw(tape: &InstructionTape, tidx: Words, prof: TargetProfile, hdr: U32, vplans: Words, plan_idx_buf: Words) -> Bool {
+    returns(r => r || !r)
+    let ok = vp_loop_entry_ok_it(tape, tidx, hdr, 64u32);
+    if !ok { return false; }
+    prove ok;
+    let lb = vi_p2(tape, hdr);
+    if lb <= hdr { return false; }
+    var br = hdr + 1u32;
+    var phi_cnt = 0u32;
+    while br < lb && vi_op(tape, br) != OP_BRANCH {
+        invariant br <= lb
+        decreases lb - br
+        let op = vi_op(tape, br);
+        if op == OP_PHI { phi_cnt = phi_cnt + 1u32; }
+        else if op != OP_LOOP_CONTEXT && op != OP_I32_LT_U && op != OP_I64_LT_U && !vp_is_meta_op(op) { return false; }
+        br = br + 1u32;
+    }
+    if br >= lb || phi_cnt == 0u32 || phi_cnt > 2u32 { return false; }
+    let body = vi_p2(tape, br); let exit_blk = vi_p6(tape, br);
+    if body <= br || body >= lb || vi_op(tape, body) != OP_BLOCK || exit_blk <= lb { return false; }
+    let cond = vi_u1(tape, br);
+    let cop = vi_op(tape, cond);
+    if (cop != OP_I32_LT_U && cop != OP_I64_LT_U) || vi_p4(tape, cond) > lb { return false; }
+    let wide_i = cop == OP_I64_LT_U;
+    let i_phi = vi_u1(tape, cond); let lim = vi_u2(tape, cond);
+    if vi_op(tape, i_phi) != OP_PHI || vi_p2(tape, i_phi) != hdr { return false; }
+    let ity = vi_ty(tape, i_phi);
+    if wide_i {
+        if !vp_is_wide_int(ity) || !vp_is_wide_int(vi_ty(tape, lim)) { return false; }
+    } else {
+        if (ity != TY_U32 && ity != TY_I32) || (vi_ty(tape, lim) != TY_U32 && vi_ty(tape, lim) != TY_I32) { return false; }
+    }
+    if !vi_is_inv(tape, lim, hdr) { return false; }
+
+    var i_upd = 0u32;
+    var p_phi = 0u32;
+    var p_upd = 0u32;
+    var mv = vi_p3(tape, lb);
+    var mv_fuel = 0u32;
+    while mv != 0u32 && mv_fuel < 32u32 {
+        invariant mv_fuel <= 32u32
+        decreases 32u32 - mv_fuel
+        mv_fuel = mv_fuel + 1u32;
+        if vi_live_move(tape, mv) {
+            let d = vi_p6(tape, mv); let s = vi_u1(tape, mv);
+            let sop = vi_op(tape, s);
+            if d == i_phi && i_upd == 0u32 && sop == (if wide_i { OP_I64_ADD } else { OP_I32_ADD }) &&
+                ((vi_u1(tape, s) == i_phi && vi_ceq(tape, vi_u2(tape, s), 1u64)) ||
+                 (vi_u2(tape, s) == i_phi && vi_ceq(tape, vi_u1(tape, s), 1u64))) {
+                i_upd = s;
+            } else if d != i_phi && p_phi == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == hdr &&
+                vp_is_wide_int(vi_ty(tape, d)) && sop == OP_I64_ADD &&
+                ((vi_u1(tape, s) == d && vi_ceq(tape, vi_u2(tape, s), 1u64)) ||
+                 (vi_u2(tape, s) == d && vi_ceq(tape, vi_u1(tape, s), 1u64))) {
+                p_phi = d; p_upd = s;
+            } else { return false; }
+        }
+        mv = vi_p2(tape, mv);
+    }
+    if mv != 0u32 || i_upd == 0u32 { return false; }
+    if phi_cnt == 2u32 && p_phi == 0u32 { return false; }
+
+    var ld_r = 0u32;
+    var src_b = 0u32;
+    var st_r = 0u32;
+    var dst_base = 0u32;
+    var gn_obj = 0u32;
+    var gb_obj = 0u32;
+    var r = body + 1u32;
+    while r < lb {
+        invariant r <= lb
+        decreases lb - r
+        let op = vi_op(tape, r);
+        if vp_is_meta_op(op) || r == i_upd || r == p_upd { r = r + 1u32; continue; }
+        if op == OP_BYTES_LOAD8 && ld_r == 0u32 && vi_ty(tape, r) == TY_U8 && vi_p4(tape, r) <= lb {
+            let addr_b = vi_u1(tape, r);
+            if vi_op(tape, addr_b) != OP_BYTES_ADDR { return false; }
+            let sb = vi_u1(tape, addr_b);
+            let ib = vi_u2(tape, addr_b);
+            if !vi_is_inv(tape, sb, hdr) { return false; }
+            let ib_ok = ib == i_phi || (wide_i && (vi_op(tape, ib) == OP_U32_LOW || vi_op(tape, ib) == OP_I32_WRAP_I64) && vi_u1(tape, ib) == i_phi);
+            if !ib_ok { return false; }
+            ld_r = r;
+            src_b = sb;
+        } else if op == OP_MEM_STORE && st_r == 0u32 && ld_r != 0u32 {
+            let smf = vi_mem_op_flags(tape, r);
+            if (smf & VI_RAW_STORE_BAD_FLAGS) != 0u32 || (smf & 15u32) != 1u32 { return false; }
+            if vi_u2(tape, r) != ld_r { return false; }
+            let da = vi_u1(tape, r);
+            if p_phi != 0u32 {
+                if da == p_phi {
+                    dst_base = 0u32;
+                } else if vi_op(tape, da) == OP_I64_ADD {
+                    let dl = vi_u1(tape, da); let dr = vi_u2(tape, da);
+                    if dr == p_phi && vi_is_inv(tape, dl, hdr) { dst_base = dl; }
+                    else if dl == p_phi && vi_is_inv(tape, dr, hdr) { dst_base = dr; }
+                    else { return false; }
+                } else { return false; }
+            } else {
+                if vi_op(tape, da) != OP_I64_ADD { return false; }
+                let dl = vi_u1(tape, da); let dr = vi_u2(tape, da);
+                var db = 0u32; var ix = 0u32;
+                if vi_is_inv(tape, dl, hdr) { db = dl; ix = dr; }
+                else if vi_is_inv(tape, dr, hdr) { db = dr; ix = dl; }
+                else { return false; }
+                let ix_ok = if wide_i { ix == i_phi } else {
+                    (vi_op(tape, ix) == OP_I64_EXTEND_I32_U && vi_u1(tape, ix) == i_phi) ||
+                    (vi_op(tape, ix) == OP_U32_PAIR && vi_u1(tape, ix) == i_phi && vi_ceq(tape, vi_u2(tape, ix), 0u64))
+                };
+                if !ix_ok { return false; }
+                dst_base = db;
+            }
+            st_r = r;
+        } else if op == OP_GUARD_NULL {
+            let go = vi_u1(tape, r);
+            if gn_obj != 0u32 && gn_obj != go { return false; }
+            gn_obj = go;
+        } else if op == OP_GUARD_BOUNDS {
+            let gi = vi_u1(tape, r);
+            let gl = vi_u2(tape, r);
+            let gi_ok = gi == i_phi || (wide_i && (vi_op(tape, gi) == OP_U32_LOW || vi_op(tape, gi) == OP_I32_WRAP_I64) && vi_u1(tape, gi) == i_phi);
+            if !gi_ok || vi_op(tape, gl) != OP_BYTES_LEN { return false; }
+            let go = vi_u1(tape, gl);
+            if gb_obj != 0u32 && gb_obj != go { return false; }
+            gb_obj = go;
+        } else if op == OP_BYTES_ADDR || op == OP_BYTES_LEN ||
+            op == OP_I64_ADD || op == OP_I64_EXTEND_I32_U || op == OP_U32_PAIR || op == OP_U32_LOW ||
+            op == OP_I32_WRAP_I64 || op == OP_CONST || op == OP_REBRAND {
+            if vi_p4(tape, r) > lb { return false; }
+        } else {
+            return false;
+        }
+        r = r + 1u32;
+    }
+    if ld_r == 0u32 || st_r == 0u32 || src_b == 0u32 { return false; }
+    if (gn_obj != 0u32 && gn_obj != src_b) || (gb_obj != 0u32 && gb_obj != src_b) { return false; }
+    if p_phi == 0u32 && dst_base == 0u32 { return false; }
+
+    let bflags = (if wide_i { 1u32 } else { 0u32 }) |
+        (if p_phi != 0u32 { 2u32 } else { 0u32 }) |
+        (if dst_base != 0u32 { 4u32 } else { 0u32 });
+    let hinfo: Array<U32> = [hdr, lb, br, body, exit_blk, i_phi, i_upd, lim, 1u32, 0u32];
+    let inv_phis: Array<U32> = [];
+    let streams: Array<U32> = [
+        src_b, 0u32, VI_DB, VI_DB, 0u32, VSTREAM_FLAG_READ | VSTREAM_FLAG_RAW_PTR, ld_r, 0u32
+    ];
+    if dst_base != 0u32 {
+        streams.push(dst_base); streams.push(0u32); streams.push(VI_DB); streams.push(VI_DB);
+        streams.push(0u32); streams.push(VSTREAM_FLAG_WRITE | VSTREAM_FLAG_RAW_PTR); streams.push(st_r); streams.push(0u32);
+    }
+    let invs: Array<U32> = [];
+    let inds: Array<U32> = [i_phi, i_upd, 1u32, 1u32 | ((if wide_i { 3u32 } else { 2u32 }) << 8)];
+    let accs: Array<U32> = [];
+    if p_phi != 0u32 {
+        accs.push(p_phi); accs.push(p_upd); accs.push(VEC_RED_ADD); accs.push(0u32); accs.push(3u32); accs.push(0u32);
+    }
+    let vreg_rows: Array<U32> = [];
+    let nodes: Array<U32> = [VEC_PLAN_IDIOM, bflags, VEC_IDIOM_BYTES_COPY_RAW, 0u32];
+    let empty_ctx: Array<U32> = [];
+    let ctx = VecPlanCtxIt::{ tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; sec_inds: &empty_ctx; cand_accs: &empty_ctx; streams: &streams; invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes; alloc_fns: 0u64; };
+    let meta: Array<U32> = [VPK_IDIOM, VPLAN_FLAG_NEEDS_ALIAS_CHECK, 0u32, target_profile_lanes(prof, 0u32), 0u32, 60u32, 10u32, target_profile_flags(prof)];
     let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
     true
 }

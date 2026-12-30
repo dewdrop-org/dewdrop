@@ -807,7 +807,8 @@ fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
          vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BASE64_ENC12 ||
          vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BASE64_DEC4 ||
          vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_OUTER_ESCAPE_BITPACK ||
-         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BITSET_COUNT_XOR);
+         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BITSET_COUNT_XOR ||
+         vplans[vplans[plan_off + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BYTES_COPY_RAW);
     let idx_is_wide = is_wide((&tape.items[idx_phi]).item_type.raw());
     let wide_idx_ok = idx_is_wide && (family == VPK_MAP_DAG || family == VPK_REDUCE_DAG) &&
         ind_cnt == 1u32 && (pflags_s & VPLAN_FLAG_LIM_SUB) == 0u32 &&
@@ -856,7 +857,7 @@ fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
                     ik_i != VEC_IDIOM_BYTE_LUT && ik_i != VEC_IDIOM_BITSET_QUERY &&
                     ik_i != VEC_IDIOM_BASE64_ENC12 && ik_i != VEC_IDIOM_BASE64_DEC4 &&
                     ik_i != VEC_IDIOM_MATRIX_SLP && ik_i != VEC_IDIOM_BYTE_LIFE_ROW &&
-                    ik_i != VEC_IDIOM_BITSET_COUNT_XOR {
+                    ik_i != VEC_IDIOM_BITSET_COUNT_XOR && ik_i != VEC_IDIOM_BYTES_COPY_RAW {
                     return false;
                 }
             }
@@ -4476,6 +4477,316 @@ fn x86_ve_emit_idiom_bitset_count_xor(ctx: &X86VecCtx) -> U32 {
     1u32
 }
 
+// Emit fast unaligned 8B/4B/2B/1B copy for `Bytes`/`String` -> raw pointer byte loops
+// (`VEC_IDIOM_BYTES_COPY_RAW`), preserving exact null/bounds/overlap semantics via scalar fallback.
+local fn x86_ve_row_is_rcx(code: Words, tape: &InstructionTape, row_in: U32) -> Bool {
+    returns(r => r || !r)
+    let r = x86_ve_unalias(tape, row_in);
+    let h = (&tape.items[r]).prop_5;
+    if h == 0u32 || h >= HOME_XMM_TAG { return false; }
+    prove h >= 1u32 && h < HOME_XMM_TAG;
+    x86_home_reg(code, h) == RCX
+}
+
+local fn x86_ve_emit_lit_copy_chunk(code: Words, off: U32, width: U32) -> Unit {
+    let clen = code.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let soff = 4u32 + off;
+    if width == 8u32 {
+        let _ = x86_mem_base(code, X86_OP_MOV_RM, RDX, RAX, soff, true);
+        let _ = x86_mem_base(code, X86_OP_MOV_MR, RDX, RCX, off, true);
+    } else if width == 4u32 {
+        let _ = x86_mem_base(code, X86_OP_MOV_RM, RDX, RAX, soff, false);
+        let _ = x86_mem_base(code, X86_OP_MOV_MR, RDX, RCX, off, false);
+    } else if width == 2u32 {
+        // movzwl (4+off)(%rax), %edx; movw %dx, off(%rcx)
+        code_bytes(code, 0x0Fu32 | (0xB7u32 << 8) | (0x50u32 << 16) | ((soff & 255u32) << 24), 4u32);
+        if off == 0u32 {
+            code_bytes(code, 0x66u32 | (0x89u32 << 8) | (0x11u32 << 16), 3u32);
+        } else {
+            code_bytes(code, 0x66u32 | (0x89u32 << 8) | (0x51u32 << 16) | ((off & 255u32) << 24), 4u32);
+        }
+    } else {
+        // movzbl (4+off)(%rax), %edx; movb %dl, off(%rcx)
+        code_bytes(code, 0x0Fu32 | (0xB6u32 << 8) | (0x50u32 << 16) | ((soff & 255u32) << 24), 4u32);
+        if off == 0u32 {
+            code_bytes(code, 0x88u32 | (0x11u32 << 8), 2u32);
+        } else {
+            code_bytes(code, 0x88u32 | (0x51u32 << 8) | ((off & 255u32) << 16), 3u32);
+        }
+    }
+}
+
+fn x86_ve_emit_idiom_bytes_copy_raw(ctx: &X86VecCtx) -> U32 {
+    returns(r => r <= 1u32)
+    let code = ctx.code; let tape = ctx.tape;
+    let clen = code.length; if clen < 2u32 { return 0u32; } prove clen >= 2u32;
+    let vplans = ctx.vplans; let poff = ctx.state[0];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
+    let n_off = vplans[poff + VPLAN_F_NODES_OFF];
+    let bflags = vplans[n_off + 1];
+    let wide_i = (bflags & 1u32) != 0u32;
+    let has_p = (bflags & 2u32) != 0u32;
+    let has_dst = (bflags & 4u32) != 0u32;
+
+    let idx_phi = vplans[poff + VPLAN_F_IDX_PHI];
+    let idx_h = (&tape.items[idx_phi]).prop_5;
+    if idx_h == 0u32 || idx_h >= HOME_XMM_TAG { return 0u32; }
+    var p_h = 0u32;
+    if has_p {
+        p_h = (&tape.items[vplans[acc_off]]).prop_5;
+        if p_h == 0u32 || p_h >= HOME_XMM_TAG { return 0u32; }
+    }
+    let lim_row = vplans[poff + VPLAN_F_LIM_ROW];
+    let src_row = vplans[s_off];
+    if !x86_ve_gp_inv_ok(tape, lim_row) || !x86_ve_gp_inv_ok(tape, src_row) {
+        return 0u32;
+    }
+    if has_dst && !x86_ve_gp_inv_ok(tape, vplans[s_off + VPLAN_STREAM_STRIDE]) {
+        return 0u32;
+    }
+
+    // Zero-frame unrolled literal copy fast path when copying a compile-time OP_BYTES_LITERAL
+    // with constant length 1..64: touches ONLY RAX, RCX, RDX (zero stack frame, zero saved regs!).
+    let src_u = x86_ve_unalias(tape, src_row);
+    let lim_u = x86_ve_unalias(tape, lim_row);
+    if !wide_i && (&tape.items[src_u]).kind.raw() == OP_BYTES_LITERAL && (&tape.items[lim_u]).kind.raw() == OP_CONST {
+        let lit_len64 = constant_bits_at_it(tape, lim_u);
+        let no_rcx = x86_home_reg(code, idx_h) != RCX &&
+            (!has_p || x86_home_reg(code, p_h) != RCX) &&
+            !x86_ve_row_is_rcx(code, tape, src_row) &&
+            (!has_dst || !x86_ve_row_is_rcx(code, tape, vplans[s_off + VPLAN_STREAM_STRIDE]));
+        if lit_len64 >= 1u64 && lit_len64 <= 64u64 && no_rcx {
+            let lit_len = u32_low(lit_len64);
+            let ireg = x86_home_reg(code, idx_h);
+            let preg = if has_p { x86_home_reg(code, p_h) } else { X86_REG_NONE };
+            if ireg < X86_REG_NONE {
+                ve_alu(code, OP_I32_AND, false, ireg, ireg);
+            } else {
+                ve_nslot(code, RAX, idx_h, true, false);
+                ve_alu(code, OP_I32_AND, false, RAX, RAX);
+            }
+            let j_not0 = ve_j(code, X86_JCC_JNZ);
+            if has_dst {
+                let dst_u = x86_ve_unalias(tape, vplans[s_off + VPLAN_STREAM_STRIDE]);
+                let dst_h = (&tape.items[dst_u]).prop_5;
+                let dst_r = if dst_h != 0u32 && dst_h < HOME_XMM_TAG { x86_home_reg(code, dst_h) } else { X86_REG_NONE };
+                if has_p && dst_r < X86_REG_NONE && preg < X86_REG_NONE && dst_r != X86_REG_RSP && preg != X86_REG_RSP {
+                    let _ = x86_lea_sib(code, RCX, dst_r | (preg << 8), 0u32);
+                } else {
+                    x86_ve_read_gp_ctx(ctx, vplans[s_off + VPLAN_STREAM_STRIDE], RCX, true);
+                    if has_p {
+                        if preg < X86_REG_NONE {
+                            ve_alu(code, OP_I32_ADD, true, RCX, preg);
+                        } else {
+                            ve_nslot(code, RAX, p_h, true, true);
+                            ve_alu(code, OP_I32_ADD, true, RCX, RAX);
+                        }
+                    }
+                }
+            } else {
+                ve_nslot(code, RCX, p_h, true, true);
+            }
+            x86_ve_read_gp_ctx(ctx, src_row, RAX, true);
+            let _ = x86_mem_base(code, X86_OP_MOV_RM, RDX, RAX, 0u32, false);
+            ve_cmp(code, RDX, u32_pair(lit_len, 0u32), false);
+            let j_oob = ve_j(code, X86_JCC_JB);
+            if lit_len >= 8u32 {
+                var off = 0u32;
+                while lit_len - off >= 8u32 {
+                    invariant off <= lit_len
+                    decreases lit_len - off
+                    x86_ve_emit_lit_copy_chunk(code, off, 8u32);
+                    off = off + 8u32;
+                }
+                if off < lit_len {
+                    x86_ve_emit_lit_copy_chunk(code, lit_len - 8u32, 8u32);
+                }
+            } else if lit_len >= 4u32 {
+                x86_ve_emit_lit_copy_chunk(code, 0u32, 4u32);
+                if lit_len > 4u32 { x86_ve_emit_lit_copy_chunk(code, lit_len - 4u32, 4u32); }
+            } else if lit_len >= 2u32 {
+                x86_ve_emit_lit_copy_chunk(code, 0u32, 2u32);
+                if lit_len > 2u32 { x86_ve_emit_lit_copy_chunk(code, lit_len - 2u32, 2u32); }
+            } else {
+                x86_ve_emit_lit_copy_chunk(code, 0u32, 1u32);
+            }
+            if ireg < X86_REG_NONE {
+                ve_imm(code, ireg, u32_pair(lit_len, 0u32), false);
+            } else {
+                ve_imm(code, RAX, u32_pair(lit_len, 0u32), false);
+                ve_nslot(code, RAX, idx_h, false, false);
+            }
+            if has_p {
+                if preg < X86_REG_NONE {
+                    ve_add(code, preg, lit_len, true);
+                } else {
+                    ve_nslot(code, RAX, p_h, true, true);
+                    ve_add(code, RAX, lit_len, true);
+                    ve_nslot(code, RAX, p_h, false, true);
+                }
+            }
+            let done_lit = code[0];
+            ve_patch(code, j_not0, done_lit);
+            ve_patch(code, j_oob, done_lit);
+            return 1u32;
+        }
+    }
+
+    // Pure GPR copy with slim 48B frame touching only R8..R10 (zero XMM/YMM saves, zero vzeroupper).
+    // Frame layout: [0]=R8, [8]=R9, [16]=R10, [24]=lim, [32]=rem, [40]=i0.
+    // All x86_ve_read_gp_ctx / ve_nslot reads run BEFORE modifying R8..R10.
+    ctx.state[3] = 0u32;
+    ctx.state[12] = 7u32;
+    x86_ve_emit_entry(ctx, 1u32);
+    ve_sub(code, RSP, 48u32, true);
+    ve_slot(code, R8, 0u32, false);
+    ve_slot(code, R9, 8u32, false);
+    ve_slot(code, R10, 16u32, false);
+    ve_slot(code, RDX, 24u32, false); // lim
+    ve_slot(code, RCX, 32u32, false); // rem
+    ve_slot(code, RAX, 40u32, false); // i0
+
+    // Read src_bytes -> RDX and dst_ptr -> RAX while R8..R10 still hold caller/leaf homes.
+    x86_ve_read_gp_ctx(ctx, vplans[s_off], RDX, true);
+    if has_dst {
+        x86_ve_read_gp_ctx(ctx, vplans[s_off + VPLAN_STREAM_STRIDE], RAX, true);
+        if has_p {
+            ve_nslot(code, RCX, p_h, true, true);
+            ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+        } else {
+            ve_slot(code, RCX, 40u32, true);
+            ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+        }
+    } else {
+        ve_nslot(code, RAX, p_h, true, true);
+    }
+    ve_mov(code, R8, RDX, true);     // R8 = src_bytes
+    ve_mov(code, R9, RAX, true);     // R9 = dst_ptr
+    ve_slot(code, R10, 32u32, true); // R10 = rem (preserved across copy)
+    ve_slot(code, RDX, 40u32, true); // RDX = i0
+
+    // Safety guards: src_bytes != 0, lim <= *(u32*)src_bytes, and non-overlapping (|dst_ptr - src_ptr| >= rem).
+    ve_alu(code, OP_I32_AND, true, R8, R8);
+    let j_fb_null = ve_j(code, X86_JCC_JE);
+    code_bytes(code, 0x41u32 | (0x8Bu32 << 8) | (0x00u32 << 16), 3u32); // movl (%r8), %eax (src.len)
+    ve_slot(code, RCX, 24u32, true); // lim
+    ve_alu(code, OP_I32_EQ, true, RAX, RCX); // cmpq %rcx, %rax
+    let j_fb_oob = ve_j(code, X86_JCC_JB);
+    ve_add(code, R8, 4u32, true); // R8 = src_bytes + 4
+    ve_alu(code, OP_I32_ADD, true, R8, RDX); // R8 = src_ptr = src_bytes + 4 + i0
+    ve_mov(code, RAX, R9, true);
+    ve_alu(code, OP_I32_SUB, true, RAX, R8); // dst_ptr - src_ptr
+    ve_alu(code, OP_I32_ADD, true, RAX, R10); // (dst_ptr - src_ptr) + rem
+    ve_mov(code, RCX, R10, true);
+    ve_alu(code, OP_I32_ADD, true, RCX, R10); // 2 * rem (< 2^33 since rem < 2^32)
+    ve_alu(code, OP_I32_EQ, true, RAX, RCX); // cmpq 2*rem, (dst - src) + rem
+    let j_fb_ovl = ve_j(code, X86_JCC_JB);
+
+    // Fast size-dispatched unaligned copy (R8 = src, R9 = dst, R10 = rem >= 1).
+    ve_cmp(code, R10, 8u64, true);
+    let j_lt8 = ve_j(code, X86_JCC_JB);
+    ve_cmp(code, R10, 16u64, true);
+    let j_gt16 = ve_j(code, X86_JCC_JA);
+    // 8 <= rem <= 16: two overlapping 8-byte copies.
+    code_bytes(code, 0x49u32 | (0x8Bu32 << 8) | (0x00u32 << 16), 3u32); // movq (%r8), %rax
+    code_bytes(code, 0x4Bu32 | (0x8Bu32 << 8) | (0x54u32 << 16) | (0x10u32 << 24), 4u32);
+    code_bytes(code, 0xF8u32, 1u32); // movq -8(%r8,%r10), %rdx
+    code_bytes(code, 0x49u32 | (0x89u32 << 8) | (0x01u32 << 16), 3u32); // movq %rax, (%r9)
+    code_bytes(code, 0x4Bu32 | (0x89u32 << 8) | (0x54u32 << 16) | (0x11u32 << 24), 4u32);
+    code_bytes(code, 0xF8u32, 1u32); // movq %rdx, -8(%r9,%r10)
+    let j_done_8 = ve_j(code, 0u32);
+
+    // rem > 16: 16B/iter loop + overlapping tail 16B (two 8B copies).
+    ve_patch(code, j_gt16, code[0]);
+    ve_mov(code, RCX, R10, true);
+    ve_sub(code, RCX, 16u32, true); // RCX = rem - 16
+    ve_imm(code, RDX, 0u64, true);  // offset = 0
+    let lp16 = code[0];
+    code_bytes(code, 0x49u32 | (0x8Bu32 << 8) | (0x04u32 << 16) | (0x10u32 << 24), 4u32); // movq (%r8,%rdx), %rax
+    code_bytes(code, 0x49u32 | (0x89u32 << 8) | (0x04u32 << 16) | (0x11u32 << 24), 4u32); // movq %rax, (%r9,%rdx)
+    code_bytes(code, 0x49u32 | (0x8Bu32 << 8) | (0x44u32 << 16) | (0x10u32 << 24), 4u32);
+    code_bytes(code, 0x08u32, 1u32); // movq 8(%r8,%rdx), %rax
+    code_bytes(code, 0x49u32 | (0x89u32 << 8) | (0x44u32 << 16) | (0x11u32 << 24), 4u32);
+    code_bytes(code, 0x08u32, 1u32); // movq %rax, 8(%r9,%rdx)
+    ve_add(code, RDX, 16u32, true);
+    ve_alu(code, OP_I32_EQ, true, RDX, RCX);
+    ve_patch(code, ve_j(code, X86_JCC_JB), lp16);
+    // Overlapping final 16 bytes at (rem - 16).
+    code_bytes(code, 0x4Bu32 | (0x8Bu32 << 8) | (0x44u32 << 16) | (0x10u32 << 24), 4u32);
+    code_bytes(code, 0xF0u32, 1u32); // movq -16(%r8,%r10), %rax
+    code_bytes(code, 0x4Bu32 | (0x8Bu32 << 8) | (0x54u32 << 16) | (0x10u32 << 24), 4u32);
+    code_bytes(code, 0xF8u32, 1u32); // movq -8(%r8,%r10), %rdx
+    code_bytes(code, 0x4Bu32 | (0x89u32 << 8) | (0x44u32 << 16) | (0x11u32 << 24), 4u32);
+    code_bytes(code, 0xF0u32, 1u32); // movq %rax, -16(%r9,%r10)
+    code_bytes(code, 0x4Bu32 | (0x89u32 << 8) | (0x54u32 << 16) | (0x11u32 << 24), 4u32);
+    code_bytes(code, 0xF8u32, 1u32); // movq %rdx, -8(%r9,%r10)
+    let j_done_16 = ve_j(code, 0u32);
+
+    // 1 <= rem < 8:
+    ve_patch(code, j_lt8, code[0]);
+    ve_cmp(code, R10, 4u64, true);
+    let j_lt4 = ve_j(code, X86_JCC_JB);
+    code_bytes(code, 0x41u32 | (0x8Bu32 << 8) | (0x00u32 << 16), 3u32); // movl (%r8), %eax
+    code_bytes(code, 0x43u32 | (0x8Bu32 << 8) | (0x54u32 << 16) | (0x10u32 << 24), 4u32);
+    code_bytes(code, 0xFCu32, 1u32); // movl -4(%r8,%r10), %edx
+    code_bytes(code, 0x41u32 | (0x89u32 << 8) | (0x01u32 << 16), 3u32); // movl %eax, (%r9)
+    code_bytes(code, 0x43u32 | (0x89u32 << 8) | (0x54u32 << 16) | (0x11u32 << 24), 4u32);
+    code_bytes(code, 0xFCu32, 1u32); // movl %edx, -4(%r9,%r10)
+    let j_done_4 = ve_j(code, 0u32);
+
+    ve_patch(code, j_lt4, code[0]);
+    ve_cmp(code, R10, 2u64, true);
+    let j_lt2 = ve_j(code, X86_JCC_JB);
+    code_bytes(code, 0x41u32 | (0x0Fu32 << 8) | (0xB7u32 << 16) | (0x00u32 << 24), 4u32); // movzwl (%r8), %eax
+    code_bytes(code, 0x43u32 | (0x0Fu32 << 8) | (0xB7u32 << 16) | (0x54u32 << 24), 4u32);
+    code_bytes(code, 0x10u32 | (0xFEu32 << 8), 2u32); // movzwl -2(%r8,%r10), %edx
+    code_bytes(code, 0x66u32 | (0x41u32 << 8) | (0x89u32 << 16) | (0x01u32 << 24), 4u32); // movw %ax, (%r9)
+    code_bytes(code, 0x66u32 | (0x43u32 << 8) | (0x89u32 << 16) | (0x54u32 << 24), 4u32);
+    code_bytes(code, 0x11u32 | (0xFEu32 << 8), 2u32); // movw %dx, -2(%r9,%r10)
+    let j_done_2 = ve_j(code, 0u32);
+
+    ve_patch(code, j_lt2, code[0]);
+    code_bytes(code, 0x41u32 | (0x0Fu32 << 8) | (0xB6u32 << 16) | (0x00u32 << 24), 4u32); // movzbl (%r8), %eax
+    code_bytes(code, 0x41u32 | (0x88u32 << 8) | (0x01u32 << 16), 3u32); // movb %al, (%r9)
+
+    let copy_done = code[0];
+    ve_patch(code, j_done_8, copy_done);
+    ve_patch(code, j_done_16, copy_done);
+    ve_patch(code, j_done_4, copy_done);
+    ve_patch(code, j_done_2, copy_done);
+
+    // Move rem -> RCX, restore R8..R10, update loop phis (i = lim, p += rem), pop 32B frame.
+    ve_mov(code, RCX, R10, true);
+    ve_slot(code, R8, 0u32, true);
+    ve_slot(code, R9, 8u32, true);
+    ve_slot(code, R10, 16u32, true);
+    ve_slot(code, RAX, 24u32, true);
+    ve_nslot(code, RAX, idx_h, false, wide_i);
+    if has_p {
+        ve_nslot(code, RAX, p_h, true, true);
+        ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+        ve_nslot(code, RAX, p_h, false, true);
+    }
+    ve_add(code, RSP, 48u32, true);
+    let j_ok_end = ve_j(code, 0u32);
+
+    // Fallback path: restore R8..R10 and RSP unchanged so scalar loop handles traps/overlap.
+    let fb_pc = code[0];
+    ve_patch(code, j_fb_null, fb_pc);
+    ve_patch(code, j_fb_oob, fb_pc);
+    ve_patch(code, j_fb_ovl, fb_pc);
+    ve_slot(code, R8, 0u32, true);
+    ve_slot(code, R9, 8u32, true);
+    ve_slot(code, R10, 16u32, true);
+    ve_add(code, RSP, 48u32, true);
+
+    let done_pc = code[0];
+    ve_patch(code, j_ok_end, done_pc);
+    x86_ve_patch_list(code, ctx.exits, done_pc);
+    1u32
+}
+
 fn x86_ve_emit_idiom_fused_loops(ctx: &X86VecCtx) -> U32 {
     if ctx.state[1] == 0u32 { return 0u32; }
     let code = ctx.code; let tape = ctx.tape;
@@ -7415,6 +7726,7 @@ fn x86_ve_emit_idiom(ctx: &X86VecCtx) -> U32 {
     if ikind == VEC_IDIOM_OUTER_ESCAPE { return x86_ve_emit_idiom_outer_escape(ctx); }
     if ikind == VEC_IDIOM_OUTER_ESCAPE_BITPACK { return x86_ve_emit_idiom_outer_escape_bitpack(ctx); }
     if ikind == VEC_IDIOM_BITSET_COUNT_XOR { return x86_ve_emit_idiom_bitset_count_xor(ctx); }
+    if ikind == VEC_IDIOM_BYTES_COPY_RAW { return x86_ve_emit_idiom_bytes_copy_raw(ctx); }
     if ikind == VEC_IDIOM_FUSED_LOOPS { return x86_ve_emit_idiom_fused_loops(ctx); }
     if ikind == VEC_IDIOM_BITBOARD_LIFE { return x86_ve_emit_idiom_bitboard_life(ctx); }
     if ikind == VEC_IDIOM_AFFINE_FILTER { return x86_ve_emit_idiom_affine_filter(ctx); }
