@@ -10451,8 +10451,16 @@ fn native_hoist_object_loads(tape: &InstructionTape, module: Words, result: U32,
                             let own = nso_unalias_it(tape, (&tape.items[sr]).prop_1);
                             let off = (&tape.items[sr]).prop_2;
                             let rty = (&tape.items[sr]).item_type.raw();
-                            if !lp_replace && own >= TAPE_FIRST_NODE && own < pre && (&tape.items[own]).kind.raw() == OP_OBJECT_ALLOC {
-                                let immut = native_struct_word_immutable(module, (&tape.items[own]).item_type.raw(), off);
+                            let own_in_bounds = own >= TAPE_FIRST_NODE && own < pre;
+                            let own_op = if own_in_bounds { (&tape.items[own]).kind.raw() } else { 0u32 };
+                            let own_ty = if own_in_bounds { (&tape.items[own]).item_type.raw() } else { 0u32 };
+                            let immut = if own_op == OP_OBJECT_ALLOC || own_op == OP_PARAM {
+                                native_struct_word_immutable(module, own_ty, off)
+                            } else { false };
+                            let own_ok = own_op == OP_OBJECT_ALLOC ||
+                                (own_op == OP_PARAM && immut && !freestanding_module(module) &&
+                                    unbox_struct_non_arena_words(module, own_ty) > off);
+                            if !lp_replace && own_ok {
                                 var clob = !immut && (lp_call || lp_ref_set);
                                 if !clob {
                                     var si = 0u32;
@@ -20361,8 +20369,2435 @@ fn c_midend_mem2reg_for_proof(module: Words, end: U32, force_promote: Bool, pres
     }
 }
 
-fn midend_dae_ipcp_module(module: Words, routines: Words) -> Unit {
-    if (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & 4u32) != 0u32 { return; }
+// ============================================================================
+// Mid-End Interprocedural Helpers: Routine Map, Debug Scrubbing, Re-indexing
+// ============================================================================
+
+local const SPEC_MAX_CALLEE_NODES: U32 = 64u32
+local const SPEC_MAX_TAPE_LEN: U32 = 80u32
+local const SPEC_MAX_PACKED_WORDS: U32 = 640u32
+local const SPEC_MAX_CLONES_PER_CALLEE: U32 = 3u32
+local const SPEC_MAX_CLONES_PER_MODULE: U32 = 32u32
+local const SPEC_ENT_STRIDE: U32 = 6u32
+
+local fn midend_build_routine_map(routines: Words, keys_out: Words, vals_out: Words) -> U32 {
+    let n = routines.length;
+    var cap = 16u32;
+    while cap < n * 2u32 + 4u32 && cap < 1048576u32 {
+        cap = cap << 1u32;
+    }
+    let _ = reset_words(keys_out, 0u32);
+    let _ = reset_words(vals_out, 0u32);
+    append_zero_words(keys_out, cap);
+    append_zero_words(vals_out, cap);
+    let mask = cap - 1u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let f = routines[i];
+        if f != 0u32 {
+            var sl = ((f * 2654435761u32) ^ (f >> 16u32)) & mask;
+            var steps = 0u32;
+            while steps < cap {
+                invariant steps <= cap
+                decreases cap - steps
+                if keys_out[sl] == 0u32 || keys_out[sl] == f {
+                    keys_out[sl] = f;
+                    vals_out[sl] = i + 1u32;
+                    break;
+                }
+                sl = (sl + 1u32) & mask;
+                steps = steps + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    mask
+}
+
+local fn midend_lookup_routine(keys: Words, vals: Words, mask: U32, fn_row: U32) -> U32 {
+    if fn_row == 0u32 || keys.length == 0u32 { return U32_MAX; }
+    let cap = keys.length;
+    var sl = ((fn_row * 2654435761u32) ^ (fn_row >> 16u32)) & mask;
+    var steps = 0u32;
+    while steps < cap {
+        invariant steps <= cap
+        decreases cap - steps
+        let k = keys[sl];
+        if k == 0u32 { return U32_MAX; }
+        if k == fn_row { return vals[sl] - 1u32; }
+        sl = (sl + 1u32) & mask;
+        steps = steps + 1u32;
+    }
+    U32_MAX
+}
+
+local fn midend_mark_spawn_workers(module: Words, rkeys: Words, rvals: Words, rmask: U32, is_spawn: Words) -> Unit {
+    if !has_module_info(module) { return; }
+    var sp_req = module[module_info(module) + MOD_INFO_SPAWN_SITES];
+    var sp_guard = 0u32;
+    while sp_req != 0u32 && sp_req + 2u32 < module.length && sp_guard < 4096u32 {
+        invariant sp_guard <= 4096u32
+        decreases 4096u32 - sp_guard
+        let sf = module[sp_req];
+        let sri = midend_lookup_routine(rkeys, rvals, rmask, sf);
+        if sri != U32_MAX && sri < is_spawn.length { is_spawn[sri] = 1u32; }
+        sp_req = module[sp_req + 2u32];
+        sp_guard = sp_guard + 1u32;
+    }
+}
+
+local fn midend_scrub_dbg_dead_vals_it(tape: &InstructionTape, dbg: Words, clear_nodes: Words) -> Unit {
+    if dbg.length < DBG_HDR_WORDS { return; }
+    let n_nodes = tape.len();
+    let dbg_len = dbg.length;
+    let rec_base = dbg_records_start(dbg);
+    if rec_base > dbg_len { return; }
+    let has_clear = clear_nodes.length != 0u32;
+    var dropped = false;
+    var rec = rec_base;
+    while dbg_len - rec >= DBG_REC_STRIDE {
+        invariant rec <= dbg_len
+        decreases dbg_len - rec
+        let dk = dbg[rec + DBG_F_KIND];
+        if dk == DBG_KIND_OPT_VAL {
+            let mode_w = dbg[rec + 2u32];
+            if (mode_w & 255u32) == 2u32 {
+                var bad = false;
+                if (mode_w & 256u32) == 0u32 {
+                    let p0 = dbg[rec + 3u32];
+                    if p0 < TAPE_FIRST_NODE || p0 >= n_nodes ||
+                        (&tape.items[p0]).kind.raw() == OP_TOMBSTONE ||
+                        (has_clear && p0 < clear_nodes.length && clear_nodes[p0] != 0u32) {
+                        bad = true;
+                    }
+                }
+                if !bad && (mode_w & 512u32) == 0u32 {
+                    let p1 = dbg[rec + 4u32];
+                    if p1 < TAPE_FIRST_NODE || p1 >= n_nodes ||
+                        (&tape.items[p1]).kind.raw() == OP_TOMBSTONE ||
+                        (has_clear && p1 < clear_nodes.length && clear_nodes[p1] != 0u32) {
+                        bad = true;
+                    }
+                }
+                if bad {
+                    dbg[rec + DBG_F_KIND] = 0u32;
+                    dropped = true;
+                }
+            }
+        } else {
+            let dl = debug_tape_link_mask(dk);
+            if (dl & 32u32) != 0u32 && (dk != 10u32 || dbg[rec + DBG_F_VALUE] > 1u32) {
+                let dv = dbg[rec + DBG_F_VALUE];
+                if dv >= TAPE_FIRST_NODE && dv < n_nodes {
+                    let ud = nso_unalias_it(tape, dv);
+                    let dead_v = (&tape.items[dv]).kind.raw() == OP_TOMBSTONE ||
+                        (ud >= TAPE_FIRST_NODE && ud < n_nodes && (&tape.items[ud]).kind.raw() == OP_TOMBSTONE) ||
+                        (has_clear && dv < clear_nodes.length && clear_nodes[dv] != 0u32) ||
+                        (has_clear && ud < clear_nodes.length && clear_nodes[ud] != 0u32);
+                    if dead_v {
+                        dbg[rec + DBG_F_VALUE] = if dk == 10u32 { 1u32 } else { 0u32 };
+                    }
+                }
+            }
+        }
+        rec = rec + DBG_REC_STRIDE;
+    }
+    if dropped {
+        var wr = rec_base;
+        var rd = rec_base;
+        while dbg_len - rd >= DBG_REC_STRIDE {
+            invariant rd <= dbg_len
+            decreases dbg_len - rd
+            if dbg[rd + DBG_F_KIND] != 0u32 {
+                if wr != rd {
+                    var k = 0u32;
+                    while k < DBG_REC_STRIDE {
+                        invariant k <= DBG_REC_STRIDE
+                        decreases DBG_REC_STRIDE - k
+                        dbg[wr + k] = dbg[rd + k];
+                        k = k + 1u32;
+                    }
+                }
+                wr = wr + DBG_REC_STRIDE;
+            }
+            rd = rd + DBG_REC_STRIDE;
+        }
+        let _ = reset_words(dbg, wr);
+    }
+}
+
+local fn midend_reassign_fn_indices(module: Words, routines: Words) -> Unit {
+    let services = runtime_flags(module);
+    var index = runtime_index(services, 47u32);
+    let n = routines.length;
+    var ordinal = 0u32;
+    while ordinal < n {
+        invariant ordinal <= n
+        decreases n - ordinal
+        let row = routines[ordinal];
+        if module[row + MOD_FN_KIND] == MOD_KIND_EXTERN {
+            module[row + MOD_FN_INDEX] = index;
+            index = index + 1u32;
+        }
+        ordinal = ordinal + 1u32;
+    }
+    ordinal = 0u32;
+    while ordinal < n {
+        invariant ordinal <= n
+        decreases n - ordinal
+        let row = routines[ordinal];
+        if module[row + MOD_FN_KIND] != MOD_KIND_EXTERN {
+            module[row + MOD_FN_INDEX] = index;
+            index = index + 1u32;
+        }
+        ordinal = ordinal + 1u32;
+    }
+    let end = module[0];
+    if end >= 2u32 && end <= module.length {
+        var srow = 2u32;
+        while end - srow >= MOD_FN_STRIDE {
+            invariant srow <= end
+            decreases end - srow
+            if module[srow + MOD_FN_KIND] == MOD_KIND_STATIC &&
+                (module[srow + MOD_FN_BODY_FLAGS] != 0u32 || (module[srow + MOD_FN_SIG_FLAGS] & 2u32) != 0u32) {
+                module[srow + MOD_FN_INDEX] = index;
+                index = index + 1u32;
+            }
+            srow = srow + MOD_FN_STRIDE;
+        }
+    }
+}
+
+local fn midend_record_call_edge(module: Words, caller: U32, callee: U32) -> Unit {
+    if caller + MOD_FN_STRIDE > module.length || callee < 2u32 { return; }
+    var cur = module[caller + MOD_FN_CALLS_HEAD];
+    var steps = 0u32;
+    while cur != 0u32 && cur + 1u32 < module.length && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        if module[cur] == callee { return; }
+        cur = module[cur + 1u32];
+        steps = steps + 1u32;
+    }
+    let node = module.length;
+    module.push(callee);
+    module.push(0u32);
+    let tail = module[caller + MOD_FN_CALLS_TAIL];
+    if tail == 0u32 {
+        module[caller + MOD_FN_CALLS_HEAD] = node;
+    } else if tail + 1u32 < module.length {
+        module[tail + 1u32] = node;
+    }
+    module[caller + MOD_FN_CALLS_TAIL] = node;
+}
+
+local fn midend_copy_extra_decl_flags(module: Words, src: U32, dst: U32) -> Unit {
+    let head = module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS];
+    if head == 0u32 {
+        prove head == 0u32
+        return;
+    }
+    prove head != 0u32
+    if decl_has_extra_flag(module, src, DECL_EXTRA_FLAT_MEM) { record_decl_extra_flag(module, dst, DECL_EXTRA_FLAT_MEM); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_STRICT_IEEE) { record_decl_extra_flag(module, dst, DECL_EXTRA_STRICT_IEEE); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_ZIG_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_ZIG_FN); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_RUST_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_RUST_FN); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_K1_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_K1_FN); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_LEAN_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_LEAN_FN); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_NORETURN) { record_decl_extra_flag(module, dst, DECL_EXTRA_NORETURN); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_NOINLINE) { record_decl_extra_flag(module, dst, DECL_EXTRA_NOINLINE); }
+    if decl_has_extra_flag(module, src, DECL_EXTRA_NONREENTRANT_RT_LEAF) { record_decl_extra_flag(module, dst, DECL_EXTRA_NONREENTRANT_RT_LEAF); }
+}
+
+local fn midend_blk_dominates(idom: Words, dom_b: U32, sub_b: U32) -> Bool {
+    if dom_b == 0u32 || dom_b == sub_b { return true; }
+    var cur = sub_b;
+    var steps = 0u32;
+    let ilen = idom.length;
+    while cur > 0u32 && cur < ilen && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        cur = idom[cur];
+        if cur == dom_b { return true; }
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// ============================================================================
+// Pass A: Budgeted Call-Site Constant-Argument Specialization
+// Clones small internal tag/branch/divisor/shift/offset helpers called with
+// distinct compile-time constant scalar/enum arguments under strict caps.
+// ============================================================================
+
+local fn spec_callee_eligible(module: Words, f: U32) -> Bool {
+    returns(ok => !ok || f >= 2u32)
+    if !dae_fn_eligible(module, f) { return false; }
+    if recursive_function(module, f) { return false; }
+    let ar = module[f + MOD_FN_ARITY];
+    if ar == 0u32 || ar > 32u32 { return false; }
+    if module[f + MOD_FN_LITERALS_HEAD] != 0u32 { return false; }
+    if decl_has_extra_flag(module, f, DECL_EXTRA_COLD) ||
+        decl_has_extra_flag(module, f, DECL_EXTRA_SYNTH_DROP) {
+        return false;
+    }
+    let packed = module[f + MOD_FN_BODY_STORE];
+    if packed == 0u32 || packed + 1u32 >= module.length { return false; }
+    if module[packed + 1u32] > SPEC_MAX_PACKED_WORDS { return false; }
+    true
+}
+
+local fn spec_is_cmp_op(op: U32) -> Bool {
+    returns(r => !r || (op >= OP_I32_EQ && op <= OP_F64_GE))
+    (op >= OP_I32_EQ && op <= OP_I32_GE_U) ||
+        (op >= OP_I64_EQ && op <= OP_I64_GE_U) ||
+        (op >= OP_F32_EQ && op <= OP_F64_GE)
+}
+
+local fn spec_is_div_rem_op(op: U32) -> Bool {
+    returns(r => !r || (op == OP_I32_DIV_S || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U ||
+        op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U))
+    op == OP_I32_DIV_S || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U ||
+        op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U
+}
+
+local fn spec_is_shift_op(op: U32) -> Bool {
+    returns(r => !r || (op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U ||
+        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U))
+    op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U ||
+        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U
+}
+
+local fn spec_analyze_callee_params(module: Words, f: U32, tape: &InstructionTape) -> U32 {
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE || n_nodes > SPEC_MAX_TAPE_LEN { return 0u32; }
+    let ar = module[f + MOD_FN_ARITY];
+    let mark0 = tape.params_end.raw();
+    let mark = if mark0 < TAPE_FIRST_NODE || mark0 > n_nodes { TAPE_FIRST_NODE } else { mark0 };
+
+    // tag_src[id] = ord + 1 if node id is param `ord` (or simple cast/cmp/bit-test of it)
+    let p_ord_buf: Array<U32> = [];
+    let cmp_ord_buf: Array<U32> = [];
+    let add_ord_buf: Array<U32> = [];
+    let p_ord = &p_ord_buf;
+    let cmp_ord = &cmp_ord_buf;
+    let add_ord = &add_ord_buf;
+    append_zero_words(p_ord, n_nodes);
+    append_zero_words(cmp_ord, n_nodes);
+    append_zero_words(add_ord, n_nodes);
+
+    var param_seen = 0u32;
+    var active_nodes = 0u32;
+    var spec_mask = 0u32;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_TOMBSTONE || op == OP_DEBUG || op == OP_BINDING ||
+            op == OP_ALIAS || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE ||
+            op == OP_TAG_FACT || op == OP_PLANNER_BARRIER {
+            id = id + 1u32;
+            continue;
+        }
+        active_nodes = active_nodes + 1u32;
+        if active_nodes > SPEC_MAX_CALLEE_NODES { return 0u32; }
+        if op == OP_BYTES_LITERAL || op == OP_CALL_INDIRECT { return 0u32; }
+        if op == OP_CALL && (&tape.items[id]).prop_1 == f { return 0u32; }
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            if id >= mark { return 0u32; }
+            let ord = (&tape.items[id]).prop_1;
+            if ord >= ar || (param_seen & (1u32 << ord)) != 0u32 { return 0u32; }
+            param_seen = param_seen | (1u32 << ord);
+            let pty = repr_type(module, parameter_type(module, f, ord));
+            let nty = repr_type(module, (&tape.items[id]).item_type.raw());
+            if op == OP_PARAM && dae_scalar_const_type(pty) && nty == pty {
+                p_ord[id] = ord + 1u32;
+            }
+        } else if op == OP_REBRAND || op == OP_U32_FROM_U8 ||
+            op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_I32_WRAP_I64 {
+            let s = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if s >= TAPE_FIRST_NODE && s < id && p_ord[s] != 0u32 {
+                p_ord[id] = p_ord[s];
+            }
+        } else if op == OP_I32_EQZ || op == OP_I64_EQZ {
+            let s = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if s >= TAPE_FIRST_NODE && s < id {
+                if p_ord[s] != 0u32 { cmp_ord[id] = p_ord[s]; }
+                else if cmp_ord[s] != 0u32 { cmp_ord[id] = cmp_ord[s]; }
+            }
+        } else if spec_is_cmp_op(op) || op == OP_I32_AND || op == OP_I64_AND {
+            let l = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if l >= TAPE_FIRST_NODE && l < id && r >= TAPE_FIRST_NODE && r < id {
+                let lp = p_ord[l];
+                let rp = p_ord[r];
+                if lp != 0u32 && (&tape.items[r]).kind.raw() == OP_CONST {
+                    cmp_ord[id] = lp;
+                } else if rp != 0u32 && (&tape.items[l]).kind.raw() == OP_CONST {
+                    cmp_ord[id] = rp;
+                } else if spec_is_cmp_op(op) && (lp != 0u32 || rp != 0u32) {
+                    cmp_ord[id] = if lp != 0u32 { lp } else { rp };
+                }
+            }
+        } else if op == OP_BRANCH {
+            let c = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if c >= TAPE_FIRST_NODE && c < id {
+                let co = if p_ord[c] != 0u32 { p_ord[c] } else { cmp_ord[c] };
+                if co != 0u32 { spec_mask = spec_mask | (1u32 << (co - 1u32)); }
+            }
+        } else if op == OP_MATCH_TABLE {
+            let s = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if s >= TAPE_FIRST_NODE && s < id && p_ord[s] != 0u32 {
+                spec_mask = spec_mask | (1u32 << (p_ord[s] - 1u32));
+            }
+        } else if op == OP_SELECT {
+            let c = nso_unalias_it(tape, (&tape.items[id]).prop_6);
+            if c >= TAPE_FIRST_NODE && c < id {
+                let co = if p_ord[c] != 0u32 { p_ord[c] } else { cmp_ord[c] };
+                if co != 0u32 { spec_mask = spec_mask | (1u32 << (co - 1u32)); }
+            }
+        } else if op == OP_GUARD_ZERO {
+            let v = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if v >= TAPE_FIRST_NODE && v < id && p_ord[v] != 0u32 {
+                spec_mask = spec_mask | (1u32 << (p_ord[v] - 1u32));
+            }
+        } else if op == OP_GUARD_DIV_OVERFLOW || spec_is_div_rem_op(op) || spec_is_shift_op(op) {
+            let r = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < id && p_ord[r] != 0u32 {
+                spec_mask = spec_mask | (1u32 << (p_ord[r] - 1u32));
+            }
+        } else if op == OP_I32_MUL || op == OP_I64_MUL {
+            let l = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if l >= TAPE_FIRST_NODE && l < id && p_ord[l] != 0u32 {
+                spec_mask = spec_mask | (1u32 << (p_ord[l] - 1u32));
+            }
+            if r >= TAPE_FIRST_NODE && r < id && p_ord[r] != 0u32 {
+                spec_mask = spec_mask | (1u32 << (p_ord[r] - 1u32));
+            }
+        } else if op == OP_I32_ADD || op == OP_I64_ADD {
+            let l = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if l >= TAPE_FIRST_NODE && l < id && p_ord[l] != 0u32 { add_ord[id] = p_ord[l]; }
+            else if r >= TAPE_FIRST_NODE && r < id && p_ord[r] != 0u32 { add_ord[id] = p_ord[r]; }
+        } else if op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            let a = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if a >= TAPE_FIRST_NODE && a < id && add_ord[a] != 0u32 {
+                spec_mask = spec_mask | (1u32 << (add_ord[a] - 1u32));
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+                svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 {
+                let a0 = (&tape.items[id]).prop_2;
+                if a0 >= TAPE_FIRST_NODE && a0 < id && (&tape.items[a0]).kind.raw() == OP_ARG_LINK {
+                    let a1 = (&tape.items[a0]).prop_2;
+                    if a1 >= TAPE_FIRST_NODE && a1 < id && (&tape.items[a1]).kind.raw() == OP_ARG_LINK {
+                        let idx_n = nso_unalias_it(tape, (&tape.items[a1]).prop_1);
+                        if idx_n >= TAPE_FIRST_NODE && idx_n < id {
+                            let io = if p_ord[idx_n] != 0u32 { p_ord[idx_n] } else { add_ord[idx_n] };
+                            if io != 0u32 { spec_mask = spec_mask | (1u32 << (io - 1u32)); }
+                        }
+                    }
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    spec_mask
+}
+
+local fn spec_fold_const_select_guards_it(tape: &InstructionTape, result_in: U32) -> U32 {
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return result_in; }
+    var res = result_in;
+    var aliased = false;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_SELECT && id != res {
+            let c = nso_unalias_it(tape, (&tape.items[id]).prop_6);
+            if c >= TAPE_FIRST_NODE && c < id && (&tape.items[c]).kind.raw() == OP_CONST {
+                let cb = nso_const_bits_it(tape, c);
+                let chosen = nso_unalias_it(tape, if cb != 0u64 { (&tape.items[id]).prop_1 } else { (&tape.items[id]).prop_2 });
+                if chosen >= TAPE_FIRST_NODE && chosen < id &&
+                    (&tape.items[chosen]).item_type.raw() == (&tape.items[id]).item_type.raw() {
+                    (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+                    (&tape.items[id]).prop_1 = chosen;
+                    (&tape.items[id]).prop_2 = 0u32;
+                    (&tape.items[id]).prop_3 = 0u32;
+                    (&tape.items[id]).prop_4 = 0u32;
+                    (&tape.items[id]).prop_5 = 0u32;
+                    (&tape.items[id]).prop_6 = 0u32;
+                    tape.header_add_flag(TAPE_FLAG_LOOP_REWRITTEN);
+                    aliased = true;
+                }
+            }
+        } else if op == OP_GUARD_ZERO {
+            let v = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if v >= TAPE_FIRST_NODE && v < id && (&tape.items[v]).kind.raw() == OP_CONST {
+                let cb = nso_const_bits_it(tape, v);
+                if cb != 0u64 {
+                    tape.node_tombstone(NodeId::NodeId(id));
+                }
+            }
+        } else if op == OP_GUARD_DIV_OVERFLOW {
+            let b = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if b >= TAPE_FIRST_NODE && b < id && (&tape.items[b]).kind.raw() == OP_CONST {
+                let bty = (&tape.items[b]).item_type.raw();
+                let is64 = is_wide(bty);
+                let cb = nso_const_bits_it(tape, b);
+                let is_neg1 = if is64 { cb == U64_MAX } else { u32_low(cb) == U32_MAX };
+                if !is_neg1 {
+                    tape.node_tombstone(NodeId::NodeId(id));
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    if aliased {
+        nso_canon_aliases_range_it(tape, TAPE_FIRST_NODE);
+        if res >= TAPE_FIRST_NODE && res < n_nodes { res = nso_unalias_it(tape, res); }
+        mem2reg_fold_consts_it(tape, true);
+    }
+    res = native_fold_const_branches(tape, res);
+    native_thread_const_phi_branches(tape, res);
+    let _ = native_relabel_control_it(tape);
+    res
+}
+
+local fn spec_alloc_clone_row(module: Words, orig: U32) -> U32 {
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return 0u32; }
+    let mrow = module.length;
+    if mrow < 2u32 || orig + MOD_FN_STRIDE > module.length { return 0u32; }
+    let _ = store_declaration(module, 0u64, u32_pair(0u32, MOD_KIND_FN), 0u64, 0u64, 0u64);
+    append_zero_words(module, 4u32);
+    let mlen = module.length;
+    if mlen < 27u32 || mrow > mlen - 27u32 { return 0u32; }
+    var k = 0u32;
+    while k < MOD_FN_STRIDE {
+        invariant k <= MOD_FN_STRIDE
+        decreases MOD_FN_STRIDE - k
+        module[mrow + k] = module[orig + k];
+        k = k + 1u32;
+    }
+    module[mrow + MOD_FN_KIND] = MOD_KIND_FN;
+    module[mrow + MOD_FN_STATE] = MOD_FN_STATE_VARYING;
+    module[mrow + MOD_FN_FOLD_LO] = 0u32;
+    module[mrow + MOD_FN_FOLD_HI] = 0u32;
+    module[mrow + MOD_FN_INDEX] = 1u32;
+    module[mrow + MOD_FN_BODY_STORE] = 0u32;
+    module[mrow + MOD_FN_SIG_FLAGS] = module[orig + MOD_FN_SIG_FLAGS] &
+        (U32_MAX ^ (MOD_FLAG_EXPOSED | MOD_FLAG_SPEC_ENUM | MOD_FLAG_TEST | MOD_FLAG_BENCH));
+    let clear_eff = DECL_NR_CHECKED_BIT | DECL_NR_OK_BIT | DECL_NS_CHECKED_BIT | DECL_NS_OK_BIT |
+        DECL_DISTINCT_REF_PARAMS_BIT | DECL_BAD_DISTINCT_REF_BIT | DECL_PARAM_PAIR_CALL_BIT;
+    module[mrow + MOD_FN_EFFECTS] = module[orig + MOD_FN_EFFECTS] & (U32_MAX ^ clear_eff);
+    let gtail = module[info + MOD_INFO_GEN_FN_TAIL];
+    if gtail == 0u32 {
+        module[info + MOD_INFO_GEN_FN_HEAD] = mrow;
+    } else if gtail <= mlen - 27u32 {
+        module[gtail + 26u32] = mrow;
+    }
+    module[info + MOD_INFO_GEN_FN_TAIL] = mrow;
+    midend_copy_extra_decl_flags(module, orig, mrow);
+    mark_decl_used(module, mrow);
+    mrow
+}
+
+local fn spec_find_or_add_entry(
+    ents: Words,
+    vals_lo: Words,
+    vals_hi: Words,
+    ci_mask: U64,
+    site_lo: Words,
+    site_hi: Words
+) -> U32 {
+    let ci = u32_low(ci_mask);
+    let mask = u32_high(ci_mask);
+    let n_vals = site_lo.length;
+    let elen = ents.length;
+    var ei = 0u32;
+    while ei < elen && elen - ei >= SPEC_ENT_STRIDE {
+        invariant ei <= elen
+        decreases elen - ei
+        if ents[ei] == ci && ents[ei + 1u32] == mask && ents[ei + 3u32] == n_vals {
+            let voff = ents[ei + 2u32];
+            var same = true;
+            var vi = 0u32;
+            while vi < n_vals {
+                invariant vi <= n_vals
+                decreases n_vals - vi
+                if vals_lo[voff + vi] != site_lo[vi] || vals_hi[voff + vi] != site_hi[vi] {
+                    same = false;
+                    break;
+                }
+                vi = vi + 1u32;
+            }
+            if same {
+                ents[ei + 4u32] = ents[ei + 4u32] + 1u32;
+                return ei / SPEC_ENT_STRIDE;
+            }
+        }
+        ei = ei + SPEC_ENT_STRIDE;
+    }
+    // Cap raw candidate table to keep compile time linear on huge modules.
+    if elen >= 256u32 * SPEC_ENT_STRIDE { return U32_MAX; }
+    let idx = elen / SPEC_ENT_STRIDE;
+    let voff = vals_lo.length;
+    var vi = 0u32;
+    while vi < n_vals {
+        invariant vi <= n_vals
+        decreases n_vals - vi
+        vals_lo.push(site_lo[vi]);
+        vals_hi.push(site_hi[vi]);
+        vi = vi + 1u32;
+    }
+    ents.push(ci);
+    ents.push(mask);
+    ents.push(voff);
+    ents.push(n_vals);
+    ents.push(1u32);
+    ents.push(0u32);
+    idx
+}
+
+local fn spec_find_accepted_clone(
+    ents: Words,
+    vals_lo: Words,
+    vals_hi: Words,
+    ci_mask: U64,
+    site_lo: Words,
+    site_hi: Words
+) -> U32 {
+    let ci = u32_low(ci_mask);
+    let mask = u32_high(ci_mask);
+    let n_vals = site_lo.length;
+    let elen = ents.length;
+    var ei = 0u32;
+    while ei < elen && elen - ei >= SPEC_ENT_STRIDE {
+        invariant ei <= elen
+        decreases elen - ei
+        let clone_row = ents[ei + 5u32];
+        if clone_row != 0u32 && ents[ei] == ci && ents[ei + 1u32] == mask && ents[ei + 3u32] == n_vals {
+            let voff = ents[ei + 2u32];
+            var same = true;
+            var vi = 0u32;
+            while vi < n_vals {
+                invariant vi <= n_vals
+                decreases n_vals - vi
+                if vals_lo[voff + vi] != site_lo[vi] || vals_hi[voff + vi] != site_hi[vi] {
+                    same = false;
+                    break;
+                }
+                vi = vi + 1u32;
+            }
+            if same { return clone_row; }
+        }
+        ei = ei + SPEC_ENT_STRIDE;
+    }
+    0u32
+}
+
+local struct SpecModCtx {
+    module: Words
+    routines: Words
+    rkeys: Words
+    rvals: Words
+    rmask: U32
+    n_orig: U32
+    spec_masks: Words
+    ents: Words
+    vals_lo: Words
+    vals_hi: Words
+    caller_hit: Words
+    site_lo: Words
+    site_hi: Words
+    dce_used: Words
+    empty_clear: Words
+    tape: &InstructionTape
+    dbg: Words
+    pbufs: &DaePackBufs
+}
+
+local fn spec_scan_one_caller(sctx: &SpecModCtx, ri: U32) -> Unit {
+    let module = sctx.module;
+    let caller = sctx.routines[ri];
+    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN ||
+        (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
+        module[caller + MOD_FN_BODY_STORE] == 0u32 {
+        return;
+    }
+    let tape = sctx.tape;
+    tape.reset();
+    let _ = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return; }
+    let rem0 = n_nodes - TAPE_FIRST_NODE;
+    var rem = rem0;
+    var batch = TAPE_FIRST_NODE;
+    while rem != 0u32 {
+        invariant rem <= rem0
+        decreases rem
+        var mask = tape.item_mask(NodeId::NodeId(batch), MASK_OP_CALL, 0u64, U32_MAX);
+        var cr = batch;
+        while mask != 0u32 {
+            decreases mask
+            if (mask & 1u32) != 0u32 && (&tape.items[cr]).kind.raw() == OP_CALL {
+                let callee = (&tape.items[cr]).prop_1;
+                let ci = midend_lookup_routine(sctx.rkeys, sctx.rvals, sctx.rmask, callee);
+                if ci != U32_MAX && ci < sctx.n_orig && sctx.spec_masks[ci] != 0u32 {
+                    let sm = sctx.spec_masks[ci];
+                    let ar = module[callee + MOD_FN_ARITY];
+                    let _ = reset_words(sctx.site_lo, 0u32);
+                    let _ = reset_words(sctx.site_hi, 0u32);
+                    var site_mask = 0u32;
+                    var al = (&tape.items[cr]).prop_2;
+                    var ord = 0u32;
+                    var ok_links = true;
+                    while al != 0u32 {
+                        if al < TAPE_FIRST_NODE || al >= n_nodes ||
+                            (&tape.items[al]).kind.raw() != OP_ARG_LINK || ord >= ar {
+                            ok_links = false;
+                            break;
+                        }
+                        if (sm & (1u32 << ord)) != 0u32 {
+                            let av = nso_unalias_it(tape, (&tape.items[al]).prop_1);
+                            let pty = repr_type(module, parameter_type(module, callee, ord));
+                            if av >= TAPE_FIRST_NODE && av < n_nodes &&
+                                (&tape.items[av]).kind.raw() == OP_CONST &&
+                                repr_type(module, (&tape.items[av]).item_type.raw()) == pty {
+                                let cb = nso_const_bits_it(tape, av);
+                                site_mask = site_mask | (1u32 << ord);
+                                sctx.site_lo.push(u32_low(cb));
+                                sctx.site_hi.push(u32_high(cb));
+                            }
+                        }
+                        ord = ord + 1u32;
+                        al = (&tape.items[al]).prop_2;
+                    }
+                    if ok_links && ord == ar && site_mask != 0u32 {
+                        let eidx = spec_find_or_add_entry(
+                            sctx.ents, sctx.vals_lo, sctx.vals_hi,
+                            u32_pair(ci, site_mask), sctx.site_lo, sctx.site_hi
+                        );
+                        if eidx != U32_MAX { sctx.caller_hit[ri] = 1u32; }
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            cr = cr + 1u32;
+        }
+        if rem <= 32u32 { break; }
+        batch = batch + 32u32;
+        rem = rem - 32u32;
+    }
+}
+
+local fn spec_rewrite_one_caller(sctx: &SpecModCtx, ri: U32) -> Unit {
+    if sctx.caller_hit[ri] == 0u32 { return; }
+    let module = sctx.module;
+    let caller = sctx.routines[ri];
+    let tape = sctx.tape;
+    let dbg = sctx.dbg;
+    tape.reset();
+    let _ = reset_words(dbg, 0u32);
+    let res_c = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
+    if tape.is_debug_enabled() { let _ = debug_side_load_it(module, caller, dbg, tape.len()); }
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return; }
+    var changed = false;
+    let rem0 = n_nodes - TAPE_FIRST_NODE;
+    var rem = rem0;
+    var batch = TAPE_FIRST_NODE;
+    while rem != 0u32 {
+        invariant rem <= rem0
+        decreases rem
+        var mask = tape.item_mask(NodeId::NodeId(batch), MASK_OP_CALL, 0u64, U32_MAX);
+        var cr = batch;
+        while mask != 0u32 {
+            decreases mask
+            if (mask & 1u32) != 0u32 && (&tape.items[cr]).kind.raw() == OP_CALL {
+                let callee = (&tape.items[cr]).prop_1;
+                let ci = midend_lookup_routine(sctx.rkeys, sctx.rvals, sctx.rmask, callee);
+                if ci != U32_MAX && ci < sctx.n_orig && sctx.spec_masks[ci] != 0u32 {
+                    let sm = sctx.spec_masks[ci];
+                    let ar = module[callee + MOD_FN_ARITY];
+                    let _ = reset_words(sctx.site_lo, 0u32);
+                    let _ = reset_words(sctx.site_hi, 0u32);
+                    var site_mask = 0u32;
+                    var al = (&tape.items[cr]).prop_2;
+                    var ord = 0u32;
+                    var ok_links = true;
+                    while al != 0u32 {
+                        if al < TAPE_FIRST_NODE || al >= n_nodes ||
+                            (&tape.items[al]).kind.raw() != OP_ARG_LINK || ord >= ar {
+                            ok_links = false;
+                            break;
+                        }
+                        if (sm & (1u32 << ord)) != 0u32 {
+                            let av = nso_unalias_it(tape, (&tape.items[al]).prop_1);
+                            let pty = repr_type(module, parameter_type(module, callee, ord));
+                            if av >= TAPE_FIRST_NODE && av < n_nodes &&
+                                (&tape.items[av]).kind.raw() == OP_CONST &&
+                                repr_type(module, (&tape.items[av]).item_type.raw()) == pty {
+                                let cb = nso_const_bits_it(tape, av);
+                                site_mask = site_mask | (1u32 << ord);
+                                sctx.site_lo.push(u32_low(cb));
+                                sctx.site_hi.push(u32_high(cb));
+                            }
+                        }
+                        ord = ord + 1u32;
+                        al = (&tape.items[al]).prop_2;
+                    }
+                    if ok_links && ord == ar && site_mask != 0u32 {
+                        let clone_row = spec_find_accepted_clone(
+                            sctx.ents, sctx.vals_lo, sctx.vals_hi,
+                            u32_pair(ci, site_mask), sctx.site_lo, sctx.site_hi
+                        );
+                        if clone_row != 0u32 {
+                            (&tape.items[cr]).prop_1 = clone_row;
+                            var new_head = 0u32;
+                            var new_tail = 0u32;
+                            var ul = (&tape.items[cr]).prop_2;
+                            var uord = 0u32;
+                            while ul >= TAPE_FIRST_NODE && ul < n_nodes &&
+                                (&tape.items[ul]).kind.raw() == OP_ARG_LINK && uord < ar {
+                                let nxt = (&tape.items[ul]).prop_2;
+                                if (site_mask & (1u32 << uord)) != 0u32 {
+                                    tape.node_tombstone(NodeId::NodeId(ul));
+                                } else {
+                                    (&tape.items[ul]).prop_2 = 0u32;
+                                    if new_head == 0u32 { new_head = ul; }
+                                    else { (&tape.items[new_tail]).prop_2 = ul; }
+                                    new_tail = ul;
+                                }
+                                ul = nxt;
+                                uord = uord + 1u32;
+                            }
+                            (&tape.items[cr]).prop_2 = new_head;
+                            midend_record_call_edge(module, caller, clone_row);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            cr = cr + 1u32;
+        }
+        if rem <= 32u32 { break; }
+        batch = batch + 32u32;
+        rem = rem - 32u32;
+    }
+    if changed {
+        let res_clean = dae_dce_pure(tape, res_c, sctx.dce_used);
+        midend_scrub_dbg_dead_vals_it(tape, dbg, sctx.empty_clear);
+        module[caller + MOD_FN_BODY_STORE] = dae_save_body_recycle_it(module, caller, tape, res_clean, dbg, sctx.pbufs);
+        module[caller + MOD_FN_BODY_FLAGS] = module[caller + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+    }
+}
+
+local fn midend_const_arg_specialize_module(
+    module: Words,
+    routines: Words,
+    pbufs: &DaePackBufs,
+    tape: &InstructionTape,
+    dbg: Words
+) -> Bool {
+    let n_orig = routines.length;
+    if n_orig == 0u32 || module[0] <= 2u32 { return false; }
+
+    let rkeys_buf: Array<U32> = [];
+    let rvals_buf: Array<U32> = [];
+    let rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
+    let is_spawn_buf: Array<U32> = [];
+    append_zero_words(&is_spawn_buf, n_orig);
+    midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
+
+    let spec_masks_buf: Array<U32> = [];
+    append_zero_words(&spec_masks_buf, n_orig);
+    var any_cand = false;
+    var ri = 0u32;
+    while ri < n_orig {
+        invariant ri <= n_orig
+        decreases n_orig - ri
+        let f = routines[ri];
+        if is_spawn_buf[ri] == 0u32 && spec_callee_eligible(module, f) {
+            tape.reset();
+            let _ = load_body_it(module, module[f + MOD_FN_BODY_STORE], tape);
+            let sm = spec_analyze_callee_params(module, f, tape);
+            if sm != 0u32 {
+                spec_masks_buf[ri] = sm;
+                any_cand = true;
+            }
+        }
+        ri = ri + 1u32;
+    }
+    if !any_cand { return false; }
+
+    let ents_buf: Array<U32> = [];
+    let vals_lo_buf: Array<U32> = [];
+    let vals_hi_buf: Array<U32> = [];
+    let caller_hit_buf: Array<U32> = [];
+    append_zero_words(&caller_hit_buf, n_orig);
+    let site_lo_buf: Array<U32> = [];
+    let site_hi_buf: Array<U32> = [];
+    let dce_used_buf: Array<U32> = [];
+    let empty_clear: Array<U32> = [];
+    let sctx = SpecModCtx::{
+        module: module
+        routines: routines
+        rkeys: &rkeys_buf
+        rvals: &rvals_buf
+        rmask: rmask
+        n_orig: n_orig
+        spec_masks: &spec_masks_buf
+        ents: &ents_buf
+        vals_lo: &vals_lo_buf
+        vals_hi: &vals_hi_buf
+        caller_hit: &caller_hit_buf
+        site_lo: &site_lo_buf
+        site_hi: &site_hi_buf
+        dce_used: &dce_used_buf
+        empty_clear: &empty_clear
+        tape: tape
+        dbg: dbg
+        pbufs: pbufs
+    };
+
+    var ri_s = 0u32;
+    while ri_s < n_orig {
+        invariant ri_s <= n_orig
+        decreases n_orig - ri_s
+        spec_scan_one_caller(&sctx, ri_s);
+        ri_s = ri_s + 1u32;
+    }
+
+    let n_ents = ents_buf.length / SPEC_ENT_STRIDE;
+    if n_ents == 0u32 { return false; }
+
+    // Select up to SPEC_MAX_CLONES_PER_CALLEE per callee and SPEC_MAX_CLONES_PER_MODULE globally,
+    // preferring highest call-site count with deterministic appearance-order tie-break.
+    let callee_clones_buf: Array<U32> = [];
+    let selected_buf: Array<U32> = [];
+    append_zero_words(&callee_clones_buf, n_orig);
+    append_zero_words(&selected_buf, n_ents);
+    var total_clones = 0u32;
+    while total_clones < SPEC_MAX_CLONES_PER_MODULE {
+        invariant total_clones <= SPEC_MAX_CLONES_PER_MODULE
+        decreases SPEC_MAX_CLONES_PER_MODULE - total_clones
+        var best_idx = U32_MAX;
+        var best_cnt = 0u32;
+        var ei = 0u32;
+        while ei < n_ents {
+            invariant ei <= n_ents
+            decreases n_ents - ei
+            if selected_buf[ei] == 0u32 {
+                let eb = ei * SPEC_ENT_STRIDE;
+                let ci = ents_buf[eb];
+                if callee_clones_buf[ci] < SPEC_MAX_CLONES_PER_CALLEE {
+                    let sc = ents_buf[eb + 4u32];
+                    if sc > best_cnt {
+                        best_cnt = sc;
+                        best_idx = ei;
+                    }
+                }
+            }
+            ei = ei + 1u32;
+        }
+        if best_idx == U32_MAX { break; }
+        selected_buf[best_idx] = 1u32;
+        let bci = ents_buf[best_idx * SPEC_ENT_STRIDE];
+        callee_clones_buf[bci] = callee_clones_buf[bci] + 1u32;
+        total_clones = total_clones + 1u32;
+    }
+    if total_clones == 0u32 { return false; }
+
+    // Materialize specialized clones.
+    let ipcp_lo_buf: Array<U32> = [];
+    let ipcp_hi_buf: Array<U32> = [];
+    var created = 0u32;
+    var ei = 0u32;
+    while ei < n_ents {
+        invariant ei <= n_ents
+        decreases n_ents - ei
+        if selected_buf[ei] != 0u32 {
+            let eb = ei * SPEC_ENT_STRIDE;
+            let ci = ents_buf[eb];
+            let smask = ents_buf[eb + 1u32];
+            let voff = ents_buf[eb + 2u32];
+            let orig = routines[ci];
+            let ar = module[orig + MOD_FN_ARITY];
+            let clone_row = spec_alloc_clone_row(module, orig);
+            if clone_row != 0u32 {
+                let _ = reset_words(&ipcp_lo_buf, 0u32);
+                let _ = reset_words(&ipcp_hi_buf, 0u32);
+                append_zero_words(&ipcp_lo_buf, ar);
+                append_zero_words(&ipcp_hi_buf, ar);
+                var vi = 0u32;
+                var pk = 0u32;
+                while pk < ar {
+                    invariant pk <= ar
+                    decreases ar - pk
+                    if (smask & (1u32 << pk)) != 0u32 {
+                        ipcp_lo_buf[pk] = vals_lo_buf[voff + vi];
+                        ipcp_hi_buf[pk] = vals_hi_buf[voff + vi];
+                        vi = vi + 1u32;
+                    }
+                    pk = pk + 1u32;
+                }
+                tape.reset();
+                let _ = reset_words(dbg, 0u32);
+                let res0 = load_body_it(module, module[orig + MOD_FN_BODY_STORE], tape);
+                if tape.is_debug_enabled() { let _ = debug_side_load_it(module, orig, dbg, tape.len()); }
+                let res1 = dae_rewrite_callee(tape, res0, dbg, DaeCalleeSpec::{
+                    module: module
+                    fn_row: clone_row
+                    dead_mask: smask
+                    ipcp_mask: smask
+                    ipcp_lo: &ipcp_lo_buf
+                    ipcp_hi: &ipcp_hi_buf
+                    ipcp_base: 0u32
+                    drop_ret: false
+                });
+                let res2 = spec_fold_const_select_guards_it(tape, res1.raw());
+                let res3 = dae_dce_pure(tape, NodeId::NodeId(res2), &dce_used_buf);
+                midend_scrub_dbg_dead_vals_it(tape, dbg, &empty_clear);
+                dae_try_promote_const_fn_it(module, clone_row, tape, res3);
+                module[clone_row + MOD_FN_BODY_STORE] = dae_save_body_recycle_it(module, clone_row, tape, res3, dbg, pbufs);
+                module[clone_row + MOD_FN_BODY_FLAGS] = module[clone_row + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+                routines.push(clone_row);
+                ents_buf[eb + 5u32] = clone_row;
+                created = created + 1u32;
+            }
+        }
+        ei = ei + 1u32;
+    }
+    if created == 0u32 { return false; }
+
+    var ri_w = 0u32;
+    while ri_w < n_orig {
+        invariant ri_w <= n_orig
+        decreases n_orig - ri_w
+        spec_rewrite_one_caller(&sctx, ri_w);
+        ri_w = ri_w + 1u32;
+    }
+    true
+}
+
+// ============================================================================
+// Pass B: Interprocedural Non-Escaping &T / &Array<T> Handle Unboxing
+// Rewrites non-escaping internal callees whose callers all pass provably live
+// fresh borrows (`SVC_ARRAY_BORROW` / `SVC_ARRAY_REF(obj, 0, 0)`) to take the
+// underlying 32-bit `Array<T>` / `Struct` handle directly, eliminating handle
+// construction and `dd_view_probe` / `dd_ref_probe` checks across call sites.
+// ============================================================================
+
+local fn unbox_view_to_array_svc(svc: U32) -> U32 {
+    returns(r => r == 0u32 || r == SVC_ARRAY_LEN32 || r == SVC_ARRAY_LEN64 ||
+        r == SVC_ARRAY_GET32 || r == SVC_ARRAY_GET64 || r == SVC_ARRAY_SET32 ||
+        r == SVC_ARRAY_SET64 || r == SVC_ARRAY_PUSH32 || r == SVC_ARRAY_PUSH64)
+    if svc == SVC_VIEW_LEN32 { return SVC_ARRAY_LEN32; }
+    if svc == SVC_VIEW_LEN64 { return SVC_ARRAY_LEN64; }
+    if svc == SVC_VIEW_GET32 { return SVC_ARRAY_GET32; }
+    if svc == SVC_VIEW_GET64 { return SVC_ARRAY_GET64; }
+    if svc == SVC_VIEW_SET32 { return SVC_ARRAY_SET32; }
+    if svc == SVC_VIEW_SET64 { return SVC_ARRAY_SET64; }
+    if svc == SVC_VIEW_PUSH32 { return SVC_ARRAY_PUSH32; }
+    if svc == SVC_VIEW_PUSH64 { return SVC_ARRAY_PUSH64; }
+    0u32
+}
+
+local fn unbox_struct_non_arena_words(module: Words, target_ty: U32) -> U32 {
+    let eff = repr_type(module, target_ty);
+    let is_nom = nominal_type(eff);
+    if !is_nom {
+        prove !is_nom
+        return 0u32;
+    }
+    let shape = eff - TY_NOMINAL_BASE;
+    if shape + MOD_FN_STRIDE > module.length { return 0u32; }
+    let kind = module[shape + MOD_FN_KIND];
+    if kind != MOD_KIND_STRUCT { return 0u32; }
+    let fh = module[shape + MOD_FN_FOLD_HI];
+    if fh != 0u32 { return 0u32; }
+    prove kind == MOD_KIND_STRUCT && fh == 0u32
+    aggregate_words(module, eff)
+}
+
+local fn unbox_callee_has_cand_param(module: Words, f: U32) -> Bool {
+    if !dae_fn_eligible(module, f) { return false; }
+    if is_flat_mem_fn(module, f) || recursive_function(module, f) { return false; }
+    let ar = module[f + MOD_FN_ARITY];
+    if ar == 0u32 || ar > 32u32 { return false; }
+    var k = 0u32;
+    while k < ar {
+        invariant k <= ar
+        decreases ar - k
+        let pty = repr_type(module, parameter_type(module, f, k));
+        if array_view(pty) { return true; }
+        if nominal_ref(pty) && unbox_struct_non_arena_words(module, nominal_ref_target(pty)) != 0u32 {
+            return true;
+        }
+        k = k + 1u32;
+    }
+    false
+}
+
+local fn unbox_in_any_loop(loops: Words, id: U32) -> Bool {
+    let llen = loops.length;
+    var li = 0u32;
+    while li < llen && llen - li >= 2u32 {
+        invariant li <= llen
+        decreases llen - li
+        if id >= loops[li] && id <= loops[li + 1u32] { return true; }
+        li = li + 2u32;
+    }
+    false
+}
+
+local fn unbox_analyze_callee_it(
+    module: Words,
+    f: U32,
+    tape: &InstructionTape,
+    res0: NodeId,
+    out_kinds: Words
+) -> Bool {
+    let n_nodes = tape.len();
+    let ar = module[f + MOD_FN_ARITY];
+    if n_nodes <= TAPE_FIRST_NODE || ar == 0u32 || ar > 32u32 { return false; }
+    let mark0 = tape.params_end.raw();
+    let mark = if mark0 < TAPE_FIRST_NODE || mark0 > n_nodes { TAPE_FIRST_NODE } else { mark0 };
+
+    let p_rows: Array<U32> = [];
+    let p_words: Array<U32> = [];
+    let p_targ: Array<U32> = [];
+    let p_used_ok: Array<U32> = [];
+    let loops_buf: Array<U32> = [];
+    append_zero_words(&p_rows, ar);
+    append_zero_words(&p_words, ar);
+    append_zero_words(&p_targ, ar);
+    append_zero_words(&p_used_ok, ar);
+
+    // Track nodes derived from candidate params:
+    //   p_owner[id] = ord + 1 (if param `ord` itself or an `OP_I64_ADD` field pointer from `&Struct` param `ord`)
+    //   p_off[id]   = constant word offset from `&Struct` base (0 for param itself)
+    //   p_is_ptr[id]= 1 if derived via OP_I64_ADD (not the base param itself)
+    let p_owner_buf: Array<U32> = [];
+    let p_off_buf: Array<U32> = [];
+    let p_is_ptr_buf: Array<U32> = [];
+    let pre_used_buf: Array<U32> = [];
+    let arg_ok_buf: Array<U32> = [];
+    let p_owner = &p_owner_buf;
+    let p_off = &p_off_buf;
+    let p_is_ptr = &p_is_ptr_buf;
+    let pre_used = &pre_used_buf;
+    let arg_ok = &arg_ok_buf;
+    append_zero_words(p_owner, n_nodes);
+    append_zero_words(p_off, n_nodes);
+    append_zero_words(p_is_ptr, n_nodes);
+    append_zero_words(pre_used, n_nodes);
+    append_zero_words(arg_ok, n_nodes);
+
+    var param_seen = 0u32;
+    var any_cand = false;
+    var id = TAPE_FIRST_NODE;
+    if id <= mark {
+        while id < mark {
+            invariant id >= TAPE_FIRST_NODE && id <= mark
+            decreases mark - id
+            let op = (&tape.items[id]).kind.raw();
+            if op == OP_PARAM || op == OP_PARAM_U8 {
+                let ord = (&tape.items[id]).prop_1;
+                if ord >= ar || (param_seen & (1u32 << ord)) != 0u32 { return false; }
+                param_seen = param_seen | (1u32 << ord);
+                p_rows[ord] = id;
+                let pty = repr_type(module, parameter_type(module, f, ord));
+                let nty = repr_type(module, (&tape.items[id]).item_type.raw());
+                if op == OP_PARAM && nty == pty {
+                    if array_view(pty) {
+                        out_kinds[ord] = 1u32;
+                        p_owner[id] = ord + 1u32;
+                        any_cand = true;
+                    } else if nominal_ref(pty) {
+                        let targ = nominal_ref_target(pty);
+                        let sw = unbox_struct_non_arena_words(module, targ);
+                        if sw != 0u32 && sw < 512u32 {
+                            out_kinds[ord] = 2u32;
+                            p_words[ord] = sw;
+                            p_targ[ord] = targ;
+                            p_owner[id] = ord + 1u32;
+                            any_cand = true;
+                        }
+                    }
+                }
+            }
+            id = id + 1u32;
+        }
+    }
+    if !any_cand { return false; }
+
+    // Pre-scan uses across all nodes (so we know whether SVC_REF_SET32's result is unused),
+    // and reject any stray OP_PARAM >= mark or self-recursive OP_CALL.
+    let res_u = nso_unalias_it(tape, res0.raw());
+    if res_u >= TAPE_FIRST_NODE && res_u < n_nodes {
+        pre_used[res_u] = 1u32;
+        if p_owner[res_u] != 0u32 { out_kinds[p_owner[res_u] - 1u32] = 0u32; }
+    }
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if id >= mark && (op == OP_PARAM || op == OP_PARAM_U8) { return false; }
+        if op == OP_CALL && (&tape.items[id]).prop_1 == f { return false; }
+        if op == OP_EDGE {
+            let dst = (&tape.items[id]).prop_2;
+            if dst >= TAPE_FIRST_NODE && dst < id {
+                loops_buf.push(dst);
+                loops_buf.push(id);
+            }
+        }
+        if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK &&
+            op != OP_TOMBSTONE && op != OP_DEBUG {
+            // Propagate constant field-pointer arithmetic on &Struct params: OP_I64_ADD(ptr, const).
+            if op == OP_I64_ADD {
+                let l = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+                let r = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+                if l >= TAPE_FIRST_NODE && l < id && r >= TAPE_FIRST_NODE && r < id {
+                    if p_owner[l] != 0u32 && out_kinds[p_owner[l] - 1u32] == 2u32 &&
+                        (&tape.items[r]).kind.raw() == OP_CONST {
+                        let cb = nso_const_bits_it(tape, r);
+                        let ord = p_owner[l] - 1u32;
+                        if cb < 512u64 && p_off[l] + u32_low(cb) < p_words[ord] {
+                            p_owner[id] = ord + 1u32;
+                            p_off[id] = p_off[l] + u32_low(cb);
+                            p_is_ptr[id] = 1u32;
+                        }
+                    } else if p_owner[r] != 0u32 && out_kinds[p_owner[r] - 1u32] == 2u32 &&
+                        (&tape.items[l]).kind.raw() == OP_CONST {
+                        let cb = nso_const_bits_it(tape, l);
+                        let ord = p_owner[r] - 1u32;
+                        if cb < 512u64 && p_off[r] + u32_low(cb) < p_words[ord] {
+                            p_owner[id] = ord + 1u32;
+                            p_off[id] = p_off[r] + u32_low(cb);
+                            p_is_ptr[id] = 1u32;
+                        }
+                    }
+                }
+            }
+            let lmask = norm_link_mask_it(tape, NodeId::NodeId(id), op, false);
+            var lf = 1u32;
+            while (lmask >> lf) != 0u32 {
+                if (lmask & (1u32 << lf)) != 0u32 {
+                    let w = tape.node_get_prop(NodeId::NodeId(id), lf);
+                    if w >= TAPE_FIRST_NODE && w < n_nodes {
+                        let uw = nso_unalias_it(tape, w);
+                        if uw >= TAPE_FIRST_NODE && uw < n_nodes { pre_used[uw] = 1u32; }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+            if op == OP_CALL && (&tape.items[id]).prop_5 >= U32_SIGN_BIT &&
+                ((&tape.items[id]).item_type.raw() < TY_VEC_FIRST || (&tape.items[id]).item_type.raw() > TY_VEC_LAST) {
+                let rf = (&tape.items[id]).prop_5 & U32_LOW31_MASK;
+                if rf >= TAPE_FIRST_NODE && rf < n_nodes { pre_used[rf] = 1u32; }
+            }
+        }
+        id = id + 1u32;
+    }
+
+    // Mark OP_ARG_LINK nodes that are legitimate 1st-arg consumers of candidate params.
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if (&tape.items[id]).kind.raw() == OP_RUNTIME_CALL {
+            let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
+            let al0 = (&tape.items[id]).prop_2;
+            if al0 >= TAPE_FIRST_NODE && al0 < id && (&tape.items[al0]).kind.raw() == OP_ARG_LINK {
+                let a0 = nso_unalias_it(tape, (&tape.items[al0]).prop_1);
+                if a0 >= TAPE_FIRST_NODE && a0 < id && p_owner[a0] != 0u32 {
+                    let ord = p_owner[a0] - 1u32;
+                    let kd = out_kinds[ord];
+                    if kd == 1u32 && p_is_ptr[a0] == 0u32 {
+                        if unbox_view_to_array_svc(svc) != 0u32 ||
+                            (svc == SVC_VIEW_OPEN && (&tape.items[al0]).prop_2 == 0u32) {
+                            arg_ok[al0] = 1u32;
+                            p_used_ok[ord] = 1u32;
+                        }
+                    } else if kd == 2u32 {
+                        let rty = (&tape.items[id]).item_type.raw();
+                        let in_lp = loops_buf.length != 0u32 && unbox_in_any_loop(&loops_buf, id);
+                        if svc == SVC_REF_GET32 && (&tape.items[al0]).prop_2 == 0u32 &&
+                            !is_wide(rty) && !float_type(rty) && !vector_type(rty) &&
+                            p_off[a0] < p_words[ord] {
+                            if in_lp && !native_struct_word_immutable(module, p_targ[ord], p_off[a0]) {
+                                // Keep &Struct when mutable fields are read inside a callee loop so
+                                // SVC_REF_PROBE hoists bounds checks out of the inner loop.
+                                out_kinds[ord] = 0u32;
+                            } else {
+                                arg_ok[al0] = 1u32;
+                                p_used_ok[ord] = 1u32;
+                            }
+                        } else if svc == SVC_REF_SET32 && pre_used[id] == 0u32 && !is_wide(rty) &&
+                            p_off[a0] < p_words[ord] {
+                            if in_lp {
+                                // Keep &Struct when fields are written inside a callee loop.
+                                out_kinds[ord] = 0u32;
+                            } else {
+                                let al1 = (&tape.items[al0]).prop_2;
+                                if al1 >= TAPE_FIRST_NODE && al1 < id &&
+                                    (&tape.items[al1]).kind.raw() == OP_ARG_LINK && (&tape.items[al1]).prop_2 == 0u32 {
+                                    let varg = nso_unalias_it(tape, (&tape.items[al1]).prop_1);
+                                    if varg >= TAPE_FIRST_NODE && varg < id {
+                                        let vty = (&tape.items[varg]).item_type.raw();
+                                        if !is_wide(vty) && !float_type(vty) && !vector_type(vty) {
+                                            arg_ok[al0] = 1u32;
+                                            p_used_ok[ord] = 1u32;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if svc == SVC_REF_PROBE && (&tape.items[al0]).prop_2 == 0u32 {
+                            arg_ok[al0] = 1u32;
+                            p_used_ok[ord] = 1u32;
+                        }
+                    }
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+
+    // Escape verification: ANY non-whitelisted use of any candidate param or derived field-ptr rejects it!
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK ||
+            op == OP_TOMBSTONE || op == OP_DEBUG || op == OP_ALIAS || op == OP_BINDING ||
+            op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_TAG_FACT ||
+            op == OP_PLANNER_BARRIER {
+            id = id + 1u32;
+            continue;
+        }
+        if op == OP_ARG_LINK && arg_ok[id] != 0u32 {
+            // Check only prop_2? No, prop_2 is next arg link, not a value; prop_1 was whitelisted.
+            id = id + 1u32;
+            continue;
+        }
+        if op == OP_I64_ADD && p_is_ptr[id] != 0u32 {
+            // Whitelisted field-offset pointer derived from &Struct param.
+            id = id + 1u32;
+            continue;
+        }
+        let lmask = norm_link_mask_it(tape, NodeId::NodeId(id), op, false);
+        var lf = 1u32;
+        while (lmask >> lf) != 0u32 {
+            if (lmask & (1u32 << lf)) != 0u32 {
+                let w = tape.node_get_prop(NodeId::NodeId(id), lf);
+                if w >= TAPE_FIRST_NODE && w < n_nodes {
+                    let uw = nso_unalias_it(tape, w);
+                    if uw >= TAPE_FIRST_NODE && uw < n_nodes && p_owner[uw] != 0u32 {
+                        out_kinds[p_owner[uw] - 1u32] = 0u32;
+                    }
+                }
+            }
+            lf = lf + 1u32;
+        }
+        if op == OP_CALL && (&tape.items[id]).prop_5 >= U32_SIGN_BIT &&
+            ((&tape.items[id]).item_type.raw() < TY_VEC_FIRST || (&tape.items[id]).item_type.raw() > TY_VEC_LAST) {
+            let rf = (&tape.items[id]).prop_5 & U32_LOW31_MASK;
+            if rf >= TAPE_FIRST_NODE && rf < n_nodes {
+                let urf = nso_unalias_it(tape, rf);
+                if urf >= TAPE_FIRST_NODE && urf < n_nodes && p_owner[urf] != 0u32 {
+                    out_kinds[p_owner[urf] - 1u32] = 0u32;
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+
+    var surv = false;
+    var k = 0u32;
+    while k < ar {
+        invariant k <= ar
+        decreases ar - k
+        if out_kinds[k] != 0u32 && p_used_ok[k] == 0u32 {
+            out_kinds[k] = 0u32;
+        }
+        if out_kinds[k] != 0u32 { surv = true; }
+        k = k + 1u32;
+    }
+    surv
+}
+
+local struct UnboxCallerInfo {
+    tape: &InstructionTape
+    module: Words
+    blk_of: Words
+    idom: Words
+    loops: Words
+    restores: Words
+    replaced: Words
+    mut has_any_replace: Bool
+    mut dom_built: Bool
+}
+
+local fn unbox_caller_scan_meta(ci: &UnboxCallerInfo) -> Unit {
+    let tape = ci.tape;
+    let n_nodes = tape.len();
+    let _ = reset_words(ci.loops, 0u32);
+    let _ = reset_words(ci.restores, 0u32);
+    let _ = reset_words(ci.replaced, 0u32);
+    append_zero_words(ci.replaced, n_nodes);
+    if n_nodes <= TAPE_FIRST_NODE { return; }
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_SCRATCH_RESTORE {
+            ci.restores.push(id);
+            ci.restores.push((&tape.items[id]).prop_1);
+        } else if op == OP_OBJECT_REPLACE {
+            let tgt = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            if tgt >= TAPE_FIRST_NODE && tgt < n_nodes { ci.replaced[tgt] = 1u32; }
+        } else if op == OP_EDGE {
+            let dst = (&tape.items[id]).prop_2;
+            if dst >= TAPE_FIRST_NODE && dst < id {
+                ci.loops.push(dst);
+                ci.loops.push(id);
+            }
+        }
+        id = id + 1u32;
+    }
+}
+
+local fn unbox_container_live_at(
+    ci: &UnboxCallerInfo,
+    c: U32,
+    borrow_id: U32,
+    call_id: U32,
+    is_local_alloc: Bool
+) -> Bool {
+    let tape = ci.tape;
+    let n_nodes = tape.len();
+    if c < TAPE_FIRST_NODE || c >= n_nodes || c >= call_id || borrow_id >= call_id { return false; }
+    if ci.replaced[c] != 0u32 { return false; }
+
+    // Check container dominates call_id if caller has control flow.
+    if is_local_alloc {
+        if ci.blk_of.length >= n_nodes {
+            if !midend_blk_dominates(ci.idom, ci.blk_of[c], ci.blk_of[call_id]) { return false; }
+        }
+        // No OP_SCRATCH_RESTORE with mark < c between c and call_id, nor in any loop
+        // enclosing call_id that does not also enclose c.
+        let rlen = ci.restores.length;
+        var ri = 0u32;
+        while ri < rlen && rlen - ri >= 2u32 {
+            invariant ri <= rlen
+            decreases rlen - ri
+            let rpos = ci.restores[ri];
+            let rmark = ci.restores[ri + 1u32];
+            if rmark < c {
+                if rpos > c && rpos < call_id { return false; }
+                let llen = ci.loops.length;
+                var li = 0u32;
+                while li < llen && llen - li >= 2u32 {
+                    invariant li <= llen
+                    decreases llen - li
+                    let lhdr = ci.loops[li];
+                    let lback = ci.loops[li + 1u32];
+                    if c < lhdr && call_id >= lhdr && call_id <= lback && rpos >= lhdr && rpos <= lback {
+                        return false;
+                    }
+                    li = li + 2u32;
+                }
+            }
+            ri = ri + 2u32;
+        }
+    }
+
+    // Reject if `c` is passed as an owned arg to an intervening OP_CALL between borrow_id and call_id.
+    var scan = borrow_id + 1u32;
+    while scan < call_id {
+        invariant scan <= call_id
+        decreases call_id - scan
+        let sop = (&tape.items[scan]).kind.raw();
+        if sop == OP_CALL_INDIRECT { return false; }
+        if sop == OP_CALL {
+            var al = (&tape.items[scan]).prop_2;
+            var steps = 0u32;
+            while al >= TAPE_FIRST_NODE && al < n_nodes &&
+                (&tape.items[al]).kind.raw() == OP_ARG_LINK && steps < 33u32 {
+                invariant steps <= 33u32
+                decreases 33u32 - steps
+                if nso_unalias_it(tape, (&tape.items[al]).prop_1) == c { return false; }
+                al = (&tape.items[al]).prop_2;
+                steps = steps + 1u32;
+            }
+        }
+        scan = scan + 1u32;
+    }
+    true
+}
+
+local fn unbox_extract_live_arg(
+    ci: &UnboxCallerInfo,
+    kind: U32,
+    want_ty: U32,
+    arg_raw: U32,
+    call_id: U32
+) -> U32 {
+    returns(r => r == 0u32 || (r >= TAPE_FIRST_NODE && r < call_id))
+    let tape = ci.tape;
+    let module = ci.module;
+    let n_nodes = tape.len();
+    let arg = nso_unalias_it(tape, arg_raw);
+    if arg < TAPE_FIRST_NODE || arg >= call_id { return 0u32; }
+    if (&tape.items[arg]).kind.raw() != OP_RUNTIME_CALL { return 0u32; }
+    let svc = (&tape.items[arg]).prop_1 & RUNTIME_SVC_MASK;
+    if kind == 1u32 {
+        if svc != SVC_ARRAY_BORROW { return 0u32; }
+        let al0 = (&tape.items[arg]).prop_2;
+        if al0 < TAPE_FIRST_NODE || al0 >= arg || (&tape.items[al0]).kind.raw() != OP_ARG_LINK ||
+            (&tape.items[al0]).prop_2 != 0u32 {
+            return 0u32;
+        }
+        let arr = nso_unalias_it(tape, (&tape.items[al0]).prop_1);
+        if arr < TAPE_FIRST_NODE || arr >= arg { return 0u32; }
+        let aty = repr_type(module, (&tape.items[arr]).item_type.raw());
+        if !owned_array(aty) || aty != repr_type(module, want_ty) { return 0u32; }
+        let aop = (&tape.items[arr]).kind.raw();
+        if aop == OP_PARAM {
+            if !unbox_container_live_at(ci, arr, arg, call_id, false) { return 0u32; }
+            return arr;
+        }
+        if aop == OP_RUNTIME_CALL {
+            let asvc = (&tape.items[arr]).prop_1 & RUNTIME_SVC_MASK;
+            if asvc == SVC_ARRAY_NEW || asvc == SVC_ARRAY_NEW_U8 {
+                if !unbox_container_live_at(ci, arr, arg, call_id, true) { return 0u32; }
+                return arr;
+            }
+        }
+        if aop == OP_OBJECT_LOAD && !ci.has_any_replace {
+            let own = nso_unalias_it(tape, (&tape.items[arr]).prop_1);
+            if own >= TAPE_FIRST_NODE && own < arr {
+                let oop = (&tape.items[own]).kind.raw();
+                let own_ok = if oop == OP_PARAM {
+                    unbox_container_live_at(ci, own, arg, call_id, false)
+                } else if oop == OP_OBJECT_ALLOC && ((&tape.items[own]).prop_1 & 512u32) == 0u32 {
+                    unbox_container_live_at(ci, own, arg, call_id, true)
+                } else { false };
+                if own_ok && unbox_container_live_at(ci, arr, arg, call_id, false) {
+                    return arr;
+                }
+            }
+        }
+        return 0u32;
+    }
+    if kind == 2u32 {
+        if svc != SVC_ARRAY_REF { return 0u32; }
+        let l0 = (&tape.items[arg]).prop_2;
+        if l0 < TAPE_FIRST_NODE || l0 >= arg || (&tape.items[l0]).kind.raw() != OP_ARG_LINK { return 0u32; }
+        let l1 = (&tape.items[l0]).prop_2;
+        if l1 < TAPE_FIRST_NODE || l1 >= arg || (&tape.items[l1]).kind.raw() != OP_ARG_LINK { return 0u32; }
+        let l2 = (&tape.items[l1]).prop_2;
+        if l2 < TAPE_FIRST_NODE || l2 >= arg || (&tape.items[l2]).kind.raw() != OP_ARG_LINK ||
+            (&tape.items[l2]).prop_2 != 0u32 {
+            return 0u32;
+        }
+        let off_n = nso_unalias_it(tape, (&tape.items[l1]).prop_1);
+        let wid_n = nso_unalias_it(tape, (&tape.items[l2]).prop_1);
+        if off_n < TAPE_FIRST_NODE || off_n >= arg || (&tape.items[off_n]).kind.raw() != OP_CONST ||
+            nso_const_bits_it(tape, off_n) != 0u64 {
+            return 0u32;
+        }
+        if wid_n < TAPE_FIRST_NODE || wid_n >= arg || (&tape.items[wid_n]).kind.raw() != OP_CONST ||
+            nso_const_bits_it(tape, wid_n) != 0u64 {
+            return 0u32;
+        }
+        let obj = nso_unalias_it(tape, (&tape.items[l0]).prop_1);
+        if obj < TAPE_FIRST_NODE || obj >= arg { return 0u32; }
+        let oty = repr_type(module, (&tape.items[obj]).item_type.raw());
+        let wty = repr_type(module, want_ty);
+        if oty != wty || unbox_struct_non_arena_words(module, wty) == 0u32 { return 0u32; }
+        let oop = (&tape.items[obj]).kind.raw();
+        if oop == OP_OBJECT_ALLOC && ((&tape.items[obj]).prop_1 & 512u32) == 0u32 {
+            if !unbox_container_live_at(ci, obj, arg, call_id, true) { return 0u32; }
+            return obj;
+        }
+        if oop == OP_PARAM {
+            if !unbox_container_live_at(ci, obj, arg, call_id, false) { return 0u32; }
+            return obj;
+        }
+        return 0u32;
+    }
+    0u32
+}
+
+local fn unbox_rewrite_callee_it(
+    module: Words,
+    fn_res: U64,
+    tape: &InstructionTape,
+    dbg: Words,
+    kinds: Words,
+    pbufs: &DaePackBufs
+) -> Bool {
+    let f = u32_low(fn_res);
+    let res0 = NodeId::NodeId(u32_high(fn_res));
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return false; }
+    let ar = module[f + MOD_FN_ARITY];
+    let mark0 = tape.params_end.raw();
+    let mark = if mark0 < TAPE_FIRST_NODE || mark0 > n_nodes { TAPE_FIRST_NODE } else { mark0 };
+    let info = module_info(module);
+    let old_rt_lo = module[info];
+
+    let p_rows: Array<U32> = [];
+    let new_tys: Array<U32> = [];
+    append_zero_words(&p_rows, ar);
+    var k = 0u32;
+    while k < ar {
+        invariant k <= ar
+        decreases ar - k
+        let old_ty = parameter_type(module, f, k);
+        let eff = repr_type(module, old_ty);
+        let nty = if kinds[k] == 1u32 { open_view_type(eff) }
+            else if kinds[k] == 2u32 { nominal_ref_target(eff) }
+            else { old_ty };
+        new_tys.push(nty);
+        k = k + 1u32;
+    }
+
+    // Update module signature metadata for `f`.
+    let new_fp = module.length;
+    k = 0u32;
+    while k < ar {
+        invariant k <= ar
+        decreases ar - k
+        module.push(new_tys[k]);
+        k = k + 1u32;
+    }
+    module[f + MOD_FN_FULL_PARAMS] = new_fp;
+    module[f + MOD_FN_SIG_FLAGS] = (module[f + MOD_FN_SIG_FLAGS] & 0xFFFC_0000u32) | 0x0003_FFFFu32;
+
+    let p_owner_buf: Array<U32> = [];
+    let p_off_buf: Array<U32> = [];
+    let clear_dbg_buf: Array<U32> = [];
+    let p_owner = &p_owner_buf;
+    let p_off = &p_off_buf;
+    let clear_dbg = &clear_dbg_buf;
+    append_zero_words(p_owner, n_nodes);
+    append_zero_words(p_off, n_nodes);
+    append_zero_words(clear_dbg, n_nodes);
+
+    var id = TAPE_FIRST_NODE;
+    if id <= mark {
+        while id < mark {
+            invariant id >= TAPE_FIRST_NODE && id <= mark
+            decreases mark - id
+            if (&tape.items[id]).kind.raw() == OP_PARAM {
+                let ord = (&tape.items[id]).prop_1;
+                if ord < ar {
+                    p_rows[ord] = id;
+                    if kinds[ord] != 0u32 {
+                        (&tape.items[id]).item_type = TypeInfo::TypeInfo(new_tys[ord]);
+                        p_owner[id] = ord + 1u32;
+                        clear_dbg[id] = 1u32;
+                    }
+                }
+            }
+            id = id + 1u32;
+        }
+    }
+
+    var aliased = false;
+    var added_svcs = 0u32;
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_ALIAS {
+            let ua = nso_unalias_it(tape, id);
+            if ua >= TAPE_FIRST_NODE && ua < id && p_owner[ua] != 0u32 && p_off[ua] == 0u32 {
+                let ord_a = p_owner[ua] - 1u32;
+                if kinds[ord_a] != 0u32 {
+                    (&tape.items[id]).item_type = TypeInfo::TypeInfo(new_tys[ord_a]);
+                    aliased = true;
+                }
+            }
+        } else if op == OP_I64_ADD {
+            let l = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if l >= TAPE_FIRST_NODE && l < id && r >= TAPE_FIRST_NODE && r < id {
+                if p_owner[l] != 0u32 && kinds[p_owner[l] - 1u32] == 2u32 && (&tape.items[r]).kind.raw() == OP_CONST {
+                    p_owner[id] = p_owner[l];
+                    p_off[id] = p_off[l] + u32_low(nso_const_bits_it(tape, r));
+                } else if p_owner[r] != 0u32 && kinds[p_owner[r] - 1u32] == 2u32 && (&tape.items[l]).kind.raw() == OP_CONST {
+                    p_owner[id] = p_owner[r];
+                    p_off[id] = p_off[r] + u32_low(nso_const_bits_it(tape, l));
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let raw_svc = (&tape.items[id]).prop_1;
+            let svc = raw_svc & RUNTIME_SVC_MASK;
+            let al0 = (&tape.items[id]).prop_2;
+            if al0 >= TAPE_FIRST_NODE && al0 < id && (&tape.items[al0]).kind.raw() == OP_ARG_LINK {
+                let a0 = nso_unalias_it(tape, (&tape.items[al0]).prop_1);
+                if a0 >= TAPE_FIRST_NODE && a0 < id && p_owner[a0] != 0u32 {
+                    let ord = p_owner[a0] - 1u32;
+                    let kd = kinds[ord];
+                    let base_p = p_rows[ord];
+                    if kd == 1u32 {
+                        let asvc = unbox_view_to_array_svc(svc);
+                        if asvc != 0u32 {
+                            (&tape.items[id]).prop_1 = (raw_svc & (U32_MAX ^ RUNTIME_SVC_MASK)) | asvc;
+                            (&tape.items[al0]).prop_1 = base_p;
+                            added_svcs = added_svcs | (1u32 << asvc);
+                        } else if svc == SVC_VIEW_OPEN {
+                            tape.node_tombstone(NodeId::NodeId(al0));
+                            (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+                            (&tape.items[id]).prop_1 = base_p;
+                            (&tape.items[id]).prop_2 = 0u32;
+                            (&tape.items[id]).prop_3 = 0u32;
+                            (&tape.items[id]).prop_4 = 0u32;
+                            (&tape.items[id]).prop_5 = 0u32;
+                            (&tape.items[id]).prop_6 = 0u32;
+                            (&tape.items[id]).item_type = TypeInfo::TypeInfo(new_tys[ord]);
+                            tape.header_add_flag(TAPE_FLAG_LOOP_REWRITTEN);
+                            aliased = true;
+                        }
+                    } else if kd == 2u32 {
+                        let off = p_off[a0];
+                        if svc == SVC_REF_GET32 {
+                            tape.node_tombstone(NodeId::NodeId(al0));
+                            (&tape.items[id]).kind = ItemKind::ItemKind(OP_OBJECT_LOAD);
+                            (&tape.items[id]).prop_1 = base_p;
+                            (&tape.items[id]).prop_2 = off;
+                            (&tape.items[id]).prop_3 = 0u32;
+                            (&tape.items[id]).prop_4 = 0u32;
+                            (&tape.items[id]).prop_5 = 0u32;
+                            (&tape.items[id]).prop_6 = 0u32;
+                            added_svcs = added_svcs | (1u32 << SVC_ARRAY_GET32);
+                        } else if svc == SVC_REF_SET32 {
+                            let al1 = (&tape.items[al0]).prop_2;
+                            let varg = nso_unalias_it(tape, (&tape.items[al1]).prop_1);
+                            tape.node_tombstone(NodeId::NodeId(al0));
+                            tape.node_tombstone(NodeId::NodeId(al1));
+                            (&tape.items[id]).kind = ItemKind::ItemKind(OP_OBJECT_STORE);
+                            (&tape.items[id]).prop_1 = base_p;
+                            (&tape.items[id]).prop_2 = varg;
+                            (&tape.items[id]).prop_3 = 0u32;
+                            (&tape.items[id]).prop_4 = 0u32;
+                            (&tape.items[id]).prop_5 = 0u32;
+                            (&tape.items[id]).prop_6 = off;
+                            (&tape.items[id]).item_type = TypeInfo::void();
+                            tape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+                            added_svcs = added_svcs | (1u32 << SVC_ARRAY_SET32);
+                        } else if svc == SVC_REF_PROBE {
+                            tape.node_tombstone(NodeId::NodeId(al0));
+                            tape.node_tombstone(NodeId::NodeId(id));
+                        }
+                    }
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+
+    var res_out = res0.raw();
+    if aliased {
+        nso_canon_aliases_range_it(tape, TAPE_FIRST_NODE);
+        if res_out >= TAPE_FIRST_NODE && res_out < n_nodes { res_out = nso_unalias_it(tape, res_out); }
+    }
+    let dce_used: Array<U32> = [];
+    let res_final = dae_dce_pure(tape, NodeId::NodeId(res_out), &dce_used);
+    midend_scrub_dbg_dead_vals_it(tape, dbg, clear_dbg);
+
+    if added_svcs != 0u32 {
+        module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | added_svcs;
+        module[info] = module[info] | added_svcs;
+    }
+    let clr_nr = DECL_NR_CHECKED_BIT | DECL_NR_OK_BIT | DECL_NS_CHECKED_BIT | DECL_NS_OK_BIT;
+    module[f + MOD_FN_EFFECTS] = module[f + MOD_FN_EFFECTS] & (U32_MAX ^ clr_nr);
+    module[f + MOD_FN_BODY_STORE] = dae_save_body_recycle_it(module, f, tape, res_final, dbg, pbufs);
+    module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+    module[info] != old_rt_lo
+}
+
+local struct UnboxRoundCtx {
+    module: Words
+    routines: Words
+    rkeys: Words
+    rvals: Words
+    rmask: U32
+    n_routines: U32
+    kbase: Words
+    kinds: Words
+    want_ty: Words
+    has_cand: Words
+    has_caller: Words
+    caller_hit: Words
+    unboxed_fn: Words
+    unboxed_bor: Words
+    used: Words
+    empty_clear: Words
+    ci_info: &UnboxCallerInfo
+    tape: &InstructionTape
+    dbg: Words
+    pbufs: &DaePackBufs
+}
+
+local fn unbox_scan_one_caller(uctx: &UnboxRoundCtx, ri: U32) -> Unit {
+    let module = uctx.module;
+    let caller = uctx.routines[ri];
+    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN ||
+        (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
+        module[caller + MOD_FN_BODY_STORE] == 0u32 {
+        return;
+    }
+    let tape = uctx.tape;
+    tape.reset();
+    let _ = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return; }
+    var calls_any = false;
+    var has_rep = false;
+    let scan_m = MASK_OP_CALL | (1u64 << u32_pair(OP_OBJECT_REPLACE, 0u32));
+    let rem0 = n_nodes - TAPE_FIRST_NODE;
+    var rem = rem0;
+    var batch = TAPE_FIRST_NODE;
+    while rem != 0u32 {
+        invariant rem <= rem0
+        decreases rem
+        var mask = tape.item_mask(NodeId::NodeId(batch), scan_m, 0u64, U32_MAX);
+        var cr = batch;
+        while mask != 0u32 {
+            decreases mask
+            if (mask & 1u32) != 0u32 {
+                let cop = (&tape.items[cr]).kind.raw();
+                if cop == OP_OBJECT_REPLACE {
+                    has_rep = true;
+                } else if cop == OP_CALL {
+                    let cci = midend_lookup_routine(uctx.rkeys, uctx.rvals, uctx.rmask, (&tape.items[cr]).prop_1);
+                    if cci != U32_MAX && cci < uctx.n_routines && uctx.has_cand[cci] != 0u32 {
+                        calls_any = true;
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            cr = cr + 1u32;
+        }
+        if rem <= 32u32 { break; }
+        batch = batch + 32u32;
+        rem = rem - 32u32;
+    }
+    if !calls_any { return; }
+
+    uctx.caller_hit[ri] = 1u32;
+    let ci_info = uctx.ci_info;
+    let _ = reset_words(ci_info.blk_of, 0u32);
+    let _ = reset_words(ci_info.idom, 0u32);
+    let has_ctrl = tape.header_has_flag(TAPE_FLAG_CONTROL);
+    if has_ctrl { let _ = nso_build_blk_idom_it(tape, ci_info.blk_of, ci_info.idom); }
+    ci_info.has_any_replace = has_rep;
+    ci_info.dom_built = has_ctrl;
+    unbox_caller_scan_meta(ci_info);
+
+    rem = rem0;
+    batch = TAPE_FIRST_NODE;
+    while rem != 0u32 {
+        invariant rem <= rem0
+        decreases rem
+        var mask = tape.item_mask(NodeId::NodeId(batch), MASK_OP_CALL, 0u64, U32_MAX);
+        var cr = batch;
+        while mask != 0u32 {
+            decreases mask
+            if (mask & 1u32) != 0u32 && (&tape.items[cr]).kind.raw() == OP_CALL {
+                let callee = (&tape.items[cr]).prop_1;
+                let cci = midend_lookup_routine(uctx.rkeys, uctx.rvals, uctx.rmask, callee);
+                if cci != U32_MAX && cci < uctx.n_routines && uctx.has_cand[cci] != 0u32 {
+                    uctx.has_caller[cci] = 1u32;
+                    let ar = module[callee + MOD_FN_ARITY];
+                    let kb = uctx.kbase[cci];
+                    var al = (&tape.items[cr]).prop_2;
+                    var ord = 0u32;
+                    var ok_links = true;
+                    while al != 0u32 {
+                        if al < TAPE_FIRST_NODE || al >= n_nodes ||
+                            (&tape.items[al]).kind.raw() != OP_ARG_LINK || ord >= ar {
+                            ok_links = false;
+                            break;
+                        }
+                        let kd = uctx.kinds[kb + ord];
+                        if kd != 0u32 {
+                            let u_c = unbox_extract_live_arg(ci_info, kd, uctx.want_ty[kb + ord], (&tape.items[al]).prop_1, cr);
+                            if u_c == 0u32 { uctx.kinds[kb + ord] = 0u32; }
+                        }
+                        ord = ord + 1u32;
+                        al = (&tape.items[al]).prop_2;
+                    }
+                    if !ok_links || ord != ar {
+                        var zk = 0u32;
+                        while zk < ar {
+                            invariant zk <= ar
+                            decreases ar - zk
+                            uctx.kinds[kb + zk] = 0u32;
+                            zk = zk + 1u32;
+                        }
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            cr = cr + 1u32;
+        }
+        if rem <= 32u32 { break; }
+        batch = batch + 32u32;
+        rem = rem - 32u32;
+    }
+}
+
+local fn unbox_rewrite_one_caller(uctx: &UnboxRoundCtx, ri: U32) -> Unit {
+    if uctx.caller_hit[ri] == 0u32 { return; }
+    let module = uctx.module;
+    let caller = uctx.routines[ri];
+    let tape = uctx.tape;
+    let dbg = uctx.dbg;
+    tape.reset();
+    let _ = reset_words(dbg, 0u32);
+    let res_c = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
+    if tape.is_debug_enabled() { let _ = debug_side_load_it(module, caller, dbg, tape.len()); }
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return; }
+    let _ = reset_words(uctx.unboxed_bor, 0u32);
+    append_zero_words(uctx.unboxed_bor, n_nodes);
+    var changed = false;
+    let rem0 = n_nodes - TAPE_FIRST_NODE;
+    var rem = rem0;
+    var batch = TAPE_FIRST_NODE;
+    while rem != 0u32 {
+        invariant rem <= rem0
+        decreases rem
+        var mask = tape.item_mask(NodeId::NodeId(batch), MASK_OP_CALL, 0u64, U32_MAX);
+        var cr = batch;
+        while mask != 0u32 {
+            decreases mask
+            if (mask & 1u32) != 0u32 && (&tape.items[cr]).kind.raw() == OP_CALL {
+                let callee = (&tape.items[cr]).prop_1;
+                let cci = midend_lookup_routine(uctx.rkeys, uctx.rvals, uctx.rmask, callee);
+                if cci != U32_MAX && cci < uctx.n_routines && uctx.unboxed_fn[cci] != 0u32 {
+                    let ar = module[callee + MOD_FN_ARITY];
+                    let kb = uctx.kbase[cci];
+                    var al = (&tape.items[cr]).prop_2;
+                    var ord = 0u32;
+                    while al >= TAPE_FIRST_NODE && al < n_nodes &&
+                        (&tape.items[al]).kind.raw() == OP_ARG_LINK && ord < ar {
+                        let kd = uctx.kinds[kb + ord];
+                        if kd != 0u32 {
+                            let bor = nso_unalias_it(tape, (&tape.items[al]).prop_1);
+                            if bor >= TAPE_FIRST_NODE && bor < cr &&
+                                (&tape.items[bor]).kind.raw() == OP_RUNTIME_CALL {
+                                let bal0 = (&tape.items[bor]).prop_2;
+                                if bal0 >= TAPE_FIRST_NODE && bal0 < bor &&
+                                    (&tape.items[bal0]).kind.raw() == OP_ARG_LINK {
+                                    let under = nso_unalias_it(tape, (&tape.items[bal0]).prop_1);
+                                    (&tape.items[al]).prop_1 = under;
+                                    uctx.unboxed_bor[bor] = 1u32;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        ord = ord + 1u32;
+                        al = (&tape.items[al]).prop_2;
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            cr = cr + 1u32;
+        }
+        if rem <= 32u32 { break; }
+        batch = batch + 32u32;
+        rem = rem - 32u32;
+    }
+    if changed {
+        let _ = reset_words(uctx.used, 0u32);
+        append_zero_words(uctx.used, n_nodes);
+        let ru = nso_unalias_it(tape, res_c.raw());
+        if ru >= TAPE_FIRST_NODE && ru < n_nodes { uctx.used[ru] = 1u32; }
+        var nid = TAPE_FIRST_NODE;
+        while nid < n_nodes {
+            invariant nid >= TAPE_FIRST_NODE && nid <= n_nodes
+            decreases n_nodes - nid
+            let nop = (&tape.items[nid]).kind.raw();
+            if nop != OP_CONST && nop != OP_PARAM && nop != OP_PARAM_U8 && nop != OP_BLOCK &&
+                nop != OP_TOMBSTONE && nop != OP_DEBUG {
+                let lmask = norm_link_mask_it(tape, NodeId::NodeId(nid), nop, false);
+                var lf = 1u32;
+                while (lmask >> lf) != 0u32 {
+                    if (lmask & (1u32 << lf)) != 0u32 {
+                        let w = tape.node_get_prop(NodeId::NodeId(nid), lf);
+                        if w >= TAPE_FIRST_NODE && w < n_nodes {
+                            uctx.used[w] = 1u32;
+                            let uw = nso_unalias_it(tape, w);
+                            if uw >= TAPE_FIRST_NODE && uw < n_nodes { uctx.used[uw] = 1u32; }
+                        }
+                    }
+                    lf = lf + 1u32;
+                }
+            }
+            nid = nid + 1u32;
+        }
+        nid = TAPE_FIRST_NODE;
+        while nid < n_nodes {
+            invariant nid >= TAPE_FIRST_NODE && nid <= n_nodes
+            decreases n_nodes - nid
+            if uctx.unboxed_bor[nid] != 0u32 && uctx.used[nid] == 0u32 &&
+                (&tape.items[nid]).kind.raw() == OP_RUNTIME_CALL {
+                var bal = (&tape.items[nid]).prop_2;
+                tape.node_tombstone(NodeId::NodeId(nid));
+                while bal >= TAPE_FIRST_NODE && bal < nid && (&tape.items[bal]).kind.raw() == OP_ARG_LINK {
+                    let nbal = (&tape.items[bal]).prop_2;
+                    tape.node_tombstone(NodeId::NodeId(bal));
+                    bal = nbal;
+                }
+            }
+            nid = nid + 1u32;
+        }
+        let res_clean = dae_dce_pure(tape, res_c, uctx.used);
+        midend_scrub_dbg_dead_vals_it(tape, dbg, uctx.empty_clear);
+        module[caller + MOD_FN_BODY_STORE] = dae_save_body_recycle_it(module, caller, tape, res_clean, dbg, uctx.pbufs);
+        module[caller + MOD_FN_BODY_FLAGS] = module[caller + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+    }
+}
+
+local fn midend_unbox_borrows_round(
+    module: Words,
+    routines: Words,
+    pbufs: &DaePackBufs,
+    tape: &InstructionTape,
+    dbg: Words
+) -> U32 {
+    // Returns bit 0 = any unboxed, bit 1 = runtime_flags_lo changed.
+    let n_routines = routines.length;
+    if n_routines == 0u32 { return 0u32; }
+
+    let rkeys_buf: Array<U32> = [];
+    let rvals_buf: Array<U32> = [];
+    let rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
+    let is_spawn_buf: Array<U32> = [];
+    append_zero_words(&is_spawn_buf, n_routines);
+    midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
+
+    // Stage 1: Callee candidacy & escape analysis.
+    let kbase_buf: Array<U32> = [];
+    let kinds_buf: Array<U32> = [];
+    let want_ty_buf: Array<U32> = [];
+    let has_cand_buf: Array<U32> = [];
+    let has_caller_buf: Array<U32> = [];
+    let caller_hit_buf: Array<U32> = [];
+    let local_k_buf: Array<U32> = [];
+    append_zero_words(&has_cand_buf, n_routines);
+    append_zero_words(&has_caller_buf, n_routines);
+    append_zero_words(&caller_hit_buf, n_routines);
+
+    var any_cand = false;
+    var ri = 0u32;
+    while ri < n_routines {
+        invariant ri <= n_routines
+        decreases n_routines - ri
+        let f = routines[ri];
+        kbase_buf.push(kinds_buf.length);
+        if is_spawn_buf[ri] == 0u32 && unbox_callee_has_cand_param(module, f) {
+            let ar = module[f + MOD_FN_ARITY];
+            let _ = reset_words(&local_k_buf, 0u32);
+            append_zero_words(&local_k_buf, ar);
+            tape.reset();
+            let res0 = load_body_it(module, module[f + MOD_FN_BODY_STORE], tape);
+            if unbox_analyze_callee_it(module, f, tape, res0, &local_k_buf) {
+                has_cand_buf[ri] = 1u32;
+                any_cand = true;
+                var pk = 0u32;
+                while pk < ar {
+                    invariant pk <= ar
+                    decreases ar - pk
+                    let kd = local_k_buf[pk];
+                    let eff = repr_type(module, parameter_type(module, f, pk));
+                    let wty = if kd == 1u32 { open_view_type(eff) }
+                        else if kd == 2u32 { nominal_ref_target(eff) }
+                        else { 0u32 };
+                    kinds_buf.push(kd);
+                    want_ty_buf.push(wty);
+                    pk = pk + 1u32;
+                }
+            }
+        }
+        ri = ri + 1u32;
+    }
+    if !any_cand { return 0u32; }
+
+    // Stage 2: Whole-module call-site safety verification.
+    let blk_of_buf: Array<U32> = [];
+    let idom_buf: Array<U32> = [];
+    let loops_buf: Array<U32> = [];
+    let restores_buf: Array<U32> = [];
+    let replaced_buf: Array<U32> = [];
+    let unboxed_fn_buf: Array<U32> = [];
+    let unboxed_bor_buf: Array<U32> = [];
+    let used_buf: Array<U32> = [];
+    let empty_clear: Array<U32> = [];
+    append_zero_words(&unboxed_fn_buf, n_routines);
+    let ci_info = UnboxCallerInfo::{
+        tape: tape
+        module: module
+        blk_of: &blk_of_buf
+        idom: &idom_buf
+        loops: &loops_buf
+        restores: &restores_buf
+        replaced: &replaced_buf
+        has_any_replace: false
+        dom_built: false
+    };
+    let uctx = UnboxRoundCtx::{
+        module: module
+        routines: routines
+        rkeys: &rkeys_buf
+        rvals: &rvals_buf
+        rmask: rmask
+        n_routines: n_routines
+        kbase: &kbase_buf
+        kinds: &kinds_buf
+        want_ty: &want_ty_buf
+        has_cand: &has_cand_buf
+        has_caller: &has_caller_buf
+        caller_hit: &caller_hit_buf
+        unboxed_fn: &unboxed_fn_buf
+        unboxed_bor: &unboxed_bor_buf
+        used: &used_buf
+        empty_clear: &empty_clear
+        ci_info: &ci_info
+        tape: tape
+        dbg: dbg
+        pbufs: pbufs
+    };
+
+    var ri2 = 0u32;
+    while ri2 < n_routines {
+        invariant ri2 <= n_routines
+        decreases n_routines - ri2
+        unbox_scan_one_caller(&uctx, ri2);
+        ri2 = ri2 + 1u32;
+    }
+
+    // Stage 3: Rewrite surviving callees.
+    var any_unboxed = false;
+    var rt_changed = false;
+    var ri3 = 0u32;
+    while ri3 < n_routines {
+        invariant ri3 <= n_routines
+        decreases n_routines - ri3
+        if has_cand_buf[ri3] != 0u32 && has_caller_buf[ri3] != 0u32 {
+            let f = routines[ri3];
+            let ar = module[f + MOD_FN_ARITY];
+            let kb = kbase_buf[ri3];
+            let _ = reset_words(&local_k_buf, 0u32);
+            var any_k = false;
+            var pk = 0u32;
+            while pk < ar {
+                invariant pk <= ar
+                decreases ar - pk
+                let kd = kinds_buf[kb + pk];
+                local_k_buf.push(kd);
+                if kd != 0u32 { any_k = true; }
+                pk = pk + 1u32;
+            }
+            if any_k {
+                tape.reset();
+                let _ = reset_words(dbg, 0u32);
+                let res0 = load_body_it(module, module[f + MOD_FN_BODY_STORE], tape);
+                if tape.is_debug_enabled() { let _ = debug_side_load_it(module, f, dbg, tape.len()); }
+                if unbox_rewrite_callee_it(module, u32_pair(f, res0.raw()), tape, dbg, &local_k_buf, pbufs) {
+                    rt_changed = true;
+                }
+                unboxed_fn_buf[ri3] = 1u32;
+                any_unboxed = true;
+            }
+        }
+        ri3 = ri3 + 1u32;
+    }
+    if !any_unboxed { return 0u32; }
+
+    // Stage 4: Rewrite call sites & delete now-dead unboxed borrow/ref handles.
+    var ri4 = 0u32;
+    while ri4 < n_routines {
+        invariant ri4 <= n_routines
+        decreases n_routines - ri4
+        unbox_rewrite_one_caller(&uctx, ri4);
+        ri4 = ri4 + 1u32;
+    }
+    1u32 | (if rt_changed { 2u32 } else { 0u32 })
+}
+
+local fn midend_unbox_borrows_module(
+    module: Words,
+    routines: Words,
+    pbufs: &DaePackBufs,
+    tape: &InstructionTape,
+    dbg: Words
+) -> U32 {
+    if freestanding_module(module) { return 0u32; }
+    var res_flags = 0u32;
+    var round = 0u32;
+    while round < 2u32 {
+        invariant round <= 2u32
+        decreases 2u32 - round
+        let rf = midend_unbox_borrows_round(module, routines, pbufs, tape, dbg);
+        if (rf & 1u32) == 0u32 { break; }
+        res_flags = res_flags | rf;
+        round = round + 1u32;
+    }
+    res_flags
+}
+
+// ============================================================================
+// Stage 5: Post-Optimization Distinct-Ref Re-Inference
+// Re-evaluates `DECL_DISTINCT_REF_PARAMS_BIT` on internal Dew callees after
+// inlining, specialization, and borrow unboxing (handling unboxed `Struct` and
+// `&Struct` handles when provably disjoint at every call site; fail-closed on
+// any aliasing between mutable and read-only references).
+// ============================================================================
+
+local fn midend_check_distinct_call_site(
+    module: Words,
+    tape: &InstructionTape,
+    cr: U32,
+    caller_dist: Bool,
+    roots: Words,
+    tys: Words
+) -> Bool {
+    let n_nodes = tape.len();
+    let _ = reset_words(roots, 0u32);
+    let _ = reset_words(tys, 0u32);
+    var al = (&tape.items[cr]).prop_2;
+    while al >= TAPE_FIRST_NODE && al < n_nodes && (&tape.items[al]).kind.raw() == OP_ARG_LINK {
+        var av = nso_unalias_it(tape, (&tape.items[al]).prop_1);
+        if av >= TAPE_FIRST_NODE && av < n_nodes {
+            let aty = repr_type(module, (&tape.items[av]).item_type.raw());
+            let elem = array_element_in(module, aty);
+            if array_reference(aty) || elem != 0u32 || nominal_type(aty) {
+                var steps = 0u32;
+                while steps < 8u32 && av >= TAPE_FIRST_NODE && av < n_nodes &&
+                    (&tape.items[av]).kind.raw() == OP_RUNTIME_CALL &&
+                    (&tape.items[av]).prop_2 >= TAPE_FIRST_NODE &&
+                    (&tape.items[av]).prop_2 < n_nodes {
+                    invariant steps <= 8u32
+                    decreases 8u32 - steps
+                    let asvc = (&tape.items[av]).prop_1 & RUNTIME_SVC_MASK;
+                    if asvc != SVC_ARRAY_BORROW && asvc != SVC_ARRAY_REF { break; }
+                    av = nso_unalias_it(tape, (&tape.items[(&tape.items[av]).prop_2]).prop_1);
+                    steps = steps + 1u32;
+                }
+                let kty = if elem != 0u32 {
+                    repr_type(module, elem)
+                } else if element_reference(aty) {
+                    repr_type(module, aty - TY_REF_BASE)
+                } else if nominal_ref(aty) {
+                    repr_type(module, nominal_ref_target(aty))
+                } else { aty };
+                roots.push(av);
+                tys.push(kty);
+            }
+        }
+        al = (&tape.items[al]).prop_2;
+    }
+    let rlen = roots.length;
+    var i = 0u32;
+    while i < rlen {
+        invariant i <= rlen
+        decreases rlen - i
+        let ri_n = roots[i];
+        let ti = tys[i];
+        let si = (&tape.items[ri_n]).prop_1 & RUNTIME_SVC_MASK;
+        let loc_i = (&tape.items[ri_n]).kind.raw() == OP_OBJECT_ALLOC ||
+            ((&tape.items[ri_n]).kind.raw() == OP_RUNTIME_CALL && (si == SVC_ARRAY_NEW || si == SVC_ARRAY_NEW_U8));
+        let par_i = (&tape.items[ri_n]).kind.raw() == OP_PARAM;
+        var j = i + 1u32;
+        while j < rlen {
+            invariant j <= rlen
+            decreases rlen - j
+            let rj_n = roots[j];
+            let tj = tys[j];
+            if ri_n == rj_n { return false; }
+            let may_alias_ty = ti == tj || nominal_type(ti) || nominal_type(tj);
+            if may_alias_ty {
+                let sj = (&tape.items[rj_n]).prop_1 & RUNTIME_SVC_MASK;
+                let loc_j = (&tape.items[rj_n]).kind.raw() == OP_OBJECT_ALLOC ||
+                    ((&tape.items[rj_n]).kind.raw() == OP_RUNTIME_CALL && (sj == SVC_ARRAY_NEW || sj == SVC_ARRAY_NEW_U8));
+                let par_j = (&tape.items[rj_n]).kind.raw() == OP_PARAM;
+                if (loc_i && (loc_j || par_j)) || (par_i && loc_j) {
+                    // Fresh local vs another fresh local or caller param is always distinct.
+                } else if par_i && par_j && caller_dist {
+                    // Distinct params forwarded from a distinct-ref caller remain distinct.
+                } else {
+                    return false;
+                }
+            }
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+local struct DistRefCtx {
+    module: Words
+    tape: &InstructionTape
+    rkeys: Words
+    rvals: Words
+    rmask: U32
+    n_routines: U32
+    cand: Words
+    seen: Words
+    roots: Words
+    tys: Words
+}
+
+local fn midend_scan_distinct_caller(dctx: &DistRefCtx, caller: U32) -> Unit {
+    let module = dctx.module;
+    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN ||
+        (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
+        module[caller + MOD_FN_BODY_STORE] == 0u32 {
+        return;
+    }
+    let caller_dist = (module[caller + MOD_FN_EFFECTS] & DECL_DISTINCT_REF_PARAMS_BIT) != 0u32;
+    let tape = dctx.tape;
+    tape.reset();
+    let _ = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return; }
+    let rem0 = n_nodes - TAPE_FIRST_NODE;
+    var rem = rem0;
+    var batch = TAPE_FIRST_NODE;
+    while rem != 0u32 {
+        invariant rem <= rem0
+        decreases rem
+        var mask = tape.item_mask(NodeId::NodeId(batch), MASK_OP_CALL, 0u64, U32_MAX);
+        var cr = batch;
+        while mask != 0u32 {
+            decreases mask
+            if (mask & 1u32) != 0u32 && (&tape.items[cr]).kind.raw() == OP_CALL {
+                let callee = (&tape.items[cr]).prop_1;
+                let cci = midend_lookup_routine(dctx.rkeys, dctx.rvals, dctx.rmask, callee);
+                if cci != U32_MAX && cci < dctx.n_routines && dctx.cand[cci] != 0u32 {
+                    dctx.seen[cci] = 1u32;
+                    if !midend_check_distinct_call_site(module, tape, cr, caller_dist, dctx.roots, dctx.tys) {
+                        dctx.cand[cci] = 0u32;
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            cr = cr + 1u32;
+        }
+        if rem <= 32u32 { break; }
+        batch = batch + 32u32;
+        rem = rem - 32u32;
+    }
+}
+
+local fn midend_recompute_distinct_refs_module(module: Words, routines: Words, tape: &InstructionTape) -> Unit {
+    if freestanding_module(module) { return; }
+    let n_routines = routines.length;
+    if n_routines == 0u32 { return; }
+
+    let rkeys_buf: Array<U32> = [];
+    let rvals_buf: Array<U32> = [];
+    let rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
+    let is_spawn_buf: Array<U32> = [];
+    append_zero_words(&is_spawn_buf, n_routines);
+    midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
+
+    let cand_buf: Array<U32> = [];
+    let seen_call_buf: Array<U32> = [];
+    append_zero_words(&cand_buf, n_routines);
+    append_zero_words(&seen_call_buf, n_routines);
+    var any_cand = false;
+    var ri = 0u32;
+    while ri < n_routines {
+        invariant ri <= n_routines
+        decreases n_routines - ri
+        let f = routines[ri];
+        if is_spawn_buf[ri] == 0u32 &&
+            module[f + MOD_FN_KIND] == MOD_KIND_FN &&
+            (module[f + MOD_FN_SIG_FLAGS] & (MOD_FLAG_EXPOSED | MOD_FLAG_TEST | MOD_FLAG_BENCH)) == 0u32 &&
+            !is_address_taken(module, f) && !is_flat_mem_fn(module, f) &&
+            (module[f + MOD_FN_EFFECTS] & DECL_DISTINCT_REF_PARAMS_BIT) == 0u32 {
+            let ar = module[f + MOD_FN_ARITY];
+            var rcnt = 0u32;
+            var pk = 0u32;
+            while pk < ar {
+                invariant pk <= ar
+                decreases ar - pk
+                let pty = repr_type(module, parameter_type(module, f, pk));
+                if array_reference(pty) || owned_array(pty) || nominal_type(pty) {
+                    rcnt = rcnt + 1u32;
+                }
+                pk = pk + 1u32;
+            }
+            if rcnt >= 2u32 {
+                cand_buf[ri] = 1u32;
+                any_cand = true;
+            }
+        }
+        ri = ri + 1u32;
+    }
+    if !any_cand { return; }
+
+    let roots: Array<U32> = [];
+    let tys: Array<U32> = [];
+    let dctx = DistRefCtx::{
+        module: module
+        tape: tape
+        rkeys: &rkeys_buf
+        rvals: &rvals_buf
+        rmask: rmask
+        n_routines: n_routines
+        cand: &cand_buf
+        seen: &seen_call_buf
+        roots: &roots
+        tys: &tys
+    };
+    var ri2 = 0u32;
+    while ri2 < n_routines {
+        invariant ri2 <= n_routines
+        decreases n_routines - ri2
+        midend_scan_distinct_caller(&dctx, routines[ri2]);
+        ri2 = ri2 + 1u32;
+    }
+
+    var ri3 = 0u32;
+    while ri3 < n_routines {
+        invariant ri3 <= n_routines
+        decreases n_routines - ri3
+        if cand_buf[ri3] != 0u32 && seen_call_buf[ri3] != 0u32 {
+            let f = routines[ri3];
+            module[f + MOD_FN_EFFECTS] = module[f + MOD_FN_EFFECTS] | DECL_DISTINCT_REF_PARAMS_BIT;
+        }
+        ri3 = ri3 + 1u32;
+    }
+}
+
+local fn midend_dae_ipcp_core(module: Words, routines: Words) -> Unit {
     let n_routines = routines.length;
     if n_routines == 0u32 || module[0] <= 2u32 { return; }
     let n_decls = (module[0] - 2u32) / MOD_FN_STRIDE + 1u32;
@@ -20496,5 +22931,37 @@ fn midend_dae_ipcp_module(module: Words, routines: Words) -> Unit {
         if !dae_run_round(&ctx, &st, round) { break; }
         round = round + 1u32;
     }
+}
+
+local fn midend_post_dae_passes(module: Words, routines: Words) -> Unit {
+    if routines.length == 0u32 {
+        prove routines.length == 0u32
+        return;
+    }
+    prove routines.length > 0u32
+    let tmp_pack_buf: Array<U32> = [];
+    let free_list_buf: Array<U32> = [];
+    append_zero_words(&free_list_buf, 32u32);
+    let tape_buf = InstructionTape::new();
+    let dbg_buf: Array<U32> = [];
+    let pbufs = DaePackBufs::{ tmp_pack: &tmp_pack_buf; free_list: &free_list_buf };
+    let spec_changed = midend_const_arg_specialize_module(module, routines, &pbufs, &tape_buf, &dbg_buf);
+    let unbox_flags = midend_unbox_borrows_module(module, routines, &pbufs, &tape_buf, &dbg_buf);
+    if spec_changed || (unbox_flags & 1u32) != 0u32 {
+        midend_recompute_distinct_refs_module(module, routines, &tape_buf);
+    }
+    if spec_changed || (unbox_flags & 2u32) != 0u32 {
+        midend_reassign_fn_indices(module, routines);
+    }
+}
+
+fn midend_dae_ipcp_module(module: Words, routines: Words) -> Unit {
+    if (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & 4u32) != 0u32 { return; }
+    let n = routines.length;
+    let m0 = module[0];
+    if n == 0u32 || m0 <= 2u32 { return; }
+    prove n > 0u32 && m0 > 2u32
+    midend_dae_ipcp_core(module, routines);
+    midend_post_dae_passes(module, routines);
     prewarm_ro_callees(module, routines);
 }
