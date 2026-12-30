@@ -1,0 +1,372 @@
+// Regression fixture for 2D loop-nest / stencil VEC_PLAN optimizations:
+// - 2D row-offset canonicalization: (y-1)*W, y*W, (y+1)*W and shift-indexed rows
+// - Multi-row disjoint write-only stores (`dst[r + x]` and `dst[r + W + x]`)
+// - Read-only vector load CSE across intervening stores
+// - Negative safety checks: overlapping store displacements (< lanes) and aliased buffers
+
+fn f64_to_bits(x: F64) -> U64 { reinterpret::<U64>(x) }
+fn bits_to_f64(b: U64) -> F64 { reinterpret::<F64>(b) }
+
+// 1. 3x3 9-tap Gaussian stencil using natural `(y - 1) * W`, `y * W`, `(y + 1) * W` row bases.
+fn blur3x3_u32(src: &Array<U32>, dst: &Array<U32>, w: U32, h: U32) -> Unit {
+    guard w < 4u32 || h < 4u32 panic;
+    guard src.length < w * h || dst.length < w * h panic;
+    let x_lim = w - 1u32;
+    var y = 1u32;
+    while y + 1u32 < h {
+        let rm = (y - 1u32) * w;
+        let rc = y * w;
+        let rp = (y + 1u32) * w;
+        var x = 1u32;
+        while x < x_lim {
+            let s = src[rm + x - 1u32] + (src[rm + x] << 1u32) + src[rm + x + 1u32] +
+                    (src[rc + x - 1u32] << 1u32) + (src[rc + x] << 2u32) + (src[rc + x + 1u32] << 1u32) +
+                    src[rp + x - 1u32] + (src[rp + x] << 1u32) + src[rp + x + 1u32];
+            dst[rc + x] = s >> 4u32;
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+// 1b. Constant-stride 3x3 9-tap Gaussian stencil: all 3 rows `(y-1)*64`, `y*64`, `(y+1)*64`
+//     merge onto a single VEC_PLAN read stream.
+fn blur3x3_64_u32(src: &Array<U32>, dst: &Array<U32>, h: U32) -> Unit {
+    guard h < 4u32 panic;
+    guard src.length < h * 64u32 || dst.length < h * 64u32 panic;
+    var y = 1u32;
+    while y + 1u32 < h {
+        let rm = (y - 1u32) * 64u32;
+        let rc = y * 64u32;
+        let rp = (y + 1u32) * 64u32;
+        var x = 1u32;
+        while x < 63u32 {
+            let s = src[rm + x - 1u32] + (src[rm + x] << 1u32) + src[rm + x + 1u32] +
+                    (src[rc + x - 1u32] << 1u32) + (src[rc + x] << 2u32) + (src[rc + x + 1u32] << 1u32) +
+                    src[rp + x - 1u32] + (src[rp + x] << 1u32) + src[rp + x + 1u32];
+            dst[rc + x] = s >> 4u32;
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+// 2. Dual-row write-only 2D stencil with shared read-only loads across intervening stores.
+//    `dst[r + x]` and `dst[r + 64 + x]` have disjoint write displacement 64 >= lanes.
+fn dual_row_blur_u32(src: &Array<U32>, dst: &Array<U32>, rows: U32) -> Unit {
+    guard src.length < (rows + 2u32) * 64u32 || dst.length < (rows + 2u32) * 64u32 panic;
+    let w = 64u32;
+    var y = 0u32;
+    while y < rows {
+        let r = y * w;
+        var x = 0u32;
+        while x < w {
+            dst[r + x] = src[r + x] * 6u32 + (src[r + 64u32 + x] << 2u32) + src[r + 128u32 + x];
+            dst[r + 64u32 + x] = (src[r + x] << 2u32) + src[r + 64u32 + x] * 6u32 + (src[r + 128u32 + x] << 2u32);
+            x = x + 1u32;
+        }
+        y = y + 2u32;
+    }
+}
+
+// 3. Shift-indexed 3D/2D slice stencil (`base_off + ((y +/- 1) << 6) + x`).
+fn slice_stencil_shl_u32(src: &Array<U32>, dst: &Array<U32>, base_off: U32, h: U32) -> Unit {
+    guard src.length < base_off + (h << 6u32) || dst.length < base_off + (h << 6u32) panic;
+    var y = 1u32;
+    while y + 1u32 < h {
+        let r0 = base_off + ((y - 1u32) << 6u32);
+        let r1 = base_off + (y << 6u32);
+        let r2 = base_off + ((y + 1u32) << 6u32);
+        var x = 0u32;
+        while x < 64u32 {
+            dst[r1 + x] = src[r0 + x] + (src[r1 + x] << 1u32) + src[r2 + x];
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+// 4. Dual-row F64 stencil (tests F64 load CSE + multi-displacement write).
+fn dual_row_f64(src: &Array<U64>, dst: &Array<U64>, w: U32) -> Unit {
+    guard w < 16u32 panic;
+    guard src.length < w * 3u32 || dst.length < w * 3u32 panic;
+    var x = 0u32;
+    while x < w {
+        let a = bits_to_f64(src[x]);
+        let b = bits_to_f64(src[w + x]);
+        let c = bits_to_f64(src[w + w + x]);
+        dst[x] = f64_to_bits(0.5 * a + 0.5 * b);
+        dst[w + x] = f64_to_bits(0.25 * a + 0.5 * b + 0.25 * c);
+        x = x + 1u32;
+    }
+}
+
+// 5. Negative regression: overlapping write displacements (`diff = 1 < lanes`).
+//    Exact scalar semantics: iteration `x` writes `dst[x]` and `dst[x + 1]`,
+//    then iteration `x + 1` overwrites `dst[x + 1]` with `src[x + 1] + 10`.
+fn overlap_write_u32(src: &Array<U32>, dst: &Array<U32>, n: U32) -> Unit {
+    guard src.length < n || dst.length < n + 1u32 panic;
+    var x = 0u32;
+    while x < n {
+        dst[x] = src[x] + 10u32;
+        dst[x + 1u32] = src[x] + 99u32;
+        x = x + 1u32;
+    }
+}
+
+// 6. Negative regression: 32-bit unsigned wraparound on VSTREAM_FLAG_RAW_PTR positive
+//    displacement peeling/merging (`r = 0xFFFF_FFE0`, `r + 32 == 0`, `r + 48 == 16`).
+//    Peeling `+32` off `r + 32` would compute `src + (zext64(0xFFFF_FFE0) + 32 + x) * 4` (OOB!).
+fn raw_wrap_add_u32(src: USize, dst: USize, r: U32, n: U32) -> Unit {
+    let r_wrapped = r + 32u32;
+    let r_next = r + 48u32;
+    var x = 0u32;
+    while x < n {
+        let a = unsafe { raw_read::<U32>(src + (usize_from_u32(r_wrapped + x) << 2usize)) };
+        let b = unsafe { raw_read::<U32>(src + (usize_from_u32(r_next + x) << 2usize)) };
+        unsafe { raw_write::<U32>(dst + (usize_from_u32(x) << 2usize), a + b) };
+        x = x + 1u32;
+    }
+}
+
+// 6b. 32-bit unsigned wraparound via underflowed live invariant `t = base - 64` + positive offsets.
+fn raw_wrap_sub_add_u32(src: USize, dst: USize, base: U32, n: U32) -> Unit {
+    let t = base - 64u32;
+    let r1 = t + 64u32;
+    let r2 = t + 96u32;
+    var x = 0u32;
+    while x < n {
+        let a = unsafe { raw_read::<U32>(src + (usize_from_u32(r1 + x) << 2usize)) };
+        let b = unsafe { raw_read::<U32>(src + (usize_from_u32(r2 + x) << 2usize)) };
+        unsafe { raw_write::<U32>(dst + (usize_from_u32(x) << 2usize), a ^ b) };
+        x = x + 1u32;
+    }
+}
+
+// 6c. 64-bit USize raw-pointer 2D row stencil (must still canonicalize and match scalar).
+fn raw_stencil_usize_2d(src: USize, dst: USize, y: USize, n: USize) -> Unit {
+    let r0 = y * 64usize;
+    let r1 = (y + 1usize) * 64usize;
+    var x = 0usize;
+    while x < n {
+        let a = unsafe { raw_read::<U32>(src + ((r0 + x) << 2usize)) };
+        let b = unsafe { raw_read::<U32>(src + ((r1 + x) << 2usize)) };
+        unsafe { raw_write::<U32>(dst + (x << 2usize), a + (b << 1u32)) };
+        x = x + 1usize;
+    }
+}
+
+fn fill_u32_zeros(a: &Array<U32>, n: U32) -> Unit {
+    var i = 0u32;
+    while i < n {
+        a.push(0u32);
+        i = i + 1u32;
+    }
+}
+
+pub fn main() -> U32 {
+    // Test 1: 3x3 Gaussian blur (32x32)
+    let w = 32u32;
+    let h = 32u32;
+    let src: Array<U32> = [];
+    let dst: Array<U32> = [];
+    var i = 0u32;
+    while i < w * h {
+        src.push((i * 17u32 + 13u32) & 255u32);
+        dst.push(0u32);
+        i = i + 1u32;
+    }
+    blur3x3_u32(&src, &dst, w, h);
+    var y = 1u32;
+    while y + 1u32 < h {
+        var x = 1u32;
+        while x + 1u32 < w {
+            let exp = (src[(y - 1u32) * w + x - 1u32] + (src[(y - 1u32) * w + x] << 1u32) + src[(y - 1u32) * w + x + 1u32] +
+                       (src[y * w + x - 1u32] << 1u32) + (src[y * w + x] << 2u32) + (src[y * w + x + 1u32] << 1u32) +
+                       src[(y + 1u32) * w + x - 1u32] + (src[(y + 1u32) * w + x] << 1u32) + src[(y + 1u32) * w + x + 1u32]) >> 4u32;
+            if dst[y * w + x] != exp { return 1u32; }
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    // Test 1b: constant-stride 3x3 9-tap Gaussian blur (64x16)
+    let src1b: Array<U32> = [];
+    let dst1b: Array<U32> = [];
+    i = 0u32;
+    while i < 64u32 * 16u32 {
+        src1b.push((i * 23u32 + 11u32) & 255u32);
+        dst1b.push(0u32);
+        i = i + 1u32;
+    }
+    blur3x3_64_u32(&src1b, &dst1b, 16u32);
+    y = 1u32;
+    while y + 1u32 < 16u32 {
+        var x = 1u32;
+        while x < 63u32 {
+            let exp = (src1b[(y - 1u32) * 64u32 + x - 1u32] + (src1b[(y - 1u32) * 64u32 + x] << 1u32) + src1b[(y - 1u32) * 64u32 + x + 1u32] +
+                       (src1b[y * 64u32 + x - 1u32] << 1u32) + (src1b[y * 64u32 + x] << 2u32) + (src1b[y * 64u32 + x + 1u32] << 1u32) +
+                       src1b[(y + 1u32) * 64u32 + x - 1u32] + (src1b[(y + 1u32) * 64u32 + x] << 1u32) + src1b[(y + 1u32) * 64u32 + x + 1u32]) >> 4u32;
+            if dst1b[y * 64u32 + x] != exp { return 8u32; }
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    // Test 2: dual-row disjoint write blur (disjoint buffers)
+    let src2: Array<U32> = [];
+    let dst2: Array<U32> = [];
+    let ref2: Array<U32> = [];
+    i = 0u32;
+    while i < 64u32 * 10u32 {
+        let v = (i * 29u32 + 7u32) & 1023u32;
+        src2.push(v);
+        dst2.push(0u32);
+        ref2.push(0u32);
+        i = i + 1u32;
+    }
+    dual_row_blur_u32(&src2, &dst2, 8u32);
+    y = 0u32;
+    while y < 8u32 {
+        let r = y * 64u32;
+        var x = 0u32;
+        while x < 64u32 {
+            let e0 = src2[r + x] * 6u32 + (src2[r + 64u32 + x] << 2u32) + src2[r + 128u32 + x];
+            let e1 = (src2[r + x] << 2u32) + src2[r + 64u32 + x] * 6u32 + (src2[r + 128u32 + x] << 2u32);
+            if dst2[r + x] != e0 || dst2[r + 64u32 + x] != e1 { return 2u32; }
+            x = x + 1u32;
+        }
+        y = y + 2u32;
+    }
+
+    // Test 2b: dual-row blur with aliased src == dst (runtime alias check must preserve scalar semantics)
+    let aliased: Array<U32> = [];
+    let alias_ref: Array<U32> = [];
+    i = 0u32;
+    while i < 64u32 * 10u32 {
+        let v = (i * 11u32 + 3u32) & 255u32;
+        aliased.push(v);
+        alias_ref.push(v);
+        i = i + 1u32;
+    }
+    dual_row_blur_u32(&aliased, &aliased, 8u32);
+    y = 0u32;
+    while y < 8u32 {
+        let r = y * 64u32;
+        var x = 0u32;
+        while x < 64u32 {
+            alias_ref[r + x] = alias_ref[r + x] * 6u32 + (alias_ref[r + 64u32 + x] << 2u32) + alias_ref[r + 128u32 + x];
+            alias_ref[r + 64u32 + x] = (alias_ref[r + x] << 2u32) + alias_ref[r + 64u32 + x] * 6u32 + (alias_ref[r + 128u32 + x] << 2u32);
+            x = x + 1u32;
+        }
+        y = y + 2u32;
+    }
+    i = 0u32;
+    while i < aliased.length {
+        if aliased[i] != alias_ref[i] { return 3u32; }
+        i = i + 1u32;
+    }
+
+    // Test 3: shift-indexed slice stencil
+    let s3: Array<U32> = [];
+    let d3: Array<U32> = [];
+    fill_u32_zeros(&s3, 1024u32);
+    fill_u32_zeros(&d3, 1024u32);
+    i = 0u32;
+    while i < 1024u32 {
+        s3[i] = (i * 31u32 + 5u32) & 511u32;
+        i = i + 1u32;
+    }
+    slice_stencil_shl_u32(&s3, &d3, 128u32, 10u32);
+    y = 1u32;
+    while y + 1u32 < 10u32 {
+        var x = 0u32;
+        while x < 64u32 {
+            let exp = s3[128u32 + ((y - 1u32) << 6u32) + x] +
+                      (s3[128u32 + (y << 6u32) + x] << 1u32) +
+                      s3[128u32 + ((y + 1u32) << 6u32) + x];
+            if d3[128u32 + (y << 6u32) + x] != exp { return 4u32; }
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+
+    // Test 4: dual-row F64 stencil
+    let sf: Array<U64> = [];
+    let df: Array<U64> = [];
+    i = 0u32;
+    while i < 96u32 {
+        let v = reinterpret::<F64>(4841369599423283200u64 | u32_pair(i + 1u32, 0u32)) - 4503599627370496.0;
+        sf.push(f64_to_bits(v));
+        df.push(0u64);
+        i = i + 1u32;
+    }
+    dual_row_f64(&sf, &df, 32u32);
+    i = 0u32;
+    while i < 32u32 {
+        let a = bits_to_f64(sf[i]);
+        let b = bits_to_f64(sf[32u32 + i]);
+        let c = bits_to_f64(sf[64u32 + i]);
+        let e0 = f64_to_bits(0.5 * a + 0.5 * b);
+        let e1 = f64_to_bits(0.25 * a + 0.5 * b + 0.25 * c);
+        if df[i] != e0 || df[32u32 + i] != e1 { return 5u32; }
+        i = i + 1u32;
+    }
+
+    // Test 5: overlapping write displacement (< lanes) must preserve exact scalar semantics
+    let os: Array<U32> = [];
+    let od: Array<U32> = [];
+    i = 0u32;
+    while i < 65u32 {
+        os.push(i * 3u32 + 1u32);
+        od.push(0u32);
+        i = i + 1u32;
+    }
+    overlap_write_u32(&os, &od, 64u32);
+    i = 0u32;
+    while i < 64u32 {
+        if od[i] != os[i] + 10u32 { return 6u32; }
+        i = i + 1u32;
+    }
+    if od[64u32] != os[63u32] + 99u32 { return 7u32; }
+
+    // Test 6: 32-bit unsigned raw-pointer wraparound regression (must not peel/merge across 2^32 wrap)
+    var rsrc: [U32; 192] = zeroed;
+    var rdst: [U32; 64] = zeroed;
+    let rsrc_p = addr_of_mut(rsrc);
+    let rdst_p = addr_of_mut(rdst);
+    i = 0u32;
+    while i < 192u32 {
+        unsafe { raw_write::<U32>(rsrc_p + (usize_from_u32(i) << 2usize), i * 13u32 + 7u32) };
+        i = i + 1u32;
+    }
+    raw_wrap_add_u32(rsrc_p, rdst_p, 4294967264u32, 64u32);
+    i = 0u32;
+    while i < 64u32 {
+        let e_a = i * 13u32 + 7u32;
+        let e_b = (i + 16u32) * 13u32 + 7u32;
+        let got = unsafe { raw_read::<U32>(rdst_p + (usize_from_u32(i) << 2usize)) };
+        if got != e_a + e_b { return 9u32; }
+        i = i + 1u32;
+    }
+    raw_wrap_sub_add_u32(rsrc_p, rdst_p, 32u32, 64u32);
+    i = 0u32;
+    while i < 64u32 {
+        let e_a = (i + 32u32) * 13u32 + 7u32;
+        let e_b = (i + 64u32) * 13u32 + 7u32;
+        let got = unsafe { raw_read::<U32>(rdst_p + (usize_from_u32(i) << 2usize)) };
+        if got != (e_a ^ e_b) { return 10u32; }
+        i = i + 1u32;
+    }
+    raw_stencil_usize_2d(rsrc_p, rdst_p, 1usize, 64usize);
+    i = 0u32;
+    while i < 64u32 {
+        let e_a = (i + 64u32) * 13u32 + 7u32;
+        let e_b = (i + 128u32) * 13u32 + 7u32;
+        let got = unsafe { raw_read::<U32>(rdst_p + (usize_from_u32(i) << 2usize)) };
+        if got != e_a + (e_b << 1u32) { return 11u32; }
+        i = i + 1u32;
+    }
+
+    0u32
+}

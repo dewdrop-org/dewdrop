@@ -1,0 +1,294 @@
+// Regression and footprint tests for capability-granular checked-runtime slicing
+// ("Auto-Freestanding" / "Trap-Only" / sliced checked runtime) and elf_linker.dew dead-section GC ("G:1").
+// Run with:
+//   build/dewtest fixtures/footprint_slice_test.dew tooling/common/byte_pack.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+
+fn fs_clang_asm(src: &Array<U8>, out_obj: &Array<U8>) -> Bool {
+    let clang: Array<U8> = [];
+    if !process_find_str_in_path("clang", &clang) { return false; }
+    let cwd: Array<U8> = [];
+    let _ = bp_write_str(&cwd, ".");
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &clang);
+    argv_push_str(&argv, "--target=x86_64-linux-gnu");
+    argv_push_str(&argv, "-c");
+    argv_push_bytes(&argv, src);
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, out_obj);
+    let res = process_run(&clang, &argv, &cwd);
+    res.spawn_err == 0 && res.exit_code == 0
+}
+
+fn fs_elf_section_size(bin: &Array<U8>, name: String) -> U64 {
+    if bin.length < 64u32 { return 0u64; }
+    let shoff = u32_low(bp_read_u64_le(bin, 40u32));
+    let shentsize = u32_from_u16(bp_get_u16_le(bin, 58u32));
+    let shnum = u32_from_u16(bp_get_u16_le(bin, 60u32));
+    let shstrndx = u32_from_u16(bp_get_u16_le(bin, 62u32));
+    if shstrndx >= shnum { return 0u64; }
+    let str_e = shoff + shstrndx * shentsize;
+    let str_off = u32_low(bp_read_u64_le(bin, str_e + 24u32));
+    var i = 0u32;
+    while i < shnum {
+        invariant i <= shnum
+        decreases shnum - i
+        let e = shoff + i * shentsize;
+        let nm = bp_read_u32_le(bin, e);
+        let nl = el_cstr_len(bin, str_off + nm);
+        if el_slice_eq_str(bin, str_off + nm, nl, name) {
+            return bp_read_u64_le(bin, e + 32u32);
+        }
+        i = i + 1u32;
+    }
+    0u64
+}
+
+fn fs_elf_has_symbol(bin: &Array<U8>, name: String) -> Bool {
+    if bin.length < 64u32 { return false; }
+    let shoff = u32_low(bp_read_u64_le(bin, 40u32));
+    let shentsize = u32_from_u16(bp_get_u16_le(bin, 58u32));
+    let shnum = u32_from_u16(bp_get_u16_le(bin, 60u32));
+    var sym_off = 0u32;
+    var sym_sz = 0u32;
+    var str_off = 0u32;
+    var i = 0u32;
+    while i < shnum {
+        invariant i <= shnum
+        decreases shnum - i
+        let e = shoff + i * shentsize;
+        if bp_read_u32_le(bin, e + 4u32) == 2u32 {
+            sym_off = u32_low(bp_read_u64_le(bin, e + 24u32));
+            sym_sz = u32_low(bp_read_u64_le(bin, e + 32u32));
+            let link = bp_read_u32_le(bin, e + 40u32);
+            if link < shnum {
+                str_off = u32_low(bp_read_u64_le(bin, shoff + link * shentsize + 24u32));
+            }
+            break;
+        }
+        i = i + 1u32;
+    }
+    if sym_sz < 24u32 { return false; }
+    let nsyms = sym_sz / 24u32;
+    var si = 1u32;
+    while si < nsyms {
+        invariant si <= nsyms
+        decreases nsyms - si
+        let st_name = bp_read_u32_le(bin, sym_off + si * 24u32);
+        let nl = el_cstr_len(bin, str_off + st_name);
+        if el_slice_eq_str(bin, str_off + st_name, nl, name) { return true; }
+        si = si + 1u32;
+    }
+    false
+}
+
+test "footprint_slice: elf_linker G:1 prunes dead text/rodata/data/bss and preserves live + custom sections" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-gc-test-", &work));
+
+    let s1: Array<U8> = [];
+    let o1: Array<U8> = [];
+    let exe_nogc: Array<U8> = [];
+    let exe_gc: Array<U8> = [];
+    Path::join_str(&work, "gc.S", &s1);
+    Path::join_str(&work, "gc.o", &o1);
+    Path::join_str(&work, "nogc_exe", &exe_nogc);
+    Path::join_str(&work, "gc_exe", &exe_gc);
+
+    let asm: Array<U8> = [];
+    // Live entry + live helper + live rodata + live custom table via __start_/__stop_
+    let _ = bp_write_str(&asm, ".section .text._start,\"ax\",@progbits\n.globl _start\n_start:\n");
+    let _ = bp_write_str(&asm, "  leaq __start_keep_tbl(%rip), %rax\n  leaq __stop_keep_tbl(%rip), %rcx\n");
+    let _ = bp_write_str(&asm, "  subq %rax, %rcx\n  movl live_val(%rip), %edi\n  addl %ecx, %edi\n  call live_add\n");
+    let _ = bp_write_str(&asm, "  movl %eax, %edi\n  movl $60, %eax\n  syscall\n");
+    let _ = bp_write_str(&asm, ".section .text.live_add,\"ax\",@progbits\n.globl live_add\nlive_add:\n  leal 10(%rdi), %eax\n  ret\n");
+    let _ = bp_write_str(&asm, ".section .rodata.live_val,\"a\",@progbits\n.balign 4\n.globl live_val\nlive_val:\n  .long 24\n");
+    let _ = bp_write_str(&asm, ".section .keep_tbl,\"a\",@progbits\n.balign 8\n.globl keep_item\nkeep_item:\n  .quad 0x12345678\n");
+    // Dead sections (huge dead text, rodata, data, bss, plus dead undef reference!)
+    let _ = bp_write_str(&asm, ".section .text.dead_fn,\"ax\",@progbits\n.globl dead_fn\ndead_fn:\n  .zero 2048\n  ret\n");
+    let _ = bp_write_str(&asm, ".section .rodata.dead_lit,\"a\",@progbits\n.globl dead_lit\ndead_lit:\n  .zero 4096\n");
+    let _ = bp_write_str(&asm, ".section .data.dead_var,\"aw\",@progbits\n.globl dead_var\ndead_var:\n  .zero 1024\n");
+    let _ = bp_write_str(&asm, ".section .bss.dead_buf,\"aw\",@nobits\n.globl dead_buf\ndead_buf:\n  .zero 65536\n");
+    assert(cli_write_file_all(&s1, &asm));
+    assert(fs_clang_asm(&s1, &o1));
+
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &o1);
+
+    let opts_nogc: Array<U8> = [];
+    assert(el_link_static_elf64(&objs, &opts_nogc, &exe_nogc, 62u32) == 0);
+
+    let opts_gc: Array<U8> = [];
+    cli_pack_push_str(&opts_gc, "G:1");
+    assert(el_link_static_elf64(&objs, &opts_gc, &exe_gc, 62u32) == 0);
+
+    let bin_nogc: Array<U8> = [];
+    let bin_gc: Array<U8> = [];
+    assert(cli_read_file_all(&exe_nogc, &bin_nogc));
+    assert(cli_read_file_all(&exe_gc, &bin_gc));
+    assert(ew_check_freestanding_elf(&bin_gc));
+
+    // Verify GC actually stripped the dead sections and dead symbols
+    assert(fs_elf_section_size(&bin_gc, ".text") + 1500u64 < fs_elf_section_size(&bin_nogc, ".text"));
+    assert(fs_elf_section_size(&bin_gc, ".rodata") + 3500u64 < fs_elf_section_size(&bin_nogc, ".rodata"));
+    assert(fs_elf_section_size(&bin_gc, ".data") == 0u64);
+    assert(fs_elf_section_size(&bin_gc, ".bss") == 0u64);
+    assert(fs_elf_has_symbol(&bin_gc, "_start"));
+    assert(fs_elf_has_symbol(&bin_gc, "live_add"));
+    assert(fs_elf_has_symbol(&bin_gc, "keep_item"));
+    assert(!fs_elf_has_symbol(&bin_gc, "dead_fn"));
+    assert(!fs_elf_has_symbol(&bin_gc, "dead_lit"));
+    assert(!fs_elf_has_symbol(&bin_gc, "dead_var"));
+    assert(!fs_elf_has_symbol(&bin_gc, "dead_buf"));
+
+    // Verify live execution: live_val(24) + sizeof(keep_tbl)(8) + live_add(10) = 42
+    let cwd: Array<U8> = [];
+    let _ = bp_write_str(&cwd, ".");
+    let av: Array<U8> = [];
+    argv_push_bytes(&av, &exe_gc);
+    let r = process_run(&exe_gc, &av, &cwd);
+    assert(r.spawn_err == 0 && r.exit_code == 42);
+
+    // Verify G:1 STILL rejects a missing symbol referenced by a LIVE section.
+    let s_bad: Array<U8> = [];
+    let o_bad: Array<U8> = [];
+    let e_bad: Array<U8> = [];
+    Path::join_str(&work, "bad_gc.S", &s_bad);
+    Path::join_str(&work, "bad_gc.o", &o_bad);
+    Path::join_str(&work, "bad_gc_exe", &e_bad);
+    let bad_asm: Array<U8> = [];
+    let _ = bp_write_str(&bad_asm, ".section .text._start,\"ax\",@progbits\n.globl _start\n_start:\n  call missing_live_sym\n  ret\n");
+    assert(cli_write_file_all(&s_bad, &bad_asm));
+    assert(fs_clang_asm(&s_bad, &o_bad));
+    let objs_bad: Array<U8> = [];
+    cli_pack_push_bytes(&objs_bad, &o_bad);
+    assert(el_link_static_elf64(&objs_bad, &opts_gc, &e_bad, 62u32) == 1);
+
+    cli_remove_tree(&work);
+}
+
+test "footprint_slice: end-to-end Auto-Freestanding, Proof-Earned promotion, Trap-Only exit 70, and array-only slice" {
+    let dew: Array<U8> = [];
+    let _ = bp_write_str(&dew, "build/dew");
+    if !cli_file_exists(&dew) { return; }
+
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-fp-e2e-", &work));
+    let cwd: Array<U8> = [];
+    let _ = bp_write_str(&cwd, ".");
+
+    // 1. Auto-Freestanding binary: 0 B .rodata, 0 B .bss, tiny .text, exit 0
+    let auto_exe: Array<U8> = [];
+    Path::join_str(&work, "auto_free", &auto_exe);
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &dew);
+    argv_push_str(&argv, "build");
+    argv_push_str(&argv, "fixtures/footprint_slice_auto_free.dew");
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, &auto_exe);
+    let b1 = process_run(&dew, &argv, &cwd);
+    assert(b1.spawn_err == 0 && b1.exit_code == 0);
+    let bin1: Array<U8> = [];
+    assert(cli_read_file_all(&auto_exe, &bin1));
+    assert(ew_check_freestanding_elf(&bin1));
+    assert(fs_elf_section_size(&bin1, ".rodata") == 0u64);
+    assert(fs_elf_section_size(&bin1, ".bss") == 0u64);
+    assert(fs_elf_section_size(&bin1, ".text") < 512u64);
+    assert(!fs_elf_has_symbol(&bin1, "dd_checked_state"));
+    assert(!fs_elf_has_symbol(&bin1, "dd_checked_messages"));
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &auto_exe);
+    let r1 = process_run(&auto_exe, &argv, &cwd);
+    assert(r1.spawn_err == 0 && r1.exit_code == 0);
+
+    // 2. Numeric loop normal (Trap-Only: 0 B .bss, retains messages) vs --prove (Proof-Earned Auto-Freestanding: 0 B .rodata, 0 B .bss)
+    let norm_exe: Array<U8> = [];
+    let prove_exe: Array<U8> = [];
+    Path::join_str(&work, "loop_norm", &norm_exe);
+    Path::join_str(&work, "loop_prove", &prove_exe);
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &dew);
+    argv_push_str(&argv, "build");
+    argv_push_str(&argv, "fixtures/footprint_slice_prove_loop.dew");
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, &norm_exe);
+    let b2 = process_run(&dew, &argv, &cwd);
+    assert(b2.spawn_err == 0 && b2.exit_code == 0);
+
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &dew);
+    argv_push_str(&argv, "build");
+    argv_push_str(&argv, "--prove");
+    argv_push_str(&argv, "fixtures/footprint_slice_prove_loop.dew");
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, &prove_exe);
+    let b3 = process_run(&dew, &argv, &cwd);
+    assert(b3.spawn_err == 0 && b3.exit_code == 0);
+
+    let bin2: Array<U8> = [];
+    let bin3: Array<U8> = [];
+    assert(cli_read_file_all(&norm_exe, &bin2));
+    assert(cli_read_file_all(&prove_exe, &bin3));
+    assert(fs_elf_section_size(&bin2, ".bss") == 0u64);
+    assert(fs_elf_has_symbol(&bin2, "dd_checked_messages"));
+    assert(!fs_elf_has_symbol(&bin2, "dd_checked_state"));
+    assert(fs_elf_section_size(&bin3, ".rodata") == 0u64);
+    assert(fs_elf_section_size(&bin3, ".bss") == 0u64);
+    assert(!fs_elf_has_symbol(&bin3, "dd_checked_messages"));
+    assert(bin3.length < bin2.length);
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &norm_exe);
+    let r2 = process_run(&norm_exe, &argv, &cwd);
+    assert(r2.spawn_err == 0 && r2.exit_code == 0);
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &prove_exe);
+    let r3 = process_run(&prove_exe, &argv, &cwd);
+    assert(r3.spawn_err == 0 && r3.exit_code == 0);
+
+    // 3. Deliberate division-by-zero in Trap-Only slice: exit 70 + "trap: division by zero\n"
+    let trap_exe: Array<U8> = [];
+    Path::join_str(&work, "trap_div0", &trap_exe);
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &dew);
+    argv_push_str(&argv, "build");
+    argv_push_str(&argv, "fixtures/footprint_slice_trap_div0.dew");
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, &trap_exe);
+    let b4 = process_run(&dew, &argv, &cwd);
+    assert(b4.spawn_err == 0 && b4.exit_code == 0);
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &trap_exe);
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let r4 = process_capture(&trap_exe, &argv, &cwd, &out_cap, &err_cap);
+    assert(r4.spawn_err == 0 && r4.exit_code == 70);
+    let expected_msg: Array<U8> = [];
+    let _ = bp_write_str(&expected_msg, "trap: division by zero");
+    assert(cli_buf_contains_ci(&err_cap, &expected_msg));
+
+    // 4. Array-only program: omits bytes.dew, packed_words.dew, references.dew, roots.dew, dd_fs_table, dd_tls_table
+    let arr_exe: Array<U8> = [];
+    Path::join_str(&work, "arr_only", &arr_exe);
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &dew);
+    argv_push_str(&argv, "build");
+    argv_push_str(&argv, "fixtures/footprint_slice_array_only.dew");
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, &arr_exe);
+    let b5 = process_run(&dew, &argv, &cwd);
+    assert(b5.spawn_err == 0 && b5.exit_code == 0);
+    let bin5: Array<U8> = [];
+    assert(cli_read_file_all(&arr_exe, &bin5));
+    assert(fs_elf_has_symbol(&bin5, "dd_array"));
+    assert(!fs_elf_has_symbol(&bin5, "ds_bytes_find_slice"));
+    assert(!fs_elf_has_symbol(&bin5, "ds_compiler_row_mask"));
+    assert(!fs_elf_has_symbol(&bin5, "dd_borrow_array"));
+    assert(!fs_elf_has_symbol(&bin5, "dd_reserve"));
+    assert(!fs_elf_has_symbol(&bin5, "dd_fs_table"));
+    assert(!fs_elf_has_symbol(&bin5, "dd_tls_table"));
+    bp_clear(&argv);
+    argv_push_bytes(&argv, &arr_exe);
+    let r5 = process_run(&arr_exe, &argv, &cwd);
+    assert(r5.spawn_err == 0 && r5.exit_code == 0);
+
+    cli_remove_tree(&work);
+}

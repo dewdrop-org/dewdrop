@@ -1,0 +1,580 @@
+// Regression & end-to-end test suite for Enum/Aggregate Mid-End Inlining,
+// Aggregate/Enum SRA, and Call-Site Constant-Tag Branch / OP_MATCH_TABLE Fusion.
+// Standalone & zero-stdlib-dependency: runs under `./build/dew test` across
+// x86-64, AArch64, RV64, and Wasm32.
+
+enum OptU32 {
+    None
+    Some(U32)
+}
+
+enum ResU32 {
+    Ok(U32)
+    Err(U32)
+}
+
+enum Tri {
+    Zero
+    One(U32)
+    Two(U32, U32)
+}
+
+enum FiveTag {
+    F0(U32)
+    F1(U32)
+    F2(U32)
+    F3(U32)
+    F4(U32)
+}
+
+enum OptF64 {
+    FNone
+    FSome(F64)
+}
+
+struct Pair {
+    a: U32
+    b: U32
+}
+
+// 9-word aggregate enum: exercises sret OP_OBJECT_REPLACE + multi-word SRA + tag fusion.
+enum HugeEnum {
+    HEmpty
+    HFull(U32, U32, U32, U32, U32, U32, U32, U32)
+}
+
+// 64-bit TY_STRING (2-word on 64-bit targets) flanked by U32 fields: exercises
+// elem_is_wide(module, TY_STRING) and exact-type SRA without mis-rebranding.
+struct StrTagged {
+    tag: U32
+    label: String
+    tail: U32
+}
+
+enum StrChoice {
+    SLeft(U32, String, U32)
+    SRight(U32, String, U32)
+}
+
+// Narrow integer / Bool variants sharing payload word 1: exercises dew_sra_type_compat
+// (must not emit unmasked OP_REBRAND between U32/I8/U8/Bool).
+enum NarrowMix {
+    NBool(Bool)
+    NU8(U8)
+    NI8(I8)
+    NU32(U32)
+}
+
+// 6-word struct for OP_OBJECT_REPLACE ordering and chained sret forwarding tests.
+struct BigBox {
+    mut a: U32
+    b: U32
+    c: U32
+    d: U32
+    e: U32
+    mut f: U32
+}
+
+// ----------------------------------------------------------------------------
+// Callee helpers
+// ----------------------------------------------------------------------------
+
+fn eim_make_opt(x: U32) -> OptU32 {
+    if (x & 1u32) == 0u32 {
+        OptU32::Some(x + 10u32)
+    } else {
+        OptU32::None
+    }
+}
+
+fn eim_always_some(x: U32) -> OptU32 {
+    OptU32::Some(x * 3u32 + 1u32)
+}
+
+fn eim_unwrap_or(o: OptU32, def: U32) -> U32 {
+    match o {
+        OptU32::Some(v) => v
+        OptU32::None => def
+    }
+}
+
+fn eim_make_res(x: U32) -> ResU32 {
+    if x % 3u32 == 0u32 {
+        ResU32::Err(x + 100u32)
+    } else {
+        ResU32::Ok(x * 2u32)
+    }
+}
+
+fn eim_make_tri(x: U32) -> Tri {
+    let m = x % 3u32;
+    if m == 0u32 {
+        Tri::Zero
+    } else if m == 1u32 {
+        Tri::One(x + 5u32)
+    } else {
+        Tri::Two(x, x + 7u32)
+    }
+}
+
+// Nested if/else-if chain creating multi-level passthrough PHIs for 5 variants.
+fn eim_make_five(x: U32) -> FiveTag {
+    let m = x % 5u32;
+    if m == 0u32 {
+        FiveTag::F0(x + 1u32)
+    } else if m == 1u32 {
+        FiveTag::F1(x + 2u32)
+    } else if m == 2u32 {
+        FiveTag::F2(x + 3u32)
+    } else if m == 3u32 {
+        FiveTag::F3(x + 4u32)
+    } else {
+        FiveTag::F4(x + 5u32)
+    }
+}
+
+fn eim_make_pair(x: U32) -> Pair {
+    Pair::{ a: x + 3u32; b: x * 5u32 + 1u32 }
+}
+
+fn eim_sum_pair(p: Pair) -> U32 {
+    p.a + p.b
+}
+
+fn eim_make_huge(x: U32) -> HugeEnum {
+    if (x & 3u32) == 0u32 {
+        HugeEnum::HEmpty
+    } else {
+        HugeEnum::HFull(x, x + 1u32, x + 2u32, x + 3u32, x + 4u32, x + 5u32, x + 6u32, x + 7u32)
+    }
+}
+
+fn eim_make_opt_f64(x: U32) -> OptF64 {
+    if (x & 1u32) == 0u32 {
+        let base = if (x & 2u32) == 0u32 { 1.5 } else { 3.5 };
+        OptF64::FSome(base * 2.0)
+    } else {
+        OptF64::FNone
+    }
+}
+
+// Dense match in callee (exercises OP_MATCH_TABLE in callee on Wasm32 + native).
+fn eim_dense_callee_tag(x: U32) -> U32 {
+    match x % 6u32 {
+        0u32 => 11u32
+        1u32 => 22u32
+        2u32 => 33u32
+        3u32 => 44u32
+        4u32 => 55u32
+        _ => 66u32
+    }
+}
+
+fn eim_dense_callee_opt(x: U32) -> OptU32 {
+    let w = eim_dense_callee_tag(x);
+    if w >= 40u32 { OptU32::Some(w) } else { OptU32::None }
+}
+
+// Opaque consumer to test escaping aggregate safety.
+fn eim_consume_huge_escaped(h: HugeEnum) -> U32 {
+    let tag = match black_box(h) {
+        HugeEnum::HEmpty => 1u32
+        HugeEnum::HFull(a, b, _, _, _, _, _, z) => a + b + z
+    };
+    tag
+}
+
+fn eim_make_str_tagged(x: U32) -> StrTagged {
+    if (x & 1u32) == 0u32 {
+        StrTagged::{ tag: x + 1u32; label: "alpha"; tail: x + 100u32 }
+    } else {
+        StrTagged::{ tag: x + 2u32; label: "beta123"; tail: x + 200u32 }
+    }
+}
+
+fn eim_make_str_choice(x: U32) -> StrChoice {
+    if (x & 1u32) == 0u32 {
+        StrChoice::SLeft(x + 3u32, "hello", x + 30u32)
+    } else {
+        StrChoice::SRight(x + 4u32, "world!!", x + 40u32)
+    }
+}
+
+fn eim_make_narrow_mix(x: U32) -> NarrowMix {
+    let m = x % 4u32;
+    if m == 0u32 {
+        NarrowMix::NBool((x & 4u32) == 0u32)
+    } else if m == 1u32 {
+        NarrowMix::NU8(250u8)
+    } else if m == 2u32 {
+        NarrowMix::NI8(-5i8)
+    } else {
+        NarrowMix::NU32(0x1234_5602u32 + x)
+    }
+}
+
+fn eim_make_big_box(x: U32) -> BigBox {
+    BigBox::{ a: x; b: x + 1u32; c: x + 2u32; d: x + 3u32; e: x + 4u32; f: x + 5u32 }
+}
+
+fn eim_forward_huge(x: U32) -> HugeEnum {
+    let h = eim_make_huge(x);
+    h
+}
+
+fn eim_clone_big_box(b: BigBox) -> BigBox {
+    BigBox::{ a: b.a; b: b.b; c: b.c; d: b.d; e: b.e; f: b.f }
+}
+
+fn eim_big_box_copy_then_mutate(x: U32) -> U32 {
+    let src = eim_make_big_box(x);
+    let snap = eim_clone_big_box(src);
+    src.a = 9999u32;
+    src.f = 8888u32;
+    snap.a + snap.b + snap.c + snap.d + snap.e + snap.f + (src.a - 9990u32)
+}
+
+// ----------------------------------------------------------------------------
+// Call-site workloads
+// ----------------------------------------------------------------------------
+
+fn eim_loop_opt(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_opt(i) {
+            OptU32::Some(v) => { acc = acc + v; }
+            OptU32::None => { acc = acc + 1u32; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_non_loop_opt(x: U32) -> U32 {
+    match eim_make_opt(x) {
+        OptU32::Some(v) => v * 2u32
+        OptU32::None => 99u32
+    }
+}
+
+fn eim_loop_res(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_res(i) {
+            ResU32::Ok(v) => { acc = acc + v; }
+            ResU32::Err(e) => { acc = acc + e; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_tri(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_tri(i) {
+            Tri::Zero => { acc = acc + 1u32; }
+            Tri::One(a) => { acc = acc + a; }
+            Tri::Two(a, b) => { acc = acc + a + b; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_five(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_five(i) {
+            FiveTag::F0(v) => { acc = acc + v * 2u32; }
+            FiveTag::F1(v) => { acc = acc + v * 3u32; }
+            FiveTag::F2(v) => { acc = acc + v * 5u32; }
+            FiveTag::F3(v) => { acc = acc + v * 7u32; }
+            FiveTag::F4(v) => { acc = acc + v * 11u32; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Wildcard / multi-predecessor arm (F1, F2, F3, F4 all merge into `_` arm).
+fn eim_loop_five_wildcard(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_five(i) {
+            FiveTag::F0(v) => { acc = acc + v + 100u32; }
+            FiveTag::F2(v) => { acc = acc + v + 200u32; }
+            _ => { acc = acc + 7u32; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Dead/unreachable arm (callee always returns Some, caller still matches None).
+fn eim_loop_dead_arm(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_always_some(i) {
+            OptU32::Some(v) => { acc = acc + v; }
+            OptU32::None => { acc = acc + 999999u32; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Chained helpers: eim_unwrap_or(eim_make_opt(i), 7u32).
+fn eim_loop_chained(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        acc = acc + eim_unwrap_or(eim_make_opt(i), 7u32);
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Pair struct return + aggregate-param helper.
+fn eim_loop_pair(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        acc = acc + eim_sum_pair(eim_make_pair(i));
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Sret 9-word HugeEnum over > 512 iterations (verifies zero scratch exhaustion!).
+fn eim_loop_huge(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_huge(i) {
+            HugeEnum::HEmpty => { acc = acc + 1u32; }
+            HugeEnum::HFull(a, b, c, d, e, f, g, h) => {
+                acc = acc + a + b + c + d + e + f + g + h;
+            }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Float/XMM payload enum (tests MOD_FLAG_NO_XMM propagation).
+fn eim_loop_f64(n: U32) -> F64 {
+    var acc = 0.0;
+    var i = 0u32;
+    while i < n {
+        match eim_make_opt_f64(i) {
+            OptF64::FSome(v) => { acc = acc + v; }
+            OptF64::FNone => { acc = acc + 0.25; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Dense OP_MATCH_TABLE in caller alongside inlined dense enum callee.
+fn eim_caller_match_table(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        let base = match i % 6u32 {
+            0u32 => 1u32
+            1u32 => 3u32
+            2u32 => 5u32
+            3u32 => 7u32
+            4u32 => 9u32
+            _ => 11u32
+        };
+        let bonus = match eim_dense_callee_opt(i) {
+            OptU32::Some(v) => v
+            OptU32::None => 2u32
+        };
+        acc = acc + base + bonus;
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Regression test: pre-match branch jumps into a join block shared with a match arm.
+fn eim_shared_join_after_match(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        var delta = 0u32;
+        if (i % 4u32) == 0u32 {
+            delta = 50u32;
+        } else {
+            match eim_make_opt(i) {
+                OptU32::Some(v) => { delta = v + 1u32; }
+                OptU32::None => { delta = 3u32; }
+            }
+        }
+        acc = acc + delta;
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Escaping sret enum: must NOT be eliminated by SRA because it escapes to callee.
+fn eim_escaping_huge(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        let h = eim_make_huge(i);
+        let extra = match h {
+            HugeEnum::HEmpty => 2u32
+            HugeEnum::HFull(a, _, _, _, _, _, _, z) => a + z
+        };
+        acc = acc + extra + eim_consume_huge_escaped(h);
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_str_tagged(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        let st = eim_make_str_tagged(i);
+        acc = acc + st.tag + st.label.length + st.tail;
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_str_choice(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_str_choice(i) {
+            StrChoice::SLeft(a, s, b) => { acc = acc + a + s.length + b; }
+            StrChoice::SRight(a, s, b) => { acc = acc + a + s.length * 2u32 + b; }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_narrow_mix(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_make_narrow_mix(i) {
+            NarrowMix::NBool(b) => { acc = acc + (if b { 10u32 } else { 20u32 }); }
+            NarrowMix::NU8(v) => { acc = acc + u32_from_u8(v); }
+            NarrowMix::NI8(v) => { acc = acc + (if i32_from_i8(v) == -5i32 { 5u32 } else { 999u32 }); }
+            NarrowMix::NU32(v) => { acc = acc + (v & 255u32); }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_forward_huge(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        match eim_forward_huge(i) {
+            HugeEnum::HEmpty => { acc = acc + 1u32; }
+            HugeEnum::HFull(a, b, c, d, e, f, g, h) => {
+                acc = acc + a + b + c + d + e + f + g + h;
+            }
+        }
+        i = i + 1u32;
+    }
+    acc
+}
+
+fn eim_loop_big_box_order(n: U32) -> U32 {
+    var acc = 0u32;
+    var i = 0u32;
+    while i < n {
+        acc = acc + eim_big_box_copy_then_mutate(i);
+        i = i + 1u32;
+    }
+    acc
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+test "enum_inline_match: Option, Result, Tri, FiveTag, and non-loop call sites" {
+    assert(eim_loop_opt(black_box(10u32)) == 75u32);
+    assert(eim_non_loop_opt(black_box(4u32)) == 28u32);
+    assert(eim_non_loop_opt(black_box(5u32)) == 99u32);
+    // Result: i=0..9 -> errs at 0,3,6,9 (100+103+106+109=418), oks at 1,2,4,5,7,8 (2*(1+2+4+5+7+8)=54) -> 472
+    assert(eim_loop_res(black_box(10u32)) == 472u32);
+    // Tri: i=0..8 -> Zero: 0,3,6 (3*1=3); One: 1,4,7 (6+9+12=27); Two: 2,5,8 ((2+9)+(5+12)+(8+15)=51) -> 81
+    assert(eim_loop_tri(black_box(9u32)) == 81u32);
+    // FiveTag: i=0..9
+    // i=0: 1*2=2, i=1: 3*3=9, i=2: 5*5=25, i=3: 7*7=49, i=4: 9*11=99 (sum 0..4 = 184)
+    // i=5: 6*2=12, i=6: 8*3=24, i=7: 10*5=50, i=8: 12*7=84, i=9: 14*11=154 (sum 5..9 = 324) -> 508
+    assert(eim_loop_five(black_box(10u32)) == 508u32);
+    // Wildcard: i=0: 101, i=2: 205, i=5: 106, i=7: 210, six others * 7 = 42 -> 664
+    assert(eim_loop_five_wildcard(black_box(10u32)) == 664u32);
+}
+
+test "enum_inline_match: dead arm, chained helpers, Pair struct, and OptF64 XMM" {
+    // always_some: sum_{i=0..9} (3i+1) = 3*45 + 10 = 145
+    assert(eim_loop_dead_arm(black_box(10u32)) == 145u32);
+    // chained: evens 0,2,4,6,8 -> 10+12+14+16+18 = 70; odds -> 5*7 = 35 -> 105
+    assert(eim_loop_chained(black_box(10u32)) == 105u32);
+    // pair: sum_{i=0..9} (6i+4) = 6*45 + 40 = 310
+    assert(eim_loop_pair(black_box(10u32)) == 310u32);
+    // f64: evens 0,4,8 -> 3.0 each (9.0); evens 2,6 -> 7.0 each (14.0); odds -> 5*0.25 = 1.25 -> 24.25
+    assert(eim_loop_f64(black_box(10u32)) == 24.25);
+}
+
+test "enum_inline_match: sret HugeEnum >512 iterations, match table, shared join, escaping" {
+    // HugeEnum: n=600 (> 256 default scratch slots!).
+    // For i%4==0 (150 items): +1 => 150.
+    // For i%4!=0 (450 items): 8*i + 28.
+    // sum_{i=0..599} i = 179700; sum_{k=0..149} 4k = 4*11175 = 44700; non-mult4 sum = 135000.
+    // 8*135000 + 28*450 + 150 = 1080000 + 12600 + 150 = 1092750.
+    assert(eim_loop_huge(black_box(600u32)) == 1092750u32);
+    // Dense match table in caller + callee: period 6 ->
+    // 0: 1+2=3, 1: 3+2=5, 2: 5+2=7, 3: 7+44=51, 4: 9+55=64, 5: 11+66=77 => sum=207; 2 periods = 414.
+    assert(eim_caller_match_table(black_box(12u32)) == 414u32);
+    // Shared join after match: i=0..7 ->
+    // 0:50, 1:3, 2:13, 3:3, 4:50, 5:3, 6:17, 7:3 => 142
+    assert(eim_shared_join_after_match(black_box(8u32)) == 142u32);
+    // Escaping HugeEnum: i=0..7 ->
+    // 0,4: 2+1 = 3 each (6)
+    // i=1,2,3,5,6,7: extra=(2i+7), consumed=(3i+8) => 5i+15
+    // sum of i in {1,2,3,5,6,7} = 24 => 5*24 + 6*15 = 120 + 90 = 210; total = 216
+    assert(eim_escaping_huge(black_box(8u32)) == 216u32);
+}
+
+test "enum_inline_match: 64-bit TY_STRING SRA, narrow mix, and OP_OBJECT_REPLACE ordering" {
+    // StrTagged: i=0..7
+    // even i (0,2,4,6): (i+1) + 5 + (i+100) = 2i + 106 -> sum = 2*12 + 424 = 448
+    // odd  i (1,3,5,7): (i+2) + 7 + (i+200) = 2i + 209 -> sum = 2*16 + 836 = 868 -> total = 1316
+    assert(eim_loop_str_tagged(black_box(8u32)) == 1316u32);
+    // StrChoice: i=0..7
+    // even i (0,2,4,6): (i+3) + 5 + (i+30) = 2i + 38 -> sum = 24 + 152 = 176
+    // odd  i (1,3,5,7): (i+4) + 14 + (i+40) = 2i + 58 -> sum = 32 + 232 = 264 -> total = 440
+    assert(eim_loop_str_choice(black_box(8u32)) == 440u32);
+    // NarrowMix: i=0..7
+    // i=0: NBool(true)=10, i=1: NU8(250)=250, i=2: NI8(-5)+10=5, i=3: (0x02+3)=5
+    // i=4: NBool(false)=20, i=5: NU8(250)=250, i=6: NI8(-5)+10=5, i=7: (0x02+7)=9
+    // total = 10+250+5+5 + 20+250+5+9 = 270 + 284 = 554
+    assert(eim_loop_narrow_mix(black_box(8u32)) == 554u32);
+    // Chained sret OP_OBJECT_REPLACE HugeEnum over > 256 iterations (n=320):
+    // mult4 (80 items): +1 => 80
+    // non-mult4 (240 items): 8*i + 28; sum_{0..319} i = 51040; mult4 sum = 4*3160 = 12640; non-mult4 sum = 38400
+    // 8*38400 + 28*240 + 80 = 307200 + 6720 + 80 = 314000
+    assert(eim_loop_forward_huge(black_box(320u32)) == 314000u32);
+    // BigBox copy-then-mutate: each i -> (6i + 15) + 9 = 6i + 24; i=0..9 -> 6*45 + 240 = 510
+    assert(eim_loop_big_box_order(black_box(10u32)) == 510u32);
+}

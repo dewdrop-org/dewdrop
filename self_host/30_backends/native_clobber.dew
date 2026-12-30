@@ -3830,6 +3830,7 @@ const CLOBBER_SP_LEAVE: U32 = 4u32
 const CLOBBER_SP_CLOBBER: U32 = 5u32
 const CLOBBER_SP_LEA_FP: U32 = 6u32
 const CLOBBER_SP_LEA_SP: U32 = 7u32
+const CLOBBER_FL_TRAP_STUB: U32 = 1u32 << 25
 
 // Return u32_pair(kind, count_or_emul) for an RVV OP-V (opcode 0x57) instruction:
 //   0 = vset* (updates cur_lmul = count, writes GP rd)
@@ -5402,6 +5403,18 @@ fn x86_clobber_check_edge_moves(ins: Words, move_log: Words) -> U32 {
 //   - Exact epilogue restores before every `ret`
 //   - Structural `MOD_FLAG_NO_XMM` across reads, writes, compares, stores, and vector-state ops (`vzeroupper`)
 //   - 16-byte SP alignment at every `call` site, exact SP balance at every `ret`, and Win64 32-byte shadow space
+local fn x86_advance_trap_cursor(trap_pcs: Words, cur: U32, disp_pc: U32) -> U32 {
+    returns(r => r <= trap_pcs.length)
+    let n = trap_pcs.length;
+    var k = if cur <= n { cur } else { n };
+    while k < n && trap_pcs[k] < disp_pc {
+        invariant k <= n;
+        decreases n - k;
+        k = k + 1u32;
+    }
+    k
+}
+
 //   - Fail-closed rejection (`191`) of any unrecognized/truncated opcode (including string ops 0xA6/A7/AC..AF)
 #locality("cold")
 fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_span: U64, saved_masks: U64, fixups: Words) -> U32 {
@@ -5442,6 +5455,23 @@ fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
     if n_insns == 0u32 { return 0u32; }
 
     // Pass 1b: Identify basic-block leaders and resolve direct jump target indices.
+    let trap_pcs_buf: Array<U32> = [];
+    let fcnt = fixups.length / 3u32;
+    var fk = 0u32;
+    while fk < fcnt {
+        invariant fk <= fcnt;
+        decreases fcnt - fk;
+        let fi = fk * 3u32;
+        if fixups[fi] == 5u32 {
+            trap_pcs_buf.push(fixups[fi + 1u32]);
+        }
+        fk = fk + 1u32;
+    }
+    let trap_cnt = trap_pcs_buf.length;
+    if trap_cnt > 1u32 {
+        sl_sort_u32(&trap_pcs_buf, trap_cnt);
+    }
+    var trap_cur = 0u32;
     let is_ldr_buf: Array<U32> = [];
     append_zero_words(&is_ldr_buf, n_insns);
     is_ldr_buf[0] = 1u32;
@@ -5460,12 +5490,26 @@ fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
         } else if kind == CLOBBER_K_ICALL {
             has_dew_sysv_call = true;
         } else if kind == CLOBBER_K_UJMP || kind == CLOBBER_K_CJMP {
-            let tpc = insns_buf[ib + 4u32];
-            let tidx = x86_find_insn_by_pc(&insns_buf, n_insns, tpc);
-            if tidx == U32_MAX { return 191u32; }
-            insns_buf[ib + 4u32] = tidx;
-            is_ldr_buf[tidx] = 1u32;
-            if ii + 1u32 < n_insns { is_ldr_buf[ii + 1u32] = 1u32; }
+            let next_pc = insns_buf[ib + 1u32];
+            var is_trap_stub = false;
+            if trap_cnt != 0u32 && next_pc >= 4u32 {
+                let disp_pc = next_pc - 4u32;
+                trap_cur = x86_advance_trap_cursor(&trap_pcs_buf, trap_cur, disp_pc);
+                is_trap_stub = trap_cur < trap_cnt && trap_pcs_buf[trap_cur] == disp_pc;
+            }
+            if is_trap_stub {
+                let new_kind = if kind == CLOBBER_K_UJMP { CLOBBER_K_TRAP } else { CLOBBER_K_CJMP };
+                insns_buf[ib + 3u32] = (fl & (U32_MAX ^ 15u32)) | new_kind | CLOBBER_FL_TRAP_STUB;
+                insns_buf[ib + 4u32] = U32_MAX;
+                if ii + 1u32 < n_insns { is_ldr_buf[ii + 1u32] = 1u32; }
+            } else {
+                let tpc = insns_buf[ib + 4u32];
+                let tidx = x86_find_insn_by_pc(&insns_buf, n_insns, tpc);
+                if tidx == U32_MAX { return 191u32; }
+                insns_buf[ib + 4u32] = tidx;
+                is_ldr_buf[tidx] = 1u32;
+                if ii + 1u32 < n_insns { is_ldr_buf[ii + 1u32] = 1u32; }
+            }
         } else if kind == CLOBBER_K_RET || kind == CLOBBER_K_TRAP || kind == CLOBBER_K_IJMP {
             if ii + 1u32 < n_insns { is_ldr_buf[ii + 1u32] = 1u32; }
         }
@@ -5755,9 +5799,9 @@ fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
             }
 
             // ABI stack checks on reachable paths:
-            //   - CALL: 16-byte alignment (`sp_d & 15 == 8`) + Win64 variadic 32-byte shadow space
+            //   - CALL / trap-stub branch: 16-byte alignment (`sp_d & 15 == 8`) + Win64 variadic 32-byte shadow space
             //   - RET / IJMP: exact SP balance (`sp_d == 0`) + all callee-saved GP/XMM restored
-            if reachable && (kind == CLOBBER_K_CALL || kind == CLOBBER_K_ICALL) {
+            if reachable && (kind == CLOBBER_K_CALL || kind == CLOBBER_K_ICALL || (fl & CLOBBER_FL_TRAP_STUB) != 0u32) {
                 if sp_d == CLOBBER_SP_UNKNOWN || (sp_d & 15u32) != 8u32 {
                     return 128u32 + X86_REG_RSP;
                 }
@@ -5798,15 +5842,17 @@ fn native_x86_code_check_clobbers(code: Words, module: Words, fn_row: U32, pc_sp
             }
             if (last_kind == CLOBBER_K_UJMP || last_kind == CLOBBER_K_CJMP) && !is_probe_loop {
                 let tgt_i = insns_buf[last_ib + 4u32];
-                let succ_t = insns_buf[(tgt_i << 3) + 7u32];
-                if clobber_merge_bb_state(ClobberBbMerge::{
-                    bb_st: &bb_st_buf; bb_slots: &bb_slots_buf; cur_slots: &cur_slots_buf;
-                    dst_meta: u32_pair(succ_t, 18u32); in_masks: u32_pair(sgp, sfp);
-                    in_dirty: u32_pair(dgp, dfp); in_sp_fp: u32_pair(sp_d, fp_d); in_aux: u32_pair(min_rbp, r11_imm);
-                }) {
-                    if bb_st_buf[succ_t * 12u32 + 11u32] == 0u32 {
-                        bb_st_buf[succ_t * 12u32 + 11u32] = 1u32;
-                        wl_buf.push(succ_t);
+                if tgt_i != U32_MAX {
+                    let succ_t = insns_buf[(tgt_i << 3) + 7u32];
+                    if clobber_merge_bb_state(ClobberBbMerge::{
+                        bb_st: &bb_st_buf; bb_slots: &bb_slots_buf; cur_slots: &cur_slots_buf;
+                        dst_meta: u32_pair(succ_t, 18u32); in_masks: u32_pair(sgp, sfp);
+                        in_dirty: u32_pair(dgp, dfp); in_sp_fp: u32_pair(sp_d, fp_d); in_aux: u32_pair(min_rbp, r11_imm);
+                    }) {
+                        if bb_st_buf[succ_t * 12u32 + 11u32] == 0u32 {
+                            bb_st_buf[succ_t * 12u32 + 11u32] = 1u32;
+                            wl_buf.push(succ_t);
+                        }
                     }
                 }
             }
