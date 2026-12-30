@@ -432,6 +432,362 @@ fn emit_section(name: U32, kind: U32, flags: U32, extent: U64, links: U64, sizes
 // Collect cold external runtime service indices that get one module-local 5-byte `jmp rel32`
 // thunk at the end of `.text` on x86-64 (`group_count == 0`) so cold calls resolve PC-relatively
 // with zero `.rela.text` entries per call site.
+local const ELF_FIXUP_TRAP_STUB: U32 = 5u32
+local const ELF_RV_TRAP_ISLAND_SPAN: U32 = 524288u32 // 512 KiB (< ±1 MiB RV64 JAL range with ≥256 KiB headroom)
+
+local fn elf_trap_reason_svc(reason: U32) -> U32 {
+    returns(s => s <= 33u32)
+    if reason == GUARD_REASON_RECUR_ENTER { return SVC_RECUR_ENTER; }
+    if reason == GUARD_REASON_RECUR_LEAVE { return SVC_RECUR_LEAVE; }
+    SVC_NUMERIC_TRAP
+}
+
+local fn elf_trap_reason_arg(reason: U32) -> U32 {
+    returns(a => a <= 11u32)
+    if reason == 7u32 { return 11u32; }
+    if reason < 5u32 { return reason; }
+    0u32
+}
+
+local fn elf_trap_stub_size(arch: U32, reason: U32) -> U32 {
+    returns(sz => sz >= 7u32 && sz <= 16u32)
+    let is_recur = reason == GUARD_REASON_RECUR_ENTER || reason == GUARD_REASON_RECUR_LEAVE;
+    if arch == TARGET_ARCH_AARCH64 { return if is_recur { 8u32 } else { 12u32 }; }
+    if arch == TARGET_ARCH_RISCV64 { return if is_recur { 12u32 } else { 16u32 }; }
+    if is_recur { return 7u32; }
+    if reason == 0u32 { return 9u32; }
+    12u32
+}
+
+local fn elf_trap_stub_call_off(arch: U32, reason: U32) -> U32 {
+    returns(off => off <= 5u32)
+    let is_recur = reason == GUARD_REASON_RECUR_ENTER || reason == GUARD_REASON_RECUR_LEAVE;
+    if is_recur { return 0u32; }
+    if arch == TARGET_ARCH_AARCH64 || arch == TARGET_ARCH_RISCV64 { return 4u32; }
+    if reason == 0u32 { return 2u32; }
+    5u32
+}
+
+local fn elf_trap_island_size(arch: U32, mask: U32) -> U32 {
+    var sz = 0u32;
+    var r = 0u32;
+    while r < 8u32 {
+        invariant r <= 8u32
+        decreases 8u32 - r
+        if ((mask >> r) & 1u32) != 0u32 {
+            sz = sz + elf_trap_stub_size(arch, r);
+        }
+        r = r + 1u32;
+    }
+    sz
+}
+
+local fn elf_trap_stub_offset_in_island(arch: U32, mask: U32, target_r: U32) -> U32 {
+    var off = 0u32;
+    var r = 0u32;
+    while r < target_r && r < 8u32 {
+        invariant r <= 8u32
+        decreases 8u32 - r
+        if ((mask >> r) & 1u32) != 0u32 {
+            off = off + elf_trap_stub_size(arch, r);
+        }
+        r = r + 1u32;
+    }
+    off
+}
+
+local fn elf_scan_routine_trap_mask(module: Words, fixups: Words, row: U32) -> U32 {
+    var mask = 0u32;
+    var patch = module[row + 5];
+    let stop = module[row + 13];
+    if patch >= stop { return 0u32; }
+    while patch < stop {
+        invariant patch <= stop
+        decreases stop - patch
+        let header = fixups[patch];
+        let wide = header >= 3221225472u32;
+        let kind = if wide { header & 7u32 } else { header >> 30 };
+        if kind == ELF_FIXUP_TRAP_STUB {
+            let r = (if wide { fixups[patch + 2] } else { (header >> 16) & 16383u32 }) & 7u32;
+            mask = mask | (1u32 << r);
+        }
+        let step = if wide { 3u32 } else { 1u32 };
+        if stop - patch < step { break; }
+        patch = patch + step;
+    }
+    mask
+}
+
+local fn elf_find_trap_stub(trap_islands: Words, grp: U32, from: U32, reason: U32, arch: U32) -> U32 {
+    let cnt = trap_islands.length / 4u32;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let i = k * 4u32;
+        if trap_islands[i] == grp {
+            let ioff = trap_islands[i + 1u32];
+            let imask = trap_islands[i + 2u32];
+            if ioff >= from && ((imask >> reason) & 1u32) != 0u32 {
+                return ioff + elf_trap_stub_offset_in_island(arch, imask, reason);
+            }
+        }
+        k = k + 1u32;
+    }
+    U32_MAX
+}
+
+local fn elf_patch_trap_branch(storage: Words, first: U32, at: U32, delta: U32, arch: U32) -> Unit {
+    if arch == TARGET_ARCH_AARCH64 {
+        assert(delta <= 134217724u32 || delta >= 4160749568u32);
+        let imm26 = (delta >> 2) & 67108863u32;
+        prove imm26 <= 67108863u32;
+        let _ = patch_packed_word(storage, first, at, 335544320u32 | imm26); // b imm26
+        return;
+    }
+    if arch == TARGET_ARCH_RISCV64 {
+        let existing = storage[first + (at >> 2)];
+        if (existing & 127u32) == 111u32 {
+            assert(delta < 1048576u32 || delta >= 4293918720u32);
+            let enc = ((delta & 1048576u32) << 11) | ((delta & 2046u32) << 20) |
+                ((delta & 2048u32) << 9) | (delta & 1044480u32) | 111u32; // jal x0, delta
+            let _ = patch_packed_word(storage, first, at, enc);
+        } else {
+            // auipc t4, hi20; jalr x0, lo12(t4)
+            let upper = (delta + 2048u32) >> 12;
+            let u20 = upper & 1048575u32;
+            let lower = (delta - (upper << 12)) & 4095u32;
+            prove u20 <= 1048575u32 && lower <= 4095u32;
+            let _ = patch_packed_word(storage, first, at, (u20 << 12) | (29u32 << 7) | 23u32);
+            let _ = patch_packed_word(storage, first, at + 4u32, (lower << 20) | (29u32 << 15) | 103u32);
+        }
+        return;
+    }
+    // x86-64: jcc rel32 / jmp rel32 displacement at `at`
+    let _ = patch_packed_word(storage, first, at, delta - 4u32);
+}
+
+// Returns `target_off + 1` if `sym_idx` is defined locally in the same section and reachable
+// PC-relatively from `call_off`, or 0 if an ELF relocation is needed.
+local fn elf_trap_stub_local_addr(
+    addresses: Words,
+    index_groups: Words,
+    grp_and_cnt: U64,
+    sym_idx: U32,
+    call_off: U32,
+    arch: U32
+) -> U32 {
+    if sym_idx >= addresses.length { return 0u32; }
+    prove sym_idx < addresses.length;
+    let addr1 = addresses[sym_idx];
+    if addr1 == 0u32 { return 0u32; }
+    let grp = u32_low(grp_and_cnt);
+    let gcnt = u32_high(grp_and_cnt);
+    if gcnt != 0u32 && (sym_idx >= index_groups.length || index_groups[sym_idx] != grp) {
+        return 0u32;
+    }
+    let delta = (addr1 - 1u32) - call_off;
+    if arch == TARGET_ARCH_AARCH64 && !(delta <= 134217724u32 || delta >= 4160749568u32) {
+        return 0u32;
+    }
+    addr1
+}
+
+local fn elf_emit_trap_island_bytes(
+    module: Words,
+    addresses: Words,
+    index_groups: Words,
+    grp_and_cnt: U64,
+    off_and_mask: U64,
+    arch: U32
+) -> Unit {
+    let rflags = runtime_flags(module);
+    let base_off = u32_low(off_and_mask);
+    let mask = u32_high(off_and_mask);
+    var cur = base_off;
+    var r = 0u32;
+    while r < 8u32 {
+        invariant r <= 8u32
+        decreases 8u32 - r
+        if ((mask >> r) & 1u32) != 0u32 {
+            let svc = elf_trap_reason_svc(r);
+            let sym_idx = runtime_index(rflags, svc);
+            let is_recur = r == GUARD_REASON_RECUR_ENTER || r == GUARD_REASON_RECUR_LEAVE;
+            let arg_val = elf_trap_reason_arg(r);
+            let call_off = cur + elf_trap_stub_call_off(arch, r);
+            let loc1 = elf_trap_stub_local_addr(addresses, index_groups, grp_and_cnt, sym_idx, call_off, arch);
+            if arch == TARGET_ARCH_X86_64 {
+                if !is_recur {
+                    if r == 0u32 {
+                        artifact_chunk(0xFF31u64, 2u32); // xor edi, edi
+                    } else {
+                        artifact_chunk(0xBFu64 | (u32_pair(arg_val, 0u32) << 8u64), 5u32); // mov edi, imm32
+                    }
+                }
+                let rel32 = if loc1 != 0u32 { (loc1 - 1u32) - (call_off + 5u32) } else { 0u32 };
+                artifact_chunk(0xE8u64 | (u32_pair(rel32, 0u32) << 8u64), 5u32); // call rel32
+                artifact_chunk(0x0B0Fu64, 2u32); // ud2
+            } else if arch == TARGET_ARCH_AARCH64 {
+                if !is_recur {
+                    emit_little(0x5280_0000u32 | (arg_val << 5), 4u32); // movz w0, #arg_val
+                }
+                let bl_word = if loc1 != 0u32 {
+                    let delta = (loc1 - 1u32) - call_off;
+                    2483027968u32 | ((delta >> 2) & 67108863u32)
+                } else { 2483027968u32 }; // bl #0
+                emit_little(bl_word, 4u32);
+                emit_little(0xD420_0000u32, 4u32); // brk #0
+            } else {
+                // TARGET_ARCH_RISCV64
+                if !is_recur {
+                    emit_little(0x0000_0513u32 | (arg_val << 20), 4u32); // addi a0, x0, arg_val
+                }
+                if loc1 != 0u32 {
+                    let delta = (loc1 - 1u32) - call_off;
+                    let upper = (delta + 2048u32) >> 12;
+                    let u20 = upper & 1048575u32;
+                    let lower = (delta - (upper << 12)) & 4095u32;
+                    emit_little((u20 << 12) | (1u32 << 7) | 23u32, 4u32); // auipc ra, hi20
+                    emit_little((lower << 20) | (1u32 << 15) | (1u32 << 7) | 103u32, 4u32); // jalr ra, lo12(ra)
+                } else {
+                    emit_little(0x0000_0097u32, 4u32); // auipc ra, 0
+                    emit_little(0x0000_80E7u32, 4u32); // jalr ra, ra, 0
+                }
+                emit_little(0x0010_0073u32, 4u32); // ebreak
+            }
+            cur = cur + elf_trap_stub_size(arch, r);
+        }
+        r = r + 1u32;
+    }
+}
+
+local fn elf_count_trap_island_relocs(
+    module: Words,
+    addresses: Words,
+    index_groups: Words,
+    trap_islands: Words,
+    grp_and_cnt: U64,
+    arch: U32
+) -> U32 {
+    let rflags = runtime_flags(module);
+    let grp = u32_low(grp_and_cnt);
+    let n = trap_islands.length;
+    var count = 0u32;
+    var i = 0u32;
+    while i + 3u32 < n {
+        if trap_islands[i] == grp {
+            var cur = trap_islands[i + 1u32];
+            let mask = trap_islands[i + 2u32];
+            var r = 0u32;
+            while r < 8u32 {
+                invariant r <= 8u32
+                decreases 8u32 - r
+                if ((mask >> r) & 1u32) != 0u32 {
+                    let sym_idx = runtime_index(rflags, elf_trap_reason_svc(r));
+                    let call_off = cur + elf_trap_stub_call_off(arch, r);
+                    if elf_trap_stub_local_addr(addresses, index_groups, grp_and_cnt, sym_idx, call_off, arch) == 0u32 {
+                        count = count + 1u32;
+                    }
+                    cur = cur + elf_trap_stub_size(arch, r);
+                }
+                r = r + 1u32;
+            }
+        }
+        i = i + 4u32;
+    }
+    count
+}
+
+local fn elf_emit_trap_island_relocs(
+    module: Words,
+    addresses: Words,
+    index_groups: Words,
+    indices: Words,
+    trap_islands: Words,
+    grp_cnt_arch: U64
+) -> Unit {
+    let rflags = runtime_flags(module);
+    let grp = u32_low(grp_cnt_arch) & 65535u32;
+    let arch = u32_low(grp_cnt_arch) >> 16;
+    let gcnt = u32_high(grp_cnt_arch);
+    let grp_and_cnt = u32_pair(grp, gcnt);
+    let n = trap_islands.length;
+    var i = 0u32;
+    while i + 3u32 < n {
+        if trap_islands[i] == grp {
+            var cur = trap_islands[i + 1u32];
+            let mask = trap_islands[i + 2u32];
+            var r = 0u32;
+            while r < 8u32 {
+                invariant r <= 8u32
+                decreases 8u32 - r
+                if ((mask >> r) & 1u32) != 0u32 {
+                    let sym_idx = runtime_index(rflags, elf_trap_reason_svc(r));
+                    let call_off = cur + elf_trap_stub_call_off(arch, r);
+                    if elf_trap_stub_local_addr(addresses, index_groups, grp_and_cnt, sym_idx, call_off, arch) == 0u32 {
+                        let esym = indices[sym_idx];
+                        assert(esym != 0u32);
+                        if arch == TARGET_ARCH_X86_64 {
+                            emit_little(call_off + 1u32, 8u32);
+                            artifact_chunk(u32_pair(4u32, esym), 8u32); // R_X86_64_PLT32
+                            artifact_chunk(18446744073709551612u64, 8u32); // -4
+                        } else if arch == TARGET_ARCH_AARCH64 {
+                            emit_little(call_off, 8u32);
+                            artifact_chunk(u32_pair(283u32, esym), 8u32); // R_AARCH64_CALL26
+                            zero_bytes(8u32);
+                        } else {
+                            emit_little(call_off, 8u32);
+                            artifact_chunk(u32_pair(19u32, esym), 8u32); // R_RISCV_CALL_PLT
+                            zero_bytes(8u32);
+                        }
+                    }
+                    cur = cur + elf_trap_stub_size(arch, r);
+                }
+                r = r + 1u32;
+            }
+        }
+        i = i + 4u32;
+    }
+}
+
+local fn elf_emit_trap_island_syms(table: Words, strings: Words, trap_islands: Words, arch: U32, first_loc: U32) -> Unit {
+    let n = trap_islands.length;
+    var isl_idx = 0u32;
+    var i = 0u32;
+    while i + 3u32 < n {
+        let grp = trap_islands[i];
+        var cur = trap_islands[i + 1u32];
+        let mask = trap_islands[i + 2u32];
+        let sh = if grp == 0u32 { 1u32 } else { loc_shndx(grp, first_loc) };
+        var r = 0u32;
+        while r < 8u32 {
+            invariant r <= 8u32
+            decreases 8u32 - r
+            if ((mask >> r) & 1u32) != 0u32 {
+                let ssz = elf_trap_stub_size(arch, r);
+                let start = strings[0];
+                let dlen = elf_decimal_len(isl_idx);
+                let next = start + 10u32 + dlen + 3u32; // ".Ldd_trap_" (10) + digits + "_" (1) + digit (1) + NUL (1)
+                strings[0] = next;
+                prove strings[0] == next;
+                if strings[1] != 0u32 {
+                    bytes(".Ldd_trap_");
+                    elf_emit_decimal(isl_idx);
+                    artifact_word(95u32); // '_'
+                    artifact_word(48u32 + r);
+                    artifact_word(0u32);
+                }
+                // STB_LOCAL (0) | STT_FUNC (2)
+                let _ = elf_symbol(table, start, (sh << 16) | 2u32, cur, ssz);
+                cur = cur + ssz;
+            }
+            r = r + 1u32;
+        }
+        isl_idx = isl_idx + 1u32;
+        i = i + 4u32;
+    }
+}
+
 local fn elf_collect_cold_thunks(module: Words, routines: Words, thunk_syms: Words, thunk_svcs: Words) -> Unit {
     if freestanding_module(module) || routines.length < 64u32 { return; }
     let rflags = runtime_flags(module);
@@ -496,12 +852,12 @@ local fn elf_emit_cold_thunk_syms(table: Words, strings: Words, thunk_svcs: Word
 // fixups (+13), its cached byte count (+16), and its total byte count (+17).
 // The spill offset is in +4, the first fixup in +5, and a suffix placed
 // in another retired tape has its word offset in +7.
-fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_base: U32) -> U64 {
+fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_base: U32, addresses: Words) -> U64 {
     let module = ctx.module;
     let routines = ctx.routines;
     let overflow = ctx.overflow;
     let fixups = ctx.fixups;
-    let addresses: Array<U32> = [];
+    let trap_islands = ctx.trap_islands;
     let end = routines.length;
     var max_idx = 0u32;
     var ordinal = 0u32;
@@ -523,7 +879,7 @@ fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_bas
         ti = ti + 1u32;
     }
     if end != 0 || thunk_syms.length != 0u32 {
-        let _ = append_zero_words(&addresses, max_idx + 1);
+        let _ = append_zero_words(addresses, max_idx + 1);
     }
     ordinal = 0;
     while ordinal < end {
@@ -546,7 +902,8 @@ fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_bas
     let arch = u32_high(layout);
     let mod_payload = module[module_info(module) + 4];
     var payload = 0u32;
-    var relocations = thunk_syms.length;
+    let empty_ig: Array<U32> = [];
+    var relocations = thunk_syms.length + elf_count_trap_island_relocs(module, addresses, &empty_ig, trap_islands, 0u64, arch);
     ordinal = 0;
     while ordinal < end {
         let row = routines[ordinal];
@@ -576,6 +933,10 @@ fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_bas
                         fixups[patch] = header | (if wide { 2u32 } else { U32_SIGN_BIT });
                         relocations = relocations + 1;
                     }
+                } else if kind == ELF_FIXUP_TRAP_STUB {
+                    let stub_off = elf_find_trap_stub(trap_islands, 0u32, from, destination & 7u32, arch);
+                    assert(stub_off != U32_MAX);
+                    elf_patch_trap_branch(storage, first, at, stub_off - from, arch);
                 } else if kind == 4 {
                     relocations = relocations + (if arch >= 2 { 2u32 } else { 1u32 });
                 } else if kind == 3 {
@@ -652,21 +1013,44 @@ fn elf_fn_align(module: Words, row: U32) -> U32 {
     1u32
 }
 
-fn emit_native_text(module: Words, routines: Words, overflow: Words, arch: U32) -> U32 {
-    returns(r => r == 0u32)
+fn emit_native_text(ctx: &ElfEmitCtx, addresses: Words, limit_off: U32, arch: U32) -> U32 {
+    returns(r => r >= limit_off)
+    let module = ctx.module;
+    let routines = ctx.routines;
+    let overflow = ctx.overflow;
+    let trap_islands = ctx.trap_islands;
+    let empty_ig: Array<U32> = [];
     var cursor = 0u32;
+    var isl = 0u32;
+    let n_isl = trap_islands.length;
     var ordinal = 0u32;
     while ordinal < routines.length {
         let row = routines[ordinal];
         if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN {
+            let count = module[row + 17];
+            if count == 0u32 {
+                ordinal = ordinal + 1;
+                continue;
+            }
             let text_at = module[row + 11];
+            while isl + 3u32 < n_isl {
+                if trap_islands[isl] != 0u32 { isl = isl + 4u32; continue; }
+                let ioff = trap_islands[isl + 1u32];
+                if ioff >= text_at { break; }
+                if ioff > cursor {
+                    emit_text_pad(ioff - cursor, arch);
+                    cursor = ioff;
+                }
+                elf_emit_trap_island_bytes(module, addresses, &empty_ig, 0u64, u32_pair(ioff, trap_islands[isl + 2u32]), arch);
+                cursor = ioff + trap_islands[isl + 3u32];
+                isl = isl + 4u32;
+            }
             if text_at > cursor {
                 emit_text_pad(text_at - cursor, arch);
                 cursor = text_at;
             }
             let cached = module[row + 12];
             let cached_bytes = module[row + 16];
-            let count = module[row + 17];
             if cached_bytes != 0 { emit_packed_words(module, cached, cached_bytes); }
             if count != cached_bytes {
                 let suffix = module[row + 7];
@@ -677,7 +1061,23 @@ fn emit_native_text(module: Words, routines: Words, overflow: Words, arch: U32) 
         }
         ordinal = ordinal + 1;
     }
-    0
+    while isl + 3u32 < n_isl {
+        if trap_islands[isl] != 0u32 { isl = isl + 4u32; continue; }
+        let ioff = trap_islands[isl + 1u32];
+        if ioff >= limit_off { break; }
+        if ioff > cursor {
+            emit_text_pad(ioff - cursor, arch);
+            cursor = ioff;
+        }
+        elf_emit_trap_island_bytes(module, addresses, &empty_ig, 0u64, u32_pair(ioff, trap_islands[isl + 2u32]), arch);
+        cursor = ioff + trap_islands[isl + 3u32];
+        isl = isl + 4u32;
+    }
+    if limit_off > cursor {
+        emit_text_pad(limit_off - cursor, arch);
+        cursor = limit_off;
+    }
+    cursor
 }
 
 fn emit_native_relocations(module: Words, routines: Words, fixups: Words, indices: Words, arch_and_anchor: U64) -> U32 {
@@ -808,11 +1208,11 @@ fn elf_emit_static_section_relocs(
     }
 }
 
-fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text: U64) -> U32 {
+fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, trap_islands: Words, text: U64) -> U32 {
     returns(r => r <= 1u32)
     let empty_tokens: Array<U64> = [];
     let empty_groups: Array<U32> = [];
-    let ctx = ElfEmitCtx::{ overflow: overflow; fixups: fixups; module: module; routines: routines; };
+    let ctx = ElfEmitCtx::{ overflow: overflow; fixups: fixups; module: module; routines: routines; trap_islands: trap_islands; };
     emit_elf_core(ctx, &empty_tokens, &empty_groups, text)
 }
 
@@ -1677,10 +2077,14 @@ fn elf_symbols_locality_globals(module: Words, table: Words, strings: Words, ind
     table[0]
 }
 
-fn patch_native_text_locality(module: Words, routines: Words, overflow: Words, fixups: Words, index_groups: Words, rel_and_layout: Words) -> U32 {
+fn patch_native_text_locality(ctx: &ElfEmitCtx, index_groups: Words, rel_and_layout: Words, addresses: Words, group_count: U32) -> U32 {
+    let module = ctx.module;
+    let routines = ctx.routines;
+    let overflow = ctx.overflow;
+    let fixups = ctx.fixups;
+    let trap_islands = ctx.trap_islands;
     let data = rel_and_layout[0];
     let arch = rel_and_layout[1];
-    let addresses: Array<U32> = [];
     var ordinal = 0u32;
     let end = routines.length;
     if end == 0 { return 0; }
@@ -1693,6 +2097,12 @@ fn patch_native_text_locality(module: Words, routines: Words, overflow: Words, f
             addresses[index] = module[row + 11] + 1;
         }
         ordinal = ordinal + 1;
+    }
+    var g = 0u32;
+    while g <= group_count {
+        rel_and_layout[2 + g] = rel_and_layout[2 + g] +
+            elf_count_trap_island_relocs(module, addresses, index_groups, trap_islands, u32_pair(g, group_count), arch);
+        g = g + 1u32;
     }
     var payload = 0u32;
     ordinal = 0;
@@ -1725,6 +2135,10 @@ fn patch_native_text_locality(module: Words, routines: Words, overflow: Words, f
                         fixups[patch] = header | (if wide { 2u32 } else { U32_SIGN_BIT });
                         rel_and_layout[2 + grp] = rel_and_layout[2 + grp] + 1;
                     }
+                } else if kind == ELF_FIXUP_TRAP_STUB {
+                    let stub_off = elf_find_trap_stub(trap_islands, grp, from, destination & 7u32, arch);
+                    assert(stub_off != U32_MAX);
+                    elf_patch_trap_branch(storage, first, at, stub_off - from, arch);
                 } else if kind == 4 {
                     rel_and_layout[2 + grp] = rel_and_layout[2 + grp] + (if arch >= 2 { 2u32 } else { 1u32 });
                 } else if kind == 3 {
@@ -1752,21 +2166,46 @@ fn patch_native_text_locality(module: Words, routines: Words, overflow: Words, f
     payload
 }
 
-fn emit_native_text_group(module: Words, group_routines: Words, overflow: Words, range: U64, arch: U32) -> U32 {
+fn emit_native_text_group(ctx: &ElfEmitCtx, group_routines: Words, addresses: Words, index_groups: Words, range: U64, grp_cnt_arch: U64) -> U32 {
     returns(r => r == 0u32)
+    let module = ctx.module;
+    let overflow = ctx.overflow;
+    let trap_islands = ctx.trap_islands;
+    let grp = u32_low(grp_cnt_arch) & 65535u32;
+    let arch = u32_low(grp_cnt_arch) >> 16;
+    let gcnt = u32_high(grp_cnt_arch);
+    let grp_and_cnt = u32_pair(grp, gcnt);
     var cursor = 0u32;
+    var isl = 0u32;
+    let n_isl = trap_islands.length;
     var idx = u32_low(range);
     let end_idx = u32_high(range);
     while idx < end_idx {
         let row = group_routines[idx];
+        let count = module[row + 17];
+        if count == 0u32 {
+            idx = idx + 1;
+            continue;
+        }
         let text_at = module[row + 11];
+        while isl + 3u32 < n_isl {
+            if trap_islands[isl] != grp { isl = isl + 4u32; continue; }
+            let ioff = trap_islands[isl + 1u32];
+            if ioff >= text_at { break; }
+            if ioff > cursor {
+                emit_text_pad(ioff - cursor, arch);
+                cursor = ioff;
+            }
+            elf_emit_trap_island_bytes(module, addresses, index_groups, grp_and_cnt, u32_pair(ioff, trap_islands[isl + 2u32]), arch);
+            cursor = ioff + trap_islands[isl + 3u32];
+            isl = isl + 4u32;
+        }
         if text_at > cursor {
             emit_text_pad(text_at - cursor, arch);
             cursor = text_at;
         }
         let cached = module[row + 12];
         let cached_bytes = module[row + 16];
-        let count = module[row + 17];
         if cached_bytes != 0 { emit_packed_words(module, cached, cached_bytes); }
         if count != cached_bytes {
             let suffix = module[row + 7];
@@ -1775,6 +2214,17 @@ fn emit_native_text_group(module: Words, group_routines: Words, overflow: Words,
         }
         cursor = cursor + count;
         idx = idx + 1;
+    }
+    while isl + 3u32 < n_isl {
+        if trap_islands[isl] != grp { isl = isl + 4u32; continue; }
+        let ioff = trap_islands[isl + 1u32];
+        if ioff > cursor {
+            emit_text_pad(ioff - cursor, arch);
+            cursor = ioff;
+        }
+        elf_emit_trap_island_bytes(module, addresses, index_groups, grp_and_cnt, u32_pair(ioff, trap_islands[isl + 2u32]), arch);
+        cursor = ioff + trap_islands[isl + 3u32];
+        isl = isl + 4u32;
     }
     0
 }
@@ -1850,6 +2300,7 @@ struct ElfEmitCtx {
     fixups: Words;
     module: Words;
     routines: Words;
+    trap_islands: Words;
 }
 
 fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words, text: U64) -> U32 {
@@ -1858,6 +2309,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     let fixups = ctx.fixups;
     let module = ctx.module;
     let routines = ctx.routines;
+    let trap_islands = ctx.trap_islands;
     let info = module_info(module);
     let arch = u32_high(text) & 3;
     let group_count = group_tokens.length;
@@ -1883,6 +2335,13 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
             }
             ordinal = ordinal + 1;
         }
+        var ti_ex = 0u32;
+        while ti_ex + 3u32 < trap_islands.length {
+            let ig = trap_islands[ti_ex];
+            let iend = trap_islands[ti_ex + 1u32] + trap_islands[ti_ex + 3u32];
+            if ig <= group_count && iend > extents[ig] { extents[ig] = iend; }
+            ti_ex = ti_ex + 4u32;
+        }
     } else {
         extents.push(u32_low(text));
         group_max_align.push(64u32);
@@ -1907,17 +2366,85 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     }
     let thunk_bytes = thunk_syms.length * 5u32;
     if thunk_bytes > 2147483647u32 - orig_code0 { return 1; }
-    let code0 = orig_code0 + thunk_bytes;
+    var code0 = orig_code0 + thunk_bytes;
+
+    // Collect trailing shared trap-stub masks per group (for any trap fixups not covered by
+    // an earlier mid-section RV64 island) and append one shared cold trap island per group.
+    let trail_mask: Array<U32> = [];
+    let last_isl_off: Array<U32> = [];
+    g = 0;
+    while g <= group_count { trail_mask.push(0u32); last_isl_off.push(0u32); g = g + 1; }
+    var ti_l = 0u32;
+    while ti_l + 3u32 < trap_islands.length {
+        let ig = trap_islands[ti_l];
+        let ioff = trap_islands[ti_l + 1u32];
+        if ig <= group_count && ioff > last_isl_off[ig] { last_isl_off[ig] = ioff; }
+        ti_l = ti_l + 4u32;
+    }
+    ordinal = 0;
+    while ordinal < routines.length {
+        let row = routines[ordinal];
+        if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN && module[row + MOD_FN_TYPE_INDEX] != 0u32 {
+            let grp = if group_count == 0u32 { 0u32 } else { index_groups[module[row + 10]] };
+            let text_at = module[row + 11];
+            let l_off = last_isl_off[grp];
+            var patch = module[row + 5];
+            let stop = module[row + 13];
+            while patch < stop {
+                let header = fixups[patch];
+                let wide = header >= 3221225472u32;
+                let kind = if wide { header & 7u32 } else { header >> 30 };
+                if kind == ELF_FIXUP_TRAP_STUB {
+                    let pos = if wide { fixups[patch + 1] } else { header & 65535u32 };
+                    let from = text_at + pos;
+                    if l_off == 0u32 || from > l_off {
+                        let r = (if wide { fixups[patch + 2] } else { (header >> 16) & 16383u32 }) & 7u32;
+                        trail_mask[grp] = trail_mask[grp] | (1u32 << r);
+                    }
+                }
+                patch = patch + (if wide { 3u32 } else { 1u32 });
+            }
+        }
+        ordinal = ordinal + 1;
+    }
+    let isl_align = if arch >= 2u32 { 4u32 } else { 1u32 };
+    if trail_mask[0] != 0u32 {
+        let base0 = align_to(code0, isl_align);
+        let isz0 = elf_trap_island_size(arch, trail_mask[0]);
+        if base0 < code0 || isz0 > 2147483647u32 - base0 { return 1; }
+        trap_islands.push(0u32);
+        trap_islands.push(base0);
+        trap_islands.push(trail_mask[0]);
+        trap_islands.push(isz0);
+        code0 = base0 + isz0;
+    }
+    g = 1;
+    while g <= group_count {
+        if trail_mask[g] != 0u32 {
+            let baseg = align_to(extents[g], isl_align);
+            let iszg = elf_trap_island_size(arch, trail_mask[g]);
+            if baseg < extents[g] || iszg > 2147483647u32 - baseg { return 1; }
+            trap_islands.push(g);
+            trap_islands.push(baseg);
+            trap_islands.push(trail_mask[g]);
+            trap_islands.push(iszg);
+            extents[g] = baseg + iszg;
+        }
+        g = g + 1;
+    }
+
     let data = align_to(code0, 4);
     if data > 2147483647u32 { return 1; }
     let rel_and_layout: Array<U32> = [data, arch];
     g = 0;
     while g <= group_count { rel_and_layout.push(0); g = g + 1; }
+    let addresses_buf: Array<U32> = [];
+    let addresses = &addresses_buf;
     var payload = 0u32;
     if group_count != 0 {
-        payload = patch_native_text_locality(module, routines, overflow, fixups, index_groups, &rel_and_layout);
+        payload = patch_native_text_locality(&ctx, index_groups, &rel_and_layout, addresses, group_count);
     } else {
-        let layout = patch_native_text(&ctx, u32_pair(data, arch), thunk_syms, orig_code0);
+        let layout = patch_native_text(&ctx, u32_pair(data, arch), thunk_syms, orig_code0, addresses);
         rel_and_layout[2] = u32_low(layout);
         payload = u32_high(layout);
     }
@@ -1997,6 +2524,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     let text_sec_sym = if group_count != 0 { 1u32 } else { symbols[0] };
     if group_count == 0 && any_lit_reloc { elf_symbol(&symbols, 0, 65539u32, 0, 0); } // STT_SECTION (3), shndx = 1 (.text)
     if group_count == 0 && thunk_svcs.length != 0u32 { elf_emit_cold_thunk_syms(&symbols, &names, thunk_svcs, orig_code0); }
+    if trap_islands.length != 0u32 { elf_emit_trap_island_syms(&symbols, &names, trap_islands, arch, first_loc); }
     let globals = symbols[0];
     let total_symbols = elf_symbols_locality_globals(module, &symbols, &names, indices, routines, index_groups);
 
@@ -2114,21 +2642,38 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     // Emit .text and optional .text.locality.* / custom #section bodies
     if text0_off > 64u32 { zero_bytes(text0_off - 64u32); }
     if group_count == 0 {
-        emit_native_text(module, routines, overflow, arch);
+        var cur0 = emit_native_text(&ctx, addresses, orig_code0, arch);
         var ti_t = 0u32;
         while ti_t < thunk_syms.length {
             artifact_chunk(0x0000_0000_0000_00E9u64, 5u32); // jmp rel32
             ti_t = ti_t + 1u32;
         }
+        cur0 = cur0 + thunk_bytes;
+        let empty_ig_t: Array<U32> = [];
+        var ti_tr = 0u32;
+        while ti_tr + 3u32 < trap_islands.length {
+            if trap_islands[ti_tr] == 0u32 {
+                let ioff = trap_islands[ti_tr + 1u32];
+                if ioff >= orig_code0 {
+                    if ioff > cur0 {
+                        emit_text_pad(ioff - cur0, arch);
+                        cur0 = ioff;
+                    }
+                    elf_emit_trap_island_bytes(module, addresses, &empty_ig_t, 0u64, u32_pair(ioff, trap_islands[ti_tr + 2u32]), arch);
+                    cur0 = ioff + trap_islands[ti_tr + 3u32];
+                }
+            }
+            ti_tr = ti_tr + 4u32;
+        }
     } else {
-        emit_native_text_group(module, group_routines, overflow, u32_pair(group_offsets[0], group_offsets[1]), arch);
+        emit_native_text_group(&ctx, group_routines, addresses, index_groups, u32_pair(group_offsets[0], group_offsets[1]), u32_pair(arch << 16, group_count));
     }
     if payload != 0 { zero_bytes(data - code0); emit_literal_payload(module, info); }
     var written = text0_off + text0_size;
     g = 1;
     while g <= group_count {
         zero_bytes(text_offsets[g] - written);
-        emit_native_text_group(module, group_routines, overflow, u32_pair(group_offsets[g], group_offsets[g + 1]), arch);
+        emit_native_text_group(&ctx, group_routines, addresses, index_groups, u32_pair(group_offsets[g], group_offsets[g + 1]), u32_pair(g | (arch << 16), group_count));
         written = text_offsets[g] + extents[g];
         g = g + 1;
     }
@@ -2146,6 +2691,8 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
             artifact_chunk(18446744073709551612u64, 8); // addend = -4
             ti_r = ti_r + 1u32;
         }
+        let empty_ig_r: Array<U32> = [];
+        elf_emit_trap_island_relocs(module, addresses, &empty_ig_r, indices, trap_islands, u32_pair(arch << 16, 0u32));
     } else {
         let rela_meta: Array<U32> = [arch, 0, data, first_anchor, 0, 0];
         g = 0;
@@ -2154,6 +2701,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
             rela_meta[4] = group_offsets[g];
             rela_meta[5] = group_offsets[g + 1];
             emit_native_relocations_group(module, group_routines, fixups, indices, index_groups, &rela_meta);
+            elf_emit_trap_island_relocs(module, addresses, index_groups, indices, trap_islands, u32_pair(g | (arch << 16), group_count));
             g = g + 1;
         }
     }
@@ -2167,6 +2715,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     }
     if group_count == 0 && any_lit_reloc { elf_symbol(&symbols, 0, 65539u32, 0, 0); }
     if group_count == 0 && thunk_svcs.length != 0u32 { elf_emit_cold_thunk_syms(&symbols, &names, thunk_svcs, orig_code0); }
+    if trap_islands.length != 0u32 { elf_emit_trap_island_syms(&symbols, &names, trap_islands, arch, first_loc); }
     elf_symbols_locality_globals(module, &symbols, &names, indices, routines, index_groups);
 
     // Emit .strtab
@@ -2174,6 +2723,7 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     artifact_word(0);
     elf_symbols_locality_locals(module, &symbols, &names, indices, routines, index_groups);
     if group_count == 0 && thunk_svcs.length != 0u32 { elf_emit_cold_thunk_syms(&symbols, &names, thunk_svcs, orig_code0); }
+    if trap_islands.length != 0u32 { elf_emit_trap_island_syms(&symbols, &names, trap_islands, arch, first_loc); }
     elf_symbols_locality_globals(module, &symbols, &names, indices, routines, index_groups);
 
     // Emit .shstrtab
@@ -2287,10 +2837,10 @@ fn emit_elf_core(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words
     0
 }
 
-fn emit_elf_locality(overflow: Words, fixups: Words, module: Words, routines: Words, group_tokens: &Array<U64>, index_groups: Words) -> U32 {
+fn emit_elf_locality(ctx: ElfEmitCtx, group_tokens: &Array<U64>, index_groups: Words) -> U32 {
     returns(r => r <= 1u32)
-    let ctx = ElfEmitCtx::{ overflow: overflow; fixups: fixups; module: module; routines: routines; };
-    emit_elf_core(ctx, group_tokens, index_groups, u32_pair(0u32, module[module_info(module) + 7]))
+    let target = ctx.module[module_info(ctx.module) + 7];
+    emit_elf_core(ctx, group_tokens, index_groups, u32_pair(0u32, target))
 }
 
 const ELF_HUGE_BODY_WORDS: U32 = 2340
@@ -2615,11 +3165,15 @@ fn emit_native_debug_bodies(module: Words, target: U32, routines: Words, bufs: &
     let patches = bufs.patches;
     let spans = bufs.spans;
     let itf_canon = bufs.itf_canon;
+    let trap_islands: Array<U32> = [];
     let end = routines.length;
-    if end == 0 { return emit_elf(overflow, patches, module, routines, u32_pair(0u32, target)); }
+    if end == 0 { return emit_elf(overflow, patches, module, routines, &trap_islands, u32_pair(0u32, target)); }
     prove end > 0u32;
     let scratch_tape_val = InstructionTape::new();
     let scratch_tape = &scratch_tape_val;
+    let is_rv = (target & TARGET_ARCH_MASK) == TARGET_ARCH_RISCV64;
+    var rv_chunk_start = 0u32;
+    var rv_chunk_mask = 0u32;
     var extent = 0u32;
     var ordinal = 0u32;
     while ordinal < end {
@@ -2644,10 +3198,25 @@ fn emit_native_debug_bodies(module: Words, target: U32, routines: Words, bufs: &
             let count = module[row + 17];
             if count > 2147483647u32 - extent { return 1; }
             extent = extent + count;
+            if is_rv {
+                rv_chunk_mask = rv_chunk_mask | elf_scan_routine_trap_mask(module, patches, row);
+                if rv_chunk_mask != 0u32 && extent - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN {
+                    let iat = align_to(extent, 4u32);
+                    let isz = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
+                    if iat < extent || isz > 2147483647u32 - iat { return 1; }
+                    trap_islands.push(0u32);
+                    trap_islands.push(iat);
+                    trap_islands.push(rv_chunk_mask);
+                    trap_islands.push(isz);
+                    extent = iat + isz;
+                    rv_chunk_start = extent;
+                    rv_chunk_mask = 0u32;
+                }
+            }
         }
         ordinal = ordinal + 1;
     }
-    emit_elf(overflow, patches, module, routines, u32_pair(extent, target))
+    emit_elf(overflow, patches, module, routines, &trap_islands, u32_pair(extent, target))
 }
 
 // Reorder defined routines in deterministic file-local call-graph DFS pre-order.
@@ -3338,12 +3907,16 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
             }
         }
     }
+    let trap_islands: Array<U32> = [];
+    let is_rv = (target & TARGET_ARCH_MASK) == TARGET_ARCH_RISCV64;
     if group_count != 0 {
         let dbg_info_slot = module_info(module) + MOD_INFO_DEBUG_PROFILE;
         let saved_dbg_profile = module[dbg_info_slot];
         let extents: Array<U32> = [];
+        let rv_chunk_starts: Array<U32> = [];
+        let rv_chunk_masks: Array<U32> = [];
         var g = 0u32;
-        while g <= group_count { extents.push(0); g = g + 1; }
+        while g <= group_count { extents.push(0); rv_chunk_starts.push(0); rv_chunk_masks.push(0); g = g + 1; }
         ordinal = 0;
         while ordinal < end {
             let wave_start = ordinal;
@@ -3391,14 +3964,32 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                     let count = module[row + 17];
                     if count > 2147483647u32 - extent { if par_wave { let _ = par_emit_end(); } return 1; }
                     extents[grp] = extent + count;
+                    if is_rv {
+                        rv_chunk_masks[grp] = rv_chunk_masks[grp] | elf_scan_routine_trap_mask(module, &patches, row);
+                        if rv_chunk_masks[grp] != 0u32 && extents[grp] - rv_chunk_starts[grp] >= ELF_RV_TRAP_ISLAND_SPAN {
+                            let iat = align_to(extents[grp], 4u32);
+                            let isz = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_masks[grp]);
+                            if iat < extents[grp] || isz > 2147483647u32 - iat { if par_wave { let _ = par_emit_end(); } return 1; }
+                            trap_islands.push(grp);
+                            trap_islands.push(iat);
+                            trap_islands.push(rv_chunk_masks[grp]);
+                            trap_islands.push(isz);
+                            extents[grp] = iat + isz;
+                            rv_chunk_starts[grp] = extents[grp];
+                            rv_chunk_masks[grp] = 0u32;
+                        }
+                    }
                 }
                 ordinal = ordinal + 1;
             }
             if par_wave { let _ = par_emit_end(); }
         }
-        return emit_elf_locality(&overflow, &patches, module, routines, &group_tokens, &index_groups);
+        let loc_ctx = ElfEmitCtx::{ overflow: &overflow; fixups: &patches; module: module; routines: routines; trap_islands: &trap_islands; };
+        return emit_elf_locality(loc_ctx, &group_tokens, &index_groups);
     }
     var extent = 0u32;
+    var rv_chunk_start = 0u32;
+    var rv_chunk_mask = 0u32;
     ordinal = 0;
     while ordinal < end {
         let wave_start = ordinal;
@@ -3443,10 +4034,25 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                 let count = module[row + 17];
                 if count > 2147483647u32 - extent { if par_wave { let _ = par_emit_end(); } return 1; }
                 extent = extent + count;
+                if is_rv {
+                    rv_chunk_mask = rv_chunk_mask | elf_scan_routine_trap_mask(module, &patches, row);
+                    if rv_chunk_mask != 0u32 && extent - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN {
+                        let iat = align_to(extent, 4u32);
+                        let isz = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
+                        if iat < extent || isz > 2147483647u32 - iat { if par_wave { let _ = par_emit_end(); } return 1; }
+                        trap_islands.push(0u32);
+                        trap_islands.push(iat);
+                        trap_islands.push(rv_chunk_mask);
+                        trap_islands.push(isz);
+                        extent = iat + isz;
+                        rv_chunk_start = extent;
+                        rv_chunk_mask = 0u32;
+                    }
+                }
             }
             ordinal = ordinal + 1;
         }
         if par_wave { let _ = par_emit_end(); }
     }
-    emit_elf(&overflow, &patches, module, routines, u32_pair(extent, target))
+    emit_elf(&overflow, &patches, module, routines, &trap_islands, u32_pair(extent, target))
 }
