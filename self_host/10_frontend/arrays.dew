@@ -89,6 +89,7 @@ fn emit_array_push(tape: &InstructionTape, module: Words, caller: U32, owner: U3
     returns(r => want_new_len || r == 0u32)
     let ty = (&tape.items[owner]).item_type.raw();
     let elem = array_element_in(module, ty);
+    if type_needs_drop(module, elem, 0u32) { dc_mark_value_binding_moved(tape, value); }
     if array_elem_is_span(module, elem) {
         let words = span_words(module);
         let sv = rebrand_value(tape, value, TY_STR_VIEW);
@@ -252,6 +253,11 @@ fn emit_array_set(tape: &InstructionTape, module: Words, caller: U32, owner: U32
     returns(r => r == 1u32)
     let ty = (&tape.items[owner]).item_type.raw();
     let elem = array_element_in(module, ty);
+    if type_needs_drop(module, elem, 0u32) {
+        let old_el = emit_array_get_into(tape, module, caller, owner, position, 0u32);
+        dc_emit_drop(tape, module, caller, old_el, elem);
+        dc_mark_value_binding_moved(tape, value);
+    }
     if array_elem_is_span(module, elem) {
         let words = span_words(module);
         let sv = rebrand_value(tape, value, TY_STR_VIEW);
@@ -498,6 +504,9 @@ fn array_literal(bounds: U64, hint: U32, nesting: U32, module: Words, caller: U3
             return expr_type_mismatch_diag(module, first, u32_high(item), DIAG_ARRAY_ELEM_MISMATCH, array_element_in(module, ty), element);
         }
         let push_at = tape.len();
+        if type_needs_drop(module, element, 0u32) && dc_is_field_projection(tape, value) {
+            return expression_diagnostic(module, cursor, u32_high(item), DIAG_DROP_BORROWED);
+        }
         emit_array_push(tape, module, caller, owner, value, false);
         finish_temp_agg_mark(tape, module, mark, prev_writes, push_at);
         let split = scan_range(u32_high(item), limit);
@@ -517,9 +526,37 @@ fn array_elem_unit_stride(module: Words, elem: U32) -> U32 {
     stride
 }
 
-fn emit_array_truncate(tape: &InstructionTape, module: Words, owner: U32, new_len: U32) -> U32 {
+fn emit_array_truncate(tape: &InstructionTape, module: Words, caller: U32, owner: U32, new_len: U32) -> U32 {
     let ty = (&tape.items[owner]).item_type.raw();
     let elem = array_element_in(module, ty);
+    if type_needs_drop(module, elem, 0u32) {
+        let old_len = emit_array_length(tape, module, owner);
+        let one_u = constant_node(tape, TY_U32, 1u64);
+        if tape.header_has_flag(4u32) { log_all_mutables_to_branch(tape, module); }
+        tape.header_add_flag(TAPE_FLAG_CONTROL | TAPE_FLAG_HAS_LOOP);
+        let state = snapshot_mutables(tape);
+        let entry = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let header = begin_region(tape);
+        (&tape.items[entry]).prop_2 = header;
+        let _ = loop_header_phis(tape, module, state, entry, header);
+        let idx_phi = value_node(tape, OP_PHI, 0u32, header, TY_U32);
+        edge_move(tape, entry, idx_phi, old_len);
+        let lctx = value_node(tape, OP_LOOP_CONTEXT, header, state, 0u32);
+        (&tape.items[lctx]).prop_4 = tape.loop_ctx.raw();
+        let has_more = value_node(tape, OP_I32_GT_U, idx_phi, new_len, TY_BOOL);
+        let br = value_node(tape, OP_BRANCH, has_more, 0u32, 0u32);
+        (&tape.items[br]).prop_6 = begin_region(tape);
+        let _ = loop_edge(tape, lctx, false);
+        (&tape.items[br]).prop_2 = begin_region(tape);
+        tape.loop_ctx = LoopCtxId::LoopCtxId(lctx);
+        let next_i = value_node(tape, OP_I32_SUB, idx_phi, one_u, TY_U32);
+        (&tape.items[lctx]).prop_5 = idx_phi;
+        (&tape.items[lctx]).prop_6 = next_i;
+        let ev = emit_array_get_into(tape, module, caller, owner, next_i, 0u32);
+        dc_emit_drop(tape, module, caller, ev, elem);
+        let _ = loop_edge(tape, lctx, true);
+        let _ = loop_done(tape, lctx);
+    }
     let stride = array_elem_unit_stride(module, elem);
     let handle = if array_view(ty) { runtime_one(tape, SVC_VIEW_OPEN, owner, open_view_type(ty)) } else { owner };
     let s_node = constant_node(tape, TY_U32, u32_pair(stride, 0));
@@ -561,7 +598,7 @@ fn array_member(name: Token, limit: U32, nesting: U32, module: Words, owners: U6
         if range_tag(u32_low(open), u32_high(open)) != '(' { return expression_error(u32_low(open)); }
         let close = scan_range(u32_high(open), limit);
         if range_tag(u32_low(close), u32_high(close)) != ')' { return expression_error(u32_low(close)); }
-        let _ = emit_array_truncate(tape, module, owner, constant_node(tape, TY_U32, 0u64));
+        let _ = emit_array_truncate(tape, module, caller, owner, constant_node(tape, TY_U32, 0u64));
         return u32_pair(constant_node(tape, TY_UNIT, 0u64), u32_high(close));
     }
     if feature_word(name, "truncate") || feature_word(name, "reserve") {
@@ -581,7 +618,7 @@ fn array_member(name: Token, limit: U32, nesting: U32, module: Words, owners: U6
         prove aval > 1u32 && aty == TY_U32
         let close = scan_range(u32_high(arg), limit);
         if range_tag(u32_low(close), u32_high(close)) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
-        let res = if is_trunc { emit_array_truncate(tape, module, owner, aval) } else { emit_array_reserve(tape, module, owner, aval) };
+        let res = if is_trunc { emit_array_truncate(tape, module, caller, owner, aval) } else { emit_array_reserve(tape, module, owner, aval) };
         return u32_pair(res, u32_high(close));
     }
     if count != 4 || source_byte(first) != 'p' || source_byte(first + 1) != 'u' ||
@@ -604,6 +641,9 @@ fn array_member(name: Token, limit: U32, nesting: U32, module: Words, owners: U6
     }
     if (array_view(ty) || owned_array(ty)) && !ref_is_local(tape, owner) && value_has_local_span(tape, module, value) {
         return expression_diagnostic(module, first, stop, DIAG_STR_VIEW_ESCAPE);
+    }
+    if type_needs_drop(module, element, 0u32) && dc_is_field_projection(tape, value) {
+        return expression_diagnostic(module, u32_high(open), u32_high(item), DIAG_DROP_BORROWED);
     }
     let close = scan_range(u32_high(item), limit);
     if range_tag(u32_low(close), u32_high(close)) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
@@ -670,6 +710,9 @@ fn array_index_value(bounds: U64, flags: U32, nesting: U32, module: Words, owner
         }
         if (array_view(ty) || owned_array(ty)) && !ref_is_local(tape, owner) && value_has_local_span(tape, module, value) {
             return expression_diagnostic(module, u32_low(equals), u32_high(equals), DIAG_STR_VIEW_ESCAPE);
+        }
+        if type_needs_drop(module, element, 0u32) && dc_is_field_projection(tape, value) {
+            return expression_diagnostic(module, u32_high(equals), u32_high(replacement), DIAG_DROP_BORROWED);
         }
         let set_at = tape.len();
         emit_array_set(tape, module, caller, owner, position, value);

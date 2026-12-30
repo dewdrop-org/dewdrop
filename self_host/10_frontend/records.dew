@@ -115,6 +115,7 @@ fn collect_record(module: Words, shape: U32) -> U32 {
 
 fn is_single_value_enum(module: Words, shape: U32) -> Bool {
     if module[shape + MOD_FN_KIND] != MOD_KIND_ENUM || module[shape + MOD_FN_ARITY] != 1 { return false; }
+    if module[shape + MOD_FN_STATE] >= 2u32 && module[shape + MOD_FN_INDEX] == 0u32 { return false; }
     let variant = module[shape + MOD_FN_CALLS_HEAD];
     if variant == 0 { return false; }
     prove variant != 0u32
@@ -124,9 +125,13 @@ fn is_single_value_enum(module: Words, shape: U32) -> Bool {
 fn is_newtype(module: Words, ty: U32) -> Bool {
     returns(r => !r || ty >= TY_NOMINAL_BASE)
     if ty < TY_NOMINAL_BASE { return false; }
-    nominal_type(ty) && module[ty - TY_NOMINAL_BASE + MOD_FN_INDEX] != 0 &&
-        !shape_is_niche_zero(module, ty - TY_NOMINAL_BASE) &&
-        !shape_is_unit_enum(module, ty - TY_NOMINAL_BASE)
+    if !nominal_type(ty) { return false; }
+    let shape = ty - TY_NOMINAL_BASE;
+    if module.length < MOD_FN_STRIDE || shape > module.length - MOD_FN_STRIDE { return false; }
+    if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_SMART_MASK) != 0u32 { return false; }
+    module[shape + MOD_FN_INDEX] != 0 &&
+        !shape_is_niche_zero(module, shape) &&
+        !shape_is_unit_enum(module, shape)
 }
 
 fn is_niche_zero_type(module: Words, ty: U32) -> Bool {
@@ -184,6 +189,9 @@ fn repr_type(module: Words, ty: U32) -> U32 {
 
 fn newtype_inner(module: Words, ty: U32) -> U32 {
     let shape = ty - 16384;
+    if (module[shape + MOD_FN_SIG_FLAGS] & SHAPE_SMART_MASK) != 0u32 {
+        return module[shape + MOD_FN_INDEX];
+    }
     let variant = module[shape + 8];
     let inner = module[variant + 8];
     prove variant == module[shape + 8] && inner == module[variant + 8]
@@ -2377,8 +2385,11 @@ fn read_inline_member(module: Words, tape: &InstructionTape, owner: U32, slot_of
 }
 
 fn store_inline_scalar(module: Words, tape: &InstructionTape, owner: U32, value: U32, slot_offset: U32) -> U64 {
-    let scalar = float_storage((&tape.items[value]).item_type.raw());
-    let bits = reinterpret_float(tape, value, scalar);
+    let raw_ty = (&tape.items[value]).item_type.raw();
+    let eff_ty = repr_type(module, raw_ty);
+    let val_eff = if eff_ty != raw_ty { rebrand_value(tape, value, eff_ty) } else { value };
+    let scalar = float_storage(eff_ty);
+    let bits = reinterpret_float(tape, val_eff, scalar);
     if !elem_is_wide(module, scalar) {
         value_node(tape, 12, owner, bits, slot_offset);
         return 0u64;
@@ -2397,12 +2408,16 @@ fn store_inline_scalar(module: Words, tape: &InstructionTape, owner: U32, value:
 
 fn store_inline_field(module: Words, tape: &InstructionTape, owner: U32, value: U32, slot_offset: U32) -> U64 {
     let vty = (&tape.items[value]).item_type.raw();
-    if vty == TY_STR_VIEW {
+    if type_needs_drop(module, vty, 0u32) {
+        dc_mark_value_binding_moved(tape, value);
+    }
+    let eff = repr_type(module, vty);
+    if eff == TY_STR_VIEW {
         let _ = store_inline_scalar(module, tape, owner, span_ptr(tape, value), slot_offset);
         let _ = store_inline_scalar(module, tape, owner, span_len(tape, value), slot_offset + span_len_word_offset(module));
         return 0u64;
     }
-    prove vty != TY_STR_VIEW
+    prove eff != TY_STR_VIEW
     store_inline_scalar(module, tape, owner, value, slot_offset)
 }
 
@@ -2450,6 +2465,11 @@ fn member_value(bounds: U64, nesting: U32, module: Words, targets: U64, tape: &I
     let value = constructor_argument(u32_pair(u32_high(colon), limit), u32_pair(owner, field), nesting + 1, module, u32_low(targets), tape);
     if u32_high(value) == U32_MAX { return value; }
     let val_row = u32_low(value);
+    if val_row > 1u32 && val_row < tape.len() &&
+        type_needs_drop(module, (&tape.items[val_row]).item_type.raw(), 0u32) &&
+        dc_is_field_projection(tape, val_row) {
+        return expression_diagnostic(module, u32_low(symbol), u32_high(symbol), DIAG_DROP_BORROWED);
+    }
     (&tape.items[slot]).prop_1 = val_row;
     let tail = scan_range(u32_high(value), limit);
     if token_tag(tail) == ';' { return u32_pair(0, u32_high(tail)); }
@@ -2520,11 +2540,13 @@ fn finish_payload(tape: &InstructionTape, owner: U32, module: Words, fields: U64
         let slot_offset = module[descriptor + 3];
         var parts = 0u64;
         if (slot_offset & 512) != 0 {
+            if type_needs_drop(module, ty, 0u32) { dc_mark_value_binding_moved(tape, child); }
             let words = aggregate_words(module, eff);
             let box = value_node(tape, 8, words | 512u32, 0, eff);
             append_region(tape, u32_pair(box, 0), aggregate_storage(tape, child), words);
             store_inline_field(module, tape, owner, box, slot_offset & 511);
         } else if inline_aggregate(eff) {
+            if type_needs_drop(module, ty, 0u32) { dc_mark_value_binding_moved(tape, child); }
             let child_stor = aggregate_storage(tape, child);
             if nominal_ref((&tape.items[u32_low(child_stor)]).item_type.raw()) {
                 assert(materialize_local(tape, owner, module, caller));
@@ -2763,6 +2785,28 @@ fn write_record_field_flags(module: Words, tape: &InstructionTape, target: U64, 
     let off = slot & 511u32;
     prove off < 512u32
     let slot_offset = u32_high(storage) + off;
+    if !rec_union && type_needs_drop(module, field_type, 0u32) {
+        if dc_is_field_projection(tape, value) {
+            record_diagnostic(module, DIAG_DROP_BORROWED, if caller != 0u32 && caller < module.length { module[caller] } else { 0u32 });
+            return 1;
+        }
+        var old_fv = if owner_is_ref {
+            if inline_aggregate(eff) {
+                ref_load_inline_words(module, tape, owner, slot_offset, eff)
+            } else {
+                ref_load_inline_words(module, tape, owner, slot_offset, eff)
+            }
+        } else {
+            read_inline_member(module, tape, owner, slot_offset, eff, OP_OBJECT_LOAD)
+        };
+        if inline_aggregate(eff) {
+            let owned_old = own_aggregate(tape, old_fv, module, caller);
+            if owned_old != 0u32 { old_fv = owned_old; }
+        }
+        let typed_old = if eff != field_type { rebrand_value(tape, old_fv, field_type) } else { old_fv };
+        dc_emit_drop(tape, module, caller, typed_old, field_type);
+        dc_mark_value_binding_moved(tape, value);
+    }
     if (slot & 512) != 0 {
         let words = aggregate_words(module, eff);
         let box = value_node(tape, 8, words | 512u32, 0, eff);

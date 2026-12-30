@@ -1,14 +1,19 @@
 /**
  * Checked Dew WebAssembly runtime host for executing user-compiled
- * `wasm32-unknown` modules directly in the browser playground.
+ * `wasm32-unknown` modules (Dew, C99, Rust, Zig, Lean 4, K1, and polyglot
+ * multi-language projects) directly in the browser playground.
  *
- * Implements Dew's bounded region semantics:
+ * Implements Dew's bounded region semantics plus the `ds_*` runtime intrinsics
+ * used by `stdlib/rust_rt.dew`, `stdlib/k1_rt.dew`, `stdlib/zig_rt.dew`, and
+ * pure-Dew `stdlib/libc_*.dew`:
  *   - 256 LIFO activation scratch slots with O(1) mark/restore reclamation
  *   - Fixed structs/enums (`object`) and growable arrays (`array`, `array_u8`, multi-word elements)
  *   - Zero-copy borrowed views (`borrow_array`, `view_*`)
  *   - Generational element references (`array_ref`, `ref_*`)
  *   - Bounded 256-frame recursion guards (`recur_enter`, `recur_leave`)
+ *   - Buffered stream writers (`ds_writer_*`), clock (`ds_monotonic_nanos`), process exit (`ds_proc_exit`)
  *   - Deterministic trap exit code 70 on OOB, divide-by-zero, stale ref, or `guard ... panic`
+ *   - Preserves raw ANSI-capable `stdoutText` & `stderrText` for `libghostty` (`ghostty-web`).
  */
 
 import type { DewWorkerRequest, DewWorkerResponse } from './dew-runner.worker';
@@ -20,6 +25,15 @@ export class DewRuntimeTrap extends Error {
     super(reason);
     this.name = 'DewRuntimeTrap';
     this.reason = reason;
+  }
+}
+
+class DewProcessExit extends Error {
+  exitCode: number;
+  constructor(code: number) {
+    super(`process exit(${code})`);
+    this.name = 'DewProcessExit';
+    this.exitCode = code | 0;
   }
 }
 
@@ -40,6 +54,8 @@ export interface ExecutionResult {
   exitCode: number;
   returnValue: number | bigint | null;
   stdoutLines: string[];
+  stdoutText: string;
+  stderrText: string;
   trapMessage: string | null;
   elapsedMs: number;
   peakScratchSlots: number;
@@ -51,9 +67,7 @@ const SCRATCH_MASK = (1 << SCRATCH_BITS) - 1;
 const MAX_ARENA_SLOTS = 256;
 const ARENA_HANDLE = 0x80000000;
 const MAX_RECUR_DEPTH = 256;
-const MAX_STDOUT_LINES = 4096;
 const MAX_STDOUT_BYTES = 256 * 1024;
-const MAX_LINE_BYTES = 16 * 1024;
 
 const NUMERIC_TRAP_REASONS: Record<number, string> = {
   0: 'division by zero',
@@ -66,7 +80,6 @@ const NUMERIC_TRAP_REASONS: Record<number, string> = {
 
 export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionResult> {
   const startMs = performance.now();
-  const stdoutLines: string[] = [];
   const slots: ScratchSlot[] = [];
   const arenaSlots: ScratchSlot[] = [];
   let scratchTop = 0;
@@ -75,6 +88,8 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
   let callPermits = 0;
   let nextHandle = 1n;
   const views = new Map<bigint, ViewRecord>();
+  // Tracks `ds_writer_init(w_ref, kind, handle, cap)` -> target handle (1=stdout, 2=stderr)
+  const writerHandles = new Map<number, number>();
 
   function slotIdentity(slot: ScratchSlot, index: number): bigint {
     const hi = (((slot.gen << SCRATCH_BITS) | (index & SCRATCH_MASK)) >>> 0);
@@ -131,14 +146,18 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     return slot;
   }
 
-  function resolveView(handle: bigint): ScratchSlot {
+  function resolveViewRecord(handle: bigint): { slotId: number; slot: ScratchSlot } {
     const rec = views.get(handle);
     if (!rec) throw new DewRuntimeTrap('invalid array borrow handle');
     const slot = slots[rec.slot];
     if (!slot || !slot.live || slot.gen !== rec.gen) {
       throw new DewRuntimeTrap('dangling &Array<T> borrow (slot reclaimed)');
     }
-    return slot;
+    return { slotId: rec.slot, slot };
+  }
+
+  function resolveView(handle: bigint): ScratchSlot {
+    return resolveViewRecord(handle).slot;
   }
 
   function resolveRef(handle: bigint): { slot: ScratchSlot; index: number } {
@@ -244,6 +263,49 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     return idx;
   }
 
+  // Raw byte capture for both stdout and stderr (preserves ANSI VT sequences for libghostty)
+  const stdoutBytes: number[] = [];
+  const stderrBytes: number[] = [];
+  const textEnc = new TextEncoder();
+  const textDec = new TextDecoder('utf-8');
+  let stdoutTruncated = false;
+  let stderrTruncated = false;
+
+  function writeStreamByte(stream: 'stdout' | 'stderr', byte: number) {
+    if (stream === 'stderr') {
+      if (stderrTruncated) return;
+      if (stderrBytes.length >= MAX_STDOUT_BYTES) {
+        stderrTruncated = true;
+        for (const b of textEnc.encode('\n[stderr truncated]\n')) stderrBytes.push(b);
+        return;
+      }
+      stderrBytes.push(byte & 0xff);
+      return;
+    }
+    if (stdoutTruncated) return;
+    if (stdoutBytes.length >= MAX_STDOUT_BYTES) {
+      stdoutTruncated = true;
+      for (const b of textEnc.encode('\n[output truncated]\n')) stdoutBytes.push(b);
+      return;
+    }
+    stdoutBytes.push(byte & 0xff);
+  }
+
+  function writeStreamBytes(stream: 'stdout' | 'stderr', bytes: readonly number[] | Uint8Array) {
+    for (let i = 0; i < bytes.length; i += 1) {
+      writeStreamByte(stream, bytes[i]);
+    }
+  }
+
+  function writeStreamText(stream: 'stdout' | 'stderr', text: string) {
+    writeStreamBytes(stream, textEnc.encode(text));
+  }
+
+  function writerStream(wRef: bigint): 'stdout' | 'stderr' {
+    const { slotId } = resolveViewRecord(wRef);
+    return writerHandles.get(slotId) === 2 ? 'stderr' : 'stdout';
+  }
+
   const rt: WebAssembly.ModuleImports = {
     mark: () => scratchTop,
     restore: (savedMark: number) => {
@@ -252,6 +314,11 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       for (let i = m; i < scratchTop; i += 1) {
         slots[i].live = false;
         slots[i].gen += 1;
+        writerHandles.delete(i);
+      }
+      // Reclaim view handles belonging to popped scratch slots so tight loops do not leak
+      for (const [h, rec] of views.entries()) {
+        if (rec.slot >= m) views.delete(h);
       }
       scratchTop = m;
       return m;
@@ -467,147 +534,180 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       }
       return 0;
     },
-    memory: new WebAssembly.Memory({ initial: 1 }),
+    memory: new WebAssembly.Memory({ initial: 64 }),
     slot_probe: () => 0n,
     view_probe: () => 0n,
     ref_probe: () => 0n,
     checked_state: () => 0,
-  };
 
-  const lineBytes: number[] = [];
-  const textEnc = new TextEncoder();
-  const textDec = new TextDecoder('utf-8');
-  let capturedBytes = 0;
-  let stdoutTruncated = false;
-
-  function markTruncated() {
-    if (!stdoutTruncated) {
-      stdoutTruncated = true;
-      if (lineBytes.length > 0) {
-        stdoutLines.push(textDec.decode(new Uint8Array(lineBytes)));
-        lineBytes.length = 0;
+    // ── Polyglot `ds_*` runtime intrinsics (Rust, K1, Zig, pure-Dew C99 libc) ──
+    ds_writer_init: (wRef: bigint, _kind: number, handle: number, cap: number) => {
+      const { slotId } = resolveViewRecord(wRef);
+      writerHandles.set(slotId, handle >>> 0);
+      return Math.max(1, cap >>> 0);
+    },
+    ds_writer_flush: (_wRef: bigint) => 0,
+    ds_writer_write_byte: (wRef: bigint, byte: number) => {
+      writeStreamByte(writerStream(wRef), byte & 0xff);
+      return 0;
+    },
+    ds_writer_write_bytes: (wRef: bigint, srcRef: bigint) => {
+      const src = resolveView(srcRef);
+      writeStreamBytes(writerStream(wRef), src.bytes);
+      return 0;
+    },
+    ds_writer_write_dec_u64: (wRef: bigint, val: bigint) => {
+      writeStreamText(writerStream(wRef), BigInt.asUintN(64, val).toString());
+      return 0;
+    },
+    ds_writer_write_dec_i64: (wRef: bigint, val: bigint) => {
+      writeStreamText(writerStream(wRef), BigInt.asIntN(64, val).toString());
+      return 0;
+    },
+    ds_monotonic_nanos: () => BigInt(Math.floor(performance.now() * 1e6)),
+    ds_monotonic_cputime_nanos: () => 0xffff_ffff_ffff_ffffn,
+    ds_epoch_seconds: () => BigInt(Math.floor(Date.now() / 1000)),
+    ds_proc_exit: (code: number) => {
+      throw new DewProcessExit(code & 255);
+    },
+    ds_args_count: () => 0,
+    ds_args_get: () => 0,
+    ds_env_get: () => 0,
+    ds_env_cwd: () => 0,
+    ds_proc_pid: () => 1,
+    ds_proc_access: () => -1,
+    ds_proc_is_executable: () => 0,
+    ds_time_sleep_ns: () => 0,
+    ds_bytes_truncate: (bufRef: bigint, newLen: number) => {
+      const slot = resolveView(bufRef);
+      const req = newLen >>> 0;
+      if (slot.kind === 'array_u8') {
+        const n = Math.min(req, slot.bytes.length);
+        slot.bytes.length = n;
+        return n;
       }
-      stdoutLines.push('[output truncated]');
-    }
-  }
-
-  function pushByte(byte: number) {
-    if (stdoutTruncated) return;
-    if (capturedBytes >= MAX_STDOUT_BYTES || lineBytes.length >= MAX_LINE_BYTES) {
-      markTruncated();
-      return;
-    }
-    lineBytes.push(byte);
-    capturedBytes += 1;
-  }
-
-  function appendText(text: string) {
-    if (stdoutTruncated) return;
-    for (const b of textEnc.encode(text)) {
-      pushByte(b);
-      if (stdoutTruncated) break;
-    }
-  }
-
-  function flushLine() {
-    if (stdoutTruncated) {
-      lineBytes.length = 0;
-      return;
-    }
-    if (stdoutLines.length >= MAX_STDOUT_LINES) {
-      markTruncated();
-      return;
-    }
-    stdoutLines.push(textDec.decode(new Uint8Array(lineBytes)));
-    lineBytes.length = 0;
-  }
-
-  function flushPartial() {
-    if (!stdoutTruncated && lineBytes.length > 0) {
-      flushLine();
-    }
-  }
+      const n = Math.min(req, slot.words.length);
+      slot.words.length = n;
+      return n;
+    },
+    ds_fs_open_file: () => -1n,
+    ds_fs_close: () => 0,
+    ds_fs_read: () => 0,
+    ds_fs_write_all: (handle: number, dataRef: bigint) => {
+      const src = resolveView(dataRef);
+      if (handle === 1 || handle === 2) {
+        writeStreamBytes(handle === 2 ? 'stderr' : 'stdout', src.bytes);
+        return 0;
+      }
+      return -1;
+    },
+    ds_fs_seek: () => -1,
+    ds_fs_stat_fd: () => -1,
+    ds_fs_stat_path: () => -1,
+    ds_fs_mkdir: () => -1,
+    ds_fs_unlink: () => -1,
+    ds_fs_rename: () => -1,
+    ds_reader_init: () => 1,
+    ds_reader_read_some: () => 0,
+  };
 
   const env: WebAssembly.ModuleImports = {
     write_byte: (b: number) => {
-      const byte = b & 0xff;
-      if (byte === 10) flushLine();
-      else pushByte(byte);
+      writeStreamByte('stdout', b & 0xff);
     },
     flush_line: () => {
-      flushLine();
+      writeStreamByte('stdout', 10);
     },
     write_u32: (v: number) => {
-      appendText(String(v >>> 0));
+      writeStreamText('stdout', String(v >>> 0));
     },
     write_i32: (v: number) => {
-      appendText(String(v | 0));
+      writeStreamText('stdout', String(v | 0));
     },
     write_u64: (v: bigint) => {
-      appendText(BigInt.asUintN(64, v).toString());
+      writeStreamText('stdout', BigInt.asUintN(64, v).toString());
     },
     write_i64: (v: bigint) => {
-      appendText(BigInt.asIntN(64, v).toString());
+      writeStreamText('stdout', BigInt.asIntN(64, v).toString());
     },
     write_f64: (v: number) => {
-      appendText(String(v));
+      writeStreamText('stdout', String(v));
     },
     write_bool: (v: number) => {
-      appendText(v ? 'true' : 'false');
+      writeStreamText('stdout', v ? 'true' : 'false');
     },
     log_u32: (v: number) => {
-      appendText(String(v >>> 0));
-      flushLine();
+      writeStreamText('stdout', `${v >>> 0}\n`);
     },
     log_i32: (v: number) => {
-      appendText(String(v | 0));
-      flushLine();
+      writeStreamText('stdout', `${v | 0}\n`);
     },
     log_u64: (v: bigint) => {
-      appendText(BigInt.asUintN(64, v).toString());
-      flushLine();
+      writeStreamText('stdout', `${BigInt.asUintN(64, v).toString()}\n`);
     },
     log_i64: (v: bigint) => {
-      appendText(BigInt.asIntN(64, v).toString());
-      flushLine();
+      writeStreamText('stdout', `${BigInt.asIntN(64, v).toString()}\n`);
     },
     log_f64: (v: number) => {
-      appendText(String(v));
-      flushLine();
+      writeStreamText('stdout', `${String(v)}\n`);
     },
     log_bool: (v: number) => {
-      appendText(v ? 'true' : 'false');
-      flushLine();
+      writeStreamText('stdout', `${v ? 'true' : 'false'}\n`);
     },
   };
+
+  function finalizeStreams() {
+    const stdoutText = textDec.decode(new Uint8Array(stdoutBytes));
+    const stderrText = textDec.decode(new Uint8Array(stderrBytes));
+    const stdoutLines = stdoutText.length === 0 ? [] : stdoutText.replace(/\r?\n$/, '').split(/\r?\n/);
+    return { stdoutText, stderrText, stdoutLines };
+  }
 
   const mod = await WebAssembly.compile(wasmBytes as BufferSource);
   const instance = await WebAssembly.instantiate(mod, { rt, env });
   const entry = (instance.exports.main ?? instance.exports.run) as (() => number | bigint | undefined) | undefined;
   if (!entry) {
-    throw new Error('Compiled module does not export `pub fn main()`.');
+    throw new Error('Compiled module does not export `main`.');
   }
 
   try {
     const ret = entry();
-    flushPartial();
+    const { stdoutText, stderrText, stdoutLines } = finalizeStreams();
     const elapsedMs = performance.now() - startMs;
+    const numericExit =
+      typeof ret === 'number' ? ret | 0 : typeof ret === 'bigint' ? Number(BigInt.asIntN(32, ret)) : 0;
     return {
-      exitCode: 0,
+      exitCode: numericExit,
       returnValue: ret === undefined ? null : ret,
       stdoutLines,
+      stdoutText,
+      stderrText,
       trapMessage: null,
       elapsedMs,
       peakScratchSlots,
     };
   } catch (err) {
-    flushPartial();
+    const { stdoutText, stderrText, stdoutLines } = finalizeStreams();
     const elapsedMs = performance.now() - startMs;
+    if (err instanceof DewProcessExit) {
+      return {
+        exitCode: err.exitCode,
+        returnValue: err.exitCode,
+        stdoutLines,
+        stdoutText,
+        stderrText,
+        trapMessage: null,
+        elapsedMs,
+        peakScratchSlots,
+      };
+    }
     if (err instanceof DewRuntimeTrap) {
       return {
         exitCode: 70,
         returnValue: null,
         stdoutLines,
+        stdoutText,
+        stderrText,
         trapMessage: err.reason,
         elapsedMs,
         peakScratchSlots,
@@ -618,6 +718,8 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
         exitCode: 70,
         returnValue: null,
         stdoutLines,
+        stdoutText,
+        stderrText,
         trapMessage: `wasm trap: ${err.message}`,
         elapsedMs,
         peakScratchSlots,
@@ -660,7 +762,7 @@ function resetWorker(reason = 'Web Worker was terminated') {
 }
 
 /**
- * Execute a compiled Dew Wasm module inside a dedicated, killable Web Worker
+ * Execute a compiled Dew/Polyglot Wasm module inside a dedicated, killable Web Worker
  * so non-terminating loops cannot freeze the main UI thread.
  * Falls back to direct execution in non-browser runtimes without Web Workers.
  */
@@ -681,6 +783,8 @@ export async function runCompiledWasmInWorker(
       exitCode: 130,
       returnValue: null,
       stdoutLines: [],
+      stdoutText: '',
+      stderrText: '',
       trapMessage: 'execution cancelled by user',
       elapsedMs: 0,
       peakScratchSlots: 0,
@@ -735,6 +839,8 @@ export async function runCompiledWasmInWorker(
         exitCode: 130,
         returnValue: null,
         stdoutLines: [],
+        stdoutText: '',
+        stderrText: '',
         trapMessage: 'execution cancelled by user (terminated worker)',
         elapsedMs: performance.now() - startMs,
         peakScratchSlots: 0,
@@ -749,6 +855,8 @@ export async function runCompiledWasmInWorker(
         exitCode: 124,
         returnValue: null,
         stdoutLines: [],
+        stdoutText: '',
+        stderrText: '',
         trapMessage: `execution timed out after ${timeoutMs} ms (terminated worker)`,
         elapsedMs: performance.now() - startMs,
         peakScratchSlots: 0,
@@ -762,9 +870,13 @@ export async function runCompiledWasmInWorker(
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    // Copy the byte view so the caller's compiled artifact buffer remains intact.
     const payload = new Uint8Array(wasmBytes);
     const req: DewWorkerRequest = { id, wasmBytes: payload };
-    worker.postMessage(req, [payload.buffer]);
+    try {
+      worker.postMessage(req, [payload.buffer]);
+    } catch (err) {
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }

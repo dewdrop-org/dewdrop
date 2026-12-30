@@ -20,8 +20,9 @@ struct ZigCtx {
     cf: Words;      // continuation stack (stride 10)
     vstk: Words;    // operand/lvalue stack (stride 4: [ssa_row, fe_ty, lv_kind, lv_addr])
     ostk: Words;    // Pratt operator stack (stride 4: [op_code, prec, pos, extra])
-    meta: Words;    // 20 scalar words (`ZM_*`)
+    meta: Words;    // 27 scalar words (`ZM_*`)
     big_hi: Words;  // stride 8: [const_row, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi, flags] (`flags`: 1=pos, 2=neg, 4=hi>255)
+    drop_snaps: Words; // flow-sensitive drop-state snapshots for `if`/`else`/`try`/`while`/`for`
 }
 
 const ZBH_STRIDE: U32 = 8u32
@@ -122,6 +123,8 @@ const ZLOCF_FN_TY_ALIAS: U32 = 8192u32 // local `const T = fn (...) Ret;` (`ZLOC
 const ZLOCF_TI_FIELD_ATTR: U32 = 16384u32 // local `const fa = info.field_attrs[i]` (`ZLOC_SLOT` = `fi`, `ZLOC_FETY` = `rty`)
 const ZLOCF_ERRSET_INFO: U32 = 32768u32 // local `const E = error{ ... }` (`ZLOC_SLOT` = named errset `fe_ty`)
 const ZLOCF_TI_FIELD_NAME: U32 = 65536u32 // `field_names` capture (`lb - ZLOC_STRIDE` holds `ns_f` in SLOT, `ne_f` in FETY)
+const ZLOCF_NEEDS_DROP: U32 = 131072u32   // Local owns a canonical drop-needing type (must be explicitly dropped via `val.drop()` or `defer val.drop()`)
+const ZLOCF_DROPPED: U32 = 262144u32      // Local was explicitly dropped or moved out
 
 // Operand stack (`ctx.vstk`, stride 4) & lvalue kinds (`ZLV_*`)
 const ZV_ROW: U32 = 0u32
@@ -608,17 +611,387 @@ local fn zl_cf_push(ctx: &ZigCtx, k_a0: U64, a1_a2: U64, a3_a4: U64, a5_a6: U64,
     prove cf[base + 9u32] == a8
 }
 
+// Return the canonical Dew drop type for a Zig `fe_ty`, or 0 if it does not require drop.
+local fn zl_fe_ty_dew_drop_ty(module: Words, fe_ty: U32) -> U32 {
+    returns(r => fe_ty != 0u32 || r == 0u32)
+    if fe_ty == 0u32 { return 0u32; }
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return 0u32; }
+    if (module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return 0u32;
+    }
+    let dty = pg_fe_ty_to_dew_ty(module, fe_ty, 0u32);
+    if dty != 0u32 && type_needs_drop(module, dty, 0u32) { return dty; }
+    0u32
+}
+
+// Recursive check: does a Zig type directly or transitively contain a drop-needing value
+// (Dew `#impl(drop)`, `Box`/`Rc`/`Arc`, wrapper struct/union, `?T`, `!T`, `[N]T`)?
+local recursive fn zl_fe_ty_contains_drop(module: Words, fe_ty: U32, depth: U32) -> Bool {
+    returns(r => fe_ty != 0u32 || !r)
+    if fe_ty == 0u32 || depth >= 16u32 { return false; }
+    if !zl_module_has_drop(module) { return false; }
+    if zl_fe_ty_dew_drop_ty(module, fe_ty) != 0u32 { return true; }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk == FETK_OPT || tk == FETK_ERR_UNION {
+        return zl_fe_ty_contains_drop(module, fe_ty_inner(module, fe_ty), depth + 1u32);
+    }
+    if tk == FETK_ARRAY {
+        if fe_ty_aux(module, fe_ty) > 0u32 {
+            return zl_fe_ty_contains_drop(module, fe_ty_inner(module, fe_ty), depth + 1u32);
+        }
+        return false;
+    }
+    let zm = zig_find_type_meta(module, fe_ty);
+    if zm != 0u32 && zm + ZTY_WORDS <= module.length {
+        let zk = module[zm + ZTY_KIND];
+        if zk == ZTYK_STRUCT || zk == ZTYK_UNION {
+            let fo = module[zm + ZTY_FIELDS_OFF];
+            let fc = module[zm + ZTY_FIELD_COUNT];
+            var fi = 0u32;
+            while fi < fc {
+                invariant fi <= fc
+                decreases fc - fi
+                let fb = fo + fi * ZFLD_STRIDE;
+                if fb + ZFLD_STRIDE <= module.length {
+                    let fty = module[fb + ZFLD_FETY];
+                    if fty != fe_ty && zl_fe_ty_contains_drop(module, fty, depth + 1u32) {
+                        return true;
+                    }
+                }
+                fi = fi + 1u32;
+            }
+        }
+    }
+    false
+}
+
+// Mark a Zig local matching `slot_key` as dropped/moved; errors with `DIAG_USE_AFTER_DROP` on double drop.
+// When `expect_ty != 0u32`, verifies `ZLOC_FETY == expect_ty` (rejecting offset-0 partial field moves with `DIAG_DROP_BORROWED`).
+local fn zl_mark_loc_dropped_ty(ctx: &ZigCtx, slot_key: U32, expect_ty: U32, diag_pos: U32, check_dup: Bool) -> Unit {
+    if slot_key == 0u32 { return; }
+    let tape = ctx.tape;
+    if expect_ty != 0u32 && slot_key >= TAPE_FIRST_NODE && slot_key < tape.len() &&
+        (&tape.items[slot_key]).kind.raw() == OP_REBRAND && zl_fe_ty_contains_drop(ctx.module, expect_ty, 0u32) {
+        zl_fail_diag(ctx, diag_pos, DIAG_DROP_BORROWED);
+        return;
+    }
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var i = n_locs;
+    while i > 0u32 {
+        invariant i <= n_locs
+        decreases i
+        i = i - 1u32;
+        let b = i * ZLOC_STRIDE;
+        let fl = ctx.locs[b + ZLOC_FLAGS];
+        if (fl & ZLOCF_NEEDS_DROP) != 0u32 && ctx.locs[b + ZLOC_SLOT] == slot_key {
+            if expect_ty != 0u32 && ctx.locs[b + ZLOC_FETY] != expect_ty {
+                zl_fail_diag(ctx, diag_pos, DIAG_DROP_BORROWED);
+                return;
+            }
+            if check_dup && (fl & ZLOCF_DROPPED) != 0u32 {
+                zl_fail_diag(ctx, diag_pos, DIAG_USE_AFTER_DROP);
+                return;
+            }
+            ctx.locs[b + ZLOC_FLAGS] = fl | ZLOCF_DROPPED;
+            return;
+        }
+    }
+}
+
+local fn zl_mark_loc_dropped(ctx: &ZigCtx, slot_key: U32, diag_pos: U32, check_dup: Bool) -> Unit {
+    if slot_key == 0u32 { return; }
+    prove slot_key != 0u32
+    zl_mark_loc_dropped_ty(ctx, slot_key, 0u32, diag_pos, check_dup);
+}
+
+// Reject dropping an outer-scope local (`depth < target_depth`) inside a branch that `break`s or `continue`s.
+local fn zl_check_branch_escape_outer_drops(ctx: &ZigCtx, target_depth: U32, diag_pos: U32) -> Unit {
+    if ctx.meta[ZM_ERR_POS] != U32_MAX || !zl_module_has_drop(ctx.module) || ctx.drop_snaps.length == 0u32 { return; }
+    let slen = ctx.drop_snaps.length;
+    let cnt = ctx.drop_snaps[slen - 1u32];
+    if cnt > (slen - 1u32) / 2u32 { return; }
+    let base = slen - 1u32 - cnt * 2u32;
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let li = ctx.drop_snaps[base + k * 2u32];
+        let was_dv = ctx.drop_snaps[base + k * 2u32 + 1u32];
+        if was_dv == 0u32 && li < n_locs {
+            let b = li * ZLOC_STRIDE;
+            if ctx.locs[b + ZLOC_DEPTH] < target_depth && (ctx.locs[b + ZLOC_FLAGS] & ZLOCF_DROPPED) != 0u32 {
+                zl_fail_diag(ctx, diag_pos, DIAG_USE_AFTER_DROP);
+                return;
+            }
+        }
+        k = k + 1u32;
+    }
+}
+
+local fn zl_is_tracked_drop_loc(ctx: &ZigCtx, slot_key: U32) -> Bool {
+    if slot_key == 0u32 { return false; }
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var i = n_locs;
+    while i > 0u32 {
+        invariant i <= n_locs
+        decreases i
+        i = i - 1u32;
+        let b = i * ZLOC_STRIDE;
+        if (ctx.locs[b + ZLOC_FLAGS] & ZLOCF_NEEDS_DROP) != 0u32 && ctx.locs[b + ZLOC_SLOT] == slot_key {
+            return true;
+        }
+    }
+    false
+}
+
+local fn zl_is_tracked_drop_loc_ty(ctx: &ZigCtx, slot_key: U32, fe_ty: U32) -> Bool {
+    if slot_key == 0u32 { return false; }
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var i = n_locs;
+    while i > 0u32 {
+        invariant i <= n_locs
+        decreases i
+        i = i - 1u32;
+        let b = i * ZLOC_STRIDE;
+        if (ctx.locs[b + ZLOC_FLAGS] & ZLOCF_NEEDS_DROP) != 0u32 &&
+            ctx.locs[b + ZLOC_SLOT] == slot_key && ctx.locs[b + ZLOC_FETY] == fe_ty {
+            return true;
+        }
+    }
+    false
+}
+
+local fn zl_module_has_drop(module: Words) -> Bool {
+    let info = module_info(module);
+    let mlen = module.length;
+    if mlen < MOD_INFO_TOTAL_WORDS { return false; }
+    let max_info = mlen - MOD_INFO_TOTAL_WORDS;
+    if info > max_info { return false; }
+    prove mlen >= MOD_INFO_TOTAL_WORDS && info <= max_info
+    (module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) != 0u32 ||
+        module[info + MOD_INFO_SMART_PTR_HEAD] != 0u32
+}
+
+// Push a snapshot of `ZLOCF_DROPPED` bits for all live locals onto `ctx.drop_snaps`.
+// Frame format: `[ (loc_idx, dropped_bit)*, count ]`.
+local fn zl_drop_snap_push(ctx: &ZigCtx) -> Unit {
+    if !zl_module_has_drop(ctx.module) { return; }
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < n_locs {
+        invariant i <= n_locs
+        decreases n_locs - i
+        let fl = ctx.locs[i * ZLOC_STRIDE + ZLOC_FLAGS];
+        if (fl & ZLOCF_NEEDS_DROP) != 0u32 {
+            ctx.drop_snaps.push(i);
+            ctx.drop_snaps.push(fl & ZLOCF_DROPPED);
+            cnt = cnt + 1u32;
+        }
+        i = i + 1u32;
+    }
+    ctx.drop_snaps.push(cnt);
+}
+
+// Restore `ZLOCF_DROPPED` bits from top frame of `ctx.drop_snaps` (popping if `do_pop`).
+local fn zl_drop_snap_restore(ctx: &ZigCtx, do_pop: Bool) -> Unit {
+    if !zl_module_has_drop(ctx.module) || ctx.drop_snaps.length == 0u32 { return; }
+    let slen = ctx.drop_snaps.length;
+    let cnt = ctx.drop_snaps[slen - 1u32];
+    if slen - 1u32 < cnt * 2u32 { return; }
+    let base = slen - 1u32 - cnt * 2u32;
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let li = ctx.drop_snaps[base + k * 2u32];
+        let dv = ctx.drop_snaps[base + k * 2u32 + 1u32];
+        if li < n_locs {
+            let b = li * ZLOC_STRIDE;
+            ctx.locs[b + ZLOC_FLAGS] = (ctx.locs[b + ZLOC_FLAGS] & (U32_MAX ^ ZLOCF_DROPPED)) | dv;
+        }
+        k = k + 1u32;
+    }
+    if do_pop { ctx.drop_snaps.truncate(base); }
+}
+
+// Pop top snapshot and merge `then` (top snap) vs current `else` state.
+local fn zl_drop_snap_merge_else(ctx: &ZigCtx, then_live: Bool, else_live: Bool, diag_pos: U32) -> Unit {
+    if !zl_module_has_drop(ctx.module) || ctx.drop_snaps.length == 0u32 { return; }
+    let slen = ctx.drop_snaps.length;
+    let cnt = ctx.drop_snaps[slen - 1u32];
+    if slen - 1u32 < cnt * 2u32 { return; }
+    let base = slen - 1u32 - cnt * 2u32;
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    if then_live && !else_live {
+        zl_drop_snap_restore(ctx, true);
+        return;
+    }
+    if then_live && else_live {
+        var k = 0u32;
+        while k < cnt {
+            invariant k <= cnt
+            decreases cnt - k
+            let li = ctx.drop_snaps[base + k * 2u32];
+            let then_dv = ctx.drop_snaps[base + k * 2u32 + 1u32];
+            if li < n_locs {
+                let b = li * ZLOC_STRIDE;
+                let else_dv = ctx.locs[b + ZLOC_FLAGS] & ZLOCF_DROPPED;
+                if then_dv != else_dv {
+                    zl_fail_diag(ctx, diag_pos, DIAG_UNDROPPED_VALUE);
+                    ctx.drop_snaps.truncate(base);
+                    return;
+                }
+            }
+            k = k + 1u32;
+        }
+    }
+    ctx.drop_snaps.truncate(base);
+}
+
+// For multi-arm `switch`: replace top `[pre_snap]` with `[arm_post, pre_snap]` and restore `ctx.locs` to `pre_snap`.
+local fn zl_drop_snap_save_arm_keep_pre(ctx: &ZigCtx) -> Unit {
+    if !zl_module_has_drop(ctx.module) || ctx.drop_snaps.length == 0u32 { return; }
+    let slen = ctx.drop_snaps.length;
+    let cnt = ctx.drop_snaps[slen - 1u32];
+    if slen - 1u32 < cnt * 2u32 { return; }
+    let base = slen - 1u32 - cnt * 2u32;
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    let pre_buf: Array<U32> = [];
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let li = ctx.drop_snaps[base + k * 2u32];
+        let pre_dv = ctx.drop_snaps[base + k * 2u32 + 1u32];
+        pre_buf.push(li);
+        pre_buf.push(pre_dv);
+        if li < n_locs {
+            let b = li * ZLOC_STRIDE;
+            let cur_dv = ctx.locs[b + ZLOC_FLAGS] & ZLOCF_DROPPED;
+            ctx.drop_snaps[base + k * 2u32 + 1u32] = cur_dv;
+            ctx.locs[b + ZLOC_FLAGS] = (ctx.locs[b + ZLOC_FLAGS] & (U32_MAX ^ ZLOCF_DROPPED)) | pre_dv;
+        }
+        k = k + 1u32;
+    }
+    var j = 0u32;
+    while j < cnt {
+        invariant j <= cnt
+        decreases cnt - j
+        ctx.drop_snaps.push(pre_buf[j * 2u32]);
+        ctx.drop_snaps.push(pre_buf[j * 2u32 + 1u32]);
+        j = j + 1u32;
+    }
+    ctx.drop_snaps.push(cnt);
+}
+
+// Discard top snapshot frame without modifying `ctx.locs`.
+local fn zl_drop_snap_discard(ctx: &ZigCtx) -> Unit {
+    if !zl_module_has_drop(ctx.module) { return; }
+    let slen = ctx.drop_snaps.length;
+    if slen == 0u32 { return; }
+    let cnt = ctx.drop_snaps[slen - 1u32];
+    if cnt > (slen - 1u32) / 2u32 { return; }
+    let span = cnt * 2u32;
+    let last = slen - 1u32;
+    if span > last { return; }
+    let base = last - span;
+    prove base < slen
+    ctx.drop_snaps.truncate(base);
+}
+
+// Pop loop snapshot and reject any outer drop-needing local dropped inside the loop body.
+local fn zl_drop_snap_pop_loop(ctx: &ZigCtx, diag_pos: U32) -> Unit {
+    if !zl_module_has_drop(ctx.module) || ctx.drop_snaps.length == 0u32 { return; }
+    let slen = ctx.drop_snaps.length;
+    let cnt = ctx.drop_snaps[slen - 1u32];
+    if slen - 1u32 < cnt * 2u32 { return; }
+    let base = slen - 1u32 - cnt * 2u32;
+    let n_locs = ctx.locs.length / ZLOC_STRIDE;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let li = ctx.drop_snaps[base + k * 2u32];
+        let was_dv = ctx.drop_snaps[base + k * 2u32 + 1u32];
+        if was_dv == 0u32 && li < n_locs {
+            let b = li * ZLOC_STRIDE;
+            if (ctx.locs[b + ZLOC_FLAGS] & ZLOCF_DROPPED) != 0u32 {
+                zl_fail_diag(ctx, diag_pos, DIAG_USE_AFTER_DROP);
+                ctx.drop_snaps.truncate(base);
+                return;
+            }
+        }
+        k = k + 1u32;
+    }
+    ctx.drop_snaps.truncate(base);
+}
+
+// Emit `DIAG_UNDROPPED_VALUE` if any Zig local with `scope_depth >= min_depth`
+// has `ZLOCF_NEEDS_DROP` without `ZLOCF_DROPPED`.
+local fn zl_check_undropped_above_depth(ctx: &ZigCtx, min_depth: U32) -> Unit {
+    if ctx.meta[ZM_ERR_POS] != U32_MAX || !zl_module_has_drop(ctx.module) { return; }
+    let n = ctx.locs.length;
+    var b = 0u32;
+    while b < n && n - b >= ZLOC_STRIDE {
+        invariant b <= n
+        decreases n - b
+        let fl = ctx.locs[b + ZLOC_FLAGS];
+        if (fl & ZLOCF_NEEDS_DROP) != 0u32 && (fl & ZLOCF_DROPPED) == 0u32 && ctx.locs[b + ZLOC_DEPTH] >= min_depth {
+            zl_fail_diag(ctx, ctx.locs[b + ZLOC_NS], DIAG_UNDROPPED_VALUE);
+            return;
+        }
+        b = b + ZLOC_STRIDE;
+    }
+}
+
+// Emit `DIAG_UNDROPPED_VALUE` type error if any Zig local in `from_idx..ctx.locs.length`
+// has `ZLOCF_NEEDS_DROP` without `ZLOCF_DROPPED`.
+local fn zl_check_undropped_locals(ctx: &ZigCtx, from_idx: U32) -> Unit {
+    if ctx.meta[ZM_ERR_POS] != U32_MAX { return; }
+    let info = module_info(ctx.module);
+    if info >= ctx.module.length || ctx.module.length - info < MOD_INFO_TOTAL_WORDS { return; }
+    if (ctx.module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        ctx.module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return;
+    }
+    let n = ctx.locs.length;
+    if from_idx >= n { return; }
+    var b = from_idx;
+    while b < n && n - b >= ZLOC_STRIDE {
+        invariant b <= n
+        decreases n - b
+        let fl = ctx.locs[b + ZLOC_FLAGS];
+        if (fl & ZLOCF_NEEDS_DROP) != 0u32 && (fl & ZLOCF_DROPPED) == 0u32 {
+            zl_fail_diag(ctx, ctx.locs[b + ZLOC_NS], DIAG_UNDROPPED_VALUE);
+            return;
+        }
+        b = b + ZLOC_STRIDE;
+    }
+}
+
 #locality("cold")
 local fn zl_loc_push(ctx: &ZigCtx, name_span: U64, slot: U32, fe_ty: U32, flags: U32) -> U32 {
     let locs = ctx.locs;
     let base = locs.length;
     let idx = base / ZLOC_STRIDE;
     let depth = ctx.meta[ZM_SCOPE_DEPTH];
+    var eff_flags = flags;
+    if (eff_flags & ZLOCF_NS) == 0u32 && zl_fe_ty_contains_drop(ctx.module, fe_ty, 0u32) {
+        eff_flags = eff_flags | ZLOCF_NEEDS_DROP;
+        if (eff_flags & (ZLOCF_UNDEF | ZLOCF_TYPED_UNDEF)) != 0u32 {
+            eff_flags = eff_flags | ZLOCF_DROPPED;
+        }
+    }
     locs.push(u32_low(name_span));
     locs.push(u32_high(name_span));
     locs.push(slot);
     locs.push(fe_ty);
-    locs.push(flags);
+    locs.push(eff_flags);
     locs.push(0u32);
     locs[base + ZLOC_DEPTH] = depth;
     prove locs[base + ZLOC_DEPTH] == depth && idx <= base
@@ -12003,15 +12376,18 @@ local fn zl_apply_deref(ctx: &ZigCtx, v: Words, out_v: Words) -> Bool {
         let _ = zl_set_v4(out_v, fv_d, inner, pk_dlvk, row);
         return true;
     }
+    let deref_addr = if zl_fe_ty_contains_drop(module, inner, 0u32) {
+        value_node(tape, OP_REBRAND, row, 0u32, target_usize_type(module))
+    } else { row };
     if zig_fe_ty_is_mem_agg(module, inner) {
-        out_v[0] = row; out_v[1] = inner; out_v[2] = deref_lvk; out_v[3] = row;
-        prove out_v[2] == deref_lvk && out_v[3] == row
+        out_v[0] = deref_addr; out_v[1] = inner; out_v[2] = deref_lvk; out_v[3] = deref_addr;
+        prove out_v[2] == deref_lvk && out_v[3] == deref_addr
         return true;
     }
     if zl_is_compact_agg_opt(module, inner) {
-        out_v[0] = zl_opt_mem_load(tape, module, row, inner);
-        out_v[1] = inner; out_v[2] = deref_lvk; out_v[3] = row;
-        prove out_v[2] == deref_lvk && out_v[3] == row
+        out_v[0] = zl_opt_mem_load(tape, module, deref_addr, inner);
+        out_v[1] = inner; out_v[2] = deref_lvk; out_v[3] = deref_addr;
+        prove out_v[2] == deref_lvk && out_v[3] == deref_addr
         return true;
     }
     if inner == FETY_TYPE_TYPE && v[2] == ZLV_NONE && v[3] != 0u32 {
@@ -12020,9 +12396,9 @@ local fn zl_apply_deref(ctx: &ZigCtx, v: Words, out_v: Words) -> Bool {
         return true;
     }
     let dty = if inner == FETY_TYPE_TYPE { TY_U32 } else if fe_ty_kind(module, inner) == FETK_VECTOR { zig_fe_ty_to_dew_vec(module, inner) } else { fe_ty_dew(module, inner) };
-    let loaded = zl_mem_load(tape, module, row, dty, 0u32);
-    out_v[0] = loaded; out_v[1] = inner; out_v[2] = deref_lvk; out_v[3] = row;
-    prove out_v[2] == deref_lvk && out_v[3] == row
+    let loaded = zl_mem_load(tape, module, deref_addr, dty, 0u32);
+    out_v[0] = loaded; out_v[1] = inner; out_v[2] = deref_lvk; out_v[3] = deref_addr;
+    prove out_v[2] == deref_lvk && out_v[3] == deref_addr
     true
 }
 
@@ -14415,7 +14791,10 @@ local fn zl_emit_zig_call(
     let has_agg_pay_sret = zl_ensure_agg_pay_sret(ctx, frow, target_meta, false);
     zl_patch_wide_vec_params(module, frow, target_meta);
     let ret_fe = module[target_meta + ZFN_RET_FETY];
-    let has_sret = (module[target_meta + ZFN_FLAGS] & ZFNF_SRET) != 0u32;
+    let frow_ret_ty_z = module[frow + MOD_FN_RETURN_TYPE];
+    let has_sret_raw = (module[target_meta + ZFN_FLAGS] & ZFNF_SRET) != 0u32;
+    let is_dew_agg_ret_z = has_sret_raw && nominal_type(repr_type(module, frow_ret_ty_z)) && !fe_dew_enum_is_unit(module, repr_type(module, frow_ret_ty_z));
+    let has_sret = has_sret_raw && !is_dew_agg_ret_z;
     let call_args: Array<U32> = [];
     var sret_slot = 0u32;
     if has_sret {
@@ -14590,9 +14969,25 @@ local fn zl_emit_zig_call(
     }
     zl_pack_local_struct_vars(ctx, frow, target_meta, &call_args);
     let _ = zl_ensure_variadic_fn(module, frow, target_meta);
-    let res = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], frow, &call_args);
-    let safe_res = if has_sret { sret_slot } else if zl_is_ssa_row(tape, res) { res } else { constant_node(tape, TY_UNIT, 0u64) };
-    let call_es_aux = if !has_sret && fe_ty_kind(module, ret_fe) == FETK_ERR_UNION {
+    var res = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], frow, &call_args);
+    if is_dew_agg_ret_z {
+        let mslot_z = fe_marshal_dew_agg_to_mem(tape, module, ctx.meta[ZM_FN_ROW], res, frow_ret_ty_z);
+        if mslot_z != 0u32 {
+            sret_slot = mslot_z;
+        }
+    }
+    let any_sret_z = has_sret || (is_dew_agg_ret_z && sret_slot != 0u32);
+    if !any_sret_z && zl_is_ssa_row(tape, res) {
+        let rty_z = (&tape.items[res]).item_type.raw();
+        if nominal_type(rty_z) && fe_dew_enum_is_unit(module, rty_z) {
+            let rdew_z = fe_ty_dew(module, ret_fe);
+            if rdew_z != TY_UNIT && rdew_z != TY_VOID {
+                res = fe_coerce_dew(tape, module, res, rty_z, rdew_z);
+            }
+        }
+    }
+    let safe_res = if any_sret_z { sret_slot } else if zl_is_ssa_row(tape, res) { res } else { constant_node(tape, TY_UNIT, 0u64) };
+    let call_es_aux = if !any_sret_z && fe_ty_kind(module, ret_fe) == FETK_ERR_UNION {
         let cur_ce = fe_ty_extra(module, ret_fe);
         if cur_ce == 0u32 || cur_ce == FETY_ERROR_SET {
             let nes_ce = zl_resolve_eu_named_errset(ctx, module[target_meta + ZFN_SCOPE_HASH], u32_pair(module[target_meta + ZFN_RET_S], module[target_meta + ZFN_RET_E]));
@@ -14603,14 +14998,14 @@ local fn zl_emit_zig_call(
                 if ti_ie[0] == FETOK_OP && fe_tok_is1(rt0_ie, 33u32) { 0x494E_4645u32 } else { 0u32 }
             } else { 0u32 }
         } else { cur_ce }
-    } else if !has_sret && ret_fe == FETY_ERROR_SET && module[target_meta + ZFN_RET_S] < module[target_meta + ZFN_RET_E] &&
+    } else if !any_sret_z && ret_fe == FETY_ERROR_SET && module[target_meta + ZFN_RET_S] < module[target_meta + ZFN_RET_E] &&
         !fe_span_eq_str(u32_pair(module[target_meta + ZFN_RET_S], module[target_meta + ZFN_RET_E]), "anyerror") {
         zl_make_named_errset_ty(module, module[target_meta + ZFN_RET_S], module[target_meta + ZFN_RET_E])
     } else { 0u32 };
     out_v[0] = safe_res;
     out_v[1] = ret_fe;
-    out_v[2] = if has_sret { ZLV_MEM_ADDR } else { ZLV_NONE };
-    out_v[3] = if has_sret { sret_slot } else { call_es_aux };
+    out_v[2] = if any_sret_z { ZLV_MEM_ADDR } else { ZLV_NONE };
+    out_v[3] = if any_sret_z { sret_slot } else { call_es_aux };
     true
 }
 
@@ -27467,6 +27862,10 @@ local fn zl_lit_deliver_item(ctx: &ZigCtx, f: Words) -> Unit {
     let _ = zl_pop_v(ctx, &v);
     var vrow = v[0];
     let vty = v[1];
+    if zl_fe_ty_contains_drop(module, vty, 0u32) &&
+        (v[2] == ZLV_MEM_ADDR || v[2] == ZLV_CONST_MEM || v[2] == ZLV_SCALAR_BIND || v[2] == ZLV_CONST_SCALAR) && v[3] != 0u32 {
+        zl_mark_loc_dropped_ty(ctx, v[3], vty, body_s, false);
+    }
     let tk = fe_ty_kind(module, lit_ty);
     let zmeta = zig_find_type_meta(module, lit_ty);
     let uty = target_usize_type(module);
@@ -30891,6 +31290,7 @@ local fn zl_switch_step_arm(
         let res_fe = if res_fe_in != 0u32 { res_fe_in } else { FETY_VOID };
         let res_d = fe_ty_dew(module, res_fe);
         var out_row = constant_node(tape, if res_d == TY_VOID { TY_UNIT } else { res_d }, 0u64);
+        zl_drop_snap_discard(ctx);
         if join_depth > 0u32 {
             zl_emit_trap(tape);
             var cur_e = 0u32;
@@ -30903,6 +31303,7 @@ local fn zl_switch_step_arm(
                 let j_yes = ctx.cf[fb + 1u32];
                 let j_bf = ctx.cf[fb + 2u32];
                 ctx.cf.truncate(fb);
+                zl_drop_snap_discard(ctx);
                 if j_yes == 0u32 && cur_e == 0u32 {
                     let _ = join_branch_edges(tape, module, 0u32, 0u32, TY_UNIT, j_bf);
                     cur_e = 0u32;
@@ -31487,6 +31888,7 @@ local fn zl_switch_step_arm(
     ctx.meta[ZM_POS] = ab_s;
     ctx.meta[ZM_LIMIT] = ab_e;
     if arm_is_blk != 0u32 {
+        ctx.meta[ZM_SCOPE_DEPTH] = ctx.meta[ZM_SCOPE_DEPTH] + 1u32;
         ctx.meta[ZM_STATE] = ZSM_STMT;
     } else {
         zl_push_op(ctx, ZOP_SENTINEL, 0u32, ab_s, 0u32);
@@ -31504,6 +31906,7 @@ local fn zl_switch_step_arm(
 
 #locality("cold")
 local fn zl_emit_return_now(ctx: &ZigCtx, rv: U32) -> Unit {
+    zl_check_undropped_locals(ctx, 0u32);
     let tape = ctx.tape;
     let module = ctx.module;
     let meta = ctx.meta;
@@ -32563,7 +32966,8 @@ local fn zl_inline_continue(ctx: &ZigCtx) -> Bool {
                     ds = ds + 1u32;
                 }
                 ctx.cf.truncate(fb);
-                if saved_locs < ctx.locs.length { ctx.locs.truncate(saved_locs); }
+                if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, saved_locs); }
+    if saved_locs < ctx.locs.length { ctx.locs.truncate(saved_locs); }
                 ctx.meta[ZM_SCOPE_DEPTH] = saved_sd;
                 ctx.meta[ZM_LIMIT] = prev_lim;
                 ctx.meta[ZM_POS] = after_p;
@@ -32601,6 +33005,18 @@ local fn zl_inline_break(ctx: &ZigCtx) -> Bool {
     let saved_sd = ctx.cf[found_fb + 2u32];
     let prev_lim = ctx.cf[found_fb + 3u32];
     let after_p = ctx.cf[found_fb + 4u32];
+    if fe_defer_next_idx(ctx.defers, U32_MAX, saved_sd + 1u32, false) != U32_MAX {
+        zl_cf_push(
+            ctx,
+            u32_pair(ZCF_DEFER_UNWIND, U32_MAX),
+            u32_pair(saved_sd + 1u32, 0u32),
+            u32_pair(8u32, found_fb),
+            u32_pair(saved_locs, saved_sd),
+            u32_pair(after_p, prev_lim)
+        );
+        ctx.meta[ZM_STATE] = ZSM_DELIVER;
+        return true;
+    }
     var d = ctx.meta[ZM_SCOPE_DEPTH];
     var ds = 0u32;
     while d > saved_sd && ds < 64u32 {
@@ -32611,6 +33027,7 @@ local fn zl_inline_break(ctx: &ZigCtx) -> Bool {
         ds = ds + 1u32;
     }
     ctx.cf.truncate(found_fb);
+    if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, saved_locs); }
     if saved_locs < ctx.locs.length { ctx.locs.truncate(saved_locs); }
     ctx.meta[ZM_SCOPE_DEPTH] = saved_sd;
     ctx.meta[ZM_LIMIT] = prev_lim;
@@ -34498,6 +34915,9 @@ local fn zl_step_stmt(ctx: &ZigCtx) -> Unit {
                     ctx.meta[ZM_STATE] = ZSM_DELIVER;
                     return;
                 }
+                zl_check_undropped_above_depth(ctx, target_depth_c);
+                zl_check_branch_escape_outer_drops(ctx, target_depth_c, u32_low(tok));
+                if ctx.meta[ZM_ERR_POS] != U32_MAX { return; }
                 if cs != 0u32 && ce == 0xFFFF_FFFEu32 {
                     let uty_c = target_usize_type(module);
                     let add_c = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
@@ -34516,6 +34936,9 @@ local fn zl_step_stmt(ctx: &ZigCtx) -> Unit {
                 if zl_begin_defer_unwind(ctx, target_depth, false, 3u32, u32_pair(lctx, 0u32), u32_pair(after, limit)) {
                     return;
                 }
+                zl_check_undropped_above_depth(ctx, target_depth);
+                zl_check_branch_escape_outer_drops(ctx, target_depth, u32_low(tok));
+                if ctx.meta[ZM_ERR_POS] != U32_MAX { return; }
             }
             if !is_brk { zl_emit_loop_scratch_restore(tape, lctx); }
             let _ = loop_edge(tape, lctx, !is_brk);
@@ -38307,7 +38730,7 @@ local fn zl_step_atom_kw(ctx: &ZigCtx, kw: U32, tok: U64, pos_lim: U64) -> Bool 
                     zl_store_off(tape, module, uslot, ui_s, constant_node(tape, TY_U8, 0xAAu64), TY_U8);
                     ui_s = ui_s + 1u32;
                 }
-                zl_push_v(ctx, uslot, eff, ZLV_MEM_ADDR, uslot);
+                zl_push_v(ctx, uslot, eff, ZLV_NONE, undef_tag);
             } else {
                 let dty_u = fe_ty_dew(module, eff);
                 let pv_u = if dty_u == TY_F32 { 0xAAAA_AAAAu64 }
@@ -38324,7 +38747,7 @@ local fn zl_step_atom_kw(ctx: &ZigCtx, kw: U32, tok: U64, pos_lim: U64) -> Bool 
                 else { fe_ty_size(module, eff) };
             let ual0 = if zl_is_wide_int(module, eff) || is_warr_u0 || zl_is_wide_vec(module, eff) { 16u32 } else { fe_ty_align(module, eff) };
             let uslot0 = fe_emit_alloca(tape, module, if usz0 == 0u32 || usz0 == U32_MAX { 8u32 } else { usz0 }, if ual0 == 0u32 { 8u32 } else { ual0 }, true);
-            zl_push_v(ctx, uslot0, eff, ZLV_MEM_ADDR, uslot0);
+            zl_push_v(ctx, uslot0, eff, ZLV_NONE, undef_tag);
         } else {
             zl_push_v(ctx, fe_emit_zero(tape, module, eff), eff, ZLV_NONE, undef_tag);
         }
@@ -38662,6 +39085,8 @@ local fn zl_step_atom_kw(ctx: &ZigCtx, kw: U32, tok: U64, pos_lim: U64) -> Bool 
             if zl_begin_defer_unwind(ctx, target_depth_b, false, 3u32, u32_pair(ctx.loops[lb_b + FE_LOOP_LCTX], 0u32), u32_pair(limit, limit)) {
                 return true;
             }
+            zl_check_undropped_above_depth(ctx, target_depth_b);
+            if ctx.meta[ZM_ERR_POS] != U32_MAX { return true; }
             let _ = loop_edge(tape, ctx.loops[lb_b + FE_LOOP_LCTX], false);
             ctx.meta[ZM_TERMINATED] = 1u32;
         }
@@ -38714,6 +39139,9 @@ local fn zl_step_atom_kw(ctx: &ZigCtx, kw: U32, tok: U64, pos_lim: U64) -> Bool 
                     ctx.meta[ZM_STATE] = ZSM_DELIVER;
                     return true;
                 }
+                zl_check_undropped_above_depth(ctx, target_depth_ce);
+                zl_check_branch_escape_outer_drops(ctx, target_depth_ce, u32_low(tok));
+                if ctx.meta[ZM_ERR_POS] != U32_MAX { return true; }
                 if cs_ce != 0u32 && ce_ce == 0xFFFF_FFFEu32 {
                     let uty_ce = target_usize_type(module);
                     let add_ce = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
@@ -38850,7 +39278,11 @@ local fn zl_step_atom_ident(ctx: &ZigCtx, tok: U64, pos_lim: U64) -> Bool {
             let be = if rb > bs { rb - 1u32 } else { bs };
             let exp_fe_b = ctx.meta[ZM_EXP_FETY];
             let res_fe = if exp_fe_b != 0u32 { exp_fe_b } else { zl_infer_loop_res_ty(ctx, u32_pair(bs, be), 0u64) };
-            let res_dew = zl_scalar_or_vec_dew(module, res_fe);
+            let res_dew = if zig_fe_ty_is_mem_agg(module, res_fe) {
+                target_usize_type(module)
+            } else {
+                zl_scalar_or_vec_dew(module, res_fe)
+            };
             let init_blk_v = if fe_ty_kind(module, res_fe) == FETK_OPT {
                 fe_emit_opt_none(tape, module, res_fe)
             } else if fe_ty_kind(module, res_fe) == FETK_ERR_UNION {
@@ -38936,6 +39368,20 @@ local fn zl_step_atom_ident(ctx: &ZigCtx, tok: U64, pos_lim: U64) -> Bool {
         let lslot = ctx.locs[lb + ZLOC_SLOT];
         let lfty = ctx.locs[lb + ZLOC_FETY];
         let lflags = ctx.locs[lb + ZLOC_FLAGS];
+        if (lflags & ZLOCF_DROPPED) != 0u32 {
+            var is_reinit = false;
+            if (lflags & ZLOCF_MUT) != 0u32 {
+                let pk_info: Array<U32> = [0u32, 0u32];
+                let pk_t = zig_scan_full(u32_high(tok), limit, &pk_info);
+                if pk_info[0] == FETOK_OP && fe_tok_is1(pk_t, 61u32) {
+                    is_reinit = true;
+                }
+            }
+            if !is_reinit && !(fe_ty_kind(module, lfty) == FETK_OPT && (lflags & ZLOCF_TYPED_UNDEF) != 0u32) {
+                zl_fail_diag(ctx, u32_low(tok), DIAG_USE_AFTER_DROP);
+                return true;
+            }
+        }
         if (lflags & ZLOCF_NS) != 0u32 {
             let bnh = zl_builtin_ns_enum_hash(module, lslot);
             if bnh != 0u32 {
@@ -40838,6 +41284,167 @@ local fn zl_step_post(ctx: &ZigCtx) -> Unit {
             zl_push_pos(ctx, constant_node(tape, TY_U16, u64_from_u32(ecode_m)), FETY_ERROR_SET, ZLV_NONE, v_cur[3], after_f);
             return;
         }
+        // Canonical Dewdrop `.drop()` and `.clone()` on any drop-needing / cloneable value (`defer val.drop();`)
+        if ctx.vstk.length >= ZV_STRIDE && (feature_word(fname, "drop") || feature_word(fname, "clone")) {
+            let lp_dc = zig_scan_full(after_f, limit, &tinfo);
+            if tinfo[0] == FETOK_OP && fe_tok_is1(lp_dc, 40u32) {
+                let rp_dc = zig_scan_full(u32_high(lp_dc), limit, &tinfo);
+                if tinfo[0] == FETOK_OP && fe_tok_is1(rp_dc, 41u32) {
+                    let top_ft = ctx.vstk[ctx.vstk.length - ZV_STRIDE + ZV_FETY];
+                    let is_drop_m = feature_word(fname, "drop");
+                    let dty_dc = if is_drop_m { zl_fe_ty_dew_drop_ty(module, top_ft) } else { pg_fe_ty_to_dew_ty(module, top_ft, 0u32) };
+                    if is_drop_m && (dty_dc != 0u32 || zl_fe_ty_contains_drop(module, top_ft, 0u32)) {
+                        let _ = zl_pop_v(ctx, &v_cur);
+                        let loc_key = if v_cur[3] != 0u32 { v_cur[3] } else { v_cur[0] };
+                        if !zl_is_tracked_drop_loc_ty(ctx, loc_key, top_ft) {
+                            zl_fail_diag(ctx, u32_low(ftok), DIAG_DROP_BORROWED);
+                        } else {
+                            zl_mark_loc_dropped_ty(ctx, loc_key, top_ft, u32_low(ftok), true);
+                        }
+                        if dty_dc != 0u32 {
+                            let sf_z = smart_ptr_flag(module, dty_dc);
+                            if sf_z != 0u32 {
+                                let dfn = dc_get_or_synth_drop_fn(module, dty_dc);
+                                if dfn != 0u32 {
+                                    let dargs: Array<U32> = [v_cur[0]];
+                                    let _ = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], dfn, &dargs);
+                                }
+                            } else {
+                                let mdfn = dc_get_or_synth_mem_drop_fn(module, dty_dc);
+                                if mdfn != 0u32 {
+                                    var addr_z = if v_cur[2] == ZLV_MEM_ADDR || v_cur[2] == ZLV_CONST_MEM {
+                                        if v_cur[3] != 0u32 { v_cur[3] } else { v_cur[0] }
+                                    } else { 0u32 };
+                                    if addr_z == 0u32 {
+                                        let sa_dz = dc_type_size_align(module, dty_dc);
+                                        let sz_dz = if u32_low(sa_dz) == 0u32 { 1u32 } else { u32_low(sa_dz) };
+                                        addr_z = fe_emit_alloca(tape, module, sz_dz, u32_high(sa_dz), false);
+                                        zl_store_lval(ctx, ZLV_MEM_ADDR, addr_z, 0u32, top_ft, v_cur[0]);
+                                    }
+                                    let dargs: Array<U32> = [addr_z];
+                                    let _ = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], mdfn, &dargs);
+                                }
+                            }
+                        } else {
+                            // Zig wrapper struct / `?T` containing drop fields
+                            let tk_w = fe_ty_kind(module, top_ft);
+                            let w_addr = if v_cur[2] == ZLV_MEM_ADDR || v_cur[2] == ZLV_CONST_MEM {
+                                if v_cur[3] != 0u32 { v_cur[3] } else { v_cur[0] }
+                            } else { 0u32 };
+                            if tk_w == FETK_OPT {
+                                let inn_o = fe_ty_inner(module, top_ft);
+                                let dty_o = zl_fe_ty_dew_drop_ty(module, inn_o);
+                                if dty_o != 0u32 {
+                                    let hs_o = fe_emit_opt_is_some(tape, module, top_ft, v_cur[0]);
+                                    tape.header_add_flag(TAPE_FLAG_CONTROL);
+                                    let br_o = value_node(tape, OP_BRANCH, hs_o, 0u32, 0u32);
+                                    let yo_blk = begin_region(tape);
+                                    (&tape.items[br_o]).prop_2 = yo_blk;
+                                    let pv_o = fe_emit_opt_unwrap(tape, module, top_ft, v_cur[0]);
+                                    let sf_o = smart_ptr_flag(module, dty_o);
+                                    if sf_o != 0u32 {
+                                        let dfn_o = dc_get_or_synth_drop_fn(module, dty_o);
+                                        if dfn_o != 0u32 {
+                                            let dargs_o: Array<U32> = [pv_o];
+                                            let _ = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], dfn_o, &dargs_o);
+                                        }
+                                    } else {
+                                        let mdfn_o = dc_get_or_synth_mem_drop_fn(module, dty_o);
+                                        if mdfn_o != 0u32 {
+                                            var pa_o = pv_o;
+                                            if !zig_fe_ty_is_mem_agg(module, inn_o) {
+                                                let sa_o = dc_type_size_align(module, dty_o);
+                                                pa_o = fe_emit_alloca(tape, module, if u32_low(sa_o) == 0u32 { 1u32 } else { u32_low(sa_o) }, u32_high(sa_o), false);
+                                                zl_store_lval(ctx, ZLV_MEM_ADDR, pa_o, 0u32, inn_o, pv_o);
+                                            }
+                                            let dargs_o: Array<U32> = [pa_o];
+                                            let _ = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], mdfn_o, &dargs_o);
+                                        }
+                                    }
+                                    let ey_o = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                                    let no_blk = begin_region(tape);
+                                    (&tape.items[br_o]).prop_6 = no_blk;
+                                    let en_o = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                                    let jo_blk = begin_region(tape);
+                                    (&tape.items[ey_o]).prop_2 = jo_blk;
+                                    (&tape.items[en_o]).prop_2 = jo_blk;
+                                }
+                            } else if w_addr != 0u32 {
+                                let zm_w = zig_find_type_meta(module, top_ft);
+                                if zm_w != 0u32 && zm_w + ZTY_WORDS <= module.length && module[zm_w + ZTY_KIND] == ZTYK_STRUCT {
+                                    let fo_w = module[zm_w + ZTY_FIELDS_OFF];
+                                    let fc_w = module[zm_w + ZTY_FIELD_COUNT];
+                                    var fi_w = 0u32;
+                                    while fi_w < fc_w {
+                                        invariant fi_w <= fc_w
+                                        decreases fc_w - fi_w
+                                        let fb_w = fo_w + fi_w * ZFLD_STRIDE;
+                                        if fb_w + ZFLD_STRIDE <= module.length {
+                                            let fty_w = module[fb_w + ZFLD_FETY];
+                                            let foff_w = module[fb_w + ZFLD_BYTE_OFF];
+                                            let fdty_w = zl_fe_ty_dew_drop_ty(module, fty_w);
+                                            if fdty_w != 0u32 {
+                                                let faddr_w = if foff_w != 0u32 { fe_emit_addr_offset(tape, module, w_addr, foff_w) } else { w_addr };
+                                                if smart_ptr_flag(module, fdty_w) != 0u32 {
+                                                    let dfn_f = dc_get_or_synth_drop_fn(module, fdty_w);
+                                                    if dfn_f != 0u32 {
+                                                        let fv_f = fe_emit_mem_load(tape, module, faddr_w, target_usize_type(module), 0u32);
+                                                        let dargs_f: Array<U32> = [fv_f];
+                                                        let _ = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], dfn_f, &dargs_f);
+                                                    }
+                                                } else {
+                                                    let mdfn_f = dc_get_or_synth_mem_drop_fn(module, fdty_w);
+                                                    if mdfn_f != 0u32 {
+                                                        let dargs_f: Array<U32> = [faddr_w];
+                                                        let _ = fe_emit_direct_call(tape, module, ctx.meta[ZM_FN_ROW], mdfn_f, &dargs_f);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        fi_w = fi_w + 1u32;
+                                    }
+                                }
+                            }
+                        }
+                        zl_push_pos(ctx, constant_node(tape, TY_UNIT, 0u64), FETY_VOID, ZLV_NONE, 0u32, u32_high(rp_dc));
+                        return;
+                    }
+                    if !is_drop_m && dty_dc != 0u32 &&
+                        (smart_ptr_flag(module, dty_dc) != 0u32 || find_impl_fn(module, IMPL_CLASS_CLONE, dty_dc) != 0u32) {
+                        let _ = zl_pop_v(ctx, &v_cur);
+                        if !dc_type_is_cloneable(module, dty_dc, 0u32) {
+                            zl_fail_diag(ctx, u32_low(ftok), DIAG_NOT_CLONEABLE);
+                            zl_push_pos(ctx, v_cur[0], top_ft, ZLV_NONE, 0u32, u32_high(rp_dc));
+                            return;
+                        }
+                        let sf_z = smart_ptr_flag(module, dty_dc);
+                        if sf_z != 0u32 {
+                            let clv = dc_emit_clone(tape, module, ctx.meta[ZM_FN_ROW], v_cur[0], dty_dc, 0u32);
+                            let uty_z = target_usize_type(module);
+                            let cl_u = if fe_tape_row_ty(tape, clv) == uty_z { clv } else { rebrand_value(tape, clv, uty_z) };
+                            zl_push_pos(ctx, cl_u, top_ft, ZLV_NONE, 0u32, u32_high(rp_dc));
+                            return;
+                        }
+                        var addr_z = if v_cur[2] == ZLV_MEM_ADDR || v_cur[2] == ZLV_CONST_MEM {
+                            if v_cur[3] != 0u32 { v_cur[3] } else { v_cur[0] }
+                        } else { 0u32 };
+                        if addr_z == 0u32 {
+                            let sa_cz = dc_type_size_align(module, dty_dc);
+                            let sz_cz = if u32_low(sa_cz) == 0u32 { 1u32 } else { u32_low(sa_cz) };
+                            addr_z = fe_emit_alloca(tape, module, sz_cz, u32_high(sa_cz), false);
+                            zl_store_lval(ctx, ZLV_MEM_ADDR, addr_z, 0u32, top_ft, v_cur[0]);
+                        }
+                        let loaded_d = dc_emit_load_val(tape, module, ctx.meta[ZM_FN_ROW], addr_z, dty_dc);
+                        let cloned_d = dc_emit_clone(tape, module, ctx.meta[ZM_FN_ROW], loaded_d, dty_dc, 0u32);
+                        let sa_z = dc_type_size_align(module, dty_dc);
+                        let dst_slot = fe_emit_alloca(tape, module, u32_low(sa_z), u32_high(sa_z), false);
+                        dc_emit_store_val(tape, module, ctx.meta[ZM_FN_ROW], dst_slot, cloned_d, dty_dc);
+                        zl_push_pos(ctx, dst_slot, top_ft, ZLV_MEM_ADDR, dst_slot, u32_high(rp_dc));
+                        return;
+                    }
+                }
+            }
+        }
         let lp = zig_scan_full(after_f, limit, &tinfo);
         if tinfo[0] == FETOK_OP && fe_tok_is1(lp, 40u32) && zl_pop_v(ctx, &v_cur) {
             let rp = zig_skip_balanced(lp, limit, ZIG_DELIM_PAREN);
@@ -41687,6 +42294,7 @@ local fn zl_step_infix(ctx: &ZigCtx) -> Unit {
                     else { FETY_ERROR_SET };
                 let _ = zl_loc_push(ctx, u32_pair(cap_s, cap_e), eb_c, err_cap_ty_c, 0u32);
             }
+            zl_drop_snap_push(ctx);
             zl_cf_push(
                 ctx,
                 u32_pair(ZCF_SC_RHS, op),
@@ -41761,6 +42369,7 @@ local fn zl_step_infix(ctx: &ZigCtx) -> Unit {
             } else { FETY_ERROR_SET };
             let _ = zl_loc_push(ctx, u32_pair(cap_s, cap_e), eb, cap_es_c, 0u32);
         }
+        zl_drop_snap_push(ctx);
         zl_cf_push(
             ctx,
             u32_pair(ZCF_SC_RHS, op),
@@ -42035,6 +42644,7 @@ local fn zl_deliver_if_else(ctx: &ZigCtx, fargs: Words) -> Unit {
         ctx.cf.truncate(lfb);
     }
     let v: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, a7); }
     if a7 < ctx.locs.length { ctx.locs.truncate(a7); }
     let else_is_blk = (a6 & 4u32) != 0u32;
     var nv = constant_node(tape, TY_UNIT, 0u64);
@@ -42043,6 +42653,7 @@ local fn zl_deliver_if_else(ctx: &ZigCtx, fargs: Words) -> Unit {
         nv = v[0]; nty = v[1];
         if nty == FETY_NEVER { ctx.meta[ZM_TERMINATED] = 1u32; }
     }
+    zl_drop_snap_merge_else(ctx, a0 != 0u32, ctx.meta[ZM_TERMINATED] == 0u32, a4);
     if a3 == U32_MAX {
         zl_push_pos(ctx, nv, nty, ZLV_NONE, 0u32, a4);
         ctx.meta[ZM_LIMIT] = a5;
@@ -42328,6 +42939,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
         if is_ecap {
             zl_cf_push(ctx, u32_pair(ZCF_IF_ECAP, ecap_cs), u32_pair(ecap_ce, 0u32), 0u64, 0u64, 0u64);
         }
+        zl_drop_snap_push(ctx);
         zl_cf_push(ctx, u32_pair(ZCF_IF_THEN, br), u32_pair(bframe, v[0]), u32_pair(v[1], a4), u32_pair(a5, a6), u32_pair(a7, (a8 & 31u32) | wb_flags | eu_if_flag | exp_if_flag | ((saved_if_locs & 65535u32) << 8u32)));
         ctx.meta[ZM_SCOPE_DEPTH] = ctx.meta[ZM_SCOPE_DEPTH] + 1u32;
         ctx.meta[ZM_POS] = a2;
@@ -42465,13 +43077,42 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
             }
         }
         let saved_if_locs = (a8 >> 8u32) & 65535u32;
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, saved_if_locs); }
         if saved_if_locs < ctx.locs.length { ctx.locs.truncate(saved_if_locs); }
         let yes_e = if ctx.meta[ZM_TERMINATED] == 0u32 { value_node(tape, OP_EDGE, yv, 0u32, 0u32) } else { 0u32 };
+        let then_live_z = ctx.meta[ZM_TERMINATED] == 0u32;
         ctx.meta[ZM_TERMINATED] = 0u32;
         switch_branch_arm(tape, a1);
         let else_blk = begin_region(tape);
         (&tape.items[a0]).prop_6 = else_blk;
         if a4 < a5 {
+            // Save `then` drop state, restore `pre` state for `else`, keeping `then` snap on stack
+            let then_tmp: Array<U32> = [];
+            if zl_module_has_drop(module) {
+                let nl_t = ctx.locs.length / ZLOC_STRIDE;
+                var ti_d = 0u32;
+                while ti_d < nl_t {
+                    invariant ti_d <= nl_t
+                    decreases nl_t - ti_d
+                    let fl_t = ctx.locs[ti_d * ZLOC_STRIDE + ZLOC_FLAGS];
+                    if (fl_t & ZLOCF_NEEDS_DROP) != 0u32 {
+                        then_tmp.push(ti_d);
+                        then_tmp.push(fl_t & ZLOCF_DROPPED);
+                    }
+                    ti_d = ti_d + 1u32;
+                }
+                zl_drop_snap_restore(ctx, true);
+                var pk = 0u32;
+                let tcnt = then_tmp.length / 2u32;
+                while pk < tcnt {
+                    invariant pk <= tcnt
+                    decreases tcnt - pk
+                    ctx.drop_snaps.push(then_tmp[pk * 2u32]);
+                    ctx.drop_snaps.push(then_tmp[pk * 2u32 + 1u32]);
+                    pk = pk + 1u32;
+                }
+                ctx.drop_snaps.push(tcnt);
+            }
             if is_ecap && ecap_s < ecap_e && fe_ty_kind(module, a3) == FETK_ERR_UNION {
                 let ev = fe_emit_err_union_errval(tape, module, a3, a2);
                 let eb = bind_scalar(tape, module, ecap_s, ecap_e, ev);
@@ -42489,6 +43130,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
             if ctx.meta[ZM_STATE] == ZSM_EXPR_ATOM { zl_push_op(ctx, ZOP_SENTINEL, 0u32, a4, 0u32); }
             return true;
         }
+        zl_drop_snap_merge_else(ctx, true, then_live_z, a6);
         let no_e = value_node(tape, OP_EDGE, constant_node(tape, TY_UNIT, 0u64), 0u32, 0u32);
         let _ = join_branch_edges(tape, module, yes_e, no_e, TY_UNIT, a1);
         zl_push_pos(ctx, constant_node(tape, TY_UNIT, 0u64), FETY_VOID, ZLV_NONE, 0u32, a6);
@@ -42551,6 +43193,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
                 if ctx.loops.length >= FE_LOOP_STRIDE {
                     ctx.loops[ctx.loops.length - FE_LOOP_STRIDE + FE_LOOP_LKIND] = 5u32;
                 }
+                zl_drop_snap_push(ctx);
                 zl_cf_push(ctx, u32_pair(ZCF_WHILE_BODY, a0), u32_pair(a1, a2), u32_pair(a3, after_all), u32_pair(orig_lim, saved_l_e), u32_pair(res_fe, wflags));
                 zl_cf_push(ctx, u32_pair(ZCF_WHILE_ELSE, a0), u32_pair(br, esnap), u32_pair(a4, a5), u32_pair(a6, a7), u32_pair(v[0], v[1]));
                 ctx.meta[ZM_POS] = else_s;
@@ -42580,6 +43223,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
                 let _ = zl_loc_push(ctx, u32_pair(a6, a7), cb, cap_ty, 0u32);
             }
         }
+        zl_drop_snap_push(ctx);
         zl_cf_push(ctx, u32_pair(ZCF_WHILE_BODY, a0), u32_pair(a1, a2), u32_pair(a3, after_all), u32_pair(orig_lim, saved_l), u32_pair(res_fe, wflags));
         ctx.meta[ZM_SCOPE_DEPTH] = ctx.meta[ZM_SCOPE_DEPTH] + 1u32;
         ctx.meta[ZM_POS] = a4;
@@ -42608,6 +43252,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
                 let _ = zl_loc_push(ctx, u32_pair(a5, a6), cb, cap_ty, 0u32);
             }
         }
+        zl_drop_snap_push(ctx);
         ctx.meta[ZM_SCOPE_DEPTH] = ctx.meta[ZM_SCOPE_DEPTH] + 1u32;
         ctx.meta[ZM_POS] = a3;
         ctx.meta[ZM_LIMIT] = a4;
@@ -42616,7 +43261,9 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
     }
     if kind == ZCF_WHILE_BODY {
         if zl_scope_pop_defers(ctx, ZCF_WHILE_BODY, f, u32_pair(a4, a5)) { return true; }
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, a6); }
         if a6 < ctx.locs.length { ctx.locs.truncate(a6); }
+        zl_drop_snap_pop_loop(ctx, a4);
         if ctx.meta[ZM_TERMINATED] == 0u32 && a2 < a3 {
             zl_cf_push(ctx, u32_pair(ZCF_WHILE_CONT, a0), u32_pair(a1, a4), u32_pair(a5, a7), u32_pair(a8, 0u32), 0u64);
             ctx.meta[ZM_POS] = a2;
@@ -42792,6 +43439,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
             if ctx.loops.length >= FE_LOOP_STRIDE {
                 ctx.loops[ctx.loops.length - FE_LOOP_STRIDE + FE_LOOP_LKIND] = 5u32;
             }
+            zl_drop_snap_push(ctx);
             zl_cf_push(ctx, u32_pair(ZCF_FOR_BODY, lctx), u32_pair(prev_flags, idx_b), u32_pair(after_all, orig_lim), u32_pair(saved_l_f, res_fe), u32_pair(fflags, 0u32));
             zl_cf_push(ctx, u32_pair(ZCF_FOR_ELSE, lctx), u32_pair(br, esnap), u32_pair(bs, be), u32_pair(saved_vstk, n_it), u32_pair(cap_s, cap_e));
             ctx.meta[ZM_POS] = else_s;
@@ -42811,6 +43459,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
 
         let saved_l = ctx.locs.length;
         zl_for_bind_captures(ctx, cur_idx, saved_vstk, n_it, u32_pair(cap_s, cap_e));
+        zl_drop_snap_push(ctx);
         zl_cf_push(ctx, u32_pair(ZCF_FOR_BODY, lctx), u32_pair(prev_flags, idx_b), u32_pair(after_all, orig_lim), u32_pair(saved_l, res_fe), u32_pair(fflags, 0u32));
         ctx.meta[ZM_SCOPE_DEPTH] = ctx.meta[ZM_SCOPE_DEPTH] + 1u32;
         ctx.meta[ZM_POS] = bs;
@@ -42832,6 +43481,7 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
         let uty = target_usize_type(module);
         let cur_idx = if zl_is_ssa_row(tape, idx_b) { (&tape.items[idx_b]).prop_3 } else { constant_node(tape, uty, 0u64) };
         zl_for_bind_captures(ctx, cur_idx, a5, a6, u32_pair(a7, a8));
+        zl_drop_snap_push(ctx);
         ctx.meta[ZM_SCOPE_DEPTH] = ctx.meta[ZM_SCOPE_DEPTH] + 1u32;
         ctx.meta[ZM_POS] = a3;
         ctx.meta[ZM_LIMIT] = a4;
@@ -42847,7 +43497,9 @@ local fn zl_deliver_ctrl(ctx: &ZigCtx, kind: U32, f: Words) -> Bool {
         }
         let _ = fe_defer_pop_scope(ctx.defers, cur_df);
         if cur_df > 0u32 { ctx.meta[ZM_SCOPE_DEPTH] = cur_df - 1u32; }
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, a5); }
         if a5 < ctx.locs.length { ctx.locs.truncate(a5); }
+        zl_drop_snap_pop_loop(ctx, a3);
         if ctx.meta[ZM_TERMINATED] == 0u32 {
             let uty = target_usize_type(module);
             let add_op = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
@@ -42882,8 +43534,12 @@ local fn zl_finish_loop_else(ctx: &ZigCtx, lctx_br: U64, esnap_saved: U64, res_f
             zl_write_loop_res(ctx, ctx.loops[top_lp + FE_LOOP_RES_TY], res_fe, v[0], v[1]);
         }
     }
-    if ctx.meta[ZM_TERMINATED] == 0u32 { let _ = loop_edge(tape, lctx, false); }
+    if ctx.meta[ZM_TERMINATED] == 0u32 {
+        zl_check_undropped_locals(ctx, saved_l);
+        let _ = loop_edge(tape, lctx, false);
+    }
     if saved_l < ctx.locs.length { ctx.locs.truncate(saved_l); }
+    zl_drop_snap_merge_else(ctx, true, ctx.meta[ZM_TERMINATED] == 0u32, ctx.meta[ZM_POS]);
     if top_lp != U32_MAX { ctx.loops[top_lp + FE_LOOP_LKIND] = if is_expr { 4u32 } else { 1u32 }; }
     let _ = switch_arm(tape, esnap);
     let body_blk = begin_region(tape);
@@ -43348,6 +44004,10 @@ local fn zl_deliver_var_init(ctx: &ZigCtx, fargs: Words) -> Unit {
         if v[3] == 0x4000_0001u32 { lf_m = lf_m | ZLOCF_MIN_INT; }
         else if v[3] == 0x4000_0002u32 { lf_m = lf_m | ZLOCF_MAX_INT; }
         else if v[3] == 0x554E_4445u32 { lf_m = lf_m | ZLOCF_UNDEF; }
+        else if v[3] == 0x554E_4446u32 || is_undef_vi || (v[2] == ZLV_NONE && v[3] == 0x4E55_4C4Cu32) { lf_m = lf_m | ZLOCF_TYPED_UNDEF; }
+        if !is_undef_vi && zl_fe_ty_contains_drop(module, fety, 0u32) && (v[2] == ZLV_MEM_ADDR || v[2] == ZLV_CONST_MEM || v[2] == ZLV_SCALAR_BIND || v[2] == ZLV_CONST_SCALAR) && v[3] != 0u32 {
+            zl_mark_loc_dropped_ty(ctx, v[3], v[1], a0, false);
+        }
         let _ = zl_loc_push(ctx, u32_pair(a0, a1), slot, fety, lf_m);
     } else {
         let dty = if fety == FETY_TYPE_TYPE { TY_U32 }
@@ -43378,6 +44038,9 @@ local fn zl_deliver_var_init(ctx: &ZigCtx, fargs: Words) -> Unit {
         let pre_mem_mut = is_mut && fety != FETY_TYPE_TYPE && dty != TY_UNIT && dty != TY_VOID &&
             fe_ty_kind(module, fety) != FETK_OPT && fe_ty_kind(module, fety) != FETK_ERR_UNION &&
             zl_ident_addr_taken(u32_pair(a0, a1), a4, a5);
+        if !is_undef_vi && zl_fe_ty_contains_drop(module, fety, 0u32) && (v[2] == ZLV_MEM_ADDR || v[2] == ZLV_CONST_MEM || v[2] == ZLV_SCALAR_BIND || v[2] == ZLV_CONST_SCALAR) && v[3] != 0u32 {
+            zl_mark_loc_dropped_ty(ctx, v[3], v[1], a0, false);
+        }
         if (a6 > 1u32 && fety != FETY_TYPE_TYPE) || pre_mem_mut {
             let sz_al = fe_ty_size(module, fety);
             let al_eff = if a6 > 1u32 { a6 } else { fe_ty_align(module, fety) };
@@ -43396,7 +44059,7 @@ local fn zl_deliver_var_init(ctx: &ZigCtx, fargs: Words) -> Unit {
         if v[2] == ZLV_NONE && v[3] == 0x4000_0001u32 { lf_sc = lf_sc | ZLOCF_MIN_INT; }
         else if v[2] == ZLV_NONE && v[3] == 0x4000_0002u32 { lf_sc = lf_sc | ZLOCF_MAX_INT; }
         else if v[2] == ZLV_NONE && v[3] == 0x554E_4445u32 { lf_sc = lf_sc | ZLOCF_UNDEF; }
-        else if v[2] == ZLV_NONE && v[3] == 0x554E_4446u32 { lf_sc = lf_sc | ZLOCF_TYPED_UNDEF; }
+        else if v[2] == ZLV_NONE && (v[3] == 0x554E_4446u32 || v[3] == 0x4E55_4C4Cu32) { lf_sc = lf_sc | ZLOCF_TYPED_UNDEF; }
         if !is_mut && fe_ty_kind(module, fety) == FETK_ERR_UNION {
             if v[1] == FETY_ERROR_SET || (v[2] == ZLV_NONE && v[3] == 0x4552_524Bu32) {
                 lf_sc = lf_sc | ZLOCF_KNOWN_ERR;
@@ -43465,9 +44128,14 @@ local fn zl_deliver_call_args(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
         ctx.meta[ZM_RT_ARG_MASK] = 0u32;
         let vlen = ctx.vstk.length;
         var vi = if a4 > vlen { vlen } else { a4 };
+        let is_ref_bi = a0 >= ZIGBI_SIZE_OF && a0 <= ZIGBI_FIELD;
         while vlen - vi >= ZV_STRIDE {
             invariant vi <= vlen
             decreases vlen - vi
+            if !is_ref_bi && zl_fe_ty_contains_drop(module, ctx.vstk[vi + 1u32], 0u32) {
+                let ca_lkey = if ctx.vstk[vi + 3u32] != 0u32 { ctx.vstk[vi + 3u32] } else { ctx.vstk[vi] };
+                zl_mark_loc_dropped_ty(ctx, ca_lkey, ctx.vstk[vi + 1u32], a1, false);
+            }
             let a_arg_r = if a0 == ZSTDFN_EXPECT_EQUAL && ctx.vstk[vi + 1u32] == FETY_TYPE_TYPE {
                 ctx.vstk[vi]
             } else {
@@ -43582,9 +44250,14 @@ local fn zl_deliver_call_args(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
         ctx.meta[ZM_RT_ARG_MASK] = 0u32;
         let vlen = ctx.vstk.length;
         var vi = if a5 > vlen { vlen } else { a5 };
+        let is_ref_bi = a0 >= ZIGBI_SIZE_OF && a0 <= ZIGBI_FIELD;
         while vlen - vi >= ZV_STRIDE {
             invariant vi <= vlen
             decreases vlen - vi
+            if !is_ref_bi && zl_fe_ty_contains_drop(module, ctx.vstk[vi + 1u32], 0u32) {
+                let ca_lkey = if ctx.vstk[vi + 3u32] != 0u32 { ctx.vstk[vi + 3u32] } else { ctx.vstk[vi] };
+                zl_mark_loc_dropped_ty(ctx, ca_lkey, ctx.vstk[vi + 1u32], a1, false);
+            }
             let a_arg_r = if a0 == ZSTDFN_EXPECT_EQUAL && ctx.vstk[vi + 1u32] == FETY_TYPE_TYPE {
                 ctx.vstk[vi]
             } else {
@@ -43795,6 +44468,7 @@ local fn zl_deliver_switch(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
             let _ = fe_loop_push(ctx.loops, u32_pair(lctx, 3u32), u32_pair(scrut_b, sw_res_b), u32_pair(a5, a6), u32_pair(v[1], ctx.meta[ZM_SCOPE_DEPTH] + 1u32));
             zl_cf_push(ctx, u32_pair(ZCF_SWITCH_LOOP_DONE, lctx), u32_pair(scrut_b, prev_flags), u32_pair(a2, a3), u32_pair(sw_res_b, sw_res_fe), 0u64);
             let cur_scrut = (&tape.items[scrut_b]).prop_3;
+            zl_drop_snap_push(ctx);
             zl_switch_step_arm(ctx, u32_pair(cur_scrut, v[1]), u32_pair(a0, a1), u32_pair(a2, a3), ctx.meta[ZM_EXP_FETY], 0u32);
             return;
         }
@@ -43808,6 +44482,7 @@ local fn zl_deliver_switch(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
         }
         let scrut_ro_bit = if v[2] == ZLV_CONST_MEM || v[2] == ZLV_CONST_SCALAR || v[2] == ZLV_NONE { 0x10000u32 } else { 0u32 };
         zl_validate_switch(ctx, v[1], a0, a1);
+        zl_drop_snap_push(ctx);
         zl_switch_step_arm(ctx, u32_pair(v[0], v[1]), u32_pair(a0, a1), u32_pair(a2, a3), sw_exp, scrut_ro_bit);
         return;
     }
@@ -43825,6 +44500,19 @@ local fn zl_deliver_switch(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
     let join_depth = (a8 >> 8u32) & 255u32;
     let saved_locs = (a8 >> 16u32) & 2047u32;
     let mf1_arm = (a8 >> 27u32) & 31u32;
+    if arm_is_blk {
+        let cur_sw_d = ctx.meta[ZM_SCOPE_DEPTH];
+        if ctx.meta[ZM_TERMINATED] == 0u32 && fe_defer_next_idx(ctx.defers, U32_MAX, cur_sw_d, false) != U32_MAX {
+            zl_cf_push(ctx, u32_pair(ZCF_SWITCH_ARM, br), u32_pair(bfr, next_arm), u32_pair(body_e, scrut_r), u32_pair(scrut_ty, after_rb), u32_pair(prev_lim, a8));
+            let _ = zl_begin_defer_unwind(ctx, cur_sw_d, false, 4u32, 0u64, u32_pair(after_rb, prev_lim));
+            return;
+        }
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, saved_locs); }
+        let _ = fe_defer_pop_scope(ctx.defers, cur_sw_d);
+        if cur_sw_d > 0u32 { ctx.meta[ZM_SCOPE_DEPTH] = cur_sw_d - 1u32; }
+    } else if ctx.meta[ZM_TERMINATED] == 0u32 {
+        zl_check_undropped_locals(ctx, saved_locs);
+    }
     if saved_locs < ctx.locs.length { ctx.locs.truncate(saved_locs); }
 
     var av = constant_node(tape, TY_UNIT, 0u64);
@@ -43906,12 +44594,14 @@ local fn zl_deliver_switch(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
             new_hm = new_hm | (1u32 << (mf1_arm - 1u32));
         }
         switch_branch_arm(tape, bfr);
+        zl_drop_snap_save_arm_keep_pre(ctx);
         let next_blk = begin_region(tape);
         (&tape.items[br]).prop_6 = next_blk;
         zl_cf_push(ctx, u32_pair(ZCF_SWITCH_JOIN, arm_e), u32_pair(bfr, res_fe), u32_pair(new_hm, next_ro_sw), 0u64, 0u64);
         zl_switch_step_arm(ctx, u32_pair(scrut_r, scrut_ty), u32_pair(next_arm, body_e), u32_pair(after_rb, prev_lim), res_fe, (join_depth + 1u32) | (next_inl_fi << 8u32) | (if next_ro_sw != 0u32 { 0x10000u32 } else { 0u32 }));
         return;
     }
+    zl_drop_snap_discard(ctx);
     var cur_e = arm_e;
     var out_row = av;
     var out_fe = res_fe;
@@ -43926,6 +44616,7 @@ local fn zl_deliver_switch(ctx: &ZigCtx, kind: U32, fargs: Words) -> Unit {
         let j_bf = ctx.cf[fb2 + 2u32];
         let j_fe = ctx.cf[fb2 + 3u32];
         ctx.cf.truncate(fb2);
+        zl_drop_snap_merge_else(ctx, j_yes != 0u32, !all_dead, after_rb);
         if j_yes != 0u32 { all_dead = false; }
         if j_yes != 0u32 && j_fe == FETY_VOID && (out_fe == FETY_ERROR_SET || zl_is_named_errset_ty(module, out_fe)) {
             out_fe = fe_make_err_union_ty(module, FETY_VOID, out_fe);
@@ -44100,6 +44791,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
                 return;
             }
         }
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, 0u32); }
         ctx.meta[ZM_STATE] = ZSM_DONE;
         return;
     }
@@ -44159,6 +44851,37 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             }
         }
         let lv_meta = if a0 == ZLV_PACKED_BIT { a7 } else { a2 };
+        let is_undef_rhs = v[2] == ZLV_NONE && (v[3] == 0x554E_4445u32 || v[3] == 0x554E_4446u32 || v[3] == 0x4E55_4C4Cu32);
+        if a4 == 100u32 && zl_fe_ty_contains_drop(module, a3, 0u32) {
+            // In Zig, overwriting an undropped drop-type `var` is a compile-time error;
+            // overwriting a previously dropped `var` re-arms its drop obligation (unless assigned `undefined`/`null`)!
+            let dst_key_z = if a0 == ZLV_SCALAR_BIND || a0 == ZLV_MEM_ADDR { a1 } else { 0u32 };
+            if dst_key_z != 0u32 {
+                let n_lz = ctx.locs.length / ZLOC_STRIDE;
+                var zi = n_lz;
+                while zi > 0u32 {
+                    invariant zi <= n_lz
+                    decreases zi
+                    zi = zi - 1u32;
+                    let zb = zi * ZLOC_STRIDE;
+                    let zfl = ctx.locs[zb + ZLOC_FLAGS];
+                    if (zfl & ZLOCF_NEEDS_DROP) != 0u32 && ctx.locs[zb + ZLOC_SLOT] == dst_key_z && ctx.locs[zb + ZLOC_FETY] == a3 {
+                        if (zfl & ZLOCF_DROPPED) == 0u32 {
+                            zl_fail_diag(ctx, ctx.locs[zb + ZLOC_NS], DIAG_UNDROPPED_VALUE);
+                        } else if !is_undef_rhs {
+                            ctx.locs[zb + ZLOC_FLAGS] = zfl & (U32_MAX ^ (ZLOCF_DROPPED | ZLOCF_TYPED_UNDEF));
+                        } else if v[2] == ZLV_NONE && v[3] == 0x4E55_4C4Cu32 {
+                            ctx.locs[zb + ZLOC_FLAGS] = zfl | ZLOCF_TYPED_UNDEF;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !is_undef_rhs && zl_fe_ty_contains_drop(module, v[1], 0u32) {
+                let rhs_k = if v[3] != 0u32 { v[3] } else { v[0] };
+                if rhs_k != dst_key_z { zl_mark_loc_dropped_ty(ctx, rhs_k, v[1], ctx.meta[ZM_POS], false); }
+            }
+        }
         zl_store_lval(ctx, a0, a1, lv_meta, a3, final_v);
         ctx.meta[ZM_EXP_FETY] = 0u32;
         ctx.meta[ZM_POS] = a5;
@@ -44174,6 +44897,10 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
     }
     if kind == ZCF_RETURN {
         let _ = zl_pop_v(ctx, &v);
+        if zl_fe_ty_contains_drop(module, v[1], 0u32) {
+            let ret_lkey = if v[3] != 0u32 { v[3] } else { v[0] };
+            zl_mark_loc_dropped_ty(ctx, ret_lkey, v[1], ctx.meta[ZM_POS], false);
+        }
         let ret_fe = ctx.meta[ZM_RET_FETY];
         let is_undef_ret = v[2] == ZLV_NONE && (v[3] == 0x554E_4445u32 || v[3] == 0x554E_4446u32);
         if ret_fe != 0u32 && ret_fe != FETY_VOID && ret_fe != FETY_ANYTYPE && !is_undef_ret && !zl_const_assignable(tape, module, v[0], v[2], v[1], ret_fe) {
@@ -44281,6 +45008,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             }
         }
         if fe_ty_kind(module, ret_fe) == FETK_ERR_UNION && !is_err_ret &&
+            fe_ty_kind(module, v[1]) == FETK_ERR_UNION &&
             fe_defer_next_idx(ctx.defers, U32_MAX, 0u32, true) != U32_MAX {
             // Runtime error-union return with active `errdefer`: branch on `is_err(rv)`!
             let is_err_dyn = fe_emit_err_union_is_err(tape, module, ret_fe, rv);
@@ -44290,6 +45018,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             let err_blk_r = begin_region(tape);
             (&tape.items[br_r]).prop_2 = err_blk_r;
             // Push `ZCF_DEFER_UNWIND` with `exit_kind = 5u32` (after error-path defers + return, switch to ok-path!)
+            zl_drop_snap_push(ctx);
             zl_cf_push(
                 ctx,
                 u32_pair(ZCF_DEFER_UNWIND, U32_MAX),
@@ -44328,6 +45057,12 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
         if zl_pop_v(ctx, &v) {
             ctx.meta[ZM_LAST_VAL] = v[0];
             ctx.meta[ZM_LAST_TY] = v[1];
+            if zl_fe_ty_contains_drop(module, v[1], 0u32) {
+                let ev_k = if v[3] != 0u32 { v[3] } else { v[0] };
+                if !zl_is_tracked_drop_loc(ctx, ev_k) {
+                    zl_fail_diag(ctx, ctx.meta[ZM_POS], DIAG_UNDROPPED_VALUE);
+                }
+            }
             if v[1] == FETY_NEVER && ctx.meta[ZM_TERMINATED] == 0u32 {
                 let tlen_es = tape.len();
                 let last_k = if tlen_es > TAPE_FIRST_NODE { (&tape.items[tlen_es - 1u32]).kind.raw() } else { 0u32 };
@@ -44449,6 +45184,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             let _ = zl_begin_defer_unwind(ctx, cur_d, false, 4u32, 0u64, u32_pair(a4, a3));
             return;
         }
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, a0); }
         let _ = fe_defer_pop_scope(ctx.defers, cur_d);
         if a0 < ctx.locs.length { ctx.locs.truncate(a0); }
         ctx.meta[ZM_SCOPE_DEPTH] = a1;
@@ -44514,6 +45250,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             ctx.meta[ZM_STATE] = ZSM_DELIVER;
             return;
         } else if a3 == 3u32 {
+            zl_check_undropped_above_depth(ctx, a1);
             if a4 != 0u32 { let _ = loop_edge(tape, a4, false); }
             ctx.meta[ZM_TERMINATED] = 1u32;
             if ctx.cf.length >= ZCF_STRIDE {
@@ -44531,6 +45268,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             ctx.meta[ZM_STATE] = ZSM_DELIVER;
             return;
         } else if a3 == 7u32 {
+            zl_check_undropped_above_depth(ctx, a1);
             if a5 != 0u32 && a6 == 0xFFFF_FFFEu32 {
                 let uty_du = target_usize_type(module);
                 let add_du = if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD };
@@ -44561,6 +45299,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
         } else if a3 == 5u32 {
             // Finished error-path defers of dynamic error-union return; emit return, switch to ok-path!
             zl_emit_return_now(ctx, a4);
+            zl_drop_snap_restore(ctx, true);
             ctx.meta[ZM_TERMINATED] = 0u32;
             switch_branch_arm(tape, a6);
             let ok_blk_r = begin_region(tape);
@@ -44604,6 +45343,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             let _ = zl_begin_defer_unwind(ctx, cur_d, false, 4u32, 0u64, u32_pair(a3, a2));
             return;
         }
+        if ctx.meta[ZM_TERMINATED] == 0u32 { zl_check_undropped_locals(ctx, a0); }
         let _ = fe_defer_pop_scope(ctx.defers, cur_d);
         if a0 < ctx.locs.length { ctx.locs.truncate(a0); }
         ctx.meta[ZM_SCOPE_DEPTH] = a1;
@@ -44664,6 +45404,10 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
         let _ = zl_pop_v(ctx, &v);
         ctx.meta[ZM_LAST_VAL] = v[0];
         ctx.meta[ZM_LAST_TY] = v[1];
+        if zl_fe_ty_contains_drop(module, v[1], 0u32) {
+            let bv_key = if v[3] != 0u32 { v[3] } else { v[0] };
+            zl_mark_loc_dropped_ty(ctx, bv_key, v[1], a1, false);
+        }
         let lb = a0 * FE_LOOP_STRIDE;
         let lkind_b = ctx.loops[lb + FE_LOOP_LKIND];
         let res_b = if lkind_b == 2u32 { ctx.loops[lb + FE_LOOP_AUX0] }
@@ -44673,10 +45417,17 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
         if res_b != 0u32 {
             if lkind_b == 2u32 && ctx.loops[lb + FE_LOOP_RES_TY] == 0u32 && v[1] != 0u32 && v[1] != FETY_VOID && v[1] != FETY_NEVER {
                 ctx.loops[lb + FE_LOOP_RES_TY] = v[1];
-                if fe_ty_kind(module, v[1]) == FETK_ERR_UNION || fe_ty_kind(module, v[1]) == FETK_OPT {
+                if fe_ty_kind(module, v[1]) == FETK_ERR_UNION || fe_ty_kind(module, v[1]) == FETK_OPT ||
+                    zig_fe_ty_is_mem_agg(module, v[1]) {
                     let cur_init_b = (&tape.items[res_b]).prop_3;
                     if zl_is_const_row(tape, cur_init_b) && !nominal_type((&tape.items[cur_init_b]).item_type.raw()) {
-                        (&tape.items[res_b]).prop_3 = zl_default_val(tape, module, v[1]);
+                        let new_init_b = if zig_fe_ty_is_mem_agg(module, v[1]) {
+                            constant_node(tape, target_usize_type(module), 0u64)
+                        } else {
+                            zl_default_val(tape, module, v[1])
+                        };
+                        (&tape.items[res_b]).prop_3 = new_init_b;
+                        (&tape.items[res_b]).item_type = (&tape.items[new_init_b]).item_type;
                     }
                 }
             }
@@ -44689,6 +45440,8 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
         if zl_begin_defer_unwind(ctx, target_depth_bv, false, 3u32, u32_pair(lctx_bv, 0u32), u32_pair(a1, a2)) {
             return;
         }
+        zl_check_undropped_above_depth(ctx, target_depth_bv);
+        zl_check_branch_escape_outer_drops(ctx, target_depth_bv, a1);
         let _ = loop_edge(tape, lctx_bv, false);
         ctx.meta[ZM_TERMINATED] = 1u32;
         if a3 != 0u32 {
@@ -44761,6 +45514,7 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             rhs_e = value_node(tape, OP_EDGE, rv, 0u32, 0u32);
         }
         ctx.meta[ZM_TERMINATED] = 0u32;
+        zl_drop_snap_merge_else(ctx, true, !rhs_dead, ctx.meta[ZM_POS]);
         let joined = join_branch_edges(tape, module, a2, rhs_e, join_d, a1);
         let is_wv_sc = a0 == ZOP_CATCH && zl_is_wide_vec(module, a4);
         let keep_c = a0 == ZOP_CATCH && !is_wv_sc &&
@@ -44786,7 +45540,8 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             return;
         }
         let is_err = fe_emit_err_union_is_err(tape, module, v[1], v[0]);
-        let has_errdefer = fe_defer_next_idx(ctx.defers, U32_MAX, 0u32, true) != U32_MAX;
+        let has_errdefer = fe_defer_next_idx(ctx.defers, U32_MAX, 0u32, true) != U32_MAX ||
+            fe_defer_next_idx(ctx.defers, U32_MAX, 0u32, false) != U32_MAX;
         if !has_errdefer {
             let bframe = begin_branch_mutables(tape, module);
             zl_set_flag(tape, TAPE_FLAG_CONTROL);
@@ -44851,11 +45606,13 @@ local fn zl_step_deliver(ctx: &ZigCtx) -> Unit {
             err_code
         } else { 0u32 };
         let saved_pos = ctx.meta[ZM_POS];
+        zl_drop_snap_push(ctx);
         zl_cf_push(ctx, u32_pair(ZCF_TRY_RESUME, br), u32_pair(v[0], v[1]), u32_pair(saved_pos, a0), u32_pair(bframe_e, 0u32), 0u64);
         let _ = zl_begin_defer_unwind(ctx, 0u32, true, 2u32, u32_pair(ret_eu, err_code), 0u64);
         return;
     }
     if kind == ZCF_TRY_RESUME {
+        zl_drop_snap_restore(ctx, true);
         switch_branch_arm(tape, a5);
         let ok_blk = begin_region(tape);
         (&tape.items[a0]).prop_6 = ok_blk;
@@ -45416,6 +46173,7 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
         let ostk_s: Array<U32> = [];
         let meta_s: Array<U32> = [];
         let big_hi_s: Array<U32> = [];
+        let drop_snaps_s: Array<U32> = [];
         let _ = append_zero_words(&meta_s, ZM_WORDS);
         let ctx_sv = ZigCtx::{
             module: module;
@@ -45427,7 +46185,8 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
             vstk: &vstk_s;
             ostk: &ostk_s;
             meta: &meta_s;
-            big_hi: &big_hi_s
+            big_hi: &big_hi_s;
+            drop_snaps: &drop_snaps_s
         };
         let ctx_s = &ctx_sv;
         ctx_s.meta[ZM_FN_ROW] = fn_row;
@@ -45464,6 +46223,7 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
     let ostk_buf: Array<U32> = [];
     let meta_buf: Array<U32> = [];
     let big_hi_buf: Array<U32> = [];
+    let drop_snaps_buf: Array<U32> = [];
     let _ = append_zero_words(&meta_buf, ZM_WORDS);
     let ctx_val = ZigCtx::{
         module: module;
@@ -45475,7 +46235,8 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
         vstk: &vstk_buf;
         ostk: &ostk_buf;
         meta: &meta_buf;
-        big_hi: &big_hi_buf
+        big_hi: &big_hi_buf;
+        drop_snaps: &drop_snaps_buf
     };
     let ctx = &ctx_val;
 
@@ -45508,6 +46269,7 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
     let user_ar = module[fn_meta + ZFN_USER_ARITY];
     let has_lv_ctx = (fflags & ZFNF_LOCAL_VARS_CTX) != 0u32;
     var lv_ctx_ptr = 0u32;
+    let unit_enum_pbinds: Array<U32> = [];
     if pi > arity { pi = arity; }
     while pi < arity {
         invariant pi <= arity
@@ -45563,7 +46325,11 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
                         pfe = fe_make_ptr_ty(module, fe_ty_inner(module, pfe), (fe_ty_extra(module, pfe) & 0x007F_FFFFu32) | (enc_pp << 23u32));
                     }
                 }
-                if ns < ne && !fe_tok_is1(u32_pair(ns, ne), 95u32) {
+                if ns < ne && fe_tok_is1(u32_pair(ns, ne), 95u32) {
+                    if zl_fe_ty_contains_drop(module, pfe, 0u32) {
+                        zl_fail_diag(ctx, ns, DIAG_UNDROPPED_VALUE);
+                    }
+                } else if ns < ne && !fe_tok_is1(u32_pair(ns, ne), 95u32) {
                     if zig_fe_ty_is_mem_agg(module, pfe) || zl_is_wide_vec(module, pfe) {
                         let _ = zl_loc_push(ctx, u32_pair(ns, ne), prow, pfe, ZLOCF_MEM | (if zl_is_wide_vec(module, pfe) { ZLOCF_WIDE_VEC } else { 0u32 }));
                     } else {
@@ -45576,6 +46342,10 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
                         }
                         let b = bind_scalar(tape, module, ns, ne, pbind_v);
                         (&tape.items[b]).prop_6 = 1u32;
+                        if nominal_type(pty) && fe_dew_enum_is_unit(module, pty) && eff_ty != pty {
+                            unit_enum_pbinds.push(b);
+                            unit_enum_pbinds.push(eff_ty);
+                        }
                         let _ = zl_loc_push(ctx, u32_pair(ns, ne), b, pfe, 0u32);
                     }
                 }
@@ -45584,6 +46354,16 @@ fn zig_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U64
         pi = pi + 1u32;
     }
     tape.params_end = NodeId::NodeId(tape.len());
+    let n_ue = unit_enum_pbinds.length / 2u32;
+    var uei = 0u32;
+    while uei < n_ue {
+        invariant uei <= n_ue
+        decreases n_ue - uei
+        let ub = unit_enum_pbinds[uei * 2u32];
+        let uty_e = unit_enum_pbinds[uei * 2u32 + 1u32];
+        (&tape.items[ub]).prop_3 = rebrand_value(tape, (&tape.items[ub]).prop_3, uty_e);
+        uei = uei + 1u32;
+    }
     if fs_sret {
         tape.extra = value_node(tape, OP_PARAM, 0u32, 0u32, result_ty);
     } else if fn_uses_sret(module, fn_row) {

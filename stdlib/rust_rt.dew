@@ -112,6 +112,8 @@ local const RUST_RT_SYS_MUNMAP: I64 = 215i64
 #feature(os == "linux")
 local const RUST_RT_HEAP_BYTES: U32 = 1073741824u32
 #feature(os == "linux")
+local const RUST_RT_LARGE_THRESHOLD: U64 = 4194304u64
+#feature(os == "linux")
 local const RUST_RT_INIT_CHUNK: U64 = 16777216u64
 #feature(os == "linux")
 local const RUST_RT_MAX_CHUNK: U64 = 536870912u64
@@ -130,6 +132,22 @@ local const RUST_RT_HEAP_BYTES: U32 = 67108864u32
 static mut RUST_RT_HEAP: [U8; 67108864] = zeroed
 #feature(os != "linux")
 static mut RUST_RT_HEAP_POS: U32 = 0u32
+
+local static mut RUST_RT_ALLOC_LOCK: U32 = 0u32
+
+local fn rust_rt_lock_acquire() -> Unit {
+    let lp = addr_of_mut(RUST_RT_ALLOC_LOCK);
+    var spins = 0u32;
+    while spins < 0x7FFF_FFFFu32 {
+        invariant spins <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - spins
+        if unsafe { atomic_cas::<U32>(lp, 0u32, 1u32, 4u32, 1u32) } == 0u32 {
+            return;
+        }
+        spins = spins + 1u32;
+    }
+    rust_rt_panic(70i32);
+}
 
 local fn rust_rt_u32_from_usize_clamped(v: USize, cap: U32) -> U32 {
     let cap_u = usize_from_u32(cap);
@@ -178,9 +196,13 @@ pub fn rust_rt_alloc(size: USize, align: USize) -> USize {
     let req_u = if size == 0usize { 1u64 } else { u64_from_usize(size) };
     if req_u > 0x4000_0000u64 { return 0usize; }
     prove req_u <= 0x4000_0000u64
+    if req_u >= RUST_RT_LARGE_THRESHOLD {
+        return rust_rt_linux_mmap(req_u);
+    }
     var al = if align <= 1usize { 1u64 } else if align > 4096usize { 4096u64 } else { u64_from_usize(align) };
     if (al & (al - 1u64)) != 0u64 { al = 8u64; }
     let mask = al - 1u64;
+    rust_rt_lock_acquire();
     let base_ptr = addr_of_mut(RUST_RT_MMAP_BASE);
     let pos_ptr = addr_of_mut(RUST_RT_MMAP_POS);
     let cap_ptr = addr_of_mut(RUST_RT_MMAP_CAP);
@@ -192,11 +214,11 @@ pub fn rust_rt_alloc(size: USize, align: USize) -> USize {
     if base == 0usize || cur > 0xFFFF_FFFF_FFFF_FFFFu64 - mask || aligned > cap || cap - aligned < req_u {
         let next_sz = unsafe { raw_read::<U64>(nxt_ptr) };
         let auto_sz = if next_sz < RUST_RT_INIT_CHUNK { RUST_RT_INIT_CHUNK } else { next_sz };
-        if req_u >= (auto_sz >> 1u64) {
-            return rust_rt_linux_mmap(req_u);
-        }
         let fresh = rust_rt_linux_mmap(auto_sz);
-        if fresh == 0usize { return 0usize; }
+        if fresh == 0usize {
+            unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
+            return 0usize;
+        }
         let grown = if auto_sz >= RUST_RT_MAX_CHUNK { RUST_RT_MAX_CHUNK }
             else if auto_sz * 2u64 > RUST_RT_MAX_CHUNK { RUST_RT_MAX_CHUNK }
             else { auto_sz * 2u64 };
@@ -205,10 +227,14 @@ pub fn rust_rt_alloc(size: USize, align: USize) -> USize {
             raw_write::<U64>(pos_ptr, req_u);
             raw_write::<U64>(cap_ptr, auto_sz);
             raw_write::<U64>(nxt_ptr, grown);
+            atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32);
         }
         return fresh;
     }
-    unsafe { raw_write::<U64>(pos_ptr, aligned + req_u); }
+    unsafe {
+        raw_write::<U64>(pos_ptr, aligned + req_u);
+        atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32);
+    }
     base + usize_from_u64_trunc(aligned)
 }
 
@@ -216,41 +242,50 @@ pub fn rust_rt_alloc(size: USize, align: USize) -> USize {
 pub fn rust_rt_dealloc(ptr: USize, size: USize, align: USize) -> Unit {
     let _ = align;
     if ptr == 0usize || size == 0usize { return; }
+    let req_u = u64_from_usize(size);
+    if req_u >= RUST_RT_LARGE_THRESHOLD {
+        let _ = rust_rt_sys5(RUST_RT_SYS_MUNMAP, u64_from_usize(ptr), rust_rt_page_align(req_u), 0u64, 0u64, 0u64);
+        return;
+    }
+    rust_rt_lock_acquire();
     let base = unsafe { raw_read::<USize>(addr_of_mut(RUST_RT_MMAP_BASE)) };
     let pos_ptr = addr_of_mut(RUST_RT_MMAP_POS);
     let cur = unsafe { raw_read::<U64>(pos_ptr) };
     let cap = unsafe { raw_read::<U64>(addr_of_mut(RUST_RT_MMAP_CAP)) };
-    let req_u = u64_from_usize(size);
     if base != 0usize && ptr >= base && cur <= cap && cur >= req_u {
         let off = u64_from_usize(ptr - base);
         if off <= cur && cur - off == req_u {
             prove cur >= req_u
             unsafe { raw_write::<U64>(pos_ptr, cur - req_u); }
-            return;
         }
     }
-    if req_u >= 4194304u64 && (base == 0usize || ptr < base || u64_from_usize(ptr - base) >= cap) {
-        let _ = rust_rt_sys5(RUST_RT_SYS_MUNMAP, u64_from_usize(ptr), rust_rt_page_align(req_u), 0u64, 0u64, 0u64);
-    }
+    unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
 }
 
 #feature(os == "linux")
 pub fn rust_rt_realloc(ptr: USize, old_sz: USize, align: USize, new_sz: USize) -> USize {
     if ptr == 0usize { return rust_rt_alloc(new_sz, align); }
     if new_sz <= old_sz { return ptr; }
-    let base = unsafe { raw_read::<USize>(addr_of_mut(RUST_RT_MMAP_BASE)) };
-    let pos_ptr = addr_of_mut(RUST_RT_MMAP_POS);
-    let cur = unsafe { raw_read::<U64>(pos_ptr) };
-    let cap = unsafe { raw_read::<U64>(addr_of_mut(RUST_RT_MMAP_CAP)) };
     let old_u = u64_from_usize(old_sz);
     let new_u = u64_from_usize(new_sz);
-    if base != 0usize && ptr >= base && cur <= cap && cur >= old_u && new_u > old_u {
-        let off = u64_from_usize(ptr - base);
-        let delta = new_u - old_u;
-        if off <= cur && cur - off == old_u && cap - cur >= delta {
-            unsafe { raw_write::<U64>(pos_ptr, cur + delta); }
-            return ptr;
+    if old_u < RUST_RT_LARGE_THRESHOLD && new_u < RUST_RT_LARGE_THRESHOLD {
+        rust_rt_lock_acquire();
+        let base = unsafe { raw_read::<USize>(addr_of_mut(RUST_RT_MMAP_BASE)) };
+        let pos_ptr = addr_of_mut(RUST_RT_MMAP_POS);
+        let cur = unsafe { raw_read::<U64>(pos_ptr) };
+        let cap = unsafe { raw_read::<U64>(addr_of_mut(RUST_RT_MMAP_CAP)) };
+        if base != 0usize && ptr >= base && cur <= cap && cur >= old_u && new_u > old_u {
+            let off = u64_from_usize(ptr - base);
+            let delta = new_u - old_u;
+            if off <= cur && cur - off == old_u && cap - cur >= delta {
+                unsafe {
+                    raw_write::<U64>(pos_ptr, cur + delta);
+                    atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32);
+                }
+                return ptr;
+            }
         }
+        unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
     }
     let fresh = rust_rt_alloc(new_sz, align);
     if fresh == 0usize { return 0usize; }
@@ -264,6 +299,9 @@ pub fn rust_rt_realloc(ptr: USize, old_sz: USize, align: USize, new_sz: USize) -
         unsafe { raw_write::<U8>(fresh + off, b); }
         i = i + 1u32;
     }
+    if old_u >= RUST_RT_LARGE_THRESHOLD {
+        let _ = rust_rt_sys5(RUST_RT_SYS_MUNMAP, u64_from_usize(ptr), rust_rt_page_align(old_u), 0u64, 0u64, 0u64);
+    }
     fresh
 }
 
@@ -272,19 +310,35 @@ pub fn rust_rt_alloc(size: USize, align: USize) -> USize {
     let req = if size == 0usize { 1u32 } else { rust_rt_u32_from_usize_clamped(size, RUST_RT_HEAP_BYTES) };
     if req >= RUST_RT_HEAP_BYTES { return 0usize; }
     prove req < RUST_RT_HEAP_BYTES
-    var al = if align <= 1usize { 1u32 } else { rust_rt_u32_from_usize_clamped(align, 64u32) };
+    var al = if align <= 1usize { 1u32 } else { rust_rt_u32_from_usize_clamped(align, 4096u32) };
     if (al & (al - 1u32)) != 0u32 { al = 8u32; }
     let mask = al - 1u32;
+    rust_rt_lock_acquire();
+    let base = addr_of_mut(RUST_RT_HEAP);
     let pos_ptr = addr_of_mut(RUST_RT_HEAP_POS);
     let cur = unsafe { raw_read::<U32>(pos_ptr) };
-    if cur > RUST_RT_HEAP_BYTES { return 0usize; }
-    let aligned = (cur + mask) & (0u32 - al);
+    if cur > RUST_RT_HEAP_BYTES {
+        unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
+        return 0usize;
+    }
+    let addr_cur = base + usize_from_u32(cur);
+    let rem = u32_from_usize_trunc(addr_cur) & mask;
+    let pad = if rem == 0u32 { 0u32 } else { al - rem };
+    if pad > RUST_RT_HEAP_BYTES || RUST_RT_HEAP_BYTES - pad < cur {
+        unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
+        return 0usize;
+    }
+    let aligned = cur + pad;
     if aligned > RUST_RT_HEAP_BYTES || RUST_RT_HEAP_BYTES - aligned < req {
+        unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
         return 0usize;
     }
     let next = aligned + req;
-    unsafe { raw_write::<U32>(pos_ptr, next); }
-    addr_of_mut(RUST_RT_HEAP) + usize_from_u32(aligned)
+    unsafe {
+        raw_write::<U32>(pos_ptr, next);
+        atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32);
+    }
+    base + usize_from_u32(aligned)
 }
 
 #feature(os != "linux")
@@ -295,6 +349,7 @@ pub fn rust_rt_dealloc(ptr: USize, size: USize, align: USize) -> Unit {
     if ptr < base { return; }
     prove ptr >= base
     let req = rust_rt_u32_from_usize_clamped(size, RUST_RT_HEAP_BYTES);
+    rust_rt_lock_acquire();
     let pos_ptr = addr_of_mut(RUST_RT_HEAP_POS);
     let cur = unsafe { raw_read::<U32>(pos_ptr) };
     if cur <= RUST_RT_HEAP_BYTES && cur >= req {
@@ -303,6 +358,7 @@ pub fn rust_rt_dealloc(ptr: USize, size: USize, align: USize) -> Unit {
             unsafe { raw_write::<U32>(pos_ptr, cur - req); }
         }
     }
+    unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
 }
 
 #feature(os != "linux")
@@ -313,16 +369,21 @@ pub fn rust_rt_realloc(ptr: USize, old_sz: USize, align: USize, new_sz: USize) -
     let old_n = rust_rt_u32_from_usize_clamped(old_sz, RUST_RT_HEAP_BYTES);
     let new_n = rust_rt_u32_from_usize_clamped(new_sz, RUST_RT_HEAP_BYTES);
     if new_n >= RUST_RT_HEAP_BYTES { return 0usize; }
+    rust_rt_lock_acquire();
     let pos_ptr = addr_of_mut(RUST_RT_HEAP_POS);
     let cur = unsafe { raw_read::<U32>(pos_ptr) };
     if ptr >= base && cur <= RUST_RT_HEAP_BYTES && cur >= old_n {
         let off = ptr - base;
         let delta = new_n - old_n;
         if off <= usize_from_u32(cur) && usize_from_u32(cur) - off == usize_from_u32(old_n) && RUST_RT_HEAP_BYTES - cur >= delta {
-            unsafe { raw_write::<U32>(pos_ptr, cur + delta); }
+            unsafe {
+                raw_write::<U32>(pos_ptr, cur + delta);
+                atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32);
+            }
             return ptr;
         }
     }
+    unsafe { atomic_store::<U32>(addr_of_mut(RUST_RT_ALLOC_LOCK), 0u32, 2u32); }
     let fresh = rust_rt_alloc(new_sz, align);
     if fresh == 0usize { return 0usize; }
     var i = 0u32;

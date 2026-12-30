@@ -1,0 +1,2898 @@
+// Direct-to-SSA Polyglot Shared Type & ADT Bridge — Layer 10:
+// Zero-AST cross-language struct, union, and Algebraic Data Type (ADT) sharing
+// across C99 (.c/.h), Dew, Lean 4, Rust, Zig, and K1 within one flat Dewdrop
+// compilation unit.
+//
+// Invariants:
+//   1. Zero overhead on single-language compilations (never invoked unless >= 2
+//      language frontends are active in the compilation unit).
+//   2. Local / same-language declarations ALWAYS win; foreign types are only
+//      registered when the target frontend does not already declare that name.
+//   3. Exact byte layouts (size, alignment, tag width, payload offsets, and
+//      per-field byte offsets) are preserved verbatim across frontends via
+//      `native_layout_cache`, `RTY_*`, `ZTY_*`, `KTYD_*`, and `CFLD_*`.
+
+const PG_FLAG_UNION: U32 = 256u32
+const PG_FLAG_PUB: U32 = 512u32
+const PG_FLAG_TUPLE_STRUCT: U32 = 1024u32
+
+// ============================================================================
+// Shared Lookup & Type-Mapping Helpers
+// ============================================================================
+
+local fn pg_skip_name(ns: U32, ne: U32) -> Bool {
+    returns(r => ns < ne || r)
+    if ns >= ne { return true; }
+    source_byte(ns) == '_'
+}
+
+local fn pg_dew_has_symbol(module: Words, ns: U32, ne: U32) -> Bool {
+    let slot = find_symbol(module, ns, ne);
+    let in_bounds = slot < module.length;
+    prove !in_bounds || slot < module.length
+    in_bounds && module[slot] != 0u32
+}
+
+fn pg_dew_find_type_row(module: Words, ns: U32, ne: U32) -> U32 {
+    returns(r => ns < ne || r == 0u32)
+    if ns >= ne { return 0u32; }
+    let slot = find_symbol(module, ns, ne);
+    if slot >= module.length { return 0u32; }
+    let row = module[slot];
+    if row == 0u32 || row + MOD_FN_STRIDE > module.length { return 0u32; }
+    let kd = module[row + MOD_FN_KIND];
+    if kd == MOD_KIND_STRUCT || kd == MOD_KIND_ENUM { return row; }
+    0u32
+}
+
+local fn pg_rs_find_type_by_name(module: Words, rbase: U32, ns: U32, ne: U32) -> U32 {
+    if rbase == 0u32 || rbase + RS_WORDS > module.length || ns >= ne { return 0u32; }
+    var cur = module[rbase + RS_TYPE_HEAD];
+    var rem = module[rbase + RS_TYPE_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        if cur > module.length - rbase { break; }
+        let abs = rbase + cur;
+        if module.length - abs < RTY_WORDS { break; }
+        if (module[abs + RTY_FLAGS] & RTYF_ASSOC_TYPE) == 0u32 &&
+            fe_span_eq(module[abs + RTY_NAME_S], module[abs + RTY_NAME_E], ns, ne) {
+            return abs;
+        }
+        cur = module[abs + RTY_NEXT];
+        rem = rem - 1u32;
+    }
+    0u32
+}
+
+local fn pg_rs_has_type_name(module: Words, rbase: U32, ns: U32, ne: U32) -> Bool {
+    returns(r => rbase != 0u32 || r)
+    if rbase == 0u32 || rbase + RS_WORDS > module.length { return true; }
+    pg_rs_find_type_by_name(module, rbase, ns, ne) != 0u32
+}
+
+local fn pg_dew_repr_from_abi(abi: U32) -> U32 {
+    returns(r => r <= 7u32)
+    if abi == FE_ABI_RUST { return REPR_RUST; }
+    if abi == FE_ABI_ZIG { return REPR_ZIG; }
+    if abi == FE_ABI_ZIG_PACKED { return 2u32; }
+    if abi == FE_ABI_K1 { return 5u32; }
+    if abi == FE_ABI_UNION { return 4u32; }
+    if abi == FE_ABI_PACKED { return 2u32; }
+    1u32
+}
+
+local fn pg_abi_from_dew_repr(repr_mode: U32) -> U32 {
+    returns(r => r <= 8u32)
+    if repr_mode == REPR_RUST { return FE_ABI_RUST; }
+    if repr_mode == REPR_ZIG { return FE_ABI_ZIG; }
+    if repr_mode == 5u32 { return FE_ABI_K1; }
+    if repr_mode == 4u32 { return FE_ABI_UNION; }
+    if repr_mode == 2u32 { return FE_ABI_PACKED; }
+    FE_ABI_C
+}
+
+local fn pg_tag_ty_for_size(tag_sz: U32) -> U32 {
+    returns(r => r == TY_U8 || r == TY_U16 || r == TY_U32)
+    if tag_sz == 1u32 { return TY_U8; }
+    if tag_sz == 2u32 { return TY_U16; }
+    TY_U32
+}
+
+// Extract the source name span `(ns, ne)` of a Rust or Zig compound `fe_ty`, or `0u64`.
+local fn pg_fe_ty_name_span(module: Words, fe_ty: U32) -> U64 {
+    returns(r => r <= U64_MAX)
+    if !fe_ty_is_ext(fe_ty) { return 0u64; }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk != FETK_MEM_STRUCT && tk != FETK_STRUCT && tk != FETK_ENUM && tk != FETK_ENUM_TAG {
+        return 0u64;
+    }
+    let aux = fe_ty_aux(module, fe_ty);
+    let extra = fe_ty_extra(module, fe_ty);
+    let rbase = rs_base_of(module);
+    if rbase != 0u32 && aux >= rbase && aux + RTY_WORDS <= module.length && module[aux + RTY_FE_TY] == fe_ty {
+        let ns = module[aux + RTY_NAME_S];
+        let ne = module[aux + RTY_NAME_E];
+        if ns < ne { return u32_pair(ns, ne); }
+    }
+    let zbase = zig_base_of(module);
+    if zbase != 0u32 && extra >= zbase && extra + ZTY_WORDS <= module.length && module[extra + ZTY_FE_TY] == fe_ty {
+        let ns = module[extra + ZTY_NAME_S];
+        let ne = module[extra + ZTY_NAME_E];
+        if ns < ne { return u32_pair(ns, ne); }
+    }
+    if aux != 0u32 && aux + MOD_FN_STRIDE <= module.length {
+        let kd = module[aux + MOD_FN_KIND];
+        if kd == MOD_KIND_STRUCT || kd == MOD_KIND_ENUM {
+            let ns = module[aux + MOD_FN_NAME_START];
+            let ne = module[aux + MOD_FN_NAME_END];
+            if ns < ne { return u32_pair(ns, ne); }
+        }
+    }
+    0u64
+}
+
+recursive fn pg_fe_ty_to_dew_ty(module: Words, fe_ty: U32, depth: U32) -> U32 {
+    returns(r => depth < 8u32 || r == 0u32)
+    if depth >= 8u32 || fe_ty == 0u32 || fe_ty == TY_UNIT || fe_ty == TY_VOID || fe_ty == FETY_VOID { return 0u32; }
+    if fe_ty == FETY_CHAR { return TY_U8; }
+    if fe_ty == FETY_RAW_PTR { return target_usize_type(module); }
+    if fe_ty_is_ext(fe_ty) {
+        let tk = fe_ty_kind(module, fe_ty);
+        if tk == FETK_PTR {
+            let ex = fe_ty_extra(module, fe_ty);
+            if (ex & FE_PTR_FLAG_SMART) != 0u32 && (ex & FE_PTR_FLAG_WEAK) == 0u32 {
+                let sf = if (ex & FE_PTR_FLAG_ARC) != 0u32 { SHAPE_SMART_ARC }
+                    else if (ex & FE_PTR_FLAG_RC) != 0u32 { SHAPE_SMART_RC }
+                    else { SHAPE_SMART_BOX };
+                let inn = pg_fe_ty_to_dew_ty(module, fe_ty_inner(module, fe_ty), depth + 1u32);
+                if inn == 0u32 { return 0u32; }
+                let sp = intern_smart_ptr_type(module, sf, inn);
+                if sp != 0u32 { return sp; }
+            }
+            return target_usize_type(module);
+        }
+        if tk == FETK_FNPTR { return target_usize_type(module); }
+        if tk == FETK_ARRAY {
+            let elem = pg_fe_ty_to_dew_ty(module, fe_ty_inner(module, fe_ty), depth + 1u32);
+            let cnt = fe_ty_aux(module, fe_ty);
+            if elem != 0u32 && cnt > 0u32 && cnt <= 65536u32 {
+                return intern_inline_array(module, elem, cnt);
+            }
+            return 0u32;
+        }
+        if tk == FETK_MEM_STRUCT || tk == FETK_STRUCT || tk == FETK_ENUM || tk == FETK_ENUM_TAG {
+            let nsp = pg_fe_ty_name_span(module, fe_ty);
+            if nsp != 0u64 {
+                let row = pg_dew_find_type_row(module, u32_low(nsp), u32_high(nsp));
+                if row != 0u32 { return row + TY_NOMINAL_BASE; }
+            }
+        }
+        return 0u32;
+    }
+    if fe_ty == TY_BOOL || fe_ty == TY_U8 || fe_ty == TY_I8 ||
+        fe_ty == TY_U16 || fe_ty == TY_I16 ||
+        fe_ty == TY_U32 || fe_ty == TY_I32 || fe_ty == TY_F32 ||
+        fe_ty == TY_U64 || fe_ty == TY_I64 || fe_ty == TY_F64 ||
+        fe_ty == TY_USIZE32 || fe_ty == TY_ISIZE32 ||
+        fe_ty == TY_USIZE64 || fe_ty == TY_ISIZE64 {
+        return fe_ty;
+    }
+    0u32
+}
+
+// Convert a Dew type into a target frontend `fe_ty`.
+// `target_depth` packs `(for_zig << 8) | depth` (0 = Rust target, 1 = Zig target).
+local recursive fn pg_dew_ty_to_fe_ty_for(module: Words, dty: U32, target_depth: U32) -> U32 {
+    let depth = target_depth & 255u32;
+    let for_zig = (target_depth >> 8u32) != 0u32;
+    if depth >= 8u32 { return 0u32; }
+    prove depth < 8u32
+    let sp_f = smart_ptr_flag(module, dty);
+    if sp_f != 0u32 {
+        let inn = pg_dew_ty_to_fe_ty_for(module, smart_ptr_elem(module, dty), (if for_zig { 256u32 } else { 0u32 }) | (depth + 1u32));
+        if inn == 0u32 { return 0u32; }
+        let uty_s = target_usize_type(module);
+        let psz_s = fe_ptr_size(module);
+        let pf = if sp_f == SHAPE_SMART_ARC { FE_PTR_FLAG_SMART | FE_PTR_FLAG_ARC }
+            else if sp_f == SHAPE_SMART_RC { FE_PTR_FLAG_SMART | FE_PTR_FLAG_RC }
+            else { FE_PTR_FLAG_SMART };
+        return fe_intern_compound(module, u32_pair(FETK_PTR, inn), u32_pair(0u32, uty_s), u32_pair(psz_s, psz_s), pf);
+    }
+    if nominal_type(dty) {
+        let shape = dty - TY_NOMINAL_BASE;
+        if shape + MOD_FN_STRIDE <= module.length {
+            let kd = module[shape + MOD_FN_KIND];
+            if kd == MOD_KIND_STRUCT || kd == MOD_KIND_ENUM {
+                let ns = module[shape + MOD_FN_NAME_START];
+                let ne = module[shape + MOD_FN_NAME_END];
+                if ns < ne {
+                    if for_zig {
+                        let zm = zig_find_type_by_name(module, 0u32, u32_pair(ns, ne));
+                        if zm != 0u32 && (module[zm + ZTY_STATE] & 3u32) == 2u32 && module[zm + ZTY_FE_TY] != 0u32 {
+                            return module[zm + ZTY_FE_TY];
+                        }
+                    } else {
+                        let rm = pg_rs_find_type_by_name(module, rs_base_of(module), ns, ne);
+                        if rm != 0u32 && module[rm + RTY_STATE] == 2u32 && module[rm + RTY_FE_TY] != 0u32 {
+                            return module[rm + RTY_FE_TY];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eff = repr_type(module, dty);
+    if eff == TY_BOOL || eff == TY_U8 || eff == TY_I8 ||
+        eff == TY_U16 || eff == TY_I16 ||
+        eff == TY_U32 || eff == TY_I32 || eff == TY_F32 ||
+        eff == TY_U64 || eff == TY_I64 || eff == TY_F64 ||
+        eff == TY_USIZE32 || eff == TY_ISIZE32 ||
+        eff == TY_USIZE64 || eff == TY_ISIZE64 {
+        return eff;
+    }
+    if inline_array_type(eff) {
+        let elem = pg_dew_ty_to_fe_ty_for(module, inline_array_elem(module, eff), (if for_zig { 256u32 } else { 0u32 }) | (depth + 1u32));
+        let cnt = inline_array_len(module, eff);
+        if elem != 0u32 && cnt > 0u32 && cnt <= 65536u32 {
+            return fe_make_array_ty(module, elem, cnt, 0u32);
+        }
+        return 0u32;
+    }
+    if fnptr_type(eff) {
+        return fe_make_fnptr_ty(module, 0u32, eff);
+    }
+    0u32
+}
+
+// Convert a Rust/Zig `fe_ty` into the opposite frontend's `fe_ty` (translating named structs/ADTs by name).
+local recursive fn pg_fe_ty_translate(module: Words, fe_ty: U32, to_zig: Bool, depth: U32) -> U32 {
+    returns(r => depth < 8u32 || r == 0u32)
+    if depth >= 8u32 || fe_ty == 0u32 { return 0u32; }
+    if fe_ty == TY_UNIT || fe_ty == TY_VOID || fe_ty == FETY_VOID {
+        return if to_zig { FETY_VOID } else { TY_UNIT };
+    }
+    if !fe_ty_is_ext(fe_ty) { return fe_ty; }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk == FETK_PTR {
+        let inn = pg_fe_ty_translate(module, fe_ty_inner(module, fe_ty), to_zig, depth + 1u32);
+        if inn == 0u32 { return 0u32; }
+        return fe_make_ptr_ty(module, inn, fe_ty_extra(module, fe_ty));
+    }
+    if tk == FETK_ARRAY {
+        let inn = pg_fe_ty_translate(module, fe_ty_inner(module, fe_ty), to_zig, depth + 1u32);
+        let cnt = fe_ty_aux(module, fe_ty);
+        if inn != 0u32 && cnt > 0u32 && cnt <= 65536u32 {
+            return fe_make_array_ty(module, inn, cnt, 0u32);
+        }
+        return 0u32;
+    }
+    if tk == FETK_FNPTR { return fe_ty; }
+    let nsp = pg_fe_ty_name_span(module, fe_ty);
+    if nsp != 0u64 {
+        if to_zig {
+            let zm = zig_find_type_by_name(module, 0u32, nsp);
+            if zm != 0u32 && (module[zm + ZTY_STATE] & 3u32) == 2u32 && module[zm + ZTY_FE_TY] != 0u32 {
+                return module[zm + ZTY_FE_TY];
+            }
+        } else {
+            let rm = pg_rs_find_type_by_name(module, rs_base_of(module), u32_low(nsp), u32_high(nsp));
+            if rm != 0u32 && module[rm + RTY_STATE] == 2u32 && module[rm + RTY_FE_TY] != 0u32 {
+                return module[rm + RTY_FE_TY];
+            }
+        }
+    }
+    0u32
+}
+
+local recursive fn pg_dew_ty_to_k1_ty(module: Words, dty: U32, depth: U32) -> U32 {
+    returns(r => depth < 8u32 || r == 0u32)
+    if depth >= 8u32 { return 0u32; }
+    if nominal_type(dty) {
+        let shape = dty - TY_NOMINAL_BASE;
+        if shape + MOD_FN_STRIDE <= module.length {
+            let kd = module[shape + MOD_FN_KIND];
+            if kd == MOD_KIND_STRUCT || kd == MOD_KIND_ENUM {
+                let kbase = k1_base_of(module);
+                let ns = module[shape + MOD_FN_NAME_START];
+                let ne = module[shape + MOD_FN_NAME_END];
+                if kbase != 0u32 && ns < ne {
+                    let sym = k1_find_sym(module, 0u32, ns, ne, K1DK_ANY_TYPE);
+                    if sym != 0u32 && sym + KSYM_WORDS <= module.length {
+                        let kmeta = kbase + module[sym + KSYM_META];
+                        if kmeta + KTYD_WORDS <= module.length && module[kmeta + KTYD_K1_TY] != 0u32 {
+                            return module[kmeta + KTYD_K1_TY];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eff = repr_type(module, dty);
+    if eff == TY_BOOL || eff == TY_U8 || eff == TY_I8 ||
+        eff == TY_U16 || eff == TY_I16 ||
+        eff == TY_U32 || eff == TY_I32 || eff == TY_F32 ||
+        eff == TY_U64 || eff == TY_I64 || eff == TY_F64 ||
+        eff == TY_USIZE32 || eff == TY_ISIZE32 ||
+        eff == TY_USIZE64 || eff == TY_ISIZE64 {
+        return eff;
+    }
+    if inline_array_type(eff) {
+        let elem = pg_dew_ty_to_k1_ty(module, inline_array_elem(module, eff), depth + 1u32);
+        let cnt = inline_array_len(module, eff);
+        if elem != 0u32 && cnt > 0u32 && cnt <= 65536u32 {
+            let elay = native_type_layout(module, eff, 0u32);
+            if elay != U64_MAX {
+                return k1_intern_compound(
+                    module,
+                    u32_pair(K1TK_ARRAY, elem),
+                    u32_pair(cnt, eff),
+                    elay,
+                    0u32
+                );
+            }
+        }
+    }
+    0u32
+}
+
+local recursive fn pg_dew_ty_to_c_ty(module: Words, c_base: U32, dty: U32, depth: U32) -> U32 {
+    returns(r => depth < 8u32 || r == CTY_NONE)
+    if depth >= 8u32 { return CTY_NONE; }
+    if smart_ptr_flag(module, dty) != 0u32 {
+        return c_make_ptr(module, c_base, CTY_VOID);
+    }
+    let eff = repr_type(module, dty);
+    if eff == TY_BOOL { return CTY_BOOL; }
+    if eff == TY_I8 { return CTY_CHAR; }
+    if eff == TY_U8 { return CTY_UCHAR; }
+    if eff == TY_I16 { return CTY_SHORT; }
+    if eff == TY_U16 { return CTY_USHORT; }
+    if eff == TY_I32 { return CTY_INT; }
+    if eff == TY_U32 { return CTY_UINT; }
+    if eff == TY_I64 { return CTY_LLONG; }
+    if eff == TY_U64 { return CTY_ULLONG; }
+    if eff == TY_F32 { return CTY_FLOAT; }
+    if eff == TY_F64 { return CTY_DOUBLE; }
+    if eff == TY_USIZE32 { return CTY_UINT; }
+    if eff == TY_ISIZE32 { return CTY_INT; }
+    if eff == TY_USIZE64 { return CTY_ULLONG; }
+    if eff == TY_ISIZE64 { return CTY_LLONG; }
+    if inline_array_type(eff) {
+        let elem = pg_dew_ty_to_c_ty(module, c_base, inline_array_elem(module, eff), depth + 1u32);
+        let cnt = inline_array_len(module, eff);
+        if elem != CTY_NONE && cnt > 0u32 && cnt <= 65536u32 {
+            return c_make_array(module, c_base, elem, cnt);
+        }
+    }
+    CTY_NONE
+}
+
+local fn pg_k1_ty_to_dew_ty(module: Words, kty: U32) -> U32 {
+    returns(r => kty != 0u32 || r == 0u32)
+    if kty == 0u32 || kty == TY_UNIT || kty == K1TY_NEVER { return 0u32; }
+    if kty == K1TY_CHAR { return TY_U8; }
+    if kty == K1TY_RAW_PTR { return target_usize_type(module); }
+    if k1_is_ext_ty(kty) {
+        let tk = k1_ty_kind(module, kty);
+        if tk == K1TK_PTR || tk == K1TK_FNPTR { return target_usize_type(module); }
+        if tk == K1TK_MEM_STRUCT || tk == K1TK_STRUCT || tk == K1TK_ENUM {
+            let kmeta = k1_ty_extra(module, kty);
+            if kmeta != 0u32 && kmeta + KTYD_WORDS <= module.length {
+                let ns = module[kmeta + KTYD_NAME_S];
+                let ne = module[kmeta + KTYD_NAME_E];
+                let row = pg_dew_find_type_row(module, ns, ne);
+                if row != 0u32 { return row + TY_NOMINAL_BASE; }
+            }
+        }
+        return 0u32;
+    }
+    if kty == TY_BOOL || kty == TY_U8 || kty == TY_I8 ||
+        kty == TY_U16 || kty == TY_I16 ||
+        kty == TY_U32 || kty == TY_I32 || kty == TY_F32 ||
+        kty == TY_U64 || kty == TY_I64 || kty == TY_F64 ||
+        kty == TY_USIZE32 || kty == TY_ISIZE32 ||
+        kty == TY_USIZE64 || kty == TY_ISIZE64 {
+        return kty;
+    }
+    0u32
+}
+
+// ============================================================================
+// Target Struct Synthesizers: Dew/Lean, Rust, Zig, K1
+// ============================================================================
+
+// Register a pre-laid-out `MOD_KIND_STRUCT` in Dew's post-index symbol table
+// (visible to both Dew and Lean 4) with exact pre-populated `native_layout_cache`.
+// `fields` packs 6 words per field: `[ns, ne, dty, byte_off, align, size]`.
+local fn pg_register_dew_struct(
+    module: Words,
+    name_span: U64,
+    abi_flags: U32,
+    size_align: U64,
+    fields: Words
+) -> U32 {
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let pub_register = (abi_flags & PG_FLAG_PUB) != 0u32;
+    let abi_mode = abi_flags & 255u32;
+    if pub_register && (pg_skip_name(ns, ne) || pg_dew_has_symbol(module, ns, ne)) {
+        return 0u32;
+    }
+    let n = fields.length / 6u32;
+    let total_size = u32_low(size_align);
+    let total_align = u32_high(size_align);
+    if n == 0u32 || total_align == 0u32 { return 0u32; }
+
+    let shape = module.length;
+    append_zero_words(module, MOD_FN_STRIDE);
+
+    module[shape + MOD_FN_NAME_START] = ns;
+    module[shape + MOD_FN_NAME_END] = ne;
+    module[shape + MOD_FN_KIND] = MOD_KIND_STRUCT;
+
+    let repr_bits = pg_dew_repr_from_abi(abi_mode);
+    module[shape + MOD_FN_SIG_FLAGS] = ((repr_bits & 7u32) << 1u32) | 131072u32;
+
+    let fbase = module.length;
+    var word_off = 0u32;
+    var max_uwords = 0u32;
+    var sum_sizes = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let p = i * 6u32;
+        let dty = fields[p + 2u32];
+        let fw = fe_field_word_width(module, dty);
+        module.push(fields[p]);
+        module.push(fields[p + 1u32]);
+        module.push(dty);
+        module.push(if abi_mode == FE_ABI_UNION { 0u32 } else { word_off });
+        if abi_mode == FE_ABI_UNION {
+            if fw > max_uwords { max_uwords = fw; }
+        } else {
+            word_off = word_off + fw;
+        }
+        let ns_sum = layout_add_checked(sum_sizes, fields[p + 5u32]);
+        if ns_sum != U32_MAX { sum_sizes = ns_sum; }
+        i = i + 1u32;
+    }
+
+    if abi_mode == FE_ABI_UNION {
+        let u_words = (total_size + 3u32) / 4u32;
+        word_off = if u_words > max_uwords { u_words } else { max_uwords };
+        if word_off > 256u32 { word_off = 256u32; }
+        sum_sizes = total_size;
+    }
+
+    module[shape + MOD_FN_CALLS_HEAD] = fbase;
+    module[shape + MOD_FN_ARITY] = n;
+    module[shape + MOD_FN_FOLD_LO] = module.length;
+    module[shape + MOD_FN_CALLS_TAIL] = word_off;
+    module[shape + MOD_FN_BODY_FLAGS] = 1u32;
+    module[shape + MOD_FN_BODY_STORE] = 0u32;
+    module[shape + MOD_FN_STATE] = 2u32;
+
+    let offsets_start = module.length;
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let p = i * 6u32;
+        let fa = fields[p + 4u32];
+        module.push(fields[p + 3u32]);
+        module.push(if fa == 0u32 { 1u32 } else { fa });
+        i = i + 1u32;
+    }
+    let cache_entry = module.length;
+    module.push(shape);
+    module.push(total_size);
+    module.push(total_align);
+    module.push(sum_sizes);
+    module.push(offsets_start);
+    module.push(0u32);
+    put_native_layout_cache(module, shape, cache_entry);
+
+    if pub_register {
+        register_post_index_pub_symbol(module, shape);
+    }
+    shape
+}
+
+// Register a pre-laid-out `RTY_*` struct/union in Rust's arena.
+// `fields` packs 4 words per field: `[ns, ne, fe_ty, byte_off]`.
+local fn pg_register_rs_struct(
+    module: Words,
+    name_span: U64,
+    abi_flags: U32,
+    size_align: U64,
+    fields: Words
+) -> U32 {
+    let rbase = rs_base_of(module);
+    if rbase == 0u32 || rbase + RS_WORDS > module.length { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let pub_register = (abi_flags & PG_FLAG_PUB) != 0u32;
+    let is_union = (abi_flags & PG_FLAG_UNION) != 0u32;
+    let is_tuple = (abi_flags & PG_FLAG_TUPLE_STRUCT) != 0u32;
+    let abi_mode = abi_flags & 255u32;
+    if pub_register && (pg_skip_name(ns, ne) || pg_rs_has_type_name(module, rbase, ns, ne)) {
+        return 0u32;
+    }
+    let n = fields.length / 4u32;
+    let total_size = u32_low(size_align);
+    let total_align = u32_high(size_align);
+    if n == 0u32 || total_align == 0u32 { return 0u32; }
+
+    let foff = module.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let p = i * 4u32;
+        module.push(fields[p]);        // RFLD_NS
+        module.push(fields[p + 1u32]); // RFLD_NE
+        module.push(fields[p + 2u32]); // RFLD_FETY
+        module.push(fields[p + 3u32]); // RFLD_BYTE_OFF
+        module.push(i);                // RFLD_TAG_VAL
+        module.push(0u32);             // RFLD_PAY_OFF
+        module.push(0u32);             // RFLD_FLAGS
+        module.push(0u32);             // RFLD_EXTRA
+        i = i + 1u32;
+    }
+
+    let rm = module.length;
+    let rel = rm - rbase;
+    let prev = module[rbase + RS_TYPE_HEAD];
+    let uty = target_usize_type(module);
+    append_zero_words(module, RTY_WORDS);
+
+    let fe_ty = fe_intern_compound(
+        module,
+        u32_pair(FETK_MEM_STRUCT, 0u32),
+        u32_pair(rm, uty),
+        u32_pair(total_size, total_align),
+        abi_mode
+    );
+
+    module[rm + RTY_NEXT] = prev;
+    module[rm + RTY_SCOPE] = 0u32;
+    module[rm + RTY_NAME_S] = ns;
+    module[rm + RTY_NAME_E] = ne;
+    module[rm + RTY_KIND] = if is_union { RTYK_UNION } else { RTYK_STRUCT };
+    module[rm + RTY_ABI_MODE] = abi_mode;
+    module[rm + RTY_FE_TY] = fe_ty;
+    module[rm + RTY_SIZE] = total_size;
+    module[rm + RTY_ALIGN] = total_align;
+    module[rm + RTY_FIELDS_OFF] = foff;
+    module[rm + RTY_FIELD_COUNT] = n;
+    module[rm + RTY_STATE] = 2u32;
+    module[rm + RTY_FLAGS] = RTYF_PUB | RTYF_COPY | RTYF_CLONE | RTYF_EXPLICIT_REPR |
+        (if is_tuple { RTYF_TUPLE_STRUCT } else { 0u32 });
+    module[rm + RTY_EXPLICIT_ALIGN] = total_align;
+
+    if pub_register {
+        module[rbase + RS_TYPE_HEAD] = rel;
+        module[rbase + RS_TYPE_COUNT] = module[rbase + RS_TYPE_COUNT] + 1u32;
+    }
+    fe_ty
+}
+
+// Register a pre-laid-out `ZTY_*` struct/union in Zig's arena.
+// `fields` packs 4 words per field: `[ns, ne, fe_ty, byte_off]`.
+local fn pg_register_zig_struct(
+    module: Words,
+    name_span: U64,
+    abi_flags: U32,
+    size_align: U64,
+    fields: Words
+) -> U32 {
+    let zbase = zig_base_of(module);
+    if zbase == 0u32 || zbase + ZS_WORDS > module.length { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let pub_register = (abi_flags & PG_FLAG_PUB) != 0u32;
+    let is_union = (abi_flags & PG_FLAG_UNION) != 0u32;
+    let abi_mode = abi_flags & 255u32;
+    if pub_register && (pg_skip_name(ns, ne) || zig_find_type_by_name(module, 0u32, name_span) != 0u32) {
+        return 0u32;
+    }
+    let n = fields.length / 4u32;
+    let total_size = u32_low(size_align);
+    let total_align = u32_high(size_align);
+    if n == 0u32 || total_align == 0u32 { return 0u32; }
+
+    let foff = module.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let p = i * 4u32;
+        module.push(fields[p]);        // ZFLD_NS
+        module.push(fields[p + 1u32]); // ZFLD_NE
+        module.push(fields[p + 2u32]); // ZFLD_FETY
+        module.push(fields[p + 3u32]); // ZFLD_BYTE_OFF
+        module.push(0u32);             // ZFLD_BIT_OFF
+        module.push(0u32);             // ZFLD_BIT_WIDTH
+        module.push(0u32);             // ZFLD_DEF_S
+        module.push(0u32);             // ZFLD_DEF_E
+        i = i + 1u32;
+    }
+
+    let zm = module.length;
+    append_zero_words(module, ZTY_WORDS);
+
+    let uty = target_usize_type(module);
+    let fe_ty = fe_intern_compound(
+        module,
+        u32_pair(FETK_MEM_STRUCT, 0u32),
+        u32_pair(0u32, uty),
+        u32_pair(total_size, total_align),
+        zm
+    );
+
+    module[zm + ZTY_NEXT] = module[zbase + ZS_TYPE_HEAD];
+    module[zm + ZTY_SCOPE_HASH] = 0u32;
+    module[zm + ZTY_NAME_S] = ns;
+    module[zm + ZTY_NAME_E] = ne;
+    module[zm + ZTY_KIND] = if is_union { ZTYK_UNION } else { ZTYK_STRUCT };
+    module[zm + ZTY_ABI_MODE] = abi_mode;
+    module[zm + ZTY_FE_TY] = fe_ty;
+    module[zm + ZTY_SIZE] = total_size;
+    module[zm + ZTY_ALIGN] = total_align;
+    module[zm + ZTY_FIELDS_OFF] = foff;
+    module[zm + ZTY_FIELD_COUNT] = n;
+    module[zm + ZTY_STATE] = 2u32 | ZTY_STATE_PUB;
+
+    if pub_register {
+        module[zbase + ZS_TYPE_HEAD] = zm - zbase;
+        module[zbase + ZS_TYPE_COUNT] = module[zbase + ZS_TYPE_COUNT] + 1u32;
+        let dg = fe_dg_register(module, u32_pair(FEDK_TYPE, 0u32), name_span, 0u64, zm);
+        module[zm + ZTY_DG_NODE] = dg;
+    }
+    fe_ty
+}
+
+// Register a pre-laid-out `KTYD_*` + `KSYM_*` struct in K1's root namespace (0u32),
+// or build an anonymous `K1TK_MEM_STRUCT` when `pub_register` is false (name_span == 0).
+// `k1_fields` packs 4 words per field: `[ns, ne, k1_ty, byte_off]`.
+local fn pg_register_k1_struct(
+    module: Words,
+    name_span: U64,
+    size_align: U64,
+    k1_fields: Words
+) -> U32 {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 || kbase + KS_WORDS > module.length { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let pub_register = ns < ne;
+    if pub_register && (pg_skip_name(ns, ne) || k1_find_sym(module, 0u32, ns, ne, K1DK_ANY_TYPE) != 0u32) {
+        return 0u32;
+    }
+    let n = k1_fields.length / 4u32;
+    let total_size = u32_low(size_align);
+    let total_align = u32_high(size_align);
+    if n == 0u32 || total_align == 0u32 { return 0u32; }
+
+    let k1_shape = module.length;
+    append_zero_words(module, MOD_FN_STRIDE);
+    module[k1_shape + MOD_FN_NAME_START] = ns;
+    module[k1_shape + MOD_FN_NAME_END] = ne;
+    module[k1_shape + MOD_FN_KIND] = MOD_KIND_STRUCT;
+    let fbase = module.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let p = i * 4u32;
+        module.push(k1_fields[p]);
+        module.push(k1_fields[p + 1u32]);
+        module.push(k1_fields[p + 2u32]);
+        module.push(k1_fields[p + 3u32]);
+        i = i + 1u32;
+    }
+    module[k1_shape + MOD_FN_CALLS_HEAD] = fbase;
+    module[k1_shape + MOD_FN_ARITY] = n;
+    module[k1_shape + MOD_FN_FOLD_LO] = module.length;
+    module[k1_shape + MOD_FN_CALLS_TAIL] = total_size;
+    module[k1_shape + MOD_FN_BODY_FLAGS] = 1u32;
+    module[k1_shape + MOD_FN_STATE] = 2u32;
+
+    let fk_off = module.length;
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        module.push(k1_fields[i * 4u32 + 2u32]);
+        i = i + 1u32;
+    }
+
+    let ktyd_abs = module.length;
+    let ktyd_rel = ktyd_abs - kbase;
+    append_zero_words(module, KTYD_WORDS);
+
+    let uty = target_usize_type(module);
+    let k1_ty = k1_intern_compound(
+        module,
+        u32_pair(K1TK_MEM_STRUCT, 0u32),
+        u32_pair(k1_shape, uty),
+        u32_pair(total_size, total_align),
+        ktyd_abs
+    );
+
+    module[ktyd_abs + KTYD_NEXT] = 0u32;
+    module[ktyd_abs + KTYD_ROW] = k1_shape;
+    module[ktyd_abs + KTYD_KIND] = K1DK_STRUCT;
+    module[ktyd_abs + KTYD_NS_HASH] = 0u32;
+    module[ktyd_abs + KTYD_NAME_S] = ns;
+    module[ktyd_abs + KTYD_NAME_E] = ne;
+    module[ktyd_abs + KTYD_DEW_TY] = uty;
+    module[ktyd_abs + KTYD_K1_TY] = k1_ty;
+    module[ktyd_abs + KTYD_FIELD_K1TYS] = fk_off;
+    module[ktyd_abs + KTYD_FLAGS] = KTYD_FLAG_SYNTH_TYPE;
+
+    if pub_register {
+        let sym_abs = module.length;
+        let sym_rel = sym_abs - kbase;
+        append_zero_words(module, KSYM_WORDS);
+        module[sym_abs + KSYM_NEXT] = module[kbase + KS_SYM_HEAD];
+        module[sym_abs + KSYM_NS_HASH] = 0u32;
+        module[sym_abs + KSYM_NAME_S] = ns;
+        module[sym_abs + KSYM_NAME_E] = ne;
+        module[sym_abs + KSYM_KIND] = K1DK_STRUCT;
+        module[sym_abs + KSYM_ROW] = k1_shape;
+        module[sym_abs + KSYM_META] = ktyd_rel;
+        module[sym_abs + KSYM_FLAGS] = 0u32;
+        module[kbase + KS_SYM_HEAD] = sym_rel;
+        module[kbase + KS_SYM_COUNT] = module[kbase + KS_SYM_COUNT] + 1u32;
+
+        let sidx = module[kbase + KS_SYM_IDX];
+        if sidx != 0u32 && sidx + 512u32 <= module.length {
+            let b = k1_span_hash(ns, ne) & 511u32;
+            let nd = module.length;
+            module.push(module[sidx + b]);
+            module.push(sym_abs);
+            module[sidx + b] = nd;
+        }
+    }
+    k1_ty
+}
+
+// ============================================================================
+// Target ADT Synthesizers: Dew/Lean 4, Rust, Zig, K1
+// ============================================================================
+
+// Register a pre-laid-out `MOD_KIND_ENUM` (unit OR payload ADT) in Dew's
+// post-index symbol table (visible to both Dew and Lean 4).
+// `meta` = `[abi_mode, tag_ty, total_size, total_align, pay_off, is_unit]` (6 words).
+// `variants` = 6 words/variant: `[v_ns, v_ne, form (0=unit,1=tuple,2=named), fcnt, f_start, tag_val]`.
+// `vfields` = 3 words/field: `[f_ns, f_ne, f_dty]`.
+local fn pg_register_dew_enum(
+    module: Words,
+    name_span: U64,
+    meta: Words,
+    variants: Words,
+    vfields: Words
+) -> U32 {
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    if pg_skip_name(ns, ne) || pg_dew_has_symbol(module, ns, ne) { return 0u32; }
+    let nv = variants.length / 6u32;
+    if nv == 0u32 || meta.length < 6u32 { return 0u32; }
+    let abi_mode = meta[0];
+    let tag_ty = meta[1];
+    let total_size = meta[2];
+    let total_align = meta[3];
+    let pay_off = meta[4];
+    let is_unit = meta[5] != 0u32;
+    if total_align == 0u32 { return 0u32; }
+
+    let shape = module.length;
+    append_zero_words(module, MOD_FN_STRIDE);
+    module[shape + MOD_FN_NAME_START] = ns;
+    module[shape + MOD_FN_NAME_END] = ne;
+    module[shape + MOD_FN_KIND] = MOD_KIND_ENUM;
+
+    let first_v = module.length;
+    var max_words = 1u32;
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        let vp = vi * 6u32;
+        let vns = variants[vp];
+        let vne = variants[vp + 1u32];
+        let form = variants[vp + 2u32];
+        let fcnt = variants[vp + 3u32];
+        let fstart = variants[vp + 4u32];
+        let tag_val = variants[vp + 5u32];
+        let voff = module.length;
+        module.push(vns);
+        module.push(vne);
+        module.push(form);
+        module.push(fcnt);
+        module.push(0u32);
+        module.push(tag_val);
+        var woff = 1u32;
+        var fi = 0u32;
+        while fi < fcnt {
+            invariant fi <= fcnt
+            decreases fcnt - fi
+            let fp = (fstart + fi) * 3u32;
+            let fdty = vfields[fp + 2u32];
+            module.push(vfields[fp]);
+            module.push(vfields[fp + 1u32]);
+            module.push(fdty);
+            module.push(woff);
+            woff = woff + fe_field_word_width(module, fdty);
+            fi = fi + 1u32;
+        }
+        if woff > max_words { max_words = woff; }
+        module[voff + 4u32] = module.length;
+        vi = vi + 1u32;
+    }
+
+    let repr_bits = pg_dew_repr_from_abi(abi_mode);
+    module[shape + MOD_FN_CALLS_HEAD] = first_v;
+    module[shape + MOD_FN_ARITY] = nv;
+    module[shape + MOD_FN_FOLD_LO] = module.length;
+    module[shape + MOD_FN_BODY_FLAGS] = 1u32;
+    module[shape + MOD_FN_BODY_STORE] = 0u32;
+    module[shape + MOD_FN_STATE] = 2u32;
+
+    if is_unit {
+        module[shape + MOD_FN_SIG_FLAGS] = ((repr_bits & 7u32) << 1u32) | SHAPE_UNIT_ENUM;
+        module[shape + MOD_FN_INDEX] = tag_ty;
+        module[shape + MOD_FN_CALLS_TAIL] = 0u32;
+    } else {
+        module[shape + MOD_FN_SIG_FLAGS] = ((repr_bits & 7u32) << 1u32) | 131072u32;
+        module[shape + MOD_FN_INDEX] = 0u32;
+        module[shape + MOD_FN_CALLS_TAIL] = max_words;
+        let tag_sz = fe_scalar_byte_size(tag_ty);
+        let cache_entry = module.length;
+        module.push(shape);
+        module.push(total_size);
+        module.push(total_align);
+        module.push(total_size);
+        module.push(pay_off);
+        module.push(if tag_sz == 1u32 || tag_sz == 2u32 || tag_sz == 4u32 { tag_sz } else { 4u32 });
+        put_native_layout_cache(module, shape, cache_entry);
+    }
+
+    register_post_index_pub_symbol(module, shape);
+    shape
+}
+
+// Register a pre-laid-out `RTYK_ENUM` (unit `FETK_ENUM_TAG` OR payload `FETK_ENUM`) in Rust's arena.
+// `meta` = `[abi_mode, tag_ty, total_size, total_align, pay_off, is_unit]` (6 words).
+// `rs_vars` = 4 words/variant: `[v_ns, v_ne, pay_fe_ty (TY_UNIT for unit), tag_val]`.
+local fn pg_register_rs_enum(
+    module: Words,
+    name_span: U64,
+    meta: Words,
+    rs_vars: Words
+) -> U32 {
+    let rbase = rs_base_of(module);
+    if rbase == 0u32 || rbase + RS_WORDS > module.length { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    if pg_skip_name(ns, ne) || pg_rs_has_type_name(module, rbase, ns, ne) { return 0u32; }
+    let nv = rs_vars.length / 4u32;
+    if nv == 0u32 || meta.length < 6u32 { return 0u32; }
+    let abi_mode = meta[0];
+    let tag_ty = meta[1];
+    let total_size = meta[2];
+    let total_align = meta[3];
+    let pay_off = meta[4];
+    let is_unit = meta[5] != 0u32;
+    if total_align == 0u32 { return 0u32; }
+
+    let foff = module.length;
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        let vp = vi * 4u32;
+        module.push(rs_vars[vp]);        // RFLD_NS
+        module.push(rs_vars[vp + 1u32]); // RFLD_NE
+        module.push(rs_vars[vp + 2u32]); // RFLD_FETY
+        module.push(pay_off);            // RFLD_BYTE_OFF
+        module.push(rs_vars[vp + 3u32]); // RFLD_TAG_VAL
+        module.push(pay_off);            // RFLD_PAY_OFF
+        module.push(0u32);               // RFLD_FLAGS
+        module.push(0u32);               // RFLD_EXTRA
+        vi = vi + 1u32;
+    }
+
+    let rm = module.length;
+    let rel = rm - rbase;
+    let prev = module[rbase + RS_TYPE_HEAD];
+    append_zero_words(module, RTY_WORDS);
+
+    let uty = target_usize_type(module);
+    let fk = if is_unit { FETK_ENUM_TAG } else { FETK_ENUM };
+    let dty = if is_unit { tag_ty } else { uty };
+    let fe_ty = fe_intern_compound(
+        module,
+        u32_pair(fk, tag_ty),
+        u32_pair(rm, dty),
+        u32_pair(total_size, total_align),
+        pay_off
+    );
+
+    module[rm + RTY_NEXT] = prev;
+    module[rm + RTY_SCOPE] = 0u32;
+    module[rm + RTY_NAME_S] = ns;
+    module[rm + RTY_NAME_E] = ne;
+    module[rm + RTY_KIND] = RTYK_ENUM;
+    module[rm + RTY_ABI_MODE] = abi_mode;
+    module[rm + RTY_TAG_TY] = tag_ty;
+    module[rm + RTY_FE_TY] = fe_ty;
+    module[rm + RTY_SIZE] = total_size;
+    module[rm + RTY_ALIGN] = total_align;
+    module[rm + RTY_FIELDS_OFF] = foff;
+    module[rm + RTY_FIELD_COUNT] = nv;
+    module[rm + RTY_STATE] = 2u32;
+    module[rm + RTY_FLAGS] = RTYF_PUB | RTYF_COPY | RTYF_CLONE | RTYF_EXPLICIT_REPR |
+        (if is_unit { RTYF_UNIT_ENUM } else { 0u32 });
+    module[rm + RTY_EXPLICIT_ALIGN] = total_align;
+
+    module[rbase + RS_TYPE_HEAD] = rel;
+    module[rbase + RS_TYPE_COUNT] = module[rbase + RS_TYPE_COUNT] + 1u32;
+    fe_ty
+}
+
+// Register a pre-laid-out Zig `ZTYK_ENUM` (unit) or `ZTYK_UNION` (`union(enum)` payload ADT).
+// `meta` = `[abi_mode, tag_ty, total_size, total_align, pay_off, is_unit]` (6 words).
+// `zig_vars` = 4 words/variant: `[v_ns, v_ne, pay_fe_ty (FETY_VOID for unit), tag_val]`.
+local fn pg_register_zig_enum(
+    module: Words,
+    name_span: U64,
+    meta: Words,
+    zig_vars: Words
+) -> U32 {
+    let zbase = zig_base_of(module);
+    if zbase == 0u32 || zbase + ZS_WORDS > module.length { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    if pg_skip_name(ns, ne) || zig_find_type_by_name(module, 0u32, name_span) != 0u32 { return 0u32; }
+    let nv = zig_vars.length / 4u32;
+    if nv == 0u32 || meta.length < 6u32 { return 0u32; }
+    let abi_mode = meta[0];
+    let tag_ty = meta[1];
+    let total_size = meta[2];
+    let total_align = meta[3];
+    let pay_off = meta[4];
+    let is_unit = meta[5] != 0u32;
+    if total_align == 0u32 { return 0u32; }
+
+    let v_ns: Array<U32> = [];
+    let v_ne: Array<U32> = [];
+    let v_tags: Array<U32> = [];
+    let v_pdew: Array<U32> = [];
+    let foff = module.length;
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        let vp = vi * 4u32;
+        let vns = zig_vars[vp];
+        let vne = zig_vars[vp + 1u32];
+        let pfe = zig_vars[vp + 2u32];
+        let tval = zig_vars[vp + 3u32];
+        module.push(vns);                                // ZFLD_NS
+        module.push(vne);                                // ZFLD_NE
+        module.push(pfe);                                // ZFLD_FETY
+        module.push(if is_unit { tval } else { pay_off }); // ZFLD_BYTE_OFF
+        module.push(tval);                               // ZFLD_BIT_OFF (tag lo)
+        module.push(0u32);                               // ZFLD_BIT_WIDTH
+        module.push(0u32);                               // ZFLD_DEF_S (tag hi)
+        module.push(0u32);                               // ZFLD_DEF_E (wide off)
+        v_ns.push(vns);
+        v_ne.push(vne);
+        v_tags.push(tval);
+        v_pdew.push(if pfe == FETY_VOID || pfe == TY_UNIT || pfe == TY_VOID { 0u32 } else { fe_ty_dew(module, pfe) });
+        vi = vi + 1u32;
+    }
+
+    let shape = fe_synth_enum_shape(module, name_span, &v_ns, &v_ne, &v_tags, &v_pdew);
+    let eff_backing = if is_unit {
+        tag_ty
+    } else {
+        zig_synth_union_tag_enum(module, u32_pair(foff, nv), tag_ty, shape)
+    };
+
+    let zm = module.length;
+    append_zero_words(module, ZTY_WORDS);
+
+    let uty = target_usize_type(module);
+    let dty = if is_unit { tag_ty } else { uty };
+    let fe_ty = fe_intern_compound(
+        module,
+        u32_pair(FETK_ENUM, 0u32),
+        u32_pair(shape, dty),
+        u32_pair(total_size, total_align),
+        zm
+    );
+
+    module[zm + ZTY_NEXT] = module[zbase + ZS_TYPE_HEAD];
+    module[zm + ZTY_SCOPE_HASH] = 0u32;
+    module[zm + ZTY_NAME_S] = ns;
+    module[zm + ZTY_NAME_E] = ne;
+    module[zm + ZTY_KIND] = if is_unit { ZTYK_ENUM } else { ZTYK_UNION };
+    module[zm + ZTY_ABI_MODE] = abi_mode;
+    module[zm + ZTY_FE_TY] = fe_ty;
+    module[zm + ZTY_DEW_SHAPE] = shape;
+    module[zm + ZTY_SIZE] = total_size;
+    module[zm + ZTY_ALIGN] = total_align;
+    module[zm + ZTY_FIELDS_OFF] = foff;
+    module[zm + ZTY_FIELD_COUNT] = nv;
+    module[zm + ZTY_BACKING_TY] = eff_backing;
+    module[zm + ZTY_STATE] = 2u32 | ZTY_STATE_PUB;
+
+    module[zbase + ZS_TYPE_HEAD] = zm - zbase;
+    module[zbase + ZS_TYPE_COUNT] = module[zbase + ZS_TYPE_COUNT] + 1u32;
+    let dg = fe_dg_register(module, u32_pair(FEDK_TYPE, 0u32), name_span, 0u64, zm);
+    module[zm + ZTY_DG_NODE] = dg;
+    fe_ty
+}
+
+// Register a pre-laid-out `K1DK_ENUM` (`either`) in K1's root namespace (0u32).
+// `meta` = `[abi_mode, tag_ty, total_size, total_align, pay_off, is_unit]` (6 words).
+// `k1_vars` = 4 words/variant: `[v_ns, v_ne, pay_k1_ty (TY_UNIT for unit), tag_val]`.
+// If `reuse_shape != 0` and shares compatible 0/1-field layout, reuses `reuse_shape`
+// so Dew / Lean 4 / K1 can pass values by value with identical SSA nominal type IDs!
+local fn pg_register_k1_enum(
+    module: Words,
+    name_span: U64,
+    meta: Words,
+    k1_vars: Words,
+    reuse_shape: U32
+) -> U32 {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 || kbase + KS_WORDS > module.length { return 0u32; }
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    if pg_skip_name(ns, ne) || k1_find_sym(module, 0u32, ns, ne, K1DK_ANY_TYPE) != 0u32 {
+        return 0u32;
+    }
+    let nv = k1_vars.length / 4u32;
+    if nv == 0u32 || meta.length < 6u32 { return 0u32; }
+    let tag_ty = meta[1];
+    let total_size = meta[2];
+    let total_align = meta[3];
+    let is_unit = meta[5] != 0u32;
+    if total_align == 0u32 { return 0u32; }
+
+    var k1_shape = reuse_shape;
+    if k1_shape == 0u32 {
+        k1_shape = module.length;
+        append_zero_words(module, MOD_FN_STRIDE);
+        module[k1_shape + MOD_FN_NAME_START] = ns;
+        module[k1_shape + MOD_FN_NAME_END] = ne;
+        module[k1_shape + MOD_FN_KIND] = MOD_KIND_ENUM;
+        let first_v = module.length;
+        var max_words = 1u32;
+        var vi = 0u32;
+        while vi < nv {
+            invariant vi <= nv
+            decreases nv - vi
+            let vp = vi * 4u32;
+            let pk = k1_vars[vp + 2u32];
+            let has_p = pk != TY_UNIT && pk != 0u32;
+            let voff = module.length;
+            module.push(k1_vars[vp]);
+            module.push(k1_vars[vp + 1u32]);
+            module.push(if has_p { 1u32 } else { 0u32 });
+            module.push(if has_p { 1u32 } else { 0u32 });
+            module.push(0u32);
+            module.push(k1_vars[vp + 3u32]);
+            if has_p {
+                let pd = k1_ty_to_dew(module, pk);
+                let w = k1_field_word_width(module, pd);
+                module.push(0u32);
+                module.push(0u32);
+                module.push(pd);
+                module.push(1u32);
+                if 1u32 + w > max_words { max_words = 1u32 + w; }
+            }
+            module[voff + 4u32] = module.length;
+            vi = vi + 1u32;
+        }
+        module[k1_shape + MOD_FN_CALLS_HEAD] = first_v;
+        module[k1_shape + MOD_FN_ARITY] = nv;
+        module[k1_shape + MOD_FN_FOLD_LO] = module.length;
+        module[k1_shape + MOD_FN_BODY_STORE] = 0u32;
+        module[k1_shape + MOD_FN_BODY_FLAGS] = 1u32;
+        if is_unit {
+            module[k1_shape + MOD_FN_SIG_FLAGS] = SHAPE_UNIT_ENUM;
+            module[k1_shape + MOD_FN_INDEX] = tag_ty;
+            module[k1_shape + MOD_FN_CALLS_TAIL] = 0u32;
+        } else {
+            module[k1_shape + MOD_FN_INDEX] = 0u32;
+            module[k1_shape + MOD_FN_CALLS_TAIL] = max_words;
+        }
+        module[k1_shape + MOD_FN_STATE] = 2u32;
+    }
+
+    let tvals_off = module.length;
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        module.push(k1_vars[vi * 4u32 + 3u32]);
+        vi = vi + 1u32;
+    }
+    vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        module.push(0u32);
+        vi = vi + 1u32;
+    }
+    let pk_off = module.length;
+    vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        module.push(k1_vars[vi * 4u32 + 2u32]);
+        vi = vi + 1u32;
+    }
+
+    let ktyd_abs = module.length;
+    let ktyd_rel = ktyd_abs - kbase;
+    append_zero_words(module, KTYD_WORDS);
+
+    let dty_e = k1_shape + TY_NOMINAL_BASE;
+    let k1_ty = k1_intern_compound(
+        module,
+        u32_pair(K1TK_ENUM, 0u32),
+        u32_pair(k1_shape, dty_e),
+        u32_pair(total_size, total_align),
+        ktyd_abs
+    );
+
+    module[ktyd_abs + KTYD_NEXT] = 0u32;
+    module[ktyd_abs + KTYD_ROW] = k1_shape;
+    module[ktyd_abs + KTYD_KIND] = K1DK_ENUM;
+    module[ktyd_abs + KTYD_NS_HASH] = 0u32;
+    module[ktyd_abs + KTYD_NAME_S] = ns;
+    module[ktyd_abs + KTYD_NAME_E] = ne;
+    module[ktyd_abs + KTYD_DEW_TY] = dty_e;
+    module[ktyd_abs + KTYD_K1_TY] = k1_ty;
+    module[ktyd_abs + KTYD_TAG_VALS] = tvals_off;
+    module[ktyd_abs + KTYD_FIELD_K1TYS] = pk_off;
+    module[ktyd_abs + KTYD_FLAGS] = KTYD_FLAG_SYNTH_TYPE;
+
+    let sym_abs = module.length;
+    let sym_rel = sym_abs - kbase;
+    append_zero_words(module, KSYM_WORDS);
+    module[sym_abs + KSYM_NEXT] = module[kbase + KS_SYM_HEAD];
+    module[sym_abs + KSYM_NS_HASH] = 0u32;
+    module[sym_abs + KSYM_NAME_S] = ns;
+    module[sym_abs + KSYM_NAME_E] = ne;
+    module[sym_abs + KSYM_KIND] = K1DK_ENUM;
+    module[sym_abs + KSYM_ROW] = k1_shape;
+    module[sym_abs + KSYM_META] = ktyd_rel;
+    module[sym_abs + KSYM_FLAGS] = 0u32;
+    module[kbase + KS_SYM_HEAD] = sym_rel;
+    module[kbase + KS_SYM_COUNT] = module[kbase + KS_SYM_COUNT] + 1u32;
+
+    let sidx = module[kbase + KS_SYM_IDX];
+    if sidx != 0u32 && sidx + 512u32 <= module.length {
+        let b = k1_span_hash(ns, ne) & 511u32;
+        let nd = module.length;
+        module.push(module[sidx + b]);
+        module.push(sym_abs);
+        module[sidx + b] = nd;
+    }
+    k1_ty
+}
+
+// ============================================================================
+// Direction 1: C99 (.c / .h) Structs & Unions -> Dew, Lean 4, Rust, Zig, K1
+// ============================================================================
+
+local recursive fn pg_c_cty_to_dew_ty(module: Words, c_base: U32, cty: U32, depth: U32) -> U32 {
+    returns(r => depth < 8u32 || r == 0u32)
+    if depth >= 8u32 || cty == CTY_NONE || cty == CTY_VOID { return 0u32; }
+    if cty == CTY_BOOL { return TY_BOOL; }
+    if cty == CTY_CHAR { return TY_I8; }
+    if cty == CTY_UCHAR { return TY_U8; }
+    if cty == CTY_SHORT { return TY_I16; }
+    if cty == CTY_USHORT { return TY_U16; }
+    if cty == CTY_INT { return TY_I32; }
+    if cty == CTY_UINT { return TY_U32; }
+    if cty == CTY_LONG { return if c_is_lp64(module, c_base) { TY_I64 } else { TY_I32 }; }
+    if cty == CTY_ULONG { return if c_is_lp64(module, c_base) { TY_U64 } else { TY_U32 }; }
+    if cty == CTY_LLONG { return TY_I64; }
+    if cty == CTY_ULLONG { return TY_U64; }
+    if cty == CTY_FLOAT { return TY_F32; }
+    if cty == CTY_DOUBLE { return TY_F64; }
+    if c_ty_is_ptr(module, c_base, cty) || c_ty_is_func(module, c_base, cty) {
+        return target_usize_type(module);
+    }
+    if c_ty_is_array(module, c_base, cty) {
+        let elem = pg_c_cty_to_dew_ty(module, c_base, module[c_base + cty + CTY_ARR_OFF_ELEM], depth + 1u32);
+        let cnt = module[c_base + cty + CTY_ARR_OFF_COUNT];
+        if elem != 0u32 && cnt > 0u32 && cnt <= 65536u32 {
+            return intern_inline_array(module, elem, cnt);
+        }
+        return 0u32;
+    }
+    if c_ty_is_record(module, c_base, cty) && module[c_base + cty + CTY_REC_OFF_COMPLETE] != 0u32 {
+        let sh = pg_export_c_record_to_dew(module, c_base, 0u64, cty, false, depth + 1u32);
+        if sh != 0u32 { return sh + TY_NOMINAL_BASE; }
+    }
+    0u32
+}
+
+local recursive fn pg_c_cty_to_fe_ty(module: Words, c_base: U32, cty: U32, for_zig: Bool, depth: U32) -> U32 {
+    returns(r => depth < 8u32 || r == 0u32)
+    if depth >= 8u32 || cty == CTY_NONE || cty == CTY_VOID { return 0u32; }
+    if cty == CTY_BOOL { return TY_BOOL; }
+    if cty == CTY_CHAR { return TY_I8; }
+    if cty == CTY_UCHAR { return TY_U8; }
+    if cty == CTY_SHORT { return TY_I16; }
+    if cty == CTY_USHORT { return TY_U16; }
+    if cty == CTY_INT { return TY_I32; }
+    if cty == CTY_UINT { return TY_U32; }
+    if cty == CTY_LONG { return if c_is_lp64(module, c_base) { TY_I64 } else { TY_I32 }; }
+    if cty == CTY_ULONG { return if c_is_lp64(module, c_base) { TY_U64 } else { TY_U32 }; }
+    if cty == CTY_LLONG { return TY_I64; }
+    if cty == CTY_ULLONG { return TY_U64; }
+    if cty == CTY_FLOAT { return TY_F32; }
+    if cty == CTY_DOUBLE { return TY_F64; }
+    if c_ty_is_ptr(module, c_base, cty) {
+        let pt = module[c_base + cty + CTY_PTR_OFF_POINTEE];
+        let inner = if pt == CTY_VOID { TY_U8 } else { pg_c_cty_to_fe_ty(module, c_base, pt, for_zig, depth + 1u32) };
+        let eff_in = if inner != 0u32 { inner } else { TY_U8 };
+        return fe_make_ptr_ty(module, eff_in, 0u32);
+    }
+    if c_ty_is_func(module, c_base, cty) {
+        return fe_make_fnptr_ty(module, 0u32, target_usize_type(module));
+    }
+    if c_ty_is_array(module, c_base, cty) {
+        let elem = pg_c_cty_to_fe_ty(module, c_base, module[c_base + cty + CTY_ARR_OFF_ELEM], for_zig, depth + 1u32);
+        let cnt = module[c_base + cty + CTY_ARR_OFF_COUNT];
+        if elem != 0u32 && cnt > 0u32 && cnt <= 65536u32 {
+            return fe_make_array_ty(module, elem, cnt, 0u32);
+        }
+        return 0u32;
+    }
+    if c_ty_is_record(module, c_base, cty) && module[c_base + cty + CTY_REC_OFF_COMPLETE] != 0u32 {
+        if for_zig {
+            return pg_export_c_record_to_zig(module, c_base, 0u64, cty, false, depth + 1u32);
+        }
+        return pg_export_c_record_to_rs(module, c_base, 0u64, cty, false, depth + 1u32);
+    }
+    0u32
+}
+
+local recursive fn pg_export_c_record_to_dew(
+    module: Words,
+    c_base: U32,
+    name_span: U64,
+    rec: U32,
+    pub_register: Bool,
+    depth: U32
+) -> U32 {
+    if depth >= 8u32 { return 0u32; }
+    let rbase = c_base + rec;
+    if rbase + CTY_REC_WORDS > module.length { return 0u32; }
+    if module[rbase + CTY_REC_OFF_COMPLETE] == 0u32 { return 0u32; }
+    let is_union = module[rbase + CTY_OFF_KIND] == CTY_KIND_UNION;
+    let total_size = module[rbase + CTY_REC_OFF_SIZE];
+    let total_align = module[rbase + CTY_REC_OFF_ALIGN];
+    if total_align == 0u32 { return 0u32; }
+
+    let fields: Array<U32> = [];
+    var f = module[rbase + CTY_REC_OFF_FIELDS_HEAD];
+    var steps = 0u32;
+    while f != 0u32 && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        let fb = c_base + f;
+        if fb + CFLD_WORDS > module.length { return 0u32; }
+        if module[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { return 0u32; }
+        let n0 = module[fb + CFLD_OFF_NAME_START];
+        let n1 = module[fb + CFLD_OFF_NAME_END];
+        if n0 >= n1 { return 0u32; }
+        let fcty = module[fb + CFLD_OFF_CTY];
+        let dty = pg_c_cty_to_dew_ty(module, c_base, fcty, depth + 1u32);
+        if dty == 0u32 { return 0u32; }
+        let fa = c_ty_align(module, c_base, fcty);
+        fields.push(n0);
+        fields.push(n1);
+        fields.push(dty);
+        fields.push(module[fb + CFLD_OFF_BYTE_OFF]);
+        fields.push(if fa == 0u32 { 1u32 } else { fa });
+        fields.push(c_ty_size(module, c_base, fcty));
+        f = module[fb + CFLD_OFF_NEXT];
+    }
+    if fields.length == 0u32 { return 0u32; }
+    let abi_flags = (if is_union { FE_ABI_UNION } else { FE_ABI_C }) |
+        (if pub_register { PG_FLAG_PUB } else { 0u32 });
+    pg_register_dew_struct(module, name_span, abi_flags, u32_pair(total_size, total_align), &fields)
+}
+
+local recursive fn pg_export_c_record_to_rs(
+    module: Words,
+    c_base: U32,
+    name_span: U64,
+    rec: U32,
+    pub_register: Bool,
+    depth: U32
+) -> U32 {
+    if depth >= 8u32 { return 0u32; }
+    let rbase = c_base + rec;
+    if rbase + CTY_REC_WORDS > module.length { return 0u32; }
+    if module[rbase + CTY_REC_OFF_COMPLETE] == 0u32 { return 0u32; }
+    let is_union = module[rbase + CTY_OFF_KIND] == CTY_KIND_UNION;
+    let total_size = module[rbase + CTY_REC_OFF_SIZE];
+    let total_align = module[rbase + CTY_REC_OFF_ALIGN];
+    if total_align == 0u32 { return 0u32; }
+
+    let fields: Array<U32> = [];
+    var f = module[rbase + CTY_REC_OFF_FIELDS_HEAD];
+    var steps = 0u32;
+    while f != 0u32 && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        let fb = c_base + f;
+        if fb + CFLD_WORDS > module.length { return 0u32; }
+        if module[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { return 0u32; }
+        let n0 = module[fb + CFLD_OFF_NAME_START];
+        let n1 = module[fb + CFLD_OFF_NAME_END];
+        if n0 >= n1 { return 0u32; }
+        let fcty = module[fb + CFLD_OFF_CTY];
+        let fty = pg_c_cty_to_fe_ty(module, c_base, fcty, false, depth + 1u32);
+        if fty == 0u32 { return 0u32; }
+        fields.push(n0);
+        fields.push(n1);
+        fields.push(fty);
+        fields.push(module[fb + CFLD_OFF_BYTE_OFF]);
+        f = module[fb + CFLD_OFF_NEXT];
+    }
+    if fields.length == 0u32 { return 0u32; }
+    let abi_flags = (if is_union { FE_ABI_UNION | PG_FLAG_UNION } else { FE_ABI_C }) |
+        (if pub_register { PG_FLAG_PUB } else { 0u32 });
+    pg_register_rs_struct(module, name_span, abi_flags, u32_pair(total_size, total_align), &fields)
+}
+
+local recursive fn pg_export_c_record_to_zig(
+    module: Words,
+    c_base: U32,
+    name_span: U64,
+    rec: U32,
+    pub_register: Bool,
+    depth: U32
+) -> U32 {
+    if depth >= 8u32 { return 0u32; }
+    let rbase = c_base + rec;
+    if rbase + CTY_REC_WORDS > module.length { return 0u32; }
+    if module[rbase + CTY_REC_OFF_COMPLETE] == 0u32 { return 0u32; }
+    let is_union = module[rbase + CTY_OFF_KIND] == CTY_KIND_UNION;
+    let total_size = module[rbase + CTY_REC_OFF_SIZE];
+    let total_align = module[rbase + CTY_REC_OFF_ALIGN];
+    if total_align == 0u32 { return 0u32; }
+
+    let fields: Array<U32> = [];
+    var f = module[rbase + CTY_REC_OFF_FIELDS_HEAD];
+    var steps = 0u32;
+    while f != 0u32 && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        let fb = c_base + f;
+        if fb + CFLD_WORDS > module.length { return 0u32; }
+        if module[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { return 0u32; }
+        let n0 = module[fb + CFLD_OFF_NAME_START];
+        let n1 = module[fb + CFLD_OFF_NAME_END];
+        if n0 >= n1 { return 0u32; }
+        let fcty = module[fb + CFLD_OFF_CTY];
+        let fty = pg_c_cty_to_fe_ty(module, c_base, fcty, true, depth + 1u32);
+        if fty == 0u32 { return 0u32; }
+        fields.push(n0);
+        fields.push(n1);
+        fields.push(fty);
+        fields.push(module[fb + CFLD_OFF_BYTE_OFF]);
+        f = module[fb + CFLD_OFF_NEXT];
+    }
+    if fields.length == 0u32 { return 0u32; }
+    let abi_flags = (if is_union { FE_ABI_UNION | PG_FLAG_UNION } else { FE_ABI_C }) |
+        (if pub_register { PG_FLAG_PUB } else { 0u32 });
+    pg_register_zig_struct(module, name_span, abi_flags, u32_pair(total_size, total_align), &fields)
+}
+
+local fn pg_export_c_record_to_k1(
+    module: Words,
+    c_base: U32,
+    name_span: U64,
+    rec: U32
+) -> Unit {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 { return; }
+    let rbase = c_base + rec;
+    if rbase + CTY_REC_WORDS > module.length { return; }
+    if module[rbase + CTY_OFF_KIND] != CTY_KIND_STRUCT { return; }
+    if module[rbase + CTY_REC_OFF_COMPLETE] == 0u32 { return; }
+    let total_size = module[rbase + CTY_REC_OFF_SIZE];
+    let total_align = module[rbase + CTY_REC_OFF_ALIGN];
+    let k1_fields: Array<U32> = [];
+    var f = module[rbase + CTY_REC_OFF_FIELDS_HEAD];
+    var steps = 0u32;
+    while f != 0u32 && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        let fb = c_base + f;
+        if fb + CFLD_WORDS > module.length { return; }
+        if module[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { return; }
+        let n0 = module[fb + CFLD_OFF_NAME_START];
+        let n1 = module[fb + CFLD_OFF_NAME_END];
+        if n0 >= n1 { return; }
+        let dty = pg_c_cty_to_dew_ty(module, c_base, module[fb + CFLD_OFF_CTY], 0u32);
+        if dty == 0u32 { return; }
+        let kt = pg_dew_ty_to_k1_ty(module, dty, 0u32);
+        if kt == 0u32 { return; }
+        k1_fields.push(n0);
+        k1_fields.push(n1);
+        k1_fields.push(kt);
+        k1_fields.push(module[fb + CFLD_OFF_BYTE_OFF]);
+        f = module[fb + CFLD_OFF_NEXT];
+    }
+    if k1_fields.length == 0u32 { return; }
+    let _ = pg_register_k1_struct(module, name_span, u32_pair(total_size, total_align), &k1_fields);
+}
+
+local fn pg_export_one_c_record(module: Words, c_base: U32, name_span: U64, rec: U32) -> Unit {
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    if ns >= ne || pg_skip_name(ns, ne) { return; }
+    prove ns < ne
+    if !c_ty_is_record(module, c_base, rec) { return; }
+    if module[c_base + rec + CTY_REC_OFF_COMPLETE] == 0u32 { return; }
+    let _ = pg_export_c_record_to_dew(module, c_base, name_span, rec, true, 0u32);
+    if rs_base_of(module) != 0u32 {
+        let _ = pg_export_c_record_to_rs(module, c_base, name_span, rec, true, 0u32);
+    }
+    if zig_base_of(module) != 0u32 {
+        let _ = pg_export_c_record_to_zig(module, c_base, name_span, rec, true, 0u32);
+    }
+    if k1_base_of(module) != 0u32 {
+        pg_export_c_record_to_k1(module, c_base, name_span, rec);
+    }
+}
+
+fn polyglot_export_c_structs(module: Words) -> Unit {
+    let c_base = c_base_of(module);
+    if c_base == 0u32 || c_base + CS_WORDS > module.length { return; }
+    var cur = module[c_base + CS_TAG_HEAD];
+    var steps = 0u32;
+    while cur != 0u32 && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        let abs = c_base + cur;
+        if abs + 7u32 >= module.length { break; }
+        let ns = module[abs];
+        let ne = module[abs + 1u32];
+        let cty = module[abs + 2u32];
+        let depth = module[abs + 3u32];
+        if depth == 0u32 && cty >= CTY_DERIVED_BASE {
+            pg_export_one_c_record(module, c_base, u32_pair(ns, ne), cty);
+        }
+        cur = module[abs + 4u32];
+    }
+    var tcur = module[c_base + CS_TYPEDEF_HEAD];
+    steps = 0u32;
+    while tcur != 0u32 && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        let abs = c_base + tcur;
+        if abs + 7u32 >= module.length { break; }
+        let ns = module[abs];
+        let ne = module[abs + 1u32];
+        let cty = module[abs + 2u32];
+        let depth = module[abs + 3u32];
+        if depth == 0u32 && cty >= CTY_DERIVED_BASE {
+            pg_export_one_c_record(module, c_base, u32_pair(ns, ne), cty);
+        }
+        tcur = module[abs + 4u32];
+    }
+}
+
+// ============================================================================
+// Direction 2: Dew / Lean 4 Structs & ADTs -> Rust, Zig, K1
+// ============================================================================
+
+local fn pg_export_dew_shape(module: Words, shape: U32) -> Unit {
+    if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT { return; }
+    if module[shape + MOD_FN_EFFECTS] != 0u32 { return; }
+    let ns = module[shape + MOD_FN_NAME_START];
+    let ne = module[shape + MOD_FN_NAME_END];
+    if pg_skip_name(ns, ne) { return; }
+
+    let laid = layout_shape(module, shape, 0u32);
+    if laid != 0u32 { return; }
+    let nentry = ensure_native_shape_layout(module, shape, 0u32);
+    if nentry == 0u32 { return; }
+
+    let total_size = module[nentry + 1u32];
+    let total_align = module[nentry + 2u32];
+    let offsets_start = module[nentry + 4u32];
+    let fcount = module[shape + MOD_FN_ARITY];
+    let fbase = module[shape + MOD_FN_CALLS_HEAD];
+    if fcount == 0u32 || offsets_start == 0u32 { return; }
+
+    let repr_mode = shape_repr_mode(module, shape);
+    let abi = pg_abi_from_dew_repr(repr_mode);
+    let is_union = repr_mode == 4u32;
+
+    let rs_fields: Array<U32> = [];
+    let zig_fields: Array<U32> = [];
+    let fk1: Array<U32> = [];
+    var ok_rs = rs_base_of(module) != 0u32;
+    var ok_zig = zig_base_of(module) != 0u32;
+    var ok_k1 = !is_union && k1_base_of(module) != 0u32;
+    var i = 0u32;
+    while i < fcount {
+        invariant i <= fcount
+        decreases fcount - i
+        let a = module[fbase + i * 4u32];
+        let b = module[fbase + i * 4u32 + 1u32];
+        let n0 = if a > b { b } else { a };
+        let n1 = if a > b { a } else { b };
+        let dty = module[fbase + i * 4u32 + 2u32];
+        let bo = module[offsets_start + i * 2u32];
+        if ok_rs {
+            let rft = pg_dew_ty_to_fe_ty_for(module, dty, 0u32);
+            if rft == 0u32 { ok_rs = false; }
+            rs_fields.push(n0);
+            rs_fields.push(n1);
+            rs_fields.push(rft);
+            rs_fields.push(bo);
+        }
+        if ok_zig {
+            let zft = pg_dew_ty_to_fe_ty_for(module, dty, 256u32);
+            if zft == 0u32 { ok_zig = false; }
+            zig_fields.push(n0);
+            zig_fields.push(n1);
+            zig_fields.push(zft);
+            zig_fields.push(bo);
+        }
+        if ok_k1 {
+            let kt = pg_dew_ty_to_k1_ty(module, dty, 0u32);
+            if kt == 0u32 { ok_k1 = false; }
+            fk1.push(n0);
+            fk1.push(n1);
+            fk1.push(kt);
+            fk1.push(bo);
+        }
+        i = i + 1u32;
+    }
+
+    let name_span = u32_pair(ns, ne);
+    let sa = u32_pair(total_size, total_align);
+    let abi_flags = abi | PG_FLAG_PUB | (if is_union { PG_FLAG_UNION } else { 0u32 });
+    if ok_rs {
+        let _ = pg_register_rs_struct(module, name_span, abi_flags, sa, &rs_fields);
+    }
+    if ok_zig {
+        let _ = pg_register_zig_struct(module, name_span, abi_flags, sa, &zig_fields);
+    }
+    if ok_k1 {
+        let _ = pg_register_k1_struct(module, name_span, sa, &fk1);
+    }
+}
+
+// Export a Dew or Lean 4 `MOD_KIND_ENUM` (unit OR payload ADT) to Rust, Zig, and K1.
+local fn pg_export_dew_enum(module: Words, shape: U32) -> Unit {
+    if module[shape + MOD_FN_KIND] != MOD_KIND_ENUM { return; }
+    if module[shape + MOD_FN_EFFECTS] != 0u32 { return; }
+    let ns = module[shape + MOD_FN_NAME_START];
+    let ne = module[shape + MOD_FN_NAME_END];
+    if pg_skip_name(ns, ne) { return; }
+    if is_single_value_enum(module, shape) { return; }
+
+    let laid = layout_shape(module, shape, 0u32);
+    if laid != 0u32 { return; }
+    if is_newtype(module, shape + TY_NOMINAL_BASE) || shape_is_niche_zero(module, shape) { return; }
+
+    let nv = module[shape + MOD_FN_ARITY];
+    if nv == 0u32 || nv > 256u32 { return; }
+    let is_unit = shape_is_unit_enum(module, shape);
+    let repr_mode = shape_repr_mode(module, shape);
+    var abi = pg_abi_from_dew_repr(repr_mode);
+    var tag_ty = TY_U32;
+    var total_size = 4u32;
+    var total_align = 4u32;
+    var pay_off = 0u32;
+
+    if is_unit {
+        let idx_ty = module[shape + MOD_FN_INDEX];
+        tag_ty = if idx_ty != 0u32 { idx_ty } else { TY_U32 };
+        total_size = fe_scalar_byte_size(tag_ty);
+        total_align = total_size;
+    } else {
+        // Default Dew/Lean enums without `#repr(...)` use 4-byte tags (`#repr(C)` layout in memory);
+        // ensure `#repr(C)` is marked on the shape so `emit_typed_mem_read`/`write` can marshal them!
+        if repr_mode == 0u32 {
+            module[shape + MOD_FN_SIG_FLAGS] = module[shape + MOD_FN_SIG_FLAGS] | (1u32 << 1u32);
+            abi = FE_ABI_C;
+        }
+        let nentry = ensure_native_shape_layout(module, shape, 0u32);
+        if nentry == 0u32 { return; }
+        total_size = module[nentry + 1u32];
+        total_align = module[nentry + 2u32];
+        pay_off = module[nentry + 4u32];
+        let exp_tsz = module[nentry + 5u32];
+        let compact = repr_mode == 5u32 || repr_mode == REPR_ZIG || repr_mode == REPR_RUST;
+        let tsz = if exp_tsz == 1u32 || exp_tsz == 2u32 || exp_tsz == 4u32 { exp_tsz }
+            else if compact { k1_enum_tag_size(module, shape) }
+            else { 4u32 };
+        tag_ty = pg_tag_ty_for_size(tsz);
+    }
+
+    let rs_vars: Array<U32> = [];
+    let zig_vars: Array<U32> = [];
+    let k1_vars: Array<U32> = [];
+    var ok_rs = rs_base_of(module) != 0u32;
+    var ok_zig = zig_base_of(module) != 0u32;
+    var ok_k1 = k1_base_of(module) != 0u32;
+    var k1_can_reuse = true;
+
+    var vcur = module[shape + MOD_FN_CALLS_HEAD];
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        if vcur + 6u32 > module.length { return; }
+        let vns = module[vcur];
+        let vne = module[vcur + 1u32];
+        let form = module[vcur + 2u32];
+        let fcnt = module[vcur + 3u32];
+        let tag_val = module[vcur + 5u32];
+        if vns >= vne { return; }
+
+        if fcnt == 0u32 {
+            rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(TY_UNIT); rs_vars.push(tag_val);
+            zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(FETY_VOID); zig_vars.push(tag_val);
+            k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(TY_UNIT); k1_vars.push(tag_val);
+        } else if fcnt == 1u32 && form != 2u32 {
+            let fdty = module[vcur + 6u32 + 2u32];
+            if ok_rs {
+                let rft = pg_dew_ty_to_fe_ty_for(module, fdty, 0u32);
+                if rft == 0u32 { ok_rs = false; }
+                rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(rft); rs_vars.push(tag_val);
+            }
+            if ok_zig {
+                let zft = pg_dew_ty_to_fe_ty_for(module, fdty, 256u32);
+                if zft == 0u32 { ok_zig = false; }
+                zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(zft); zig_vars.push(tag_val);
+            }
+            if ok_k1 {
+                let kt = pg_dew_ty_to_k1_ty(module, fdty, 0u32);
+                if kt == 0u32 { ok_k1 = false; }
+                k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(kt); k1_vars.push(tag_val);
+            }
+        } else {
+            // Multi-field tuple or named variant -> synthesize anonymous inline payload struct per target!
+            k1_can_reuse = false;
+            let rs_pf: Array<U32> = [];
+            let zig_pf: Array<U32> = [];
+            let k1_pf: Array<U32> = [];
+            var voff = 0u32;
+            var val_al = 1u32;
+            var fi = 0u32;
+            while fi < fcnt {
+                invariant fi <= fcnt
+                decreases fcnt - fi
+                let a = module[vcur + 6u32 + fi * 4u32];
+                let b = module[vcur + 6u32 + fi * 4u32 + 1u32];
+                let fn0 = if a > b { b } else { a };
+                let fn1 = if a > b { a } else { b };
+                let fdty = module[vcur + 6u32 + fi * 4u32 + 2u32];
+                let flay = native_type_layout(module, fdty, 0u32);
+                if flay == U64_MAX { ok_rs = false; ok_zig = false; ok_k1 = false; break; }
+                let fsz = u32_low(flay);
+                let fal = u32_high(flay);
+                voff = layout_align_up_checked(voff, fal);
+                if fal > val_al { val_al = fal; }
+                if ok_rs {
+                    let rft = pg_dew_ty_to_fe_ty_for(module, fdty, 0u32);
+                    if rft == 0u32 { ok_rs = false; }
+                    rs_pf.push(fn0); rs_pf.push(fn1); rs_pf.push(rft); rs_pf.push(voff);
+                }
+                if ok_zig {
+                    let zft = pg_dew_ty_to_fe_ty_for(module, fdty, 256u32);
+                    if zft == 0u32 { ok_zig = false; }
+                    zig_pf.push(fn0); zig_pf.push(fn1); zig_pf.push(zft); zig_pf.push(voff);
+                }
+                if ok_k1 {
+                    let kt = pg_dew_ty_to_k1_ty(module, fdty, 0u32);
+                    if kt == 0u32 { ok_k1 = false; }
+                    k1_pf.push(fn0); k1_pf.push(fn1); k1_pf.push(kt); k1_pf.push(voff);
+                }
+                voff = voff + fsz;
+                fi = fi + 1u32;
+            }
+            let vsz = layout_align_up_checked(voff, val_al);
+            let vsa = u32_pair(vsz, val_al);
+            if ok_rs {
+                let rflags = FE_ABI_C | (if form == 1u32 { PG_FLAG_TUPLE_STRUCT } else { 0u32 });
+                let rpt = pg_register_rs_struct(module, 0u64, rflags, vsa, &rs_pf);
+                if rpt == 0u32 { ok_rs = false; }
+                rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(rpt); rs_vars.push(tag_val);
+            }
+            if ok_zig {
+                let zpt = pg_register_zig_struct(module, 0u64, FE_ABI_C, vsa, &zig_pf);
+                if zpt == 0u32 { ok_zig = false; }
+                zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(zpt); zig_vars.push(tag_val);
+            }
+            if ok_k1 {
+                let kpt = pg_register_k1_struct(module, 0u64, vsa, &k1_pf);
+                if kpt == 0u32 { ok_k1 = false; }
+                k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(kpt); k1_vars.push(tag_val);
+            }
+        }
+        vcur = module[vcur + 4u32];
+        vi = vi + 1u32;
+    }
+
+    let name_span = u32_pair(ns, ne);
+    let meta: Array<U32> = [abi, tag_ty, total_size, total_align, pay_off, if is_unit { 1u32 } else { 0u32 }];
+    if ok_rs {
+        let _ = pg_register_rs_enum(module, name_span, &meta, &rs_vars);
+    }
+    if ok_zig {
+        let _ = pg_register_zig_enum(module, name_span, &meta, &zig_vars);
+    }
+    if ok_k1 {
+        let _ = pg_register_k1_enum(module, name_span, &meta, &k1_vars, if k1_can_reuse { shape } else { 0u32 });
+    }
+}
+
+fn polyglot_export_dew_types(module: Words) -> Unit {
+    if rs_base_of(module) == 0u32 && zig_base_of(module) == 0u32 && k1_base_of(module) == 0u32 {
+        return;
+    }
+    let end = module[0];
+    if end <= 2u32 || end > module.length { return; }
+    let nslots = (end - 2u32) / MOD_FN_STRIDE;
+    // Pass 1: structs first so ADT variants carrying struct payloads resolve immediately
+    var si = 0u32;
+    while si < nslots {
+        invariant si <= nslots
+        decreases nslots - si
+        let row = 2u32 + si * MOD_FN_STRIDE;
+        if module[row + MOD_FN_KIND] == MOD_KIND_STRUCT && module[row + MOD_FN_EFFECTS] == 0u32 {
+            pg_export_dew_shape(module, row);
+        }
+        si = si + 1u32;
+    }
+    // Pass 2: ADTs / enums
+    si = 0u32;
+    while si < nslots {
+        invariant si <= nslots
+        decreases nslots - si
+        let row = 2u32 + si * MOD_FN_STRIDE;
+        if module[row + MOD_FN_KIND] == MOD_KIND_ENUM && module[row + MOD_FN_EFFECTS] == 0u32 {
+            pg_export_dew_enum(module, row);
+        }
+        si = si + 1u32;
+    }
+}
+
+// ============================================================================
+// Direction 3: Rust `pub struct` / `pub union` / `pub enum` -> Dew, Lean 4, Zig, K1
+// ============================================================================
+
+local fn pg_export_one_rs_struct(module: Words, abs: U32) -> Unit {
+    let ns = module[abs + RTY_NAME_S];
+    let ne = module[abs + RTY_NAME_E];
+    if pg_skip_name(ns, ne) { return; }
+
+    let foff = module[abs + RTY_FIELDS_OFF];
+    let fcnt = module[abs + RTY_FIELD_COUNT];
+    let total_size = module[abs + RTY_SIZE];
+    let total_align = module[abs + RTY_ALIGN];
+    let abi = module[abs + RTY_ABI_MODE];
+    let is_union = module[abs + RTY_KIND] == RTYK_UNION;
+    if fcnt == 0u32 || foff == 0u32 || total_align == 0u32 { return; }
+
+    let dew_fields: Array<U32> = [];
+    let zig_fields: Array<U32> = [];
+    let fk1: Array<U32> = [];
+
+    var ok_dew = true;
+    var ok_zig = zig_base_of(module) != 0u32;
+    var ok_k1 = !is_union && k1_base_of(module) != 0u32;
+    var i = 0u32;
+    while i < fcnt {
+        invariant i <= fcnt
+        decreases fcnt - i
+        let fb = foff + i * RFLD_STRIDE;
+        if fb + RFLD_STRIDE > module.length { return; }
+        let n0 = module[fb + RFLD_NS];
+        let n1 = module[fb + RFLD_NE];
+        if n0 >= n1 { return; }
+        let ft = module[fb + RFLD_FETY];
+        let bo = module[fb + RFLD_BYTE_OFF];
+        let fa = fe_ty_align(module, ft);
+        let fs = fe_ty_size(module, ft);
+        if ok_zig {
+            let zft = pg_fe_ty_translate(module, ft, true, 0u32);
+            if zft == 0u32 { ok_zig = false; }
+            zig_fields.push(n0); zig_fields.push(n1); zig_fields.push(zft); zig_fields.push(bo);
+        }
+        let dt = pg_fe_ty_to_dew_ty(module, ft, 0u32);
+        if dt == 0u32 { ok_dew = false; }
+        dew_fields.push(n0); dew_fields.push(n1); dew_fields.push(dt);
+        dew_fields.push(bo); dew_fields.push(if fa == 0u32 { 1u32 } else { fa }); dew_fields.push(fs);
+        if ok_k1 {
+            let kt = if dt != 0u32 { pg_dew_ty_to_k1_ty(module, dt, 0u32) } else { 0u32 };
+            if kt == 0u32 { ok_k1 = false; }
+            fk1.push(n0); fk1.push(n1); fk1.push(kt); fk1.push(bo);
+        }
+        i = i + 1u32;
+    }
+    let name_span = u32_pair(ns, ne);
+    let sa = u32_pair(total_size, total_align);
+    let abi_flags = abi | PG_FLAG_PUB | (if is_union { PG_FLAG_UNION } else { 0u32 });
+    if ok_dew {
+        let dshape = pg_register_dew_struct(module, name_span, abi_flags, sa, &dew_fields);
+        if dshape != 0u32 {
+            let rbase_d = rs_base_of(module);
+            let dfm = rs_ty_find_drop_fn(module, module[abs + RTY_FE_TY]);
+            if dfm != 0u32 && rbase_d != 0u32 && rbase_d + dfm + RFN_WORDS <= module.length {
+                let drow = module[rbase_d + dfm + RFN_MOD_ROW];
+                if drow != 0u32 {
+                    let _ = register_impl_entry(module, IMPL_CLASS_DROP, dshape + TY_NOMINAL_BASE, drow);
+                }
+            }
+        }
+    }
+    if ok_zig {
+        let _ = pg_register_zig_struct(module, name_span, abi_flags, sa, &zig_fields);
+    }
+    if ok_k1 {
+        let _ = pg_register_k1_struct(module, name_span, sa, &fk1);
+    }
+}
+
+local fn pg_export_one_rs_enum(module: Words, abs: U32) -> Unit {
+    let ns = module[abs + RTY_NAME_S];
+    let ne = module[abs + RTY_NAME_E];
+    if pg_skip_name(ns, ne) { return; }
+
+    let foff = module[abs + RTY_FIELDS_OFF];
+    let nv = module[abs + RTY_FIELD_COUNT];
+    let total_size = module[abs + RTY_SIZE];
+    let total_align = module[abs + RTY_ALIGN];
+    let tag_ty = module[abs + RTY_TAG_TY];
+    let abi = module[abs + RTY_ABI_MODE];
+    let is_unit = (module[abs + RTY_FLAGS] & RTYF_UNIT_ENUM) != 0u32;
+    if nv == 0u32 || foff == 0u32 || total_align == 0u32 || tag_ty == 0u32 { return; }
+    let pay_off = if is_unit { 0u32 } else { module[foff + RFLD_PAY_OFF] };
+
+    let dew_vars: Array<U32> = [];
+    let dew_vfields: Array<U32> = [];
+    let zig_vars: Array<U32> = [];
+    let k1_vars: Array<U32> = [];
+    var ok_dew = true;
+    var ok_zig = zig_base_of(module) != 0u32;
+    var ok_k1 = k1_base_of(module) != 0u32;
+    var k1_can_reuse = true;
+    let rbase = rs_base_of(module);
+
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        let fb = foff + vi * RFLD_STRIDE;
+        if fb + RFLD_STRIDE > module.length { return; }
+        let vns = module[fb + RFLD_NS];
+        let vne = module[fb + RFLD_NE];
+        let pft = module[fb + RFLD_FETY];
+        let tval = module[fb + RFLD_TAG_VAL];
+        if vns >= vne { return; }
+
+        if pft == TY_UNIT || pft == TY_VOID || pft == FETY_VOID || pft == 0u32 {
+            dew_vars.push(vns); dew_vars.push(vne); dew_vars.push(0u32); dew_vars.push(0u32); dew_vars.push(0u32); dew_vars.push(tval);
+            zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(FETY_VOID); zig_vars.push(tval);
+            k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(TY_UNIT); k1_vars.push(tval);
+        } else {
+            // Check if `pft` is an anonymous Rust tuple/struct payload (multi-field variant)!
+            var is_anon_agg = false;
+            var prm = 0u32;
+            if fe_ty_is_ext(pft) && fe_ty_kind(module, pft) == FETK_MEM_STRUCT {
+                let aux = fe_ty_aux(module, pft);
+                if aux >= rbase && aux + RTY_WORDS <= module.length && module[aux + RTY_FE_TY] == pft &&
+                    module[aux + RTY_NAME_S] >= module[aux + RTY_NAME_E] {
+                    is_anon_agg = true;
+                    prm = aux;
+                }
+            }
+            if is_anon_agg {
+                k1_can_reuse = false;
+                let is_tup = module[prm + RTY_KIND] == RTYK_TUPLE || (module[prm + RTY_FLAGS] & RTYF_TUPLE_STRUCT) != 0u32;
+                let pfo = module[prm + RTY_FIELDS_OFF];
+                let pfc = module[prm + RTY_FIELD_COUNT];
+                let fstart = dew_vfields.length / 3u32;
+                let zpf: Array<U32> = [];
+                let kpf: Array<U32> = [];
+                var fi = 0u32;
+                while fi < pfc {
+                    invariant fi <= pfc
+                    decreases pfc - fi
+                    let pfb = pfo + fi * RFLD_STRIDE;
+                    let fn0 = module[pfb + RFLD_NS];
+                    let fn1 = module[pfb + RFLD_NE];
+                    let fft = module[pfb + RFLD_FETY];
+                    let fbo = module[pfb + RFLD_BYTE_OFF];
+                    let fdt = pg_fe_ty_to_dew_ty(module, fft, 0u32);
+                    if fdt == 0u32 { ok_dew = false; }
+                    dew_vfields.push(fn0); dew_vfields.push(fn1); dew_vfields.push(fdt);
+                    if ok_zig {
+                        let zft = pg_fe_ty_translate(module, fft, true, 0u32);
+                        if zft == 0u32 { ok_zig = false; }
+                        zpf.push(fn0); zpf.push(fn1); zpf.push(zft); zpf.push(fbo);
+                    }
+                    if ok_k1 {
+                        let kt = if fdt != 0u32 { pg_dew_ty_to_k1_ty(module, fdt, 0u32) } else { 0u32 };
+                        if kt == 0u32 { ok_k1 = false; }
+                        kpf.push(fn0); kpf.push(fn1); kpf.push(kt); kpf.push(fbo);
+                    }
+                    fi = fi + 1u32;
+                }
+                let form = if is_tup { 1u32 } else { 2u32 };
+                dew_vars.push(vns); dew_vars.push(vne); dew_vars.push(form); dew_vars.push(pfc); dew_vars.push(fstart); dew_vars.push(tval);
+                let psa = u32_pair(module[prm + RTY_SIZE], module[prm + RTY_ALIGN]);
+                if ok_zig {
+                    let zpt = pg_register_zig_struct(module, 0u64, module[prm + RTY_ABI_MODE], psa, &zpf);
+                    if zpt == 0u32 { ok_zig = false; }
+                    zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(zpt); zig_vars.push(tval);
+                }
+                if ok_k1 {
+                    let kpt = pg_register_k1_struct(module, 0u64, psa, &kpf);
+                    if kpt == 0u32 { ok_k1 = false; }
+                    k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(kpt); k1_vars.push(tval);
+                }
+            } else {
+                let fdt = pg_fe_ty_to_dew_ty(module, pft, 0u32);
+                if fdt == 0u32 { ok_dew = false; }
+                let fstart = dew_vfields.length / 3u32;
+                dew_vfields.push(0u32); dew_vfields.push(0u32); dew_vfields.push(fdt);
+                dew_vars.push(vns); dew_vars.push(vne); dew_vars.push(1u32); dew_vars.push(1u32); dew_vars.push(fstart); dew_vars.push(tval);
+                if ok_zig {
+                    let zft = pg_fe_ty_translate(module, pft, true, 0u32);
+                    if zft == 0u32 { ok_zig = false; }
+                    zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(zft); zig_vars.push(tval);
+                }
+                if ok_k1 {
+                    let kt = if fdt != 0u32 { pg_dew_ty_to_k1_ty(module, fdt, 0u32) } else { 0u32 };
+                    if kt == 0u32 { ok_k1 = false; }
+                    k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(kt); k1_vars.push(tval);
+                }
+            }
+        }
+        vi = vi + 1u32;
+    }
+
+    let name_span = u32_pair(ns, ne);
+    let meta: Array<U32> = [abi, tag_ty, total_size, total_align, pay_off, if is_unit { 1u32 } else { 0u32 }];
+    var dew_sh = 0u32;
+    if ok_dew {
+        dew_sh = pg_register_dew_enum(module, name_span, &meta, &dew_vars, &dew_vfields);
+        if dew_sh != 0u32 {
+            let dfm = rs_ty_find_drop_fn(module, module[abs + RTY_FE_TY]);
+            if dfm != 0u32 && rbase != 0u32 && rbase + dfm + RFN_WORDS <= module.length {
+                let drow = module[rbase + dfm + RFN_MOD_ROW];
+                if drow != 0u32 {
+                    let _ = register_impl_entry(module, IMPL_CLASS_DROP, dew_sh + TY_NOMINAL_BASE, drow);
+                }
+            }
+        }
+    }
+    if ok_zig {
+        let _ = pg_register_zig_enum(module, name_span, &meta, &zig_vars);
+    }
+    if ok_k1 {
+        let _ = pg_register_k1_enum(module, name_span, &meta, &k1_vars, if k1_can_reuse { dew_sh } else { 0u32 });
+    }
+}
+
+fn polyglot_export_rs_types(module: Words) -> Unit {
+    let rbase = rs_base_of(module);
+    if rbase == 0u32 || rbase + RS_WORDS > module.length { return; }
+    // Collect concrete Rust type records (structs/unions first, then enums so struct payloads resolve first)
+    let r_structs: Array<U32> = [];
+    let r_enums: Array<U32> = [];
+    var cur = module[rbase + RS_TYPE_HEAD];
+    var rem = module[rbase + RS_TYPE_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        rem = rem - 1u32;
+        if cur > module.length - rbase { break; }
+        let abs = rbase + cur;
+        if module.length - abs < RTY_WORDS { break; }
+        cur = module[abs + RTY_NEXT];
+
+        let kind = module[abs + RTY_KIND];
+        let flags = module[abs + RTY_FLAGS];
+        if (flags & (RTYF_GENERIC | RTYF_ASSOC_TYPE)) != 0u32 { continue; }
+        if kind == RTYK_STRUCT || kind == RTYK_UNION {
+            if (flags & RTYF_TUPLE_STRUCT) != 0u32 { continue; }
+            r_structs.push(abs);
+        } else if kind == RTYK_ENUM {
+            r_enums.push(abs);
+        }
+    }
+    // Pass 1: structs & unions
+    var i = r_structs.length;
+    while i > 0u32 {
+        invariant i <= r_structs.length
+        decreases i
+        i = i - 1u32;
+        let abs = r_structs[i];
+        if module[abs + RTY_STATE] == 0u32 {
+            let _ = rs_ensure_type_resolved(module, abs);
+        }
+        if module[abs + RTY_STATE] == 2u32 {
+            pg_export_one_rs_struct(module, abs);
+        }
+    }
+    // Pass 2: enums / ADTs
+    i = r_enums.length;
+    while i > 0u32 {
+        invariant i <= r_enums.length
+        decreases i
+        i = i - 1u32;
+        let abs = r_enums[i];
+        if module[abs + RTY_STATE] == 0u32 {
+            let _ = rs_ensure_type_resolved(module, abs);
+        }
+        if module[abs + RTY_STATE] == 2u32 {
+            pg_export_one_rs_enum(module, abs);
+        }
+    }
+}
+
+fn polyglot_pre_export_rs_types(module: Words) -> Unit {
+    let rb = rs_base_of(module);
+    if rb == 0u32 { return; }
+    prove rb != 0u32
+    rs_pre_init_lookup(module);
+    polyglot_export_rs_types(module);
+}
+
+// ============================================================================
+// Direction 4: Zig `struct` / `enum` / `union(enum)` -> Dew, Lean 4, Rust, K1
+// ============================================================================
+
+local fn pg_export_one_zig_struct(module: Words, abs: U32) -> Unit {
+    let ns = module[abs + ZTY_NAME_S];
+    let ne = module[abs + ZTY_NAME_E];
+    if pg_skip_name(ns, ne) { return; }
+
+    let kind = module[abs + ZTY_KIND];
+    let foff = module[abs + ZTY_FIELDS_OFF];
+    let fcnt = module[abs + ZTY_FIELD_COUNT];
+    let total_size = module[abs + ZTY_SIZE];
+    let total_align = module[abs + ZTY_ALIGN];
+    let abi = module[abs + ZTY_ABI_MODE];
+    if fcnt == 0u32 || foff == 0u32 || total_align == 0u32 { return; }
+
+    let dew_fields: Array<U32> = [];
+    let rs_fields: Array<U32> = [];
+    let fk1: Array<U32> = [];
+    var ok_dew = true;
+    var ok_rs = rs_base_of(module) != 0u32;
+    var ok_k1 = kind == ZTYK_STRUCT && k1_base_of(module) != 0u32;
+    var i = 0u32;
+    while i < fcnt {
+        invariant i <= fcnt
+        decreases fcnt - i
+        let fb = foff + i * ZFLD_STRIDE;
+        if fb + ZFLD_STRIDE > module.length { return; }
+        if abi == FE_ABI_ZIG_PACKED && ((module[fb + ZFLD_BIT_WIDTH] & 7u32) != 0u32 || (module[fb + ZFLD_BIT_OFF] & 7u32) != 0u32) {
+            return;
+        }
+        let n0 = module[fb + ZFLD_NS];
+        let n1 = module[fb + ZFLD_NE];
+        if n0 >= n1 { return; }
+        let ft = module[fb + ZFLD_FETY];
+        let bo = module[fb + ZFLD_BYTE_OFF];
+        if ok_rs {
+            let rft = pg_fe_ty_translate(module, ft, false, 0u32);
+            if rft == 0u32 { ok_rs = false; }
+            rs_fields.push(n0); rs_fields.push(n1); rs_fields.push(rft); rs_fields.push(bo);
+        }
+        let dt = pg_fe_ty_to_dew_ty(module, ft, 0u32);
+        if dt == 0u32 { ok_dew = false; }
+        let fa = fe_ty_align(module, ft);
+        dew_fields.push(n0); dew_fields.push(n1); dew_fields.push(dt);
+        dew_fields.push(bo); dew_fields.push(if fa == 0u32 { 1u32 } else { fa }); dew_fields.push(fe_ty_size(module, ft));
+        if ok_k1 {
+            let kt = if dt != 0u32 { pg_dew_ty_to_k1_ty(module, dt, 0u32) } else { 0u32 };
+            if kt == 0u32 { ok_k1 = false; }
+            fk1.push(n0); fk1.push(n1); fk1.push(kt); fk1.push(bo);
+        }
+        i = i + 1u32;
+    }
+    let name_span = u32_pair(ns, ne);
+    let sa = u32_pair(total_size, total_align);
+    let abi_flags = abi | PG_FLAG_PUB | (if kind == ZTYK_UNION { PG_FLAG_UNION } else { 0u32 });
+    if ok_dew {
+        let _ = pg_register_dew_struct(module, name_span, abi_flags, sa, &dew_fields);
+    }
+    if ok_rs {
+        let _ = pg_register_rs_struct(module, name_span, abi_flags, sa, &rs_fields);
+    }
+    if ok_k1 {
+        let _ = pg_register_k1_struct(module, name_span, sa, &fk1);
+    }
+}
+
+local fn pg_export_one_zig_enum(module: Words, abs: U32) -> Unit {
+    let ns = module[abs + ZTY_NAME_S];
+    let ne = module[abs + ZTY_NAME_E];
+    if pg_skip_name(ns, ne) { return; }
+
+    let kind = module[abs + ZTY_KIND];
+    let is_unit = kind == ZTYK_ENUM;
+    let foff = module[abs + ZTY_FIELDS_OFF];
+    let nv = module[abs + ZTY_FIELD_COUNT];
+    let total_size = module[abs + ZTY_SIZE];
+    let total_align = module[abs + ZTY_ALIGN];
+    let abi = module[abs + ZTY_ABI_MODE];
+    let bk = module[abs + ZTY_BACKING_TY];
+    if nv == 0u32 || foff == 0u32 || total_align == 0u32 || bk == 0u32 { return; }
+    let tag_ty = fe_ty_dew(module, bk);
+    if tag_ty == 0u32 || tag_ty == TY_UNIT || tag_ty == TY_VOID { return; }
+    let pay_off = if is_unit { 0u32 } else { module[foff + ZFLD_BYTE_OFF] };
+
+    let dew_vars: Array<U32> = [];
+    let dew_vfields: Array<U32> = [];
+    let rs_vars: Array<U32> = [];
+    let k1_vars: Array<U32> = [];
+    var ok_dew = true;
+    var ok_rs = rs_base_of(module) != 0u32;
+    var ok_k1 = k1_base_of(module) != 0u32;
+    var k1_can_reuse = true;
+    let zbase = zig_base_of(module);
+
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        let fb = foff + vi * ZFLD_STRIDE;
+        if fb + ZFLD_STRIDE > module.length { return; }
+        if module[fb + ZFLD_DEF_S] != 0u32 || module[fb + ZFLD_DEF_E] != 0u32 { return; } // skip >32-bit tags
+        let vns = module[fb + ZFLD_NS];
+        let vne = module[fb + ZFLD_NE];
+        let pft = module[fb + ZFLD_FETY];
+        let tval = module[fb + ZFLD_BIT_OFF];
+        if vns >= vne { return; }
+
+        if is_unit || pft == FETY_VOID || pft == TY_UNIT || pft == TY_VOID || pft == 0u32 {
+            dew_vars.push(vns); dew_vars.push(vne); dew_vars.push(0u32); dew_vars.push(0u32); dew_vars.push(0u32); dew_vars.push(tval);
+            rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(TY_UNIT); rs_vars.push(tval);
+            k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(TY_UNIT); k1_vars.push(tval);
+        } else {
+            // Check if `pft` is an anonymous Zig inline struct payload (`struct { w: i32, h: i32 }`)!
+            var is_anon_agg = false;
+            var pzm = 0u32;
+            if fe_ty_is_ext(pft) && fe_ty_kind(module, pft) == FETK_MEM_STRUCT {
+                let ex = fe_ty_extra(module, pft);
+                if ex >= zbase && ex + ZTY_WORDS <= module.length && module[ex + ZTY_FE_TY] == pft &&
+                    module[ex + ZTY_NAME_S] >= module[ex + ZTY_NAME_E] {
+                    is_anon_agg = true;
+                    pzm = ex;
+                }
+            }
+            if is_anon_agg {
+                k1_can_reuse = false;
+                let pfo = module[pzm + ZTY_FIELDS_OFF];
+                let pfc = module[pzm + ZTY_FIELD_COUNT];
+                let fstart = dew_vfields.length / 3u32;
+                let rpf: Array<U32> = [];
+                let kpf: Array<U32> = [];
+                var fi = 0u32;
+                while fi < pfc {
+                    invariant fi <= pfc
+                    decreases pfc - fi
+                    let pfb = pfo + fi * ZFLD_STRIDE;
+                    let fn0 = module[pfb + ZFLD_NS];
+                    let fn1 = module[pfb + ZFLD_NE];
+                    let fft = module[pfb + ZFLD_FETY];
+                    let fbo = module[pfb + ZFLD_BYTE_OFF];
+                    let fdt = pg_fe_ty_to_dew_ty(module, fft, 0u32);
+                    if fdt == 0u32 { ok_dew = false; }
+                    dew_vfields.push(fn0); dew_vfields.push(fn1); dew_vfields.push(fdt);
+                    if ok_rs {
+                        let rft = pg_fe_ty_translate(module, fft, false, 0u32);
+                        if rft == 0u32 { ok_rs = false; }
+                        rpf.push(fn0); rpf.push(fn1); rpf.push(rft); rpf.push(fbo);
+                    }
+                    if ok_k1 {
+                        let kt = if fdt != 0u32 { pg_dew_ty_to_k1_ty(module, fdt, 0u32) } else { 0u32 };
+                        if kt == 0u32 { ok_k1 = false; }
+                        kpf.push(fn0); kpf.push(fn1); kpf.push(kt); kpf.push(fbo);
+                    }
+                    fi = fi + 1u32;
+                }
+                dew_vars.push(vns); dew_vars.push(vne); dew_vars.push(2u32); dew_vars.push(pfc); dew_vars.push(fstart); dew_vars.push(tval);
+                let psa = u32_pair(module[pzm + ZTY_SIZE], module[pzm + ZTY_ALIGN]);
+                if ok_rs {
+                    let rpt = pg_register_rs_struct(module, 0u64, module[pzm + ZTY_ABI_MODE], psa, &rpf);
+                    if rpt == 0u32 { ok_rs = false; }
+                    rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(rpt); rs_vars.push(tval);
+                }
+                if ok_k1 {
+                    let kpt = pg_register_k1_struct(module, 0u64, psa, &kpf);
+                    if kpt == 0u32 { ok_k1 = false; }
+                    k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(kpt); k1_vars.push(tval);
+                }
+            } else {
+                let fdt = pg_fe_ty_to_dew_ty(module, pft, 0u32);
+                if fdt == 0u32 { ok_dew = false; }
+                let fstart = dew_vfields.length / 3u32;
+                dew_vfields.push(0u32); dew_vfields.push(0u32); dew_vfields.push(fdt);
+                dew_vars.push(vns); dew_vars.push(vne); dew_vars.push(1u32); dew_vars.push(1u32); dew_vars.push(fstart); dew_vars.push(tval);
+                if ok_rs {
+                    let rft = pg_fe_ty_translate(module, pft, false, 0u32);
+                    if rft == 0u32 { ok_rs = false; }
+                    rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(rft); rs_vars.push(tval);
+                }
+                if ok_k1 {
+                    let kt = if fdt != 0u32 { pg_dew_ty_to_k1_ty(module, fdt, 0u32) } else { 0u32 };
+                    if kt == 0u32 { ok_k1 = false; }
+                    k1_vars.push(vns); k1_vars.push(vne); k1_vars.push(kt); k1_vars.push(tval);
+                }
+            }
+        }
+        vi = vi + 1u32;
+    }
+
+    let name_span = u32_pair(ns, ne);
+    let meta: Array<U32> = [abi, tag_ty, total_size, total_align, pay_off, if is_unit { 1u32 } else { 0u32 }];
+    var dew_sh = 0u32;
+    if ok_dew {
+        dew_sh = pg_register_dew_enum(module, name_span, &meta, &dew_vars, &dew_vfields);
+    }
+    if ok_rs {
+        let _ = pg_register_rs_enum(module, name_span, &meta, &rs_vars);
+    }
+    if ok_k1 {
+        let _ = pg_register_k1_enum(module, name_span, &meta, &k1_vars, if k1_can_reuse { dew_sh } else { 0u32 });
+    }
+}
+
+fn polyglot_export_zig_types(module: Words) -> Unit {
+    let zbase = zig_base_of(module);
+    if zbase == 0u32 || zbase + ZS_WORDS > module.length { return; }
+    let z_structs: Array<U32> = [];
+    let z_enums: Array<U32> = [];
+    var cur = module[zbase + ZS_TYPE_HEAD];
+    var rem = module[zbase + ZS_TYPE_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        rem = rem - 1u32;
+        if cur > module.length - zbase { break; }
+        let abs = zbase + cur;
+        if module.length - abs < ZTY_WORDS { break; }
+        cur = module[abs + ZTY_NEXT];
+
+        let kind = module[abs + ZTY_KIND];
+        if kind == ZTYK_STRUCT {
+            z_structs.push(abs);
+        } else if kind == ZTYK_ENUM || kind == ZTYK_UNION {
+            z_enums.push(abs);
+        }
+    }
+    // Pass 1: structs
+    var i = z_structs.length;
+    while i > 0u32 {
+        invariant i <= z_structs.length
+        decreases i
+        i = i - 1u32;
+        let abs = z_structs[i];
+        var st = module[abs + ZTY_STATE];
+        if (st & 3u32) == 0u32 && (st & ZTY_STATE_INVALID) == 0u32 {
+            let saved_diag = module[zbase + ZS_DIAG_KIND];
+            let _ = zig_resolve_struct_layout(module, abs);
+            st = module[abs + ZTY_STATE];
+            if (st & 3u32) != 2u32 && saved_diag == 0u32 {
+                module[zbase + ZS_DIAG_KIND] = 0u32;
+                module[abs + ZTY_STATE] = st & ZTY_STATE_PUB;
+                continue;
+            }
+        }
+        if (st & 3u32) == 2u32 && (st & ZTY_STATE_INVALID) == 0u32 && (st & 128u32) == 0u32 {
+            pg_export_one_zig_struct(module, abs);
+        }
+    }
+    // Pass 2: enums, tagged `union(enum)` ADTs, and untagged `extern union`
+    i = z_enums.length;
+    while i > 0u32 {
+        invariant i <= z_enums.length
+        decreases i
+        i = i - 1u32;
+        let abs = z_enums[i];
+        var st = module[abs + ZTY_STATE];
+        if (st & 3u32) == 0u32 && (st & ZTY_STATE_INVALID) == 0u32 {
+            let saved_diag = module[zbase + ZS_DIAG_KIND];
+            let _ = zig_resolve_enum_or_union(module, abs);
+            st = module[abs + ZTY_STATE];
+            if (st & 3u32) != 2u32 && saved_diag == 0u32 {
+                module[zbase + ZS_DIAG_KIND] = 0u32;
+                module[abs + ZTY_STATE] = st & ZTY_STATE_PUB;
+                continue;
+            }
+        }
+        if (st & 3u32) != 2u32 || (st & ZTY_STATE_INVALID) != 0u32 || (st & 128u32) != 0u32 { continue; }
+        let kind = module[abs + ZTY_KIND];
+        if kind == ZTYK_ENUM || (kind == ZTYK_UNION && module[abs + ZTY_BACKING_TY] != 0u32 && module[abs + ZTY_ABI_MODE] != FE_ABI_ZIG_PACKED) {
+            pg_export_one_zig_enum(module, abs);
+        } else if kind == ZTYK_UNION {
+            pg_export_one_zig_struct(module, abs);
+        }
+    }
+}
+
+fn polyglot_pre_export_zig_types(module: Words) -> Unit {
+    let zb = zig_base_of(module);
+    if zb == 0u32 { return; }
+    prove zb != 0u32
+    zig_pre_init_lookup(module);
+    polyglot_export_zig_types(module);
+}
+
+// ============================================================================
+// Direction 5: K1 `type T = { ... }` & `either` ADTs -> Dew, Lean 4, Rust, Zig
+// ============================================================================
+
+local fn pg_export_one_k1_struct(module: Words, abs: U32) -> Unit {
+    let sh = module[abs + KTYD_ROW];
+    let k1_ty = module[abs + KTYD_K1_TY];
+    let ns = module[abs + KTYD_NAME_S];
+    let ne = module[abs + KTYD_NAME_E];
+    if sh == 0u32 || k1_ty == 0u32 || pg_skip_name(ns, ne) { return; }
+    if sh + MOD_FN_STRIDE > module.length || module[sh + MOD_FN_KIND] != MOD_KIND_STRUCT || module[sh + MOD_FN_STATE] != 2u32 {
+        return;
+    }
+    let total_size = k1_ty_byte_size(module, k1_ty);
+    let total_align = k1_ty_byte_align(module, k1_ty);
+    let fcnt = module[sh + MOD_FN_ARITY];
+    let fbase = module[sh + MOD_FN_CALLS_HEAD];
+    if fcnt == 0u32 || fbase == 0u32 || total_align == 0u32 { return; }
+
+    let dew_fields: Array<U32> = [];
+    let rs_fields: Array<U32> = [];
+    let zig_fields: Array<U32> = [];
+    var ok_dew = true;
+    var ok_rs = rs_base_of(module) != 0u32;
+    var ok_zig = zig_base_of(module) != 0u32;
+    var i = 0u32;
+    while i < fcnt {
+        invariant i <= fcnt
+        decreases fcnt - i
+        let fb = fbase + i * 4u32;
+        if fb + 3u32 >= module.length { return; }
+        let n0 = module[fb];
+        let n1 = module[fb + 1u32];
+        let fkt = module[fb + 2u32];
+        let bo = module[fb + 3u32];
+        if n0 >= n1 { return; }
+        let dt = pg_k1_ty_to_dew_ty(module, fkt);
+        if dt == 0u32 { ok_dew = false; }
+        let fa = k1_ty_byte_align(module, fkt);
+        let fs = k1_ty_byte_size(module, fkt);
+        dew_fields.push(n0); dew_fields.push(n1); dew_fields.push(dt);
+        dew_fields.push(bo); dew_fields.push(if fa == 0u32 { 1u32 } else { fa }); dew_fields.push(fs);
+        if ok_rs {
+            let rft = if dt != 0u32 { pg_dew_ty_to_fe_ty_for(module, dt, 0u32) } else { 0u32 };
+            if rft == 0u32 { ok_rs = false; }
+            rs_fields.push(n0); rs_fields.push(n1); rs_fields.push(rft); rs_fields.push(bo);
+        }
+        if ok_zig {
+            let zft = if dt != 0u32 { pg_dew_ty_to_fe_ty_for(module, dt, 256u32) } else { 0u32 };
+            if zft == 0u32 { ok_zig = false; }
+            zig_fields.push(n0); zig_fields.push(n1); zig_fields.push(zft); zig_fields.push(bo);
+        }
+        i = i + 1u32;
+    }
+    let name_span = u32_pair(ns, ne);
+    let sa = u32_pair(total_size, total_align);
+    let abi_flags = FE_ABI_K1 | PG_FLAG_PUB;
+    if ok_dew {
+        let _ = pg_register_dew_struct(module, name_span, abi_flags, sa, &dew_fields);
+    }
+    if ok_rs {
+        let _ = pg_register_rs_struct(module, name_span, abi_flags, sa, &rs_fields);
+    }
+    if ok_zig {
+        let _ = pg_register_zig_struct(module, name_span, abi_flags, sa, &zig_fields);
+    }
+}
+
+local fn pg_export_one_k1_enum(module: Words, abs: U32) -> Unit {
+    let sh = module[abs + KTYD_ROW];
+    let k1_ty = module[abs + KTYD_K1_TY];
+    let ns = module[abs + KTYD_NAME_S];
+    let ne = module[abs + KTYD_NAME_E];
+    if sh == 0u32 || k1_ty == 0u32 || pg_skip_name(ns, ne) { return; }
+    if sh + MOD_FN_STRIDE > module.length || module[sh + MOD_FN_KIND] != MOD_KIND_ENUM || module[sh + MOD_FN_STATE] != 2u32 {
+        return;
+    }
+    if (module[abs + KTYD_FLAGS] & KTYD_FLAG_NICHE_NULL) != 0u32 { return; }
+    let nv = module[sh + MOD_FN_ARITY];
+    let pk_off = module[abs + KTYD_FIELD_K1TYS];
+    if nv == 0u32 || pk_off == 0u32 || pk_off + nv > module.length { return; }
+
+    let elo: Array<U32> = [1u32, 0u32, 0u32, 1u32, 1u32];
+    k1_enum_mem_layout(module, k1_ty, &elo);
+    let tag_sz = elo[0];
+    let pay_off = elo[1];
+    let total_size = elo[3];
+    let total_align = elo[4];
+    if total_align == 0u32 || (tag_sz != 1u32 && tag_sz != 2u32 && tag_sz != 4u32) { return; }
+    let is_unit = (module[sh + MOD_FN_SIG_FLAGS] & SHAPE_UNIT_ENUM) != 0u32;
+    let tag_ty = if is_unit && module[sh + MOD_FN_INDEX] != 0u32 { module[sh + MOD_FN_INDEX] } else { pg_tag_ty_for_size(tag_sz) };
+
+    // Ensure K1's own `MOD_KIND_ENUM` shape is marked `#repr(k1)` with cached native layout
+    // and published into Dew's symbol table so Dew, Lean 4, and K1 share the exact same shape!
+    if !is_unit {
+        module[sh + MOD_FN_SIG_FLAGS] = (module[sh + MOD_FN_SIG_FLAGS] & (U32_MAX ^ 14u32)) | (5u32 << 1u32) | 131072u32;
+        let cache_entry = module.length;
+        module.push(sh);
+        module.push(total_size);
+        module.push(total_align);
+        module.push(total_size);
+        module.push(pay_off);
+        module.push(tag_sz);
+        put_native_layout_cache(module, sh, cache_entry);
+    }
+    if !pg_dew_has_symbol(module, ns, ne) {
+        register_post_index_pub_symbol(module, sh);
+    }
+
+    let rs_vars: Array<U32> = [];
+    let zig_vars: Array<U32> = [];
+    var ok_rs = rs_base_of(module) != 0u32;
+    var ok_zig = zig_base_of(module) != 0u32;
+
+    var vcur = module[sh + MOD_FN_CALLS_HEAD];
+    var vi = 0u32;
+    while vi < nv {
+        invariant vi <= nv
+        decreases nv - vi
+        if vcur + 6u32 > module.length { return; }
+        let vns = module[vcur];
+        let vne = module[vcur + 1u32];
+        let tval = module[vcur + 5u32];
+        let pkt = module[pk_off + vi];
+        if vns >= vne { return; }
+        if pkt == TY_UNIT || pkt == 0u32 {
+            rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(TY_UNIT); rs_vars.push(tval);
+            zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(FETY_VOID); zig_vars.push(tval);
+        } else {
+            let dt = pg_k1_ty_to_dew_ty(module, pkt);
+            if ok_rs {
+                let rft = if dt != 0u32 { pg_dew_ty_to_fe_ty_for(module, dt, 0u32) } else { 0u32 };
+                if rft == 0u32 { ok_rs = false; }
+                rs_vars.push(vns); rs_vars.push(vne); rs_vars.push(rft); rs_vars.push(tval);
+            }
+            if ok_zig {
+                let zft = if dt != 0u32 { pg_dew_ty_to_fe_ty_for(module, dt, 256u32) } else { 0u32 };
+                if zft == 0u32 { ok_zig = false; }
+                zig_vars.push(vns); zig_vars.push(vne); zig_vars.push(zft); zig_vars.push(tval);
+            }
+        }
+        vcur = module[vcur + 4u32];
+        vi = vi + 1u32;
+    }
+
+    let name_span = u32_pair(ns, ne);
+    let meta: Array<U32> = [FE_ABI_K1, tag_ty, total_size, total_align, pay_off, if is_unit { 1u32 } else { 0u32 }];
+    if ok_rs {
+        let _ = pg_register_rs_enum(module, name_span, &meta, &rs_vars);
+    }
+    if ok_zig {
+        let _ = pg_register_zig_enum(module, name_span, &meta, &zig_vars);
+    }
+}
+
+fn polyglot_export_k1_types(module: Words) -> Unit {
+    let kbase = k1_base_of(module);
+    if kbase == 0u32 || kbase + KS_WORDS > module.length { return; }
+    let k_structs: Array<U32> = [];
+    let k_enums: Array<U32> = [];
+    var cur = module[kbase + KS_TYPE_HEAD];
+    var rem = module[kbase + KS_TYPE_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        rem = rem - 1u32;
+        if cur > module.length - kbase { break; }
+        let abs = kbase + cur;
+        if module.length - abs < KTYD_WORDS { break; }
+        cur = module[abs + KTYD_NEXT];
+        if (module[abs + KTYD_FLAGS] & (KTYD_FLAG_GENERIC | KTYD_FLAG_SYNTH_TYPE)) != 0u32 { continue; }
+        let kd = module[abs + KTYD_KIND];
+        if kd == K1DK_STRUCT { k_structs.push(abs); }
+        else if kd == K1DK_ENUM { k_enums.push(abs); }
+    }
+    var i = k_structs.length;
+    while i > 0u32 {
+        invariant i <= k_structs.length
+        decreases i
+        i = i - 1u32;
+        pg_export_one_k1_struct(module, k_structs[i]);
+    }
+    i = k_enums.length;
+    while i > 0u32 {
+        invariant i <= k_enums.length
+        decreases i
+        i = i - 1u32;
+        pg_export_one_k1_enum(module, k_enums[i]);
+    }
+}
+
+fn polyglot_pre_export_k1_types(module: Words) -> Unit {
+    let kb = k1_base_of(module);
+    if kb == 0u32 { return; }
+    prove kb != 0u32
+    k1_pre_finalize_types(module);
+    polyglot_export_k1_types(module);
+}
+
+// ============================================================================
+// Unit-Enum Function Signature Upgrade (Rust & Zig -> Dew / Lean 4 native typing)
+// ============================================================================
+
+local fn pg_find_dew_unit_enum_for_fe(module: Words, fe_ty: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    if !fe_ty_is_ext(fe_ty) { return 0u32; }
+    let tk = fe_ty_kind(module, fe_ty);
+    if tk != FETK_ENUM_TAG && tk != FETK_ENUM { return 0u32; }
+    let fdew = fe_ty_dew(module, fe_ty);
+    if fdew == target_usize_type(module) || !fe_is_int_dew(fdew) { return 0u32; }
+    let nsp = pg_fe_ty_name_span(module, fe_ty);
+    if nsp == 0u64 { return 0u32; }
+    let row = pg_dew_find_type_row(module, u32_low(nsp), u32_high(nsp));
+    if row == 0u32 || module[row + MOD_FN_KIND] != MOD_KIND_ENUM { return 0u32; }
+    if !shape_is_unit_enum(module, row) { return 0u32; }
+    if module[row + MOD_FN_INDEX] != fdew { return 0u32; }
+    row + TY_NOMINAL_BASE
+}
+
+local fn pg_patch_fn_param_type(module: Words, frow: U32, pidx: U32, new_ty: U32) -> Unit {
+    let ar = module[frow + MOD_FN_ARITY];
+    if pidx >= ar || ar == 0u32 { return; }
+    if module[frow + MOD_FN_FULL_PARAMS] == 0u32 {
+        let poff = module.length;
+        var pi = 0u32;
+        while pi < ar {
+            invariant pi <= ar
+            decreases ar - pi
+            module.push(parameter_type(module, frow, pi));
+            pi = pi + 1u32;
+        }
+        module[frow + MOD_FN_FULL_PARAMS] = poff;
+    }
+    let fp = module[frow + MOD_FN_FULL_PARAMS];
+    if fp + pidx >= module.length { return; }
+    module[fp + pidx] = new_ty;
+    if pidx < 6u32 {
+        let shift = pidx * 3u32;
+        module[frow + MOD_FN_SIG_FLAGS] = (module[frow + MOD_FN_SIG_FLAGS] & (U32_MAX ^ (7u32 << shift))) | (7u32 << shift);
+    }
+}
+
+fn polyglot_patch_rs_unit_enum_sigs(module: Words) -> Unit {
+    let rbase = rs_base_of(module);
+    if rbase == 0u32 || rbase + RS_WORDS > module.length { return; }
+    var cur = module[rbase + RS_FN_HEAD];
+    var rem = module[rbase + RS_FN_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        rem = rem - 1u32;
+        if cur > module.length - rbase { break; }
+        let fm = rbase + cur;
+        if module.length - fm < RFN_WORDS { break; }
+        cur = module[fm + RFN_NEXT];
+        let frow = module[fm + RFN_MOD_ROW];
+        if frow == 0u32 || frow + MOD_FN_STRIDE > module.length { continue; }
+        if (module[fm + RFN_FLAGS] & RFNF_EXTERN_C) != 0u32 && module[fm + RFN_BODY_S] >= module[fm + RFN_BODY_E] { continue; }
+        let fk_r = module[frow + MOD_FN_KIND];
+        if fk_r != MOD_KIND_FN && fk_r != MOD_KIND_PUB { continue; }
+        let rfe = module[fm + RFN_RET_FETY];
+        var rnom = pg_find_dew_unit_enum_for_fe(module, rfe);
+        if rnom == 0u32 && fe_ty_is_ext(rfe) && fe_ty_kind(module, rfe) == FETK_PTR &&
+            (fe_ty_extra(module, rfe) & FE_PTR_FLAG_SMART) != 0u32 &&
+            (fe_ty_extra(module, rfe) & FE_PTR_FLAG_WEAK) == 0u32 {
+            rnom = pg_fe_ty_to_dew_ty(module, rfe, 0u32);
+        }
+        if rnom != 0u32 && module[frow + MOD_FN_RETURN_TYPE] == fe_ty_dew(module, rfe) {
+            module[frow + MOD_FN_RETURN_TYPE] = rnom;
+        }
+        let pmeta = module[fm + RFN_PARAM_META];
+        let uar = module[fm + RFN_USER_ARITY];
+        let pshift = if (module[fm + RFN_FLAGS] & RFNF_SRET) != 0u32 { 1u32 } else { 0u32 };
+        var pi = 0u32;
+        while pi < uar {
+            invariant pi <= uar
+            decreases uar - pi
+            let pb = pmeta + pi * RPM_STRIDE;
+            if pb + RPM_STRIDE > module.length { break; }
+            let pfe = module[pb + RPM_FETY];
+            var pnom = pg_find_dew_unit_enum_for_fe(module, pfe);
+            if pnom == 0u32 && fe_ty_is_ext(pfe) && fe_ty_kind(module, pfe) == FETK_PTR &&
+                (fe_ty_extra(module, pfe) & FE_PTR_FLAG_SMART) != 0u32 &&
+                (fe_ty_extra(module, pfe) & FE_PTR_FLAG_WEAK) == 0u32 {
+                pnom = pg_fe_ty_to_dew_ty(module, pfe, 0u32);
+            }
+            if pnom != 0u32 && pshift + pi < module[frow + MOD_FN_ARITY] &&
+                parameter_type(module, frow, pshift + pi) == fe_ty_dew(module, pfe) {
+                pg_patch_fn_param_type(module, frow, pshift + pi, pnom);
+            }
+            pi = pi + 1u32;
+        }
+    }
+}
+
+fn polyglot_patch_zig_unit_enum_sigs(module: Words) -> Unit {
+    let zbase = zig_base_of(module);
+    if zbase == 0u32 || zbase + ZS_WORDS > module.length { return; }
+    var cur = module[zbase + ZS_FN_HEAD];
+    var rem = module[zbase + ZS_FN_COUNT];
+    while rem > 0u32 && cur != 0u32 {
+        decreases rem
+        rem = rem - 1u32;
+        if cur > module.length - zbase { break; }
+        let fm = zbase + cur;
+        if module.length - fm < ZFN_WORDS { break; }
+        cur = module[fm + ZFN_NEXT];
+        let frow = module[fm + ZFN_MOD_ROW];
+        if frow == 0u32 || frow + MOD_FN_STRIDE > module.length { continue; }
+        if (module[fm + ZFN_FLAGS] & ZFNF_EXTERN) != 0u32 { continue; }
+        let fk_z = module[frow + MOD_FN_KIND];
+        if fk_z != MOD_KIND_FN && fk_z != MOD_KIND_PUB { continue; }
+        let rfe = module[fm + ZFN_RET_FETY];
+        var rnom = pg_find_dew_unit_enum_for_fe(module, rfe);
+        if rnom == 0u32 && fe_ty_is_ext(rfe) && fe_ty_kind(module, rfe) == FETK_PTR &&
+            (fe_ty_extra(module, rfe) & FE_PTR_FLAG_SMART) != 0u32 &&
+            (fe_ty_extra(module, rfe) & FE_PTR_FLAG_WEAK) == 0u32 {
+            rnom = pg_fe_ty_to_dew_ty(module, rfe, 0u32);
+        }
+        if rnom != 0u32 && module[frow + MOD_FN_RETURN_TYPE] == fe_ty_dew(module, rfe) {
+            module[frow + MOD_FN_RETURN_TYPE] = rnom;
+        }
+        let pmeta = module[fm + ZFN_PARAM_META];
+        let uar = module[fm + ZFN_USER_ARITY];
+        let pshift = if (module[fm + ZFN_FLAGS] & (ZFNF_SRET | ZFNF_AGG_PAY_SRET)) != 0u32 { 1u32 } else { 0u32 };
+        var pi = 0u32;
+        while pi < uar {
+            invariant pi <= uar
+            decreases uar - pi
+            let pb = pmeta + pi * ZPM_STRIDE;
+            if pb + ZPM_STRIDE > module.length { break; }
+            let pfe = module[pb + ZPM_FETY];
+            var pnom = pg_find_dew_unit_enum_for_fe(module, pfe);
+            if pnom == 0u32 && fe_ty_is_ext(pfe) && fe_ty_kind(module, pfe) == FETK_PTR &&
+                (fe_ty_extra(module, pfe) & FE_PTR_FLAG_SMART) != 0u32 &&
+                (fe_ty_extra(module, pfe) & FE_PTR_FLAG_WEAK) == 0u32 {
+                pnom = pg_fe_ty_to_dew_ty(module, pfe, 0u32);
+            }
+            if pnom != 0u32 && pshift + pi < module[frow + MOD_FN_ARITY] &&
+                parameter_type(module, frow, pshift + pi) == fe_ty_dew(module, pfe) {
+                pg_patch_fn_param_type(module, frow, pshift + pi, pnom);
+            }
+            pi = pi + 1u32;
+        }
+    }
+}
+
+// ============================================================================
+// Direction 6: Complete Incomplete C `struct Foo` Tags from Dew/Rust/Zig/K1/Lean
+// ============================================================================
+
+local fn pg_complete_c_tag_from_dew_shape(module: Words, c_base: U32, rec: U32, shape: U32) -> Bool {
+    if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT { return false; }
+    let laid = layout_shape(module, shape, 0u32);
+    if laid != 0u32 { return false; }
+    let nentry = ensure_native_shape_layout(module, shape, 0u32);
+    if nentry == 0u32 { return false; }
+    let total_size = module[nentry + 1u32];
+    let total_align = module[nentry + 2u32];
+    let offsets_start = module[nentry + 4u32];
+    let fcount = module[shape + MOD_FN_ARITY];
+    let fbase = module[shape + MOD_FN_CALLS_HEAD];
+    if fcount == 0u32 || offsets_start == 0u32 || total_align == 0u32 { return false; }
+
+    let cfields: Array<U32> = [];
+    var i = 0u32;
+    while i < fcount {
+        invariant i <= fcount
+        decreases fcount - i
+        let a = module[fbase + i * 4u32];
+        let b = module[fbase + i * 4u32 + 1u32];
+        let n0 = if a > b { b } else { a };
+        let n1 = if a > b { a } else { b };
+        let dty = module[fbase + i * 4u32 + 2u32];
+        let cty = pg_dew_ty_to_c_ty(module, c_base, dty, 0u32);
+        if cty == CTY_NONE { return false; }
+        cfields.push(n0);
+        cfields.push(n1);
+        cfields.push(cty);
+        cfields.push(module[offsets_start + i * 2u32]);
+        i = i + 1u32;
+    }
+
+    let rbase = c_base + rec;
+    i = 0u32;
+    while i < fcount {
+        invariant i <= fcount
+        decreases fcount - i
+        let p = i * 4u32;
+        let f_rel = c_record_append_field(module, c_base, rec, u32_pair(cfields[p], cfields[p + 1u32]), cfields[p + 2u32], 0u32);
+        if f_rel != 0u32 {
+            module[c_base + f_rel + CFLD_OFF_BYTE_OFF] = cfields[p + 3u32];
+        }
+        i = i + 1u32;
+    }
+    module[rbase + CTY_REC_OFF_SIZE] = total_size;
+    module[rbase + CTY_REC_OFF_ALIGN] = total_align;
+    module[rbase + CTY_REC_OFF_COMPLETE] = 1u32;
+    true
+}
+
+local fn pg_u32_in_arr(arr: &Array<U32>, val: U32) -> Bool {
+    let n = arr.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if arr[i] == val { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Recompute array size/align recursively if its element type is in `dirty`.
+local recursive fn pg_refresh_c_arr_layout(module: Words, c_base: U32, cty: U32, dirty: &Array<U32>, depth: U32) -> Bool {
+    returns(r => !r || (depth < 16u32 && cty >= CTY_DERIVED_BASE))
+    if depth >= 16u32 || cty < CTY_DERIVED_BASE { return false; }
+    prove depth < 16u32 && cty >= CTY_DERIVED_BASE
+    let abase = c_base + cty;
+    if abase + CTY_ARR_WORDS > module.length { return false; }
+    if module[abase + CTY_OFF_KIND] != CTY_KIND_ARRAY { return pg_u32_in_arr(dirty, cty); }
+    let ety = module[abase + CTY_ARR_OFF_ELEM];
+    if !pg_refresh_c_arr_layout(module, c_base, ety, dirty, depth + 1u32) { return false; }
+    let esz = c_ty_size(module, c_base, ety);
+    let eal = c_ty_align(module, c_base, ety);
+    let cnt = module[abase + CTY_ARR_OFF_COUNT];
+    if cnt != U32_MAX && esz != 0u32 && cnt <= U32_MAX / esz {
+        module[abase + CTY_ARR_OFF_TOTAL] = esz * cnt;
+    }
+    let vol_bit = module[abase + CTY_ARR_OFF_ALIGN_VOL] & U32_SIGN_BIT;
+    module[abase + CTY_ARR_OFF_ALIGN_VOL] = (eal & U32_LOW31_MASK) | vol_bit;
+    true
+}
+
+// Re-layout one C record if any of its fields embeds a newly completed polyglot tag.
+local fn pg_try_relayout_c_rec(module: Words, c_base: U32, rec: U32, completed: &Array<U32>, dirty: &Array<U32>) -> Bool {
+    if rec < CTY_DERIVED_BASE || !c_ty_is_record(module, c_base, rec) { return false; }
+    if pg_u32_in_arr(completed, rec) || pg_u32_in_arr(dirty, rec) { return false; }
+    let rbase = c_base + rec;
+    if rbase + CTY_REC_WORDS > module.length { return false; }
+    if module[rbase + CTY_REC_OFF_COMPLETE] == 0u32 { return false; }
+    var needs = false;
+    var has_bf = false;
+    var f = module[rbase + CTY_REC_OFF_FIELDS_HEAD];
+    var steps = 0u32;
+    while f != 0u32 && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        let fb = c_base + f;
+        if fb + CFLD_WORDS > module.length { break; }
+        if module[fb + CFLD_OFF_BIT_WIDTH] != 0u32 { has_bf = true; }
+        let fty = module[fb + CFLD_OFF_CTY];
+        if pg_u32_in_arr(dirty, fty) || pg_refresh_c_arr_layout(module, c_base, fty, dirty, 0u32) {
+            needs = true;
+        }
+        f = module[fb + CFLD_OFF_NEXT];
+    }
+    if !needs || has_bf { return false; }
+    let old_align = module[rbase + CTY_REC_OFF_ALIGN];
+    f = module[rbase + CTY_REC_OFF_FIELDS_HEAD];
+    steps = 0u32;
+    while f != 0u32 && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        let fb = c_base + f;
+        if fb + CFLD_WORDS > module.length { break; }
+        module[fb + CFLD_OFF_BYTE_OFF] = 0u32;
+        f = module[fb + CFLD_OFF_NEXT];
+    }
+    c_layout_record(module, c_base, rec, old_align);
+    dirty.push(rec);
+    true
+}
+
+fn polyglot_complete_c_tags(module: Words) -> Unit {
+    let c_base = c_base_of(module);
+    if c_base == 0u32 || c_base + CS_WORDS > module.length { return; }
+    let completed: Array<U32> = [];
+    let dirty: Array<U32> = [];
+    var cur = module[c_base + CS_TAG_HEAD];
+    var steps = 0u32;
+    while cur != 0u32 && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        let abs = c_base + cur;
+        if abs + 7u32 >= module.length { break; }
+        let ns = module[abs];
+        let ne = module[abs + 1u32];
+        let cty = module[abs + 2u32];
+        cur = module[abs + 4u32];
+        if cty < CTY_DERIVED_BASE || !c_ty_is_record(module, c_base, cty) { continue; }
+        if module[c_base + cty + CTY_REC_OFF_COMPLETE] != 0u32 { continue; }
+        if pg_skip_name(ns, ne) { continue; }
+        let slot = find_symbol(module, ns, ne);
+        if slot < module.length && module[slot] != 0u32 {
+            let row = module[slot];
+            if module.length >= MOD_FN_STRIDE && row <= module.length - MOD_FN_STRIDE &&
+                module[row + MOD_FN_KIND] == MOD_KIND_STRUCT {
+                if pg_complete_c_tag_from_dew_shape(module, c_base, cty, row) {
+                    completed.push(cty);
+                    dirty.push(cty);
+                }
+            }
+        }
+    }
+    if dirty.length == 0u32 { return; }
+    // Fixed-point re-layout of any C structs/unions that embedded a newly completed tag.
+    var pass = 0u32;
+    while pass < 8u32 {
+        invariant pass <= 8u32
+        decreases 8u32 - pass
+        var changed = false;
+        var tc = module[c_base + CS_TAG_HEAD];
+        var tsteps = 0u32;
+        while tc != 0u32 && tsteps < 4096u32 {
+            invariant tsteps <= 4096u32
+            decreases 4096u32 - tsteps
+            tsteps = tsteps + 1u32;
+            let abs = c_base + tc;
+            if abs + 7u32 >= module.length { break; }
+            let rcty = module[abs + 2u32];
+            tc = module[abs + 4u32];
+            if pg_try_relayout_c_rec(module, c_base, rcty, &completed, &dirty) { changed = true; }
+        }
+        var tdc = module[c_base + CS_TYPEDEF_HEAD];
+        tsteps = 0u32;
+        while tdc != 0u32 && tsteps < 4096u32 {
+            invariant tsteps <= 4096u32
+            decreases 4096u32 - tsteps
+            tsteps = tsteps + 1u32;
+            let abs = c_base + tdc;
+            if abs + 5u32 > module.length { break; }
+            let rcty = module[abs + 2u32];
+            tdc = module[abs + 4u32];
+            if pg_try_relayout_c_rec(module, c_base, rcty, &completed, &dirty) { changed = true; }
+        }
+        if !changed { break; }
+        pass = pass + 1u32;
+    }
+}
