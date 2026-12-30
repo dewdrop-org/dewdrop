@@ -769,14 +769,16 @@ fn el_classify_ds_symbol(strtab: &Array<U8>, off: U32, len: U32) -> U32 {
 //   bit  7 (128):  NEED_BYTES (ds_bytes_*, ds_utf8_*)
 //   bit  8 (256):  NEED_PACKED_WORDS (ds_compiler_*, dewdrop_compiler_*)
 //   bit  9 (512):  NEED_CODE_PUB (dd_code_*, dd_bridge, dd_stub_*)
-//   bit 10 (1024): NEED_MEMORY (memcpy, memmove, memset)
+//   bit 10 (1024): NEED_MEMORY (memcpy, memmove, memset, memcmp, bcmp)
 //   bit 11 (2048): NEED_OS_SYSCALLS (dd_os_*, ddf_*, environ, linux_thread_key)
 //   bit 12 (4096): NEED_UNKNOWN_DD (any unrecognized dd_*, dh_*, ddc_*, dewdrop_*)
 fn el_classify_core_symbol(strtab: &Array<U8>, off: U32, len: U32) -> U32 {
     returns(r => r <= 4096u32)
     if el_slice_eq_str(strtab, off, len, "memcpy") ||
         el_slice_eq_str(strtab, off, len, "memmove") ||
-        el_slice_eq_str(strtab, off, len, "memset") {
+        el_slice_eq_str(strtab, off, len, "memset") ||
+        el_slice_eq_str(strtab, off, len, "memcmp") ||
+        el_slice_eq_str(strtab, off, len, "bcmp") {
         return 1024u32;
     }
     if el_slice_eq_str(strtab, off, len, "environ") ||
@@ -870,7 +872,8 @@ fn el_mark_rela_chunk_refs(
         let r_info = bp_read_u64_le(chunk, j * 24u32 + 8u32);
         let r_type = u32_low(r_info);
         let r_sym = u32_high(r_info);
-        if r_type != 0u32 && !(machine == 243u32 && r_type == 51u32) {
+        if (r_type != 0u32 && !(machine == 243u32 && r_type == 51u32)) ||
+            (r_type == 0u32 && r_sym != 0u32) {
             if r_sym < nsyms {
                 sym_ref[r_sym] = 1u8;
             } else {
@@ -886,12 +889,14 @@ fn el_mark_alloc_rela_refs(
     fd: U32,
     sh_bytes: &Array<U8>,
     meta_pair: U64,
-    machine: U32,
+    mach_symtab: U64,
     alloc_sec: &Array<U8>,
     sym_ref: &Array<U8>
 ) -> Bool {
     let shentsize = u32_low(meta_pair);
     let shnum = u32_high(meta_pair);
+    let machine = u32_low(mach_symtab);
+    let symtab_shndx = u32_high(mach_symtab);
     let nsyms = sym_ref.length;
     let chunk: Array<U8> = [];
     var ok = true;
@@ -901,30 +906,42 @@ fn el_mark_alloc_rela_refs(
         decreases shnum - ri
         let e = ri * shentsize;
         if bp_read_u32_le(sh_bytes, e + 4u32) == 4u32 { // SHT_RELA
+            let r_link = bp_read_u32_le(sh_bytes, e + 40u32);
             let target = bp_read_u32_le(sh_bytes, e + 44u32);
             let r_off = bp_read_u64_le(sh_bytes, e + 24u32);
             let r_sz64 = bp_read_u64_le(sh_bytes, e + 32u32);
-            if target < shnum && target < alloc_sec.length && alloc_sec[target] != 0u8 && r_sz64 > 0u64 {
-                if (r_sz64 % 24u64) != 0u64 || !el_u64_fits_cap(r_sz64, EL_MAX_BUF_BYTES) {
+            if r_sz64 > 0u64 {
+                if target == 0u32 || target >= shnum {
                     ok = false;
-                } else {
-                    let rcnt = u32_low(r_sz64 / 24u64);
-                    var done = 0u32;
-                    while done < rcnt {
-                        invariant done <= rcnt
-                        decreases rcnt - done
-                        let rem = rcnt - done;
-                        let batch = if rem < 512u32 { rem } else { 512u32 };
-                        if !el_pread_exact(fd, r_off + u64_from_u32(done) * 24u64, batch * 24u32, &chunk) {
-                            ok = false;
-                            break;
+                } else if bp_read_u32_le(sh_bytes, target * shentsize + 4u32) == 8u32 {
+                    // Relocations cannot target SHT_NOBITS.
+                    ok = false;
+                } else if target < alloc_sec.length && alloc_sec[target] != 0u8 {
+                    if r_link != symtab_shndx ||
+                        (r_sz64 % 24u64) != 0u64 ||
+                        !el_u64_fits_cap(r_sz64, EL_MAX_BUF_BYTES) ||
+                        r_off > 9223372036854775807u64 ||
+                        r_sz64 > 9223372036854775807u64 - r_off {
+                        ok = false;
+                    } else {
+                        let rcnt = u32_low(r_sz64 / 24u64);
+                        var done = 0u32;
+                        while done < rcnt {
+                            invariant done <= rcnt
+                            decreases rcnt - done
+                            let rem = rcnt - done;
+                            let batch = if rem < 512u32 { rem } else { 512u32 };
+                            if !el_pread_exact(fd, r_off + u64_from_u32(done) * 24u64, batch * 24u32, &chunk) {
+                                ok = false;
+                                break;
+                            }
+                            if !el_mark_rela_chunk_refs(&chunk, batch, machine, nsyms, sym_ref) {
+                                ok = false;
+                            }
+                            let next_done = done + batch;
+                            if next_done <= done || next_done > rcnt { break; }
+                            done = next_done;
                         }
-                        if !el_mark_rela_chunk_refs(&chunk, batch, machine, nsyms, sym_ref) {
-                            ok = false;
-                        }
-                        let next_done = done + batch;
-                        if next_done <= done || next_done > rcnt { break; }
-                        done = next_done;
                     }
                 }
             }
@@ -961,6 +978,7 @@ pub fn el_inspect_object_with_caps(
     var out = 0u32;
     var caps = 0u32;
     let sym_info: Array<U64> = [0u64, 0u64, 0u64];
+    var symtab_shndx = 0u32;
     let alloc_sec: Array<U8> = [];
     var ext_off = 0u64;
     var ext_sz = 0u32;
@@ -1001,9 +1019,10 @@ pub fn el_inspect_object_with_caps(
             caps = caps | 8192u32;
         }
         if sh_type == 2u32 { // SHT_SYMTAB
+            symtab_shndx = i;
             sym_info[0u32] = bp_read_u64_le(&sh_bytes, e + 24u32);
             let sym_sz64 = bp_read_u64_le(&sh_bytes, e + 32u32);
-            if !el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
+            if (sym_sz64 % 24u64) != 0u64 || !el_u64_fits_cap(sym_sz64, EL_MAX_BUF_BYTES) {
                 let _ = rt_fs_close(fd);
                 out_info.push(16u32);
                 out_info.push(8192u32);
@@ -1049,9 +1068,12 @@ pub fn el_inspect_object_with_caps(
         }
 
         // Stream all SHT_RELA sections targeting SHF_ALLOC sections to find actually referenced symbols.
-        if !el_mark_alloc_rela_refs(fd, &sh_bytes, u32_pair(shentsize, shnum), machine, &alloc_sec, &sym_ref) {
+        if !el_mark_alloc_rela_refs(
+            fd, &sh_bytes, u32_pair(shentsize, shnum), u32_pair(machine, symtab_shndx), &alloc_sec, &sym_ref
+        ) {
             caps = caps | 8192u32;
         }
+        let rela_incomplete = (caps & 8192u32) != 0u32;
 
         var saw_spawn = false;
         var saw_join = false;
@@ -1076,13 +1098,13 @@ pub fn el_inspect_object_with_caps(
                         caps = caps | 2u32;
                     }
                 } else if st_shndx == 0u32 {
-                    if el_slice_eq_str(&strtab, st_name, slen, "dd_task_spawn") {
-                        saw_spawn = true;
-                    }
-                    if el_slice_eq_str(&strtab, st_name, slen, "dd_task_join") {
-                        saw_join = true;
-                    }
-                    if sym_ref[si] != 0u8 {
+                    if rela_incomplete || sym_ref[si] != 0u8 {
+                        if el_slice_eq_str(&strtab, st_name, slen, "dd_task_spawn") {
+                            saw_spawn = true;
+                        }
+                        if el_slice_eq_str(&strtab, st_name, slen, "dd_task_join") {
+                            saw_join = true;
+                        }
                         if el_slice_starts_with(&strtab, st_name, slen, "ds_tls_") {
                             out = out | 2u32;
                         }
@@ -1780,6 +1802,11 @@ fn el_scan_headers(
         }
 
         let align_u32 = if sh_align == 0u64 { 1u32 } else { u32_low(sh_align) };
+        var stored_flags = sh_flags;
+        if sh_type == 14u32 || sh_type == 15u32 || sh_type == 16u32 {
+            // SHT_INIT_ARRAY / SHT_FINI_ARRAY / SHT_PREINIT_ARRAY are always GC roots.
+            stored_flags = stored_flags | 2097152u64;
+        }
         sec_tab.push(u32_pair(oi, bucket));
         sec_tab.push(u32_pair(align_u32, 0u32));
         sec_tab.push(u32_pair(sh_name, 0u32));
@@ -1788,7 +1815,7 @@ fn el_scan_headers(
         sec_tab.push(0u64); // rela_off
         sec_tab.push(0u64); // out_vaddr
         sec_tab.push(0u64); // out_file_off
-        sec_tab.push(sh_flags);
+        sec_tab.push(stored_flags);
         si_local = si_local + 1u32;
     }
 
@@ -1807,7 +1834,8 @@ fn el_scan_headers(
             let r_off = bp_read_u64_le(&sh_bytes, e + 24u32);
             let r_sz = bp_read_u64_le(&sh_bytes, e + 32u32);
             if target >= shnum || (r_sz > 0u64 && target == 0u32) || (r_sz % 24u64) != 0u64 ||
-                !el_u64_fits_cap(r_sz, EL_MAX_BUF_BYTES) || r_off > 9223372036854775807u64 {
+                !el_u64_fits_cap(r_sz, EL_MAX_BUF_BYTES) ||
+                r_off > 9223372036854775807u64 || r_sz > 9223372036854775807u64 - r_off {
                 let _ = rt_fs_close(fd);
                 return 1;
             }
@@ -2129,7 +2157,7 @@ fn el_opts_has_gc(opts_packed: &Array<U8>) -> Bool {
         decreases plen - pos
         bp_clear(&item);
         let next = cli_pack_next(opts_packed, pos, &item);
-        if item.length >= 3u32 && item[0u32] == 71u8 && item[1u32] == 58u8 && item[2u32] == 49u8 {
+        if item.length == 3u32 && item[0u32] == 71u8 && item[1u32] == 58u8 && item[2u32] == 49u8 {
             return true;
         }
         if next <= pos || next > plen { break; }
@@ -2151,33 +2179,75 @@ fn el_has_debug_sections(sec_tab: &Array<U64>) -> Bool {
     false
 }
 
+fn el_slice_eq_or_dot_prefix(pool: &Array<U8>, off: U32, len: U32, pfx: String) -> Bool {
+    let total = pool.length;
+    if pfx == null || off >= total || total - off < len { return false; }
+    if el_slice_eq_str(pool, off, len, pfx) { return true; }
+    let plen = pfx.len;
+    if len > plen && el_slice_starts_with(pool, off, len, pfx) {
+        prove off + plen < total
+        return pool[off + plen] == b'.';
+    }
+    false
+}
+
 fn el_is_gc_root_custom_name(pool: &Array<U8>, span: U64) -> Bool {
     let off = u32_low(span);
     let len = u32_high(span);
     if len == 0u32 { return false; }
     prove len >= 1u32;
-    el_slice_starts_with(pool, off, len, ".init_array") ||
-    el_slice_starts_with(pool, off, len, ".fini_array") ||
-    el_slice_starts_with(pool, off, len, ".preinit_array") ||
-    el_slice_starts_with(pool, off, len, ".ctors") ||
-    el_slice_starts_with(pool, off, len, ".dtors")
+    el_slice_eq_or_dot_prefix(pool, off, len, ".init_array") ||
+    el_slice_eq_or_dot_prefix(pool, off, len, ".fini_array") ||
+    el_slice_eq_or_dot_prefix(pool, off, len, ".preinit_array") ||
+    el_slice_eq_or_dot_prefix(pool, off, len, ".ctors") ||
+    el_slice_eq_or_dot_prefix(pool, off, len, ".dtors") ||
+    el_slice_eq_or_dot_prefix(pool, off, len, ".init") ||
+    el_slice_eq_or_dot_prefix(pool, off, len, ".fini")
 }
 
+// Walks every `--defsym` alias hop (`st == 6`) from `start_gi`, marking `sym_live[cur] |= bits`
+// on every node along the chain (cycle-bounded by `nsyms`).
+// Returns the terminal non-alias symbol index, or 4294967295u32 on cycle / OOB.
+fn el_gc_mark_defsym_chain(
+    sym_tab: &Array<U32>,
+    sym_live: &Array<U8>,
+    start_gi: U32,
+    bits: U8
+) -> U32 {
+    let nsyms = sym_tab.length / 12u32;
+    var cur = start_gi;
+    var steps = 0u32;
+    while steps < nsyms {
+        invariant steps <= nsyms
+        decreases nsyms - steps
+        if cur >= nsyms { return 4294967295u32; }
+        sym_live[cur] = sym_live[cur] | bits;
+        if sym_tab[cur * 12u32 + 2u32] != 6u32 { return cur; }
+        cur = sym_tab[cur * 12u32 + 3u32];
+        steps = steps + 1u32;
+    }
+    4294967295u32
+}
+
+// Returns bitmask: bit 0 (1) = marked a section in `cur_oi`, bit 1 (2) = marked a section in another object.
 fn el_gc_mark_custom_sec_for_sym(
     pool: &Array<U8>,
-    off: U32,
-    len: U32,
+    name_span: U64,
+    cur_oi: U32,
     sec_tab: &Array<U64>,
-    sec_live: &Array<U8>
-) -> Bool {
+    sec_live: &Array<U8>,
+    obj_dirty: &Array<U8>
+) -> U32 {
+    let off = u32_low(name_span);
+    let len = u32_high(name_span);
     let m = el_match_start_stop_sym(pool, off, len);
-    if m == 0u64 { return false; }
+    if m == 0u64 { return 0u32; }
     let pfx = u32_high(m);
-    if len <= pfx { return false; }
+    if len <= pfx { return 0u32; }
     let id_off = off + pfx;
     let id_len = len - pfx;
     let nsecs = sec_tab.length / 9u32;
-    var marked = false;
+    var marked = 0u32;
     var si = 0u32;
     while si < nsecs {
         invariant si <= nsecs
@@ -2191,7 +2261,13 @@ fn el_gc_mark_custom_sec_for_sym(
                 if u32_high(id_span) == id_len && el_slices_eq(pool, u32_low(id_span), pool, id_off, id_len) {
                     if sec_live[si] == 0u8 {
                         sec_live[si] = 1u8;
-                        marked = true;
+                        let sec_oi = u32_low(sec_tab[sb]);
+                        if sec_oi == cur_oi {
+                            marked = marked | 1u32;
+                        } else {
+                            obj_dirty[sec_oi] = 1u8;
+                            marked = marked | 2u32;
+                        }
                     }
                 }
             }
@@ -2210,6 +2286,7 @@ struct ElGcState {
     sec_live: &Array<U8>
     sec_scanned: &Array<U8>
     sym_live: &Array<U8>
+    obj_dirty: &Array<U8>
 }
 
 // Scans all newly-live sections of object `oi` once, converging intra-object edges before closing `fd`.
@@ -2316,7 +2393,8 @@ fn el_gc_scan_one_obj(
                             let r_info = bp_read_u64_le(&chunk, j * 24u32 + 8u32);
                             let r_type = u32_low(r_info);
                             let r_sym = u32_high(r_info);
-                            if r_type != 0u32 && !(machine == 243u32 && r_type == 51u32) {
+                            if (r_type != 0u32 && !(machine == 243u32 && r_type == 51u32)) ||
+                                (r_type == 0u32 && r_sym != 0u32) {
                                 if r_sym >= nsyms_obj {
                                     ca_err("dew link", "relocation symbol index out of bounds");
                                     let _ = rt_fs_close(fd);
@@ -2334,7 +2412,6 @@ fn el_gc_scan_one_obj(
                                         if u32_high(g.sec_tab[tsi * 9u32]) != 0u32 && g.sec_live[tsi] == 0u8 {
                                             g.sec_live[tsi] = 1u8;
                                             obj_changed = true;
-                                            any_new = true;
                                         }
                                     }
                                 } else {
@@ -2356,26 +2433,29 @@ fn el_gc_scan_one_obj(
                                             eff_gi = g.sym_tab[gi * 12u32 + 6u32];
                                         }
                                         let strong_bit: U8 = if st_shndx == 0u32 && bind == 1u32 { 2u8 } else { 0u8 };
-                                        g.sym_live[eff_gi] = g.sym_live[eff_gi] | 1u8 | strong_bit;
-                                        let term = el_follow_defsym_alias(g.sym_tab, eff_gi);
+                                        let term = el_gc_mark_defsym_chain(g.sym_tab, g.sym_live, eff_gi, 1u8 | strong_bit);
                                         if term != 4294967295u32 {
-                                            g.sym_live[term] = g.sym_live[term] | 1u8 | strong_bit;
                                             let tb = term * 12u32;
                                             let tst = g.sym_tab[tb + 2u32];
                                             if tst == 2u32 || tst == 3u32 {
                                                 let def_si = g.sym_tab[tb + 3u32];
                                                 if g.sec_live[def_si] == 0u8 {
                                                     g.sec_live[def_si] = 1u8;
-                                                    any_new = true;
-                                                    if u32_low(g.sec_tab[def_si * 9u32]) == oi {
+                                                    let target_oi = u32_low(g.sec_tab[def_si * 9u32]);
+                                                    if target_oi == oi {
                                                         obj_changed = true;
+                                                    } else {
+                                                        g.obj_dirty[target_oi] = 1u8;
+                                                        any_new = true;
                                                     }
                                                 }
                                             } else if tst < 2u32 {
-                                                if el_gc_mark_custom_sec_for_sym(g.pool, g.sym_tab[tb], g.sym_tab[tb + 1u32], g.sec_tab, g.sec_live) {
-                                                    any_new = true;
-                                                    obj_changed = true;
-                                                }
+                                                let cmark = el_gc_mark_custom_sec_for_sym(
+                                                    g.pool, u32_pair(g.sym_tab[tb], g.sym_tab[tb + 1u32]),
+                                                    oi, g.sec_tab, g.sec_live, g.obj_dirty
+                                                );
+                                                if (cmark & 1u32) != 0u32 { obj_changed = true; }
+                                                if (cmark & 2u32) != 0u32 { any_new = true; }
                                             }
                                         }
                                     }
@@ -2422,6 +2502,10 @@ fn el_got_dedup_sorted(ctx: &Array<U64>) -> Unit {
         r = r + 1u32;
     }
     ctx[25u32] = u64_from_u32(w);
+    let new_len = 64u32 + w * 2u32;
+    if new_len < ctx.length {
+        let _ = ctx.truncate(new_len);
+    }
 }
 
 // Streaming dead-section GC (mark live sections from `_start` and retain roots, verify
@@ -2459,26 +2543,34 @@ fn el_gc_sections(
         sym_live.push(0u8);
         gi = gi + 1u32;
     }
+    let obj_dirty: Array<U8> = [];
+    var di = 0u32;
+    while di < n_objs {
+        invariant di <= n_objs
+        decreases n_objs - di
+        obj_dirty.push(0u8);
+        di = di + 1u32;
+    }
 
-    // Seed root 1: entry symbol `_start`
+    // Seed root 1: entry symbol `_start` (marking every hop along any --defsym chain)
     let entry_gi = el_sym_find_str("_start", pool, sym_tab, ht);
     if entry_gi == 4294967295u32 {
         ca_err("dew link", "undefined entry symbol '_start'");
         return false;
     }
-    let entry_term = el_follow_defsym_alias(sym_tab, entry_gi);
+    let entry_term = el_gc_mark_defsym_chain(sym_tab, &sym_live, entry_gi, 1u8);
     if entry_term == 4294967295u32 || sym_tab[entry_term * 12u32 + 2u32] < 2u32 {
         ca_err("dew link", "undefined entry symbol '_start'");
         return false;
     }
-    sym_live[entry_gi] = 1u8;
-    sym_live[entry_term] = 1u8;
     let entry_st = sym_tab[entry_term * 12u32 + 2u32];
     if entry_st == 2u32 || entry_st == 3u32 {
-        sec_live[sym_tab[entry_term * 12u32 + 3u32]] = 1u8;
+        let entry_si = sym_tab[entry_term * 12u32 + 3u32];
+        sec_live[entry_si] = 1u8;
+        obj_dirty[u32_low(sec_tab[entry_si * 9u32])] = 1u8;
     }
 
-    // Seed root 2: bare-metal boot sections, SHF_GNU_RETAIN, and init/fini arrays
+    // Seed root 2: bare-metal boot sections, SHF_GNU_RETAIN / INIT/FINI arrays, and root custom names
     si = 0u32;
     while si < nsecs {
         invariant si <= nsecs
@@ -2489,28 +2581,38 @@ fn el_gc_sections(
             (bkt != 0u32 && (sec_tab[sb + 8u32] & 2097152u64) != 0u64) ||
             (bkt != 0u32 && el_is_gc_root_custom_name(pool, sec_tab[sb + 2u32])) {
             sec_live[si] = 1u8;
+            obj_dirty[u32_low(sec_tab[sb])] = 1u8;
         }
         si = si + 1u32;
     }
 
-    // Fixed-point streaming reachability traversal
+    // Fixed-point streaming reachability traversal (skips untouched objects via `obj_dirty`)
     let path_buf: Array<U8> = [];
+    let paths_len = obj_paths_packed.length;
     var changed = true;
     while changed {
         changed = false;
+        var pos = 0u32;
         var oi = 0u32;
         while oi < n_objs {
             invariant oi <= n_objs
             decreases n_objs - oi
             bp_clear(&path_buf);
-            if !cli_pack_get(obj_paths_packed, oi, &path_buf) { return false; }
-            let gstate = ElGcState::{
-                sec_tab: sec_tab; ctx: ctx; pool: pool; sym_tab: sym_tab;
-                ht: ht; sec_live: &sec_live; sec_scanned: &sec_scanned; sym_live: &sym_live
-            };
-            let rc = el_gc_scan_one_obj(&path_buf, oi, obj_tab, machine, gstate);
-            if rc < 0 { return false; }
-            if rc > 0 { changed = true; }
+            let next_pos = cli_pack_next(obj_paths_packed, pos, &path_buf);
+            if obj_dirty[oi] != 0u8 {
+                obj_dirty[oi] = 0u8;
+                if path_buf.length == 0u32 { return false; }
+                let gstate = ElGcState::{
+                    sec_tab: sec_tab; ctx: ctx; pool: pool; sym_tab: sym_tab;
+                    ht: ht; sec_live: &sec_live; sec_scanned: &sec_scanned;
+                    sym_live: &sym_live; obj_dirty: &obj_dirty
+                };
+                let rc = el_gc_scan_one_obj(&path_buf, oi, obj_tab, machine, gstate);
+                if rc < 0 { return false; }
+                if rc > 0 { changed = true; }
+            }
+            if next_pos <= pos || next_pos > paths_len { break; }
+            pos = next_pos;
             oi = oi + 1u32;
         }
     }
@@ -2589,8 +2691,10 @@ fn el_gc_sections(
         let st = sym_tab[base + 2u32];
         if (st == 2u32 || st == 3u32) && sec_live[sym_tab[base + 3u32]] == 0u8 {
             sym_tab[base + 2u32] = 0u32;
-        } else if (st == 4u32 || st == 6u32) && sym_live[gi] == 0u8 {
+            sym_tab[base + 5u32] = sym_tab[base + 5u32] | 8u32;
+        } else if (st == 0u32 || st == 1u32 || st == 4u32 || st == 6u32) && sym_live[gi] == 0u8 {
             sym_tab[base + 2u32] = 0u32;
+            sym_tab[base + 5u32] = sym_tab[base + 5u32] | 8u32;
         }
         gi = gi + 1u32;
     }
@@ -2621,7 +2725,7 @@ fn el_apply_link_opts(
             if tag == 73u8 { // I:1 -> emit .note.gnu.build-id (SHA-1)
                 if item.length > 2u32 && item[2u32] == 49u8 { ctx[32u32] = 1u64; }
             } else if tag == 71u8 { // G:1 -> dead-section GC
-                if item.length > 2u32 && item[2u32] == 49u8 { ctx[57u32] = ctx[57u32] | 16u64; }
+                if item.length == 3u32 && item[2u32] == 49u8 { ctx[57u32] = ctx[57u32] | 16u64; }
             } else if tag == 77u8 { // M:1 -> bare-metal ELF64 layout mode
                 if item.length > 2u32 && item[2u32] == 49u8 { ctx[57u32] = ctx[57u32] | 1u64; }
             } else if tag == 66u8 { // B:<addr> -> custom --text-base / --image-base
@@ -3062,7 +3166,7 @@ fn el_has_undef_stack_sym(pool: &Array<U8>, sym_tab: &Array<U32>) -> Bool {
         invariant gi <= nsyms
         decreases nsyms - gi
         let base = gi * 12u32;
-        if sym_tab[base + 2u32] < 2u32 {
+        if sym_tab[base + 2u32] < 2u32 && (sym_tab[base + 5u32] & 8u32) == 0u32 {
             let off = sym_tab[base];
             let len = sym_tab[base + 1u32];
             if el_slice_eq_str(pool, off, len, "__stack_top") ||
@@ -3101,7 +3205,7 @@ fn el_synthesize_linker_syms(
         invariant gi <= nsyms
         decreases nsyms - gi
         let base = gi * 12u32;
-        if sym_tab[base + 2u32] < 2u32 {
+        if sym_tab[base + 2u32] < 2u32 && (sym_tab[base + 5u32] & 8u32) == 0u32 {
             let off = sym_tab[base];
             let len = sym_tab[base + 1u32];
             var matched = true;
@@ -5267,9 +5371,6 @@ pub fn el_link_static_elf64(
         oi = oi + 1u32;
     }
 
-    // Unify RO+RW custom sections of the same name and reject incompatible flags/types or __start_/__stop_ collisions.
-    if !el_unify_custom_sections(&sec_tab, &pool) { return 1; }
-
     // Apply --defsym, --wrap, and --build-id rules, then run GC or standard undefined verification.
     if !el_apply_link_opts(opts_packed, &pool, &sym_tab, &ht, &ctx) { return 1; }
     let do_gc = (ctx[57u32] & 16u64) != 0u64 && !el_has_debug_sections(&sec_tab);
@@ -5303,6 +5404,8 @@ pub fn el_link_static_elf64(
         }
         if !el_check_undefined(machine, &pool, &sym_tab, &sec_tab) { return 1; }
     }
+    // Unify RO+RW custom sections of the same name after GC so dead sections do not collide or promote live ones.
+    if !el_unify_custom_sections(&sec_tab, &pool) { return 1; }
     el_got_sort(&ctx);
     el_got_dedup_sorted(&ctx);
 
