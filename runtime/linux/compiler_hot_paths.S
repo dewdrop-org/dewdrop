@@ -364,6 +364,8 @@ fast_entry ds_compiler_unalias
     mov 20(%r8,%rax,4), %edx
     test %edx, %edx
     jns .Luna_done
+    cmp $0xc0000000, %edx
+    jae .Luna_done
     mov 24(%r8,%rax,4), %r9d
     sub $32, %r9d
     cmp $16, %r9d
@@ -3426,6 +3428,8 @@ fast_entry ds_compiler_unalias_item
     mov 20(%r8,%r9), %edx
     test %edx, %edx
     jns .Lunai_done
+    cmp $0xc0000000, %edx
+    jae .Lunai_done
     mov 28(%r8,%r9), %r10d
     sub $32, %r10d
     cmp $16, %r10d

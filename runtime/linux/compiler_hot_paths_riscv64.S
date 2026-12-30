@@ -257,6 +257,8 @@ fast_entry ds_compiler_unalias
     bgeu t6, t1, .Lslow_ds_compiler_unalias
     lw t5, 20(t4)           /* signed 32-bit; negative means folded alias */
     bgez t5, .Luna_done
+    slli t6, t5, 33         /* bit 30 -> sign bit; 0xC0000000+ is HOME_CALL_XMM_TAG */
+    bltz t6, .Luna_done
     lwu t6, 24(t4)
     addi t6, t6, -32
     li a3, 16
