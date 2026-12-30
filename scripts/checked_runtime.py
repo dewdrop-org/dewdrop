@@ -355,6 +355,20 @@ def diagnostic_records():
     return strings((f"trap: {reason}\n" for reason in reasons), STORAGE_SIZES["diag_record_bytes"])
 
 
+def wasm_diagnostic_records():
+    reasons = (CHECKED / "messages.txt").read_text(encoding="ascii").splitlines()
+    offset = len(reasons) * 2
+    header = bytearray()
+    payload = bytearray()
+    for reason in reasons:
+        encoded = f"trap: {reason}\n".encode("ascii")
+        header.extend(offset.to_bytes(2, "little"))
+        payload.extend(encoded)
+        payload.append(0)
+        offset += len(encoded) + 1
+    return bytes(header + payload)
+
+
 def compiler_records():
     records = [text.encode("ascii") for text in json.loads((DRIVER / "text.json").read_text(encoding="ascii"))]
     offset = len(records) * 4
@@ -434,7 +448,7 @@ def wasm_storage(work, compiler_host=False, debug_fault=None, *, js_host=False):
         returns = " (result i32)" if result else ""
         imports.append(f'  (import "host" "{name}" (func ${name}{params}{returns}))')
         exports.append(f'  (export "{name}" (func ${name}))')
-    messages = diagnostic_records()
+    messages = wasm_diagnostic_records()
     if len(messages) > STORAGE_SIZES["wasm_diag_max_bytes"]:
         raise ValueError("checked diagnostics do not fit in the runtime static page")
     def init(position, data):
