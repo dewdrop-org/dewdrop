@@ -66,6 +66,7 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 - **Linux x86-64 (AMD Ryzen 7 8845HS):** [`RESULTS.md`](RESULTS.md)
 - **macOS ARM64 (Apple M1 MacBook Air):** [`RESULTS_MACOS_AARCH64.md`](RESULTS_MACOS_AARCH64.md)
 - **Linux RISC-V 64 (StarFive VisionFive 2 JH7110):** [`RESULTS_RISCV64.md`](RESULTS_RISCV64.md)
+- **Large-Scale Lean 4 Corpora (`FLT`, `lean-openssl`, `lean-bench` on `slean 1.29.0` vs Lean 4 + `dew lean` diagnostics):** [`slean_corpus/RESULTS.md`](slean_corpus/RESULTS.md)
 
 ## Running
 

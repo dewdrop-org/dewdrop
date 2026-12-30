@@ -240,6 +240,19 @@ local fn lr_skip_ws_and_comments(src: &Array<U8>, start: U32) -> U32 {
     p
 }
 
+local fn lr_skip_hspace(src: &Array<U8>, start: U32) -> U32 {
+    returns(r => r <= src.length)
+    let n = src.length;
+    if start >= n { return n; }
+    var i = start;
+    while i < n && lr_is_hspace(src[i]) {
+        invariant i <= n
+        decreases n - i
+        i = i + 1u32;
+    }
+    i
+}
+
 // Scans leading `import Module.Path` statements in `src`, appending each dotted
 // module name followed by a NUL byte into `out_modules`. Returns the number of
 // imports found.
@@ -263,8 +276,12 @@ pub fn lean_scan_file_imports(src: &Array<U8>, out_modules: &Array<U8>) -> U32 {
             cur = cur + 1u32;
         }
         let kw_len = cur - kw_start;
-        // Optional `prelude` header keyword before `import` lines.
-        if lr_slice_eq_str(src, kw_start, kw_len, "prelude") {
+        // Optional Lean 4 header/modifier keywords (`prelude`, `module`, `public`, `meta`)
+        // before `import` lines.
+        if lr_slice_eq_str(src, kw_start, kw_len, "prelude") ||
+            lr_slice_eq_str(src, kw_start, kw_len, "module") ||
+            lr_slice_eq_str(src, kw_start, kw_len, "public") ||
+            lr_slice_eq_str(src, kw_start, kw_len, "meta") {
             if cur <= old_p || cur > n { break; }
             p = cur;
             continue;
@@ -274,7 +291,7 @@ pub fn lean_scan_file_imports(src: &Array<U8>, out_modules: &Array<U8>) -> U32 {
         }
         if cur >= n { break; }
 
-        // Require horizontal whitespace before module name.
+        // Require horizontal whitespace before module name (or optional `all` modifier).
         var saw_sep = false;
         while cur < n && lr_is_hspace(src[cur]) {
             invariant cur <= n
@@ -285,6 +302,13 @@ pub fn lean_scan_file_imports(src: &Array<U8>, out_modules: &Array<U8>) -> U32 {
         if !saw_sep || cur >= n || !lr_is_ident_start(src[cur]) {
             break;
         }
+
+        // Lean 4.35+ supports `import all Module.Path`; skip optional `all` modifier.
+        if cur < n && n - cur >= 4u32 && lr_slice_eq_str(src, cur, 3u32, "all") && lr_is_hspace(src[cur + 3u32]) {
+            cur = lr_skip_hspace(src, cur + 3u32);
+        }
+        if cur >= n { break; }
+        if !lr_is_ident_start(src[cur]) { break; }
 
         // Parse dotted module path `Seg1.Seg2.Seg3`.
         let mod_start = cur;
@@ -642,6 +666,14 @@ local fn lr_scan_quoted_field(
                     invariant c <= n
                     decreases n - c
                     c = c + 1u32;
+                }
+                if c < n && buf[c] == b'[' {
+                    c = c + 1u32;
+                    while c < n && lr_is_space(buf[c]) {
+                        invariant c <= n
+                        decreases n - c
+                        c = c + 1u32;
+                    }
                 }
                 if c < n && buf[c] == b'"' {
                     c = c + 1u32;
@@ -1134,6 +1166,47 @@ pub fn lean_olean_write(
     Files::write_path(&opath, &raw)
 }
 
+local fn lr_try_lake_mod(proj_dir: &Array<U8>, sdir: &Array<U8>, mod_raw: &Array<U8>, out_entry: &Array<U8>) -> Bool {
+    if mod_raw.length == 0u32 { return false; }
+    // Strip trailing `.*` glob suffix if present (e.g. `globs = ["FLTTest.*"]`).
+    let mlen = mod_raw.length;
+    var eff_len = mlen;
+    if mlen >= 2u32 && mod_raw[mlen - 2u32] == b'.' && mod_raw[mlen - 1u32] == b'*' {
+        eff_len = mlen - 2u32;
+    }
+    if eff_len == 0u32 || eff_len > mlen { return false; }
+    prove eff_len > 0u32;
+    let mod_clean: Array<U8> = [];
+    lr_append_slice(&mod_clean, mod_raw, 0u32, eff_len);
+    let rel: Array<U8> = [];
+    if !lean_module_to_rel_path(&mod_clean, &rel) { return false; }
+    let cand: Array<U8> = [];
+    if sdir.length > 0u32 {
+        let base: Array<U8> = [];
+        let _ = Path::join(proj_dir, sdir, &base);
+        let _ = Path::join(&base, &rel, &cand);
+        if lr_is_regular_file(&cand) {
+            let _ = Path::normalize(&cand, out_entry);
+            return true;
+        }
+        return false;
+    }
+    let src_dir: Array<U8> = [];
+    let _ = Path::join_str(proj_dir, "src", &src_dir);
+    let _ = Path::join(&src_dir, &rel, &cand);
+    if lr_is_regular_file(&cand) {
+        let _ = Path::normalize(&cand, out_entry);
+        return true;
+    }
+    bytes_buf_clear(&cand);
+    let _ = Path::join(proj_dir, &rel, &cand);
+    if lr_is_regular_file(&cand) {
+        let _ = Path::normalize(&cand, out_entry);
+        return true;
+    }
+    false
+}
+
 // Discover the executable/library root `.lean` file for a Lake project directory.
 pub fn lean_discover_lake_entry(proj_dir: &Array<U8>, out_entry: &Array<U8>) -> Bool {
     bytes_buf_clear(out_entry);
@@ -1147,37 +1220,25 @@ pub fn lean_discover_lake_entry(proj_dir: &Array<U8>, out_entry: &Array<U8>) -> 
     let have_cfg = (lr_is_regular_file(&lake_toml) && Files::read_path(&lake_toml, &src, 262144u32)) ||
         (lr_is_regular_file(&lake_lean) && Files::read_path(&lake_lean, &src, 262144u32));
     let sdir: Array<U8> = [];
-    let rmod: Array<U8> = [];
+    let cand_mod: Array<U8> = [];
     if have_cfg {
         let _ = lr_scan_quoted_field(&src, 0u32, "srcDir", &sdir);
-        let _ = lr_scan_quoted_field(&src, 0u32, "root", &rmod);
-    }
-    if rmod.length == 0u32 { lr_append_str(&rmod, "Main"); }
-    let rel: Array<U8> = [];
-    if !lean_module_to_rel_path(&rmod, &rel) { return false; }
-    let base: Array<U8> = [];
-    if sdir.length > 0u32 {
-        let _ = Path::join(proj_dir, &sdir, &base);
-    } else {
-        let _ = Path::join_str(proj_dir, "src", &base);
-        if !lr_is_regular_file(&base) {
-            let try_src: Array<U8> = [];
-            let _ = Path::join(&base, &rel, &try_src);
-            if lr_is_regular_file(&try_src) {
-                let _ = Path::normalize(&try_src, out_entry);
-                return true;
-            }
-            bytes_buf_clear(&base);
-            lr_append_slice(&base, proj_dir, 0u32, proj_dir.length);
+        if lr_scan_quoted_field(&src, 0u32, "root", &cand_mod) != 0u32 {
+            if lr_try_lake_mod(proj_dir, &sdir, &cand_mod, out_entry) { return true; }
+        }
+        if lr_scan_quoted_field(&src, 0u32, "defaultTargets", &cand_mod) != 0u32 {
+            if lr_try_lake_mod(proj_dir, &sdir, &cand_mod, out_entry) { return true; }
+        }
+        if lr_scan_quoted_field(&src, 0u32, "globs", &cand_mod) != 0u32 {
+            if lr_try_lake_mod(proj_dir, &sdir, &cand_mod, out_entry) { return true; }
+        }
+        if lr_scan_quoted_field(&src, 0u32, "name", &cand_mod) != 0u32 {
+            if lr_try_lake_mod(proj_dir, &sdir, &cand_mod, out_entry) { return true; }
         }
     }
-    let cand: Array<U8> = [];
-    let _ = Path::join(&base, &rel, &cand);
-    if lr_is_regular_file(&cand) {
-        let _ = Path::normalize(&cand, out_entry);
-        return true;
-    }
-    false
+    bytes_buf_clear(&cand_mod);
+    lr_append_str(&cand_mod, "Main");
+    lr_try_lake_mod(proj_dir, &sdir, &cand_mod, out_entry)
 }
 
 pub fn lean_dewolean_write(cache_dir: &Array<U8>, key_hash: U64) -> Bool {

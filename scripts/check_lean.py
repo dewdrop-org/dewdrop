@@ -82,6 +82,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp24_wave10_exec_runtime.lean", 0),
     ("fixtures/lean/cp25_wave11_meta_tactics.lean", 0),
     ("fixtures/lean/cp26_wave13_metam_expr_multiidx.lean", None),
+    ("fixtures/lean/cp27_module_public.lean", None),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 

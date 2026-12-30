@@ -1,0 +1,1319 @@
+// Suite 14: Halide Image Pipelines & 2D Stencils
+// 1. bilateral_grid (256x256 u8 -> 34x34x17 3D grid: f64 generic blur vs u32 branchless blur + fused fixed-point slice)
+// 2. camera_pipe    (384x384 Bayer raw -> 370x370 sharpened RGB: full-frame multi-stage vs L1 rolling-row fused pipeline)
+// 3. nl_means       (96x96 dyadic f64, 7x7 search x 7x7 patch: O(R) clamped vs padded L1 sliding-window + prefix sum)
+// 4. jacobi_2d      (256x256 f64 x 30 steps: full-grid ping-pong vs 2-step L1 wavefront fusion)
+
+// ============================================================================
+// 1. Bilateral Grid (256x256 image, cell=8, levels=16, depth=17, width=34)
+// ============================================================================
+let BG_N = 256
+let BG_CELL = 8
+let BG_LEVELS = 16
+let BG_DEPTH = 17
+let BG_W = 34
+let BG_CELLS = 19652
+
+var g_bg_image: Ptr<u8> = Ptr<u8>.zero()
+var g_bg_s0: Ptr<u32> = Ptr<u32>.zero()
+var g_bg_s1: Ptr<u32> = Ptr<u32>.zero()
+var g_bg_c0: Ptr<u32> = Ptr<u32>.zero()
+var g_bg_c1: Ptr<u32> = Ptr<u32>.zero()
+
+fn bgInit() {
+    unsafe {
+        g_bg_image = Ptr<u8>.alloc(BG_N * BG_N)
+        g_bg_s0 = Ptr<u32>.alloc(BG_CELLS + 8)
+        g_bg_s1 = Ptr<u32>.alloc(BG_CELLS + 8)
+        g_bg_c0 = Ptr<u32>.alloc(BG_CELLS + 8)
+        g_bg_c1 = Ptr<u32>.alloc(BG_CELLS + 8)
+
+        var seed: u64 = 42.toU64()
+        var y = 0
+        while y < BG_N {
+            var x = 0
+            while x < BG_N {
+                let square = (((x / 32) + (y / 32)) % 2) * 128
+                let noise = (splitmix64Next(seed.addr()) >> 59).toInt()
+                var value = ((x + y) * 96) / BG_N + square + noise - 16
+                if value < 0 {
+                    value = 0
+                }
+                if value > 255 {
+                    value = 255
+                }
+                g_bg_image.offset(y * BG_N + x).write(value.toU8())
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+fn bgBlurIdi(from: Ptr<float>, to: Ptr<float>, cells: int, stride: int, extent: int, weights: Ptr<float>) {
+    unsafe {
+        var i = 0
+        while i < cells {
+            let at = (i / stride) % extent
+            var sum = 0.0
+            var k = -2
+            while k <= 2 {
+                let pos = at + k
+                if pos >= 0 && pos < extent {
+                    sum = sum + weights.offset(k + 2).read() * from.offset(i + k * stride).read()
+                }
+                k = k + 1
+            }
+            to.offset(i).write(sum)
+            i = i + 1
+        }
+    }
+}
+
+fn bgBlurGridIdi(grid: Ptr<float>, blurred: Ptr<float>, weights: Ptr<float>) {
+    bgBlurIdi(grid, blurred, BG_CELLS, 1, BG_DEPTH, weights)
+    bgBlurIdi(blurred, grid, BG_CELLS, BG_DEPTH, BG_W, weights)
+    bgBlurIdi(grid, blurred, BG_CELLS, BG_DEPTH * BG_W, BG_W, weights)
+}
+
+fn bgLerp(a: float, b: float, t: float) -> float {
+    return a + (b - a) * t
+}
+
+fn bgSampleIdi(grid: Ptr<float>, x: int, y: int, k: int) -> float {
+    var out = 0.0
+    unsafe {
+        var i = ((y / BG_CELL) * BG_W + (x / BG_CELL)) * BG_DEPTH + (k / BG_LEVELS)
+        let across = BG_DEPTH
+        let down = BG_W * BG_DEPTH
+        let tx = (x % BG_CELL).toFloat() / BG_CELL.toFloat()
+        let ty = (y % BG_CELL).toFloat() / BG_CELL.toFloat()
+        let tz = (k % BG_LEVELS).toFloat() / BG_LEVELS.toFloat()
+        let low = bgLerp(
+            bgLerp(grid.offset(i).read(), grid.offset(i + across).read(), tx),
+            bgLerp(grid.offset(i + down).read(), grid.offset(i + down + across).read(), tx),
+            ty
+        )
+        i = i + 1
+        let high = bgLerp(
+            bgLerp(grid.offset(i).read(), grid.offset(i + across).read(), tx),
+            bgLerp(grid.offset(i + down).read(), grid.offset(i + down + across).read(), tx),
+            ty
+        )
+        out = bgLerp(low, high, tz)
+    }
+    return out
+}
+
+fn benchBilateralGridIdiomatic() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let sums = Ptr<float>.alloc(BG_CELLS)
+        let counts = Ptr<float>.alloc(BG_CELLS)
+        let blurredSums = Ptr<float>.alloc(BG_CELLS)
+        let blurredCounts = Ptr<float>.alloc(BG_CELLS)
+        let weights = Ptr<float>.alloc(5)
+        weights.offset(0).write(1.0)
+        weights.offset(1).write(4.0)
+        weights.offset(2).write(6.0)
+        weights.offset(3).write(4.0)
+        weights.offset(4).write(1.0)
+
+        var zi = 0
+        while zi < BG_CELLS {
+            sums.offset(zi).write(0.0)
+            counts.offset(zi).write(0.0)
+            zi = zi + 1
+        }
+
+        var y = 0
+        while y < BG_N {
+            var x = 0
+            while x < BG_N {
+                let k = g_bg_image.offset(y * BG_N + x).read().toInt()
+                let idx = (((y + 4) / BG_CELL) * BG_W + ((x + 4) / BG_CELL)) * BG_DEPTH + ((k + 8) / BG_LEVELS)
+                sums.offset(idx).write(sums.offset(idx).read() + k.toFloat())
+                counts.offset(idx).write(counts.offset(idx).read() + 1.0)
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        bgBlurGridIdi(sums, blurredSums, weights)
+        bgBlurGridIdi(counts, blurredCounts, weights)
+
+        var total: u64 = 0
+        var change: u64 = 0
+        y = 0
+        while y < BG_N {
+            var x = 0
+            while x < BG_N {
+                let k = g_bg_image.offset(y * BG_N + x).read().toInt()
+                let smoothed = bgSampleIdi(blurredSums, x, y, k) / bgSampleIdi(blurredCounts, x, y, k)
+                let rounded = (smoothed + 0.5).toInt()
+                total = total + rounded.toU64()
+                var diff = rounded - k
+                if diff < 0 {
+                    diff = 0 - diff
+                }
+                change = change + diff.toU64()
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        sums.free()
+        counts.free()
+        blurredSums.free()
+        blurredCounts.free()
+        weights.free()
+        result = (total << 32) ^ change
+    }
+    return result
+}
+
+fn bgBlurU32Opt(grid: Ptr<u32>, tmp: Ptr<u32>) {
+    unsafe {
+        // Pass 1: Z axis (stride 1, extent 17)
+        let nXy = BG_W * BG_W
+        var xy = 0
+        while xy < nXy {
+            let s = grid.offset(xy * BG_DEPTH)
+            let d = tmp.offset(xy * BG_DEPTH)
+            d.offset(0).write(6.toU32() * s.offset(0).read() + 4.toU32() * s.offset(1).read() + s.offset(2).read())
+            d.offset(1).write(4.toU32() * s.offset(0).read() + 6.toU32() * s.offset(1).read() + 4.toU32() * s.offset(2).read() + s.offset(3).read())
+            var z = 2
+            while z < BG_DEPTH - 2 {
+                let v = s.offset(z - 2).read() + 4.toU32() * (s.offset(z - 1).read() + s.offset(z + 1).read()) + 6.toU32() * s.offset(z).read() + s.offset(z + 2).read()
+                d.offset(z).write(v)
+                z = z + 1
+            }
+            d.offset(BG_DEPTH - 2).write(s.offset(BG_DEPTH - 4).read() + 4.toU32() * s.offset(BG_DEPTH - 3).read() + 6.toU32() * s.offset(BG_DEPTH - 2).read() + 4.toU32() * s.offset(BG_DEPTH - 1).read())
+            d.offset(BG_DEPTH - 1).write(s.offset(BG_DEPTH - 3).read() + 4.toU32() * s.offset(BG_DEPTH - 2).read() + 6.toU32() * s.offset(BG_DEPTH - 1).read())
+            xy = xy + 1
+        }
+
+        // Pass 2: X axis (stride 17, extent BG_W)
+        let rowStride = BG_W * BG_DEPTH
+        var gy = 0
+        while gy < BG_W {
+            let sr = tmp.offset(gy * rowStride)
+            let dr = grid.offset(gy * rowStride)
+            var z = 0
+            while z < BG_DEPTH {
+                dr.offset(z).write(6.toU32() * sr.offset(z).read() + 4.toU32() * sr.offset(BG_DEPTH + z).read() + sr.offset(2 * BG_DEPTH + z).read())
+                dr.offset(BG_DEPTH + z).write(4.toU32() * sr.offset(z).read() + 6.toU32() * sr.offset(BG_DEPTH + z).read() + 4.toU32() * sr.offset(2 * BG_DEPTH + z).read() + sr.offset(3 * BG_DEPTH + z).read())
+                z = z + 1
+            }
+            var gx = 2
+            while gx < BG_W - 2 {
+                let p = sr.offset(gx * BG_DEPTH)
+                let q = dr.offset(gx * BG_DEPTH)
+                z = 0
+                while z < BG_DEPTH {
+                    let v = p.offset(z - 2 * BG_DEPTH).read() + 4.toU32() * (p.offset(z - BG_DEPTH).read() + p.offset(z + BG_DEPTH).read()) + 6.toU32() * p.offset(z).read() + p.offset(z + 2 * BG_DEPTH).read()
+                    q.offset(z).write(v)
+                    z = z + 1
+                }
+                gx = gx + 1
+            }
+            let baseE = (BG_W - 2) * BG_DEPTH
+            z = 0
+            while z < BG_DEPTH {
+                dr.offset(baseE + z).write(sr.offset(baseE - 2 * BG_DEPTH + z).read() + 4.toU32() * sr.offset(baseE - BG_DEPTH + z).read() + 6.toU32() * sr.offset(baseE + z).read() + 4.toU32() * sr.offset(baseE + BG_DEPTH + z).read())
+                dr.offset(baseE + BG_DEPTH + z).write(sr.offset(baseE - BG_DEPTH + z).read() + 4.toU32() * sr.offset(baseE + z).read() + 6.toU32() * sr.offset(baseE + BG_DEPTH + z).read())
+                z = z + 1
+            }
+            gy = gy + 1
+        }
+
+        // Pass 3: Y axis (stride BG_W * BG_DEPTH, extent BG_W)
+        var i = 0
+        while i < rowStride {
+            tmp.offset(i).write(6.toU32() * grid.offset(i).read() + 4.toU32() * grid.offset(rowStride + i).read() + grid.offset(2 * rowStride + i).read())
+            tmp.offset(rowStride + i).write(4.toU32() * grid.offset(i).read() + 6.toU32() * grid.offset(rowStride + i).read() + 4.toU32() * grid.offset(2 * rowStride + i).read() + grid.offset(3 * rowStride + i).read())
+            i = i + 1
+        }
+        gy = 2
+        while gy < BG_W - 2 {
+            let p = grid.offset(gy * rowStride)
+            let q = tmp.offset(gy * rowStride)
+            i = 0
+            while i < rowStride {
+                let v = p.offset(i - 2 * rowStride).read() + 4.toU32() * (p.offset(i - rowStride).read() + p.offset(i + rowStride).read()) + 6.toU32() * p.offset(i).read() + p.offset(i + 2 * rowStride).read()
+                q.offset(i).write(v)
+                i = i + 1
+            }
+            gy = gy + 1
+        }
+        let baseY = (BG_W - 2) * rowStride
+        i = 0
+        while i < rowStride {
+            tmp.offset(baseY + i).write(grid.offset(baseY - 2 * rowStride + i).read() + 4.toU32() * grid.offset(baseY - rowStride + i).read() + 6.toU32() * grid.offset(baseY + i).read() + 4.toU32() * grid.offset(baseY + rowStride + i).read())
+            tmp.offset(baseY + rowStride + i).write(grid.offset(baseY - rowStride + i).read() + 4.toU32() * grid.offset(baseY + i).read() + 6.toU32() * grid.offset(baseY + rowStride + i).read())
+            i = i + 1
+        }
+    }
+}
+
+fn benchBilateralGridOptimized() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let sums = g_bg_s0
+        let counts = g_bg_c0
+        let bs = g_bg_s1
+        let bc = g_bg_c1
+        let img = g_bg_image
+
+        var zi = 0
+        while zi < BG_CELLS {
+            sums.offset(zi).write(0.toU32())
+            counts.offset(zi).write(0.toU32())
+            zi = zi + 1
+        }
+
+        var y = 0
+        while y < BG_N {
+            let gyBase = ((y + 4) >> 3) * BG_W
+            let row = img.offset(y * BG_N)
+            var x = 0
+            while x < BG_N {
+                let k = row.offset(x).read().toU32()
+                let idx = (gyBase + ((x + 4) >> 3)) * BG_DEPTH + ((k + 8.toU32()) >> 4).toInt()
+                sums.offset(idx).write(sums.offset(idx).read() + k)
+                counts.offset(idx).write(counts.offset(idx).read() + 1.toU32())
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        bgBlurU32Opt(sums, bs)
+        bgBlurU32Opt(counts, bc)
+
+        let across = BG_DEPTH
+        let down = BG_W * BG_DEPTH
+        var total: u64 = 0
+        var change: u64 = 0
+
+        y = 0
+        while y < BG_N {
+            let gyBase = (y >> 3) * BG_W
+            let fy: u64 = (y & 7).toU64()
+            let iy: u64 = 8.toU64() - fy
+            let row = img.offset(y * BG_N)
+            var x = 0
+            while x < BG_N {
+                let k = row.offset(x).read().toInt()
+                let fx: u64 = (x & 7).toU64()
+                let ix: u64 = 8.toU64() - fx
+                let fz: u64 = (k & 15).toU64()
+                let iz: u64 = 16.toU64() - fz
+                let idx = (gyBase + (x >> 3)) * BG_DEPTH + (k >> 4)
+
+                let sLow = (bs.offset(idx).read().toU64() * ix + bs.offset(idx + across).read().toU64() * fx) * iy + (bs.offset(idx + down).read().toU64() * ix + bs.offset(idx + down + across).read().toU64() * fx) * fy
+                let sHi = (bs.offset(idx + 1).read().toU64() * ix + bs.offset(idx + 1 + across).read().toU64() * fx) * iy + (bs.offset(idx + 1 + down).read().toU64() * ix + bs.offset(idx + 1 + down + across).read().toU64() * fx) * fy
+                let sVal = sLow * iz + sHi * fz
+
+                let cLow = (bc.offset(idx).read().toU64() * ix + bc.offset(idx + across).read().toU64() * fx) * iy + (bc.offset(idx + down).read().toU64() * ix + bc.offset(idx + down + across).read().toU64() * fx) * fy
+                let cHi = (bc.offset(idx + 1).read().toU64() * ix + bc.offset(idx + 1 + across).read().toU64() * fx) * iy + (bc.offset(idx + 1 + down).read().toU64() * ix + bc.offset(idx + 1 + down + across).read().toU64() * fx) * fy
+                let cVal = cLow * iz + cHi * fz
+
+                let smoothed = sVal.toInt().toFloat() / cVal.toInt().toFloat()
+                let rounded = (smoothed + 0.5).toInt()
+                total = total + rounded.toU64()
+                var diff = rounded - k
+                if diff < 0 {
+                    diff = 0 - diff
+                }
+                change = change + diff.toU64()
+                x = x + 1
+            }
+            y = y + 1
+        }
+        result = (total << 32) ^ change
+    }
+    return result
+}
+
+// ============================================================================
+// 2. Camera Pipe (384x384 Bayer raw -> 370x370 sharpened RGB)
+// ============================================================================
+let CP_N = 384
+let CP_P = 190
+let CP_M = 372
+
+var g_cp_raw: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_curve: Ptr<u8> = Ptr<u8>.zero()
+
+var g_cp_gr: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_rr: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_bb: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_gb: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_g_r: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_g_b: Ptr<i32> = Ptr<i32>.zero()
+var g_cp_rgb: Ptr<u8> = Ptr<u8>.zero()
+var g_cp_vblur: Ptr<u8> = Ptr<u8>.zero()
+
+fn cpMax(a: int, b: int) -> int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn cpMin(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn cpAbs(a: int) -> int {
+    if a < 0 {
+        return 0 - a
+    }
+    return a
+}
+
+fn cpAvg(a: int, b: int) -> int {
+    return (a + b + 1) >> 1
+}
+
+fn cpInit() {
+    unsafe {
+        g_cp_raw = Ptr<i32>.alloc(CP_N * CP_N)
+        g_cp_curve = Ptr<u8>.alloc(1024)
+        g_cp_gr = Ptr<i32>.alloc(4 * CP_P)
+        g_cp_rr = Ptr<i32>.alloc(4 * CP_P)
+        g_cp_bb = Ptr<i32>.alloc(4 * CP_P)
+        g_cp_gb = Ptr<i32>.alloc(4 * CP_P)
+        g_cp_g_r = Ptr<i32>.alloc(4 * CP_P)
+        g_cp_g_b = Ptr<i32>.alloc(4 * CP_P)
+        g_cp_rgb = Ptr<u8>.alloc(4 * CP_M * 3)
+        g_cp_vblur = Ptr<u8>.alloc(CP_M * 3)
+
+        var state: u64 = 0.toU64()
+        var y = 0
+        while y < CP_N {
+            var x = 0
+            while x < CP_N {
+                var base = 0
+                if (x & 1) == (y & 1) {
+                    base = 32 + (768 * y) / CP_N
+                } else if (y & 1) == 0 {
+                    base = 32 + (768 * x) / CP_N
+                } else {
+                    base = 32 + (384 * (x + y)) / CP_N
+                }
+                if (((x / 32) + (y / 32)) & 1) == 1 {
+                    base = base + 160
+                }
+                let r = splitmix64Next(state.addr())
+                if (r >> 54) == 0.toU64() {
+                    g_cp_raw.offset(y * CP_N + x).write(1023.toI32())
+                } else {
+                    g_cp_raw.offset(y * CP_N + x).write((base + (r & 63.toU64()).toInt()).toI32())
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        let b = 2.0 - pace_math_sqrt(2.0)
+        let a = 2.0 - 2.0 * b
+        var v = 0
+        while v < 1024 {
+            if v <= 25 {
+                g_cp_curve.offset(v).write(0.toU8())
+            } else {
+                let g = pace_math_sqrt((v - 25).toFloat() / 998.0)
+                var z = 0.0
+                if g > 0.5 {
+                    let h = 1.0 - g
+                    z = 1.0 - (a * h * h + b * h)
+                } else {
+                    z = a * g * g + b * g
+                }
+                g_cp_curve.offset(v).write((z * 255.0 + 0.5).toInt().toU8())
+            }
+            v = v + 1
+        }
+    }
+}
+
+fn cpSuppressed(raw: Ptr<i32>, x: int, y: int) -> i32 {
+    var out: i32 = 0
+    unsafe {
+        let i = y * CP_N + x
+        let brightest = cpMax(
+            cpMax(raw.offset(i - 2).read().toInt(), raw.offset(i + 2).read().toInt()),
+            cpMax(raw.offset(i - 2 * CP_N).read().toInt(), raw.offset(i + 2 * CP_N).read().toInt())
+        )
+        out = cpMin(raw.offset(i).read().toInt(), brightest).toI32()
+    }
+    return out
+}
+
+fn cpGreen(along: int, alongNext: int, across: int, acrossNext: int) -> i32 {
+    if cpAbs(across - acrossNext) < cpAbs(along - alongNext) {
+        return cpAvg(across, acrossNext).toI32()
+    }
+    return cpAvg(along, alongNext).toI32()
+}
+
+fn cpPut(out: Ptr<u8>, r: int, g: int, b: int) {
+    unsafe {
+        let raw0 = -10220 + 548 * r - 103 * g + 7 * b
+        let raw1 = -7254 - 96 * r + 373 * g + 61 * b
+        let raw2 = -5562 - 30 * r - 260 * g + 882 * b
+        var v0 = 0
+        if raw0 > 0 {
+            v0 = raw0 >> 8
+            if v0 > 1023 {
+                v0 = 1023
+            }
+        }
+        var v1 = 0
+        if raw1 > 0 {
+            v1 = raw1 >> 8
+            if v1 > 1023 {
+                v1 = 1023
+            }
+        }
+        var v2 = 0
+        if raw2 > 0 {
+            v2 = raw2 >> 8
+            if v2 > 1023 {
+                v2 = 1023
+            }
+        }
+        out.offset(0).write(g_cp_curve.offset(v0).read())
+        out.offset(1).write(g_cp_curve.offset(v1).read())
+        out.offset(2).write(g_cp_curve.offset(v2).read())
+    }
+}
+
+fn benchCameraPipeIdiomatic() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let planeN = CP_P * CP_P
+        let gr = Ptr<i32>.alloc(planeN)
+        let rr = Ptr<i32>.alloc(planeN)
+        let bb = Ptr<i32>.alloc(planeN)
+        let gb = Ptr<i32>.alloc(planeN)
+
+        var y = 0
+        while y < CP_P {
+            var x = 0
+            while x < CP_P {
+                let i = y * CP_P + x
+                let rx = 2 * x + 2
+                let ry = 2 * y + 2
+                gr.offset(i).write(cpSuppressed(g_cp_raw, rx, ry))
+                rr.offset(i).write(cpSuppressed(g_cp_raw, rx + 1, ry))
+                bb.offset(i).write(cpSuppressed(g_cp_raw, rx, ry + 1))
+                gb.offset(i).write(cpSuppressed(g_cp_raw, rx + 1, ry + 1))
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        let gR = Ptr<i32>.alloc(planeN)
+        let gB = Ptr<i32>.alloc(planeN)
+        var zi = 0
+        while zi < planeN {
+            gR.offset(zi).write(0.toI32())
+            gB.offset(zi).write(0.toI32())
+            zi = zi + 1
+        }
+        y = 1
+        while y < CP_P - 1 {
+            var x = 1
+            while x < CP_P - 1 {
+                let i = y * CP_P + x
+                gR.offset(i).write(cpGreen(gb.offset(i - CP_P).read().toInt(), gb.offset(i).read().toInt(), gr.offset(i + 1).read().toInt(), gr.offset(i).read().toInt()))
+                gB.offset(i).write(cpGreen(gr.offset(i + CP_P).read().toInt(), gr.offset(i).read().toInt(), gb.offset(i - 1).read().toInt(), gb.offset(i).read().toInt()))
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        let image = Ptr<u8>.alloc(CP_M * CP_M * 3)
+        y = 2
+        while y < CP_P - 2 {
+            var x = 2
+            while x < CP_P - 2 {
+                let i = y * CP_P + x
+                let rGr = gr.offset(i).read().toInt() - cpAvg(gR.offset(i).read().toInt(), gR.offset(i - 1).read().toInt()) + cpAvg(rr.offset(i - 1).read().toInt(), rr.offset(i).read().toInt())
+                let bGr = gr.offset(i).read().toInt() - cpAvg(gB.offset(i).read().toInt(), gB.offset(i - CP_P).read().toInt()) + cpAvg(bb.offset(i).read().toInt(), bb.offset(i - CP_P).read().toInt())
+                let rGb = gb.offset(i).read().toInt() - cpAvg(gR.offset(i).read().toInt(), gR.offset(i + CP_P).read().toInt()) + cpAvg(rr.offset(i).read().toInt(), rr.offset(i + CP_P).read().toInt())
+                let bGb = gb.offset(i).read().toInt() - cpAvg(gB.offset(i).read().toInt(), gB.offset(i + 1).read().toInt()) + cpAvg(bb.offset(i).read().toInt(), bb.offset(i + 1).read().toInt())
+
+                let downLeft = i + CP_P - 1
+                var rB = gB.offset(i).read().toInt() - cpAvg(gR.offset(i).read().toInt(), gR.offset(downLeft).read().toInt()) + cpAvg(rr.offset(i).read().toInt(), rr.offset(downLeft).read().toInt())
+                if cpAbs(rr.offset(i).read().toInt() - rr.offset(downLeft).read().toInt()) >= cpAbs(rr.offset(i - 1).read().toInt() - rr.offset(i + CP_P).read().toInt()) {
+                    rB = gB.offset(i).read().toInt() - cpAvg(gR.offset(i - 1).read().toInt(), gR.offset(i + CP_P).read().toInt()) + cpAvg(rr.offset(i - 1).read().toInt(), rr.offset(i + CP_P).read().toInt())
+                }
+                let upRight = i - CP_P + 1
+                var bR = gR.offset(i).read().toInt() - cpAvg(gB.offset(i).read().toInt(), gB.offset(upRight).read().toInt()) + cpAvg(bb.offset(i).read().toInt(), bb.offset(upRight).read().toInt())
+                if cpAbs(bb.offset(i).read().toInt() - bb.offset(upRight).read().toInt()) >= cpAbs(bb.offset(i + 1).read().toInt() - bb.offset(i - CP_P).read().toInt()) {
+                    bR = gR.offset(i).read().toInt() - cpAvg(gB.offset(i + 1).read().toInt(), gB.offset(i - CP_P).read().toInt()) + cpAvg(bb.offset(i + 1).read().toInt(), bb.offset(i - CP_P).read().toInt())
+                }
+
+                let out = image.offset(((2 * y - 4) * CP_M + (2 * x - 4)) * 3)
+                cpPut(out, rGr, gr.offset(i).read().toInt(), bGr)
+                cpPut(out.offset(3), rr.offset(i).read().toInt(), gR.offset(i).read().toInt(), bR)
+                cpPut(out.offset(3 * CP_M), rB, gB.offset(i).read().toInt(), bb.offset(i).read().toInt())
+                cpPut(out.offset(3 * CP_M + 3), rGb, gb.offset(i).read().toInt(), bGb)
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        var s0: u64 = 0
+        var s1: u64 = 0
+        var s2: u64 = 0
+        var hash: u64 = u64FromParts(0xcbf29ce4.toU32(), 0x84222325.toU32())
+        let fnvPrime: u64 = u64FromParts(0x00000100.toU32(), 0x000001b3.toU32())
+        y = 1
+        while y < CP_M - 1 {
+            var x = 1
+            while x < CP_M - 1 {
+                var c = 0
+                while c < 3 {
+                    let at = image.offset((y * CP_M + x) * 3 + c)
+                    let b0 = cpAvg(cpAvg(at.offset(3 * (-1 - CP_M)).read().toInt(), at.offset(3 * (-1 + CP_M)).read().toInt()), at.offset(-3).read().toInt())
+                    let b1 = cpAvg(cpAvg(at.offset(3 * (0 - CP_M)).read().toInt(), at.offset(3 * CP_M).read().toInt()), at.offset(0).read().toInt())
+                    let b2 = cpAvg(cpAvg(at.offset(3 * (1 - CP_M)).read().toInt(), at.offset(3 * (1 + CP_M)).read().toInt()), at.offset(3).read().toInt())
+                    let unsharp = cpAvg(cpAvg(b0, b2), b1)
+                    let v = cpMin(cpMax(2 * at.offset(0).read().toInt() - unsharp, 0), 255)
+                    let vu = v.toU64()
+                    if c == 0 {
+                        s0 = s0 + vu
+                    } else if c == 1 {
+                        s1 = s1 + vu
+                    } else {
+                        s2 = s2 + vu
+                    }
+                    hash = (hash ^ vu) * fnvPrime
+                    c = c + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        gr.free()
+        rr.free()
+        bb.free()
+        gb.free()
+        gR.free()
+        gB.free()
+        image.free()
+        result = hash ^ (s0 + (s1 << 16) + (s2 << 32))
+    }
+    return result
+}
+
+fn cpStage1Row(py: int) {
+    unsafe {
+        let slotOff = (py & 3) * CP_P
+        let gr = g_cp_gr.offset(slotOff)
+        let rr = g_cp_rr.offset(slotOff)
+        let bb = g_cp_bb.offset(slotOff)
+        let gb = g_cp_gb.offset(slotOff)
+        let r0 = g_cp_raw.offset((2 * py + 2) * CP_N)
+        let r1 = r0.offset(CP_N)
+        var x = 0
+        while x < CP_P {
+            let rx = 2 * x + 2
+            let br0 = cpMax(
+                cpMax(r0.offset(rx - 2).read().toInt(), r0.offset(rx + 2).read().toInt()),
+                cpMax(r0.offset(rx - 2 * CP_N).read().toInt(), r0.offset(rx + 2 * CP_N).read().toInt())
+            )
+            gr.offset(x).write(cpMin(r0.offset(rx).read().toInt(), br0).toI32())
+
+            let rx1 = rx + 1
+            let br1 = cpMax(
+                cpMax(r0.offset(rx1 - 2).read().toInt(), r0.offset(rx1 + 2).read().toInt()),
+                cpMax(r0.offset(rx1 - 2 * CP_N).read().toInt(), r0.offset(rx1 + 2 * CP_N).read().toInt())
+            )
+            rr.offset(x).write(cpMin(r0.offset(rx1).read().toInt(), br1).toI32())
+
+            let bb0 = cpMax(
+                cpMax(r1.offset(rx - 2).read().toInt(), r1.offset(rx + 2).read().toInt()),
+                cpMax(r1.offset(rx - 2 * CP_N).read().toInt(), r1.offset(rx + 2 * CP_N).read().toInt())
+            )
+            bb.offset(x).write(cpMin(r1.offset(rx).read().toInt(), bb0).toI32())
+
+            let bg1 = cpMax(
+                cpMax(r1.offset(rx1 - 2).read().toInt(), r1.offset(rx1 + 2).read().toInt()),
+                cpMax(r1.offset(rx1 - 2 * CP_N).read().toInt(), r1.offset(rx1 + 2 * CP_N).read().toInt())
+            )
+            gb.offset(x).write(cpMin(r1.offset(rx1).read().toInt(), bg1).toI32())
+            x = x + 1
+        }
+    }
+}
+
+fn cpStage2Row(py: int) {
+    unsafe {
+        let sm = ((py - 1) & 3) * CP_P
+        let s0 = (py & 3) * CP_P
+        let sp = ((py + 1) & 3) * CP_P
+        let gbM = g_cp_gb.offset(sm)
+        let gb0 = g_cp_gb.offset(s0)
+        let gr0 = g_cp_gr.offset(s0)
+        let grP = g_cp_gr.offset(sp)
+        let gR = g_cp_g_r.offset(s0)
+        let gB = g_cp_g_b.offset(s0)
+        var x = 1
+        while x < CP_P - 1 {
+            gR.offset(x).write(cpGreen(gbM.offset(x).read().toInt(), gb0.offset(x).read().toInt(), gr0.offset(x + 1).read().toInt(), gr0.offset(x).read().toInt()))
+            gB.offset(x).write(cpGreen(grP.offset(x).read().toInt(), gr0.offset(x).read().toInt(), gb0.offset(x - 1).read().toInt(), gb0.offset(x).read().toInt()))
+            x = x + 1
+        }
+    }
+}
+
+fn cpSharpenRow(
+    prev: Ptr<u8>,
+    cur: Ptr<u8>,
+    next: Ptr<u8>,
+    s0Ptr: Ptr<u64>,
+    s1Ptr: Ptr<u64>,
+    s2Ptr: Ptr<u64>,
+    hashPtr: Ptr<u64>
+) {
+    unsafe {
+        let vb = g_cp_vblur
+        let len = CP_M * 3
+        var k = 0
+        while k < len {
+            vb.offset(k).write(cpAvg(cpAvg(prev.offset(k).read().toInt(), next.offset(k).read().toInt()), cur.offset(k).read().toInt()).toU8())
+            k = k + 1
+        }
+        var h = hashPtr.read()
+        var c0 = s0Ptr.read()
+        var c1 = s1Ptr.read()
+        var c2 = s2Ptr.read()
+        let fnvPrime: u64 = u64FromParts(0x00000100.toU32(), 0x000001b3.toU32())
+        var x = 1
+        while x < CP_M - 1 {
+            let o = x * 3
+            let u0 = cpAvg(cpAvg(vb.offset(o - 3).read().toInt(), vb.offset(o + 3).read().toInt()), vb.offset(o).read().toInt())
+            let v0 = cpMin(cpMax(2 * cur.offset(o).read().toInt() - u0, 0), 255).toU64()
+            let u1 = cpAvg(cpAvg(vb.offset(o - 2).read().toInt(), vb.offset(o + 4).read().toInt()), vb.offset(o + 1).read().toInt())
+            let v1 = cpMin(cpMax(2 * cur.offset(o + 1).read().toInt() - u1, 0), 255).toU64()
+            let u2 = cpAvg(cpAvg(vb.offset(o - 1).read().toInt(), vb.offset(o + 5).read().toInt()), vb.offset(o + 2).read().toInt())
+            let v2 = cpMin(cpMax(2 * cur.offset(o + 2).read().toInt() - u2, 0), 255).toU64()
+            c0 = c0 + v0
+            c1 = c1 + v1
+            c2 = c2 + v2
+            h = (h ^ v0) * fnvPrime
+            h = (h ^ v1) * fnvPrime
+            h = (h ^ v2) * fnvPrime
+            x = x + 1
+        }
+        s0Ptr.write(c0)
+        s1Ptr.write(c1)
+        s2Ptr.write(c2)
+        hashPtr.write(h)
+    }
+}
+
+fn benchCameraPipeOptimized() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        cpStage1Row(0)
+        cpStage1Row(1)
+        cpStage1Row(2)
+        cpStage1Row(3)
+        cpStage2Row(1)
+        cpStage2Row(2)
+
+        var s0: u64 = 0
+        var s1: u64 = 0
+        var s2: u64 = 0
+        var hash: u64 = u64FromParts(0xcbf29ce4.toU32(), 0x84222325.toU32())
+        let rgbStride = CP_M * 3
+
+        var y = 2
+        while y < CP_P - 2 {
+            cpStage1Row(y + 2)
+            cpStage2Row(y + 1)
+
+            let sm = ((y - 1) & 3) * CP_P
+            let sc = (y & 3) * CP_P
+            let sp = ((y + 1) & 3) * CP_P
+
+            let grC = g_cp_gr.offset(sc)
+            let rrC = g_cp_rr.offset(sc)
+            let rrP = g_cp_rr.offset(sp)
+            let bbM = g_cp_bb.offset(sm)
+            let bbC = g_cp_bb.offset(sc)
+            let gbC = g_cp_gb.offset(sc)
+            let gRC = g_cp_g_r.offset(sc)
+            let gRP = g_cp_g_r.offset(sp)
+            let gBM = g_cp_g_b.offset(sm)
+            let gBC = g_cp_g_b.offset(sc)
+
+            let ry0 = 2 * y - 4
+            let ry1 = ry0 + 1
+            let out0 = g_cp_rgb.offset((ry0 & 3) * rgbStride)
+            let out1 = g_cp_rgb.offset((ry1 & 3) * rgbStride)
+
+            var x = 2
+            while x < CP_P - 2 {
+                let grv = grC.offset(x).read().toInt()
+                let rrv = rrC.offset(x).read().toInt()
+                let bbv = bbC.offset(x).read().toInt()
+                let gbv = gbC.offset(x).read().toInt()
+                let grV = gRC.offset(x).read().toInt()
+                let gbV = gBC.offset(x).read().toInt()
+
+                let rGr = grv - cpAvg(grV, gRC.offset(x - 1).read().toInt()) + cpAvg(rrC.offset(x - 1).read().toInt(), rrv)
+                let bGr = grv - cpAvg(gbV, gBM.offset(x).read().toInt()) + cpAvg(bbv, bbM.offset(x).read().toInt())
+                let rGb = gbv - cpAvg(grV, gRP.offset(x).read().toInt()) + cpAvg(rrv, rrP.offset(x).read().toInt())
+                let bGb = gbv - cpAvg(gbV, gBC.offset(x + 1).read().toInt()) + cpAvg(bbv, bbC.offset(x + 1).read().toInt())
+
+                var rB = 0
+                if cpAbs(rrv - rrP.offset(x - 1).read().toInt()) < cpAbs(rrC.offset(x - 1).read().toInt() - rrP.offset(x).read().toInt()) {
+                    rB = gbV - cpAvg(grV, gRP.offset(x - 1).read().toInt()) + cpAvg(rrv, rrP.offset(x - 1).read().toInt())
+                } else {
+                    rB = gbV - cpAvg(gRC.offset(x - 1).read().toInt(), gRP.offset(x).read().toInt()) + cpAvg(rrC.offset(x - 1).read().toInt(), rrP.offset(x).read().toInt())
+                }
+
+                var bR = 0
+                if cpAbs(bbv - bbM.offset(x + 1).read().toInt()) < cpAbs(bbC.offset(x + 1).read().toInt() - bbM.offset(x).read().toInt()) {
+                    bR = grV - cpAvg(gbV, gBM.offset(x + 1).read().toInt()) + cpAvg(bbv, bbM.offset(x + 1).read().toInt())
+                } else {
+                    bR = grV - cpAvg(gBC.offset(x + 1).read().toInt(), gBM.offset(x).read().toInt()) + cpAvg(bbC.offset(x + 1).read().toInt(), bbM.offset(x).read().toInt())
+                }
+
+                let ox = (2 * x - 4) * 3
+                cpPut(out0.offset(ox), rGr, grv, bGr)
+                cpPut(out0.offset(ox + 3), rrv, grV, bR)
+                cpPut(out1.offset(ox), rB, gbV, bbv)
+                cpPut(out1.offset(ox + 3), rGb, gbv, bGb)
+                x = x + 1
+            }
+
+            if ry0 >= 2 {
+                cpSharpenRow(g_cp_rgb.offset(((ry0 - 2) & 3) * rgbStride), g_cp_rgb.offset(((ry0 - 1) & 3) * rgbStride), out0, s0.addr(), s1.addr(), s2.addr(), hash.addr())
+            }
+            if ry1 >= 2 {
+                cpSharpenRow(g_cp_rgb.offset(((ry1 - 2) & 3) * rgbStride), g_cp_rgb.offset(((ry1 - 1) & 3) * rgbStride), out1, s0.addr(), s1.addr(), s2.addr(), hash.addr())
+            }
+            y = y + 1
+        }
+        result = hash ^ (s0 + (s1 << 16) + (s2 << 32))
+    }
+    return result
+}
+
+// ============================================================================
+// 3. Non-Local Means Denoiser (96x96 dyadic f64, radius=3 -> 7x7 search x 7x7 patch)
+// ============================================================================
+let NL_N = 96
+let NL_RADIUS = 3
+let NL_SIDE = 7
+let NL_P = 102
+let NL_PAD = 108
+let NL_RING_STRIDE = 110
+
+var g_nl_image: Ptr<float> = Ptr<float>.zero()
+var g_nl_padded: Ptr<float> = Ptr<float>.zero()
+var g_nl_sums: Ptr<float> = Ptr<float>.zero()
+var g_nl_weights: Ptr<float> = Ptr<float>.zero()
+var g_nl_diff_ring: Ptr<float> = Ptr<float>.zero()
+var g_nl_col_sum: Ptr<float> = Ptr<float>.zero()
+var g_nl_pref: Ptr<float> = Ptr<float>.zero()
+
+fn nlClamp(i: int, n: int) -> int {
+    if i < 0 {
+        return 0
+    }
+    if i >= n {
+        return n - 1
+    }
+    return i
+}
+
+fn nlPixel(img: Ptr<float>, x: int, y: int) -> float {
+    var v = 0.0
+    unsafe {
+        v = img.offset(nlClamp(y, NL_N) * NL_N + nlClamp(x, NL_N)).read()
+    }
+    return v
+}
+
+fn nlWeight(dist: float) -> float {
+    var w = 1.0 - dist / 180.0
+    if w < 0.0 {
+        return 0.0
+    }
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    w = w * w
+    return w
+}
+
+fn nlInit() {
+    unsafe {
+        g_nl_image = Ptr<float>.alloc(NL_N * NL_N)
+        g_nl_padded = Ptr<float>.alloc(NL_PAD * NL_PAD)
+        g_nl_sums = Ptr<float>.alloc(NL_N * NL_N)
+        g_nl_weights = Ptr<float>.alloc(NL_N * NL_N)
+        g_nl_diff_ring = Ptr<float>.alloc(8 * NL_RING_STRIDE)
+        g_nl_col_sum = Ptr<float>.alloc(NL_RING_STRIDE)
+        g_nl_pref = Ptr<float>.alloc(NL_RING_STRIDE)
+
+        var seed: u64 = 42.toU64()
+        let inv1024 = 1.0 / 1024.0
+        var y = 0
+        while y < NL_N {
+            var x = 0
+            while x < NL_N {
+                let grad = (768 * (x + y)) / (2 * NL_N)
+                let noise = (splitmix64Next(seed.addr()) >> 56).toInt()
+                let q = grad + noise
+                g_nl_image.offset(y * NL_N + x).write(q.toFloat() * inv1024)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        y = 0
+        while y < NL_PAD {
+            let sy = nlClamp(y - 2 * NL_RADIUS, NL_N)
+            var x = 0
+            while x < NL_PAD {
+                let sx = nlClamp(x - 2 * NL_RADIUS, NL_N)
+                g_nl_padded.offset(y * NL_PAD + x).write(g_nl_image.offset(sy * NL_N + sx).read())
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+fn benchNlMeansIdiomatic() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let differences = Ptr<float>.alloc(NL_P * NL_P)
+        let columns = Ptr<float>.alloc(NL_N * NL_P)
+        let sums = Ptr<float>.alloc(NL_N * NL_N)
+        let weights = Ptr<float>.alloc(NL_N * NL_N)
+        var zi = 0
+        while zi < NL_N * NL_N {
+            sums.offset(zi).write(0.0)
+            weights.offset(zi).write(0.0)
+            zi = zi + 1
+        }
+
+        var dy = -NL_RADIUS
+        while dy <= NL_RADIUS {
+            var dx = -NL_RADIUS
+            while dx <= NL_RADIUS {
+                var y = 0
+                while y < NL_P {
+                    var x = 0
+                    while x < NL_P {
+                        let d = nlPixel(g_nl_image, x - NL_RADIUS, y - NL_RADIUS) - nlPixel(g_nl_image, x - NL_RADIUS + dx, y - NL_RADIUS + dy)
+                        differences.offset(y * NL_P + x).write(d * d)
+                        x = x + 1
+                    }
+                    y = y + 1
+                }
+                y = 0
+                while y < NL_N {
+                    var x = 0
+                    while x < NL_P {
+                        var s = 0.0
+                        var t = 0
+                        while t < NL_SIDE {
+                            s = s + differences.offset((y + t) * NL_P + x).read()
+                            t = t + 1
+                        }
+                        columns.offset(y * NL_P + x).write(s)
+                        x = x + 1
+                    }
+                    y = y + 1
+                }
+                y = 0
+                while y < NL_N {
+                    var x = 0
+                    while x < NL_N {
+                        var dist = 0.0
+                        var t = 0
+                        while t < NL_SIDE {
+                            dist = dist + columns.offset(y * NL_P + x + t).read()
+                            t = t + 1
+                        }
+                        let w = nlWeight(dist)
+                        let idx = y * NL_N + x
+                        sums.offset(idx).write(sums.offset(idx).read() + w * nlPixel(g_nl_image, x + dx, y + dy))
+                        weights.offset(idx).write(weights.offset(idx).read() + w)
+                        x = x + 1
+                    }
+                    y = y + 1
+                }
+                dx = dx + 1
+            }
+            dy = dy + 1
+        }
+
+        var sum: u64 = 0
+        var i = 0
+        while i < NL_N * NL_N {
+            sum = sum + ((sums.offset(i).read() / weights.offset(i).read()) * 255.0 + 0.5).toInt().toU64()
+            i = i + 1
+        }
+        differences.free()
+        columns.free()
+        sums.free()
+        weights.free()
+        result = sum
+    }
+    return result
+}
+
+fn benchNlMeansOptimized() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let sums = g_nl_sums
+        let weights = g_nl_weights
+        let pad = g_nl_padded
+        let img = g_nl_image
+        let colSum = g_nl_col_sum
+        let pref = g_nl_pref
+
+        var zi = 0
+        while zi < NL_N * NL_N {
+            sums.offset(zi).write(0.0)
+            weights.offset(zi).write(0.0)
+            zi = zi + 1
+        }
+
+        var dy = -NL_RADIUS
+        while dy <= NL_RADIUS {
+            var dx = -NL_RADIUS
+            while dx <= NL_RADIUS {
+                if dx == 0 && dy == 0 {
+                    var i = 0
+                    while i < NL_N * NL_N {
+                        sums.offset(i).write(sums.offset(i).read() + img.offset(i).read())
+                        weights.offset(i).write(weights.offset(i).read() + 1.0)
+                        i = i + 1
+                    }
+                } else {
+                    var cx = 0
+                    while cx < NL_P {
+                        colSum.offset(cx).write(0.0)
+                        cx = cx + 1
+                    }
+                    var ry = 0
+                    while ry < NL_SIDE {
+                        let a = pad.offset((ry + NL_RADIUS) * NL_PAD + NL_RADIUS)
+                        let b = pad.offset((ry + NL_RADIUS + dy) * NL_PAD + (NL_RADIUS + dx))
+                        let dr = g_nl_diff_ring.offset((ry & 7) * NL_RING_STRIDE)
+                        var x = 0
+                        while x < NL_P {
+                            let d = a.offset(x).read() - b.offset(x).read()
+                            let d2 = d * d
+                            dr.offset(x).write(d2)
+                            colSum.offset(x).write(colSum.offset(x).read() + d2)
+                            x = x + 1
+                        }
+                        ry = ry + 1
+                    }
+
+                    var y = 0
+                    while y < NL_N {
+                        if y > 0 {
+                            let addY = y + NL_SIDE - 1
+                            let a = pad.offset((addY + NL_RADIUS) * NL_PAD + NL_RADIUS)
+                            let b = pad.offset((addY + NL_RADIUS + dy) * NL_PAD + (NL_RADIUS + dx))
+                            let drNew = g_nl_diff_ring.offset((addY & 7) * NL_RING_STRIDE)
+                            let drOld = g_nl_diff_ring.offset(((y - 1) & 7) * NL_RING_STRIDE)
+                            var x = 0
+                            while x < NL_P {
+                                let d = a.offset(x).read() - b.offset(x).read()
+                                let d2 = d * d
+                                let old = drOld.offset(x).read()
+                                drNew.offset(x).write(d2)
+                                colSum.offset(x).write((colSum.offset(x).read() - old) + d2)
+                                x = x + 1
+                            }
+                        }
+
+                        var acc = 0.0
+                        pref.offset(0).write(0.0)
+                        var px = 0
+                        while px < NL_P {
+                            acc = acc + colSum.offset(px).read()
+                            pref.offset(px + 1).write(acc)
+                            px = px + 1
+                        }
+
+                        let sRow = sums.offset(y * NL_N)
+                        let wRow = weights.offset(y * NL_N)
+                        let nbr = pad.offset((y + 2 * NL_RADIUS + dy) * NL_PAD + (2 * NL_RADIUS + dx))
+
+                        var x = 0
+                        while x < NL_N {
+                            let dist = pref.offset(x + NL_SIDE).read() - pref.offset(x).read()
+                            var w = 1.0 - dist / 180.0
+                            if w < 0.0 {
+                                w = 0.0
+                            }
+                            w = w * w
+                            w = w * w
+                            w = w * w
+                            w = w * w
+                            w = w * w
+                            w = w * w
+                            w = w * w
+                            w = w * w
+                            sRow.offset(x).write(sRow.offset(x).read() + w * nbr.offset(x).read())
+                            wRow.offset(x).write(wRow.offset(x).read() + w)
+                            x = x + 1
+                        }
+                        y = y + 1
+                    }
+                }
+                dx = dx + 1
+            }
+            dy = dy + 1
+        }
+
+        var sum: u64 = 0
+        var i = 0
+        while i < NL_N * NL_N {
+            sum = sum + ((sums.offset(i).read() / weights.offset(i).read()) * 255.0 + 0.5).toInt().toU64()
+            i = i + 1
+        }
+        result = sum
+    }
+    return result
+}
+
+// ============================================================================
+// 4. Jacobi-2D 5-Point Stencil (256x256 f64 x 30 full ping-pong steps)
+// ============================================================================
+let JAC_N = 256
+let JAC_STEPS = 30
+
+var g_jac_init_a: Ptr<float> = Ptr<float>.zero()
+var g_jac_init_b: Ptr<float> = Ptr<float>.zero()
+var g_jac_a: Ptr<float> = Ptr<float>.zero()
+var g_jac_b0: Ptr<float> = Ptr<float>.zero()
+var g_jac_b1: Ptr<float> = Ptr<float>.zero()
+var g_jac_b2: Ptr<float> = Ptr<float>.zero()
+
+fn jacInit() {
+    unsafe {
+        g_jac_init_a = Ptr<float>.alloc(JAC_N * JAC_N)
+        g_jac_init_b = Ptr<float>.alloc(JAC_N * JAC_N)
+        g_jac_a = Ptr<float>.alloc(JAC_N * JAC_N)
+        g_jac_b0 = Ptr<float>.alloc(JAC_N)
+        g_jac_b1 = Ptr<float>.alloc(JAC_N)
+        g_jac_b2 = Ptr<float>.alloc(JAC_N)
+
+        let invN = 1.0 / JAC_N.toFloat()
+        var i = 0
+        while i < JAC_N {
+            var j = 0
+            while j < JAC_N {
+                g_jac_init_a.offset(i * JAC_N + j).write((i * (j + 2) + 2).toFloat() * invN)
+                g_jac_init_b.offset(i * JAC_N + j).write((i * (j + 3) + 3).toFloat() * invN)
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn jacStepIdi(from: Ptr<float>, to: Ptr<float>) {
+    unsafe {
+        var i = 1
+        while i < JAC_N - 1 {
+            let r = i * JAC_N
+            var j = 1
+            while j < JAC_N - 1 {
+                let s = (((from.offset(r + j).read() + from.offset(r + j - 1).read()) + from.offset(r + j + 1).read()) + from.offset(r + JAC_N + j).read()) + from.offset(r - JAC_N + j).read()
+                to.offset(r + j).write(0.2 * s)
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn benchJacobi2dIdiomatic() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let total = JAC_N * JAC_N
+        let a = Ptr<float>.alloc(total)
+        let b = Ptr<float>.alloc(total)
+        var i = 0
+        while i < total {
+            a.offset(i).write(g_jac_init_a.offset(i).read())
+            b.offset(i).write(g_jac_init_b.offset(i).read())
+            i = i + 1
+        }
+
+        var t = 0
+        while t < JAC_STEPS {
+            jacStepIdi(a, b)
+            jacStepIdi(b, a)
+            t = t + 1
+        }
+
+        var sum = 0.0
+        i = 0
+        while i < total {
+            sum = sum + a.offset(i).read()
+            i = i + 1
+        }
+        a.free()
+        b.free()
+        result = ((sum / total.toFloat()) * 1000000.0 + 0.5).toInt().toU64()
+    }
+    return result
+}
+
+fn jacStencilRowOpt(rUp: Ptr<float>, rMid: Ptr<float>, rDn: Ptr<float>, dst: Ptr<float>) {
+    unsafe {
+        var j = 1
+        while j < JAC_N - 1 {
+            let s = (((rMid.offset(j).read() + rMid.offset(j - 1).read()) + rMid.offset(j + 1).read()) + rDn.offset(j).read()) + rUp.offset(j).read()
+            dst.offset(j).write(0.2 * s)
+            j = j + 1
+        }
+    }
+}
+
+fn benchJacobi2dOptimized() -> u64 {
+    var result: u64 = 0
+    unsafe {
+        let total = JAC_N * JAC_N
+        let a = g_jac_a
+        let initB = g_jac_init_b
+        let bTop = initB
+        let bBot = initB.offset((JAC_N - 1) * JAC_N)
+        var i = 0
+        while i < total {
+            a.offset(i).write(g_jac_init_a.offset(i).read())
+            i = i + 1
+        }
+
+        var t = 0
+        while t < JAC_STEPS {
+            var bPrev = g_jac_b0
+            var bCur = g_jac_b1
+            var bNext = g_jac_b2
+
+            var j = 0
+            while j < JAC_N {
+                bPrev.offset(j).write(bTop.offset(j).read())
+                j = j + 1
+            }
+            bCur.offset(0).write(initB.offset(JAC_N).read())
+            bCur.offset(JAC_N - 1).write(initB.offset(2 * JAC_N - 1).read())
+            jacStencilRowOpt(a, a.offset(JAC_N), a.offset(2 * JAC_N), bCur)
+
+            var r = 2
+            while r < JAC_N - 1 {
+                bNext.offset(0).write(initB.offset(r * JAC_N).read())
+                bNext.offset(JAC_N - 1).write(initB.offset(r * JAC_N + JAC_N - 1).read())
+                jacStencilRowOpt(a.offset((r - 1) * JAC_N), a.offset(r * JAC_N), a.offset((r + 1) * JAC_N), bNext)
+                jacStencilRowOpt(bPrev, bCur, bNext, a.offset((r - 1) * JAC_N))
+                let tmp = bPrev
+                bPrev = bCur
+                bCur = bNext
+                bNext = tmp
+                r = r + 1
+            }
+            jacStencilRowOpt(bPrev, bCur, bBot, a.offset((JAC_N - 2) * JAC_N))
+            t = t + 1
+        }
+
+        var sum = 0.0
+        i = 0
+        while i < total {
+            sum = sum + a.offset(i).read()
+            i = i + 1
+        }
+        result = ((sum / total.toFloat()) * 1000000.0 + 0.5).toInt().toU64()
+    }
+    return result
+}
+
+fn dispatchCase(caseId: int) -> u64 {
+    if caseId == 0 { return benchBilateralGridIdiomatic() }
+    if caseId == 1 { return benchBilateralGridOptimized() }
+    if caseId == 2 { return benchCameraPipeIdiomatic() }
+    if caseId == 3 { return benchCameraPipeOptimized() }
+    if caseId == 4 { return benchNlMeansIdiomatic() }
+    if caseId == 5 { return benchNlMeansOptimized() }
+    if caseId == 6 { return benchJacobi2dIdiomatic() }
+    return benchJacobi2dOptimized()
+}
+
+fn runCase(caseId: int, name: string, variant: string) {
+    let minSampleNs: u64 = 15000000.toU64()
+    let numSamples = 15
+
+    let t0 = pace_time_monotonic_ns().toU64()
+    var chk = blackBoxU64(dispatchCase(caseId))
+    let dt = pace_time_monotonic_ns().toU64() - t0
+    let batch = benchCalibrate(dt, minSampleNs)
+
+    var w = 0
+    while w < 2 {
+        chk = blackBoxU64(dispatchCase(caseId))
+        w = w + 1
+    }
+
+    unsafe {
+        let samples = Ptr<u64>.alloc(numSamples)
+        var s = 0
+        while s < numSamples {
+            let start = pace_time_monotonic_ns().toU64()
+            var acc: u64 = 0
+            var i: u64 = 0
+            while i < batch {
+                acc = blackBoxU64(dispatchCase(caseId))
+                i = i + 1.toU64()
+            }
+            let elapsed = pace_time_monotonic_ns().toU64() - start
+            chk = acc
+            samples.offset(s).write(elapsed / batch)
+            s = s + 1
+        }
+        benchPrintResult(name, variant, chk, batch, samples, numSamples)
+        samples.free()
+    }
+}
+
+fn main() {
+    bgInit()
+    cpInit()
+    nlInit()
+    jacInit()
+
+    runCase(0, "bilateral_grid", "idiomatic")
+    runCase(1, "bilateral_grid", "optimized")
+    runCase(2, "camera_pipe", "idiomatic")
+    runCase(3, "camera_pipe", "optimized")
+    runCase(4, "nl_means", "idiomatic")
+    runCase(5, "nl_means", "optimized")
+    runCase(6, "jacobi_2d", "idiomatic")
+    runCase(7, "jacobi_2d", "optimized")
+}

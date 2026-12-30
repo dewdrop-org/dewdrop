@@ -857,6 +857,10 @@ check-cli-prove: self-host
 bench-formal *args: self-host dew
     {{ quote(PYTHON) }} benchmarks/formal/run_formal_benchmarks.py --include-self-host --report {{ args }}
 
+# Run the large-scale Lean 4 corpus benchmarks (FLT, lean-openssl, lean-bench) on slean 1.29.0 vs Lean 4 + dew lean diagnostics.
+bench-slean-corpus *args: self-host dew
+    {{ quote(PYTHON) }} benchmarks/formal/slean_corpus/run_slean_corpus.py {{ args }}
+
 # Compile all positive fixtures/proofs/*.dew with --verify-ir --verify-clobber across all native ISAs
 # and wasm32-unknown, plus run fast indirect-recursion and guard-purity proof checks.
 check-proofs-fast: dewlink
@@ -1371,6 +1375,14 @@ bench-cli *args: dew dewlink
 # Run the ELF64 static linker benchmark suite (dewlink vs mold vs ld.lld vs ld.bfd).
 bench-linker *args: self-host dewlink
     {{ quote(PYTHON) }} benchmarks/linker/run_linker_benchmarks.py {{ args }}
+
+# Run Kujo's own 8-workload benchmark suite (Dewdrop vs Kujo v1.12-pre vs Kujo v1.11.0 vs Clang C).
+bench-kujo-workloads *args: self-host dewlink dew
+    {{ quote(PYTHON) }} benchmarks/kujo_workloads/run_kujo_workloads.py {{ args }}
+
+# Run Pace's own 12-program benchmark suite (Dewdrop vs Pace v0.5.0 vs Clang C vs GCC C).
+bench-pace-workloads *args: self-host dewlink dew
+    {{ quote(PYTHON) }} benchmarks/pace_workloads/run_pace_workloads.py {{ args }}
 
 # Run all local benchmark suites (algorithmic + native CLI + linker) and regenerate reports.
 bench-all *args: self-host dewlink dew
