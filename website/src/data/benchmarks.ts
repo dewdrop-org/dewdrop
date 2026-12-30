@@ -21685,88 +21685,109 @@ export const CLI_BENCHMARKS: CliBenchSummary | null = {
 };
 
 export const FORMAL_BENCHMARKS: FormalBenchSummary = {
-  "totalCases": 18,
+  "totalCases": 34,
   "rows": [
     {
       "name": "Dewdrop",
       "ratio": "1.0×",
-      "detail": "~1.5 ms · 4.1 MiB",
+      "detail": "~1.5 ms · 4.0 MiB",
       "pct": 4,
       "highlight": true
     },
     {
       "name": "Dewdrop (Lean 4)",
-      "ratio": "2.72×",
-      "detail": "~4.6 ms · 4.9 MiB",
-      "pct": 20,
+      "ratio": "1.16×",
+      "detail": "~1.7 ms · 4.5 MiB",
+      "pct": 6,
       "highlight": true
     },
     {
       "name": "Blood (9/18)",
-      "ratio": "12.0× slower",
-      "detail": "19 ms · 65 MiB",
-      "pct": 44,
+      "ratio": "17.2× slower",
+      "detail": "21 ms · 62 MiB",
+      "pct": 49,
       "highlight": false
     },
     {
       "name": "Doppio (Lean 4)",
-      "ratio": "17.9× slower",
-      "detail": "36 ms · 244 MiB",
-      "pct": 51,
+      "ratio": "20.6× slower",
+      "detail": "36 ms · 242 MiB",
+      "pct": 52,
       "highlight": false
     },
     {
       "name": "CBMC (C)",
-      "ratio": "25.8× slower",
+      "ratio": "29.3× slower",
       "detail": "34 ms · 23 MiB",
-      "pct": 57,
+      "pct": 58,
+      "highlight": false
+    },
+    {
+      "name": "Leap Kernel (Lean 4)",
+      "ratio": "40.9× slower",
+      "detail": "53 ms · 231 MiB",
+      "pct": 63,
       "highlight": false
     },
     {
       "name": "Rocq",
-      "ratio": "41.9× slower",
-      "detail": "77 ms · 77 MiB",
+      "ratio": "45.4× slower",
+      "detail": "72 ms · 78 MiB",
       "pct": 65,
       "highlight": false
     },
     {
       "name": "bee-lean (Lean 4)",
-      "ratio": "56.1× slower",
-      "detail": "125 ms · 160 MiB",
-      "pct": 69,
+      "ratio": "63.6× slower",
+      "detail": "125 ms · 157 MiB",
+      "pct": 70,
       "highlight": false
     },
     {
       "name": "CleverLang",
-      "ratio": "65.9× slower",
-      "detail": "56 ms · 56 MiB",
-      "pct": 72,
+      "ratio": "78.4× slower",
+      "detail": "59 ms · 56 MiB",
+      "pct": 73,
       "highlight": false
     },
     {
       "name": "Lean 4",
-      "ratio": "88.1× slower",
-      "detail": "133 ms · 327 MiB",
-      "pct": 77,
+      "ratio": "106.1× slower",
+      "detail": "142 ms · 328 MiB",
+      "pct": 78,
+      "highlight": false
+    },
+    {
+      "name": "Leaner (Lean 4)",
+      "ratio": "127.7× slower",
+      "detail": "183 ms · 466 MiB",
+      "pct": 81,
       "highlight": false
     },
     {
       "name": "slean (Lean 4)",
-      "ratio": "121.6× slower",
-      "detail": "196 ms · 672 MiB",
-      "pct": 82,
+      "ratio": "157.3× slower",
+      "detail": "214 ms · 663 MiB",
+      "pct": 85,
+      "highlight": false
+    },
+    {
+      "name": "Leap (Lean 4)",
+      "ratio": "220.4× slower",
+      "detail": "290 ms · 488 MiB",
+      "pct": 90,
       "highlight": false
     },
     {
       "name": "Verus (Rust)",
-      "ratio": "292.7× slower",
+      "ratio": "332.2× slower",
       "detail": "539 ms · 342 MiB",
       "pct": 96,
       "highlight": false
     },
     {
       "name": "Dafny",
-      "ratio": "366.7× slower",
+      "ratio": "416.1× slower",
       "detail": "668 ms · 96 MiB",
       "pct": 100,
       "highlight": false

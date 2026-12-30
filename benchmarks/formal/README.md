@@ -1,6 +1,6 @@
 # Dewdrop Formal Verification Benchmarks
 
-Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` on `.dew` and `.lean`, plus `dew prove`) against leading formal verification toolchains and Lean 4 kernel checkers on **27 exact-equivalent and kernel benchmarks** (18 core formal benchmarks + all 9 standalone benchmarks from [Leap](https://github.com/zksecurity/leap)) spanning 8 verification classes:
+Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifier (`dewdrop-dew --prove-only` on `.dew` and `.lean`, plus `dew prove`) against leading formal verification toolchains and Lean 4 kernel checkers on **34 exact-equivalent and kernel benchmarks** (18 core formal benchmarks + all 9 standalone benchmarks from [Leap](https://github.com/zksecurity/leap) + 7 non-duplicate standalone benchmarks from [Leaner](https://github.com/Uncharted-Intelligence/leaner)) spanning 9 verification classes:
 
 | # | Case | Class | Property Verified |
 | --- | --- | --- | --- |
@@ -31,6 +31,13 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | 25 | `25_leap_same_head` | `kernel` | Leap regression (`SameHead.lean`): exponential `2^13` binary-tree same-head conversion (`checkTree`) |
 | 26 | `26_leap_same_head_body` | `kernel` | Leap regression (`SameHeadBody.lean`): structure-projected `2^13` binary-tree same-head conversion (`SameHeadBody.checkBody`) |
 | 27 | `27_leap_same_head_stuck` | `kernel` | Leap regression (`SameHeadStuck.lean`): stuck-recursor `2^13` binary-tree same-head conversion (`checkTree`) |
+| 28 | `28_leaner_list_reverse` | `inductive` | Leaner example (`lists.lean` / `simp`): list length & `List.reverse` involution (`xs.reverse.reverse = xs`) |
+| 29 | `29_leaner_nat_parity` | `algebra` | Leaner tactics (`m13`): inductive parity of consecutive naturals (`n * (n + 1) % 2 = 0`) |
+| 30 | `30_leaner_mod_linear` | `contract` | Leaner tactics (`m5`, `m6`): modular congruence (`n % 4 = 3 => n % 2 = 1`) & linear system (`a + b = 10, a - b = 2 => a = 6`) |
+| 31 | `31_leaner_aux_chain` | `kernel` | Leaner proof terms (`aux32`): 32-deep `as_aux_lemma` auxiliary declaration & replay chain (`aux_chain_32`) |
+| 32 | `32_leaner_classical_em` | `kernel` | Leaner corpus (`classical`): classical excluded middle (`∀ p : Prop, p ∨ ¬p := Classical.em p`) & `Classical.choice` tracking |
+| 33 | `33_leaner_wide_inductive` | `kernel` | Leaner kernel test (`kernel_wide_parameters.lean`): 16-parameter & dependent recursive inductive constructors (`Wide`, `DependentWide`) |
+| 34 | `34_leaner_reduction_rules` | `kernel` | Leaner kernel test (`kernelReductionRules.lean`): 8-ary polymorphic, dependent `Fin`, pair-projection & opaque kernel reduction rules |
 
 ## Included Language Equivalents
 
@@ -44,6 +51,7 @@ Cross-language benchmark suite comparing Dewdrop's first-class prove-only verifi
 | `verus/` | Verus (Rust) | `verus <file.rs>` |
 | `kani/` | Kani (Rust) | `kani <file.rs>` |
 | `lean/` | Lean 4 | `lean <file.lean>` |
+| `leaner/` | [Leaner](https://github.com/Uncharted-Intelligence/leaner) (`Leaner (Lean 4)`) | `leaner/current/bin/lean <file.lean>` (patched Lean 4.35.0 distribution with kernel/runtime fast paths & PGO; runs `lean/` directly) |
 | `leap/` | [Leap](https://github.com/zksecurity/leap) (`Leap (Lean 4)`) | `leap` (`front/bin/lean <file.lean>` with isolated cold `HOME` cache) |
 | `slean/` | [slean](https://github.com/vjeux/slean) (pure-Rust Lean 4 drop-in) | `slean <file.lean>` (runs `lean/` directly) |
 | `leap/` | [Leap Kernel](https://github.com/zksecurity/leap/tree/main/kernel) (`leap-kernel`) | `leap-kernel < <build/benchmarks/formal/bee_lean/file.ndjson>` (safe-Rust verified Lean 4 kernel; runs on Linux x86-64, macOS ARM64, and Linux RISC-V 64) |
@@ -81,7 +89,7 @@ python3 benchmarks/formal/run_formal_benchmarks.py \
 
 ## Methodology Notes
 
-- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `blood --db <empty-dir> check`, `clever prove`, `dafny verify`, `verus`, `kani`, `lean`, `slean`, `bee-lean`, `doppio`, `rocq compile`, `cbmc`, `frama-c -wp`).
+- **Cold prove-only latency:** Every run spawns a fresh verifier process with zero codegen where supported (`dewdrop-dew --prove-only`, `dew prove`, `blood --db <empty-dir> check`, `clever prove`, `dafny verify`, `verus`, `kani`, `lean`, `leaner`, `leap`, `slean`, `leap-kernel`, `bee-lean`, `doppio`, `rocq compile`, `cbmc`, `frama-c -wp`).
 - **Peak RSS:** Measured per process with `/usr/bin/time -f %M`.
 - **Verdict enforcement:** Positive cases (`01`–`09`, `11`–`16`) must pass verification; negative cases (`10_neg_bad_postcondition`, `17_neg_overflow_midpoint`, `18_neg_oob_index`) must fail verification (for Dewdrop: exit `4` with `[REFUTED]` or `[UNDECIDED]`; for Blood: non-zero exit with `invalid_const_expression:` and contract/assertion/overflow refutation; for CleverLang: exit `4` with `FAILED`; for `bee-lean`: exit `1` with `reject:`; for `doppio`: non-zero exit with `verdict 1`/`verdict 2`; for Rocq: non-zero exit with `Error:` proof failure).
 - **Verification class transparency:** Dewdrop `--prove-only` (both native `.dew` and native `.lean`) runs an in-process interval/relational/inductive/ring/bitvec abstract engine + bounded model checker / W^X JIT + linear TCB proof-tape checker (`proof_check.dew`) with zero external SMT solver startup. Blood v0.0.26 has no static `ensures` theorem prover or SMT backend (`compiler/prove` is a BIR safety-check eliminator for bounds/overflow/div/shift, and `pkg/verify`'s `verify.property` returns `Proof.Sampled` rather than a proof); under `blood --db <empty-dir> check`, Blood genuinely and exhaustively verifies **9/18** exact-equivalent cases (`02`, `07`, `08`, `09`, `10`, `12`, `15`, `16`, `18`) at compile time via `pub const` evaluation + `requires`/`ensures` contract and checked-arithmetic checking (including 100,100-state `02_checked_div_safety` and 1,002,001-state `12_ring_poly_identity`), while leaving the remaining 9 unbounded universal/loop/termination cases (`01`, `03`–`06`, `11`, `13`, `14`, `17`) unverified (`—`, rather than weakening them to random sampling or hardcoded counterexamples; note that `blood profile --prove` separately proves `Index`/`int_add` safety on `04`/`05` and flags `int_add` unproved on `17`, and `blood test --engine vm` with `std.Tape` finds shrunk counterexamples on `17`, without proving `ensures` or loop termination). CleverLang `clever prove` runs its built-in bit-vector (CaDiCaL + LRAT) and data/invariant kernels without starting Lean, and drops into its audited Lean 4 backend (`proof by lean:`) on nonlinear arithmetic (`06_gcd_termination`, `12_ring_poly_identity`). SMT/ITP verifiers (Dafny, Verus, Lean 4, `slean`, Rocq, Frama-C/WP) support broader unbounded/higher-order theories at the cost of solver/kernel startup and search time; `bee-lean` and `doppio` measure standalone Lean 4 kernel re-checking of pre-exported `.ndjson` proof terms (excluding Lean elaboration/tactic search); bounded model checkers (Kani, CBMC) unwind loops up to a fixed bound.
