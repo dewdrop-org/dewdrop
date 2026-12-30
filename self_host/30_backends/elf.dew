@@ -518,19 +518,30 @@ local fn elf_scan_routine_trap_mask(module: Words, fixups: Words, row: U32) -> U
     mask
 }
 
-local fn elf_find_trap_stub(trap_islands: Words, grp: U32, from: U32, reason: U32, arch: U32) -> U32 {
-    let cnt = trap_islands.length / 4u32;
-    var k = 0u32;
-    while k < cnt {
-        invariant k <= cnt
-        decreases cnt - k
+local fn elf_find_trap_stub(islands: Words, lo_idx: U32, hi_idx: U32, from: U32, reason: U32, arch: U32) -> U32 {
+    if lo_idx >= hi_idx { return U32_MAX; }
+    var lo = lo_idx;
+    var hi = hi_idx;
+    while lo < hi {
+        invariant lo <= hi && hi <= hi_idx && lo <= hi_idx
+        decreases hi - lo
+        let mid = lo + ((hi - lo) >> 1);
+        if islands[mid * 4u32 + 1u32] < from {
+            lo = mid + 1u32;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > hi_idx { return U32_MAX; }
+    var k = lo;
+    while k < hi_idx {
+        invariant k <= hi_idx
+        decreases hi_idx - k
         let i = k * 4u32;
-        if trap_islands[i] == grp {
-            let ioff = trap_islands[i + 1u32];
-            let imask = trap_islands[i + 2u32];
-            if ioff >= from && ((imask >> reason) & 1u32) != 0u32 {
-                return ioff + elf_trap_stub_offset_in_island(arch, imask, reason);
-            }
+        let ioff = islands[i + 1u32];
+        let imask = islands[i + 2u32];
+        if ((imask >> reason) & 1u32) != 0u32 {
+            return ioff + elf_trap_stub_offset_in_island(arch, imask, reason);
         }
         k = k + 1u32;
     }
@@ -541,8 +552,9 @@ local fn elf_patch_trap_branch(storage: Words, first: U32, at: U32, delta: U32, 
     if arch == TARGET_ARCH_AARCH64 {
         assert(delta <= 134217724u32 || delta >= 4160749568u32);
         let imm26 = (delta >> 2) & 67108863u32;
-        prove imm26 <= 67108863u32;
-        let _ = patch_packed_word(storage, first, at, 335544320u32 | imm26); // b imm26
+        let b_word = 335544320u32 | imm26; // b imm26
+        prove (b_word >> 26) == 5u32;
+        let _ = patch_packed_word(storage, first, at, b_word);
         return;
     }
     if arch == TARGET_ARCH_RISCV64 {
@@ -557,7 +569,6 @@ local fn elf_patch_trap_branch(storage: Words, first: U32, at: U32, delta: U32, 
             let upper = (delta + 2048u32) >> 12;
             let u20 = upper & 1048575u32;
             let lower = (delta - (upper << 12)) & 4095u32;
-            prove u20 <= 1048575u32 && lower <= 4095u32;
             let _ = patch_packed_word(storage, first, at, (u20 << 12) | (29u32 << 7) | 23u32);
             let _ = patch_packed_word(storage, first, at + 4u32, (lower << 20) | (29u32 << 15) | 103u32);
         }
@@ -586,10 +597,24 @@ local fn elf_trap_stub_local_addr(
     if gcnt != 0u32 && (sym_idx >= index_groups.length || index_groups[sym_idx] != grp) {
         return 0u32;
     }
-    let delta = (addr1 - 1u32) - call_off;
-    if arch == TARGET_ARCH_AARCH64 && !(delta <= 134217724u32 || delta >= 4160749568u32) {
-        return 0u32;
+    let target = addr1 - 1u32;
+    if arch == TARGET_ARCH_AARCH64 {
+        if ((target ^ call_off) & 3u32) != 0u32 { return 0u32; }
+        let ok_arm = if target >= call_off { target - call_off <= 134217724u32 } else { call_off - target <= 134217728u32 };
+        if !ok_arm { return 0u32; }
+        return addr1;
     }
+    if arch == TARGET_ARCH_X86_64 {
+        if call_off > U32_MAX - 5u32 { return 0u32; }
+        let pc_next = call_off + 5u32;
+        let ok_x86 = if target >= pc_next { target - pc_next <= 2147483647u32 } else { pc_next - target <= 2147483648u32 };
+        if !ok_x86 { return 0u32; }
+        return addr1;
+    }
+    // TARGET_ARCH_RISCV64: auipc ra, hi20; jalr ra, lo12(ra) signed 32-bit reach
+    // Positive reach is bounded by 0x7FFF_F7FF because `(delta + 2048)` must not wrap I32.
+    let ok_rv = if target >= call_off { target - call_off <= 2147481599u32 } else { call_off - target <= 2147483648u32 };
+    if !ok_rv { return 0u32; }
     addr1
 }
 
@@ -934,7 +959,7 @@ fn patch_native_text(ctx: &ElfEmitCtx, layout: U64, thunk_syms: Words, thunk_bas
                         relocations = relocations + 1;
                     }
                 } else if kind == ELF_FIXUP_TRAP_STUB {
-                    let stub_off = elf_find_trap_stub(trap_islands, 0u32, from, destination & 7u32, arch);
+                    let stub_off = elf_find_trap_stub(trap_islands, 0u32, trap_islands.length / 4u32, from, destination & 7u32, arch);
                     assert(stub_off != U32_MAX);
                     elf_patch_trap_branch(storage, first, at, stub_off - from, arch);
                 } else if kind == 4 {
@@ -2104,6 +2129,58 @@ fn patch_native_text_locality(ctx: &ElfEmitCtx, index_groups: Words, rel_and_lay
             elf_count_trap_island_relocs(module, addresses, index_groups, trap_islands, u32_pair(g, group_count), arch);
         g = g + 1u32;
     }
+    let grp_isl_buf: Array<U32> = [];
+    let grp_isl_off: Array<U32> = [];
+    let ti_cnt = trap_islands.length / 4u32;
+    if ti_cnt != 0u32 {
+        let grp_cnts: Array<U32> = [];
+        append_zero_words(&grp_cnts, group_count + 1u32);
+        var tk = 0u32;
+        while tk < ti_cnt {
+            invariant tk <= ti_cnt
+            decreases ti_cnt - tk
+            let ig = trap_islands[tk * 4u32];
+            if ig <= group_count { grp_cnts[ig] = grp_cnts[ig] + 1u32; }
+            tk = tk + 1u32;
+        }
+        let n_grps = group_count + 1u32;
+        append_zero_words(&grp_isl_off, n_grps + 1u32);
+        var gc = 0u32;
+        var acc = 0u32;
+        while gc < n_grps {
+            invariant gc <= n_grps
+            decreases n_grps - gc
+            grp_isl_off[gc] = acc;
+            acc = acc + grp_cnts[gc];
+            gc = gc + 1u32;
+        }
+        grp_isl_off[n_grps] = acc;
+        append_zero_words(&grp_isl_buf, acc * 4u32);
+        let grp_wr: Array<U32> = [];
+        gc = 0u32;
+        while gc < n_grps {
+            invariant gc <= n_grps
+            decreases n_grps - gc
+            grp_wr.push(grp_isl_off[gc]);
+            gc = gc + 1u32;
+        }
+        tk = 0u32;
+        while tk < ti_cnt {
+            invariant tk <= ti_cnt
+            decreases ti_cnt - tk
+            let tb = tk * 4u32;
+            let ig = trap_islands[tb];
+            if ig <= group_count {
+                let dst = grp_wr[ig] * 4u32;
+                grp_isl_buf[dst] = ig;
+                grp_isl_buf[dst + 1u32] = trap_islands[tb + 1u32];
+                grp_isl_buf[dst + 2u32] = trap_islands[tb + 2u32];
+                grp_isl_buf[dst + 3u32] = trap_islands[tb + 3u32];
+                grp_wr[ig] = grp_wr[ig] + 1u32;
+            }
+            tk = tk + 1u32;
+        }
+    }
     var payload = 0u32;
     ordinal = 0;
     while ordinal < end {
@@ -2136,7 +2213,9 @@ fn patch_native_text_locality(ctx: &ElfEmitCtx, index_groups: Words, rel_and_lay
                         rel_and_layout[2 + grp] = rel_and_layout[2 + grp] + 1;
                     }
                 } else if kind == ELF_FIXUP_TRAP_STUB {
-                    let stub_off = elf_find_trap_stub(trap_islands, grp, from, destination & 7u32, arch);
+                    let lo_i = if grp + 1u32 < grp_isl_off.length { grp_isl_off[grp] } else { 0u32 };
+                    let hi_i = if grp + 1u32 < grp_isl_off.length { grp_isl_off[grp + 1u32] } else { 0u32 };
+                    let stub_off = elf_find_trap_stub(&grp_isl_buf, lo_i, hi_i, from, destination & 7u32, arch);
                     assert(stub_off != U32_MAX);
                     elf_patch_trap_branch(storage, first, at, stub_off - from, arch);
                 } else if kind == 4 {
@@ -3186,20 +3265,52 @@ fn emit_native_debug_bodies(module: Words, target: U32, routines: Words, bufs: &
                 continue;
             }
             let fn_al = elf_fn_align(module, row);
-            let aligned = align_to(extent, fn_al);
-            if aligned < extent || aligned > 2147483647u32 { return 1; }
-            extent = aligned;
-            module[module_info(module) + 26] = extent;
+            var prev_extent = extent;
+            var aligned = align_to(prev_extent, fn_al);
+            if aligned < prev_extent || aligned > 2147483647u32 { return 1; }
+            if is_rv && rv_chunk_mask != 0u32 && aligned - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN {
+                let iat0 = align_to(prev_extent, 4u32);
+                let isz0 = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
+                if iat0 < prev_extent || isz0 > 2147483647u32 - iat0 { return 1; }
+                trap_islands.push(0u32);
+                trap_islands.push(iat0);
+                trap_islands.push(rv_chunk_mask);
+                trap_islands.push(isz0);
+                prev_extent = iat0 + isz0;
+                rv_chunk_start = prev_extent;
+                rv_chunk_mask = 0u32;
+                aligned = align_to(prev_extent, fn_al);
+                if aligned < prev_extent || aligned > 2147483647u32 { return 1; }
+            }
+            module[module_info(module) + 26] = aligned;
             if (module[row + 14] & 1) == 0 || module[row + MOD_FN_BODY_STORE] != 0 {
                 let err = emit_native_body(module, u32_pair(row, target), overflow, patches, spans, scratch_tape);
                 if err != 0 { return err; }
             }
-            module[row + 11] = extent;
             let count = module[row + 17];
-            if count > 2147483647u32 - extent { return 1; }
-            extent = extent + count;
+            if count > 2147483647u32 - aligned { return 1; }
+            if is_rv && rv_chunk_mask != 0u32 && ((aligned + count) - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN || aligned - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN) {
+                let iat1 = align_to(prev_extent, 4u32);
+                let isz1 = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
+                if iat1 < prev_extent || isz1 > 2147483647u32 - iat1 { return 1; }
+                trap_islands.push(0u32);
+                trap_islands.push(iat1);
+                trap_islands.push(rv_chunk_mask);
+                trap_islands.push(isz1);
+                prev_extent = iat1 + isz1;
+                rv_chunk_start = prev_extent;
+                rv_chunk_mask = 0u32;
+                aligned = align_to(prev_extent, fn_al);
+                if aligned < prev_extent || aligned > 2147483647u32 || count > 2147483647u32 - aligned { return 1; }
+            }
+            module[row + 11] = aligned;
+            extent = aligned + count;
             if is_rv {
-                rv_chunk_mask = rv_chunk_mask | elf_scan_routine_trap_mask(module, patches, row);
+                let rmask = elf_scan_routine_trap_mask(module, patches, row);
+                if rmask != 0u32 {
+                    if rv_chunk_mask == 0u32 { rv_chunk_start = aligned; }
+                    rv_chunk_mask = rv_chunk_mask | rmask;
+                }
                 if rv_chunk_mask != 0u32 && extent - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN {
                     let iat = align_to(extent, 4u32);
                     let isz = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
@@ -3935,10 +4046,25 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                     }
                     let grp = index_groups[module[row + 10]];
                     let fn_al = elf_fn_align(module, row);
-                    let aligned = align_to(extents[grp], fn_al);
-                    if aligned < extents[grp] || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
-                    let extent = aligned;
-                    if align_loops || debugging { module[module_info(module) + 26] = extent; }
+                    var prev_extent = extents[grp];
+                    var aligned = align_to(prev_extent, fn_al);
+                    if aligned < prev_extent || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
+                    if is_rv && rv_chunk_masks[grp] != 0u32 && aligned - rv_chunk_starts[grp] >= ELF_RV_TRAP_ISLAND_SPAN {
+                        let iat0 = align_to(prev_extent, 4u32);
+                        let isz0 = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_masks[grp]);
+                        if iat0 < prev_extent || isz0 > 2147483647u32 - iat0 { if par_wave { let _ = par_emit_end(); } return 1; }
+                        trap_islands.push(grp);
+                        trap_islands.push(iat0);
+                        trap_islands.push(rv_chunk_masks[grp]);
+                        trap_islands.push(isz0);
+                        prev_extent = iat0 + isz0;
+                        extents[grp] = prev_extent;
+                        rv_chunk_starts[grp] = prev_extent;
+                        rv_chunk_masks[grp] = 0u32;
+                        aligned = align_to(prev_extent, fn_al);
+                        if aligned < prev_extent || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
+                    }
+                    if align_loops || debugging { module[module_info(module) + 26] = aligned; }
                     let suppress_dbg = debugging && grp != 0u32;
                     if suppress_dbg { module[dbg_info_slot] = saved_dbg_profile & (U32_MAX ^ 3u32); }
                     var body_err = 0u32;
@@ -3960,12 +4086,30 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                     }
                     if suppress_dbg { module[dbg_info_slot] = saved_dbg_profile; }
                     if body_err != 0 { if par_wave { let _ = par_emit_end(); } return body_err; }
-                    module[row + 11] = extent;
                     let count = module[row + 17];
-                    if count > 2147483647u32 - extent { if par_wave { let _ = par_emit_end(); } return 1; }
-                    extents[grp] = extent + count;
+                    if count > 2147483647u32 - aligned { if par_wave { let _ = par_emit_end(); } return 1; }
+                    if is_rv && rv_chunk_masks[grp] != 0u32 && ((aligned + count) - rv_chunk_starts[grp] >= ELF_RV_TRAP_ISLAND_SPAN || aligned - rv_chunk_starts[grp] >= ELF_RV_TRAP_ISLAND_SPAN) {
+                        let iat1 = align_to(prev_extent, 4u32);
+                        let isz1 = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_masks[grp]);
+                        if iat1 < prev_extent || isz1 > 2147483647u32 - iat1 { if par_wave { let _ = par_emit_end(); } return 1; }
+                        trap_islands.push(grp);
+                        trap_islands.push(iat1);
+                        trap_islands.push(rv_chunk_masks[grp]);
+                        trap_islands.push(isz1);
+                        prev_extent = iat1 + isz1;
+                        rv_chunk_starts[grp] = prev_extent;
+                        rv_chunk_masks[grp] = 0u32;
+                        aligned = align_to(prev_extent, fn_al);
+                        if aligned < prev_extent || aligned > 2147483647u32 || count > 2147483647u32 - aligned { if par_wave { let _ = par_emit_end(); } return 1; }
+                    }
+                    module[row + 11] = aligned;
+                    extents[grp] = aligned + count;
                     if is_rv {
-                        rv_chunk_masks[grp] = rv_chunk_masks[grp] | elf_scan_routine_trap_mask(module, &patches, row);
+                        let rmask = elf_scan_routine_trap_mask(module, &patches, row);
+                        if rmask != 0u32 {
+                            if rv_chunk_masks[grp] == 0u32 { rv_chunk_starts[grp] = aligned; }
+                            rv_chunk_masks[grp] = rv_chunk_masks[grp] | rmask;
+                        }
                         if rv_chunk_masks[grp] != 0u32 && extents[grp] - rv_chunk_starts[grp] >= ELF_RV_TRAP_ISLAND_SPAN {
                             let iat = align_to(extents[grp], 4u32);
                             let isz = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_masks[grp]);
@@ -4007,10 +4151,24 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                     continue;
                 }
                 let fn_al = elf_fn_align(module, row);
-                let aligned = align_to(extent, fn_al);
-                if aligned < extent || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
-                extent = aligned;
-                if align_loops { module[module_info(module) + 26] = extent; }
+                var prev_extent = extent;
+                var aligned = align_to(prev_extent, fn_al);
+                if aligned < prev_extent || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
+                if is_rv && rv_chunk_mask != 0u32 && aligned - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN {
+                    let iat0 = align_to(prev_extent, 4u32);
+                    let isz0 = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
+                    if iat0 < prev_extent || isz0 > 2147483647u32 - iat0 { if par_wave { let _ = par_emit_end(); } return 1; }
+                    trap_islands.push(0u32);
+                    trap_islands.push(iat0);
+                    trap_islands.push(rv_chunk_mask);
+                    trap_islands.push(isz0);
+                    prev_extent = iat0 + isz0;
+                    rv_chunk_start = prev_extent;
+                    rv_chunk_mask = 0u32;
+                    aligned = align_to(prev_extent, fn_al);
+                    if aligned < prev_extent || aligned > 2147483647u32 { if par_wave { let _ = par_emit_end(); } return 1; }
+                }
+                if align_loops { module[module_info(module) + 26] = aligned; }
                 if (module[row + 14] & 1) == 0 || module[row + MOD_FN_BODY_STORE] != 0 {
                     let packed = module[row + 11];
                     if par_wave && (module[row + 14] & 1) != 0 && job_of_ordinal[ordinal - wave_start] != 0 {
@@ -4030,12 +4188,30 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                         if err != 0 { if par_wave { let _ = par_emit_end(); } return err; }
                     }
                 }
-                module[row + 11] = extent;
                 let count = module[row + 17];
-                if count > 2147483647u32 - extent { if par_wave { let _ = par_emit_end(); } return 1; }
-                extent = extent + count;
+                if count > 2147483647u32 - aligned { if par_wave { let _ = par_emit_end(); } return 1; }
+                if is_rv && rv_chunk_mask != 0u32 && ((aligned + count) - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN || aligned - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN) {
+                    let iat1 = align_to(prev_extent, 4u32);
+                    let isz1 = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
+                    if iat1 < prev_extent || isz1 > 2147483647u32 - iat1 { if par_wave { let _ = par_emit_end(); } return 1; }
+                    trap_islands.push(0u32);
+                    trap_islands.push(iat1);
+                    trap_islands.push(rv_chunk_mask);
+                    trap_islands.push(isz1);
+                    prev_extent = iat1 + isz1;
+                    rv_chunk_start = prev_extent;
+                    rv_chunk_mask = 0u32;
+                    aligned = align_to(prev_extent, fn_al);
+                    if aligned < prev_extent || aligned > 2147483647u32 || count > 2147483647u32 - aligned { if par_wave { let _ = par_emit_end(); } return 1; }
+                }
+                module[row + 11] = aligned;
+                extent = aligned + count;
                 if is_rv {
-                    rv_chunk_mask = rv_chunk_mask | elf_scan_routine_trap_mask(module, &patches, row);
+                    let rmask = elf_scan_routine_trap_mask(module, &patches, row);
+                    if rmask != 0u32 {
+                        if rv_chunk_mask == 0u32 { rv_chunk_start = aligned; }
+                        rv_chunk_mask = rv_chunk_mask | rmask;
+                    }
                     if rv_chunk_mask != 0u32 && extent - rv_chunk_start >= ELF_RV_TRAP_ISLAND_SPAN {
                         let iat = align_to(extent, 4u32);
                         let isz = elf_trap_island_size(TARGET_ARCH_RISCV64, rv_chunk_mask);
