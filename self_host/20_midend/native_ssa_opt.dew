@@ -10381,6 +10381,360 @@ local fn native_cse_and_fwd_object_loads_it(tape: &InstructionTape, module: Word
     }
 }
 
+local fn nso_ref_addr_decomp_it(tape: &InstructionTape, addr_in: U32) -> U64 {
+    let addr = nso_unalias_it(tape, addr_in);
+    let n_nodes = tape.len();
+    if addr < TAPE_FIRST_NODE || addr >= n_nodes { return 0u64; }
+    if (&tape.items[addr]).kind.raw() == OP_I64_ADD {
+        let l = nso_unalias_it(tape, (&tape.items[addr]).prop_1);
+        let r = nso_unalias_it(tape, (&tape.items[addr]).prop_2);
+        if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+            let bits = tape.const_get_bits(NodeId::NodeId(r));
+            if u32_high(bits) == 0u32 && u32_low(bits) < 512u32 {
+                return u32_pair(l, u32_low(bits));
+            }
+        }
+        if l >= TAPE_FIRST_NODE && l < n_nodes && (&tape.items[l]).kind.raw() == OP_CONST {
+            let bits = tape.const_get_bits(NodeId::NodeId(l));
+            if u32_high(bits) == 0u32 && u32_low(bits) < 512u32 {
+                return u32_pair(r, u32_low(bits));
+            }
+        }
+    }
+    u32_pair(addr, 0u32)
+}
+
+// CSE & store-to-load forwarding for checked `&Struct` `SVC_REF_GET32` / `SVC_REF_SET32`
+// accesses (function-wide for immutable fields, intra-block + single-predecessor forward
+// branches for mutable fields) plus dominating `OP_U32_PAIR` CSE so 64-bit fused reads
+// keep single-use halves and are reused directly across dominated blocks.
+local fn native_cse_and_fwd_ref_loads_it(tape: &InstructionTape, module: Words, result: U32) -> Bool {
+    let n_nodes = tape.len();
+    if n_nodes < 6u32 { return false; }
+    var ref_get_cnt = 0u32;
+    var has_obj_replace = false;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_REF_GET32 { ref_get_cnt = ref_get_cnt + 1u32; }
+        } else if op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY || op == OP_OBJECT_REGION ||
+            op == OP_CALL_INDIRECT || op == OP_ATOMIC_LOAD ||
+            (freestanding_module(module) && (op == OP_MEM_STORE || op == OP_MEM_BULK)) {
+            has_obj_replace = true;
+        }
+        id = id + 1u32;
+    }
+    if ref_get_cnt < 2u32 { return false; }
+
+    let blk_of_buf: Array<U32> = [];
+    let idom_buf: Array<U32> = [];
+    let blk_of = &blk_of_buf;
+    let idom = &idom_buf;
+    let _ = nso_build_blk_idom_it(tape, blk_of, idom);
+
+    // Count block predecessors so single-predecessor forward children inherit mut_tab.
+    let blk_preds_buf: Array<U32> = [];
+    let blk_preds = &blk_preds_buf;
+    let can_snap = tape.flags.has(TAPE_FLAG_CONTROL);
+    if can_snap {
+        append_zero_words(blk_preds, n_nodes);
+        var live_p = true;
+        var pid = TAPE_FIRST_NODE;
+        while pid < n_nodes {
+            invariant pid >= TAPE_FIRST_NODE && pid <= n_nodes
+            decreases n_nodes - pid
+            let pop = (&tape.items[pid]).kind.raw();
+            if pop == OP_BLOCK {
+                if live_p && pid > TAPE_FIRST_NODE { blk_preds[pid] = blk_preds[pid] + 1u32; }
+                live_p = true;
+            } else if pop == OP_BRANCH {
+                if live_p {
+                    let yt = (&tape.items[pid]).prop_2;
+                    let nt = (&tape.items[pid]).prop_6;
+                    if yt >= TAPE_FIRST_NODE && yt < n_nodes { blk_preds[yt] = blk_preds[yt] + 1u32; }
+                    if nt >= TAPE_FIRST_NODE && nt < n_nodes { blk_preds[nt] = blk_preds[nt] + 1u32; }
+                }
+                live_p = false;
+            } else if pop == OP_EDGE {
+                if live_p {
+                    let tgt = (&tape.items[pid]).prop_2;
+                    if tgt >= TAPE_FIRST_NODE && tgt < n_nodes { blk_preds[tgt] = blk_preds[tgt] + 1u32; }
+                }
+                live_p = false;
+            } else if pop == OP_MATCH_TABLE {
+                if live_p {
+                    let cnt = (&tape.items[pid]).prop_3;
+                    var ti = 0u32;
+                    while ti < cnt && pid + 1u32 + ti < n_nodes {
+                        let mt = (&tape.items[pid + 1u32 + ti]).prop_2;
+                        if mt >= TAPE_FIRST_NODE && mt < n_nodes { blk_preds[mt] = blk_preds[mt] + 1u32; }
+                        ti = ti + 1u32;
+                    }
+                    let df = (&tape.items[pid]).prop_2;
+                    if df >= TAPE_FIRST_NODE && df < n_nodes { blk_preds[df] = blk_preds[df] + 1u32; }
+                }
+                live_p = false;
+            } else if pop == OP_RETURN || pop == OP_TRAP || pop == OP_UNREACHABLE {
+                live_p = false;
+            }
+            pid = pid + 1u32;
+        }
+    }
+
+    let snap_blk_buf: Array<U32> = [];
+    let snap_off_buf: Array<U32> = [];
+    let snap_len_buf: Array<U32> = [];
+    let snap_data_buf: Array<U32> = [];
+    let snap_blk = &snap_blk_buf;
+    let snap_off = &snap_off_buf;
+    let snap_len = &snap_len_buf;
+    let snap_data = &snap_data_buf;
+
+    // Function-wide immutable ref loads: stride 5: [base, off, rty, blk, def_id]
+    let imm_tab: Array<U32> = [];
+    // Intra-block / single-pred mutable ref values: stride 4: [base, off, rty, val_id]
+    let mut_tab: Array<U32> = [];
+    // Dominating OP_U32_PAIR CSE: stride 5: [lo, hi, rty, blk, def_id]
+    let pair_tab: Array<U32> = [];
+    var changed = false;
+
+    id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_BLOCK {
+            mut_tab.truncate(0u32);
+            if can_snap && blk_preds[id] == 1u32 {
+                var si = 0u32;
+                while si < snap_blk.length {
+                    if snap_blk[si] == id {
+                        let so = snap_off[si];
+                        let sl = snap_len[si];
+                        var sk = 0u32;
+                        while sk < sl && so + sk < snap_data.length {
+                            mut_tab.push(snap_data[so + sk]);
+                            sk = sk + 1u32;
+                        }
+                        break;
+                    }
+                    si = si + 1u32;
+                }
+            }
+        } else if op == OP_BRANCH {
+            if can_snap && mut_tab.length != 0u32 && snap_blk.length < 64u32 && snap_data.length < 4096u32 {
+                let yt = (&tape.items[id]).prop_2;
+                let nt = (&tape.items[id]).prop_6;
+                if yt > id && yt < n_nodes && blk_preds[yt] == 1u32 {
+                    snap_blk.push(yt);
+                    snap_off.push(snap_data.length);
+                    snap_len.push(mut_tab.length);
+                    var sk = 0u32;
+                    while sk < mut_tab.length { snap_data.push(mut_tab[sk]); sk = sk + 1u32; }
+                }
+                if nt > id && nt < n_nodes && nt != yt && blk_preds[nt] == 1u32 && snap_blk.length < 64u32 && snap_data.length < 4096u32 {
+                    snap_blk.push(nt);
+                    snap_off.push(snap_data.length);
+                    snap_len.push(mut_tab.length);
+                    var sk = 0u32;
+                    while sk < mut_tab.length { snap_data.push(mut_tab[sk]); sk = sk + 1u32; }
+                }
+            }
+            mut_tab.truncate(0u32);
+        } else if op == OP_EDGE {
+            if can_snap && mut_tab.length != 0u32 && snap_blk.length < 64u32 && snap_data.length < 4096u32 {
+                let tgt = (&tape.items[id]).prop_2;
+                if tgt > id && tgt < n_nodes && blk_preds[tgt] == 1u32 {
+                    snap_blk.push(tgt);
+                    snap_off.push(snap_data.length);
+                    snap_len.push(mut_tab.length);
+                    var sk = 0u32;
+                    while sk < mut_tab.length { snap_data.push(mut_tab[sk]); sk = sk + 1u32; }
+                }
+            }
+            mut_tab.truncate(0u32);
+        } else if op == OP_RETURN || op == OP_MATCH_TABLE || op == OP_TRAP || op == OP_UNREACHABLE ||
+            op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_BLACK_BOX ||
+            op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY ||
+            op == OP_OBJECT_REGION || op == OP_SCRATCH_RESTORE ||
+            (freestanding_module(module) && (op == OP_MEM_STORE || op == OP_MEM_BULK)) ||
+            (op >= OP_ATOMIC_LOAD && op <= OP_ATOMIC_CAS) {
+            mut_tab.truncate(0u32);
+        } else if op == OP_MEM_LOAD {
+            if ((&tape.items[id]).prop_2 & 416u32) != 0u32 { mut_tab.truncate(0u32); }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[id]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_REF_GET32 && id != result {
+                let a0 = (&tape.items[id]).prop_2;
+                if a0 >= TAPE_FIRST_NODE && a0 < n_nodes && (&tape.items[a0]).kind.raw() == OP_ARG_LINK && (&tape.items[a0]).prop_2 == 0u32 {
+                    let dec = nso_ref_addr_decomp_it(tape, (&tape.items[a0]).prop_1);
+                    let base = u32_low(dec);
+                    let off = u32_high(dec);
+                    let rty = (&tape.items[id]).item_type.raw();
+                    var hit = 0u32;
+                    if !has_obj_replace && base >= TAPE_FIRST_NODE && base < n_nodes {
+                        let bty = repr_type(module, (&tape.items[base]).item_type.raw());
+                        if nominal_ref(bty) && native_struct_word_immutable(module, nominal_ref_target(bty), off) {
+                            let ilen = imm_tab.length;
+                            var ii = 0u32;
+                            let blk = blk_of[id];
+                            while ilen - ii >= 5u32 {
+                                invariant ii <= ilen
+                                decreases ilen - ii
+                                if imm_tab[ii] == base && imm_tab[ii + 1u32] == off && imm_tab[ii + 2u32] == rty &&
+                                    nso_blk_dominates(idom, imm_tab[ii + 3u32], blk) {
+                                    hit = imm_tab[ii + 4u32];
+                                    break;
+                                }
+                                ii = ii + 5u32;
+                            }
+                            if hit == 0u32 && imm_tab.length < 320u32 {
+                                imm_tab.push(base);
+                                imm_tab.push(off);
+                                imm_tab.push(rty);
+                                imm_tab.push(blk);
+                                imm_tab.push(id);
+                            }
+                        }
+                    }
+                    if hit == 0u32 {
+                        let mlen = mut_tab.length;
+                        var mi = 0u32;
+                        while mlen - mi >= 4u32 {
+                            invariant mi <= mlen
+                            decreases mlen - mi
+                            if mut_tab[mi] == base && mut_tab[mi + 1u32] == off && mut_tab[mi + 2u32] == rty {
+                                hit = mut_tab[mi + 3u32];
+                                break;
+                            }
+                            mi = mi + 4u32;
+                        }
+                        if hit == 0u32 && base >= TAPE_FIRST_NODE && mut_tab.length < 128u32 {
+                            mut_tab.push(base);
+                            mut_tab.push(off);
+                            mut_tab.push(rty);
+                            mut_tab.push(id);
+                        }
+                    }
+                    if hit >= TAPE_FIRST_NODE && hit < id {
+                        (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+                        (&tape.items[id]).prop_1 = hit;
+                        (&tape.items[id]).prop_2 = 0u32;
+                        (&tape.items[id]).prop_3 = 0u32;
+                        (&tape.items[id]).prop_4 = 0u32;
+                        (&tape.items[id]).prop_5 = 0u32;
+                        (&tape.items[id]).prop_6 = 0u32;
+                        tape.header_add_flag(131072u32);
+                        changed = true;
+                    }
+                }
+            } else if svc == SVC_REF_SET32 {
+                let a0 = (&tape.items[id]).prop_2;
+                let a1 = if a0 >= TAPE_FIRST_NODE && a0 < n_nodes && (&tape.items[a0]).kind.raw() == OP_ARG_LINK {
+                    (&tape.items[a0]).prop_2
+                } else { 0u32 };
+                if a1 >= TAPE_FIRST_NODE && a1 < n_nodes && (&tape.items[a1]).kind.raw() == OP_ARG_LINK && (&tape.items[a1]).prop_2 == 0u32 {
+                    let dec = nso_ref_addr_decomp_it(tape, (&tape.items[a0]).prop_1);
+                    let base = u32_low(dec);
+                    let off = u32_high(dec);
+                    let val = nso_unalias_it(tape, (&tape.items[a1]).prop_1);
+                    if base >= TAPE_FIRST_NODE && base < n_nodes && nominal_ref(repr_type(module, (&tape.items[base]).item_type.raw())) {
+                        var wi = 0u32;
+                        var ri = 0u32;
+                        let mlen = mut_tab.length;
+                        while mlen - ri >= 4u32 {
+                            invariant ri <= mlen
+                            decreases mlen - ri
+                            let moff = mut_tab[ri + 1u32];
+                            if moff != off {
+                                if wi != ri {
+                                    mut_tab[wi] = mut_tab[ri];
+                                    mut_tab[wi + 1u32] = mut_tab[ri + 1u32];
+                                    mut_tab[wi + 2u32] = mut_tab[ri + 2u32];
+                                    mut_tab[wi + 3u32] = mut_tab[ri + 3u32];
+                                }
+                                wi = wi + 4u32;
+                            }
+                            ri = ri + 4u32;
+                        }
+                        mut_tab.truncate(wi);
+                        if val >= TAPE_FIRST_NODE && val < n_nodes && mut_tab.length < 128u32 {
+                            mut_tab.push(base);
+                            mut_tab.push(off);
+                            mut_tab.push((&tape.items[val]).item_type.raw());
+                            mut_tab.push(val);
+                        }
+                    } else {
+                        mut_tab.truncate(0u32);
+                    }
+                } else {
+                    mut_tab.truncate(0u32);
+                }
+            } else if svc != SVC_REF_GET64 && svc != SVC_ARRAY_GET32 && svc != SVC_ARRAY_GET64 &&
+                svc != SVC_VIEW_GET32 && svc != SVC_VIEW_GET64 &&
+                svc != SVC_ARRAY_LEN32 && svc != SVC_ARRAY_LEN64 &&
+                svc != SVC_VIEW_LEN32 && svc != SVC_VIEW_LEN64 &&
+                svc != SVC_ARRAY_BORROW && svc != SVC_ARRAY_REF {
+                mut_tab.truncate(0u32);
+            }
+        } else if op == OP_U32_PAIR && id != result {
+            let plo = nso_unalias_it(tape, (&tape.items[id]).prop_1);
+            let phi = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            let pty = (&tape.items[id]).item_type.raw();
+            var phit = 0u32;
+            if plo >= TAPE_FIRST_NODE && plo < id && phi >= TAPE_FIRST_NODE && phi < id &&
+                (&tape.items[plo]).kind.raw() == OP_U32_LOW && (&tape.items[phi]).kind.raw() == OP_U32_HIGH {
+                let s0 = nso_unalias_it(tape, (&tape.items[plo]).prop_1);
+                let s1 = nso_unalias_it(tape, (&tape.items[phi]).prop_1);
+                if s0 >= TAPE_FIRST_NODE && s0 < id && s0 == s1 && (&tape.items[s0]).item_type.raw() == pty {
+                    phit = s0;
+                }
+            }
+            let blk = blk_of[id];
+            if phit == 0u32 {
+                let plen = pair_tab.length;
+                var pi = 0u32;
+                while plen - pi >= 5u32 {
+                    invariant pi <= plen
+                    decreases plen - pi
+                    if pair_tab[pi] == plo && pair_tab[pi + 1u32] == phi && pair_tab[pi + 2u32] == pty &&
+                        nso_blk_dominates(idom, pair_tab[pi + 3u32], blk) {
+                        phit = pair_tab[pi + 4u32];
+                        break;
+                    }
+                    pi = pi + 5u32;
+                }
+            }
+            if phit >= TAPE_FIRST_NODE && phit < id {
+                (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
+                (&tape.items[id]).prop_1 = phit;
+                (&tape.items[id]).prop_2 = 0u32;
+                (&tape.items[id]).prop_3 = 0u32;
+                (&tape.items[id]).prop_4 = 0u32;
+                (&tape.items[id]).prop_5 = 0u32;
+                (&tape.items[id]).prop_6 = 0u32;
+                tape.header_add_flag(131072u32);
+                changed = true;
+            } else if pair_tab.length < 320u32 {
+                pair_tab.push(plo);
+                pair_tab.push(phi);
+                pair_tab.push(pty);
+                pair_tab.push(blk);
+                pair_tab.push(id);
+            }
+        }
+        id = id + 1u32;
+    }
+    if changed {
+        nso_canon_aliases_range_it(tape, TAPE_FIRST_NODE);
+    }
+    changed
+}
+
 // C01-21: Sink cold trap-only blocks (`OP_BLOCK ... OP_TRAP/OP_UNREACHABLE`, non-loop,
 // non-fallthrough, not containing `result_in` or `params_end`) to the end of the native
 // `InstructionTape` for improved I-cache locality and fallthrough layout.
@@ -18429,6 +18783,9 @@ fn native_run_ssa_mid_end_it(tape: &InstructionTape, result_in: NodeId, prof: Ta
         var licm_dirty = 0u32;
         if (feats & ME_FEAT_REF_GET32) != 0u32 {
             result = native_hoist_struct_fields(tape, module, result, dbg);
+            if native_cse_and_fwd_ref_loads_it(tape, module, result) {
+                licm_dirty = licm_dirty | ME_DIRTY_ARITH;
+            }
         }
         if (feats & (ME_FEAT_ARR_BORROW | ME_FEAT_VIEW_OPEN)) != 0u32 {
             result = native_hoist_array_borrows(tape, result, dbg);
