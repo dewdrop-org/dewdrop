@@ -13659,6 +13659,115 @@ fn x86_coalesce_vec_fma(tape: &InstructionTape) -> Unit {
     }
 }
 
+// Coalesce single-use scalar FMA accumulator producers directly into the FMA's XMM home
+// (when that XMM register is free on (acc .. row) and unused by the multiply operands),
+// eliminating redundant `vmovaps` copies across dot-product and complex-multiply chains.
+local fn x86_can_coalesce_scalar_acc(tape: &InstructionTape, start: U32, stop: U32, acc_home: U32) -> Bool {
+    returns(r => r || !r)
+    let tlen = tape.len();
+    if stop <= start || stop >= tlen || acc_home < HOME_XMM_TAG { return false; }
+    prove stop > start && stop < tlen;
+    let acc_reg = acc_home & 15u32;
+    var scan = start + 1u32;
+    while scan < stop {
+        invariant scan <= stop
+        decreases stop - scan
+        let sop = (&tape.items[scan]).kind.raw();
+        if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_EDGE || sop == OP_RETURN ||
+            sop == OP_CALL || sop == OP_RUNTIME_CALL || sop == OP_OBJECT_ELIDED ||
+            sop == OP_OBJECT_ALLOC || sop == OP_OBJECT_COPY || sop == OP_OBJECT_REPLACE ||
+            sop == OP_OBJECT_REGION || sop == OP_SCRATCH_MARK || sop == OP_SCRATCH_RESTORE ||
+            native_call_like_op(sop) || (native_effect_op(sop) && sop != OP_MEM_LOAD && sop != OP_MEM_STORE) ||
+            packed_mem_op(sop) || byte_reduce_opcode(sop) {
+            return false;
+        }
+        let sh = (&tape.items[scan]).prop_5;
+        if sh >= HOME_XMM_TAG && (sh & 15u32) == acc_reg { return false; }
+        let p1 = x86p_unalias(tape, (&tape.items[scan]).prop_1);
+        if p1 >= TAPE_FIRST_NODE && p1 < tlen && x86_xmm_home_reg_it(tape, p1) == acc_reg + 1u32 { return false; }
+        let p2 = x86p_unalias(tape, (&tape.items[scan]).prop_2);
+        if p2 >= TAPE_FIRST_NODE && p2 < tlen && x86_xmm_home_reg_it(tape, p2) == acc_reg + 1u32 { return false; }
+        scan = scan + 1u32;
+    }
+    true
+}
+
+local fn x86_try_coalesce_scalar_fma_row(tape: &InstructionTape, row: U32) -> Unit {
+    let tlen = tape.len();
+    if row < TAPE_FIRST_NODE || row >= tlen { return; }
+    let acc = x86p_unalias(tape, (&tape.items[row]).prop_1);
+    if acc < TAPE_FIRST_NODE || acc >= row { return; }
+    let aop = (&tape.items[acc]).kind.raw();
+    if !(float_arithmetic(aop) || native_fma_op(aop) || float_unary(aop) || aop == OP_MEM_LOAD) { return; }
+    if (&tape.items[acc]).prop_4 != row || ((&tape.items[acc]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 { return; }
+    let ah = (&tape.items[acc]).prop_5;
+    let dh = (&tape.items[row]).prop_5;
+    if dh < HOME_XMM_TAG || ah == dh { return; }
+    let mul = (&tape.items[row]).prop_2;
+    if mul < TAPE_FIRST_NODE || mul >= tlen { return; }
+    let mx = x86p_unalias(tape, (&tape.items[mul]).prop_1);
+    let my = x86p_unalias(tape, (&tape.items[mul]).prop_2);
+    let dreg = (dh & 15u32) + 1u32;
+    if (mx >= TAPE_FIRST_NODE && mx < tlen && x86_xmm_home_reg_it(tape, mx) == dreg) ||
+        (my >= TAPE_FIRST_NODE && my < tlen && x86_xmm_home_reg_it(tape, my) == dreg) {
+        return;
+    }
+    // If `acc` itself is an FMA, its multiply operands must not occupy `dh` either.
+    if native_fma_op(aop) {
+        let amul = (&tape.items[acc]).prop_2;
+        if amul >= TAPE_FIRST_NODE && amul < tlen {
+            let amx = x86p_unalias(tape, (&tape.items[amul]).prop_1);
+            let amy = x86p_unalias(tape, (&tape.items[amul]).prop_2);
+            if (amx >= TAPE_FIRST_NODE && amx < tlen && x86_xmm_home_reg_it(tape, amx) == dreg) ||
+                (amy >= TAPE_FIRST_NODE && amy < tlen && x86_xmm_home_reg_it(tape, amy) == dreg) {
+                return;
+            }
+        }
+    }
+    // Verify no live XMM value already holds `dh` across `acc` (any operand of `acc` in `dh` must die at `acc`).
+    var chk = TAPE_FIRST_NODE;
+    while chk < acc {
+        invariant chk <= acc
+        decreases acc - chk
+        let cop = (&tape.items[chk]).kind.raw();
+        if cop != OP_TOMBSTONE && cop != OP_CONST && cop != OP_DEBUG && cop != OP_ALIAS &&
+            cop != OP_BLOCK && cop != OP_BRANCH && cop != OP_EDGE && cop != OP_EDGE_MOVE &&
+            cop != OP_ARG_LINK && cop != OP_RETURN &&
+            (&tape.items[chk]).prop_3 != 0u32 && x86_xmm_home_reg_it(tape, chk) == dreg {
+            let clast = (&tape.items[chk]).prop_4;
+            if clast > acc || ((&tape.items[chk]).prop_3 & U32_SIGN_BIT) != 0u32 || cop == OP_PHI {
+                return;
+            }
+        }
+        chk = chk + 1u32;
+    }
+    if x86_can_coalesce_scalar_acc(tape, acc, row, dh) {
+        (&tape.items[acc]).prop_5 = dh;
+    }
+}
+
+fn x86_coalesce_scalar_fma(tape: &InstructionTape) -> Unit {
+    let end = tape.len();
+    if end <= TAPE_FIRST_NODE || end > 4096u32 { return; }
+    prove end > TAPE_FIRST_NODE && end <= 4096u32;
+    var pass = 0u32;
+    while pass < 3u32 {
+        invariant pass <= 3u32
+        decreases 3u32 - pass
+        var row = end;
+        while row > TAPE_FIRST_NODE {
+            invariant row >= TAPE_FIRST_NODE && row <= end
+            decreases row
+            row = row - 1u32;
+            let op = (&tape.items[row]).kind.raw();
+            if native_fma_op(op) && (&tape.items[row]).prop_3 != 0u32 && (&tape.items[row]).prop_5 >= HOME_XMM_TAG {
+                x86_try_coalesce_scalar_fma_row(tape, row);
+            }
+        }
+        pass = pass + 1u32;
+    }
+}
+
 fn x86_emit_fma(code: Words, tape: &InstructionTape, row: U32, dst: U32) -> U32 {
     let op = (&tape.items[row]).kind.raw();
     let wide = op >= 164;
