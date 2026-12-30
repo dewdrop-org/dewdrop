@@ -416,7 +416,19 @@ export function resolveStdlibFiles(
         for (const ref of userRefs) {
           if (occupiedDecls.has(ref)) continue;
           const owner = exportToMod.get(ref);
-          if (owner) candidateSet.add(owner);
+          if (owner) {
+            candidateSet.add(owner);
+          } else if (
+            ((ref === 'Box' && !occupiedDecls.has('Box')) ||
+             (ref === 'Rc' && !occupiedDecls.has('Rc')) ||
+             (ref === 'Arc' && !occupiedDecls.has('Arc')) ||
+             (ref.startsWith('Box::') && !occupiedDecls.has('Box')) ||
+             (ref.startsWith('Rc::') && !occupiedDecls.has('Rc')) ||
+             (ref.startsWith('Arc::') && !occupiedDecls.has('Arc'))) &&
+            Object.prototype.hasOwnProperty.call(modules, 'rust_rt')
+          ) {
+            candidateSet.add('rust_rt');
+          }
         }
         for (const cand of [...candidateSet].sort()) {
           const info = modules[cand];

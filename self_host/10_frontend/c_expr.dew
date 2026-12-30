@@ -15,6 +15,7 @@ const CFN_CUR_BLOCK: U32 = 10u32
 const CFN_RET_VAL_ROW: U32 = 11u32
 const CFN_NONDET_COUNT: U32 = 12u32
 const CFN_IN_ENSURES: U32 = 13u32
+const CFN_SW_DROP_TOP: U32 = 14u32
 const C_LOCAL_SSA_BIT: U32 = U32_BIT30
 
 struct CFnCtx {
@@ -28,6 +29,7 @@ struct CFnCtx {
     loops: Words;     // stride 4: [kind (1=loop,2=switch), cont_block, sw_idx, break_cnt]
     loop_fix: Words;  // stride 3: [loop_idx, kind (0=break,1=cont), edge_row]
     sw_cases: Words;  // stride 4: [sw_idx, val_lo, val_hi, block_row]
+    sw_drops: Words;  // stacked switch drop-state frames: [prev_top, cnt, has_ref, (loc_idx, pre_dv, ref_dv)*]
     meta: Words;
 }
 
@@ -796,6 +798,10 @@ recursive fn c_cast(ctx: &CFnCtx, raw: CVal, dst_cty: U32) -> CVal {
     let c_base = ctx.meta[CFN_CBASE];
     let tape = ctx.tape;
     if dst_cty == CTY_VOID {
+        if c_cty_contains_drop(ctx.module, c_base, cv_cty(v), 0u32) &&
+            !c_is_tracked_drop_local(ctx, cv_row(v)) {
+            return c_fail_diag(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), DIAG_UNDROPPED_VALUE);
+        }
         return cval_rval(constant_node(tape, TY_UNIT, 0u64), CTY_VOID);
     }
     if cv_cty(v) == CTY_VOID {
@@ -1021,6 +1027,360 @@ fn c_store_lval(ctx: &CFnCtx, lhs: CVal, rhs_in: CVal) -> CVal {
 // Local Variable Lookup & Binary Arithmetic Helpers
 // ============================================================================
 
+const CLOC_DEPTH_MASK: U32 = 0x1FFF_FFFFu32
+const CLOC_FLAG_LOOP_DROPPED: U32 = 0x2000_0000u32
+const CLOC_FLAG_NEEDS_DROP: U32 = 0x4000_0000u32
+const CLOC_FLAG_DROPPED: U32 = 0x8000_0000u32
+
+// Return canonical Dew drop type for a C `struct`/`union` `cty`, or 0 if no drop needed.
+fn c_cty_dew_drop_ty(module: Words, c_base: U32, cty: U32) -> U32 {
+    if !c_ty_is_record(module, c_base, cty) { return 0u32; }
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return 0u32; }
+    if (module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return 0u32;
+    }
+    var cur = module[c_base + CS_TAG_HEAD];
+    var steps = 0u32;
+    while cur != 0u32 && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        if cur > module.length - c_base { break; }
+        let abs = c_base + cur;
+        if module.length < 5u32 || abs > module.length - 5u32 { break; }
+        if module[abs + 2u32] == cty {
+            let row = pg_dew_find_type_row(module, module[abs], module[abs + 1u32]);
+            if row != 0u32 && type_needs_drop(module, row + TY_NOMINAL_BASE, 0u32) {
+                return row + TY_NOMINAL_BASE;
+            }
+        }
+        cur = module[abs + 4u32];
+    }
+    var tcur = module[c_base + CS_TYPEDEF_HEAD];
+    steps = 0u32;
+    while tcur != 0u32 && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        if tcur > module.length - c_base { break; }
+        let abs = c_base + tcur;
+        if module.length < 5u32 || abs > module.length - 5u32 { break; }
+        if module[abs + 2u32] == cty {
+            let row = pg_dew_find_type_row(module, module[abs], module[abs + 1u32]);
+            if row != 0u32 && type_needs_drop(module, row + TY_NOMINAL_BASE, 0u32) {
+                return row + TY_NOMINAL_BASE;
+            }
+        }
+        tcur = module[abs + 4u32];
+    }
+    0u32
+}
+
+// Recursive check: does a C type directly or transitively contain a Dew drop-needing type
+// (e.g., `struct DewRes`, `struct Wrap { struct DewRes r; }`, `struct DewRes arr[2]`)?
+recursive fn c_cty_contains_drop(module: Words, c_base: U32, cty: U32, depth: U32) -> Bool {
+    if depth >= 16u32 || cty < CTY_DERIVED_BASE { return false; }
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return false; }
+    if (module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return false;
+    }
+    if c_ty_is_array(module, c_base, cty) {
+        return c_cty_contains_drop(module, c_base, c_ty_sub(module, c_base, cty), depth + 1u32);
+    }
+    if !c_ty_is_record(module, c_base, cty) { return false; }
+    if c_cty_dew_drop_ty(module, c_base, cty) != 0u32 { return true; }
+    var fcur = module[c_base + cty + 1u32];
+    var fsteps = 0u32;
+    while fcur != 0u32 && fsteps < 256u32 {
+        invariant fsteps <= 256u32
+        decreases 256u32 - fsteps
+        fsteps = fsteps + 1u32;
+        if fcur > module.length - c_base { break; }
+        let fabs = c_base + fcur;
+        if module.length < 7u32 || fabs > module.length - 7u32 { break; }
+        let fty = module[fabs + 2u32];
+        if fty != cty && c_cty_contains_drop(module, c_base, fty, depth + 1u32) {
+            return true;
+        }
+        fcur = module[fabs + 6u32];
+    }
+    false
+}
+
+fn c_is_tracked_drop_local_cty(ctx: &CFnCtx, slot_addr: U32, cty: U32) -> Bool {
+    if slot_addr == 0u32 { return false; }
+    let n = ctx.locals.length;
+    var i = n;
+    while i >= 6u32 {
+        invariant i <= n
+        decreases i
+        i = i - 6u32;
+        if (ctx.locals[i + 4u32] & CLOC_FLAG_NEEDS_DROP) != 0u32 &&
+            ctx.locals[i + 3u32] == slot_addr &&
+            (ctx.locals[i + 2u32] & U32_LOW31_MASK) == (cty & U32_LOW31_MASK) {
+            return true;
+        }
+    }
+    false
+}
+
+// Mark a C local matching `(slot_addr, expect_cty)` as dropped/moved; returns false and emits `DIAG_USE_AFTER_DROP` on double drop,
+// or `DIAG_DROP_BORROWED` when `slot_addr` aliases an outer struct local of a different type (offset-0 field move).
+fn c_mark_local_dropped_cty(ctx: &CFnCtx, slot_addr: U32, expect_cty: U32, diag_tok: U64, check_dup: Bool) -> Bool {
+    if slot_addr == 0u32 { return true; }
+    let n = ctx.locals.length;
+    var i = n;
+    while i >= 6u32 {
+        invariant i <= n
+        decreases i
+        i = i - 6u32;
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 && ctx.locals[i + 3u32] == slot_addr {
+            if expect_cty != 0u32 && (ctx.locals[i + 2u32] & U32_LOW31_MASK) != (expect_cty & U32_LOW31_MASK) {
+                let _ = c_fail_diag(ctx, diag_tok, DIAG_DROP_BORROWED);
+                return false;
+            }
+            if check_dup && (fl & CLOC_FLAG_DROPPED) != 0u32 {
+                let _ = c_fail_diag(ctx, diag_tok, DIAG_USE_AFTER_DROP);
+                return false;
+            }
+            ctx.locals[i + 4u32] = fl | CLOC_FLAG_DROPPED;
+            return true;
+        }
+    }
+    true
+}
+
+fn c_mark_local_dropped(ctx: &CFnCtx, slot_addr: U32, diag_tok: U64, check_dup: Bool) -> Bool {
+    returns(ok => ok || slot_addr != 0u32)
+    if slot_addr == 0u32 { return true; }
+    c_mark_local_dropped_cty(ctx, slot_addr, 0u32, diag_tok, check_dup)
+}
+
+fn c_is_tracked_drop_local(ctx: &CFnCtx, slot_addr: U32) -> Bool {
+    if slot_addr == 0u32 { return false; }
+    let n = ctx.locals.length;
+    var i = n;
+    while i >= 6u32 {
+        invariant i <= n
+        decreases i
+        i = i - 6u32;
+        if (ctx.locals[i + 4u32] & CLOC_FLAG_NEEDS_DROP) != 0u32 && ctx.locals[i + 3u32] == slot_addr {
+            return true;
+        }
+    }
+    false
+}
+
+fn c_drop_snap_save(ctx: &CFnCtx, out: &Array<U32>) -> Unit {
+    let info = module_info(ctx.module);
+    if info >= ctx.module.length || ctx.module.length - info < MOD_INFO_TOTAL_WORDS { return; }
+    if (ctx.module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        ctx.module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return;
+    }
+    let n = ctx.locals.length;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 {
+            out.push(i);
+            out.push(fl & CLOC_FLAG_DROPPED);
+        }
+        i = i + 6u32;
+    }
+}
+
+fn c_drop_snap_restore(ctx: &CFnCtx, snap: Words) -> Unit {
+    let slen = snap.length;
+    let llen = ctx.locals.length;
+    var k = 0u32;
+    while k < slen && slen - k >= 2u32 {
+        invariant k <= slen
+        decreases slen - k
+        let idx = snap[k];
+        let dv = snap[k + 1u32];
+        if idx < llen && llen - idx >= 6u32 {
+            ctx.locals[idx + 4u32] = (ctx.locals[idx + 4u32] & (U32_MAX ^ CLOC_FLAG_DROPPED)) | dv;
+        }
+        k = k + 2u32;
+    }
+}
+
+fn c_sw_drop_restore_pre(ctx: &CFnCtx, top: U32) -> Unit {
+    if top + 3u32 > ctx.sw_drops.length { return; }
+    let cnt = ctx.sw_drops[top + 1u32];
+    let llen = ctx.locals.length;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let sb = top + 3u32 + k * 3u32;
+        if sb + 3u32 > ctx.sw_drops.length { break; }
+        let idx = ctx.sw_drops[sb];
+        let pdv = ctx.sw_drops[sb + 1u32];
+        if idx < llen && llen - idx >= 6u32 {
+            ctx.locals[idx + 4u32] = (ctx.locals[idx + 4u32] & (U32_MAX ^ CLOC_FLAG_DROPPED)) | pdv;
+        }
+        k = k + 1u32;
+    }
+}
+
+fn c_sw_drop_check_fallthrough(ctx: &CFnCtx, top: U32, tok: U64) -> Unit {
+    if top + 3u32 > ctx.sw_drops.length { return; }
+    let cnt = ctx.sw_drops[top + 1u32];
+    let llen = ctx.locals.length;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let sb = top + 3u32 + k * 3u32;
+        if sb + 3u32 > ctx.sw_drops.length { break; }
+        let idx = ctx.sw_drops[sb];
+        let pdv = ctx.sw_drops[sb + 1u32];
+        if idx < llen && llen - idx >= 6u32 {
+            let cdv = ctx.locals[idx + 4u32] & CLOC_FLAG_DROPPED;
+            if cdv != pdv {
+                let _ = c_fail_diag(ctx, tok, DIAG_UNDROPPED_VALUE);
+                return;
+            }
+        }
+        k = k + 1u32;
+    }
+}
+
+fn c_sw_drop_record_exit(ctx: &CFnCtx, top: U32, tok: U64) -> Unit {
+    if top + 3u32 > ctx.sw_drops.length { return; }
+    let cnt = ctx.sw_drops[top + 1u32];
+    let has_ref = ctx.sw_drops[top + 2u32] != 0u32;
+    let llen = ctx.locals.length;
+    var k = 0u32;
+    while k < cnt {
+        invariant k <= cnt
+        decreases cnt - k
+        let sb = top + 3u32 + k * 3u32;
+        if sb + 3u32 > ctx.sw_drops.length { break; }
+        let idx = ctx.sw_drops[sb];
+        let cdv = if idx < llen && llen - idx >= 6u32 { ctx.locals[idx + 4u32] & CLOC_FLAG_DROPPED } else { 0u32 };
+        if !has_ref {
+            ctx.sw_drops[sb + 2u32] = cdv;
+        } else if cdv != ctx.sw_drops[sb + 2u32] {
+            let _ = c_fail_diag(ctx, tok, DIAG_UNDROPPED_VALUE);
+            return;
+        }
+        k = k + 1u32;
+    }
+    if !has_ref { ctx.sw_drops[top + 2u32] = 1u32; }
+}
+
+fn c_drop_snap_merge(ctx: &CFnCtx, then_snap: Words, then_live: Bool, else_live: Bool, diag_tok: U64) -> Unit {
+    let slen = then_snap.length;
+    if slen == 0u32 || (!then_live && !else_live) { return; }
+    if then_live && !else_live {
+        c_drop_snap_restore(ctx, then_snap);
+        return;
+    }
+    if !then_live && else_live { return; }
+    let llen = ctx.locals.length;
+    var k = 0u32;
+    while k < slen && slen - k >= 2u32 {
+        invariant k <= slen
+        decreases slen - k
+        let idx = then_snap[k];
+        let tdv = then_snap[k + 1u32];
+        if idx < llen && llen - idx >= 6u32 {
+            let edv = ctx.locals[idx + 4u32] & CLOC_FLAG_DROPPED;
+            if tdv != edv {
+                let _ = c_fail_diag(ctx, u32_pair(ctx.locals[idx], ctx.locals[idx + 1u32]), DIAG_UNDROPPED_VALUE);
+                return;
+            }
+        }
+        k = k + 2u32;
+    }
+    let _ = diag_tok;
+}
+
+fn c_record_loop_escape_drops(ctx: &CFnCtx, min_depth: U32) -> Unit {
+    let n = ctx.locals.length;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 && (fl & CLOC_FLAG_DROPPED) != 0u32 &&
+            (fl & CLOC_DEPTH_MASK) < min_depth {
+            ctx.locals[i + 4u32] = fl | CLOC_FLAG_LOOP_DROPPED;
+        }
+        i = i + 6u32;
+    }
+}
+
+fn c_drop_snap_check_loop(ctx: &CFnCtx, entry_snap: Words, diag_tok: U64) -> Unit {
+    let slen = entry_snap.length;
+    if slen == 0u32 { return; }
+    let llen = ctx.locals.length;
+    var failed = false;
+    var k = 0u32;
+    while k < slen && slen - k >= 2u32 {
+        invariant k <= slen
+        decreases slen - k
+        let idx = entry_snap[k];
+        let was_dv = entry_snap[k + 1u32];
+        if idx < llen && llen - idx >= 6u32 {
+            let fl = ctx.locals[idx + 4u32];
+            if was_dv == 0u32 && (fl & (CLOC_FLAG_DROPPED | CLOC_FLAG_LOOP_DROPPED)) != 0u32 {
+                if !failed { let _ = c_fail_diag(ctx, diag_tok, DIAG_USE_AFTER_DROP); }
+                failed = true;
+            }
+            if (fl & CLOC_FLAG_LOOP_DROPPED) != 0u32 {
+                ctx.locals[idx + 4u32] = fl & (U32_MAX ^ CLOC_FLAG_LOOP_DROPPED);
+            }
+        }
+        k = k + 2u32;
+    }
+}
+
+fn c_check_undropped_above_depth(ctx: &CFnCtx, min_depth: U32) -> Unit {
+    if c_has_err(ctx) { return; }
+    let n = ctx.locals.length;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 && (fl & CLOC_FLAG_DROPPED) == 0u32 &&
+            (fl & CLOC_DEPTH_MASK) >= min_depth {
+            let _ = c_fail_diag(ctx, u32_pair(ctx.locals[i], ctx.locals[i + 1u32]), DIAG_UNDROPPED_VALUE);
+            return;
+        }
+        i = i + 6u32;
+    }
+}
+
+// Emit `DIAG_UNDROPPED_VALUE` if any C local in `from_len..ctx.locals.length` requires drop and was not dropped.
+fn c_check_undropped_locals(ctx: &CFnCtx, from_len: U32) -> Unit {
+    if c_has_err(ctx) { return; }
+    let n = ctx.locals.length;
+    if from_len >= n { return; }
+    var i = from_len;
+    while i < n && n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 && (fl & CLOC_FLAG_DROPPED) == 0u32 {
+            let _ = c_fail_diag(ctx, u32_pair(ctx.locals[i], ctx.locals[i + 1u32]), DIAG_UNDROPPED_VALUE);
+            return;
+        }
+        i = i + 6u32;
+    }
+}
+
 fn c_push_local(ctx: &CFnCtx, name_span: U64, cty: U32, slot: U32, depth: U32) -> Unit {
     let ns = u32_low(name_span);
     let ne = u32_high(name_span);
@@ -1045,15 +1405,23 @@ fn c_push_local(ctx: &CFnCtx, name_span: U64, cty: U32, slot: U32, depth: U32) -
         prev = ctx.local_hash[hb];
         ctx.local_hash[hb] = idx + 1u32;
     }
+    var eff_depth = depth & CLOC_DEPTH_MASK;
+    if (slot & (U32_SIGN_BIT | C_LOCAL_SSA_BIT)) == 0u32 &&
+        c_cty_contains_drop(ctx.module, ctx.meta[CFN_CBASE], cty & U32_LOW31_MASK, 0u32) {
+        eff_depth = eff_depth | CLOC_FLAG_NEEDS_DROP;
+    }
     ctx.locals.push(ns);
     ctx.locals.push(ne);
     ctx.locals.push(cty);
     ctx.locals.push(slot);
-    ctx.locals.push(depth);
+    ctx.locals.push(eff_depth);
     ctx.locals.push(prev);
 }
 
 fn c_pop_locals(ctx: &CFnCtx, saved_len: U32) -> Unit {
+    if ctx.meta[CFN_DEAD] == 0u32 {
+        c_check_undropped_locals(ctx, saved_len);
+    }
     if ctx.local_hash.length != 0 {
         var i = ctx.locals.length;
         while i > saved_len && i >= 6u32 {
@@ -1094,7 +1462,7 @@ fn c_is_shadowed_by_local(ctx: &CFnCtx, tok: U64) -> Bool {
     let lidx = c_find_local(ctx, tok);
     if lidx == 0 { return false; }
     prove lidx >= 1u32
-    let ldepth = ctx.locals[lidx - 1u32 + 4u32];
+    let ldepth = ctx.locals[lidx - 1u32 + 4u32] & CLOC_DEPTH_MASK;
     let td_d1 = c_find_typedef_depth(ctx.module, ctx.meta[CFN_CBASE], tok);
     if td_d1 == 0 { return true; }
     prove td_d1 >= 1u32
@@ -1488,7 +1856,11 @@ recursive fn c_expr_comma(ctx: &CFnCtx) -> CVal {
     while !c_has_err(ctx) {
         let tok = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
         if !c_tok_is1(tok, 44) { break; }
-        let _ = c_rvalue(ctx, v);
+        let lv_c = c_rvalue(ctx, v);
+        if c_cty_contains_drop(ctx.module, ctx.meta[CFN_CBASE], cv_cty(lv_c), 0u32) &&
+            !c_is_tracked_drop_local(ctx, cv_row(lv_c)) {
+            return c_fail_diag(ctx, tok, DIAG_UNDROPPED_VALUE);
+        }
         ctx.meta[CFN_POS] = u32_high(tok);
         v = c_expr_assign(ctx);
         had_comma = true;
@@ -1525,6 +1897,37 @@ recursive fn c_expr_assign(ctx: &CFnCtx) -> CVal {
     let rhs = c_expr_assign(ctx);
     if c_has_err(ctx) { return rhs; }
     if aop == 100u32 {
+        let lcty_a = cv_cty(lhs);
+        if c_cty_contains_drop(ctx.module, ctx.meta[CFN_CBASE], lcty_a, 0u32) {
+            let dst_addr_a = cv_row(lhs);
+            var matched_dst = false;
+            let n_la = ctx.locals.length;
+            var li_a = n_la;
+            while li_a >= 6u32 {
+                invariant li_a <= n_la
+                decreases li_a
+                li_a = li_a - 6u32;
+                let fl_a = ctx.locals[li_a + 4u32];
+                if (fl_a & CLOC_FLAG_NEEDS_DROP) != 0u32 && ctx.locals[li_a + 3u32] == dst_addr_a &&
+                    (ctx.locals[li_a + 2u32] & U32_LOW31_MASK) == (lcty_a & U32_LOW31_MASK) {
+                    matched_dst = true;
+                    if (fl_a & CLOC_FLAG_DROPPED) == 0u32 {
+                        return c_fail_diag(ctx, u32_pair(ctx.locals[li_a], ctx.locals[li_a + 1u32]), DIAG_UNDROPPED_VALUE);
+                    }
+                    ctx.locals[li_a + 4u32] = fl_a & (U32_MAX ^ CLOC_FLAG_DROPPED);
+                    break;
+                }
+            }
+            if !matched_dst {
+                return c_fail_diag(ctx, tok, DIAG_DROP_BORROWED);
+            }
+            if cv_row(rhs) != dst_addr_a {
+                if cv_is_lval(rhs) && !c_is_tracked_drop_local_cty(ctx, cv_row(rhs), cv_cty(rhs)) {
+                    return c_fail_diag(ctx, tok, DIAG_DROP_BORROWED);
+                }
+                if !c_mark_local_dropped_cty(ctx, cv_row(rhs), cv_cty(rhs), tok, false) { return cval_err(); }
+            }
+        }
         return c_store_lval(ctx, lhs, rhs);
     }
     let cur_val = c_rvalue(ctx, lhs);
@@ -1546,6 +1949,8 @@ recursive fn c_expr_ternary(ctx: &CFnCtx) -> CVal {
     let cond_b = c_to_bool(ctx, cond_v);
     if c_has_err(ctx) { return cval_err(); }
     let br = c_emit_branch(ctx, cond_b, 0, 0);
+    let tern_pre: Array<U32> = [];
+    c_drop_snap_save(ctx, &tern_pre);
 
     // Yes arm
     let yes_blk = c_emit_block(ctx);
@@ -1554,6 +1959,9 @@ recursive fn c_expr_ternary(ctx: &CFnCtx) -> CVal {
     if c_has_err(ctx) { return yes_raw; }
     let yes_v = c_rvalue(ctx, yes_raw);
     let yes_live = ctx.meta[CFN_DEAD] == 0;
+    let tern_yes: Array<U32> = [];
+    c_drop_snap_save(ctx, &tern_yes);
+    c_drop_snap_restore(ctx, &tern_pre);
     // Defer result slot until we know both arm types, or use a stack temp!
     // Wait: allocate result temp after knowing common type — actually we can pre-check or store into a temp in each arm via patch?
     // Even cleaner: use a scratch 8-byte alloca (or if both void, none) — wait: for structs > 8B, use pointer!
@@ -1571,6 +1979,8 @@ recursive fn c_expr_ternary(ctx: &CFnCtx) -> CVal {
     if c_has_err(ctx) { return no_raw; }
     let no_v = c_rvalue(ctx, no_raw);
     let no_live = ctx.meta[CFN_DEAD] == 0;
+    c_drop_snap_merge(ctx, &tern_yes, yes_live, no_live, col);
+    if c_has_err(ctx) { return cval_err(); }
     let no_jump = if no_live { c_emit_jump(ctx, 0) } else { 0u32 };
 
     // Determine common C result type
@@ -1640,6 +2050,11 @@ recursive fn c_expr_ternary(ctx: &CFnCtx) -> CVal {
         final_no_jump = c_emit_jump(ctx, 0);
     }
 
+    if res_cty != CTY_VOID && c_cty_contains_drop(ctx.module, c_base, res_cty, 0u32) {
+        if (yes_live && cv_is_lval(yes_raw)) || (no_live && cv_is_lval(no_raw)) {
+            return c_fail_diag(ctx, tok, DIAG_USE_AFTER_DROP);
+        }
+    }
     let join_blk = c_emit_block(ctx);
     if final_yes_jump != 0 { (&ctx.tape.items[final_yes_jump]).prop_2 = join_blk; }
     if final_no_jump != 0 { (&ctx.tape.items[final_no_jump]).prop_2 = join_blk; }
@@ -1674,9 +2089,13 @@ recursive fn c_expr_lor(ctx: &CFnCtx) -> CVal {
         let j_true = c_emit_jump(ctx, 0);
         let rhs_blk = c_emit_block(ctx);
         (&ctx.tape.items[br]).prop_6 = rhs_blk;
+        let lor_pre: Array<U32> = [];
+        c_drop_snap_save(ctx, &lor_pre);
         let rhs = c_expr_land(ctx);
         if c_has_err(ctx) { return cval_err(); }
         let rb = c_to_bool(ctx, rhs);
+        if c_has_err(ctx) { return cval_err(); }
+        c_drop_snap_merge(ctx, &lor_pre, true, ctx.meta[CFN_DEAD] == 0u32, tok);
         if c_has_err(ctx) { return cval_err(); }
         let j_rhs = c_emit_jump(ctx, 0);
         let join = c_emit_block(ctx);
@@ -1711,9 +2130,13 @@ recursive fn c_expr_land(ctx: &CFnCtx) -> CVal {
         let br = c_emit_branch(ctx, lb, 0, 0);
         let rhs_blk = c_emit_block(ctx);
         (&ctx.tape.items[br]).prop_2 = rhs_blk;
+        let land_pre: Array<U32> = [];
+        c_drop_snap_save(ctx, &land_pre);
         let rhs = c_expr_bor(ctx);
         if c_has_err(ctx) { return cval_err(); }
         let rb = c_to_bool(ctx, rhs);
+        if c_has_err(ctx) { return cval_err(); }
+        c_drop_snap_merge(ctx, &land_pre, true, ctx.meta[CFN_DEAD] == 0u32, tok);
         if c_has_err(ctx) { return cval_err(); }
         let j_rhs = c_emit_jump(ctx, 0);
         let false_blk = c_emit_block(ctx);
@@ -2033,9 +2456,12 @@ recursive fn c_expr_unary(ctx: &CFnCtx) -> CVal {
         let saved_dead = ctx.meta[CFN_DEAD];
         let saved_no = ctx.meta[CFN_NO_EMIT];
         let saved_blk = ctx.meta[CFN_CUR_BLOCK];
+        let sz_drop: Array<U32> = [];
+        c_drop_snap_save(ctx, &sz_drop);
         ctx.meta[CFN_NO_EMIT] = 1u32;
         tape.flags = TapeFlags::TapeFlags(saved_flags.raw() & (U32_MAX ^ TAPE_FLAG_IN_PROOF_EXPR));
         let sub = c_expr_unary(ctx);
+        c_drop_snap_restore(ctx, &sz_drop);
         tape.truncate(saved_len);
         tape.last_effect = saved_t2;
         tape.block = saved_t3;
@@ -2620,22 +3046,26 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
                 if in_proof_expr {
                     return c_fail_diag(ctx, u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), DIAG_UNSUPPORTED_ON_TARGET);
                 }
-                let rsz = c_ty_size(module, c_base, want_cty);
-                if rsz <= 8u32 {
-                    // Pack small struct (<= 8B) into a U64 value (or F32/F64 for variadic FP/HFA structs!)
-                    let tmp8 = c_alloca(ctx, 8u32, 8u32, false);
-                    c_emit_memset_zero(ctx, tmp8, 8u32);
-                    c_emit_memcpy(ctx, tmp8, cv_row(av), rsz);
-                    let va_dty = if is_var && arg_idx >= fixed_cnt {
-                        c_ret_cty_to_dew_ty(module, c_base, want_cty)
-                    } else { TY_U64 };
-                    let va_w = if va_dty == TY_F32 { 4u32 } else { 8u32 };
-                    conv_row = c_emit_mem_load(ctx, tmp8, va_w, false, va_dty);
+                if is_dew_fn && arg_idx < fixed_cnt && aggregate_words(module, parameter_type(module, decl_row, arg_idx)) != 0u32 {
+                    conv_row = dc_emit_load_val(tape, module, ctx.meta[CFN_ROW], cv_row(av), parameter_type(module, decl_row, arg_idx));
                 } else {
-                    // Copy large struct (> 8B) into a caller-side stack copy for by-value semantics!
-                    let copy_slot = c_alloca(ctx, rsz, c_ty_align(module, c_base, want_cty), false);
-                    c_emit_record_copy(ctx, copy_slot, cv_row(av), want_cty);
-                    conv_row = copy_slot;
+                    let rsz = c_ty_size(module, c_base, want_cty);
+                    if rsz <= 8u32 {
+                        // Pack small struct (<= 8B) into a U64 value (or F32/F64 for variadic FP/HFA structs!)
+                        let tmp8 = c_alloca(ctx, 8u32, 8u32, false);
+                        c_emit_memset_zero(ctx, tmp8, 8u32);
+                        c_emit_memcpy(ctx, tmp8, cv_row(av), rsz);
+                        let va_dty = if is_var && arg_idx >= fixed_cnt {
+                            c_ret_cty_to_dew_ty(module, c_base, want_cty)
+                        } else { TY_U64 };
+                        let va_w = if va_dty == TY_F32 { 4u32 } else { 8u32 };
+                        conv_row = c_emit_mem_load(ctx, tmp8, va_w, false, va_dty);
+                    } else {
+                        // Copy large struct (> 8B) into a caller-side stack copy for by-value semantics!
+                        let copy_slot = c_alloca(ctx, rsz, c_ty_align(module, c_base, want_cty), false);
+                        c_emit_record_copy(ctx, copy_slot, cv_row(av), want_cty);
+                        conv_row = copy_slot;
+                    }
                 }
             } else {
                 conv_row = cv_row(c_cast(ctx, av, want_cty));
@@ -2650,6 +3080,11 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
                         (is_wide(conv_dty) == is_wide(exact_dty) || fnptr_type(exact_dty)) {
                         conv_row = rebrand_value(tape, conv_row, exact_dty);
                     }
+                }
+            }
+            if c_ty_is_record(module, c_base, cv_cty(av)) {
+                if !c_mark_local_dropped_cty(ctx, cv_row(av), cv_cty(av), u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), false) {
+                    return cval_err();
                 }
             }
             arg_rows.push(conv_row);
@@ -2847,11 +3282,7 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
         if in_proof_expr {
             let ckind = module[decl_row + MOD_FN_KIND];
             let ceff = module[decl_row + MOD_FN_EFFECTS];
-            let bad_eff = if is_dew_fn {
-                (ceff & (DECL_NATIVE_EFFECT_BIT | MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32
-            } else {
-                (ceff & (MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32
-            };
+            let bad_eff = (ceff & (DECL_NATIVE_EFFECT_BIT | MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32;
             if ckind >= MOD_KIND_EXTERN || ret_cty == CTY_VOID || call_ret_dty == TY_UNIT || bad_eff {
                 return c_fail_diag(
                     ctx,
@@ -2859,6 +3290,16 @@ recursive fn c_emit_call(ctx: &CFnCtx, callee_val: CVal) -> CVal {
                     DIAG_UNSUPPORTED_ON_TARGET
                 );
             }
+        }
+        if is_dew_fn && !uses_sret && c_ty_is_record(module, c_base, ret_cty) &&
+            aggregate_words(module, module[decl_row + MOD_FN_RETURN_TYPE]) != 0u32 {
+            let dew_rt = module[decl_row + MOD_FN_RETURN_TYPE];
+            let agg_res = fe_emit_direct_call(tape, module, ctx.meta[CFN_ROW], decl_row, &arg_rows);
+            let rsz_d = c_ty_size(module, c_base, ret_cty);
+            let ral_d = c_ty_align(module, c_base, ret_cty);
+            let dst_d = c_alloca(ctx, if rsz_d == 0u32 { 1u32 } else { rsz_d }, ral_d, false);
+            dc_emit_store_val(tape, module, ctx.meta[CFN_ROW], dst_d, agg_res, dew_rt);
+            return cval_rval(dst_d, ret_cty);
         }
         var first_arg = 0u32;
         var prev_arg = 0u32;
@@ -3642,13 +4083,135 @@ recursive fn c_expr_primary(ctx: &CFnCtx) -> CVal {
             return cval_rval(node, want_cty);
         }
 
+        // Built-in explicit `drop(val)` / `drop(&val)` and `clone(val)` / `clone(&val)` in C
+        if (feature_word(tok, "drop") || feature_word(tok, "clone")) &&
+            c_find_local(ctx, tok) == 0u32 &&
+            module[find_symbol(module, u32_low(tok), u32_high(tok))] == 0u32 &&
+            c_find_proto(module, c_base, tok) == 0u32 {
+            let lp_dc = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+            if c_tok_is1(lp_dc, 40u32) {
+                let is_drop_c = feature_word(tok, "drop");
+                ctx.meta[CFN_POS] = u32_high(lp_dc);
+                let arg_v = c_expr_assign(ctx);
+                if c_has_err(ctx) { return arg_v; }
+                let rp_dc = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+                if !c_tok_is1(rp_dc, 41u32) { return c_fail_expected(ctx, rp_dc, EXP_RPAREN, DCTX_CALL); }
+                ctx.meta[CFN_POS] = u32_high(rp_dc);
+                var rec_cty = cv_cty(arg_v);
+                var rec_addr = cv_row(arg_v);
+                if c_ty_is_ptr(module, c_base, rec_cty) && c_ty_is_record(module, c_base, c_ty_sub(module, c_base, rec_cty)) {
+                    let pv = c_rvalue(ctx, arg_v);
+                    rec_addr = cv_row(pv);
+                    rec_cty = c_ty_sub(module, c_base, rec_cty);
+                }
+                let dty_c = c_cty_dew_drop_ty(module, c_base, rec_cty);
+                if is_drop_c {
+                    if dty_c == 0u32 && !c_cty_contains_drop(module, c_base, rec_cty, 0u32) {
+                        return c_fail_diag(ctx, tok, DIAG_IMPL_UNSATISFIED);
+                    }
+                    if !c_is_tracked_drop_local_cty(ctx, rec_addr, rec_cty) {
+                        return c_fail_diag(ctx, tok, DIAG_DROP_BORROWED);
+                    }
+                    if !c_mark_local_dropped_cty(ctx, rec_addr, rec_cty, tok, true) {
+                        return cval_rval(1u32, CTY_VOID);
+                    }
+                    if ctx.meta[CFN_NO_EMIT] == 0u32 {
+                        if dty_c != 0u32 {
+                            let mdfn = dc_get_or_synth_mem_drop_fn(module, dty_c);
+                            if mdfn != 0u32 {
+                                let dargs: Array<U32> = [rec_addr];
+                                let _ = fe_emit_direct_call(tape, module, ctx.meta[CFN_ROW], mdfn, &dargs);
+                            }
+                        } else if c_ty_is_record(module, c_base, rec_cty) {
+                            var fcur_d = module[c_base + rec_cty + 1u32];
+                            var fsteps_d = 0u32;
+                            while fcur_d != 0u32 && fsteps_d < 256u32 {
+                                invariant fsteps_d <= 256u32
+                                decreases 256u32 - fsteps_d
+                                fsteps_d = fsteps_d + 1u32;
+                                if fcur_d > module.length - c_base { break; }
+                                let fabs_d = c_base + fcur_d;
+                                if module.length < 7u32 || fabs_d > module.length - 7u32 { break; }
+                                let fty_d = module[fabs_d + 2u32];
+                                let foff_d = module[fabs_d + 3u32];
+                                let fdty_d = c_cty_dew_drop_ty(module, c_base, fty_d);
+                                if fdty_d != 0u32 {
+                                    let faddr_d = if foff_d != 0u32 { c_emit_ptr_add_const(ctx, rec_addr, foff_d) } else { rec_addr };
+                                    let mdfn_f = dc_get_or_synth_mem_drop_fn(module, fdty_d);
+                                    if mdfn_f != 0u32 {
+                                        let dargs_f: Array<U32> = [faddr_d];
+                                        let _ = fe_emit_direct_call(tape, module, ctx.meta[CFN_ROW], mdfn_f, &dargs_f);
+                                    }
+                                }
+                                fcur_d = module[fabs_d + 6u32];
+                            }
+                        }
+                    }
+                    return cval_rval(1u32, CTY_VOID);
+                }
+                // `clone(val)` / `clone(&val)`
+                var clone_dty = dty_c;
+                if clone_dty == 0u32 && c_ty_is_record(module, c_base, rec_cty) {
+                    var tc = module[c_base + CS_TAG_HEAD];
+                    var ts = 0u32;
+                    while tc != 0u32 && ts < 4096u32 {
+                        invariant ts <= 4096u32
+                        decreases 4096u32 - ts
+                        ts = ts + 1u32;
+                        if tc > module.length - c_base { break; }
+                        let ta = c_base + tc;
+                        if module.length < 5u32 || ta > module.length - 5u32 { break; }
+                        if module[ta + 2u32] == rec_cty {
+                            let dr = pg_dew_find_type_row(module, module[ta], module[ta + 1u32]);
+                            if dr != 0u32 { clone_dty = dr + TY_NOMINAL_BASE; break; }
+                        }
+                        tc = module[ta + 4u32];
+                    }
+                    if clone_dty == 0u32 {
+                        var tdc = module[c_base + CS_TYPEDEF_HEAD];
+                        ts = 0u32;
+                        while tdc != 0u32 && ts < 4096u32 {
+                            invariant ts <= 4096u32
+                            decreases 4096u32 - ts
+                            ts = ts + 1u32;
+                            if tdc > module.length - c_base { break; }
+                            let ta = c_base + tdc;
+                            if module.length < 5u32 || ta > module.length - 5u32 { break; }
+                            if module[ta + 2u32] == rec_cty {
+                                let dr = pg_dew_find_type_row(module, module[ta], module[ta + 1u32]);
+                                if dr != 0u32 { clone_dty = dr + TY_NOMINAL_BASE; break; }
+                            }
+                            tdc = module[ta + 4u32];
+                        }
+                    }
+                }
+                if clone_dty == 0u32 || find_impl_fn(module, IMPL_CLASS_CLONE, clone_dty) == 0u32 ||
+                    !dc_type_is_cloneable(module, clone_dty, 0u32) {
+                    return c_fail_diag(ctx, tok, DIAG_NOT_CLONEABLE);
+                }
+                let ld_c = dc_emit_load_val(tape, module, ctx.meta[CFN_ROW], rec_addr, clone_dty);
+                let cl_c = dc_emit_clone(tape, module, ctx.meta[CFN_ROW], ld_c, clone_dty, 0u32);
+                let csz = c_ty_size(module, c_base, rec_cty);
+                let cal = c_ty_align(module, c_base, rec_cty);
+                let dst_c = c_alloca(ctx, csz, cal, false);
+                dc_emit_store_val(tape, module, ctx.meta[CFN_ROW], dst_c, cl_c, clone_dty);
+                return cval_rval(dst_c, rec_cty);
+            }
+        }
+
         // 1 & 2. Local variable vs Enum constant — innermost scope wins (C99 §6.2.1p4)
         let lidx = c_find_local(ctx, tok);
         let en = c_find_enum_const(module, c_base, tok);
-        let use_enum = en != 0 && (lidx == 0 || (module[c_base + en + 4u32] & U32_LOW31_MASK) > ctx.locals[lidx - 1u32 + 4u32]);
+        let use_enum = en != 0 && (lidx == 0 || (module[c_base + en + 4u32] & U32_LOW31_MASK) > (ctx.locals[lidx - 1u32 + 4u32] & CLOC_DEPTH_MASK));
         if lidx != 0 && !use_enum {
             prove lidx >= 1u32
             let b0 = lidx - 1u32;
+            if (ctx.locals[b0 + 4u32] & CLOC_FLAG_DROPPED) != 0u32 {
+                let peek_eq = c_scan(ctx.meta[CFN_POS], ctx.meta[CFN_LIMIT]);
+                if !c_tok_is1(peek_eq, 61u32) {
+                    return c_fail_diag(ctx, tok, DIAG_USE_AFTER_DROP);
+                }
+            }
             let slot_raw = ctx.locals[b0 + 3];
             let lcty_raw = ctx.locals[b0 + 2];
             if (slot_raw & C_LOCAL_SSA_BIT) != 0u32 {

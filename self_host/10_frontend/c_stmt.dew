@@ -385,6 +385,9 @@ recursive fn c_init_from_current(ctx: &CFnCtx, dst_addr: U32, cty_in: U32) -> Un
     // 3. Plain non-brace expression initializer
     let rhs = c_expr_assign(ctx);
     if c_has_err(ctx) { return; }
+    if c_ty_is_record(ctx.module, ctx.meta[CFN_CBASE], cty) && cv_row(rhs) != dst_addr {
+        let _ = c_mark_local_dropped(ctx, cv_row(rhs), u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), false);
+    }
     let _ = c_store_lval(ctx, cval_lval_vol(dst_addr, cty, 0u32, 0u32, is_vol), rhs);
 }
 
@@ -419,6 +422,9 @@ recursive fn c_init_subobject(ctx: &CFnCtx, dst_addr: U32, cty: U32, has_first: 
         let fv = if has_first { first_v } else { c_expr_assign(ctx) };
         if c_has_err(ctx) { return; }
         if cv_cty(fv) == cty {
+            if c_cty_contains_drop(module, c_base, cty, 0u32) && cv_row(fv) != dst_addr {
+                let _ = c_mark_local_dropped(ctx, cv_row(fv), u32_pair(ctx.meta[CFN_POS], ctx.meta[CFN_POS]), false);
+            }
             let _ = c_store_lval(ctx, cval_lval(dst_addr, cty, 0u32, 0u32), fv);
             return;
         }
@@ -661,6 +667,19 @@ fn c_get_or_add_label(ctx: &CFnCtx, tok: U64) -> U32 {
     idx
 }
 
+local fn c_tape_has_obj_alloc_after(tape: &InstructionTape, mark: U32) -> Bool {
+    let n = tape.len();
+    if mark >= n { return false; }
+    var i = mark + 1u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if (&tape.items[i]).kind.raw() == OP_OBJECT_ALLOC { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
 fn c_push_loop(ctx: &CFnCtx, kind: U32, cont_blk: U32, sw_idx: U32, def_edge: U32) -> U32 {
     returns(idx => idx <= 1073741823u32)
     let idx = ctx.loops.length / 4u32;
@@ -669,6 +688,21 @@ fn c_push_loop(ctx: &CFnCtx, kind: U32, cont_blk: U32, sw_idx: U32, def_edge: U3
     ctx.loops.push(sw_idx);
     ctx.loops.push(def_edge);
     idx
+}
+
+fn c_has_loop_edges(ctx: &CFnCtx, loop_idx: U32, edge_kind: U32) -> Bool {
+    let lfix = ctx.loop_fix;
+    let flen = lfix.length;
+    var i = 0u32;
+    while flen - i >= 3u32 {
+        invariant i <= flen
+        decreases flen - i
+        if lfix[i] == loop_idx && lfix[i + 1] == edge_kind {
+            return true;
+        }
+        i = i + 3u32;
+    }
+    false
 }
 
 fn c_patch_loop_edges(ctx: &CFnCtx, loop_idx: U32, edge_kind: U32, target_blk: U32) -> Unit {
@@ -1798,6 +1832,12 @@ fn c_lower_local_decl(ctx: &CFnCtx) -> Unit {
             let slot = c_alloca(ctx, sz, al, false);
             let stored_cty = d_cty | (if decl[4] != 0 { U32_SIGN_BIT } else { 0u32 });
             c_push_local(ctx, u32_pair(ns, ne), stored_cty, slot, module[c_base + CS_SCOPE_DEPTH]);
+            if !has_init && ctx.locals.length >= 6u32 {
+                let lfl_u = ctx.locals[ctx.locals.length - 2u32];
+                if (lfl_u & CLOC_FLAG_NEEDS_DROP) != 0u32 {
+                    ctx.locals[ctx.locals.length - 2u32] = lfl_u | CLOC_FLAG_DROPPED;
+                }
+            }
             c_add_var_type(module, c_base, u32_pair(ns, ne), d_cty, false);
             if has_init {
                 ctx.meta[CFN_POS] = u32_high(eq);
@@ -1938,6 +1978,8 @@ fn c_lower_return(ctx: &CFnCtx) -> Unit {
         meta[CFN_POS] = npos;
         prove meta[CFN_POS] == npos
         if ctx.meta[CFN_DEAD] != 0 { return; }
+        c_check_undropped_locals(ctx, 0u32);
+        if c_has_err(ctx) { return; }
         if ret_cty == CTY_VOID || sret_param != 0 {
             c_emit_return_val(ctx, 1u32);
         } else {
@@ -1965,6 +2007,11 @@ fn c_lower_return(ctx: &CFnCtx) -> Unit {
     if !c_tok_is1(sc, 59) { let _ = c_fail_expected(ctx, sc, EXP_SEMI, DCTX_STMT); return; }
     ctx.meta[CFN_POS] = u32_high(sc);
     if ctx.meta[CFN_DEAD] != 0 { return; }
+    if c_ty_is_record(module, c_base, cv_cty(expr_v)) {
+        let _ = c_mark_local_dropped(ctx, cv_row(expr_v), sc, false);
+    }
+    c_check_undropped_locals(ctx, 0u32);
+    if c_has_err(ctx) { return; }
 
     if ret_cty == CTY_VOID {
         c_emit_return_val(ctx, 1u32);
@@ -2321,6 +2368,67 @@ fn c_lower_gnu_asm(ctx: &CFnCtx, tok: U64) -> Unit {
     let _ = c_fail_diag(ctx, tok, DIAG_C_UNDEF_REF);
 }
 
+local fn c_count_defined_labels(ctx: &CFnCtx) -> U32 {
+    let n = ctx.labels.length;
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        if ctx.labels[i + 3u32] != 0u32 { cnt = cnt + 1u32; }
+        i = i + 6u32;
+    }
+    cnt
+}
+
+local fn c_drop_state_mask(ctx: &CFnCtx) -> U32 {
+    let n = ctx.locals.length;
+    var mask = 0u32;
+    var bit = 0u32;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 && bit < 32u32 {
+        invariant i <= n && bit <= 32u32
+        decreases n - i
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 {
+            if (fl & CLOC_FLAG_DROPPED) != 0u32 { mask = mask | (1u32 << bit); }
+            bit = bit + 1u32;
+        }
+        i = i + 6u32;
+    }
+    mask
+}
+
+local fn c_drop_owned_count(ctx: &CFnCtx) -> U32 {
+    let n = ctx.locals.length;
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 {
+        invariant i <= n
+        decreases n - i
+        if (ctx.locals[i + 4u32] & CLOC_FLAG_NEEDS_DROP) != 0u32 { cnt = cnt + 1u32; }
+        i = i + 6u32;
+    }
+    cnt
+}
+
+local fn c_apply_drop_state_mask(ctx: &CFnCtx, mask: U32) -> Unit {
+    let n = ctx.locals.length;
+    var bit = 0u32;
+    var i = 0u32;
+    while i < n && n - i >= 6u32 && bit < 32u32 {
+        invariant i <= n && bit <= 32u32
+        decreases n - i
+        let fl = ctx.locals[i + 4u32];
+        if (fl & CLOC_FLAG_NEEDS_DROP) != 0u32 {
+            let dv = if (mask & (1u32 << bit)) != 0u32 { CLOC_FLAG_DROPPED } else { 0u32 };
+            ctx.locals[i + 4u32] = (fl & (U32_MAX ^ CLOC_FLAG_DROPPED)) | dv;
+            bit = bit + 1u32;
+        }
+        i = i + 6u32;
+    }
+}
+
 recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
     if c_has_err(ctx) { return; }
     let module = ctx.module;
@@ -2415,6 +2523,8 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
 
         let cb = c_to_bool(ctx, cond_v);
         if c_has_err(ctx) { return; }
+        let pre_drop: Array<U32> = [];
+        c_drop_snap_save(ctx, &pre_drop);
         let br = c_emit_branch(ctx, cb, 0, 0);
         let then_blk = c_emit_block(ctx);
         (&ctx.tape.items[br]).prop_2 = then_blk;
@@ -2424,12 +2534,17 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
 
         let maybe_else = c_scan(ctx.meta[CFN_POS], limit);
         if feature_word(maybe_else, "else") {
+            let then_drop: Array<U32> = [];
+            c_drop_snap_save(ctx, &then_drop);
+            c_drop_snap_restore(ctx, &pre_drop);
             ctx.meta[CFN_POS] = u32_high(maybe_else);
             let else_blk = c_emit_block(ctx);
             (&ctx.tape.items[br]).prop_6 = else_blk;
             c_lower_stmt(ctx);
             if c_has_err(ctx) { return; }
             let else_jump = if ctx.meta[CFN_DEAD] == 0 { c_emit_jump(ctx, 0) } else { 0u32 };
+            c_drop_snap_merge(ctx, &then_drop, then_jump != 0, else_jump != 0, tok);
+            if c_has_err(ctx) { return; }
             if then_jump != 0 || else_jump != 0 {
                 let join_blk = c_emit_block(ctx);
                 if then_jump != 0 { (&ctx.tape.items[then_jump]).prop_2 = join_blk; }
@@ -2439,6 +2554,8 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
                 ctx.meta[CFN_DEAD] = 1u32;
             }
         } else {
+            c_drop_snap_merge(ctx, &pre_drop, true, then_jump != 0, tok);
+            if c_has_err(ctx) { return; }
             let join_blk = c_emit_block(ctx);
             (&ctx.tape.items[br]).prop_6 = join_blk;
             if then_jump != 0 { (&ctx.tape.items[then_jump]).prop_2 = join_blk; }
@@ -2452,6 +2569,9 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         let lp = c_scan(u32_high(tok), limit);
         if !c_tok_is1(lp, 40) { let _ = c_fail_expected(ctx, lp, EXP_LPAREN, DCTX_WHILE); return; }
         ctx.meta[CFN_POS] = u32_high(lp);
+        let loop_drop: Array<U32> = [];
+        c_drop_snap_save(ctx, &loop_drop);
+        let w_lbls_before = c_count_defined_labels(ctx);
         let cond_blk = c_emit_block(ctx);
         let cond_v = c_expr_comma(ctx);
         if c_has_err(ctx) { return; }
@@ -2467,16 +2587,33 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         let body_blk = c_emit_block(ctx);
         (&ctx.tape.items[br]).prop_2 = body_blk;
 
-        let lidx = c_push_loop(ctx, 1u32, cond_blk, 0u32, 0u32);
+        let w_mark = value_node(ctx.tape, OP_SCRATCH_MARK, 0u32, 0u32, TY_U32);
+        let w_ld = module[c_base + CS_SCOPE_DEPTH] + 1u32;
+        let lidx = c_push_loop(ctx, 1u32, cond_blk, w_ld, w_ld);
         c_lower_stmt(ctx);
         if c_has_err(ctx) { c_pop_loop(ctx); return; }
-        if ctx.meta[CFN_DEAD] == 0 {
+        c_drop_snap_check_loop(ctx, &loop_drop, tok);
+        if c_has_err(ctx) { c_pop_loop(ctx); return; }
+        let w_has_obj = c_count_defined_labels(ctx) == w_lbls_before && c_tape_has_obj_alloc_after(ctx.tape, w_mark);
+        if !w_has_obj { (&ctx.tape.items[w_mark]).kind = ItemKind::ItemKind(OP_TOMBSTONE); }
+        let w_has_cont = c_has_loop_edges(ctx, lidx, 1u32);
+        if ctx.meta[CFN_DEAD] == 0 || w_has_cont {
+            let cont_blk_w = c_emit_block(ctx);
+            c_patch_loop_edges(ctx, lidx, 1u32, cont_blk_w);
+            if w_has_obj { let _ = value_node(ctx.tape, OP_SCRATCH_RESTORE, w_mark, 0u32, TY_UNIT); }
             let _ = c_emit_jump(ctx, cond_blk);
+        }
+        var w_brk_jmp = 0u32;
+        if w_has_obj && c_has_loop_edges(ctx, lidx, 0u32) {
+            let brk_blk_w = c_emit_block(ctx);
+            c_patch_loop_edges(ctx, lidx, 0u32, brk_blk_w);
+            let _ = value_node(ctx.tape, OP_SCRATCH_RESTORE, w_mark, 0u32, TY_UNIT);
+            w_brk_jmp = c_emit_jump(ctx, 0u32);
         }
         let exit_blk = c_emit_block(ctx);
         (&ctx.tape.items[br]).prop_6 = exit_blk;
-        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
-        c_patch_loop_edges(ctx, lidx, 1u32, cond_blk);
+        if w_brk_jmp != 0u32 { (&ctx.tape.items[w_brk_jmp]).prop_2 = exit_blk; }
+        else { c_patch_loop_edges(ctx, lidx, 0u32, exit_blk); }
         c_pop_loop(ctx);
         return;
     }
@@ -2537,7 +2674,12 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
             let iter_blk = c_emit_block(ctx);
             (&ctx.tape.items[dbr]).prop_6 = iter_blk;
         }
-        let lidx = c_push_loop(ctx, 1u32, 0u32, 0u32, 0u32);
+        let do_drop: Array<U32> = [];
+        c_drop_snap_save(ctx, &do_drop);
+        let d_lbls_before = c_count_defined_labels(ctx);
+        let d_mark = value_node(ctx.tape, OP_SCRATCH_MARK, 0u32, 0u32, TY_U32);
+        let d_ld = module[c_base + CS_SCOPE_DEPTH] + 1u32;
+        let lidx = c_push_loop(ctx, 1u32, 0u32, d_ld, d_ld);
         c_lower_stmt(ctx);
         if c_has_err(ctx) { c_pop_loop(ctx); return; }
 
@@ -2551,6 +2693,10 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         c_patch_loop_edges(ctx, lidx, 1u32, cond_blk);
         let cond_v = c_expr_comma(ctx);
         if c_has_err(ctx) { c_pop_loop(ctx); return; }
+        c_drop_snap_check_loop(ctx, &do_drop, tok);
+        if c_has_err(ctx) { c_pop_loop(ctx); return; }
+        let d_has_obj = duff_sw_li == U32_MAX && c_count_defined_labels(ctx) == d_lbls_before && c_tape_has_obj_alloc_after(ctx.tape, d_mark);
+        if !d_has_obj { (&ctx.tape.items[d_mark]).kind = ItemKind::ItemKind(OP_TOMBSTONE); }
         let rp = c_scan(ctx.meta[CFN_POS], limit);
         if !c_tok_is1(rp, 41) { c_pop_loop(ctx); let _ = c_fail_expected(ctx, rp, EXP_RPAREN, DCTX_DO_WHILE); return; }
         ctx.meta[CFN_POS] = u32_high(rp);
@@ -2562,10 +2708,19 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
 
         let cb = c_to_bool(ctx, cond_v);
         if c_has_err(ctx) { c_pop_loop(ctx); return; }
+        if d_has_obj { let _ = value_node(ctx.tape, OP_SCRATCH_RESTORE, d_mark, 0u32, TY_UNIT); }
         let br = c_emit_branch(ctx, cb, body_blk, 0);
+        var d_brk_jmp = 0u32;
+        if d_has_obj && c_has_loop_edges(ctx, lidx, 0u32) {
+            let brk_blk_d = c_emit_block(ctx);
+            c_patch_loop_edges(ctx, lidx, 0u32, brk_blk_d);
+            let _ = value_node(ctx.tape, OP_SCRATCH_RESTORE, d_mark, 0u32, TY_UNIT);
+            d_brk_jmp = c_emit_jump(ctx, 0u32);
+        }
         let exit_blk = c_emit_block(ctx);
         (&ctx.tape.items[br]).prop_6 = exit_blk;
-        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
+        if d_brk_jmp != 0u32 { (&ctx.tape.items[d_brk_jmp]).prop_2 = exit_blk; }
+        else { c_patch_loop_edges(ctx, lidx, 0u32, exit_blk); }
         c_pop_loop(ctx);
         return;
     }
@@ -2594,6 +2749,9 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         if c_has_err(ctx) { c_pop_locals(ctx, saved_locals); c_scope_pop(module, c_base, saved_depth); return; }
 
         // 2. Cond clause
+        let for_drop: Array<U32> = [];
+        c_drop_snap_save(ctx, &for_drop);
+        let f_lbls_before = c_count_defined_labels(ctx);
         let cond_blk = c_emit_block(ctx);
         var br = 0u32;
         let ctok = c_scan(ctx.meta[CFN_POS], limit);
@@ -2637,7 +2795,9 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
 
         let body_blk = c_emit_block(ctx);
         if br != 0 { (&ctx.tape.items[br]).prop_2 = body_blk; }
-        let lidx = c_push_loop(ctx, 1u32, 0u32, 0u32, 0u32);
+        let f_mark = value_node(ctx.tape, OP_SCRATCH_MARK, 0u32, 0u32, TY_U32);
+        let f_bd = module[c_base + CS_SCOPE_DEPTH];
+        let lidx = c_push_loop(ctx, 1u32, 0u32, f_bd, f_bd + 1u32);
         c_lower_stmt(ctx);
         let body_after = ctx.meta[CFN_POS];
         if c_has_err(ctx) {
@@ -2646,26 +2806,47 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
             c_scope_pop(module, c_base, saved_depth);
             return;
         }
+        let f_has_obj = c_count_defined_labels(ctx) == f_lbls_before && c_tape_has_obj_alloc_after(ctx.tape, f_mark);
+        if !f_has_obj { (&ctx.tape.items[f_mark]).kind = ItemKind::ItemKind(OP_TOMBSTONE); }
 
-        // 4. Step block
-        let step_blk = c_emit_block(ctx);
-        c_patch_loop_edges(ctx, lidx, 1u32, step_blk);
-        let first_step_tok = c_scan(step_s, step_e);
-        if !c_tok_empty(first_step_tok) {
-            let saved_lim = ctx.meta[CFN_LIMIT];
-            ctx.meta[CFN_POS] = step_s;
-            ctx.meta[CFN_LIMIT] = step_e;
-            let _ = c_expr_comma(ctx);
-            ctx.meta[CFN_LIMIT] = saved_lim;
+        // 4. Step block (only if body can fall through or continue!)
+        let f_has_cont = c_has_loop_edges(ctx, lidx, 1u32);
+        if ctx.meta[CFN_DEAD] == 0 || f_has_cont {
+            let step_blk = c_emit_block(ctx);
+            c_patch_loop_edges(ctx, lidx, 1u32, step_blk);
+            if f_has_obj { let _ = value_node(ctx.tape, OP_SCRATCH_RESTORE, f_mark, 0u32, TY_UNIT); }
+            let first_step_tok = c_scan(step_s, step_e);
+            if !c_tok_empty(first_step_tok) {
+                let saved_lim = ctx.meta[CFN_LIMIT];
+                ctx.meta[CFN_POS] = step_s;
+                ctx.meta[CFN_LIMIT] = step_e;
+                let _ = c_expr_comma(ctx);
+                ctx.meta[CFN_LIMIT] = saved_lim;
+            }
+            if ctx.meta[CFN_DEAD] == 0 {
+                let _ = c_emit_jump(ctx, cond_blk);
+            }
         }
         ctx.meta[CFN_POS] = body_after;
-        if ctx.meta[CFN_DEAD] == 0 {
-            let _ = c_emit_jump(ctx, cond_blk);
+        c_drop_snap_check_loop(ctx, &for_drop, tok);
+        if c_has_err(ctx) {
+            c_pop_loop(ctx);
+            c_pop_locals(ctx, saved_locals);
+            c_scope_pop(module, c_base, saved_depth);
+            return;
         }
 
+        var f_brk_jmp = 0u32;
+        if f_has_obj && c_has_loop_edges(ctx, lidx, 0u32) {
+            let brk_blk_f = c_emit_block(ctx);
+            c_patch_loop_edges(ctx, lidx, 0u32, brk_blk_f);
+            let _ = value_node(ctx.tape, OP_SCRATCH_RESTORE, f_mark, 0u32, TY_UNIT);
+            f_brk_jmp = c_emit_jump(ctx, 0u32);
+        }
         let exit_blk = c_emit_block(ctx);
         if br != 0 { (&ctx.tape.items[br]).prop_6 = exit_blk; }
-        c_patch_loop_edges(ctx, lidx, 0u32, exit_blk);
+        if f_brk_jmp != 0u32 { (&ctx.tape.items[f_brk_jmp]).prop_2 = exit_blk; }
+        else { c_patch_loop_edges(ctx, lidx, 0u32, exit_blk); }
         c_pop_loop(ctx);
         c_pop_locals(ctx, saved_locals);
         c_scope_pop(module, c_base, saved_depth);
@@ -2791,7 +2972,83 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
             // Body starts dead until the first `case:` or `default:` label!
             ctx.meta[CFN_DEAD] = 1u32;
         }
+        // Push switch drop-state tracking frame onto `ctx.sw_drops`
+        let sw_prev_top = ctx.meta[CFN_SW_DROP_TOP];
+        let sw_drop_top = ctx.sw_drops.length;
+        ctx.sw_drops.push(sw_prev_top);
+        ctx.sw_drops.push(0u32); // cnt placeholder
+        ctx.sw_drops.push(0u32); // has_ref = 0
+        let sw_n_locs = ctx.locals.length;
+        var sw_li_i = 0u32;
+        var sw_cnt = 0u32;
+        while sw_li_i < sw_n_locs && sw_n_locs - sw_li_i >= 6u32 {
+            invariant sw_li_i <= sw_n_locs
+            decreases sw_n_locs - sw_li_i
+            let fl_sw = ctx.locals[sw_li_i + 4u32];
+            if (fl_sw & CLOC_FLAG_NEEDS_DROP) != 0u32 {
+                ctx.sw_drops.push(sw_li_i);
+                ctx.sw_drops.push(fl_sw & CLOC_FLAG_DROPPED);
+                ctx.sw_drops.push(0u32);
+                sw_cnt = sw_cnt + 1u32;
+            }
+            sw_li_i = sw_li_i + 6u32;
+        }
+        ctx.sw_drops[sw_drop_top + 1u32] = sw_cnt;
+        ctx.meta[CFN_SW_DROP_TOP] = sw_drop_top;
+
         c_lower_stmt(ctx);
+        if c_has_err(ctx) {
+            ctx.meta[CFN_SW_DROP_TOP] = sw_prev_top;
+            ctx.sw_drops.truncate(sw_drop_top);
+            ctx.sw_cases.truncate(sw_hdr);
+            c_pop_loop(ctx);
+            return;
+        }
+
+        // Reconcile switch exit drop states across fallthrough, breaks, and implicit no-default path
+        if sw_cnt > 0u32 {
+            let sw_fallout = ctx.meta[CFN_DEAD] == 0u32;
+            if sw_fallout {
+                c_sw_drop_record_exit(ctx, sw_drop_top, tok);
+            }
+            let def_edge_chk = ctx.loops[lidx * 4u32 + 3u32];
+            let no_default = (ctx.loops[lidx * 4u32] == 2u32 || ctx.loops[lidx * 4u32] == 3u32) &&
+                (def_edge_chk == 0u32 || (&ctx.tape.items[def_edge_chk]).prop_2 == 0u32);
+            if no_default && !c_has_err(ctx) {
+                if ctx.sw_drops[sw_drop_top + 2u32] != 0u32 {
+                    var sk = 0u32;
+                    while sk < sw_cnt {
+                        invariant sk <= sw_cnt
+                        decreases sw_cnt - sk
+                        let sb = sw_drop_top + 3u32 + sk * 3u32;
+                        if ctx.sw_drops[sb + 1u32] != ctx.sw_drops[sb + 2u32] {
+                            let _ = c_fail_diag(ctx, tok, DIAG_UNDROPPED_VALUE);
+                            break;
+                        }
+                        sk = sk + 1u32;
+                    }
+                } else {
+                    c_sw_drop_restore_pre(ctx, sw_drop_top);
+                }
+            }
+            if !c_has_err(ctx) && ctx.sw_drops[sw_drop_top + 2u32] != 0u32 {
+                let llen_sw = ctx.locals.length;
+                var sk2 = 0u32;
+                while sk2 < sw_cnt {
+                    invariant sk2 <= sw_cnt
+                    decreases sw_cnt - sk2
+                    let sb = sw_drop_top + 3u32 + sk2 * 3u32;
+                    let idx_s = ctx.sw_drops[sb];
+                    let rdv = ctx.sw_drops[sb + 2u32];
+                    if idx_s < llen_sw && llen_sw - idx_s >= 6u32 {
+                        ctx.locals[idx_s + 4u32] = (ctx.locals[idx_s + 4u32] & (U32_MAX ^ CLOC_FLAG_DROPPED)) | rdv;
+                    }
+                    sk2 = sk2 + 1u32;
+                }
+            }
+        }
+        ctx.meta[CFN_SW_DROP_TOP] = sw_prev_top;
+        ctx.sw_drops.truncate(sw_drop_top);
         if c_has_err(ctx) {
             ctx.sw_cases.truncate(sw_hdr);
             c_pop_loop(ctx);
@@ -2854,6 +3111,15 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         let sw_wide = (ctx.sw_cases[sw_hdr + 1u32] & 1u32) != 0u32;
         let vlo = vbuf[0];
         let vhi = if sw_wide { vbuf[1] } else { 0u32 };
+        let sw_top_c = ctx.meta[CFN_SW_DROP_TOP];
+        if sw_top_c != U32_MAX {
+            if ctx.meta[CFN_DEAD] != 0u32 {
+                c_sw_drop_restore_pre(ctx, sw_top_c);
+            } else {
+                c_sw_drop_check_fallthrough(ctx, sw_top_c, tok);
+                if c_has_err(ctx) { return; }
+            }
+        }
         let cblk = c_emit_block(ctx);
         let base_c = sw_hdr + 4u32;
         let n_cases = if sw_end > base_c { (sw_end - base_c) >> 2u32 } else { 0u32 };
@@ -2915,6 +3181,15 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
             }
         }
         if sw_li == U32_MAX { let _ = c_fail_diag(ctx, tok, DIAG_C_DEFAULT_OUTSIDE_SWITCH); return; }
+        let sw_top_d = ctx.meta[CFN_SW_DROP_TOP];
+        if sw_top_d != U32_MAX {
+            if ctx.meta[CFN_DEAD] != 0u32 {
+                c_sw_drop_restore_pre(ctx, sw_top_d);
+            } else {
+                c_sw_drop_check_fallthrough(ctx, sw_top_d, tok);
+                if c_has_err(ctx) { return; }
+            }
+        }
         let sw_kind = ctx.loops[sw_li];
         if sw_kind == 3u32 {
             ctx.loops[sw_li] = 4u32;
@@ -2948,6 +3223,18 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         if ctx.meta[CFN_DEAD] != 0 { return; }
         let lidx = c_find_loop_target(ctx, false);
         if lidx == U32_MAX { let _ = c_fail_diag(ctx, tok, 225u32); return; }
+        let min_d = if lidx * 4u32 + 2u32 < ctx.loops.length && ctx.loops[lidx * 4u32] == 1u32 {
+            ctx.loops[lidx * 4u32 + 2u32]
+        } else { module[c_base + CS_SCOPE_DEPTH] };
+        c_check_undropped_above_depth(ctx, min_d);
+        if c_has_err(ctx) { return; }
+        if lidx * 4u32 < ctx.loops.length && ctx.loops[lidx * 4u32] == 1u32 {
+            c_record_loop_escape_drops(ctx, min_d);
+        }
+        if lidx * 4u32 < ctx.loops.length && ctx.loops[lidx * 4u32] >= 2u32 && ctx.meta[CFN_SW_DROP_TOP] != U32_MAX {
+            c_sw_drop_record_exit(ctx, ctx.meta[CFN_SW_DROP_TOP], tok);
+            if c_has_err(ctx) { return; }
+        }
         let edge = c_emit_jump(ctx, 0);
         ctx.loop_fix.push(lidx);
         ctx.loop_fix.push(0u32);
@@ -2963,6 +3250,12 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         if ctx.meta[CFN_DEAD] != 0 { return; }
         let lidx = c_find_loop_target(ctx, true);
         if lidx == U32_MAX { let _ = c_fail_diag(ctx, tok, 225u32); return; }
+        let min_d = if lidx * 4u32 + 3u32 < ctx.loops.length && ctx.loops[lidx * 4u32] == 1u32 {
+            ctx.loops[lidx * 4u32 + 3u32]
+        } else { module[c_base + CS_SCOPE_DEPTH] };
+        c_check_undropped_above_depth(ctx, min_d);
+        if c_has_err(ctx) { return; }
+        c_record_loop_escape_drops(ctx, min_d);
         let edge = c_emit_jump(ctx, 0);
         ctx.loop_fix.push(lidx);
         ctx.loop_fix.push(1u32);
@@ -2978,15 +3271,39 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         if !c_tok_is1(sc, 59) { let _ = c_fail_expected(ctx, sc, EXP_SEMI, DCTX_STMT); return; }
         ctx.meta[CFN_POS] = u32_high(sc);
         if ctx.meta[CFN_DEAD] != 0 { return; }
+        c_check_undropped_above_depth(ctx, module[c_base + CS_SCOPE_DEPTH]);
+        if c_has_err(ctx) { return; }
         let lidx = c_get_or_add_label(ctx, ltok);
         let lb = lidx * 6u32;
         if ctx.labels[lb + 3u32] != 0u32 {
+            // Backward `goto` forms a loop: check undropped locals inside the jumped-from scope
+            // and reject jumping back after dropping an outer drop-owned local!
+            let lbl_depth = ctx.labels[lb + 3u32] >> 1u32;
+            c_check_undropped_above_depth(ctx, lbl_depth + 1u32);
+            if c_has_err(ctx) { return; }
+            let n_lg = ctx.locals.length;
+            var gi = 0u32;
+            while gi < n_lg && n_lg - gi >= 6u32 {
+                invariant gi <= n_lg
+                decreases n_lg - gi
+                let fl_g = ctx.locals[gi + 4u32];
+                if (fl_g & CLOC_FLAG_NEEDS_DROP) != 0u32 && (fl_g & CLOC_FLAG_DROPPED) != 0u32 &&
+                    (fl_g & CLOC_DEPTH_MASK) <= lbl_depth {
+                    let _ = c_fail_diag(ctx, tok, DIAG_USE_AFTER_DROP);
+                    return;
+                }
+                gi = gi + 6u32;
+            }
             let _ = c_emit_jump(ctx, ctx.labels[lb + 2u32]);
         } else {
+            let g_mask = c_drop_state_mask(ctx);
+            let g_cnt = c_drop_owned_count(ctx);
             let edge = c_emit_jump(ctx, 0);
             let fidx = ctx.goto_fix.length;
             ctx.goto_fix.push(ctx.labels[lb + 4u32]);
             ctx.goto_fix.push(edge);
+            ctx.goto_fix.push(g_mask);
+            ctx.goto_fix.push(g_cnt);
             ctx.labels[lb + 4u32] = fidx + 1u32;
         }
         return;
@@ -3003,22 +3320,42 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
                 let _ = c_fail_diag(ctx, tok, DIAG_DUP_FIELD_OR_BINDING);
                 return;
             }
+            let fall_live = ctx.meta[CFN_DEAD] == 0u32;
+            let fall_mask = c_drop_state_mask(ctx);
+            let fall_cnt = c_drop_owned_count(ctx);
             let lblk = c_emit_block(ctx);
             ctx.labels[lb + 2u32] = lblk;
-            ctx.labels[lb + 3u32] = 1u32;
+            ctx.labels[lb + 3u32] = 1u32 | (module[c_base + CS_SCOPE_DEPTH] << 1u32);
             var fcur = ctx.labels[lb + 4u32];
             ctx.labels[lb + 4u32] = 0u32;
+            var have_g_mask = fall_live;
+            var merged_mask = fall_mask;
             let flen = ctx.goto_fix.length;
             var frem = flen;
             while fcur != 0u32 && frem > 0u32 {
                 invariant frem <= flen
                 decreases frem
                 let fi = fcur - 1u32;
-                if flen < 2u32 || fi > flen - 2u32 { break; }
+                if flen < 4u32 || fi > flen - 4u32 { break; }
                 (&ctx.tape.items[ctx.goto_fix[fi + 1u32]]).prop_2 = lblk;
+                let g_mask = ctx.goto_fix[fi + 2u32];
+                let g_cnt = ctx.goto_fix[fi + 3u32];
+                if g_cnt < fall_cnt {
+                    // Forward goto jumped past declaration/init of a drop-owned local!
+                    let _ = c_fail_diag(ctx, tok, DIAG_USE_AFTER_DROP);
+                } else if have_g_mask && (g_mask != merged_mask) {
+                    let _ = c_fail_diag(ctx, tok, DIAG_UNDROPPED_VALUE);
+                } else if !have_g_mask {
+                    merged_mask = g_mask;
+                    have_g_mask = true;
+                }
                 fcur = ctx.goto_fix[fi];
                 frem = frem - 1u32;
             }
+            if !fall_live && have_g_mask && !c_has_err(ctx) {
+                c_apply_drop_state_mask(ctx, merged_mask);
+            }
+            if c_has_err(ctx) { return; }
             let after_l = c_scan(ctx.meta[CFN_POS], limit);
             if !c_tok_is1(after_l, 125) {
                 c_lower_stmt(ctx);
@@ -3035,8 +3372,11 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         let saved_t3_d = ctx.tape.block;
         let saved_t6_d = ctx.tape.flags;
         let saved_blk_d = ctx.meta[CFN_CUR_BLOCK];
+        let dead_drop: Array<U32> = [];
+        c_drop_snap_save(ctx, &dead_drop);
         ctx.meta[CFN_NO_EMIT] = 1u32;
         let _ = c_expr_comma(ctx);
+        c_drop_snap_restore(ctx, &dead_drop);
         ctx.tape.truncate(saved_len_d);
         ctx.tape.last_effect = saved_t2_d;
         ctx.tape.block = saved_t3_d;
@@ -3050,8 +3390,13 @@ recursive fn c_lower_stmt(ctx: &CFnCtx) -> Unit {
         ctx.meta[CFN_POS] = u32_high(sc_d);
         return;
     }
-    let _ = c_expr_comma(ctx);
+    let ev_stmt = c_expr_comma(ctx);
     if c_has_err(ctx) { return; }
+    if c_cty_contains_drop(module, c_base, cv_cty(ev_stmt), 0u32) &&
+        !c_is_tracked_drop_local(ctx, cv_row(ev_stmt)) {
+        let _ = c_fail_diag(ctx, tok, DIAG_UNDROPPED_VALUE);
+        return;
+    }
     let sc = c_scan(ctx.meta[CFN_POS], limit);
     if !c_tok_is1(sc, 59) { let _ = c_fail_expected(ctx, sc, EXP_SEMI, DCTX_STMT); return; }
     ctx.meta[CFN_POS] = u32_high(sc);
@@ -3266,10 +3611,11 @@ fn c_lower_function(row: U32, module: Words, tape: &InstructionTape) -> U64 {
     let loops_buf: Array<U32> = [];
     let loop_fix_buf: Array<U32> = [];
     let sw_cases_buf: Array<U32> = [];
+    let sw_drops_buf: Array<U32> = [];
     let meta_buf: Array<U32> = [
         c_base, row, fn_cty, ret_cty, 0u32,
         body_e, body_s, 0u32, 0u32, 0u32, 0u32,
-        0u32, 0u32, 0u32
+        0u32, 0u32, 0u32, U32_MAX
     ];
     let ctx = CFnCtx::{
         module: module;
@@ -3282,6 +3628,7 @@ fn c_lower_function(row: U32, module: Words, tape: &InstructionTape) -> U64 {
         loops: &loops_buf;
         loop_fix: &loop_fix_buf;
         sw_cases: &sw_cases_buf;
+        sw_drops: &sw_drops_buf;
         meta: &meta_buf
     };
 
@@ -3414,6 +3761,10 @@ fn c_lower_function(row: U32, module: Words, tape: &InstructionTape) -> U64 {
 
     // 4. Implicit fallthrough return (C99 5.1.2.2.3: `main` returns 0; void returns unit)
     if ctx.meta[CFN_DEAD] == 0 {
+        c_check_undropped_locals(&ctx, 0u32);
+        if c_has_err(&ctx) {
+            return expression_error(ctx.meta[CFN_ERR] - 1u32);
+        }
         if ret_cty == CTY_VOID || sret {
             c_emit_return_val(&ctx, 1u32);
         } else {

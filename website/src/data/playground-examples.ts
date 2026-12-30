@@ -1,4 +1,4 @@
-export type PlaygroundExampleGroup = 'tutorials' | 'proofs' | 'showcase';
+export type PlaygroundExampleGroup = 'polyglot' | 'languages' | 'tutorials' | 'proofs' | 'showcase';
 
 export interface PlaygroundExampleGroupInfo {
   id: PlaygroundExampleGroup;
@@ -6,9 +6,11 @@ export interface PlaygroundExampleGroupInfo {
 }
 
 export const PLAYGROUND_EXAMPLE_GROUPS: PlaygroundExampleGroupInfo[] = [
-  { id: 'tutorials', label: 'Tutorials — Data Types' },
+  { id: 'polyglot', label: 'Polyglot Multi-Language Projects' },
+  { id: 'languages', label: 'C99, Rust, Zig, Lean 4 & K1' },
+  { id: 'tutorials', label: 'Dew Tutorials — Data Types' },
   { id: 'proofs', label: 'Formal Verification (--prove / --prove-strict)' },
-  { id: 'showcase', label: 'Language & Systems Showcase' },
+  { id: 'showcase', label: 'Dew Language & Systems Showcase' },
 ];
 
 export interface PlaygroundExample {
@@ -18,10 +20,717 @@ export interface PlaygroundExample {
   filename: string;
   description: string;
   defaultProve?: 'prove' | 'strict';
-  code: string;
+  code?: string;
+  files?: Record<string, string>;
+}
+
+export function getExampleFiles(ex: PlaygroundExample): Record<string, string> {
+  if (ex.files && Object.keys(ex.files).length > 0) {
+    return { ...ex.files };
+  }
+  return { [ex.filename]: ex.code ?? '' };
 }
 
 export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
+  // ── Polyglot Multi-Language Projects ──────────────────────────────────────
+  {
+    id: 'polyglot-6lang',
+    group: 'polyglot',
+    label: '6-Language Interop (Dew + Rust + C99 + Zig + K1 + Lean 4)',
+    filename: 'main.dew',
+    description:
+      'Compiles Dew, Rust, C99, Zig, K1, and Lean 4 in one flat DewIR unit sharing a single 16-byte #repr(rust) struct with zero marshaling.',
+    files: {
+      'main.dew': `// 6-Language #repr(rust) Compile-Time Interop Driver — Dew Side
+// Links Dew + Rust + C99 + Zig + K1 + Lean 4 into ONE WebAssembly module!
+
+#repr(rust)
+struct SharedPacket {
+    tag: U8;
+    val: I64;
+    small: U16;
+    flags: U8;
+}
+
+pub fn main() -> I32 {
+    write_ln("=== Dewdrop 6-Language #repr(rust) Interop ===");
+
+    // Verify every frontend agrees on Rust's reordered 16-byte layout
+    let dew_sz = sizeof::<SharedPacket>();
+    let c_sz = c_sizeof_rust_packet();
+    let zig_sz = zig_sizeof_rust_packet();
+    let lean_sz = sizeof::<LeanRustPacket>();
+    write("Layout sizes (Dew / C99 / Zig / Lean): ");
+    write_u64(u64_from_usize(dew_sz)); write(" / ");
+    write_i64(c_sz); write(" / ");
+    write_u64(zig_sz); write(" / ");
+    log_u64(u64_from_usize(lean_sz));
+
+    // Allocate one SharedPacket and mutate it across all 6 languages!
+    var pkt: SharedPacket = SharedPacket::{ tag: 0u8; val: 0i64; small: 0u16; flags: 0u8 };
+    let ptr = addr_of_mut(pkt);
+
+    // 1. Rust initializes: tag=1, val=10, small=20, flags=3 -> sum = 34
+    rs_init_packet(ptr, 1u8, 10i64, 20u16, 3u8);
+    let r_sum = rs_sum_packet(ptr);
+    write("[Rust]   init & sum            = "); log_i64(r_sum);
+
+    // 2. C99 reads via Rust, mutates via __attribute__((repr_rust)): sum = 147
+    let c_before = c_inspect_and_bump_rust_packet(ptr);
+    write("[C99]    before bump -> val    = "); write_i64(c_before); write(" -> "); log_i64(pkt.val);
+
+    // 3. Zig calls Rust rs_bump_packet(p, 50) + mutates via extern "rust" struct: sum = 205
+    let z_sum = zig_mutate_rust_packet(ptr);
+    write("[Zig]    after extern mutate   = "); log_i64(z_sum);
+
+    // 4. K1 reads all 4 fields via @repr(rust) and cross-checks against Rust
+    let k_sum = k1_read_rust_packet(ptr);
+    write("[K1]     @repr(rust) verified  = "); log_i64(k_sum);
+
+    // 5. Lean 4 combines the result + Rust saturating u32 add
+    let lean_v = lean_combine_with_rust(k_sum, 10i64);
+    let sat = rs_sat_add_u32(4294967290u32, 100u32);
+    write("[Lean 4] lean_combine(205, 10) = "); log_i64(lean_v);
+    write("[Rust]   saturating_add u32    = "); log_u32(sat);
+
+    if dew_sz != 16usize || c_sz != 16i64 || zig_sz != 16u64 || lean_sz != 16usize { return 1i32; }
+    if r_sum != 34i64 || c_before != 34i64 || z_sum != 205i64 || k_sum != 205i64 || lean_v != 222i64 || sat != 4294967295u32 { return 2i32; }
+    write_ln("All 6 frontends verified in 1 Wasm binary!");
+    0i32
+}
+`,
+      'src/packet.rs': `// Rust Side — #[repr(Rust)] reorders fields: val@0, small@8, tag@10, flags@11 (16 bytes)
+
+#[repr(Rust)]
+pub struct SharedPacket {
+    pub tag: u8,
+    pub val: i64,
+    pub small: u16,
+    pub flags: u8,
+}
+
+#[no_mangle]
+pub extern "C" fn rs_init_packet(p: &mut SharedPacket, tag: u8, val: i64, small: u16, flags: u8) {
+    p.tag = tag;
+    p.val = val;
+    p.small = small;
+    p.flags = flags;
+}
+
+#[no_mangle]
+pub extern "C" fn rs_sum_packet(p: &SharedPacket) -> i64 {
+    p.val + (p.small as i64) + (p.tag as i64) + (p.flags as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn rs_bump_packet(p: &mut SharedPacket, delta: i64) {
+    p.val += delta;
+}
+
+#[no_mangle]
+pub extern "C" fn rs_sat_add_u32(a: u32, b: u32) -> u32 {
+    a.saturating_add(b)
+}
+`,
+      'src/inspect.c': `// C99 Side — __attribute__((repr_rust)) matches Rust's exact field layout
+
+struct __attribute__((repr_rust)) SharedPacket {
+    unsigned char tag;
+    long long val;
+    unsigned short small;
+    unsigned char flags;
+};
+
+extern long long rs_sum_packet(const struct SharedPacket *p);
+
+long long c_sizeof_rust_packet(void) {
+    return (long long)sizeof(struct SharedPacket);
+}
+
+long long c_inspect_and_bump_rust_packet(struct SharedPacket *p) {
+    long long before = rs_sum_packet(p);
+    p->val += 100;
+    p->small = (unsigned short)(p->small + 10);
+    p->tag = (unsigned char)(p->tag + 1);
+    p->flags = (unsigned char)(p->flags + 2);
+    return before;
+}
+`,
+      'src/mutate.zig': `// Zig 0.17.1 Side — extern "rust" struct matches Rust layout & calls into Rust
+
+pub const SharedPacket = extern "rust" struct {
+    tag: u8,
+    val: i64,
+    small: u16,
+    flags: u8,
+};
+
+extern "c" fn rs_bump_packet(p: *SharedPacket, delta: i64) void;
+
+export fn zig_sizeof_rust_packet() u64 {
+    return @sizeOf(SharedPacket);
+}
+
+export fn zig_mutate_rust_packet(p: *SharedPacket) i64 {
+    rs_bump_packet(p, 50);
+    p.small = p.small +% 5;
+    p.flags = p.flags +% 3;
+    return p.val + @as(i64, p.small) + @as(i64, p.tag) + @as(i64, p.flags);
+}
+`,
+      'src/verify.k1': `// K1 Side — @repr(rust) struct layout and compile-time extern call into Rust
+
+@repr(rust)
+type SharedPacket = {
+  tag: u8,
+  val: i64,
+  small: u16,
+  flags: u8
+}
+
+@extern("rs_sum_packet")
+fn rs_sum_packet(p: *SharedPacket): i64
+
+@export("k1_read_rust_packet")
+fn k1_read_rust_packet(p: *SharedPacket): i64 {
+  let s = rs_sum_packet(p)
+  let v = p.val
+  let sm = p.small.as[i64]()
+  let t = p.tag.as[i64]()
+  let fl = p.flags.as[i64]()
+  if (v + sm + t + fl) == s { s } else { -1 }
+}
+`,
+      'src/combine.lean': `-- Lean 4 Side — @[repr(rust)] structure and pure executable helper
+
+@[repr(rust)]
+structure LeanRustPacket where
+  tag : UInt8
+  val : Int64
+  small : UInt16
+  flags : UInt8
+
+def lean_combine_with_rust (a : Int64) (b : Int64) : Int64 :=
+  a + b + 7
+`,
+    },
+  },
+  {
+    id: 'polyglot-lean-dew',
+    group: 'polyglot',
+    label: 'Lean 4 Proofs + Dew Consumer (--prove-strict)',
+    filename: 'main.dew',
+    description:
+      'Proves arithmetic and bitvector theorems in Lean 4 (omega, bv_decide) and consumes both theorems and executable defs directly inside Dew.',
+    defaultProve: 'strict',
+    files: {
+      'main.dew': `// Dew consumer of Lean 4 definitions and K_CORE-verified theorems.
+// Hover or Ctrl+Click lean_add_one / lean_double_ge / lean_u32_xor_cancel!
+
+lemma dew_uses_lean_double_ge(n: MathNat) {
+    lean_double_ge(n)
+    prove n + n >= n by linear
+}
+
+lemma dew_uses_lean_u32_xor_cancel(a: U32, b: U32) {
+    lean_u32_xor_cancel(a, b)
+    prove ((a ^ b) ^ b) == a by bitvec
+}
+
+proof "lean_add_one concrete check" {
+    prove lean_add_one(41u64) == 42u64
+}
+
+pub fn main() -> U32 {
+    returns(r => r == 0u32)
+    let v = lean_add_one(41u64);
+    let masked = (42u32 ^ 0x5A5A_A5A5u32) ^ 0x5A5A_A5A5u32;
+    proof {
+        lean_double_ge(MathNat::from(21u32))
+        lean_u32_xor_cancel(42u32, 0x5A5A_A5A5u32)
+        prove ((42u32 ^ 0x5A5A_A5A5u32) ^ 0x5A5A_A5A5u32) == 42u32 by bitvec
+    }
+    write("lean_add_one(41)   = "); log_u64(v);
+    write("xor roundtrip(42)  = "); log_u32(masked);
+    write_ln("K_CORE verified all Lean 4 + Dew obligations!");
+    0u32
+}
+`,
+      'proofs.lean': `-- Lean 4 provider module compiled in the same DewIR unit as main.dew.
+
+def lean_add_one (x : UInt64) : UInt64 :=
+  x + 1
+
+theorem lean_double_ge (n : Nat) : n + n >= n := by
+  omega
+
+theorem lean_u32_xor_cancel (a : UInt32) (b : UInt32) : (a ^^^ b) ^^^ b = a := by
+  bv_decide
+`,
+    },
+  },
+  {
+    id: 'polyglot-c-rust-dew',
+    group: 'polyglot',
+    label: 'C99 + Rust + Dew Shared Header Project',
+    filename: 'main.dew',
+    description:
+      'Declares struct Metrics once in include/metrics.h — Dew, C99, and Rust automatically share its exact #repr(C) type and byte layout with zero duplicate definitions.',
+    files: {
+      'main.dew': `// Polyglot C99 + Rust + Dew project: struct Metrics is declared ONLY ONCE
+// in include/metrics.h — Dewdrop shares its type and #repr(C) layout automatically!
+
+pub fn main() -> I32 {
+    var m: Metrics = Metrics::{ count: 0i32; sum: 0i64 };
+    let ptr = addr_of_mut(m);
+
+    // C99 kernel accumulates scaled samples using include/metrics.h
+    c_record_sample(ptr, 10i64);
+    c_record_sample(ptr, 25i64);
+    c_record_sample(ptr, 7i64);
+
+    // Rust computes a saturating weighted score from the exact same struct
+    let score = rs_weighted_score(ptr, 3i64);
+
+    write("sizeof(Metrics) [auto C] = "); log_u64(u64_from_usize(sizeof::<Metrics>()));
+    write("offsetof(sum)            = "); log_u64(u64_from_usize(offsetof::<Metrics>("sum")));
+    write("samples recorded (C99)   = "); log_i32(m.count);
+    write("scaled sum (C99)         = "); log_i64(m.sum);
+    write("weighted score (Rust)    = "); log_i64(score);
+
+    if sizeof::<Metrics>() != 16usize || offsetof::<Metrics>("sum") != 8usize { return 1i32; }
+    if m.count != 3i32 || m.sum != 84i64 || score != 255i64 { return 2i32; }
+    0i32
+}
+`,
+      'include/metrics.h': `#pragma once
+#include <stdint.h>
+
+#define SAMPLE_SCALE 2
+
+// Shared across C99, Dew, and Rust with automatic #repr(C) layout.
+struct Metrics {
+    int32_t count;
+    int64_t sum;
+};
+
+void c_record_sample(struct Metrics *m, int64_t value);
+`,
+      'src/accumulate.c': `#include "metrics.h"
+
+void c_record_sample(struct Metrics *m, int64_t value) {
+    m->count += 1;
+    m->sum += value * SAMPLE_SCALE;
+}
+`,
+      'src/score.rs': `// Uses struct Metrics directly from include/metrics.h — no duplicate definition needed!
+
+#[no_mangle]
+pub extern "C" fn rs_weighted_score(m: &Metrics, weight: i64) -> i64 {
+    m.sum.saturating_mul(weight).saturating_add(m.count as i64)
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-zig-dew',
+    group: 'polyglot',
+    label: 'Zig 0.17.1 + Dew Bidirectional Interop',
+    filename: 'main.dew',
+    description:
+      'Bidirectional Zig <-> Dew interop: Dew calls Zig export functions, Zig calls back into Dew, and both share #repr(C) and #repr(zig) layouts.',
+    files: {
+      'main.dew': `// Bidirectional Zig <-> Dew Interop Driver
+
+#repr(C)
+struct Vec2 {
+    x: I64;
+    y: I64;
+}
+
+#repr(zig)
+struct DewZigHeader {
+    tag: U8;
+    value: I64;
+    flags: U8;
+}
+
+pub fn dew_scale_and_bias(val: I64, scale: I64, bias: I64) -> I64 {
+    val * scale + bias
+}
+
+pub fn main() -> I32 {
+    var a: Vec2 = Vec2::{ x: 3i64; y: 4i64 };
+    var b: Vec2 = Vec2::{ x: 10i64; y: 20i64 };
+
+    let dot = zig_dot_vec2(addr_of_mut(a), addr_of_mut(b));
+    let rt = zig_roundtrip_dew(10i64);
+    let zig_sz = zig_header_size();
+    let dew_sz = sizeof::<DewZigHeader>();
+
+    write("zig_dot_vec2((3,4),(10,20)) = "); log_i64(dot);
+    write("zig_roundtrip_dew(10)       = "); log_i64(rt);
+    write("#repr(zig) size (Dew / Zig) = "); write_u64(u64_from_usize(dew_sz)); write(" / "); log_u64(zig_sz);
+
+    if dot != 110i64 || rt != 42i64 || dew_sz != 16usize || zig_sz != 16u64 { return 1i32; }
+    0i32
+}
+`,
+      'src/vector_math.zig': `// Zig 0.17.1 Library — exports functions to Dew & calls back into Dew
+
+pub const Vec2 = extern struct {
+    x: i64,
+    y: i64,
+};
+
+pub const ZigPackedHeader = struct {
+    tag: u8,
+    value: i64,
+    flags: u8,
+};
+
+extern "c" fn dew_scale_and_bias(val: i64, scale: i64, bias: i64) i64;
+
+export fn zig_dot_vec2(a: *const Vec2, b: *const Vec2) i64 {
+    return a.x * b.x + a.y * b.y;
+}
+
+export fn zig_roundtrip_dew(x: i64) i64 {
+    const scaled = dew_scale_and_bias(x, 3, 7);
+    return scaled +% 5;
+}
+
+export fn zig_header_size() u64 {
+    return @sizeOf(ZigPackedHeader);
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-multifile-dew',
+    group: 'polyglot',
+    label: 'Multi-File Dew Package (Cross-File LSP)',
+    filename: 'src/main.dew',
+    description:
+      'Flat multi-file Dew package demonstrating cross-file Go to Definition (F12 / Ctrl+Click), Hover, References, and Rename across files.',
+    files: {
+      'src/main.dew': `// Try F12 / Ctrl+Click or F2 Rename on Rect, area, or stats_sum!
+
+pub fn main() -> U32 {
+    let boxes: Array<Rect> = [
+        Rect::new(4u32, 5u32),
+        Rect::new(6u32, 7u32),
+        Rect::new(3u32, 9u32),
+    ]
+    boxes[0].scale(2u32)
+
+    let areas: Array<U32> = []
+    for r in boxes {
+        areas.push(r.area())
+    }
+
+    let total = stats_sum(&areas)
+    let peak = stats_max(&areas)
+
+    write("boxes       = "); log_u32(boxes.len)
+    write("total area  = "); log_u32(total)
+    write("largest box = "); log_u32(peak)
+    0u32
+}
+`,
+      'src/geometry.dew': `struct Rect {
+    mut width: U32
+    mut height: U32
+}
+
+fn Rect::new(w: U32, h: U32) -> Rect {
+    Rect::{ width: w; height: h }
+}
+
+fn Rect::area(r: &Rect) -> U32 {
+    r.width * r.height
+}
+
+fn Rect::scale(r: &Rect, factor: U32) -> Unit {
+    r.width = r.width * factor
+    r.height = r.height * factor
+}
+`,
+      'src/stats.dew': `fn stats_sum(xs: &Array<U32>) -> U32 {
+    var acc: U32 = 0u32
+    for x in xs {
+        acc = acc + x
+    }
+    acc
+}
+
+fn stats_max(xs: &Array<U32>) -> U32 {
+    guard xs.len == 0u32 return 0u32
+    var best = xs[0]
+    var i: U32 = 1u32
+    while i < xs.len {
+        if xs[i] > best { best = xs[i] }
+        i = i + 1u32
+    }
+    best
+}
+`,
+    },
+  },
+
+  // ── C99, Rust, Zig, Lean 4 & K1 ───────────────────────────────────────────
+  {
+    id: 'lang-c99',
+    group: 'languages',
+    label: 'C99: Multi-File #include <stdio.h> & Pure-Dew libc',
+    filename: 'main.c',
+    description:
+      'Compiles multi-file C99 with #include <stdio.h>, local headers, structs, and Dewdrop’s pure-Dew libc directly to WebAssembly.',
+    files: {
+      'main.c': `#include <stdio.h>
+#include <stdint.h>
+#include "vec.h"
+
+int main(void) {
+    struct Vec3 a = { 3, 4, 12 };
+    struct Vec3 b = { 2, 5, 1 };
+
+    int64_t dp = vec3_dot(&a, &b);
+    int64_t n2 = vec3_norm_sq(&a);
+
+    puts("=== C99 on Dewdrop (Pure-Dew libc) ===");
+    printf("a = (%d, %d, %d)\\n", a.x, a.y, a.z);
+    printf("b = (%d, %d, %d)\\n", b.x, b.y, b.z);
+    printf("dot(a, b) = %lld\\n", (long long)dp);
+    printf("|a|^2     = %lld (expected %d)\\n", (long long)n2, EXPECTED_NORM_SQ);
+    return 0;
+}
+`,
+      'include/vec.h': `#pragma once
+#include <stdint.h>
+
+#define EXPECTED_NORM_SQ 169
+
+struct Vec3 {
+    int32_t x;
+    int32_t y;
+    int32_t z;
+};
+
+int64_t vec3_dot(const struct Vec3 *a, const struct Vec3 *b);
+int64_t vec3_norm_sq(const struct Vec3 *v);
+`,
+      'src/vec.c': `#include "vec.h"
+
+int64_t vec3_dot(const struct Vec3 *a, const struct Vec3 *b) {
+    return (int64_t)a->x * (int64_t)b->x
+         + (int64_t)a->y * (int64_t)b->y
+         + (int64_t)a->z * (int64_t)b->z;
+}
+
+int64_t vec3_norm_sq(const struct Vec3 *v) {
+    return vec3_dot(v, v);
+}
+`,
+    },
+  },
+  {
+    id: 'lang-rust',
+    group: 'languages',
+    label: 'Rust: Vec, Structs, Borrow Checker & println!',
+    filename: 'main.rs',
+    description:
+      'Zero-AST Rust frontend with SSA-tape NLL borrow checking, Vec, structs, impl methods, and println! compiled to WebAssembly.',
+    files: {
+      'main.rs': `// Compiled directly by Dewdrop's zero-AST Rust frontend + SSA-tape NLL borrow checker.
+
+struct Stats {
+    count: i64,
+    sum: i64,
+    max_val: i64,
+}
+
+impl Stats {
+    fn from_slice(nums: &Vec<i64>) -> Stats {
+        let mut sum: i64 = 0;
+        let mut max_val: i64 = 0;
+        let mut count: i64 = 0;
+        for x in nums {
+            let v = *x;
+            sum += v;
+            if count == 0 || v > max_val {
+                max_val = v;
+            }
+            count += 1;
+        }
+        Stats { count, sum, max_val }
+    }
+}
+
+fn main() {
+    let mut values: Vec<i64> = Vec::new();
+    values.push(14);
+    values.push(27);
+    values.push(9);
+    values.push(42);
+    values.push(18);
+
+    let s = Stats::from_slice(&values);
+    println!("=== Rust on Dewdrop Wasm ===");
+    println!("count = {}", s.count);
+    println!("sum   = {}", s.sum);
+    println!("max   = {}", s.max_val);
+}
+`,
+    },
+  },
+  {
+    id: 'lang-zig',
+    group: 'languages',
+    label: 'Zig 0.17.1: Comptime Generics, Structs & Wrapping Math',
+    filename: 'main.zig',
+    description:
+      'Zero-AST Zig 0.17.1 frontend with FeCtVm comptime type constructors, structs, switch, and wrapping arithmetic.',
+    files: {
+      'main.zig': `// Compiled directly by Dewdrop's zero-AST Zig 0.17.1 frontend & FeCtVm comptime engine.
+
+extern "c" fn log_line_i64(tag: i32, value: i64) void;
+
+fn Pair(comptime T: type) type {
+    return struct {
+        first: T,
+        second: T,
+
+        pub fn sum(self: @This()) T {
+            return self.first +% self.second;
+        }
+    };
+}
+
+fn fib(n: i64) i64 {
+    var a: i64 = 0;
+    var b: i64 = 1;
+    var i: i64 = 0;
+    while (i < n) : (i += 1) {
+        const next = a +% b;
+        a = b;
+        b = next;
+    }
+    return a;
+}
+
+pub fn main() i32 {
+    const P = Pair(i64);
+    const p = P{ .first = 19, .second = 23 };
+    const f12 = fib(12);
+
+    log_line_i64(1, p.sum());
+    log_line_i64(2, f12);
+    log_line_i64(3, @sizeOf(P));
+    return 0;
+}
+`,
+      'output.dew': `// Tiny Dew output bridge called from Zig via extern "c"
+pub fn log_line_i64(tag: I32, value: I64) -> Unit {
+    if tag == 1i32 {
+        write("Pair(i64).sum() = "); log_i64(value);
+    } else if tag == 2i32 {
+        write("fib(12)         = "); log_i64(value);
+    } else {
+        write("@sizeOf(Pair)   = "); log_i64(value);
+    }
+}
+`,
+    },
+  },
+  {
+    id: 'lang-lean',
+    group: 'languages',
+    label: 'Lean 4: Verified Executables (omega, bv_decide, ring)',
+    filename: 'main.lean',
+    description:
+      'Standalone Lean 4 file verified strictly by Dewdrop’s K_CORE kernel (omega, bv_decide, ring) with zero external Lean binary.',
+    defaultProve: 'strict',
+    files: {
+      'main.lean': `-- Standalone Lean 4 executable & proofs compiled directly by Dewdrop.
+
+def add_scaled (x y : UInt32) : UInt32 :=
+  x * 3 + y
+
+def clamp_sub_u32 (a b : UInt32) : UInt32 :=
+  if a >= b then a - b else 0
+
+theorem add_scaled_linear (x y : Nat) : x * 3 + y = x + x + x + y := by
+  omega
+
+theorem xor_roundtrip_u32 (v k : UInt32) : (v ^^^ k) ^^^ k = v := by
+  bv_decide
+
+theorem diff_squares_check (a b : Int) : (a + b) * (a - b) = a * a - b * b := by
+  ring
+
+def main : UInt32 :=
+  let base := add_scaled 12 10
+  let adjusted := clamp_sub_u32 base 4
+  adjusted
+`,
+    },
+  },
+  {
+    id: 'lang-k1',
+    group: 'languages',
+    label: 'K1: Namespaces, Tagged Unions (either) & println',
+    filename: 'main.k1',
+    description:
+      'Native zero-AST K1 frontend with namespaces, ns for T methods, compact tagged either unions, exhaustive pattern matching, and string interpolation.',
+    files: {
+      'main.k1': `// Compiled directly by Dewdrop's zero-AST K1 frontend to WebAssembly.
+
+ns geom {
+  type point = { x: int, y: int }
+
+  ns for point {
+    fn manhattan(self: point): int {
+      let ax = if self.x < 0 { -self.x } else { self.x }
+      let ay = if self.y < 0 { -self.y } else { self.y }
+      ax + ay
+    }
+    fn translate(self: point, dx: int, dy: int): point {
+      self | .{ x = self.x + dx, y = self.y + dy }
+    }
+  }
+}
+
+type shape = either {
+  circle(f64),
+  rect({ w: f64, h: f64 })
+}
+
+fn shape-area-x10(s: shape): int {
+  let a = if s is {
+    :circle(r) -> 3.0 * r * r,
+    :rect(rc) -> rc.w * rc.h
+  }
+  (a * 10.0).to-int()
+}
+
+fn main(): i32 {
+  let p = geom/point.{ x = -3, y = 4 }
+  let p2 = p.translate(6, -1)
+
+  let a1 = shape-area-x10(:circle 2.0)
+  let a2 = shape-area-x10(:rect .{ w = 3.5, h = 2.0 })
+
+  println("=== K1 on Dewdrop Wasm ===")
+  println("manhattan(p)  = \${p.manhattan()}")
+  println("manhattan(p2) = \${p2.manhattan()}")
+  println("circle area*10 = $a1, rect area*10 = $a2")
+  0
+}
+`,
+    },
+  },
+
   // ── Tutorials — Data Types ────────────────────────────────────────────────
   {
     id: 'hello',

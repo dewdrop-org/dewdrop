@@ -7,6 +7,7 @@ import {
   applyFormatPlan as applyFormatPlanResult,
   type DewMetadataEngine,
 } from '../../../../editors/vscode/server/dew-metadata.mjs';
+import type { CompilerWorkerRequest, CompilerWorkerResponse } from './compiler.worker';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
@@ -159,10 +160,17 @@ let cachedCompilerPromise: Promise<WebAssembly.Module> | null = null;
 let cachedLanguagePromise: Promise<DewLanguageEngine> | null = null;
 
 function normalizeVirtualKey(rawPath: string): string {
-  let clean = String(rawPath || '').replace(/\\/g, '/');
-  while (clean.startsWith('./')) clean = clean.slice(2);
-  while (clean.startsWith('/')) clean = clean.slice(1);
-  return clean;
+  const parts = String(rawPath || '').replace(/\\/g, '/').split('/');
+  const out: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.join('/');
 }
 
 function concatChunks(chunks: Uint8Array[]): Uint8Array {
@@ -354,6 +362,7 @@ export async function compileInBrowser(options: {
     fd_pread(fd: number, iovsPtr: number, iovsLen: number, offsetBig: bigint, nreadPtr: number) {
       const data = openFiles.get(fd);
       if (!data) return EBADF;
+      if (offsetBig < 0n) return 28; // EINVAL
       const dv = view();
       const mem = u8();
       let pos = Number(offsetBig);
@@ -500,4 +509,97 @@ export async function disassembleInBrowser(bytes: Uint8Array, kind: number): Pro
   const out = engine.dewdis_disassemble(bytes, kind);
   const u8 = out instanceof Uint8Array ? out : Uint8Array.from(out);
   return decoder.decode(u8);
+}
+
+let sharedCompilerWorker: Worker | null = null;
+let nextCompileId = 1;
+
+/**
+ * Compile a multi-file polyglot project off the main UI thread inside a
+ * dedicated Web Worker so Monaco editing and terminal rendering stay silky smooth.
+ * Supports `AbortSignal` to cancel long-running compiles immediately.
+ */
+export async function compileInBrowserWorker(options: {
+  args: string[];
+  files: Record<string, string>;
+  wasmUrl?: string;
+  signal?: AbortSignal;
+}): Promise<CompileResult> {
+  if (typeof Worker === 'undefined') {
+    return compileInBrowser(options);
+  }
+  if (options.signal?.aborted) {
+    return {
+      exitCode: 130,
+      artifact: new Uint8Array(0),
+      stderr: 'Compilation cancelled by user.',
+      diagnostics: [],
+      elapsedMs: 0,
+    };
+  }
+
+  if (!sharedCompilerWorker) {
+    sharedCompilerWorker = new Worker(new URL('./compiler.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+  }
+  const worker = sharedCompilerWorker;
+  const id = nextCompileId++;
+
+  return new Promise<CompileResult>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      settled = true;
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+    const onMessage = (event: MessageEvent<CompilerWorkerResponse>) => {
+      if (settled || event.data.id !== id) return;
+      cleanup();
+      if (event.data.ok) resolve(event.data.result);
+      else reject(new Error(event.data.error));
+    };
+    const onError = (event: ErrorEvent) => {
+      if (settled) return;
+      cleanup();
+      if (sharedCompilerWorker === worker) {
+        sharedCompilerWorker.terminate();
+        sharedCompilerWorker = null;
+      }
+      reject(new Error(event.message || 'Compiler Web Worker crashed'));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      cleanup();
+      if (sharedCompilerWorker === worker) {
+        sharedCompilerWorker.terminate();
+        sharedCompilerWorker = null;
+      }
+      resolve({
+        exitCode: 130,
+        artifact: new Uint8Array(0),
+        stderr: 'Compilation cancelled by user.',
+        diagnostics: [],
+        elapsedMs: 0,
+      });
+    };
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const req: CompilerWorkerRequest = {
+      id,
+      args: options.args,
+      files: options.files,
+      wasmUrl: options.wasmUrl,
+    };
+    try {
+      worker.postMessage(req);
+    } catch (err) {
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
 }

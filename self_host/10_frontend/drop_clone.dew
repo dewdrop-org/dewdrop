@@ -1,0 +1,1852 @@
+// Canonical Drop, Clone & Smart-Pointer (`Box<T>`, `Rc<T>`, `Arc<T>`) Lowering — Layer 10.
+//
+// Shared across Dew, Rust, Zig, C99, K1, and Lean 4:
+//   - `Box<T>`: heap pointer directly to `T` via `rust_rt_alloc` / `rust_rt_dealloc`.
+//   - `Rc<T>`:  heap pointer to `[strong: USize (off 0), weak: USize (off ptr_size), pad..., data: T]`.
+//   - `Arc<T>`: identical layout to `Rc<T>`, with atomic RMW (`OP_ATOMIC_RMW`) on `strong`/`weak`.
+//   - Synthesizes cached recursive drop-glue helpers on `MOD_INFO_GEN_FN_HEAD` so
+//     arbitrary recursive ADTs (`enum Tree { Node(Box<Tree>, Box<Tree>) }`) drop completely.
+//   - Bridges `#impl(drop)` / `#impl(clone)` cleanly between Dew value/ref receivers and
+//     Rust/Zig/C memory-layout (`USize` pointer) receivers.
+
+const DC_CACHE_TAG_DROP: U32 = 0x8000_0000u32
+const DC_CACHE_TAG_MEM_DROP: U32 = 0x4000_0000u32
+
+// Find a top-level runtime helper function (`rust_rt_alloc`, `rust_rt_dealloc`) by name.
+fn dc_find_rt_fn(module: Words, name: String) -> U32 {
+    if module.length < 2u32 { return 0u32; }
+    let end = module[0];
+    let lim = if end <= module.length { end } else { module.length };
+    if lim < 2u32 { return 0u32; }
+    var row = 2u32;
+    while row < lim && lim - row >= MOD_FN_STRIDE {
+        invariant row <= lim
+        decreases lim - row
+        let kind = module[row + MOD_FN_KIND];
+        if kind < MOD_KIND_STRUCT && feature_word(u32_pair(module[row], module[row + 1u32]), name) {
+            return row;
+        }
+        row = row + MOD_FN_STRIDE;
+    }
+    0u32
+}
+
+// Word width of a single element stored inline inside a tuple aggregate.
+local fn dc_tuple_elem_words(module: Words, ty: U32) -> U32 {
+    returns(r => r >= 1u32)
+    let eff = repr_type(module, ty);
+    if inline_aggregate(eff) {
+        let w = aggregate_words(module, eff);
+        return if w == 0u32 { 1u32 } else { w };
+    }
+    inline_field_words(module, ty)
+}
+
+// Compute `(size, align)` in bytes for any Dew type `ty` (packed as `u32_pair(size, align)`).
+recursive fn dc_type_size_align(module: Words, ty: U32) -> U64 {
+    returns(r => u32_high(r) >= 1u32)
+    let psz = fe_ptr_size(module);
+    let eff = repr_type(module, ty);
+    if eff == TY_UNIT || eff == TY_VOID { return u32_pair(0u32, 1u32); }
+    if eff == TY_STR_VIEW { return u32_pair(psz * 2u32, psz); }
+    if owned_array(eff) { return u32_pair(4u32, 4u32); }
+    if inline_array_type(eff) {
+        let el = inline_array_elem(module, eff);
+        let cnt = inline_array_len(module, eff);
+        let esa = dc_type_size_align(module, el);
+        let esz = u32_low(esa);
+        let eal0 = u32_high(esa);
+        let eal = if eal0 == 0u32 { 1u32 } else { eal0 };
+        let stride = if eal > 1u32 && eal <= 4096u32 && (eal & (eal - 1u32)) == 0u32 && esz <= U32_MAX - eal {
+            (esz + (eal - 1u32)) & (0u32 - eal)
+        } else { esz };
+        let tot = if stride != 0u32 && cnt <= U32_MAX / stride { cnt * stride } else { stride };
+        return u32_pair(tot, eal);
+    }
+    let lay = native_type_layout(module, eff, 0u32);
+    let agg_w = if inline_aggregate(eff) { aggregate_words(module, eff) } else { 0u32 };
+    let wbytes = if agg_w <= 0x3FFF_FFFFu32 { agg_w * 4u32 } else { 0xFFFF_FFFCu32 };
+    if lay != U64_MAX {
+        let lsz = u32_low(lay);
+        let sz = if wbytes > lsz { wbytes } else { lsz };
+        let al = u32_high(lay);
+        return u32_pair(sz, if al == 0u32 { 1u32 } else { al });
+    }
+    if inline_aggregate(eff) {
+        let sz = if agg_w == 0u32 { psz } else { wbytes };
+        return u32_pair(sz, if psz >= 8u32 { 8u32 } else { 4u32 });
+    }
+    if integer_type(eff) || float_type(eff) || eff == TY_BOOL || eff == TY_USIZE32 || eff == TY_ISIZE32 ||
+        eff == TY_USIZE64 || eff == TY_ISIZE64 {
+        let ssz = fe_scalar_byte_size(eff);
+        if ssz != 0u32 { return u32_pair(ssz, ssz); }
+    }
+    u32_pair(psz, psz)
+}
+
+// Call a runtime helper (`rust_rt_alloc` / `rust_rt_dealloc`); emits `DIAG_MISSING_SMART_PTR_RT` if absent.
+fn dc_call_rt(tape: &InstructionTape, module: Words, caller: U32, name: String, args: Words, ret_ty: U32) -> U32 {
+    let callee = dc_find_rt_fn(module, name);
+    let mlen = module.length;
+    if callee == 0u32 || mlen < MOD_FN_STRIDE || callee > mlen - MOD_FN_STRIDE {
+        let diag_pos = if caller != 0u32 && caller < mlen { module[caller] } else { 0u32 };
+        record_diagnostic(module, DIAG_MISSING_SMART_PTR_RT, diag_pos);
+        return constant_node(tape, ret_ty, 0u64);
+    }
+    let max_c = mlen - MOD_FN_STRIDE;
+    prove mlen >= MOD_FN_STRIDE && callee <= max_c
+    if caller != 0u32 && caller <= max_c {
+        mark_call_decl_used(module, caller, callee);
+        record_invoke(module, caller, callee);
+    } else {
+        mark_decl_used(module, callee);
+    }
+    if module[callee + MOD_FN_STATE] == MOD_FN_STATE_UNSEEN && !recursive_function(module, callee) {
+        let _ = evaluate_function(callee, module);
+    }
+    tape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+    fe_emit_direct_call(tape, module, caller, callee, args)
+}
+
+// Return true iff `ty` can be safely cloned (`Rc`/`Arc`, `Box<Clone>`, `#impl(clone)`, or copyable primitive).
+recursive fn dc_type_is_cloneable(module: Words, ty: U32, depth: U32) -> Bool {
+    returns(r => depth < 16u32 || !r)
+    if ty == 0u32 || depth >= 16u32 { return false; }
+    let sf = smart_ptr_flag(module, ty);
+    if sf == SHAPE_SMART_RC || sf == SHAPE_SMART_ARC { return true; }
+    if sf == SHAPE_SMART_BOX {
+        return dc_type_is_cloneable(module, smart_ptr_elem(module, ty), depth + 1u32);
+    }
+    if find_impl_fn(module, IMPL_CLASS_CLONE, ty) != 0u32 { return true; }
+    if (builtin_impl_mask(ty) & IMPL_CLASS_CLONE) != 0u32 { return true; }
+    if !type_needs_drop(module, ty, 0u32) { return true; }
+    false
+}
+
+// Store a Dew value `val` of type `ty` into linear memory at `dst_addr`.
+local recursive fn dc_emit_store_val_rec(tape: &InstructionTape, module: Words, caller: U32, dst_addr: U32, val: U32, ty_depth: U64) -> Unit {
+    let ty = u32_low(ty_depth);
+    let depth = u32_high(ty_depth);
+    if depth >= 16u32 { return; }
+    let eff = repr_type(module, ty);
+    if eff == TY_UNIT || eff == TY_VOID { return; }
+    if eff == TY_STR_VIEW {
+        let psz = fe_ptr_size(module);
+        let uty = target_usize_type(module);
+        let sp = span_ptr(tape, val);
+        let sl = span_len(tape, val);
+        let _ = fe_emit_mem_store(tape, module, dst_addr, sp, u32_pair(uty, 0u32));
+        let _ = fe_emit_mem_store(tape, module, fe_emit_addr_offset(tape, module, dst_addr, psz), sl, u32_pair(TY_U32, 0u32));
+        return;
+    }
+    if owned_array(eff) {
+        let raw_h = rebrand_value(tape, val, TY_U32);
+        let _ = fe_emit_mem_store(tape, module, dst_addr, raw_h, u32_pair(TY_U32, 0u32));
+        return;
+    }
+    if vector_type(eff) {
+        tape.header_add_flag(TAPE_FLAG_VECTOR);
+        let is256 = wide_vector_type(eff);
+        let raw_vty = if is256 { TY_U64X4 } else { TY_U64X2 };
+        let nl = if is256 { 4u32 } else { 2u32 };
+        let v_in = if eff == raw_vty { val } else { value_node(tape, OP_VEC_REINTERPRET, val, 0u32, raw_vty) };
+        var li = 0u32;
+        while li < nl {
+            invariant li <= nl
+            decreases nl - li
+            let lv = value_node(tape, OP_VEC_EXTRACT, v_in, li, TY_U64);
+            let _ = fe_emit_mem_store(tape, module, fe_emit_addr_offset(tape, module, dst_addr, li * 8u32), lv, u32_pair(TY_U64, 0u32));
+            li = li + 1u32;
+        }
+        return;
+    }
+    if inline_array_type(eff) {
+        let el = inline_array_elem(module, eff);
+        let cnt = inline_array_len(module, eff);
+        let esa = dc_type_size_align(module, el);
+        let esz = u32_low(esa);
+        let eal = u32_high(esa);
+        let stride = if eal > 1u32 && eal <= 4096u32 && (eal & (eal - 1u32)) == 0u32 && esz <= U32_MAX - eal {
+            (esz + (eal - 1u32)) & (0u32 - eal)
+        } else { esz };
+        let ew = dc_tuple_elem_words(module, el);
+        let feff = repr_type(module, el);
+        var ai = 0u32;
+        while ai < cnt {
+            invariant ai <= cnt
+            decreases cnt - ai
+            if ew != 0u32 && ai > U32_MAX / ew { break; }
+            if stride != 0u32 && ai > U32_MAX / stride { break; }
+            let ev0 = read_inline_member(module, tape, val, ai * ew, feff, OP_OBJECT_LOAD);
+            let ev = if feff != el { rebrand_value(tape, ev0, el) } else { ev0 };
+            let eaddr = fe_emit_addr_offset(tape, module, dst_addr, ai * stride);
+            dc_emit_store_val_rec(tape, module, caller, eaddr, ev, u32_pair(el, depth + 1u32));
+            ai = ai + 1u32;
+        }
+        return;
+    }
+    if nominal_type(eff) && !fe_dew_enum_is_unit(module, eff) {
+        if emit_typed_mem_write(module, tape, caller, dst_addr, val, 0u32) {
+            return;
+        }
+        let _ = materialize_local(tape, val, module, caller);
+        let words = aggregate_words(module, eff);
+        var wi = 0u32;
+        while wi < words && wi < 1073741823u32 {
+            invariant wi <= words
+            decreases words - wi
+            let wv = read_inline_member(module, tape, val, wi, TY_U32, OP_OBJECT_LOAD);
+            let _ = fe_emit_mem_store(tape, module, fe_emit_addr_offset(tape, module, dst_addr, wi * 4u32), wv, u32_pair(TY_U32, 0u32));
+            wi = wi + 1u32;
+        }
+        return;
+    }
+    if tuple_type(eff) {
+        let cnt = tuple_count(module, eff);
+        var off = 0u32;
+        var slot = 0u32;
+        var ti = 0u32;
+        while ti < cnt {
+            invariant ti <= cnt
+            decreases cnt - ti
+            let ety = tuple_element(module, eff, ti);
+            let sa = dc_type_size_align(module, ety);
+            let esz = u32_low(sa);
+            let eal = u32_high(sa);
+            if eal > 1u32 && eal <= 4096u32 && (eal & (eal - 1u32)) == 0u32 && off <= U32_MAX - eal {
+                let mask = eal - 1u32;
+                off = (off + mask) & (0u32 - eal);
+            }
+            let fv = tuple_field(module, tape, val, 0u32, slot, ety);
+            let faddr = fe_emit_addr_offset(tape, module, dst_addr, off);
+            dc_emit_store_val_rec(tape, module, caller, faddr, fv, u32_pair(ety, depth + 1u32));
+            if esz <= U32_MAX - off { off = off + esz; }
+            let ew = dc_tuple_elem_words(module, ety);
+            if ew <= U32_MAX - slot { slot = slot + ew; }
+            ti = ti + 1u32;
+        }
+        return;
+    }
+    let vty = fe_tape_row_ty(tape, val);
+    let coerced = if vty == eff { val } else { rebrand_value(tape, val, eff) };
+    let _ = fe_emit_mem_store(tape, module, dst_addr, coerced, u32_pair(eff, 0u32));
+}
+
+fn dc_emit_store_val(tape: &InstructionTape, module: Words, caller: U32, dst_addr: U32, val: U32, ty: U32) -> Unit {
+    let td = u32_pair(ty, 0u32);
+    prove u32_high(td) == 0u32
+    dc_emit_store_val_rec(tape, module, caller, dst_addr, val, td);
+}
+
+// Load a Dew value of type `ty` from linear memory at `src_addr`.
+local recursive fn dc_emit_load_val_rec(tape: &InstructionTape, module: Words, caller: U32, src_addr: U32, ty: U32, depth: U32) -> U32 {
+    if depth >= 16u32 { return constant_node(tape, ty, 0u64); }
+    let eff = repr_type(module, ty);
+    if eff == TY_UNIT || eff == TY_VOID { return constant_node(tape, TY_UNIT, 0u64); }
+    if eff == TY_STR_VIEW {
+        let psz = fe_ptr_size(module);
+        let uty = target_usize_type(module);
+        let sp = fe_emit_mem_load(tape, module, src_addr, uty, 0u32);
+        let sl = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, src_addr, psz), TY_U32, 0u32);
+        let sv = make_span_node(tape, sp, sl, false);
+        return if ty != eff { rebrand_value(tape, sv, ty) } else { sv };
+    }
+    if owned_array(eff) {
+        let raw_h = fe_emit_mem_load(tape, module, src_addr, TY_U32, 0u32);
+        return rebrand_value(tape, raw_h, ty);
+    }
+    if vector_type(eff) {
+        tape.header_add_flag(TAPE_FLAG_VECTOR);
+        let is256 = wide_vector_type(eff);
+        let raw_vty = if is256 { TY_U64X4 } else { TY_U64X2 };
+        let nl = if is256 { 4u32 } else { 2u32 };
+        var acc = fe_emit_vec_splat(tape, constant_node(tape, TY_U64, 0u64), raw_vty);
+        var li = 0u32;
+        while li < nl {
+            invariant li <= nl
+            decreases nl - li
+            let lv = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, src_addr, li * 8u32), TY_U64, 0u32);
+            acc = value_node_imm(tape, OP_VEC_REPLACE, acc, lv, li, raw_vty);
+            li = li + 1u32;
+        }
+        let out_v = if eff == raw_vty { acc } else { value_node(tape, OP_VEC_REINTERPRET, acc, 0u32, eff) };
+        return if ty != eff { rebrand_value(tape, out_v, ty) } else { out_v };
+    }
+    if inline_array_type(eff) {
+        let layout = aggregate_layout(module, eff);
+        let obj = value_node(tape, if (layout & 512u32) != 0u32 { OP_OBJECT_ALLOC } else { OP_OBJECT_ELIDED }, layout, 0u32, eff);
+        let el = inline_array_elem(module, eff);
+        let cnt = inline_array_len(module, eff);
+        let esa = dc_type_size_align(module, el);
+        let esz = u32_low(esa);
+        let eal = u32_high(esa);
+        let stride = if eal > 1u32 && eal <= 4096u32 && (eal & (eal - 1u32)) == 0u32 && esz <= U32_MAX - eal {
+            (esz + (eal - 1u32)) & (0u32 - eal)
+        } else { esz };
+        let ew = dc_tuple_elem_words(module, el);
+        let el_agg = inline_aggregate(repr_type(module, el));
+        var ai = 0u32;
+        while ai < cnt {
+            invariant ai <= cnt
+            decreases cnt - ai
+            if ew != 0u32 && ai > U32_MAX / ew { break; }
+            if stride != 0u32 && ai > U32_MAX / stride { break; }
+            let slot = ai * ew;
+            let eaddr = fe_emit_addr_offset(tape, module, src_addr, ai * stride);
+            let ev = dc_emit_load_val_rec(tape, module, caller, eaddr, el, depth + 1u32);
+            if el_agg {
+                let _ = materialize_local(tape, ev, module, caller);
+                var cw = 0u32;
+                while cw < ew && slot <= U32_MAX - cw {
+                    invariant cw <= ew
+                    decreases ew - cw
+                    let wv = read_inline_member(module, tape, ev, cw, TY_U32, OP_OBJECT_LOAD);
+                    let _ = store_inline_field(module, tape, obj, wv, slot + cw);
+                    cw = cw + 1u32;
+                }
+            } else {
+                let _ = store_inline_field(module, tape, obj, ev, slot);
+            }
+            ai = ai + 1u32;
+        }
+        return if ty != eff { rebrand_value(tape, obj, ty) } else { obj };
+    }
+    if nominal_type(eff) && !fe_dew_enum_is_unit(module, eff) {
+        let loaded = emit_typed_mem_read(module, tape, caller, src_addr, ty, 0u32);
+        if loaded != 0u32 { return loaded; }
+        let obj = allocate_aggregate(tape, module, caller, ty);
+        let words = aggregate_words(module, eff);
+        var wi = 0u32;
+        while wi < words && wi < 1073741823u32 {
+            invariant wi <= words
+            decreases words - wi
+            let wv = fe_emit_mem_load(tape, module, fe_emit_addr_offset(tape, module, src_addr, wi * 4u32), TY_U32, 0u32);
+            let _ = store_inline_field(module, tape, obj, wv, wi);
+            wi = wi + 1u32;
+        }
+        return obj;
+    }
+    if tuple_type(eff) {
+        let layout = aggregate_layout(module, eff);
+        let obj = value_node(tape, if (layout & 512u32) != 0u32 { OP_OBJECT_ALLOC } else { OP_OBJECT_ELIDED }, layout, 0u32, eff);
+        let cnt = tuple_count(module, eff);
+        var off = 0u32;
+        var slot = 0u32;
+        var ti = 0u32;
+        while ti < cnt {
+            invariant ti <= cnt
+            decreases cnt - ti
+            let ety = tuple_element(module, eff, ti);
+            let sa = dc_type_size_align(module, ety);
+            let esz = u32_low(sa);
+            let eal = u32_high(sa);
+            if eal > 1u32 && eal <= 4096u32 && (eal & (eal - 1u32)) == 0u32 && off <= U32_MAX - eal {
+                let mask = eal - 1u32;
+                off = (off + mask) & (0u32 - eal);
+            }
+            let faddr = fe_emit_addr_offset(tape, module, src_addr, off);
+            let fv = dc_emit_load_val_rec(tape, module, caller, faddr, ety, depth + 1u32);
+            let ew = dc_tuple_elem_words(module, ety);
+            if inline_aggregate(repr_type(module, ety)) {
+                let _ = materialize_local(tape, fv, module, caller);
+                var cw = 0u32;
+                while cw < ew && slot <= U32_MAX - cw {
+                    invariant cw <= ew
+                    decreases ew - cw
+                    let wv = read_inline_member(module, tape, fv, cw, TY_U32, OP_OBJECT_LOAD);
+                    let _ = store_inline_field(module, tape, obj, wv, slot + cw);
+                    cw = cw + 1u32;
+                }
+            } else {
+                let _ = store_inline_field(module, tape, obj, fv, slot);
+            }
+            if esz <= U32_MAX - off { off = off + esz; }
+            if ew <= U32_MAX - slot { slot = slot + ew; }
+            ti = ti + 1u32;
+        }
+        return if ty != eff { rebrand_value(tape, obj, ty) } else { obj };
+    }
+    let lv = fe_emit_mem_load(tape, module, src_addr, eff, 0u32);
+    if ty != eff { rebrand_value(tape, lv, ty) } else { lv }
+}
+
+fn dc_emit_load_val(tape: &InstructionTape, module: Words, caller: U32, src_addr: U32, ty: U32) -> U32 {
+    let init_depth = 0u32;
+    prove init_depth < 16u32
+    dc_emit_load_val_rec(tape, module, caller, src_addr, ty, init_depth)
+}
+
+// Trap (exit 70) if heap allocation returned null (OOM).
+local fn dc_emit_oom_trap_if_null(tape: &InstructionTape, module: Words, ptr: U32) -> Unit {
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    prove psz >= 4u32 && psz <= 8u32
+    let zero = constant_node(tape, uty, 0u64);
+    let is_null = value_node(tape, if psz == 8u32 { OP_I64_EQ } else { OP_I32_EQ }, ptr, zero, TY_BOOL);
+    tape.header_add_flag(TAPE_FLAG_CONTROL);
+    let br = value_node(tape, OP_BRANCH, is_null, 0u32, 0u32);
+    let trap_blk = begin_region(tape);
+    (&tape.items[br]).prop_2 = trap_blk;
+    let _ = value_node(tape, OP_TRAP, 70u32, 0u32, TY_UNIT);
+    let ok_blk = begin_region(tape);
+    (&tape.items[br]).prop_6 = ok_blk;
+}
+
+// Allocate and initialize a `Box<T>`, `Rc<T>`, or `Arc<T>` on the shared heap.
+fn dc_smart_new(tape: &InstructionTape, module: Words, caller: U32, smart_flag: U32, elem_ty: U32, init_val: U32) -> U32 {
+    let sp_ty = intern_smart_ptr_type(module, smart_flag, elem_ty);
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    prove psz >= 4u32 && psz <= 8u32
+    let sa = dc_type_size_align(module, elem_ty);
+    let esz = u32_low(sa);
+    let eal = u32_high(sa);
+    if smart_flag == SHAPE_SMART_BOX {
+        let req_sz = if esz == 0u32 { 1u32 } else { esz };
+        let args: Array<U32> = [constant_node(tape, uty, u64_from_u32(req_sz)), constant_node(tape, uty, u64_from_u32(eal))];
+        let ptr = dc_call_rt(tape, module, caller, "rust_rt_alloc", &args, uty);
+        dc_emit_oom_trap_if_null(tape, module, ptr);
+        if esz != 0u32 {
+            dc_emit_store_val(tape, module, caller, ptr, init_val, elem_ty);
+        }
+        return rebrand_value(tape, ptr, sp_ty);
+    }
+    // `Rc<T>` / `Arc<T>`: `[strong: USize (off 0), weak: USize (off psz), pad..., data: T (off val_off)]`
+    let val_off = fe_rc_val_offset(module, eal);
+    if esz > U32_MAX - val_off {
+        let diag_pos = if caller != 0u32 && caller < module.length { module[caller] } else { 0u32 };
+        record_diagnostic(module, DIAG_INVALID_FIELD_TYPE, diag_pos);
+        return constant_node(tape, sp_ty, 0u64);
+    }
+    let total_sz = val_off + esz;
+    let total_al = if eal > psz { eal } else { psz };
+    let args: Array<U32> = [constant_node(tape, uty, u64_from_u32(total_sz)), constant_node(tape, uty, u64_from_u32(total_al))];
+    let ptr = dc_call_rt(tape, module, caller, "rust_rt_alloc", &args, uty);
+    dc_emit_oom_trap_if_null(tape, module, ptr);
+    let one = constant_node(tape, uty, 1u64);
+    let _ = fe_emit_mem_store(tape, module, ptr, one, u32_pair(uty, 0u32));
+    let _ = fe_emit_mem_store(tape, module, fe_emit_addr_offset(tape, module, ptr, psz), one, u32_pair(uty, 0u32));
+    if esz != 0u32 {
+        dc_emit_store_val(tape, module, caller, fe_emit_addr_offset(tape, module, ptr, val_off), init_val, elem_ty);
+    }
+    rebrand_value(tape, ptr, sp_ty)
+}
+
+// Compute the raw `USize` pointer to the payload `T` inside `Box<T>`, `Rc<T>`, or `Arc<T>`.
+fn dc_smart_data_addr(tape: &InstructionTape, module: Words, ptr_val: U32, sp_ty: U32) -> U32 {
+    let uty = target_usize_type(module);
+    let raw_p = if fe_tape_row_ty(tape, ptr_val) == uty { ptr_val } else { rebrand_value(tape, ptr_val, uty) };
+    let sf = smart_ptr_flag(module, sp_ty);
+    if sf == SHAPE_SMART_BOX || sf == 0u32 { return raw_p; }
+    let elem = smart_ptr_elem(module, sp_ty);
+    let eal = u32_high(dc_type_size_align(module, elem));
+    let val_off = fe_rc_val_offset(module, eal);
+    prove val_off >= 8u32 && val_off <= 4112u32
+    fe_emit_addr_offset(tape, module, raw_p, val_off)
+}
+
+// Dereference `Box<T>`, `Rc<T>`, or `Arc<T>` by loading its inner `T`.
+fn dc_smart_deref(tape: &InstructionTape, module: Words, caller: U32, ptr_val: U32, sp_ty: U32) -> U32 {
+    let elem = smart_ptr_elem(module, sp_ty);
+    let daddr = dc_smart_data_addr(tape, module, ptr_val, sp_ty);
+    prove daddr >= 0u32 || elem == 0u32
+    dc_emit_load_val(tape, module, caller, daddr, elem)
+}
+
+// Load the live `strong_count` (`USize`) from `Rc<T>` or `Arc<T>` (returns `0usize` if null).
+fn dc_smart_strong_count(tape: &InstructionTape, module: Words, ptr_val: U32, sp_ty: U32) -> U32 {
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    prove psz >= 4u32 && psz <= 8u32
+    let sf = smart_ptr_flag(module, sp_ty);
+    let raw_p = if fe_tape_row_ty(tape, ptr_val) == uty { ptr_val } else { rebrand_value(tape, ptr_val, uty) };
+    let zero = constant_node(tape, uty, 0u64);
+    let is_nz = value_node(tape, if target_is_64bit(module) { OP_I64_NE } else { OP_I32_NE }, raw_p, zero, TY_BOOL);
+    tape.header_add_flag(TAPE_FLAG_CONTROL);
+    let br = value_node(tape, OP_BRANCH, is_nz, 0u32, 0u32);
+    let yes_blk = begin_region(tape);
+    (&tape.items[br]).prop_2 = yes_blk;
+    let cnt_v = if sf == SHAPE_SMART_ARC {
+        tape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+        let ld_a = value_node(tape, OP_ATOMIC_LOAD, psz | (1u32 << 8u32), effect_args1(tape, raw_p), uty);
+        tape.last_effect = NodeId::NodeId(ld_a);
+        ld_a
+    } else {
+        fe_emit_mem_load(tape, module, raw_p, uty, 0u32)
+    };
+    let e_yes = value_node(tape, OP_EDGE, cnt_v, 0u32, 0u32);
+    let no_blk = begin_region(tape);
+    (&tape.items[br]).prop_6 = no_blk;
+    let e_no = value_node(tape, OP_EDGE, zero, 0u32, 0u32);
+    join_edges(tape, e_yes, e_no, uty, 0u32)
+}
+
+// Lookup or insert a cached drop-glue function row in `MOD_INFO_SMART_PTR_HEAD`.
+local fn dc_cache_lookup(module: Words, tag: U32, ty: U32) -> U32 {
+    returns(r => r == 0u32 || r >= 2u32)
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return 0u32; }
+    var node = module[info + MOD_INFO_SMART_PTR_HEAD];
+    var steps = 0u32;
+    while node != 0u32 && module.length >= 4u32 && node <= module.length - 4u32 && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if module[node] == tag && module[node + 1u32] == ty {
+            let fn_r = module[node + 2u32];
+            if fn_r >= 2u32 { return fn_r; }
+            return 0u32;
+        }
+        node = module[node + 3u32];
+        steps = steps + 1u32;
+    }
+    0u32
+}
+
+local fn dc_cache_insert(module: Words, tag: U32, ty: U32, fn_row: U32) -> Unit {
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return; }
+    let ent = module.length;
+    module.push(tag);
+    module.push(ty);
+    module.push(fn_row);
+    module.push(module[info + MOD_INFO_SMART_PTR_HEAD]);
+    module[info + MOD_INFO_SMART_PTR_HEAD] = ent;
+    prove info < module.length
+}
+
+// Allocate a synthesized 1-parameter `Unit`-returning function row on `MOD_INFO_GEN_FN_HEAD`.
+local fn dc_alloc_drop_fn_row(module: Words, param_ty: U32) -> U32 {
+    returns(r => r == 0u32 || r >= 2u32)
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return 0u32; }
+    let mrow = module.length;
+    if mrow < 2u32 { return 0u32; }
+    let _ = store_declaration(module, 0u64, u32_pair(0u32, MOD_KIND_FN), 0u64, 0u64, 0u64);
+    let _ = append_zero_words(module, 4u32);
+    let mlen = module.length;
+    if mlen < 27u32 || mrow > mlen - 27u32 { return 0u32; }
+    let gtail = module[info + MOD_INFO_GEN_FN_TAIL];
+    if gtail == 0u32 {
+        module[info + MOD_INFO_GEN_FN_HEAD] = mrow;
+    } else if gtail <= mlen - 27u32 {
+        module[gtail + 26u32] = mrow;
+    }
+    module[info + MOD_INFO_GEN_FN_TAIL] = mrow;
+    module[mrow + MOD_FN_ARITY] = 1u32;
+    module[mrow + MOD_FN_RETURN_TYPE] = TY_UNIT;
+    module[mrow + MOD_FN_SIG_FLAGS] = MOD_FLAG_RECURSIVE | 7u32;
+    module[mrow + MOD_FN_EFFECTS] = DECL_NATIVE_EFFECT_BIT | 2u32;
+    let pbase = module.length;
+    module.push(param_ty);
+    module[mrow + 19u32] = pbase;
+    record_decl_extra_flag(module, mrow, DECL_EXTRA_SYNTH_DROP);
+    mark_decl_used(module, mrow);
+    mrow
+}
+
+// Emit canonical clone of `val: ty` into `tape`.
+recursive fn dc_emit_clone(tape: &InstructionTape, module: Words, caller: U32, val: U32, ty: U32, depth: U32) -> U32 {
+    returns(r => depth < 16u32 || r == val)
+    if depth >= 16u32 { return val; }
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let sf = smart_ptr_flag(module, ty);
+    if sf == SHAPE_SMART_RC || sf == SHAPE_SMART_ARC {
+        let raw_p = if fe_tape_row_ty(tape, val) == uty { val } else { rebrand_value(tape, val, uty) };
+        let zero = constant_node(tape, uty, 0u64);
+        let one = constant_node(tape, uty, 1u64);
+        let is_nz = value_node(tape, if target_is_64bit(module) { OP_I64_NE } else { OP_I32_NE }, raw_p, zero, TY_BOOL);
+        tape.header_add_flag(TAPE_FLAG_CONTROL);
+        let br = value_node(tape, OP_BRANCH, is_nz, 0u32, 0u32);
+        let yes_blk = begin_region(tape);
+        (&tape.items[br]).prop_2 = yes_blk;
+        let max_rc = constant_node(tape, uty, if target_is_64bit(module) { 0x7FFF_FFFF_FFFF_FFFFu64 } else { 0x7FFF_FFFFu64 });
+        let old_rc = if sf == SHAPE_SMART_ARC {
+            tape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+            let rmw_c = value_node(tape, OP_ATOMIC_RMW, psz | (1u32 << 4u32) | (0u32 << 8u32), effect_args2(tape, raw_p, one), uty);
+            tape.last_effect = NodeId::NodeId(rmw_c);
+            rmw_c
+        } else {
+            let old_c = fe_emit_mem_load(tape, module, raw_p, uty, 0u32);
+            let new_c = value_node(tape, if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD }, old_c, one, uty);
+            let _ = fe_emit_mem_store(tape, module, raw_p, new_c, u32_pair(uty, 0u32));
+            old_c
+        };
+        let ovf_rc = value_node(tape, if target_is_64bit(module) { OP_I64_GE_U } else { OP_I32_GE_U }, old_rc, max_rc, TY_BOOL);
+        let br_ovf = value_node(tape, OP_BRANCH, ovf_rc, 0u32, 0u32);
+        let ovf_blk = begin_region(tape);
+        (&tape.items[br_ovf]).prop_2 = ovf_blk;
+        let _ = value_node(tape, OP_TRAP, 70u32, 0u32, TY_UNIT);
+        let ok_rc_blk = begin_region(tape);
+        (&tape.items[br_ovf]).prop_6 = ok_rc_blk;
+        let e_yes = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let no_blk = begin_region(tape);
+        (&tape.items[br]).prop_6 = no_blk;
+        let e_no = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let join = begin_region(tape);
+        (&tape.items[e_yes]).prop_2 = join;
+        (&tape.items[e_no]).prop_2 = join;
+        // Produce a distinct non-rebrand SSA node (`raw_p + 0`, folded by mid-end) so
+        // `dc_mark_value_binding_moved` (`unalias_rebrand`) never aliases `a1.clone()` to `a1`.
+        let fresh_p = value_node(tape, if target_is_64bit(module) { OP_I64_ADD } else { OP_I32_ADD }, raw_p, zero, uty);
+        return value_node(tape, OP_REBRAND, fresh_p, 0u32, ty);
+    }
+    if sf == SHAPE_SMART_BOX {
+        let elem = smart_ptr_elem(module, ty);
+        let inner = dc_smart_deref(tape, module, caller, val, ty);
+        let cloned_inner = dc_emit_clone(tape, module, caller, inner, elem, depth + 1u32);
+        return dc_smart_new(tape, module, caller, SHAPE_SMART_BOX, elem, cloned_inner);
+    }
+    let cfn = find_impl_fn(module, IMPL_CLASS_CLONE, ty);
+    if cfn != 0u32 {
+        if caller != 0u32 && caller + MOD_FN_STRIDE <= module.length {
+            mark_call_decl_used(module, caller, cfn);
+            record_invoke(module, caller, cfn);
+        } else {
+            mark_decl_used(module, cfn);
+        }
+        let p0 = parameter_type(module, cfn, 0u32);
+        var arg_v = val;
+        if nominal_ref(p0) && !nominal_ref(fe_tape_row_ty(tape, val)) {
+            let r = coerce_method_receiver(tape, module, caller, val, p0);
+            if r != 0u32 { arg_v = r; }
+        } else if inline_aggregate(repr_type(module, ty)) {
+            let _ = materialize_local(tape, arg_v, module, caller);
+        }
+        let cargs: Array<U32> = [arg_v];
+        return fe_emit_direct_call(tape, module, caller, cfn, &cargs);
+    }
+    val
+}
+
+// Emit structural field / variant payload drops (after any explicit `#impl(drop)` hook).
+local recursive fn dc_emit_structural_drop_body(tape: &InstructionTape, module: Words, caller: U32, val: U32, ty: U32) -> Unit {
+    if owned_array(ty) {
+        let elem = array_element_in(module, ty);
+        if elem != 0u32 && elem != ty && type_needs_drop(module, elem, 0u32) {
+            let len_v = emit_array_length(tape, module, val);
+            let zero_u = constant_node(tape, TY_U32, 0u64);
+            let one_u = constant_node(tape, TY_U32, 1u64);
+            let saved_scope = tape.scope;
+            let idx_b = bind_scalar(tape, module, 0u32, 0u32, len_v);
+            (&tape.items[idx_b]).prop_6 = 1u32;
+            tape.header_add_flag(TAPE_FLAG_CONTROL | TAPE_FLAG_HAS_LOOP);
+            let state = snapshot_mutables(tape);
+            let entry = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let header = begin_region(tape);
+            (&tape.items[entry]).prop_2 = header;
+            let _ = loop_header_phis(tape, module, state, entry, header);
+            let lctx = value_node(tape, OP_LOOP_CONTEXT, header, state, 0u32);
+            (&tape.items[lctx]).prop_4 = tape.loop_ctx.raw();
+            let cur_i = (&tape.items[idx_b]).prop_3;
+            let has_el = value_node(tape, OP_I32_GT_U, cur_i, zero_u, TY_BOOL);
+            let br = value_node(tape, OP_BRANCH, has_el, 0u32, 0u32);
+            (&tape.items[br]).prop_6 = begin_region(tape);
+            let _ = loop_edge(tape, lctx, false);
+            (&tape.items[br]).prop_2 = begin_region(tape);
+            tape.loop_ctx = LoopCtxId::LoopCtxId(lctx);
+            let next_i = value_node(tape, OP_I32_SUB, cur_i, one_u, TY_U32);
+            write_mutable(tape, module, idx_b, next_i);
+            let ev = emit_array_get_into(tape, module, caller, val, next_i, 0u32);
+            dc_emit_drop(tape, module, caller, ev, elem);
+            let _ = loop_edge(tape, lctx, true);
+            let _ = loop_done(tape, lctx);
+            tape.scope = saved_scope;
+        }
+        return;
+    }
+    if inline_array_type(ty) {
+        let elem = inline_array_elem(module, ty);
+        let count = inline_array_len(module, ty);
+        if elem != 0u32 && elem != ty && count > 0u32 && type_needs_drop(module, elem, 0u32) {
+            let ew = dc_tuple_elem_words(module, elem);
+            let feff = repr_type(module, elem);
+            var ri = count;
+            while ri > 0u32 {
+                invariant ri <= count
+                decreases ri
+                ri = ri - 1u32;
+                if ew != 0u32 && ri > U32_MAX / ew { continue; }
+                let slot = ri * ew;
+                var fv0 = read_inline_member(module, tape, val, slot, feff, OP_OBJECT_LOAD);
+                if inline_aggregate(feff) {
+                    let owned_fv = own_aggregate(tape, fv0, module, caller);
+                    if owned_fv != 0u32 { fv0 = owned_fv; }
+                }
+                let fv = if feff != elem { rebrand_value(tape, fv0, elem) } else { fv0 };
+                dc_emit_drop(tape, module, caller, fv, elem);
+            }
+        }
+        return;
+    }
+    if tuple_type(ty) {
+        let cnt = tuple_count(module, ty);
+        let slots: Array<U32> = [];
+        var slot = 0u32;
+        var ti = 0u32;
+        while ti < cnt {
+            invariant ti <= cnt
+            decreases cnt - ti
+            slots.push(slot);
+            let ety = tuple_element(module, ty, ti);
+            let ew = dc_tuple_elem_words(module, ety);
+            if ew <= U32_MAX - slot { slot = slot + ew; }
+            ti = ti + 1u32;
+        }
+        // Drop tuple elements in reverse (LIFO) order
+        var ri = cnt;
+        while ri > 0u32 {
+            invariant ri <= cnt
+            decreases ri
+            ri = ri - 1u32;
+            let ety = tuple_element(module, ty, ri);
+            if type_needs_drop(module, ety, 0u32) && ri < slots.length {
+                let fv = tuple_field(module, tape, val, 0u32, slots[ri], ety);
+                dc_emit_drop(tape, module, caller, fv, ety);
+            }
+        }
+        return;
+    }
+    if !nominal_type(ty) { return; }
+    let shape = ty - TY_NOMINAL_BASE;
+    let mlen = module.length;
+    if mlen < MOD_FN_STRIDE || shape > mlen - MOD_FN_STRIDE || module[shape + MOD_FN_STATE] < 2u32 { return; }
+    if shape_is_unit_enum(module, shape) { return; }
+    if shape_is_niche_zero(module, shape) {
+        let inner = newtype_inner(module, ty);
+        if inner != 0u32 && inner != ty && type_needs_drop(module, inner, 0u32) {
+            let uty = target_usize_type(module);
+            let raw_n = if fe_tape_row_ty(tape, val) == uty { val } else { rebrand_value(tape, val, uty) };
+            let zero_n = constant_node(tape, uty, 0u64);
+            let is_nz = value_node(tape, if target_is_64bit(module) { OP_I64_NE } else { OP_I32_NE }, raw_n, zero_n, TY_BOOL);
+            tape.header_add_flag(TAPE_FLAG_CONTROL);
+            let br_nz = value_node(tape, OP_BRANCH, is_nz, 0u32, 0u32);
+            let yes_b = begin_region(tape);
+            (&tape.items[br_nz]).prop_2 = yes_b;
+            dc_emit_drop(tape, module, caller, rebrand_value(tape, raw_n, inner), inner);
+            let e_y = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let no_b = begin_region(tape);
+            (&tape.items[br_nz]).prop_6 = no_b;
+            let e_n = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let join_b = begin_region(tape);
+            (&tape.items[e_y]).prop_2 = join_b;
+            (&tape.items[e_n]).prop_2 = join_b;
+        }
+        return;
+    }
+    if module[shape + MOD_FN_INDEX] != 0u32 {
+        let inner = if is_single_value_enum(module, shape) { newtype_inner(module, ty) } else { module[shape + MOD_FN_INDEX] };
+        if inner != 0u32 && inner != ty && type_needs_drop(module, inner, 0u32) {
+            dc_emit_drop(tape, module, caller, rebrand_value(tape, val, inner), inner);
+        }
+        return;
+    }
+    let kind = module[shape + MOD_FN_KIND];
+    if kind == MOD_KIND_STRUCT {
+        let base = module[shape + MOD_FN_CALLS_HEAD];
+        let count = module[shape + MOD_FN_ARITY];
+        // Drop struct fields in reverse (LIFO) order
+        var fi = count;
+        while fi > 0u32 {
+            invariant fi <= count
+            decreases fi
+            fi = fi - 1u32;
+            if base >= mlen || (mlen - base) / 4u32 <= fi { continue; }
+            let foff = base + fi * 4u32;
+            if mlen < 4u32 || foff > mlen - 4u32 { continue; }
+            let fty = module[foff + 2u32];
+            let fslot = module[foff + 3u32] & 511u32;
+            if type_needs_drop(module, fty, 0u32) {
+                let feff = repr_type(module, fty);
+                var fv0 = read_inline_member(module, tape, val, fslot, feff, OP_OBJECT_LOAD);
+                if inline_aggregate(feff) {
+                    let owned_fv = own_aggregate(tape, fv0, module, caller);
+                    if owned_fv != 0u32 { fv0 = owned_fv; }
+                }
+                let fv = if feff != fty { rebrand_value(tape, fv0, fty) } else { fv0 };
+                dc_emit_drop(tape, module, caller, fv, fty);
+            }
+        }
+        return;
+    }
+    if kind == MOD_KIND_ENUM {
+        let tag_v = read_inline_member(module, tape, val, 0u32, TY_U32, OP_OBJECT_LOAD);
+        var v = module[shape + MOD_FN_CALLS_HEAD];
+        var rem = module[shape + MOD_FN_ARITY];
+        var vsteps = 0u32;
+        while rem > 0u32 && v != 0u32 && mlen >= 6u32 && v <= mlen - 6u32 && vsteps < 4096u32 {
+            invariant vsteps <= 4096u32
+            decreases 4096u32 - vsteps
+            vsteps = vsteps + 1u32;
+            let fc = module[v + VARIANT_FIELD_COUNT];
+            let vbase = v + 6u32;
+            var v_has_drop = false;
+            var fi = 0u32;
+            while fi < fc {
+                invariant fi <= fc
+                decreases fc - fi
+                if vbase >= mlen || (mlen - vbase) / 4u32 <= fi { break; }
+                let foff = vbase + fi * 4u32;
+                if mlen < 4u32 || foff > mlen - 4u32 { break; }
+                if type_needs_drop(module, module[foff + 2u32], 0u32) { v_has_drop = true; break; }
+                fi = fi + 1u32;
+            }
+            if v_has_drop {
+                let vtag = module[v + 5u32];
+                let cmp = value_node(tape, OP_I32_EQ, tag_v, constant_node(tape, TY_U32, u64_from_u32(vtag)), TY_BOOL);
+                tape.header_add_flag(TAPE_FLAG_CONTROL);
+                let br = value_node(tape, OP_BRANCH, cmp, 0u32, 0u32);
+                let yes_blk = begin_region(tape);
+                (&tape.items[br]).prop_2 = yes_blk;
+                // Drop variant payload fields in reverse (LIFO) order
+                var dfi = fc;
+                while dfi > 0u32 {
+                    invariant dfi <= fc
+                    decreases dfi
+                    dfi = dfi - 1u32;
+                    if vbase >= mlen || (mlen - vbase) / 4u32 <= dfi { continue; }
+                    let foff = vbase + dfi * 4u32;
+                    if mlen < 4u32 || foff > mlen - 4u32 { continue; }
+                    let fty = module[foff + 2u32];
+                    let fslot = module[foff + 3u32] & 511u32;
+                    if type_needs_drop(module, fty, 0u32) {
+                        let feff = repr_type(module, fty);
+                        var fv0 = read_inline_member(module, tape, val, fslot, feff, OP_OBJECT_LOAD);
+                        if inline_aggregate(feff) {
+                            let owned_fv = own_aggregate(tape, fv0, module, caller);
+                            if owned_fv != 0u32 { fv0 = owned_fv; }
+                        }
+                        let fv = if feff != fty { rebrand_value(tape, fv0, fty) } else { fv0 };
+                        dc_emit_drop(tape, module, caller, fv, fty);
+                    }
+                }
+                let e_yes = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                let no_blk = begin_region(tape);
+                (&tape.items[br]).prop_6 = no_blk;
+                let e_no = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                let join = begin_region(tape);
+                (&tape.items[e_yes]).prop_2 = join;
+                (&tape.items[e_no]).prop_2 = join;
+            }
+            v = module[v + 4u32];
+            rem = rem - 1u32;
+        }
+    }
+}
+
+// Get or synthesize the canonical drop-glue function for Dew type `ty`.
+// For smart pointers (`Box`/`Rc`/`Arc`), parameter 0 has type `USize`.
+// For structs/enums/tuples, parameter 0 has type `ty`.
+recursive fn dc_get_or_synth_drop_fn(module: Words, ty: U32) -> U32 {
+    returns(r => r == 0u32 || r >= 2u32)
+    if !type_needs_drop(module, ty, 0u32) { return 0u32; }
+    let cached = dc_cache_lookup(module, DC_CACHE_TAG_DROP, ty);
+    if cached >= 2u32 { return cached; }
+
+    let uty = target_usize_type(module);
+    let psz = fe_ptr_size(module);
+    let sf = smart_ptr_flag(module, ty);
+    let p_ty = if sf != 0u32 { uty } else { ty };
+    let mrow = dc_alloc_drop_fn_row(module, p_ty);
+    if mrow < 2u32 { return 0u32; }
+    // Insert BEFORE building body so recursive ADTs (`enum Tree { Node(Box<Tree>, Box<Tree>) }`)
+    // resolve back to `mrow` via a direct recursive `OP_CALL`!
+    dc_cache_insert(module, DC_CACHE_TAG_DROP, ty, mrow);
+    module[mrow + MOD_FN_STATE] = MOD_FN_STATE_EVALUATING;
+    let saved_bf_d = module[module_info(module) + 28u32];
+    module[module_info(module) + 28u32] = 0u32;
+
+    let dtape: InstructionTape = InstructionTape::new();
+    dtape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+    let p0 = value_node(&dtape, OP_PARAM, 0u32, 0u32, p_ty);
+    dtape.params_end = NodeId::NodeId(p0 + 1u32);
+
+    if sf != 0u32 {
+        let elem = smart_ptr_elem(module, ty);
+        let sa = dc_type_size_align(module, elem);
+        let esz = u32_low(sa);
+        let eal = u32_high(sa);
+        let zero = constant_node(&dtape, uty, 0u64);
+        let one = constant_node(&dtape, uty, 1u64);
+        let is_nz = value_node(&dtape, if target_is_64bit(module) { OP_I64_NE } else { OP_I32_NE }, p0, zero, TY_BOOL);
+        dtape.header_add_flag(TAPE_FLAG_CONTROL);
+        let br_nz = value_node(&dtape, OP_BRANCH, is_nz, 0u32, 0u32);
+        let nz_blk = begin_region(&dtape);
+        (&dtape.items[br_nz]).prop_2 = nz_blk;
+
+        if sf == SHAPE_SMART_BOX {
+            if type_needs_drop(module, elem, 0u32) {
+                let inner_v = dc_emit_load_val(&dtape, module, mrow, p0, elem);
+                dc_emit_drop(&dtape, module, mrow, inner_v, elem);
+            }
+            let req_sz = if esz == 0u32 { 1u32 } else { esz };
+            let dargs: Array<U32> = [p0, constant_node(&dtape, uty, u64_from_u32(req_sz)), constant_node(&dtape, uty, u64_from_u32(eal))];
+            let _ = dc_call_rt(&dtape, module, mrow, "rust_rt_dealloc", &dargs, TY_UNIT);
+        } else {
+            let val_off = fe_rc_val_offset(module, eal);
+            let total_sz = if esz <= U32_MAX - val_off { val_off + esz } else { val_off };
+            let total_al = if eal > psz { eal } else { psz };
+            let old_s = if sf == SHAPE_SMART_ARC {
+                let rs_v = value_node(&dtape, OP_ATOMIC_RMW, psz | (2u32 << 4u32) | (3u32 << 8u32), effect_args2(&dtape, p0, one), uty);
+                dtape.last_effect = NodeId::NodeId(rs_v);
+                rs_v
+            } else {
+                let cur_s = fe_emit_mem_load(&dtape, module, p0, uty, 0u32);
+                let dec_s = value_node(&dtape, if target_is_64bit(module) { OP_I64_SUB } else { OP_I32_SUB }, cur_s, one, uty);
+                let _ = fe_emit_mem_store(&dtape, module, p0, dec_s, u32_pair(uty, 0u32));
+                cur_s
+            };
+            let is_last = value_node(&dtape, if target_is_64bit(module) { OP_I64_EQ } else { OP_I32_EQ }, old_s, one, TY_BOOL);
+            let br_last = value_node(&dtape, OP_BRANCH, is_last, 0u32, 0u32);
+            let last_blk = begin_region(&dtape);
+            (&dtape.items[br_last]).prop_2 = last_blk;
+            if type_needs_drop(module, elem, 0u32) {
+                let data_p = fe_emit_addr_offset(&dtape, module, p0, val_off);
+                let inner_v = dc_emit_load_val(&dtape, module, mrow, data_p, elem);
+                dc_emit_drop(&dtape, module, mrow, inner_v, elem);
+            }
+            let weak_p = fe_emit_addr_offset(&dtape, module, p0, psz);
+            let old_w = if sf == SHAPE_SMART_ARC {
+                let rw_v = value_node(&dtape, OP_ATOMIC_RMW, psz | (2u32 << 4u32) | (3u32 << 8u32), effect_args2(&dtape, weak_p, one), uty);
+                dtape.last_effect = NodeId::NodeId(rw_v);
+                rw_v
+            } else {
+                let cur_w = fe_emit_mem_load(&dtape, module, weak_p, uty, 0u32);
+                let dec_w = value_node(&dtape, if target_is_64bit(module) { OP_I64_SUB } else { OP_I32_SUB }, cur_w, one, uty);
+                let _ = fe_emit_mem_store(&dtape, module, weak_p, dec_w, u32_pair(uty, 0u32));
+                cur_w
+            };
+            let w_last = value_node(&dtape, if target_is_64bit(module) { OP_I64_EQ } else { OP_I32_EQ }, old_w, one, TY_BOOL);
+            let br_w = value_node(&dtape, OP_BRANCH, w_last, 0u32, 0u32);
+            let w_blk = begin_region(&dtape);
+            (&dtape.items[br_w]).prop_2 = w_blk;
+            let dargs: Array<U32> = [p0, constant_node(&dtape, uty, u64_from_u32(total_sz)), constant_node(&dtape, uty, u64_from_u32(total_al))];
+            let _ = dc_call_rt(&dtape, module, mrow, "rust_rt_dealloc", &dargs, TY_UNIT);
+            let ew_yes = value_node(&dtape, OP_EDGE, 0u32, 0u32, 0u32);
+            let w_no_blk = begin_region(&dtape);
+            (&dtape.items[br_w]).prop_6 = w_no_blk;
+            let ew_no = value_node(&dtape, OP_EDGE, 0u32, 0u32, 0u32);
+            let w_join = begin_region(&dtape);
+            (&dtape.items[ew_yes]).prop_2 = w_join;
+            (&dtape.items[ew_no]).prop_2 = w_join;
+
+            let el_yes = value_node(&dtape, OP_EDGE, 0u32, 0u32, 0u32);
+            let last_no_blk = begin_region(&dtape);
+            (&dtape.items[br_last]).prop_6 = last_no_blk;
+            let el_no = value_node(&dtape, OP_EDGE, 0u32, 0u32, 0u32);
+            let l_join = begin_region(&dtape);
+            (&dtape.items[el_yes]).prop_2 = l_join;
+            (&dtape.items[el_no]).prop_2 = l_join;
+        }
+
+        let enz_yes = value_node(&dtape, OP_EDGE, 0u32, 0u32, 0u32);
+        let nz_no_blk = begin_region(&dtape);
+        (&dtape.items[br_nz]).prop_6 = nz_no_blk;
+        let enz_no = value_node(&dtape, OP_EDGE, 0u32, 0u32, 0u32);
+        let nz_join = begin_region(&dtape);
+        (&dtape.items[enz_yes]).prop_2 = nz_join;
+        (&dtape.items[enz_no]).prop_2 = nz_join;
+    } else {
+        // Explicit `#impl(drop)` runs first (if present), then structural fields/variants.
+        var struct_val = p0;
+        let custom_drop = find_impl_fn(module, IMPL_CLASS_DROP, ty);
+        if custom_drop != 0u32 && module.length >= MOD_FN_STRIDE && custom_drop <= module.length - MOD_FN_STRIDE {
+            mark_call_decl_used(module, mrow, custom_drop);
+            record_invoke(module, mrow, custom_drop);
+            let dp0 = parameter_type(module, custom_drop, 0u32);
+            if dp0 == uty && ty != uty {
+                // Rust `Drop::drop(&mut self)` takes a raw pointer to a live stack copy;
+                // materialize into a stack slot, call in-place, and reload any mutations before structural drop!
+                let sa_d = dc_type_size_align(module, ty);
+                let sz_d = if u32_low(sa_d) == 0u32 { 1u32 } else { u32_low(sa_d) };
+                let tmp_slot = fe_emit_alloca(&dtape, module, sz_d, u32_high(sa_d), false);
+                dc_emit_store_val(&dtape, module, mrow, tmp_slot, p0, ty);
+                let cargs: Array<U32> = [tmp_slot];
+                let _ = fe_emit_direct_call(&dtape, module, mrow, custom_drop, &cargs);
+                struct_val = dc_emit_load_val(&dtape, module, mrow, tmp_slot, ty);
+            } else {
+                var call_arg = p0;
+                if nominal_ref(dp0) {
+                    let r = coerce_method_receiver(&dtape, module, mrow, p0, dp0);
+                    if r != 0u32 { call_arg = r; }
+                }
+                let cargs: Array<U32> = [call_arg];
+                let _ = fe_emit_direct_call(&dtape, module, mrow, custom_drop, &cargs);
+            }
+        }
+        dc_emit_structural_drop_body(&dtape, module, mrow, struct_val, ty);
+    }
+
+    erase_newtypes(module, &dtape);
+    let _ = retain_regions(&dtape, module, mrow, 1u32);
+    var final_res = 1u32;
+    if dtape.header_has_flag(TAPE_FLAG_CONTROL) {
+        final_res = simplify_control(&dtape, 1u32);
+    }
+    let _ = record_body_effects(&dtape, module, mrow, module[module_info(module) + MOD_INFO_TARGET], final_res);
+    module[mrow + MOD_FN_EFFECTS] = module[mrow + MOD_FN_EFFECTS] | DECL_NATIVE_EFFECT_BIT;
+    let _ = record_frame_summary(module, mrow);
+    let empty_dbg: Array<U32> = [];
+    module[mrow + MOD_FN_BODY_STORE] = save_final_body_with_debug(module, mrow, &dtape, final_res, &empty_dbg);
+    module[mrow + MOD_FN_BODY_FLAGS] = module[mrow + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+    module[mrow + MOD_FN_STATE] = 3u32;
+    module[module_info(module) + 28u32] = saved_bf_d;
+    mrow
+}
+
+// Get or synthesize a memory-pointer drop-glue function `fn(addr: USize) -> Unit`
+// for Rust, Zig, or C callers holding a value of Dew type `ty` at `addr`.
+recursive fn dc_get_or_synth_mem_drop_fn(module: Words, ty: U32) -> U32 {
+    returns(r => r == 0u32 || r >= 2u32)
+    if !type_needs_drop(module, ty, 0u32) { return 0u32; }
+    let sf = smart_ptr_flag(module, ty);
+    // `mem_drop` ALWAYS takes the address of the slot (`*mut T`) matching Rust `Drop::drop(&mut self)`.
+    let cached = dc_cache_lookup(module, DC_CACHE_TAG_MEM_DROP, ty);
+    if cached >= 2u32 { return cached; }
+
+    let uty = target_usize_type(module);
+    let mrow = dc_alloc_drop_fn_row(module, uty);
+    if mrow < 2u32 { return 0u32; }
+    dc_cache_insert(module, DC_CACHE_TAG_MEM_DROP, ty, mrow);
+    module[mrow + MOD_FN_STATE] = MOD_FN_STATE_EVALUATING;
+    let saved_bf_m = module[module_info(module) + 28u32];
+    module[module_info(module) + 28u32] = 0u32;
+
+    let dtape: InstructionTape = InstructionTape::new();
+    dtape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+    let addr = value_node(&dtape, OP_PARAM, 0u32, 0u32, uty);
+    dtape.params_end = NodeId::NodeId(addr + 1u32);
+
+    if sf != 0u32 {
+        let ptr_v = fe_emit_mem_load(&dtape, module, addr, uty, 0u32);
+        let d_fn = dc_get_or_synth_drop_fn(module, ty);
+        if d_fn != 0u32 {
+            record_invoke(module, mrow, d_fn);
+            let dargs: Array<U32> = [ptr_v];
+            let _ = fe_emit_direct_call(&dtape, module, mrow, d_fn, &dargs);
+        }
+    } else {
+        let custom_drop = find_impl_fn(module, IMPL_CLASS_DROP, ty);
+        if custom_drop != 0u32 && module.length >= MOD_FN_STRIDE && custom_drop <= module.length - MOD_FN_STRIDE &&
+            parameter_type(module, custom_drop, 0u32) == uty && ty != uty {
+            // Call Rust `Drop::drop(&mut self)` directly in-place on `addr`, then structurally drop mutated slot.
+            mark_call_decl_used(module, mrow, custom_drop);
+            record_invoke(module, mrow, custom_drop);
+            let cargs: Array<U32> = [addr];
+            let _ = fe_emit_direct_call(&dtape, module, mrow, custom_drop, &cargs);
+            let reloaded = dc_emit_load_val(&dtape, module, mrow, addr, ty);
+            dc_emit_structural_drop_body(&dtape, module, mrow, reloaded, ty);
+        } else {
+            let loaded = dc_emit_load_val(&dtape, module, mrow, addr, ty);
+            dc_emit_drop(&dtape, module, mrow, loaded, ty);
+        }
+    }
+
+    erase_newtypes(module, &dtape);
+    let _ = retain_regions(&dtape, module, mrow, 1u32);
+    var final_res = 1u32;
+    if dtape.header_has_flag(TAPE_FLAG_CONTROL) {
+        final_res = simplify_control(&dtape, 1u32);
+    }
+    let _ = record_body_effects(&dtape, module, mrow, module[module_info(module) + MOD_INFO_TARGET], final_res);
+    module[mrow + MOD_FN_EFFECTS] = module[mrow + MOD_FN_EFFECTS] | DECL_NATIVE_EFFECT_BIT;
+    let _ = record_frame_summary(module, mrow);
+    let empty_dbg: Array<U32> = [];
+    module[mrow + MOD_FN_BODY_STORE] = save_final_body_with_debug(module, mrow, &dtape, final_res, &empty_dbg);
+    module[mrow + MOD_FN_BODY_FLAGS] = module[mrow + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
+    module[mrow + MOD_FN_STATE] = 3u32;
+    module[module_info(module) + 28u32] = saved_bf_m;
+    mrow
+}
+
+// Return true iff any parameter of `callee` requires canonical drop.
+fn dc_fn_has_drop_param(module: Words, callee: U32) -> Bool {
+    if callee == 0u32 || module.length < MOD_FN_STRIDE || callee > module.length - MOD_FN_STRIDE { return false; }
+    let arity = module[callee + MOD_FN_ARITY];
+    var i = 0u32;
+    while i < arity {
+        invariant i <= arity
+        decreases arity - i
+        if type_needs_drop(module, parameter_type(module, callee, i), 0u32) {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Emit a canonical drop of Dew value `val: ty` into `tape`.
+recursive fn dc_emit_drop(tape: &InstructionTape, module: Words, caller: U32, val: U32, ty: U32) -> Unit {
+    if val <= 1u32 || !type_needs_drop(module, ty, 0u32) { return; }
+    prove val > 1u32
+    let d_fn = dc_get_or_synth_drop_fn(module, ty);
+    if d_fn == 0u32 { return; }
+    let sf = smart_ptr_flag(module, ty);
+    let uty = target_usize_type(module);
+    let arg = if sf != 0u32 {
+        if fe_tape_row_ty(tape, val) == uty { val } else { rebrand_value(tape, val, uty) }
+    } else { val };
+    let eff_d = repr_type(module, ty);
+    if sf == 0u32 && inline_aggregate(eff_d) {
+        let _ = materialize_local(tape, val, module, caller);
+    }
+    let args: Array<U32> = [arg];
+    if caller != 0u32 && caller + MOD_FN_STRIDE <= module.length {
+        record_invoke(module, caller, d_fn);
+    }
+    tape.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+    let _ = fe_emit_direct_call(tape, module, caller, d_fn, &args);
+}
+
+// ============================================================================
+// Dew Frontend Expression & Scope Drop Integration Helpers
+// ============================================================================
+
+// Check if an expression token range `[start, end)` is a bare local identifier
+// and return its `OP_BINDING` row if so (else 0).
+fn dc_bare_ident_binding(tape: &InstructionTape, module: Words, start: U32, end: U32) -> U32 {
+    returns(r => start < end || r == 0u32)
+    if start >= end { return 0u32; }
+    let t0 = scan_range(start, end);
+    if !name_token(t0) { return 0u32; }
+    let t1 = scan_range(u32_high(t0), end);
+    if u32_low(t1) != u32_high(t1) { return 0u32; }
+    local_binding(tape, module, u32_low(t0), u32_high(t0))
+}
+
+// Mark a drop-owned binding as moved/consumed so scope exit won't double-drop it.
+fn dc_mark_binding_moved(tape: &InstructionTape, binding: U32) -> Unit {
+    let n_nodes = tape.len();
+    if binding < TAPE_FIRST_NODE || binding >= n_nodes { return; }
+    prove binding >= TAPE_FIRST_NODE && binding < n_nodes
+    if (&tape.items[binding]).kind.raw() != OP_BINDING { return; }
+    if ((&tape.items[binding]).prop_5 & BIND_TRACK_DROP_OWNED) != 0u32 {
+        (&tape.items[binding]).prop_5 = (&tape.items[binding]).prop_5 | BIND_TRACK_MOVED;
+    }
+    prove binding < n_nodes
+}
+
+// Invalidate any younger checked-borrow binding (`let r = &x;`) that aliases `owner_val`
+// so reading `r` after `x` is moved, dropped, or reassigned fails with `DIAG_USE_AFTER_DROP`.
+fn dc_invalidate_borrows_of(tape: &InstructionTape, owner_val: U32) -> Unit {
+    let n_nodes = tape.len();
+    if owner_val <= 1u32 || owner_val >= n_nodes { return; }
+    let target = unalias_rebrand(tape, owner_val);
+    var b = tape.scope.raw();
+    var steps = 0u32;
+    while b >= TAPE_FIRST_NODE && b < n_nodes && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if (&tape.items[b]).kind.raw() == OP_BINDING &&
+            ((&tape.items[b]).prop_5 & BIND_TRACK_MOVED) == 0u32 {
+            let rv = (&tape.items[b]).prop_3;
+            if rv > 1u32 && rv < n_nodes {
+                let ru = unalias_rebrand(tape, rv);
+                if ru > 1u32 && ru < n_nodes && (&tape.items[ru]).kind.raw() == OP_RUNTIME_CALL {
+                    let svc = (&tape.items[ru]).prop_1 & RUNTIME_SVC_MASK;
+                    if svc == SVC_ARRAY_REF || svc == SVC_ARRAY_BORROW {
+                        let alink = (&tape.items[ru]).prop_2;
+                        if alink >= TAPE_FIRST_NODE && alink < n_nodes {
+                            let root = (&tape.items[alink]).prop_1;
+                            if root == owner_val || (root > 1u32 && root < n_nodes && unalias_rebrand(tape, root) == target) {
+                                (&tape.items[b]).prop_5 = (&tape.items[b]).prop_5 | BIND_TRACK_MOVED;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b = (&tape.items[b]).prop_4;
+        steps = steps + 1u32;
+    }
+}
+
+// Return true iff SSA node `val` is currently held by an active unmoved drop-owned binding.
+fn dc_value_is_live_binding(tape: &InstructionTape, val: U32) -> Bool {
+    returns(r => !r || val > 1u32)
+    let n_nodes = tape.len();
+    if val <= 1u32 || val >= n_nodes { return false; }
+    let target = unalias_rebrand(tape, val);
+    var b = tape.scope.raw();
+    var steps = 0u32;
+    while b >= TAPE_FIRST_NODE && b < n_nodes && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if (&tape.items[b]).kind.raw() == OP_BINDING &&
+            ((&tape.items[b]).prop_5 & BIND_TRACK_DROP_OWNED) != 0u32 &&
+            ((&tape.items[b]).prop_5 & BIND_TRACK_MOVED) == 0u32 {
+            let cur = (&tape.items[b]).prop_3;
+            if cur == val || (cur > 1u32 && cur < n_nodes && unalias_rebrand(tape, cur) == target) {
+                return true;
+            }
+        }
+        b = (&tape.items[b]).prop_4;
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Mark any active binding currently holding SSA node `val` as moved (used when
+// passing by value, returning, or moving into a struct/enum constructor).
+// Also matches `mem_backed` (`OP_STACK_ALLOCA`) `var` bindings read via `OP_MEM_LOAD`.
+fn dc_mark_value_binding_moved(tape: &InstructionTape, val: U32) -> Unit {
+    let n_nodes = tape.len();
+    if val <= 1u32 || val >= n_nodes { return; }
+    let target = unalias_rebrand(tape, val);
+    var mem_alloca = 0u32;
+    if target > 1u32 && target < n_nodes && (&tape.items[target]).kind.raw() == OP_MEM_LOAD {
+        let p = unalias_rebrand(tape, (&tape.items[target]).prop_1);
+        if p > 1u32 && p < n_nodes && (&tape.items[p]).kind.raw() == OP_STACK_ALLOCA {
+            mem_alloca = p;
+        }
+    }
+    var b = tape.scope.raw();
+    var steps = 0u32;
+    while b >= TAPE_FIRST_NODE && b < n_nodes && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if (&tape.items[b]).kind.raw() == OP_BINDING &&
+            ((&tape.items[b]).prop_5 & BIND_TRACK_DROP_OWNED) != 0u32 &&
+            ((&tape.items[b]).prop_5 & BIND_TRACK_MOVED) == 0u32 {
+            let cur = (&tape.items[b]).prop_3;
+            if cur == val ||
+                (cur > 1u32 && cur < n_nodes && unalias_rebrand(tape, cur) == target) ||
+                (mem_alloca != 0u32 && cur == mem_alloca) {
+                (&tape.items[b]).prop_5 = (&tape.items[b]).prop_5 | BIND_TRACK_MOVED;
+                dc_invalidate_borrows_of(tape, cur);
+                return;
+            }
+        }
+        b = (&tape.items[b]).prop_4;
+        steps = steps + 1u32;
+    }
+}
+
+local fn dc_row_is_proj_leaf(tape: &InstructionTape, u: U32, n: U32) -> Bool {
+    returns(r => !r || (u > 1u32 && u < n))
+    if u <= 1u32 || u >= n { return false; }
+    let k = (&tape.items[u]).kind.raw();
+    if k == OP_OBJECT_LOAD || k == OP_DEFERRED_LOAD || k == OP_OBJECT_SLICE || k == OP_DEFERRED_SLICE { return true; }
+    if k == OP_RUNTIME_CALL {
+        let svc = (&tape.items[u]).prop_1 & RUNTIME_SVC_MASK;
+        if svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+            svc == SVC_REF_GET32 || svc == SVC_REF_GET64 {
+            return true;
+        }
+    }
+    if k == OP_U32_PAIR {
+        let lo = (&tape.items[u]).prop_1;
+        if lo > 1u32 && lo < n {
+            let lk = (&tape.items[lo]).kind.raw();
+            if lk == OP_OBJECT_LOAD || lk == OP_DEFERRED_LOAD { return true; }
+            if lk == OP_RUNTIME_CALL {
+                let lsvc = (&tape.items[lo]).prop_1 & RUNTIME_SVC_MASK;
+                if lsvc == SVC_ARRAY_GET32 || lsvc == SVC_ARRAY_GET64 || lsvc == SVC_VIEW_GET32 || lsvc == SVC_VIEW_GET64 ||
+                    lsvc == SVC_REF_GET32 || lsvc == SVC_REF_GET64 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dc_is_field_projection(tape: &InstructionTape, val: U32) -> Bool {
+    returns(r => !r || val > 1u32)
+    let n = tape.len();
+    if val <= 1u32 || val >= n { return false; }
+    let u = unalias_rebrand(tape, val);
+    if u <= 1u32 || u >= n { return false; }
+    if dc_row_is_proj_leaf(tape, u, n) { return true; }
+    if (&tape.items[u]).kind.raw() == OP_PHI {
+        var r = u + 1u32;
+        var lim = 0u32;
+        while r < n && lim < 256u32 {
+            invariant r <= n && lim <= 256u32
+            decreases 256u32 - lim
+            if (&tape.items[r]).kind.raw() == OP_EDGE_MOVE && (&tape.items[r]).prop_6 == u {
+                let ms = unalias_rebrand(tape, (&tape.items[r]).prop_1);
+                if dc_row_is_proj_leaf(tape, ms, n) { return true; }
+            }
+            r = r + 1u32;
+            lim = lim + 1u32;
+        }
+    }
+    false
+}
+
+// Parse Dew static smart-pointer calls:
+//   `Box::new(v)`, `Box::<T>::new(v)`, `Box::into_raw(b)`, `Box::from_raw(addr)`,
+//   `Box::into_inner(b)`, `Box::clone(&b)`,
+//   `Rc::new(v)`, `Rc::<T>::new(v)`, `Rc::clone(&r)`, `Rc::strong_count(&r)`,
+//   `Arc::new(v)`, `Arc::<T>::new(v)`, `Arc::clone(&a)`, `Arc::strong_count(&a)`.
+fn dc_smart_static_call(
+    sp_flag: U32,
+    bounds: U64,
+    hint_nest: U64,
+    module: Words,
+    caller: U32,
+    tape: &InstructionTape
+) -> U64 {
+    let limit = u32_high(bounds);
+    let hint = u32_low(hint_nest);
+    let nesting = u32_high(hint_nest);
+    let valid_sp = sp_flag == SHAPE_SMART_BOX || sp_flag == SHAPE_SMART_RC || sp_flag == SHAPE_SMART_ARC;
+    if !valid_sp {
+        return expression_error(u32_low(bounds));
+    }
+    prove valid_sp
+    var cursor = u32_low(bounds);
+    var explicit_elem = 0u32;
+    var member = scan_range(cursor, limit);
+    if token_tag(member) == '<' && u32_high(member) - u32_low(member) == 1u32 {
+        let parsed = routine_type_range(module, caller, u32_high(member), limit);
+        if u32_high(parsed) == U32_MAX { return parsed; }
+        explicit_elem = u32_low(parsed);
+        let close_a = scan_range(u32_high(parsed), limit);
+        if token_tag(close_a) != '>' { return expr_expected_diag(module, close_a, EXP_GT, DCTX_GENERICS); }
+        let sep2 = scan_range(u32_low(close_a) + 1u32, limit);
+        if token_tag(sep2) != ':' || u32_high(sep2) - u32_low(sep2) != 2u32 || source_byte(u32_high(sep2) - 1u32) != ':' {
+            return expr_expected_diag(module, sep2, EXP_DCOLON, DCTX_CALL);
+        }
+        member = scan_range(u32_high(sep2), limit);
+    }
+    if !name_token(member) { return expr_expected_diag(module, member, EXP_IDENT, DCTX_CALL); }
+    let open = scan_range(u32_high(member), limit);
+    if token_tag(open) != '(' { return expr_expected_diag(module, open, EXP_LPAREN, DCTX_CALL); }
+    let arg_start = u32_high(open);
+    let hint_elem = if explicit_elem != 0u32 { explicit_elem }
+        else if smart_ptr_flag(module, hint) == sp_flag { smart_ptr_elem(module, hint) }
+        else { 0u32 };
+
+    if feature_word(member, "new") {
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, hint_elem), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let vty = (&tape.items[v0]).item_type.raw();
+        if explicit_elem != 0u32 && vty != explicit_elem {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        let elem_ty = if hint_elem != 0u32 && vty == hint_elem { hint_elem } else { vty };
+        if type_needs_drop(module, elem_ty, 0u32) && (nominal_ref(vty) || dc_is_field_projection(tape, v0)) {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_DROP_BORROWED);
+        }
+        dc_mark_value_binding_moved(tape, v0);
+        let res = dc_smart_new(tape, module, caller, sp_flag, elem_ty, v0);
+        return u32_pair(res, u32_high(close));
+    }
+    if feature_word(member, "clone") {
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, 0u32), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let vty = (&tape.items[v0]).item_type.raw();
+        let base_ty = impl_unwrap_ref(vty);
+        if smart_ptr_flag(module, base_ty) != sp_flag {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        if !dc_type_is_cloneable(module, base_ty, 0u32) {
+            return expression_diagnostic(module, u32_low(member), u32_high(member), DIAG_NOT_CLONEABLE);
+        }
+        let val = if nominal_ref(vty) {
+            let cr = coerce_method_receiver(tape, module, caller, v0, base_ty);
+            if cr == 0u32 { return expression_error(arg_start); }
+            cr
+        } else { v0 };
+        let res = dc_emit_clone(tape, module, caller, val, base_ty, 0u32);
+        return u32_pair(res, u32_high(close));
+    }
+    if feature_word(member, "strong_count") && (sp_flag == SHAPE_SMART_RC || sp_flag == SHAPE_SMART_ARC) {
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, 0u32), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let vty = (&tape.items[v0]).item_type.raw();
+        let base_ty = impl_unwrap_ref(vty);
+        if smart_ptr_flag(module, base_ty) != sp_flag {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        let val = if nominal_ref(vty) {
+            let cr = coerce_method_receiver(tape, module, caller, v0, base_ty);
+            if cr == 0u32 { return expression_error(arg_start); }
+            cr
+        } else { v0 };
+        let res = dc_smart_strong_count(tape, module, val, base_ty);
+        return u32_pair(res, u32_high(close));
+    }
+    if sp_flag == SHAPE_SMART_BOX && feature_word(member, "into_raw") {
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, 0u32), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let vty = (&tape.items[v0]).item_type.raw();
+        if nominal_ref(vty) || dc_is_field_projection(tape, v0) {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_DROP_BORROWED);
+        }
+        if smart_ptr_flag(module, vty) != SHAPE_SMART_BOX {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        dc_mark_value_binding_moved(tape, v0);
+        let uty = target_usize_type(module);
+        return u32_pair(rebrand_value(tape, v0, uty), u32_high(close));
+    }
+    if sp_flag == SHAPE_SMART_BOX && feature_word(member, "from_raw") {
+        if !in_unsafe_context(module) {
+            return expression_diagnostic(module, u32_low(member), u32_high(member), DIAG_UNSAFE_REQUIRED);
+        }
+        let uty = target_usize_type(module);
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, uty), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        if (&tape.items[v0]).item_type.raw() != uty {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        if hint_elem == 0u32 {
+            return expression_diagnostic(module, u32_low(member), u32_high(member), DIAG_SMART_PTR_TYPE_HINT);
+        }
+        let sp_ty = intern_smart_ptr_type(module, SHAPE_SMART_BOX, hint_elem);
+        return u32_pair(rebrand_value(tape, v0, sp_ty), u32_high(close));
+    }
+    if sp_flag == SHAPE_SMART_BOX && feature_word(member, "into_inner") {
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, 0u32), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let vty = (&tape.items[v0]).item_type.raw();
+        if nominal_ref(vty) || dc_is_field_projection(tape, v0) {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_DROP_BORROWED);
+        }
+        if smart_ptr_flag(module, vty) != SHAPE_SMART_BOX {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        let elem_ty = smart_ptr_elem(module, vty);
+        if elem_ty == 0u32 { return expression_error(arg_start); }
+        dc_mark_value_binding_moved(tape, v0);
+        let uty = target_usize_type(module);
+        let raw_p = rebrand_value(tape, v0, uty);
+        let inner = dc_emit_load_val(tape, module, caller, raw_p, elem_ty);
+        let sa = dc_type_size_align(module, elem_ty);
+        let esz = u32_low(sa);
+        let req_sz = if esz == 0u32 { 1u32 } else { esz };
+        let dargs: Array<U32> = [raw_p, constant_node(tape, uty, u64_from_u32(req_sz)), constant_node(tape, uty, u64_from_u32(u32_high(sa)))];
+        let _ = dc_call_rt(tape, module, caller, "rust_rt_dealloc", &dargs, TY_UNIT);
+        return u32_pair(inner, u32_high(close));
+    }
+    expression_diagnostic(module, u32_low(member), u32_high(member), DIAG_NO_METHOD)
+}
+
+// Handle built-in dot methods on smart pointers (`get`, `read`, `set`, `as_addr`, `strong_count`,
+// `into_inner`, `clone`, `drop`) and canonical `.clone()` / `.drop()` on any `#impl(clone)` / `#impl(drop)` type.
+// Returns `0u64` if `name` is not handled here (caller falls back to normal method lookup).
+fn dc_smart_dot_call(
+    name: Token,
+    bounds: U64,
+    nesting: U32,
+    module: Words,
+    owners: U64,
+    tape: &InstructionTape
+) -> U64 {
+    let limit = u32_high(bounds);
+    let receiver = u32_low(owners);
+    let caller = u32_high(owners);
+    let n_nodes = tape.len();
+    if receiver <= 1u32 || receiver >= n_nodes { return 0u64; }
+    prove receiver > 1u32 && receiver < n_nodes
+    let recv_ty = (&tape.items[receiver]).item_type.raw();
+    let base_ty = impl_unwrap_ref(recv_ty);
+    let sf = smart_ptr_flag(module, base_ty);
+    let is_clone = feature_word(name, "clone");
+    let is_drop = feature_word(name, "drop");
+
+    if sf == 0u32 && !is_clone && !is_drop { return 0u64; }
+    if sf == 0u32 && is_clone && find_impl_fn(module, IMPL_CLASS_CLONE, base_ty) == 0u32 && (builtin_impl_mask(base_ty) & IMPL_CLASS_CLONE) == 0u32 {
+        return 0u64;
+    }
+    if sf == 0u32 && is_drop && !type_needs_drop(module, base_ty, 0u32) {
+        return 0u64;
+    }
+
+    let open = scan_range(u32_high(name), limit);
+    if token_tag(open) != '(' { return 0u64; }
+    let arg_start = u32_high(open);
+
+    if sf != 0u32 && (feature_word(name, "get") || feature_word(name, "read")) {
+        let close = scan_range(arg_start, limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let elem = smart_ptr_elem(module, base_ty);
+        if type_needs_drop(module, elem, 0u32) {
+            return expression_diagnostic(module, u32_low(name), u32_high(name), DIAG_SMART_PTR_GET_DROP);
+        }
+        let val = if nominal_ref(recv_ty) {
+            let cr = coerce_method_receiver(tape, module, caller, receiver, base_ty);
+            if cr == 0u32 { return expression_error(u32_low(name)); }
+            cr
+        } else { receiver };
+        return u32_pair(dc_smart_deref(tape, module, caller, val, base_ty), u32_high(close));
+    }
+    if sf == SHAPE_SMART_BOX && feature_word(name, "set") {
+        let elem = smart_ptr_elem(module, base_ty);
+        let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, elem), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        let v0 = u32_low(a0);
+        if v0 <= 1u32 || v0 >= tape.len() { return expression_error(arg_start); }
+        var close = scan_range(u32_high(a0), limit);
+        if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        if (&tape.items[v0]).item_type.raw() != elem {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_ARG_TYPE_MISMATCH);
+        }
+        if type_needs_drop(module, elem, 0u32) && dc_is_field_projection(tape, v0) {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_DROP_BORROWED);
+        }
+        let val = if nominal_ref(recv_ty) {
+            let cr = coerce_method_receiver(tape, module, caller, receiver, base_ty);
+            if cr == 0u32 { return expression_error(u32_low(name)); }
+            cr
+        } else { receiver };
+        let daddr = dc_smart_data_addr(tape, module, val, base_ty);
+        if type_needs_drop(module, elem, 0u32) {
+            dc_mark_value_binding_moved(tape, v0);
+            let old_v = dc_emit_load_val(tape, module, caller, daddr, elem);
+            dc_emit_drop(tape, module, caller, old_v, elem);
+        }
+        dc_emit_store_val(tape, module, caller, daddr, v0, elem);
+        return u32_pair(1u32, u32_high(close));
+    }
+    if sf == SHAPE_SMART_BOX && feature_word(name, "into_inner") {
+        let close = scan_range(arg_start, limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        if nominal_ref(recv_ty) || dc_is_field_projection(tape, receiver) {
+            return expression_diagnostic(module, u32_low(name), u32_high(name), DIAG_DROP_BORROWED);
+        }
+        let elem_ty = smart_ptr_elem(module, base_ty);
+        if elem_ty == 0u32 { return expression_error(u32_low(name)); }
+        dc_mark_value_binding_moved(tape, receiver);
+        let uty = target_usize_type(module);
+        let raw_p = rebrand_value(tape, receiver, uty);
+        let inner = dc_emit_load_val(tape, module, caller, raw_p, elem_ty);
+        let sa = dc_type_size_align(module, elem_ty);
+        let esz = u32_low(sa);
+        let req_sz = if esz == 0u32 { 1u32 } else { esz };
+        let dargs: Array<U32> = [raw_p, constant_node(tape, uty, u64_from_u32(req_sz)), constant_node(tape, uty, u64_from_u32(u32_high(sa)))];
+        let _ = dc_call_rt(tape, module, caller, "rust_rt_dealloc", &dargs, TY_UNIT);
+        return u32_pair(inner, u32_high(close));
+    }
+    if sf != 0u32 && feature_word(name, "as_addr") {
+        let close = scan_range(arg_start, limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let val = if nominal_ref(recv_ty) {
+            let cr = coerce_method_receiver(tape, module, caller, receiver, base_ty);
+            if cr == 0u32 { return expression_error(u32_low(name)); }
+            cr
+        } else { receiver };
+        return u32_pair(dc_smart_data_addr(tape, module, val, base_ty), u32_high(close));
+    }
+    if (sf == SHAPE_SMART_RC || sf == SHAPE_SMART_ARC) && feature_word(name, "strong_count") {
+        let close = scan_range(arg_start, limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        let val = if nominal_ref(recv_ty) {
+            let cr = coerce_method_receiver(tape, module, caller, receiver, base_ty);
+            if cr == 0u32 { return expression_error(u32_low(name)); }
+            cr
+        } else { receiver };
+        return u32_pair(dc_smart_strong_count(tape, module, val, base_ty), u32_high(close));
+    }
+    if is_clone {
+        let close = scan_range(arg_start, limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        if !dc_type_is_cloneable(module, base_ty, 0u32) {
+            return expression_diagnostic(module, u32_low(name), u32_high(name), DIAG_NOT_CLONEABLE);
+        }
+        let val = if nominal_ref(recv_ty) {
+            let cr = coerce_method_receiver(tape, module, caller, receiver, base_ty);
+            if cr == 0u32 { return expression_error(u32_low(name)); }
+            cr
+        } else { receiver };
+        return u32_pair(dc_emit_clone(tape, module, caller, val, base_ty, 0u32), u32_high(close));
+    }
+    if is_drop {
+        let close = scan_range(arg_start, limit);
+        if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+        if nominal_ref(recv_ty) || dc_is_field_projection(tape, receiver) {
+            return expression_diagnostic(module, u32_low(name), u32_high(name), DIAG_DROP_BORROWED);
+        }
+        let u_recv = unalias_rebrand(tape, receiver);
+        if caller != 0u32 && find_impl_fn(module, IMPL_CLASS_DROP, base_ty) == caller &&
+            u_recv >= TAPE_FIRST_NODE && u_recv < tape.len() &&
+            (&tape.items[u_recv]).kind.raw() == OP_PARAM {
+            return expression_diagnostic(module, u32_low(name), u32_high(name), DIAG_USE_AFTER_DROP);
+        }
+        dc_mark_value_binding_moved(tape, receiver);
+        dc_emit_drop(tape, module, caller, receiver, base_ty);
+        return u32_pair(1u32, u32_high(close));
+    }
+    0u64
+}
+
+// Parse built-in free `drop(expr)` call in Dew.
+fn dc_builtin_drop_call(bounds: U64, nesting: U32, module: Words, caller: U32, tape: &InstructionTape) -> U64 {
+    returns(r => u32_high(r) == U32_MAX || u32_low(r) == 1u32)
+    let arg_start = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let a0 = expression(u32_pair(arg_start, limit), pack_expression_mode(module, 1u32, 0u32), (nesting + 1u32) | EXPR_SOFT, module, caller, tape);
+    if u32_high(a0) == U32_MAX { return a0; }
+    let v0 = u32_low(a0);
+    var close = scan_range(u32_high(a0), limit);
+    if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+    if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+    if v0 > 1u32 && v0 < tape.len() {
+        let vty = (&tape.items[v0]).item_type.raw();
+        if nominal_ref(vty) && type_needs_drop(module, impl_unwrap_ref(vty), 0u32) {
+            return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_DROP_BORROWED);
+        }
+        if type_needs_drop(module, vty, 0u32) {
+            if dc_is_field_projection(tape, v0) {
+                return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_DROP_BORROWED);
+            }
+            let u_v0 = unalias_rebrand(tape, v0);
+            if caller != 0u32 && find_impl_fn(module, IMPL_CLASS_DROP, vty) == caller &&
+                u_v0 >= TAPE_FIRST_NODE && u_v0 < tape.len() &&
+                (&tape.items[u_v0]).kind.raw() == OP_PARAM {
+                return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_USE_AFTER_DROP);
+            }
+            dc_mark_value_binding_moved(tape, v0);
+            dc_emit_drop(tape, module, caller, v0, vty);
+        }
+    }
+    u32_pair(1u32, u32_high(close))
+}
+
+// Snapshot `(binding, moved_bit)` for all active drop-owned bindings in `tape.scope`.
+// Fast-paths in O(1) when the module uses neither `#impl(drop)` nor smart pointers.
+fn dc_snapshot_moved(tape: &InstructionTape, module: Words, out: &Array<U32>) -> Unit {
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return; }
+    if (module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return;
+    }
+    let n_nodes = tape.len();
+    var b = tape.scope.raw();
+    var steps = 0u32;
+    while b >= TAPE_FIRST_NODE && b < n_nodes && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if (&tape.items[b]).kind.raw() == OP_BINDING {
+            let w5 = (&tape.items[b]).prop_5;
+            if (w5 & BIND_TRACK_DROP_OWNED) != 0u32 {
+                out.push(b);
+                out.push(w5 & BIND_TRACK_MOVED);
+            }
+        }
+        b = (&tape.items[b]).prop_4;
+        steps = steps + 1u32;
+    }
+}
+
+// Restore `BIND_TRACK_MOVED` bits from a snapshot created by `dc_snapshot_moved`.
+fn dc_restore_moved(tape: &InstructionTape, snap: Words) -> Unit {
+    let n = snap.length;
+    let n_nodes = tape.len();
+    var i = 0u32;
+    while i < n && n - i >= 2u32 {
+        invariant i <= n
+        decreases n - i
+        let b = snap[i];
+        let mv = snap[i + 1u32];
+        if b >= TAPE_FIRST_NODE && b < n_nodes && (&tape.items[b]).kind.raw() == OP_BINDING {
+            (&tape.items[b]).prop_5 = ((&tape.items[b]).prop_5 & (U32_MAX ^ BIND_TRACK_MOVED)) | mv;
+        }
+        i = i + 2u32;
+    }
+}
+
+// Merge `BIND_TRACK_MOVED` states from two arms of an `if`/`else` (`yes_snap` vs current `no` state).
+// Returns false and records `DIAG_USE_AFTER_DROP` if an outer drop-owned binding was moved on only one live arm.
+fn dc_merge_moved(
+    tape: &InstructionTape,
+    module: Words,
+    yes_snap: Words,
+    live_flags: U32,
+    diag_pos: U32
+) -> Bool {
+    let yes_live = (live_flags & 1u32) != 0u32;
+    let no_live = (live_flags & 2u32) != 0u32;
+    let n = yes_snap.length;
+    if n == 0u32 || (!yes_live && !no_live) { return true; }
+    if yes_live && !no_live {
+        dc_restore_moved(tape, yes_snap);
+        return true;
+    }
+    if !yes_live && no_live {
+        return true;
+    }
+    let n_nodes = tape.len();
+    var i = 0u32;
+    while i < n && n - i >= 2u32 {
+        invariant i <= n
+        decreases n - i
+        let b = yes_snap[i];
+        let yes_mv = yes_snap[i + 1u32];
+        if b >= TAPE_FIRST_NODE && b < n_nodes && (&tape.items[b]).kind.raw() == OP_BINDING {
+            let no_mv = (&tape.items[b]).prop_5 & BIND_TRACK_MOVED;
+            if yes_mv != no_mv {
+                record_diagnostic(module, DIAG_USE_AFTER_DROP, diag_pos);
+                return false;
+            }
+        }
+        i = i + 2u32;
+    }
+    true
+}
+
+// Record outer-scope bindings moved on a `break`/`continue` edge so enclosing branch restores cannot erase them.
+fn dc_record_loop_escape_moves(tape: &InstructionTape, loop_ctx: U32) -> Unit {
+    let n_nodes = tape.len();
+    var b = tape.scope.raw();
+    var steps = 0u32;
+    while b >= TAPE_FIRST_NODE && b < n_nodes && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if b <= loop_ctx && (&tape.items[b]).kind.raw() == OP_BINDING {
+            let w5 = (&tape.items[b]).prop_5;
+            if (w5 & BIND_TRACK_DROP_OWNED) != 0u32 && (w5 & BIND_TRACK_MOVED) != 0u32 {
+                (&tape.items[b]).prop_5 = w5 | BIND_TRACK_LOOP_MOVED;
+            }
+        }
+        b = (&tape.items[b]).prop_4;
+        steps = steps + 1u32;
+    }
+}
+
+// Check that a pattern guard did not move any outer drop-owned binding.
+fn dc_guard_unchanged_moves(tape: &InstructionTape, pre_snap: Words) -> Bool {
+    let n = pre_snap.length;
+    if n == 0u32 { return true; }
+    let n_nodes = tape.len();
+    var i = 0u32;
+    while i < n && n - i >= 2u32 {
+        invariant i <= n
+        decreases n - i
+        let b = pre_snap[i];
+        let was_mv = pre_snap[i + 1u32];
+        if was_mv == 0u32 && b >= TAPE_FIRST_NODE && b < n_nodes && (&tape.items[b]).kind.raw() == OP_BINDING {
+            if ((&tape.items[b]).prop_5 & BIND_TRACK_MOVED) != 0u32 { return false; }
+        }
+        i = i + 2u32;
+    }
+    true
+}
+
+// Verify that a `while` loop body did not move/drop any outer drop-owned binding
+// (since a loop may execute 0 or >=2 times).
+fn dc_check_loop_outer_moves(tape: &InstructionTape, module: Words, entry_snap: Words, diag_pos: U32) -> Bool {
+    let n = entry_snap.length;
+    if n == 0u32 { return true; }
+    let n_nodes = tape.len();
+    var ok = true;
+    var i = 0u32;
+    while i < n && n - i >= 2u32 {
+        invariant i <= n
+        decreases n - i
+        let b = entry_snap[i];
+        let was_mv = entry_snap[i + 1u32];
+        if b >= TAPE_FIRST_NODE && b < n_nodes && (&tape.items[b]).kind.raw() == OP_BINDING {
+            let w5 = (&tape.items[b]).prop_5;
+            if was_mv == 0u32 && (w5 & (BIND_TRACK_MOVED | BIND_TRACK_LOOP_MOVED)) != 0u32 {
+                if ok { record_diagnostic(module, DIAG_USE_AFTER_DROP, diag_pos); }
+                ok = false;
+            }
+            if (w5 & BIND_TRACK_LOOP_MOVED) != 0u32 {
+                (&tape.items[b]).prop_5 = w5 & (U32_MAX ^ BIND_TRACK_LOOP_MOVED);
+            }
+        }
+        i = i + 2u32;
+    }
+    ok
+}
+
+// Emit LIFO drops for all live unmoved drop-owned bindings in `tape.scope`
+// down to `stop_scope` and strictly above `loop_ctx` (excluding optional `skip_val`).
+// When `mark_moved` is true (normal block exit), marks dropped bindings moved.
+fn dc_emit_scope_drops(
+    tape: &InstructionTape,
+    module: Words,
+    caller: U32,
+    stop_loop: U64,
+    skip_flags: U32
+) -> Unit {
+    let info = module_info(module);
+    if info >= module.length || module.length - info < MOD_INFO_TOTAL_WORDS { return; }
+    if (module[info + MOD_INFO_IMPL_ANY_MASK] & IMPL_CLASS_DROP) == 0u32 &&
+        module[info + MOD_INFO_SMART_PTR_HEAD] == 0u32 {
+        return;
+    }
+    let stop_scope = u32_low(stop_loop);
+    let loop_ctx = u32_high(stop_loop);
+    let mark_moved = (skip_flags & U32_SIGN_BIT) != 0u32;
+    let skip_val = skip_flags & U32_LOW31_MASK;
+    let n_nodes = tape.len();
+    let skip_u = if skip_val > 1u32 && skip_val < n_nodes { unalias_rebrand(tape, skip_val) } else { skip_val };
+    var b = tape.scope.raw();
+    var steps = 0u32;
+    while b != stop_scope && b > loop_ctx && b >= TAPE_FIRST_NODE && b < n_nodes && steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        if (&tape.items[b]).kind.raw() == OP_BINDING {
+            let w5 = (&tape.items[b]).prop_5;
+            if (w5 & BIND_TRACK_DROP_OWNED) != 0u32 && (w5 & BIND_TRACK_MOVED) == 0u32 {
+                let cur_val = (&tape.items[b]).prop_3;
+                let bflags = (&tape.items[b]).prop_6;
+                let is_mem_var = (bflags & (1073741824u32 | 268435456u32)) == (1073741824u32 | 268435456u32);
+                if cur_val > 1u32 && cur_val < tape.len() {
+                    let cur_u = unalias_rebrand(tape, cur_val);
+                    let skip_is_mem_load_cur = is_mem_var && (&tape.items[cur_val]).kind.raw() == OP_STACK_ALLOCA &&
+                        skip_u > 1u32 && skip_u < n_nodes && (&tape.items[skip_u]).kind.raw() == OP_MEM_LOAD &&
+                        unalias_rebrand(tape, (&tape.items[skip_u]).prop_1) == cur_u;
+                    if cur_val == skip_val || (skip_u > 1u32 && cur_u == skip_u) || skip_is_mem_load_cur {
+                        if mark_moved { (&tape.items[b]).prop_5 = w5 | BIND_TRACK_MOVED; }
+                    } else if is_mem_var && (&tape.items[cur_val]).kind.raw() == OP_STACK_ALLOCA {
+                        let desc = (&tape.items[cur_val]).prop_1;
+                        if desc < module.length && module.length - desc > ALLOCA_PROMOTED_TY {
+                            let mty = module[desc + ALLOCA_PROMOTED_TY];
+                            if type_needs_drop(module, mty, 0u32) {
+                                if mark_moved { (&tape.items[b]).prop_5 = w5 | BIND_TRACK_MOVED; }
+                                let ld_m = dc_emit_load_val(tape, module, caller, cur_val, mty);
+                                dc_emit_drop(tape, module, caller, ld_m, mty);
+                            }
+                        }
+                    } else {
+                        let bty = (&tape.items[cur_val]).item_type.raw();
+                        if type_needs_drop(module, bty, 0u32) {
+                            if mark_moved { (&tape.items[b]).prop_5 = w5 | BIND_TRACK_MOVED; }
+                            dc_emit_drop(tape, module, caller, cur_val, bty);
+                        }
+                    }
+                }
+            }
+        }
+        b = (&tape.items[b]).prop_4;
+        steps = steps + 1u32;
+    }
+}
