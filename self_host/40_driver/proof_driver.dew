@@ -17657,8 +17657,14 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool, out
     let pside_contracts: Array<U32> = [];
     let ret_is_unit = module[fn_row + MOD_FN_RETURN_TYPE] == TY_UNIT;
     let inv_dec_only_lite = is_prove_only_lite && !is_spec && !is_unit && !fn_has_kcore_ob;
-    let skip_all_kcore = inv_dec_only_lite && ret_is_unit;
-    let want_opt_facts = !is_spec && !is_unit && (!is_prove_only_lite || !ret_is_unit) && pdrv_tape_has_opt_target(&tape);
+    let ret_mask: Array<U32> = [];
+    let ret_slice_mode = if inv_dec_only_lite && !ret_is_unit {
+        pdrv_build_ret_slice(&tape, tail_ret, &ret_mask)
+    } else {
+        0u32
+    };
+    let skip_all_kcore = inv_dec_only_lite && (ret_is_unit || ret_slice_mode == 0u32);
+    let want_opt_facts = !has_ps && !is_spec && !is_unit && (!is_prove_only_lite || !ret_is_unit) && pdrv_tape_has_opt_target(&tape);
     let raw_single_ret = if !skip_all_kcore && (has_ps || want_opt_facts) && !is_spec { pchk_find_single_ret(&tape) } else { 0u32 };
     let single_ret = if raw_single_ret != 0u32 && !pbridge_has_tail_fallthrough(&tape, tail_ret) &&
         (tail_ret == 0u32 || tail_ret == raw_single_ret) { raw_single_ret } else { 0u32 };
@@ -17689,12 +17695,6 @@ local fn pdrv_verify_function_core(module: Words, fn_row: U32, silent: Bool, out
                 row_sfid[0] = (fact_cap << 1u32) | 1u32;
                 pdrv_emit_kcore_param_pre_one(&tape, &pside, &abs_buf, &fact_table, &ptape, &row_sfid);
             }
-            let ret_mask: Array<U32> = [];
-            let ret_slice_mode = if inv_dec_only_lite {
-                pdrv_build_ret_slice(&tape, tail_ret, &ret_mask)
-            } else {
-                0u32
-            };
             if !inv_dec_only_lite || ret_slice_mode != 0u32 {
                 let kc_tape_out = PdrvKcoreTapeOut::{
                     fact_table: &fact_table; ptape: &ptape;
@@ -19302,6 +19302,18 @@ local fn pdrv_run_units_parallel(module: Words, units: Words) -> U32 {
     let n_units = units.length;
     let max_workers = par_emit_workers();
     if n_units < 2u32 || max_workers <= 1u32 || time_passes_detail(module) { return U32_MAX; }
+    if n_units < 4u32 {
+        var total_w = 0u32;
+        var wi_chk = 0u32;
+        while wi_chk < n_units {
+            invariant wi_chk <= n_units
+            decreases n_units - wi_chk
+            let uw = pdrv_unit_weight(module, units[wi_chk]);
+            if total_w <= U32_MAX - uw { total_w = total_w + uw; } else { total_w = U32_MAX; }
+            wi_chk = wi_chk + 1u32;
+        }
+        if total_w < 240u32 { return U32_MAX; }
+    }
     var nw = max_workers;
     if n_units < nw { nw = n_units; }
     let order: Array<U32> = [];
@@ -19795,7 +19807,7 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
 
     // Pass 1: Build O(1) lookup set of functions that have `POB_REQUIRES`, `POB_SPEC_FN`, or
     // `POB_PROOF_UNIT`, and reject any such function whose address is taken (including static relocations!).
-    var req_cap = 64u32;
+    var req_cap = 16u32;
     while req_cap < (all_fns.length << 2) { req_cap = req_cap << 1; }
     let req_keys: Array<U32> = [];
     let req_vals: Array<U32> = [];
@@ -19900,7 +19912,61 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
     // `pdrv_run_units_parallel` at the end.
     let n_work = work.length;
     let n_units = units.length;
+    // Ultra-fast single-routine path: skip allocating the 25-array Kahn + Tarjan SCC scheduler
+    // when there is only 1 non-unit work function (zero proof-unit cycles possible) or 1 leaf proof unit
+    // with zero outgoing call edges.
+    if n_work == 1u32 && n_units == 0u32 {
+        let st1 = pdrv_verify_function(module, work[0]);
+        if st1 != 0u32 { emit_proof_report_json(module); }
+        return st1;
+    }
+    if n_work >= 2u32 && n_work <= 8u32 && n_units == 0u32 {
+        var has_inter_edge = false;
+        let sm_edges: Array<U32> = [];
+        var si = 0u32;
+        while si < n_work && !has_inter_edge {
+            invariant si <= n_work
+            decreases n_work - si
+            let fn_r = work[si];
+            pdrv_collect_lemma_call_edges(module, fn_r, &sm_edges);
+            var ei = 0u32;
+            while ei < sm_edges.length && !has_inter_edge {
+                let cal = sm_edges[ei];
+                if cal != fn_r {
+                    var sj = 0u32;
+                    while sj < n_work {
+                        invariant sj <= n_work
+                        decreases n_work - sj
+                        if work[sj] == cal {
+                            has_inter_edge = true;
+                            break;
+                        }
+                        sj = sj + 1u32;
+                    }
+                }
+                ei = ei + 1u32;
+            }
+            si = si + 1u32;
+        }
+        if !has_inter_edge {
+            let st_s = pdrv_run_units_serial(module, &work);
+            if st_s != 0u32 { emit_proof_report_json(module); }
+            return st_s;
+        }
+    }
+    if n_work == 0u32 && n_units == 1u32 {
+        let u0 = units[0];
+        let u0_edges: Array<U32> = [];
+        pdrv_collect_lemma_call_edges(module, u0, &u0_edges);
+        if u0_edges.length == 0u32 {
+            let st1 = pdrv_verify_function(module, u0);
+            if st1 != 0u32 { emit_proof_report_json(module); }
+            return st1;
+        }
+    }
     let leaf_units: Array<U32> = [];
+    var leaf_next = 0u32;
+    let par_max_w = par_emit_workers();
     if n_work + n_units != 0u32 {
         scratch {
         let all_nodes: Array<U32> = [];
@@ -20287,6 +20353,17 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
                 }
             }
             if wave_idx.length == 0u32 { break; }
+            // Backfill idle worker slots in small DAG waves with independent `leaf_units` (zero DAG edges).
+            if par_max_w > 1u32 && wave_fns.length != 0u32 && wave_fns.length < par_max_w && leaf_next < leaf_units.length {
+                var slack = par_max_w - wave_fns.length;
+                while slack > 0u32 && leaf_next < leaf_units.length {
+                    invariant slack <= par_max_w
+                    decreases slack
+                    wave_fns.push(leaf_units[leaf_next]);
+                    leaf_next = leaf_next + 1u32;
+                    slack = slack - 1u32;
+                }
+            }
             if wave_fns.length != 0u32 {
                 let wst = pdrv_run_units_parallel(module, &wave_fns);
                 if wst == U32_MAX {
@@ -20331,12 +20408,23 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
         }
     }
 
-    let par_st = pdrv_run_units_parallel(module, &leaf_units);
+    let rem_leaves: Array<U32> = [];
+    var li_rem = leaf_next;
+    let n_leaves_tot = leaf_units.length;
+    if li_rem <= n_leaves_tot {
+        while li_rem < n_leaves_tot {
+            invariant li_rem <= n_leaves_tot
+            decreases n_leaves_tot - li_rem
+            rem_leaves.push(leaf_units[li_rem]);
+            li_rem = li_rem + 1u32;
+        }
+    }
+    let par_st = pdrv_run_units_parallel(module, &rem_leaves);
     if par_st != U32_MAX {
         if par_st != 0u32 { emit_proof_report_json(module); }
         return par_st;
     }
-    let ser_st = pdrv_run_units_serial(module, &leaf_units);
+    let ser_st = pdrv_run_units_serial(module, &rem_leaves);
     if ser_st != 0u32 { emit_proof_report_json(module); }
     ser_st
 }

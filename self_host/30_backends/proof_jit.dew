@@ -913,6 +913,179 @@ local fn pjit_mini_uses_param(pside: Words, rec: U32, ord: U32) -> Bool {
     false
 }
 
+// If the host tape prefix `[TAPE_FIRST_NODE .. anchor)` has zero effects/branches/calls/traps
+// and contains at most one `OP_PARAM 0` / `OP_PARAM_U8 0` row, return `u32_pair(p0_row, p0_ty)`;
+// otherwise return `0u64`.
+local fn pjit_host_param0_only(tape: &InstructionTape, anchor: U32) -> U64 {
+    let tlen = tape.len();
+    let lim = if anchor < tlen { anchor } else { tlen };
+    if lim < TAPE_FIRST_NODE { return 0u64; }
+    var p0_row = 0u32;
+    var p0_ty = 0u32;
+    var r = TAPE_FIRST_NODE;
+    while r < lim {
+        invariant r <= lim
+        decreases lim - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            if (&tape.items[r]).prop_1 != 0u32 { return 0u64; }
+            if p0_row != 0u32 { return 0u64; }
+            p0_row = r;
+            p0_ty = (&tape.items[r]).item_type.raw();
+        } else if op == OP_BLOCK || op == OP_CONST || op == OP_BINDING || op == OP_TOMBSTONE ||
+            op == OP_DEBUG || op == OP_PLANNER_BARRIER || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
+            op == OP_PROOF_BEGIN {
+            // Pure metadata / constant before anchor
+        } else {
+            return 0u64;
+        }
+        r = r + 1u32;
+    }
+    if p0_row == 0u32 || p0_row > 1024u32 { return 0u64; }
+    u32_pair(p0_row, p0_ty)
+}
+
+// Returns true if every raw host-tape SSA row referenced by mini-tape `rec` equals `allow_row`.
+local fn pjit_mini_host_rows_only(pside: Words, rec: U32, allow_row: U32) -> Bool {
+    let c0 = pside[rec + 4];
+    if pjit_is_raw_host_opnd(c0) && c0 != allow_row { return false; }
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    var off = 0u32;
+    while off <= mlen {
+        invariant off <= mlen
+        decreases mlen - off
+        if mlen - off < TAPE_STRIDE { break; }
+        let op = pside[mbase + off];
+        let a = pside[mbase + off + 1];
+        let b = pside[mbase + off + 2];
+        let c = pside[mbase + off + 3];
+        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_PHI ||
+            op == OP_EDGE || op == OP_CALL || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
+            op == OP_PLANNER_BARRIER || op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED ||
+            op == OP_OBJECT_FIELD_SLOT || op == OP_TAG_FACT ||
+            op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK ||
+            op == OP_SCRATCH_RESTORE || op == OP_TRAP {
+            // No raw host value operand in a/b/c
+        } else if op == OP_ARG_LINK || op == OP_EDGE_MOVE || op == OP_BRANCH ||
+            op == OP_GUARD_TRUE || op == OP_GUARD_ZERO || op == OP_GUARD_NULL ||
+            op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD || op == OP_OBJECT_COPY ||
+            op == OP_I32_EQZ || op == OP_I64_EQZ || op == OP_ALIAS || op == OP_REBRAND ||
+            op == OP_BOOL_PROOF ||
+            op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S ||
+            op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_I32_WRAP_I64 ||
+            op == OP_I32_REINTERPRET_F32 || op == OP_F32_REINTERPRET_I32 ||
+            op == OP_I64_REINTERPRET_F64 || op == OP_F64_REINTERPRET_I64 ||
+            op == OP_F32_NEG || op == OP_F64_NEG || op == OP_F32_ABS || op == OP_F64_ABS ||
+            (op >= OP_F32_CONVERT_I32_S && op <= OP_F64_PROMOTE_F32) ||
+            op == OP_PROOF_BEGIN {
+            if pjit_is_raw_host_opnd(a) && a != allow_row { return false; }
+        } else if op == OP_SELECT {
+            if (pjit_is_raw_host_opnd(a) && a != allow_row) ||
+                (pjit_is_raw_host_opnd(b) && b != allow_row) ||
+                (pjit_is_raw_host_opnd(c) && c != allow_row) { return false; }
+        } else {
+            if (pjit_is_raw_host_opnd(a) && a != allow_row) ||
+                (pjit_is_raw_host_opnd(b) && b != allow_row) { return false; }
+        }
+        off = off + TAPE_STRIDE;
+    }
+    true
+}
+
+// Returns true if a 1-arg `POB_REQUIRES` mini-tape is a pure unsigned range bound on `param 0`
+// (`param0 <= C`, `param0 < C`, `param0 >= C`, `param0 > C`) that holds identically for every `x` in `[lo0..hi0]`.
+local fn pjit_req_always_true_1d(pside: Words, rec: U32, lo0: U32, hi0: U32, p0_host: U64) -> Bool {
+    if rec > pside.length || pside.length - rec < PSIDE_REC_STRIDE { return false; }
+    var cond = pside[rec + 4];
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if (cond & PSIDE_LOCAL_TAG) == 0u32 || mlen == 0u32 || mbase > pside.length || pside.length - mbase < mlen {
+        return false;
+    }
+    // Ensure the entire requires mini-tape has zero side effects / traps / branches / calls.
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_DEBUG &&
+            op != OP_BINDING && op != OP_BLOCK && op != OP_TOMBSTONE &&
+            op != OP_ALIAS && op != OP_REBRAND && op != OP_BOOL_PROOF &&
+            op != OP_I32_LE_U && op != OP_I32_LT_U && op != OP_I32_GE_U && op != OP_I32_GT_U &&
+            op != OP_I64_LE_U && op != OP_I64_LT_U && op != OP_I64_GE_U && op != OP_I64_GT_U {
+            return false;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    var unwrap_k = 0u32;
+    while unwrap_k < 4u32 && (cond & PSIDE_LOCAL_TAG) != 0u32 {
+        invariant unwrap_k <= 4u32
+        decreases 4u32 - unwrap_k
+        let uo = cond & PSIDE_VAL_MASK;
+        if uo + TAPE_STRIDE > mlen { return false; }
+        let uop = pside[mbase + uo];
+        if uop == OP_ALIAS || uop == OP_REBRAND || uop == OP_BOOL_PROOF {
+            cond = pside[mbase + uo + 1];
+            unwrap_k = unwrap_k + 1u32;
+        } else {
+            break;
+        }
+    }
+    if (cond & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let coff = cond & PSIDE_VAL_MASK;
+    if coff + TAPE_STRIDE > mlen { return false; }
+    let cop = pside[mbase + coff];
+    var ca = pside[mbase + coff + 1];
+    var cb = pside[mbase + coff + 2];
+    if cop != OP_I32_LE_U && cop != OP_I32_LT_U && cop != OP_I32_GE_U && cop != OP_I32_GT_U &&
+        cop != OP_I64_LE_U && cop != OP_I64_LT_U && cop != OP_I64_GE_U && cop != OP_I64_GT_U {
+        return false;
+    }
+    unwrap_k = 0u32;
+    while unwrap_k < 4u32 && (ca & PSIDE_LOCAL_TAG) != 0u32 {
+        invariant unwrap_k <= 4u32
+        decreases 4u32 - unwrap_k
+        let uo = ca & PSIDE_VAL_MASK;
+        if uo + TAPE_STRIDE > mlen { break; }
+        let uop = pside[mbase + uo];
+        if uop == OP_ALIAS || uop == OP_REBRAND || uop == OP_BOOL_PROOF {
+            ca = pside[mbase + uo + 1];
+            unwrap_k = unwrap_k + 1u32;
+        } else {
+            break;
+        }
+    }
+    let p0_row = u32_low(p0_host);
+    let p0_ty = u32_high(p0_host);
+    let p0_unsigned = p0_ty == TY_U32 || p0_ty == TY_U64 || p0_ty == TY_U16 || p0_ty == TY_U8;
+    // Check `param0 <op> const_c`
+    var a_is_p0 = ca == (PSIDE_PARAM_TAG | 0u32) || (p0_row >= TAPE_FIRST_NODE && p0_unsigned && ca == p0_row);
+    if !a_is_p0 && (ca & PSIDE_LOCAL_TAG) != 0u32 {
+        let ao = ca & PSIDE_VAL_MASK;
+        if ao + TAPE_STRIDE <= mlen {
+            let aop = pside[mbase + ao];
+            let aty = pside[mbase + ao + 6];
+            if (aop == OP_PARAM || aop == OP_PARAM_U8) && pside[mbase + ao + 1] == 0u32 &&
+                (aty == TY_U32 || aty == TY_U64 || aty == TY_U16 || aty == TY_U8) {
+                a_is_p0 = true;
+            }
+        }
+    }
+    if !a_is_p0 || (cb & PSIDE_LOCAL_TAG) == 0u32 { return false; }
+    let bo = cb & PSIDE_VAL_MASK;
+    if bo + TAPE_STRIDE > mlen || pside[mbase + bo] != OP_CONST { return false; }
+    let cv = u32_pair(pside[mbase + bo + 1], pside[mbase + bo + 2]);
+    let lo64 = u32_pair(lo0, 0u32);
+    let hi64 = u32_pair(hi0, 0u32);
+    if cop == OP_I32_LE_U || cop == OP_I64_LE_U { return hi64 <= cv; }
+    if cop == OP_I32_LT_U || cop == OP_I64_LT_U { return hi64 < cv; }
+    if cop == OP_I32_GE_U || cop == OP_I64_GE_U { return lo64 >= cv; }
+    if cop == OP_I32_GT_U || cop == OP_I64_GT_U { return lo64 > cv; }
+    false
+}
+
 // Check all `POB_REQUIRES` predicates on candidate `pvals`.
 // Returns PEVAL_OK if every requires holds, PEVAL_TRAP if any requires evaluates cleanly to false
 // (skip tuple), or PEVAL_UNSUPPORTED if a requires traps/hits fuel/cannot be decided (fail-closed!).
@@ -1054,11 +1227,40 @@ fn pjit_sweep_bounded_domain_env(
         let lo0 = param_bounds[0];
         let hi0 = param_bounds[1];
         if hi0 < lo0 || (hi0 - lo0) >= budget { return PVERDICT_UNDECIDED; }
+        // Filter out range-bound `requires` that are provably always true on `[lo0..hi0]`.
+        let p0_host = pjit_host_param0_only(tape, anchor);
+        let active_reqs: Array<U32> = [];
+        let n_reqs = req_recs.length;
+        var rfi = 0u32;
+        while rfi < n_reqs {
+            invariant rfi <= n_reqs
+            decreases n_reqs - rfi
+            let rrec = req_recs[rfi];
+            if !pjit_req_always_true_1d(pside, rrec, lo0, hi0, p0_host) {
+                active_reqs.push(rrec);
+            }
+            rfi = rfi + 1u32;
+        }
+        let host_ok_1d = !uses_host || (p0_host != 0u64 && pjit_mini_host_rows_only(pside, rec, u32_low(p0_host)));
+        if host_ok_1d && active_reqs.length == 0u32 {
+            let sw_cfg = PevalSweep1dCfg::{
+                rec: rec;
+                budget: budget;
+                lo0: lo0;
+                hi0: hi0;
+                p0_row: if uses_host { u32_low(p0_host) } else { 0u32 };
+                p0_ty: if uses_host { u32_high(p0_host) } else { 0u32 };
+            };
+            let fast_v = peval_sweep_1d_pure_scalar(module, pside, sw_cfg, env, out_cex);
+            if fast_v <= PVERDICT_REFUTED {
+                return fast_v;
+            }
+        }
         var checked = 0u32;
         var x = lo0;
         while x <= hi0 {
             pvals[0] = x; pvals[1] = 0;
-            let rq = pjit_check_requires_env(module, pside, &req_recs, &pvals, env);
+            let rq = pjit_check_requires_env(module, pside, &active_reqs, &pvals, env);
             if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
             if rq == PEVAL_OK {
                 checked = checked + 1;

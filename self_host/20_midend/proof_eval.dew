@@ -90,12 +90,33 @@ local const PEVAL_HEAP_SLOT_MASK: U32 = 0xFFFFu32
 local const PEVAL_HEAP_UNINIT: U32 = 0x100u32
 
 fn peval_heap_reset(c_meta: Words) -> Unit {
+    if c_meta.length >= PEVAL_HEAP_DATA_BASE && c_meta[1] == PEVAL_HEAP_MAGIC {
+        let raw_objs = c_meta[2];
+        if raw_objs == 0u32 && c_meta[3] == 0u32 && c_meta[PEVAL_HEAP_ALLOC_CNT] == 0u32 {
+            prove raw_objs == 0u32
+            if c_meta.length > PEVAL_HEAP_DATA_BASE {
+                c_meta.truncate(PEVAL_HEAP_DATA_BASE);
+            }
+            return;
+        }
+        let n_objs = if raw_objs > PEVAL_HEAP_MAX_OBJS { PEVAL_HEAP_MAX_OBJS } else { raw_objs };
+        let d_end = PEVAL_HEAP_HDR + n_objs * PEVAL_HEAP_DESC_STRIDE;
+        var di = PEVAL_HEAP_HDR;
+        while di < d_end {
+            invariant di <= d_end
+            decreases d_end - di
+            c_meta[di] = 0u32;
+            di = di + 1u32;
+        }
+        c_meta[2] = 0u32;
+        c_meta[3] = 0u32;
+        c_meta[PEVAL_HEAP_ALLOC_CNT] = 0u32;
+        if c_meta.length > PEVAL_HEAP_DATA_BASE {
+            c_meta.truncate(PEVAL_HEAP_DATA_BASE);
+        }
+        return;
+    }
     let saved_cnt = if c_meta.length != 0u32 { c_meta[0] } else { 0u32 };
-    let saved_mask = if c_meta.length >= PEVAL_HEAP_DATA_BASE && c_meta[1] == PEVAL_HEAP_MAGIC {
-        c_meta[PEVAL_HEAP_FAIL_MASK]
-    } else {
-        0u32
-    };
     c_meta.truncate(0u32);
     var zi = 0u32;
     while zi < PEVAL_HEAP_DATA_BASE {
@@ -108,7 +129,7 @@ fn peval_heap_reset(c_meta: Words) -> Unit {
     c_meta[1] = PEVAL_HEAP_MAGIC;
     c_meta[2] = 0u32;
     c_meta[3] = 0u32;
-    c_meta[PEVAL_HEAP_FAIL_MASK] = saved_mask;
+    c_meta[PEVAL_HEAP_FAIL_MASK] = 0u32;
     c_meta[PEVAL_HEAP_ALLOC_CNT] = 0u32;
     prove c_meta[1] == PEVAL_HEAP_MAGIC && c_meta[2] == 0u32 && c_meta[3] == 0u32 && c_meta[PEVAL_HEAP_ALLOC_CNT] == 0u32
 }
@@ -474,6 +495,211 @@ struct PevalEnv {
     staged_hi: Words;
 }
 
+local const PEVAL_CACHE_STRAIGHT_BIT: U32 = 0x8000_0000u32
+local const PEVAL_CACHE_RET_MASK: U32 = 0x7FFF_FFFFu32
+
+local fn peval_is_fast_i32_op(op: U32) -> Bool {
+    returns(r => !r || (op >= OP_I32_EQ && op <= OP_I32_SHR_U))
+    op == OP_I32_OR || op == OP_I32_AND || op == OP_I32_XOR ||
+        op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_SHL || op == OP_I32_SHR_U ||
+        op == OP_I32_EQ || op == OP_I32_NE || op == OP_I32_LT_U || op == OP_I32_LE_U ||
+        op == OP_I32_GT_U || op == OP_I32_GE_U
+}
+
+local fn peval_fast_i32_binop(op: U32, av: U32, bv: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    if op == OP_I32_OR { return av | bv; }
+    if op == OP_I32_AND { return av & bv; }
+    if op == OP_I32_XOR { return av ^ bv; }
+    if op == OP_I32_ADD { return av + bv; }
+    if op == OP_I32_SUB { return av - bv; }
+    if op == OP_I32_SHL { return av << (bv & 31u32); }
+    if op == OP_I32_SHR_U { return av >> (bv & 31u32); }
+    if op == OP_I32_EQ { return if av == bv { 1u32 } else { 0u32 }; }
+    if op == OP_I32_NE { return if av != bv { 1u32 } else { 0u32 }; }
+    if op == OP_I32_LT_U { return if av < bv { 1u32 } else { 0u32 }; }
+    if op == OP_I32_LE_U { return if av <= bv { 1u32 } else { 0u32 }; }
+    if op == OP_I32_GT_U { return if av > bv { 1u32 } else { 0u32 }; }
+    if av >= bv { 1u32 } else { 0u32 }
+}
+
+local fn peval_is_straight_binop(op: U32) -> Bool {
+    returns(r => !r || (op >= OP_SCALAR_BIN_FIRST && op <= OP_I64_SHR_U_LAST))
+    op >= OP_SCALAR_BIN_FIRST && op <= OP_I64_SHR_U_LAST &&
+        (op < OP_FP_EFFECT_FIRST || op > OP_FP_CMP_LAST)
+}
+
+local fn peval_tape_is_straight_scalar(pool: &Array<TapeItem>, tbase: U32, tlen: U32) -> Bool {
+    if tlen < TAPE_FIRST_NODE || tbase > pool.length || pool.length - tbase < tlen {
+        return false;
+    }
+    var r = TAPE_FIRST_NODE;
+    while r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        let op = (&pool[tbase + r]).kind.raw();
+        let a = (&pool[tbase + r]).prop_1;
+        let b = (&pool[tbase + r]).prop_2;
+        let c = (&pool[tbase + r]).prop_3;
+        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 ||
+            op == OP_BLOCK || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
+            op == OP_PLANNER_BARRIER || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
+            // Straight-line metadata / constant / parameter
+        } else if op == OP_RETURN {
+            if a != 0u32 && (a < TAPE_FIRST_NODE || a >= r) { return false; }
+        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF || peval_is_unary_scalar_op(op) {
+            if a < TAPE_FIRST_NODE || a >= r { return false; }
+        } else if op == OP_SELECT {
+            if a < TAPE_FIRST_NODE || a >= r || b < TAPE_FIRST_NODE || b >= r || c < TAPE_FIRST_NODE || c >= r {
+                return false;
+            }
+        } else if op == OP_U32_PAIR || op == OP_U8_SHR_IMM || peval_is_straight_binop(op) {
+            if a < TAPE_FIRST_NODE || a >= r || b < TAPE_FIRST_NODE || b >= r { return false; }
+        } else {
+            return false;
+        }
+        r = r + 1u32;
+    }
+    true
+}
+
+local fn peval_exec_straight_scalar(
+    tape_pool: &Array<TapeItem>,
+    tb_len: U64,
+    ret_fuel: U64,
+    arg_vals: Words,
+    val_pool: Words,
+    out_res: Words
+) -> Unit {
+    let tbase = u32_low(tb_len);
+    let tlen = u32_high(tb_len);
+    let ret_row = u32_low(ret_fuel);
+    let fuel = u32_high(ret_fuel);
+    if tlen < TAPE_FIRST_NODE {
+        out_res[0] = PEVAL_OK;
+        out_res[1] = 0u32;
+        out_res[2] = 0u32;
+        out_res[3] = 0u32;
+        return;
+    }
+    let need_w = (tlen + 1u32) << 1;
+    if val_pool.length < need_w {
+        let _ = append_zero_words(val_pool, need_w - val_pool.length);
+    }
+    let out_p: Array<U32> = [0u32, 0u32];
+    var steps = 0u32;
+    var r = TAPE_FIRST_NODE;
+    while r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        if steps >= fuel {
+            out_res[0] = PEVAL_FUEL;
+            out_res[3] = steps;
+            return;
+        }
+        steps = steps + 1u32;
+        let idx = tbase + r;
+        let op = (&tape_pool[idx]).kind.raw();
+        let a = (&tape_pool[idx]).prop_1;
+        let b = (&tape_pool[idx]).prop_2;
+        let c = (&tape_pool[idx]).prop_3;
+        let ty = (&tape_pool[idx]).item_type.raw();
+        let vi = r << 1;
+        if op == OP_CONST {
+            val_pool[vi] = a;
+            val_pool[vi + 1] = b;
+        } else if op == OP_PARAM || op == OP_PARAM_U8 {
+            if (a << 1) + 1u32 >= arg_vals.length {
+                out_res[0] = PEVAL_UNSUPPORTED;
+                out_res[3] = steps;
+                return;
+            }
+            let raw_v = peval_wrap_same_width(ty, u32_pair(arg_vals[a << 1], arg_vals[(a << 1) + 1u32]));
+            val_pool[vi] = u32_low(raw_v);
+            val_pool[vi + 1] = u32_high(raw_v);
+        } else if op == OP_RETURN {
+            out_res[0] = PEVAL_OK;
+            if a >= TAPE_FIRST_NODE && a < tlen {
+                let ri = a << 1;
+                out_res[1] = val_pool[ri];
+                out_res[2] = val_pool[ri + 1];
+            } else {
+                out_res[1] = 0u32;
+                out_res[2] = 0u32;
+            }
+            out_res[3] = steps;
+            return;
+        } else if op == OP_ALIAS || op == OP_REBRAND || op == OP_BOOL_PROOF {
+            let ai = a << 1;
+            val_pool[vi] = val_pool[ai];
+            val_pool[vi + 1] = val_pool[ai + 1];
+        } else if op == OP_BLOCK || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
+            op == OP_PLANNER_BARRIER || op == OP_TAG_FACT || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
+            // No-op metadata
+        } else if op == OP_SELECT {
+            let ci = c << 1;
+            let chosen = if u32_pair(val_pool[ci], val_pool[ci + 1]) != 0u64 { a } else { b };
+            let si = chosen << 1;
+            val_pool[vi] = val_pool[si];
+            val_pool[vi + 1] = val_pool[si + 1];
+        } else if (ty == TY_U32 || ty == TY_I32 || ty == TY_BOOL) && peval_is_fast_i32_op(op) {
+            let rv = peval_fast_i32_binop(op, val_pool[a << 1], val_pool[b << 1]);
+            val_pool[vi] = if ty == TY_BOOL { rv & 1u32 } else { rv };
+            val_pool[vi + 1] = 0u32;
+        } else if peval_is_unary_scalar_op(op) {
+            let ai = a << 1;
+            out_p[0] = 0u32;
+            out_p[1] = 0u32;
+            let ur = peval_step_scalar_unary(op, ty, u32_pair(val_pool[ai], val_pool[ai + 1]), &out_p);
+            if ur != PEVAL_OK {
+                out_res[0] = ur;
+                out_res[3] = steps;
+                return;
+            }
+            val_pool[vi] = out_p[0];
+            val_pool[vi + 1] = out_p[1];
+        } else if op == OP_U32_PAIR {
+            val_pool[vi] = val_pool[a << 1];
+            val_pool[vi + 1] = val_pool[b << 1];
+        } else if op == OP_U8_SHR_IMM {
+            let is_u16 = ty == TY_U16 || ty == TY_I16;
+            let mask = if is_u16 { 65535u32 } else { 255u32 };
+            let sh = val_pool[b << 1] & (if is_u16 { 15u32 } else { 7u32 });
+            val_pool[vi] = (val_pool[a << 1] & mask) >> sh;
+            val_pool[vi + 1] = 0u32;
+        } else {
+            let ai = a << 1;
+            let bi = b << 1;
+            let ev = peval_apply_binop_typed(
+                op, ty,
+                u32_pair(val_pool[ai], val_pool[ai + 1]),
+                u32_pair(val_pool[bi], val_pool[bi + 1])
+            );
+            if ev.err != 0u32 {
+                out_res[0] = if ev.err == 10u32 || ev.err == 11u32 { PEVAL_TRAP } else { PEVAL_UNSUPPORTED };
+                out_res[3] = steps;
+                return;
+            }
+            val_pool[vi] = u32_low(ev.bits);
+            val_pool[vi + 1] = u32_high(ev.bits);
+        }
+        r = r + 1u32;
+    }
+    var rlo = 0u32;
+    var rhi = 0u32;
+    if ret_row >= TAPE_FIRST_NODE && ret_row < tlen {
+        let ri = ret_row << 1;
+        rlo = val_pool[ri];
+        rhi = val_pool[ri + 1];
+    }
+    out_res[0] = PEVAL_OK;
+    out_res[1] = rlo;
+    out_res[2] = rhi;
+    out_res[3] = steps;
+}
+
 local fn peval_cache_load(module: Words, fn_row: U32, env: &PevalEnv, out_info: Words) -> Bool {
     returns(ok => !ok || fn_row != 0u32)
     if fn_row == 0u32 { return false; }
@@ -544,14 +770,19 @@ local fn peval_cache_load(module: Words, fn_row: U32, env: &PevalEnv, out_info: 
                 );
                 ci = ci + 1u32;
             }
+            var ret_packed = ret_id & PEVAL_CACHE_RET_MASK;
+            if ret_id < tlen && omitted_parameters(module, fn_row) == 0u32 &&
+                peval_tape_is_straight_scalar(env.c_pool, tbase, tlen) {
+                ret_packed = ret_packed | PEVAL_CACHE_STRAIGHT_BIT;
+            }
             idx[sb] = fn_row;
             idx[sb + 1] = tbase;
             idx[sb + 2] = tlen;
-            idx[sb + 3] = ret_id;
+            idx[sb + 3] = ret_packed;
             env.c_meta[0] = env.c_meta[0] + 1u32;
             out_info[0] = tbase;
             out_info[1] = tlen;
-            out_info[2] = ret_id;
+            out_info[2] = ret_packed;
             return true;
         }
         slot = (slot + 1u32) & mask;
@@ -699,6 +930,57 @@ fn peval_step_scalar_unary(op: U32, ty: U32, a_val: U64, out_pair: Words) -> U32
     PEVAL_NOT_SCALAR
 }
 
+local fn peval_resolve_mini_ok(
+    opnd: U32,
+    lvals: Words,
+    param_vals: Words,
+    host_vals: Words
+) -> Bool {
+    if (opnd & PSIDE_LOCAL_TAG) != 0 {
+        let idx = ((opnd & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
+        if idx + 1 < lvals.length {
+            prove idx < lvals.length
+            return true;
+        }
+        return false;
+    }
+    if (opnd & PSIDE_PARAM_TAG) != 0 {
+        let ord = opnd & PSIDE_VAL_MASK;
+        return (ord << 1) + 1 < param_vals.length;
+    }
+    opnd >= TAPE_FIRST_NODE && ((opnd << 1) + 1) < host_vals.length
+}
+
+local fn peval_resolve_mini_bits(
+    opnd: U32,
+    lvals: Words,
+    param_vals: Words,
+    host_vals: Words
+) -> U64 {
+    if (opnd & PSIDE_LOCAL_TAG) != 0 {
+        let idx = ((opnd & PSIDE_VAL_MASK) / TAPE_STRIDE) << 1;
+        let idx1 = idx + 1u32;
+        if idx1 < lvals.length {
+            prove idx1 < lvals.length
+            return u32_pair(lvals[idx], lvals[idx1]);
+        }
+        return 0u64;
+    }
+    if (opnd & PSIDE_PARAM_TAG) != 0 {
+        let ord = opnd & PSIDE_VAL_MASK;
+        let pi = ord << 1;
+        if pi + 1 < param_vals.length {
+            return u32_pair(param_vals[pi], param_vals[pi + 1]);
+        }
+        return 0u64;
+    }
+    let hi = opnd << 1;
+    if hi + 1 < host_vals.length {
+        return u32_pair(host_vals[hi], host_vals[hi + 1]);
+    }
+    0u64
+}
+
 // Evaluate a scalar mini-tape row (`OP_SELECT`, unary scalar ops, `OP_U32_PAIR`, `OP_U8_SHR_IMM`,
 // or typed binary arithmetic/comparison) into `lvals[li..li+2]`.
 // `row_args`: `[a, b, c, li]`. Shared by `proof_eval.dew` (layer 20) and `proof_jit.dew` (layer 30).
@@ -716,43 +998,45 @@ fn peval_step_scalar_row(
     let b = row_args[1];
     let c = row_args[2];
     let li = row_args[3];
-    let pa: Array<U32> = [0, 0];
-    let pb: Array<U32> = [0, 0];
     if op == OP_SELECT {
-        if !peval_resolve_mini_val(c, lvals, param_vals, host_vals, &pa) { return PEVAL_UNSUPPORTED; }
-        let chosen = if u32_pair(pa[0], pa[1]) != 0u64 { a } else { b };
-        if !peval_resolve_mini_val(chosen, lvals, param_vals, host_vals, &pb) { return PEVAL_UNSUPPORTED; }
-        lvals[li] = pb[0];
-        lvals[li + 1] = pb[1];
+        if !peval_resolve_mini_ok(c, lvals, param_vals, host_vals) { return PEVAL_UNSUPPORTED; }
+        let chosen = if peval_resolve_mini_bits(c, lvals, param_vals, host_vals) != 0u64 { a } else { b };
+        if !peval_resolve_mini_ok(chosen, lvals, param_vals, host_vals) { return PEVAL_UNSUPPORTED; }
+        let cv = peval_resolve_mini_bits(chosen, lvals, param_vals, host_vals);
+        lvals[li] = u32_low(cv);
+        lvals[li + 1] = u32_high(cv);
         return PEVAL_OK;
     }
     if peval_is_unary_scalar_op(op) {
-        if !peval_resolve_mini_val(a, lvals, param_vals, host_vals, &pa) { return PEVAL_UNSUPPORTED; }
+        if !peval_resolve_mini_ok(a, lvals, param_vals, host_vals) { return PEVAL_UNSUPPORTED; }
+        let av = peval_resolve_mini_bits(a, lvals, param_vals, host_vals);
         let out_p: Array<U32> = [0, 0];
-        let ur = peval_step_scalar_unary(op, ty, u32_pair(pa[0], pa[1]), &out_p);
+        let ur = peval_step_scalar_unary(op, ty, av, &out_p);
         if ur != PEVAL_OK { return ur; }
         lvals[li] = out_p[0];
         lvals[li + 1] = out_p[1];
         return PEVAL_OK;
     }
-    if !peval_resolve_mini_val(a, lvals, param_vals, host_vals, &pa) ||
-        !peval_resolve_mini_val(b, lvals, param_vals, host_vals, &pb) {
+    if !peval_resolve_mini_ok(a, lvals, param_vals, host_vals) ||
+        !peval_resolve_mini_ok(b, lvals, param_vals, host_vals) {
         return PEVAL_UNSUPPORTED;
     }
+    let av = peval_resolve_mini_bits(a, lvals, param_vals, host_vals);
+    let bv = peval_resolve_mini_bits(b, lvals, param_vals, host_vals);
     if op == OP_U32_PAIR {
-        lvals[li] = pa[0];
-        lvals[li + 1] = pb[0];
+        lvals[li] = u32_low(av);
+        lvals[li + 1] = u32_low(bv);
         return PEVAL_OK;
     }
     if op == OP_U8_SHR_IMM {
         let is_u16 = ty == TY_U16 || ty == TY_I16;
         let mask = if is_u16 { 65535u32 } else { 255u32 };
-        let sh = pb[0] & (if is_u16 { 15u32 } else { 7u32 });
-        lvals[li] = (pa[0] & mask) >> sh;
+        let sh = u32_low(bv) & (if is_u16 { 15u32 } else { 7u32 });
+        lvals[li] = (u32_low(av) & mask) >> sh;
         lvals[li + 1] = 0u32;
         return PEVAL_OK;
     }
-    let ev = peval_apply_binop_typed(op, ty, u32_pair(pa[0], pa[1]), u32_pair(pb[0], pb[1]));
+    let ev = peval_apply_binop_typed(op, ty, av, bv);
     if ev.err != 0u32 {
         return if ev.err == 10u32 || ev.err == 11u32 { PEVAL_TRAP } else { PEVAL_UNSUPPORTED };
     }
@@ -903,10 +1187,6 @@ fn peval_run_fn_env_keep_heap(
     let staged_phis = env.staged_phis;
     let staged_lo = env.staged_lo;
     let staged_hi = env.staged_hi;
-    reset_words(frame_meta, 0);
-    reset_words(val_pool, 0);
-    reset_words(arr_meta, 0);
-    reset_words(arr_data, 0);
 
     if entry_fn == 0u32 || entry_fn + MOD_FN_STRIDE > module.length { return; }
     if module[entry_fn + MOD_FN_KIND] >= MOD_KIND_EXTERN { return; }
@@ -922,7 +1202,19 @@ fn peval_run_fn_env_keep_heap(
     if !peval_cache_load(module, entry_fn, env, &cinfo) { return; }
     let tbase0 = cinfo[0];
     let tlen0 = cinfo[1];
-    let ret0 = cinfo[2];
+    let ret_raw0 = cinfo[2];
+    let ret0 = ret_raw0 & PEVAL_CACHE_RET_MASK;
+    let def_fuel = proof_fuel_limit(module);
+    let fuel = if max_steps == 0 { def_fuel } else { max_steps };
+    prove fuel >= 1u32
+    if (ret_raw0 & PEVAL_CACHE_STRAIGHT_BIT) != 0u32 {
+        peval_exec_straight_scalar(tape_pool, u32_pair(tbase0, tlen0), u32_pair(ret0, fuel), arg_vals, val_pool, out_res);
+        return;
+    }
+    reset_words(frame_meta, 0);
+    reset_words(val_pool, 0);
+    reset_words(arr_meta, 0);
+    reset_words(arr_data, 0);
     let vbase0 = 0u32;
     append_zero_words(val_pool, (tlen0 + 1u32) << 1);
 
@@ -958,9 +1250,6 @@ fn peval_run_fn_env_keep_heap(
     frame_meta.push(0);
     frame_meta.push(ret0);
 
-    let def_fuel = proof_fuel_limit(module);
-    let fuel = if max_steps == 0 { def_fuel } else { max_steps };
-    prove fuel >= 1u32
     let stk_empty: Array<U32> = [];
     peval_exec_loop(module, env, &stk_empty, fuel, out_res);
 }
@@ -2193,7 +2482,7 @@ local fn peval_exec_loop(
             if !peval_cache_load(module, callee, env, &cinfo) { out_res[0] = PEVAL_UNSUPPORTED; return; }
             let ctbase = cinfo[0];
             let ctlen = cinfo[1];
-            let cret = cinfo[2];
+            let cret = cinfo[2] & PEVAL_CACHE_RET_MASK;
             let cvbase = val_pool.length;
             append_zero_words(val_pool, (ctlen + 1u32) << 1);
             if !peval_expand_call_slots(module, callee, scratch_args, 1u32, exp_rows) {
@@ -3850,6 +4139,337 @@ fn peval_mini_with_host_env(
     reset_words(env.obj_data, 0);
     let slice_info: Array<U32> = [mbase, mlen, cond, 0u32, fuel];
     peval_mini_slice_env(module, pside, &slice_info, param_vals, host_vals, env)
+}
+
+local fn peval_mini_is_pure_scalar_sweepable(pside: Words, mbase: U32, mlen: U32) -> Bool {
+    if mbase > pside.length || pside.length - mbase < mlen { return false; }
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 ||
+            op == OP_TRAP || op == OP_UNREACHABLE ||
+            op == OP_GUARD_TRUE || op == OP_GUARD_ZERO || op == OP_GUARD_NULL ||
+            op == OP_GUARD_BOUNDS || op == OP_GUARD_DIV_OVERFLOW ||
+            op == OP_BRANCH || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_PHI ||
+            op == OP_ARG_LINK || op == OP_CALL || op == OP_BLOCK || op == OP_BINDING ||
+            op == OP_TOMBSTONE || op == OP_DEBUG || op == OP_PLANNER_BARRIER ||
+            op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT ||
+            op == OP_TAG_FACT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE ||
+            op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE ||
+            op == OP_SELECT || op == OP_U32_PAIR || op == OP_U8_SHR_IMM ||
+            peval_is_unary_scalar_op(op) || peval_is_straight_binop(op) {
+            // Supported by zero-alloc 1D pure-scalar sweep
+        } else {
+            return false;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    true
+}
+
+struct PevalSweep1dCfg {
+    rec: U32;
+    budget: U32;
+    lo0: U32;
+    hi0: U32;
+    p0_row: U32;
+    p0_ty: U32;
+}
+
+// Zero-allocation reusable 1D bounded sweep over `[lo0..hi0]` for pure scalar mini-tapes
+// (with exact 4-slot memoization strictly for deterministic `PEVAL_CACHE_STRAIGHT_BIT` 1-arg leaf callees).
+// Returns `PVERDICT_PROVEN` / `PVERDICT_REFUTED`, or `U32_MAX` to fall back to the general per-point loop.
+fn peval_sweep_1d_pure_scalar(
+    module: Words,
+    pside: Words,
+    cfg: PevalSweep1dCfg,
+    env: &PevalEnv,
+    out_cex: Words
+) -> U32 {
+    let rec = cfg.rec;
+    let budget = cfg.budget;
+    let lo0 = cfg.lo0;
+    let hi0 = cfg.hi0;
+    let p0_row = cfg.p0_row;
+    let p0_ty = cfg.p0_ty;
+    if hi0 < lo0 || (hi0 - lo0) >= budget { return U32_MAX; }
+    if rec > pside.length || pside.length - rec < PSIDE_REC_STRIDE { return U32_MAX; }
+    let cond = pside[rec + 4];
+    let mlen = pside[rec + 6];
+    let mbase = rec + PSIDE_REC_STRIDE;
+    if !peval_mini_is_pure_scalar_sweepable(pside, mbase, mlen) { return U32_MAX; }
+
+    let cfg_fuel = proof_fuel_limit(module);
+    let step_limit = if cfg_fuel == 0u32 { PEVAL_DEFAULT_FUEL } else { cfg_fuel };
+    prove step_limit >= 1u32
+
+    let mrows = (mlen / TAPE_STRIDE) + 1u32;
+    let lvals: Array<U32> = [];
+    let _ = append_zero_words(&lvals, mrows << 1);
+    let pvals: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let empty_h: Array<U32> = [];
+    if p0_row >= TAPE_FIRST_NODE && p0_row <= 1024u32 {
+        let _ = append_zero_words(&empty_h, (p0_row + 1u32) << 1);
+    }
+    let call_args: Array<U32> = [];
+    let fwd_args: Array<U32> = [];
+    let exp_args: Array<U32> = [];
+    let call_res: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let cinfo: Array<U32> = [0u32, 0u32, 0u32];
+    let sargs: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let st_phis = env.staged_phis;
+    let st_lo = env.staged_lo;
+    let st_hi = env.staged_hi;
+    let tape_pool = env.c_pool;
+    let val_pool = env.val_pool;
+
+    // 4-slot direct-mapped cache strictly for deterministic 1-arg `PEVAL_CACHE_STRAIGHT_BIT` leaf callees.
+    let m_fn: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let m_alo: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let m_ahi: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let m_rlo: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let m_rhi: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+    let m_st: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+
+    peval_heap_reset(env.c_meta);
+    reset_words(env.obj_meta, 0u32);
+    reset_words(env.obj_data, 0u32);
+    // Pre-populate all OP_CONST rows ONCE across the entire sweep (constants never vary with `x`).
+    peval_preload_mini_consts(pside, mbase, mlen, &lvals);
+
+    let has_p0_host = p0_row >= TAPE_FIRST_NODE && ((p0_row << 1) + 1u32) < empty_h.length;
+    let p0_hidx = p0_row << 1;
+    var x = lo0;
+    while x <= hi0 {
+        pvals[0] = x;
+        pvals[1] = 0u32;
+        if has_p0_host {
+            let hw = if p0_ty == TY_U32 || p0_ty == TY_I32 || p0_ty == TY_U64 || p0_ty == TY_I64 {
+                u32_pair(x, 0u32)
+            } else {
+                peval_wrap_same_width(p0_ty, u32_pair(x, 0u32))
+            };
+            empty_h[p0_hidx] = u32_low(hw);
+            empty_h[p0_hidx + 1u32] = u32_high(hw);
+        }
+        var off = 0u32;
+        var rem_fuel = step_limit;
+        var pt_status = PEVAL_OK;
+        while off + TAPE_STRIDE <= mlen && rem_fuel > 0u32 {
+            rem_fuel = rem_fuel - 1u32;
+            let li = (off / TAPE_STRIDE) << 1;
+            let op = pside[mbase + off];
+            let a = pside[mbase + off + 1];
+            let b = pside[mbase + off + 2];
+            let c = pside[mbase + off + 3];
+            let ty = pside[mbase + off + 6];
+            if op == OP_CONST {
+                // Already preloaded once before the sweep loop
+            } else if op == OP_PARAM || op == OP_PARAM_U8 {
+                if a != 0u32 { return U32_MAX; }
+                let raw_v = peval_wrap_same_width(ty, u32_pair(x, 0u32));
+                lvals[li] = u32_low(raw_v);
+                lvals[li + 1] = u32_high(raw_v);
+            } else if op == OP_TRAP || op == OP_UNREACHABLE {
+                pt_status = PEVAL_TRAP;
+                break;
+            } else if op == OP_GUARD_TRUE || op == OP_GUARD_ZERO || op == OP_GUARD_NULL {
+                if !peval_resolve_mini_ok(a, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                if peval_resolve_mini_bits(a, &lvals, &pvals, &empty_h) == 0u64 {
+                    pt_status = PEVAL_TRAP;
+                    break;
+                }
+            } else if op == OP_GUARD_BOUNDS {
+                if !peval_resolve_mini_ok(a, &lvals, &pvals, &empty_h) ||
+                    !peval_resolve_mini_ok(b, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                if peval_resolve_mini_bits(a, &lvals, &pvals, &empty_h) >=
+                    peval_resolve_mini_bits(b, &lvals, &pvals, &empty_h) {
+                    pt_status = PEVAL_TRAP;
+                    break;
+                }
+            } else if op == OP_GUARD_DIV_OVERFLOW {
+                if !peval_resolve_mini_ok(a, &lvals, &pvals, &empty_h) ||
+                    !peval_resolve_mini_ok(b, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                let a_ty = if ty != 0u32 { ty }
+                    else if (a & PSIDE_LOCAL_TAG) != 0 {
+                        let ao = a & PSIDE_VAL_MASK;
+                        if ao + TAPE_STRIDE <= mlen { pside[mbase + ao + 6] } else { 0u32 }
+                    } else { 0u32 };
+                if a_ty == 0u32 { return U32_MAX; }
+                if eval_is_div_overflow(
+                    a_ty,
+                    peval_resolve_mini_bits(a, &lvals, &pvals, &empty_h),
+                    peval_resolve_mini_bits(b, &lvals, &pvals, &empty_h)
+                ) {
+                    pt_status = PEVAL_TRAP;
+                    break;
+                }
+            } else if op == OP_BRANCH {
+                if !peval_resolve_mini_ok(a, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                let tgt = if peval_resolve_mini_bits(a, &lvals, &pvals, &empty_h) != 0u64 { b } else { ty };
+                if (tgt & PSIDE_LOCAL_TAG) == 0u32 { return U32_MAX; }
+                off = tgt & PSIDE_VAL_MASK;
+                continue;
+            } else if op == OP_EDGE {
+                reset_words(st_phis, 0u32);
+                reset_words(st_lo, 0u32);
+                reset_words(st_hi, 0u32);
+                var mv = c;
+                var ms = 0u32;
+                while (mv & PSIDE_LOCAL_TAG) != 0 && ms < 64u32 {
+                    let moff = mv & PSIDE_VAL_MASK;
+                    if moff + TAPE_STRIDE > mlen || pside[mbase + moff] != OP_EDGE_MOVE { return U32_MAX; }
+                    let sv = pside[mbase + moff + 1];
+                    let pd = pside[mbase + moff + 6];
+                    if (pd & PSIDE_LOCAL_TAG) != 0 {
+                        if !peval_resolve_mini_ok(sv, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                        let mv_bits = peval_resolve_mini_bits(sv, &lvals, &pvals, &empty_h);
+                        st_phis.push((pd & PSIDE_VAL_MASK) / TAPE_STRIDE);
+                        st_lo.push(u32_low(mv_bits));
+                        st_hi.push(u32_high(mv_bits));
+                    }
+                    mv = pside[mbase + moff + 2];
+                    ms = ms + 1u32;
+                }
+                if mv != 0u32 { return U32_MAX; }
+                var mi = 0u32;
+                while mi < st_phis.length {
+                    let pi = st_phis[mi] << 1;
+                    lvals[pi] = st_lo[mi];
+                    lvals[pi + 1] = st_hi[mi];
+                    mi = mi + 1u32;
+                }
+                if (b & PSIDE_LOCAL_TAG) == 0u32 { return U32_MAX; }
+                off = b & PSIDE_VAL_MASK;
+                continue;
+            } else if op == OP_ARG_LINK || op == OP_BLOCK || op == OP_PHI ||
+                op == OP_EDGE_MOVE || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
+                op == OP_PLANNER_BARRIER || op == OP_OBJECT_ELIDED || op == OP_OBJECT_FIELD_SLOT ||
+                op == OP_TAG_FACT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE ||
+                op == OP_SCRATCH_MARK || op == OP_SCRATCH_RESTORE {
+                // Metadata / consumed by OP_CALL or OP_EDGE
+            } else if op == OP_CALL {
+                let callee = a;
+                if callee == 0u32 || callee + MOD_FN_STRIDE > module.length ||
+                    module[callee + MOD_FN_KIND] >= MOD_KIND_EXTERN {
+                    return U32_MAX;
+                }
+                reset_words(&fwd_args, 0u32);
+                var lk = b;
+                var ls = 0u32;
+                while lk != 0u32 && ls < 32u32 {
+                    if (lk & PSIDE_LOCAL_TAG) == 0u32 { return U32_MAX; }
+                    let loff = lk & PSIDE_VAL_MASK;
+                    if loff > mlen || mlen - loff < TAPE_STRIDE || pside[mbase + loff] != OP_ARG_LINK {
+                        return U32_MAX;
+                    }
+                    fwd_args.push(pside[mbase + loff + 1]);
+                    lk = pside[mbase + loff + 2];
+                    ls = ls + 1u32;
+                }
+                if lk != 0u32 { return U32_MAX; }
+                reset_words(&call_args, 0u32);
+                var ri = 0u32;
+                while ri < fwd_args.length {
+                    let ae = fwd_args[ri];
+                    ri = ri + 1u32;
+                    if !peval_resolve_mini_ok(ae, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                    let abits = peval_resolve_mini_bits(ae, &lvals, &pvals, &empty_h);
+                    call_args.push(u32_low(abits));
+                    call_args.push(u32_high(abits));
+                }
+                if rem_fuel == 0u32 { return U32_MAX; }
+                // Ultra-fast direct path for 1-arg deterministic straight-line scalar leaf callees!
+                var handled_fast = false;
+                if fwd_args.length == 1u32 && peval_cache_load(module, callee, env, &cinfo) &&
+                    (cinfo[2] & PEVAL_CACHE_STRAIGHT_BIT) != 0u32 {
+                    let alo = call_args[0];
+                    let ahi = call_args[1];
+                    let mslot = ((callee >> 2u32) ^ alo) & 3u32;
+                    if m_fn[mslot] == callee && m_alo[mslot] == alo && m_ahi[mslot] == ahi {
+                        let c_st = m_st[mslot];
+                        if c_st > rem_fuel { return U32_MAX; }
+                        rem_fuel = rem_fuel - c_st;
+                        lvals[li] = m_rlo[mslot];
+                        lvals[li + 1] = m_rhi[mslot];
+                        handled_fast = true;
+                    } else {
+                        peval_exec_straight_scalar(
+                            tape_pool,
+                            u32_pair(cinfo[0], cinfo[1]),
+                            u32_pair(cinfo[2] & PEVAL_CACHE_RET_MASK, rem_fuel),
+                            &call_args,
+                            val_pool,
+                            &call_res
+                        );
+                        if call_res[0] == PEVAL_TRAP {
+                            pt_status = PEVAL_TRAP;
+                            break;
+                        }
+                        if call_res[0] != PEVAL_OK || call_res[3] > rem_fuel { return U32_MAX; }
+                        rem_fuel = rem_fuel - call_res[3];
+                        m_fn[mslot] = callee;
+                        m_alo[mslot] = alo;
+                        m_ahi[mslot] = ahi;
+                        m_rlo[mslot] = call_res[1];
+                        m_rhi[mslot] = call_res[2];
+                        m_st[mslot] = call_res[3];
+                        lvals[li] = call_res[1];
+                        lvals[li + 1] = call_res[2];
+                        handled_fast = true;
+                    }
+                }
+                if !handled_fast {
+                    reset_words(&exp_args, 0u32);
+                    if !peval_expand_call_args(module, callee, &call_args, &exp_args) { return U32_MAX; }
+                    peval_run_fn_env_keep_heap(module, u32_pair(callee, rem_fuel), &exp_args, env, &call_res);
+                    if call_res[0] == PEVAL_TRAP {
+                        pt_status = PEVAL_TRAP;
+                        break;
+                    }
+                    if call_res[0] != PEVAL_OK || call_res[3] > rem_fuel { return U32_MAX; }
+                    if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return U32_MAX; }
+                    rem_fuel = rem_fuel - call_res[3];
+                    lvals[li] = call_res[1];
+                    lvals[li + 1] = call_res[2];
+                }
+            } else if (ty == TY_U32 || ty == TY_I32 || ty == TY_BOOL) && peval_is_fast_i32_op(op) {
+                if !peval_resolve_mini_ok(a, &lvals, &pvals, &empty_h) ||
+                    !peval_resolve_mini_ok(b, &lvals, &pvals, &empty_h) { return U32_MAX; }
+                let av = u32_low(peval_resolve_mini_bits(a, &lvals, &pvals, &empty_h));
+                let bv = u32_low(peval_resolve_mini_bits(b, &lvals, &pvals, &empty_h));
+                let rv = peval_fast_i32_binop(op, av, bv);
+                lvals[li] = if ty == TY_BOOL { rv & 1u32 } else { rv };
+                lvals[li + 1] = 0u32;
+            } else {
+                sargs[0] = a; sargs[1] = b; sargs[2] = c; sargs[3] = li;
+                let sres = peval_step_scalar_row(u32_pair(op, ty), &sargs, &lvals, &pvals, &empty_h);
+                if sres == PEVAL_TRAP {
+                    pt_status = PEVAL_TRAP;
+                    break;
+                }
+                if sres != PEVAL_OK { return U32_MAX; }
+            }
+            off = off + TAPE_STRIDE;
+        }
+        if pt_status == PEVAL_TRAP {
+            reset_words(out_cex, 0u32);
+            out_cex.push(x);
+            return PVERDICT_REFUTED;
+        }
+        if off + TAPE_STRIDE <= mlen { return U32_MAX; }
+        if !peval_resolve_mini_ok(cond, &lvals, &pvals, &empty_h) { return U32_MAX; }
+        if u32_low(peval_resolve_mini_bits(cond, &lvals, &pvals, &empty_h)) == 0u32 {
+            reset_words(out_cex, 0u32);
+            out_cex.push(x);
+            return PVERDICT_REFUTED;
+        }
+        if x == hi0 { break; }
+        x = x + 1u32;
+    }
+    PVERDICT_PROVEN
 }
 
 // ============================================================================
