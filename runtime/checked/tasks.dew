@@ -228,7 +228,7 @@ fn task_release_worker_slabs(saved: Address) -> Unit {
 fn task_start(state: Address) -> Unit {
     if raw_load32(state + 20) != 0 { return; }
     raw_store32(state + 20, 1);
-    raw_store64(state + 32, 18446744073709551615u64);
+    store_owner(state + 32, 18446744073709551615u64);
     raw_store64(state + 2272, 0);
     let queue_option = task_option(1, 16);
     var queue_limit = 16u32;
@@ -407,11 +407,11 @@ export fn dd_task_worker_main(worker_index: U64) -> U32 {
                 polls = polls + 1;
             }
         } else {
-            raw_store32(state + 8, raw_load32(state + 8) + 1);
+            store_relaxed(state + 8, load_relaxed(state + 8) + 1);
             task_unlock(state);
             task_wait(state + 4, 0);
             task_lock(state);
-            raw_store32(state + 8, raw_load32(state + 8) - 1);
+            store_relaxed(state + 8, load_relaxed(state + 8) - 1);
             task_unlock(state);
         }
     }
@@ -483,12 +483,26 @@ fn task_spawn_batch(entry: Address, count_to_spawn: U32, handles_out: Address) -
         raw_store64(handles_out + (u32_pair(spawned, 0) << 3), handle);
         spawned = spawned + 1u32;
     }
-    raw_store64(state + 32, available);
+    store_owner(state + 32, available);
     store_relaxed(state + 4, qcount);
-    let sleeping = raw_load32(state + 8) != 0u32;
+    let sleeping = load_relaxed(state + 8) != 0u32;
     task_unlock(state);
     if sleeping && spawned != 0u32 { task_wake(state + 4, spawned > 1u32); }
     spawned
+}
+
+// Returns true when at least `limit` task slots are currently in use (zero bits in `available`).
+fn task_inflight_at_least(available: U64, limit: U32) -> Bool {
+    if limit == 0u32 { return true; }
+    var busy = 18446744073709551615u64 ^ available;
+    var count = 0u32;
+    while busy != 0u64 && count < limit {
+        invariant count <= limit
+        decreases limit - count
+        busy = busy & (busy - 1u64);
+        count = count + 1u32;
+    }
+    count >= limit
 }
 
 #feature(debug_inspection != "on")
@@ -502,19 +516,41 @@ export fn dd_task_spawn(argument: U32, entry: Address, arity: U32) -> U64 {
     if local == state + 40 && raw_load32(state + 20) == 0 { task_start(state); }
     // Once startup completes, a zero worker count is immutable. The owner
     // can run inline without contending on the task queue lock.
-    if load_acquire(state + 12) == 0 {
+    let workers = load_acquire(state + 12);
+    if workers == 0 {
+        return task_completed(task_execute(local, entry, argument, arity, recursion));
+    }
+    // Adaptive lock-free fast path: when the queue or task slots are already
+    // full, or when a nested/recursive spawn subtree has saturated the worker
+    // pool or exceeded the parallel recursion depth cap, execute inline on the
+    // caller thread without acquiring `task_lock` or waking parked workers.
+    let pending_hint = load_relaxed(state + 4);
+    let qlimit = raw_load32(state + 16);
+    if pending_hint >= qlimit {
+        return task_completed(task_execute(local, entry, argument, arity, recursion));
+    }
+    if local != state + 40 || recursion != 0u32 {
+        let depth_cap = if workers <= 2u32 { 5u32 } else if workers <= 4u32 { 6u32 } else { 7u32 };
+        if pending_hint >= workers || recursion >= depth_cap {
+            return task_completed(task_execute(local, entry, argument, arity, recursion));
+        }
+        let avail_hint = load_owner(state + 32);
+        if avail_hint == 0u64 || task_inflight_at_least(avail_hint, workers) {
+            return task_completed(task_execute(local, entry, argument, arity, recursion));
+        }
+    } else if load_owner(state + 32) == 0u64 {
         return task_completed(task_execute(local, entry, argument, arity, recursion));
     }
     task_lock(state);
     let count = load_relaxed(state + 4);
     let available = raw_load64(state + 32);
-    if count >= raw_load32(state + 16) || available == 0 {
+    if count >= qlimit || available == 0 {
         task_unlock(state);
         return task_completed(task_execute(local, entry, argument, arity, recursion));
     }
     prove available >= 1u64;
     let index = task_free_index(available);
-    raw_store64(state + 32, available & (available - 1));
+    store_owner(state + 32, available & (available - 1));
     let task = task_record(state, index);
     let generation = raw_load32(task + 28) + 1;
     raw_store32(task + 28, generation);
@@ -525,7 +561,7 @@ export fn dd_task_spawn(argument: U32, entry: Address, arity: U32) -> U64 {
     store_release(task, 1);
     raw_store32(task_queue_cell(state, count), index);
     store_relaxed(state + 4, count + 1);
-    let sleeping = raw_load32(state + 8) != 0;
+    let sleeping = load_relaxed(state + 8) != 0;
     task_unlock(state);
     if sleeping { task_wake(state + 4, false); }
     let handle = u32_pair((index + 1) << 1, generation);
@@ -566,7 +602,7 @@ fn task_collect(state: Address, task: Address, index: U32) -> U32 {
     } else {
         prove current_gen < 4294967293u32;
         raw_store32(task + 28, current_gen + 1);
-        raw_store64(state + 32, raw_load64(state + 32) | bit);
+        store_owner(state + 32, raw_load64(state + 32) | bit);
     }
     task_unlock(state);
     result
