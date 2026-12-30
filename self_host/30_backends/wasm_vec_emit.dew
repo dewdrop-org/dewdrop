@@ -36,7 +36,8 @@ const WVE_LOC_MAX_ACCS: U32 = 4
 const WVE_LOC_MAX_INDS: U32 = 5
 const WVE_LOC_F64_TMP: U32 = 6
 const WVE_LOC_F32_TMP: U32 = 7
-const WVE_LOC_WORDS: U32 = 8
+const WVE_LOC_RAW_MEM: U32 = 8
+const WVE_LOC_WORDS: U32 = 9
 
 // Offsets within i32 scratch pool (20 x i32: [0..7]=stream ptrs, 8=slot, 9=len,
 //   10=vec_iters, 11=rem, 12..15=t0..t3, 16=ctx, 17..19=p0..p2)
@@ -319,6 +320,29 @@ fn wve_align_for(sc: U32, max_align: U32) -> U32 {
     if sc > max_align { max_align } else { sc }
 }
 
+fn wve_memarg(enc: Words, align: U32, byte_off: U32, mem_idx: U32) -> Unit {
+    if enc.length < 2u32 { return; }
+    prove enc.length >= 2u32
+    if mem_idx != 0u32 {
+        wasm_byte(enc, align | 64u32);
+        write_uleb(enc, mem_idx);
+    } else {
+        wasm_byte(enc, align);
+    }
+    write_uleb(enc, byte_off);
+}
+
+fn wve_stream_mem(ctx: &WasmVecCtx, sid: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let vp = ctx.vplans;
+    let s_off = vp[ctx.plan_off + VPLAN_F_STREAMS_OFF];
+    if (vp[s_off + sid * VPLAN_STREAM_STRIDE + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+        ctx.locs[WVE_LOC_RAW_MEM]
+    } else {
+        0u32
+    }
+}
+
 // Memory 0 (`rt.memory`) naturally-aligned load/store helpers with byte offset.
 fn wve_rt_load32(enc: Words, off: U32) -> Unit {
     enc[1] = 0u32;
@@ -370,22 +394,34 @@ fn wve_rt_store8(enc: Words, off: U32) -> Unit {
     write_uleb(enc, off);
 }
 
-// Wasm bulk-memory operations on memory 0 (`rt.memory`).
-fn wve_mem_copy0(enc: Words) -> Unit {
+// Wasm bulk-memory operations on memory 0 (`rt.memory`) or explicit memory index.
+fn wve_mem_copy(enc: Words, dst_mem: U32, src_mem: U32) -> Unit {
     enc[1] = 0u32;
     prove enc[1] == 0u32
     wasm_byte(enc, 252u32);
     wasm_byte(enc, 10u32);
-    wasm_byte(enc, 0u32);
-    wasm_byte(enc, 0u32);
+    write_uleb(enc, dst_mem);
+    write_uleb(enc, src_mem);
 }
 
-fn wve_mem_fill0(enc: Words) -> Unit {
+fn wve_mem_fill(enc: Words, dst_mem: U32) -> Unit {
     enc[1] = 0u32;
     prove enc[1] == 0u32
     wasm_byte(enc, 252u32);
     wasm_byte(enc, 11u32);
-    wasm_byte(enc, 0u32);
+    write_uleb(enc, dst_mem);
+}
+
+fn wve_mem_copy0(enc: Words) -> Unit {
+    if enc.length < 2u32 { return; }
+    prove enc.length >= 2u32
+    wve_mem_copy(enc, 0u32, 0u32);
+}
+
+fn wve_mem_fill0(enc: Words) -> Unit {
+    if enc.length < 2u32 { return; }
+    prove enc.length >= 2u32
+    wve_mem_fill(enc, 0u32);
 }
 
 fn wve_v128_zero(enc: Words) -> Unit {
@@ -752,6 +788,8 @@ fn wve_preflight_dag(tape: &InstructionTape, vp: Words, po: U32, flags: U64) -> 
         ai = ai + 1u32;
     }
 
+    let allow_raw = family == VPK_MAP_DAG || family == VPK_REDUCE_DAG ||
+        family == VPK_PRED_MAP || family == VPK_PRED_REDUCE;
     var si = 0u32;
     while si < s_cnt {
         let so = s_off + si * VPLAN_STREAM_STRIDE;
@@ -761,9 +799,15 @@ fn wve_preflight_dag(tape: &InstructionTape, vp: Words, po: U32, flags: U64) -> 
         let dmax_b = vp[so + 3];
         let sc = vp[so + 4];
         let sf = vp[so + 5];
-        if (sf & (VSTREAM_FLAG_GATHER | VSTREAM_FLAG_RAW_PTR)) != 0u32 || dmax_b < dmin_b || dmax_b - dmin_b >= 4096u32 { return false; }
+        let is_raw = (sf & VSTREAM_FLAG_RAW_PTR) != 0u32;
+        if (sf & VSTREAM_FLAG_GATHER) != 0u32 || (is_raw && !allow_raw) || dmax_b < dmin_b || dmax_b - dmin_b >= 4096u32 { return false; }
         if sc != 0u32 && sc != 2u32 && sc != 3u32 && !(sc == 1u32 && vp[po + VPLAN_F_SCALE] >= 2u32) { return false; }
-        if !wve_readable(tape, owner_row) || !wve_stream_probe_present(flags, sf) { return false; }
+        if !wve_readable(tape, owner_row) { return false; }
+        if is_raw {
+            if is_wide((&tape.items[wve_resolve_row(tape, owner_row)]).item_type.raw()) { return false; }
+        } else if !wve_stream_probe_present(flags, sf) {
+            return false;
+        }
         if base_row != 0u32 && (!wve_readable(tape, base_row) || is_wide((&tape.items[wve_resolve_row(tape, base_row)]).item_type.raw())) {
             return false;
         }
@@ -1431,6 +1475,7 @@ fn wasm_ve_alloc_locals(
     out_locs.push(max_in);
     out_locs.push(f64_tmp);
     out_locs.push(f32_tmp);
+    out_locs.push(0u32); // WVE_LOC_RAW_MEM (populated by wasm_encode)
     true
 }
 
@@ -1646,6 +1691,77 @@ fn wve_probe_stream_checked(ctx: &WasmVecCtx, si: U32, bail_depth: U32) -> Unit 
     let sc = vp[so + 4];
     let sf = vp[so + 5];
     let span = dmax_b - dmin_b;
+
+    // 0. Raw C/Rust/Zig linear-memory pointer stream (no checked slot probe needed).
+    if (sf & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+        // Compute start_idx64 -> L64_T1
+        if base_row != 0u32 {
+            let b_res = wve_resolve_row(tape, base_row);
+            if (&tape.items[b_res]).item_type.raw() == TY_I32 {
+                wve_push_as_i32(enc, tape, base_row);
+                wve_i32_const(enc, 0u32);
+                wve_op(enc, 72u32); // i32.lt_s -> bail on negative signed base
+                wve_br_if(enc, bail_depth);
+            }
+            wve_push_u32_as_i64(enc, tape, base_row);
+            wve_get(enc, i32b + WVE_I32_T0);
+            wve_op(enc, 173u32);
+            wve_op(enc, 124u32); // i64.add
+        } else {
+            wve_get(enc, i32b + WVE_I32_T0);
+            wve_op(enc, 173u32);
+        }
+        wve_set(enc, i64b + WVE_I64_T1);
+        if dmin_b < VPLAN_DISP_BIAS {
+            prove dmin_b < VPLAN_DISP_BIAS
+            let neg_d = VPLAN_DISP_BIAS - dmin_b;
+            wve_get(enc, i64b + WVE_I64_T1);
+            wve_i64_const(enc, u32_pair(neg_d, 0u32));
+            wve_op(enc, 84u32); // i64.lt_u
+            wve_br_if(enc, bail_depth);
+            wve_get(enc, i64b + WVE_I64_T1);
+            wve_i64_const(enc, u32_pair(neg_d, 0u32));
+            wve_op(enc, 125u32); // i64.sub
+            wve_set(enc, i64b + WVE_I64_T1);
+        } else if dmin_b > VPLAN_DISP_BIAS {
+            let pos_d = dmin_b - VPLAN_DISP_BIAS;
+            wve_get(enc, i64b + WVE_I64_T1);
+            wve_i64_const(enc, u32_pair(pos_d, 0u32));
+            wve_op(enc, 124u32); // i64.add
+            wve_set(enc, i64b + WVE_I64_T1);
+        }
+        // Load owner_ptr32 -> i32b + si, guard 32-bit byte-address wraparound over entire span.
+        wve_push_as_i32(enc, tape, owner_row);
+        wve_tee(enc, i32b + si);
+        wve_op(enc, 173u32); // i64.extend_i32_u(owner_ptr)
+        wve_get(enc, i64b + WVE_I64_T1);
+        wve_get(enc, i32b + WVE_I32_ITERS);
+        wve_op(enc, 173u32);
+        wve_op(enc, 124u32);
+        if span != 0u32 {
+            wve_i64_const(enc, u32_pair(span, 0u32));
+            wve_op(enc, 124u32);
+        }
+        if sc != 0u32 {
+            wve_i64_const(enc, u32_pair(sc, 0u32));
+            wve_op(enc, 134u32); // i64.shl
+        }
+        wve_op(enc, 124u32); // owner + end_bytes
+        wve_i64_const(enc, u32_pair(0u32, 1u32)); // 0x1_0000_0000
+        wve_op(enc, 86u32); // i64.gt_u -> bail on 32-bit wrap
+        wve_br_if(enc, bail_depth);
+        // ptr_si = owner_ptr + (i32.wrap_i64(start_idx64) << sc)
+        wve_get(enc, i32b + si);
+        wve_get(enc, i64b + WVE_I64_T1);
+        wve_op(enc, 167u32);
+        if sc != 0u32 {
+            wve_i32_const(enc, sc);
+            wve_op(enc, 116u32);
+        }
+        wve_op(enc, 106u32);
+        wve_set(enc, i32b + si);
+        return;
+    }
 
     // 1. Inline memory-0 slot/view probe using cached `WVE_I32_CTX`.
     wve_emit_inline_slot_probe(ctx, owner_row, wve_stream_is_view(tape, vp, so), bail_depth);
@@ -1868,8 +1984,17 @@ fn wve_emit_preheader(ctx: &WasmVecCtx, eff_lanes: U32, bail_depth: U32) -> Unit
         wve_set(enc, i32b + WVE_I32_REM);
     }
 
-    // 2. Cache mem0[44] once, then inline-probe and bounds-check every stream.
-    wve_load_rt_ctx(ctx);
+    // 2. Cache mem0[44] once (only if any checked stream exists), then probe every stream.
+    var any_checked = false;
+    var chk_i = 0u32;
+    while chk_i < s_cnt {
+        if (vp[s_off + chk_i * VPLAN_STREAM_STRIDE + 5] & VSTREAM_FLAG_RAW_PTR) == 0u32 {
+            any_checked = true;
+            break;
+        }
+        chk_i = chk_i + 1u32;
+    }
+    if any_checked { wve_load_rt_ctx(ctx); }
     var si = 0u32;
     while si < s_cnt {
         invariant si <= s_cnt
@@ -1880,6 +2005,7 @@ fn wve_emit_preheader(ctx: &WasmVecCtx, eff_lanes: U32, bail_depth: U32) -> Unit
 
     // 3. Runtime pointer-range non-overlap alias checks.
     if (pflags & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 {
+        let raw_mem = ctx.locs[WVE_LOC_RAW_MEM];
         var wi = 0u32;
         while wi < s_cnt {
             let wo = s_off + wi * VPLAN_STREAM_STRIDE;
@@ -1887,10 +2013,16 @@ fn wve_emit_preheader(ctx: &WasmVecCtx, eff_lanes: U32, bail_depth: U32) -> Unit
             if (wf & VSTREAM_FLAG_WRITE) != 0u32 && (wf & VSTREAM_FLAG_PROVEN_DISJOINT) == 0u32 {
                 let w_sc = vp[wo + 4];
                 let w_span = vp[wo + 3] - vp[wo + 2];
+                let w_mem = if (wf & VSTREAM_FLAG_RAW_PTR) != 0u32 { raw_mem } else { 0u32 };
                 var ri = 0u32;
                 while ri < s_cnt {
                     if ri != wi {
                         let ro = s_off + ri * VPLAN_STREAM_STRIDE;
+                        let r_mem = if (vp[ro + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 { raw_mem } else { 0u32 };
+                        if w_mem != r_mem {
+                            ri = ri + 1u32;
+                            continue;
+                        }
                         let r_sc = vp[ro + 4];
                         let r_span = vp[ro + 3] - vp[ro + 2];
                         // Overlap iff (W_end >u R_start) && (R_end >u W_start)
@@ -2299,24 +2431,21 @@ fn wve_emit_dag_node_ex(
         let dmin_b = vp[s_off + sid * VPLAN_STREAM_STRIDE + 2];
         let byte_off = ((a2 - dmin_b) + step_off) << sc;
         let bytes = eff_lanes << sc;
+        let smem = wve_stream_mem(ctx, sid);
         wve_get(enc, i32b + sid);
         if bytes == 16u32 {
             wve_simd(enc, WSIMD_V128_LOAD);
-            wasm_byte(enc, wve_align_for(sc, 4u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 4u32), byte_off, smem);
         } else if bytes == 8u32 {
             wve_simd(enc, WSIMD_V128_LOAD64_ZERO);
-            wasm_byte(enc, wve_align_for(sc, 3u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 3u32), byte_off, smem);
         } else if bytes == 4u32 {
             wve_simd(enc, WSIMD_V128_LOAD32_ZERO);
-            wasm_byte(enc, wve_align_for(sc, 2u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 2u32), byte_off, smem);
         } else {
             wve_v128_zero(enc);
             wve_simd(enc, WSIMD_V128_LOAD16_LANE);
-            wasm_byte(enc, wve_align_for(sc, 1u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 1u32), byte_off, smem);
             wasm_byte(enc, 0u32);
         }
         wve_set(enc, wve_vreg(locs, dst));
@@ -2330,16 +2459,15 @@ fn wve_emit_dag_node_ex(
         let dmin_b = vp[s_off + sid * VPLAN_STREAM_STRIDE + 2];
         let byte_off = ((a2 - dmin_b) + step_off) << ssc;
         let bytes = eff_lanes << ssc;
+        let smem = wve_stream_mem(ctx, sid);
         wve_get(enc, i32b + sid);
         if ssc == 1u32 && bytes == 8u32 {
             // 4 x u16 -> 4 x u32 in one Wasm SIMD instruction!
             wve_simd(enc, WSIMD_V128_LOAD16X4_U);
-            wasm_byte(enc, 1u32); // align=1 (2-byte aligned u16)
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, 1u32, byte_off, smem);
         } else if bytes == 4u32 {
             wve_simd(enc, WSIMD_V128_LOAD32_ZERO);
-            wasm_byte(enc, wve_align_for(ssc, 2u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(ssc, 2u32), byte_off, smem);
             if ssc == 0u32 {
                 wve_simd(enc, WSIMD_I16X8_EXTEND_LOW_U8);
             }
@@ -2347,8 +2475,7 @@ fn wve_emit_dag_node_ex(
         } else {
             wve_v128_zero(enc);
             wve_simd(enc, WSIMD_V128_LOAD16_LANE);
-            wasm_byte(enc, wve_align_for(ssc, 1u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(ssc, 1u32), byte_off, smem);
             wasm_byte(enc, 0u32);
             if ssc == 0u32 {
                 wve_simd(enc, WSIMD_I16X8_EXTEND_LOW_U8);
@@ -2375,26 +2502,23 @@ fn wve_emit_dag_node_ex(
         let dmin_b = vp[s_off + sid * VPLAN_STREAM_STRIDE + 2];
         let byte_off = ((a2 - dmin_b) + step_off) << sc;
         let bytes = eff_lanes << sc;
+        let smem = wve_stream_mem(ctx, sid);
         wve_get(enc, i32b + sid);
         wve_get(enc, wve_vreg(locs, dst));
         if bytes == 16u32 {
             wve_simd(enc, WSIMD_V128_STORE);
-            wasm_byte(enc, wve_align_for(sc, 4u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 4u32), byte_off, smem);
         } else if bytes == 8u32 {
             wve_simd(enc, WSIMD_V128_STORE64_LANE);
-            wasm_byte(enc, wve_align_for(sc, 3u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 3u32), byte_off, smem);
             wasm_byte(enc, 0u32);
         } else if bytes == 4u32 {
             wve_simd(enc, WSIMD_V128_STORE32_LANE);
-            wasm_byte(enc, wve_align_for(sc, 2u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 2u32), byte_off, smem);
             wasm_byte(enc, 0u32);
         } else {
             wve_simd(enc, WSIMD_V128_STORE16_LANE);
-            wasm_byte(enc, wve_align_for(sc, 1u32));
-            write_uleb(enc, byte_off);
+            wve_memarg(enc, wve_align_for(sc, 1u32), byte_off, smem);
             wasm_byte(enc, 0u32);
         }
         return;
@@ -2908,7 +3032,8 @@ fn wve_try_u8_reduce_fast(ctx: &WasmVecCtx) -> Bool {
     let n_cnt = vp[po + VPLAN_F_NODE_CNT];
     let acc_sc = vp[a_off + 4];
     if vp[s_off + 4] != 0u32 || vp[s_off + 2] != vp[s_off + 3] || vp[a_off + 2] != VEC_RED_ADD ||
-        (acc_sc != 2u32 && acc_sc != 3u32) || vp[a_off + 5] != 0u32 {
+        (acc_sc != 2u32 && acc_sc != 3u32) || vp[a_off + 5] != 0u32 ||
+        wve_stream_mem(ctx, 0u32) != 0u32 {
         return false;
     }
     let enc = ctx.enc;
@@ -3156,7 +3281,7 @@ fn wve_try_bulk_mem_dag(ctx: &WasmVecCtx) -> Bool {
             wve_i32_const(enc, sc_st);
             wve_op(enc, 116u32); // i32.shl -> byte_count
         }
-        wve_mem_copy0(enc);
+        wve_mem_copy(enc, wve_stream_mem(ctx, s_dst), wve_stream_mem(ctx, s_src));
         wve_commit_inds(ctx);
         wve_end(enc);
         return true;
@@ -3191,7 +3316,7 @@ fn wve_try_bulk_mem_dag(ctx: &WasmVecCtx) -> Bool {
             wve_i32_const(enc, sc_st);
             wve_op(enc, 116u32);
         }
-        wve_mem_fill0(enc);
+        wve_mem_fill(enc, wve_stream_mem(ctx, s_dst));
         wve_commit_inds(ctx);
         wve_end(enc);
         return true;
