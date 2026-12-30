@@ -9915,7 +9915,13 @@ fn native_struct_word_immutable(module: Words, obj_ty: U32, word_off: U32) -> Bo
     let ty = repr_type(module, obj_ty);
     if !nominal_type(ty) { return false; }
     let shape = ty - 16384u32;
+    if shape + MOD_FN_STRIDE > module.length { return false; }
     if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT { return false; }
+    // Synthesized non-Dew struct shapes (`fe_synth_struct_shape`, C/Zig/Rust/K1)
+    // do not encode Dew's reversed-span `ns > ne` field-mutability convention and
+    // leave `MOD_FN_BODY_START == MOD_FN_BODY_END == 0`. Unions also alias offsets.
+    if module[shape + MOD_FN_BODY_START] >= module[shape + MOD_FN_BODY_END] { return false; }
+    if shape_is_union(module, shape) { return false; }
     let fields = module[shape + MOD_FN_CALLS_HEAD];
     let count = module[shape + MOD_FN_ARITY];
     if fields == 0u32 || count == 0u32 { return false; }
@@ -10020,10 +10026,13 @@ local fn native_cse_and_fwd_object_loads_it(tape: &InstructionTape, module: Word
             }
             mut_tab.truncate(wi);
             if own >= TAPE_FIRST_NODE && val >= TAPE_FIRST_NODE && val < n_nodes && mut_tab.length < 128u32 {
-                mut_tab.push(own);
-                mut_tab.push(off);
-                mut_tab.push((&tape.items[val]).item_type.raw());
-                mut_tab.push(val);
+                let vty = repr_type(module, (&tape.items[val]).item_type.raw());
+                if !owned_array(vty) || native_struct_word_immutable(module, (&tape.items[own]).item_type.raw(), off) {
+                    mut_tab.push(own);
+                    mut_tab.push(off);
+                    mut_tab.push((&tape.items[val]).item_type.raw());
+                    mut_tab.push(val);
+                }
             }
         } else if op == OP_OBJECT_LOAD && id != result {
             let own = nso_unalias_it(tape, (&tape.items[id]).prop_1);
@@ -19700,9 +19709,13 @@ local fn dae_try_promote_const_fn_it(module: Words, fn_row: U32, tape: &Instruct
         decreases n_nodes - id
         let op = (&tape.items[id]).kind.raw();
         if op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RUNTIME_CALL ||
-            op == OP_TRAP || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_MATCH_TABLE ||
+            op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
             (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) ||
-            op == OP_MEM_STORE || op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE ||
+            op == OP_MEM_LOAD || op == OP_MEM_STORE ||
+            op == OP_OBJECT_LOAD || op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE ||
+            op == OP_OBJECT_COPY || op == OP_OBJECT_REGION ||
+            op == OP_BYTES_LOAD8 || op == OP_ATOMIC_LOAD || native_mut_effect_op(op) ||
             op == OP_BLACK_BOX || (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) ||
             packed_mem_op(op) || (op == OP_BLOCK && (&tape.items[id]).prop_2 > id) ||
             (op == OP_EDGE && (&tape.items[id]).prop_2 < id) {
@@ -20433,8 +20446,8 @@ local fn midend_lookup_routine(keys: Words, vals: Words, mask: U32, fn_row: U32)
     U32_MAX
 }
 
-local fn midend_mark_spawn_workers(module: Words, rkeys: Words, rvals: Words, rmask: U32, is_spawn: Words) -> Unit {
-    if !has_module_info(module) { return; }
+local fn midend_mark_spawn_workers(module: Words, rkeys: Words, rvals: Words, rmask: U32, is_spawn: Words) -> Bool {
+    if !has_module_info(module) { return false; }
     var sp_req = module[module_info(module) + MOD_INFO_SPAWN_SITES];
     var sp_guard = 0u32;
     while sp_req != 0u32 && sp_req + 2u32 < module.length && sp_guard < 4096u32 {
@@ -20446,6 +20459,19 @@ local fn midend_mark_spawn_workers(module: Words, rkeys: Words, rvals: Words, rm
         sp_req = module[sp_req + 2u32];
         sp_guard = sp_guard + 1u32;
     }
+    if sp_req != 0u32 {
+        // Truncated or malformed spawn-site list: fail closed by marking all routines as spawn workers.
+        var si = 0u32;
+        let slen = is_spawn.length;
+        while si < slen {
+            invariant si <= slen
+            decreases slen - si
+            is_spawn[si] = 1u32;
+            si = si + 1u32;
+        }
+        return true;
+    }
+    false
 }
 
 local fn midend_scrub_dbg_dead_vals_it(tape: &InstructionTape, dbg: Words, clear_nodes: Words) -> Unit {
@@ -20467,18 +20493,32 @@ local fn midend_scrub_dbg_dead_vals_it(tape: &InstructionTape, dbg: Words, clear
                 var bad = false;
                 if (mode_w & 256u32) == 0u32 {
                     let p0 = dbg[rec + 3u32];
-                    if p0 < TAPE_FIRST_NODE || p0 >= n_nodes ||
-                        (&tape.items[p0]).kind.raw() == OP_TOMBSTONE ||
-                        (has_clear && p0 < clear_nodes.length && clear_nodes[p0] != 0u32) {
+                    if p0 < TAPE_FIRST_NODE || p0 >= n_nodes {
                         bad = true;
+                    } else {
+                        let u0 = nso_unalias_it(tape, p0);
+                        if (&tape.items[p0]).kind.raw() == OP_TOMBSTONE ||
+                            u0 < TAPE_FIRST_NODE || u0 >= n_nodes ||
+                            (&tape.items[u0]).kind.raw() == OP_TOMBSTONE ||
+                            (has_clear && p0 < clear_nodes.length && clear_nodes[p0] != 0u32) ||
+                            (has_clear && u0 < clear_nodes.length && clear_nodes[u0] != 0u32) {
+                            bad = true;
+                        }
                     }
                 }
                 if !bad && (mode_w & 512u32) == 0u32 {
                     let p1 = dbg[rec + 4u32];
-                    if p1 < TAPE_FIRST_NODE || p1 >= n_nodes ||
-                        (&tape.items[p1]).kind.raw() == OP_TOMBSTONE ||
-                        (has_clear && p1 < clear_nodes.length && clear_nodes[p1] != 0u32) {
+                    if p1 < TAPE_FIRST_NODE || p1 >= n_nodes {
                         bad = true;
+                    } else {
+                        let u1 = nso_unalias_it(tape, p1);
+                        if (&tape.items[p1]).kind.raw() == OP_TOMBSTONE ||
+                            u1 < TAPE_FIRST_NODE || u1 >= n_nodes ||
+                            (&tape.items[u1]).kind.raw() == OP_TOMBSTONE ||
+                            (has_clear && p1 < clear_nodes.length && clear_nodes[p1] != 0u32) ||
+                            (has_clear && u1 < clear_nodes.length && clear_nodes[u1] != 0u32) {
+                            bad = true;
+                        }
                     }
                 }
                 if bad {
@@ -20594,21 +20634,15 @@ local fn midend_record_call_edge(module: Words, caller: U32, callee: U32) -> Uni
 }
 
 local fn midend_copy_extra_decl_flags(module: Words, src: U32, dst: U32) -> Unit {
-    let head = module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS];
-    if head == 0u32 {
-        prove head == 0u32
-        return;
+    if module[module_info(module) + MOD_INFO_EXTRA_DECL_FLAGS] == 0u32 { return; }
+    let target = if specialized_routine(module, src) { module[src + 24u32] } else { src };
+    let excluded = DECL_EXTRA_RAW_EXPORT | DECL_EXTRA_PROOF_UNIT | DECL_EXTRA_SPEC_FN | DECL_EXTRA_VARIADIC;
+    let copy_mask = DECL_EXTRA_MASK & (U32_MAX ^ excluded);
+    let flags = decl_fast_flags_get(module, target) & copy_mask;
+    prove flags <= copy_mask
+    if flags != 0u32 {
+        record_decl_extra_flag(module, dst, flags);
     }
-    prove head != 0u32
-    if decl_has_extra_flag(module, src, DECL_EXTRA_FLAT_MEM) { record_decl_extra_flag(module, dst, DECL_EXTRA_FLAT_MEM); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_STRICT_IEEE) { record_decl_extra_flag(module, dst, DECL_EXTRA_STRICT_IEEE); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_ZIG_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_ZIG_FN); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_RUST_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_RUST_FN); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_K1_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_K1_FN); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_LEAN_FN) { record_decl_extra_flag(module, dst, DECL_EXTRA_LEAN_FN); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_NORETURN) { record_decl_extra_flag(module, dst, DECL_EXTRA_NORETURN); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_NOINLINE) { record_decl_extra_flag(module, dst, DECL_EXTRA_NOINLINE); }
-    if decl_has_extra_flag(module, src, DECL_EXTRA_NONREENTRANT_RT_LEAF) { record_decl_extra_flag(module, dst, DECL_EXTRA_NONREENTRANT_RT_LEAF); }
 }
 
 local fn midend_blk_dominates(idom: Words, dom_b: U32, sub_b: U32) -> Bool {
@@ -20704,7 +20738,7 @@ local fn spec_analyze_callee_params(module: Words, f: U32, tape: &InstructionTap
         }
         active_nodes = active_nodes + 1u32;
         if active_nodes > SPEC_MAX_CALLEE_NODES { return 0u32; }
-        if op == OP_BYTES_LITERAL || op == OP_CALL_INDIRECT { return 0u32; }
+        if op == OP_BYTES_LITERAL || op == OP_CALL_INDIRECT || op == OP_MATCH_TABLE { return 0u32; }
         if op == OP_CALL && (&tape.items[id]).prop_1 == f { return 0u32; }
         if op == OP_PARAM || op == OP_PARAM_U8 {
             if id >= mark { return 0u32; }
@@ -20713,7 +20747,7 @@ local fn spec_analyze_callee_params(module: Words, f: U32, tape: &InstructionTap
             param_seen = param_seen | (1u32 << ord);
             let pty = repr_type(module, parameter_type(module, f, ord));
             let nty = repr_type(module, (&tape.items[id]).item_type.raw());
-            if op == OP_PARAM && dae_scalar_const_type(pty) && nty == pty {
+            if op == OP_PARAM && dae_scalar_const_type(pty) && !float_type(pty) && nty == pty {
                 p_ord[id] = ord + 1u32;
             }
         } else if op == OP_REBRAND || op == OP_U32_FROM_U8 ||
@@ -20747,11 +20781,6 @@ local fn spec_analyze_callee_params(module: Words, f: U32, tape: &InstructionTap
             if c >= TAPE_FIRST_NODE && c < id {
                 let co = if p_ord[c] != 0u32 { p_ord[c] } else { cmp_ord[c] };
                 if co != 0u32 { spec_mask = spec_mask | (1u32 << (co - 1u32)); }
-            }
-        } else if op == OP_MATCH_TABLE {
-            let s = nso_unalias_it(tape, (&tape.items[id]).prop_1);
-            if s >= TAPE_FIRST_NODE && s < id && p_ord[s] != 0u32 {
-                spec_mask = spec_mask | (1u32 << (p_ord[s] - 1u32));
             }
         } else if op == OP_SELECT {
             let c = nso_unalias_it(tape, (&tape.items[id]).prop_6);
@@ -20825,8 +20854,10 @@ local fn spec_fold_const_select_guards_it(tape: &InstructionTape, result_in: U32
         if op == OP_SELECT && id != res {
             let c = nso_unalias_it(tape, (&tape.items[id]).prop_6);
             if c >= TAPE_FIRST_NODE && c < id && (&tape.items[c]).kind.raw() == OP_CONST {
+                let cty = (&tape.items[c]).item_type.raw();
                 let cb = nso_const_bits_it(tape, c);
-                let chosen = nso_unalias_it(tape, if cb != 0u64 { (&tape.items[id]).prop_1 } else { (&tape.items[id]).prop_2 });
+                let c_nz = if is_wide(cty) { cb != 0u64 } else { u32_low(cb) != 0u32 };
+                let chosen = nso_unalias_it(tape, if c_nz { (&tape.items[id]).prop_1 } else { (&tape.items[id]).prop_2 });
                 if chosen >= TAPE_FIRST_NODE && chosen < id &&
                     (&tape.items[chosen]).item_type.raw() == (&tape.items[id]).item_type.raw() {
                     (&tape.items[id]).kind = ItemKind::ItemKind(OP_ALIAS);
@@ -20843,8 +20874,10 @@ local fn spec_fold_const_select_guards_it(tape: &InstructionTape, result_in: U32
         } else if op == OP_GUARD_ZERO {
             let v = nso_unalias_it(tape, (&tape.items[id]).prop_1);
             if v >= TAPE_FIRST_NODE && v < id && (&tape.items[v]).kind.raw() == OP_CONST {
+                let vty = (&tape.items[v]).item_type.raw();
                 let cb = nso_const_bits_it(tape, v);
-                if cb != 0u64 {
+                let v_nz = if is_wide(vty) { cb != 0u64 } else { u32_low(cb) != 0u32 };
+                if v_nz {
                     tape.node_tombstone(NodeId::NodeId(id));
                 }
             }
@@ -20867,8 +20900,10 @@ local fn spec_fold_const_select_guards_it(tape: &InstructionTape, result_in: U32
         if res >= TAPE_FIRST_NODE && res < n_nodes { res = nso_unalias_it(tape, res); }
         mem2reg_fold_consts_it(tape, true);
     }
+    native_thread_const_phi_branches(tape, res);
     res = native_fold_const_branches(tape, res);
     native_thread_const_phi_branches(tape, res);
+    res = native_fold_const_branches(tape, res);
     let _ = native_relabel_control_it(tape);
     res
 }
@@ -20893,12 +20928,13 @@ local fn spec_alloc_clone_row(module: Words, orig: U32) -> U32 {
     module[mrow + MOD_FN_STATE] = MOD_FN_STATE_VARYING;
     module[mrow + MOD_FN_FOLD_LO] = 0u32;
     module[mrow + MOD_FN_FOLD_HI] = 0u32;
+    module[mrow + MOD_FN_CALLS_HEAD] = 0u32;
+    module[mrow + MOD_FN_CALLS_TAIL] = 0u32;
     module[mrow + MOD_FN_INDEX] = 1u32;
     module[mrow + MOD_FN_BODY_STORE] = 0u32;
     module[mrow + MOD_FN_SIG_FLAGS] = module[orig + MOD_FN_SIG_FLAGS] &
         (U32_MAX ^ (MOD_FLAG_EXPOSED | MOD_FLAG_SPEC_ENUM | MOD_FLAG_TEST | MOD_FLAG_BENCH));
-    let clear_eff = DECL_NR_CHECKED_BIT | DECL_NR_OK_BIT | DECL_NS_CHECKED_BIT | DECL_NS_OK_BIT |
-        DECL_DISTINCT_REF_PARAMS_BIT | DECL_BAD_DISTINCT_REF_BIT | DECL_PARAM_PAIR_CALL_BIT;
+    let clear_eff = DECL_DISTINCT_REF_PARAMS_BIT | DECL_BAD_DISTINCT_REF_BIT | DECL_PARAM_PAIR_CALL_BIT;
     module[mrow + MOD_FN_EFFECTS] = module[orig + MOD_FN_EFFECTS] & (U32_MAX ^ clear_eff);
     let gtail = module[info + MOD_INFO_GEN_FN_TAIL];
     if gtail == 0u32 {
@@ -20907,7 +20943,13 @@ local fn spec_alloc_clone_row(module: Words, orig: U32) -> U32 {
         module[gtail + 26u32] = mrow;
     }
     module[info + MOD_INFO_GEN_FN_TAIL] = mrow;
+    module[info + MOD_INFO_GEN_FN_COUNT] = module[info + MOD_INFO_GEN_FN_COUNT] + 1u32;
     midend_copy_extra_decl_flags(module, orig, mrow);
+    let attr_src = if specialized_routine(module, orig) { module[orig + 24u32] } else { orig };
+    let sec_span = find_section_attr(module, attr_src);
+    if sec_span != 0u64 { record_section_attr(module, mrow, sec_span); }
+    let loc_tok = routine_locality(module, attr_src);
+    if loc_tok != 0u64 { record_locality(module, mrow, loc_tok); }
     mark_decl_used(module, mrow);
     mrow
 }
@@ -21031,6 +21073,7 @@ local fn spec_scan_one_caller(sctx: &SpecModCtx, ri: U32) -> Unit {
     let module = sctx.module;
     let caller = sctx.routines[ri];
     if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN ||
+        module[caller + MOD_FN_CALLS_HEAD] == 0u32 ||
         (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
         module[caller + MOD_FN_BODY_STORE] == 0u32 {
         return;
@@ -21204,22 +21247,23 @@ local fn spec_rewrite_one_caller(sctx: &SpecModCtx, ri: U32) -> Unit {
     }
 }
 
+local struct MidendRoutineIdx {
+    rkeys: Words
+    rvals: Words
+    rmask: U32
+    is_spawn: Words
+}
+
 local fn midend_const_arg_specialize_module(
     module: Words,
     routines: Words,
+    ridx: &MidendRoutineIdx,
     pbufs: &DaePackBufs,
     tape: &InstructionTape,
     dbg: Words
 ) -> Bool {
     let n_orig = routines.length;
     if n_orig == 0u32 || module[0] <= 2u32 { return false; }
-
-    let rkeys_buf: Array<U32> = [];
-    let rvals_buf: Array<U32> = [];
-    let rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
-    let is_spawn_buf: Array<U32> = [];
-    append_zero_words(&is_spawn_buf, n_orig);
-    midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
 
     let spec_masks_buf: Array<U32> = [];
     append_zero_words(&spec_masks_buf, n_orig);
@@ -21229,7 +21273,7 @@ local fn midend_const_arg_specialize_module(
         invariant ri <= n_orig
         decreases n_orig - ri
         let f = routines[ri];
-        if is_spawn_buf[ri] == 0u32 && spec_callee_eligible(module, f) {
+        if ridx.is_spawn[ri] == 0u32 && spec_callee_eligible(module, f) {
             tape.reset();
             let _ = load_body_it(module, module[f + MOD_FN_BODY_STORE], tape);
             let sm = spec_analyze_callee_params(module, f, tape);
@@ -21254,9 +21298,9 @@ local fn midend_const_arg_specialize_module(
     let sctx = SpecModCtx::{
         module: module
         routines: routines
-        rkeys: &rkeys_buf
-        rvals: &rvals_buf
-        rmask: rmask
+        rkeys: ridx.rkeys
+        rvals: ridx.rvals
+        rmask: ridx.rmask
         n_orig: n_orig
         spec_masks: &spec_masks_buf
         ents: &ents_buf
@@ -21370,6 +21414,19 @@ local fn midend_const_arg_specialize_module(
                 let res2 = spec_fold_const_select_guards_it(tape, res1.raw());
                 let res3 = dae_dce_pure(tape, NodeId::NodeId(res2), &dce_used_buf);
                 midend_scrub_dbg_dead_vals_it(tape, dbg, &empty_clear);
+                // Rebuild clone_row's call edges from surviving OP_CALLs after folding/DCE.
+                let cl_n = tape.len();
+                if cl_n > TAPE_FIRST_NODE {
+                    var cl_id = TAPE_FIRST_NODE;
+                    while cl_id < cl_n {
+                        invariant cl_id >= TAPE_FIRST_NODE && cl_id <= cl_n
+                        decreases cl_n - cl_id
+                        if (&tape.items[cl_id]).kind.raw() == OP_CALL {
+                            midend_record_call_edge(module, clone_row, (&tape.items[cl_id]).prop_1);
+                        }
+                        cl_id = cl_id + 1u32;
+                    }
+                }
                 dae_try_promote_const_fn_it(module, clone_row, tape, res3);
                 module[clone_row + MOD_FN_BODY_STORE] = dae_save_body_recycle_it(module, clone_row, tape, res3, dbg, pbufs);
                 module[clone_row + MOD_FN_BODY_FLAGS] = module[clone_row + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
@@ -21666,7 +21723,7 @@ local fn unbox_analyze_callee_it(
                                     }
                                 }
                             }
-                        } else if svc == SVC_REF_PROBE && (&tape.items[al0]).prop_2 == 0u32 {
+                        } else if svc == SVC_REF_PROBE && (&tape.items[al0]).prop_2 == 0u32 && pre_used[id] == 0u32 {
                             arg_ok[al0] = 1u32;
                             p_used_ok[ord] = 1u32;
                         }
@@ -21772,6 +21829,9 @@ local fn unbox_caller_scan_meta(ci: &UnboxCallerInfo) -> Unit {
         } else if op == OP_OBJECT_REPLACE {
             let tgt = nso_unalias_it(tape, (&tape.items[id]).prop_1);
             if tgt >= TAPE_FIRST_NODE && tgt < n_nodes { ci.replaced[tgt] = 1u32; }
+        } else if op == OP_OBJECT_STORE && ci.has_any_replace {
+            let val = nso_unalias_it(tape, (&tape.items[id]).prop_2);
+            if val >= TAPE_FIRST_NODE && val < n_nodes { ci.replaced[val] = 1u32; }
         } else if op == OP_EDGE {
             let dst = (&tape.items[id]).prop_2;
             if dst >= TAPE_FIRST_NODE && dst < id {
@@ -21783,6 +21843,74 @@ local fn unbox_caller_scan_meta(ci: &UnboxCallerInfo) -> Unit {
     }
 }
 
+local fn unbox_arg_may_touch(
+    module: Words,
+    tape: &InstructionTape,
+    arg_node: U32,
+    target_c: U32,
+    target_is_local: Bool
+) -> Bool {
+    let n_nodes = tape.len();
+    var cur = nso_unalias_it(tape, arg_node);
+    if cur < TAPE_FIRST_NODE || cur >= n_nodes { return false; }
+    var has_ref_ty = false;
+    var steps = 0u32;
+    while steps < 8u32 {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        if cur == target_c { return true; }
+        let cty = repr_type(module, (&tape.items[cur]).item_type.raw());
+        if array_reference(cty) || owned_array(cty) || nominal_type(cty) {
+            has_ref_ty = true;
+        }
+        let op = (&tape.items[cur]).kind.raw();
+        if op == OP_OBJECT_LOAD || op == OP_REBRAND {
+            cur = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+        } else if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_BORROW || svc == SVC_ARRAY_REF || svc == SVC_VIEW_OPEN {
+                let al0 = (&tape.items[cur]).prop_2;
+                if al0 >= TAPE_FIRST_NODE && al0 < n_nodes && (&tape.items[al0]).kind.raw() == OP_ARG_LINK {
+                    cur = nso_unalias_it(tape, (&tape.items[al0]).prop_1);
+                } else {
+                    return true;
+                }
+            } else {
+                break;
+            }
+        } else if op == OP_I64_ADD {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if l >= TAPE_FIRST_NODE && l < cur && r >= TAPE_FIRST_NODE && r < cur {
+                if (&tape.items[r]).kind.raw() == OP_CONST { cur = l; }
+                else if (&tape.items[l]).kind.raw() == OP_CONST { cur = r; }
+                else { break; }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        if cur < TAPE_FIRST_NODE || cur >= n_nodes { return true; }
+        steps = steps + 1u32;
+    }
+    if cur == target_c || steps == 8u32 { return true; }
+    let rty = repr_type(module, (&tape.items[cur]).item_type.raw());
+    if array_reference(rty) || owned_array(rty) || nominal_type(rty) {
+        has_ref_ty = true;
+    }
+    if !has_ref_ty { return false; }
+    let rop = (&tape.items[cur]).kind.raw();
+    let cur_is_local = rop == OP_OBJECT_ALLOC ||
+        (rop == OP_RUNTIME_CALL && (
+            ((&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW ||
+            ((&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8
+        ));
+    if cur_is_local { return false; }
+    if target_is_local && rop == OP_PARAM { return false; }
+    true
+}
+
 local fn unbox_container_live_at(
     ci: &UnboxCallerInfo,
     c: U32,
@@ -21792,8 +21920,9 @@ local fn unbox_container_live_at(
 ) -> Bool {
     let tape = ci.tape;
     let n_nodes = tape.len();
-    if c < TAPE_FIRST_NODE || c >= n_nodes || c >= call_id || borrow_id >= call_id { return false; }
+    if c < TAPE_FIRST_NODE || c >= n_nodes || call_id >= n_nodes || c >= call_id || borrow_id >= call_id { return false; }
     if ci.replaced[c] != 0u32 { return false; }
+    if !is_local_alloc && ci.has_any_replace { return false; }
 
     // Check container dominates call_id if caller has control flow.
     if is_local_alloc {
@@ -21828,23 +21957,45 @@ local fn unbox_container_live_at(
         }
     }
 
-    // Reject if `c` is passed as an owned arg to an intervening OP_CALL between borrow_id and call_id.
+    // Extend scan through loop backedges when the borrow is hoisted outside a loop enclosing call_id.
+    var scan_end = call_id;
+    let llen_b = ci.loops.length;
+    var li_b = 0u32;
+    while li_b < llen_b && llen_b - li_b >= 2u32 {
+        invariant li_b <= llen_b
+        decreases llen_b - li_b
+        let lhdr = ci.loops[li_b];
+        let lback = ci.loops[li_b + 1u32];
+        if borrow_id < lhdr && call_id >= lhdr && call_id <= lback {
+            let end_cand = if lback < n_nodes { lback + 1u32 } else { n_nodes };
+            if end_cand > scan_end { scan_end = end_cand; }
+        }
+        li_b = li_b + 2u32;
+    }
+    if scan_end < call_id { scan_end = call_id; }
+
+    // Reject if any intervening OP_CALL (including past call_id before a loop backedge)
+    // may touch or alias `c` (peeling borrow/ref/object-load wrappers and failing closed on aliasing params).
     var scan = borrow_id + 1u32;
-    while scan < call_id {
-        invariant scan <= call_id
-        decreases call_id - scan
-        let sop = (&tape.items[scan]).kind.raw();
-        if sop == OP_CALL_INDIRECT { return false; }
-        if sop == OP_CALL {
-            var al = (&tape.items[scan]).prop_2;
-            var steps = 0u32;
-            while al >= TAPE_FIRST_NODE && al < n_nodes &&
-                (&tape.items[al]).kind.raw() == OP_ARG_LINK && steps < 33u32 {
-                invariant steps <= 33u32
-                decreases 33u32 - steps
-                if nso_unalias_it(tape, (&tape.items[al]).prop_1) == c { return false; }
-                al = (&tape.items[al]).prop_2;
-                steps = steps + 1u32;
+    while scan < scan_end {
+        invariant scan <= scan_end
+        decreases scan_end - scan
+        if scan != call_id {
+            let sop = (&tape.items[scan]).kind.raw();
+            if sop == OP_CALL_INDIRECT { return false; }
+            if sop == OP_CALL {
+                var al = (&tape.items[scan]).prop_2;
+                var steps = 0u32;
+                while al >= TAPE_FIRST_NODE && al < n_nodes &&
+                    (&tape.items[al]).kind.raw() == OP_ARG_LINK && steps < 33u32 {
+                    invariant steps <= 33u32
+                    decreases 33u32 - steps
+                    if unbox_arg_may_touch(ci.module, tape, (&tape.items[al]).prop_1, c, is_local_alloc) {
+                        return false;
+                    }
+                    al = (&tape.items[al]).prop_2;
+                    steps = steps + 1u32;
+                }
             }
         }
         scan = scan + 1u32;
@@ -22063,7 +22214,7 @@ local fn unbox_rewrite_callee_it(
                     if kd == 1u32 {
                         let asvc = unbox_view_to_array_svc(svc);
                         if asvc != 0u32 {
-                            (&tape.items[id]).prop_1 = (raw_svc & (U32_MAX ^ RUNTIME_SVC_MASK)) | asvc;
+                            (&tape.items[id]).prop_1 = (raw_svc & (U32_MAX ^ (RUNTIME_SVC_MASK | RUNTIME_SVC_PROVEN_BOUNDS_BIT))) | asvc;
                             (&tape.items[al0]).prop_1 = base_p;
                             added_svcs = added_svcs | (1u32 << asvc);
                         } else if svc == SVC_VIEW_OPEN {
@@ -22130,7 +22281,8 @@ local fn unbox_rewrite_callee_it(
         module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | added_svcs;
         module[info] = module[info] | added_svcs;
     }
-    let clr_nr = DECL_NR_CHECKED_BIT | DECL_NR_OK_BIT | DECL_NS_CHECKED_BIT | DECL_NS_OK_BIT;
+    let clr_nr = DECL_NR_CHECKED_BIT | DECL_NR_OK_BIT | DECL_NS_CHECKED_BIT | DECL_NS_OK_BIT |
+        DECL_DISTINCT_REF_PARAMS_BIT | DECL_BAD_DISTINCT_REF_BIT | DECL_PARAM_PAIR_CALL_BIT;
     module[f + MOD_FN_EFFECTS] = module[f + MOD_FN_EFFECTS] & (U32_MAX ^ clr_nr);
     module[f + MOD_FN_BODY_STORE] = dae_save_body_recycle_it(module, f, tape, res_final, dbg, pbufs);
     module[f + MOD_FN_BODY_FLAGS] = module[f + MOD_FN_BODY_FLAGS] | MOD_BODY_SAVED_TAPE;
@@ -22148,6 +22300,7 @@ local struct UnboxRoundCtx {
     kinds: Words
     want_ty: Words
     has_cand: Words
+    may_call: Words
     has_caller: Words
     caller_hit: Words
     unboxed_fn: Words
@@ -22160,19 +22313,90 @@ local struct UnboxRoundCtx {
     pbufs: &DaePackBufs
 }
 
+local fn unbox_kill_callees_from_edges(uctx: &UnboxRoundCtx, caller: U32) -> Unit {
+    let module = uctx.module;
+    let mlen = module.length;
+    var edge = module[caller + MOD_FN_CALLS_HEAD];
+    var steps = 0u32;
+    let max_steps = mlen / 2u32 + 1u32;
+    while edge != 0u32 && edge + 1u32 < mlen && steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        let callee = module[edge];
+        let cci = midend_lookup_routine(uctx.rkeys, uctx.rvals, uctx.rmask, callee);
+        if cci != U32_MAX && cci < uctx.n_routines && uctx.has_cand[cci] != 0u32 {
+            let ar = module[callee + MOD_FN_ARITY];
+            let kb = uctx.kbase[cci];
+            var zk = 0u32;
+            while zk < ar {
+                invariant zk <= ar
+                decreases ar - zk
+                uctx.kinds[kb + zk] = 0u32;
+                zk = zk + 1u32;
+            }
+        }
+        edge = module[edge + 1u32];
+        steps = steps + 1u32;
+    }
+}
+
+local fn unbox_same_call_aliases(
+    module: Words,
+    tape: &InstructionTape,
+    cr: U32,
+    ar: U32,
+    ord: U32,
+    u_c: U32
+) -> Bool {
+    let n_nodes = tape.len();
+    if u_c < TAPE_FIRST_NODE || u_c >= n_nodes || cr < TAPE_FIRST_NODE || cr >= n_nodes { return true; }
+    let uop = (&tape.items[u_c]).kind.raw();
+    let u_is_local = uop == OP_OBJECT_ALLOC ||
+        (uop == OP_RUNTIME_CALL && (
+            ((&tape.items[u_c]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW ||
+            ((&tape.items[u_c]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8
+        ));
+    let has_own = uop == OP_OBJECT_LOAD;
+    let u_own = if has_own { nso_unalias_it(tape, (&tape.items[u_c]).prop_1) } else { 0u32 };
+    let own_is_local = has_own && u_own >= TAPE_FIRST_NODE && u_own < n_nodes &&
+        (&tape.items[u_own]).kind.raw() == OP_OBJECT_ALLOC;
+    var al2 = (&tape.items[cr]).prop_2;
+    var ord2 = 0u32;
+    while al2 >= TAPE_FIRST_NODE && al2 < n_nodes &&
+        (&tape.items[al2]).kind.raw() == OP_ARG_LINK && ord2 < ar {
+        invariant ord2 <= ar
+        decreases ar - ord2
+        if ord2 != ord {
+            let oa = (&tape.items[al2]).prop_1;
+            if unbox_arg_may_touch(module, tape, oa, u_c, u_is_local) ||
+                (has_own && unbox_arg_may_touch(module, tape, oa, u_own, own_is_local)) {
+                return true;
+            }
+        }
+        ord2 = ord2 + 1u32;
+        al2 = (&tape.items[al2]).prop_2;
+    }
+    false
+}
+
 local fn unbox_scan_one_caller(uctx: &UnboxRoundCtx, ri: U32) -> Unit {
     let module = uctx.module;
     let caller = uctx.routines[ri];
-    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN ||
-        (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
+    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN { return; }
+    if (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
         module[caller + MOD_FN_BODY_STORE] == 0u32 {
+        unbox_kill_callees_from_edges(uctx, caller);
         return;
     }
+    if uctx.may_call[ri] == 0u32 { return; }
     let tape = uctx.tape;
     tape.reset();
     let _ = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
     let n_nodes = tape.len();
-    if n_nodes <= TAPE_FIRST_NODE { return; }
+    if n_nodes <= TAPE_FIRST_NODE {
+        unbox_kill_callees_from_edges(uctx, caller);
+        return;
+    }
     var calls_any = false;
     var has_rep = false;
     let scan_m = MASK_OP_CALL | (1u64 << u32_pair(OP_OBJECT_REPLACE, 0u32));
@@ -22244,7 +22468,9 @@ local fn unbox_scan_one_caller(uctx: &UnboxRoundCtx, ri: U32) -> Unit {
                         let kd = uctx.kinds[kb + ord];
                         if kd != 0u32 {
                             let u_c = unbox_extract_live_arg(ci_info, kd, uctx.want_ty[kb + ord], (&tape.items[al]).prop_1, cr);
-                            if u_c == 0u32 { uctx.kinds[kb + ord] = 0u32; }
+                            if u_c == 0u32 || unbox_same_call_aliases(module, tape, cr, ar, ord, u_c) {
+                                uctx.kinds[kb + ord] = 0u32;
+                            }
                         }
                         ord = ord + 1u32;
                         al = (&tape.items[al]).prop_2;
@@ -22385,6 +22611,7 @@ local fn unbox_rewrite_one_caller(uctx: &UnboxRoundCtx, ri: U32) -> Unit {
 local fn midend_unbox_borrows_round(
     module: Words,
     routines: Words,
+    ridx: &MidendRoutineIdx,
     pbufs: &DaePackBufs,
     tape: &InstructionTape,
     dbg: Words
@@ -22392,13 +22619,10 @@ local fn midend_unbox_borrows_round(
     // Returns bit 0 = any unboxed, bit 1 = runtime_flags_lo changed.
     let n_routines = routines.length;
     if n_routines == 0u32 { return 0u32; }
-
-    let rkeys_buf: Array<U32> = [];
-    let rvals_buf: Array<U32> = [];
-    let rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
-    let is_spawn_buf: Array<U32> = [];
-    append_zero_words(&is_spawn_buf, n_routines);
-    midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
+    let rkeys = ridx.rkeys;
+    let rvals = ridx.rvals;
+    let rmask = ridx.rmask;
+    let is_spawn = ridx.is_spawn;
 
     // Stage 1: Callee candidacy & escape analysis.
     let kbase_buf: Array<U32> = [];
@@ -22419,7 +22643,7 @@ local fn midend_unbox_borrows_round(
         decreases n_routines - ri
         let f = routines[ri];
         kbase_buf.push(kinds_buf.length);
-        if is_spawn_buf[ri] == 0u32 && unbox_callee_has_cand_param(module, f) {
+        if is_spawn[ri] == 0u32 && unbox_callee_has_cand_param(module, f) {
             let ar = module[f + MOD_FN_ARITY];
             let _ = reset_words(&local_k_buf, 0u32);
             append_zero_words(&local_k_buf, ar);
@@ -22447,6 +22671,77 @@ local fn midend_unbox_borrows_round(
     }
     if !any_cand { return 0u32; }
 
+    // Filter Stage-2 callers via MOD_FN_CALLS_HEAD (4-hop closure through small inlineable helpers
+    // so callers that could have received a candidate call via dew_midend_inline_module are covered,
+    // while unrelated callers and leaves are never decoded).
+    let reach_buf: Array<U32> = [];
+    let next_reach_buf: Array<U32> = [];
+    let may_call_buf: Array<U32> = [];
+    append_zero_words(&reach_buf, n_routines);
+    append_zero_words(&next_reach_buf, n_routines);
+    append_zero_words(&may_call_buf, n_routines);
+    var hi = 0u32;
+    while hi < n_routines {
+        invariant hi <= n_routines
+        decreases n_routines - hi
+        reach_buf[hi] = has_cand_buf[hi];
+        hi = hi + 1u32;
+    }
+    let mlen_mc = module.length;
+    let max_e_mc = mlen_mc / 2u32 + 1u32;
+    var hop = 0u32;
+    while hop < 4u32 {
+        invariant hop <= 4u32
+        decreases 4u32 - hop
+        var any_new = false;
+        var fi = 0u32;
+        while fi < n_routines {
+            invariant fi <= n_routines
+            decreases n_routines - fi
+            if may_call_buf[fi] == 0u32 {
+                let cf = routines[fi];
+                if module[cf + MOD_FN_KIND] < MOD_KIND_EXTERN {
+                    var edge = module[cf + MOD_FN_CALLS_HEAD];
+                    var steps = 0u32;
+                    while edge != 0u32 && edge + 1u32 < mlen_mc && steps < max_e_mc {
+                        invariant steps <= max_e_mc
+                        decreases max_e_mc - steps
+                        let ce = module[edge];
+                        let cci = midend_lookup_routine(rkeys, rvals, rmask, ce);
+                        if cci != U32_MAX && cci < n_routines && reach_buf[cci] != 0u32 {
+                            may_call_buf[fi] = 1u32;
+                            if hop < 3u32 && !is_flat_mem_fn(module, cf) && !recursive_function(module, cf) {
+                                let cp = module[cf + MOD_FN_BODY_STORE];
+                                if cp == 0u32 || (cp + PACKED_BODY_WORDS_OFF < mlen_mc && module[cp + PACKED_BODY_WORDS_OFF] <= 8000u32) {
+                                    if reach_buf[fi] == 0u32 {
+                                        next_reach_buf[fi] = 1u32;
+                                        any_new = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        edge = module[edge + 1u32];
+                        steps = steps + 1u32;
+                    }
+                }
+            }
+            fi = fi + 1u32;
+        }
+        if !any_new { break; }
+        fi = 0u32;
+        while fi < n_routines {
+            invariant fi <= n_routines
+            decreases n_routines - fi
+            if next_reach_buf[fi] != 0u32 {
+                reach_buf[fi] = 1u32;
+                next_reach_buf[fi] = 0u32;
+            }
+            fi = fi + 1u32;
+        }
+        hop = hop + 1u32;
+    }
+
     // Stage 2: Whole-module call-site safety verification.
     let blk_of_buf: Array<U32> = [];
     let idom_buf: Array<U32> = [];
@@ -22472,14 +22767,15 @@ local fn midend_unbox_borrows_round(
     let uctx = UnboxRoundCtx::{
         module: module
         routines: routines
-        rkeys: &rkeys_buf
-        rvals: &rvals_buf
+        rkeys: rkeys
+        rvals: rvals
         rmask: rmask
         n_routines: n_routines
         kbase: &kbase_buf
         kinds: &kinds_buf
         want_ty: &want_ty_buf
         has_cand: &has_cand_buf
+        may_call: &may_call_buf
         has_caller: &has_caller_buf
         caller_hit: &caller_hit_buf
         unboxed_fn: &unboxed_fn_buf
@@ -22552,6 +22848,7 @@ local fn midend_unbox_borrows_round(
 local fn midend_unbox_borrows_module(
     module: Words,
     routines: Words,
+    ridx: &MidendRoutineIdx,
     pbufs: &DaePackBufs,
     tape: &InstructionTape,
     dbg: Words
@@ -22562,7 +22859,7 @@ local fn midend_unbox_borrows_module(
     while round < 2u32 {
         invariant round <= 2u32
         decreases 2u32 - round
-        let rf = midend_unbox_borrows_round(module, routines, pbufs, tape, dbg);
+        let rf = midend_unbox_borrows_round(module, routines, ridx, pbufs, tape, dbg);
         if (rf & 1u32) == 0u32 { break; }
         res_flags = res_flags | rf;
         round = round + 1u32;
@@ -22573,19 +22870,23 @@ local fn midend_unbox_borrows_module(
 // ============================================================================
 // Stage 5: Post-Optimization Distinct-Ref Re-Inference
 // Re-evaluates `DECL_DISTINCT_REF_PARAMS_BIT` on internal Dew callees after
-// inlining, specialization, and borrow unboxing (handling unboxed `Struct` and
-// `&Struct` handles when provably disjoint at every call site; fail-closed on
-// any aliasing between mutable and read-only references).
+// inlining, specialization, and borrow unboxing using a sound monotonic
+// fixed-point over all `nominal_type`, `array_reference`, and `Array<T>`
+// parameters without trusting pre-existing unchecked `DECL_DISTINCT_REF_PARAMS_BIT`.
 // ============================================================================
 
+// Returns:
+//   0u32 = FAIL (definite or potential aliasing)
+//   1u32 = DEPENDS_ON_CALLER (distinct iff caller's own ref/array/nominal params are distinct)
+//   2u32 = UNCONDITIONALLY_DISTINCT
 local fn midend_check_distinct_call_site(
     module: Words,
     tape: &InstructionTape,
     cr: U32,
-    caller_dist: Bool,
     roots: Words,
     tys: Words
-) -> Bool {
+) -> U32 {
+    returns(r => r <= 2u32)
     let n_nodes = tape.len();
     let _ = reset_words(roots, 0u32);
     let _ = reset_words(tys, 0u32);
@@ -22608,6 +22909,7 @@ local fn midend_check_distinct_call_site(
                     av = nso_unalias_it(tape, (&tape.items[(&tape.items[av]).prop_2]).prop_1);
                     steps = steps + 1u32;
                 }
+                if steps == 8u32 || av < TAPE_FIRST_NODE || av >= n_nodes { return 0u32; }
                 let kty = if elem != 0u32 {
                     repr_type(module, elem)
                 } else if element_reference(aty) {
@@ -22622,6 +22924,7 @@ local fn midend_check_distinct_call_site(
         al = (&tape.items[al]).prop_2;
     }
     let rlen = roots.length;
+    var needs_caller_dist = false;
     var i = 0u32;
     while i < rlen {
         invariant i <= rlen
@@ -22638,7 +22941,7 @@ local fn midend_check_distinct_call_site(
             decreases rlen - j
             let rj_n = roots[j];
             let tj = tys[j];
-            if ri_n == rj_n { return false; }
+            if ri_n == rj_n { return 0u32; }
             let may_alias_ty = ti == tj || nominal_type(ti) || nominal_type(tj);
             if may_alias_ty {
                 let sj = (&tape.items[rj_n]).prop_1 & RUNTIME_SVC_MASK;
@@ -22647,17 +22950,17 @@ local fn midend_check_distinct_call_site(
                 let par_j = (&tape.items[rj_n]).kind.raw() == OP_PARAM;
                 if (loc_i && (loc_j || par_j)) || (par_i && loc_j) {
                     // Fresh local vs another fresh local or caller param is always distinct.
-                } else if par_i && par_j && caller_dist {
-                    // Distinct params forwarded from a distinct-ref caller remain distinct.
+                } else if par_i && par_j {
+                    needs_caller_dist = true;
                 } else {
-                    return false;
+                    return 0u32;
                 }
             }
             j = j + 1u32;
         }
         i = i + 1u32;
     }
-    true
+    if needs_caller_dist { 1u32 } else { 2u32 }
 }
 
 local struct DistRefCtx {
@@ -22669,23 +22972,51 @@ local struct DistRefCtx {
     n_routines: U32
     cand: Words
     seen: Words
+    bad_dist: Words
+    dep_head: Words
+    dep_to: Words
+    dep_next: Words
     roots: Words
     tys: Words
 }
 
-local fn midend_scan_distinct_caller(dctx: &DistRefCtx, caller: U32) -> Unit {
+local fn midend_dist_poison_edges(dctx: &DistRefCtx, caller: U32) -> Unit {
     let module = dctx.module;
-    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN ||
-        (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
+    let mlen = module.length;
+    var edge = module[caller + MOD_FN_CALLS_HEAD];
+    var steps = 0u32;
+    let max_steps = mlen / 2u32 + 1u32;
+    while edge != 0u32 && edge + 1u32 < mlen && steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        let callee = module[edge];
+        let cci = midend_lookup_routine(dctx.rkeys, dctx.rvals, dctx.rmask, callee);
+        if cci != U32_MAX && cci < dctx.n_routines {
+            dctx.bad_dist[cci] = 1u32;
+            dctx.cand[cci] = 0u32;
+        }
+        edge = module[edge + 1u32];
+        steps = steps + 1u32;
+    }
+}
+
+local fn midend_scan_distinct_caller(dctx: &DistRefCtx, ri: U32, caller: U32) -> Unit {
+    let module = dctx.module;
+    if module[caller + MOD_FN_KIND] >= MOD_KIND_EXTERN { return; }
+    if (module[caller + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 ||
         module[caller + MOD_FN_BODY_STORE] == 0u32 {
+        midend_dist_poison_edges(dctx, caller);
         return;
     }
-    let caller_dist = (module[caller + MOD_FN_EFFECTS] & DECL_DISTINCT_REF_PARAMS_BIT) != 0u32;
+    if module[caller + MOD_FN_CALLS_HEAD] == 0u32 { return; }
     let tape = dctx.tape;
     tape.reset();
     let _ = load_body_it(module, module[caller + MOD_FN_BODY_STORE], tape);
     let n_nodes = tape.len();
-    if n_nodes <= TAPE_FIRST_NODE { return; }
+    if n_nodes <= TAPE_FIRST_NODE {
+        midend_dist_poison_edges(dctx, caller);
+        return;
+    }
     let rem0 = n_nodes - TAPE_FIRST_NODE;
     var rem = rem0;
     var batch = TAPE_FIRST_NODE;
@@ -22699,10 +23030,24 @@ local fn midend_scan_distinct_caller(dctx: &DistRefCtx, caller: U32) -> Unit {
             if (mask & 1u32) != 0u32 && (&tape.items[cr]).kind.raw() == OP_CALL {
                 let callee = (&tape.items[cr]).prop_1;
                 let cci = midend_lookup_routine(dctx.rkeys, dctx.rvals, dctx.rmask, callee);
-                if cci != U32_MAX && cci < dctx.n_routines && dctx.cand[cci] != 0u32 {
-                    dctx.seen[cci] = 1u32;
-                    if !midend_check_distinct_call_site(module, tape, cr, caller_dist, dctx.roots, dctx.tys) {
-                        dctx.cand[cci] = 0u32;
+                if cci != U32_MAX && cci < dctx.n_routines {
+                    if dctx.cand[cci] != 0u32 { dctx.seen[cci] = 1u32; }
+                    if dctx.bad_dist[cci] == 0u32 {
+                        let st = midend_check_distinct_call_site(module, tape, cr, dctx.roots, dctx.tys);
+                        if st == 0u32 {
+                            dctx.bad_dist[cci] = 1u32;
+                            dctx.cand[cci] = 0u32;
+                        } else if st == 1u32 {
+                            if dctx.bad_dist[ri] != 0u32 {
+                                dctx.bad_dist[cci] = 1u32;
+                                dctx.cand[cci] = 0u32;
+                            } else if ri != cci {
+                                let eidx = dctx.dep_to.length;
+                                dctx.dep_to.push(cci);
+                                dctx.dep_next.push(dctx.dep_head[ri]);
+                                dctx.dep_head[ri] = eidx + 1u32;
+                            }
+                        }
                     }
                 }
             }
@@ -22715,33 +23060,41 @@ local fn midend_scan_distinct_caller(dctx: &DistRefCtx, caller: U32) -> Unit {
     }
 }
 
-local fn midend_recompute_distinct_refs_module(module: Words, routines: Words, tape: &InstructionTape) -> Unit {
+local fn midend_recompute_distinct_refs_module(
+    module: Words,
+    routines: Words,
+    ridx: &MidendRoutineIdx,
+    tape: &InstructionTape
+) -> Unit {
     if freestanding_module(module) { return; }
     let n_routines = routines.length;
     if n_routines == 0u32 { return; }
-
-    let rkeys_buf: Array<U32> = [];
-    let rvals_buf: Array<U32> = [];
-    let rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
-    let is_spawn_buf: Array<U32> = [];
-    append_zero_words(&is_spawn_buf, n_routines);
-    midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
+    let rkeys = ridx.rkeys;
+    let rvals = ridx.rvals;
+    let rmask = ridx.rmask;
+    let is_spawn = ridx.is_spawn;
 
     let cand_buf: Array<U32> = [];
     let seen_call_buf: Array<U32> = [];
+    let bad_dist_buf: Array<U32> = [];
+    let dep_head_buf: Array<U32> = [];
     append_zero_words(&cand_buf, n_routines);
     append_zero_words(&seen_call_buf, n_routines);
+    append_zero_words(&bad_dist_buf, n_routines);
+    append_zero_words(&dep_head_buf, n_routines);
     var any_cand = false;
     var ri = 0u32;
     while ri < n_routines {
         invariant ri <= n_routines
         decreases n_routines - ri
         let f = routines[ri];
-        if is_spawn_buf[ri] == 0u32 &&
+        let internal_ok = is_spawn[ri] == 0u32 &&
             module[f + MOD_FN_KIND] == MOD_KIND_FN &&
             (module[f + MOD_FN_SIG_FLAGS] & (MOD_FLAG_EXPOSED | MOD_FLAG_TEST | MOD_FLAG_BENCH)) == 0u32 &&
-            !is_address_taken(module, f) && !is_flat_mem_fn(module, f) &&
-            (module[f + MOD_FN_EFFECTS] & DECL_DISTINCT_REF_PARAMS_BIT) == 0u32 {
+            !is_address_taken(module, f) && !is_flat_mem_fn(module, f);
+        if !internal_ok {
+            bad_dist_buf[ri] = 1u32;
+        } else if (module[f + MOD_FN_EFFECTS] & DECL_DISTINCT_REF_PARAMS_BIT) == 0u32 {
             let ar = module[f + MOD_FN_ARITY];
             var rcnt = 0u32;
             var pk = 0u32;
@@ -22763,17 +23116,23 @@ local fn midend_recompute_distinct_refs_module(module: Words, routines: Words, t
     }
     if !any_cand { return; }
 
+    let dep_to_buf: Array<U32> = [];
+    let dep_next_buf: Array<U32> = [];
     let roots: Array<U32> = [];
     let tys: Array<U32> = [];
     let dctx = DistRefCtx::{
         module: module
         tape: tape
-        rkeys: &rkeys_buf
-        rvals: &rvals_buf
+        rkeys: rkeys
+        rvals: rvals
         rmask: rmask
         n_routines: n_routines
         cand: &cand_buf
         seen: &seen_call_buf
+        bad_dist: &bad_dist_buf
+        dep_head: &dep_head_buf
+        dep_to: &dep_to_buf
+        dep_next: &dep_next_buf
         roots: &roots
         tys: &tys
     };
@@ -22781,15 +23140,42 @@ local fn midend_recompute_distinct_refs_module(module: Words, routines: Words, t
     while ri2 < n_routines {
         invariant ri2 <= n_routines
         decreases n_routines - ri2
-        midend_scan_distinct_caller(&dctx, routines[ri2]);
+        midend_scan_distinct_caller(&dctx, ri2, routines[ri2]);
         ri2 = ri2 + 1u32;
+    }
+
+    // Monotonic BFS propagation of `bad_dist` along caller -> callee param-pair edges.
+    let dq: Array<U32> = [];
+    var qi = 0u32;
+    while qi < n_routines {
+        invariant qi <= n_routines
+        decreases n_routines - qi
+        if bad_dist_buf[qi] != 0u32 && dep_head_buf[qi] != 0u32 {
+            dq.push(qi);
+        }
+        qi = qi + 1u32;
+    }
+    var qhead = 0u32;
+    while qhead < dq.length {
+        let cur = dq[qhead];
+        qhead = qhead + 1u32;
+        var e = dep_head_buf[cur];
+        while e != 0u32 && e <= dep_to_buf.length {
+            let nxt = dep_to_buf[e - 1u32];
+            if nxt < n_routines && bad_dist_buf[nxt] == 0u32 {
+                bad_dist_buf[nxt] = 1u32;
+                cand_buf[nxt] = 0u32;
+                if dep_head_buf[nxt] != 0u32 { dq.push(nxt); }
+            }
+            e = dep_next_buf[e - 1u32];
+        }
     }
 
     var ri3 = 0u32;
     while ri3 < n_routines {
         invariant ri3 <= n_routines
         decreases n_routines - ri3
-        if cand_buf[ri3] != 0u32 && seen_call_buf[ri3] != 0u32 {
+        if cand_buf[ri3] != 0u32 && seen_call_buf[ri3] != 0u32 && bad_dist_buf[ri3] == 0u32 {
             let f = routines[ri3];
             module[f + MOD_FN_EFFECTS] = module[f + MOD_FN_EFFECTS] | DECL_DISTINCT_REF_PARAMS_BIT;
         }
@@ -22934,21 +23320,52 @@ local fn midend_dae_ipcp_core(module: Words, routines: Words) -> Unit {
 }
 
 local fn midend_post_dae_passes(module: Words, routines: Words) -> Unit {
-    if routines.length == 0u32 {
-        prove routines.length == 0u32
-        return;
-    }
-    prove routines.length > 0u32
+    let n0 = routines.length;
+    if n0 == 0u32 { return; }
+    let rkeys_buf: Array<U32> = [];
+    let rvals_buf: Array<U32> = [];
+    var rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
+    let is_spawn_buf: Array<U32> = [];
+    append_zero_words(&is_spawn_buf, n0);
+    let spawn_trunc = midend_mark_spawn_workers(module, &rkeys_buf, &rvals_buf, rmask, &is_spawn_buf);
+
     let tmp_pack_buf: Array<U32> = [];
     let free_list_buf: Array<U32> = [];
     append_zero_words(&free_list_buf, 32u32);
     let tape_buf = InstructionTape::new();
     let dbg_buf: Array<U32> = [];
     let pbufs = DaePackBufs::{ tmp_pack: &tmp_pack_buf; free_list: &free_list_buf };
-    let spec_changed = midend_const_arg_specialize_module(module, routines, &pbufs, &tape_buf, &dbg_buf);
-    let unbox_flags = midend_unbox_borrows_module(module, routines, &pbufs, &tape_buf, &dbg_buf);
+    let ridx0 = MidendRoutineIdx::{
+        rkeys: &rkeys_buf
+        rvals: &rvals_buf
+        rmask: rmask
+        is_spawn: &is_spawn_buf
+    };
+    let spec_changed = midend_const_arg_specialize_module(
+        module, routines, &ridx0, &pbufs, &tape_buf, &dbg_buf
+    );
+    let n1 = routines.length;
+    if spec_changed && n1 > n0 {
+        rmask = midend_build_routine_map(routines, &rkeys_buf, &rvals_buf);
+        var add_i = n0;
+        while add_i < n1 {
+            invariant add_i <= n1
+            decreases n1 - add_i
+            is_spawn_buf.push(if spawn_trunc { 1u32 } else { 0u32 });
+            add_i = add_i + 1u32;
+        }
+    }
+    let ridx = MidendRoutineIdx::{
+        rkeys: &rkeys_buf
+        rvals: &rvals_buf
+        rmask: rmask
+        is_spawn: &is_spawn_buf
+    };
+    let unbox_flags = midend_unbox_borrows_module(
+        module, routines, &ridx, &pbufs, &tape_buf, &dbg_buf
+    );
     if spec_changed || (unbox_flags & 1u32) != 0u32 {
-        midend_recompute_distinct_refs_module(module, routines, &tape_buf);
+        midend_recompute_distinct_refs_module(module, routines, &ridx, &tape_buf);
     }
     if spec_changed || (unbox_flags & 2u32) != 0u32 {
         midend_reassign_fn_indices(module, routines);
@@ -22956,11 +23373,12 @@ local fn midend_post_dae_passes(module: Words, routines: Words) -> Unit {
 }
 
 fn midend_dae_ipcp_module(module: Words, routines: Words) -> Unit {
-    if (module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & 4u32) != 0u32 { return; }
+    let opt_dbg = module[module_info(module) + MOD_INFO_DEBUG_PROFILE] & 4u32;
+    if opt_dbg != 0u32 { return; }
     let n = routines.length;
     let m0 = module[0];
     if n == 0u32 || m0 <= 2u32 { return; }
-    prove n > 0u32 && m0 > 2u32
+    prove opt_dbg == 0u32 && n > 0u32 && m0 > 2u32
     midend_dae_ipcp_core(module, routines);
     midend_post_dae_passes(module, routines);
     prewarm_ro_callees(module, routines);
