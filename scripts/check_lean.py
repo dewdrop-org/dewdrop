@@ -97,6 +97,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_b_arrows_universes.lean", 0),
     ("fixtures/lean/wave_b_type_forms.lean", 0),
     ("fixtures/lean/wave_b_typeclasses.lean", 0),
+    ("fixtures/lean/wave_d_pattern_completeness.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
     ("fixtures/lean/wave_c_lists_lambdas_ops.lean", 0),
     ("fixtures/lean/wave_c_ctors_do_destr.lean", 0),
@@ -174,6 +175,10 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave_c_neg_reachable_nomatch.lean", 4),
     ("fixtures/lean/wave_c_neg_false_bounded_quant.lean", 4),
     ("fixtures/lean/wave_c_neg_unknown_at.lean", 4),
+    ("fixtures/lean/wave_d_neg_nonexhaustive_or.lean", 4),
+    ("fixtures/lean/wave_d_neg_nonexhaustive_list.lean", 4),
+    ("fixtures/lean/wave_d_neg_nonexhaustive_string.lean", 4),
+    ("fixtures/lean/wave_d_neg_unknown_struct_field.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
