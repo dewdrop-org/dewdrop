@@ -1,4 +1,23 @@
--- Lean 4 `Init.Control.Reader` — `ReaderM ρ α` environment monad & monad laws.
+-- Lean 4 `Init.Control.Reader` — `ReaderT ρ m α` / `ReaderM ρ α` environment monad & laws.
+
+def ReaderT (ρ : Type) (m : Type → Type) (α : Type) : Type := ρ → m α
+
+def ReaderM (ρ α : Type) : Type := ρ → α
+
+def ReaderM.pure {ρ α : Type} (a : α) : ReaderM ρ α :=
+  fun _ => a
+
+def ReaderM.bind {ρ α β : Type} (ma : ReaderM ρ α) (f : α → ReaderM ρ β) : ReaderM ρ β :=
+  fun r => f (ma r) r
+
+def ReaderM.read {ρ : Type} : ReaderM ρ ρ :=
+  fun r => r
+
+def ReaderM.run {ρ α : Type} (ma : ReaderM ρ α) (r : ρ) : α :=
+  ma r
+
+theorem ReaderM.left_id {ρ α β : Type} (a : α) (f : α → ReaderM ρ β) (r : ρ) :
+    ReaderM.bind (@ReaderM.pure ρ α a) f r = f a r := rfl
 
 def CtrlReaderM (ρ α : Type) : Type := ρ → α
 

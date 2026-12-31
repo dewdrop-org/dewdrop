@@ -1,5 +1,16 @@
 -- Lean 4 `Init.Control.Monad` — Functor / Applicative / Monad class hierarchy & laws.
 
+class Functor (f : Type → Type) where
+  map : ∀ {α β : Type}, (α → β) → f α → f β
+
+class Pure (f : Type → Type) where
+  pure : ∀ {α : Type}, α → f α
+
+class Bind (m : Type → Type) where
+  bind : ∀ {α β : Type}, m α → (α → m β) → m β
+
+class Monad (m : Type → Type) extends Functor m, Pure m, Bind m where
+
 class CtrlFunctor (F : Type → Type) where
   fmap : ∀ {α β : Type}, (α → β) → F α → F β
 

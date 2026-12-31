@@ -18015,12 +18015,29 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
     0
 }
 
+local fn pdrv_record_lean_verdict(module: Words, fn_row: U32, st: U32, stats: Words) -> Unit {
+    if !proof_only_enabled(module) || lean_base_of(module) == 0u32 || !is_lean_decl_fn(module, fn_row) {
+        return;
+    }
+    if st == 0u32 {
+        lean_mark_fn_verdict(module, fn_row, LVERDICT_PROVED, 0u32);
+        return;
+    }
+    let v_raw = if stats.length >= PREPORT_STAT_WORDS && stats[4] != 0u32 {
+        (stats[3] >> 2u32) & 3u32
+    } else { 1u32 };
+    let lv = if v_raw == 2u32 { LVERDICT_REFUTED } else { LVERDICT_UNDECIDED };
+    prove lv != LVERDICT_PROVED
+    lean_mark_fn_verdict(module, fn_row, lv, 0u32);
+}
+
 local fn pdrv_verify_function_with_psc(module: Words, fn_row: U32, facts: Words, stats: Words, psc: &ProofScratch) -> U32 {
     returns(st => st <= PROOF_VERIFY_ERR_CODE)
     let st = pdrv_verify_function_core(module, u32_pair(fn_row, 0u32), facts, stats, psc);
     if stats.length >= PREPORT_STAT_WORDS && stats[4] != 0u32 {
         proof_report_record(module, fn_row, u32_pair(stats[0], stats[1]), u32_pair(stats[2], stats[3]));
     }
+    pdrv_record_lean_verdict(module, fn_row, st, stats);
     if st == 0u32 && facts.length != 0u32 {
         proof_facts_save(module, fn_row, facts);
     }
@@ -18153,6 +18170,8 @@ local fn pdrv_run_units_parallel(module: Words, units: Words) -> U32 {
     let _ = par_run(nw);
     let out_code: Array<U32> = [];
     let out_fix: Array<U32> = [];
+    let lean_rec = proof_only_enabled(module) && lean_base_of(module) != 0u32;
+    let failed_rows: Array<U32> = [];
     var fail_idx = U32_MAX;
     ui = 0u32;
     while ui < n_units {
@@ -18160,11 +18179,19 @@ local fn pdrv_run_units_parallel(module: Words, units: Words) -> U32 {
         reset_words(&out_fix, 0u32);
         let res = par_load_job(job_of[ui], &out_code, &out_fix);
         if u32_low(res) != 0u32 {
-            fail_idx = ui;
-            break;
+            if !lean_rec {
+                fail_idx = ui;
+                break;
+            }
+            failed_rows.push(units[ui]);
+            ui = ui + 1u32;
+            continue;
         }
         if out_fix.length >= PREPORT_STAT_WORDS && out_fix[4] != 0u32 {
             proof_report_record(module, units[ui], u32_pair(out_fix[0], out_fix[1]), u32_pair(out_fix[2], out_fix[3]));
+        }
+        if lean_rec && is_lean_decl_fn(module, units[ui]) {
+            lean_mark_fn_verdict(module, units[ui], LVERDICT_PROVED, 0u32);
         }
         if out_code.length != 0u32 {
             proof_facts_save(module, units[ui], &out_code);
@@ -18175,24 +18202,43 @@ local fn pdrv_run_units_parallel(module: Words, units: Words) -> U32 {
     if fail_idx != U32_MAX {
         return pdrv_verify_function(module, units[fail_idx]);
     }
+    if failed_rows.length != 0u32 {
+        var fi = 0u32;
+        var ret_st = 0u32;
+        while fi < failed_rows.length {
+            invariant fi <= failed_rows.length
+            decreases failed_rows.length - fi
+            let fst = pdrv_verify_function(module, failed_rows[fi]);
+            if fst != 0u32 && ret_st == 0u32 { ret_st = fst; }
+            fi = fi + 1u32;
+        }
+        if ret_st != 0u32 { return ret_st; }
+    }
     0u32
 }
 
 local fn pdrv_run_units_serial(module: Words, units: Words) -> U32 {
     let n = units.length;
     if n == 0u32 { return 0u32; }
+    let lean_rec = proof_only_enabled(module) && lean_base_of(module) != 0u32;
     let facts: Array<U32> = [];
     let stats: Array<U32> = [];
     let psc = ProofScratch::new();
+    var first_err = 0u32;
     var ui = 0u32;
     while ui < n {
         invariant ui <= n
         decreases n - ui
+        reset_words(&facts, 0u32);
+        reset_words(&stats, 0u32);
         let st = pdrv_verify_function_with_psc(module, units[ui], &facts, &stats, &psc);
-        if st != 0 { return st; }
+        if st != 0 {
+            if !lean_rec { return st; }
+            if first_err == 0u32 { first_err = st; }
+        }
         ui = ui + 1;
     }
-    0u32
+    first_err
 }
 
 #locality("cold")
@@ -18585,6 +18631,8 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
     // `MOD_FN_BODY_STORE == 0`) must carry at least one verifiable formal proof obligation
     // (`returns`/`invariant`/`decreases`/`prove`, with zero `assume`), otherwise fail closed `[UNDECIDED]`.
     let strict_mode = proof_strict_enabled(module);
+    let lean_rec = proof_only_enabled(module) && lean_base_of(module) != 0u32;
+    var lean_any_fail = 0u32;
     var n_all_fns = 0u32;
     scratch {
     let pass1_tape = InstructionTape::new();
@@ -18593,10 +18641,20 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
     while row < end {
         if module[row + MOD_FN_KIND] < MOD_KIND_EXTERN {
             let is_prelude_fmt = source_module_of(module, module[row]) == MOD_ID_PRELUDE_FMT;
+            if lean_rec && is_lean_decl_fn(module, row) && lean_fn_is_recovered_failed(module, row) {
+                row = row + MOD_FN_STRIDE;
+                continue;
+            }
             if strict_mode && !is_prelude_fmt && proof_fn_registry_kind(module, row) != POB_SPEC_FN &&
                 !pdrv_fn_has_verifiable_ob(module, row, &pass1_tape) {
                 proof_report_failure(module[row], module[row + MOD_FN_NAME_END], false, POB_UNPROVEN, 0u32, 0u32);
                 proof_report_record(module, row, 0u64, u32_pair(0u32, 4u32));
+                if lean_rec && is_lean_decl_fn(module, row) {
+                    lean_mark_fn_verdict(module, row, LVERDICT_UNDECIDED, 0u32);
+                    lean_any_fail = PROOF_VERIFY_ERR_CODE;
+                    row = row + MOD_FN_STRIDE;
+                    continue;
+                }
                 emit_proof_report_json(module);
                 return PROOF_VERIFY_ERR_CODE;
             }
@@ -18736,8 +18794,9 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
     // with zero outgoing call edges.
     if n_work == 1u32 && n_units == 0u32 {
         let st1 = pdrv_verify_function(module, work[0]);
-        if st1 != 0u32 { emit_proof_report_json(module); }
-        return st1;
+        let r1 = if st1 != 0u32 { st1 } else { lean_any_fail };
+        if r1 != 0u32 { emit_proof_report_json(module); }
+        return r1;
     }
     if n_work >= 2u32 && n_work <= 8u32 && n_units == 0u32 {
         var has_inter_edge = false;
@@ -18769,8 +18828,9 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
         }
         if !has_inter_edge {
             let st_s = pdrv_run_units_serial(module, &work);
-            if st_s != 0u32 { emit_proof_report_json(module); }
-            return st_s;
+            let rs = if st_s != 0u32 { st_s } else { lean_any_fail };
+            if rs != 0u32 { emit_proof_report_json(module); }
+            return rs;
         }
     }
     if n_work == 0u32 && n_units == 1u32 {
@@ -18779,8 +18839,9 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
         pdrv_collect_lemma_call_edges(module, u0, &u0_edges);
         if u0_edges.length == 0u32 {
             let st1 = pdrv_verify_function(module, u0);
-            if st1 != 0u32 { emit_proof_report_json(module); }
-            return st1;
+            let r1 = if st1 != 0u32 { st1 } else { lean_any_fail };
+            if r1 != 0u32 { emit_proof_report_json(module); }
+            return r1;
         }
     }
     let leaf_units: Array<U32> = [];
@@ -19188,12 +19249,18 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
                 if wst == U32_MAX {
                     let sst = pdrv_run_units_serial(module, &wave_fns);
                     if sst != 0u32 {
-                        emit_proof_report_json(module);
-                        return sst;
+                        if !lean_rec {
+                            emit_proof_report_json(module);
+                            return sst;
+                        }
+                        if lean_any_fail == 0u32 { lean_any_fail = sst; }
                     }
                 } else if wst != 0u32 {
-                    emit_proof_report_json(module);
-                    return wst;
+                    if !lean_rec {
+                        emit_proof_report_json(module);
+                        return wst;
+                    }
+                    if lean_any_fail == 0u32 { lean_any_fail = wst; }
                 }
             }
             var wi = 0u32;
@@ -19240,12 +19307,14 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
     }
     let par_st = pdrv_run_units_parallel(module, &rem_leaves);
     if par_st != U32_MAX {
-        if par_st != 0u32 { emit_proof_report_json(module); }
-        return par_st;
+        let final_p = if par_st != 0u32 { par_st } else { lean_any_fail };
+        if final_p != 0u32 { emit_proof_report_json(module); }
+        return final_p;
     }
     let ser_st = pdrv_run_units_serial(module, &rem_leaves);
-    if ser_st != 0u32 { emit_proof_report_json(module); }
-    ser_st
+    let final_s = if ser_st != 0u32 { ser_st } else { lean_any_fail };
+    if final_s != 0u32 { emit_proof_report_json(module); }
+    final_s
 }
 
 #locality("cold")

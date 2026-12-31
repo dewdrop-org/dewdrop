@@ -1,4 +1,10 @@
--- Lean 4 `Std.Data.HashSet` — Membership & cardinality invariants.
+-- Lean 4 `Std.Data.HashSet` — `Std.HashSet` type & membership/cardinality invariants.
+
+structure Std.HashSet (α : Type) where
+  elems : List α
+
+def Std.HashSet.empty {α : Type} : Std.HashSet α :=
+  Std.HashSet.mk []
 
 structure HashSetMeta where
   count : Nat

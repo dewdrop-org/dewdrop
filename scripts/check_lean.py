@@ -55,9 +55,11 @@ BUNDLED_STDLIB_LEAN = [
     "stdlib/lean/Std/Data/DHashMap.lean",
     "stdlib/lean/Std/Data/TreeMap.lean",
     "stdlib/lean/Std/Data/HashSet.lean",
+    "stdlib/lean/Lean/Environment.lean",
     "stdlib/lean/Lean/Meta.lean",
     "stdlib/lean/Lean/Expr.lean",
     "stdlib/lean/Lean/Elab/Tactic.lean",
+    "stdlib/lean/Lean.lean",
     "stdlib/lean/Init.lean",
 ]
 
@@ -83,6 +85,12 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp25_wave11_meta_tactics.lean", 0),
     ("fixtures/lean/cp26_wave13_metam_expr_multiidx.lean", None),
     ("fixtures/lean/cp27_module_public.lean", None),
+    ("fixtures/lean/issue254_type_ctor_terms.lean", None),
+    ("fixtures/lean/issue255_pipe_left.lean", 0),
+    ("fixtures/lean/issue256_hkt.lean", None),
+    ("fixtures/lean/issue258_list_literals.lean", 0),
+    ("fixtures/lean/issue259_namespaces.lean", 0),
+    ("fixtures/lean/issue260_string_return_type.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -133,6 +141,17 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp26_neg_meta_check_bad.lean", 4),
     ("fixtures/lean/cp27_neg_bad_exacts.lean", 4),
     ("fixtures/lean/cp27_neg_bad_multiidx_ctor.lean", 4),
+    ("fixtures/lean/issue254_neg_bad_type_term.lean", 4),
+    ("fixtures/lean/issue254_neg_int_for_type.lean", 4),
+    ("fixtures/lean/issue255_neg_pipe_left.lean", 4),
+    ("fixtures/lean/issue256_neg_hkt.lean", 4),
+    ("fixtures/lean/issue256_neg_hkt_arity.lean", 4),
+    ("fixtures/lean/issue258_neg_bad_type.lean", 4),
+    ("fixtures/lean/issue258_neg_mixed_elems.lean", 4),
+    ("fixtures/lean/issue259_neg_dup_same_ns.lean", 1),
+    ("fixtures/lean/issue259_neg_dup_reopen.lean", 1),
+    ("fixtures/lean/issue259_neg_dup_dotted.lean", 1),
+    ("fixtures/lean/issue260_neg_string_return_mismatch.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
@@ -248,6 +267,99 @@ INTEROP_PAIRS = [
 ]
 
 
+def _build_synthetic_v4_olean(base_addr: int, *, include_custom_axiom: bool = False) -> bytes:
+    """Build a minimal valid Lean 4.37+ v4 compacted-region .olean (104-byte header)."""
+    import struct
+
+    buf = bytearray(104)
+    buf[0:5] = b"olean"
+    buf[5] = 4  # format version 4
+    buf[6] = 1  # uses_gmp
+    ver_bytes = b"4.37.1"
+    buf[7 : 7 + len(ver_bytes)] = ver_bytes
+    githash = b"0" * 40
+    buf[40:80] = githash
+    struct.pack_into("<Q", buf, 80, base_addr)
+
+    def align8() -> int:
+        while len(buf) % 8 != 0:
+            buf.append(0)
+        return base_addr + len(buf)
+
+    def mk_obj(tag: int, fields: list[int]) -> int:
+        ptr = align8()
+        sz = 8 + 8 * len(fields)
+        buf.extend(struct.pack("<IHBB", 0, sz, len(fields), tag))
+        for f in fields:
+            buf.extend(struct.pack("<Q", f))
+        return ptr
+
+    def mk_str(s: str) -> int:
+        ptr = align8()
+        raw = s.encode("utf-8") + b"\0"
+        buf.extend(struct.pack("<IHBB", 0, 0, 0, 249))  # tag=249 STRING
+        buf.extend(struct.pack("<QQQ", len(raw), len(raw), len(s)))
+        buf.extend(raw)
+        align8()
+        return ptr
+
+    def mk_array(elems: list[int]) -> int:
+        ptr = align8()
+        buf.extend(struct.pack("<IHBB", 0, 0, 0, 246))  # tag=246 ARRAY
+        buf.extend(struct.pack("<QQ", len(elems), len(elems)))
+        for e in elems:
+            buf.extend(struct.pack("<Q", e))
+        return ptr
+
+    def mk_name(dotted: str) -> int:
+        cur = 1  # Name.anonymous scalar
+        for part in dotted.split("."):
+            cur = mk_obj(1, [cur, mk_str(part)])
+        return cur
+
+    # Expr helpers: sort(1)=Type, sort(0)=Prop, bvar(0), const(name, nil), app(f, a), forallE/lam
+    lvl_zero = 1  # scalar 0
+    lvl_one = mk_obj(1, [lvl_zero])  # Level.succ Level.zero
+    expr_type = mk_obj(3, [lvl_one])
+    expr_prop = mk_obj(3, [lvl_zero])
+    expr_bvar0 = mk_obj(0, [1])  # scalar 0
+    name_a = mk_name("a")
+    name_list = mk_name("List")
+    expr_list = mk_obj(4, [name_list, 1])
+    expr_list_a = mk_obj(5, [expr_list, expr_bvar0])
+
+    # def OleanBox (a : Type) : Type := List a
+    name_box = mk_name("OleanBox")
+    ty_box = mk_obj(7, [name_a, expr_type, expr_type])
+    val_box = mk_obj(6, [name_a, expr_type, expr_list_a])
+    cval_box = mk_obj(0, [name_box, 1, ty_box])
+    dval_box = mk_obj(0, [cval_box, val_box])
+    ci_box = mk_obj(1, [dval_box])  # ConstantInfo.defnInfo
+
+    cnames = [name_box]
+    consts = [ci_box]
+
+    if include_custom_axiom:
+        name_bad = mk_name("OleanCustomAxiom")
+        expr_false = mk_obj(4, [mk_name("False"), 1])
+        cval_bad = mk_obj(0, [name_bad, 1, expr_false])
+        aval_bad = mk_obj(0, [cval_bad])
+        ci_bad = mk_obj(0, [aval_bad])  # ConstantInfo.axiomInfo
+        cnames.append(name_bad)
+        consts.append(ci_bad)
+
+    imp_arr = mk_array([])
+    cn_arr = mk_array(cnames)
+    ci_arr = mk_array(consts)
+    empty_arr = mk_array([])
+    root_ptr = mk_obj(0, [imp_arr, cn_arr, ci_arr, empty_arr, empty_arr])
+
+    payload_sz = len(buf) - 104
+    struct.pack_into("<Q", buf, 88, payload_sz)
+    struct.pack_into("<Q", buf, 96, root_ptr)
+    return bytes(buf)
+
+
 def _run_case(
     label: str,
     cmd: list[str],
@@ -255,11 +367,13 @@ def _run_case(
     expect_rc: int | None = 0,
     expect_nonzero: bool = False,
     timeout: int = 60,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, float, str]:
     t0 = time.monotonic()
     res = subprocess.run(
         cmd,
         cwd=ROOT,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -292,6 +406,59 @@ def _check_file_exists(rel: str) -> Path:
     return path
 
 
+def _check_issue261_recovery(compiler: Path) -> tuple[bool, str]:
+    rel = "fixtures/lean/issue261_recovery_diagnostics.lean"
+    _check_file_exists(rel)
+    cmd = [str(compiler), "--prove-only", "--prove-strict", rel]
+    res = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+    err = res.stderr
+    required_substrings = [
+        "lean(expr): unsupported expression",
+        "lean(type): unknown type constructor",
+        "lean(tactic): unsupported tactic",
+        "lean verdict: `t1`: proved",
+        "lean verdict: `bad_expr`: unsupported",
+        "lean verdict: `bad_type`: unsupported",
+        "lean verdict: `bad_tactic`: unsupported",
+        "lean verdict: `bad_refuted`: refuted",
+        "lean verdict: `t2`: proved",
+        "lean summary: 2 proved, 1 refuted, 3 unsupported",
+    ]
+    missing = [s for s in required_substrings if s not in err]
+    if res.returncode != 4 or "unsupported or invalid source" in err or missing:
+        return False, (
+            f"FAIL [issue261 recovery]: rc={res.returncode} (want 4), "
+            f"generic={'unsupported or invalid source' in err}, missing={missing}\n"
+            f"  stderr:\n{err.strip()}\n"
+        )
+    # Also verify non-prove-only mode emits a specific layer diagnostic (never generic) and fails closed.
+    res_build = subprocess.run(
+        [str(compiler), rel],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+    if (
+        res_build.returncode == 0
+        or "unsupported or invalid source" in res_build.stderr
+        or "lean(expr): unsupported expression" not in res_build.stderr
+    ):
+        return False, (
+            f"FAIL [issue261 build-mode diag]: rc={res_build.returncode} (want non-zero)\n"
+            f"  stderr:\n{res_build.stderr.strip()}\n"
+        )
+    return True, ""
+
+
 def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = False) -> int:
     t_start = time.monotonic()
     passed = 0
@@ -304,6 +471,7 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
         *,
         expect_rc: int | None = 0,
         expect_nonzero: bool = False,
+        env: dict[str, str] | None = None,
     ) -> None:
         nonlocal passed, failed
         ok, ms, detail = _run_case(
@@ -311,6 +479,7 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             cmd,
             expect_rc=expect_rc,
             expect_nonzero=expect_nonzero,
+            env=env,
         )
         if ok:
             passed += 1
@@ -378,6 +547,14 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/cp7_neg_unsolved.lean"],
             expect_rc=4,
         )
+
+        ok_261, detail_261 = _check_issue261_recovery(compiler)
+        if ok_261:
+            passed += 1
+        else:
+            failed += 1
+            failures.append(detail_261)
+            sys.stderr.write(detail_261)
     else:
         # 1. Bundled stdlib/lean/ modules
         for rel in BUNDLED_STDLIB_LEAN:
@@ -497,12 +674,96 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             import shutil
             shutil.rmtree(lake_cache, ignore_errors=True)
 
+        # 8c. Issue #257 regression: multi-module imports, stdlib/lean env types, direct dewdrop-dew LEAN_PATH, and v4 .olean decoding/importing
+        _check_file_exists("fixtures/lean/issue257_imports/Lib/Math.lean")
+        _check_file_exists("fixtures/lean/issue257_imports/App/Main.lean")
+        _check_file_exists("fixtures/lean/issue257_imports/neg_unknown_name.lean")
+        check(
+            "issue257 dew lean --lean-path App/Main.lean",
+            [dew_str, "lean", *comp_args, "--prove-strict", "--lean-path", "fixtures/lean/issue257_imports", "fixtures/lean/issue257_imports/App/Main.lean"],
+            expect_rc=0,
+        )
+        check(
+            "issue257 dew run --lean-path App/Main.lean",
+            [dew_str, "run", *comp_args, "--lean-path", "fixtures/lean/issue257_imports", "fixtures/lean/issue257_imports/App/Main.lean"],
+            expect_rc=0,
+        )
+        env_257 = dict(os.environ)
+        env_257["LEAN_PATH"] = str(ROOT / "fixtures" / "lean" / "issue257_imports")
+        check(
+            "issue257 direct dewdrop-dew LEAN_PATH App/Main.lean",
+            [str(compiler), "--prove-only", "--prove-strict", "fixtures/lean/issue257_imports/App/Main.lean"],
+            expect_rc=0,
+            env=env_257,
+        )
+        check(
+            "issue257 direct dewdrop-dew cp5_prelude_imports.lean",
+            [str(compiler), "--prove-only", "--prove-strict", "fixtures/lean/cp5_prelude_imports.lean"],
+            expect_rc=0,
+        )
+        check(
+            "issue257 fail-closed neg_unknown_name (dew lean)",
+            [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/issue257_imports/neg_unknown_name.lean"],
+            expect_nonzero=True,
+        )
+        check(
+            "issue257 fail-closed neg_unknown_name (direct dewdrop-dew)",
+            [str(compiler), "--prove-only", "--prove-strict", "fixtures/lean/issue257_imports/neg_unknown_name.lean"],
+            expect_nonzero=True,
+        )
+        with tempfile.TemporaryDirectory(prefix="issue257_v4_olean_") as odir:
+            olib = Path(odir) / ".lake" / "build" / "lib" / "lean"
+            olib.mkdir(parents=True, exist_ok=True)
+            (olib / "OleanMod.olean").write_bytes(_build_synthetic_v4_olean(0x2000_0000_0000))
+            (Path(odir) / "BadAx.olean").write_bytes(_build_synthetic_v4_olean(0x2000_1000_0000, include_custom_axiom=True))
+            consumer = Path(odir) / "UseOlean.lean"
+            consumer.write_text(
+                "import OleanMod\n"
+                "import Lean.Environment\n"
+                "theorem check_olean_box (b : OleanBox Nat) : b = b := rfl\n"
+                "def check_info (i : Lean.ConstantInfo) : Lean.Name := Lean.ConstantInfo.name i\n"
+                "theorem check_monad (m : ReaderT Nat (StateT Nat (Except String)) Nat) : m = m := rfl\n",
+                encoding="utf-8",
+            )
+            check(
+                "issue257 dew lake olean v4 decode",
+                [dew_str, "lake", "olean", odir],
+                expect_rc=0,
+            )
+            check(
+                "issue257 dew lean --prove-strict bad custom-axiom v4 .olean fails closed",
+                [dew_str, "lean", *comp_args, "--prove-strict", str(Path(odir) / "BadAx.olean")],
+                expect_rc=4,
+            )
+            check(
+                "issue257 dew lean --prove-strict imports v4 .olean via --lean-path",
+                [dew_str, "lean", *comp_args, "--prove-strict", "--lean-path", str(olib), str(consumer)],
+                expect_rc=0,
+            )
+            env_ol = dict(os.environ)
+            env_ol["LEAN_PATH"] = str(olib)
+            check(
+                "issue257 direct dewdrop-dew imports v4 .olean via LEAN_PATH",
+                [str(compiler), "--prove-only", "--prove-strict", str(consumer)],
+                expect_rc=0,
+                env=env_ol,
+            )
+
         # 9. 40-proof complex Lean 4 conformance corpus suite
         for rel, run_rc in CORPUS_PROOFS:
             _check_file_exists(rel)
             check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
             if run_rc is not None:
                 check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        # 10. Issue #261: per-declaration recovery & specific layer diagnostics
+        ok_261, detail_261 = _check_issue261_recovery(compiler)
+        if ok_261:
+            passed += 1
+        else:
+            failed += 1
+            failures.append(detail_261)
+            sys.stderr.write(detail_261)
 
     elapsed = time.monotonic() - t_start
     mode = "corpus" if corpus_only else ("smoke" if smoke else "full")

@@ -1,20 +1,23 @@
-// Pure-Dew Upstream Lean 4 v2 `.olean` Binary Decoder & Strict Axiom Auditor.
+// Pure-Dew Upstream Lean 4 v2/v3/v4 `.olean` Binary Decoder, Signature Extractor & Strict Axiom Auditor.
 //
-// Decodes real upstream Lean 4 compacted-region `.olean` files (including Lean 4.35+
-// multi-region module bundles: `.olean`, `.olean.server`, and `.olean.private`):
-//   - Validates the 96-byte v2 header (`"olean"`, ver=2, flags, lean_ver, githash,
-//     `base_addr`, and `root_ptr`).
+// Decodes real upstream Lean 4 compacted-region `.olean` files (v2 96-byte header for
+// Lean 4.14..4.35, v3/v4 104-byte header with region_size at +88 and root_ptr at +96
+// for Lean 4.36+/4.37+, including multi-region `.olean`, `.olean.server`, `.olean.private`):
+//   - Validates the v2/v3/v4 header (`"olean"`, ver=2..4, flags, lean_ver, githash,
+//     `base_addr`, optional `region_size`, and `root_ptr`).
 //   - Resolves compacted heap pointers across up to 3 regions (`base <= ptr < base + len`)
 //     with bounds-checked little-endian reads (zero raw pointers, zero unsafe).
 //   - Decodes `Lean.ModuleData` (`imports`, `constNames`, `constants`), `Lean.Name`,
 //     `Lean.ConstantInfo` (axiom/defn/thm/opaque/quot/induct/ctor/rec), and iteratively
 //     traverses `Lean.Expr` proof DAGs to audit `sorryAx`, custom axioms, and standard
-//     classical/quotient axioms (`propext`, `Classical.choice`, `Quot.sound`).
+//     classical/quotient axioms (`propext`, `Classical.choice`, `Quot.sound`), and
+//     extracts exported module imports & declaration signatures into Lean 4 syntax.
 //
 // Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/numbers.dew, stdlib/io.dew,
 //           stdlib/fs.dew, stdlib/files.dew, stdlib/path.dew, tooling/cli/cli_util.dew.
 
-local const OLEAN_HDR_MIN: U32 = 96u32
+local const OLEAN_HDR_V2_MIN: U32 = 96u32
+local const OLEAN_HDR_V4_MIN: U32 = 104u32
 local const OLEAN_MAX_FILE_BYTES: U32 = 134217728u32 // 128 MiB cap per .olean region
 local const OLEAN_TAG_ARRAY: U8 = 246u8
 local const OLEAN_TAG_STRING: U8 = 249u8
@@ -71,10 +74,35 @@ local fn ol_is_scalar(ptr: U64) -> Bool {
 
 local fn ol_valid_header(buf: &Array<U8>) -> Bool {
     let n = buf.length;
-    if n < OLEAN_HDR_MIN { return false; }
+    if n < OLEAN_HDR_V2_MIN { return false; }
     prove n >= 96u32
-    buf[0u32] == b'o' && buf[1u32] == b'l' && buf[2u32] == b'e' &&
-        buf[3u32] == b'a' && buf[4u32] == b'n' && buf[5u32] == 2u8
+    if buf[0u32] != b'o' || buf[1u32] != b'l' || buf[2u32] != b'e' ||
+        buf[3u32] != b'a' || buf[4u32] != b'n' {
+        return false;
+    }
+    let ver = buf[5u32];
+    if ver == 2u8 {
+        return true;
+    }
+    if ver == 3u8 || ver == 4u8 {
+        if n < OLEAN_HDR_V4_MIN { return false; }
+        let reg_sz = ol_read_u64(buf, 88u32);
+        let max_payload = u32_pair(n - OLEAN_HDR_V4_MIN, 0u32);
+        return reg_sz > 0u64 && reg_sz <= max_payload;
+    }
+    false
+}
+
+local fn ol_header_root(buf: &Array<U8>) -> U64 {
+    if buf.length < OLEAN_HDR_V2_MIN { return 0u64; }
+    prove buf.length >= OLEAN_HDR_V2_MIN
+    if !ol_valid_header(buf) { return 0u64; }
+    let ver = buf[5u32];
+    if ver == 2u8 {
+        ol_read_u64(buf, 88u32)
+    } else {
+        ol_read_u64(buf, 96u32)
+    }
 }
 
 local fn ol_extract_cstr(buf: &Array<U8>, start: U32, max_len: U32, out: &Array<U8>) -> Unit {
@@ -398,8 +426,7 @@ pub fn lean_olean_audit_file(
         return false;
     }
     let b0 = ol_read_u64(&r0, 80u32);
-    let root0 = ol_read_u64(&r0, 88u32);
-    let flags0 = r0[6u32];
+    let root0 = ol_header_root(&r0);
     if lean_ver_out.length == 0u32 {
         ol_extract_cstr(&r0, 7u32, 33u32, lean_ver_out);
     }
@@ -410,8 +437,10 @@ pub fn lean_olean_audit_file(
     bytes_append_string(&srv_path, ".server");
     let r1: Array<U8> = [];
     var b1 = 0u64;
+    var has_server = false;
     if Files::read_path(&srv_path, &r1, OLEAN_MAX_FILE_BYTES) && ol_valid_header(&r1) {
         b1 = ol_read_u64(&r1, 80u32);
+        has_server = true;
     } else {
         bytes_buf_clear(&r1);
     }
@@ -425,7 +454,7 @@ pub fn lean_olean_audit_file(
     var has_private = false;
     if Files::read_path(&priv_path, &r2, OLEAN_MAX_FILE_BYTES) && ol_valid_header(&r2) {
         b2 = ol_read_u64(&r2, 80u32);
-        root2 = ol_read_u64(&r2, 88u32);
+        root2 = ol_header_root(&r2);
         has_private = true;
     } else {
         bytes_buf_clear(&r2);
@@ -493,7 +522,9 @@ pub fn lean_olean_audit_file(
     }
     let name_buf: Array<U8> = [];
 
-    let is_public_module_stub = (flags0 & 1u8) != 0u8 && !has_private;
+    // Lean 4.35+ module-system public stubs have a `.olean.server` without `.olean.private`.
+    // Note: bit 0 of `flags` is `uses_gmp` on 64-bit Lean 4 builds, NOT a public-stub indicator.
+    let is_public_module_stub = has_server && !has_private;
     var mod_thms = 0u32;
     var mod_axioms = 0u32;
     var i = 0u32;
@@ -761,4 +792,1089 @@ pub fn lean_olean_cmd_lake_dir(proj_dir: &Array<U8>, strict: Bool) -> I32 {
         p = if e < olean_paths.length { e + 1u32 } else { olean_paths.length };
     }
     ol_print_summary(&sum, &lean_ver, &custom_ax, strict)
+}
+
+// ============================================================================
+// Upstream `.olean` Import & Exported Declaration Extractor
+// ============================================================================
+
+local fn ol_buf_contains_str(buf: &Array<U8>, needle: String) -> Bool {
+    let nlen = needle.len;
+    let blen = buf.length;
+    if nlen == 0u32 || nlen > blen { return false; }
+    let lim = blen - nlen + 1u32;
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        var j = 0u32;
+        var ok = true;
+        while j < nlen {
+            invariant j <= nlen
+            decreases nlen - j
+            if buf[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1u32;
+        }
+        if ok { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn ol_is_valid_lean_ident_name(name: &Array<U8>) -> Bool {
+    let n = name.length;
+    if n == 0u32 { return false; }
+    if name[0u32] == b'.' || name[n - 1u32] == b'.' { return false; }
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let b = name[i];
+        let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+            (b >= b'0' && b <= b'9') || b == b'_' || b == b'\'' || b == b'.';
+        if !ok { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn ol_is_internal_const_name(name: &Array<U8>) -> Bool {
+    if name.length == 0u32 { return true; }
+    prove name.length > 0u32
+    if !ol_is_valid_lean_ident_name(name) { return true; }
+    if ol_buf_has_prefix(name, "_private.") ||
+        ol_buf_has_prefix(name, "_root_.") ||
+        ol_buf_has_prefix(name, "_") {
+        return true;
+    }
+    if ol_buf_contains_str(name, ".match_") ||
+        ol_buf_contains_str(name, "._proof_") ||
+        ol_buf_contains_str(name, ".eq_") ||
+        ol_buf_contains_str(name, ".congr_") {
+        return true;
+    }
+    if ol_buf_contains_str(name, ".noConfusion") ||
+        ol_buf_contains_str(name, ".recOn") ||
+        ol_buf_contains_str(name, ".casesOn") ||
+        ol_buf_contains_str(name, ".brecOn") {
+        return true;
+    }
+    if ol_buf_contains_str(name, ".below") ||
+        ol_buf_contains_str(name, ".ibelow") ||
+        ol_buf_contains_str(name, ".binductionOn") ||
+        ol_buf_contains_str(name, ".injEq") {
+        return true;
+    }
+    if ol_buf_contains_str(name, ".inj") ||
+        ol_buf_contains_str(name, ".sizeOf") ||
+        ol_buf_contains_str(name, "._sizeOf_") ||
+        ol_buf_contains_str(name, ".ctorIdx") {
+        return true;
+    }
+    if ol_buf_contains_str(name, ".toCtorIdx") ||
+        ol_buf_contains_str(name, "._cstage") ||
+        ol_buf_contains_str(name, "._closed") ||
+        ol_buf_contains_str(name, "._boxed") {
+        return true;
+    }
+    if ol_buf_contains_str(name, "._redArg") ||
+        ol_buf_contains_str(name, "._unsafe_rec") ||
+        ol_buf_contains_str(name, "._sunfold") ||
+        ol_buf_contains_str(name, "._f") {
+        return true;
+    }
+    ol_buf_contains_str(name, "._flat_ctor") || ol_buf_ends_with(name, ".rec")
+}
+
+// Load an upstream `.olean` (plus optional `.server` / `.private`) into `r0, r1, r2` and
+// populate `bases = [b0, b1, b2, active_root]`.
+local fn ol_load_bundle(
+    olean_path: &Array<U8>,
+    r0: &Array<U8>, r1: &Array<U8>, r2: &Array<U8>,
+    bases: &Array<U64>
+) -> Bool {
+    if olean_path.length == 0u32 { return false; }
+    prove olean_path.length > 0u32
+    bytes_buf_clear(r0);
+    bytes_buf_clear(r1);
+    bytes_buf_clear(r2);
+    let _ = bases.truncate(0u32);
+    if !Files::read_path(olean_path, r0, OLEAN_MAX_FILE_BYTES) || !ol_valid_header(r0) {
+        return false;
+    }
+    let b0 = ol_read_u64(r0, 80u32);
+    let root0 = ol_header_root(r0);
+
+    let srv_path: Array<U8> = [];
+    let _ = cli_buf_append(&srv_path, olean_path);
+    bytes_append_string(&srv_path, ".server");
+    var b1 = 0u64;
+    if Files::read_path(&srv_path, r1, OLEAN_MAX_FILE_BYTES) && ol_valid_header(r1) {
+        b1 = ol_read_u64(r1, 80u32);
+    } else {
+        bytes_buf_clear(r1);
+    }
+
+    let priv_path: Array<U8> = [];
+    let _ = cli_buf_append(&priv_path, olean_path);
+    bytes_append_string(&priv_path, ".private");
+    var b2 = 0u64;
+    var active_root = root0;
+    if Files::read_path(&priv_path, r2, OLEAN_MAX_FILE_BYTES) && ol_valid_header(r2) {
+        b2 = ol_read_u64(r2, 80u32);
+        active_root = ol_header_root(r2);
+    } else {
+        bytes_buf_clear(r2);
+    }
+    bases.push(b0);
+    bases.push(b1);
+    bases.push(b2);
+    bases.push(active_root);
+    true
+}
+
+local fn ol_sanitize_binder_name(raw: &Array<U8>, depth: U32, out: &Array<U8>) -> Unit {
+    bytes_buf_clear(out);
+    let n = raw.length;
+    var last_dot = 0u32;
+    var has_dot = false;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if raw[i] == b'.' {
+            last_dot = i;
+            has_dot = true;
+        }
+        i = i + 1u32;
+    }
+    var i2 = if has_dot && last_dot < n { last_dot + 1u32 } else { 0u32 };
+    if i2 > n { i2 = n; }
+    while i2 < n {
+        invariant i2 <= n
+        decreases n - i2
+        let b = raw[i2];
+        let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+            (b >= b'0' && b <= b'9') || b == b'_';
+        if ok {
+            if out.length == 0u32 && (b >= b'0' && b <= b'9') {
+                out.push(b'x');
+            }
+            out.push(b);
+        }
+        i2 = i2 + 1u32;
+    }
+    if out.length == 0u32 || ol_buf_eq_str(out, "_") || ol_buf_eq_str(out, "in") ||
+        ol_buf_eq_str(out, "let") || ol_buf_eq_str(out, "fun") || ol_buf_eq_str(out, "match") ||
+        ol_buf_eq_str(out, "if") || ol_buf_eq_str(out, "then") || ol_buf_eq_str(out, "else") ||
+        ol_buf_eq_str(out, "by") || ol_buf_eq_str(out, "do") || ol_buf_eq_str(out, "where") ||
+        ol_buf_eq_str(out, "with") || ol_buf_eq_str(out, "def") || ol_buf_eq_str(out, "theorem") ||
+        ol_buf_eq_str(out, "Type") || ol_buf_eq_str(out, "Prop") || ol_buf_eq_str(out, "Sort") {
+        bytes_buf_clear(out);
+        bytes_append_string(out, "_v");
+        let _ = append_u64_decimal(out, u32_pair(depth, 0u32));
+    }
+}
+
+// Push a binder name into `(binder_pool, binder_off, binder_len)`.
+local fn ol_binder_push(
+    name: &Array<U8>,
+    bpool: &Array<U8>,
+    boff: &Array<U32>,
+    blen: &Array<U32>
+) -> Unit {
+    let off = bpool.length;
+    let nlen = name.length;
+    prove off == bpool.length && nlen == name.length
+    let _ = cli_buf_append(bpool, name);
+    boff.push(off);
+    blen.push(nlen);
+}
+
+local fn ol_binder_pop(bpool: &Array<U8>, boff: &Array<U32>, blen: &Array<U32>) -> Unit {
+    if boff.length == 0u32 || blen.length == 0u32 { return; }
+    let idx = boff.length - 1u32;
+    prove idx < boff.length
+    let prev_off = boff[idx];
+    let _ = boff.truncate(idx);
+    let _ = blen.truncate(idx);
+    let _ = bpool.truncate(prev_off);
+}
+
+local fn ol_buf_eq(a: &Array<U8>, b: &Array<U8>) -> Bool {
+    if a.length != b.length { return false; }
+    let n = a.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if a[i] != b[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local struct OlRegions {
+    r0: Array<U8>;
+    r1: Array<U8>;
+    r2: Array<U8>;
+    bases: Array<U64>;
+}
+
+local struct OlFmtState {
+    bpool: Array<U8>;
+    boff: Array<U32>;
+    blen: Array<U32>;
+    flags: Array<U32>;
+}
+
+local fn ol_load_regions(olean_path: &Array<U8>, reg: &OlRegions) -> Bool {
+    if olean_path.length == 0u32 { return false; }
+    prove olean_path.length > 0u32
+    ol_load_bundle(olean_path, &reg.r0, &reg.r1, &reg.r2, &reg.bases)
+}
+
+local recursive fn ol_bvar_occurs_rec(
+    ptr: U64,
+    target_idx: U64,
+    depth: U32,
+    rg: &OlRegions
+) -> Bool {
+    if depth >= 32u32 || ol_is_scalar(ptr) || ptr == 0u64 { return false; }
+    prove depth < 32u32
+    let loc = ol_lookup(ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    if loc == 18446744073709551615u64 { return false; }
+    let reg = u32_high(loc);
+    let off = u32_low(loc);
+    let rlen = ol_reg_len(reg, &rg.r0, &rg.r1, &rg.r2);
+    if off > rlen || rlen - off < 16u32 { return false; }
+    let tag = ol_reg_u8(reg, off + 7u32, &rg.r0, &rg.r1, &rg.r2);
+    if tag == 0u8 {
+        let raw_idx = ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+        return ol_is_scalar(raw_idx) && (raw_idx >> 1u64) == target_idx;
+    }
+    if tag == 5u8 && rlen - off >= 24u32 {
+        return ol_bvar_occurs_rec(ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg) ||
+            ol_bvar_occurs_rec(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg);
+    }
+    if (tag == 6u8 || tag == 7u8) && rlen - off >= 32u32 {
+        return ol_bvar_occurs_rec(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg) ||
+            ol_bvar_occurs_rec(ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2), target_idx + 1u64, depth + 1u32, rg);
+    }
+    if tag == 8u8 && rlen - off >= 40u32 {
+        return ol_bvar_occurs_rec(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg) ||
+            ol_bvar_occurs_rec(ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg) ||
+            ol_bvar_occurs_rec(ol_reg_u64(reg, off + 32u32, &rg.r0, &rg.r1, &rg.r2), target_idx + 1u64, depth + 1u32, rg);
+    }
+    if tag == 10u8 && rlen - off >= 24u32 {
+        return ol_bvar_occurs_rec(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg);
+    }
+    if tag == 11u8 && rlen - off >= 32u32 {
+        return ol_bvar_occurs_rec(ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2), target_idx, depth + 1u32, rg);
+    }
+    false
+}
+
+// Format a compacted `Lean.Expr` into Lean 4 surface syntax.
+// `st.flags[0]` tracks budget (max nodes formatted), `st.flags[1]` is set to 1 if `sorryAx` is encountered.
+local recursive fn ol_fmt_expr(
+    ptr: U64,
+    depth: U32,
+    rg: &OlRegions,
+    st: &OlFmtState,
+    out: &Array<U8>
+) -> Bool {
+    if depth >= 40u32 || st.flags.length < 2u32 || st.flags[0u32] >= 1024u32 || out.length >= 16384u32 {
+        return false;
+    }
+    st.flags[0u32] = st.flags[0u32] + 1u32;
+    let loc = ol_lookup(ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    if loc == 18446744073709551615u64 { return false; }
+    let reg = u32_high(loc);
+    let off = u32_low(loc);
+    let rlen = ol_reg_len(reg, &rg.r0, &rg.r1, &rg.r2);
+    if off > rlen || rlen - off < 16u32 { return false; }
+    let tag = ol_reg_u8(reg, off + 7u32, &rg.r0, &rg.r1, &rg.r2);
+
+    if tag == 0u8 {
+        let raw_idx = ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+        if !ol_is_scalar(raw_idx) { return false; }
+        let idx = u32_low(raw_idx >> 1u64);
+        if idx < st.boff.length {
+            let slot = st.boff.length - 1u32 - idx;
+            let o = st.boff[slot];
+            let l = st.blen[slot];
+            let _ = cli_buf_append_slice(out, &st.bpool, o, o + l);
+            return true;
+        }
+        return false;
+    }
+    if tag == 3u8 {
+        let lvl = ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+        if ol_is_scalar(lvl) && lvl == 1u64 {
+            bytes_append_string(out, "Prop");
+        } else {
+            bytes_append_string(out, "Type");
+        }
+        return true;
+    }
+    if tag == 4u8 {
+        let nm_ptr = ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+        let nm: Array<U8> = [];
+        if !ol_decode_name(nm_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases, &nm) || nm.length == 0u32 {
+            return false;
+        }
+        if ol_buf_eq_str(&nm, "sorryAx") {
+            st.flags[1u32] = 1u32;
+            return false;
+        }
+        if !ol_is_valid_lean_ident_name(&nm) { return false; }
+        if ol_buf_eq_str(&nm, "PUnit") {
+            bytes_append_string(out, "Unit");
+        } else {
+            let _ = cli_buf_append(out, &nm);
+        }
+        return true;
+    }
+    if tag == 5u8 {
+        let args_rev: Array<U64> = [];
+        var head = ptr;
+        var steps = 0u32;
+        while steps < 12u32 {
+            invariant steps <= 12u32
+            decreases 12u32 - steps
+            let hloc = ol_lookup(head, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+            if hloc == 18446744073709551615u64 { break; }
+            let hreg = u32_high(hloc);
+            let hoff = u32_low(hloc);
+            let hrlen = ol_reg_len(hreg, &rg.r0, &rg.r1, &rg.r2);
+            if hoff > hrlen || hrlen - hoff < 24u32 { break; }
+            if ol_reg_u8(hreg, hoff + 7u32, &rg.r0, &rg.r1, &rg.r2) != 5u8 { break; }
+            let fn_p = ol_reg_u64(hreg, hoff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+            let arg_p = ol_reg_u64(hreg, hoff + 16u32, &rg.r0, &rg.r1, &rg.r2);
+            args_rev.push(arg_p);
+            head = fn_p;
+            steps = steps + 1u32;
+        }
+        let argc = args_rev.length;
+        let hloc = ol_lookup(head, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+        if hloc != 18446744073709551615u64 {
+            let hreg = u32_high(hloc);
+            let hoff = u32_low(hloc);
+            if ol_reg_u8(hreg, hoff + 7u32, &rg.r0, &rg.r1, &rg.r2) == 4u8 {
+                let hnm: Array<U8> = [];
+                if ol_decode_name(ol_reg_u64(hreg, hoff + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, &hnm) {
+                    if ol_buf_eq_str(&hnm, "OfNat.ofNat") && argc == 3u32 {
+                        return ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out);
+                    }
+                    if ol_buf_eq_str(&hnm, "Eq") && argc == 3u32 {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " = ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "Prod.mk") && argc == 4u32 {
+                        bytes_append_string(out, "(Prod.mk ");
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b' ');
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "Prod.fst") && argc == 3u32 {
+                        bytes_append_string(out, "(Prod.fst ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "Prod.snd") && argc == 3u32 {
+                        bytes_append_string(out, "(Prod.snd ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "Eq.refl") && argc == 2u32 {
+                        bytes_append_string(out, "rfl");
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "And") && argc == 2u32 {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " ∧ ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "Or") && argc == 2u32 {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " ∨ ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if ol_buf_eq_str(&hnm, "Not") && argc == 1u32 {
+                        bytes_append_string(out, "(¬ ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if (ol_buf_eq_str(&hnm, "HAdd.hAdd") && argc == 6u32) ||
+                        (ol_buf_eq_str(&hnm, "Nat.add") && argc == 2u32) ||
+                        (ol_buf_eq_str(&hnm, "Int.add") && argc == 2u32) {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " + ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if (ol_buf_eq_str(&hnm, "HSub.hSub") && argc == 6u32) ||
+                        (ol_buf_eq_str(&hnm, "Nat.sub") && argc == 2u32) ||
+                        (ol_buf_eq_str(&hnm, "Int.sub") && argc == 2u32) {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " - ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if (ol_buf_eq_str(&hnm, "HMul.hMul") && argc == 6u32) ||
+                        (ol_buf_eq_str(&hnm, "Nat.mul") && argc == 2u32) ||
+                        (ol_buf_eq_str(&hnm, "Int.mul") && argc == 2u32) {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " * ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if (ol_buf_eq_str(&hnm, "LE.le") && argc == 4u32) ||
+                        (ol_buf_eq_str(&hnm, "Nat.le") && argc == 2u32) {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " ≤ ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                    if (ol_buf_eq_str(&hnm, "LT.lt") && argc == 4u32) ||
+                        (ol_buf_eq_str(&hnm, "Nat.lt") && argc == 2u32) {
+                        out.push(b'(');
+                        if !ol_fmt_expr(args_rev[1u32], depth + 1u32, rg, st, out) { return false; }
+                        bytes_append_string(out, " < ");
+                        if !ol_fmt_expr(args_rev[0u32], depth + 1u32, rg, st, out) { return false; }
+                        out.push(b')');
+                        return true;
+                    }
+                }
+            }
+        }
+        out.push(b'(');
+        if !ol_fmt_expr(head, depth + 1u32, rg, st, out) { return false; }
+        var ai = argc;
+        while ai > 0u32 {
+            invariant ai <= argc
+            decreases ai
+            ai = ai - 1u32;
+            out.push(b' ');
+            if !ol_fmt_expr(args_rev[ai], depth + 1u32, rg, st, out) { return false; }
+        }
+        out.push(b')');
+        return true;
+    }
+    if tag == 6u8 {
+        if rlen - off < 32u32 { return false; }
+        let raw_nm: Array<U8> = [];
+        let _ = ol_decode_name(ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, &raw_nm);
+        let bnm: Array<U8> = [];
+        ol_sanitize_binder_name(&raw_nm, st.boff.length, &bnm);
+        bytes_append_string(out, "(fun (");
+        let _ = cli_buf_append(out, &bnm);
+        bytes_append_string(out, " : ");
+        if !ol_fmt_expr(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out) {
+            return false;
+        }
+        bytes_append_string(out, ") => ");
+        ol_binder_push(&bnm, &st.bpool, &st.boff, &st.blen);
+        let ok = ol_fmt_expr(ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out);
+        ol_binder_pop(&st.bpool, &st.boff, &st.blen);
+        if !ok { return false; }
+        out.push(b')');
+        return true;
+    }
+    if tag == 7u8 {
+        if rlen - off < 32u32 { return false; }
+        let raw_nm: Array<U8> = [];
+        let _ = ol_decode_name(ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, &raw_nm);
+        let bnm: Array<U8> = [];
+        ol_sanitize_binder_name(&raw_nm, st.boff.length, &bnm);
+        let ty_p = ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2);
+        let body_p = ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2);
+        let dep = ol_bvar_occurs_rec(body_p, 0u64, 0u32, rg);
+        out.push(b'(');
+        if dep {
+            out.push(b'(');
+            let _ = cli_buf_append(out, &bnm);
+            bytes_append_string(out, " : ");
+            if !ol_fmt_expr(ty_p, depth + 1u32, rg, st, out) { return false; }
+            bytes_append_string(out, ") → ");
+        } else {
+            if !ol_fmt_expr(ty_p, depth + 1u32, rg, st, out) { return false; }
+            bytes_append_string(out, " → ");
+        }
+        ol_binder_push(&bnm, &st.bpool, &st.boff, &st.blen);
+        let ok = ol_fmt_expr(body_p, depth + 1u32, rg, st, out);
+        ol_binder_pop(&st.bpool, &st.boff, &st.blen);
+        if !ok { return false; }
+        out.push(b')');
+        return true;
+    }
+    if tag == 8u8 {
+        if rlen - off < 40u32 { return false; }
+        let raw_nm: Array<U8> = [];
+        let _ = ol_decode_name(ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, &raw_nm);
+        let bnm: Array<U8> = [];
+        ol_sanitize_binder_name(&raw_nm, st.boff.length, &bnm);
+        bytes_append_string(out, "(let ");
+        let _ = cli_buf_append(out, &bnm);
+        bytes_append_string(out, " : ");
+        if !ol_fmt_expr(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out) { return false; }
+        bytes_append_string(out, " := ");
+        if !ol_fmt_expr(ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out) { return false; }
+        bytes_append_string(out, "; ");
+        ol_binder_push(&bnm, &st.bpool, &st.boff, &st.blen);
+        let ok = ol_fmt_expr(ol_reg_u64(reg, off + 32u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out);
+        ol_binder_pop(&st.bpool, &st.boff, &st.blen);
+        if !ok { return false; }
+        out.push(b')');
+        return true;
+    }
+    if tag == 9u8 {
+        let lit_p = ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+        let lloc = ol_lookup(lit_p, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+        if lloc == 18446744073709551615u64 { return false; }
+        let lreg = u32_high(lloc);
+        let loff = u32_low(lloc);
+        let ltag = ol_reg_u8(lreg, loff + 7u32, &rg.r0, &rg.r1, &rg.r2);
+        if ltag == 0u8 {
+            let nv = ol_reg_u64(lreg, loff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+            if !ol_is_scalar(nv) { return false; }
+            let _ = append_u64_decimal(out, nv >> 1u64);
+            return true;
+        }
+        if ltag == 1u8 {
+            out.push(b'"');
+            let ok = ol_append_lean_string(ol_reg_u64(lreg, loff + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, out);
+            out.push(b'"');
+            return ok;
+        }
+        return false;
+    }
+    if tag == 10u8 && rlen - off >= 24u32 {
+        return ol_fmt_expr(ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out);
+    }
+    if tag == 11u8 && rlen - off >= 32u32 {
+        let idx_raw = ol_reg_u64(reg, off + 16u32, &rg.r0, &rg.r1, &rg.r2);
+        if !ol_is_scalar(idx_raw) { return false; }
+        out.push(b'(');
+        if !ol_fmt_expr(ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2), depth + 1u32, rg, st, out) { return false; }
+        out.push(b'.');
+        let _ = append_u64_decimal(out, (idx_raw >> 1u64) + 1u64);
+        out.push(b')');
+        return true;
+    }
+    false
+}
+
+// Check if `olean_path` is a real upstream Lean 4 compacted-region `.olean` (v2/v3/v4),
+// as opposed to Dewdrop's 72-byte cache summary stub.
+pub fn lean_olean_is_upstream(olean_path: &Array<U8>) -> Bool {
+    let raw: Array<U8> = [];
+    prove raw.length == 0u32
+    if !Files::read_path(olean_path, &raw, OLEAN_MAX_FILE_BYTES) { return false; }
+    ol_valid_header(&raw)
+}
+
+// Extract NUL-separated imported module names from a real upstream Lean 4 `.olean` file.
+pub fn lean_olean_read_imports(olean_path: &Array<U8>, out_imports_nul: &Array<U8>) -> Bool {
+    let r0: Array<U8> = [];
+    let r1: Array<U8> = [];
+    let r2: Array<U8> = [];
+    let bases: Array<U64> = [];
+    if !ol_load_bundle(olean_path, &r0, &r1, &r2, &bases) { return false; }
+    let rloc = ol_lookup(bases[3u32], &r0, &r1, &r2, &bases);
+    if rloc == 18446744073709551615u64 { return false; }
+    let rreg = u32_high(rloc);
+    let roff = u32_low(rloc);
+    let imports_ptr = ol_reg_u64(rreg, roff + 8u32, &r0, &r1, &r2);
+    let iloc = ol_lookup(imports_ptr, &r0, &r1, &r2, &bases);
+    if iloc == 18446744073709551615u64 { return true; }
+    let ireg = u32_high(iloc);
+    let ioff = u32_low(iloc);
+    if ol_reg_u8(ireg, ioff + 7u32, &r0, &r1, &r2) != OLEAN_TAG_ARRAY { return true; }
+    let icnt = u32_low(ol_reg_u64(ireg, ioff + 8u32, &r0, &r1, &r2));
+    let cap = if icnt > 4096u32 { 4096u32 } else { icnt };
+    let nm: Array<U8> = [];
+    var i = 0u32;
+    while i < cap {
+        invariant i <= cap
+        decreases cap - i
+        let imp_ptr = ol_reg_u64(ireg, ioff + 24u32 + i * 8u32, &r0, &r1, &r2);
+        let mloc = ol_lookup(imp_ptr, &r0, &r1, &r2, &bases);
+        if mloc != 18446744073709551615u64 {
+            let mreg = u32_high(mloc);
+            let moff = u32_low(mloc);
+            let mod_name_ptr = ol_reg_u64(mreg, moff + 8u32, &r0, &r1, &r2);
+            if ol_decode_name(mod_name_ptr, &r0, &r1, &r2, &bases, &nm) && nm.length > 0u32 {
+                let _ = cli_buf_append(out_imports_nul, &nm);
+                out_imports_nul.push(0u8);
+            }
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Returns true if `ty_ptr` ends in `Expr.sort (u > 0)` (a Type/Sort constructor/alias).
+local fn ol_expr_is_type_level(ptr: U64, rg: &OlRegions) -> Bool {
+    var cur = ptr;
+    var steps = 0u32;
+    while steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        let loc = ol_lookup(cur, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+        if loc == 18446744073709551615u64 { return false; }
+        let reg = u32_high(loc);
+        let off = u32_low(loc);
+        let tag = ol_reg_u8(reg, off + 7u32, &rg.r0, &rg.r1, &rg.r2);
+        if tag == 3u8 {
+            let lvl = ol_reg_u64(reg, off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+            return !(ol_is_scalar(lvl) && lvl == 1u64);
+        }
+        if tag == 7u8 {
+            cur = ol_reg_u64(reg, off + 24u32, &rg.r0, &rg.r1, &rg.r2);
+            steps = steps + 1u32;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+local fn ol_is_upstream_internal_body(val_buf: &Array<U8>) -> Bool {
+    if val_buf.length == 0u32 { return false; }
+    prove val_buf.length > 0u32
+    if ol_buf_contains_str(val_buf, "of_eq_true") ||
+        ol_buf_contains_str(val_buf, "instHAdd") ||
+        ol_buf_contains_str(val_buf, "instHSub") ||
+        ol_buf_contains_str(val_buf, "instHMul") {
+        return true;
+    }
+    if ol_buf_contains_str(val_buf, "instHAppend") ||
+        ol_buf_contains_str(val_buf, "List.rec") ||
+        ol_buf_contains_str(val_buf, "List.map") ||
+        ol_buf_contains_str(val_buf, "List.flatMap") {
+        return true;
+    }
+    if ol_buf_contains_str(val_buf, "List.filter") ||
+        ol_buf_contains_str(val_buf, "Eq.ndrec") ||
+        ol_buf_contains_str(val_buf, "DecidableEq") ||
+        ol_buf_contains_str(val_buf, "HAppend.hAppend") {
+        return true;
+    }
+    if ol_buf_contains_str(val_buf, ".brecOn") ||
+        ol_buf_contains_str(val_buf, ".recOn") ||
+        ol_buf_contains_str(val_buf, ".casesOn") ||
+        ol_buf_contains_str(val_buf, ".match_") {
+        return true;
+    }
+    if ol_buf_contains_str(val_buf, "._f") ||
+        ol_buf_contains_str(val_buf, "._proof_") ||
+        ol_buf_contains_str(val_buf, "._cstage") ||
+        ol_buf_contains_str(val_buf, "._closed") {
+        return true;
+    }
+    if ol_buf_contains_str(val_buf, "._boxed") ||
+        ol_buf_contains_str(val_buf, "._redArg") ||
+        ol_buf_contains_str(val_buf, "._unsafe_rec") ||
+        ol_buf_contains_str(val_buf, "._sunfold") {
+        return true;
+    }
+    ol_buf_contains_str(val_buf, "_private.")
+}
+
+// Emit one non-inductive constant (`axiom` / `def` / `theorem` / `opaque`) with peeled
+// leading `forallE` parameter binders (and matching `lam` binders on value).
+local fn ol_emit_const_decl(
+    ctag: U8,
+    name_buf: &Array<U8>,
+    vloc: U64,
+    rg: &OlRegions,
+    st: &OlFmtState,
+    out_lean: &Array<U8>
+) -> Unit {
+    let vreg = u32_high(vloc);
+    let voff = u32_low(vloc);
+    let cval_ptr = ol_reg_u64(vreg, voff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+    let cvloc = ol_lookup(cval_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    if cvloc == 18446744073709551615u64 { return; }
+    let full_ty_ptr = ol_reg_u64(u32_high(cvloc), u32_low(cvloc) + 24u32, &rg.r0, &rg.r1, &rg.r2);
+    let is_ty_def = ctag == 1u8 && ol_expr_is_type_level(full_ty_ptr, rg);
+    var cur_ty = full_ty_ptr;
+    var cur_val = if ctag == 1u8 || ctag == 2u8 {
+        ol_reg_u64(vreg, voff + 16u32, &rg.r0, &rg.r1, &rg.r2)
+    } else {
+        0u64
+    };
+
+    bytes_buf_clear(&st.bpool);
+    let _ = st.boff.truncate(0u32);
+    let _ = st.blen.truncate(0u32);
+    let params_buf: Array<U8> = [];
+    let raw_nm: Array<U8> = [];
+    let clean_nm: Array<U8> = [];
+    let pty_buf: Array<U8> = [];
+    var peel = 0u32;
+    var val_synced = (ctag == 1u8 || ctag == 2u8);
+    while peel < 12u32 {
+        invariant peel <= 12u32
+        decreases 12u32 - peel
+        let tloc = ol_lookup(cur_ty, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+        if tloc == 18446744073709551615u64 { break; }
+        let treg = u32_high(tloc);
+        let toff = u32_low(tloc);
+        if ol_reg_u8(treg, toff + 7u32, &rg.r0, &rg.r1, &rg.r2) != 7u8 { break; }
+        let _ = ol_decode_name(ol_reg_u64(treg, toff + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, &raw_nm);
+        ol_sanitize_binder_name(&raw_nm, peel, &clean_nm);
+        bytes_buf_clear(&pty_buf);
+        st.flags[0u32] = 0u32; st.flags[1u32] = 0u32;
+        if !ol_fmt_expr(ol_reg_u64(treg, toff + 16u32, &rg.r0, &rg.r1, &rg.r2), 0u32, rg, st, &pty_buf) {
+            return;
+        }
+        let implicit_ty = !is_ty_def && ol_buf_eq_str(&pty_buf, "Type");
+        if implicit_ty {
+            bytes_append_string(&params_buf, " {");
+        } else {
+            bytes_append_string(&params_buf, " (");
+        }
+        let _ = cli_buf_append(&params_buf, &clean_nm);
+        bytes_append_string(&params_buf, " : ");
+        let _ = cli_buf_append(&params_buf, &pty_buf);
+        params_buf.push(if implicit_ty { b'}' } else { b')' });
+        ol_binder_push(&clean_nm, &st.bpool, &st.boff, &st.blen);
+        cur_ty = ol_reg_u64(treg, toff + 24u32, &rg.r0, &rg.r1, &rg.r2);
+        if val_synced {
+            let vloc2 = ol_lookup(cur_val, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+            if vloc2 != 18446744073709551615u64 &&
+                ol_reg_u8(u32_high(vloc2), u32_low(vloc2) + 7u32, &rg.r0, &rg.r1, &rg.r2) == 6u8 {
+                cur_val = ol_reg_u64(u32_high(vloc2), u32_low(vloc2) + 24u32, &rg.r0, &rg.r1, &rg.r2);
+            } else {
+                val_synced = false;
+            }
+        }
+        peel = peel + 1u32;
+    }
+
+    let ty_buf: Array<U8> = [];
+    st.flags[0u32] = 0u32; st.flags[1u32] = 0u32;
+    let ty_ok = ol_fmt_expr(cur_ty, 0u32, rg, st, &ty_buf);
+    if !ty_ok || ty_buf.length == 0u32 || st.flags[1u32] != 0u32 { return; }
+    if ol_is_upstream_internal_body(&params_buf) || ol_is_upstream_internal_body(&ty_buf) {
+        return;
+    }
+
+    var emitted_with_body = false;
+    var saw_sorry = false;
+    if (ctag == 1u8 || ctag == 2u8) && val_synced {
+        let val_buf: Array<U8> = [];
+        st.flags[0u32] = 0u32; st.flags[1u32] = 0u32;
+        let val_ok = ol_fmt_expr(cur_val, 0u32, rg, st, &val_buf);
+        if st.flags[1u32] != 0u32 { saw_sorry = true; }
+        if val_ok && val_buf.length > 0u32 && !saw_sorry && !ol_is_upstream_internal_body(&val_buf) {
+            if ctag == 1u8 {
+                bytes_append_string(out_lean, "def ");
+            } else {
+                bytes_append_string(out_lean, "theorem ");
+            }
+            let _ = cli_buf_append(out_lean, name_buf);
+            let _ = cli_buf_append(out_lean, &params_buf);
+            bytes_append_string(out_lean, " : ");
+            let _ = cli_buf_append(out_lean, &ty_buf);
+            bytes_append_string(out_lean, " := ");
+            let _ = cli_buf_append(out_lean, &val_buf);
+            bytes_append_string(out_lean, "\n");
+            emitted_with_body = true;
+        }
+    }
+    if !emitted_with_body && ((ctag == 0u8 && !ol_is_standard_axiom(name_buf)) || saw_sorry) {
+        bytes_append_string(out_lean, "axiom ");
+        let _ = cli_buf_append(out_lean, name_buf);
+        let _ = cli_buf_append(out_lean, &params_buf);
+        bytes_append_string(out_lean, " : ");
+        let _ = cli_buf_append(out_lean, &ty_buf);
+        bytes_append_string(out_lean, "\n");
+    }
+}
+
+local struct OlModTable {
+    cn_loc: U64;
+    ci_loc: U64;
+    cap: U32;
+}
+
+local fn ol_emit_inductive_ctors(
+    tbl: &OlModTable,
+    base_bdepth: U32,
+    name_buf: &Array<U8>,
+    rg: &OlRegions,
+    st: &OlFmtState,
+    out_lean: &Array<U8>
+) -> Unit {
+    let cn_reg = u32_high(tbl.cn_loc);
+    let cn_off = u32_low(tbl.cn_loc);
+    let ci_reg = u32_high(tbl.ci_loc);
+    let ci_off = u32_low(tbl.ci_loc);
+    let cap = tbl.cap;
+    let ctor_name: Array<U8> = [];
+    let ctor_ind: Array<U8> = [];
+    let ty_buf: Array<U8> = [];
+    var j = 0u32;
+    while j < cap {
+        invariant j <= cap
+        decreases cap - j
+        let c2_ptr = ol_reg_u64(ci_reg, ci_off + 24u32 + j * 8u32, &rg.r0, &rg.r1, &rg.r2);
+        let c2loc = ol_lookup(c2_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+        if c2loc != 18446744073709551615u64 && ol_reg_u8(u32_high(c2loc), u32_low(c2loc) + 7u32, &rg.r0, &rg.r1, &rg.r2) == 6u8 {
+            let cv_ptr = ol_reg_u64(u32_high(c2loc), u32_low(c2loc) + 8u32, &rg.r0, &rg.r1, &rg.r2);
+            let cv2loc = ol_lookup(cv_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+            if cv2loc != 18446744073709551615u64 {
+                let cv2reg = u32_high(cv2loc);
+                let cv2off = u32_low(cv2loc);
+                let ind_nm_ptr = ol_reg_u64(cv2reg, cv2off + 16u32, &rg.r0, &rg.r1, &rg.r2);
+                if ol_decode_name(ind_nm_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases, &ctor_ind) &&
+                    ol_buf_eq(&ctor_ind, name_buf) {
+                    let cn2_ptr = ol_reg_u64(cn_reg, cn_off + 24u32 + j * 8u32, &rg.r0, &rg.r1, &rg.r2);
+                    if ol_decode_name(cn2_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases, &ctor_name) &&
+                        ctor_name.length > name_buf.length + 1u32 {
+                        let cval2_ptr = ol_reg_u64(cv2reg, cv2off + 8u32, &rg.r0, &rg.r1, &rg.r2);
+                        let cv2_c = ol_lookup(cval2_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+                        bytes_buf_clear(&ty_buf);
+                        var cty_ok = false;
+                        if cv2_c != 18446744073709551615u64 {
+                            var cty_cur = ol_reg_u64(u32_high(cv2_c), u32_low(cv2_c) + 24u32, &rg.r0, &rg.r1, &rg.r2);
+                            var cp = 0u32;
+                            var cp_ok = true;
+                            while cp < base_bdepth {
+                                invariant cp <= base_bdepth
+                                decreases base_bdepth - cp
+                                let cploc = ol_lookup(cty_cur, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+                                if cploc == 18446744073709551615u64 ||
+                                    ol_reg_u8(u32_high(cploc), u32_low(cploc) + 7u32, &rg.r0, &rg.r1, &rg.r2) != 7u8 {
+                                    cp_ok = false;
+                                    break;
+                                }
+                                cty_cur = ol_reg_u64(u32_high(cploc), u32_low(cploc) + 24u32, &rg.r0, &rg.r1, &rg.r2);
+                                cp = cp + 1u32;
+                            }
+                            if cp_ok {
+                                st.flags[0u32] = 0u32; st.flags[1u32] = 0u32;
+                                cty_ok = ol_fmt_expr(cty_cur, 0u32, rg, st, &ty_buf);
+                            }
+                        }
+                        bytes_append_string(out_lean, "  | ");
+                        let _ = cli_buf_append_slice(out_lean, &ctor_name, name_buf.length + 1u32, ctor_name.length);
+                        if cty_ok && ty_buf.length > 0u32 {
+                            bytes_append_string(out_lean, " : ");
+                            let _ = cli_buf_append(out_lean, &ty_buf);
+                        }
+                        bytes_append_string(out_lean, "\n");
+                    }
+                }
+            }
+        }
+        j = j + 1u32;
+    }
+}
+
+local fn ol_emit_inductive_decl(
+    tbl: &OlModTable,
+    vloc: U64,
+    name_buf: &Array<U8>,
+    rg: &OlRegions,
+    st: &OlFmtState,
+    out_lean: &Array<U8>
+) -> Unit {
+    let vreg = u32_high(vloc);
+    let voff = u32_low(vloc);
+    let cval_ptr = ol_reg_u64(vreg, voff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+    let np_raw = ol_reg_u64(vreg, voff + 16u32, &rg.r0, &rg.r1, &rg.r2);
+    let num_params = if ol_is_scalar(np_raw) { u32_low(np_raw >> 1u64) } else { 0u32 };
+    let cvloc = ol_lookup(cval_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    let ty_buf: Array<U8> = [];
+    bytes_buf_clear(&st.bpool);
+    let _ = st.boff.truncate(0u32);
+    let _ = st.blen.truncate(0u32);
+    let param_hdr: Array<U8> = [];
+    let raw_pnm: Array<U8> = [];
+    let clean_pnm: Array<U8> = [];
+    let pty_buf: Array<U8> = [];
+    var ty_ok = false;
+    if cvloc != 18446744073709551615u64 {
+        var cur_ty = ol_reg_u64(u32_high(cvloc), u32_low(cvloc) + 24u32, &rg.r0, &rg.r1, &rg.r2);
+        var pi = 0u32;
+        var p_ok = true;
+        while pi < num_params && pi < 16u32 {
+            invariant pi <= num_params
+            decreases num_params - pi
+            let ploc = ol_lookup(cur_ty, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+            if ploc == 18446744073709551615u64 { p_ok = false; break; }
+            let preg = u32_high(ploc);
+            let poff = u32_low(ploc);
+            if ol_reg_u8(preg, poff + 7u32, &rg.r0, &rg.r1, &rg.r2) != 7u8 { p_ok = false; break; }
+            let _ = ol_decode_name(ol_reg_u64(preg, poff + 8u32, &rg.r0, &rg.r1, &rg.r2), &rg.r0, &rg.r1, &rg.r2, &rg.bases, &raw_pnm);
+            ol_sanitize_binder_name(&raw_pnm, pi, &clean_pnm);
+            bytes_buf_clear(&pty_buf);
+            st.flags[0u32] = 0u32; st.flags[1u32] = 0u32;
+            if !ol_fmt_expr(ol_reg_u64(preg, poff + 16u32, &rg.r0, &rg.r1, &rg.r2), 0u32, rg, st, &pty_buf) {
+                p_ok = false;
+                break;
+            }
+            bytes_append_string(&param_hdr, " (");
+            let _ = cli_buf_append(&param_hdr, &clean_pnm);
+            bytes_append_string(&param_hdr, " : ");
+            let _ = cli_buf_append(&param_hdr, &pty_buf);
+            param_hdr.push(b')');
+            ol_binder_push(&clean_pnm, &st.bpool, &st.boff, &st.blen);
+            cur_ty = ol_reg_u64(preg, poff + 24u32, &rg.r0, &rg.r1, &rg.r2);
+            pi = pi + 1u32;
+        }
+        if p_ok {
+            st.flags[0u32] = 0u32; st.flags[1u32] = 0u32;
+            ty_ok = ol_fmt_expr(cur_ty, 0u32, rg, st, &ty_buf);
+        }
+    }
+    if ty_ok && ty_buf.length > 0u32 && !ol_is_upstream_internal_body(&param_hdr) {
+        bytes_append_string(out_lean, "inductive ");
+        let _ = cli_buf_append(out_lean, name_buf);
+        let _ = cli_buf_append(out_lean, &param_hdr);
+        bytes_append_string(out_lean, " : ");
+        let _ = cli_buf_append(out_lean, &ty_buf);
+        bytes_append_string(out_lean, " where\n");
+        ol_emit_inductive_ctors(tbl, st.boff.length, name_buf, rg, st, out_lean);
+        bytes_append_string(out_lean, "\n");
+    }
+}
+
+// Decode exported declarations & signatures from an upstream Lean 4 `.olean` file
+// into Lean 4 surface syntax (`out_lean`) so downstream `.lean` files can resolve imported
+// types, constructors, definitions, and theorems.
+pub fn lean_olean_extract_module(olean_path: &Array<U8>, out_lean: &Array<U8>) -> Bool {
+    bytes_buf_clear(out_lean);
+    let rg = OlRegions::{ r0: []; r1: []; r2: []; bases: [] };
+    if !ol_load_regions(olean_path, &rg) { return false; }
+    let rloc = ol_lookup(rg.bases[3u32], &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    if rloc == 18446744073709551615u64 { return false; }
+    let rreg = u32_high(rloc);
+    let roff = u32_low(rloc);
+    let cnames_ptr = ol_reg_u64(rreg, roff + 16u32, &rg.r0, &rg.r1, &rg.r2);
+    let consts_ptr = ol_reg_u64(rreg, roff + 24u32, &rg.r0, &rg.r1, &rg.r2);
+    let cn_loc = ol_lookup(cnames_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    let ci_loc = ol_lookup(consts_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+    if cn_loc == 18446744073709551615u64 || ci_loc == 18446744073709551615u64 { return false; }
+    let cn_reg = u32_high(cn_loc);
+    let cn_off = u32_low(cn_loc);
+    let ci_reg = u32_high(ci_loc);
+    let ci_off = u32_low(ci_loc);
+    if ol_reg_u8(cn_reg, cn_off + 7u32, &rg.r0, &rg.r1, &rg.r2) != OLEAN_TAG_ARRAY ||
+        ol_reg_u8(ci_reg, ci_off + 7u32, &rg.r0, &rg.r1, &rg.r2) != OLEAN_TAG_ARRAY {
+        return false;
+    }
+    let cn_sz = u32_low(ol_reg_u64(cn_reg, cn_off + 8u32, &rg.r0, &rg.r1, &rg.r2));
+    let ci_sz = u32_low(ol_reg_u64(ci_reg, ci_off + 8u32, &rg.r0, &rg.r1, &rg.r2));
+    let cnt = if cn_sz < ci_sz { cn_sz } else { ci_sz };
+    let cap = if cnt > 8192u32 { 8192u32 } else { cnt };
+
+    bytes_append_string(out_lean, "-- Extracted from Lean 4 .olean: ");
+    let _ = cli_buf_append(out_lean, olean_path);
+    bytes_append_string(out_lean, "\n");
+
+    let name_buf: Array<U8> = [];
+    let st = OlFmtState::{ bpool: []; boff: []; blen: []; flags: [0u32, 0u32] };
+    let tbl = OlModTable::{ cn_loc: cn_loc; ci_loc: ci_loc; cap: cap };
+
+    // Pass 1: emit inductive types with their constructors from the same module.
+    var i = 0u32;
+    while i < cap {
+        invariant i <= cap
+        decreases cap - i
+        let cn_ptr = ol_reg_u64(cn_reg, cn_off + 24u32 + i * 8u32, &rg.r0, &rg.r1, &rg.r2);
+        let ci_ptr = ol_reg_u64(ci_reg, ci_off + 24u32 + i * 8u32, &rg.r0, &rg.r1, &rg.r2);
+        let cloc = ol_lookup(ci_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+        if cloc != 18446744073709551615u64 {
+            let creg = u32_high(cloc);
+            let coff = u32_low(cloc);
+            let ctag = ol_reg_u8(creg, coff + 7u32, &rg.r0, &rg.r1, &rg.r2);
+            if ctag == 5u8 && ol_decode_name(cn_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases, &name_buf) &&
+                !ol_is_internal_const_name(&name_buf) {
+                let val_ptr = ol_reg_u64(creg, coff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+                let vloc = ol_lookup(val_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+                if vloc != 18446744073709551615u64 {
+                    ol_emit_inductive_decl(&tbl, vloc, &name_buf, &rg, &st, out_lean);
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+
+    // Pass 2..4: emit type-level defs first (pass=0), then value defs/axioms/opaques (pass=1),
+    // then theorems (pass=2) so types are declared before values and theorems.
+    var pass = 0u32;
+    while pass < 3u32 {
+        invariant pass <= 3u32
+        decreases 3u32 - pass
+        i = 0u32;
+        while i < cap {
+            invariant i <= cap
+            decreases cap - i
+            let cn_ptr = ol_reg_u64(cn_reg, cn_off + 24u32 + i * 8u32, &rg.r0, &rg.r1, &rg.r2);
+            let ci_ptr = ol_reg_u64(ci_reg, ci_off + 24u32 + i * 8u32, &rg.r0, &rg.r1, &rg.r2);
+            let cloc = ol_lookup(ci_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+            if cloc != 18446744073709551615u64 {
+                let creg = u32_high(cloc);
+                let coff = u32_low(cloc);
+                let ctag = ol_reg_u8(creg, coff + 7u32, &rg.r0, &rg.r1, &rg.r2);
+                if (ctag == 0u8 || ctag == 1u8 || ctag == 2u8 || ctag == 3u8) &&
+                    ol_decode_name(cn_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases, &name_buf) &&
+                    !ol_is_internal_const_name(&name_buf) {
+                    let val_ptr = ol_reg_u64(creg, coff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+                    let vloc = ol_lookup(val_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+                    if vloc != 18446744073709551615u64 {
+                        let vreg = u32_high(vloc);
+                        let voff = u32_low(vloc);
+                        let cval_ptr = ol_reg_u64(vreg, voff + 8u32, &rg.r0, &rg.r1, &rg.r2);
+                        let cvloc = ol_lookup(cval_ptr, &rg.r0, &rg.r1, &rg.r2, &rg.bases);
+                        if cvloc != 18446744073709551615u64 {
+                            let ty_ptr = ol_reg_u64(u32_high(cvloc), u32_low(cvloc) + 24u32, &rg.r0, &rg.r1, &rg.r2);
+                            let is_ty_def = ctag == 1u8 && ol_expr_is_type_level(ty_ptr, &rg);
+                            let want = (pass == 0u32 && is_ty_def) ||
+                                (pass == 1u32 && !is_ty_def && (ctag == 0u8 || ctag == 1u8 || ctag == 3u8)) ||
+                                (pass == 2u32 && ctag == 2u8);
+                            if want {
+                                ol_emit_const_decl(ctag, &name_buf, vloc, &rg, &st, out_lean);
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1u32;
+        }
+        pass = pass + 1u32;
+    }
+    true
 }
