@@ -148,10 +148,10 @@ fn fe_module_has_main(module: Words, locality: Words) -> Bool {
 // 2. Constants, Status Codes, Heap Header (`FE_CT_H_*`), & VM Struct (`FeCtVm`)
 // ============================================================================
 
-const FE_CT_HEAP_HDR_WORDS: U32 = 16u32
-const FE_CT_HEAP_BASE: U32 = 64u32
+const FE_CT_HEAP_HDR_WORDS: U32 = 32u32
+const FE_CT_HEAP_BASE: U32 = 128u32
 const FE_CT_HEAP_MAX_BYTES: U32 = 4194304u32
-const FE_CT_MAX_DEPTH: U32 = 24u32
+const FE_CT_MAX_DEPTH: U32 = 256u32
 const FE_CT_MAX_ARGS: U32 = 32u32
 
 // Heap header word indices (`heap[0..15]`)
@@ -169,6 +169,10 @@ const FE_CT_H_LIT_BUCKETS: U32 = 10u32
 const FE_CT_H_STATIC_BUCKETS: U32 = 11u32
 const FE_CT_CACHE_BUCKET_COUNT: U32 = 128u32
 const FE_CT_CACHE_BUCKET_MASK: U32 = 127u32
+
+// Behavior flags stored in `heap[FE_CT_H_FLAGS]`
+const FE_CT_FLAG_YIELD_NEW_CALLEE: U32 = 1u32
+const FE_CT_FLAG_ALLOW_SPAN_MAKE: U32 = 2u32
 
 // VM yield/completion status codes (`fe_ct_vm_step` return value & `heap[FE_CT_H_ERR]`)
 const FE_CT_STATUS_OK: U32 = 0u32
@@ -239,7 +243,7 @@ fn fe_ct_heap_init(heap: Words, fuel: U32) -> Unit {
     prove heap[FE_CT_H_NEXT] == FE_CT_HEAP_BASE && heap[FE_CT_H_ERR] == FE_CT_STATUS_OK
 }
 
-local fn fe_ct_heap_range_ok(heap: Words, addr: U32, len: U32) -> Bool {
+fn fe_ct_heap_range_ok(heap: Words, addr: U32, len: U32) -> Bool {
     returns(ok => !ok || addr >= FE_CT_HEAP_BASE)
     if heap.length < FE_CT_HEAP_HDR_WORDS { return false; }
     if len == 0u32 { return addr >= FE_CT_HEAP_BASE && addr <= heap[FE_CT_H_NEXT]; }
@@ -250,7 +254,7 @@ local fn fe_ct_heap_range_ok(heap: Words, addr: U32, len: U32) -> Bool {
     last_word < heap.length
 }
 
-local fn fe_ct_heap_read_u8_raw(heap: Words, addr: U32) -> U32 {
+fn fe_ct_heap_read_u8_raw(heap: Words, addr: U32) -> U32 {
     returns(b => b <= 255u32)
     let widx = addr >> 2u32;
     if widx >= heap.length { return 0u32; }
@@ -1018,28 +1022,15 @@ local fn fe_ct_div_overflow_check(aty: U32, va: U64, vb: U64) -> Bool {
     false
 }
 
-// Pre-scan `vm.tape_pool` (stride-8 `TapeItem` words) for `OP_BLOCK` targets and validate
-// branch/edge target bounds in `[scan_from, tlen)`.
+// Validate CFG `OP_BRANCH` and `OP_EDGE` target bounds in `[scan_from, tlen)`.
 local fn fe_ct_prescan_frame(
     tape_pool: Words,
     tbase_len: U64,
-    blk_map: Words,
-    bbase: U32,
     scan_from: U32
 ) -> Bool {
     let tbase = u32_low(tbase_len);
     let tlen = u32_high(tbase_len);
     if tlen < TAPE_FIRST_NODE { return false; }
-    let _ = append_zero_words(blk_map, tlen);
-    var r = TAPE_FIRST_NODE;
-    while r < tlen {
-        invariant r <= tlen
-        decreases tlen - r
-        if tape_pool[tbase + (r << TAPE_ITEM_SHIFT)] == OP_BLOCK {
-            blk_map[bbase + r] = 1u32;
-        }
-        r = r + 1u32;
-    }
     var r2 = TAPE_FIRST_NODE;
     if scan_from >= TAPE_FIRST_NODE && scan_from <= tlen {
         r2 = scan_from;
@@ -1062,6 +1053,86 @@ local fn fe_ct_prescan_frame(
         r2 = r2 + 1u32;
     }
     true
+}
+
+// O(1) lookup in the per-VM callee tape & constant cache stored inside `vm.blk_map`.
+// Layout: `[0..127]` = hash buckets; entries at `ent >= 128` store
+// `[next, callee, tbase, tlen, ctail, n_consts, (pc, lo, hi)...]`.
+local fn fe_ct_cfn_lookup(blk_map: Words, callee: U32) -> U32 {
+    if blk_map.length < FE_CT_CACHE_BUCKET_COUNT || callee == 0u32 { return 0u32; }
+    let bkt = ((callee * 2654435761u32) >> 25u32) & FE_CT_CACHE_BUCKET_MASK;
+    var cur = blk_map[bkt];
+    var steps = 0u32;
+    while cur >= FE_CT_CACHE_BUCKET_COUNT && steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+        if cur + 6u32 > blk_map.length { break; }
+        if blk_map[cur + 1u32] == callee { return cur; }
+        cur = blk_map[cur];
+    }
+    0u32
+}
+
+// Push a cached callee frame from `vm.blk_map[ent..]` using arguments in `vm.cargs_lo/hi`.
+local fn fe_ct_push_cached_frame(vm: FeCtVm, ent: U32, ret_dst: U32) -> U32 {
+    returns(st => st == FE_CT_DISP_CONTINUE || st == FE_CT_STATUS_OOM_FUEL || st == FE_CT_STATUS_UNSUPPORTED)
+    let meta = vm.meta;
+    let blk_map = vm.blk_map;
+    if meta.length < FE_CT_M_WORDS || ent < FE_CT_CACHE_BUCKET_COUNT || ent + 6u32 > blk_map.length {
+        return FE_CT_STATUS_UNSUPPORTED;
+    }
+    let depth = meta[FE_CT_M_DEPTH];
+    if depth >= FE_CT_MAX_DEPTH {
+        if vm.heap.length >= FE_CT_HEAP_HDR_WORDS { vm.heap[FE_CT_H_ERR] = FE_CT_STATUS_OOM_FUEL; }
+        return FE_CT_STATUS_OOM_FUEL;
+    }
+    let tbase = blk_map[ent + 2u32];
+    let tlen = blk_map[ent + 3u32];
+    let ctail = blk_map[ent + 4u32];
+    let n_consts = blk_map[ent + 5u32];
+    let val_pool = vm.val_pool;
+    let vbase = val_pool.length;
+    let _ = append_zero_words(val_pool, tlen << 1u32);
+    var ci = 0u32;
+    while ci < n_consts {
+        invariant ci <= n_consts
+        decreases n_consts - ci
+        let coff = ent + 6u32 + ci * 3u32;
+        if coff + 2u32 >= blk_map.length { break; }
+        let cpc = blk_map[coff];
+        let pvi = vbase + (cpc << 1u32);
+        if pvi + 1u32 < val_pool.length {
+            val_pool[pvi] = blk_map[coff + 1u32];
+            val_pool[pvi + 1u32] = blk_map[coff + 2u32];
+        }
+        ci = ci + 1u32;
+    }
+    let arg_pool = vm.arg_pool;
+    let abase = arg_pool.length;
+    let args_lo = vm.cargs_lo;
+    let args_hi = vm.cargs_hi;
+    let n_args = if args_lo.length <= FE_CT_MAX_ARGS { args_lo.length } else { FE_CT_MAX_ARGS };
+    var ai = 0u32;
+    while ai < n_args {
+        invariant ai <= n_args
+        decreases n_args - ai
+        arg_pool.push(args_lo[ai]);
+        arg_pool.push(if ai < args_hi.length { args_hi[ai] } else { 0u32 });
+        ai = ai + 1u32;
+    }
+    let frame_meta = vm.frame_meta;
+    frame_meta.push(tbase);           // FE_CT_FM_TBASE
+    frame_meta.push(tlen);            // FE_CT_FM_TLEN
+    frame_meta.push(vbase);           // FE_CT_FM_VBASE
+    frame_meta.push(TAPE_FIRST_NODE); // FE_CT_FM_PC
+    frame_meta.push(ctail);           // FE_CT_FM_TAIL
+    frame_meta.push(ret_dst);         // FE_CT_FM_RET_DST
+    frame_meta.push(abase);           // FE_CT_FM_ABASE
+    frame_meta.push(n_args);          // FE_CT_FM_ARGC
+    frame_meta.push(1u32);            // FE_CT_FM_BBASE = 1 => cached tape (do not truncate on pop)
+    meta[FE_CT_M_DEPTH] = depth + 1u32;
+    FE_CT_DISP_CONTINUE
 }
 
 // Pre-populate `OP_CONST` nodes across a newly pushed frame (plus pre-`start_pc` aliases).
@@ -1126,7 +1197,6 @@ local fn fe_ct_push_frame_raw(
     let tape_pool = vm.tape_pool;
     let val_pool = vm.val_pool;
     let arg_pool = vm.arg_pool;
-    let blk_map = vm.blk_map;
     let frame_meta = vm.frame_meta;
 
     let tbase = tape_pool.length;
@@ -1144,10 +1214,8 @@ local fn fe_ct_push_frame_raw(
         tape_pool.push((&src_tape.items[ci]).item_type.raw());
         ci = ci + 1u32;
     }
-    let bbase = blk_map.length;
-    if !fe_ct_prescan_frame(tape_pool, u32_pair(tbase, tlen), blk_map, bbase, start_pc) {
+    if !fe_ct_prescan_frame(tape_pool, u32_pair(tbase, tlen), start_pc) {
         let _ = reset_words(tape_pool, tbase);
-        let _ = reset_words(blk_map, bbase);
         return false;
     }
     let vbase = val_pool.length;
@@ -1173,7 +1241,7 @@ local fn fe_ct_push_frame_raw(
     frame_meta.push(ret_dst);   // FE_CT_FM_RET_DST
     frame_meta.push(abase);     // FE_CT_FM_ABASE
     frame_meta.push(n_args);    // FE_CT_FM_ARGC
-    frame_meta.push(bbase);     // FE_CT_FM_BBASE
+    frame_meta.push(0u32);      // FE_CT_FM_BBASE = 0 => uncached frame (truncate on pop)
     meta[FE_CT_M_DEPTH] = depth + 1u32;
     true
 }
@@ -1192,15 +1260,16 @@ local fn fe_ct_pop_frame(vm: FeCtVm, rval: U64, rdty: U32, out_res: Words) -> U3
     let vbase = frame_meta[fb + FE_CT_FM_VBASE];
     let ret_dst = frame_meta[fb + FE_CT_FM_RET_DST];
     let abase = frame_meta[fb + FE_CT_FM_ABASE];
-    let bbase = frame_meta[fb + FE_CT_FM_BBASE];
+    let is_cached = frame_meta[fb + FE_CT_FM_BBASE];
 
     let new_depth = depth - 1u32;
     meta[FE_CT_M_DEPTH] = new_depth;
     prove new_depth < depth && meta[FE_CT_M_DEPTH] == new_depth
-    let _ = reset_words(vm.tape_pool, tbase);
+    if is_cached == 0u32 {
+        let _ = reset_words(vm.tape_pool, tbase);
+    }
     let _ = reset_words(vm.val_pool, vbase);
     let _ = reset_words(vm.arg_pool, abase);
-    let _ = reset_words(vm.blk_map, bbase);
     let _ = reset_words(frame_meta, new_depth * FE_CT_FM_STRIDE);
 
     if new_depth == 0u32 {
@@ -1655,7 +1724,8 @@ local fn fe_ct_eval_fma_op(vm: FeCtVm, fb: U32, pc: U32) -> U32 {
         var fx_v = 0u64;
         var fy_v = 0u64;
         var fa_v = 0u64;
-        if c >= TAPE_FIRST_NODE && c < tlen {
+        let is_tomb_mul = b >= TAPE_FIRST_NODE && b < tlen && tape_pool[tbase + (b << TAPE_ITEM_SHIFT)] == OP_TOMBSTONE;
+        if !is_tomb_mul && c >= TAPE_FIRST_NODE && c < tlen {
             fx_v = fe_ct_val_read(val_pool, vbase, tlen, a);
             fy_v = fe_ct_val_read(val_pool, vbase, tlen, b);
             fa_v = fe_ct_val_read(val_pool, vbase, tlen, c);
@@ -2188,21 +2258,82 @@ local fn fe_ct_try_builtin_mem_call(
     0u32
 }
 
-// Loads `module[callee + MOD_FN_BODY_STORE]` and pushes a new callee frame using `vm.cargs_lo/hi`.
+// Loads `module[callee + MOD_FN_BODY_STORE]` (with O(1) caching in `vm.blk_map`) and pushes a new callee frame.
 local fn fe_ct_push_stored_callee(vm: FeCtVm, module: Words, callee: U32, ret_dst: U32) -> U32 {
     returns(st => st == FE_CT_DISP_CONTINUE || st == FE_CT_STATUS_OOM_FUEL || st == FE_CT_STATUS_UNSUPPORTED)
+    let hit = fe_ct_cfn_lookup(vm.blk_map, callee);
+    if hit != 0u32 {
+        let hst = fe_ct_push_cached_frame(vm, hit, ret_dst);
+        if hst == FE_CT_DISP_CONTINUE { return FE_CT_DISP_CONTINUE; }
+        if hst == FE_CT_STATUS_OOM_FUEL { return FE_CT_STATUS_OOM_FUEL; }
+        return FE_CT_STATUS_UNSUPPORTED;
+    }
     let packed = module[callee + MOD_FN_BODY_STORE];
     if packed == 0u32 { return FE_CT_STATUS_UNSUPPORTED; }
     let depth = vm.meta[FE_CT_M_DEPTH];
-    if depth >= FE_CT_MAX_DEPTH { return FE_CT_STATUS_OOM_FUEL; }
+    if depth >= FE_CT_MAX_DEPTH {
+        if vm.heap.length >= FE_CT_HEAP_HDR_WORDS { vm.heap[FE_CT_H_ERR] = FE_CT_STATUS_OOM_FUEL; }
+        return FE_CT_STATUS_OOM_FUEL;
+    }
     prove packed != 0u32 && depth < FE_CT_MAX_DEPTH
     let callee_tmp = InstructionTape::new();
     let ext = load_body_extent_it(module, packed, &callee_tmp);
     let ctail = u32_low(ext);
-    if !fe_ct_push_frame_raw(vm, &callee_tmp, u32_pair(TAPE_FIRST_NODE, ctail), ret_dst, vm.cargs_lo, vm.cargs_hi) {
-        return if vm.heap[FE_CT_H_ERR] == FE_CT_STATUS_OOM_FUEL { FE_CT_STATUS_OOM_FUEL } else { FE_CT_STATUS_UNSUPPORTED };
+    let clen = callee_tmp.len();
+    if clen < TAPE_FIRST_NODE { return FE_CT_STATUS_UNSUPPORTED; }
+
+    let tape_pool = vm.tape_pool;
+    let new_tbase = tape_pool.length;
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        tape_pool.push((&callee_tmp.items[ci]).kind.raw());
+        tape_pool.push((&callee_tmp.items[ci]).prop_1);
+        tape_pool.push((&callee_tmp.items[ci]).prop_2);
+        tape_pool.push((&callee_tmp.items[ci]).prop_3);
+        tape_pool.push((&callee_tmp.items[ci]).prop_4);
+        tape_pool.push((&callee_tmp.items[ci]).prop_5);
+        tape_pool.push((&callee_tmp.items[ci]).prop_6);
+        tape_pool.push((&callee_tmp.items[ci]).item_type.raw());
+        ci = ci + 1u32;
     }
-    FE_CT_DISP_CONTINUE
+    if !fe_ct_prescan_frame(tape_pool, u32_pair(new_tbase, clen), TAPE_FIRST_NODE) {
+        let _ = reset_words(tape_pool, new_tbase);
+        return FE_CT_STATUS_UNSUPPORTED;
+    }
+    let blk_map = vm.blk_map;
+    if blk_map.length < FE_CT_CACHE_BUCKET_COUNT {
+        let _ = append_zero_words(blk_map, FE_CT_CACHE_BUCKET_COUNT - blk_map.length);
+    }
+    let bkt = ((callee * 2654435761u32) >> 25u32) & FE_CT_CACHE_BUCKET_MASK;
+    let ent = blk_map.length;
+    blk_map.push(blk_map[bkt]); // [0] next
+    blk_map.push(callee);       // [1] callee_row
+    blk_map.push(new_tbase);    // [2] tbase
+    blk_map.push(clen);         // [3] tlen
+    blk_map.push(ctail);        // [4] ctail
+    blk_map.push(0u32);         // [5] n_consts (patched below)
+    var n_consts = 0u32;
+    var cpre = TAPE_FIRST_NODE;
+    while cpre < clen {
+        invariant cpre <= clen
+        decreases clen - cpre
+        let coff = new_tbase + (cpre << TAPE_ITEM_SHIFT);
+        if tape_pool[coff] == OP_CONST {
+            blk_map.push(cpre);
+            blk_map.push(tape_pool[coff + 1u32]);
+            blk_map.push(tape_pool[coff + 2u32]);
+            n_consts = n_consts + 1u32;
+        }
+        cpre = cpre + 1u32;
+    }
+    blk_map[ent + 5u32] = n_consts;
+    blk_map[bkt] = ent;
+    let cst = fe_ct_push_cached_frame(vm, ent, ret_dst);
+    if cst == FE_CT_DISP_CONTINUE { return FE_CT_DISP_CONTINUE; }
+    if cst == FE_CT_STATUS_OOM_FUEL { return FE_CT_STATUS_OOM_FUEL; }
+    FE_CT_STATUS_UNSUPPORTED
 }
 
 // Evaluates `OP_CALL_RESULT`, `OP_CALL`, `OP_CALL_INDIRECT`, and `OP_RUNTIME_CALL`.
@@ -2288,6 +2419,23 @@ local fn fe_ct_eval_call_op(vm: FeCtVm, module: Words, fb_pc: U64, out_res: Word
 
     if callee == 0u32 || callee + MOD_FN_EFFECTS >= module.length {
         return FE_CT_STATUS_UNSUPPORTED;
+    }
+
+    // 0. Host-intercept mode (`FE_CT_FLAG_YIELD_NEW_CALLEE`): cached user callees run directly in O(1);
+    //    uncached callees yield `FE_CT_STATUS_YIELD_INTRINSIC` so host can intercept runtime/meta fns.
+    if vm.heap.length >= FE_CT_HEAP_HDR_WORDS && (vm.heap[FE_CT_H_FLAGS] & FE_CT_FLAG_YIELD_NEW_CALLEE) != 0u32 {
+        let hit = fe_ct_cfn_lookup(vm.blk_map, callee);
+        if hit != 0u32 {
+            return fe_ct_push_cached_frame(vm, hit, pc);
+        }
+        frame_meta[fb + FE_CT_FM_PC] = pc;
+        meta[FE_CT_M_PAUSED_PC] = pc;
+        meta[FE_CT_M_PAUSED_OP] = op;
+        meta[FE_CT_M_PAUSED_CALLEE] = callee;
+        meta[FE_CT_M_PAUSED_NARGS] = n_args;
+        meta[FE_CT_M_STATUS] = FE_CT_STATUS_YIELD_INTRINSIC;
+        fe_ct_write_out(out_res, callee, n_args, 0u32, ty);
+        return FE_CT_STATUS_YIELD_INTRINSIC;
     }
 
     // 1. Auto-handle pure C/runtime `memcpy` / `memmove` / `memset` / `memcmp`
@@ -2578,6 +2726,10 @@ fn fe_ct_vm_step(vm: FeCtVm, module: Words, out_res: Words) -> U32 {
             continue;
         }
         if op == OP_SPAN_MAKE {
+            if (heap[FE_CT_H_FLAGS] & FE_CT_FLAG_ALLOW_SPAN_MAKE) != 0u32 {
+                fe_ct_val_write(val_pool, vbase, tlen, pc, fe_ct_val_read(val_pool, vbase, tlen, a));
+                continue;
+            }
             heap[FE_CT_H_FUEL] = fuel;
             heap[FE_CT_H_ERR] = FE_CT_STATUS_UNSUPPORTED;
             meta[FE_CT_M_STATUS] = FE_CT_STATUS_UNSUPPORTED;
@@ -2585,7 +2737,8 @@ fn fe_ct_vm_step(vm: FeCtVm, module: Words, out_res: Words) -> U32 {
             return FE_CT_STATUS_UNSUPPORTED;
         }
         if op == OP_SELECT {
-            let vc = fe_ct_val_read(val_pool, vbase, tlen, p6);
+            let cond_id = if p6 != 0u32 { p6 } else { tape_pool[off + 3u32] };
+            let vc = fe_ct_val_read(val_pool, vbase, tlen, cond_id);
             let res = if vc != 0u64 {
                 fe_ct_val_read(val_pool, vbase, tlen, a)
             } else {

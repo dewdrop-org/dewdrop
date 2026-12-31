@@ -3626,8 +3626,9 @@ fn native_vector_instruction(code: Words, tape: &InstructionTape, row: U32, op: 
 }
 
 // Resolve hoisted RO probe index `pi` for an array/view runtime call row before `hdr`.
-fn native_ve_find_probe(actions: Words, probes: Words, call_row: U32, hdr: U32, scale: U32) -> U32 {
+fn native_ve_find_probe_ex(actions: Words, probes: Words, call_row: U32, hdr: U32, scale: U32, chase_min_len: Bool) -> U32 {
     let exp_ro = if scale == 3u32 { PROBE_RO_U64 } else { PROBE_RO_U32 };
+    let ro_mask = PROBE_RO_MASK | PROBE_BYTE_LEN_BIT | (if chase_min_len { PROBE_MIN_LEN_BIT } else { 0u32 });
     let alen = actions.length;
     var ai = 0u32;
     while ai < alen {
@@ -3635,10 +3636,15 @@ fn native_ve_find_probe(actions: Words, probes: Words, call_row: U32, hdr: U32, 
         decreases alen - ai;
         if alen - ai < VEC_ACTION_STRIDE { break; }
         if actions[ai] == call_row {
-            let pi = actions[ai + 1];
+            var pi = actions[ai + 1];
             let k = actions[ai + 2] & (U32_LOW31_MASK ^ U32_BIT29);
+            if chase_min_len && (probes[pi + 2] & PROBE_MIN_LEN_BIT) != 0u32 {
+                let m0 = (probes[pi + 2] >> 8) & 63u32;
+                if m0 == 0u32 { return U32_MAX; }
+                pi = (m0 - 1u32) * PROBE_STRIDE;
+            }
             if probes[pi] < hdr &&
-                (probes[pi + 2] & (PROBE_RO_MASK | PROBE_BYTE_LEN_BIT)) == exp_ro &&
+                (probes[pi + 2] & ro_mask) == exp_ro &&
                 probes[pi + 3] < HOME_XMM_TAG && probes[pi + 4] < HOME_XMM_TAG &&
                 (k <= ACTION_KIND_ELIDED || k == 4u32) {
                 return pi;
@@ -3648,6 +3654,166 @@ fn native_ve_find_probe(actions: Words, probes: Words, call_row: U32, hdr: U32, 
         ai = ai + VEC_ACTION_STRIDE;
     }
     U32_MAX
+}
+
+fn native_ve_find_probe(actions: Words, probes: Words, call_row: U32, hdr: U32, scale: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    native_ve_find_probe_ex(actions, probes, call_row, hdr, scale, false)
+}
+
+// Shared native GP/FP invariant & home readability checks across x86-64, AArch64, and RV64.
+fn native_ve_gp_readable_hdr(tape: &InstructionTape, node_in: U32, hdr: U32, allow_float_ty: Bool) -> Bool {
+    let v = vp_unalias_it(tape, node_in);
+    let tlen = tape.len();
+    if v < TAPE_FIRST_NODE || v >= tlen { return false; }
+    prove v >= TAPE_FIRST_NODE && v < tlen;
+    let op = (&tape.items[v]).kind.raw();
+    if op == OP_CONST { return true; }
+    if op == OP_PARAM {
+        return allow_float_ty || (!float_type((&tape.items[v]).item_type.raw()) && (&tape.items[v]).prop_1 < HOME_XMM_TAG);
+    }
+    if op == OP_MEM_LOAD && (allow_float_ty || (&tape.items[v]).prop_5 == 0u32 || v >= hdr) &&
+        ((&tape.items[v]).prop_2 & 15u32) == 1u32 && ((&tape.items[v]).prop_2 & 464u32) == 0u32 {
+        let maddr = vp_peel_zero_addr_it(tape, (&tape.items[v]).prop_1);
+        if maddr < TAPE_FIRST_NODE || maddr >= tlen { return false; }
+        let mop = (&tape.items[maddr]).kind.raw();
+        if mop == OP_CONST { return true; }
+        if mop == OP_PARAM {
+            return allow_float_ty || (!float_type((&tape.items[maddr]).item_type.raw()) && (&tape.items[maddr]).prop_1 < HOME_XMM_TAG);
+        }
+        let mh = (&tape.items[maddr]).prop_5;
+        return (allow_float_ty || !float_type((&tape.items[maddr]).item_type.raw())) && mh != 0u32 && mh < HOME_XMM_TAG;
+    }
+    let h = (&tape.items[v]).prop_5;
+    (allow_float_ty || !float_type((&tape.items[v]).item_type.raw())) && h != 0u32 && h < HOME_XMM_TAG
+}
+
+fn native_ve_gp_readable(tape: &InstructionTape, node_in: U32) -> Bool {
+    if node_in < TAPE_FIRST_NODE { return false; }
+    prove node_in >= TAPE_FIRST_NODE
+    native_ve_gp_readable_hdr(tape, node_in, U32_MAX, false)
+}
+
+fn native_ve_fp_readable(tape: &InstructionTape, node_in: U32) -> Bool {
+    let v = vp_unalias_it(tape, node_in);
+    let tlen = tape.len();
+    if v < TAPE_FIRST_NODE || v >= tlen { return false; }
+    prove v >= TAPE_FIRST_NODE && v < tlen;
+    let op = (&tape.items[v]).kind.raw();
+    if op == OP_CONST || op == OP_PARAM { return true; }
+    (&tape.items[v]).prop_5 != 0u32
+}
+
+// Mode flags for `native_ve_resolve_streams`:
+const NVE_STREAM_ALLOW_SC1: U32 = 1     // allow scale==1 when plan scale >= 2
+const NVE_STREAM_CHASE_MIN: U32 = 2     // chase PROBE_MIN_LEN_BIT (AArch64)
+const NVE_STREAM_DISP_4096: U32 = 4     // check dmax - dmin < 4096 & gather rules (AArch64)
+const NVE_STREAM_ALLOW_F_TY: U32 = 8    // skip float_type check on raw-ptr owner/base (x86/RV64)
+const NVE_STREAM_NO_MEM_BASE: U32 = 16  // reject OP_MEM_LOAD as raw-ptr owner/base (RV64)
+
+// Resolve all stream probes (or validate raw-ptr base/owner) for a native vector plan.
+// `po_mode` packs `u32_pair(plan_off, mode)`. Appends probe index (or U32_MAX for raw ptr) to `s_pis`.
+fn native_ve_resolve_streams(
+    tape: &InstructionTape,
+    vp: Words,
+    po_mode: U64,
+    actions: Words,
+    probes: Words,
+    s_pis: Words
+) -> Bool {
+    let po = u32_low(po_mode);
+    let mode = u32_high(po_mode);
+    let family = vp[po + VPLAN_F_FAMILY];
+    let hdr = vp[po + VPLAN_F_HDR];
+    let pflags = vp[po + VPLAN_F_FLAGS];
+    let max_sc = vp[po + VPLAN_F_SCALE];
+    let s_cnt = vp[po + VPLAN_F_STREAM_CNT];
+    let s_off = vp[po + VPLAN_F_STREAMS_OFF];
+    let allow_sc1 = (mode & NVE_STREAM_ALLOW_SC1) != 0u32;
+    let chase_min = (mode & NVE_STREAM_CHASE_MIN) != 0u32;
+    let disp_4096 = (mode & NVE_STREAM_DISP_4096) != 0u32;
+    let allow_fty = (mode & NVE_STREAM_ALLOW_F_TY) != 0u32;
+    let no_mem = (mode & NVE_STREAM_NO_MEM_BASE) != 0u32;
+    let is_byte_lut = family == VPK_IDIOM && vp[po + VPLAN_F_NODE_CNT] != 0u32 &&
+        vp[vp[po + VPLAN_F_NODES_OFF]] == VEC_PLAN_IDIOM &&
+        vp[vp[po + VPLAN_F_NODES_OFF] + 2] == VEC_IDIOM_BYTE_LUT;
+
+    var si = 0u32;
+    while si < s_cnt {
+        invariant si <= s_cnt
+        decreases s_cnt - si
+        let so = s_off + si * VPLAN_STREAM_STRIDE;
+        let owner = vp[so];
+        let base_row = vp[so + 1];
+        let sc = vp[so + 4];
+        let sf = vp[so + 5];
+        if !disp_4096 && sc == 1u32 && (!allow_sc1 || max_sc < 2u32) { return false; }
+        if disp_4096 {
+            if (sf & VSTREAM_FLAG_GATHER) != 0u32 {
+                if family == VPK_SKIP_SCAN || (sc != 2u32 && sc != 3u32) ||
+                    (!is_byte_lut && (pflags & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32) { return false; }
+            } else {
+                if vp[so + 3] - vp[so + 2] >= 4096u32 { return false; }
+                if base_row != 0u32 && !(family == VPK_OUTER_GEMM && si == 2u32) && !native_ve_gp_readable(tape, base_row) { return false; }
+            }
+        }
+        if (sf & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+            if no_mem {
+                let ow = vp_unalias_it(tape, owner);
+                let ow_op = (&tape.items[ow]).kind.raw();
+                let ow_h = (&tape.items[ow]).prop_5;
+                if !(ow_op == OP_CONST || ow_op == OP_PARAM || (ow_h != 0u32 && ow_h < HOME_XMM_TAG)) { return false; }
+                if base_row != 0u32 && !(family == VPK_OUTER_GEMM && si == 2u32) {
+                    let bv = vp_unalias_it(tape, base_row);
+                    let bv_op = (&tape.items[bv]).kind.raw();
+                    let bv_h = (&tape.items[bv]).prop_5;
+                    if !(bv_op == OP_CONST || bv_op == OP_PARAM || (bv_h != 0u32 && bv_h < HOME_XMM_TAG)) { return false; }
+                }
+            } else {
+                if !native_ve_gp_readable_hdr(tape, owner, U32_MAX, allow_fty) { return false; }
+                if !disp_4096 && base_row != 0u32 && !(family == VPK_OUTER_GEMM && si == 2u32) &&
+                    !native_ve_gp_readable_hdr(tape, base_row, U32_MAX, allow_fty) { return false; }
+            }
+            s_pis.push(U32_MAX);
+        } else {
+            let pi = native_ve_find_probe_ex(actions, probes, vp[so + 6], hdr, sc, chase_min);
+            if pi == U32_MAX { return false; }
+            s_pis.push(pi);
+        }
+        si = si + 1u32;
+    }
+    true
+}
+
+// Verify secondary induction and accumulator home legality for native GP/FP slots.
+fn native_ve_ind_acc_homes_ok(tape: &InstructionTape, vp: Words, po: U32) -> Bool {
+    let family = vp[po + VPLAN_F_FAMILY];
+    if family == VPK_OUTER_GEMM { return true; }
+    let ind_cnt = vp[po + VPLAN_F_IND_CNT];
+    let ind_off = vp[po + VPLAN_F_INDS_OFF];
+    if ind_cnt > 1u32 {
+        var ii = 1u32;
+        while ii < ind_cnt {
+            invariant ii >= 1u32 && ii <= ind_cnt
+            decreases ind_cnt - ii
+            let sh = (&tape.items[vp[ind_off + ii * VPLAN_IND_STRIDE]]).prop_5;
+            if sh == 0u32 || sh >= HOME_XMM_TAG { return false; }
+            ii = ii + 1u32;
+        }
+    }
+    let acc_cnt = vp[po + VPLAN_F_ACC_CNT];
+    let acc_off = vp[po + VPLAN_F_ACCS_OFF];
+    var ai = 0u32;
+    while ai < acc_cnt {
+        invariant ai <= acc_cnt
+        decreases acc_cnt - ai
+        let ao = acc_off + ai * VPLAN_ACC_STRIDE;
+        let ah = (&tape.items[vp[ao]]).prop_5;
+        let is_fp = vp[ao + 5] != 0u32;
+        if ah == 0u32 || (!is_fp && ah >= HOME_XMM_TAG) { return false; }
+        ai = ai + 1u32;
+    }
+    true
 }
 
 

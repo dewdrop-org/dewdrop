@@ -9,7 +9,7 @@
 //      self-recursive `OP_CALL` under dominating branch refinement (e.g. `a % b < b`, `n - 1 < n`).
 // Emits PF_LOOP_INDUCT / PF_MEASURE_DEC / PF_DISCHARGE onto PROOF_TAPE.
 
-local fn pind_unalias(tape: &InstructionTape, id: U32) -> U32 {
+fn pind_unalias(tape: &InstructionTape, id: U32) -> U32 {
     returns(r => r <= U32_MAX)
     if id < TAPE_FIRST_NODE || id >= tape.len() { return id; }
     tape.unalias(NodeId::NodeId(id)).raw()
@@ -1586,14 +1586,9 @@ local fn pind_enclosing_blk(tape: &InstructionTape, row: U32) -> U32 {
     returns(b => b == 0u32 || b >= TAPE_FIRST_NODE)
     let tlen = tape.len();
     if row <= TAPE_FIRST_NODE || tlen <= TAPE_FIRST_NODE { return 0u32; }
-    var r = if row >= tlen { tlen - 1u32 } else { row - 1u32 };
-    while r >= TAPE_FIRST_NODE {
-        decreases r
-        if (&tape.items[r]).kind.raw() == OP_BLOCK { return r; }
-        if r == TAPE_FIRST_NODE { break; }
-        r = r - 1u32;
-    }
-    0u32
+    let r = if row >= tlen { tlen - 1u32 } else { row - 1u32 };
+    let b = pchk_enclosing_blk(tape, r);
+    if b >= TAPE_FIRST_NODE { b } else { 0u32 }
 }
 
 // Collect all incoming forward `OP_EDGE`s inside `(hdr, blk)` targeting a loop-body merge block `blk`.
@@ -2234,6 +2229,110 @@ local fn pind_check_preheader_edge(
     pabs_eval_mini(pside, rec, w_abs, w_rels, param_rows, &ob)
 }
 
+local fn pind_seed_loop_hdr(
+    tape: &InstructionTape,
+    pside: Words,
+    hdr_lb: U64,
+    ctx: PindCtx,
+    out_abs: Words,
+    out_rels: Words
+) -> Unit {
+    let hdr = u32_low(hdr_lb);
+    let lb = u32_high(hdr_lb);
+    pind_copy_words(out_abs, ctx.abs_buf);
+    pind_copy_words(out_rels, ctx.rels);
+    pind_purge_mutated_len_rels_cfg(tape, ctx.cfg, u32_pair(TAPE_FIRST_NODE, hdr), out_rels, 0u32);
+    let plen = pside.length;
+    if plen >= PSIDE_HDR_WORDS {
+        var srec = PSIDE_HDR_WORDS;
+        while plen - srec >= PSIDE_REC_STRIDE {
+            invariant srec <= plen
+            decreases plen - srec
+            let ml = pside[srec + 6];
+            if pside[srec] == hdr && pside[srec + 1] == POB_INVARIANT {
+                pabs_seed_mini_predicate(pside, srec, out_abs, out_rels, ctx.param_rows);
+            }
+            let next_base = srec + PSIDE_REC_STRIDE;
+            if ml > plen - next_base { break; }
+            srec = next_base + ml;
+        }
+    }
+    pind_seed_header_conds(tape, hdr, lb, out_abs, out_rels);
+}
+
+local fn pind_propagate_loop_to(
+    tape: &InstructionTape,
+    cfg: Words,
+    hdr_lb_tgt: U64,
+    lb: U32,
+    w_abs: Words,
+    w_rels: Words
+) -> Unit {
+    prove TAPE_UNIT_NODE < TAPE_FIRST_NODE
+    let hdr = u32_low(hdr_lb_tgt);
+    let target_row = u32_high(hdr_lb_tgt);
+    let dirty: Array<U32> = [];
+    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), w_rels, 0u32);
+    pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, target_row), w_abs, w_rels, &dirty);
+    pabs_propagate_range_cfg(tape, cfg, w_abs, w_rels, u32_pair(hdr, target_row));
+    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), w_rels, 0u32);
+}
+
+local struct PindMergeCtx {
+    step_abs: Words;
+    step_rels: Words;
+    phis: Words;
+    srcs: Words;
+    aux_buf: Words;
+    hdr_lb: U64;
+    be_rec: U64; // low = be_row, high = rec (or U32_MAX when is_dec)
+}
+
+// Check diamond merge-block split on a loop backedge (`u32_high(mctx.be_rec) == U32_MAX` for decreases).
+local fn pind_try_merge_split_arm(
+    tape: &InstructionTape,
+    pside: Words,
+    ctx: PindCtx,
+    lcache: PindLoopCache,
+    mctx: PindMergeCtx
+) -> Bool {
+    let hdr = u32_low(mctx.hdr_lb);
+    let lb = u32_high(mctx.hdr_lb);
+    let be_row = u32_low(mctx.be_rec);
+    let rec_or_max = u32_high(mctx.be_rec);
+    let is_dec = rec_or_max == U32_MAX;
+    let mblk = pind_enclosing_blk(tape, be_row);
+    let m_edges: Array<U32> = [];
+    if mblk <= hdr || !pind_has_blk_phi_src(tape, mblk, mctx.srcs) ||
+        !pind_collect_merge_edges(tape, hdr, mblk, &m_edges) {
+        return false;
+    }
+    let arm_srcs: Array<U32> = [];
+    let n_edges = m_edges.length;
+    var ei = 0u32;
+    while ei < n_edges {
+        invariant ei <= n_edges
+        decreases n_edges - ei
+        let e_in = m_edges[ei];
+        if !pind_subst_merge_srcs(tape, e_in, mblk, mctx.srcs, &arm_srcs) { return false; }
+        pind_copy_words(lcache.work_abs, mctx.step_abs);
+        pind_copy_words(lcache.work_rels, mctx.step_rels);
+        pind_propagate_loop_to(tape, ctx.cfg, u32_pair(hdr, e_in), lb, lcache.work_abs, lcache.work_rels);
+        if is_dec {
+            if !pind_check_measure_arm(tape, mctx.aux_buf, mctx.phis, &arm_srcs, lcache.work_abs, lcache.work_rels) {
+                return false;
+            }
+        } else {
+            pind_commit_edge_moves(tape, mctx.phis, &arm_srcs, lcache.work_abs, lcache.work_rels);
+            if pabs_eval_mini(pside, rec_or_max, lcache.work_abs, lcache.work_rels, ctx.param_rows, mctx.aux_buf) != PVERDICT_PROVEN {
+                return false;
+            }
+        }
+        ei = ei + 1u32;
+    }
+    true
+}
+
 fn pind_verify_invariant_cached(
     tape: &InstructionTape,
     pside: Words,
@@ -2243,8 +2342,6 @@ fn pind_verify_invariant_cached(
 ) -> U32 {
     returns(v => v <= PVERDICT_REFUTED)
     let tlen = tape.len();
-    let abs_buf = ctx.abs_buf;
-    let rels = ctx.rels;
     let param_rows = ctx.param_rows;
     let cfg = ctx.cfg;
     let hdr = pside[rec];
@@ -2255,13 +2352,13 @@ fn pind_verify_invariant_cached(
     let fast_le = pind_cfg_fast_single_loop(tape, cfg, hdr);
     let lb = if fast_le != 0u64 { u32_high(fast_le) } else { pind_find_loop_end(tape, hdr) };
     if lb == 0u32 { return PVERDICT_UNDECIDED; }
+    let hdr_lb = u32_pair(hdr, lb);
 
     let phis: Array<U32> = [];
     let srcs: Array<U32> = [];
     let ob: Array<U32> = [0, 0, 0, 0];
     let saved_slots: Array<U32> = [];
     let b_rels: Array<U32> = [];
-    let dirty: Array<U32> = [];
 
     // 1. Base case: verify invariant on EVERY preheader OP_EDGE targeting `hdr`
     if fast_le != 0u64 {
@@ -2296,26 +2393,11 @@ fn pind_verify_invariant_cached(
         }
     }
 
-    // 2b. Single-backedge fast path (98% of loops!): 1 SINGLE copy of `abs_buf` directly into
-    // `lcache.be_abs` (ZERO `step_abs`, ZERO `b_abs`, ZERO `pre_commit_abs` allocations/copies!).
+    // 2b. Single-backedge fast path (98% of loops!): 1 SINGLE copy of `abs_buf` directly into `lcache.be_abs`.
     if fast_le != 0u64 && cache_enabled {
         let be_row = u32_high(fast_le);
-        pind_copy_words(lcache.be_abs, abs_buf);
-        pind_copy_words(lcache.be_rels, rels);
-        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(TAPE_FIRST_NODE, hdr), lcache.be_rels, 0u32);
-        var srec = PSIDE_HDR_WORDS;
-        while srec + PSIDE_REC_STRIDE <= pside.length {
-            if pside[srec] == hdr && pside[srec + 1] == POB_INVARIANT {
-                pabs_seed_mini_predicate(pside, srec, lcache.be_abs, lcache.be_rels, param_rows);
-            }
-            srec = srec + PSIDE_REC_STRIDE + pside[srec + 6];
-        }
-        pind_seed_header_conds(tape, hdr, lb, lcache.be_abs, lcache.be_rels);
-        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.be_rels, 0u32);
-        reset_words(&dirty, 0u32);
-        pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, be_row), lcache.be_abs, lcache.be_rels, &dirty);
-        pabs_propagate_range_cfg(tape, cfg, lcache.be_abs, lcache.be_rels, u32_pair(hdr, be_row));
-        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.be_rels, 0u32);
+        pind_seed_loop_hdr(tape, pside, hdr_lb, ctx, lcache.be_abs, lcache.be_rels);
+        pind_propagate_loop_to(tape, cfg, u32_pair(hdr, be_row), lb, lcache.be_abs, lcache.be_rels);
         if !pind_stage_edge_moves(tape, be_row, &phis, &srcs) {
             lcache.meta[3] = 0u32;
             return PVERDICT_UNDECIDED;
@@ -2332,47 +2414,14 @@ fn pind_verify_invariant_cached(
             }
         }
         if sv == PVERDICT_UNDECIDED {
-            let mblk = pind_enclosing_blk(tape, be_row);
-            let m_edges: Array<U32> = [];
-            if mblk > hdr && pind_has_blk_phi_src(tape, mblk, &srcs) &&
-                pind_collect_merge_edges(tape, hdr, mblk, &m_edges) {
+            scratch {
                 let step_abs: Array<U32> = [];
                 let step_rels: Array<U32> = [];
-                pind_copy_words(&step_abs, abs_buf);
-                pind_copy_words(&step_rels, rels);
-                pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(TAPE_FIRST_NODE, hdr), &step_rels, 0u32);
-                var msrec = PSIDE_HDR_WORDS;
-                while msrec + PSIDE_REC_STRIDE <= pside.length {
-                    if pside[msrec] == hdr && pside[msrec + 1] == POB_INVARIANT {
-                        pabs_seed_mini_predicate(pside, msrec, &step_abs, &step_rels, param_rows);
-                    }
-                    msrec = msrec + PSIDE_REC_STRIDE + pside[msrec + 6];
+                pind_seed_loop_hdr(tape, pside, hdr_lb, ctx, &step_abs, &step_rels);
+                let mctx = PindMergeCtx::{ step_abs: &step_abs; step_rels: &step_rels; phis: &phis; srcs: &srcs; aux_buf: &ob; hdr_lb: hdr_lb; be_rec: u32_pair(be_row, rec); };
+                if pind_try_merge_split_arm(tape, pside, ctx, lcache, mctx) {
+                    sv = PVERDICT_PROVEN;
                 }
-                pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
-                let arm_srcs: Array<U32> = [];
-                var all_ok = true;
-                var ei = 0u32;
-                while ei < m_edges.length {
-                    let e_in = m_edges[ei];
-                    if !pind_subst_merge_srcs(tape, e_in, mblk, &srcs, &arm_srcs) {
-                        all_ok = false;
-                        break;
-                    }
-                    pind_copy_words(lcache.work_abs, &step_abs);
-                    pind_copy_words(lcache.work_rels, &step_rels);
-                    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                    reset_words(&dirty, 0u32);
-                    pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, e_in), lcache.work_abs, lcache.work_rels, &dirty);
-                    pabs_propagate_range_cfg(tape, cfg, lcache.work_abs, lcache.work_rels, u32_pair(hdr, e_in));
-                    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                    pind_commit_edge_moves(tape, &phis, &arm_srcs, lcache.work_abs, lcache.work_rels);
-                    if pabs_eval_mini(pside, rec, lcache.work_abs, lcache.work_rels, param_rows, &ob) != PVERDICT_PROVEN {
-                        all_ok = false;
-                        break;
-                    }
-                    ei = ei + 1u32;
-                }
-                if all_ok { sv = PVERDICT_PROVEN; }
             }
         }
         if sv != PVERDICT_PROVEN {
@@ -2386,21 +2435,10 @@ fn pind_verify_invariant_cached(
         return PVERDICT_PROVEN;
     }
 
-    // 2c. General multi-backedge (or cache-disabled) inductive step: reuses `lcache.work_abs`
-    // and in-place phi-slot save/restore (zero `pre_commit_abs` copy!).
+    // 2c. General multi-backedge (or cache-disabled) inductive step: reuses `lcache.work_abs`.
     let step_abs: Array<U32> = [];
     let step_rels: Array<U32> = [];
-    pind_copy_words(&step_abs, abs_buf);
-    pind_copy_words(&step_rels, rels);
-    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(TAPE_FIRST_NODE, hdr), &step_rels, 0u32);
-    var srec = PSIDE_HDR_WORDS;
-    while srec + PSIDE_REC_STRIDE <= pside.length {
-        if pside[srec] == hdr && pside[srec + 1] == POB_INVARIANT {
-            pabs_seed_mini_predicate(pside, srec, &step_abs, &step_rels, param_rows);
-        }
-        srec = srec + PSIDE_REC_STRIDE + pside[srec + 6];
-    }
-    pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
+    pind_seed_loop_hdr(tape, pside, hdr_lb, ctx, &step_abs, &step_rels);
 
     var backedge_cnt = 0u32;
     var last_be_row = 0u32;
@@ -2411,11 +2449,7 @@ fn pind_verify_invariant_cached(
             last_be_row = row;
             pind_copy_words(lcache.work_abs, &step_abs);
             pind_copy_words(lcache.work_rels, &step_rels);
-            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-            reset_words(&dirty, 0u32);
-            pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, row), lcache.work_abs, lcache.work_rels, &dirty);
-            pabs_propagate_range_cfg(tape, cfg, lcache.work_abs, lcache.work_rels, u32_pair(hdr, row));
-            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
+            pind_propagate_loop_to(tape, cfg, u32_pair(hdr, row), lb, lcache.work_abs, lcache.work_rels);
             if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
             if cache_enabled && backedge_cnt == 1u32 {
                 pind_copy_words(lcache.be_abs, lcache.work_abs);
@@ -2436,34 +2470,9 @@ fn pind_verify_invariant_cached(
             }
             if sv == PVERDICT_UNDECIDED {
                 scratch {
-                    let mblk = pind_enclosing_blk(tape, row);
-                    let m_edges: Array<U32> = [];
-                    if mblk > hdr && pind_has_blk_phi_src(tape, mblk, &srcs) &&
-                        pind_collect_merge_edges(tape, hdr, mblk, &m_edges) {
-                        let arm_srcs: Array<U32> = [];
-                        var all_ok = true;
-                        var ei = 0u32;
-                        while ei < m_edges.length {
-                            let e_in = m_edges[ei];
-                            if !pind_subst_merge_srcs(tape, e_in, mblk, &srcs, &arm_srcs) {
-                                all_ok = false;
-                                break;
-                            }
-                            pind_copy_words(lcache.work_abs, &step_abs);
-                            pind_copy_words(lcache.work_rels, &step_rels);
-                            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                            reset_words(&dirty, 0u32);
-                            pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, e_in), lcache.work_abs, lcache.work_rels, &dirty);
-                            pabs_propagate_range_cfg(tape, cfg, lcache.work_abs, lcache.work_rels, u32_pair(hdr, e_in));
-                            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                            pind_commit_edge_moves(tape, &phis, &arm_srcs, lcache.work_abs, lcache.work_rels);
-                            if pabs_eval_mini(pside, rec, lcache.work_abs, lcache.work_rels, param_rows, &ob) != PVERDICT_PROVEN {
-                                all_ok = false;
-                                break;
-                            }
-                            ei = ei + 1u32;
-                        }
-                        if all_ok { sv = PVERDICT_PROVEN; }
+                    let mctx = PindMergeCtx::{ step_abs: &step_abs; step_rels: &step_rels; phis: &phis; srcs: &srcs; aux_buf: &ob; hdr_lb: hdr_lb; be_rec: u32_pair(row, rec); };
+                    if pind_try_merge_split_arm(tape, pside, ctx, lcache, mctx) {
+                        sv = PVERDICT_PROVEN;
                     }
                 }
             }
@@ -2690,24 +2699,11 @@ fn pind_verify_loop_decreases_cached(
     }
 
     // Single-backedge fast path: 1 SINGLE copy directly into `lcache.be_abs` (ZERO extra allocs!)
-    let dirty: Array<U32> = [];
+    let hdr_lb = u32_pair(hdr, lb);
     if fast_le != 0u64 && cache_enabled {
         let be_row = u32_high(fast_le);
-        pind_copy_words(lcache.be_abs, abs_buf);
-        pind_copy_words(lcache.be_rels, rels);
-        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(TAPE_FIRST_NODE, hdr), lcache.be_rels, 0u32);
-        var srec = PSIDE_HDR_WORDS;
-        while srec + PSIDE_REC_STRIDE <= pside.length {
-            if pside[srec] == hdr && pside[srec + 1] == POB_INVARIANT {
-                pabs_seed_mini_predicate(pside, srec, lcache.be_abs, lcache.be_rels, param_rows);
-            }
-            srec = srec + PSIDE_REC_STRIDE + pside[srec + 6];
-        }
-        pind_seed_header_conds(tape, hdr, lb, lcache.be_abs, lcache.be_rels);
-        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.be_rels, 0u32);
-        pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, be_row), lcache.be_abs, lcache.be_rels, &dirty);
-        pabs_propagate_range_cfg(tape, cfg, lcache.be_abs, lcache.be_rels, u32_pair(hdr, be_row));
-        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.be_rels, 0u32);
+        pind_seed_loop_hdr(tape, pside, hdr_lb, ctx, lcache.be_abs, lcache.be_rels);
+        pind_propagate_loop_to(tape, cfg, u32_pair(hdr, be_row), lb, lcache.be_abs, lcache.be_rels);
         if !pind_stage_edge_moves(tape, be_row, &phis, &srcs) {
             lcache.meta[3] = 0u32;
             return PVERDICT_UNDECIDED;
@@ -2715,46 +2711,12 @@ fn pind_verify_loop_decreases_cached(
         var decreased = pind_check_measure_arm(tape, &minfo, &phis, &srcs, lcache.be_abs, lcache.be_rels);
         if !decreased {
             scratch {
-                let mblk = pind_enclosing_blk(tape, be_row);
-                let m_edges: Array<U32> = [];
-                if mblk > hdr && pind_has_blk_phi_src(tape, mblk, &srcs) &&
-                    pind_collect_merge_edges(tape, hdr, mblk, &m_edges) {
-                    let step_abs: Array<U32> = [];
-                    let step_rels: Array<U32> = [];
-                    pind_copy_words(&step_abs, abs_buf);
-                    pind_copy_words(&step_rels, rels);
-                    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(TAPE_FIRST_NODE, hdr), &step_rels, 0u32);
-                    var msrec = PSIDE_HDR_WORDS;
-                    while msrec + PSIDE_REC_STRIDE <= pside.length {
-                        if pside[msrec] == hdr && pside[msrec + 1] == POB_INVARIANT {
-                            pabs_seed_mini_predicate(pside, msrec, &step_abs, &step_rels, param_rows);
-                        }
-                        msrec = msrec + PSIDE_REC_STRIDE + pside[msrec + 6];
-                    }
-                    pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
-                    let arm_srcs: Array<U32> = [];
-                    var all_dec = true;
-                    var ei = 0u32;
-                    while ei < m_edges.length {
-                        let e_in = m_edges[ei];
-                        if !pind_subst_merge_srcs(tape, e_in, mblk, &srcs, &arm_srcs) {
-                            all_dec = false;
-                            break;
-                        }
-                        pind_copy_words(lcache.work_abs, &step_abs);
-                        pind_copy_words(lcache.work_rels, &step_rels);
-                        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                        reset_words(&dirty, 0u32);
-                        pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, e_in), lcache.work_abs, lcache.work_rels, &dirty);
-                        pabs_propagate_range_cfg(tape, cfg, lcache.work_abs, lcache.work_rels, u32_pair(hdr, e_in));
-                        pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                        if !pind_check_measure_arm(tape, &minfo, &phis, &arm_srcs, lcache.work_abs, lcache.work_rels) {
-                            all_dec = false;
-                            break;
-                        }
-                        ei = ei + 1u32;
-                    }
-                    if all_dec { decreased = true; }
+                let step_abs: Array<U32> = [];
+                let step_rels: Array<U32> = [];
+                pind_seed_loop_hdr(tape, pside, hdr_lb, ctx, &step_abs, &step_rels);
+                let mctx = PindMergeCtx::{ step_abs: &step_abs; step_rels: &step_rels; phis: &phis; srcs: &srcs; aux_buf: &minfo; hdr_lb: hdr_lb; be_rec: u32_pair(be_row, U32_MAX); };
+                if pind_try_merge_split_arm(tape, pside, ctx, lcache, mctx) {
+                    decreased = true;
                 }
             }
         }
@@ -2771,17 +2733,7 @@ fn pind_verify_loop_decreases_cached(
 
     let step_abs: Array<U32> = [];
     let step_rels: Array<U32> = [];
-    pind_copy_words(&step_abs, abs_buf);
-    pind_copy_words(&step_rels, rels);
-    pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(TAPE_FIRST_NODE, hdr), &step_rels, 0u32);
-    var srec = PSIDE_HDR_WORDS;
-    while srec + PSIDE_REC_STRIDE <= pside.length {
-        if pside[srec] == hdr && pside[srec + 1] == POB_INVARIANT {
-            pabs_seed_mini_predicate(pside, srec, &step_abs, &step_rels, param_rows);
-        }
-        srec = srec + PSIDE_REC_STRIDE + pside[srec + 6];
-    }
-    pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
+    pind_seed_loop_hdr(tape, pside, hdr_lb, ctx, &step_abs, &step_rels);
 
     var saw_backedge = false;
     var row = hdr + 1u32;
@@ -2790,43 +2742,15 @@ fn pind_verify_loop_decreases_cached(
             saw_backedge = true;
             pind_copy_words(lcache.work_abs, &step_abs);
             pind_copy_words(lcache.work_rels, &step_rels);
-            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-            reset_words(&dirty, 0u32);
-            pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, row), lcache.work_abs, lcache.work_rels, &dirty);
-            pabs_propagate_range_cfg(tape, cfg, lcache.work_abs, lcache.work_rels, u32_pair(hdr, row));
-            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
+            pind_propagate_loop_to(tape, cfg, u32_pair(hdr, row), lb, lcache.work_abs, lcache.work_rels);
             if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
 
             var decreased = pind_check_measure_arm(tape, &minfo, &phis, &srcs, lcache.work_abs, lcache.work_rels);
             if !decreased {
                 scratch {
-                    let mblk = pind_enclosing_blk(tape, row);
-                    let m_edges: Array<U32> = [];
-                    if mblk > hdr && pind_has_blk_phi_src(tape, mblk, &srcs) &&
-                        pind_collect_merge_edges(tape, hdr, mblk, &m_edges) {
-                        let arm_srcs: Array<U32> = [];
-                        var all_dec = true;
-                        var ei = 0u32;
-                        while ei < m_edges.length {
-                            let e_in = m_edges[ei];
-                            if !pind_subst_merge_srcs(tape, e_in, mblk, &srcs, &arm_srcs) {
-                                all_dec = false;
-                                break;
-                            }
-                            pind_copy_words(lcache.work_abs, &step_abs);
-                            pind_copy_words(lcache.work_rels, &step_rels);
-                            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                            reset_words(&dirty, 0u32);
-                            pind_refine_for_row_cfg(tape, cfg, u32_pair(hdr, e_in), lcache.work_abs, lcache.work_rels, &dirty);
-                            pabs_propagate_range_cfg(tape, cfg, lcache.work_abs, lcache.work_rels, u32_pair(hdr, e_in));
-                            pind_purge_mutated_len_rels_cfg(tape, cfg, u32_pair(hdr, lb), lcache.work_rels, 0u32);
-                            if !pind_check_measure_arm(tape, &minfo, &phis, &arm_srcs, lcache.work_abs, lcache.work_rels) {
-                                all_dec = false;
-                                break;
-                            }
-                            ei = ei + 1u32;
-                        }
-                        if all_dec { decreased = true; }
+                    let mctx = PindMergeCtx::{ step_abs: &step_abs; step_rels: &step_rels; phis: &phis; srcs: &srcs; aux_buf: &minfo; hdr_lb: hdr_lb; be_rec: u32_pair(row, U32_MAX); };
+                    if pind_try_merge_split_arm(tape, pside, ctx, lcache, mctx) {
+                        decreased = true;
                     }
                 }
             }
@@ -2873,16 +2797,6 @@ fn pind_extract_call_args(tape: &InstructionTape, call_row: U32, out_args: Words
 }
 
 // Read signed max (bias-encoded U64) for `row` in `abs_buf`; fails closed to `U64_MAX` if OOB.
-local fn pind_get_smax(abs_buf: Words, row: U32) -> U64 {
-    let alen = abs_buf.length;
-    let base = pabs_row_idx(row) * PABS_STRIDE;
-    if base > alen { return U64_MAX; }
-    let rem = alen - base;
-    if rem < PABS_STRIDE { return U64_MAX; }
-    prove base <= alen && rem >= PABS_STRIDE
-    u32_pair(abs_buf[base + 6u32], abs_buf[base + 7u32])
-}
-
 // Unwrap up to 4 hops of `OP_ALIAS`/`OP_BOOL_PROOF` on a host tape row with strictly decreasing indices.
 local fn pind_unwrap_host_alias(tape: &InstructionTape, row_in: U32) -> U32 {
     returns(r => r <= row_in)
@@ -3246,26 +3160,8 @@ fn pind_mini_arg_is_subterm(
 
 // Unwrap up to 4 hops of `OP_ALIAS`/`OP_BOOL_PROOF` inside a mini-tape slice.
 local fn pind_mini_unwrap_enc(pside: Words, mbase_mlen: U64, enc_in: U32) -> U32 {
-    if (enc_in & PSIDE_TAG_MASK) != PSIDE_LOCAL_TAG { return enc_in; }
-    let mbase = u32_low(mbase_mlen);
-    let mlen = u32_high(mbase_mlen);
-    let plen = pside.length;
-    if mbase > plen || mlen > plen - mbase { return enc_in; }
-    var cur = enc_in;
-    var hops = 0u32;
-    while hops < 4u32 && (cur & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
-        invariant hops <= 4u32
-        decreases 4u32 - hops
-        let off = cur & PSIDE_VAL_MASK;
-        if off > mlen || mlen - off < TAPE_STRIDE || (off % TAPE_STRIDE) != 0u32 { break; }
-        let op = pside[mbase + off];
-        if op != OP_ALIAS && op != OP_BOOL_PROOF { break; }
-        let nxt = pside[mbase + off + 1u32];
-        if (nxt & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG && (nxt & PSIDE_VAL_MASK) >= off { break; }
-        cur = nxt;
-        hops = hops + 1u32;
-    }
-    cur
+    returns(r => r <= U32_MAX)
+    pabs_mini_unwrap_enc(pside, u32_low(mbase_mlen), u32_high(mbase_mlen), enc_in)
 }
 
 // Check whether mini-tape encoding `enc` refers directly to parameter `(param_ord, param_row)`.
@@ -3540,9 +3436,9 @@ local fn pind_eval_direct_param_cmp(
 
     // Subcase A3: Signed integer measure — MUST verify both params and call args are >= 0!
     let ps_lo = pabs_get_smin(abs_buf, p_row);
-    let ps_hi = pind_get_smax(abs_buf, p_row);
+    let ps_hi = pabs_get_smax(abs_buf, p_row);
     let as_lo = if valid_iv { pabs_get_smin(abs_buf, arg_vrow) } else { 0u64 };
-    let as_hi = if valid_iv { pind_get_smax(abs_buf, arg_vrow) } else { U64_MAX };
+    let as_hi = if valid_iv { pabs_get_smax(abs_buf, arg_vrow) } else { U64_MAX };
     if ps_lo < PABS_SIGN64 { return 0u32; }
     let arith_dec = pind_mini_arg_strict_arith_dec(tape, pside, call_mb_ml, arg_enc, u32_pair(p_ord, p_row), abs_buf);
     if !arith_dec && as_lo < PABS_SIGN64 { return 0u32; }
@@ -4548,7 +4444,8 @@ fn pind_verify_recur_decreases_cfg(
     fn_rec: U64,
     tape: &InstructionTape,
     pside: Words,
-    ctx: PindCtx
+    ctx: PindCtx,
+    ctape: &InstructionTape
 ) -> U32 {
     returns(v => v <= PVERDICT_UNDECIDED)
     let abs_buf = ctx.abs_buf;
@@ -4625,7 +4522,6 @@ fn pind_verify_recur_decreases_cfg(
     let args: Array<U32> = [];
     let c_abs: Array<U32> = [];
     let c_rels: Array<U32> = [];
-    let ctape = InstructionTape::new();
     let cpside: Array<U32> = [];
     let bfs_q: Array<U32> = [];
     let q_keys: Array<U32> = [];
@@ -4706,7 +4602,8 @@ fn pind_verify_recur_decreases_cfg(
                             return PVERDICT_UNDECIDED;
                         }
                     } else {
-                        let _ = load_body_extent_it(module, cpacked, &ctape);
+                        ctape.reset();
+                        let _ = load_body_extent_it(module, cpacked, ctape);
                         let ctlen = ctape.len();
                         var cr = TAPE_FIRST_NODE;
                         while cr < ctlen {
@@ -4877,22 +4774,4 @@ fn pind_verify_recur_decreases_cfg(
         if kahn_q.length < n_nodes { return PVERDICT_UNDECIDED; }
     }
     PVERDICT_PROVEN
-}
-
-fn pind_verify_recur_decreases(
-    module: Words,
-    fn_rec: U64,
-    tape: &InstructionTape,
-    pside: Words,
-    abs_buf: Words,
-    rels: Words
-) -> U32 {
-    returns(v => v == PVERDICT_PROVEN || v == PVERDICT_UNDECIDED)
-    let cfg: Array<U32> = [];
-    let pr: Array<U32> = [];
-    let ctx = PindCtx::{ abs_buf: abs_buf; rels: rels; param_rows: &pr; cfg: &cfg; };
-    if pind_verify_recur_decreases_cfg(module, fn_rec, tape, pside, ctx) == PVERDICT_PROVEN {
-        return PVERDICT_PROVEN;
-    }
-    PVERDICT_UNDECIDED
 }
