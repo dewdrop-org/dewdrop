@@ -863,6 +863,35 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
                 expect_rc=4,
             )
 
+        # 8e. Wave 4 Mathlib compatibility slice (outParam, diamond multi-parent extends, Mathlib attrs, propext, subDir, .dewolean v3)
+        _check_file_exists("fixtures/lean/mathlib_slice/src/Main.lean")
+        _check_file_exists("fixtures/lean/wave4_neg_bad_outparam.lean")
+        with tempfile.TemporaryDirectory(prefix="wave4_mathlib_slice_") as mdir:
+            msrc = ROOT / "fixtures" / "lean" / "mathlib_slice"
+            mdst = Path(mdir) / "mathlib_slice"
+            shutil.copytree(msrc, mdst)
+            check(
+                "wave4 mathlib_slice cold dew lake build",
+                [dew_str, "lake", "build", *comp_args, str(mdst)],
+                expect_rc=0,
+            )
+            check(
+                "wave4 mathlib_slice warm cache dew lake build",
+                [dew_str, "lake", "build", *comp_args, str(mdst)],
+                expect_rc=0,
+            )
+        check(
+            "wave4 neg bad outParam fails closed",
+            [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/wave4_neg_bad_outparam.lean"],
+            expect_nonzero=True,
+        )
+        _check_file_exists("fixtures/lean/wave4_neg_bad_inst_law.lean")
+        check(
+            "wave4 neg bad instance law fails closed",
+            [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/wave4_neg_bad_inst_law.lean"],
+            expect_nonzero=True,
+        )
+
         # 8c. Issue #257 regression: multi-module imports, stdlib/lean env types, direct dewdrop-dew LEAN_PATH, and v4 .olean decoding/importing
         _check_file_exists("fixtures/lean/issue257_imports/Lib/Math.lean")
         _check_file_exists("fixtures/lean/issue257_imports/App/Main.lean")
