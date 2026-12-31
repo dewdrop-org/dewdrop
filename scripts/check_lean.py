@@ -98,6 +98,8 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_b_type_forms.lean", 0),
     ("fixtures/lean/wave_b_typeclasses.lean", 0),
     ("fixtures/lean/wave_d_pattern_completeness.lean", 0),
+    ("fixtures/lean/wave_e_layer10_parity.lean", None),
+    ("fixtures/lean/wave_e_cic_parity.lean", None),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
     ("fixtures/lean/wave_c_lists_lambdas_ops.lean", 0),
     ("fixtures/lean/wave_c_ctors_do_destr.lean", 0),
@@ -179,6 +181,17 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave_d_neg_nonexhaustive_list.lean", 4),
     ("fixtures/lean/wave_d_neg_nonexhaustive_string.lean", 4),
     ("fixtures/lean/wave_d_neg_unknown_struct_field.lean", 4),
+    ("fixtures/lean/wave_e_neg_rwa.lean", 4),
+    ("fixtures/lean/wave_e_neg_simpa.lean", 4),
+    ("fixtures/lean/wave_e_neg_done.lean", 4),
+    ("fixtures/lean/wave_e_neg_done_l10.lean", 4),
+    ("fixtures/lean/wave_e_neg_subst.lean", 4),
+    ("fixtures/lean/wave_e_neg_contrapose.lean", 4),
+    ("fixtures/lean/wave_e_neg_congr.lean", 4),
+    ("fixtures/lean/wave_e_neg_fin_cases.lean", 4),
+    ("fixtures/lean/wave_e_neg_native_decide.lean", 4),
+    ("fixtures/lean/wave_e_neg_generalize.lean", 4),
+    ("fixtures/lean/wave_e_neg_interval_unbounded.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
