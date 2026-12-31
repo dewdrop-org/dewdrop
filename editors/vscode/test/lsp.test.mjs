@@ -3028,6 +3028,105 @@ async function testLean4LspInfoviewAndSymbols() {
   }
 }
 
+async function testNamedFieldEnumVariantLsp() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-named-enum-'));
+  try {
+    const filePath = path.join(tmpDir, 'shapes.dew');
+    const src = [
+      'enum Shape {',
+      '    Circle { r: I64 }',
+      '    Rect { w: I64; h: I64 }',
+      '    Empty',
+      '}',
+      'fn perimeter(s: Shape) -> I64 {',
+      '    match s {',
+      '        Shape::Circle { r } => 6i64 * r',
+      '        Shape::Rect { w; h } => 2i64 * (w + h)',
+      '        Shape::Empty => 0i64',
+      '    }',
+      '}',
+      'fn unqual_area(s: Shape) -> I64 {',
+      '    match s {',
+      '        Rect { w; h: height } => w * height',
+      '        Circle { r } => 3i64 * r * r',
+      '        Empty => 0i64',
+      '    }',
+      '}',
+      'pub fn main() -> I64 {',
+      '    let rect = Shape::Rect::{ w: 6i64; h: 7i64 };',
+      '    let circle = Circle::{ r: 2i64 };',
+      '    perimeter(rect) + unqual_area(circle)',
+      '}',
+    ].join('\n') + '\n';
+    fs.writeFileSync(filePath, src);
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: null,
+        rootUri: pathToFileURL(tmpDir).toString(),
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+
+      const uri = pathToFileURL(filePath).toString();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'dew', version: 1, text: src },
+      });
+      const diags = await client.waitForDiagnostics(uri);
+      const errors = (diags || []).filter((d) => d.severity === 1);
+      assert.equal(
+        errors.length,
+        0,
+        `expected zero diagnostics for named-field enum variants, got ${JSON.stringify(errors)}`,
+      );
+
+      // Hover on `w` in `Shape::Rect { w; h } => 2i64 * (w + h)` (line 8, col 40) -> I64
+      const wHover = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 8, character: 40 },
+      });
+      assert.ok(
+        wHover && wHover.contents && String(wHover.contents.value || wHover.contents).includes('I64'),
+        `expected I64 in hover for qualified named-field enum binding w, got ${JSON.stringify(wHover)}`,
+      );
+
+      // Hover on `height` in unqualified `Rect { w; h: height } => w * height` (line 14, col 38) -> I64
+      const hHover = await client.request('textDocument/hover', {
+        textDocument: { uri },
+        position: { line: 14, character: 38 },
+      });
+      assert.ok(
+        hHover && hHover.contents && String(hHover.contents.value || hHover.contents).includes('I64'),
+        `expected I64 in hover for unqualified named-field enum binding height, got ${JSON.stringify(hHover)}`,
+      );
+
+      // Unknown field in named-field enum literal must still emit E012
+      client.clearNotifications();
+      const badSrc = src.replace('w: 6i64; h: 7i64', 'w: 6i64; z: 7i64');
+      client.notify('textDocument/didChange', {
+        textDocument: { uri, version: 2 },
+        contentChanges: [{ text: badSrc }],
+      });
+      const badDiags = await client.waitForDiagnostics(uri, (d) => d.length > 0);
+      assert.ok(
+        (badDiags || []).some((d) => d.code === 'E012'),
+        `expected E012 for unknown named-field enum literal field z, got ${JSON.stringify(badDiags)}`,
+      );
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testWave4cUnitRegressions();
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run just language-service first.`);
@@ -3047,6 +3146,7 @@ async function main() {
   await testPhase6LeanProofInfoviewLsp();
   await testUnusedDiagnosticsLsp();
   await testLean4LspInfoviewAndSymbols();
+  await testNamedFieldEnumVariantLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

@@ -3,7 +3,7 @@
  * (`<vscode-tree>`, `<vscode-tree-item>`, `<vscode-icon>`).
  *
  * Uses crisp per-language vector icons with high-contrast light/dark palettes,
- * Geist UI typography, nested folders, per-file diagnostic badges, keyboard
+ * Fira Sans UI typography, nested folders, per-file diagnostic badges, keyboard
  * navigation, in-place patching (preserving focus & scroll), and hover-revealed
  * rename / delete actions.
  */
@@ -86,7 +86,7 @@ export function createFileIconSvg(filename: string, size = 15): SVGSVGElement {
     return makeSvg(
       size,
       '0 0 16 16',
-      `<rect x="1.8" y="1.8" width="12.4" height="12.4" rx="2.6" fill="currentColor" fill-opacity="0.15" stroke="currentColor" stroke-width="1.25"/><text x="8" y="11.2" text-anchor="middle" fill="currentColor" font-family="Geist, system-ui, sans-serif" font-size="8.5" font-weight="700">${letter}</text>`,
+      `<rect x="1.8" y="1.8" width="12.4" height="12.4" rx="2.6" fill="currentColor" fill-opacity="0.15" stroke="currentColor" stroke-width="1.25"/><text x="8" y="11.2" text-anchor="middle" fill="currentColor" font-family="Fira Sans, system-ui, sans-serif" font-size="8.5" font-weight="700">${letter}</text>`,
       cls,
     );
   }

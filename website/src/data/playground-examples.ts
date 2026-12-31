@@ -478,6 +478,503 @@ fn stats_max(xs: &Array<U32>) -> U32 {
     },
   },
 
+  // ── Cross-language type sharing (verified with `dew run`) ──
+  {
+    id: 'polyglot-rust-enum-dew',
+    group: 'polyglot',
+    label: 'Rust Enums (C-like + Data-Carrying) Used Directly in Dew',
+    filename: 'main.dew',
+    description:
+      'Color and Shape are declared only in Rust. Dew constructs them (including named-field variants), pattern-matches them, passes them into Rust by value, and lets Rust write a variant into Dew-owned storage.',
+    files: {
+      'main.dew': `// Rust enums used directly from Dew: \`Color\` and \`Shape\` are declared ONLY in
+// src/shapes.rs. Dewdrop's cross-language type bridge shares their tags and
+// payload layouts, so Dew can construct, match, and pass them with zero glue.
+
+// A Dew function that pattern-matches a Rust-defined data-carrying enum.
+fn perimeter(s: Shape) -> I64 {
+    match s {
+        Shape::Circle { r } => 6i64 * r
+        Shape::Rect { w; h } => 2i64 * (w + h)
+        Shape::Empty => 0i64
+    }
+}
+
+fn color_code(c: Color) -> I64 {
+    match c {
+        Color::Red => 1i64
+        Color::Green => 2i64
+        Color::Blue => 3i64
+    }
+}
+
+pub fn main() -> I32 {
+    // 1. C-like enum: built in Dew, transformed in Rust, matched back in Dew
+    let next = rs_next_color(Color::Blue);
+    write("rs_next_color(Blue)  = Red, code "); log_i64(color_code(next));
+
+    // 2. Data-carrying enum: built in Dew with named fields, consumed by Rust
+    let rect = Shape::Rect::{ w: 6i64; h: 7i64 };
+    let circle = Shape::Circle::{ r: 2i64 };
+    let rect_area = rs_area(rect);
+    let circle_area = rs_area(circle);
+    write("rs_area(Rect 6x7)    = "); log_i64(rect_area);
+    write("rs_area(Circle r=2)  = "); log_i64(circle_area);
+    write("perimeter(Rect 6x7)  = "); log_i64(perimeter(rect));
+
+    // 3. Rust writes a Rust variant into Dew-owned storage through a pointer
+    var sq = Shape::Empty;
+    rs_make_square(addr_of_mut(sq), 5i64);
+    write("rs_make_square(5)    -> perimeter "); log_i64(perimeter(sq));
+
+    if color_code(next) != 1i64 { return 1i32; }
+    if rect_area != 42i64 || circle_area != 12i64 || perimeter(rect) != 26i64 { return 2i32; }
+    if perimeter(sq) != 20i64 || rs_area(Shape::Empty) != 0i64 { return 3i32; }
+    write_ln("Rust enums round-tripped through Dew!");
+    0i32
+}
+`,
+      'src/shapes.rs': `// The ONLY declarations of Color and Shape in this project.
+
+pub enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+pub enum Shape {
+    Circle { r: i64 },
+    Rect { w: i64, h: i64 },
+    Empty,
+}
+
+#[no_mangle]
+pub extern "C" fn rs_next_color(c: Color) -> Color {
+    match c {
+        Color::Red => Color::Green,
+        Color::Green => Color::Blue,
+        Color::Blue => Color::Red,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rs_area(s: Shape) -> i64 {
+    match s {
+        Shape::Circle { r } => 3 * r * r,
+        Shape::Rect { w, h } => w * h,
+        Shape::Empty => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rs_make_square(out: &mut Shape, side: i64) {
+    *out = Shape::Rect { w: side, h: side };
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-c-struct-zig',
+    group: 'polyglot',
+    label: 'C Struct from a Header Used Seamlessly in Zig',
+    filename: 'main.c',
+    description:
+      'struct Rect is declared once in rect.h. Zig mutates its fields, passes the pointer back into C, and agrees on @sizeOf / @offsetOf with no Zig-side redeclaration.',
+    files: {
+      'main.c': `// A C99 program that hands its own struct to Zig code, which never
+// redeclares it: src/grow.zig sees \`Rect\` straight from rect.h.
+#include <stddef.h>
+#include <stdio.h>
+#include "rect.h"
+
+// Implemented in src/grow.zig on top of the very same struct Rect.
+void zig_grow(struct Rect *r, int32_t dw, int32_t dh);
+int64_t zig_area_via_c(const struct Rect *r);
+uint64_t zig_sizeof_rect(void);
+uint64_t zig_offsetof_id(void);
+
+int64_t c_rect_area(const struct Rect *r) {
+    return (int64_t)r->w * (int64_t)r->h;
+}
+
+int main(void) {
+    struct Rect r = { 4, 5, 99 };
+    zig_grow(&r, 2, 2);  // Zig mutates fields of the C struct in place
+
+    printf("after zig_grow       = %d x %d (id %lld)\\n", r.w, r.h, (long long)r.id);
+    printf("zig_area_via_c       = %lld\\n", (long long)zig_area_via_c(&r));
+    printf("sizeof   (C / Zig)   = %llu / %llu\\n",
+           (unsigned long long)sizeof(struct Rect), (unsigned long long)zig_sizeof_rect());
+    printf("offsetof id (C / Zig)= %llu / %llu\\n",
+           (unsigned long long)offsetof(struct Rect, id), (unsigned long long)zig_offsetof_id());
+
+    if (r.w != 6 || r.h != 7 || r.id != 99) return 1;
+    if (zig_area_via_c(&r) != 42) return 2;
+    if (zig_sizeof_rect() != sizeof(struct Rect) || zig_offsetof_id() != 8) return 3;
+    printf("C struct shared with Zig, zero redeclarations!\\n");
+    return 0;
+}
+`,
+      'rect.h': `#pragma once
+#include <stdint.h>
+
+// Declared ONCE here. Zig uses \`Rect\` directly with this exact C layout.
+struct Rect {
+    int32_t w;
+    int32_t h;
+    int64_t id;
+};
+
+int64_t c_rect_area(const struct Rect *r);
+`,
+      'src/grow.zig': `// No \`Rect\` declaration here: Zig uses the C struct from rect.h directly.
+
+extern "c" fn c_rect_area(r: *const Rect) i64;
+
+export fn zig_grow(r: *Rect, dw: i32, dh: i32) void {
+    r.w += dw;
+    r.h += dh;
+}
+
+export fn zig_area_via_c(r: *const Rect) i64 {
+    return c_rect_area(r); // pass the pointer straight back into C
+}
+
+export fn zig_sizeof_rect() u64 {
+    return @sizeOf(Rect);
+}
+
+export fn zig_offsetof_id() u64 {
+    return @offsetOf(Rect, "id");
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-zig-union-dew-rust',
+    group: 'polyglot',
+    label: 'Zig Enum + Tagged Union Consumed in Dew and Rust',
+    filename: 'main.dew',
+    description:
+      'Op (enum(u8)) and Token (union(enum)) are declared only in Zig. Dew builds and matches Token values, and Rust switches over the same union and calls back into Zig.',
+    files: {
+      'main.dew': `// Zig's \`Op\` enum and \`Token\` tagged union are declared ONLY in src/token.zig.
+// Dew builds and matches them natively; Rust (src/cost.rs) consumes them too.
+
+// Dew pattern-matches the Zig tagged union, including its Zig-enum payload.
+fn num_of(t: Token) -> I64 {
+    match t {
+        Token::num(n) => n
+        Token::op(_) => 0i64
+        Token::end => 0i64
+    }
+}
+
+fn eval3(lhs: Token, op: Token, rhs: Token) -> I64 {
+    match op {
+        Token::op(o) => zig_apply(o, num_of(lhs), num_of(rhs))
+        Token::num(_) => -1i64
+        Token::end => -1i64
+    }
+}
+
+pub fn main() -> I32 {
+    // A Zig enum used as a plain Dew value
+    let prod = zig_apply(Op::mul, 6i64, 7i64);
+    write("zig_apply(mul, 6, 7)   = "); log_i64(prod);
+
+    // Zig tagged-union values constructed in Dew: [50] [sub] [8]
+    let diff = eval3(Token::num(50i64), Token::op(Op::sub), Token::num(8i64));
+    write("eval3([50] [sub] [8])  = "); log_i64(diff);
+
+    // Rust matches on the very same Zig union
+    let c1 = rs_token_cost(Token::num(5i64));
+    let c2 = rs_token_cost(Token::op(Op::mul));
+    let c3 = rs_token_cost(Token::end);
+    write("rs_token_cost(num 5)   = "); log_i64(c1);
+    write("rs_token_cost(op mul)  = "); log_i64(c2);
+    write("rs_token_cost(end)     = "); log_i64(c3);
+
+    if prod != 42i64 || diff != 42i64 { return 1i32; }
+    if c1 != 5i64 || c2 != 30i64 || c3 != -1i64 { return 2i32; }
+    write_ln("Zig enum + tagged union shared by Dew and Rust!");
+    0i32
+}
+`,
+      'src/token.zig': `// The ONLY declarations of Op and Token in this project.
+
+pub const Op = enum(u8) { add, sub, mul };
+
+pub const Token = union(enum) {
+    num: i64,
+    op: Op,
+    end,
+};
+
+export fn zig_apply(op: Op, a: i64, b: i64) i64 {
+    return switch (op) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+    };
+}
+`,
+      'src/cost.rs': `// Rust consumes Zig's tagged union \`Token\` and enum \`Op\` with no redeclaration.
+
+#[no_mangle]
+pub extern "C" fn rs_token_cost(t: Token) -> i64 {
+    match t {
+        Token::num(n) => n,
+        Token::op(o) => zig_apply(o, 10, 3),
+        Token::end => -1,
+    }
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-dew-struct-c-rust',
+    group: 'polyglot',
+    label: 'Dew #repr(C) Struct + Method Shared with C99 and Rust',
+    filename: 'main.dew',
+    description:
+      'Account and its type-namespaced method live only in Dew. C99 mutates it through struct Account *, Rust through &mut Account, and sizeof agrees across all three.',
+    files: {
+      'main.dew': `// A Dew struct and its type-namespaced method, shared with C99 and Rust.
+// \`Account\` is declared ONLY here: src/fee.c and src/interest.rs use it directly.
+
+#repr(C)
+struct Account {
+    id: I64
+    balance: I64
+}
+
+// Type-namespaced method, callable with dot syntax: \`acct.deposit(20i64)\`
+fn Account::deposit(acct: Account, amount: I64) -> Account {
+    Account::{ id: acct.id; balance: acct.balance + amount }
+}
+
+pub fn main() -> I32 {
+    var acct: Account = Account::{ id: 7i64; balance: 100i64 };
+    acct = acct.deposit(20i64);
+    write("Dew  deposit(20)     = "); log_i64(acct.balance);
+
+    // C99 mutates the Dew struct through \`struct Account *\`
+    let after_fee = c_apply_fee(addr_of_mut(acct), 5i64);
+    write("C99  apply_fee(5)    = "); log_i64(after_fee);
+
+    // Rust mutates the same struct through \`&mut Account\`
+    let interest = rs_add_interest(addr_of_mut(acct), 10i64);
+    write("Rust add_interest    = +"); write_i64(interest); write(" -> "); log_i64(acct.balance);
+
+    write("sizeof (Dew / C99)   = "); write_u64(u64_from_usize(sizeof::<Account>())); write(" / "); log_i64(c_account_size());
+
+    if acct.id != 7i64 || after_fee != 115i64 || interest != 11i64 || acct.balance != 126i64 { return 1i32; }
+    if sizeof::<Account>() != 16usize || c_account_size() != 16i64 { return 2i32; }
+    write_ln("One Dew struct, three languages!");
+    0i32
+}
+`,
+      'src/fee.c': `// \`struct Account\` comes from main.dew: no header or redeclaration needed.
+#include <stdint.h>
+
+int64_t c_apply_fee(struct Account *a, int64_t fee) {
+    a->balance -= fee;
+    return a->balance;
+}
+
+int64_t c_account_size(void) {
+    return (int64_t)sizeof(struct Account);
+}
+`,
+      'src/interest.rs': `// \`Account\` comes from main.dew: no redeclaration needed.
+
+#[no_mangle]
+pub extern "C" fn rs_add_interest(a: &mut Account, percent: i64) -> i64 {
+    let interest = a.balance * percent / 100;
+    a.balance += interest;
+    interest
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-lean-struct-dew',
+    group: 'polyglot',
+    label: 'Lean 4 Structure + Defs Consumed in Dew',
+    filename: 'main.dew',
+    description:
+      'A Lean 4 structure Point is built with Dew named-field syntax and passed to Lean defs (manhattan, area, clampSub) compiled in the same unit.',
+    files: {
+      'main.dew': `// Lean 4 structures and defs consumed directly from Dew.
+// \`Point\`, \`manhattan\`, \`area\`, and \`clampSub\` live ONLY in src/geometry.lean.
+
+pub fn main() -> I32 {
+    // Construct a Lean structure with Dew named-field syntax
+    let p = Point::{ x: 3i64; y: 4i64 };
+    let m = manhattan(p);
+    let a = area(6i64, 7i64);
+    let c1 = clampSub(10u32, 3u32);
+    let c2 = clampSub(3u32, 10u32);
+
+    write("manhattan {3, 4} = "); log_i64(m);
+    write("area 6 7         = "); log_i64(a);
+    write("clampSub 10 3    = "); log_u32(c1);
+    write("clampSub 3 10    = "); log_u32(c2);
+    write("sizeof Point     = "); log_u64(u64_from_usize(sizeof::<Point>()));
+
+    if m != 7i64 || a != 42i64 || c1 != 7u32 || c2 != 0u32 { return 1i32; }
+    if sizeof::<Point>() != 16usize { return 2i32; }
+    write_ln("Lean 4 definitions running inside Dew!");
+    0i32
+}
+`,
+      'src/geometry.lean': `-- Lean 4 provider compiled in the same unit as main.dew.
+
+structure Point where
+  x : Int64
+  y : Int64
+
+def manhattan (p : Point) : Int64 :=
+  p.x + p.y
+
+def area (w : Int64) (h : Int64) : Int64 :=
+  w * h
+
+def clampSub (a b : UInt32) : UInt32 :=
+  if a >= b then a - b else 0
+`,
+    },
+  },
+  {
+    id: 'polyglot-c-union-rust-zig',
+    group: 'polyglot',
+    label: 'C Union Shared Between Rust (Writer) and Zig (Reader)',
+    filename: 'main.c',
+    description:
+      'union Bits and struct Tagged are declared once in value.h. Rust stores a u64 through the union, Zig reads back the low 32-bit half, and C checks the high half.',
+    files: {
+      'main.c': `// Rust writes a C union, Zig reads it back: both see \`union Bits\` and
+// \`struct Tagged\` straight from value.h.
+#include <stdio.h>
+#include "value.h"
+
+void rs_store_u64(struct Tagged *t, uint64_t v);   // src/writer.rs
+uint32_t zig_low_half(const struct Tagged *t);     // src/reader.zig
+uint64_t zig_sizeof_tagged(void);                  // src/reader.zig
+
+int main(void) {
+    struct Tagged t = {0};
+    rs_store_u64(&t, 0x000000010000002AULL);  // high word 1, low word 42
+
+    printf("kind (set by Rust)     = %u\\n", t.kind);
+    printf("low half (read by Zig) = %u\\n", zig_low_half(&t));
+    printf("high half (read by C)  = %u\\n", t.bits.half[1]);
+    printf("sizeof Tagged (C / Zig)= %llu / %llu\\n",
+           (unsigned long long)sizeof(struct Tagged), (unsigned long long)zig_sizeof_tagged());
+
+    if (t.kind != 1 || zig_low_half(&t) != 42 || t.bits.half[1] != 1) return 1;
+    if (zig_sizeof_tagged() != sizeof(struct Tagged)) return 2;
+    printf("C union shared by Rust and Zig!\\n");
+    return 0;
+}
+`,
+      'value.h': `#pragma once
+#include <stdint.h>
+
+// One C union, shared by Rust (writer) and Zig (reader) with no redeclaration.
+union Bits {
+    double f;
+    uint64_t u;
+    uint32_t half[2];
+};
+
+struct Tagged {
+    uint32_t kind;
+    union Bits bits;
+};
+`,
+      'src/writer.rs': `// \`Tagged\` and its union field come from value.h: no redeclaration.
+
+#[no_mangle]
+pub extern "C" fn rs_store_u64(t: &mut Tagged, v: u64) {
+    t.kind = 1;
+    t.bits.u = v;
+}
+`,
+      'src/reader.zig': `// \`Tagged\` and \`Bits\` come from value.h: no redeclaration.
+
+export fn zig_low_half(t: *const Tagged) u32 {
+    return t.bits.half[0];
+}
+
+export fn zig_sizeof_tagged() u64 {
+    return @sizeOf(Tagged);
+}
+`,
+    },
+  },
+  {
+    id: 'polyglot-rust-c-zig-relay',
+    group: 'polyglot',
+    label: 'Rust Struct Relayed Through C99 into Zig',
+    filename: 'main.dew',
+    description:
+      'Order is declared only in Rust. Rust fills it, C99 bumps a field and forwards the same pointer to Zig, and Dew drives the whole relay.',
+    files: {
+      'main.dew': `// A Rust struct relayed through C99 into Zig, driven from Dew.
+// \`Order\` is declared ONLY in src/order.rs; C, Zig, and Dew all reuse it.
+
+pub fn main() -> I32 {
+    var order: Order = Order::{ qty: 0i32; price: 0i64 };
+
+    // Rust fills the struct it owns the definition of
+    rs_new_order(addr_of_mut(order), 5i32, 7i64);
+    write("Rust new_order       = qty "); write_i32(order.qty); write(", price "); log_i64(order.price);
+
+    // C bumps the quantity, then forwards the same pointer to Zig
+    let total = c_relay_to_zig(addr_of_mut(order));
+    write("C bump -> Zig total  = "); log_i64(total);
+    write("qty seen by Dew      = "); log_i32(order.qty);
+
+    if order.qty != 6i32 || order.price != 7i64 || total != 42i64 { return 1i32; }
+    write_ln("Rust -> C99 -> Zig relay complete!");
+    0i32
+}
+`,
+      'src/order.rs': `// The ONLY declaration of Order in this project.
+
+#[repr(C)]
+pub struct Order {
+    pub qty: i32,
+    pub price: i64,
+}
+
+#[no_mangle]
+pub extern "C" fn rs_new_order(o: &mut Order, qty: i32, price: i64) {
+    o.qty = qty;
+    o.price = price;
+}
+`,
+      'src/relay.c': `// \`struct Order\` comes from src/order.rs: no header needed.
+#include <stdint.h>
+
+int64_t zig_total(const struct Order *o);  // src/total.zig
+
+int64_t c_relay_to_zig(struct Order *o) {
+    o->qty += 1;
+    return zig_total(o);
+}
+`,
+      'src/total.zig': `// \`Order\` comes from src/order.rs: no redeclaration.
+
+export fn zig_total(o: *const Order) i64 {
+    return @as(i64, o.qty) * o.price;
+}
+`,
+    },
+  },
+
   // ── C99, Rust, Zig, Lean 4 & K1 ───────────────────────────────────────────
   {
     id: 'lang-c99',

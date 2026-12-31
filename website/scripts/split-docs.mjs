@@ -57,7 +57,7 @@ if (!fs.existsSync(docsSrcDir)) {
 fs.rmSync(distDocsDir, { recursive: true, force: true });
 fs.mkdirSync(distDocsDir, { recursive: true });
 
-for (const shared of ['_astro', 'favicon.svg', 'search-index.json']) {
+for (const shared of ['_astro', 'favicon.svg', 'favicon.ico', 'apple-touch-icon.png', 'dewdrop.svg', 'dewdrop-192.png', 'dewdrop-512.png', 'search-index.json']) {
   const src = path.join(distDir, shared);
   if (fs.existsSync(src)) {
     fs.cpSync(src, path.join(distDocsDir, shared), { recursive: true });
