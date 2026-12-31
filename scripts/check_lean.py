@@ -94,6 +94,9 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_a_scoping_pos.lean", 0),
     ("fixtures/lean/wave_a_struct_where_pos.lean", 0),
     ("fixtures/lean/wave_a_decls_modifiers_pos.lean", 0),
+    ("fixtures/lean/wave_b_arrows_universes.lean", 0),
+    ("fixtures/lean/wave_b_type_forms.lean", 0),
+    ("fixtures/lean/wave_b_typeclasses.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -161,6 +164,9 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave_a_neg_struct_where_bad_field.lean", 4),
     ("fixtures/lean/wave_a_neg_scoped_open_leak.lean", 4),
     ("fixtures/lean/wave_a_neg_scoped_var_leak.lean", 4),
+    ("fixtures/lean/wave_b_neg_bad_arrow.lean", 4),
+    ("fixtures/lean/wave_b_neg_bad_sigma.lean", 4),
+    ("fixtures/lean/wave_b_neg_bad_proj.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
