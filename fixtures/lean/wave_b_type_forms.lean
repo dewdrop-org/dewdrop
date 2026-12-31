@@ -26,7 +26,7 @@ structure ReaderT (ρ : Type) (m : Type) where
 structure StateT (σ : Type) (m : Type) where
   st : UInt64
 
-abbrev StackM := ReaderT UInt64 <| StateT UInt64 IO
+abbrev StackM := ReaderT UInt64 <| StateT UInt64 (IO Unit)
 abbrev PipeList := List <| Option <| UInt64
 abbrev PipeProd := Prod UInt64 <| Bool × UInt64
 
