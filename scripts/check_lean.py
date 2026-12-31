@@ -105,6 +105,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_c_ctors_do_destr.lean", 0),
     ("fixtures/lean/wave_c_stdlib_strings_proofs.lean", 0),
     ("fixtures/lean/wave_integration_traps.lean", 0),
+    ("fixtures/lean/wave_proof_reclaim_notations.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -193,6 +194,7 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave_e_neg_native_decide.lean", 4),
     ("fixtures/lean/wave_e_neg_generalize.lean", 4),
     ("fixtures/lean/wave_e_neg_interval_unbounded.lean", 4),
+    ("fixtures/lean/wave_neg_bad_ind_univ.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
