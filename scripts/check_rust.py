@@ -548,6 +548,38 @@ def verify_cargo_root_crate_test_scoping(dew_cli: str, compiler: str, tmp: Path)
     )
 
 
+def verify_rust_issue_276_env_and_debug(compiler: str, dewlink: str, tmp: Path):
+    inputs = ["stdlib/rust_rt.dew", "fixtures/rust/rust_issue_276.rs"]
+    link_env = os.environ.copy()
+    link_env["DEW_ROOT"] = str(ROOT)
+    for opt in ("debug", "release"):
+        obj = tmp / f"rust_issue_276_{opt}.o"
+        exe = tmp / f"rust_issue_276_{opt}"
+        with open(obj, "wb") as f:
+            res = subprocess.run(
+                [compiler, "--verify-ir", f"--opt={opt}", "--target", "x86_64", "--os", "linux", *inputs],
+                cwd=ROOT,
+                stdout=f,
+                stderr=subprocess.PIPE,
+                timeout=45,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(f"rust_issue_276 --opt={opt} compile failed: {res.stderr.decode(errors='replace')}")
+        run(
+            [dewlink, "--target", "x86_64", "--os", "linux", "--compiler", compiler, str(obj), "-o", str(exe)],
+            env=link_env,
+        )
+        run_env = os.environ.copy()
+        run_env["DEW_ISSUE_276_SET"] = "9"
+        run_env["DEW_ISSUE_276_EMPTY"] = ""
+        run_env.pop("DEW_ISSUE_276_DEFINITELY_UNSET", None)
+        out = run([str(exe)], env=run_env, timeout=15).stdout
+        for needle in ("env_unset_ok=1", "env_var_ok=9", "env_var_os_ok=9", "env_empty_ok=0"):
+            if needle not in out:
+                raise RuntimeError(f"rust_issue_276 --opt={opt} missing `{needle}` in stdout:\n{out}")
+    print("  [ok] rust_issue_276 (--opt=debug + --opt=release + std::env::var/var_os native env check)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -568,6 +600,7 @@ def main() -> int:
         ("rust_wave7_cfg_nll_borrow", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_cfg_nll_borrow.rs"]),
         ("rust_wave7_lowering_types", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_lowering_types.rs"]),
         ("rust_wave7_stdlib_methods_cfg", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_stdlib_methods_cfg.rs"]),
+        ("rust_issue_276", ["stdlib/rust_rt.dew", "fixtures/rust/rust_issue_276.rs"]),
         (
             "interop_6lang_repr_rust",
             [
@@ -596,6 +629,7 @@ def main() -> int:
         "fixtures/rust/neg_cfg_branch_move_join.rs",
         "fixtures/rust/neg_cfg_loop_loan_escape.rs",
         "fixtures/rust/neg_reborrow_conflict.rs",
+        "fixtures/rust/neg_no_partial_ord.rs",
     ]
 
     trap_fixtures = [
@@ -611,6 +645,7 @@ def main() -> int:
         tmp = Path(td)
         for name, inputs in fixtures:
             verify_rust_fixture(args.compiler, args.dewlink, name, inputs, tmp)
+        verify_rust_issue_276_env_and_debug(args.compiler, args.dewlink, tmp)
         verify_rust_unit_tests(args.compiler, args.dewlink, tmp)
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
         verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
