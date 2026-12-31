@@ -3975,10 +3975,12 @@ fast_entry dh_source_scan_token
     jne .Lslow_dh_source_scan_token
     jmp .Ltok_done
 .Ltok_ident_check:
-    /* Reject b", b', and w" prefixed literals */
+    /* Reject b", b', w", and f" prefixed literals */
     cmp $98, %eax
     je .Ltok_b
     cmp $119, %eax
+    je .Ltok_bw
+    cmp $102, %eax
     jne .Ltok_ident
 .Ltok_bw:
     cmp %r9d, %edi

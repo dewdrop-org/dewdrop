@@ -115,6 +115,56 @@ def strip_comments_and_literals(text: str) -> str:
                 i += 1
             out.append(" ")
             continue
+        # Template string literal f"..." — strip literal text, preserve {expr} tokens
+        if c == "f" and i + 1 < n and text[i + 1] == '"':
+            i += 2
+            out.append(" 0 ")
+            bdepth = 0
+            while i < n:
+                fc = text[i]
+                if bdepth == 0:
+                    if fc == '"':
+                        i += 1
+                        break
+                    if fc in ("\n", "\r"):
+                        break
+                    if fc == "\\" and i + 1 < n:
+                        i += 2
+                    elif fc == "{":
+                        if i + 1 < n and text[i + 1] == "{":
+                            i += 2
+                        else:
+                            bdepth = 1
+                            i += 1
+                            out.append(" ")
+                    elif fc == "}" and i + 1 < n and text[i + 1] == "}":
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    if fc == "{":
+                        bdepth += 1
+                        out.append(fc)
+                        i += 1
+                    elif fc == "}":
+                        bdepth -= 1
+                        if bdepth > 0:
+                            out.append(fc)
+                        else:
+                            out.append(" ")
+                        i += 1
+                    elif fc in ('"', "'"):
+                        q = fc
+                        i += 1
+                        while i < n and text[i] != q:
+                            i += 2 if (text[i] == "\\" and i + 1 < n) else 1
+                        if i < n:
+                            i += 1
+                        out.append(" 0 ")
+                    else:
+                        out.append(fc)
+                        i += 1
+            continue
         # Prefixed string literal w"..." (UTF-16LE) or b"..." (bytes)
         if c in ("w", "b") and i + 1 < n and text[i + 1] == '"':
             i += 2

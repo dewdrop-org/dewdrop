@@ -1,0 +1,1148 @@
+// Direct-to-SSA lowering for `f"..."` template string literals, `#impl(fmt)`,
+// `Fmt::fmt`, `f.write` / `f.write_debug` / `f.write_pretty`, and compiler-synthesized
+// structural debug formatting (`:?` compact and `:!` pretty).
+
+const FMT_MODE_DISPLAY: U32 = 0u32
+const FMT_MODE_DEBUG: U32 = 1u32
+const FMT_MODE_PRETTY: U32 = 2u32
+const FMT_MODE_INHERIT: U32 = 3u32
+
+const FMT_FLAG_DEBUG: U32 = 1u32
+const FMT_FLAG_PRETTY: U32 = 2u32
+
+const FMT_BYTE_ARRAY_TY: U32 = 70u32 // 64 + TY_U8 (`Array<U8>`)
+const FMT_BYTE_VIEW_TY: U32 = 102u32 // 96 + TY_U8 (`&Array<U8>`)
+
+// Intern a compile-time Dew `String` into the module rodata pool as a `TY_STRING` node.
+local fn fmt_str_lit_node(tape: &InstructionTape, module: Words, caller: U32, text: String) -> U32 {
+    let start = module.length;
+    let n = text.len;
+    var count = 0u32;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        count = append_blob_byte(module, count, u32_from_u8(text[i]));
+        i = i + 1u32;
+    }
+    let entry = blob_literal_entry(module, caller, start, count, count, false);
+    value_node(tape, OP_BYTES_LITERAL, entry, 0u32, TY_STRING)
+}
+
+// Intern a raw source identifier slice `[first, stop)` into rodata as a `TY_STRING` node.
+local fn fmt_source_name_lit_node(tape: &InstructionTape, module: Words, caller: U32, first: U32, stop: U32) -> U32 {
+    let start = module.length;
+    var count = 0u32;
+    if first < stop {
+        var p = first;
+        while p < stop {
+            invariant p <= stop
+            decreases stop - p
+            count = append_blob_byte(module, count, source_byte(p));
+            p = p + 1u32;
+        }
+    }
+    let entry = blob_literal_entry(module, caller, start, count, count, false);
+    value_node(tape, OP_BYTES_LITERAL, entry, 0u32, TY_STRING)
+}
+
+// Emit a direct call to `callee` with logical arguments `args`, handling `StrView`
+// span parameters (2 `OP_ARG_LINK` words) and normal scalar/aggregate parameters.
+local fn fmt_emit_call(tape: &InstructionTape, module: Words, caller: U32, callee: U32, args: Words) -> U32 {
+    if callee == 0u32 { return 1u32; }
+    mark_decl_used(module, callee);
+    record_invoke(module, caller, callee);
+    let span_mask = fn_span_param_mask(module, callee);
+    var first = 0u32;
+    var last = 0u32;
+    var slot = 0u32;
+    var i = 0u32;
+    let argc = args.length;
+    while i < argc {
+        invariant i <= argc
+        decreases argc - i
+        let av = args[i];
+        let is_span = (span_mask & (1u32 << slot)) != 0u32;
+        if is_span {
+            let p_link = value_node(tape, OP_ARG_LINK, span_ptr(tape, av), 0u32, 0u32);
+            let l_link = value_node(tape, OP_ARG_LINK, span_len(tape, av), 0u32, 0u32);
+            (&tape.items[p_link]).prop_2 = l_link;
+            if first == 0u32 { first = p_link; }
+            else { (&tape.items[last]).prop_2 = p_link; }
+            last = l_link;
+            slot = slot + 2u32;
+        } else {
+            let item = value_node(tape, OP_ARG_LINK, av, 0u32, 0u32);
+            if first == 0u32 { first = item; }
+            else { (&tape.items[last]).prop_2 = item; }
+            last = item;
+            slot = slot + 1u32;
+        }
+        i = i + 1u32;
+    }
+    let call_res = lower_call(tape, module, u32_pair(caller, callee), u32_pair(first, last), u32_pair(0u32, 0u32));
+    if u32_high(call_res) == U32_MAX { return 0u32; }
+    u32_low(call_res)
+}
+
+local fn fmt_call_method(tape: &InstructionTape, module: Words, caller: U32, method_name: String, args: Words) -> U32 {
+    let callee = find_ns_fn_str_str(module, "Fmt", method_name);
+    if callee == 0u32 {
+        prove callee == 0u32;
+        return 1u32;
+    }
+    fmt_emit_call(tape, module, caller, callee, args)
+}
+
+local fn fmt_write_const_str(tape: &InstructionTape, module: Words, caller: U32, f_ref: U32, text: String) -> Unit {
+    let n = text.len;
+    if n == 0u32 { return; }
+    prove n >= 1u32;
+    if n == 1u32 {
+        let b = constant_node(tape, TY_U8, u64_from_u32(u32_from_u8(text[0u32])));
+        let args: Array<U32> = [f_ref, b];
+        let _ = fmt_call_method(tape, module, caller, "write_byte", &args);
+        return;
+    }
+    let lit = fmt_str_lit_node(tape, module, caller, text);
+    let sv = coerce_to_str_view(tape, module, caller, lit);
+    let args: Array<U32> = [f_ref, sv];
+    let _ = fmt_call_method(tape, module, caller, "write_str", &args);
+}
+
+local fn fmt_write_source_name(tape: &InstructionTape, module: Words, ctx: U64, name_span: U64) -> Unit {
+    let caller = u32_low(ctx);
+    let f_ref = u32_high(ctx);
+    let first = u32_low(name_span);
+    let stop = u32_high(name_span);
+    if stop <= first { return; }
+    prove stop > first;
+    let lit = fmt_source_name_lit_node(tape, module, caller, first, stop);
+    let sv = coerce_to_str_view(tape, module, caller, lit);
+    let args: Array<U32> = [f_ref, sv];
+    let _ = fmt_call_method(tape, module, caller, "write_str", &args);
+}
+
+// Read a field (at word offset `slot`, type `fty`) from an aggregate value or `&Aggregate` borrow.
+local fn fmt_read_agg_field(
+    tape: &InstructionTape,
+    module: Words,
+    owner_slot: U64,
+    fty: U32
+) -> U32 {
+    let owner = u32_low(owner_slot);
+    let slot = u32_high(owner_slot);
+    let eff = repr_type(module, fty);
+    let stor = aggregate_storage(tape, owner);
+    let root = u32_low(stor);
+    let base_off = u32_high(stor);
+    let is_ref = root >= TAPE_FIRST_NODE && root < tape.len() && nominal_ref((&tape.items[root]).item_type.raw());
+    if is_ref {
+        if (slot & 512u32) != 0u32 {
+            let box_v = ref_load_inline_words(module, tape, root, base_off + (slot & 511u32), fty);
+            return value_node(tape, 48u32, box_v, 0u32, fty);
+        }
+        if inline_aggregate(eff) {
+            return value_node(tape, 48u32, root, base_off + slot, fty);
+        }
+        let raw_v = ref_load_inline_words(module, tape, root, base_off + slot, eff);
+        return if eff != fty { rebrand_value(tape, raw_v, fty) } else { raw_v };
+    }
+    let woff = slot & 511u32;
+    prove woff <= 511u32;
+    if (slot & 512u32) != 0u32 {
+        return read_inline_member(module, tape, owner, woff, fty, OP_OBJECT_LOAD);
+    }
+    let raw_v = read_inline_member(module, tape, owner, woff, eff, OP_OBJECT_LOAD);
+    if eff != fty { rebrand_value(tape, raw_v, fty) } else { raw_v }
+}
+
+local fn fmt_elem_words(module: Words, ty: U32) -> U32 {
+    let eff = repr_type(module, ty);
+    if eff == TY_STR_VIEW {
+        prove eff == TY_STR_VIEW;
+        return span_words(module);
+    }
+    if inline_aggregate(eff) { return aggregate_words(module, eff); }
+    if elem_is_wide(module, eff) { 2u32 } else { 1u32 }
+}
+
+// Widen any integer SSA node to `TY_U64` (unsigned) or `TY_I64` (signed).
+local fn fmt_widen_int(tape: &InstructionTape, val: U32, src_ty: U32, want_signed: Bool) -> U32 {
+    let dst_ty = if want_signed { TY_I64 } else { TY_U64 };
+    prove dst_ty == TY_I64 || dst_ty == TY_U64;
+    if src_ty == dst_ty { return val; }
+    if is_wide(src_ty) {
+        return value_node(tape, OP_U32_FROM_U8, val, 0u32, dst_ty);
+    }
+    value_node(tape, if want_signed { OP_I64_EXTEND_I32_S } else { OP_I64_EXTEND_I32_U }, val, 0u32, dst_ty)
+}
+
+// Emit structural formatting for a single enum variant's fields (unit, tuple, or named).
+local recursive fn fmt_emit_enum_variant(
+    tape: &InstructionTape,
+    module: Words,
+    ctx: U64,
+    owner_md: U64,
+    fam_var: U64,
+    loc_span: U64
+) -> Bool {
+    let caller = u32_low(ctx);
+    let f_ref = u32_high(ctx);
+    let owner = u32_low(owner_md);
+    let md = u32_high(owner_md);
+    let mode = md & 255u32;
+    let depth = md >> 8u32;
+    let fam = u32_low(fam_var);
+    let variant = u32_high(fam_var);
+    let pretty = mode == FMT_MODE_PRETTY;
+    let mlen = module.length;
+    fmt_write_source_name(tape, module, ctx, u32_pair(module[fam], module[fam + MOD_FN_NAME_END]));
+    fmt_write_const_str(tape, module, caller, f_ref, "::");
+    fmt_write_source_name(tape, module, ctx, u32_pair(module[variant], module[variant + 1u32]));
+    let form = module[variant + VARIANT_FORM];
+    let fc = module[variant + VARIANT_FIELD_COUNT];
+    if form == 0u32 || fc == 0u32 {
+        if form == 2u32 { fmt_write_const_str(tape, module, caller, f_ref, " {}"); }
+        return true;
+    }
+    let vbase = variant + 6u32;
+    let next_md = mode | ((depth + 1u32) << 8u32);
+    if form == 1u32 {
+        if pretty {
+            fmt_write_const_str(tape, module, caller, f_ref, "(\n");
+            let inc_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+        } else {
+            fmt_write_const_str(tape, module, caller, f_ref, "(");
+        }
+        var fi = 0u32;
+        while fi < fc {
+            invariant fi <= fc
+            decreases fc - fi
+            if vbase >= mlen || (mlen - vbase) / 4u32 <= fi { break; }
+            let foff = vbase + fi * 4u32;
+            let fty = module[foff + 2u32];
+            let fslot = module[foff + 3u32];
+            if pretty {
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            } else if fi > 0u32 {
+                fmt_write_const_str(tape, module, caller, f_ref, ", ");
+            }
+            let fv = fmt_read_agg_field(tape, module, u32_pair(owner, fslot), fty);
+            if !fmt_emit_value(tape, module, ctx, u32_pair(fv, next_md), loc_span) {
+                return false;
+            }
+            if pretty { fmt_write_const_str(tape, module, caller, f_ref, ",\n"); }
+            fi = fi + 1u32;
+        }
+        if pretty {
+            let dec_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        }
+        fmt_write_const_str(tape, module, caller, f_ref, ")");
+        return true;
+    }
+    // form == 2u32: named-field variant
+    if pretty {
+        fmt_write_const_str(tape, module, caller, f_ref, " {\n");
+        let inc_a: Array<U32> = [f_ref];
+        let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+    } else {
+        fmt_write_const_str(tape, module, caller, f_ref, " { ");
+    }
+    var fi = 0u32;
+    while fi < fc {
+        invariant fi <= fc
+        decreases fc - fi
+        if vbase >= mlen || (mlen - vbase) / 4u32 <= fi { break; }
+        let foff = vbase + fi * 4u32;
+        let a = module[foff];
+        let b = module[foff + 1u32];
+        let nf = if a > b { b } else { a };
+        let ns = if a > b { a } else { b };
+        let fty = module[foff + 2u32];
+        let fslot = module[foff + 3u32];
+        if pretty {
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        } else if fi > 0u32 {
+            fmt_write_const_str(tape, module, caller, f_ref, ", ");
+        }
+        fmt_write_source_name(tape, module, ctx, u32_pair(nf, ns));
+        fmt_write_const_str(tape, module, caller, f_ref, ": ");
+        let fv = fmt_read_agg_field(tape, module, u32_pair(owner, fslot), fty);
+        if !fmt_emit_value(tape, module, ctx, u32_pair(fv, next_md), loc_span) {
+            return false;
+        }
+        if pretty { fmt_write_const_str(tape, module, caller, f_ref, ",\n"); }
+        fi = fi + 1u32;
+    }
+    if pretty {
+        let dec_a: Array<U32> = [f_ref];
+        let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+        let ind_a: Array<U32> = [f_ref];
+        let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        fmt_write_const_str(tape, module, caller, f_ref, "}");
+    } else {
+        fmt_write_const_str(tape, module, caller, f_ref, " }");
+    }
+    true
+}
+
+// Core formatting dispatcher shared by `f"..."`, `f.write`, `f.write_debug`,
+// `f.write_pretty`, and `Fmt::fmt`. Returns `false` if the type cannot be formatted
+// in `mode` (caller reports `DIAG_IMPL_UNSATISFIED`).
+recursive fn fmt_emit_value(
+    tape: &InstructionTape,
+    module: Words,
+    ctx: U64,
+    val_md: U64,
+    loc_span: U64
+) -> Bool {
+    let caller = u32_low(ctx);
+    let f_ref = u32_high(ctx);
+    let val = u32_low(val_md);
+    let md = u32_high(val_md);
+    let mode = md & 255u32;
+    let depth = md >> 8u32;
+    if depth >= 16u32 { return false; }
+    if val == 0u32 { return false; }
+    if val == 1u32 {
+        fmt_write_const_str(tape, module, caller, f_ref, "()");
+        return true;
+    }
+    let next_md = mode | ((depth + 1u32) << 8u32);
+    let val_ty = (&tape.items[val]).item_type.raw();
+    let base_ty = impl_unwrap_ref(val_ty);
+
+    // 1. Explicit `#impl(fmt)` always takes priority (handles both Display and custom Debug/Pretty!).
+    let impl_fn = find_impl_fn(module, IMPL_CLASS_FMT, base_ty);
+    if impl_fn != 0u32 {
+        var old_flags = 0u32;
+        if mode != FMT_MODE_INHERIT {
+            let tgt_fl = if mode == FMT_MODE_PRETTY { FMT_FLAG_DEBUG | FMT_FLAG_PRETTY }
+                else if mode == FMT_MODE_DEBUG { FMT_FLAG_DEBUG }
+                else { 0u32 };
+            let sw_args: Array<U32> = [f_ref, constant_node(tape, TY_U32, u64_from_u32(tgt_fl))];
+            old_flags = fmt_call_method(tape, module, caller, "__swap_flags", &sw_args);
+        }
+        let expected0 = parameter_type(module, impl_fn, 0u32);
+        var arg0 = val;
+        if val_ty != expected0 {
+            arg0 = coerce_method_receiver(tape, module, caller, val, expected0);
+            if arg0 == 0u32 { return false; }
+        }
+        let cargs: Array<U32> = [arg0, f_ref];
+        let _ = fmt_emit_call(tape, module, caller, impl_fn, &cargs);
+        if mode != FMT_MODE_INHERIT {
+            let rs_args: Array<U32> = [f_ref, old_flags];
+            let _ = fmt_call_method(tape, module, caller, "__swap_flags", &rs_args);
+        }
+        return true;
+    }
+
+    // 2. Built-in text / byte-sequence types (`String`, `StrView`, `[U8; N]`, `Array<U8>`, `&Array<U8>`).
+    if base_ty == TY_STRING || base_ty == TY_STR_VIEW || fixed_bytes(base_ty) ||
+        (owned_array(base_ty) && array_element(base_ty) == TY_U8) {
+        let sv = coerce_to_str_view(tape, module, caller, val);
+        let args: Array<U32> = [f_ref, sv];
+        if mode == FMT_MODE_DISPLAY {
+            let _ = fmt_call_method(tape, module, caller, "write_str", &args);
+        } else if mode == FMT_MODE_DEBUG || mode == FMT_MODE_PRETTY {
+            let _ = fmt_call_method(tape, module, caller, "write_escaped", &args);
+        } else {
+            let _ = fmt_call_method(tape, module, caller, "__write_str_auto", &args);
+        }
+        return true;
+    }
+
+    // 3. Built-in scalar types (`Unit`, `Bool`, integers, floats).
+    if base_ty == TY_UNIT {
+        fmt_write_const_str(tape, module, caller, f_ref, "()");
+        return true;
+    }
+    if base_ty == TY_BOOL {
+        let dv = if element_reference(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+        let args: Array<U32> = [f_ref, dv];
+        let _ = fmt_call_method(tape, module, caller, "write_bool", &args);
+        return true;
+    }
+    if integer_type(base_ty) {
+        let dv = if element_reference(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+        if is_signed(base_ty) {
+            let wide = fmt_widen_int(tape, dv, base_ty, true);
+            let args: Array<U32> = [f_ref, wide];
+            let _ = fmt_call_method(tape, module, caller, "write_i64", &args);
+        } else {
+            let wide = fmt_widen_int(tape, dv, base_ty, false);
+            let args: Array<U32> = [f_ref, wide];
+            let _ = fmt_call_method(tape, module, caller, "write_u64", &args);
+        }
+        return true;
+    }
+    if base_ty == TY_F64 {
+        let dv = if element_reference(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+        let args: Array<U32> = [f_ref, dv];
+        let _ = fmt_call_method(tape, module, caller, "write_f64", &args);
+        return true;
+    }
+    if base_ty == TY_F32 {
+        let dv = if element_reference(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+        let args: Array<U32> = [f_ref, dv];
+        let _ = fmt_call_method(tape, module, caller, "write_f32", &args);
+        return true;
+    }
+
+    // 4. Auto-structural debug formatting ONLY for Debug (`:?`) and Pretty (`:!`).
+    if mode != FMT_MODE_DEBUG && mode != FMT_MODE_PRETTY {
+        return false;
+    }
+    let pretty = mode == FMT_MODE_PRETTY;
+
+    // 4a. Growable `Array<E>` (or `&Array<E>`) where `E != U8`
+    if owned_array(base_ty) {
+        let elem = array_element_in(module, base_ty);
+        if elem == 0u32 || elem == base_ty { return false; }
+        let len_v = emit_array_length(tape, module, val);
+        let zero_u = constant_node(tape, TY_U32, 0u64);
+        let one_u = constant_node(tape, TY_U32, 1u64);
+        let is_empty = value_node(tape, OP_I32_EQ, len_v, zero_u, TY_BOOL);
+        tape.header_add_flag(TAPE_FLAG_CONTROL);
+        let br_e = value_node(tape, OP_BRANCH, is_empty, 0u32, 0u32);
+        let empty_blk = begin_region(tape);
+        (&tape.items[br_e]).prop_2 = empty_blk;
+        fmt_write_const_str(tape, module, caller, f_ref, "[]");
+        let e_empty = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+
+        let non_empty_blk = begin_region(tape);
+        (&tape.items[br_e]).prop_6 = non_empty_blk;
+        if pretty {
+            fmt_write_const_str(tape, module, caller, f_ref, "[\n");
+            let inc_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+        } else {
+            fmt_write_const_str(tape, module, caller, f_ref, "[");
+        }
+        let saved_scope = tape.scope;
+        let idx_b = bind_scalar(tape, module, 0u32, 0u32, zero_u);
+        (&tape.items[idx_b]).prop_6 = 1u32;
+        tape.header_add_flag(TAPE_FLAG_HAS_LOOP);
+        let state = snapshot_mutables(tape);
+        let entry = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let header = begin_region(tape);
+        (&tape.items[entry]).prop_2 = header;
+        let _ = loop_header_phis(tape, module, state, entry, header);
+        let lctx = value_node(tape, OP_LOOP_CONTEXT, header, state, 0u32);
+        (&tape.items[lctx]).prop_4 = tape.loop_ctx.raw();
+        let cur_i = (&tape.items[idx_b]).prop_3;
+        let has_more = value_node(tape, OP_I32_LT_U, cur_i, len_v, TY_BOOL);
+        let br_l = value_node(tape, OP_BRANCH, has_more, 0u32, 0u32);
+        (&tape.items[br_l]).prop_6 = begin_region(tape);
+        let _ = loop_edge(tape, lctx, false);
+        (&tape.items[br_l]).prop_2 = begin_region(tape);
+        tape.loop_ctx = LoopCtxId::LoopCtxId(lctx);
+        if pretty {
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        } else {
+            let need_sep = value_node(tape, OP_I32_GT_U, cur_i, zero_u, TY_BOOL);
+            let br_s = value_node(tape, OP_BRANCH, need_sep, 0u32, 0u32);
+            let sep_yes = begin_region(tape);
+            (&tape.items[br_s]).prop_2 = sep_yes;
+            fmt_write_const_str(tape, module, caller, f_ref, ", ");
+            let es_y = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let sep_no = begin_region(tape);
+            (&tape.items[br_s]).prop_6 = sep_no;
+            let es_n = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let sep_join = begin_region(tape);
+            (&tape.items[es_y]).prop_2 = sep_join;
+            (&tape.items[es_n]).prop_2 = sep_join;
+        }
+        let ev = emit_array_get_into(tape, module, caller, val, cur_i, 0u32);
+        if !fmt_emit_value(tape, module, ctx, u32_pair(ev, next_md), loc_span) {
+            return false;
+        }
+        if pretty { fmt_write_const_str(tape, module, caller, f_ref, ",\n"); }
+        let next_i = value_node(tape, OP_I32_ADD, cur_i, one_u, TY_U32);
+        write_mutable(tape, module, idx_b, next_i);
+        let _ = loop_edge(tape, lctx, true);
+        let _ = loop_done(tape, lctx);
+        tape.scope = saved_scope;
+        if pretty {
+            let dec_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        }
+        fmt_write_const_str(tape, module, caller, f_ref, "]");
+        let e_non = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+        let join_e = begin_region(tape);
+        (&tape.items[e_empty]).prop_2 = join_e;
+        (&tape.items[e_non]).prop_2 = join_e;
+        return true;
+    }
+
+    // 4b. Inline fixed array `[E; N]`
+    if inline_array_type(base_ty) {
+        let elem = inline_array_elem(module, base_ty);
+        let count = inline_array_len(module, base_ty);
+        if elem == 0u32 || elem == base_ty { return false; }
+        if count == 0u32 {
+            fmt_write_const_str(tape, module, caller, f_ref, "[]");
+            return true;
+        }
+        if !nominal_ref(val_ty) { let _ = materialize_local(tape, val, module, caller); }
+        let ew = fmt_elem_words(module, elem);
+        if pretty {
+            fmt_write_const_str(tape, module, caller, f_ref, "[\n");
+            let inc_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+        } else {
+            fmt_write_const_str(tape, module, caller, f_ref, "[");
+        }
+        var ai = 0u32;
+        while ai < count {
+            invariant ai <= count
+            decreases count - ai
+            if pretty {
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            } else if ai > 0u32 {
+                fmt_write_const_str(tape, module, caller, f_ref, ", ");
+            }
+            let ev = fmt_read_agg_field(tape, module, u32_pair(val, ai * ew), elem);
+            if !fmt_emit_value(tape, module, ctx, u32_pair(ev, next_md), loc_span) {
+                return false;
+            }
+            if pretty { fmt_write_const_str(tape, module, caller, f_ref, ",\n"); }
+            ai = ai + 1u32;
+        }
+        if pretty {
+            let dec_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        }
+        fmt_write_const_str(tape, module, caller, f_ref, "]");
+        return true;
+    }
+
+    // 4c. Tuple `(T0, T1, ...)`
+    if tuple_type(base_ty) {
+        let cnt = tuple_count(module, base_ty);
+        if !nominal_ref(val_ty) { let _ = materialize_local(tape, val, module, caller); }
+        if pretty {
+            fmt_write_const_str(tape, module, caller, f_ref, "(\n");
+            let inc_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+        } else {
+            fmt_write_const_str(tape, module, caller, f_ref, "(");
+        }
+        var slot = 0u32;
+        var ti = 0u32;
+        while ti < cnt {
+            invariant ti <= cnt
+            decreases cnt - ti
+            let ety = tuple_element(module, base_ty, ti);
+            if pretty {
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            } else if ti > 0u32 {
+                fmt_write_const_str(tape, module, caller, f_ref, ", ");
+            }
+            let fv = tuple_field(module, tape, val, 0u32, slot, ety);
+            if !fmt_emit_value(tape, module, ctx, u32_pair(fv, next_md), loc_span) {
+                return false;
+            }
+            if pretty { fmt_write_const_str(tape, module, caller, f_ref, ",\n"); }
+            let ew = fmt_elem_words(module, ety);
+            if ew <= U32_MAX - slot { slot = slot + ew; }
+            ti = ti + 1u32;
+        }
+        if pretty {
+            let dec_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+        }
+        fmt_write_const_str(tape, module, caller, f_ref, ")");
+        return true;
+    }
+
+    // 4d. Nominal structs and enums (respecting `opaque` encapsulation!).
+    if !nominal_type(base_ty) { return false; }
+    let shape = base_ty - TY_NOMINAL_BASE;
+    let mlen = module.length;
+    if mlen < MOD_FN_STRIDE || shape > mlen - MOD_FN_STRIDE || module[shape + MOD_FN_STATE] < 2u32 {
+        return false;
+    }
+    if !opaque_constructible(module, shape, u32_low(loc_span)) {
+        return false;
+    }
+    let fam = type_family(module, shape);
+    let kind = module[shape + MOD_FN_KIND];
+
+    if kind == MOD_KIND_STRUCT {
+        if !nominal_ref(val_ty) && inline_aggregate(repr_type(module, base_ty)) {
+            let _ = materialize_local(tape, val, module, caller);
+        }
+        fmt_write_source_name(tape, module, ctx, u32_pair(module[fam], module[fam + MOD_FN_NAME_END]));
+        let count = module[shape + MOD_FN_ARITY];
+        if count == 0u32 {
+            fmt_write_const_str(tape, module, caller, f_ref, " {}");
+            return true;
+        }
+        let base = module[shape + MOD_FN_CALLS_HEAD];
+        if pretty {
+            fmt_write_const_str(tape, module, caller, f_ref, " {\n");
+            let inc_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+        } else {
+            fmt_write_const_str(tape, module, caller, f_ref, " { ");
+        }
+        var fi = 0u32;
+        while fi < count {
+            invariant fi <= count
+            decreases count - fi
+            if base >= mlen || (mlen - base) / 4u32 <= fi { break; }
+            let foff = base + fi * 4u32;
+            let a = module[foff];
+            let b = module[foff + 1u32];
+            let nf = if a > b { b } else { a };
+            let ns = if a > b { a } else { b };
+            let fty = module[foff + 2u32];
+            let fslot = module[foff + 3u32];
+            if pretty {
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            } else if fi > 0u32 {
+                fmt_write_const_str(tape, module, caller, f_ref, ", ");
+            }
+            fmt_write_source_name(tape, module, ctx, u32_pair(nf, ns));
+            fmt_write_const_str(tape, module, caller, f_ref, ": ");
+            let fv = fmt_read_agg_field(tape, module, u32_pair(val, fslot), fty);
+            if !fmt_emit_value(tape, module, ctx, u32_pair(fv, next_md), loc_span) {
+                return false;
+            }
+            if pretty { fmt_write_const_str(tape, module, caller, f_ref, ",\n"); }
+            fi = fi + 1u32;
+        }
+        if pretty {
+            let dec_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+            let ind_a: Array<U32> = [f_ref];
+            let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            fmt_write_const_str(tape, module, caller, f_ref, "}");
+        } else {
+            fmt_write_const_str(tape, module, caller, f_ref, " }");
+        }
+        return true;
+    }
+
+    if kind == MOD_KIND_ENUM {
+        // Thin single-value newtype enum (`enum Id { Id(U64) }`)
+        if is_single_value_enum(module, shape) {
+            let inner = newtype_inner(module, base_ty);
+            if inner == 0u32 { return false; }
+            let variant = module[shape + MOD_FN_CALLS_HEAD];
+            let dv = if nominal_ref(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+            let inner_v = rebrand_value(tape, dv, inner);
+            fmt_write_source_name(tape, module, ctx, u32_pair(module[fam], module[fam + MOD_FN_NAME_END]));
+            fmt_write_const_str(tape, module, caller, f_ref, "::");
+            fmt_write_source_name(tape, module, ctx, u32_pair(module[variant], module[variant + 1u32]));
+            if pretty {
+                fmt_write_const_str(tape, module, caller, f_ref, "(\n");
+                let inc_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            } else {
+                fmt_write_const_str(tape, module, caller, f_ref, "(");
+            }
+            if !fmt_emit_value(tape, module, ctx, u32_pair(inner_v, next_md), loc_span) {
+                return false;
+            }
+            if pretty {
+                fmt_write_const_str(tape, module, caller, f_ref, ",\n");
+                let dec_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            }
+            fmt_write_const_str(tape, module, caller, f_ref, ")");
+            return true;
+        }
+        // Unit-only enum (scalar tag value)
+        if shape_is_unit_enum(module, shape) {
+            let dv = if nominal_ref(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+            let tag_v = rebrand_value(tape, dv, TY_U32);
+            var v = module[shape + MOD_FN_CALLS_HEAD];
+            var rem = module[shape + MOD_FN_ARITY];
+            var steps = 0u32;
+            while rem > 0u32 && v != 0u32 && mlen >= 6u32 && v <= mlen - 6u32 && steps < 512u32 {
+                invariant steps <= 512u32
+                decreases 512u32 - steps
+                steps = steps + 1u32;
+                let vtag = module[v + 5u32];
+                let cmp = value_node(tape, OP_I32_EQ, tag_v, constant_node(tape, TY_U32, u64_from_u32(vtag)), TY_BOOL);
+                tape.header_add_flag(TAPE_FLAG_CONTROL);
+                let br = value_node(tape, OP_BRANCH, cmp, 0u32, 0u32);
+                let yes_b = begin_region(tape);
+                (&tape.items[br]).prop_2 = yes_b;
+                fmt_write_source_name(tape, module, ctx, u32_pair(module[fam], module[fam + MOD_FN_NAME_END]));
+                fmt_write_const_str(tape, module, caller, f_ref, "::");
+                fmt_write_source_name(tape, module, ctx, u32_pair(module[v], module[v + 1u32]));
+                let e_y = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                let no_b = begin_region(tape);
+                (&tape.items[br]).prop_6 = no_b;
+                let e_n = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+                let join_b = begin_region(tape);
+                (&tape.items[e_y]).prop_2 = join_b;
+                (&tape.items[e_n]).prop_2 = join_b;
+                v = module[v + 4u32];
+                rem = rem - 1u32;
+            }
+            return true;
+        }
+        // Zero-niche enum (e.g. `Option<NonZero>` or `Option<String>` represented as single word where 0 = unit variant)
+        if shape_is_niche_zero(module, shape) {
+            let inner = newtype_inner(module, base_ty);
+            if inner == 0u32 { return false; }
+            let dv = if nominal_ref(val_ty) { coerce_method_receiver(tape, module, caller, val, base_ty) } else { val };
+            let eff_in = repr_type(module, inner);
+            let wide_n = elem_is_wide(module, eff_in);
+            let raw_ty = if wide_n { TY_U64 } else { TY_U32 };
+            let raw_v = rebrand_value(tape, dv, raw_ty);
+            let is_zero = value_node(tape, if wide_n { OP_I64_EQ } else { OP_I32_EQ }, raw_v, constant_node(tape, raw_ty, 0u64), TY_BOOL);
+            var v_unit = 0u32;
+            var v_pay = 0u32;
+            var v = module[shape + MOD_FN_CALLS_HEAD];
+            var rem = module[shape + MOD_FN_ARITY];
+            while rem > 0u32 && v != 0u32 && mlen >= 6u32 && v <= mlen - 6u32 {
+                if module[v + VARIANT_FORM] == 0u32 { v_unit = v; } else { v_pay = v; }
+                v = module[v + 4u32];
+                rem = rem - 1u32;
+            }
+            if v_unit == 0u32 || v_pay == 0u32 { return false; }
+            tape.header_add_flag(TAPE_FLAG_CONTROL);
+            let br = value_node(tape, OP_BRANCH, is_zero, 0u32, 0u32);
+            let z_blk = begin_region(tape);
+            (&tape.items[br]).prop_2 = z_blk;
+            fmt_write_source_name(tape, module, ctx, u32_pair(module[fam], module[fam + MOD_FN_NAME_END]));
+            fmt_write_const_str(tape, module, caller, f_ref, "::");
+            fmt_write_source_name(tape, module, ctx, u32_pair(module[v_unit], module[v_unit + 1u32]));
+            let e_z = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+
+            let nz_blk = begin_region(tape);
+            (&tape.items[br]).prop_6 = nz_blk;
+            fmt_write_source_name(tape, module, ctx, u32_pair(module[fam], module[fam + MOD_FN_NAME_END]));
+            fmt_write_const_str(tape, module, caller, f_ref, "::");
+            fmt_write_source_name(tape, module, ctx, u32_pair(module[v_pay], module[v_pay + 1u32]));
+            let inner_v = rebrand_value(tape, raw_v, inner);
+            if pretty {
+                fmt_write_const_str(tape, module, caller, f_ref, "(\n");
+                let inc_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "__inc_indent", &inc_a);
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            } else {
+                fmt_write_const_str(tape, module, caller, f_ref, "(");
+            }
+            if !fmt_emit_value(tape, module, ctx, u32_pair(inner_v, next_md), loc_span) {
+                return false;
+            }
+            if pretty {
+                fmt_write_const_str(tape, module, caller, f_ref, ",\n");
+                let dec_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "__dec_indent", &dec_a);
+                let ind_a: Array<U32> = [f_ref];
+                let _ = fmt_call_method(tape, module, caller, "write_indent", &ind_a);
+            }
+            fmt_write_const_str(tape, module, caller, f_ref, ")");
+            let e_nz = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let join_b = begin_region(tape);
+            (&tape.items[e_z]).prop_2 = join_b;
+            (&tape.items[e_nz]).prop_2 = join_b;
+            return true;
+        }
+        // General tagged-union enum
+        if !nominal_ref(val_ty) && inline_aggregate(repr_type(module, base_ty)) {
+            let _ = materialize_local(tape, val, module, caller);
+        }
+        let tag_v = fmt_read_agg_field(tape, module, u32_pair(val, 0u32), TY_U32);
+        var v = module[shape + MOD_FN_CALLS_HEAD];
+        var rem = module[shape + MOD_FN_ARITY];
+        var steps = 0u32;
+        while rem > 0u32 && v != 0u32 && mlen >= 6u32 && v <= mlen - 6u32 && steps < 512u32 {
+            invariant steps <= 512u32
+            decreases 512u32 - steps
+            steps = steps + 1u32;
+            let vtag = module[v + 5u32];
+            let cmp = value_node(tape, OP_I32_EQ, tag_v, constant_node(tape, TY_U32, u64_from_u32(vtag)), TY_BOOL);
+            tape.header_add_flag(TAPE_FLAG_CONTROL);
+            let br = value_node(tape, OP_BRANCH, cmp, 0u32, 0u32);
+            let yes_b = begin_region(tape);
+            (&tape.items[br]).prop_2 = yes_b;
+            if !fmt_emit_enum_variant(tape, module, ctx, u32_pair(val, md), u32_pair(fam, v), loc_span) {
+                return false;
+            }
+            let e_y = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let no_b = begin_region(tape);
+            (&tape.items[br]).prop_6 = no_b;
+            let e_n = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+            let join_b = begin_region(tape);
+            (&tape.items[e_y]).prop_2 = join_b;
+            (&tape.items[e_n]).prop_2 = join_b;
+            v = module[v + 4u32];
+            rem = rem - 1u32;
+        }
+        return true;
+    }
+
+    false
+}
+
+// Scan forward from the byte after `{` to the matching `}` inside an `f"..."` literal.
+// Returns the byte offset of the matching `}`, or `U32_MAX` if unclosed.
+local fn fmt_find_hole_close(start: U32, limit: U32) -> U32 {
+    if start >= limit { return U32_MAX; }
+    prove start < limit;
+    var p = start;
+    var depth = 1u32;
+    while p < limit {
+        let ch = source_byte(p);
+        if ch == '{' {
+            depth = depth + 1u32;
+            p = p + 1u32;
+        } else if ch == '}' {
+            depth = depth - 1u32;
+            if depth == 0u32 { return p; }
+            p = p + 1u32;
+        } else if ch == '"' {
+            let q = quote_end(p, limit);
+            p = u32_low(q);
+            if u32_high(q) == 0u32 { return U32_MAX; }
+        } else if ch == '\'' {
+            let c = char_end(p, limit);
+            p = u32_low(c);
+            if u32_high(c) == 0u32 { return U32_MAX; }
+        } else if ch == 'b' && p + 1u32 < limit && source_byte(p + 1u32) == '\'' {
+            let c = char_end(p + 1u32, limit);
+            p = u32_low(c);
+            if u32_high(c) == 0u32 { return U32_MAX; }
+        } else if (ch == 'b' || ch == 'w') && p + 1u32 < limit && source_byte(p + 1u32) == '"' {
+            let q = quote_end(p + 1u32, limit);
+            p = u32_low(q);
+            if u32_high(q) == 0u32 { return U32_MAX; }
+        } else if ch == 'f' && p + 1u32 < limit && source_byte(p + 1u32) == '"' {
+            let fq = fstring_end(p + 1u32, limit);
+            p = u32_low(fq);
+            if u32_high(fq) == 0u32 { return U32_MAX; }
+        } else if ch == '/' && p + 1u32 < limit && source_byte(p + 1u32) == '/' {
+            p = source_line_end(p + 2u32, limit);
+        } else if ch == '/' && p + 1u32 < limit && source_byte(p + 1u32) == '*' {
+            p = p + 2u32;
+            while p + 1u32 < limit {
+                if source_byte(p) == '*' && source_byte(p + 1u32) == '/' {
+                    p = p + 2u32;
+                    break;
+                }
+                p = p + 1u32;
+            }
+        } else if letter(ch) {
+            p = source_word_end(p + 1u32, limit);
+        } else {
+            p = p + 1u32;
+        }
+    }
+    U32_MAX
+}
+
+local fn fmt_is_ws(ch: U32) -> Bool {
+    returns(r => !r || ch <= 32u32)
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+// Parse and lower an `f"..."` template string literal directly onto `InstructionTape`.
+// Evaluates to `Array<U8>` (implicitly coercible to `StrView`).
+fn parse_fstring_literal(
+    bounds: U64,
+    nesting: U32,
+    module: Words,
+    caller: U32,
+    tape: &InstructionTape
+) -> U64 {
+    let first = u32_low(bounds);
+    let stop = u32_high(bounds);
+    if stop < first || stop - first < 3u32 || source_byte(first) != 'f' || source_byte(first + 1u32) != '"' || source_byte(stop - 1u32) != '"' {
+        return expression_diagnostic(module, first, stop, 223u32);
+    }
+    prove stop >= first + 3u32;
+    if freestanding_module(module) {
+        return expression_diagnostic(module, first, stop, 223u32);
+    }
+    let fmt_ty = fmt_struct_type(module);
+    if fmt_ty == 0u32 {
+        return expression_diagnostic(module, first, stop, 223u32);
+    }
+    let fmt_ref_ty = nominal_ref_type(fmt_ty);
+    // Allocate a single `Array<U8>` buffer and initialize a local `Fmt` writing into it.
+    let buf_node = runtime_zero(tape, array_new_service(module, FMT_BYTE_ARRAY_TY), FMT_BYTE_ARRAY_TY);
+    let buf_ref = runtime_one(tape, SVC_ARRAY_BORROW, buf_node, FMT_BYTE_VIEW_TY);
+    use_runtime(module, caller, (1u32 << SVC_ARRAY_BORROW) | (1u32 << SVC_ARRAY_REF));
+    let fmt_val = allocate_aggregate(tape, module, caller, fmt_ty);
+    let fmt_shape = fmt_ty - TY_NOMINAL_BASE;
+    let fmt_fields = module[fmt_shape + MOD_FN_CALLS_HEAD];
+    let s0 = module[fmt_fields + 3u32] & 511u32;
+    let s1 = module[fmt_fields + 7u32] & 511u32;
+    let s2 = module[fmt_fields + 11u32] & 511u32;
+    let _ = store_inline_field(module, tape, fmt_val, buf_ref, s0);
+    let _ = store_inline_field(module, tape, fmt_val, constant_node(tape, TY_U32, 0u64), s1);
+    let _ = store_inline_field(module, tape, fmt_val, constant_node(tape, TY_U32, 0u64), s2);
+    let fmt_ref = borrow_nominal_value(tape, module, caller, fmt_val, fmt_ref_ty);
+    if fmt_ref == 0u32 {
+        return expression_error(first);
+    }
+    let saved_scope = tape.scope;
+    let _ = bind_scalar(tape, module, 0u32, 0u32, buf_ref);
+    let _ = bind_scalar(tape, module, 0u32, 0u32, fmt_ref);
+
+    let closing = stop - 1u32;
+    var cursor = first + 2u32;
+    while cursor < closing {
+        // Scan a literal text chunk until `{`, `}`, or end.
+        let blob_start = module.length;
+        var blob_count = 0u32;
+        while cursor < closing {
+            let ch = source_byte(cursor);
+            if ch == '{' {
+                if cursor + 1u32 < closing && source_byte(cursor + 1u32) == '{' {
+                    blob_count = append_blob_byte(module, blob_count, '{');
+                    cursor = cursor + 2u32;
+                    continue;
+                }
+                break;
+            }
+            if ch == '}' {
+                if cursor + 1u32 < closing && source_byte(cursor + 1u32) == '}' {
+                    blob_count = append_blob_byte(module, blob_count, '}');
+                    cursor = cursor + 2u32;
+                    continue;
+                }
+                return expression_diagnostic(module, cursor, cursor + 1u32, DIAG_INVALID_ESCAPE);
+            }
+            if ch == '\\' {
+                if closing - cursor < 2u32 {
+                    return expression_diagnostic(module, cursor, closing, DIAG_INVALID_ESCAPE);
+                }
+                let esc = source_byte(cursor + 1u32);
+                if esc == '{' || esc == '}' {
+                    blob_count = append_blob_byte(module, blob_count, esc);
+                    cursor = cursor + 2u32;
+                    continue;
+                }
+                if esc == 'u' {
+                    let udec = unicode_escape(cursor + 2u32, closing);
+                    if u32_high(udec) == U32_MAX {
+                        return expression_diagnostic(module, u32_low(udec), u32_low(udec), DIAG_INVALID_ESCAPE);
+                    }
+                    blob_count = append_utf8_blob(module, blob_count, u32_low(udec));
+                    cursor = u32_high(udec);
+                    continue;
+                }
+                let qdec = quoted_byte(cursor, closing);
+                if u32_high(qdec) == U32_MAX {
+                    return expression_diagnostic(module, u32_low(qdec), u32_low(qdec), DIAG_INVALID_ESCAPE);
+                }
+                blob_count = append_blob_byte(module, blob_count, u32_low(qdec));
+                cursor = u32_high(qdec);
+                continue;
+            }
+            blob_count = append_blob_byte(module, blob_count, ch);
+            cursor = cursor + 1u32;
+        }
+        if blob_count > 0u32 {
+            let entry = blob_literal_entry(module, caller, blob_start, blob_count, blob_count, false);
+            let lit = value_node(tape, OP_BYTES_LITERAL, entry, 0u32, TY_STRING);
+            let sv = coerce_to_str_view(tape, module, caller, lit);
+            let wargs: Array<U32> = [fmt_ref, sv];
+            let _ = fmt_call_method(tape, module, caller, "write_str", &wargs);
+        }
+        if cursor >= closing { break; }
+        // Parse `{ expr [:? | :!] }`
+        let hole_open = cursor;
+        let hole_close = fmt_find_hole_close(hole_open + 1u32, closing);
+        if hole_close == U32_MAX {
+            return expression_diagnostic(module, hole_open, closing, 223u32);
+        }
+        var expr_start = hole_open + 1u32;
+        var expr_end = hole_close;
+        while expr_start < expr_end && fmt_is_ws(source_byte(expr_start)) {
+            expr_start = expr_start + 1u32;
+        }
+        while expr_end > expr_start && fmt_is_ws(source_byte(expr_end - 1u32)) {
+            expr_end = expr_end - 1u32;
+        }
+        var mode = FMT_MODE_DISPLAY;
+        if expr_end - expr_start >= 2u32 {
+            let c1 = source_byte(expr_end - 2u32);
+            let c2 = source_byte(expr_end - 1u32);
+            let prev_colon = expr_end - expr_start >= 3u32 && source_byte(expr_end - 3u32) == ':';
+            if c1 == ':' && !prev_colon && (c2 == '?' || c2 == '!') {
+                mode = if c2 == '?' { FMT_MODE_DEBUG } else { FMT_MODE_PRETTY };
+                expr_end = expr_end - 2u32;
+                while expr_end > expr_start && fmt_is_ws(source_byte(expr_end - 1u32)) {
+                    expr_end = expr_end - 1u32;
+                }
+            }
+        }
+        if expr_start >= expr_end {
+            return expression_diagnostic(module, hole_open, hole_close + 1u32, 223u32);
+        }
+        let parsed = expression(
+            u32_pair(expr_start, expr_end),
+            pack_expression_mode(module, 1u32, 0u32),
+            (nesting + 1u32) | EXPR_SOFT,
+            module,
+            caller,
+            tape
+        );
+        if u32_high(parsed) == U32_MAX { return parsed; }
+        let rem_pos = skip_layout(u32_high(parsed), expr_end);
+        if rem_pos != expr_end {
+            return expression_error(rem_pos);
+        }
+        let val_node = u32_low(parsed);
+        if !fmt_emit_value(tape, module, u32_pair(caller, fmt_ref), u32_pair(val_node, mode), u32_pair(expr_start, expr_end)) {
+            return expression_diagnostic(module, expr_start, expr_end, DIAG_IMPL_UNSATISFIED);
+        }
+        cursor = hole_close + 1u32;
+    }
+
+    tape.scope = saved_scope;
+    u32_pair(buf_node, stop)
+}
+
+// Intercept compiler-dispatched generic methods on `Fmt` / `&Fmt`:
+//   `f.write(val)`, `f.write_debug(val)`, `f.write_pretty(val)`
+// Returns `0u64` for all other methods (delegating to normal prelude methods).
+fn fmt_dot_call(
+    name: Token,
+    bounds: U64,
+    nesting: U32,
+    module: Words,
+    owners: U64,
+    tape: &InstructionTape
+) -> U64 {
+    let receiver = u32_low(owners);
+    let caller = u32_high(owners);
+    if receiver <= 1u32 || receiver >= tape.len() { return 0u64; }
+    prove receiver > 1u32;
+    let recv_ty = (&tape.items[receiver]).item_type.raw();
+    let fmt_ty = fmt_struct_type(module);
+    if fmt_ty == 0u32 || impl_unwrap_ref(recv_ty) != fmt_ty { return 0u64; }
+
+    var mode = 0u32;
+    var matched = false;
+    if feature_word(name, "write") {
+        mode = FMT_MODE_INHERIT;
+        matched = true;
+    } else if feature_word(name, "write_debug") {
+        mode = FMT_MODE_DEBUG;
+        matched = true;
+    } else if feature_word(name, "write_pretty") {
+        mode = FMT_MODE_PRETTY;
+        matched = true;
+    }
+    if !matched { return 0u64; }
+
+    let limit = u32_high(bounds);
+    let open = scan_range(u32_high(name), limit);
+    if token_tag(open) != '(' { return 0u64; }
+    let arg_start = u32_high(open);
+    let a0 = expression(
+        u32_pair(arg_start, limit),
+        pack_expression_mode(module, 1u32, 0u32),
+        (nesting + 1u32) | EXPR_SOFT,
+        module,
+        caller,
+        tape
+    );
+    if u32_high(a0) == U32_MAX { return a0; }
+    let v0 = u32_low(a0);
+    if v0 == 0u32 { return expression_error(arg_start); }
+    var close = scan_range(u32_high(a0), limit);
+    if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+    if token_tag(close) != ')' { return expr_expected_diag(module, close, EXP_RPAREN, DCTX_CALL); }
+
+    let fmt_ref_ty = nominal_ref_type(fmt_ty);
+    let f_ref = if recv_ty == fmt_ref_ty { receiver }
+        else { coerce_method_receiver(tape, module, caller, receiver, fmt_ref_ty) };
+    if f_ref == 0u32 { return expression_error(u32_low(name)); }
+
+    if !fmt_emit_value(tape, module, u32_pair(caller, f_ref), u32_pair(v0, mode), u32_pair(arg_start, u32_high(a0))) {
+        return expression_diagnostic(module, arg_start, u32_high(a0), DIAG_IMPL_UNSATISFIED);
+    }
+    u32_pair(1u32, u32_high(close))
+}
+
+// Handle `Fmt::fmt(val, f)` capability dispatch (matching `Eq::eq`, `Hash::hash`, etc.).
+fn fmt_impl_class_call(
+    bounds: U64,
+    caller_nest: U64,
+    span: U64,
+    module: Words,
+    tape: &InstructionTape
+) -> U64 {
+    let caller = u32_low(caller_nest);
+    let nesting = u32_high(caller_nest);
+    let limit = u32_high(bounds);
+    let open = scan_range(u32_low(bounds), limit);
+    if token_tag(open) != '(' { return expression_error(u32_low(open)); }
+    let a0 = expression(
+        u32_pair(u32_high(open), limit),
+        pack_expression_mode(module, 1u32, 0u32),
+        (nesting + 1u32) | EXPR_SOFT,
+        module,
+        caller,
+        tape
+    );
+    if u32_high(a0) == U32_MAX { return a0; }
+    let v0 = u32_low(a0);
+    if v0 == 0u32 { return expression_error(u32_high(open)); }
+    prove v0 >= 1u32;
+    let comma = scan_range(u32_high(a0), limit);
+    if token_tag(comma) != ',' { return expression_error(u32_low(comma)); }
+    let fmt_ty = fmt_struct_type(module);
+    if fmt_ty == 0u32 { return expression_diagnostic(module, u32_low(span), u32_high(span), DIAG_IMPL_UNSATISFIED); }
+    let fmt_ref_ty = nominal_ref_type(fmt_ty);
+    let a1 = expression(
+        u32_pair(u32_high(comma), limit),
+        pack_expression_mode(module, 1u32, fmt_ref_ty),
+        (nesting + 1u32) | EXPR_SOFT,
+        module,
+        caller,
+        tape
+    );
+    if u32_high(a1) == U32_MAX { return a1; }
+    let v1 = u32_low(a1);
+    if v1 <= 1u32 { return expression_diagnostic(module, u32_low(comma), u32_high(a1), 215u32); }
+    let f_ty = (&tape.items[v1]).item_type.raw();
+    if impl_unwrap_ref(f_ty) != fmt_ty {
+        return expression_diagnostic(module, u32_low(comma), u32_high(a1), 215u32);
+    }
+    let f_ref = if f_ty == fmt_ref_ty { v1 }
+        else { coerce_method_receiver(tape, module, caller, v1, fmt_ref_ty) };
+    if f_ref == 0u32 { return expression_error(u32_low(comma)); }
+    var close = scan_range(u32_high(a1), limit);
+    if token_tag(close) == ',' { close = scan_range(u32_high(close), limit); }
+    if token_tag(close) != ')' { return expression_error(u32_low(close)); }
+    if !fmt_emit_value(tape, module, u32_pair(caller, f_ref), u32_pair(v0, FMT_MODE_INHERIT), span) {
+        return expression_diagnostic(module, u32_low(span), u32_high(span), DIAG_IMPL_UNSATISFIED);
+    }
+    u32_pair(1u32, u32_high(close))
+}

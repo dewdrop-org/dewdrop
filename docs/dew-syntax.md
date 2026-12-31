@@ -174,6 +174,27 @@ scalar value in `0x0000..=0x10FFFF` excluding UTF-16 surrogates
 as raw bytes. In `w"..."`, unescaped source bytes must be valid UTF-8 and are
 encoded into UTF-16LE code units.
 
+A **template string literal** `f"..."` evaluates to a dynamic `Array<U8>`
+(implicitly coercible to `StrView`) by lowering literal text segments and
+`{expr}` interpolations directly onto `InstructionTape` into a single local
+buffer. Inside `f"..."`, literal braces are escaped as `\{` / `\}` or `{{` /
+`}}` (bare unescaped `}` is rejected), and standard string escapes including
+`\u{...}` remain available. Interpolation holes support three modes:
+
+- `{expr}` — Display formatting: built-in scalars, `Bool`, `Unit`, `String`,
+  `StrView`, `[U8; N]`, `Array<U8>`, `&Array<U8>`, or any type implementing
+  `#impl(fmt)` (unquoted strings).
+- `{expr:?}` — Compact debug formatting: invokes `#impl(fmt)` with
+  `f.is_debug() == true` if present, escapes/quotes strings, or synthesizes
+  inline structural output (`Point { x: 1, y: 2 }`, `Option::Some(42)`,
+  `[1, 2, 3]`, `(1, true)`) for non-opaque structs, enums, tuples, and arrays.
+- `{expr:!}` — Pretty debug formatting: invokes `#impl(fmt)` with
+  `f.is_debug() == true` and `f.is_pretty() == true`, or synthesizes
+  multi-line indented structural output.
+
+Foreign `opaque` types without `#impl(fmt)` fail closed in all modes. Template
+string literals are disallowed in `freestanding;` units.
+
 A character literal `'<char>'` has type `U32` and evaluates to the single
 Unicode scalar value (`0x0000..=0xD7FF` or `0xE000..=0x10FFFF`) of its sole
 character or escape sequence (`\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, `\xHH`,
@@ -686,6 +707,18 @@ are rejected at compile time.
 | `#impl(div)` | `fn Type::name(a: T, b: T) -> T` | Integers, floats | `/`, `Div::div(a, b)` |
 | `#impl(rem)` | `fn Type::name(a: T, b: T) -> T` | Integers | `%`, `Rem::rem(a, b)` |
 | `#impl(neg)` | `fn Type::name(a: T) -> T` | Integers, floats | unary `-`, `Neg::neg(a)` |
+| `#impl(fmt)` | `fn Type::name(self: &T, f: &Fmt) -> Unit` | Integers, floats, `Bool`, `Unit`, `String`, `StrView`, `[U8; N]`, `Array<U8>` | `f"{x}"`, `f"{x:?}"`, `f"{x:!}"`, `Fmt::fmt(x, f)` |
+
+The built-in prelude type `pub opaque struct Fmt` carries the formatting sink
+and active debug/pretty/indent state. Inside `#impl(fmt)` methods (which may
+use any method name on `Type::`), values write through `Fmt` methods:
+`f.write_str(s: StrView)` (accepting `String`, `StrView`, `[U8; N]`,
+`Array<U8>`, `&Array<U8>`), `f.write_bytes(s)`, `f.write_str_view(s)`,
+`f.write_byte(b: U8)`, `f.write_char(ch: U32)`, `f.write_escaped(s: StrView)`,
+`f.write_indent()`, `f.write(val)`, `f.write_debug(val)`,
+`f.write_pretty(val)`, `f.is_debug()`, `f.is_pretty()`, `f.indent_level()`,
+`f.len()`, and `f.as_bytes()`. Callers can also construct a writer directly over
+an existing buffer with `Fmt::into(&out)` or `Fmt::with_flags(&out, debug, pretty)`.
 
 ```dew
 struct Point { x: I32; y: I32 }
