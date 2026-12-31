@@ -1014,6 +1014,38 @@ local fn rl_loc_find(ctx: &RsCtx, ns: U32, ne: U32) -> U32 {
     U32_MAX
 }
 
+// When a block / `if` / `match` / closure evaluates to a `FETK_CLOSURE` value, re-parent any
+// `move`-captured drop entries belonging to that closure to `new_depth` before dropping the
+// inner scope so captured heap buffers are not freed before the escaping closure is invoked.
+local fn rl_reparent_closure_drops(ctx: &RsCtx, val_fety: U32, new_depth: U32) -> Unit {
+    if fe_ty_kind(ctx.module, val_fety) != FETK_CLOSURE { return; }
+    let rcl_id = fe_ty_aux(ctx.module, val_fety);
+    let cl_base = rcl_id * RCL_STRIDE;
+    if cl_base + RCL_STRIDE > ctx.closures.length { return; }
+    let cap_off = ctx.closures[cl_base + 6u32];
+    let cap_cnt = ctx.closures[cl_base + 7u32];
+    if cap_cnt == 0u32 { return; }
+    let dlen = ctx.drops.length;
+    var ci = 0u32;
+    while ci < cap_cnt {
+        invariant ci <= cap_cnt
+        decreases cap_cnt - ci
+        let cb = (cap_off + ci) * RCAP_STRIDE;
+        if cb + RCAP_STRIDE > ctx.caps.length { break; }
+        let cslot = ctx.caps[cb + 2u32];
+        var di = 0u32;
+        while dlen - di >= RDROP_STRIDE {
+            invariant di <= dlen
+            decreases dlen - di
+            if ctx.drops[di + 1u32] == cslot && ctx.drops[di] > new_depth {
+                ctx.drops[di] = new_depth;
+            }
+            di = di + RDROP_STRIDE;
+        }
+        ci = ci + 1u32;
+    }
+}
+
 // Emit LIFO `Drop::drop` / structural drop calls for all live locals with `depth >= stop_depth`.
 local fn rl_emit_drops(ctx: &RsCtx, stop_depth: U32, pop_entries: Bool) -> Unit {
     let drops = ctx.drops;
@@ -6091,6 +6123,7 @@ local recursive fn rl_call_closure(ctx: &RsCtx, rcl_id: U32, arg_vals: Words, ar
     ctx.meta[RM_EXP_FETY] = ret_fe;
     let _ = rl_lower_range_into(ctx, bs, be, true, &out_v);
     if ctx.meta[RM_TERMINATED] == 0u32 {
+        if d_cl > 0u32 { rl_reparent_closure_drops(ctx, out_v[1], d_cl - 1u32); }
         rl_emit_drops(ctx, d_cl, true);
     } else {
         rl_pop_drops_depth(ctx, d_cl);
@@ -14109,8 +14142,19 @@ local recursive fn rl_step_atom(ctx: &RsCtx) -> Bool {
                             let pt_k = rs_scan_full(pt_c, p_lim, &tinfo);
                             if tinfo[0] == RSTOK_EOF { break; }
                             if tinfo[0] == RSTOK_IDENT {
-                                par_s.push(u32_low(pt_k));
-                                par_e.push(u32_high(pt_k));
+                                let ptn_i = u32_high(pt_k);
+                                var skip_pat_id = false;
+                                if ptn_i < p_lim {
+                                    let peek_i: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+                                    let _ = rs_scan_full(ptn_i, p_lim, &peek_i);
+                                    if peek_i[0] == RSTOK_OP && (peek_i[1] == RSOP_COLON || peek_i[1] == RSOP_COLON2 || peek_i[1] == RSOP_LBRACE || peek_i[1] == RSOP_LPAREN) {
+                                        skip_pat_id = true;
+                                    }
+                                }
+                                if !skip_pat_id {
+                                    par_s.push(u32_low(pt_k));
+                                    par_e.push(u32_high(pt_k));
+                                }
                             }
                             let ptn = u32_high(pt_k);
                             if ptn <= pt_c || ptn > p_lim { break; }
@@ -14378,7 +14422,10 @@ local recursive fn rl_step_atom(ctx: &RsCtx) -> Bool {
                         let tv: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
                         let _ = rl_lower_range_into(ctx, ts, te, false, &tv);
                         let then_term = ctx.meta[RM_TERMINATED];
-                        if then_term == 0u32 { rl_emit_drops(ctx, saved_d_il + 1u32, true); }
+                        if then_term == 0u32 {
+                            rl_reparent_closure_drops(ctx, tv[1], saved_d_il);
+                            rl_emit_drops(ctx, saved_d_il + 1u32, true);
+                        }
                         else { rl_pop_drops_depth(ctx, saved_d_il + 1u32); }
                         ctx.meta[RM_DEPTH] = saved_d_il;
                         ctx.locs.truncate(saved_l);
@@ -14393,7 +14440,10 @@ local recursive fn rl_step_atom(ctx: &RsCtx) -> Bool {
                             let _ = rs_scan_full(es, ee, &tinfo);
                             let is_elif = tinfo[0] == RSTOK_IDENT && tinfo[1] == RSKW_IF;
                             let _ = rl_lower_range_into(ctx, es, ee, is_elif, &ev);
-                            if ctx.meta[RM_TERMINATED] == 0u32 { rl_emit_drops(ctx, saved_d_il + 1u32, true); }
+                            if ctx.meta[RM_TERMINATED] == 0u32 {
+                                rl_reparent_closure_drops(ctx, ev[1], saved_d_il);
+                                rl_emit_drops(ctx, saved_d_il + 1u32, true);
+                            }
                             else { rl_pop_drops_depth(ctx, saved_d_il + 1u32); }
                             ctx.meta[RM_DEPTH] = saved_d_il;
                             ctx.locs.truncate(saved_le);
@@ -18983,7 +19033,12 @@ local recursive fn rl_step_deliver(ctx: &RsCtx, cf_mark: U32, out_v: Words) -> B
 
     if fk == RCF_BLOCK {
         let cur_d = ctx.meta[RM_DEPTH];
-        if ctx.meta[RM_TERMINATED] == 0u32 { rl_emit_drops(ctx, cur_d, true); }
+        if ctx.meta[RM_TERMINATED] == 0u32 {
+            if cur_d > 0u32 && ctx.vstk.length >= RV_STRIDE {
+                rl_reparent_closure_drops(ctx, ctx.vstk[ctx.vstk.length - RV_STRIDE + 1u32], cur_d - 1u32);
+            }
+            rl_emit_drops(ctx, cur_d, true);
+        }
         else { rl_pop_drops_depth(ctx, cur_d); }
         if cur_d > 0u32 { ctx.meta[RM_DEPTH] = cur_d - 1u32; }
         if a3 != 0u32 && ctx.meta[RM_UNSAFE_DEPTH] > 0u32 { ctx.meta[RM_UNSAFE_DEPTH] = ctx.meta[RM_UNSAFE_DEPTH] - 1u32; }
@@ -19300,7 +19355,12 @@ local recursive fn rl_step_deliver(ctx: &RsCtx, cf_mark: U32, out_v: Words) -> B
 
     if fk == RCF_IF_THEN {
         let cur_d = ctx.meta[RM_DEPTH];
-        if ctx.meta[RM_TERMINATED] == 0u32 { rl_emit_drops(ctx, cur_d, true); }
+        if ctx.meta[RM_TERMINATED] == 0u32 {
+            if cur_d > 0u32 && ctx.vstk.length >= RV_STRIDE {
+                rl_reparent_closure_drops(ctx, ctx.vstk[ctx.vstk.length - RV_STRIDE + 1u32], cur_d - 1u32);
+            }
+            rl_emit_drops(ctx, cur_d, true);
+        }
         else { rl_pop_drops_depth(ctx, cur_d); }
         if cur_d > 0u32 { ctx.meta[RM_DEPTH] = cur_d - 1u32; }
         ctx.locs.truncate(a5);
@@ -19340,7 +19400,12 @@ local recursive fn rl_step_deliver(ctx: &RsCtx, cf_mark: U32, out_v: Words) -> B
 
     if fk == RCF_IF_ELSE {
         let cur_d = ctx.meta[RM_DEPTH];
-        if ctx.meta[RM_TERMINATED] == 0u32 { rl_emit_drops(ctx, cur_d, true); }
+        if ctx.meta[RM_TERMINATED] == 0u32 {
+            if cur_d > 0u32 && ctx.vstk.length >= RV_STRIDE {
+                rl_reparent_closure_drops(ctx, ctx.vstk[ctx.vstk.length - RV_STRIDE + 1u32], cur_d - 1u32);
+            }
+            rl_emit_drops(ctx, cur_d, true);
+        }
         else { rl_pop_drops_depth(ctx, cur_d); }
         if cur_d > 0u32 { ctx.meta[RM_DEPTH] = cur_d - 1u32; }
         ctx.locs.truncate(a6);
@@ -19647,7 +19712,10 @@ local recursive fn rl_step_deliver(ctx: &RsCtx, cf_mark: U32, out_v: Words) -> B
                 rl_pat_bind_scrut(ctx, u32_pair(cur_m, pat_e), &sv);
                 let _ = rl_lower_range_into(ctx, body_s, body_e, true, &av);
                 let arm_term = if ctx.meta[RM_TERMINATED] != 0u32 || av[1] == FETY_NEVER { 1u32 } else { 0u32 };
-                if arm_term == 0u32 { rl_emit_drops(ctx, saved_md + 1u32, true); }
+                if arm_term == 0u32 {
+                    rl_reparent_closure_drops(ctx, av[1], saved_md);
+                    rl_emit_drops(ctx, saved_md + 1u32, true);
+                }
                 else { rl_pop_drops_depth(ctx, saved_md + 1u32); }
                 ctx.meta[RM_DEPTH] = saved_md;
                 ctx.meta[RM_TERMINATED] = 0u32;
@@ -19673,7 +19741,10 @@ local recursive fn rl_step_deliver(ctx: &RsCtx, cf_mark: U32, out_v: Words) -> B
                 rl_pat_bind_scrut(ctx, u32_pair(cur_m, pat_e), &sv);
                 let _ = rl_lower_range_into(ctx, body_s, body_e, true, &av);
                 last_term = ctx.meta[RM_TERMINATED];
-                if last_term == 0u32 { rl_emit_drops(ctx, saved_md + 1u32, true); }
+                if last_term == 0u32 {
+                    rl_reparent_closure_drops(ctx, av[1], saved_md);
+                    rl_emit_drops(ctx, saved_md + 1u32, true);
+                }
                 else { rl_pop_drops_depth(ctx, saved_md + 1u32); }
                 ctx.meta[RM_DEPTH] = saved_md;
                 ctx.locs.truncate(saved_l);
