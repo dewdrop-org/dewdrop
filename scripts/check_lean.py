@@ -83,6 +83,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/cp25_wave11_meta_tactics.lean", 0),
     ("fixtures/lean/cp26_wave13_metam_expr_multiidx.lean", None),
     ("fixtures/lean/cp27_module_public.lean", None),
+    ("fixtures/lean/issue259_namespaces.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -133,6 +134,9 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/cp26_neg_meta_check_bad.lean", 4),
     ("fixtures/lean/cp27_neg_bad_exacts.lean", 4),
     ("fixtures/lean/cp27_neg_bad_multiidx_ctor.lean", 4),
+    ("fixtures/lean/issue259_neg_dup_same_ns.lean", 1),
+    ("fixtures/lean/issue259_neg_dup_reopen.lean", 1),
+    ("fixtures/lean/issue259_neg_dup_dotted.lean", 1),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [

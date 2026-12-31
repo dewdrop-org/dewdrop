@@ -145,6 +145,7 @@ const LNS_WORDS: U32 = 5u32
 //    saved_open_head, saved_open_count,
 //    saved_var_head, saved_var_count]
 const LSEC_OFF_PREV: U32 = 0u32
+const LSEC_OFF_FLAGS: U32 = 3u32
 const LSEC_OFF_SAVED_NS_HEAD: U32 = 4u32
 const LSEC_OFF_SAVED_NS_DEPTH: U32 = 5u32
 const LSEC_OFF_SAVED_OPEN_HEAD: U32 = 6u32
@@ -396,6 +397,29 @@ fn lean_scope_is_root_prefix(start: U32, end_pos: U32) -> Bool {
         source_byte(start + 6u32) == 46u32
 }
 
+// Compute `(sym_ns_hash, short_start)` for declaration name `[ns, ne)` given `cur_ns_hash`.
+fn lean_scope_decl_ns_hash(cur_ns_hash: U32, ns: U32, ne: U32) -> U64 {
+    if ns >= ne { return u32_pair(cur_ns_hash, ns); }
+    prove ns < ne
+    var sym_ns_hash = cur_ns_hash;
+    var short_start = ns;
+    let dot = lean_scope_find_last_dot(ns, ne);
+    if dot >= ns && dot < ne {
+        if lean_scope_is_root_prefix(ns, ne) {
+            let after_root = ns + 7u32;
+            sym_ns_hash = if after_root < dot {
+                lean_scope_hash_span(after_root, dot)
+            } else {
+                0u32
+            };
+        } else {
+            sym_ns_hash = lean_scope_hash_extend(sym_ns_hash, ns, dot);
+        }
+        short_start = dot + 1u32;
+    }
+    u32_pair(sym_ns_hash, short_start)
+}
+
 local fn ls_visibility_from_attrs(attrs: U32) -> U32 {
     returns(v => v <= LVIS_PRIVATE)
     if (attrs & LATTR_PRIVATE) != 0u32 { return LVIS_PRIVATE; }
@@ -451,7 +475,7 @@ fn lean_scope_pop_ns(arena: Words) -> Bool {
 // Section & Namespace block stack (`section ... end` / `namespace ... end`)
 // ============================================================================
 
-fn lean_scope_push_section(
+local fn ls_push_section_frame(
     arena: Words,
     name_start: U32,
     name_end: U32,
@@ -482,12 +506,63 @@ fn lean_scope_push_section(
     arena[LS_SEC_HEAD] = off;
     arena[LS_SEC_DEPTH] = arena[LS_SEC_DEPTH] + 1u32;
     prove arena[LS_SEC_HEAD] == off
-
     if is_ns && name_start < name_end {
-        // Push each dotted segment (`namespace Foo.Bar` -> push `Foo`, then `Bar`),
-        // respecting `«...»` guillemets so dots inside escaped names are not split.
+        let _ = lean_scope_push_ns(arena, name_start, name_end);
+    }
+    off
+}
+
+fn lean_scope_push_section(
+    arena: Words,
+    name_start: U32,
+    name_end: U32,
+    is_ns: Bool
+) -> U32 {
+    if arena.length < LS_WORDS { return 0u32; }
+    if !is_ns || name_start >= name_end {
+        return ls_push_section_frame(arena, name_start, name_end, is_ns);
+    }
+    // Push one section+namespace frame per dotted segment (`namespace Foo.Bar` -> `Foo`, then `Bar`),
+    // respecting `«...»` guillemets so both `end Foo.Bar` and `end Bar; end Foo` unwind cleanly.
+    let len = name_end - name_start;
+    var seg_start = name_start;
+    var in_guillemet = false;
+    var last_off = 0u32;
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let pos = name_start + i;
+        let b = source_byte(pos);
+        if b == 0xC2u32 && len - i >= 2u32 {
+            let b1 = source_byte(pos + 1u32);
+            if b1 == 0xABu32 {
+                in_guillemet = true;
+            } else if b1 == 0xBBu32 {
+                in_guillemet = false;
+            }
+        } else if !in_guillemet && b == 46u32 {
+            if pos > seg_start {
+                last_off = ls_push_section_frame(arena, seg_start, pos, true);
+            }
+            seg_start = pos + 1u32;
+        }
+        i = i + 1u32;
+    }
+    if name_end > seg_start {
+        last_off = ls_push_section_frame(arena, seg_start, name_end, true);
+    }
+    if last_off == 0u32 {
+        return ls_push_section_frame(arena, name_start, name_end, true);
+    }
+    last_off
+}
+
+fn lean_scope_pop_end(arena: Words, name_start: U32, name_end: U32) -> Bool {
+    if arena.length < LS_WORDS || arena[LS_SEC_DEPTH] == 0u32 { return false; }
+    var segs = 1u32;
+    if name_start < name_end {
         let len = name_end - name_start;
-        var seg_start = name_start;
         var in_guillemet = false;
         var i = 0u32;
         while i < len {
@@ -497,24 +572,30 @@ fn lean_scope_push_section(
             let b = source_byte(pos);
             if b == 0xC2u32 && len - i >= 2u32 {
                 let b1 = source_byte(pos + 1u32);
-                if b1 == 0xABu32 {
-                    in_guillemet = true;
-                } else if b1 == 0xBBu32 {
-                    in_guillemet = false;
-                }
+                if b1 == 0xABu32 { in_guillemet = true; }
+                else if b1 == 0xBBu32 { in_guillemet = false; }
             } else if !in_guillemet && b == 46u32 {
-                if pos > seg_start {
-                    let _ = lean_scope_push_ns(arena, seg_start, pos);
-                }
-                seg_start = pos + 1u32;
+                segs = segs + 1u32;
             }
             i = i + 1u32;
         }
-        if name_end > seg_start {
-            let _ = lean_scope_push_ns(arena, seg_start, name_end);
-        }
     }
-    off
+    let first_head = arena[LS_SEC_HEAD];
+    let first_is_ns = first_head != 0u32 && first_head + LSEC_WORDS <= arena.length &&
+        (arena[first_head + LSEC_OFF_FLAGS] & 1u32) != 0u32;
+    if !lean_scope_pop_section(arena) { return false; }
+    if !first_is_ns || segs <= 1u32 { return true; }
+    var rem = segs - 1u32;
+    while rem > 0u32 && arena[LS_SEC_DEPTH] > 0u32 {
+        invariant rem <= segs
+        decreases rem
+        let h = arena[LS_SEC_HEAD];
+        if h == 0u32 || h + LSEC_WORDS > arena.length { break; }
+        if (arena[h + LSEC_OFF_FLAGS] & 1u32) == 0u32 { break; }
+        if !lean_scope_pop_section(arena) { break; }
+        rem = rem - 1u32;
+    }
+    true
 }
 
 fn lean_scope_pop_section(arena: Words) -> Bool {
@@ -636,24 +717,10 @@ fn lean_scope_register_sym(
     let ne = u32_high(name_span);
     if ns >= ne { return 0u32; }
 
-    var sym_ns_hash = arena[LS_NS_CUR_HASH];
-    var short_start = ns;
+    let ns_short = lean_scope_decl_ns_hash(arena[LS_NS_CUR_HASH], ns, ne);
+    let sym_ns_hash = u32_low(ns_short);
+    let short_start = u32_high(ns_short);
     let short_end = ne;
-
-    let dot = lean_scope_find_last_dot(ns, ne);
-    if dot < ne {
-        if lean_scope_is_root_prefix(ns, ne) {
-            let after_root = ns + 7u32;
-            sym_ns_hash = if after_root < dot {
-                lean_scope_hash_span(after_root, dot)
-            } else {
-                0u32
-            };
-        } else {
-            sym_ns_hash = lean_scope_hash_extend(sym_ns_hash, ns, dot);
-        }
-        short_start = dot + 1u32;
-    }
     if short_start >= short_end { return 0u32; }
 
     let name_hash = lean_scope_hash_span(short_start, short_end);
@@ -663,6 +730,35 @@ fn lean_scope_register_sym(
     let bucket = lean_sym_bucket(sym_ns_hash, name_hash);
     let has_hash = sym_bbase != 0u32 && arena.length >= LEAN_HASH_BUCKETS && sym_bbase <= arena.length - LEAN_HASH_BUCKETS;
     let hash_prev = if has_hash { arena[sym_bbase + bucket] } else { 0u32 };
+
+    // Reject genuine duplicate declarations in the same namespace (allowing cross-file `private` decls).
+    let fstart = arena[LS_FILE_START];
+    let flimit = arena[LS_FILE_LIMIT];
+    let is_priv = (attrs & LATTR_PRIVATE) != 0u32;
+    let next_off = if has_hash { LSYM_OFF_HASH_PREV } else { LSYM_OFF_PREV };
+    var chk = if has_hash { hash_prev } else { prev };
+    let total_syms = arena[LS_SYM_COUNT];
+    var rem = total_syms;
+    while rem > 0u32 && chk != 0u32 {
+        invariant rem <= total_syms
+        decreases rem
+        if chk + LSYM_WORDS > arena.length { break; }
+        if arena[chk + LSYM_OFF_NS_HASH] == sym_ns_hash &&
+           arena[chk + LSYM_OFF_NAME_HASH] == name_hash {
+            let ex_s = arena[chk + LSYM_OFF_NAME_START];
+            let ex_e = arena[chk + LSYM_OFF_NAME_END];
+            if lean_scope_span_eq(ex_s, ex_e, short_start, short_end) {
+                let ex_priv = (arena[chk + LSYM_OFF_ATTRS] & LATTR_PRIVATE) != 0u32;
+                let same_file = ex_s >= fstart && ex_s < flimit;
+                if same_file || (!is_priv && !ex_priv) {
+                    lean_scope_record_diag(arena, 207u32, ns, ne);
+                    return 0u32;
+                }
+            }
+        }
+        chk = arena[chk + next_off];
+        rem = rem - 1u32;
+    }
 
     let off = arena.length;
     arena.push(prev);

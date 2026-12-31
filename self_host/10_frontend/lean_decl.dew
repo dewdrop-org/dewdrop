@@ -171,6 +171,10 @@ local fn ld_push_fn_meta(
     arena.push(0u32);                  // 21: LFN_OFF_RET_BND_S
     arena.push(0u32);                  // 22: LFN_OFF_RET_BND_E
     arena.push(hash_prev);             // 23: LFN_OFF_HASH_NEXT
+    arena.push(arena[LS_NS_HEAD]);     // 24: LFN_OFF_NS_HEAD
+    arena.push(arena[LS_NS_DEPTH]);    // 25: LFN_OFF_NS_DEPTH
+    arena.push(arena[LS_OPEN_HEAD]);   // 26: LFN_OFF_OPEN_HEAD
+    arena.push(arena[LS_OPEN_COUNT]);  // 27: LFN_OFF_OPEN_COUNT
     if has_hash {
         arena[fn_bbase + bucket] = off;
     }
@@ -443,6 +447,19 @@ local fn ld_split_body_clauses(body_s: U32, decl_end: U32, out_spans: Words) -> 
     prove first_clause <= decl_end
 }
 
+// Return `true` when a Lean declaration is namespace-scoped, dotted, or `private`,
+// so `index_symbols` isolates it from Dew's flat global symbol table and assigns it
+// a unique linker-mangle ID while `lean_arena` handles Lean namespace lookup & duplicates.
+local fn ld_decl_is_scoped(lean_arena: Words, name_tok: U64, attrs: U32) -> Bool {
+    if lean_arena.length >= LS_WORDS && lean_arena[LS_NS_DEPTH] != 0u32 { return true; }
+    if (attrs & LATTR_PRIVATE) != 0u32 { return true; }
+    let ns = u32_low(name_tok);
+    let ne = u32_high(name_tok);
+    if ns >= ne { return false; }
+    prove ns < ne
+    lean_scope_find_last_dot(ns, ne) < ne
+}
+
 // Parse local helper definitions inside a `where` clause (each `name binders [: ret] := body`
 // registered as a file-local Lean `def` in `module` + `lean_arena`).
 local fn ld_parse_one_where_helper(
@@ -544,11 +561,8 @@ local fn ld_parse_one_where_helper(
             u32_pair(b_start, b_end),
             u32_pair(body_s, h_end)
         );
-        locality.push(frow | LOC_LOCAL_DECL_BIT);
-        locality.push(0u32);
-        locality.push(0u32);
         locality.push(frow | 1073741824u32);
-        locality.push(DECL_EXTRA_LEAN_FN);
+        locality.push(DECL_EXTRA_LEAN_FN | DECL_EXTRA_LEAN_SCOPED);
         locality.push(0u32);
         let meta = ld_push_fn_meta(
             lean_arena,
@@ -676,11 +690,8 @@ local fn ld_parse_one_let_rec(
             u32_pair(b_start, b_end),
             u32_pair(h_body_s, h_end)
         );
-        locality.push(frow | LOC_LOCAL_DECL_BIT);
-        locality.push(0u32);
-        locality.push(0u32);
         locality.push(frow | 1073741824u32);
-        locality.push(DECL_EXTRA_LEAN_FN);
+        locality.push(DECL_EXTRA_LEAN_FN | DECL_EXTRA_LEAN_SCOPED);
         locality.push(0u32);
         let meta = ld_push_fn_meta(
             lean_arena,
@@ -722,6 +733,7 @@ local fn ld_parse_where_helpers(
         } else {
             ld_parse_one_where_helper(ntok, bounds, helper_col, module, lean_arena, locality)
         };
+        if lean_scope_has_diag(lean_arena) { break; }
         if step_end <= cur || step_end > decl_end { break; }
         cur = step_end;
     }
@@ -814,16 +826,12 @@ local fn ld_parse_type_decl(
         u32_pair(u32_high(name_tok), body_s),
         u32_pair(body_s, body_e)
     );
-    if (attrs & LATTR_PRIVATE) != 0u32 {
-        locality.push(trow | LOC_LOCAL_DECL_BIT);
-        locality.push(0u32);
-        locality.push(0u32);
-    }
+    let is_scoped_ty = ld_decl_is_scoped(lean_arena, name_tok, attrs);
     if (attrs & LATTR_REPR_RUST) != 0u32 {
         module[trow + MOD_FN_SIG_FLAGS] = module[trow + MOD_FN_SIG_FLAGS] | (REPR_RUST << 1u32) | 131072u32;
     }
     locality.push(trow | 1073741824u32);
-    locality.push(DECL_EXTRA_LEAN_FN);
+    locality.push(DECL_EXTRA_LEAN_FN | (if is_scoped_ty { DECL_EXTRA_LEAN_SCOPED } else { 0u32 }));
     locality.push(0u32);
 
     let meta = ld_push_fn_meta(
@@ -839,11 +847,24 @@ local fn ld_parse_type_decl(
         lean_arena[meta + LFN_OFF_TERM_START] = deriv_s;
         lean_arena[meta + LFN_OFF_TERM_END] = deriv_e;
         let _ = lean_scope_register_sym(lean_arena, name_tok, trow, ldecl_kind, attrs, meta);
+        if lean_scope_has_diag(lean_arena) { return decl_end; }
     }
 
     // For `inductive`, also register constructor names in `lean_arena` under the type's namespace
     if is_enum && body_s < body_e {
-        let _ = lean_scope_push_ns(lean_arena, u32_low(name_tok), u32_high(name_tok));
+        let saved_ns_h = lean_arena[LS_NS_HEAD];
+        let saved_ns_d = lean_arena[LS_NS_DEPTH];
+        let saved_ns_hash = lean_arena[LS_NS_CUR_HASH];
+        let nts = u32_low(name_tok);
+        let nte = u32_high(name_tok);
+        if lean_scope_is_root_prefix(nts, nte) {
+            lean_arena[LS_NS_HEAD] = 0u32;
+            lean_arena[LS_NS_DEPTH] = 0u32;
+            lean_arena[LS_NS_CUR_HASH] = 0u32;
+            let _ = lean_scope_push_ns(lean_arena, nts + 7u32, nte);
+        } else {
+            let _ = lean_scope_push_ns(lean_arena, nts, nte);
+        }
         var vc = body_s;
         while vc < body_e {
             invariant vc <= body_e
@@ -854,6 +875,7 @@ local fn ld_parse_type_decl(
                 let cn = lean_scan(u32_high(vt), body_e);
                 if !lean_tok_is_empty(cn) && lean_tok_is_ident(cn) {
                     let _ = lean_scope_register_sym(lean_arena, cn, trow, LDECL_CONSTR, attrs, meta);
+                    if lean_scope_has_diag(lean_arena) { break; }
                     let nxt = u32_high(cn);
                     if nxt > vc && nxt <= body_e { vc = nxt; continue; }
                 }
@@ -862,7 +884,9 @@ local fn ld_parse_type_decl(
             if nxt <= vc || nxt > body_e { break; }
             vc = nxt;
         }
-        let _ = lean_scope_pop_ns(lean_arena);
+        lean_arena[LS_NS_HEAD] = saved_ns_h;
+        lean_arena[LS_NS_DEPTH] = saved_ns_d;
+        lean_arena[LS_NS_CUR_HASH] = saved_ns_hash;
     }
 
     decl_end
@@ -1043,6 +1067,8 @@ local fn ld_parse_routine_decl(
     let where_s = clauses[3];
 
     // Hoist leading `let rec ...` local recursive helpers inside executable `def`/`abbrev` bodies
+    // under a child helper namespace `<cur_ns>.<decl_name>` so they never collide with outer decls.
+    var helper_ns = 0u32;
     if !is_proof_decl && body_mode == LBODY_EXPR && body_s < body_e {
         var lr_steps = 0u32;
         while body_s < body_e && lr_steps < 8u32 {
@@ -1052,10 +1078,20 @@ local fn ld_parse_routine_decl(
             if lean_keyword_id(lt0) != LKW_LET { break; }
             let lt1 = lean_scan(u32_high(lt0), body_e);
             if !feature_word(lt1, "rec") { break; }
+            if helper_ns == 0u32 {
+                helper_ns = lean_scope_push_ns(lean_arena, u32_low(name_tok), u32_high(name_tok));
+            }
             let next_bs = ld_parse_one_let_rec(lt0, lt1, u32_pair(file_start, body_e), module, lean_arena, locality);
+            if lean_scope_has_diag(lean_arena) {
+                let _ = lean_scope_pop_ns(lean_arena);
+                return decl_end;
+            }
             if next_bs <= body_s || next_bs >= body_e { break; }
             body_s = lean_skip_ws(next_bs, body_e);
             lr_steps = lr_steps + 1u32;
+        }
+        if helper_ns != 0u32 {
+            let _ = lean_scope_pop_ns(lean_arena);
         }
     }
 
@@ -1064,6 +1100,7 @@ local fn ld_parse_routine_decl(
         else if is_proof_decl { LDECL_THEOREM }
         else { LDECL_DEF };
     let eff_attrs = attrs | (if decl_kw == LKW_AXIOM { LATTR_AXIOM } else { 0u32 });
+    let is_scoped_fn = is_anon || ld_decl_is_scoped(lean_arena, name_tok, eff_attrs);
 
     let frow = module.length;
     let fn_kind = if is_main { MOD_KIND_PUB } else { MOD_KIND_FN };
@@ -1075,14 +1112,9 @@ local fn ld_parse_routine_decl(
         u32_pair(binders_s, binders_e),
         u32_pair(body_s, body_e)
     );
-    if (eff_attrs & LATTR_PRIVATE) != 0u32 {
-        locality.push(frow | LOC_LOCAL_DECL_BIT);
-        locality.push(0u32);
-        locality.push(0u32);
-    }
     // Always register `DECL_EXTRA_LEAN_FN` as its own locality entry (module.dew checks exact equality for PROOF_UNIT).
     locality.push(frow | 1073741824u32);
-    locality.push(DECL_EXTRA_LEAN_FN);
+    locality.push(DECL_EXTRA_LEAN_FN | (if is_scoped_fn { DECL_EXTRA_LEAN_SCOPED } else { 0u32 }));
     locality.push(0u32);
     if is_proof_decl {
         locality.push(frow | 1073741824u32);
@@ -1106,6 +1138,7 @@ local fn ld_parse_routine_decl(
         ld_attach_active_vars(lean_arena, meta, binders_s, decl_end);
         if !is_anon {
             let _ = lean_scope_register_sym(lean_arena, name_tok, frow, ldecl_kind, eff_attrs, meta);
+            if lean_scope_has_diag(lean_arena) { return decl_end; }
         }
         if is_proof_decl && (eff_attrs & LATTR_SIMP) != 0u32 {
             lean_scope_register_simp(lean_arena, frow);
@@ -1113,7 +1146,25 @@ local fn ld_parse_routine_decl(
     }
 
     if where_s != 0u32 && where_s < decl_end {
+        let saved_h = lean_arena[LS_NS_HEAD];
+        let saved_d = lean_arena[LS_NS_DEPTH];
+        let saved_hash = lean_arena[LS_NS_CUR_HASH];
+        if helper_ns == 0u32 {
+            helper_ns = lean_scope_push_ns(lean_arena, u32_low(name_tok), u32_high(name_tok));
+        } else if helper_ns + LNS_WORDS <= lean_arena.length {
+            lean_arena[LS_NS_HEAD] = helper_ns;
+            lean_arena[LS_NS_DEPTH] = saved_d + 1u32;
+            lean_arena[LS_NS_CUR_HASH] = lean_arena[helper_ns + LNS_OFF_HASH];
+        }
         ld_parse_where_helpers(where_s, decl_end, module, lean_arena, locality);
+        lean_arena[LS_NS_HEAD] = saved_h;
+        lean_arena[LS_NS_DEPTH] = saved_d;
+        lean_arena[LS_NS_CUR_HASH] = saved_hash;
+    }
+
+    if helper_ns != 0u32 && meta != 0u32 && meta + LFN_WORDS <= lean_arena.length {
+        lean_arena[meta + LFN_OFF_NS_HEAD] = helper_ns;
+        lean_arena[meta + LFN_OFF_NS_DEPTH] = lean_arena[LS_NS_DEPTH] + 1u32;
     }
 
     decl_end
@@ -1367,14 +1418,15 @@ local fn ld_parse_unit_step(
     }
     if kw == LKW_END {
         attr_buf[0] = 0u32;
-        if lean_arena[LS_SEC_DEPTH] > 0u32 {
-            let _ = lean_scope_pop_section(lean_arena);
-        }
         let mn = lean_scan(te, limit);
         let mend = u32_high(mn);
         if !lean_tok_is_empty(mn) && mend > te && mend <= limit &&
             !lean_has_newline_between(te, u32_low(mn)) && lean_tok_is_ident(mn) {
+            let _ = lean_scope_pop_end(lean_arena, u32_low(mn), mend);
             return mend;
+        }
+        if lean_arena[LS_SEC_DEPTH] > 0u32 {
+            let _ = lean_scope_pop_section(lean_arena);
         }
         return if te > limit { limit } else { te };
     }
@@ -1426,7 +1478,7 @@ local fn ld_parse_unit_step(
                     u32_pair(expr_s, cmd_end)
                 );
                 locality.push(frow | 1073741824u32);
-                locality.push(DECL_EXTRA_LEAN_FN);
+                locality.push(DECL_EXTRA_LEAN_FN | DECL_EXTRA_LEAN_SCOPED);
                 locality.push(0u32);
                 locality.push(frow | 1073741824u32);
                 locality.push(DECL_EXTRA_PROOF_UNIT);
@@ -1591,7 +1643,10 @@ local fn ld_finalize_struct_layout(module: Words, abs_meta: U32) -> Unit {
 
     // Inherit fields from `extends Base` if present and already laid out
     if ext_s < ext_e {
-        let base_row = lean_find_dew_symbol(module, ext_s, ext_e);
+        var base_row = 0u32;
+        let bsym = lean_module_lookup_sym(module, u32_pair(ext_s, ext_e), false);
+        if bsym != 0u32 { base_row = lean_module_sym_row(module, bsym); }
+        if base_row == 0u32 { base_row = lean_find_dew_symbol(module, ext_s, ext_e); }
         if base_row != 0u32 && module[base_row + MOD_FN_KIND] == MOD_KIND_STRUCT &&
             module[base_row + MOD_FN_STATE] == MOD_FN_STATE_CONST {
             let bfields = module[base_row + MOD_FN_CALLS_HEAD];
@@ -2220,6 +2275,7 @@ fn lean_finalize_fn_signatures(module: Words) -> Unit {
         decreases idx
         idx = idx - 1u32;
         let m = metas[idx];
+        lean_activate_decl_scope(module, m);
         let bm = module[m + LFN_OFF_BODY_MODE];
         if bm == LBODY_STRUCT {
             ld_finalize_struct_layout(module, m);
@@ -2251,6 +2307,7 @@ fn lean_finalize_fn_signatures(module: Words) -> Unit {
         decreases idx
         idx = idx - 1u32;
         let m = metas[idx];
+        lean_activate_decl_scope(module, m);
         let lk = module[m + LFN_OFF_KIND];
         if lk == LDECL_STRUCT || lk == LDECL_INDUCTIVE {
             let ds = module[m + LFN_OFF_TERM_START];
@@ -2273,6 +2330,7 @@ fn lean_finalize_fn_signatures(module: Words) -> Unit {
         idx = idx - 1u32;
         let m = metas[idx];
         if module[m + LFN_OFF_KIND] == LDECL_INSTANCE {
+            lean_activate_decl_scope(module, m);
             let _ = ltc_parse_instance_decl(u32_pair(module[m + LFN_OFF_BODY_START], module[m + LFN_OFF_BODY_END]), module[m + LFN_OFF_FILE_START], module);
         }
     }
@@ -2290,6 +2348,7 @@ fn lean_finalize_fn_signatures(module: Words) -> Unit {
             lk != LDECL_UNIVERSE && lk != LDECL_MACRO && lk != LDECL_ELAB &&
             lk != LDECL_SYNTAX && lk != LDECL_COMMAND && lk != LDECL_DERIVING &&
             bm != LBODY_STRUCT && bm != LBODY_INDUCTIVE {
+            lean_activate_decl_scope(module, m);
             ld_finalize_routine_sig(module, lbase, m);
         }
     }
@@ -2793,6 +2852,7 @@ fn lean_lower_function(fn_row: U32, module: Words, tape: &InstructionTape) -> U6
     let abs_meta = lean_find_fn_meta(module, fn_row);
     if abs_meta == 0u32 { return expression_error(module[fn_row]); }
     prove abs_meta != 0u32
+    lean_activate_decl_scope(module, abs_meta);
 
     let lkind = module[abs_meta + LFN_OFF_KIND];
     let body_s = module[abs_meta + LFN_OFF_BODY_START];
