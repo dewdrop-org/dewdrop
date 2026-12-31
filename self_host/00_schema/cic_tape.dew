@@ -59,10 +59,10 @@ const CIC_BI_INST: U32 = 3u32
 const CIC_LIT_NAT: U32 = 0u32
 const CIC_LIT_STR: U32 = 1u32
 
-const CIC_MAX_LVLS: U32 = 16384u32
-const CIC_MAX_TERMS: U32 = 65536u32
+const CIC_MAX_LVLS: U32 = 32768u32
+const CIC_MAX_TERMS: U32 = 262144u32
 const CIC_MAX_DEPTH: U32 = 256u32
-const CIC_MAX_ENV_DECLS: U32 = 4096u32
+const CIC_MAX_ENV_DECLS: U32 = 16384u32
 
 const CIC_HT_LVL_BIT: U32 = 0x8000_0000u32
 const CIC_HT_ENV_BIT: U32 = 0x4000_0000u32
@@ -70,7 +70,7 @@ const CIC_HT_TAG_MASK: U32 = 0xC000_0000u32
 const CIC_HT_ID_MASK: U32 = 0x3FFF_FFFFu32
 const CIC_HT_HDR: U32 = 3u32
 const CIC_HT_INIT_CAP: U32 = 512u32
-const CIC_HT_MAX_CAP: U32 = 262144u32
+const CIC_HT_MAX_CAP: U32 = 1048576u32
 
 // Global CIC environment declaration table (stride = 10 words, 1-based decl IDs)
 const CENV_STRIDE: U32 = 10u32
@@ -87,7 +87,8 @@ const CENV_AUX4: U32 = 9u32
 
 const CENV_FLAG_VERIFIED: U32 = 0x8000_0000u32
 const CENV_FLAG_CHECKING_IND: U32 = 0x4000_0000u32
-const CENV_AUX4_VAL_MASK: U32 = 0x3FFF_FFFFu32
+const CENV_FLAG_THM_ERASED: U32 = 0x2000_0000u32
+const CENV_AUX4_VAL_MASK: U32 = 0x1FFF_FFFFu32
 
 const CDECL_AXIOM: U32 = 1u32
 const CDECL_DEF: U32 = 2u32
@@ -412,6 +413,8 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
     let new_cap = cap << 1u32;
     // Snapshot live entries and rehash in-place at `CIC_HT_HDR` so growth never leaks old tables.
     let env_cnt = cic_env_count(arena);
+    let lvl_cnt = cic_lvl_count(arena);
+    let term_cnt = cic_term_count(arena);
     let saved: Array<U32> = [];
     var si = 0u32;
     while si < cap {
@@ -425,8 +428,15 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
                     if did >= 1u32 && did <= env_cnt {
                         saved.push(e);
                     }
+                } else if (e & CIC_HT_LVL_BIT) != 0u32 {
+                    let lid = e & CIC_HT_ID_MASK;
+                    if lid >= 1u32 && lid <= lvl_cnt {
+                        saved.push(e);
+                    }
                 } else {
-                    saved.push(e);
+                    if e >= 1u32 && e <= term_cnt {
+                        saved.push(e);
+                    }
                 }
             }
         }
@@ -475,6 +485,117 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
     }
     ht[1] = live_cnt;
     true
+}
+
+// Deletes `entry` (with precomputed hash `h`) from `arena.ht` using Knuth Algorithm R
+// backward-shift deletion so probe chains stay unbroken with zero tombstones.
+// Caller MUST invoke this BEFORE truncating `arena.terms`/`arena.lvls`/`arena.env` so
+// `cic_ht_entry_hash` remains valid for every remaining entry in the probe cluster.
+local fn cic_ht_delete_entry(arena: CicArena, entry: U32, h: U32) -> Unit {
+    if entry == 0u32 { return; }
+    let ht = arena.ht;
+    if ht.length < CIC_HT_HDR { return; }
+    let cap = ht[0];
+    let start = ht[2];
+    if cap == 0u32 || cap > CIC_HT_MAX_CAP || start > ht.length || ht.length - start < cap { return; }
+    let mask = cap - 1u32;
+    var slot = h & mask;
+    var hole = U32_MAX;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let cur = ht[start + slot];
+        if cur == 0u32 { return; }
+        if cur == entry {
+            hole = slot;
+            break;
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    if hole == U32_MAX { return; }
+    ht[start + hole] = 0u32;
+    if ht[1] > 0u32 { ht[1] = ht[1] - 1u32; }
+    var cur_idx = (hole + 1u32) & mask;
+    var steps = 0u32;
+    while steps < cap {
+        invariant steps <= cap
+        decreases cap - steps
+        let e = ht[start + cur_idx];
+        if e == 0u32 { break; }
+        let home = cic_ht_entry_hash(arena, e) & mask;
+        // `hole`, `cur_idx`, `home` are all `< cap <= CIC_HT_MAX_CAP`, so `+ cap - home` cannot underflow or overflow.
+        let d_hole = (hole + cap - home) & mask;
+        let d_cur = (cur_idx + cap - home) & mask;
+        if d_hole < d_cur {
+            ht[start + hole] = e;
+            ht[start + cur_idx] = 0u32;
+            hole = cur_idx;
+        }
+        cur_idx = (cur_idx + 1u32) & mask;
+        steps = steps + 1u32;
+    }
+}
+
+// Reclaims all transient CIC term and universe level nodes allocated after
+// `(saved_terms_len, saved_lvls_len)`, cleaning `arena.ht` via O(reclaimed)
+// backward-shift deletion and truncating the backing buffers for O(1) slot reuse.
+fn cic_arena_reclaim(arena: CicArena, saved_terms_len: U32, saved_lvls_len: U32) -> U32 {
+    if saved_terms_len > arena.terms.length || saved_terms_len % CIC_TERM_STRIDE != 0u32 {
+        return 0u32;
+    }
+    if saved_lvls_len > arena.lvls.length || saved_lvls_len % CIC_LVL_STRIDE != 0u32 {
+        return 0u32;
+    }
+    let cur_terms = cic_term_count(arena);
+    let keep_terms = saved_terms_len / CIC_TERM_STRIDE;
+    let cur_lvls = cic_lvl_count(arena);
+    let keep_lvls = saved_lvls_len / CIC_LVL_STRIDE;
+    var reclaimed = 0u32;
+    if cur_terms > keep_terms {
+        reclaimed = cur_terms - keep_terms;
+        var tid = cur_terms;
+        while tid > keep_terms {
+            invariant tid >= keep_terms && tid <= cur_terms
+            decreases tid - keep_terms
+            let th = cic_term_hash(arena, tid);
+            cic_ht_delete_entry(arena, tid, th);
+            tid = tid - 1u32;
+        }
+        let _ = arena.terms.truncate(saved_terms_len);
+    }
+    if cur_lvls > keep_lvls {
+        var lid = cur_lvls;
+        while lid > keep_lvls {
+            invariant lid >= keep_lvls && lid <= cur_lvls
+            decreases lid - keep_lvls
+            let lh = cic_lvl_hash(arena, lid);
+            cic_ht_delete_entry(arena, lid | CIC_HT_LVL_BIT, lh);
+            lid = lid - 1u32;
+        }
+        let _ = arena.lvls.truncate(saved_lvls_len);
+    }
+    reclaimed
+}
+
+// Rolls back `arena.env` to `saved_env_len`, deleting rolled-back env entries from `arena.ht`
+// BEFORE truncation so no stale `CIC_HT_ENV_BIT` slots ever remain in the hash table.
+fn cic_env_rollback(arena: CicArena, saved_env_len: U32) -> Unit {
+    if saved_env_len > arena.env.length || saved_env_len % CENV_STRIDE != 0u32 { return; }
+    let cur_env = cic_env_count(arena);
+    let keep_env = saved_env_len / CENV_STRIDE;
+    if cur_env > keep_env {
+        var did = cur_env;
+        while did > keep_env {
+            invariant did >= keep_env && did <= cur_env
+            decreases did - keep_env
+            let eh = cic_env_entry_hash(arena, did);
+            cic_ht_delete_entry(arena, did | CIC_HT_ENV_BIT, eh);
+            did = did - 1u32;
+        }
+        let _ = arena.env.truncate(saved_env_len);
+    }
 }
 
 local fn cic_intern_lvl(arena: CicArena, ltag: U32, a: U32, b: U32) -> U32 {
@@ -974,21 +1095,44 @@ fn cic_env_mark_verified(arena: CicArena, decl_id: U32) -> Unit {
     let row = cic_env_row(arena, decl_id);
     if row == U32_MAX || row > arena.env.length || arena.env.length - row < CENV_STRIDE { return; }
     let raw = arena.env[row + CENV_AUX4];
-    prove (((raw & CENV_AUX4_VAL_MASK) | CENV_FLAG_VERIFIED) & CENV_FLAG_VERIFIED) != 0u32 by bitvec
-    arena.env[row + CENV_AUX4] = (raw & CENV_AUX4_VAL_MASK) | CENV_FLAG_VERIFIED;
+    let keep = CENV_AUX4_VAL_MASK | CENV_FLAG_THM_ERASED;
+    prove (((raw & keep) | CENV_FLAG_VERIFIED) & CENV_FLAG_VERIFIED) != 0u32 by bitvec
+    arena.env[row + CENV_AUX4] = (raw & keep) | CENV_FLAG_VERIFIED;
 }
 
 fn cic_env_clear_flags(arena: CicArena, decl_id: U32) -> Unit {
     let row = cic_env_row(arena, decl_id);
     if row == U32_MAX || row > arena.env.length || arena.env.length - row < CENV_STRIDE { return; }
-    let next = arena.env[row + CENV_AUX4] & CENV_AUX4_VAL_MASK;
+    let raw = arena.env[row + CENV_AUX4];
+    if (raw & CENV_FLAG_THM_ERASED) != 0u32 { return; }
+    let next = raw & CENV_AUX4_VAL_MASK;
     prove next <= CENV_AUX4_VAL_MASK
     arena.env[row + CENV_AUX4] = next;
+}
+
+// Seals a kernel-verified `CDECL_THM` by caching its 5-bit `CIC_AX_*` axiom footprint
+// in `CENV_AUX4` with `CENV_FLAG_THM_ERASED` and clearing `CENV_VALUE` (proof irrelevance).
+// Strictly write-once; refuses unverified declarations, non-theorems, or already-erased rows.
+fn cic_env_seal_thm_erased(arena: CicArena, decl_id: U32, ax_mask: U32) -> Bool {
+    let row = cic_env_row(arena, decl_id);
+    if row == U32_MAX || row > arena.env.length || arena.env.length - row < CENV_STRIDE {
+        return false;
+    }
+    if arena.env[row + CENV_KIND] != CDECL_THM { return false; }
+    let raw = arena.env[row + CENV_AUX4];
+    if (raw & CENV_FLAG_VERIFIED) == 0u32 { return false; }
+    if (raw & CENV_FLAG_THM_ERASED) != 0u32 { return false; }
+    let masked = ax_mask & 31u32;
+    prove masked <= 31u32
+    arena.env[row + CENV_VALUE] = 0u32;
+    arena.env[row + CENV_AUX4] = CENV_FLAG_VERIFIED | CENV_FLAG_THM_ERASED | masked;
+    true
 }
 
 fn cic_env_set_checking_ind(arena: CicArena, decl_id: U32, active: Bool) -> Unit {
     let row = cic_env_row(arena, decl_id);
     if row == U32_MAX || row > arena.env.length || arena.env.length - row < CENV_STRIDE { return; }
+    if arena.env[row + CENV_KIND] != CDECL_IND { return; }
     let raw = arena.env[row + CENV_AUX4];
     let keep = CENV_AUX4_VAL_MASK | CENV_FLAG_VERIFIED;
     if active {
@@ -1290,9 +1434,15 @@ local fn cic_bvar_inst_close(idx: U32, target: U32) -> U32 {
 proof "cic_tape hash-cons and de Bruijn invariants" {
     // Stride & arena capacity bounds
     prove CIC_LVL_STRIDE == 4u32 && CIC_TERM_STRIDE == 6u32 && CENV_STRIDE == 10u32
-    prove CIC_MAX_LVLS * CIC_LVL_STRIDE == 65536u32
-    prove CIC_MAX_TERMS * CIC_TERM_STRIDE == 393216u32
-    prove CIC_MAX_LVLS < 65536u32 && CIC_HT_MAX_CAP == 262144u32
+    prove CIC_MAX_LVLS * CIC_LVL_STRIDE == 131072u32
+    prove CIC_MAX_TERMS * CIC_TERM_STRIDE == 1572864u32
+    prove CIC_MAX_LVLS < 65536u32 && CIC_HT_MAX_CAP == 1048576u32
+    prove (CIC_MAX_TERMS + CIC_MAX_LVLS + CIC_MAX_ENV_DECLS + 1u32) * 2u32 < CIC_HT_MAX_CAP
+    // CENV_AUX4 flag bit disjointness
+    prove (CENV_FLAG_VERIFIED & CENV_FLAG_CHECKING_IND) == 0u32
+    prove (CENV_FLAG_VERIFIED & CENV_FLAG_THM_ERASED) == 0u32
+    prove (CENV_FLAG_CHECKING_IND & CENV_FLAG_THM_ERASED) == 0u32
+    prove (CENV_FLAG_THM_ERASED & CENV_AUX4_VAL_MASK) == 0u32
     // Universe level tag enumeration
     prove CLVL_ZERO == 0u32 && CLVL_SUCC == 1u32 && CLVL_MAX == 2u32
     prove CLVL_IMAX == 3u32 && CLVL_PARAM == 4u32
