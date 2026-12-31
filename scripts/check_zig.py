@@ -608,6 +608,43 @@ def verify_zig_scanner_and_driver(compiler: str, dewlink: str, tmp: Path):
     verify_zig_fixture(compiler, dewlink, "zig_wasm_str_idx", [str(wstr_zig)], sd_dir)
 
 
+def verify_zig_cross_exec_and_macos(compiler: str, dewlink: str, tmp: Path):
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+    # Execute wide-vector + fnptr-default + comptime-AtomicOrder regression under aarch64 and riscv64 QEMU
+    for arch, qemu_names in (("aarch64", ("qemu-aarch64-static", "qemu-aarch64")), ("riscv64", ("qemu-riscv64-static", "qemu-riscv64"))):
+        arch_obj = tmp / f"zig_fnptr_atomic_widevec_{arch}.o"
+        arch_exe = tmp / f"zig_fnptr_atomic_widevec_{arch}"
+        if arch_obj.exists():
+            run([dewlink, "--target", arch, "--os", "linux", "--compiler", compiler, str(arch_obj), "-o", str(arch_exe)], env=env)
+            qbin = next((shutil.which(q) for q in qemu_names if shutil.which(q)), None)
+            if qbin:
+                run([qbin, str(arch_exe)], timeout=15)
+    # Verify macOS aarch64 cross-compile of stdlib/zig_rt.dew + fixture
+    mac_obj = tmp / "zig_fnptr_atomic_widevec_macos.o"
+    with open(mac_obj, "wb") as f:
+        res = subprocess.run(
+            [
+                compiler,
+                "--verify-ir",
+                "--opt=release",
+                "--target",
+                "aarch64",
+                "--os",
+                "macos",
+                str(ROOT / "stdlib/zig_rt.dew"),
+                str(ROOT / "fixtures/zig/zig_fnptr_atomic_widevec.zig"),
+            ],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"zig_fnptr_atomic_widevec macos-aarch64 compile failed: {res.stderr.decode(errors='replace')}")
+    print("  [ok] zig_fnptr_atomic_widevec cross-exec (aarch64/riscv64 QEMU + macos-aarch64 --verify-ir)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -667,6 +704,14 @@ def main() -> int:
             [str(ROOT / "stdlib/zig_rt.dew"), str(ROOT / "fixtures/zig/zig_decl_regressions.zig")],
             tmp,
         )
+        verify_zig_fixture(
+            args.compiler,
+            args.dewlink,
+            "zig_fnptr_atomic_widevec",
+            [str(ROOT / "stdlib/zig_rt.dew"), str(ROOT / "fixtures/zig/zig_fnptr_atomic_widevec.zig")],
+            tmp,
+        )
+        verify_zig_cross_exec_and_macos(args.compiler, args.dewlink, tmp)
         verify_zig_negative(args.compiler, tmp)
         verify_zig_traps(args.compiler, args.dewlink, tmp)
         verify_zig_scanner_and_driver(args.compiler, args.dewlink, tmp)

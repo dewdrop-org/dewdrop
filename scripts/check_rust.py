@@ -580,6 +580,92 @@ def verify_rust_issue_276_env_and_debug(compiler: str, dewlink: str, tmp: Path):
     print("  [ok] rust_issue_276 (--opt=debug + --opt=release + std::env::var/var_os native env check)")
 
 
+def verify_rust_aarch64_neon_and_regressions(compiler: str, dewlink: str, tmp: Path):
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+
+    # 1. AArch64 NEON intrinsics + vector load/store + min/max + rotl + integer compares
+    neon_inputs = ["stdlib/rust_rt.dew", "fixtures/rust/rust_aarch64_neon.rs"]
+    neon_obj = tmp / "rust_aarch64_neon.o"
+    neon_dbg = tmp / "rust_aarch64_neon_dbg.o"
+    neon_exe = tmp / "rust_aarch64_neon"
+    with open(neon_obj, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--verify-ir", "--opt=release", "--target", "aarch64", "--os", "linux", *neon_inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"rust_aarch64_neon aarch64 compile failed: {res.stderr.decode(errors='replace')}")
+    with open(neon_dbg, "wb") as f:
+        res = subprocess.run(
+            [
+                compiler,
+                "--verify-ir",
+                "--opt=release",
+                "--debug-info=full",
+                "--target",
+                "aarch64",
+                "--os",
+                "linux",
+                *neon_inputs,
+            ],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"rust_aarch64_neon debug compile failed: {res.stderr.decode(errors='replace')}")
+    if extract_text_bytes(neon_obj) != extract_text_bytes(neon_dbg):
+        raise RuntimeError("rust_aarch64_neon: .text mismatch between --opt=release and --debug-info=full")
+
+    objdump = shutil.which("llvm-objdump")
+    if not objdump:
+        raise RuntimeError("llvm-objdump is required for AArch64 NEON disassembly verification")
+    dis = run([objdump, "-d", str(neon_obj)], timeout=30).stdout
+    for mnem in ("ldr\tq", "str\tq", "fmin\t", "fmax\t", "umax\t", "cmeq\t", "cmgt\t", "cmhi\t"):
+        if mnem not in dis:
+            raise RuntimeError(f"rust_aarch64_neon aarch64 disassembly missing expected NEON instruction `{mnem.strip()}`")
+
+    run([dewlink, "--target", "aarch64", "--os", "linux", "--compiler", compiler, str(neon_obj), "-o", str(neon_exe)], env=env)
+    qemu_a64 = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if qemu_a64:
+        run([qemu_a64, str(neon_exe)], timeout=15)
+
+    # 2. Verify const aggregate indexing emits zero rust_rt_alloc calls and cross-segment
+    #    folded indexed store executes cleanly on aarch64 and riscv64
+    ca_obj = tmp / "rust_const_agg_and_folded_store.o"
+    if ca_obj.exists():
+        ca_dis = run([objdump, "-d", "--disassemble-symbols=dw_sum_const_table_hot", str(ca_obj)], timeout=30).stdout
+        if "rust_rt_alloc" in ca_dis:
+            raise RuntimeError("rust_const_agg_and_folded_store: sum_const_table_hot unexpectedly calls rust_rt_alloc")
+    for arch, qemu_names in (("aarch64", ("qemu-aarch64-static", "qemu-aarch64")), ("riscv64", ("qemu-riscv64-static", "qemu-riscv64"))):
+        arch_obj = tmp / f"rust_const_agg_and_folded_store_{arch}.o"
+        arch_exe = tmp / f"rust_const_agg_and_folded_store_{arch}"
+        if arch_obj.exists():
+            run([dewlink, "--target", arch, "--os", "linux", "--compiler", compiler, str(arch_obj), "-o", str(arch_exe)], env=env)
+            qbin = next((shutil.which(q) for q in qemu_names if shutil.which(q)), None)
+            if qbin:
+                run([qbin, str(arch_exe)], timeout=15)
+
+    # 3. Verify macOS aarch64 cross-compile of rust_rt + neon + const_agg
+    mac_obj = tmp / "rust_aarch64_neon_macos.o"
+    with open(mac_obj, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--verify-ir", "--opt=release", "--target", "aarch64", "--os", "macos", *neon_inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"rust_aarch64_neon macos-aarch64 compile failed: {res.stderr.decode(errors='replace')}")
+    print("  [ok] rust_aarch64_neon + const_agg + folded_store (aarch64/riscv64 QEMU + NEON objdump + macos-aarch64 --verify-ir)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build" / "dewdrop-dew"))
@@ -601,6 +687,7 @@ def main() -> int:
         ("rust_wave7_lowering_types", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_lowering_types.rs"]),
         ("rust_wave7_stdlib_methods_cfg", ["stdlib/rust_rt.dew", "fixtures/rust/rust_wave7_stdlib_methods_cfg.rs"]),
         ("rust_issue_276", ["stdlib/rust_rt.dew", "fixtures/rust/rust_issue_276.rs"]),
+        ("rust_const_agg_and_folded_store", ["stdlib/rust_rt.dew", "fixtures/rust/rust_const_agg_and_folded_store.rs"]),
         (
             "interop_6lang_repr_rust",
             [
@@ -646,6 +733,7 @@ def main() -> int:
         for name, inputs in fixtures:
             verify_rust_fixture(args.compiler, args.dewlink, name, inputs, tmp)
         verify_rust_issue_276_env_and_debug(args.compiler, args.dewlink, tmp)
+        verify_rust_aarch64_neon_and_regressions(args.compiler, args.dewlink, tmp)
         verify_rust_unit_tests(args.compiler, args.dewlink, tmp)
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
         verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
