@@ -104,6 +104,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_c_lists_lambdas_ops.lean", 0),
     ("fixtures/lean/wave_c_ctors_do_destr.lean", 0),
     ("fixtures/lean/wave_c_stdlib_strings_proofs.lean", 0),
+    ("fixtures/lean/wave_integration_traps.lean", 0),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [

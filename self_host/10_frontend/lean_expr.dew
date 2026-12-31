@@ -1683,6 +1683,131 @@ local fn le_project_tuple_idx(
 }
 
 // Emit an enum constructor (`Type.Variant` or unit/niche/tagged/newtype variant).
+// Validate that every populated payload slot on `owner` is type-valid and materializable
+// before handing off to `finish_payload` (prevents `records.dew` traps on unlaid-out or
+// mismatched Lean field types).
+fn lean_payload_ready(tape: &InstructionTape, owner: U32, module: Words, fields: U64) -> Bool {
+    if owner < TAPE_FIRST_NODE || owner >= tape.len() { return false; }
+    let base_field = (&tape.items[owner]).prop_2;
+    let base_desc = u32_low(fields);
+    let count = u32_high(fields);
+    if base_field >= tape.len() || tape.len() - base_field < count { return false; }
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        let desc = base_desc + i * 4u32;
+        if desc + 3u32 >= module.length { return false; }
+        let ty = module[desc + 2u32];
+        if ty == 0u32 { return false; }
+        if nominal_type(ty) && (ty - TY_NOMINAL_BASE >= module.length || module.length - (ty - TY_NOMINAL_BASE) < MOD_FN_STRIDE) {
+            return false;
+        }
+        let eff = repr_type(module, ty);
+        let slot_offset = module[desc + 3u32];
+        let child = (&tape.items[base_field + i]).prop_1;
+        if child == 0u32 || child >= tape.len() { return false; }
+        if (slot_offset & 512u32) != 0u32 || inline_aggregate(eff) {
+            if child < TAPE_FIRST_NODE { return false; }
+            let cstor = u32_low(aggregate_storage(tape, child));
+            if cstor < TAPE_FIRST_NODE || cstor >= tape.len() { return false; }
+            let cty = (&tape.items[cstor]).item_type.raw();
+            if cty == 0u32 { return false; }
+            if nominal_type(cty) && (cty - TY_NOMINAL_BASE >= module.length || module.length - (cty - TY_NOMINAL_BASE) < MOD_FN_STRIDE) {
+                return false;
+            }
+            if !freestanding_agg_type(module, cty) {
+                let target = unalias_rebrand(tape, cstor);
+                if target < TAPE_FIRST_NODE || target >= tape.len() { return false; }
+                let op = (&tape.items[target]).kind.raw();
+                let target_ty = (&tape.items[target]).item_type.raw();
+                if target_ty == 0u32 { return false; }
+                if nominal_type(target_ty) && (target_ty - TY_NOMINAL_BASE >= module.length || module.length - (target_ty - TY_NOMINAL_BASE) < MOD_FN_STRIDE) {
+                    return false;
+                }
+                let teff = repr_type(module, target_ty);
+                let ok_op = op == 6u32 || op == 8u32 || op == 1u32 || op == OP_PHI ||
+                    op == 43u32 || op == 48u32 || op == 54u32 ||
+                    owned_array(teff) || nominal_ref(teff) ||
+                    ((op == 13u32 || op == 53u32) && nominal_type(teff));
+                if !ok_op { return false; }
+            }
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Look up a struct field's default expression span `:= default` inside `shape`'s `structure` body.
+local fn le_find_struct_field_default(module: Words, shape: U32, fns: U32, fne: U32) -> U64 {
+    let smeta = lean_find_fn_meta(module, shape);
+    if smeta == 0u32 || smeta + LFN_WORDS > module.length || fns >= fne { return 0u64; }
+    let bs = module[smeta + LFN_OFF_BODY_START];
+    let be = module[smeta + LFN_OFF_BODY_END];
+    var cur = if bs <= be { bs } else { be };
+    while cur < be {
+        invariant cur <= be
+        decreases be - cur
+        let ft = lean_scan(cur, be);
+        if lean_tok_is_empty(ft) { break; }
+        let fte = u32_high(ft);
+        if fte <= cur || fte > be { break; }
+        if lean_op_id(ft) == LOP_SEMI { cur = fte; continue; }
+        // Scan until end of line (same line or `;`)
+        var le = be;
+        var lc = fte;
+        var prev_e = fte;
+        while lc < be {
+            invariant lc <= be
+            decreases be - lc
+            let lt = lean_scan(lc, be);
+            if lean_tok_is_empty(lt) { le = be; break; }
+            if lean_op_id(lt) == LOP_SEMI || lean_has_newline_between(prev_e, u32_low(lt)) {
+                le = u32_low(lt);
+                break;
+            }
+            var ln = u32_high(lt);
+            let lop = lean_op_id(lt);
+            if lop == LOP_LPAREN { ln = lean_skip_balanced(lt, be, 40u32, 41u32); }
+            else if lop == LOP_LBRACKET { ln = lean_skip_balanced(lt, be, 91u32, 93u32); }
+            else if lop == LOP_LBRACE { ln = lean_skip_balanced(lt, be, 123u32, 125u32); }
+            else if lop == LOP_LANGLE { ln = lean_skip_balanced_angle(lt, be); }
+            if ln <= lc || ln > be { break; }
+            prev_e = ln;
+            lc = ln;
+        }
+        if lean_tok_is_ident(ft) && lean_scope_span_eq(u32_low(ft), fte, fns, fne) {
+            let col = lean_scan(fte, le);
+            if lean_op_id(col) == LOP_COLON {
+                var ac = if u32_high(col) <= le { u32_high(col) } else { le };
+                while ac < le {
+                    invariant ac <= le
+                    decreases le - ac
+                    let at = lean_scan(ac, le);
+                    if lean_tok_is_empty(at) { break; }
+                    if lean_op_id(at) == LOP_ASSIGN {
+                        let ds = lean_skip_ws(u32_high(at), le);
+                        if ds < le { return u32_pair(ds, le); }
+                        return 0u64;
+                    }
+                    var an = u32_high(at);
+                    let aop = lean_op_id(at);
+                    if aop == LOP_LPAREN { an = lean_skip_balanced(at, le, 40u32, 41u32); }
+                    else if aop == LOP_LBRACKET { an = lean_skip_balanced(at, le, 91u32, 93u32); }
+                    else if aop == LOP_LBRACE { an = lean_skip_balanced(at, le, 123u32, 125u32); }
+                    else if aop == LOP_LANGLE { an = lean_skip_balanced_angle(at, le); }
+                    if an <= ac || an > le { break; }
+                    ac = an;
+                }
+            }
+            return 0u64;
+        }
+        if le <= cur || le > be { break; }
+        cur = le;
+    }
+    0u64
+}
+
 local fn le_emit_enum_ctor(
     module: Words,
     tape: &InstructionTape,
@@ -1692,6 +1817,11 @@ local fn le_emit_enum_ctor(
     ctx: Words
 ) -> U64 {
     let ty = shape + TY_NOMINAL_BASE;
+    if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+        if ensure_type_layout(module, ty, 0u32) != 0u32 || module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+            return le_err(ctx, ctx[LCTX_END_POS]);
+        }
+    }
     let form = module[variant + VARIANT_FORM];
     let tag = module[variant + LMOD_VAR_TAG];
     let fcount = module[variant + VARIANT_FIELD_COUNT];
@@ -1741,6 +1871,9 @@ local fn le_emit_enum_ctor(
         (&tape.items[base_slot + i]).prop_1 = v;
         i = i + 1u32;
     }
+    if !lean_payload_ready(tape, owner, module, u32_pair(fbase, fcount)) {
+        return le_err(ctx, ctx[LCTX_END_POS]);
+    }
     let _ = finish_payload(tape, owner, module, u32_pair(fbase, fcount), caller, false);
     if ctx[LCTX_PROOF_MODE] == 0u32 {
         let _ = materialize_local(tape, owner, module, caller);
@@ -1771,7 +1904,12 @@ local fn le_intern_option_type(module: Words, elem_ty: U32) -> U32 {
     let spec_row = intern_specialization(module, opt_decl, &targs);
     if spec_row == 0u32 { return 0u32; }
     prove spec_row != 0u32
-    spec_row + TY_NOMINAL_BASE
+    if type_contains_math(module, elem_ty, 128u32) {
+        module[spec_row + MOD_FN_SIG_FLAGS] = module[spec_row + MOD_FN_SIG_FLAGS] | MOD_FLAG_SPEC_ENUM;
+    }
+    let opt_ty = spec_row + TY_NOMINAL_BASE;
+    if ensure_type_layout(module, opt_ty, 0u32) != 0u32 { return 0u32; }
+    opt_ty
 }
 
 // Demote math-only types (`TY_MATH_NAT`, `TY_MATH_INT`, `MathSeq<T>`) to executable runtime
@@ -1803,9 +1941,12 @@ local fn le_exec_demote_ty(module: Words, ty: U32) -> U32 {
 local fn le_option_variants(module: Words, opt_ty: U32) -> U64 {
     if !nominal_type(opt_ty) { return 0u64; }
     prove opt_ty >= TY_NOMINAL_BASE
-    let _ = ensure_type_layout(module, opt_ty, 0u32);
     let shape = opt_ty - TY_NOMINAL_BASE;
     if shape >= module.length || module.length - shape < MOD_FN_STRIDE { return 0u64; }
+    if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+        if ensure_type_layout(module, opt_ty, 0u32) != 0u32 { return 0u64; }
+    }
+    if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST { return 0u64; }
     if module[shape + MOD_FN_KIND] != MOD_KIND_ENUM || module[shape + MOD_FN_ARITY] != 2u32 { return 0u64; }
     let v0 = module[shape + MOD_FN_CALLS_HEAD];
     if v0 == 0u32 || v0 + 6u32 > module.length { return 0u64; }
@@ -6355,7 +6496,12 @@ local recursive fn le_lower_brace_expr(
         return le_err(ctx, u32_low(open_tok));
     }
     let shape = base_ty - TY_NOMINAL_BASE;
-    if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT {
+    if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+        if ensure_type_layout(module, base_ty, 0u32) != 0u32 {
+            return le_err(ctx, u32_low(open_tok));
+        }
+    }
+    if module[shape + MOD_FN_KIND] != MOD_KIND_STRUCT || module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
         return le_err(ctx, u32_low(open_tok));
     }
     let fbase = module[shape + MOD_FN_CALLS_HEAD];
@@ -6368,6 +6514,15 @@ local recursive fn le_lower_brace_expr(
     }
     let owner = constructor_owner(tape, module, shape);
     let _ = reserve_payload(tape, owner, fcount);
+
+    let filled: Array<U32> = [];
+    var fz = 0u32;
+    while fz < fcount {
+        invariant fz <= fcount
+        decreases fcount - fz
+        filled.push(if base_row != 0u32 { 1u32 } else { 0u32 });
+        fz = fz + 1u32;
+    }
 
     // Pre-populate all field slots from `base_row` when doing struct update `{ s with ... }`
     if base_row != 0u32 {
@@ -6435,9 +6590,13 @@ local recursive fn le_lower_brace_expr(
             let iidx = (idesc - ofbase) / LMOD_FLD_STRIDE;
             let islot2 = (&tape.items[inner_owner]).prop_2;
             (&tape.items[islot2 + iidx]).prop_1 = icoerced;
+            if !lean_payload_ready(tape, inner_owner, module, ofields) {
+                return le_err(ctx, fts);
+            }
             let _ = finish_payload(tape, inner_owner, module, ofields, caller, false);
             let outer_slot2 = (&tape.items[owner]).prop_2;
             (&tape.items[outer_slot2 + oidx]).prop_1 = inner_owner;
+            if oidx < filled.length { filled[oidx] = 1u32; }
         } else {
             let fdesc = declared_field(module, fields, fts, fte);
             if fdesc == 0u32 { return le_err(ctx, fts); }
@@ -6450,6 +6609,7 @@ local recursive fn le_lower_brace_expr(
             let fidx = (fdesc - fbase) / LMOD_FLD_STRIDE;
             let base_slot = (&tape.items[owner]).prop_2;
             (&tape.items[base_slot + fidx]).prop_1 = coerced;
+            if fidx < filled.length { filled[fidx] = 1u32; }
         }
         cur = ctx[LCTX_END_POS];
         let sep = lean_scan(cur, inner_lim);
@@ -6459,6 +6619,41 @@ local recursive fn le_lower_brace_expr(
         parsed_cnt = parsed_cnt + 1u32;
     }
 
+    // Fill any omitted fields from struct default expressions (`:= default`) or `TY_UNIT`;
+    // fail closed if any required field was omitted (never pass uninitialized slots to `finish_payload`).
+    var di = 0u32;
+    while di < fcount {
+        invariant di <= fcount
+        decreases fcount - di
+        if di < filled.length && filled[di] == 0u32 {
+            let fdesc = fbase + di * LMOD_FLD_STRIDE;
+            let fns = module[fdesc];
+            let fne = module[fdesc + 1u32];
+            let fty = module[fdesc + LMOD_FLD_TY];
+            let dspan = le_find_struct_field_default(module, shape, fns, fne);
+            var fval = 0u32;
+            if u32_low(dspan) < u32_high(dspan) {
+                let saved_end_d = ctx[LCTX_END_POS];
+                ctx[LCTX_EXPECTED_TY] = fty;
+                let dr = lean_lower_prec(u32_low(dspan), u32_high(dspan), 1u32, module, tape, ctx);
+                ctx[LCTX_EXPECTED_TY] = saved_exp;
+                ctx[LCTX_END_POS] = saved_end_d;
+                if u32_high(dr) == U32_MAX { return dr; }
+                fval = lean_coerce_value(tape, u32_low(dr), u32_high(dr), fty);
+            } else if fty == TY_UNIT {
+                fval = constant_node(tape, TY_UNIT, 0u64);
+            } else {
+                return le_err(ctx, u32_low(open_tok));
+            }
+            let base_slot = (&tape.items[owner]).prop_2;
+            (&tape.items[base_slot + di]).prop_1 = fval;
+        }
+        di = di + 1u32;
+    }
+
+    if !lean_payload_ready(tape, owner, module, fields) {
+        return le_err(ctx, u32_low(open_tok));
+    }
     let _ = finish_payload(tape, owner, module, fields, caller, false);
     ctx[LCTX_END_POS] = close_after;
     u32_pair(owner, base_ty)
@@ -6568,6 +6763,9 @@ local recursive fn le_lower_angle_ctor(
                 let base_slot = (&tape.items[owner]).prop_2;
                 (&tape.items[base_slot + fi]).prop_1 = v;
                 fi = fi + 1u32;
+            }
+            if !lean_payload_ready(tape, owner, module, u32_pair(fbase, fcount)) {
+                return le_err(ctx, u32_low(open_tok));
             }
             let _ = finish_payload(tape, owner, module, u32_pair(fbase, fcount), caller, false);
             return u32_pair(owner, saved_exp);
@@ -7351,6 +7549,9 @@ local recursive fn le_lower_ident(
                     let base_slot = (&tape.items[owner]).prop_2;
                     (&tape.items[base_slot + fi]).prop_1 = v;
                     fi = fi + 1u32;
+                }
+                if !lean_payload_ready(tape, owner, module, u32_pair(fbase, fcnt)) {
+                    return le_err(ctx, s);
                 }
                 let _ = finish_payload(tape, owner, module, u32_pair(fbase, fcnt), caller, false);
                 return u32_pair(owner, enum_row + TY_NOMINAL_BASE);
@@ -9988,6 +10189,9 @@ local recursive fn le_lower_atom_core(
                         let base_slot = (&tape.items[owner]).prop_2;
                         (&tape.items[base_slot + fi]).prop_1 = v;
                         fi = fi + 1u32;
+                    }
+                    if !lean_payload_ready(tape, owner, module, u32_pair(fbase, fcnt)) {
+                        return le_err(ctx, s);
                     }
                     let _ = finish_payload(tape, owner, module, u32_pair(fbase, fcnt), caller, false);
                     return u32_pair(owner, exp);

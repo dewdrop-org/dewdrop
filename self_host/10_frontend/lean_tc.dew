@@ -2788,7 +2788,53 @@ local fn ltc_lookup_bi_fn(module: Words, bi_tag: U32, fty: U32) -> U32 {
     ltc_find_impl_in_instance(module, hdr, iid, u32_pair(0u32, bi_tag))
 }
 
-// Emit a zero/default SSA value for field type `fty` (used by `deriving Inhabited`).
+// Emit a nullary enum variant default value (e.g. `Option.none`) for `deriving Inhabited`,
+// returning `0u32` if layout fails or the enum has no nullary variant.
+local fn ltc_emit_nullary_enum_default(
+    module: Words,
+    tape: &InstructionTape,
+    caller: U32,
+    ty: U32,
+    shape: U32
+) -> U32 {
+    if shape + MOD_FN_STRIDE > module.length { return 0u32; }
+    if module[shape + MOD_FN_KIND] != MOD_KIND_ENUM { return 0u32; }
+    if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+        if ensure_type_layout(module, ty, 0u32) != 0u32 || module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+            return 0u32;
+        }
+    }
+    var v = module[shape + MOD_FN_CALLS_HEAD];
+    var steps = 0u32;
+    while v != 0u32 && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        if v + 6u32 > module.length { return 0u32; }
+        let form = module[v + VARIANT_FORM];
+        let fcount = module[v + VARIANT_FIELD_COUNT];
+        if form == 0u32 || fcount == 0u32 {
+            let tag = module[v + 5u32];
+            if shape_is_unit_enum(module, shape) {
+                return constant_node(tape, ty, u32_pair(tag, 0u32));
+            }
+            if shape_is_niche_zero(module, shape) && form == 0u32 {
+                return constant_node(tape, ty, 0u64);
+            }
+            let owner = constructor_owner(tape, module, shape);
+            if caller != 0u32 { let _ = use_runtime(module, caller, 64u32); }
+            let _ = materialize_local(tape, owner, module, caller);
+            let tag_node = constant_node(tape, TY_U32, u32_pair(tag, 0u32));
+            let _ = store_inline_field(module, tape, owner, tag_node, 0u32);
+            return owner;
+        }
+        v = module[v + 4u32];
+        steps = steps + 1u32;
+    }
+    0u32
+}
+
+// Emit a zero/default SSA value for field type `fty` (used by `deriving Inhabited`),
+// returning `0u32` when no valid default SSA representation can be synthesized.
 local fn ltc_emit_default_val(module: Words, tape: &InstructionTape, caller: U32, fty: U32) -> U32 {
     if fty == TY_MATH_INT || fty == TY_MATH_NAT {
         prove fty >= TY_MATH_INT && fty <= TY_MATH_NAT
@@ -2801,6 +2847,17 @@ local fn ltc_emit_default_val(module: Words, tape: &InstructionTape, caller: U32
     if fty == TY_BOOL || integer_type(fty) || fty == TY_UNIT {
         return constant_node(tape, fty, 0u64);
     }
+    if fty == TY_STRING {
+        let ent = blob_literal_entry(module, caller, 0u32, 0u32, 0u32, false);
+        return value_node(tape, OP_BYTES_LITERAL, ent, 0u32, TY_STRING);
+    }
+    if proof_is_math_seq_ty(fty) {
+        return value_node(tape, OP_SEQ_EMPTY, 0u32, 0u32, fty);
+    }
+    let eff_f = repr_type(module, fty);
+    if owned_array(eff_f) {
+        return allocate_aggregate(tape, module, caller, fty);
+    }
     if nominal_type(fty) {
         let shape = fty - TY_NOMINAL_BASE;
         if shape + MOD_FN_STRIDE <= module.length && module[shape + MOD_FN_KIND] == MOD_KIND_ENUM &&
@@ -2808,10 +2865,10 @@ local fn ltc_emit_default_val(module: Words, tape: &InstructionTape, caller: U32
             return constant_node(tape, fty, 0u64);
         }
         let def_fn = ltc_lookup_bi_fn(module, LTC_BICLS_INHABITED, fty);
-        if def_fn != 0u32 && module[def_fn + MOD_FN_ARITY] == 0u32 {
+        if def_fn != 0u32 && def_fn != caller && module[def_fn + MOD_FN_ARITY] == 0u32 {
             if type_needs_drop(module, fty, 0u32) {
                 record_diagnostic(module, DIAG_UNDROPPED_VALUE, if caller < module.length { module[caller] } else { 0u32 });
-                return constant_node(tape, TY_U64, 0u64);
+                return 0u32;
             }
             let eff_ret = repr_type(module, fty);
             let agg_ret = aggregate_type(eff_ret);
@@ -2825,8 +2882,11 @@ local fn ltc_emit_default_val(module: Words, tape: &InstructionTape, caller: U32
             let cr = value_node(tape, OP_CALL, def_fn, first_a, fty);
             return if agg_ret { sret_d } else { cr };
         }
+        if shape + MOD_FN_STRIDE <= module.length && module[shape + MOD_FN_KIND] == MOD_KIND_ENUM {
+            return ltc_emit_nullary_enum_default(module, tape, caller, fty, shape);
+        }
     }
-    constant_node(tape, TY_U64, 0u64)
+    0u32
 }
 
 // Lower a synthesized `deriving` method (`LTC_BODY_DERIVED_*`) directly into SSA `tape`
@@ -2845,6 +2905,9 @@ fn ltc_lower_derived_fn(fn_row: U32, module: Words, tape: &InstructionTape) -> U
     let skind = module[shape + MOD_FN_KIND];
     let arity = module[fn_row + MOD_FN_ARITY];
     let result_ty = module[fn_row + MOD_FN_RETURN_TYPE];
+    if result_ty != 0u32 && type_needs_drop(module, result_ty, 0u32) {
+        return expression_diagnostic(module, module[fn_row], module[fn_row + 1u32], DIAG_UNDROPPED_VALUE);
+    }
     let fs_sret = wasm_freestanding_sret_type(module, result_ty);
     let param_shift = if fs_sret { 1u32 } else { 0u32 };
 
@@ -2913,6 +2976,11 @@ fn ltc_lower_derived_fn(fn_row: U32, module: Words, tape: &InstructionTape) -> U
         }
     } else if body_mode == LTC_BODY_DERIVED_INHABITED {
         if skind == MOD_KIND_STRUCT {
+            if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+                if ensure_type_layout(module, target_ty, 0u32) != 0u32 || module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST {
+                    return expression_error(module[fn_row + MOD_FN_NAME_START]);
+                }
+            }
             let fbase = module[shape + MOD_FN_CALLS_HEAD];
             let fcnt = module[shape + MOD_FN_ARITY];
             let _ = use_runtime(module, fn_row, 64u32);
@@ -2924,14 +2992,22 @@ fn ltc_lower_derived_fn(fn_row: U32, module: Words, tape: &InstructionTape) -> U
                 decreases fcnt - fi
                 let fty = module[fbase + fi * LTC_FLD_STRIDE + LTC_FLD_TY];
                 let zv = ltc_emit_default_val(module, tape, fn_row, fty);
+                if zv == 0u32 { return expression_error(module[fn_row + MOD_FN_NAME_START]); }
                 let base_slot = (&tape.items[owner]).prop_2;
                 (&tape.items[base_slot + fi]).prop_1 = zv;
                 fi = fi + 1u32;
             }
+            if !lean_payload_ready(tape, owner, module, u32_pair(fbase, fcnt)) {
+                return expression_error(module[fn_row + MOD_FN_NAME_START]);
+            }
             let _ = finish_payload(tape, owner, module, u32_pair(fbase, fcnt), fn_row, false);
             ret_val = owner;
+        } else if skind == MOD_KIND_ENUM {
+            let ev = ltc_emit_nullary_enum_default(module, tape, fn_row, target_ty, shape);
+            if ev == 0u32 { return expression_error(module[fn_row + MOD_FN_NAME_START]); }
+            ret_val = ev;
         } else {
-            ret_val = constant_node(tape, target_ty, 0u64);
+            return expression_error(module[fn_row + MOD_FN_NAME_START]);
         }
     } else if body_mode == LTC_BODY_DERIVED_ORD {
         // Full lexicographic ordering across ALL struct fields: 0 = LT, 1 = EQ, 2 = GT.
