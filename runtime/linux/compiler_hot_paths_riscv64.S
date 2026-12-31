@@ -766,6 +766,8 @@ fast_entry dh_source_scan_token
     li a3, 98               /* 'b' */
     beq t1, a3, .Ltok_b
     li a3, 119              /* 'w' */
+    beq t1, a3, .Ltok_bw
+    li a3, 102              /* 'f' */
     bne t1, a3, .Ltok_ident
 .Ltok_bw:
     bgeu t2, t3, .Ltok_bw_end

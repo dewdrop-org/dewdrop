@@ -117,7 +117,8 @@ check profile_caps_flags="": dew dewtest check-stdlib-manifest
     run_wave \
         struct_borrows "$py" scripts/check_struct_borrows.py --compiler "$comp" -- \
         profile_caps "$py" scripts/check_profile_caps.py --compiler "$comp" {{ profile_caps_flags }} -- \
-        impl_decorators "$py" scripts/check_impl_decorators.py --compiler "$comp" --dewtest build/dewtest
+        impl_decorators "$py" scripts/check_impl_decorators.py --compiler "$comp" --dewtest build/dewtest -- \
+        template_strings "$py" scripts/check_template_strings.py --compiler "$comp" --dew build/dew --dewtest build/dewtest --dewfmt build/dewfmt
 
 check-stdlib: self-host dewlink check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
