@@ -146,6 +146,7 @@ const VPLAN_FLAG_VLA: U32 = 128
 const VPLAN_FLAG_VALIDATED: U32 = 256
 const VPLAN_FLAG_FP_PARALLEL_DAG: U32 = 512
 const VPLAN_FLAG_LIM_SUB: U32 = 1024
+const VPLAN_FLAG_SWAR_ONLY: U32 = 2048
 
 // Stream descriptor flags (`streams[sid*8 + 5]`)
 const VSTREAM_FLAG_READ: U32 = 1
@@ -3175,6 +3176,9 @@ fn vp_match_u32_to_f64_bittrick_it(tape: &InstructionTape, id: U32) -> U32 {
     if (&tape.items[ol]).kind.raw() == OP_CONST && vp_const_bits_it(tape, ol) == VPLAN_F64_MAGIC_HI { pair_id = orr; }
     else if (&tape.items[orr]).kind.raw() == OP_CONST && vp_const_bits_it(tape, orr) == VPLAN_F64_MAGIC_HI { pair_id = ol; }
     else { return 0u32; }
+    if (&tape.items[pair_id]).kind.raw() == OP_I64_EXTEND_I32_U {
+        return vp_unalias_it(tape, (&tape.items[pair_id]).prop_1);
+    }
     if (&tape.items[pair_id]).kind.raw() != OP_U32_PAIR { return 0u32; }
     let hi = vp_unalias_it(tape, (&tape.items[pair_id]).prop_2);
     if hi < TAPE_FIRST_NODE || hi >= n_nodes || (&tape.items[hi]).kind.raw() != OP_CONST || vp_const_bits_it(tape, hi) != 0u64 { return 0u32; }
@@ -5594,7 +5598,9 @@ fn vp_try_skip_scan_into_it(
     let costs = vp_cost_nodes(prof, ctx.nodes, common_scale, 25u32);
     if costs == U64_MAX { return false; }
 
-    let pflags = hinfo[9] | VPLAN_FLAG_REENTRANT |
+    let swar_flag = if (target_profile_flags(prof) & (TPROF_VEC_AVX2 | TPROF_VEC_SSE2 | TPROF_VEC_NEON | TPROF_VEC_RVV | TPROF_VEC_WASM_SIMD128)) == 0u32 &&
+        (target_profile_flags(prof) & TPROF_SWAR_SKIP) != 0u32 { VPLAN_FLAG_SWAR_ONLY } else { 0u32 };
+    let pflags = hinfo[9] | VPLAN_FLAG_REENTRANT | swar_flag |
         (if any_fp { VPLAN_FLAG_IS_FP } else { 0u32 }) |
         (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 });
     let meta: Array<U32> = [
@@ -5690,6 +5696,7 @@ fn vp_try_skip_scan_raw_it(
 
     var ld = 0u32;
     var bbr = 0u32;
+    var pre_idx_upd = 0u32;
     if body >= lb { return false; }
     id = body + 1u32;
     while id < lb {
@@ -5707,6 +5714,8 @@ fn vp_try_skip_scan_raw_it(
             let rmcls = vp_classify_raw_mem_op_it(tape, id);
             if rmcls == U32_MAX || (rmcls & 7u32) != 0u32 || ld != 0u32 { return false; }
             ld = id;
+        } else if ld != 0u32 && pre_idx_upd == 0u32 && vp_match_add_const_it(tape, id, idx_phi, 1u32) == 1u32 {
+            pre_idx_upd = id;
         }
         id = id + 1u32;
     }
@@ -5747,157 +5756,223 @@ fn vp_try_skip_scan_raw_it(
 
     let t_blk = (&tape.items[bbr]).prop_2;
     let f_blk = (&tape.items[bbr]).prop_6;
+    var inv_node2 = 0u32;
+    var cpred2 = U32_MAX;
     var attempt = 0u32;
     var lockstep_phi = 0u32;
     var lockstep_upd = 0u32;
     var fast_idx_upd = 0u32;
     var matched_arm = false;
     while attempt < 2u32 && !matched_arm {
-        let start_blk = if attempt == 0u32 { t_blk } else { f_blk };
-        if start_blk > bbr && start_blk < lb && (&tape.items[start_blk]).kind.raw() == OP_BLOCK {
-            let vals: Array<U32> = [idx_phi];
-            var hi_k = 0u32;
-            while hi_k < hdr_phis.length { vals.push(hdr_phis[hi_k]); hi_k = hi_k + 1u32; }
-            var cur_b = start_blk;
-            var got_idx = 0u32;
-            var got_ls_i = U32_MAX;
-            var got_ls_u = 0u32;
-            var ok_arm = true;
-            var hops = 0u32;
-            while hops < 5u32 && ok_arm {
-                var sr = cur_b + 1u32;
-                var edge = 0u32;
-                while sr <= lb {
-                    let sop = (&tape.items[sr]).kind.raw();
-                    if vp_is_meta_op(sop) || sop == OP_PHI {
-                        sr = sr + 1u32; continue;
-                    }
-                    if sop == OP_EDGE { edge = sr; break; }
-                    if got_idx == 0u32 && vp_match_add_const_it(tape, sr, vals[0], 1u32) == 1u32 {
-                        vals[0] = sr; got_idx = sr; sr = sr + 1u32; continue;
-                    }
-                    var matched_ls = false;
-                    if got_ls_i == U32_MAX {
-                        var pk = 0u32;
-                        while pk < hdr_phis.length {
-                            if vp_match_add_one_any_it(tape, sr, vals[1u32 + pk]) {
-                                vals[1u32 + pk] = sr;
-                                got_ls_i = pk;
-                                got_ls_u = sr;
-                                matched_ls = true;
-                                break;
-                            }
-                            pk = pk + 1u32;
+        let br_top = if attempt == 0u32 { t_blk } else { f_blk };
+        // Also support 2-sentinel parser scan loops (e.g. JSON string scan for '"' and '\\'):
+        // if br_top begins with a second comparison on the same loaded byte `ld`, test its arms.
+        var sub_cnt = 1u32;
+        var sub_b0 = br_top;
+        var sub_b1 = 0u32;
+        var sub_inv2 = 0u32;
+        var sub_pred2 = U32_MAX;
+        if br_top > bbr && br_top < lb && (&tape.items[br_top]).kind.raw() == OP_BLOCK {
+            var sr0 = br_top + 1u32;
+            var bbr2 = 0u32;
+            var pure_to_bbr2 = true;
+            while sr0 < lb {
+                invariant sr0 <= lb
+                decreases lb - sr0
+                let op2 = (&tape.items[sr0]).kind.raw();
+                if vp_is_meta_op(op2) || op2 == OP_PHI { sr0 = sr0 + 1u32; continue; }
+                if op2 == OP_BRANCH { bbr2 = sr0; break; }
+                if op2 == OP_BLOCK || op2 == OP_EDGE || vp_is_forbidden_body_op(op2) { pure_to_bbr2 = false; break; }
+                sr0 = sr0 + 1u32;
+            }
+            if pure_to_bbr2 && bbr2 != 0u32 {
+                let bcmp2 = vp_unalias_it(tape, (&tape.items[bbr2]).prop_1);
+                if bcmp2 >= TAPE_FIRST_NODE && bcmp2 < n_nodes {
+                    let bp2 = vp_map_cmp_pred((&tape.items[bcmp2]).kind.raw());
+                    if bp2 != U32_MAX && bp2 != VEC_CMP_LT_S && bp2 != VEC_CMP_LE_S &&
+                        bp2 != VEC_CMP_GT_S && bp2 != VEC_CMP_GE_S {
+                        let cl2 = vp_unwrap_zext_u8_it(tape, vp_unalias_it(tape, (&tape.items[bcmp2]).prop_1));
+                        let cr2 = vp_unwrap_zext_u8_it(tape, vp_unalias_it(tape, (&tape.items[bcmp2]).prop_2));
+                        if cl2 == ld && vp_is_inv_it(tape, cr2, hdr, &inv_phis) && vp_is_u8_range_safe_it(tape, cr2) {
+                            sub_inv2 = cr2; sub_pred2 = bp2;
+                            sub_b0 = (&tape.items[bbr2]).prop_2;
+                            sub_b1 = (&tape.items[bbr2]).prop_6;
+                            sub_cnt = 2u32;
+                        } else if cr2 == ld && vp_is_inv_it(tape, cl2, hdr, &inv_phis) && vp_is_u8_range_safe_it(tape, cl2) {
+                            sub_inv2 = cl2; sub_pred2 = vp_flip_cmp_pred(bp2);
+                            sub_b0 = (&tape.items[bbr2]).prop_2;
+                            sub_b1 = (&tape.items[bbr2]).prop_6;
+                            sub_cnt = 2u32;
                         }
                     }
-                    if !matched_ls { ok_arm = false; break; }
-                    sr = sr + 1u32;
                 }
-                if !ok_arm || edge == 0u32 { ok_arm = false; break; }
-                let tgt = (&tape.items[edge]).prop_2;
-                if tgt == hdr {
-                    if got_idx == 0u32 { ok_arm = false; break; }
-                    var seen_idx = false;
-                    var seen_ls = false;
-                    if (&tape.items[edge]).prop_6 != 0u32 {
-                        let dp0 = (&tape.items[edge]).prop_6;
-                        let sv0 = vp_unalias_it(tape, (&tape.items[edge]).prop_1);
-                        if dp0 == idx_phi {
-                            if sv0 != vals[0] { ok_arm = false; }
-                            else { seen_idx = true; }
-                        } else {
-                            var found_p0 = false;
-                            var pk0 = 0u32;
-                            while pk0 < hdr_phis.length {
-                                if dp0 == hdr_phis[pk0] {
-                                    if sv0 != vals[1u32 + pk0] { ok_arm = false; }
-                                    else if pk0 == got_ls_i { seen_ls = true; }
-                                    found_p0 = true;
+            }
+        }
+        let sub_lim = sub_cnt;
+        var sub_i = 0u32;
+        while sub_i < sub_lim {
+            invariant sub_i <= sub_lim
+            decreases sub_lim - sub_i
+            if matched_arm { break; }
+            let next_sub = sub_i + 1u32;
+            prove next_sub <= sub_lim;
+            let start_blk = if sub_i == 0u32 { sub_b0 } else { sub_b1 };
+            if start_blk > bbr && start_blk < lb && (&tape.items[start_blk]).kind.raw() == OP_BLOCK {
+                let vals: Array<U32> = [if pre_idx_upd != 0u32 { pre_idx_upd } else { idx_phi }];
+                var hi_k = 0u32;
+                while hi_k < hdr_phis.length { vals.push(hdr_phis[hi_k]); hi_k = hi_k + 1u32; }
+                var cur_b = start_blk;
+                var got_idx = pre_idx_upd;
+                var got_ls_i = U32_MAX;
+                var got_ls_u = 0u32;
+                var ok_arm = true;
+                var hops = 0u32;
+                while hops < 5u32 && ok_arm {
+                    var sr = cur_b + 1u32;
+                    var edge = 0u32;
+                    while sr <= lb {
+                        let sop = (&tape.items[sr]).kind.raw();
+                        if vp_is_meta_op(sop) || sop == OP_PHI {
+                            sr = sr + 1u32; continue;
+                        }
+                        if sop == OP_EDGE { edge = sr; break; }
+                        if got_idx == 0u32 && vp_match_add_const_it(tape, sr, vals[0], 1u32) == 1u32 {
+                            vals[0] = sr; got_idx = sr; sr = sr + 1u32; continue;
+                        }
+                        var matched_ls = false;
+                        if got_ls_i == U32_MAX {
+                            var pk = 0u32;
+                            while pk < hdr_phis.length {
+                                if vp_match_add_one_any_it(tape, sr, vals[1u32 + pk]) {
+                                    vals[1u32 + pk] = sr;
+                                    got_ls_i = pk;
+                                    got_ls_u = sr;
+                                    matched_ls = true;
                                     break;
                                 }
-                                pk0 = pk0 + 1u32;
+                                pk = pk + 1u32;
                             }
-                            if !found_p0 && dp0 != sv0 { ok_arm = false; }
                         }
+                        if !matched_ls { ok_arm = false; break; }
+                        sr = sr + 1u32;
                     }
-                    var mv = (&tape.items[edge]).prop_3;
-                    while ok_arm && mv != 0u32 && mv < n_nodes {
-                        if vp_live_move_it(tape, mv) {
-                            let dp = (&tape.items[mv]).prop_6;
-                            let sv = vp_unalias_it(tape, (&tape.items[mv]).prop_1);
-                            if dp == idx_phi {
-                                if sv != vals[0] { ok_arm = false; break; }
-                                seen_idx = true;
+                    if !ok_arm || edge == 0u32 { ok_arm = false; break; }
+                    let tgt = (&tape.items[edge]).prop_2;
+                    if tgt == hdr {
+                        if got_idx == 0u32 { ok_arm = false; break; }
+                        var seen_idx = false;
+                        var seen_ls = false;
+                        if (&tape.items[edge]).prop_6 != 0u32 {
+                            let dp0 = (&tape.items[edge]).prop_6;
+                            let sv0 = vp_unalias_it(tape, (&tape.items[edge]).prop_1);
+                            if dp0 == idx_phi {
+                                if sv0 != vals[0] { ok_arm = false; }
+                                else { seen_idx = true; }
                             } else {
-                                var found_p = false;
-                                var pk = 0u32;
-                                while pk < hdr_phis.length {
-                                    if dp == hdr_phis[pk] {
-                                        if sv != vals[1u32 + pk] { ok_arm = false; }
-                                        else if pk == got_ls_i { seen_ls = true; }
-                                        found_p = true;
+                                var found_p0 = false;
+                                var pk0 = 0u32;
+                                while pk0 < hdr_phis.length {
+                                    if dp0 == hdr_phis[pk0] {
+                                        if sv0 != vals[1u32 + pk0] { ok_arm = false; }
+                                        else if pk0 == got_ls_i { seen_ls = true; }
+                                        found_p0 = true;
                                         break;
                                     }
-                                    pk = pk + 1u32;
+                                    pk0 = pk0 + 1u32;
                                 }
-                                if !found_p && dp != sv { ok_arm = false; }
-                                if !ok_arm { break; }
+                                if !found_p0 && dp0 != sv0 { ok_arm = false; }
                             }
                         }
-                        mv = (&tape.items[mv]).prop_2;
-                    }
-                    if ok_arm && seen_idx && (got_ls_i == U32_MAX || seen_ls) {
-                        if attempt == 0u32 {
-                            let inv_p = vp_invert_cmp_pred(cpred);
-                            if inv_p == U32_MAX { ok_arm = false; }
-                            else { cpred = inv_p; }
-                        }
-                        if ok_arm {
-                            fast_idx_upd = got_idx;
-                            if got_ls_i != U32_MAX {
-                                lockstep_phi = hdr_phis[got_ls_i];
-                                lockstep_upd = got_ls_u;
+                        var mv = (&tape.items[edge]).prop_3;
+                        while ok_arm && mv != 0u32 && mv < n_nodes {
+                            if vp_live_move_it(tape, mv) {
+                                let dp = (&tape.items[mv]).prop_6;
+                                let sv = vp_unalias_it(tape, (&tape.items[mv]).prop_1);
+                                if dp == idx_phi {
+                                    if sv != vals[0] { ok_arm = false; break; }
+                                    seen_idx = true;
+                                } else {
+                                    var found_p = false;
+                                    var pk = 0u32;
+                                    while pk < hdr_phis.length {
+                                        if dp == hdr_phis[pk] {
+                                            if sv != vals[1u32 + pk] { ok_arm = false; }
+                                            else if pk == got_ls_i { seen_ls = true; }
+                                            found_p = true;
+                                            break;
+                                        }
+                                        pk = pk + 1u32;
+                                    }
+                                    if !found_p && dp != sv { ok_arm = false; }
+                                    if !ok_arm { break; }
+                                }
                             }
-                            matched_arm = true;
+                            mv = (&tape.items[mv]).prop_2;
                         }
+                        if ok_arm && seen_idx && (got_ls_i == U32_MAX || seen_ls) {
+                            var p1 = cpred;
+                            if attempt == 0u32 {
+                                p1 = vp_invert_cmp_pred(p1);
+                                if p1 == U32_MAX { ok_arm = false; }
+                            }
+                            var p2 = sub_pred2;
+                            if ok_arm && sub_inv2 != 0u32 && sub_i == 0u32 {
+                                p2 = vp_invert_cmp_pred(p2);
+                                if p2 == U32_MAX { ok_arm = false; }
+                            }
+                            if ok_arm {
+                                cpred = p1;
+                                if sub_inv2 != 0u32 {
+                                    inv_node2 = sub_inv2;
+                                    cpred2 = p2;
+                                }
+                                fast_idx_upd = got_idx;
+                                if got_ls_i != U32_MAX {
+                                    lockstep_phi = hdr_phis[got_ls_i];
+                                    lockstep_upd = got_ls_u;
+                                }
+                                matched_arm = true;
+                            }
+                        }
+                        break;
                     }
-                    break;
-                }
-                if tgt <= cur_b || tgt >= lb || (&tape.items[tgt]).kind.raw() != OP_BLOCK { ok_arm = false; break; }
-                let next_vals: Array<U32> = [];
-                var vk = 0u32;
-                while vk < vals.length { next_vals.push(vals[vk]); vk = vk + 1u32; }
-                if (&tape.items[edge]).prop_6 != 0u32 {
-                    let dp = (&tape.items[edge]).prop_6;
-                    let sv = vp_unalias_it(tape, (&tape.items[edge]).prop_1);
-                    var matched_v = false;
-                    vk = 0u32;
-                    while vk < vals.length {
-                        if vals[vk] == sv { next_vals[vk] = dp; matched_v = true; }
-                        vk = vk + 1u32;
-                    }
-                    if !matched_v { ok_arm = false; break; }
-                }
-                var mv2 = (&tape.items[edge]).prop_3;
-                while mv2 != 0u32 && mv2 < n_nodes {
-                    if vp_live_move_it(tape, mv2) {
-                        let dp = (&tape.items[mv2]).prop_6;
-                        let sv = vp_unalias_it(tape, (&tape.items[mv2]).prop_1);
+                    if tgt <= cur_b || tgt >= lb || (&tape.items[tgt]).kind.raw() != OP_BLOCK { ok_arm = false; break; }
+                    let next_vals: Array<U32> = [];
+                    var vk = 0u32;
+                    while vk < vals.length { next_vals.push(vals[vk]); vk = vk + 1u32; }
+                    if (&tape.items[edge]).prop_6 != 0u32 {
+                        let dp = (&tape.items[edge]).prop_6;
+                        let sv = vp_unalias_it(tape, (&tape.items[edge]).prop_1);
                         var matched_v = false;
                         vk = 0u32;
                         while vk < vals.length {
                             if vals[vk] == sv { next_vals[vk] = dp; matched_v = true; }
                             vk = vk + 1u32;
                         }
-                        if !matched_v && dp != sv { ok_arm = false; break; }
+                        if !matched_v { ok_arm = false; break; }
                     }
-                    mv2 = (&tape.items[mv2]).prop_2;
+                    var mv2 = (&tape.items[edge]).prop_3;
+                    while mv2 != 0u32 && mv2 < n_nodes {
+                        if vp_live_move_it(tape, mv2) {
+                            let dp = (&tape.items[mv2]).prop_6;
+                            let sv = vp_unalias_it(tape, (&tape.items[mv2]).prop_1);
+                            var matched_v = false;
+                            vk = 0u32;
+                            while vk < vals.length {
+                                if vals[vk] == sv { next_vals[vk] = dp; matched_v = true; }
+                                vk = vk + 1u32;
+                            }
+                            if !matched_v && dp != sv { ok_arm = false; break; }
+                        }
+                        mv2 = (&tape.items[mv2]).prop_2;
+                    }
+                    vk = 0u32;
+                    while vk < vals.length { vals[vk] = next_vals[vk]; vk = vk + 1u32; }
+                    cur_b = tgt;
+                    hops = hops + 1u32;
                 }
-                vk = 0u32;
-                while vk < vals.length { vals[vk] = next_vals[vk]; vk = vk + 1u32; }
-                cur_b = tgt;
-                hops = hops + 1u32;
             }
+            sub_i = next_sub;
         }
         attempt = attempt + 1u32;
     }
@@ -5931,6 +6006,11 @@ fn vp_try_skip_scan_raw_it(
     let sid = vp_add_stream_it(tape, &streams, owner, aff, mcls, ld);
     let iidx = vp_find_or_add_inv_it(tape, &invs, inv_node, 0u32, false);
     if sid == U32_MAX || iidx == U32_MAX { return false; }
+    var iidx2 = U32_MAX;
+    if inv_node2 != 0u32 {
+        iidx2 = vp_find_or_add_inv_it(tape, &invs, inv_node2, 0u32, false);
+        if iidx2 == U32_MAX { return false; }
+    }
     if lim_sub != 0u32 {
         invs.push(lim_sub);
         invs.push((if is_wide_idx { 3u32 } else { 2u32 }) << 8);
@@ -5938,12 +6018,21 @@ fn vp_try_skip_scan_raw_it(
     nodes.push(VEC_PLAN_LOAD); nodes.push(0u32); nodes.push(sid); nodes.push(u32_high(aff));
     nodes.push(VEC_PLAN_SPLAT); nodes.push(1u32); nodes.push(iidx); nodes.push(0u32);
     nodes.push(VEC_PLAN_CMP); nodes.push(2u32); nodes.push(cpred); nodes.push(0u32 | (1u32 << 8));
+    var n_vregs = 3u32;
+    if inv_node2 != 0u32 {
+        nodes.push(VEC_PLAN_SPLAT); nodes.push(3u32); nodes.push(iidx2); nodes.push(0u32);
+        nodes.push(VEC_PLAN_CMP); nodes.push(4u32); nodes.push(cpred2); nodes.push(0u32 | (3u32 << 8));
+        nodes.push(VEC_PLAN_BIN); nodes.push(5u32); nodes.push(OP_VEC_OR); nodes.push(2u32 | (4u32 << 8));
+        n_vregs = 6u32;
+    }
     let costs = vp_cost_nodes(prof, &nodes, 0u32, 25u32);
     if costs == U64_MAX { return false; }
-    let pflags = hinfo[9] | VPLAN_FLAG_REENTRANT |
+    let swar_flag = if (target_profile_flags(prof) & (TPROF_VEC_AVX2 | TPROF_VEC_SSE2 | TPROF_VEC_NEON | TPROF_VEC_RVV | TPROF_VEC_WASM_SIMD128)) == 0u32 &&
+        (target_profile_flags(prof) & TPROF_SWAR_SKIP) != 0u32 { VPLAN_FLAG_SWAR_ONLY } else { 0u32 };
+    let pflags = hinfo[9] | VPLAN_FLAG_REENTRANT | swar_flag |
         (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 });
     let meta: Array<U32> = [
-        VPK_SKIP_SCAN, pflags, 0u32, lanes, 3u32,
+        VPK_SKIP_SCAN, pflags, 0u32, lanes, n_vregs,
         u32_low(costs), u32_high(costs), target_profile_flags(prof)
     ];
     let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
@@ -6534,7 +6623,7 @@ fn vec_loop_plan_build_swar_skip_it(tape: &InstructionTape, tidx: Words, prof: T
     }
     if !any_cand { return 0u32; }
 
-    let swar_prof = target_profile_make_vec(TARGET_ARCH_RISCV64, 11u32, 26u32, 128u32, target_profile_flags(prof));
+    let swar_prof = target_profile_make_vec(target_profile_arch(prof), 11u32, 26u32, 128u32, target_profile_flags(prof));
     let plan_idx_buf: Array<U32> = [];
     let hinfo: Array<U32> = [];
     let inv_phis: Array<U32> = [];
@@ -6570,7 +6659,8 @@ fn vec_loop_plan_build_swar_skip_it(tape: &InstructionTape, tidx: Words, prof: T
                     };
                     vp_reset_ctx_bufs(&streams, &invs, &inds, &accs, &vreg_rows, &nodes);
                     matched = vp_try_skip_scan_into_it(tape, sctx, swar_prof, vplans, &plan_idx_buf);
-                    if !matched && !tidx_loop_has_inner_it(tidx, li) && cand_accs.length == 0u32 &&
+                    if !matched && target_profile_arch(prof) == TARGET_ARCH_RISCV64 &&
+                        !tidx_loop_has_inner_it(tidx, li) && cand_accs.length == 0u32 &&
                         !tidx_has_call_in_range_it(tidx, hdr + 1u32, lb) {
                         let bsum = vp_scan_body_summary_it(tape, hinfo[3], hinfo[1]);
                         if (bsum & VP_SUM_FORBIDDEN) == 0u32 &&
@@ -6694,7 +6784,11 @@ fn vec_loop_plan_build_function_ex_it(
         }
         let rsum = vp_scan_body_summary_it(tape, hdr, lb);
         if (rsum & 8u32) != 0u32 {
-            let _ = vp_try_skip_scan_raw_it(tape, tidx, prof, hdr, vplans, &plan_idx_buf);
+            if !vp_try_skip_scan_raw_it(tape, tidx, prof, hdr, vplans, &plan_idx_buf) {
+                if target_profile_vec_enabled(prof) {
+                    let _ = vi_try_bytes_copy_raw(tape, tidx, prof, hdr, vplans, &plan_idx_buf);
+                }
+            }
             li = li + 1u32;
             continue;
         }
@@ -6830,11 +6924,11 @@ fn vec_plan_validate_it(tape: &InstructionTape, vplans: Words, plan_off: U32, pr
     }
     let family = vplans[plan_off + VPLAN_F_FAMILY];
     let swar_skip_ok = !target_profile_vec_enabled(prof) &&
-        (u32_high(prof) & 255u32) == TARGET_ARCH_RISCV64 &&
+        (target_profile_flags(prof) & TPROF_SWAR_SKIP) != 0u32 &&
         family == VPK_SKIP_SCAN;
     if !target_profile_vec_enabled(prof) && !swar_skip_ok { return VPLAN_ERR_TARGET_DISABLED; }
     let val_prof = if swar_skip_ok {
-        target_profile_make_vec(TARGET_ARCH_RISCV64, 11u32, 26u32, 128u32, target_profile_flags(prof))
+        target_profile_make_vec(target_profile_arch(prof), 11u32, 26u32, 128u32, target_profile_flags(prof))
     } else { prof };
     let hdr = vplans[plan_off + VPLAN_F_HDR];
     let lb = vplans[plan_off + VPLAN_F_BACKEDGE];
@@ -6885,7 +6979,7 @@ fn vec_plan_validate_it(tape: &InstructionTape, vplans: Words, plan_off: U32, pr
 
     var idiom_id = 0u32;
     if family == VPK_IDIOM {
-        if n_cnt == 0u32 || vplans[n_off + VNODE_F_KIND] != VEC_PLAN_IDIOM || vplans[n_off + VNODE_F_A1] == 0u32 || vplans[n_off + VNODE_F_A1] > 22u32 {
+        if n_cnt == 0u32 || vplans[n_off + VNODE_F_KIND] != VEC_PLAN_IDIOM || vplans[n_off + VNODE_F_A1] == 0u32 || vplans[n_off + VNODE_F_A1] > 25u32 {
             return VPLAN_ERR_BAD_NODE_KIND;
         }
         idiom_id = vplans[n_off + VNODE_F_A1];

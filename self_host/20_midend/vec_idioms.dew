@@ -25,6 +25,9 @@ const VEC_IDIOM_SUMDIFF_EXTREMES: U32 = 19
 const VEC_IDIOM_REV_DP_MAX: U32 = 20
 const VEC_IDIOM_TRI_RASTER: U32 = 21
 const VEC_IDIOM_BYTE_LIFE_ROW: U32 = 22
+const VEC_IDIOM_OUTER_ESCAPE_BITPACK: U32 = 23
+const VEC_IDIOM_BITSET_COUNT_XOR: U32 = 24
+const VEC_IDIOM_BYTES_COPY_RAW: U32 = 25
 
 const VI_DB: U32 = 65536
 const VI_RAW_STORE_BAD_FLAGS: U32 = 416 // MEM_FLAG_VOLATILE | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT
@@ -1322,6 +1325,541 @@ local fn vi_try_outer_escape(tape: &InstructionTape, tidx: Words, prof: TargetPr
     let meta: Array<U32> = [
         VPK_IDIOM, oe_flags | (if target_profile_is_vla(prof) { VPLAN_FLAG_VLA } else { 0u32 }),
         3u32, lanes, 0u32, 80u32, 20u32, target_profile_flags(prof)
+    ];
+    let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
+    true
+}
+
+local fn vi_u32_or_usize_to_f64_src(tape: &InstructionTape, row_in: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let u = vi_u32_to_f64_src(tape, row_in);
+    if u == 0u32 { return 0u32; }
+    let tlen = tape.len();
+    if u >= TAPE_FIRST_NODE && u < tlen && (vi_op(tape, u) == OP_I32_WRAP_I64 || vi_op(tape, u) == OP_U32_LOW) {
+        return vi_u1(tape, u);
+    }
+    u
+}
+
+local fn vi_match_add_one(tape: &InstructionTape, row_in: U32, base: U32, wide: Bool) -> Bool {
+    returns(r => r || !r)
+    let r = vi_unalias(tape, row_in);
+    let tlen = tape.len();
+    if r < TAPE_FIRST_NODE || r >= tlen { return false; }
+    let op = vi_op(tape, r);
+    if op != (if wide { OP_I64_ADD } else { OP_I32_ADD }) { return false; }
+    let l = vi_u1(tape, r); let rr = vi_u2(tape, r);
+    (l == base && vi_ceq(tape, rr, 1u64)) || (rr == base && vi_ceq(tape, l, 1u64))
+}
+
+local fn vi_check_edge_pair(tape: &InstructionTape, blk_stop: U64, target: U32, pair0: U64, pair1: U64) -> Bool {
+    returns(r => r || !r)
+    let e = vi_single_edge_in_blk(tape, u32_low(blk_stop), u32_high(blk_stop));
+    if e == 0u32 || vi_p2(tape, e) != target || vi_p6(tape, e) != 0u32 { return false; }
+    let exp_d0 = u32_low(pair0); let exp_s0 = u32_high(pair0);
+    let exp_d1 = u32_low(pair1); let exp_s1 = u32_high(pair1);
+    var hit0 = false; var hit1 = exp_d1 == 0u32;
+    var mv = vi_p3(tape, e);
+    while mv != 0u32 {
+        if vi_live_move(tape, mv) {
+            let d = vi_p6(tape, mv); let s = vi_u1(tape, mv);
+            if d == exp_d0 && s == exp_s0 && !hit0 { hit0 = true; }
+            else if exp_d1 != 0u32 && d == exp_d1 && s == exp_s1 && !hit1 { hit1 = true; }
+            else { return false; }
+        }
+        mv = vi_p2(tape, mv);
+    }
+    hit0 && hit1
+}
+
+#locality("cold")
+local fn vi_try_outer_escape_bitpack(tape: &InstructionTape, tidx: Words, prof: TargetProfile, hdr: U32, vplans: Words, plan_idx_buf: Words) -> Bool {
+    if target_profile_arch(prof) != TARGET_ARCH_X86_64 || target_profile_is_vla(prof) { return false; }
+    if !tape.flags.has(TAPE_FLAG_HAS_FLOAT) { return false; }
+    let lanes = target_profile_lanes(prof, 3u32);
+    if lanes != 4u32 { return false; }
+    if !vp_loop_entry_ok_it(tape, tidx, hdr, 220u32) { return false; }
+    let lb = vi_p2(tape, hdr); var br = hdr + 1u32;
+    while br < lb && vi_op(tape, br) != OP_BRANCH {
+        let op = vi_op(tape, br);
+        if op != OP_PHI && op != OP_LOOP_CONTEXT && op != OP_I64_LT_U && op != OP_I32_LT_U && !vp_is_meta_op(op) { return false; }
+        br = br + 1u32;
+    }
+    if br >= lb { return false; }
+    let body = vi_p2(tape, br); var exit_blk = vi_p6(tape, br);
+    if body <= br || body >= lb || vi_op(tape, body) != OP_BLOCK || exit_blk >= tape.len() { return false; }
+    if exit_blk <= lb {
+        if exit_blk <= br || exit_blk >= body || vi_op(tape, exit_blk) != OP_BLOCK { return false; }
+        let xe = vi_single_edge_in_blk(tape, exit_blk, body);
+        if xe == 0u32 || vi_p3(tape, xe) != 0u32 || vi_p6(tape, xe) != 0u32 { return false; }
+        let xt = vi_p2(tape, xe);
+        if xt <= lb || xt >= tape.len() || vi_op(tape, xt) != OP_BLOCK { return false; }
+        exit_blk = xt;
+    }
+    let cond = vi_u1(tape, br);
+    let cond_op = vi_op(tape, cond);
+    if (cond_op != OP_I64_LT_U && cond_op != OP_I32_LT_U) || vi_p4(tape, cond) > lb { return false; }
+    let wide_px = cond_op == OP_I64_LT_U;
+    let px_phi = vi_u1(tape, cond); let lim_x = vi_u2(tape, cond);
+    if vi_op(tape, px_phi) != OP_PHI || vi_p2(tape, px_phi) != hdr { return false; }
+    let px_ty = vi_ty(tape, px_phi);
+    if wide_px {
+        if px_ty != TY_U64 && px_ty != TY_USIZE64 { return false; }
+    } else if px_ty != TY_U32 { return false; }
+
+    let inv_phis: Array<U32> = [];
+    let mut_d: Array<U32> = [];
+    let mut_s: Array<U32> = [];
+    var px_upd = 0u32;
+    var mv = vi_p3(tape, lb);
+    while mv != 0u32 {
+        if vi_live_move(tape, mv) {
+            let d = vi_p6(tape, mv); let s = vi_u1(tape, mv);
+            if d == px_phi && px_upd == 0u32 && vi_match_add_one(tape, s, px_phi, wide_px) {
+                px_upd = s;
+            } else if d == s && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == hdr {
+                inv_phis.push(d);
+            } else if vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == hdr && mut_d.length < 4u32 {
+                mut_d.push(d); mut_s.push(s);
+            } else { return false; }
+        }
+        mv = vi_p2(tape, mv);
+    }
+    if px_upd == 0u32 || mut_d.length < 2u32 || !vp_is_inv_it(tape, lim_x, hdr, &inv_phis) { return false; }
+
+    // Pre-inner-loop: compute `cx_row = f64(px) * dx +- x0`.
+    var cx_row = 0u32; var x0_row = 0u32; var dx_row = 0u32; var neg_x0 = false;
+    var pre_edge = body + 1u32;
+    while pre_edge < lb && vi_op(tape, pre_edge) != OP_EDGE {
+        let op = vi_op(tape, pre_edge);
+        if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_FMADD || op == OP_F64_FMSUB {
+            let l = vi_u1(tape, pre_edge);
+            let rr = if op == OP_F64_FMADD || op == OP_F64_FMSUB { vi_p2(tape, pre_edge) } else { vi_u2(tape, pre_edge) };
+            var mul_r = 0u32; var base_r = 0u32; var is_sub = false;
+            if op == OP_F64_FMADD || op == OP_F64_FMSUB { base_r = l; mul_r = rr; is_sub = op == OP_F64_FMSUB; }
+            else if op == OP_F64_SUB {
+                if l > body && vi_op(tape, l) == OP_F64_MUL { mul_r = l; base_r = rr; is_sub = true; }
+            } else if rr > body && vi_op(tape, rr) == OP_F64_MUL { base_r = l; mul_r = rr; }
+            else if l > body && vi_op(tape, l) == OP_F64_MUL { base_r = rr; mul_r = l; }
+            if mul_r > body && (((op == OP_F64_FMADD || op == OP_F64_FMSUB) && (vi_op(tape, mul_r) == OP_TOMBSTONE || vi_op(tape, mul_r) == OP_F64_MUL)) ||
+                (op != OP_F64_FMADD && op != OP_F64_FMSUB && vi_op(tape, mul_r) == OP_F64_MUL)) &&
+                vp_is_inv_it(tape, base_r, hdr, &inv_phis) && vi_ty(tape, base_r) == TY_F64 {
+                let ml = vi_u1(tape, mul_r); let mr = vi_u2(tape, mul_r);
+                if vi_u32_or_usize_to_f64_src(tape, ml) == px_phi && vp_is_inv_it(tape, mr, hdr, &inv_phis) && vi_ty(tape, mr) == TY_F64 {
+                    cx_row = pre_edge; x0_row = base_r; dx_row = mr; neg_x0 = is_sub;
+                } else if vi_u32_or_usize_to_f64_src(tape, mr) == px_phi && vp_is_inv_it(tape, ml, hdr, &inv_phis) && vi_ty(tape, ml) == TY_F64 {
+                    cx_row = pre_edge; x0_row = base_r; dx_row = ml; neg_x0 = is_sub;
+                }
+            }
+        } else if op != OP_I32_WRAP_I64 && op != OP_U32_LOW && op != OP_I64_EXTEND_I32_U && op != OP_U32_PAIR &&
+            op != OP_I64_OR && op != OP_F64_REINTERPRET_I64 && op != OP_F64_CONVERT_I32_U &&
+            op != OP_F64_MUL && !vp_is_meta_op(op) {
+            return false;
+        }
+        pre_edge = pre_edge + 1u32;
+    }
+    if cx_row == 0u32 || pre_edge >= lb { return false; }
+    let inner_hdr = vi_p2(tape, pre_edge);
+    if inner_hdr <= pre_edge || inner_hdr >= lb || vi_op(tape, inner_hdr) != OP_BLOCK { return false; }
+    let inner_lb = vi_p2(tape, inner_hdr);
+    if inner_lb <= inner_hdr || inner_lb >= lb || vi_op(tape, inner_lb) != OP_EDGE || vi_p2(tape, inner_lb) != inner_hdr { return false; }
+
+    var ibr = inner_hdr + 1u32;
+    while ibr < inner_lb && vi_op(tape, ibr) != OP_BRANCH {
+        let iop = vi_op(tape, ibr);
+        if iop != OP_PHI && iop != OP_LOOP_CONTEXT && iop != OP_I32_LT_U && !vp_is_meta_op(iop) { return false; }
+        ibr = ibr + 1u32;
+    }
+    if ibr >= inner_lb { return false; }
+    let ibody = vi_p2(tape, ibr); let iexit = vi_p6(tape, ibr);
+    if ibody <= ibr || ibody >= inner_lb || vi_op(tape, ibody) != OP_BLOCK || iexit <= inner_lb || iexit >= lb { return false; }
+    let icond = vi_u1(tape, ibr);
+    if vi_op(tape, icond) != OP_I32_LT_U || vi_p4(tape, icond) > inner_lb { return false; }
+    let iter_phi = vi_u1(tape, icond); let max_iter = vi_u2(tape, icond);
+    if vi_op(tape, iter_phi) != OP_PHI || vi_p2(tape, iter_phi) != inner_hdr || vi_ty(tape, iter_phi) != TY_U32 { return false; }
+    if !vp_is_inv_it(tape, max_iter, hdr, &inv_phis) { return false; }
+
+    var s0_phi = 0u32; var s0_init = 0u32;
+    var s1_phi = 0u32; var s1_init = 0u32;
+    var iter_init_ok = false; var pmv = vi_p3(tape, pre_edge);
+    while pmv != 0u32 {
+        if vi_live_move(tape, pmv) {
+            let d = vi_p6(tape, pmv); let s = vi_u1(tape, pmv);
+            if d == iter_phi && vi_ceq(tape, s, 0u64) {
+                iter_init_ok = true;
+            } else if vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == inner_hdr && vi_ty(tape, d) == TY_F64 &&
+                vp_is_inv_it(tape, s, hdr, &inv_phis) {
+                if s0_phi == 0u32 { s0_phi = d; s0_init = s; }
+                else if s1_phi == 0u32 { s1_phi = d; s1_init = s; }
+                else { return false; }
+            } else { return false; }
+        }
+        pmv = vi_p2(tape, pmv);
+    }
+    if !iter_init_ok || s0_phi == 0u32 || s1_phi == 0u32 { return false; }
+
+    var iter_upd = 0u32; var s0_upd = 0u32; var s1_upd = 0u32;
+    var imv = vi_p3(tape, inner_lb);
+    while imv != 0u32 {
+        if vi_live_move(tape, imv) {
+            let d = vi_p6(tape, imv); let s = vi_u1(tape, imv);
+            if d == iter_phi && iter_upd == 0u32 && vp_match_add_const_it(tape, s, iter_phi, 1u32) == 1u32 {
+                iter_upd = s;
+            } else if d == s0_phi && s0_upd == 0u32 { s0_upd = s; }
+            else if d == s1_phi && s1_upd == 0u32 { s1_upd = s; }
+            else { return false; }
+        }
+        imv = vi_p2(tape, imv);
+    }
+    if iter_upd == 0u32 || s0_upd == 0u32 || s1_upd == 0u32 { return false; }
+
+    // Parse inner loop escape DAG (identical to `vi_try_outer_escape`).
+    let n_rows: Array<U32> = [cx_row, s0_phi, s1_phi]; let invs_extra: Array<U32> = [];
+    let dag_steps: Array<U32> = []; var esc_cmp = 0u32; var esc_br = 0u32; var esc_val_v = U32_MAX;
+    var esc_lim_v = U32_MAX; var esc_stay_pred = VEC_CMP_LE_S; var cont_blk = 0u32;
+    var r = ibody + 1u32;
+    while r < inner_lb {
+        let op = vi_op(tape, r);
+        if op == OP_BRANCH {
+            if esc_br != 0u32 || esc_cmp == 0u32 || vi_u1(tape, r) != esc_cmp { return false; }
+            if vi_p2(tape, r) != iexit || vi_p6(tape, r) <= r || vi_p6(tape, r) >= inner_lb { return false; }
+            esc_br = r; cont_blk = vi_p6(tape, r);
+        } else if op == OP_BLOCK {
+            if esc_br == 0u32 || r != cont_blk { return false; }
+        } else if op == OP_F64_GT || op == OP_F64_GE {
+            if esc_cmp != 0u32 || esc_br != 0u32 { return false; }
+            let cl = vi_u1(tape, r); let cr = vi_u2(tape, r); let lv = vi_find_row_idx(&n_rows, cl);
+            if lv == U32_MAX { return false; }
+            var rv = vi_find_row_idx(&n_rows, cr);
+            if rv == U32_MAX {
+                if !vp_is_inv_it(tape, cr, hdr, &inv_phis) || vi_ty(tape, cr) != TY_F64 || invs_extra.length >= 4u32 || n_rows.length >= 14u32 {
+                    return false;
+                }
+                let eidx = invs_extra.length; invs_extra.push(cr); rv = n_rows.length; n_rows.push(cr);
+                dag_steps.push(1u32 | (rv << 8)); dag_steps.push(eidx); dag_steps.push(0u32);
+            }
+            esc_cmp = r; esc_val_v = lv; esc_lim_v = rv;
+            esc_stay_pred = if op == OP_F64_GT { VEC_CMP_LE_S } else { VEC_CMP_LT_S };
+        } else if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL {
+            if vi_p3(tape, r) == 0u32 { r = r + 1u32; continue; }
+            if vi_p4(tape, r) > iexit || n_rows.length >= 14u32 { return false; }
+            let l = vi_u1(tape, r); let rr = vi_u2(tape, r); var lv = vi_find_row_idx(&n_rows, l);
+            if lv == U32_MAX {
+                if !vp_is_inv_it(tape, l, hdr, &inv_phis) || vi_ty(tape, l) != TY_F64 || invs_extra.length >= 4u32 || n_rows.length >= 13u32 { return false; }
+                let eidx = invs_extra.length; invs_extra.push(l); lv = n_rows.length; n_rows.push(l);
+                dag_steps.push(1u32 | (lv << 8)); dag_steps.push(eidx); dag_steps.push(0u32);
+            }
+            var rv = vi_find_row_idx(&n_rows, rr);
+            if rv == U32_MAX {
+                if !vp_is_inv_it(tape, rr, hdr, &inv_phis) || vi_ty(tape, rr) != TY_F64 || invs_extra.length >= 4u32 || n_rows.length >= 13u32 { return false; }
+                let eidx = invs_extra.length; invs_extra.push(rr); rv = n_rows.length; n_rows.push(rr);
+                dag_steps.push(1u32 | (rv << 8)); dag_steps.push(eidx); dag_steps.push(0u32);
+            }
+            let dv = n_rows.length; n_rows.push(r);
+            dag_steps.push(2u32 | (dv << 8)); dag_steps.push(vp_map_bin_op(op)); dag_steps.push(lv | (rv << 8));
+        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD || op == OP_F64_FMSUB {
+            if !target_profile_has_fma(prof) || vi_p4(tape, r) > iexit || n_rows.length >= 14u32 { return false; }
+            let a_r = vi_u1(tape, r); let m_r = vi_p2(tape, r);
+            if vi_op(tape, m_r) != OP_TOMBSTONE && vi_op(tape, m_r) != OP_F64_MUL { return false; }
+            let x_r = vi_u1(tape, m_r); let y_r = vi_u2(tape, m_r); var av = vi_find_row_idx(&n_rows, a_r);
+            if av == U32_MAX {
+                if !vp_is_inv_it(tape, a_r, hdr, &inv_phis) || vi_ty(tape, a_r) != TY_F64 || invs_extra.length >= 4u32 || n_rows.length >= 13u32 { return false; }
+                let eidx = invs_extra.length; invs_extra.push(a_r); av = n_rows.length; n_rows.push(a_r);
+                dag_steps.push(1u32 | (av << 8)); dag_steps.push(eidx); dag_steps.push(0u32);
+            }
+            var xv = vi_find_row_idx(&n_rows, x_r);
+            if xv == U32_MAX {
+                if !vp_is_inv_it(tape, x_r, hdr, &inv_phis) || vi_ty(tape, x_r) != TY_F64 || invs_extra.length >= 4u32 || n_rows.length >= 13u32 { return false; }
+                let eidx = invs_extra.length; invs_extra.push(x_r); xv = n_rows.length; n_rows.push(x_r);
+                dag_steps.push(1u32 | (xv << 8)); dag_steps.push(eidx); dag_steps.push(0u32);
+            }
+            var yv = vi_find_row_idx(&n_rows, y_r);
+            if yv == U32_MAX {
+                if !vp_is_inv_it(tape, y_r, hdr, &inv_phis) || vi_ty(tape, y_r) != TY_F64 || invs_extra.length >= 4u32 || n_rows.length >= 13u32 { return false; }
+                let eidx = invs_extra.length; invs_extra.push(y_r); yv = n_rows.length; n_rows.push(y_r);
+                dag_steps.push(1u32 | (yv << 8)); dag_steps.push(eidx); dag_steps.push(0u32);
+            }
+            let fk = if op == OP_F64_FMADD { VEC_FMA_ADD } else if op == OP_F64_FNMADD { VEC_FMA_FNMADD } else { VEC_FMA_FMSUB };
+            let dv = n_rows.length; n_rows.push(r);
+            dag_steps.push(3u32 | (dv << 8)); dag_steps.push(fk); dag_steps.push(av | (xv << 8) | (yv << 16));
+        } else if r == iter_upd || op == OP_UNREACHABLE || vp_is_meta_op(op) {
+        } else { return false; }
+        r = r + 1u32;
+    }
+    if esc_br == 0u32 || esc_val_v == U32_MAX || esc_lim_v == U32_MAX { return false; }
+    let s0_uv = vi_find_row_idx(&n_rows, s0_upd); let s1_uv = vi_find_row_idx(&n_rows, s1_upd);
+    if s0_uv == U32_MAX || s1_uv == U32_MAX { return false; }
+
+    // Post-inner-loop: match optional `total_iters += iter`, bitpack `byte_acc = (byte_acc << 1) & 255`,
+    // `if iter == max_iter { byte_acc |= 1; inside += 1; }` (either if-converted OP_SELECTs or diamond 1),
+    // and diamond 2 (`if (x & 7) == 7 { raw_write(row + (x >> 3), byte_acc); [rh = (rh ^ byte_acc) * mul]; byte_acc = 0; }`).
+    var tot_phi = 0u32; var tot_upd = 0u32;
+    var byte_phi = 0u32; var byte_sh = 0u32; var byte_m = 0u32;
+    var eq_iter = 0u32; var b_set = 0u32; var inside_phi = 0u32; var in_inc = 0u32;
+    var inside_mid = 0u32; var byte_mid = 0u32;
+    var m7 = 0u32; var eq7 = 0u32;
+    let and_op = if wide_px { OP_I64_AND } else { OP_I32_AND };
+    let eq_op = if wide_px { OP_I64_EQ } else { OP_I32_EQ };
+    var br1 = iexit + 1u32;
+    while br1 < lb && vi_op(tape, br1) != OP_BRANCH {
+        let op = vi_op(tape, br1);
+        if op == OP_I64_ADD && tot_upd == 0u32 && eq_iter == 0u32 && byte_sh == 0u32 {
+            let tl = vi_u1(tape, br1); let tr = vi_u2(tape, br1);
+            if vi_is_ext_i32(tape, tr, false) == iter_phi && vi_op(tape, tl) == OP_PHI && vi_p2(tape, tl) == hdr {
+                tot_phi = tl; tot_upd = br1;
+            } else if vi_is_ext_i32(tape, tl, false) == iter_phi && vi_op(tape, tr) == OP_PHI && vi_p2(tape, tr) == hdr {
+                tot_phi = tr; tot_upd = br1;
+            } else { return false; }
+        } else if op == OP_I32_SHL && byte_sh == 0u32 && vi_ceq(tape, vi_u2(tape, br1), 1u64) {
+            let bp = vi_u1(tape, br1);
+            if vi_op(tape, bp) != OP_PHI || vi_p2(tape, bp) != hdr || vi_ty(tape, bp) != TY_U32 { return false; }
+            byte_phi = bp; byte_sh = br1;
+        } else if byte_sh != 0u32 && byte_m == 0u32 &&
+            ((op == OP_U32_FROM_U8 && vi_u1(tape, br1) == byte_sh) ||
+             (op == OP_I32_AND && ((vi_u1(tape, br1) == byte_sh && vi_ceq(tape, vi_u2(tape, br1), 255u64)) ||
+                (vi_u2(tape, br1) == byte_sh && vi_ceq(tape, vi_u1(tape, br1), 255u64))))) {
+            byte_m = br1;
+        } else if op == OP_I32_OR && byte_sh != 0u32 && b_set == 0u32 {
+            let bbase0 = if byte_m != 0u32 { byte_m } else { byte_sh };
+            let ol = vi_u1(tape, br1); let orr = vi_u2(tape, br1);
+            if (ol == bbase0 && vi_ceq(tape, orr, 1u64)) || (orr == bbase0 && vi_ceq(tape, ol, 1u64)) { b_set = br1; }
+            else { return false; }
+        } else if op == OP_I64_ADD && in_inc == 0u32 {
+            let al = vi_u1(tape, br1); let ar = vi_u2(tape, br1);
+            if vi_op(tape, al) == OP_PHI && vi_p2(tape, al) == hdr && vi_ty(tape, al) == TY_U64 && vi_ceq(tape, ar, 1u64) {
+                inside_phi = al; in_inc = br1;
+            } else if vi_op(tape, ar) == OP_PHI && vi_p2(tape, ar) == hdr && vi_ty(tape, ar) == TY_U64 && vi_ceq(tape, al, 1u64) {
+                inside_phi = ar; in_inc = br1;
+            } else if tot_upd == 0u32 && vi_is_ext_i32(tape, ar, false) == iter_phi && vi_op(tape, al) == OP_PHI && vi_p2(tape, al) == hdr {
+                tot_phi = al; tot_upd = br1;
+            } else if tot_upd == 0u32 && vi_is_ext_i32(tape, al, false) == iter_phi && vi_op(tape, ar) == OP_PHI && vi_p2(tape, ar) == hdr {
+                tot_phi = ar; tot_upd = br1;
+            } else { return false; }
+        } else if op == OP_I32_EQ && eq_iter == 0u32 &&
+            ((vi_u1(tape, br1) == iter_phi && vi_u2(tape, br1) == max_iter) ||
+             (vi_u2(tape, br1) == iter_phi && vi_u1(tape, br1) == max_iter)) {
+            eq_iter = br1;
+        } else if op == OP_SELECT && eq_iter != 0u32 && vi_unalias(tape, vi_p6(tape, br1)) == eq_iter {
+            let st = vi_u1(tape, br1); let sf = vi_u2(tape, br1);
+            let bbase0 = if byte_m != 0u32 { byte_m } else { byte_sh };
+            if st == in_inc && sf == inside_phi && inside_mid == 0u32 { inside_mid = br1; }
+            else if st == b_set && sf == bbase0 && byte_mid == 0u32 { byte_mid = br1; }
+            else { return false; }
+        } else if op == and_op && m7 == 0u32 &&
+            ((vi_u1(tape, br1) == px_phi && vi_ceq(tape, vi_u2(tape, br1), 7u64)) ||
+             (vi_u2(tape, br1) == px_phi && vi_ceq(tape, vi_u1(tape, br1), 7u64))) {
+            m7 = br1;
+        } else if op == eq_op && m7 != 0u32 && eq7 == 0u32 &&
+            ((vi_u1(tape, br1) == m7 && vi_ceq(tape, vi_u2(tape, br1), 7u64)) ||
+             (vi_u2(tape, br1) == m7 && vi_ceq(tape, vi_u1(tape, br1), 7u64))) {
+            eq7 = br1;
+        } else if op != OP_I64_EXTEND_I32_U && op != OP_U32_PAIR && !vp_is_meta_op(op) {
+            return false;
+        }
+        br1 = br1 + 1u32;
+    }
+    if br1 >= lb || byte_phi == 0u32 || eq_iter == 0u32 { return false; }
+    let byte_base = if byte_m != 0u32 { byte_m } else { byte_sh };
+    var br2 = 0u32;
+    if inside_mid != 0u32 && byte_mid != 0u32 && eq7 != 0u32 && vi_u1(tape, br1) == eq7 {
+        br2 = br1;
+    } else {
+        if vi_u1(tape, br1) != eq_iter { return false; }
+        let then1 = vi_p2(tape, br1); let else1 = vi_p6(tape, br1);
+        if then1 <= br1 || else1 <= then1 || else1 >= lb || vi_op(tape, then1) != OP_BLOCK || vi_op(tape, else1) != OP_BLOCK { return false; }
+        var e_t1 = 0u32;
+        var r1 = then1 + 1u32;
+        while r1 < else1 {
+            let op = vi_op(tape, r1);
+            if op == OP_I32_OR && b_set == 0u32 {
+                let ol = vi_u1(tape, r1); let orr = vi_u2(tape, r1);
+                if (ol == byte_base && vi_ceq(tape, orr, 1u64)) || (orr == byte_base && vi_ceq(tape, ol, 1u64)) { b_set = r1; }
+                else { return false; }
+            } else if op == OP_I64_ADD && in_inc == 0u32 {
+                let al = vi_u1(tape, r1); let ar = vi_u2(tape, r1);
+                if vi_op(tape, al) == OP_PHI && vi_p2(tape, al) == hdr && vi_ty(tape, al) == TY_U64 && vi_ceq(tape, ar, 1u64) {
+                    inside_phi = al; in_inc = r1;
+                } else if vi_op(tape, ar) == OP_PHI && vi_p2(tape, ar) == hdr && vi_ty(tape, ar) == TY_U64 && vi_ceq(tape, al, 1u64) {
+                    inside_phi = ar; in_inc = r1;
+                } else { return false; }
+            } else if op == OP_EDGE && e_t1 == 0u32 && vi_p6(tape, r1) == 0u32 {
+                e_t1 = r1;
+            } else if !vp_is_meta_op(op) { return false; }
+            r1 = r1 + 1u32;
+        }
+        if b_set == 0u32 || in_inc == 0u32 || e_t1 == 0u32 { return false; }
+        let join1 = vi_p2(tape, e_t1);
+        if join1 <= else1 || join1 >= lb || vi_op(tape, join1) != OP_BLOCK { return false; }
+        var m1 = vi_p3(tape, e_t1);
+        while m1 != 0u32 {
+            if vi_live_move(tape, m1) {
+                let d = vi_p6(tape, m1); let s = vi_u1(tape, m1);
+                if s == in_inc && inside_mid == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == join1 { inside_mid = d; }
+                else if s == b_set && byte_mid == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == join1 { byte_mid = d; }
+                else { return false; }
+            }
+            m1 = vi_p2(tape, m1);
+        }
+        if inside_mid == 0u32 || byte_mid == 0u32 { return false; }
+        if !vi_check_edge_pair(tape, u32_pair(else1, join1), join1, u32_pair(inside_mid, inside_phi), u32_pair(byte_mid, byte_base)) { return false; }
+        br2 = join1 + 1u32;
+        while br2 < lb && vi_op(tape, br2) != OP_BRANCH {
+            let op = vi_op(tape, br2);
+            if op == OP_PHI {
+                if br2 != inside_mid && br2 != byte_mid { return false; }
+            } else if op == and_op && m7 == 0u32 {
+                let al = vi_u1(tape, br2); let ar = vi_u2(tape, br2);
+                if (al == px_phi && vi_ceq(tape, ar, 7u64)) || (ar == px_phi && vi_ceq(tape, al, 7u64)) { m7 = br2; }
+                else { return false; }
+            } else if op == eq_op && m7 != 0u32 && eq7 == 0u32 {
+                let el = vi_u1(tape, br2); let er = vi_u2(tape, br2);
+                if (el == m7 && vi_ceq(tape, er, 7u64)) || (er == m7 && vi_ceq(tape, el, 7u64)) { eq7 = br2; }
+                else { return false; }
+            } else if !vp_is_meta_op(op) { return false; }
+            br2 = br2 + 1u32;
+        }
+        if br2 >= lb || eq7 == 0u32 || vi_u1(tape, br2) != eq7 { return false; }
+    }
+    let then2 = vi_p2(tape, br2); let else2 = vi_p6(tape, br2);
+    if then2 <= br2 || else2 <= then2 || else2 >= lb || vi_op(tape, then2) != OP_BLOCK || vi_op(tape, else2) != OP_BLOCK { return false; }
+
+    // Match `then2`: `raw_write::<U8>(row_base + (px >> 3), u8(byte_mid))`, optional FNV hash `rh = (rh ^ u64(byte_mid)) * hash_mul`.
+    var shr3 = 0u32; var st_addr = 0u32; var row_base = 0u32; var st_row = 0u32;
+    var hash_phi = 0u32; var hash_xor = 0u32; var hash_mul_row = 0u32; var hash_res = 0u32;
+    var e_t2 = 0u32;
+    let shr_op = if wide_px { OP_I64_SHR_U } else { OP_I32_SHR_U };
+    var r2 = then2 + 1u32;
+    while r2 < else2 {
+        let op = vi_op(tape, r2);
+        if op == shr_op && shr3 == 0u32 && vi_u1(tape, r2) == px_phi && vi_ceq(tape, vi_u2(tape, r2), 3u64) {
+            shr3 = r2;
+        } else if op == OP_I64_ADD && shr3 != 0u32 && st_addr == 0u32 {
+            let al = vi_u1(tape, r2); let ar = vi_u2(tape, r2);
+            if ar == shr3 && vp_is_inv_it(tape, al, hdr, &inv_phis) { row_base = al; st_addr = r2; }
+            else if al == shr3 && vp_is_inv_it(tape, ar, hdr, &inv_phis) { row_base = ar; st_addr = r2; }
+            else { return false; }
+        } else if op == OP_MEM_STORE && st_addr != 0u32 && st_row == 0u32 {
+            let mf = vi_p4(tape, r2);
+            if (mf & 15u32) != 1u32 || (mf & VI_RAW_STORE_BAD_FLAGS) != 0u32 { return false; }
+            if vi_u1(tape, r2) != st_addr { return false; }
+            var sv = vi_u2(tape, r2);
+            if sv >= TAPE_FIRST_NODE && sv < else2 && vi_op(tape, sv) == OP_U32_FROM_U8 { sv = vi_u1(tape, sv); }
+            if sv != byte_mid { return false; }
+            st_row = r2;
+        } else if op == OP_I64_XOR && hash_xor == 0u32 {
+            let xl = vi_u1(tape, r2); let xr = vi_u2(tape, r2);
+            if vi_op(tape, xl) == OP_PHI && vi_p2(tape, xl) == hdr && vi_ty(tape, xl) == TY_U64 && vi_is_ext_i32(tape, xr, false) == byte_mid {
+                hash_phi = xl; hash_xor = r2;
+            } else if vi_op(tape, xr) == OP_PHI && vi_p2(tape, xr) == hdr && vi_ty(tape, xr) == TY_U64 && vi_is_ext_i32(tape, xl, false) == byte_mid {
+                hash_phi = xr; hash_xor = r2;
+            } else { return false; }
+        } else if op == OP_I64_MUL && hash_xor != 0u32 && hash_res == 0u32 {
+            let ml = vi_u1(tape, r2); let mr = vi_u2(tape, r2);
+            if ml == hash_xor && vp_is_inv_it(tape, mr, hdr, &inv_phis) { hash_mul_row = mr; hash_res = r2; }
+            else if mr == hash_xor && vp_is_inv_it(tape, ml, hdr, &inv_phis) { hash_mul_row = ml; hash_res = r2; }
+            else { return false; }
+        } else if op == OP_EDGE && e_t2 == 0u32 && vi_p6(tape, r2) == 0u32 {
+            e_t2 = r2;
+        } else if op != OP_U32_FROM_U8 && op != OP_I64_EXTEND_I32_U && op != OP_U32_PAIR && !vp_is_meta_op(op) {
+            return false;
+        }
+        r2 = r2 + 1u32;
+    }
+    if st_row == 0u32 || e_t2 == 0u32 || (hash_xor != 0u32 && hash_res == 0u32) { return false; }
+    let join2 = vi_p2(tape, e_t2);
+    if join2 <= else2 || join2 >= lb || vi_op(tape, join2) != OP_BLOCK { return false; }
+    var byte_upd = 0u32; var hash_upd = 0u32;
+    var m2 = vi_p3(tape, e_t2);
+    while m2 != 0u32 {
+        if vi_live_move(tape, m2) {
+            let d = vi_p6(tape, m2); let s = vi_u1(tape, m2);
+            if vi_ceq(tape, s, 0u64) && byte_upd == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == join2 && vi_ty(tape, d) == TY_U32 {
+                byte_upd = d;
+            } else if hash_res != 0u32 && s == hash_res && hash_upd == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == join2 && vi_ty(tape, d) == TY_U64 {
+                hash_upd = d;
+            } else { return false; }
+        }
+        m2 = vi_p2(tape, m2);
+    }
+    if byte_upd == 0u32 || (hash_res != 0u32 && hash_upd == 0u32) { return false; }
+    if !vi_check_edge_pair(tape, u32_pair(else2, join2), join2, u32_pair(byte_upd, byte_mid), u32_pair(hash_upd, hash_phi)) { return false; }
+
+    var r3 = join2 + 1u32;
+    while r3 < lb {
+        let op = vi_op(tape, r3);
+        if op == OP_PHI {
+            if r3 != byte_upd && r3 != hash_upd { return false; }
+        } else if r3 != px_upd && !vp_is_meta_op(op) { return false; }
+        r3 = r3 + 1u32;
+    }
+
+    // Verify all backedge `mut_d -> mut_s` pairs match our recognized accumulators exactly.
+    let exp_mut = 2u32 + (if tot_phi != 0u32 { 1u32 } else { 0u32 }) + (if hash_phi != 0u32 { 1u32 } else { 0u32 });
+    if mut_d.length != exp_mut { return false; }
+    var hit_in = false; var hit_by = false; var hit_tot = tot_phi == 0u32; var hit_h = hash_phi == 0u32;
+    var mi = 0u32;
+    while mi < mut_d.length {
+        invariant mi <= mut_d.length
+        decreases mut_d.length - mi
+        let md = mut_d[mi]; let ms = mut_s[mi];
+        if md == inside_phi && ms == inside_mid && !hit_in { hit_in = true; }
+        else if md == byte_phi && ms == byte_upd && !hit_by { hit_by = true; }
+        else if tot_phi != 0u32 && md == tot_phi && ms == tot_upd && !hit_tot { hit_tot = true; }
+        else if hash_phi != 0u32 && md == hash_phi && ms == hash_upd && !hit_h { hit_h = true; }
+        else { return false; }
+        mi = mi + 1u32;
+    }
+    if !hit_in || !hit_by || !hit_tot || !hit_h { return false; }
+
+    prove s0_uv != U32_MAX && s1_uv != U32_MAX;
+    let bp_flags = (if neg_x0 { 1u32 } else { 0u32 }) |
+        (if tot_phi != 0u32 { 2u32 } else { 0u32 }) |
+        (if hash_phi != 0u32 { 4u32 } else { 0u32 }) |
+        (if wide_px { 8u32 } else { 0u32 });
+    let oe_flags = VPLAN_FLAG_IS_FP;
+    let hinfo: Array<U32> = [hdr, lb, br, body, exit_blk, px_phi, px_upd, lim_x, 1u32, oe_flags];
+    let streams: Array<U32> = []; let invs: Array<U32> = []; let inds: Array<U32> = [];
+    let accs: Array<U32> = []; let vreg_rows: Array<U32> = []; let nodes: Array<U32> = [];
+    let empty_ctx: Array<U32> = []; let ctx = VecPlanCtxIt::{ tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; sec_inds: &empty_ctx; cand_accs: &empty_ctx; streams: &streams; invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes; alloc_fns: 0u64; };
+    invs.push(x0_row); invs.push(1u32 | (3u32 << 8));
+    invs.push(dx_row); invs.push(1u32 | (3u32 << 8));
+    invs.push(max_iter); invs.push(2u32 << 8);
+    invs.push(s0_init); invs.push(1u32 | (3u32 << 8));
+    invs.push(s1_init); invs.push(1u32 | (3u32 << 8));
+    invs.push(row_base); invs.push(3u32 << 8);
+    invs.push(if hash_phi != 0u32 { hash_mul_row } else { row_base }); invs.push(3u32 << 8);
+    var ei = 0u32;
+    while ei < invs_extra.length {
+        invariant ei <= invs_extra.length
+        decreases invs_extra.length - ei
+        invs.push(invs_extra[ei]); invs.push(1u32 | (3u32 << 8));
+        ei = ei + 1u32;
+    }
+    inds.push(px_phi); inds.push(px_upd); inds.push(1u32); inds.push(1u32 | ((if wide_px { 3u32 } else { 2u32 }) << 8));
+    accs.push(inside_phi); accs.push(inside_mid); accs.push(VEC_RED_COUNT); accs.push(0u32); accs.push(3u32); accs.push(0u32);
+    accs.push(byte_phi); accs.push(byte_upd); accs.push(VEC_RED_ADD); accs.push(0u32); accs.push(2u32); accs.push(0u32);
+    if tot_phi != 0u32 {
+        accs.push(tot_phi); accs.push(tot_upd); accs.push(VEC_RED_ADD); accs.push(0u32); accs.push(3u32); accs.push(0u32);
+    }
+    if hash_phi != 0u32 {
+        accs.push(hash_phi); accs.push(hash_upd); accs.push(VEC_RED_XOR); accs.push(0u32); accs.push(3u32); accs.push(0u32);
+    }
+
+    nodes.push(VEC_PLAN_IDIOM); nodes.push(n_rows.length); nodes.push(VEC_IDIOM_OUTER_ESCAPE_BITPACK);
+    nodes.push(esc_stay_pred | (s0_uv << 8) | (s1_uv << 16) | (esc_val_v << 24));
+    nodes.push(VEC_PLAN_IDIOM); nodes.push(esc_lim_v); nodes.push(invs_extra.length | (bp_flags << 8)); nodes.push(dag_steps.length / 3u32);
+    let dsteps = dag_steps.length / 3u32;
+    var ds = 0u32;
+    while ds < dsteps {
+        invariant ds <= dsteps
+        decreases dsteps - ds
+        let di = ds * 3u32;
+        nodes.push(VEC_PLAN_IDIOM); nodes.push(dag_steps[di]); nodes.push(dag_steps[di + 1]);
+        nodes.push(dag_steps[di + 2]); ds = ds + 1u32;
+    }
+
+    let meta: Array<U32> = [
+        VPK_IDIOM, oe_flags, 3u32, lanes, 0u32, 80u32, 20u32, target_profile_flags(prof)
     ];
     let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
     true
@@ -5217,6 +5755,7 @@ fn vec_idiom_try_outer_recognize_it(tape: &InstructionTape, tidx: Words, prof: T
     if !en { return false; }
     prove en;
     if vi_try_outer_escape(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return true; }
+    if vi_try_outer_escape_bitpack(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return true; }
     if vi_try_bitboard_life(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return true; }
     vi_try_bitset_query_raw(tape, tidx, prof, hdr, vplans, plan_idx_buf)
 }
@@ -8411,6 +8950,453 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, tidx: Words, prof: Tar
     true
 }
 
+local fn vi_match_affine_idx(tape: &InstructionTape, row_in: U32, idx_phi: U32, wide_k: Bool) -> U32 {
+    returns(r => r <= U32_MAX)
+    // Match `k`, `k + 1`, `k << 1`, or `(k << 1) + 1` (through optional OP_U32_FROM_U8/rebrand/zext).
+    // Returns 1 | (sh << 4) | (add_c << 8) on match, or 0 on mismatch.
+    var r = vi_unalias(tape, row_in);
+    let tlen = tape.len();
+    var steps = 0u32;
+    while r >= TAPE_FIRST_NODE && r < tlen && steps < 3u32 {
+        invariant steps <= 3u32
+        decreases 3u32 - steps
+        let op = vi_op(tape, r);
+        if op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_U { r = vi_u1(tape, r); steps = steps + 1u32; }
+        else { break; }
+    }
+    if r == idx_phi { return 1u32; }
+    if r < TAPE_FIRST_NODE || r >= tlen { return 0u32; }
+    let add_op = if wide_k { OP_I64_ADD } else { OP_I32_ADD };
+    let shl_op = if wide_k { OP_I64_SHL } else { OP_I32_SHL };
+    var add_c = 0u32;
+    if vi_op(tape, r) == add_op {
+        let l = vi_u1(tape, r); let rr = vi_u2(tape, r);
+        if vi_ceq(tape, rr, 1u64) { add_c = 1u32; r = l; }
+        else if vi_ceq(tape, l, 1u64) { add_c = 1u32; r = rr; }
+        else if l == idx_phi && rr == idx_phi { return 1u32 | (1u32 << 4); }
+        else { return 0u32; }
+    }
+    if r == idx_phi { return 1u32 | (add_c << 8); }
+    if r >= TAPE_FIRST_NODE && r < tlen {
+        let rop = vi_op(tape, r);
+        if rop == shl_op && vi_u1(tape, r) == idx_phi && vi_ceq(tape, vi_u2(tape, r), 1u64) {
+            return 1u32 | (1u32 << 4) | (add_c << 8);
+        }
+        if rop == add_op && vi_u1(tape, r) == idx_phi && vi_u2(tape, r) == idx_phi {
+            return 1u32 | (1u32 << 4) | (add_c << 8);
+        }
+    }
+    0u32
+}
+
+// Match raw bitset count + optional affine-XOR scan loop:
+//   while k <= lim (or k < lim) {
+//       let b = raw_read::<U8>(base + (k >> 3));
+//       if ((u32(b) >> u32(k & 7)) & 1) == bit_val {
+//           count += 1; [xsum ^= (k << sh) + add_c;]
+//       }
+//       k += 1;
+//   }
+#locality("cold")
+local fn vi_try_bitset_count_xor_raw(tape: &InstructionTape, tidx: Words, prof: TargetProfile, hdr: U32, vplans: Words, plan_idx_buf: Words) -> Bool {
+    returns(r => r || !r)
+    if target_profile_arch(prof) != TARGET_ARCH_X86_64 || target_profile_is_vla(prof) { return false; }
+    if !vp_loop_entry_ok_it(tape, tidx, hdr, 96u32) { return false; }
+    let lb = vi_p2(tape, hdr); var br = hdr + 1u32;
+    while br < lb && vi_op(tape, br) != OP_BRANCH {
+        let op = vi_op(tape, br);
+        if op != OP_PHI && op != OP_LOOP_CONTEXT &&
+            op != OP_I64_LT_U && op != OP_I64_LE_U && op != OP_I32_LT_U && op != OP_I32_LE_U &&
+            !vp_is_meta_op(op) { return false; }
+        br = br + 1u32;
+    }
+    if br >= lb { return false; }
+    let body = vi_p2(tape, br); var exit_blk = vi_p6(tape, br);
+    if body <= br || body >= lb || vi_op(tape, body) != OP_BLOCK || exit_blk >= tape.len() { return false; }
+    if exit_blk <= lb {
+        if exit_blk <= br || exit_blk >= body || vi_op(tape, exit_blk) != OP_BLOCK { return false; }
+        let xe = vi_single_edge_in_blk(tape, exit_blk, body);
+        if xe == 0u32 || vi_p3(tape, xe) != 0u32 || vi_p6(tape, xe) != 0u32 { return false; }
+        let xt = vi_p2(tape, xe);
+        if xt <= lb || xt >= tape.len() || vi_op(tape, xt) != OP_BLOCK { return false; }
+        exit_blk = xt;
+    }
+    let cond = vi_u1(tape, br); let cop = vi_op(tape, cond);
+    if (cop != OP_I64_LT_U && cop != OP_I64_LE_U && cop != OP_I32_LT_U && cop != OP_I32_LE_U) || vi_p4(tape, cond) > lb { return false; }
+    let wide_k = cop == OP_I64_LT_U || cop == OP_I64_LE_U;
+    let inclusive_le = cop == OP_I64_LE_U || cop == OP_I32_LE_U;
+    let k_phi = vi_u1(tape, cond); let lim = vi_u2(tape, cond);
+    if vi_op(tape, k_phi) != OP_PHI || vi_p2(tape, k_phi) != hdr { return false; }
+    let kty = vi_ty(tape, k_phi);
+    if wide_k { if kty != TY_U64 && kty != TY_USIZE64 { return false; } }
+    else if kty != TY_U32 { return false; }
+
+    let inv_phis: Array<U32> = [];
+    let acc_d: Array<U32> = []; let acc_s: Array<U32> = [];
+    var k_upd = 0u32; var mv = vi_p3(tape, lb);
+    while mv != 0u32 {
+        if vi_live_move(tape, mv) {
+            let d = vi_p6(tape, mv); let s = vi_u1(tape, mv);
+            if d == k_phi && k_upd == 0u32 && vi_match_add_one(tape, s, k_phi, wide_k) {
+                k_upd = s;
+            } else if d == s && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == hdr {
+                inv_phis.push(d);
+            } else if vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == hdr && vi_ty(tape, d) == TY_U64 && acc_d.length < 2u32 {
+                acc_d.push(d); acc_s.push(s);
+            } else { return false; }
+        }
+        mv = vi_p2(tape, mv);
+    }
+    if k_upd == 0u32 || acc_d.length == 0u32 || !vp_is_inv_it(tape, lim, hdr, &inv_phis) { return false; }
+
+    let shr_op = if wide_k { OP_I64_SHR_U } else { OP_I32_SHR_U };
+    let and_op = if wide_k { OP_I64_AND } else { OP_I32_AND };
+    var shr3 = 0u32; var addr_r = 0u32; var base_r = 0u32; var ld_r = 0u32;
+    var ld_u32 = 0u32; var m7 = 0u32; var m7_u32 = 0u32; var bsh = 0u32; var band1 = 0u32;
+    var cmp_r = 0u32; var want_one = false;
+    var cnt_phi = 0u32; var cnt_inc = 0u32; var cnt_sel = 0u32;
+    var xsum_phi = 0u32; var xsum_upd = 0u32; var xsum_sel = 0u32; var aff_enc = 0u32;
+
+    var br2 = body + 1u32;
+    while br2 < lb && vi_op(tape, br2) != OP_BRANCH {
+        let op = vi_op(tape, br2);
+        if op == shr_op && shr3 == 0u32 && vi_u1(tape, br2) == k_phi && vi_ceq(tape, vi_u2(tape, br2), 3u64) {
+            shr3 = br2;
+        } else if op == OP_I64_ADD && shr3 != 0u32 && addr_r == 0u32 {
+            let al = vi_u1(tape, br2); let ar = vi_u2(tape, br2);
+            let sr = if wide_k { shr3 } else { 0u32 };
+            if (ar == sr || (!wide_k && vi_is_ext_i32(tape, ar, false) == shr3)) && vp_is_inv_it(tape, al, hdr, &inv_phis) {
+                base_r = al; addr_r = br2;
+            } else if (al == sr || (!wide_k && vi_is_ext_i32(tape, al, false) == shr3)) && vp_is_inv_it(tape, ar, hdr, &inv_phis) {
+                base_r = ar; addr_r = br2;
+            } else if cnt_inc == 0u32 && vi_op(tape, al) == OP_PHI && vi_p2(tape, al) == hdr && vi_ty(tape, al) == TY_U64 && vi_ceq(tape, ar, 1u64) {
+                cnt_phi = al; cnt_inc = br2;
+            } else if cnt_inc == 0u32 && vi_op(tape, ar) == OP_PHI && vi_p2(tape, ar) == hdr && vi_ty(tape, ar) == TY_U64 && vi_ceq(tape, al, 1u64) {
+                cnt_phi = ar; cnt_inc = br2;
+            } else if br2 != k_upd && vi_match_affine_idx(tape, br2, k_phi, wide_k) == 0u32 {
+                return false;
+            }
+        } else if op == OP_MEM_LOAD && addr_r != 0u32 && ld_r == 0u32 {
+            let mf = vi_p2(tape, br2);
+            if (mf & 15u32) != 1u32 || (mf & VI_RAW_LOAD_BAD_FLAGS) != 0u32 || vi_u1(tape, br2) != addr_r { return false; }
+            ld_r = br2; ld_u32 = br2;
+        } else if op == OP_U32_FROM_U8 && ld_r != 0u32 && vi_u1(tape, br2) == ld_r {
+            ld_u32 = br2;
+        } else if op == and_op && m7 == 0u32 &&
+            ((vi_u1(tape, br2) == k_phi && vi_ceq(tape, vi_u2(tape, br2), 7u64)) ||
+             (vi_u2(tape, br2) == k_phi && vi_ceq(tape, vi_u1(tape, br2), 7u64))) {
+            m7 = br2; m7_u32 = br2;
+        } else if (op == OP_I32_WRAP_I64 || op == OP_U32_LOW) && m7 != 0u32 && vi_u1(tape, br2) == m7 {
+            m7_u32 = br2;
+        } else if op == OP_I32_SHR_U && ld_u32 != 0u32 && m7_u32 != 0u32 && bsh == 0u32 &&
+            vi_u1(tape, br2) == ld_u32 && vi_u2(tape, br2) == m7_u32 {
+            bsh = br2;
+        } else if op == OP_I32_AND && bsh != 0u32 && band1 == 0u32 &&
+            ((vi_u1(tape, br2) == bsh && vi_ceq(tape, vi_u2(tape, br2), 1u64)) ||
+             (vi_u2(tape, br2) == bsh && vi_ceq(tape, vi_u1(tape, br2), 1u64))) {
+            band1 = br2;
+        } else if (op == OP_I32_EQ || op == OP_I32_NE) && band1 != 0u32 && cmp_r == 0u32 {
+            let cl = vi_u1(tape, br2); let cr = vi_u2(tape, br2);
+            let cnode = if cl == band1 { cr } else if cr == band1 { cl } else { 0u32 };
+            if cnode == 0u32 { return false; }
+            if vi_ceq(tape, cnode, 0u64) { cmp_r = br2; want_one = op == OP_I32_NE; }
+            else if vi_ceq(tape, cnode, 1u64) { cmp_r = br2; want_one = op == OP_I32_EQ; }
+            else { return false; }
+        } else if op == OP_I64_ADD && cnt_inc == 0u32 {
+            let al = vi_u1(tape, br2); let ar = vi_u2(tape, br2);
+            if vi_op(tape, al) == OP_PHI && vi_p2(tape, al) == hdr && vi_ty(tape, al) == TY_U64 && vi_ceq(tape, ar, 1u64) {
+                cnt_phi = al; cnt_inc = br2;
+            } else if vi_op(tape, ar) == OP_PHI && vi_p2(tape, ar) == hdr && vi_ty(tape, ar) == TY_U64 && vi_ceq(tape, al, 1u64) {
+                cnt_phi = ar; cnt_inc = br2;
+            } else if br2 != k_upd && vi_match_affine_idx(tape, br2, k_phi, wide_k) == 0u32 { return false; }
+        } else if op == OP_I64_XOR && xsum_upd == 0u32 {
+            let xl = vi_u1(tape, br2); let xr = vi_u2(tape, br2);
+            if vi_op(tape, xl) == OP_PHI && vi_p2(tape, xl) == hdr && vi_ty(tape, xl) == TY_U64 {
+                let ae = vi_match_affine_idx(tape, xr, k_phi, wide_k);
+                if ae == 0u32 { return false; }
+                xsum_phi = xl; xsum_upd = br2; aff_enc = ae;
+            } else if vi_op(tape, xr) == OP_PHI && vi_p2(tape, xr) == hdr && vi_ty(tape, xr) == TY_U64 {
+                let ae = vi_match_affine_idx(tape, xl, k_phi, wide_k);
+                if ae == 0u32 { return false; }
+                xsum_phi = xr; xsum_upd = br2; aff_enc = ae;
+            } else { return false; }
+        } else if op == OP_SELECT && cmp_r != 0u32 && vi_unalias(tape, vi_p6(tape, br2)) == cmp_r {
+            let st = vi_u1(tape, br2); let sf = vi_u2(tape, br2);
+            if st == cnt_inc && sf == cnt_phi && cnt_sel == 0u32 { cnt_sel = br2; }
+            else if st == xsum_upd && sf == xsum_phi && xsum_sel == 0u32 { xsum_sel = br2; }
+            else { return false; }
+        } else if br2 != k_upd && op != OP_I64_SHL && op != OP_I32_SHL && op != OP_I64_ADD && op != OP_I32_ADD &&
+            op != OP_U32_FROM_U8 && op != OP_I64_EXTEND_I32_U && op != OP_U32_PAIR && !vp_is_meta_op(op) {
+            return false;
+        }
+        br2 = br2 + 1u32;
+    }
+    if ld_r == 0u32 || cmp_r == 0u32 { return false; }
+
+    if br2 < lb {
+        // Branch diamond form (`block-12` -> `block-13`/`block-14` -> `block-15`).
+        if vi_u1(tape, br2) != cmp_r { return false; }
+        let then_b = vi_p2(tape, br2); let else_b = vi_p6(tape, br2);
+        if then_b <= br2 || else_b <= then_b || else_b >= lb || vi_op(tape, then_b) != OP_BLOCK || vi_op(tape, else_b) != OP_BLOCK { return false; }
+        var e_t = 0u32; var r1 = then_b + 1u32;
+        while r1 < else_b {
+            let op = vi_op(tape, r1);
+            if op == OP_I64_ADD && cnt_inc == 0u32 {
+                let al = vi_u1(tape, r1); let ar = vi_u2(tape, r1);
+                if vi_op(tape, al) == OP_PHI && vi_p2(tape, al) == hdr && vi_ty(tape, al) == TY_U64 && vi_ceq(tape, ar, 1u64) {
+                    cnt_phi = al; cnt_inc = r1;
+                } else if vi_op(tape, ar) == OP_PHI && vi_p2(tape, ar) == hdr && vi_ty(tape, ar) == TY_U64 && vi_ceq(tape, al, 1u64) {
+                    cnt_phi = ar; cnt_inc = r1;
+                } else if vi_match_affine_idx(tape, r1, k_phi, wide_k) == 0u32 { return false; }
+            } else if op == OP_I64_XOR && xsum_upd == 0u32 {
+                let xl = vi_u1(tape, r1); let xr = vi_u2(tape, r1);
+                if vi_op(tape, xl) == OP_PHI && vi_p2(tape, xl) == hdr && vi_ty(tape, xl) == TY_U64 {
+                    let ae = vi_match_affine_idx(tape, xr, k_phi, wide_k);
+                    if ae == 0u32 { return false; }
+                    xsum_phi = xl; xsum_upd = r1; aff_enc = ae;
+                } else if vi_op(tape, xr) == OP_PHI && vi_p2(tape, xr) == hdr && vi_ty(tape, xr) == TY_U64 {
+                    let ae = vi_match_affine_idx(tape, xl, k_phi, wide_k);
+                    if ae == 0u32 { return false; }
+                    xsum_phi = xr; xsum_upd = r1; aff_enc = ae;
+                } else { return false; }
+            } else if op == OP_EDGE && e_t == 0u32 && vi_p6(tape, r1) == 0u32 {
+                e_t = r1;
+            } else if op != OP_I64_SHL && op != OP_I32_SHL && op != OP_I64_ADD && op != OP_I32_ADD &&
+                op != OP_U32_FROM_U8 && op != OP_I64_EXTEND_I32_U && !vp_is_meta_op(op) {
+                return false;
+            }
+            r1 = r1 + 1u32;
+        }
+        if cnt_inc == 0u32 || e_t == 0u32 { return false; }
+        let join_b = vi_p2(tape, e_t);
+        if join_b <= else_b || join_b >= lb || vi_op(tape, join_b) != OP_BLOCK { return false; }
+        var m1 = vi_p3(tape, e_t);
+        while m1 != 0u32 {
+            if vi_live_move(tape, m1) {
+                let d = vi_p6(tape, m1); let s = vi_u1(tape, m1);
+                if s == cnt_inc && cnt_sel == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == join_b { cnt_sel = d; }
+                else if xsum_upd != 0u32 && s == xsum_upd && xsum_sel == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == join_b { xsum_sel = d; }
+                else { return false; }
+            }
+            m1 = vi_p2(tape, m1);
+        }
+        if cnt_sel == 0u32 || (xsum_upd != 0u32 && xsum_sel == 0u32) { return false; }
+        if !vi_check_edge_pair(tape, u32_pair(else_b, join_b), join_b, u32_pair(cnt_sel, cnt_phi), u32_pair(xsum_sel, xsum_phi)) { return false; }
+        var r2 = join_b + 1u32;
+        while r2 < lb {
+            let op = vi_op(tape, r2);
+            if op == OP_PHI { if r2 != cnt_sel && r2 != xsum_sel { return false; } }
+            else if r2 != k_upd && !vp_is_meta_op(op) { return false; }
+            r2 = r2 + 1u32;
+        }
+    }
+    if cnt_phi == 0u32 || cnt_sel == 0u32 || (xsum_phi != 0u32 && xsum_sel == 0u32) { return false; }
+    let exp_acc = 1u32 + (if xsum_phi != 0u32 { 1u32 } else { 0u32 });
+    if acc_d.length != exp_acc { return false; }
+    var hit_c = false; var hit_x = xsum_phi == 0u32;
+    var ai = 0u32;
+    while ai < acc_d.length {
+        invariant ai <= acc_d.length
+        decreases acc_d.length - ai
+        if acc_d[ai] == cnt_phi && acc_s[ai] == cnt_sel && !hit_c { hit_c = true; }
+        else if xsum_phi != 0u32 && acc_d[ai] == xsum_phi && acc_s[ai] == xsum_sel && !hit_x { hit_x = true; }
+        else { return false; }
+        ai = ai + 1u32;
+    }
+    if !hit_c || !hit_x { return false; }
+
+    let sh = (aff_enc >> 4) & 15u32;
+    let add_c = (aff_enc >> 8) & 15u32;
+    let bflags = (if want_one { 1u32 } else { 0u32 }) | (sh << 4) | (add_c << 8) |
+        (if xsum_phi != 0u32 { 1u32 << 12 } else { 0u32 }) | (if wide_k { 1u32 << 16 } else { 0u32 });
+    let pflags = if inclusive_le { VPLAN_FLAG_INCLUSIVE_LE } else { 0u32 };
+    let hinfo: Array<U32> = [hdr, lb, br, body, exit_blk, k_phi, k_upd, lim, 1u32, pflags];
+    let streams: Array<U32> = [base_r, 0u32, VI_DB, VI_DB, 0u32, VSTREAM_FLAG_READ | VSTREAM_FLAG_RAW_PTR, base_r];
+    let invs: Array<U32> = [];
+    let inds: Array<U32> = [k_phi, k_upd, 1u32, 1u32 | ((if wide_k { 3u32 } else { 2u32 }) << 8)];
+    let accs: Array<U32> = [cnt_phi, cnt_sel, VEC_RED_COUNT, 0u32, 3u32, 0u32];
+    if xsum_phi != 0u32 {
+        accs.push(xsum_phi); accs.push(xsum_sel); accs.push(VEC_RED_XOR); accs.push(0u32); accs.push(3u32); accs.push(0u32);
+    }
+    let vreg_rows: Array<U32> = [];
+    let nodes: Array<U32> = [VEC_PLAN_IDIOM, bflags, VEC_IDIOM_BITSET_COUNT_XOR, 0u32];
+    let empty_ctx: Array<U32> = [];
+    let ctx = VecPlanCtxIt::{ tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; sec_inds: &empty_ctx; cand_accs: &empty_ctx; streams: &streams; invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes; alloc_fns: 0u64; };
+    let meta: Array<U32> = [VPK_IDIOM, pflags, 0u32, target_profile_lanes(prof, 0u32), 0u32, 70u32, 15u32, target_profile_flags(prof)];
+    let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
+    true
+}
+
+
+// Match `while i < lim { raw_write::<U8>(dst + p, s[i]); p += 1; i += 1; }` (and
+// single-IV `raw_write::<U8>(dst + zext(i), s[i])` / `raw_write::<U8>(p, s[i])`)
+// copying immutable `Bytes`/`String` data into a raw byte buffer.
+#locality("cold")
+fn vi_try_bytes_copy_raw(tape: &InstructionTape, tidx: Words, prof: TargetProfile, hdr: U32, vplans: Words, plan_idx_buf: Words) -> Bool {
+    returns(r => r || !r)
+    let ok = vp_loop_entry_ok_it(tape, tidx, hdr, 64u32);
+    if !ok { return false; }
+    prove ok;
+    let lb = vi_p2(tape, hdr);
+    if lb <= hdr { return false; }
+    var br = hdr + 1u32;
+    var phi_cnt = 0u32;
+    while br < lb && vi_op(tape, br) != OP_BRANCH {
+        invariant br <= lb
+        decreases lb - br
+        let op = vi_op(tape, br);
+        if op == OP_PHI { phi_cnt = phi_cnt + 1u32; }
+        else if op != OP_LOOP_CONTEXT && op != OP_I32_LT_U && op != OP_I64_LT_U && !vp_is_meta_op(op) { return false; }
+        br = br + 1u32;
+    }
+    if br >= lb || phi_cnt == 0u32 || phi_cnt > 2u32 { return false; }
+    let body = vi_p2(tape, br); let exit_blk = vi_p6(tape, br);
+    if body <= br || body >= lb || vi_op(tape, body) != OP_BLOCK || exit_blk <= lb { return false; }
+    let cond = vi_u1(tape, br);
+    let cop = vi_op(tape, cond);
+    if (cop != OP_I32_LT_U && cop != OP_I64_LT_U) || vi_p4(tape, cond) > lb { return false; }
+    let wide_i = cop == OP_I64_LT_U;
+    let i_phi = vi_u1(tape, cond); let lim = vi_u2(tape, cond);
+    if vi_op(tape, i_phi) != OP_PHI || vi_p2(tape, i_phi) != hdr { return false; }
+    let ity = vi_ty(tape, i_phi);
+    if wide_i {
+        if !vp_is_wide_int(ity) || !vp_is_wide_int(vi_ty(tape, lim)) { return false; }
+    } else {
+        if (ity != TY_U32 && ity != TY_I32) || (vi_ty(tape, lim) != TY_U32 && vi_ty(tape, lim) != TY_I32) { return false; }
+    }
+    if !vi_is_inv(tape, lim, hdr) { return false; }
+
+    var i_upd = 0u32;
+    var p_phi = 0u32;
+    var p_upd = 0u32;
+    var mv = vi_p3(tape, lb);
+    var mv_fuel = 0u32;
+    while mv != 0u32 && mv_fuel < 32u32 {
+        invariant mv_fuel <= 32u32
+        decreases 32u32 - mv_fuel
+        mv_fuel = mv_fuel + 1u32;
+        if vi_live_move(tape, mv) {
+            let d = vi_p6(tape, mv); let s = vi_u1(tape, mv);
+            let sop = vi_op(tape, s);
+            if d == i_phi && i_upd == 0u32 && sop == (if wide_i { OP_I64_ADD } else { OP_I32_ADD }) &&
+                ((vi_u1(tape, s) == i_phi && vi_ceq(tape, vi_u2(tape, s), 1u64)) ||
+                 (vi_u2(tape, s) == i_phi && vi_ceq(tape, vi_u1(tape, s), 1u64))) {
+                i_upd = s;
+            } else if d != i_phi && p_phi == 0u32 && vi_op(tape, d) == OP_PHI && vi_p2(tape, d) == hdr &&
+                vp_is_wide_int(vi_ty(tape, d)) && sop == OP_I64_ADD &&
+                ((vi_u1(tape, s) == d && vi_ceq(tape, vi_u2(tape, s), 1u64)) ||
+                 (vi_u2(tape, s) == d && vi_ceq(tape, vi_u1(tape, s), 1u64))) {
+                p_phi = d; p_upd = s;
+            } else { return false; }
+        }
+        mv = vi_p2(tape, mv);
+    }
+    if mv != 0u32 || i_upd == 0u32 { return false; }
+    if phi_cnt == 2u32 && p_phi == 0u32 { return false; }
+
+    var ld_r = 0u32;
+    var src_b = 0u32;
+    var st_r = 0u32;
+    var dst_base = 0u32;
+    var gn_obj = 0u32;
+    var gb_obj = 0u32;
+    var r = body + 1u32;
+    while r < lb {
+        invariant r <= lb
+        decreases lb - r
+        let op = vi_op(tape, r);
+        if vp_is_meta_op(op) || r == i_upd || r == p_upd { r = r + 1u32; continue; }
+        if op == OP_BYTES_LOAD8 && ld_r == 0u32 && vi_ty(tape, r) == TY_U8 && vi_p4(tape, r) <= lb {
+            let addr_b = vi_u1(tape, r);
+            if vi_op(tape, addr_b) != OP_BYTES_ADDR { return false; }
+            let sb = vi_u1(tape, addr_b);
+            let ib = vi_u2(tape, addr_b);
+            if !vi_is_inv(tape, sb, hdr) { return false; }
+            let ib_ok = ib == i_phi || (wide_i && (vi_op(tape, ib) == OP_U32_LOW || vi_op(tape, ib) == OP_I32_WRAP_I64) && vi_u1(tape, ib) == i_phi);
+            if !ib_ok { return false; }
+            ld_r = r;
+            src_b = sb;
+        } else if op == OP_MEM_STORE && st_r == 0u32 && ld_r != 0u32 {
+            let smf = vi_mem_op_flags(tape, r);
+            if (smf & VI_RAW_STORE_BAD_FLAGS) != 0u32 || (smf & 15u32) != 1u32 { return false; }
+            if vi_u2(tape, r) != ld_r { return false; }
+            let da = vi_u1(tape, r);
+            if p_phi != 0u32 {
+                if da == p_phi {
+                    dst_base = 0u32;
+                } else if vi_op(tape, da) == OP_I64_ADD {
+                    let dl = vi_u1(tape, da); let dr = vi_u2(tape, da);
+                    if dr == p_phi && vi_is_inv(tape, dl, hdr) { dst_base = dl; }
+                    else if dl == p_phi && vi_is_inv(tape, dr, hdr) { dst_base = dr; }
+                    else { return false; }
+                } else { return false; }
+            } else {
+                if vi_op(tape, da) != OP_I64_ADD { return false; }
+                let dl = vi_u1(tape, da); let dr = vi_u2(tape, da);
+                var db = 0u32; var ix = 0u32;
+                if vi_is_inv(tape, dl, hdr) { db = dl; ix = dr; }
+                else if vi_is_inv(tape, dr, hdr) { db = dr; ix = dl; }
+                else { return false; }
+                let ix_ok = if wide_i { ix == i_phi } else {
+                    (vi_op(tape, ix) == OP_I64_EXTEND_I32_U && vi_u1(tape, ix) == i_phi) ||
+                    (vi_op(tape, ix) == OP_U32_PAIR && vi_u1(tape, ix) == i_phi && vi_ceq(tape, vi_u2(tape, ix), 0u64))
+                };
+                if !ix_ok { return false; }
+                dst_base = db;
+            }
+            st_r = r;
+        } else if op == OP_GUARD_NULL {
+            let go = vi_u1(tape, r);
+            if gn_obj != 0u32 && gn_obj != go { return false; }
+            gn_obj = go;
+        } else if op == OP_GUARD_BOUNDS {
+            let gi = vi_u1(tape, r);
+            let gl = vi_u2(tape, r);
+            let gi_ok = gi == i_phi || (wide_i && (vi_op(tape, gi) == OP_U32_LOW || vi_op(tape, gi) == OP_I32_WRAP_I64) && vi_u1(tape, gi) == i_phi);
+            if !gi_ok || vi_op(tape, gl) != OP_BYTES_LEN { return false; }
+            let go = vi_u1(tape, gl);
+            if gb_obj != 0u32 && gb_obj != go { return false; }
+            gb_obj = go;
+        } else if op == OP_BYTES_ADDR || op == OP_BYTES_LEN ||
+            op == OP_I64_ADD || op == OP_I64_EXTEND_I32_U || op == OP_U32_PAIR || op == OP_U32_LOW ||
+            op == OP_I32_WRAP_I64 || op == OP_CONST || op == OP_REBRAND {
+            if vi_p4(tape, r) > lb { return false; }
+        } else {
+            return false;
+        }
+        r = r + 1u32;
+    }
+    if ld_r == 0u32 || st_r == 0u32 || src_b == 0u32 { return false; }
+    if (gn_obj != 0u32 && gn_obj != src_b) || (gb_obj != 0u32 && gb_obj != src_b) { return false; }
+    if p_phi == 0u32 && dst_base == 0u32 { return false; }
+
+    let bflags = (if wide_i { 1u32 } else { 0u32 }) |
+        (if p_phi != 0u32 { 2u32 } else { 0u32 }) |
+        (if dst_base != 0u32 { 4u32 } else { 0u32 });
+    let hinfo: Array<U32> = [hdr, lb, br, body, exit_blk, i_phi, i_upd, lim, 1u32, 0u32];
+    let inv_phis: Array<U32> = [];
+    let streams: Array<U32> = [
+        src_b, 0u32, VI_DB, VI_DB, 0u32, VSTREAM_FLAG_READ | VSTREAM_FLAG_RAW_PTR, ld_r, 0u32
+    ];
+    if dst_base != 0u32 {
+        streams.push(dst_base); streams.push(0u32); streams.push(VI_DB); streams.push(VI_DB);
+        streams.push(0u32); streams.push(VSTREAM_FLAG_WRITE | VSTREAM_FLAG_RAW_PTR); streams.push(st_r); streams.push(0u32);
+    }
+    let invs: Array<U32> = [];
+    let inds: Array<U32> = [i_phi, i_upd, 1u32, 1u32 | ((if wide_i { 3u32 } else { 2u32 }) << 8)];
+    let accs: Array<U32> = [];
+    if p_phi != 0u32 {
+        accs.push(p_phi); accs.push(p_upd); accs.push(VEC_RED_ADD); accs.push(0u32); accs.push(3u32); accs.push(0u32);
+    }
+    let vreg_rows: Array<U32> = [];
+    let nodes: Array<U32> = [VEC_PLAN_IDIOM, bflags, VEC_IDIOM_BYTES_COPY_RAW, 0u32];
+    let empty_ctx: Array<U32> = [];
+    let ctx = VecPlanCtxIt::{ tidx: tidx; hinfo: &hinfo; inv_phis: &inv_phis; sec_inds: &empty_ctx; cand_accs: &empty_ctx; streams: &streams; invs: &invs; inds: &inds; accs: &accs; vreg_rows: &vreg_rows; nodes: &nodes; alloc_fns: 0u64; };
+    let meta: Array<U32> = [VPK_IDIOM, VPLAN_FLAG_NEEDS_ALIAS_CHECK, 0u32, target_profile_lanes(prof, 0u32), 0u32, 60u32, 10u32, target_profile_flags(prof)];
+    let _ = vp_emit_plan_ctx_it(vplans, plan_idx_buf, ctx, &meta);
+    true
+}
+
 
 #locality("cold")
 fn vec_idiom_try_raw_loop_masked_it(tape: &InstructionTape, tidx: Words, prof: TargetProfile, hdr_rsum: U64, vplans: Words, plan_idx_buf: Words) -> U32 {
@@ -8435,6 +9421,7 @@ fn vec_idiom_try_raw_loop_masked_it(tape: &InstructionTape, tidx: Words, prof: T
         if fused_end != 0u32 { return fused_end; }
     }
     if has_bitop && vi_try_bitscan_raw_it(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return 1u32; }
+    if has_raw && has_load && has_u8 && has_bitop && vi_try_bitset_count_xor_raw(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return 1u32; }
     if has_store {
         if has_u8 && vi_try_strided_u8_store_raw(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return 1u32; }
         if has_load && has_i64 && has_bitop && vi_try_bitboard_life_raw4(tape, tidx, prof, hdr, vplans, plan_idx_buf) { return 1u32; }

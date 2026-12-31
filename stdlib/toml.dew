@@ -211,31 +211,107 @@ local fn toml_slice_eq_lit(src: &Array<U8>, s: U32, e: U32, lit: String) -> Bool
     true
 }
 
+local fn toml_ctz16(mask: U32) -> U32 {
+    returns(n => n <= 16u32)
+    var m = mask & 65535u32;
+    if m == 0u32 { return 16u32; }
+    var n = 0u32;
+    if (m & 255u32) == 0u32 { n = n + 8u32; m = m >> 8u32; }
+    if (m & 15u32) == 0u32 { n = n + 4u32; m = m >> 4u32; }
+    if (m & 3u32) == 0u32 { n = n + 2u32; m = m >> 2u32; }
+    if (m & 1u32) == 0u32 { n = n + 1u32; }
+    n
+}
+
+#feature(vectors_enabled == "on" && (target == "x86_64" || target == "x86_64-fp16"))
+local fn toml_skip_ws_fast(src: &Array<U8>, start: U32, len: U32) -> U32 {
+    returns(r => r <= len)
+    let lim = if len <= src.length { len } else { src.length };
+    if start >= lim { return lim; }
+    var i = start;
+    if lim - i >= 16u32 {
+        let v_sp = simd_splat::<U8x16>(b' ');
+        let v_tb = simd_splat::<U8x16>(b'\t');
+        while lim - i >= 16u32 {
+            invariant i <= lim
+            decreases lim - i
+            let v = simd_load_u8x16(src, i);
+            let m = (simd_movemask(simd_or(simd_cmpeq(v, v_sp), simd_cmpeq(v, v_tb))) ^ 65535u32) & 65535u32;
+            if m != 0u32 { return i + toml_ctz16(m); }
+            i = i + 16u32;
+        }
+    }
+    i
+}
+
+#feature(vectors_enabled != "on" || (target != "x86_64" && target != "x86_64-fp16"))
+local fn toml_skip_ws_fast(src: &Array<U8>, start: U32, len: U32) -> U32 {
+    returns(r => r <= len)
+    if start > len { len } else { start }
+}
+
+#feature(vectors_enabled == "on" && (target == "x86_64" || target == "x86_64-fp16"))
+local fn toml_scan_clean_ctrl_fast(src: &Array<U8>, start: U32, stop: U32) -> U32 {
+    returns(r => r <= stop)
+    let lim = if stop <= src.length { stop } else { src.length };
+    if start >= lim { return lim; }
+    var i = start;
+    if lim - i >= 16u32 {
+        let v_32 = simd_splat::<U8x16>(32u8);
+        let v_tb = simd_splat::<U8x16>(b'\t');
+        let v_del = simd_splat::<U8x16>(127u8);
+        while lim - i >= 16u32 {
+            invariant i <= lim
+            decreases lim - i
+            let v = simd_load_u8x16(src, i);
+            let lt32 = simd_movemask(simd_lt(v, v_32)) & 65535u32;
+            let tb = simd_movemask(simd_cmpeq(v, v_tb)) & 65535u32;
+            let del = simd_movemask(simd_cmpeq(v, v_del)) & 65535u32;
+            let bad = (lt32 & (tb ^ 65535u32)) | del;
+            if bad != 0u32 { return i + toml_ctz16(bad); }
+            i = i + 16u32;
+        }
+    }
+    i
+}
+
+#feature(vectors_enabled != "on" || (target != "x86_64" && target != "x86_64-fp16"))
+local fn toml_scan_clean_ctrl_fast(src: &Array<U8>, start: U32, stop: U32) -> U32 {
+    returns(r => r <= stop)
+    if start > stop { stop } else { start }
+}
+
 local fn toml_skip_ws(src: &Array<U8>, start: U32, len: U32) -> U32 {
     if start >= len { return start; }
-    var i = start;
-    while i < len && toml_is_ws(src[i]) {
-        invariant i <= len
-        decreases len - i
-        i = i + 1u32;
+    let i0 = toml_skip_ws_fast(src, start, len);
+    var i = if i0 <= len { i0 } else { len };
+    if i <= len {
+        while i < len && toml_is_ws(src[i]) {
+            invariant i <= len
+            decreases len - i
+            i = i + 1u32;
+        }
     }
     i
 }
 
 local fn toml_skip_comment(src: &Array<U8>, start: U32, len: U32) -> U32 {
     if start >= len { return len; }
-    var i = start + 1u32;
-    while i < len {
-        invariant i <= len
-        decreases len - i
-        let b = src[i];
-        if b == b'\n' { return i + 1u32; }
-        if b == b'\r' {
-            if i + 1u32 < len && src[i + 1u32] == b'\n' { return i + 2u32; }
-            return TOML_NONE;
+    let i0 = toml_scan_clean_ctrl_fast(src, start + 1u32, len);
+    var i = if i0 <= len { i0 } else { len };
+    if i <= len {
+        while i < len {
+            invariant i <= len
+            decreases len - i
+            let b = src[i];
+            if b == b'\n' { return i + 1u32; }
+            if b == b'\r' {
+                if i + 1u32 < len && src[i + 1u32] == b'\n' { return i + 2u32; }
+                return TOML_NONE;
+            }
+            if (b < b' ' && b != b'\t') || b == 127u8 { return TOML_NONE; }
+            i = i + 1u32;
         }
-        if (b < b' ' && b != b'\t') || b == 127u8 { return TOML_NONE; }
-        i = i + 1u32;
     }
     len
 }
@@ -354,14 +430,17 @@ local fn toml_scan_basic_str(src: &Array<U8>, pos: U32, len: U32) -> U64 {
         let bs = toml_rt_find_byte(src, i, q, '\\');
         let check_end = if bs == TOML_NONE { q } else { bs };
         if i <= check_end {
-            var k = i;
-            while k < check_end {
-                invariant k <= check_end
-                decreases check_end - k
-                if toml_is_bad_ctrl(src[k]) {
-                    return u32_pair(TOML_NONE, if src[k] == b'\n' || src[k] == b'\r' { TOML_ERR_UNTERM_STR } else { TOML_ERR_SYNTAX });
+            let k0 = toml_scan_clean_ctrl_fast(src, i, check_end);
+            var k = if k0 <= check_end { k0 } else { check_end };
+            if k <= check_end {
+                while k < check_end {
+                    invariant k <= check_end
+                    decreases check_end - k
+                    if toml_is_bad_ctrl(src[k]) {
+                        return u32_pair(TOML_NONE, if src[k] == b'\n' || src[k] == b'\r' { TOML_ERR_UNTERM_STR } else { TOML_ERR_SYNTAX });
+                    }
+                    k = k + 1u32;
                 }
-                k = k + 1u32;
             }
         }
         if bs == TOML_NONE {
@@ -395,14 +474,17 @@ local fn toml_scan_lit_str(src: &Array<U8>, pos: U32, len: U32) -> U64 {
     let start = pos + 1u32;
     let q = toml_rt_find_byte(src, start, len, '\'');
     if q == TOML_NONE || q < start { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
-    var k = start;
-    while k < q {
-        invariant k <= q
-        decreases q - k
-        if toml_is_bad_ctrl(src[k]) {
-            return u32_pair(TOML_NONE, if src[k] == b'\n' || src[k] == b'\r' { TOML_ERR_UNTERM_STR } else { TOML_ERR_SYNTAX });
+    let k0 = toml_scan_clean_ctrl_fast(src, start, q);
+    var k = if k0 <= q { k0 } else { q };
+    if k <= q {
+        while k < q {
+            invariant k <= q
+            decreases q - k
+            if toml_is_bad_ctrl(src[k]) {
+                return u32_pair(TOML_NONE, if src[k] == b'\n' || src[k] == b'\r' { TOML_ERR_UNTERM_STR } else { TOML_ERR_SYNTAX });
+            }
+            k = k + 1u32;
         }
-        k = k + 1u32;
     }
     u32_pair(q + 1u32, toml_pack_str_flags(TOML_STYLE_RAW, false))
 }

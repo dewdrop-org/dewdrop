@@ -874,7 +874,10 @@ fn test_pred_map() -> U32 {
     let pr_off = vplan_find_leg(&vp_r, hdr);
     if pr_off == 0u32 || vp_r[pr_off + VPLAN_F_FAMILY] != VPK_SKIP_SCAN { return 905u32; }
     let vp_nosimd: Array<U32> = [];
-    if run_plan(&t, target_profile_x86_cfg(true, true, true), &vp_nosimd) != 0u32 { return 906u32; }
+    if run_plan(&t, target_profile_x86_cfg(true, true, true), &vp_nosimd) != 1u32 { return 906u32; }
+    let pns_off = vplan_find_leg(&vp_nosimd, hdr);
+    if pns_off == 0u32 || vp_nosimd[pns_off + VPLAN_F_FAMILY] != VPK_SKIP_SCAN ||
+        (vp_nosimd[pns_off + VPLAN_F_FLAGS] & VPLAN_FLAG_SWAR_ONLY) == 0u32 { return 906u32; }
     0u32
 }
 

@@ -116,7 +116,71 @@ fn utf8_validate_words(base: Address, count: U32) -> Bool {
     true
 }
 
-#feature(target != "riscv64" && target != "riscv64-fp16")
+#feature(vectors_enabled == "on" && (target == "x86_64" || target == "x86_64-fp16"))
+fn utf8_validate_packed(base: Address, count: U32) -> Bool {
+    let highs = u32_pair(2155905152, 2155905152); // 0x8080_8080_8080_8080
+    var at = 0u32;
+    // Overlap 32B SIMD (2x U8x16) on vector ports with 8B SWAR on integer ALU ports (40B/iter).
+    while count - at >= 40 {
+        let p = base + u32_pair(at, 0);
+        let v0 = reinterpret::<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8)));
+        let v1 = reinterpret::<U8x16>(simd_v128(raw_load64(p + 16), raw_load64(p + 24)));
+        let vm = simd_movemask(simd_or(v0, v1)) & 65535u32;
+        let sw = raw_load64(p + 32) & highs;
+        if vm == 0u32 && sw == 0u64 {
+            at = at + 40;
+        } else {
+            let chunk_end = at + 40;
+            while at < chunk_end {
+                let q = base + u32_pair(at, 0);
+                if chunk_end - at >= 8 && (raw_load64(q) & highs) == 0u64 {
+                    at = at + 8;
+                } else {
+                    let lead = raw_load8(q);
+                    if lead < 128 {
+                        at = at + 1;
+                    } else {
+                        let consumed = utf8_sequence(q, count - at, 1);
+                        if consumed == 0 { return false; }
+                        at = at + consumed;
+                    }
+                }
+            }
+        }
+    }
+    while count - at >= 16 {
+        let p = base + u32_pair(at, 0);
+        let v = reinterpret::<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8)));
+        if (simd_movemask(v) & 65535u32) == 0u32 {
+            at = at + 16;
+        } else {
+            break;
+        }
+    }
+    while count - at >= 8 {
+        let q = base + u32_pair(at, 0);
+        if (raw_load64(q) & highs) == 0u64 {
+            at = at + 8;
+        } else {
+            break;
+        }
+    }
+    while at < count {
+        let q = base + u32_pair(at, 0);
+        let lead = raw_load8(q);
+        if lead < 128 {
+            at = at + 1;
+        } else {
+            let consumed = utf8_sequence(q, count - at, 1);
+            if consumed == 0 { return false; }
+            prove consumed >= 1u32;
+            at = at + consumed;
+        }
+    }
+    true
+}
+
+#feature((vectors_enabled != "on" || (target != "x86_64" && target != "x86_64-fp16")) && target != "riscv64" && target != "riscv64-fp16")
 fn utf8_validate_packed(base: Address, count: U32) -> Bool {
     let highs = u32_pair(2155905152, 2155905152); // 0x8080_8080_8080_8080
     var at = 0u32;
@@ -548,7 +612,178 @@ export fn ds_bytes_compare(a_ref: U64, a_off: U32, a_cnt: U32, b_ref: U64, b_off
     if l1 < l2 { -1i32 } else if l1 > l2 { 1i32 } else { 0i32 }
 }
 
-#feature(target != "riscv64" && target != "riscv64-fp16")
+// Carry-free per-lane SWAR equality: sets MSB (0x80) in each byte lane equal to `pat`.
+fn bytes_swar_eq(w: U64, pat: U64) -> U64 {
+    returns(r => r <= 9259542123273814144u64)
+    let lo7 = u32_pair(2139062143u32, 2139062143u32);    // 0x7F7F_7F7F_7F7F_7F7F
+    let highs = 9259542123273814144u64;                  // 0x8080_8080_8080_8080
+    let all1 = 18446744073709551615u64;
+    let x = w ^ pat;
+    let out = ((((x & lo7) + lo7) | x) ^ all1) & highs;
+    prove out <= highs;
+    out
+}
+
+#feature(vectors_enabled == "on" && (target == "x86_64" || target == "x86_64-fp16"))
+fn bytes_find_byte_raw(base: Address, count: U32, byte: U32) -> U32 {
+    returns(r => r <= count)
+    let ones = 72340172838076673u64;
+    let highs = 9259542123273814144u64;
+    let all1 = 18446744073709551615u64;
+    let filter = u32_pair(byte, 0) * ones;
+    let vpat = simd_splat::<U8x16>(u8_from_u32_trunc(byte));
+    var at = 0u32;
+    // Overlap 16B SIMD on vector ports with 8B SWAR on scalar ALU ports (24B/iter).
+    while at <= count && count - at >= 24 {
+        invariant at <= count
+        decreases count - at
+        let p = base + u32_pair(at, 0);
+        let v = reinterpret::<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8)));
+        let mv = simd_movemask(simd_cmpeq(v, vpat)) & 65535u32;
+        let word = raw_load64(p + 16) ^ filter;
+        let ms = (word - ones) & (word ^ all1) & highs;
+        if mv != 0u32 { let r = at + (bytes_ctz64(u32_pair(mv, 0u32)) & 15u32); return if r <= count { r } else { count }; }
+        if ms != 0u64 { let r = at + 16 + ((bytes_ctz64(ms) >> 3) & 7u32); return if r <= count { r } else { count }; }
+        at = at + 24;
+    }
+    if at <= count && count - at >= 16 {
+        let p = base + u32_pair(at, 0);
+        let v = reinterpret::<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8)));
+        let mv = simd_movemask(simd_cmpeq(v, vpat)) & 65535u32;
+        if mv != 0u32 { let r = at + (bytes_ctz64(u32_pair(mv, 0u32)) & 15u32); return if r <= count { r } else { count }; }
+        at = at + 16;
+    }
+    if at <= count && count - at >= 8 {
+        let word = raw_load64(base + u32_pair(at, 0)) ^ filter;
+        let ms = (word - ones) & (word ^ all1) & highs;
+        if ms != 0u64 { let r = at + ((bytes_ctz64(ms) >> 3) & 7u32); return if r <= count { r } else { count }; }
+        at = at + 8;
+    }
+    if at > count { return count; }
+    while at < count {
+        invariant at <= count
+        decreases count - at
+        if raw_load8(base + u32_pair(at, 0)) == byte { return at; }
+        at = at + 1;
+    }
+    count
+}
+
+#feature((vectors_enabled != "on" || (target != "x86_64" && target != "x86_64-fp16")) && target != "riscv64" && target != "riscv64-fp16")
+fn bytes_find_byte_raw(base: Address, count: U32, byte: U32) -> U32 {
+    returns(r => r <= count)
+    let filter = u32_pair(byte, 0) * 72340172838076673u64;
+    var at = 0u32;
+    while at <= count && count - at >= 8 {
+        invariant at <= count
+        decreases count - at
+        let word = raw_load64(base + u32_pair(at, 0)) ^ filter;
+        let ms = (word - 72340172838076673u64) & (word ^ 18446744073709551615u64) &
+            9259542123273814144u64;
+        if ms != 0u64 { let r = at + ((bytes_ctz64(ms) >> 3) & 7u32); return if r <= count { r } else { count }; }
+        at = at + 8;
+    }
+    if at > count { return count; }
+    while at < count {
+        invariant at <= count
+        decreases count - at
+        if raw_load8(base + u32_pair(at, 0)) == byte { return at; }
+        at = at + 1;
+    }
+    count
+}
+
+#feature(target == "riscv64" || target == "riscv64-fp16")
+fn bytes_find_byte_raw(base: Address, count: U32, byte: U32) -> U32 {
+    returns(r => r <= count)
+    let filter = u32_pair(byte, 0) * 72340172838076673u64;
+    var at = 0u32;
+    while at < count && ((base + u32_pair(at, 0)) & 7u64) != 0u64 {
+        invariant at <= count
+        decreases count - at
+        if raw_load8(base + u32_pair(at, 0)) == byte { return at; }
+        at = at + 1;
+    }
+    while at <= count && count - at >= 8 {
+        invariant at <= count
+        decreases count - at
+        let word = raw_load64(base + u32_pair(at, 0)) ^ filter;
+        let ms = (word - 72340172838076673u64) & (word ^ 18446744073709551615u64) &
+            9259542123273814144u64;
+        if ms != 0u64 { let r = at + ((bytes_ctz64(ms) >> 3) & 7u32); return if r <= count { r } else { count }; }
+        at = at + 8;
+    }
+    while at < count {
+        decreases count - at
+        if raw_load8(base + u32_pair(at, 0)) == byte { return at; }
+        at = at + 1;
+    }
+    count
+}
+
+#feature(vectors_enabled == "on" && (target == "x86_64" || target == "x86_64-fp16"))
+export fn ds_bytes_find_byte(buf_ref: U64, start: U32, end_arg: U32, needle: U32) -> U32 {
+    let slot = borrowed_slot(buf_ref);
+    let slen = raw_load32(slot);
+    let stop = if end_arg > slen { slen } else { end_arg };
+    if start >= stop { return 4294967295u32; }
+    prove start < stop;
+    let byte = needle & 255u32;
+    let base = raw_load64(slot + 16);
+    if slot_is_bytes(slot) {
+        let ones = u32_pair(16843009u32, 16843009u32);       // 0x0101_0101_0101_0101
+        let highs = u32_pair(2155905152u32, 2155905152u32);  // 0x8080_8080_8080_8080
+        let all1 = 18446744073709551615u64;
+        let pat = u32_pair(byte, 0) * ones;
+        let vpat = simd_splat::<U8x16>(u8_from_u32_trunc(byte));
+        var at = start;
+        var p = base + u32_pair(at, 0);
+        // Overlap 32B SIMD (2x U8x16) on vector ports with 8B SWAR on scalar integer ports (40B/iter).
+        while stop - at >= 40 {
+            let v0 = reinterpret::<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8)));
+            let v1 = reinterpret::<U8x16>(simd_v128(raw_load64(p + 16), raw_load64(p + 24)));
+            let m0 = simd_movemask(simd_cmpeq(v0, vpat)) & 65535u32;
+            let m1 = simd_movemask(simd_cmpeq(v1, vpat)) & 65535u32;
+            let xs = raw_load64(p + 32) ^ pat;
+            let ms = (xs - ones) & (xs ^ all1) & highs;
+            if (m0 | m1) != 0u32 || ms != 0u64 {
+                if m0 != 0u32 { return at + bytes_ctz64(u32_pair(m0, 0u32)); }
+                if m1 != 0u32 { return at + 16 + bytes_ctz64(u32_pair(m1, 0u32)); }
+                return at + 32 + (bytes_ctz64(ms) >> 3);
+            }
+            p = p + 40;
+            at = at + 40;
+        }
+        while stop - at >= 16 {
+            let v = reinterpret::<U8x16>(simd_v128(raw_load64(p), raw_load64(p + 8)));
+            let m = simd_movemask(simd_cmpeq(v, vpat)) & 65535u32;
+            if m != 0u32 { return at + bytes_ctz64(u32_pair(m, 0u32)); }
+            p = p + 16;
+            at = at + 16;
+        }
+        while stop - at >= 8 {
+            let x = raw_load64(p) ^ pat;
+            let m = (x - ones) & (x ^ all1) & highs;
+            if m != 0u64 { return at + (bytes_ctz64(m) >> 3); }
+            p = p + 8;
+            at = at + 8;
+        }
+        while at < stop {
+            if raw_load8(p) == byte { return at; }
+            p = p + 1;
+            at = at + 1;
+        }
+        return 4294967295u32;
+    }
+    var i = start;
+    while i < stop {
+        if raw_load8(base + word_bytes(i)) == byte { return i; }
+        i = i + 1;
+    }
+    4294967295u32
+}
+
+#feature((vectors_enabled != "on" || (target != "x86_64" && target != "x86_64-fp16")) && target != "riscv64" && target != "riscv64-fp16")
 export fn ds_bytes_find_byte(buf_ref: U64, start: U32, end_arg: U32, needle: U32) -> U32 {
     let slot = borrowed_slot(buf_ref);
     let slen = raw_load32(slot);
@@ -662,7 +897,73 @@ export fn ds_bytes_find_byte(buf_ref: U64, start: U32, end_arg: U32, needle: U32
     4294967295u32
 }
 
-#feature(target != "riscv64" && target != "riscv64-fp16")
+#feature(vectors_enabled == "on" && (target == "x86_64" || target == "x86_64-fp16"))
+export fn ds_bytes_rfind_byte(buf_ref: U64, end_arg: U32, needle: U32) -> U32 {
+    let slot = borrowed_slot(buf_ref);
+    let slen = raw_load32(slot);
+    let stop = if end_arg > slen { slen } else { end_arg };
+    if stop == 0 { return 4294967295u32; }
+    prove stop >= 1u32;
+    let byte = needle & 255u32;
+    let base = raw_load64(slot + 16);
+    if slot_is_bytes(slot) {
+        let ones = u32_pair(16843009u32, 16843009u32);
+        let highs = u32_pair(2155905152u32, 2155905152u32);
+        let all1 = 18446744073709551615u64;
+        let pat = u32_pair(byte, 0) * ones;
+        let vpat = simd_splat::<U8x16>(u8_from_u32_trunc(byte));
+        var at = stop;
+        // Overlap 16B SIMD (high chunk) + 8B SWAR (low chunk) = 24B/iter reverse scan.
+        while at >= 24 {
+            at = at - 24;
+            let p = base + u32_pair(at, 0);
+            let v = reinterpret::<U8x16>(simd_v128(raw_load64(p + 8), raw_load64(p + 16)));
+            let mv = simd_movemask(simd_cmpeq(v, vpat)) & 65535u32;
+            let x = raw_load64(p) ^ pat;
+            let ms = (x - ones) & (x ^ all1) & highs;
+            if mv != 0u32 {
+                var k = 16u32;
+                while k > 0 {
+                    k = k - 1;
+                    if raw_load8(p + u32_pair(8 + k, 0)) == byte { return at + 8 + k; }
+                }
+            }
+            if ms != 0u64 {
+                var k = 8u32;
+                while k > 0 {
+                    k = k - 1;
+                    if raw_load8(p + u32_pair(k, 0)) == byte { return at + k; }
+                }
+            }
+        }
+        while at >= 8 {
+            at = at - 8;
+            let p = base + u32_pair(at, 0);
+            let x = raw_load64(p) ^ pat;
+            let m = (x - ones) & (x ^ all1) & highs;
+            if m != 0u64 {
+                var k = 8u32;
+                while k > 0 {
+                    k = k - 1;
+                    if raw_load8(p + u32_pair(k, 0)) == byte { return at + k; }
+                }
+            }
+        }
+        while at > 0 {
+            at = at - 1;
+            if raw_load8(base + u32_pair(at, 0)) == byte { return at; }
+        }
+        return 4294967295u32;
+    }
+    var i = stop;
+    while i > 0 {
+        i = i - 1;
+        if raw_load8(base + word_bytes(i)) == byte { return i; }
+    }
+    4294967295u32
+}
+
+#feature((vectors_enabled != "on" || (target != "x86_64" && target != "x86_64-fp16")) && target != "riscv64" && target != "riscv64-fp16")
 export fn ds_bytes_rfind_byte(buf_ref: U64, end_arg: U32, needle: U32) -> U32 {
     let slot = borrowed_slot(buf_ref);
     let slen = raw_load32(slot);

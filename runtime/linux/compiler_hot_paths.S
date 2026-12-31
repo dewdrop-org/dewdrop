@@ -228,7 +228,9 @@ fast_entry dd_ref_probe
     context .Lslow_dd_ref_probe
     test %edi, %edi
     js .Lslow_dd_ref_probe
-    cmp $4, %esi
+    mov %esi, %r9d
+    and $0x3fffffff, %r9d
+    cmp $4, %r9d
     jb .Lslow_dd_ref_probe
     mov %rdi, %rax
     shr $32, %rax
@@ -241,14 +243,18 @@ fast_entry dd_ref_probe
     jz .Lslow_dd_ref_probe
     cmp %eax, 8(%r10)
     jne .Lslow_dd_ref_probe
-    testl $0xa0000000, 4(%r10)
+    mov $0xa0000000, %ecx
+    mov $0x20000000, %edx
+    testl $0x40000000, %esi
+    cmovnz %edx, %ecx
+    testl %ecx, 4(%r10)
     jnz .Lslow_dd_ref_probe
     mov (%r10), %ecx
     mov %edi, %edx
     cmp %ecx, %edx
     ja .Lslow_dd_ref_probe
     sub %edx, %ecx
-    lea -3(%rsi), %r11d
+    lea -3(%r9), %r11d
     cmp %ecx, %r11d
     ja .Lslow_dd_ref_probe
     mov 16(%r10), %rax
@@ -358,6 +364,8 @@ fast_entry ds_compiler_unalias
     mov 20(%r8,%rax,4), %edx
     test %edx, %edx
     jns .Luna_done
+    cmp $0xc0000000, %edx
+    jae .Luna_done
     mov 24(%r8,%rax,4), %r9d
     sub $32, %r9d
     cmp $16, %r9d
@@ -3420,6 +3428,8 @@ fast_entry ds_compiler_unalias_item
     mov 20(%r8,%r9), %edx
     test %edx, %edx
     jns .Lunai_done
+    cmp $0xc0000000, %edx
+    jae .Lunai_done
     mov 28(%r8,%r9), %r10d
     sub $32, %r10d
     cmp $16, %r10d
