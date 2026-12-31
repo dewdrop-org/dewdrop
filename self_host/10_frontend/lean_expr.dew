@@ -601,6 +601,9 @@ local fn le_can_start_arg(tok: U64, prev_end: U32, ctx: Words) -> Bool {
         return kw == LKW_TRUE || kw == LKW_FALSE;
     }
     let op = lean_op_id(tok);
+    if op == LOP_LBRACKET {
+        return s > prev_end;
+    }
     op == LOP_LPAREN || op == LOP_LANGLE || op == LOP_LBRACE ||
         op == LOP_COE || op == LOP_BANG || op == LOP_BNOT
 }
@@ -777,7 +780,7 @@ local fn le_bind_one_group(
         if sn <= sc || sn > is_e { break; }
         sc = sn;
     }
-    if is_brace && col_p < is_e {
+    if col_p < is_e {
         let ct = lean_scan(col_p, is_e);
         let ty0 = lean_scan(u32_high(ct), is_e);
         if feature_word(ty0, "Type") || feature_word(ty0, "Sort") { return pi_in; }
@@ -1234,6 +1237,67 @@ local fn le_emit_unary(tape: &InstructionTape, op: U32, operand: U32, ty: U32, p
 }
 
 // Emit a binary infix operation on already-lowered LHS and RHS SSA rows.
+// Strictly coerce a list element to `to_ty`, failing closed (`0u32`) on incompatible types
+// (such as `String` vs `Nat` or `Bool` vs integer).
+local fn le_coerce_list_elem(tape: &InstructionTape, row: U32, from_ty: U32, to_ty: U32) -> U32 {
+    if from_ty == to_ty { return row; }
+    if to_ty == 0u32 || from_ty == TY_BOOL || to_ty == TY_BOOL { return 0u32; }
+    let c = lean_coerce_value(tape, row, from_ty, to_ty);
+    let tlen = tape.len();
+    if c < TAPE_FIRST_NODE || c >= tlen { return 0u32; }
+    prove c >= TAPE_FIRST_NODE && c < tlen
+    if (&tape.items[c]).item_type.raw() != to_ty { return 0u32; }
+    c
+}
+
+// Pure value-semantic cons `elem :: tail` onto a runtime Dew `Array<T>`.
+local fn le_emit_array_cons(
+    module: Words,
+    tape: &InstructionTape,
+    elem_row: U32,
+    tail_row: U32,
+    arr_ty: U32,
+    ctx: Words
+) -> U64 {
+    let elem_ty = array_element_in(module, arr_ty);
+    if elem_ty == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
+    prove elem_ty != 0u32
+    let ety = (&tape.items[elem_row]).item_type.raw();
+    let coerced = le_coerce_list_elem(tape, elem_row, ety, elem_ty);
+    if coerced == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
+    let out_ty = if owned_array(arr_ty) { arr_ty } else { intern_array_type(module, elem_ty) };
+    let caller = ctx[LCTX_FN_ROW];
+    let out_arr = allocate_aggregate(tape, module, caller, out_ty);
+    let _ = emit_array_push(tape, module, caller, out_arr, coerced, false);
+    let len_row = emit_array_length(tape, module, tail_row);
+    let zero_u32 = constant_node(tape, TY_U32, 0u64);
+    let one_u32 = constant_node(tape, TY_U32, 1u64);
+    if tape.header_has_flag(TAPE_FLAG_MUTABLE) { log_all_mutables_to_branch(tape, module); }
+    tape.header_add_flag(TAPE_FLAG_CONTROL | TAPE_FLAG_IN_LOOP | TAPE_FLAG_HAS_LOOP);
+    let state = snapshot_mutables(tape);
+    let entry = value_node(tape, OP_EDGE, 0u32, 0u32, 0u32);
+    let hdr = begin_region(tape);
+    (&tape.items[entry]).prop_2 = hdr;
+    let _ = loop_header_phis(tape, module, state, entry, hdr);
+    let idx_phi = value_node(tape, OP_PHI, 0u32, hdr, TY_U32);
+    let _ = edge_move(tape, entry, idx_phi, zero_u32);
+    let lctx_n = value_node(tape, OP_LOOP_CONTEXT, hdr, state, 0u32);
+    (&tape.items[lctx_n]).prop_4 = tape.loop_ctx.raw();
+    let cond = lower_operation(tape, 258u32, idx_phi, len_row);
+    let br = value_node(tape, OP_BRANCH, cond, 0u32, 0u32);
+    (&tape.items[br]).prop_6 = begin_region(tape);
+    let _ = loop_edge(tape, lctx_n, false);
+    (&tape.items[br]).prop_2 = begin_region(tape);
+    tape.loop_ctx = LoopCtxId::LoopCtxId(lctx_n);
+    let cur_el = emit_array_get_into(tape, module, caller, tail_row, idx_phi, 0u32);
+    let _ = emit_array_push(tape, module, caller, out_arr, cur_el, false);
+    let next_i = lower_operation(tape, 43u32, idx_phi, one_u32);
+    let back_e = loop_edge(tape, lctx_n, true);
+    let _ = edge_move(tape, back_e, idx_phi, next_i);
+    let _ = loop_done(tape, lctx_n);
+    u32_pair(out_arr, out_ty)
+}
+
 local fn le_emit_binary(
     module: Words,
     tape: &InstructionTape,
@@ -1289,8 +1353,13 @@ local fn le_emit_binary(
     if op == LOP_CONS {
         if proof_is_math_seq_ty(rty) {
             let elem_ty = math_seq_elem_in(module, rty);
-            let elem = if elem_ty != 0u32 { lean_coerce_value(tape, left, lty, elem_ty) } else { left };
+            if elem_ty == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
+            let elem = le_coerce_list_elem(tape, left, lty, elem_ty);
+            if elem == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
             return u32_pair(value_node(tape, OP_SEQ_PUSH, right, elem, rty), rty);
+        }
+        if owned_array(rty) || array_view(rty) {
+            return le_emit_array_cons(module, tape, left, right, rty, ctx);
         }
         return le_err(ctx, ctx[LCTX_END_POS]);
     }
@@ -1854,6 +1923,10 @@ local fn le_emit_builtin(
         return u32_pair(lean_coerce_value(tape, val, (&tape.items[val]).item_type.raw(), dst), dst);
     }
     if bi == LBI_LIST_NIL || bi == LBI_SEQ_EMPTY {
+        if bi == LBI_LIST_NIL && owned_array(exp) {
+            let owner = allocate_aggregate(tape, module, ctx[LCTX_FN_ROW], exp);
+            return u32_pair(owner, exp);
+        }
         let sty = if proof_is_math_seq_ty(exp) { exp } else { intern_math_seq_type(module, TY_MATH_NAT) };
         return u32_pair(value_node(tape, OP_SEQ_EMPTY, 0u32, 0u32, sty), sty);
     }
@@ -1863,7 +1936,18 @@ local fn le_emit_builtin(
         let seq_row = if bi == LBI_LIST_CONS { b } else { a };
         let elem_row = if bi == LBI_LIST_CONS { a } else { b };
         let sty = (&tape.items[seq_row]).item_type.raw();
-        return u32_pair(value_node(tape, OP_SEQ_PUSH, seq_row, elem_row, sty), sty);
+        if bi == LBI_LIST_CONS && (owned_array(sty) || array_view(sty)) {
+            return le_emit_array_cons(module, tape, elem_row, seq_row, sty, ctx);
+        }
+        if proof_is_math_seq_ty(sty) {
+            let elem_ty = math_seq_elem_in(module, sty);
+            let coerced = if elem_ty != 0u32 {
+                le_coerce_list_elem(tape, elem_row, (&tape.items[elem_row]).item_type.raw(), elem_ty)
+            } else { elem_row };
+            if coerced == 0u32 { return le_err(ctx, ctx[LCTX_END_POS]); }
+            return u32_pair(value_node(tape, OP_SEQ_PUSH, seq_row, coerced, sty), sty);
+        }
+        return le_err(ctx, ctx[LCTX_END_POS]);
     }
     if bi == LBI_LIST_LEN || bi == LBI_SEQ_LEN {
         let a = args[0u32];
@@ -2014,6 +2098,20 @@ local recursive fn le_apply_named_member(
         if owned_array(recv_ty) || array_view(recv_ty) {
             ctx[LCTX_END_POS] = cur_pos;
             return u32_pair(emit_array_length(tape, module, recv_row), TY_U32);
+        }
+    }
+    if feature_word(seg_span, "isEmpty") {
+        if proof_is_math_seq_ty(recv_ty) {
+            ctx[LCTX_END_POS] = cur_pos;
+            let lrow = value_node(tape, OP_SEQ_LEN, recv_row, 0u32, TY_MATH_NAT);
+            let z = lean_emit_math_const(tape, 0u64, false, TY_MATH_NAT);
+            return u32_pair(value_node(tape, OP_MATH_EQ, lrow, z, TY_BOOL), TY_BOOL);
+        }
+        if owned_array(recv_ty) || array_view(recv_ty) {
+            ctx[LCTX_END_POS] = cur_pos;
+            let lrow = emit_array_length(tape, module, recv_row);
+            let z = constant_node(tape, TY_U32, 0u64);
+            return u32_pair(lower_operation(tape, 256u32, lrow, z), TY_BOOL);
         }
     }
     // Zero-allocation array combinators: `xs.map (fun x => body)` and `xs.foldl (fun acc x => body) init`
@@ -3876,6 +3974,7 @@ local fn le_skip_prop_args(pos_limit: U64, max_skip: U32, ctx: Words) -> U32 {
         if nop == LOP_LPAREN { next_c = lean_skip_balanced(nxt, limit, 40u32, 41u32); }
         else if nop == LOP_LANGLE { next_c = lean_skip_balanced_angle(nxt, limit); }
         else if nop == LOP_LBRACE { next_c = lean_skip_balanced(nxt, limit, 123u32, 125u32); }
+        else if nop == LOP_LBRACKET { next_c = lean_skip_balanced(nxt, limit, 91u32, 93u32); }
         if next_c <= cur || next_c > limit { break; }
         cur = next_c;
         skipped = skipped + 1u32;
@@ -4455,6 +4554,104 @@ local recursive fn le_lower_array_lit(
         i = i + 1u32;
     }
     ctx[LCTX_END_POS] = if close_after > limit { limit } else { close_after };
+    u32_pair(owner, arr_ty)
+}
+
+// List literal `[]` / `[e1, e2, ...]` -> `Seq<T>` (proof/math lists, pushed right-to-left so
+// `[a, b, c]` is definitionally identical to `a :: b :: c :: []`) or Dew `Array<T>` (runtime lists).
+local recursive fn le_lower_list_lit(
+    lb_tok: U64,
+    limit: U32,
+    module: Words,
+    tape: &InstructionTape,
+    ctx: Words
+) -> U64 {
+    let saved_exp = ctx[LCTX_EXPECTED_TY];
+    let proof_mode = ctx[LCTX_PROOF_MODE] != 0u32;
+    let lb_s = u32_low(lb_tok);
+    let after_lb = u32_high(lb_tok);
+    let close_after = lean_skip_balanced(lb_tok, limit, '[', ']');
+    if close_after <= after_lb || close_after > limit || source_byte(close_after - 1u32) != ']' {
+        return le_err(ctx, lb_s);
+    }
+    let inner_lim = close_after - 1u32;
+
+    if saved_exp != 0u32 && !proof_is_math_seq_ty(saved_exp) && !owned_array(saved_exp) && !array_view(saved_exp) {
+        return le_err(ctx, lb_s);
+    }
+    var use_seq = proof_is_math_seq_ty(saved_exp) || (saved_exp == 0u32 && proof_mode);
+    var elem_ty = if proof_is_math_seq_ty(saved_exp) {
+        math_seq_elem_in(module, saved_exp)
+    } else if owned_array(saved_exp) || array_view(saved_exp) {
+        array_element_in(module, saved_exp)
+    } else {
+        0u32
+    };
+
+    let elems_buf: Array<U32> = [];
+    let elems = &elems_buf;
+    var cur = after_lb;
+    var count = 0u32;
+    while cur < inner_lim && count < 256u32 {
+        invariant count <= 256u32
+        decreases 256u32 - count
+        let peek = lean_scan(cur, inner_lim);
+        if lean_tok_is_empty(peek) { break; }
+        let elem_pos = u32_low(peek);
+        ctx[LCTX_EXPECTED_TY] = elem_ty;
+        let er = lean_lower_prec(elem_pos, inner_lim, 1u32, module, tape, ctx);
+        ctx[LCTX_EXPECTED_TY] = saved_exp;
+        if u32_high(er) == U32_MAX { return er; }
+        var erow = u32_low(er);
+        let ety = u32_high(er);
+        if elem_ty == 0u32 {
+            elem_ty = ety;
+            if lean_type_is_proof_only(elem_ty) { use_seq = true; }
+        } else if ety != elem_ty {
+            let coerced = le_coerce_list_elem(tape, erow, ety, elem_ty);
+            if coerced == 0u32 { return le_err(ctx, elem_pos); }
+            erow = coerced;
+        }
+        elems.push(erow);
+        cur = ctx[LCTX_END_POS];
+        let sep = lean_scan(cur, inner_lim);
+        if lean_tok_is_empty(sep) { break; }
+        if lean_op_id(sep) != LOP_COMMA { return le_err(ctx, u32_low(sep)); }
+        cur = u32_high(sep);
+        if lean_tok_is_empty(lean_scan(cur, inner_lim)) { return le_err(ctx, u32_low(sep)); }
+        count = count + 1u32;
+    }
+    if cur < inner_lim && !lean_tok_is_empty(lean_scan(cur, inner_lim)) && count >= 256u32 {
+        return le_err(ctx, cur);
+    }
+
+    let n_elems = elems.length;
+    ctx[LCTX_END_POS] = close_after;
+    if use_seq {
+        if elem_ty == 0u32 { elem_ty = TY_MATH_NAT; }
+        let sty = if proof_is_math_seq_ty(saved_exp) { saved_exp } else { intern_math_seq_type(module, elem_ty) };
+        var acc = value_node(tape, OP_SEQ_EMPTY, 0u32, 0u32, sty);
+        var ri = n_elems;
+        while ri > 0u32 {
+            invariant ri <= n_elems
+            decreases ri
+            ri = ri - 1u32;
+            acc = value_node(tape, OP_SEQ_PUSH, acc, elems[ri], sty);
+        }
+        return u32_pair(acc, sty);
+    }
+
+    if elem_ty == 0u32 { elem_ty = TY_U64; }
+    let arr_ty = if owned_array(saved_exp) { saved_exp } else { intern_array_type(module, elem_ty) };
+    let caller = ctx[LCTX_FN_ROW];
+    let owner = allocate_aggregate(tape, module, caller, arr_ty);
+    var i = 0u32;
+    while i < n_elems {
+        invariant i <= n_elems
+        decreases n_elems - i
+        let _ = emit_array_push(tape, module, caller, owner, elems[i], false);
+        i = i + 1u32;
+    }
     u32_pair(owner, arr_ty)
 }
 
@@ -5858,6 +6055,11 @@ local recursive fn le_lower_atom_core(
         }
     }
 
+    // List literal `[]` / `[a, b, c]`
+    if op == LOP_LBRACKET {
+        return le_lower_list_lit(tok, limit, module, tape, ctx);
+    }
+
     // Empty set symbol `∅`
     if op == LOP_EMPTY_SET {
         let sty = if proof_is_math_set_ty(exp) { exp } else { intern_math_set_type(module, TY_MATH_NAT) };
@@ -6071,7 +6273,16 @@ local recursive fn le_lower_prec_body(
             ctx[LCTX_EXPECTED_TY] = TY_BOOL;
         } else if op == LOP_POW {
             ctx[LCTX_EXPECTED_TY] = if proof_is_math_int_ty(u32_high(lhs)) { TY_MATH_NAT } else { TY_U64 };
-        } else if op != LOP_MEM && op != LOP_NOT_MEM && op != LOP_CONS {
+        } else if op == LOP_CONS {
+            if saved_exp == 0u32 {
+                let lty_c = u32_high(lhs);
+                ctx[LCTX_EXPECTED_TY] = if ctx[LCTX_PROOF_MODE] != 0u32 || lean_type_is_proof_only(lty_c) {
+                    intern_math_seq_type(module, lty_c)
+                } else {
+                    intern_array_type(module, lty_c)
+                };
+            }
+        } else if op != LOP_MEM && op != LOP_NOT_MEM {
             ctx[LCTX_EXPECTED_TY] = u32_high(lhs);
         }
 
