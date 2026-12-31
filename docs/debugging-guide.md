@@ -123,6 +123,7 @@ The official VS Code extension (`dewdrop.dewdrop-lang`) invokes native `dew buil
 | Property | Scope | Description |
 | --- | --- | --- |
 | `program` | Launch & Attach | Linked native Dew executable. (`.wasm` binaries are rejected; see [Debugging Architecture](debugging-architecture.md#6-platform-host-status-matrix).) |
+| `args` / `cwd` / `env` | Launch | Optional CLI argument array (`string[]`), working directory (`string`), and environment overrides (`{ KEY: "val" \| null }` where `null` unsets `KEY`). Preserved across DAP `restart`. |
 | `build` / `sources` | Launch | Build listed `.dew` files via native `dew build` before launch (unless `preLaunchTask` is set). |
 | `runtimeInspection` | Launch | Defaults to `true` (`--debug-runtime=inspect`). Set `false` for `--debug-runtime=off`. |
 | `symbols` | Launch & Attach | Explicit companion `.debug` / `.dSYM` / `.pdb` path, verified against the executable's build identity. |
@@ -176,13 +177,22 @@ The official VS Code extension (`dewdrop.dewdrop-lang`) invokes native `dew buil
 - Break at `tasks.dew:19` (after `join`): open the **Dew Tasks** view (`dewdrop/tasks`) to inspect logical task IDs (`id`, `parentId`, `enclosingId`), states (`queued`, `running`, `completed`, `joined`, `failed`), inputs, results (`42`), and spawn locations from both active seqlock slots and the 128-entry joined history ring.
 - Clicking a running task invokes `dewdrop/selectTask` to select its live frame (joined or non-running tasks cleanly report that they have no live frame).
 
-### 4.4 Checked Failure Traps
+### 4.4 Checked Failure Traps & Multi-Threaded `spawn` Targets
 
-With `--debug-runtime=inspect`, `dewbug` arms `dd_debug_checked_fault` whenever the `dewChecked` exception filter is enabled (default `true`; toggled via `setExceptionBreakpoints`).
+Whenever the `dewChecked` exception filter is enabled (default `true`; toggled via `setExceptionBreakpoints`), `dewbug` automatically stops **before** `exit(70)` on every checked Dew trap (bounds, null, division-by-zero, overflow, assertion):
 
+- With `--debug-runtime=inspect`, `dewbug` arms `dd_debug_checked_fault`.
+- With `--debug-runtime=off`, `dewbug` arms the exported `checked_trap` entrypoint (falling back to `dd_numeric_trap`, `dd_alignment_trap`, and `dd_os_exit(70)` on legacy binaries).
+- On Linux, `dewbug` traces cloned `spawn`/`join` worker threads (`PTRACE_O_TRACECLONE`), synchronizes sibling threads on stops, reports all live threads in `threads`, and supports per-thread `stackTrace`, breakpoints, and trap stops inside worker threads.
 - On `fixtures/debug/native/failure.dew`, execution stops before exit at the failing assertion (`input = 41`, `before = 42`).
 - `exceptionInfo` reports `exceptionId: "dew.checked.38"` with the exact message from `runtime/checked/messages.txt` (`trap: assertion failed`). Native signals report `native.<sig>` (e.g., `native.11` for `SIGSEGV`).
 - Continuing from the hook runs the normal checked trap message and exits with status `70`.
+
+For quick terminal diagnosis without a DAP client (for example, capturing a backtrace from a CLI invocation that traps):
+
+```sh
+timeout 30s ./build/dewbug run [--break FILE:LINE] [--break-fn NAME] [--cwd DIR] [--] ./build/app arg1 arg2
+```
 
 ### 4.5 Optimized Builds (`--opt=release --debug-info=full`)
 
@@ -224,7 +234,7 @@ Set breakpoints directly in `self_host/40_driver/module.dew` (or any other `self
 
 ```sh
 just dewbug                              # Build standalone zero-libc build/dewbug
-just check-dewbug                        # Full self-test, 20+ live DAP sessions, Wasm offline suite, cross-link & BUILD-04 audit
+just check-dewbug                        # Full self-test, 24 live DAP sessions, `dewbug run` CLI, Wasm offline suite, cross-link & BUILD-04 audit
 just check-language-service              # Grammar, LSP, formatter, and zero-Python extension assertions
 just check-vsix                          # Package and verify deterministic dewdrop-vscode.vsix
 ```

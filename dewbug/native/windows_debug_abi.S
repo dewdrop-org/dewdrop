@@ -44,6 +44,34 @@ ddf_win_create_proc_debug:
     ret
 .seh_endproc
 
+/* ddf_win_create_proc_debug_ex(wide_path, wide_cmd, wide_env, wide_cwd, si, pi) -> BOOL
+ * Calls CreateProcessW(wide_path, wide_cmd, NULL, NULL, FALSE, flags, wide_env, wide_cwd, si, pi). */
+.seh_proc ddf_win_create_proc_debug_ex
+.globl ddf_win_create_proc_debug_ex
+ddf_win_create_proc_debug_ex:
+    sub $88, %rsp
+    .seh_stackalloc 88
+    .seh_endprologue
+    mov %r8, 64(%rsp)           /* lpStartupInfo */
+    mov %r9, 72(%rsp)           /* lpProcessInformation */
+    mov %rdx, 48(%rsp)          /* lpEnvironment */
+    mov %rcx, 56(%rsp)          /* lpCurrentDirectory */
+    mov $2, %eax                /* DEBUG_ONLY_THIS_PROCESS */
+    test %rdx, %rdx
+    jz .Lwin_dbg_ex_no_env
+    or $0x400, %eax             /* CREATE_UNICODE_ENVIRONMENT */
+.Lwin_dbg_ex_no_env:
+    mov %rax, 40(%rsp)          /* dwCreationFlags */
+    movq $0, 32(%rsp)           /* bInheritHandles = FALSE */
+    mov %rdi, %rcx              /* lpApplicationName */
+    mov %rsi, %rdx              /* lpCommandLine */
+    xor %r8d, %r8d              /* lpProcessAttributes = NULL */
+    xor %r9d, %r9d              /* lpThreadAttributes = NULL */
+    call CreateProcessW
+    add $88, %rsp
+    ret
+.seh_endproc
+
 #elif defined(__aarch64__)
 .macro ll_win name, target
 .globl ddf_win_\name
@@ -64,6 +92,26 @@ ddf_win_create_proc_debug:
     mov x5, #2                  /* DEBUG_ONLY_THIS_PROCESS */
     mov x6, #0
     mov x7, #0
+    bl CreateProcessW
+    ldp x29, x30, [sp, #16]
+    add sp, sp, #32
+    ret
+
+.globl ddf_win_create_proc_debug_ex
+ddf_win_create_proc_debug_ex:
+    sub sp, sp, #32
+    stp x29, x30, [sp, #16]
+    add x29, sp, #16
+    stp x4, x5, [sp, #0]        /* stack args 9 & 10: si, pi */
+    mov x6, x2                  /* lpEnvironment */
+    mov x7, x3                  /* lpCurrentDirectory */
+    mov x2, #0                  /* lpProcessAttributes */
+    mov x3, #0                  /* lpThreadAttributes */
+    mov x4, #0                  /* bInheritHandles */
+    mov x5, #2                  /* DEBUG_ONLY_THIS_PROCESS */
+    cbz x6, .Lwin_a64_ex_no_env
+    orr x5, x5, #0x400          /* CREATE_UNICODE_ENVIRONMENT */
+.Lwin_a64_ex_no_env:
     bl CreateProcessW
     ldp x29, x30, [sp, #16]
     add sp, sp, #32

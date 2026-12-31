@@ -97,7 +97,18 @@ pub const DAP_ST_FRAME_CIES_LEN: U32 = 71u32
 pub const DAP_ST_FRAME_FDES_OFF: U32 = 72u32
 pub const DAP_ST_FRAME_FDES_LEN: U32 = 73u32
 pub const DAP_ST_TYP_CACHE_MAGIC: U32 = 74u32
-pub const DAP_ST_LEN: U32 = 76u32
+pub const DAP_ST_LAUNCH_CFG_LEN: U32 = 75u32
+pub const DAP_ST_STOP_TID: U32 = 76u32
+pub const DAP_ST_FRAMES_TID: U32 = 77u32
+pub const DAP_ST_FAULT_BP_COUNT: U32 = 78u32
+pub const DAP_ST_LEN: U32 = 80u32
+
+// Automatic checked-trap breakpoint kinds stored in sess_u64[DAP_U64_FAULT_BPS_OFF..]
+const DAP_FAULT_KIND_INSPECT: U32 = 1u32
+const DAP_FAULT_KIND_CHECKED_TRAP: U32 = 2u32
+const DAP_FAULT_KIND_NUMERIC_TRAP: U32 = 3u32
+const DAP_FAULT_KIND_ALIGN_TRAP: U32 = 4u32
+const DAP_FAULT_KIND_OS_EXIT_70: U32 = 5u32
 
 // Fixed-prefix + immutable-tail layout of sess_u32
 const DAP_U32_HENTRIES_OFF: U32 = 0u32       // 8192 * 4 = 32768 U32s
@@ -112,7 +123,9 @@ pub const DAP_U32_SRCMAP_STRS_OFF: U32 = 56512u32  // 4096 bytes (1 byte per U32
 const DAP_U32_SRCMAP_STRS_CAP: U32 = 4096u32
 const DAP_U32_STEP_TARGET_OFF: U32 = 60608u32      // 256 bytes for stepInTargets callee name
 const DAP_U32_STEP_TARGET_CAP: U32 = 256u32
-const DAP_U32_DWARF_BASE: U32 = 60864u32     // Immutable decoded DWARF tables tail
+const DAP_U32_LAUNCH_CFG_OFF: U32 = 60864u32       // 16384 bytes for serialized args/cwd/env (restart)
+const DAP_U32_LAUNCH_CFG_CAP: U32 = 16384u32
+const DAP_U32_DWARF_BASE: U32 = 77248u32     // Immutable decoded DWARF tables tail
 
 // Fixed-prefix + dynamic-tail layout of sess_u64
 const DAP_U64_BPS_OFF: U32 = 0u32            // 520 U64s (260 physical BPs)
@@ -125,7 +138,9 @@ const DAP_U64_FRAME_PCS_OFF: U32 = 600u32    // 40 U64s (up to 32 frames)
 const DAP_U64_FRAME_REGS_OFF: U32 = 640u32   // 1120 U64s (up to 32 * 33 regs)
 const DAP_U64_EVAL_HANDLES_OFF: U32 = 1760u32 // 127 handle slots + 1 reserved result slot (128 * 4 = 512 U64s)
 const DAP_U64_EVAL_HANDLES_CAP: U32 = 127u32
-const DAP_U64_VAR_REFS_OFF: U32 = 2272u32    // Dynamic tail (2 U64s per ref)
+const DAP_U64_FAULT_BPS_OFF: U32 = 2272u32   // 4 fault BP slots x 2 U64s ([addr, kind]) = 8 U64s
+const DAP_U64_FAULT_BPS_CAP: U32 = 4u32
+const DAP_U64_VAR_REFS_OFF: U32 = 2280u32    // Dynamic tail (2 U64s per ref)
 
 pub struct DapRespMeta {
     req_seq: U32
@@ -405,6 +420,190 @@ fn dap_json_parse_u64_any(payload: &Array<U8>, tokens: &Array<U32>, val_ti: U32)
         i = i + 1u32;
     }
     acc
+}
+
+fn dap_push_u32_le(out: &Array<U8>, v: U32) -> Unit {
+    let top = v >> 24u32;
+    prove top <= 255u32
+    out.push(ll_u8_from_u32(v));
+    out.push(ll_u8_from_u32(v >> 8u32));
+    out.push(ll_u8_from_u32(v >> 16u32));
+    out.push(ll_u8_from_u32(top));
+}
+
+fn dap_patch_u32_le(out: &Array<U8>, off: U32, v: U32) -> Unit {
+    if off + 3u32 >= out.length { return; }
+    let top = v >> 24u32;
+    prove top <= 255u32
+    out[off] = ll_u8_from_u32(v);
+    out[off + 1u32] = ll_u8_from_u32(v >> 8u32);
+    out[off + 2u32] = ll_u8_from_u32(v >> 16u32);
+    out[off + 3u32] = ll_u8_from_u32(top);
+}
+
+fn dap_buf_has_nul(buf: &Array<U8>) -> Bool {
+    var i = 0u32;
+    while i < buf.length {
+        invariant i <= buf.length
+        decreases buf.length - i
+        if buf[i] == 0u8 { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn dap_buf_has_byte(buf: &Array<U8>, want: U8) -> Bool {
+    var i = 0u32;
+    while i < buf.length {
+        invariant i <= buf.length
+        decreases buf.length - i
+        if buf[i] == want { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Parse DAP launch `args` (string[]), `cwd` (string), and `env` ({k: string|null})
+// into the binary launch_cfg wire packet. Leaves `out_cfg` empty if all are omitted/empty.
+fn dap_parse_launch_cfg(
+    payload: &Array<U8>,
+    tokens: &Array<U32>,
+    args_ti: U32,
+    out_cfg: &Array<U8>,
+) -> Bool {
+    ll_clear_u8(out_cfg);
+    let tlen = tokens.length;
+    let argv_ti = dap_json_obj_get(payload, tokens, args_ti, "args");
+    let cwd_ti = dap_json_obj_get(payload, tokens, args_ti, "cwd");
+    let env_ti = dap_json_obj_get(payload, tokens, args_ti, "env");
+    if argv_ti >= tlen && cwd_ti >= tlen && env_ti >= tlen { return true; }
+
+    let tmp: Array<U8> = [];
+    let tmp2: Array<U8> = [];
+    let argc_off = out_cfg.length;
+    dap_push_u32_le(out_cfg, 0u32);
+    var extra_argc = 0u32;
+    if argv_ti < tlen {
+        if tokens[argv_ti] == 9u32 {
+            // null: treat as omitted
+        } else if tokens[argv_ti] != 3u32 {
+            return false;
+        } else {
+            var ti = argv_ti + 3u32;
+            while ti < tlen && tokens[ti] != 4u32 {
+                if tokens[ti] != 5u32 { return false; }
+                ll_clear_u8(&tmp);
+                if !dap_json_get_str(payload, tokens, ti, &tmp) || dap_buf_has_nul(&tmp) { return false; }
+                let alen = tmp.length;
+                if extra_argc >= 256u32 || out_cfg.length + 4u32 + alen > DAP_U32_LAUNCH_CFG_CAP { return false; }
+                dap_push_u32_le(out_cfg, alen);
+                var k = 0u32;
+                while k < alen {
+                    invariant k <= alen
+                    decreases alen - k
+                    out_cfg.push(tmp[k]);
+                    k = k + 1u32;
+                }
+                extra_argc = extra_argc + 1u32;
+                ti = ti + 3u32;
+            }
+        }
+    }
+    dap_patch_u32_le(out_cfg, argc_off, extra_argc);
+
+    var has_cwd = false;
+    ll_clear_u8(&tmp);
+    if cwd_ti < tlen {
+        if tokens[cwd_ti] == 9u32 {
+            // null: inherit cwd
+        } else if tokens[cwd_ti] != 5u32 {
+            return false;
+        } else {
+            if !dap_json_get_str(payload, tokens, cwd_ti, &tmp) || dap_buf_has_nul(&tmp) { return false; }
+            if tmp.length >= 4096u32 { return false; }
+            has_cwd = tmp.length > 0u32;
+        }
+    }
+    let clen = tmp.length;
+    if out_cfg.length + 4u32 + clen > DAP_U32_LAUNCH_CFG_CAP { return false; }
+    dap_push_u32_le(out_cfg, clen);
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        out_cfg.push(tmp[ci]);
+        ci = ci + 1u32;
+    }
+
+    let envc_off = out_cfg.length;
+    if out_cfg.length + 4u32 > DAP_U32_LAUNCH_CFG_CAP { return false; }
+    dap_push_u32_le(out_cfg, 0u32);
+    var env_count = 0u32;
+    if env_ti < tlen {
+        if tokens[env_ti] == 9u32 {
+            // null: inherit env
+        } else if tokens[env_ti] != 1u32 {
+            return false;
+        } else {
+            var ti = env_ti + 3u32;
+            while ti < tlen && tokens[ti] != 2u32 {
+                if tokens[ti] != 5u32 || ti + 3u32 >= tlen { return false; }
+                ll_clear_u8(&tmp);
+                if !dap_json_get_str(payload, tokens, ti, &tmp) || tmp.length == 0u32 || dap_buf_has_nul(&tmp) || dap_buf_has_byte(&tmp, 61u8) {
+                    return false;
+                }
+                let val_ti = ti + 3u32;
+                let vtk = tokens[val_ti];
+                if vtk == 5u32 {
+                    ll_clear_u8(&tmp2);
+                    if !dap_json_get_str(payload, tokens, val_ti, &tmp2) || dap_buf_has_nul(&tmp2) { return false; }
+                    let kv_len = tmp.length + 1u32 + tmp2.length;
+                    if env_count >= 256u32 || out_cfg.length + 4u32 + kv_len > DAP_U32_LAUNCH_CFG_CAP { return false; }
+                    dap_push_u32_le(out_cfg, kv_len);
+                    var k = 0u32;
+                    while k < tmp.length { out_cfg.push(tmp[k]); k = k + 1u32; }
+                    out_cfg.push(61u8); // '='
+                    k = 0u32;
+                    while k < tmp2.length { out_cfg.push(tmp2[k]); k = k + 1u32; }
+                    env_count = env_count + 1u32;
+                } else if vtk == 9u32 {
+                    // null value -> unset key (encoded without '=')
+                    if env_count >= 256u32 || out_cfg.length + 4u32 + tmp.length > DAP_U32_LAUNCH_CFG_CAP { return false; }
+                    dap_push_u32_le(out_cfg, tmp.length);
+                    var k = 0u32;
+                    while k < tmp.length { out_cfg.push(tmp[k]); k = k + 1u32; }
+                    env_count = env_count + 1u32;
+                } else {
+                    return false;
+                }
+                ti = dap_json_skip_val(tokens, val_ti);
+            }
+        }
+    }
+    dap_patch_u32_le(out_cfg, envc_off, env_count);
+    if extra_argc == 0u32 && !has_cwd && env_count == 0u32 {
+        ll_clear_u8(out_cfg);
+    }
+    true
+}
+
+fn dap_active_tid(state: &Array<U32>) -> U32 {
+    let slen = state.length;
+    if slen <= DAP_ST_STOP_TID { return 0u32; }
+    prove DAP_ST_STOP_TID < slen
+    let stid = state[DAP_ST_STOP_TID];
+    if stid != 0u32 { stid } else { state[DAP_ST_PID] }
+}
+
+fn dap_os_tid_to_dap_tid(state: &Array<U32>, os_tid: U32) -> U32 {
+    returns(r => r >= 1u32)
+    if os_tid == 0u32 || os_tid == state[DAP_ST_PID] { 1u32 } else { os_tid }
+}
+
+fn dap_dap_tid_to_os_tid(state: &Array<U32>, dap_tid: U32) -> U32 {
+    if dap_tid == 0u32 || dap_tid == 1u32 { return state[DAP_ST_PID]; }
+    prove dap_tid >= 2u32
+    dap_tid
 }
 
 fn dap_parse_source_map(
@@ -1035,6 +1234,147 @@ fn dap_load_debug_tables(
     state[DAP_ST_FRAME_FDES_OFF] = u32_low(p_ffdes); state[DAP_ST_FRAME_FDES_LEN] = u32_high(p_ffdes);
 }
 
+fn dap_push_fault_bp(state: &Array<U32>, sess_u64: &Array<U64>, addr: U64, kind: U32) -> Unit {
+    if addr == 0u64 { return; }
+    let cnt = state[DAP_ST_FAULT_BP_COUNT];
+    if cnt >= DAP_U64_FAULT_BPS_CAP { return; }
+    // Avoid duplicates
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        if sess_u64[DAP_U64_FAULT_BPS_OFF + i * 2u32] == addr { return; }
+        i = i + 1u32;
+    }
+    let base = DAP_U64_FAULT_BPS_OFF + cnt * 2u32;
+    sess_u64[base] = addr;
+    sess_u64[base + 1u32] = u32_pair(kind, 0u32);
+    state[DAP_ST_FAULT_BP_COUNT] = cnt + 1u32;
+    if cnt == 0u32 {
+        state[DAP_ST_FAULT_BP_LO] = u32_low(addr);
+        state[DAP_ST_FAULT_BP_HI] = u32_high(addr);
+    }
+}
+
+// Discover automatic checked-trap breakpoints in priority order:
+//   1. `dd_debug_checked_fault` (--debug-runtime=inspect: exact code in arg0)
+//   2. `checked_trap` / `dd_checked_trap` (all native checked binaries: exact code in arg0)
+//   3. Fallback for legacy --debug-runtime=off binaries: `dd_numeric_trap`, `dd_alignment_trap`, `dd_os_exit` (arg0==70)
+fn dap_load_fault_bps(state: &Array<U32>, elf: &Array<U8>, sess_u64: &Array<U64>) -> Unit {
+    prove DAP_FAULT_KIND_INSPECT < DAP_FAULT_KIND_OS_EXIT_70
+    state[DAP_ST_FAULT_BP_COUNT] = 0u32;
+    state[DAP_ST_FAULT_BP_LO] = 0u32;
+    state[DAP_ST_FAULT_BP_HI] = 0u32;
+    let f1 = ll_bin_find_symbol(elf, "dd_debug_checked_fault");
+    if f1.err == 0u32 && f1.found && f1.addr != 0u64 {
+        dap_push_fault_bp(state, sess_u64, f1.addr, DAP_FAULT_KIND_INSPECT);
+        return;
+    }
+    let f2 = ll_bin_find_symbol(elf, "checked_trap");
+    if f2.err == 0u32 && f2.found && f2.addr != 0u64 {
+        dap_push_fault_bp(state, sess_u64, f2.addr, DAP_FAULT_KIND_CHECKED_TRAP);
+        return;
+    }
+    let f2b = ll_bin_find_symbol(elf, "dd_checked_trap");
+    if f2b.err == 0u32 && f2b.found && f2b.addr != 0u64 {
+        dap_push_fault_bp(state, sess_u64, f2b.addr, DAP_FAULT_KIND_CHECKED_TRAP);
+        return;
+    }
+    let f3 = ll_bin_find_symbol(elf, "dd_numeric_trap");
+    if f3.err == 0u32 && f3.found && f3.addr != 0u64 {
+        dap_push_fault_bp(state, sess_u64, f3.addr, DAP_FAULT_KIND_NUMERIC_TRAP);
+    }
+    let f4 = ll_bin_find_symbol(elf, "dd_alignment_trap");
+    if f4.err == 0u32 && f4.found && f4.addr != 0u64 {
+        dap_push_fault_bp(state, sess_u64, f4.addr, DAP_FAULT_KIND_ALIGN_TRAP);
+    }
+    let f5 = ll_bin_find_symbol(elf, "dd_os_exit");
+    if f5.err == 0u32 && f5.found && f5.addr != 0u64 {
+        dap_push_fault_bp(state, sess_u64, f5.addr, DAP_FAULT_KIND_OS_EXIT_70);
+    }
+}
+
+fn dap_arm_fault_bps(state: &Array<U32>, sess_u64: &Array<U64>, bps: &Array<U64>) -> Bool {
+    let pid = state[DAP_ST_PID];
+    let cnt = state[DAP_ST_FAULT_BP_COUNT];
+    if pid == 0u32 || cnt == 0u32 { return false; }
+    let lim = if cnt < DAP_U64_FAULT_BPS_CAP { cnt } else { DAP_U64_FAULT_BPS_CAP };
+    var armed_any = false;
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        let addr = sess_u64[DAP_U64_FAULT_BPS_OFF + i * 2u32];
+        if addr != 0u64 {
+            if tb_bp_insert(pid, bps, addr) { armed_any = true; }
+        }
+        i = i + 1u32;
+    }
+    armed_any
+}
+
+fn dap_disarm_fault_bps(state: &Array<U32>, sess_u64: &Array<U64>, bps: &Array<U64>) -> Unit {
+    let pid = state[DAP_ST_PID];
+    let cnt = state[DAP_ST_FAULT_BP_COUNT];
+    if pid == 0u32 || cnt == 0u32 { return; }
+    let lim = if cnt < DAP_U64_FAULT_BPS_CAP { cnt } else { DAP_U64_FAULT_BPS_CAP };
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        let addr = sess_u64[DAP_U64_FAULT_BPS_OFF + i * 2u32];
+        if addr != 0u64 && tb_bp_find(bps, addr) != 4294967295u32 {
+            let _ = tb_bp_remove(pid, bps, addr);
+        }
+        i = i + 1u32;
+    }
+}
+
+fn dap_match_fault_bp(state: &Array<U32>, sess_u64: &Array<U64>, addr: U64) -> U32 {
+    returns(r => r <= DAP_FAULT_KIND_OS_EXIT_70)
+    if addr == 0u64 || state[DAP_ST_EXC_CHECKED_OFF] != 0u32 { return 0u32; }
+    let cnt = state[DAP_ST_FAULT_BP_COUNT];
+    var i = 0u32;
+    while i < cnt && i < DAP_U64_FAULT_BPS_CAP {
+        let base = DAP_U64_FAULT_BPS_OFF + i * 2u32;
+        if sess_u64[base] == addr {
+            let k = u32_low(sess_u64[base + 1u32]);
+            if k >= 1u32 && k <= DAP_FAULT_KIND_OS_EXIT_70 { return k; }
+            return DAP_FAULT_KIND_INSPECT;
+        }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+fn dap_decode_fault_code(fkind: U32, arg0: U32) -> U32 {
+    if fkind == DAP_FAULT_KIND_NUMERIC_TRAP {
+        if arg0 == 11u32 { return 11u32; }
+        let off = if arg0 < 5u32 { arg0 } else { 5u32 };
+        prove off <= 5u32
+        return 34u32 + off;
+    }
+    if fkind == DAP_FAULT_KIND_ALIGN_TRAP { return 60u32; }
+    if fkind == DAP_FAULT_KIND_OS_EXIT_70 { return 70u32; }
+    arg0
+}
+
+fn dap_emit_checked_fault_stopped(state: &Array<U32>, code: U32, out_wire: &Array<U8>) -> Unit {
+    prove DAP_ST_STOP_EXC_KIND < DAP_ST_LEN && DAP_ST_LAST_FAULT_CODE < DAP_ST_LEN
+    state[DAP_ST_STOP_EXC_KIND] = 1u32;
+    state[DAP_ST_LAST_FAULT_CODE] = code;
+    let dtid = dap_os_tid_to_dap_tid(state, dap_active_tid(state));
+    let sb: Array<U8> = [];
+    bytes_append_string(&sb, "{\"reason\":\"exception\",\"description\":\"Dew checked failure ");
+    dap_push_u64(&sb, u32_pair(code, 0u32));
+    bytes_append_string(&sb, ": ");
+    bytes_append_string(&sb, dap_trap_message(code));
+    bytes_append_string(&sb, "\",\"threadId\":");
+    dap_push_u64(&sb, u32_pair(dtid, 0u32));
+    bytes_append_string(&sb, ",\"allThreadsStopped\":true}");
+    dap_emit_event(state, "stopped", &sb, out_wire);
+}
+
 // Refresh live checked-runtime descriptor validation once the target has entered user code.
 fn dap_refresh_runtime(state: &Array<U32>) -> Unit {
     if state[DAP_ST_RT_READY] != 0u32 { return; }
@@ -1056,16 +1396,20 @@ fn dap_refresh_runtime(state: &Array<U32>) -> Unit {
     }
 }
 
-// Capture registers and unwind up to 32 live frames into sess_u64 (frame_pcs / frame_regs).
-fn dap_capture_frames(
+// Capture registers and unwind up to 32 live frames for `req_os_tid` into sess_u64.
+fn dap_capture_frames_for_tid(
     state: &Array<U32>,
     elf: &Array<U8>,
     sess_u32: &Array<U32>,
     sess_u64: &Array<U64>,
+    req_os_tid: U32,
 ) -> U32 {
+    returns(c => c >= 1u32 && c <= 32u32)
     let nregs = tb_arch_reg_count();
     let pc_reg = tb_arch_pc_reg();
     let pid = state[DAP_ST_PID];
+    let stop_tid = dap_active_tid(state);
+    let target_tid = if req_os_tid != 0u32 { req_os_tid } else { stop_tid };
     let frm_bounds = u32_pair(state[DAP_ST_FRAME_OFF], state[DAP_ST_FRAME_SIZE]);
     let frame_cies: Array<U32> = [];
     let frame_fdes: Array<U32> = [];
@@ -1075,7 +1419,14 @@ fn dap_capture_frames(
     }
 
     let dregs: Array<U64> = [];
-    dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
+    if target_tid == stop_tid || target_tid == 0u32 {
+        dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
+    } else {
+        let tmp_u: Array<U64> = [];
+        if !tb_get_registers(target_tid, &tmp_u, &dregs) {
+            dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
+        }
+    }
     while dregs.length < nregs { dregs.push(0u64); }
 
     var i = 0u32;
@@ -1098,16 +1449,22 @@ fn dap_capture_frames(
         i = i + 1u32;
     }
 
-    while count < 32u32 && state[DAP_ST_FRAME_SIZE] > 0u32 {
+    while count < 32u32 {
         invariant count >= 1u32 && count <= 32u32
         decreases 32u32 - count
-        var unwound = if frame_cies.length >= 6u32 && frame_fdes.length >= 6u32 {
-            tb_unwind_frame_indexed(elf, &frame_cies, &frame_fdes, pid, &cur, &nxt)
-        } else {
-            tb_unwind_frame(elf, frm_bounds, pid, &cur, &nxt)
-        };
+        var unwound = false;
+        if state[DAP_ST_FRAME_SIZE] > 0u32 {
+            unwound = if frame_cies.length >= 6u32 && frame_fdes.length >= 6u32 {
+                tb_unwind_frame_indexed(elf, &frame_cies, &frame_fdes, pid, &cur, &nxt)
+            } else {
+                tb_unwind_frame(elf, frm_bounds, pid, &cur, &nxt)
+            };
+        }
         if !unwound && count == 1u32 {
             unwound = tb_unwind_leaf(pid, &cur, &nxt);
+        }
+        if !unwound {
+            unwound = tb_unwind_fp(pid, &cur, &nxt);
         }
         if !unwound { break; }
         let ret_pc = nxt[pc_reg];
@@ -1126,7 +1483,18 @@ fn dap_capture_frames(
         count = count + 1u32;
     }
     state[DAP_ST_FRAME_COUNT] = count;
+    state[DAP_ST_FRAMES_TID] = target_tid;
     count
+}
+
+fn dap_capture_frames(
+    state: &Array<U32>,
+    elf: &Array<U8>,
+    sess_u32: &Array<U32>,
+    sess_u64: &Array<U64>,
+) -> U32 {
+    returns(c => c >= 1u32 && c <= 32u32)
+    dap_capture_frames_for_tid(state, elf, sess_u32, sess_u64, dap_active_tid(state))
 }
 
 fn dap_get_frame_regs(sess_u64: &Array<U64>, frame_idx: U32, out_regs: &Array<U64>) -> Unit {
@@ -2366,7 +2734,10 @@ fn dap_emit_bp_stopped(
     out_wire: &Array<U8>,
 ) -> Unit {
     ll_clear_u8(body);
-    bytes_append_string(body, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true");
+    let dtid = dap_os_tid_to_dap_tid(state, dap_active_tid(state));
+    bytes_append_string(body, "{\"reason\":\"breakpoint\",\"threadId\":");
+    dap_push_u64(body, u32_pair(dtid, 0u32));
+    bytes_append_string(body, ",\"allThreadsStopped\":true");
     let hlen = hit_ids.length;
     if hlen > 0u32 {
         bytes_append_string(body, ",\"hitBreakpointIds\":[");
@@ -2400,8 +2771,9 @@ fn dap_step_past_bp(
     if (u32_high(bps[slot * 2u32 + 1u32]) & 1u32) == 0u32 {
         return true;
     }
+    let tid = dap_active_tid(state);
     let sig_box: Array<U32> = [0u32, 0u32];
-    let rc = tb_bp_step_over(state[DAP_ST_PID], bps, hit_bp, &sig_box);
+    let rc = tb_bp_step_over(tid, bps, hit_bp, &sig_box);
     if rc == TB_STEP_OK { return true; }
     ll_clear_u8(body);
     dap_handles_invalidate(state);
@@ -2410,8 +2782,10 @@ fn dap_step_past_bp(
         dap_flush_child_output(state, out_wire);
         state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
         state[DAP_ST_PID] = 0u32;
+        state[DAP_ST_STOP_TID] = 0u32;
         state[DAP_ST_STOP_EXC_KIND] = 0u32;
         if sig_box[1u32] != 0u32 {
+            state[DAP_ST_LAST_EXIT_CODE] = sig_box[0u32];
             bytes_append_string(body, "{\"exitCode\":");
             dap_push_u64(body, u32_pair(sig_box[0u32], 0u32));
             bytes_append_string(body, "}");
@@ -2423,41 +2797,49 @@ fn dap_step_past_bp(
     }
     let uregs_f: Array<U64> = [];
     let dregs_f: Array<U64> = [];
-    tb_get_registers(state[DAP_ST_PID], &uregs_f, &dregs_f);
+    tb_get_registers(tid, &uregs_f, &dregs_f);
     state[DAP_ST_UREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_UREGS_OFF, DAP_U64_UREGS_CAP, &uregs_f);
     state[DAP_ST_DREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_DREGS_OFF, DAP_U64_DREGS_CAP, &dregs_f);
     state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
+    let dtid = dap_os_tid_to_dap_tid(state, tid);
     if rc == TB_STEP_ERROR {
         state[DAP_ST_STOP_EXC_KIND] = 0u32;
         state[DAP_ST_LAST_FAULT_CODE] = 0u32;
         dap_refresh_runtime(state);
-        bytes_append_string(body, "{\"reason\":\"pause\",\"description\":\"step-over breakpoint error\",\"threadId\":1,\"allThreadsStopped\":true}");
+        bytes_append_string(body, "{\"reason\":\"pause\",\"description\":\"step-over breakpoint error\",\"threadId\":");
+        dap_push_u64(body, u32_pair(dtid, 0u32));
+        bytes_append_string(body, ",\"allThreadsStopped\":true}");
         dap_emit_event(state, "stopped", body, out_wire);
         return false;
     }
     state[DAP_ST_STOP_EXC_KIND] = 2u32;
     state[DAP_ST_LAST_FAULT_CODE] = sig_box[0u32];
     dap_refresh_runtime(state);
-    bytes_append_string(body, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+    bytes_append_string(body, "{\"reason\":\"exception\",\"threadId\":");
+    dap_push_u64(body, u32_pair(dtid, 0u32));
+    bytes_append_string(body, ",\"allThreadsStopped\":true}");
     dap_emit_event(state, "stopped", body, out_wire);
     false
 }
 
 // Wait for tracee stop or exit (raw wait without BP filtering), returning:
-//   0 = exited/terminated, 1 = fault BP hit, 2 = user BP hit (addr in HIT_BP_LO/HI), 3 = other stop.
+//   0 = exited/terminated, 1 = fault BP hit, 2 = user BP hit (addr in HIT_BP_LO/HI),
+//   3 = other stop, 4 = non-trap dd_os_exit(status != 70) -> silently step past & continue.
 fn dap_wait_raw(
     state: &Array<U32>,
     bps: &Array<U64>,
     uregs: &Array<U64>,
     dregs: &Array<U64>,
+    sess_u64: &Array<U64>,
     out_wire: &Array<U8>,
 ) -> U32 {
-    returns(r => r <= 3u32)
+    returns(r => r <= 4u32)
     let pid = state[DAP_ST_PID];
     let ev = tb_wait_stop(pid);
     if ev.err != 0u32 {
         state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
         state[DAP_ST_PID] = 0u32;
+        state[DAP_ST_STOP_TID] = 0u32;
         dap_handles_invalidate(state);
         let term: Array<U8> = [];
         dap_emit_event(state, "terminated", &term, out_wire);
@@ -2465,8 +2847,10 @@ fn dap_wait_raw(
     }
     if ev.exited {
         dap_flush_child_output(state, out_wire);
+        state[DAP_ST_LAST_EXIT_CODE] = ev.exit_code;
         state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
         state[DAP_ST_PID] = 0u32;
+        state[DAP_ST_STOP_TID] = 0u32;
         dap_handles_invalidate(state);
         let eb: Array<U8> = [];
         bytes_append_string(&eb, "{\"exitCode\":");
@@ -2479,46 +2863,50 @@ fn dap_wait_raw(
     }
     if ev.stopped {
         dap_flush_child_output(state, out_wire);
+        let stop_tid = if ev.pid != 0u32 { ev.pid } else { pid };
+        state[DAP_ST_STOP_TID] = stop_tid;
         state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
         dap_handles_invalidate(state);
-        let got_regs = tb_get_registers(pid, uregs, dregs);
+        let got_regs = tb_get_registers(stop_tid, uregs, dregs);
         var hit_bp = 0u64;
         if got_regs && ev.is_trap {
-            hit_bp = tb_bp_check_and_rewind(pid, bps, uregs, dregs);
+            hit_bp = tb_bp_check_and_rewind(stop_tid, bps, uregs, dregs);
         }
         state[DAP_ST_HIT_BP_HI] = u32_high(hit_bp);
         state[DAP_ST_HIT_BP_LO] = u32_low(hit_bp);
         state[DAP_ST_STOP_EXC_KIND] = 0u32;
         dap_refresh_runtime(state);
-        let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
-        if fault_addr != 0u64 && hit_bp == fault_addr && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
+        let fkind = dap_match_fault_bp(state, sess_u64, hit_bp);
+        if fkind != 0u32 {
             let arg0 = tb_arch_arg0_reg();
-            let code = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
-            state[DAP_ST_STOP_EXC_KIND] = 1u32;
-            state[DAP_ST_LAST_FAULT_CODE] = code;
-            let sb: Array<U8> = [];
-            bytes_append_string(&sb, "{\"reason\":\"exception\",\"description\":\"Dew checked failure ");
-            dap_push_u64(&sb, u32_pair(code, 0u32));
-            bytes_append_string(&sb, ": ");
-            bytes_append_string(&sb, dap_trap_message(code));
-            bytes_append_string(&sb, "\",\"threadId\":1,\"allThreadsStopped\":true}");
-            dap_emit_event(state, "stopped", &sb, out_wire);
+            let raw_arg0 = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
+            if fkind == DAP_FAULT_KIND_OS_EXIT_70 && raw_arg0 != 70u32 {
+                return 4u32;
+            }
+            let code = dap_decode_fault_code(fkind, raw_arg0);
+            dap_emit_checked_fault_stopped(state, code, out_wire);
             return 1u32;
         }
         if hit_bp != 0u64 { return 2u32; }
+        let dtid = dap_os_tid_to_dap_tid(state, stop_tid);
         let sb2: Array<U8> = [];
         if ev.is_trap {
-            bytes_append_string(&sb2, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+            bytes_append_string(&sb2, "{\"reason\":\"step\",\"threadId\":");
+            dap_push_u64(&sb2, u32_pair(dtid, 0u32));
+            bytes_append_string(&sb2, ",\"allThreadsStopped\":true}");
         } else {
             state[DAP_ST_STOP_EXC_KIND] = 2u32;
             state[DAP_ST_LAST_FAULT_CODE] = ev.code;
-            bytes_append_string(&sb2, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+            bytes_append_string(&sb2, "{\"reason\":\"exception\",\"threadId\":");
+            dap_push_u64(&sb2, u32_pair(dtid, 0u32));
+            bytes_append_string(&sb2, ",\"allThreadsStopped\":true}");
         }
         dap_emit_event(state, "stopped", &sb2, out_wire);
         return 3u32;
     }
     state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
     state[DAP_ST_PID] = 0u32;
+    state[DAP_ST_STOP_TID] = 0u32;
     dap_handles_invalidate(state);
     let tb2: Array<U8> = [];
     dap_emit_event(state, "terminated", &tb2, out_wire);
@@ -2551,7 +2939,19 @@ fn dap_run_until_stop(
     state[DAP_ST_PHASE] = DAP_PHASE_RUNNING;
     tb_continue(state[DAP_ST_PID], 0u32);
     while true {
-        let wkind = dap_wait_raw(state, &bps, &uregs, &dregs, out_wire);
+        let wkind = dap_wait_raw(state, &bps, &uregs, &dregs, sess_u64, out_wire);
+        if wkind == 4u32 {
+            let hbp_skip = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
+            state[DAP_ST_HIT_BP_HI] = 0u32;
+            state[DAP_ST_HIT_BP_LO] = 0u32;
+            if !dap_step_past_bp(state, &bps, hbp_skip, sess_u64, &body, out_wire) {
+                state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
+                return;
+            }
+            state[DAP_ST_PHASE] = DAP_PHASE_RUNNING;
+            tb_continue(state[DAP_ST_PID], 0u32);
+            continue;
+        }
         if wkind != 2u32 { break; }
         let hbp = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
         ll_clear_u8(&env_names);
@@ -2677,6 +3077,7 @@ fn dap_step_target(
     dap_u64_load_slice(sess_u64, DAP_U64_UREGS_OFF, state[DAP_ST_UREGS_LEN], &uregs);
     dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
 
+    let tid = dap_active_tid(state);
     let pc_reg = tb_arch_pc_reg();
     let dlen = dregs.length;
     if pc_reg >= dlen {
@@ -2702,7 +3103,7 @@ fn dap_step_target(
     var fault_sig = 0u32;
     if hit_bp != 0u64 {
         let sig_box: Array<U32> = [0u32, 0u32];
-        let brc = tb_bp_step_over(state[DAP_ST_PID], &bps, hit_bp, &sig_box);
+        let brc = tb_bp_step_over(tid, &bps, hit_bp, &sig_box);
         if brc == TB_STEP_OK {
             stepped = true;
         } else if brc == TB_STEP_EXITED {
@@ -2711,20 +3112,20 @@ fn dap_step_target(
                 exit_code = sig_box[0u32];
             }
         } else {
-            tb_get_registers(state[DAP_ST_PID], &uregs, &dregs);
+            tb_get_registers(tid, &uregs, &dregs);
             fault_sig = sig_box[0u32];
             still_stopped = true;
         }
     } else {
-        if !tb_single_step(state[DAP_ST_PID]) {
+        if !tb_single_step(tid) {
             still_stopped = true;
         } else {
-            let sev = tb_wait_stop(state[DAP_ST_PID]);
+            let sev = tb_wait_stop(tid);
             if sev.err == 0u32 && sev.stopped {
                 if sev.is_trap {
                     stepped = true;
                 } else {
-                    tb_get_registers(state[DAP_ST_PID], &uregs, &dregs);
+                    tb_get_registers(tid, &uregs, &dregs);
                     fault_sig = sev.code;
                     still_stopped = true;
                 }
@@ -2745,21 +3146,24 @@ fn dap_step_target(
         state[DAP_ST_LAST_FAULT_CODE] = fault_sig;
         dap_refresh_runtime(state);
         let exb: Array<U8> = [];
-        bytes_append_string(&exb, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+        bytes_append_string(&exb, "{\"reason\":\"exception\",\"threadId\":");
+        dap_push_u64(&exb, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+        bytes_append_string(&exb, ",\"allThreadsStopped\":true}");
         dap_emit_event(state, "stopped", &exb, out_wire);
         return;
     }
     if stepped {
-        if !tb_get_registers(state[DAP_ST_PID], &uregs, &dregs) || pc_reg >= dregs.length {
+        if !tb_get_registers(tid, &uregs, &dregs) || pc_reg >= dregs.length {
             dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
             state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
             dap_refresh_runtime(state);
             let sb_err: Array<U8> = [];
-            bytes_append_string(&sb_err, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+            bytes_append_string(&sb_err, "{\"reason\":\"step\",\"threadId\":");
+            dap_push_u64(&sb_err, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+            bytes_append_string(&sb_err, ",\"allThreadsStopped\":true}");
             dap_emit_event(state, "stopped", &sb_err, out_wire);
             return;
         }
-        let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
         let sig_box2: Array<U32> = [0u32, 0u32];
         let ev_buf: Array<U8> = [];
         let hit_ids: Array<U32> = [];
@@ -2768,25 +3172,32 @@ fn dap_step_target(
         var steps = 0u32;
         while steps < 512u32 && pc_reg < dregs.length {
             if landed_bp != 0u64 {
-                if fault_addr != 0u64 && landed_bp == fault_addr && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
-                    break;
+                let lfkind = dap_match_fault_bp(state, sess_u64, landed_bp);
+                if lfkind != 0u32 {
+                    let arg0_s = tb_arch_arg0_reg();
+                    let raw0_s = if arg0_s < dregs.length { u32_low(dregs[arg0_s]) } else { 0u32 };
+                    if !(lfkind == DAP_FAULT_KIND_OS_EXIT_70 && raw0_s != 70u32) {
+                        break;
+                    }
+                    landed_bp = 0u64;
+                } else {
+                    state[DAP_ST_HIT_BP_HI] = u32_high(landed_bp);
+                    state[DAP_ST_HIT_BP_LO] = u32_low(landed_bp);
+                    state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
+                    dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
+                    dap_refresh_runtime(state);
+                    if dap_eval_hit_bp_at_stop(state, elf, sess_u32, sess_u64, &hit_ids, out_wire) != 0u32 {
+                        bp_stopped = true;
+                        break;
+                    }
+                    let cur_ln_bp = ll_dwarf_pc_to_line(&rows, dregs[pc_reg]);
+                    if cur_ln_bp.found && (cur_ln_bp.line != start_line || cur_ln_bp.file_idx != start_file) {
+                        break;
+                    }
+                    landed_bp = 0u64;
+                    state[DAP_ST_HIT_BP_HI] = 0u32;
+                    state[DAP_ST_HIT_BP_LO] = 0u32;
                 }
-                state[DAP_ST_HIT_BP_HI] = u32_high(landed_bp);
-                state[DAP_ST_HIT_BP_LO] = u32_low(landed_bp);
-                state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
-                dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
-                dap_refresh_runtime(state);
-                if dap_eval_hit_bp_at_stop(state, elf, sess_u32, sess_u64, &hit_ids, out_wire) != 0u32 {
-                    bp_stopped = true;
-                    break;
-                }
-                let cur_ln_bp = ll_dwarf_pc_to_line(&rows, dregs[pc_reg]);
-                if cur_ln_bp.found && (cur_ln_bp.line != start_line || cur_ln_bp.file_idx != start_file) {
-                    break;
-                }
-                landed_bp = 0u64;
-                state[DAP_ST_HIT_BP_HI] = 0u32;
-                state[DAP_ST_HIT_BP_LO] = 0u32;
             }
             let cur_ln = ll_dwarf_pc_to_line(&rows, dregs[pc_reg]);
             if cur_ln.found && (cur_ln.line != start_line || cur_ln.file_idx != start_file) { break; }
@@ -2794,13 +3205,15 @@ fn dap_step_target(
             if cur_bp != 0u64 {
                 sig_box2[0u32] = 0u32;
                 sig_box2[1u32] = 0u32;
-                let brc2 = tb_bp_step_over(state[DAP_ST_PID], &bps, cur_bp, &sig_box2);
+                let brc2 = tb_bp_step_over(tid, &bps, cur_bp, &sig_box2);
                 if brc2 == TB_STEP_EXITED {
                     dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
                     dap_flush_child_output(state, out_wire);
                     state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
                     state[DAP_ST_PID] = 0u32;
+                    state[DAP_ST_STOP_TID] = 0u32;
                     if sig_box2[1u32] != 0u32 {
+                        state[DAP_ST_LAST_EXIT_CODE] = sig_box2[0u32];
                         ll_clear_u8(&ev_buf);
                         bytes_append_string(&ev_buf, "{\"exitCode\":");
                         dap_push_u64(&ev_buf, u32_pair(sig_box2[0u32], 0u32));
@@ -2812,36 +3225,42 @@ fn dap_step_target(
                     return;
                 }
                 if brc2 != TB_STEP_OK {
-                    tb_get_registers(state[DAP_ST_PID], &uregs, &dregs);
+                    tb_get_registers(tid, &uregs, &dregs);
                     dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
                     state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
                     state[DAP_ST_STOP_EXC_KIND] = 2u32;
                     state[DAP_ST_LAST_FAULT_CODE] = sig_box2[0u32];
                     dap_refresh_runtime(state);
                     ll_clear_u8(&ev_buf);
-                    bytes_append_string(&ev_buf, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+                    bytes_append_string(&ev_buf, "{\"reason\":\"exception\",\"threadId\":");
+                    dap_push_u64(&ev_buf, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+                    bytes_append_string(&ev_buf, ",\"allThreadsStopped\":true}");
                     dap_emit_event(state, "stopped", &ev_buf, out_wire);
                     return;
                 }
             } else {
-                if !tb_single_step(state[DAP_ST_PID]) {
+                if !tb_single_step(tid) {
                     dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
                     state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
                     state[DAP_ST_STOP_EXC_KIND] = 2u32;
                     state[DAP_ST_LAST_FAULT_CODE] = 0u32;
                     dap_refresh_runtime(state);
                     ll_clear_u8(&ev_buf);
-                    bytes_append_string(&ev_buf, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+                    bytes_append_string(&ev_buf, "{\"reason\":\"exception\",\"threadId\":");
+                    dap_push_u64(&ev_buf, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+                    bytes_append_string(&ev_buf, ",\"allThreadsStopped\":true}");
                     dap_emit_event(state, "stopped", &ev_buf, out_wire);
                     return;
                 }
-                let sev2 = tb_wait_stop(state[DAP_ST_PID]);
+                let sev2 = tb_wait_stop(tid);
                 if sev2.err == 0u32 && !sev2.stopped {
                     dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
                     dap_flush_child_output(state, out_wire);
                     state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
                     state[DAP_ST_PID] = 0u32;
+                    state[DAP_ST_STOP_TID] = 0u32;
                     if sev2.exited {
+                        state[DAP_ST_LAST_EXIT_CODE] = sev2.exit_code;
                         ll_clear_u8(&ev_buf);
                         bytes_append_string(&ev_buf, "{\"exitCode\":");
                         dap_push_u64(&ev_buf, u32_pair(sev2.exit_code, 0u32));
@@ -2853,32 +3272,36 @@ fn dap_step_target(
                     return;
                 }
                 if sev2.err != 0u32 || !sev2.is_trap {
-                    if sev2.err == 0u32 { tb_get_registers(state[DAP_ST_PID], &uregs, &dregs); }
+                    if sev2.err == 0u32 { tb_get_registers(tid, &uregs, &dregs); }
                     dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
                     state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
                     state[DAP_ST_STOP_EXC_KIND] = 2u32;
                     state[DAP_ST_LAST_FAULT_CODE] = sev2.code;
                     dap_refresh_runtime(state);
                     ll_clear_u8(&ev_buf);
-                    bytes_append_string(&ev_buf, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+                    bytes_append_string(&ev_buf, "{\"reason\":\"exception\",\"threadId\":");
+                    dap_push_u64(&ev_buf, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+                    bytes_append_string(&ev_buf, ",\"allThreadsStopped\":true}");
                     dap_emit_event(state, "stopped", &ev_buf, out_wire);
                     return;
                 }
             }
-            if !tb_get_registers(state[DAP_ST_PID], &uregs, &dregs) || pc_reg >= dregs.length {
+            if !tb_get_registers(tid, &uregs, &dregs) || pc_reg >= dregs.length {
                 dap_save_target_regs(state, sess_u64, &bps, &uregs, &dregs);
                 state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
                 dap_refresh_runtime(state);
                 ll_clear_u8(&ev_buf);
-                bytes_append_string(&ev_buf, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+                bytes_append_string(&ev_buf, "{\"reason\":\"step\",\"threadId\":");
+                dap_push_u64(&ev_buf, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+                bytes_append_string(&ev_buf, ",\"allThreadsStopped\":true}");
                 dap_emit_event(state, "stopped", &ev_buf, out_wire);
                 return;
             }
             landed_bp = dap_armed_bp_at(&bps, dregs[pc_reg]);
             steps = steps + 1u32;
         }
-        if steps == 512u32 && landed_bp != 0u64 && !bp_stopped &&
-            !(fault_addr != 0u64 && landed_bp == fault_addr && state[DAP_ST_EXC_CHECKED_OFF] == 0u32) {
+        let end_fkind = dap_match_fault_bp(state, sess_u64, landed_bp);
+        if steps == 512u32 && landed_bp != 0u64 && !bp_stopped && end_fkind == 0u32 {
             state[DAP_ST_HIT_BP_HI] = u32_high(landed_bp);
             state[DAP_ST_HIT_BP_LO] = u32_low(landed_bp);
             state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
@@ -2897,21 +3320,17 @@ fn dap_step_target(
         state[DAP_ST_STOP_EXC_KIND] = 0u32;
         dap_refresh_runtime(state);
         let sb: Array<U8> = [];
-        if fault_addr != 0u64 && landed_bp == fault_addr && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
+        if end_fkind != 0u32 {
             let arg0 = tb_arch_arg0_reg();
-            let code = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
-            state[DAP_ST_STOP_EXC_KIND] = 1u32;
-            state[DAP_ST_LAST_FAULT_CODE] = code;
-            bytes_append_string(&sb, "{\"reason\":\"exception\",\"description\":\"Dew checked failure ");
-            dap_push_u64(&sb, u32_pair(code, 0u32));
-            bytes_append_string(&sb, ": ");
-            bytes_append_string(&sb, dap_trap_message(code));
-            bytes_append_string(&sb, "\",\"threadId\":1,\"allThreadsStopped\":true}");
-            dap_emit_event(state, "stopped", &sb, out_wire);
+            let raw0 = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
+            let code = dap_decode_fault_code(end_fkind, raw0);
+            dap_emit_checked_fault_stopped(state, code, out_wire);
         } else if bp_stopped {
             dap_emit_bp_stopped(state, &hit_ids, &sb, out_wire);
         } else {
-            bytes_append_string(&sb, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+            bytes_append_string(&sb, "{\"reason\":\"step\",\"threadId\":");
+            dap_push_u64(&sb, u32_pair(dap_os_tid_to_dap_tid(state, tid), 0u32));
+            bytes_append_string(&sb, ",\"allThreadsStopped\":true}");
             dap_emit_event(state, "stopped", &sb, out_wire);
         }
     } else {
@@ -2919,7 +3338,9 @@ fn dap_step_target(
         dap_flush_child_output(state, out_wire);
         state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
         state[DAP_ST_PID] = 0u32;
+        state[DAP_ST_STOP_TID] = 0u32;
         if exited {
+            state[DAP_ST_LAST_EXIT_CODE] = exit_code;
             let eb: Array<U8> = [];
             bytes_append_string(&eb, "{\"exitCode\":");
             dap_push_u64(&eb, u32_pair(exit_code, 0u32));
@@ -2992,6 +3413,11 @@ fn dap_cmd_launch(
         dap_emit_err(state, payload, "missing program", out_wire);
         return;
     }
+    let launch_cfg: Array<U8> = [];
+    if !dap_parse_launch_cfg(payload, &tokens, args_ti, &launch_cfg) {
+        dap_emit_err(state, payload, "invalid launch args/cwd/env", out_wire);
+        return;
+    }
     if !tb_read_file(&prog, elf, 268435456u32) {
         dap_emit_err(state, payload, "failed to read program", out_wire);
         return;
@@ -3016,20 +3442,22 @@ fn dap_cmd_launch(
         }
     }
     state[DAP_ST_PROG_PATH_LEN] = dap_u32_store_bytes(sess_u32, DAP_U32_PROG_PATH_OFF, DAP_U32_PROG_PATH_CAP, &prog);
+    state[DAP_ST_LAUNCH_CFG_LEN] = dap_u32_store_bytes(sess_u32, DAP_U32_LAUNCH_CFG_OFF, DAP_U32_LAUNCH_CFG_CAP, &launch_cfg);
     dap_load_debug_tables(state, elf, sess_u32);
-    let pid = tb_launch(&prog);
+    dap_load_fault_bps(state, elf, sess_u64);
+    let pid = tb_launch_ex(&prog, &launch_cfg);
     if pid == 0u32 {
         dap_emit_err(state, payload, "failed to launch target", out_wire);
         return;
     }
     prove pid >= 1u32
     state[DAP_ST_PID] = pid;
+    state[DAP_ST_STOP_TID] = pid;
     state[DAP_ST_PHASE] = DAP_PHASE_CONFIGURING;
     state[DAP_ST_IS_ATTACHED] = 0u32;
-    let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
-    if fault_addr != 0u64 {
+    if state[DAP_ST_FAULT_BP_COUNT] > 0u32 {
         let bps: Array<U64> = [];
-        tb_bp_insert(pid, &bps, fault_addr);
+        let _ = dap_arm_fault_bps(state, sess_u64, &bps);
         state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
     }
     let empty: Array<U8> = [];
@@ -3149,17 +3577,18 @@ fn dap_cmd_attach(
     }
     state[DAP_ST_PROG_PATH_LEN] = dap_u32_store_bytes(sess_u32, DAP_U32_PROG_PATH_OFF, DAP_U32_PROG_PATH_CAP, &exe_path);
     dap_load_debug_tables(state, elf, sess_u32);
+    dap_load_fault_bps(state, elf, sess_u64);
     if !tb_attach(pid) {
         dap_emit_err(state, payload, "attach failed", out_wire);
         return;
     }
     state[DAP_ST_PID] = pid;
+    state[DAP_ST_STOP_TID] = pid;
     state[DAP_ST_PHASE] = DAP_PHASE_CONFIGURING;
     state[DAP_ST_IS_ATTACHED] = 1u32;
-    let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
-    if fault_addr != 0u64 {
+    if state[DAP_ST_FAULT_BP_COUNT] > 0u32 {
         let bps: Array<U64> = [];
-        tb_bp_insert(pid, &bps, fault_addr);
+        let _ = dap_arm_fault_bps(state, sess_u64, &bps);
         state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
     }
     let empty: Array<U8> = [];
@@ -3502,27 +3931,27 @@ fn dap_cmd_set_exception_bps(
             }
         }
     }
-    let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
+    let fcnt = state[DAP_ST_FAULT_BP_COUNT];
     let pid = state[DAP_ST_PID];
     let bps: Array<U64> = [];
     dap_u64_load_slice(sess_u64, DAP_U64_BPS_OFF, state[DAP_ST_BPS_LEN], &bps);
     let prev_off = state[DAP_ST_EXC_CHECKED_OFF];
     var verified = false;
     if want_checked {
-        if fault_addr != 0u64 && pid != 0u32 {
-            if prev_off == 0u32 && tb_bp_find(&bps, fault_addr) != 4294967295u32 {
+        if fcnt > 0u32 && pid != 0u32 {
+            if prev_off == 0u32 {
                 verified = true;
             } else {
-                verified = tb_bp_insert(pid, &bps, fault_addr);
+                verified = dap_arm_fault_bps(state, sess_u64, &bps);
             }
         }
-        if verified || fault_addr == 0u64 || pid == 0u32 {
+        if verified || fcnt == 0u32 || pid == 0u32 {
             state[DAP_ST_EXC_CHECKED_OFF] = 0u32;
         }
     } else {
         state[DAP_ST_EXC_CHECKED_OFF] = 1u32;
-        if prev_off == 0u32 && fault_addr != 0u64 && pid != 0u32 && tb_bp_find(&bps, fault_addr) != 4294967295u32 {
-            tb_bp_remove(pid, &bps, fault_addr);
+        if prev_off == 0u32 && fcnt > 0u32 && pid != 0u32 {
+            dap_disarm_fault_bps(state, sess_u64, &bps);
         }
     }
     state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
@@ -3653,7 +4082,9 @@ fn dap_cmd_restart(
 
     let prog: Array<U8> = [];
     dap_u32_load_bytes(sess_u32, DAP_U32_PROG_PATH_OFF, state[DAP_ST_PROG_PATH_LEN], &prog);
-    let pid = tb_launch(&prog);
+    let launch_cfg: Array<U8> = [];
+    dap_u32_load_bytes(sess_u32, DAP_U32_LAUNCH_CFG_OFF, state[DAP_ST_LAUNCH_CFG_LEN], &launch_cfg);
+    let pid = tb_launch_ex(&prog, &launch_cfg);
     if pid == 0u32 {
         state[DAP_ST_PHASE] = DAP_PHASE_EXITED;
         dap_emit_err(state, payload, "failed to restart target", out_wire);
@@ -3661,12 +4092,12 @@ fn dap_cmd_restart(
     }
     prove pid >= 1u32
     state[DAP_ST_PID] = pid;
+    state[DAP_ST_STOP_TID] = pid;
     state[DAP_ST_PHASE] = DAP_PHASE_CONFIGURING;
 
     let bps: Array<U64> = [];
-    let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
-    if fault_addr != 0u64 && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
-        tb_bp_insert(pid, &bps, fault_addr);
+    if state[DAP_ST_FAULT_BP_COUNT] > 0u32 && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
+        let _ = dap_arm_fault_bps(state, sess_u64, &bps);
     }
     let meta_len = state[DAP_ST_BP_META_LEN];
     var mb = 0u32;
@@ -3758,7 +4189,13 @@ fn dap_cmd_stack_trace(
     let args_ti = dap_json_obj_get(payload, &tokens, 0u32, "arguments");
     let start_frame = dap_json_parse_u32(payload, &tokens, dap_json_obj_get(payload, &tokens, args_ti, "startFrame"), 0u32);
     let max_levels = dap_json_parse_u32(payload, &tokens, dap_json_obj_get(payload, &tokens, args_ti, "levels"), 0u32);
-    let _ = dap_capture_frames(state, elf, sess_u32, sess_u64);
+    let tid_ti = dap_json_obj_get(payload, &tokens, args_ti, "threadId");
+    let req_os_tid = if tid_ti < tokens.length {
+        dap_dap_tid_to_os_tid(state, dap_json_parse_u32(payload, &tokens, tid_ti, 1u32))
+    } else {
+        dap_active_tid(state)
+    };
+    let _ = dap_capture_frames_for_tid(state, elf, sess_u32, sess_u64, req_os_tid);
 
     let files: Array<U32> = [];
     let rows: Array<U32> = [];
@@ -4599,7 +5036,6 @@ fn dap_cmd_next(
     let empty: Array<U8> = [];
     let body: Array<U8> = [];
     let hit_ids: Array<U32> = [];
-    let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
     var emitted_cont = false;
     var bp_skips = 0u32;
     while bp_skips < 1024u32 {
@@ -4640,18 +5076,16 @@ fn dap_cmd_next(
             state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
             dap_refresh_runtime(state);
             let hit_bp = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
-            if fault_addr != 0u64 && hit_bp == fault_addr && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
+            let nfkind = dap_match_fault_bp(state, sess_u64, hit_bp);
+            if nfkind != 0u32 {
                 let arg0 = tb_arch_arg0_reg();
-                let code = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
-                state[DAP_ST_STOP_EXC_KIND] = 1u32;
-                state[DAP_ST_LAST_FAULT_CODE] = code;
-                ll_clear_u8(&body);
-                bytes_append_string(&body, "{\"reason\":\"exception\",\"description\":\"Dew checked failure ");
-                dap_push_u64(&body, u32_pair(code, 0u32));
-                bytes_append_string(&body, ": ");
-                bytes_append_string(&body, dap_trap_message(code));
-                bytes_append_string(&body, "\",\"threadId\":1,\"allThreadsStopped\":true}");
-                dap_emit_event(state, "stopped", &body, out_wire);
+                let raw0 = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
+                if nfkind == DAP_FAULT_KIND_OS_EXIT_70 && raw0 != 70u32 {
+                    bp_skips = bp_skips + 1u32;
+                    continue;
+                }
+                let code = dap_decode_fault_code(nfkind, raw0);
+                dap_emit_checked_fault_stopped(state, code, out_wire);
                 return;
             }
             if hit_bp != 0u64 {
@@ -4791,7 +5225,6 @@ fn dap_cmd_step_out(
     state[DAP_ST_LAST_EXIT_CODE] = 0u32;
     let body: Array<U8> = [];
     let hit_ids: Array<U32> = [];
-    let fault_addr = u32_pair(state[DAP_ST_FAULT_BP_LO], state[DAP_ST_FAULT_BP_HI]);
     var bp_skips = 0u32;
     while bp_skips < 1024u32 {
         invariant bp_skips <= 1024u32
@@ -4802,18 +5235,16 @@ fn dap_cmd_step_out(
             state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
             dap_refresh_runtime(state);
             let hit_bp = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
-            if fault_addr != 0u64 && hit_bp == fault_addr && state[DAP_ST_EXC_CHECKED_OFF] == 0u32 {
+            let sofkind = dap_match_fault_bp(state, sess_u64, hit_bp);
+            if sofkind != 0u32 {
                 let arg0 = tb_arch_arg0_reg();
-                let code = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
-                state[DAP_ST_STOP_EXC_KIND] = 1u32;
-                state[DAP_ST_LAST_FAULT_CODE] = code;
-                ll_clear_u8(&body);
-                bytes_append_string(&body, "{\"reason\":\"exception\",\"description\":\"Dew checked failure ");
-                dap_push_u64(&body, u32_pair(code, 0u32));
-                bytes_append_string(&body, ": ");
-                bytes_append_string(&body, dap_trap_message(code));
-                bytes_append_string(&body, "\",\"threadId\":1,\"allThreadsStopped\":true}");
-                dap_emit_event(state, "stopped", &body, out_wire);
+                let raw0 = if arg0 < dregs.length { u32_low(dregs[arg0]) } else { 0u32 };
+                if sofkind == DAP_FAULT_KIND_OS_EXIT_70 && raw0 != 70u32 {
+                    bp_skips = bp_skips + 1u32;
+                    continue;
+                }
+                let code = dap_decode_fault_code(sofkind, raw0);
+                dap_emit_checked_fault_stopped(state, code, out_wire);
                 return;
             }
             if hit_bp != 0u64 {
@@ -4888,15 +5319,16 @@ fn dap_cmd_threads(
         invariant i <= n
         decreases n - i
         if i > 0u32 { body.push(44u8); }
-        let tid = tids[i];
+        let raw_tid = tids[i];
+        let dap_tid = dap_os_tid_to_dap_tid(state, raw_tid);
         bytes_append_string(&body, "{\"id\":");
-        dap_push_u64(&body, u32_pair(tid, 0u32));
+        dap_push_u64(&body, u32_pair(dap_tid, 0u32));
         bytes_append_string(&body, ",\"name\":\"");
-        if i == 0u32 {
+        if dap_tid == 1u32 {
             bytes_append_string(&body, "main");
         } else {
             bytes_append_string(&body, "worker-");
-            dap_push_u64(&body, u32_pair(tid, 0u32));
+            dap_push_u64(&body, u32_pair(dap_tid, 0u32));
         }
         bytes_append_string(&body, "\"}");
         i = i + 1u32;
@@ -5185,12 +5617,14 @@ proof "dap session arena layouts are disjoint and bounded" {
     prove DAP_U32_BP_STRS_OFF + DAP_U32_BP_STRS_CAP <= DAP_U32_SRCMAP_META_OFF
     prove DAP_U32_SRCMAP_META_OFF + 64u32 <= DAP_U32_SRCMAP_STRS_OFF
     prove DAP_U32_SRCMAP_STRS_OFF + DAP_U32_SRCMAP_STRS_CAP <= DAP_U32_STEP_TARGET_OFF
-    prove DAP_U32_STEP_TARGET_OFF + DAP_U32_STEP_TARGET_CAP <= DAP_U32_DWARF_BASE
+    prove DAP_U32_STEP_TARGET_OFF + DAP_U32_STEP_TARGET_CAP <= DAP_U32_LAUNCH_CFG_OFF
+    prove DAP_U32_LAUNCH_CFG_OFF + DAP_U32_LAUNCH_CFG_CAP <= DAP_U32_DWARF_BASE
     prove DAP_U64_BPS_OFF + DAP_U64_BPS_CAP <= DAP_U64_UREGS_OFF
     prove DAP_U64_UREGS_OFF + DAP_U64_UREGS_CAP <= DAP_U64_DREGS_OFF
     prove DAP_U64_DREGS_OFF + DAP_U64_DREGS_CAP <= DAP_U64_FRAME_PCS_OFF
     prove DAP_U64_FRAME_PCS_OFF + 40u32 <= DAP_U64_FRAME_REGS_OFF
     prove DAP_U64_FRAME_REGS_OFF + 1120u32 <= DAP_U64_EVAL_HANDLES_OFF
-    prove DAP_U64_EVAL_HANDLES_OFF + (DAP_U64_EVAL_HANDLES_CAP + 1u32) * 4u32 <= DAP_U64_VAR_REFS_OFF
+    prove DAP_U64_EVAL_HANDLES_OFF + (DAP_U64_EVAL_HANDLES_CAP + 1u32) * 4u32 <= DAP_U64_FAULT_BPS_OFF
+    prove DAP_U64_FAULT_BPS_OFF + DAP_U64_FAULT_BPS_CAP * 2u32 <= DAP_U64_VAR_REFS_OFF
     prove dap_digit_u8(0u32) == 48u8 && dap_digit_u8(9u32) == 57u8
 }

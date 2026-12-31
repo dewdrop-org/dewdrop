@@ -1,17 +1,24 @@
 // Freestanding Dew Linux ptrace host adapter for dewbug.
-// Implements the OS-neutral ds_dbg_host_* port over Linux ptrace/wait4 syscalls.
+// Implements the OS-neutral ds_dbg_host_* port over Linux ptrace/wait4 syscalls
+// with full args/cwd/env forwarding, multi-thread PTRACE_O_TRACECLONE all-stop
+// tracking, and non-deadlocking stdout/stderr pipe draining via ppoll.
 // Compiled into the checked runtime ONLY when --debugger-host is passed.
 // Zero libc, zero external libraries.
 
 extern "dew.platform" {
-    fn ll_host_fork_exec(path: Address, argv: Address, envp: Address, fds: Address) -> U64 = "ll_sys_fork_exec_traceme";
+    fn ll_host_fork_exec(path: Address, argv: Address, envp: Address, fds: Address, cwd: Address) -> U64 = "ll_sys_fork_exec_traceme";
     fn ll_host_ptrace(req: U64, pid: U64, addr: U64, data: U64) -> U64 = "ll_sys_ptrace";
     fn ll_host_wait4(pid: U64, status: Address, options: U64, rusage: Address) -> U64 = "ll_sys_wait4";
     fn ll_host_kill(pid: U64, sig: U64) -> U64 = "ll_sys_kill";
+    fn ll_host_tgkill(tgid: U64, tid: U64, sig: U64) -> U64 = "ll_sys_tgkill";
     fn ll_host_vm_readv(pid: U64, liov: Address, lcnt: U64, riov: Address, rcnt: U64, flags: U64) -> U64 = "ll_sys_process_vm_readv";
     fn ll_host_pipe2(fds: Address, flags: U64) -> U64 = "ll_sys_pipe2";
     fn ll_host_fcntl(fd: U64, cmd: U64, arg: U64) -> U64 = "ll_sys_fcntl";
+    fn ll_host_ppoll(fds: Address, nfds: U64, tmo: Address, sigmask: U64, sigsetsize: U64) -> U64 = "ll_sys_ppoll";
     fn ll_host_child_fds() -> Address = "ll_child_fds_ptr";
+    fn ll_host_thread_state() -> Address = "ll_thread_state_ptr";
+    fn ll_host_child_out_buf() -> Address = "ll_child_out_buf_ptr";
+    fn ll_host_child_err_buf() -> Address = "ll_child_err_buf_ptr";
 }
 
 // Linux kernel ptrace request constants (kept internal to the Linux adapter)
@@ -23,16 +30,124 @@ const LINUX_PTRACE_GETREGS: U64 = 12u64
 const LINUX_PTRACE_SETREGS: U64 = 13u64
 const LINUX_PTRACE_ATTACH: U64 = 16u64
 const LINUX_PTRACE_DETACH: U64 = 17u64
+const LINUX_PTRACE_SETOPTIONS: U64 = 16896u64
+const LINUX_PTRACE_GETEVENTMSG: U64 = 16897u64
 const LINUX_PTRACE_GETREGSET: U64 = 16900u64
 const LINUX_PTRACE_SETREGSET: U64 = 16901u64
+const LINUX_PTRACE_O_TRACECLONE: U64 = 8u64
+const LINUX_PTRACE_EVENT_CLONE: U32 = 3u32
+const LINUX_WAIT_WNOHANG: U64 = 1u64
+const LINUX_WAIT_WALL: U64 = 1073741824u64
 const LINUX_SIGTRAP: U32 = 5u32
 const LINUX_SIGKILL: U64 = 9u64
+const LINUX_SIGSTOP: U32 = 19u32
 
 // OS-neutral structured wait event kinds (must match DBG_WAIT_* in dewbug/src/target_backend.dew)
 const DBG_HOST_WAIT_EXITED: U32 = 1u32
 const DBG_HOST_WAIT_SIGNALED: U32 = 2u32
 const DBG_HOST_WAIT_STOP_TRAP: U32 = 3u32
 const DBG_HOST_WAIT_STOP_FAULT: U32 = 4u32
+
+// Thread table layout inside ll_thread_state (1088 bytes):
+//   Header (64 bytes):
+//     +0: leader_pid, +4: active_tid, +8: all_stopped, +12: single_step_tid,
+//     +16: options_set, +20: out_buf_len, +24: err_buf_len, +28: out_dropped
+//   64 slots at base + 64 + i * 16:
+//     +0: tid (0=free), +4: flags (low4=state: 1=running,2=stopped_by_us,3=stopped_event;
+//                                  bit4=16: need_init_stop; bit5=32: sent_sigstop),
+//     +8: pending_kind, +12: pending_code
+const LL_MAX_THREADS: U32 = 64u32
+const LL_TH_STATE_RUNNING: U32 = 1u32
+const LL_TH_STATE_STOPPED_US: U32 = 2u32
+const LL_TH_STATE_STOPPED_EV: U32 = 3u32
+const LL_TH_FLAG_NEED_INIT: U32 = 16u32
+const LL_TH_FLAG_SENT_STOP: U32 = 32u32
+const LL_PIPE_CAP: U32 = 65536u32
+
+fn ll_th_clear_threads() -> Unit {
+    let ts = ll_host_thread_state();
+    raw_store32(ts, 0u32);
+    raw_store32(ts + 4, 0u32);
+    raw_store32(ts + 8, 0u32);
+    raw_store32(ts + 12, 0u32);
+    raw_store32(ts + 16, 0u32);
+    var i = 0u32;
+    while i < 128u32 {
+        invariant i <= 128u32
+        decreases 128u32 - i
+        raw_store64(ts + 64u64 + (u32_pair(i, 0u32) << 3), 0u64);
+        i = i + 1u32;
+    }
+}
+
+fn ll_th_reset() -> Unit {
+    let ts = ll_host_thread_state();
+    var i = 0u32;
+    while i < 136u32 {
+        invariant i <= 136u32
+        decreases 136u32 - i
+        raw_store64(ts + (u32_pair(i, 0u32) << 3), 0u64);
+        i = i + 1u32;
+    }
+}
+
+fn ll_th_slot(ts: Address, idx: U32) -> Address {
+    requires idx < LL_MAX_THREADS
+    let slot_off = idx * 16u32;
+    prove slot_off < 1024u32
+    ts + 64u64 + u32_pair(slot_off, 0u32)
+}
+
+fn ll_th_find(ts: Address, tid: U32) -> U32 {
+    returns(r => r < LL_MAX_THREADS || r == 4294967295u32)
+    if tid == 0u32 { return 4294967295u32; }
+    var i = 0u32;
+    while i < LL_MAX_THREADS {
+        invariant i <= LL_MAX_THREADS
+        decreases LL_MAX_THREADS - i
+        if raw_load32(ll_th_slot(ts, i)) == tid { return i; }
+        i = i + 1u32;
+    }
+    4294967295u32
+}
+
+fn ll_th_upsert(ts: Address, tid: U32, flags: U32) -> U32 {
+    returns(r => r < LL_MAX_THREADS || r == 4294967295u32)
+    if tid == 0u32 { return 4294967295u32; }
+    let existing = ll_th_find(ts, tid);
+    if existing < LL_MAX_THREADS {
+        let sl = ll_th_slot(ts, existing);
+        raw_store32(sl + 4, flags);
+        return existing;
+    }
+    var i = 0u32;
+    while i < LL_MAX_THREADS {
+        invariant i <= LL_MAX_THREADS
+        decreases LL_MAX_THREADS - i
+        let sl = ll_th_slot(ts, i);
+        if raw_load32(sl) == 0u32 {
+            raw_store32(sl, tid);
+            raw_store32(sl + 4, flags);
+            raw_store32(sl + 8, 0u32);
+            raw_store32(sl + 12, 0u32);
+            return i;
+        }
+        i = i + 1u32;
+    }
+    4294967295u32
+}
+
+fn ll_th_remove(ts: Address, tid: U32) -> Unit {
+    let idx = ll_th_find(ts, tid);
+    if idx < LL_MAX_THREADS {
+        prove idx < LL_MAX_THREADS
+        let sl = ll_th_slot(ts, idx);
+        raw_store32(sl, 0u32);
+        raw_store32(sl + 4, 0u32);
+        raw_store32(sl + 8, 0u32);
+        raw_store32(sl + 12, 0u32);
+    }
+}
 
 fn ll_close_saved_pipes() -> Unit {
     let cf = ll_host_child_fds();
@@ -48,11 +163,149 @@ fn ll_close_saved_pipes() -> Unit {
         stdlib_linux_close(r2);
         raw_store32(cf + 4, 0u32);
     }
+    let ts = ll_host_thread_state();
+    raw_store32(ts + 20, 0u32);
+    raw_store32(ts + 24, 0u32);
+    raw_store32(ts + 28, 0u32);
 }
 
-// Launch executable at `path` (&Array<U8>) under PTRACE_TRACEME with isolated stdout/stderr pipes.
+// Non-blocking drain of both child pipes into in-memory capture buffers so a target
+// writing megabytes to stdout/stderr can never deadlock against a full 64 KiB pipe.
+fn ll_pump_pipes(tmp_page: Address) -> Unit {
+    let cf = ll_host_child_fds();
+    let ts = ll_host_thread_state();
+    let out_fd = raw_load32(cf);
+    if out_fd != 0u32 {
+        let out_buf = ll_host_child_out_buf();
+        var rounds = 0u32;
+        while rounds < 64u32 {
+            invariant rounds <= 64u32
+            decreases 64u32 - rounds
+            let got = stdlib_linux_read(out_fd, tmp_page, 4096u64);
+            if got == 0u64 {
+                stdlib_linux_close(out_fd);
+                raw_store32(cf, 0u32);
+                break;
+            }
+            if got > 4096u64 { break; }
+            let n = u32_low(got);
+            let cur = raw_load32(ts + 20);
+            if cur < LL_PIPE_CAP {
+                let avail = LL_PIPE_CAP - cur;
+                let keep = if n < avail { n } else { avail };
+                if keep > 0u32 {
+                    memcpy(out_buf + u32_pair(cur, 0u32), tmp_page, u32_pair(keep, 0u32));
+                    raw_store32(ts + 20, cur + keep);
+                }
+                if n > keep { raw_store32(ts + 28, 1u32); }
+            } else {
+                raw_store32(ts + 28, 1u32);
+            }
+            rounds = rounds + 1u32;
+        }
+    }
+    let err_fd = raw_load32(cf + 4);
+    if err_fd != 0u32 {
+        let err_buf = ll_host_child_err_buf();
+        var rounds = 0u32;
+        while rounds < 64u32 {
+            invariant rounds <= 64u32
+            decreases 64u32 - rounds
+            let got = stdlib_linux_read(err_fd, tmp_page, 4096u64);
+            if got == 0u64 {
+                stdlib_linux_close(err_fd);
+                raw_store32(cf + 4, 0u32);
+                break;
+            }
+            if got > 4096u64 { break; }
+            let n = u32_low(got);
+            if n == 0u32 || n > 4096u32 { break; }
+            let cur = raw_load32(ts + 24);
+            if cur <= LL_PIPE_CAP && n <= LL_PIPE_CAP - cur {
+                memcpy(err_buf + u32_pair(cur, 0u32), tmp_page, u32_pair(n, 0u32));
+                raw_store32(ts + 24, cur + n);
+            } else {
+                // Keep rolling tail of stderr so late trap messages are never truncated.
+                let keep = LL_PIPE_CAP - n;
+                if keep > 0u32 && cur > keep {
+                    let drop = cur - keep;
+                    memmove(err_buf, err_buf + u32_pair(drop, 0u32), u32_pair(keep, 0u32));
+                }
+                let dst_off = if cur < keep { cur } else { keep };
+                memcpy(err_buf + u32_pair(dst_off, 0u32), tmp_page, u32_pair(n, 0u32));
+                raw_store32(ts + 24, dst_off + n);
+            }
+            rounds = rounds + 1u32;
+        }
+    }
+}
+
+fn ll_cfg_byte(slot: Address, is_bytes: Bool, idx: U32) -> U32 {
+    returns(b => b <= 255u32)
+    let base = raw_load64(slot + 16);
+    if is_bytes {
+        raw_load8(base + u32_pair(idx, 0u32)) & 255u32
+    } else {
+        raw_load8(base + (u32_pair(idx, 0u32) << 2)) & 255u32
+    }
+}
+
+fn ll_cfg_u32_le(slot: Address, is_bytes: Bool, off: U32) -> U32 {
+    let b0 = ll_cfg_byte(slot, is_bytes, off) & 255u32;
+    let b1 = ll_cfg_byte(slot, is_bytes, off + 1u32) & 255u32;
+    let b2 = ll_cfg_byte(slot, is_bytes, off + 2u32) & 255u32;
+    let b3 = ll_cfg_byte(slot, is_bytes, off + 3u32) & 255u32;
+    prove b0 <= 255u32 && b3 <= 255u32
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn ll_cfg_copy_cstr(slot: Address, is_bytes: Bool, off: U32, len: U32, dst: Address) -> Bool {
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let b = ll_cfg_byte(slot, is_bytes, off + i) & 255u32;
+        if b == 0u32 { return false; }
+        raw_store8(dst + u32_pair(i, 0u32), b);
+        i = i + 1u32;
+    }
+    raw_store8(dst + u32_pair(len, 0u32), 0u32);
+    true
+}
+
+fn ll_env_key_matches(entry_ptr: Address, override_ptr: Address) -> Bool {
+    var i = 0u32;
+    while i < 4096u32 {
+        invariant i <= 4096u32
+        decreases 4096u32 - i
+        let ob = raw_load8(override_ptr + u32_pair(i, 0u32));
+        let eb = raw_load8(entry_ptr + u32_pair(i, 0u32));
+        if ob == 0u32 || ob == 61u32 {
+            return eb == 61u32;
+        }
+        if eb != ob { return false; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn ll_cstr_has_eq(ptr: Address) -> Bool {
+    var i = 0u32;
+    while i < 4096u32 {
+        invariant i <= 4096u32
+        decreases 4096u32 - i
+        let b = raw_load8(ptr + u32_pair(i, 0u32));
+        if b == 0u32 { return false; }
+        if b == 61u32 { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Launch executable at `path` (&Array<U8>) with optional binary `launch_cfg` (&Array<U8>)
+// carrying extra argv entries, cwd, and env overrides under PTRACE_TRACEME with isolated pipes.
 // Returns child PID (> 0) or negative Linux errno as U64 (high bit set) / 0 on bad path.
-export fn ds_dbg_host_launch(path: U64) -> U64 {
+export fn ds_dbg_host_launch(path: U64, launch_cfg: U64) -> U64 {
     let path_slot = borrowed_slot(path);
     let path_bytes = raw_load32(path_slot);
     if path_bytes == 0 { return 0u64; }
@@ -63,40 +316,197 @@ export fn ds_dbg_host_launch(path: U64) -> U64 {
     var result = 0u64;
     if stdlib_copy_path(path_slot, page, path_bytes) {
         ll_close_saved_pipes();
-        let argv = page + 4096;
-        let envp = page + 4112;
-        let fds = page + 4128; // [out_r, out_w, err_r, err_w]
+        ll_th_reset();
+        // Scratch layout (65536 B):
+        //   0..4095:      path (argv[0])
+        //   4096..8191:   cwd (optional)
+        //   8192..12287:  exec_path (absolute when cwd set & path relative)
+        //   12288..16351: argv ptr table (up to 258 entries)
+        //   16352..16383: pipe fds [out_r, out_w, err_r, err_w]
+        //   16384..24575: envp ptr table (up to 1024 entries)
+        //   24576..65535: string pool (40960 B)
+        let cwd_buf = page + 4096u64;
+        let exec_buf = page + 8192u64;
+        let argv = page + 12288u64;
+        let fds = page + 16352u64;
+        let envp = page + 16384u64;
+        let pool_base = page + 24576u64;
+        let pool_cap = 40960u32;
+        var pool_used = 0u32;
+        var argc = 1u32;
         raw_store64(argv, page);
-        raw_store64(argv + 8, 0u64);
-        raw_store64(envp, 0u64);
-        // O_CLOEXEC (0x80000 = 524288) only so child stdout/stderr write ends remain blocking.
-        // Parent read ends are switched to O_NONBLOCK after fork_exec.
-        let p1 = ll_host_pipe2(fds, 524288u64);
-        let p2 = ll_host_pipe2(fds + 8, 524288u64);
-        if p1 == 0u64 && p2 != 0u64 {
-            stdlib_linux_close(raw_load32(fds));
-            stdlib_linux_close(raw_load32(fds + 4));
-        } else if p1 != 0u64 && p2 == 0u64 {
-            stdlib_linux_close(raw_load32(fds + 8));
-            stdlib_linux_close(raw_load32(fds + 12));
+        var has_cwd = false;
+        var env_ovr_count = 0u32;
+        let ovr_ptrs = page + 22528u64; // temp table for up to 256 override ptrs (2048 B at end of envp area)
+        var cfg_ok = true;
+
+        let cfg_slot = borrowed_slot(launch_cfg);
+        let cfg_len = raw_load32(cfg_slot);
+        let cfg_is_bytes = slot_is_bytes(cfg_slot);
+        if cfg_len >= 12u32 {
+            var pos = 0u32;
+            let extra_argc = ll_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+            pos = pos + 4u32;
+            if extra_argc > 256u32 { cfg_ok = false; }
+            var ai = 0u32;
+            while cfg_ok && ai < extra_argc {
+                if pos > cfg_len || cfg_len - pos < 4u32 { cfg_ok = false; break; }
+                let alen = ll_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if alen > cfg_len - pos || alen >= pool_cap || pool_used > pool_cap - alen - 1u32 {
+                    cfg_ok = false;
+                    break;
+                }
+                let dst = pool_base + u32_pair(pool_used, 0u32);
+                if !ll_cfg_copy_cstr(cfg_slot, cfg_is_bytes, pos, alen, dst) { cfg_ok = false; break; }
+                raw_store64(argv + (u32_pair(argc, 0u32) << 3), dst);
+                argc = argc + 1u32;
+                pool_used = pool_used + alen + 1u32;
+                pos = pos + alen;
+                ai = ai + 1u32;
+            }
+            if cfg_ok && pos <= cfg_len && cfg_len - pos >= 4u32 {
+                let cwd_len = ll_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if cwd_len > cfg_len - pos || cwd_len >= 4096u32 {
+                    cfg_ok = false;
+                } else if cwd_len > 0u32 {
+                    if !ll_cfg_copy_cstr(cfg_slot, cfg_is_bytes, pos, cwd_len, cwd_buf) {
+                        cfg_ok = false;
+                    } else {
+                        has_cwd = true;
+                    }
+                    pos = pos + cwd_len;
+                }
+            }
+            if cfg_ok && pos <= cfg_len && cfg_len - pos >= 4u32 {
+                let ecnt = ll_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if ecnt > 256u32 { cfg_ok = false; }
+                var ei = 0u32;
+                while cfg_ok && ei < ecnt {
+                    if pos > cfg_len || cfg_len - pos < 4u32 { cfg_ok = false; break; }
+                    let kvlen = ll_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                    pos = pos + 4u32;
+                    if kvlen == 0u32 || kvlen > cfg_len - pos || kvlen >= pool_cap || pool_used > pool_cap - kvlen - 1u32 {
+                        cfg_ok = false;
+                        break;
+                    }
+                    let dst = pool_base + u32_pair(pool_used, 0u32);
+                    if !ll_cfg_copy_cstr(cfg_slot, cfg_is_bytes, pos, kvlen, dst) { cfg_ok = false; break; }
+                    raw_store64(ovr_ptrs + (u32_pair(env_ovr_count, 0u32) << 3), dst);
+                    env_ovr_count = env_ovr_count + 1u32;
+                    pool_used = pool_used + kvlen + 1u32;
+                    pos = pos + kvlen;
+                    ei = ei + 1u32;
+                }
+            }
         }
-        let use_pipes = p1 == 0u64 && p2 == 0u64;
-        result = ll_host_fork_exec(page, argv, envp, if use_pipes { fds } else { 0 });
-        if use_pipes {
-            stdlib_linux_close(raw_load32(fds + 4));  // close out_w in parent
-            stdlib_linux_close(raw_load32(fds + 12)); // close err_w in parent
-            if result > 0u64 && result < 9223372036854775808u64 {
-                let out_r = raw_load32(fds);
-                let err_r = raw_load32(fds + 8);
-                // F_SETFL = 4, O_NONBLOCK = 2048 (0x800) on parent read ends only
-                ll_host_fcntl(u32_pair(out_r, 0), 4u64, 2048u64);
-                ll_host_fcntl(u32_pair(err_r, 0), 4u64, 2048u64);
-                let cf = ll_host_child_fds();
-                raw_store32(cf, out_r);
-                raw_store32(cf + 4, err_r);
+        raw_store64(argv + (u32_pair(argc, 0u32) << 3), 0u64);
+
+        if cfg_ok {
+            // Resolve relative executable path against parent cwd when changing child cwd.
+            var exec_path = page;
+            if has_cwd && raw_load8(page) != 47u32 {
+                let gres = proc_linux_getcwd(exec_buf, 4096u64);
+                if !linux_is_err(gres) && gres > 1u64 && gres < 4096u64 {
+                    let cur_len = u32_low(gres - 1u64);
+                    if cur_len + 1u32 + path_bytes < 4096u32 {
+                        raw_store8(exec_buf + u32_pair(cur_len, 0u32), 47u32);
+                        memcpy(exec_buf + u32_pair(cur_len + 1u32, 0u32), page, u32_pair(path_bytes + 1u32, 0u32));
+                        exec_path = exec_buf;
+                    }
+                }
+            }
+
+            // Build envp: inherit parent proc_envp() by default, merging any DAP overrides.
+            let parent_env = proc_envp();
+            var final_envp = envp;
+            if env_ovr_count == 0u32 {
+                if parent_env != 0u64 {
+                    final_envp = parent_env;
+                } else {
+                    raw_store64(envp, 0u64);
+                }
             } else {
+                var e_out = 0u32;
+                if parent_env != 0u64 {
+                    var pcur = parent_env;
+                    var pcnt = 0u32;
+                    while pcnt < 512u32 && e_out < 512u32 {
+                        invariant pcnt <= 512u32
+                        decreases 512u32 - pcnt
+                        let entry = raw_load64(pcur);
+                        if entry == 0u64 { break; }
+                        var overridden = false;
+                        var oi = 0u32;
+                        while oi < env_ovr_count {
+                            invariant oi <= env_ovr_count
+                            decreases env_ovr_count - oi
+                            let optr = raw_load64(ovr_ptrs + (u32_pair(oi, 0u32) << 3));
+                            if ll_env_key_matches(entry, optr) { overridden = true; break; }
+                            oi = oi + 1u32;
+                        }
+                        if !overridden {
+                            raw_store64(envp + (u32_pair(e_out, 0u32) << 3), entry);
+                            e_out = e_out + 1u32;
+                        }
+                        pcur = pcur + 8u64;
+                        pcnt = pcnt + 1u32;
+                    }
+                }
+                var oi = 0u32;
+                while oi < env_ovr_count && e_out < 760u32 {
+                    let optr = raw_load64(ovr_ptrs + (u32_pair(oi, 0u32) << 3));
+                    if ll_cstr_has_eq(optr) {
+                        raw_store64(envp + (u32_pair(e_out, 0u32) << 3), optr);
+                        e_out = e_out + 1u32;
+                    }
+                    oi = oi + 1u32;
+                }
+                raw_store64(envp + (u32_pair(e_out, 0u32) << 3), 0u64);
+            }
+
+            // O_CLOEXEC (0x80000 = 524288) only so child stdout/stderr write ends remain blocking.
+            // Parent read ends are switched to O_NONBLOCK after fork_exec.
+            let p1 = ll_host_pipe2(fds, 524288u64);
+            let p2 = ll_host_pipe2(fds + 8, 524288u64);
+            if p1 == 0u64 && p2 != 0u64 {
                 stdlib_linux_close(raw_load32(fds));
+                stdlib_linux_close(raw_load32(fds + 4));
+            } else if p1 != 0u64 && p2 == 0u64 {
                 stdlib_linux_close(raw_load32(fds + 8));
+                stdlib_linux_close(raw_load32(fds + 12));
+            }
+            let use_pipes = p1 == 0u64 && p2 == 0u64;
+            let cwd_arg = if has_cwd { cwd_buf } else { 0u64 };
+            result = ll_host_fork_exec(exec_path, argv, final_envp, if use_pipes { fds } else { 0u64 }, cwd_arg);
+            if use_pipes {
+                stdlib_linux_close(raw_load32(fds + 4));  // close out_w in parent
+                stdlib_linux_close(raw_load32(fds + 12)); // close err_w in parent
+                if result > 0u64 && result < 9223372036854775808u64 {
+                    let out_r = raw_load32(fds);
+                    let err_r = raw_load32(fds + 8);
+                    // F_SETFL = 4, O_NONBLOCK = 2048 (0x800) on parent read ends only
+                    ll_host_fcntl(u32_pair(out_r, 0), 4u64, 2048u64);
+                    ll_host_fcntl(u32_pair(err_r, 0), 4u64, 2048u64);
+                    let cf = ll_host_child_fds();
+                    raw_store32(cf, out_r);
+                    raw_store32(cf + 4, err_r);
+                } else {
+                    stdlib_linux_close(raw_load32(fds));
+                    stdlib_linux_close(raw_load32(fds + 8));
+                }
+            }
+            if result > 0u64 && result < 9223372036854775808u64 {
+                let ts = ll_host_thread_state();
+                let child_pid = u32_low(result);
+                raw_store32(ts, child_pid);
+                raw_store32(ts + 4, child_pid);
+                raw_store32(ts + 8, 0u32);
+                raw_store32(ts + 12, 0u32);
+                raw_store32(ts + 16, 0u32);
+                let _ = ll_th_upsert(ts, child_pid, LL_TH_STATE_RUNNING);
             }
         }
     }
@@ -107,46 +517,171 @@ export fn ds_dbg_host_launch(path: U64) -> U64 {
 export fn ds_dbg_host_attach(pid: U32) -> U64 {
     let pid64 = u32_pair(pid, 0);
     prove u32_high(pid64) == 0u32
-    ll_host_ptrace(LINUX_PTRACE_ATTACH, pid64, 0u64, 0u64)
+    let rc = ll_host_ptrace(LINUX_PTRACE_ATTACH, pid64, 0u64, 0u64);
+    if rc == 0u64 {
+        ll_th_reset();
+        let ts = ll_host_thread_state();
+        raw_store32(ts, pid);
+        raw_store32(ts + 4, pid);
+        let _ = ll_th_upsert(ts, pid, LL_TH_STATE_RUNNING);
+    }
+    rc
 }
 
 export fn ds_dbg_host_detach(pid: U32) -> U64 {
-    let pid64 = u32_pair(pid, 0);
-    prove u32_high(pid64) == 0u32
-    ll_host_ptrace(LINUX_PTRACE_DETACH, pid64, 0u64, 0u64)
+    let ts = ll_host_thread_state();
+    var leader_rc = 0u64;
+    var detached_any = false;
+    var i = 0u32;
+    while i < LL_MAX_THREADS {
+        invariant i <= LL_MAX_THREADS
+        decreases LL_MAX_THREADS - i
+        let sl = ll_th_slot(ts, i);
+        let tid = raw_load32(sl);
+        if tid != 0u32 {
+            let rc = ll_host_ptrace(LINUX_PTRACE_DETACH, u32_pair(tid, 0u32), 0u64, 0u64);
+            if tid == pid { leader_rc = rc; }
+            detached_any = true;
+        }
+        i = i + 1u32;
+    }
+    ll_th_reset();
+    if detached_any { return leader_rc; }
+    ll_host_ptrace(LINUX_PTRACE_DETACH, u32_pair(pid, 0u32), 0u64, 0u64)
+}
+
+fn ll_th_has_pending(ts: Address) -> Bool {
+    var i = 0u32;
+    while i < LL_MAX_THREADS {
+        invariant i <= LL_MAX_THREADS
+        decreases LL_MAX_THREADS - i
+        let sl = ll_th_slot(ts, i);
+        if raw_load32(sl) != 0u32 && raw_load32(sl + 8) != 0u32 { return true; }
+        i = i + 1u32;
+    }
+    false
 }
 
 export fn ds_dbg_host_continue(pid: U32, signal: U32) -> U64 {
-    let pid64 = u32_pair(pid, 0);
-    let sig64 = u32_pair(signal, 0);
-    prove u32_high(pid64) == 0u32 && u32_high(sig64) == 0u32
-    ll_host_ptrace(LINUX_PTRACE_CONT, pid64, 0u64, sig64)
+    let ts = ll_host_thread_state();
+    let leader = raw_load32(ts);
+    if leader == 0u32 {
+        return ll_host_ptrace(LINUX_PTRACE_CONT, u32_pair(pid, 0u32), 0u64, u32_pair(signal, 0u32));
+    }
+    // If another thread already captured a pending trap/fault during all-stop,
+    // keep threads stopped so the immediate ds_dbg_host_wait delivers it without losing it.
+    if ll_th_has_pending(ts) { return 0u64; }
+    let active = raw_load32(ts + 4);
+    raw_store32(ts + 8, 0u32);
+    raw_store32(ts + 12, 0u32);
+    var first_err = 0u64;
+    var resumed_any = false;
+    var i = 0u32;
+    while i < LL_MAX_THREADS {
+        invariant i <= LL_MAX_THREADS
+        decreases LL_MAX_THREADS - i
+        let sl = ll_th_slot(ts, i);
+        let tid = raw_load32(sl);
+        if tid != 0u32 {
+            let fl = raw_load32(sl + 4);
+            let st = fl & 15u32;
+            if st != LL_TH_STATE_RUNNING {
+                let sig = if tid == active || tid == pid { u32_pair(signal, 0u32) } else { 0u64 };
+                let rc = ll_host_ptrace(LINUX_PTRACE_CONT, u32_pair(tid, 0u32), 0u64, sig);
+                if rc == 0u64 {
+                    raw_store32(sl + 4, (fl & 4294967280u32) | LL_TH_STATE_RUNNING);
+                    resumed_any = true;
+                } else if first_err == 0u64 {
+                    first_err = rc;
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+    if resumed_any { 0u64 } else if first_err != 0u64 { first_err } else {
+        ll_host_ptrace(LINUX_PTRACE_CONT, u32_pair(pid, 0u32), 0u64, u32_pair(signal, 0u32))
+    }
 }
 
 export fn ds_dbg_host_step(pid: U32) -> U64 {
-    let pid64 = u32_pair(pid, 0);
-    prove u32_high(pid64) == 0u32
-    ll_host_ptrace(LINUX_PTRACE_SINGLESTEP, pid64, 0u64, 0u64)
+    let ts = ll_host_thread_state();
+    let tid = if pid != 0u32 { pid } else { raw_load32(ts + 4) };
+    let tid64 = u32_pair(tid, 0u32);
+    prove u32_high(tid64) == 0u32
+    let rc = ll_host_ptrace(LINUX_PTRACE_SINGLESTEP, tid64, 0u64, 0u64);
+    if rc == 0u64 {
+        raw_store32(ts + 12, tid);
+        let idx = ll_th_find(ts, tid);
+        if idx < LL_MAX_THREADS {
+            prove idx < LL_MAX_THREADS
+            let sl = ll_th_slot(ts, idx);
+            let fl = raw_load32(sl + 4);
+            raw_store32(sl + 4, (fl & 4294967280u32) | LL_TH_STATE_RUNNING);
+        }
+    }
+    rc
 }
 
 export fn ds_dbg_host_kill(pid: U32) -> U64 {
-    let rc = ll_host_kill(u32_pair(pid, 0), LINUX_SIGKILL);
+    let ts = ll_host_thread_state();
+    let leader = raw_load32(ts);
+    let kill_pid = if leader != 0u32 { leader } else { pid };
+    let rc = ll_host_kill(u32_pair(kill_pid, 0u32), LINUX_SIGKILL);
     let page = checked_take_scratch(65536);
     if page != 0 {
         raw_store32(page, 0u32);
         var tries = 0u32;
-        while tries < 8u32 {
-            invariant tries <= 8u32
-            decreases 8u32 - tries
-            let wr = ll_host_wait4(u32_pair(pid, 0), page, 0u64, 0);
-            // Retry on -EINTR (-4 = 0xfffffffffffffffc).
-            if wr != 18446744073709551612u64 { break; }
+        while tries < 128u32 {
+            invariant tries <= 128u32
+            decreases 128u32 - tries
+            let wr = ll_host_wait4(18446744073709551615u64, page, LINUX_WAIT_WALL, 0);
+            if wr == 18446744073709551606u64 { break; } // -ECHILD (-10)
+            if wr == 18446744073709551612u64 {
+                tries = tries + 1u32;
+                continue;
+            }
+            if wr >= 9223372036854775808u64 { break; }
+            let w_tid = u32_low(wr);
+            if w_tid == kill_pid {
+                let st = raw_load32(page);
+                if (st & 255u32) != 127u32 { break; }
+            }
             tries = tries + 1u32;
         }
         checked_release_scratch(page, 65536, 4096);
     }
+    ll_th_reset();
     ll_close_saved_pipes();
     rc
+}
+
+// Enumerate live target thread IDs (thread group leader first, followed by live workers).
+export fn ds_dbg_host_list_threads(pid: U32, out_tids: U64) -> U32 {
+    let out_slot = borrowed_slot(out_tids);
+    let ts = ll_host_thread_state();
+    let leader = raw_load32(ts);
+    var count = 0u32;
+    if leader != 0u32 {
+        push_slot32(out_slot, leader);
+        count = 1u32;
+        var i = 0u32;
+        while i < LL_MAX_THREADS {
+            invariant i <= LL_MAX_THREADS
+            decreases LL_MAX_THREADS - i
+            let tid = raw_load32(ll_th_slot(ts, i));
+            if tid != 0u32 && tid != leader {
+                push_slot32(out_slot, tid);
+                count = count + 1u32;
+            }
+            i = i + 1u32;
+        }
+        return count;
+    }
+    if pid != 0u32 {
+        push_slot32(out_slot, pid);
+        return 1u32;
+    }
+    0u32
 }
 
 // Read one 8-byte word via PTRACE_PEEKDATA. Stores result in out_word[0].
@@ -176,32 +711,317 @@ export fn ds_dbg_host_write_word(pid: U32, addr: U64, word: U64) -> U64 {
     ll_host_ptrace(LINUX_PTRACE_POKEDATA, pid64, addr, word)
 }
 
-// Wait for tracee state change via wait4 (retrying on EINTR=-4) and decode Linux wstatus
-// internally into OS-neutral out_event = [kind, code]. Returns waited PID or negative errno.
+// Wait for all other running threads to stop (all-stop synchronization on multi-threaded stop).
+fn ll_stop_sibling_threads(ts: Address, leader: U32, stopped_tid: U32, page: Address) -> Unit {
+    let st_box = page + 16u64;
+    let msg_box = page + 24u64;
+    let pipe_tmp = page + 4096u64;
+    var pass = 0u32;
+    while pass < 4u32 {
+        invariant pass <= 4u32
+        decreases 4u32 - pass
+        var sent_any = false;
+        var i = 0u32;
+        while i < LL_MAX_THREADS {
+            invariant i <= LL_MAX_THREADS
+            decreases LL_MAX_THREADS - i
+            let sl = ll_th_slot(ts, i);
+            let tid = raw_load32(sl);
+            if tid != 0u32 && tid != stopped_tid {
+                let fl = raw_load32(sl + 4);
+                let st = fl & 15u32;
+                if st == LL_TH_STATE_RUNNING {
+                    if (fl & LL_TH_FLAG_NEED_INIT) == 0u32 && (fl & LL_TH_FLAG_SENT_STOP) == 0u32 {
+                        let _ = ll_host_tgkill(u32_pair(leader, 0u32), u32_pair(tid, 0u32), u32_pair(LINUX_SIGSTOP, 0u32));
+                        raw_store32(sl + 4, fl | LL_TH_FLAG_SENT_STOP);
+                    }
+                    sent_any = true;
+                }
+            }
+            i = i + 1u32;
+        }
+        if !sent_any { break; }
+        i = 0u32;
+        while i < LL_MAX_THREADS {
+            invariant i <= LL_MAX_THREADS
+            decreases LL_MAX_THREADS - i
+            let sl = ll_th_slot(ts, i);
+            let tid = raw_load32(sl);
+            if tid != 0u32 && tid != stopped_tid && (raw_load32(sl + 4) & 15u32) == LL_TH_STATE_RUNNING {
+                var waits = 0u32;
+                while waits < 64u32 {
+                    invariant waits <= 64u32
+                    decreases 64u32 - waits
+                    ll_pump_pipes(pipe_tmp);
+                    raw_store32(st_box, 0u32);
+                    let wr = ll_host_wait4(u32_pair(tid, 0u32), st_box, LINUX_WAIT_WALL, 0);
+                    if wr == 18446744073709551612u64 { waits = waits + 1u32; continue; }
+                    if wr >= 9223372036854775808u64 {
+                        // Thread already vanished (ECHILD)
+                        ll_th_remove(ts, tid);
+                        break;
+                    }
+                    let st = raw_load32(st_box);
+                    if (st & 255u32) != 127u32 {
+                        // Thread exited/signaled before SIGSTOP arrived
+                        if tid != leader { ll_th_remove(ts, tid); }
+                        break;
+                    }
+                    let sig = (st >> 8u32) & 255u32;
+                    let ev = (st >> 16u32) & 65535u32;
+                    let cur_fl = raw_load32(sl + 4);
+                    if sig == LINUX_SIGTRAP && ev == LINUX_PTRACE_EVENT_CLONE {
+                        raw_store64(msg_box, 0u64);
+                        if ll_host_ptrace(LINUX_PTRACE_GETEVENTMSG, u32_pair(tid, 0u32), 0u64, msg_box) == 0u64 {
+                            let child_tid = u32_low(raw_load64(msg_box));
+                            if child_tid != 0u32 && ll_th_find(ts, child_tid) == 4294967295u32 {
+                                let _ = ll_th_upsert(ts, child_tid, LL_TH_STATE_RUNNING | LL_TH_FLAG_NEED_INIT);
+                            }
+                        }
+                        let _ = ll_host_ptrace(LINUX_PTRACE_CONT, u32_pair(tid, 0u32), 0u64, 0u64);
+                        waits = waits + 1u32;
+                        continue;
+                    }
+                    if sig == LINUX_SIGSTOP {
+                        raw_store32(sl + 4, LL_TH_STATE_STOPPED_US);
+                        break;
+                    }
+                    // Simultaneous real trap or fault on this sibling: queue it so we don't lose it!
+                    let pkind = if sig == LINUX_SIGTRAP { DBG_HOST_WAIT_STOP_TRAP } else { DBG_HOST_WAIT_STOP_FAULT };
+                    raw_store32(sl + 4, (cur_fl & LL_TH_FLAG_SENT_STOP) | LL_TH_STATE_STOPPED_EV);
+                    raw_store32(sl + 8, pkind);
+                    raw_store32(sl + 12, sig);
+                    break;
+                }
+            }
+            i = i + 1u32;
+        }
+        pass = pass + 1u32;
+    }
+    raw_store32(ts + 8, 1u32);
+}
+
+// Wait with non-blocking pipe draining via ppoll so large stdout/stderr writes never deadlock.
+fn ll_wait4_pumping(wait_pid: U64, st_box: Address, page: Address) -> U64 {
+    prove LINUX_WAIT_WNOHANG != 0u64 && LINUX_WAIT_WALL != 0u64
+    let pipe_tmp = page + 4096u64;
+    let pfds = page + 64u64;
+    let tmo = page + 96u64;
+    let cf = ll_host_child_fds();
+    while true {
+        ll_pump_pipes(pipe_tmp);
+        raw_store32(st_box, 0u32);
+        let has_pipes = raw_load32(cf) != 0u32 || raw_load32(cf + 4) != 0u32;
+        if !has_pipes {
+            let wr = ll_host_wait4(wait_pid, st_box, LINUX_WAIT_WALL, 0);
+            if wr == 18446744073709551612u64 { continue; }
+            return wr;
+        }
+        let wr = ll_host_wait4(wait_pid, st_box, LINUX_WAIT_WALL | LINUX_WAIT_WNOHANG, 0);
+        if wr == 18446744073709551612u64 { continue; }
+        if wr != 0u64 {
+            ll_pump_pipes(pipe_tmp);
+            return wr;
+        }
+        var nfds = 0u64;
+        let f1 = raw_load32(cf);
+        let f2 = raw_load32(cf + 4);
+        if f1 != 0u32 {
+            raw_store32(pfds, f1);
+            raw_store32(pfds + 4, 1u32); // events = POLLIN (1), revents = 0
+            nfds = 1u64;
+        }
+        if f2 != 0u32 {
+            let off = nfds << 3;
+            raw_store32(pfds + off, f2);
+            raw_store32(pfds + off + 4, 1u32);
+            nfds = nfds + 1u64;
+        }
+        raw_store64(tmo, 0u64);
+        raw_store64(tmo + 8, 2000000u64); // 2 ms timeout
+        let _ = ll_host_ppoll(pfds, nfds, tmo, 0u64, 8u64);
+    }
+    18446744073709551615u64
+}
+
+// Wait for tracee state change (across all threads under PTRACE_O_TRACECLONE) and decode
+// into OS-neutral out_event = [kind, code]. Returns stopped/exited OS TID or negative errno.
 export fn ds_dbg_host_wait(pid: U32, out_event: U64) -> U64 {
     let ev_slot = borrowed_slot(out_event);
+    let ts = ll_host_thread_state();
+    let leader = raw_load32(ts);
+    let step_tid = raw_load32(ts + 12);
+
+    // If not single-stepping a specific thread, deliver any queued simultaneous event first.
+    if step_tid == 0u32 && leader != 0u32 {
+        var qi = 0u32;
+        while qi < LL_MAX_THREADS {
+            invariant qi <= LL_MAX_THREADS
+            decreases LL_MAX_THREADS - qi
+            let sl = ll_th_slot(ts, qi);
+            let qtid = raw_load32(sl);
+            let qkind = raw_load32(sl + 8);
+            if qtid != 0u32 && qkind != 0u32 {
+                let qcode = raw_load32(sl + 12);
+                raw_store32(sl + 8, 0u32);
+                raw_store32(sl + 12, 0u32);
+                raw_store32(ts + 4, qtid);
+                raw_store32(ev_slot, 0u32);
+                push_slot32(ev_slot, qkind);
+                push_slot32(ev_slot, qcode);
+                return u32_pair(qtid, 0u32);
+            }
+            qi = qi + 1u32;
+        }
+    }
+
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
-    raw_store32(page, 0u32);
-    var res = ll_host_wait4(u32_pair(pid, 0), page, 0u64, 0);
-    while res == 18446744073709551612u64 {
-        res = ll_host_wait4(u32_pair(pid, 0), page, 0u64, 0);
-    }
-    if res < 9223372036854775808u64 {
-        let st = raw_load32(page);
-        var kind = DBG_HOST_WAIT_SIGNALED;
-        var code = st & 127u32;
-        if (st & 127u32) == 0u32 {
-            kind = DBG_HOST_WAIT_EXITED;
-            code = (st >> 8u32) & 255u32;
-        } else if (st & 255u32) == 127u32 {
-            code = (st >> 8u32) & 255u32;
-            kind = if code == LINUX_SIGTRAP { DBG_HOST_WAIT_STOP_TRAP } else { DBG_HOST_WAIT_STOP_FAULT };
+    let st_box = page;
+    let msg_box = page + 8u64;
+    let wait_target = if step_tid != 0u32 {
+        u32_pair(step_tid, 0u32)
+    } else if leader != 0u32 {
+        18446744073709551615u64 // -1 (any thread in the process)
+    } else {
+        u32_pair(pid, 0u32)
+    };
+
+    var res = 18446744073709551615u64;
+    var ev_kind = 0u32;
+    var ev_code = 0u32;
+    while true {
+        let wr = ll_wait4_pumping(wait_target, st_box, page);
+        if wr >= 9223372036854775808u64 {
+            res = wr;
+            break;
         }
-        prove kind >= 1u32 && kind <= 4u32
+        let w_tid = u32_low(wr);
+        let st = raw_load32(st_box);
+        if (st & 127u32) == 0u32 {
+            // Thread exited normally
+            let ecode = (st >> 8u32) & 255u32;
+            if leader != 0u32 && w_tid != leader {
+                ll_th_remove(ts, w_tid);
+                if step_tid != 0u32 && w_tid == step_tid {
+                    // Stepped worker thread exited; keep waiting for leader or return exit if leader gone
+                    raw_store32(ts + 12, 0u32);
+                    ev_kind = DBG_HOST_WAIT_EXITED;
+                    ev_code = ecode;
+                    res = wr;
+                    break;
+                }
+                continue;
+            }
+            ll_th_clear_threads();
+            ev_kind = DBG_HOST_WAIT_EXITED;
+            ev_code = ecode;
+            res = wr;
+            break;
+        }
+        if (st & 255u32) != 127u32 {
+            // Thread terminated by signal
+            let tsig = st & 127u32;
+            if leader != 0u32 && w_tid != leader {
+                ll_th_remove(ts, w_tid);
+                if step_tid != 0u32 && w_tid == step_tid {
+                    raw_store32(ts + 12, 0u32);
+                    ev_kind = DBG_HOST_WAIT_SIGNALED;
+                    ev_code = tsig;
+                    res = wr;
+                    break;
+                }
+                continue;
+            }
+            ll_th_clear_threads();
+            ev_kind = DBG_HOST_WAIT_SIGNALED;
+            ev_code = tsig;
+            res = wr;
+            break;
+        }
+        // WIFSTOPPED
+        let sig = (st >> 8u32) & 255u32;
+        let ptrace_ev = (st >> 16u32) & 65535u32;
+
+        // First stop after launch/attach: enable PTRACE_O_TRACECLONE on the leader!
+        if leader != 0u32 && raw_load32(ts + 16) == 0u32 && w_tid == leader {
+            let _ = ll_host_ptrace(LINUX_PTRACE_SETOPTIONS, u32_pair(leader, 0u32), 0u64, LINUX_PTRACE_O_TRACECLONE);
+            raw_store32(ts + 16, 1u32);
+        }
+
+        // Handle PTRACE_EVENT_CLONE: register spawned worker thread and resume parent immediately.
+        if sig == LINUX_SIGTRAP && ptrace_ev == LINUX_PTRACE_EVENT_CLONE {
+            raw_store64(msg_box, 0u64);
+            if ll_host_ptrace(LINUX_PTRACE_GETEVENTMSG, u32_pair(w_tid, 0u32), 0u64, msg_box) == 0u64 {
+                let child_tid = u32_low(raw_load64(msg_box));
+                if child_tid != 0u32 && ll_th_find(ts, child_tid) == 4294967295u32 {
+                    let _ = ll_th_upsert(ts, child_tid, LL_TH_STATE_RUNNING | LL_TH_FLAG_NEED_INIT);
+                }
+            }
+            if step_tid != 0u32 && w_tid == step_tid {
+                let _ = ll_host_ptrace(LINUX_PTRACE_SINGLESTEP, u32_pair(w_tid, 0u32), 0u64, 0u64);
+            } else {
+                let _ = ll_host_ptrace(LINUX_PTRACE_CONT, u32_pair(w_tid, 0u32), 0u64, 0u64);
+            }
+            continue;
+        }
+
+        // Suppress kernel initial SIGSTOP on newly cloned worker threads AND stale all-stop SIGSTOPs.
+        if sig == LINUX_SIGSTOP && leader != 0u32 && w_tid != leader {
+            let tidx = ll_th_find(ts, w_tid);
+            if tidx >= LL_MAX_THREADS {
+                // Child SIGSTOP arrived before parent's PTRACE_EVENT_CLONE: register & resume it!
+                let _ = ll_th_upsert(ts, w_tid, LL_TH_STATE_RUNNING);
+                let _ = ll_host_ptrace(LINUX_PTRACE_CONT, u32_pair(w_tid, 0u32), 0u64, 0u64);
+                continue;
+            }
+            let sl = ll_th_slot(ts, tidx);
+            let fl = raw_load32(sl + 4);
+            if (fl & LL_TH_FLAG_NEED_INIT) != 0u32 || (fl & LL_TH_FLAG_SENT_STOP) != 0u32 {
+                raw_store32(sl + 4, LL_TH_STATE_RUNNING);
+                let resume_req = if step_tid != 0u32 && w_tid == step_tid { LINUX_PTRACE_SINGLESTEP } else { LINUX_PTRACE_CONT };
+                let _ = ll_host_ptrace(resume_req, u32_pair(w_tid, 0u32), 0u64, 0u64);
+                continue;
+            }
+        }
+        if sig == LINUX_SIGSTOP && leader != 0u32 && w_tid == leader {
+            let lidx = ll_th_find(ts, leader);
+            if lidx < LL_MAX_THREADS {
+                let lsl = ll_th_slot(ts, lidx);
+                let lfl = raw_load32(lsl + 4);
+                if (lfl & LL_TH_FLAG_SENT_STOP) != 0u32 {
+                    raw_store32(lsl + 4, LL_TH_STATE_RUNNING);
+                    let resume_req = if step_tid != 0u32 && w_tid == step_tid { LINUX_PTRACE_SINGLESTEP } else { LINUX_PTRACE_CONT };
+                    let _ = ll_host_ptrace(resume_req, u32_pair(leader, 0u32), 0u64, 0u64);
+                    continue;
+                }
+            }
+        }
+
+        // Genuine stop event (SIGTRAP breakpoint/step or fault signal)!
+        if leader != 0u32 {
+            let sidx = ll_th_find(ts, w_tid);
+            let keep_sent = if sidx < LL_MAX_THREADS { raw_load32(ll_th_slot(ts, sidx) + 4) & LL_TH_FLAG_SENT_STOP } else { 0u32 };
+            let _ = ll_th_upsert(ts, w_tid, keep_sent | LL_TH_STATE_STOPPED_EV);
+            raw_store32(ts + 4, w_tid);
+            if step_tid == 0u32 {
+                ll_stop_sibling_threads(ts, leader, w_tid, page);
+            } else {
+                raw_store32(ts + 12, 0u32);
+                raw_store32(ts + 8, 1u32);
+            }
+        }
+        ev_kind = if sig == LINUX_SIGTRAP { DBG_HOST_WAIT_STOP_TRAP } else { DBG_HOST_WAIT_STOP_FAULT };
+        ev_code = sig;
+        res = wr;
+        break;
+    }
+
+    if res < 9223372036854775808u64 && ev_kind >= 1u32 && ev_kind <= 4u32 {
+        prove ev_kind >= 1u32 && ev_kind <= 4u32
         raw_store32(ev_slot, 0u32);
-        push_slot32(ev_slot, kind);
-        push_slot32(ev_slot, code);
+        push_slot32(ev_slot, ev_kind);
+        push_slot32(ev_slot, ev_code);
     }
     checked_release_scratch(page, 65536, 4096);
     res
@@ -347,25 +1167,43 @@ export fn ds_dbg_host_read_file(path: U64, output: U64, limit: U32) -> Bool {
 }
 
 // Non-blocking drain of captured child stdout (stream=1) or stderr (stream=2) into out_bytes.
+// Drains buffered capture memory first, then drains the live pipe fd.
 // Returns total bytes appended (0 if nothing currently available or EOF).
 export fn ds_dbg_host_drain_output(stream: U32, out_bytes: U64) -> U32 {
-    let cf = ll_host_child_fds();
-    let off = if stream == 1u32 { 0u64 } else if stream == 2u32 { 4u64 } else { return 0u32; };
-    let fd = raw_load32(cf + off);
-    if fd == 0u32 { return 0u32; }
+    if stream != 1u32 && stream != 2u32 { return 0u32; }
     let out_slot = borrowed_slot(out_bytes);
-    let page = checked_take_scratch(65536);
-    if page == 0 { return 0u32; }
+    let ts = ll_host_thread_state();
+    let buf_len_off = if stream == 1u32 { 20u64 } else { 24u64 };
+    let cap_buf = if stream == 1u32 { ll_host_child_out_buf() } else { ll_host_child_err_buf() };
     var total = 0u32;
+    let buffered = raw_load32(ts + buf_len_off);
+    if buffered > 0u32 && buffered <= LL_PIPE_CAP {
+        let take = if buffered < 32768u32 { buffered } else { 32768u32 };
+        stdlib_append_chunk(out_slot, cap_buf, take);
+        let rem = buffered - take;
+        if rem > 0u32 {
+            memmove(cap_buf, cap_buf + u32_pair(take, 0u32), u32_pair(rem, 0u32));
+        }
+        raw_store32(ts + buf_len_off, rem);
+        total = take;
+    }
+    let cf = ll_host_child_fds();
+    let off = if stream == 1u32 { 0u64 } else { 4u64 };
+    let fd = raw_load32(cf + off);
+    if fd == 0u32 || total >= 32768u32 { return total; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return total; }
     while total < 32768u32 {
-        let got = stdlib_linux_read(fd, page, 8192u64);
+        let want = 32768u32 - total;
+        let chunk = if want < 8192u32 { want } else { 8192u32 };
+        let got = stdlib_linux_read(fd, page, u32_pair(chunk, 0u32));
         if got == 0u64 {
             // EOF: close pipe read end
             stdlib_linux_close(fd);
             raw_store32(cf + off, 0u32);
             break;
         }
-        if got > 8192u64 {
+        if got > u32_pair(chunk, 0u32) {
             // EAGAIN (-11) or error: stop draining for now
             break;
         }
@@ -471,5 +1309,8 @@ proof "linux ptrace host wait event and constant invariants" {
     prove LINUX_PTRACE_PEEKDATA != LINUX_PTRACE_POKEDATA
     prove LINUX_PTRACE_GETREGS != LINUX_PTRACE_SETREGS
     prove LINUX_PTRACE_GETREGSET != LINUX_PTRACE_SETREGSET
-    prove LINUX_SIGTRAP == 5u32 && LINUX_SIGKILL == 9u64
+    prove LINUX_PTRACE_SETOPTIONS == 16896u64 && LINUX_PTRACE_GETEVENTMSG == 16897u64
+    prove LINUX_PTRACE_O_TRACECLONE == 8u64 && LINUX_PTRACE_EVENT_CLONE == 3u32
+    prove LINUX_SIGTRAP == 5u32 && LINUX_SIGKILL == 9u64 && LINUX_SIGSTOP == 19u32
+    prove LL_MAX_THREADS == 64u32 && LL_PIPE_CAP == 65536u32
 }

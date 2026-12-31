@@ -25,14 +25,18 @@
 ll_syscall ll_sys_ptrace, 101, 117
 ll_syscall ll_sys_wait4, 61, 260
 ll_syscall ll_sys_kill, 62, 129
+ll_syscall ll_sys_tgkill, 234, 131
 ll_syscall ll_sys_process_vm_readv, 310, 270
 ll_syscall ll_sys_pipe2, 293, 59
 ll_syscall ll_sys_fcntl, 72, 25
+ll_syscall ll_sys_ppoll, 271, 73
 
-/* ll_sys_fork_exec_traceme(path, argv, envp, fds_ptr) -> child_pid or -errno.
+/* ll_sys_fork_exec_traceme(path, argv, envp, fds_ptr, cwd_ptr) -> child_pid or -errno.
  * fds_ptr (optional, 0 to inherit): 4 x u32 = [out_rfd, out_wfd, err_rfd, err_wfd].
+ * cwd_ptr (optional, 0 to inherit): NUL-terminated working directory path.
  * Forks a child, redirects stdout/stderr to the pipe write ends (if provided),
- * executes PTRACE_TRACEME + execve atomically, and returns child PID to parent. */
+ * changes working directory (if cwd_ptr != 0), executes PTRACE_TRACEME + execve
+ * atomically, and returns child PID to parent. */
 .globl ll_sys_fork_exec_traceme
 ll_sys_fork_exec_traceme:
 #if defined(__x86_64__)
@@ -40,10 +44,12 @@ ll_sys_fork_exec_traceme:
     push %r12
     push %r13
     push %r14
+    push %r15
     mov %rdi, %rbx
     mov %rsi, %r12
     mov %rdx, %r13
     mov %rcx, %r14
+    mov %r8, %r15
     mov $57, %eax          /* SYS_fork */
     syscall
     test %rax, %rax
@@ -117,6 +123,15 @@ ll_sys_fork_exec_traceme:
     mov $72, %eax          /* SYS_fcntl */
     syscall
 .Lll_skip_redir:
+    /* Child: chdir(cwd_ptr) if cwd_ptr != 0 */
+    test %r15, %r15
+    jz .Lll_x64_skip_chdir
+    mov %r15, %rdi
+    mov $80, %eax          /* SYS_chdir */
+    syscall
+    test %rax, %rax
+    js .Lll_child_chdir_fail
+.Lll_x64_skip_chdir:
     /* Child: ptrace(PTRACE_TRACEME=0, 0, 0, 0) */
     xor %edi, %edi
     xor %esi, %esi
@@ -135,11 +150,16 @@ ll_sys_fork_exec_traceme:
     mov $127, %edi
     mov $60, %eax          /* SYS_exit */
     syscall
+.Lll_child_chdir_fail:
+    mov $125, %edi
+    mov $60, %eax          /* SYS_exit */
+    syscall
 .Lll_child_ptrace_fail:
     mov $126, %edi
     mov $60, %eax          /* SYS_exit */
     syscall
 .Lll_fork_parent:
+    pop %r15
     pop %r14
     pop %r13
     pop %r12
@@ -148,11 +168,12 @@ ll_sys_fork_exec_traceme:
 #elif defined(__aarch64__)
     stp x19, x20, [sp, #-48]!
     stp x21, x22, [sp, #16]
-    str x30, [sp, #32]
+    stp x23, x30, [sp, #32]
     mov x19, x0
     mov x20, x1
     mov x21, x2
     mov x22, x3
+    mov x23, x4
     mov x0, #17            /* SIGCHLD */
     mov x1, #0
     mov x2, #0
@@ -227,6 +248,12 @@ ll_sys_fork_exec_traceme:
     mov x8, #25            /* SYS_fcntl */
     svc #0
 .Lll_skip_redir:
+    cbz x23, .Lll_a64_skip_chdir
+    mov x0, x23
+    mov x8, #49            /* SYS_chdir */
+    svc #0
+    tbnz x0, #63, .Lll_child_chdir_fail
+.Lll_a64_skip_chdir:
     mov x0, #0             /* PTRACE_TRACEME */
     mov x1, #0
     mov x2, #0
@@ -242,12 +269,16 @@ ll_sys_fork_exec_traceme:
     mov x0, #127
     mov x8, #93            /* SYS_exit */
     svc #0
+.Lll_child_chdir_fail:
+    mov x0, #125
+    mov x8, #93            /* SYS_exit */
+    svc #0
 .Lll_child_ptrace_fail:
     mov x0, #126
     mov x8, #93            /* SYS_exit */
     svc #0
 .Lll_fork_parent:
-    ldr x30, [sp, #32]
+    ldp x23, x30, [sp, #32]
     ldp x21, x22, [sp, #16]
     ldp x19, x20, [sp], #48
     ret
@@ -257,11 +288,13 @@ ll_sys_fork_exec_traceme:
     sd s1, 8(sp)
     sd s2, 16(sp)
     sd s3, 24(sp)
-    sd ra, 32(sp)
+    sd s4, 32(sp)
+    sd ra, 40(sp)
     mv s0, a0
     mv s1, a1
     mv s2, a2
     mv s3, a3
+    mv s4, a4
     li a0, 17              /* SIGCHLD */
     li a1, 0
     li a2, 0
@@ -336,6 +369,12 @@ ll_sys_fork_exec_traceme:
     li a7, 25              /* SYS_fcntl */
     ecall
 .Lll_skip_redir:
+    beqz s4, .Lll_rv64_skip_chdir
+    mv a0, s4
+    li a7, 49              /* SYS_chdir */
+    ecall
+    bltz a0, .Lll_child_chdir_fail
+.Lll_rv64_skip_chdir:
     li a0, 0               /* PTRACE_TRACEME */
     li a1, 0
     li a2, 0
@@ -351,12 +390,17 @@ ll_sys_fork_exec_traceme:
     li a0, 127
     li a7, 93              /* SYS_exit */
     ecall
+.Lll_child_chdir_fail:
+    li a0, 125
+    li a7, 93              /* SYS_exit */
+    ecall
 .Lll_child_ptrace_fail:
     li a0, 126
     li a7, 93              /* SYS_exit */
     ecall
 .Lll_fork_parent:
-    ld ra, 32(sp)
+    ld ra, 40(sp)
+    ld s4, 32(sp)
     ld s3, 24(sp)
     ld s2, 16(sp)
     ld s1, 8(sp)
@@ -367,23 +411,39 @@ ll_sys_fork_exec_traceme:
 #error Unsupported dewbug Linux architecture
 #endif
 
-.globl ll_child_fds_ptr
-ll_child_fds_ptr:
+.macro ll_bss_ptr symbol, target
+.globl \symbol
+\symbol:
 #if defined(__x86_64__)
-    lea ll_child_fds(%rip), %rax
+    lea \target(%rip), %rax
     ret
 #elif defined(__aarch64__)
-    adrp x0, ll_child_fds
-    add x0, x0, :lo12:ll_child_fds
+    adrp x0, \target
+    add x0, x0, :lo12:\target
     ret
 #elif defined(__riscv) && __riscv_xlen == 64
-    la a0, ll_child_fds
+    la a0, \target
     ret
 #endif
+.endm
+
+ll_bss_ptr ll_child_fds_ptr, ll_child_fds
+ll_bss_ptr ll_thread_state_ptr, ll_thread_state
+ll_bss_ptr ll_child_out_buf_ptr, ll_child_out_buf
+ll_bss_ptr ll_child_err_buf_ptr, ll_child_err_buf
 
 .bss
 .balign 8
 ll_child_fds:
     .zero 16
+.balign 8
+ll_thread_state:
+    .zero 1088
+.balign 8
+ll_child_out_buf:
+    .zero 65536
+.balign 8
+ll_child_err_buf:
+    .zero 65536
 
 .section .note.GNU-stack,"",%progbits
