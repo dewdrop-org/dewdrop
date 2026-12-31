@@ -292,6 +292,59 @@ def _check_file_exists(rel: str) -> Path:
     return path
 
 
+def _check_issue261_recovery(compiler: Path) -> tuple[bool, str]:
+    rel = "fixtures/lean/issue261_recovery_diagnostics.lean"
+    _check_file_exists(rel)
+    cmd = [str(compiler), "--prove-only", "--prove-strict", rel]
+    res = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+    err = res.stderr
+    required_substrings = [
+        "lean(expr): unsupported expression",
+        "lean(type): unknown type constructor",
+        "lean(tactic): unsupported tactic",
+        "lean verdict: `t1`: proved",
+        "lean verdict: `bad_expr`: unsupported",
+        "lean verdict: `bad_type`: unsupported",
+        "lean verdict: `bad_tactic`: unsupported",
+        "lean verdict: `bad_refuted`: refuted",
+        "lean verdict: `t2`: proved",
+        "lean summary: 2 proved, 1 refuted, 3 unsupported",
+    ]
+    missing = [s for s in required_substrings if s not in err]
+    if res.returncode != 4 or "unsupported or invalid source" in err or missing:
+        return False, (
+            f"FAIL [issue261 recovery]: rc={res.returncode} (want 4), "
+            f"generic={'unsupported or invalid source' in err}, missing={missing}\n"
+            f"  stderr:\n{err.strip()}\n"
+        )
+    # Also verify non-prove-only mode emits a specific layer diagnostic (never generic) and fails closed.
+    res_build = subprocess.run(
+        [str(compiler), rel],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+    if (
+        res_build.returncode == 0
+        or "unsupported or invalid source" in res_build.stderr
+        or "lean(expr): unsupported expression" not in res_build.stderr
+    ):
+        return False, (
+            f"FAIL [issue261 build-mode diag]: rc={res_build.returncode} (want non-zero)\n"
+            f"  stderr:\n{res_build.stderr.strip()}\n"
+        )
+    return True, ""
+
+
 def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = False) -> int:
     t_start = time.monotonic()
     passed = 0
@@ -378,6 +431,14 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/cp7_neg_unsolved.lean"],
             expect_rc=4,
         )
+
+        ok_261, detail_261 = _check_issue261_recovery(compiler)
+        if ok_261:
+            passed += 1
+        else:
+            failed += 1
+            failures.append(detail_261)
+            sys.stderr.write(detail_261)
     else:
         # 1. Bundled stdlib/lean/ modules
         for rel in BUNDLED_STDLIB_LEAN:
@@ -503,6 +564,15 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             check(f"corpus {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=0)
             if run_rc is not None:
                 check(f"corpus-run {rel}", [dew_str, "run", *comp_args, rel], expect_rc=run_rc)
+
+        # 10. Issue #261: per-declaration recovery & specific layer diagnostics
+        ok_261, detail_261 = _check_issue261_recovery(compiler)
+        if ok_261:
+            passed += 1
+        else:
+            failed += 1
+            failures.append(detail_261)
+            sys.stderr.write(detail_261)
 
     elapsed = time.monotonic() - t_start
     mode = "corpus" if corpus_only else ("smoke" if smoke else "full")

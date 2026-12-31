@@ -1033,3 +1033,289 @@ fn lean_resolve_type(
     prove flags_depth <= 1u32
     lt_resolve_type_depth(pos, limit, module, flags_depth, out_info)
 }
+
+// ============================================================================
+// Lean-Specific Diagnostics & Per-Declaration Recovery Helpers
+// ============================================================================
+
+fn lean_pack_lr(layer: U32, reason: U32) -> U32 {
+    (layer & 65535u32) | ((reason & 65535u32) << 16u32)
+}
+
+fn lean_module_record_diag(module: Words, layer: U32, reason: U32, first: U32, stop: U32) -> Unit {
+    if !has_module_info(module) { return; }
+    let info = module_info(module);
+    if module[info + MOD_INFO_DIAG_CODE] != 0u32 { return; }
+    module[info + MOD_INFO_DIAG_CODE] = DIAG_LEAN_UNSUPPORTED;
+    module[info + MOD_INFO_DIAG_SPAN_END] = if stop > first { stop } else { first };
+    module[info + MOD_INFO_DIAG_DETAIL_BASE] = layer;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE + 1u32] = reason;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE + 2u32] = first;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE + 3u32] = if stop > first { stop } else { first };
+}
+
+fn lean_module_clear_diag(module: Words) -> Unit {
+    if !has_module_info(module) { return; }
+    let info = module_info(module);
+    module[info + MOD_INFO_DIAG_CODE] = 0u32;
+    module[info + MOD_INFO_DIAG_SPAN_END] = 0u32;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE] = 0u32;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE + 1u32] = 0u32;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE + 2u32] = 0u32;
+    module[info + MOD_INFO_DIAG_DETAIL_BASE + 3u32] = 0u32;
+}
+
+fn lean_module_push_recovery(
+    module: Words,
+    name_span: U64,
+    verdict_lr: U64,
+    meta_fstart: U64,
+    pos: U32
+) -> Unit {
+    let lbase = lean_base_of(module);
+    if lbase == 0u32 || module.length < LS_WORDS || lbase > module.length - LS_WORDS { return; }
+    let prev = module[lbase + LS_REC_HEAD];
+    let rel = module.length - lbase;
+    module.push(prev);
+    module.push(u32_low(name_span));
+    module.push(u32_high(name_span));
+    module.push(u32_low(verdict_lr));
+    module.push(u32_high(verdict_lr));
+    module.push(u32_low(meta_fstart));
+    module.push(u32_high(meta_fstart));
+    module.push(pos);
+    module[lbase + LS_REC_HEAD] = rel;
+}
+
+fn lean_fn_is_recovered_failed(module: Words, fn_row: U32) -> Bool {
+    let abs_meta = lean_find_fn_meta(module, fn_row);
+    if abs_meta == 0u32 || abs_meta + LFN_WORDS > module.length { return false; }
+    (module[abs_meta + LFN_OFF_ATTRS] & LATTR_LEAN_FAIL_MASK) != 0u32
+}
+
+fn lean_mark_fn_verdict(
+    module: Words,
+    fn_row: U32,
+    verdict: U32,
+    layer_reason: U32
+) -> Unit {
+    let lbase = lean_base_of(module);
+    if lbase == 0u32 || fn_row == 0u32 { return; }
+    let abs_meta = lean_find_fn_meta(module, fn_row);
+    if abs_meta == 0u32 || abs_meta + LFN_WORDS > module.length { return; }
+    let bit = if verdict == LVERDICT_PROVED { LATTR_LEAN_PROVED }
+        else if verdict == LVERDICT_REFUTED { LATTR_LEAN_REFUTED }
+        else if verdict == LVERDICT_UNDECIDED { LATTR_LEAN_UNDECIDED }
+        else { LATTR_LEAN_UNSUPPORTED };
+    module[abs_meta + LFN_OFF_ATTRS] = module[abs_meta + LFN_OFF_ATTRS] | bit;
+    if verdict != LVERDICT_PROVED {
+        let ns = module[fn_row + MOD_FN_NAME_START];
+        let ne = module[fn_row + MOD_FN_NAME_END];
+        let fstart = module[abs_meta + LFN_OFF_FILE_START];
+        let meta_rel = if abs_meta > lbase { abs_meta - lbase } else { 0u32 };
+        lean_module_push_recovery(
+            module,
+            u32_pair(ns, ne),
+            u32_pair(verdict, layer_reason),
+            u32_pair(meta_rel, fstart),
+            ns
+        );
+    }
+}
+
+fn lean_has_recovered_failures(module: Words) -> Bool {
+    let lbase = lean_base_of(module);
+    if lbase == 0u32 || module.length < LS_WORDS || lbase > module.length - LS_WORDS { return false; }
+    module[lbase + LS_REC_HEAD] != 0u32
+}
+
+local fn lt_rec_find_for_meta(module: Words, recs: Words, meta_rel: U32) -> U32 {
+    if meta_rel == 0u32 { return 0u32; }
+    let n = recs.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let r = recs[i];
+        if r + LREC_WORDS <= module.length && module[r + LREC_OFF_META_REL] == meta_rel {
+            return r;
+        }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+local fn lt_file_has_rec(module: Words, recs: Words, fstart: U32) -> Bool {
+    let n = recs.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let r = recs[i];
+        if r + LREC_WORDS <= module.length && module[r + LREC_OFF_FILE_START] == fstart {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+#locality("cold")
+fn lean_emit_recovery_verdicts(module: Words) -> U32 {
+    let lbase = lean_base_of(module);
+    if lbase == 0u32 || module.length < LS_WORDS || lbase > module.length - LS_WORDS { return 0u32; }
+    if module[lbase + LS_REC_HEAD] == 0u32 { return 0u32; }
+
+    // Collect all recovery records in source order (reversing LIFO `LS_REC_HEAD`)
+    let recs_rev: Array<U32> = [];
+    var rcur = module[lbase + LS_REC_HEAD];
+    var rsteps = 0u32;
+    while rcur != 0u32 && rsteps < 4096u32 {
+        invariant rsteps <= 4096u32
+        decreases 4096u32 - rsteps
+        let rabs = lbase + rcur;
+        if rabs + LREC_WORDS > module.length { break; }
+        recs_rev.push(rabs);
+        rcur = module[rabs + LREC_OFF_NEXT];
+        rsteps = rsteps + 1u32;
+    }
+    let recs: Array<U32> = [];
+    var ri = recs_rev.length;
+    while ri > 0u32 {
+        invariant ri <= recs_rev.length
+        decreases ri
+        ri = ri - 1u32;
+        recs.push(recs_rev[ri]);
+    }
+
+    // Collect all `LFN_*` records in source order (reversing LIFO `LS_FN_HEAD`)
+    let metas_rev: Array<U32> = [];
+    let total = module[lbase + LS_FN_COUNT];
+    var mcur = module[lbase + LS_FN_HEAD];
+    var mrem = total;
+    while mrem > 0u32 && mcur != 0u32 {
+        invariant mrem <= total
+        decreases mrem
+        let mabs = lbase + mcur;
+        if mabs + LFN_WORDS > module.length { break; }
+        metas_rev.push(mabs);
+        mcur = module[mabs + LFN_OFF_NEXT];
+        mrem = mrem - 1u32;
+    }
+
+    // Collect unattached Stage 1 recovery entries (`meta_rel == 0u32`) in source order
+    let orphan_recs: Array<U32> = [];
+    var oi = 0u32;
+    while oi < recs.length {
+        invariant oi <= recs.length
+        decreases recs.length - oi
+        let r = recs[oi];
+        if module[r + LREC_OFF_META_REL] == 0u32 {
+            orphan_recs.push(r);
+        }
+        oi = oi + 1u32;
+    }
+
+    var n_proved = 0u32;
+    var n_refuted = 0u32;
+    var n_unsupported = 0u32;
+    var o_idx = 0u32;
+
+    var mi = metas_rev.length;
+    while mi > 0u32 {
+        invariant mi <= metas_rev.length
+        decreases mi
+        mi = mi - 1u32;
+        let m = metas_rev[mi];
+        let fstart = module[m + LFN_OFF_FILE_START];
+        if !lt_file_has_rec(module, &recs, fstart) { continue; }
+        let lk = module[m + LFN_OFF_KIND];
+        let bm = module[m + LFN_OFF_BODY_MODE];
+        let frow = module[m + LFN_OFF_ROW];
+        let attrs = module[m + LFN_OFF_ATTRS];
+        let meta_rel = if m > lbase { m - lbase } else { 0u32 };
+        let rec = lt_rec_find_for_meta(module, &recs, meta_rel);
+        let is_routine = frow != 0u32 && bm != LBODY_STRUCT && bm != LBODY_INDUCTIVE &&
+            (lk == LDECL_THEOREM || lk == LDECL_DEF || lk == LDECL_ABBREV || lk == LDECL_AXIOM);
+        if !is_routine && rec == 0u32 && (attrs & LATTR_LEAN_FAIL_MASK) == 0u32 { continue; }
+
+        let decl_pos = if frow != 0u32 && frow + MOD_FN_STRIDE <= module.length {
+            module[frow + MOD_FN_NAME_START]
+        } else if rec != 0u32 {
+            module[rec + LREC_OFF_POS]
+        } else {
+            module[m + LFN_OFF_BODY_START]
+        };
+        // Interleave any Stage 1 orphan recovery records whose position precedes this declaration
+        while o_idx < orphan_recs.length {
+            let orec = orphan_recs[o_idx];
+            if module[orec + LREC_OFF_FILE_START] == fstart && module[orec + LREC_OFF_POS] <= decl_pos {
+                let ov = module[orec + LREC_OFF_VERDICT];
+                lean_report_verdict(
+                    module[orec + LREC_OFF_NAME_S],
+                    module[orec + LREC_OFF_NAME_E],
+                    ov,
+                    module[orec + LREC_OFF_LR]
+                );
+                if ov == LVERDICT_UNSUPPORTED { n_unsupported = n_unsupported + 1u32; }
+                else if ov == LVERDICT_PROVED { n_proved = n_proved + 1u32; }
+                else { n_refuted = n_refuted + 1u32; }
+                o_idx = o_idx + 1u32;
+            } else {
+                break;
+            }
+        }
+
+        let name_s = if frow != 0u32 && frow + MOD_FN_STRIDE <= module.length {
+            module[frow + MOD_FN_NAME_START]
+        } else if rec != 0u32 {
+            module[rec + LREC_OFF_NAME_S]
+        } else {
+            module[m + LFN_OFF_BODY_START]
+        };
+        let name_e = if frow != 0u32 && frow + MOD_FN_STRIDE <= module.length {
+            module[frow + MOD_FN_NAME_END]
+        } else if rec != 0u32 {
+            module[rec + LREC_OFF_NAME_E]
+        } else {
+            module[m + LFN_OFF_BODY_END]
+        };
+
+        if (attrs & LATTR_LEAN_UNSUPPORTED) != 0u32 || (rec != 0u32 && module[rec + LREC_OFF_VERDICT] == LVERDICT_UNSUPPORTED) {
+            let lr = if rec != 0u32 { module[rec + LREC_OFF_LR] } else { lean_pack_lr(LEAN_LAYER_EXPR, LEAN_REASON_UNSUPPORTED_EXPR) };
+            lean_report_verdict(name_s, name_e, LVERDICT_UNSUPPORTED, lr);
+            n_unsupported = n_unsupported + 1u32;
+        } else if (attrs & LATTR_LEAN_REFUTED) != 0u32 || (rec != 0u32 && module[rec + LREC_OFF_VERDICT] == LVERDICT_REFUTED) {
+            lean_report_verdict(name_s, name_e, LVERDICT_REFUTED, 0u32);
+            n_refuted = n_refuted + 1u32;
+        } else if (attrs & LATTR_LEAN_UNDECIDED) != 0u32 || (rec != 0u32 && module[rec + LREC_OFF_VERDICT] == LVERDICT_UNDECIDED) {
+            lean_report_verdict(name_s, name_e, LVERDICT_UNDECIDED, 0u32);
+            n_refuted = n_refuted + 1u32;
+        } else if (attrs & (LATTR_CIC_VERIFIED | LATTR_CIC_TYPE_DEF | LATTR_LEAN_PROVED)) != 0u32 ||
+            (frow != 0u32 && module[frow + MOD_FN_BODY_STORE] != 0u32) {
+            lean_report_verdict(name_s, name_e, LVERDICT_PROVED, 0u32);
+            n_proved = n_proved + 1u32;
+        }
+    }
+
+    // Emit any remaining Stage 1 orphan recovery records
+    while o_idx < orphan_recs.length {
+        invariant o_idx <= orphan_recs.length
+        decreases orphan_recs.length - o_idx
+        let orec = orphan_recs[o_idx];
+        let ov = module[orec + LREC_OFF_VERDICT];
+        lean_report_verdict(
+            module[orec + LREC_OFF_NAME_S],
+            module[orec + LREC_OFF_NAME_E],
+            ov,
+            module[orec + LREC_OFF_LR]
+        );
+        if ov == LVERDICT_UNSUPPORTED { n_unsupported = n_unsupported + 1u32; }
+        else if ov == LVERDICT_PROVED { n_proved = n_proved + 1u32; }
+        else { n_refuted = n_refuted + 1u32; }
+        o_idx = o_idx + 1u32;
+    }
+
+    lean_report_summary(n_proved, n_refuted, n_unsupported);
+    1u32
+}
