@@ -146,12 +146,12 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/issue255_neg_pipe_left.lean", 4),
     ("fixtures/lean/issue256_neg_hkt.lean", 4),
     ("fixtures/lean/issue256_neg_hkt_arity.lean", 4),
-    ("fixtures/lean/issue258_neg_bad_type.lean", 1),
-    ("fixtures/lean/issue258_neg_mixed_elems.lean", 1),
+    ("fixtures/lean/issue258_neg_bad_type.lean", 4),
+    ("fixtures/lean/issue258_neg_mixed_elems.lean", 4),
     ("fixtures/lean/issue259_neg_dup_same_ns.lean", 1),
     ("fixtures/lean/issue259_neg_dup_reopen.lean", 1),
     ("fixtures/lean/issue259_neg_dup_dotted.lean", 1),
-    ("fixtures/lean/issue260_neg_string_return_mismatch.lean", 1),
+    ("fixtures/lean/issue260_neg_string_return_mismatch.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
