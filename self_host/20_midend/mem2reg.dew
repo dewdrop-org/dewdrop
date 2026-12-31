@@ -6227,7 +6227,81 @@ fn dew_local_ref_target(tape: &InstructionTape, arg_val: U32, stop: U32, is_wide
     u32_pair(obj, total_off)
 }
 
-local fn dew_fold_arg_may_touch(
+local recursive fn dew_type_may_contain_ref(module: Words, ty: U32, fuel: U32) -> Bool {
+    decreases fuel
+    if fuel == 0u32 { return true; }
+    let eff = repr_type(module, ty);
+    if integer_type(eff) || float_type(eff) || eff == TY_BOOL || eff == TY_UNIT || eff == TY_VOID || vector_type(eff) || fixed_bytes(eff) {
+        return false;
+    }
+    if array_reference(eff) || owned_array(eff) || nominal_ref(eff) || eff == TY_STR_VIEW {
+        return true;
+    }
+    if inline_array_type(eff) {
+        return dew_type_may_contain_ref(module, inline_array_elem(module, eff), fuel - 1u32);
+    }
+    if tuple_type(eff) {
+        let count = tuple_count(module, eff);
+        var i = 0u32;
+        while i < count {
+            invariant i <= count
+            decreases count - i
+            if dew_type_may_contain_ref(module, tuple_element(module, eff, i), fuel - 1u32) {
+                return true;
+            }
+            i = i + 1u32;
+        }
+        return false;
+    }
+    if nominal_type(eff) && eff >= TY_NOMINAL_BASE {
+        let shape = eff - TY_NOMINAL_BASE;
+        if shape + MOD_FN_STRIDE > module.length { return true; }
+        let kind = module[shape + MOD_FN_KIND];
+        if kind == MOD_KIND_STRUCT {
+            let count = module[shape + 2u32];
+            let fields = module[shape + 8u32];
+            var i = 0u32;
+            while i < count {
+                invariant i <= count
+                decreases count - i
+                let f = fields + i * 4u32;
+                if f + 2u32 >= module.length { return true; }
+                if dew_type_may_contain_ref(module, module[f + 2u32], fuel - 1u32) {
+                    return true;
+                }
+                i = i + 1u32;
+            }
+            return false;
+        }
+        if kind == MOD_KIND_ENUM {
+            var variant = module[shape + 8u32];
+            var rem = module[shape + 2u32];
+            while rem != 0u32 {
+                decreases rem
+                if variant + 6u32 > module.length { return true; }
+                let fcount = module[variant + VARIANT_FIELD_COUNT];
+                var fi = 0u32;
+                while fi < fcount {
+                    invariant fi <= fcount
+                    decreases fcount - fi
+                    let foff = variant + 6u32 + fi * 4u32 + 2u32;
+                    if foff >= module.length { return true; }
+                    if dew_type_may_contain_ref(module, module[foff], fuel - 1u32) {
+                        return true;
+                    }
+                    fi = fi + 1u32;
+                }
+                variant = module[variant + 4u32];
+                rem = rem - 1u32;
+            }
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+fn dew_fold_arg_may_touch(
     module: Words,
     tape: &InstructionTape,
     arg_node: U32,
@@ -6238,17 +6312,21 @@ local fn dew_fold_arg_may_touch(
     var cur = nso_unalias_it(tape, arg_node);
     if cur < TAPE_FIRST_NODE || cur >= n_nodes { return false; }
     var has_ref_ty = false;
+    var saw_obj_load = false;
     var steps = 0u32;
     while steps < 8u32 {
         invariant steps <= 8u32
         decreases 8u32 - steps
         if cur == target_c { return true; }
         let cty = repr_type(module, (&tape.items[cur]).item_type.raw());
-        if array_reference(cty) || owned_array(cty) || nominal_type(cty) {
+        if array_reference(cty) || owned_array(cty) || nominal_type(cty) || tuple_type(cty) {
             has_ref_ty = true;
         }
         let op = (&tape.items[cur]).kind.raw();
-        if op == OP_OBJECT_LOAD || op == OP_REBRAND {
+        if op == OP_OBJECT_LOAD {
+            saw_obj_load = true;
+            cur = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+        } else if op == OP_REBRAND {
             cur = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
         } else if op == OP_RUNTIME_CALL {
             let svc = (&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK;
@@ -6280,17 +6358,23 @@ local fn dew_fold_arg_may_touch(
     }
     if cur == target_c || steps == 8u32 { return true; }
     let rty = repr_type(module, (&tape.items[cur]).item_type.raw());
-    if array_reference(rty) || owned_array(rty) || nominal_type(rty) {
+    if array_reference(rty) || owned_array(rty) || nominal_type(rty) || tuple_type(rty) {
         has_ref_ty = true;
     }
     if !has_ref_ty { return false; }
     let rop = (&tape.items[cur]).kind.raw();
-    let cur_is_local = rop == OP_OBJECT_ALLOC ||
-        (rop == OP_RUNTIME_CALL && (
-            ((&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW ||
-            ((&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8
-        ));
-    if cur_is_local { return false; }
+    if rop == OP_OBJECT_ALLOC {
+        // A distinct local struct/aggregate can only alias `target_c` if its type can hold
+        // a reference or handle (e.g., `&Array<T>`, `Array<T>`, `&Struct`); scalar-only
+        // local structs (and fields loaded from them) cannot reach `target_c`.
+        return dew_type_may_contain_ref(module, rty, 16u32);
+    }
+    if saw_obj_load { return true; }
+    let cur_is_fresh_arr = rop == OP_RUNTIME_CALL && (
+        ((&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW ||
+        ((&tape.items[cur]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8
+    );
+    if cur_is_fresh_arr { return false; }
     if target_is_local && rop == OP_PARAM { return false; }
     true
 }
@@ -8388,6 +8472,13 @@ local fn dew_fuse_const_branch_once(tape: &InstructionTape, result_in: NodeId, s
     let unpack_slot = &unpack_slot_buf;
     let disp_cond_buf: Array<U32> = []; // 1 if node is a dispatch compare/branch
     let disp_cond = &disp_cond_buf;
+    let arm_uses_phi_buf: Array<U32> = [];
+    let arm_uses_phi = &arm_uses_phi_buf;
+    let arm_uses_unpack_buf: Array<U32> = [];
+    let arm_uses_unpack = &arm_uses_unpack_buf;
+    let arm_edge_cnt: Array<U32> = [];
+    let arm_first_edge: Array<U32> = [];
+    let need_ztys: Array<U32> = [];
 
     var cand_b = TAPE_FIRST_NODE;
     while cand_b < n_nodes {
@@ -8660,10 +8751,8 @@ local fn dew_fuse_const_branch_once(tape: &InstructionTape, result_in: NodeId, s
             continue;
         }
 
-        let arm_uses_phi_buf: Array<U32> = [];
-        let arm_uses_phi = &arm_uses_phi_buf;
-        let arm_uses_unpack_buf: Array<U32> = [];
-        let arm_uses_unpack = &arm_uses_unpack_buf;
+        let _ = reset_words(arm_uses_phi, 0u32);
+        let _ = reset_words(arm_uses_unpack, 0u32);
         append_zero_words(arm_uses_phi, arm_blks.length * DEW_FUSE_MAX_PHIS);
         append_zero_words(arm_uses_unpack, arm_blks.length * DEW_FUSE_MAX_UNPACKS);
 
@@ -8761,8 +8850,8 @@ local fn dew_fuse_const_branch_once(tape: &InstructionTape, result_in: NodeId, s
         }
 
         // Check dead-arm zero-const compatibility (for unreachable arms that still reference a B-PHI).
-        let arm_edge_cnt: Array<U32> = [];
-        let arm_first_edge: Array<U32> = [];
+        let _ = reset_words(&arm_edge_cnt, 0u32);
+        let _ = reset_words(&arm_first_edge, 0u32);
         append_zero_words(&arm_edge_cnt, n_arms);
         append_zero_words(&arm_first_edge, n_arms);
         ei = 0u32;
@@ -8774,7 +8863,7 @@ local fn dew_fuse_const_branch_once(tape: &InstructionTape, result_in: NodeId, s
             arm_edge_cnt[ta] = arm_edge_cnt[ta] + 1u32;
             ei = ei + 1u32;
         }
-        let need_ztys: Array<U32> = [];
+        let _ = reset_words(&need_ztys, 0u32);
         ai = 0u32;
         while ai < n_arms && b_ok {
             invariant ai <= n_arms
