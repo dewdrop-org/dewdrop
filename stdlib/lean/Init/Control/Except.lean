@@ -1,4 +1,29 @@
--- Lean 4 `Init.Control.Except` — `Except ε α` error monad & bind laws.
+-- Lean 4 `Init.Control.Except` — `Except ε α` / `ExceptT ε m α` error monad & bind laws.
+
+inductive Except (ε : Type) (α : Type) where
+  | error : ε → Except ε α
+  | ok : α → Except ε α
+
+def Except.pure {ε α : Type} (a : α) : Except ε α :=
+  Except.ok a
+
+def Except.bind {ε α β : Type} (ma : Except ε α) (f : α → Except ε β) : Except ε β :=
+  match ma with
+  | Except.error e => Except.error e
+  | Except.ok a => f a
+
+def Except.map {ε α β : Type} (f : α → β) (ma : Except ε α) : Except ε β :=
+  match ma with
+  | Except.error e => Except.error e
+  | Except.ok a => Except.ok (f a)
+
+def ExceptT (ε : Type) (m : Type → Type) (α : Type) : Type := m (Except ε α)
+
+theorem Except.bind_ok {ε α β : Type} (a : α) (f : α → Except ε β) :
+    Except.bind (@Except.ok ε α a) f = f a := rfl
+
+theorem Except.bind_error {ε α β : Type} (e : ε) (f : α → Except ε β) :
+    Except.bind (@Except.error ε α e) f = @Except.error ε β e := rfl
 
 inductive CtrlExcept (ε : Type) (α : Type) where
   | error : ε → CtrlExcept ε α

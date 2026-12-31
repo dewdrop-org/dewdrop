@@ -1,4 +1,27 @@
--- Lean 4 `Init.Control.State` — `StateM σ α` pure state monad & get/set/bind laws.
+-- Lean 4 `Init.Control.State` — `StateT σ m α` / `StateM σ α` state monad & laws.
+
+def StateT (σ : Type) (m : Type → Type) (α : Type) : Type := σ → m (Prod α σ)
+
+def StateM (σ α : Type) : Type := σ → Prod α σ
+
+def StateM.pure {σ α : Type} (a : α) : StateM σ α :=
+  fun s => Prod.mk a s
+
+def StateM.bind {σ α β : Type} (ma : StateM σ α) (f : α → StateM σ β) : StateM σ β :=
+  fun s => match ma s with
+    | Prod.mk a s1 => f a s1
+
+def StateM.get {σ : Type} : StateM σ σ :=
+  fun s => Prod.mk s s
+
+def StateM.set {σ : Type} (s1 : σ) : StateM σ Unit :=
+  fun _ => Prod.mk Unit.unit s1
+
+def StateM.run {σ α : Type} (ma : StateM σ α) (s : σ) : Prod α σ :=
+  ma s
+
+theorem StateM.pure_bind {σ α β : Type} (a : α) (f : α → StateM σ β) (s : σ) :
+    StateM.bind (@StateM.pure σ α a) f s = f a s := rfl
 
 def CtrlStateM (σ α : Type) : Type := σ → Prod α σ
 

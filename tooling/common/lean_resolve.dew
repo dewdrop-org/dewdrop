@@ -163,6 +163,14 @@ pub fn lean_module_to_rel_path(mod_name: &Array<U8>, out_rel: &Array<U8>) -> Boo
     true
 }
 
+pub fn lean_module_to_olean_rel_path(mod_name: &Array<U8>, out_rel: &Array<U8>) -> Bool {
+    if !lean_module_to_rel_path(mod_name, out_rel) { return false; }
+    if out_rel.length < 5u32 { return false; }
+    let _ = out_rel.truncate(out_rel.length - 5u32);
+    lr_append_str(out_rel, ".olean");
+    true
+}
+
 // ============================================================================
 // Leading `import Module.Path` scanner (skips `--` and nested `/- ... -/`)
 // ============================================================================
@@ -374,6 +382,23 @@ local fn lr_try_in_dir(dir: &Array<U8>, rel_path: &Array<U8>, out_path: &Array<U
     false
 }
 
+local fn lr_try_olean_in_dir(dir: &Array<U8>, rel_path: &Array<U8>, out_path: &Array<U8>) -> Bool {
+    let dlen = dir.length;
+    let rlen = rel_path.length;
+    if dlen == 0u32 || rlen == 0u32 { return false; }
+    prove dlen > 0u32 && rlen > 0u32
+    let joined: Array<U8> = [];
+    let _ = Path::join(dir, rel_path, &joined);
+    let norm: Array<U8> = [];
+    let _ = Path::normalize(&joined, &norm);
+    if lr_is_regular_file(&norm) && lean_olean_is_upstream(&norm) {
+        bytes_buf_clear(out_path);
+        lr_append_slice(out_path, &norm, 0u32, norm.length);
+        return true;
+    }
+    false
+}
+
 local fn lr_resolve_module_path(
     importer_path: &Array<U8>,
     mod_name: &Array<U8>,
@@ -384,15 +409,31 @@ local fn lr_resolve_module_path(
     let rel: Array<U8> = [];
     if !lean_module_to_rel_path(mod_name, &rel) { return false; }
 
-    // 1. Directory of the importing file
+    // 1. Directory of the importing file (and up to 4 parent directories for project-local imports)
     if importer_path.length > 0u32 {
         let cur_dir: Array<U8> = [];
         let _ = Path::dirname(importer_path, &cur_dir);
         if cur_dir.length == 0u32 { cur_dir.push(b'.'); }
         if lr_try_in_dir(&cur_dir, &rel, out_path) { return true; }
+        let parent_dir: Array<U8> = [];
+        var up = 0u32;
+        while up < 4u32 {
+            invariant up <= 4u32
+            decreases 4u32 - up
+            bytes_buf_clear(&parent_dir);
+            let _ = Path::dirname(&cur_dir, &parent_dir);
+            if parent_dir.length == 0u32 ||
+                lr_slice_eq(&parent_dir, 0u32, parent_dir.length, &cur_dir, 0u32, cur_dir.length) {
+                break;
+            }
+            if lr_try_in_dir(&parent_dir, &rel, out_path) { return true; }
+            bytes_buf_clear(&cur_dir);
+            lr_append_slice(&cur_dir, &parent_dir, 0u32, parent_dir.length);
+            up = up + 1u32;
+        }
     }
 
-    // 2. Each NUL-separated path in `search_paths`
+    // 2. Each NUL-separated path in `search_paths` (`.lean` sources first)
     let sp_len = search_paths.length;
     let dir: Array<U8> = [];
     var p = 0u32;
@@ -414,6 +455,34 @@ local fn lr_resolve_module_path(
         let std_dir: Array<U8> = [];
         let _ = Path::join_str(repo_root, "stdlib/lean", &std_dir);
         if lr_try_in_dir(&std_dir, &rel, out_path) { return true; }
+    }
+
+    // 4. Upstream Lean 4 `.olean` fallback across importer dir and `search_paths`
+    //    (including `LEAN_PATH`, `--lean-path`, and `.lake/build/lib/lean/`).
+    let orel: Array<U8> = [];
+    if lean_module_to_olean_rel_path(mod_name, &orel) {
+        if importer_path.length > 0u32 {
+            let cur_dir2: Array<U8> = [];
+            let _ = Path::dirname(importer_path, &cur_dir2);
+            if cur_dir2.length == 0u32 { cur_dir2.push(b'.'); }
+            if lr_try_olean_in_dir(&cur_dir2, &orel, out_path) { return true; }
+        }
+        p = 0u32;
+        while p < sp_len {
+            invariant p <= sp_len
+            decreases sp_len - p
+            let seg_end = lr_find_nul(search_paths, p);
+            if seg_end > p {
+                bytes_buf_clear(&dir);
+                lr_append_slice(&dir, search_paths, p, seg_end - p);
+                if lr_try_olean_in_dir(&dir, &orel, out_path) { return true; }
+                let lib_sub: Array<U8> = [];
+                let _ = Path::join_str(&dir, ".lake/build/lib/lean", &lib_sub);
+                if lr_try_olean_in_dir(&lib_sub, &orel, out_path) { return true; }
+            }
+            if seg_end >= sp_len || seg_end < p { break; }
+            p = seg_end + 1u32;
+        }
     }
 
     false
@@ -471,6 +540,31 @@ local fn lr_graph_intern(g: &LeanResolveGraph, raw_path: &Array<U8>) -> U32 {
     count
 }
 
+local fn lr_path_is_under_stdlib_lean(path: &Array<U8>) -> Bool {
+    let n = path.length;
+    if n < 12u32 { return false; }
+    let lim = n - 11u32;
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        if lr_slice_eq_str(path, i, 12u32, "stdlib/lean/") ||
+            lr_slice_eq_str(path, i, 12u32, "stdlib\\lean\\") {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn lr_src_has_prelude_kw(src: &Array<U8>) -> Bool {
+    let p = lr_skip_ws_and_comments(src, 0u32);
+    let n = src.length;
+    if p >= n || n - p < 7u32 { return false; }
+    if !lr_slice_eq_str(src, p, 7u32, "prelude") { return false; }
+    p + 7u32 >= n || lr_is_space(src[p + 7u32])
+}
+
 local fn lr_graph_load_node(
     g: &LeanResolveGraph,
     node: U32,
@@ -481,16 +575,38 @@ local fn lr_graph_load_node(
     let cur_path: Array<U8> = [];
     lr_append_slice(&cur_path, &g.path_pool, g.node_off[node], g.node_len[node]);
 
-    let src: Array<U8> = [];
-    if !Files::read_path(&cur_path, &src, LEAN_MAX_FILE_BYTES) {
-        lr_append_str(err_out, "lean import resolver: failed to read file '");
-        lr_append_slice(err_out, &cur_path, 0u32, cur_path.length);
-        lr_append_str(err_out, "'\n");
-        return LEAN_RESOLVE_ERR_MISSING;
+    let mods: Array<U8> = [];
+    let is_olean = lean_olean_is_path(&cur_path);
+    var src_has_prelude = false;
+    var explicit_imports = 0u32;
+    if is_olean {
+        if !lean_olean_read_imports(&cur_path, &mods) {
+            lr_append_str(err_out, "lean import resolver: failed to decode .olean file '");
+            lr_append_slice(err_out, &cur_path, 0u32, cur_path.length);
+            lr_append_str(err_out, "'\n");
+            return LEAN_RESOLVE_ERR_MISSING;
+        }
+    } else {
+        let src: Array<U8> = [];
+        if !Files::read_path(&cur_path, &src, LEAN_MAX_FILE_BYTES) {
+            lr_append_str(err_out, "lean import resolver: failed to read file '");
+            lr_append_slice(err_out, &cur_path, 0u32, cur_path.length);
+            lr_append_str(err_out, "'\n");
+            return LEAN_RESOLVE_ERR_MISSING;
+        }
+        src_has_prelude = lr_src_has_prelude_kw(&src);
+        explicit_imports = lean_scan_file_imports(&src, &mods);
     }
 
-    let mods: Array<U8> = [];
-    let _ = lean_scan_file_imports(&src, &mods);
+    // For non-stdlib Lean files that contain `import` statements and do not opt out via
+    // `prelude`, ensure core `Init.Control.*` prelude modules (ReaderT/StateT/Except/Monad)
+    // are included in the resolved environment when bundled `stdlib/lean/` is available.
+    if !is_olean && explicit_imports > 0u32 && !src_has_prelude && !lr_path_is_under_stdlib_lean(&cur_path) {
+        lr_append_str(&mods, "Init.Control.Monad"); mods.push(0u8);
+        lr_append_str(&mods, "Init.Control.Except"); mods.push(0u8);
+        lr_append_str(&mods, "Init.Control.State"); mods.push(0u8);
+        lr_append_str(&mods, "Init.Control.Reader"); mods.push(0u8);
+    }
 
     let edge_start = g.edges.length;
     var edge_count = 0u32;
@@ -838,6 +954,9 @@ pub fn lean_discover_lake_paths(entry_file: &Array<U8>, out_paths: &Array<U8>) -
             let default_src: Array<U8> = [];
             lr_append_str(&default_src, "src");
             lr_push_joined_dir(&norm_root, &default_src, out_paths);
+            let lake_lib: Array<U8> = [];
+            lr_append_str(&lake_lib, ".lake/build/lib/lean");
+            lr_push_joined_dir(&norm_root, &lake_lib, out_paths);
             return true;
         }
         bytes_buf_clear(&parent_dir);
@@ -1324,4 +1443,59 @@ pub fn lean_resolve_imports_many(
         p = seg_end + 1u32;
     }
     LEAN_RESOLVE_OK
+}
+
+// Materialize any `.olean` entries in NUL-separated `resolved_files` into extracted
+// `.lean` interface files inside `pp_dir` (creating `pp_dir` lazily on first `.olean`).
+pub fn lean_materialize_olean_stubs(
+    resolved_files: &Array<U8>,
+    pp_dir: &Array<U8>,
+    out_files: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_files);
+    let rlen = resolved_files.length;
+    let item: Array<U8> = [];
+    let stub_src: Array<U8> = [];
+    let stub_name: Array<U8> = [];
+    let stub_path: Array<U8> = [];
+    var stub_idx = 0u32;
+    var p = 0u32;
+    while p < rlen {
+        invariant p <= rlen
+        decreases rlen - p
+        let seg_end = lr_find_nul(resolved_files, p);
+        if seg_end > p {
+            bytes_buf_clear(&item);
+            lr_append_slice(&item, resolved_files, p, seg_end - p);
+            if lean_olean_is_path(&item) {
+                if pp_dir.length == 0u32 {
+                    if !cli_make_temp_dir("dew-olean-", pp_dir) {
+                        return false;
+                    }
+                }
+                bytes_buf_clear(&stub_src);
+                if !lean_olean_extract_module(&item, &stub_src) {
+                    return false;
+                }
+                bytes_buf_clear(&stub_name);
+                lr_append_str(&stub_name, "olean_mod_");
+                let _ = append_u64_decimal(&stub_name, u32_pair(stub_idx, 0u32));
+                lr_append_str(&stub_name, ".lean");
+                stub_idx = stub_idx + 1u32;
+                bytes_buf_clear(&stub_path);
+                let _ = Path::join(pp_dir, &stub_name, &stub_path);
+                if !Files::write_path(&stub_path, &stub_src) {
+                    return false;
+                }
+                lr_append_slice(out_files, &stub_path, 0u32, stub_path.length);
+                out_files.push(0u8);
+            } else {
+                lr_append_slice(out_files, &item, 0u32, item.length);
+                out_files.push(0u8);
+            }
+        }
+        if seg_end >= rlen || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+    true
 }

@@ -1,0 +1,1597 @@
+// Freestanding Lean 4 `import` resolver for direct `dewdrop-dew` invocations.
+//
+// Zero-overhead guarantee:
+//   - Non-Lean inputs (Dew/C/Rust/Zig/K1): exits after checking language bits (0 allocations, 0 syscalls).
+//   - Non-importing Lean inputs: scans only the leading 4 KiB header and exits immediately without
+//     reading `LEAN_PATH`, scanning directories, or modifying the source table.
+//   - Importing Lean inputs: resolves transitive `.lean` (and `.olean` fallback) imports across
+//     importer dir + ancestors, `LEAN_PATH`, and bundled `stdlib/lean/`, then reorders the source
+//     table into dependency-first topological order before `compile_module` starts.
+
+const LI_ARENA_BYTES: U64 = 262144
+const LI_OFF_LEAN_PATH: U64 = 0        // 8192 bytes
+const LI_OFF_ARGV0: U64 = 8192         // 4096 bytes
+const LI_OFF_STDLIB: U64 = 12288       // 4096 bytes
+const LI_OFF_CAND: U64 = 16384         // 4096 bytes
+const LI_OFF_NORM: U64 = 20480         // 4096 bytes
+const LI_OFF_SCAN: U64 = 24576         // 4096 bytes
+const LI_OFF_MODS: U64 = 28672         // 8192 bytes
+const LI_OFF_NODES: U64 = 36864        // 512 * 32 = 16384 bytes
+const LI_OFF_EDGES: U64 = 53248        // 4096 * 4 = 16384 bytes
+const LI_OFF_STACK: U64 = 69632        // 512 * 8 = 4096 bytes
+const LI_OFF_ORDER: U64 = 73728        // 512 * 4 = 2048 bytes
+const LI_OFF_META: U64 = 75776         // 16 * 4 = 64 bytes (counters & lengths)
+const LI_OFF_POOL: U64 = 76800         // 185344 bytes normalized path pool
+const LI_POOL_CAP: U32 = 184320
+const LI_MAX_NODES: U32 = 512
+const LI_MAX_EDGES: U32 = 4096
+
+// Meta word slots inside LI_OFF_META (each 4 bytes):
+const LI_M_LP_LEN: U64 = 0
+const LI_M_STD_LEN: U64 = 4
+const LI_M_NODE_CNT: U64 = 8
+const LI_M_EDGE_CNT: U64 = 12
+const LI_M_POOL_LEN: U64 = 16
+const LI_M_ORDER_CNT: U64 = 20
+const LI_M_ORIG_CNT: U64 = 24
+const LI_M_OS: U64 = 28
+
+// Node record (32 bytes each):
+//   +0  U64 file (OS fd/handle, or synth_off when synth_olean)
+//   +8  U32 size
+//   +12 U32 flags (bit0=is_lean, bit1=is_synth_olean, bit2=is_orig, bits3..4=color, bits16..31=tagged_mod)
+//   +16 U32 path_off (in path_pool)
+//   +20 U32 path_len
+//   +24 U32 edge_start
+//   +28 U32 edge_count
+const LI_NF_LEAN: U32 = 1
+const LI_NF_SYNTH: U32 = 2
+const LI_NF_ORIG: U32 = 4
+const LI_NF_COLOR_SHIFT: U32 = 3
+const LI_NF_COLOR_MASK: U32 = 24
+
+fn li_is_space(b: U32) -> Bool {
+    b == 32u32 || b == 9u32 || b == 13u32 || b == 10u32
+}
+
+fn li_is_hspace(b: U32) -> Bool {
+    b == 32u32 || b == 9u32
+}
+
+fn li_is_ident_start(b: U32) -> Bool {
+    (b >= 65u32 && b <= 90u32) || (b >= 97u32 && b <= 122u32) || b == 95u32 || b >= 128u32
+}
+
+fn li_is_ident_cont(b: U32) -> Bool {
+    (b >= 65u32 && b <= 90u32) || (b >= 97u32 && b <= 122u32) ||
+        (b >= 48u32 && b <= 57u32) || b == 95u32 || b == 39u32 || b >= 128u32
+}
+
+fn li_mem_eq(a: Address, b: Address, len: U32) -> Bool {
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        if raw_load8(a + u32_pair(i, 0u32)) != raw_load8(b + u32_pair(i, 0u32)) {
+            return false;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn li_eq_kw6(buf: Address, len: U32, c0: U32, c1: U32, c2: U32, c3: U32) -> Bool {
+    if len != 4u32 { return false; }
+    raw_load8(buf) == c0 && raw_load8(buf + 1u64) == c1 &&
+        raw_load8(buf + 2u64) == c2 && raw_load8(buf + 3u64) == c3
+}
+
+fn li_is_kw_import(buf: Address, len: U32) -> Bool {
+    len == 6u32 && raw_load8(buf) == 105u32 && raw_load8(buf + 1u64) == 109u32 &&
+        raw_load8(buf + 2u64) == 112u32 && raw_load8(buf + 3u64) == 111u32 &&
+        raw_load8(buf + 4u64) == 114u32 && raw_load8(buf + 5u64) == 116u32
+}
+
+fn li_is_kw_prelude(buf: Address, len: U32) -> Bool {
+    len == 7u32 && raw_load8(buf) == 112u32 && raw_load8(buf + 1u64) == 114u32 &&
+        raw_load8(buf + 2u64) == 101u32 && raw_load8(buf + 3u64) == 108u32 &&
+        raw_load8(buf + 4u64) == 117u32 && raw_load8(buf + 5u64) == 100u32 &&
+        raw_load8(buf + 6u64) == 101u32
+}
+
+fn li_is_kw_header_mod(buf: Address, len: U32) -> Bool {
+    if li_is_kw_prelude(buf, len) { return true; }
+    if len == 6u32 && raw_load8(buf) == 109u32 && raw_load8(buf + 1u64) == 111u32 &&
+        raw_load8(buf + 2u64) == 100u32 && raw_load8(buf + 3u64) == 117u32 &&
+        raw_load8(buf + 4u64) == 108u32 && raw_load8(buf + 5u64) == 101u32 {
+        return true; // module
+    }
+    if len == 6u32 && raw_load8(buf) == 112u32 && raw_load8(buf + 1u64) == 117u32 &&
+        raw_load8(buf + 2u64) == 98u32 && raw_load8(buf + 3u64) == 108u32 &&
+        raw_load8(buf + 4u64) == 105u32 && raw_load8(buf + 5u64) == 99u32 {
+        return true; // public
+    }
+    li_eq_kw6(buf, len, 109u32, 101u32, 116u32, 97u32) // meta
+}
+
+fn li_skip_ws_comments(buf: Address, start: U32, len: U32) -> U32 {
+    var p = start;
+    while p < len {
+        invariant p <= len
+        decreases len - p
+        let b = raw_load8(buf + u32_pair(p, 0u32));
+        if li_is_space(b) {
+            p = p + 1u32;
+        } else if b == 45u32 && len - p >= 2u32 && raw_load8(buf + u32_pair(p + 1u32, 0u32)) == 45u32 {
+            p = p + 2u32;
+            while p < len && raw_load8(buf + u32_pair(p, 0u32)) != 10u32 {
+                invariant p <= len
+                decreases len - p
+                p = p + 1u32;
+            }
+        } else if b == 47u32 && len - p >= 2u32 && raw_load8(buf + u32_pair(p + 1u32, 0u32)) == 45u32 {
+            p = p + 2u32;
+            var depth = 1u32;
+            while p < len && depth > 0u32 {
+                invariant p <= len
+                decreases len - p
+                let c = raw_load8(buf + u32_pair(p, 0u32));
+                if c == 47u32 && len - p >= 2u32 && raw_load8(buf + u32_pair(p + 1u32, 0u32)) == 45u32 {
+                    depth = depth + 1u32;
+                    p = p + 2u32;
+                } else if c == 45u32 && len - p >= 2u32 && raw_load8(buf + u32_pair(p + 1u32, 0u32)) == 47u32 {
+                    depth = depth - 1u32;
+                    p = p + 2u32;
+                } else {
+                    p = p + 1u32;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    p
+}
+
+// Scan leading `import [all] Mod.Path` statements in `buf[0..len)`.
+// If `out_mods != 0`, writes NUL-separated module names into `out_mods[0..out_cap)`.
+// Returns packed `(saw_prelude << 31) | (import_count << 16) | bytes_written`.
+fn li_scan_imports(buf: Address, len: U32, out_mods: Address, out_cap: U32) -> U32 {
+    var p = 0u32;
+    var count = 0u32;
+    var out_len = 0u32;
+    var saw_prelude = 0u32;
+    while p < len {
+        invariant p <= len
+        decreases len - p
+        let old_p = p;
+        let next_p = li_skip_ws_comments(buf, p, len);
+        if next_p < p || next_p >= len { break; }
+        var cur = next_p;
+        if !li_is_ident_start(raw_load8(buf + u32_pair(cur, 0u32))) { break; }
+        let kw_s = cur;
+        cur = cur + 1u32;
+        while cur < len && li_is_ident_cont(raw_load8(buf + u32_pair(cur, 0u32))) {
+            invariant cur <= len
+            decreases len - cur
+            cur = cur + 1u32;
+        }
+        let kw_len = cur - kw_s;
+        if li_is_kw_header_mod(buf + u32_pair(kw_s, 0u32), kw_len) {
+            if li_is_kw_prelude(buf + u32_pair(kw_s, 0u32), kw_len) { saw_prelude = 1u32; }
+            if cur <= old_p || cur > len { break; }
+            p = cur;
+            continue;
+        }
+        if !li_is_kw_import(buf + u32_pair(kw_s, 0u32), kw_len) { break; }
+        var saw_sep = false;
+        while cur < len && li_is_hspace(raw_load8(buf + u32_pair(cur, 0u32))) {
+            invariant cur <= len
+            decreases len - cur
+            saw_sep = true;
+            cur = cur + 1u32;
+        }
+        if !saw_sep || cur >= len || !li_is_ident_start(raw_load8(buf + u32_pair(cur, 0u32))) { break; }
+        // Optional `all` modifier (`import all Foo.Bar`)
+        if len - cur >= 4u32 && raw_load8(buf + u32_pair(cur, 0u32)) == 97u32 &&
+            raw_load8(buf + u32_pair(cur + 1u32, 0u32)) == 108u32 &&
+            raw_load8(buf + u32_pair(cur + 2u32, 0u32)) == 108u32 &&
+            li_is_hspace(raw_load8(buf + u32_pair(cur + 3u32, 0u32))) {
+            cur = cur + 3u32;
+            while cur < len && li_is_hspace(raw_load8(buf + u32_pair(cur, 0u32))) {
+                invariant cur <= len
+                decreases len - cur
+                cur = cur + 1u32;
+            }
+        }
+        if cur >= len || !li_is_ident_start(raw_load8(buf + u32_pair(cur, 0u32))) { break; }
+        let mod_s = cur;
+        var valid = true;
+        var more = true;
+        while cur < len && more {
+            invariant cur <= len
+            decreases len - cur
+            let seg_old = cur;
+            if !li_is_ident_start(raw_load8(buf + u32_pair(cur, 0u32))) { valid = false; break; }
+            var sc = cur + 1u32;
+            while sc < len && li_is_ident_cont(raw_load8(buf + u32_pair(sc, 0u32))) {
+                invariant sc <= len
+                decreases len - sc
+                sc = sc + 1u32;
+            }
+            if sc < len && raw_load8(buf + u32_pair(sc, 0u32)) == 46u32 {
+                sc = sc + 1u32;
+            } else {
+                more = false;
+            }
+            if sc <= seg_old || sc > len { break; }
+            cur = sc;
+        }
+        if more { valid = false; }
+        if !valid || cur <= mod_s || cur <= old_p { break; }
+        let mlen = cur - mod_s;
+        if out_mods != 0u64 && out_len + mlen + 1u32 <= out_cap {
+            memcpy(out_mods + u32_pair(out_len, 0u32), buf + u32_pair(mod_s, 0u32), u32_pair(mlen, 0u32));
+            raw_store8(out_mods + u32_pair(out_len + mlen, 0u32), 0u32);
+            out_len = out_len + mlen + 1u32;
+        }
+        if count < 32767u32 { count = count + 1u32; }
+        p = cur;
+    }
+    (saw_prelude << 31u32) | ((count & 32767u32) << 16u32) | (out_len & 65535u32)
+}
+
+fn li_read_prefix(file: U64, size: U32, dst: Address, max_bytes: U32) -> U32 {
+    let want = driver_min(size, max_bytes);
+    if want == 0u32 { return 0u32; }
+    var got = 0u32;
+    while got < want {
+        let n = driver_read(file, dst + u32_pair(got, 0u32), u32_pair(want - got, 0u32), u32_pair(got, 0u32));
+        if n == 18446744073709551612u64 { continue; }
+        if n == 0u64 || n > u32_pair(want - got, 0u32) { break; }
+        got = got + u32_low(n);
+    }
+    got
+}
+
+fn li_has_any_lean_source(state: Address) -> Bool {
+    let first = state + STATE_FIRST_SOURCE;
+    if raw_load32(first + 24) != 0u32 {
+        if ((raw_load32(first + 28) >> 16u32) & 61440u32) == 16384u32 { return true; }
+    }
+    let count = raw_load32(state + STATE_EXTRA_SRC_COUNT);
+    var i = 0u32;
+    while i < count {
+        invariant i <= count
+        decreases count - i
+        let s = extra_source(i);
+        if ((raw_load32(s + 28) >> 16u32) & 61440u32) == 16384u32 { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn li_any_lean_has_import(state: Address) -> Bool {
+    let tmp = checked_take_scratch(4096u64);
+    if tmp == 0u64 { return false; }
+    var found = false;
+    let first = state + STATE_FIRST_SOURCE;
+    if raw_load32(first + 24) != 0u32 && ((raw_load32(first + 28) >> 16u32) & 61440u32) == 16384u32 {
+        let fsz = raw_load32(first + 12) - raw_load32(first + 8);
+        let r = li_read_prefix(raw_load64(first), fsz, tmp, 4096u32);
+        if ((li_scan_imports(tmp, r, 0u64, 0u32) >> 16u32) & 32767u32) > 0u32 {
+            found = true;
+        }
+    }
+    if !found {
+        let count = raw_load32(state + STATE_EXTRA_SRC_COUNT);
+        var i = 0u32;
+        while i < count {
+            invariant i <= count
+            decreases count - i
+            let s = extra_source(i);
+            if ((raw_load32(s + 28) >> 16u32) & 61440u32) == 16384u32 {
+                let ssz = raw_load32(s + 12) - raw_load32(s + 8);
+                let r = li_read_prefix(raw_load64(s), ssz, tmp, 4096u32);
+                if ((li_scan_imports(tmp, r, 0u64, 0u32) >> 16u32) & 32767u32) > 0u32 {
+                    found = true;
+                    break;
+                }
+            }
+            i = i + 1u32;
+        }
+    }
+    checked_release_scratch(tmp, 4096u64, 0);
+    found
+}
+
+// Normalize a path into `out[0..cap-1]` (NUL-terminated): collapses `//`, `/./`, leading `./`,
+// and `seg/..` segments. Returns normalized byte length.
+fn li_normalize_path(src: Address, len: U32, out: Address, cap: U32) -> U32 {
+    if len == 0u32 || cap < 4u32 { return 0u32; }
+    var abs = false;
+    var p = 0u32;
+    let b0 = raw_load8(src);
+    if b0 == 47u32 || b0 == 92u32 {
+        abs = true;
+        p = 1u32;
+    }
+    var out_len = 0u32;
+    if abs {
+        raw_store8(out, 47u32);
+        out_len = 1u32;
+    }
+    while p < len {
+        invariant p <= len
+        decreases len - p
+        while p < len {
+            invariant p <= len
+            decreases len - p
+            let c = raw_load8(src + u32_pair(p, 0u32));
+            if c != 47u32 && c != 92u32 { break; }
+            p = p + 1u32;
+        }
+        if p >= len { break; }
+        let seg_s = p;
+        while p < len {
+            invariant p <= len
+            decreases len - p
+            let c = raw_load8(src + u32_pair(p, 0u32));
+            if c == 47u32 || c == 92u32 { break; }
+            p = p + 1u32;
+        }
+        let seg_len = p - seg_s;
+        if seg_len == 1u32 && raw_load8(src + u32_pair(seg_s, 0u32)) == 46u32 {
+            continue;
+        }
+        if seg_len == 2u32 && raw_load8(src + u32_pair(seg_s, 0u32)) == 46u32 &&
+            raw_load8(src + u32_pair(seg_s + 1u32, 0u32)) == 46u32 {
+            // Pop previous segment if possible and not `..`
+            let min_len = if abs { 1u32 } else { 0u32 };
+            if out_len > min_len {
+                var back = out_len;
+                while back > min_len && raw_load8(out + u32_pair(back - 1u32, 0u32)) != 47u32 {
+                    invariant back <= out_len
+                    decreases back
+                    back = back - 1u32;
+                }
+                let prev_len = out_len - back;
+                if !(prev_len == 2u32 && raw_load8(out + u32_pair(back, 0u32)) == 46u32 &&
+                     raw_load8(out + u32_pair(back + 1u32, 0u32)) == 46u32) {
+                    if back > min_len { out_len = back - 1u32; } else { out_len = min_len; }
+                    continue;
+                }
+            } else if abs {
+                continue;
+            }
+        }
+        if out_len > 0u32 && raw_load8(out + u32_pair(out_len - 1u32, 0u32)) != 47u32 {
+            if out_len + 1u32 >= cap { break; }
+            raw_store8(out + u32_pair(out_len, 0u32), 47u32);
+            out_len = out_len + 1u32;
+        }
+        if out_len + seg_len >= cap { break; }
+        memcpy(out + u32_pair(out_len, 0u32), src + u32_pair(seg_s, 0u32), u32_pair(seg_len, 0u32));
+        out_len = out_len + seg_len;
+    }
+    if out_len == 0u32 {
+        raw_store8(out, 46u32);
+        out_len = 1u32;
+    }
+    raw_store8(out + u32_pair(out_len, 0u32), 0u32);
+    out_len
+}
+
+fn li_dirname_len(path: Address, len: U32) -> U32 {
+    if len == 0u32 { return 0u32; }
+    var i = len;
+    while i > 0u32 {
+        invariant i <= len
+        decreases i
+        i = i - 1u32;
+        let ch = raw_load8(path + u32_pair(i, 0u32));
+        if ch == 47u32 || ch == 92u32 {
+            return if i == 0u32 { 1u32 } else { i };
+        }
+    }
+    0u32
+}
+
+fn li_path_has_stdlib_lean(path: Address, len: U32) -> Bool {
+    if len < 12u32 { return false; }
+    let lim = len - 11u32;
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        if raw_load8(path + u32_pair(i, 0u32)) == 115u32 &&
+            raw_load8(path + u32_pair(i + 1u32, 0u32)) == 116u32 &&
+            raw_load8(path + u32_pair(i + 2u32, 0u32)) == 100u32 &&
+            raw_load8(path + u32_pair(i + 3u32, 0u32)) == 108u32 &&
+            raw_load8(path + u32_pair(i + 4u32, 0u32)) == 105u32 &&
+            raw_load8(path + u32_pair(i + 5u32, 0u32)) == 98u32 &&
+            (raw_load8(path + u32_pair(i + 6u32, 0u32)) == 47u32 || raw_load8(path + u32_pair(i + 6u32, 0u32)) == 92u32) &&
+            raw_load8(path + u32_pair(i + 7u32, 0u32)) == 108u32 &&
+            raw_load8(path + u32_pair(i + 8u32, 0u32)) == 101u32 &&
+            raw_load8(path + u32_pair(i + 9u32, 0u32)) == 97u32 &&
+            raw_load8(path + u32_pair(i + 10u32, 0u32)) == 110u32 &&
+            (raw_load8(path + u32_pair(i + 11u32, 0u32)) == 47u32 || raw_load8(path + u32_pair(i + 11u32, 0u32)) == 92u32) {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn li_node_addr(arena: Address, idx: U32) -> Address {
+    arena + LI_OFF_NODES + (u32_pair(idx, 0u32) << 5u64)
+}
+
+fn li_find_node_by_norm(arena: Address, norm: Address, nlen: U32) -> U32 {
+    let cnt = raw_load32(arena + LI_OFF_META + LI_M_NODE_CNT);
+    let pool = arena + LI_OFF_POOL;
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        let nd = li_node_addr(arena, i);
+        let pl = raw_load32(nd + 20u64);
+        let paddr = pool + u32_pair(raw_load32(nd + 16u64), 0u32);
+        if pl == nlen && li_mem_eq(paddr, norm, nlen) {
+            return i;
+        }
+        if pl > nlen && raw_load8(paddr + u32_pair(pl - nlen - 1u32, 0u32)) == 47u32 &&
+            li_mem_eq(paddr + u32_pair(pl - nlen, 0u32), norm, nlen) {
+            return i;
+        }
+        if nlen > pl && raw_load8(norm + u32_pair(nlen - pl - 1u32, 0u32)) == 47u32 &&
+            li_mem_eq(norm + u32_pair(nlen - pl, 0u32), paddr, pl) {
+            return i;
+        }
+        i = i + 1u32;
+    }
+    4294967295u32
+}
+
+fn li_add_node(
+    arena: Address,
+    norm: Address,
+    nlen: U32,
+    file: U64,
+    size: U32,
+    flags: U32
+) -> U32 {
+    let existing = li_find_node_by_norm(arena, norm, nlen);
+    if existing != 4294967295u32 {
+        if (flags & (LI_NF_ORIG | LI_NF_SYNTH)) == 0u32 && driver_valid_file(file) {
+            driver_close(file);
+        }
+        return existing;
+    }
+    let cnt = raw_load32(arena + LI_OFF_META + LI_M_NODE_CNT);
+    let pool_len = raw_load32(arena + LI_OFF_META + LI_M_POOL_LEN);
+    if cnt >= LI_MAX_NODES || pool_len + nlen + 1u32 > LI_POOL_CAP {
+        if (flags & (LI_NF_ORIG | LI_NF_SYNTH)) == 0u32 && driver_valid_file(file) {
+            driver_close(file);
+        }
+        return 4294967295u32;
+    }
+    let pool_dst = arena + LI_OFF_POOL + u32_pair(pool_len, 0u32);
+    memcpy(pool_dst, norm, u32_pair(nlen, 0u32));
+    raw_store8(pool_dst + u32_pair(nlen, 0u32), 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_POOL_LEN, pool_len + nlen + 1u32);
+
+    let nd = li_node_addr(arena, cnt);
+    raw_store64(nd, file);
+    raw_store32(nd + 8u64, size);
+    raw_store32(nd + 12u64, flags);
+    raw_store32(nd + 16u64, pool_len);
+    raw_store32(nd + 20u64, nlen);
+    raw_store32(nd + 24u64, 0u32);
+    raw_store32(nd + 28u64, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_NODE_CNT, cnt + 1u32);
+    cnt
+}
+
+// Build `<dir>/<Mod/Path><ext>` in `out` (NUL-terminated). `is_olean == false` -> `.lean`, `true` -> `.olean`.
+fn li_build_mod_path(
+    dir: Address,
+    dlen: U32,
+    mod_name: Address,
+    mlen: U32,
+    out: Address,
+    is_olean: Bool
+) -> U32 {
+    if mlen == 0u32 || dlen + mlen + 8u32 >= 4096u32 { return 0u32; }
+    var pos = 0u32;
+    if dlen > 0u32 {
+        memcpy(out, dir, u32_pair(dlen, 0u32));
+        pos = dlen;
+        let last = raw_load8(out + u32_pair(pos - 1u32, 0u32));
+        if last != 47u32 && last != 92u32 {
+            raw_store8(out + u32_pair(pos, 0u32), 47u32);
+            pos = pos + 1u32;
+        }
+    }
+    var i = 0u32;
+    while i < mlen {
+        invariant i <= mlen
+        decreases mlen - i
+        let ch = raw_load8(mod_name + u32_pair(i, 0u32));
+        raw_store8(out + u32_pair(pos, 0u32), if ch == 46u32 { 47u32 } else { ch });
+        pos = pos + 1u32;
+        i = i + 1u32;
+    }
+    raw_store8(out + u32_pair(pos, 0u32), 46u32); pos = pos + 1u32; // '.'
+    if is_olean {
+        raw_store8(out + u32_pair(pos, 0u32), 111u32); pos = pos + 1u32; // 'o'
+    }
+    raw_store8(out + u32_pair(pos, 0u32), 108u32); pos = pos + 1u32; // 'l'
+    raw_store8(out + u32_pair(pos, 0u32), 101u32); pos = pos + 1u32; // 'e'
+    raw_store8(out + u32_pair(pos, 0u32), 97u32);  pos = pos + 1u32; // 'a'
+    raw_store8(out + u32_pair(pos, 0u32), 110u32); pos = pos + 1u32; // 'n'
+    raw_store8(out + u32_pair(pos, 0u32), 0u32);
+    pos
+}
+
+fn li_probe_dir_for_lean(
+    arena: Address,
+    dir: Address,
+    dlen: U32,
+    mod_name: Address,
+    mlen: U32
+) -> U32 {
+    let cand = arena + LI_OFF_CAND;
+    let clen = li_build_mod_path(dir, dlen, mod_name, mlen, cand, false);
+    if clen == 0u32 { return 4294967295u32; }
+    let norm = arena + LI_OFF_NORM;
+    let nlen = li_normalize_path(cand, clen, norm, 4096u32);
+    if nlen == 0u32 { return 4294967295u32; }
+    let existing = li_find_node_by_norm(arena, norm, nlen);
+    if existing != 4294967295u32 { return existing; }
+    let fd = driver_open(norm, u32_pair(nlen, 0u32));
+    if !driver_valid_file(fd) { return 4294967295u32; }
+    let ext = driver_size(fd);
+    if ext >= 268435456u64 {
+        driver_close(fd);
+        return 4294967295u32;
+    }
+    let flags = LI_NF_LEAN | (16384u32 << 16u32);
+    li_add_node(arena, norm, nlen, fd, u32_low(ext), flags)
+}
+
+fn li_check_stdlib_candidate(arena: Address, cand_dir: Address, dlen: U32) -> Bool {
+    if dlen == 0u32 || dlen + 20u32 >= 4096u32 { return false; }
+    let probe = arena + LI_OFF_CAND;
+    memcpy(probe, cand_dir, u32_pair(dlen, 0u32));
+    var p = dlen;
+    if raw_load8(probe + u32_pair(p - 1u32, 0u32)) != 47u32 {
+        raw_store8(probe + u32_pair(p, 0u32), 47u32);
+        p = p + 1u32;
+    }
+    // Append "Init/Core.lean\0"
+    raw_store8(probe + u32_pair(p, 0u32), 73u32);  p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 47u32);  p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 67u32);  p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(probe + u32_pair(p, 0u32), 0u32);
+    let fd = driver_open(probe, u32_pair(p, 0u32));
+    if !driver_valid_file(fd) { return false; }
+    driver_close(fd);
+    let dst = arena + LI_OFF_STDLIB;
+    let nlen = li_normalize_path(cand_dir, dlen, dst, 4096u32);
+    raw_store32(arena + LI_OFF_META + LI_M_STD_LEN, nlen);
+    nlen > 0u32
+}
+
+fn li_append_stdlib_suffix(base: Address, blen: U32, out: Address) -> U32 {
+    if blen + 16u32 >= 4096u32 { return 0u32; }
+    var p = 0u32;
+    if blen > 0u32 {
+        memcpy(out, base, u32_pair(blen, 0u32));
+        p = blen;
+        if raw_load8(out + u32_pair(p - 1u32, 0u32)) != 47u32 {
+            raw_store8(out + u32_pair(p, 0u32), 47u32);
+            p = p + 1u32;
+        }
+    }
+    // "stdlib/lean"
+    raw_store8(out + u32_pair(p, 0u32), 115u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 100u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 98u32);  p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 47u32);  p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(out + u32_pair(p, 0u32), 0u32);
+    p
+}
+
+fn li_discover_stdlib_dir(arena: Address) -> Unit {
+    let argv0 = arena + LI_OFF_ARGV0;
+    let a0_len = driver_argv0(argv0, 4096u32);
+    let tmp = arena + LI_OFF_NORM;
+    if a0_len > 0u32 {
+        var dlen = li_dirname_len(argv0, a0_len);
+        var up = 0u32;
+        while up < 4u32 && dlen > 0u32 {
+            invariant up <= 4u32
+            decreases 4u32 - up
+            let slen = li_append_stdlib_suffix(argv0, dlen, tmp);
+            if li_check_stdlib_candidate(arena, tmp, slen) { return; }
+            let next_d = li_dirname_len(argv0, dlen);
+            if next_d == dlen { break; }
+            dlen = next_d;
+            up = up + 1u32;
+        }
+    }
+    // Fallback: relative `./stdlib/lean`
+    let rlen = li_append_stdlib_suffix(0u64, 0u32, tmp);
+    let _ = li_check_stdlib_candidate(arena, tmp, rlen);
+}
+
+// Resolve `mod_name[0..mlen)` against:
+//   1. Importer's directory + up to 4 parent directories
+//   2. `LEAN_PATH` entries
+//   3. Discovered `stdlib/lean/`
+fn li_resolve_module(arena: Address, importer_node: U32, mod_name: Address, mlen: U32) -> U32 {
+    let nd = li_node_addr(arena, importer_node);
+    let imp_path = arena + LI_OFF_POOL + u32_pair(raw_load32(nd + 16u64), 0u32);
+    let imp_len = raw_load32(nd + 20u64);
+
+    // 1. Importer dir + up to 4 ancestor directories
+    var dlen = li_dirname_len(imp_path, imp_len);
+    if dlen == 0u32 {
+        let dot_hit = li_probe_dir_for_lean(arena, 0u64, 0u32, mod_name, mlen);
+        if dot_hit != 4294967295u32 { return dot_hit; }
+    } else {
+        var up = 0u32;
+        while up < 5u32 && dlen > 0u32 {
+            invariant up <= 5u32
+            decreases 5u32 - up
+            let hit = li_probe_dir_for_lean(arena, imp_path, dlen, mod_name, mlen);
+            if hit != 4294967295u32 { return hit; }
+            let parent = li_dirname_len(imp_path, dlen);
+            if parent == dlen { break; }
+            dlen = parent;
+            up = up + 1u32;
+        }
+    }
+
+    // 2. `LEAN_PATH` entries (colon-separated, or semicolon-separated on Windows)
+    let lp_len = raw_load32(arena + LI_OFF_META + LI_M_LP_LEN);
+    let lp = arena + LI_OFF_LEAN_PATH;
+    let is_win = raw_load32(arena + LI_OFF_META + LI_M_OS) == 3u32;
+    var p = 0u32;
+    while p < lp_len {
+        invariant p <= lp_len
+        decreases lp_len - p
+        var e = p;
+        while e < lp_len {
+            invariant e <= lp_len
+            decreases lp_len - e
+            let ch = raw_load8(lp + u32_pair(e, 0u32));
+            if ch == 59u32 || (!is_win && ch == 58u32) { break; }
+            e = e + 1u32;
+        }
+        if e > p {
+            let hit = li_probe_dir_for_lean(arena, lp + u32_pair(p, 0u32), e - p, mod_name, mlen);
+            if hit != 4294967295u32 { return hit; }
+        }
+        if e >= lp_len { break; }
+        p = e + 1u32;
+    }
+
+    // 3. Bundled `stdlib/lean/`
+    let std_len = raw_load32(arena + LI_OFF_META + LI_M_STD_LEN);
+    if std_len > 0u32 {
+        let hit = li_probe_dir_for_lean(arena, arena + LI_OFF_STDLIB, std_len, mod_name, mlen);
+        if hit != 4294967295u32 { return hit; }
+    }
+
+    // 4. Upstream Lean 4 `.olean` fallback across importer dir and `LEAN_PATH`
+    var odlen = li_dirname_len(imp_path, imp_len);
+    if odlen == 0u32 {
+        let ohit = li_probe_dir_for_olean(arena, 0u64, 0u32, mod_name, mlen);
+        if ohit != 4294967295u32 { return ohit; }
+    } else {
+        let ohit = li_probe_dir_for_olean(arena, imp_path, odlen, mod_name, mlen);
+        if ohit != 4294967295u32 { return ohit; }
+    }
+    p = 0u32;
+    while p < lp_len {
+        invariant p <= lp_len
+        decreases lp_len - p
+        var e = p;
+        while e < lp_len {
+            invariant e <= lp_len
+            decreases lp_len - e
+            let ch = raw_load8(lp + u32_pair(e, 0u32));
+            if ch == 59u32 || (!is_win && ch == 58u32) { break; }
+            e = e + 1u32;
+        }
+        if e > p {
+            let ohit = li_probe_dir_for_olean(arena, lp + u32_pair(p, 0u32), e - p, mod_name, mlen);
+            if ohit != 4294967295u32 { return ohit; }
+        }
+        if e >= lp_len { break; }
+        p = e + 1u32;
+    }
+
+    4294967295u32
+}
+
+// ============================================================================
+// Compact freestanding `.olean` v2/v3/v4 extractor into `STATE_SYNTH_SRC_BUF`
+// ============================================================================
+
+fn li_synth_push_byte(state: Address, b: U32) -> Bool {
+    var buf = raw_load64(state + STATE_SYNTH_SRC_BUF);
+    if buf == 0u64 {
+        let initial = 16384u64;
+        buf = checked_take_scratch(initial);
+        if buf == 0u64 { return false; }
+        raw_store64(buf, initial);
+        raw_store32(buf + 8u64, 0u32);
+        raw_store32(buf + 12u64, 4294967295u32);
+        raw_store64(state + STATE_SYNTH_SRC_BUF, buf);
+    }
+    let len = raw_load32(buf + 8u64);
+    let req = 16u64 + u32_pair(len + 1u32, 0u32);
+    buf = synth_src_ensure(state, buf, len, req);
+    if buf == 0u64 { return false; }
+    raw_store8(buf + 16u64 + u32_pair(len, 0u32), b);
+    raw_store32(buf + 8u64, len + 1u32);
+    true
+}
+
+fn li_synth_push_mem(state: Address, src: Address, n: U32) -> Bool {
+    if n == 0u32 { return true; }
+    var buf = raw_load64(state + STATE_SYNTH_SRC_BUF);
+    if buf == 0u64 {
+        let initial = 16384u64;
+        buf = checked_take_scratch(initial);
+        if buf == 0u64 { return false; }
+        raw_store64(buf, initial);
+        raw_store32(buf + 8u64, 0u32);
+        raw_store32(buf + 12u64, 4294967295u32);
+        raw_store64(state + STATE_SYNTH_SRC_BUF, buf);
+    }
+    let len = raw_load32(buf + 8u64);
+    let req = 16u64 + u32_pair(len + n, 0u32);
+    buf = synth_src_ensure(state, buf, len, req);
+    if buf == 0u64 { return false; }
+    memcpy(buf + 16u64 + u32_pair(len, 0u32), src, u32_pair(n, 0u32));
+    raw_store32(buf + 8u64, len + n);
+    true
+}
+
+fn li_ol_ptr_off(ptr: U64, b0: U64, sz: U32) -> U32 {
+    if (ptr & 1u64) != 0u64 || ptr == 0u64 || ptr < b0 { return 4294967295u32; }
+    let d = ptr - b0;
+    if d >= u32_pair(sz, 0u32) { return 4294967295u32; }
+    u32_low(d)
+}
+
+fn li_ol_decode_name(obuf: Address, osz: U32, b0: U64, ptr: U64, out: Address, cap: U32) -> U32 {
+    if (ptr & 1u64) != 0u64 || ptr == 0u64 || cap < 8u32 { return 0u32; }
+    // Collect up to 16 name components onto `out + cap/2` (temporary u64 stack)
+    let stk_max = 16u32;
+    if cap < 256u32 { return 0u32; }
+    let stk = out + u32_pair(cap - 128u32, 0u32);
+    let max_out = cap - 132u32;
+    var depth = 0u32;
+    var cur = ptr;
+    while depth < stk_max && (cur & 1u64) == 0u64 && cur != 0u64 {
+        invariant depth <= stk_max
+        decreases stk_max - depth
+        let off = li_ol_ptr_off(cur, b0, osz);
+        if off == 4294967295u32 || osz - off < 24u32 { return 0u32; }
+        let tag = raw_load8(obuf + u32_pair(off + 7u32, 0u32));
+        if tag == 0u32 { break; }
+        if tag != 1u32 { return 0u32; }
+        let pre = raw_load64(obuf + u32_pair(off + 8u32, 0u32));
+        let str_p = raw_load64(obuf + u32_pair(off + 16u32, 0u32));
+        raw_store64(stk + (u32_pair(depth, 0u32) << 3u64), str_p);
+        depth = depth + 1u32;
+        cur = pre;
+    }
+    var olen = 0u32;
+    var k = depth;
+    while k > 0u32 {
+        invariant k <= depth
+        decreases k
+        k = k - 1u32;
+        let sp = raw_load64(stk + (u32_pair(k, 0u32) << 3u64));
+        let soff = li_ol_ptr_off(sp, b0, osz);
+        if soff == 4294967295u32 || osz - soff < 32u32 { return 0u32; }
+        if raw_load8(obuf + u32_pair(soff + 7u32, 0u32)) != 249u32 { return 0u32; }
+        let ssz = raw_load64(obuf + u32_pair(soff + 8u32, 0u32));
+        if ssz == 0u64 || ssz > 256u64 { return 0u32; }
+        let slen = u32_low(ssz) - 1u32;
+        if osz - (soff + 32u32) < slen { return 0u32; }
+        if olen > 0u32 {
+            if olen + 1u32 >= max_out { return 0u32; }
+            raw_store8(out + u32_pair(olen, 0u32), 46u32);
+            olen = olen + 1u32;
+        }
+        if olen + slen >= max_out { return 0u32; }
+        memcpy(out + u32_pair(olen, 0u32), obuf + u32_pair(soff + 32u32, 0u32), u32_pair(slen, 0u32));
+        olen = olen + slen;
+    }
+    raw_store8(out + u32_pair(olen, 0u32), 0u32);
+    olen
+}
+
+fn li_ol_is_simple_pub_name(nm: Address, nlen: U32) -> Bool {
+    if nlen == 0u32 || raw_load8(nm) == 95u32 { return false; }
+    var i = 0u32;
+    while i < nlen {
+        invariant i <= nlen
+        decreases nlen - i
+        let c = raw_load8(nm + u32_pair(i, 0u32));
+        let ok = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) ||
+            (c >= 48u32 && c <= 57u32) || c == 95u32 || c == 46u32;
+        if !ok { return false; }
+        if c == 46u32 && i + 1u32 < nlen && raw_load8(nm + u32_pair(i + 1u32, 0u32)) == 95u32 {
+            return false;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Compact iterative Expr formatter for freestanding driver `.olean` extraction.
+// Supports bvar (bound to `_a0`, `_a1`, ...), sort, const, app, and arrow without recursion.
+// Stack lives at `out_meta + 32` (64 entries * 16 bytes = 1024 bytes: [0..8) val/ptr, [8..12) kind, [12..16) bdepth).
+// kind: 0 = Expr ptr, 1 = literal byte, 2 = " -> "
+fn li_ol_fmt_expr_iter(
+    obuf: Address,
+    osz: U32,
+    b0: U64,
+    root_ptr: U64,
+    init_bdepth: U32,
+    out_meta: Address
+) -> Bool {
+    // out_meta: [0..8) state, [8..16) scratch (256B), [16..20) budget, [32..1056) stack
+    let state = raw_load64(out_meta);
+    let scratch = raw_load64(out_meta + 8u64);
+    let stk = out_meta + 32u64;
+    raw_store64(stk, root_ptr);
+    raw_store32(stk + 8u64, 0u32);
+    raw_store32(stk + 12u64, init_bdepth);
+    var sp = 1u32;
+    var steps = 0u32;
+    while sp > 0u32 && steps < 512u32 {
+        invariant steps <= 512u32
+        decreases 512u32 - steps
+        steps = steps + 1u32;
+        sp = sp - 1u32;
+        let slot = stk + (u32_pair(sp, 0u32) << 4u64);
+        let val = raw_load64(slot);
+        let kind = raw_load32(slot + 8u64);
+        let bdepth = raw_load32(slot + 12u64);
+        if kind == 1u32 {
+            if !li_synth_push_byte(state, u32_low(val)) { return false; }
+            continue;
+        }
+        if kind == 2u32 {
+            let _ = li_synth_push_byte(state, 32u32);
+            let _ = li_synth_push_byte(state, 45u32);
+            let _ = li_synth_push_byte(state, 62u32);
+            if !li_synth_push_byte(state, 32u32) { return false; }
+            continue;
+        }
+        let off = li_ol_ptr_off(val, b0, osz);
+        if off == 4294967295u32 || osz - off < 16u32 { return false; }
+        let tag = raw_load8(obuf + u32_pair(off + 7u32, 0u32));
+        if tag == 0u32 {
+            let rv = raw_load64(obuf + u32_pair(off + 8u32, 0u32));
+            if (rv & 1u64) == 0u64 { return false; }
+            let idx = u32_low(rv >> 1u64);
+            if idx >= bdepth { return false; }
+            let bslot = bdepth - 1u32 - idx;
+            if bslot > 9u32 { return false; }
+            let _ = li_synth_push_byte(state, 95u32);
+            let _ = li_synth_push_byte(state, 97u32);
+            if !li_synth_push_byte(state, 48u32 + bslot) { return false; }
+        } else if tag == 3u32 {
+            let lvl = raw_load64(obuf + u32_pair(off + 8u32, 0u32));
+            if (lvl & 1u64) != 0u64 && lvl == 1u64 {
+                let _ = li_synth_push_byte(state, 80u32);
+                let _ = li_synth_push_byte(state, 114u32);
+                let _ = li_synth_push_byte(state, 111u32);
+                if !li_synth_push_byte(state, 112u32) { return false; }
+            } else {
+                let _ = li_synth_push_byte(state, 84u32);
+                let _ = li_synth_push_byte(state, 121u32);
+                let _ = li_synth_push_byte(state, 112u32);
+                if !li_synth_push_byte(state, 101u32) { return false; }
+            }
+        } else if tag == 4u32 {
+            let nlen = li_ol_decode_name(obuf, osz, b0, raw_load64(obuf + u32_pair(off + 8u32, 0u32)), scratch, 256u32);
+            if nlen == 0u32 || !li_ol_is_simple_pub_name(scratch, nlen) { return false; }
+            if !li_synth_push_mem(state, scratch, nlen) { return false; }
+        } else if tag == 5u32 && osz - off >= 24u32 {
+            if sp + 5u32 > 64u32 { return false; }
+            let fn_p = raw_load64(obuf + u32_pair(off + 8u32, 0u32));
+            let arg_p = raw_load64(obuf + u32_pair(off + 16u32, 0u32));
+            let s0 = stk + (u32_pair(sp, 0u32) << 4u64);
+            raw_store64(s0, 41u64); raw_store32(s0 + 8u64, 1u32); raw_store32(s0 + 12u64, 0u32);
+            let s1 = stk + (u32_pair(sp + 1u32, 0u32) << 4u64);
+            raw_store64(s1, arg_p); raw_store32(s1 + 8u64, 0u32); raw_store32(s1 + 12u64, bdepth);
+            let s2 = stk + (u32_pair(sp + 2u32, 0u32) << 4u64);
+            raw_store64(s2, 32u64); raw_store32(s2 + 8u64, 1u32); raw_store32(s2 + 12u64, 0u32);
+            let s3 = stk + (u32_pair(sp + 3u32, 0u32) << 4u64);
+            raw_store64(s3, fn_p); raw_store32(s3 + 8u64, 0u32); raw_store32(s3 + 12u64, bdepth);
+            let s4 = stk + (u32_pair(sp + 4u32, 0u32) << 4u64);
+            raw_store64(s4, 40u64); raw_store32(s4 + 8u64, 1u32); raw_store32(s4 + 12u64, 0u32);
+            sp = sp + 5u32;
+        } else if tag == 7u32 && osz - off >= 32u32 {
+            if sp + 5u32 > 64u32 { return false; }
+            let ty_p = raw_load64(obuf + u32_pair(off + 16u32, 0u32));
+            let body_p = raw_load64(obuf + u32_pair(off + 24u32, 0u32));
+            let s0 = stk + (u32_pair(sp, 0u32) << 4u64);
+            raw_store64(s0, 41u64); raw_store32(s0 + 8u64, 1u32); raw_store32(s0 + 12u64, 0u32);
+            let s1 = stk + (u32_pair(sp + 1u32, 0u32) << 4u64);
+            raw_store64(s1, body_p); raw_store32(s1 + 8u64, 0u32); raw_store32(s1 + 12u64, bdepth + 1u32);
+            let s2 = stk + (u32_pair(sp + 2u32, 0u32) << 4u64);
+            raw_store64(s2, 0u64); raw_store32(s2 + 8u64, 2u32); raw_store32(s2 + 12u64, 0u32);
+            let s3 = stk + (u32_pair(sp + 3u32, 0u32) << 4u64);
+            raw_store64(s3, ty_p); raw_store32(s3 + 8u64, 0u32); raw_store32(s3 + 12u64, bdepth);
+            let s4 = stk + (u32_pair(sp + 4u32, 0u32) << 4u64);
+            raw_store64(s4, 40u64); raw_store32(s4 + 8u64, 1u32); raw_store32(s4 + 12u64, 0u32);
+            sp = sp + 5u32;
+        } else if tag == 10u32 && osz - off >= 24u32 {
+            if sp + 1u32 > 64u32 { return false; }
+            let s0 = stk + (u32_pair(sp, 0u32) << 4u64);
+            raw_store64(s0, raw_load64(obuf + u32_pair(off + 16u32, 0u32)));
+            raw_store32(s0 + 8u64, 0u32);
+            raw_store32(s0 + 12u64, bdepth);
+            sp = sp + 1u32;
+        } else {
+            return false;
+        }
+    }
+    sp == 0u32
+}
+
+fn li_ol_extract_into_synth(state: Address, obuf: Address, osz: U32, scratch: Address) -> U64 {
+    if osz < 96u32 { return 0u64; }
+    if raw_load8(obuf) != 111u32 || raw_load8(obuf + 1u64) != 108u32 ||
+        raw_load8(obuf + 2u64) != 101u32 || raw_load8(obuf + 3u64) != 97u32 ||
+        raw_load8(obuf + 4u64) != 110u32 {
+        return 0u64;
+    }
+    let ver = raw_load8(obuf + 5u64);
+    if ver < 2u32 || ver > 4u32 { return 0u64; }
+    if ver >= 3u32 && osz < 104u32 { return 0u64; }
+    let b0 = raw_load64(obuf + 80u64);
+    let root = raw_load64(obuf + (if ver == 2u32 { 88u64 } else { 96u64 }));
+    let roff = li_ol_ptr_off(root, b0, osz);
+    if roff == 4294967295u32 || osz - roff < 32u32 { return 0u64; }
+    let cn_off = li_ol_ptr_off(raw_load64(obuf + u32_pair(roff + 16u32, 0u32)), b0, osz);
+    let ci_off = li_ol_ptr_off(raw_load64(obuf + u32_pair(roff + 24u32, 0u32)), b0, osz);
+    if cn_off == 4294967295u32 || ci_off == 4294967295u32 { return 0u64; }
+    if raw_load8(obuf + u32_pair(cn_off + 7u32, 0u32)) != 246u32 ||
+        raw_load8(obuf + u32_pair(ci_off + 7u32, 0u32)) != 246u32 {
+        return 0u64;
+    }
+    let cnt = driver_min(
+        u32_low(raw_load64(obuf + u32_pair(cn_off + 8u32, 0u32))),
+        u32_low(raw_load64(obuf + u32_pair(ci_off + 8u32, 0u32)))
+    );
+    let cap = driver_min(cnt, 2048u32);
+
+    // Ensure synth buffer exists and capture start offset
+    if !li_synth_push_byte(state, 10u32) { return 0u64; }
+    let sbuf0 = raw_load64(state + STATE_SYNTH_SRC_BUF);
+    let synth_start = raw_load32(sbuf0 + 8u64);
+
+    let nm_buf = scratch;            // 256B
+    let expr_scratch = scratch + 256u64; // 256B
+    let meta = scratch + 512u64;     // 32B
+    raw_store64(meta, state);
+    raw_store64(meta + 8u64, expr_scratch);
+
+    // Emit type-level defs (`def Name (_a0 : Type) ... : Type := Body`) from `.olean`
+    var i = 0u32;
+    while i < cap {
+        invariant i <= cap
+        decreases cap - i
+        let cn_p = raw_load64(obuf + u32_pair(cn_off + 24u32 + i * 8u32, 0u32));
+        let ci_p = raw_load64(obuf + u32_pair(ci_off + 24u32 + i * 8u32, 0u32));
+        let coff = li_ol_ptr_off(ci_p, b0, osz);
+        if coff != 4294967295u32 && osz - coff >= 16u32 {
+            let ctag = raw_load8(obuf + u32_pair(coff + 7u32, 0u32));
+            if ctag == 1u32 {
+                let nlen = li_ol_decode_name(obuf, osz, b0, cn_p, nm_buf, 256u32);
+                if nlen > 0u32 && li_ol_is_simple_pub_name(nm_buf, nlen) {
+                    let voff = li_ol_ptr_off(raw_load64(obuf + u32_pair(coff + 8u32, 0u32)), b0, osz);
+                    if voff != 4294967295u32 && osz - voff >= 24u32 {
+                        let cvoff = li_ol_ptr_off(raw_load64(obuf + u32_pair(voff + 8u32, 0u32)), b0, osz);
+                        if cvoff != 4294967295u32 && osz - cvoff >= 32u32 {
+                            var cur_ty = raw_load64(obuf + u32_pair(cvoff + 24u32, 0u32));
+                            var cur_val = raw_load64(obuf + u32_pair(voff + 16u32, 0u32));
+                            var peel = 0u32;
+                            var ok = true;
+                            let saved_len = raw_load32(raw_load64(state + STATE_SYNTH_SRC_BUF) + 8u64);
+                            // "def "
+                            let _ = li_synth_push_byte(state, 100u32);
+                            let _ = li_synth_push_byte(state, 101u32);
+                            let _ = li_synth_push_byte(state, 102u32);
+                            let _ = li_synth_push_byte(state, 32u32);
+                            let _ = li_synth_push_mem(state, nm_buf, nlen);
+                            while peel < 8u32 {
+                                invariant peel <= 8u32
+                                decreases 8u32 - peel
+                                let toff = li_ol_ptr_off(cur_ty, b0, osz);
+                                if toff == 4294967295u32 || raw_load8(obuf + u32_pair(toff + 7u32, 0u32)) != 7u32 { break; }
+                                let loff = li_ol_ptr_off(cur_val, b0, osz);
+                                if loff == 4294967295u32 || raw_load8(obuf + u32_pair(loff + 7u32, 0u32)) != 6u32 { ok = false; break; }
+                                let _ = li_synth_push_byte(state, 32u32);
+                                let _ = li_synth_push_byte(state, 40u32);
+                                let _ = li_synth_push_byte(state, 95u32);
+                                let _ = li_synth_push_byte(state, 97u32);
+                                let _ = li_synth_push_byte(state, 48u32 + peel);
+                                let _ = li_synth_push_byte(state, 32u32);
+                                let _ = li_synth_push_byte(state, 58u32);
+                                let _ = li_synth_push_byte(state, 32u32);
+                                raw_store32(meta + 16u64, 0u32);
+                                if !li_ol_fmt_expr_iter(obuf, osz, b0, raw_load64(obuf + u32_pair(toff + 16u32, 0u32)), peel, meta) {
+                                    ok = false;
+                                    break;
+                                }
+                                let _ = li_synth_push_byte(state, 41u32);
+                                cur_ty = raw_load64(obuf + u32_pair(toff + 24u32, 0u32));
+                                cur_val = raw_load64(obuf + u32_pair(loff + 24u32, 0u32));
+                                peel = peel + 1u32;
+                            }
+                            if ok {
+                                // Only emit Type-level defs (`Expr.sort u` with `u != Level.zero`, not `Prop`)
+                                let rtoff = li_ol_ptr_off(cur_ty, b0, osz);
+                                let is_type_sort = rtoff != 4294967295u32 &&
+                                    raw_load8(obuf + u32_pair(rtoff + 7u32, 0u32)) == 3u32 &&
+                                    raw_load64(obuf + u32_pair(rtoff + 8u32, 0u32)) != 1u64;
+                                if is_type_sort {
+                                    let _ = li_synth_push_byte(state, 32u32);
+                                    let _ = li_synth_push_byte(state, 58u32);
+                                    let _ = li_synth_push_byte(state, 32u32);
+                                    ok = li_ol_fmt_expr_iter(obuf, osz, b0, cur_ty, peel, meta);
+                                    if ok {
+                                        let _ = li_synth_push_byte(state, 32u32);
+                                        let _ = li_synth_push_byte(state, 58u32);
+                                        let _ = li_synth_push_byte(state, 61u32);
+                                        let _ = li_synth_push_byte(state, 32u32);
+                                        ok = li_ol_fmt_expr_iter(obuf, osz, b0, cur_val, peel, meta);
+                                    }
+                                    if ok { let _ = li_synth_push_byte(state, 10u32); }
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if !ok {
+                                raw_store32(raw_load64(state + STATE_SYNTH_SRC_BUF) + 8u64, saved_len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+
+    let synth_end = raw_load32(raw_load64(state + STATE_SYNTH_SRC_BUF) + 8u64);
+    u32_pair(synth_start, synth_end - synth_start)
+}
+
+fn li_probe_dir_for_olean(
+    arena: Address,
+    dir: Address,
+    dlen: U32,
+    mod_name: Address,
+    mlen: U32
+) -> U32 {
+    let cand = arena + LI_OFF_CAND;
+    let clen = li_build_mod_path(dir, dlen, mod_name, mlen, cand, true);
+    if clen == 0u32 { return 4294967295u32; }
+    let norm = arena + LI_OFF_NORM;
+    let nlen = li_normalize_path(cand, clen, norm, 4096u32);
+    if nlen == 0u32 { return 4294967295u32; }
+    let existing = li_find_node_by_norm(arena, norm, nlen);
+    if existing != 4294967295u32 { return existing; }
+    let fd = driver_open(norm, u32_pair(nlen, 0u32));
+    if !driver_valid_file(fd) { return 4294967295u32; }
+    let ext = driver_size(fd);
+    if ext < 96u64 || ext > 33554432u64 {
+        driver_close(fd);
+        return 4294967295u32;
+    }
+    let fsz = u32_low(ext);
+    let alloc_sz = ((ext + 4095u64) >> 12u64) << 12u64;
+    let obuf = checked_take_scratch(alloc_sz);
+    if obuf == 0u64 {
+        driver_close(fd);
+        return 4294967295u32;
+    }
+    let got = li_read_prefix(fd, fsz, obuf, fsz);
+    driver_close(fd);
+    let span = li_ol_extract_into_synth(compiler_state(), obuf, got, arena + LI_OFF_SCAN);
+    checked_release_scratch(obuf, alloc_sz, 0);
+    if span == 0u64 { return 4294967295u32; }
+    let synth_off = u32_low(span);
+    let synth_len = u32_high(span);
+    let flags = LI_NF_LEAN | LI_NF_SYNTH | (16384u32 << 16u32);
+    li_add_node(arena, norm, nlen, u32_pair(synth_off, 0u32), synth_len, flags)
+}
+
+fn li_append_mods_ctrl(mods: Address, mlen: U32, cap: U32) -> U32 {
+    // Append "Init.Control.Monad\0Init.Control.Except\0Init.Control.State\0Init.Control.Reader\0" (79 bytes)
+    if mlen + 80u32 > cap { return mlen; }
+    var p = mlen;
+    // Init.Control.Monad
+    raw_store8(mods + u32_pair(p, 0u32), 73u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 67u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 77u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 100u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 0u32);   p = p + 1u32;
+    // Init.Control.Except
+    raw_store8(mods + u32_pair(p, 0u32), 73u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 67u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 69u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 120u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 99u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 112u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 0u32);   p = p + 1u32;
+    // Init.Control.State
+    raw_store8(mods + u32_pair(p, 0u32), 73u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 67u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 83u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 0u32);   p = p + 1u32;
+    // Init.Control.Reader
+    raw_store8(mods + u32_pair(p, 0u32), 73u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 67u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 82u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 100u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+    raw_store8(mods + u32_pair(p, 0u32), 0u32);   p = p + 1u32;
+    p
+}
+
+fn li_load_node_edges(arena: Address, u: U32) -> Unit {
+    let nd = li_node_addr(arena, u);
+    let fl = raw_load32(nd + 12u64);
+    if (fl & LI_NF_LEAN) == 0u32 || (fl & LI_NF_SYNTH) != 0u32 { return; }
+    let file = raw_load64(nd);
+    let fsz = raw_load32(nd + 8u64);
+    let scan = arena + LI_OFF_SCAN;
+    let mods = arena + LI_OFF_MODS;
+    let r = li_read_prefix(file, fsz, scan, 4096u32);
+    let packed = li_scan_imports(scan, r, mods, 8192u32);
+    let saw_prelude = (packed >> 31u32) != 0u32;
+    let imp_cnt = (packed >> 16u32) & 32767u32;
+    var mods_len = packed & 65535u32;
+
+    let imp_path = arena + LI_OFF_POOL + u32_pair(raw_load32(nd + 16u64), 0u32);
+    let imp_len = raw_load32(nd + 20u64);
+    if imp_cnt > 0u32 && !saw_prelude && !li_path_has_stdlib_lean(imp_path, imp_len) {
+        mods_len = li_append_mods_ctrl(mods, mods_len, 8192u32);
+    }
+
+    let edge_start = raw_load32(arena + LI_OFF_META + LI_M_EDGE_CNT);
+    var edge_cnt = 0u32;
+    let edges_base = arena + LI_OFF_EDGES;
+    var p = 0u32;
+    while p < mods_len {
+        invariant p <= mods_len
+        decreases mods_len - p
+        var e = p;
+        while e < mods_len && raw_load8(mods + u32_pair(e, 0u32)) != 0u32 {
+            invariant e <= mods_len
+            decreases mods_len - e
+            e = e + 1u32;
+        }
+        if e > p {
+            let dep = li_resolve_module(arena, u, mods + u32_pair(p, 0u32), e - p);
+            if dep != 4294967295u32 {
+                let total_e = raw_load32(arena + LI_OFF_META + LI_M_EDGE_CNT);
+                if total_e < LI_MAX_EDGES {
+                    raw_store32(edges_base + (u32_pair(total_e, 0u32) << 2u64), dep);
+                    raw_store32(arena + LI_OFF_META + LI_M_EDGE_CNT, total_e + 1u32);
+                    edge_cnt = edge_cnt + 1u32;
+                }
+            }
+        }
+        if e >= mods_len { break; }
+        p = e + 1u32;
+    }
+    raw_store32(nd + 24u64, edge_start);
+    raw_store32(nd + 28u64, edge_cnt);
+}
+
+fn li_node_color(arena: Address, u: U32) -> U32 {
+    (raw_load32(li_node_addr(arena, u) + 12u64) >> LI_NF_COLOR_SHIFT) & 3u32
+}
+
+fn li_set_node_color(arena: Address, u: U32, c: U32) -> Unit {
+    let nd = li_node_addr(arena, u);
+    let fl = raw_load32(nd + 12u64) & (4294967295u32 ^ LI_NF_COLOR_MASK);
+    raw_store32(nd + 12u64, fl | ((c & 3u32) << LI_NF_COLOR_SHIFT));
+}
+
+fn li_dfs_from(arena: Address, root: U32) -> Unit {
+    if li_node_color(arena, root) == 2u32 { return; }
+    let stk = arena + LI_OFF_STACK;
+    let edges_base = arena + LI_OFF_EDGES;
+    let ord_base = arena + LI_OFF_ORDER;
+
+    li_set_node_color(arena, root, 1u32);
+    li_load_node_edges(arena, root);
+    raw_store32(stk, root);
+    raw_store32(stk + 4u64, 0u32);
+    var sp = 1u32;
+    var steps = 0u32;
+    while sp > 0u32 && steps < 16384u32 {
+        invariant steps <= 16384u32
+        decreases 16384u32 - steps
+        steps = steps + 1u32;
+        let top = sp - 1u32;
+        let slot = stk + (u32_pair(top, 0u32) << 3u64);
+        let u = raw_load32(slot);
+        let ei = raw_load32(slot + 4u64);
+        let nd = li_node_addr(arena, u);
+        let ec = raw_load32(nd + 28u64);
+        if ei < ec {
+            raw_store32(slot + 4u64, ei + 1u32);
+            let eidx = raw_load32(nd + 24u64) + ei;
+            let v = raw_load32(edges_base + (u32_pair(eidx, 0u32) << 2u64));
+            if li_node_color(arena, v) == 0u32 && sp < LI_MAX_NODES {
+                li_set_node_color(arena, v, 1u32);
+                li_load_node_edges(arena, v);
+                let nslot = stk + (u32_pair(sp, 0u32) << 3u64);
+                raw_store32(nslot, v);
+                raw_store32(nslot + 4u64, 0u32);
+                sp = sp + 1u32;
+            }
+        } else {
+            li_set_node_color(arena, u, 2u32);
+            sp = top;
+            let oc = raw_load32(arena + LI_OFF_META + LI_M_ORDER_CNT);
+            if oc < LI_MAX_NODES {
+                raw_store32(ord_base + (u32_pair(oc, 0u32) << 2u64), u);
+                raw_store32(arena + LI_OFF_META + LI_M_ORDER_CNT, oc + 1u32);
+            }
+        }
+    }
+}
+
+// Store a path string in `STATE_SYNTH_SRC_BUF` so it stays alive until `close_sources()`.
+fn li_persist_path(state: Address, src: Address, len: U32) -> Address {
+    var buf = raw_load64(state + STATE_SYNTH_SRC_BUF);
+    if buf == 0u64 {
+        let initial = 16384u64;
+        buf = checked_take_scratch(initial);
+        if buf == 0u64 { return 0u64; }
+        raw_store64(buf, initial);
+        raw_store32(buf + 8u64, 0u32);
+        raw_store32(buf + 12u64, 4294967295u32);
+        raw_store64(state + STATE_SYNTH_SRC_BUF, buf);
+    }
+    let cur_len = raw_load32(buf + 8u64);
+    let required = 16u64 + u32_pair(cur_len + len + 1u32, 0u32);
+    buf = synth_src_ensure(state, buf, cur_len, required);
+    if buf == 0u64 { return 0u64; }
+    let dst = buf + 16u64 + u32_pair(cur_len, 0u32);
+    memcpy(dst, src, u32_pair(len, 0u32));
+    raw_store8(dst + u32_pair(len, 0u32), 0u32);
+    raw_store32(buf + 8u64, cur_len + len + 1u32);
+    dst
+}
+
+fn li_rebuild_source_table(state: Address, arena: Address) -> Bool {
+    let orig_cnt = raw_load32(arena + LI_OFF_META + LI_M_ORIG_CNT);
+    let ord_base = arena + LI_OFF_ORDER;
+    var ord_cnt = raw_load32(arena + LI_OFF_META + LI_M_ORDER_CNT);
+    // Append any non-Lean original sources (e.g. `.dew` interop files) after resolved Lean modules.
+    var oi = 0u32;
+    while oi < orig_cnt {
+        invariant oi <= orig_cnt
+        decreases orig_cnt - oi
+        let nd = li_node_addr(arena, oi);
+        if (raw_load32(nd + 12u64) & LI_NF_LEAN) == 0u32 && ord_cnt < LI_MAX_NODES {
+            raw_store32(ord_base + (u32_pair(ord_cnt, 0u32) << 2u64), oi);
+            ord_cnt = ord_cnt + 1u32;
+        }
+        oi = oi + 1u32;
+    }
+    if ord_cnt == 0u32 { return true; }
+
+    // Pre-persist all path strings into STATE_SYNTH_SRC_BUF first so subsequent resizes cannot
+    // invalidate earlier pointers during table construction (and store offsets back in node+16).
+    let pool = arena + LI_OFF_POOL;
+    var k = 0u32;
+    while k < ord_cnt {
+        invariant k <= ord_cnt
+        decreases ord_cnt - k
+        let u = raw_load32(ord_base + (u32_pair(k, 0u32) << 2u64));
+        let nd = li_node_addr(arena, u);
+        let plen = raw_load32(nd + 20u64);
+        let poff = raw_load32(nd + 16u64);
+        let paddr = li_persist_path(state, pool + u32_pair(poff, 0u32), plen);
+        if paddr == 0u64 { return false; }
+        let sbuf = raw_load64(state + STATE_SYNTH_SRC_BUF);
+        raw_store32(nd + 16u64, u32_low(paddr - sbuf));
+        k = k + 1u32;
+    }
+
+    let sbuf_final = raw_load64(state + STATE_SYNTH_SRC_BUF);
+    raw_store32(state + STATE_EXTRA_SRC_COUNT, 0u32);
+    var cur_pos = 0u64;
+    k = 0u32;
+    while k < ord_cnt {
+        invariant k <= ord_cnt
+        decreases ord_cnt - k
+        let u = raw_load32(ord_base + (u32_pair(k, 0u32) << 2u64));
+        let nd = li_node_addr(arena, u);
+        let file = raw_load64(nd);
+        let sz = raw_load32(nd + 8u64);
+        let fl = raw_load32(nd + 12u64);
+        let rel_off = raw_load32(nd + 16u64);
+        let plen = raw_load32(nd + 20u64);
+        let begin = if k == 0u32 { 0u64 } else { cur_pos + 1u64 };
+        let end_pos = begin + u32_pair(sz, 0u32);
+        if end_pos >= 4294967295u64 { return false; }
+        let src_rec = make_source(state, k == 0u32);
+        if src_rec == 0u64 { return false; }
+        set_source(src_rec, file, u32_low(begin), u32_low(end_pos), sbuf_final + u32_pair(rel_off, 0u32), plen);
+        let tagged_mod = fl >> 16u32;
+        let pk = if (fl & LI_NF_SYNTH) != 0u32 { 5u32 } else { 0u32 };
+        raw_store32(src_rec + 28u64, (tagged_mod << 16u32) | pk);
+        cur_pos = end_pos;
+        k = k + 1u32;
+    }
+    true
+}
+
+fn resolve_lean_driver_imports(state: Address) -> Bool {
+    if !li_has_any_lean_source(state) { return true; }
+    if !li_any_lean_has_import(state) { return true; }
+
+    let arena = checked_take_scratch(LI_ARENA_BYTES);
+    if arena == 0u64 { return true; }
+    raw_store32(arena + LI_OFF_META + LI_M_LP_LEN, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_STD_LEN, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_NODE_CNT, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_EDGE_CNT, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_POOL_LEN, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_ORDER_CNT, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_ORIG_CNT, 0u32);
+    raw_store32(arena + LI_OFF_META + LI_M_OS, raw_load32(state + STATE_OS));
+
+    let lp_len = driver_env_lean_path(arena + LI_OFF_LEAN_PATH, 8192u32);
+    raw_store32(arena + LI_OFF_META + LI_M_LP_LEN, lp_len);
+    li_discover_stdlib_dir(arena);
+
+    // Seed initial opened sources into nodes[0..orig_cnt-1]
+    let norm = arena + LI_OFF_NORM;
+    let first = state + STATE_FIRST_SOURCE;
+    let f_plen = raw_load32(first + 24u64);
+    if f_plen > 0u32 {
+        let nlen = li_normalize_path(raw_load64(first + 16u64), f_plen, norm, 4096u32);
+        let tmod = raw_load32(first + 28u64) >> 16u32;
+        let is_lean = if (tmod & 61440u32) == 16384u32 { LI_NF_LEAN } else { 0u32 };
+        let fsz = raw_load32(first + 12u64) - raw_load32(first + 8u64);
+        let _ = li_add_node(arena, norm, nlen, raw_load64(first), fsz, is_lean | LI_NF_ORIG | (tmod << 16u32));
+    }
+    let extra_cnt = raw_load32(state + STATE_EXTRA_SRC_COUNT);
+    var ei = 0u32;
+    while ei < extra_cnt {
+        invariant ei <= extra_cnt
+        decreases extra_cnt - ei
+        let s = extra_source(ei);
+        let plen = raw_load32(s + 24u64);
+        if plen > 0u32 {
+            let nlen = li_normalize_path(raw_load64(s + 16u64), plen, norm, 4096u32);
+            let tmod = raw_load32(s + 28u64) >> 16u32;
+            let is_lean = if (tmod & 61440u32) == 16384u32 { LI_NF_LEAN } else { 0u32 };
+            let ssz = raw_load32(s + 12u64) - raw_load32(s + 8u64);
+            let _ = li_add_node(arena, norm, nlen, raw_load64(s), ssz, is_lean | LI_NF_ORIG | (tmod << 16u32));
+        }
+        ei = ei + 1u32;
+    }
+    let orig_cnt = raw_load32(arena + LI_OFF_META + LI_M_NODE_CNT);
+    raw_store32(arena + LI_OFF_META + LI_M_ORIG_CNT, orig_cnt);
+
+    // Run transitive DFS from every initial `.lean` file.
+    var ri = 0u32;
+    while ri < orig_cnt {
+        invariant ri <= orig_cnt
+        decreases orig_cnt - ri
+        if (raw_load32(li_node_addr(arena, ri) + 12u64) & LI_NF_LEAN) != 0u32 {
+            li_dfs_from(arena, ri);
+        }
+        ri = ri + 1u32;
+    }
+
+    let final_cnt = raw_load32(arena + LI_OFF_META + LI_M_NODE_CNT);
+    // If bundled `stdlib/lean/` modules were pulled in directly by `dewdrop-dew`, also attach
+    // companion `stdlib/lean_{core,nat,int,bitvec,list}.dew` runtime modules if not already opened.
+    if final_cnt > orig_cnt {
+        let std_len = raw_load32(arena + LI_OFF_META + LI_M_STD_LEN);
+        if std_len > 5u32 {
+            let parent_len = li_dirname_len(arena + LI_OFF_STDLIB, std_len);
+            if parent_len > 0u32 {
+                var used_stdlib_lean = false;
+                var ni = orig_cnt;
+                while ni < final_cnt {
+                    invariant ni <= final_cnt
+                    decreases final_cnt - ni
+                    let nd = li_node_addr(arena, ni);
+                    if li_path_has_stdlib_lean(arena + LI_OFF_POOL + u32_pair(raw_load32(nd + 16u64), 0u32), raw_load32(nd + 20u64)) {
+                        used_stdlib_lean = true;
+                        break;
+                    }
+                    ni = ni + 1u32;
+                }
+                if used_stdlib_lean {
+                    li_try_append_dew_stdlib(arena, arena + LI_OFF_STDLIB, parent_len);
+                }
+            }
+        }
+    }
+    var ok = true;
+    if raw_load32(arena + LI_OFF_META + LI_M_NODE_CNT) > orig_cnt {
+        ok = li_rebuild_source_table(state, arena);
+    }
+    checked_release_scratch(arena, LI_ARENA_BYTES, 0);
+    ok
+}
+
+fn li_try_open_dew_file(arena: Address, base: Address, blen: U32, name_id: U32) -> Unit {
+    if blen + 24u32 >= 4096u32 { return; }
+    let cand = arena + LI_OFF_CAND;
+    memcpy(cand, base, u32_pair(blen, 0u32));
+    var p = blen;
+    if raw_load8(cand + u32_pair(p - 1u32, 0u32)) != 47u32 {
+        raw_store8(cand + u32_pair(p, 0u32), 47u32);
+        p = p + 1u32;
+    }
+    // "lean_"
+    raw_store8(cand + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 95u32);  p = p + 1u32;
+    if name_id == 0u32 {
+        // core
+        raw_store8(cand + u32_pair(p, 0u32), 99u32);  p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 111u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 114u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    } else if name_id == 1u32 {
+        // nat
+        raw_store8(cand + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 97u32);  p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    } else if name_id == 2u32 {
+        // int
+        raw_store8(cand + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 110u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    } else if name_id == 3u32 {
+        // bitvec
+        raw_store8(cand + u32_pair(p, 0u32), 98u32);  p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 118u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 99u32);  p = p + 1u32;
+    } else {
+        // list
+        raw_store8(cand + u32_pair(p, 0u32), 108u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 105u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 115u32); p = p + 1u32;
+        raw_store8(cand + u32_pair(p, 0u32), 116u32); p = p + 1u32;
+    }
+    // ".dew\0"
+    raw_store8(cand + u32_pair(p, 0u32), 46u32);  p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 100u32); p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 101u32); p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 119u32); p = p + 1u32;
+    raw_store8(cand + u32_pair(p, 0u32), 0u32);
+    let norm = arena + LI_OFF_NORM;
+    let nlen = li_normalize_path(cand, p, norm, 4096u32);
+    if nlen == 0u32 || li_find_node_by_norm(arena, norm, nlen) != 4294967295u32 { return; }
+    let fd = driver_open(norm, u32_pair(nlen, 0u32));
+    if !driver_valid_file(fd) { return; }
+    let ext = driver_size(fd);
+    if ext >= 268435456u64 { driver_close(fd); return; }
+    let nid = li_add_node(arena, norm, nlen, fd, u32_low(ext), 0u32);
+    if nid != 4294967295u32 {
+        let oc = raw_load32(arena + LI_OFF_META + LI_M_ORDER_CNT);
+        if oc < LI_MAX_NODES {
+            raw_store32(arena + LI_OFF_ORDER + (u32_pair(oc, 0u32) << 2u64), nid);
+            raw_store32(arena + LI_OFF_META + LI_M_ORDER_CNT, oc + 1u32);
+        }
+    }
+}
+
+fn li_try_append_dew_stdlib(arena: Address, base: Address, blen: U32) -> Unit {
+    var k = 0u32;
+    while k < 5u32 {
+        invariant k <= 5u32
+        decreases 5u32 - k
+        li_try_open_dew_file(arena, base, blen, k);
+        k = k + 1u32;
+    }
+}

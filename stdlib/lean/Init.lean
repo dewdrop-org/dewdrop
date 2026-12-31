@@ -13,6 +13,11 @@ import Init.Data.Option
 import Init.Data.Prod
 import Init.Data.Sum
 import Init.Data.String
+import Init.Control.Monad
+import Init.Control.Except
+import Init.Control.State
+import Init.Control.Reader
+import Init.Control.Id
 
 -- --- Core Ordering type & helpers ---
 
