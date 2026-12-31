@@ -320,6 +320,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
             [str(dewtest), "self-host-matrix", "execution-probes"], text=True
         ).split()
         _ci_chmod_x([plat_dir / f"{name}{suffix}" for name in probe_names])
+    env = {**os.environ, "DEWLINK": str(dewlink.resolve())}
     _ci_run([
         dewtest, "self-host-native",
         "--compiler", binary,
@@ -331,7 +332,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
         "--execution-probe-directory", plat_dir,
         "--execution-probe-suffix", suffix,
         "--report", f"report-{platform_name}.json",
-    ])
+    ], env=env)
     _ci_run_stdlib_smoke(stdlib_smoke)
     archive_ext = ".zip" if is_windows else ".tar.gz"
     archive = out_dir / f"dewdrop-{platform_name}{archive_ext}"
@@ -346,7 +347,7 @@ def cmd_verify_native(arguments: list[str]) -> int:
     if is_windows:
         pkg_cmd.append("--windows")
     _ci_run(pkg_cmd)
-    _ci_run([sys.executable, str(ROOT / "scripts" / "check_installer_upgrade.py"), str(archive)])
+    _ci_run([sys.executable, str(ROOT / "scripts" / "check_installer_upgrade.py"), str(archive)], env=env)
     return 0
 
 

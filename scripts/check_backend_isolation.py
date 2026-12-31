@@ -82,30 +82,13 @@ def load_self_host_files() -> list[pathlib.Path]:
     return files
 
 
-def check_native_rc_clear_no_raw_indices(rel: str, stripped_src: str) -> list[str]:
+def check_native_rc_clear_retired(rel: str, stripped_src: str) -> list[str]:
     errors: list[str] = []
-    lines = stripped_src.splitlines()
-    found_fn = False
-    in_fn = False
-    seen_open_brace = False
-    depth = 0
-    for lineno, line in enumerate(lines, 1):
-        if not in_fn:
-            if not re.match(r"^\s*fn\s+native_rc_clear\b", line):
-                continue
-            found_fn = True
-            in_fn = True
-            seen_open_brace = False
-            depth = 0
-        if "{" in line:
-            seen_open_brace = True
-        if seen_open_brace and re.search(r"\brc\s*\[", line):
+    for lineno, line in enumerate(stripped_src.splitlines(), 1):
+        if re.search(r"\bnative_rc_clear\b", line):
             errors.append(
-                f"{rel}:{lineno}: native_rc_clear must delegate to target-owned helpers, not index rc[...]"
+                f"{rel}:{lineno}: retired native_rc_clear must not reappear (use target-owned rc helpers)"
             )
-        depth += line.count("{") - line.count("}")
-        if seen_open_brace and depth <= 0:
-            in_fn = False
     return errors
 
 
@@ -156,7 +139,7 @@ def main() -> int:
             continue
 
         if path.name == "native_machine.dew":
-            errors.extend(check_native_rc_clear_no_raw_indices(rel, stripped))
+            errors.extend(check_native_rc_clear_retired(rel, stripped))
             continue
 
         if path.name in ("vec_loop_plan.dew", "vec_idioms.dew"):

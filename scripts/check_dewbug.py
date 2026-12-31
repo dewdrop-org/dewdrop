@@ -630,9 +630,6 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
 
     # Session 10: Live attach + detach (attaches to a real stopped process via /proc/<pid>/exe and detaches cleanly)
     import signal as _sig
-    victim = subprocess.Popen([str(probe_dbg)], cwd=ROOT)
-    # Use a sleeping child process we can reliably attach to without racing exit
-    victim.wait(timeout=10)
     sleeper = subprocess.Popen([
         sys.executable, "-c",
         "import ctypes, time\n"

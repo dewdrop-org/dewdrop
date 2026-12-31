@@ -131,6 +131,8 @@ ll_win write_mem, WriteProcessMemory
 ll_win get_ctx, GetThreadContext
 ll_win set_ctx, SetThreadContext
 ll_win terminate, TerminateProcess
+ll_win get_env_strings, GetEnvironmentStringsW
+ll_win free_env_strings, FreeEnvironmentStringsW
 
 .globl ddf_win_debug_state_ptr
 ddf_win_debug_state_ptr:

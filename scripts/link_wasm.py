@@ -128,32 +128,7 @@ def import_limits_end(payload, pos):
 
 
 def imports(data):
-    for section, payload in sections(data):
-        if section != 2:
-            continue
-        count, pos = uleb(payload, 0)
-        for _ in range(count):
-            module, pos = read_name(payload, pos)
-            name, pos = read_name(payload, pos)
-            if pos >= len(payload):
-                raise ValueError("truncated Wasm import")
-            kind = payload[pos]
-            pos += 1
-            if kind == 0:
-                _, pos = uleb(payload, pos)
-            elif kind == 1:
-                pos = import_limits_end(payload, value_type_end(payload, pos))
-            elif kind == 2:
-                pos = import_limits_end(payload, pos)
-            elif kind == 3:
-                pos = value_type_end(payload, pos) + 1
-            elif kind == 4:
-                _, pos = uleb(payload, pos + 1)
-            else:
-                raise ValueError(f"unknown Wasm import kind {kind}")
-            yield module, name, kind
-        if pos != len(payload):
-            raise ValueError("invalid Wasm import section size")
+    yield from inspect_module(data)["imports"]
 
 
 def value_types(payload, pos):
@@ -167,61 +142,7 @@ def value_types(payload, pos):
 
 
 def function_signatures(data):
-    types = []
-    function_types = []
-    exported = {}
-    for section, payload in sections(data):
-        if section == 1:
-            count, pos = uleb(payload, 0)
-            for _ in range(count):
-                if pos >= len(payload) or payload[pos] != 0x60:
-                    raise ValueError("unsupported Wasm function type")
-                params, pos = value_types(payload, pos + 1)
-                results, pos = value_types(payload, pos)
-                types.append((params, results))
-            if pos != len(payload):
-                raise ValueError("invalid Wasm type section size")
-        elif section == 2:
-            count, pos = uleb(payload, 0)
-            for _ in range(count):
-                _, pos = read_name(payload, pos)
-                _, pos = read_name(payload, pos)
-                if pos >= len(payload):
-                    raise ValueError("truncated Wasm import")
-                kind = payload[pos]
-                pos += 1
-                if kind == 0:
-                    type_index, pos = uleb(payload, pos)
-                    function_types.append(type_index)
-                elif kind == 1:
-                    pos = import_limits_end(payload, value_type_end(payload, pos))
-                elif kind == 2:
-                    pos = import_limits_end(payload, pos)
-                elif kind == 3:
-                    pos = value_type_end(payload, pos) + 1
-                elif kind == 4:
-                    _, pos = uleb(payload, pos + 1)
-                else:
-                    raise ValueError(f"unknown Wasm import kind {kind}")
-            if pos != len(payload):
-                raise ValueError("invalid Wasm import section size")
-        elif section == 3:
-            count, pos = uleb(payload, 0)
-            for _ in range(count):
-                type_index, pos = uleb(payload, pos)
-                function_types.append(type_index)
-            if pos != len(payload):
-                raise ValueError("invalid Wasm function section size")
-        elif section == 7:
-            for name, kind, index in exports(payload):
-                if kind == 0:
-                    exported[name] = index
-    result = {}
-    for name, index in exported.items():
-        if index >= len(function_types) or function_types[index] >= len(types):
-            raise ValueError("invalid Wasm function type index")
-        result[name] = types[function_types[index]]
-    return result
+    return inspect_module(data)["signatures"]
 
 
 def inspect_module(data):

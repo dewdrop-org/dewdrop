@@ -56,7 +56,7 @@ synthesizes `"main"`, and `prelude_kind == 5` stores the byte offset within
 
 Each window descriptor stores its start and byte count as U32 at offsets 0
 and 4, and the U64 backing address at offset 8. The workspace begins with
-two 32 KiB source windows and then a 3 KiB artifact staging area. A window
+two 32 KiB source windows and then a 64 KiB artifact staging area. A window
 used by a small non-first source reads at most 4 KiB. Current and previous
 window positions are retained across files.
 
