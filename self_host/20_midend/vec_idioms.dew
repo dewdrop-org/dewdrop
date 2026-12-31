@@ -8634,6 +8634,24 @@ local fn vi_life_parse_byte_addr(tape: &InstructionTape, addr_in: U32, hdr: U32,
     true
 }
 
+local fn vi_life_parse_checked_idx(tape: &InstructionTape, idx_in: U32, hdr: U32, cols: Words, out: Words) -> Bool {
+    let idx32 = vp_unalias_it(tape, idx_in);
+    if idx32 < TAPE_FIRST_NODE || vi_op(tape, idx32) != OP_I32_ADD { return false; }
+    prove idx32 >= TAPE_FIRST_NODE;
+    let il = vi_u1(tape, idx32); let ir = vi_u2(tape, idx32);
+    var roff = 0u32; var col = 0u32;
+    if vi_is_inv(tape, il, hdr) { roff = il; col = ir; }
+    else if vi_is_inv(tape, ir, hdr) { roff = ir; col = il; }
+    else { return false; }
+    var ck = 3u32;
+    if col == cols[0] { ck = 0u32; }
+    else if col == cols[1] { ck = 1u32; }
+    else if col == cols[2] { ck = 2u32; }
+    else { return false; }
+    out.push(0u32); out.push(roff); out.push(ck);
+    true
+}
+
 local fn vi_life_match_cmp_const(tape: &InstructionTape, r: U32, op_want: U32, var_r: U32, k: U64) -> Bool {
     let rop = vi_op(tape, r);
     if rop != op_want { return false; }
@@ -8696,8 +8714,9 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
     }
     if x_upd == 0u32 { return false; }
 
-    // Pass 1: locate xm = (x-1)&mask, xp = (x+1)&mask, and the single 1-byte store nxt[yc + x].
-    var xm = 0u32; var xp = 0u32; var st_row = 0u32;
+    // Pass 1: locate xm = (x-1)&mask, xp = (x+1)&mask, and the single 1-byte store nxt[yc + x]
+    // (either raw `OP_MEM_STORE` or checked `SVC_ARRAY_SET32`/`SVC_VIEW_SET32` on `TY_U8`).
+    var xm = 0u32; var xp = 0u32; var st_row = 0u32; var is_raw = false;
     var r = body + 1u32;
     while r < lb {
         let op = vi_op(tape, r);
@@ -8708,7 +8727,19 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
             if st_row != 0u32 { return false; }
             let mf = vi_mem_op_flags(tape, r);
             if (mf & 15u32) != 1u32 || (mf & 416u32) != 0u32 { return false; }
-            st_row = r;
+            st_row = r; is_raw = true;
+        } else if op == OP_RUNTIME_CALL {
+            let svc = vi_p1(tape, r) & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_SET32 || svc == SVC_VIEW_SET32 {
+                if st_row != 0u32 { return false; }
+                let a0 = vi_p2(tape, r);
+                let a1 = if a0 >= TAPE_FIRST_NODE && a0 < r { vi_p2(tape, a0) } else { 0u32 };
+                let a2 = if a1 >= TAPE_FIRST_NODE && a1 < r { vi_p2(tape, a1) } else { 0u32 };
+                if a2 < TAPE_FIRST_NODE || a2 >= r { return false; }
+                let varg = vi_u1(tape, a2);
+                if varg < TAPE_FIRST_NODE || vi_ty(tape, varg) != TY_U8 { return false; }
+                st_row = r; is_raw = false;
+            }
         }
         r = r + 1u32;
     }
@@ -8716,9 +8747,21 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
 
     let cols = vi_buf(sc.s1); vi_push2(cols, xm, x_phi); cols.push(xp);
     let st_info = vi_buf(sc.s2);
-    if !vi_life_parse_byte_addr(tape, vi_p1(tape, st_row), hdr, cols, st_info) { return false; }
-    if st_info[2] != 1u32 { return false; }
-    let nxt_ptr = st_info[0]; let yc = st_info[1];
+    var nxt_ptr = 0u32;
+    var yc = 0u32;
+    if is_raw {
+        if !vi_life_parse_byte_addr(tape, vi_p1(tape, st_row), hdr, cols, st_info) { return false; }
+        if st_info[2] != 1u32 { return false; }
+        nxt_ptr = st_info[0]; yc = st_info[1];
+    } else {
+        let sa0 = vi_p2(tape, st_row);
+        let sa1 = vi_p2(tape, sa0);
+        nxt_ptr = vi_u1(tape, sa0);
+        if !vi_is_inv(tape, nxt_ptr, hdr) { return false; }
+        if !vi_life_parse_checked_idx(tape, vi_p1(tape, sa1), hdr, cols, st_info) { return false; }
+        if st_info[2] != 1u32 { return false; }
+        yc = st_info[1];
+    }
 
     // Pass 2: classify all 9 u8 loads from `cur`, track 3 row offsets (ym, yc, yp),
     // and track bitmasks of 8-neighbor addition trees.
@@ -8741,18 +8784,31 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
             inner_br = r;
             r = r + 1u32; continue;
         }
-        if op == OP_MEM_STORE {
-            if r != st_row { return false; }
+        if r == st_row {
             r = r + 1u32; continue;
         }
+        if op == OP_MEM_STORE { return false; }
         if vi_p4(tape, r) > lb { return false; }
-        if op == OP_MEM_LOAD {
-            let mf = vi_mem_op_flags(tape, r);
-            if (mf & 15u32) != 1u32 || (mf & 432u32) != 0u32 { return false; }
+        if (is_raw && op == OP_MEM_LOAD) || (!is_raw && op == OP_RUNTIME_CALL) {
+            var base_c = 0u32;
             let _ = reset_words(linfo, 0u32);
-            if !vi_life_parse_byte_addr(tape, vi_p1(tape, r), hdr, cols, linfo) { return false; }
-            if cur_ptr == 0u32 { cur_ptr = linfo[0]; ld0 = r; }
-            else if cur_ptr != linfo[0] { return false; }
+            if is_raw {
+                let mf = vi_mem_op_flags(tape, r);
+                if (mf & 15u32) != 1u32 || (mf & 432u32) != 0u32 { return false; }
+                if !vi_life_parse_byte_addr(tape, vi_p1(tape, r), hdr, cols, linfo) { return false; }
+                base_c = linfo[0];
+            } else {
+                let lsvc = vi_p1(tape, r) & RUNTIME_SVC_MASK;
+                if (lsvc != SVC_ARRAY_GET32 && lsvc != SVC_VIEW_GET32) || vi_ty(tape, r) != TY_U8 { return false; }
+                let la0 = vi_p2(tape, r);
+                let la1 = if la0 >= TAPE_FIRST_NODE && la0 < r { vi_p2(tape, la0) } else { 0u32 };
+                if la1 < TAPE_FIRST_NODE || la1 >= r { return false; }
+                base_c = vi_u1(tape, la0);
+                if !vi_is_inv(tape, base_c, hdr) { return false; }
+                if !vi_life_parse_checked_idx(tape, vi_p1(tape, la1), hdr, cols, linfo) { return false; }
+            }
+            if cur_ptr == 0u32 { cur_ptr = base_c; ld0 = r; }
+            else if cur_ptr != base_c { return false; }
             let ro = linfo[1]; let ck = linfo[2];
             var rslot = 3u32;
             if ro == yc { rslot = 1u32; }
@@ -8767,6 +8823,23 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
             } else {
                 sum_rows.push(r);
                 sum_masks.push(bit);
+            }
+            r = r + 1u32; continue;
+        }
+        if op == OP_U32_FROM_U8 {
+            let usrc = vi_u1(tape, r);
+            if usrc == alive_row {
+                alive_row = r;
+            } else {
+                var ui = 0u32;
+                while ui < sum_rows.length {
+                    if sum_rows[ui] == usrc {
+                        sum_rows.push(r);
+                        sum_masks.push(sum_masks[ui]);
+                        break;
+                    }
+                    ui = ui + 1u32;
+                }
             }
             r = r + 1u32; continue;
         }
@@ -8787,7 +8860,7 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
             }
         } else if op != OP_I64_ADD && op != OP_I64_EXTEND_I32_U && op != OP_I32_SUB &&
             op != OP_I32_AND && op != OP_I32_OR && op != OP_I32_EQ && op != OP_I32_NE &&
-            op != OP_SELECT && op != OP_REBRAND && op != OP_U32_FROM_U8 {
+            op != OP_SELECT && op != OP_REBRAND && op != OP_U32_FROM_U8 && op != OP_CONST {
             return false;
         }
         r = r + 1u32;
@@ -8797,7 +8870,7 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
     }
 
     // Pass 3: verify stored value is `(n == 3) || (n == 2 && alive != 0)` (either 1-branch diamond or select/or).
-    var val = vi_u2(tape, st_row);
+    var val = if is_raw { vi_u2(tape, st_row) } else { vi_u1(tape, vi_p2(tape, vi_p2(tape, vi_p2(tape, st_row)))) };
     if vi_op(tape, val) == OP_I32_AND {
         let vl = vi_u1(tape, val); let vr = vi_u2(tape, val);
         if vi_ceq(tape, vr, 255u64) { val = vl; }
@@ -8848,7 +8921,8 @@ local fn vi_try_life_byte_row_raw(tape: &InstructionTape, prof: TargetProfile, h
 
     let hinfo = vi_set_hinfo(sc, u32_pair(hdr, lb), u32_pair(br, body), u32_pair(exit_blk, x_phi), u32_pair(x_upd, lim), u32_pair(1u32, 0u32));
     let inv_phis = vi_buf(sc.inv_phis);
-    let streams = vi_buf(sc.streams); vi_push_stream0(streams, cur_ptr, u32_pair(0u32, VSTREAM_FLAG_READ | VSTREAM_FLAG_RAW_PTR), ld0); vi_push_stream0(streams, nxt_ptr, u32_pair(0u32, VSTREAM_FLAG_WRITE | VSTREAM_FLAG_RAW_PTR), st_row);
+    let raw_bit = if is_raw { VSTREAM_FLAG_RAW_PTR } else { 0u32 };
+    let streams = vi_buf(sc.streams); vi_push_stream0(streams, cur_ptr, u32_pair(0u32, VSTREAM_FLAG_READ | raw_bit), ld0); vi_push_stream0(streams, nxt_ptr, u32_pair(0u32, VSTREAM_FLAG_WRITE | raw_bit), st_row);
     let invs = vi_buf(sc.invs); vi_push4(invs, ym, 0u32, yc, 0u32); vi_push2(invs, yp, 0u32);
     let inds = vi_buf(sc.inds); vi_push4(inds, x_phi, x_upd, 1u32, 2u32 << 8);
     let accs = vi_buf(sc.accs);    let nodes = vi_buf(sc.nodes); vi_push4(nodes, VEC_PLAN_IDIOM, 0u32, VEC_IDIOM_BYTE_LIFE_ROW, 0u32);
@@ -9314,7 +9388,7 @@ fn vec_idiom_try_raw_loop_masked_it(tape: &InstructionTape, prof: TargetProfile,
     let has_i64 = (rsum & VP_SUM_HAS_I64) != 0u32;
     let has_bitop = (rsum & VP_SUM_HAS_BITOP) != 0u32;
     let has_rt = (rsum & VP_SUM_HAS_RT_MEM) != 0u32;
-    if has_float && (imask & (1u32 << VEC_IDIOM_FUSED_LOOPS)) != 0u32 {
+    if (imask & (1u32 << VEC_IDIOM_FUSED_LOOPS)) != 0u32 {
         let fused_end = vi_try_fused_loops_raw_it(tape, prof, hdr, sc);
         if fused_end != 0u32 { return fused_end; }
     }
@@ -9325,7 +9399,7 @@ fn vec_idiom_try_raw_loop_masked_it(tape: &InstructionTape, prof: TargetProfile,
         if has_u8 && (imask & (1u32 << VEC_IDIOM_STRIDED_STORE)) != 0u32 && vi_try_strided_u8_store_raw(tape, prof, hdr, sc) { return 1u32; }
         if has_load && has_i64 && has_bitop && (imask & (1u32 << VEC_IDIOM_BITBOARD_LIFE)) != 0u32 &&
             vi_try_bitboard_life_raw4(tape, prof, hdr, sc) { return 1u32; }
-        if has_raw && has_load && has_u8 && (imask & (1u32 << VEC_IDIOM_BYTE_LIFE_ROW)) != 0u32 &&
+        if has_load && has_u8 && (imask & (1u32 << VEC_IDIOM_BYTE_LIFE_ROW)) != 0u32 &&
             vi_try_life_byte_row_raw(tape, prof, hdr, sc) { return 1u32; }
         if has_load && (has_sel || has_br) && (imask & (1u32 << VEC_IDIOM_REV_DP_MAX)) != 0u32 &&
             vi_try_rev_dp_max_raw(tape, prof, hdr, sc) { return 1u32; }
