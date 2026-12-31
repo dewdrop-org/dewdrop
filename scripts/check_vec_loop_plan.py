@@ -130,6 +130,7 @@ fn pure_instruction(op: U32) -> Bool { op >= 65u32 && op < 582u32 }
 fn packed_mem_op(op: U32) -> Bool { op >= OP_PACKED_MEM_FIRST && op <= 594u32 }
 fn native_effect_op(op: U32) -> Bool { op >= 600u32 && op <= OP_NATIVE_EFFECT_LAST }
 fn byte_reduce_opcode(op: U32) -> Bool { op >= 192u32 && op <= 197u32 }
+fn nso_unalias_it(tape: &InstructionTape, id: U32) -> U32 { if id < TAPE_FIRST_NODE || id >= tape.len() { id } else { tape.unalias(NodeId::NodeId(id)).raw() } }
 fn debug_tape_preserved(tape: Words) -> Bool { (tape[6] & TAPE_FLAG_DEBUG_PRESERVED) != 0u32 }
 fn vector_type(ty: U32) -> Bool { ty >= TY_VEC_FIRST && ty <= TY_VEC_LAST }
 fn float_type(ty: U32) -> Bool { ty == TY_F32 || ty == TY_F64 }
