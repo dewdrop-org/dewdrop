@@ -1278,6 +1278,344 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         rc, stderr = c20c.close()
     assert rc == 0, f"DAP session 20c (output.dew binary stdout) exited {rc}: {stderr!r}"
 
+    # Session 21: DAP `launch` with `args`, `cwd`, `env` (+ restart preserving launch config)
+    cli_src = work / "launch_args_probe.dew"
+    cli_src.write_text(
+        'pub fn main() -> U32 {\n'
+        '    let n = args_count();\n'
+        '    let buf: Array<U8> = [];\n'
+        '    var i = 1u32;\n'
+        '    while i < n {\n'
+        '        let a: Array<U8> = [];\n'
+        '        if args_get(i, &a) {\n'
+        '            bytes_append_string(&buf, "ARG=");\n'
+        '            var k = 0u32;\n'
+        '            while k < a.length { buf.push(a[k]); k = k + 1u32; }\n'
+        '            buf.push(10u8);\n'
+        '        }\n'
+        '        i = i + 1u32;\n'
+        '    }\n'
+        '    let ev: Array<U8> = [];\n'
+        '    if env_get("DEWBUG_TEST_ENV", &ev) {\n'
+        '        bytes_append_string(&buf, "ENV=");\n'
+        '        var k = 0u32;\n'
+        '        while k < ev.length { buf.push(ev[k]); k = k + 1u32; }\n'
+        '        buf.push(10u8);\n'
+        '    }\n'
+        '    let cwd_b: Array<U8> = [];\n'
+        '    if env_cwd(&cwd_b) {\n'
+        '        bytes_append_string(&buf, "CWD=");\n'
+        '        var k = 0u32;\n'
+        '        while k < cwd_b.length { buf.push(cwd_b[k]); k = k + 1u32; }\n'
+        '        buf.push(10u8);\n'
+        '    }\n'
+        '    let _ = write_bytes(&buf);\n'
+        '    10u32 + n\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    probe_cli = work / "probe-launch-args"
+    subprocess.run(
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(ROOT / "build/dewdrop-dew"),
+         "--opt=debug", "--debug-info=full", "--debug-runtime=off",
+         "-o", str(probe_cli),
+         str(ROOT / "stdlib/bytes.dew"), str(ROOT / "stdlib/args.dew"),
+         str(ROOT / "stdlib/env.dew"), str(ROOT / "stdlib/io.dew"), str(cli_src)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    sub_cwd = work / "custom_cwd_dir"
+    sub_cwd.mkdir()
+    c21 = DapClient(dap_bin)
+    try:
+        assert c21.request("initialize")["success"]
+        c21.wait_event("initialized")
+        # Non-string arg element rejected cleanly before launching
+        r_bad_args = c21.request("launch", {"program": str(probe_cli), "args": [123]})
+        assert r_bad_args["success"] is False, r_bad_args
+        # Valid args + cwd + env
+        r_ok = c21.request("launch", {
+            "program": str(probe_cli),
+            "args": ["alpha", "two words", "--flag=42"],
+            "cwd": str(sub_cwd),
+            "env": {"DEWBUG_TEST_ENV": "hello_from_dap"},
+        })
+        assert r_ok["success"], r_ok
+        # Set BP on line 30 (`let _ = write_bytes(&buf);`) to verify restart preserves args/cwd/env too
+        r_bp = c21.request("setBreakpoints", {
+            "source": {"path": str(cli_src)},
+            "breakpoints": [{"line": 30}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c21.request("configurationDone")["success"]
+        assert c21.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        # Restart, clear BP, run to exit and verify stdout reflects args, cwd, and env
+        assert c21.request("setBreakpoints", {"source": {"path": str(cli_src)}, "breakpoints": []})["success"]
+        assert c21.request("restart")["success"]
+        ev_ex = c21.wait_event("exited")
+        assert ev_ex["body"]["exitCode"] == 14, ev_ex  # 10 + 4 (argv[0] + 3 extra args)
+        c21.wait_event("terminated")
+        stdout_text = "".join(
+            ev["body"]["output"]
+            for ev in c21.events
+            if ev.get("event") == "output" and ev["body"].get("category") == "stdout"
+        )
+        assert "ARG=alpha\n" in stdout_text, stdout_text
+        assert "ARG=two words\n" in stdout_text, stdout_text
+        assert "ARG=--flag=42\n" in stdout_text, stdout_text
+        assert "ENV=hello_from_dap\n" in stdout_text, stdout_text
+        assert f"CWD={sub_cwd.resolve()}\n" in stdout_text, stdout_text
+        assert c21.request("disconnect")["success"]
+    finally:
+        rc, stderr = c21.close()
+    assert rc == 0, f"DAP session 21 (launch args/cwd/env + restart) exited {rc}: {stderr!r}"
+
+    # Session 22: Automatic stop-on-Dew-trap (exit 70) on checked bounds traps WITHOUT manual BPs,
+    # even when built with `--debug-runtime=off`! Tests both Array<U32> bounds (trap 11) and byte index (trap 37).
+    trap_arr_src = work / "trap_bounds_arr.dew"
+    trap_arr_src.write_text(
+        'fn trigger_arr_oob(bad_idx: U32) -> U32 {\n'
+        '    let items: Array<U32> = [10u32, 20u32, 30u32];\n'
+        '    let secret = bad_idx + 100u32;\n'
+        '    let v = items[bad_idx];\n'
+        '    v + secret\n'
+        '}\n'
+        'pub fn main() -> U32 { trigger_arr_oob(7u32) }\n',
+        encoding="utf-8",
+    )
+    probe_trap_arr = work / "probe-trap-arr-off"
+    subprocess.run(
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(ROOT / "build/dewdrop-dew"),
+         "--opt=debug", "--debug-info=full", "--debug-runtime=off",
+         "-o", str(probe_trap_arr), str(trap_arr_src)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c22a = DapClient(dap_bin)
+    try:
+        assert c22a.request("initialize")["success"]
+        c22a.wait_event("initialized")
+        assert c22a.request("launch", {"program": str(probe_trap_arr)})["success"]
+        # Zero manual breakpoints set!
+        assert c22a.request("configurationDone")["success"]
+        ev_exc = c22a.wait_event("stopped")
+        assert ev_exc["body"]["reason"] == "exception", ev_exc
+        r_ei = c22a.request("exceptionInfo", {"threadId": 1})
+        assert r_ei["success"] and r_ei["body"]["exceptionId"] == "dew.checked.11", r_ei
+        assert "array index out of bounds" in r_ei["body"]["description"], r_ei
+        frames = c22a.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        oob_frames = [f for f in frames if f["name"] == "trigger_arr_oob"]
+        assert oob_frames and oob_frames[0]["line"] == 4, frames
+        a22, l22, _, _ = frame_vars(c22a, oob_frames[0]["id"])
+        assert a22["bad_idx"]["value"] == "7" and l22["secret"]["value"] == "107", (a22, l22)
+        assert c22a.request("continue", {"threadId": 1})["success"]
+        assert c22a.wait_event("exited")["body"]["exitCode"] == 70
+        c22a.wait_event("terminated")
+        assert c22a.request("disconnect")["success"]
+    finally:
+        rc, stderr = c22a.close()
+    assert rc == 0, f"DAP session 22a (auto array bounds trap --debug-runtime=off) exited {rc}: {stderr!r}"
+
+    trap_byte_src = work / "trap_bounds_byte.dew"
+    trap_byte_src.write_text(
+        'fn trigger_byte_oob(s: String, idx: U32) -> U32 {\n'
+        '    let tag = idx * 3u32;\n'
+        '    let b = s[idx];\n'
+        '    u32_from_u8(b) + tag\n'
+        '}\n'
+        'pub fn main() -> U32 { trigger_byte_oob("abc", 9u32) }\n',
+        encoding="utf-8",
+    )
+    probe_trap_byte = work / "probe-trap-byte-off"
+    subprocess.run(
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(ROOT / "build/dewdrop-dew"),
+         "--opt=debug", "--debug-info=full", "--debug-runtime=off",
+         "-o", str(probe_trap_byte), str(ROOT / "stdlib/types.dew"), str(trap_byte_src)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c22b = DapClient(dap_bin)
+    try:
+        assert c22b.request("initialize")["success"]
+        c22b.wait_event("initialized")
+        assert c22b.request("launch", {"program": str(probe_trap_byte)})["success"]
+        assert c22b.request("configurationDone")["success"]
+        ev_exc = c22b.wait_event("stopped")
+        assert ev_exc["body"]["reason"] == "exception", ev_exc
+        r_ei = c22b.request("exceptionInfo", {"threadId": 1})
+        assert r_ei["success"] and r_ei["body"]["exceptionId"] == "dew.checked.37", r_ei
+        assert "byte index out of bounds" in r_ei["body"]["description"], r_ei
+        frames = c22b.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        bf = [f for f in frames if f["name"] == "trigger_byte_oob"]
+        assert bf and bf[0]["line"] == 3, frames
+        a22b, l22b, _, _ = frame_vars(c22b, bf[0]["id"])
+        assert a22b["idx"]["value"] == "9" and l22b["tag"]["value"] == "27", (a22b, l22b)
+        assert c22b.request("continue", {"threadId": 1})["success"]
+        assert c22b.wait_event("exited")["body"]["exitCode"] == 70
+        c22b.wait_event("terminated")
+        assert c22b.request("disconnect")["success"]
+    finally:
+        rc, stderr = c22b.close()
+    assert rc == 0, f"DAP session 22b (auto byte bounds trap --debug-runtime=off) exited {rc}: {stderr!r}"
+
+    # Session 23: Multi-threaded `spawn`/`join` worker thread breakpoint (23a) and worker bounds trap (23b)
+    mt_bp_src = work / "mt_worker_bp.dew"
+    mt_bp_src.write_text(
+        'fn worker_job(seed: U32) -> U32 {\n'
+        '    let doubled = seed * 2u32;\n'
+        '    doubled + 1u32\n'
+        '}\n'
+        'pub fn main() -> U32 {\n'
+        '    let t1 = spawn worker_job(10u32);\n'
+        '    let t2 = spawn worker_job(10u32);\n'
+        '    let a = join t1;\n'
+        '    let b = join t2;\n'
+        '    a + b\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    probe_mt_bp = work / "probe-mt-bp"
+    subprocess.run(
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(ROOT / "build/dewdrop-dew"),
+         "--opt=debug", "--debug-info=full", "--debug-runtime=inspect",
+         "-o", str(probe_mt_bp), str(mt_bp_src)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c23a = DapClient(dap_bin)
+    try:
+        assert c23a.request("initialize")["success"]
+        c23a.wait_event("initialized")
+        assert c23a.request("launch", {"program": str(probe_mt_bp)})["success"]
+        r_bp = c23a.request("setBreakpoints", {
+            "source": {"path": str(mt_bp_src)},
+            "breakpoints": [{"line": 3}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c23a.request("configurationDone")["success"]
+        hits = 0
+        saw_multi_threads = False
+        while True:
+            ev = c23a.read_msg()
+            if ev.get("type") == "event" and ev.get("event") == "stopped":
+                assert ev["body"]["reason"] == "breakpoint", ev
+                stop_tid = ev["body"]["threadId"]
+                r_th = c23a.request("threads")
+                assert r_th["success"] and len(r_th["body"]["threads"]) >= 1, r_th
+                if len(r_th["body"]["threads"]) >= 2:
+                    saw_multi_threads = True
+                r_st = c23a.request("stackTrace", {"threadId": stop_tid})
+                assert r_st["success"] and r_st["body"]["stackFrames"], r_st
+                f0 = r_st["body"]["stackFrames"][0]
+                assert f0["name"] == "worker_job" and f0["line"] == 3, f0
+                r_ev = c23a.request("evaluate", {"frameId": f0["id"], "expression": "doubled + 1u32"})
+                assert r_ev["success"] and r_ev["body"]["result"] == "21", r_ev
+                hits += 1
+                assert c23a.request("continue", {"threadId": stop_tid})["success"]
+            elif ev.get("type") == "event" and ev.get("event") == "exited":
+                assert ev["body"]["exitCode"] == 42, ev
+                break
+        assert hits == 2, f"expected 2 worker breakpoint hits, got {hits}"
+        assert saw_multi_threads, "expected >= 2 live OS threads reported during spawn/join"
+        c23a.wait_event("terminated")
+        assert c23a.request("disconnect")["success"]
+    finally:
+        rc, stderr = c23a.close()
+    assert rc == 0, f"DAP session 23a (multi-thread worker BP) exited {rc}: {stderr!r}"
+
+    mt_trap_src = work / "mt_worker_trap.dew"
+    mt_trap_src.write_text(
+        'fn worker_trap(bad_idx: U32) -> U32 {\n'
+        '    let data: Array<U32> = [5u32, 6u32];\n'
+        '    let marker = bad_idx + 50u32;\n'
+        '    data[bad_idx] + marker\n'
+        '}\n'
+        'pub fn main() -> U32 {\n'
+        '    let t1 = spawn worker_trap(9u32);\n'
+        '    join t1\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    probe_mt_trap = work / "probe-mt-trap"
+    subprocess.run(
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(ROOT / "build/dewdrop-dew"),
+         "--opt=debug", "--debug-info=full", "--debug-runtime=off",
+         "-o", str(probe_mt_trap), str(mt_trap_src)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c23b = DapClient(dap_bin)
+    try:
+        assert c23b.request("initialize")["success"]
+        c23b.wait_event("initialized")
+        assert c23b.request("launch", {"program": str(probe_mt_trap)})["success"]
+        assert c23b.request("configurationDone")["success"]
+        ev_exc = c23b.wait_event("stopped")
+        assert ev_exc["body"]["reason"] == "exception", ev_exc
+        stop_tid = ev_exc["body"]["threadId"]
+        r_ei = c23b.request("exceptionInfo", {"threadId": stop_tid})
+        assert r_ei["success"] and r_ei["body"]["exceptionId"] == "dew.checked.11", r_ei
+        r_st = c23b.request("stackTrace", {"threadId": stop_tid})
+        assert r_st["success"], r_st
+        wt_frames = [f for f in r_st["body"]["stackFrames"] if f["name"] == "worker_trap"]
+        assert wt_frames and wt_frames[0]["line"] == 4, r_st["body"]["stackFrames"]
+        a23, l23, _, _ = frame_vars(c23b, wt_frames[0]["id"])
+        assert a23["bad_idx"]["value"] == "9" and l23["marker"]["value"] == "59", (a23, l23)
+        assert c23b.request("continue", {"threadId": stop_tid})["success"]
+        assert c23b.wait_event("exited")["body"]["exitCode"] == 70
+        c23b.wait_event("terminated")
+        assert c23b.request("disconnect")["success"]
+    finally:
+        rc, stderr = c23b.close()
+    assert rc == 0, f"DAP session 23b (multi-thread worker bounds trap --debug-runtime=off) exited {rc}: {stderr!r}"
+
+    # Session 24: Large binary stdout (> 200 KiB > 3x Linux 64 KiB pipe buffer) must never deadlock DAP!
+    big_out_src = work / "big_stdout.dew"
+    big_out_src.write_text(
+        'pub fn main() -> U32 {\n'
+        '    let chunk: Array<U8> = [];\n'
+        '    var i = 0u32;\n'
+        '    while i < 4096u32 {\n'
+        '        chunk.push(65u8);\n'
+        '        i = i + 1u32;\n'
+        '    }\n'
+        '    var r = 0u32;\n'
+        '    while r < 52u32 {\n'
+        '        let _ = write_bytes(&chunk);\n'
+        '        r = r + 1u32;\n'
+        '    }\n'
+        '    42u32\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    probe_big_out = work / "probe-big-stdout"
+    subprocess.run(
+        (str(ROOT / "build" / "dew"), "build", "--compiler", str(ROOT / "build/dewdrop-dew"),
+         "--opt=debug", "--debug-info=full", "--debug-runtime=off",
+         "-o", str(probe_big_out), str(ROOT / "stdlib/bytes.dew"), str(ROOT / "stdlib/io.dew"), str(big_out_src)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    c24 = DapClient(dap_bin)
+    try:
+        assert c24.request("initialize")["success"]
+        c24.wait_event("initialized")
+        assert c24.request("launch", {"program": str(probe_big_out)})["success"]
+        assert c24.request("configurationDone")["success"]
+        ev_ex = c24.wait_event("exited")
+        assert ev_ex["body"]["exitCode"] == 42, ev_ex
+        c24.wait_event("terminated")
+        assert c24.request("disconnect")["success"]
+    finally:
+        rc, stderr = c24.close()
+    assert rc == 0, f"DAP session 24 (200 KiB stdout non-deadlock) exited {rc}: {stderr!r}"
+
+    # Session 24b: Non-DAP CLI `dewbug run` smoke checks (args, auto-trap backtrace, worker trap, --break)
+    r_cli_ok = subprocess.run([str(dap_bin), "run", str(probe_cli), "one", "two"], cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert r_cli_ok.returncode == 13, (r_cli_ok.returncode, r_cli_ok.stdout, r_cli_ok.stderr)
+    r_cli_trap = subprocess.run([str(dap_bin), "run", str(probe_trap_arr)], cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert r_cli_trap.returncode == 70, (r_cli_trap.returncode, r_cli_trap.stderr)
+    assert "Dew checked trap 11" in r_cli_trap.stderr and "trigger_arr_oob" in r_cli_trap.stderr, r_cli_trap.stderr
+    r_cli_mt = subprocess.run([str(dap_bin), "run", str(probe_mt_trap)], cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert r_cli_mt.returncode == 70, (r_cli_mt.returncode, r_cli_mt.stderr)
+    assert "Dew checked trap 11" in r_cli_mt.stderr and "worker_trap" in r_cli_mt.stderr, r_cli_mt.stderr
+    r_cli_bp = subprocess.run([str(dap_bin), "run", "--break", f"{mt_bp_src}:3", str(probe_mt_bp)], cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert r_cli_bp.returncode == 0 and "stopped on breakpoint" in r_cli_bp.stderr and "worker_job" in r_cli_bp.stderr, (r_cli_bp.returncode, r_cli_bp.stderr)
+
 
 def run_wasm_fixture_checks(compiler: Path, wasmtime: str, work: Path):
     """Compile and verify all 6 Dew-syntax Wasm debug fixtures (linked+provider, memory, trap, scalar, failure, tasks) exclusively through dewbug."""
@@ -1751,7 +2089,7 @@ def main():
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
             run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work)
-            print(f"  [ok] dewbug self-hosted stdio DAP server passed 20-session parity suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            print(f"  [ok] dewbug self-hosted stdio DAP server passed 24-session parity suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
 
             # Exclusive dewbug verification of all fixtures/debug/wasm/ artifacts (+ scalar/failure/tasks) via dewbug.wasm
             run_wasm_fixture_checks(args.compiler, args.wasmtime, work)

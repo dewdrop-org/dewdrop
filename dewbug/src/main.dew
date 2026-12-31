@@ -548,7 +548,7 @@ pub fn main() -> U32 {
 
 #feature(mode == "dap" && debugger_host)
 fn dewbug_print_help() -> Unit {
-    let msg = "dewbug - Dewdrop self-hosted Debug Adapter Protocol (DAP) debugger\n\nUsage:\n  dewbug [--stdio]         Start the DAP debug adapter over stdio (default)\n  dewbug --version | -V    Print version information and exit\n  dewbug --help | -h       Print this help message and exit\n\nBuild a debuggable Dew executable:\n  dew build --opt=debug --debug-info=full --debug-runtime=inspect -o app src/main.dew\n\nConnect a DAP client (such as the Dewdrop VS Code extension) to `dewbug` over stdio.\n";
+    let msg = "dewbug - Dewdrop self-hosted Debug Adapter Protocol (DAP) debugger\n\nUsage:\n  dewbug [--stdio]                           Start the DAP debug adapter over stdio (default)\n  dewbug run [options] [--] <prog> [args...] Run a Dew binary, stop on trap/BP, print backtrace\n  dewbug --version | -V                      Print version information and exit\n  dewbug --help | -h                         Print this help message and exit\n\nOptions for `dewbug run`:\n  --break FILE:LINE                          Set a source line breakpoint (repeatable)\n  --break-fn NAME                            Set a function breakpoint (repeatable)\n  --cwd DIR                                  Working directory for the target process\n  --no-trap-stop                             Do not stop automatically on Dew checked traps\n\nBuild a debuggable Dew executable:\n  dew build --opt=debug --debug-info=full --debug-runtime=inspect -o app src/main.dew\n\nConnect a DAP client (such as the Dewdrop VS Code extension) to `dewbug` over stdio.\n";
     if msg.len == 0u32 { return; }
     prove msg.len > 0u32
     let _ = write(msg);
@@ -563,9 +563,341 @@ fn dewbug_print_version() -> Unit {
 }
 
 #feature(mode == "dap" && debugger_host)
+fn dewbug_cli_print_stop_report(
+    state: &Array<U32>,
+    elf: &Array<U8>,
+    sess_u32: &Array<U32>,
+    sess_u64: &Array<U64>,
+) -> U32 {
+    returns(r => r == 0u32 || r == 1u32 || r == 70u32)
+    let report: Array<U8> = [];
+    let exc_kind = state[DAP_ST_STOP_EXC_KIND];
+    let fcode = state[DAP_ST_LAST_FAULT_CODE];
+    let dtid = dap_os_tid_to_dap_tid(state, dap_active_tid(state));
+    if exc_kind == 1u32 {
+        bytes_append_string(&report, "dewbug: stopped on Dew checked trap ");
+        dap_push_u64(&report, u32_pair(fcode, 0u32));
+        bytes_append_string(&report, " (");
+        bytes_append_string(&report, dap_trap_message(fcode));
+        bytes_append_string(&report, ")");
+    } else if exc_kind == 2u32 {
+        bytes_append_string(&report, "dewbug: stopped on native signal ");
+        dap_push_u64(&report, u32_pair(fcode, 0u32));
+    } else {
+        bytes_append_string(&report, "dewbug: stopped on breakpoint");
+    }
+    bytes_append_string(&report, " [thread ");
+    dap_push_u64(&report, u32_pair(dtid, 0u32));
+    bytes_append_string(&report, "]\n");
+
+    let nframes = dap_capture_frames(state, elf, sess_u32, sess_u64);
+    let files: Array<U32> = [];
+    let rows: Array<U32> = [];
+    let fns: Array<U32> = [];
+    dap_u32_load_slice(sess_u32, state[DAP_ST_FILES_OFF], state[DAP_ST_FILES_LEN], &files);
+    dap_u32_load_slice(sess_u32, state[DAP_ST_ROWS_OFF], state[DAP_ST_ROWS_LEN], &rows);
+    dap_u32_load_slice(sess_u32, state[DAP_ST_FNS_OFF], state[DAP_ST_FNS_LEN], &fns);
+
+    var fi = 0u32;
+    while fi < nframes {
+        invariant fi <= nframes
+        decreases nframes - fi
+        let fpc = sess_u64[DAP_U64_FRAME_PCS_OFF + fi];
+        bytes_append_string(&report, "  #");
+        dap_push_u64(&report, u32_pair(fi, 0u32));
+        bytes_append_string(&report, " ");
+        let fn_i = ll_dwarf_find_fn(&fns, fpc);
+        if fn_i != 4294967295u32 {
+            let fb = fn_i * 12u32;
+            var k = fns[fb];
+            let ke = fns[fb + 1u32];
+            while k < ke && k < elf.length { report.push(elf[k]); k = k + 1u32; }
+        } else {
+            bytes_append_string(&report, "<native>");
+        }
+        let ln = ll_dwarf_pc_to_line(&rows, fpc);
+        if ln.found && ln.file_idx * 2u32 + 1u32 < files.length {
+            bytes_append_string(&report, " at ");
+            let fbase = ln.file_idx * 2u32;
+            var k = files[fbase];
+            let ke = files[fbase + 1u32];
+            while k < ke && k < elf.length { report.push(elf[k]); k = k + 1u32; }
+            bytes_append_string(&report, ":");
+            dap_push_u64(&report, u32_pair(ln.line, 0u32));
+            if ln.column > 0u32 {
+                bytes_append_string(&report, ":");
+                dap_push_u64(&report, u32_pair(ln.column, 0u32));
+            }
+        }
+        report.push(10u8);
+        fi = fi + 1u32;
+    }
+    let _ = write_err_bytes(&report);
+    if exc_kind == 1u32 { 70u32 } else if exc_kind == 2u32 { 1u32 } else { 0u32 }
+}
+
+#feature(mode == "dap" && debugger_host)
+fn dewbug_cli_run(argc: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let prog: Array<U8> = [];
+    let cwd: Array<U8> = [];
+    let bp_files: Array<U8> = [];
+    let bp_meta: Array<U32> = []; // [path_s, path_e, line]
+    let bp_fns: Array<U8> = [];
+    let bp_fn_meta: Array<U32> = []; // [name_s, name_e]
+    let target_args: Array<U8> = [];
+    let target_arg_meta: Array<U32> = []; // [s, e]
+    var no_trap_stop = false;
+    var parsing_opts = true;
+    let arg: Array<U8> = [];
+    var i = 2u32;
+    while i < argc {
+        invariant i <= argc
+        decreases argc - i
+        ll_clear_u8(&arg);
+        if args_get(i, &arg) {
+            if parsing_opts && prog.length == 0u32 {
+                if args_buf_eq_str(&arg, "--help") || args_buf_eq_str(&arg, "-h") {
+                    dewbug_print_help();
+                    return 0u32;
+                }
+                if args_buf_eq_str(&arg, "--") {
+                    parsing_opts = false;
+                    i = i + 1u32;
+                    continue;
+                }
+                if args_buf_eq_str(&arg, "--no-trap-stop") {
+                    no_trap_stop = true;
+                    i = i + 1u32;
+                    continue;
+                }
+                if args_buf_eq_str(&arg, "--cwd") {
+                    if i + 1u32 >= argc {
+                        let _ = write_err("dewbug run: --cwd requires a directory argument\n");
+                        return 2u32;
+                    }
+                    i = i + 1u32;
+                    ll_clear_u8(&cwd);
+                    let _ = args_get(i, &cwd);
+                    i = i + 1u32;
+                    continue;
+                }
+                if args_buf_eq_str(&arg, "--break-fn") {
+                    if i + 1u32 >= argc {
+                        let _ = write_err("dewbug run: --break-fn requires a function name\n");
+                        return 2u32;
+                    }
+                    i = i + 1u32;
+                    ll_clear_u8(&arg);
+                    if args_get(i, &arg) && arg.length > 0u32 {
+                        let s = bp_fns.length;
+                        var k = 0u32;
+                        while k < arg.length { bp_fns.push(arg[k]); k = k + 1u32; }
+                        bp_fn_meta.push(s);
+                        bp_fn_meta.push(bp_fns.length);
+                    }
+                    i = i + 1u32;
+                    continue;
+                }
+                if args_buf_eq_str(&arg, "--break") {
+                    if i + 1u32 >= argc {
+                        let _ = write_err("dewbug run: --break requires FILE:LINE\n");
+                        return 2u32;
+                    }
+                    i = i + 1u32;
+                    ll_clear_u8(&arg);
+                    if args_get(i, &arg) && arg.length > 0u32 {
+                        var colon = arg.length;
+                        var ci = arg.length;
+                        while ci > 0u32 {
+                            ci = ci - 1u32;
+                            if arg[ci] == 58u8 { colon = ci; break; }
+                        }
+                        if colon == 0u32 || colon + 1u32 >= arg.length {
+                            let _ = write_err("dewbug run: --break expects FILE:LINE\n");
+                            return 2u32;
+                        }
+                        let ln = dap_parse_u32_slice(&arg, colon + 1u32, arg.length);
+                        if ln == 0u32 {
+                            let _ = write_err("dewbug run: invalid line number in --break\n");
+                            return 2u32;
+                        }
+                        let s = bp_files.length;
+                        var k = 0u32;
+                        while k < colon { bp_files.push(arg[k]); k = k + 1u32; }
+                        bp_meta.push(s);
+                        bp_meta.push(bp_files.length);
+                        bp_meta.push(ln);
+                    }
+                    i = i + 1u32;
+                    continue;
+                }
+                if arg.length > 0u32 && arg[0u32] == 45u8 {
+                    let _ = write_err("dewbug run: unknown option: ");
+                    let _ = write_err_bytes(&arg);
+                    let _ = write_err("\n");
+                    return 2u32;
+                }
+            }
+            if prog.length == 0u32 {
+                var k = 0u32;
+                while k < arg.length { prog.push(arg[k]); k = k + 1u32; }
+            } else {
+                let s = target_args.length;
+                var k = 0u32;
+                while k < arg.length { target_args.push(arg[k]); k = k + 1u32; }
+                target_arg_meta.push(s);
+                target_arg_meta.push(target_args.length);
+            }
+        }
+        i = i + 1u32;
+    }
+    if prog.length == 0u32 {
+        let _ = write_err("dewbug run: missing target program\nRun 'dewbug --help' for usage.\n");
+        return 2u32;
+    }
+
+    let state: Array<U32> = [];
+    let elf: Array<U8> = [];
+    let sess_u32: Array<U32> = [];
+    let sess_u64: Array<U64> = [];
+    let payload: Array<U8> = [];
+    let out_wire: Array<U8> = [];
+    dap_session_init(&state, &sess_u32, &sess_u64, DAP_TRANSPORT_BUFFER);
+
+    var seq = 1u32;
+    // 1. initialize
+    bytes_append_string(&payload, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"linesStartAt1\":true,\"columnsStartAt1\":true}}");
+    let _ = dap_handle_request(&state, &payload, &out_wire, &elf, &sess_u32, &sess_u64);
+    seq = seq + 1u32;
+
+    // 2. launch with program, args, cwd
+    ll_clear_u8(&payload);
+    ll_clear_u8(&out_wire);
+    bytes_append_string(&payload, "{\"seq\":");
+    dap_push_u64(&payload, u32_pair(seq, 0u32));
+    bytes_append_string(&payload, ",\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":");
+    let _ = json_quote(&prog, &payload);
+    if target_arg_meta.length >= 2u32 {
+        bytes_append_string(&payload, ",\"args\":[");
+        let n_args = target_arg_meta.length / 2u32;
+        var ai = 0u32;
+        let one: Array<U8> = [];
+        while ai < n_args {
+            invariant ai <= n_args
+            decreases n_args - ai
+            if ai > 0u32 { payload.push(44u8); }
+            ll_clear_u8(&one);
+            var k = target_arg_meta[ai * 2u32];
+            let ke = target_arg_meta[ai * 2u32 + 1u32];
+            while k < ke && k < target_args.length { one.push(target_args[k]); k = k + 1u32; }
+            let _ = json_quote(&one, &payload);
+            ai = ai + 1u32;
+        }
+        payload.push(93u8);
+    }
+    if cwd.length > 0u32 {
+        bytes_append_string(&payload, ",\"cwd\":");
+        let _ = json_quote(&cwd, &payload);
+    }
+    bytes_append_string(&payload, "}}");
+    let _ = dap_handle_request(&state, &payload, &out_wire, &elf, &sess_u32, &sess_u64);
+    if state[DAP_ST_PHASE] != DAP_PHASE_CONFIGURING {
+        let _ = write_err("dewbug run: failed to launch target: ");
+        let _ = write_err_bytes(&prog);
+        let _ = write_err("\n");
+        return 2u32;
+    }
+    seq = seq + 1u32;
+
+    // 3. Optional --no-trap-stop
+    if no_trap_stop {
+        ll_clear_u8(&payload);
+        ll_clear_u8(&out_wire);
+        bytes_append_string(&payload, "{\"seq\":");
+        dap_push_u64(&payload, u32_pair(seq, 0u32));
+        bytes_append_string(&payload, ",\"type\":\"request\",\"command\":\"setExceptionBreakpoints\",\"arguments\":{\"filters\":[]}}");
+        let _ = dap_handle_request(&state, &payload, &out_wire, &elf, &sess_u32, &sess_u64);
+        seq = seq + 1u32;
+    }
+
+    // 4. Optional --break FILE:LINE
+    var bi = 0u32;
+    let one_file: Array<U8> = [];
+    while bi + 2u32 < bp_meta.length {
+        ll_clear_u8(&one_file);
+        var k = bp_meta[bi];
+        let ke = bp_meta[bi + 1u32];
+        while k < ke && k < bp_files.length { one_file.push(bp_files[k]); k = k + 1u32; }
+        let bline = bp_meta[bi + 2u32];
+        ll_clear_u8(&payload);
+        ll_clear_u8(&out_wire);
+        bytes_append_string(&payload, "{\"seq\":");
+        dap_push_u64(&payload, u32_pair(seq, 0u32));
+        bytes_append_string(&payload, ",\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":");
+        let _ = json_quote(&one_file, &payload);
+        bytes_append_string(&payload, "},\"breakpoints\":[{\"line\":");
+        dap_push_u64(&payload, u32_pair(bline, 0u32));
+        bytes_append_string(&payload, "}]}}");
+        let _ = dap_handle_request(&state, &payload, &out_wire, &elf, &sess_u32, &sess_u64);
+        seq = seq + 1u32;
+        bi = bi + 3u32;
+    }
+
+    // 5. Optional --break-fn NAME
+    if bp_fn_meta.length >= 2u32 {
+        ll_clear_u8(&payload);
+        ll_clear_u8(&out_wire);
+        bytes_append_string(&payload, "{\"seq\":");
+        dap_push_u64(&payload, u32_pair(seq, 0u32));
+        bytes_append_string(&payload, ",\"type\":\"request\",\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[");
+        let nfns = bp_fn_meta.length / 2u32;
+        var fi = 0u32;
+        let one_fn: Array<U8> = [];
+        while fi < nfns {
+            invariant fi <= nfns
+            decreases nfns - fi
+            if fi > 0u32 { payload.push(44u8); }
+            ll_clear_u8(&one_fn);
+            var k = bp_fn_meta[fi * 2u32];
+            let ke = bp_fn_meta[fi * 2u32 + 1u32];
+            while k < ke && k < bp_fns.length { one_fn.push(bp_fns[k]); k = k + 1u32; }
+            bytes_append_string(&payload, "{\"name\":");
+            let _ = json_quote(&one_fn, &payload);
+            payload.push(125u8);
+            fi = fi + 1u32;
+        }
+        bytes_append_string(&payload, "]}}");
+        let _ = dap_handle_request(&state, &payload, &out_wire, &elf, &sess_u32, &sess_u64);
+        seq = seq + 1u32;
+    }
+
+    // 6. configurationDone -> run until trap, breakpoint, or exit
+    ll_clear_u8(&payload);
+    ll_clear_u8(&out_wire);
+    bytes_append_string(&payload, "{\"seq\":");
+    dap_push_u64(&payload, u32_pair(seq, 0u32));
+    bytes_append_string(&payload, ",\"type\":\"request\",\"command\":\"configurationDone\"}");
+    let _ = dap_handle_request(&state, &payload, &out_wire, &elf, &sess_u32, &sess_u64);
+
+    if state[DAP_ST_PHASE] == DAP_PHASE_STOPPED {
+        let rc = dewbug_cli_print_stop_report(&state, &elf, &sess_u32, &sess_u64);
+        let _ = dap_session_cleanup(&state, &sess_u64, true);
+        return rc;
+    }
+    let exit_code = state[DAP_ST_LAST_EXIT_CODE];
+    let _ = dap_session_cleanup(&state, &sess_u64, true);
+    exit_code & 255u32
+}
+
+#feature(mode == "dap" && debugger_host)
 pub fn main() -> U32 {
     let argc = args_count();
     if argc > 1u32 {
+        let first: Array<U8> = [];
+        if args_get(1u32, &first) && args_buf_eq_str(&first, "run") {
+            return dewbug_cli_run(argc);
+        }
         let arg: Array<U8> = [];
         var i = 1u32;
         while i < argc {
@@ -611,7 +943,8 @@ proof "dewbug phase and layout entry invariants" {
     prove DAP_PHASE_RUNNING < DAP_PHASE_STOPPED
     prove DAP_PHASE_STOPPED < DAP_PHASE_EXITED
     prove DAP_PHASE_EXITED < DAP_PHASE_DISCONNECTED
-    prove DAP_ST_LEN == 76u32
+    prove DAP_ST_LEN == 80u32
     prove DAP_ST_RT_SCRATCH_COUNT < DAP_ST_LEN
     prove DAP_ST_FRAME_FDES_LEN < DAP_ST_TYP_CACHE_MAGIC && DAP_ST_TYP_CACHE_MAGIC < DAP_ST_LEN
+    prove DAP_ST_FAULT_BP_COUNT < DAP_ST_LEN
 }

@@ -5,6 +5,9 @@
 
 extern "dew.platform" {
     fn mac_posix_spawn(pid_out: Address, path: Address, file_actions: Address, attrp: Address, argv: Address, envp: Address) -> U32 = "posix_spawn";
+    fn mac_spawn_fa_init(fa: Address) -> U32 = "posix_spawn_file_actions_init";
+    fn mac_spawn_fa_addchdir(fa: Address, path: Address) -> U32 = "posix_spawn_file_actions_addchdir_np";
+    fn mac_spawn_fa_destroy(fa: Address) -> U32 = "posix_spawn_file_actions_destroy";
     fn mac_spawnattr_init(attr: Address) -> U32 = "posix_spawnattr_init";
     fn mac_spawnattr_setflags(attr: Address, flags: U32) -> U32 = "posix_spawnattr_setflags";
     fn mac_spawnattr_destroy(attr: Address) -> U32 = "posix_spawnattr_destroy";
@@ -183,8 +186,71 @@ fn mac_clear_launched_if(pid: U32) -> Unit {
     if raw_load32(launched) == pid { raw_store32(launched, 0u32); }
 }
 
-// Launch executable suspended via posix_spawn(POSIX_SPAWN_START_SUSPENDED = 0x0080).
-export fn ds_dbg_host_launch(path: U64) -> U64 {
+fn mac_cfg_byte(slot: Address, is_bytes: Bool, idx: U32) -> U32 {
+    returns(b => b <= 255u32)
+    let base = raw_load64(slot + 16);
+    if is_bytes {
+        raw_load8(base + u32_pair(idx, 0u32)) & 255u32
+    } else {
+        raw_load8(base + (u32_pair(idx, 0u32) << 2)) & 255u32
+    }
+}
+
+fn mac_cfg_u32_le(slot: Address, is_bytes: Bool, off: U32) -> U32 {
+    let b0 = mac_cfg_byte(slot, is_bytes, off) & 255u32;
+    let b1 = mac_cfg_byte(slot, is_bytes, off + 1u32) & 255u32;
+    let b2 = mac_cfg_byte(slot, is_bytes, off + 2u32) & 255u32;
+    let b3 = mac_cfg_byte(slot, is_bytes, off + 3u32) & 255u32;
+    prove b0 <= 255u32 && b3 <= 255u32
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn mac_cfg_copy_cstr(slot: Address, is_bytes: Bool, off: U32, len: U32, dst: Address) -> Bool {
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let b = mac_cfg_byte(slot, is_bytes, off + i) & 255u32;
+        if b == 0u32 { return false; }
+        raw_store8(dst + u32_pair(i, 0u32), b);
+        i = i + 1u32;
+    }
+    raw_store8(dst + u32_pair(len, 0u32), 0u32);
+    true
+}
+
+fn mac_env_key_matches(entry_ptr: Address, override_ptr: Address) -> Bool {
+    var i = 0u32;
+    while i < 4096u32 {
+        invariant i <= 4096u32
+        decreases 4096u32 - i
+        let ob = raw_load8(override_ptr + u32_pair(i, 0u32));
+        let eb = raw_load8(entry_ptr + u32_pair(i, 0u32));
+        if ob == 0u32 || ob == 61u32 {
+            return eb == 61u32;
+        }
+        if eb != ob { return false; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn mac_cstr_has_eq(ptr: Address) -> Bool {
+    var i = 0u32;
+    while i < 4096u32 {
+        invariant i <= 4096u32
+        decreases 4096u32 - i
+        let b = raw_load8(ptr + u32_pair(i, 0u32));
+        if b == 0u32 { return false; }
+        if b == 61u32 { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Launch executable suspended via posix_spawn(POSIX_SPAWN_START_SUSPENDED = 0x0080)
+// with optional args/cwd/env encoded in `launch_cfg`.
+export fn ds_dbg_host_launch(path: U64, launch_cfg: U64) -> U64 {
     let path_slot = borrowed_slot(path);
     let path_bytes = raw_load32(path_slot);
     if path_bytes == 0 { return 0u64; }
@@ -194,27 +260,185 @@ export fn ds_dbg_host_launch(path: U64) -> U64 {
     if page == 0 { return 0u64; }
     var pid_res = 0u64;
     if mac_copy_path(path_slot, page, path_bytes) {
-        let argv = page + 4096;
-        let envp = page + 4112;
-        let attr = page + 4128;
-        let pid_box = page + 4256;
+        let cwd_buf = page + 4096u64;
+        let exec_buf = page + 8192u64;
+        let argv = page + 12288u64;
+        let attr = page + 14336u64;
+        let fa = page + 14592u64;
+        let pid_box = page + 14848u64;
+        let envp = page + 16384u64;
+        let ovr_ptrs = page + 22528u64;
+        let pool_base = page + 24576u64;
+        let pool_cap = 40960u32;
+        var pool_used = 0u32;
+        var argc = 1u32;
         raw_store64(argv, page);
-        raw_store64(argv + 8, 0u64);
-        raw_store64(envp, 0u64);
-        raw_store32(pid_box, 0u32);
-        if mac_spawnattr_init(attr) == 0u32 {
-            mac_spawnattr_setflags(attr, 128u32); // POSIX_SPAWN_START_SUSPENDED
-            if mac_posix_spawn(pid_box, page, 0, attr, argv, envp) == 0u32 {
-                let spawned = raw_load32(pid_box);
-                raw_store32(mac_pending_stop_slot(), spawned);
-                raw_store32(mac_launched_pid_slot(), spawned);
-                pid_res = u32_pair(spawned, 0);
+        var has_cwd = false;
+        var env_ovr_count = 0u32;
+        var cfg_ok = true;
+
+        let cfg_slot = borrowed_slot(launch_cfg);
+        let cfg_len = raw_load32(cfg_slot);
+        let cfg_is_bytes = slot_is_bytes(cfg_slot);
+        if cfg_len >= 12u32 {
+            var pos = 0u32;
+            let extra_argc = mac_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+            pos = pos + 4u32;
+            if extra_argc > 256u32 { cfg_ok = false; }
+            var ai = 0u32;
+            while cfg_ok && ai < extra_argc {
+                if pos > cfg_len || cfg_len - pos < 4u32 { cfg_ok = false; break; }
+                let alen = mac_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if alen > cfg_len - pos || alen >= pool_cap || pool_used > pool_cap - alen - 1u32 {
+                    cfg_ok = false;
+                    break;
+                }
+                let dst = pool_base + u32_pair(pool_used, 0u32);
+                if !mac_cfg_copy_cstr(cfg_slot, cfg_is_bytes, pos, alen, dst) { cfg_ok = false; break; }
+                raw_store64(argv + (u32_pair(argc, 0u32) << 3), dst);
+                argc = argc + 1u32;
+                pool_used = pool_used + alen + 1u32;
+                pos = pos + alen;
+                ai = ai + 1u32;
             }
-            mac_spawnattr_destroy(attr);
+            if cfg_ok && pos <= cfg_len && cfg_len - pos >= 4u32 {
+                let cwd_len = mac_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if cwd_len > cfg_len - pos || cwd_len >= 4096u32 {
+                    cfg_ok = false;
+                } else if cwd_len > 0u32 {
+                    if !mac_cfg_copy_cstr(cfg_slot, cfg_is_bytes, pos, cwd_len, cwd_buf) {
+                        cfg_ok = false;
+                    } else {
+                        has_cwd = true;
+                    }
+                    pos = pos + cwd_len;
+                }
+            }
+            if cfg_ok && pos <= cfg_len && cfg_len - pos >= 4u32 {
+                let ecnt = mac_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if ecnt > 256u32 { cfg_ok = false; }
+                var ei = 0u32;
+                while cfg_ok && ei < ecnt {
+                    if pos > cfg_len || cfg_len - pos < 4u32 { cfg_ok = false; break; }
+                    let kvlen = mac_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                    pos = pos + 4u32;
+                    if kvlen == 0u32 || kvlen > cfg_len - pos || kvlen >= pool_cap || pool_used > pool_cap - kvlen - 1u32 {
+                        cfg_ok = false;
+                        break;
+                    }
+                    let dst = pool_base + u32_pair(pool_used, 0u32);
+                    if !mac_cfg_copy_cstr(cfg_slot, cfg_is_bytes, pos, kvlen, dst) { cfg_ok = false; break; }
+                    raw_store64(ovr_ptrs + (u32_pair(env_ovr_count, 0u32) << 3), dst);
+                    env_ovr_count = env_ovr_count + 1u32;
+                    pool_used = pool_used + kvlen + 1u32;
+                    pos = pos + kvlen;
+                    ei = ei + 1u32;
+                }
+            }
+        }
+        raw_store64(argv + (u32_pair(argc, 0u32) << 3), 0u64);
+
+        if cfg_ok {
+            var exec_path = page;
+            if has_cwd && raw_load8(page) != 47u32 {
+                if macos_proc_getcwd(exec_buf, 4096u64) != 0u64 {
+                    let cur_len = proc_cstr_len(exec_buf);
+                    if cur_len > 0u32 && cur_len + 1u32 + path_bytes < 4096u32 {
+                        raw_store8(exec_buf + u32_pair(cur_len, 0u32), 47u32);
+                        memcpy(exec_buf + u32_pair(cur_len + 1u32, 0u32), page, u32_pair(path_bytes + 1u32, 0u32));
+                        exec_path = exec_buf;
+                    }
+                }
+            }
+            let parent_env = proc_envp();
+            var final_envp = envp;
+            if env_ovr_count == 0u32 {
+                if parent_env != 0u64 {
+                    final_envp = parent_env;
+                } else {
+                    raw_store64(envp, 0u64);
+                }
+            } else {
+                var e_out = 0u32;
+                if parent_env != 0u64 {
+                    var pcur = parent_env;
+                    var pcnt = 0u32;
+                    while pcnt < 512u32 && e_out < 512u32 {
+                        invariant pcnt <= 512u32
+                        decreases 512u32 - pcnt
+                        let entry = raw_load64(pcur);
+                        if entry == 0u64 { break; }
+                        var overridden = false;
+                        var oi = 0u32;
+                        while oi < env_ovr_count {
+                            invariant oi <= env_ovr_count
+                            decreases env_ovr_count - oi
+                            let optr = raw_load64(ovr_ptrs + (u32_pair(oi, 0u32) << 3));
+                            if mac_env_key_matches(entry, optr) { overridden = true; break; }
+                            oi = oi + 1u32;
+                        }
+                        if !overridden {
+                            raw_store64(envp + (u32_pair(e_out, 0u32) << 3), entry);
+                            e_out = e_out + 1u32;
+                        }
+                        pcur = pcur + 8u64;
+                        pcnt = pcnt + 1u32;
+                    }
+                }
+                var oi = 0u32;
+                while oi < env_ovr_count && e_out < 760u32 {
+                    let optr = raw_load64(ovr_ptrs + (u32_pair(oi, 0u32) << 3));
+                    if mac_cstr_has_eq(optr) {
+                        raw_store64(envp + (u32_pair(e_out, 0u32) << 3), optr);
+                        e_out = e_out + 1u32;
+                    }
+                    oi = oi + 1u32;
+                }
+                raw_store64(envp + (u32_pair(e_out, 0u32) << 3), 0u64);
+            }
+            raw_store32(pid_box, 0u32);
+            var fa_arg = 0u64;
+            var fa_ready = true;
+            if has_cwd {
+                if mac_spawn_fa_init(fa) == 0u32 {
+                    if mac_spawn_fa_addchdir(fa, cwd_buf) == 0u32 {
+                        fa_arg = fa;
+                    } else {
+                        mac_spawn_fa_destroy(fa);
+                        fa_ready = false;
+                    }
+                } else {
+                    fa_ready = false;
+                }
+            }
+            if fa_ready && mac_spawnattr_init(attr) == 0u32 {
+                mac_spawnattr_setflags(attr, 128u32); // POSIX_SPAWN_START_SUSPENDED
+                if mac_posix_spawn(pid_box, exec_path, fa_arg, attr, argv, final_envp) == 0u32 {
+                    let spawned = raw_load32(pid_box);
+                    raw_store32(mac_pending_stop_slot(), spawned);
+                    raw_store32(mac_launched_pid_slot(), spawned);
+                    pid_res = u32_pair(spawned, 0);
+                }
+                mac_spawnattr_destroy(attr);
+            }
+            if fa_arg != 0u64 {
+                mac_spawn_fa_destroy(fa);
+            }
         }
     }
     checked_release_scratch(page, 65536, 4096);
     pid_res
+}
+
+export fn ds_dbg_host_list_threads(pid: U32, out_tids: U64) -> U32 {
+    if pid == 0u32 { return 0u32; }
+    prove pid >= 1u32
+    let out_slot = borrowed_slot(out_tids);
+    push_slot32(out_slot, pid);
+    1u32
 }
 
 export fn ds_dbg_host_attach(pid: U32) -> U64 {

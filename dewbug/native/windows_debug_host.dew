@@ -5,6 +5,7 @@
 
 extern "dew.platform" {
     fn win_create_proc_debug(wide_path: Address, si: Address, pi: Address) -> U32 = "ddf_win_create_proc_debug";
+    fn win_create_proc_debug_ex(wide_path: Address, wide_cmd: Address, wide_env: Address, wide_cwd: Address, si: Address, pi: Address) -> U32 = "ddf_win_create_proc_debug_ex";
     fn win_debug_active(pid: U32) -> U32 = "ddf_win_debug_active";
     fn win_debug_stop(pid: U32) -> U32 = "ddf_win_debug_stop";
     fn win_wait_debug(ev: Address, timeout_ms: U32) -> U32 = "ddf_win_wait_debug";
@@ -166,7 +167,80 @@ export fn ds_dbg_host_read_file(path: U64, output: U64, limit: U32) -> Bool {
     ok
 }
 
-export fn ds_dbg_host_launch(path: U64) -> U64 {
+fn win_cfg_byte(slot: Address, is_bytes: Bool, idx: U32) -> U32 {
+    returns(b => b <= 255u32)
+    let base = raw_load64(slot + 16);
+    if is_bytes {
+        raw_load8(base + u32_pair(idx, 0u32)) & 255u32
+    } else {
+        raw_load8(base + (u32_pair(idx, 0u32) << 2)) & 255u32
+    }
+}
+
+fn win_cfg_u32_le(slot: Address, is_bytes: Bool, off: U32) -> U32 {
+    let b0 = win_cfg_byte(slot, is_bytes, off) & 255u32;
+    let b1 = win_cfg_byte(slot, is_bytes, off + 1u32) & 255u32;
+    let b2 = win_cfg_byte(slot, is_bytes, off + 2u32) & 255u32;
+    let b3 = win_cfg_byte(slot, is_bytes, off + 3u32) & 255u32;
+    prove b0 <= 255u32 && b3 <= 255u32
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn win_buf_put8(dst: Address, out: U32, cap: U32, ch: U32) -> U32 {
+    returns(r => r <= cap)
+    if out < cap {
+        raw_store8(dst + u32_pair(out, 0u32), ch);
+        out + 1u32
+    } else {
+        cap
+    }
+}
+
+fn win_cmd_append_quoted(dst: Address, cur_len: U32, cap: U32, src: Address, slen: U32) -> U32 {
+    returns(r => r <= cap)
+    if cur_len >= cap { return cap; }
+    var out = win_buf_put8(dst, cur_len, cap, 34u32); // '"'
+    var i = 0u32;
+    var bs = 0u32;
+    while i < slen && out < cap && cap - out > 2u32 {
+        invariant i <= slen
+        decreases slen - i
+        let b = raw_load8(src + u32_pair(i, 0u32));
+        if b == 92u32 {
+            bs = bs + 1u32;
+            out = win_buf_put8(dst, out, cap, 92u32);
+        } else if b == 34u32 {
+            var k = 0u32;
+            while k <= bs && k < 4096u32 && out < cap && cap - out > 2u32 {
+                invariant k <= 4096u32
+                decreases 4096u32 - k
+                out = win_buf_put8(dst, out, cap, 92u32);
+                k = k + 1u32;
+            }
+            out = win_buf_put8(dst, out, cap, 34u32);
+            bs = 0u32;
+        } else {
+            bs = 0u32;
+            out = win_buf_put8(dst, out, cap, b);
+        }
+        i = i + 1u32;
+    }
+    var k = 0u32;
+    while k < bs && out < cap && cap - out > 1u32 {
+        invariant k <= bs
+        decreases bs - k
+        out = win_buf_put8(dst, out, cap, 92u32);
+        k = k + 1u32;
+    }
+    if out < cap {
+        raw_store8(dst + u32_pair(out, 0u32), 34u32);
+        out + 1u32
+    } else {
+        cap
+    }
+}
+
+export fn ds_dbg_host_launch(path: U64, launch_cfg: U64) -> U64 {
     let path_slot = borrowed_slot(path);
     let path_bytes = raw_load32(path_slot);
     if path_bytes == 0 { return 0u64; }
@@ -176,10 +250,10 @@ export fn ds_dbg_host_launch(path: U64) -> U64 {
     if page == 0 { return 0u64; }
     var pid_res = 0u64;
     if win_copy_utf8(path_slot, page, path_bytes) {
-        let wide = page + 4096;
+        let wide = page + 4096u64;
         if ddf_wide_path(page, path_bytes, wide, 2048u32) != 0u32 {
-            let si = page + 12288; // STARTUPINFOW (104 bytes)
-            let pi = page + 12416; // PROCESS_INFORMATION (24 bytes)
+            let si = page + 12288u64; // STARTUPINFOW (104 bytes)
+            let pi = page + 12416u64; // PROCESS_INFORMATION (24 bytes)
             var zi = 0u32;
             while zi < 20u32 {
                 invariant zi <= 20u32
@@ -188,7 +262,84 @@ export fn ds_dbg_host_launch(path: U64) -> U64 {
                 zi = zi + 1u32;
             }
             raw_store32(si, 104u32);
-            if win_create_proc_debug(wide, si, pi) != 0u32 {
+
+            let cfg_slot = borrowed_slot(launch_cfg);
+            let cfg_len = raw_load32(cfg_slot);
+            let cfg_is_bytes = slot_is_bytes(cfg_slot);
+            var created = 0u32;
+            if cfg_len < 12u32 {
+                created = win_create_proc_debug(wide, si, pi);
+            } else {
+                // Build UTF-8 command line at page+16384 (8192 B), UTF-16 cmd at page+24576 (16384 B),
+                // UTF-8 cwd at page+40960 (4096 B), UTF-16 cwd at page+45056 (8192 B), temp arg at page+53248 (4096 B).
+                let cmd_u8 = page + 16384u64;
+                let cmd_w = page + 24576u64;
+                let cwd_u8 = page + 40960u64;
+                let cwd_w = page + 45056u64;
+                let arg_tmp = page + 53248u64;
+                var cmd_len = win_cmd_append_quoted(cmd_u8, 0u32, 8190u32, page, path_bytes);
+                var pos = 0u32;
+                var cfg_ok = true;
+                var has_cwd = false;
+                let extra_argc = win_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                pos = pos + 4u32;
+                if extra_argc > 256u32 { cfg_ok = false; }
+                var ai = 0u32;
+                while cfg_ok && ai < extra_argc {
+                    if pos > cfg_len || cfg_len - pos < 4u32 { cfg_ok = false; break; }
+                    let alen = win_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                    pos = pos + 4u32;
+                    if alen > cfg_len - pos || alen >= 4096u32 { cfg_ok = false; break; }
+                    var bi = 0u32;
+                    while bi < alen {
+                        invariant bi <= alen
+                        decreases alen - bi
+                        let ch = win_cfg_byte(cfg_slot, cfg_is_bytes, pos + bi) & 255u32;
+                        if ch == 0u32 { cfg_ok = false; break; }
+                        raw_store8(arg_tmp + u32_pair(bi, 0u32), ch);
+                        bi = bi + 1u32;
+                    }
+                    if !cfg_ok { break; }
+                    if cmd_len + 1u32 < 8190u32 {
+                        raw_store8(cmd_u8 + u32_pair(cmd_len, 0u32), 32u32);
+                        cmd_len = cmd_len + 1u32;
+                    }
+                    cmd_len = win_cmd_append_quoted(cmd_u8, cmd_len, 8190u32, arg_tmp, alen);
+                    pos = pos + alen;
+                    ai = ai + 1u32;
+                }
+                raw_store8(cmd_u8 + u32_pair(cmd_len, 0u32), 0u32);
+                if cfg_ok && pos <= cfg_len && cfg_len - pos >= 4u32 {
+                    let cwd_len = win_cfg_u32_le(cfg_slot, cfg_is_bytes, pos);
+                    pos = pos + 4u32;
+                    if cwd_len > cfg_len - pos || cwd_len >= 4096u32 {
+                        cfg_ok = false;
+                    } else if cwd_len > 0u32 {
+                        var ci = 0u32;
+                        while ci < cwd_len {
+                            invariant ci <= cwd_len
+                            decreases cwd_len - ci
+                            let ch = win_cfg_byte(cfg_slot, cfg_is_bytes, pos + ci) & 255u32;
+                            if ch == 0u32 { cfg_ok = false; break; }
+                            raw_store8(cwd_u8 + u32_pair(ci, 0u32), ch);
+                            ci = ci + 1u32;
+                        }
+                        if cfg_ok {
+                            raw_store8(cwd_u8 + u32_pair(cwd_len, 0u32), 0u32);
+                            if ddf_wide_path(cwd_u8, cwd_len, cwd_w, 4096u32) != 0u32 {
+                                has_cwd = true;
+                            } else {
+                                cfg_ok = false;
+                            }
+                        }
+                    }
+                }
+                if cfg_ok && ddf_wide_path(cmd_u8, cmd_len, cmd_w, 8192u32) != 0u32 {
+                    let cwd_arg = if has_cwd { cwd_w } else { 0u64 };
+                    created = win_create_proc_debug_ex(wide, cmd_w, 0u64, cwd_arg, si, pi);
+                }
+            }
+            if created != 0u32 {
                 let hproc = raw_load64(pi);
                 let hthr = raw_load64(pi + 8);
                 let pid = raw_load32(pi + 16);
@@ -209,6 +360,14 @@ export fn ds_dbg_host_launch(path: U64) -> U64 {
     }
     checked_release_scratch(page, 65536, 4096);
     pid_res
+}
+
+export fn ds_dbg_host_list_threads(pid: U32, out_tids: U64) -> U32 {
+    if pid == 0u32 { return 0u32; }
+    prove pid >= 1u32
+    let out_slot = borrowed_slot(out_tids);
+    push_slot32(out_slot, pid);
+    1u32
 }
 
 #feature(target == "x86_64" || target == "x86_64-fp16")
