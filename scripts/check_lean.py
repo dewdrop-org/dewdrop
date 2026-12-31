@@ -106,6 +106,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_c_stdlib_strings_proofs.lean", 0),
     ("fixtures/lean/wave_integration_traps.lean", 0),
     ("fixtures/lean/wave_proof_reclaim_notations.lean", None),
+    ("fixtures/lean/wave6_realworld_cic_proofs.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
