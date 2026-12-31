@@ -118,9 +118,9 @@ K1_SUPPORTED_TARGETS = {"x86_64"}
 CLEVER_SUPPORTED_TARGETS = {"x86_64"}
 KOVA_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64"}
 PACE_SUPPORTED_TARGETS = {"x86_64"}
-DEW_RS_SUPPORTED_TARGETS = {"x86_64"}
-DEW_ZIG_SUPPORTED_TARGETS = {"x86_64"}
-DEW_K1_SUPPORTED_TARGETS = {"x86_64"}
+DEW_RS_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
+DEW_ZIG_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
+DEW_K1_SUPPORTED_TARGETS = {"x86_64", "macos-aarch64", "aarch64", "riscv64"}
 REPORT_MD_BY_TARGET = {
     "x86_64": "RESULTS.md",
     "aarch64": "RESULTS_AARCH64.md",
@@ -735,54 +735,6 @@ def build_kova(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
             f"{proc.stderr.decode('utf-8', errors='replace')}"
         )
     built = out_dir / "bench"
-    shutil.copy2(built, out)
-    out.chmod(0o755)
-    return out, ms, out.stat().st_size
-
-
-def _ensure_pace_bb_obj(base: Path) -> Path:
-    bb_c = base / "pace_bench_bb.c"
-    bb_o = base / "pace_bench_bb.o"
-    src = (
-        "#include <stdint.h>\n"
-        'uint64_t bench_bb_u64(uint64_t x) { __asm__ volatile("" : "+r"(x) : : "memory"); return x; }\n'
-        'double bench_bb_f64(double x) { __asm__ volatile("" : "+x"(x) : : "memory"); return x; }\n'
-    )
-    with _WRAPPER_LOCK:
-        base.mkdir(parents=True, exist_ok=True)
-        if not bb_o.is_file() or not bb_c.is_file() or bb_c.read_text(encoding="utf-8") != src:
-            bb_c.write_text(src, encoding="utf-8")
-            subprocess.run([CLANG, "-O3", "-march=x86-64-v3", "-c", str(bb_c), "-o", str(bb_o)], cwd=ROOT, check=True)
-    return bb_o
-
-
-def build_pace(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
-    if target not in PACE_SUPPORTED_TARGETS:
-        raise RuntimeError(f"Pace benchmark runner does not support target {target!r} (supported: {sorted(PACE_SUPPORTED_TARGETS)})")
-    src = BENCH_DIR / "pace" / f"{suite_id}.pace"
-    common = BENCH_DIR / "pace" / "bench_common.pace"
-    base = (BUILD_DIR / target / "pace") if target != "x86_64" else (BUILD_DIR / "pace")
-    work_dir = base / f"{suite_id}_work"
-    out = base / suite_id
-    work_dir.mkdir(parents=True, exist_ok=True)
-    bb_obj = _ensure_pace_bb_obj(base)
-    combined = work_dir / f"{suite_id}.pace"
-    combined.write_text(common.read_text(encoding="utf-8") + "\n" + src.read_text(encoding="utf-8"), encoding="utf-8")
-    env = os.environ.copy()
-    env["CC"] = CLANG
-    env["CFLAGS"] = "-march=x86-64-v3 -fno-math-errno"
-    env["LDFLAGS"] = str(bb_obj)
-    cmd = [PACE, "build", "--release", f"{suite_id}.pace"]
-    t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=work_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    ms = (time.perf_counter() - t0) * 1000.0
-    built = work_dir / "build" / suite_id
-    if proc.returncode != 0 or not built.is_file():
-        raise RuntimeError(
-            f"Pace build failed for {suite_id} ({target}):\n"
-            f"{proc.stdout.decode('utf-8', errors='replace')}\n"
-            f"{proc.stderr.decode('utf-8', errors='replace')}"
-        )
     shutil.copy2(built, out)
     out.chmod(0o755)
     return out, ms, out.stat().st_size

@@ -144,13 +144,14 @@ export function mainHref(path: string): string {
 export interface NavLink {
   label: string;
   href: string;
-  key: 'docs' | 'playground' | 'downloads' | 'changelog';
+  key: 'docs' | 'playground' | 'benchmarks' | 'downloads' | 'changelog';
 }
 
 export function getNavLinks(isDocsSite = false): NavLink[] {
   return [
     { label: 'Docs', href: isDocsSite ? docsLocalHref() : docsHref(), key: 'docs' },
     { label: 'Playground', href: isDocsSite ? mainHref('/playground') : '/playground', key: 'playground' },
+    { label: 'Benchmarks', href: isDocsSite ? mainHref('/benchmarks') : '/benchmarks', key: 'benchmarks' },
     { label: 'Downloads', href: isDocsSite ? mainHref('/downloads') : '/downloads', key: 'downloads' },
     { label: 'Changelog', href: isDocsSite ? mainHref('/changelog') : '/changelog', key: 'changelog' },
   ];
