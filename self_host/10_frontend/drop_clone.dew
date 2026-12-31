@@ -15,7 +15,53 @@ const DC_CACHE_TAG_MEM_DROP: U32 = 0x4000_0000u32
 // Find a top-level runtime helper function (`rust_rt_alloc`, `rust_rt_dealloc`) by name.
 fn dc_find_rt_fn(module: Words, name: String) -> U32 {
     if module.length < 2u32 { return 0u32; }
-    let end = module[0];
+    let slots = module[0];
+    let capacity = module[1];
+    if capacity != 0u32 {
+        let hash = ns_string_hash64(name);
+        let mask = capacity - 1u32;
+        let info = module_info(module);
+        let hbase = module[info + MOD_INFO_SYM_HASHES];
+        let lo = u32_low(hash);
+        let hi = u32_high(hash);
+        var slot = lo & mask;
+        prove slot <= mask
+        var steps = 0u32;
+        while steps < capacity {
+            invariant steps <= capacity
+            decreases capacity - steps
+            let row = module[slots + slot];
+            if row == 0u32 { break; }
+            let hidx = hbase + (slot << 1u32);
+            if module[hidx] == lo && module[hidx + 1u32] == hi &&
+                module[row + MOD_FN_KIND] < MOD_KIND_STRUCT &&
+                feature_word(u32_pair(module[row], module[row + MOD_FN_NAME_END]), name) {
+                return row;
+            }
+            slot = (slot + 1u32) & mask;
+            steps = steps + 1u32;
+        }
+        if info + MOD_INFO_POST_PUB_HEAD < module.length {
+            var cur = module[info + MOD_INFO_POST_PUB_HEAD];
+            var psteps = 0u32;
+            while cur != 0u32 && cur + 3u32 < module.length && psteps < 4096u32 {
+                invariant psteps <= 4096u32
+                decreases 4096u32 - psteps
+                psteps = psteps + 1u32;
+                if module[cur + 1u32] == lo && module[cur + 2u32] == hi {
+                    let row = module[cur];
+                    if row + MOD_FN_KIND < module.length &&
+                        module[row + MOD_FN_KIND] < MOD_KIND_STRUCT &&
+                        feature_word(u32_pair(module[row], module[row + MOD_FN_NAME_END]), name) {
+                        return row;
+                    }
+                }
+                cur = module[cur + 3u32];
+            }
+        }
+        return 0u32;
+    }
+    let end = slots;
     let lim = if end <= module.length { end } else { module.length };
     if lim < 2u32 { return 0u32; }
     var row = 2u32;
@@ -60,7 +106,7 @@ recursive fn dc_type_size_align(module: Words, ty: U32) -> U64 {
         let stride = if eal > 1u32 && eal <= 4096u32 && (eal & (eal - 1u32)) == 0u32 && esz <= U32_MAX - eal {
             (esz + (eal - 1u32)) & (0u32 - eal)
         } else { esz };
-        let tot = if stride != 0u32 && cnt <= U32_MAX / stride { cnt * stride } else { stride };
+        let tot = if stride == 0u32 { 0u32 } else if cnt <= U32_MAX / stride { cnt * stride } else { U32_MAX };
         return u32_pair(tot, eal);
     }
     let lay = native_type_layout(module, eff, 0u32);
@@ -1102,30 +1148,6 @@ recursive fn dc_emit_drop(tape: &InstructionTape, module: Words, caller: U32, va
 // Dew Frontend Expression & Scope Drop Integration Helpers
 // ============================================================================
 
-// Check if an expression token range `[start, end)` is a bare local identifier
-// and return its `OP_BINDING` row if so (else 0).
-fn dc_bare_ident_binding(tape: &InstructionTape, module: Words, start: U32, end: U32) -> U32 {
-    returns(r => start < end || r == 0u32)
-    if start >= end { return 0u32; }
-    let t0 = scan_range(start, end);
-    if !name_token(t0) { return 0u32; }
-    let t1 = scan_range(u32_high(t0), end);
-    if u32_low(t1) != u32_high(t1) { return 0u32; }
-    local_binding(tape, module, u32_low(t0), u32_high(t0))
-}
-
-// Mark a drop-owned binding as moved/consumed so scope exit won't double-drop it.
-fn dc_mark_binding_moved(tape: &InstructionTape, binding: U32) -> Unit {
-    let n_nodes = tape.len();
-    if binding < TAPE_FIRST_NODE || binding >= n_nodes { return; }
-    prove binding >= TAPE_FIRST_NODE && binding < n_nodes
-    if (&tape.items[binding]).kind.raw() != OP_BINDING { return; }
-    if ((&tape.items[binding]).prop_5 & BIND_TRACK_DROP_OWNED) != 0u32 {
-        (&tape.items[binding]).prop_5 = (&tape.items[binding]).prop_5 | BIND_TRACK_MOVED;
-    }
-    prove binding < n_nodes
-}
-
 // Invalidate any younger checked-borrow binding (`let r = &x;`) that aliases `owner_val`
 // so reading `r` after `x` is moved, dropped, or reassigned fails with `DIAG_USE_AFTER_DROP`.
 fn dc_invalidate_borrows_of(tape: &InstructionTape, owner_val: U32) -> Unit {
@@ -1259,17 +1281,18 @@ fn dc_is_field_projection(tape: &InstructionTape, val: U32) -> Bool {
     if u <= 1u32 || u >= n { return false; }
     if dc_row_is_proj_leaf(tape, u, n) { return true; }
     if (&tape.items[u]).kind.raw() == OP_PHI {
-        var r = u + 1u32;
-        var lim = 0u32;
-        while r < n && lim < 256u32 {
-            invariant r <= n && lim <= 256u32
-            decreases 256u32 - lim
-            if (&tape.items[r]).kind.raw() == OP_EDGE_MOVE && (&tape.items[r]).prop_6 == u {
-                let ms = unalias_rebrand(tape, (&tape.items[r]).prop_1);
+        var mv = (&tape.items[u]).prop_1;
+        var steps = 0u32;
+        while mv >= TAPE_FIRST_NODE && mv < n && steps < n {
+            invariant steps <= n
+            decreases n - steps
+            if (&tape.items[mv]).kind.raw() != OP_EDGE_MOVE { break; }
+            if (&tape.items[mv]).prop_6 == u {
+                let ms = unalias_rebrand(tape, (&tape.items[mv]).prop_1);
                 if dc_row_is_proj_leaf(tape, ms, n) { return true; }
             }
-            r = r + 1u32;
-            lim = lim + 1u32;
+            mv = (&tape.items[mv]).prop_5;
+            steps = steps + 1u32;
         }
     }
     false

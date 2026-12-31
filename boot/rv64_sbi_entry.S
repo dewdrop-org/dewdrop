@@ -148,9 +148,10 @@ _rv64_trap_entry:
     addi    sp, sp, 176
 .Ltrap_no_fp_restore:
 
-    /* Restore s0 and sstatus (with SIE=0 from trap entry) before writing sepc. */
+    /* Restore s0 and sstatus with SIE=0 so interrupts stay masked until sret. */
     ld      s0,  136(sp)
     ld      t0,  128(sp)
+    andi    t0,  t0, -3
     csrw    sstatus, t0
     csrw    sepc, a0
     ld      ra,    0(sp)

@@ -1936,59 +1936,9 @@ fn dap_bind_checked_local(
     }
 }
 
-fn dap_bind_vars_at_pc(
-    state: &Array<U32>,
-    elf: &Array<U8>,
-    sess_u32: &Array<U32>,
-    fregs_and_pc: &Array<U64>,
-    env_names: &Array<U8>,
-    env_meta: &Array<U32>,
-) -> Unit {
-    // fregs_and_pc = [fregs[0..nregs-1], eval_pc]
-    let nregs = tb_arch_reg_count();
-    let flen = fregs_and_pc.length;
-    if flen <= nregs { return; }
-    prove nregs < flen
-    let eval_pc = fregs_and_pc[nregs];
-    let fns: Array<U32> = [];
-    dap_u32_load_slice(sess_u32, state[DAP_ST_FNS_OFF], state[DAP_ST_FNS_LEN], &fns);
-    let fn_i = ll_dwarf_find_fn(&fns, eval_pc);
-    if fn_i == 4294967295u32 { return; }
-    let vars: Array<U32> = [];
-    let types: Array<U32> = [];
-    dap_u32_load_slice(sess_u32, state[DAP_ST_VARS_OFF], state[DAP_ST_VARS_LEN], &vars);
-    dap_u32_load_slice(sess_u32, state[DAP_ST_TYPES_TBL_OFF], state[DAP_ST_TYPES_TBL_LEN], &types);
-    // Iterate backwards so innermost lexical block variables are inserted first and shadow outer bindings.
-    var vi = vars.length;
-    while vi >= 12u32 {
-        vi = vi - 12u32;
-        if vars[vi + 3u32] == fn_i && vars[vi + 9u32] != 0u32 && dap_var_in_scope(state, elf, &vars, vi, eval_pc) {
-            let tref = vars[vi + 10u32];
-            let kind = ll_dwarf_type_kind(&types, tref);
-            if kind != 0u32 {
-                let tn = ll_dwarf_type_name(&types, tref);
-                // Do not bind DewHandle_* handles as raw U64 scalars; checked binder handles them.
-                if !dap_slice_starts_with(elf, u32_low(tn), u32_high(tn), "DewHandle_") {
-                    var vw = ll_dwarf_type_size(&types, tref);
-                    if vw == 0u32 { vw = 8u32; }
-                    let req = LiveEvalReq::{
-                        loc_off: state[DAP_ST_LOC_OFF]
-                        loc_size: state[DAP_ST_LOC_SIZE]
-                        list_off: vars[vi + 8u32]
-                        val_width: vw
-                        pc: eval_pc
-                    };
-                    let lv = tb_eval_live_var(elf, req, state[DAP_ST_PID], fregs_and_pc);
-                    if lv.available {
-                        in_tape_reter_env_add_slice(env_names, env_meta, elf, u32_pair(vars[vi], vars[vi + 1u32]), kind, lv.bits);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn dap_bind_checked_vars_for_frame(
+// Bind both scalar and checked/Unit locals for the frame index in `state[DAP_ST_NEXT_FN_LO_LO]`
+// in a single pass, loading `fns`/`vars`/`types` from `sess_u32` once instead of twice.
+fn dap_bind_frame_vars(
     state: &Array<U32>,
     elf: &Array<U8>,
     sess_u32: &Array<U32>,
@@ -1996,7 +1946,6 @@ fn dap_bind_checked_vars_for_frame(
     env_names: &Array<U8>,
     env_meta: &Array<U32>,
 ) -> Unit {
-    // Frame index is passed in state[DAP_ST_NEXT_FN_LO_LO] (reused scratch) or frame 0 when called for eval.
     let fidx = state[DAP_ST_NEXT_FN_LO_LO];
     let eval_pc = sess_u64[DAP_U64_FRAME_PCS_OFF + fidx];
     let fregs: Array<U64> = [];
@@ -2006,11 +1955,13 @@ fn dap_bind_checked_vars_for_frame(
     let fn_i = ll_dwarf_find_fn(&fns, eval_pc);
     if fn_i == 4294967295u32 { return; }
     prove fn_i < 4294967295u32
+    let frame_base = dap_frame_base(state, elf, sess_u32, &fregs, eval_pc);
     let vars: Array<U32> = [];
     let types: Array<U32> = [];
     dap_u32_load_slice(sess_u32, state[DAP_ST_VARS_OFF], state[DAP_ST_VARS_LEN], &vars);
     dap_u32_load_slice(sess_u32, state[DAP_ST_TYPES_TBL_OFF], state[DAP_ST_TYPES_TBL_LEN], &types);
     let arg_pack: Array<U64> = [0u64, 0u64, 0u64];
+    // Iterate backwards so innermost lexical block variables are inserted first and shadow outer bindings.
     var vi = vars.length;
     while vi >= 12u32 {
         vi = vi - 12u32;
@@ -2027,7 +1978,7 @@ fn dap_bind_checked_vars_for_frame(
                     val_width: vw
                     pc: eval_pc
                 };
-                let lv = tb_eval_live_var(elf, req, state[DAP_ST_PID], &fregs);
+                let lv = tb_eval_live_var_with_fb(elf, req, state[DAP_ST_PID], &fregs, frame_base);
                 if lv.available {
                     arg_pack[0u32] = u32_pair(vars[vi], vars[vi + 1u32]);
                     arg_pack[1u32] = tn;
@@ -2036,6 +1987,23 @@ fn dap_bind_checked_vars_for_frame(
                 }
             } else if dap_slice_eq(elf, u32_low(tn), u32_high(tn), "Unit") {
                 in_tape_reter_env_add_slice(env_names, env_meta, elf, u32_pair(vars[vi], vars[vi + 1u32]), 0u32, 0u64);
+            } else {
+                let kind = ll_dwarf_type_kind(&types, tref);
+                if kind != 0u32 {
+                    var vw = ll_dwarf_type_size(&types, tref);
+                    if vw == 0u32 { vw = 8u32; }
+                    let req = LiveEvalReq::{
+                        loc_off: state[DAP_ST_LOC_OFF]
+                        loc_size: state[DAP_ST_LOC_SIZE]
+                        list_off: vars[vi + 8u32]
+                        val_width: vw
+                        pc: eval_pc
+                    };
+                    let lv = tb_eval_live_var_with_fb(elf, req, state[DAP_ST_PID], &fregs, frame_base);
+                    if lv.available {
+                        in_tape_reter_env_add_slice(env_names, env_meta, elf, u32_pair(vars[vi], vars[vi + 1u32]), kind, lv.bits);
+                    }
+                }
             }
         }
     }
@@ -2207,12 +2175,33 @@ fn dap_eval_live_expr(
     u32_pair(fin.err, fin.kind)
 }
 
+fn dap_frame_base(
+    state: &Array<U32>,
+    elf: &Array<U8>,
+    sess_u32: &Array<U32>,
+    regs: &Array<U64>,
+    pc: U64,
+) -> U64 {
+    let rlen = regs.length;
+    if rlen == 0u32 { return 0u64; }
+    prove rlen >= 1u32
+    let frm_bounds = u32_pair(state[DAP_ST_FRAME_OFF], state[DAP_ST_FRAME_SIZE]);
+    let frame_cies: Array<U32> = [];
+    let frame_fdes: Array<U32> = [];
+    if state[DAP_ST_FRAME_CIES_LEN] >= 6u32 && state[DAP_ST_FRAME_FDES_LEN] >= 6u32 {
+        dap_u32_load_slice(sess_u32, state[DAP_ST_FRAME_CIES_OFF], state[DAP_ST_FRAME_CIES_LEN], &frame_cies);
+        dap_u32_load_slice(sess_u32, state[DAP_ST_FRAME_FDES_OFF], state[DAP_ST_FRAME_FDES_LEN], &frame_fdes);
+    }
+    tb_arch_frame_base_indexed(elf, frm_bounds, &frame_cies, &frame_fdes, regs, pc)
+}
+
 pub struct VarFmtCtx {
     loc_off: U32
     loc_size: U32
     list_off: U32
     val_width: U32
     pc: U64
+    frame_base: U64
     name_s: U32
     name_e: U32
     tn_s: U32
@@ -2244,7 +2233,7 @@ fn dap_format_one_local(
             val_width: ctx.val_width
             pc: ctx.pc
         };
-        let lv = tb_eval_live_var(elf, req, state[DAP_ST_PID], fregs);
+        let lv = tb_eval_live_var_with_fb(elf, req, state[DAP_ST_PID], fregs, ctx.frame_base);
         if !lv.available {
             if dap_slice_eq(elf, ctx.tn_s, ctx.tn_e, "Unit") {
                 bytes_append_string(&val_str, "()");
@@ -2467,15 +2456,16 @@ pub fn dap_session_cleanup(
         dap_u64_load_slice(sess_u64, DAP_U64_BPS_OFF, state[DAP_ST_BPS_LEN], &bps);
         let disarmed = tb_bp_force_disarm_all(pid, &bps);
         state[DAP_ST_BPS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_BPS_OFF, DAP_U64_BPS_CAP, &bps);
+        if !disarmed {
+            return false;
+        }
         let detached = tb_detach(pid);
         if !detached {
             tb_continue(pid, 0u32);
+            return false;
         }
-        if disarmed && detached {
-            state[DAP_ST_PID] = 0u32;
-            return true;
-        }
-        return false;
+        state[DAP_ST_PID] = 0u32;
+        return true;
     }
     tb_kill(pid);
     state[DAP_ST_PID] = 0u32;
@@ -2929,12 +2919,8 @@ fn dap_run_until_stop(
     dap_u64_load_slice(sess_u64, DAP_U64_UREGS_OFF, state[DAP_ST_UREGS_LEN], &uregs);
     dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
 
-    let env_names: Array<U8> = [];
-    let env_meta: Array<U32> = [];
     let hit_ids: Array<U32> = [];
     let body: Array<U8> = [];
-    let fregs_pc: Array<U64> = [];
-    let nregs = tb_arch_reg_count();
 
     state[DAP_ST_PHASE] = DAP_PHASE_RUNNING;
     tb_continue(state[DAP_ST_PID], 0u32);
@@ -2953,36 +2939,11 @@ fn dap_run_until_stop(
             continue;
         }
         if wkind != 2u32 { break; }
+        prove wkind == 2u32
         let hbp = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
-        ll_clear_u8(&env_names);
-        ll_clear_u32(&env_meta);
-        ll_clear_u64(&fregs_pc);
-        var ri = 0u32;
-        while ri < nregs {
-            invariant ri <= nregs
-            decreases nregs - ri
-            fregs_pc.push(if ri < dregs.length { dregs[ri] } else { 0u64 });
-            ri = ri + 1u32;
-        }
-        fregs_pc.push(hbp);
         state[DAP_ST_UREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_UREGS_OFF, DAP_U64_UREGS_CAP, &uregs);
         state[DAP_ST_DREGS_LEN] = dap_u64_store_slice(sess_u64, DAP_U64_DREGS_OFF, DAP_U64_DREGS_CAP, &dregs);
-        state[DAP_ST_FRAME_COUNT] = 0u32;
-        dap_capture_frames(state, elf, sess_u32, sess_u64);
-        state[DAP_ST_EVAL_HANDLES_LEN] = 0u32;
-        dap_bind_vars_at_pc(state, elf, sess_u32, &fregs_pc, &env_names, &env_meta);
-        let saved_fn_lo_bp = state[DAP_ST_NEXT_FN_LO_LO];
-        state[DAP_ST_NEXT_FN_LO_LO] = 0u32;
-        dap_bind_checked_vars_for_frame(state, elf, sess_u32, sess_u64, &env_names, &env_meta);
-        state[DAP_ST_NEXT_FN_LO_LO] = saved_fn_lo_bp;
-        ll_clear_u32(&hit_ids);
-        let bp_io = BpLiveIo::{
-            env_names: &env_names
-            env_meta: &env_meta
-            out_hit_ids: &hit_ids
-            out_wire: out_wire
-        };
-        if dap_eval_logical_bps(state, elf, sess_u32, sess_u64, bp_io) == 0u32 {
+        if dap_eval_hit_bp_at_stop(state, elf, sess_u32, sess_u64, &hit_ids, out_wire) == 0u32 {
             state[DAP_ST_HIT_BP_HI] = 0u32;
             state[DAP_ST_HIT_BP_LO] = 0u32;
             if !dap_step_past_bp(state, &bps, hbp, sess_u64, &body, out_wire) {
@@ -3013,28 +2974,14 @@ fn dap_eval_hit_bp_at_stop(
     out_wire: &Array<U8>,
 ) -> U32 {
     returns(r => r <= 1u32)
-    let hbp = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
-    let dregs: Array<U64> = [];
-    dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
-    let nregs = tb_arch_reg_count();
-    let fregs_pc: Array<U64> = [];
-    var ri = 0u32;
-    while ri < nregs {
-        invariant ri <= nregs
-        decreases nregs - ri
-        fregs_pc.push(if ri < dregs.length { dregs[ri] } else { 0u64 });
-        ri = ri + 1u32;
-    }
-    fregs_pc.push(hbp);
     let env_names: Array<U8> = [];
     let env_meta: Array<U32> = [];
     state[DAP_ST_FRAME_COUNT] = 0u32;
     dap_capture_frames(state, elf, sess_u32, sess_u64);
     state[DAP_ST_EVAL_HANDLES_LEN] = 0u32;
-    dap_bind_vars_at_pc(state, elf, sess_u32, &fregs_pc, &env_names, &env_meta);
     let saved_fn_lo_bp = state[DAP_ST_NEXT_FN_LO_LO];
     state[DAP_ST_NEXT_FN_LO_LO] = 0u32;
-    dap_bind_checked_vars_for_frame(state, elf, sess_u32, sess_u64, &env_names, &env_meta);
+    dap_bind_frame_vars(state, elf, sess_u32, sess_u64, &env_names, &env_meta);
     state[DAP_ST_NEXT_FN_LO_LO] = saved_fn_lo_bp;
     ll_clear_u32(hit_ids);
     let bp_io = BpLiveIo::{
@@ -4590,6 +4537,7 @@ fn dap_cmd_variables(
         var seen = 0u32;
         var emitted = 0u32;
         if fn_i != 4294967295u32 {
+            let frame_base = dap_frame_base(state, elf, sess_u32, &fregs, fpc);
             var vi = 0u32;
             while vi < vars.length {
                 if vars[vi + 3u32] == fn_i && vars[vi + 2u32] == want_param && dap_var_in_scope(state, elf, &vars, vi, fpc) {
@@ -4605,6 +4553,7 @@ fn dap_cmd_variables(
                             list_off: vars[vi + 8u32]
                             val_width: vw
                             pc: fpc
+                            frame_base: frame_base
                             name_s: vars[vi]
                             name_e: vars[vi + 1u32]
                             tn_s: u32_low(tn)
@@ -4743,17 +4692,12 @@ fn dap_cmd_evaluate(
     if state[DAP_ST_FRAME_COUNT] == 0u32 {
         dap_capture_frames(state, elf, sess_u32, sess_u64);
     }
-    let fpc = sess_u64[DAP_U64_FRAME_PCS_OFF + fidx];
-    let fregs_pc: Array<U64> = [];
-    dap_get_frame_regs(sess_u64, fidx, &fregs_pc);
-    fregs_pc.push(fpc);
     let env_names: Array<U8> = [];
     let env_meta: Array<U32> = [];
     state[DAP_ST_EVAL_HANDLES_LEN] = 0u32;
-    dap_bind_vars_at_pc(state, elf, sess_u32, &fregs_pc, &env_names, &env_meta);
     let saved_fn_lo = state[DAP_ST_NEXT_FN_LO_LO];
     state[DAP_ST_NEXT_FN_LO_LO] = fidx;
-    dap_bind_checked_vars_for_frame(state, elf, sess_u32, sess_u64, &env_names, &env_meta);
+    dap_bind_frame_vars(state, elf, sess_u32, sess_u64, &env_names, &env_meta);
     state[DAP_ST_NEXT_FN_LO_LO] = saved_fn_lo;
 
     let ek = dap_eval_live_expr(state, elf, sess_u64, &expr, &env_names, &env_meta);

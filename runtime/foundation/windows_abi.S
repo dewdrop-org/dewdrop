@@ -296,6 +296,7 @@ win seek, SetFilePointerEx
 win read, ReadFile
 win wide, MultiByteToWideChar
 win environment, GetEnvironmentVariableA
+win env_w, GetEnvironmentVariableW
 win lock, AcquireSRWLockExclusive
 win unlock, ReleaseSRWLockExclusive
 win wait_condition, SleepConditionVariableSRW
@@ -321,7 +322,6 @@ win sleep, Sleep
 win qpc, QueryPerformanceCounter
 win qpf, QueryPerformanceFrequency
 win current_pid, GetCurrentProcessId
-win env_w, GetEnvironmentVariableW
 win current_dir_w, GetCurrentDirectoryW
 win module_file_name_w, GetModuleFileNameW
 win create_pipe, CreatePipe

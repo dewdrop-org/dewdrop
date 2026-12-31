@@ -102,17 +102,29 @@ def extract_elf64_section(data: bytes, target_name: bytes) -> bytes:
     e_shentsize = int.from_bytes(data[58:60], "little")
     e_shnum = int.from_bytes(data[60:62], "little")
     e_shstrndx = int.from_bytes(data[62:64], "little")
+    if e_shentsize < 64 or e_shnum == 0:
+        raise AssertionError("invalid ELF64 section header table")
+    if e_shoff > len(data) or e_shoff + e_shnum * e_shentsize > len(data):
+        raise AssertionError("truncated ELF64 section header table")
+    if e_shstrndx >= e_shnum:
+        raise AssertionError("invalid ELF64 section string table index")
     str_hdr = e_shoff + e_shstrndx * e_shentsize
     str_off = int.from_bytes(data[str_hdr + 24 : str_hdr + 32], "little")
     str_size = int.from_bytes(data[str_hdr + 32 : str_hdr + 40], "little")
+    if str_off > len(data) or str_off + str_size > len(data):
+        raise AssertionError("truncated ELF64 section string table")
     shstr = data[str_off : str_off + str_size]
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
         sh_name = int.from_bytes(data[off : off + 4], "little")
+        if sh_name >= len(shstr):
+            continue
         end = shstr.find(b"\x00", sh_name)
         name = shstr[sh_name:end] if end >= 0 else shstr[sh_name:]
         if name == target_name:
             sec_off = int.from_bytes(data[off + 24 : off + 32], "little")
             sec_size = int.from_bytes(data[off + 32 : off + 40], "little")
+            if sec_off > len(data) or sec_off + sec_size > len(data):
+                raise AssertionError(f"truncated ELF64 section {target_name!r}")
             return data[sec_off : sec_off + sec_size]
     raise AssertionError(f"ELF section {target_name!r} not found")

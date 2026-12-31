@@ -52,7 +52,7 @@ exhausted free mask runs the child inline. Completed inline handles
 encode the result in their upper bits and have the low bit set.
 
 A worker polls the pending word up to 2,048 times after completing a job.
-A joiner polls the running phase up to 512 times. These bounded intervals
+A joiner polls the running phase up to 256 times (with `cpu_pause()`). These bounded intervals
 use CPU time to avoid entering the kernel when work or completion arrives
 quickly. A longer idle interval enters the platform wait after the polls.
 Before parking, a joiner claims the waiter phase with compare-and-exchange. Completion exchanges

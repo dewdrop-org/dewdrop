@@ -1785,7 +1785,7 @@ fn copy_arguments(tape: &InstructionTape, module: Words, caller: U32, callee: U3
     var link = first;
     var mark = 0u32;
     var ordinal = 0u32;
-    while ordinal < count {
+    while ordinal < count && link != 0 {
         invariant ordinal <= count;
         decreases count - ordinal;
         let owner = (&tape.items[link]).prop_1;
@@ -1914,13 +1914,14 @@ fn emit_impl_call(tape: &InstructionTape, module: Words, routines: U64, args: U6
             let orig_av = av;
             let orig_ty = (&tape.items[orig_av]).item_type.raw();
             let expected = parameter_type(module, callee, slot);
-            let is_non_consuming_impl =
+            let needs_drop = !nominal_ref(expected) && !array_reference(expected) && type_needs_drop(module, expected, 0u32);
+            let is_non_consuming_impl = needs_drop && (
                 find_impl_fn(module, IMPL_CLASS_CLONE, expected) == callee ||
                 find_impl_fn(module, IMPL_CLASS_EQ, expected) == callee ||
                 find_impl_fn(module, IMPL_CLASS_ORD, expected) == callee ||
                 find_impl_fn(module, IMPL_CLASS_HASH, expected) == callee ||
-                find_impl_fn(module, IMPL_CLASS_FMT, expected) == callee;
-            if !nominal_ref(expected) && !array_reference(expected) && type_needs_drop(module, expected, 0u32) && !is_non_consuming_impl {
+                find_impl_fn(module, IMPL_CLASS_FMT, expected) == callee);
+            if needs_drop && !is_non_consuming_impl {
                 if nominal_ref(orig_ty) || dc_is_field_projection(tape, orig_av) {
                     return expression_diagnostic(module, u32_low(close), u32_high(close), DIAG_DROP_BORROWED);
                 }
@@ -1934,10 +1935,8 @@ fn emit_impl_call(tape: &InstructionTape, module: Words, routines: U64, args: U6
                 !ref_is_local(tape, av) {
                 any_nonlocal_span_ref = true;
             }
-            if !nominal_ref(expected) && !array_reference(expected) && type_needs_drop(module, expected, 0u32) {
-                if !is_non_consuming_impl {
-                    dc_mark_value_binding_moved(tape, orig_av);
-                }
+            if needs_drop && !is_non_consuming_impl {
+                dc_mark_value_binding_moved(tape, orig_av);
             }
         }
         if value_has_local_span(tape, module, av) || str_view_borrow_is_local(tape, av) { any_local = true; }
@@ -2548,7 +2547,6 @@ const INLINE_PATCH_BR_STRIDE: U32 = 3
 const INLINE_PATCH_MPHI_STRIDE: U32 = 2
 const INLINE_PATCH_JMP_STRIDE: U32 = 4
 const PACKED_BODY_WORDS_OFF: U32 = 1
-const INLINE_LOOP_MIN_CTX: U32 = 2
 const INLINE_LOOP_MAX_ARITY: U32 = 6
 const INLINE_LOOP_MAX_OPS: U32 = 45
 const INLINE_LOOP_MAX_VALUES: U32 = 60
@@ -2795,6 +2793,25 @@ local fn inline_borrow_eligible(tape: &InstructionTape, borrow_row: U32, body_st
          ((&tape.items[borrow_row]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_REF)
 }
 
+local fn inline_find_cand(cands: Words, row_to_cand: Words, min_b: U32, target: U32) -> U32 {
+    returns(cid1 => cid1 == 0u32 || cands.length >= 3u32)
+    if target < min_b || cands.length < 3u32 { return 0u32; }
+    if row_to_cand.length != 0u32 {
+        let slot = target - min_b;
+        if slot >= row_to_cand.length { return 0u32; }
+        return row_to_cand[slot];
+    }
+    let clen = cands.length;
+    var ci = 0u32;
+    while clen - ci >= 3u32 {
+        invariant ci <= clen
+        decreases clen - ci
+        if cands[ci] == target { return ci / 3u32 + 1u32; }
+        ci = ci + 3u32;
+    }
+    0u32
+}
+
 local fn inline_retire_dec_target(
     tgt_user: U64,
     bounds: U64,
@@ -2808,11 +2825,11 @@ local fn inline_retire_dec_target(
     let max_b = u32_high(bounds);
     if target < min_b || target > max_b || target >= user_row { return; }
     prove target >= min_b && target <= max_b
-    let cid1 = row_to_cand[target - min_b];
+    let cid1 = inline_find_cand(cands, row_to_cand, min_b, target);
     if cid1 == 0u32 { return; }
     let cid = cid1 - 1u32;
     let cbase = cid * 3u32;
-    if cands[cbase] != target { return; }
+    if cbase + 2u32 >= cands.length || cands[cbase] != target { return; }
     if cands[cbase + 1u32] > 0u32 {
         cands[cbase + 1u32] = cands[cbase + 1u32] - 1u32;
         if cands[cbase + 1u32] == 0u32 && cands[cbase + 2u32] == 0u32 {
@@ -2841,9 +2858,10 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
     if min_b == U32_MAX || min_b > max_b { return; }
     prove min_b <= max_b
     let span = (max_b - min_b) + 1u32;
+    let use_dense = b_len > 8u32 && b_len <= (U32_MAX >> 3u32) && span <= (b_len << 3u32);
     let r2c_buf: Array<U32> = [];
     let row_to_cand = &r2c_buf;
-    append_zero_words(row_to_cand, span);
+    if use_dense { append_zero_words(row_to_cand, span); }
     // Stride-3 candidate table: [borrow_row, use_count, flags (bit0=pinned, bit1=retired)]
     let cands_buf: Array<U32> = [];
     let cands = &cands_buf;
@@ -2853,13 +2871,19 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
         decreases b_len - bi
         let brow = borrows[bi];
         if inline_borrow_eligible(tape, brow, body_start) {
-            let slot = brow - min_b;
-            if row_to_cand[slot] == 0u32 {
-                let cid1 = cands.length / 3u32 + 1u32;
+            if use_dense {
+                let slot = brow - min_b;
+                if row_to_cand[slot] == 0u32 {
+                    let cid1 = cands.length / 3u32 + 1u32;
+                    cands.push(brow);
+                    cands.push(0u32);
+                    cands.push(0u32);
+                    row_to_cand[slot] = cid1;
+                }
+            } else if inline_find_cand(cands, row_to_cand, min_b, brow) == 0u32 {
                 cands.push(brow);
                 cands.push(0u32);
                 cands.push(0u32);
-                row_to_cand[slot] = cid1;
             }
         }
         bi = bi + 1u32;
@@ -2871,10 +2895,10 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
     if ret_val >= TAPE_FIRST_NODE {
         let rv = unalias_it(tape, ret_val);
         if rv >= min_b && rv <= max_b {
-            let cid1 = row_to_cand[rv - min_b];
+            let cid1 = inline_find_cand(cands, row_to_cand, min_b, rv);
             if cid1 != 0u32 {
                 let cbase = (cid1 - 1u32) * 3u32;
-                if cands[cbase] == rv { cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32; }
+                if cbase + 2u32 < cands.length && cands[cbase] == rv { cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32; }
             }
         }
     }
@@ -2883,10 +2907,10 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
         if (&tape.items[binding]).kind.raw() == OP_BINDING {
             let bv = unalias_it(tape, (&tape.items[binding]).prop_3);
             if bv >= min_b && bv <= max_b {
-                let cid1 = row_to_cand[bv - min_b];
+                let cid1 = inline_find_cand(cands, row_to_cand, min_b, bv);
                 if cid1 != 0u32 {
                     let cbase = (cid1 - 1u32) * 3u32;
-                    if cands[cbase] == bv { cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32; }
+                    if cbase + 2u32 < cands.length && cands[cbase] == bv { cands[cbase + 2u32] = cands[cbase + 2u32] | 1u32; }
                 }
             }
         }
@@ -2922,27 +2946,27 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
             } else if op == OP_BINDING {
                 let tgt = (&tape.items[r]).prop_3;
                 if tgt >= min_b && tgt <= max_b && tgt < r {
-                    let cid1 = row_to_cand[tgt - min_b];
+                    let cid1 = inline_find_cand(cands, row_to_cand, min_b, tgt);
                     if cid1 != 0u32 {
                         let cbase = (cid1 - 1u32) * 3u32;
-                        if cands[cbase] == tgt { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                        if cbase + 1u32 < cands.length && cands[cbase] == tgt { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
                     }
                 }
             } else if op == OP_MUTABLE_SNAPSHOT {
                 let t3 = (&tape.items[r]).prop_3;
                 if t3 >= min_b && t3 <= max_b && t3 < r {
-                    let cid1 = row_to_cand[t3 - min_b];
+                    let cid1 = inline_find_cand(cands, row_to_cand, min_b, t3);
                     if cid1 != 0u32 {
                         let cbase = (cid1 - 1u32) * 3u32;
-                        if cands[cbase] == t3 { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                        if cbase + 1u32 < cands.length && cands[cbase] == t3 { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
                     }
                 }
                 let t4 = (&tape.items[r]).prop_4;
                 if t4 >= min_b && t4 <= max_b && t4 < r {
-                    let cid1 = row_to_cand[t4 - min_b];
+                    let cid1 = inline_find_cand(cands, row_to_cand, min_b, t4);
                     if cid1 != 0u32 {
                         let cbase = (cid1 - 1u32) * 3u32;
-                        if cands[cbase] == t4 { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                        if cbase + 1u32 < cands.length && cands[cbase] == t4 { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
                     }
                 }
             } else {
@@ -2956,10 +2980,10 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
                     if (links & (1u32 << field)) != 0u32 {
                         let tgt = tape.node_get_prop(rid, field);
                         if tgt >= min_b && tgt <= max_b && tgt < r {
-                            let cid1 = row_to_cand[tgt - min_b];
+                            let cid1 = inline_find_cand(cands, row_to_cand, min_b, tgt);
                             if cid1 != 0u32 {
                                 let cbase = (cid1 - 1u32) * 3u32;
-                                if cands[cbase] == tgt { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
+                                if cbase + 1u32 < cands.length && cands[cbase] == tgt { cands[cbase + 1u32] = cands[cbase + 1u32] + 1u32; }
                             }
                         }
                     }
@@ -3046,7 +3070,7 @@ fn inline_retire_dead_borrows(tape: &InstructionTape, borrows: Words, first: U32
                         if (dlinks & (1u32 << df)) != 0u32 {
                             let tgt = tape.node_get_prop(did, df);
                             if tgt >= min_b && tgt <= max_b && tgt < dr {
-                                let cid1 = row_to_cand[tgt - min_b];
+                                let cid1 = inline_find_cand(cands, row_to_cand, min_b, tgt);
                                 if cid1 != 0u32 {
                                     let cbase = (cid1 - 1u32) * 3u32;
                                     if cands[cbase] == tgt && (cands[cbase + 2u32] & 2u32) != 0u32 {
@@ -3595,8 +3619,7 @@ local fn load_inline_body_cached(module: Words, packed: U32, body: &InstructionT
         }
         let ent = tbl + slot * INLINE_CACHE_ENTRY_STRIDE;
         var data_off = module[ent + 3u32];
-        let cap_items = module[ent + 4u32];
-        if data_off == 0u32 {
+        if data_off == 0u32 || n_items > module[ent + 4u32] {
             let alloc_items = if n_items <= 24u32 { 24u32 } else { INLINE_CACHE_MAX_ITEMS };
             data_off = module.length;
             append_zero_words(module, alloc_items * 8u32);
@@ -3725,19 +3748,28 @@ fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee:
             callee_dbg_cur = dbg_records_start(callee_dbg);
         }
     }
+    let cdlen = callee_dbg.length;
+    if callee_dbg_cur > cdlen { callee_dbg_cur = cdlen; }
     let body_start = tape.len();
+    let ref_out: Array<U32> = [0, 0, 0, 0];
     var row = TAPE_FIRST_NODE;
     while row < body_n {
-        if callee_dbg_cur < callee_dbg.length {
-            while callee_dbg_cur < callee_dbg.length && callee_dbg[callee_dbg_cur] < row {
+        if callee_dbg_cur <= cdlen && cdlen - callee_dbg_cur >= DBG_REC_STRIDE {
+            while callee_dbg_cur <= cdlen && cdlen - callee_dbg_cur >= DBG_REC_STRIDE && callee_dbg[callee_dbg_cur] < row {
+                invariant callee_dbg_cur <= cdlen
+                decreases cdlen - callee_dbg_cur
                 callee_dbg_cur = callee_dbg_cur + DBG_REC_STRIDE;
             }
-            while callee_dbg_cur < callee_dbg.length && callee_dbg[callee_dbg_cur] == row {
-                let dkind = callee_dbg[callee_dbg_cur + 1];
-                if dkind == 13 || dkind == 14 {
-                    debug_row(tape, dkind, callee_dbg[callee_dbg_cur + 2], callee_dbg[callee_dbg_cur + 3], callee_dbg[callee_dbg_cur + 4], 0);
+            if callee_dbg_cur <= cdlen {
+                while callee_dbg_cur <= cdlen && cdlen - callee_dbg_cur >= DBG_REC_STRIDE && callee_dbg[callee_dbg_cur] == row {
+                    invariant callee_dbg_cur <= cdlen
+                    decreases cdlen - callee_dbg_cur
+                    let dkind = callee_dbg[callee_dbg_cur + 1];
+                    if dkind == 13 || dkind == 14 {
+                        debug_row(tape, dkind, callee_dbg[callee_dbg_cur + 2], callee_dbg[callee_dbg_cur + 3], callee_dbg[callee_dbg_cur + 4], 0);
+                    }
+                    callee_dbg_cur = callee_dbg_cur + DBG_REC_STRIDE;
                 }
-                callee_dbg_cur = callee_dbg_cur + DBG_REC_STRIDE;
             }
         }
         let code = (&body.items[row]).kind.raw();
@@ -3876,7 +3908,7 @@ fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee:
             var folded_ref = false;
             if (raw_svc == SVC_REF_GET32 || raw_svc == SVC_REF_GET64) && first_b_arg != 0u32 {
                 let ref_arg = inline_mapped(body, mapped, (&body.items[first_b_arg]).prop_1);
-                let ref_out: Array<U32> = [0, 0, 0, 0];
+                ref_out[0] = 0u32; ref_out[1] = 0u32; ref_out[2] = 0u32; ref_out[3] = 0u32;
                 if inline_local_ref_target(tape, ref_arg, tape.len(), bty, &ref_out) {
                     let own = ref_out[0];
                     let off = ref_out[1];
@@ -3900,7 +3932,7 @@ fn inline_saved_body(tape: &InstructionTape, module: Words, caller: U32, callee:
                 let second_b_arg = (&body.items[first_b_arg]).prop_2;
                 let ref_arg = inline_mapped(body, mapped, (&body.items[first_b_arg]).prop_1);
                 let val_arg = inline_mapped(body, mapped, (&body.items[second_b_arg]).prop_1);
-                let ref_out: Array<U32> = [0, 0, 0, 0];
+                ref_out[0] = 0u32; ref_out[1] = 0u32; ref_out[2] = 0u32; ref_out[3] = 0u32;
                 if inline_local_ref_target(tape, ref_arg, tape.len(), bty, &ref_out) {
                     let own = ref_out[0];
                     let off = ref_out[1];

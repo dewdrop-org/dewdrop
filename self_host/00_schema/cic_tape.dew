@@ -6,7 +6,8 @@
 //   - CIC terms (`CIC_TERM_STRIDE = 6`):      [tag, a, b, c, d, hash] (1-based IDs)
 //   - Global env (`CENV_STRIDE = 10`):        [kind, name, num_uparams, ty, val, aux0..aux4]
 //   - Open-addressed hash-consing table `ht`: [cap, count, start, slots...]
-//     Term entries store `term_id`; level entries store `lvl_id | CIC_HT_LVL_BIT`.
+//     Term entries store `term_id`; level entries store `lvl_id | CIC_HT_LVL_BIT`;
+//     global env entries store `decl_id | CIC_HT_ENV_BIT`.
 //
 // Layer 00 purity: depends ONLY on `00_schema/` (`Words`, `U32_MAX`, built-ins).
 
@@ -53,7 +54,6 @@ const CIC_REC: U32 = 13u32
 
 const CIC_BI_DEFAULT: U32 = 0u32
 const CIC_BI_IMPLICIT: U32 = 1u32
-const CIC_BI_STRICT_IMPLICIT: U32 = 2u32
 const CIC_BI_INST: U32 = 3u32
 
 const CIC_LIT_NAT: U32 = 0u32
@@ -65,7 +65,9 @@ const CIC_MAX_DEPTH: U32 = 256u32
 const CIC_MAX_ENV_DECLS: U32 = 4096u32
 
 const CIC_HT_LVL_BIT: U32 = 0x8000_0000u32
-const CIC_HT_ID_MASK: U32 = 0x7FFF_FFFFu32
+const CIC_HT_ENV_BIT: U32 = 0x4000_0000u32
+const CIC_HT_TAG_MASK: U32 = 0xC000_0000u32
+const CIC_HT_ID_MASK: U32 = 0x3FFF_FFFFu32
 const CIC_HT_HDR: U32 = 3u32
 const CIC_HT_INIT_CAP: U32 = 512u32
 const CIC_HT_MAX_CAP: U32 = 262144u32
@@ -111,8 +113,6 @@ const CIC_BUILTIN_FALSE: U32 = 2u32
 const CIC_BUILTIN_AND: U32 = 3u32
 const CIC_BUILTIN_OR: U32 = 4u32
 const CIC_BUILTIN_EQ: U32 = 5u32
-const CIC_BUILTIN_EVEN: U32 = 6u32
-const CIC_BUILTIN_VEC: U32 = 7u32
 const CIC_BUILTIN_STRING: U32 = 8u32
 const CIC_BUILTIN_BOOL: U32 = 14u32
 
@@ -334,11 +334,49 @@ local fn cic_push_zeros(buf: Words, count: U32) -> Unit {
     }
 }
 
+local fn cic_hash_env(ns: U32, k0: U32, k1: U32) -> U32 {
+    let tagged = ns | 0x5A00_0000u32;
+    prove tagged >= 0x5A00_0000u32
+    let m0 = (2166136261u32 ^ tagged) * 16777619u32;
+    let h0 = m0 ^ (m0 >> 13u32);
+    let m1 = (h0 ^ k0) * 16777619u32;
+    let h1 = m1 ^ (m1 >> 13u32);
+    let m2 = (h1 ^ k1) * 16777619u32;
+    m2 ^ (m2 >> 13u32)
+}
+
+local fn cic_env_key_ns(kind: U32) -> U32 {
+    returns(ns => ns <= 4u32)
+    if kind == CDECL_AXIOM || kind == CDECL_DEF || kind == CDECL_THM { return 0u32; }
+    if kind == CDECL_IND { return 1u32; }
+    if kind == CDECL_CTOR { return 2u32; }
+    if kind == CDECL_REC { return 3u32; }
+    4u32
+}
+
+local fn cic_env_entry_hash(arena: CicArena, did: U32) -> U32 {
+    if did == 0u32 || did > cic_env_count(arena) { return 0u32; }
+    prove did >= 1u32
+    let b = (did - 1u32) * CENV_STRIDE;
+    if b > arena.env.length || arena.env.length - b < CENV_STRIDE { return 0u32; }
+    let ek = arena.env[b + CENV_KIND];
+    let ns = cic_env_key_ns(ek);
+    if ns == 0u32 || ns == 1u32 { return cic_hash_env(ns, arena.env[b + CENV_NAME], 0u32); }
+    if ns == 2u32 { return cic_hash_env(2u32, arena.env[b + CENV_VALUE], arena.env[b + CENV_AUX0]); }
+    if ns == 3u32 { return cic_hash_env(3u32, arena.env[b + CENV_VALUE], 0u32); }
+    cic_hash_env(4u32, arena.env[b + CENV_NAME], arena.env[b + CENV_VALUE])
+}
+
 local fn cic_ht_entry_hash(arena: CicArena, entry: U32) -> U32 {
     if (entry & CIC_HT_LVL_BIT) != 0u32 {
         let lid = entry & CIC_HT_ID_MASK;
         prove lid <= CIC_HT_ID_MASK
         return cic_lvl_hash(arena, lid);
+    }
+    if (entry & CIC_HT_ENV_BIT) != 0u32 {
+        let did = entry & CIC_HT_ID_MASK;
+        prove did <= CIC_HT_ID_MASK
+        return cic_env_entry_hash(arena, did);
     }
     cic_term_hash(arena, entry)
 }
@@ -373,6 +411,7 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
     let old_start = ht[2];
     let new_cap = cap << 1u32;
     // Snapshot live entries and rehash in-place at `CIC_HT_HDR` so growth never leaks old tables.
+    let env_cnt = cic_env_count(arena);
     let saved: Array<U32> = [];
     var si = 0u32;
     while si < cap {
@@ -381,7 +420,14 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
         if old_start + si < ht.length {
             let e = ht[old_start + si];
             if e != 0u32 {
-                saved.push(e);
+                if (e & CIC_HT_ENV_BIT) != 0u32 {
+                    let did = e & CIC_HT_ID_MASK;
+                    if did >= 1u32 && did <= env_cnt {
+                        saved.push(e);
+                    }
+                } else {
+                    saved.push(e);
+                }
             }
         }
         si = si + 1u32;
@@ -401,6 +447,7 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
     ht[2] = CIC_HT_HDR;
     let mask = new_cap - 1u32;
     let slen = saved.length;
+    var live_cnt = 0u32;
     var i = 0u32;
     while i < slen {
         invariant i <= slen
@@ -412,8 +459,13 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
         while probes < new_cap {
             invariant probes <= new_cap
             decreases new_cap - probes
-            if ht[CIC_HT_HDR + slot] == 0u32 {
+            let cur_e = ht[CIC_HT_HDR + slot];
+            if cur_e == 0u32 {
                 ht[CIC_HT_HDR + slot] = e;
+                live_cnt = live_cnt + 1u32;
+                break;
+            }
+            if cur_e == e {
                 break;
             }
             slot = (slot + 1u32) & mask;
@@ -421,6 +473,7 @@ local fn cic_ht_ensure(arena: CicArena) -> Bool {
         }
         i = i + 1u32;
     }
+    ht[1] = live_cnt;
     true
 }
 
@@ -501,7 +554,7 @@ local fn cic_intern_term(arena: CicArena, tag: U32, ab: U64, cd: U64) -> U32 {
             ht[1] = ht[1] + 1u32;
             return nid;
         }
-        if (cur & CIC_HT_LVL_BIT) == 0u32 && cic_term_valid(arena, cur) {
+        if (cur & CIC_HT_TAG_MASK) == 0u32 && cic_term_valid(arena, cur) {
             let tb = (cur - 1u32) * CIC_TERM_STRIDE;
             if arena.terms[tb + CT_OFF_TAG] == tag &&
                 arena.terms[tb + CT_OFF_A] == a &&
@@ -768,6 +821,57 @@ fn cic_env_count(arena: CicArena) -> U32 {
     arena.env.length / CENV_STRIDE
 }
 
+local fn cic_env_row_matches(arena: CicArena, b: U32, ns: U32, k0: U32, k1: U32) -> Bool {
+    if b > arena.env.length || arena.env.length - b < CENV_STRIDE { return false; }
+    prove b <= arena.env.length
+    let ek = arena.env[b + CENV_KIND];
+    if ns == 0u32 {
+        return (ek == CDECL_AXIOM || ek == CDECL_DEF || ek == CDECL_THM) && arena.env[b + CENV_NAME] == k0;
+    }
+    if ns == 1u32 {
+        return ek == CDECL_IND && arena.env[b + CENV_NAME] == k0;
+    }
+    if ns == 2u32 {
+        return ek == CDECL_CTOR && arena.env[b + CENV_VALUE] == k0 && arena.env[b + CENV_AUX0] == k1;
+    }
+    if ns == 3u32 {
+        return ek == CDECL_REC && arena.env[b + CENV_VALUE] == k0;
+    }
+    false
+}
+
+local fn cic_env_ht_find(arena: CicArena, ns: U32, k0: U32, k1: U32) -> U32 {
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    let cnt = cic_env_count(arena);
+    if cnt == 0u32 || ns > 3u32 { return 0u32; }
+    let ht = arena.ht;
+    if ht.length < CIC_HT_HDR { return 0u32; }
+    let cap = ht[0];
+    let start = ht[2];
+    if cap == 0u32 || start > ht.length || ht.length - start < cap { return 0u32; }
+    let mask = cap - 1u32;
+    var slot = cic_hash_env(ns, k0, k1) & mask;
+    var probes = 0u32;
+    while probes < cap {
+        invariant probes <= cap
+        decreases cap - probes
+        let cur = ht[start + slot];
+        if cur == 0u32 { return 0u32; }
+        if (cur & CIC_HT_ENV_BIT) != 0u32 {
+            let did = cur & CIC_HT_ID_MASK;
+            if did >= 1u32 && did <= cnt && did <= CIC_MAX_ENV_DECLS {
+                let b = (did - 1u32) * CENV_STRIDE;
+                if cic_env_row_matches(arena, b, ns, k0, k1) {
+                    return did;
+                }
+            }
+        }
+        slot = (slot + 1u32) & mask;
+        probes = probes + 1u32;
+    }
+    0u32
+}
+
 fn cic_env_add(
     arena: CicArena,
     kind_name: U64,
@@ -783,29 +887,53 @@ fn cic_env_add(
     let name = u32_high(kind_name);
     let val = u32_low(val_aux0);
     let aux0 = u32_high(val_aux0);
-    // Reject duplicate declarations of the same namespace key (prevents shadowing/forging).
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        let ek = arena.env[b + CENV_KIND];
-        if (kind == CDECL_AXIOM || kind == CDECL_DEF || kind == CDECL_THM) &&
-            (ek == CDECL_AXIOM || ek == CDECL_DEF || ek == CDECL_THM) &&
-            arena.env[b + CENV_NAME] == name {
+    let ns = cic_env_key_ns(kind);
+    let k0 = if ns <= 1u32 { name } else { val };
+    let k1 = if ns == 2u32 { aux0 } else { 0u32 };
+    // Reject duplicate declarations of the same namespace key via O(1) hash probe in `arena.ht`.
+    var ins_slot = U32_MAX;
+    var reused_stale = false;
+    if ns <= 3u32 {
+        if !cic_ht_ensure(arena) { return 0u32; }
+        let ht = arena.ht;
+        let cap = ht[0];
+        let start = ht[2];
+        if cap == 0u32 || start > ht.length || ht.length - start < cap { return 0u32; }
+        let mask = cap - 1u32;
+        var slot = cic_hash_env(ns, k0, k1) & mask;
+        var first_stale = U32_MAX;
+        var found_empty = U32_MAX;
+        var probes = 0u32;
+        while probes < cap {
+            invariant probes <= cap
+            decreases cap - probes
+            let cur = ht[start + slot];
+            if cur == 0u32 {
+                found_empty = slot;
+                break;
+            }
+            if (cur & CIC_HT_ENV_BIT) != 0u32 {
+                let did = cur & CIC_HT_ID_MASK;
+                if did == 0u32 || did > cnt {
+                    if first_stale == U32_MAX { first_stale = slot; }
+                } else {
+                    let b = (did - 1u32) * CENV_STRIDE;
+                    if cic_env_row_matches(arena, b, ns, k0, k1) {
+                        return 0u32;
+                    }
+                }
+            }
+            slot = (slot + 1u32) & mask;
+            probes = probes + 1u32;
+        }
+        if first_stale != U32_MAX {
+            ins_slot = first_stale;
+            reused_stale = true;
+        } else if found_empty != U32_MAX {
+            ins_slot = found_empty;
+        } else {
             return 0u32;
         }
-        if kind == CDECL_IND && ek == CDECL_IND && arena.env[b + CENV_NAME] == name {
-            return 0u32;
-        }
-        if kind == CDECL_CTOR && ek == CDECL_CTOR &&
-            arena.env[b + CENV_VALUE] == val && arena.env[b + CENV_AUX0] == aux0 {
-            return 0u32;
-        }
-        if kind == CDECL_REC && ek == CDECL_REC && arena.env[b + CENV_VALUE] == val {
-            return 0u32;
-        }
-        i = i + 1u32;
     }
     arena.env.push(kind);
     arena.env.push(name);
@@ -817,7 +945,16 @@ fn cic_env_add(
     arena.env.push(u32_high(aux1_aux2));
     arena.env.push(u32_low(aux3_aux4));
     arena.env.push(u32_high(aux3_aux4) & CENV_AUX4_VAL_MASK);
-    cnt + 1u32
+    let nid = cnt + 1u32;
+    if ns <= 3u32 && ins_slot != U32_MAX {
+        let ht = arena.ht;
+        let start = ht[2];
+        if start <= ht.length && ht.length - start > ins_slot {
+            ht[start + ins_slot] = nid | CIC_HT_ENV_BIT;
+            if !reused_stale { ht[1] = ht[1] + 1u32; }
+        }
+    }
+    nid
 }
 
 fn cic_env_row(arena: CicArena, decl_id: U32) -> U32 {
@@ -864,73 +1001,44 @@ fn cic_env_set_checking_ind(arena: CicArena, decl_id: U32, active: Bool) -> Unit
 }
 
 fn cic_env_find_const(arena: CicArena, name_id: U32) -> U32 {
-    let cnt = cic_env_count(arena);
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        let k = arena.env[b + CENV_KIND];
-        if (k == CDECL_AXIOM || k == CDECL_DEF || k == CDECL_THM) &&
-            arena.env[b + CENV_NAME] == name_id &&
-            (arena.env[b + CENV_AUX4] & CENV_FLAG_VERIFIED) != 0u32 {
-            return i + 1u32;
-        }
-        i = i + 1u32;
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    let did = cic_env_ht_find(arena, 0u32, name_id, 0u32);
+    if did == 0u32 { return 0u32; }
+    let b = (did - 1u32) * CENV_STRIDE;
+    if b <= arena.env.length && arena.env.length - b >= CENV_STRIDE &&
+        (arena.env[b + CENV_AUX4] & CENV_FLAG_VERIFIED) != 0u32 {
+        return did;
     }
     0u32
 }
 
 fn cic_env_find_ind(arena: CicArena, ind_id: U32) -> U32 {
-    let cnt = cic_env_count(arena);
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        if arena.env[b + CENV_KIND] == CDECL_IND &&
-            arena.env[b + CENV_NAME] == ind_id &&
-            (arena.env[b + CENV_AUX4] & (CENV_FLAG_VERIFIED | CENV_FLAG_CHECKING_IND)) != 0u32 {
-            return i + 1u32;
-        }
-        i = i + 1u32;
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    let did = cic_env_ht_find(arena, 1u32, ind_id, 0u32);
+    if did == 0u32 { return 0u32; }
+    let b = (did - 1u32) * CENV_STRIDE;
+    if b <= arena.env.length && arena.env.length - b >= CENV_STRIDE &&
+        (arena.env[b + CENV_AUX4] & (CENV_FLAG_VERIFIED | CENV_FLAG_CHECKING_IND)) != 0u32 {
+        return did;
     }
     0u32
 }
 
 fn cic_env_find_ctor(arena: CicArena, ind_id: U32, ctor_idx: U32) -> U32 {
-    let cnt = cic_env_count(arena);
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        if arena.env[b + CENV_KIND] == CDECL_CTOR &&
-            arena.env[b + CENV_VALUE] == ind_id &&
-            arena.env[b + CENV_AUX0] == ctor_idx &&
-            (arena.env[b + CENV_AUX4] & CENV_FLAG_VERIFIED) != 0u32 {
-            return i + 1u32;
-        }
-        i = i + 1u32;
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    let did = cic_env_ht_find(arena, 2u32, ind_id, ctor_idx);
+    if did == 0u32 { return 0u32; }
+    let b = (did - 1u32) * CENV_STRIDE;
+    if b <= arena.env.length && arena.env.length - b >= CENV_STRIDE &&
+        (arena.env[b + CENV_AUX4] & CENV_FLAG_VERIFIED) != 0u32 {
+        return did;
     }
     0u32
 }
 
 fn cic_env_find_ctor_pending(arena: CicArena, ind_id: U32, ctor_idx: U32) -> U32 {
-    let cnt = cic_env_count(arena);
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        if arena.env[b + CENV_KIND] == CDECL_CTOR &&
-            arena.env[b + CENV_VALUE] == ind_id &&
-            arena.env[b + CENV_AUX0] == ctor_idx {
-            return i + 1u32;
-        }
-        i = i + 1u32;
-    }
-    0u32
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    cic_env_ht_find(arena, 2u32, ind_id, ctor_idx)
 }
 
 fn cic_env_has_extra_ctor(arena: CicArena, ind_id: U32, nctors: U32) -> Bool {
@@ -951,36 +1059,20 @@ fn cic_env_has_extra_ctor(arena: CicArena, ind_id: U32, nctors: U32) -> Bool {
 }
 
 fn cic_env_find_rec(arena: CicArena, ind_id: U32) -> U32 {
-    let cnt = cic_env_count(arena);
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        if arena.env[b + CENV_KIND] == CDECL_REC &&
-            arena.env[b + CENV_VALUE] == ind_id &&
-            (arena.env[b + CENV_AUX4] & CENV_FLAG_VERIFIED) != 0u32 {
-            return i + 1u32;
-        }
-        i = i + 1u32;
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    let did = cic_env_ht_find(arena, 3u32, ind_id, 0u32);
+    if did == 0u32 { return 0u32; }
+    let b = (did - 1u32) * CENV_STRIDE;
+    if b <= arena.env.length && arena.env.length - b >= CENV_STRIDE &&
+        (arena.env[b + CENV_AUX4] & CENV_FLAG_VERIFIED) != 0u32 {
+        return did;
     }
     0u32
 }
 
 fn cic_env_find_rec_pending(arena: CicArena, ind_id: U32) -> U32 {
-    let cnt = cic_env_count(arena);
-    var i = 0u32;
-    while i < cnt {
-        invariant i <= cnt
-        decreases cnt - i
-        let b = i * CENV_STRIDE;
-        if arena.env[b + CENV_KIND] == CDECL_REC &&
-            arena.env[b + CENV_VALUE] == ind_id {
-            return i + 1u32;
-        }
-        i = i + 1u32;
-    }
-    0u32
+    returns(id => id <= CIC_MAX_ENV_DECLS)
+    cic_env_ht_find(arena, 3u32, ind_id, 0u32)
 }
 
 // ============================================================================
@@ -1220,8 +1312,11 @@ proof "cic_tape hash-cons and de Bruijn invariants" {
     prove cic_bvar_lift_index(3u32, 2u32, 1u32) == 5u32
     prove cic_bvar_inst_close(1u32, 0u32) == 0u32
     prove cic_bvar_inst_close(5u32, 2u32) == 4u32
-    // Hash-consing level/term namespace disjointness
+    // Hash-consing level/term/env namespace disjointness
     prove (CIC_HT_LVL_BIT & CIC_HT_ID_MASK) == 0u32
-    prove (CIC_MAX_LVLS & CIC_HT_LVL_BIT) == 0u32
-    prove (CIC_MAX_TERMS & CIC_HT_LVL_BIT) == 0u32
+    prove (CIC_HT_ENV_BIT & CIC_HT_ID_MASK) == 0u32
+    prove (CIC_HT_LVL_BIT & CIC_HT_ENV_BIT) == 0u32
+    prove (CIC_MAX_LVLS & CIC_HT_TAG_MASK) == 0u32
+    prove (CIC_MAX_TERMS & CIC_HT_TAG_MASK) == 0u32
+    prove (CIC_MAX_ENV_DECLS & CIC_HT_TAG_MASK) == 0u32
 }
