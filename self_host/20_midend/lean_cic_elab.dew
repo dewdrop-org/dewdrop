@@ -700,6 +700,105 @@ local fn lce_push_local(el: CicElab, ns: U32, ne: U32, ty: U32) -> U32 {
     fid
 }
 
+local fn lce_push_local_let(el: CicElab, ns: U32, ne: U32, ty: U32, val: U32) -> U32 {
+    let fid = cic_lctx_fresh_id(el.lctx);
+    if fid == 0u32 || !cic_lctx_push(el.lctx, fid, ty, val) { return 0u32; }
+    let locs = el.locals;
+    locs.push(ns);
+    locs.push(ne);
+    locs.push(fid);
+    locs.push(ty);
+    prove fid != 0u32 && ELOC_STRIDE == 4u32
+    fid
+}
+
+// Consume the oldest unconsumed cdot (`·`) placeholder local (`NAME_S == U32_MAX && NAME_E == U32_MAX - 1u32`).
+local fn lce_consume_cdot_local(arena: CicArena, el: CicElab) -> U32 {
+    let llen = el.locals.length;
+    var off = 0u32;
+    while llen - off >= ELOC_STRIDE {
+        invariant off <= llen
+        decreases llen - off
+        if el.locals[off + ELOC_NAME_S] == U32_MAX && el.locals[off + ELOC_NAME_E] == U32_MAX - 1u32 {
+            el.locals[off + ELOC_NAME_E] = U32_MAX - 2u32;
+            return cic_mk_fvar(arena, el.locals[off + ELOC_FVAR_ID], el.locals[off + ELOC_TY]);
+        }
+        off = off + ELOC_STRIDE;
+    }
+    0u32
+}
+
+// Count top-level `·` (`LOP_CDOT`) tokens inside `[s, e)` (skipping nested balanced delimiters).
+local fn lce_count_top_cdots(s: U32, e: U32) -> U32 {
+    returns(c => c <= 8u32)
+    var cur = if s <= e { s } else { e };
+    var cnt = 0u32;
+    while cur < e && cnt < 8u32 {
+        invariant cur <= e
+        invariant cnt <= 8u32
+        decreases e - cur
+        let t = lean_scan(cur, e);
+        if lean_tok_is_empty(t) { return cnt; }
+        let op = lean_op_id(t);
+        if op == LOP_CDOT {
+            cnt = cnt + 1u32;
+            let nxt = u32_high(t);
+            if nxt <= cur || nxt > e { return cnt; }
+            cur = nxt;
+            continue;
+        }
+        let nxt = lce_skip_delim(t, e);
+        if nxt <= cur || nxt > e { return cnt; }
+        cur = nxt;
+    }
+    cnt
+}
+
+// Split `if [h :] cond then t else e` inside `[after_if, e0)` (respecting nested `if ... then ... else`).
+// Writes `[cond_s, cond_e, then_s, then_e, else_s, else_e]` into `out_if` (len >= 6).
+local fn lce_split_if_then_else(after_if: U32, e0: U32, out_if: Words) -> Bool {
+    if after_if >= e0 || out_if.length < 6u32 { return false; }
+    var cur = after_if;
+    var depth = 0u32;
+    var then_pos = e0;
+    var then_end = e0;
+    var else_pos = e0;
+    var else_end = e0;
+    while cur < e0 {
+        invariant cur <= e0
+        decreases e0 - cur
+        let t = lean_scan(cur, e0);
+        if lean_tok_is_empty(t) { break; }
+        let kw = lean_keyword_id(t);
+        if kw == LKW_IF {
+            depth = depth + 1u32;
+        } else if kw == LKW_THEN {
+            if depth == 0u32 && then_pos == e0 {
+                then_pos = u32_low(t);
+                then_end = lean_skip_ws(u32_high(t), e0);
+            }
+        } else if kw == LKW_ELSE {
+            if depth == 0u32 && then_pos < e0 {
+                else_pos = u32_low(t);
+                else_end = lean_skip_ws(u32_high(t), e0);
+                break;
+            }
+            if depth > 0u32 { depth = depth - 1u32; }
+        }
+        let nxt = lce_skip_delim(t, e0);
+        if nxt <= cur || nxt > e0 { break; }
+        cur = nxt;
+    }
+    if then_pos >= e0 || else_pos >= e0 || then_end >= else_pos || else_end >= e0 { return false; }
+    out_if[0u32] = lean_skip_ws(after_if, then_pos);
+    out_if[1u32] = then_pos;
+    out_if[2u32] = then_end;
+    out_if[3u32] = else_pos;
+    out_if[4u32] = else_end;
+    out_if[5u32] = e0;
+    true
+}
+
 local fn lce_pop_locals(el: CicElab, count: U32) -> Unit {
     var rem = count;
     while rem > 0u32 {
@@ -2926,7 +3025,7 @@ local fn lce_collect_app_args(cur_p: U32, e0: U32, arg_s: Words, arg_e: Words, a
         }
         let aop = lean_op_id(at);
         if aop != LOP_NONE && aop != LOP_LPAREN && aop != LOP_LBRACE && aop != LOP_LANGLE &&
-            aop != LOP_LBRACKET && aop != LOP_DOT {
+            aop != LOP_LBRACKET && aop != LOP_DOT && aop != LOP_CDOT {
             return false;
         }
         var aend = lce_skip_delim(at, e0);
@@ -3486,6 +3585,380 @@ local fn lce_type_u_lvl(arena: CicArena, lctx: Words, ty: U32) -> U32 {
     cic_lvl_a(arena, sl)
 }
 
+// Validate that `expected_ty` is a single-constructor structure and parse `{ f1 := v1, ... }`
+// fields into stride-3 `out_fields` (`[field_idx, vs, ve]`). Writes `[ctor_app, cur_ct, nfields]`
+// into `out_meta` (len >= 3) and returns `true` on success.
+local fn lce_parse_struct_lit_setup(
+    arena: CicArena,
+    el: CicElab,
+    expected_ty: U32,
+    inner_span: U64,
+    out_meta: Words,
+    out_fields: Words
+) -> Bool {
+    if expected_ty == 0u32 || out_meta.length < 3u32 { return false; }
+    let in_s = u32_low(inner_span);
+    let in_e = u32_high(inner_span);
+    let ew = cic_whnf(arena, expected_ty);
+    let eargs: Array<U32> = [];
+    let ehead = cic_unwind_app(arena, ew, &eargs);
+    if !cic_term_valid(arena, ehead) || cic_term_tag(arena, ehead) != CIC_IND { return false; }
+    let s_ind = cic_term_a(arena, ehead);
+    let idid = cic_env_find_ind(arena, s_ind);
+    let cdid = cic_env_find_ctor(arena, s_ind, 0u32);
+    if idid == 0u32 || cdid == 0u32 { return false; }
+    let irow = cic_env_row(arena, idid);
+    let crow = cic_env_row(arena, cdid);
+    if irow == U32_MAX || crow == U32_MAX || arena.env[irow + CENV_AUX1] != 1u32 { return false; }
+    let nparams = arena.env[irow + CENV_VALUE];
+    let nfields = arena.env[crow + CENV_AUX1];
+    if eargs.length != nparams || nfields < 1u32 || nfields > 16u32 { return false; }
+
+    var fc = if in_s <= in_e { in_s } else { in_e };
+    var fsteps = 0u32;
+    var fcnt = 0u32;
+    while fc < in_e && fsteps < 32u32 {
+        invariant fc <= in_e
+        invariant fsteps <= 32u32
+        decreases 32u32 - fsteps
+        fsteps = fsteps + 1u32;
+        let ft = lean_scan(fc, in_e);
+        if lean_tok_is_empty(ft) { break; }
+        if lean_op_id(ft) == LOP_COMMA || lean_op_id(ft) == LOP_SEMI {
+            let fnxt = u32_high(ft);
+            if fnxt <= fc || fnxt > in_e { break; }
+            fc = fnxt;
+            continue;
+        }
+        let asg = lean_scan(u32_high(ft), in_e);
+        if !lean_tok_is_ident(ft) || lean_op_id(asg) != LOP_ASSIGN { break; }
+        let fi_m = lce_find_field_by_ind(el, s_ind, u32_low(ft), u32_high(ft));
+        if fi_m == U32_MAX { break; }
+        let vs = lean_skip_ws(u32_high(asg), in_e);
+        var ve = in_e;
+        var vc = if vs <= in_e { vs } else { in_e };
+        while vc < in_e {
+            invariant vc <= in_e
+            decreases in_e - vc
+            let vt = lean_scan(vc, in_e);
+            if lean_tok_is_empty(vt) { break; }
+            if lean_op_id(vt) == LOP_COMMA || lean_op_id(vt) == LOP_SEMI { ve = u32_low(vt); break; }
+            let vn = lce_skip_delim(vt, in_e);
+            if vn <= vc || vn > in_e { break; }
+            vc = vn;
+        }
+        out_fields.push(fi_m);
+        out_fields.push(vs);
+        out_fields.push(ve);
+        fcnt = fcnt + 1u32;
+        let next_fc = if ve < in_e { u32_high(lean_scan(ve, in_e)) } else { in_e };
+        if next_fc <= fc || next_fc > in_e { break; }
+        fc = next_fc;
+    }
+    if fcnt != nfields { return false; }
+
+    let nl = cic_term_d(arena, ehead);
+    var ctor_app = cic_mk_ctor(arena, s_ind, 0u32, cic_term_b(arena, ehead), cic_pack_lvl1_n(cic_term_c(arena, ehead), nl));
+    var pi = 0u32;
+    while pi < nparams {
+        invariant pi <= nparams
+        decreases nparams - pi
+        ctor_app = cic_mk_app(arena, ctor_app, eargs[pi]);
+        pi = pi + 1u32;
+    }
+    let rct = cic_infer_type(arena, ctor_app, el.lctx);
+    if u32_low(rct) != CIC_OK { return false; }
+    out_meta[0u32] = ctor_app;
+    out_meta[1u32] = u32_high(rct);
+    out_meta[2u32] = nfields;
+    true
+}
+
+// Build `Bool.rec` term for `if [h :] cond then then_t else else_t` (non-recursive helper).
+// `h_fids` = `u32_pair(ht_fid, he_fid)`, `h_tys` = `u32_pair(ht_ty, he_ty)`.
+local fn lce_mk_bool_if_term(
+    arena: CicArena,
+    cond_res: U64,
+    branches: U64,
+    h_fids: U64,
+    h_tys: U64,
+    res_u: U32
+) -> U32 {
+    prove CIC_BUILTIN_EQ != 0u32
+    let cond_t = u32_low(cond_res);
+    let res_ty = u32_high(cond_res);
+    let else_t = u32_low(branches);
+    let then_t = u32_high(branches);
+    let ht_fid = u32_low(h_fids);
+    let he_fid = u32_high(h_fids);
+    let ht_ty = u32_low(h_tys);
+    let he_ty = u32_high(h_tys);
+    let cbool = cic_mk_ind(arena, LCE_IND_BOOL, 0u32, 0u32, 0u32);
+    let brec = cic_mk_rec(arena, LCE_IND_BOOL, 0u32, res_u, cic_pack_lvl1_n(0u32, 1u32));
+    if ht_fid != 0u32 && he_fid != 0u32 {
+        let l1 = cic_lvl_succ(arena, cic_lvl_zero(arena));
+        let eq_b = cic_mk_ind(arena, CIC_BUILTIN_EQ, l1, 0u32, 1u32);
+        let eq_cb = lce_app3(arena, eq_b, cbool, cic_lift(arena, cond_t, 1u32, 0u32), cic_mk_bvar(arena, 0u32));
+        let mot = cic_mk_lam(arena, 1u32, cbool, cic_mk_foralle(arena, 2u32, eq_cb, cic_lift(arena, res_ty, 2u32, 0u32), CIC_BI_DEFAULT), CIC_BI_DEFAULT);
+        let else_lam = cic_mk_lam(arena, 3u32, he_ty, cic_abstract(arena, else_t, he_fid, 0u32), CIC_BI_DEFAULT);
+        let then_lam = cic_mk_lam(arena, 4u32, ht_ty, cic_abstract(arena, then_t, ht_fid, 0u32), CIC_BI_DEFAULT);
+        let rfl_c = lce_app2(arena, cic_mk_ctor(arena, CIC_BUILTIN_EQ, 0u32, l1, cic_pack_lvl1_n(0u32, 1u32)), cbool, cond_t);
+        return cic_mk_app(arena, lce_app4(arena, brec, mot, else_lam, then_lam, cond_t), rfl_c);
+    }
+    let mot = cic_mk_lam(arena, 1u32, cbool, cic_lift(arena, res_ty, 1u32, 0u32), CIC_BI_DEFAULT);
+    lce_app4(arena, brec, mot, else_t, then_t, cond_t)
+}
+
+// Push `n_cdot` placeholder locals for `(· + 1)` into `el` and stride-3 `out_b` (`[fid, ty, bi]`).
+// Returns `u32_pair(ok ? 1 : 0, remaining_expected_ty)`.
+local fn lce_cdot_push_binders(
+    arena: CicArena,
+    el: CicElab,
+    inner_span: U64,
+    expected_ty: U32,
+    n_cdot: U32,
+    out_b: Words
+) -> U64 {
+    let in_s = u32_low(inner_span);
+    let in_e = u32_high(inner_span);
+    var exp_cur = expected_ty;
+    var ci = 0u32;
+    while ci < n_cdot {
+        invariant ci <= n_cdot
+        decreases n_cdot - ci
+        var dom = 0u32;
+        var bi = CIC_BI_DEFAULT;
+        if exp_cur != 0u32 {
+            let ew = cic_whnf(arena, exp_cur);
+            if cic_term_valid(arena, ew) && cic_term_tag(arena, ew) == CIC_FORALLE {
+                dom = cic_term_b(arena, ew);
+                bi = cic_term_d(arena, ew);
+            } else {
+                return 0u64;
+            }
+        } else {
+            let sop_c = lce_find_split_op(in_s, in_e);
+            let oid_c = if !lean_tok_is_empty(sop_c) { lean_op_id(sop_c) } else { 0u32 };
+            if oid_c == LOP_ADD || oid_c == LOP_SUB || oid_c == LOP_MUL ||
+                oid_c == LOP_DIV || oid_c == LOP_MOD || oid_c == LOP_POW {
+                dom = cic_mk_ind(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32);
+            } else {
+                return 0u64;
+            }
+        }
+        let fid = lce_push_local(el, U32_MAX, U32_MAX - 1u32, dom);
+        if fid == 0u32 { return 0u64; }
+        out_b.push(fid);
+        out_b.push(dom);
+        out_b.push(bi);
+        if exp_cur != 0u32 {
+            let ew2 = cic_whnf(arena, exp_cur);
+            exp_cur = cic_instantiate(arena, cic_term_c(arena, ew2), cic_mk_fvar(arena, fid, dom), 0u32);
+        }
+        ci = ci + 1u32;
+    }
+    u32_pair(1u32, exp_cur)
+}
+
+// Resolve top-level constant field projection chain `my_struct.field1.field2`.
+local fn lce_resolve_const_field_proj(
+    arena: CicArena,
+    el: CicElab,
+    hns: U32,
+    hne: U32
+) -> U32 {
+    let fdot_c = lce_first_dot(hns, hne);
+    if fdot_c <= hns || fdot_c + 1u32 >= hne { return 0u32; }
+    let base_sym = lce_find_user_sym(el, hns, fdot_c);
+    if base_sym == U32_MAX || el.syms[base_sym + ESYM_KIND] != ESYM_CONST { return 0u32; }
+    let b_cid = el.syms[base_sym + ESYM_CIC_ID];
+    let b_nu = el.syms[base_sym + ESYM_AUX0];
+    let l1 = cic_lvl_succ(arena, cic_lvl_zero(arena));
+    let bl0 = if b_nu >= 1u32 { l1 } else { 0u32 };
+    let bl1 = if b_nu >= 2u32 { l1 } else { 0u32 };
+    var cur_t = cic_mk_const(arena, b_cid, bl0, bl1, b_nu);
+    var seg_pos = fdot_c + 1u32;
+    while seg_pos < hne {
+        invariant seg_pos <= hne
+        decreases hne - seg_pos
+        let ndot = lce_first_dot(seg_pos, hne);
+        let rbase = cic_infer_type(arena, cur_t, el.lctx);
+        if u32_low(rbase) != CIC_OK { return 0u32; }
+        let bw = cic_whnf(arena, u32_high(rbase));
+        let bargs: Array<U32> = [];
+        let bhead = cic_unwind_app(arena, bw, &bargs);
+        if !cic_term_valid(arena, bhead) || cic_term_tag(arena, bhead) != CIC_IND { return 0u32; }
+        let fidx = lce_find_field_by_ind(el, cic_term_a(arena, bhead), seg_pos, ndot);
+        if fidx == U32_MAX { return 0u32; }
+        cur_t = cic_mk_proj(arena, cic_term_a(arena, bhead), fidx, cur_t);
+        if ndot < seg_pos || ndot >= hne { break; }
+        seg_pos = ndot + 1u32;
+    }
+    cur_t
+}
+
+// Resolve leading-dot `.ctor` against `expected_ty`. Writes `[head_term, head_info, cur_p]` into `out` (len >= 3).
+local fn lce_resolve_dot_ctor(
+    arena: CicArena,
+    el: CicElab,
+    after_dot: U32,
+    e0: U32,
+    expected_ty: U32,
+    out: Words
+) -> Bool {
+    if expected_ty == 0u32 || out.length < 3u32 { return false; }
+    let cname_tok = lean_scan(after_dot, e0);
+    if !lce_is_name_tok(cname_tok) { return false; }
+    let ew_d = cic_whnf(arena, expected_ty);
+    let eargs_d: Array<U32> = [];
+    let ehead_d = cic_unwind_app(arena, ew_d, &eargs_d);
+    if !cic_term_valid(arena, ehead_d) || cic_term_tag(arena, ehead_d) != CIC_IND { return false; }
+    let d_ind = cic_term_a(arena, ehead_d);
+    let cidx = lce_find_ctor_idx_for_ind(el, d_ind, u32_low(cname_tok), u32_high(cname_tok));
+    if cidx == U32_MAX { return false; }
+    let d_nl = cic_term_d(arena, ehead_d);
+    prove cidx != U32_MAX
+    out[0u32] = cic_mk_ctor(arena, d_ind, cidx, cic_term_b(arena, ehead_d), cic_pack_lvl1_n(cic_term_c(arena, ehead_d), d_nl));
+    out[1u32] = d_nl;
+    out[2u32] = u32_high(cname_tok);
+    true
+}
+
+// Parse optional `.{u, v, ...}` explicit universe levels at `cur_p..e0`.
+// Writes `[ul0, ul1, unl, next_cur_p]` into `out` (len >= 4). Returns `0` = error, `1` = parsed, `2` = absent.
+local fn lce_parse_explicit_ulvls(
+    arena: CicArena,
+    el: CicElab,
+    cur_p: U32,
+    e0: U32,
+    out: Words
+) -> U32 {
+    if out.length < 4u32 || cur_p + 1u32 >= e0 || source_byte(cur_p) != 46u32 || source_byte(cur_p + 1u32) != 123u32 {
+        return 2u32;
+    }
+    let lb = lean_scan(cur_p + 1u32, e0);
+    let cl = lean_skip_balanced(lb, e0, 123u32, 125u32);
+    let lim = if cl > u32_high(lb) && cl <= e0 { cl - 1u32 } else { e0 };
+    var lc = if u32_high(lb) <= lim { u32_high(lb) } else { lim };
+    var seg_s = lc;
+    let ulvls: Array<U32> = [];
+    var l_steps = 0u32;
+    while lc <= lim && l_steps < 16u32 {
+        invariant l_steps <= 16u32
+        decreases 16u32 - l_steps
+        l_steps = l_steps + 1u32;
+        let lt = if lc < lim { lean_scan(lc, lim) } else { 0u64 };
+        if lean_tok_is_empty(lt) || lean_op_id(lt) == LOP_COMMA {
+            let seg_e = if lean_tok_is_empty(lt) { lim } else { u32_low(lt) };
+            let lvl = lce_elab_level(arena, el, seg_s, seg_e);
+            if lvl == 0u32 { lce_set_err(el, CIC_ERR_UNIVERSE_ARITY, seg_s, seg_e); return 0u32; }
+            ulvls.push(lvl);
+            if lean_tok_is_empty(lt) { break; }
+            seg_s = u32_high(lt);
+            lc = seg_s;
+        } else {
+            let ln = lce_skip_delim(lt, lim);
+            if ln <= lc || ln > lim { break; }
+            lc = ln;
+        }
+    }
+    let packed = cic_lvl_pack_list(arena, &ulvls);
+    if packed == U64_MAX { lce_set_err(el, CIC_ERR_UNIVERSE_ARITY, cur_p, cl); return 0u32; }
+    out[0u32] = u32_low(packed);
+    out[1u32] = u32_high(packed);
+    out[2u32] = ulvls.length;
+    out[3u32] = cl;
+    1u32
+}
+
+// Resolve local variable field projection `v.field1.field2`.
+// Returns `0` = not a local projection, `U32_MAX` = error/defer already set, else projected term.
+local fn lce_resolve_local_field_proj(
+    arena: CicArena,
+    el: CicElab,
+    hns: U32,
+    hne: U32
+) -> U32 {
+    let fdot = lce_first_dot(hns, hne);
+    if fdot <= hns || fdot + 1u32 >= hne { return 0u32; }
+    let loc_base = lce_find_local(el, hns, fdot);
+    if loc_base == 0u64 { return 0u32; }
+    var cur_t = cic_mk_fvar(arena, u32_low(loc_base), u32_high(loc_base));
+    var seg_pos = fdot + 1u32;
+    while seg_pos < hne {
+        invariant seg_pos <= hne
+        decreases hne - seg_pos
+        let ndot = lce_first_dot(seg_pos, hne);
+        let rbase = cic_infer_type(arena, cur_t, el.lctx);
+        if u32_low(rbase) != CIC_OK { lce_set_err(el, u32_low(rbase), hns, hne); return U32_MAX; }
+        let bw = cic_whnf(arena, u32_high(rbase));
+        let bargs: Array<U32> = [];
+        let bhead = cic_unwind_app(arena, bw, &bargs);
+        if !cic_term_valid(arena, bhead) || cic_term_tag(arena, bhead) != CIC_IND {
+            lce_set_defer(el);
+            return U32_MAX;
+        }
+        let fidx = lce_find_field_by_ind(el, cic_term_a(arena, bhead), seg_pos, ndot);
+        if fidx == U32_MAX { lce_set_defer(el); return U32_MAX; }
+        cur_t = cic_mk_proj(arena, cic_term_a(arena, bhead), fidx, cur_t);
+        if ndot < seg_pos || ndot >= hne { break; }
+        seg_pos = ndot + 1u32;
+    }
+    cur_t
+}
+
+// Materialize a resolved non-projection user symbol (`ESYM_IND`/`CTOR`/`REC`/`CONST`/`FIELD` with `AUX2 != 0`).
+// Returns `u32_pair(head_term, head_info)`, or `0u64` if it is a direct struct field projection (`Pair.fst p`).
+local fn lce_mk_user_sym_head(
+    arena: CicArena,
+    el: CicElab,
+    sym_off: U32,
+    ul_pair: U64,
+    exp_unl: U32
+) -> U64 {
+    prove ESYM_STRIDE == 9u32
+    let sk = el.syms[sym_off + ESYM_KIND];
+    let sid = el.syms[sym_off + ESYM_CIC_ID];
+    let ul0 = u32_low(ul_pair);
+    let ul1 = u32_high(ul_pair);
+    let has_explicit_lvls = (exp_unl & U32_SIGN_BIT) != 0u32;
+    let unl = exp_unl & 0x7FFF_FFFFu32;
+    let l0 = cic_lvl_zero(arena);
+    let l1 = cic_lvl_succ(arena, l0);
+    if sk == ESYM_IND {
+        let nu = el.syms[sym_off + ESYM_AUX2];
+        let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if nu >= 1u32 { l0 } else { 0u32 };
+        let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if nu >= 2u32 { l0 } else { 0u32 };
+        return u32_pair(cic_mk_ind(arena, sid, el0, el1, nu), nu);
+    }
+    if sk == ESYM_CTOR {
+        let nu = el.syms[sym_off + ESYM_AUX2];
+        let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if nu >= 1u32 { l0 } else { 0u32 };
+        let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if nu >= 2u32 { l0 } else { 0u32 };
+        return u32_pair(cic_mk_ctor(arena, sid, el.syms[sym_off + ESYM_AUX0], el0, cic_pack_lvl1_n(el1, nu)), nu);
+    }
+    if sk == ESYM_REC {
+        let rnu = el.syms[sym_off + ESYM_AUX0];
+        let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if rnu >= 1u32 { l0 } else { 0u32 };
+        let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if rnu >= 2u32 { l0 } else { 0u32 };
+        return u32_pair(cic_mk_rec(arena, sid, 0u32, el0, cic_pack_lvl1_n(el1, rnu)), rnu);
+    }
+    if sk == ESYM_CONST {
+        let nu = el.syms[sym_off + ESYM_AUX0];
+        let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if nu >= 1u32 { l1 } else { 0u32 };
+        let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if nu >= 2u32 { l1 } else { 0u32 };
+        return u32_pair(cic_mk_const(arena, sid, el0, el1, nu), nu);
+    }
+    if sk == ESYM_FIELD && el.syms[sym_off + ESYM_AUX2] != 0u32 {
+        let p_cid = el.syms[sym_off + ESYM_AUX2];
+        let p_nu = el.syms[sym_off + ESYM_AUX3];
+        let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if p_nu >= 1u32 { l1 } else { 0u32 };
+        let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if p_nu >= 2u32 { l1 } else { 0u32 };
+        return u32_pair(cic_mk_const(arena, p_cid, el0, el1, p_nu), p_nu);
+    }
+    0u64
+}
+
 local recursive fn lce_elab_expr_rec(
     arena: CicArena,
     el: CicElab,
@@ -3494,9 +3967,10 @@ local recursive fn lce_elab_expr_rec(
     fuel: U32
 ) -> U32 {
     decreases fuel
+    if fuel == 0u32 { return 0u32; }
     let s0 = u32_low(span);
     let e0 = u32_high(span);
-    if fuel == 0u32 || s0 >= e0 || lce_has_err(el) { return 0u32; }
+    if s0 >= e0 || lce_has_err(el) { return 0u32; }
     let s = lean_skip_ws(s0, e0);
     if s >= e0 { return 0u32; }
     let t0 = lean_scan(s, e0);
@@ -3505,9 +3979,145 @@ local recursive fn lce_elab_expr_rec(
     let op0 = lean_op_id(t0);
 
     // 0. Reject imperative / tactic keywords cleanly with `LCE_DEFER` (never false CIC error)
-    if kw0 == LKW_BY || kw0 == LKW_DO || kw0 == LKW_IF || kw0 == LKW_SORRY {
+    if kw0 == LKW_BY || kw0 == LKW_DO || kw0 == LKW_SORRY {
         lce_set_defer(el);
         return 0u32;
+    }
+
+    // 0-if. Conditional `if [h :] cond then t else e` -> kernel-checked `Bool.rec` (or `Or.elim (Classical.em)` for Prop)
+    if kw0 == LKW_IF {
+        let ifs: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        if !lce_split_if_then_else(u32_high(t0), e0, &ifs) {
+            lce_set_defer(el);
+            return 0u32;
+        }
+        var cs = ifs[0u32];
+        let ce = ifs[1u32];
+        var h_s = 0u32;
+        var h_e = 0u32;
+        let ht0 = lean_scan(cs, ce);
+        let ht1 = lean_scan(u32_high(ht0), ce);
+        if lean_tok_is_ident(ht0) && lean_op_id(ht1) == LOP_COLON {
+            h_s = u32_low(ht0);
+            h_e = u32_high(ht0);
+            cs = lean_skip_ws(u32_high(ht1), ce);
+        }
+        let cond_t = lce_elab_expr_rec(arena, el, u32_pair(cs, ce), 0u32, fuel - 1u32);
+        if cond_t == 0u32 {
+            if !lce_has_err(el) { lce_set_defer(el); }
+            return 0u32;
+        }
+        let rc = cic_infer_type(arena, cond_t, el.lctx);
+        if u32_low(rc) != CIC_OK { lce_set_defer(el); return 0u32; }
+        let cty = cic_whnf(arena, u32_high(rc));
+        let cbool = cic_mk_ind(arena, LCE_IND_BOOL, 0u32, 0u32, 0u32);
+        if cic_is_def_eq(arena, cty, cbool, el.lctx) {
+            let bfalse = cic_mk_ctor(arena, LCE_IND_BOOL, 0u32, 0u32, 0u32);
+            let btrue = cic_mk_ctor(arena, LCE_IND_BOOL, 1u32, 0u32, 0u32);
+            let l1 = cic_lvl_succ(arena, cic_lvl_zero(arena));
+            let eq_b = cic_mk_ind(arena, CIC_BUILTIN_EQ, l1, 0u32, 1u32);
+            var ht_fid = 0u32;
+            var ht_ty = 0u32;
+            if h_s < h_e {
+                ht_ty = lce_app3(arena, eq_b, cbool, cond_t, btrue);
+                ht_fid = lce_push_local(el, h_s, h_e, ht_ty);
+                if ht_fid == 0u32 { return 0u32; }
+            }
+            let then_t = lce_elab_expr_rec(arena, el, u32_pair(ifs[2u32], ifs[3u32]), expected_ty, fuel - 1u32);
+            if ht_fid != 0u32 { lce_pop_locals(el, 1u32); }
+            if then_t == 0u32 { return 0u32; }
+            var res_ty = expected_ty;
+            if res_ty == 0u32 {
+                let rt = cic_infer_type(arena, then_t, el.lctx);
+                if u32_low(rt) != CIC_OK { lce_set_defer(el); return 0u32; }
+                res_ty = u32_high(rt);
+            }
+            var he_fid = 0u32;
+            var he_ty = 0u32;
+            if h_s < h_e {
+                he_ty = lce_app3(arena, eq_b, cbool, cond_t, bfalse);
+                he_fid = lce_push_local(el, h_s, h_e, he_ty);
+                if he_fid == 0u32 { return 0u32; }
+            }
+            let else_t = lce_elab_expr_rec(arena, el, u32_pair(ifs[4u32], ifs[5u32]), res_ty, fuel - 1u32);
+            if he_fid != 0u32 { lce_pop_locals(el, 1u32); }
+            if else_t == 0u32 { return 0u32; }
+            let res_u = lce_type_sort_lvl(arena, el.lctx, res_ty);
+            if res_u == 0u32 { lce_set_defer(el); return 0u32; }
+            return lce_mk_bool_if_term(
+                arena,
+                u32_pair(cond_t, res_ty),
+                u32_pair(else_t, then_t),
+                u32_pair(ht_fid, he_fid),
+                u32_pair(ht_ty, he_ty),
+                res_u
+            );
+        }
+        // Propositional `if [h :] P then t else e` when target is a `Prop`
+        if lce_type_sort_lvl(arena, el.lctx, cty) == cic_lvl_zero(arena) && expected_ty != 0u32 &&
+            lce_type_sort_lvl(arena, el.lctx, expected_ty) == cic_lvl_zero(arena) {
+            let not_c = cic_mk_app(arena, cic_mk_const(arena, LCE_C_NOT, 0u32, 0u32, 0u32), cond_t);
+            let f1 = lce_push_local(el, h_s, h_e, cond_t);
+            let t_pf = if f1 != 0u32 { lce_elab_expr_rec(arena, el, u32_pair(ifs[2u32], ifs[3u32]), expected_ty, fuel - 1u32) } else { 0u32 };
+            lce_pop_locals(el, if f1 != 0u32 { 1u32 } else { 0u32 });
+            if t_pf == 0u32 { return 0u32; }
+            let f2 = lce_push_local(el, h_s, h_e, not_c);
+            let e_pf = if f2 != 0u32 { lce_elab_expr_rec(arena, el, u32_pair(ifs[4u32], ifs[5u32]), expected_ty, fuel - 1u32) } else { 0u32 };
+            lce_pop_locals(el, if f2 != 0u32 { 1u32 } else { 0u32 });
+            if e_pf == 0u32 { return 0u32; }
+            let lam1 = cic_mk_lam(arena, 1u32, cond_t, cic_abstract(arena, t_pf, f1, 0u32), CIC_BI_DEFAULT);
+            let lam2 = cic_mk_lam(arena, 2u32, not_c, cic_abstract(arena, e_pf, f2, 0u32), CIC_BI_DEFAULT);
+            let em_c = cic_mk_app(arena, cic_mk_const(arena, CIC_BUILTIN_CLASSICAL_EM, 0u32, 0u32, 0u32), cond_t);
+            return lce_app2(arena, lce_app4(arena, cic_mk_const(arena, LCE_C_OR_ELIM, 0u32, 0u32, 0u32), cond_t, not_c, expected_ty, em_c), lam1, lam2);
+        }
+        lce_set_defer(el);
+        return 0u32;
+    }
+
+    // 0-cdot. Standalone `·` inside an active cdot lambda `(· + 1)`
+    if op0 == LOP_CDOT && lean_tok_is_empty(lean_scan(u32_high(t0), e0)) {
+        let fv = lce_consume_cdot_local(arena, el);
+        if fv != 0u32 { return fv; }
+        lce_set_defer(el);
+        return 0u32;
+    }
+
+    // 0-struct. Named struct literal `{ f1 := v1, f2 := v2 }` using `expected_ty`
+    if op0 == LOP_LBRACE && expected_ty != 0u32 {
+        let cl = lean_skip_balanced(t0, e0, 123u32, 125u32);
+        if cl > u32_high(t0) && cl <= e0 && lean_tok_is_empty(lean_scan(cl, e0)) {
+            let smeta: Array<U32> = [0u32, 0u32, 0u32];
+            let sfields: Array<U32> = [];
+            if lce_parse_struct_lit_setup(arena, el, expected_ty, u32_pair(u32_high(t0), cl - 1u32), &smeta, &sfields) {
+                var ctor_app = smeta[0u32];
+                var cur_ct = smeta[1u32];
+                let nfields = smeta[2u32];
+                var ok_s = true;
+                var fi = 0u32;
+                while fi < nfields && ok_s {
+                    invariant fi <= nfields
+                    decreases nfields - fi
+                    cur_ct = cic_whnf(arena, cur_ct);
+                    if !cic_term_valid(arena, cur_ct) || cic_term_tag(arena, cur_ct) != CIC_FORALLE { ok_s = false; break; }
+                    let fexp = cic_term_b(arena, cur_ct);
+                    var mk = U32_MAX;
+                    var ki = 0u32;
+                    while ki < nfields && ki * 3u32 + 2u32 < sfields.length {
+                        invariant ki <= nfields
+                        decreases nfields - ki
+                        if sfields[ki * 3u32] == fi { mk = ki; break; }
+                        ki = ki + 1u32;
+                    }
+                    if mk == U32_MAX { ok_s = false; break; }
+                    let fv = lce_elab_expr_rec(arena, el, u32_pair(sfields[mk * 3u32 + 1u32], sfields[mk * 3u32 + 2u32]), fexp, fuel - 1u32);
+                    if fv == 0u32 { ok_s = false; break; }
+                    ctor_app = cic_mk_app(arena, ctor_app, fv);
+                    cur_ct = cic_instantiate(arena, cic_term_c(arena, cur_ct), fv, 0u32);
+                    fi = fi + 1u32;
+                }
+                if ok_s { return ctor_app; }
+            }
+        }
     }
 
     // 0a. `inferInstance` / `inferInstanceAs T` -> tabled SLG typeclass synthesis!
@@ -3767,12 +4377,32 @@ local recursive fn lce_elab_expr_rec(
         return applied_sc;
     }
 
-    // 1. Strip single enclosing parentheses `( e )` or type ascription `( e : T )`
+    // 1. Strip single enclosing parentheses `( e )`, cdot lambda `(· + 1)`, or type ascription `( e : T )`
     if op0 == LOP_LPAREN {
         let cl = lean_skip_balanced(t0, e0, 40u32, 41u32);
         let in_s = u32_high(t0);
         if cl > in_s && cl <= e0 && lean_tok_is_empty(lean_scan(cl, e0)) {
             let in_e = cl - 1u32;
+            let n_cdot = lce_count_top_cdots(in_s, in_e);
+            if n_cdot >= 1u32 && n_cdot <= 4u32 {
+                let cb_tmp: Array<U32> = [];
+                let cpush = lce_cdot_push_binders(arena, el, u32_pair(in_s, in_e), expected_ty, n_cdot, &cb_tmp);
+                let fids: Array<U32> = [];
+                let tys: Array<U32> = [];
+                let bis: Array<U32> = [];
+                lce_unpack_binders(&cb_tmp, 0u32, &fids, &tys, &bis);
+                var res_c = 0u32;
+                if u32_low(cpush) != 0u32 {
+                    let body = lce_elab_expr_rec(arena, el, u32_pair(in_s, in_e), u32_high(cpush), fuel - 1u32);
+                    if body != 0u32 {
+                        res_c = lce_abstract_lams(arena, body, &fids, &tys, &bis);
+                    }
+                }
+                lce_pop_locals(el, fids.length);
+                if res_c != 0u32 { return res_c; }
+                if !lce_has_err(el) { lce_set_defer(el); }
+                return 0u32;
+            }
             let col_p = lce_find_ascription_colon(in_s, in_e);
             if col_p < in_e {
                 let ctok = lean_scan(col_p, in_e);
@@ -4235,6 +4865,23 @@ local recursive fn lce_elab_expr_rec(
         if sop == LOP_IFF { return lce_app2(arena, cic_mk_ind(arena, LCE_IND_IFF, 0u32, 0u32, 0u32), lhs, rhs); }
         if sop == LOP_AND { return lce_app2(arena, cic_mk_ind(arena, CIC_BUILTIN_AND, 0u32, 0u32, 0u32), lhs, rhs); }
         if sop == LOP_OR { return lce_app2(arena, cic_mk_ind(arena, CIC_BUILTIN_OR, 0u32, 0u32, 0u32), lhs, rhs); }
+        if sop == LOP_CONS {
+            let rl = cic_infer_type(arena, lhs, el.lctx);
+            let rr = cic_infer_type(arena, rhs, el.lctx);
+            if u32_low(rl) == CIC_OK && u32_low(rr) == CIC_OK {
+                let rw = cic_whnf(arena, u32_high(rr));
+                let rargs: Array<U32> = [];
+                let rhead = cic_unwind_app(arena, rw, &rargs);
+                if cic_term_valid(arena, rhead) && cic_term_tag(arena, rhead) == CIC_IND &&
+                    cic_term_a(arena, rhead) == LCE_IND_LIST && rargs.length == 1u32 {
+                    let elem_u = cic_term_b(arena, rhead);
+                    let cons_c = cic_mk_ctor(arena, LCE_IND_LIST, 1u32, elem_u, cic_pack_lvl1_n(0u32, 1u32));
+                    return lce_app3(arena, cons_c, rargs[0u32], lhs, rhs);
+                }
+            }
+            lce_set_defer(el);
+            return 0u32;
+        }
         if sop == LOP_ADD || sop == LOP_SUB || sop == LOP_MUL ||
             sop == LOP_DIV || sop == LOP_MOD || sop == LOP_POW {
             let rl = cic_infer_type(arena, lhs, el.lctx);
@@ -4528,24 +5175,19 @@ local recursive fn lce_elab_expr_rec(
     var unl = 0u32;
 
     if lean_op_id(head_tok) == LOP_DOT && expected_ty != 0u32 {
-        let cname_tok = lean_scan(u32_high(head_tok), e0);
-        if lce_is_name_tok(cname_tok) {
-            let ew_d = cic_whnf(arena, expected_ty);
-            let eargs_d: Array<U32> = [];
-            let ehead_d = cic_unwind_app(arena, ew_d, &eargs_d);
-            if cic_term_valid(arena, ehead_d) && cic_term_tag(arena, ehead_d) == CIC_IND {
-                let d_ind = cic_term_a(arena, ehead_d);
-                let cidx = lce_find_ctor_idx_for_ind(el, d_ind, u32_low(cname_tok), u32_high(cname_tok));
-                if cidx != U32_MAX {
-                    let d_nl = cic_term_d(arena, ehead_d);
-                    head_term = cic_mk_ctor(arena, d_ind, cidx, cic_term_b(arena, ehead_d), cic_pack_lvl1_n(cic_term_c(arena, ehead_d), d_nl));
-                    head_info = d_nl;
-                    has_explicit_lvls = true;
-                    cur_p = u32_high(cname_tok);
-                }
-            }
+        let dc_out: Array<U32> = [0u32, 0u32, 0u32];
+        if !lce_resolve_dot_ctor(arena, el, u32_high(head_tok), e0, expected_ty, &dc_out) {
+            lce_set_defer(el);
+            return 0u32;
         }
+        head_term = dc_out[0u32];
+        head_info = dc_out[1u32];
+        has_explicit_lvls = true;
+        cur_p = dc_out[2u32];
+    } else if lean_op_id(head_tok) == LOP_CDOT {
+        head_term = lce_consume_cdot_local(arena, el);
         if head_term == 0u32 { lce_set_defer(el); return 0u32; }
+        cur_p = u32_high(head_tok);
     } else if lean_op_id(head_tok) == LOP_LPAREN {
         let hcl = lean_skip_balanced(head_tok, e0, 40u32, 41u32);
         let h_in = lean_scan(u32_high(head_tok), hcl);
@@ -4564,130 +5206,51 @@ local recursive fn lce_elab_expr_rec(
         let hns = u32_low(head_tok);
         let hne = u32_high(head_tok);
         cur_p = hne;
-        // Optional `.{u, v, w, ...}` universe instantiation immediately following identifier (up to `CIC_MAX_UPARAMS`)
-        if cur_p + 1u32 < e0 && source_byte(cur_p) == 46u32 && source_byte(cur_p + 1u32) == 123u32 {
-            let lb = lean_scan(cur_p + 1u32, e0);
-            let cl = lean_skip_balanced(lb, e0, 123u32, 125u32);
-            let lim = if cl > u32_high(lb) && cl <= e0 { cl - 1u32 } else { e0 };
-            var lc = if u32_high(lb) <= lim { u32_high(lb) } else { lim };
-            var seg_s = lc;
-            let ulvls: Array<U32> = [];
-            var l_steps = 0u32;
-            while lc <= lim && l_steps < 16u32 {
-                invariant l_steps <= 16u32
-                decreases 16u32 - l_steps
-                l_steps = l_steps + 1u32;
-                let lt = if lc < lim { lean_scan(lc, lim) } else { 0u64 };
-                if lean_tok_is_empty(lt) || lean_op_id(lt) == LOP_COMMA {
-                    let seg_e = if lean_tok_is_empty(lt) { lim } else { u32_low(lt) };
-                    let lvl = lce_elab_level(arena, el, seg_s, seg_e);
-                    if lvl == 0u32 { lce_set_err(el, CIC_ERR_UNIVERSE_ARITY, seg_s, seg_e); return 0u32; }
-                    ulvls.push(lvl);
-                    if lean_tok_is_empty(lt) { break; }
-                    seg_s = u32_high(lt);
-                    lc = seg_s;
-                } else {
-                    let ln = lce_skip_delim(lt, lim);
-                    if ln <= lc || ln > lim { break; }
-                    lc = ln;
-                }
-            }
-            unl = ulvls.length;
-            let packed = cic_lvl_pack_list(arena, &ulvls);
-            if packed == U64_MAX { lce_set_err(el, CIC_ERR_UNIVERSE_ARITY, cur_p, cl); return 0u32; }
-            ul0 = u32_low(packed);
-            ul1 = u32_high(packed);
+        let ul_out: Array<U32> = [0u32, 0u32, 0u32, 0u32];
+        let ul_st = lce_parse_explicit_ulvls(arena, el, cur_p, e0, &ul_out);
+        if ul_st == 0u32 { return 0u32; }
+        if ul_st == 1u32 {
+            ul0 = ul_out[0u32];
+            ul1 = ul_out[1u32];
+            unl = ul_out[2u32];
             has_explicit_lvls = true;
-            cur_p = cl;
+            cur_p = ul_out[3u32];
         }
         // Resolve head: local variable -> local projection (`p.fst`) -> user symbol -> builtin
         let loc = lce_find_local(el, hns, hne);
         if loc != 0u64 {
             head_term = cic_mk_fvar(arena, u32_low(loc), u32_high(loc));
         } else {
-            // Check local variable field projection `v.field` (lexed as one dotted ident)
-            let fdot = lce_first_dot(hns, hne);
-            if fdot > hns && fdot + 1u32 < hne {
-                let loc_base = lce_find_local(el, hns, fdot);
-                if loc_base != 0u64 {
-                    var cur_t = cic_mk_fvar(arena, u32_low(loc_base), u32_high(loc_base));
-                    var seg_pos = fdot + 1u32;
-                    while seg_pos < hne {
-                        invariant seg_pos <= hne
-                        decreases hne - seg_pos
-                        let ndot = lce_first_dot(seg_pos, hne);
-                        let rbase = cic_infer_type(arena, cur_t, el.lctx);
-                        if u32_low(rbase) != CIC_OK { lce_set_err(el, u32_low(rbase), hns, hne); return 0u32; }
-                        let bw = cic_whnf(arena, u32_high(rbase));
-                        let bargs: Array<U32> = [];
-                        let bhead = cic_unwind_app(arena, bw, &bargs);
-                        if !cic_term_valid(arena, bhead) || cic_term_tag(arena, bhead) != CIC_IND {
-                            // Dot-notation method call on non-struct type (e.g. `xs.size`, `b.toNat`)
-                            lce_set_defer(el); return 0u32;
-                        }
-                        let fidx = lce_find_field_by_ind(el, cic_term_a(arena, bhead), seg_pos, ndot);
-                        if fidx == U32_MAX { lce_set_defer(el); return 0u32; }
-                        cur_t = cic_mk_proj(arena, cic_term_a(arena, bhead), fidx, cur_t);
-                        if ndot < seg_pos || ndot >= hne { break; }
-                        seg_pos = ndot + 1u32;
-                    }
-                    head_term = cur_t;
-                }
+            let lproj = lce_resolve_local_field_proj(arena, el, hns, hne);
+            if lproj == U32_MAX { return 0u32; }
+            if lproj != 0u32 {
+                head_term = lproj;
             }
         }
         if head_term == 0u32 {
             let sym_off = lce_find_user_sym(el, hns, hne);
             if sym_off != U32_MAX {
-                let sk = el.syms[sym_off + ESYM_KIND];
-                let sid = el.syms[sym_off + ESYM_CIC_ID];
-                let l0 = cic_lvl_zero(arena);
-                let l1 = cic_lvl_succ(arena, l0);
-                if sk == ESYM_IND {
-                    let nu = el.syms[sym_off + ESYM_AUX2];
-                    let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if nu >= 1u32 { l0 } else { 0u32 };
-                    let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if nu >= 2u32 { l0 } else { 0u32 };
-                    head_term = cic_mk_ind(arena, sid, el0, el1, nu);
-                    head_info = nu;
-                } else if sk == ESYM_CTOR {
-                    let nu = el.syms[sym_off + ESYM_AUX2];
-                    let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if nu >= 1u32 { l0 } else { 0u32 };
-                    let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if nu >= 2u32 { l0 } else { 0u32 };
-                    head_term = cic_mk_ctor(arena, sid, el.syms[sym_off + ESYM_AUX0], el0, cic_pack_lvl1_n(el1, nu));
-                    head_info = nu;
-                } else if sk == ESYM_REC {
-                    let rnu = el.syms[sym_off + ESYM_AUX0];
-                    let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if rnu >= 1u32 { l0 } else { 0u32 };
-                    let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if rnu >= 2u32 { l0 } else { 0u32 };
-                    head_term = cic_mk_rec(arena, sid, 0u32, el0, cic_pack_lvl1_n(el1, rnu));
-                    head_info = rnu;
-                } else if sk == ESYM_CONST {
-                    let nu = el.syms[sym_off + ESYM_AUX0];
-                    let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if nu >= 1u32 { l1 } else { 0u32 };
-                    let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if nu >= 2u32 { l1 } else { 0u32 };
-                    head_term = cic_mk_const(arena, sid, el0, el1, nu);
-                    head_info = nu;
-                } else if sk == ESYM_FIELD {
-                    if el.syms[sym_off + ESYM_AUX2] != 0u32 {
-                        // Class projection `ClassName.method` backed by a kernel-verified `CDECL_DEF`
-                        let p_cid = el.syms[sym_off + ESYM_AUX2];
-                        let p_nu = el.syms[sym_off + ESYM_AUX3];
-                        let el0 = if has_explicit_lvls && unl >= 1u32 { ul0 } else if p_nu >= 1u32 { l1 } else { 0u32 };
-                        let el1 = if has_explicit_lvls && unl >= 2u32 { ul1 } else if p_nu >= 2u32 { l1 } else { 0u32 };
-                        head_term = cic_mk_const(arena, p_cid, el0, el1, p_nu);
-                        head_info = p_nu;
-                    } else {
-                        // `Pair.fst p` -> project field `aux0` from single argument `p`
-                        let fidx = el.syms[sym_off + ESYM_AUX0];
-                        let arg_t = lce_elab_expr_rec(arena, el, u32_pair(cur_p, e0), 0u32, fuel - 1u32);
-                        if arg_t == 0u32 { return 0u32; }
-                        return cic_mk_proj(arena, sid, fidx, arg_t);
-                    }
+                let exp_unl = if has_explicit_lvls { unl | U32_SIGN_BIT } else { 0u32 };
+                let sh = lce_mk_user_sym_head(arena, el, sym_off, u32_pair(ul0, ul1), exp_unl);
+                if sh != 0u64 {
+                    head_term = u32_low(sh);
+                    head_info = u32_high(sh);
+                } else if el.syms[sym_off + ESYM_KIND] == ESYM_FIELD {
+                    // `Pair.fst p` -> project field `aux0` from single argument `p`
+                    let sid = el.syms[sym_off + ESYM_CIC_ID];
+                    let fidx = el.syms[sym_off + ESYM_AUX0];
+                    let arg_t = lce_elab_expr_rec(arena, el, u32_pair(cur_p, e0), 0u32, fuel - 1u32);
+                    if arg_t == 0u32 { return 0u32; }
+                    return cic_mk_proj(arena, sid, fidx, arg_t);
                 }
             } else {
                 let bi_res = lce_resolve_builtin(arena, hns, hne, ul0, ul1, if has_explicit_lvls { unl } else { 0u32 });
                 head_term = u32_low(bi_res);
                 head_info = u32_high(bi_res);
             }
+        }
+        if head_term == 0u32 {
+            head_term = lce_resolve_const_field_proj(arena, el, hns, hne);
         }
         if head_term == 0u32 {
             // Structural recursion IH rewrite inside `LBODY_EQ_ARMS` (`fn_name ... rec_arg` -> `ih_fid`)
@@ -6142,9 +6705,11 @@ local fn lce_tac_is_kcore_only(tok: U64) -> Bool {
     let tid = lean_tactic_kw_id(tok);
     prove LTAC_OMEGA == 1u32
     tid == LTAC_OMEGA || tid == LTAC_RING || tid == LTAC_RING_NF ||
-        tid == LTAC_BV_DECIDE || tid == LTAC_DECIDE || tid == LTAC_NORM_NUM ||
+        tid == LTAC_BV_DECIDE || tid == LTAC_NORM_NUM ||
         tid == LTAC_LINARITH || tid == LTAC_SIMP || tid == LTAC_SIMP_ALL ||
-        tid == LTAC_SORRY || feature_word(tok, "ac_rfl") || feature_word(tok, "split_ifs")
+        tid == LTAC_SORRY || feature_word(tok, "ac_rfl") || feature_word(tok, "split_ifs") ||
+        feature_word(tok, "positivity") || feature_word(tok, "nlinarith") ||
+        feature_word(tok, "field_simp") || feature_word(tok, "interval_cases")
 }
 
 local fn lce_tac_find_step_end(sc_start: U32, limit: U32, mode: U32) -> U64 {
@@ -7230,15 +7795,82 @@ local fn lce_tac_is_ext_kw(t0: U64, tid: U32) -> Bool {
     prove LTAC_TAUTO == 10u32 || LTAC_TAUTO != 10u32
     tid == LTAC_TAUTO || tid == LTAC_BY_CONTRA || tid == LTAC_BY_CASES ||
         tid == LTAC_RCASES || tid == LTAC_OBTAIN || tid == LTAC_CALC ||
-        lean_keyword_id(t0) == LKW_CALC || feature_word(t0, "nofun") ||
+        lean_keyword_id(t0) == LKW_CALC || lean_keyword_id(t0) == LKW_LET ||
+        feature_word(t0, "nofun") ||
         feature_word(t0, "nomatch") || feature_word(t0, "injection") || feature_word(t0, "rwa") ||
         feature_word(t0, "aesop") || feature_word(t0, "grind") || feature_word(t0, "simpa") ||
-        feature_word(t0, "push_neg") || feature_word(t0, "contrapose") || feature_word(t0, "exacts")
+        feature_word(t0, "push_neg") || feature_word(t0, "contrapose") || feature_word(t0, "contrapose!") || feature_word(t0, "exacts") ||
+        feature_word(t0, "done") || feature_word(t0, "rename_i") || feature_word(t0, "generalize") ||
+        feature_word(t0, "rintro") || feature_word(t0, "native_decide") || tid == LTAC_DECIDE ||
+        feature_word(t0, "fin_cases")
 }
 
 // Backward-chaining CIC proof-term tactic interpreter.
 // `goal_idx = u32_pair(goal_ty, step_idx)`.
 // Returns `u32_pair(proof_term, next_step_idx)` on success, or `0u64` on defer/error.
+// Interleaved reverse unwinding for `rintro`: abstract `fids` and apply And/Exists/Eq.subst wrappers.
+local fn lce_rintro_unwind(
+    arena: CicArena,
+    inner_pf_in: U32,
+    fids: Words,
+    tys: Words,
+    bis: Words,
+    wraps: Words
+) -> U32 {
+    var inner_pf = inner_pf_in;
+    let n_fids = fids.length;
+    let n_wraps = wraps.length;
+    var fi_rem = n_fids;
+    var wi = n_wraps;
+    while wi >= 12u32 && inner_pf != 0u32 {
+        invariant wi <= n_wraps
+        decreases wi
+        wi = wi - 12u32;
+        let fids_at = wraps[wi + 5u32];
+        while fi_rem > fids_at && inner_pf != 0u32 {
+            decreases fi_rem
+            fi_rem = fi_rem - 1u32;
+            if fi_rem >= n_fids { break; }
+            let abs_b = cic_abstract(arena, inner_pf, fids[fi_rem], 0u32);
+            inner_pf = if abs_b != 0u32 { cic_mk_lam(arena, fi_rem + 1u32, tys[fi_rem], abs_b, bis[fi_rem]) } else { 0u32 };
+        }
+        if inner_pf == 0u32 { break; }
+        let wk = wraps[wi];
+        if wk == 1u32 {
+            let fl = wraps[wi + 1u32]; let fr = wraps[wi + 2u32];
+            let hfv = wraps[wi + 3u32]; let l_ty = wraps[wi + 4u32];
+            let r_ty = wraps[wi + 7u32];
+            let p1 = cic_mk_lete(arena, 2u32, r_ty, cic_mk_proj(arena, CIC_BUILTIN_AND, 1u32, hfv), cic_abstract(arena, inner_pf, fr, 0u32));
+            inner_pf = cic_mk_lete(arena, 1u32, l_ty, cic_mk_proj(arena, CIC_BUILTIN_AND, 0u32, hfv), cic_abstract(arena, p1, fl, 0u32));
+        } else if wk == 3u32 {
+            let fw = wraps[wi + 1u32]; let fp = wraps[wi + 2u32];
+            let hfv = wraps[wi + 3u32]; let hw = wraps[wi + 4u32];
+            let ex_u = wraps[wi + 7u32]; let ha0 = wraps[wi + 8u32];
+            let ha1 = wraps[wi + 9u32]; let pw_ty = wraps[wi + 10u32];
+            let ex_g = wraps[wi + 11u32];
+            let ilam = cic_mk_lam(arena, 2u32, pw_ty, cic_abstract(arena, inner_pf, fp, 0u32), CIC_BI_DEFAULT);
+            let blam = cic_mk_lam(arena, 1u32, ha0, cic_abstract(arena, ilam, fw, 0u32), CIC_BI_DEFAULT);
+            let mot = cic_mk_lam(arena, 3u32, hw, ex_g, CIC_BI_DEFAULT);
+            let erec = cic_mk_rec(arena, LCE_IND_EXISTS, 0u32, ex_u, cic_pack_lvl1_n(0u32, 1u32));
+            inner_pf = cic_mk_app(arena, lce_app4(arena, erec, ha0, ha1, mot, blam), hfv);
+        } else if wk == 5u32 {
+            let eq_u = wraps[wi + 1u32]; let alpha = wraps[wi + 2u32];
+            let dst = wraps[wi + 3u32]; let src = wraps[wi + 4u32];
+            let mot = wraps[wi + 7u32]; let sub_eq = wraps[wi + 8u32];
+            let esub = cic_mk_const(arena, LCE_C_EQ_SUBST, eq_u, 0u32, 1u32);
+            inner_pf = lce_app2(arena, lce_app4(arena, esub, alpha, mot, dst, src), sub_eq, inner_pf);
+        }
+    }
+    while fi_rem > 0u32 && inner_pf != 0u32 {
+        decreases fi_rem
+        fi_rem = fi_rem - 1u32;
+        if fi_rem >= n_fids { break; }
+        let abs_b = cic_abstract(arena, inner_pf, fids[fi_rem], 0u32);
+        inner_pf = if abs_b != 0u32 { cic_mk_lam(arena, fi_rem + 1u32, tys[fi_rem], abs_b, bis[fi_rem]) } else { 0u32 };
+    }
+    inner_pf
+}
+
 local recursive fn lce_tac_solve_rec(
     arena: CicArena,
     el: CicElab,
@@ -7248,10 +7880,11 @@ local recursive fn lce_tac_solve_rec(
     fuel: U32
 ) -> U64 {
     decreases fuel
+    if fuel == 0u32 { return 0u64; }
     let goal_ty = u32_low(goal_idx);
     let idx = u32_high(goal_idx);
     let nsteps = if steps_s.length < steps_e.length { steps_s.length } else { steps_e.length };
-    if fuel == 0u32 || goal_ty == 0u32 || idx >= nsteps || lce_has_err(el) { return 0u64; }
+    if goal_ty == 0u32 || idx >= nsteps || lce_has_err(el) { return 0u64; }
 
     let ss = steps_s[idx];
     let se = steps_e[idx];
@@ -7523,6 +8156,64 @@ local recursive fn lce_tac_solve_rec(
             pi = pi + 1u32;
         }
         var cur_idx = idx + 1u32;
+        // Support `constructor` followed directly by `exacts [t1, t2, ...]`
+        if cur_idx < steps_s.length && nfields >= 1u32 {
+            let ns_ex = steps_s[cur_idx];
+            let ne_ex = steps_e[cur_idx];
+            let et0 = lean_scan(ns_ex, ne_ex);
+            if feature_word(et0, "exacts") {
+                let lb = lean_scan(u32_high(et0), ne_ex);
+                if lean_op_id(lb) != LOP_LBRACKET {
+                    lce_set_err(el, CIC_ERR_TYPE_MISMATCH, ns_ex, ne_ex);
+                    return 0u64;
+                }
+                let cl = lean_skip_balanced(lb, ne_ex, 91u32, 93u32);
+                let in_s = u32_high(lb);
+                let in_e = if cl > in_s && cl <= ne_ex { cl - 1u32 } else { in_s };
+                let ex_s: Array<U32> = [];
+                let ex_e: Array<U32> = [];
+                var ec = if in_s <= in_e { in_s } else { in_e };
+                var item_s = lean_skip_ws(in_s, in_e);
+                while ec < in_e {
+                    invariant ec <= in_e
+                    decreases in_e - ec
+                    let ct = lean_scan(ec, in_e);
+                    if lean_tok_is_empty(ct) { break; }
+                    if lean_op_id(ct) == LOP_COMMA {
+                        let ie_c = u32_low(ct);
+                        if item_s < ie_c { ex_s.push(item_s); ex_e.push(ie_c); }
+                        let en = u32_high(ct);
+                        if en <= ec || en > in_e { break; }
+                        item_s = lean_skip_ws(en, in_e);
+                        ec = en;
+                        continue;
+                    }
+                    let cn = lce_skip_delim(ct, in_e);
+                    if cn <= ec || cn > in_e { break; }
+                    ec = cn;
+                }
+                if item_s < in_e { ex_s.push(item_s); ex_e.push(in_e); }
+                if ex_s.length == nfields {
+                    var fi_e = 0u32;
+                    while fi_e < nfields {
+                        invariant fi_e <= nfields
+                        decreases nfields - fi_e
+                        cty = cic_whnf(arena, cty);
+                        if !cic_term_valid(arena, cty) || cic_term_tag(arena, cty) != CIC_FORALLE { return 0u64; }
+                        let fdom = cic_term_b(arena, cty);
+                        let fp = lce_elab_expr(arena, el, ex_s[fi_e], ex_e[fi_e], fdom);
+                        if fp == 0u32 || cic_check_type(arena, fp, fdom, el.lctx) != CIC_OK {
+                            lce_set_err(el, CIC_ERR_TYPE_MISMATCH, ex_s[fi_e], ex_e[fi_e]);
+                            return 0u64;
+                        }
+                        out = cic_mk_app(arena, out, fp);
+                        cty = cic_instantiate(arena, cic_term_c(arena, cty), fp, 0u32);
+                        fi_e = fi_e + 1u32;
+                    }
+                    return u32_pair(out, cur_idx + 1u32);
+                }
+            }
+        }
         var fi = 0u32;
         while fi < nfields {
             invariant fi <= nfields
@@ -7599,8 +8290,14 @@ local recursive fn lce_tac_solve_rec(
         return res;
     }
 
-    // 14. `congr`: reduces `Eq β (f a) (f b)` to `Eq α a b` via `congrArg`!
+    // 14. `congr [depth]`: reduces `Eq β (f a) (f b)` (and binary `(f a c) = (f b c)`) via `congrArg`!
     if feature_word(t0, "congr") {
+        var cdepth = 1u32;
+        let dt = lean_scan(te, se);
+        if lean_tok_kind(dt) == LTOK_INT && u32_high(dt) == u32_low(dt) + 1u32 {
+            let db = source_byte(u32_low(dt));
+            if db >= 49u32 && db <= 56u32 { cdepth = db - 48u32; }
+        }
         let gw = cic_whnf(arena, goal_ty);
         let gargs: Array<U32> = [];
         let ghead = cic_unwind_app(arena, gw, &gargs);
@@ -7608,30 +8305,86 @@ local recursive fn lce_tac_solve_rec(
             cic_term_a(arena, ghead) != CIC_BUILTIN_EQ || gargs.length != 3u32 {
             return 0u64;
         }
-        let lhs_w = cic_whnf(arena, gargs[1u32]);
-        let rhs_w = cic_whnf(arena, gargs[2u32]);
-        if cic_term_tag(arena, lhs_w) != CIC_APP || cic_term_tag(arena, rhs_w) != CIC_APP { return 0u64; }
-        let f1 = cic_term_a(arena, lhs_w);
-        let a1 = cic_term_b(arena, lhs_w);
-        let f2 = cic_term_a(arena, rhs_w);
-        let a2 = cic_term_b(arena, rhs_w);
-        if !cic_is_def_eq(arena, f1, f2, el.lctx) { return 0u64; }
-        let ra = cic_infer_type(arena, a1, el.lctx);
-        if u32_low(ra) != CIC_OK { return 0u64; }
-        let alpha = u32_high(ra);
-        let u = lce_type_sort_lvl(arena, el.lctx, alpha);
-        let v = cic_term_b(arena, ghead);
-        if u == 0u32 { return 0u64; }
-        let sub_g = lce_app3(arena, cic_mk_ind(arena, CIC_BUILTIN_EQ, u, 0u32, 1u32), alpha, a1, a2);
+        var cur_ty = gargs[0u32];
+        var cur_l = gargs[1u32];
+        var cur_r = gargs[2u32];
+        var cur_v = cic_term_b(arena, ghead);
+        // Each wrap frame (stride 7): [u, v, alpha, beta, fn_term, a1, a2]
+        let cwraps: Array<U32> = [];
+        var di = 0u32;
+        while di < cdepth {
+            invariant di <= cdepth
+            decreases cdepth - di
+            di = di + 1u32;
+            var stepped = false;
+            var inner_peels = 0u32;
+            while inner_peels < 4u32 {
+                invariant inner_peels <= 4u32
+                decreases 4u32 - inner_peels
+                inner_peels = inner_peels + 1u32;
+                var lw = cur_l;
+                var rw = cur_r;
+                var can_peel = cic_term_tag(arena, lw) == CIC_APP && cic_term_tag(arena, rw) == CIC_APP &&
+                    (cic_is_def_eq(arena, cic_term_a(arena, lw), cic_term_a(arena, rw), el.lctx) ||
+                     cic_is_def_eq(arena, cic_term_b(arena, lw), cic_term_b(arena, rw), el.lctx));
+                if !can_peel {
+                    lw = cic_whnf(arena, cur_l);
+                    rw = cic_whnf(arena, cur_r);
+                }
+                if cic_term_tag(arena, lw) != CIC_APP || cic_term_tag(arena, rw) != CIC_APP { break; }
+                let f1 = cic_term_a(arena, lw);
+                let a1 = cic_term_b(arena, lw);
+                let f2 = cic_term_a(arena, rw);
+                let a2 = cic_term_b(arena, rw);
+                if cic_is_def_eq(arena, f1, f2, el.lctx) {
+                    let ra = cic_infer_type(arena, a1, el.lctx);
+                    if u32_low(ra) != CIC_OK { break; }
+                    let alpha = u32_high(ra);
+                    let u = lce_type_sort_lvl(arena, el.lctx, alpha);
+                    if u == 0u32 { break; }
+                    cwraps.push(u); cwraps.push(cur_v); cwraps.push(alpha); cwraps.push(cur_ty);
+                    cwraps.push(f1); cwraps.push(a1); cwraps.push(a2);
+                    cur_ty = alpha; cur_l = a1; cur_r = a2; cur_v = u;
+                    stepped = true;
+                    break;
+                }
+                if cic_is_def_eq(arena, a1, a2, el.lctx) {
+                    let rf = cic_infer_type(arena, f1, el.lctx);
+                    if u32_low(rf) != CIC_OK { break; }
+                    let f_ty = cic_whnf(arena, u32_high(rf));
+                    if !cic_term_valid(arena, f_ty) || cic_term_tag(arena, f_ty) != CIC_FORALLE { break; }
+                    if cic_lift(arena, cic_term_c(arena, f_ty), 1u32, 0u32) != cic_term_c(arena, f_ty) { break; }
+                    let u_f = lce_type_sort_lvl(arena, el.lctx, f_ty);
+                    if u_f == 0u32 { break; }
+                    let app_lam = cic_mk_lam(arena, 1u32, f_ty, cic_mk_app(arena, cic_mk_bvar(arena, 0u32), cic_lift(arena, a1, 1u32, 0u32)), CIC_BI_DEFAULT);
+                    cwraps.push(u_f); cwraps.push(cur_v); cwraps.push(f_ty); cwraps.push(cur_ty);
+                    cwraps.push(app_lam); cwraps.push(f1); cwraps.push(f2);
+                    cur_ty = f_ty; cur_l = f1; cur_r = f2; cur_v = u_f;
+                    stepped = true;
+                    continue;
+                }
+                break;
+            }
+            if !stepped { break; }
+        }
+        if cwraps.length == 0u32 { lce_set_defer(el); return 0u64; }
+        let sub_g = lce_app3(arena, cic_mk_ind(arena, CIC_BUILTIN_EQ, cur_v, 0u32, 1u32), cur_ty, cur_l, cur_r);
         let sr = lce_tac_solve_rec(arena, el, u32_pair(sub_g, idx + 1u32), steps_s, steps_e, fuel - 1u32);
         if sr == 0u64 { return 0u64; }
-        let cg = cic_mk_const(arena, LCE_C_CONGR_ARG, u, v, 2u32);
-        let pf = lce_app2(arena, lce_app4(arena, cg, alpha, gargs[0u32], f1, a1), a2, u32_low(sr));
+        var pf = u32_low(sr);
+        var wi = cwraps.length;
+        while wi >= 7u32 {
+            invariant wi <= cwraps.length
+            decreases wi
+            wi = wi - 7u32;
+            let cg = cic_mk_const(arena, LCE_C_CONGR_ARG, cwraps[wi], cwraps[wi + 1u32], 2u32);
+            pf = lce_app2(arena, lce_app4(arena, cg, cwraps[wi + 2u32], cwraps[wi + 3u32], cwraps[wi + 4u32], cwraps[wi + 5u32]), cwraps[wi + 6u32], pf);
+        }
         return u32_pair(pf, u32_high(sr));
     }
 
-    // 15. `rw [h]` / `rw [← h]` / `subst h` (via kernel-verified `Eq.subst`!)
-    if tid == LTAC_RW || feature_word(t0, "subst") {
+    // 15. `rw [h]` / `rw [← h]` / `erw [h]` / `subst h` (via kernel-verified `Eq.subst`!)
+    if tid == LTAC_RW || feature_word(t0, "erw") || feature_word(t0, "subst") {
         let rw_info: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         if !lce_tac_prepare_rw(arena, el, goal_ty, u32_pair(lean_skip_ws(te, se), se), &rw_info) {
             lce_set_defer(el);
@@ -7711,7 +8464,7 @@ local recursive fn lce_tac_solve_rec(
         }
         return lce_tac_solve_rec(arena, el, u32_pair(new_g, idx + 1u32), steps_s, steps_e, fuel - 1u32);
     }
-    if tid == LTAC_DSIMP || tid == LTAC_UNFOLD || feature_word(t0, "whnf") || feature_word(t0, "clear") {
+    if tid == LTAC_DSIMP || tid == LTAC_UNFOLD || feature_word(t0, "delta") || feature_word(t0, "whnf") || feature_word(t0, "clear") {
         return lce_tac_solve_rec(arena, el, u32_pair(cic_whnf(arena, goal_ty), idx + 1u32), steps_s, steps_e, fuel - 1u32);
     }
 
@@ -7977,6 +8730,459 @@ local recursive fn lce_tac_solve_rec(
     // 22b..22i. Wave 11 extended CIC tactics behind a single dispatch guard
     if lce_tac_is_ext_kw(t0, tid) {
         if fuel == 0u32 { return 0u64; }
+        if feature_word(t0, "done") {
+            // Active `goal_ty` is still open -> `done` MUST fail closed!
+            lce_set_err(el, CIC_ERR_TYPE_MISMATCH, ss, se);
+            return 0u64;
+        }
+        if feature_word(t0, "native_decide") || tid == LTAC_DECIDE {
+            let is_nd = feature_word(t0, "native_decide");
+            var is_kern = is_nd;
+            if !is_nd {
+                let pt1 = lean_scan(te, se);
+                if lean_op_id(pt1) == LOP_ADD {
+                    let pt2 = lean_scan(u32_high(pt1), se);
+                    if feature_word(pt2, "kernel") { is_kern = true; }
+                }
+            }
+            if is_kern {
+                let pr = lce_tac_try_rfl(arena, el, goal_ty);
+                if pr != 0u32 { return u32_pair(pr, idx + 1u32); }
+                let gw_d = cic_whnf(arena, goal_ty);
+                if cic_term_valid(arena, gw_d) && cic_term_tag(arena, gw_d) == CIC_IND && cic_term_a(arena, gw_d) == LCE_IND_TRUE {
+                    return u32_pair(cic_mk_ctor(arena, LCE_IND_TRUE, 0u32, 0u32, 0u32), idx + 1u32);
+                }
+                let pa = lce_tac_handle_aesop(arena, el, goal_ty);
+                if pa != 0u32 { return u32_pair(pa, idx + 1u32); }
+            }
+            lce_set_defer(el);
+            return 0u64;
+        }
+        if feature_word(t0, "fin_cases") {
+            let xt = lean_scan(te, se);
+            if lean_tok_is_ident(xt) {
+                let loc = lce_find_local(el, u32_low(xt), u32_high(xt));
+                if loc != 0u64 {
+                    let hfv = cic_mk_fvar(arena, u32_low(loc), u32_high(loc));
+                    let hw = cic_whnf(arena, u32_high(loc));
+                    if cic_term_valid(arena, hw) && cic_term_tag(arena, hw) == CIC_IND && cic_term_a(arena, hw) == LCE_IND_BOOL {
+                        let gu = lce_type_sort_lvl(arena, el.lctx, goal_ty);
+                        if gu != 0u32 {
+                            let bfalse = cic_mk_ctor(arena, LCE_IND_BOOL, 0u32, 0u32, 0u32);
+                            let btrue = cic_mk_ctor(arena, LCE_IND_BOOL, 1u32, 0u32, 0u32);
+                            let g0 = lce_replace_term(arena, goal_ty, u32_pair(hfv, bfalse), 32u32);
+                            let g1 = lce_replace_term(arena, goal_ty, u32_pair(hfv, btrue), 32u32);
+                            let r0 = lce_tac_solve_rec(arena, el, u32_pair(g0, idx + 1u32), steps_s, steps_e, fuel - 1u32);
+                            if r0 != 0u64 {
+                                let r1 = lce_tac_solve_rec(arena, el, u32_pair(g1, u32_high(r0)), steps_s, steps_e, fuel - 1u32);
+                                if r1 != 0u64 {
+                                    let mot = cic_mk_lam(arena, 1u32, cic_mk_ind(arena, LCE_IND_BOOL, 0u32, 0u32, 0u32), cic_abstract(arena, goal_ty, u32_low(loc), 0u32), CIC_BI_DEFAULT);
+                                    let brec = cic_mk_rec(arena, LCE_IND_BOOL, 0u32, gu, cic_pack_lvl1_n(0u32, 1u32));
+                                    return u32_pair(lce_app4(arena, brec, mot, u32_low(r0), u32_low(r1), hfv), u32_high(r1));
+                                }
+                            }
+                            return 0u64;
+                        }
+                    }
+                }
+            }
+            lce_set_defer(el);
+            return 0u64;
+        }
+        if lean_keyword_id(t0) == LKW_LET {
+            let nt = lean_scan(te, se);
+            if lean_tok_is_ident(nt) || lean_tok_is1(nt, 95u32) {
+                var ty_s = 0u32;
+                var ty_e = 0u32;
+                var val_s = se;
+                let t1 = lean_scan(u32_high(nt), se);
+                if lean_op_id(t1) == LOP_COLON {
+                    ty_s = lean_skip_ws(u32_high(t1), se);
+                    var sc_l = ty_s;
+                    if sc_l > se { sc_l = se; }
+                    while sc_l < se {
+                        invariant sc_l <= se
+                        decreases se - sc_l
+                        let st_l = lean_scan(sc_l, se);
+                        if lean_tok_is_empty(st_l) { break; }
+                        if lean_op_id(st_l) == LOP_ASSIGN {
+                            ty_e = u32_low(st_l);
+                            val_s = lean_skip_ws(u32_high(st_l), se);
+                            break;
+                        }
+                        let sn_l = lce_skip_delim(st_l, se);
+                        if sn_l <= sc_l || sn_l > se { break; }
+                        sc_l = sn_l;
+                    }
+                } else if lean_op_id(t1) == LOP_ASSIGN {
+                    val_s = lean_skip_ws(u32_high(t1), se);
+                }
+                if val_s < se {
+                    var lty = 0u32;
+                    if ty_s < ty_e {
+                        lty = lce_elab_expr(arena, el, ty_s, ty_e, 0u32);
+                        if lty == 0u32 { return 0u64; }
+                    }
+                    let lval = lce_elab_expr(arena, el, val_s, se, lty);
+                    if lval == 0u32 { return 0u64; }
+                    if lty == 0u32 {
+                        let rv = cic_infer_type(arena, lval, el.lctx);
+                        if u32_low(rv) != CIC_OK { lce_set_err(el, u32_low(rv), val_s, se); return 0u64; }
+                        lty = u32_high(rv);
+                    } else if cic_check_type(arena, lval, lty, el.lctx) != CIC_OK {
+                        lce_set_err(el, CIC_ERR_TYPE_MISMATCH, val_s, se);
+                        return 0u64;
+                    }
+                    let fid = lce_push_local_let(el, u32_low(nt), u32_high(nt), lty, lval);
+                    if fid == 0u32 { return 0u64; }
+                    let sr = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, idx + 1u32), steps_s, steps_e, fuel - 1u32);
+                    lce_pop_locals(el, 1u32);
+                    if sr == 0u64 { return 0u64; }
+                    let abs = cic_abstract(arena, u32_low(sr), fid, 0u32);
+                    return u32_pair(cic_mk_lete(arena, 1u32, lty, lval, abs), u32_high(sr));
+                }
+            }
+            lce_set_defer(el);
+            return 0u64;
+        }
+        if feature_word(t0, "rename_i") {
+            let rns: Array<U32> = [];
+            let rne: Array<U32> = [];
+            var rc = lean_skip_ws(te, se);
+            if rc > se { rc = se; }
+            while rc < se && rns.length < 16u32 {
+                invariant rc <= se
+                decreases se - rc
+                let rt = lean_scan(rc, se);
+                if lean_tok_is_empty(rt) { break; }
+                if !lean_tok_is_ident(rt) && !lean_tok_is1(rt, 95u32) { break; }
+                rns.push(u32_low(rt));
+                rne.push(u32_high(rt));
+                let rn = u32_high(rt);
+                if rn <= rc || rn > se { break; }
+                rc = rn;
+            }
+            if rns.length == 0u32 { lce_set_err(el, CIC_ERR_TYPE_MISMATCH, ss, se); return 0u64; }
+            // Collect latest anonymous locals first, then latest locals overall
+            let slots: Array<U32> = [];
+            let old_s: Array<U32> = [];
+            let old_e: Array<U32> = [];
+            let ln = el.locals.length;
+            var off = ln;
+            while off >= ELOC_STRIDE && slots.length < rns.length {
+                invariant off <= ln
+                decreases off
+                off = off - ELOC_STRIDE;
+                if el.locals[off + ELOC_NAME_S] == 0u32 && el.locals[off + ELOC_NAME_E] == 0u32 {
+                    slots.push(off);
+                }
+            }
+            if slots.length < rns.length {
+                off = ln;
+                while off >= ELOC_STRIDE && slots.length < rns.length {
+                    invariant off <= ln
+                    decreases off
+                    off = off - ELOC_STRIDE;
+                    if el.locals[off + ELOC_NAME_S] != U32_MAX &&
+                        !(el.locals[off + ELOC_NAME_S] == 0u32 && el.locals[off + ELOC_NAME_E] == 0u32) {
+                        slots.push(off);
+                    }
+                }
+            }
+            let nn = rns.length;
+            var ni = nn;
+            var si = 0u32;
+            while ni > 0u32 && si < slots.length {
+                invariant ni <= nn
+                decreases ni
+                ni = ni - 1u32;
+                let soff = slots[si];
+                old_s.push(el.locals[soff + ELOC_NAME_S]);
+                old_e.push(el.locals[soff + ELOC_NAME_E]);
+                let nt_r = u32_pair(rns[ni], rne[ni]);
+                if !lean_tok_is1(nt_r, 95u32) {
+                    el.locals[soff + ELOC_NAME_S] = rns[ni];
+                    el.locals[soff + ELOC_NAME_E] = rne[ni];
+                }
+                si = si + 1u32;
+            }
+            let sr = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, idx + 1u32), steps_s, steps_e, fuel - 1u32);
+            var ri = 0u32;
+            while ri < old_s.length && ri < slots.length {
+                invariant ri <= old_s.length
+                decreases old_s.length - ri
+                let soff = slots[ri];
+                el.locals[soff + ELOC_NAME_S] = old_s[ri];
+                el.locals[soff + ELOC_NAME_E] = old_e[ri];
+                ri = ri + 1u32;
+            }
+            return sr;
+        }
+        if feature_word(t0, "generalize") {
+            var gc = lean_skip_ws(te, se);
+            var hs = 0u32;
+            var he = 0u32;
+            let gt0 = lean_scan(gc, se);
+            let gt1 = lean_scan(u32_high(gt0), se);
+            if lean_tok_is_ident(gt0) && lean_op_id(gt1) == LOP_COLON {
+                hs = u32_low(gt0);
+                he = u32_high(gt0);
+                gc = lean_skip_ws(u32_high(gt1), se);
+            }
+            var eq_p = se;
+            var x_s = se;
+            var sc_g = gc;
+            if sc_g > se { sc_g = se; }
+            while sc_g < se {
+                invariant sc_g <= se
+                decreases se - sc_g
+                let st_g = lean_scan(sc_g, se);
+                if lean_tok_is_empty(st_g) { break; }
+                if lean_op_id(st_g) == LOP_EQ {
+                    eq_p = u32_low(st_g);
+                    x_s = lean_skip_ws(u32_high(st_g), se);
+                    break;
+                }
+                let sn_g = lce_skip_delim(st_g, se);
+                if sn_g <= sc_g || sn_g > se { break; }
+                sc_g = sn_g;
+            }
+            let xtok = lean_scan(x_s, se);
+            if gc < eq_p && eq_p < se && lean_tok_is_ident(xtok) {
+                let eterm = lce_elab_expr(arena, el, gc, eq_p, 0u32);
+                if eterm != 0u32 {
+                    let re = cic_infer_type(arena, eterm, el.lctx);
+                    if u32_low(re) == CIC_OK {
+                        let ety = u32_high(re);
+                        let eu = lce_type_sort_lvl(arena, el.lctx, ety);
+                        let xfid = lce_push_local(el, u32_low(xtok), u32_high(xtok), ety);
+                        if xfid != 0u32 {
+                            let xfv = cic_mk_fvar(arena, xfid, ety);
+                            let new_g = lce_replace_term(arena, cic_whnf(arena, goal_ty), u32_pair(eterm, xfv), 32u32);
+                            var hfid = 0u32;
+                            var eq_ty = 0u32;
+                            if hs < he && eu != 0u32 {
+                                eq_ty = lce_app3(arena, cic_mk_ind(arena, CIC_BUILTIN_EQ, eu, 0u32, 1u32), ety, eterm, xfv);
+                                hfid = lce_push_local(el, hs, he, eq_ty);
+                            }
+                            let sr = lce_tac_solve_rec(arena, el, u32_pair(new_g, idx + 1u32), steps_s, steps_e, fuel - 1u32);
+                            lce_pop_locals(el, if hfid != 0u32 { 2u32 } else { 1u32 });
+                            if sr != 0u64 {
+                                var body_pf = u32_low(sr);
+                                if hfid != 0u32 {
+                                    let hlam = cic_mk_lam(arena, 2u32, eq_ty, cic_abstract(arena, body_pf, hfid, 0u32), CIC_BI_DEFAULT);
+                                    let xlam = cic_mk_lam(arena, 1u32, ety, cic_abstract(arena, hlam, xfid, 0u32), CIC_BI_DEFAULT);
+                                    let rfl_e = lce_app2(arena, cic_mk_ctor(arena, CIC_BUILTIN_EQ, 0u32, eu, cic_pack_lvl1_n(0u32, 1u32)), ety, eterm);
+                                    return u32_pair(lce_app2(arena, xlam, eterm, rfl_e), u32_high(sr));
+                                }
+                                let xlam = cic_mk_lam(arena, 1u32, ety, cic_abstract(arena, body_pf, xfid, 0u32), CIC_BI_DEFAULT);
+                                return u32_pair(cic_mk_app(arena, xlam, eterm), u32_high(sr));
+                            }
+                            return 0u64;
+                        }
+                    }
+                }
+            }
+            lce_set_defer(el);
+            return 0u64;
+        }
+        if feature_word(t0, "rintro") {
+            // Peel `rintro` patterns: plain idents, `_`, `⟨a, b⟩`, `(h1 | h2)` / `h1 | h2`, `rfl`!
+            let fids: Array<U32> = [];
+            let tys: Array<U32> = [];
+            let bis: Array<U32> = [];
+            // Wrapper steps for destructured `And`/`Exists`/`Eq.subst` (stride 12 = 2 rows of 6):
+            // kind 1 = And let-proj (`[1, fl, fr, hfv, l_ty, fids_at, 2, r_ty, 0, 0, 0, 0]`)
+            // kind 3 = Exists.rec (`[3, fw, fp, hfv, hw, fids_at, 4, ex_u, harg0, harg1, pw_ty, ex_goal]`)
+            // kind 5 = Eq.subst (`[5, eq_u, alpha, dst, src, fids_at, 6, mot, subst_eq, 0, 0, 0]`)
+            let wraps: Array<U32> = [];
+            var cur_g = goal_ty;
+            var rc = lean_skip_ws(te, se);
+            if rc > se { rc = se; }
+            var ok_ri = true;
+            var did_or_split = false;
+            var or_pf = 0u32;
+            var or_next = idx + 1u32;
+            var psteps = 0u32;
+            while psteps < 16u32 {
+                invariant psteps <= 16u32
+                decreases 16u32 - psteps
+                if rc >= se || !ok_ri || did_or_split { break; }
+                psteps = psteps + 1u32;
+                let pt = lean_scan(rc, se);
+                if lean_tok_is_empty(pt) { break; }
+                var pend = lce_skip_delim(pt, se);
+                if pend <= rc || pend > se { ok_ri = false; break; }
+                let pk = lean_scan(pend, se);
+                if !lean_tok_is_empty(pk) && lean_op_id(pk) == LOP_PIPE {
+                    let rt2 = lean_scan(u32_high(pk), se);
+                    if !lean_tok_is_empty(rt2) {
+                        let re2 = lce_skip_delim(rt2, se);
+                        if re2 > pend && re2 <= se { pend = re2; }
+                    }
+                }
+                let gw = cic_whnf(arena, cur_g);
+                if !cic_term_valid(arena, gw) || cic_term_tag(arena, gw) != CIC_FORALLE {
+                    ok_ri = false; break;
+                }
+                let dom = cic_term_b(arena, gw);
+                let bi = cic_term_d(arena, gw);
+                let op_p = lean_op_id(pt);
+                if op_p == LOP_LANGLE {
+                    // `⟨n1, n2⟩` on `And` or `Exists`
+                    let fid = lce_push_local(el, 0u32, 0u32, dom);
+                    if fid == 0u32 { ok_ri = false; break; }
+                    fids.push(fid); tys.push(dom); bis.push(bi);
+                    let hfv = cic_mk_fvar(arena, fid, dom);
+                    cur_g = cic_instantiate(arena, cic_term_c(arena, gw), hfv, 0u32);
+                    let in_s = u32_high(pt);
+                    let in_e = if pend >= 3u32 && pend - 3u32 >= in_s { pend - 3u32 } else { in_s };
+                    let a_t = lean_scan(in_s, in_e);
+                    let cm_t = lean_scan(u32_high(a_t), in_e);
+                    let b_t = lean_scan(u32_high(cm_t), in_e);
+                    let n1s = if lean_tok_is_ident(a_t) { u32_low(a_t) } else { 0u32 };
+                    let n1e = if lean_tok_is_ident(a_t) { u32_high(a_t) } else { 0u32 };
+                    let n2s = if lean_tok_is_ident(b_t) { u32_low(b_t) } else { 0u32 };
+                    let n2e = if lean_tok_is_ident(b_t) { u32_high(b_t) } else { 0u32 };
+                    let hw = cic_whnf(arena, dom);
+                    let hargs: Array<U32> = [];
+                    let hhead = cic_unwind_app(arena, hw, &hargs);
+                    if cic_term_valid(arena, hhead) && cic_term_tag(arena, hhead) == CIC_IND && hargs.length == 2u32 {
+                        let hind = cic_term_a(arena, hhead);
+                        if hind == CIC_BUILTIN_AND {
+                            let fl = lce_push_local(el, n1s, n1e, hargs[0u32]);
+                            let fr = lce_push_local(el, n2s, n2e, hargs[1u32]);
+                            if fl == 0u32 || fr == 0u32 { ok_ri = false; break; }
+                            wraps.push(1u32); wraps.push(fl); wraps.push(fr); wraps.push(hfv); wraps.push(hargs[0u32]); wraps.push(fids.length);
+                            wraps.push(2u32); wraps.push(hargs[1u32]); wraps.push(0u32); wraps.push(0u32); wraps.push(0u32); wraps.push(0u32);
+                        } else if hind == LCE_IND_EXISTS && lce_type_sort_lvl(arena, el.lctx, cur_g) == cic_lvl_zero(arena) {
+                            let fw = lce_push_local(el, n1s, n1e, hargs[0u32]);
+                            if fw == 0u32 { ok_ri = false; break; }
+                            let pw_ty = cic_mk_app(arena, hargs[1u32], cic_mk_fvar(arena, fw, hargs[0u32]));
+                            let fp = lce_push_local(el, n2s, n2e, pw_ty);
+                            if fp == 0u32 { ok_ri = false; break; }
+                            wraps.push(3u32); wraps.push(fw); wraps.push(fp); wraps.push(hfv); wraps.push(hw); wraps.push(fids.length);
+                            wraps.push(4u32); wraps.push(cic_term_b(arena, hhead)); wraps.push(hargs[0u32]); wraps.push(hargs[1u32]); wraps.push(pw_ty); wraps.push(cur_g);
+                        } else { ok_ri = false; break; }
+                    } else { ok_ri = false; break; }
+                } else if feature_word(pt, "rfl") && lean_skip_ws(u32_high(pt), pend) >= pend {
+                    let fid = lce_push_local(el, 0u32, 0u32, dom);
+                    if fid == 0u32 { ok_ri = false; break; }
+                    fids.push(fid); tys.push(dom); bis.push(bi);
+                    let hfv = cic_mk_fvar(arena, fid, dom);
+                    cur_g = cic_instantiate(arena, cic_term_c(arena, gw), hfv, 0u32);
+                    let hw = cic_whnf(arena, dom);
+                    let hargs: Array<U32> = [];
+                    let hhead = cic_unwind_app(arena, hw, &hargs);
+                    if !cic_term_valid(arena, hhead) || cic_term_tag(arena, hhead) != CIC_IND ||
+                        cic_term_a(arena, hhead) != CIC_BUILTIN_EQ || hargs.length != 3u32 {
+                        ok_ri = false; break;
+                    }
+                    let eq_u = cic_term_b(arena, hhead);
+                    let alpha = hargs[0u32];
+                    let lhs_eq = hargs[1u32];
+                    let rhs_eq = hargs[2u32];
+                    let symm_c = cic_mk_const(arena, LCE_C_EQ_SYMM, eq_u, 0u32, 1u32);
+                    let subst_eq = lce_app4(arena, symm_c, alpha, lhs_eq, rhs_eq, hfv);
+                    let mf = cic_lctx_fresh_id(el.lctx);
+                    if mf == 0u32 { ok_ri = false; break; }
+                    let mfv = cic_mk_fvar(arena, mf, alpha);
+                    let cw = cic_whnf(arena, cur_g);
+                    let rep_fv = lce_replace_term(arena, cw, u32_pair(lhs_eq, mfv), 32u32);
+                    let new_g = lce_replace_term(arena, cw, u32_pair(lhs_eq, rhs_eq), 32u32);
+                    let mot_abs = cic_abstract(arena, rep_fv, mf, 0u32);
+                    if mot_abs == 0u32 { ok_ri = false; break; }
+                    let mot = cic_mk_lam(arena, 1u32, alpha, mot_abs, CIC_BI_DEFAULT);
+                    wraps.push(5u32); wraps.push(eq_u); wraps.push(alpha); wraps.push(rhs_eq); wraps.push(lhs_eq); wraps.push(fids.length);
+                    wraps.push(6u32); wraps.push(mot); wraps.push(subst_eq); wraps.push(0u32); wraps.push(0u32); wraps.push(0u32);
+                    cur_g = new_g;
+                } else {
+                    // Check `(h1 | h2)` or `h1 | h2`
+                    var ps_i = u32_low(pt);
+                    var pe_i = pend;
+                    if op_p == LOP_LPAREN && pend > u32_high(pt) {
+                        ps_i = u32_high(pt);
+                        pe_i = pend - 1u32;
+                    }
+                    let a_t = lean_scan(ps_i, pe_i);
+                    let sep_t = lean_scan(u32_high(a_t), pe_i);
+                    if lean_op_id(sep_t) == LOP_PIPE {
+                        let b_t = lean_scan(u32_high(sep_t), pe_i);
+                        let fid = lce_push_local(el, 0u32, 0u32, dom);
+                        if fid == 0u32 { ok_ri = false; break; }
+                        fids.push(fid); tys.push(dom); bis.push(bi);
+                        let hfv = cic_mk_fvar(arena, fid, dom);
+                        cur_g = cic_instantiate(arena, cic_term_c(arena, gw), hfv, 0u32);
+                        let hw = cic_whnf(arena, dom);
+                        let hargs: Array<U32> = [];
+                        let hhead = cic_unwind_app(arena, hw, &hargs);
+                        if cic_term_valid(arena, hhead) && cic_term_tag(arena, hhead) == CIC_IND &&
+                            cic_term_a(arena, hhead) == CIC_BUILTIN_OR && hargs.length == 2u32 &&
+                            lce_type_sort_lvl(arena, el.lctx, cur_g) == cic_lvl_zero(arena) {
+                            let n1s = if lean_tok_is_ident(a_t) { u32_low(a_t) } else { 0u32 };
+                            let n1e = if lean_tok_is_ident(a_t) { u32_high(a_t) } else { 0u32 };
+                            let n2s = if lean_tok_is_ident(b_t) { u32_low(b_t) } else { 0u32 };
+                            let n2e = if lean_tok_is_ident(b_t) { u32_high(b_t) } else { 0u32 };
+                            let f1 = lce_push_local(el, n1s, n1e, hargs[0u32]);
+                            let r1 = if f1 != 0u32 { lce_tac_solve_rec(arena, el, u32_pair(cur_g, idx + 1u32), steps_s, steps_e, fuel - 1u32) } else { 0u64 };
+                            lce_pop_locals(el, if f1 != 0u32 { 1u32 } else { 0u32 });
+                            if r1 == 0u64 { ok_ri = false; break; }
+                            let f2 = lce_push_local(el, n2s, n2e, hargs[1u32]);
+                            let r2 = if f2 != 0u32 { lce_tac_solve_rec(arena, el, u32_pair(cur_g, u32_high(r1)), steps_s, steps_e, fuel - 1u32) } else { 0u64 };
+                            lce_pop_locals(el, if f2 != 0u32 { 1u32 } else { 0u32 });
+                            if r2 == 0u64 { ok_ri = false; break; }
+                            let lam1 = cic_mk_lam(arena, 1u32, hargs[0u32], cic_abstract(arena, u32_low(r1), f1, 0u32), CIC_BI_DEFAULT);
+                            let lam2 = cic_mk_lam(arena, 2u32, hargs[1u32], cic_abstract(arena, u32_low(r2), f2, 0u32), CIC_BI_DEFAULT);
+                            or_pf = lce_app2(arena, lce_app4(arena, cic_mk_const(arena, LCE_C_OR_ELIM, 0u32, 0u32, 0u32), hargs[0u32], hargs[1u32], cur_g, hfv), lam1, lam2);
+                            or_next = u32_high(r2);
+                            did_or_split = true;
+                        } else { ok_ri = false; break; }
+                    } else {
+                        let ns_i = if lean_tok_is_ident(pt) { u32_low(pt) } else { 0u32 };
+                        let ne_i = if lean_tok_is_ident(pt) { u32_high(pt) } else { 0u32 };
+                        let fid = lce_push_local(el, ns_i, ne_i, dom);
+                        if fid == 0u32 { ok_ri = false; break; }
+                        fids.push(fid); tys.push(dom); bis.push(bi);
+                        cur_g = cic_instantiate(arena, cic_term_c(arena, gw), cic_mk_fvar(arena, fid, dom), 0u32);
+                    }
+                }
+                let nrc = lean_skip_ws(pend, se);
+                rc = if nrc <= se { nrc } else { se };
+            }
+            var res_ri = 0u64;
+            if ok_ri {
+                var inner_pf = 0u32;
+                var out_idx = idx + 1u32;
+                if did_or_split {
+                    inner_pf = or_pf;
+                    out_idx = or_next;
+                } else {
+                    let sr = lce_tac_solve_rec(arena, el, u32_pair(cur_g, idx + 1u32), steps_s, steps_e, fuel - 1u32);
+                    if sr != 0u64 {
+                        inner_pf = u32_low(sr);
+                        out_idx = u32_high(sr);
+                    }
+                }
+                if inner_pf != 0u32 {
+                    inner_pf = lce_rintro_unwind(arena, inner_pf, &fids, &tys, &bis, &wraps);
+                    if inner_pf != 0u32 { res_ri = u32_pair(inner_pf, out_idx); }
+                }
+            }
+            // Pop all pushed locals (`fids` + 2 per And/Exists wrapper)
+            var extra_pops = 0u32;
+            let n_wpop = wraps.length;
+            var pi_w = 0u32;
+            while n_wpop >= pi_w && n_wpop - pi_w >= 12u32 {
+                invariant pi_w <= n_wpop
+                decreases n_wpop - pi_w
+                if wraps[pi_w] == 1u32 || wraps[pi_w] == 3u32 { extra_pops = extra_pops + 2u32; }
+                pi_w = pi_w + 12u32;
+            }
+            lce_pop_locals(el, fids.length + extra_pops);
+            if res_ri != 0u64 { return res_ri; }
+            lce_set_defer(el);
+            return 0u64;
+        }
         if tid == LTAC_TAUTO {
             if cic_check_type(arena, goal_ty, cic_mk_sort(arena, cic_lvl_zero(arena)), el.lctx) == CIC_OK {
                 let pf = lce_tac_tauto_rec(arena, el, goal_ty, 0u64, 14u32);
@@ -8144,7 +9350,9 @@ local recursive fn lce_tac_solve_rec(
             lce_set_err(el, CIC_ERR_TYPE_MISMATCH, ss, se);
             return 0u64;
         }
-        if feature_word(t0, "contrapose") {
+        if feature_word(t0, "contrapose") || feature_word(t0, "contrapose!") {
+            let pk_b = lean_scan(te, se);
+            let is_bang = feature_word(t0, "contrapose!") || lean_op_id(pk_b) == LOP_BANG;
             // `P -> Q` becomes `Not Q -> Not P` via `Classical.byContradiction`!
             let gw = cic_whnf(arena, goal_ty);
             if cic_term_valid(arena, gw) && cic_term_tag(arena, gw) == CIC_FORALLE &&
@@ -8154,15 +9362,39 @@ local recursive fn lce_tac_solve_rec(
                 if lce_type_sort_lvl(arena, el.lctx, p_ty) == cic_lvl_zero(arena) &&
                     lce_type_sort_lvl(arena, el.lctx, q_ty) == cic_lvl_zero(arena) {
                     let cnot = cic_mk_const(arena, LCE_C_NOT, 0u32, 0u32, 0u32);
-                    let not_p = cic_mk_app(arena, cnot, p_ty);
-                    let not_q = cic_mk_app(arena, cnot, q_ty);
-                    let contra_g = lce_arrow(arena, not_q, not_p);
+                    let p_un = if is_bang { lce_unwrap_not(arena, el, p_ty) } else { 0u32 };
+                    let q_un = if is_bang { lce_unwrap_not(arena, el, q_ty) } else { 0u32 };
+                    let ant_g = if q_un != 0u32 { q_un } else { cic_mk_app(arena, cnot, q_ty) };
+                    let con_g = if p_un != 0u32 { p_un } else { cic_mk_app(arena, cnot, p_ty) };
+                    let contra_g = lce_arrow(arena, ant_g, con_g);
                     let sr = lce_tac_solve_rec(arena, el, u32_pair(contra_g, idx + 1u32), steps_s, steps_e, fuel - 1u32);
                     if sr != 0u64 {
                         let sub = u32_low(sr);
-                        // `fun (hp : P) => Classical.byContradiction (fun (hnq : Not Q) => sub hnq hp)`
                         let sub2 = cic_lift(arena, sub, 2u32, 0u32);
-                        let bot = cic_mk_app(arena, cic_mk_app(arena, sub2, cic_mk_bvar(arena, 0u32)), cic_mk_bvar(arena, 1u32));
+                        let not_q = cic_mk_app(arena, cnot, q_ty);
+                        // If `q_ty = Not Q0` (`q_un = Q0`), build `q0 : Q0` via `Classical.byContradiction` or pass `hnq` directly!
+                        if q_un == 0u32 && p_un == 0u32 {
+                            let bot = cic_mk_app(arena, cic_mk_app(arena, sub2, cic_mk_bvar(arena, 0u32)), cic_mk_bvar(arena, 1u32));
+                            let inner_lam = cic_mk_lam(arena, 2u32, cic_lift(arena, not_q, 1u32, 0u32), bot, CIC_BI_DEFAULT);
+                            let byc = lce_app2(arena, cic_mk_const(arena, CIC_BUILTIN_CLASSICAL_BYCONTRA, 0u32, 0u32, 0u32), cic_lift(arena, q_ty, 1u32, 0u32), inner_lam);
+                            return u32_pair(cic_mk_lam(arena, 1u32, p_ty, byc, CIC_BI_DEFAULT), u32_high(sr));
+                        }
+                        if q_un != 0u32 && p_un != 0u32 {
+                            // `P = Not P0`, `Q = Not Q0`, `sub : Q0 -> P0` => `fun (hp : Not P0) (hq0 : Q0) => hp (sub hq0)`!
+                            let call_p0 = cic_mk_app(arena, sub2, cic_mk_bvar(arena, 0u32));
+                            let bot = cic_mk_app(arena, cic_mk_bvar(arena, 1u32), call_p0);
+                            let inner_lam = cic_mk_lam(arena, 2u32, cic_lift(arena, q_un, 1u32, 0u32), bot, CIC_BI_DEFAULT);
+                            return u32_pair(cic_mk_lam(arena, 1u32, p_ty, inner_lam, CIC_BI_DEFAULT), u32_high(sr));
+                        }
+                        if q_un != 0u32 && p_un == 0u32 {
+                            // `Q = Not Q0`, `sub : Q0 -> Not P` => `fun (hp : P) (hq0 : Q0) => sub hq0 hp`!
+                            let bot = cic_mk_app(arena, cic_mk_app(arena, sub2, cic_mk_bvar(arena, 0u32)), cic_mk_bvar(arena, 1u32));
+                            let inner_lam = cic_mk_lam(arena, 2u32, cic_lift(arena, q_un, 1u32, 0u32), bot, CIC_BI_DEFAULT);
+                            return u32_pair(cic_mk_lam(arena, 1u32, p_ty, inner_lam, CIC_BI_DEFAULT), u32_high(sr));
+                        }
+                        // `P = Not P0`, `sub : Not Q -> P0` => `fun (hp : Not P0) => byContradiction (fun (hnq : Not Q) => hp (sub hnq))`!
+                        let call_p0 = cic_mk_app(arena, sub2, cic_mk_bvar(arena, 0u32));
+                        let bot = cic_mk_app(arena, cic_mk_bvar(arena, 1u32), call_p0);
                         let inner_lam = cic_mk_lam(arena, 2u32, cic_lift(arena, not_q, 1u32, 0u32), bot, CIC_BI_DEFAULT);
                         let byc = lce_app2(arena, cic_mk_const(arena, CIC_BUILTIN_CLASSICAL_BYCONTRA, 0u32, 0u32, 0u32), cic_lift(arena, q_ty, 1u32, 0u32), inner_lam);
                         return u32_pair(cic_mk_lam(arena, 1u32, p_ty, byc, CIC_BI_DEFAULT), u32_high(sr));
@@ -10384,6 +11616,25 @@ local fn lce_mk_sorry_body(arena: CicArena, lctx: Words, full_ty: U32) -> U32 {
     cic_mk_app(arena, sax, full_ty)
 }
 
+// Detect expression syntax supported in CIC that Stage 3 `lean_expr.dew` does not lower
+// as a standalone function value (`·` cdot lambdas returning a function type).
+local fn lce_span_has_cic_only_expr(bs: U32, be: U32) -> Bool {
+    if bs >= be { return false; }
+    var cur = bs;
+    while cur < be {
+        invariant cur <= be
+        decreases be - cur
+        let tok = lean_scan(cur, be);
+        if lean_tok_is_empty(tok) { break; }
+        let op = lean_op_id(tok);
+        if op == LOP_CDOT { return true; }
+        let nxt = u32_high(tok);
+        if nxt <= cur || nxt > be { break; }
+        cur = nxt;
+    }
+    false
+}
+
 // Elaborate & kernel-check `abbrev`, `def`, `axiom`, `theorem`, `lemma`, `example`.
 local fn lce_elab_routine(arena: CicArena, el: CicElab, module: Words, abs_meta: U32) -> Unit {
     let row = module[abs_meta + LFN_OFF_ROW];
@@ -10402,12 +11653,53 @@ local fn lce_elab_routine(arena: CicArena, el: CicElab, module: Words, abs_meta:
     let body_e = module[abs_meta + LFN_OFF_BODY_END];
 
     // Fast-path: skip CIC elaboration on `by` blocks whose leading tactic is K_CORE-only
-    // (`omega`, `ring`, `bv_decide`, `decide`, `simp`, `linarith`, `calc`, `ac_rfl`, etc.)
-    // so custom notations / runtime-type goals go straight to `lean_tactic.dew` with zero overhead.
+    // (`omega`, `ring`, `bv_decide`, `decide` without `+kernel`, `simp`, `linarith`, `positivity`, etc.)
     if bmode == LBODY_BY && body_s < body_e {
         var bt0 = lean_scan(body_s, body_e);
         if lean_keyword_id(bt0) == LKW_BY { bt0 = lean_scan(u32_high(bt0), body_e); }
         if lce_tac_is_kcore_only(bt0) { return; }
+        if lean_tactic_kw_id(bt0) == LTAC_DECIDE {
+            let pk = lean_scan(u32_high(bt0), body_e);
+            if lean_op_id(pk) != LOP_ADD { return; }
+        }
+    }
+
+    // Detect `def foo : MyStruct where field := val ...` (either `where` inside `[ret_s, ret_e)`
+    // or at start of `[body_s, body_e)`!)
+    var eff_ret_s = ret_s;
+    var eff_ret_e = ret_e;
+    var where_struct_s = 0u32;
+    var where_struct_e = 0u32;
+    var where_in_ret = false;
+    if (lkind == LDECL_DEF || lkind == LDECL_ABBREV) && bmode == LBODY_EXPR && ret_s < ret_e {
+        var wc = ret_s;
+        while wc < ret_e {
+            invariant wc <= ret_e
+            decreases ret_e - wc
+            let wt = lean_scan(wc, ret_e);
+            if lean_tok_is_empty(wt) { break; }
+            if lean_keyword_id(wt) == LKW_WHERE {
+                eff_ret_e = u32_low(wt);
+                where_struct_s = lean_skip_ws(u32_high(wt), if body_e > ret_e { body_e } else { ret_e });
+                where_struct_e = if body_e > ret_e { body_e } else { ret_e };
+                where_in_ret = true;
+                break;
+            }
+            let wn = lce_skip_delim(wt, ret_e);
+            if wn <= wc || wn > ret_e { break; }
+            wc = wn;
+        }
+    }
+    if where_struct_s == 0u32 && (lkind == LDECL_DEF || lkind == LDECL_ABBREV) && bmode == 17u32 && body_s < body_e {
+        where_struct_s = body_s;
+        where_struct_e = body_e;
+    }
+    if where_struct_s == 0u32 && (lkind == LDECL_DEF || lkind == LDECL_ABBREV) && bmode == LBODY_EXPR && body_s < body_e {
+        let bt_w = lean_scan(body_s, body_e);
+        if lean_keyword_id(bt_w) == LKW_WHERE {
+            where_struct_s = lean_skip_ws(u32_high(bt_w), body_e);
+            where_struct_e = body_e;
+        }
     }
 
     // Skip duplicate prelude re-declarations (only within the same namespace / root prelude)
@@ -10431,7 +11723,7 @@ local fn lce_elab_routine(arena: CicArena, el: CicElab, module: Words, abs_meta:
     let tys: Array<U32> = [];
     let bis: Array<U32> = [];
     let auto_tmp: Array<U32> = [];
-    lce_collect_auto_implicits(arena, el, u32_pair(bind_s, bind_e), u32_pair(ret_s, ret_e), &auto_tmp);
+    lce_collect_auto_implicits(arena, el, u32_pair(bind_s, bind_e), u32_pair(eff_ret_s, eff_ret_e), &auto_tmp);
     lce_unpack_binders(&auto_tmp, 0u32, &fids, &tys, &bis);
     var cur = bind_s;
     if cur > bind_e { cur = bind_e; }
@@ -10465,10 +11757,10 @@ local fn lce_elab_routine(arena: CicArena, el: CicElab, module: Words, abs_meta:
         return;
     }
 
-    // 2. Elaborate return / goal type `[ret_s, ret_e)` (if annotated)
+    // 2. Elaborate return / goal type `[eff_ret_s, eff_ret_e)` (if annotated)
     var goal_ty = 0u32;
-    if ret_s < ret_e {
-        goal_ty = lce_elab_expr(arena, el, ret_s, ret_e, 0u32);
+    if eff_ret_s < eff_ret_e {
+        goal_ty = lce_elab_expr(arena, el, eff_ret_s, eff_ret_e, 0u32);
         if goal_ty == 0u32 {
             lce_pop_locals(el, fids.length);
             lce_pop_active_uparams(el, saved_up);
@@ -10524,9 +11816,106 @@ local fn lce_elab_routine(arena: CicArena, el: CicElab, module: Words, abs_meta:
         return;
     }
 
-    // 4. Elaborate body (`LBODY_RFL`, `LBODY_BY`, `LBODY_EQ_ARMS`, or `LBODY_EXPR`)
+    // 4. Elaborate body (`LBODY_RFL`, `LBODY_BY`, `LBODY_EQ_ARMS`, `def ... where`, or `LBODY_EXPR`)
     var body_term = 0u32;
-    if bmode == LBODY_BY {
+    if where_struct_s != 0u32 && where_struct_s < where_struct_e && goal_ty != 0u32 {
+        // Elaborate `def foo : MyStruct where f1 := v1; f2 := v2` into verified constructor application!
+        let t_args: Array<U32> = [];
+        let t_head = cic_unwind_app(arena, cic_whnf(arena, goal_ty), &t_args);
+        if cic_term_valid(arena, t_head) && cic_term_tag(arena, t_head) == CIC_IND {
+            let s_ind = cic_term_a(arena, t_head);
+            let idid = cic_env_find_ind(arena, s_ind);
+            let cdid = cic_env_find_ctor(arena, s_ind, 0u32);
+            if idid != 0u32 && cdid != 0u32 {
+                let irow = cic_env_row(arena, idid);
+                let crow = cic_env_row(arena, cdid);
+                if irow != U32_MAX && crow != U32_MAX && arena.env[irow + CENV_AUX1] == 1u32 {
+                    let s_nparams = arena.env[irow + CENV_VALUE];
+                    let s_nfields = arena.env[crow + CENV_AUX1];
+                    let s_nu = cic_term_d(arena, t_head);
+                    if t_args.length == s_nparams && s_nfields >= 1u32 && s_nfields <= 16u32 {
+                        var ctor_app = cic_mk_ctor(arena, s_ind, 0u32, cic_term_b(arena, t_head), cic_pack_lvl1_n(cic_term_c(arena, t_head), s_nu));
+                        var pai = 0u32;
+                        while pai < s_nparams {
+                            invariant pai <= s_nparams
+                            decreases s_nparams - pai
+                            ctor_app = cic_mk_app(arena, ctor_app, t_args[pai]);
+                            pai = pai + 1u32;
+                        }
+                        let rct = cic_infer_type(arena, ctor_app, el.lctx);
+                        if u32_low(rct) == CIC_OK {
+                            let fstart_w = module[abs_meta + LFN_OFF_FILE_START];
+                            let impl_buf: Array<U32> = [];
+                            let nim = lce_parse_inst_impls(el, s_ind, u32_pair(where_struct_s, where_struct_e), fstart_w, &impl_buf);
+                            var cur_ct = u32_high(rct);
+                            var ok_w = true;
+                            var fi = 0u32;
+                            while fi < s_nfields && ok_w {
+                                invariant fi <= s_nfields
+                                decreases s_nfields - fi
+                                cur_ct = cic_whnf(arena, cur_ct);
+                                if !cic_term_valid(arena, cur_ct) || cic_term_tag(arena, cur_ct) != CIC_FORALLE { ok_w = false; break; }
+                                let exp_fty = cic_term_b(arena, cur_ct);
+                                var match_k = U32_MAX;
+                                var ki = 0u32;
+                                while ki < nim {
+                                    invariant ki <= nim
+                                    decreases nim - ki
+                                    if impl_buf[ki * 5u32] == fi { match_k = ki; break; }
+                                    ki = ki + 1u32;
+                                }
+                                if match_k == U32_MAX { ok_w = false; break; }
+                                let mb = match_k * 5u32;
+                                let ps = impl_buf[mb + 1u32];
+                                let pe = impl_buf[mb + 2u32];
+                                let bs = impl_buf[mb + 3u32];
+                                let be = impl_buf[mb + 4u32];
+                                var fval = 0u32;
+                                if ps < pe {
+                                    let mfids: Array<U32> = [];
+                                    let mtys: Array<U32> = [];
+                                    let mbis: Array<U32> = [];
+                                    var rem_fty = exp_fty;
+                                    var pc = ps;
+                                    while pc < pe && ok_w {
+                                        invariant pc <= pe
+                                        decreases pe - pc
+                                        let pt = lean_scan(pc, pe);
+                                        if lean_tok_is_empty(pt) { break; }
+                                        rem_fty = cic_whnf(arena, rem_fty);
+                                        if !cic_term_valid(arena, rem_fty) || cic_term_tag(arena, rem_fty) != CIC_FORALLE { ok_w = false; break; }
+                                        let pdom = cic_term_b(arena, rem_fty);
+                                        let pbi = cic_term_d(arena, rem_fty);
+                                        let pfid = lce_push_local(el, u32_low(pt), u32_high(pt), pdom);
+                                        if pfid == 0u32 { ok_w = false; break; }
+                                        mfids.push(pfid); mtys.push(pdom); mbis.push(pbi);
+                                        rem_fty = cic_instantiate(arena, cic_term_c(arena, rem_fty), cic_mk_fvar(arena, pfid, pdom), 0u32);
+                                        let pn = u32_high(pt);
+                                        if pn <= pc || pn > pe { break; }
+                                        pc = pn;
+                                    }
+                                    if ok_w {
+                                        let bterm = lce_elab_expr(arena, el, bs, be, rem_fty);
+                                        if bterm != 0u32 && !lce_has_err(el) {
+                                            fval = lce_abstract_lams(arena, bterm, &mfids, &mtys, &mbis);
+                                        }
+                                    }
+                                    lce_pop_locals(el, mfids.length);
+                                } else {
+                                    fval = lce_elab_expr(arena, el, bs, be, exp_fty);
+                                }
+                                if fval == 0u32 || lce_has_err(el) { ok_w = false; break; }
+                                ctor_app = cic_mk_app(arena, ctor_app, fval);
+                                cur_ct = cic_instantiate(arena, cic_term_c(arena, cur_ct), fval, 0u32);
+                                fi = fi + 1u32;
+                            }
+                            if ok_w { body_term = ctor_app; }
+                        }
+                    }
+                }
+            }
+        }
+    } else if bmode == LBODY_BY {
         if goal_ty != 0u32 && body_s < body_e {
             body_term = lce_elab_by_tactics(arena, el, body_s, body_e, goal_ty);
             if body_term == 0u32 && !lce_has_err(el) {
@@ -10634,7 +12023,8 @@ local fn lce_elab_routine(arena: CicArena, el: CicElab, module: Words, abs_meta:
     if lkind == LDECL_THEOREM {
         module[abs_meta + LFN_OFF_ATTRS] = module[abs_meta + LFN_OFF_ATTRS] | LATTR_CIC_VERIFIED;
     } else if (lkind == LDECL_ABBREV || lkind == LDECL_DEF) &&
-        (lce_type_returns_sort(arena, full_ty) || num_up > 0u32 ||
+        (where_in_ret || lce_span_has_cic_only_expr(body_s, body_e) ||
+            lce_type_returns_sort(arena, full_ty) || num_up > 0u32 ||
             lce_ty_uses_cic_only(arena, full_ty, 16u32) ||
             (module[abs_meta + LFN_OFF_ATTRS] & LATTR_NONCOMPUTABLE) != 0u32 ||
             (cic_collect_axioms(arena, did) & CIC_AX_CLASSICAL_CHOICE) != 0u32) {
@@ -11475,7 +12865,7 @@ local fn lce_scan_span_prelude_flags(s: U32, e: U32, flags: U32) -> U32 {
                     lce_span_eq_lit(ts, te, "Classical.choice") || lce_span_eq_lit(ts, te, "Classical.em") ||
                     lce_span_eq_lit(ts, te, "Classical.byContradiction") ||
                     lce_span_eq_lit(ts, te, "by_contra") || lce_span_eq_lit(ts, te, "by_cases") ||
-                    lce_span_eq_lit(ts, te, "contrapose") || lce_span_eq_lit(ts, te, "push_neg") ||
+                    lce_span_eq_lit(ts, te, "contrapose") || lce_span_eq_lit(ts, te, "contrapose!") || lce_span_eq_lit(ts, te, "push_neg") ||
                     lce_span_eq_lit(ts, te, "tauto") || lce_span_eq_lit(ts, te, "aesop") ||
                     lce_span_eq_lit(ts, te, "grind") || lce_span_eq_lit(ts, te, "ext") ||
                     lce_span_eq_lit(ts, te, "sorry") {
@@ -11500,7 +12890,11 @@ local fn lce_scan_span_prelude_flags(s: U32, e: U32, flags: U32) -> U32 {
                     lce_span_eq_lit(ts, te, "induction") || lce_span_eq_lit(ts, te, "rcases") ||
                     lce_span_eq_lit(ts, te, "obtain") || lce_span_eq_lit(ts, te, "constructor") ||
                     lce_span_eq_lit(ts, te, "exact") || lce_span_eq_lit(ts, te, "apply") ||
-                    lce_span_eq_lit(ts, te, "refine") {
+                    lce_span_eq_lit(ts, te, "refine") || lce_span_eq_lit(ts, te, "erw") ||
+                    lce_span_eq_lit(ts, te, "rwa") || lce_span_eq_lit(ts, te, "rintro") ||
+                    lce_span_eq_lit(ts, te, "generalize") || lce_span_eq_lit(ts, te, "rename_i") ||
+                    lce_span_eq_lit(ts, te, "delta") || lce_span_eq_lit(ts, te, "native_decide") ||
+                    lce_span_eq_lit(ts, te, "done") || lce_span_eq_lit(ts, te, "if") {
                     f = f | LCE_PF_EQ_DERIVED;
                 }
             }
@@ -11541,7 +12935,7 @@ local fn lce_scan_span_prelude_flags(s: U32, e: U32, flags: U32) -> U32 {
             let op = lean_op_id(tok);
             if op == LOP_IFF || op == LOP_EXISTS {
                 f = f | LCE_PF_EQ_DERIVED;
-            } else if op == LOP_TIMES {
+            } else if op == LOP_TIMES || op == LOP_LBRACKET || op == LOP_CONS {
                 f = f | LCE_PF_DATA_IND;
             }
             if op == LOP_LBRACKET || op == LOP_CONS {
@@ -11704,15 +13098,25 @@ local fn lce_by_body_is_kcore_only(bs: U32, be: U32, sig_s: U32, sig_e: U32) -> 
         if lce_span_eq_lit(ts, te, "sorry") { return false; }
         if lce_span_eq_lit(ts, te, "rfl") || lce_span_eq_lit(ts, te, "exact") ||
             lce_span_eq_lit(ts, te, "apply") || lce_span_eq_lit(ts, te, "intro") ||
+            lce_span_eq_lit(ts, te, "rintro") || lce_span_eq_lit(ts, te, "generalize") ||
+            lce_span_eq_lit(ts, te, "rename_i") || lce_span_eq_lit(ts, te, "done") ||
+            lce_span_eq_lit(ts, te, "native_decide") ||
             lce_span_eq_lit(ts, te, "subst") || lce_span_eq_lit(ts, te, "nofun") ||
             lce_span_eq_lit(ts, te, "nomatch") {
             has_cic_tac = true;
         }
         let tid = lean_tactic_kw_id(tok);
         if tid == LTAC_OMEGA || tid == LTAC_RING || tid == LTAC_RING_NF ||
-            tid == LTAC_BV_DECIDE || tid == LTAC_DECIDE || tid == LTAC_NORM_NUM ||
-            tid == LTAC_LINARITH {
+            tid == LTAC_BV_DECIDE || tid == LTAC_NORM_NUM ||
+            tid == LTAC_LINARITH || lce_span_eq_lit(ts, te, "positivity") ||
+            lce_span_eq_lit(ts, te, "nlinarith") || lce_span_eq_lit(ts, te, "field_simp") ||
+            lce_span_eq_lit(ts, te, "interval_cases") {
             has_kcore_tac = true;
+        }
+        if tid == LTAC_DECIDE {
+            let pk = lean_scan(te, be);
+            if lean_op_id(pk) == LOP_ADD { has_cic_tac = true; }
+            else { has_kcore_tac = true; }
         }
         if te <= cur || te > be { break; }
         cur = te;
