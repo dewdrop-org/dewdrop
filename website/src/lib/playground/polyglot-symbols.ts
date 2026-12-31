@@ -780,17 +780,18 @@ function sanitizeIdent(raw: string, fallback: string): string {
   return DEW_RESERVED.has(clean) ? `${clean}_` : clean;
 }
 
-function splitTopLevelParams(paramList: string): string[] {
-  const trimmed = paramList.trim();
-  if (!trimmed || trimmed === 'void') return [];
+function splitTopLevelDelim(text: string, isDelim: (ch: string) => boolean): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
   const out: string[] = [];
   let depth = 0;
   let cur = '';
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
     if (ch === '(' || ch === '[' || ch === '<' || ch === '{') depth += 1;
-    else if (ch === ')' || ch === ']' || ch === '>' || ch === '}') depth = Math.max(0, depth - 1);
-    else if (ch === ',' && depth === 0) {
+    else if (ch === ')' || ch === ']' || ch === '}' || (ch === '>' && trimmed[i - 1] !== '-')) {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && isDelim(ch)) {
       if (cur.trim()) out.push(cur.trim());
       cur = '';
       continue;
@@ -799,6 +800,12 @@ function splitTopLevelParams(paramList: string): string[] {
   }
   if (cur.trim()) out.push(cur.trim());
   return out;
+}
+
+function splitTopLevelParams(paramList: string): string[] {
+  const trimmed = paramList.trim();
+  if (!trimmed || trimmed === 'void') return [];
+  return splitTopLevelDelim(trimmed, (ch) => ch === ',');
 }
 
 function parseForeignFnStub(sym: PolyglotSymbol, knownTypes?: ReadonlySet<string>): string | null {
@@ -997,7 +1004,11 @@ function computeStructLayout(
   };
 }
 
-function extractBraceBody(lines: string[], startLineIdx: number): string | null {
+function extractBraceBody(
+  lines: string[],
+  startLineIdx: number,
+  includeNested = false,
+): string | null {
   let body = '';
   let depth = 0;
   let started = false;
@@ -1013,11 +1024,11 @@ function extractBraceBody(lines: string[], startLineIdx: number): string | null 
         depth -= 1;
         if (depth === 0 && started) return body;
         if (started) body += ch;
-      } else if (started && depth === 1) {
+      } else if (started && (includeNested ? depth >= 1 : depth === 1)) {
         body += ch;
       }
     }
-    if (started && depth === 1) body += '\n';
+    if (started && (includeNested ? depth >= 1 : depth === 1)) body += '\n';
   }
   return null;
 }
@@ -1199,12 +1210,12 @@ function enrichEnumMetadata(
       nextTag += 1;
     }
   } else {
-    const body = extractBraceBody(lines, lineIdx);
+    const body = extractBraceBody(lines, lineIdx, true);
     if (!body) return;
     const cleanBody = body.replace(/\/\*[\s\S]*?\*\//g, ' ');
     const rawItems =
       sym.language === 'dew'
-        ? cleanBody.split(/[;\n]/)
+        ? splitTopLevelDelim(cleanBody, (ch) => ch === ';' || ch === '\n')
         : splitTopLevelParams(cleanBody.replace(/\n/g, ','));
 
     for (const raw of rawItems) {
@@ -1233,7 +1244,11 @@ function enrichEnumMetadata(
       if (namedM) {
         const fields = splitTopLevelParams(namedM[2].replace(/[;\n]/g, ','))
           .map((fp) => {
-            const fm = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$/.exec(fp.trim());
+            const cleanFp = fp
+              .replace(/#\[[^\]]*\]/g, '')
+              .replace(/^(?:pub(?:\([^)]*\))?\s+|mut\s+)+/, '')
+              .trim();
+            const fm = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$/.exec(cleanFp);
             if (!fm) return null;
             return {
               name: fm[1],
@@ -1334,9 +1349,12 @@ export function buildPolyglotDewStubs(files: Record<string, string>): string {
           if (v.form === 'tuple' && v.tupleTypes && v.tupleTypes.length > 0) {
             return `    ${vn}(${v.tupleTypes.map((t) => t.dewType).join(', ')});`;
           }
-          if (v.form === 'named' && v.namedFields && v.namedFields.length > 0) {
-            const flds = v.namedFields.map((f) => `${sanitizeIdent(f.name, 'field')}: ${f.dewType}`).join('; ');
-            return `    ${vn}::{ ${flds} };`;
+          if (v.form === 'named') {
+            if (v.namedFields && v.namedFields.length > 0) {
+              const flds = v.namedFields.map((f) => `${sanitizeIdent(f.name, 'field')}: ${f.dewType}`).join('; ');
+              return `    ${vn} { ${flds} };`;
+            }
+            return `    ${vn} {};`;
           }
           return `    ${vn};`;
         });
