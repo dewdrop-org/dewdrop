@@ -91,6 +91,9 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/issue258_list_literals.lean", 0),
     ("fixtures/lean/issue259_namespaces.lean", 0),
     ("fixtures/lean/issue260_string_return_type.lean", 0),
+    ("fixtures/lean/wave_a_scoping_pos.lean", 0),
+    ("fixtures/lean/wave_a_struct_where_pos.lean", 0),
+    ("fixtures/lean/wave_a_decls_modifiers_pos.lean", 0),
     ("fixtures/lean/lake_demo/src/Main.lean", 0),
 ]
 
@@ -152,6 +155,12 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/issue259_neg_dup_reopen.lean", 1),
     ("fixtures/lean/issue259_neg_dup_dotted.lean", 1),
     ("fixtures/lean/issue260_neg_string_return_mismatch.lean", 4),
+    ("fixtures/lean/wave_a_neg_def_sorry.lean", 4),
+    ("fixtures/lean/wave_a_neg_val_axiom.lean", 4),
+    ("fixtures/lean/wave_a_neg_attr_irreducible.lean", 4),
+    ("fixtures/lean/wave_a_neg_struct_where_bad_field.lean", 4),
+    ("fixtures/lean/wave_a_neg_scoped_open_leak.lean", 4),
+    ("fixtures/lean/wave_a_neg_scoped_var_leak.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
