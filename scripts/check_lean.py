@@ -108,6 +108,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_proof_reclaim_notations.lean", None),
     ("fixtures/lean/wave6_realworld_cic_proofs.lean", None),
     ("fixtures/lean/wave7_realworld_mathlib_proofs.lean", None),
+    ("fixtures/lean/wave8_mathlib_relator_nat_pat_proofs.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
