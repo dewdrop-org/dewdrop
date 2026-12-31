@@ -26,6 +26,7 @@ pub opaque struct StringMap<V> {
     key_len: Array<U32>
     pool: Array<U8>
     vals: Array<V>
+    mut pool_live: U32
     seed: U64
 }
 
@@ -35,6 +36,7 @@ pub opaque enum StringSet {
 
 extern "rt" {
     fn rt_hash_append_zeros(arr: &Array<U32>, count: U32) -> U32 = "ds_bytes_append_zeros"
+    fn rt_hash_append_slice(dst: &Array<U8>, src: &Array<U8>, start: U32, end: U32) -> U32 = "ds_bytes_append_slice"
     fn rt_hash_init(table: &Array<U64>, min_cap: U32, kind: U32, seed: U64) -> U32 = "ds_hash_init"
     fn rt_hash_len(map: &Array<U64>) -> U32 = "ds_hash_len"
     fn rt_hash_clear(map: &Array<U64>) -> U32 = "ds_hash_clear"
@@ -849,7 +851,41 @@ local fn sm_find_str<V>(self: &StringMap<V>, text: String) -> U32 {
     HASH_NOT_FOUND
 }
 
+local fn sm_compact_pool<V>(self: &StringMap<V>) -> Unit {
+    let n = self.key_len.length;
+    let new_pool: Array<U8> = [];
+    if self.pool_live > 0u32 {
+        let _ = new_pool.reserve(self.pool_live);
+    }
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let kl = self.key_len[i];
+        if kl > 8u32 {
+            let old_off = u32_low(self.key_lo[i]);
+            let new_off = new_pool.length;
+            let _ = rt_hash_append_slice(&new_pool, &self.pool, old_off, old_off + kl);
+            self.key_lo[i] = u64_from_u32(new_off);
+        }
+        i = i + 1u32;
+    }
+    self.pool.clear();
+    if new_pool.length > 0u32 {
+        let _ = rt_hash_append_slice(&self.pool, &new_pool, 0u32, new_pool.length);
+    }
+    self.pool_live = self.pool.length;
+}
+
 local fn sm_delete_at_slot<V>(self: &StringMap<V>, slot: U32, found_idx: U32) -> Unit {
+    let removed_len = self.key_len[found_idx];
+    if removed_len > 8u32 {
+        if self.pool_live >= removed_len {
+            self.pool_live = self.pool_live - removed_len;
+        } else {
+            self.pool_live = 0u32;
+        }
+    }
     let mask = self.slots.length - 1u32;
     var hole = slot;
     var cur = (hole + 1u32) & mask;
@@ -910,7 +946,7 @@ pub fn StringMap::with_capacity<V>(capacity: U32) -> StringMap<V> {
         let _ = key_len.reserve(capacity);
         let _ = vals.reserve(capacity);
     }
-    StringMap::<V>::{ slots: slots; key_lo: key_lo; key_len: key_len; pool: pool; vals: vals; seed: hash_default_seed() }
+    StringMap::<V>::{ slots: slots; key_lo: key_lo; key_len: key_len; pool: pool; vals: vals; pool_live: 0u32; seed: hash_default_seed() }
 }
 
 pub fn StringMap::new_seeded<V>(seed: U64) -> StringMap<V> {
@@ -922,7 +958,7 @@ pub fn StringMap::new_seeded<V>(seed: U64) -> StringMap<V> {
     let key_len: Array<U32> = [];
     let pool: Array<U8> = [];
     let vals: Array<V> = [];
-    StringMap::<V>::{ slots: slots; key_lo: key_lo; key_len: key_len; pool: pool; vals: vals; seed: seed }
+    StringMap::<V>::{ slots: slots; key_lo: key_lo; key_len: key_len; pool: pool; vals: vals; pool_live: 0u32; seed: seed }
 }
 
 pub fn StringMap::put<V>(self: &StringMap<V>, key: String, value: V) -> Bool {
@@ -970,7 +1006,13 @@ pub fn StringMap::put<V>(self: &StringMap<V>, key: String, value: V) -> Bool {
         if e == 0u32 {
             let idx = self.key_len.length;
             assert(idx <= SM_IDX_MASK);
+            if self.pool.length >= 4096u32 && self.pool_live < (self.pool.length >> 1u32) {
+                sm_compact_pool(self);
+            }
             let off = self.pool.length;
+            if off <= 4294967295u32 - len {
+                let _ = self.pool.reserve(off + len);
+            }
             var i = 0u32;
             while i < len {
                 invariant i <= len
@@ -978,6 +1020,7 @@ pub fn StringMap::put<V>(self: &StringMap<V>, key: String, value: V) -> Bool {
                 self.pool.push(key[i]);
                 i = i + 1u32;
             }
+            self.pool_live = self.pool_live + len;
             self.key_lo.push(u64_from_u32(off));
             self.key_len.push(len);
             self.vals.push(value);
@@ -1040,14 +1083,12 @@ pub fn StringMap::put_slice<V>(self: &StringMap<V>, bytes: &Array<U8>, start: U3
         if e == 0u32 {
             let idx = self.key_len.length;
             assert(idx <= SM_IDX_MASK);
-            let off = self.pool.length;
-            var i = 0u32;
-            while i < len {
-                invariant i <= len
-                decreases len - i
-                self.pool.push(bytes[start + i]);
-                i = i + 1u32;
+            if self.pool.length >= 4096u32 && self.pool_live < (self.pool.length >> 1u32) {
+                sm_compact_pool(self);
             }
+            let off = self.pool.length;
+            let _ = rt_hash_append_slice(&self.pool, bytes, start, start + len);
+            self.pool_live = self.pool_live + len;
             self.key_lo.push(u64_from_u32(off));
             self.key_len.push(len);
             self.vals.push(value);
@@ -1397,6 +1438,7 @@ pub fn StringMap::clear<V>(self: &StringMap<V>) -> U32 {
     self.key_len.clear();
     self.pool.clear();
     self.vals.clear();
+    self.pool_live = 0u32;
     hash_reset_slots(&self.slots, cap);
     0u32
 }
@@ -1441,20 +1483,14 @@ pub fn StringMap::compact<V>(self: &StringMap<V>) -> StringMap<V> {
         } else {
             let old_off = u32_low(self.key_lo[i]);
             let new_off = out_pool.length;
-            var j = 0u32;
-            while j < kl {
-                invariant j <= kl
-                decreases kl - j
-                out_pool.push(self.pool[old_off + j]);
-                j = j + 1u32;
-            }
+            let _ = rt_hash_append_slice(&out_pool, &self.pool, old_off, old_off + kl);
             out_lo.push(u64_from_u32(new_off));
         }
         out_len.push(kl);
         out_vals.push(self.vals[i]);
         i = i + 1u32;
     }
-    let out = StringMap::<V>::{ slots: out_slots; key_lo: out_lo; key_len: out_len; pool: out_pool; vals: out_vals; seed: self.seed };
+    let out = StringMap::<V>::{ slots: out_slots; key_lo: out_lo; key_len: out_len; pool: out_pool; vals: out_vals; pool_live: out_pool.length; seed: self.seed };
     sm_rehash(&out, cap);
     out
 }
