@@ -29,7 +29,7 @@ export interface LanguageInfo {
 export function detectFileLanguage(filename: string): LanguageInfo {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.dew') || lower.endsWith('.dw')) {
-    return { id: 'dew', label: 'Dew', shortLabel: 'DEW', monacoId: 'dew', badgeColor: '#005737', colorClass: 'lang-dew', compilable: true };
+    return { id: 'dew', label: 'Dew', shortLabel: 'DEW', monacoId: 'dew', badgeColor: '#1A62B5', colorClass: 'lang-dew', compilable: true };
   }
   if (lower.endsWith('.rs')) {
     return { id: 'rust', label: 'Rust', shortLabel: 'RS', monacoId: 'rust', badgeColor: '#C25E08', colorClass: 'lang-rust', compilable: true };

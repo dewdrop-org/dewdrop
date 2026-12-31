@@ -7,53 +7,53 @@
 import { FitAddon, init as initGhostty, Terminal, type ITheme } from 'ghostty-web';
 
 const DARK_THEME: ITheme = {
-  background: '#080B0A',
-  foreground: '#E6EFEA',
-  cursor: '#7CD9A8',
-  cursorAccent: '#080B0A',
-  selectionBackground: '#123A28',
-  selectionForeground: '#E6EFEA',
-  black: '#141B19',
+  background: '#0D2233',
+  foreground: '#EAF4FC',
+  cursor: '#FFD54A',
+  cursorAccent: '#0D2233',
+  selectionBackground: '#234762',
+  selectionForeground: '#FFFFFF',
+  black: '#1C3B54',
   red: '#FFB4AB',
-  green: '#7CD9A8',
-  yellow: '#FFB870',
-  blue: '#7DD3FC',
-  magenta: '#C4B5FD',
-  cyan: '#5EEAD4',
-  white: '#E6EFEA',
-  brightBlack: '#748A80',
-  brightRed: '#FF897D',
-  brightGreen: '#A5E8C4',
-  brightYellow: '#FE932C',
-  brightBlue: '#93C5FD',
-  brightMagenta: '#DDD6FE',
-  brightCyan: '#99F6E4',
+  green: '#7BDC93',
+  yellow: '#FFD54A',
+  blue: '#8FD0FF',
+  magenta: '#C4A5FF',
+  cyan: '#5EE0C1',
+  white: '#EAF4FC',
+  brightBlack: '#7D9CB5',
+  brightRed: '#FF9D6E',
+  brightGreen: '#A8EBB8',
+  brightYellow: '#FFC93F',
+  brightBlue: '#B9E3FF',
+  brightMagenta: '#DCCBFF',
+  brightCyan: '#9AF0DB',
   brightWhite: '#FFFFFF',
 };
 
 const LIGHT_THEME: ITheme = {
-  background: '#F8FBFA',
-  foreground: '#111815',
-  cursor: '#005737',
-  cursorAccent: '#F8FBFA',
-  selectionBackground: '#DCF0E6',
-  selectionForeground: '#111815',
-  black: '#111815',
-  red: '#BA1A1A',
-  green: '#005737',
-  yellow: '#C25E08',
-  blue: '#1D4ED8',
-  magenta: '#6D28D9',
-  cyan: '#0F766E',
-  white: '#64756E',
-  brightBlack: '#64756E',
-  brightRed: '#93000A',
-  brightGreen: '#145E40',
-  brightYellow: '#D97707',
-  brightBlue: '#2563EB',
-  brightMagenta: '#7C3AED',
-  brightCyan: '#0D9488',
-  brightWhite: '#111815',
+  background: '#F7FCFF',
+  foreground: '#10283B',
+  cursor: '#10283B',
+  cursorAccent: '#F7FCFF',
+  selectionBackground: '#FFD54A',
+  selectionForeground: '#10283B',
+  black: '#10283B',
+  red: '#B3261E',
+  green: '#23784A',
+  yellow: '#9A6400',
+  blue: '#1A62B5',
+  magenta: '#6B3FC0',
+  cyan: '#0E7A63',
+  white: '#557590',
+  brightBlack: '#557590',
+  brightRed: '#7A0A0A',
+  brightGreen: '#17633F',
+  brightYellow: '#A8461A',
+  brightBlue: '#1C4A78',
+  brightMagenta: '#7046C8',
+  brightCyan: '#0E8A6E',
+  brightWhite: '#10283B',
 };
 
 const MAX_RAW_TRANSCRIPT_CHARS = 128 * 1024;
@@ -136,7 +136,7 @@ export async function mountGhosttyTerminal(container: HTMLElement): Promise<Ghos
     container.style.backgroundColor = theme.background ?? '';
 
     const nextTerm = new Terminal({
-      fontFamily: '"Space Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+      fontFamily: '"Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
       fontSize: 13,
       cursorBlink: false,
       cursorStyle: 'bar',
@@ -171,7 +171,7 @@ export async function mountGhosttyTerminal(container: HTMLElement): Promise<Ghos
 
   createTerminalInstance();
 
-  // Re-measure once Space Mono finishes loading
+  // Re-measure once Fira Code finishes loading
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     document.fonts.ready.then(() => scheduleFit()).catch(() => {});
   }
