@@ -1,6 +1,5 @@
 // Shared browser- and Node-compatible Dew language service Wasm metadata helpers.
-// Consumed by both the VS Code LSP server (`editors/vscode/server/lsp.mjs`) and the
-// browser Monaco playground (`website/src/lib/playground/{monaco-dew,wasm-compiler}.ts`).
+// Consumed by the VS Code LSP server (`editors/vscode/server/lsp.mjs`).
 // All syntax, diagnostic, builtin, hover, signature, and quickfix metadata is served
 // directly from `dew-language.wasm` (`tooling/analysis/metadata.dew`).
 
