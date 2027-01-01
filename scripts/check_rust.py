@@ -3,6 +3,7 @@
 and 6-language `#repr(rust)` compile-time interop across 4 targets."""
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -250,6 +251,151 @@ def verify_rust_unit_tests(compiler: str, dewlink: str, tmp: Path):
         raise RuntimeError("wasmtime is required for wasm32-wasi execution")
     run([wasmtime, str(wasm_linked)], timeout=15)
     print("  [ok] rust_unit_tests (--test #[test] + #[cfg(test)]): x86_64 (run) + wasm32-wasi (run)")
+
+
+def verify_rust_test_result(dew_cli: str, compiler: str, dewlink: str, tmp: Path):
+    """Verify Rust `#[test]` functions returning `Result<(), E>` across narrow (`i32`, `()`)
+    and wide/sret (`&'static str`, `String`, struct) error shapes in both `dew test --json`
+    and `dewdrop --test` synthesized `main()`."""
+    env = os.environ.copy()
+    env["DEW_ROOT"] = str(ROOT)
+    env["DEW_COMPILER"] = compiler
+    wasmtime = shutil.which("wasmtime")
+    if not wasmtime:
+        raise RuntimeError("wasmtime is required for wasm32-wasi execution")
+
+    ok_inputs = ["stdlib/rust_rt.dew", "fixtures/rust/rust_test_result_ok.rs"]
+    err_inputs = ["stdlib/rust_rt.dew", "fixtures/rust/rust_test_result_err.rs"]
+
+    # 1. `dew test --json` on all-passing Result tests (x86_64 + wasm32-wasi)
+    for label, extra_flags in (("x86_64", []), ("wasm32-wasi", ["--target", "wasm32-wasi"])):
+        r_ok = subprocess.run(
+            [dew_cli, "test", "--compiler", compiler, "--json", *extra_flags, *ok_inputs],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r_ok.returncode != 0:
+            raise RuntimeError(
+                f"rust_test_result_ok ({label}) expected exit 0, got {r_ok.returncode}:\n"
+                f"stdout:\n{r_ok.stdout}\nstderr:\n{r_ok.stderr}"
+            )
+        doc_ok = json.loads(r_ok.stdout)
+        if doc_ok.get("passed") != 7 or doc_ok.get("failed") != 0:
+            raise RuntimeError(f"rust_test_result_ok ({label}) unexpected summary: {doc_ok}")
+        for item in doc_ok.get("tests", []):
+            if not item.get("passed") or item.get("exit_code") != 0:
+                raise RuntimeError(f"rust_test_result_ok ({label}) test failed: {item}")
+
+        # 2. `dew test --json` on mixed Ok/Err Result tests (x86_64 + wasm32-wasi)
+        r_err = subprocess.run(
+            [dew_cli, "test", "--compiler", compiler, "--json", *extra_flags, *err_inputs],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r_err.returncode != 1:
+            raise RuntimeError(
+                f"rust_test_result_err ({label}) expected exit 1, got {r_err.returncode}:\n"
+                f"stdout:\n{r_err.stdout}\nstderr:\n{r_err.stderr}"
+            )
+        doc_err = json.loads(r_err.stdout)
+        if doc_err.get("passed") != 4 or doc_err.get("failed") != 5:
+            raise RuntimeError(f"rust_test_result_err ({label}) unexpected summary: {doc_err}")
+        by_name = {t["name"]: t for t in doc_err.get("tests", [])}
+        for name in ("plain", "good_i32", "good_str", "good_string"):
+            entry = by_name.get(name)
+            if not entry or entry.get("passed") is not True or entry.get("exit_code") != 0:
+                raise RuntimeError(f"rust_test_result_err ({label}) expected `{name}` pass (exit 0), got {entry}")
+        for name in ("bad_i32", "bad_str", "bad_string", "bad_struct", "bad_try_str"):
+            entry = by_name.get(name)
+            if not entry or entry.get("passed") is not False or entry.get("exit_code") != 70:
+                raise RuntimeError(f"rust_test_result_err ({label}) expected `{name}` fail (exit 70), got {entry}")
+
+    # 3. Synthesized `--test` main(): ok fixture exits 0, err fixture traps (x86_64 exit 70 + wasm32-wasi trap),
+    #    plus --verify-ir across all 4 targets
+    ok_obj = tmp / "rust_test_result_ok.o"
+    ok_exe = tmp / "rust_test_result_ok"
+    with open(ok_obj, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--test", "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", *ok_inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"rust_test_result_ok --test x86_64 compile failed: {res.stderr.decode(errors='replace')}")
+    run([dewlink, "--target", "x86_64", "--os", "linux", "--compiler", compiler, str(ok_obj), "-o", str(ok_exe)], env=env)
+    run([str(ok_exe)], timeout=15)
+
+    err_obj = tmp / "rust_test_result_err.o"
+    err_exe = tmp / "rust_test_result_err"
+    with open(err_obj, "wb") as f:
+        res = subprocess.run(
+            [compiler, "--test", "--verify-ir", "--opt=release", "--target", "x86_64", "--os", "linux", *err_inputs],
+            cwd=ROOT,
+            stdout=f,
+            stderr=subprocess.PIPE,
+            timeout=45,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"rust_test_result_err --test x86_64 compile failed: {res.stderr.decode(errors='replace')}")
+    run([dewlink, "--target", "x86_64", "--os", "linux", "--compiler", compiler, str(err_obj), "-o", str(err_exe)], env=env)
+    r_synth_err = subprocess.run([str(err_exe)], cwd=ROOT, capture_output=True, timeout=15)
+    if r_synth_err.returncode != 70:
+        raise RuntimeError(f"rust_test_result_err --test main expected exit 70, got {r_synth_err.returncode}")
+
+    for tag, inputs, want_ok in (("ok", ok_inputs, True), ("err", err_inputs, False)):
+        wasm_raw = tmp / f"rust_test_result_{tag}_raw.wasm"
+        wasm_linked = tmp / f"rust_test_result_{tag}_linked.wasm"
+        with open(wasm_raw, "wb") as f:
+            res_w = subprocess.run(
+                [compiler, "--test", "--verify-ir", "--opt=release", "--target", "wasm32-wasi", *inputs],
+                cwd=ROOT,
+                stdout=f,
+                stderr=subprocess.PIPE,
+                timeout=45,
+            )
+        if res_w.returncode != 0:
+            raise RuntimeError(f"rust_test_result_{tag} --test wasm compile failed: {res_w.stderr.decode(errors='replace')}")
+        run(
+            [
+                str(ROOT / "scripts" / "dew-python"),
+                str(ROOT / "scripts" / "link_wasm.py"),
+                "--runtime-dew",
+                compiler,
+                str(wasm_raw),
+                str(wasm_linked),
+            ]
+        )
+        r_wasm = subprocess.run([wasmtime, str(wasm_linked)], cwd=ROOT, capture_output=True, timeout=15)
+        if want_ok and r_wasm.returncode != 0:
+            raise RuntimeError(f"rust_test_result_{tag} --test wasm expected exit 0, got {r_wasm.returncode}")
+        if not want_ok and r_wasm.returncode == 0:
+            raise RuntimeError(f"rust_test_result_{tag} --test wasm unexpectedly succeeded (exit 0)")
+
+    for arch in ("aarch64", "riscv64"):
+        cross_obj = tmp / f"rust_test_result_err_{arch}.o"
+        with open(cross_obj, "wb") as f:
+            res = subprocess.run(
+                [compiler, "--test", "--verify-ir", "--opt=release", "--target", arch, "--os", "linux", *err_inputs],
+                cwd=ROOT,
+                stdout=f,
+                stderr=subprocess.PIPE,
+                timeout=45,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(f"rust_test_result_err --test {arch} compile failed: {res.stderr.decode(errors='replace')}")
+
+    print(
+        "  [ok] rust_test_result (Result<(), i32|()|&str|String|struct> Ok/Err + ?): "
+        "dew test --json (x86_64 + wasm32-wasi) + --test main + aarch64/riscv64 --verify-ir"
+    )
 
 
 def verify_cargo_6lang_interop(dew_cli: str, compiler: str, tmp: Path):
@@ -735,6 +881,7 @@ def main() -> int:
         verify_rust_issue_276_env_and_debug(args.compiler, args.dewlink, tmp)
         verify_rust_aarch64_neon_and_regressions(args.compiler, args.dewlink, tmp)
         verify_rust_unit_tests(args.compiler, args.dewlink, tmp)
+        verify_rust_test_result(args.dew, args.compiler, args.dewlink, tmp)
         verify_cargo_6lang_interop(args.dew, args.compiler, tmp)
         verify_proc_macro_6lang_interop(args.dew, args.compiler, tmp)
         verify_cargo_build_rs_workspace(args.dew, args.compiler, tmp)
