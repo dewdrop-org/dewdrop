@@ -15301,7 +15301,69 @@ def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, t
             if t_rel.read_bytes() != t_dbg.read_bytes():
                 raise RuntimeError(f"#zeroed --opt=release --debug-info=full .text parity failed on {tgt}")
 
-    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold)")
+    # 7. DewOS follow-up: `dew compile --os=none --profile=kernel` with builtin `u64_mul_hi` (no numbers.dew auto-import),
+    #    and SIMD `raw_read_unaligned`/`raw_write_unaligned` for 128-bit (`U32x4`) and 256-bit (`U32x8`).
+    p_kmul = reg_dir / "b4_kern_mulhi.dew"
+    p_kmul.write_text("freestanding;\npub fn kmul(a: U64, b: U64) -> U64 { u64_mul_hi(a, b) }\n", encoding="utf-8")
+    o_kmul = reg_dir / "b4_kern_mulhi.o"
+    run([str(dew_cli), "compile", "--target=x86_64", "--os=none", "--profile=kernel", "--opt=release", str(p_kmul), "-o", str(o_kmul)])
+    if not o_kmul.exists() or o_kmul.stat().st_size == 0:
+        raise RuntimeError("dew compile --os=none --profile=kernel with u64_mul_hi produced empty output")
+
+    p_vraw = reg_dir / "b4_vec_raw.dew"
+    p_vraw.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "export fn xor16(dst: USize, src: USize, key: USize) -> Unit {\n"
+        "    unsafe {\n"
+        "        let a = raw_read_unaligned::<U32x4>(src);\n"
+        "        let b = raw_read_unaligned::<U32x4>(key);\n"
+        "        raw_write_unaligned::<U32x4>(dst, simd_xor(a, b));\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for cpu, want_op in [("x86-64-v3", "vmovdqu"), ("x86-64-v1", "movdqu")]:
+        o_vr = reg_dir / f"b4_vec_raw_{cpu}.o"
+        r_vr = subprocess.run(
+            [str(compiler), "--target=x86_64", "--os=linux", f"--cpu={cpu}", "--opt=release", "--verify-ir", "--verify-clobber", str(p_vraw)],
+            capture_output=True,
+        )
+        if r_vr.returncode != 0:
+            raise RuntimeError(f"vector raw_read_unaligned failed for {cpu}: {r_vr.stderr.decode('utf-8', 'replace')}")
+        o_vr.write_bytes(r_vr.stdout)
+        if objdump and want_op not in run([objdump, "-d", str(o_vr)]).stdout:
+            raise RuntimeError(f"Expected {want_op} in xor16 under {cpu}")
+    p_vraw256 = reg_dir / "b4_vec_raw256.dew"
+    p_vraw256.write_text(
+        "freestanding;\n"
+        "export fn xor32(dst: USize, src: USize, key: USize) -> Unit {\n"
+        "    unsafe {\n"
+        "        let a = raw_read_unaligned::<U32x8>(src);\n"
+        "        let b = raw_read_unaligned::<U32x8>(key);\n"
+        "        raw_write_unaligned::<U32x8>(dst, simd_xor(a, b));\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_vr256 = reg_dir / "b4_vec_raw256.o"
+    r_vr256 = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--verify-ir", "--verify-clobber", str(p_vraw256)],
+        capture_output=True,
+    )
+    if r_vr256.returncode != 0:
+        raise RuntimeError(f"256-bit vector raw_read_unaligned failed: {r_vr256.stderr.decode('utf-8', 'replace')}")
+    o_vr256.write_bytes(r_vr256.stdout)
+    if objdump:
+        d256 = run([objdump, "-d", str(o_vr256)]).stdout
+        if "vmovdqu" not in d256 or "%ymm" not in d256:
+            raise RuntimeError(f"Expected 256-bit vmovdqu %ymm in xor32:\n{d256}")
+    if run([str(compiler), "--target=x86_64", "--cpu=x86-64-v1", str(p_vraw256)], check=False).returncode == 0:
+        raise RuntimeError("Expected 256-bit raw_read_unaligned::<U32x8> to be rejected on x86-64-v1")
+    if run([str(compiler), "--target=x86_64", "--no-simd", str(p_vraw)], check=False).returncode == 0:
+        raise RuntimeError("Expected 128-bit raw_read_unaligned::<U32x4> to be rejected under --no-simd")
+
+    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold + vec raw mem)")
 
 
 def main() -> int:
