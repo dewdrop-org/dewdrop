@@ -165,6 +165,15 @@ def main() -> int:
         assert len(re.findall(r"\bmulxq\b", fn_body)) == 4, f"expected 4 fused mulxq in dw_fused_mul_acc_ct:\n{fn_body}"
         assert not re.search(r"\bimul", fn_body), f"unexpected redundant imul in dw_fused_mul_acc_ct:\n{fn_body}"
         assert len(re.findall(r"\badcq\b", fn_body)) == 3, f"expected 3 fused adcq in dw_fused_mul_acc_ct:\n{fn_body}"
+        m_sq = re.search(r"<dw_fused_fe_sq_chain_ct>:(.*?)(?:\n\n|\Z)", x86_dis, re.S)
+        assert m_sq is not None, "x86_64-v3 missing dw_fused_fe_sq_chain_ct"
+        sq_body = m_sq.group(1)
+        assert len(re.findall(r"\bmulxq\b", sq_body)) == 3, f"expected 3 fused mulxq in dw_fused_fe_sq_chain_ct:\n{sq_body}"
+        assert len(re.findall(r"\badcq\b", sq_body)) == 3, f"expected 3 fused adcq in dw_fused_fe_sq_chain_ct:\n{sq_body}"
+        assert not re.search(r"\bsetb\b", sq_body), f"unexpected unfused setb in dw_fused_fe_sq_chain_ct:\n{sq_body}"
+        m_bs = re.search(r"<dw_builtin_bswap_ct>:(.*?)(?:\n\n|\Z)", x86_dis, re.S)
+        assert m_bs is not None, "x86_64-v3 missing dw_builtin_bswap_ct"
+        assert "bswapq" in m_bs.group(1) and "bswapl" in m_bs.group(1), f"dw_builtin_bswap_ct missing bswapq/bswapl:\n{m_bs.group(1)}"
         x86_nov3_dis = run([args.objdump, "-d", str(x86_nov3_obj)]).stdout.decode("utf-8")
         for mn in ("mulq", "imulq", "adcq"):
             assert re.search(rf"\b{mn}", x86_nov3_dis), f"x86_64 --no-simd missing `{mn}`"

@@ -15363,7 +15363,115 @@ def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, t
     if run([str(compiler), "--target=x86_64", "--no-simd", str(p_vraw)], check=False).returncode == 0:
         raise RuntimeError("Expected 128-bit raw_read_unaligned::<U32x4> to be rejected under --no-simd")
 
-    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold + vec raw mem)")
+    # 8. Checkpoint 2: U32x8 simd_u32x8 / simd_shuffle (vpshufd, vpblendd, vpermd) / simd_rotl (vpshufb %ymm) + u64_bswap / u32_bswap
+    p_cp2 = reg_dir / "b5_u32x8_bswap.dew"
+    p_cp2.write_text(
+        "#constant_time\n"
+        "export fn chacha_qr8(a0: U32x8, b0: U32x8, c0: U32x8, d0: U32x8) -> U32x8 {\n"
+        "    var a = a0; var b = b0; var c = c0; var d = d0;\n"
+        "    a = simd_add(a, b); d = simd_rotl(simd_xor(d, a), 16);\n"
+        "    c = simd_add(c, d); b = simd_rotl(simd_xor(b, c), 12);\n"
+        "    a = simd_add(a, b); d = simd_rotl(simd_xor(d, a), 8);\n"
+        "    c = simd_add(c, d); b = simd_rotl(simd_xor(b, c), 7);\n"
+        "    b = simd_shuffle(b, b, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "    c = simd_shuffle(c, c, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "    d = simd_shuffle(d, d, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "    simd_xor(simd_xor(a, b), simd_xor(c, d))\n"
+        "}\n"
+        "#constant_time\n"
+        "export fn shuf8_all(a: U32x8, b: U32x8) -> U32x8 {\n"
+        "    let p1 = simd_shuffle(a, a, 7, 6, 5, 4, 3, 2, 1, 0);\n"
+        "    let p2 = simd_shuffle(p1, b, 0, 9, 2, 11, 4, 13, 6, 15);\n"
+        "    simd_shuffle(p2, b, 7, 15, 0, 8, 5, 13, 2, 10)\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let v0 = simd_u32x8(1u32, 2u32, 3u32, 4u32, 10u32, 20u32, 30u32, 40u32);\n"
+        "    let v1 = simd_u32x8(5u32, 6u32, 7u32, 8u32, 50u32, 60u32, 70u32, 80u32);\n"
+        "    let s1 = simd_shuffle(v0, v0, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "    assert(simd_extract(s1, 0) == 2u32 && simd_extract(s1, 3) == 1u32 && simd_extract(s1, 4) == 20u32 && simd_extract(s1, 7) == 10u32);\n"
+        "    let rev = simd_shuffle(v0, v0, 7, 6, 5, 4, 3, 2, 1, 0);\n"
+        "    assert(simd_extract(rev, 0) == 40u32 && simd_extract(rev, 7) == 1u32);\n"
+        "    let bl = simd_shuffle(v0, v1, 0, 9, 2, 11, 4, 13, 6, 15);\n"
+        "    assert(simd_extract(bl, 0) == 1u32 && simd_extract(bl, 1) == 6u32 && simd_extract(bl, 5) == 60u32);\n"
+        "    let mx = simd_shuffle(v0, v1, 7, 15, 0, 8, 5, 13, 2, 10);\n"
+        "    assert(simd_extract(mx, 0) == 40u32 && simd_extract(mx, 1) == 80u32 && simd_extract(mx, 2) == 1u32 && simd_extract(mx, 3) == 5u32);\n"
+        "    assert(simd_extract(mx, 4) == 20u32 && simd_extract(mx, 5) == 60u32 && simd_extract(mx, 6) == 3u32 && simd_extract(mx, 7) == 7u32);\n"
+        "    let r16 = simd_rotl(simd_u32x8(0x1234_5678u32, 0u32, 0u32, 0u32, 0xDEAD_BEEFu32, 0u32, 0u32, 0u32), 16);\n"
+        "    assert(simd_extract(r16, 0) == 0x5678_1234u32 && simd_extract(r16, 4) == 0xBEEF_DEADu32);\n"
+        "    let r8 = simd_rotl(simd_u32x8(0x1234_5678u32, 0u32, 0u32, 0u32, 0xDEAD_BEEFu32, 0u32, 0u32, 0u32), 8);\n"
+        "    assert(simd_extract(r8, 0) == 0x3456_7812u32 && simd_extract(r8, 4) == 0xADBE_EFDEu32);\n"
+        "    let _ = chacha_qr8(v0, v1, rev, mx);\n"
+        "    let _ = shuf8_all(v0, v1);\n"
+        "    assert(u64_bswap(black_box(0x0102_0304_0506_0708u64)) == 0x0807_0605_0403_0201u64);\n"
+        "    assert(u32_bswap(black_box(0x1234_5678u32)) == 0x7856_3412u32);\n"
+        "    0u32\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_cp2 = reg_dir / "b5_u32x8_bswap.o"
+    r_cp2 = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--verify-ir", "--verify-clobber", str(p_cp2)],
+        capture_output=True,
+    )
+    if r_cp2.returncode != 0:
+        raise RuntimeError(f"Checkpoint 2 compile failed: {r_cp2.stderr.decode('utf-8', 'replace')}")
+    o_cp2.write_bytes(r_cp2.stdout)
+    if objdump:
+        d_cp2 = run([objdump, "-d", str(o_cp2)]).stdout
+        qr_sec = d_cp2.split("<dw_chacha_qr8>:")[1].split("\n\n")[0]
+        for tok in ("vpshufb", "vpshufd", "%ymm"):
+            if tok not in qr_sec:
+                raise RuntimeError(f"Expected {tok!r} in dw_chacha_qr8:\n{qr_sec}")
+        sh_sec = d_cp2.split("<dw_shuf8_all>:")[1].split("\n\n")[0]
+        for tok in ("vpermd", "vpblendd"):
+            if tok not in sh_sec:
+                raise RuntimeError(f"Expected {tok!r} in dw_shuf8_all:\n{sh_sec}")
+    if "avx2" in cpu_flags:
+        exe_cp2 = reg_dir / "b5_u32x8_bswap"
+        run([str(dew_cli), "build", "--opt=release", "--cpu=x86-64-v3", str(p_cp2), "-o", str(exe_cp2)])
+        run([str(exe_cp2)])
+    if run([str(compiler), "--target=x86_64", "--cpu=x86-64-v1", str(p_cp2)], check=False).returncode == 0:
+        raise RuntimeError("Expected simd_u32x8 / U32x8 simd_shuffle to be rejected on x86-64-v1")
+
+    p_kbswap = reg_dir / "b5_kern_bswap.dew"
+    p_kbswap.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "export fn kbswap(x: U64, y: U32) -> U64 { u64_bswap(x) ^ u32_pair(u32_bswap(y), 0u32) }\n",
+        encoding="utf-8",
+    )
+    o_kbswap = reg_dir / "b5_kern_bswap.o"
+    run([str(dew_cli), "compile", "--target=x86_64", "--os=none", "--profile=kernel", "--opt=release", str(p_kbswap), "-o", str(o_kbswap)])
+    if objdump:
+        d_kb = run([objdump, "-d", str(o_kbswap)]).stdout
+        if "bswapq" not in d_kb or "bswapl" not in d_kb:
+            raise RuntimeError(f"Expected bswapq and bswapl in kernel_bswap:\n{d_kb}")
+
+    p_pbswap = reg_dir / "b5_prove_bswap.dew"
+    p_pbswap.write_text(
+        "#constant_time\n"
+        "pub fn prove_bswap(x: U64, y: U32) -> Bool {\n"
+        "    prove u64_bswap(u64_bswap(x)) == x;\n"
+        "    prove u32_bswap(u32_bswap(y)) == y;\n"
+        "    prove u64_bswap(0x0102_0304_0506_0708u64) == 0x0807_0605_0403_0201u64;\n"
+        "    prove u32_bswap(0x1234_5678u32) == 0x7856_3412u32;\n"
+        "    true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run([str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", str(p_pbswap)])
+    p_pbswap_neg = reg_dir / "b5_prove_bswap_neg.dew"
+    for neg_i, neg_src in enumerate([
+        "pub fn bad(x: U64) -> Bool { prove u64_bswap(x) == x; true }\n",
+        "pub fn bad_ne(x: U64) -> Bool { requires(x == 0u64) prove u64_bswap(x) != 0u64; true }\n",
+        "pub fn bad_eq(x: U64) -> Bool { requires(x == 0x80u64) prove u64_bswap(x) == 0u64; true }\n",
+        "pub fn bad_lts(x: U32) -> Bool { requires(x == 0u32) prove signed_less(u32_bswap(x), 0u32); true }\n",
+    ]):
+        p_pbswap_neg.write_text(neg_src, encoding="utf-8")
+        if run([str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", str(p_pbswap_neg)], check=False).returncode == 0:
+            raise RuntimeError(f"Expected invalid bswap proof #{neg_i} to fail closed under --prove-strict: {neg_src.strip()}")
+
+    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold + vec raw mem + U32x8 shuffle/rotl + bswap)")
 
 
 def main() -> int:
