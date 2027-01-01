@@ -30,13 +30,14 @@ Every benchmark suite uses the exact source list from [`benchmarks/run_benchmark
 ```sh
 BASE="stdlib/time.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew benchmarks/dew/bench_common.dew"
 
-# Summary (parallel, default worker count) and detail (single-threaded) runs:
-/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew -Dtarget=x86_64 -Dos=linux --time-passes        $BASE <suite_stdlib...> benchmarks/dew/<suite>.dew > /dev/null
-/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew -Dtarget=x86_64 -Dos=linux --time-passes=detail $BASE <suite_stdlib...> benchmarks/dew/<suite>.dew > /dev/null
+# Summary (parallel, default worker count) and detail (single-threaded) runs
+# (updated from historical `-Dtarget=... -Dos=...` flags used at `f2e356c1`):
+/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew --target x86_64 --os linux --time-passes        $BASE <suite_stdlib...> benchmarks/dew/<suite>.dew > /dev/null
+/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew --target x86_64 --os linux --time-passes=detail $BASE <suite_stdlib...> benchmarks/dew/<suite>.dew > /dev/null
 
-# Full self-hosted compiler (61 source files in self_host/sources.txt):
-/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew -Dtarget=x86_64 -Dos=linux --time-passes        $(sed 's|^|self_host/|' self_host/sources.txt) > /dev/null
-/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew -Dtarget=x86_64 -Dos=linux --time-passes=detail $(sed 's|^|self_host/|' self_host/sources.txt) > /dev/null
+# Full self-hosted compiler (`self_host/sources.txt`):
+/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew --target x86_64 --os linux --time-passes        $(sed 's|^|self_host/|' self_host/sources.txt) > /dev/null
+/usr/bin/time -f "MAXRSS_KB=%M" ./build/dewdrop-dew --target x86_64 --os linux --time-passes=detail $(sed 's|^|self_host/|' self_host/sources.txt) > /dev/null
 ```
 
 ---

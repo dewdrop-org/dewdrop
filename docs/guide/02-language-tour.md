@@ -329,7 +329,7 @@ Why?
 
 ## 8. Conditional Compilation (`#feature`)
 
-Use `#feature(...)` to conditionally include top-level declarations or struct/enum fields based on compile-time `-Dname=value` flags:
+Use `#feature(...)` to conditionally include top-level declarations or struct/enum fields based on compile-time `-Fname=value` feature flags (whereas `-Dname=value` defines typed compile-time `const` bindings):
 
 ```dew
 #feature(mode == "fast")
@@ -348,17 +348,23 @@ struct Config {
 Pass values on the CLI:
 
 ```sh
-./dew -Dmode=fast -Ddebug=on app.dew > app.o
+./dew -Fmode=fast -Fdebug=on app.dew > app.o
 ```
 
-Built-in features and standard compiler `-D` defines:
+Built-in read-only compiler features:
 - `target` — e.g., `"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, `"wasm32-js"`, or their `"-fp16"` variants.
 - `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, `"js"`, `"none"`, or `"unknown"`.
-- `runtime` — set automatically by `dew test` (`"native"`, `"wasmtime"`, or `"slipstream"`).
 - `profile` — `"checked"` (default), `"compact"` (64 scratch slots / 64 recursion depth), `"large"` (1024 specializations / scratch slots / recursion depth), or `"kernel"` (bare-metal freestanding + `--no-simd`). Individual caps can also be tuned via `--max-specializations=N`, `--max-scratch-slots=N`, and `--max-recursion-depth=N`.
-- `rvv`, `zba`, `zbb` — on `riscv64`, Zba and Zbb bitmanip extensions are enabled by default (`--no-zba` / `--no-zbb` to disable for pure RV64GC); pass `--rvv` to opt into VLEN-agnostic RVV 1.0 auto-vectorization.
+- `per_hart` — string value equal to the `--per-hart <MODE>` argument when supplied (e.g. `"tp"`, `"sscratch"`, `"gs"`, `"fs"`, `"tpidr_el0"`, `"tpidr_el1"`, `"hook"`, or `"none"`; unset otherwise, so query with `per_hart == "tp"`).
+- `custom_caps` — string `"true"` whenever the resolved `max_scratch_slots != 256` or `max_recursion_depth != 256` (including under `--profile compact` and `--profile large`), otherwise `"false"` (query with `custom_caps == "true"`).
 
-Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
+Additional compiler- and runner-set `#feature(...)` flags:
+- `no_simd` — set automatically to `true` under `--no-simd` or `--profile kernel`.
+- `runtime` — passed automatically via `-Fruntime=<runner>` by `dew test` (`"native"`, `"wasmtime"`, `"slipstream"`, or `"qemu-<arch>"`).
+
+*(Target ISA extensions on `riscv64` are controlled via CLI flags `--rvv`, `--no-zba`, and `--no-zbb` rather than `#feature(...)` keys.)*
+
+Expressions support bare boolean flags (such as `#feature(no_simd)`), `!`, `==`, `!=`, signed integer comparisons (`<`, `<=`, `>`, `>=`), `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
 
 ---
 
