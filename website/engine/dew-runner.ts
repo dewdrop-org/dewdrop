@@ -49,13 +49,9 @@ interface ViewRecord {
 
 export interface ExecutionResult {
   exitCode: number;
-  returnValue: number | bigint | null;
-  stdoutLines: string[];
   stdoutText: string;
   stderrText: string;
   trapMessage: string | null;
-  elapsedMs: number;
-  peakScratchSlots: number;
 }
 
 const MAX_SCRATCH_SLOTS = 256;
@@ -76,11 +72,9 @@ const NUMERIC_TRAP_REASONS: Record<number, string> = {
 };
 
 export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionResult> {
-  const startMs = performance.now();
   const slots: ScratchSlot[] = [];
   const arenaSlots: ScratchSlot[] = [];
   let scratchTop = 0;
-  let peakScratchSlots = 0;
   let recurDepth = 0;
   let callPermits = 0;
   let nextHandle = 1n;
@@ -98,7 +92,6 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       throw new DewRuntimeTrap(`scratch region exhausted (${MAX_SCRATCH_SLOTS}-slot limit)`);
     }
     const id = scratchTop++;
-    if (scratchTop > peakScratchSlots) peakScratchSlots = scratchTop;
     const prev = slots[id];
     const gen = prev ? prev.gen + 1 : 1;
     slots[id] = {
@@ -656,8 +649,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
   function finalizeStreams() {
     const stdoutText = textDec.decode(new Uint8Array(stdoutBytes));
     const stderrText = textDec.decode(new Uint8Array(stderrBytes));
-    const stdoutLines = stdoutText.length === 0 ? [] : stdoutText.replace(/\r?\n$/, '').split(/\r?\n/);
-    return { stdoutText, stderrText, stdoutLines };
+    return { stdoutText, stderrText };
   }
 
   const mod = await WebAssembly.compile(wasmBytes as BufferSource);
@@ -669,57 +661,39 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
 
   try {
     const ret = entry();
-    const { stdoutText, stderrText, stdoutLines } = finalizeStreams();
-    const elapsedMs = performance.now() - startMs;
+    const { stdoutText, stderrText } = finalizeStreams();
     const numericExit =
       typeof ret === 'number' ? ret | 0 : typeof ret === 'bigint' ? Number(BigInt.asIntN(32, ret)) : 0;
     return {
       exitCode: numericExit,
-      returnValue: ret === undefined ? null : ret,
-      stdoutLines,
       stdoutText,
       stderrText,
       trapMessage: null,
-      elapsedMs,
-      peakScratchSlots,
     };
   } catch (err) {
-    const { stdoutText, stderrText, stdoutLines } = finalizeStreams();
-    const elapsedMs = performance.now() - startMs;
+    const { stdoutText, stderrText } = finalizeStreams();
     if (err instanceof DewProcessExit) {
       return {
         exitCode: err.exitCode,
-        returnValue: err.exitCode,
-        stdoutLines,
         stdoutText,
         stderrText,
         trapMessage: null,
-        elapsedMs,
-        peakScratchSlots,
       };
     }
     if (err instanceof DewRuntimeTrap) {
       return {
         exitCode: 70,
-        returnValue: null,
-        stdoutLines,
         stdoutText,
         stderrText,
         trapMessage: err.reason,
-        elapsedMs,
-        peakScratchSlots,
       };
     }
     if (err instanceof WebAssembly.RuntimeError) {
       return {
         exitCode: 70,
-        returnValue: null,
-        stdoutLines,
         stdoutText,
         stderrText,
         trapMessage: `wasm trap: ${err.message}`,
-        elapsedMs,
-        peakScratchSlots,
       };
     }
     throw err;

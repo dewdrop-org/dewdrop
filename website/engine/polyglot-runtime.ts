@@ -14,47 +14,7 @@ import { buildPlaygroundPrelude } from './prelude';
 import { preprocessCSource, type LineOrigin } from './c-preprocessor';
 import type { CompilerDiagnostic } from './wasm-compiler';
 
-export type PlaygroundLanguage = 'dew' | 'c' | 'rust' | 'zig' | 'lean' | 'k1';
-
-export interface LanguageInfo {
-  id: PlaygroundLanguage;
-  label: string;
-  shortLabel: string;
-  monacoId: string;
-  badgeColor: string;
-  colorClass: string;
-  compilable: boolean;
-}
-
-export function detectFileLanguage(filename: string): LanguageInfo {
-  const lower = filename.toLowerCase();
-  if (lower.endsWith('.dew') || lower.endsWith('.dw')) {
-    return { id: 'dew', label: 'Dew', shortLabel: 'DEW', monacoId: 'dew', badgeColor: '#1A62B5', colorClass: 'lang-dew', compilable: true };
-  }
-  if (lower.endsWith('.rs')) {
-    return { id: 'rust', label: 'Rust', shortLabel: 'RS', monacoId: 'rust', badgeColor: '#C25E08', colorClass: 'lang-rust', compilable: true };
-  }
-  if (lower.endsWith('.c')) {
-    return { id: 'c', label: 'C99', shortLabel: 'C', monacoId: 'c', badgeColor: '#2563EB', colorClass: 'lang-c', compilable: true };
-  }
-  if (lower.endsWith('.h')) {
-    return { id: 'c', label: 'C Header', shortLabel: 'H', monacoId: 'c', badgeColor: '#0284C7', colorClass: 'lang-h', compilable: false };
-  }
-  if (lower.endsWith('.zig')) {
-    return { id: 'zig', label: 'Zig', shortLabel: 'ZIG', monacoId: 'zig', badgeColor: '#D97707', colorClass: 'lang-zig', compilable: true };
-  }
-  if (lower.endsWith('.lean')) {
-    return { id: 'lean', label: 'Lean 4', shortLabel: 'LEAN', monacoId: 'lean', badgeColor: '#7C3AED', colorClass: 'lang-lean', compilable: true };
-  }
-  if (lower.endsWith('.k1')) {
-    return { id: 'k1', label: 'K1', shortLabel: 'K1', monacoId: 'k1', badgeColor: '#0F766E', colorClass: 'lang-k1', compilable: true };
-  }
-  return { id: 'dew', label: 'Text', shortLabel: 'TXT', monacoId: 'plaintext', badgeColor: '#64756E', colorClass: 'lang-txt', compilable: false };
-}
-
-export function isCompilableSource(filename: string): boolean {
-  return detectFileLanguage(filename).compilable;
-}
+const isCompilableSource = (name: string) => /\.(?:dew|dw|rs|c|zig|lean|k1)$/i.test(name);
 
 const textCache = new Map<string, Promise<string>>();
 const jsonCache = new Map<string, Promise<Record<string, string>>>();
@@ -93,23 +53,23 @@ function fetchCachedJson(url: string): Promise<Record<string, string>> {
   return p;
 }
 
-export function loadCHeaders(): Promise<Record<string, string>> {
+function loadCHeaders(): Promise<Record<string, string>> {
   return fetchCachedJson('../wasm/c-headers.json');
 }
 
-export function loadCLibcModules(): Promise<Record<string, string>> {
+function loadCLibcModules(): Promise<Record<string, string>> {
   return fetchCachedJson('../wasm/c-libc.json');
 }
 
-export function loadRustRuntime(): Promise<string> {
+function loadRustRuntime(): Promise<string> {
   return fetchCachedText('../wasm/rust_rt.dew');
 }
 
-export function loadK1Runtime(): Promise<string> {
+function loadK1Runtime(): Promise<string> {
   return fetchCachedText('../wasm/k1_rt.dew');
 }
 
-export function loadZigRuntime(): Promise<string> {
+function loadZigRuntime(): Promise<string> {
   return fetchCachedText('../wasm/zig_rt.dew');
 }
 
@@ -171,8 +131,6 @@ export interface PreparedPolyglotBuild {
   sources: string[];
   cLineMaps: Map<string, LineOrigin[]>;
   preprocessDiagnostics: CompilerDiagnostic[];
-  attachedRuntimes: string[];
-  activeLanguages: LanguageInfo[];
 }
 
 /**
@@ -187,7 +145,6 @@ export async function preparePolyglotBuild(options: {
   const sources: string[] = [];
   const cLineMaps = new Map<string, LineOrigin[]>();
   const preprocessDiagnostics: CompilerDiagnostic[] = [];
-  const attachedRuntimes: string[] = [];
 
   const filenames = Object.keys(workspaceFiles).sort((a, b) => {
     // Keep main.* first for clean entry/disassembly ordering
@@ -205,14 +162,9 @@ export async function preparePolyglotBuild(options: {
   let combinedDew = '';
   const dewFiles: string[] = [];
   let rawCombinedC = '';
-  const langMap = new Map<PlaygroundLanguage, LanguageInfo>();
 
   for (const name of filenames) {
     const src = workspaceFiles[name] ?? '';
-    const info = detectFileLanguage(name);
-    if (info.compilable || name.toLowerCase().endsWith('.h')) {
-      langMap.set(info.id, info);
-    }
     if (name.toLowerCase().endsWith('.c')) {
       hasC = true;
       rawCombinedC += `\n${stripLineAndBlockComments(src)}`;
@@ -327,7 +279,6 @@ export async function preparePolyglotBuild(options: {
       loadRustRuntime().then((code) => {
         compileFiles['__rust_rt.dew'] = code;
         sources.push('__rust_rt.dew');
-        attachedRuntimes.push('rust_rt.dew');
       }),
     );
   }
@@ -337,7 +288,6 @@ export async function preparePolyglotBuild(options: {
       loadK1Runtime().then((code) => {
         compileFiles['__k1_rt.dew'] = code;
         sources.push('__k1_rt.dew');
-        attachedRuntimes.push('k1_rt.dew');
       }),
     );
   }
@@ -347,7 +297,6 @@ export async function preparePolyglotBuild(options: {
       loadZigRuntime().then((code) => {
         compileFiles['__zig_rt.dew'] = code;
         sources.push('__zig_rt.dew');
-        attachedRuntimes.push('zig_rt.dew');
       }),
     );
   }
@@ -420,7 +369,6 @@ export async function preparePolyglotBuild(options: {
               const vname = `__${mod}`;
               compileFiles[vname] = bundle[mod];
               sources.push(vname);
-              attachedRuntimes.push(mod);
             }
           }
         }),
@@ -435,8 +383,6 @@ export async function preparePolyglotBuild(options: {
     sources,
     cLineMaps,
     preprocessDiagnostics,
-    attachedRuntimes,
-    activeLanguages: Array.from(langMap.values()),
   };
 }
 
