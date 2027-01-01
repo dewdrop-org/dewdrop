@@ -63,6 +63,16 @@ INTERNAL_EXTERN_EXPORTS = frozenset({
     "buffer_append_zero_qwords_raw",
 })
 
+# Compiler builtins that may still have compatibility definitions in stdlib
+# but must never cause stdlib auto-import when called.
+BUILTIN_EXPORTS = frozenset({
+    "u64_mul_hi",
+    "u64_add_carry",
+    "u32_add_carry",
+    "ct_select",
+    "speculation_barrier",
+})
+
 _TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S")
 _DECL_MODIFIERS = frozenset({"pub", "local", "opaque", "recursive", "unsafe", "extern", "spec"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static", "lemma", "theorem"})
@@ -254,7 +264,7 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], list[str], se
                             local_decls.add(name)
                         else:
                             decls.add(name)
-                            if is_pub or is_spec or kind in ("type", "struct", "enum", "lemma", "theorem"):
+                            if (is_pub or is_spec or kind in ("type", "struct", "enum", "lemma", "theorem")) and name not in BUILTIN_EXPORTS:
                                 exports.add(name)
                         i = j + step
                         continue
