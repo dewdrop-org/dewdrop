@@ -94,8 +94,27 @@ def extract_tape_index_core() -> str:
     return "\n".join(lines[:end_idx]) + "\n"
 
 
+def _extract_dew_fn(lines: list[str], sig_prefix: str, source_name: str) -> str:
+    """Extract a single top-level Dew function block starting with `sig_prefix`."""
+    start_idx = None
+    for i, line in enumerate(lines):
+        if line.startswith(sig_prefix):
+            start_idx = i
+            break
+    if start_idx is None:
+        raise RuntimeError(f"Could not locate {sig_prefix} in {source_name}")
+    first = lines[start_idx].split("//", 1)[0].rstrip()
+    if "{" in first and first.endswith("}"):
+        return lines[start_idx] + "\n"
+    for j in range(start_idx + 1, len(lines)):
+        if lines[j].split("//", 1)[0].rstrip() == "}":
+            return "\n".join(lines[start_idx : j + 1]) + "\n"
+    raise RuntimeError(f"Could not locate closing brace for {sig_prefix} in {source_name}")
+
+
 def extract_m2r_offset_helpers() -> str:
-    """Extract m2r_is_ptr_ty / m2r_is_offset_node helpers from self_host/20_midend/mem2reg.dew."""
+    """Extract mem2reg alias/offset helpers called by vec_loop_plan.dew from self_host/20_midend/mem2reg.dew."""
+    source_name = "self_host/20_midend/mem2reg.dew"
     src = (SELF_HOST_DIR / "20_midend" / "mem2reg.dew").read_text(encoding="utf-8")
     lines = src.splitlines()
     start_idx = None
@@ -107,8 +126,13 @@ def extract_m2r_offset_helpers() -> str:
             end_idx = i
             break
     if start_idx is None or end_idx is None:
-        raise RuntimeError("Could not locate m2r_is_ptr_ty..m2r_addr_root in self_host/20_midend/mem2reg.dew")
-    return "\n".join(lines[start_idx:end_idx]) + "\n"
+        raise RuntimeError(f"Could not locate m2r_is_ptr_ty..m2r_addr_root in {source_name}")
+    core_slice = "\n".join(lines[start_idx:end_idx]) + "\n"
+    parts = [core_slice]
+    for sig_prefix in ("fn m2r_tbaa_disjoint(", "fn m2r_is_distinct_root_op("):
+        if not any(line.startswith(sig_prefix) for line in lines[start_idx:end_idx]):
+            parts.append(_extract_dew_fn(lines, sig_prefix, source_name))
+    return "\n".join(parts)
 
 
 UNIT_HARNESS = r"""
@@ -987,6 +1011,44 @@ fn test_outer_gemm() -> U32 {
     0u32
 }
 
+fn build_raw_u32_map_tape(t: Words, load_alias: U32, store_alias: U32, indirect_src: Bool) -> U32 {
+    init_tape(t, 0u32);
+    let dst = mk_row(t, OP_PARAM, 0u32, 0u32, 0u32, TY_USIZE64);
+    let src_p = mk_row(t, OP_PARAM, 1u32, 0u32, 0u32, TY_USIZE64);
+    let n = mk_row(t, OP_PARAM, 2u32, 0u32, 0u32, TY_U32);
+    let src = if indirect_src {
+        mk_row(t, OP_MEM_LOAD, src_p, 8u32, 0u32, TY_USIZE64)
+    } else {
+        src_p
+    };
+    let c0 = mk_const(t, 0u64, TY_U32);
+    let c1 = mk_const(t, 1u64, TY_U32);
+    let c2 = mk_const(t, 2u64, TY_U64);
+    let pre = mk_edge(t, 0u32, 0u32, 0u32, 0u32);
+    let hdr = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    t[pre + 2] = hdr; t[pre + 4] = hdr;
+    let i_phi = mk_row(t, OP_PHI, 0u32, hdr, 0u32, TY_U32);
+    t[pre + 3] = mk_move(t, c0, 0u32, i_phi);
+    let cmp = mk_row(t, OP_I32_LT_U, i_phi, n, 0u32, TY_BOOL);
+    let br = mk_branch(t, cmp, 0u32, 0u32);
+    let body = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let i64 = mk_row(t, OP_I64_EXTEND_I32_U, i_phi, 0u32, 0u32, TY_U64);
+    let off = mk_row(t, OP_I64_SHL, i64, c2, 0u32, TY_U64);
+    let saddr = mk_row(t, OP_I64_ADD, src, off, 0u32, TY_USIZE64);
+    let daddr = mk_row(t, OP_I64_ADD, dst, off, 0u32, TY_USIZE64);
+    let lv = mk_row(t, OP_MEM_LOAD, saddr, 4u32 | load_alias, 0u32, TY_U32);
+    let sum = mk_row(t, OP_I32_ADD, lv, c1, 0u32, TY_U32);
+    let st = mk_row(t, OP_MEM_STORE, daddr, sum, 0u32, TY_UNIT);
+    t[st + 4] = 4u32;
+    t[st + 5] = store_alias;
+    let i_next = mk_row(t, OP_I32_ADD, i_phi, c1, 0u32, TY_U32);
+    let lb = mk_edge(t, 0u32, hdr, mk_move(t, i_next, 0u32, i_phi), 0u32);
+    let exit_blk = mk_row(t, OP_BLOCK, 0u32, 0u32, 0u32, TY_VOID);
+    let _ret = mk_row(t, OP_RETURN, c0, 0u32, 0u32, TY_U32);
+    t[hdr + 2] = lb; t[br + 2] = body; t[br + 6] = exit_blk;
+    hdr
+}
+
 // --- Test 12: Review Soundness & Validator Hardening Regression Suite ---
 fn test_review_hardening() -> U32 {
     let avx = target_profile_x86_cfg(true, true, false);
@@ -1295,6 +1357,54 @@ fn test_review_hardening() -> U32 {
         ((vp7[n7_off + VPLAN_NODE_STRIDE + 2] >> 20) & 1u32) != 1u32 { return 1220u32; }
     if vp7[n7_off + 2u32 * VPLAN_NODE_STRIDE] != VEC_PLAN_CMP ||
         ((vp7[n7_off + 2u32 * VPLAN_NODE_STRIDE + 2] >> 12) & 1u32) != 0u32 { return 1221u32; }
+
+    // 12i. Raw-pointer TBAA & restrict distinct-root helpers (`m2r_tbaa_disjoint`, `m2r_is_distinct_root_op`).
+    let tbaa_i32 = MEM_TBAA_I32 << MEM_TBAA_SHIFT;
+    let tbaa_f32 = MEM_TBAA_F32 << MEM_TBAA_SHIFT;
+    if !m2r_tbaa_disjoint(tbaa_i32, tbaa_f32) { return 1222u32; }
+    if m2r_tbaa_disjoint(tbaa_i32, tbaa_i32) { return 1223u32; }
+    if m2r_tbaa_disjoint(0u32, tbaa_i32) || m2r_tbaa_disjoint(tbaa_f32, 0u32) { return 1224u32; }
+    if m2r_tbaa_disjoint(MEM_FLAG_RESTRICT | tbaa_i32, tbaa_i32) { return 1225u32; }
+    if !m2r_is_distinct_root_op(OP_PARAM) || !m2r_is_distinct_root_op(OP_ADDR_STATIC) ||
+        !m2r_is_distinct_root_op(OP_STACK_ALLOCA) { return 1226u32; }
+    if m2r_is_distinct_root_op(OP_MEM_LOAD) || m2r_is_distinct_root_op(OP_RUNTIME_CALL) ||
+        m2r_is_distinct_root_op(OP_PHI) { return 1227u32; }
+
+    // Same TBAA tag without restrict -> NEEDS_ALIAS_CHECK must stay set.
+    let tr_same: Array<U32> = [];
+    let hdr_same = build_raw_u32_map_tape(&tr_same, tbaa_i32, tbaa_i32, false);
+    let vpr_same: Array<U32> = [];
+    if run_plan(&tr_same, avx, &vpr_same) != 1u32 { return 1228u32; }
+    if (vpr_same[vplan_find_leg(&vpr_same, hdr_same) + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 {
+        return 1229u32;
+    }
+
+    // Disjoint TBAA tags -> m2r_tbaa_disjoint proves disjointness and clears NEEDS_ALIAS_CHECK.
+    let tr_tbaa: Array<U32> = [];
+    let hdr_tbaa = build_raw_u32_map_tape(&tr_tbaa, tbaa_i32, tbaa_f32, false);
+    let vpr_tbaa: Array<U32> = [];
+    if run_plan(&tr_tbaa, avx, &vpr_tbaa) != 1u32 { return 1230u32; }
+    if (vpr_tbaa[vplan_find_leg(&vpr_tbaa, hdr_tbaa) + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 {
+        return 1231u32;
+    }
+
+    // Restrict + distinct OP_PARAM roots -> m2r_is_distinct_root_op proves disjointness.
+    let tr_res: Array<U32> = [];
+    let hdr_res = build_raw_u32_map_tape(&tr_res, 0u32, MEM_FLAG_RESTRICT, false);
+    let vpr_res: Array<U32> = [];
+    if run_plan(&tr_res, avx, &vpr_res) != 1u32 { return 1232u32; }
+    if (vpr_res[vplan_find_leg(&vpr_res, hdr_res) + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) != 0u32 {
+        return 1233u32;
+    }
+
+    // Restrict + non-distinct OP_MEM_LOAD root -> NEEDS_ALIAS_CHECK must stay set.
+    let tr_ind: Array<U32> = [];
+    let hdr_ind = build_raw_u32_map_tape(&tr_ind, 0u32, MEM_FLAG_RESTRICT, true);
+    let vpr_ind: Array<U32> = [];
+    if run_plan(&tr_ind, avx, &vpr_ind) != 1u32 { return 1234u32; }
+    if (vpr_ind[vplan_find_leg(&vpr_ind, hdr_ind) + VPLAN_F_FLAGS] & VPLAN_FLAG_NEEDS_ALIAS_CHECK) == 0u32 {
+        return 1235u32;
+    }
     0u32
 }
 
