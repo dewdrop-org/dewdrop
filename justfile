@@ -71,7 +71,7 @@ update-stdlib-manifest:
 check-stdlib-manifest:
     {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py --check
 
-check profile_caps_flags="": dew dewtest check-stdlib-manifest
+check profile_caps_flags="": dew dewtest dewfmt check-stdlib-manifest
     #!/usr/bin/env bash
     set -euo pipefail
     tmp_logs=$(mktemp -d build/.check.XXXXXX)
@@ -1143,6 +1143,7 @@ ci-bootstrap-self-host:
     {{ quote(just_executable()) }} dewlink
     {{ quote(just_executable()) }} dew
     {{ quote(just_executable()) }} dewtest
+    {{ quote(just_executable()) }} dewfmt
 
 # CI helper: verify stripped release + self-rebuild parity and stage multi-platform artifacts.
 # Modes: pr | master | release
