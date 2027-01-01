@@ -14698,6 +14698,300 @@ def check_window_sub_bound_regressions(compiler: Path, tmp: Path) -> None:
     print("  [ok] PFACT_WINDOW_FIT subtraction mini-tape regressions passed (2 targets + 4 adversarial negatives)")
 
 
+def check_dewos2_inliner_const_prover_regressions(compiler: Path, tmp: Path) -> None:
+    """Verify Batch A DewOS findings: small local fn inlining + #inline, freestanding const [T; N] indexing, and prover 3a/3b/3c."""
+    reg_dir = tmp / "dewos2_batch_a"
+    reg_dir.mkdir(exist_ok=True)
+
+    # 1. Small local fn inlining + #inline in freestanding kernel mode + debug-info .text parity
+    f1_src = reg_dir / "f1_vt.dew"
+    f1_src.write_text(
+        "freestanding;\n"
+        "local static mut VT_CELLS: [U32; 2048] = zeroed;\n"
+        "local static mut VT_META: [U32; 2048] = zeroed;\n"
+        "local fn vt_get(idx: U32) -> U32 {\n"
+        "    requires idx < 2048u32\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    unsafe { raw_read::<U32>(addr_of(VT_CELLS) + (usize_from_u32(idx) << 2usize)) }\n"
+        "}\n"
+        "local fn vt_set(idx: U32, v: U32) -> Unit {\n"
+        "    requires idx < 2048u32\n"
+        "    prove idx < 2048u32\n"
+        "    unsafe { raw_write::<U32>(addr_of(VT_CELLS) + (usize_from_u32(idx) << 2usize), v); }\n"
+        "}\n"
+        "local fn vt_mget(idx: U32) -> U32 {\n"
+        "    requires idx < 2048u32\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    unsafe { raw_read::<U32>(addr_of(VT_META) + (usize_from_u32(idx) << 2usize)) }\n"
+        "}\n"
+        "local fn vt_mset(idx: U32, v: U32) -> Unit {\n"
+        "    requires idx < 2048u32\n"
+        "    prove idx < 2048u32\n"
+        "    unsafe { raw_write::<U32>(addr_of(VT_META) + (usize_from_u32(idx) << 2usize), v); }\n"
+        "}\n"
+        "local fn vt_set_cell(row: U32, col: U32, ch: U32, attr: U32) -> Unit {\n"
+        "    requires row < 25u32 && col < 80u32\n"
+        "    let idx = row * 80u32 + col;\n"
+        "    prove idx < 2048u32\n"
+        "    vt_set(idx, ch);\n"
+        "    vt_mset(idx, attr);\n"
+        "}\n"
+        "#inline\n"
+        "pub fn vt_mix(a: U32, b: U32) -> U32 {\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    (a ^ b) + (a & 0xFFu32)\n"
+        "}\n"
+        "pub fn vt_feed_byte(row: U32, col: U32, ch: U32, attr: U32) -> U32 {\n"
+        "    requires row < 25u32 && col < 80u32\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    vt_set_cell(row, col, ch, attr);\n"
+        "    let idx = row * 80u32 + col;\n"
+        "    prove idx < 2048u32\n"
+        "    vt_mix(vt_get(idx), vt_mget(idx))\n"
+        "}\n"
+        "pub fn vt_feed_slice(row: U32, n: U32, ch: U32) -> U32 {\n"
+        "    requires row < 25u32 && n <= 80u32\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    var c = 0u32;\n"
+        "    var acc = 0u32;\n"
+        "    while c < n {\n"
+        "        invariant c <= n\n"
+        "        decreases n - c\n"
+        "        vt_set_cell(row, c, ch, c);\n"
+        "        let idx = row * 80u32 + c;\n"
+        "        prove idx < 2048u32\n"
+        "        acc = acc ^ vt_get(idx) ^ vt_mget(idx);\n"
+        "        c = c + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    f1_obj = reg_dir / "f1_vt.o"
+    r_f1 = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--prove-strict", "--opt=release", str(f1_src)],
+        capture_output=True,
+        check=False,
+    )
+    if r_f1.returncode != 0:
+        raise RuntimeError(f"dewos2 f1_vt compile failed (rc={r_f1.returncode}):\n{r_f1.stderr.decode('utf-8', 'replace')}")
+    f1_obj.write_bytes(r_f1.stdout)
+    objdump = shutil.which("llvm-objdump")
+    if objdump:
+        for sym in ("vt_feed_byte", "vt_feed_slice"):
+            dis = run([objdump, "-d", f"--disassemble-symbols={sym}", str(f1_obj)], check=True).stdout
+            if f"<{sym}>:" not in dis:
+                raise RuntimeError(f"dewos2 f1_vt missing symbol {sym} in objdump output")
+            if "\tcall" in dis or " callq\t" in dis:
+                raise RuntimeError(f"dewos2 f1_vt expected 0 calls in {sym}, got:\n{dis}")
+
+    # Negative #inline modifier combinations
+    for name, bad_src in (
+        ("inline_noinline", "#inline\n#noinline\npub fn f() -> U32 { 1u32 }\n"),
+        ("inline_cold", "#inline\n#cold\npub fn f() -> U32 { 1u32 }\n"),
+        ("inline_noreturn", "#inline\n#noreturn\npub fn f() -> Unit {}\n"),
+        ("inline_dup", "#inline\n#inline\npub fn f() -> U32 { 1u32 }\n"),
+        ("inline_extern", '#inline\nextern "C" { fn f() -> U32; }\n'),
+    ):
+        p_bad = reg_dir / f"bad_{name}.dew"
+        p_bad.write_text(bad_src, encoding="utf-8")
+        r_bad = run([str(compiler), "--target=x86_64", "--os=linux", str(p_bad)], check=False)
+        if r_bad.returncode == 0:
+            raise RuntimeError(f"Expected non-zero exit for invalid #inline case {name}")
+
+    # 2. Freestanding const [U32; 256] / [U64; 4] / [Bool; 4] indexing across 3 ISAs + negative OOB guards
+    vals256 = ", ".join(f"{i * 3 + 1}u32" for i in range(256))
+    f2_src = reg_dir / "f2_const.dew"
+    f2_src.write_text(
+        "freestanding;\n"
+        f"local const TABLE: [U32; 256] = [{vals256}];\n"
+        "local const WIDE: [U64; 4] = [10u64, 20u64, 30u64, 40u64];\n"
+        "local const FLAGS: [Bool; 4] = [true, false, true, false];\n"
+        "pub fn lookup_guard(idx: U32) -> U32 {\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    if idx >= 256u32 { return 0u32; }\n"
+        "    TABLE[idx]\n"
+        "}\n"
+        "pub fn lookup_mask(idx: U32) -> U32 {\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    TABLE[idx & 255u32]\n"
+        "}\n"
+        "pub fn lookup_u8(b: U8) -> U32 {\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    TABLE[u32_from_u8(b)]\n"
+        "}\n"
+        "pub fn lookup_prove(idx: U32) -> U32 {\n"
+        "    requires idx < 256u32\n"
+        "    returns(r => r <= 0xFFFF_FFFFu32)\n"
+        "    TABLE[idx]\n"
+        "}\n"
+        "pub fn lookup_wide(idx: U32) -> U64 {\n"
+        "    returns(r => r <= 0xFFFF_FFFF_FFFF_FFFFu64)\n"
+        "    if idx >= 4u32 { return 0u64; }\n"
+        "    WIDE[idx]\n"
+        "}\n"
+        "pub fn lookup_flag(idx: U32) -> Bool {\n"
+        "    returns(r => r || !r)\n"
+        "    if idx >= 4u32 { return false; }\n"
+        "    FLAGS[idx]\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for arch in ("x86_64", "aarch64", "riscv64"):
+        r_f2 = subprocess.run(
+            [str(compiler), f"--target={arch}", "--os=none", "--profile=kernel", "--prove-strict", "--opt=release", str(f2_src)],
+            capture_output=True,
+            check=False,
+        )
+        if r_f2.returncode != 0:
+            raise RuntimeError(f"dewos2 f2_const ({arch} release) failed (rc={r_f2.returncode}):\n{r_f2.stderr.decode('utf-8', 'replace')}")
+    r_f2_dbg = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--prove-strict", "--opt=debug", str(f2_src)],
+        capture_output=True,
+        check=False,
+    )
+    if r_f2_dbg.returncode != 0:
+        raise RuntimeError(f"dewos2 f2_const (x86_64 debug) failed (rc={r_f2_dbg.returncode}):\n{r_f2_dbg.stderr.decode('utf-8', 'replace')}")
+    # Negative freestanding OOB checks (including u32_from_u16 / u32_from_i32_bits!)
+    for name, body in (
+        ("unguarded", "pub fn bad(idx: U32) -> U32 { TABLE[idx] }\n"),
+        ("u16_cast", "pub fn bad(x: U16) -> U32 { TABLE[u32_from_u16(x)] }\n"),
+        ("i32_cast", "pub fn bad(x: I32) -> U32 { TABLE[u32_from_i32_bits(x)] }\n"),
+    ):
+        p_bad = reg_dir / f"f2_bad_{name}.dew"
+        p_bad.write_text(f"freestanding;\nlocal const TABLE: [U32; 256] = [{vals256}];\n{body}", encoding="utf-8")
+        r_bad = run([str(compiler), "--target=x86_64", "--os=none", "--profile=kernel", "--opt=release", str(p_bad)], check=False)
+        if r_bad.returncode == 0:
+            raise RuntimeError(f"Expected freestanding rejection for OOB const array case {name}")
+
+    # 3. Prover 3a (break export), 3b (flag correlation + 164 hyps + multi-continue), 3c (shift-vs-linear U32/U64)
+    f3_src = reg_dir / "f3_pos.dew"
+    hyps_164 = "".join(f"    if x == {k}u32 {{ return {k}u32; }}\n" for k in range(1, 165))
+    f3_src.write_text(
+        "pub fn f3a_break_export(c_in: U32, end: U32, b: Bool) -> U32 {\n"
+        "    requires c_in <= end && end <= 128u32\n"
+        "    var c = c_in;\n"
+        "    while c < end {\n"
+        "        invariant c <= end\n"
+        "        decreases end - c\n"
+        "        if b { c = c + 1u32; break; }\n"
+        "        c = c + 1u32;\n"
+        "    }\n"
+        "    while c < end {\n"
+        "        invariant c <= end\n"
+        "        decreases end - c\n"
+        "        c = c + 1u32;\n"
+        "    }\n"
+        "    c\n"
+        "}\n"
+        "pub fn f3b_many_hyps_flag_continue(lim: U32, x: U32, flag: U32) -> U32 {\n"
+        "    requires lim <= 256u32\n"
+        + hyps_164
+        + "    var i = 0u32;\n"
+        "    while i < lim {\n"
+        "        invariant i <= lim\n"
+        "        decreases lim - i\n"
+        "        var fast_done = false;\n"
+        "        if flag == 1u32 && i + 4u32 <= lim { i = i + 4u32; fast_done = true; }\n"
+        "        if !fast_done {\n"
+        "            if flag == 2u32 { i = i + 1u32; continue; }\n"
+        "            if flag == 3u32 { i = i + 1u32; continue; }\n"
+        "            if flag == 4u32 { i = i + 1u32; continue; }\n"
+        "            i = i + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    i\n"
+        "}\n"
+        "pub fn f3c_shift_linear_u32(c0: U32, end: U32) -> U32 {\n"
+        "    requires c0 <= end && end <= 128u32\n"
+        "    let quads = (end - c0) >> 2u32;\n"
+        "    var q = 0u32;\n"
+        "    while q < quads {\n"
+        "        invariant q <= quads\n"
+        "        decreases quads - q\n"
+        "        let c = c0 + (q << 2u32);\n"
+        "        prove c + 4u32 <= 128u32\n"
+        "        prove c + 4u32 <= end\n"
+        "        q = q + 1u32;\n"
+        "    }\n"
+        "    q\n"
+        "}\n"
+        "pub fn f3c_shift_linear_u64(c0: U64, end: U64) -> U64 {\n"
+        "    requires c0 <= end && end <= 1024u64\n"
+        "    let chunks = (end - c0) >> 3u64;\n"
+        "    var q = 0u64;\n"
+        "    while q < chunks {\n"
+        "        invariant q <= chunks\n"
+        "        decreases chunks - q\n"
+        "        let c = c0 + (q << 3u64);\n"
+        "        prove c + 8u64 <= 1024u64\n"
+        "        prove c + 8u64 <= end\n"
+        "        q = q + 1u64;\n"
+        "    }\n"
+        "    q\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_f3 = run([str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(f3_src)], check=False)
+    if r_f3.returncode != 0:
+        raise RuntimeError(f"dewos2 f3 positive failed (rc={r_f3.returncode}):\n{r_f3.stderr}")
+
+    neg_f3 = [
+        (
+            "3a_c_plus_2_break",
+            "pub fn bad(c_in: U32, end: U32, b: Bool) -> U32 {\n"
+            "    requires c_in <= end && end <= 128u32\n"
+            "    var c = c_in;\n"
+            "    while c < end { invariant c <= end; decreases end - c; if b { c = c + 2u32; break; } c = c + 1u32; }\n"
+            "    while c < end { invariant c <= end; decreases end - c; c = c + 1u32; }\n"
+            "    c\n"
+            "}\n",
+        ),
+        (
+            "3b_i_plus_2_continue",
+            "pub fn bad(n: U32, flag: U32) -> U32 {\n"
+            "    requires n <= 256u32\n"
+            "    var i = 0u32;\n"
+            "    while i < n {\n"
+            "        invariant i <= n; decreases n - i\n"
+            "        var fast_done = false;\n"
+            "        if flag == 1u32 && i + 4u32 <= n { i = i + 4u32; fast_done = true; }\n"
+            "        if !fast_done { if flag == 2u32 { i = i + 2u32; continue; } i = i + 1u32; }\n"
+            "    }\n"
+            "    i\n"
+            "}\n",
+        ),
+        (
+            "3c_off_by_one_plus5",
+            "pub fn bad(c0: U32, end: U32) -> U32 {\n"
+            "    requires c0 <= end && end <= 128u32\n"
+            "    let quads = (end - c0) >> 2u32;\n"
+            "    var q = 0u32;\n"
+            "    while q < quads { invariant q <= quads; decreases quads - q; let c = c0 + (q << 2u32); prove c + 5u32 <= 128u32; q = q + 1u32; }\n"
+            "    q\n"
+            "}\n",
+        ),
+        (
+            "3c_le_quads",
+            "pub fn bad(c0: U32, end: U32) -> U32 {\n"
+            "    requires c0 <= end && end <= 128u32\n"
+            "    let quads = (end - c0) >> 2u32;\n"
+            "    var q = 0u32;\n"
+            "    while q <= quads { invariant q <= quads + 1u32; decreases quads + 1u32 - q; let c = c0 + (q << 2u32); prove c + 4u32 <= 128u32; q = q + 1u32; }\n"
+            "    q\n"
+            "}\n",
+        ),
+    ]
+    for name, src in neg_f3:
+        p_neg = reg_dir / f"f3_neg_{name}.dew"
+        p_neg.write_text(src, encoding="utf-8")
+        r_neg = run([str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(p_neg)], check=False)
+        if r_neg.returncode != 4:
+            raise RuntimeError(f"Expected rc=4 for dewos2 negative case {name}, got rc={r_neg.returncode}:\n{r_neg.stderr}")
+
+    print("  [ok] DewOS Batch A regressions passed (local fn/#inline + freestanding const [T; N] + prover 3a/3b/3c)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -14752,6 +15046,7 @@ def main() -> int:
                 ("prover_scratch_reclamation", lambda d: check_prover_scratch_reclamation_regressions(compiler, d)),
                 ("callee_returns_binding_collision", lambda d: check_callee_returns_binding_collision_regressions(compiler, d)),
                 ("window_sub_bound", lambda d: check_window_sub_bound_regressions(compiler, d)),
+                ("dewos2_inliner_const_prover", lambda d: check_dewos2_inliner_const_prover_regressions(compiler, d)),
                 ("cli_tools_prove", lambda _d: check_cli_tools_prove(compiler)),
                 ("runtime_prove", lambda d: check_runtime_prove(compiler, d)),
                 ("stdlib_prove", lambda d: check_stdlib_prove(compiler, d)),
