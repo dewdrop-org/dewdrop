@@ -105,6 +105,14 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave_c_ctors_do_destr.lean", 0),
     ("fixtures/lean/wave_c_stdlib_strings_proofs.lean", 0),
     ("fixtures/lean/wave_integration_traps.lean", 0),
+    ("fixtures/lean/wave_proof_reclaim_notations.lean", None),
+    ("fixtures/lean/wave6_realworld_cic_proofs.lean", None),
+    ("fixtures/lean/wave7_realworld_mathlib_proofs.lean", None),
+    ("fixtures/lean/wave8_mathlib_relator_nat_pat_proofs.lean", None),
+    ("fixtures/lean/wave9_store_refinement_list_decidable.lean", None),
+    ("fixtures/lean/wave10_ite_subst_list_mem_derive_deceq.lean", None),
+    ("fixtures/lean/wave11_nat_cmp_kstep_refine_destruct.lean", None),
+    ("fixtures/lean/wave12_nat_fin_dec_change_caseson_rw.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -193,6 +201,16 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave_e_neg_native_decide.lean", 4),
     ("fixtures/lean/wave_e_neg_generalize.lean", 4),
     ("fixtures/lean/wave_e_neg_interval_unbounded.lean", 4),
+    ("fixtures/lean/wave_neg_bad_ind_univ.lean", 4),
+    ("fixtures/lean/wave9_neg_false_decide.lean", 4),
+    ("fixtures/lean/wave9_neg_standalone_decide.lean", 4),
+    ("fixtures/lean/wave10_neg_false_bex_ball.lean", 4),
+    ("fixtures/lean/wave10_neg_false_bex.lean", 4),
+    ("fixtures/lean/wave10_neg_false_ball.lean", 4),
+    ("fixtures/lean/wave11_neg_false_inline_decide.lean", 4),
+    ("fixtures/lean/wave12_neg_ho_prop_theorem.lean", 4),
+    ("fixtures/lean/wave12_neg_change_wildcard.lean", 4),
+    ("fixtures/lean/wave12_neg_seq_branch_no_trap.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
@@ -677,7 +695,7 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             _check_file_exists(rel)
             check(f"bench-neg {rel}", [dew_str, "lean", *comp_args, "--prove-strict", rel], expect_rc=4)
 
-        # 8. `.dewolean` binary summary cache (miss -> write -> hit -> invalidation)
+        # 8. `.dewolean` v3 proof-stripped binary cache (miss -> write -> hit -> payload check)
         with tempfile.TemporaryDirectory(prefix="dewolean_cache_") as cdir:
             cenv = dict(os.environ)
             cenv["DEW_LEAN_CACHE_DIR"] = cdir
@@ -690,17 +708,19 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
             if r1.returncode == 0 and r2.returncode == 0 and len(dewolean_files) == 1 and len(olean_files) == 1:
                 raw = dewolean_files[0].read_bytes()
                 oraw = olean_files[0].read_bytes()
-                if len(raw) == 64 and raw[:4] == b"DWLN" and len(oraw) == 72 and oraw[:5] == b"olean" and oraw[5] == 2:
+                if len(raw) >= 64 and raw[:4] == b"DWLN" and len(oraw) == 72 and oraw[:5] == b"olean" and oraw[5] == 2:
                     ver = int.from_bytes(raw[4:8], "little")
                     flags = int.from_bytes(raw[8:12], "little")
                     fcnt = int.from_bytes(raw[12:16], "little")
                     dcnt = int.from_bytes(raw[32:36], "little")
-                    dewolean_ok = (ver == 2 and (flags & 1) == 1 and fcnt >= 1 and dcnt >= 1)
+                    rec_sz = int.from_bytes(raw[44:48], "little")
+                    plen = int.from_bytes(raw[48:52], "little")
+                    dewolean_ok = (ver == 3 and (flags & 1) == 1 and fcnt >= 1 and dcnt >= 1 and rec_sz == len(raw) and len(raw) == 64 + plen)
             if dewolean_ok:
                 passed += 1
             else:
                 failed += 1
-                msg = f"FAIL [.dewolean v2 + .olean cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files} olean={olean_files}\n"
+                msg = f"FAIL [.dewolean v3 + .olean cache]: r1={r1.returncode} r2={r2.returncode} files={dewolean_files} olean={olean_files}\n"
                 failures.append(msg)
                 sys.stderr.write(msg)
 
@@ -714,6 +734,179 @@ def run_suite(compiler: Path, dew: Path, *, smoke: bool, corpus_only: bool = Fal
         if lake_cache.exists():
             import shutil
             shutil.rmtree(lake_cache, ignore_errors=True)
+
+        # 8d. Wave 3: Multi-package Lake workspace (`[[require]]` + `lake-manifest.json` + `.lake/packages/*`),
+        #     per-module `.dewolean` v3 proof-stripping, incremental rebuild, tamper detection, and anti-forgery!
+        with tempfile.TemporaryDirectory(prefix="wave3_lake_mathlib_") as w3dir:
+            w3p = Path(w3dir)
+            pkg_root = w3p / ".lake" / "packages" / "mathlib_mini" / "MathlibMini"
+            pkg_root.mkdir(parents=True, exist_ok=True)
+            (w3p / ".lake" / "packages" / "mathlib_mini" / "lakefile.toml").write_text(
+                'name = "mathlib_mini"\n', encoding="utf-8"
+            )
+            (pkg_root / "Basic.lean").write_text(
+                "namespace MathlibMini\n"
+                "def add2 (x : Nat) : Nat := x + 2\n"
+                "theorem add2_eq (x : Nat) : add2 x = x + 2 := by\n"
+                "  rfl\n"
+                "theorem add2_zero : add2 0 = 2 := by\n"
+                "  rfl\n"
+                "end MathlibMini\n",
+                encoding="utf-8",
+            )
+            (w3p / "lakefile.toml").write_text(
+                'name = "w3app"\n'
+                'srcDir = "src"\n'
+                'defaultTargets = ["App"]\n\n'
+                '[[require]]\n'
+                'name = "mathlib_mini"\n',
+                encoding="utf-8",
+            )
+            (w3p / "lake-manifest.json").write_text(
+                '{"version": "1.1.0", "packagesDir": ".lake/packages", '
+                '"packages": [{"name": "mathlib_mini", "type": "path"}]}\n',
+                encoding="utf-8",
+            )
+            (w3p / "src").mkdir(parents=True, exist_ok=True)
+            # Also add proof-stripper edge cases to MathlibMini/Basic.lean:
+            # `/- doc -/ def afterDoc`, mid-line block comment containing `theorem`, and char literal `'('`
+            mb = w3p / ".lake" / "packages" / "mathlib_mini" / "MathlibMini" / "Basic.lean"
+            mb.write_text(
+                mb.read_text(encoding="utf-8") +
+                "/- doc comment -/ def afterDoc (n : Nat) : Nat := n + 1\n"
+                "def edgeNote : Nat := 1 /- mid-line:\n"
+                "theorem not_a_real_thm : Nat := 2 -/\n"
+                "theorem keep_after_edge (n : Nat) : afterDoc n = n + 1 := rfl\n",
+                encoding="utf-8",
+            )
+            app_lean = w3p / "src" / "App.lean"
+            app_lean.write_text(
+                "import MathlibMini.Basic\n"
+                "open MathlibMini\n"
+                "theorem app_uses_dep (n : Nat) : add2 n = n + 2 := add2_eq n\n"
+                "theorem app_uses_after_doc (n : Nat) : afterDoc n = n + 1 := keep_after_edge n\n"
+                "#print axioms app_uses_dep\n",
+                encoding="utf-8",
+            )
+            check(
+                "wave3 dew lake build multi-package + .dewolean v3",
+                [dew_str, "lake", "build", *comp_args, str(w3p)],
+                expect_rc=0,
+            )
+            lib_dir = w3p / ".lake" / "build" / "lib" / "lean"
+            v3_files = sorted(lib_dir.glob("*.dewolean"))
+            found_stripped = False
+            for vf in v3_files:
+                raw = vf.read_bytes()
+                if len(raw) > 64 and raw[:4] == b"DWLN":
+                    ver = int.from_bytes(raw[4:8], "little")
+                    flags = int.from_bytes(raw[8:12], "little")
+                    stripped_n = int.from_bytes(raw[56:60], "little")
+                    payload = raw[64:].decode("utf-8", errors="replace")
+                    if ver == 3 and (flags & 8) == 8 and stripped_n >= 1 and ":= sorry" in payload and "def add2" in payload and "def afterDoc" in payload and "theorem not_a_real_thm : Nat := 2 -/" in payload:
+                        found_stripped = True
+                        dep_hex = vf.stem
+                        # Anti-forgery 1: standalone `dew lean` without `-F` MUST fail closed (exit 4)
+                        forged = w3p / "Forged.lean"
+                        forged.write_text(f"-- dewolean_v3_iface_{dep_hex}\n" + payload, encoding="utf-8")
+                        check(
+                            "wave3 anti-forgery standalone dewolean_v3_iface fails closed",
+                            [dew_str, "lean", *comp_args, "--prove-strict", str(forged)],
+                            expect_rc=4,
+                        )
+                        # Anti-forgery 2: `dew lean` MUST reject reserved `-F dewolean_v3_iface_*` (exit 2)
+                        check(
+                            "wave3 anti-forgery dew lean rejects reserved -F dewolean_v3_iface_",
+                            [dew_str, "lean", *comp_args, "--prove-strict", f"-Fdewolean_v3_iface_{dep_hex}=1", str(forged)],
+                            expect_rc=2,
+                        )
+                        # Anti-forgery 3: direct `dewdrop-dew` with exact matching 63-bit content hash
+                        # on a single (target/last) file MUST STILL fail closed (exit 4)!
+                        h64 = 14695981039346656037
+                        for b in payload.encode("utf-8"):
+                            h64 = ((h64 ^ b) * 1099511628211) & 0xFFFF_FFFF_FFFF_FFFF
+                        h63 = (h64 & 0x7FFF_FFFF_FFFF_FFFF) or 1
+                        check(
+                            "wave3 anti-forgery direct compiler target-file hash match fails closed",
+                            [str(compiler), "--prove-only", "--prove-strict", "-F", f"dewolean_v3_iface_{dep_hex}={h63}", str(forged)],
+                            expect_rc=4,
+                        )
+                        # Anti-forgery 4: target module `App.lean` reusing upstream `dep_hex` tag inside `dew lake build` MUST fail closed!
+                        app_lean.write_text(
+                            f"-- dewolean_v3_iface_{dep_hex}\n"
+                            "import MathlibMini.Basic\n"
+                            "open MathlibMini\n"
+                            "theorem forged_target : False := sorry\n",
+                            encoding="utf-8",
+                        )
+                        check(
+                            "wave3 anti-forgery target module reusing upstream tag fails closed",
+                            [dew_str, "lake", "build", *comp_args, str(w3p)],
+                            expect_rc=4,
+                        )
+                        forged.unlink()
+                        break
+            if found_stripped:
+                passed += 1
+            else:
+                failed += 1
+                msg = f"FAIL [wave3 .dewolean v3 proof-stripped payload]: v3_files={[f.name for f in v3_files]}\n"
+                failures.append(msg)
+                sys.stderr.write(msg)
+            # Incremental rebuild after editing ONLY App.lean (hits MathlibMini.Basic .dewolean v3 cache!)
+            app_lean.write_text(
+                "import MathlibMini.Basic\n"
+                "open MathlibMini\n"
+                "theorem app_uses_dep2 (n : Nat) : add2 n = n + 2 := add2_eq n\n"
+                "theorem app_zero : add2 0 = 2 := add2_zero\n",
+                encoding="utf-8",
+            )
+            check(
+                "wave3 dew lake incremental rebuild (dep cache hit)",
+                [dew_str, "lake", "build", *comp_args, str(w3p)],
+                expect_rc=0,
+            )
+            # Negative: putting `sorry` in App.lean MUST fail closed under `dew lake build`!
+            app_lean.write_text(
+                "import MathlibMini.Basic\n"
+                "open MathlibMini\n"
+                "theorem app_bad : 1 = 2 := sorry\n",
+                encoding="utf-8",
+            )
+            check(
+                "wave3 dew lake build sorry fails closed",
+                [dew_str, "lake", "build", *comp_args, str(w3p)],
+                expect_rc=4,
+            )
+
+        # 8e. Wave 4 Mathlib compatibility slice (outParam, diamond multi-parent extends, Mathlib attrs, propext, subDir, .dewolean v3)
+        _check_file_exists("fixtures/lean/mathlib_slice/src/Main.lean")
+        _check_file_exists("fixtures/lean/wave4_neg_bad_outparam.lean")
+        with tempfile.TemporaryDirectory(prefix="wave4_mathlib_slice_") as mdir:
+            msrc = ROOT / "fixtures" / "lean" / "mathlib_slice"
+            mdst = Path(mdir) / "mathlib_slice"
+            shutil.copytree(msrc, mdst)
+            check(
+                "wave4 mathlib_slice cold dew lake build",
+                [dew_str, "lake", "build", *comp_args, str(mdst)],
+                expect_rc=0,
+            )
+            check(
+                "wave4 mathlib_slice warm cache dew lake build",
+                [dew_str, "lake", "build", *comp_args, str(mdst)],
+                expect_rc=0,
+            )
+        check(
+            "wave4 neg bad outParam fails closed",
+            [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/wave4_neg_bad_outparam.lean"],
+            expect_nonzero=True,
+        )
+        _check_file_exists("fixtures/lean/wave4_neg_bad_inst_law.lean")
+        check(
+            "wave4 neg bad instance law fails closed",
+            [dew_str, "lean", *comp_args, "--prove-strict", "fixtures/lean/wave4_neg_bad_inst_law.lean"],
+            expect_nonzero=True,
+        )
 
         # 8c. Issue #257 regression: multi-module imports, stdlib/lean env types, direct dewdrop-dew LEAN_PATH, and v4 .olean decoding/importing
         _check_file_exists("fixtures/lean/issue257_imports/Lib/Math.lean")

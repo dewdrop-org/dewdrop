@@ -18,6 +18,7 @@ const LUN_FIX_NOTATION_INFIX: U32 = 6u32
 const LUN_FIX_NOTATION_PREFIX: U32 = 7u32
 const LUN_FIX_NOTATION_POSTFIX: U32 = 8u32
 const LUN_FIX_NOTATION_MIXFIX: U32 = 9u32
+const LUN_FIX_NOTATION_NULLARY: U32 = 10u32
 
 // Extended custom operator/notation arena record tail offsets (after `LOP_WORDS = 8`):
 // Every node registered via `lun_parse_notation_decl` stores the 8 standard `LOP_*` words
@@ -44,6 +45,7 @@ const LUN_OP_MAGIC: U32 = 0x4C55_4E00u32
 const LUN_OP_FLAG_RIGHT_ASSOC: U32 = 1u32
 const LUN_OP_FLAG_TEMPLATE: U32 = 2u32
 const LUN_OP_FLAG_ARITY2: U32 = 4u32
+const LUN_OP_FLAG_LOCAL: U32 = 8u32
 
 // `out_info` word layout for `lun_match_custom_{infix,prefix,postfix}`
 const LUN_INFO_TOK_END: U32 = 0u32
@@ -65,6 +67,7 @@ const LUN_MAX_PREC: U32 = 1000u32
 local const LUN_MASK_INFIX: U32 = 1u32
 local const LUN_MASK_PREFIX: U32 = 2u32
 local const LUN_MASK_POSTFIX: U32 = 4u32
+local const LUN_MASK_NULLARY: U32 = 8u32
 
 // ============================================================================
 // Type Hole Support (`_`) & Local Delimiter Scanner
@@ -189,6 +192,45 @@ local fn lun_push_op_record(
     rel
 }
 
+// Mark the most recently registered custom op as `local` to the current `LS_SEC_DEPTH`.
+fn lun_mark_latest_op_local(arena: Words) -> Unit {
+    if arena.length < LS_WORDS { return; }
+    let head = arena[LS_OP_HEAD];
+    if head == 0u32 || head + LUN_OP_TOTAL_WORDS > arena.length { return; }
+    let flags = arena[head + LUN_OP_FLAGS];
+    if (flags & LUN_OP_MAGIC_MASK) != LUN_OP_MAGIC { return; }
+    let depth = arena[LS_SEC_DEPTH] & 15u32;
+    let next_flags = (flags & 0xFFFF_FF0Fu32) | LUN_OP_FLAG_LOCAL | (depth << 4u32);
+    arena[head + LUN_OP_FLAGS] = next_flags;
+    prove (next_flags & LUN_OP_FLAG_LOCAL) != 0u32
+}
+
+// Clamp `LUN_OP_FILE_LIMIT = end_pos` on every `local` op declared at or deeper than
+// the current `LS_SEC_DEPTH` so `local notation`/`local infix*` expires at `end`.
+fn lun_close_local_ops_at(arena: Words, end_pos: U32) -> Unit {
+    if arena.length < LS_WORDS { return; }
+    let cur_depth = arena[LS_SEC_DEPTH] & 15u32;
+    if cur_depth == 0u32 { return; }
+    var cur = arena[LS_OP_HEAD];
+    var steps = 0u32;
+    while cur != 0u32 && steps < LUN_MAX_OPS {
+        invariant steps <= LUN_MAX_OPS
+        decreases LUN_MAX_OPS - steps
+        if cur + LUN_OP_TOTAL_WORDS > arena.length { break; }
+        let flags = arena[cur + LUN_OP_FLAGS];
+        if (flags & LUN_OP_MAGIC_MASK) == LUN_OP_MAGIC && (flags & LUN_OP_FLAG_LOCAL) != 0u32 {
+            let op_depth = (flags >> 4u32) & 15u32;
+            if op_depth >= cur_depth && arena[cur + LUN_OP_FILE_LIMIT] > end_pos {
+                arena[cur + LUN_OP_FILE_LIMIT] = end_pos;
+            }
+        }
+        let nxt = arena[cur + LOP_OFF_PREV];
+        if nxt >= cur { break; }
+        cur = nxt;
+        steps = steps + 1u32;
+    }
+}
+
 // Parse optional `:prec` and optional `(name := ...)` / `(priority := ...)` qualifiers
 // after `infixl`/`infixr`/`infix`/`prefix`/`postfix`/`notation`.
 // Returns `u32_pair(next_pos, prec)`.
@@ -246,7 +288,7 @@ local fn lun_parse_notation_macro(
     let item_e: Array<U32> = [];
     var cur = if start_pos <= limit { start_pos } else { limit };
     var arrow_end = limit;
-    while cur < limit && item_kind.length < 6u32 {
+    while cur < limit {
         invariant cur <= limit
         decreases limit - cur
         let t = lean_scan(cur, limit);
@@ -256,6 +298,7 @@ local fn lun_parse_notation_macro(
             arrow_end = u32_high(t);
             break;
         }
+        if item_kind.length >= 5u32 { return u32_low(t) + 1u32; }
         let kind = lean_tok_kind(t);
         if kind == LTOK_STRING {
             let sym = lun_trim_quoted_sym(t);
@@ -267,22 +310,26 @@ local fn lun_parse_notation_macro(
             item_kind.push(2u32);
             item_s.push(u32_low(t));
             item_e.push(u32_high(t));
-            // Skip optional `:prec` attached to placeholder (`x:65`)
-            let peek = lean_scan(u32_high(t), limit);
+            // Skip optional `:prec` attached to placeholder (`x:65`, `x:max`, `x:arg`)
+            let te_t = u32_high(t);
+            let peek = lean_scan(te_t, limit);
             if lean_op_id(peek) == LOP_COLON {
                 let pnum = lean_scan(u32_high(peek), limit);
-                if lean_tok_kind(pnum) == LTOK_INT {
+                let pk = lean_tok_kind(pnum);
+                if pk == LTOK_INT || (u32_low(peek) == te_t && pk == LTOK_IDENT) {
                     let pn = u32_high(pnum);
                     if pn > cur && pn <= limit { cur = pn; continue; }
                 }
             }
+        } else {
+            return u32_low(t) + 1u32;
         }
         let nxt = lun_skip_delim_local(t, limit);
         if nxt <= cur || nxt > limit { break; }
         cur = nxt;
     }
 
-    if arrow_end >= limit || item_kind.length < 2u32 {
+    if arrow_end >= limit || item_kind.length == 0u32 {
         return start_pos + 1u32;
     }
     let rhs_s = lean_skip_ws(arrow_end, limit);
@@ -309,7 +356,12 @@ local fn lun_parse_notation_macro(
     var flags = LUN_OP_MAGIC | LUN_OP_FLAG_TEMPLATE;
 
     let n = item_kind.length;
-    if n == 3u32 && item_kind[0u32] == 2u32 && item_kind[1u32] == 1u32 && item_kind[2u32] == 2u32 {
+    if n == 1u32 && item_kind[0u32] == 1u32 {
+        // `"sym" => rhs` (nullary notation, e.g. `local notation "Ω" => AlgebraicClosure K`)
+        fixity = LUN_FIX_NOTATION_NULLARY;
+        sym_s = item_s[0u32];
+        sym_e = item_e[0u32];
+    } else if n == 3u32 && item_kind[0u32] == 2u32 && item_kind[1u32] == 1u32 && item_kind[2u32] == 2u32 {
         // `x "sym" y`
         fixity = LUN_FIX_NOTATION_INFIX;
         sym_s = item_s[1u32];
@@ -342,7 +394,8 @@ local fn lun_parse_notation_macro(
         p0_e = item_e[1u32];
         end_s = item_s[2u32];
         end_e = item_e[2u32];
-    } else if n >= 4u32 && item_kind[0u32] == 1u32 && item_kind[1u32] == 2u32 &&
+    } else if (n == 4u32 || (n == 5u32 && item_kind[4u32] == 1u32)) &&
+        item_kind[0u32] == 1u32 && item_kind[1u32] == 2u32 &&
         item_kind[2u32] == 1u32 && item_kind[3u32] == 2u32 {
         // `"lhs" x "mid" y ["rhs"]`
         fixity = LUN_FIX_NOTATION_MIXFIX;
@@ -354,7 +407,7 @@ local fn lun_parse_notation_macro(
         mid_e = item_e[2u32];
         p1_s = item_s[3u32];
         p1_e = item_e[3u32];
-        if n >= 5u32 && item_kind[4u32] == 1u32 {
+        if n == 5u32 {
             end_s = item_s[4u32];
             end_e = item_e[4u32];
         }
@@ -514,12 +567,19 @@ local fn lun_match_sym_at(start: U32, end: U32, sym_s: U32, sym_e: U32) -> U32 {
         i = i + 1u32;
     }
     let after = start + slen;
-    // If symbol ends with an ASCII alphanumeric/`_`, ensure the next codepoint is not an ident cont
-    let last_b = source_byte(sym_e - 1u32);
-    let ends_ident = (last_b >= 97u32 && last_b <= 122u32) ||
-        (last_b >= 65u32 && last_b <= 90u32) ||
-        (last_b >= 48u32 && last_b <= 57u32) ||
-        last_b == 95u32;
+    // Decode the trailing UTF-8 codepoint of `[sym_s, sym_e)`: if the symbol ends with
+    // any ASCII/Unicode identifier continuation character (e.g. `Ω`, `α`, `foo`, `'`, `?`, `!`),
+    // ensure the next codepoint is NOT also an identifier continuation (`Ω₀`, `Ω_bar`, `Ω'`).
+    var last_start = sym_e - 1u32;
+    var back = 0u32;
+    while last_start > sym_s && back < 3u32 && (source_byte(last_start) & 0xC0u32) == 0x80u32 {
+        invariant last_start >= sym_s && back <= 3u32
+        decreases 3u32 - back
+        last_start = last_start - 1u32;
+        back = back + 1u32;
+    }
+    let last_cp = u32_low(lean_utf8_decode(last_start, sym_e));
+    let ends_ident = lean_is_unicode_ident_cont(last_cp);
     if ends_ident && after < end {
         let dec = lean_utf8_decode(after, end);
         if lean_is_unicode_ident_cont(u32_low(dec)) {
@@ -530,7 +590,7 @@ local fn lun_match_sym_at(start: U32, end: U32, sym_s: U32, sym_e: U32) -> U32 {
 }
 
 local fn lun_fixity_matches_mask(fixity: U32, mask: U32) -> Bool {
-    returns(ok => !ok || (fixity >= LOP_INFIXL && fixity <= LUN_FIX_NOTATION_MIXFIX))
+    returns(ok => !ok || (fixity >= LOP_INFIXL && fixity <= LUN_FIX_NOTATION_NULLARY))
     if (mask & LUN_MASK_INFIX) != 0u32 {
         if fixity == LOP_INFIXL || fixity == LOP_INFIXR ||
             fixity == LOP_INFIX || fixity == LUN_FIX_NOTATION_INFIX {
@@ -545,6 +605,11 @@ local fn lun_fixity_matches_mask(fixity: U32, mask: U32) -> Bool {
     }
     if (mask & LUN_MASK_POSTFIX) != 0u32 {
         if fixity == LOP_POSTFIX || fixity == LUN_FIX_NOTATION_POSTFIX {
+            return true;
+        }
+    }
+    if (mask & LUN_MASK_NULLARY) != 0u32 {
+        if fixity == LUN_FIX_NOTATION_NULLARY {
             return true;
         }
     }
@@ -665,6 +730,12 @@ fn lun_match_custom_postfix(pos: U32, end: U32, module: Words, out_info: Words) 
     let pe = u32_pair(pos, end);
     prove u32_low(pe) == pos && u32_high(pe) == end
     lun_match_custom_op(pe, module, LUN_MASK_POSTFIX, true, out_info)
+}
+
+fn lun_match_custom_nullary(pos: U32, end: U32, module: Words, out_info: Words) -> Bool {
+    let pe = u32_pair(pos, end);
+    prove u32_low(pe) == pos && u32_high(pe) == end
+    lun_match_custom_op(pe, module, LUN_MASK_NULLARY, false, out_info)
 }
 
 // Notation template accessors (for zero-AST mixfix/template expansion in `lean_expr.dew`)
@@ -824,24 +895,31 @@ fn lun_parse_term_macro_decl(decl_span: U64, file_start: U32, module: Words) -> 
         }
         let kind = lean_tok_kind(t);
         var next_c = lun_skip_delim_local(t, de);
-        if kind == LTOK_STRING && item_kind.length < 6u32 {
+        if kind == LTOK_STRING {
+            if item_kind.length >= 5u32 { return U32_MAX; }
             let sym = lun_trim_quoted_sym(t);
             if sym == 0u64 { return u32_low(t) + 1u32; }
             item_kind.push(1u32);
             item_s.push(u32_low(sym));
             item_e.push(u32_high(sym));
-        } else if kind == LTOK_IDENT && item_kind.length < 6u32 {
+        } else if kind == LTOK_IDENT {
+            if item_kind.length >= 5u32 { return U32_MAX; }
             item_kind.push(2u32);
             item_s.push(u32_low(t));
             item_e.push(u32_high(t));
-            // Consume parameter category `:term` / `:ident` / `:num`
+            // Consume parameter category `:term` / `:ident` / `:num`, but NOT the macro's own `: term =>`
             let p1 = lean_scan(u32_high(t), de);
             if lean_op_id(p1) == LOP_COLON {
                 let p2 = lean_scan(u32_high(p1), de);
                 if lean_tok_is_ident(p2) {
-                    next_c = u32_high(p2);
+                    let p3 = lean_scan(u32_high(p2), de);
+                    if lean_op_id(p3) != LOP_FAT_ARROW {
+                        next_c = u32_high(p2);
+                    }
                 }
             }
+        } else {
+            return U32_MAX;
         }
         if next_c <= cur || next_c > de { break; }
         cur = next_c;
@@ -874,7 +952,12 @@ fn lun_parse_term_macro_decl(decl_span: U64, file_start: U32, module: Words) -> 
     var flags = LUN_OP_MAGIC | LUN_OP_FLAG_TEMPLATE;
 
     let n = item_kind.length;
-    if n == 3u32 && item_kind[0u32] == 2u32 && item_kind[1u32] == 1u32 && item_kind[2u32] == 2u32 {
+    if n == 1u32 && item_kind[0u32] == 1u32 {
+        // `"sym" => rhs` (nullary notation, e.g. `local notation "Ω" => AlgebraicClosure K`)
+        fixity = LUN_FIX_NOTATION_NULLARY;
+        sym_s = item_s[0u32];
+        sym_e = item_e[0u32];
+    } else if n == 3u32 && item_kind[0u32] == 2u32 && item_kind[1u32] == 1u32 && item_kind[2u32] == 2u32 {
         fixity = LUN_FIX_NOTATION_INFIX;
         sym_s = item_s[1u32]; sym_e = item_e[1u32];
         p0_s = item_s[0u32]; p0_e = item_e[0u32];
@@ -893,14 +976,15 @@ fn lun_parse_term_macro_decl(decl_span: U64, file_start: U32, module: Words) -> 
         sym_s = item_s[0u32]; sym_e = item_e[0u32];
         p0_s = item_s[1u32]; p0_e = item_e[1u32];
         end_s = item_s[2u32]; end_e = item_e[2u32];
-    } else if n >= 4u32 && item_kind[0u32] == 1u32 && item_kind[1u32] == 2u32 &&
+    } else if (n == 4u32 || (n == 5u32 && item_kind[4u32] == 1u32)) &&
+        item_kind[0u32] == 1u32 && item_kind[1u32] == 2u32 &&
         item_kind[2u32] == 1u32 && item_kind[3u32] == 2u32 {
         fixity = LUN_FIX_NOTATION_MIXFIX;
         sym_s = item_s[0u32]; sym_e = item_e[0u32];
         p0_s = item_s[1u32]; p0_e = item_e[1u32];
         mid_s = item_s[2u32]; mid_e = item_e[2u32];
         p1_s = item_s[3u32]; p1_e = item_e[3u32];
-        if n >= 5u32 && item_kind[4u32] == 1u32 {
+        if n == 5u32 {
             end_s = item_s[4u32]; end_e = item_e[4u32];
         }
         flags = flags | LUN_OP_FLAG_ARITY2;

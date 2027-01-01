@@ -1025,6 +1025,32 @@ fn cmd_lean(root: &Array<U8>, start_idx: U32) -> I32 {
     lrc
 }
 
+local fn lake_argv_push_nul_list(argv: &Array<U8>, list_nul: &Array<U8>, flag_prefix: String) -> Unit {
+    let item: Array<U8> = [];
+    let n = list_nul.length;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var e = p;
+        while e < n && list_nul[e] != 0u8 {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        if e > p {
+            cli_buf_clear(&item);
+            let _ = bytes_slice_append(&item, list_nul, p, e);
+            if flag_prefix != null && flag_prefix.len > 0u32 {
+                argv_push_str(argv, flag_prefix);
+            }
+            argv_push_bytes(argv, &item);
+        }
+        if e < p || e >= n { break; }
+        p = e + 1u32;
+    }
+}
+
 // `dew lake [build|check|run] [--compiler PATH] [DIR]` — pure-Dew Lake workspace driver
 // discovering `lakefile.toml`/`lakefile.lean`, writing `.olean` + `.dewolean` artifacts, and
 // verifying/running the project natively without an external `lake` binary.
@@ -1111,42 +1137,129 @@ local fn cmd_lake(root: &Array<U8>, start_idx: U32) -> I32 {
         return 0;
     }
     let lake_stub_dir: Array<U8> = [];
-    let resolved: Array<U8> = [];
-    if !lean_materialize_olean_stubs(&resolved_raw, &lake_stub_dir, &resolved) {
-        if lake_stub_dir.length > 0u32 { cli_remove_tree(&lake_stub_dir); }
-        ca_err("dew lake", "failed to materialize imported .olean module signatures");
+    if !cli_make_temp_dir("dew-lake-", &lake_stub_dir) {
+        ca_err("dew lake", "failed to create temporary Lake interface directory");
         return 1;
     }
     let cwd: Array<U8> = [];
     let _ = env_cwd(&cwd);
+
+    // Incremental topological per-module verification using proof-stripped `.dewolean` v3 interfaces:
+    // each upstream `.lean` module is verified once (with full proof checking) and cached with its
+    // theorem proof bodies stripped, so downstream modules load only verified signatures + transparent defs!
+    let dep_feats_nul: Array<U8> = [];
+    let dep_files_nul: Array<U8> = [];
+    let rep_empty: Array<U8> = [];
+    let mod_path: Array<U8> = [];
+    let iface_body: Array<U8> = [];
+    let hdr_tag: Array<U8> = [];
+    let feat_flag: Array<U8> = [];
+    let tagged_src: Array<U8> = [];
+    let stub_name: Array<U8> = [];
+    let stub_path: Array<U8> = [];
     let argv: Array<U8> = [];
-    argv_push_bytes(&argv, &compiler);
-    argv_push_str(&argv, "--prove-only");
-    argv_push_str(&argv, "--prove-strict");
-    let fpath: Array<U8> = [];
-    let rlen = resolved.length;
+    var chain_hash = 14695981039346656037u64;
+    var mod_idx = 0u32;
+    let rlen = resolved_raw.length;
     var p = 0u32;
     while p < rlen {
         invariant p <= rlen
         decreases rlen - p
         var e = p;
-        while e < rlen && resolved[e] != 0u8 {
+        while e < rlen && resolved_raw[e] != 0u8 {
             invariant e <= rlen
             decreases rlen - e
             e = e + 1u32;
         }
         if e > p {
-            cli_buf_clear(&fpath);
-            let _ = bytes_slice_append(&fpath, &resolved, p, e);
-            argv_push_bytes(&argv, &fpath);
+            cli_buf_clear(&mod_path);
+            let _ = bytes_slice_append(&mod_path, &resolved_raw, p, e);
+            if lean_olean_is_path(&mod_path) {
+                cli_buf_clear(&iface_body);
+                if !lean_olean_extract_module(&mod_path, &iface_body) {
+                    cli_remove_tree(&lake_stub_dir);
+                    ca_err("dew lake", "failed to materialize imported .olean module signatures");
+                    return 1;
+                }
+                cli_buf_clear(&stub_name);
+                bytes_append_string(&stub_name, "olean_");
+                let _ = append_u64_decimal(&stub_name, u32_pair(mod_idx, 0u32));
+                bytes_append_string(&stub_name, ".lean");
+                cli_buf_clear(&stub_path);
+                let _ = Path::join(&lake_stub_dir, &stub_name, &stub_path);
+                if !Files::write_path(&stub_path, &iface_body) {
+                    cli_remove_tree(&lake_stub_dir);
+                    ca_err("dew lake", "failed to write materialized .olean stub");
+                    return 1;
+                }
+                let _ = bytes_slice_append(&dep_files_nul, &stub_path, 0u32, stub_path.length);
+                dep_files_nul.push(0u8);
+                chain_hash = lean_fnv1a_update(chain_hash, &mod_path);
+                chain_hash = (chain_hash ^ 255u64) * 1099511628211u64;
+                chain_hash = lean_fnv1a_update(chain_hash, &iface_body);
+            } else {
+                let mhash = lean_dewolean_mod_hash(&compiler, &cflags, chain_hash, &mod_path);
+                let cache_hit = !is_run && mhash != 0u64 && lean_dewolean_read_iface(&cache_dir, mhash, &iface_body);
+                if !cache_hit {
+                    cli_buf_clear(&argv);
+                    argv_push_bytes(&argv, &compiler);
+                    argv_push_str(&argv, "--prove-only");
+                    argv_push_str(&argv, "--prove-strict");
+                    argv_push_str(&argv, "-F");
+                    argv_push_str(&argv, "dew_lake_resolved=1");
+                    // Pass verified `-F dewolean_v3_iface_<hex>=<hash>` flags for upstream proof-stripped interfaces
+                    lake_argv_push_nul_list(&argv, &dep_feats_nul, "-F");
+                    // Pass upstream proof-stripped interface files / `.olean` stubs
+                    lake_argv_push_nul_list(&argv, &dep_files_nul, "");
+                    // Target module is ALWAYS passed full & unstripped (no `dewolean_v3_iface_` tag!)
+                    argv_push_bytes(&argv, &mod_path);
+                    let prc = cp_run_with_report(&compiler, &argv, &cwd, &rep_empty, proc_flag_stdout_null());
+                    if prc != 0 {
+                        cli_remove_tree(&lake_stub_dir);
+                        return prc;
+                    }
+                    if mhash != 0u64 {
+                        if !lean_dewolean_write_mod_v3(&cache_dir, mhash, &mod_path, 2u32, &iface_body) {
+                            cli_remove_tree(&lake_stub_dir);
+                            ca_err("dew lake", "failed to write .dewolean v3 module cache");
+                            return 1;
+                        }
+                    }
+                }
+                if mhash != 0u64 {
+                    lean_dewolean_format_iface_tag(mhash, &iface_body, &hdr_tag, &feat_flag);
+                    cli_buf_clear(&tagged_src);
+                    let _ = bytes_slice_append(&tagged_src, &hdr_tag, 0u32, hdr_tag.length);
+                    let _ = bytes_slice_append(&tagged_src, &iface_body, 0u32, iface_body.length);
+                    cli_buf_clear(&stub_name);
+                    bytes_append_string(&stub_name, "iface_");
+                    let _ = append_u64_decimal(&stub_name, u32_pair(mod_idx, 0u32));
+                    bytes_append_string(&stub_name, ".lean");
+                    cli_buf_clear(&stub_path);
+                    let _ = Path::join(&lake_stub_dir, &stub_name, &stub_path);
+                    if !Files::write_path(&stub_path, &tagged_src) {
+                        cli_remove_tree(&lake_stub_dir);
+                        ca_err("dew lake", "failed to write verified .dewolean v3 interface");
+                        return 1;
+                    }
+                    let _ = bytes_slice_append(&dep_feats_nul, &feat_flag, 0u32, feat_flag.length);
+                    dep_feats_nul.push(0u8);
+                    let _ = bytes_slice_append(&dep_files_nul, &stub_path, 0u32, stub_path.length);
+                    dep_files_nul.push(0u8);
+                    chain_hash = mhash;
+                } else {
+                    let _ = bytes_slice_append(&dep_files_nul, &mod_path, 0u32, mod_path.length);
+                    dep_files_nul.push(0u8);
+                    chain_hash = lean_fnv1a_update(chain_hash, &mod_path);
+                    chain_hash = (chain_hash ^ 170u64) * 1099511628211u64;
+                }
+            }
+            mod_idx = mod_idx + 1u32;
         }
         if e < p || e >= rlen { break; }
         p = e + 1u32;
     }
-    let rep_empty: Array<U8> = [];
-    let prc = cp_run_with_report(&compiler, &argv, &cwd, &rep_empty, proc_flag_stdout_null());
-    if lake_stub_dir.length > 0u32 { cli_remove_tree(&lake_stub_dir); }
-    if prc != 0 { return prc; }
+    cli_remove_tree(&lake_stub_dir);
     if key_hash != 0u64 {
         let _ = lean_dewolean_write_env(&cache_dir, key_hash, &resolved_raw, 2u32);
     }

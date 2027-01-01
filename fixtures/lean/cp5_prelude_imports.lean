@@ -23,7 +23,7 @@ theorem cp5_uses_nat_sub_self (n : Nat) : n - n = 0 := by
   exact Nat.sub_self n
 
 theorem cp5_uses_nat_le_trans (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := by
-  have h : a ≤ b := Nat.le_refl a
+  have h : a ≤ a := Nat.le_refl a
   omega
 
 -- --- Reusing theorems from `Init.Data.Int` ---

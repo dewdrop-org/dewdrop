@@ -451,23 +451,35 @@ fn cic_infer_type(arena: CicArena, term: U32, lctx: Words) -> U64 {
 
 fn cic_check_type(arena: CicArena, term: U32, expected_ty: U32, lctx: Words) -> U32 {
     returns(err => err <= CIC_ERR_BAD_PROJ)
+    let saved_t = arena.terms.length;
+    let saved_l = arena.lvls.length;
     // First ensure `expected_ty` itself is a valid type (`expected_ty : Sort u`)
     let re = cic_infer_type(arena, expected_ty, lctx);
     let e0 = u32_low(re);
-    if e0 != CIC_OK { return if e0 <= CIC_ERR_BAD_PROJ { e0 } else { CIC_ERR_INVALID_TERM }; }
+    if e0 != CIC_OK {
+        let _ = cic_arena_reclaim(arena, saved_t, saved_l);
+        return if e0 <= CIC_ERR_BAD_PROJ { e0 } else { CIC_ERR_INVALID_TERM };
+    }
     let se = cic_whnf(arena, u32_high(re));
     if !cic_term_valid(arena, se) || cic_term_tag(arena, se) != CIC_SORT {
+        let _ = cic_arena_reclaim(arena, saved_t, saved_l);
         return CIC_ERR_NOT_SORT;
     }
     // Infer type of `term`
     let rt = cic_infer_type(arena, term, lctx);
     let e1 = u32_low(rt);
-    if e1 != CIC_OK { return if e1 <= CIC_ERR_BAD_PROJ { e1 } else { CIC_ERR_INVALID_TERM }; }
-    let inferred = u32_high(rt);
-    if cic_is_def_eq(arena, inferred, expected_ty, lctx) {
-        return CIC_OK;
+    if e1 != CIC_OK {
+        let _ = cic_arena_reclaim(arena, saved_t, saved_l);
+        return if e1 <= CIC_ERR_BAD_PROJ { e1 } else { CIC_ERR_INVALID_TERM };
     }
-    cic_classify_mismatch(arena, inferred, expected_ty)
+    let inferred = u32_high(rt);
+    let res = if cic_is_def_eq(arena, inferred, expected_ty, lctx) {
+        CIC_OK
+    } else {
+        cic_classify_mismatch(arena, inferred, expected_ty)
+    };
+    let _ = cic_arena_reclaim(arena, saved_t, saved_l);
+    res
 }
 
 // ============================================================================
@@ -1196,7 +1208,7 @@ local fn cic_check_ind_codomain(arena: CicArena, ty: U32, arity: U32, ind_lvl: U
 }
 
 // Cross-checks a constructor declaration's metadata (`CENV_NUM_UPARAMS`, `CENV_AUX1` = nfields,
-// `CENV_AUX2` = nparams, `CENV_AUX3` = `rec_mask | (idx_field_p1 << 16)`) against its actual type.
+// `CENV_AUX2` = nparams, `CENV_AUX3` = `rec_mask | (idx_field_p1 << 16) | (ho_flag << 24)`) against its actual type.
 local fn cic_check_ctor_meta(arena: CicArena, ind_id: U32, ctor_did: U32, ci: U32, lctx: Words) -> U32 {
     returns(err => err <= CIC_ERR_BAD_PROJ)
     let idid = cic_env_find_ind(arena, ind_id);
@@ -1218,6 +1230,7 @@ local fn cic_check_ctor_meta(arena: CicArena, ind_id: U32, ctor_did: U32, ci: U3
     let decl_aux3 = arena.env[crow + CENV_AUX3];
     let decl_rec_mask = decl_aux3 & 0xFFFFu32;
     let decl_idx_p1 = (decl_aux3 >> 16u32) & 0xFFu32;
+    let decl_ho_flag = (decl_aux3 >> 24u32) & 0xFFu32;
     if decl_nfields > CIC_POS_MAX_DEPTH || nparams > CIC_POS_MAX_DEPTH {
         return CIC_ERR_INVALID_TERM;
     }
@@ -1250,6 +1263,8 @@ local fn cic_check_ctor_meta(arena: CicArena, ind_id: U32, ctor_did: U32, ci: U3
 
     var actual_nfields = 0u32;
     var actual_rec_mask = 0u32;
+    var actual_ho_flag = 0u32;
+    var has_fo_rec = false;
     var steps = 0u32;
     while status == CIC_OK && steps < CIC_POS_MAX_DEPTH {
         invariant steps <= CIC_POS_MAX_DEPTH
@@ -1262,49 +1277,64 @@ local fn cic_check_ctor_meta(arena: CicArena, ind_id: U32, ctor_did: U32, ci: U3
         if cic_term_tag(arena, cur) != CIC_FORALLE { break; }
         let fty = cic_term_b(arena, cur);
         if cic_mentions_ind(arena, fty, ind_id) {
-            let fw = cic_whnf(arena, fty);
-            var fhead = fw;
-            var fsteps = 0u32;
-            while fsteps < CIC_MAX_SPINE && cic_term_valid(arena, fhead) && cic_term_tag(arena, fhead) == CIC_APP {
-                invariant fsteps <= CIC_MAX_SPINE
-                decreases CIC_MAX_SPINE - fsteps
-                fhead = cic_term_a(arena, fhead);
-                fsteps = fsteps + 1u32;
-            }
-            if cic_term_valid(arena, fhead) && cic_term_tag(arena, fhead) == CIC_IND &&
-                cic_term_a(arena, fhead) == ind_id {
-                if actual_nfields >= 16u32 {
+            var fw = cic_whnf(arena, fty);
+            var ho_pushed = 0u32;
+            var ho_steps = 0u32;
+            while ho_steps < 16u32 && cic_term_valid(arena, fw) && cic_term_tag(arena, fw) == CIC_FORALLE {
+                invariant ho_steps <= 16u32
+                decreases 16u32 - ho_steps
+                let hdom = cic_term_b(arena, fw);
+                if cic_mentions_ind(arena, hdom, ind_id) {
                     status = CIC_ERR_TYPE_MISMATCH;
                     break;
                 }
-                actual_rec_mask = actual_rec_mask | (1u32 << actual_nfields);
-                if nindices == 1u32 {
-                    if decl_idx_p1 == 0u32 || decl_idx_p1 - 1u32 >= field_fvars.length {
+                let hfid = cic_lctx_fresh_id(lctx);
+                if hfid == 0u32 || !cic_lctx_push(lctx, hfid, hdom, 0u32) {
+                    status = CIC_ERR_FUEL;
+                    break;
+                }
+                ho_pushed = ho_pushed + 1u32;
+                fw = cic_whnf(arena, cic_instantiate(arena, cic_term_c(arena, fw), cic_mk_fvar(arena, hfid, hdom), 0u32));
+                ho_steps = ho_steps + 1u32;
+            }
+            if status == CIC_OK && ho_steps >= 16u32 && cic_term_valid(arena, fw) && cic_term_tag(arena, fw) == CIC_FORALLE {
+                status = CIC_ERR_FUEL;
+            }
+            if status == CIC_OK {
+                let fargs: Array<U32> = [];
+                let fh2 = cic_unwind_app(arena, fw, &fargs);
+                if cic_term_valid(arena, fh2) && cic_term_tag(arena, fh2) == CIC_IND &&
+                    cic_term_a(arena, fh2) == ind_id {
+                    if actual_nfields >= 16u32 || fargs.length != nparams + nindices {
                         status = CIC_ERR_TYPE_MISMATCH;
-                        break;
-                    }
-                    let fargs: Array<U32> = [];
-                    let fh2 = cic_unwind_app(arena, fw, &fargs);
-                    if !cic_term_valid(arena, fh2) || cic_term_tag(arena, fh2) != CIC_IND ||
-                        cic_term_a(arena, fh2) != ind_id || fargs.length != nparams + 1u32 ||
-                        !cic_is_def_eq(arena, fargs[nparams], field_fvars[decl_idx_p1 - 1u32], lctx) {
-                        status = CIC_ERR_TYPE_MISMATCH;
-                        break;
-                    }
-                } else if nindices > 1u32 {
-                    if decl_idx_p1 != 0u32 {
-                        status = CIC_ERR_TYPE_MISMATCH;
-                        break;
-                    }
-                    let fargs: Array<U32> = [];
-                    let fh2 = cic_unwind_app(arena, fw, &fargs);
-                    if !cic_term_valid(arena, fh2) || cic_term_tag(arena, fh2) != CIC_IND ||
-                        cic_term_a(arena, fh2) != ind_id || fargs.length != nparams + nindices {
-                        status = CIC_ERR_TYPE_MISMATCH;
-                        break;
+                    } else {
+                        actual_rec_mask = actual_rec_mask | (1u32 << actual_nfields);
+                        if ho_pushed > 0u32 {
+                            actual_ho_flag = 1u32;
+                        } else {
+                            has_fo_rec = true;
+                            if nindices == 1u32 {
+                                if decl_idx_p1 == 0u32 || decl_idx_p1 - 1u32 >= field_fvars.length ||
+                                    !cic_is_def_eq(arena, fargs[nparams], field_fvars[decl_idx_p1 - 1u32], lctx) {
+                                    status = CIC_ERR_TYPE_MISMATCH;
+                                }
+                            } else if nindices > 1u32 {
+                                if decl_idx_p1 != 0u32 {
+                                    status = CIC_ERR_TYPE_MISMATCH;
+                                }
+                            }
+                        }
                     }
                 }
             }
+            let hp_init = ho_pushed;
+            while ho_pushed > 0u32 {
+                invariant ho_pushed <= hp_init
+                decreases ho_pushed
+                cic_lctx_pop(lctx);
+                ho_pushed = ho_pushed - 1u32;
+            }
+            if status != CIC_OK { break; }
         }
         let fid = cic_lctx_fresh_id(lctx);
         if fid == 0u32 || !cic_lctx_push(lctx, fid, fty, 0u32) {
@@ -1321,9 +1351,9 @@ local fn cic_check_ctor_meta(arena: CicArena, ind_id: U32, ctor_did: U32, ci: U3
     if status == CIC_OK {
         if steps >= CIC_POS_MAX_DEPTH && cic_term_valid(arena, cur) && cic_term_tag(arena, cur) == CIC_FORALLE {
             status = CIC_ERR_FUEL;
-        } else if actual_nfields != decl_nfields || actual_rec_mask != decl_rec_mask {
+        } else if actual_nfields != decl_nfields || actual_rec_mask != decl_rec_mask || actual_ho_flag != decl_ho_flag {
             status = CIC_ERR_TYPE_MISMATCH;
-        } else if (actual_rec_mask == 0u32 || nindices == 0u32) && decl_idx_p1 != 0u32 {
+        } else if (!has_fo_rec || nindices == 0u32) && decl_idx_p1 != 0u32 {
             status = CIC_ERR_TYPE_MISMATCH;
         }
     }
@@ -1658,34 +1688,99 @@ local fn cic_check_rec_decl(arena: CicArena, rec_decl_id: U32, lctx: Words) -> U
             fi = fi + 1u32;
         }
 
-        // 3b. Peel & verify exact IH binders for every recursive field in `ctor_rec_mask`.
+        // 3b. Peel & verify exact IH binders for every recursive field in `ctor_rec_mask`
+        //     (including higher-order recursive fields `∀ a..., Ind p... idx...`).
         var rfi = 0u32;
         while rfi < ctor_nfields && rfi < 16u32 {
             invariant rfi <= ctor_nfields
             decreases ctor_nfields - rfi
             if status != CIC_OK { break; }
             if ((ctor_rec_mask >> rfi) & 1u32) != 0u32 {
-                let fw = cic_whnf(arena, field_tys[rfi]);
-                let fargs: Array<U32> = [];
-                let fhead = cic_unwind_app(arena, fw, &fargs);
-                if !cic_term_valid(arena, fhead) || cic_term_tag(arena, fhead) != CIC_IND ||
-                    cic_term_a(arena, fhead) != ind_id ||
-                    !cic_ind_has_exact_lvls(arena, fhead, ind_nu, ind_u_l0, ind_u_l1) ||
-                    fargs.length != nparams + nindices {
-                    status = CIC_ERR_TYPE_MISMATCH;
-                    break;
-                }
-                var ih_ty = motive_fv;
-                if motive_dep {
-                    var rii = 0u32;
-                    while rii < nindices {
-                        invariant rii <= nindices
-                        decreases nindices - rii
-                        ih_ty = cic_mk_app(arena, ih_ty, fargs[nparams + rii]);
-                        rii = rii + 1u32;
+                var fw = cic_whnf(arena, field_tys[rfi]);
+                let ho_fids: Array<U32> = [];
+                let ho_tys: Array<U32> = [];
+                let ho_bis: Array<U32> = [];
+                var ho_pushed = 0u32;
+                var ho_st = 0u32;
+                while ho_st < 16u32 && cic_term_valid(arena, fw) && cic_term_tag(arena, fw) == CIC_FORALLE {
+                    invariant ho_st <= 16u32
+                    decreases 16u32 - ho_st
+                    let hdom = cic_term_b(arena, fw);
+                    let hbi = cic_term_d(arena, fw);
+                    let hfid = cic_lctx_fresh_id(lctx);
+                    if hfid == 0u32 || !cic_lctx_push(lctx, hfid, hdom, 0u32) {
+                        status = CIC_ERR_FUEL;
+                        break;
                     }
-                    ih_ty = cic_mk_app(arena, ih_ty, field_fvars[rfi]);
+                    ho_pushed = ho_pushed + 1u32;
+                    ho_fids.push(hfid);
+                    ho_tys.push(hdom);
+                    ho_bis.push(hbi);
+                    fw = cic_whnf(arena, cic_instantiate(arena, cic_term_c(arena, fw), cic_mk_fvar(arena, hfid, hdom), 0u32));
+                    ho_st = ho_st + 1u32;
                 }
+                if status == CIC_OK && ho_st >= 16u32 && cic_term_valid(arena, fw) && cic_term_tag(arena, fw) == CIC_FORALLE {
+                    status = CIC_ERR_FUEL;
+                }
+                var ih_ty = 0u32;
+                if status == CIC_OK {
+                    let fargs: Array<U32> = [];
+                    let fhead = cic_unwind_app(arena, fw, &fargs);
+                    if !cic_term_valid(arena, fhead) || cic_term_tag(arena, fhead) != CIC_IND ||
+                        cic_term_a(arena, fhead) != ind_id ||
+                        !cic_ind_has_exact_lvls(arena, fhead, ind_nu, ind_u_l0, ind_u_l1) ||
+                        fargs.length != nparams + nindices {
+                        status = CIC_ERR_TYPE_MISMATCH;
+                    } else {
+                        var rpi = 0u32;
+                        while rpi < nparams && rpi < fargs.length && rpi < param_fvars.length {
+                            invariant rpi <= nparams
+                            decreases nparams - rpi
+                            if !cic_is_def_eq(arena, fargs[rpi], param_fvars[rpi], lctx) {
+                                status = CIC_ERR_TYPE_MISMATCH;
+                                break;
+                            }
+                            rpi = rpi + 1u32;
+                        }
+                        if status == CIC_OK {
+                            ih_ty = motive_fv;
+                            if motive_dep {
+                                var rii = 0u32;
+                                while rii < nindices {
+                                    invariant rii <= nindices
+                                    decreases nindices - rii
+                                    ih_ty = cic_mk_app(arena, ih_ty, fargs[nparams + rii]);
+                                    rii = rii + 1u32;
+                                }
+                                var fval_app = field_fvars[rfi];
+                                var hi_a = 0u32;
+                                while hi_a < ho_fids.length {
+                                    invariant hi_a <= ho_fids.length
+                                    decreases ho_fids.length - hi_a
+                                    fval_app = cic_mk_app(arena, fval_app, cic_mk_fvar(arena, ho_fids[hi_a], ho_tys[hi_a]));
+                                    hi_a = hi_a + 1u32;
+                                }
+                                ih_ty = cic_mk_app(arena, ih_ty, fval_app);
+                            }
+                            var hk = ho_fids.length;
+                            while hk > 0u32 && ih_ty != 0u32 {
+                                invariant hk <= ho_fids.length
+                                decreases hk
+                                hk = hk - 1u32;
+                                let abs_b = cic_abstract(arena, ih_ty, ho_fids[hk], 0u32);
+                                ih_ty = cic_mk_foralle(arena, 0u32, ho_tys[hk], abs_b, ho_bis[hk]);
+                            }
+                        }
+                    }
+                }
+                let hp_i = ho_pushed;
+                while ho_pushed > 0u32 {
+                    invariant ho_pushed <= hp_i
+                    decreases ho_pushed
+                    cic_lctx_pop(lctx);
+                    ho_pushed = ho_pushed - 1u32;
+                }
+                if status != CIC_OK { break; }
                 min_cur = cic_whnf(arena, min_cur);
                 if ih_ty == 0u32 || !cic_term_valid(arena, min_cur) ||
                     cic_term_tag(arena, min_cur) != CIC_FORALLE ||
@@ -1982,10 +2077,11 @@ local fn cic_check_builtin_const_decl(
 
     // 2. Kernel fast-path `Nat` reduction primitives (`1001..1004`, `1043..1053`)
     let is_nat_def = name_id == CIC_BUILTIN_NAT_ADD || name_id == CIC_BUILTIN_NAT_MUL ||
-        name_id == CIC_BUILTIN_NAT_PRED || name_id == CIC_BUILTIN_NAT_SUB;
+        name_id == CIC_BUILTIN_NAT_PRED || name_id == CIC_BUILTIN_NAT_SUB ||
+        name_id == CIC_BUILTIN_NAT_POW;
     let is_nat_cmp = name_id == CIC_BUILTIN_NAT_BEQ || name_id == CIC_BUILTIN_NAT_BLE;
     let is_nat_ax = is_nat_cmp || name_id == CIC_BUILTIN_NAT_DIV || name_id == CIC_BUILTIN_NAT_MOD ||
-        name_id == CIC_BUILTIN_NAT_POW || name_id == CIC_BUILTIN_NAT_GCD ||
+        name_id == CIC_BUILTIN_NAT_GCD ||
         name_id == CIC_BUILTIN_NAT_LAND || name_id == CIC_BUILTIN_NAT_LOR ||
         name_id == CIC_BUILTIN_NAT_XOR || name_id == CIC_BUILTIN_NAT_SHL ||
         name_id == CIC_BUILTIN_NAT_SHR;
@@ -1995,11 +2091,39 @@ local fn cic_check_builtin_const_decl(
     if cic_env_find_ind(arena, CIC_BUILTIN_NAT) == 0u32 { return CIC_ERR_UNKNOWN_CONST; }
     let cnat = cic_mk_ind(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32);
     if is_nat_cmp {
-        if kind != CDECL_AXIOM { return CIC_ERR_TYPE_MISMATCH; }
+        if kind != CDECL_DEF { return CIC_ERR_TYPE_MISMATCH; }
         if cic_env_find_ind(arena, CIC_BUILTIN_BOOL) == 0u32 { return CIC_ERR_UNKNOWN_CONST; }
         let cbool = cic_mk_ind(arena, CIC_BUILTIN_BOOL, 0u32, 0u32, 0u32);
         let exp_cmp = cic_k_arrow(arena, cnat, cic_k_arrow(arena, cnat, cbool));
-        return if cic_is_def_eq(arena, ty, exp_cmp, lctx) { CIC_OK } else { CIC_ERR_TYPE_MISMATCH };
+        if !cic_is_def_eq(arena, ty, exp_cmp, lctx) { return CIC_ERR_TYPE_MISMATCH; }
+        let bfalse = cic_mk_ctor(arena, CIC_BUILTIN_BOOL, 0u32, 0u32, 0u32);
+        let btrue = cic_mk_ctor(arena, CIC_BUILTIN_BOOL, 1u32, 0u32, 0u32);
+        let nz_c = cic_mk_ctor(arena, CIC_BUILTIN_NAT, 0u32, 0u32, 0u32);
+        let ns_c = cic_mk_ctor(arena, CIC_BUILTIN_NAT, 1u32, 0u32, 0u32);
+        let fa_id = cic_lctx_fresh_id(lctx);
+        if fa_id == 0u32 || !cic_lctx_push(lctx, fa_id, cnat, 0u32) { return CIC_ERR_FUEL; }
+        let fb_id = cic_lctx_fresh_id(lctx);
+        if fb_id == 0u32 || !cic_lctx_push(lctx, fb_id, cnat, 0u32) {
+            cic_lctx_pop(lctx);
+            return CIC_ERR_FUEL;
+        }
+        let fa_c = cic_mk_fvar(arena, fa_id, cnat);
+        let fb_c = cic_mk_fvar(arena, fb_id, cnat);
+        let sa_c = cic_mk_app(arena, ns_c, fa_c);
+        let sb_c = cic_mk_app(arena, ns_c, fb_c);
+        let cmp_ok = if name_id == CIC_BUILTIN_NAT_BEQ {
+            cic_is_def_eq(arena, cic_k_app2(arena, val, nz_c, nz_c), btrue, lctx) &&
+                cic_is_def_eq(arena, cic_k_app2(arena, val, nz_c, sb_c), bfalse, lctx) &&
+                cic_is_def_eq(arena, cic_k_app2(arena, val, sa_c, nz_c), bfalse, lctx) &&
+                cic_is_def_eq(arena, cic_k_app2(arena, val, sa_c, sb_c), cic_k_app2(arena, val, fa_c, fb_c), lctx)
+        } else {
+            cic_is_def_eq(arena, cic_k_app2(arena, val, nz_c, fb_c), btrue, lctx) &&
+                cic_is_def_eq(arena, cic_k_app2(arena, val, sa_c, nz_c), bfalse, lctx) &&
+                cic_is_def_eq(arena, cic_k_app2(arena, val, sa_c, sb_c), cic_k_app2(arena, val, fa_c, fb_c), lctx)
+        };
+        cic_lctx_pop(lctx);
+        cic_lctx_pop(lctx);
+        return if cmp_ok { CIC_OK } else { CIC_ERR_TYPE_MISMATCH };
     }
     if is_nat_ax {
         if kind != CDECL_AXIOM { return CIC_ERR_TYPE_MISMATCH; }
@@ -2057,6 +2181,18 @@ local fn cic_check_builtin_const_decl(
                             lctx
                         );
                 }
+            } else if name_id == CIC_BUILTIN_NAT_POW {
+                if cic_env_find_const(arena, CIC_BUILTIN_NAT_MUL) != 0u32 {
+                    let c_mul = cic_mk_const(arena, CIC_BUILTIN_NAT_MUL, 0u32, 0u32, 0u32);
+                    let none = cic_mk_app(arena, nsucc, nzero);
+                    peano_ok = cic_is_def_eq(arena, cic_k_app2(arena, val, fa, nzero), none, lctx) &&
+                        cic_is_def_eq(
+                            arena,
+                            cic_k_app2(arena, val, fa, cic_mk_app(arena, nsucc, fb)),
+                            cic_k_app2(arena, c_mul, cic_k_app2(arena, val, fa, fb), fa),
+                            lctx
+                        );
+                }
             }
             cic_lctx_pop(lctx);
         }
@@ -2099,6 +2235,11 @@ fn cic_check_decl(arena: CicArena, decl_id: U32) -> U32 {
     }
 
     if kind == CDECL_DEF || kind == CDECL_THM {
+        if kind == CDECL_THM &&
+            (arena.env[row + CENV_AUX4] & (CENV_FLAG_VERIFIED | CENV_FLAG_THM_ERASED)) ==
+                (CENV_FLAG_VERIFIED | CENV_FLAG_THM_ERASED) {
+            return CIC_OK;
+        }
         let val = arena.env[row + CENV_VALUE];
         if !cic_term_lvl_params_ok(arena, ty, num_up, CIC_TC_MAX_FUEL) ||
             !cic_term_lvl_params_ok(arena, val, num_up, CIC_TC_MAX_FUEL) {
@@ -2107,8 +2248,13 @@ fn cic_check_decl(arena: CicArena, decl_id: U32) -> U32 {
         // `decl_id` is NOT yet marked verified, so self/cyclic references fail closed (`CIC_ERR_UNKNOWN_CONST`).
         let cerr = cic_check_type(arena, val, ty, &lctx);
         if cerr != CIC_OK { return cerr; }
+        let dname = arena.env[row + CENV_NAME];
+        if (dname == CIC_BUILTIN_NAT_BEQ || dname == CIC_BUILTIN_NAT_BLE) &&
+            arena.env[row + CENV_AUX0] == CDEF_OPAQUE {
+            return CIC_ERR_TYPE_MISMATCH;
+        }
         let berr = cic_check_builtin_const_decl(
-            arena, u32_pair(kind, arena.env[row + CENV_NAME]), u32_pair(num_up, ty), val, &lctx
+            arena, u32_pair(kind, dname), u32_pair(num_up, ty), val, &lctx
         );
         if berr != CIC_OK { return berr; }
         cic_env_mark_verified(arena, decl_id);
@@ -2372,6 +2518,9 @@ local recursive fn cic_collect_term_axioms_rec(arena: CicArena, term: U32, visit
         if kind == CDECL_AXIOM {
             return cic_classify_axiom_row(arena, row);
         }
+        if kind == CDECL_THM && (arena.env[row + CENV_AUX4] & CENV_FLAG_THM_ERASED) != 0u32 {
+            return arena.env[row + CENV_AUX4] & 31u32;
+        }
         if cic_visited_has(visited, did) { return 0u32; }
         if visited.length >= CIC_MAX_ENV_DECLS { return CIC_AX_FAIL_CLOSED; }
         visited.push(did);
@@ -2488,9 +2637,175 @@ fn cic_collect_axioms(arena: CicArena, decl_id: U32) -> U32 {
         return cic_collect_term_axioms_rec(arena, arena.env[row + CENV_TYPE], &visited, CIC_TC_MAX_FUEL) & 31u32;
     }
     if kind != CDECL_DEF && kind != CDECL_THM { return CIC_AX_FAIL_CLOSED; }
+    if kind == CDECL_THM && (arena.env[row + CENV_AUX4] & CENV_FLAG_THM_ERASED) != 0u32 {
+        return arena.env[row + CENV_AUX4] & 31u32;
+    }
     let m1 = cic_collect_term_axioms_rec(arena, arena.env[row + CENV_TYPE], &visited, CIC_TC_MAX_FUEL);
     let m2 = cic_collect_term_axioms_rec(arena, arena.env[row + CENV_VALUE], &visited, CIC_TC_MAX_FUEL);
     (m1 | m2) & 31u32
+}
+
+// Verifies every universe level node (including `CLVL_CONS` spines) reachable from `lvl`
+// has ID `<= keep_lvls` (fail-closed on fuel exhaustion).
+local recursive fn cic_lvl_within_rec(arena: CicArena, lvl: U32, keep_lvls: U32, fuel: U32) -> Bool {
+    decreases fuel
+    if fuel == 0u32 || lvl == 0u32 || lvl > keep_lvls || !cic_lvl_valid(arena, lvl) { return false; }
+    let tag = cic_lvl_tag(arena, lvl);
+    if tag == CLVL_ZERO || tag == CLVL_PARAM { return true; }
+    if tag == CLVL_SUCC {
+        return cic_lvl_within_rec(arena, cic_lvl_a(arena, lvl), keep_lvls, fuel - 1u32);
+    }
+    if tag == CLVL_MAX || tag == CLVL_IMAX || tag == CLVL_CONS {
+        return cic_lvl_within_rec(arena, cic_lvl_a(arena, lvl), keep_lvls, fuel - 1u32) &&
+            cic_lvl_within_rec(arena, cic_lvl_b(arena, lvl), keep_lvls, fuel - 1u32);
+    }
+    false
+}
+
+local fn cic_lvl_pair_within(arena: CicArena, l0: U32, l1: U32, nl: U32, keep_lvls: U32) -> Bool {
+    returns(ok => !ok || nl <= CIC_MAX_UPARAMS)
+    if nl == 0u32 { return true; }
+    if nl > CIC_MAX_UPARAMS { return false; }
+    if !cic_lvl_within_rec(arena, l0, keep_lvls, CIC_LVL_MAX_FUEL) { return false; }
+    if nl >= 2u32 && !cic_lvl_within_rec(arena, l1, keep_lvls, CIC_LVL_MAX_FUEL) { return false; }
+    true
+}
+
+// Verifies every term ID and universe level ID reachable from `term` (including `CIC_FVAR` types
+// and `CLVL_CONS` level lists) lies within `(keep_terms, keep_lvls)`.
+local recursive fn cic_term_within_watermarks(
+    arena: CicArena,
+    term: U32,
+    limits: U64,
+    fuel: U32
+) -> Bool {
+    decreases fuel
+    let keep_terms = u32_low(limits);
+    let keep_lvls = u32_high(limits);
+    if fuel == 0u32 || term == 0u32 || term > keep_terms || !cic_term_valid(arena, term) {
+        return false;
+    }
+    let tag = cic_term_tag(arena, term);
+    if tag == CIC_SORT {
+        return cic_lvl_within_rec(arena, cic_term_a(arena, term), keep_lvls, CIC_LVL_MAX_FUEL);
+    }
+    if tag == CIC_FVAR {
+        let fty = cic_term_b(arena, term);
+        return fty == 0u32 || cic_term_within_watermarks(arena, fty, limits, fuel - 1u32);
+    }
+    if tag == CIC_CONST || tag == CIC_IND {
+        return cic_lvl_pair_within(arena, cic_term_b(arena, term), cic_term_c(arena, term), cic_term_d(arena, term), keep_lvls);
+    }
+    if tag == CIC_CTOR || tag == CIC_REC {
+        let d = cic_term_d(arena, term);
+        return cic_lvl_pair_within(arena, cic_term_c(arena, term), cic_unpack_lvl1(d), cic_unpack_nlvls(d), keep_lvls);
+    }
+    if tag == CIC_APP {
+        return cic_term_within_watermarks(arena, cic_term_a(arena, term), limits, fuel - 1u32) &&
+            cic_term_within_watermarks(arena, cic_term_b(arena, term), limits, fuel - 1u32);
+    }
+    if tag == CIC_LAM || tag == CIC_FORALLE {
+        return cic_term_within_watermarks(arena, cic_term_b(arena, term), limits, fuel - 1u32) &&
+            cic_term_within_watermarks(arena, cic_term_c(arena, term), limits, fuel - 1u32);
+    }
+    if tag == CIC_LETE {
+        return cic_term_within_watermarks(arena, cic_term_b(arena, term), limits, fuel - 1u32) &&
+            cic_term_within_watermarks(arena, cic_term_c(arena, term), limits, fuel - 1u32) &&
+            cic_term_within_watermarks(arena, cic_term_d(arena, term), limits, fuel - 1u32);
+    }
+    if tag == CIC_PROJ {
+        return cic_term_within_watermarks(arena, cic_term_c(arena, term), limits, fuel - 1u32);
+    }
+    true
+}
+
+// Trusted theorem proof-memory reclamation:
+// Once `decl_id` (a `CDECL_THM`) has passed `cic_check_decl`, computes and caches its exact
+// transitive `CIC_AX_*` axiom mask in `CENV_AUX4`, erases `CENV_VALUE` (sound by proof
+// irrelevance — `CDECL_THM` is always opaque), and reclaims all transient proof term/level
+// nodes allocated after `(saved_terms_len, saved_lvls_len)`.
+// Fails closed (leaves arena untouched and returns `false`) unless:
+//   - `decl_id` is the latest env entry (`decl_id == cic_env_count(arena)`),
+//   - `decl_id` is a verified, not-yet-erased `CDECL_THM`,
+//   - EVERY term and universe level reachable from `CENV_TYPE` lies within `(saved_terms_len, saved_lvls_len)`,
+//   - `saved_terms_len` and `saved_lvls_len` are stride-aligned within arena bounds.
+fn cic_finalize_thm_reclaim(
+    arena: CicArena,
+    decl_id: U32,
+    saved_terms_len: U32,
+    saved_lvls_len: U32
+) -> Bool {
+    returns(ok => !ok || decl_id >= 1u32)
+    if decl_id == 0u32 || decl_id != cic_env_count(arena) { return false; }
+    if saved_terms_len > arena.terms.length || saved_terms_len % CIC_TERM_STRIDE != 0u32 { return false; }
+    if saved_lvls_len > arena.lvls.length || saved_lvls_len % CIC_LVL_STRIDE != 0u32 { return false; }
+    let row = cic_env_row(arena, decl_id);
+    if row == U32_MAX || row + CENV_STRIDE > arena.env.length { return false; }
+    if arena.env[row + CENV_KIND] != CDECL_THM { return false; }
+    let raw_aux4 = arena.env[row + CENV_AUX4];
+    if (raw_aux4 & CENV_FLAG_VERIFIED) == 0u32 || (raw_aux4 & CENV_FLAG_THM_ERASED) != 0u32 {
+        return false;
+    }
+    let ty = arena.env[row + CENV_TYPE];
+    let keep_terms = saved_terms_len / CIC_TERM_STRIDE;
+    let keep_lvls = saved_lvls_len / CIC_LVL_STRIDE;
+    if ty == 0u32 || ty > keep_terms { return false; }
+    if !cic_term_within_watermarks(arena, ty, u32_pair(keep_terms, keep_lvls), CIC_TC_MAX_FUEL) {
+        return false;
+    }
+    prove decl_id >= 1u32 && ty >= 1u32 && ty <= keep_terms
+    let ax_mask = cic_collect_axioms(arena, decl_id);
+    if !cic_env_seal_thm_erased(arena, decl_id, ax_mask) { return false; }
+    let _ = cic_arena_reclaim(arena, saved_terms_len, saved_lvls_len);
+    true
+}
+
+// Trusted kernel check for a pre-verified proof-stripped `.dewolean` v3 theorem interface:
+// verifies `decl_id` is an unverified `CDECL_THM` with `CENV_VALUE == 0`, checks that its
+// type `ty` has valid universe parameters and inhabits `Prop` (`Sort 0`), collects transitive
+// axioms from `ty`, and seals it write-once as `CENV_FLAG_VERIFIED | CENV_FLAG_THM_ERASED`.
+fn cic_check_verified_iface_thm(arena: CicArena, decl_id: U32, dep_ax_mask: U32) -> U32 {
+    returns(err => err <= CIC_ERR_BAD_PROJ)
+    if decl_id == 0u32 { return CIC_ERR_INVALID_TERM; }
+    let row = cic_env_row(arena, decl_id);
+    if row == U32_MAX || row + CENV_STRIDE > arena.env.length { return CIC_ERR_INVALID_TERM; }
+    if arena.env[row + CENV_KIND] != CDECL_THM { return CIC_ERR_INVALID_TERM; }
+    if arena.env[row + CENV_VALUE] != 0u32 { return CIC_ERR_INVALID_TERM; }
+    let raw_aux4 = arena.env[row + CENV_AUX4];
+    if (raw_aux4 & (CENV_FLAG_VERIFIED | CENV_FLAG_THM_ERASED)) != 0u32 {
+        return CIC_ERR_INVALID_TERM;
+    }
+    let num_up = arena.env[row + CENV_NUM_UPARAMS];
+    if num_up > CIC_MAX_UPARAMS { return CIC_ERR_UNIVERSE_ARITY; }
+    let ty = arena.env[row + CENV_TYPE];
+    if ty == 0u32 || !cic_term_valid(arena, ty) { return CIC_ERR_INVALID_TERM; }
+    if !cic_term_lvl_params_ok(arena, ty, num_up, CIC_TC_MAX_FUEL) {
+        return CIC_ERR_UNIVERSE_ARITY;
+    }
+    let lctx: Array<U32> = [];
+    cic_lctx_init(&lctx);
+    let r = cic_infer_type(arena, ty, &lctx);
+    let e = u32_low(r);
+    if e != CIC_OK { return if e <= CIC_ERR_BAD_PROJ { e } else { CIC_ERR_INVALID_TERM }; }
+    let s = cic_whnf(arena, u32_high(r));
+    if !cic_term_valid(arena, s) || cic_term_tag(arena, s) != CIC_SORT {
+        return CIC_ERR_NOT_SORT;
+    }
+    if !cic_level_eq(arena, cic_term_a(arena, s), cic_lvl_zero(arena)) {
+        return CIC_ERR_TYPE_MISMATCH;
+    }
+    let berr = cic_check_builtin_const_decl(
+        arena, u32_pair(CDECL_THM, arena.env[row + CENV_NAME]), u32_pair(num_up, ty), 0u32, &lctx
+    );
+    if berr != CIC_OK { return berr; }
+    let visited: Array<U32> = [decl_id];
+    let ty_ax = cic_collect_term_axioms_rec(arena, ty, &visited, CIC_TC_MAX_FUEL);
+    cic_env_mark_verified(arena, decl_id);
+    if !cic_env_seal_thm_erased(arena, decl_id, (ty_ax | dep_ax_mask) & 31u32) {
+        cic_env_clear_flags(arena, decl_id);
+        return CIC_ERR_INVALID_TERM;
+    }
+    CIC_OK
 }
 
 // ============================================================================
@@ -3340,6 +3655,199 @@ spec fn cic_test_kernel_ind_ctor_axiom_collected() -> Bool {
     (cic_collect_axioms(arena, wrap_did) & CIC_AX_USER_AXIOM) != 0u32
 }
 
+// Wave 1 proof-memory reclaim soundness test:
+// Verifies that:
+//   1. `cic_env_add` strips forged `CENV_FLAG_THM_ERASED` bits from `aux4`.
+//   2. `cic_finalize_thm_reclaim` erases `CENV_VALUE`, shrinks `cic_term_count(arena)` back
+//      to `saved_terms_len / 6`, keeps `arena.ht` lookups intact, preserves transitive
+//      `CIC_AX_USER_AXIOM` / `CIC_AX_SORRY` via `cic_collect_axioms`, and allows subsequent
+//      theorems to reference the erased theorem and pass `cic_check_decl`.
+spec fn cic_test_kernel_thm_proof_reclaim_sound() -> Bool {
+    let terms_buf: Array<U32> = [];
+    let lvls_buf: Array<U32> = [];
+    let env_buf: Array<U32> = [];
+    let ht_buf: Array<U32> = [];
+    let arena = CicArena::{
+        terms: &terms_buf; lvls: &lvls_buf; env: &env_buf; ht: &ht_buf;
+    };
+    let l0 = cic_lvl_zero(arena);
+    let prop = cic_mk_sort(arena, l0);
+    // Axiom `P : Prop` (id 300) and `p_ax : P` (id 301)
+    let p_did = cic_env_add(arena, u32_pair(CDECL_AXIOM, 300u32), u32_pair(0u32, prop), 0u64, 0u64, 0u64);
+    if cic_check_decl(arena, p_did) != CIC_OK { return false; }
+    let cp = cic_mk_const(arena, 300u32, 0u32, 0u32, 0u32);
+    let pax_did = cic_env_add(arena, u32_pair(CDECL_AXIOM, 301u32), u32_pair(0u32, cp), 0u64, 0u64, 0u64);
+    if cic_check_decl(arena, pax_did) != CIC_OK { return false; }
+    let cpax = cic_mk_const(arena, 301u32, 0u32, 0u32, 0u32);
+    let thm_ty = cic_mk_foralle(arena, 1u32, cp, cp, CIC_BI_DEFAULT);
+
+    // 1. Forged `CENV_FLAG_THM_ERASED` in `cic_env_add` MUST be stripped
+    let saved_env_forg = arena.env.length;
+    let forg_did = cic_env_add(
+        arena, u32_pair(CDECL_THM, 302u32), u32_pair(0u32, thm_ty),
+        u32_pair(0u32, CDEF_OPAQUE), 0u64, u32_pair(0u32, CENV_FLAG_THM_ERASED | CENV_FLAG_VERIFIED)
+    );
+    if forg_did == 0u32 { return false; }
+    let frow = cic_env_row(arena, forg_did);
+    if frow == U32_MAX || (arena.env[frow + CENV_AUX4] & (CENV_FLAG_THM_ERASED | CENV_FLAG_VERIFIED)) != 0u32 {
+        return false;
+    }
+    if cic_check_decl(arena, forg_did) == CIC_OK { return false; }
+    cic_env_rollback(arena, saved_env_forg);
+
+    // 2. Verify theorem `t1 : P -> P` with a multi-node proof `fun _ => (fun x => x) p_ax`
+    let saved_terms = arena.terms.length;
+    let saved_lvls = arena.lvls.length;
+    let b0 = cic_mk_bvar(arena, 0u32);
+    let id_lam = cic_mk_lam(arena, 2u32, cp, b0, CIC_BI_DEFAULT);
+    let app_pf = cic_mk_app(arena, id_lam, cpax);
+    let t1_val = cic_mk_lam(arena, 1u32, cp, app_pf, CIC_BI_DEFAULT);
+    if arena.terms.length <= saved_terms { return false; }
+    let t1_did = cic_env_add(
+        arena, u32_pair(CDECL_THM, 303u32), u32_pair(0u32, thm_ty),
+        u32_pair(t1_val, CDEF_OPAQUE), 0u64, 0u64
+    );
+    if t1_did == 0u32 || cic_check_decl(arena, t1_did) != CIC_OK { return false; }
+    if !cic_finalize_thm_reclaim(arena, t1_did, saved_terms, saved_lvls) { return false; }
+    // Write-once sealing & flag preservation: re-sealing with 0 mask MUST fail, and
+    // `cic_env_mark_verified`/`cic_env_clear_flags`/`cic_check_decl` MUST preserve `THM_ERASED` + axiom mask!
+    if cic_env_seal_thm_erased(arena, t1_did, 0u32) { return false; }
+    cic_env_mark_verified(arena, t1_did);
+    cic_env_clear_flags(arena, t1_did);
+    if cic_check_decl(arena, t1_did) != CIC_OK { return false; }
+    // Proof terms MUST be reclaimed!
+    if arena.terms.length != saved_terms || arena.lvls.length != saved_lvls { return false; }
+    let t1_row = cic_env_row(arena, t1_did);
+    if t1_row == U32_MAX || arena.env[t1_row + CENV_VALUE] != 0u32 { return false; }
+    // Cached axiom footprint MUST still report `CIC_AX_USER_AXIOM`!
+    if (cic_collect_axioms(arena, t1_did) & CIC_AX_USER_AXIOM) == 0u32 { return false; }
+    // Hash-consing of existing terms MUST still hit exact IDs!
+    if cic_mk_const(arena, 300u32, 0u32, 0u32, 0u32) != cp { return false; }
+
+    // 3. Subsequent theorem `t2 : P -> P` calling erased `t1` MUST reject too-small level watermark,
+    //    then accept valid watermark and inherit `CIC_AX_USER_AXIOM`!
+    let saved_terms2 = arena.terms.length;
+    let saved_lvls2 = arena.lvls.length;
+    let ct1 = cic_mk_const(arena, 303u32, 0u32, 0u32, 0u32);
+    let t2_val = cic_mk_lam(arena, 3u32, cp, cic_mk_app(arena, ct1, cic_mk_bvar(arena, 0u32)), CIC_BI_DEFAULT);
+    let t2_did = cic_env_add(
+        arena, u32_pair(CDECL_THM, 304u32), u32_pair(0u32, thm_ty),
+        u32_pair(t2_val, CDEF_OPAQUE), 0u64, 0u64
+    );
+    if t2_did == 0u32 || cic_check_decl(arena, t2_did) != CIC_OK { return false; }
+    // Mismatched `saved_terms2 = 0` MUST fail closed without erasing!
+    if cic_finalize_thm_reclaim(arena, t2_did, 0u32, saved_lvls2) { return false; }
+    if !cic_finalize_thm_reclaim(arena, t2_did, saved_terms2, saved_lvls2) { return false; }
+    // Verify `cic_check_verified_iface_thm`: rejects non-Prop (`Sort 1`), accepts `Prop` with erased body
+    let bad_if_did = cic_env_add(
+        arena, u32_pair(CDECL_THM, 305u32), u32_pair(0u32, prop),
+        u32_pair(0u32, CDEF_OPAQUE), 0u64, 0u64
+    );
+    if bad_if_did == 0u32 || cic_check_verified_iface_thm(arena, bad_if_did, 0u32) == CIC_OK { return false; }
+    let ok_if_did = cic_env_add(
+        arena, u32_pair(CDECL_THM, 306u32), u32_pair(0u32, thm_ty),
+        u32_pair(0u32, CDEF_OPAQUE), 0u64, 0u64
+    );
+    if ok_if_did == 0u32 || cic_check_verified_iface_thm(arena, ok_if_did, 0u32) != CIC_OK { return false; }
+    arena.terms.length >= saved_terms2 &&
+        (cic_collect_axioms(arena, t2_did) & CIC_AX_USER_AXIOM) != 0u32 &&
+        (cic_collect_axioms(arena, ok_if_did) & CIC_AX_USER_AXIOM) != 0u32
+}
+
+// Helper for Wave 6 higher-order recursive inductive kernel soundness specs
+// (`WTree : Prop | node (f : A → WTree) : WTree`).
+local fn cic_test_ho_rec_case(ctor_aux3: U32) -> U32 {
+    prove CIC_OK == 0u32
+    let terms_buf: Array<U32> = [];
+    let lvls_buf: Array<U32> = [];
+    let env_buf: Array<U32> = [];
+    let ht_buf: Array<U32> = [];
+    let arena = CicArena::{
+        terms: &terms_buf;
+        lvls: &lvls_buf;
+        env: &env_buf;
+        ht: &ht_buf;
+    };
+    let l0 = cic_lvl_zero(arena);
+    let l1 = cic_lvl_succ(arena, l0);
+    let prop = cic_mk_sort(arena, l0);
+    let type0 = cic_mk_sort(arena, l1);
+    let b0 = cic_mk_bvar(arena, 0u32);
+    let b1 = cic_mk_bvar(arena, 1u32);
+    let b2 = cic_mk_bvar(arena, 2u32);
+
+    let ca_did = cic_env_add(arena, u32_pair(CDECL_AXIOM, 400u32), u32_pair(0u32, type0), 0u64, 0u64, 0u64);
+    if ca_did == 0u32 || cic_check_decl(arena, ca_did) != CIC_OK { return CIC_ERR_INVALID_TERM; }
+    let ca = cic_mk_const(arena, 400u32, 0u32, 0u32, 0u32);
+
+    let wtree = cic_mk_ind(arena, 402u32, 0u32, 0u32, 0u32);
+    let ho_f_ty = cic_mk_foralle(arena, 1u32, ca, wtree, CIC_BI_DEFAULT);
+    let ctor_ty = cic_mk_foralle(arena, 2u32, ho_f_ty, wtree, CIC_BI_DEFAULT);
+    let mot_ty = cic_mk_foralle(arena, 3u32, wtree, prop, CIC_BI_DEFAULT);
+    let ih_ty = cic_mk_foralle(arena, 1u32, ca, cic_mk_app(arena, b2, cic_mk_app(arena, b1, b0)), CIC_BI_DEFAULT);
+    let wctor = cic_mk_ctor(arena, 402u32, 0u32, 0u32, 0u32);
+    let minor_ty = cic_mk_foralle(arena, 2u32, ho_f_ty,
+        cic_mk_foralle(arena, 4u32, ih_ty, cic_mk_app(arena, b2, cic_mk_app(arena, wctor, b1)), CIC_BI_DEFAULT),
+        CIC_BI_DEFAULT);
+    let rec_ty = cic_mk_foralle(arena, 5u32, mot_ty,
+        cic_mk_foralle(arena, 6u32, minor_ty,
+            cic_mk_foralle(arena, 7u32, wtree, cic_mk_app(arena, b2, b0), CIC_BI_DEFAULT),
+            CIC_BI_DEFAULT),
+        CIC_BI_DEFAULT);
+    let ind_did = cic_env_add(arena, u32_pair(CDECL_IND, 402u32), u32_pair(0u32, prop), 0u64, u32_pair(1u32, CIND_FLAG_PROP), u32_pair(l0, 0u32));
+    let _ = cic_env_add(arena, u32_pair(CDECL_CTOR, 403u32), u32_pair(0u32, ctor_ty), u32_pair(402u32, 0u32), u32_pair(1u32, 0u32), u32_pair(ctor_aux3, 0u32));
+    let _ = cic_env_add(arena, u32_pair(CDECL_REC, 404u32), u32_pair(0u32, rec_ty), u32_pair(402u32, 0u32), u32_pair(0u32, (1u32 << 16u32) | 1u32), u32_pair(0u32, 2u32));
+    if ind_did == 0u32 { return CIC_ERR_INVALID_TERM; }
+    cic_check_decl(arena, ind_did)
+}
+
+spec fn cic_test_kernel_ho_rec_forged_rejected() -> Bool {
+    cic_test_ho_rec_case(1u32) != CIC_OK && cic_test_ho_rec_case(1u32 | (2u32 << 24u32)) != CIC_OK
+}
+
+spec fn cic_test_kernel_ho_rec_valid_accepted() -> Bool {
+    cic_test_ho_rec_case(1u32 | (1u32 << 24u32)) == CIC_OK
+}
+
+// Soundness check for O(1) LIFO transient WHNF term reclamation in `cic_is_def_eq` / `cic_check_type`.
+spec fn cic_test_kernel_transient_reclaim_sound() -> Bool {
+    let terms_buf: Array<U32> = [];
+    let lvls_buf: Array<U32> = [];
+    let env_buf: Array<U32> = [];
+    let ht_buf: Array<U32> = [];
+    let arena = CicArena::{
+        terms: &terms_buf;
+        lvls: &lvls_buf;
+        env: &env_buf;
+        ht: &ht_buf;
+    };
+    let l0 = cic_lvl_zero(arena);
+    let l1 = cic_lvl_succ(arena, l0);
+    let prop = cic_mk_sort(arena, l0);
+    let type0 = cic_mk_sort(arena, l1);
+    let b0 = cic_mk_bvar(arena, 0u32);
+    let lctx: Array<U32> = [];
+    cic_lctx_init(&lctx);
+    let ca_did = cic_env_add(arena, u32_pair(CDECL_AXIOM, 410u32), u32_pair(0u32, type0), 0u64, 0u64, 0u64);
+    if ca_did == 0u32 || cic_check_decl(arena, ca_did) != CIC_OK { return false; }
+    let ca = cic_mk_const(arena, 410u32, 0u32, 0u32, 0u32);
+    let id_t = cic_mk_lam(arena, 1u32, type0, b0, CIC_BI_DEFAULT);
+    let redex = cic_mk_app(arena, id_t, ca);
+    let saved_t = arena.terms.length;
+    let saved_l = arena.lvls.length;
+    let saved_ht = if arena.ht.length >= 2u32 { arena.ht[1u32] } else { 0u32 };
+    if !cic_is_def_eq(arena, redex, ca, &lctx) { return false; }
+    if arena.terms.length != saved_t || arena.lvls.length != saved_l { return false; }
+    if arena.ht.length >= 2u32 && arena.ht[1u32] != saved_ht { return false; }
+    if cic_check_type(arena, redex, type0, &lctx) != CIC_OK { return false; }
+    if arena.terms.length != saved_t || arena.lvls.length != saved_l { return false; }
+    if arena.ht.length >= 2u32 && arena.ht[1u32] != saved_ht { return false; }
+    if cic_check_type(arena, redex, prop, &lctx) == CIC_OK { return false; }
+    if arena.terms.length != saved_t || arena.lvls.length != saved_l { return false; }
+    if arena.ht.length >= 2u32 && arena.ht[1u32] != saved_ht { return false; }
+    cic_mk_const(arena, 410u32, 0u32, 0u32, 0u32) == ca
+}
+
 proof "cic_kernel soundness invariants" {
     prove u32_low(cic_ok_res(7u32)) == CIC_OK && u32_high(cic_ok_res(7u32)) == 7u32
     prove u32_low(cic_err_res(CIC_ERR_UNIVERSE_CYCLE)) == CIC_ERR_UNIVERSE_CYCLE
@@ -3366,4 +3874,8 @@ proof "cic_kernel soundness invariants" {
     prove cic_test_kernel_quot_lift_sound()
     prove cic_test_kernel_forged_eq_rejected()
     prove cic_test_kernel_ind_ctor_axiom_collected()
+    prove cic_test_kernel_thm_proof_reclaim_sound()
+    prove cic_test_kernel_ho_rec_forged_rejected()
+    prove cic_test_kernel_ho_rec_valid_accepted()
+    prove cic_test_kernel_transient_reclaim_sound()
 }
