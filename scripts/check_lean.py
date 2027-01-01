@@ -109,6 +109,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave6_realworld_cic_proofs.lean", None),
     ("fixtures/lean/wave7_realworld_mathlib_proofs.lean", None),
     ("fixtures/lean/wave8_mathlib_relator_nat_pat_proofs.lean", None),
+    ("fixtures/lean/wave9_store_refinement_list_decidable.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -198,6 +199,8 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave_e_neg_generalize.lean", 4),
     ("fixtures/lean/wave_e_neg_interval_unbounded.lean", 4),
     ("fixtures/lean/wave_neg_bad_ind_univ.lean", 4),
+    ("fixtures/lean/wave9_neg_false_decide.lean", 4),
+    ("fixtures/lean/wave9_neg_standalone_decide.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [

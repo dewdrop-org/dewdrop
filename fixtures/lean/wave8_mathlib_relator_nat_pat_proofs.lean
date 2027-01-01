@@ -28,6 +28,27 @@ theorem RightTotal.symm {r : α → β → Prop} (h : RightTotal r) : LeftTotal 
 theorem BiTotal.symm {r : α → β → Prop} (h : BiTotal r) : BiTotal (Function.flip r) :=
   ⟨h.2.symm, h.1.symm⟩
 
+theorem LeftTotal.trans_rel {r₁₂ : α → β → Prop} {r₂₃ : β → γ → Prop} {r₁₃ : α → γ → Prop}
+    (hr : ∀ (a : α) (b : β) (c : γ), r₁₂ a b → r₂₃ b c → r₁₃ a c) :
+    LeftTotal r₁₂ → LeftTotal r₂₃ → LeftTotal r₁₃ :=
+  fun h₁ h₂ a =>
+    let ⟨b, hab⟩ := h₁ a
+    let ⟨c, hbc⟩ := h₂ b
+    ⟨c, hr a b c hab hbc⟩
+
+theorem RightTotal.trans_rel {r₁₂ : α → β → Prop} {r₂₃ : β → γ → Prop} {r₁₃ : α → γ → Prop}
+    (hr : ∀ (a : α) (b : β) (c : γ), r₁₂ a b → r₂₃ b c → r₁₃ a c) :
+    RightTotal r₁₂ → RightTotal r₂₃ → RightTotal r₁₃ :=
+  fun h₁ h₂ c =>
+    let ⟨b, hbc⟩ := h₂ c
+    let ⟨a, hab⟩ := h₁ b
+    ⟨a, hr a b c hab hbc⟩
+
+theorem BiTotal.trans_rel {r₁₂ : α → β → Prop} {r₂₃ : β → γ → Prop} {r₁₃ : α → γ → Prop}
+    (hr : ∀ (a : α) (b : β) (c : γ), r₁₂ a b → r₂₃ b c → r₁₃ a c) :
+    BiTotal r₁₂ → BiTotal r₂₃ → BiTotal r₁₃ :=
+  fun h₁ h₂ => ⟨h₁.1.trans_rel hr h₂.1, h₁.2.trans_rel hr h₂.2⟩
+
 theorem LeftTotal.trans {r : α → β → Prop} {s : β → γ → Prop}
     (h₁ : LeftTotal r) (h₂ : LeftTotal s) : LeftTotal (fun (a : α) (c : γ) ↦ ∃ b, r a b ∧ s b c) :=
   fun a =>
