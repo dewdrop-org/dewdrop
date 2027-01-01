@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewdis", "dewpkg")
 REQUIRED_TOOLS = ("dewlink", "dewfmt", "dewtest")
 RUNTIME_SUFFIXES = (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")
+STDLIB_SUFFIXES = (".dew", ".json", ".h", ".lean")
 FORBIDDEN_ARCHIVE_SUFFIXES = (".py", ".pyc", ".pyo", ".cmd", ".bat", ".mjs", ".js")
 NATIVE_MAGICS = (
     b"\x7fELF",               # Linux / ELF
@@ -166,17 +167,53 @@ def verify_archive_purity(archive_path: Path, *, wasi: bool, root_dir: str) -> N
             raise RuntimeError(f"WASI release archive must not contain Python/script file {full}")
 
 
+def expected_stdlib_lean_paths() -> list[str]:
+    lean_root = ROOT / "stdlib" / "lean"
+    if not lean_root.is_dir():
+        return []
+    return [
+        path.relative_to(ROOT).as_posix()
+        for path in sorted(lean_root.rglob("*.lean"))
+        if path.is_file()
+    ]
+
+
+def verify_archive_stdlib_lean(archive_path: Path, *, root_dir: str) -> None:
+    """Assert that every bundled stdlib/lean/*.lean source is present in the archive."""
+    expected_rel = expected_stdlib_lean_paths()
+    if not expected_rel:
+        raise RuntimeError(f"no bundled Lean stdlib sources found under {ROOT / 'stdlib' / 'lean'}")
+    norm_root = root_dir.strip("/")
+    prefix = f"{norm_root}/" if norm_root else ""
+    if is_tar_gz(archive_path):
+        with tarfile.open(archive_path, "r:gz") as tf:
+            archived = {m.name for m in tf.getmembers() if m.isfile() and m.size > 0}
+    else:
+        with zipfile.ZipFile(archive_path) as zf:
+            archived = {info.filename for info in zf.infolist() if not info.is_dir() and info.file_size > 0}
+    missing = [rel for rel in expected_rel if f"{prefix}{rel}" not in archived]
+    if missing:
+        preview = ", ".join(missing[:5])
+        more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+        raise RuntimeError(
+            f"release archive is missing {len(missing)}/{len(expected_rel)} stdlib/lean sources: "
+            f"{preview}{more}"
+        )
+
+
 def add_runtime_and_stdlib(archive: ArchiveWriter) -> None:
     for path in sorted((ROOT / "runtime").rglob("*")):
         if path.is_file() and (path.name == "NOTICE.md" or path.suffix in RUNTIME_SUFFIXES):
             archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
     for path in sorted((ROOT / "stdlib").rglob("*")):
-        if path.is_file() and path.suffix in (".dew", ".json", ".h"):
+        if path.is_file() and path.suffix in STDLIB_SUFFIXES:
             archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
     stdlib_manifest = ROOT / "stdlib" / "manifest.json"
     if not stdlib_manifest.is_file():
         raise FileNotFoundError(f"Missing stdlib manifest: {stdlib_manifest}")
     archive.add_bytes("stdlib/manifest.json", stdlib_manifest.read_bytes(), 0o644)
+    if not expected_stdlib_lean_paths():
+        raise FileNotFoundError(f"Missing bundled Lean stdlib sources under {ROOT / 'stdlib' / 'lean'}")
 
 
 def add_native_cli(
@@ -213,7 +250,10 @@ def add_native_cli(
 
 
 def smoke_cli_project(cli_cmd, windows: bool) -> None:
-    clean_env = {k: v for k, v in os.environ.items() if k != "DEWLINK"}
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() not in ("DEWLINK", "DEW_ROOT", "DEW_STDLIB_DIR", "DEW_INSTALL_DIR", "LEAN_PATH", "DEW_LEAN_CACHE_DIR")
+    }
     with tempfile.TemporaryDirectory(prefix="dew-user-project-") as directory:
         project = Path(directory)
         source = project / "hello.dew"
@@ -238,6 +278,26 @@ def smoke_cli_project(cli_cmd, windows: bool) -> None:
         greet_out = subprocess.check_output((greet_bin,), cwd=project, env=clean_env, timeout=30)
         if b"hello-stdlib" not in greet_out:
             raise RuntimeError(f"packaged stdlib auto-resolution binary produced unexpected output: {greet_out!r}")
+        # Verify out-of-the-box stdlib/lean auto-resolution from the installed archive
+        lean_src = project / "hashmap_smoke.lean"
+        lean_src.write_text(
+            "import Std.Data.HashMap\n"
+            "def foo (h d : UInt64) : UInt64 := Std.HashMap.bucketIndex h d\n",
+            encoding="ascii",
+        )
+        lean_res = subprocess.run(
+            (*cli_cmd, "lean", "--prove-strict", lean_src.name),
+            cwd=project,
+            env=clean_env,
+            capture_output=True,
+            timeout=120,
+        )
+        if lean_res.returncode != 0:
+            raise RuntimeError(
+                f"packaged dew lean --prove-strict stdlib/lean smoke failed ({lean_res.returncode}): "
+                f"stdout={lean_res.stdout.decode('utf-8', 'replace')!r} "
+                f"stderr={lean_res.stderr.decode('utf-8', 'replace')!r}"
+            )
 
 
 def package(args) -> None:
@@ -290,6 +350,8 @@ def package(args) -> None:
                 )
 
         verify_archive_purity(pending, wasi=args.wasi, root_dir=root_dir)
+        if not args.wasi or args.wasi_bundle:
+            verify_archive_stdlib_lean(pending, root_dir=root_dir)
 
         extracted_base = work / "extracted"
         extract_archive(pending, extracted_base)
