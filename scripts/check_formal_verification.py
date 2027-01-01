@@ -15146,8 +15146,8 @@ def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, t
         encoding="utf-8",
     )
     for cpu, must_have, must_not in [
-        ("x86-64-v1", ["mulq\t%rcx", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["popcnt", "mulxq", "vaesenc", "vpclmulqdq"]),
-        ("x86-64-v2", ["mulq\t%rcx", "popcntq", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["mulxq", "vaesenc", "vpclmulqdq"]),
+        ("x86-64-v1", ["mulq\t", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["popcnt", "mulxq", "vaesenc", "vpclmulqdq"]),
+        ("x86-64-v2", ["mulq\t", "popcntq", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["mulxq", "vaesenc", "vpclmulqdq"]),
         ("x86-64-v3", ["mulxq", "popcntq", "vaeskeygenassist", "vaesimc", "vaesenc\t", "vpclmulqdq", "sha256rnds2", "sha256msg1", "sha256msg2"], []),
     ]:
         out_o = reg_dir / f"b2_dis_{cpu}.o"
@@ -15363,7 +15363,554 @@ def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, t
     if run([str(compiler), "--target=x86_64", "--no-simd", str(p_vraw)], check=False).returncode == 0:
         raise RuntimeError("Expected 128-bit raw_read_unaligned::<U32x4> to be rejected under --no-simd")
 
-    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold + vec raw mem)")
+    # 8. Checkpoint 2: U32x8 simd_u32x8 / simd_shuffle (vpshufd, vpblendd, vpermd) / simd_rotl (vpshufb %ymm) + u64_bswap / u32_bswap
+    p_cp2 = reg_dir / "b5_u32x8_bswap.dew"
+    p_cp2.write_text(
+        "#constant_time\n"
+        "export fn chacha_qr8(a0: U32x8, b0: U32x8, c0: U32x8, d0: U32x8) -> U32x8 {\n"
+        "    var a = a0; var b = b0; var c = c0; var d = d0;\n"
+        "    a = simd_add(a, b); d = simd_rotl(simd_xor(d, a), 16);\n"
+        "    c = simd_add(c, d); b = simd_rotl(simd_xor(b, c), 12);\n"
+        "    a = simd_add(a, b); d = simd_rotl(simd_xor(d, a), 8);\n"
+        "    c = simd_add(c, d); b = simd_rotl(simd_xor(b, c), 7);\n"
+        "    b = simd_shuffle(b, b, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "    c = simd_shuffle(c, c, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "    d = simd_shuffle(d, d, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "    simd_xor(simd_xor(a, b), simd_xor(c, d))\n"
+        "}\n"
+        "#constant_time\n"
+        "export fn shuf8_all(a: U32x8, b: U32x8) -> U32x8 {\n"
+        "    let p1 = simd_shuffle(a, a, 7, 6, 5, 4, 3, 2, 1, 0);\n"
+        "    let p2 = simd_shuffle(p1, b, 0, 9, 2, 11, 4, 13, 6, 15);\n"
+        "    simd_shuffle(p2, b, 7, 15, 0, 8, 5, 13, 2, 10)\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let v0 = simd_u32x8(1u32, 2u32, 3u32, 4u32, 10u32, 20u32, 30u32, 40u32);\n"
+        "    let v1 = simd_u32x8(5u32, 6u32, 7u32, 8u32, 50u32, 60u32, 70u32, 80u32);\n"
+        "    let s1 = simd_shuffle(v0, v0, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "    assert(simd_extract(s1, 0) == 2u32 && simd_extract(s1, 3) == 1u32 && simd_extract(s1, 4) == 20u32 && simd_extract(s1, 7) == 10u32);\n"
+        "    let rev = simd_shuffle(v0, v0, 7, 6, 5, 4, 3, 2, 1, 0);\n"
+        "    assert(simd_extract(rev, 0) == 40u32 && simd_extract(rev, 7) == 1u32);\n"
+        "    let bl = simd_shuffle(v0, v1, 0, 9, 2, 11, 4, 13, 6, 15);\n"
+        "    assert(simd_extract(bl, 0) == 1u32 && simd_extract(bl, 1) == 6u32 && simd_extract(bl, 5) == 60u32);\n"
+        "    let mx = simd_shuffle(v0, v1, 7, 15, 0, 8, 5, 13, 2, 10);\n"
+        "    assert(simd_extract(mx, 0) == 40u32 && simd_extract(mx, 1) == 80u32 && simd_extract(mx, 2) == 1u32 && simd_extract(mx, 3) == 5u32);\n"
+        "    assert(simd_extract(mx, 4) == 20u32 && simd_extract(mx, 5) == 60u32 && simd_extract(mx, 6) == 3u32 && simd_extract(mx, 7) == 7u32);\n"
+        "    let r16 = simd_rotl(simd_u32x8(0x1234_5678u32, 0u32, 0u32, 0u32, 0xDEAD_BEEFu32, 0u32, 0u32, 0u32), 16);\n"
+        "    assert(simd_extract(r16, 0) == 0x5678_1234u32 && simd_extract(r16, 4) == 0xBEEF_DEADu32);\n"
+        "    let r8 = simd_rotl(simd_u32x8(0x1234_5678u32, 0u32, 0u32, 0u32, 0xDEAD_BEEFu32, 0u32, 0u32, 0u32), 8);\n"
+        "    assert(simd_extract(r8, 0) == 0x3456_7812u32 && simd_extract(r8, 4) == 0xADBE_EFDEu32);\n"
+        "    let _ = chacha_qr8(v0, v1, rev, mx);\n"
+        "    let _ = shuf8_all(v0, v1);\n"
+        "    assert(u64_bswap(black_box(0x0102_0304_0506_0708u64)) == 0x0807_0605_0403_0201u64);\n"
+        "    assert(u32_bswap(black_box(0x1234_5678u32)) == 0x7856_3412u32);\n"
+        "    0u32\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_cp2 = reg_dir / "b5_u32x8_bswap.o"
+    r_cp2 = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--verify-ir", "--verify-clobber", str(p_cp2)],
+        capture_output=True,
+    )
+    if r_cp2.returncode != 0:
+        raise RuntimeError(f"Checkpoint 2 compile failed: {r_cp2.stderr.decode('utf-8', 'replace')}")
+    o_cp2.write_bytes(r_cp2.stdout)
+    if objdump:
+        d_cp2 = run([objdump, "-d", str(o_cp2)]).stdout
+        qr_sec = d_cp2.split("<dw_chacha_qr8>:")[1].split("\n\n")[0]
+        for tok in ("vpshufb", "vpshufd", "%ymm"):
+            if tok not in qr_sec:
+                raise RuntimeError(f"Expected {tok!r} in dw_chacha_qr8:\n{qr_sec}")
+        sh_sec = d_cp2.split("<dw_shuf8_all>:")[1].split("\n\n")[0]
+        for tok in ("vpermd", "vpblendd"):
+            if tok not in sh_sec:
+                raise RuntimeError(f"Expected {tok!r} in dw_shuf8_all:\n{sh_sec}")
+    if "avx2" in cpu_flags:
+        exe_cp2 = reg_dir / "b5_u32x8_bswap"
+        run([str(dew_cli), "build", "--opt=release", "--cpu=x86-64-v3", str(p_cp2), "-o", str(exe_cp2)])
+        run([str(exe_cp2)])
+    if run([str(compiler), "--target=x86_64", "--cpu=x86-64-v1", str(p_cp2)], check=False).returncode == 0:
+        raise RuntimeError("Expected simd_u32x8 / U32x8 simd_shuffle to be rejected on x86-64-v1")
+
+    p_kbswap = reg_dir / "b5_kern_bswap.dew"
+    p_kbswap.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "export fn kbswap(x: U64, y: U32) -> U64 { u64_bswap(x) ^ u32_pair(u32_bswap(y), 0u32) }\n",
+        encoding="utf-8",
+    )
+    o_kbswap = reg_dir / "b5_kern_bswap.o"
+    run([str(dew_cli), "compile", "--target=x86_64", "--os=none", "--profile=kernel", "--opt=release", str(p_kbswap), "-o", str(o_kbswap)])
+    if objdump:
+        d_kb = run([objdump, "-d", str(o_kbswap)]).stdout
+        if "bswapq" not in d_kb or "bswapl" not in d_kb:
+            raise RuntimeError(f"Expected bswapq and bswapl in kernel_bswap:\n{d_kb}")
+
+    p_pbswap = reg_dir / "b5_prove_bswap.dew"
+    p_pbswap.write_text(
+        "#constant_time\n"
+        "pub fn prove_bswap(x: U64, y: U32) -> Bool {\n"
+        "    prove u64_bswap(u64_bswap(x)) == x;\n"
+        "    prove u32_bswap(u32_bswap(y)) == y;\n"
+        "    prove u64_bswap(0x0102_0304_0506_0708u64) == 0x0807_0605_0403_0201u64;\n"
+        "    prove u32_bswap(0x1234_5678u32) == 0x7856_3412u32;\n"
+        "    true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run([str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", str(p_pbswap)])
+    p_pbswap_neg = reg_dir / "b5_prove_bswap_neg.dew"
+    for neg_i, neg_src in enumerate([
+        "pub fn bad(x: U64) -> Bool { prove u64_bswap(x) == x; true }\n",
+        "pub fn bad_ne(x: U64) -> Bool { requires(x == 0u64) prove u64_bswap(x) != 0u64; true }\n",
+        "pub fn bad_eq(x: U64) -> Bool { requires(x == 0x80u64) prove u64_bswap(x) == 0u64; true }\n",
+        "pub fn bad_lts(x: U32) -> Bool { requires(x == 0u32) prove signed_less(u32_bswap(x), 0u32); true }\n",
+    ]):
+        p_pbswap_neg.write_text(neg_src, encoding="utf-8")
+        if run([str(compiler), "--prove-only", "--prove-strict", "--target=x86_64", "--os=linux", str(p_pbswap_neg)], check=False).returncode == 0:
+            raise RuntimeError(f"Expected invalid bswap proof #{neg_i} to fail closed under --prove-strict: {neg_src.strip()}")
+
+    # 9. Checkpoint 3: zero-spill 6-block U32x8 ChaCha20 (in-place vpshufd, min_base<=2),
+    #    128-bit vmovdqu %xmm spill width for U32x4, and freestanding #zeroed %rcx allocation.
+    p_cp3 = reg_dir / "b6_crypto_regalloc.dew"
+    p_cp3.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "export fn chacha_6x_u32x8(out_ptr: USize, in_ptr: USize, key_ptr: USize, ctr: U32, n0: U32, n1: U32) -> U32 {\n"
+        "    let n2 = n0 ^ n1;\n"
+        "    let c = simd_u32x8(0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,\n"
+        "                       0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32);\n"
+        "    let k0 = unsafe { raw_read_unaligned::<U32x8>(key_ptr) };\n"
+        "    let k1 = unsafe { raw_read_unaligned::<U32x8>(key_ptr + 32usize) };\n"
+        "    let s3a = simd_u32x8(ctr, n0, n1, n2, ctr + 1u32, n0, n1, n2);\n"
+        "    let s3b = simd_u32x8(ctr + 2u32, n0, n1, n2, ctr + 3u32, n0, n1, n2);\n"
+        "    let s3c = simd_u32x8(ctr + 4u32, n0, n1, n2, ctr + 5u32, n0, n1, n2);\n"
+        "    var a0 = c; var a1 = k0; var a2 = k1; var a3 = s3a;\n"
+        "    var b0 = c; var b1 = k0; var b2 = k1; var b3 = s3b;\n"
+        "    var c0 = c; var c1 = k0; var c2 = k1; var c3 = s3c;\n"
+        "    var i = 0u32;\n"
+        "    while i < 10u32 {\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 16);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 16);\n"
+        "        c0 = simd_add(c0, c1); c3 = simd_rotl(simd_xor(c3, c0), 16);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 12);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 12);\n"
+        "        c2 = simd_add(c2, c3); c1 = simd_rotl(simd_xor(c1, c2), 12);\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 8);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 8);\n"
+        "        c0 = simd_add(c0, c1); c3 = simd_rotl(simd_xor(c3, c0), 8);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 7);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 7);\n"
+        "        c2 = simd_add(c2, c3); c1 = simd_rotl(simd_xor(c1, c2), 7);\n"
+        "        a1 = simd_shuffle(a1, a1, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "        b1 = simd_shuffle(b1, b1, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "        c1 = simd_shuffle(c1, c1, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "        a2 = simd_shuffle(a2, a2, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "        b2 = simd_shuffle(b2, b2, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "        c2 = simd_shuffle(c2, c2, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "        a3 = simd_shuffle(a3, a3, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "        b3 = simd_shuffle(b3, b3, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "        c3 = simd_shuffle(c3, c3, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 16);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 16);\n"
+        "        c0 = simd_add(c0, c1); c3 = simd_rotl(simd_xor(c3, c0), 16);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 12);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 12);\n"
+        "        c2 = simd_add(c2, c3); c1 = simd_rotl(simd_xor(c1, c2), 12);\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 8);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 8);\n"
+        "        c0 = simd_add(c0, c1); c3 = simd_rotl(simd_xor(c3, c0), 8);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 7);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 7);\n"
+        "        c2 = simd_add(c2, c3); c1 = simd_rotl(simd_xor(c1, c2), 7);\n"
+        "        a1 = simd_shuffle(a1, a1, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "        b1 = simd_shuffle(b1, b1, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "        c1 = simd_shuffle(c1, c1, 3, 0, 1, 2, 7, 4, 5, 6);\n"
+        "        a2 = simd_shuffle(a2, a2, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "        b2 = simd_shuffle(b2, b2, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "        c2 = simd_shuffle(c2, c2, 2, 3, 0, 1, 6, 7, 4, 5);\n"
+        "        a3 = simd_shuffle(a3, a3, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "        b3 = simd_shuffle(b3, b3, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "        c3 = simd_shuffle(c3, c3, 1, 2, 3, 0, 5, 6, 7, 4);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    unsafe {\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr, simd_xor(simd_add(a0, c), raw_read_unaligned::<U32x8>(in_ptr)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 32usize, simd_xor(simd_add(a1, k0), raw_read_unaligned::<U32x8>(in_ptr + 32usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 64usize, simd_xor(simd_add(a2, k1), raw_read_unaligned::<U32x8>(in_ptr + 64usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 96usize, simd_xor(simd_add(a3, s3a), raw_read_unaligned::<U32x8>(in_ptr + 96usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 128usize, simd_xor(simd_add(b0, c), raw_read_unaligned::<U32x8>(in_ptr + 128usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 160usize, simd_xor(simd_add(b1, k0), raw_read_unaligned::<U32x8>(in_ptr + 160usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 192usize, simd_xor(simd_add(b2, k1), raw_read_unaligned::<U32x8>(in_ptr + 192usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 224usize, simd_xor(simd_add(b3, s3b), raw_read_unaligned::<U32x8>(in_ptr + 224usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 256usize, simd_xor(simd_add(c0, c), raw_read_unaligned::<U32x8>(in_ptr + 256usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 288usize, simd_xor(simd_add(c1, k0), raw_read_unaligned::<U32x8>(in_ptr + 288usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 320usize, simd_xor(simd_add(c2, k1), raw_read_unaligned::<U32x8>(in_ptr + 320usize)));\n"
+        "        raw_write_unaligned::<U32x8>(out_ptr + 352usize, simd_xor(simd_add(c3, s3c), raw_read_unaligned::<U32x8>(in_ptr + 352usize)));\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n"
+        "#constant_time\n"
+        "export fn chacha_2x_u32x4(out_ptr: USize, in_ptr: USize, key_ptr: USize, ctr: U32, n0: U32, n1: U32) -> U32 {\n"
+        "    let n2 = n0 ^ n1;\n"
+        "    let c = simd_u32x4(0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32);\n"
+        "    let k0 = unsafe { raw_read_unaligned::<U32x4>(key_ptr) };\n"
+        "    let k1 = unsafe { raw_read_unaligned::<U32x4>(key_ptr + 16usize) };\n"
+        "    let s3a = simd_u32x4(ctr, n0, n1, n2);\n"
+        "    let s3b = simd_u32x4(ctr + 1u32, n0, n1, n2);\n"
+        "    var a0 = c; var a1 = k0; var a2 = k1; var a3 = s3a;\n"
+        "    var b0 = c; var b1 = k0; var b2 = k1; var b3 = s3b;\n"
+        "    var i = 0u32;\n"
+        "    while i < 10u32 {\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 16);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 16);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 12);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 12);\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 8);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 8);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 7);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 7);\n"
+        "        a1 = simd_shuffle(a1, a1, 1, 2, 3, 0); b1 = simd_shuffle(b1, b1, 1, 2, 3, 0);\n"
+        "        a2 = simd_shuffle(a2, a2, 2, 3, 0, 1); b2 = simd_shuffle(b2, b2, 2, 3, 0, 1);\n"
+        "        a3 = simd_shuffle(a3, a3, 3, 0, 1, 2); b3 = simd_shuffle(b3, b3, 3, 0, 1, 2);\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 16);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 16);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 12);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 12);\n"
+        "        a0 = simd_add(a0, a1); a3 = simd_rotl(simd_xor(a3, a0), 8);\n"
+        "        b0 = simd_add(b0, b1); b3 = simd_rotl(simd_xor(b3, b0), 8);\n"
+        "        a2 = simd_add(a2, a3); a1 = simd_rotl(simd_xor(a1, a2), 7);\n"
+        "        b2 = simd_add(b2, b3); b1 = simd_rotl(simd_xor(b1, b2), 7);\n"
+        "        a1 = simd_shuffle(a1, a1, 3, 0, 1, 2); b1 = simd_shuffle(b1, b1, 3, 0, 1, 2);\n"
+        "        a2 = simd_shuffle(a2, a2, 2, 3, 0, 1); b2 = simd_shuffle(b2, b2, 2, 3, 0, 1);\n"
+        "        a3 = simd_shuffle(a3, a3, 1, 2, 3, 0); b3 = simd_shuffle(b3, b3, 1, 2, 3, 0);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    unsafe {\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr, simd_xor(simd_add(a0, c), raw_read_unaligned::<U32x4>(in_ptr)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 16usize, simd_xor(simd_add(a1, k0), raw_read_unaligned::<U32x4>(in_ptr + 16usize)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 32usize, simd_xor(simd_add(a2, k1), raw_read_unaligned::<U32x4>(in_ptr + 32usize)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 48usize, simd_xor(simd_add(a3, s3a), raw_read_unaligned::<U32x4>(in_ptr + 48usize)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 64usize, simd_xor(simd_add(b0, c), raw_read_unaligned::<U32x4>(in_ptr + 64usize)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 80usize, simd_xor(simd_add(b1, k0), raw_read_unaligned::<U32x4>(in_ptr + 80usize)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 96usize, simd_xor(simd_add(b2, k1), raw_read_unaligned::<U32x4>(in_ptr + 96usize)));\n"
+        "        raw_write_unaligned::<U32x4>(out_ptr + 112usize, simd_xor(simd_add(b3, s3b), raw_read_unaligned::<U32x4>(in_ptr + 112usize)));\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n"
+        "#constant_time\n"
+        "#zeroed\n"
+        "export fn sha512_zeroed(state_ptr: USize, blocks_ptr: USize, nblocks: USize, k_ptr: USize, w_ptr: USize) -> U32 {\n"
+        "    var blk = 0usize;\n"
+        "    while blk < nblocks {\n"
+        "        let base = blocks_ptr + (blk << 7usize);\n"
+        "        var j = 0usize;\n"
+        "        while j < 16usize {\n"
+        "            unsafe { raw_write_unaligned::<U64>(w_ptr + (j << 3usize), u64_bswap(raw_read_unaligned::<U64>(base + (j << 3usize)))); }\n"
+        "            j = j + 1usize;\n"
+        "        }\n"
+        "        var a = unsafe { raw_read_unaligned::<U64>(state_ptr) };\n"
+        "        var b = unsafe { raw_read_unaligned::<U64>(state_ptr + 8usize) };\n"
+        "        var c = unsafe { raw_read_unaligned::<U64>(state_ptr + 16usize) };\n"
+        "        var d = unsafe { raw_read_unaligned::<U64>(state_ptr + 24usize) };\n"
+        "        var e = unsafe { raw_read_unaligned::<U64>(state_ptr + 32usize) };\n"
+        "        var f = unsafe { raw_read_unaligned::<U64>(state_ptr + 40usize) };\n"
+        "        var g = unsafe { raw_read_unaligned::<U64>(state_ptr + 48usize) };\n"
+        "        var h = unsafe { raw_read_unaligned::<U64>(state_ptr + 56usize) };\n"
+        "        var r = 0usize;\n"
+        "        while r < 80usize {\n"
+        "            let s1 = ((e >> 14u64) | (e << 50u64)) ^ ((e >> 18u64) | (e << 46u64)) ^ ((e >> 41u64) | (e << 23u64));\n"
+        "            let ch = (e & f) ^ ((e ^ 0xffffffffffffffffu64) & g);\n"
+        "            let t1 = h + s1 + ch + unsafe { raw_read_unaligned::<U64>(k_ptr + (r << 3usize)) } + unsafe { raw_read_unaligned::<U64>(w_ptr + ((r & 15usize) << 3usize)) };\n"
+        "            let s0 = ((a >> 28u64) | (a << 36u64)) ^ ((a >> 34u64) | (a << 30u64)) ^ ((a >> 39u64) | (a << 25u64));\n"
+        "            let maj = (a & b) ^ (a & c) ^ (b & c);\n"
+        "            h = g; g = f; f = e; e = d + t1;\n"
+        "            d = c; c = b; b = a; a = t1 + s0 + maj;\n"
+        "            r = r + 1usize;\n"
+        "        }\n"
+        "        unsafe {\n"
+        "            raw_write_unaligned::<U64>(state_ptr, raw_read_unaligned::<U64>(state_ptr) + a);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 8usize, raw_read_unaligned::<U64>(state_ptr + 8usize) + b);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 16usize, raw_read_unaligned::<U64>(state_ptr + 16usize) + c);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 24usize, raw_read_unaligned::<U64>(state_ptr + 24usize) + d);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 32usize, raw_read_unaligned::<U64>(state_ptr + 32usize) + e);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 40usize, raw_read_unaligned::<U64>(state_ptr + 40usize) + f);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 48usize, raw_read_unaligned::<U64>(state_ptr + 48usize) + g);\n"
+        "            raw_write_unaligned::<U64>(state_ptr + 56usize, raw_read_unaligned::<U64>(state_ptr + 56usize) + h);\n"
+        "        }\n"
+        "        blk = blk + 1usize;\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_cp3 = reg_dir / "b6_crypto_regalloc.o"
+    r_cp3 = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--verify-ir", "--verify-clobber", str(p_cp3)],
+        capture_output=True,
+    )
+    if r_cp3.returncode != 0:
+        raise RuntimeError(f"Checkpoint 3 compile failed: {r_cp3.stderr.decode('utf-8', 'replace')}")
+    o_cp3.write_bytes(r_cp3.stdout)
+    if objcopy:
+        o_cp3_dbg = reg_dir / "b6_crypto_regalloc_dbg.o"
+        r_cp3_dbg = subprocess.run(
+            [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--debug-info=full", str(p_cp3)],
+            capture_output=True,
+        )
+        if r_cp3_dbg.returncode != 0:
+            raise RuntimeError(f"Checkpoint 3 debug-info compile failed: {r_cp3_dbg.stderr.decode('utf-8', 'replace')}")
+        o_cp3_dbg.write_bytes(r_cp3_dbg.stdout)
+        t_rel = reg_dir / "b6_rel.text"
+        t_dbg = reg_dir / "b6_dbg.text"
+        run([objcopy, "--only-section=.text", "-O", "binary", str(o_cp3), str(t_rel)])
+        run([objcopy, "--only-section=.text", "-O", "binary", str(o_cp3_dbg), str(t_dbg)])
+        if t_rel.read_bytes() != t_dbg.read_bytes():
+            raise RuntimeError("Checkpoint 3 --debug-info=full .text parity mismatch")
+    if objdump:
+        d_cp3 = run([objdump, "-d", str(o_cp3)]).stdout
+        c6_sec = d_cp3.split("<chacha_6x_u32x8>:")[1].split("\n\n")[0]
+        c6_loop = c6_sec.split("vpaddd", 1)[1].split("\tjb\t", 1)[0]
+        if "%rbp" in c6_loop:
+            raise RuntimeError(f"Unexpected %rbp spill inside 6-block U32x8 ChaCha20 loop:\n{c6_loop}")
+        shuf_matches = re.findall(r"vpshufd\t\$0x[0-9a-f]+,\s*%ymm(\d+),\s*%ymm(\d+)", c6_loop)
+        if len(shuf_matches) < 18 or any(a != b for a, b in shuf_matches):
+            raise RuntimeError(f"Expected 18 in-place vpshufd in 6-block U32x8 ChaCha20 loop, got {shuf_matches}")
+        c4_sec = d_cp3.split("<chacha_2x_u32x4>:")[1].split("\n\n")[0]
+        if re.search(r"vmovdqu\t.*%ymm.*%rbp|vmovdqu\t.*%rbp.*%ymm", c4_sec):
+            raise RuntimeError(f"Expected 128-bit vmovdqu %xmm (never %ymm) spills in chacha_2x_u32x4:\n{c4_sec}")
+        c4_loop = c4_sec.split("vpaddd", 1)[1].split("\tjb\t", 1)[0]
+        if "%rbp" in c4_loop:
+            raise RuntimeError(f"Unexpected %rbp spill inside 2-block U32x4 ChaCha20 loop:\n{c4_loop}")
+        sha_sec = d_cp3.split("<sha512_zeroed>:")[1].split("\n\n")[0]
+        sha_loop = sha_sec.split("rorxq", 1)[1].split("cmpq\t$0x50", 1)[0]
+        if "%rcx" not in sha_loop:
+            raise RuntimeError(f"Expected %rcx to be allocated in freestanding #zeroed SHA-512 inner loop:\n{sha_loop}")
+
+    # 10. Checkpoint 3b: SHA-512 #zeroed stack-alloca + scalar OP_MEM_STORE %rcx unlock +
+    #     in-place add;adc home coalescing (hoist carry before add + defer carry release).
+    p_cp3b = reg_dir / "b6_cp3b_regalloc.dew"
+    p_cp3b.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "fn ct_zero(p: USize, n: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        unsafe { raw_write::<U8>(p + usize_from_u32(i), 0u8); }\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n"
+        "#constant_time\n"
+        "#zeroed\n"
+        "export fn sha512_stack_store(ctx: USize, blocks: USize, nblocks: U64, ktab: USize) -> U32 {\n"
+        "    var w: [U64; 16] = zeroed;\n"
+        "    let wp: USize = addr_of_mut(w);\n"
+        "    var blk = 0u64;\n"
+        "    while blk < nblocks {\n"
+        "        var i = 0u64;\n"
+        "        while i < 16u64 {\n"
+        "            let v = unsafe { raw_read_unaligned::<U64>(blocks + usize_from_u64(blk * 128u64 + i * 8u64)) };\n"
+        "            unsafe { raw_write::<U64>(wp + usize_from_u64(i * 8u64), u64_bswap(v)); }\n"
+        "            i = i + 1u64;\n"
+        "        }\n"
+        "        var a = unsafe { raw_read::<U64>(ctx) };\n"
+        "        var b = unsafe { raw_read::<U64>(ctx + 8usize) };\n"
+        "        var c = unsafe { raw_read::<U64>(ctx + 16usize) };\n"
+        "        var d = unsafe { raw_read::<U64>(ctx + 24usize) };\n"
+        "        var e = unsafe { raw_read::<U64>(ctx + 32usize) };\n"
+        "        var f = unsafe { raw_read::<U64>(ctx + 40usize) };\n"
+        "        var g = unsafe { raw_read::<U64>(ctx + 48usize) };\n"
+        "        var h = unsafe { raw_read::<U64>(ctx + 56usize) };\n"
+        "        var r = 0u64;\n"
+        "        while r < 80u64 {\n"
+        "            if r >= 16u64 {\n"
+        "                var u = 0u64;\n"
+        "                while u < 8u64 {\n"
+        "                    let idx = (r + u) & 15u64;\n"
+        "                    let w0 = unsafe { raw_read::<U64>(wp + usize_from_u64(idx * 8u64)) };\n"
+        "                    let w15 = unsafe { raw_read::<U64>(wp + usize_from_u64(((idx + 1u64) & 15u64) * 8u64)) };\n"
+        "                    let w2 = unsafe { raw_read::<U64>(wp + usize_from_u64(((idx + 14u64) & 15u64) * 8u64)) };\n"
+        "                    let w7 = unsafe { raw_read::<U64>(wp + usize_from_u64(((idx + 9u64) & 15u64) * 8u64)) };\n"
+        "                    let s0 = ((w15 >> 1u64) | (w15 << 63u64)) ^ ((w15 >> 8u64) | (w15 << 56u64)) ^ (w15 >> 7u64);\n"
+        "                    let s1 = ((w2 >> 19u64) | (w2 << 45u64)) ^ ((w2 >> 61u64) | (w2 << 3u64)) ^ (w2 >> 6u64);\n"
+        "                    unsafe { raw_write::<U64>(wp + usize_from_u64(idx * 8u64), w0 + s0 + w7 + s1); }\n"
+        "                    u = u + 1u64;\n"
+        "                }\n"
+        "            }\n"
+        "            let wt = unsafe { raw_read::<U64>(wp + usize_from_u64((r & 15u64) * 8u64)) };\n"
+        "            let S1 = ((e >> 14u64) | (e << 50u64)) ^ ((e >> 18u64) | (e << 46u64)) ^ ((e >> 41u64) | (e << 23u64));\n"
+        "            let ch = (e & f) ^ ((e ^ 0xffffffffffffffffu64) & g);\n"
+        "            let t1 = h + S1 + ch + unsafe { raw_read::<U64>(ktab + usize_from_u64(r * 8u64)) } + wt;\n"
+        "            let S0 = ((a >> 28u64) | (a << 36u64)) ^ ((a >> 34u64) | (a << 30u64)) ^ ((a >> 39u64) | (a << 25u64));\n"
+        "            let maj = (a & b) ^ (a & c) ^ (b & c);\n"
+        "            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + S0 + maj;\n"
+        "            r = r + 1u64;\n"
+        "        }\n"
+        "        unsafe {\n"
+        "            raw_write::<U64>(ctx, raw_read::<U64>(ctx) + a);\n"
+        "            raw_write::<U64>(ctx + 8usize, raw_read::<U64>(ctx + 8usize) + b);\n"
+        "            raw_write::<U64>(ctx + 16usize, raw_read::<U64>(ctx + 16usize) + c);\n"
+        "            raw_write::<U64>(ctx + 24usize, raw_read::<U64>(ctx + 24usize) + d);\n"
+        "            raw_write::<U64>(ctx + 32usize, raw_read::<U64>(ctx + 32usize) + e);\n"
+        "            raw_write::<U64>(ctx + 40usize, raw_read::<U64>(ctx + 40usize) + f);\n"
+        "            raw_write::<U64>(ctx + 48usize, raw_read::<U64>(ctx + 48usize) + g);\n"
+        "            raw_write::<U64>(ctx + 56usize, raw_read::<U64>(ctx + 56usize) + h);\n"
+        "        }\n"
+        "        blk = blk + 1u64;\n"
+        "    }\n"
+        "    let _ = ct_zero(wp, 128u32);\n"
+        "    0u32\n"
+        "}\n"
+        "#constant_time\n"
+        "export fn fe_sq_coalesced(out: USize, a: USize) -> U32 {\n"
+        "    let a0 = unsafe { raw_read::<U64>(a) };\n"
+        "    let a1 = unsafe { raw_read::<U64>(a + 8usize) };\n"
+        "    let a2 = unsafe { raw_read::<U64>(a + 16usize) };\n"
+        "    let a3 = unsafe { raw_read::<U64>(a + 24usize) };\n"
+        "    let a4 = unsafe { raw_read::<U64>(a + 32usize) };\n"
+        "    let a0_2 = a0 * 2u64; let a1_2 = a1 * 2u64; let a2_38 = a2 * 38u64;\n"
+        "    let a3_19 = a3 * 19u64; let a3_38 = a3 * 38u64; let a4_19 = a4 * 19u64;\n"
+        "    var lo = a0 * a0; var hi = u64_mul_hi(a0, a0);\n"
+        "    var p = a1_2 * a4_19; var q = u64_mul_hi(a1_2, a4_19); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "    p = a2_38 * a3; q = u64_mul_hi(a2_38, a3); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "    let c0 = (lo >> 51u64) | (hi << 13u64); let r0 = lo & 0x7ffffffffffffu64;\n"
+        "    lo = a0_2 * a1; hi = u64_mul_hi(a0_2, a1);\n"
+        "    lo = lo + c0; hi = hi + (if lo < c0 { 1u64 } else { 0u64 });\n"
+        "    p = a2_38 * a4; q = u64_mul_hi(a2_38, a4); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "    p = a3_19 * a3; q = u64_mul_hi(a3_19, a3); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "    let c1 = (lo >> 51u64) | (hi << 13u64); let r1 = lo & 0x7ffffffffffffu64;\n"
+        "    lo = a0_2 * a2; hi = u64_mul_hi(a0_2, a2);\n"
+        "    lo = lo + c1; hi = hi + (if lo < c1 { 1u64 } else { 0u64 });\n"
+        "    p = a1 * a1; q = u64_mul_hi(a1, a1); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "    p = a3_38 * a4; q = u64_mul_hi(a3_38, a4); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "    let c2 = (lo >> 51u64) | (hi << 13u64); let r2 = lo & 0x7ffffffffffffu64;\n"
+        "    unsafe {\n"
+        "        raw_write::<U64>(out, r0);\n"
+        "        raw_write::<U64>(out + 8usize, r1);\n"
+        "        raw_write::<U64>(out + 16usize, r2);\n"
+        "        raw_write::<U64>(out + 24usize, c2);\n"
+        "    }\n"
+        "    0u32\n"
+        "}\n"
+        "#constant_time\n"
+        "export fn mac_loop_carry(a_ptr: USize, b_ptr: USize, n: U64, out_ptr: USize) -> U32 {\n"
+        "    var lo = 0u64; var hi = 0u64;\n"
+        "    var i = 0u64;\n"
+        "    while i < n {\n"
+        "        let av = unsafe { raw_read::<U64>(a_ptr + usize_from_u64(i * 8u64)) };\n"
+        "        let bv = unsafe { raw_read::<U64>(b_ptr + usize_from_u64(i * 8u64)) };\n"
+        "        let p = av * bv; let q = u64_mul_hi(av, bv);\n"
+        "        lo = lo + p;\n"
+        "        hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+        "        i = i + 1u64;\n"
+        "    }\n"
+        "    unsafe { raw_write::<U64>(out_ptr, lo); raw_write::<U64>(out_ptr + 8usize, hi); }\n"
+        "    0u32\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_cp3b = reg_dir / "b6_cp3b_regalloc.o"
+    r_cp3b = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--verify-ir", "--verify-clobber", str(p_cp3b)],
+        capture_output=True,
+    )
+    if r_cp3b.returncode != 0:
+        raise RuntimeError(f"Checkpoint 3b compile failed: {r_cp3b.stderr.decode('utf-8', 'replace')}")
+    o_cp3b.write_bytes(r_cp3b.stdout)
+    if objcopy:
+        o_cp3b_dbg = reg_dir / "b6_cp3b_regalloc_dbg.o"
+        r_cp3b_dbg = subprocess.run(
+            [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v3", "--opt=release", "--debug-info=full", str(p_cp3b)],
+            capture_output=True,
+        )
+        if r_cp3b_dbg.returncode != 0:
+            raise RuntimeError(f"Checkpoint 3b debug-info compile failed: {r_cp3b_dbg.stderr.decode('utf-8', 'replace')}")
+        o_cp3b_dbg.write_bytes(r_cp3b_dbg.stdout)
+        t_rel3b = reg_dir / "b6_3b_rel.text"
+        t_dbg3b = reg_dir / "b6_3b_dbg.text"
+        run([objcopy, "--only-section=.text", "-O", "binary", str(o_cp3b), str(t_rel3b)])
+        run([objcopy, "--only-section=.text", "-O", "binary", str(o_cp3b_dbg), str(t_dbg3b)])
+        if t_rel3b.read_bytes() != t_dbg3b.read_bytes():
+            raise RuntimeError("Checkpoint 3b --debug-info=full .text parity mismatch")
+    if objdump:
+        d_cp3b = run([objdump, "-d", str(o_cp3b)]).stdout
+        sq_sec = d_cp3b.split("<fe_sq_coalesced>:")[1].split("\n\n")[0]
+        sq_lines = [l for l in sq_sec.splitlines() if "\t" in l]
+        sq_adc = sum("\tadcq\t" in l for l in sq_lines)
+        sq_setb = sum("\tsetb\t" in l for l in sq_lines)
+        sq_mov_add = sum(1 for i in range(len(sq_lines) - 1) if "\tmovq\t%" in sq_lines[i] and "\taddq\t" in sq_lines[i + 1])
+        sq_mov_adc = sum(1 for i in range(len(sq_lines) - 1) if "\tmovq\t%" in sq_lines[i] and "\tadcq\t" in sq_lines[i + 1])
+        sq_add_mem = sum(1 for l in sq_lines if ("\taddq\t" in l or "\tadcq\t" in l) and "(%rbp)" in l)
+        sq_st_fwd = 0
+        for i in range(len(sq_lines) - 1):
+            m_st = re.search(r"\tmovq\t%\w+,\s*(-0x[0-9a-f]+\(%rbp\))", sq_lines[i])
+            if m_st and any(m_st.group(1) in sq_lines[j] for j in range(i + 1, min(len(sq_lines), i + 5))):
+                sq_st_fwd += 1
+        if sq_adc < 8 or sq_setb != 0 or sq_mov_add != 0 or sq_mov_adc != 0 or sq_add_mem != 0 or sq_st_fwd != 0:
+            raise RuntimeError(
+                f"Expected coalesced add;adc with 0 reg-mov copies and 0 store-forwarding stalls in fe_sq_coalesced "
+                f"(adc={sq_adc}, setb={sq_setb}, mov_add={sq_mov_add}, mov_adc={sq_mov_adc}, add_mem={sq_add_mem}, st_fwd={sq_st_fwd}):\n{sq_sec}"
+            )
+        sha3b_sec = d_cp3b.split("<sha512_stack_store>:")[1].split("\n\n")[0]
+        sha3b_loop = sha3b_sec.split("rorxq", 1)[1].split("cmpq\t$0x50", 1)[0]
+        if "%rcx" not in sha3b_loop:
+            raise RuntimeError(f"Expected %rcx allocated across scalar OP_MEM_STORE in sha512_stack_store:\n{sha3b_loop}")
+    if sys.platform == "linux" and os.uname().machine in ("x86_64", "AMD64"):
+        p_cp3b_run = reg_dir / "b6_cp3b_run.dew"
+        p_cp3b_run.write_text(
+            "#constant_time\n"
+            "fn fe_sq_run(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> U64 {\n"
+            "    let a0_2 = a0 * 2u64; let a1_2 = a1 * 2u64; let a2_38 = a2 * 38u64;\n"
+            "    let a3_19 = a3 * 19u64; let a3_38 = a3 * 38u64; let a4_19 = a4 * 19u64;\n"
+            "    var lo = a0 * a0; var hi = u64_mul_hi(a0, a0);\n"
+            "    var p = a1_2 * a4_19; var q = u64_mul_hi(a1_2, a4_19); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "    p = a2_38 * a3; q = u64_mul_hi(a2_38, a3); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "    let c0 = (lo >> 51u64) | (hi << 13u64); let r0 = lo & 0x7ffffffffffffu64;\n"
+            "    lo = a0_2 * a1; hi = u64_mul_hi(a0_2, a1);\n"
+            "    lo = lo + c0; hi = hi + (if lo < c0 { 1u64 } else { 0u64 });\n"
+            "    p = a2_38 * a4; q = u64_mul_hi(a2_38, a4); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "    p = a3_19 * a3; q = u64_mul_hi(a3_19, a3); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "    let c1 = (lo >> 51u64) | (hi << 13u64); let r1 = lo & 0x7ffffffffffffu64;\n"
+            "    lo = a0_2 * a2; hi = u64_mul_hi(a0_2, a2);\n"
+            "    lo = lo + c1; hi = hi + (if lo < c1 { 1u64 } else { 0u64 });\n"
+            "    p = a1 * a1; q = u64_mul_hi(a1, a1); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "    p = a3_38 * a4; q = u64_mul_hi(a3_38, a4); lo = lo + p; hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "    let c2 = (lo >> 51u64) | (hi << 13u64); let r2 = lo & 0x7ffffffffffffu64;\n"
+            "    r0 ^ r1 ^ r2 ^ c2\n"
+            "}\n"
+            "#constant_time\n"
+            "fn mac_loop_run() -> U64 {\n"
+            "    var lo = 0u64; var hi = 0u64;\n"
+            "    var i = 0u64;\n"
+            "    while i < 4u64 {\n"
+            "        let av = if i == 0u64 { 0xffff_ffff_ffff_ffffu64 } else if i == 1u64 { 0xffff_ffff_ffff_ffffu64 } else if i == 2u64 { 0x8000_0000_0000_0001u64 } else { 0x1234_5678_9abc_def0u64 };\n"
+            "        let bv = if i == 0u64 { 0xffff_ffff_ffff_ffffu64 } else if i == 1u64 { 2u64 } else if i == 2u64 { 0x8000_0000_0000_0003u64 } else { 0xfedc_ba98_7654_3210u64 };\n"
+            "        let p = av * bv; let q = u64_mul_hi(av, bv);\n"
+            "        lo = lo + p;\n"
+            "        hi = hi + q + (if lo < p { 1u64 } else { 0u64 });\n"
+            "        i = i + 1u64;\n"
+            "    }\n"
+            "    lo ^ hi\n"
+            "}\n"
+            "pub fn main() -> U32 {\n"
+            "    let want_sq = 0x0001_eac2_719f_c7c1u64 ^ 0x0005_097b_8844_c203u64 ^ 0x0006_0653_0f1f_90f9u64 ^ 0x0069_df50_3d13_67b2u64;\n"
+            "    if fe_sq_run(0x0007_ffff_ffff_fffdu64, 0x0005_1234_5678_9abcu64, 0x0006_fedc_ba98_7654u64, 0x0004_aaaa_bbbb_ccccu64, 0x0003_ffff_ffff_ffffu64) != want_sq { return 1u32; }\n"
+            "    let want_mac = 0x236d_88fe_5618_cf02u64 ^ 0x521f_a00a_d77d_7424u64;\n"
+            "    if mac_loop_run() != want_mac { return 2u32; }\n"
+            "    0u32\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        for cpu3b in ["x86-64-v1", "x86-64-v3"]:
+            exe3b = reg_dir / f"b6_cp3b_{cpu3b}"
+            run([str(dew_cli), "build", "--opt=release", f"--cpu={cpu3b}", str(p_cp3b_run), "-o", str(exe3b)])
+            r_run3b = run([str(exe3b)], check=False)
+            if r_run3b.returncode != 0:
+                raise RuntimeError(f"Checkpoint 3b live 128-bit arithmetic failed under --cpu={cpu3b} (rc={r_run3b.returncode})")
+
+    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold + vec raw mem + U32x8 shuffle/rotl + bswap + Checkpoint 3/3b regalloc & add/adc coalescing)")
 
 
 def main() -> int:

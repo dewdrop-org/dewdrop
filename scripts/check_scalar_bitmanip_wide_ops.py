@@ -156,12 +156,30 @@ def main() -> int:
 
         # x86-64 disassembly check
         x86_dis = run([args.objdump, "-d", str(x86_v3_obj)]).stdout.decode("utf-8")
-        for mn in ("lzcnt", "tzcnt", "popcnt", "bswap", "cmov", "mulq", "imulq", "adc"):
+        for mn in ("lzcnt", "tzcnt", "popcnt", "bswap", "cmov", "mulxq", "imulq", "adcq"):
             assert re.search(rf"\b{mn}", x86_dis), f"x86_64-v3 missing `{mn}`"
+        # Verify fused_mul_acc_ct uses 4 mulxq (zero redundant imul) + fused adcq
+        m_fn = re.search(r"<dw_fused_mul_acc_ct>:(.*?)(?:\n\n|\Z)", x86_dis, re.S)
+        assert m_fn is not None, "x86_64-v3 missing dw_fused_mul_acc_ct"
+        fn_body = m_fn.group(1)
+        assert len(re.findall(r"\bmulxq\b", fn_body)) == 4, f"expected 4 fused mulxq in dw_fused_mul_acc_ct:\n{fn_body}"
+        assert not re.search(r"\bimul", fn_body), f"unexpected redundant imul in dw_fused_mul_acc_ct:\n{fn_body}"
+        assert len(re.findall(r"\badcq\b", fn_body)) == 3, f"expected 3 fused adcq in dw_fused_mul_acc_ct:\n{fn_body}"
+        m_sq = re.search(r"<dw_fused_fe_sq_chain_ct>:(.*?)(?:\n\n|\Z)", x86_dis, re.S)
+        assert m_sq is not None, "x86_64-v3 missing dw_fused_fe_sq_chain_ct"
+        sq_body = m_sq.group(1)
+        assert len(re.findall(r"\bmulxq\b", sq_body)) == 3, f"expected 3 fused mulxq in dw_fused_fe_sq_chain_ct:\n{sq_body}"
+        assert len(re.findall(r"\badcq\b", sq_body)) == 3, f"expected 3 fused adcq in dw_fused_fe_sq_chain_ct:\n{sq_body}"
+        assert not re.search(r"\bsetb\b", sq_body), f"unexpected unfused setb in dw_fused_fe_sq_chain_ct:\n{sq_body}"
+        m_bs = re.search(r"<dw_builtin_bswap_ct>:(.*?)(?:\n\n|\Z)", x86_dis, re.S)
+        assert m_bs is not None, "x86_64-v3 missing dw_builtin_bswap_ct"
+        assert "bswapq" in m_bs.group(1) and "bswapl" in m_bs.group(1), f"dw_builtin_bswap_ct missing bswapq/bswapl:\n{m_bs.group(1)}"
         x86_nov3_dis = run([args.objdump, "-d", str(x86_nov3_obj)]).stdout.decode("utf-8")
-        for v3_mn in ("lzcnt", "tzcnt", "popcnt"):
+        for mn in ("mulq", "imulq", "adcq"):
+            assert re.search(rf"\b{mn}", x86_nov3_dis), f"x86_64 --no-simd missing `{mn}`"
+        for v3_mn in ("lzcnt", "tzcnt", "popcnt", "mulxq"):
             assert not re.search(rf"\t{v3_mn}", x86_nov3_dis), f"x86_64 --no-simd leaked `{v3_mn}`"
-        print("  [ok] x86-64 v3 emits lzcnt/tzcnt/popcnt/bswap/cmov/mulq/imulq/adc and --no-simd leaks zero v3 bitmanip ops")
+        print("  [ok] x86-64 v3 emits fused mulxq+adcq (zero redundant imul), lzcnt/tzcnt/popcnt/bswap/cmov; --no-simd emits mulq+adcq and leaks zero v3 ops")
 
         # AArch64 disassembly check (regression check for arm_popcnt64_reg sabal -> cnt bug!)
         arm_dis = run([args.objdump, "-d", str(arm_obj)]).stdout.decode("utf-8")
