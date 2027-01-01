@@ -26,7 +26,13 @@ FORMATS = {
     "windows-x86_64": (62, "x86_64-windows-gnu"),
     "windows-aarch64": (183, "aarch64-windows-gnu"),
 }
-C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-stack-protector")
+# Clang 22+ emits a driver-level -Wgcc-install-dir-libstdcxx warning on Linux
+# hosts with multiple GCC installations even for C/assembly inputs, turning
+# -Werror builds fatal. Silence only that driver warning while preserving
+# -Wall -Wextra -Werror (and tolerating older Clang/GCC that lack the option).
+CLANG_LINUX_WARN_FLAGS = ("-Wno-unknown-warning-option", "-Wno-gcc-install-dir-libstdcxx")
+WARN_FLAGS = ("-Wall", "-Wextra", "-Werror", *CLANG_LINUX_WARN_FLAGS)
+C_FLAGS = ("-std=c11", "-O2", *WARN_FLAGS, "-ffreestanding", "-fno-stack-protector")
 # Static ET_EXEC is required while runtime/linux/entries.S and x86_64.S emit
 # absolute .quad relocations without a -nostdlib self-relocator (and
 # check_freestanding forbids PT_INTERP/PT_DYNAMIC); enforce NX stack explicitly.
@@ -265,7 +271,7 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
         tls_cmd = [args.clang, f"--target={target}-linux-gnu"]
         if target == "riscv64":
             tls_cmd.extend(("-march=rv64imafd", "-mabi=lp64d"))
-        tls_cmd.extend(("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
+        tls_cmd.extend(("-std=c11", "-O2", *WARN_FLAGS, "-c",
                         "runtime/checked/tls_linux_openssl.c", "-o", tls_obj))
         subprocess.run(tls_cmd, cwd=ROOT, check=True)
         objs.append(tls_obj)

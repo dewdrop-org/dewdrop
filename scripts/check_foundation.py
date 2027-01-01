@@ -12,7 +12,14 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 from link_wasm import check_command, exports, imports, replace_exports, sections
-from native_link import check_freestanding, object_sections, translated_assembly, undefined_symbols
+from native_link import (
+    CLANG_LINUX_WARN_FLAGS,
+    WARN_FLAGS,
+    check_freestanding,
+    object_sections,
+    translated_assembly,
+    undefined_symbols,
+)
 from self_host_matrix import native_host_arch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,7 +153,8 @@ def check_linux(args, compiler, work, arch):
     arch_flags = ("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ()
     for adapter in adapters:
         adapter_obj = work / f"{arch}-{adapter.stem}.o"
-        run(args.clang, f"--target={arch}-linux-gnu", *arch_flags, "-c", adapter, "-o", adapter_obj)
+        run(args.clang, f"--target={arch}-linux-gnu", *arch_flags, *CLANG_LINUX_WARN_FLAGS,
+            "-c", adapter, "-o", adapter_obj)
         objects.append(adapter_obj)
     binary = work / f"linux-{arch}"
     run(args.lld, "-flavor", "gnu", "-static", "-o", binary, *objects)
@@ -442,7 +450,7 @@ def verify(args, work):
         check_desktop(args, compiler, work, platform)
     if "windows-x86_64" in args.desktop and native_host_arch() == "x86_64" and host_platform.system() == "Linux":
         binary = work / "windows-x86_64-abi"
-        run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--gc-sections", "-o", binary,
+        run(args.clang, "-O2", *WARN_FLAGS, "-Wl,--gc-sections", "-o", binary,
             FIXTURES / "windows_abi_probe.c", FIXTURES / "windows_abi_probe.S", FOUNDATION / "windows_abi.S")
         verify_process((binary,), 0)
         print("windows-x86_64: stack arguments and callback preservation passed with a local ABI probe")
@@ -450,7 +458,7 @@ def verify(args, work):
         sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "windows_arguments.dew")]
         compile_unit(compiler, ("--target=x86_64", "--os=windows"), sources, arguments)
         parser = work / "windows-argv"
-        run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-o", parser,
+        run(args.clang, "-O2", *WARN_FLAGS, "-o", parser,
             FIXTURES / "windows_arguments_probe.c", arguments)
         verify_process((parser,), 0)
         print("windows-x86_64: Windows quoting, UTF-8 and unpaired UTF-16 surrogate probes passed")

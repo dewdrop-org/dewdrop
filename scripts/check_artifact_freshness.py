@@ -76,16 +76,29 @@ def check_stdlib_manifest_staleness() -> None:
     print(f"  [ok] stdlib/manifest.json freshness check passed ({ok_ms:.1f} ms) & stale/missing detection verified")
 
 
-def check_recipe_freshness(recipe: str, output: Path, source: Path) -> tuple[float, float]:
+def require_just() -> str:
+    just_bin = shutil.which("just")
+    if just_bin is None:
+        raise SystemExit(
+            "error: `just` not found on PATH; install `just` (e.g. via `mise install`) "
+            "to run recipe freshness checks"
+        )
+    return just_bin
+
+
+def check_recipe_freshness(
+    recipe: str, output: Path, source: Path, *, just_bin: str | None = None
+) -> tuple[float, float]:
+    just_cmd = just_bin or require_just()
     # Ensure initial artifact is built and fresh
-    run(["just", recipe])
+    run([just_cmd, recipe])
     if not output.is_file():
         raise AssertionError(f"recipe `{recipe}` did not produce {output}")
 
     st_before = output.stat()
 
     # No-op invocation must skip rebuild (mtime & inode unchanged)
-    _, noop_ms = run(["just", recipe])
+    _, noop_ms = run([just_cmd, recipe])
     st_noop = output.stat()
     if st_noop.st_mtime_ns != st_before.st_mtime_ns or st_noop.st_ino != st_before.st_ino:
         raise AssertionError(
@@ -101,7 +114,7 @@ def check_recipe_freshness(recipe: str, output: Path, source: Path) -> tuple[flo
         time.sleep(0.05)
         bumped_ns = max(st_noop.st_mtime_ns, time.time_ns()) + 2_000_000_000
         os.utime(source, ns=(src_stat.st_atime_ns, bumped_ns))
-        _, rebuild_ms = run(["just", recipe])
+        _, rebuild_ms = run([just_cmd, recipe])
         st_rebuilt = output.stat()
         if st_rebuilt.st_mtime_ns == st_noop.st_mtime_ns and st_rebuilt.st_ino == st_noop.st_ino:
             raise AssertionError(
@@ -112,7 +125,7 @@ def check_recipe_freshness(recipe: str, output: Path, source: Path) -> tuple[flo
 
     # After restoring original source timestamp, a follow-up invocation must be a no-op again
     st_post = output.stat()
-    _, noop2_ms = run(["just", recipe])
+    _, noop2_ms = run([just_cmd, recipe])
     st_post2 = output.stat()
     if st_post2.st_mtime_ns != st_post.st_mtime_ns or st_post2.st_ino != st_post.st_ino:
         raise AssertionError(f"post-restore no-op `just {recipe}` unexpectedly rebuilt {output}")
@@ -128,12 +141,14 @@ def main() -> int:
     print("Checking dependency-aware artifact freshness...")
     check_stdlib_manifest_staleness()
 
+    just_bin = require_just()
+
     # Verify representative fast native tool recipes for both no-op and stale rebuild freshness.
     # Avoid forcing a double rebuild of `language-service` (which recompiles the full 140-file
     # compiler to `dewdrop.wasm` twice, costing ~95s for no additional signal beyond the tool checks).
-    check_recipe_freshness("dewfmt", ROOT / "build/dewfmt", ROOT / "tooling/fmt/dew_fmt.dew")
-    check_recipe_freshness("dewdis", ROOT / "build/dewdis", ROOT / "tooling/dis/main.dew")
-    check_recipe_freshness("dewpkg", ROOT / "build/dewpkg", ROOT / "tooling/dewpkg/main.dew")
+    check_recipe_freshness("dewfmt", ROOT / "build/dewfmt", ROOT / "tooling/fmt/dew_fmt.dew", just_bin=just_bin)
+    check_recipe_freshness("dewdis", ROOT / "build/dewdis", ROOT / "tooling/dis/main.dew", just_bin=just_bin)
+    check_recipe_freshness("dewpkg", ROOT / "build/dewpkg", ROOT / "tooling/dewpkg/main.dew", just_bin=just_bin)
 
     # Also verify no-op freshness for dew, dewbug, and (when already built) language-service.
     noop_targets = [("dew", ROOT / "build/dew"), ("dewbug", ROOT / "build/dewbug")]
@@ -141,9 +156,9 @@ def main() -> int:
     if ls_out.is_file():
         noop_targets.append(("language-service", ls_out))
     for recipe, out in noop_targets:
-        run(["just", recipe])
+        run([just_bin, recipe])
         st1 = out.stat()
-        _, ms = run(["just", recipe])
+        _, ms = run([just_bin, recipe])
         st2 = out.stat()
         if st1.st_mtime_ns != st2.st_mtime_ns or st1.st_ino != st2.st_ino:
             raise AssertionError(f"no-op `just {recipe}` unexpectedly rebuilt {out}")
