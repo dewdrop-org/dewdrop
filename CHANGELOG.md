@@ -6,6 +6,28 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [0.9.0] — 2027-01-01
+
+Major systems/cryptography compiler features, Lean 4 Mathlib 4 & proof-memory reclaim substrate, canonical `#impl(drop)`/`#impl(clone)`/`#impl(fmt)` + `f"..."` template strings, zero-framework `dewdrop.sh` website + multi-file browser playground, 3-round codebase audit sweep, and refreshed 17-language multi-machine benchmarks.
+
+### Highlights
+
+- **Constant-time crypto, Spectre mitigation, x86-64 crypto ISA & `#inline`/`local` inliner (`#290`)**:
+  - Added first-class `#constant_time` (with guaranteed branchless `ct_select` and secret-taint/branch/`div` enforcement), `#zeroed` (stack-frame spill & caller-saved register scrubbing on function epilogue), `speculation_barrier()` (`lfence` on x86-64, `csdb` on AArch64), x86-64 hardware crypto ISA intrinsics (`SHA-NI`, `AES-NI`, `PCLMULQDQ`, `ADX` `mulx`/`u64_add_carry`), granular `--cpu=x86-64-v1|v2|v3` targeting, unaligned SIMD raw pointer loads/stores (`raw_read_unaligned::<U32x4>` / `raw_write_unaligned::<U32x4>`), non-null stack-local folding, freestanding `const [T; N]` array indexing, and `#inline` / small `local fn` release inlining.
+  - Hardened `--prove-strict` across loop-break invariant export, hypothesis-budget scaling, and shift-vs-linear bounds; pure-Dew `--prove-strict` SHA-NI SHA-256 reaches `2.07 GB/s` (91.9% of OpenSSL 4.1.1 asm).
+- **Lean 4 Mathlib 4 substrate, per-theorem proof-memory reclaim & `.dewolean` v3 (`#281`, `#283`, `#286`)**:
+  - Split `CicArena` to reclaim theorem proof terms immediately after `cic_check_decl`, added proof-stripped `.dewolean` v3 serialized module interfaces and Lake `[[require]]`/`lake-manifest.json` package resolution, completed Lean 4 syntax Waves A–E (`local infix`/`notation`, higher-order `Prop` binders, universe-polymorphic inductives, dot-constructors, named motives), and resolved issues `#254`–`#261`.
+- **Canonical `#impl(drop)`/`#impl(clone)`/`#impl(fmt)`, `Box`/`Rc`/`Arc`, `f"..."` strings & cross-language types (`#270`, `#278`)**:
+  - Added `f"..."` template strings with `#impl(fmt)` and opaque `Fmt`, canonical `#impl(drop)` / `#impl(clone)` with `Box<T>` / `Rc<T>` / `Arc<T>`, and seamless cross-language type interop across Dew, C, Rust, Zig, Lean 4, and K1.
+- **Compiler, runtime, Wasm32 & `dewbug` performance and audit hardening (`#269`, `#271`, `#273`, `#274`, `#275`, `#277`, `#279`, `#280`, `#282`, `#284`, `#289`)**:
+  - Landed laminar loop-interval closure (`tidx_close_laminar_loops`) across all 4 backends (fixing overlapping outer/inner loop register clobbers on x86-64 and RV64) and distinct virtual vector registers for multi-invariant `VPK_SKIP_SCAN` splats on AArch64 NEON.
+  - Completed a 3-round codebase audit sweep (`#284`), `-6.3k` LOC mid-end/backend consolidation (`#277`), enum inlining & match fusion, `&Struct` borrow unboxing, 2D `VEC_PLAN`, Wasm32 SIMD128 & packed trap tables, auto-freestanding runtime `.text` DCE, Rust frontend fixes (`#280`), and `dewbug` launch args/cwd/env, auto exit-70 traps, and multi-thread ptrace (`#279`).
+- **New zero-framework `dewdrop.sh` website, multi-file browser playground & refreshed 17-language benchmarks (`#272`, `#285`, `#287`, `#289`)**:
+  - Replaced the Astro site with a zero-framework static site and multi-file WebAssembly browser playground (`48/48` playground tests passing).
+  - Refreshed the 17-column, 131-case algorithmic benchmark suite with latest upstream compilers (`clang 23.1.7`, `rustc 1.101.0`, `zig 0.17.1`, `goose v2026.8`, `faun`, `blood 0.0.30`, `ultra v0.89`, `kujo 1.12.0`, `k1 v2026.12.03`, `clever 0.5.0`, `kova 0.4.0`, `pace 0.5.0`) across `x86_64` (**Dewdrop `1.02×` vs C**, beating Rust `1.04×` and Zig `1.10×`, with **18.6× faster builds**), Apple M1 `macos-aarch64` (**`1.07×`**), and VisionFive 2 `riscv64` (**`0.92×`**, 8% faster than C), plus updated formal, CLI, and linker suites.
+
+---
+
 ## [0.8.0] — 2026-12-29
 
 Major polyglot compiler architecture, native Rust & Zig 0.17.1 & full Lean 4 & K1 frontends, complete `InstructionTape` migration, Rocq 9.3.0 formal benchmarks, and compiler/Wasm/prover performance & hardening release.

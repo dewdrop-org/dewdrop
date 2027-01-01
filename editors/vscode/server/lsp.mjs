@@ -3051,7 +3051,7 @@ export function createLanguageService(dew, notify = () => {}) {
             },
             renameProvider: { prepareProvider: true },
           },
-          serverInfo: { name: 'dewdrop-language-service', version: '0.8.0' },
+          serverInfo: { name: 'dewdrop-language-service', version: '0.9.0' },
         };
       case 'initialized':
         return undefined;
