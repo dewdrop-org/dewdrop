@@ -112,6 +112,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave9_store_refinement_list_decidable.lean", None),
     ("fixtures/lean/wave10_ite_subst_list_mem_derive_deceq.lean", None),
     ("fixtures/lean/wave11_nat_cmp_kstep_refine_destruct.lean", None),
+    ("fixtures/lean/wave12_nat_fin_dec_change_caseson_rw.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -207,6 +208,9 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave10_neg_false_bex.lean", 4),
     ("fixtures/lean/wave10_neg_false_ball.lean", 4),
     ("fixtures/lean/wave11_neg_false_inline_decide.lean", 4),
+    ("fixtures/lean/wave12_neg_ho_prop_theorem.lean", 4),
+    ("fixtures/lean/wave12_neg_change_wildcard.lean", 4),
+    ("fixtures/lean/wave12_neg_seq_branch_no_trap.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
