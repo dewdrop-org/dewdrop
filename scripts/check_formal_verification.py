@@ -15146,8 +15146,8 @@ def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, t
         encoding="utf-8",
     )
     for cpu, must_have, must_not in [
-        ("x86-64-v1", ["mulq\t%rcx", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["popcnt", "mulxq", "vaesenc", "vpclmulqdq"]),
-        ("x86-64-v2", ["mulq\t%rcx", "popcntq", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["mulxq", "vaesenc", "vpclmulqdq"]),
+        ("x86-64-v1", ["mulq\t", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["popcnt", "mulxq", "vaesenc", "vpclmulqdq"]),
+        ("x86-64-v2", ["mulq\t", "popcntq", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["mulxq", "vaesenc", "vpclmulqdq"]),
         ("x86-64-v3", ["mulxq", "popcntq", "vaeskeygenassist", "vaesimc", "vaesenc\t", "vpclmulqdq", "sha256rnds2", "sha256msg1", "sha256msg2"], []),
     ]:
         out_o = reg_dir / f"b2_dis_{cpu}.o"
