@@ -117,7 +117,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) polyglot compiler for **Dew**, **C
   2. Verify `packages/cli/package.json` `repository.url` matches `dewdrop-org/dewdrop`.
   3. Rebuild `just language-service` before building `website/dist`.
   4. Watch the Release workflow until all assets publish.
-  5. Deploy `website/dist/` → `ps-7-0:/var/www/html/main` and `website/dist-docs/` → `ps-7-0:/var/www/html/docs` (check `/etc/nginx/` for host config; never run `grep -r ~/`).
+  5. In `website/`, run `npm ci && npm run build && npm test`, then upload `website/dist/` over `ps-7-0:/var/www/html/main` without deleting existing files (check `/etc/nginx/` for host config; never run `grep -r ~/`).
 
 ---
 
