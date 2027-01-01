@@ -50,7 +50,7 @@ The compiler is zipped ahead of time (16 MB to 4 MB) and unzipped in the browser
 ## Where the numbers come from
 
 - **Run time, x86 and Mac:** `benchmarks/RESULTS.md` and `benchmarks/RESULTS_MACOS_AARCH64.md`, "All benchmarks" row. Update the page when those change. These are for Dew only. Other languages run slower through Dewdrop.
-- **Build time:** "about 20 times" is against clang `-O3`, over the 16 benchmark suites. `benchmarks/RESULTS.md` works out at 15 to 17 times, with builds running side by side. One at a time on a Ryzen 9 5950X it was 27 times (9.7 s against 0.35 s in all, median of 3).
+- **Build time:** "about 20 times" is against clang `-O3`, over the 16 benchmark suites. `benchmarks/RESULTS.md` works out at 18.6 times (9.31 s against 0.50 s in all), with builds running side by side. One at a time on a Ryzen 9 5950X it was 27 times (9.7 s against 0.35 s in all, median of 3).
 - **Time per call:** Ryzen 9 5950X, x86-64 Linux, 31 December 2026. One billion calls to `area(w, h)` in a loop (50 million for cgo), median of 9 runs, loop included. C calls C is two files built by clang 23.1.7 `-O3` without LTO. Dewdrop used `--opt=release`. Zig is inlined. Rust and Dew are real calls, 1.35 ns each. Go is 1.27.5.
 
 ## Known gaps

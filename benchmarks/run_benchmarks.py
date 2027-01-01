@@ -67,7 +67,7 @@ GOOSE = _find_tool("GOOSE", "goose")
 FAUN = os.environ.get("FAUN") or shutil.which("faun") or (str(Path.home() / ".local" / "bin" / "faun") if (Path.home() / ".local" / "bin" / "faun").is_file() else "faun")
 BLOOD = os.environ.get("BLOOD") or shutil.which("blood") or (str(Path.home() / ".local" / "bin" / "blood") if (Path.home() / ".local" / "bin" / "blood").is_file() else "blood")
 ULTRAC = os.environ.get("ULTRAC") or shutil.which("ultrac") or (str(Path.home() / ".local" / "bin" / "ultrac") if (Path.home() / ".local" / "bin" / "ultrac").is_file() else "ultrac")
-ULTRA_LIB_DIR = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
+ULTRA_LIB_DIR = os.environ.get("ULTRA_LIB_PATH") or (str(Path.home() / ".local" / "ultralang" / "v0.89" / "lib") if (Path.home() / ".local" / "ultralang" / "v0.89" / "lib").is_dir() else str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib"))
 KUJO = os.environ.get("KUJO") or shutil.which("kujo") or (str(Path.home() / ".local" / "bin" / "kujo") if (Path.home() / ".local" / "bin" / "kujo").is_file() else "kujo")
 K1 = os.environ.get("K1") or shutil.which("k1") or (str(Path.home() / ".local" / "bin" / "k1") if (Path.home() / ".local" / "bin" / "k1").is_file() else "k1")
 CLEVER = (
@@ -541,7 +541,7 @@ def build_ultra(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
         "aarch64": "linux-arm64",
         "riscv64": "linux-riscv64",
     }[target]
-    cmd = [ULTRAC, "build", "--native", "--target", ultra_target, "--lib-dir", ULTRA_LIB_DIR, str(src), "-o", str(out)]
+    cmd = [ULTRAC, "build", "--target", ultra_target, "--lib-dir", ULTRA_LIB_DIR, str(src), "-o", str(out)]
     rc, out_txt, err, ms = run_cmd(cmd)
     if rc != 0:
         raise RuntimeError(f"UltraLang build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
@@ -1314,7 +1314,7 @@ def generate_markdown(data: dict) -> str:
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-macos`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=aarch64-macos`)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, native aarch64-apple-darwin)",
-            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target macos-arm64`, zero-libc Mach-O)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultra build --target macos-arm64`, zero-libc Mach-O)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
@@ -1334,7 +1334,7 @@ def generate_markdown(data: dict) -> str:
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-linux-musl`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on Linux aarch64)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3 --target aarch64-unknown-linux-gnu`)",
-            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-arm64`, static zero-libc)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultra build --target linux-arm64`, static zero-libc)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
@@ -1354,7 +1354,7 @@ def generate_markdown(data: dict) -> str:
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target riscv64-linux-musl`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (unsupported on riscv64)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (unsupported on riscv64)",
-            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-riscv64`, static zero-libc RV64)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultra build --target linux-riscv64`, static zero-libc RV64)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (unsupported on this target)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (unsupported on this target)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (unsupported on this target)",
@@ -1374,7 +1374,7 @@ def generate_markdown(data: dict) -> str:
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
             "faun": f"**Faun**: `{data['meta'].get('faun_version', 'unknown')}` (`faun build --target=x86_64-linux --level=x86-64-v3`)",
             "blood": f"**Blood**: `{data['meta'].get('blood_version', 'unknown')}` (`blood build --release --opt 3`, `BLOOD_CPU=x86-64-v3`)",
-            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultrac build --native --target linux-x86_64`, zero-libc, soft-float `std/float64`)",
+            "ultra": f"**UltraLang**: `{data['meta'].get('ultra_version', 'unknown')}` (`ultra build --target linux-x86_64`, zero-libc, native FP64 `std/float64`)",
             "kujo": f"**Kujo**: `{data['meta'].get('kujo_version', 'unknown')}` (`kujo run`, bytecode VM)",
             "k1": f"**k1**: `{data['meta'].get('k1_version', 'unknown')}` (`k1 build --optimize`, `cpu = \"x86-64-v3\"`, LLVM)",
             "clever": f"**CleverLang**: `{data['meta'].get('clever_version', 'unknown')}` (`clever build --release --via-c`, `clang -O3 -march=x86-64-v3 -fno-math-errno`, ThinLTO)",
@@ -2158,7 +2158,7 @@ def main():
     goose_version = get_tool_version([GOOSE, "--version"])
     faun_version = get_tool_version([FAUN, "--version"]) if "faun" in selected_langs else "unknown"
     blood_version = get_tool_version([BLOOD, "--version"]) if "blood" in selected_langs else "unknown"
-    ultra_version = "ultralang v0.83.0" if "ultra" in selected_langs else "unknown"
+    ultra_version = get_tool_version([ULTRA, "--version"]) if "ultra" in selected_langs else "unknown"
     kujo_version = get_tool_version([KUJO, "--version"]) if "kujo" in selected_langs else "unknown"
     k1_version = get_tool_version([K1, "--version"]) if "k1" in selected_langs else "unknown"
     clever_version = get_tool_version([CLEVER, "--version"]) if "clever" in selected_langs else "unknown"

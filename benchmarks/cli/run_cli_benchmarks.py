@@ -260,7 +260,7 @@ def build_external_clis(force: bool = False) -> None:
     # 2. UltraLang native CLI examples
     ultra_src = EXT_CACHE_DIR / "ultra-src" / "examples"
     ultrac_bin = shutil.which("ultrac") or str(Path.home() / ".local" / "bin" / "ultrac")
-    ultra_lib = os.environ.get("ULTRA_LIB_PATH") or str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib")
+    ultra_lib = os.environ.get("ULTRA_LIB_PATH") or (str(Path.home() / ".local" / "ultralang" / "v0.89" / "lib") if (Path.home() / ".local" / "ultralang" / "v0.89" / "lib").is_dir() else str(Path.home() / ".local" / "ultralang" / "ultralang-linux-x86_64-glibc" / "lib"))
     if ultra_src.is_dir() and Path(ultrac_bin).is_file():
         ULTRA_BIN_DIR.mkdir(parents=True, exist_ok=True)
         for name in ("ultragrep", "ultrafind", "ultrajq", "ultradiff", "ultrawc", "ultrased", "ultrasort", "ultrashasum", "ultraawk"):
@@ -269,7 +269,7 @@ def build_external_clis(force: bool = False) -> None:
             if not src_dir.is_dir() or (not force and out_path.is_file()):
                 continue
             res = subprocess.run(
-                [ultrac_bin, "build", "--native", "--target", "linux-x86_64", "--lib-dir", ultra_lib, str(src_dir), "-o", str(out_path)],
+                [ultrac_bin, "build", "--target", "linux-x86_64", "--lib-dir", ultra_lib, str(src_dir), "-o", str(out_path)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             if res.returncode == 0:

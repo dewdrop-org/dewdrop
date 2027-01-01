@@ -51,6 +51,32 @@ done:
     return acc;
 }
 
+// Regression: outer loop with an inner loop in the `else` arm whose body block
+// is emitted after the outer loop's backedge. Hoisted static addresses used in
+// the `then` arm must stay live across the inner loop via laminar loop closure.
+static unsigned char laminar_buf[2048];
+static unsigned int laminar_loop_liveness_test(void) {
+    unsigned long long state = 0x2233445566778899ULL;
+    unsigned int at = 0u;
+    while (at < 2048u) {
+        unsigned long long r = (state += 0x9e3779b97f4a7c15ULL);
+        if (at < 64u || (r & 3ULL) == 0ULL) {
+            laminar_buf[at++] = (unsigned char)('a' + ((r >> 2) & 3ULL));
+        } else {
+            unsigned int count = 8u + (unsigned int)((r >> 4) % 56ULL);
+            unsigned int from = (unsigned int)((r >> 32) % (unsigned long long)at);
+            for (unsigned int i = 0u; i < count && at < 2048u; i++) {
+                laminar_buf[at++] = laminar_buf[from + i];
+            }
+        }
+    }
+    unsigned int hash = 0u;
+    for (unsigned int i = 0u; i < 2048u; i++) {
+        hash = hash * 131u + (unsigned int)laminar_buf[i];
+    }
+    return hash;
+}
+
 int main(void) {
     // Static local persistence across calls
     if (counter(5) != 15) return 1;
@@ -82,6 +108,9 @@ int main(void) {
     }
     // odd numbers 1,3,5,7,9,11 -> sum=36 -> *2 = 72
     if (sum != 72) return 10;
+
+    // Laminar loop closure regression (must not clobber outer-loop hoisted static addr)
+    if (laminar_loop_liveness_test() == 0u) return 11;
 
     return 42;
 }
