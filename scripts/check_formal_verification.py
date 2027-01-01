@@ -15842,10 +15842,16 @@ def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, t
         sq_setb = sum("\tsetb\t" in l for l in sq_lines)
         sq_mov_add = sum(1 for i in range(len(sq_lines) - 1) if "\tmovq\t%" in sq_lines[i] and "\taddq\t" in sq_lines[i + 1])
         sq_mov_adc = sum(1 for i in range(len(sq_lines) - 1) if "\tmovq\t%" in sq_lines[i] and "\tadcq\t" in sq_lines[i + 1])
-        if sq_adc < 8 or sq_setb != 0 or sq_mov_add != 0 or sq_mov_adc != 0:
+        sq_add_mem = sum(1 for l in sq_lines if ("\taddq\t" in l or "\tadcq\t" in l) and "(%rbp)" in l)
+        sq_st_fwd = 0
+        for i in range(len(sq_lines) - 1):
+            m_st = re.search(r"\tmovq\t%\w+,\s*(-0x[0-9a-f]+\(%rbp\))", sq_lines[i])
+            if m_st and any(m_st.group(1) in sq_lines[j] for j in range(i + 1, min(len(sq_lines), i + 5))):
+                sq_st_fwd += 1
+        if sq_adc < 8 or sq_setb != 0 or sq_mov_add != 0 or sq_mov_adc != 0 or sq_add_mem != 0 or sq_st_fwd != 0:
             raise RuntimeError(
-                f"Expected coalesced add;adc with 0 reg-mov copies in fe_sq_coalesced "
-                f"(adc={sq_adc}, setb={sq_setb}, mov_add={sq_mov_add}, mov_adc={sq_mov_adc}):\n{sq_sec}"
+                f"Expected coalesced add;adc with 0 reg-mov copies and 0 store-forwarding stalls in fe_sq_coalesced "
+                f"(adc={sq_adc}, setb={sq_setb}, mov_add={sq_mov_add}, mov_adc={sq_mov_adc}, add_mem={sq_add_mem}, st_fwd={sq_st_fwd}):\n{sq_sec}"
             )
         sha3b_sec = d_cp3b.split("<sha512_stack_store>:")[1].split("\n\n")[0]
         sha3b_loop = sha3b_sec.split("rorxq", 1)[1].split("cmpq\t$0x50", 1)[0]
