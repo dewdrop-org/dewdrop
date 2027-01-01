@@ -14992,6 +14992,318 @@ def check_dewos2_inliner_const_prover_regressions(compiler: Path, tmp: Path) -> 
     print("  [ok] DewOS Batch A regressions passed (local fn/#inline + freestanding const [T; N] + prover 3a/3b/3c)")
 
 
+def check_dewos3_crypto_spectre_cpu_regressions(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    """Verify Batch B: speculation_barrier(), #constant_time + ct_select, #zeroed,
+    hardware crypto ISA intrinsics, and --cpu=x86-64-v1|v2|v3."""
+    reg_dir = tmp / "dewos3_crypto_spectre_cpu"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    objdump = shutil.which("llvm-objdump")
+
+    # 1. speculation_barrier(), #constant_time, ct_select, #zeroed across x86_64, aarch64, riscv64
+    p_b1 = reg_dir / "b1_ct_zeroed.dew"
+    p_b1.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "export fn ct_helper(c: Bool, a: U64, b: U64) -> U64 {\n"
+        "    requires a <= 255u64 && b <= 255u64\n"
+        "    returns(r => r <= 255u64)\n"
+        "    speculation_barrier();\n"
+        "    ct_select(c, a, b)\n"
+        "}\n"
+        "#constant_time\n"
+        "#zeroed\n"
+        "export fn ct_zeroed_work(c: Bool, a: U64, b: U64) -> U64 {\n"
+        "    requires a <= 100u64 && b <= 100u64\n"
+        "    returns(r => r <= 255u64)\n"
+        "    var x = a ^ 0x55u64;\n"
+        "    var y = b + 10u64;\n"
+        "    var r = ct_helper(c, x, y);\n"
+        "    r\n"
+        "}\n"
+        "#zeroed\n"
+        "export fn zeroed_unit(a: U64) -> Unit {\n"
+        "    requires a <= 1000u64\n"
+        "    var k = a + 1u64;\n"
+        "    prove k <= 1001u64\n"
+        "    let _ = black_box(k);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for target, expect_bar, expect_scrub in [
+        ("x86_64", "lfence", "movq\t%r11, (%r10)"),
+        ("aarch64", "csdb", "str\txzr, [x16], #0x8"),
+        ("riscv64", "fence\trw, rw", "sd\tzero, 0x0(t0)"),
+    ]:
+        out_o = reg_dir / f"b1_{target}.o"
+        r = subprocess.run(
+            [str(compiler), f"--target={target}", "--os=linux", "--opt=release", "--verify-clobber", "--verify-ir", str(p_b1)],
+            capture_output=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Batch B1 compile failed for {target}: {r.stderr.decode('utf-8', 'replace')}")
+        out_o.write_bytes(r.stdout)
+        if objdump:
+            d = run([objdump, "-d", str(out_o)])
+            if expect_bar not in d.stdout:
+                raise RuntimeError(f"Expected {expect_bar!r} in {target} disassembly:\n{d.stdout[:2000]}")
+            if expect_scrub not in d.stdout:
+                raise RuntimeError(f"Expected {expect_scrub!r} in {target} #zeroed disassembly:\n{d.stdout[:2000]}")
+            if target == "riscv64":
+                # Verify branchless ct_select inside ct_helper (zero beq/bne in ct_helper)
+                ct_sec = d.stdout.split("<ct_helper>:", 1)[1].split("<ct_zeroed_work>:", 1)[0]
+                if "\tbeq\t" in ct_sec or "\tbne\t" in ct_sec or "\tbeqz\t" in ct_sec or "\tbnez\t" in ct_sec:
+                    raise RuntimeError(f"Expected branchless ct_select on riscv64, got branch:\n{ct_sec}")
+
+    # Verify --prove-strict and --debug-info=full .text parity on #constant_time + #zeroed + speculation_barrier + ct_select
+    r_pr = run([str(compiler), "--target=x86_64", "--os=linux", "--prove-only", "--prove-strict", str(p_b1)], check=False)
+    if r_pr.returncode != 0:
+        raise RuntimeError(f"Batch B1 --prove-strict failed (rc={r_pr.returncode}):\n{r_pr.stderr}")
+
+    # 2. Negative checks: #constant_time rejects div/rem/fdiv/fsqrt, indirect call, non-CT callee; #inline #zeroed rejected
+    neg_b1 = [
+        ("ct_div", "#constant_time\nfn f(a: U64, b: U64) -> U64 { if b == 0u64 { return 0u64; } a / b }\n"),
+        ("ct_rem", "#constant_time\nfn f(a: U32, b: U32) -> U32 { if b == 0u32 { return 0u32; } a % b }\n"),
+        ("ct_fdiv", "#constant_time\nfn f(a: F64, b: F64) -> F64 { a / b }\n"),
+        ("ct_nonct_call", "fn helper(x: U64) -> U64 { x + 1u64 }\n#constant_time\nfn f(x: U64) -> U64 { helper(x) }\n"),
+        ("ct_indirect", "freestanding;\n#constant_time\nfn f(fp: fn(U64) -> U64, x: U64) -> U64 { fp(x) }\n"),
+        ("ct_runtime_call", "#constant_time\nfn f(n: U32) -> U32 { let a: Array<U32> = [1u32, 2u32]; a[n] }\npub fn main() -> U32 { f(0u32) }\n"),
+        ("ct_guarded_nonct", "freestanding;\nlocal fn g(x: U32) -> U32 { guard x == 0u32 return 0u32; x + 1u32 }\n#constant_time\npub fn f(x: U32) -> U32 { if x != 0u32 { g(x) } else { 0u32 } }\n"),
+        ("inline_zeroed", "#inline\n#zeroed\nfn f(x: U64) -> U64 { x + 1u64 }\n"),
+        ("bad_crypto_imm", "freestanding;\npub fn f(a: U64) -> U64 { simd_extract(reinterpret<U64x2>(x86_aeskeygenassist(reinterpret<U8x16>(simd_splat<U64x2>(a)), 0x1__0)), 0) }\n"),
+    ]
+    for name, src in neg_b1:
+        p_neg = reg_dir / f"b1_neg_{name}.dew"
+        p_neg.write_text(src, encoding="utf-8")
+        r_neg = run([str(compiler), "--target=x86_64", "--os=linux", str(p_neg)], check=False)
+        if r_neg.returncode == 0:
+            raise RuntimeError(f"Expected compile rejection for Batch B negative case {name}")
+
+    # 3. Live execution of #constant_time + #zeroed + speculation_barrier + ct_select + u64_mul_hi + add_carry across --cpu=v1|v2|v3
+    p_live = reg_dir / "b2_live.dew"
+    p_live.write_text(
+        "#constant_time\n"
+        "fn ct_sel(c: Bool, a: U64, b: U64) -> U64 {\n"
+        "    speculation_barrier();\n"
+        "    ct_select(c, a, b)\n"
+        "}\n"
+        "#constant_time\n"
+        "#zeroed\n"
+        "fn ct_work(c: Bool, a: U64, b: U64) -> U64 {\n"
+        "    let hi = u64_mul_hi(a, b);\n"
+        "    let c64 = u64_add_carry(a, b);\n"
+        "    let c32 = u32_add_carry(u32_low(a), u32_low(b));\n"
+        "    ct_sel(c, hi, c64 + u32_pair(c32, 0u32))\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let m = 0xFFFF_FFFF_FFFF_FFFFu64;\n"
+        "    if ct_work(true, m, m) != 0xFFFF_FFFF_FFFF_FFFEu64 { return 1u32; }\n"
+        "    if ct_work(false, m, 1u64) != 2u64 { return 2u32; }\n"
+        "    if ct_work(false, 10u64, 20u64) != 0u64 { return 3u32; }\n"
+        "    0u32\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for cpu in ["x86-64-v1", "x86-64-v2", "x86-64-v3"]:
+        exe = reg_dir / f"b2_live_{cpu}"
+        run([str(dew_cli), "build", "--opt=release", f"--cpu={cpu}", str(p_live), "-o", str(exe)])
+        if sys.platform.startswith("linux") and os.uname().machine in ("x86_64", "amd64"):
+            r_exe = run([str(exe)], check=False)
+            if r_exe.returncode != 0:
+                raise RuntimeError(f"Batch B live binary failed under --cpu={cpu} (rc={r_exe.returncode})")
+
+    # 4. --cpu=x86-64-v1|v2|v3 disassembly gating + x86 crypto ISA encodings
+    p_dis = reg_dir / "b2_dis.dew"
+    p_dis.write_text(
+        "freestanding;\n"
+        "#constant_time\n"
+        "export fn f_mul(a: U64, b: U64) -> U64 { u64_mul_hi(a, b) }\n"
+        "export fn f_pop(x: U64) -> U64 {\n"
+        "    let x1 = x - ((x >> 1u64) & 0x55555555_55555555u64);\n"
+        "    let x2 = (x1 & 0x33333333_33333333u64) + ((x1 >> 2u64) & 0x33333333_33333333u64);\n"
+        "    let x3 = (x2 + (x2 >> 4u64)) & 0x0F0F0F0F_0F0F0F0Fu64;\n"
+        "    (x3 * 0x01010101_01010101u64) >> 56u64\n"
+        "}\n"
+        "export fn f_crypto(a0: U64, b0: U64) -> U64 {\n"
+        "    let p = simd_splat<U64x2>(a0);\n"
+        "    let q = simd_splat<U64x2>(b0);\n"
+        "    let a = reinterpret<U8x16>(p);\n"
+        "    let b = reinterpret<U8x16>(q);\n"
+        "    let s0 = reinterpret<U32x4>(p);\n"
+        "    let s1 = reinterpret<U32x4>(q);\n"
+        "    let k1 = x86_aeskeygenassist(b, 0x01);\n"
+        "    let imc = x86_aesimc(k1);\n"
+        "    let e1 = x86_aesenc(a, imc);\n"
+        "    let e2 = x86_aesenclast(e1, b);\n"
+        "    let d1 = x86_aesdec(e2, imc);\n"
+        "    let d2 = x86_aesdeclast(d1, a);\n"
+        "    let cl = x86_pclmulqdq(p, q, 0x11);\n"
+        "    let m1 = x86_sha256msg1(s0, s1);\n"
+        "    let m2 = x86_sha256msg2(m1, s0);\n"
+        "    let sr = x86_sha256rnds2(s0, s1, m2);\n"
+        "    let d2_64 = reinterpret<U64x2>(d2);\n"
+        "    simd_extract(d2_64, 0) ^ simd_extract(cl, 0) ^ u32_pair(simd_extract(sr, 0), simd_extract(sr, 1))\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for cpu, must_have, must_not in [
+        ("x86-64-v1", ["mulq\t%rcx", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["popcnt", "mulxq", "vaesenc", "vpclmulqdq"]),
+        ("x86-64-v2", ["mulq\t%rcx", "popcntq", "aeskeygenassist", "aesimc", "aesenc\t", "pclmulqdq", "sha256rnds2"], ["mulxq", "vaesenc", "vpclmulqdq"]),
+        ("x86-64-v3", ["mulxq", "popcntq", "vaeskeygenassist", "vaesimc", "vaesenc\t", "vpclmulqdq", "sha256rnds2", "sha256msg1", "sha256msg2"], []),
+    ]:
+        out_o = reg_dir / f"b2_dis_{cpu}.o"
+        r = subprocess.run(
+            [str(compiler), "--target=x86_64", "--os=linux", "--opt=release", f"--cpu={cpu}", "--verify-clobber", "--verify-ir", str(p_dis)],
+            capture_output=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Batch B2 compile failed for --cpu={cpu}: {r.stderr.decode('utf-8', 'replace')}")
+        out_o.write_bytes(r.stdout)
+        if objdump:
+            d = run([objdump, "-d", str(out_o)])
+            for tok in must_have:
+                if tok not in d.stdout:
+                    raise RuntimeError(f"Expected {tok!r} under --cpu={cpu}:\n{d.stdout[:2500]}")
+            for tok in must_not:
+                if tok in d.stdout:
+                    raise RuntimeError(f"Unexpected {tok!r} under --cpu={cpu}:\n{d.stdout[:2500]}")
+
+    # 5. Live hardware crypto vector test when host CPU supports aes + pclmulqdq + sha_ni
+    cpu_flags: set[str] = set()
+    if Path("/proc/cpuinfo").exists():
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("flags"):
+                cpu_flags.update(line.split(":", 1)[1].split())
+                break
+    if {"aes", "pclmulqdq", "sha_ni"}.issubset(cpu_flags):
+        p_hw = reg_dir / "b2_hw_vectors.dew"
+        p_hw.write_text(
+            "pub fn main() -> U32 {\n"
+            "    let pa = reinterpret<U64x2>(simd_v128(5u64, 0x8000_0000_0000_0000u64));\n"
+            "    let pb = reinterpret<U64x2>(simd_v128(3u64, 0x8000_0000_0000_0000u64));\n"
+            "    let cl00 = x86_pclmulqdq(pa, pb, 0x00);\n"
+            "    if simd_extract(cl00, 0) != 15u64 || simd_extract(cl00, 1) != 0u64 { return 1u32; }\n"
+            "    let cl11 = x86_pclmulqdq(pa, pb, 0x11);\n"
+            "    if simd_extract(cl11, 0) != 0u64 || simd_extract(cl11, 1) != 0x4000_0000_0000_0000u64 { return 2u32; }\n"
+            "    let zero8 = simd_splat<U8x16>(0u8);\n"
+            "    let sbox0 = x86_aesenclast(zero8, zero8);\n"
+            "    if simd_extract(reinterpret<U64x2>(sbox0), 0) != 0x63636363_63636363u64 { return 3u32; }\n"
+            "    if simd_extract(reinterpret<U64x2>(x86_aesdeclast(sbox0, zero8)), 0) != 0u64 { return 4u32; }\n"
+            "    let kg0 = reinterpret<U32x4>(x86_aeskeygenassist(zero8, 0x01));\n"
+            "    if simd_extract(kg0, 0) != 0x63636363u32 || simd_extract(kg0, 1) != 0x63636362u32 { return 5u32; }\n"
+            "    let pt = reinterpret<U8x16>(simd_v128(0x01234567_89ABCDEFu64, 0xFEDCBA98_76543210u64));\n"
+            "    let rk = reinterpret<U8x16>(simd_v128(0x11223344_55667788u64, 0x11223344_55667788u64));\n"
+            "    let rt = reinterpret<U64x2>(x86_aesdeclast(simd_xor(x86_aesimc(x86_aesenc(pt, rk)), x86_aesimc(rk)), zero8));\n"
+            "    if simd_extract(rt, 0) != 0x01234567_89ABCDEFu64 || simd_extract(rt, 1) != 0xFEDCBA98_76543210u64 { return 6u32; }\n"
+            "    let z4 = simd_splat<U32x4>(0u32);\n"
+            "    if simd_extract(x86_sha256msg1(simd_replace(z4, 1, 1u32), z4), 0) != 0x02004000u32 { return 7u32; }\n"
+            "    let r2 = x86_sha256rnds2(z4, z4, simd_replace(z4, 0, 1u32));\n"
+            "    if simd_extract(r2, 0) != 1u32 || simd_extract(r2, 1) != 0x04200080u32 || simd_extract(r2, 2) != 1u32 || simd_extract(r2, 3) != 0x44280480u32 { return 8u32; }\n"
+            "    0u32\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        for cpu in ["x86-64-v1", "x86-64-v3"]:
+            exe = reg_dir / f"b2_hw_{cpu}"
+            run([str(dew_cli), "build", "--opt=release", f"--cpu={cpu}", str(p_hw), "-o", str(exe)])
+            r_hw = run([str(exe)], check=False)
+            if r_hw.returncode != 0:
+                raise RuntimeError(f"Batch B hardware crypto vector binary failed under --cpu={cpu} (rc={r_hw.returncode})")
+
+    # 6. Audit & DewOS follow-up: addr_of_mut(local) != 0 folding, TY_BOOL OR folding, dangling/dup --cpu,
+    #    --cpu=x86-64-v2 --no-simd popcnt, x86_pclmulqdq u8 suffix, and #zeroed --debug-info=full .text parity.
+    p_nn = reg_dir / "b3_nonnull_fold.dew"
+    p_nn.write_text(
+        "freestanding;\n"
+        "#inline\n"
+        "local fn fe_add(out_p: USize, a_p: USize, b_p: USize) -> Unit {\n"
+        "    if out_p == 0usize || a_p == 0usize || b_p == 0usize { return; }\n"
+        "    unsafe { raw_write::<U64>(out_p, raw_read::<U64>(a_p) + raw_read::<U64>(b_p)); }\n"
+        "}\n"
+        "#inline\n"
+        "local fn fe_add_or(out_p: USize, a_p: USize, b_p: USize) -> Unit {\n"
+        "    if (out_p | a_p | b_p) == 0usize { return; }\n"
+        "    unsafe { raw_write::<U64>(out_p, raw_read::<U64>(a_p) + raw_read::<U64>(b_p)); }\n"
+        "}\n"
+        "export fn ge_dbl(x: U64, y: U64) -> U64 {\n"
+        "    var a = x; var b = y; var out = 0u64;\n"
+        "    fe_add(addr_of_mut(out), addr_of_mut(a), addr_of_mut(b));\n"
+        "    fe_add_or(addr_of_mut(out), addr_of_mut(out), addr_of_mut(a));\n"
+        "    out\n"
+        "}\n"
+        "export fn masked_lo32(x: U64) -> U64 {\n"
+        "    var a = x;\n"
+        "    if (addr_of_mut(a) & 0xFFFF_FFFFusize) == 0usize { return 99u64; }\n"
+        "    a\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_nn = reg_dir / "b3_nonnull_fold.o"
+    r_nn = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--opt=release", "--verify-ir", "--verify-clobber", str(p_nn)],
+        capture_output=True,
+    )
+    if r_nn.returncode != 0:
+        raise RuntimeError(f"nonnull fold compile failed: {r_nn.stderr.decode('utf-8', 'replace')}")
+    o_nn.write_bytes(r_nn.stdout)
+    if objdump:
+        d_nn = run([objdump, "-d", str(o_nn)]).stdout
+        ge_sec = d_nn.split("<ge_dbl>:")[1].split("\n\n")[0]
+        if "\ttest" in ge_sec or "\tje" in ge_sec or "\tjne" in ge_sec:
+            raise RuntimeError(f"Expected addr_of_mut(local) null checks to fold away in ge_dbl:\n{ge_sec}")
+        m_sec = d_nn.split("<masked_lo32>:")[1].split("\n\n")[0]
+        if "\ttest" not in m_sec and "\tcmp" not in m_sec:
+            raise RuntimeError(f"Masked low-32 check must not be folded away:\n{m_sec}")
+
+    r_dang_cpu = run([str(compiler), str(p_nn), "--cpu"], check=False)
+    if r_dang_cpu.returncode == 0:
+        raise RuntimeError("Expected dangling trailing --cpu to fail")
+    r_dup_cpu = run([str(dew_cli), "build", "--cpu=x86-64-v1", "--cpu=x86-64-v2", str(p_live), "-o", str(reg_dir / "dup_cpu")], check=False)
+    if r_dup_cpu.returncode == 0:
+        raise RuntimeError("Expected duplicate --cpu to fail")
+
+    p_v2ns = reg_dir / "b3_v2_nosimd.dew"
+    p_v2ns.write_text(
+        "freestanding;\n"
+        "export fn pc(x: U64) -> U64 {\n"
+        "    let x1 = x - ((x >> 1u64) & 0x55555555_55555555u64);\n"
+        "    let x2 = (x1 & 0x33333333_33333333u64) + ((x1 >> 2u64) & 0x33333333_33333333u64);\n"
+        "    let x3 = (x2 + (x2 >> 4u64)) & 0x0F0F0F0F_0F0F0F0Fu64;\n"
+        "    (x3 * 0x01010101_01010101u64) >> 56u64\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    o_v2ns = reg_dir / "b3_v2_nosimd.o"
+    r_v2ns = subprocess.run(
+        [str(compiler), "--target=x86_64", "--os=linux", "--cpu=x86-64-v2", "--no-simd", "--opt=release", str(p_v2ns)],
+        capture_output=True,
+    )
+    if r_v2ns.returncode != 0:
+        raise RuntimeError(f"v2 --no-simd compile failed: {r_v2ns.stderr.decode('utf-8', 'replace')}")
+    o_v2ns.write_bytes(r_v2ns.stdout)
+    if objdump and "popcnt" not in run([objdump, "-d", str(o_v2ns)]).stdout:
+        raise RuntimeError("Expected hardware popcnt under explicit --cpu=x86-64-v2 --no-simd")
+
+    objcopy = shutil.which("llvm-objcopy")
+    if objcopy:
+        for tgt in ["x86_64", "aarch64", "riscv64"]:
+            o_rel = reg_dir / f"b3_par_{tgt}_rel.o"
+            o_dbg = reg_dir / f"b3_par_{tgt}_dbg.o"
+            r_rel = subprocess.run([str(compiler), f"--target={tgt}", "--os=linux", "--opt=release", str(p_b1)], capture_output=True)
+            r_dbg = subprocess.run([str(compiler), f"--target={tgt}", "--os=linux", "--opt=release", "--debug-info=full", str(p_b1)], capture_output=True)
+            if r_rel.returncode != 0 or r_dbg.returncode != 0:
+                raise RuntimeError(f"#zeroed debug-info parity compile failed on {tgt}")
+            o_rel.write_bytes(r_rel.stdout)
+            o_dbg.write_bytes(r_dbg.stdout)
+            t_rel = reg_dir / f"b3_par_{tgt}_rel.text"
+            t_dbg = reg_dir / f"b3_par_{tgt}_dbg.text"
+            run([objcopy, "-O", "binary", "-j", ".text", str(o_rel), str(t_rel)])
+            run([objcopy, "-O", "binary", "-j", ".text", str(o_dbg), str(t_dbg)])
+            if t_rel.read_bytes() != t_dbg.read_bytes():
+                raise RuntimeError(f"#zeroed --opt=release --debug-info=full .text parity failed on {tgt}")
+
+    print("  [ok] DewOS Batch B regressions passed (speculation_barrier + #constant_time/ct_select + #zeroed + crypto ISA + --cpu=v1/v2/v3 + nonnull fold)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -15047,6 +15359,7 @@ def main() -> int:
                 ("callee_returns_binding_collision", lambda d: check_callee_returns_binding_collision_regressions(compiler, d)),
                 ("window_sub_bound", lambda d: check_window_sub_bound_regressions(compiler, d)),
                 ("dewos2_inliner_const_prover", lambda d: check_dewos2_inliner_const_prover_regressions(compiler, d)),
+                ("dewos3_crypto_spectre_cpu", lambda d: check_dewos3_crypto_spectre_cpu_regressions(compiler, dew_cli, d)),
                 ("cli_tools_prove", lambda _d: check_cli_tools_prove(compiler)),
                 ("runtime_prove", lambda d: check_runtime_prove(compiler, d)),
                 ("stdlib_prove", lambda d: check_stdlib_prove(compiler, d)),
