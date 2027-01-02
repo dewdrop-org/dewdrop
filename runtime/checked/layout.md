@@ -52,7 +52,7 @@ compiler hosts (`compiler_host == "on"`) use a 16 KiB minimum slab, 1.25×
 growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (16 KiB
 through 256 KiB, packed slot bases `(0, 24, 32, 38, 42)`, counts at offset `+352`,
 and proof-JIT page metadata at `+372`/`+376`) with per-class retention caps of
-`(16, 4, 2, 1, 0)` on the owner thread and `(12, 3, 1, 0, 0)` on worker threads. Wasm
+`(24, 8, 6, 4, 2)` on both the owner and worker threads. Wasm
 addresses stored in this layout refer to the runtime memory. Application roots
 use the linked root dispatch.
 
