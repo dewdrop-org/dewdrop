@@ -29,6 +29,8 @@ WASM_ARTIFACTS = (
     "dewbug.d.ts",
 )
 
+SKILL_FILES = (ROOT / "skills/manifest.txt").read_text(encoding="utf-8").splitlines()
+
 PACKAGE_FILES = (
     "package.json",
     "README.md",
@@ -75,6 +77,7 @@ def write_deterministic_tar_gz(stage_dir: Path, archive_path: Path, root_dir: st
     tmp_path = archive_path.with_name(f".{archive_path.name}.tmp")
     include_relpaths = [
         *PACKAGE_FILES,
+        *SKILL_FILES,
         "LICENSE",
         *(f"dist/{name}" for name in WASM_ARTIFACTS),
     ]
@@ -141,6 +144,11 @@ def stage_package(
         if rel.startswith("bin/"):
             dst.chmod(0o755)
 
+    for rel in SKILL_FILES:
+        dst = stage_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+
     if include_tests:
         test_src = PKG_SRC / "test" / "cli.test.mjs"
         test_dst = stage_dir / "test" / "cli.test.mjs"
@@ -204,7 +212,11 @@ def main(argv: list[str]) -> int:
         run_tests(stage_dir)
 
     if args.npm_pack:
-        subprocess.run(["npm", "pack", "--dry-run"], cwd=stage_dir, check=True, timeout=60)
+        packed = subprocess.check_output(["npm", "pack", "--dry-run", "--json"], cwd=stage_dir, timeout=60)
+        files = {entry["path"] for entry in json.loads(packed)[0]["files"]}
+        missing = set(SKILL_FILES) - files
+        if missing:
+            raise RuntimeError(f"npm package is missing skill files: {sorted(missing)}")
 
     if args.archive:
         archive_path = args.archive.resolve()

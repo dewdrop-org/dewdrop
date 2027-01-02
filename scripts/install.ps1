@@ -8,6 +8,7 @@
 #   $env:DEW_INSTALL_DIR = "$env:LOCALAPPDATA\Dewdrop"
 #   $env:DEW_ARCHIVE = "C:\path\to\dewdrop-windows-x86_64.zip"
 #   $env:DEW_NO_MODIFY_PATH = "1"
+#   $env:DEW_NO_SKILLS = "1"
 #   $env:NO_COLOR = "1"
 
 [CmdletBinding()]
@@ -18,6 +19,7 @@ param(
     [string]$Repo = $(if ($env:DEW_REPO) { $env:DEW_REPO } else { "dewdrop-org/dewdrop" }),
     [switch]$FromSource = ($env:DEW_FROM_SOURCE -eq "1"),
     [switch]$NoModifyPath = ($env:DEW_NO_MODIFY_PATH -eq "1"),
+    [switch]$NoSkills = ($env:DEW_NO_SKILLS -eq "1"),
     [switch]$SkipVerify = ($env:DEW_SKIP_VERIFY -eq "1")
 )
 
@@ -188,6 +190,49 @@ function Test-CompilerInstallation([string]$Directory) {
     }
 }
 
+function Install-AgentSkills([string]$Directory) {
+    $source = Join-Path $Directory "skills/dewdrop-language"
+    if ($NoSkills -or !(Test-Path -LiteralPath (Join-Path $source "SKILL.md") -PathType Leaf)) {
+        return
+    }
+    $profileDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $profileDir ".codex" }
+    $claudeHome = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $profileDir ".claude" }
+    $gemini = Join-Path $profileDir ".gemini"
+    $legacy = Join-Path $gemini "antigravity"
+    $folders = @(
+        if ((Test-Path -LiteralPath $codexHome -PathType Container) -or (Get-Command codex -ErrorAction SilentlyContinue)) {
+            Join-Path $profileDir ".agents/skills"
+            if (Test-Path -LiteralPath $codexHome -PathType Container) { Join-Path $codexHome "skills" }
+        }
+        if ((Test-Path -LiteralPath (Join-Path $gemini "config") -PathType Container) -or
+            (Test-Path -LiteralPath $legacy -PathType Container) -or
+            (Test-Path -LiteralPath (Join-Path $gemini "antigravity-cli") -PathType Container) -or
+            (Get-Command agy,antigravity -ErrorAction SilentlyContinue)) {
+            Join-Path $gemini "config/skills"
+            if (Test-Path -LiteralPath $legacy -PathType Container) { Join-Path $legacy "skills" }
+        }
+        if ((Test-Path -LiteralPath $claudeHome -PathType Container) -or (Get-Command claude -ErrorAction SilentlyContinue)) {
+            Join-Path $claudeHome "skills"
+        }
+    )
+    foreach ($folder in $folders) {
+        $destination = Join-Path $folder "dewdrop-language"
+        try {
+            if (Test-Path -LiteralPath $destination) {
+                Write-Info "Keeping existing skill at $destination"
+                continue
+            }
+            [IO.Directory]::CreateDirectory($folder) | Out-Null
+            # Directory junctions follow upgrades without requiring Developer Mode.
+            New-Item -ItemType Junction -Path $destination -Target $source | Out-Null
+            Write-Ok "Linked Dew language skill at $destination"
+        } catch {
+            Write-Warn "Could not link $source at $destination. $_"
+        }
+    }
+}
+
 Write-Banner
 
 $platform = Get-DewPlatform
@@ -340,6 +385,7 @@ try {
     Remove-Item -LiteralPath $transaction -Recurse -Force
     Write-Ok "Installed and verified Dewdrop at $InstallDir"
 
+    Install-AgentSkills $InstallDir
     Add-UserPathEntry -Directory $InstallDir
 
     $missingTools = @()

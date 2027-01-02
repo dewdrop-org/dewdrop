@@ -28,7 +28,7 @@ SELF_PARITY_REPORT := env("SELF_PARITY_REPORT", SELF_REBUILD / "native-measureme
 
 # Fetch the latest published Dewdrop release into build/seed as a local seed compiler.
 fetch-seed *args:
-    sh scripts/install.sh --dir "{{ justfile_directory() }}/build/seed" --no-modify-path {{ args }}
+    sh scripts/install.sh --dir "{{ justfile_directory() }}/build/seed" --no-modify-path --no-skills {{ args }}
 
 alias build := self-host
 alias all := self-host
@@ -193,7 +193,7 @@ self-host:
         elif [[ -x "$HOME/.dewdrop/dewdrop$suffix" ]]; then
             seed="$HOME/.dewdrop/dewdrop$suffix"
         else
-            sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
+            sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path --no-skills
             seed="$PWD/build/seed/dewdrop$suffix"
         fi
     fi
@@ -1139,7 +1139,7 @@ ci-bootstrap-self-host:
     if command -v goose >/dev/null 2>&1; then echo "goose must not be installed" >&2; exit 1; fi
     test ! -e build/dewdrop-dew && test ! -e build/cache
     test -z "$(git ls-files '*.zig' ':!benchmarks/zig/**' ':!fixtures/zig/**' ':!fixtures/rust/**')"
-    sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
+    sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path --no-skills
     exec_log="${RUNNER_TEMP:-$PWD/build}/dew-exec.log"
     strace -f -e trace=execve -o "$exec_log" env DEW_SEED_COMPILER="$PWD/build/seed/dewdrop" {{ quote(just_executable()) }} self-host
     if grep -E 'execve\("[^"]*/zig(\.exe)?"' "$exec_log"; then exit 1; fi
@@ -1448,6 +1448,10 @@ install: self-host tools
         rm -rf "$install_dir/$dir"
         cp -a "$dir" "$install_dir/$dir"
     done
+    while IFS= read -r file; do
+        mkdir -p "$install_dir/${file%/*}"
+        cp -f "$file" "$install_dir/$file"
+    done < skills/manifest.txt
     if [[ -f LICENSE ]]; then cp -f LICENSE "$install_dir/LICENSE"; fi
     git rev-parse HEAD > "$install_dir/REVISION" 2>/dev/null || true
     for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do

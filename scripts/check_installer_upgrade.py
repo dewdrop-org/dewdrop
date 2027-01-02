@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,6 +28,31 @@ def write_candidate(path: Path, compiler: str, replacement: bytes, *, tar_gz: bo
             z.writestr(compiler, replacement)
 
 
+def check_language_skill(install: Path, work: Path) -> None:
+    skill = Path("skills/dewdrop-language")
+    cli = install / ("dew.exe" if os.name == "nt" else "dew")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in (
+        "DEW_ROOT", "DEW_INSTALL_DIR", "DEW_STDLIB_DIR", "DEWLINK",
+    )}
+    examples = 0
+    for src in sorted((ROOT / skill).rglob("*")):
+        if src.suffix not in {".md", ".yaml"} or not src.is_file():
+            continue
+        installed = install / src.relative_to(ROOT)
+        if installed.read_bytes() != src.read_bytes():
+            raise AssertionError(f"installed skill differs from {src}")
+        if src.suffix != ".md":
+            continue
+        for body in re.findall(r"^```dew\n(.*?)^```$", installed.read_text(encoding="utf-8"), re.M | re.S):
+            example = work / f"example-{examples}.dew"
+            example.write_text(body, encoding="utf-8")
+            args = ["prove", "--prove-strict"] if 'proof "' in body else ["test"]
+            subprocess.run([cli, *args, example], cwd=work, env=env, check=True, timeout=60)
+            examples += 1
+    if not examples:
+        raise AssertionError("no Dew examples in installed language skill")
+
+
 def check(archive: Path, work: Path) -> None:
     install = work / "Installed Dew"
     windows = os.name == "nt"
@@ -36,7 +62,34 @@ def check(archive: Path, work: Path) -> None:
                      "-InstallDir", install, "-NoModifyPath", "-Archive"]
     else:
         installer = ["sh", ROOT / "scripts/install.sh", "--dir", install, "--no-modify-path", "--archive"]
-    subprocess.run([*installer, archive], cwd=work, check=True)
+    # Never register test packages in the developer's real agent profiles.
+    home = work / "User Profile"
+    codex = home / "custom codex"
+    claude = home / "custom claude"
+    legacy = home / ".gemini/antigravity"
+    for profile in (codex, claude, legacy, home / ".gemini/antigravity-cli"):
+        profile.mkdir(parents=True)
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex),
+               CLAUDE_CONFIG_DIR=str(claude), DEW_NO_SKILLS="0")
+    folders = [home / ".agents", codex, home / ".gemini/config", claude]
+    skill = Path("skills/dewdrop-language")
+    custom = legacy / skill / "SKILL.md"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("personal skill", encoding="utf-8")
+
+    skip = "-NoSkills" if windows else "--no-skills"
+    subprocess.run([*installer, archive, skip], cwd=work, env=env, check=True)
+    if any(os.path.lexists(folder / skill) for folder in folders):
+        raise AssertionError("opt-out unexpectedly registered the skill")
+
+    for _ in range(2):
+        subprocess.run([*installer, archive], cwd=work, env=env, check=True)
+        for folder in folders:
+            if not (folder / skill).samefile(install / skill):
+                raise AssertionError(f"wrong language skill target under {folder}")
+        if custom.read_text(encoding="utf-8") != "personal skill":
+            raise AssertionError("overwrote an existing personal skill")
+    check_language_skill(install, work)
     compiler = "dewdrop.exe" if windows else "dewdrop"
     original = (install / compiler).read_bytes()
     source = work / "smoke.dew"
@@ -48,7 +101,7 @@ def check(archive: Path, work: Path) -> None:
             b'#!/bin/sh\ncase "$0" in */stage/dewdrop) echo smoke;; *) exit 1;; esac\n'
         )
         write_candidate(candidate, compiler, replacement, tar_gz=tar_gz)
-        result = subprocess.run([*installer, candidate], cwd=work, capture_output=True)
+        result = subprocess.run([*installer, candidate], cwd=work, env=env, capture_output=True)
         if result.returncode == 0 or (install / compiler).read_bytes() != original:
             raise AssertionError(f"{name}: failed to retain the previous compiler")
         if not subprocess.check_output([install / compiler, "--target=wasm32-wasi", source]).startswith(b"\0asm"):
