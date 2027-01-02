@@ -830,6 +830,10 @@ check-lean-smoke: dew
 check-lean-corpus: dew
     {{ quote(PYTHON) }} scripts/check_lean.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew --corpus
 
+# Run the opt-in upstream Lean 4 differential and adversarial soundness harness.
+check-lean-diff *args: dew
+    {{ quote(PYTHON) }} scripts/check_lean_diff.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew {{ args }}
+
 # Verify the zero-AST direct-to-SSA state-machine K1 frontend (`fixtures/k1/`).
 check-k1: dew
     {{ quote(PYTHON) }} scripts/check_k1.py --compiler {{ quote(SELF_HOST_EXE) }} --dew build/dew
