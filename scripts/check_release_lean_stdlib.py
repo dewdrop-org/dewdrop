@@ -223,9 +223,9 @@ def verify_extracted_lean_resolution(
             text=True,
             timeout=120,
         )
-        if neg.returncode != 4 or "unknown identifier" not in (neg.stdout + neg.stderr):
+        if neg.returncode != 1 or "lean import not found" not in (neg.stdout + neg.stderr):
             raise AssertionError(
-                "expected packaged dew lean --prove-strict to fail with exit 4 after deleting extracted stdlib/lean, "
+                "expected packaged dew lean --prove-strict to fail with exit 1 ('lean import not found') after deleting extracted stdlib/lean, "
                 f"got rc={neg.returncode}\nstdout:\n{neg.stdout}\nstderr:\n{neg.stderr}"
             )
 
