@@ -3595,7 +3595,9 @@ fn x86_rcx_row_kind_at(tape: &InstructionTape, row: U32, actions: Words, probes:
                     let wide_gb = native_wide(tape, gb_l) || native_wide(tape, gb_r);
                     let imm_gb = constant_bits_at_it(tape, gb_r);
                     if !wide_gb || imm_gb <= 2147483647u64 || imm_gb >= 18446744071562067968u64 {
-                        return 0;
+                        let gbh = native_home_of_it(tape, gb_l) - 1u32;
+                        if gbh < 5u32 || (gbh >= HOME_GP_TAG && gbh < HOME_XMM_TAG) { return 0; }
+                        return 2u32 + gbh;
                     }
                 }
             }
@@ -3629,7 +3631,17 @@ fn x86_rcx_row_kind_at(tape: &InstructionTape, row: U32, actions: Words, probes:
             let al_n = x86_abi_unalias(tape, (&tape.items[row]).prop_1);
             let ar_n = x86_abi_unalias(tape, (&tape.items[row]).prop_2);
             if (&tape.items[al_n]).kind.raw() != OP_CONST && (&tape.items[ar_n]).kind.raw() != OP_CONST {
-                return 0;
+                let lfwd_an = native_forwarded_it(tape, al_n);
+                let rfwd_an = native_forwarded_it(tape, ar_n);
+                if !(lfwd_an && rfwd_an) && (lfwd_an || native_home_of_it(tape, al_n) != 0) {
+                    if rfwd_an { return 0; }
+                    let arh_an = native_home_of_it(tape, ar_n);
+                    if arh_an != 0 {
+                        let arh = arh_an - 1u32;
+                        if arh < 5u32 || (arh >= HOME_GP_TAG && arh < HOME_XMM_TAG) { return 0; }
+                        return 2u32 + arh;
+                    }
+                }
             }
         }
         return 1;
@@ -4067,6 +4079,178 @@ fn x86_is_noreturn_hoisted_op(tape: &InstructionTape, row: U32, probes: Words, a
     x86_is_noreturn_hoisted_op_idx(tape, row, probes, actions, x86_find_action(actions, row))
 }
 
+
+const VGP_GUARD_MAX_SHIFT: U32 = 4
+
+local fn x86_vgp_guard_shift(guards: U32) -> U32 {
+    returns(r => r <= VGP_GUARD_MAX_SHIFT)
+    if guards >= VGP_GUARD_MAX_SHIFT { VGP_GUARD_MAX_SHIFT } else { guards }
+}
+
+// Downweight conditionally-entered inner loops in O(N + L) using tidx's precomputed
+// parent-loop and per-row enclosing-loop metadata. For each child loop [ils, ile] inside
+// its immediate parent loop [pls, ple] (handling ile <= ple laminar closure), count
+// direct enclosing-level guards in (pls, ils) — early backedges to pls and bypass
+// branches skipping over ile — and apply cumulative shifts via one difference-array pass.
+local fn x86_downweight_guarded_inner_loops(tape: &InstructionTape, tidx: Words, loop_nest: Words) -> Unit {
+    if tidx.length < TIDX_HDR_WORDS { return; }
+    let loff = tidx[TIDX_LOOPS_OFF];
+    let llen = tidx[TIDX_LOOPS_LEN];
+    let lm_off = tidx[TIDX_LOOP_META_OFF];
+    let n_nodes = tidx[TIDX_N_ROWS];
+    let n_loops = llen >> 1;
+    if n_loops < 2u32 || lm_off == 0u32 || n_nodes == 0u32 { return; }
+    if loff > tidx.length || llen > tidx.length - loff || lm_off > tidx.length || n_loops > tidx.length - lm_off {
+        return;
+    }
+    let encl_off = lm_off + n_loops;
+    if encl_off >= tidx.length || n_nodes >= tidx.length - encl_off { return; }
+    let end = tape.len();
+    let rlim = if n_nodes < end { n_nodes + 1u32 } else { end };
+    if rlim <= TAPE_FIRST_NODE || rlim > end { return; }
+    prove n_loops >= 2u32 && rlim > TAPE_FIRST_NODE && rlim <= end;
+
+    var has_child = false;
+    var chk_l = 0u32;
+    while chk_l < n_loops {
+        invariant chk_l <= n_loops
+        decreases n_loops - chk_l
+        let p1 = tidx[lm_off + chk_l] >> 1;
+        let ils = tidx[loff + (chk_l << 1)];
+        let ile = tidx[loff + (chk_l << 1) + 1u32];
+        if p1 != 0u32 && p1 <= n_loops && ils >= TAPE_FIRST_NODE && ile < rlim && ils < ile {
+            has_child = true;
+            break;
+        }
+        chk_l = chk_l + 1u32;
+    }
+    if !has_child { return; }
+
+    let end_head_buf: Array<U32> = [];
+    let end_next_buf: Array<U32> = [];
+    let eb_cnt_buf: Array<U32> = [];
+    let bp_act_buf: Array<U32> = [];
+    let bp_head_buf: Array<U32> = [];
+    let bp_loop_buf: Array<U32> = [];
+    let bp_next_buf: Array<U32> = [];
+    let loop_sh_buf: Array<U32> = [];
+    let end_head = &end_head_buf;
+    let end_next = &end_next_buf;
+    let eb_cnt = &eb_cnt_buf;
+    let bp_act = &bp_act_buf;
+    let bp_head = &bp_head_buf;
+    let bp_loop = &bp_loop_buf;
+    let bp_next = &bp_next_buf;
+    let loop_sh = &loop_sh_buf;
+    append_zero_words(end_head, rlim);
+    append_zero_words(end_next, n_loops);
+    append_zero_words(eb_cnt, n_loops);
+    append_zero_words(bp_act, n_loops);
+    append_zero_words(bp_head, rlim);
+    append_zero_words(loop_sh, n_loops);
+
+    var lidx = 0u32;
+    while lidx < n_loops {
+        invariant lidx <= n_loops
+        decreases n_loops - lidx
+        let p1 = tidx[lm_off + lidx] >> 1;
+        let ils = tidx[loff + (lidx << 1)];
+        let ile = tidx[loff + (lidx << 1) + 1u32];
+        if p1 != 0u32 && p1 <= n_loops && ils >= TAPE_FIRST_NODE && ile < rlim && ils < ile {
+            end_next[lidx] = end_head[ile];
+            end_head[ile] = lidx + 1u32;
+        }
+        lidx = lidx + 1u32;
+    }
+
+    var any_shifted = false;
+    var r = TAPE_FIRST_NODE;
+    while r < rlim {
+        var bi = bp_head[r];
+        while bi != 0u32 {
+            let bidx = bi - 1u32;
+            let lp = bp_loop[bidx];
+            if bp_act[lp] != 0u32 { bp_act[lp] = bp_act[lp] - 1u32; }
+            bi = bp_next[bidx];
+        }
+        var ei = end_head[r];
+        while ei != 0u32 {
+            let cidx = ei - 1u32;
+            let p1 = tidx[lm_off + cidx] >> 1;
+            if p1 != 0u32 && p1 <= n_loops {
+                let pidx = p1 - 1u32;
+                let guards = eb_cnt[pidx] + bp_act[pidx];
+                let sh = x86_vgp_guard_shift(guards);
+                if sh != 0u32 {
+                    loop_sh[cidx] = sh;
+                    any_shifted = true;
+                }
+            }
+            ei = end_next[cidx];
+        }
+        let cur1 = tidx[encl_off + r];
+        if cur1 != 0u32 && cur1 <= n_loops {
+            let pidx = cur1 - 1u32;
+            let sop = (&tape.items[r]).kind.raw();
+            if sop == OP_EDGE {
+                let pls = tidx[loff + (pidx << 1)];
+                if (&tape.items[r]).prop_2 == pls && eb_cnt[pidx] < VGP_GUARD_MAX_SHIFT {
+                    eb_cnt[pidx] = eb_cnt[pidx] + 1u32;
+                }
+            } else if sop == OP_BRANCH {
+                let ple = tidx[loff + (pidx << 1) + 1u32];
+                let bt1 = (&tape.items[r]).prop_2;
+                let bt2 = (&tape.items[r]).prop_6;
+                if bt1 <= ple && bt2 <= ple {
+                    let bmax = if bt1 > bt2 { bt1 } else { bt2 };
+                    if bmax > r && bmax < rlim {
+                        bp_act[pidx] = bp_act[pidx] + 1u32;
+                        bp_loop.push(pidx);
+                        bp_next.push(bp_head[bmax]);
+                        bp_head[bmax] = bp_loop.length;
+                    }
+                }
+            }
+        }
+        r = r + 1u32;
+    }
+    if !any_shifted { return; }
+
+    x86_ensure_lnest_copy(tidx, loop_nest);
+    let n_ln = loop_nest.length;
+    if n_ln <= TAPE_FIRST_NODE { return; }
+    let sdiff_buf: Array<U32> = [];
+    let sdiff = &sdiff_buf;
+    append_zero_words(sdiff, n_ln);
+    lidx = 0u32;
+    while lidx < n_loops {
+        invariant lidx <= n_loops
+        decreases n_loops - lidx
+        let sh = loop_sh[lidx];
+        if sh != 0u32 {
+            let ils = tidx[loff + (lidx << 1)];
+            let ile = tidx[loff + (lidx << 1) + 1u32];
+            if ils < n_ln { sdiff[ils] = sdiff[ils] + sh; }
+            if ile < n_ln && ile + 1u32 < n_ln {
+                sdiff[ile + 1u32] = sdiff[ile + 1u32] - sh;
+            }
+        }
+        lidx = lidx + 1u32;
+    }
+    var acc_sh = 0u32;
+    var ri = 0u32;
+    while ri < n_ln {
+        invariant ri <= n_ln
+        decreases n_ln - ri
+        acc_sh = acc_sh + sdiff[ri];
+        if acc_sh != 0u32 {
+            let csh = if acc_sh > 31u32 { 31u32 } else { acc_sh };
+            let nv = loop_nest[ri] >> csh;
+            loop_nest[ri] = if nv != 0u32 { nv } else { 1u32 };
+        }
+        ri = ri + 1u32;
+    }
+}
 
 struct X86VgpCtx {
     hctx: &NativeHoistCtx;
@@ -5246,6 +5430,7 @@ fn x86_assign_volatile_gp_homes(hctx: &NativeHoistCtx, bounds: U64, frame_home: 
     if has_loops_v && !is_rv {
         x86_downweight_u64x4_fallback_loops(tape, tidx, loop_nest_v);
         x86_downweight_versioned_fallback_loops(tape, tidx, actions, loop_nest_v);
+        x86_downweight_guarded_inner_loops(tape, tidx, loop_nest_v);
         if tape_has_live_vectors(tape) {
             x86_boost_simd_loops(tape, tidx, loop_nest_v);
             x86_downweight_simd_cold_inner_loops(tape, tidx, loop_nest_v);
