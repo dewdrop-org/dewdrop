@@ -10772,7 +10772,7 @@ local fn dew_hoist_loop_local_arrays_it(
 // loop-carried scalar promotion across backedges, and immutable table folding)
 // ---------------------------------------------------------------------------
 
-local const DEW_FXARR_MAX_CANDS: U32 = 16
+local const DEW_FXARR_MAX_CANDS: U32 = 8
 local const DEW_FXARR_MAX_ELEMS: U32 = 32
 local const DEW_FXARR_ROLE_NEW: U32 = 1
 local const DEW_FXARR_ROLE_PUSH: U32 = 2
@@ -10819,20 +10819,169 @@ local fn dew_fxarr_idx_ty_ok(ty: U32) -> Bool {
 
 local struct DewFxArrDom {
     blk_of: Words
-    idom: Words
+    dom_tin: Words
+    dom_tout: Words
     br_guards: Words // stride 4: [gv, eff_lim, true_blk, iv_max]
 }
 
+local fn dew_fxarr_blk_dom(dom_tin: Words, dom_tout: Words, a: U32, b: U32) -> Bool {
+    if a >= dom_tin.length || b >= dom_tin.length || a >= dom_tout.length || b >= dom_tout.length {
+        return false;
+    }
+    let ta = dom_tin[a];
+    let tb = dom_tin[b];
+    if ta == 0u32 || tb == 0u32 { return false; }
+    prove ta > 0u32 && tb > 0u32
+    ta <= tb && dom_tout[b] <= dom_tout[a]
+}
+
+// Compute immediate dominators (without unused dominance frontiers) and O(1) Euler
+// `dom_tin` / `dom_tout` intervals over the dominator tree in O(B) time.
+local fn dew_fxarr_compute_dom_euler(
+    cfg: &M2rCfgGraph,
+    dom_tin: Words,
+    dom_tout: Words
+) -> Bool {
+    let n_blks = cfg.n_blks;
+    if n_blks == 0u32 { return false; }
+    prove n_blks > 0u32
+    let reach = cfg.reach;
+    let succ0 = cfg.succ0;
+    let succ1 = cfg.succ1;
+    let pred_head = cfg.pred_head;
+    let pred_src = cfg.pred_src;
+    let pred_next = cfg.pred_next;
+    let idom_buf: Array<U32> = [];
+    let idom = &idom_buf;
+    var b = 0u32;
+    while b < n_blks {
+        invariant b <= n_blks
+        decreases n_blks - b
+        idom.push(if b == 0u32 { 0u32 } else { U32_MAX });
+        b = b + 1u32;
+    }
+    var dom_changed = true;
+    var dom_iters = 0u32;
+    while dom_changed {
+        invariant dom_iters <= 64u32
+        decreases 65u32 - dom_iters
+        dom_changed = false;
+        dom_iters = dom_iters + 1u32;
+        if dom_iters > 64u32 { return false; }
+        b = 1u32;
+        while b < n_blks {
+            invariant b >= 1u32 && b <= n_blks
+            decreases n_blks - b
+            if reach[b] != 0u32 {
+                var new_id = U32_MAX;
+                var pe = pred_head[b];
+                while pe != 0u32 {
+                    let p = pred_src[pe - 1u32];
+                    if idom[p] != U32_MAX {
+                        new_id = if new_id == U32_MAX { p } else { nso_dom_intersect(idom, new_id, p) };
+                    }
+                    pe = pred_next[pe - 1u32];
+                }
+                if new_id != U32_MAX && new_id != idom[b] {
+                    idom[b] = new_id;
+                    dom_changed = true;
+                }
+            }
+            b = b + 1u32;
+        }
+    }
+    let dc_head_buf: Array<U32> = [];
+    let dc_next_buf: Array<U32> = [];
+    let dc_head = &dc_head_buf;
+    let dc_next = &dc_next_buf;
+    append_zero_words(dc_head, n_blks);
+    append_zero_words(dc_next, n_blks);
+    b = n_blks;
+    while b > 1u32 {
+        invariant b >= 1u32 && b <= n_blks
+        decreases b
+        b = b - 1u32;
+        if reach[b] != 0u32 {
+            let par = idom[b];
+            if par == U32_MAX || par >= n_blks { return false; }
+            dc_next[b] = dc_head[par];
+            dc_head[par] = b;
+        }
+    }
+
+    append_zero_words(dom_tin, n_blks);
+    append_zero_words(dom_tout, n_blks);
+    let dfs_blk: Array<U32> = [];
+    let dfs_ch: Array<U32> = [];
+    var timer = 0u32;
+    dfs_blk.push(0u32);
+    dfs_ch.push(U32_MAX);
+    var sp = 1u32;
+    var guard_steps = 0u32;
+    let max_steps = n_blks * 2u32 + 2u32;
+    while sp != 0u32 && guard_steps < max_steps {
+        invariant guard_steps <= max_steps
+        decreases max_steps - guard_steps
+        guard_steps = guard_steps + 1u32;
+        let top = sp - 1u32;
+        let u = dfs_blk[top];
+        if dfs_ch[top] == U32_MAX {
+            timer = timer + 1u32;
+            dom_tin[u] = timer;
+            dfs_ch[top] = dc_head[u];
+        }
+        let ch = dfs_ch[top];
+        if ch != 0u32 {
+            dfs_ch[top] = dc_next[ch];
+            if sp < dfs_blk.length {
+                dfs_blk[sp] = ch;
+                dfs_ch[sp] = U32_MAX;
+            } else {
+                dfs_blk.push(ch);
+                dfs_ch.push(U32_MAX);
+            }
+            sp = sp + 1u32;
+        } else {
+            dom_tout[u] = timer;
+            sp = sp - 1u32;
+        }
+    }
+    if sp != 0u32 { return false; }
+
+    // Reject irreducible backedges in O(B) using the O(1) Euler intervals.
+    b = 0u32;
+    while b < n_blks {
+        invariant b <= n_blks
+        decreases n_blks - b
+        if reach[b] != 0u32 {
+            let s0 = succ0[b];
+            if s0 != U32_MAX && s0 <= b && !dew_fxarr_blk_dom(dom_tin, dom_tout, s0, b) { return false; }
+            let s1 = succ1[b];
+            if s1 != U32_MAX && s1 <= b && !dew_fxarr_blk_dom(dom_tin, dom_tout, s1, b) { return false; }
+        }
+        b = b + 1u32;
+    }
+    true
+}
+
 // Compute tight upper bound `iv_max` for a 2-predecessor loop-header IV `gv`
-// bounded by `gv <u eff_lim` inside `true_blk`. Falls back to `eff_lim - 1`.
+// ONLY when the `<u eff_lim` branch IS the loop header's own backedge-controlling
+// branch (`hb == br_blk`), `true_blk` dominates the backedge block (so `gv < eff_lim`
+// holds before every `gv + step_v` increment), and `eff_lim <= U32_MAX - step_v + 1u32`
+// (proving `gv + step_v` cannot wrap). Otherwise falls back to `eff_lim - 1`.
 local fn dew_fxarr_iv_max(
     tape: &InstructionTape,
     blk_of: Words,
     pred_cnt: Words,
-    gv: U32,
-    eff_lim: U32
+    dom: &DewFxArrDom,
+    br_gv: U64,
+    lim_tb: U64
 ) -> U32 {
-    returns(m => eff_lim == 0u32 || m < eff_lim)
+    returns(m => u32_low(lim_tb) == 0u32 || m < u32_low(lim_tb))
+    let br_blk = u32_low(br_gv);
+    let gv = u32_high(br_gv);
+    let eff_lim = u32_low(lim_tb);
+    let true_blk = u32_high(lim_tb);
     if eff_lim == 0u32 { return 0u32; }
     let fallback = eff_lim - 1u32;
     let n_nodes = tape.len();
@@ -10841,10 +10990,11 @@ local fn dew_fxarr_iv_max(
     let own = (&tape.items[gv]).prop_2;
     if own < TAPE_FIRST_NODE || own >= gv || (&tape.items[own]).kind.raw() != OP_BLOCK { return fallback; }
     let hb = blk_of[own];
-    if hb >= pred_cnt.length || pred_cnt[hb] != 2u32 { return fallback; }
+    if hb != br_blk || hb >= pred_cnt.length || pred_cnt[hb] != 2u32 { return fallback; }
     var mv = (&tape.items[gv]).prop_1;
     var init_n = 0u32;
     var next_n = 0u32;
+    var back_edge = 0u32;
     var mcnt = 0u32;
     var steps = 0u32;
     while mv >= TAPE_FIRST_NODE && mv < n_nodes && steps < 8u32 {
@@ -10860,14 +11010,18 @@ local fn dew_fxarr_iv_max(
         } else {
             if next_n != 0u32 { return fallback; }
             next_n = src;
+            back_edge = edge;
         }
         mcnt = mcnt + 1u32;
         mv = (&tape.items[mv]).prop_5;
         steps = steps + 1u32;
     }
-    if mv != 0u32 || mcnt != 2u32 || init_n < TAPE_FIRST_NODE || init_n >= own || next_n <= own || next_n >= n_nodes {
+    if mv != 0u32 || mcnt != 2u32 || init_n < TAPE_FIRST_NODE || init_n >= own ||
+        next_n <= own || next_n >= n_nodes || back_edge < own || back_edge >= n_nodes {
         return fallback;
     }
+    let be_blk = blk_of[back_edge];
+    if !dew_fxarr_blk_dom(dom.dom_tin, dom.dom_tout, true_blk, be_blk) { return fallback; }
     if (&tape.items[init_n]).kind.raw() != OP_CONST { return fallback; }
     let init_bits = tape.const_get_bits(NodeId::NodeId(init_n));
     if u32_high(init_bits) != 0u32 { return fallback; }
@@ -10887,6 +11041,8 @@ local fn dew_fxarr_iv_max(
     if u32_high(step_bits) != 0u32 { return fallback; }
     let step_v = u32_low(step_bits);
     if step_v == 0u32 || step_v > 16u32 { return fallback; }
+    if eff_lim > U32_MAX - step_v + 1u32 { return fallback; }
+    prove eff_lim <= U32_MAX - step_v + 1u32
     let span = fallback - init_v;
     let max_v = init_v + (span / step_v) * step_v;
     if max_v <= fallback { return max_v; }
@@ -10896,7 +11052,8 @@ local fn dew_fxarr_iv_max(
 local fn dew_fxarr_build_dom_guards(
     tape: &InstructionTape,
     blk_of: Words,
-    idom: Words,
+    dom_tin: Words,
+    dom_tout: Words,
     br_guards: Words
 ) -> Bool {
     let n_nodes = tape.len();
@@ -11039,21 +11196,14 @@ local fn dew_fxarr_build_dom_guards(
         pred_next: &pred_next_buf;
         pred_cnt: &pred_cnt_buf;
     };
-    let dc_head_buf: Array<U32> = [];
-    let dc_next_buf: Array<U32> = [];
-    let df_head_buf: Array<U32> = [];
-    let df_blk_buf: Array<U32> = [];
-    let df_next_buf: Array<U32> = [];
-    let dom_o = M2rDomOut::{
-        idom: idom;
-        dom_child_head: &dc_head_buf;
-        dom_child_next: &dc_next_buf;
-        df_head: &df_head_buf;
-        df_blk: &df_blk_buf;
-        df_next: &df_next_buf;
-    };
-    if !m2r_compute_dom_and_df(&cfg_g, &dom_o) { return false; }
+    if !dew_fxarr_compute_dom_euler(&cfg_g, dom_tin, dom_tout) { return false; }
 
+    let dom_tmp = DewFxArrDom::{
+        blk_of: blk_of
+        dom_tin: dom_tin
+        dom_tout: dom_tout
+        br_guards: br_guards
+    };
     b = 0u32;
     while b < n_blks && br_guards.length < 256u32 {
         invariant b <= n_blks
@@ -11080,7 +11230,7 @@ local fn dew_fxarr_build_dom_guards(
                                         let is_le = cop == OP_I32_LE_U;
                                         if (!is_le && lo > 0u32) || (is_le && lo < U32_MAX) {
                                             let eff_lim = if is_le { lo + 1u32 } else { lo };
-                                            let iv_max = dew_fxarr_iv_max(tape, blk_of, &pred_cnt_buf, gv, eff_lim);
+                                            let iv_max = dew_fxarr_iv_max(tape, blk_of, &pred_cnt_buf, &dom_tmp, u32_pair(b, gv), u32_pair(eff_lim, bi_t));
                                             br_guards.push(gv);
                                             br_guards.push(eff_lim);
                                             br_guards.push(bi_t);
@@ -11132,7 +11282,7 @@ local fn dew_fxarr_idx_proven_in_bounds(
             if u32_high(b) == 0u32 && u32_low(b) < arr_len { return true; }
         }
     }
-    // Check dominating `gv <= iv_max` guards for `idx == gv` or `idx == gv + const_c`.
+    // Check dominating `gv <= iv_max` guards in O(1) via Euler `dom_tin`/`dom_tout`.
     var add_base = 0u32;
     var add_c = 0u32;
     var has_add_c = false;
@@ -11166,10 +11316,10 @@ local fn dew_fxarr_idx_proven_in_bounds(
         let gv = bgs[gi];
         let tb = bgs[gi + 2u32];
         let iv_max = bgs[gi + 3u32];
-        if idx == gv && iv_max < arr_len && nso_blk_dominates(dom.idom, tb, blk) {
+        if idx == gv && iv_max < arr_len && dew_fxarr_blk_dom(dom.dom_tin, dom.dom_tout, tb, blk) {
             return true;
         }
-        if has_add_c && add_base == gv && iv_max < arr_len - add_c && nso_blk_dominates(dom.idom, tb, blk) {
+        if has_add_c && add_base == gv && iv_max < arr_len - add_c && dew_fxarr_blk_dom(dom.dom_tin, dom.dom_tout, tb, blk) {
             return true;
         }
         gi = gi + 4u32;
@@ -11187,45 +11337,79 @@ local fn dew_fxarr_kill_ref(owner: Words, alive: Words, id: U32, n_nodes: U32) -
     }
 }
 
-local fn dew_fxarr_has_restore_conflict(
-    cid: U32,
-    clast: U32,
+// O(N) outermost-loop-header table + O(|restores| * n_cands) scratch-restore conflict check
+// (n_cands <= DEW_FXARR_MAX_CANDS = 8, so strictly O(N) total).
+// For entry-block candidates (`cid` in block 0, hence `cid < outer_lh` for every loop),
+// restore `(rpos, rmk)` with `rmk < cid` conflicts with `[cid, clast]` iff
+// `rpos > cid && eff_key < clast`, where `eff_key = outer_lh[rpos] - 1` when `rpos` is inside
+// an enclosing loop (covering both `rpos < clast` and `outer_lh <= clast <= outer_lb`), else `rpos`.
+local fn dew_fxarr_mark_restore_conflicts(
+    cand_id: Words,
+    cand_last_use: Words,
+    cand_alive: Words,
     restores: Words,
-    loop_bounds: Words
-) -> Bool {
+    hdr_max_be: Words
+) -> Unit {
     let rlen = restores.length;
-    let lblen = loop_bounds.length;
+    let n_nodes = hdr_max_be.length;
+    let n_cands = cand_id.length;
+    if rlen < 2u32 || n_nodes <= TAPE_FIRST_NODE || n_cands == 0u32 { return; }
+    prove rlen >= 2u32 && n_nodes > TAPE_FIRST_NODE && n_cands > 0u32
+    let outer_lh: Array<U32> = [];
+    append_zero_words(&outer_lh, n_nodes);
+    var cur_lh = 0u32;
+    var cur_lb = 0u32;
+    var p = TAPE_FIRST_NODE;
+    while p < n_nodes {
+        invariant p >= TAPE_FIRST_NODE && p <= n_nodes
+        decreases n_nodes - p
+        if cur_lh != 0u32 && p > cur_lb {
+            cur_lh = 0u32;
+            cur_lb = 0u32;
+        }
+        let mb = hdr_max_be[p];
+        if mb != 0u32 {
+            if cur_lh == 0u32 {
+                cur_lh = p;
+                cur_lb = mb;
+            } else if mb > cur_lb {
+                cur_lb = mb;
+            }
+        }
+        outer_lh[p] = cur_lh;
+        p = p + 1u32;
+    }
     var ri_sr = 0u32;
     while rlen - ri_sr >= 2u32 {
         invariant ri_sr <= rlen
         decreases rlen - ri_sr
         let rpos = restores[ri_sr];
         let rmk = restores[ri_sr + 1u32];
-        if rmk < cid {
-            if rpos > cid && rpos < clast { return true; }
-            var li_lb = 0u32;
-            while lblen - li_lb >= 2u32 {
-                invariant li_lb <= lblen
-                decreases lblen - li_lb
-                let lh = loop_bounds[li_lb];
-                let lb = loop_bounds[li_lb + 1u32];
-                if cid < lh && clast >= lh && clast <= lb && rpos >= lh && rpos <= lb {
-                    return true;
+        let olh = if rpos < n_nodes { outer_lh[rpos] } else { 0u32 };
+        let eff_key = if olh >= TAPE_FIRST_NODE { olh - 1u32 } else { rpos };
+        var ci = 0u32;
+        while ci < n_cands {
+            invariant ci <= n_cands
+            decreases n_cands - ci
+            if cand_alive[ci] != 0u32 {
+                let cid = cand_id[ci];
+                if rmk < cid && rpos > cid && eff_key < cand_last_use[ci] {
+                    cand_alive[ci] = 0u32;
                 }
-                li_lb = li_lb + 2u32;
             }
+            ci = ci + 1u32;
         }
         ri_sr = ri_sr + 2u32;
     }
-    prove ri_sr <= rlen
-    false
 }
 
 // Lower small, non-escaping, fixed-length local `Array<T>` allocations
-// (`SVC_ARRAY_NEW` / `SVC_ARRAY_NEW_U8` + `N` entry/same-block init pushes,
+// (`SVC_ARRAY_NEW` / `SVC_ARRAY_NEW_U8` + `N` entry-block init pushes,
 // `1 <= N <= 32`, `N * elem_bytes <= 128`, never resized, never escaping)
-// into native `OP_STACK_ALLOCA` + `OP_MEM_LOAD` / `OP_MEM_STORE` (+ `OP_GUARD_BOUNDS`
-// whenever dynamic index is not statically proven `< N`).
+// into native `OP_STACK_ALLOCA` + `OP_MEM_LOAD` / `OP_MEM_STORE` (only when
+// every access is constant-index `< N` or statically proven `< N` in a loop).
+// Skipped when `--max-scratch-slots < 256` (e.g. `--profile=compact` or tight caps)
+// or in recursive functions so tight scratch-slot exhaustion traps remain exact.
 // Downstream unrolling + `native_promote_allocas_it` then scalar-replace the
 // elements into pure SSA registers + pruned loop-header PHIs and constant-fold
 // immutable literal tables.
@@ -11242,6 +11426,11 @@ local fn dew_lower_fixed_local_arrays_it(
         return u32_pair(res_raw, 0u32);
     }
     if recursive_function(module, fn_row) || is_flat_mem_fn(module, fn_row) {
+        return u32_pair(res_raw, 0u32);
+    }
+    let minfo = module_info(module);
+    if minfo + MOD_INFO_MAX_SCRATCH_SLOTS < module.length &&
+        module[minfo + MOD_INFO_MAX_SCRATCH_SLOTS] < 256u32 {
         return u32_pair(res_raw, 0u32);
     }
     let n_nodes = tape.len();
@@ -11297,7 +11486,7 @@ local fn dew_lower_fixed_local_arrays_it(
     let row_pidx: Array<U32> = [];
     let arg_consumed: Array<U32> = [];
     let restores: Array<U32> = [];
-    let loop_bounds: Array<U32> = [];
+    let hdr_max_be: Array<U32> = [];
     append_zero_words(&owner, n_nodes);
     append_zero_words(&used, n_nodes);
     append_zero_words(&row_blk, n_nodes);
@@ -11305,6 +11494,7 @@ local fn dew_lower_fixed_local_arrays_it(
     append_zero_words(&row_cidx, n_nodes);
     append_zero_words(&row_pidx, n_nodes);
     append_zero_words(&arg_consumed, n_nodes);
+    append_zero_words(&hdr_max_be, n_nodes);
 
     if res_raw >= TAPE_FIRST_NODE && res_raw < n_nodes {
         let ur = nso_unalias_it(tape, res_raw);
@@ -11313,6 +11503,7 @@ local fn dew_lower_fixed_local_arrays_it(
 
     var insert_at = TAPE_FIRST_NODE;
     var found_ins = false;
+    var has_loop = false;
     var cur_b = 0u32;
     var id = TAPE_FIRST_NODE;
     while id < n_nodes {
@@ -11333,8 +11524,8 @@ local fn dew_lower_fixed_local_arrays_it(
         } else if op == OP_EDGE {
             let edst = (&tape.items[id]).prop_2;
             if edst >= TAPE_FIRST_NODE && edst < id {
-                loop_bounds.push(edst);
-                loop_bounds.push(id);
+                if id > hdr_max_be[edst] { hdr_max_be[edst] = id; }
+                has_loop = true;
             }
         }
         if cur_b == 0u32 && op == OP_RUNTIME_CALL && (&tape.items[id]).prop_2 == 0u32 && cand_id.length < DEW_FXARR_MAX_CANDS {
@@ -11544,7 +11735,10 @@ local fn dew_lower_fixed_local_arrays_it(
         id = id + 1u32;
     }
 
-    // Final candidate filter: non-empty init, at least 1 access, and no intervening scratch_restore.
+    // Final candidate filter: non-empty init, at least 1 access, and O(N) scratch-restore conflict check.
+    if restores.length >= 2u32 {
+        dew_fxarr_mark_restore_conflicts(&cand_id, &cand_last_use, &cand_alive, &restores, &hdr_max_be);
+    }
     var alive_cnt = 0u32;
     var any_dyn = false;
     var ci = 0u32;
@@ -11552,11 +11746,8 @@ local fn dew_lower_fixed_local_arrays_it(
         invariant ci <= n_cands
         decreases n_cands - ci
         let next_ci = ci + 1u32;
-        if cand_alive[ci] != 0u32 {
-            if cand_len[ci] == 0u32 || cand_acc_cnt[ci] == 0u32 ||
-                dew_fxarr_has_restore_conflict(cand_id[ci], cand_last_use[ci], &restores, &loop_bounds) {
-                cand_alive[ci] = 0u32;
-            }
+        if cand_alive[ci] != 0u32 && (cand_len[ci] == 0u32 || cand_acc_cnt[ci] == 0u32) {
+            cand_alive[ci] = 0u32;
         }
         if cand_alive[ci] != 0u32 {
             alive_cnt = alive_cnt + 1u32;
@@ -11568,7 +11759,6 @@ local fn dew_lower_fixed_local_arrays_it(
 
     // Pass 3: Prove dynamic bounds; disqualify candidates with unproven dynamic indices
     // (or dynamic indices in non-loop functions, which cannot unroll/promote to SSA).
-    let has_loop = loop_bounds.length != 0u32;
     let dead_link: Array<U32> = [];
     let get_ub: Array<U32> = [];
     let need_off: Array<U32> = [];
@@ -11579,15 +11769,17 @@ local fn dew_lower_fixed_local_arrays_it(
     append_zero_words(&cand_unproven, n_cands);
 
     let dom_blk_buf: Array<U32> = [];
-    let dom_idom_buf: Array<U32> = [];
+    let dom_tin_buf: Array<U32> = [];
+    let dom_tout_buf: Array<U32> = [];
     let dom_bgs_buf: Array<U32> = [];
     var has_dom = false;
     if any_dyn && has_loop {
-        has_dom = dew_fxarr_build_dom_guards(tape, &dom_blk_buf, &dom_idom_buf, &dom_bgs_buf);
+        has_dom = dew_fxarr_build_dom_guards(tape, &dom_blk_buf, &dom_tin_buf, &dom_tout_buf, &dom_bgs_buf);
     }
     let dom_info = DewFxArrDom::{
         blk_of: &dom_blk_buf
-        idom: &dom_idom_buf
+        dom_tin: &dom_tin_buf
+        dom_tout: &dom_tout_buf
         br_guards: &dom_bgs_buf
     };
 
@@ -11834,7 +12026,7 @@ local fn dew_lower_fixed_local_arrays_it(
     let out_end = out.len();
     remap[n_nodes] = out_end;
     anchor[n_nodes] = out_end;
-    out.header_add_flag(TAPE_FLAG_MEMORY_EFFECT);
+    out.header_add_flag(TAPE_FLAG_MEMORY_EFFECT | TAPE_FLAG_HAS_ALLOCA);
     midend_reloc_rebuilt_rows_it(tape, out, is_orig, remap, u32_pair(out_end, MIDEND_RELOC_UNALIAS | MIDEND_RELOC_CALL_HINT | MIDEND_RELOC_DEAD_CFG));
     midend_remap_header_it(out, remap, n_nodes);
     let new_res = midend_finish_tape_rebuild_sc(tape, sc, u32_pair(res_raw, MIDEND_FIN_UNALIAS_RES | MIDEND_FIN_RELABEL_CTRL));
@@ -11888,7 +12080,10 @@ fn dew_midend_inline_module_fl(module: Words, routines: Words, free_list: Words)
             let may_hoist_arr = !is_fs && !recursive_function(module, f) &&
                 (((module[f + MOD_FN_BODY_FLAGS] & (1u32 << SVC_ARRAY_NEW)) != 0u32) ||
                  ((module[f + MOD_FN_EFFECTS] & 256u32) != 0u32));
-            let may_fixed_arr = may_hoist_arr && target_is_64bit(module) &&
+            let minfo_fx = module_info(module);
+            let scratch_cap_ok = minfo_fx + MOD_INFO_MAX_SCRATCH_SLOTS >= module.length ||
+                module[minfo_fx + MOD_INFO_MAX_SCRATCH_SLOTS] >= 256u32;
+            let may_fixed_arr = may_hoist_arr && scratch_cap_ok && target_is_64bit(module) &&
                 ((module[f + MOD_FN_BODY_FLAGS] & ((1u32 << SVC_ARRAY_PUSH32) | (1u32 << SVC_ARRAY_PUSH64))) != 0u32);
             if cand_k != 0u32 || may_hoist_arr {
                 let _ = reset_words(dbg, 0u32);
