@@ -2804,24 +2804,17 @@ local fn x86_cold_dead_end_blk(tape: &InstructionTape, blk: U32) -> Bool {
     false
 }
 
-// Mark handles guaranteed non-stale everywhere in a non-invalidating function:
-//   1. Handles accessed by read-only GET/LEN along the strictly forward unique entry dominator spine.
-//   2. `OP_PARAM` `array_view` (`&Array<T>`) handles accessed by read-only `SVC_VIEW_GET/LEN` inside
-//      a loop (guaranteed hoisted-probed at function entry by `native_tape.dew` when zero invalidating
-//      ops exist anywhere in the function).
+// Record the earliest validating row ID (`cur`) for each handle accessed by a read-only GET/LEN
+// along the strictly forward unique entry dominator spine of a non-invalidating function.
 local fn x86_cold_build_entry_valid(
     tape: &InstructionTape,
-    sc: X86ColdScan,
     min_p: Words,
     max_p: Words,
-    entry_pack: U64,
     hv_entry_valid: Words
 ) -> Unit {
     let end = tape.len();
     if end <= TAPE_FIRST_NODE { return; }
     prove end > TAPE_FIRST_NODE;
-    let entry = u32_low(entry_pack);
-    let raw_entry = u32_high(entry_pack);
 
     // Verify entire function has zero handle/slot-invalidating ops (`fn_no_invalidate`).
     var row = TAPE_FIRST_NODE;
@@ -2848,7 +2841,8 @@ local fn x86_cold_build_entry_valid(
 
     append_zero_words(hv_entry_valid, end);
 
-    // 1. Walk the strictly forward unique entry dominator spine from entry (`cur_pred = 1`).
+    // Walk the strictly forward unique entry dominator spine from entry (`cur_pred = 1`),
+    // storing ONLY the earliest validating row ID per handle (never overwriting once set).
     var cur = TAPE_FIRST_NODE;
     var cur_pred = 1u32;
     var steps = 0u32;
@@ -2861,7 +2855,9 @@ local fn x86_cold_build_entry_valid(
             let a0 = (&tape.items[cur]).prop_2;
             if a0 >= TAPE_FIRST_NODE && a0 < cur && (&tape.items[a0]).kind.raw() == OP_ARG_LINK {
                 let hv = (&tape.items[a0]).prop_1;
-                if hv >= TAPE_FIRST_NODE && hv < end { hv_entry_valid[hv] = 1u32; }
+                if hv >= TAPE_FIRST_NODE && hv < end && hv_entry_valid[hv] == 0u32 {
+                    hv_entry_valid[hv] = cur;
+                }
             }
             cur = cur + 1u32;
         } else if op == OP_EDGE {
@@ -2908,59 +2904,44 @@ local fn x86_cold_build_entry_valid(
             cur = cur + 1u32;
         }
     }
-
-    // 2. Mark `OP_PARAM` `array_view` (`&Array<T>`) handles accessed in loops (probed at entry).
-    if sc.inner_lh.length >= end {
-        row = TAPE_FIRST_NODE;
-        while row < end {
-            invariant row >= TAPE_FIRST_NODE && row <= end
-            decreases end - row
-            let ilh = sc.inner_lh[row];
-            if ilh != 0u32 && (ilh & U32_SIGN_BIT) == 0u32 &&
-                (&tape.items[row]).kind.raw() == OP_RUNTIME_CALL {
-                let svc = (&tape.items[row]).prop_1 & RUNTIME_SVC_MASK;
-                if svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
-                    svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
-                    let a0 = (&tape.items[row]).prop_2;
-                    if a0 >= TAPE_FIRST_NODE && a0 < row && (&tape.items[a0]).kind.raw() == OP_ARG_LINK {
-                        let hv = (&tape.items[a0]).prop_1;
-                        if hv >= TAPE_FIRST_NODE && hv < entry && hv < raw_entry && hv < end &&
-                            (&tape.items[hv]).kind.raw() == OP_PARAM &&
-                            array_view((&tape.items[hv]).item_type.raw()) {
-                            hv_entry_valid[hv] = 1u32;
-                        }
-                    }
-                }
-            }
-            row = row + 1u32;
-        }
-    }
 }
 
 #inline
-local fn x86_cold_hv_is_nonstale(hv: U32, hv_seen: Words, hv_gen: U32, hv_entry_valid: Words) -> Bool {
+local fn x86_cold_hv_is_nonstale(
+    hv: U32,
+    r: U32,
+    hv_seen: Words,
+    hv_gen: U32,
+    hv_entry_valid: Words,
+    is_moved: Words
+) -> Bool {
     if hv < hv_seen.length && hv_seen[hv] == hv_gen {
         prove hv < hv_seen.length;
         return true;
     }
-    if hv < hv_entry_valid.length && hv_entry_valid[hv] != 0u32 {
+    if hv < hv_entry_valid.length {
         prove hv < hv_entry_valid.length;
-        return true;
+        let ev = hv_entry_valid[hv];
+        if ev != 0u32 && ev < r && (is_moved.length == 0u32 || (ev < is_moved.length && is_moved[ev] == 0u32)) {
+            return true;
+        }
     }
     false
 }
 
-// Verify every intervening read-only GET/LEN in `(r .. ins)` accesses a handle already proven non-stale,
-// so neither `r` nor any intervening op can fire a stale-handle trap (only observationally identical
-// `checked_trap(11)` OOB traps can occur).
+// Verify every intervening read-only GET/LEN in `(r .. ins)` accesses a handle already proven non-stale
+// by an unmoved dominating row strictly `< r`, so neither `r` nor any intervening op can fire a
+// stale-handle trap (only observationally identical `checked_trap(11)` OOB traps can occur).
 local fn x86_cold_span_handles_nonstale(
     tape: &InstructionTape,
-    r: U32,
-    ins: U32,
+    span_pack: U64,
     hv_seen: Words,
     hv_gen: U32,
-    hv_entry_valid: Words
+    hv_entry_valid: Words,
+    is_moved: Words
 ) -> Bool {
+    let r = u32_low(span_pack);
+    let ins = u32_high(span_pack);
     let end = tape.len();
     if r < TAPE_FIRST_NODE || ins <= r || ins >= end || ins - r > 256u32 { return false; }
     prove r >= TAPE_FIRST_NODE && ins < end;
@@ -2975,7 +2956,7 @@ local fn x86_cold_span_handles_nonstale(
             }
             let hv2 = (&tape.items[a0]).prop_1;
             if hv2 < TAPE_FIRST_NODE || hv2 >= end ||
-                !x86_cold_hv_is_nonstale(hv2, hv_seen, hv_gen, hv_entry_valid) {
+                !x86_cold_hv_is_nonstale(hv2, r, hv_seen, hv_gen, hv_entry_valid, is_moved) {
                 return false;
             }
         }
@@ -3168,13 +3149,13 @@ local fn x86_sink_postdom_ro_loads(tape: &InstructionTape, result: U32, dbg: Wor
                                             if min_p.length == 0u32 {
                                                 x86_cold_build_preds(tape, sc, min_p, max_p);
                                             }
-                                            x86_cold_build_entry_valid(tape, sc, min_p, max_p, u32_pair(entry, raw_entry), hv_entry_valid);
+                                            x86_cold_build_entry_valid(tape, min_p, max_p, hv_entry_valid);
                                             entry_valid_built = true;
                                         }
-                                        if x86_cold_hv_is_nonstale(hv, hv_seen, hv_gen, hv_entry_valid) {
+                                        if x86_cold_hv_is_nonstale(hv, r, hv_seen, hv_gen, hv_entry_valid, is_moved) {
                                             if (raw_svc & RUNTIME_SVC_PROVEN_BOUNDS_BIT) != 0u32 {
                                                 trap_ok = true;
-                                            } else if x86_cold_span_handles_nonstale(tape, r, ins, hv_seen, hv_gen, hv_entry_valid) {
+                                            } else if x86_cold_span_handles_nonstale(tape, u32_pair(r, ins), hv_seen, hv_gen, hv_entry_valid, is_moved) {
                                                 trap_ok = true;
                                             } else {
                                                 if min_p.length == 0u32 {
