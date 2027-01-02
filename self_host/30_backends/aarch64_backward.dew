@@ -2302,12 +2302,31 @@ fn a64_bw_phase1_plan_rows(env: &A64BwEnv, tbl: &A64BwTables, pre: &A64BwPre) ->
                 let bi = brole - 2u32;
                 bw_rows[rb + A64_BW_F_PLAN] = A64_BW_PLAN_BOT_BACK;
                 bw_rows[rb + A64_BW_F_AUX] = bi;
-                native_bw_mark_row_operands_escape(tape, fwd_row, bw_rows, &tmp_uses);
-                // Mark non-IV edge-move sources escaped as well.
-                var bmv = (&tape.items[fwd_row]).prop_3;
-                while bmv != 0 {
-                    native_bw_mark_val_escapes(tape, (&tape.items[bmv]).prop_1, bw_rows);
-                    bmv = (&tape.items[bmv]).prop_2;
+                let has_ep_b = (bits & PLAN_BIT_HAS_EDGE_PROBES) != 0u32 && fwd_row != tape.params_end.raw() && a64_bw_has_probe_fast(has_probe, fwd_row);
+                let is_cnt_b = (bot_loops[bi + 5] & U32_BIT30) != 0u32;
+                let skip_iv_b = if is_cnt_b { bot_loops[bi + 1] } else { 0u32 };
+                let simple_b = !has_ep_b && native_bw_can_simple_edge(tape, fwd_row);
+                bw_rows[rb + A64_BW_F_AUX2] = if simple_b { 1u32 } else { 0u32 };
+                if simple_b {
+                    var bmv = (&tape.items[fwd_row]).prop_3;
+                    while bmv != 0u32 {
+                        let minp = (&tape.items[bmv]).prop_1;
+                        let minp_u = arm_unalias(tape, minp);
+                        if (skip_iv_b == 0u32 || minp_u != skip_iv_b) && native_move_needed_it(tape, bmv) {
+                            native_bw_touch_row_use(tape, minp, cur_seg, bw_rows);
+                            let _ = a64_bw_record_read_belady(code, tape, minp, u32_pair(cur_seg, ri), h_stamp);
+                        } else {
+                            native_bw_mark_val_escapes(tape, minp, bw_rows);
+                        }
+                        bmv = (&tape.items[bmv]).prop_2;
+                    }
+                } else {
+                    native_bw_mark_row_operands_escape(tape, fwd_row, bw_rows, &tmp_uses);
+                    var bmv = (&tape.items[fwd_row]).prop_3;
+                    while bmv != 0u32 {
+                        native_bw_mark_val_escapes(tape, (&tape.items[bmv]).prop_1, bw_rows);
+                        bmv = (&tape.items[bmv]).prop_2;
+                    }
                 }
                 cur_seg = cur_seg + 1;
                 prev_ft_target = 0;
@@ -4852,68 +4871,605 @@ fn a64_bw_emit_mem_op(em: &A64BwEmit, env: &A64BwEnv, tbl: &A64BwTables, brow: U
     let _ = native_bw_word_prepend(em.bcode, ins);
 }
 
-// Emit a simple acyclic OP_EDGE (OP_EDGE_MOVE parallel moves with disjoint src/dst homes)
-// directly through the backward GP & FP pools so predecessor values don't spill!
-fn a64_bw_emit_simple_edge(em: &A64BwEmit, env: &A64BwEnv, brow: U32) -> Unit {
+// Non-evicting GP pool lookup/bind for edge-move resolution (never prepends into `bcode`).
+local fn a64_bw_edge_try_alloc_gp(em: &A64BwEmit, h_wide: U64, pref_avoid: U64, want_w: U64) -> U32 {
+    returns(r => r <= A64_BW_REG_NONE)
+    let st = em.st;
+    let home = u32_low(h_wide);
+    let wide = u32_high(h_wide) != 0u32;
+    let pref = u32_low(pref_avoid);
+    let avoid = u32_high(pref_avoid);
+    let existing = a64_bw_find_gp_home(st, home);
+    if existing < 16u32 {
+        if wide && st[A64_ST_GP_WIDE + existing] == 0u32 {
+            st[A64_ST_GP_WIDE + existing] = 1u32;
+        }
+        let wri = u32_low(want_w);
+        let ww = u32_high(want_w);
+        if wri > st[A64_ST_GP_WANT + existing] { st[A64_ST_GP_WANT + existing] = wri; }
+        if ww > st[A64_ST_GP_WEIGHT + existing] { st[A64_ST_GP_WEIGHT + existing] = ww; }
+        return existing;
+    }
+    let pool = st[A64_ST_GP_POOL] & A64_BW_GP_POOL_ALL & (U32_MAX ^ avoid);
+    if pool == 0u32 { return A64_BW_REG_NONE; }
+    let free_r = native_bw_belady_find_free(st, A64_ST_GP_HOME, em.pref_ord, pool, if pref < 16u32 { pref } else { 32u32 });
+    if free_r >= 16u32 { return A64_BW_REG_NONE; }
+    let offs = NativeBwBankOffs::{ home: A64_ST_GP_HOME; wide: A64_ST_GP_WIDE; want: A64_ST_GP_WANT; weight: A64_ST_GP_WEIGHT; };
+    native_bw_bank_bind(st, &offs, free_r, h_wide, want_w);
+    st[A64_ST_FLAGS] = st[A64_ST_FLAGS] | (if free_r >= 9u32 { A64_ST_FLAG_USED_HI_VGP } else { A64_ST_FLAG_USED_LO_VGP });
+    free_r
+}
+
+// Non-evicting FP pool lookup/bind for edge-move resolution (never prepends into `bcode`).
+local fn a64_bw_edge_try_alloc_fp(em: &A64BwEmit, h_wide: U64, pref_avoid: U64, want_w: U64) -> U32 {
+    returns(r => r <= A64_BW_REG_NONE)
+    let st = em.st;
+    let home = u32_low(h_wide);
+    let wide = u32_high(h_wide) != 0u32;
+    let pref = u32_low(pref_avoid);
+    let avoid = u32_high(pref_avoid);
+    let existing = a64_bw_find_fp_home(st, home);
+    if existing < 32u32 {
+        if (st[A64_ST_FP_WIDE + existing] != 0u32) != wide { return A64_BW_REG_NONE; }
+        let wri = u32_low(want_w);
+        let ww = u32_high(want_w);
+        if wri > st[A64_ST_FP_WANT + existing] { st[A64_ST_FP_WANT + existing] = wri; }
+        if ww > st[A64_ST_FP_WEIGHT + existing] { st[A64_ST_FP_WEIGHT + existing] = ww; }
+        return existing;
+    }
+    let pool = st[A64_ST_FP_POOL] & A64_BW_FP_POOL_ALL & (U32_MAX ^ avoid);
+    if pool == 0u32 { return A64_BW_REG_NONE; }
+    let free_f = native_bw_belady_find_free(st, A64_ST_FP_HOME, em.fp_ord, pool, pref);
+    if free_f >= 32u32 { return A64_BW_REG_NONE; }
+    let offs = NativeBwBankOffs::{ home: A64_ST_FP_HOME; wide: A64_ST_FP_WIDE; want: A64_ST_FP_WANT; weight: A64_ST_FP_WEIGHT; };
+    native_bw_bank_bind(st, &offs, free_f, h_wide, want_w);
+    st[A64_ST_FLAGS] = st[A64_ST_FLAGS] | A64_ST_FLAG_USED_FP;
+    free_f
+}
+
+// Clear all pool entries in `st` (used for clean rollback when an edge falls back to `native_edge`).
+local fn a64_bw_clear_pool_state(st: Words) -> Unit {
+    var r = 0u32;
+    while r < 16u32 {
+        invariant r <= 16u32
+        decreases 16u32 - r
+        st[A64_ST_GP_HOME + r] = 0u32;
+        st[A64_ST_GP_WIDE + r] = 0u32;
+        st[A64_ST_GP_WANT + r] = 0u32;
+        st[A64_ST_GP_WEIGHT + r] = 0u32;
+        r = r + 1u32;
+    }
+    var f = 0u32;
+    while f < 32u32 {
+        invariant f <= 32u32
+        decreases 32u32 - f
+        st[A64_ST_FP_HOME + f] = 0u32;
+        st[A64_ST_FP_WIDE + f] = 0u32;
+        st[A64_ST_FP_WANT + f] = 0u32;
+        st[A64_ST_FP_WEIGHT + f] = 0u32;
+        f = f + 1u32;
+    }
+}
+
+// Materialize edge-move source `inp` into GP register `dst_r` (0..31).
+local fn a64_bw_edge_load_gp(ins: Words, spilled: Words, tape: &InstructionTape, inp: U32, dst_r: U32, wide: Bool) -> Unit {
+    if dst_r >= 32u32 { return; }
+    prove dst_r <= 31u32;
+    let iop = (&tape.items[inp]).kind.raw();
+    if iop == OP_CONST {
+        let ch = (&tape.items[inp]).prop_5;
+        if ch >= HOME_GP_TAG && ch < HOME_XMM_TAG {
+            let sr = ch & 31u32;
+            if dst_r != sr { let _ = arm_move_reg(ins, dst_r, sr, true); }
+        } else {
+            let _ = arm_immediate(ins, dst_r, constant_bits_at_it(tape, inp), wide);
+        }
+        return;
+    }
+    let sh = a64_bw_val_home(tape, inp);
+    if iop == OP_CALL && sh >= HOME_XMM_TAG {
+        let _ = arm_immediate(ins, dst_r, constant_bits_at_it(tape, sh & U32_LOW31_MASK), wide);
+        return;
+    }
+    if sh >= HOME_XMM_TAG {
+        let _ = arm_fp_move(ins, arm_fp_home_reg(sh & 31u32), dst_r, false, wide);
+        return;
+    }
+    let sreg = arm_home_reg(ins, sh);
+    if sreg < 32u32 {
+        if dst_r != sreg { let _ = arm_move_reg(ins, dst_r, sreg, true); }
+        return;
+    }
+    if sh < spilled.length { spilled[sh] = 1u32; }
+    native_count_stack_access(ins, true);
+    let _ = arm_slot(ins, dst_r, sh, true, wide);
+}
+
+// Materialize edge-move source `inp` into FP register `dst_f` (0..31).
+local fn a64_bw_edge_load_fp(ins: Words, spilled: Words, tape: &InstructionTape, inp: U32, dst_f: U32, wide: Bool) -> Unit {
+    if dst_f >= 32u32 { return; }
+    prove dst_f <= 31u32;
+    let iop = (&tape.items[inp]).kind.raw();
+    if iop == OP_CONST {
+        let ch = (&tape.items[inp]).prop_5;
+        if ch >= HOME_XMM_TAG {
+            let sf = arm_fp_home_reg(ch & 31u32);
+            if dst_f != sf { let _ = arm_fp_copy_reg(ins, dst_f, sf, wide); }
+        } else {
+            let bits = constant_bits_at_it(tape, inp);
+            if bits == 0u64 {
+                let _ = arm_fp_move(ins, dst_f, 31u32, true, wide);
+            } else {
+                let _ = arm_immediate(ins, 16u32, bits, wide);
+                let _ = arm_fp_move(ins, dst_f, 16u32, true, wide);
+            }
+        }
+        return;
+    }
+    let sh = a64_bw_val_home(tape, inp);
+    if iop == OP_CALL && sh >= HOME_XMM_TAG {
+        let bits = constant_bits_at_it(tape, sh & U32_LOW31_MASK);
+        if bits == 0u64 {
+            let _ = arm_fp_move(ins, dst_f, 31u32, true, wide);
+        } else {
+            let _ = arm_immediate(ins, 16u32, bits, wide);
+            let _ = arm_fp_move(ins, dst_f, 16u32, true, wide);
+        }
+        return;
+    }
+    if sh >= HOME_XMM_TAG {
+        let sf = arm_fp_home_reg(sh & 31u32);
+        if dst_f != sf { let _ = arm_fp_copy_reg(ins, dst_f, sf, wide); }
+        return;
+    }
+    let sreg = arm_home_reg(ins, sh);
+    if sreg < 32u32 {
+        let _ = arm_fp_move(ins, dst_f, sreg, true, wide);
+        return;
+    }
+    if sh < spilled.length { spilled[sh] = 1u32; }
+    let _ = arm_fp_slot(ins, dst_f, sh, true, wide);
+}
+
+// Emit scheduled parallel moves of `brow` (`OP_EDGE`) into `ins` (without trailing jump).
+// When `use_pool` is true, stack-homed sources are demanded into the backward GP/FP pool (`em.st`).
+// `extra_avoid_gp`: optional bitmask of GP regs to exclude from cycle scratch (e.g. `iv_reg` in BOT_BACK).
+local fn a64_bw_emit_edge_moves_sched(
+    em: &A64BwEmit,
+    tape: &InstructionTape,
+    brow: U32,
+    use_pool: Bool,
+    extra_avoid_gp: U32
+) -> Bool {
+    let ins = em.ins;
+    let st = em.st;
+    let spilled = em.spilled;
+    let n_nodes = tape.len();
+    if brow < TAPE_FIRST_NODE || brow >= n_nodes { return false; }
+    if ((&tape.items[brow]).prop_5 & U32_BIT30) != 0u32 { return false; }
+
+    let srcs: Array<U32> = [];
+    let dst_homes: Array<U32> = [];
+    let dst_types: Array<U32> = [];
+    let wides: Array<U32> = [];
+    let is_fps: Array<U32> = [];
+    var mv = (&tape.items[brow]).prop_3;
+    var steps = 0u32;
+    while mv != 0u32 && steps < n_nodes {
+        invariant steps <= n_nodes
+        decreases n_nodes - steps
+        if mv >= n_nodes { return false; }
+        if native_move_needed_it(tape, mv) {
+            if srcs.length >= NATIVE_BW_EDGE_MAX_MOVES { return false; }
+            let dst = (&tape.items[mv]).prop_6;
+            if dst == 0u32 || dst >= n_nodes { return false; }
+            let dty = (&tape.items[dst]).item_type.raw();
+            let dh = (&tape.items[dst]).prop_5;
+            if dh == 0u32 || vector_type(dty) { return false; }
+            let inp = arm_unalias(tape, (&tape.items[mv]).prop_1);
+            if inp >= n_nodes || vector_type((&tape.items[inp]).item_type.raw()) { return false; }
+            let iop = (&tape.items[inp]).kind.raw();
+            if iop != OP_CONST && iop != OP_PARAM && (&tape.items[inp]).prop_5 == 0u32 { return false; }
+            let wide = a64_bw_wide_val(tape, inp) || native_wide_type(dty);
+            let is_fp = float_type(dty) && (dh >= HOME_XMM_TAG || arm_home_reg(em.bcode, dh) == 32u32);
+            srcs.push(inp);
+            dst_homes.push(dh);
+            dst_types.push(dty);
+            wides.push(if wide { 1u32 } else { 0u32 });
+            is_fps.push(if is_fp { 1u32 } else { 0u32 });
+        }
+        mv = (&tape.items[mv]).prop_2;
+        steps = steps + 1u32;
+    }
+    if mv != 0u32 { return false; }
+    let n = srcs.length;
+    if n == 0u32 { return true; }
+
+    // Detect overlapping src/dst homes so we reserve 1 GP/FP pool reg when needed for cycles/xfer.
+    var has_gp_overlap = false;
+    var has_fp_need_scratch = false;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let dh1 = dst_homes[i];
+        let dr1 = if dh1 < HOME_XMM_TAG { arm_home_reg(em.bcode, dh1) } else { 32u32 };
+        if is_fps[i] != 0u32 && dh1 < HOME_XMM_TAG { has_fp_need_scratch = true; }
+        var j = 0u32;
+        while j < n {
+            invariant j <= n
+            decreases n - j
+            if i != j {
+                let sh2 = scalar_move_home_it(tape, srcs[j]);
+                if sh2 != U32_MAX {
+                    if sh2 == dh1 || (dr1 < 32u32 && sh2 < HOME_XMM_TAG && arm_home_reg(em.bcode, sh2) == dr1) {
+                        if is_fps[i] != 0u32 || is_fps[j] != 0u32 { has_fp_need_scratch = true; }
+                        else { has_gp_overlap = true; }
+                    }
+                }
+            }
+            j = j + 1u32;
+        }
+        i = i + 1u32;
+    }
+
+    // Reserve 1 free GP pool reg (if overlapping) and up to 2 free FP pool regs (if FP xfer + cycle).
+    let gp_pool_base = st[A64_ST_GP_POOL] & A64_BW_GP_POOL_ALL;
+    let fp_pool_base = st[A64_ST_FP_POOL] & A64_BW_FP_POOL_ALL;
+    // src_code: 0..31 = reg of move's own class, 32 = stack/const, 64+r = GP reg into FP move, 128+f = FP reg into GP move.
+    let src_codes: Array<U32> = [];
+    let src_loc: Array<U32> = [];
+    let dst_loc: Array<U32> = [];
+    let move_flags: Array<U32> = [];
+    var avoid_gp = 0u32;
+    var avoid_fp = 0u32;
+    var need_fp_xfer = false;
+
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let inp = srcs[i];
+        let dh = dst_homes[i];
+        let wide = wides[i] != 0u32;
+        let is_fp = is_fps[i] != 0u32;
+        let iop = (&tape.items[inp]).kind.raw();
+        let is_const_like = iop == OP_CONST || (iop == OP_CALL && a64_bw_val_home(tape, inp) >= HOME_XMM_TAG);
+        var dl = dh;
+        var dst_is_reg = false;
+        if dh >= HOME_XMM_TAG {
+            dl = HOME_XMM_TAG | arm_fp_home_reg(dh & 31u32);
+            dst_is_reg = true;
+        } else {
+            let dr = arm_home_reg(em.bcode, dh);
+            if dr < 32u32 {
+                dl = HOME_GP_TAG | dr;
+                dst_is_reg = true;
+            }
+        }
+        var sc = 32u32;
+        var sl = NATIVE_BW_EDGE_LOC_NONE;
+        var mf = if is_fp { NATIVE_BW_EMF_FP } else { 0u32 };
+
+        if is_fp {
+            if is_const_like {
+                if iop == OP_CONST && (&tape.items[inp]).prop_5 >= HOME_XMM_TAG {
+                    let cf = arm_fp_home_reg((&tape.items[inp]).prop_5 & 31u32);
+                    sc = cf;
+                    sl = HOME_XMM_TAG | cf;
+                } else {
+                    sc = 32u32;
+                    sl = NATIVE_BW_EDGE_LOC_NONE;
+                    if !dst_is_reg {
+                        mf = mf | NATIVE_BW_EMF_CLOB_FP_XFER;
+                        need_fp_xfer = true;
+                    }
+                }
+            } else {
+                let sh = a64_bw_val_home(tape, inp);
+                if sh >= HOME_XMM_TAG {
+                    let sf = arm_fp_home_reg(sh & 31u32);
+                    sc = sf;
+                    sl = HOME_XMM_TAG | sf;
+                } else {
+                    let sgr = arm_home_reg(em.bcode, sh);
+                    if sgr < 32u32 {
+                        sc = 64u32 + sgr;
+                        sl = HOME_GP_TAG | sgr;
+                        if !dst_is_reg {
+                            mf = mf | NATIVE_BW_EMF_CLOB_FP_XFER;
+                            need_fp_xfer = true;
+                        }
+                    } else {
+                        var af = A64_BW_REG_NONE;
+                        if use_pool {
+                            let rem_fp = fp_pool_base & (U32_MAX ^ (avoid_fp | a64_bw_live_fp_mask(st)));
+                            let rem_fp_2 = rem_fp & (rem_fp - 1u32);
+                            let keep_fp_ok = !has_fp_need_scratch || (rem_fp != 0u32 && rem_fp_2 != 0u32);
+                            if keep_fp_ok {
+                                let pref_f = if dh >= HOME_XMM_TAG { arm_fp_home_reg(dh & 31u32) } else { 32u32 };
+                                let ww = u32_pair(inp, a64_bw_row_spill_weight(st, inp));
+                                af = a64_bw_edge_try_alloc_fp(em, u32_pair(sh, if wide { 1u32 } else { 0u32 }), u32_pair(pref_f, avoid_fp), ww);
+                            }
+                        }
+                        if af < 32u32 {
+                            sc = af;
+                            sl = HOME_XMM_TAG | af;
+                            avoid_fp = avoid_fp | (1u32 << af);
+                        } else {
+                            sc = 32u32;
+                            sl = sh;
+                            if !dst_is_reg {
+                                mf = mf | NATIVE_BW_EMF_CLOB_FP_XFER;
+                                need_fp_xfer = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if is_const_like {
+                if iop == OP_CONST && (&tape.items[inp]).prop_5 >= HOME_GP_TAG && (&tape.items[inp]).prop_5 < HOME_XMM_TAG {
+                    let cg = (&tape.items[inp]).prop_5 & 31u32;
+                    sc = cg;
+                    sl = HOME_GP_TAG | cg;
+                } else {
+                    sc = 32u32;
+                    sl = NATIVE_BW_EDGE_LOC_NONE;
+                    if !dst_is_reg || dh >= HOME_XMM_TAG { mf = mf | NATIVE_BW_EMF_CLOB_GP_XFER; }
+                }
+            } else {
+                let sh = a64_bw_val_home(tape, inp);
+                if sh >= HOME_XMM_TAG {
+                    let sf = arm_fp_home_reg(sh & 31u32);
+                    sc = 128u32 + sf;
+                    sl = HOME_XMM_TAG | sf;
+                    if !dst_is_reg { mf = mf | NATIVE_BW_EMF_CLOB_GP_XFER; }
+                } else {
+                    let sgr = arm_home_reg(em.bcode, sh);
+                    if sgr < 32u32 {
+                        sc = sgr;
+                        sl = HOME_GP_TAG | sgr;
+                    } else {
+                        var ag = A64_BW_REG_NONE;
+                        if use_pool {
+                            let rem_gp = gp_pool_base & (U32_MAX ^ (avoid_gp | a64_bw_live_gp_mask(st)));
+                            let reserve_last = has_gp_overlap && rem_gp != 0u32 && (rem_gp & (rem_gp - 1u32)) == 0u32;
+                            if !reserve_last {
+                                let dreg = if dh < HOME_XMM_TAG { arm_home_reg(em.bcode, dh) } else { 32u32 };
+                                let pref_g = if dreg < 16u32 { dreg } else { 32u32 };
+                                let ww = u32_pair(inp, a64_bw_row_spill_weight(st, inp));
+                                ag = a64_bw_edge_try_alloc_gp(em, u32_pair(sh, if wide { 1u32 } else { 0u32 }), u32_pair(pref_g, avoid_gp), ww);
+                            }
+                        }
+                        if ag < 16u32 {
+                            sc = ag;
+                            sl = HOME_GP_TAG | ag;
+                            avoid_gp = avoid_gp | (1u32 << ag);
+                        } else {
+                            sc = 32u32;
+                            sl = sh;
+                            if !dst_is_reg || dh >= HOME_XMM_TAG { mf = mf | NATIVE_BW_EMF_CLOB_GP_XFER; }
+                        }
+                    }
+                }
+            }
+        }
+        src_codes.push(sc);
+        src_loc.push(sl);
+        dst_loc.push(dl);
+        move_flags.push(mf);
+        i = i + 1u32;
+    }
+
+    let gp_free = ((gp_pool_base & (U32_MAX ^ a64_bw_live_gp_mask(st))) | (1u32 << 17u32)) & (U32_MAX ^ extra_avoid_gp);
+    let fp_free = fp_pool_base & (U32_MAX ^ a64_bw_live_fp_mask(st));
+    let xfer_gp = 17u32;
+    // Mask out any FP reg used in src_loc/dst_loc before choosing `xfer_fp`.
+    var fp_avail = fp_free;
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if src_loc[i] >= HOME_XMM_TAG && src_loc[i] != U32_MAX {
+            fp_avail = fp_avail & (U32_MAX ^ (1u32 << (src_loc[i] & 31u32)));
+        }
+        if dst_loc[i] >= HOME_XMM_TAG && dst_loc[i] != U32_MAX {
+            fp_avail = fp_avail & (U32_MAX ^ (1u32 << (dst_loc[i] & 31u32)));
+        }
+        i = i + 1u32;
+    }
+    let xfer_fp = native_bw_pick_free_reg(fp_avail, 32u32);
+    if need_fp_xfer && xfer_fp >= 32u32 { return false; }
+
+    let out_ops: Array<U32> = [];
+    let sched = NativeBwEdgeSched::{
+        src_loc: &src_loc;
+        dst_loc: &dst_loc;
+        move_flags: &move_flags;
+        out_ops: &out_ops
+    };
+    if !native_bw_schedule_edge(&sched, n, gp_free, fp_free, xfer_gp | (xfer_fp << 8u32)) {
+        return false;
+    }
+
+    let n_ops = out_ops.length >> 1u32;
+    var op_i = 0u32;
+    while op_i < n_ops {
+        invariant op_i <= n_ops
+        decreases n_ops - op_i
+        let oi = op_i << 1u32;
+        let tag = out_ops[oi];
+        let pay = out_ops[oi + 1u32];
+        if tag == NATIVE_BW_EOP_RELOC_GP {
+            let from_r = pay & 31u32;
+            let to_r = (pay >> 8u32) & 31u32;
+            if to_r != from_r { let _ = arm_move_reg(ins, to_r, from_r, true); }
+        } else if tag == NATIVE_BW_EOP_RELOC_FP {
+            let from_f = pay & 31u32;
+            let to_f = (pay >> 8u32) & 31u32;
+            if to_f != from_f { let _ = arm_fp_copy_reg(ins, to_f, from_f, true); }
+        } else if tag == NATIVE_BW_EOP_SAVE_GP {
+            let idx = pay & 255u32;
+            let tmp_r = (pay >> 8u32) & 31u32;
+            let sc = src_codes[idx];
+            let wide = wides[idx] != 0u32;
+            if sc < 32u32 {
+                if tmp_r != sc { let _ = arm_move_reg(ins, tmp_r, sc, true); }
+            } else if sc >= 128u32 {
+                let _ = arm_fp_move(ins, sc - 128u32, tmp_r, false, wide);
+            } else {
+                a64_bw_edge_load_gp(ins, spilled, tape, srcs[idx], tmp_r, wide);
+            }
+        } else if tag == NATIVE_BW_EOP_CLOSE_GP {
+            let idx = pay & 255u32;
+            let tmp_r = (pay >> 8u32) & 31u32;
+            let dh = dst_homes[idx];
+            let wide = wides[idx] != 0u32;
+            if dh >= HOME_XMM_TAG {
+                let _ = arm_fp_move(ins, arm_fp_home_reg(dh & 31u32), tmp_r, true, wide);
+            } else {
+                let dreg = arm_home_reg(em.bcode, dh);
+                if dreg < 32u32 {
+                    if dreg != tmp_r { let _ = arm_move_reg(ins, dreg, tmp_r, true); }
+                } else {
+                    native_count_stack_access(ins, false);
+                    let _ = arm_slot(ins, tmp_r, dh, false, true);
+                }
+            }
+        } else if tag == NATIVE_BW_EOP_SAVE_FP {
+            let idx = pay & 255u32;
+            let tmp_f = (pay >> 8u32) & 31u32;
+            let sc = src_codes[idx];
+            let wide = wides[idx] != 0u32;
+            if sc < 32u32 {
+                if tmp_f != sc { let _ = arm_fp_copy_reg(ins, tmp_f, sc, wide); }
+            } else if sc >= 64u32 && sc < 128u32 {
+                let _ = arm_fp_move(ins, tmp_f, sc - 64u32, true, wide);
+            } else {
+                a64_bw_edge_load_fp(ins, spilled, tape, srcs[idx], tmp_f, wide);
+            }
+        } else if tag == NATIVE_BW_EOP_CLOSE_FP {
+            let idx = pay & 255u32;
+            let tmp_f = (pay >> 8u32) & 31u32;
+            let dh = dst_homes[idx];
+            let wide = wides[idx] != 0u32;
+            if dh >= HOME_XMM_TAG {
+                let df = arm_fp_home_reg(dh & 31u32);
+                if df != tmp_f { let _ = arm_fp_copy_reg(ins, df, tmp_f, wide); }
+            } else {
+                let _ = arm_fp_slot(ins, tmp_f, dh, false, wide);
+            }
+        } else if tag == NATIVE_BW_EOP_MOVE {
+            let idx = pay & 255u32;
+            let ovr = (pay >> 8u32) & 63u32;
+            let inp = srcs[idx];
+            let dh = dst_homes[idx];
+            let wide = wides[idx] != 0u32;
+            let is_fp = is_fps[idx] != 0u32;
+            let sc = if ovr < 32u32 { ovr } else { src_codes[idx] };
+            if is_fp {
+                if dh >= HOME_XMM_TAG {
+                    let df = arm_fp_home_reg(dh & 31u32);
+                    if sc < 32u32 {
+                        if df != sc { let _ = arm_fp_copy_reg(ins, df, sc, wide); }
+                    } else if sc >= 64u32 && sc < 128u32 {
+                        let _ = arm_fp_move(ins, df, sc - 64u32, true, wide);
+                    } else {
+                        a64_bw_edge_load_fp(ins, spilled, tape, inp, df, wide);
+                    }
+                } else {
+                    if sc < 32u32 {
+                        let _ = arm_fp_slot(ins, sc, dh, false, wide);
+                    } else if sc >= 64u32 && sc < 128u32 {
+                        let _ = arm_fp_move(ins, xfer_fp, sc - 64u32, true, wide);
+                        let _ = arm_fp_slot(ins, xfer_fp, dh, false, wide);
+                    } else {
+                        a64_bw_edge_load_fp(ins, spilled, tape, inp, xfer_fp, wide);
+                        let _ = arm_fp_slot(ins, xfer_fp, dh, false, wide);
+                    }
+                }
+            } else if dh >= HOME_XMM_TAG {
+                let df = arm_fp_home_reg(dh & 31u32);
+                if sc < 32u32 {
+                    let _ = arm_fp_move(ins, df, sc, true, wide);
+                } else if sc >= 128u32 {
+                    let sf = sc - 128u32;
+                    if df != sf { let _ = arm_fp_copy_reg(ins, df, sf, wide); }
+                } else {
+                    a64_bw_edge_load_gp(ins, spilled, tape, inp, xfer_gp, wide);
+                    let _ = arm_fp_move(ins, df, xfer_gp, true, wide);
+                }
+            } else {
+                let dreg = arm_home_reg(em.bcode, dh);
+                if dreg < 32u32 {
+                    if sc < 32u32 {
+                        if dreg != sc { let _ = arm_move_reg(ins, dreg, sc, true); }
+                    } else if sc >= 128u32 {
+                        let _ = arm_fp_move(ins, sc - 128u32, dreg, false, wide);
+                    } else {
+                        a64_bw_edge_load_gp(ins, spilled, tape, inp, dreg, wide);
+                    }
+                } else {
+                    if sc < 32u32 {
+                        native_count_stack_access(ins, false);
+                        let _ = arm_slot(ins, sc, dh, false, true);
+                    } else if sc >= 128u32 {
+                        let _ = arm_fp_move(ins, sc - 128u32, xfer_gp, false, wide);
+                        native_count_stack_access(ins, false);
+                        let _ = arm_slot(ins, xfer_gp, dh, false, true);
+                    } else {
+                        a64_bw_edge_load_gp(ins, spilled, tape, inp, xfer_gp, wide);
+                        native_count_stack_access(ins, false);
+                        let _ = arm_slot(ins, xfer_gp, dh, false, true);
+                    }
+                }
+            }
+        }
+        op_i = op_i + 1u32;
+    }
+    true
+}
+
+// Emit a scheduled OP_EDGE (acyclic chains AND scratch-broken cycles) directly through the
+// backward GP & FP pools so predecessor values don't spill! Returns false if fallback is needed.
+fn a64_bw_emit_simple_edge(em: &A64BwEmit, env: &A64BwEnv, brow: U32) -> Bool {
+    returns(r => r || !r)
     let tape = env.tape;
     let ins = em.ins;
     let ins_fix = em.ins_fix;
-    let st = em.st;
     let target = (&tape.items[brow]).prop_2;
     let flw = (&tape.items[brow]).prop_4;
 
-    // 1. Emit unconditional jump to target FIRST into bcode (last in forward order!) if not fallthrough.
-    if target != flw && !native_empty_passthrough_block_it(tape, flw, target) {
-        native_bw_word_reset(ins, em.bcode[1]);
-        let _ = reset_words(ins_fix, 0);
-        let _ = code_fixup(ins_fix, FIXUP_KIND_JUMP, arm_word(ins, 335544320u32), target);
-        let _ = native_bw_word_commit_chunk(em.bcode, ins, ins_fix, env.fixups);
+    // Emit moves into `ins` FIRST so we can cleanly roll back before emitting the jump if needed.
+    native_bw_word_reset(ins, em.bcode[1]);
+    if !a64_bw_emit_edge_moves_sched(em, tape, brow, true, 0u32) {
+        a64_bw_clear_pool_state(em.st);
+        return false;
     }
 
-    // 2. Emit each needed OP_EDGE_MOVE directly into its target home!
+    // 1. Emit unconditional jump to target FIRST into bcode (last in forward order!) if not fallthrough.
+    if target != flw && !native_empty_passthrough_block_it(tape, flw, target) {
+        native_bw_word_reset(em.aux_ins, em.bcode[1]);
+        let _ = reset_words(ins_fix, 0);
+        let _ = code_fixup(ins_fix, FIXUP_KIND_JUMP, arm_word(em.aux_ins, 335544320u32), target);
+        let _ = native_bw_word_commit_chunk(em.bcode, em.aux_ins, ins_fix, env.fixups);
+    }
+
+    // 2. Mark coalesced (skipped) moves' sources spilled so producers materialize them to shared homes.
     var mv = (&tape.items[brow]).prop_3;
-    while mv != 0 {
+    while mv != 0u32 {
         if !native_move_needed_it(tape, mv) {
             native_bw_mark_val_spilled(em.bcode, tape, em.spilled, (&tape.items[mv]).prop_1);
-            mv = (&tape.items[mv]).prop_2;
-            continue;
-        }
-        if native_move_needed_it(tape, mv) {
-            let inp = arm_unalias(tape, (&tape.items[mv]).prop_1);
-            let dst = (&tape.items[mv]).prop_6;
-            let dh = (&tape.items[dst]).prop_5;
-            let dty = (&tape.items[dst]).item_type.raw();
-            let wide = a64_bw_wide_val(tape, inp) || native_wide_type(dty);
-            let is_fp = float_type(dty);
-            native_bw_word_reset(ins, em.bcode[1]);
-            if is_fp && (dh >= HOME_XMM_TAG || arm_home_reg(em.bcode, dh) == 32) {
-                let dst_fp = if dh >= HOME_XMM_TAG { arm_fp_home_reg(dh & 31) } else { 32u32 };
-                prove dst_fp <= 32u32;
-                let pref_f = if dst_fp < 32 { dst_fp } else { 32u32 };
-                let sf = a64_bw_resolve_fp(em, tape, u32_pair(inp, 1u32 | (if wide { 2u32 } else { 0u32 }) | (pref_f << 8)), 0u32);
-                if dst_fp < 32 {
-                    if sf != dst_fp { let _ = arm_fp_copy_reg(ins, dst_fp, sf, wide); }
-                } else {
-                    let _ = arm_fp_slot(ins, sf, dh, false, wide);
-                }
-            } else if dh >= HOME_XMM_TAG {
-                let sg = a64_bw_resolve_gp(em, tape, u32_pair(inp, 1u32 | (if wide { 2u32 } else { 0u32 }) | (32u32 << 8)));
-                let _ = arm_fp_move(ins, arm_fp_home_reg(dh & 31), sg, true, wide);
-            } else {
-                let dreg = arm_home_reg(em.bcode, dh);
-                let pref_g = if dreg < 16 { dreg } else { 32u32 };
-                let sg = a64_bw_resolve_gp(em, tape, u32_pair(inp, 1u32 | (if wide { 2u32 } else { 0u32 }) | 4u32 | (pref_g << 8)));
-                if dreg < 32 {
-                    if sg != dreg { let _ = arm_move_reg(ins, dreg, sg, true); }
-                } else {
-                    native_count_stack_access(ins, false);
-                    let _ = arm_slot(ins, sg, dh, false, true);
-                }
-            }
-            let _ = native_bw_word_prepend(em.bcode, ins);
         }
         mv = (&tape.items[mv]).prop_2;
     }
+
+    // 3. Prepend the scheduled edge-move chunk ONCE into bcode (executes before the jump!).
+    if ins[0] != 0u32 {
+        let _ = native_bw_word_prepend(em.bcode, ins);
+    }
+    true
 }
 
 fn a64_bw_is_noreturn_call(env: &A64BwEnv, brow: U32) -> Bool {
@@ -5375,30 +5931,7 @@ fn a64_bw_emit_bot_back(em: &A64BwEmit, env: &A64BwEnv, tbl: &A64BwTables, brow:
     native_bw_word_reset(ins, em.bcode[1]);
     let _ = reset_words(ins_fix, 0);
 
-    // Emit non-IV loop-carried edge moves without jumping.
-    var bl_iv_mv = 0u32;
-    var bl_iv_orig = 0u32;
-    if is_counted {
-        let bl_inc = bot_loops[bi + 1];
-        if bl_inc != 0 {
-            var bl_lm = (&tape.items[brow]).prop_3;
-            while bl_lm != 0 {
-                if arm_unalias(tape, (&tape.items[bl_lm]).prop_1) == bl_inc {
-                    bl_iv_mv = bl_lm;
-                    bl_iv_orig = (&tape.items[bl_lm]).prop_1;
-                    (&tape.items[bl_lm]).prop_1 = (&tape.items[bl_lm]).prop_6;
-                    break;
-                }
-                bl_lm = (&tape.items[bl_lm]).prop_2;
-            }
-        }
-    }
-    let saved_next = (&tape.items[brow]).prop_4;
-    (&tape.items[brow]).prop_4 = (&tape.items[brow]).prop_2;
-    let _ = native_edge(ins, tape, brow, ins_fix);
-    (&tape.items[brow]).prop_4 = saved_next;
-    if bl_iv_mv != 0 { (&tape.items[bl_iv_mv]).prop_1 = bl_iv_orig; }
-
+    // 1. Emit IV step + cmp + conditional backedge jump FIRST into bcode (executes LAST!).
     if is_blsr {
         let _ = arm_alu_imm_reg(ins, OP_I32_SUB, 16, iv_reg, 1u64, TY_U64);
         let _ = arm_alu_reg(ins, OP_I32_AND, true, iv_reg, iv_reg, 16);
@@ -5428,6 +5961,49 @@ fn a64_bw_emit_bot_back(em: &A64BwEmit, env: &A64BwEnv, tbl: &A64BwTables, brow:
         let _ = code_fixup(ins_fix, FIXUP_KIND_JUMP, arm_b_cond(ins, 1u32, 0), bhdr);
     }
     let _ = native_bw_word_commit_chunk(em.bcode, ins, ins_fix, env.fixups);
+
+    // 2. Emit non-IV loop-carried edge moves BEFORE IV step (populating backward pool when eligible!).
+    var bl_iv_mv = 0u32;
+    var bl_iv_orig = 0u32;
+    if is_counted {
+        let bl_inc = bot_loops[bi + 1];
+        if bl_inc != 0 {
+            var bl_lm = (&tape.items[brow]).prop_3;
+            while bl_lm != 0 {
+                if arm_unalias(tape, (&tape.items[bl_lm]).prop_1) == bl_inc {
+                    bl_iv_mv = bl_lm;
+                    bl_iv_orig = (&tape.items[bl_lm]).prop_1;
+                    (&tape.items[bl_lm]).prop_1 = (&tape.items[bl_lm]).prop_6;
+                    break;
+                }
+                bl_lm = (&tape.items[bl_lm]).prop_2;
+            }
+        }
+    }
+    let use_pool_b = bw_rows[rb + A64_BW_F_AUX2] != 0u32;
+    let iv_avoid = if iv_reg < 32u32 { 1u32 << iv_reg } else { 0u32 };
+    native_bw_word_reset(ins, em.bcode[1]);
+    if a64_bw_emit_edge_moves_sched(em, tape, brow, use_pool_b, iv_avoid) {
+        var mv_c = (&tape.items[brow]).prop_3;
+        while mv_c != 0u32 {
+            if !native_move_needed_it(tape, mv_c) {
+                native_bw_mark_val_spilled(em.bcode, tape, em.spilled, (&tape.items[mv_c]).prop_1);
+            }
+            mv_c = (&tape.items[mv_c]).prop_2;
+        }
+        if ins[0] != 0u32 { let _ = native_bw_word_prepend(em.bcode, ins); }
+    } else {
+        if use_pool_b { a64_bw_clear_pool_state(em.st); }
+        native_bw_mark_row_spilled(em.bcode, tape, em.spilled, brow, em.tmp_u);
+        native_bw_word_reset(ins, em.bcode[1]);
+        let _ = reset_words(ins_fix, 0);
+        let saved_next = (&tape.items[brow]).prop_4;
+        (&tape.items[brow]).prop_4 = (&tape.items[brow]).prop_2;
+        let _ = native_edge(ins, tape, brow, ins_fix);
+        (&tape.items[brow]).prop_4 = saved_next;
+        if ins[0] != 0u32 { let _ = native_bw_word_commit_chunk(em.bcode, ins, ins_fix, env.fixups); }
+    }
+    if bl_iv_mv != 0 { (&tape.items[bl_iv_mv]).prop_1 = bl_iv_orig; }
 }
 
 fn a64_bw_emit_fallback_op(em: &A64BwEmit, env: &A64BwEnv, tbl: &A64BwTables, brow: U32, prior: U32) -> Unit {
@@ -5734,9 +6310,7 @@ fn a64_bw_phase2_emit_row(em: &A64BwEmit, env: &A64BwEnv, tbl: &A64BwTables, pre
         let simple_e = bw_rows[rb + A64_BW_F_AUX] != 0;
         let has_ep = (bits & PLAN_BIT_HAS_EDGE_PROBES) != 0 && brow != tape.params_end.raw() && a64_bw_has_probe_fast(tbl.has_probe, brow);
         a64_bw_flush_all(em.bcode, em.aux_ins, st, em.spilled);
-        if simple_e {
-            a64_bw_emit_simple_edge(em, env, brow);
-        } else {
+        if !(simple_e && a64_bw_emit_simple_edge(em, env, brow)) {
             native_bw_mark_row_spilled(em.bcode, tape, em.spilled, brow, em.tmp_u);
             var mv = (&tape.items[brow]).prop_3;
             while mv != 0 {
