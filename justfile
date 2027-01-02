@@ -63,6 +63,12 @@ check-foundation *args: dewlink
 check-checked-runtime *args: dewlink
     {{ quote(PYTHON) }} scripts/check_checked_runtime.py --dew {{ quote(SELF_HOST_EXE) }} {{ args }}
 
+# Verify Linux x86-64 compiler-host hot paths and checked scratch storage.
+check-runtime-hot-paths: self-host
+    if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = x86_64 ] || command -v qemu-x86_64 >/dev/null || command -v qemu-x86_64-static >/dev/null; }; then \
+        {{ quote(PYTHON) }} scripts/check_runtime_hot_paths.py --compiler {{ quote(SELF_HOST_EXE) }} --objcopy {{ quote(LLVM_OBJCOPY) }}; \
+    fi
+
 # Regenerate stdlib/manifest.json from stdlib/*.dew.
 update-stdlib-manifest:
     {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py
@@ -1273,6 +1279,7 @@ ci-stdlib-runtime:
         {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
         {{ quote(just_executable()) }} check-scoped-tasks
         {{ quote(just_executable()) }} check-checked-runtime --require-emulators
+        {{ quote(just_executable()) }} check-runtime-hot-paths
         {{ quote(PYTHON) }} scripts/check_wasi_socket_abi.py --dew {{ quote(SELF_HOST_EXE) }}
         {{ quote(just_executable()) }} check-io-net-tls-wasi2
     ) >"$tmp_logs/runtime.log" 2>&1 &
@@ -1292,6 +1299,7 @@ ci-release-stdlib-runtime:
     {{ quote(PYTHON) }} scripts/check_wave4_libc.py --require-all
     {{ quote(just_executable()) }} check-scoped-tasks
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
+    {{ quote(just_executable()) }} check-runtime-hot-paths
     {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} --require-emulators \
         --output build/foundation-ci --wasmtime "${WASMTIME:-$(command -v wasmtime || mise which wasmtime)}" \
         --wasm-tools "${WASM_TOOLS:-$(command -v wasm-tools || mise which wasm-tools)}" \
