@@ -24,6 +24,10 @@ DEW_FROM_SOURCE="${DEW_FROM_SOURCE:-0}"
 DEW_NO_MODIFY_PATH="${DEW_NO_MODIFY_PATH:-0}"
 DEW_NO_SKILLS="${DEW_NO_SKILLS:-0}"
 DEW_SKIP_VERIFY="${DEW_SKIP_VERIFY:-0}"
+DEW_MANIFEST_NAME=".dewdrop-manifest"
+NL='
+'
+CR="$(printf '\r')"
 
 # --- Styling (auto-disabled when not a TTY or NO_COLOR is set) ---
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -404,89 +408,567 @@ install_from_source() {
     DEW_ARCHIVE="$archive_out"
 }
 
+dir_is_empty() {
+    die_dir="$1"
+    for die_entry in "$die_dir"/* "$die_dir"/.[!.]* "$die_dir"/..?*; do
+        if [ -e "$die_entry" ] || [ -L "$die_entry" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+normalize_install_dir() {
+    [ -n "$DEW_INSTALL_DIR" ] || fail "Install directory must not be empty."
+    case "$DEW_INSTALL_DIR" in
+        /*) ;;
+        *)
+            nid_cwd="$(pwd)"
+            if [ "$nid_cwd" = "/" ]; then
+                DEW_INSTALL_DIR="/$DEW_INSTALL_DIR"
+            else
+                DEW_INSTALL_DIR="${nid_cwd}/${DEW_INSTALL_DIR}"
+            fi
+            ;;
+    esac
+    while :; do
+        case "$DEW_INSTALL_DIR" in
+            *//*)
+                DEW_INSTALL_DIR="${DEW_INSTALL_DIR%%//*}/${DEW_INSTALL_DIR#*//}"
+                continue
+                ;;
+            */./*)
+                DEW_INSTALL_DIR="${DEW_INSTALL_DIR%%/./*}/${DEW_INSTALL_DIR#*/./}"
+                continue
+                ;;
+        esac
+        while [ "$DEW_INSTALL_DIR" != "/" ] && [ "${DEW_INSTALL_DIR%/}" != "$DEW_INSTALL_DIR" ]; do
+            DEW_INSTALL_DIR="${DEW_INSTALL_DIR%/}"
+        done
+        case "$DEW_INSTALL_DIR" in
+            */.)
+                DEW_INSTALL_DIR="${DEW_INSTALL_DIR%/.}"
+                [ -n "$DEW_INSTALL_DIR" ] || DEW_INSTALL_DIR="/"
+                ;;
+            */..)
+                if [ -d "$DEW_INSTALL_DIR" ]; then
+                    DEW_INSTALL_DIR="$(cd -- "$DEW_INSTALL_DIR" && pwd)"
+                else
+                    fail "Install directory path must not end with '..': ${DEW_INSTALL_DIR}"
+                fi
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    [ "$DEW_INSTALL_DIR" != "/" ] || fail "Refusing to install directly into '/'."
+    if [ -d "$DEW_INSTALL_DIR" ]; then
+        nid_real="$(cd -P -- "$DEW_INSTALL_DIR" 2>/dev/null && pwd -P || true)"
+        [ "$nid_real" != "/" ] || fail "Refusing to install directly into '/'."
+    fi
+}
+
+validate_rel_path() {
+    vrp_path="$1"
+    vrp_src="$2"
+    [ -n "$vrp_path" ] || fail "Invalid empty path in ${vrp_src}."
+    case "$vrp_path" in
+        *"$NL"*|*"$CR"*)
+            fail "Unsafe newline or carriage return in ${vrp_src} path."
+            ;;
+        \#*|/*|*/|*//*|*\\*|.|..|./*|*/.|*/./*|../*|*/..|*/../*)
+            fail "Unsafe relative path in ${vrp_src}: ${vrp_path}"
+            ;;
+        .[Dd][Ee][Ww][Dd][Rr][Oo][Pp]-[Mm][Aa][Nn][Ii][Ff][Ee][Ss][Tt])
+            fail "Reserved manifest path in ${vrp_src}: ${vrp_path}"
+            ;;
+    esac
+}
+
+check_manifest_entry_valid() {
+    cme_dir="$1"
+    cme_path="$cme_dir/$DEW_MANIFEST_NAME"
+    if [ -e "$cme_path" ] || [ -L "$cme_path" ]; then
+        if [ ! -f "$cme_path" ] || [ -L "$cme_path" ]; then
+            fail "Invalid '${DEW_MANIFEST_NAME}' entry in '${cme_dir}' (must be a regular file, not a symlink or directory)."
+        fi
+    fi
+}
+
+check_install_destination() {
+    cid_dir="$1"
+    if [ -L "$cid_dir" ] && [ ! -d "$cid_dir" ]; then
+        fail "Install destination '${cid_dir}' is a symlink that does not point to a directory."
+    fi
+    if [ -e "$cid_dir" ] && [ ! -d "$cid_dir" ]; then
+        fail "Install destination exists and is not a directory: '${cid_dir}'."
+    fi
+    if [ -d "$cid_dir" ]; then
+        cid_real="$(cd -P -- "$cid_dir" 2>/dev/null && pwd -P || true)"
+        [ "$cid_real" != "/" ] || fail "Refusing to install directly into '/'."
+        if [ ! -r "$cid_dir" ] || [ ! -w "$cid_dir" ] || [ ! -x "$cid_dir" ]; then
+            fail "Install destination '${cid_dir}' is not readable and writable."
+        fi
+        check_manifest_entry_valid "$cid_dir"
+        if ! dir_is_empty "$cid_dir"; then
+            cid_has_manifest=0
+            cid_has_legacy=0
+            if [ -f "$cid_dir/$DEW_MANIFEST_NAME" ] && [ ! -L "$cid_dir/$DEW_MANIFEST_NAME" ]; then
+                cid_has_manifest=1
+            fi
+            if [ -f "$cid_dir/dewdrop" ] && [ ! -L "$cid_dir/dewdrop" ] && [ -x "$cid_dir/dewdrop" ]; then
+                cid_has_legacy=1
+            fi
+            if [ "$cid_has_manifest" = 0 ] && [ "$cid_has_legacy" = 0 ]; then
+                fail "Refusing to install into non-empty unmanaged directory '${cid_dir}' (no existing Dewdrop installation found). Choose an empty or dedicated directory."
+            fi
+        fi
+    fi
+}
+
+is_case_alias_of_obsolete() {
+    [ -s "$obsolete_list" ] || return 1
+    ica_rel="$1"
+    ica_rel_lower="$(printf '%s' "$ica_rel" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    while IFS= read -r ica_obs; do
+        ica_obs_lower="$(printf '%s' "$ica_obs" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+        if [ "$ica_obs_lower" = "$ica_rel_lower" ] \
+            && [ -f "$DEW_INSTALL_DIR/$ica_obs" ] && [ ! -L "$DEW_INSTALL_DIR/$ica_obs" ] \
+            && [ "$DEW_INSTALL_DIR/$ica_rel" -ef "$DEW_INSTALL_DIR/$ica_obs" ] 2>/dev/null; then
+            return 0
+        fi
+    done < "$obsolete_list"
+    return 1
+}
+
+check_ancestors_safe() {
+    cas_rel="$1"
+    cas_allow_obsolete="$2"
+    case "$cas_rel" in
+        */*) cas_rem="${cas_rel%/*}" ;;
+        *) return 0 ;;
+    esac
+    cas_acc=""
+    while [ -n "$cas_rem" ]; do
+        case "$cas_rem" in
+            */*)
+                cas_part="${cas_rem%%/*}"
+                cas_rem="${cas_rem#*/}"
+                ;;
+            *)
+                cas_part="$cas_rem"
+                cas_rem=""
+                ;;
+        esac
+        if [ -n "$cas_acc" ]; then
+            cas_acc="${cas_acc}/${cas_part}"
+        else
+            cas_acc="$cas_part"
+        fi
+        if [ -L "$DEW_INSTALL_DIR/$cas_acc" ]; then
+            fail "Refusing to traverse symlinked directory '${DEW_INSTALL_DIR}/${cas_acc}'."
+        fi
+        if [ -e "$DEW_INSTALL_DIR/$cas_acc" ] && [ ! -d "$DEW_INSTALL_DIR/$cas_acc" ]; then
+            if [ "$cas_allow_obsolete" = 1 ] && [ -f "$DEW_INSTALL_DIR/$cas_acc" ] && [ -s "$obsolete_list" ] \
+                && grep -Fx -- "$cas_acc" "$obsolete_list" >/dev/null 2>&1; then
+                break
+            fi
+            fail "Refusing to overwrite non-directory '${DEW_INSTALL_DIR}/${cas_acc}'."
+        fi
+    done
+}
+
+backup_managed_file() {
+    bmf_rel="$1"
+    bmf_src="$DEW_INSTALL_DIR/$bmf_rel"
+    bmf_dst="$backup_dir/$bmf_rel"
+    mkdir -p -- "$(dirname -- "$bmf_dst")"
+    printf '%s\n' "$bmf_rel" >> "$backed_up_list"
+    mv -- "$bmf_src" "$bmf_dst"
+}
+
+ensure_install_parent_dirs() {
+    eip_rel="$1"
+    case "$eip_rel" in
+        */*) eip_rem="${eip_rel%/*}" ;;
+        *) return 0 ;;
+    esac
+    eip_acc=""
+    while [ -n "$eip_rem" ]; do
+        case "$eip_rem" in
+            */*)
+                eip_part="${eip_rem%%/*}"
+                eip_rem="${eip_rem#*/}"
+                ;;
+            *)
+                eip_part="$eip_rem"
+                eip_rem=""
+                ;;
+        esac
+        if [ -n "$eip_acc" ]; then
+            eip_acc="${eip_acc}/${eip_part}"
+        else
+            eip_acc="$eip_part"
+        fi
+        if [ ! -d "$DEW_INSTALL_DIR/$eip_acc" ]; then
+            printf '%s\n' "$eip_acc" >> "$created_dirs_list"
+            mkdir -- "$DEW_INSTALL_DIR/$eip_acc"
+        fi
+    done
+}
+
+prune_empty_ancestors() {
+    pea_rel="$1"
+    while :; do
+        case "$pea_rel" in
+            */*) pea_rel="${pea_rel%/*}" ;;
+            *) break ;;
+        esac
+        [ -n "$pea_rel" ] || break
+        rmdir -- "$DEW_INSTALL_DIR/$pea_rel" 2>/dev/null || break
+    done
+}
+
 install_archive() {
     archive_path="$1"
-    while [ "$DEW_INSTALL_DIR" != "/" ] && [ "${DEW_INSTALL_DIR%/}" != "$DEW_INSTALL_DIR" ]; do
-        DEW_INSTALL_DIR="${DEW_INSTALL_DIR%/}"
-    done
-    mkdir -p "$(dirname "$DEW_INSTALL_DIR")"
+    normalize_install_dir
+    check_install_destination "$DEW_INSTALL_DIR"
+
+    mkdir -p -- "$(dirname -- "$DEW_INSTALL_DIR")"
     lock_dir="${DEW_INSTALL_DIR}.install-lock"
-    mkdir -m 700 "$lock_dir" || fail "Cannot start upgrade; check ${lock_dir} for an unfinished installation."
+    mkdir -m 700 -- "$lock_dir" || fail "Cannot start upgrade; check ${lock_dir} for an unfinished installation."
     transaction="$lock_dir"
+    check_install_destination "$DEW_INSTALL_DIR"
+
     raw_stage="$transaction/extract"
     stage_dir="$transaction/stage"
+    backup_dir="$transaction/backup"
+    new_manifest="$transaction/new-manifest"
+    old_manifest="$transaction/old-manifest"
+    obsolete_list="$transaction/obsolete-files"
+    unmanaged_candidates="$transaction/unmanaged-candidates"
+    case_alias_list="$transaction/case-alias-files"
+    backed_up_list="$transaction/backed-up-files"
+    installed_list="$transaction/installed-files"
+    created_dirs_list="$transaction/created-dirs"
+    mkdir -m 700 -- "$backup_dir"
+    : > "$old_manifest"
+    : > "$obsolete_list"
+    : > "$unmanaged_candidates"
+    : > "$case_alias_list"
+    : > "$backed_up_list"
+    : > "$installed_list"
+    : > "$created_dirs_list"
 
     step "Extracting Dewdrop into ${DEW_INSTALL_DIR}"
     extract_archive "$archive_path" "$raw_stage"
 
-    if [ -f "$raw_stage/dewdrop" ]; then
-        mv "$raw_stage" "$stage_dir"
+    if [ -f "$raw_stage/dewdrop" ] && [ ! -L "$raw_stage/dewdrop" ]; then
+        mv -- "$raw_stage" "$stage_dir"
     else
         nested=""
         for candidate in "$raw_stage"/*; do
-            if [ -d "$candidate" ] && [ -f "$candidate/dewdrop" ]; then
+            if [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ -f "$candidate/dewdrop" ] && [ ! -L "$candidate/dewdrop" ]; then
                 nested="$candidate"
                 break
             fi
         done
         if [ -n "$nested" ]; then
-            mv "$nested" "$stage_dir"
-            rm -rf "$raw_stage"
+            mv -- "$nested" "$stage_dir"
+            rm -rf -- "$raw_stage"
         else
-            mv "$raw_stage" "$stage_dir"
+            mv -- "$raw_stage" "$stage_dir"
         fi
     fi
 
-    [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
+    [ -f "$stage_dir/dewdrop" ] && [ ! -L "$stage_dir/dewdrop" ] \
+        || fail "Archive is missing the 'dewdrop' compiler binary."
     chmod 755 "$stage_dir/dewdrop"
     for tool in dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
-        if [ -f "$stage_dir/$tool" ]; then
+        if [ -f "$stage_dir/$tool" ] && [ ! -L "$stage_dir/$tool" ]; then
             chmod 755 "$stage_dir/$tool"
         fi
     done
 
-    verify_installation "$stage_dir"
-    if [ -e "$DEW_INSTALL_DIR" ] || [ -L "$DEW_INSTALL_DIR" ]; then
-        mv "$DEW_INSTALL_DIR" "$transaction/previous"
+    bad_entry="$(cd -- "$stage_dir" && find . ! -type f ! -type d -print | head -n 1)"
+    if [ -n "$bad_entry" ]; then
+        fail "Archive contains unsupported non-file entry: ${bad_entry#./}"
+    fi
+    nl_entry="$(cd -- "$stage_dir" && find . -name "*${NL}*" -print | head -n 1)"
+    if [ -n "$nl_entry" ]; then
+        fail "Archive contains a filename with an embedded newline."
+    fi
+    cr_entry="$(cd -- "$stage_dir" && find . -name "*${CR}*" -print | head -n 1)"
+    if [ -n "$cr_entry" ]; then
+        fail "Archive contains a filename with a carriage return."
+    fi
+    (cd -- "$stage_dir" && find . -type f -print) > "$transaction/stage-find"
+    : > "$transaction/new-manifest.unsorted"
+    while IFS= read -r raw_path; do
+        rel="${raw_path#./}"
+        validate_rel_path "$rel" "archive"
+        [ -f "$stage_dir/$rel" ] && [ ! -L "$stage_dir/$rel" ] \
+            || fail "Archive entry is not a regular file: ${rel}"
+        printf '%s\n' "$rel" >> "$transaction/new-manifest.unsorted"
+    done < "$transaction/stage-find"
+    LC_ALL=C sort -u -- "$transaction/new-manifest.unsorted" > "$new_manifest"
+    [ -s "$new_manifest" ] || fail "Archive contains no installable files."
+
+    archive_has_dew=0
+    if grep -Fx -- "dew" "$new_manifest" >/dev/null 2>&1; then
+        archive_has_dew=1
+    fi
+    archive_has_skill=0
+    if grep -Fx -- "skills/dewdrop-language/SKILL.md" "$new_manifest" >/dev/null 2>&1; then
+        archive_has_skill=1
+    fi
+
+    verify_installation "$stage_dir" "$archive_has_dew"
+
+    if [ -d "$DEW_INSTALL_DIR" ]; then
+        check_manifest_entry_valid "$DEW_INSTALL_DIR"
+    fi
+    has_old_manifest=0
+    if [ -f "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME" ] && [ ! -L "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME" ]; then
+        has_old_manifest=1
+        : > "$transaction/old-manifest.unsorted"
+        manifest_line_no=0
+        while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            manifest_line_no=$((manifest_line_no + 1))
+            raw_line="${raw_line%$CR}"
+            if [ "$manifest_line_no" = 1 ]; then
+                if [ "$raw_line" != "# dewdrop-install-manifest v1" ]; then
+                    fail "Unsupported or corrupt existing manifest header: ${raw_line}"
+                fi
+                continue
+            fi
+            case "$raw_line" in
+                ""|\#*) continue ;;
+            esac
+            validate_rel_path "$raw_line" "existing manifest"
+            printf '%s\n' "$raw_line" >> "$transaction/old-manifest.unsorted"
+        done < "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME"
+        if [ "$manifest_line_no" = 0 ]; then
+            fail "Unsupported or corrupt existing manifest header: <empty>"
+        fi
+        LC_ALL=C sort -u -- "$transaction/old-manifest.unsorted" > "$old_manifest"
+    fi
+
+    if [ -s "$old_manifest" ]; then
+        awk 'NR == FNR { keep[$0] = 1; next } !($0 in keep)' "$new_manifest" "$old_manifest" > "$obsolete_list"
+    fi
+    if [ "$has_old_manifest" = 1 ]; then
+        if [ -s "$old_manifest" ]; then
+            awk 'NR == FNR { managed[$0] = 1; next } !($0 in managed)' "$old_manifest" "$new_manifest" > "$unmanaged_candidates"
+        else
+            cp -- "$new_manifest" "$unmanaged_candidates"
+        fi
+    else
+        awk '$0 != "dewdrop"' "$new_manifest" > "$unmanaged_candidates"
+    fi
+
+    if [ -d "$DEW_INSTALL_DIR" ]; then
+        while IFS= read -r rel; do
+            check_ancestors_safe "$rel" 1
+            if [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+                fail "Refusing to overwrite symlink '${DEW_INSTALL_DIR}/${rel}'."
+            fi
+            if [ -d "$DEW_INSTALL_DIR/$rel" ]; then
+                fail "Refusing to overwrite directory '${DEW_INSTALL_DIR}/${rel}' with a file."
+            fi
+        done < "$new_manifest"
+        if [ "$has_old_manifest" = 1 ]; then
+            while IFS= read -r rel; do
+                if [ -e "$DEW_INSTALL_DIR/$rel" ] || [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+                    if is_case_alias_of_obsolete "$rel"; then
+                        printf '%s\n' "$rel" >> "$case_alias_list"
+                        continue
+                    fi
+                    fail "Refusing to overwrite unmanaged existing file '${DEW_INSTALL_DIR}/${rel}'."
+                fi
+            done < "$unmanaged_candidates"
+        else
+            while IFS= read -r rel; do
+                if [ -e "$DEW_INSTALL_DIR/$rel" ] || [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+                    fail "Refusing to overwrite unmanaged existing file '${DEW_INSTALL_DIR}/${rel}' during legacy pre-manifest upgrade (no '${DEW_MANIFEST_NAME}' to establish ownership). Move or remove colliding files or install into a fresh directory."
+                fi
+            done < "$unmanaged_candidates"
+        fi
+        while IFS= read -r rel; do
+            check_ancestors_safe "$rel" 0
+        done < "$obsolete_list"
+    fi
+
+    if [ ! -d "$DEW_INSTALL_DIR" ]; then
+        mkdir -- "$DEW_INSTALL_DIR"
+        created_install_dir=1
     fi
     swapping=1
-    mv "$stage_dir" "$DEW_INSTALL_DIR"
-    verify_installation "$DEW_INSTALL_DIR"
+
+    if [ "$has_old_manifest" = 1 ]; then
+        backup_managed_file "$DEW_MANIFEST_NAME"
+    fi
+
+    while IFS= read -r rel; do
+        if [ -f "$DEW_INSTALL_DIR/$rel" ] && [ ! -L "$DEW_INSTALL_DIR/$rel" ]; then
+            backup_managed_file "$rel"
+        fi
+    done < "$obsolete_list"
+
+    while IFS= read -r rel; do
+        if [ -e "$DEW_INSTALL_DIR/$rel" ] || [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+            fail "Refusing to overwrite unmanaged hard link '${DEW_INSTALL_DIR}/${rel}'."
+        fi
+    done < "$case_alias_list"
+
+    while IFS= read -r rel; do
+        ensure_install_parent_dirs "$rel"
+        if [ -e "$DEW_INSTALL_DIR/$rel" ] || [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+            backup_managed_file "$rel"
+        fi
+        printf '%s\n' "$rel" >> "$installed_list"
+        mv -- "$stage_dir/$rel" "$DEW_INSTALL_DIR/$rel"
+    done < "$new_manifest"
+
+    if [ -e "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME" ] || [ -L "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME" ]; then
+        fail "Unexpected existing '${DEW_MANIFEST_NAME}' in '${DEW_INSTALL_DIR}' before manifest commit."
+    fi
+    manifest_staged="$transaction/manifest-staged"
+    {
+        printf '# dewdrop-install-manifest v1\n'
+        cat -- "$new_manifest"
+    } > "$manifest_staged"
+    chmod 644 "$manifest_staged"
+    printf '%s\n' "$DEW_MANIFEST_NAME" >> "$installed_list"
+    mv -- "$manifest_staged" "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME"
+
+    verify_installation "$DEW_INSTALL_DIR" "$archive_has_dew"
     committed=1
+
+    while IFS= read -r rel; do
+        prune_empty_ancestors "$rel"
+    done < "$obsolete_list"
+
     ok "Installed Dewdrop to ${DEW_INSTALL_DIR}"
 }
 
 cleanup() {
-    rm -rf "$TMP_DIR"
-    [ -n "$transaction" ] || return 0
-    if [ "$committed" = 0 ]; then
-        if [ "$swapping" = 1 ] && [ ! -e "$stage_dir" ] && { [ -e "$DEW_INSTALL_DIR" ] || [ -L "$DEW_INSTALL_DIR" ]; }; then
-            mv "$DEW_INSTALL_DIR" "$transaction/rejected" || return 1
+    set +e
+    trap '' INT TERM
+    if [ -n "${TMP_DIR:-}" ]; then
+        rm -rf -- "$TMP_DIR"
+    fi
+    [ -n "${transaction:-}" ] || return 0
+    rollback_ok=1
+    if [ "${committed:-0}" = 0 ] && [ "${swapping:-0}" = 1 ]; then
+        if [ -f "${installed_list:-}" ]; then
+            if raw_installed="$(cat -- "$installed_list" && printf x)"; then
+                raw_installed="${raw_installed%x}"
+                while :; do
+                    case "$raw_installed" in
+                        *"$NL"*)
+                            rel="${raw_installed%%"$NL"*}"
+                            raw_installed="${raw_installed#*"$NL"}"
+                            ;;
+                        *)
+                            break
+                            ;;
+                    esac
+                    [ -n "$rel" ] || continue
+                    if [ -e "$DEW_INSTALL_DIR/$rel" ] || [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+                        rm -f -- "$DEW_INSTALL_DIR/$rel" || rollback_ok=0
+                    fi
+                done
+            else
+                rollback_ok=0
+            fi
         fi
-        if [ -e "$transaction/previous" ] || [ -L "$transaction/previous" ]; then
-            mv "$transaction/previous" "$DEW_INSTALL_DIR" || return 1
+        if [ -f "${created_dirs_list:-}" ] && [ -s "$created_dirs_list" ]; then
+            if rev_dirs="$(awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }' "$created_dirs_list")"; then
+                while [ -n "$rev_dirs" ]; do
+                    case "$rev_dirs" in
+                        *"$NL"*)
+                            rel_dir="${rev_dirs%%"$NL"*}"
+                            rev_dirs="${rev_dirs#*"$NL"}"
+                            ;;
+                        *)
+                            rel_dir="$rev_dirs"
+                            rev_dirs=""
+                            ;;
+                    esac
+                    [ -n "$rel_dir" ] || continue
+                    if [ -d "$DEW_INSTALL_DIR/$rel_dir" ] && [ ! -L "$DEW_INSTALL_DIR/$rel_dir" ]; then
+                        rmdir -- "$DEW_INSTALL_DIR/$rel_dir" 2>/dev/null || true
+                    fi
+                done
+            else
+                rollback_ok=0
+            fi
+        fi
+        if [ -f "${backed_up_list:-}" ]; then
+            if raw_backed="$(cat -- "$backed_up_list" && printf x)"; then
+                raw_backed="${raw_backed%x}"
+                while :; do
+                    case "$raw_backed" in
+                        *"$NL"*)
+                            rel="${raw_backed%%"$NL"*}"
+                            raw_backed="${raw_backed#*"$NL"}"
+                            ;;
+                        *)
+                            break
+                            ;;
+                    esac
+                    [ -n "$rel" ] || continue
+                    if [ -e "$backup_dir/$rel" ] || [ -L "$backup_dir/$rel" ]; then
+                        if [ -e "$DEW_INSTALL_DIR/$rel" ] || [ -L "$DEW_INSTALL_DIR/$rel" ]; then
+                            warn "Rollback cannot restore '${DEW_INSTALL_DIR}/${rel}': destination still exists."
+                            rollback_ok=0
+                        else
+                            mkdir -p -- "$(dirname -- "$DEW_INSTALL_DIR/$rel")" || rollback_ok=0
+                            if [ ! -e "$DEW_INSTALL_DIR/$rel" ] && [ ! -L "$DEW_INSTALL_DIR/$rel" ]; then
+                                mv -- "$backup_dir/$rel" "$DEW_INSTALL_DIR/$rel" || rollback_ok=0
+                            else
+                                rollback_ok=0
+                            fi
+                        fi
+                    fi
+                done
+            else
+                rollback_ok=0
+            fi
+        fi
+        if [ "${created_install_dir:-0}" = 1 ] && [ -d "$DEW_INSTALL_DIR" ] && [ ! -L "$DEW_INSTALL_DIR" ]; then
+            rmdir -- "$DEW_INSTALL_DIR" 2>/dev/null || true
         fi
     fi
-    rm -rf "$transaction"
+    if [ "$rollback_ok" = 1 ]; then
+        rm -rf -- "$transaction"
+    else
+        warn "Rollback encountered an error; backup files preserved in ${transaction}"
+    fi
 }
 
 verify_installation() {
+    vi_dir="$1"
+    vi_check_dew="${2:-0}"
     step "Verifying compiler installation"
     smoke_src="$TMP_DIR/smoke.dew"
     smoke_out="$TMP_DIR/smoke.wasm"
     printf 'pub fn main() -> U32 { 42 }\n' > "$smoke_src"
 
-    "$1/dewdrop" --target=wasm32-wasi "$smoke_src" > "$smoke_out" \
+    "$vi_dir/dewdrop" --target=wasm32-wasi "$smoke_src" > "$smoke_out" \
         || fail "Smoke compilation with dewdrop failed."
     [ -s "$smoke_out" ] || fail "Smoke compilation produced an empty output."
     ok "dewdrop compiled smoke test cleanly"
 
-    if [ -x "$1/dew" ]; then
-        shebang="$(head -c 2 "$1/dew" 2>/dev/null || true)"
+    if [ "$vi_check_dew" = 1 ]; then
+        [ -x "$vi_dir/dew" ] || fail "Installed 'dew' CLI binary is missing or not executable."
+        shebang="$(head -c 2 "$vi_dir/dew" 2>/dev/null || true)"
         if [ "$shebang" = "#!" ]; then
             fail "Installed 'dew' is a script instead of a compiled Dew binary."
         fi
-        "$1/dew" --help >/dev/null 2>&1 || fail "dew CLI check failed."
+        "$vi_dir/dew" --help >/dev/null 2>&1 || fail "dew CLI check failed."
         ok "dew CLI is ready"
     fi
 }
@@ -568,6 +1050,7 @@ link_language_skill() {
 
 install_agent_skills() {
     [ "$DEW_NO_SKILLS" != 1 ] || return 0
+    [ "${archive_has_skill:-0}" = 1 ] || return 0
     # Older archives have no skill. Use an absolute target even for a relative --dir.
     [ -f "$DEW_INSTALL_DIR/skills/dewdrop-language/SKILL.md" ] || return 0
     skill_source="$(CDPATH= cd "$DEW_INSTALL_DIR/skills/dewdrop-language" && pwd -P)"
@@ -611,8 +1094,12 @@ main() {
     transaction=""
     swapping=0
     committed=0
+    created_install_dir=0
     trap cleanup EXIT
     trap 'exit 1' INT TERM
+
+    normalize_install_dir
+    check_install_destination "$DEW_INSTALL_DIR"
 
     step "Detected platform: ${PLATFORM}"
 

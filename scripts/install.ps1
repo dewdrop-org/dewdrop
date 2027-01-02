@@ -24,6 +24,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ManifestName = ".dewdrop-manifest"
 
 # Ensure TLS 1.2 on Windows PowerShell 5.1.
 try {
@@ -157,6 +158,151 @@ function Add-UserPathEntry {
     }
 }
 
+function Get-ItemIfExists {
+    param([string]$LiteralPath)
+    try {
+        return Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return $null
+    } catch [System.IO.FileNotFoundException] {
+        return $null
+    } catch [System.IO.DirectoryNotFoundException] {
+        return $null
+    }
+}
+
+function Test-IsReparsePoint {
+    param([System.IO.FileSystemInfo]$Item)
+    return ($null -ne $Item) -and (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function ConvertTo-NormalizedInstallDir {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Install directory must not be empty."
+    }
+    if (-not [System.IO.Path]::IsPathRooted($Path) -and $PWD.Provider.Name -eq "FileSystem") {
+        $Path = Join-Path $PWD.ProviderPath $Path
+    }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $trimmed = $full.TrimEnd('\', '/')
+    if ([string]::IsNullOrEmpty($trimmed) -or ($root -and ($trimmed -ieq $root.TrimEnd('\', '/')))) {
+        throw "Refusing to install directly into root directory '$full'."
+    }
+    return $trimmed
+}
+
+function Test-DewRelPath {
+    param([string]$RelPath, [string]$Source)
+    if ([string]::IsNullOrEmpty($RelPath)) {
+        throw "Invalid empty path in $Source."
+    }
+    if ($RelPath.IndexOf("`n") -ge 0 -or $RelPath.IndexOf("`r") -ge 0) {
+        throw "Unsafe newline in $Source path."
+    }
+    if ($RelPath.StartsWith("#") -or $RelPath.StartsWith("/") -or $RelPath.StartsWith("\") -or $RelPath.EndsWith("/") -or $RelPath.EndsWith("\")) {
+        throw "Unsafe relative path in ${Source}: $RelPath"
+    }
+    if ($RelPath.Contains(":") -or $RelPath.Contains("\") -or $RelPath.Contains("//")) {
+        throw "Unsafe relative path in ${Source}: $RelPath"
+    }
+    foreach ($part in ($RelPath -split "/")) {
+        if ($part -eq "" -or $part -eq "." -or $part -eq ".." -or $part.EndsWith(".") -or $part.EndsWith(" ")) {
+            throw "Unsafe relative path in ${Source}: $RelPath"
+        }
+    }
+    if ($RelPath -ieq $ManifestName) {
+        throw "Reserved manifest path in ${Source}: $RelPath"
+    }
+}
+
+function Assert-ManifestEntryValid {
+    param([string]$TargetDir)
+    $manifestItem = Get-ItemIfExists (Join-Path $TargetDir $ManifestName)
+    if ($null -ne $manifestItem) {
+        if ($manifestItem.PSIsContainer -or (Test-IsReparsePoint $manifestItem)) {
+            throw "Invalid '$ManifestName' entry in '$TargetDir' (must be a regular file, not a symlink or directory)."
+        }
+    }
+}
+
+function Assert-InstallDestination {
+    param([string]$TargetDir)
+    $existing = Get-ItemIfExists $TargetDir
+    if ($null -eq $existing) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
+        throw "Install destination exists and is not a directory: '$TargetDir'."
+    }
+    try {
+        $entries = @(Get-ChildItem -LiteralPath $TargetDir -Force)
+    } catch {
+        throw "Install destination '$TargetDir' is not an accessible directory: $($_.Exception.Message)"
+    }
+    Assert-ManifestEntryValid $TargetDir
+    if ($entries.Count -gt 0) {
+        $manifestItem = Get-ItemIfExists (Join-Path $TargetDir $ManifestName)
+        $compilerItem = Get-ItemIfExists (Join-Path $TargetDir "dewdrop.exe")
+        $hasManifest = ($null -ne $manifestItem) -and (-not $manifestItem.PSIsContainer) -and (-not (Test-IsReparsePoint $manifestItem))
+        $hasLegacy = ($null -ne $compilerItem) -and (-not $compilerItem.PSIsContainer) -and (-not (Test-IsReparsePoint $compilerItem))
+        if (-not $hasManifest -and -not $hasLegacy) {
+            throw "Refusing to install into non-empty unmanaged directory '$TargetDir' (no existing Dewdrop installation found). Choose an empty or dedicated directory."
+        }
+    }
+}
+
+function Assert-AncestorsSafe {
+    param(
+        [string]$BaseDir,
+        [string]$RelPath,
+        [System.Collections.Generic.HashSet[string]]$ObsoleteSet,
+        [bool]$AllowObsolete
+    )
+    $parts = $RelPath -split "/"
+    if ($parts.Length -le 1) {
+        return $false
+    }
+    $acc = ""
+    for ($i = 0; $i -lt ($parts.Length - 1); $i++) {
+        $acc = if ($acc) { "$acc/$($parts[$i])" } else { $parts[$i] }
+        $fullAnc = Join-Path $BaseDir ($acc -replace "/", "\")
+        $ancItem = Get-ItemIfExists $fullAnc
+        if ($null -eq $ancItem) {
+            continue
+        }
+        if (Test-IsReparsePoint $ancItem) {
+            throw "Refusing to traverse symlinked directory '$fullAnc'."
+        }
+        if (-not $ancItem.PSIsContainer) {
+            if ($AllowObsolete -and $null -ne $ObsoleteSet -and $ObsoleteSet.Contains($acc)) {
+                return $true
+            }
+            throw "Refusing to overwrite non-directory '$fullAnc'."
+        }
+    }
+    return $false
+}
+
+function Remove-EmptyAncestors {
+    param([string]$BaseDir, [string]$RelPath)
+    $parts = $RelPath -split "/"
+    for ($i = $parts.Length - 2; $i -ge 0; $i--) {
+        $acc = ($parts[0..$i]) -join "\"
+        try {
+            $dirPath = Join-Path $BaseDir $acc
+            $dirItem = Get-ItemIfExists $dirPath
+            if ($null -eq $dirItem -or -not $dirItem.PSIsContainer -or (Test-IsReparsePoint $dirItem)) {
+                break
+            }
+            [System.IO.Directory]::Delete($dirPath, $false)
+        } catch {
+            break
+        }
+    }
+}
+
 function Test-CompilerInstallation([string]$Directory) {
     $smokeSrc = Join-Path $tempRoot "smoke.dew"
     $smokeOut = Join-Path $tempRoot "smoke.wasm"
@@ -190,9 +336,9 @@ function Test-CompilerInstallation([string]$Directory) {
     }
 }
 
-function Install-AgentSkills([string]$Directory) {
+function Install-AgentSkills([string]$Directory, [bool]$ShippedSkill = $false) {
     $source = Join-Path $Directory "skills/dewdrop-language"
-    if ($NoSkills -or !(Test-Path -LiteralPath (Join-Path $source "SKILL.md") -PathType Leaf)) {
+    if ($NoSkills -or -not $ShippedSkill -or !(Test-Path -LiteralPath (Join-Path $source "SKILL.md") -PathType Leaf)) {
         return
     }
     $profileDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
@@ -237,6 +383,9 @@ Write-Banner
 
 $platform = Get-DewPlatform
 Write-Step "Detected platform: $platform"
+
+$InstallDir = ConvertTo-NormalizedInstallDir $InstallDir
+Assert-InstallDestination $InstallDir
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("dewdrop-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -339,24 +488,46 @@ try {
     }
 
     Write-Step "Extracting Dewdrop into $InstallDir"
-    $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+    $InstallDir = ConvertTo-NormalizedInstallDir $InstallDir
+    Assert-InstallDestination $InstallDir
+
     $parentDir = Split-Path -Parent $InstallDir
     if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+        [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null
     }
     $transaction = "$InstallDir.install-lock"
-    New-Item -ItemType Directory -Path $transaction | Out-Null
+    try {
+        New-Item -ItemType Directory -Path $transaction | Out-Null
+    } catch {
+        throw "Cannot start upgrade; check '$transaction' for an unfinished installation."
+    }
+
     $rawStage = Join-Path $transaction "extract"
     $stageDir = Join-Path $transaction "stage"
-    $backup = Join-Path $transaction "previous"
-    $installedCandidate = $false
+    $backupDir = Join-Path $transaction "backup"
+    $createdInstallDir = $false
+    $swapping = $false
+    $committed = $false
+    $archiveHasSkill = $false
+    $backedUpFiles = New-Object 'System.Collections.Generic.List[string]'
+    $installedFiles = New-Object 'System.Collections.Generic.List[string]'
+    $createdDirs = New-Object 'System.Collections.Generic.List[string]'
+    $obsoleteFiles = New-Object 'System.Collections.Generic.List[string]'
+    $caseAliasFiles = New-Object 'System.Collections.Generic.List[string]'
+
     try {
+        Assert-InstallDestination $InstallDir
+        [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
+
         Expand-Archive -LiteralPath $archivePath -DestinationPath $rawStage
-        if (Test-Path -LiteralPath (Join-Path $rawStage "dewdrop.exe") -PathType Leaf) {
+        $rawCompiler = Get-ItemIfExists (Join-Path $rawStage "dewdrop.exe")
+        if ($null -ne $rawCompiler -and -not $rawCompiler.PSIsContainer -and -not (Test-IsReparsePoint $rawCompiler)) {
             Move-Item -LiteralPath $rawStage -Destination $stageDir
         } else {
-            $nested = Get-ChildItem -LiteralPath $rawStage -Directory | Where-Object {
-                Test-Path -LiteralPath (Join-Path $_.FullName "dewdrop.exe") -PathType Leaf
+            $nested = Get-ChildItem -LiteralPath $rawStage -Directory -Force | Where-Object {
+                if (Test-IsReparsePoint $_) { return $false }
+                $cand = Get-ItemIfExists (Join-Path $_.FullName "dewdrop.exe")
+                return ($null -ne $cand) -and (-not $cand.PSIsContainer) -and (-not (Test-IsReparsePoint $cand))
             } | Select-Object -First 1
             if ($nested) {
                 Move-Item -LiteralPath $nested.FullName -Destination $stageDir
@@ -365,27 +536,267 @@ try {
                 Move-Item -LiteralPath $rawStage -Destination $stageDir
             }
         }
+
+        $stagedCompiler = Get-ItemIfExists (Join-Path $stageDir "dewdrop.exe")
+        if ($null -eq $stagedCompiler -or $stagedCompiler.PSIsContainer -or (Test-IsReparsePoint $stagedCompiler)) {
+            throw "Archive is missing the 'dewdrop.exe' compiler binary."
+        }
+
+        $stagePrefix = ([System.IO.Path]::GetFullPath($stageDir)).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $newFileList = New-Object 'System.Collections.Generic.List[string]'
+        $newFileSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+        $newExactSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
+        foreach ($entry in @(Get-ChildItem -LiteralPath $stageDir -Recurse -Force)) {
+            if (Test-IsReparsePoint $entry) {
+                throw "Archive contains unsupported symlink or reparse point: $($entry.FullName)"
+            }
+            if ($entry.PSIsContainer) {
+                continue
+            }
+            $fullEntry = [System.IO.Path]::GetFullPath($entry.FullName)
+            if (-not $fullEntry.StartsWith($stagePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Staged entry escapes staging directory: $fullEntry"
+            }
+            $rel = $fullEntry.Substring($stagePrefix.Length).Replace('\', '/')
+            Test-DewRelPath $rel "archive"
+            if ($newFileSet.Add($rel)) {
+                $null = $newExactSet.Add($rel)
+                $newFileList.Add($rel)
+            }
+        }
+        $newFiles = @($newFileList | Sort-Object)
+        if ($newFiles.Count -eq 0) {
+            throw "Archive contains no installable files."
+        }
+
+        $archiveHasSkill = $newFileSet.Contains("skills/dewdrop-language/SKILL.md")
         Test-CompilerInstallation $stageDir
-        if (Test-Path -LiteralPath $InstallDir) {
-            Move-Item -LiteralPath $InstallDir -Destination $backup
+
+        $installPrefix = ([System.IO.Path]::GetFullPath($InstallDir)).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $hasOldManifest = $false
+        $oldFiles = New-Object 'System.Collections.Generic.List[string]'
+        $oldExactSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
+        $manifestPath = Join-Path $InstallDir $ManifestName
+        if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+            Assert-ManifestEntryValid $InstallDir
+            $manifestItem = Get-ItemIfExists $manifestPath
+        } else {
+            $manifestItem = $null
         }
-        Move-Item -LiteralPath $stageDir -Destination $InstallDir
-        $installedCandidate = $true
+        if ($null -ne $manifestItem -and -not $manifestItem.PSIsContainer -and -not (Test-IsReparsePoint $manifestItem)) {
+            $hasOldManifest = $true
+            $manifestRawLines = [System.IO.File]::ReadAllLines($manifestPath, [System.Text.Encoding]::UTF8)
+            if ($manifestRawLines.Length -eq 0 -or $manifestRawLines[0].TrimEnd("`r") -cne "# dewdrop-install-manifest v1") {
+                $badHeader = if ($manifestRawLines.Length -gt 0) { $manifestRawLines[0].TrimEnd("`r") } else { "<empty>" }
+                throw "Unsupported or corrupt existing manifest header: $badHeader"
+            }
+            for ($li = 1; $li -lt $manifestRawLines.Length; $li++) {
+                $line = $manifestRawLines[$li].TrimEnd("`r")
+                if ([string]::IsNullOrEmpty($line) -or $line.StartsWith("#")) {
+                    continue
+                }
+                Test-DewRelPath $line "existing manifest"
+                $fullManifestTarget = [System.IO.Path]::GetFullPath((Join-Path $InstallDir ($line -replace "/", "\")))
+                if (-not $fullManifestTarget.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Existing manifest entry escapes install directory: $line"
+                }
+                if ($oldExactSet.Add($line)) {
+                    $oldFiles.Add($line)
+                }
+            }
+        }
+
+        $obsoleteSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($rel in $oldFiles) {
+            if (-not $newExactSet.Contains($rel)) {
+                $null = $obsoleteSet.Add($rel)
+                $obsoleteFiles.Add($rel)
+            }
+        }
+
+        if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+            foreach ($rel in $newFiles) {
+                $ancestorIsObsoleteFile = Assert-AncestorsSafe -BaseDir $InstallDir -RelPath $rel -ObsoleteSet $obsoleteSet -AllowObsolete $true
+                if ($ancestorIsObsoleteFile) {
+                    continue
+                }
+                $targetPath = Join-Path $InstallDir ($rel -replace "/", "\")
+                $targetItem = Get-ItemIfExists $targetPath
+                if ($null -ne $targetItem) {
+                    if (Test-IsReparsePoint $targetItem) {
+                        throw "Refusing to overwrite symlink '$targetPath'."
+                    }
+                    if ($targetItem.PSIsContainer) {
+                        throw "Refusing to overwrite directory '$targetPath' with a file."
+                    }
+                    if ($hasOldManifest) {
+                        if (-not $oldExactSet.Contains($rel)) {
+                            if ($obsoleteSet.Contains($rel)) {
+                                $caseAliasFiles.Add($rel)
+                            } else {
+                                throw "Refusing to overwrite unmanaged existing file '$targetPath'."
+                            }
+                        }
+                    } elseif ($rel -cne "dewdrop.exe") {
+                        throw "Refusing to overwrite unmanaged existing file '$targetPath' during legacy pre-manifest upgrade (no '$ManifestName' to establish ownership). Move or remove colliding files or install into a fresh directory."
+                    }
+                }
+            }
+            foreach ($rel in $obsoleteFiles) {
+                $null = Assert-AncestorsSafe -BaseDir $InstallDir -RelPath $rel -ObsoleteSet $obsoleteSet -AllowObsolete $false
+            }
+        }
+
+        if (-not (Test-Path -LiteralPath $InstallDir)) {
+            [System.IO.Directory]::CreateDirectory($InstallDir) | Out-Null
+            $createdInstallDir = $true
+        }
+        $swapping = $true
+
+        if ($hasOldManifest) {
+            $bakManifest = Join-Path $backupDir $ManifestName
+            $backedUpFiles.Add($ManifestName)
+            Move-Item -LiteralPath $manifestPath -Destination $bakManifest -Force
+        }
+
+        foreach ($rel in $obsoleteFiles) {
+            $relWin = $rel -replace "/", "\"
+            $srcPath = Join-Path $InstallDir $relWin
+            $srcItem = Get-ItemIfExists $srcPath
+            if ($null -ne $srcItem -and -not $srcItem.PSIsContainer -and -not (Test-IsReparsePoint $srcItem)) {
+                $bakPath = Join-Path $backupDir $relWin
+                $bakParent = Split-Path -Parent $bakPath
+                if ($bakParent -and -not (Test-Path -LiteralPath $bakParent)) {
+                    [System.IO.Directory]::CreateDirectory($bakParent) | Out-Null
+                }
+                $backedUpFiles.Add($rel)
+                Move-Item -LiteralPath $srcPath -Destination $bakPath -Force
+            }
+        }
+
+        foreach ($rel in $caseAliasFiles) {
+            $aliasPath = Join-Path $InstallDir ($rel -replace "/", "\")
+            if ($null -ne (Get-ItemIfExists $aliasPath)) {
+                throw "Refusing to overwrite unmanaged hard link or existing file '$aliasPath'."
+            }
+        }
+
+        foreach ($rel in $newFiles) {
+            $parts = $rel -split "/"
+            if ($parts.Length -gt 1) {
+                $acc = ""
+                for ($i = 0; $i -lt ($parts.Length - 1); $i++) {
+                    $acc = if ($acc) { "$acc/$($parts[$i])" } else { $parts[$i] }
+                    $dirPath = Join-Path $InstallDir ($acc -replace "/", "\")
+                    if (-not (Test-Path -LiteralPath $dirPath -PathType Container)) {
+                        $createdDirs.Add($acc)
+                        [System.IO.Directory]::CreateDirectory($dirPath) | Out-Null
+                    }
+                }
+            }
+            $relWin = $rel -replace "/", "\"
+            $dstPath = Join-Path $InstallDir $relWin
+            $dstItem = Get-ItemIfExists $dstPath
+            if ($null -ne $dstItem) {
+                $bakPath = Join-Path $backupDir $relWin
+                $bakParent = Split-Path -Parent $bakPath
+                if ($bakParent -and -not (Test-Path -LiteralPath $bakParent)) {
+                    [System.IO.Directory]::CreateDirectory($bakParent) | Out-Null
+                }
+                $backedUpFiles.Add($rel)
+                Move-Item -LiteralPath $dstPath -Destination $bakPath -Force
+            }
+            $installedFiles.Add($rel)
+            Move-Item -LiteralPath (Join-Path $stageDir $relWin) -Destination $dstPath -Force
+        }
+
+        if ($null -ne (Get-ItemIfExists $manifestPath)) {
+            throw "Unexpected existing '$ManifestName' in '$InstallDir' before manifest commit."
+        }
+        $manifestStaged = Join-Path $transaction "manifest-staged"
+        $manifestLines = @("# dewdrop-install-manifest v1") + $newFiles
+        [System.IO.File]::WriteAllLines($manifestStaged, [string[]]$manifestLines, (New-Object System.Text.UTF8Encoding($false)))
+        $installedFiles.Add($ManifestName)
+        Move-Item -LiteralPath $manifestStaged -Destination $manifestPath -Force
+
         Test-CompilerInstallation $InstallDir
-    } catch {
-        if ($installedCandidate) {
-            Move-Item -LiteralPath $InstallDir -Destination $stageDir
+        $committed = $true
+
+        foreach ($rel in $obsoleteFiles) {
+            Remove-EmptyAncestors $InstallDir $rel
         }
-        if (Test-Path -LiteralPath $backup) {
-            Move-Item -LiteralPath $backup -Destination $InstallDir
+    } finally {
+        $rollbackOk = $true
+        if ($swapping -and -not $committed) {
+            foreach ($rel in $installedFiles) {
+                $relWin = $rel -replace "/", "\"
+                try {
+                    $instPath = Join-Path $InstallDir $relWin
+                    $instItem = Get-ItemIfExists $instPath
+                    if ($null -ne $instItem -and -not $instItem.PSIsContainer) {
+                        Remove-Item -LiteralPath $instPath -Force
+                    }
+                } catch {
+                    $rollbackOk = $false
+                }
+            }
+            for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
+                try {
+                    $dirPath = Join-Path $InstallDir ($createdDirs[$i] -replace "/", "\")
+                    $dirItem = Get-ItemIfExists $dirPath
+                    if ($null -ne $dirItem -and $dirItem.PSIsContainer -and -not (Test-IsReparsePoint $dirItem)) {
+                        [System.IO.Directory]::Delete($dirPath, $false)
+                    }
+                } catch {
+                }
+            }
+            foreach ($rel in $backedUpFiles) {
+                $relWin = $rel -replace "/", "\"
+                try {
+                    $bakPath = Join-Path $backupDir $relWin
+                    $dstPath = Join-Path $InstallDir $relWin
+                    if (Test-Path -LiteralPath $bakPath) {
+                        $existingDst = Get-ItemIfExists $dstPath
+                        if ($null -ne $existingDst) {
+                            Write-Warn "Rollback cannot restore '$dstPath': destination still exists."
+                            $rollbackOk = $false
+                        } else {
+                            $dstParent = Split-Path -Parent $dstPath
+                            if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {
+                                [System.IO.Directory]::CreateDirectory($dstParent) | Out-Null
+                            }
+                            Move-Item -LiteralPath $bakPath -Destination $dstPath -Force
+                        }
+                    }
+                } catch {
+                    $rollbackOk = $false
+                }
+            }
+            if ($createdInstallDir) {
+                try {
+                    $rootItem = Get-ItemIfExists $InstallDir
+                    if ($null -ne $rootItem -and $rootItem.PSIsContainer -and -not (Test-IsReparsePoint $rootItem)) {
+                        [System.IO.Directory]::Delete($InstallDir, $false)
+                    }
+                } catch {
+                }
+            }
         }
-        Remove-Item -LiteralPath $transaction -Recurse -Force
-        throw
+        if ($rollbackOk) {
+            try {
+                if (Test-Path -LiteralPath $transaction) {
+                    Remove-Item -LiteralPath $transaction -Recurse -Force
+                }
+            } catch {
+                Write-Warn "Could not remove install lock directory '$transaction': $($_.Exception.Message)"
+            }
+        } else {
+            Write-Warn "Rollback encountered an error; backup files preserved in $transaction"
+        }
     }
-    Remove-Item -LiteralPath $transaction -Recurse -Force
     Write-Ok "Installed and verified Dewdrop at $InstallDir"
 
-    Install-AgentSkills $InstallDir
+    Install-AgentSkills -Directory $InstallDir -ShippedSkill $archiveHasSkill
     Add-UserPathEntry -Directory $InstallDir
 
     $missingTools = @()
