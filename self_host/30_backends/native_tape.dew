@@ -5397,12 +5397,337 @@ fn native_loop_ro_op(tape: &InstructionTape, row_in: U32, module: Words) -> Bool
 }
 
 
+local fn native_rt_per_handle_resize_svc(svc: U32) -> Bool {
+    returns(r => r || !r)
+    svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 ||
+        svc == SVC_ARRAY_PUSH_WORDS || svc == SVC_ARRAY_SET_WORDS ||
+        svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_RESERVE
+}
+
+
+local fn native_unwrap_handle(tape: &InstructionTape, h_in: U32) -> U32 {
+    let end = tape.len();
+    var ph = native_tape_unalias(tape, h_in);
+    var steps = 0u32;
+    while steps < 2u32 && ph >= TAPE_FIRST_NODE && ph < end {
+        invariant steps <= 2u32
+        decreases 2u32 - steps
+        if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL {
+            let svc = (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_BORROW || svc == SVC_VIEW_OPEN {
+                let a0 = (&tape.items[ph]).prop_2;
+                if a0 >= TAPE_FIRST_NODE && a0 < ph {
+                    ph = native_tape_unalias(tape, (&tape.items[a0]).prop_1);
+                    steps = steps + 1u32;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    ph
+}
+
+
+local fn native_handles_disjoint(tape: &InstructionTape, module: Words, handle: U32, ph: U32) -> Bool {
+    let end = tape.len();
+    if ph == handle || handle < TAPE_FIRST_NODE || handle >= end || ph < TAPE_FIRST_NODE || ph >= end {
+        return false;
+    }
+    prove handle < end && ph < end;
+    let h_op = (&tape.items[handle]).kind.raw();
+    let h_svc = (&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK;
+    let h_local = h_op == OP_OBJECT_ALLOC ||
+        (h_op == OP_RUNTIME_CALL && (h_svc == SVC_ARRAY_NEW || h_svc == SVC_ARRAY_NEW_U8));
+    let h_direct_param = h_op == OP_PARAM;
+    let h_param = h_direct_param || native_param_derived_handle_it(tape, handle);
+    let p_op = (&tape.items[ph]).kind.raw();
+    let p_svc = (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK;
+    let p_local = p_op == OP_OBJECT_ALLOC ||
+        (p_op == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
+    let p_direct_param = p_op == OP_PARAM;
+    let p_param = p_direct_param || native_param_derived_handle_it(tape, ph);
+    if (h_local && (p_local || p_direct_param || (p_param && ph < handle))) ||
+        (p_local && (h_direct_param || (h_param && handle < ph))) {
+        return true;
+    }
+    let distinct_params = (tape.flags.raw() & TAPE_FLAG_DISTINCT_REF_PARAMS) != 0u32;
+    if h_param && p_param && distinct_params && h_direct_param && p_direct_param { return true; }
+    let h_ty = (&tape.items[handle]).item_type.raw();
+    let p_ty = (&tape.items[ph]).item_type.raw();
+    let rh = repr_type(module, h_ty);
+    let rp = repr_type(module, p_ty);
+    if element_reference(h_ty) {
+        if h_param && p_param && (owned_array(rp) || array_view(rp)) {
+            let elem_p = array_element_in(module, rp);
+            return !array_elem_is_aggregate(module, elem_p) &&
+                !array_elem_is_aggregate(module, h_ty - TY_REF_BASE) &&
+                repr_type(module, elem_p) != repr_type(module, h_ty - TY_REF_BASE);
+        }
+        return false;
+    }
+    if (owned_array(rh) || array_view(rh)) && (owned_array(rp) || array_view(rp)) {
+        let elem_h = array_element_in(module, rh);
+        let elem_p = array_element_in(module, rp);
+        return repr_type(module, elem_h) != repr_type(module, elem_p);
+    }
+    false
+}
+
+
+// Returns true if `handle` never escapes anywhere in the function (zero calls, stores,
+// borrows, rebrands, edge-moves, selects, returns, or indirect/native-effect uses;
+// only direct `arg0` array/view ops or packed memory ops). Independent of `prop_3`
+// so `--debug-info=full` cannot alter codegen.
+local fn native_handle_non_escaping(tape: &InstructionTape, handle: U32) -> Bool {
+    returns(ok => ok || !ok)
+    let end = tape.len();
+    let entry = tape.params_end.raw();
+    if handle < TAPE_FIRST_NODE || handle >= end || entry < TAPE_FIRST_NODE || entry >= end {
+        return false;
+    }
+    prove handle < end && entry < end;
+    let esc_low_mask = (1u64 << u32_pair(OP_CALL, 0u32)) |
+        (1u64 << u32_pair(OP_U32_LOW, 0u32)) |
+        (1u64 << u32_pair(OP_U32_HIGH, 0u32)) |
+        (1u64 << u32_pair(OP_U32_PAIR, 0u32)) |
+        (1u64 << u32_pair(OP_OBJECT_STORE, 0u32)) |
+        (1u64 << u32_pair(OP_OBJECT_REPLACE, 0u32)) |
+        (1u64 << u32_pair(OP_OBJECT_COPY, 0u32)) |
+        (1u64 << u32_pair(OP_RETURN, 0u32)) |
+        (1u64 << u32_pair(OP_SELECT, 0u32)) |
+        (1u64 << u32_pair(OP_RUNTIME_CALL, 0u32)) |
+        (1u64 << u32_pair(OP_EDGE_MOVE, 0u32)) |
+        (1u64 << u32_pair(OP_BLACK_BOX, 0u32)) |
+        (1u64 << u32_pair(OP_OBJECT_REGION, 0u32)) |
+        (1u64 << u32_pair(OP_OBJECT_SLICE, 0u32)) |
+        (1u64 << u32_pair(OP_DEFERRED_LOAD, 0u32)) |
+        (1u64 << u32_pair(OP_DEFERRED_SLICE, 0u32)) |
+        (1u64 << u32_pair(OP_PATTERN_SLOT, 0u32));
+    var batch = entry;
+    while batch < end {
+        var mask = tape.item_mask(NodeId::NodeId(batch), esc_low_mask, 1u64, OP_PACKED_MEM_FIRST);
+        var row = batch;
+        while mask != 0u32 && row < end {
+            if (mask & 1u32) != 0u32 {
+                let op = (&tape.items[row]).kind.raw();
+                if op == OP_RUNTIME_CALL {
+                    let svc = (&tape.items[row]).prop_1 & RUNTIME_SVC_MASK;
+                    let safe_arg0 = svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+                        svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+                        svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                        svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                        svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 ||
+                        svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                        svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                        svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 ||
+                        svc == SVC_ARRAY_SLOT || svc == SVC_VIEW_SLOT ||
+                        svc == SVC_ARRAY_TRUNCATE || svc == SVC_ARRAY_RESERVE;
+                    var al = (&tape.items[row]).prop_2;
+                    if safe_arg0 && al >= TAPE_FIRST_NODE && al < row {
+                        al = (&tape.items[al]).prop_2;
+                    }
+                    var asteps = 0u32;
+                    while al >= TAPE_FIRST_NODE && al < row && asteps < 16u32 {
+                        invariant asteps <= 16u32
+                        decreases 16u32 - asteps
+                        if native_tape_unalias(tape, (&tape.items[al]).prop_1) == handle { return false; }
+                        al = (&tape.items[al]).prop_2;
+                        asteps = asteps + 1u32;
+                    }
+                    if al != 0u32 { return false; }
+                } else if packed_mem_op(op) {
+                    var al = (&tape.items[row]).prop_2;
+                    if al >= TAPE_FIRST_NODE && al < row { al = (&tape.items[al]).prop_2; }
+                    var asteps = 0u32;
+                    while al >= TAPE_FIRST_NODE && al < row && asteps < 8u32 {
+                        invariant asteps <= 8u32
+                        decreases 8u32 - asteps
+                        if native_tape_unalias(tape, (&tape.items[al]).prop_1) == handle { return false; }
+                        al = (&tape.items[al]).prop_2;
+                        asteps = asteps + 1u32;
+                    }
+                    if al != 0u32 { return false; }
+                } else if op == OP_CALL || native_effect_arg_link_op(op) {
+                    if op != OP_CALL && native_tape_unalias(tape, (&tape.items[row]).prop_1) == handle { return false; }
+                    var al = (&tape.items[row]).prop_2;
+                    var asteps = 0u32;
+                    while al >= TAPE_FIRST_NODE && al < row && asteps < 32u32 {
+                        invariant asteps <= 32u32
+                        decreases 32u32 - asteps
+                        if native_tape_unalias(tape, (&tape.items[al]).prop_1) == handle { return false; }
+                        al = (&tape.items[al]).prop_2;
+                        asteps = asteps + 1u32;
+                    }
+                    if al != 0u32 { return false; }
+                } else if op == OP_OBJECT_STORE || op == OP_MEM_STORE {
+                    if native_tape_unalias(tape, (&tape.items[row]).prop_2) == handle { return false; }
+                } else if op == OP_EDGE_MOVE || op == OP_RETURN || op == OP_REBRAND ||
+                    op == OP_BLACK_BOX || op == OP_U32_LOW || op == OP_U32_HIGH ||
+                    op == OP_OBJECT_REGION || op == OP_DEFERRED_LOAD || op == OP_PATTERN_SLOT {
+                    if native_tape_unalias(tape, (&tape.items[row]).prop_1) == handle { return false; }
+                } else if op == OP_SELECT || op == OP_U32_PAIR || op == OP_OBJECT_REPLACE ||
+                    op == OP_OBJECT_COPY || op == OP_OBJECT_SLICE || op == OP_DEFERRED_SLICE ||
+                    op >= OP_NATIVE_EFFECT_FIRST {
+                    if native_tape_unalias(tape, (&tape.items[row]).prop_1) == handle ||
+                        native_tape_unalias(tape, (&tape.items[row]).prop_2) == handle {
+                        return false;
+                    }
+                }
+            }
+            mask = mask >> 1;
+            row = row + 1u32;
+        }
+        batch = batch + 32u32;
+    }
+    true
+}
+
+
+// Verifies that `handle` never escapes, and if `handle` is an `OP_PARAM`, that every
+// other `OP_PARAM` in the function is scalar, provably disjoint from `handle`, or a
+// non-escaping array/view (so no locally allocated `OP_OBJECT_ALLOC` can hold an alias).
+local fn native_all_alias_params_non_escaping(tape: &InstructionTape, module: Words, handle: U32) -> Bool {
+    returns(r => r || !r)
+    let end = tape.len();
+    let pend = tape.params_end.raw();
+    if handle < TAPE_FIRST_NODE || handle >= end || pend > end { return false; }
+    prove handle < end && pend <= end;
+    if !native_handle_non_escaping(tape, handle) { return false; }
+    if (&tape.items[handle]).kind.raw() != OP_PARAM { return true; }
+    if pend < TAPE_FIRST_NODE { return true; }
+    var p = TAPE_FIRST_NODE;
+    while p < pend {
+        invariant p <= pend
+        decreases pend - p
+        if p != handle && (&tape.items[p]).kind.raw() == OP_PARAM {
+            let rp = repr_type(module, (&tape.items[p]).item_type.raw());
+            if !(integer_type(rp) || float_type(rp) || vector_type(rp) || rp == TY_BOOL) {
+                if array_view(rp) || owned_array(rp) {
+                    if !native_handles_disjoint(tape, module, handle, p) &&
+                        !native_handle_non_escaping(tape, p) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        p = p + 1u32;
+    }
+    true
+}
+
+
+// Extends `native_handles_disjoint` for handles loaded from a local `OP_OBJECT_ALLOC`
+// struct field (`OP_OBJECT_LOAD`) against a non-escaping `OP_PARAM` or fresh local array:
+// since no handle aliasing the non-escaping array ever escapes into any object or call,
+// no field of a locally allocated struct can hold an alias.
+local fn native_handles_disjoint_ext(tape: &InstructionTape, module: Words, handle: U32, ph: U32) -> Bool {
+    returns(r => r || !r)
+    if native_handles_disjoint(tape, module, handle, ph) { return true; }
+    let end = tape.len();
+    if handle < TAPE_FIRST_NODE || handle >= end || ph < TAPE_FIRST_NODE || ph >= end { return false; }
+    prove handle < end && ph < end;
+    let hop = (&tape.items[handle]).kind.raw();
+    let pop = (&tape.items[ph]).kind.raw();
+    if pop == OP_OBJECT_LOAD {
+        let pbase = native_tape_unalias(tape, (&tape.items[ph]).prop_1);
+        if pbase >= TAPE_FIRST_NODE && pbase < end && (&tape.items[pbase]).kind.raw() == OP_OBJECT_ALLOC &&
+            pbase != handle {
+            let hsvc = (&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK;
+            if hop == OP_PARAM || (hop == OP_RUNTIME_CALL && (hsvc == SVC_ARRAY_NEW || hsvc == SVC_ARRAY_NEW_U8)) {
+                return native_all_alias_params_non_escaping(tape, module, handle);
+            }
+        }
+    }
+    if hop == OP_OBJECT_LOAD {
+        let hbase = native_tape_unalias(tape, (&tape.items[handle]).prop_1);
+        if hbase >= TAPE_FIRST_NODE && hbase < end && (&tape.items[hbase]).kind.raw() == OP_OBJECT_ALLOC &&
+            hbase != ph {
+            let psvc = (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK;
+            if pop == OP_PARAM || (pop == OP_RUNTIME_CALL && (psvc == SVC_ARRAY_NEW || psvc == SVC_ARRAY_NEW_U8)) {
+                return native_all_alias_params_non_escaping(tape, module, ph);
+            }
+        }
+    }
+    false
+}
+
+
+// Extends `native_call_disjoint_from_handle_it` to prove disjointness when a pure Dew
+// call passes a local `OP_OBJECT_ALLOC` (or `&local_struct` via `SVC_ARRAY_REF`) and
+// `handle` is a non-escaping parameter or fresh local array/view.
+local fn native_call_disjoint_ext(tape: &InstructionTape, module: Words, id: U32, handle: U32) -> Bool {
+    if native_call_disjoint_from_handle_it(tape, module, id, handle) { return true; }
+    let end = tape.len();
+    if id < TAPE_FIRST_NODE || id >= end || handle < TAPE_FIRST_NODE || handle >= end { return false; }
+    prove id < end && handle < end;
+    if (&tape.items[id]).kind.raw() != OP_CALL || (&tape.items[id]).prop_5 >= U32_SIGN_BIT { return false; }
+    let callee = (&tape.items[id]).prop_1;
+    if module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN { return false; }
+    let h_op = (&tape.items[handle]).kind.raw();
+    let h_svc = (&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK;
+    let h_ty = (&tape.items[handle]).item_type.raw();
+    let rh = repr_type(module, h_ty);
+    let h_ok = (h_op == OP_PARAM && (array_view(rh) || owned_array(rh))) ||
+        (h_op == OP_RUNTIME_CALL && (h_svc == SVC_ARRAY_NEW || h_svc == SVC_ARRAY_NEW_U8));
+    if !h_ok { return false; }
+    var used_local_obj = false;
+    var arg = (&tape.items[id]).prop_2;
+    var steps = 0u32;
+    while arg >= TAPE_FIRST_NODE && arg < end && steps < 32u32 {
+        invariant steps <= 32u32
+        decreases 32u32 - steps
+        let raw_a = native_tape_unalias(tape, (&tape.items[arg]).prop_1);
+        if raw_a < TAPE_FIRST_NODE || raw_a >= end { return false; }
+        let aty = (&tape.items[raw_a]).item_type.raw();
+        let raty = repr_type(module, aty);
+        if integer_type(raty) || float_type(raty) || vector_type(raty) || raty == TY_BOOL {
+            arg = (&tape.items[arg]).prop_2;
+            steps = steps + 1u32;
+            continue;
+        }
+        var obj = raw_a;
+        if (&tape.items[obj]).kind.raw() == OP_REBRAND {
+            obj = native_tape_unalias(tape, (&tape.items[obj]).prop_1);
+        }
+        if obj >= TAPE_FIRST_NODE && obj < end && (&tape.items[obj]).kind.raw() == OP_RUNTIME_CALL &&
+            ((&tape.items[obj]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_REF {
+            let ra0 = (&tape.items[obj]).prop_2;
+            if ra0 >= TAPE_FIRST_NODE && ra0 < obj {
+                obj = native_tape_unalias(tape, (&tape.items[ra0]).prop_1);
+            }
+        }
+        if obj >= TAPE_FIRST_NODE && obj < end && (&tape.items[obj]).kind.raw() == OP_REBRAND {
+            obj = native_tape_unalias(tape, (&tape.items[obj]).prop_1);
+        }
+        if obj >= TAPE_FIRST_NODE && obj < end && (&tape.items[obj]).kind.raw() == OP_OBJECT_ALLOC && obj != handle {
+            used_local_obj = true;
+        } else if (array_reference(raty) || owned_array(raty)) && !nominal_ref(raty) {
+            let ph = native_unwrap_handle(tape, raw_a);
+            if !native_handles_disjoint(tape, module, handle, ph) { return false; }
+        } else {
+            return false;
+        }
+        arg = (&tape.items[arg]).prop_2;
+        steps = steps + 1u32;
+    }
+    if arg != 0u32 { return false; }
+    !used_local_obj || native_all_alias_params_non_escaping(tape, module, handle)
+}
+
+
 fn native_loop_handle_ro(tape: &InstructionTape, module: Words, mut_rows: Words, header_in: U32, backedge: U32, handle: U32) -> Bool {
     let v3_bit = header_in & U32_SIGN_BIT;
     let header = header_in & U32_LOW31_MASK;
     prove header <= U32_LOW31_MASK;
-    let h_local = (&tape.items[handle]).kind.raw() == OP_OBJECT_ALLOC || ((&tape.items[handle]).kind.raw() == OP_RUNTIME_CALL && ((&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW);
-    let h_direct_param = (&tape.items[handle]).kind.raw() == OP_PARAM;
+    let h_op = (&tape.items[handle]).kind.raw();
+    let h_svc = (&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK;
+    let h_local = h_op == OP_OBJECT_ALLOC ||
+        (h_op == OP_RUNTIME_CALL && (h_svc == SVC_ARRAY_NEW || h_svc == SVC_ARRAY_NEW_U8));
+    let h_direct_param = h_op == OP_PARAM;
     let h_param = h_direct_param || native_param_derived_handle_it(tape, handle);
     if !h_local && !h_param { return false; }
     var mi = native_lower_bound_u32(mut_rows, header);
@@ -5410,47 +5735,16 @@ fn native_loop_handle_ro(tape: &InstructionTape, module: Words, mut_rows: Words,
         let scan = mut_rows[mi];
         if scan > backedge { break; }
         if !native_loop_ro_op(tape, scan | v3_bit, module) {
-            if !native_call_disjoint_from_handle_it(tape, module, scan, handle) {
+            if !native_call_disjoint_ext(tape, module, scan, handle) {
                 if (&tape.items[scan]).kind.raw() != OP_RUNTIME_CALL { return false; }
                 let svc = (&tape.items[scan]).prop_1 & RUNTIME_SVC_MASK;
                 if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
                     mi = mi + 1;
                     continue;
                 }
-                if svc != 11 && svc != 15 && svc != 25 && svc != 26 { return false; }
-                var ph = native_tape_unalias(tape, (&tape.items[(&tape.items[scan]).prop_2]).prop_1);
-                if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && ((&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
-                    ph = native_tape_unalias(tape, (&tape.items[(&tape.items[ph]).prop_2]).prop_1);
-                }
-                if ph == handle { return false; }
-                let p_svc = (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK;
-                let p_local = (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8);
-                let p_direct_param = (&tape.items[ph]).kind.raw() == OP_PARAM;
-                let p_param = p_direct_param || native_param_derived_handle_it(tape, ph);
-                let distinct_params = (tape.flags.raw() & TAPE_FLAG_DISTINCT_REF_PARAMS) != 0;
-                let h_ty = (&tape.items[handle]).item_type.raw();
-                let p_ty = (&tape.items[ph]).item_type.raw();
-                let rh = repr_type(module, h_ty);
-                let rp = repr_type(module, p_ty);
-                let diff_param_ty = if element_reference(h_ty) {
-                    if h_param && p_param && (owned_array(rp) || array_view(rp)) {
-                        let elem_p = array_element_in(module, rp);
-                        !array_elem_is_aggregate(module, elem_p) &&
-                            !array_elem_is_aggregate(module, h_ty - TY_REF_BASE) &&
-                            repr_type(module, elem_p) != repr_type(module, h_ty - TY_REF_BASE)
-                    } else { false }
-                } else if h_param && p_param {
-                    if distinct_params && h_direct_param && p_direct_param { true }
-                    else if (owned_array(rh) || array_view(rh)) && (owned_array(rp) || array_view(rp)) {
-                        let elem_h = array_element_in(module, rh);
-                        let elem_p = array_element_in(module, rp);
-                        repr_type(module, elem_h) != repr_type(module, elem_p)
-                    } else { false }
-                } else { false };
-                // A distinct SSA value may still select this array. Only a fresh
-                // allocation and a different fresh allocation or parameter (or two
-                // parameters with distinct array element types) are disjoint.
-                if !((h_local && (p_local || p_param)) || (h_param && p_local) || diff_param_ty) { return false; }
+                if !native_rt_per_handle_resize_svc(svc) { return false; }
+                let ph = native_unwrap_handle(tape, (&tape.items[(&tape.items[scan]).prop_2]).prop_1);
+                if !native_handles_disjoint_ext(tape, module, handle, ph) { return false; }
             }
         }
         mi = mi + 1;
@@ -5500,7 +5794,7 @@ fn native_self_rec_ro_param(tape: &InstructionTape, module: Words, fn_row: U32, 
                     idx = idx + 1;
                 }
                 if !matched_self { return false; }
-            } else if !native_loop_ro_op(tape, scan, module) && !native_call_disjoint_from_handle_it(tape, module, scan, handle) {
+            } else if !native_loop_ro_op(tape, scan, module) && !native_call_disjoint_ext(tape, module, scan, handle) {
                 return false;
             }
         } else if op == OP_RUNTIME_CALL {
@@ -5659,34 +5953,17 @@ fn native_set_proven_inbounds(tape: &InstructionTape, start: U32, scan: U32, ph:
 fn native_gap_handle_first_set_resize(tape: &InstructionTape, module: Words, set_rows: Words, start: U32, stop: U32, handle: U32) -> U32 {
     if set_rows.length == 0 { return stop; }
     prove set_rows.length > 0u32;
-    let h_ty = (&tape.items[handle]).item_type.raw();
-    let h_param = (&tape.items[handle]).kind.raw() == OP_PARAM;
-    let h_svc = if (&tape.items[handle]).kind.raw() == OP_RUNTIME_CALL { (&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK } else { 0u32 };
-    let h_local = (&tape.items[handle]).kind.raw() == OP_OBJECT_ALLOC ||
-        ((&tape.items[handle]).kind.raw() == OP_RUNTIME_CALL && (h_svc == SVC_ARRAY_NEW || h_svc == SVC_ARRAY_NEW_U8));
-    let distinct_params = h_param && (tape.flags.raw() & TAPE_FLAG_DISTINCT_REF_PARAMS) != 0;
     var si = native_lower_bound_u32(set_rows, start);
     while si < set_rows.length {
         let scan = set_rows[si];
         if scan >= stop { break; }
         let svc = (&tape.items[scan]).prop_1 & RUNTIME_SVC_MASK;
-        var ph = native_tape_unalias(tape, (&tape.items[(&tape.items[scan]).prop_2]).prop_1);
-        if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && ((&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
-            ph = native_tape_unalias(tape, (&tape.items[(&tape.items[ph]).prop_2]).prop_1);
-        }
+        let ph = native_unwrap_handle(tape, (&tape.items[(&tape.items[scan]).prop_2]).prop_1);
         let wide_bit = if svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64 { 1u32 } else { 0u32 };
         if ph == handle {
             if !native_set_proven_inbounds(tape, start, scan, ph, wide_bit | 2u32) { return scan; }
         } else {
-            let p_svc = if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL { (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK } else { 0u32 };
-            let p_local = (&tape.items[ph]).kind.raw() == OP_OBJECT_ALLOC ||
-                ((&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
-            let p_ty = (&tape.items[ph]).item_type.raw();
-            let p_param = (&tape.items[ph]).kind.raw() == OP_PARAM;
-            let diff_elem = (owned_array(p_ty) || array_view(p_ty)) && (owned_array(h_ty) || array_view(h_ty)) &&
-                repr_type(module, array_element_in(module, p_ty)) != repr_type(module, array_element_in(module, h_ty));
-            let disjoint = (h_param && p_local) || (h_local && ((p_local && ph != handle) || p_param)) || diff_elem ||
-                (distinct_params && p_param && ph != handle);
+            let disjoint = native_handles_disjoint_ext(tape, module, handle, ph);
             if !disjoint && !native_set_proven_inbounds(tape, start, scan, ph, wide_bit) { return scan; }
         }
         si = si + 1;
@@ -5723,15 +6000,8 @@ fn native_demote_unhoisted_set_ro_probes(tape: &InstructionTape, module: Words, 
             let hoisted_ro = acur < actions.length && actions[acur] == scan &&
                 (probes[actions[acur + 1] + 2] & PROBE_RO_MASK) != 0;
             if !hoisted_ro {
-                var ph = native_tape_unalias(tape, (&tape.items[(&tape.items[scan]).prop_2]).prop_1);
-                if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && ((&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
-                    ph = native_tape_unalias(tape, (&tape.items[(&tape.items[ph]).prop_2]).prop_1);
-                }
+                let ph = native_unwrap_handle(tape, (&tape.items[(&tape.items[scan]).prop_2]).prop_1);
                 let wide_bit = if svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64 { 1u32 } else { 0u32 };
-                let p_svc = if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL { (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK } else { 0u32 };
-                let p_local = (&tape.items[ph]).kind.raw() == OP_OBJECT_ALLOC ||
-                    ((&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8));
-                let p_ty = (&tape.items[ph]).item_type.raw();
                 var rpi = 0u32;
                 while rpi < ro_probes.length {
                     let pi = ro_probes[rpi];
@@ -5743,15 +6013,7 @@ fn native_demote_unhoisted_set_ro_probes(tape: &InstructionTape, module: Words, 
                             rpi = rpi + 1;
                             continue;
                         }
-                        let h_param = (&tape.items[h]).kind.raw() == OP_PARAM;
-                        let h_svc = if (&tape.items[h]).kind.raw() == OP_RUNTIME_CALL { (&tape.items[h]).prop_1 & RUNTIME_SVC_MASK } else { 0u32 };
-                        let h_local = (&tape.items[h]).kind.raw() == OP_OBJECT_ALLOC ||
-                            ((&tape.items[h]).kind.raw() == OP_RUNTIME_CALL && (h_svc == SVC_ARRAY_NEW || h_svc == SVC_ARRAY_NEW_U8));
-                        let p_param = (&tape.items[ph]).kind.raw() == OP_PARAM;
-                        let diff_elem = (owned_array(p_ty) || array_view(p_ty)) && (owned_array(h_ty) || array_view(h_ty)) &&
-                            repr_type(module, array_element_in(module, p_ty)) != repr_type(module, array_element_in(module, h_ty));
-                        let disjoint = ph != h && ((h_param && p_local) || (h_local && (p_local || p_param)) || diff_elem ||
-                            (distinct_fn && h_param && p_param));
+                        let disjoint = native_handles_disjoint_ext(tape, module, h, ph);
                         if !disjoint && !native_set_proven_inbounds(tape, probes[pi], scan, ph, wide_bit | (if ph == h { 2u32 } else { 0u32 })) {
                             probes[pi + 2] = probes[pi + 2] & (U32_MAX ^ PROBE_RO_MASK);
                             probes[pi + 4] = 0;
@@ -5927,9 +6189,9 @@ fn native_find_dom_preheader_probe(
     var pi = 0u32;
     while pi < probes.length {
         let pat = probes[pi];
-        if pat > entry && pat < best_pre && probes[pi + 1] == handle && probes[pi + 2] == pflags &&
+        if pat >= entry && pat < best_pre && probes[pi + 1] == handle && probes[pi + 2] == pflags &&
             !native_is_nested_row(loops, pat) &&
-            (if fast_dom { tidx_dom_jump_max_it(tidx, pat) <= pat } else { native_row_dominates_after(tape, entry, pat) }) &&
+            (pat == entry || (if fast_dom { tidx_dom_jump_max_it(tidx, pat) <= pat } else { native_row_dominates_after(tape, entry, pat) })) &&
             native_loop_handle_ro(tape, module, mut_rows, pat | v3_bit, best_pre, handle) &&
             native_gap_handle_no_set_resize(tape, module, set_rows, pat, best_pre, handle) {
             return pi;
@@ -7066,7 +7328,7 @@ fn native_plan_slot_hoists(hctx: &NativeHoistCtx, skipped: Words, function_homes
                         let sop = (&tape.items[scan]).kind.raw();
                         let ssvc = if sop == OP_RUNTIME_CALL { (&tape.items[scan]).prop_1 & RUNTIME_SVC_MASK } else { 0u32 };
                         let maybe_disjoint = (sop == OP_CALL && (&tape.items[scan]).prop_5 < U32_SIGN_BIT) ||
-                            (sop == OP_RUNTIME_CALL && (ssvc == 11 || ssvc == 15 || ssvc == 25 || ssvc == 26));
+                            (sop == OP_RUNTIME_CALL && (ssvc == SVC_ARRAY_NEW || ssvc == SVC_ARRAY_NEW_U8 || native_rt_per_handle_resize_svc(ssvc)));
                         loops[li + 4] = if maybe_disjoint { 0u32 } else { 2u32 };
                     }
                     lmi = lmi + 1;
@@ -7313,8 +7575,8 @@ fn native_plan_slot_hoists(hctx: &NativeHoistCtx, skipped: Words, function_homes
                             entry
                         } else { best_pre };
                         var pi = native_probe_find(probes, p_head, p_next, probe_at, handle, pflags);
-                        if pi == probes.length && probe_at == best_pre && deep_hoist && is_view && ro_bits != 0 &&
-                            (&tape.items[handle]).kind.raw() == OP_PARAM && !native_is_nested_row(loops, best_pre) {
+                        if pi == probes.length && probe_at == best_pre && deep_hoist && ro_bits != 0 &&
+                            !native_is_nested_row(loops, best_pre) {
                             pi = native_find_dom_preheader_probe(hctx, loops, &hscan, u32_pair(handle, pflags), best_pre | v3_bit);
                         }
                         if pi == probes.length && probes.length + 96u32 < MAX_PROBES_WORDS {
@@ -8235,37 +8497,17 @@ fn native_no_resize_between_for(tape: &InstructionTape, module: Words, lo: U32, 
         while mask != 0 {
             if row >= hi { break; }
             if (mask & 1) != 0 && !native_loop_ro_op(tape, row, module) {
-                if handle == 0 || !native_call_disjoint_from_handle_it(tape, module, row, handle) {
+                if handle == 0 || !native_call_disjoint_ext(tape, module, row, handle) {
                     let op = (&tape.items[row]).kind.raw();
                     if op == OP_RUNTIME_CALL {
                         let svc = (&tape.items[row]).prop_1 & RUNTIME_SVC_MASK;
                         if svc != SVC_ARRAY_NEW && svc != SVC_ARRAY_NEW_U8 && svc != SVC_ARRAY_BORROW {
                             var disjoint_rt = false;
-                            if handle != 0 && (svc == 10 || svc == 11 || svc == 14 || svc == 15 || svc == 23 || svc == 24 || svc == 25 || svc == 26) {
-                                var ph = native_tape_unalias(tape, (&tape.items[(&tape.items[row]).prop_2]).prop_1);
-                                if (&tape.items[ph]).kind.raw() == OP_RUNTIME_CALL && ((&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW {
-                                    ph = native_tape_unalias(tape, (&tape.items[(&tape.items[ph]).prop_2]).prop_1);
-                                }
-                                if ph != handle {
-                                    let h_op = (&tape.items[handle]).kind.raw();
-                                    let h_svc = (&tape.items[handle]).prop_1 & RUNTIME_SVC_MASK;
-                                    let h_local = h_op == OP_OBJECT_ALLOC || (h_op == OP_RUNTIME_CALL && (h_svc == SVC_ARRAY_NEW || h_svc == SVC_ARRAY_NEW_U8));
-                                    let h_param = h_op == OP_PARAM || native_param_derived_handle_it(tape, handle);
-                                    let p_op = (&tape.items[ph]).kind.raw();
-                                    let p_svc = (&tape.items[ph]).prop_1 & RUNTIME_SVC_MASK;
-                                    let p_local = p_op == OP_RUNTIME_CALL && (p_svc == SVC_ARRAY_NEW || p_svc == SVC_ARRAY_NEW_U8);
-                                    let p_param = p_op == OP_PARAM || native_param_derived_handle_it(tape, ph);
-                                    if (h_local && (p_local || p_param)) || (h_param && p_local) {
-                                        disjoint_rt = true;
-                                    } else if h_param && p_param {
-                                        let rh = repr_type(module, (&tape.items[handle]).item_type.raw());
-                                        let rp = repr_type(module, (&tape.items[ph]).item_type.raw());
-                                        if (owned_array(rh) || array_view(rh)) && (owned_array(rp) || array_view(rp)) &&
-                                            repr_type(module, array_element_in(module, rh)) != repr_type(module, array_element_in(module, rp)) {
-                                            disjoint_rt = true;
-                                        }
-                                    }
-                                }
+                            if handle != 0 && (svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                                svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                                native_rt_per_handle_resize_svc(svc)) {
+                                let ph = native_unwrap_handle(tape, (&tape.items[(&tape.items[row]).prop_2]).prop_1);
+                                disjoint_rt = native_handles_disjoint(tape, module, handle, ph);
                             }
                             if !disjoint_rt { return false; }
                         }
@@ -8340,12 +8582,26 @@ fn native_last_possible_shrink_for(tape: &InstructionTape, module: Words, handle
                         ((module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN && (module[callee + MOD_FN_SIG_FLAGS] & DECL_RO_EXTERN_BIT) == 0u32) ||
                         (module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && !total_leaf(module, callee) &&
                         (module[callee + MOD_FN_EFFECTS] & U32_SIGN_BIT) == 0 && !native_non_shrinking_callee(module, callee)));
-                    if unsafe && (handle == 0 || !native_call_disjoint_from_handle_it(tape, module, row, handle)) { last = row; }
+                    if unsafe && (handle == 0 || !native_call_disjoint_ext(tape, module, row, handle)) { last = row; }
                 } else if op == OP_OBJECT_REPLACE || op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION || native_mut_effect_op(op) {
                     last = row;
                 } else if op == OP_RUNTIME_CALL {
                     let svc = (&tape.items[row]).prop_1 & RUNTIME_SVC_MASK;
-                    if svc == SVC_ARRAY_TRUNCATE || svc == SVC_TASK_SPAWN { last = row; }
+                    if svc == SVC_TASK_SPAWN {
+                        last = row;
+                    } else if svc == SVC_ARRAY_TRUNCATE {
+                        if handle == 0u32 {
+                            last = row;
+                        } else {
+                            let a0 = (&tape.items[row]).prop_2;
+                            if a0 < TAPE_FIRST_NODE || a0 >= row {
+                                last = row;
+                            } else {
+                                let ph = native_unwrap_handle(tape, (&tape.items[a0]).prop_1);
+                                if !native_handles_disjoint(tape, module, handle, ph) { last = row; }
+                            }
+                        }
+                    }
                 } else if last != 0 && op == OP_EDGE && (&tape.items[row]).prop_2 <= last && (&tape.items[row]).prop_2 < row {
                     last = row;
                 }
@@ -8389,6 +8645,81 @@ fn native_bound_matches_probe(tape: &InstructionTape, module: Words, bound: U32,
 }
 
 
+// Position-aware variant of `native_bound_matches_probe`: when a shrink (e.g.
+// `items.truncate(last)` at the end of `BinaryHeap::pop`) occurs strictly after `r`
+// and outside every loop enclosing `min(bound, probes[pi])..r`, `bound` still matches
+// `probes[pi]` at `r`.
+local fn native_bound_matches_probe_at(ec: &NativeElideCtx, bound: U32, pi_shrink: U64, r: U32) -> Bool {
+    let ctx = ec.hctx;
+    let tape = ctx.tape;
+    let module = ctx.module;
+    let probes = ctx.probes;
+    let tidx = ctx.tidx;
+    let pi = u32_low(pi_shrink);
+    let last_shrink = u32_high(pi_shrink);
+    if native_bound_matches_probe(tape, module, bound, probes, pi, last_shrink) { return true; }
+    let end = tape.len();
+    if bound < TAPE_FIRST_NODE || bound >= end || r >= end || bound >= r { return false; }
+    prove bound < end && r < end;
+    let p_at = probes[pi];
+    if p_at > r { return false; }
+    if (&tape.items[bound]).kind.raw() != OP_RUNTIME_CALL { return false; }
+    let pflags = probes[pi + 2];
+    if (pflags & PROBE_REF_BIT) != 0u32 { return false; }
+    let svc = (&tape.items[bound]).prop_1 & RUNTIME_SVC_MASK;
+    let probe_wide = (pflags & PROBE_RO_U64) != 0u32;
+    let svc_ok = if probe_wide { svc == SVC_ARRAY_LEN64 || svc == SVC_VIEW_LEN64 } else { svc == SVC_ARRAY_LEN32 || svc == SVC_VIEW_LEN32 };
+    if !svc_ok { return false; }
+    let phandle = native_tape_unalias(tape, probes[pi + 1]);
+    let arg0 = (&tape.items[bound]).prop_2;
+    if arg0 < TAPE_FIRST_NODE || arg0 >= bound || native_tape_unalias(tape, (&tape.items[arg0]).prop_1) != phandle { return false; }
+    let lo = if bound < p_at { bound } else { p_at };
+    var chk_end = r;
+    if tidx.length >= TIDX_HDR_WORDS {
+        let loff = tidx[TIDX_LOOPS_OFF];
+        let llen = tidx[TIDX_LOOPS_LEN];
+        var li = 0u32;
+        while llen - li >= 2u32 {
+            invariant li <= llen
+            decreases llen - li
+            let lh = tidx[loff + li];
+            if lh > r { break; }
+            let lb = tidx[loff + li + 1u32];
+            if ((lh <= r && lb >= r) || (lh <= lo && lb >= lo)) && lb > chk_end {
+                chk_end = lb;
+            }
+            li = li + 2u32;
+        }
+    }
+    let hi = if chk_end < end { chk_end + 1u32 } else { end };
+    if !native_no_resize_between_for(tape, module, lo, hi, phandle) { return false; }
+    // If `p_at < bound`, ensure no intervening SET in `(p_at, bound)` could append & grow `phandle`
+    // making `bound > cached_len(p_at)`.
+    if p_at < bound {
+        var s = p_at + 1u32;
+        while s < bound {
+            invariant s <= bound
+            decreases bound - s
+            if (&tape.items[s]).kind.raw() == OP_RUNTIME_CALL {
+                let ssvc = (&tape.items[s]).prop_1 & RUNTIME_SVC_MASK;
+                if ssvc == SVC_ARRAY_SET32 || ssvc == SVC_ARRAY_SET64 ||
+                    ssvc == SVC_VIEW_SET32 || ssvc == SVC_VIEW_SET64 {
+                    let sa0 = (&tape.items[s]).prop_2;
+                    if sa0 < TAPE_FIRST_NODE || sa0 >= s { return false; }
+                    let sph = native_unwrap_handle(tape, (&tape.items[sa0]).prop_1);
+                    if !native_handles_disjoint(tape, module, phandle, sph) &&
+                        ((&tape.items[s]).prop_1 & RUNTIME_SVC_PROVEN_BOUNDS_BIT) == 0u32 {
+                        return false;
+                    }
+                }
+            }
+            s = s + 1u32;
+        }
+    }
+    true
+}
+
+
 fn native_bound_base_margin(ec: &NativeElideCtx, bound: U32, probe_and_shrink: U64, r: U32) -> U64 {
     let ctx = ec.hctx;
     let klens = ec.klens;
@@ -8399,7 +8730,7 @@ fn native_bound_base_margin(ec: &NativeElideCtx, bound: U32, probe_and_shrink: U
     let pi = u32_low(probe_and_shrink);
     let last_shrink = u32_high(probe_and_shrink);
     prove u32_pair(pi, last_shrink) == probe_and_shrink;
-    if native_bound_matches_probe(tape, module, bound, probes, pi, last_shrink) { return u32_pair(1, 0); }
+    if native_bound_matches_probe_at(ec, bound, probe_and_shrink, r) { return u32_pair(1, 0); }
     let h = native_tape_unalias(tape, probes[pi + 1]);
     let bop = (&tape.items[bound]).kind.raw();
     // Array-to-array length guard: bound == other_arr.length and dominating arr.length >= other_arr.length + extra.
@@ -11575,6 +11906,7 @@ struct NativeElideCtx {
     hctx: &NativeHoistCtx;
     regions: Words;
     parents: Words;
+    ft_preds: Words;
     tin: Words;
     tout: Words;
     lguards: Words;
@@ -11901,8 +12233,362 @@ local fn native_try_add_phi_guard(tape: &InstructionTape, lguards: Words, sg_hea
 }
 
 
+struct NativeJoinPhiCtx {
+    tape: &InstructionTape;
+    tidx: Words;
+    dom: &NativeDomInfo;
+    lguards: Words;
+    sg_head: Words;
+    sg_next: Words;
+}
+
+
+// Checks whether a non-loop join-block `OP_PHI` is bounded `< cand_bnd` across all
+// incoming predecessor edges (all `< hdr`), with `cand_bnd` dominating `hdr`.
+local fn native_try_add_join_phi_guard(ctx: &NativeJoinPhiCtx, phi_pcnt: U64) -> Unit {
+    let tape = ctx.tape;
+    let tidx = ctx.tidx;
+    let dom = ctx.dom;
+    let lguards = ctx.lguards;
+    let sg_head = ctx.sg_head;
+    let sg_next = ctx.sg_next;
+    let end = tape.len();
+    let phi = u32_low(phi_pcnt);
+    let pcnt = u32_high(phi_pcnt);
+    if phi < TAPE_FIRST_NODE || phi >= end || pcnt < 2u32 { return; }
+    prove phi < end;
+    let hdr = (&tape.items[phi]).prop_2;
+    if hdr < TAPE_FIRST_NODE || hdr >= end || hdr >= dom.regions.length || dom.tin.length < dom.regions.length { return; }
+    let eds: Array<U32> = [];
+    let vals: Array<U32> = [];
+    var all_ed_ok = true;
+    var mv = (&tape.items[phi]).prop_1;
+    var mv_steps = 0u32;
+    while mv != 0u32 && all_ed_ok && mv_steps < 16u32 {
+        invariant mv_steps <= 16u32
+        decreases 16u32 - mv_steps
+        if mv >= end { all_ed_ok = false; break; }
+        if (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE {
+            let ed = (&tape.items[mv]).prop_4;
+            if ed < TAPE_FIRST_NODE || ed >= hdr || (&tape.items[ed]).kind.raw() != OP_EDGE ||
+                (&tape.items[ed]).prop_2 != hdr || eds.length >= pcnt {
+                all_ed_ok = false; break;
+            }
+            var dup = false;
+            var di = 0u32;
+            while di < eds.length {
+                invariant di <= eds.length
+                decreases eds.length - di
+                if eds[di] == ed { dup = true; break; }
+                di = di + 1u32;
+            }
+            if dup { all_ed_ok = false; break; }
+            eds.push(ed);
+            vals.push(native_tape_unalias(tape, (&tape.items[mv]).prop_1));
+        }
+        mv = (&tape.items[mv]).prop_5;
+        mv_steps = mv_steps + 1u32;
+    }
+    if mv != 0u32 || !all_ed_ok || eds.length != pcnt { return; }
+    let ed0 = eds[0u32];
+    let v0 = vals[0u32];
+    let hlen = sg_head.length;
+    if v0 < TAPE_FIRST_NODE || v0 >= hlen || phi >= hlen { return; }
+    prove v0 < hlen && phi < hlen;
+    let hdr_reg = dom.regions[hdr];
+    var cur = sg_head[v0];
+    var steps = 0u32;
+    while cur != 0u32 && steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        let gi = (cur - 1u32) << 2;
+        let lbr = lguards[gi] & 1048575u32;
+        let llb = lguards[gi + 1u32];
+        if lbr < ed0 && ed0 < llb {
+            let cand_bnd = lguards[gi + 3u32];
+            if cand_bnd >= TAPE_FIRST_NODE && cand_bnd < hdr && cand_bnd < dom.regions.length &&
+                native_dom_euler_dominates(dom.tin, dom.tout, dom.regions[cand_bnd], hdr_reg) {
+                var all_ok = true;
+                var ei = 1u32;
+                while ei < eds.length && all_ok {
+                    invariant ei <= eds.length
+                    decreases eds.length - ei
+                    if native_sg_has_guard(lguards, sg_head, sg_next, u32_pair(vals[ei], cand_bnd), u32_pair(eds[ei], 0u32)) == 0u32 {
+                        all_ok = false;
+                    }
+                    ei = ei + 1u32;
+                }
+                if all_ok && lguards.length < 4096u32 {
+                    let lu = (&tape.items[phi]).prop_4;
+                    var scope_end = if lu >= hdr && lu < end { lu + 1u32 } else { end };
+                    let w_end = tidx_widen_interval_end_it(tidx, 0u32, hdr);
+                    if w_end >= scope_end && w_end < end { scope_end = w_end + 1u32; }
+                    if scope_end <= hdr { scope_end = end; }
+                    let new_lgi = lguards.length >> 2;
+                    lguards.push(hdr); lguards.push(scope_end); lguards.push(phi); lguards.push(cand_bnd);
+                    sg_next.push(sg_head[phi]);
+                    sg_head[phi] = new_lgi + 1u32;
+                    return;
+                }
+            }
+        }
+        cur = sg_next[cur - 1u32];
+        steps = steps + 1u32;
+    }
+}
+
+
+// On the `phi != C` branch of `OP_BRANCH(OP_I32_EQ(phi, C) / OP_I32_NE(phi, C))` where `phi`
+// is a non-loop join-block `OP_PHI`, excluding constant `== C` arms proves `phi < cand_bnd`
+// when every remaining arm is strictly `< cand_bnd` (and `cand_bnd` dominates `hdr`).
+local fn native_try_add_phi_ne_const_guards(ctx: &NativeJoinPhiCtx) -> Unit {
+    let tape = ctx.tape;
+    let tidx = ctx.tidx;
+    let dom = ctx.dom;
+    let lguards = ctx.lguards;
+    let sg_head = ctx.sg_head;
+    let sg_next = ctx.sg_next;
+    let end = tape.len();
+    if end <= TAPE_FIRST_NODE { return; }
+    let lim = if end < 1048576u32 { end } else { 1048576u32 };
+    prove end > TAPE_FIRST_NODE && lim <= end;
+    let ft_preds = dom.ft_preds;
+    let hlen = sg_head.length;
+    var bbatch = TAPE_FIRST_NODE;
+    while bbatch < lim {
+        var bmask = tape.item_mask(NodeId::NodeId(bbatch), MASK_OP_BRANCH, 0u64, U32_MAX);
+        var br = bbatch;
+        while bmask != 0u32 && br < lim {
+            if (bmask & 1u32) != 0u32 && lguards.length < 4096u32 {
+                let cond = native_tape_unalias(tape, (&tape.items[br]).prop_1);
+                if cond >= TAPE_FIRST_NODE && cond < br {
+                    let cop = (&tape.items[cond]).kind.raw();
+                    if cop == OP_I32_EQ || cop == OP_I32_NE {
+                        let cl = native_tape_unalias(tape, (&tape.items[cond]).prop_1);
+                        let cr = native_tape_unalias(tape, (&tape.items[cond]).prop_2);
+                        var phi = 0u32;
+                        var c_node = 0u32;
+                        if cl >= TAPE_FIRST_NODE && cl < end && cr >= TAPE_FIRST_NODE && cr < end {
+                            if (&tape.items[cl]).kind.raw() == OP_PHI && (&tape.items[cr]).kind.raw() == OP_CONST {
+                                phi = cl; c_node = cr;
+                            } else if (&tape.items[cr]).kind.raw() == OP_PHI && (&tape.items[cl]).kind.raw() == OP_CONST {
+                                phi = cr; c_node = cl;
+                            }
+                        }
+                        let yes = (&tape.items[br]).prop_2;
+                        let no = (&tape.items[br]).prop_6;
+                        let ne_blk = if cop == OP_I32_EQ { no } else { yes };
+                        if phi != 0u32 && phi < hlen && ne_blk > br && ne_blk < lim &&
+                            (&tape.items[ne_blk]).kind.raw() == OP_BLOCK &&
+                            ne_blk < ft_preds.length && ft_preds[ne_blk] == 0u32 &&
+                            tidx_single_pred_block_it(tape, tidx, ne_blk, br) {
+                            let hdr = (&tape.items[phi]).prop_2;
+                            if hdr >= TAPE_FIRST_NODE && hdr < br && (&tape.items[hdr]).kind.raw() == OP_BLOCK &&
+                                hdr < ft_preds.length && ft_preds[hdr] == 0u32 && (&tape.items[hdr]).prop_2 == 0u32 &&
+                                hdr < dom.regions.length && dom.tin.length >= dom.regions.length {
+                                let pcnt = tidx_pred_count_it(tidx, hdr);
+                                if pcnt >= 2u32 && pcnt <= 8u32 {
+                                    let c_val = constant_bits_at_it(tape, c_node);
+                                    let eds: Array<U32> = [];
+                                    let rem_eds: Array<U32> = [];
+                                    let rem_vals: Array<U32> = [];
+                                    var excl_cnt = 0u32;
+                                    var all_ed_ok = true;
+                                    var mv = (&tape.items[phi]).prop_1;
+                                    var mv_steps = 0u32;
+                                    while mv != 0u32 && all_ed_ok && mv_steps < 16u32 {
+                                        invariant mv_steps <= 16u32
+                                        decreases 16u32 - mv_steps
+                                        if mv >= end { all_ed_ok = false; break; }
+                                        if (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE {
+                                            let ed = (&tape.items[mv]).prop_4;
+                                            if ed < TAPE_FIRST_NODE || ed >= hdr || (&tape.items[ed]).kind.raw() != OP_EDGE ||
+                                                (&tape.items[ed]).prop_2 != hdr || eds.length >= pcnt {
+                                                all_ed_ok = false; break;
+                                            }
+                                            var dup = false;
+                                            var di = 0u32;
+                                            while di < eds.length {
+                                                invariant di <= eds.length
+                                                decreases eds.length - di
+                                                if eds[di] == ed { dup = true; break; }
+                                                di = di + 1u32;
+                                            }
+                                            if dup { all_ed_ok = false; break; }
+                                            eds.push(ed);
+                                            let ev = native_tape_unalias(tape, (&tape.items[mv]).prop_1);
+                                            if ev >= TAPE_FIRST_NODE && ev < end &&
+                                                (&tape.items[ev]).kind.raw() == OP_CONST &&
+                                                constant_bits_at_it(tape, ev) == c_val {
+                                                excl_cnt = excl_cnt + 1u32;
+                                            } else {
+                                                rem_eds.push(ed);
+                                                rem_vals.push(ev);
+                                            }
+                                        }
+                                        mv = (&tape.items[mv]).prop_5;
+                                        mv_steps = mv_steps + 1u32;
+                                    }
+                                    if mv == 0u32 && all_ed_ok && eds.length == pcnt &&
+                                        excl_cnt >= 1u32 && rem_eds.length >= 1u32 {
+                                        let ed0 = rem_eds[0u32];
+                                        let v0 = rem_vals[0u32];
+                                        if v0 >= TAPE_FIRST_NODE && v0 < hlen {
+                                            let hdr_reg = dom.regions[hdr];
+                                            var cur = sg_head[v0];
+                                            var steps = 0u32;
+                                            while cur != 0u32 && steps < 16u32 {
+                                                invariant steps <= 16u32
+                                                decreases 16u32 - steps
+                                                let gi = (cur - 1u32) << 2;
+                                                let lbr = lguards[gi] & 1048575u32;
+                                                let llb = lguards[gi + 1u32];
+                                                if lbr < ed0 && ed0 < llb {
+                                                    let cand_bnd = lguards[gi + 3u32];
+                                                    if cand_bnd >= TAPE_FIRST_NODE && cand_bnd < hdr &&
+                                                        cand_bnd < dom.regions.length &&
+                                                        native_dom_euler_dominates(dom.tin, dom.tout, dom.regions[cand_bnd], hdr_reg) {
+                                                        let bnd_is_const = (&tape.items[cand_bnd]).kind.raw() == OP_CONST;
+                                                        let bnd_cv = if bnd_is_const { constant_bits_at_it(tape, cand_bnd) } else { 0u64 };
+                                                        var all_ok = true;
+                                                        var ri = 1u32;
+                                                        while ri < rem_eds.length && all_ok {
+                                                            invariant ri <= rem_eds.length
+                                                            decreases rem_eds.length - ri
+                                                            let rv = rem_vals[ri];
+                                                            let const_ok = bnd_is_const && rv >= TAPE_FIRST_NODE && rv < end &&
+                                                                (&tape.items[rv]).kind.raw() == OP_CONST &&
+                                                                constant_bits_at_it(tape, rv) < bnd_cv;
+                                                            if !const_ok && native_sg_has_guard(lguards, sg_head, sg_next, u32_pair(rv, cand_bnd), u32_pair(rem_eds[ri], 0u32)) == 0u32 {
+                                                                all_ok = false;
+                                                            }
+                                                            ri = ri + 1u32;
+                                                        }
+                                                        if all_ok && lguards.length < 4096u32 {
+                                                            var scope_end = ne_blk + 1u32;
+                                                            while scope_end < end && (&tape.items[scope_end]).kind.raw() != OP_BLOCK {
+                                                                invariant scope_end <= end
+                                                                decreases end - scope_end
+                                                                scope_end = scope_end + 1u32;
+                                                            }
+                                                            if cop == OP_I32_NE && ne_blk == yes &&
+                                                                native_next_real_it(tape, br) == yes &&
+                                                                no > scope_end && no <= end &&
+                                                                tidx_region_dominated_it(tape, tidx, yes, no, br, no) {
+                                                                scope_end = no;
+                                                            }
+                                                            if scope_end > ne_blk {
+                                                                let new_lgi = lguards.length >> 2;
+                                                                lguards.push(ne_blk); lguards.push(scope_end); lguards.push(phi); lguards.push(cand_bnd);
+                                                                sg_next.push(sg_head[phi]);
+                                                                sg_head[phi] = new_lgi + 1u32;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                cur = sg_next[cur - 1u32];
+                                                steps = steps + 1u32;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bmask = bmask >> 1;
+            br = br + 1u32;
+        }
+        bbatch = bbatch + 32u32;
+    }
+}
+
+
+// Checks whether `x >= c_val` (`1 <= c_val <= 16`) at `r`, either via `x86_branch_proves_ge_u32_it`
+// or by walking dominating single-pred branches that exclude `0..c_val-1` (e.g. `if x == 0 {} else if x == 1 {}`).
+local fn native_dom_proves_ge_small_const(ec: &NativeElideCtx, r: U32, x: U32, c_val: U32) -> Bool {
+    returns(ok => ok || !ok)
+    let hctx = ec.hctx;
+    let tape = hctx.tape;
+    let tidx = hctx.tidx;
+    let end = tape.len();
+    let rlen = ec.regions.length;
+    if c_val == 0u32 || c_val > 16u32 || end <= TAPE_FIRST_NODE ||
+        r < TAPE_FIRST_NODE || r >= rlen || x < TAPE_FIRST_NODE || x >= end {
+        return false;
+    }
+    prove c_val >= 1u32 && c_val <= 16u32 && r < rlen;
+    if x86_branch_proves_ge_u32_it(tape, r, x, u32_pair(c_val, 0u32), tidx) { return true; }
+    let parents = ec.parents;
+    let ft_preds = ec.ft_preds;
+    let need_mask = (1u32 << c_val) - 1u32;
+    var excl_mask = 0u32;
+    var reg = ec.regions[r];
+    var steps = 0u32;
+    while steps < 24u32 && reg >= TAPE_FIRST_NODE && reg < end {
+        invariant steps <= 24u32
+        decreases 24u32 - steps
+        if reg < ft_preds.length && ft_preds[reg] == 0u32 && tidx_pred_count_it(tidx, reg) == 1u32 {
+            let pbr = tidx_first_pred_it(tidx, reg);
+            if pbr >= TAPE_FIRST_NODE && pbr < end && (&tape.items[pbr]).kind.raw() == OP_BRANCH {
+                let pyes = (&tape.items[pbr]).prop_2;
+                let pno = (&tape.items[pbr]).prop_6;
+                let pcond = native_tape_unalias(tape, (&tape.items[pbr]).prop_1);
+                if pcond >= TAPE_FIRST_NODE && pcond < end {
+                    let pcop = (&tape.items[pcond]).kind.raw();
+                    let pl = native_tape_unalias(tape, (&tape.items[pcond]).prop_1);
+                    let pr = native_tape_unalias(tape, (&tape.items[pcond]).prop_2);
+                    if (pno == reg && pcop == OP_I32_EQ) || (pyes == reg && pcop == OP_I32_NE) {
+                        var cv = U64_MAX;
+                        if pl == x && pr >= TAPE_FIRST_NODE && pr < end && (&tape.items[pr]).kind.raw() == OP_CONST {
+                            cv = constant_bits_at_it(tape, pr);
+                        } else if pr == x && pl >= TAPE_FIRST_NODE && pl < end && (&tape.items[pl]).kind.raw() == OP_CONST {
+                            cv = constant_bits_at_it(tape, pl);
+                        }
+                        if cv < u32_pair(c_val, 0u32) {
+                            excl_mask = excl_mask | (1u32 << u32_low(cv));
+                        }
+                    } else if (pno == reg && pcop == OP_I32_LT_U) || (pyes == reg && pcop == OP_I32_GE_U) {
+                        if pl == x && pr >= TAPE_FIRST_NODE && pr < end && (&tape.items[pr]).kind.raw() == OP_CONST &&
+                            constant_bits_at_it(tape, pr) >= u32_pair(c_val, 0u32) {
+                            return true;
+                        }
+                    } else if (pno == reg && pcop == OP_I32_GT_U) || (pyes == reg && pcop == OP_I32_LE_U) {
+                        if pr == x && pl >= TAPE_FIRST_NODE && pl < end && (&tape.items[pl]).kind.raw() == OP_CONST &&
+                            constant_bits_at_it(tape, pl) >= u32_pair(c_val, 0u32) {
+                            return true;
+                        }
+                    } else if (pno == reg && pcop == OP_I32_LE_U) || (pyes == reg && pcop == OP_I32_GT_U) {
+                        if pl == x && pr >= TAPE_FIRST_NODE && pr < end && (&tape.items[pr]).kind.raw() == OP_CONST &&
+                            constant_bits_at_it(tape, pr) + 1u64 >= u32_pair(c_val, 0u32) {
+                            return true;
+                        }
+                    } else if (pno == reg && pcop == OP_I32_GE_U) || (pyes == reg && pcop == OP_I32_LT_U) {
+                        if pr == x && pl >= TAPE_FIRST_NODE && pl < end && (&tape.items[pl]).kind.raw() == OP_CONST &&
+                            constant_bits_at_it(tape, pl) + 1u64 >= u32_pair(c_val, 0u32) {
+                            return true;
+                        }
+                    }
+                    if (excl_mask & need_mask) == need_mask { return true; }
+                }
+            }
+        }
+        if reg >= parents.length { break; }
+        let par = parents[reg];
+        if par == 0u32 || par == reg { break; }
+        reg = par;
+        steps = steps + 1u32;
+    }
+    (excl_mask & need_mask) == need_mask
+}
+
+
 // Collects strict `lguards` in O(N + G) via a per-value linked index (`sg_head`/`sg_next`) for:
 //   (1) `OP_SELECT(cond, yes_v, no_v) < bnd` when `no_v < bnd` and `cond != 0 => yes_v < bnd` (or both arms `< bnd`),
+//   (1b) non-loop join-block `OP_PHI < bnd` when `hdr` has zero implicit fallthrough and every incoming edge `< bnd`,
+//   (1c) `OP_BRANCH(phi != C)` guards on non-loop join-block `OP_PHI` after excluding constant `== C` arms,
 //   (2) inductive loop-header `OP_PHI < bnd` when `hdr` has zero implicit fallthrough and every incoming edge carries `phi` or `< bnd`.
 local fn native_collect_select_and_phi_guards(tape: &InstructionTape, tidx: Words, dom: &NativeDomInfo, lguards: Words) -> Unit {
     let end = tape.len();
@@ -11983,8 +12669,39 @@ local fn native_collect_select_and_phi_guards(tape: &InstructionTape, tidx: Word
         }
         sbatch = sbatch + 32u32;
     }
-    // Pass 2: Inductive loop-header OP_PHI guards (consumes select guards from Pass 1 via sg_head).
+    // Pass 1b: Non-loop join-block OP_PHI guards (consumes Pass 1 select guards; feeds Pass 2 loop-header PHIs).
     let phi_mask = 1u64 << u32_pair(OP_PHI, 0u32);
+    let jp_ctx = NativeJoinPhiCtx::{
+        tape: tape
+        tidx: tidx
+        dom: dom
+        lguards: lguards
+        sg_head: sg_head
+        sg_next: sg_next
+    };
+    var jbatch = TAPE_FIRST_NODE;
+    while jbatch < lim {
+        var jmask = tape.item_mask(NodeId::NodeId(jbatch), phi_mask, 0u64, U32_MAX);
+        var jphi = jbatch;
+        while jmask != 0u32 && jphi < lim {
+            if (jmask & 1u32) != 0u32 {
+                let hdr = (&tape.items[jphi]).prop_2;
+                if hdr >= TAPE_FIRST_NODE && hdr < lim && (&tape.items[hdr]).kind.raw() == OP_BLOCK &&
+                    hdr < ft_preds.length && ft_preds[hdr] == 0u32 && (&tape.items[hdr]).prop_2 == 0u32 {
+                    let pcnt = tidx_pred_count_it(tidx, hdr);
+                    if pcnt >= 2u32 && pcnt <= 8u32 {
+                        native_try_add_join_phi_guard(&jp_ctx, u32_pair(jphi, pcnt));
+                    }
+                }
+            }
+            jmask = jmask >> 1;
+            jphi = jphi + 1u32;
+        }
+        jbatch = jbatch + 32u32;
+    }
+    // Pass 1c: Branch-filtered join-block OP_PHI guards (`if phi != C`, excluding const == C arms).
+    native_try_add_phi_ne_const_guards(&jp_ctx);
+    // Pass 2: Inductive loop-header OP_PHI guards (consumes select & join-PHI guards via sg_head).
     var pbatch = TAPE_FIRST_NODE;
     while pbatch < lim {
         var pmask = tape.item_mask(NodeId::NodeId(pbatch), phi_mask, 0u64, U32_MAX);
@@ -12719,7 +13436,7 @@ local fn native_elide_check_rt_proof23(ec: &NativeElideCtx, r_idx: U64, pi_svc: 
                                                     let sr = native_tape_unalias(tape, (&tape.items[sgbnd]).prop_2);
                                                     if sr >= TAPE_FIRST_NODE && sr < end && (&tape.items[sr]).kind.raw() == OP_CONST &&
                                                         constant_bits_at_it(tape, sr) == sh_amt64 &&
-                                                        native_bound_matches_probe(tape, module, sl, probes, pi, last_shrink) {
+                                                        native_bound_matches_probe_at(ec, sl, u32_pair(pi, last_shrink), r) {
                                                         sh_ok = true;
                                                     }
                                                 }
@@ -12735,7 +13452,7 @@ local fn native_elide_check_rt_proof23(ec: &NativeElideCtx, r_idx: U64, pi_svc: 
                                                                 let sr2 = native_tape_unalias(tape, (&tape.items[sgb2]).prop_2);
                                                                 if sr2 >= TAPE_FIRST_NODE && sr2 < end && (&tape.items[sr2]).kind.raw() == OP_CONST &&
                                                                     constant_bits_at_it(tape, sr2) == sh_amt64 &&
-                                                                    native_bound_matches_probe(tape, module, sl2, probes, pi, last_shrink) {
+                                                                    native_bound_matches_probe_at(ec, sl2, u32_pair(pi, last_shrink), r) {
                                                                     sh_ok = true;
                                                                 }
                                                             }
@@ -12850,7 +13567,8 @@ local fn native_elide_check_rt_proof23(ec: &NativeElideCtx, r_idx: U64, pi_svc: 
                                                     let wpl = native_peel_const_add(tape, widx);
                                                     if u32_low(wpl) == g_cand_b && u32_high(wpl) < g_cand_k { w_ok = true; }
                                                 }
-                                                if w_ok && u32_low(native_bound_probe_margin(ec, lguards[gw + 3], u32_pair(pi, last_shrink), r)) != 0 {
+                                                if w_ok && (u32_low(native_bound_probe_margin(ec, lguards[gw + 3], u32_pair(pi, last_shrink), r)) != 0 ||
+                                                    (has_dom && native_dom_access_proves_lt_len(ec, lguards[gw + 3], u32_pair(r, pi), last_shrink))) {
                                                     g_wf = true;
                                                     break;
                                                 }
@@ -13140,11 +13858,33 @@ local fn native_elide_check_rt_proof23(ec: &NativeElideCtx, r_idx: U64, pi_svc: 
                     }
                     // Proof 3: static index upper bound < known array length.
                     if !proven && klens.length != 0 {
-                        let imax = if v3 {
+                        var imax = if v3 {
                             native_known_idx_max_v3_it(tape, idx, lguards, klens, r | U32_SIGN_BIT, tidx)
                         } else {
                             x86_known_idx_max_it(tape, idx, lguards, klens, r, tidx)
                         };
+                        if imax == U32_MAX && v3 {
+                            let peeled_p3 = native_peel_const_add(tape, idx);
+                            let base_p3 = u32_low(peeled_p3);
+                            let off_p3 = u32_high(peeled_p3);
+                            if base_p3 >= TAPE_FIRST_NODE && base_p3 < end &&
+                                (&tape.items[base_p3]).kind.raw() == OP_I32_SUB {
+                                let sl_p3 = native_tape_unalias(tape, (&tape.items[base_p3]).prop_1);
+                                let sr_p3 = native_tape_unalias(tape, (&tape.items[base_p3]).prop_2);
+                                if sl_p3 >= TAPE_FIRST_NODE && sr_p3 >= TAPE_FIRST_NODE &&
+                                    (&tape.items[sr_p3]).kind.raw() == OP_CONST {
+                                    let sc64 = constant_bits_at_it(tape, sr_p3);
+                                    if sc64 >= 1u64 && sc64 <= 16u64 {
+                                        let sc = u32_low(sc64);
+                                        let sl_max = native_known_idx_max_v3_it(tape, sl_p3, lguards, klens, r | U32_SIGN_BIT, tidx);
+                                        if sl_max < U32_MAX && sl_max >= sc && (sl_max - sc) < U32_MAX - off_p3 &&
+                                            native_dom_proves_ge_small_const(ec, r, sl_p3, sc) {
+                                            imax = (sl_max - sc) + off_p3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if imax < U32_MAX {
                             let h = native_tape_unalias(tape, probes[pi + 1]);
                             let h_ri_k = h;
@@ -13415,7 +14155,7 @@ local fn native_elide_check_rt(ec: &NativeElideCtx, ai_r: U64, pi_prev: U64, lg_
                                             (r > cand && x86_branch_proves_ge_u32_it(tape, r, bl, 1u64, tidx));
                                         if !bl_ge1 {
                                             let h = native_tape_unalias(tape, probes[pi + 1]);
-                                            if native_bound_matches_probe(tape, module, bl, probes, pi, last_shrink) {
+                                            if native_bound_matches_probe_at(ec, bl, u32_pair(pi, last_shrink), r) {
                                                 var ki = 0u32;
                                                 while ki < klens.length {
                                                     if klens[ki] == h && klens[ki + 1] < cand && klens[ki + 2] >= 1u32 &&
@@ -13429,7 +14169,7 @@ local fn native_elide_check_rt(ec: &NativeElideCtx, ai_r: U64, pi_prev: U64, lg_
                                                 let sc_row = native_tape_unalias(tape, (&tape.items[bl]).prop_2);
                                                 if (&tape.items[sc_row]).kind.raw() == OP_CONST {
                                                     let c = constant_bits_at_it(tape, sc_row);
-                                                    if c <= 1024u64 && native_bound_matches_probe(tape, module, slen, probes, pi, last_shrink) {
+                                                    if c <= 1024u64 && native_bound_matches_probe_at(ec, slen, u32_pair(pi, last_shrink), r) {
                                                         if x86_branch_proves_ge_u32_it(tape, bl, slen, c + 1u64, tidx) {
                                                             bl_ge1 = true;
                                                         } else {
@@ -13923,7 +14663,7 @@ fn native_elide_proven_bounds(hctx: &NativeHoistCtx, v3_fn: U64) -> Unit {
     let cand_ro = &cand_ro_buf;
     let has_cand_ro = v3 && native_self_rec_ro_candidates(tape, module, function, probes, actions, cand_ro);
     let ec = NativeElideCtx::{
-        hctx: hctx; regions: regions; parents: parents; tin: tin; tout: tout;
+        hctx: hctx; regions: regions; parents: parents; ft_preds: ft_preds; tin: tin; tout: tout;
         lguards: lguards; klens: klens; act_lg: act_lg; empty_lg: empty_lg;
         lg_idx_head: lg_idx_head; lg_idx_next: lg_idx_next;
         lg_base_head: lg_base_head; lg_base_next: lg_base_next;
