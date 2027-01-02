@@ -1637,6 +1637,328 @@ def check_indirect_call_no_hoist(compiler: Path, work: Path):
     print("  [ok] OP_CALL_INDIRECT wrapper non-resizing / slot-reload check passed", flush=True)
 
 
+def _require_llvm_objdump() -> str:
+    env_bin = os.environ.get("LLVM_OBJDUMP") or os.environ.get("OBJDUMP")
+    if env_bin:
+        resolved = shutil.which(env_bin) or (env_bin if Path(env_bin).is_file() else None)
+        if resolved:
+            return resolved
+        raise AssertionError(f"LLVM_OBJDUMP/OBJDUMP={env_bin!r} not found")
+    found = shutil.which("llvm-objdump")
+    if not found:
+        raise AssertionError("llvm-objdump not found on PATH (set LLVM_OBJDUMP/OBJDUMP or install llvm)")
+    return found
+
+
+def _disasm_symbol(objdump: str, obj: Path, symbol: str) -> str:
+    res = run_cmd([objdump, "-d", "--no-show-raw-insn", f"--disassemble-symbols={symbol}", str(obj)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(
+            f"{objdump} failed on {obj} ({symbol}): rc={res.returncode}\n"
+            f"{res.stderr.decode('utf-8', 'replace')}"
+        )
+    text = res.stdout.decode("utf-8", "replace")
+    if f"<{symbol}>:" not in text:
+        raise AssertionError(f"missing symbol {symbol} in {obj}")
+    return text
+
+
+def _extract_innermost_backedge_loop(asm: str, backedge_re: str) -> str:
+    """Slice from the target address of the innermost backward loop branch up to that branch."""
+    addr_lines: list[tuple[int, str]] = []
+    for line in asm.splitlines():
+        m = re.match(r"^\s*([0-9a-fA-F]+):\s", line)
+        if m:
+            addr_lines.append((int(m.group(1), 16), line))
+    pat = re.compile(backedge_re)
+    best: tuple[int, int, int] | None = None
+    for i, (addr, line) in enumerate(addr_lines):
+        m = pat.search(line)
+        if m:
+            tgt = int(m.group(1), 16)
+            if tgt <= addr:
+                start_idx = next((j for j, (a, _) in enumerate(addr_lines) if a >= tgt), -1)
+                if 0 <= start_idx <= i:
+                    span = i - start_idx
+                    if best is None or span < best[0]:
+                        best = (span, start_idx, i)
+    if best is None:
+        raise AssertionError(f"loop backedge ({backedge_re}) not found in disassembly:\n{asm}")
+    _, start_idx, backedge_idx = best
+    return "\n".join(line for _, line in addr_lines[start_idx : backedge_idx + 1])
+
+
+def _extract_wasm_code_bodies(wasm: bytes) -> list[bytes]:
+    if not wasm.startswith(b"\x00asm\x01\x00\x00\x00"):
+        raise AssertionError("output is not a valid Wasm v1 module")
+    pos = 8
+
+    def read_uleb(buf: bytes, p: int) -> tuple[int, int]:
+        val = 0
+        shift = 0
+        while True:
+            b = buf[p]
+            p += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val, p
+            shift += 7
+
+    while pos < len(wasm):
+        sid = wasm[pos]
+        pos += 1
+        slen, pos = read_uleb(wasm, pos)
+        sec = wasm[pos : pos + slen]
+        pos += slen
+        if sid == 10:
+            p = 0
+            count, p = read_uleb(sec, p)
+            bodies: list[bytes] = []
+            for _ in range(count):
+                sz, p = read_uleb(sec, p)
+                bodies.append(sec[p : p + sz])
+                p += sz
+            return bodies
+    raise AssertionError("Wasm module missing code section")
+
+
+def check_indirect_call_bounds_and_tape_index(compiler: Path, work: Path) -> None:
+    """Verify OP_CALL_INDIRECT bounds-check preservation and TIDX_STRAIGHT_SCAN_LOW straight-line scan."""
+    from native_link import dewlink_command
+
+    objdump = _require_llvm_objdump()
+    bounds_fixture = ROOT / "fixtures" / "indirect-call-bounds.dew"
+    tidx_fixture = ROOT / "fixtures" / "tape-index-straight-scan.dew"
+    indirect_after_fns = (
+        "dw_indirect_after_dom_access",
+        "dw_indirect_after_branch_assert",
+        "dw_indirect_after_minlen",
+    )
+    indirect_loop_fns = (
+        "dw_indirect_in_loop_widened",
+        "dw_indirect_in_loop_len_guard",
+    )
+
+    # 1. x86_64: verify in-loop bounds check survives OP_CALL_INDIRECT (after call & widened/guarded loops)
+    #    and positive elision remains active; link & run on Linux x86_64 hosts.
+    x86_obj = work / "indirect_call_bounds.x86_64.o"
+    r_x86 = run_cmd([str(compiler), "--target=x86_64", "--os=linux", "--verify-ir", str(bounds_fixture)], timeout=30)
+    if r_x86.returncode != 0 or not r_x86.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"x86_64 indirect-call-bounds compile failed: rc={r_x86.returncode}\n"
+            f"{r_x86.stderr.decode('utf-8', 'replace')}"
+        )
+    x86_obj.write_bytes(r_x86.stdout)
+    for sym in indirect_after_fns:
+        asm = _disasm_symbol(objdump, x86_obj, sym)
+        call_m = re.search(r"\bcallq?\s+\*", asm)
+        if not call_m:
+            raise AssertionError(f"x86_64 {sym} missing indirect call:\n{asm}")
+        loop_body = _extract_innermost_backedge_loop(asm[call_m.end() :], r"\bjb\s+0x([0-9a-fA-F]+)")
+        if not re.search(r"\bjae\s+0x[0-9a-fA-F]+", loop_body):
+            raise AssertionError(f"x86_64 {sym} elided loop bounds check after OP_CALL_INDIRECT:\n{loop_body}")
+    for sym in indirect_loop_fns:
+        asm = _disasm_symbol(objdump, x86_obj, sym)
+        if not re.search(r"\bcallq?\s+\*", asm):
+            raise AssertionError(f"x86_64 {sym} missing indirect call:\n{asm}")
+        loop_body = _extract_innermost_backedge_loop(asm, r"\bjb\s+0x([0-9a-fA-F]+)")
+        if not re.search(r"\bjae\s+0x[0-9a-fA-F]+", loop_body):
+            raise AssertionError(f"x86_64 {sym} elided inner loop bounds check:\n{loop_body}")
+    for pos_sym in ("dw_positive_minlen_elide", "dw_positive_dom_access_elide"):
+        asm = _disasm_symbol(objdump, x86_obj, pos_sym)
+        loop_body = _extract_innermost_backedge_loop(asm, r"\bjb\s+0x([0-9a-fA-F]+)")
+        if re.search(r"\bjae\s+0x[0-9a-fA-F]+", loop_body):
+            raise AssertionError(f"x86_64 {pos_sym} kept unexpected bounds check inside loop:\n{loop_body}")
+    x86_ran = False
+    plat = host_platform()
+    if plat == "linux-x86_64":
+        x86_exe = work / "indirect_call_bounds.x86_64"
+        lnk = run_cmd(dewlink_command("linux-x86_64", x86_obj, x86_exe, "--compiler", compiler), timeout=30)
+        if lnk.returncode != 0:
+            raise AssertionError(f"x86_64 indirect-call-bounds link failed:\n{lnk.stderr.decode('utf-8', 'replace')}")
+        ev = run_cmd([str(x86_exe)], timeout=15)
+        if ev.returncode != 0:
+            raise AssertionError(f"x86_64 indirect-call-bounds runtime failed (rc={ev.returncode}, expected 0)")
+        x86_ran = True
+
+    # 2. aarch64: verify post-indirect-call and nested-loop bodies keep b.hs bounds branch, positive cases stay elided.
+    arm_obj = work / "indirect_call_bounds.aarch64.o"
+    r_arm = run_cmd([str(compiler), "--target=aarch64", "--os=linux", "--verify-ir", str(bounds_fixture)], timeout=30)
+    if r_arm.returncode != 0 or not r_arm.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"aarch64 indirect-call-bounds compile failed: rc={r_arm.returncode}\n"
+            f"{r_arm.stderr.decode('utf-8', 'replace')}"
+        )
+    arm_obj.write_bytes(r_arm.stdout)
+    for sym in indirect_after_fns:
+        asm = _disasm_symbol(objdump, arm_obj, sym)
+        call_m = re.search(r"\bblr\s+", asm)
+        if not call_m:
+            raise AssertionError(f"aarch64 {sym} missing indirect call `blr`:\n{asm}")
+        loop_body = _extract_innermost_backedge_loop(asm[call_m.end() :], r"\bb\.lo\s+0x([0-9a-fA-F]+)")
+        if not re.search(r"\bb\.hs\s+0x[0-9a-fA-F]+", loop_body):
+            raise AssertionError(f"aarch64 {sym} elided loop bounds check after OP_CALL_INDIRECT:\n{loop_body}")
+    for sym in indirect_loop_fns:
+        asm = _disasm_symbol(objdump, arm_obj, sym)
+        if not re.search(r"\bblr\s+", asm):
+            raise AssertionError(f"aarch64 {sym} missing indirect call `blr`:\n{asm}")
+        loop_body = _extract_innermost_backedge_loop(asm, r"\bb\.lo\s+0x([0-9a-fA-F]+)")
+        if not re.search(r"\bb\.hs\s+0x[0-9a-fA-F]+", loop_body):
+            raise AssertionError(f"aarch64 {sym} elided inner loop bounds check:\n{loop_body}")
+    for pos_sym in ("dw_positive_minlen_elide", "dw_positive_dom_access_elide"):
+        asm = _disasm_symbol(objdump, arm_obj, pos_sym)
+        loop_body = _extract_innermost_backedge_loop(asm, r"\bb\.lo\s+0x([0-9a-fA-F]+)")
+        if re.search(r"\bb\.hs\s+0x[0-9a-fA-F]+", loop_body):
+            raise AssertionError(f"aarch64 {pos_sym} kept unexpected bounds check inside loop:\n{loop_body}")
+
+    # 3. riscv64: verify post-indirect-call and nested-loop bltu bodies keep bgeu bounds check, positive cases stay elided.
+    rv_obj = work / "indirect_call_bounds.riscv64.o"
+    r_rv = run_cmd([str(compiler), "--target=riscv64", "--os=linux", "--verify-ir", str(bounds_fixture)], timeout=30)
+    if r_rv.returncode != 0 or not r_rv.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"riscv64 indirect-call-bounds compile failed: rc={r_rv.returncode}\n"
+            f"{r_rv.stderr.decode('utf-8', 'replace')}"
+        )
+    rv_obj.write_bytes(r_rv.stdout)
+    for sym in indirect_after_fns:
+        asm = _disasm_symbol(objdump, rv_obj, sym)
+        call_m = re.search(r"\bjalr\s+(?!ra\b)[a-z0-9]+\b", asm)
+        if not call_m:
+            raise AssertionError(f"riscv64 {sym} missing indirect call `jalr <reg>`:\n{asm}")
+        loop_body = _extract_innermost_backedge_loop(asm[call_m.end() :], r"\bbltu\s+[^,]+,\s*[^,]+,\s*0x([0-9a-fA-F]+)")
+        if not re.search(r"\bbgeu\s+", loop_body):
+            raise AssertionError(f"riscv64 {sym} elided loop bounds check after OP_CALL_INDIRECT:\n{loop_body}")
+    for sym in indirect_loop_fns:
+        asm = _disasm_symbol(objdump, rv_obj, sym)
+        if not re.search(r"\bjalr\s+(?!ra\b)[a-z0-9]+\b", asm):
+            raise AssertionError(f"riscv64 {sym} missing indirect call `jalr <reg>`:\n{asm}")
+        loop_body = _extract_innermost_backedge_loop(asm, r"\bbltu\s+[^,]+,\s*[^,]+,\s*0x([0-9a-fA-F]+)")
+        if not re.search(r"\bbgeu\s+", loop_body):
+            raise AssertionError(f"riscv64 {sym} elided inner loop bounds check:\n{loop_body}")
+    for pos_sym in ("dw_positive_minlen_elide", "dw_positive_dom_access_elide"):
+        asm = _disasm_symbol(objdump, rv_obj, pos_sym)
+        loop_body = _extract_innermost_backedge_loop(asm, r"\bbltu\s+[^,]+,\s*[^,]+,\s*0x([0-9a-fA-F]+)")
+        if re.search(r"\bbgeu\s+", loop_body):
+            raise AssertionError(f"riscv64 {pos_sym} kept unexpected bounds check inside loop:\n{loop_body}")
+
+    # 4. wasm32-wasi: verify codegen + in-loop unsigned bounds compare (i32.lt_u = 0x49 before if i32 = 0x04 0x7f)
+    #    on the 3 post-indirect-call functions plus the widened nested-loop function, and optional wasm-validate.
+    r_wasm = run_cmd([str(compiler), "--target=wasm32-wasi", "--verify-ir", str(bounds_fixture)], timeout=30)
+    if r_wasm.returncode != 0 or not r_wasm.stdout.startswith(b"\x00asm"):
+        raise AssertionError(
+            f"wasm32-wasi indirect-call-bounds compile failed: rc={r_wasm.returncode}\n"
+            f"{r_wasm.stderr.decode('utf-8', 'replace')}"
+        )
+    wasm_path = work / "indirect_call_bounds.wasm"
+    wasm_path.write_bytes(r_wasm.stdout)
+    bodies = _extract_wasm_code_bodies(r_wasm.stdout)
+    # Defined functions where `native_stamp_proven_bounds_it` controls Wasm bounds elision:
+    # (1) the 3 single-loop post-indirect-call functions (`call_indirect` before first `loop`), and
+    # (2) the widened nested-loop function (`loop` -> `loop` -> `if i32` before `call_indirect`).
+    # (Excludes `indirect_in_loop_len_guard`, whose `loop -> call_indirect -> loop` shape currently
+    # hits a pre-existing `wasm_encode.dew` Proof A&B elision independent of `RUNTIME_SVC_PROVEN_BOUNDS_BIT`.)
+    checked_wasm_fns = 0
+    for body in bodies:
+        ci = body.find(b"\x11")
+        if ci < 0:
+            continue
+        first_lp = body.find(b"\x03\x40")
+        if first_lp < 0:
+            continue
+        if first_lp > ci:
+            if_pos = body.find(b"\x04\x7f", first_lp)
+        else:
+            lp_inner = body.find(b"\x03\x40", first_lp + 2)
+            if_pos = body.find(b"\x04\x7f", lp_inner) if (lp_inner >= 0 and lp_inner < ci) else -1
+        if if_pos < 0:
+            continue
+        checked_wasm_fns += 1
+        if body[if_pos - 1] != 0x49:
+            raise AssertionError(
+                f"wasm32-wasi indirect-call loop elided i32.lt_u (0x49) bounds check before `if i32`: "
+                f"bytes={body[max(0, if_pos - 8):if_pos + 4].hex(' ')}"
+            )
+    if checked_wasm_fns < 4:
+        raise AssertionError(f"expected >= 4 wasm32-wasi indirect-call loop functions, found {checked_wasm_fns}")
+    wasm_validated = False
+    wasm_validate = shutil.which("wasm-validate")
+    if wasm_validate:
+        vr = run_cmd([wasm_validate, str(wasm_path)], timeout=15)
+        if vr.returncode != 0:
+            raise AssertionError(f"wasm-validate failed:\n{vr.stderr.decode('utf-8', 'replace')}")
+        wasm_validated = True
+
+    # 5. Straight-line tape_index_build_it (TIDX_STRAIGHT_SCAN_LOW) unit test via minimal schema+tape_index slice.
+    tidx_ran = False
+    if plat.startswith("linux-"):
+        arch = plat.split("-", 1)[1]
+        tidx_lines = (SELF_HOST_DIR / "20_midend" / "tape_index.dew").read_text(encoding="utf-8").splitlines()
+        end_idx = next((i for i, l in enumerate(tidx_lines) if l.startswith("fn tape_index_build_xmm_it(")), -1)
+        if end_idx < 0:
+            raise AssertionError("could not locate tape_index_build_xmm_it in self_host/20_midend/tape_index.dew")
+        tidx_slice = work / "tape_index_core.dew"
+        tidx_slice.write_text("\n".join(tidx_lines[:end_idx]) + "\n", encoding="utf-8")
+        tidx_stubs = work / "tape_index_stubs.dew"
+        tidx_stubs.write_text(
+            "const TAPE_OP_SCALAR_LIMIT: U32 = 64\n"
+            "const ACTIVE_MEMORY_OP_MASK: U64 = 7701951700992\n"
+            "const NORM_LINK_MASK2_LOW: U64 = 9252941257856525832u64\n"
+            "const NORM_LINK_MASK6_LOW: U64 = 1153064728881420320u64\n"
+            "fn compiler_phase(tag: U32) -> U32 { returns(r => r == 0u32); let _ = tag; 0u32 }\n"
+            "fn sl_sort_u32(arr: Words, n: U32) -> Unit { prove n <= U32_MAX; let _ = arr; let _ = n; }\n"
+            "fn binary_instruction(op: U32) -> Bool { returns(r => r || !r); op >= 65u32 && op < 582u32 }\n",
+            encoding="utf-8",
+        )
+        tidx_obj = work / "tape_index_straight_scan.o"
+        tidx_exe = work / "tape_index_straight_scan"
+        r_tidx = run_cmd(
+            [
+                str(compiler),
+                f"--target={arch}",
+                "--os=linux",
+                "--verify-ir",
+                str(SELF_HOST_DIR / "00_schema" / "ir_opcodes.dew"),
+                str(SELF_HOST_DIR / "00_schema" / "module_table.dew"),
+                str(SELF_HOST_DIR / "00_schema" / "native_bytes.dew"),
+                str(SELF_HOST_DIR / "00_schema" / "tape_core.dew"),
+                str(SELF_HOST_DIR / "00_schema" / "instruction_tape.dew"),
+                str(tidx_slice),
+                str(tidx_stubs),
+                str(tidx_fixture),
+            ],
+            timeout=30,
+        )
+        if r_tidx.returncode != 0 or not r_tidx.stdout.startswith(b"\x7fELF"):
+            raise AssertionError(
+                f"tape-index-straight-scan compile failed: rc={r_tidx.returncode}\n"
+                f"{r_tidx.stderr.decode('utf-8', 'replace')}"
+            )
+        tidx_obj.write_bytes(r_tidx.stdout)
+        lnk_t = run_cmd(
+            dewlink_command(plat, tidx_obj, tidx_exe, "--compiler", compiler, "--compiler-host"),
+            timeout=30,
+        )
+        if lnk_t.returncode != 0:
+            raise AssertionError(
+                f"tape-index-straight-scan link failed:\n{lnk_t.stderr.decode('utf-8', 'replace')}"
+            )
+        ev_t = run_cmd([str(tidx_exe)], timeout=15)
+        if ev_t.returncode != 0:
+            raise AssertionError(
+                f"tape-index-straight-scan failed with bitmask rc={ev_t.returncode} ({ev_t.returncode:#010b}, expected 0)"
+            )
+        tidx_ran = True
+
+    x86_note = "x86_64+run" if x86_ran else "x86_64"
+    wasm_note = "wasm32+validate" if wasm_validated else "wasm32(no wasm-validate)"
+    tidx_note = "tape_index+run" if tidx_ran else "tape_index(skipped non-linux)"
+    print(
+        f"  [ok] OP_CALL_INDIRECT bounds preservation & TIDX_STRAIGHT_SCAN_LOW check passed "
+        f"({x86_note}, aarch64, riscv64, {wasm_note}, {tidx_note})",
+        flush=True,
+    )
+
+
 def check_loop_version_soundness(compiler: Path, work: Path):
     """Audit #13: loop versioning must reject OP_CALL_INDIRECT and pre-read OP_GUARD_TRUE/ZERO/DIV_OVERFLOW."""
     src = work / "loop_ver_sound.dew"
@@ -2555,6 +2877,7 @@ def main() -> int:
             ("synthetic", lambda d: check_synthetic_unit_tests(compiler, d)),
             ("capacity", lambda d: check_capacity_overflows(compiler, d)),
             ("indirect_call", lambda d: check_indirect_call_no_hoist(compiler, d)),
+            ("indirect_bounds_tidx", lambda d: check_indirect_call_bounds_and_tape_index(compiler, d)),
             ("loop_version", lambda d: check_loop_version_soundness(compiler, d)),
             ("phi_zext", lambda d: check_phi_zext_dirty_upper32(compiler, d)),
             ("outer_const", lambda d: check_outer_const_no_orphan_scratch_mark(compiler, d)),
