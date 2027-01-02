@@ -1313,7 +1313,8 @@ local fn pchk_valid_branch_refine(
     tape: &InstructionTape,
     blk_cfg: Words,
     a1_a2: U64,
-    dst: U32
+    dst: U32,
+    has_pseudo_param: Bool
 ) -> Bool {
     let a1 = u32_low(a1_a2);
     let a2 = u32_high(a1_a2);
@@ -1350,6 +1351,9 @@ local fn pchk_valid_branch_refine(
     // Unwrap acyclic OP_I32_EQZ (flips polarity) and OP_BOOL_PROOF hops from `(&tape.items[br_row]).prop_1`.
     var cond = (&tape.items[br_row]).prop_1;
     if !pchk_row_valid(tape, cond) || cond >= br_row { return false; }
+    if has_pseudo_param && pchk_branch_mentions_pseudo(tape, dk, dt, daux, cond) {
+        return false;
+    }
     var eff_truth = br_truth;
     var uw = 0u32;
     while uw < 4u32 {
@@ -6639,7 +6643,7 @@ local fn pchk_valid_lemma_inst(
 }
 
 // ============================================================================
-// Phase 4 K_CORE Rules: Quantifiers & `old(...)` Snapshots (zero Array locals)
+// Phase 4 K_CORE Rules: Quantifiers & `old(...)` Snapshots (bounded scratch worklist for occurs-checks)
 // ============================================================================
 
 local fn pchk_quant_valid_elem_ty(ty: U32, bounded: Bool) -> Bool {
@@ -6782,7 +6786,715 @@ local fn pchk_quant_fact_in_range(
     false
 }
 
+local const PCHK_OCCURS_CAP: U32 = 512
+local const PCHK_OCCURS_PHI_CAP: U32 = 64
+local const PCHK_OCCURS_MEM: U32 = 1
+local const PCHK_OCCURS_CTRL: U32 = 2
+local const PCHK_OCCURS_RET: U32 = 4
+
+#locality("cold")
+local fn pchk_ord_matches(ord: U32, ord_range: U64, extra_ord: U32) -> Bool {
+    let lo = u32_low(ord_range);
+    let hi = u32_high(ord_range);
+    if ord >= lo && ord <= hi {
+        prove ord >= lo && ord <= hi
+        return true;
+    }
+    extra_ord != U32_MAX && ord == extra_ord
+}
+
+// Fail-closed SSA value-operand bitmask for occurs-checks (2=prop_1, 4=prop_2, 8=prop_3, 64=prop_6).
+// Returns 128 for unknown/unassigned opcodes, control/metadata rows, OP_PHI (handled separately),
+// OP_MATCH_TABLE, OP_SCRATCH_MARK, and OP_OBJECT_ELIDED/OP_OBJECT_FIELD_SLOT (linked or contiguous slots).
+#locality("cold")
+local fn pchk_ssa_link_mask(op: U32) -> U32 {
+    returns(m => m <= 128u32)
+    if op < 64u32 {
+        if op == OP_SELECT { return 70u32; }
+        if op == OP_RETURN || op == OP_BOOL_PROOF { return 6u32; }
+        if op == OP_CALL || op == OP_RUNTIME_CALL { return 4u32; }
+        if op == OP_MATCH_TABLE || op == OP_PHI { return 128u32; }
+        let bit = 1u64 << u32_pair(op, 0u32);
+        // {0:CONST, 1:PARAM, 8:OBJECT_ALLOC, 15:PARAM_U8, 29:BYTES_LITERAL}
+        if (536903939u64 & bit) != 0u64 { return 0u32; }
+        if (9252941257856525832u64 & bit) != 0u64 { return 2u32; }
+        if (1153064728881420320u64 & bit) != 0u64 { return 6u32; }
+        return 128u32;
+    }
+    if op == OP_REBRAND || op == OP_MEM_LOAD || op == OP_CALL_RESULT ||
+        op == OP_PROOF_BEGIN || op == OP_PROOF_OBJ_SIZE || op == OP_TASK_JOIN_CHECK {
+        return 2u32;
+    }
+    if op == OP_MEM_STORE || op == OP_SPAN_MAKE || op == OP_VEC_SHUFFLE ||
+        op == OP_VEC_UAVG || op == OP_PROOF_PTR_OK {
+        return 6u32;
+    }
+    if op == OP_PROOF_NONDET || op == OP_STACK_ALLOCA || op == OP_ADDR_STATIC ||
+        op == OP_ADDR_FUNC || op == OP_WASM_GLOBAL_GET || op == OP_MEM_FENCE {
+        return 0u32;
+    }
+    if op_is_fma(op) || op == OP_PROOF_EXISTS || op == OP_PROOF_FORALL { return 14u32; }
+    if op == OP_VEC_SELECT || packed_mem_op(op) || native_effect_arg_link_op(op) { return 4u32; }
+    if op >= OP_MATH_FIRST && op <= OP_MATH_LAST { return proof_math_link_mask(op); }
+    // Exact assigned scalar/FP/ext/vector opcode ranges (rejecting all unassigned gaps in [65, 630)).
+    if (op >= OP_I32_EQZ && op <= OP_F32_NEG) ||
+        (op >= OP_F32_SQRT && op <= OP_F64_TRUNC) ||
+        (op >= OP_F64_SQRT && op <= OP_F64_FMSUB) ||
+        (op >= OP_I64_EXTEND_I32_S && op <= OP_I64_TRUNC_SAT_F64_U) ||
+        (op >= OP_F32_CONVERT_I32_S && op <= OP_DEWIR_EXT_LAST) ||
+        (op >= OP_VEC_FIRST && op <= OP_VEC_F16_EXTRACT) ||
+        (op >= OP_VEC_SHL && op <= OP_VEC_LAST) ||
+        (op >= OP_VEC_SMIN && op <= OP_VEC_PERM4) {
+        return if high_op_is_binary(op) { 6u32 } else { 2u32 };
+    }
+    128u32
+}
+
+#locality("cold")
+local fn pchk_op_reads_mem(op: U32) -> Bool {
+    returns(ok => !ok || op <= OP_PROOF_OBJ_SIZE)
+    if op > OP_PROOF_OBJ_SIZE { return false; }
+    prove op <= OP_PROOF_OBJ_SIZE
+    op == OP_MEM_LOAD || op == OP_OBJECT_LOAD || op == OP_DEFERRED_LOAD ||
+        op == OP_OBJECT_COPY ||
+        op == OP_BYTES_LEN || op == OP_BYTES_LOAD8 ||
+        (op >= OP_BYTES_REDUCE_SUM && op <= OP_BYTES_COUNT) ||
+        op == OP_FAT_PTR_DATA || op == OP_FAT_PTR_META ||
+        op == OP_SEQ_FROM_ARRAY || op == OP_WASM_GLOBAL_GET ||
+        op == OP_ATOMIC_LOAD || op == OP_TASK_JOIN_CHECK ||
+        op == OP_PROOF_PTR_OK || op == OP_PROOF_OBJ_SIZE ||
+        op == OP_CALL || op == OP_RUNTIME_CALL ||
+        packed_mem_op(op) ||
+        (op != OP_MEM_FENCE && native_mut_effect_op(op))
+}
+
+#locality("cold")
+local fn pchk_wl_push_row(tape: &InstructionTape, wl: Words, child: U32, allow_zero: Bool) -> Bool {
+    if child == 0u32 { return allow_zero; }
+    if !pchk_row_valid(tape, child) { return false; }
+    let n = wl.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if wl[i] == child { return true; }
+        i = i + 1u32;
+    }
+    if n >= PCHK_OCCURS_CAP { return false; }
+    wl.push(child);
+    true
+}
+
+#locality("cold")
+local fn pchk_wl_push_call(tape: &InstructionTape, wl: Words, row: U32) -> Bool {
+    if !pchk_row_valid(tape, row) { return false; }
+    prove row >= TAPE_FIRST_NODE
+    if !pchk_wl_push_row(tape, wl, (&tape.items[row]).prop_2, true) { return false; }
+    let p5 = (&tape.items[row]).prop_5;
+    let cty = (&tape.items[row]).item_type.raw();
+    if p5 >= U32_SIGN_BIT && p5 < HOME_CALL_XMM_TAG && (cty < TY_VEC_FIRST || cty > TY_VEC_LAST) {
+        return pchk_wl_push_row(tape, wl, p5 & U32_LOW31_MASK, false);
+    }
+    true
+}
+
+#locality("cold")
+local fn pchk_wl_seed_ctrl(tape: &InstructionTape, wl: Words) -> Bool {
+    let tlen = tape.len();
+    if tlen <= TAPE_FIRST_NODE { return true; }
+    var r = TAPE_FIRST_NODE;
+    while r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        let cop = (&tape.items[r]).kind.raw();
+        if cop == OP_BRANCH || cop == OP_MATCH_TABLE {
+            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_1, false) { return false; }
+        }
+        r = r + 1u32;
+    }
+    true
+}
+
+#locality("cold")
+local fn pchk_wl_seed_ret(tape: &InstructionTape, wl: Words) -> Bool {
+    let tlen = tape.len();
+    if tlen <= TAPE_FIRST_NODE { return true; }
+    var r = TAPE_FIRST_NODE;
+    while r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        if (&tape.items[r]).kind.raw() == OP_RETURN {
+            let rv = (&tape.items[r]).prop_1;
+            if rv != 0u32 && rv != TAPE_UNIT_NODE {
+                if !pchk_wl_push_row(tape, wl, rv, false) { return false; }
+            }
+            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, true) { return false; }
+        }
+        r = r + 1u32;
+    }
+    true
+}
+
+#locality("cold")
+local fn pchk_wl_seed_mem(tape: &InstructionTape, wl: Words) -> Bool {
+    let tlen = tape.len();
+    if tlen <= TAPE_FIRST_NODE { return true; }
+    var r = TAPE_FIRST_NODE;
+    while r < tlen {
+        invariant r <= tlen
+        decreases tlen - r
+        let mop = (&tape.items[r]).kind.raw();
+        if mop == OP_MEM_STORE || mop == OP_OBJECT_STORE ||
+            mop == OP_OBJECT_REPLACE || mop == OP_OBJECT_REGION || mop == OP_FAT_PTR_MAKE {
+            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_1, false) ||
+                !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, false) {
+                return false;
+            }
+        } else if mop == OP_CALL {
+            if !pchk_wl_push_call(tape, wl, r) { return false; }
+        } else if (mop >= OP_PACKED_STORE_F64X4 && mop <= OP_PACKED_STORE_U64X4) ||
+            (mop >= OP_PACKED_STORE_U8 && mop <= OP_PACKED_STORE_U64) ||
+            (mop >= OP_PACKED_128_STORE_FIRST && mop <= OP_PACKED_128_LAST) {
+            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, false) { return false; }
+        } else if mop == OP_MEM_FENCE {
+            if (&tape.items[r]).prop_2 != 0u32 { return false; }
+        } else if native_mut_effect_op(mop) {
+            let opt = mop == OP_CPU_PRIV || mop == OP_HOST_STACK_OP;
+            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, opt) { return false; }
+        } else if mop == OP_RUNTIME_CALL {
+            let mact = array_action((&tape.items[r]).prop_1);
+            if mact != 1u32 && mact != 2u32 {
+                if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, true) { return false; }
+            }
+        }
+        r = r + 1u32;
+    }
+    true
+}
+
+#locality("cold")
+local fn pchk_wl_push_phi(tape: &InstructionTape, wl: Words, cur: U32) -> Bool {
+    let owner = (&tape.items[cur]).prop_2;
+    if !pchk_row_valid(tape, owner) || (&tape.items[owner]).kind.raw() != OP_BLOCK {
+        return false;
+    }
+    let tlen = tape.len();
+    var in_cnt = 0u32;
+    if tlen > TAPE_FIRST_NODE {
+        var r = TAPE_FIRST_NODE;
+        while r < tlen {
+            invariant r <= tlen
+            decreases tlen - r
+            if (&tape.items[r]).kind.raw() == OP_EDGE_MOVE && (&tape.items[r]).prop_6 == cur {
+                if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_1, false) { return false; }
+                in_cnt = in_cnt + 1u32;
+            }
+            r = r + 1u32;
+        }
+    }
+    var mv = (&tape.items[cur]).prop_1;
+    var ms = 0u32;
+    while mv != 0u32 && ms < PCHK_OCCURS_CAP {
+        invariant ms <= PCHK_OCCURS_CAP
+        decreases PCHK_OCCURS_CAP - ms
+        if !pchk_row_valid(tape, mv) || (&tape.items[mv]).kind.raw() != OP_EDGE_MOVE ||
+            (&tape.items[mv]).prop_6 != cur {
+            return false;
+        }
+        if !pchk_wl_push_row(tape, wl, (&tape.items[mv]).prop_1, false) { return false; }
+        mv = (&tape.items[mv]).prop_5;
+        ms = ms + 1u32;
+    }
+    mv == 0u32 && in_cnt != 0u32
+}
+
+// Conservative, bounded, non-recursive occurs-check over `tape`.
+// Returns true if `root_row` (plus any `PCHK_OCCURS_*` seeded roots) may transitively depend on
+// an `OP_PARAM`/`OP_PARAM_U8` ordinal in inclusive `ord_range` or equal to `extra_ord` (unless
+// `U32_MAX`), or if any visited row is invalid, malformed, unknown, or exhausts the worklist cap.
+#locality("cold")
+local fn pchk_row_mentions_ord(
+    tape: &InstructionTape,
+    root_row: U32,
+    ord_range: U64,
+    extra_ord: U32,
+    flags: U32
+) -> Bool {
+    if flags == 0u32 {
+        if !pchk_row_valid(tape, root_row) { return true; }
+        let op0 = (&tape.items[root_row]).kind.raw();
+        if op0 == OP_PARAM || op0 == OP_PARAM_U8 {
+            return pchk_ord_matches((&tape.items[root_row]).prop_1, ord_range, extra_ord);
+        }
+        if !pchk_op_reads_mem(op0) && pchk_ssa_link_mask(op0) == 0u32 {
+            return native_effect_arg_link_op(op0) && (&tape.items[root_row]).prop_2 != 0u32;
+        }
+    } else if root_row != 0u32 && !pchk_row_valid(tape, root_row) {
+        return true;
+    }
+    scratch {
+        let wl: Array<U32> = [];
+        if root_row != 0u32 { wl.push(root_row); }
+        var checked_mem = false;
+        var checked_ctrl = false;
+        var phi_scans = 0u32;
+        if (flags & PCHK_OCCURS_MEM) != 0u32 {
+            checked_mem = true;
+            if !pchk_wl_seed_mem(tape, &wl) { return true; }
+        }
+        if (flags & (PCHK_OCCURS_MEM | PCHK_OCCURS_CTRL)) != 0u32 {
+            checked_ctrl = true;
+            if !pchk_wl_seed_ctrl(tape, &wl) { return true; }
+        }
+        if (flags & PCHK_OCCURS_RET) != 0u32 {
+            if !pchk_wl_seed_ret(tape, &wl) { return true; }
+        }
+        var wi = 0u32;
+        while wi < wl.length && wi < PCHK_OCCURS_CAP {
+            invariant wi <= PCHK_OCCURS_CAP
+            decreases PCHK_OCCURS_CAP - wi
+            let cur = wl[wi];
+            wi = wi + 1u32;
+            if !pchk_row_valid(tape, cur) { return true; }
+            let op = (&tape.items[cur]).kind.raw();
+            if op == OP_PARAM || op == OP_PARAM_U8 {
+                if pchk_ord_matches((&tape.items[cur]).prop_1, ord_range, extra_ord) { return true; }
+                continue;
+            }
+            if op == OP_PHI {
+                if phi_scans >= PCHK_OCCURS_PHI_CAP || !pchk_wl_push_phi(tape, &wl, cur) {
+                    return true;
+                }
+                phi_scans = phi_scans + 1u32;
+                if !checked_ctrl {
+                    checked_ctrl = true;
+                    if !pchk_wl_seed_ctrl(tape, &wl) { return true; }
+                }
+                continue;
+            }
+            let mask = pchk_ssa_link_mask(op);
+            if mask == 128u32 { return true; }
+            if mask == 0u32 && native_effect_arg_link_op(op) && (&tape.items[cur]).prop_2 != 0u32 {
+                return true;
+            }
+            if (op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS) &&
+                pchk_ord_matches((&tape.items[cur]).prop_4, ord_range, extra_ord) {
+                return true;
+            }
+            if op == OP_CALL {
+                if !pchk_wl_push_call(tape, &wl, cur) { return true; }
+            } else {
+                if (mask & 2u32) != 0u32 {
+                    let p1 = (&tape.items[cur]).prop_1;
+                    let p1_unit = (op == OP_RETURN || op == OP_ARG_LINK) && p1 == TAPE_UNIT_NODE;
+                    let p1_opt = op == OP_RETURN || op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS;
+                    if !p1_unit && !pchk_wl_push_row(tape, &wl, p1, p1_opt) { return true; }
+                }
+                if (mask & 4u32) != 0u32 {
+                    let p2_opt = op == OP_ARG_LINK || op == OP_RUNTIME_CALL || op == OP_RETURN ||
+                        op == OP_BOOL_PROOF || op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS ||
+                        op == OP_CPU_PRIV || op == OP_HOST_STACK_OP;
+                    if !pchk_wl_push_row(tape, &wl, (&tape.items[cur]).prop_2, p2_opt) { return true; }
+                }
+                if (mask & 8u32) != 0u32 {
+                    if !pchk_wl_push_row(tape, &wl, (&tape.items[cur]).prop_3, op_is_fma(op)) {
+                        return true;
+                    }
+                }
+                if (mask & 64u32) != 0u32 {
+                    let p6 = (&tape.items[cur]).prop_6;
+                    let sc = if p6 != 0u32 { p6 } else { (&tape.items[cur]).prop_3 };
+                    if !pchk_wl_push_row(tape, &wl, sc, false) { return true; }
+                }
+                if op == OP_BOOL_PROOF && (&tape.items[cur]).prop_4 != 0u32 {
+                    if !pchk_wl_push_row(tape, &wl, (&tape.items[cur]).prop_3, true) { return true; }
+                }
+            }
+            if !checked_mem && pchk_op_reads_mem(op) {
+                checked_mem = true;
+                if !pchk_wl_seed_mem(tape, &wl) { return true; }
+                if !checked_ctrl {
+                    checked_ctrl = true;
+                    if !pchk_wl_seed_ctrl(tape, &wl) { return true; }
+                }
+            }
+        }
+        if wi < wl.length { return true; }
+    }
+    false
+}
+
+#locality("cold")
+fn pchk_branch_mentions_pseudo(
+    tape: &InstructionTape,
+    dk: U32,
+    dt: U32,
+    daux: U32,
+    cond: U32
+) -> Bool {
+    let pr = u32_pair(32u32, U32_MAX);
+    prove u32_low(pr) == 32u32
+    let tf = if dk == PFACT_ARR_MIN_LEN { PCHK_OCCURS_MEM } else { 0u32 };
+    if pchk_row_mentions_ord(tape, dt, pr, U32_MAX, tf) { return true; }
+    if dk == PFACT_REL_LT || dk == PFACT_REL_LE || dk == PFACT_REL_EQ || dk == PFACT_REL_NE {
+        if pchk_row_mentions_ord(tape, daux, pr, U32_MAX, 0u32) { return true; }
+    } else if dk == PFACT_IDX_LT_LEN {
+        if pchk_row_mentions_ord(tape, daux, pr, U32_MAX, PCHK_OCCURS_MEM) { return true; }
+    }
+    pchk_row_mentions_ord(tape, cond, pr, U32_MAX, 0u32)
+}
+
+#locality("cold")
+local fn pchk_export_fact_mentions_qsk(
+    tape: &InstructionTape,
+    fk: U32,
+    tgt: U32,
+    aux: U32
+) -> Bool {
+    let qsk = u32_pair(PSIDE_SKOLEM_ORD_BASE, PSIDE_RET_BINDER_ORD);
+    prove u32_low(qsk) == PSIDE_SKOLEM_ORD_BASE
+    let tf = if fk == PFACT_ARR_MIN_LEN { PCHK_OCCURS_MEM } else { 0u32 };
+    if pchk_row_mentions_ord(tape, tgt, qsk, U32_MAX, tf) { return true; }
+    if fk == PFACT_REL_LT || fk == PFACT_REL_LE || fk == PFACT_REL_EQ || fk == PFACT_REL_NE {
+        return pchk_row_mentions_ord(tape, aux, qsk, U32_MAX, 0u32);
+    }
+    if fk == PFACT_IDX_LT_LEN {
+        return pchk_row_mentions_ord(tape, aux, qsk, U32_MAX, PCHK_OCCURS_MEM);
+    }
+    if fk == PFACT_PTR_VALID && aux != 0u32 {
+        return pchk_row_mentions_ord(tape, aux, qsk, U32_MAX, 0u32);
+    }
+    false
+}
+
+// Recognizes only synthetic `PFACT_REL_*` obligation/phase-marker placeholders (never skips real
+// `fl == 0, lo == 0, hi == 0` or valid `OP_BLOCK`-scoped `hi == 0` `PFACT_REL_*` facts). Under
+// `strict` (`K_CORE`), only `lo == 2` markers are skipped; in `K_EXT` (`!strict`), the `hi == 1`
+// `POB_BY_CASES`/`POB_BY_BMC` exemption overlaps `hi <= 1` premises in `pchk_valid_rel_trans` and
+// `pchk_valid_rel_arith_transfer` (`SUB`/`SHL`), so it can still derive a `K_EXT`-only `hi == 0`
+// relational fact without entering `K_CORE`.
+#locality("cold")
+local fn pchk_is_synth_rel_fact(
+    fact_table: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    ob_recs: Words,
+    b: U32,
+    strict: Bool
+) -> Bool {
+    if b > fact_table.length || fact_table.length - b < PFACT_REC_STRIDE { return false; }
+    let fk = fact_table[b];
+    let tgt = fact_table[b + 1u32];
+    let aux = fact_table[b + 2u32];
+    let lo = fact_table[b + 3u32];
+    let hi = fact_table[b + 4u32];
+    let fl = fact_table[b + 5u32];
+    let row_or_glob = fl == 0u32 || fl == PFACT_SCOPE_ROW;
+    let lo_is_blk = pchk_row_valid(tape, lo) && (&tape.items[lo]).kind.raw() == OP_BLOCK;
+    if fk == PFACT_REL_EQ && lo == 2u32 && hi <= 1u32 &&
+        (fl == 0u32 || (fl == PFACT_SCOPE_ROW && (hi == 1u32 || !lo_is_blk))) {
+        return true;
+    }
+    if fk == PFACT_REL_LT && (aux & U32_SIGN_BIT) != 0u32 && lo == 2u32 && hi <= 1u32 && row_or_glob {
+        return true;
+    }
+    if strict { return false; }
+    if (fk == PFACT_REL_LE || fk == PFACT_REL_LT) && (aux & U32_SIGN_BIT) != 0u32 &&
+        lo <= 1u32 && hi == 0u32 && row_or_glob {
+        return true;
+    }
+    if fk == PFACT_REL_EQ && fl == 0u32 && lo == 1u32 && hi == 0u32 { return true; }
+    if fk == PFACT_REL_EQ && fl == PFACT_SCOPE_ROW && lo <= 1u32 && hi == 0u32 { return true; }
+    if pside.length == 0u32 { return false; }
+    if fk == PFACT_REL_EQ && (fl == PFACT_SCOPE_PARAM || fl == PFACT_SCOPE_RETURN) &&
+        lo == 0u32 && hi == 0u32 {
+        return true;
+    }
+    if fk == PFACT_REL_EQ && row_or_glob && lo == 0u32 && hi == 2u32 { return true; }
+    if fk == PFACT_REL_EQ && fl == 0u32 && lo == 0u32 && hi == 1u32 && tgt == pside[0] {
+        let n_obs = ob_recs.length;
+        if aux < n_obs {
+            let arec = ob_recs[aux];
+            if arec <= pside.length && pside.length - arec >= PSIDE_REC_STRIDE &&
+                pside[arec + 1u32] == POB_BY_CASES {
+                return true;
+            }
+        }
+        var oi = 0u32;
+        while oi < n_obs {
+            invariant oi <= n_obs
+            decreases n_obs - oi
+            let rec = ob_recs[oi];
+            if rec <= pside.length && pside.length - rec >= PSIDE_REC_STRIDE &&
+                pside[rec + 1u32] == POB_BY_BMC && pside[rec + 4u32] == aux {
+                return true;
+            }
+            oi = oi + 1u32;
+        }
+    }
+    false
+}
+
+#locality("cold")
+local fn pchk_prior_fact_mentions_ord(
+    fact_table: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    ob_recs: Words,
+    fid_ord: U64,
+    strict: Bool
+) -> Bool {
+    var cur = u32_low(fid_ord);
+    let target_ord = u32_high(fid_ord);
+    let r = u32_pair(target_ord, target_ord);
+    let n_facts = fact_table.length / PFACT_REC_STRIDE;
+    var hops = 0u32;
+    while hops < 16u32 {
+        invariant hops <= 16u32
+        decreases 16u32 - hops
+        if cur >= n_facts { return true; }
+        let b = pchk_fact_base(cur);
+        let fk = fact_table[b];
+        let tgt = fact_table[b + 1u32];
+        let aux = fact_table[b + 2u32];
+        let lo = fact_table[b + 3u32];
+        if fk == PFACT_QUANT_FORALL || fk == PFACT_QUANT_EXISTS {
+            if tgt != 0u32 && pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32) { return true; }
+            if aux != 0u32 && pchk_row_mentions_ord(tape, aux, r, U32_MAX, 0u32) { return true; }
+            if lo >= cur { return true; }
+            cur = lo;
+            hops = hops + 1u32;
+            continue;
+        }
+        if fk == PFACT_MEM_ASSIGNS { return false; }
+        if fk == PFACT_TAG_IDX_LT_LEN { return lo == target_ord; }
+        if fk == PFACT_LEMMA_PRE {
+            if (tgt & U32_SIGN_BIT) != 0u32 {
+                return pside.length == 0u32 || (tgt & U32_LOW31_MASK) >= ob_recs.length;
+            }
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32);
+        }
+        if fk == PFACT_REL_LT || fk == PFACT_REL_LE || fk == PFACT_REL_EQ || fk == PFACT_REL_NE {
+            if pchk_is_synth_rel_fact(fact_table, tape, pside, ob_recs, b, strict || hops > 0u32) {
+                return false;
+            }
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32) ||
+                pchk_row_mentions_ord(tape, aux, r, U32_MAX, 0u32);
+        }
+        if fk == PFACT_IDX_LT_LEN {
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32) ||
+                pchk_row_mentions_ord(tape, aux, r, U32_MAX, PCHK_OCCURS_MEM);
+        }
+        if fk == PFACT_ARR_MIN_LEN || fk == PFACT_ARR_MAX_LEN {
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, PCHK_OCCURS_MEM);
+        }
+        if fk == PFACT_OLD_SNAP || fk == PFACT_PTR_OFFSET_OK {
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32) ||
+                pchk_row_mentions_ord(tape, aux, r, U32_MAX, 0u32);
+        }
+        if fk == PFACT_PTR_VALID {
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32) ||
+                (aux != 0u32 && pchk_row_mentions_ord(tape, aux, r, U32_MAX, 0u32));
+        }
+        if fk == PFACT_WINDOW_FIT {
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32) ||
+                pchk_row_mentions_ord(tape, aux, r, U32_MAX, 0u32) ||
+                (lo != 0u32 && pchk_row_mentions_ord(tape, lo, r, U32_MAX, 0u32));
+        }
+        if fk == PFACT_UINTERVAL || fk == PFACT_SINTERVAL ||
+            fk == PFACT_UINTERVAL64 || fk == PFACT_SINTERVAL64 ||
+            fk == PFACT_KNOWN_BITS || fk == PFACT_TAG_EQ || fk == PFACT_NO_WRAP ||
+            fk == PFACT_MATH_NONNEG || fk == PFACT_PTR_NONNULL {
+            return pchk_row_mentions_ord(tape, tgt, r, U32_MAX, 0u32);
+        }
+        return true;
+    }
+    true
+}
+
+// Precondition: caller (`pchk_skolem_is_fresh`) has already verified `PCHK_OCCURS_CTRL | PCHK_OCCURS_RET`
+// on `tape` (covering multi-return `OP_RETURN.prop_2`), so `single_ret != 0` only needs to check `single_ret`.
+#locality("cold")
+local fn pchk_ret_mentions_ord(tape: &InstructionTape, single_ret: U32, target_ord: U32) -> Bool {
+    let r = u32_pair(target_ord, target_ord);
+    if single_ret != 0u32 {
+        prove single_ret != 0u32
+        return pchk_row_mentions_ord(tape, single_ret, r, U32_MAX, 0u32);
+    }
+    let tlen = tape.len();
+    if tlen <= TAPE_FIRST_NODE { return true; }
+    let last_op = (&tape.items[tlen - 1u32]).kind.raw();
+    if !ir_is_terminator(last_op) {
+        return true;
+    }
+    pchk_row_mentions_ord(tape, 0u32, r, U32_MAX, PCHK_OCCURS_RET)
+}
+
+#locality("cold")
+local fn pchk_pside_opnd_mentions_ord(
+    tape: &InstructionTape,
+    opnd: U32,
+    mlen: U32,
+    ord_sr: U64
+) -> Bool {
+    if opnd == 0u32 { return false; }
+    let target_ord = u32_low(ord_sr);
+    let tag = opnd & PSIDE_TAG_MASK;
+    let val = opnd & PSIDE_VAL_MASK;
+    if tag == PSIDE_LOCAL_TAG {
+        prove tag == PSIDE_LOCAL_TAG
+        return val >= mlen || (val % TAPE_STRIDE) != 0u32;
+    }
+    if tag == PSIDE_PARAM_TAG {
+        if val == target_ord { return true; }
+        if val == PSIDE_RET_BINDER_ORD {
+            return pchk_ret_mentions_ord(tape, u32_high(ord_sr), target_ord);
+        }
+        return false;
+    }
+    if tag == 0u32 {
+        return pchk_row_mentions_ord(tape, opnd, u32_pair(target_ord, target_ord), U32_MAX, 0u32);
+    }
+    true
+}
+
+#locality("cold")
+local fn pchk_pside_scan_mask(op: U32) -> U32 {
+    returns(m => m <= 128u32)
+    // `OP_BLOCK` and unstripped frontend-dead metadata rows (including `OP_SPAN_MAKE`) carry no
+    // encoded/remapped host value operands in `pside` (`proof_mini_operand_mask` returns 0 for
+    // them); `OP_PHI` value inputs are scanned via `OP_EDGE_MOVE`. Keep `OP_SCRATCH_MARK`,
+    // `OP_OBJECT_ELIDED`, and `OP_OBJECT_FIELD_SLOT` fail-closed (128).
+    if op == OP_BLOCK || op == OP_PHI ||
+        op == OP_BINDING || op == OP_DEBUG || op == OP_TOMBSTONE ||
+        op == OP_MUTABLE_SNAPSHOT || op == OP_LOOP_CONTEXT ||
+        op == OP_PATTERN_STATE || op == OP_PATTERN_BINDING || op == OP_PATTERN_SLOT ||
+        op == OP_GENERIC_BINDINGS || op == OP_GENERIC_ALIAS ||
+        op == OP_TAG_FACT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE ||
+        op == OP_PLANNER_BARRIER || op == OP_SPAN_MAKE {
+        return 0u32;
+    }
+    // `proof_build_mini` encodes/remaps only `prop_1` of `OP_BOOL_PROOF` (and only `prop_2` of
+    // `OP_CALL`, leaving `prop_5` raw); no `pside` consumer interprets those unencoded words as operands.
+    if op == OP_BOOL_PROOF { return 2u32; }
+    if op == OP_BRANCH || op == OP_EDGE_MOVE { return 70u32; }
+    if op == OP_EDGE { return 12u32; }
+    if op == OP_SELECT { return 14u32; }
+    pchk_ssa_link_mask(op)
+}
+
+#locality("cold")
+local fn pchk_pside_mentions_ord(
+    tape: &InstructionTape,
+    pside: Words,
+    ob_recs: Words,
+    ord_sr: U64
+) -> Bool {
+    let target_ord = u32_low(ord_sr);
+    let single_ret = u32_high(ord_sr);
+    let r = u32_pair(target_ord, target_ord);
+    let n_obs = ob_recs.length;
+    var checked_host_mem = false;
+    var oi = 0u32;
+    while oi < n_obs {
+        invariant oi <= n_obs
+        decreases n_obs - oi
+        let rec = ob_recs[oi];
+        oi = oi + 1u32;
+        if rec > pside.length || pside.length - rec < PSIDE_REC_STRIDE { return true; }
+        let ob_k = pside[rec + 1u32];
+        let mlen = pside[rec + 6u32];
+        if proof_ob_is_non_mini(ob_k) {
+            if ob_k != POB_BY_RW && ob_k != POB_BY_SIMP && mlen != 0u32 { return true; }
+            continue;
+        }
+        if ob_k == POB_OBTAIN {
+            let ob_sk = PSIDE_SKOLEM_ORD_BASE + ((pside[rec + 7u32] >> PSIDE_LEX_IDX_SHIFT) & PSIDE_LEX_MASK);
+            if ob_sk == target_ord { return true; }
+        }
+        if (ob_k == POB_NO_OVERFLOW || ob_k == POB_PTR_BOUNDS) && pside[rec] != 0u32 {
+            if pchk_row_mentions_ord(tape, pside[rec], r, U32_MAX, 0u32) { return true; }
+        }
+        let mbase = rec + PSIDE_REC_STRIDE;
+        if mlen > pside.length - mbase || (mlen % TAPE_STRIDE) != 0u32 { return true; }
+        if pchk_pside_opnd_mentions_ord(tape, pside[rec + 4u32], mlen, ord_sr) { return true; }
+        var off = 0u32;
+        while mlen - off >= TAPE_STRIDE {
+            invariant off <= mlen
+            decreases mlen - off
+            let mr = mbase + off;
+            off = off + TAPE_STRIDE;
+            let mop = pside[mr];
+            if mop == OP_PARAM || mop == OP_PARAM_U8 {
+                let ord = pside[mr + 1u32];
+                if ord == target_ord { return true; }
+                if ord == PSIDE_RET_BINDER_ORD && pchk_ret_mentions_ord(tape, single_ret, target_ord) {
+                    return true;
+                }
+                continue;
+            }
+            let mask = pchk_pside_scan_mask(mop);
+            if mask == 128u32 { return true; }
+            if mask == 0u32 && native_effect_arg_link_op(mop) && pside[mr + 2u32] != 0u32 {
+                return true;
+            }
+            if (mop == OP_PROOF_FORALL || mop == OP_PROOF_EXISTS) && pside[mr + 4u32] == target_ord {
+                return true;
+            }
+            if (mask & 2u32) != 0u32 && pchk_pside_opnd_mentions_ord(tape, pside[mr + 1u32], mlen, ord_sr) {
+                return true;
+            }
+            if (mask & 4u32) != 0u32 && pchk_pside_opnd_mentions_ord(tape, pside[mr + 2u32], mlen, ord_sr) {
+                return true;
+            }
+            if (mask & 8u32) != 0u32 && pchk_pside_opnd_mentions_ord(tape, pside[mr + 3u32], mlen, ord_sr) {
+                return true;
+            }
+            if (mask & 64u32) != 0u32 && pchk_pside_opnd_mentions_ord(tape, pside[mr + 6u32], mlen, ord_sr) {
+                return true;
+            }
+            if !checked_host_mem && pchk_op_reads_mem(mop) {
+                checked_host_mem = true;
+                if pchk_row_mentions_ord(tape, 0u32, r, U32_MAX, PCHK_OCCURS_MEM) { return true; }
+            }
+        }
+    }
+    false
+}
+
+#locality("cold")
+local fn pchk_skolem_is_fresh(
+    fact_table: Words,
+    state_buf: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    ob_recs: Words,
+    sk_sr: U64
+) -> Bool {
+    let sk_ord = u32_low(sk_sr);
+    if pchk_row_mentions_ord(tape, 0u32, u32_pair(sk_ord, sk_ord), U32_MAX, PCHK_OCCURS_CTRL | PCHK_OCCURS_RET) {
+        return false;
+    }
+    let n_facts = state_buf.length;
+    var fid = 0u32;
+    while fid < n_facts {
+        invariant fid <= n_facts
+        decreases n_facts - fid
+        let st = state_buf[fid] & 3u32;
+        if st != 0u32 &&
+            pchk_prior_fact_mentions_ord(fact_table, tape, pside, ob_recs, u32_pair(fid, sk_ord), st == 2u32) {
+            return false;
+        }
+        fid = fid + 1u32;
+    }
+    if pside.length != 0u32 && pchk_pside_mentions_ord(tape, pside, ob_recs, sk_sr) {
+        return false;
+    }
+    true
+}
+
 // Rule A: `PF_FORALL_INTRO(dst, a1, a2)`.
+#locality("cold")
 local fn pchk_valid_forall_intro(
     fact_table: Words,
     state_buf: Words,
@@ -6806,11 +7518,13 @@ local fn pchk_valid_forall_intro(
     let dst_scope = pchk_fact_scope_blk(tape, fact_table, dst);
     if dst_scope != 0u32 { return false; }
 
+    let q_range = u32_pair(PSIDE_QUANT_ORD_BASE, PSIDE_RET_BINDER_ORD - 1u32);
     if bounded {
         if !pchk_row_valid(tape, lo_row) || !pchk_row_valid(tape, hi_row) { return false; }
         prove lo_row >= TAPE_FIRST_NODE && hi_row >= TAPE_FIRST_NODE
         if (&tape.items[lo_row]).item_type.raw() != elem_ty || (&tape.items[hi_row]).item_type.raw() != elem_ty { return false; }
-        if pchk_is_quant_param_any(tape, lo_row) || pchk_is_quant_param_any(tape, hi_row) { return false; }
+        if pchk_row_mentions_ord(tape, lo_row, q_range, U32_MAX, 0u32) ||
+            pchk_row_mentions_ord(tape, hi_row, q_range, U32_MAX, 0u32) { return false; }
         let both_const = (&tape.items[lo_row]).kind.raw() == OP_CONST && (&tape.items[hi_row]).kind.raw() == OP_CONST;
         if a1 != U32_MAX {
             if a1 >= dst || !pchk_fact_defined(state_buf, a1) || (state_buf[a1] & 3u32) != 2u32 {
@@ -6848,14 +7562,21 @@ local fn pchk_valid_forall_intro(
     let qa = fact_table[b2 + 2];
     let qt_is_q = pchk_is_quant_param(tape, qt) && (&tape.items[qt]).item_type.raw() == elem_ty;
     if body_k == PFACT_IDX_LT_LEN {
-        return qt_is_q && !pchk_is_quant_param_any(tape, qa) && fact_table[b2 + 4] == 0u32;
+        return qt_is_q && fact_table[b2 + 4] == 0u32 &&
+            !pchk_row_mentions_ord(tape, qa, q_range, U32_MAX, PCHK_OCCURS_MEM);
     }
-    let qa_is_q = body_k != PFACT_UINTERVAL && body_k != PFACT_SINTERVAL &&
-        pchk_is_quant_param(tape, qa) && (&tape.items[qa]).item_type.raw() == elem_ty;
-    qt_is_q || qa_is_q
+    if body_k == PFACT_UINTERVAL || body_k == PFACT_SINTERVAL {
+        return qt_is_q;
+    }
+    let qa_is_q = pchk_is_quant_param(tape, qa) && (&tape.items[qa]).item_type.raw() == elem_ty;
+    if qt_is_q && qa_is_q { return qt == qa; }
+    if qt_is_q { return !pchk_row_mentions_ord(tape, qa, q_range, U32_MAX, 0u32); }
+    if qa_is_q { return !pchk_row_mentions_ord(tape, qt, q_range, U32_MAX, 0u32); }
+    false
 }
 
 // Rule B: `PF_FORALL_INST(dst, a1, a2)`.
+#locality("cold")
 local fn pchk_valid_forall_inst(
     fact_table: Words,
     state_buf: Words,
@@ -6893,6 +7614,7 @@ local fn pchk_valid_forall_inst(
     let qa = fact_table[bb + 2];
     let dt = fact_table[bd + 1];
     let da = fact_table[bd + 2];
+    let q_range = u32_pair(PSIDE_QUANT_ORD_BASE, PSIDE_RET_BINDER_ORD - 1u32);
     var term_row = 0u32;
 
     if body_k == PFACT_UINTERVAL || body_k == PFACT_SINTERVAL {
@@ -6905,6 +7627,7 @@ local fn pchk_valid_forall_inst(
         if !pchk_is_quant_param(tape, qt) || (&tape.items[qt]).item_type.raw() != elem_ty { return false; }
         term_row = dt;
         if da != qa || fact_table[bd + 4] != 0u32 || fact_table[bb + 4] != 0u32 { return false; }
+        if pchk_row_mentions_ord(tape, qa, q_range, U32_MAX, PCHK_OCCURS_MEM) { return false; }
     } else {
         if !pchk_wf_is_real_rel(fact_table, body_fid, body_k) ||
             !pchk_wf_is_real_rel(fact_table, dst, body_k) {
@@ -6917,11 +7640,11 @@ local fn pchk_valid_forall_inst(
             term_row = dt;
             if qa_is_q {
                 if qa != qt || da != term_row { return false; }
-            } else if da != qa {
+            } else if da != qa || pchk_row_mentions_ord(tape, qa, q_range, U32_MAX, 0u32) {
                 return false;
             }
         } else {
-            if dt != qt { return false; }
+            if dt != qt || pchk_row_mentions_ord(tape, qt, q_range, U32_MAX, 0u32) { return false; }
             term_row = da;
         }
         if (body_k == PFACT_REL_LT || body_k == PFACT_REL_NE) && dt == da { return false; }
@@ -6929,13 +7652,15 @@ local fn pchk_valid_forall_inst(
 
     if !pchk_row_valid(tape, term_row) { return false; }
     prove term_row >= TAPE_FIRST_NODE
-    if (&tape.items[term_row]).item_type.raw() != elem_ty || pchk_is_quant_param_any(tape, term_row) { return false; }
+    if (&tape.items[term_row]).item_type.raw() != elem_ty ||
+        pchk_row_mentions_ord(tape, term_row, q_range, U32_MAX, 0u32) { return false; }
 
     if bounded {
         if !pchk_row_valid(tape, lo_row) || !pchk_row_valid(tape, hi_row) { return false; }
         prove lo_row >= TAPE_FIRST_NODE && hi_row >= TAPE_FIRST_NODE
         if (&tape.items[lo_row]).item_type.raw() != elem_ty || (&tape.items[hi_row]).item_type.raw() != elem_ty { return false; }
-        if pchk_is_quant_param_any(tape, lo_row) || pchk_is_quant_param_any(tape, hi_row) { return false; }
+        if pchk_row_mentions_ord(tape, lo_row, q_range, U32_MAX, 0u32) ||
+            pchk_row_mentions_ord(tape, hi_row, q_range, U32_MAX, 0u32) { return false; }
         if a2 == U32_MAX || a2 >= dst || !pchk_fact_defined(state_buf, a2) || (state_buf[a2] & 3u32) != 2u32 {
             return false;
         }
@@ -6947,6 +7672,7 @@ local fn pchk_valid_forall_inst(
 }
 
 // Rule C: `PF_EXISTS_INTRO(dst, a1, a2)`.
+#locality("cold")
 local fn pchk_valid_exists_intro(
     fact_table: Words,
     state_buf: Words,
@@ -6977,16 +7703,19 @@ local fn pchk_valid_exists_intro(
         return false;
     }
 
+    let q_range = u32_pair(PSIDE_QUANT_ORD_BASE, PSIDE_RET_BINDER_ORD - 1u32);
     let b1 = pchk_fact_base(a1);
     let w_row = fact_table[b1 + 1];
     if !pchk_row_valid(tape, w_row) { return false; }
     prove w_row >= TAPE_FIRST_NODE
-    if (&tape.items[w_row]).item_type.raw() != elem_ty || pchk_is_quant_param_any(tape, w_row) { return false; }
+    if (&tape.items[w_row]).item_type.raw() != elem_ty ||
+        pchk_row_mentions_ord(tape, w_row, q_range, U32_MAX, 0u32) { return false; }
     if bounded {
         if !pchk_row_valid(tape, lo_row) || !pchk_row_valid(tape, hi_row) { return false; }
         prove lo_row >= TAPE_FIRST_NODE && hi_row >= TAPE_FIRST_NODE
         if (&tape.items[lo_row]).item_type.raw() != elem_ty || (&tape.items[hi_row]).item_type.raw() != elem_ty { return false; }
-        if pchk_is_quant_param_any(tape, lo_row) || pchk_is_quant_param_any(tape, hi_row) { return false; }
+        if pchk_row_mentions_ord(tape, lo_row, q_range, U32_MAX, 0u32) ||
+            pchk_row_mentions_ord(tape, hi_row, q_range, U32_MAX, 0u32) { return false; }
         if !pchk_quant_fact_in_range(fact_table, tape, a1, w_row, elem_ty, u32_pair(lo_row, hi_row)) {
             return false;
         }
@@ -7002,10 +7731,19 @@ local fn pchk_valid_exists_intro(
         !pchk_wf_is_real_rel(fact_table, a2, a2_k) {
         return false;
     }
-    fact_table[b2 + 1] == w_row
+    if fact_table[b2 + 1] != w_row { return false; }
+    if a2_k == PFACT_IDX_LT_LEN {
+        return fact_table[b2 + 4] == 0u32 &&
+            !pchk_row_mentions_ord(tape, fact_table[b2 + 2], q_range, U32_MAX, PCHK_OCCURS_MEM);
+    }
+    if a2_k != PFACT_UINTERVAL && a2_k != PFACT_SINTERVAL {
+        return !pchk_row_mentions_ord(tape, fact_table[b2 + 2], q_range, U32_MAX, 0u32);
+    }
+    true
 }
 
 // Rule D: `PF_EXISTS_ELIM(dst, a1, a2)`.
+#locality("cold")
 local fn pchk_valid_exists_elim(
     fact_table: Words,
     state_buf: Words,
@@ -7037,39 +7775,52 @@ local fn pchk_valid_exists_elim(
     if !pchk_is_skolem_param(tape, sk_row) { return false; }
     prove sk_row >= TAPE_FIRST_NODE
     if (&tape.items[sk_row]).item_type.raw() != elem_ty { return false; }
+    let sk_ord = (&tape.items[sk_row]).prop_1;
+    let q_range = u32_pair(PSIDE_QUANT_ORD_BASE, PSIDE_RET_BINDER_ORD - 1u32);
+    if bounded {
+        if !pchk_row_valid(tape, lo_row) || !pchk_row_valid(tape, hi_row) { return false; }
+        prove lo_row >= TAPE_FIRST_NODE && hi_row >= TAPE_FIRST_NODE
+        if (&tape.items[lo_row]).item_type.raw() != elem_ty || (&tape.items[hi_row]).item_type.raw() != elem_ty { return false; }
+        if pchk_row_mentions_ord(tape, lo_row, q_range, sk_ord, 0u32) ||
+            pchk_row_mentions_ord(tape, hi_row, q_range, sk_ord, 0u32) { return false; }
+    }
+    if body_fid >= a1 || !pchk_fact_defined(state_buf, body_fid) || (state_buf[body_fid] & 3u32) != 2u32 {
+        return false;
+    }
+    let bb = pchk_fact_base(body_fid);
+    let body_k = fact_table[bb];
+    if !pchk_quant_is_body_kind(body_k) { return false; }
+    let bt = fact_table[bb + 1];
+    if pchk_row_mentions_ord(tape, bt, q_range, sk_ord, 0u32) { return false; }
+    if body_k == PFACT_IDX_LT_LEN {
+        if pchk_row_mentions_ord(tape, fact_table[bb + 2], q_range, sk_ord, PCHK_OCCURS_MEM) { return false; }
+    } else if body_k != PFACT_UINTERVAL && body_k != PFACT_SINTERVAL {
+        if pchk_row_mentions_ord(tape, fact_table[bb + 2], q_range, sk_ord, 0u32) { return false; }
+    }
 
     // Mode 1: Body transfer onto fresh Skolem witness `sk_row`.
-    if body_fid < a1 && pchk_fact_defined(state_buf, body_fid) && (state_buf[body_fid] & 3u32) == 2u32 {
-        let bb = pchk_fact_base(body_fid);
-        let body_k = fact_table[bb];
-        if pchk_quant_is_body_kind(body_k) && dk == body_k {
-            if body_k == PFACT_UINTERVAL || body_k == PFACT_SINTERVAL {
-                if fact_table[bd + 3] == fact_table[bb + 3] &&
-                    fact_table[bd + 4] == fact_table[bb + 4] {
-                    return true;
-                }
-            } else if body_k == PFACT_IDX_LT_LEN {
-                if fact_table[bd + 2] == fact_table[bb + 2] &&
-                    fact_table[bd + 4] == 0u32 && fact_table[bb + 4] == 0u32 {
-                    return true;
-                }
-            } else if pchk_wf_is_real_rel(fact_table, body_fid, body_k) &&
-                pchk_wf_is_real_rel(fact_table, dst, body_k) {
-                let da = fact_table[bd + 2];
-                let ba = fact_table[bb + 2];
-                let bt = fact_table[bb + 1];
-                let aux_ok = (ba == bt && da == sk_row) || (ba != bt && da == ba && da != sk_row);
-                if aux_ok { return true; }
+    if dk == body_k {
+        if body_k == PFACT_UINTERVAL || body_k == PFACT_SINTERVAL {
+            if fact_table[bd + 3] == fact_table[bb + 3] &&
+                fact_table[bd + 4] == fact_table[bb + 4] {
+                return true;
             }
+        } else if body_k == PFACT_IDX_LT_LEN {
+            if fact_table[bd + 2] == fact_table[bb + 2] &&
+                fact_table[bd + 4] == 0u32 && fact_table[bb + 4] == 0u32 {
+                return true;
+            }
+        } else if pchk_wf_is_real_rel(fact_table, body_fid, body_k) &&
+            pchk_wf_is_real_rel(fact_table, dst, body_k) {
+            let da = fact_table[bd + 2];
+            let ba = fact_table[bb + 2];
+            let aux_ok = (ba == bt && da == sk_row) || (ba != bt && da == ba && da != sk_row);
+            if aux_ok { return true; }
         }
     }
 
     // Mode 2: Bounded range transfer onto fresh Skolem witness `sk_row`.
     if !bounded { return false; }
-    if !pchk_row_valid(tape, lo_row) || !pchk_row_valid(tape, hi_row) { return false; }
-    prove lo_row >= TAPE_FIRST_NODE && hi_row >= TAPE_FIRST_NODE
-    if (&tape.items[lo_row]).item_type.raw() != elem_ty || (&tape.items[hi_row]).item_type.raw() != elem_ty { return false; }
-    if pchk_is_quant_param_any(tape, lo_row) || pchk_is_quant_param_any(tape, hi_row) { return false; }
     let kind = eval_kind_from_ty(elem_ty);
     let is_int = eval_is_int_kind(kind);
     if !is_int { return false; }
@@ -10121,7 +10872,8 @@ local fn pchk_export_certified_facts(
     fact_table: Words,
     state_buf: Words,
     tape: &InstructionTape,
-    out_cert: Words
+    out_cert: Words,
+    has_qsk_param: Bool
 ) -> Unit {
     let n_facts = fact_table.length / PFACT_REC_STRIDE;
     var id = 0u32;
@@ -10228,6 +10980,10 @@ local fn pchk_export_certified_facts(
                     ((&tape.items[tgt]).kind.raw() < OP_MATH_FIRST || (&tape.items[tgt]).kind.raw() > OP_MATH_LAST) {
                     keep = true;
                 }
+            }
+            if keep && has_qsk_param && fk != PFACT_MEM_ASSIGNS &&
+                pchk_export_fact_mentions_qsk(tape, fk, tgt, aux) {
+                keep = false;
             }
             if keep {
                 out_cert.push(fk);
@@ -10394,6 +11150,8 @@ local fn pchk_replay_core(
     // must never appear at or after any backward edge/branch target (inside a loop).
     let is_proof_unit = has_pside && (pside[1] & PSIDE_FLAG_PROOF_UNIT) != 0u32;
     let tlen_chk = tape.len();
+    var has_pseudo_param = false;
+    var has_qsk_param = false;
     if tlen_chk > TAPE_FIRST_NODE {
         var max_nondet_row = 0u32;
         var min_back_target = U32_MAX;
@@ -10415,6 +11173,17 @@ local fn pchk_replay_core(
                     return false;
                 }
                 max_nondet_row = tr_chk;
+            } else if top_chk == OP_PARAM || top_chk == OP_PARAM_U8 {
+                let pord = (&tape.items[tr_chk]).prop_1;
+                if pord >= 32u32 {
+                    has_pseudo_param = true;
+                    if pord >= PSIDE_SKOLEM_ORD_BASE && pord <= PSIDE_RET_BINDER_ORD {
+                        has_qsk_param = true;
+                    }
+                }
+            } else if top_chk == OP_PROOF_FORALL || top_chk == OP_PROOF_EXISTS {
+                has_pseudo_param = true;
+                has_qsk_param = true;
             } else if top_chk == OP_EDGE {
                 let etgt = (&tape.items[tr_chk]).prop_2;
                 if etgt >= TAPE_FIRST_NODE && etgt < tr_chk && etgt < min_back_target {
@@ -10761,7 +11530,7 @@ local fn pchk_replay_core(
             if blk_cfg.length == 0u32 {
                 pchk_build_cfg_info(tape, &blk_cfg);
             }
-            if !pchk_valid_branch_refine(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst) {
+            if !pchk_valid_branch_refine(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst, has_pseudo_param) {
                 out_err[0] = PCHK_ERR_BAD_BRANCH;
                 out_err[1] = s;
                 return false;
@@ -11047,11 +11816,13 @@ local fn pchk_replay_core(
                 }
                 let sk_idx = sk_ord - PSIDE_SKOLEM_ORD_BASE;
                 var sk_ok = false;
+                var is_first_sk = false;
                 if sk_idx == 0u32 {
                     if sk_a1_0 == U32_MAX {
                         sk_a1_0 = a1;
                         sk_r_0 = sk_row;
                         sk_ok = true;
+                        is_first_sk = true;
                     } else {
                         sk_ok = sk_a1_0 == a1 && sk_r_0 == sk_row;
                     }
@@ -11060,6 +11831,7 @@ local fn pchk_replay_core(
                         sk_a1_1 = a1;
                         sk_r_1 = sk_row;
                         sk_ok = true;
+                        is_first_sk = true;
                     } else {
                         sk_ok = sk_a1_1 == a1 && sk_r_1 == sk_row;
                     }
@@ -11068,6 +11840,7 @@ local fn pchk_replay_core(
                         sk_a1_2 = a1;
                         sk_r_2 = sk_row;
                         sk_ok = true;
+                        is_first_sk = true;
                     } else {
                         sk_ok = sk_a1_2 == a1 && sk_r_2 == sk_row;
                     }
@@ -11076,9 +11849,14 @@ local fn pchk_replay_core(
                         sk_a1_3 = a1;
                         sk_r_3 = sk_row;
                         sk_ok = true;
+                        is_first_sk = true;
                     } else {
                         sk_ok = sk_a1_3 == a1 && sk_r_3 == sk_row;
                     }
+                }
+                if sk_ok && is_first_sk &&
+                    !pchk_skolem_is_fresh(fact_table, &state_buf, tape, pside, &ob_recs, u32_pair(sk_ord, single_ret)) {
+                    sk_ok = false;
                 }
                 if !sk_ok {
                     out_err[0] = PCHK_ERR_BAD_QUANT;
@@ -11233,7 +12011,7 @@ local fn pchk_replay_core(
         out_err[5] = kext_obs;
     }
     if emit_cert && out_err.length == 6u32 {
-        pchk_export_certified_facts(fact_table, &state_buf, tape, out_err);
+        pchk_export_certified_facts(fact_table, &state_buf, tape, out_err, has_qsk_param);
     }
     true
 }
