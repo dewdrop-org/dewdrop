@@ -7880,6 +7880,73 @@ local fn ind_scan_routine_tape(tape: &InstructionTape, module: Words, routines: 
     flags
 }
 
+// True only when `--whole-program` was explicitly requested for a pure-Dew,
+// non-freestanding, non-test/bench 64-bit native module that defines a top-level
+// `pub fn main` and declares zero untrusted `extern` routines.
+// Both `ind_module_fnptr_closed` and `elf.dew` consult this exact predicate so
+// every non-root `pub fn` excluded from the external boundary check is physically
+// emitted as `STB_LOCAL` (unreachable by external linkers).
+fn whole_program_local_pub_enabled(module: Words) -> Bool {
+    if (compiler_testing() & MODE_FLAG_WHOLE_PROGRAM) == 0u32 { return false; }
+    if freestanding_module(module) || !target_is_64bit(module) { return false; }
+    let info = module_info(module);
+    let arch = module[info + MOD_INFO_TARGET] & TARGET_ARCH_MASK;
+    if arch == TARGET_ARCH_WASM32 { return false; }
+    if module_has_flat_mem(module) { return false; }
+    if info + MOD_INFO_FRONTEND_CAPS < module.length &&
+        (module[info + MOD_INFO_FRONTEND_CAPS] & (FE_CAP_FLAT_MEM | FE_CAP_C_STATE | FE_CAP_K1_STATE | FE_CAP_ZIG_STATE | FE_CAP_RUST_STATE)) != 0u32 {
+        return false;
+    }
+    if info + MOD_INFO_LEAN_STATE < module.length && module[info + MOD_INFO_LEAN_STATE] != 0u32 {
+        return false;
+    }
+    if module[info + MOD_INFO_TEST_BUILD] != 0u32 || (compiler_testing() & 768u32) != 0u32 {
+        return false;
+    }
+    let end = module[0];
+    if end < 2u32 { return false; }
+    var has_main = false;
+    var srow = 2u32;
+    while end - srow >= MOD_FN_STRIDE {
+        invariant srow <= end
+        decreases end - srow
+        if module[srow + MOD_FN_KIND] == MOD_KIND_EXTERN && !trusted_stdlib_extern(module, srow) {
+            return false;
+        }
+        if exposed_function(module, srow) && !row_in_prelude(module, srow) &&
+            !proof_is_spec_or_unit(module, srow) &&
+            !decl_has_extra_flag(module, srow, DECL_EXTRA_SPEC_FN | DECL_EXTRA_PROOF_UNIT) &&
+            ns_fn_type_span(module, srow) == 0u64 &&
+            main_spelling(module[srow], module[srow + MOD_FN_NAME_END]) {
+            has_main = true;
+        }
+        srow = srow + MOD_FN_STRIDE;
+    }
+    has_main
+}
+
+// True when `row` is emitted as a global symbol (`STB_GLOBAL`) and may be entered
+// from outside the module. Under `whole_program_local_pub_enabled`, only explicit
+// `export fn` (`MOD_FLAG_EXPOSED`), raw exports (`DECL_EXTRA_RAW_EXPORT`), and
+// `executable_root_function` (`main`, `run`, `on_event`, `bridge_entry`,
+// `emit_parallel_worker`, `test`/`bench`) stay global.
+fn whole_program_global_routine(module: Words, row: U32, local_pub: Bool) -> Bool {
+    let exp = exposed_function(module, row);
+    if !exp {
+        prove !exp
+        return false;
+    }
+    if !local_pub {
+        prove exp && !local_pub
+        return true;
+    }
+    let flags = module[row + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED;
+    prove exp && local_pub && flags <= MOD_FLAG_EXPOSED
+    flags != 0u32 ||
+        decl_has_extra_flag(module, row, DECL_EXTRA_RAW_EXPORT) ||
+        executable_root_function(module, row)
+}
+
 // Verifies that every indirect call in a native pure-Dew module can only target
 // reachable `is_address_taken` routines in `routines`, and populates `indirect_only[i] = 1`
 // for routines whose bit 256 comes strictly from `OP_CALL_INDIRECT` (never `SVC_ARRAY_NEW_U8`).
@@ -7921,45 +7988,24 @@ local fn ind_module_fnptr_closed(module: Words, routines: Words, indirect_only: 
     let ty_cache = &ty_cache_buf;
     append_zero_words(ty_cache, 256u32);
 
-    // Reject exported statics that could receive foreign function pointers, and
-    // detect closed-world native executables (`pub fn main()` with zero untrusted
-    // extern declarations). In a closed executable, non-`export` `pub fn`s are
-    // package-internal helpers (matching `prune_unused_pub_enabled` and ELF hot-root
-    // classification); in library/object builds without `main`, every `exposed_function`
-    // remains a conservative external FFI boundary.
-    var has_main = false;
-    var has_foreign_extern = false;
+    // Reject exported statics that could receive foreign function pointers.
     let end = module[0];
     if end >= 2u32 {
         var srow = 2u32;
         while end - srow >= MOD_FN_STRIDE {
             invariant srow <= end
             decreases end - srow
-            let skind = module[srow + MOD_FN_KIND];
-            if skind == MOD_KIND_STATIC &&
+            if module[srow + MOD_FN_KIND] == MOD_KIND_STATIC &&
                 (module[srow + MOD_FN_SIG_FLAGS] & (MOD_FLAG_EXPOSED | 2u32)) != 0u32 &&
                 ind_type_has_fnptr_cached(module, module[srow + MOD_FN_RETURN_TYPE], ty_cache) {
                 return false;
             }
-            if skind == MOD_KIND_EXTERN && !trusted_stdlib_extern(module, srow) {
-                has_foreign_extern = true;
-            }
-            if exposed_function(module, srow) && !row_in_prelude(module, srow) &&
-                !proof_is_spec_or_unit(module, srow) &&
-                !decl_has_extra_flag(module, srow, DECL_EXTRA_SPEC_FN | DECL_EXTRA_PROOF_UNIT) &&
-                ns_fn_type_span(module, srow) == 0u64 &&
-                main_spelling(module[srow], module[srow + MOD_FN_NAME_END]) {
-                has_main = true;
-            }
             srow = srow + MOD_FN_STRIDE;
         }
     }
-    let whole_program_exe = has_main && !has_foreign_extern &&
-        target_is_64bit(module) &&
-        module[info + MOD_INFO_TEST_BUILD] == 0u32 &&
-        (compiler_testing() & 768u32) == 0u32;
+    let local_pub = whole_program_local_pub_enabled(module);
 
-    // Reject untrusted externs and any extern, externally-callable boundary, or
+    // Reject untrusted externs and any extern, globally-visible boundary, or
     // address-taken routine whose parameters could receive a foreign function pointer.
     i = 0u32;
     while i < n {
@@ -7979,7 +8025,7 @@ local fn ind_module_fnptr_closed(module: Words, routines: Words, indirect_only: 
             }
         } else if (module[r + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0u32 ||
             is_address_taken(module, r) ||
-            (exposed_function(module, r) && (!whole_program_exe || executable_root_function(module, r))) {
+            whole_program_global_routine(module, r, local_pub) {
             var p = 0u32;
             while p < arity {
                 invariant p <= arity
