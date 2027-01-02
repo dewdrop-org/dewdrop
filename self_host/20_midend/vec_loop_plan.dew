@@ -3003,12 +3003,19 @@ fn vp_parse_outer_gemm_it(tape: &InstructionTape, vp: Words, po: U32) -> VecOute
 // ============================================================================
 
 fn vp_unalias_it(tape: &InstructionTape, id: U32) -> U32 {
-    returns(r => r <= U32_MAX)
-    let n_nodes = tape.len();
+    returns(r => r < TAPE_MAX_NODES || r == id)
+    let n_nodes = tape.items.length;
+    if n_nodes >= TAPE_MAX_NODES { return id; }
     if id < TAPE_FIRST_NODE || id >= n_nodes { return id; }
     let op = (&tape.items[id]).kind.raw();
     if op != OP_ALIAS && op != TAPE_OP_NARROW_ALIAS && op != OP_CALL { return id; }
-    tape.unalias(NodeId::NodeId(id)).raw()
+    let res = tape.unalias(NodeId::NodeId(id)).raw();
+    if res < n_nodes {
+        prove res < n_nodes && res < TAPE_MAX_NODES
+        return res;
+    }
+    prove id < n_nodes && id < TAPE_MAX_NODES
+    id
 }
 
 local fn vp_const_bits_it(tape: &InstructionTape, id: U32) -> U64 {
@@ -3196,18 +3203,27 @@ recursive fn vp_is_u8_val_it(tape: &InstructionTape, id_in: U32, depth: U32) -> 
     false
 }
 
-// Unwrap ONLY a zero-extending `U8 -> U32/I32` cast (never `U32 -> U8` narrowing or `I8 -> I32` sign-extend).
+// Unwrap ONLY a zero-extending `U8 -> U32/I32` (or `U8 -> U32 -> U64`) cast (never `U32 -> U8` narrowing or `I8 -> I32` sign-extend).
 fn vp_unwrap_zext_u8_it(tape: &InstructionTape, id_in: U32) -> U32 {
     returns(r => r <= U32_MAX)
     let n_nodes = tape.len();
     var x = vp_unalias_it(tape, id_in);
     var hops = 0u32;
-    while hops < 3u32 && x >= TAPE_FIRST_NODE && x < n_nodes {
-        invariant hops <= 3u32
-        decreases 3u32 - hops
-        if vp_is_zext_u8_to_32_it(tape, x) || (&tape.items[x]).kind.raw() == OP_REBRAND {
+    while hops < 4u32 && x >= TAPE_FIRST_NODE && x < n_nodes {
+        invariant hops <= 4u32
+        decreases 4u32 - hops
+        let op = (&tape.items[x]).kind.raw();
+        if vp_is_zext_u8_to_32_it(tape, x) || op == OP_REBRAND {
             x = vp_unalias_it(tape, (&tape.items[x]).prop_1);
             hops = hops + 1u32;
+        } else if op == OP_I64_EXTEND_I32_U {
+            let src = vp_unalias_it(tape, (&tape.items[x]).prop_1);
+            if vp_is_zext_u8_to_32_it(tape, src) {
+                x = src;
+                hops = hops + 1u32;
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -4881,15 +4897,346 @@ fn vp_analyze_aliasing_it(tape: &InstructionTape, hdr: U32, alloc_fns: U64, stre
     vp_analyze_aliasing_ex_it(tape, hdr, alloc_fns, streams, &empty_nodes, 0u32)
 }
 
+local fn vp_is_u8_const_it(tape: &InstructionTape, id_in: U32) -> Bool {
+    returns(r => !r || id_in >= TAPE_FIRST_NODE)
+    let n_nodes = tape.len();
+    if id_in < TAPE_FIRST_NODE || id_in >= n_nodes { return false; }
+    let x = vp_unalias_it(tape, id_in);
+    if x < TAPE_FIRST_NODE || x >= n_nodes || (&tape.items[x]).kind.raw() != OP_CONST { return false; }
+    let ty = (&tape.items[x]).item_type.raw();
+    ty != TY_I8 && ty != TY_I16 && !float_type(ty) && vp_const_bits_it(tape, x) <= 255u64
+}
+
+// Check whether comparison `cond_in == want_yes` strictly proves `target` is in unsigned `[0..255]`
+// (never negative; rejects signed ordering comparisons and narrow signed types).
+local recursive fn vp_cmp_proves_u8_it(
+    tape: &InstructionTape,
+    cond_in: U32,
+    target: U32,
+    want_yes: Bool,
+    budget: U32
+) -> Bool {
+    returns(r => !r || target >= TAPE_FIRST_NODE)
+    let n_nodes = tape.len();
+    if target < TAPE_FIRST_NODE || target >= n_nodes { return false; }
+    let cond = vp_unalias_it(tape, cond_in);
+    if cond < TAPE_FIRST_NODE || cond >= n_nodes { return false; }
+    let tty = (&tape.items[target]).item_type.raw();
+    if tty == TY_I8 || tty == TY_I16 || float_type(tty) { return false; }
+    let cop = (&tape.items[cond]).kind.raw();
+    if budget > 0u32 {
+        let nb = budget - 1u32;
+        if cop == OP_I32_EQZ {
+            return vp_cmp_proves_u8_it(tape, (&tape.items[cond]).prop_1, target, !want_yes, nb);
+        }
+        if cop == OP_I32_AND && want_yes {
+            return vp_cmp_proves_u8_it(tape, (&tape.items[cond]).prop_1, target, true, nb) ||
+                vp_cmp_proves_u8_it(tape, (&tape.items[cond]).prop_2, target, true, nb);
+        }
+        if cop == OP_I32_OR && !want_yes {
+            return vp_cmp_proves_u8_it(tape, (&tape.items[cond]).prop_1, target, false, nb) ||
+                vp_cmp_proves_u8_it(tape, (&tape.items[cond]).prop_2, target, false, nb);
+        }
+    }
+    let is_32 = cop == OP_I32_EQ || cop == OP_I32_NE || cop == OP_I32_LT_U ||
+        cop == OP_I32_LE_U || cop == OP_I32_GT_U || cop == OP_I32_GE_U;
+    let is_64 = cop == OP_I64_EQ || cop == OP_I64_NE || cop == OP_I64_LT_U ||
+        cop == OP_I64_LE_U || cop == OP_I64_GT_U || cop == OP_I64_GE_U;
+    if !is_32 && !is_64 { return false; }
+    if is_32 && !(tty == TY_U32 || tty == TY_I32 || tty == TY_USIZE32 || tty == TY_ISIZE32 || tty == TY_U16 || tty == TY_U8) {
+        return false;
+    }
+    if is_64 && !(tty == TY_U64 || tty == TY_I64 || tty == TY_USIZE64 || tty == TY_ISIZE64) {
+        return false;
+    }
+    let cl = vp_unalias_it(tape, (&tape.items[cond]).prop_1);
+    let cr = vp_unalias_it(tape, (&tape.items[cond]).prop_2);
+    if cl < TAPE_FIRST_NODE || cl >= n_nodes || cr < TAPE_FIRST_NODE || cr >= n_nodes { return false; }
+    let is_eq = cop == OP_I32_EQ || cop == OP_I64_EQ;
+    let is_ne = cop == OP_I32_NE || cop == OP_I64_NE;
+    let is_lt_u = cop == OP_I32_LT_U || cop == OP_I64_LT_U;
+    let is_le_u = cop == OP_I32_LE_U || cop == OP_I64_LE_U;
+    let is_gt_u = cop == OP_I32_GT_U || cop == OP_I64_GT_U;
+    let is_ge_u = cop == OP_I32_GE_U || cop == OP_I64_GE_U;
+    var other = 0u32;
+    var max_ok = 0u64;
+    var matched = false;
+    if want_yes {
+        if is_eq && (cl == target || cr == target) {
+            other = if cl == target { cr } else { cl };
+            max_ok = 255u64;
+            matched = true;
+        } else if (is_le_u && cl == target) || (is_ge_u && cr == target) {
+            other = if cl == target { cr } else { cl };
+            max_ok = 255u64;
+            matched = true;
+        } else if (is_lt_u && cl == target) || (is_gt_u && cr == target) {
+            other = if cl == target { cr } else { cl };
+            max_ok = 256u64;
+            matched = true;
+        }
+    } else {
+        if is_ne && (cl == target || cr == target) {
+            other = if cl == target { cr } else { cl };
+            max_ok = 255u64;
+            matched = true;
+        } else if (is_gt_u && cl == target) || (is_lt_u && cr == target) {
+            other = if cl == target { cr } else { cl };
+            max_ok = 255u64;
+            matched = true;
+        } else if (is_ge_u && cl == target) || (is_le_u && cr == target) {
+            other = if cl == target { cr } else { cl };
+            max_ok = 256u64;
+            matched = true;
+        }
+    }
+    if !matched || other < TAPE_FIRST_NODE || other >= n_nodes || (&tape.items[other]).kind.raw() != OP_CONST {
+        return false;
+    }
+    let oty = (&tape.items[other]).item_type.raw();
+    oty != TY_I8 && oty != TY_I16 && !float_type(oty) && vp_const_bits_it(tape, other) <= max_ok
+}
+
+local fn vp_entry_facts_prove_u8_it(tape: &InstructionTape, target: U32, stop_at: U32) -> Bool {
+    returns(r => !r || target >= TAPE_FIRST_NODE)
+    let n_nodes = tape.len();
+    if target < TAPE_FIRST_NODE || target >= n_nodes { return false; }
+    let lim = if stop_at < n_nodes { stop_at } else { n_nodes };
+    if lim < TAPE_FIRST_NODE { return false; }
+    var r = TAPE_FIRST_NODE;
+    while r < lim {
+        invariant r <= lim
+        decreases lim - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_MATCH_TABLE { break; }
+        if op == OP_GUARD_TRUE {
+            if vp_cmp_proves_u8_it(tape, (&tape.items[r]).prop_1, target, true, 2u32) { return true; }
+        } else if op == OP_RANGE_FACT {
+            let truth = (&tape.items[r]).prop_5 != 0u32;
+            if vp_cmp_proves_u8_it(tape, (&tape.items[r]).prop_3, target, truth, 2u32) { return true; }
+        }
+        r = r + 1u32;
+    }
+    false
+}
+
+local fn vp_next_real_row_it(tape: &InstructionTape, after: U32, n_nodes: U32) -> U32 {
+    returns(r => r <= n_nodes)
+    if after >= n_nodes { return n_nodes; }
+    var cur = after + 1u32;
+    while cur < n_nodes {
+        invariant cur <= n_nodes
+        decreases n_nodes - cur
+        let op = (&tape.items[cur]).kind.raw();
+        if !vp_is_meta_op(op) && op != OP_CONST && op != OP_EDGE_MOVE { return cur; }
+        cur = cur + 1u32;
+    }
+    n_nodes
+}
+
+local fn vp_prev_is_term_exit_it(tape: &InstructionTape, blk: U32) -> Bool {
+    returns(r => !r || blk > TAPE_FIRST_NODE)
+    let n_nodes = tape.len();
+    if blk <= TAPE_FIRST_NODE || blk >= n_nodes { return false; }
+    var cur = blk;
+    while cur > TAPE_FIRST_NODE {
+        invariant cur <= blk
+        decreases cur
+        cur = cur - 1u32;
+        let op = (&tape.items[cur]).kind.raw();
+        if vp_is_meta_op(op) || op == OP_CONST || op == OP_EDGE_MOVE { continue; }
+        return op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE;
+    }
+    false
+}
+
+local fn vp_dom_proves_u8_at_it(tape: &InstructionTape, tidx: Words, hdr: U32, target: U32) -> Bool {
+    returns(r => !r || target >= TAPE_FIRST_NODE)
+    let n_nodes = tape.len();
+    if target < TAPE_FIRST_NODE || target >= n_nodes || hdr < TAPE_FIRST_NODE || hdr >= n_nodes { return false; }
+    if vp_entry_facts_prove_u8_it(tape, target, hdr) { return true; }
+    if tidx.length <= TIDX_HDR_WORDS || (tidx[TIDX_FLAGS] & TIDX_FLAG_HAS_MATCH_TABLE) != 0u32 { return false; }
+    if (&tape.items[hdr]).kind.raw() != OP_BLOCK { return false; }
+    let lb = (&tape.items[hdr]).prop_2;
+    if lb <= hdr || lb >= n_nodes { return false; }
+    var en = tidx_edge_first_it(tidx, target);
+    var steps = 0u32;
+    while en != 0u32 && steps < 32u32 {
+        invariant steps <= 32u32
+        decreases 32u32 - steps
+        steps = steps + 1u32;
+        let br = tidx_edge_row_it(tidx, en);
+        if br >= hdr { break; }
+        if br >= TAPE_FIRST_NODE && br < hdr {
+            let bop = (&tape.items[br]).kind.raw();
+            if bop == OP_BRANCH {
+                let yes = (&tape.items[br]).prop_2;
+                let no = (&tape.items[br]).prop_6;
+                let nr = vp_next_real_row_it(tape, br, n_nodes);
+                if yes == nr && yes < no && no < n_nodes && (&tape.items[no]).kind.raw() == OP_BLOCK {
+                    if yes < hdr && lb < no &&
+                        tidx_single_pred_block_it(tape, tidx, yes, br) &&
+                        tidx_region_dominated_it(tape, tidx, yes + 1u32, lb + 1u32, yes, lb + 1u32) &&
+                        vp_cmp_proves_u8_it(tape, (&tape.items[br]).prop_1, target, true, 2u32) {
+                        return true;
+                    }
+                    if no <= hdr &&
+                        vp_prev_is_term_exit_it(tape, no) &&
+                        tidx_single_pred_block_it(tape, tidx, no, br) &&
+                        tidx_region_dominated_it(tape, tidx, no + 1u32, lb + 1u32, no, lb + 1u32) &&
+                        vp_cmp_proves_u8_it(tape, (&tape.items[br]).prop_1, target, false, 2u32) {
+                        return true;
+                    }
+                } else if no == nr && no < yes && yes < n_nodes && (&tape.items[yes]).kind.raw() == OP_BLOCK {
+                    if no < hdr && lb < yes &&
+                        tidx_single_pred_block_it(tape, tidx, no, br) &&
+                        tidx_region_dominated_it(tape, tidx, no + 1u32, lb + 1u32, no, lb + 1u32) &&
+                        vp_cmp_proves_u8_it(tape, (&tape.items[br]).prop_1, target, false, 2u32) {
+                        return true;
+                    }
+                    if yes <= hdr &&
+                        vp_prev_is_term_exit_it(tape, yes) &&
+                        tidx_single_pred_block_it(tape, tidx, yes, br) &&
+                        tidx_region_dominated_it(tape, tidx, yes + 1u32, lb + 1u32, yes, lb + 1u32) &&
+                        vp_cmp_proves_u8_it(tape, (&tape.items[br]).prop_1, target, true, 2u32) {
+                        return true;
+                    }
+                }
+            }
+        }
+        en = tidx_edge_next_it(tidx, en);
+    }
+    false
+}
+
+// Check whether a scalar SSA node is statically proven to fit in unsigned U8 (0..255).
+// Strictly unsigned: rejects narrow signed types (`I8`/`I16`), floats, signed right shifts
+// (`OP_I32_SHR_S`/`OP_I64_SHR_S`), and wrapping arithmetic/truncation over unproven operands.
+local recursive fn vp_is_u8_range_safe_depth_it(tape: &InstructionTape, id_in: U32, depth: U32) -> Bool {
+    returns(r => !r || id_in >= TAPE_FIRST_NODE)
+    if depth >= 6u32 { return false; }
+    let n_nodes = tape.len();
+    if id_in < TAPE_FIRST_NODE || id_in >= n_nodes { return false; }
+    let x = vp_unalias_it(tape, id_in);
+    if x < TAPE_FIRST_NODE || x >= n_nodes { return false; }
+    prove depth < 6u32 && x >= TAPE_FIRST_NODE && x < n_nodes;
+    let ty = (&tape.items[x]).item_type.raw();
+    if ty == TY_I8 || ty == TY_I16 || float_type(ty) { return false; }
+    if ty == TY_U8 || ty == TY_BOOL { return true; }
+    let op = (&tape.items[x]).kind.raw();
+    if op == OP_MEM_LOAD && ((&tape.items[x]).prop_2 & 15u32) == 1u32 && ((&tape.items[x]).prop_2 & 464u32) == 0u32 {
+        return true;
+    }
+    if op == OP_BYTES_LOAD8 { return true; }
+    if op == OP_CONST { return vp_const_bits_it(tape, x) <= 255u64; }
+    if op == OP_U32_FROM_U8 {
+        if vp_is_zext_u8_to_32_it(tape, x) { return true; }
+        let src = vp_unalias_it(tape, (&tape.items[x]).prop_1);
+        if src >= TAPE_FIRST_NODE && src < n_nodes {
+            let sty = (&tape.items[src]).item_type.raw();
+            if (sty == TY_U32 || sty == TY_I32 || sty == TY_USIZE32 || sty == TY_ISIZE32) &&
+                (ty == TY_U32 || ty == TY_I32 || ty == TY_USIZE32 || ty == TY_ISIZE32) {
+                return vp_is_u8_range_safe_depth_it(tape, src, depth + 1u32);
+            }
+        }
+        return false;
+    }
+    if op == OP_I64_EXTEND_I32_U || op == OP_U32_LOW || op == OP_REBRAND {
+        return vp_is_u8_range_safe_depth_it(tape, (&tape.items[x]).prop_1, depth + 1u32);
+    }
+    if op == OP_I32_AND || op == OP_I64_AND {
+        let al = vp_unalias_it(tape, (&tape.items[x]).prop_1);
+        let ar = vp_unalias_it(tape, (&tape.items[x]).prop_2);
+        if vp_is_u8_const_it(tape, al) || vp_is_u8_const_it(tape, ar) { return true; }
+        return vp_is_u8_range_safe_depth_it(tape, al, depth + 1u32) ||
+            vp_is_u8_range_safe_depth_it(tape, ar, depth + 1u32);
+    }
+    if op == OP_U8_SHR_IMM {
+        if ty == TY_U16 {
+            let amt = vp_unalias_it(tape, (&tape.items[x]).prop_2);
+            if amt >= TAPE_FIRST_NODE && amt < n_nodes && (&tape.items[amt]).kind.raw() == OP_CONST {
+                let sh = vp_const_bits_it(tape, amt) & 15u64;
+                return sh >= 8u64;
+            }
+        }
+        return false;
+    }
+    if op == OP_I32_SHR_U {
+        let lhs = vp_unalias_it(tape, (&tape.items[x]).prop_1);
+        let amt = vp_unalias_it(tape, (&tape.items[x]).prop_2);
+        if amt >= TAPE_FIRST_NODE && amt < n_nodes && (&tape.items[amt]).kind.raw() == OP_CONST {
+            let sh = vp_const_bits_it(tape, amt);
+            if sh >= 24u64 && sh <= 31u64 { return true; }
+        }
+        return vp_is_u8_range_safe_depth_it(tape, lhs, depth + 1u32);
+    }
+    if op == OP_I64_SHR_U {
+        let lhs = vp_unalias_it(tape, (&tape.items[x]).prop_1);
+        let amt = vp_unalias_it(tape, (&tape.items[x]).prop_2);
+        if amt >= TAPE_FIRST_NODE && amt < n_nodes && (&tape.items[amt]).kind.raw() == OP_CONST {
+            let sh = vp_const_bits_it(tape, amt);
+            if sh >= 56u64 && sh <= 63u64 { return true; }
+        }
+        return vp_is_u8_range_safe_depth_it(tape, lhs, depth + 1u32);
+    }
+    if op == OP_I32_MIN_U || op == OP_I64_MIN_U {
+        return vp_is_u8_range_safe_depth_it(tape, (&tape.items[x]).prop_1, depth + 1u32) ||
+            vp_is_u8_range_safe_depth_it(tape, (&tape.items[x]).prop_2, depth + 1u32);
+    }
+    if op == OP_I32_REM_U || op == OP_I64_REM_U {
+        let rhs = vp_unalias_it(tape, (&tape.items[x]).prop_2);
+        if rhs >= TAPE_FIRST_NODE && rhs < n_nodes && (&tape.items[rhs]).kind.raw() == OP_CONST {
+            let rty = (&tape.items[rhs]).item_type.raw();
+            let cv = vp_const_bits_it(tape, rhs);
+            return rty != TY_I8 && rty != TY_I16 && !float_type(rty) && cv >= 1u64 && cv <= 256u64;
+        }
+        return false;
+    }
+    false
+}
+
 // Check whether a scalar SSA node is statically proven to fit in U8 (0..255).
 fn vp_is_u8_range_safe_it(tape: &InstructionTape, id: U32) -> Bool {
     returns(r => !r || id >= TAPE_FIRST_NODE)
     let n_nodes = tape.len();
     if id < TAPE_FIRST_NODE || id >= n_nodes { return false; }
-    if (&tape.items[id]).item_type.raw() == TY_U8 { return true; }
-    let op = (&tape.items[id]).kind.raw();
-    if op == OP_MEM_LOAD && ((&tape.items[id]).prop_2 & 15u32) == 1u32 && ((&tape.items[id]).prop_2 & 464u32) == 0u32 { return true; }
-    op == OP_CONST && vp_const_bits_it(tape, id) <= 255u64
+    if vp_is_u8_range_safe_depth_it(tape, id, 0u32) { return true; }
+    let x = vp_unalias_it(tape, id);
+    vp_entry_facts_prove_u8_it(tape, x, n_nodes)
+}
+
+// Check whether `id` is proven in unsigned `[0..255]` at loop header `hdr`, including
+// dominating unsigned `OP_RANGE_FACT` / `OP_GUARD_TRUE` / `OP_BRANCH` bounds.
+local fn vp_is_u8_range_safe_at_it(tape: &InstructionTape, tidx: Words, hdr: U32, id: U32) -> Bool {
+    returns(r => !r || id >= TAPE_FIRST_NODE)
+    let n_nodes = tape.len();
+    if id < TAPE_FIRST_NODE || id >= n_nodes { return false; }
+    if vp_is_u8_range_safe_depth_it(tape, id, 0u32) { return true; }
+    var cur = vp_unalias_it(tape, id);
+    var hops = 0u32;
+    while hops < 4u32 && cur >= TAPE_FIRST_NODE && cur < n_nodes {
+        invariant hops <= 4u32
+        decreases 4u32 - hops
+        let cty = (&tape.items[cur]).item_type.raw();
+        if cty == TY_I8 || cty == TY_I16 || float_type(cty) { return false; }
+        if vp_dom_proves_u8_at_it(tape, tidx, hdr, cur) { return true; }
+        let cop = (&tape.items[cur]).kind.raw();
+        if cop == OP_I64_EXTEND_I32_U || cop == OP_U32_LOW || cop == OP_REBRAND ||
+            cop == OP_I32_SHR_U || cop == OP_I64_SHR_U {
+            cur = vp_unalias_it(tape, (&tape.items[cur]).prop_1);
+            hops = hops + 1u32;
+        } else if cop == OP_I32_AND || cop == OP_I64_AND {
+            let al = vp_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let ar = vp_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if vp_dom_proves_u8_at_it(tape, tidx, hdr, al) || vp_dom_proves_u8_at_it(tape, tidx, hdr, ar) {
+                return true;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 // Widen a scale-2 (i32) 0/-1 comparison mask to a scale-3 (i64/f64) 0/-1 mask via
@@ -4923,20 +5270,27 @@ local fn vp_maybe_widen_cmp_mask(
 }
 
 fn vp_find_or_add_inv_it(tape: &InstructionTape, invs: Words, id: U32, scale: U32, is_fp: Bool) -> U32 {
-    returns(r => r <= U32_MAX)
+    returns(r => r == U32_MAX || r < VPLAN_MAX_INVS)
+    let n_entries = invs.length / VPLAN_INV_STRIDE;
+    let limit = if n_entries < VPLAN_MAX_INVS { n_entries } else { VPLAN_MAX_INVS };
     var i = 0u32;
-    while i * VPLAN_INV_STRIDE < invs.length {
-        if invs[i * VPLAN_INV_STRIDE] == id { return i; }
+    while i < limit {
+        invariant i <= limit && limit <= VPLAN_MAX_INVS
+        decreases limit - i
+        if invs[i * VPLAN_INV_STRIDE] == id {
+            prove i < VPLAN_MAX_INVS
+            return i;
+        }
         i = i + 1u32;
     }
-    let idx = invs.length / VPLAN_INV_STRIDE;
-    if idx >= VPLAN_MAX_INVS { return U32_MAX; }
+    if n_entries >= VPLAN_MAX_INVS { return U32_MAX; }
     let flags = (if is_fp { 1u32 } else { 0u32 }) |
         (if (&tape.items[id]).kind.raw() == OP_CONST { 2u32 } else { 0u32 }) |
         ((scale & 15u32) << 8);
     invs.push(id);
     invs.push(flags);
-    idx
+    prove n_entries < VPLAN_MAX_INVS
+    n_entries
 }
 
 local fn vp_find_splat_vreg(nodes: Words, want_a1: U32) -> U32 {
@@ -9494,8 +9848,8 @@ fn vp_try_pred_reduce_into_it(
         if eff_pred == VEC_CMP_LT_S || eff_pred == VEC_CMP_LE_S || eff_pred == VEC_CMP_GT_S || eff_pred == VEC_CMP_GE_S {
             return false;
         }
-        if !vp_is_u8_range_safe_it(tape, target_node) { return false; }
-        if mask_node != 0u32 && !vp_is_u8_range_safe_it(tape, mask_node) { return false; }
+        if !vp_is_u8_range_safe_at_it(tape, ctx.tidx, hdr, target_node) { return false; }
+        if mask_node != 0u32 && !vp_is_u8_range_safe_at_it(tape, ctx.tidx, hdr, mask_node) { return false; }
     }
     if invert_cmp {
         if is_fp { return false; }
@@ -10047,7 +10401,7 @@ fn vp_try_skip_scan_into_it(
             if cpred == VEC_CMP_LT_S || cpred == VEC_CMP_LE_S || cpred == VEC_CMP_GT_S || cpred == VEC_CMP_GE_S {
                 break;
             }
-            if !vp_is_u8_range_safe_it(tape, inv_node) { break; }
+            if !vp_is_u8_range_safe_at_it(tape, ctx.tidx, hdr, inv_node) { break; }
         }
 
         let t_blk = (&tape.items[br]).prop_2;
@@ -10285,7 +10639,7 @@ fn vp_try_skip_scan_raw_it(
     } else {
         return false;
     }
-    if !vp_is_u8_range_safe_it(tape, inv_node) { return false; }
+    if !vp_is_u8_range_safe_at_it(tape, tidx, hdr, inv_node) { return false; }
 
     let t_blk = (&tape.items[bbr]).prop_2;
     let f_blk = (&tape.items[bbr]).prop_6;
@@ -10328,12 +10682,12 @@ fn vp_try_skip_scan_raw_it(
                         bp2 != VEC_CMP_GT_S && bp2 != VEC_CMP_GE_S {
                         let cl2 = vp_unwrap_zext_u8_it(tape, vp_unalias_it(tape, (&tape.items[bcmp2]).prop_1));
                         let cr2 = vp_unwrap_zext_u8_it(tape, vp_unalias_it(tape, (&tape.items[bcmp2]).prop_2));
-                        if cl2 == ld && vp_is_inv_it(tape, cr2, hdr, &inv_phis) && vp_is_u8_range_safe_it(tape, cr2) {
+                        if cl2 == ld && vp_is_inv_it(tape, cr2, hdr, &inv_phis) && vp_is_u8_range_safe_at_it(tape, tidx, hdr, cr2) {
                             sub_inv2 = cr2; sub_pred2 = bp2;
                             sub_b0 = (&tape.items[bbr2]).prop_2;
                             sub_b1 = (&tape.items[bbr2]).prop_6;
                             sub_cnt = 2u32;
-                        } else if cr2 == ld && vp_is_inv_it(tape, cl2, hdr, &inv_phis) && vp_is_u8_range_safe_it(tape, cl2) {
+                        } else if cr2 == ld && vp_is_inv_it(tape, cl2, hdr, &inv_phis) && vp_is_u8_range_safe_at_it(tape, tidx, hdr, cl2) {
                             sub_inv2 = cl2; sub_pred2 = vp_flip_cmp_pred(bp2);
                             sub_b0 = (&tape.items[bbr2]).prop_2;
                             sub_b1 = (&tape.items[bbr2]).prop_6;
