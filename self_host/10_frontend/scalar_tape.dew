@@ -742,6 +742,57 @@ fn local_binding_chain(tape: &InstructionTape, module: Words, cur_in: U32, hash_
     0
 }
 
+fn proof_old_active_mark(module: Words) -> U32 {
+    let aux = module_aux_hdr(module);
+    if aux == 0u32 || aux > U32_MAX - FE_AUX_OLD_ACTIVE_MARK { return 0u32; }
+    let slot = aux + FE_AUX_OLD_ACTIVE_MARK;
+    if slot >= module.length { return 0u32; }
+    prove slot < module.length
+    module[slot]
+}
+
+fn proof_old_set_active_mark(module: Words, mark: U32) -> Unit {
+    let aux = module_aux_hdr(module);
+    if aux != 0u32 && aux <= U32_MAX - FE_AUX_OLD_ACTIVE_MARK {
+        let slot = aux + FE_AUX_OLD_ACTIVE_MARK;
+        if slot < module.length {
+            prove slot < module.length
+            module[slot] = mark;
+        }
+    }
+}
+
+fn proof_old_taint_cnt(module: Words) -> U32 {
+    let aux = module_aux_hdr(module);
+    if aux == 0u32 || aux > U32_MAX - FE_AUX_OLD_TAINT_CNT { return 0u32; }
+    let slot = aux + FE_AUX_OLD_TAINT_CNT;
+    if slot >= module.length { return 0u32; }
+    prove slot < module.length
+    module[slot]
+}
+
+fn proof_old_set_taint_cnt(module: Words, cnt: U32) -> Unit {
+    let aux = module_aux_hdr(module);
+    if aux != 0u32 && aux <= U32_MAX - FE_AUX_OLD_TAINT_CNT {
+        let slot = aux + FE_AUX_OLD_TAINT_CNT;
+        if slot < module.length {
+            prove slot < module.length
+            module[slot] = cnt;
+        }
+    }
+}
+
+fn proof_old_bump_taint(module: Words) -> Unit {
+    let aux = module_aux_hdr(module);
+    if aux != 0u32 && aux <= U32_MAX - FE_AUX_OLD_TAINT_CNT {
+        let slot = aux + FE_AUX_OLD_TAINT_CNT;
+        if slot < module.length {
+            prove slot < module.length
+            module[slot] = module[slot] + 1u32;
+        }
+    }
+}
+
 fn local_binding_hash(tape: &InstructionTape, module: Words, name: Token, h64: U64) -> U32 {
     let hdr = tape_word_pair(module, 0);
     let h_lo = u32_low(hdr);
@@ -758,11 +809,16 @@ fn local_binding_hash(tape: &InstructionTape, module: Words, name: Token, h64: U
     if cur == 0u32 { return 0; }
     prove cur >= 1u32
     let hash_slot = module[info + MOD_INFO_BINDING_HASHES] + (h << 1);
-    if (cur & U32_SIGN_BIT) == 0 {
-        return if tape_word_pair(module, hash_slot) == h64 &&
-            (u32_high(h64) < U32_SIGN_BIT || same_name(u32_low(name), u32_high(name), (&tape.items[cur]).prop_1, (&tape.items[cur]).prop_2)) { cur } else { 0u32 };
+    let found = if (cur & U32_SIGN_BIT) == 0 {
+        if tape_word_pair(module, hash_slot) == h64 &&
+            (u32_high(h64) < U32_SIGN_BIT || same_name(u32_low(name), u32_high(name), (&tape.items[cur]).prop_1, (&tape.items[cur]).prop_2)) { cur } else { 0u32 }
+    } else {
+        local_binding_chain(tape, module, cur, hash_slot, name, h64)
+    };
+    if found != 0u32 && tape.header_has_flag(TAPE_FLAG_IN_PROOF_EXPR) && proof_old_active_mark(module) != 0u32 {
+        proof_old_bump_taint(module);
     }
-    local_binding_chain(tape, module, cur, hash_slot, name, h64)
+    found
 }
 
 fn local_binding(tape: &InstructionTape, module: Words, first: U32, stop: U32) -> U32 {
@@ -2286,6 +2342,44 @@ local fn rewrite_eager_bool_mask_pair(
     (&tape.items[row]).item_type = TypeInfo::TypeInfo(TY_BOOL);
 }
 
+// Classify an `OP_CALL` (`!is_addr`) or `OP_ADDR_FUNC` (`is_addr`) target for proof-side checking:
+// 0 = no check needed, 1 = callee has `POB_REQUIRES`, 2 = forbidden target (`POB_PROOF_UNIT`, or
+// `OP_ADDR_FUNC` of a `requires`/`spec fn`/`proof unit` function), 3 = OOB or unfinished
+// non-extern callee (fail closed because `proof_side_save` may not have run yet).
+fn proof_target_req_kind(module: Words, target: U32, is_addr: Bool) -> U32 {
+    returns(k => k <= 3u32)
+    let mlen = module.length;
+    if target == 0u32 || target > mlen || mlen - target < MOD_FN_STRIDE { return 3u32; }
+    let st = module[target + MOD_FN_STATE];
+    if module[target + MOD_FN_KIND] < MOD_KIND_EXTERN &&
+        st != MOD_FN_STATE_CONST && st != MOD_FN_STATE_VARYING {
+        return 3u32;
+    }
+    let flags = proof_side_flags(module, target);
+    let rk = proof_fn_registry_kind(module, target);
+    if (flags & PSIDE_FLAG_PROOF_UNIT) != 0u32 || rk == POB_PROOF_UNIT { return 2u32; }
+    if is_addr {
+        if (flags & (PSIDE_FLAG_HAS_REQUIRES | PSIDE_FLAG_SPEC_FN)) != 0u32 || rk == POB_SPEC_FN {
+            return 2u32;
+        }
+        return 0u32;
+    }
+    if (flags & PSIDE_FLAG_HAS_REQUIRES) != 0u32 { 1u32 } else { 0u32 }
+}
+
+local fn proof_keep_call_or_addr(module: Words, op: U32, target: U32) -> Bool {
+    returns(r => !r || op == OP_CALL || op == OP_ADDR_FUNC)
+    if op == OP_CALL {
+        return proof_target_req_kind(module, target, false) != 0u32 ||
+            proof_side_has(module, target) ||
+            proof_is_spec_or_unit(module, target);
+    }
+    if op == OP_ADDR_FUNC {
+        return proof_target_req_kind(module, target, true) != 0u32;
+    }
+    false
+}
+
 // Root liveness at observable effects, control, and proof side-table references.
 // A cycle of unused loop values stays dead, as do unused pattern projections and synthetic copies.
 fn prune_dead_values_with_proof(tape: &InstructionTape, result: U32, target: U32, module: Words, dbg: Words, pside: Words) -> U32 {
@@ -2346,6 +2440,7 @@ fn prune_dead_values_with_proof(tape: &InstructionTape, result: U32, target: U32
             prec = mbase + mlen;
         }
     }
+    let proof_on = proof_enabled(module);
     var batch = TAPE_FIRST_NODE;
     while batch < n_nodes {
         var mask = tape.item_mask(NodeId::NodeId(batch), PRUNE_ROOT_KEEP_NODEBUG_LOW_MASK, MASK_OP_FP_CMP_HIGH, OP_FP_ARITH_FIRST);
@@ -2354,7 +2449,9 @@ fn prune_dead_values_with_proof(tape: &InstructionTape, result: U32, target: U32
             decreases mask
             if (mask & 1) != 0 {
                 let op = (&tape.items[row]).kind.raw();
-                if (op == OP_CALL && !total_leaf(module, (&tape.items[row]).prop_1)) ||
+                if (op == OP_CALL && (!total_leaf(module, (&tape.items[row]).prop_1) ||
+                        (proof_on && proof_keep_call_or_addr(module, op, (&tape.items[row]).prop_1)))) ||
+                    (proof_on && op == OP_ADDR_FUNC && proof_keep_call_or_addr(module, op, (&tape.items[row]).prop_1)) ||
                     op == OP_RUNTIME_CALL || packed_mem_op(op) || dewir_borrow_op(op) || tape.native_effect_pinned(NodeId::NodeId(row), op) || op == OP_BRANCH || op == OP_RETURN || op == OP_BLACK_BOX ||
                     (op < TAPE_OP_SCALAR_LIMIT && active_memory_op_it(tape, row, op)) ||
                     (native_fp_effect_maybe(op) && native_fp_effect_it(tape, row, op, target)) {
@@ -2482,13 +2579,15 @@ fn prune_dead_values_with_proof(tape: &InstructionTape, result: U32, target: U32
         if op == OP_PHI { (&tape.items[row]).prop_5 = 0u32; }
         let dead = marks[row] == 0u32;
         if dead && !preserved {
-            if op == 4 && total_leaf(module, (&tape.items[row]).prop_1) { (&tape.items[row]).kind = ItemKind::ItemKind(OP_TOMBSTONE); }
+            if op == 4 && total_leaf(module, (&tape.items[row]).prop_1) &&
+                !(proof_on && proof_keep_call_or_addr(module, op, (&tape.items[row]).prop_1)) { (&tape.items[row]).kind = ItemKind::ItemKind(OP_TOMBSTONE); }
             else if op == OP_PHI || op == OP_SELECT || op == OP_BYTES_LEN || op == OP_BYTES_ADDR ||
                 op == OP_BYTES_LOAD8 || op == OP_BYTES_IS_NULL || op == OP_DEFERRED_LOAD ||
                 op == OP_DEFERRED_SLICE || op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR ||
                 op == OP_OBJECT_LOAD || op == OP_U8_SHR_IMM || op == OP_OBJECT_SLICE ||
                 op == OP_U32_FROM_U8 || op == OP_REBRAND || op == OP_VEC_SELECT || op == OP_CALL_RESULT ||
-                (native_effect_op(op) && !tape.native_effect_pinned(NodeId::NodeId(row), op)) {
+                (native_effect_op(op) && !tape.native_effect_pinned(NodeId::NodeId(row), op) &&
+                    !(proof_on && proof_keep_call_or_addr(module, op, (&tape.items[row]).prop_1))) {
                 if op == OP_DEFERRED_SLICE && ((&tape.items[row]).prop_2 >> 18) != 0 && row + 1u32 < n_nodes &&
                     (&tape.items[row + 1u32]).kind.raw() == OP_PLANNER_BARRIER {
                     (&tape.items[row + 1u32]).kind = ItemKind::ItemKind(OP_TOMBSTONE);

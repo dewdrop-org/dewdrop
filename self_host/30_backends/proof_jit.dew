@@ -843,7 +843,7 @@ local fn pjit_mini_uses_host_row(pside: Words, rec: U32) -> Bool {
         let a = pside[mbase + off + 1];
         let b = pside[mbase + off + 2];
         let c = pside[mbase + off + 3];
-        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_PHI ||
+        if op == OP_CONST || op == OP_MATH_CONST || op == OP_ADDR_FUNC || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_PHI ||
             op == OP_EDGE || op == OP_CALL || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
             op == OP_PLANNER_BARRIER || op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED ||
             op == OP_OBJECT_FIELD_SLOT || op == OP_TAG_FACT ||
@@ -961,7 +961,7 @@ local fn pjit_mini_host_rows_only(pside: Words, rec: U32, allow_row: U32) -> Boo
         let a = pside[mbase + off + 1];
         let b = pside[mbase + off + 2];
         let c = pside[mbase + off + 3];
-        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_PHI ||
+        if op == OP_CONST || op == OP_MATH_CONST || op == OP_ADDR_FUNC || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_PHI ||
             op == OP_EDGE || op == OP_CALL || op == OP_BINDING || op == OP_TOMBSTONE || op == OP_DEBUG ||
             op == OP_PLANNER_BARRIER || op == OP_OBJECT_ALLOC || op == OP_OBJECT_ELIDED ||
             op == OP_OBJECT_FIELD_SLOT || op == OP_TAG_FACT ||
@@ -1151,6 +1151,14 @@ struct PjitSweepIO {
     env: &PevalEnv;
 }
 
+// `flags`: bit 0 = check mini-tape call preconditions, bit 1 = force host-prefix execution,
+// bit 2 = allow `cond == 0` (synthetic trailing-`let` `POB_WITNESS`).
+struct PjitReqSweepCfg {
+    out_span: Words;
+    skip_off: U32;
+    flags: U32;
+}
+
 local fn pjit_reset_peval_transient(env: &PevalEnv) -> Unit {
     reset_words(env.frame_meta, 0u32);
     reset_words(env.val_pool, 0u32);
@@ -1181,24 +1189,64 @@ fn pjit_sweep_bounded_domain_env(
     io: &PjitSweepIO
 ) -> U32 {
     returns(v => v <= PVERDICT_REFUTED)
+    let empty_span: Array<U32> = [];
+    let rcfg = PjitReqSweepCfg::{ out_span: &empty_span; skip_off: U32_MAX; flags: 0u32; };
+    pjit_sweep_call_reqs_env(module, tape, pside, rec_ab, io, &rcfg)
+}
+
+// Shared bounded-domain sweep supporting both obligation truth checking (`rcfg.flags & 1 == 0`)
+// and mini-tape call-precondition checking (`rcfg.flags & 1 != 0`).
+fn pjit_sweep_call_reqs_env(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    rec_ab: U64,
+    io: &PjitSweepIO,
+    rcfg: &PjitReqSweepCfg
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
     let rec = u32_low(rec_ab);
     let ab = u32_high(rec_ab);
     let arity = ab >> 24u32;
     let budget = ab & 16777215u32;
     prove arity <= 255u32 && budget <= 16777215u32
+    let check_reqs = (rcfg.flags & 1u32) != 0u32;
+    let force_host = (rcfg.flags & 2u32) != 0u32;
+    let allow_cond0 = (rcfg.flags & 4u32) != 0u32;
+    if check_reqs {
+        let plen = pside.length;
+        if arity > 2u32 || rec > plen || plen - rec < PSIDE_REC_STRIDE {
+            return PVERDICT_UNDECIDED;
+        }
+        let r_mbase = rec + PSIDE_REC_STRIDE;
+        let r_mlen = pside[rec + 6u32];
+        if r_mlen > plen - r_mbase || (r_mlen % TAPE_STRIDE) != 0u32 {
+            return PVERDICT_UNDECIDED;
+        }
+    }
     let param_bounds = io.param_bounds;
     let out_cex = io.out_cex;
     let env = io.env;
     pjit_reset_peval_transient(env);
     let pvals: Array<U32> = [];
-    append_zero_words(&pvals, 128);
+    // Under `check_reqs`, size `pvals` strictly to `arity * 2` so Skolem/quantifier/out-of-arity
+    // ordinals fail closed as `PEVAL_UNSUPPORTED` instead of reading zero-filled slots.
+    append_zero_words(&pvals, if check_reqs { arity << 1u32 } else { 128u32 });
     let req_recs: Array<U32> = [];
     pjit_collect_requires(pside, &req_recs);
-    let uses_host = pjit_mini_uses_host_row(pside, rec);
+    let uses_host = (check_reqs && force_host) || pjit_mini_uses_host_row(pside, rec);
     let anchor = pside[rec];
     let host_vals: Array<U32> = [];
     let jit_blob: Array<U32> = [];
     let jit_state: Array<U32> = [rec, 0u32, 0u32];
+    let req_io = PevalReqCheckIO::{
+        param_vals: &pvals;
+        host_vals: &host_vals;
+        out_span: rcfg.out_span;
+        env: env;
+        skip_off: rcfg.skip_off;
+        allow_cond0: allow_cond0;
+    };
 
     let cfg_fuel = pjit_clamp_gas(proof_fuel_limit(module));
     let host_fuel0 = if cfg_fuel < 8192u32 || cfg_fuel > PJIT_DEFAULT_GAS { cfg_fuel } else { 8192u32 };
@@ -1209,15 +1257,27 @@ fn pjit_sweep_bounded_domain_env(
         if rq0 != PEVAL_OK { return PVERDICT_UNDECIDED; }
         let res0 = if uses_host {
             let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel0), env, &host_vals);
-            if hst == PEVAL_TRAP { return PVERDICT_REFUTED; }
+            if hst == PEVAL_TRAP { return if check_reqs { PVERDICT_UNDECIDED } else { PVERDICT_REFUTED }; }
             if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
             if hst == PEVAL_EARLY_RETURN { return PVERDICT_PROVEN; }
             if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-            peval_mini_with_host_env(module, pside, u32_pair(rec, 0u32), &pvals, &host_vals, env)
+            if check_reqs {
+                peval_mini_check_reqs_env(module, pside, u32_pair(rec, 0u32), &req_io)
+            } else {
+                peval_mini_with_host_env(module, pside, u32_pair(rec, 0u32), &pvals, &host_vals, env)
+            }
+        } else if check_reqs {
+            peval_mini_check_reqs_env(module, pside, u32_pair(rec, 0u32), &req_io)
         } else {
             pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
         };
         let st0 = u32_low(res0);
+        if check_reqs {
+            if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
+            if st0 == PEVAL_REQ_FAIL { return PVERDICT_REFUTED; }
+            if st0 == PEVAL_OK { return PVERDICT_PROVEN; }
+            return PVERDICT_UNDECIDED;
+        }
         if st0 == PEVAL_TRAP || (st0 == PEVAL_OK && u32_high(res0) == 0u32) { return PVERDICT_REFUTED; }
         if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
         if st0 == PEVAL_OK { return PVERDICT_PROVEN; }
@@ -1228,7 +1288,7 @@ fn pjit_sweep_bounded_domain_env(
         let hi0 = param_bounds[1];
         if hi0 < lo0 || (hi0 - lo0) >= budget { return PVERDICT_UNDECIDED; }
         // Filter out range-bound `requires` that are provably always true on `[lo0..hi0]`.
-        let p0_host = pjit_host_param0_only(tape, anchor);
+        let p0_host = if check_reqs { 0u64 } else { pjit_host_param0_only(tape, anchor) };
         let active_reqs: Array<U32> = [];
         let n_reqs = req_recs.length;
         var rfi = 0u32;
@@ -1236,13 +1296,13 @@ fn pjit_sweep_bounded_domain_env(
             invariant rfi <= n_reqs
             decreases n_reqs - rfi
             let rrec = req_recs[rfi];
-            if !pjit_req_always_true_1d(pside, rrec, lo0, hi0, p0_host) {
+            if check_reqs || !pjit_req_always_true_1d(pside, rrec, lo0, hi0, p0_host) {
                 active_reqs.push(rrec);
             }
             rfi = rfi + 1u32;
         }
         let host_ok_1d = !uses_host || (p0_host != 0u64 && pjit_mini_host_rows_only(pside, rec, u32_low(p0_host)));
-        if host_ok_1d && active_reqs.length == 0u32 {
+        if !check_reqs && host_ok_1d && active_reqs.length == 0u32 {
             let sw_cfg = PevalSweep1dCfg::{
                 rec: rec;
                 budget: budget;
@@ -1256,9 +1316,14 @@ fn pjit_sweep_bounded_domain_env(
                 return fast_v;
             }
         }
+        let n0 = (hi0 - lo0) + 1u32;
         var checked = 0u32;
-        var x = lo0;
-        while x <= hi0 {
+        var xi = 0u32;
+        while xi < n0 {
+            invariant xi <= n0
+            decreases n0 - xi
+            let x = lo0 + xi;
+            xi = xi + 1u32;
             pvals[0] = x; pvals[1] = 0;
             let rq = pjit_check_requires_env(module, pside, &active_reqs, &pvals, env);
             if rq == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
@@ -1267,30 +1332,40 @@ fn pjit_sweep_bounded_domain_env(
                 let res1 = if uses_host {
                     let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), env, &host_vals);
                     if hst == PEVAL_TRAP {
+                        if check_reqs { return PVERDICT_UNDECIDED; }
                         reset_words(out_cex, 0); out_cex.push(x);
                         return PVERDICT_REFUTED;
                     }
                     if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
-                    if hst == PEVAL_EARLY_RETURN {
-                        if x == hi0 { break; }
-                        x = x + 1;
-                        continue;
-                    }
+                    if hst == PEVAL_EARLY_RETURN { continue; }
                     if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                    peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
+                    if check_reqs {
+                        peval_mini_check_reqs_env(module, pside, u32_pair(rec, host_fuel1), &req_io)
+                    } else {
+                        peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
+                    }
+                } else if check_reqs {
+                    peval_mini_check_reqs_env(module, pside, u32_pair(rec, 0u32), &req_io)
                 } else {
                     pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
                 };
                 let st1 = u32_low(res1);
-                if st1 == PEVAL_TRAP || (st1 == PEVAL_OK && u32_high(res1) == 0u32) {
-                    reset_words(out_cex, 0); out_cex.push(x);
-                    return PVERDICT_REFUTED;
+                if check_reqs {
+                    if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
+                    if st1 == PEVAL_REQ_FAIL {
+                        reset_words(out_cex, 0); out_cex.push(x);
+                        return PVERDICT_REFUTED;
+                    }
+                    if st1 != PEVAL_OK { return PVERDICT_UNDECIDED; }
+                } else {
+                    if st1 == PEVAL_TRAP || (st1 == PEVAL_OK && u32_high(res1) == 0u32) {
+                        reset_words(out_cex, 0); out_cex.push(x);
+                        return PVERDICT_REFUTED;
+                    }
+                    if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
+                    if st1 != PEVAL_OK { return PVERDICT_UNDECIDED; }
                 }
-                if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
-                if st1 != PEVAL_OK { return PVERDICT_UNDECIDED; }
             }
-            if x == hi0 { break; }
-            x = x + 1;
         }
         return if checked != 0 { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED };
     }
@@ -1319,20 +1394,24 @@ fn pjit_sweep_bounded_domain_env(
             rqi = rqi + 1u32;
         }
         var checked = 0u32;
-        var x = lo0;
-        while x <= hi0 {
+        var xi = 0u32;
+        while xi < n0 {
+            invariant xi <= n0
+            decreases n0 - xi
+            let x = lo0 + xi;
+            xi = xi + 1u32;
             pvals[0] = x; pvals[1] = 0;
             if req_x.length != 0u32 {
                 let rqx = pjit_check_requires_env(module, pside, &req_x, &pvals, env);
                 if rqx == PEVAL_UNSUPPORTED { return PVERDICT_UNDECIDED; }
-                if rqx != PEVAL_OK {
-                    if x == hi0 { break; }
-                    x = x + 1;
-                    continue;
-                }
+                if rqx != PEVAL_OK { continue; }
             }
-            var y = lo1;
-            while y <= hi1 {
+            var yi = 0u32;
+            while yi < n1 {
+                invariant yi <= n1
+                decreases n1 - yi
+                let y = lo1 + yi;
+                yi = yi + 1u32;
                 pvals[0] = x; pvals[1] = 0;
                 pvals[2] = y; pvals[3] = 0;
                 let rq = if req_xy.length != 0u32 {
@@ -1344,33 +1423,41 @@ fn pjit_sweep_bounded_domain_env(
                     let res2 = if uses_host {
                         let hst = peval_host_prefix_to_env(module, tape, &pvals, u32_pair(anchor, host_fuel1), env, &host_vals);
                         if hst == PEVAL_TRAP {
+                            if check_reqs { return PVERDICT_UNDECIDED; }
                             reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
                             return PVERDICT_REFUTED;
                         }
                         if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
-                        if hst == PEVAL_EARLY_RETURN {
-                            if y == hi1 { break; }
-                            y = y + 1;
-                            continue;
-                        }
+                        if hst == PEVAL_EARLY_RETURN { continue; }
                         if hst != PEVAL_OK { return PVERDICT_UNDECIDED; }
-                        peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
+                        if check_reqs {
+                            peval_mini_check_reqs_env(module, pside, u32_pair(rec, host_fuel1), &req_io)
+                        } else {
+                            peval_mini_with_host_env(module, pside, u32_pair(rec, host_fuel1), &pvals, &host_vals, env)
+                        }
+                    } else if check_reqs {
+                        peval_mini_check_reqs_env(module, pside, u32_pair(rec, 0u32), &req_io)
                     } else {
                         pjit_eval_mini_lazy_env(module, pside, &jit_state, &jit_blob, &pvals, env)
                     };
                     let st2 = u32_low(res2);
-                    if st2 == PEVAL_TRAP || (st2 == PEVAL_OK && u32_high(res2) == 0u32) {
-                        reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
-                        return PVERDICT_REFUTED;
+                    if check_reqs {
+                        if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
+                        if st2 == PEVAL_REQ_FAIL {
+                            reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
+                            return PVERDICT_REFUTED;
+                        }
+                        if st2 != PEVAL_OK { return PVERDICT_UNDECIDED; }
+                    } else {
+                        if st2 == PEVAL_TRAP || (st2 == PEVAL_OK && u32_high(res2) == 0u32) {
+                            reset_words(out_cex, 0); out_cex.push(x); out_cex.push(y);
+                            return PVERDICT_REFUTED;
+                        }
+                        if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
+                        if st2 != PEVAL_OK { return PVERDICT_UNDECIDED; }
                     }
-                    if peval_heap_get_alloc_count(env.c_meta) != 0u32 { return PVERDICT_UNDECIDED; }
-                    if st2 != PEVAL_OK { return PVERDICT_UNDECIDED; }
                 }
-                if y == hi1 { break; }
-                y = y + 1;
             }
-            if x == hi0 { break; }
-            x = x + 1;
         }
         return if checked != 0 { PVERDICT_PROVEN } else { PVERDICT_UNDECIDED };
     }

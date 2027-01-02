@@ -1096,7 +1096,7 @@ local fn pdrv_refine_with_cfg_dirty(
     let dirty: Array<U32> = [];
     pind_refine_for_row_cfg(tape, fn_cfg, bounds, abs_buf, rels, &dirty);
     let has_meta = fn_cfg.length >= 6u32 && (fn_cfg[2] & PABS_CFG_FLAG_META_READY) != 0u32;
-    if !has_meta || (fn_cfg[2] & PABS_CFG_FLAG_NO_LEN_MUT) == 0u32 {
+    if !has_meta || (fn_cfg[2] & PABS_CFG_FLAG_NO_LEN_MUT) == 0u32 || (fn_cfg[2] & PABS_CFG_FLAG_HAS_WRITE) != 0u32 {
         return start_row;
     }
     var min_d = target_row;
@@ -1119,17 +1119,6 @@ local fn pdrv_refine_with_cfg_dirty(
         if ra >= start_row && ra < min_d { min_d = ra; }
         if rb >= start_row && rb < min_d { min_d = rb; }
         ri = ri + PABS_REL_STRIDE;
-    }
-    if (fn_cfg[2] & PABS_CFG_FLAG_HAS_WRITE) != 0u32 {
-        let cfg_r = if target_row < tlen { target_row } else if tlen > TAPE_FIRST_NODE { tlen - 1u32 } else { 0u32 };
-        let bidx = pabs_row_idx(cfg_r) * PIND_CFG_STRIDE + 6u32;
-        if cfg_r >= start_row && bidx < fn_cfg.length {
-            let eblk = fn_cfg[bidx];
-            if eblk >= start_row && eblk < min_d { min_d = eblk; }
-            else if eblk == 0u32 { min_d = start_row; }
-        } else {
-            min_d = start_row;
-        }
     }
     min_d
 }
@@ -9008,7 +8997,8 @@ local fn pdrv_inject_witnesses(
                         p_abs.push(witness_recs[wi + 4u32 + w]);
                         w = w + 1u32;
                     }
-                    p_abs.push(if w_elem_ty == TY_MATH_NAT { PABS_FLAG_MATH_NONNEG } else { 0u32 });
+                    p_abs.push((if w_elem_ty == TY_MATH_NAT { PABS_FLAG_MATH_NONNEG } else { 0u32 }) |
+                        (if pabs_type_is_unsigned(w_elem_ty) { PABS_FLAG_UNSIGNED } else { 0u32 }));
                     pabs_rel_add(p_rels, PFACT_QUANT_EXISTS, vrow, w_elem_ty, 0u32);
                 }
             }
@@ -9061,7 +9051,9 @@ local fn pdrv_seed_skolems_at(
                     p_abs.push(skolem_recs[si + 6u32 + w]);
                     w = w + 1u32;
                 }
-                p_abs.push(if sk_elem_ty == TY_MATH_NAT { PABS_FLAG_MATH_NONNEG } else { 0u32 });
+                let sk_fl = (if sk_elem_ty == TY_MATH_NAT { PABS_FLAG_MATH_NONNEG } else { 0u32 }) |
+                    (if pabs_type_is_unsigned(sk_elem_ty) { PABS_FLAG_UNSIGNED } else { 0u32 });
+                p_abs.push(sk_fl);
                 sk_pr[sk_ord] = sk_vrow;
                 let ty_slot = 64u32 + (sk_ord - PSIDE_SKOLEM_ORD_BASE);
                 if ty_slot < sk_pr.length {
@@ -16486,6 +16478,620 @@ local fn pdrv_anchor_dom_blk(tape: &InstructionTape, anchor: U32) -> U32 {
     }
 }
 
+// Zero-allocation scan reporting whether mini-tape `rec` contains any `OP_CALL` (other than
+// `skip_off`) or `OP_ADDR_FUNC` requiring precondition/kind checking. Fails closed (`true`) on
+// truncated/unaligned mini-tapes, out-of-bounds targets, and unfinished non-extern callees.
+local fn pdrv_mini_has_req_call_except(module: Words, pside: Words, rec: U32, skip_off: U32) -> Bool {
+    let plen = pside.length;
+    if rec > plen || plen - rec < PSIDE_REC_STRIDE { return true; }
+    if proof_ob_is_non_mini(pside[rec + 1u32]) { return false; }
+    let mbase = rec + PSIDE_REC_STRIDE;
+    let mlen = pside[rec + 6u32];
+    if mlen > plen - mbase || (mlen % TAPE_STRIDE) != 0u32 { return true; }
+    var off = 0u32;
+    while mlen - off >= TAPE_STRIDE {
+        invariant off <= mlen
+        decreases mlen - off
+        let op = pside[mbase + off];
+        if ((op == OP_CALL && off != skip_off) || op == OP_ADDR_FUNC) &&
+            proof_target_req_kind(module, pside[mbase + off + 1u32], op == OP_ADDR_FUNC) != 0u32 {
+            return true;
+        }
+        off = off + TAPE_STRIDE;
+    }
+    false
+}
+
+local fn pdrv_mini_has_req_call(module: Words, pside: Words, rec: U32) -> Bool {
+    returns(r => r || rec <= pside.length)
+    if rec > pside.length { return true; }
+    pdrv_mini_has_req_call_except(module, pside, rec, U32_MAX)
+}
+
+// Append scheduling-only edges for mini-tape `OP_CALL` callees carrying `PSIDE_FLAG_HAS_RETURNS`,
+// gated strictly to records where `pdrv_mini_has_req_call_except` holds so zero-`requires` records,
+// strict `POB_PROOF_UNIT` acyclicity checks, and `pdrv_fn_tainted_by_assume` are never perturbed.
+local fn pdrv_append_mini_ret_sched_edges(module: Words, fn_row: U32, out_callees: Words) -> Unit {
+    if fn_row == 0u32 || !proof_side_has(module, fn_row) { return; }
+    prove fn_row != 0u32
+    scratch {
+        let pside: Array<U32> = [];
+        if proof_side_load(module, fn_row, &pside) {
+            let plen = pside.length;
+            let mod_len = module.length;
+            if plen >= PSIDE_HDR_WORDS {
+                var rec = PSIDE_HDR_WORDS;
+                while rec <= plen && plen - rec >= PSIDE_REC_STRIDE {
+                    invariant rec <= plen
+                    decreases plen - rec
+                    let ob_k = pside[rec + 1u32];
+                    let mbase = rec + PSIDE_REC_STRIDE;
+                    let payload = pside[rec + 6u32];
+                    if payload > plen - mbase { break; }
+                    if !proof_ob_is_non_mini(ob_k) {
+                        let skip_off = if ob_k == POB_LEMMA_CALL &&
+                            (pside[rec + 4u32] & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+                            pside[rec + 4u32] & PSIDE_VAL_MASK
+                        } else { U32_MAX };
+                        if pdrv_mini_has_req_call_except(module, &pside, rec, skip_off) {
+                            var off = 0u32;
+                            while payload - off >= TAPE_STRIDE {
+                                invariant off <= payload
+                                decreases payload - off
+                                if off != skip_off && pside[mbase + off] == OP_CALL {
+                                    let mc = pside[mbase + off + 1u32];
+                                    if mc != 0u32 && mc != fn_row && mc <= mod_len &&
+                                        mod_len - mc >= MOD_FN_STRIDE &&
+                                        (proof_side_flags(module, mc) & PSIDE_FLAG_HAS_RETURNS) != 0u32 {
+                                        let olen = out_callees.length;
+                                        var dup = false;
+                                        var di = 0u32;
+                                        while di < olen {
+                                            invariant di <= olen
+                                            decreases olen - di
+                                            if out_callees[di] == mc { dup = true; break; }
+                                            di = di + 1u32;
+                                        }
+                                        if !dup { out_callees.push(mc); }
+                                    }
+                                }
+                                off = off + TAPE_STRIDE;
+                            }
+                        }
+                    }
+                    rec = mbase + payload;
+                }
+            }
+        }
+    }
+}
+
+local fn pdrv_report_mc_cex(cex: Words) -> Unit {
+    let clen = cex.length;
+    var ci = 0u32;
+    while ci < clen {
+        invariant ci <= clen
+        decreases clen - ci
+        proof_report_cex_arg(ci, cex[ci]);
+        ci = ci + 1u32;
+    }
+}
+
+local struct PdrvMiniCallIO {
+    abs_buf: Words;
+    rels: Words;
+    param_rows: Words;
+    out_span: Words;
+    skip_off: U32;
+    allow_cond0: Bool;
+}
+
+local fn pdrv_check_mini_calls_static(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    rec: U32,
+    io: &PdrvMiniCallIO
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let out_fresh: Array<U32> = [];
+    let cio = PabsCallCheckIO::{
+        abs_buf: io.abs_buf;
+        rels: io.rels;
+        param_rows: io.param_rows;
+        out_span: io.out_span;
+        out_fresh: &out_fresh;
+        skip_off: io.skip_off;
+        allow_cond0: io.allow_cond0;
+    };
+    let v = pabs_check_mini_calls(module, pside, rec, &cio);
+    if v != PVERDICT_PROVEN || out_fresh.length == 0u32 { return v; }
+    let callee_pside: Array<U32> = [];
+    let f_pr: Array<U32> = [];
+    let flen = out_fresh.length;
+    let tlen = tape.len();
+    let mod_len = module.length;
+    var fi = 0u32;
+    while fi <= flen && flen - fi >= 3u32 {
+        invariant fi <= flen
+        decreases flen - fi
+        let callee = out_fresh[fi];
+        let pshift = out_fresh[fi + 1u32];
+        let n_pr = out_fresh[fi + 2u32];
+        let pbase = fi + 3u32;
+        if n_pr > flen - pbase || n_pr > 64u32 { return PVERDICT_UNDECIDED; }
+        if callee == 0u32 || callee > mod_len || mod_len - callee < MOD_FN_STRIDE {
+            return PVERDICT_UNDECIDED;
+        }
+        let has_c_sig = pdrv_callee_c_fn_cty(module, callee) != 0u32;
+        reset_words(&f_pr, 0u32);
+        append_zero_words(&f_pr, 64u32);
+        var pi = 0u32;
+        while pi < n_pr {
+            invariant pi <= n_pr
+            decreases n_pr - pi
+            let r = out_fresh[pbase + pi];
+            if r >= tlen {
+                if !(has_c_sig && r == U32_MAX - 1u32) {
+                    if io.out_span.length >= 2u32 {
+                        io.out_span[0] = module[callee];
+                        io.out_span[1] = module[callee + MOD_FN_NAME_END];
+                    }
+                    return PVERDICT_UNDECIDED;
+                }
+            } else {
+                f_pr[pi] = r;
+            }
+            pi = pi + 1u32;
+        }
+        reset_words(&callee_pside, 0u32);
+        if !proof_side_load(module, callee, &callee_pside) ||
+            !pdrv_check_call_fresh_disjoint(module, tape, &callee_pside, &f_pr, io.rels, u32_pair(callee, pshift)) {
+            if io.out_span.length >= 2u32 {
+                io.out_span[0] = module[callee];
+                io.out_span[1] = module[callee + MOD_FN_NAME_END];
+            }
+            return PVERDICT_UNDECIDED;
+        }
+        fi = pbase + n_pr;
+    }
+    if fi != flen { return PVERDICT_UNDECIDED; }
+    PVERDICT_PROVEN
+}
+
+// `flags`: bit 0 = `allow_cond0`, bit 1 = `allow_ground_math`, bit 2 = `fn_has_math`.
+local struct PdrvMiniBmcIO {
+    p_abs: Words;
+    param_rows: Words;
+    out_cex: Words;
+    out_span: Words;
+    env: &PevalEnv;
+    skip_off: U32;
+    budget: U32;
+    flags: U32;
+}
+
+local fn pdrv_check_mini_calls_bmc(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    fn_rec: U64,
+    io: &PdrvMiniBmcIO
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let fn_row = u32_low(fn_rec);
+    let rec = u32_high(fn_rec);
+    let plen = pside.length;
+    if rec > plen || plen - rec < PSIDE_REC_STRIDE { return PVERDICT_UNDECIDED; }
+    let arity = module[fn_row + MOD_FN_ARITY];
+    if arity > 2u32 || wasm_freestanding_sret_type(module, module[fn_row + MOD_FN_RETURN_TYPE]) {
+        return PVERDICT_UNDECIDED;
+    }
+    let allow_cond0 = (io.flags & 1u32) != 0u32;
+    let allow_ground_math = (io.flags & 2u32) != 0u32 && arity == 0u32;
+    let fn_has_math = (io.flags & 4u32) != 0u32;
+    if pdrv_mini_has_op(pside, rec, OP_PROOF_FORALL) ||
+        pdrv_mini_has_op(pside, rec, OP_PROOF_EXISTS) ||
+        pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) ||
+        pdrv_mini_uses_skolem(pside, rec) {
+        return PVERDICT_UNDECIDED;
+    }
+    if (pdrv_mini_has_math_op(pside, rec) || fn_has_math) && !allow_ground_math {
+        return PVERDICT_UNDECIDED;
+    }
+    if pdrv_count_alloc_sites(module, tape) != 0u32 { return PVERDICT_UNDECIDED; }
+    var i = 0u32;
+    while i < arity {
+        invariant i <= arity
+        decreases arity - i
+        let raw_ty = parameter_type(module, fn_row, i);
+        let pty = repr_type(module, raw_ty);
+        if !integer_type(pty) && pty != TY_BOOL && !is_unit_enum_type(module, raw_ty) {
+            return PVERDICT_UNDECIDED;
+        }
+        i = i + 1u32;
+    }
+    let mc_bounds: Array<U32> = [];
+    pdrv_collect_param_bounds(module, fn_row, io.p_abs, io.param_rows, &mc_bounds);
+    let force_host = !pdrv_anchor_dominates(tape, pside[rec]);
+    let sflags = 1u32 | (if force_host { 2u32 } else { 0u32 }) | (if allow_cond0 { 4u32 } else { 0u32 });
+    let sio = PjitSweepIO::{ param_bounds: &mc_bounds; out_cex: io.out_cex; env: io.env; };
+    let rcfg = PjitReqSweepCfg::{ out_span: io.out_span; skip_off: io.skip_off; flags: sflags; };
+    let rec_ab = u32_pair(rec, (arity << 24u32) | (io.budget & 16777215u32));
+    pjit_sweep_call_reqs_env(module, tape, pside, rec_ab, &sio, &rcfg)
+}
+
+local fn pdrv_cfg_has_writes(tape: &InstructionTape, fn_cfg: Words) -> Bool {
+    let tlen = tape.len();
+    if tlen < TAPE_FIRST_NODE { return false; }
+    prove tlen >= TAPE_FIRST_NODE
+    if fn_cfg.length >= 6u32 && (fn_cfg[2] & PABS_CFG_FLAG_META_READY) != 0u32 {
+        return (fn_cfg[2] & PABS_CFG_FLAG_HAS_WRITE) != 0u32;
+    }
+    pabs_tape_has_any_write(tape)
+}
+
+local fn pdrv_anchor_unreachable_cfg(
+    tape: &InstructionTape,
+    fn_cfg: Words,
+    anchor: U32,
+    abs_buf: Words,
+    rels: Words
+) -> Bool {
+    returns(r => !r || anchor >= TAPE_FIRST_NODE)
+    let tlen = tape.len();
+    if anchor < TAPE_FIRST_NODE || anchor > tlen { return false; }
+    pdrv_ensure_cfg(tape, fn_cfg);
+    pind_anchor_is_unreachable_cfg(tape, fn_cfg, u32_pair(TAPE_FIRST_NODE, anchor), abs_buf) ||
+        pind_anchor_is_unreachable_top_down_cfg(tape, fn_cfg, u32_pair(TAPE_FIRST_NODE, anchor), abs_buf, rels)
+}
+
+// Check mini-tape call preconditions for `POB_INVARIANT`, `POB_DECREASES`, and loop `POB_ASSIGNS`
+// across every preheader entry edge and every inductive backedge, purging array-length relations
+// mutated before the loop, inside the loop body, or inside any enclosing outer loop.
+local fn pdrv_check_loop_mini_calls(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    rec_dec: U64,
+    ctx: PdrvCallReqCtx,
+    out_span: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let rec = u32_low(rec_dec);
+    let is_dec = u32_high(rec_dec) != 0u32;
+    let hdr = pside[rec];
+    if is_dec && (hdr < TAPE_FIRST_NODE || (pside[rec + 7u32] & PSIDE_FLAG_HOISTED_PARAM) != 0u32) {
+        let e_rels: Array<U32> = [];
+        pind_copy_words(&e_rels, ctx.rels);
+        if pdrv_cfg_has_writes(tape, ctx.fn_cfg) {
+            pabs_purge_arr_elems(&e_rels, U32_MAX);
+        }
+        let eio = PdrvMiniCallIO::{
+            abs_buf: ctx.abs_buf; rels: &e_rels; param_rows: ctx.param_rows;
+            out_span: out_span; skip_off: U32_MAX; allow_cond0: false;
+        };
+        return pdrv_check_mini_calls_static(module, tape, pside, rec, &eio);
+    }
+    let tlen = tape.len();
+    if hdr < TAPE_FIRST_NODE || hdr >= tlen || (&tape.items[hdr]).kind.raw() != OP_BLOCK {
+        return PVERDICT_UNDECIDED;
+    }
+    pdrv_ensure_cfg(tape, ctx.fn_cfg);
+    let lb = pind_find_loop_end(tape, hdr);
+    if lb == 0u32 || lb <= hdr || lb >= tlen { return PVERDICT_UNDECIDED; }
+    let lb_end = lb + 1u32;
+    var purge_end = lb_end;
+    var sr = lb_end;
+    while sr < tlen {
+        invariant sr <= tlen
+        decreases tlen - sr
+        let sop = (&tape.items[sr]).kind.raw();
+        if (sop == OP_EDGE && (&tape.items[sr]).prop_2 <= hdr) ||
+            (sop == OP_BRANCH && ((&tape.items[sr]).prop_2 <= hdr || (&tape.items[sr]).prop_6 <= hdr)) {
+            purge_end = sr + 1u32;
+        }
+        sr = sr + 1u32;
+    }
+    let w_abs: Array<U32> = [];
+    let w_rels: Array<U32> = [];
+    let phis: Array<U32> = [];
+    let srcs: Array<U32> = [];
+    let w_io = PdrvMiniCallIO::{
+        abs_buf: &w_abs; rels: &w_rels; param_rows: ctx.param_rows;
+        out_span: out_span; skip_off: U32_MAX; allow_cond0: false;
+    };
+    var saw_pre = false;
+    var saw_live_pre = false;
+    var row = TAPE_FIRST_NODE;
+    while row < hdr {
+        invariant row <= hdr
+        decreases hdr - row
+        if (&tape.items[row]).kind.raw() == OP_EDGE && (&tape.items[row]).prop_2 == hdr {
+            saw_pre = true;
+            if pdrv_anchor_unreachable_cfg(tape, ctx.fn_cfg, row, ctx.abs_buf, ctx.rels) {
+                row = row + 1u32;
+                continue;
+            }
+            saw_live_pre = true;
+            pind_copy_words(&w_abs, ctx.abs_buf);
+            pind_copy_words(&w_rels, ctx.rels);
+            let pre_end = if purge_end > lb_end { purge_end } else { row };
+            pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, pre_end), &w_rels, 0u32);
+            pdrv_refine_with_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, row), &w_abs, &w_rels);
+            pabs_propagate_range_cfg(tape, ctx.fn_cfg, &w_abs, &w_rels, u32_pair(TAPE_FIRST_NODE, row));
+            pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, pre_end), &w_rels, 0u32);
+            if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
+            pind_commit_edge_moves(tape, &phis, &srcs, &w_abs, &w_rels);
+            let bv = scratch { pdrv_check_mini_calls_static(module, tape, pside, rec, &w_io) };
+            if bv != PVERDICT_PROVEN {
+                if bv == PVERDICT_REFUTED && !pdrv_anchor_dominates(tape, row) {
+                    return PVERDICT_UNDECIDED;
+                }
+                return bv;
+            }
+        }
+        row = row + 1u32;
+    }
+    if !saw_pre { return PVERDICT_UNDECIDED; }
+    if !saw_live_pre { return PVERDICT_PROVEN; }
+
+    let step_abs: Array<U32> = [];
+    let step_rels: Array<U32> = [];
+    pind_copy_words(&step_abs, ctx.abs_buf);
+    pind_copy_words(&step_rels, ctx.rels);
+    pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, purge_end), &step_rels, 0u32);
+    pdrv_refine_with_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, hdr), &step_abs, &step_rels);
+    pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, purge_end), &step_rels, 0u32);
+    let plen = pside.length;
+    if plen >= PSIDE_HDR_WORDS {
+        var srec = PSIDE_HDR_WORDS;
+        while srec < rec && srec <= plen && plen - srec >= PSIDE_REC_STRIDE {
+            invariant srec <= plen
+            decreases plen - srec
+            let ml = pside[srec + 6u32];
+            let next_base = srec + PSIDE_REC_STRIDE;
+            if ml > plen - next_base { break; }
+            if pside[srec] == hdr && pside[srec + 1u32] == POB_INVARIANT {
+                scratch { pabs_seed_mini_predicate(pside, srec, &step_abs, &step_rels, ctx.param_rows); }
+            }
+            srec = next_base + ml;
+        }
+    }
+    let hdr_abs: Array<U32> = [];
+    let hdr_rels: Array<U32> = [];
+    pind_copy_words(&hdr_abs, &step_abs);
+    pind_copy_words(&hdr_rels, &step_rels);
+    pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(hdr, purge_end), &hdr_rels, 0u32);
+    if pdrv_cfg_has_writes(tape, ctx.fn_cfg) {
+        pabs_purge_arr_elems(&hdr_rels, U32_MAX);
+    }
+    pind_seed_header_conds(tape, hdr, lb, &step_abs, &step_rels);
+
+    var backedge_cnt = 0u32;
+    row = hdr + 1u32;
+    while row < lb_end {
+        invariant row <= lb_end
+        decreases lb_end - row
+        if (&tape.items[row]).kind.raw() == OP_EDGE && (&tape.items[row]).prop_2 == hdr {
+            backedge_cnt = backedge_cnt + 1u32;
+            pind_copy_words(&w_abs, &step_abs);
+            pind_copy_words(&w_rels, &step_rels);
+            pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(hdr, purge_end), &w_rels, 0u32);
+            pdrv_refine_with_cfg(tape, ctx.fn_cfg, u32_pair(hdr, row), &w_abs, &w_rels);
+            pabs_propagate_range_cfg(tape, ctx.fn_cfg, &w_abs, &w_rels, u32_pair(hdr, row));
+            pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(hdr, purge_end), &w_rels, 0u32);
+            if !pind_stage_edge_moves(tape, row, &phis, &srcs) { return PVERDICT_UNDECIDED; }
+            pind_commit_edge_moves(tape, &phis, &srcs, &w_abs, &w_rels);
+            pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, purge_end), &w_rels, 0u32);
+            let saved_sp0 = if out_span.length >= 2u32 { out_span[0] } else { 0u32 };
+            let saved_sp1 = if out_span.length >= 2u32 { out_span[1] } else { 0u32 };
+            let sv = scratch { pdrv_check_mini_calls_static(module, tape, pside, rec, &w_io) };
+            if sv != PVERDICT_PROVEN {
+                let row_unreach =
+                    pdrv_anchor_unreachable_cfg(tape, ctx.fn_cfg, row, ctx.abs_buf, ctx.rels) ||
+                    pind_anchor_is_unreachable_cfg(tape, ctx.fn_cfg, u32_pair(hdr, row), &hdr_abs) ||
+                    pind_anchor_is_unreachable_top_down_cfg(tape, ctx.fn_cfg, u32_pair(hdr, row), &hdr_abs, &hdr_rels);
+                if row_unreach {
+                    if out_span.length >= 2u32 {
+                        out_span[0] = saved_sp0;
+                        out_span[1] = saved_sp1;
+                    }
+                    row = row + 1u32;
+                    continue;
+                }
+                if sv == PVERDICT_REFUTED && !pdrv_anchor_dominates(tape, row) {
+                    return PVERDICT_UNDECIDED;
+                }
+                return sv;
+            }
+        }
+        row = row + 1u32;
+    }
+    if backedge_cnt == 0u32 { return PVERDICT_UNDECIDED; }
+    PVERDICT_PROVEN
+}
+
+local fn pdrv_check_ret_site_mini_calls(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    site_info: Words,
+    ctx: PdrvCallReqCtx,
+    out_span: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    if site_info.length < 3u32 { return PVERDICT_UNDECIDED; }
+    let rec = site_info[0];
+    let site = site_info[1];
+    let rval = site_info[2];
+    let tlen = tape.len();
+    let ref_site = if site < tlen { site } else if tlen > TAPE_FIRST_NODE { tlen - 1u32 } else { 0u32 };
+    if ref_site >= TAPE_FIRST_NODE &&
+        pind_anchor_is_unreachable_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, ref_site), ctx.abs_buf) {
+        return PVERDICT_PROVEN;
+    }
+    let r_abs: Array<U32> = [];
+    let r_rels: Array<U32> = [];
+    let pr_local: Array<U32> = [];
+    pind_copy_words(&r_abs, ctx.abs_buf);
+    pind_copy_words(&r_rels, ctx.rels);
+    pind_copy_words(&pr_local, ctx.param_rows);
+    if pr_local.length < 64u32 { append_zero_words(&pr_local, 64u32 - pr_local.length); }
+    pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, site), &r_rels, 0u32);
+    if ctx.local_invs.length != 0u32 && ref_site >= TAPE_FIRST_NODE {
+        let li_bufs = PdrvSeedBufs::{ pside: pside; verified_proves: ctx.local_invs; p_abs: &r_abs; p_rels: &r_rels; param_rows: &pr_local; };
+        let _ = pdrv_seed_local_invs_at(tape, ctx.fn_cfg, ref_site, li_bufs);
+    }
+    if ref_site >= TAPE_FIRST_NODE {
+        pdrv_refine_with_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, ref_site), &r_abs, &r_rels);
+    }
+    if TAPE_FIRST_NODE < site {
+        pabs_propagate_range_cfg(tape, ctx.fn_cfg, &r_abs, &r_rels, u32_pair(TAPE_FIRST_NODE, site));
+    }
+    if rval >= TAPE_FIRST_NODE && rval < tlen {
+        let r_owner = pabs_array_len_owner(tape, rval);
+        if r_owner != 0u32 && !pabs_arr_mutated_with_cfg(tape, ctx.fn_cfg, u32_pair(rval, site), r_owner, false) {
+            pabs_rel_add(&r_rels, PFACT_REL_EQ, rval, PABS_LEN_KEY_BIT | r_owner, 0u32);
+        }
+    }
+    pdrv_seed_old_snaps(tape, site, pside, rec, &r_rels);
+    pr_local[PSIDE_RET_BINDER_ORD] = rval;
+    let saved_s0 = if out_span.length >= 2u32 { out_span[0] } else { 0u32 };
+    let saved_s1 = if out_span.length >= 2u32 { out_span[1] } else { 0u32 };
+    let rio = PdrvMiniCallIO::{
+        abs_buf: &r_abs; rels: &r_rels; param_rows: &pr_local;
+        out_span: out_span; skip_off: U32_MAX; allow_cond0: false;
+    };
+    let v = pdrv_check_mini_calls_static(module, tape, pside, rec, &rio);
+    if v != PVERDICT_PROVEN && ref_site >= TAPE_FIRST_NODE &&
+        pind_anchor_is_unreachable_top_down_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, ref_site), ctx.abs_buf, ctx.rels) {
+        if out_span.length >= 2u32 { out_span[0] = saved_s0; out_span[1] = saved_s1; }
+        return PVERDICT_PROVEN;
+    }
+    if v == PVERDICT_REFUTED && ref_site >= TAPE_FIRST_NODE && !pdrv_anchor_dominates(tape, ref_site) {
+        return PVERDICT_UNDECIDED;
+    }
+    v
+}
+
+local fn pdrv_check_returns_mini_calls(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    tail_rec: U64,
+    ctx: PdrvCallReqCtx,
+    out_span: Words
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let tail_ret = u32_low(tail_rec);
+    let rec = u32_high(tail_rec);
+    let tlen = tape.len();
+    if tlen < TAPE_FIRST_NODE { return PVERDICT_UNDECIDED; }
+    pdrv_ensure_cfg(tape, ctx.fn_cfg);
+    let site_info: Array<U32> = [rec, 0u32, 0u32];
+    var saw_any = false;
+    var row = TAPE_FIRST_NODE;
+    while row < tlen {
+        invariant row <= tlen
+        decreases tlen - row
+        if (&tape.items[row]).kind.raw() == OP_RETURN {
+            saw_any = true;
+            site_info[1] = row;
+            site_info[2] = pdrv_return_agg_or_val(tape, row);
+            let v = scratch { pdrv_check_ret_site_mini_calls(module, tape, pside, &site_info, ctx, out_span) };
+            if v != PVERDICT_PROVEN { return v; }
+        }
+        row = row + 1u32;
+    }
+    if tail_ret >= TAPE_FIRST_NODE && tail_ret < tlen {
+        saw_any = true;
+        site_info[1] = tlen;
+        site_info[2] = tail_ret;
+        let tv = scratch { pdrv_check_ret_site_mini_calls(module, tape, pside, &site_info, ctx, out_span) };
+        if tv != PVERDICT_PROVEN { return tv; }
+    } else if tail_ret == TAPE_UNIT_NODE &&
+        (tlen <= TAPE_FIRST_NODE || (&tape.items[tlen - 1u32]).kind.raw() != OP_RETURN) {
+        saw_any = true;
+        site_info[1] = tlen;
+        site_info[2] = 0u32;
+        let uv = scratch { pdrv_check_ret_site_mini_calls(module, tape, pside, &site_info, ctx, out_span) };
+        if uv != PVERDICT_PROVEN { return uv; }
+    }
+    if !saw_any {
+        site_info[1] = tlen;
+        site_info[2] = 0u32;
+        return pdrv_check_ret_site_mini_calls(module, tape, pside, &site_info, ctx, out_span);
+    }
+    PVERDICT_PROVEN
+}
+
+local struct PdrvAnchorMcCtx {
+    abs_buf: Words;
+    rels: Words;
+    param_rows: Words;
+    fn_cfg: Words;
+    verified_proves: Words;
+    skolem_recs: Words;
+    witness_recs: Words;
+    local_invs: Words;
+    out_span: Words;
+    is_unit: Bool;
+}
+
+local fn pdrv_check_anchor_mini_calls(
+    module: Words,
+    tape: &InstructionTape,
+    pside: Words,
+    rec: U32,
+    ctx: &PdrvAnchorMcCtx
+) -> U32 {
+    returns(v => v <= PVERDICT_REFUTED)
+    let anchor = pside[rec];
+    let tlen = tape.len();
+    let a_abs: Array<U32> = [];
+    let a_rels: Array<U32> = [];
+    let a_pr: Array<U32> = [];
+    pind_copy_words(&a_abs, ctx.abs_buf);
+    pind_copy_words(&a_rels, ctx.rels);
+    if pdrv_cfg_has_writes(tape, ctx.fn_cfg) {
+        pabs_purge_arr_elems(&a_rels, U32_MAX);
+    }
+    pdrv_init_sk_pr(ctx.param_rows, &a_pr);
+    let a_blk = pdrv_anchor_dom_blk(tape, anchor);
+    if anchor >= TAPE_FIRST_NODE && anchor <= tlen {
+        let _ = pdrv_seed_assumes_before(tape, pside, u32_pair(anchor, rec), &a_abs, &a_rels, &a_pr);
+        pdrv_seed_skolems_at(pside, ctx.skolem_recs, u32_pair(anchor, a_blk), &a_abs, &a_rels, &a_pr);
+        let ref_row = if anchor < tlen { anchor } else { tlen - 1u32 };
+        let cur_blk = if ref_row >= TAPE_FIRST_NODE && ref_row < tlen { pchk_enclosing_blk(tape, ref_row) } else { U32_MAX };
+        let sbufs = PdrvSeedBufs::{ pside: pside; verified_proves: ctx.verified_proves; p_abs: &a_abs; p_rels: &a_rels; param_rows: &a_pr; };
+        pdrv_seed_verified_proves_at(tape, u32_pair(anchor, cur_blk), sbufs);
+        pind_purge_mutated_len_rels_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, anchor), &a_rels, 0u32);
+        if ctx.local_invs.length != 0u32 && ref_row >= TAPE_FIRST_NODE {
+            let li_bufs = PdrvSeedBufs::{ pside: pside; verified_proves: ctx.local_invs; p_abs: &a_abs; p_rels: &a_rels; param_rows: &a_pr; };
+            let _ = pdrv_seed_local_invs_at(tape, ctx.fn_cfg, ref_row, li_bufs);
+        }
+        pdrv_refine_with_cfg(tape, ctx.fn_cfg, u32_pair(TAPE_FIRST_NODE, anchor), &a_abs, &a_rels);
+        pabs_propagate_range_cfg(tape, ctx.fn_cfg, &a_abs, &a_rels, u32_pair(TAPE_FIRST_NODE, anchor));
+        if ctx.is_unit {
+            pdrv_seed_harness_allocs(module, tape, anchor, &a_abs, &a_rels);
+        }
+    }
+    pdrv_inject_witnesses(ctx.witness_recs, u32_pair(anchor, a_blk), &a_abs, &a_rels);
+    let aio = PdrvMiniCallIO::{
+        abs_buf: &a_abs; rels: &a_rels; param_rows: &a_pr;
+        out_span: ctx.out_span; skip_off: U32_MAX; allow_cond0: false;
+    };
+    let v = pdrv_check_mini_calls_static(module, tape, pside, rec, &aio);
+    if v != PVERDICT_PROVEN && pdrv_anchor_unreachable_cfg(tape, ctx.fn_cfg, anchor, ctx.abs_buf, ctx.rels) {
+        return PVERDICT_PROVEN;
+    }
+    if v == PVERDICT_REFUTED && !pdrv_anchor_dominates(tape, anchor) {
+        return PVERDICT_UNDECIDED;
+    }
+    v
+}
+
 local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts: Words, out_stats: Words, psc: &ProofScratch) -> U32 {
     returns(st => st <= PROOF_VERIFY_ERR_CODE)
     let fn_row = u32_low(fn_row_silent);
@@ -16558,6 +17164,25 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                 prev_target_rec = rec;
             } else if ob_k == POB_REQUIRES {
                 prev_target_rec = U32_MAX;
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    if seeded_req { pabs_close_rels(abs_buf, rels); }
+                    scratch {
+                        let req_span: Array<U32> = [pside[rec + 2u32], pside[rec + 3u32] & 16777215u32];
+                        let rq_io = PdrvMiniCallIO::{
+                            abs_buf: abs_buf; rels: rels; param_rows: param_rows;
+                            out_span: &req_span; skip_off: U32_MAX; allow_cond0: false;
+                        };
+                        let rqv = pdrv_check_mini_calls_static(module, tape, pside, rec, &rq_io);
+                        if rqv != PVERDICT_PROVEN {
+                            if !silent {
+                                proof_report_failure(req_span[0], req_span[1], rqv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                                pdrv_emit_goal_state(tape, ob_id, param_rows, abs_buf, rels);
+                            }
+                            pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(rqv == PVERDICT_REFUTED))));
+                            return PROOF_VERIFY_ERR_CODE;
+                        }
+                    }
+                }
                 pabs_seed_mini_predicate_raw(pside, rec, abs_buf, rels, param_rows);
                 seeded_req = true;
                 let fid = pfact_push(fact_table, PFACT_REL_EQ | (PFACT_SCOPE_PARAM << 16), fn_row, ob_id, 0u64);
@@ -16628,6 +17253,7 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
         let _ = pind_infer_trivial_counted_loops(tape, rels);
     }
     pabs_propagate_range_cfg(tape, fn_cfg, abs_buf, rels, u32_pair(TAPE_FIRST_NODE, tlen));
+    if pdrv_cfg_has_writes(tape, fn_cfg) { pabs_purge_arr_elems(rels, U32_MAX); }
 
     // Emit real kernel-checked `K_CORE` derivation steps (`PF_CONST`, `PF_ASSUME_PRE`,
     // `PF_IMPORT_CALL_FACT`, `PF_BRANCH_REFINE`, unsigned/signed `PF_ARITH_TRANSFER`,
@@ -16750,15 +17376,13 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
     }
 
     let is_lean_comp = pdrv_is_lean_computable_def(module, fn_row);
-    if !is_spec || is_lean_comp {
-        scratch {
-            let empty_invs: Array<U32> = [];
-            let cr_ctx = PdrvCallReqCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; fn_cfg: fn_cfg; local_invs: &empty_invs; };
-            let call_st = pdrv_check_call_requires(module, tape, pside, cr_ctx, u32_pair(pf_count(ptape), if silent { 1u32 } else { 0u32 }));
-            if call_st != 0 {
-                pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, 1u32)));
-                return call_st;
-            }
+    scratch {
+        let empty_invs: Array<U32> = [];
+        let cr_ctx = PdrvCallReqCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; fn_cfg: fn_cfg; local_invs: &empty_invs; };
+        let call_st = pdrv_check_call_requires(module, tape, pside, cr_ctx, u32_pair(pf_count(ptape), if silent { 1u32 } else { 0u32 }));
+        if call_st != 0 {
+            pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, 1u32)));
+            return call_st;
         }
     }
 
@@ -16981,6 +17605,7 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                         }
                         pind_purge_mutated_len_rels_cfg(tape, fn_cfg, u32_pair(u_row, tlen), rels, 0u32);
                         pabs_propagate_range_cfg(tape, fn_cfg, abs_buf, rels, u32_pair(u_row, tlen));
+                        if pdrv_cfg_has_writes(tape, fn_cfg) { pabs_purge_arr_elems(rels, U32_MAX); }
                         lcache_meta[3] = 0u32;
                     }
                 }
@@ -16992,6 +17617,26 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
             let span_s = pside[rec + 2];
             let span_e = pside[rec + 3];
 
+            if pass_b == 0u32 &&
+                (ob_k == POB_PTR_BOUNDS || ob_k == POB_NO_OVERFLOW || ob_k == POB_ASSUME || ob_k == POB_BY_CASES) &&
+                pdrv_mini_has_req_call(module, pside, rec) {
+                l_span[0] = span_s;
+                l_span[1] = span_e & 16777215u32;
+                let cmcv = scratch {
+                    let am_ctx = PdrvAnchorMcCtx::{
+                        abs_buf: abs_buf; rels: rels; param_rows: param_rows; fn_cfg: fn_cfg;
+                        verified_proves: verified_proves; skolem_recs: skolem_recs; witness_recs: witness_recs;
+                        local_invs: local_invs; out_span: &l_span; is_unit: is_unit;
+                    };
+                    pdrv_check_anchor_mini_calls(module, tape, pside, rec, &am_ctx)
+                };
+                if cmcv != PVERDICT_PROVEN {
+                    if !silent { proof_report_failure(l_span[0], l_span[1], cmcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape)); }
+                    pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(cmcv == PVERDICT_REFUTED))));
+                    return PROOF_VERIFY_ERR_CODE;
+                }
+            }
+
             if pass_b == 0u32 && ob_k == POB_INVARIANT {
                 pind_copy_words(inv_rels, rels);
                 let inv_has_old = pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN);
@@ -17000,6 +17645,22 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                     lcache_meta[3] = 2u32;
                 } else if lcache_meta[3] == 2u32 {
                     lcache_meta[3] = 0u32;
+                }
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let imcv = scratch {
+                        let ic_ctx = PdrvCallReqCtx::{ abs_buf: abs_buf; rels: inv_rels; param_rows: param_rows; fn_cfg: fn_cfg; local_invs: local_invs; };
+                        pdrv_check_loop_mini_calls(module, tape, pside, u32_pair(rec, 0u32), ic_ctx, &l_span)
+                    };
+                    if imcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], imcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                            pdrv_emit_goal_state(tape, ob_id, param_rows, abs_buf, inv_rels);
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(imcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
                 }
                 var iv = PVERDICT_UNDECIDED;
                 scratch {
@@ -17046,12 +17707,29 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                             pind_purge_mutated_len_rels_cfg(tape, fn_cfg, u32_pair(TAPE_FIRST_NODE, tlen), rels, 0u32);
                         }
                         pabs_propagate_range_cfg(tape, fn_cfg, abs_buf, rels, u32_pair(anchor, tlen));
+                        if pdrv_cfg_has_writes(tape, fn_cfg) { pabs_purge_arr_elems(rels, U32_MAX); }
                     } else if !pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) {
                         verified_invs.push(rec);
                         local_invs.push(rec);
                     }
                 }
             } else if pass_b == 0u32 && ob_k == POB_DECREASES {
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let dmcv = scratch {
+                        let dc_ctx = PdrvCallReqCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; fn_cfg: fn_cfg; local_invs: local_invs; };
+                        pdrv_check_loop_mini_calls(module, tape, pside, u32_pair(rec, 1u32), dc_ctx, &l_span)
+                    };
+                    if dmcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], dmcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                            pdrv_emit_goal_state(tape, ob_id, param_rows, abs_buf, rels);
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(dmcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
+                }
                 let dv = if is_rec_unit && (pside[rec + 7u32] & PSIDE_FLAG_HOISTED_PARAM) != 0u32 {
                     if pind_measure_rec_well_founded(tape, pside, rec, param_rows, abs_buf) ||
                         pdrv_math_measure_well_founded(tape, pside, rec, param_rows, abs_buf) {
@@ -17131,6 +17809,61 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                         pabs_propagate_range_cfg(tape, fn_cfg, p_abs, p_rels, u32_pair(l_ps, anchor));
                     }
                 }
+                let l_skip_off = if (pside[rec + 4u32] & PSIDE_TAG_MASK) == PSIDE_LOCAL_TAG {
+                    pside[rec + 4u32] & PSIDE_VAL_MASK
+                } else { U32_MAX };
+                if pdrv_mini_has_req_call_except(module, pside, rec, l_skip_off) {
+                    reset_words(cex, 0u32);
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let lmcv = scratch {
+                        let mc_abs: Array<U32> = [];
+                        let mc_rels: Array<U32> = [];
+                        pind_copy_words(&mc_abs, p_abs);
+                        pind_copy_words(&mc_rels, p_rels);
+                        pdrv_init_sk_pr(param_rows, sk_pr);
+                        if anchor >= TAPE_FIRST_NODE && anchor <= tlen {
+                            let l_sk_blk = pdrv_anchor_dom_blk(tape, anchor);
+                            pdrv_seed_skolems_at(pside, skolem_recs, u32_pair(anchor, l_sk_blk), &mc_abs, &mc_rels, sk_pr);
+                            let l_ref = if anchor < tlen { anchor } else { tlen - 1u32 };
+                            if local_invs.length != 0u32 && l_ref >= TAPE_FIRST_NODE {
+                                let li_bufs = PdrvSeedBufs::{ pside: pside; verified_proves: local_invs; p_abs: &mc_abs; p_rels: &mc_rels; param_rows: sk_pr; };
+                                let _ = pdrv_seed_local_invs_at(tape, fn_cfg, l_ref, li_bufs);
+                            }
+                        }
+                        let l_io = PdrvMiniCallIO::{
+                            abs_buf: &mc_abs; rels: &mc_rels; param_rows: sk_pr;
+                            out_span: &l_span; skip_off: l_skip_off; allow_cond0: false;
+                        };
+                        var v_l = pdrv_check_mini_calls_static(module, tape, pside, rec, &l_io);
+                        if v_l != PVERDICT_PROVEN && pdrv_anchor_unreachable_cfg(tape, fn_cfg, anchor, abs_buf, rels) {
+                            v_l = PVERDICT_PROVEN;
+                        }
+                        if v_l == PVERDICT_UNDECIDED || (v_l == PVERDICT_REFUTED && !l_dom) {
+                            let lb_flags = (if is_unit && arity == 0u32 { 2u32 } else { 0u32 }) |
+                                (if fn_has_math { 4u32 } else { 0u32 });
+                            let lb_io = PdrvMiniBmcIO::{
+                                p_abs: &mc_abs; param_rows: param_rows; out_cex: cex; out_span: &l_span;
+                                env: &unit_peval_env; skip_off: l_skip_off; budget: bmc_budget;
+                                flags: lb_flags;
+                            };
+                            let bv_l = pdrv_check_mini_calls_bmc(module, tape, pside, u32_pair(fn_row, rec), &lb_io);
+                            if bv_l == PVERDICT_PROVEN { v_l = PVERDICT_PROVEN; fn_bmc_used = true; }
+                            else if bv_l == PVERDICT_REFUTED { v_l = PVERDICT_REFUTED; }
+                            else if !l_dom && v_l == PVERDICT_REFUTED { v_l = PVERDICT_UNDECIDED; }
+                        }
+                        v_l
+                    };
+                    if lmcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], lmcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                            pdrv_report_mc_cex(cex);
+                            pdrv_emit_goal_state(tape, ob_id, param_rows, p_abs, p_rels);
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(lmcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
+                }
                 // Resolve call args (host rows AND pure local mini-tape subexpressions via virtual `p_abs` slots)
                 let orig_abs_len = p_abs.length;
                 reset_words(l_call_pr, 0);
@@ -17170,7 +17903,11 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                                 p_abs.push(l_iv[vw]);
                                 vw = vw + 1u32;
                             }
-                            p_abs.push(0u32);
+                            let ra_off = ra & PSIDE_VAL_MASK;
+                            let ra_mlen = pside[rec + 6u32];
+                            let ra_u = ra_off <= ra_mlen && ra_mlen - ra_off >= TAPE_STRIDE &&
+                                pabs_type_is_unsigned(repr_type(module, pside[rec + PSIDE_REC_STRIDE + ra_off + 6u32]));
+                            p_abs.push(if ra_u { PABS_FLAG_UNSIGNED } else { 0u32 });
                             l_call_pr[lai] = v_idx;
                         }
                     } else {
@@ -17285,9 +18022,26 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                     }
                     pind_purge_mutated_len_rels_cfg(tape, fn_cfg, u32_pair(anchor, tlen), rels, 0u32);
                     pabs_propagate_range_cfg(tape, fn_cfg, abs_buf, rels, u32_pair(anchor, tlen));
+                    if pdrv_cfg_has_writes(tape, fn_cfg) { pabs_purge_arr_elems(rels, U32_MAX); }
                     lcache_meta[3] = 0u32;
                 }
             } else if pass_b == 1u32 && ob_k == POB_RETURNS {
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let rmcv = scratch {
+                        let rc_ctx = PdrvCallReqCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; fn_cfg: fn_cfg; local_invs: local_invs; };
+                        pdrv_check_returns_mini_calls(module, tape, pside, u32_pair(tail_ret, rec), rc_ctx, &l_span)
+                    };
+                    if rmcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], rmcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                            pdrv_emit_goal_state(tape, ob_id, param_rows, abs_buf, rels);
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(rmcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
+                }
                 let is_enum_ret = pdrv_is_tagged_enum_type(module, module[fn_row + MOD_FN_RETURN_TYPE]);
                 let ret_self_ind = if has_rec_hoisted_dec && !fn_has_assume { 1u32 } else { 0u32 };
                 var rv = PVERDICT_UNDECIDED;
@@ -17441,7 +18195,54 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                     pdrv_refine_with_cfg(tape, fn_cfg, u32_pair(TAPE_FIRST_NODE, anchor), p_abs, p_rels);
                     pabs_propagate_range(tape, p_abs, p_rels, TAPE_FIRST_NODE, anchor);
                 }
-                if pdrv_mini_root_info(pside, rec, &q_info) {
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    reset_words(cex, 0u32);
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let w_allow_c0 = pside[rec + 4u32] == 0u32;
+                    let wmcv = scratch {
+                        if local_invs.length != 0u32 && anchor >= TAPE_FIRST_NODE && anchor <= tlen {
+                            let w_ref = if anchor < tlen { anchor } else { tlen - 1u32 };
+                            if w_ref >= TAPE_FIRST_NODE {
+                                let li_bufs = PdrvSeedBufs::{ pside: pside; verified_proves: local_invs; p_abs: p_abs; p_rels: p_rels; param_rows: sk_pr; };
+                                let _ = pdrv_seed_local_invs_at(tape, fn_cfg, w_ref, li_bufs);
+                            }
+                        }
+                        let w_io = PdrvMiniCallIO::{
+                            abs_buf: p_abs; rels: p_rels; param_rows: sk_pr;
+                            out_span: &l_span; skip_off: U32_MAX; allow_cond0: w_allow_c0;
+                        };
+                        let w_dom = pdrv_anchor_dominates(tape, anchor);
+                        var v_w = pdrv_check_mini_calls_static(module, tape, pside, rec, &w_io);
+                        if v_w != PVERDICT_PROVEN && pdrv_anchor_unreachable_cfg(tape, fn_cfg, anchor, abs_buf, rels) {
+                            v_w = PVERDICT_PROVEN;
+                        }
+                        if v_w == PVERDICT_UNDECIDED || (v_w == PVERDICT_REFUTED && !w_dom) {
+                            let wb_flags = (if w_allow_c0 { 1u32 } else { 0u32 }) |
+                                (if is_unit && arity == 0u32 { 2u32 } else { 0u32 }) |
+                                (if fn_has_math { 4u32 } else { 0u32 });
+                            let wb_io = PdrvMiniBmcIO::{
+                                p_abs: p_abs; param_rows: param_rows; out_cex: cex; out_span: &l_span;
+                                env: &unit_peval_env; skip_off: U32_MAX; budget: bmc_budget; flags: wb_flags;
+                            };
+                            let bv_w = pdrv_check_mini_calls_bmc(module, tape, pside, u32_pair(fn_row, rec), &wb_io);
+                            if bv_w == PVERDICT_PROVEN { v_w = PVERDICT_PROVEN; fn_bmc_used = true; }
+                            else if bv_w == PVERDICT_REFUTED { v_w = PVERDICT_REFUTED; }
+                            else if !w_dom && v_w == PVERDICT_REFUTED { v_w = PVERDICT_UNDECIDED; }
+                        }
+                        v_w
+                    };
+                    if wmcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], wmcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                            pdrv_report_mc_cex(cex);
+                            pdrv_emit_goal_state(tape, ob_id, param_rows, p_abs, p_rels);
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(wmcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
+                }
+                if pside[rec + 4u32] != 0u32 && pdrv_mini_root_info(pside, rec, &q_info) {
                     let w_mb_ml = u32_pair(q_info[0], q_info[1]);
                     let w_enc = q_info[4];
                     let raw_w_host = pdrv_resolve_quant_host_row(pside, w_mb_ml, w_enc, sk_pr);
@@ -17501,6 +18302,32 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                     pabs_propagate_range(tape, p_abs, p_rels, TAPE_FIRST_NODE, anchor);
                 }
                 pdrv_inject_witnesses(witness_recs, u32_pair(anchor, o_blk), p_abs, p_rels);
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let omcv = scratch {
+                        let o_io = PdrvMiniCallIO::{
+                            abs_buf: p_abs; rels: p_rels; param_rows: sk_pr;
+                            out_span: &l_span; skip_off: U32_MAX; allow_cond0: false;
+                        };
+                        var v_o = pdrv_check_mini_calls_static(module, tape, pside, rec, &o_io);
+                        if v_o != PVERDICT_PROVEN && pdrv_anchor_unreachable_cfg(tape, fn_cfg, anchor, abs_buf, rels) {
+                            v_o = PVERDICT_PROVEN;
+                        }
+                        if v_o == PVERDICT_REFUTED && !pdrv_anchor_dominates(tape, anchor) {
+                            v_o = PVERDICT_UNDECIDED;
+                        }
+                        v_o
+                    };
+                    if omcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], omcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                            pdrv_emit_goal_state(tape, ob_id, param_rows, p_abs, p_rels);
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(omcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
+                }
                 var ov = pabs_eval_mini(pside, rec, p_abs, p_rels, sk_pr, &ob_bounds);
                 if ov == PVERDICT_UNDECIDED {
                     scratch {
@@ -17577,7 +18404,9 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                 var case_refuted = false;
                 var used_lemma_match = false;
                 var fast_proved = false;
-                if !fn_has_assume && !pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) && !pdrv_mini_uses_skolem(pside, rec) {
+                var mc_used_bmc = false;
+                let p_has_req_call = pdrv_mini_has_req_call(module, pside, rec);
+                if !p_has_req_call && !fn_has_assume && !pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) && !pdrv_mini_uses_skolem(pside, rec) {
                     let prove_no_len_mut = fn_cfg.length >= 6u32 &&
                         (fn_cfg[2] & PABS_CFG_FLAG_META_READY) != 0u32 &&
                         (fn_cfg[2] & PABS_CFG_FLAG_NO_LEN_MUT) != 0u32;
@@ -17635,7 +18464,7 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                         verified_proves.length == 0u32 && instantiated_lemmas.length == 0u32;
                     let p_raw_ps = pdrv_refine_with_cfg_dirty(tape, fn_cfg, u32_pair(TAPE_FIRST_NODE, anchor), p_abs, p_rels);
                     // Fast post-refine check BEFORE paying for `(p_ps, anchor)` re-propagation!
-                    if !is_unit && witness_recs.length == 0u32 && !pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) {
+                    if !p_has_req_call && !is_unit && witness_recs.length == 0u32 && !pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) {
                         if pabs_eval_mini(pside, rec, p_abs, p_rels, sk_pr, &ob_bounds) == PVERDICT_PROVEN {
                             pv = PVERDICT_PROVEN;
                         }
@@ -17653,6 +18482,51 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                 if pv != PVERDICT_PROVEN {
                     pdrv_seed_old_snaps(tape, anchor, pside, rec, p_rels);
                     pdrv_inject_witnesses(witness_recs, u32_pair(anchor, p_cur_blk_s), p_abs, p_rels);
+                    if p_has_req_call {
+                        reset_words(cex, 0u32);
+                        l_span[0] = span_s;
+                        l_span[1] = span_e & 16777215u32;
+                        var mcv = scratch {
+                            let p_io = PdrvMiniCallIO::{
+                                abs_buf: p_abs; rels: p_rels; param_rows: sk_pr;
+                                out_span: &l_span; skip_off: U32_MAX; allow_cond0: false;
+                            };
+                            pdrv_check_mini_calls_static(module, tape, pside, rec, &p_io)
+                        };
+                        if mcv != PVERDICT_PROVEN && pdrv_anchor_unreachable_cfg(tape, fn_cfg, anchor, abs_buf, rels) {
+                            mcv = PVERDICT_PROVEN;
+                        }
+                        let p_dom = pdrv_anchor_dominates(tape, anchor);
+                        if mcv == PVERDICT_UNDECIDED || (mcv == PVERDICT_REFUTED && !p_dom) {
+                            let pb_flags = (if is_unit && arity == 0u32 { 2u32 } else { 0u32 }) |
+                                (if fn_has_math { 4u32 } else { 0u32 });
+                            let bmcv = scratch {
+                                let pb_io = PdrvMiniBmcIO::{
+                                    p_abs: p_abs; param_rows: param_rows; out_cex: cex; out_span: &l_span;
+                                    env: &unit_peval_env; skip_off: U32_MAX; budget: bmc_budget; flags: pb_flags;
+                                };
+                                pdrv_check_mini_calls_bmc(module, tape, pside, u32_pair(fn_row, rec), &pb_io)
+                            };
+                            if bmcv == PVERDICT_PROVEN {
+                                mcv = PVERDICT_PROVEN;
+                                mc_used_bmc = true;
+                                fn_bmc_used = true;
+                            } else if bmcv == PVERDICT_REFUTED {
+                                mcv = PVERDICT_REFUTED;
+                            } else if !p_dom && mcv == PVERDICT_REFUTED {
+                                mcv = PVERDICT_UNDECIDED;
+                            }
+                        }
+                        if mcv != PVERDICT_PROVEN {
+                            if !silent {
+                                proof_report_failure(l_span[0], l_span[1], mcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                                pdrv_report_mc_cex(cex);
+                                pdrv_emit_goal_state(tape, ob_id, param_rows, p_abs, p_rels);
+                            }
+                            pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(mcv == PVERDICT_REFUTED))));
+                            return PROOF_VERIFY_ERR_CODE;
+                        }
+                    }
                     pv = pabs_eval_mini(pside, rec, p_abs, p_rels, sk_pr, &ob_bounds);
                     if pv != PVERDICT_PROVEN && anchor >= TAPE_FIRST_NODE && anchor <= tlen {
                         pdrv_ensure_cfg(tape, fn_cfg);
@@ -17770,7 +18644,7 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                     pdrv_mini_has_op(pside, rec, OP_PROOF_BEGIN) ||
                     pdrv_mini_uses_skolem(pside, rec);
                 let has_p4_op = has_quant_or_skolem || has_math_op || fn_has_math;
-                var used_bmc = false;
+                var used_bmc = mc_used_bmc;
                 if pv != PVERDICT_PROVEN && (!has_p4_op || (is_unit && arity == 0u32 && !has_quant_or_skolem)) {
                     let n_alloc_sites = pdrv_count_alloc_sites(module, tape);
                     if is_unit && arity == 0u32 && nondet_count != U32_MAX &&
@@ -17872,12 +18746,41 @@ local fn pdrv_verify_function_core(module: Words, fn_row_silent: U64, out_facts:
                             }
                             pind_purge_mutated_len_rels_cfg(tape, fn_cfg, u32_pair(anchor, tlen), rels, 0u32);
                             pabs_propagate_range_cfg(tape, fn_cfg, abs_buf, rels, u32_pair(anchor, tlen));
+                            if pdrv_cfg_has_writes(tape, fn_cfg) { pabs_purge_arr_elems(rels, U32_MAX); }
                             lcache_meta[3] = 0u32;
                         }
                     }
                 }
                 last_prove_rec = rec;
             } else if pass_b == 0u32 && ob_k == POB_ASSIGNS {
+                if pdrv_mini_has_req_call(module, pside, rec) {
+                    l_span[0] = span_s;
+                    l_span[1] = span_e & 16777215u32;
+                    let amcv = scratch {
+                        if (pside[rec + 7u32] & PASSIGNS_FLAG_LOOP) != 0u32 {
+                            let ac_ctx = PdrvCallReqCtx::{ abs_buf: abs_buf; rels: rels; param_rows: param_rows; fn_cfg: fn_cfg; local_invs: local_invs; };
+                            pdrv_check_loop_mini_calls(module, tape, pside, u32_pair(rec, 0u32), ac_ctx, &l_span)
+                        } else {
+                            let as_rels: Array<U32> = [];
+                            pind_copy_words(&as_rels, rels);
+                            if pdrv_cfg_has_writes(tape, fn_cfg) {
+                                pabs_purge_arr_elems(&as_rels, U32_MAX);
+                            }
+                            let as_io = PdrvMiniCallIO::{
+                                abs_buf: abs_buf; rels: &as_rels; param_rows: param_rows;
+                                out_span: &l_span; skip_off: U32_MAX; allow_cond0: false;
+                            };
+                            pdrv_check_mini_calls_static(module, tape, pside, rec, &as_io)
+                        }
+                    };
+                    if amcv != PVERDICT_PROVEN {
+                        if !silent {
+                            proof_report_failure(l_span[0], l_span[1], amcv == PVERDICT_REFUTED, POB_CALL_REQUIRES, ob_id, pf_count(ptape));
+                        }
+                        pdrv_set_stats(out_stats, u32_pair(ob_count, 0u32), u32_pair(0u32, pdrv_pack_fv(fn_bmc_used, fn_has_assume, pdrv_fail_verdict(amcv == PVERDICT_REFUTED))));
+                        return PROOF_VERIFY_ERR_CODE;
+                    }
+                }
                 if (pside[rec + 7u32] & PASSIGNS_FLAG_LOOP) == 0u32 {
                     if fn_frame_fid == U32_MAX {
                         scratch {
@@ -18840,6 +19743,7 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
         if rk == POB_PROOF_UNIT {
             units.push(frow);
         } else if rk == POB_SPEC_FN {
+            var spec_needed = proof_side_has(module, frow);
             pdrv_collect_lemma_call_edges(module, frow, &spec_edge_buf);
             let n_se = spec_edge_buf.length;
             var sei = 0u32;
@@ -18853,6 +19757,9 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
                     emit_proof_report_json(module);
                     return PROOF_VERIFY_ERR_CODE;
                 }
+                if !spec_needed && pdrv_pside_has_requires(module, callee, &scratch_ps) {
+                    spec_needed = true;
+                }
                 sei = sei + 1u32;
             }
             if recursive_function(module, frow) && !pdrv_pside_has_hoisted_decreases(module, frow, &scratch_ps) {
@@ -18861,7 +19768,7 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
                 emit_proof_report_json(module);
                 return PROOF_VERIFY_ERR_CODE;
             }
-            if proof_side_has(module, frow) {
+            if spec_needed {
                 work.push(frow);
             }
         } else {
@@ -18908,6 +19815,7 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
             decreases n_work - si
             let fn_r = work[si];
             pdrv_collect_lemma_call_edges(module, fn_r, &sm_edges);
+            pdrv_append_mini_ret_sched_edges(module, fn_r, &sm_edges);
             var ei = 0u32;
             while ei < sm_edges.length && !has_inter_edge {
                 let cal = sm_edges[ei];
@@ -19114,6 +20022,8 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
                     if is_unit_node[cidx] != 0u32 {
                         unit_in_dag[i] = 1u32;
                         unit_in_dag[cidx] = 1u32;
+                    } else if is_unit_node[i] == 1u32 && exports_sched[cidx] != 0u32 {
+                        unit_in_dag[i] = 1u32;
                     }
                     // Non-unit `-> Unit` callees without `POB_ASSIGNS` never export interprocedural
                     // facts (`PFACT_SCOPE_RETURN` / `PFACT_MEM_ASSIGNS`), so omitting scheduling dependencies
@@ -19188,6 +20098,54 @@ fn run_formal_proofs(module: Words, end: U32) -> U32 {
                         }
                         if bfs_vis[nxt] == 0u32 { bfs_vis[nxt] = 1u32; bfs_q.push(nxt); }
                         e2 = fwd_next[e2];
+                    }
+                }
+            }
+            i = i + 1u32;
+        }
+
+        // Add scheduling-only edges for mini-tape `PSIDE_FLAG_HAS_RETURNS` callees inside records that
+        // actually invoke a precondition-checked call, after strict `POB_PROOF_UNIT` acyclicity finishes.
+        i = 0u32;
+        while i < n_nodes {
+            invariant i <= n_nodes
+            decreases n_nodes - i
+            let fn_row = all_nodes[i];
+            reset_words(&edge_buf, 0u32);
+            pdrv_append_mini_ret_sched_edges(module, fn_row, &edge_buf);
+            let elen = edge_buf.length;
+            var ei = 0u32;
+            while ei < elen {
+                invariant ei <= elen
+                decreases elen - ei
+                let callee = edge_buf[ei];
+                ei = ei + 1u32;
+                let cidx = pdrv_map_lookup(&w_keys, &w_vals, callee);
+                if cidx != U32_MAX && cidx != i && is_unit_node[cidx] != 1u32 && exports_sched[cidx] != 0u32 {
+                    var seen_e = false;
+                    var fe = fwd_head[i];
+                    let flim = fwd_callee.length;
+                    var fsteps = 0u32;
+                    while fe != 0u32 && fsteps < flim {
+                        invariant fsteps <= flim
+                        decreases flim - fsteps
+                        if fwd_callee[fe] == cidx { seen_e = true; break; }
+                        fe = fwd_next[fe];
+                        fsteps = fsteps + 1u32;
+                    }
+                    if !seen_e {
+                        let fnid = fwd_callee.length;
+                        fwd_callee.push(cidx);
+                        fwd_next.push(fwd_head[i]);
+                        fwd_head[i] = fnid;
+                        let rnid = rev_caller.length;
+                        rev_caller.push(i);
+                        rev_next.push(rev_head[cidx]);
+                        rev_head[cidx] = rnid;
+                        deps[i] = deps[i] + 1u32;
+                        if is_unit_node[i] == 1u32 {
+                            unit_in_dag[i] = 1u32;
+                        }
                     }
                 }
             }
