@@ -501,6 +501,809 @@ pub fn cbr_expand_lean_imports(
     cbr_expand_lean_imports_ex(root, lists, pp_dir, sources, true)
 }
 
+// Probe readability and size bounds matching `dewdrop-dew`'s driver (`driver_open` + `driver_size`):
+// stats first (`FileKind::Regular`) so FIFOs never block `open`, then enforces `.lean < 256 MiB`,
+// `.olean` in `[96, 32 MiB]`, and open-for-read readability.
+// Returns: 0 = not readable / non-regular / out of bounds (skip), 1 = valid match,
+//          2 = path limit / ENAMETOOLONG (fail closed only when `base_dir` was prepended).
+fn cbr_probe_readable_file(path: &Array<U8>, is_olean: Bool) -> U32 {
+    returns(r => r <= 2u32)
+    let plen = path.length;
+    if plen == 0u32 { return 0u32; }
+    if plen >= cli_stat_path_limit() { return 2u32; }
+    prove plen > 0u32
+    let stat_ok = match fs_stat_bytes(path) {
+        Ok(st) => {
+            let is_reg = match st.kind {
+                FileKind::Regular => true
+                _ => false
+            };
+            is_reg && (if is_olean {
+                st.size >= 96u64 && st.size <= 33554432u64
+            } else {
+                st.size < 268435456u64
+            })
+        }
+        Err(IoError::InvalidData) => { return 2u32; }
+        Err(_) => false
+    };
+    if !stat_ok { return 0u32; }
+    match dir_open_read_bytes(fs_cwd(), path) {
+        Ok(f) => {
+            let _ = file_close(f);
+            1u32
+        }
+        Err(IoError::InvalidData) => 2u32
+        Err(_) => 0u32
+    }
+}
+
+// Read up to `max_bytes` from a regular file (matching `li_read_prefix`'s 4,096-byte import scan;
+// stats first for `FileKind::Regular` so FIFOs never block `open`).
+// Returns: 0 = non-regular / open/read failed, 1 = ok, 2 = path limit / ENAMETOOLONG.
+fn cbr_read_file_prefix(path: &Array<U8>, out: &Array<U8>, max_bytes: U32) -> U32 {
+    returns(r => r <= 2u32)
+    cli_buf_clear(out);
+    let plen = path.length;
+    if plen == 0u32 { return 0u32; }
+    if plen >= cli_stat_path_limit() { return 2u32; }
+    prove plen > 0u32
+    let is_reg = match fs_stat_bytes(path) {
+        Ok(st) => match st.kind {
+            FileKind::Regular => true
+            _ => false
+        }
+        Err(IoError::InvalidData) => { return 2u32; }
+        Err(_) => false
+    };
+    if !is_reg { return 0u32; }
+    match dir_open_read_bytes(fs_cwd(), path) {
+        Ok(f) => {
+            var iters = 0u32;
+            while iters < max_bytes && out.length < max_bytes {
+                invariant iters <= max_bytes
+                decreases max_bytes - iters
+                let rem = max_bytes - out.length;
+                match file_read(f, out, rem) {
+                    Ok(n) => {
+                        if n == 0u32 { break; }
+                    }
+                    Err(_) => {
+                        let _ = file_close(f);
+                        cli_buf_clear(out);
+                        return 0u32;
+                    }
+                }
+                iters = iters + 1u32;
+            }
+            let _ = file_close(f);
+            1u32
+        }
+        Err(IoError::InvalidData) => 2u32
+        Err(_) => 0u32
+    }
+}
+
+fn cbr_probe_candidate(
+    base_dir: &Array<U8>,
+    rel_cand: &Array<U8>,
+    is_olean: Bool,
+    out_hit: &Array<U8>
+) -> U32 {
+    returns(r => r <= 2u32)
+    let rlen = rel_cand.length;
+    if rlen == 0u32 { return 0u32; }
+    prove rlen > 0u32
+    let norm_cand: Array<U8> = [];
+    let _ = Path::normalize(rel_cand, &norm_cand);
+    if norm_cand.length == 0u32 { return 0u32; }
+    if base_dir.length == 0u32 || Path::is_abs(&norm_cand) {
+        let rc = cbr_probe_readable_file(&norm_cand, is_olean);
+        if rc == 1u32 {
+            cli_buf_clear(out_hit);
+            let _ = cli_buf_append(out_hit, &norm_cand);
+            return 1u32;
+        }
+        return 0u32;
+    }
+    let full: Array<U8> = [];
+    let _ = Path::join(base_dir, &norm_cand, &full);
+    if full.length >= cli_stat_path_limit() { return 2u32; }
+    let rc = cbr_probe_readable_file(&full, is_olean);
+    if rc == 1u32 {
+        cli_buf_clear(out_hit);
+        let _ = cli_buf_append(out_hit, &norm_cand);
+    }
+    rc
+}
+
+fn cbr_probe_lean_dir_list(
+    base_dir: &Array<U8>,
+    dir_list: &Array<U8>,
+    rel_path: &Array<U8>,
+    is_olean: Bool,
+    out_hit: &Array<U8>
+) -> U32 {
+    returns(r => r <= 2u32)
+    let dlen = dir_list.length;
+    if dlen == 0u32 || rel_path.length == 0u32 { return 0u32; }
+    let dir: Array<U8> = [];
+    let cand: Array<U8> = [];
+    var pos = 0u32;
+    while pos < dlen {
+        invariant pos <= dlen
+        decreases dlen - pos
+        cli_buf_clear(&dir);
+        let next_pos = cli_pack_next(dir_list, pos, &dir);
+        if dir.length > 0u32 {
+            cli_buf_clear(&cand);
+            let _ = Path::join(&dir, rel_path, &cand);
+            let rc = cbr_probe_candidate(base_dir, &cand, is_olean, out_hit);
+            if rc != 0u32 { return rc; }
+        }
+        if next_pos <= pos || next_pos > dlen { break; }
+        pos = next_pos;
+    }
+    0u32
+}
+
+fn cbr_parse_env_lean_path(out_dirs: &Array<U8>) -> Unit {
+    cli_buf_clear(out_dirs);
+    let lp: Array<U8> = [];
+    if !env_get("LEAN_PATH", &lp) || lp.length == 0u32 { return; }
+    let is_win = platform_path_sep() == b'\\';
+    let llen = if lp.length > 8191u32 { 8191u32 } else { lp.length };
+    let seg: Array<U8> = [];
+    var p = 0u32;
+    while p < llen {
+        invariant p <= llen
+        decreases llen - p
+        var e = p;
+        while e < llen {
+            invariant e <= llen
+            decreases llen - e
+            let ch = lp[e];
+            if ch == b';' || (!is_win && ch == b':') { break; }
+            e = e + 1u32;
+        }
+        if e > p {
+            cli_buf_clear(&seg);
+            let _ = cli_buf_append_slice(&seg, &lp, p, e);
+            let _ = cli_pack_push_bytes(out_dirs, &seg);
+        }
+        if e >= llen || e < p { break; }
+        p = e + 1u32;
+    }
+}
+
+fn cbr_lean_has_prelude(src: &Array<U8>) -> Bool {
+    let n = src.length;
+    let tok: Array<U8> = [];
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let b = src[p];
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            p = p + 1u32;
+            continue;
+        }
+        if b == b'-' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            var q = p + 2u32;
+            while q < n && src[q] != b'\n' {
+                invariant q <= n
+                decreases n - q
+                q = q + 1u32;
+            }
+            if q <= p || q > n { break; }
+            p = q;
+            continue;
+        }
+        if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            var q = p + 2u32;
+            var depth = 1u32;
+            while q < n && depth > 0u32 {
+                invariant q <= n
+                decreases n - q
+                var nq = q + 1u32;
+                if src[q] == b'/' && n - q >= 2u32 && src[q + 1u32] == b'-' {
+                    depth = depth + 1u32;
+                    nq = q + 2u32;
+                } else if src[q] == b'-' && n - q >= 2u32 && src[q + 1u32] == b'/' {
+                    depth = depth - 1u32;
+                    nq = q + 2u32;
+                }
+                if nq <= q || nq > n { break; }
+                q = nq;
+            }
+            if q <= p || q > n { break; }
+            p = q;
+            continue;
+        }
+        // Check if leading identifier is `prelude` (or `module`/`public`/`meta` before `prelude`)
+        var e = p;
+        while e < n && ((src[e] >= b'a' && src[e] <= b'z') || (src[e] >= b'A' && src[e] <= b'Z') || src[e] == b'_') {
+            invariant e <= n
+            decreases n - e
+            e = e + 1u32;
+        }
+        if e <= p || e > n { return false; }
+        cli_buf_clear(&tok);
+        let _ = cli_buf_append_slice(&tok, src, p, e);
+        if args_buf_eq_str(&tok, "prelude") { return true; }
+        if args_buf_eq_str(&tok, "module") || args_buf_eq_str(&tok, "public") || args_buf_eq_str(&tok, "meta") {
+            p = e;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+// Strictly lowercase match for `stdlib/lean/` or `stdlib\lean\` (matching `li_path_has_stdlib_lean`).
+fn cbr_path_has_stdlib_lean(p: &Array<U8>) -> Bool {
+    let plen = p.length;
+    if plen < 12u32 { return false; }
+    prove plen >= 12u32
+    let lim = plen - 11u32;
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        if p[i] == b's' && p[i + 1u32] == b't' && p[i + 2u32] == b'd' &&
+            p[i + 3u32] == b'l' && p[i + 4u32] == b'i' && p[i + 5u32] == b'b' &&
+            (p[i + 6u32] == b'/' || p[i + 6u32] == b'\\') &&
+            p[i + 7u32] == b'l' && p[i + 8u32] == b'e' && p[i + 9u32] == b'a' && p[i + 10u32] == b'n' &&
+            (p[i + 11u32] == b'/' || p[i + 11u32] == b'\\') {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+// Discover `stdlib/lean` matching `li_discover_stdlib_dir` (`runtime/driver/lean_imports.dew:670-691`):
+// walks up to 4 parents of `compiler` (`argv0`) checking `stdlib/lean/Init/Core.lean`,
+// then falls back to `./stdlib/lean` (ignoring `DEW_STDLIB_DIR`).
+// Returns: 0 = not found, 1 = found (`out_std` set), 2 = path limit / ENAMETOOLONG (fail closed).
+fn cbr_discover_driver_stdlib_dir(
+    base_dir: &Array<U8>,
+    compiler: &Array<U8>,
+    out_std: &Array<U8>
+) -> U32 {
+    returns(r => r <= 2u32)
+    cli_buf_clear(out_std);
+    let cand_dir: Array<U8> = [];
+    let probe: Array<U8> = [];
+    let tmp: Array<U8> = [];
+    if compiler.length > 0u32 {
+        let cur: Array<U8> = [];
+        let next_cur: Array<U8> = [];
+        let _ = Path::dirname(compiler, &cur);
+        if !args_buf_eq_str(&cur, ".") {
+            var up = 0u32;
+            while up < 4u32 {
+                invariant up <= 4u32
+                decreases 4u32 - up
+                cli_buf_clear(&cand_dir);
+                cli_buf_clear(&probe);
+                let _ = Path::join_str(&cur, "stdlib/lean", &cand_dir);
+                let _ = Path::join_str(&cand_dir, "Init/Core.lean", &probe);
+                let rc = cbr_probe_candidate(base_dir, &probe, false, &tmp);
+                if rc == 2u32 { return 2u32; }
+                if rc == 1u32 {
+                    let _ = Path::normalize(&cand_dir, out_std);
+                    return 1u32;
+                }
+                cli_buf_clear(&next_cur);
+                let _ = Path::dirname(&cur, &next_cur);
+                if cli_buf_eq(&cur, &next_cur) || args_buf_eq_str(&next_cur, ".") { break; }
+                cli_buf_clear(&cur);
+                let _ = cli_buf_append(&cur, &next_cur);
+                up = up + 1u32;
+            }
+        }
+    }
+    cli_buf_clear(&cand_dir);
+    cli_buf_clear(&probe);
+    let _ = bytes_append_string(&cand_dir, "stdlib/lean");
+    let _ = bytes_append_string(&probe, "stdlib/lean/Init/Core.lean");
+    let rc2 = cbr_probe_candidate(base_dir, &probe, false, &tmp);
+    if rc2 == 2u32 { return 2u32; }
+    if rc2 == 1u32 {
+        let _ = cli_buf_append(out_std, &cand_dir);
+        return 1u32;
+    }
+    0u32
+}
+
+// Append `<dirname(std_lean_dir)>/lean_{core,nat,int,bitvec,list}.dew` (matching `li_try_append_dew_stdlib`,
+// independent of `DEW_STDLIB_DIR`). Returns false on path-limit fail-closed.
+fn cbr_append_driver_lean_dew_companions(
+    base_dir: &Array<U8>,
+    std_lean_dir: &Array<U8>,
+    out_deps: &Array<U8>
+) -> Bool {
+    if std_lean_dir.length == 0u32 { return true; }
+    let std_parent: Array<U8> = [];
+    let _ = Path::dirname(std_lean_dir, &std_parent);
+    if std_parent.length == 0u32 || args_buf_eq_str(&std_parent, ".") { return true; }
+    let names: Array<U8> = [];
+    let _ = cli_pack_push_str(&names, "lean_core.dew");
+    let _ = cli_pack_push_str(&names, "lean_nat.dew");
+    let _ = cli_pack_push_str(&names, "lean_int.dew");
+    let _ = cli_pack_push_str(&names, "lean_bitvec.dew");
+    let _ = cli_pack_push_str(&names, "lean_list.dew");
+    let name: Array<U8> = [];
+    let cand: Array<U8> = [];
+    let hit: Array<U8> = [];
+    let nlen = names.length;
+    var pos = 0u32;
+    while pos < nlen {
+        invariant pos <= nlen
+        decreases nlen - pos
+        cli_buf_clear(&name);
+        let next_pos = cli_pack_next(&names, pos, &name);
+        if name.length > 0u32 {
+            cli_buf_clear(&cand);
+            let _ = Path::join(&std_parent, &name, &cand);
+            let rc = cbr_probe_candidate(base_dir, &cand, false, &hit);
+            if rc == 2u32 { return false; }
+            if rc == 1u32 && !cli_pack_contains(out_deps, hit.slice(0u32, hit.length)) {
+                let _ = cli_pack_push_bytes(out_deps, &hit);
+            }
+        }
+        if next_pos <= pos || next_pos > nlen { break; }
+        pos = next_pos;
+    }
+    true
+}
+
+fn cbr_feat_name_is_lake_resolved(item: &Array<U8>, start: U32, end: U32) -> Bool {
+    let ilen = item.length;
+    if end < start || end > ilen { return false; }
+    if end - start != 17u32 { return false; }
+    prove start <= end && end <= ilen
+    let want: Array<U8> = [];
+    let _ = bytes_append_string(&want, "dew_lake_resolved");
+    let wlen = want.length;
+    if wlen != 17u32 { return false; }
+    prove wlen == 17u32
+    var i = 0u32;
+    while i < 17u32 {
+        invariant i <= 17u32
+        decreases 17u32 - i
+        if start + i >= ilen { return false; }
+        let raw_b = item[start + i];
+        let norm_b = if raw_b == b'-' { b'_' } else { raw_b };
+        if norm_b != want[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn cbr_feat_val_is_nonzero(item: &Array<U8>, start: U32, end: U32) -> Bool {
+    let ilen = item.length;
+    if end <= start || end > ilen { return false; }
+    let vlen = end - start;
+    if vlen == 4u32 && start + 3u32 < ilen &&
+        item[start] == b't' && item[start + 1u32] == b'r' &&
+        item[start + 2u32] == b'u' && item[start + 3u32] == b'e' {
+        return true;
+    }
+    if vlen == 5u32 && start + 4u32 < ilen &&
+        item[start] == b'f' && item[start + 1u32] == b'a' &&
+        item[start + 2u32] == b'l' && item[start + 3u32] == b's' && item[start + 4u32] == b'e' {
+        return false;
+    }
+    var p = start;
+    var neg = false;
+    if item[p] == b'-' {
+        neg = true;
+        p = p + 1u32;
+        if p >= end { return false; }
+    }
+    let lim = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 };
+    var acc = 0u64;
+    while p < end {
+        invariant p <= end && end <= ilen
+        decreases end - p
+        let ch = item[p];
+        if ch < b'0' || ch > b'9' { return false; }
+        let d = u32_pair(u32_from_u8(ch - b'0'), 0u32);
+        if acc > (lim - d) / 10u64 { return false; }
+        acc = acc * 10u64 + d;
+        p = p + 1u32;
+    }
+    acc != 0u64
+}
+
+// Match `li_has_lake_resolved_flag()` (`runtime/driver/lean_imports.dew:1509-1525`).
+fn cbr_has_lake_resolved_feature(lists: &Array<U8>) -> Bool {
+    let llen = lists.length;
+    if llen == 0u32 { return false; }
+    let item: Array<U8> = [];
+    var seen = false;
+    var active = false;
+    var pos = 0u32;
+    while pos < llen {
+        invariant pos <= llen
+        decreases llen - pos
+        cli_buf_clear(&item);
+        let next_pos = cli_pack_next(lists, pos, &item);
+        if item.length > 2u32 && item[0u32] == CP_TAG_FEATURE && item[1u32] == b':' {
+            let eq = cli_buf_find_byte(&item, b'=', 2u32);
+            if eq < item.length {
+                if cbr_feat_name_is_lake_resolved(&item, 2u32, eq) {
+                    if seen { return false; }
+                    seen = true;
+                    active = cbr_feat_val_is_nonzero(&item, eq + 1u32, item.length);
+                }
+            } else if cbr_feat_name_is_lake_resolved(&item, 2u32, item.length) {
+                if seen { return false; }
+                seen = true;
+                active = true;
+            }
+        }
+        if next_pos <= pos || next_pos > llen { break; }
+        pos = next_pos;
+    }
+    active
+}
+
+// Probe a single imported Lean module in the exact search order used by `dewdrop-dew`'s
+// driver (`runtime/driver/lean_imports.dew:li_resolve_module`):
+//   1. Importer dir + up to 4 non-empty ancestors (`.lean`; stops when `dirname` hits `.`)
+//   2. `LEAN_PATH` entries (`.lean`, resolved against `base_dir` when `project != cwd`)
+//   3. Discovered driver `stdlib/lean/` (`.lean`, from `compiler` parents or `./stdlib/lean`)
+//   4. Importer dir and `LEAN_PATH` entries (`.olean`, `[96, 32 MiB]`)
+// `roots_packed` packs `[0]=base_dir` (empty when `project == env_cwd()`) and `[1]=std_lean_dir`.
+// Returns: 0 = not found, 1 = found (`out_hit` set), 2 = path limit / ENAMETOOLONG (fail closed).
+fn cbr_probe_driver_lean_mod(
+    roots_packed: &Array<U8>,
+    norm_imp: &Array<U8>,
+    rel_lean: &Array<U8>,
+    rel_olean: &Array<U8>,
+    env_dirs: &Array<U8>,
+    out_hit: &Array<U8>
+) -> U32 {
+    returns(r => r <= 2u32)
+    let base_dir: Array<U8> = [];
+    let std_lean_dir: Array<U8> = [];
+    let _ = cli_pack_get(roots_packed, 0u32, &base_dir);
+    let _ = cli_pack_get(roots_packed, 1u32, &std_lean_dir);
+    let imp_dir: Array<U8> = [];
+    let _ = Path::dirname(norm_imp, &imp_dir);
+    let cand: Array<U8> = [];
+    let cur_dir: Array<U8> = [];
+    let parent_dir: Array<U8> = [];
+
+    if args_buf_eq_str(&imp_dir, ".") {
+        let rc = cbr_probe_candidate(&base_dir, rel_lean, false, out_hit);
+        if rc != 0u32 { return rc; }
+    } else {
+        let _ = cli_buf_append(&cur_dir, &imp_dir);
+        var up = 0u32;
+        while up < 5u32 {
+            invariant up <= 5u32
+            decreases 5u32 - up
+            cli_buf_clear(&cand);
+            let _ = Path::join(&cur_dir, rel_lean, &cand);
+            let rc = cbr_probe_candidate(&base_dir, &cand, false, out_hit);
+            if rc != 0u32 { return rc; }
+            cli_buf_clear(&parent_dir);
+            let _ = Path::dirname(&cur_dir, &parent_dir);
+            if cli_buf_eq(&cur_dir, &parent_dir) || args_buf_eq_str(&parent_dir, ".") { break; }
+            cli_buf_clear(&cur_dir);
+            let _ = cli_buf_append(&cur_dir, &parent_dir);
+            up = up + 1u32;
+        }
+    }
+
+    let rc_lp = cbr_probe_lean_dir_list(&base_dir, env_dirs, rel_lean, false, out_hit);
+    if rc_lp != 0u32 { return rc_lp; }
+
+    if std_lean_dir.length > 0u32 {
+        cli_buf_clear(&cand);
+        let _ = Path::join(&std_lean_dir, rel_lean, &cand);
+        let rc_std = cbr_probe_candidate(&base_dir, &cand, false, out_hit);
+        if rc_std != 0u32 { return rc_std; }
+    }
+
+    if args_buf_eq_str(&imp_dir, ".") {
+        let rc_ol = cbr_probe_candidate(&base_dir, rel_olean, true, out_hit);
+        if rc_ol != 0u32 { return rc_ol; }
+    } else {
+        cli_buf_clear(&cand);
+        let _ = Path::join(&imp_dir, rel_olean, &cand);
+        let rc_ol = cbr_probe_candidate(&base_dir, &cand, true, out_hit);
+        if rc_ol != 0u32 { return rc_ol; }
+    }
+    cbr_probe_lean_dir_list(&base_dir, env_dirs, rel_olean, true, out_hit)
+}
+
+// Best-effort BFS matching `dewdrop-dew`'s freestanding Lean import resolver (`LI_MAX_NODES = 512`):
+// skips when `-F dew_lake_resolved=1` is set, scans all explicit `lean_entries` while capping newly
+// discovered transitive nodes at 512, reads only the first 4,096 bytes per file (`li_read_prefix`),
+// probes readability and size bounds, discovers `stdlib/lean` from `compiler` parents / `./stdlib/lean`,
+// and appends implicit `Init.Control.*` and `<std_parent>/lean_*.dew` companions.
+// Returns false on path-limit fail-closed or if discovered nodes exceed the 512-node cap.
+fn cbr_scan_driver_lean_deps(
+    project: &Array<U8>,
+    compiler: &Array<U8>,
+    lists: &Array<U8>,
+    lean_entries: &Array<U8>,
+    out_deps: &Array<U8>
+) -> Bool {
+    if cbr_has_lake_resolved_feature(lists) { return true; }
+    let proc_cwd: Array<U8> = [];
+    let same_cwd = env_cwd(&proc_cwd) && cli_buf_eq(project, &proc_cwd);
+    let base_dir: Array<U8> = [];
+    if !same_cwd {
+        let _ = cli_buf_append(&base_dir, project);
+    }
+    let std_lean_dir: Array<U8> = [];
+    let roots_packed: Array<U8> = [];
+    var std_discovered = false;
+
+    let env_dirs: Array<U8> = [];
+    cbr_parse_env_lean_path(&env_dirs);
+
+    let raw_queue: Array<U8> = [];
+    let norm_queue: Array<U8> = [];
+    let item: Array<U8> = [];
+    let norm_item: Array<U8> = [];
+    let elen = lean_entries.length;
+    var orig_count = 0u32;
+    var epos = 0u32;
+    while epos < elen {
+        invariant epos <= elen
+        decreases elen - epos
+        cli_buf_clear(&item);
+        let enext = cli_pack_next(lean_entries, epos, &item);
+        if item.length > 0u32 {
+            cli_buf_clear(&norm_item);
+            let _ = Path::normalize(&item, &norm_item);
+            if !cli_pack_contains(&norm_queue, norm_item.slice(0u32, norm_item.length)) {
+                let _ = cli_pack_push_bytes(&raw_queue, &item);
+                let _ = cli_pack_push_bytes(&norm_queue, &norm_item);
+                if orig_count >= 1000000u32 { return false; }
+                orig_count = orig_count + 1u32;
+            }
+            if !cli_pack_contains(out_deps, item.slice(0u32, item.length)) {
+                let _ = cli_pack_push_bytes(out_deps, &item);
+            }
+        }
+        if enext <= epos || enext > elen { break; }
+        epos = enext;
+    }
+    let max_visits = orig_count + 512u32;
+
+    let read_p: Array<U8> = [];
+    let src_buf: Array<U8> = [];
+    let mods: Array<U8> = [];
+    let mod_name: Array<U8> = [];
+    let rel_lean: Array<U8> = [];
+    let rel_olean: Array<U8> = [];
+    let hit: Array<U8> = [];
+    let norm_hit: Array<U8> = [];
+    var rpos = 0u32;
+    var npos = 0u32;
+    var visited = 0u32;
+    while visited < max_visits && rpos < raw_queue.length && npos < norm_queue.length {
+        invariant visited <= max_visits
+        decreases max_visits - visited
+        visited = visited + 1u32;
+        cli_buf_clear(&item);
+        cli_buf_clear(&norm_item);
+        let rnext = cli_pack_next(&raw_queue, rpos, &item);
+        let nnext = cli_pack_next(&norm_queue, npos, &norm_item);
+        if item.length > 0u32 && Path::has_suffix(&item, ".lean") {
+            cli_buf_clear(&read_p);
+            let used_base = base_dir.length > 0u32 && !Path::is_abs(&item);
+            if used_base {
+                let _ = Path::join(&base_dir, &item, &read_p);
+                if read_p.length >= cli_stat_path_limit() { return false; }
+            } else {
+                let _ = cli_buf_append(&read_p, &item);
+            }
+            let rrc = cbr_read_file_prefix(&read_p, &src_buf, 4096u32);
+            if rrc == 2u32 && used_base { return false; }
+            if rrc == 1u32 {
+                cli_buf_clear(&mods);
+                let imp_cnt = lean_scan_file_imports(&src_buf, &mods);
+                if imp_cnt > 0u32 && !std_discovered {
+                    let std_rc = cbr_discover_driver_stdlib_dir(&base_dir, compiler, &std_lean_dir);
+                    if std_rc == 2u32 { return false; }
+                    cli_buf_clear(&roots_packed);
+                    let _ = cli_pack_push_bytes(&roots_packed, &base_dir);
+                    let _ = cli_pack_push_bytes(&roots_packed, &std_lean_dir);
+                    std_discovered = true;
+                }
+                if imp_cnt > 0u32 && !cbr_lean_has_prelude(&src_buf) && !cbr_path_has_stdlib_lean(&norm_item) {
+                    let _ = cli_pack_push_str(&mods, "Init.Control.Monad");
+                    let _ = cli_pack_push_str(&mods, "Init.Control.Except");
+                    let _ = cli_pack_push_str(&mods, "Init.Control.State");
+                    let _ = cli_pack_push_str(&mods, "Init.Control.Reader");
+                }
+                let mlen = mods.length;
+                var mpos = 0u32;
+                while mpos < mlen {
+                    invariant mpos <= mlen
+                    decreases mlen - mpos
+                    cli_buf_clear(&mod_name);
+                    let mnext = cli_pack_next(&mods, mpos, &mod_name);
+                    if mod_name.length > 0u32 &&
+                        lean_module_to_rel_path(&mod_name, &rel_lean) &&
+                        lean_module_to_olean_rel_path(&mod_name, &rel_olean) {
+                        let prc = cbr_probe_driver_lean_mod(&roots_packed, &norm_item, &rel_lean, &rel_olean, &env_dirs, &hit);
+                        if prc == 2u32 { return false; }
+                        if prc == 1u32 {
+                            if !cli_pack_contains(out_deps, hit.slice(0u32, hit.length)) {
+                                let _ = cli_pack_push_bytes(out_deps, &hit);
+                            }
+                            if Path::has_suffix(&hit, ".lean") {
+                                cli_buf_clear(&norm_hit);
+                                let _ = Path::normalize(&hit, &norm_hit);
+                                if !cli_pack_contains(&norm_queue, norm_hit.slice(0u32, norm_hit.length)) {
+                                    let _ = cli_pack_push_bytes(&raw_queue, &hit);
+                                    let _ = cli_pack_push_bytes(&norm_queue, &norm_hit);
+                                }
+                            }
+                        }
+                    }
+                    if mnext <= mpos || mnext > mlen { break; }
+                    mpos = mnext;
+                }
+            }
+        }
+        if rnext <= rpos || rnext > raw_queue.length || nnext <= npos || nnext > norm_queue.length { break; }
+        rpos = rnext;
+        npos = nnext;
+    }
+    if !cbr_append_driver_lean_dew_companions(&base_dir, &std_lean_dir, out_deps) { return false; }
+    !(visited >= max_visits && rpos < raw_queue.length)
+}
+
+fn cbr_merge_packed_unique(dst: &Array<U8>, src: &Array<U8>) -> Unit {
+    let slen = src.length;
+    let item: Array<U8> = [];
+    var pos = 0u32;
+    while pos < slen {
+        invariant pos <= slen
+        decreases slen - pos
+        cli_buf_clear(&item);
+        let next_pos = cli_pack_next(src, pos, &item);
+        if item.length > 0u32 && !cli_pack_contains(dst, item.slice(0u32, item.length)) {
+            let _ = cli_pack_push_bytes(dst, &item);
+        }
+        if next_pos <= pos || next_pos > slen { break; }
+        pos = next_pos;
+    }
+}
+
+// Collect transitive `.lean` / `.olean` dependencies (plus Lean stdlib companions) for `.lean`
+// files passed via `--module` in `lists` and/or `extra_entries` (used for output-collision checks).
+// Returns false if a path hits the OS stat limit or discovered nodes exceed the 512-node cap (fail closed).
+pub fn cbr_collect_extra_lean_deps(
+    root: &Array<U8>,
+    project: &Array<U8>,
+    compiler: &Array<U8>,
+    lists: &Array<U8>,
+    extra_entries: &Array<U8>,
+    out_deps: &Array<U8>
+) -> Bool {
+    cli_buf_clear(out_deps);
+    let lean_entries: Array<U8> = [];
+    let mod_entries: Array<U8> = [];
+    let reg_extra: Array<U8> = [];
+    let item: Array<U8> = [];
+    let fp: Array<U8> = [];
+    let norm_fp: Array<U8> = [];
+
+    // Seed `--module` entries before positional `sources` to match `pkg_compiler_source_args` precedence.
+    let llen = lists.length;
+    var lpos = 0u32;
+    while lpos < llen {
+        invariant lpos <= llen
+        decreases llen - lpos
+        cli_buf_clear(&item);
+        let lnext = cli_pack_next(lists, lpos, &item);
+        if item.length > 2u32 && item[0u32] == CP_TAG_MODULE && item[1u32] == b':' {
+            let eq = cli_buf_find_byte(&item, b'=', 2u32);
+            if eq < item.length && item.length - eq > 1u32 {
+                cli_buf_clear(&fp);
+                let _ = cli_buf_append_slice(&fp, &item, eq + 1u32, item.length);
+                if Path::has_suffix(&fp, ".lean") {
+                    let _ = cli_pack_push_bytes(&lean_entries, &fp);
+                    if cli_file_exists(&fp) {
+                        cli_buf_clear(&norm_fp);
+                        let _ = Path::normalize(&fp, &norm_fp);
+                        if cli_file_exists(&norm_fp) {
+                            let _ = cli_pack_push_bytes(&mod_entries, &fp);
+                        }
+                    }
+                }
+            }
+        }
+        if lnext <= lpos || lnext > llen { break; }
+        lpos = lnext;
+    }
+
+    let elen = extra_entries.length;
+    var epos = 0u32;
+    while epos < elen {
+        invariant epos <= elen
+        decreases elen - epos
+        cli_buf_clear(&item);
+        let enext = cli_pack_next(extra_entries, epos, &item);
+        if Path::has_suffix(&item, ".lean") {
+            let _ = cli_pack_push_bytes(&lean_entries, &item);
+            if cli_file_exists(&item) {
+                cli_buf_clear(&norm_fp);
+                let _ = Path::normalize(&item, &norm_fp);
+                if cli_file_exists(&norm_fp) {
+                    let _ = cli_pack_push_bytes(&reg_extra, &item);
+                }
+            }
+        }
+        if enext <= epos || enext > elen { break; }
+        epos = enext;
+    }
+
+    if lean_entries.length == 0u32 { return true; }
+
+    // 1. Best-effort driver-matching BFS: follows `dewdrop-dew`'s search order (normalized candidates,
+    //    regular-file readability/size bounds, 4,096-byte prefix scan, `compiler`-relative `stdlib/lean`,
+    //    `LEAN_PATH`, `.olean`, implicit `Init.Control.*`, `<std_parent>/lean_*.dew`).
+    let bfs_ok = cbr_scan_driver_lean_deps(project, compiler, lists, &lean_entries, out_deps);
+
+    // 2. Additive resolver passes (without shadowing `LEAN_PATH`) to capture transitive `.olean`
+    //    graphs via `LEAN_PATH` and any explicit `--lean-path` directories for `--module` / `cc`.
+    let resolve_entries: Array<U8> = [];
+    if mod_entries.length > 0u32 {
+        let _ = cli_buf_append(&resolve_entries, &mod_entries);
+    } else if lists.length == 0u32 {
+        let _ = cli_buf_append(&resolve_entries, &reg_extra);
+    }
+    if resolve_entries.length > 0u32 {
+        let empty_search: Array<U8> = [];
+        let resolved_tmp: Array<U8> = [];
+        let err_buf: Array<U8> = [];
+        let _ = lean_resolve_imports_many(&resolve_entries, &empty_search, root, &resolved_tmp, &err_buf);
+        cbr_merge_packed_unique(out_deps, &resolved_tmp);
+
+        let search_paths: Array<U8> = [];
+        lpos = 0u32;
+        while lpos < llen {
+            invariant lpos <= llen
+            decreases llen - lpos
+            cli_buf_clear(&item);
+            let lnext = cli_pack_next(lists, lpos, &item);
+            if item.length > 2u32 && item[0u32] == CP_TAG_LEAN_PATH && item[1u32] == b':' {
+                cli_buf_clear(&fp);
+                let _ = cli_buf_append_slice(&fp, &item, 2u32, item.length);
+                if fp.length > 0u32 {
+                    let _ = cli_pack_push_bytes(&search_paths, &fp);
+                }
+            }
+            if lnext <= lpos || lnext > llen { break; }
+            lpos = lnext;
+        }
+        if search_paths.length > 0u32 {
+            cli_buf_clear(&resolved_tmp);
+            cli_buf_clear(&err_buf);
+            let _ = lean_resolve_imports_many(&resolve_entries, &search_paths, root, &resolved_tmp, &err_buf);
+            cbr_merge_packed_unique(out_deps, &resolved_tmp);
+        }
+    }
+
+    // 3. Guard implicit Lean runtime companion files (`stdlib/lean_{core,nat,int,bitvec,list}.dew`)
+    //    opened by `dewdrop-dew` whenever a `.lean` module imports from `stdlib/lean/`.
+    cbr_append_lean_stdlib(root, project, out_deps, true, true);
+    bfs_ok
+}
+
 // Materialize any unmaterialized `.olean` entries in `sources` into `.lean` stubs inside `pp_dir`.
 // Returns 1 if any `.olean` was materialized, 0 if unchanged, or -1 on error.
 pub fn cbr_materialize_lean_sources(pp_dir: &Array<U8>, sources: &Array<U8>) -> I32 {
@@ -596,6 +1399,7 @@ pub const CBR_POLY_AUTO_STDLIB: U32 = 1u32
 pub const CBR_POLY_DISCOVERED: U32 = 2u32
 pub const CBR_POLY_TEST_MODE: U32 = 4u32
 pub const CBR_POLY_STDLIB_RC1: U32 = 8u32
+pub const CBR_POLY_DEFER_OLEAN: U32 = 16u32
 
 pub struct PolyglotExpandCtx {
     root: &Array<U8>;
@@ -627,7 +1431,8 @@ pub fn cbr_expand_polyglot_sources(
     let auto_stdlib = (ctx.flags & CBR_POLY_AUTO_STDLIB) != 0u32 && !bare_or_kernel;
     let discovered = (ctx.flags & CBR_POLY_DISCOVERED) != 0u32;
     let test_mode = (ctx.flags & CBR_POLY_TEST_MODE) != 0u32;
-    let lean_imp_rc = cbr_expand_lean_imports(ctx.root, ctx.lists, pp_dir, sources);
+    let defer_olean = (ctx.flags & CBR_POLY_DEFER_OLEAN) != 0u32;
+    let lean_imp_rc = cbr_expand_lean_imports_ex(ctx.root, ctx.lists, pp_dir, sources, !defer_olean);
     if lean_imp_rc != 0 {
         if pp_dir.length > 0u32 { cli_remove_tree(pp_dir); cli_buf_clear(pp_dir); }
         return lean_imp_rc;
@@ -850,6 +1655,10 @@ pub fn cmd_build(root: &Array<U8>, start_idx: U32) -> I32 {
         ca_err("dew build", "-o / --output is required");
         return 2;
     }
+    if out_path.length == 0u32 {
+        ca_err("dew build", "output path must not be empty");
+        return 2;
+    }
 
     let compiler: Array<U8> = [];
     if !cp_resolve_compiler(root, &scalars, &compiler) {
@@ -886,6 +1695,27 @@ pub fn cmd_build(root: &Array<U8>, start_idx: U32) -> I32 {
     let vrc = cbr_validate_tune_flags(fl, &scalars, &lists, &base_target, &os_name);
     if vrc != 0 { return vrc; }
 
+    let direct_emit = (fl.bits & CP_FLAG_EMIT_OBJ) != 0u32 ||
+        (args_buf_eq_str(&base_target, "wasm32-unknown") && (!has_os || !args_buf_eq_str(&os_name, "facet"))) ||
+        (has_os && args_buf_eq_str(&os_name, "none") && Path::has_suffix(&out_path, ".o"));
+    let check_js_stem = args_buf_eq_str(&base_target, "wasm32-js") && !direct_emit;
+    let build_skip_auto_lock = cp_has_nonempty_scalar(&scalars, CP_TAG_LOCKFILE);
+    let pre_proj_hit = if check_js_stem {
+        cp_wasm_js_collides_project_files(&cwd, &project, &out_path, &compiler, build_skip_auto_lock)
+    } else {
+        cp_path_matches_project_files(&cwd, &project, &out_path, &compiler, build_skip_auto_lock)
+    };
+    let pre_hit = pre_proj_hit ||
+        (if check_js_stem {
+            cp_wasm_js_collides_inputs(&cwd, &project, &out_path, &sources, &lists, &scalars)
+        } else {
+            cp_path_matches_cli_inputs(&cwd, &project, &out_path, &sources, &lists, &scalars)
+        });
+    if pre_hit {
+        ca_err_detail("dew build", "output path would overwrite input file: ", &out_path);
+        return 2;
+    }
+
     let pp_dir: Array<U8> = [];
     let to_pack: Array<U8> = [];
     cli_pack_push_bytes(&to_pack, &base_target);
@@ -897,11 +1727,32 @@ pub fn cmd_build(root: &Array<U8>, start_idx: U32) -> I32 {
     }
 
     let poly_rc = cbr_expand_polyglot_sources(
-        PolyglotExpandCtx::{ root: root; project: &project; scalars: &scalars; lists: &lists; flags: cbr_polyglot_flags(fl, discovered, false) },
+        PolyglotExpandCtx::{ root: root; project: &project; scalars: &scalars; lists: &lists; flags: cbr_polyglot_flags(fl, discovered, false) | CBR_POLY_DEFER_OLEAN },
         &pp_dir,
         &sources
     );
     if poly_rc != 0 { return poly_rc; }
+
+    let mod_lean_deps: Array<U8> = [];
+    let lean_deps_ok = cbr_collect_extra_lean_deps(root, &project, &compiler, &lists, &sources, &mod_lean_deps);
+    let post_hit = !lean_deps_ok || (if check_js_stem {
+        cp_wasm_js_collides_inputs(&cwd, &project, &out_path, &sources, &lists, &scalars) ||
+            cp_wasm_js_collides_sources(&cwd, &project, &out_path, &mod_lean_deps)
+    } else {
+        cp_path_matches_cli_inputs(&cwd, &project, &out_path, &sources, &lists, &scalars) ||
+            cp_path_matches_sources_with_olean(&cwd, &project, &out_path, &mod_lean_deps)
+    });
+    if post_hit {
+        if pp_dir.length > 0u32 { cli_remove_tree(&pp_dir); }
+        ca_err_detail("dew build", "output path would overwrite input file: ", &out_path);
+        return 2;
+    }
+
+    let mat_rc = cbr_materialize_lean_sources(&pp_dir, &sources);
+    if mat_rc < 0 {
+        if pp_dir.length > 0u32 { cli_remove_tree(&pp_dir); }
+        return 1;
+    }
 
     let mod_pairs: Array<U8> = [];
     cp_collect_module_pairs(&lists, &mod_pairs);
@@ -915,9 +1766,7 @@ pub fn cmd_build(root: &Array<U8>, start_idx: U32) -> I32 {
     let _ = cp_needs_report_file(&scalars, &rep_path);
 
     // 1. Direct object/module emission (--emit-obj or bare wasm32-unknown or -Dos=none with .o)
-    if (fl.bits & CP_FLAG_EMIT_OBJ) != 0u32 ||
-        (args_buf_eq_str(&base_target, "wasm32-unknown") && (!has_os || !args_buf_eq_str(&os_name, "facet"))) ||
-        (has_os && args_buf_eq_str(&os_name, "none") && Path::has_suffix(&out_path, ".o")) {
+    if direct_emit {
         let dir: Array<U8> = [];
         Path::dirname(&out_path, &dir);
         if !args_buf_eq_str(&dir, ".") { let _ = process_mkdir_p(&dir); }
@@ -1465,8 +2314,23 @@ pub fn cmd_compile(root: &Array<U8>, start_idx: U32) -> I32 {
 
     let cwd: Array<U8> = [];
     let _ = env_cwd(&cwd);
+    let out_path: Array<U8> = [];
+    let has_out_opt = cp_get_scalar(&scalars, CP_TAG_OUTPUT, &out_path);
+    if has_out_opt && out_path.length == 0u32 {
+        ca_err("dew compile", "output path must not be empty");
+        return 2;
+    }
+    let has_out_file = has_out_opt && !args_buf_eq_str(&out_path, "-");
     let mod_pairs: Array<U8> = [];
     cp_collect_module_pairs(&lists, &mod_pairs);
+    let reads_stdin = cli_pack_count(&sources) == 0u32 && cli_pack_count(&mod_pairs) == 0u32;
+    let comp_skip_auto_lock = cp_has_nonempty_scalar(&scalars, CP_TAG_LOCKFILE);
+    if has_out_file && (cp_path_matches_project_files(&cwd, &cwd, &out_path, &compiler, comp_skip_auto_lock) ||
+        cp_path_matches_cli_inputs(&cwd, &cwd, &out_path, &sources, &lists, &scalars) ||
+        (reads_stdin && cli_path_aliases_stdin(&cwd, &out_path))) {
+        ca_err_detail("dew compile", "output path would overwrite input file: ", &out_path);
+        return 2;
+    }
     let src_args: Array<U8> = [];
     let base_target: Array<U8> = [];
     cp_strip_fp16(&target, &base_target);
@@ -1483,11 +2347,28 @@ pub fn cmd_compile(root: &Array<U8>, start_idx: U32) -> I32 {
             return 1;
         }
         let poly_rc = cbr_expand_polyglot_sources(
-            PolyglotExpandCtx::{ root: root; project: &cwd; scalars: &scalars; lists: &lists; flags: cbr_polyglot_flags(fl, false, false) },
+            PolyglotExpandCtx::{ root: root; project: &cwd; scalars: &scalars; lists: &lists; flags: cbr_polyglot_flags(fl, false, false) | CBR_POLY_DEFER_OLEAN },
             &pp_dir,
             &sources
         );
         if poly_rc != 0 { return poly_rc; }
+    }
+    if has_out_file {
+        let mod_lean_deps: Array<U8> = [];
+        let lean_deps_ok = cbr_collect_extra_lean_deps(root, &cwd, &compiler, &lists, &sources, &mod_lean_deps);
+        if !lean_deps_ok || cp_path_matches_cli_inputs(&cwd, &cwd, &out_path, &sources, &lists, &scalars) ||
+            cp_path_matches_sources_with_olean(&cwd, &cwd, &out_path, &mod_lean_deps) {
+            if pp_dir.length > 0u32 { cli_remove_tree(&pp_dir); }
+            ca_err_detail("dew compile", "output path would overwrite input file: ", &out_path);
+            return 2;
+        }
+    }
+    if cli_pack_count(&sources) > 0u32 {
+        let mat_rc = cbr_materialize_lean_sources(&pp_dir, &sources);
+        if mat_rc < 0 {
+            if pp_dir.length > 0u32 { cli_remove_tree(&pp_dir); }
+            return 1;
+        }
     }
     if cli_pack_count(&sources) > 0u32 || cli_pack_count(&mod_pairs) > 0u32 {
         if !pkg_compiler_source_args(&cwd, &sources, &mod_pairs, &src_args) {
@@ -1499,8 +2380,7 @@ pub fn cmd_compile(root: &Array<U8>, start_idx: U32) -> I32 {
     let rep_path: Array<U8> = [];
     let need_rep = cp_needs_report_file(&scalars, &rep_path);
 
-    let out_path: Array<U8> = [];
-    if cp_get_scalar(&scalars, CP_TAG_OUTPUT, &out_path) && !args_buf_eq_str(&out_path, "-") {
+    if has_out_file {
         let dir: Array<U8> = [];
         Path::dirname(&out_path, &dir);
         if !args_buf_eq_str(&dir, ".") { let _ = process_mkdir_p(&dir); }
