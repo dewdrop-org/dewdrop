@@ -231,8 +231,10 @@ decl-attr       = "#non_zero"
                 | "#section" "(" string-literal ")"
                 | "#impl" "(" impl-class ")"
 impl-class      = "eq" | "ord" | "hash" | "default"
-                | "and" | "or" | "logical_and" | "logical_or"
+                | "and" | "or" | "xor" | "shl" | "shr" | "bitnot"
+                | "logical_and" | "logical_or"
                 | "add" | "sub" | "mul" | "div" | "rem" | "neg"
+                | "clone" | "drop" | "fmt"
 feature-or      = feature-and ("||" feature-and)*
 feature-and     = feature-term ("&&" feature-term)*
 feature-term    = identifier ("==" | "!=") string-literal
@@ -699,6 +701,10 @@ are rejected at compile time.
 | `#impl(default)` | `fn Type::name() -> T` *(non-`Unit`, non-ref)* | Integers (`0`), floats (`0.0`), `Bool` (`false`) | `Default::default::<T>()` / `let x: T = Default::default()` |
 | `#impl(and)` | `fn Type::name(a: T, b: T) -> T` | Integers | `&`, `And::and(a, b)` |
 | `#impl(or)` | `fn Type::name(a: T, b: T) -> T` | Integers | `\|`, `Or::or(a, b)` |
+| `#impl(xor)` | `fn Type::name(a: T, b: T) -> T` | Integers | `^`, `Xor::xor(a, b)` |
+| `#impl(shl)` | `fn Type::name(a: T, b: T \| U32) -> T` | Integers | `<<`, `Shl::shl(a, b)` |
+| `#impl(shr)` | `fn Type::name(a: T, b: T \| U32) -> T` | Integers | `>>`, `Shr::shr(a, b)` |
+| `#impl(bitnot)` | `fn Type::name(a: T) -> T` | Integers | unary `~`, `BitNot::bitnot(a)` |
 | `#impl(logical_and)` | `fn Type::name(a: T, b: T) -> Bool \| T` | `Bool` | `&&`, `LogicalAnd::logical_and(a, b)` |
 | `#impl(logical_or)` | `fn Type::name(a: T, b: T) -> Bool \| T` | `Bool` | `\|\|`, `LogicalOr::logical_or(a, b)` |
 | `#impl(add)` | `fn Type::name(a: T, b: T) -> T` | Integers, floats | `+`, `Add::add(a, b)` |
@@ -1166,7 +1172,7 @@ parenthesized expressions and products, arrays, field and index access, `if`,
 and `match`. `if` and `match` are expressions. Any expression may be followed
 by `.` field or method syntax on the same line or at the start of the next line.
 
-Unary `+`, `-`, `!`, and `&` have higher precedence than the binary operators.
+Unary `+`, `-`, `!`, `~`, and `&` have higher precedence than the binary operators.
 Binary precedence from lowest to highest is:
 
 | Precedence | Operators | Associativity |
@@ -1187,15 +1193,19 @@ Comparison operators cannot be chained. `is` takes a pattern on its right,
 not a normal expression.
 
 Integer addition, subtraction, multiplication, negation, and nonnegative
-exponentiation wrap at the operand width. Shift counts are masked to 3, 5, or
-6 low bits for `U8`, 32-bit, or 64-bit operands. Right shift is arithmetic for
+exponentiation wrap at the operand width. Built-in shift operators (`<<`, `>>`)
+require same-width integer operands, with shift counts masked to 3, 4, 5, or 6
+low bits for 8-, 16-, 32-, or 64-bit operands; right shift is arithmetic for
 signed integers and logical otherwise. A negative signed exponent traps.
 
 Integer division truncates toward zero. Division by zero and the minimum
 signed value divided by `-1` trap. Signed remainder is derived from that
 truncating quotient and has the dividend's sign. Floating point supports
 addition, subtraction, multiplication, division, negation, equality, and
-ordering. Bitwise and remainder operators require integers.
+ordering. Built-in bitwise (`&`, `|`, `^`, `<<`, `>>`, unary `~`) and remainder
+(`%`) operators require integers; nominal types may overload them via
+`#impl(and)`, `#impl(or)`, `#impl(xor)`, `#impl(shl)`, `#impl(shr)` (accepting
+either `(T, T)` or `(T, U32)`), `#impl(bitnot)`, and `#impl(rem)`.
 
 The compiler folds operations only when doing so preserves target behavior and
 required traps. Native floating-point folding is restricted to results proven

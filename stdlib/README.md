@@ -29,7 +29,7 @@ Most stdlib modules (55 of 56 auto-resolved modules) provide type-namespaced fun
   - **Streams, buffers, builders & lists (7 types):** `Reader`, `Writer`, `ByteBuffer`, `StringBuilder`, `StringList`, `BinBuf`, `PathBuf` (byte-buffer types also provide `.as_bytes() -> &Array<U8>` and `.as_view() -> StrView` escape hatches).
   - **Cursors, parsers, regex, CLI & stateful writers/PRNG/hashers (12 types):** `BinReader`, `LineScanner`, `CsvReader`, `Utf8Iter`, `HeaderIter`, `Flags`, `YamlDoc`, `TomlDoc`, `JsonState`, `Sha256State`, `SplitMix64`, `Regex`.
 - **Scalar & struct nominal types:** `Duration`, `Instant`, `OpenFlags`, `ProcFlags`, `ByteSpan`, `DiffOp`, `Crc32`, `Fnv1a64`, `Adler32`, `CsvWriter`, `ParsedUrl`, `Command`, `JsonError`, `JsonDoc`, `JsonVal`, `Logger`, `LogLevel`, `LogFormat`, `RegexError`, `Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`.
-- **Intentionally transparent `type` aliases:** Only integer lane aliases `Swar32 = U32` and `Swar64 = U64` (`swar.dew`) remain transparent so bitwise and arithmetic operators work directly without unwrapping.
+- **Strongly typed zero-cost SWAR newtypes & legacy lane aliases (`swar.dew`):** The 10 thin-newtype SWAR vectors (`U8x4`, `I8x4`, `U16x2`, `I16x2` over `U32`; `U8x8`, `I8x8`, `U16x4`, `I16x4`, `U32x2`, `I32x2` over `U64`) provide nominal type isolation, full `#impl` operator support (`+`, `-`, `*`, `&`, `|`, `^`, `~`, `<<`, `>>`, unary `-` on signed types, `==`, `Default`, `Hash`), and zero-cost `.as_*()` same-width reinterpretations, while legacy transparent aliases `Swar32 = U32` and `Swar64 = U64` remain available for raw untyped operations.
 
 ## First shelf
 
@@ -355,10 +355,12 @@ kernels (`runtime/checked/collections_*.dew`):
   `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`), numeric comparisons and
   clamps, and zero-overhead generic combinators for `Result`, `Either`, and
   `ControlFlow` (see `option.dew` for `Option<T>` combinators).
-- `swar.dew`: Pure register-parallel `Swar32` (4xU8 / 2xU16) and `Swar64`
-  (8xU8 / 4xU16 / 2xU32) lane operations (`splat`, `extract`, `replace`, `add`,
-  `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`) portable
-  across all native and Wasm targets.
+- `swar.dew`: Strongly typed zero-cost thin-newtype SWAR vectors (`U8x4`,
+  `I8x4`, `U16x2`, `I16x2`, `U8x8`, `I8x8`, `U16x4`, `I16x4`, `U32x2`, `I32x2`)
+  with lane-isolated `#impl` operators, zero-cost `.as_*()` conversions,
+  cross-width `from_halves`/`.lo()`/`.hi()`, and byte helpers (`has_zero`,
+  `find_zero`, `find_byte`, `eq_mask`, `avg_u`), plus legacy `Swar32`/`Swar64`
+  lane functions portable across all native and Wasm targets.
 - `hash.dew`: Generic Swiss-SWAR 8-way parallel control-byte opaque
   `HashMap<K: hash + eq, V>`, `HashSet<T: hash + eq>`, `StringMap<V>`, and
   `StringSet` (87.5% load factor, in-place rehashing, dense live storage with
