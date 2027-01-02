@@ -1300,9 +1300,1227 @@ fn x86_hoist_add_carry_before_add(tape: &InstructionTape, result: U32, dbg: Word
     false
 }
 
+const X86_SCHED_FLAG_X86: U32 = U32_BIT30
+const X86_SCHED_MIN_PEAK_MASK: U32 = 0x3FFF_FFFFu32
+
+const COLD_F_BAD: U32 = 1
+const COLD_F_FOLDED_DEF: U32 = 2
+const COLD_F_NONFOLDED_DEF: U32 = 4
+const COLD_F_MULTI_OUT: U32 = 8
+
+struct X86ColdScan {
+    blk_of: Words;
+    after_phi: Words;
+    blk_term: Words;
+    inner_lh: Words;
+    flags: Words;
+    out_blk: Words;
+    out_first: Words;
+    multi_slot: Words;
+    m_blk: Words;
+    m_first: Words;
+    is_x86: Bool;
+}
+
+#inline
+local fn x86_cold_remap_node(remap: Words, id: U32, old_end: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    if id >= TAPE_FIRST_NODE && id <= old_end && id < remap.length {
+        prove id < remap.length;
+        return remap[id];
+    }
+    id
+}
+
+// Target-aware displacement check:
+//   - x86-64: nonzero signed 32-bit `[-2^31, 2^31 - 1]` (NATIVE_DISP_MODE_S32).
+//   - AArch64 / RV64: nonzero `[-256, 255]` (unscaled s9 / s12) or scalar width-aligned `[1, 2047]`
+//     (scaled u12 / s12).
+#inline
+local fn x86_cold_fits_target_disp(bits: U64, w: U32, is_x86: Bool) -> Bool {
+    let hi = u32_high(bits);
+    let lo = u32_low(bits);
+    if lo == 0u32 && hi == 0u32 { return false; }
+    if is_x86 {
+        if lo == 0u32 { return false; }
+        prove lo != 0u32;
+        return (hi == 0u32 && lo <= 0x7FFF_FFFFu32) || (hi == U32_MAX && lo >= 0x8000_0000u32);
+    }
+    if (hi == 0u32 && lo <= 255u32) || (hi == U32_MAX && lo >= 0xFFFF_FF00u32) {
+        return true;
+    }
+    if hi != 0u32 || lo > 2047u32 { return false; }
+    prove hi == 0u32 && lo <= 2047u32;
+    if w == 1u32 { return true; }
+    if w == 2u32 { return (lo & 1u32) == 0u32; }
+    if w == 4u32 { return (lo & 3u32) == 0u32; }
+    w == 8u32 && (lo & 7u32) == 0u32
+}
+
+local fn x86_cold_disp_base_w(tape: &InstructionTape, id: U32, w: U32, is_x86: Bool) -> U32 {
+    returns(r => r == 0u32 || r < id)
+    let tlen = tape.len();
+    if id < TAPE_FIRST_NODE || id >= tlen { return 0u32; }
+    prove id >= TAPE_FIRST_NODE && id < tlen;
+    let op = (&tape.items[id]).kind.raw();
+    if op != OP_I64_ADD && op != OP_I64_SUB { return 0u32; }
+    let ty = (&tape.items[id]).item_type.raw();
+    if vector_type(ty) || float_type(ty) { return 0u32; }
+    let l = (&tape.items[id]).prop_1;
+    let r = (&tape.items[id]).prop_2;
+    if l < TAPE_FIRST_NODE || l >= id || r < TAPE_FIRST_NODE || r >= id { return 0u32; }
+    let lop = (&tape.items[l]).kind.raw();
+    let rop = (&tape.items[r]).kind.raw();
+    if lop == OP_ALIAS || rop == OP_ALIAS { return 0u32; }
+    if op == OP_I64_ADD {
+        if rop == OP_CONST && lop != OP_CONST {
+            if x86_cold_fits_target_disp(constant_bits_at_it(tape, r), w, is_x86) {
+                prove l < id;
+                return l;
+            }
+        } else if lop == OP_CONST && rop != OP_CONST {
+            if x86_cold_fits_target_disp(constant_bits_at_it(tape, l), w, is_x86) {
+                prove r < id;
+                return r;
+            }
+        }
+        return 0u32;
+    }
+    if rop == OP_CONST && lop != OP_CONST {
+        if x86_cold_fits_target_disp(0u64 - constant_bits_at_it(tape, r), w, is_x86) {
+            prove l < id;
+            return l;
+        }
+    }
+    0u32
+}
+
+#inline
+local fn x86_cold_sink_pure_op(op: U32) -> Bool {
+    returns(r => !r || (op >= OP_U32_LOW && op <= OP_I64_EXTEND_I32_U))
+    if op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR || op == OP_U32_FROM_U8 ||
+        op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U {
+        return true;
+    }
+    if (op >= OP_I32_EQZ && op <= OP_I64_GE_U) ||
+        (op >= OP_I32_CLZ && op <= OP_I32_MUL) ||
+        (op >= OP_I32_AND && op <= OP_I32_ROTR) ||
+        (op >= OP_I64_CLZ && op <= OP_I64_MUL) ||
+        (op >= OP_I64_AND && op <= OP_I64_SHR_U) {
+        return true;
+    }
+    false
+}
+
+local fn x86_cold_mem_op_folds(tape: &InstructionTape, row: U32, addr: U32, is_x86: Bool) -> Bool {
+    let tlen = tape.len();
+    if row < TAPE_FIRST_NODE || row >= tlen { return false; }
+    prove row >= TAPE_FIRST_NODE && row < tlen;
+    let op = (&tape.items[row]).kind.raw();
+    if op == OP_MEM_LOAD {
+        if (&tape.items[row]).prop_1 != addr { return false; }
+        let mf = (&tape.items[row]).prop_2 & 511u32;
+        let w = mf & 15u32;
+        let ty = (&tape.items[row]).item_type.raw();
+        if vector_type(ty) {
+            if !is_x86 || w != 0u32 { return false; }
+        } else {
+            if !(w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32) { return false; }
+            if !is_x86 && (mf & 64u32) != 0u32 && w > 1u32 { return false; }
+        }
+        return x86_cold_disp_base_w(tape, addr, w, is_x86) != 0u32;
+    }
+    if op == OP_MEM_STORE {
+        if (&tape.items[row]).prop_1 != addr || (&tape.items[row]).prop_2 == addr { return false; }
+        let mf = (&tape.items[row]).prop_4 & 511u32;
+        let w = mf & 15u32;
+        let val = (&tape.items[row]).prop_2;
+        if val < TAPE_FIRST_NODE || val >= tlen { return false; }
+        let ty = (&tape.items[val]).item_type.raw();
+        if vector_type(ty) {
+            if !is_x86 || w != 0u32 { return false; }
+        } else {
+            if !(w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32) { return false; }
+            if !is_x86 && (mf & 64u32) != 0u32 && w > 1u32 { return false; }
+        }
+        return x86_cold_disp_base_w(tape, addr, w, is_x86) != 0u32;
+    }
+    false
+}
+
+// Pop loops from the monotonic loop stack whose end is strictly before `pos` (or <= `pos`
+// when `strict_le` is true). Used to build `inner_lh` in strictly O(N) time.
+local fn x86_cold_pop_loops(loops: Words, stk: Words, stk_len_in: U32, pos: U32, strict_le: Bool) -> U32 {
+    returns(r => r <= stk_len_in)
+    var sl = stk_len_in;
+    while sl > 0u32 {
+        invariant sl <= stk_len_in
+        decreases sl
+        let top_idx = stk[sl - 1u32];
+        let end_off = (top_idx << 1u32) + 1u32;
+        if end_off >= loops.length { break; }
+        let lend = loops[end_off];
+        if if strict_le { lend <= pos } else { lend < pos } {
+            sl = sl - 1u32;
+        } else {
+            break;
+        }
+    }
+    sl
+}
+
+// Build `inner_lh[row]` = loop-header row of the innermost enclosing loop for `row`
+// (0 if outside all loops; U32_SIGN_BIT if inside an irreducible/non-nested loop region).
+// Strictly O(N) time.
+local fn x86_cold_build_inner_lh(loop_end: Words, end: U32, inner_lh: Words) -> Unit {
+    let _ = reset_words(inner_lh, 0u32);
+    if loop_end.length < end || end <= TAPE_FIRST_NODE { return; }
+    prove end > TAPE_FIRST_NODE;
+    let loops_buf: Array<U32> = [];
+    let loops = &loops_buf;
+    var min_lh = end;
+    var li = TAPE_FIRST_NODE;
+    while li < end {
+        invariant li >= TAPE_FIRST_NODE && li <= end
+        decreases end - li
+        let le = loop_end[li];
+        if le > li && le < end {
+            if li < min_lh { min_lh = li; }
+            loops.push(li);
+            loops.push(le);
+        }
+        li = li + 1u32;
+    }
+    let n_loops = loops.length >> 1u32;
+    if n_loops == 0u32 || min_lh >= end { return; }
+    prove min_lh < end;
+    append_zero_words(inner_lh, end);
+
+    let stk_buf: Array<U32> = [];
+    let stk = &stk_buf;
+    var stk_len = 0u32;
+    var non_nested = false;
+    var lmi = 0u32;
+    while lmi < n_loops {
+        invariant lmi <= n_loops
+        decreases n_loops - lmi
+        let lh = loops[lmi << 1u32];
+        let llb = loops[(lmi << 1u32) + 1u32];
+        let popped = x86_cold_pop_loops(loops, stk, stk_len, lh, true);
+        if popped < stk_len {
+            let last_end_off = (stk[popped] << 1u32) + 1u32;
+            if last_end_off < loops.length && loops[last_end_off] == lh { non_nested = true; }
+        }
+        stk_len = popped;
+        if stk_len != 0u32 {
+            let p_end_off = (stk[stk_len - 1u32] << 1u32) + 1u32;
+            if p_end_off < loops.length && loops[p_end_off] < llb { non_nested = true; }
+        }
+        if stk_len < stk.length { stk[stk_len] = lmi; } else { stk.push(lmi); }
+        stk_len = stk_len + 1u32;
+        lmi = lmi + 1u32;
+    }
+
+    if !non_nested {
+        stk_len = 0u32;
+        var lcur = 0u32;
+        var row = min_lh;
+        while row < end {
+            invariant row <= end
+            decreases end - row
+            stk_len = x86_cold_pop_loops(loops, stk, stk_len, row, false);
+            if lcur < n_loops && loops[lcur << 1u32] == row {
+                if stk_len < stk.length { stk[stk_len] = lcur; } else { stk.push(lcur); }
+                stk_len = stk_len + 1u32;
+                lcur = lcur + 1u32;
+            }
+            if stk_len != 0u32 {
+                let top_h_off = stk[stk_len - 1u32] << 1u32;
+                if top_h_off < loops.length { inner_lh[row] = loops[top_h_off]; }
+            } else if lcur >= n_loops {
+                break;
+            }
+            row = row + 1u32;
+        }
+    } else {
+        // Irreducible/overlapping loops: difference-array prefix sum in O(N), marking
+        // all in-loop rows with U32_SIGN_BIT so sinking/widening fails closed in O(1).
+        let diff_buf: Array<U32> = [];
+        let diff = &diff_buf;
+        append_zero_words(diff, end + 1u32);
+        lmi = 0u32;
+        while lmi < n_loops {
+            invariant lmi <= n_loops
+            decreases n_loops - lmi
+            let lh = loops[lmi << 1u32];
+            let le = loops[(lmi << 1u32) + 1u32];
+            if lh < end && le < end {
+                diff[lh] = diff[lh] + 1u32;
+                diff[le + 1u32] = diff[le + 1u32] - 1u32;
+            }
+            lmi = lmi + 1u32;
+        }
+        var depth = 0u32;
+        var row = min_lh;
+        while row < end {
+            invariant row <= end
+            decreases end - row
+            depth = depth + diff[row];
+            if depth != 0u32 { inner_lh[row] = U32_SIGN_BIT; }
+            row = row + 1u32;
+        }
+    }
+}
+
+// O(1) loop-nesting guard: returns true iff `b_use` is NOT inside any loop that excludes `b_def`.
+#inline
+local fn x86_cold_not_deeper_loop(sc: X86ColdScan, b_def: U32, b_use: U32) -> Bool {
+    let ilen = sc.inner_lh.length;
+    if ilen == 0u32 || b_use >= ilen { return true; }
+    prove b_use < ilen;
+    let lh = sc.inner_lh[b_use];
+    if (lh & U32_SIGN_BIT) != 0u32 { return false; }
+    lh == 0u32 || lh <= b_def
+}
+
+// Strictly O(1) path-sound liveness check: returns true iff `op_node` is directly consumed
+// inside `u_blk` itself (guaranteed live-in to `u_blk` on every path, immune to sibling branches).
+local fn x86_cold_used_in_blk(sc: X86ColdScan, op_node: U32, u_blk: U32) -> Bool {
+    let olen = sc.out_blk.length;
+    if op_node >= olen || u_blk == 0u32 { return false; }
+    prove op_node < olen;
+    if sc.out_blk[op_node] == u_blk { return true; }
+    let mlen = sc.multi_slot.length;
+    if op_node >= mlen { return false; }
+    let slot = sc.multi_slot[op_node];
+    if slot == 0u32 { return false; }
+    let base = slot - 1u32;
+    if base + 3u32 >= sc.m_blk.length { return false; }
+    var k = 0u32;
+    while k < 3u32 {
+        invariant k <= 3u32
+        decreases 3u32 - k
+        let eb = sc.m_blk[base + k];
+        if eb == 0u32 { return false; }
+        if eb == u_blk { return true; }
+        k = k + 1u32;
+    }
+    false
+}
+
+local fn x86_cold_relocate_tape(tape: &InstructionTape, remap: Words, old_end: U32) -> Unit {
+    let new_end = tape.len();
+    if new_end <= TAPE_FIRST_NODE { return; }
+    prove new_end > TAPE_FIRST_NODE;
+    tape.last_effect = NodeId::NodeId(x86_cold_remap_node(remap, tape.last_effect.raw(), old_end));
+    tape.params_end = NodeId::NodeId(x86_cold_remap_node(remap, tape.params_end.raw(), old_end));
+    var id = TAPE_FIRST_NODE;
+    while id < new_end {
+        invariant id >= TAPE_FIRST_NODE && id <= new_end
+        decreases new_end - id
+        let nid = NodeId::NodeId(id);
+        let op = (&tape.items[id]).kind.raw();
+        let links = if op == OP_BOOL_PROOF { 2u32 } else { norm_link_mask_it(tape, nid, op, false) };
+        if links != 0u32 {
+            var field = 1u32;
+            while field <= 6u32 && (links >> field) != 0u32 {
+                invariant field <= 7u32
+                decreases 7u32 - field
+                if (links & (1u32 << field)) != 0u32 {
+                    let cur_v = tape.node_get_prop(nid, field);
+                    if op == OP_EDGE && field == 5u32 && (cur_v & U32_BIT30) != 0u32 {
+                        let raw_t = cur_v & (U32_BIT30 ^ U32_MAX);
+                        tape.node_set_prop(nid, field, x86_cold_remap_node(remap, raw_t, old_end) | U32_BIT30);
+                    } else {
+                        tape.node_set_prop(nid, field, x86_cold_remap_node(remap, cur_v, old_end));
+                    }
+                }
+                field = field + 1u32;
+            }
+            if op == OP_SELECT {
+                (&tape.items[id]).prop_3 = (&tape.items[id]).prop_6;
+            }
+        }
+        let ity = (&tape.items[id]).item_type.raw();
+        if op == OP_CALL && (&tape.items[id]).prop_5 >= U32_SIGN_BIT &&
+            (ity < TY_VEC_FIRST || ity > TY_VEC_LAST) {
+            let rf = (&tape.items[id]).prop_5 & U32_LOW31_MASK;
+            (&tape.items[id]).prop_5 = U32_SIGN_BIT | x86_cold_remap_node(remap, rf, old_end);
+        }
+        id = id + 1u32;
+    }
+    let _ = native_relabel_control_it(tape);
+}
+
+// Record 2nd..4th distinct outside consumer block for `v` in O(1) via lazy stride-4 slots.
+// Marks `COLD_F_BAD` on a 5th distinct outside block.
+local fn x86_cold_record_multi(sc: X86ColdScan, v: U32, u_blk: U32, u_pos: U32) -> Unit {
+    let flags = sc.flags;
+    if v >= flags.length || (flags[v] & COLD_F_BAD) != 0u32 { return; }
+    if sc.multi_slot.length == 0u32 { append_zero_words(sc.multi_slot, flags.length); }
+    if v >= sc.multi_slot.length { return; }
+    var slot = sc.multi_slot[v];
+    if slot == 0u32 {
+        let base = sc.m_blk.length;
+        sc.m_blk.push(u_blk);
+        sc.m_blk.push(0u32);
+        sc.m_blk.push(0u32);
+        sc.m_blk.push(0u32);
+        sc.m_first.push(u_pos);
+        sc.m_first.push(0u32);
+        sc.m_first.push(0u32);
+        sc.m_first.push(0u32);
+        sc.multi_slot[v] = base + 1u32;
+        return;
+    }
+    let base = slot - 1u32;
+    if base + 3u32 >= sc.m_blk.length || base + 3u32 >= sc.m_first.length { return; }
+    var k = 0u32;
+    while k < 3u32 {
+        invariant k <= 3u32
+        decreases 3u32 - k
+        let eb = sc.m_blk[base + k];
+        if eb == u_blk {
+            if u_pos < sc.m_first[base + k] { sc.m_first[base + k] = u_pos; }
+            return;
+        }
+        if eb == 0u32 {
+            sc.m_blk[base + k] = u_blk;
+            sc.m_first[base + k] = u_pos;
+            return;
+        }
+        k = k + 1u32;
+    }
+    flags[v] = flags[v] | COLD_F_BAD;
+}
+
+#inline
+local fn x86_cold_record_use(sc: X86ColdScan, v: U32, u_blk: U32, u_pos: U32, folded: Bool) -> Bool {
+    let flags = sc.flags;
+    if v < TAPE_FIRST_NODE || v >= flags.length { return false; }
+    prove v >= TAPE_FIRST_NODE && v < flags.length;
+    let def_b = sc.blk_of[v];
+    if u_blk == def_b {
+        if folded {
+            flags[v] = flags[v] | COLD_F_FOLDED_DEF;
+        } else {
+            flags[v] = flags[v] | COLD_F_NONFOLDED_DEF;
+        }
+        return false;
+    }
+    if u_blk < def_b {
+        flags[v] = flags[v] | COLD_F_BAD;
+        return false;
+    }
+    let prev_b = sc.out_blk[v];
+    if prev_b == 0u32 {
+        sc.out_blk[v] = u_blk;
+        sc.out_first[v] = u_pos;
+    } else if prev_b == u_blk {
+        if u_pos < sc.out_first[v] { sc.out_first[v] = u_pos; }
+    } else {
+        flags[v] = flags[v] | COLD_F_MULTI_OUT;
+        x86_cold_record_multi(sc, v, u_blk, u_pos);
+    }
+    true
+}
+
+// Returns bitmask: bit 0 = has OP_MEM_LOAD/OP_MEM_STORE, bit 1 = has cross-block use.
+local fn x86_cold_scan_cfg(tape: &InstructionTape, result: U32, sc: X86ColdScan) -> U32 {
+    returns(m => m <= 3u32)
+    let end = tape.len();
+    if !tape.header_has_flag(TAPE_FLAG_CONTROL) || end < TAPE_FIRST_NODE + 6u32 { return 0u32; }
+    prove end >= TAPE_FIRST_NODE + 6u32;
+    var has_blk = false;
+    var bbatch = TAPE_FIRST_NODE;
+    while bbatch < end {
+        invariant bbatch >= TAPE_FIRST_NODE && bbatch <= end
+        decreases end - bbatch
+        if tape.item_mask(NodeId::NodeId(bbatch), MASK_OP_BLOCK, 0u64, U32_MAX) != 0u32 {
+            has_blk = true;
+            break;
+        }
+        if end - bbatch <= 32u32 { break; }
+        bbatch = bbatch + 32u32;
+    }
+    if !has_blk { return 0u32; }
+
+    let _ = reset_words(sc.blk_of, 0u32);
+    let _ = reset_words(sc.after_phi, 0u32);
+    let _ = reset_words(sc.blk_term, 0u32);
+    let _ = reset_words(sc.inner_lh, 0u32);
+    let _ = reset_words(sc.flags, 0u32);
+    let _ = reset_words(sc.out_blk, 0u32);
+    let _ = reset_words(sc.out_first, 0u32);
+    let _ = reset_words(sc.multi_slot, 0u32);
+    let _ = reset_words(sc.m_blk, 0u32);
+    let _ = reset_words(sc.m_first, 0u32);
+    append_zero_words(sc.blk_of, end);
+    append_zero_words(sc.after_phi, end);
+    append_zero_words(sc.blk_term, end);
+    append_zero_words(sc.flags, end);
+    append_zero_words(sc.out_blk, end);
+    append_zero_words(sc.out_first, end);
+
+    let loop_end_buf: Array<U32> = [];
+    let loop_end = &loop_end_buf;
+    var has_mem = false;
+    var cur_b = 0u32;
+    var row = TAPE_FIRST_NODE;
+    while row < end {
+        invariant row >= TAPE_FIRST_NODE && row <= end
+        decreases end - row
+        let op = (&tape.items[row]).kind.raw();
+        if op == OP_DEBUG { return 0u32; }
+        if op == OP_BLOCK {
+            cur_b = row;
+            sc.after_phi[cur_b] = row + 1u32;
+            let be = (&tape.items[row]).prop_2;
+            if be > row && be < end {
+                if loop_end.length == 0u32 { append_zero_words(loop_end, end); }
+                if be > loop_end[row] { loop_end[row] = be; }
+            }
+        } else if op == OP_PHI {
+            if cur_b >= TAPE_FIRST_NODE && row + 1u32 > sc.after_phi[cur_b] {
+                sc.after_phi[cur_b] = row + 1u32;
+            }
+        } else if op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            has_mem = true;
+        } else if op == OP_EDGE {
+            sc.blk_term[cur_b] = op;
+            let tgt = (&tape.items[row]).prop_2;
+            if tgt >= TAPE_FIRST_NODE && tgt < row && (&tape.items[tgt]).kind.raw() == OP_BLOCK {
+                if loop_end.length == 0u32 { append_zero_words(loop_end, end); }
+                if row > loop_end[tgt] { loop_end[tgt] = row; }
+            }
+        } else if op == OP_BRANCH {
+            sc.blk_term[cur_b] = op;
+            let y_t = (&tape.items[row]).prop_2;
+            let n_t = (&tape.items[row]).prop_6;
+            if y_t >= TAPE_FIRST_NODE && y_t < row && (&tape.items[y_t]).kind.raw() == OP_BLOCK {
+                if loop_end.length == 0u32 { append_zero_words(loop_end, end); }
+                if row > loop_end[y_t] { loop_end[y_t] = row; }
+            }
+            if n_t >= TAPE_FIRST_NODE && n_t < row && (&tape.items[n_t]).kind.raw() == OP_BLOCK {
+                if loop_end.length == 0u32 { append_zero_words(loop_end, end); }
+                if row > loop_end[n_t] { loop_end[n_t] = row; }
+            }
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE || op == OP_MATCH_TABLE {
+            sc.blk_term[cur_b] = op;
+        }
+        sc.blk_of[row] = cur_b;
+        row = row + 1u32;
+    }
+    if loop_end.length != 0u32 {
+        x86_cold_build_inner_lh(loop_end, end, sc.inner_lh);
+    }
+
+    let entry = x86_schedule_entry(tape);
+    let raw_entry = tape.header_get_params_end().raw();
+    if result >= TAPE_FIRST_NODE && result < end {
+        sc.flags[result] = sc.flags[result] | COLD_F_BAD;
+    }
+    if entry >= TAPE_FIRST_NODE && entry < end { sc.flags[entry] = sc.flags[entry] | COLD_F_BAD; }
+    if raw_entry >= TAPE_FIRST_NODE && raw_entry < end { sc.flags[raw_entry] = sc.flags[raw_entry] | COLD_F_BAD; }
+
+    var any_out = false;
+    row = TAPE_FIRST_NODE;
+    while row < end {
+        invariant row >= TAPE_FIRST_NODE && row <= end
+        decreases end - row
+        let op = (&tape.items[row]).kind.raw();
+        if op == OP_CONST || op == OP_PARAM || op == OP_PARAM_U8 || op == OP_BLOCK || op == OP_TOMBSTONE ||
+            op == OP_PHI || op == OP_EDGE || op == OP_TRAP || op == OP_UNREACHABLE || op == OP_PLANNER_BARRIER ||
+            op == OP_MATCH_ENTRY {
+            row = row + 1u32;
+            continue;
+        }
+        if op == OP_ALIAS || op == OP_BOOL_PROOF {
+            let a1 = (&tape.items[row]).prop_1;
+            if a1 >= TAPE_FIRST_NODE && a1 < end { sc.flags[a1] = sc.flags[a1] | COLD_F_BAD; }
+            row = row + 1u32;
+            continue;
+        }
+        if op == OP_EDGE_MOVE {
+            let e = (&tape.items[row]).prop_4;
+            if e >= TAPE_FIRST_NODE && e < end && (&tape.items[e]).kind.raw() == OP_EDGE {
+                let src = (&tape.items[row]).prop_1;
+                if src >= TAPE_FIRST_NODE && src < end {
+                    let be = sc.blk_of[e];
+                    let bm = sc.blk_of[row];
+                    if bm != be && row < e {
+                        sc.flags[src] = sc.flags[src] | COLD_F_BAD;
+                    } else {
+                        let upos = if bm == be && row < e { row } else { e };
+                        if x86_cold_record_use(sc, src, be, upos, false) { any_out = true; }
+                    }
+                }
+            }
+            row = row + 1u32;
+            continue;
+        }
+        let u_blk = sc.blk_of[row];
+        if op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            let addr = (&tape.items[row]).prop_1;
+            let folds = x86_cold_mem_op_folds(tape, row, addr, sc.is_x86);
+            if x86_cold_record_use(sc, addr, u_blk, row, folds) { any_out = true; }
+            if op == OP_MEM_STORE {
+                if x86_cold_record_use(sc, (&tape.items[row]).prop_2, u_blk, row, false) { any_out = true; }
+            }
+            row = row + 1u32;
+            continue;
+        }
+        if op == OP_ARG_LINK || op == OP_BRANCH || op == OP_MATCH_TABLE || op == OP_U32_LOW || op == OP_U32_HIGH ||
+            op == OP_U32_FROM_U8 || op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U || op == OP_REBRAND ||
+            op == OP_I32_EQZ || op == OP_I64_EQZ || (op >= OP_I32_CLZ && op <= OP_I32_POPCNT) ||
+            (op >= OP_I64_CLZ && op <= OP_I64_POPCNT) {
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_1, u_blk, row, false) { any_out = true; }
+            row = row + 1u32;
+            continue;
+        }
+        if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U) ||
+            (op >= OP_I32_ADD && op <= OP_I32_ROTR) || (op >= OP_I64_ADD && op <= OP_I64_SHR_U) ||
+            op == OP_U32_PAIR {
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_1, u_blk, row, false) { any_out = true; }
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_2, u_blk, row, false) { any_out = true; }
+            row = row + 1u32;
+            continue;
+        }
+        if op == OP_SELECT {
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_1, u_blk, row, false) { any_out = true; }
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_2, u_blk, row, false) { any_out = true; }
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_6, u_blk, row, false) { any_out = true; }
+            row = row + 1u32;
+            continue;
+        }
+        if op == OP_RETURN {
+            if x86_cold_record_use(sc, (&tape.items[row]).prop_1, u_blk, row, false) { any_out = true; }
+        } else if op != OP_CALL && op != OP_RUNTIME_CALL {
+            let vmask = norm_value_mask_it(tape, NodeId::NodeId(row), op);
+            if vmask != 0u32 {
+                var field = 1u32;
+                while field <= 6u32 && (vmask >> field) != 0u32 {
+                    invariant field <= 7u32
+                    decreases 7u32 - field
+                    if (vmask & (1u32 << field)) != 0u32 {
+                        let v = tape.node_get_prop(NodeId::NodeId(row), field);
+                        if x86_cold_record_use(sc, v, u_blk, row, false) { any_out = true; }
+                    }
+                    field = field + 1u32;
+                }
+            }
+        }
+        if op == OP_CALL && (&tape.items[row]).prop_5 >= U32_SIGN_BIT {
+            let ity = (&tape.items[row]).item_type.raw();
+            if ity < TY_VEC_FIRST || ity > TY_VEC_LAST {
+                let rf = (&tape.items[row]).prop_5 & U32_LOW31_MASK;
+                if rf >= TAPE_FIRST_NODE && rf < end { sc.flags[rf] = sc.flags[rf] | COLD_F_BAD; }
+            }
+        }
+        if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_RETURN || packed_mem_op(op) ||
+            (op >= OP_PACKED_128_FIRST && op <= OP_PACKED_128_LAST) ||
+            native_effect_arg_link_op(op) || op == OP_VEC_SELECT {
+            var arg = (&tape.items[row]).prop_2;
+            var steps = 0u32;
+            while arg >= TAPE_FIRST_NODE && arg < end && (&tape.items[arg]).kind.raw() == OP_ARG_LINK && steps < 64u32 {
+                invariant steps <= 64u32
+                decreases 64u32 - steps
+                let av = (&tape.items[arg]).prop_1;
+                if av >= TAPE_FIRST_NODE && av < end {
+                    // Reject forward OP_ARG_LINK (arg > consumer) or cross-block OP_ARG_LINK
+                    // so sinking/splitting before the link can never violate SSA dominance.
+                    if arg > row || sc.blk_of[arg] != u_blk {
+                        sc.flags[av] = sc.flags[av] | COLD_F_BAD;
+                    }
+                }
+                arg = (&tape.items[arg]).prop_2;
+                steps = steps + 1u32;
+            }
+            if arg >= TAPE_FIRST_NODE && arg < end && (&tape.items[arg]).kind.raw() == OP_ARG_LINK {
+                return 0u32;
+            }
+        }
+        row = row + 1u32;
+    }
+    if !any_out { return 0u32; }
+    2u32 | (if has_mem { 1u32 } else { 0u32 })
+}
+
+struct X86ColdClones {
+    remap: Words;
+    clone_blk: Words;
+    clone_new: Words;
+    orig_head: Words;
+    orig_next: Words;
+    is_clone: Words;
+    blk_has_clone: Words;
+}
+
+local fn x86_cold_rewrite_row_clones(tape: &InstructionTape, nr: U32, use_b: U32, cc: X86ColdClones) -> Unit {
+    let nid = NodeId::NodeId(nr);
+    let op = (&tape.items[nr]).kind.raw();
+    let k = cc.clone_new.length;
+    let vmask = norm_value_mask_it(tape, nid, op);
+    var field = 1u32;
+    var changed_sel = false;
+    while field <= 6u32 && (vmask >> field) != 0u32 {
+        invariant field <= 7u32
+        decreases 7u32 - field
+        if (vmask & (1u32 << field)) != 0u32 {
+            let cur_v = tape.node_get_prop(nid, field);
+            if cur_v < cc.orig_head.length {
+                var c = cc.orig_head[cur_v];
+                var steps = 0u32;
+                while c != 0u32 && steps < 4u32 {
+                    invariant steps <= 4u32
+                    decreases 4u32 - steps
+                    let cj = c - 1u32;
+                    if cj >= k { break; }
+                    if cc.remap[cc.clone_blk[cj]] == use_b {
+                        tape.node_set_prop(nid, field, cc.clone_new[cj]);
+                        if op == OP_SELECT { changed_sel = true; }
+                        break;
+                    }
+                    c = cc.orig_next[cj];
+                    steps = steps + 1u32;
+                }
+            }
+        }
+        field = field + 1u32;
+    }
+    if changed_sel { (&tape.items[nr]).prop_3 = (&tape.items[nr]).prop_6; }
+}
+
+local fn x86_cold_rewrite_clones(tape: &InstructionTape, cc: X86ColdClones) -> Unit {
+    let new_end = tape.len();
+    if new_end <= TAPE_FIRST_NODE { return; }
+    prove new_end > TAPE_FIRST_NODE;
+    let new_blk_of_buf: Array<U32> = [];
+    let new_blk_of = &new_blk_of_buf;
+    append_zero_words(new_blk_of, new_end);
+    var cur_b = 0u32;
+    var nr = TAPE_FIRST_NODE;
+    while nr < new_end {
+        invariant nr >= TAPE_FIRST_NODE && nr <= new_end
+        decreases new_end - nr
+        if (&tape.items[nr]).kind.raw() == OP_BLOCK { cur_b = nr; }
+        new_blk_of[nr] = cur_b;
+        nr = nr + 1u32;
+    }
+    nr = TAPE_FIRST_NODE;
+    while nr < new_end {
+        invariant nr >= TAPE_FIRST_NODE && nr <= new_end
+        decreases new_end - nr
+        if cc.is_clone[nr] == 0u32 {
+            let op = (&tape.items[nr]).kind.raw();
+            if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_BLOCK &&
+                op != OP_TOMBSTONE && op != OP_PHI && op != OP_ALIAS && op != OP_BOOL_PROOF {
+                var use_b = new_blk_of[nr];
+                var ok_u = true;
+                if op == OP_EDGE_MOVE {
+                    let e = (&tape.items[nr]).prop_4;
+                    if e < TAPE_FIRST_NODE || e >= new_end || (&tape.items[e]).kind.raw() != OP_EDGE {
+                        ok_u = false;
+                    } else {
+                        use_b = new_blk_of[e];
+                    }
+                }
+                if ok_u && use_b < new_end && cc.blk_has_clone[use_b] != 0u32 {
+                    x86_cold_rewrite_row_clones(tape, nr, use_b, cc);
+                }
+            }
+        }
+        nr = nr + 1u32;
+    }
+}
+
+local fn x86_cold_place_bucket(head1: U32, b_next: Words, clone_new: Words, ins_row: U32, ci_in: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let k = b_next.length;
+    var ci = ci_in;
+    var c = head1;
+    var steps = 0u32;
+    while c != 0u32 && steps < k {
+        invariant steps <= k
+        decreases k - steps
+        let idx = c - 1u32;
+        if idx >= k || idx >= clone_new.length { break; }
+        clone_new[idx] = ins_row + ci;
+        ci = ci + 1u32;
+        c = b_next[idx];
+        steps = steps + 1u32;
+    }
+    ci
+}
+
+#inline
+local fn x86_cold_split_blk_ok(tape: &InstructionTape, sc: X86ColdScan, def_b: U32, ub: U32, ins: U32, res_ent: U64) -> Bool {
+    let result = u32_low(res_ent);
+    let min_ent = u32_high(res_ent);
+    let old_end = tape.len();
+    if ub <= def_b || ub >= sc.after_phi.length || ins < sc.after_phi[ub] || ins >= old_end || ins <= min_ent {
+        return false;
+    }
+    prove ub > def_b && ins < old_end;
+    let iop = (&tape.items[ins]).kind.raw();
+    if iop == OP_PHI || iop == OP_MATCH_ENTRY { return false; }
+    if !(result == 0u32 || result < ins) { return false; }
+    x86_cold_not_deeper_loop(sc, def_b, ub)
+}
+
+// Split pure `OP_I64_ADD(base, disp)` / `OP_I64_SUB(base, disp)` nodes whose ONLY uses in
+// their defining block are displacement-folded `OP_MEM_LOAD`/`OP_MEM_STORE` addresses, cloning
+// the add/sub into the cold/other consumer block(s) so the hot block emits zero `lea`s.
+// Strictly O(N + K) time.
+local fn x86_split_cold_folded_addrs(tape: &InstructionTape, result: U32, dbg: Words, sc: X86ColdScan) -> Bool {
+    let old_end = tape.len();
+    if old_end < TAPE_FIRST_NODE + 6u32 { return false; }
+    prove old_end >= TAPE_FIRST_NODE + 6u32;
+    let entry = x86_schedule_entry(tape);
+    let raw_entry = tape.header_get_params_end().raw();
+    let min_ent = if entry > raw_entry { entry } else { raw_entry };
+    let res_ent = u32_pair(result, min_ent);
+
+    let clone_r_buf: Array<U32> = [];
+    let clone_blk_buf: Array<U32> = [];
+    let b_head_buf: Array<U32> = [];
+    let b_tail_buf: Array<U32> = [];
+    let b_next_buf: Array<U32> = [];
+    let clone_r = &clone_r_buf;
+    let clone_blk = &clone_blk_buf;
+    let b_head = &b_head_buf;
+    let b_tail = &b_tail_buf;
+    let b_next = &b_next_buf;
+
+    var r = TAPE_FIRST_NODE;
+    while r < old_end {
+        invariant r >= TAPE_FIRST_NODE && r <= old_end
+        decreases old_end - r
+        let fl = sc.flags[r];
+        if r > min_ent &&
+            (fl & (COLD_F_BAD | COLD_F_NONFOLDED_DEF)) == 0u32 &&
+            (fl & COLD_F_FOLDED_DEF) != 0u32 &&
+            sc.out_blk[r] != 0u32 {
+            let def_b = sc.blk_of[r];
+            if (fl & COLD_F_MULTI_OUT) == 0u32 {
+                let u_blk = sc.out_blk[r];
+                let ins = sc.out_first[r];
+                if x86_cold_split_blk_ok(tape, sc, def_b, u_blk, ins, res_ent) {
+                    if b_head.length == 0u32 {
+                        append_zero_words(b_head, old_end);
+                        append_zero_words(b_tail, old_end);
+                    }
+                    let idx = clone_r.length;
+                    clone_r.push(r);
+                    clone_blk.push(u_blk);
+                    b_next.push(0u32);
+                    if b_head[ins] == 0u32 {
+                        b_head[ins] = idx + 1u32;
+                        b_tail[ins] = idx + 1u32;
+                    } else {
+                        b_next[b_tail[ins] - 1u32] = idx + 1u32;
+                        b_tail[ins] = idx + 1u32;
+                    }
+                }
+            } else if sc.multi_slot.length > r && sc.multi_slot[r] != 0u32 {
+                let ub0 = sc.out_blk[r];
+                let in0 = sc.out_first[r];
+                let t0 = sc.blk_term[ub0];
+                var all_ok = (t0 == OP_RETURN || t0 == OP_TRAP || t0 == OP_UNREACHABLE) &&
+                    x86_cold_split_blk_ok(tape, sc, def_b, ub0, in0, res_ent);
+                let base = sc.multi_slot[r] - 1u32;
+                if all_ok && base + 3u32 < sc.m_blk.length && base + 3u32 < sc.m_first.length {
+                    var mi = 0u32;
+                    while mi < 3u32 {
+                        invariant mi <= 3u32
+                        decreases 3u32 - mi
+                        let eb = sc.m_blk[base + mi];
+                        if eb == 0u32 { break; }
+                        let ei = sc.m_first[base + mi];
+                        let et = sc.blk_term[eb];
+                        if !(et == OP_RETURN || et == OP_TRAP || et == OP_UNREACHABLE) ||
+                            !x86_cold_split_blk_ok(tape, sc, def_b, eb, ei, res_ent) {
+                            all_ok = false;
+                            break;
+                        }
+                        mi = mi + 1u32;
+                    }
+                    if all_ok {
+                        if b_head.length == 0u32 {
+                            append_zero_words(b_head, old_end);
+                            append_zero_words(b_tail, old_end);
+                        }
+                        let idx0 = clone_r.length;
+                        clone_r.push(r);
+                        clone_blk.push(ub0);
+                        b_next.push(0u32);
+                        if b_head[in0] == 0u32 {
+                            b_head[in0] = idx0 + 1u32;
+                            b_tail[in0] = idx0 + 1u32;
+                        } else {
+                            b_next[b_tail[in0] - 1u32] = idx0 + 1u32;
+                            b_tail[in0] = idx0 + 1u32;
+                        }
+                        mi = 0u32;
+                        while mi < 3u32 {
+                            invariant mi <= 3u32
+                            decreases 3u32 - mi
+                            let eb = sc.m_blk[base + mi];
+                            if eb == 0u32 { break; }
+                            let ei = sc.m_first[base + mi];
+                            let idxm = clone_r.length;
+                            clone_r.push(r);
+                            clone_blk.push(eb);
+                            b_next.push(0u32);
+                            if b_head[ei] == 0u32 {
+                                b_head[ei] = idxm + 1u32;
+                                b_tail[ei] = idxm + 1u32;
+                            } else {
+                                b_next[b_tail[ei] - 1u32] = idxm + 1u32;
+                                b_tail[ei] = idxm + 1u32;
+                            }
+                            mi = mi + 1u32;
+                        }
+                    }
+                }
+            }
+        }
+        r = r + 1u32;
+    }
+
+    let k = clone_r.length;
+    if k == 0u32 || b_head.length < old_end { return false; }
+    prove k > 0u32;
+
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    append_zero_words(remap, old_end + 1u32);
+    let clone_new_buf: Array<U32> = [];
+    let clone_new = &clone_new_buf;
+    append_zero_words(clone_new, k);
+
+    // Strictly O(old_end + k) bucket placement into final tape indices.
+    var ci_out = 0u32;
+    var i = 0u32;
+    while i < old_end {
+        invariant i <= old_end
+        decreases old_end - i
+        if b_head[i] != 0u32 {
+            ci_out = x86_cold_place_bucket(b_head[i], b_next, clone_new, i, ci_out);
+        }
+        remap[i] = i + ci_out;
+        i = i + 1u32;
+    }
+    if ci_out != k { return false; }
+    remap[old_end] = old_end + k;
+
+    // Grow tape by k items and backward-shift existing items to remap[i].
+    var ci = 0u32;
+    while ci < k {
+        invariant ci <= k
+        decreases k - ci
+        let _ = tape.push_item(u32_pair(OP_TOMBSTONE, 0u32), 0u64, 0u64, 0u64);
+        ci = ci + 1u32;
+    }
+    let new_end = tape.len();
+    if new_end <= TAPE_FIRST_NODE || new_end != old_end + k { return false; }
+    prove new_end > TAPE_FIRST_NODE;
+
+    var rd = old_end;
+    while rd > TAPE_FIRST_NODE {
+        invariant rd <= old_end
+        decreases rd
+        rd = rd - 1u32;
+        let dst = remap[rd];
+        if dst != rd && dst < new_end {
+            tape.copy_item(NodeId::NodeId(dst), NodeId::NodeId(rd));
+        }
+    }
+
+    // Populate newly inserted clone rows (still holding old prop_1/prop_2 prior to relocation)
+    // and index clones by relocated `orig_n` for O(1) rewrite lookup.
+    let is_clone_buf: Array<U32> = [];
+    let is_clone = &is_clone_buf;
+    append_zero_words(is_clone, new_end);
+    let blk_has_clone_buf: Array<U32> = [];
+    let blk_has_clone = &blk_has_clone_buf;
+    append_zero_words(blk_has_clone, new_end);
+    let orig_head_buf: Array<U32> = [];
+    let orig_head = &orig_head_buf;
+    append_zero_words(orig_head, new_end);
+    let orig_next_buf: Array<U32> = [];
+    let orig_next = &orig_next_buf;
+    append_zero_words(orig_next, k);
+    ci = 0u32;
+    while ci < k {
+        invariant ci <= k
+        decreases k - ci
+        let src = remap[clone_r[ci]];
+        let dst = clone_new[ci];
+        let bnew = remap[clone_blk[ci]];
+        (&tape.items[dst]).kind = (&tape.items[src]).kind;
+        (&tape.items[dst]).prop_1 = (&tape.items[src]).prop_1;
+        (&tape.items[dst]).prop_2 = (&tape.items[src]).prop_2;
+        (&tape.items[dst]).prop_3 = 0u32;
+        (&tape.items[dst]).prop_4 = 0u32;
+        (&tape.items[dst]).prop_5 = 0u32;
+        (&tape.items[dst]).prop_6 = 0u32;
+        (&tape.items[dst]).item_type = (&tape.items[src]).item_type;
+        is_clone[dst] = 1u32;
+        if bnew < new_end { blk_has_clone[bnew] = 1u32; }
+        if src < new_end {
+            orig_next[ci] = orig_head[src];
+            orig_head[src] = ci + 1u32;
+        }
+        ci = ci + 1u32;
+    }
+
+    // Relocate all existing links (including newly written clones' operands) and relabel control flow.
+    x86_cold_relocate_tape(tape, remap, old_end);
+
+    let cc = X86ColdClones::{
+        remap: remap; clone_blk: clone_blk; clone_new: clone_new;
+        orig_head: orig_head; orig_next: orig_next;
+        is_clone: is_clone; blk_has_clone: blk_has_clone
+    };
+    x86_cold_rewrite_clones(tape, cc);
+
+    if dbg.length >= DBG_HDR_WORDS {
+        debug_side_remap_it(dbg, remap, remap, old_end, false);
+    }
+    true
+}
+
+// Sink pure non-trapping scalar integer ops whose ONLY uses are in a single dominated successor
+// block (at no deeper loop depth, without increasing register pressure) directly before their
+// first use in that successor block. Zero duplication.
+local fn x86_sink_pure_cross_block(tape: &InstructionTape, result: U32, dbg: Words, sc: X86ColdScan) -> Bool {
+    let old_end = tape.len();
+    if old_end < TAPE_FIRST_NODE + 6u32 { return false; }
+    prove old_end >= TAPE_FIRST_NODE + 6u32;
+    let entry = x86_schedule_entry(tape);
+    let raw_entry = tape.header_get_params_end().raw();
+
+    let head_buf: Array<U32> = [];
+    let tail_buf: Array<U32> = [];
+    let next_mv_buf: Array<U32> = [];
+    let is_moved_buf: Array<U32> = [];
+    let head = &head_buf;
+    let tail = &tail_buf;
+    let next_mv = &next_mv_buf;
+    let is_moved = &is_moved_buf;
+
+    var moved_cnt = 0u32;
+    var lo = old_end;
+    var hi = 0u32;
+    var r = TAPE_FIRST_NODE;
+    while r < old_end {
+        invariant r >= TAPE_FIRST_NODE && r <= old_end
+        decreases old_end - r
+        let fl = sc.flags[r];
+        if r > entry && r > raw_entry &&
+            (fl & (COLD_F_BAD | COLD_F_FOLDED_DEF | COLD_F_NONFOLDED_DEF | COLD_F_MULTI_OUT)) == 0u32 &&
+            sc.out_blk[r] != 0u32 {
+            let op = (&tape.items[r]).kind.raw();
+            let ty = (&tape.items[r]).item_type.raw();
+            if x86_cold_sink_pure_op(op) && !vector_type(ty) && !float_type(ty) {
+                let def_b = sc.blk_of[r];
+                let u_blk = sc.out_blk[r];
+                let ins = sc.out_first[r];
+                if u_blk > def_b && ins > r && ins < old_end &&
+                    ins >= sc.after_phi[u_blk] &&
+                    (&tape.items[ins]).kind.raw() != OP_PHI &&
+                    (&tape.items[ins]).kind.raw() != OP_MATCH_ENTRY &&
+                    !(r <= result && result < ins) &&
+                    x86_cold_not_deeper_loop(sc, def_b, u_blk) &&
+                    x86_rotate_info_it(tape, r) == 0u64 {
+                    // Do not split fused add + add-carry pairs.
+                    var carry_adj = false;
+                    if op == OP_I64_ADD || op == OP_I32_ADD {
+                        let prev_op = if r > TAPE_FIRST_NODE { (&tape.items[r - 1u32]).kind.raw() } else { 0u32 };
+                        let next_op = if r + 1u32 < old_end { (&tape.items[r + 1u32]).kind.raw() } else { 0u32 };
+                        if prev_op == OP_U64_ADD_CARRY || prev_op == OP_U32_ADD_CARRY ||
+                            next_op == OP_U64_ADD_CARRY || next_op == OP_U32_ADD_CARRY {
+                            carry_adj = true;
+                        }
+                    }
+                    // Strict delta <= 0 register pressure check: allow unary, 1-const binary,
+                    // same-operand binary, or 2-reg binary only when at least one input is
+                    // directly used inside `u_blk` itself (provably live-in on every path).
+                    var press_ok = !carry_adj;
+                    if press_ok {
+                        let vmask = norm_value_mask_it(tape, NodeId::NodeId(r), op);
+                        if (vmask & 4u32) != 0u32 {
+                            let op1 = (&tape.items[r]).prop_1;
+                            let op2 = (&tape.items[r]).prop_2;
+                            let nc1 = op1 >= TAPE_FIRST_NODE && op1 < old_end && (&tape.items[op1]).kind.raw() != OP_CONST;
+                            let nc2 = op2 >= TAPE_FIRST_NODE && op2 < old_end && op2 != op1 && (&tape.items[op2]).kind.raw() != OP_CONST;
+                            if nc1 && nc2 {
+                                let live_in = x86_cold_used_in_blk(sc, op1, u_blk) || x86_cold_used_in_blk(sc, op2, u_blk);
+                                if !live_in { press_ok = false; }
+                            }
+                        }
+                    }
+                    if press_ok {
+                        if head.length == 0u32 {
+                            append_zero_words(head, old_end + 1u32);
+                            append_zero_words(tail, old_end + 1u32);
+                            append_zero_words(next_mv, old_end);
+                            append_zero_words(is_moved, old_end);
+                        }
+                        if head[ins] == 0u32 {
+                            head[ins] = r;
+                            tail[ins] = r;
+                        } else {
+                            next_mv[tail[ins]] = r;
+                            tail[ins] = r;
+                        }
+                        is_moved[r] = 1u32;
+                        if r < lo { lo = r; }
+                        if ins > hi { hi = ins; }
+                        moved_cnt = moved_cnt + 1u32;
+                    }
+                }
+            }
+        }
+        r = r + 1u32;
+    }
+
+    if moved_cnt == 0u32 || lo >= hi || hi > old_end { return false; }
+    let span = hi - lo;
+    prove span > 0u32 && hi <= old_end;
+
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    append_zero_words(remap, old_end + 1u32);
+    let src_at_buf: Array<U32> = [];
+    let src_at = &src_at_buf;
+    append_zero_words(src_at, span);
+
+    var wr = 0u32;
+    var i = 0u32;
+    while i < old_end {
+        invariant i <= old_end
+        decreases old_end - i
+        var m = head[i];
+        var m_guard = 0u32;
+        while m != 0u32 && m_guard < old_end {
+            invariant m_guard <= old_end
+            decreases old_end - m_guard
+            remap[m] = wr;
+            if wr >= lo && wr < hi { src_at[wr - lo] = m; }
+            wr = wr + 1u32;
+            m = next_mv[m];
+            m_guard = m_guard + 1u32;
+        }
+        if is_moved[i] == 0u32 {
+            remap[i] = wr;
+            if wr >= lo && wr < hi { src_at[wr - lo] = i; }
+            wr = wr + 1u32;
+        }
+        i = i + 1u32;
+    }
+    remap[old_end] = wr;
+    if wr != old_end { return false; }
+
+    let saved_buf: Array<U32> = [];
+    let saved = &saved_buf;
+    append_zero_words(saved, span << 3u32);
+    var si = 0u32;
+    while si < span {
+        invariant si <= span
+        decreases span - si
+        x86_sched_save_item(saved, si, tape, lo + si);
+        si = si + 1u32;
+    }
+    si = 0u32;
+    while si < span {
+        invariant si <= span
+        decreases span - si
+        let src_row = src_at[si];
+        if src_row >= lo && src_row < hi {
+            x86_sched_restore_item(tape, lo + si, saved, src_row - lo);
+        }
+        si = si + 1u32;
+    }
+
+    x86_cold_relocate_tape(tape, remap, old_end);
+
+    if dbg.length >= DBG_HDR_WORDS {
+        let anch_buf: Array<U32> = [];
+        let val_buf: Array<U32> = [];
+        let anch = &anch_buf;
+        let valr = &val_buf;
+        append_zero_words(anch, old_end + 1u32);
+        append_zero_words(valr, old_end + 1u32);
+        anch[old_end] = old_end;
+        valr[old_end] = old_end;
+        var next_keep = old_end;
+        var bi = old_end;
+        while bi > 0u32 {
+            invariant bi <= old_end
+            decreases bi
+            bi = bi - 1u32;
+            if is_moved[bi] == 0u32 {
+                next_keep = remap[bi];
+                anch[bi] = next_keep;
+                valr[bi] = next_keep;
+            } else {
+                anch[bi] = next_keep;
+                valr[bi] = 0u32;
+            }
+        }
+        debug_side_remap_it(dbg, anch, valr, old_end, false);
+    }
+    true
+}
+
+local fn x86_sink_cold_addresses(tape: &InstructionTape, result: U32, dbg: Words, is_x86: Bool) -> Bool {
+    if !tape.header_has_flag(TAPE_FLAG_CONTROL) || tape.len() < TAPE_FIRST_NODE + 6u32 { return false; }
+    let blk_of_buf: Array<U32> = [];
+    let after_phi_buf: Array<U32> = [];
+    let blk_term_buf: Array<U32> = [];
+    let inner_lh_buf: Array<U32> = [];
+    let flags_buf: Array<U32> = [];
+    let out_blk_buf: Array<U32> = [];
+    let out_first_buf: Array<U32> = [];
+    let multi_slot_buf: Array<U32> = [];
+    let m_blk_buf: Array<U32> = [];
+    let m_first_buf: Array<U32> = [];
+    let sc = X86ColdScan::{
+        blk_of: &blk_of_buf; after_phi: &after_phi_buf; blk_term: &blk_term_buf;
+        inner_lh: &inner_lh_buf; flags: &flags_buf; out_blk: &out_blk_buf;
+        out_first: &out_first_buf; multi_slot: &multi_slot_buf;
+        m_blk: &m_blk_buf; m_first: &m_first_buf; is_x86: is_x86
+    };
+    var scan_mask = x86_cold_scan_cfg(tape, result, sc);
+    if scan_mask == 0u32 { return false; }
+    var any = false;
+    if (scan_mask & 1u32) != 0u32 && x86_split_cold_folded_addrs(tape, result, dbg, sc) {
+        any = true;
+        scan_mask = x86_cold_scan_cfg(tape, result, sc);
+        if scan_mask == 0u32 { return true; }
+    }
+    var round = 0u32;
+    while round < 2u32 {
+        invariant round <= 2u32
+        decreases 2u32 - round
+        if !x86_sink_pure_cross_block(tape, result, dbg, sc) { break; }
+        any = true;
+        round = round + 1u32;
+        if round < 2u32 && x86_cold_scan_cfg(tape, result, sc) == 0u32 { break; }
+    }
+    any
+}
+
 fn x86_schedule_blocks(tape: &InstructionTape, result: U32, dbg: Words, min_peak_in: U32) -> Bool {
     let stack_mode = (min_peak_in & U32_SIGN_BIT) != 0u32;
-    let min_peak = min_peak_in & U32_LOW31_MASK;
+    let is_x86 = (min_peak_in & X86_SCHED_FLAG_X86) != 0u32;
+    let min_peak = min_peak_in & X86_SCHED_MIN_PEAK_MASK;
+    var cold_moved = false;
+    if !stack_mode && tape.header_has_flag(TAPE_FLAG_CONTROL) {
+        cold_moved = x86_sink_cold_addresses(tape, result, dbg, is_x86);
+    }
     let sink_uses_buf: Array<U32> = [];
     let sink_last_buf: Array<U32> = [];
     let sink_flags = x86_sink_pure_single_use(tape, result | (if stack_mode { U32_SIGN_BIT } else { 0u32 }), dbg, &sink_uses_buf, &sink_last_buf);
@@ -1372,7 +2590,7 @@ fn x86_schedule_blocks(tape: &InstructionTape, result: U32, dbg: Words, min_peak
         if count != 0 { span = span + 1; }
         row = row + 1u32;
     }
-    var any_moved = sink_flags != 0u32;
+    var any_moved = cold_moved || sink_flags != 0u32;
     if positions.length != 0 {
         x86_schedule_references(tape, &positions, true);
         if dbg.length >= DBG_HDR_WORDS {
