@@ -1871,7 +1871,7 @@ def run_wasm32_simd_emit_parity(compiler: Path, *, allow_missing_wasm_tools: boo
                 for pat in pats:
                     if pat not in body:
                         raise AssertionError(f"missing Wasm SIMD '{pat}' in {fn_name}:\n{body}")
-            # Overlap copy `a[i + 1] = a[i]` must remain scalar (zero v128 ops)
+            # Overlap recurrence `a[i + 1] = (a[i] ^ (a[i] >> 1)) + 1` must remain scalar (zero v128 ops)
             ov_body = fn_bodies["wv_overlap_copy_u32"]
             if v128_pat.search(ov_body):
                 raise AssertionError(f"wv_overlap_copy_u32 must stay scalar, got v128:\n{ov_body}")
