@@ -3159,7 +3159,7 @@ fast_entry dd_array
     shl $7, %edx
     lea 82432(%r10,%rdx), %rcx
     mov %rcx, 16(%r11)
-    movl $8, 12(%r11)
+    movl $32, 12(%r11)
 .Ldd_array_done:
     movl $0, (%r11)
     lea 1(%rax), %ecx
