@@ -5250,6 +5250,7 @@ struct BwEpilogueMeta {
     keep: U32;
     restore_hi: U32;
     inline_recur: Bool;
+    need_vzu: Bool;
 }
 
 struct BwEpilogueResult {
@@ -5285,13 +5286,452 @@ fn bw_emit_epilogue(ec: &BwEmitCtx, st: &BwRegState, meta: BwEpilogueMeta) -> Bw
     } else {
         bw_read_fallback(bcode, ins, st, spilled, tape, u32_pair(val, X86_REG_RAX));
     }
-    if x86_v3(ins) && (tape.flags.raw() & TAPE_FLAG_VECTOR) != 0 && !wide_vector_type(ty) {
+    if meta.need_vzu && x86_v3(ins) && (tape.flags.raw() & TAPE_FLAG_VECTOR) != 0 && !wide_vector_type(ty) {
         code_bytes(ins, X86_INSN_VZEROUPPER, 3); // vzeroupper
     }
     let ret_off = ins[0];
     let _ = native_return(ins, (restore_hi >> 2) & 15, false, ((restore_hi & U32_LOW31_MASK) >> 6) << 4);
     let r1 = bw_prepend_ins(bcode, ins);
     BwEpilogueResult::{ fallback: false; ret_rev: r1 - ret_off }
+}
+
+// x86-64 single-value fallback epilogue: emits at most ONE `vzeroupper` (before
+// `dd_restore`/`dd_leave` when present, since runtime restore/leave are strictly scalar
+// and scalar/float/128-bit return loads keep upper YMM clean; or before `ret` otherwise),
+// and elides `vzeroupper` completely when `!need_vzu` (early return before any YMM op).
+local fn bw_x86_epilogue_fs(code: Words, tape: &InstructionTape, values: U64, cfg: &NativeEpilogueCfg, need_vzu: Bool) -> U32 {
+    let clen = code.length;
+    if clen < 2u32 { return 0u32; }
+    prove clen >= 2u32;
+    let fixups = cfg.fixups;
+    let flags = cfg.flags;
+    let restore = cfg.restore;
+    let mode = u32_high(restore);
+    let ret_slots = (mode >> 2) & 15u32;
+    prove ret_slots <= 15u32;
+    let value = u32_low(values);
+    let has_rt_exit = (mode & 3u32) != 0u32;
+    let vzu_active = need_vzu && x86_v3(code) && (tape.flags.raw() & TAPE_FLAG_VECTOR) != 0u32;
+    if has_rt_exit && vzu_active {
+        code_bytes(code, X86_INSN_VZEROUPPER, 3); // vzeroupper before runtime restore/leave
+    }
+    if (mode & 1u32) != 0u32 {
+        let _ = native_slot(code, native_argument(code, 0), u32_low(restore), true, false);
+        let _ = native_service(code, fixups, flags, 3);
+    }
+    if (mode & 2u32) != 0u32 { let _ = native_service(code, fixups, flags, 2); }
+    let ty = (&tape.items[value]).item_type.raw();
+    if vector_type(ty) {
+        let _ = native_vector_read_rip(code, fixups, tape, value, native_vector_arg(code, 0));
+    } else if float_type(ty) {
+        let _ = x86_fp_read(code, tape, value, 0);
+    } else {
+        let ret = native_ret(code);
+        let _ = native_read_forwarded(code, tape, value, ret, if !has_rt_exit { u32_high(values) } else { 0u32 });
+    }
+    if !has_rt_exit && vzu_active && !wide_vector_type(ty) {
+        code_bytes(code, X86_INSN_VZEROUPPER, 3); // vzeroupper
+    }
+    let win_stk = ((mode & U32_LOW31_MASK) >> 6) << 4;
+    var zmeta = 0u64;
+    var zf = cfg.zeroed_flags;
+    if zf != 0u32 {
+        if (tape.flags.raw() & (TAPE_FLAG_HAS_FLOAT | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_VECTOR)) != 0u32 {
+            zf = zf & (U32_MAX ^ 1u32);
+        }
+        var keep_gp = 0u32;
+        var keep_fp = 0u32;
+        if value != 0u32 && ty != TY_UNIT {
+            if float_type(ty) || vector_type(ty) {
+                keep_fp = 1u32 << native_fp_reg(code, 0);
+            } else {
+                keep_gp = 1u32 << native_ret(code);
+            }
+        }
+        zmeta = u32_pair((keep_gp & 0xFFFFu32) | ((zf & 0xFFu32) << 16), keep_fp);
+    }
+    let ret_start = code[0];
+    let rc = native_return_ex(code, ret_slots, tape.is_debug_enabled() && (mode & U32_SIGN_BIT) == 0u32, win_stk, zmeta);
+    if zf != 0u32 { ret_start } else { rc }
+}
+
+// x86-64 multi-value return epilogue with single/elided `vzeroupper` matching `bw_x86_epilogue_fs`.
+local fn bw_x86_epilogue_multi_fs(code: Words, tape: &InstructionTape, ret_row: U32, cfg: &NativeEpilogueCfg, need_vzu: Bool) -> U32 {
+    let clen = code.length;
+    if clen < 2u32 { return 0u32; }
+    prove clen >= 2u32;
+    let fixups = cfg.fixups;
+    let flags = cfg.flags;
+    let restore = cfg.restore;
+    let mode = u32_high(restore);
+    let ret_slots = (mode >> 2) & 15u32;
+    prove ret_slots <= 15u32;
+    let has_rt_exit = (mode & 3u32) != 0u32;
+    let vzu_active = need_vzu && x86_v3(code) && (tape.flags.raw() & TAPE_FLAG_VECTOR) != 0u32;
+    if has_rt_exit && vzu_active {
+        code_bytes(code, X86_INSN_VZEROUPPER, 3);
+    }
+    if (mode & 1u32) != 0u32 {
+        let _ = native_slot(code, native_argument(code, 0), u32_low(restore), true, false);
+        let _ = native_service(code, fixups, flags, 3);
+    }
+    if (mode & 2u32) != 0u32 { let _ = native_service(code, fixups, flags, 2); }
+    let vals: Array<U32> = [];
+    let v0 = tape.unalias(NodeId::NodeId((&tape.items[ret_row]).prop_1)).raw();
+    vals.push(v0);
+    var rlink = (&tape.items[ret_row]).prop_2;
+    var vcnt = 1u32;
+    while rlink != 0u32 && vcnt < 4u32 {
+        invariant vcnt <= 4u32
+        decreases 4u32 - vcnt
+        vals.push(tape.unalias(NodeId::NodeId((&tape.items[rlink]).prop_1)).raw());
+        rlink = (&tape.items[rlink]).prop_2;
+        vcnt = vcnt + 1u32;
+    }
+    let nv = vals.length;
+    let fp_srcs: Array<U32> = [];
+    let fp_dsts: Array<U32> = [];
+    let fp_wides: Array<U32> = [];
+    let fp_mem_vals: Array<U32> = [];
+    let fp_mem_dsts: Array<U32> = [];
+    let gp_srcs: Array<U32> = [];
+    let gp_dsts: Array<U32> = [];
+    let gp_wides: Array<U32> = [];
+    let gp_mem_vals: Array<U32> = [];
+    let gp_mem_dsts: Array<U32> = [];
+    var gp_src_mask = 0u32;
+    var gp_idx = 0u32;
+    var fp_idx = 0u32;
+    var i = 0u32;
+    while i < nv {
+        invariant i <= nv
+        decreases nv - i
+        let v = vals[i];
+        let ty = (&tape.items[v]).item_type.raw();
+        if float_type(ty) {
+            let dreg = native_abi_fp_ret_reg(code, fp_idx);
+            fp_idx = fp_idx + 1u32;
+            let sreg = native_val_fp_phys(code, tape, v);
+            if sreg < 32u32 {
+                fp_srcs.push(sreg);
+                fp_dsts.push(dreg);
+                fp_wides.push(if is_wide(ty) { 1u32 } else { 0u32 });
+            } else {
+                fp_mem_vals.push(v);
+                fp_mem_dsts.push(dreg);
+                let gph = native_val_gp_phys(code, tape, v);
+                if gph < 32u32 { gp_src_mask = gp_src_mask | (1u32 << gph); }
+            }
+        } else {
+            let dreg = native_abi_gp_ret_reg(code, gp_idx);
+            gp_idx = gp_idx + 1u32;
+            let sreg = native_val_gp_phys(code, tape, v);
+            if sreg < 32u32 {
+                gp_srcs.push(sreg);
+                gp_dsts.push(dreg);
+                gp_wides.push(1u32);
+                gp_src_mask = gp_src_mask | (1u32 << sreg);
+            } else {
+                gp_mem_vals.push(v);
+                gp_mem_dsts.push(dreg);
+            }
+        }
+        i = i + 1u32;
+    }
+    native_emit_parallel_reg_moves(code, &fp_srcs, &fp_dsts, &fp_wides, true);
+    let fm_len = fp_mem_vals.length;
+    if fm_len != 0u32 {
+        let gp_sc = native_pick_gp_scratch(code, gp_src_mask);
+        var fi = 0u32;
+        while fi < fm_len {
+            invariant fi <= fm_len
+            decreases fm_len - fi
+            native_epilogue_load_fp_nonreg(code, tape, fp_mem_vals[fi], fp_mem_dsts[fi], gp_sc);
+            fi = fi + 1u32;
+        }
+    }
+    native_emit_parallel_reg_moves(code, &gp_srcs, &gp_dsts, &gp_wides, false);
+    let gm_len = gp_mem_vals.length;
+    var gi = 0u32;
+    while gi < gm_len {
+        invariant gi <= gm_len
+        decreases gm_len - gi
+        let _ = native_read(code, tape, gp_mem_vals[gi], gp_mem_dsts[gi]);
+        gi = gi + 1u32;
+    }
+    if !has_rt_exit && vzu_active {
+        code_bytes(code, X86_INSN_VZEROUPPER, 3); // vzeroupper
+    }
+    let win_stk = ((mode & U32_LOW31_MASK) >> 6) << 4;
+    var zmeta_m = 0u64;
+    var zf_m = cfg.zeroed_flags;
+    if zf_m != 0u32 {
+        if (tape.flags.raw() & (TAPE_FLAG_HAS_FLOAT | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_VECTOR)) != 0u32 {
+            zf_m = zf_m & (U32_MAX ^ 1u32);
+        }
+        var keep_gp_m = 0u32;
+        var keep_fp_m = 0u32;
+        var gki = 0u32;
+        while gki < gp_idx {
+            invariant gki <= gp_idx
+            decreases gp_idx - gki
+            keep_gp_m = keep_gp_m | (1u32 << native_abi_gp_ret_reg(code, gki));
+            gki = gki + 1u32;
+        }
+        var fki = 0u32;
+        while fki < fp_idx {
+            invariant fki <= fp_idx
+            decreases fp_idx - fki
+            keep_fp_m = keep_fp_m | (1u32 << native_abi_fp_ret_reg(code, fki));
+            fki = fki + 1u32;
+        }
+        zmeta_m = u32_pair((keep_gp_m & 0xFFFFu32) | ((zf_m & 0xFFu32) << 16), keep_fp_m);
+    }
+    let ret_start_m = code[0];
+    let rc_m = native_return_ex(code, ret_slots, tape.is_debug_enabled() && (mode & U32_SIGN_BIT) == 0u32, win_stk, zmeta_m);
+    if zf_m != 0u32 { ret_start_m } else { rc_m }
+}
+
+// Compute the earliest row index `min(first_ymm, first_back_target)` before which no
+// 256-bit YMM instruction can possibly have executed on any path from function entry.
+// Any `OP_RETURN` at `brow < ymm_safe_limit` is provably YMM-clean and elides `vzeroupper`.
+// Strictly ignores `OP_DEBUG` so `--opt=release --debug-info=full` stays `.text`-identical.
+local fn bw_compute_ymm_safe_limit(tape: &InstructionTape, tidx: Words, bw_rows: Words) -> U32 {
+    let end = tape.len();
+    if end < TAPE_FIRST_NODE { return 0u32; }
+    prove end >= TAPE_FIRST_NODE;
+    if (tape.flags.raw() & TAPE_FLAG_VECTOR) == 0u32 { return 0u32; }
+    var first_ymm = U32_MAX;
+    var first_back = if tidx.length > TIDX_FLAGS && (tidx[TIDX_FLAGS] & TIDX_FLAG_HAS_MATCH_TABLE) != 0u32 { 0u32 } else { U32_MAX };
+    var r = TAPE_FIRST_NODE;
+    while r < end {
+        invariant r >= TAPE_FIRST_NODE && r <= end
+        decreases end - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_DEBUG || op == OP_ALIAS || op == OP_TOMBSTONE || op == OP_CONST || op == OP_ARG_LINK || op == OP_EDGE_MOVE {
+            r = r + 1u32;
+            continue;
+        }
+        if op == OP_BLOCK {
+            let lb = (&tape.items[r]).prop_2;
+            if lb > r && r < first_back { first_back = r; }
+        } else if op == OP_EDGE {
+            let dst = (&tape.items[r]).prop_2;
+            if dst != 0u32 && dst <= r && dst < first_back { first_back = dst; }
+        } else if op == OP_BRANCH {
+            let by = (&tape.items[r]).prop_2;
+            let bn = (&tape.items[r]).prop_6;
+            if by != 0u32 && by <= r && by < first_back { first_back = by; }
+            if bn != 0u32 && bn <= r && bn < first_back { first_back = bn; }
+        } else if op == OP_MATCH_TABLE {
+            first_back = 0u32;
+        }
+        if op == OP_PARAM {
+            if wide_vector_type((&tape.items[r]).item_type.raw()) { first_ymm = 0u32; }
+        } else if r < first_ymm {
+            let rb = r * BW_ROW_STRIDE;
+            let rplan = if rb + BW_F_PLAN < bw_rows.length { bw_rows[rb + BW_F_PLAN] } else { BW_PLAN_NORMAL };
+            var touches = wide_vector_type((&tape.items[r]).item_type.raw()) ||
+                packed_vec_op(op) ||
+                rplan == BW_PLAN_ZERO32 ||
+                (rplan == BW_PLAN_PRE_CHUNK && op != OP_BRANCH) ||
+                op == OP_STACK_ALLOCA ||
+                op == OP_MEM_BULK;
+            if !touches && (op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RUNTIME_CALL) {
+                var al = (&tape.items[r]).prop_2;
+                var asteps = 0u32;
+                while al >= TAPE_FIRST_NODE && al < end && asteps < end {
+                    invariant asteps <= end
+                    decreases end - asteps
+                    let av = bw_unalias(tape, (&tape.items[al]).prop_1);
+                    if av >= TAPE_FIRST_NODE && av < end && wide_vector_type((&tape.items[av]).item_type.raw()) {
+                        touches = true;
+                        break;
+                    }
+                    al = (&tape.items[al]).prop_2;
+                    asteps = asteps + 1u32;
+                }
+            } else if !touches && op == OP_EDGE {
+                var mv = (&tape.items[r]).prop_3;
+                var msteps = 0u32;
+                while mv >= TAPE_FIRST_NODE && mv < end && msteps < end {
+                    invariant msteps <= end
+                    decreases end - msteps
+                    if live_move_it(tape, mv) {
+                        let msrc = bw_unalias(tape, (&tape.items[mv]).prop_1);
+                        let mdst = (&tape.items[mv]).prop_6;
+                        if (msrc >= TAPE_FIRST_NODE && msrc < end && wide_vector_type((&tape.items[msrc]).item_type.raw())) ||
+                            (mdst >= TAPE_FIRST_NODE && mdst < end && wide_vector_type((&tape.items[mdst]).item_type.raw())) {
+                            touches = true;
+                            break;
+                        }
+                    }
+                    mv = (&tape.items[mv]).prop_2;
+                    msteps = msteps + 1u32;
+                }
+            } else if !touches && op == OP_MEM_STORE {
+                let sv = bw_unalias(tape, (&tape.items[r]).prop_2);
+                if sv >= TAPE_FIRST_NODE && sv < end && wide_vector_type((&tape.items[sv]).item_type.raw()) {
+                    touches = true;
+                }
+            } else if !touches && op != OP_BLOCK && op != OP_BRANCH && op != OP_RETURN {
+                let lmask = cached_link_mask(op);
+                if (lmask & 2u32) != 0u32 {
+                    let p1 = bw_unalias(tape, (&tape.items[r]).prop_1);
+                    if p1 >= TAPE_FIRST_NODE && p1 < end && wide_vector_type((&tape.items[p1]).item_type.raw()) { touches = true; }
+                }
+                if !touches && (lmask & 4u32) != 0u32 {
+                    let p2 = bw_unalias(tape, (&tape.items[r]).prop_2);
+                    if p2 >= TAPE_FIRST_NODE && p2 < end && wide_vector_type((&tape.items[p2]).item_type.raw()) { touches = true; }
+                }
+                if !touches && (lmask & 64u32) != 0u32 {
+                    let p6 = bw_unalias(tape, (&tape.items[r]).prop_6);
+                    if p6 >= TAPE_FIRST_NODE && p6 < end && wide_vector_type((&tape.items[p6]).item_type.raw()) { touches = true; }
+                }
+            }
+            if touches { first_ymm = r; }
+        }
+        r = r + 1u32;
+    }
+    if first_ymm < first_back { first_ymm } else { first_back }
+}
+
+// Return true iff loop `[start_blk, lb]` has no calls OR has a call-free forward path
+// from `start_blk` to `lb` (e.g., search loops whose only calls are in rare match branches).
+// Ignores `OP_DEBUG` so `--opt=release --debug-info=full` alignment stays `.text`-identical.
+local fn bw_loop_has_call_free_path(tape: &InstructionTape, tidx: Words, start_blk: U32, lb: U32) -> Bool {
+    let end = tape.len();
+    if start_blk < TAPE_FIRST_NODE || lb <= start_blk || lb >= end || end >= U32_MAX { return false; }
+    let limit = lb + 1u32;
+    prove start_blk >= TAPE_FIRST_NODE && lb > start_blk && lb < end && limit <= end;
+    if !tidx_has_call_in_range_it(tidx, start_blk + 1u32, lb) { return true; }
+    if lb - start_blk > 2048u32 { return false; }
+    let reach: Array<U32> = [];
+    var live = true;
+    var r = start_blk;
+    while r < limit {
+        invariant r <= limit
+        decreases limit - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK && r > start_blk {
+            var hit = false;
+            var ki = 0u32;
+            while ki < reach.length {
+                invariant ki <= reach.length
+                decreases reach.length - ki
+                if reach[ki] == r { hit = true; break; }
+                ki = ki + 1u32;
+            }
+            if hit { live = true; }
+        }
+        if live {
+            if op == OP_CALL || op == OP_CALL_INDIRECT || op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE || op == OP_MATCH_TABLE {
+                live = false;
+            } else if op == OP_EDGE {
+                if r == lb { return true; }
+                let dst = (&tape.items[r]).prop_2;
+                if dst > r && dst <= lb && reach.length < 64u32 {
+                    var dup = false;
+                    var di = 0u32;
+                    while di < reach.length {
+                        invariant di <= reach.length
+                        decreases reach.length - di
+                        if reach[di] == dst { dup = true; break; }
+                        di = di + 1u32;
+                    }
+                    if !dup { reach.push(dst); }
+                }
+                live = false;
+            } else if op == OP_BRANCH {
+                let by = (&tape.items[r]).prop_2;
+                let bn = (&tape.items[r]).prop_6;
+                if by > r && by <= lb && reach.length < 64u32 {
+                    var dupy = false;
+                    var dy = 0u32;
+                    while dy < reach.length {
+                        invariant dy <= reach.length
+                        decreases reach.length - dy
+                        if reach[dy] == by { dupy = true; break; }
+                        dy = dy + 1u32;
+                    }
+                    if !dupy { reach.push(by); }
+                }
+                if bn > r && bn <= lb && reach.length < 64u32 {
+                    var dupn = false;
+                    var dn = 0u32;
+                    while dn < reach.length {
+                        invariant dn <= reach.length
+                        decreases reach.length - dn
+                        if reach[dn] == bn { dupn = true; break; }
+                        dn = dn + 1u32;
+                    }
+                    if !dupn { reach.push(bn); }
+                }
+                live = false;
+            }
+        }
+        r = r + 1u32;
+    }
+    false
+}
+
+// Recognize a single-entry, return-only fallthrough arm inside a loop (`if found { return val; }`)
+// so it can be sunk into the Phase-4 cold tail, keeping the hot loop body straight-line.
+local fn bw_cold_loop_return(tape: &InstructionTape, row: U32, probes: Words, incoming: Words) -> U32 {
+    let end = tape.len();
+    if row < TAPE_FIRST_NODE || row >= end { return 0u32; }
+    let yes = (&tape.items[row]).prop_2;
+    let no = (&tape.items[row]).prop_6;
+    let cold_blk = (&tape.items[row]).prop_4;
+    if yes <= row || no <= row || yes == no || yes >= end || no >= end { return 0u32; }
+    prove yes > row && no > row && yes != no && yes < end && no < end;
+    if cold_blk != yes && cold_blk != no { return 0u32; }
+    let hot_blk = if cold_blk == yes { no } else { yes };
+    if hot_blk <= cold_blk { return 0u32; }
+    prove cold_blk < hot_blk && hot_blk < end;
+    if native_next_real_it(tape, row) != cold_blk ||
+        (&tape.items[cold_blk]).kind.raw() != OP_BLOCK ||
+        (&tape.items[hot_blk]).kind.raw() != OP_BLOCK ||
+        (&tape.items[cold_blk]).prop_2 != 0u32 { return 0u32; }
+    let ret_row = native_next_real_it(tape, cold_blk);
+    if ret_row < TAPE_FIRST_NODE || ret_row >= end ||
+        (&tape.items[ret_row]).kind.raw() != OP_RETURN ||
+        (&tape.items[ret_row]).prop_2 != 0u32 { return 0u32; }
+    let rval = bw_unalias(tape, (&tape.items[ret_row]).prop_1);
+    if rval < TAPE_FIRST_NODE || rval >= end || native_forwarded_it(tape, rval) { return 0u32; }
+    var after = native_next_real_it(tape, ret_row);
+    var usteps = 0u32;
+    while after != 0u32 && after < end && (&tape.items[after]).kind.raw() == OP_UNREACHABLE && usteps < end {
+        invariant usteps <= end
+        decreases end - usteps
+        after = native_next_real_it(tape, after);
+        usteps = usteps + 1u32;
+    }
+    if after != hot_blk { return 0u32; }
+    var scan = hot_blk + 1u32;
+    var has_back = false;
+    while scan < end {
+        invariant scan <= end
+        decreases end - scan
+        let sop = (&tape.items[scan]).kind.raw();
+        if (sop == OP_EDGE && (&tape.items[scan]).prop_2 <= row) ||
+            (sop == OP_BRANCH && ((&tape.items[scan]).prop_2 <= row || (&tape.items[scan]).prop_6 <= row)) {
+            has_back = true;
+            break;
+        }
+        scan = scan + 1u32;
+    }
+    if !has_back { return 0u32; }
+    native_ensure_branch_incoming_it(tape, probes, incoming);
+    if cold_blk == tape.header_get_params_end().raw() || incoming[cold_blk] != 1u32 { return 0u32; }
+    var pchk = cold_blk + 1u32;
+    while pchk < hot_blk {
+        invariant pchk <= hot_blk
+        decreases hot_blk - pchk
+        if (incoming[pchk] & U32_SIGN_BIT) != 0u32 { return 0u32; }
+        pchk = pchk + 1u32;
+    }
+    ret_row
 }
 
 // Compute byte length emitted by x86-64 `native_return` for a non-leaf or frameless-leaf function.
@@ -6463,6 +6903,7 @@ struct BwPlanState {
     post_entry_rev: &U32;
     cur_bw_seg: &U32;
     total_len: &U32;
+    ymm_safe_limit: &U32;
     ep_restore_lo: U32;
     ep_restore_hi: U32;
     recur_fast_inline: Bool;
@@ -6477,6 +6918,7 @@ struct BwEmitState {
     pro_buf: Words;
     pro_fix: Words;
     dbg_ev: Words;
+    cold_ret_pcs: Words;
     pre_chunk_rev: Words;
     guard_exits: Words;
     self_call_patches: Words;
@@ -6940,7 +7382,7 @@ fn bw_p1_plan_block(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, rcx_
                 }
             }
             if !has_bot_al {
-                if !tidx_has_call_in_range_it(tidx, fwd_row + 1u32, lb_al) {
+                if bw_loop_has_call_free_path(tape, tidx, fwd_row, lb_al) {
                     var al_tgt = fwd_row;
                     let al_hbr = bw_ridx_hdr_guard(row_idx, fwd_row);
                     if al_hbr != 0 {
@@ -6959,7 +7401,7 @@ fn bw_p1_plan_block(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, rcx_
                 let bli_b = bbody_hit - 1;
                 let hdr_b = (&tape.items[bot_loops[bli_b + BOT_F_BACKEDGE]]).prop_2;
                 let lb_b = if hdr_b < end && (&tape.items[hdr_b]).prop_2 > fwd_row { (&tape.items[hdr_b]).prop_2 } else { bot_loops[bli_b + BOT_F_BACKEDGE] };
-                if !tidx_has_call_in_range_it(tidx, fwd_row + 1u32, lb_b) {
+                if bw_loop_has_call_free_path(tape, tidx, fwd_row, lb_b) {
                     align_targets.push(fwd_row | U32_SIGN_BIT);
                 }
             }
@@ -7738,6 +8180,24 @@ fn bw_p1_plan_branch(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, rcx
                 fwd_row = hot_blk;
                 ref_set(cur.row, fwd_row); ref_set(cur.ac, fwd_ac); ref_set(cur.seg, cur_seg);
                 return;
+            }
+        } else if (bits & (PLAN_BIT_INLINE_RECUR | PLAN_BIT_ZEROED | PLAN_BIT_PRESERVED)) == 0u32 {
+            let cold_ret = bw_cold_loop_return(tape, fwd_row, probes, branch_incoming);
+            if cold_ret != 0u32 {
+                let hot_blk = if br_flw == br_yes { br_no } else { br_yes };
+                if !(fwd_ac < actions.length && actions[fwd_ac] < hot_blk) {
+                    cold_exits.push(br_flw);
+                    cold_exits.push(cold_ret);
+                    bw_rows[rb + BW_F_PLAN] = BW_PLAN_BRANCH_COLD;
+                    bw_rows[rb + BW_F_AUX] = cold_ret;
+                    bw_rows[rb + BW_F_AUX2] = hot_blk;
+                    native_bw_mark_range_escape(tape, fwd_row, hot_blk, bw_rows);
+                    native_bw_mark_val_escapes(tape, (&tape.items[cold_ret]).prop_1, bw_rows);
+                    cur_seg = cur_seg + 1;
+                    fwd_row = hot_blk;
+                    ref_set(cur.row, fwd_row); ref_set(cur.ac, fwd_ac); ref_set(cur.seg, cur_seg);
+                    return;
+                }
             }
         }
     }
@@ -11548,6 +12008,9 @@ fn bw_phase1_compute_forwarding(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPla
     }
     if has_vectors && is_v3 && !preserved {
         bw_skip_remat_const_splats(tape, bw_rows, homes, bw_uses);
+    }
+    if is_v3 && !preserved && (tape.flags.raw() & TAPE_FLAG_VECTOR) != 0u32 {
+        ref_set(pstate.ymm_safe_limit, bw_compute_ymm_safe_limit(tape, tidx, bw_rows));
     }
     // Compute per-segment available volatile GP register pools (fast-skip full tape scan when no static VGP regs).
     let base_gp_pool = BW_SAFE_VOLATILE_MASK & (U32_MAX ^ global_mask);
@@ -15907,6 +16370,10 @@ fn bw_phase2_emit_row(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, es
         bw_p2_emit_bot_back(ctx, pstate, estate, bw_st, brow);
     } else if rplan == BW_PLAN_BRANCH_COLD {
         bw_flush_all(bcode, ins, bw_st, bw_spilled);
+        let cold_aux_c = bw_rows[rb + BW_F_AUX];
+        if cold_aux_c >= TAPE_FIRST_NODE && cold_aux_c < tape.len() && (&tape.items[cold_aux_c]).kind.raw() == OP_RETURN {
+            native_bw_mark_val_spilled(bcode, tape, bw_spilled, (&tape.items[cold_aux_c]).prop_1);
+        }
         let yes_c = (&tape.items[brow]).prop_2;
         let no_c = (&tape.items[brow]).prop_6;
         let pred_c = bw_unalias(tape, (&tape.items[brow]).prop_1);
@@ -16195,12 +16662,13 @@ fn bw_phase2_emit_row(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, es
             let inl_r = (plan[NPLAN_BITS] & PLAN_BIT_INLINE_RECUR) != 0;
             let is_multi_ret = (&tape.items[brow]).prop_2 != 0;
             let is_zeroed_r = (plan[NPLAN_BITS] & PLAN_BIT_ZEROED) != 0u32;
+            let need_vzu_r = brow >= ref_get(pstate.ymm_safe_limit);
             let ep_res_r = if is_multi_ret || is_zeroed_r {
                 BwEpilogueResult::{ fallback: true; ret_rev: 0u32 }
             } else {
                 let ec_l14330 = BwEmitCtx::{ bcode: bcode; ins: ins; spilled: bw_spilled; tape: tape };
                 bw_emit_epilogue(&ec_l14330, bw_st, BwEpilogueMeta::{
-                    val_row: (&tape.items[brow]).prop_1; keep: bw_rows[rb + BW_F_KEEP]; restore_hi: ep_hi_r; inline_recur: inl_r
+                    val_row: (&tape.items[brow]).prop_1; keep: bw_rows[rb + BW_F_KEEP]; restore_hi: ep_hi_r; inline_recur: inl_r; need_vzu: need_vzu_r
                 })
             };
             var ret_rev_r = ep_res_r.ret_rev;
@@ -16225,9 +16693,9 @@ fn bw_phase2_emit_row(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, es
                 let zf_r = native_zeroed_ep_flags(plan[NPLAN_BITS], ctx.module);
                 let ep_cfg_r = NativeEpilogueCfg::{ fixups: estate.ins_fix; flags: u32_pair(fl_lo_r, fl_hi_r); restore: ep_nodbg_r; fs_base: U32_MAX; zeroed_flags: zf_r };
                 let ep_ret_r = if is_multi_ret {
-                    native_epilogue_multi_fs(ins, tape, brow, &ep_cfg_r)
+                    bw_x86_epilogue_multi_fs(ins, tape, brow, &ep_cfg_r, need_vzu_r)
                 } else {
-                    native_epilogue_fs(ins, tape, u32_pair((&tape.items[brow]).prop_1, 0), &ep_cfg_r)
+                    bw_x86_epilogue_fs(ins, tape, u32_pair((&tape.items[brow]).prop_1, 0), &ep_cfg_r, need_vzu_r)
                 };
                 let rlen_r = if native_register_leaf(ins) { 1u32 } else { bw_x86_return_len(ins, ep_hi_r) };
                 let ret_off_r = if zf_r != 0u32 { ep_ret_r } else if ins[0] >= rlen_r { ins[0] - rlen_r } else { 0u32 };
@@ -16572,12 +17040,13 @@ fn bw_phase2_emit_body(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, e
     // 2a. Emit function epilogue (or unreachable ud2) FIRST into `bcode`.
     if result != 0 {
         let is_zeroed_e = (plan[NPLAN_BITS] & PLAN_BIT_ZEROED) != 0u32;
+        let need_vzu_e = end >= ref_get(pstate.ymm_safe_limit);
         let ep_res_e = if is_zeroed_e {
             BwEpilogueResult::{ fallback: true; ret_rev: 0u32 }
         } else {
             let ec_l14677 = BwEmitCtx::{ bcode: bcode; ins: ins; spilled: bw_spilled; tape: tape };
             bw_emit_epilogue(&ec_l14677, bw_st, BwEpilogueMeta::{
-                val_row: result; keep: epilogue_keep; restore_hi: u32_high(epilogue_restore); inline_recur: inline_recur
+                val_row: result; keep: epilogue_keep; restore_hi: u32_high(epilogue_restore); inline_recur: inline_recur; need_vzu: need_vzu_e
             })
         };
         var ret_rev_e = ep_res_e.ret_rev;
@@ -16593,7 +17062,7 @@ fn bw_phase2_emit_body(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, e
             let ep_nodbg = u32_pair(u32_low(epilogue_restore), u32_high(epilogue_restore) | U32_SIGN_BIT);
             let zf_e = native_zeroed_ep_flags(plan[NPLAN_BITS], ctx.module);
             let ep_cfg_e = NativeEpilogueCfg::{ fixups: ins_fix; flags: flags; restore: ep_nodbg; fs_base: U32_MAX; zeroed_flags: zf_e };
-            let ep_ret_e = native_epilogue_fs(ins, tape, u32_pair(result, 0), &ep_cfg_e);
+            let ep_ret_e = bw_x86_epilogue_fs(ins, tape, u32_pair(result, 0), &ep_cfg_e, need_vzu_e);
             let rlen_e = if native_register_leaf(ins) { 1u32 } else { bw_x86_return_len(ins, u32_high(epilogue_restore)) };
             let ret_off_e = if zf_e != 0u32 { ep_ret_e } else if ins[0] >= rlen_e { ins[0] - rlen_e } else { 0u32 };
             if zf_e != 0u32 && ins[0] >= ep_ret_e {
@@ -17479,10 +17948,21 @@ fn bw_phase4_emit_cold_sections(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPla
             k2_head[ce_ri] = 0;
         }
         let f0_ce = fixups.length;
-        let saved_cflw = (&tape.items[cedge]).prop_4;
-        (&tape.items[cedge]).prop_4 = 0u32;
-        let _ = native_edge(code, tape, cedge, fixups);
-        (&tape.items[cedge]).prop_4 = saved_cflw;
+        if (&tape.items[cedge]).kind.raw() == OP_RETURN {
+            let ep_nodbg_ce = u32_pair(pstate.ep_restore_lo, pstate.ep_restore_hi | U32_SIGN_BIT);
+            let ep_cfg_ce = NativeEpilogueCfg::{ fixups: fixups; flags: flags; restore: ep_nodbg_ce; fs_base: U32_MAX; zeroed_flags: 0u32 };
+            let _ = bw_x86_epilogue_fs(code, tape, u32_pair((&tape.items[cedge]).prop_1, 0u32), &ep_cfg_ce, cedge >= ref_get(pstate.ymm_safe_limit));
+            if (bits & PLAN_BIT_DEBUGGING) != 0 {
+                let rlen_ce = if native_register_leaf(code) { 1u32 } else { bw_x86_return_len(code, pstate.ep_restore_hi) };
+                let ret_pc_ce = if code[0] >= rlen_ce { code[0] - rlen_ce } else { 0u32 };
+                estate.cold_ret_pcs.push(ret_pc_ce);
+            }
+        } else {
+            let saved_cflw = (&tape.items[cedge]).prop_4;
+            (&tape.items[cedge]).prop_4 = 0u32;
+            let _ = native_edge(code, tape, cedge, fixups);
+            (&tape.items[cedge]).prop_4 = saved_cflw;
+        }
         var fi_ce2 = f0_ce;
         while fi_ce2 < fixups.length {
             if fixups[fi_ce2] == FIXUP_KIND_JUMP {
@@ -17509,7 +17989,7 @@ fn bw_phase4_emit_cold_sections(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPla
     }
     x86_emit_const64_pool(code, fixups);
     if is_v3 && !decl_has_extra_flag(module, function, DECL_EXTRA_COLD) {
-        let pad_mask = if code[0] <= 32u32 { 7u32 } else { 15u32 };
+        let pad_mask = 15u32;
         while (code[0] & pad_mask) != 0u32 { code_bytes(code, X86_OP_INT3, 1); }
     }
     native_report_spills(code, module, function, native_checks);
@@ -17545,6 +18025,18 @@ fn bw_phase4_replay_debug(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState
         ctx.module, estate.dbg_ev,
         &rmeta
     );
+    let cold_rets = estate.cold_ret_pcs;
+    let n_cold_rets = cold_rets.length;
+    if n_cold_rets != 0u32 {
+        let ret_pack_c = (NATIVE_BW_RET_CFI_BP_FRAME & 15u32) | ((dbg_flags & (NATIVE_BW_DBG_FLAG_VLEAF | NATIVE_BW_DBG_FLAG_WIN_ABI)) << 4);
+        var cri_d = 0u32;
+        while cri_d < n_cold_rets {
+            invariant cri_d <= n_cold_rets
+            decreases n_cold_rets - cri_d
+            native_bw_replay_debug_return(ctx.code, cold_rets[cri_d], rmeta.saved_count, rmeta.win_stack, ret_pack_c, 0u32);
+            cri_d = cri_d + 1u32;
+        }
+    }
 }
 
 // Optimized four-phase forward+backward x86-64 function emitter (extracted from encode_native).
@@ -17614,9 +18106,9 @@ fn x86_emit_backward_function(ctx: &NativeEmitCtx, plan: Words) -> U32 {
     let licm_spans_buf: Array<U32> = [];
     let row_idx_buf: Array<U32> = [];
     // Pack reg_home(0..15), reg_wide(16..31), reg_want(32..47), reg_weight(48..63),
-    // st_cells(64..81), and meta_buf(82..90) into one flat scratch buffer.
+    // st_cells(64..81), and meta_buf(82..91) into one flat scratch buffer.
     let bw_regs_buf: Array<U32> = [];
-    append_zero_words(&bw_regs_buf, 91u32);
+    append_zero_words(&bw_regs_buf, 92u32);
     bw_regs_buf[73] = U32_MAX; // cpool_pos
     bw_regs_buf[82] = 1u32;    // cur_seg
     bw_regs_buf[84] = if has_vgp_regs { 1u32 } else { 0u32 }; // has_vgp_regs
@@ -17646,6 +18138,7 @@ fn x86_emit_backward_function(ctx: &NativeEmitCtx, plan: Words) -> U32 {
         post_entry_rev: &bw_regs_buf[88];
         cur_bw_seg: &bw_regs_buf[89];
         total_len: &bw_regs_buf[90];
+        ymm_safe_limit: &bw_regs_buf[91];
         ep_restore_lo: u32_low(epilogue_restore);
         ep_restore_hi: u32_high(epilogue_restore);
         recur_fast_inline: recur_fast_inline
@@ -17683,6 +18176,7 @@ fn x86_emit_backward_function(ctx: &NativeEmitCtx, plan: Words) -> U32 {
     let pro_buf: Array<U32> = [0u32, init_code_flags & (U32_MAX ^ 128u32)];
     let pro_fix_buf: Array<U32> = [];
     let dbg_ev_buf: Array<U32> = [];
+    let cold_ret_pcs_buf: Array<U32> = [];
     let pre_chunk_rev_buf: Array<U32> = [];
     let guard_exits_buf: Array<U32> = [];
     let self_call_patches_buf: Array<U32> = [];
@@ -17696,6 +18190,7 @@ fn x86_emit_backward_function(ctx: &NativeEmitCtx, plan: Words) -> U32 {
         ins: &ins_buf; aux_ins: &aux_ins_buf;
         ins_fix: &ins_fix_buf;
         pro_buf: &pro_buf; pro_fix: &pro_fix_buf; dbg_ev: &dbg_ev_buf;
+        cold_ret_pcs: &cold_ret_pcs_buf;
         pre_chunk_rev: &pre_chunk_rev_buf; guard_exits: &guard_exits_buf;
         self_call_patches: &self_call_patches_buf; clobber_calls: &clobber_calls_buf;
         entry_fwds: &entry_fwds_buf;
