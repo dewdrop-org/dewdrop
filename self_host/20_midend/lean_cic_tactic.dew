@@ -294,8 +294,91 @@ local fn lce_tac_find_step_end(step_start: U32, sc_start: U32, limit: U32, mode:
     u32_pair(step_end, prev_e)
 }
 
+const LCE_ERR_NO_GOALS: U32 = 30u32
+
+// Check whether a single non-parenthesized tactic step `[ts, te)` is valid with 0 goals remaining.
+// Upstream Lean 4 accepts `done`, `skip`, `try <tac>`, `repeat <tac>`, and `all_goals <tac>`.
+// Rejects leading bullets (`·`) and multi-statement spans (e.g. a capped tail `try rfl; rfl`).
+local fn lce_tac_atom_ok_zero_goals(ts: U32, te: U32) -> Bool {
+    prove LTAC_TRY != LTAC_RFL
+    let t0 = lean_scan(ts, te);
+    if lean_tok_is_empty(t0) { return true; }
+    if lce_tac_is_bullet(t0) { return false; }
+    let t0e = u32_high(t0);
+    let rest_empty = lean_tok_is_empty(lean_scan(t0e, te));
+    if (feature_word(t0, "done") || feature_word(t0, "skip")) && rest_empty {
+        return true;
+    }
+    let tid = lean_tactic_kw_id(t0);
+    if (tid == LTAC_TRY || tid == LTAC_REPEAT || tid == LTAC_ALL_GOALS) && !rest_empty {
+        let se_pair = lce_tac_find_step_end(u32_low(t0), t0e, te, 0u32);
+        let step_e = u32_low(se_pair);
+        return step_e <= te && lean_tok_is_empty(lean_scan(step_e, te));
+    }
+    false
+}
+
+// Check whether a tactic step `[ts, te)` (including parenthesized `( t1; t2; ... )`) is valid with 0 goals.
+local fn lce_tac_step_ok_zero_goals(ts: U32, te: U32) -> Bool {
+    let t0 = lean_scan(ts, te);
+    if lean_tok_is_empty(t0) { return true; }
+    if lce_tac_atom_ok_zero_goals(ts, te) { return true; }
+    if lean_op_id(t0) == LOP_LPAREN {
+        let pcl = lean_skip_balanced(t0, te, 40u32, 41u32);
+        if pcl > u32_high(t0) && pcl <= te && lean_tok_is_empty(lean_scan(pcl, te)) {
+            let ps: Array<U32> = [];
+            let pe: Array<U32> = [];
+            let pn = lce_tac_split_steps(u32_high(t0), pcl - 1u32, &ps, &pe);
+            if pn == 0u32 || pn > 1024u32 { return false; }
+            var pi = 0u32;
+            while pi < pn && pi < ps.length && pi < pe.length {
+                invariant pi <= pn
+                decreases pn - pi
+                if !lce_tac_atom_ok_zero_goals(ps[pi], pe[pi]) { return false; }
+                pi = pi + 1u32;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// Verify that no invalid trailing tactics remain in `[next_idx, nsteps)` once all goals close.
+// Allows `done`, `skip`, `try <tac>`, `repeat <tac>`, `all_goals <tac>`, and parenthesized sequences of them.
+// Always fails closed if `lce_tac_split_steps` hit its 1,024-step cap (`nsteps > 1024`).
+local fn lce_tac_check_trailing(
+    el: CicElab,
+    next_idx: U32,
+    nsteps: U32,
+    steps_s: Words,
+    steps_e: Words
+) -> Bool {
+    if nsteps > 1024u32 {
+        let cap_i = if 1024u32 < steps_s.length && 1024u32 < steps_e.length { 1024u32 } else { 0u32 };
+        if cap_i < steps_s.length && cap_i < steps_e.length {
+            lce_set_err(el, LCE_ERR_NO_GOALS, steps_s[cap_i], steps_e[cap_i]);
+        }
+        return false;
+    }
+    if next_idx >= nsteps { return true; }
+    var k = next_idx;
+    while k < nsteps && k < steps_s.length && k < steps_e.length {
+        invariant k <= nsteps
+        decreases nsteps - k
+        let ts = steps_s[k];
+        let te = steps_e[k];
+        if !lce_tac_step_ok_zero_goals(ts, te) {
+            lce_set_err(el, LCE_ERR_NO_GOALS, ts, te);
+            return false;
+        }
+        k = k + 1u32;
+    }
+    true
+}
+
 // Split a `by ...` script `[start, limit)` into sequential tactic steps in `out_s` / `out_e`.
-// Splits on `;` and top-level newlines, stripping leading `·` bullets, and keeping `conv => ...` / `calc ...` / `match ...` intact.
+// Splits on `;` and top-level newlines, keeping leading `·` bullets attached to their step (so trailing
+// bullets fail closed when 0 goals remain) and keeping `conv => ...` / `calc ...` / `match ...` intact.
 local fn lce_tac_split_steps(start: U32, limit: U32, out_s: Words, out_e: Words) -> U32 {
     var cur = if start <= limit { start } else { limit };
     let first_t = lean_scan(cur, limit);
@@ -307,27 +390,68 @@ local fn lce_tac_split_steps(start: U32, limit: U32, out_s: Words, out_e: Words)
     while cur < limit {
         invariant cur <= limit
         decreases limit - cur
-        if count >= 64u32 { break; }
         let t0 = lean_scan(cur, limit);
         if lean_tok_is_empty(t0) { break; }
         var next_c = cur;
-        if lean_op_id(t0) == LOP_SEMI || lce_tac_is_bullet(t0) {
+        if lean_op_id(t0) == LOP_SEMI {
             next_c = u32_high(t0);
         } else {
-            let step_start = u32_low(t0);
-            let mode = if feature_word(t0, "conv") { 1u32 }
-                else if lean_tactic_kw_id(t0) == LTAC_CALC || lean_keyword_id(t0) == LKW_CALC { 2u32 }
-                else if lean_keyword_id(t0) == LKW_MATCH { 3u32 }
-                else { 0u32 };
-            let se_pair = lce_tac_find_step_end(step_start, u32_high(t0), limit, mode);
-            let step_end = u32_low(se_pair);
-            let prev_e = u32_high(se_pair);
-            if step_start < step_end {
-                out_s.push(step_start);
-                out_e.push(step_end);
+            if count >= 1024u32 {
+                // Never silently drop remaining tactic steps past the cap: record a 1025th sentinel span
+                // so `lce_tac_check_trailing` fails closed instead of ignoring truncated steps.
+                out_s.push(u32_low(t0));
+                out_e.push(limit);
                 count = count + 1u32;
+                break;
             }
-            next_c = if prev_e > cur { prev_e } else { step_end };
+            let step_start = u32_low(t0);
+            if lce_tac_is_bullet(t0) {
+                let b_after = lean_scan(u32_high(t0), limit);
+                if lean_tok_is_empty(b_after) || lean_op_id(b_after) == LOP_SEMI || lce_tac_is_bullet(b_after) {
+                    out_s.push(step_start);
+                    out_e.push(u32_high(t0));
+                    count = count + 1u32;
+                    next_c = u32_high(t0);
+                } else {
+                    let b_mode = if feature_word(b_after, "conv") { 1u32 }
+                        else if lean_tactic_kw_id(b_after) == LTAC_CALC || lean_keyword_id(b_after) == LKW_CALC { 2u32 }
+                        else if lean_keyword_id(b_after) == LKW_MATCH { 3u32 }
+                        else { 0u32 };
+                    let b_sc0 = if lean_op_id(b_after) == LOP_LBRACE || lean_op_id(b_after) == LOP_LPAREN {
+                        lce_skip_delim(b_after, limit)
+                    } else {
+                        u32_high(b_after)
+                    };
+                    let b_pair = lce_tac_find_step_end(u32_low(b_after), b_sc0, limit, b_mode);
+                    let b_end = u32_low(b_pair);
+                    let b_prev = u32_high(b_pair);
+                    if step_start < b_end {
+                        out_s.push(step_start);
+                        out_e.push(b_end);
+                        count = count + 1u32;
+                    }
+                    next_c = if b_prev > cur { b_prev } else { b_end };
+                }
+            } else {
+                let mode = if feature_word(t0, "conv") { 1u32 }
+                    else if lean_tactic_kw_id(t0) == LTAC_CALC || lean_keyword_id(t0) == LKW_CALC { 2u32 }
+                    else if lean_keyword_id(t0) == LKW_MATCH { 3u32 }
+                    else { 0u32 };
+                let sc0 = if lean_op_id(t0) == LOP_LBRACE || lean_op_id(t0) == LOP_LPAREN {
+                    lce_skip_delim(t0, limit)
+                } else {
+                    u32_high(t0)
+                };
+                let se_pair = lce_tac_find_step_end(step_start, sc0, limit, mode);
+                let step_end = u32_low(se_pair);
+                let prev_e = u32_high(se_pair);
+                if step_start < step_end {
+                    out_s.push(step_start);
+                    out_e.push(step_end);
+                    count = count + 1u32;
+                }
+                next_c = if prev_e > cur { prev_e } else { step_end };
+            }
         }
         if next_c <= cur || next_c > limit { break; }
         cur = next_c;
@@ -4373,7 +4497,10 @@ local fn lce_tac_rw_next_is_same_rfl(steps_s: Words, steps_e: Words, idx: U32) -
     let ns_r = steps_s[idx + 1u32];
     let ne_r = steps_e[idx + 1u32];
     let nt_r = lean_scan(ns_r, ne_r);
-    if lean_tactic_kw_id(nt_r) != LTAC_RFL || !lean_tok_is_empty(lean_scan(u32_high(nt_r), ne_r)) {
+    let ntid = lean_tactic_kw_id(nt_r);
+    let is_same_closer = ntid == LTAC_RFL || ntid == LTAC_RING || ntid == LTAC_OMEGA ||
+        ntid == LTAC_LINARITH || ntid == LTAC_SIMP;
+    if !is_same_closer || !lean_tok_is_empty(lean_scan(u32_high(nt_r), ne_r)) {
         return false;
     }
     var bc_r = steps_e[idx];
@@ -5616,9 +5743,16 @@ local recursive fn lce_tac_solve_rec(
     let nsteps = if steps_s.length < steps_e.length { steps_s.length } else { steps_e.length };
     if goal_ty == 0u32 || idx >= nsteps || lce_has_err(el) { return 0u64; }
 
-    let ss = steps_s[idx];
+    var ss = steps_s[idx];
     let se = steps_e[idx];
     if ss >= se { return 0u64; }
+    // Strip a leading `·` focus bullet only when solving an active goal (trailing bullets are
+    // preserved in `steps_s`/`steps_e` so `lce_tac_check_trailing` fails closed when 0 goals remain).
+    let lead_bt = lean_scan(ss, se);
+    if lce_tac_is_bullet(lead_bt) {
+        ss = lean_skip_ws(u32_high(lead_bt), se);
+        if ss >= se { return 0u64; }
+    }
 
     // 0a. Isolate `<;>` RHS copies: when `steps_s[idx..idx+1]` are identical spans from `lce_tac_fill_seq_rhs`,
     //     run `[ss, se)` inside a 1-element slice so non-closing RHS tactics (`cases d`, `cases b <;> cases c`, etc.)
@@ -5649,16 +5783,25 @@ local recursive fn lce_tac_solve_rec(
     let t0 = lean_scan(ss, se);
     if lean_tok_is_empty(t0) { return 0u64; }
 
-    // 0b. Braced focused tactic block `{ tac1; tac2; ... }`
-    if lean_op_id(t0) == LOP_LBRACE {
-        let bcl = lean_skip_balanced(t0, se, 123u32, 125u32);
+    // 0b. Braced focused tactic block `{ tac1; tac2; ... }` or parenthesized `( tac1; tac2; ... )`
+    if lean_op_id(t0) == LOP_LBRACE || lean_op_id(t0) == LOP_LPAREN {
+        let is_par = lean_op_id(t0) == LOP_LPAREN;
+        let bcl = lean_skip_balanced(
+            t0,
+            se,
+            if is_par { 40u32 } else { 123u32 },
+            if is_par { 41u32 } else { 125u32 }
+        );
         if bcl > u32_high(t0) && bcl <= se && lean_tok_is_empty(lean_scan(bcl, se)) {
             let bs_s: Array<U32> = [];
             let bs_e: Array<U32> = [];
             let bn = lce_tac_split_steps(u32_high(t0), bcl - 1u32, &bs_s, &bs_e);
             if bn > 0u32 {
                 let br = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &bs_s, &bs_e, fuel - 1u32);
-                if br != 0u64 { return u32_pair(u32_low(br), idx + 1u32); }
+                if br != 0u64 {
+                    if !lce_tac_check_trailing(el, u32_high(br), bn, &bs_s, &bs_e) { return 0u64; }
+                    return u32_pair(u32_low(br), idx + 1u32);
+                }
             }
         }
         return 0u64;
@@ -5726,7 +5869,10 @@ local recursive fn lce_tac_solve_rec(
                                 el.state[LCE_ST_D_PS] = pat_s_m;
                                 el.state[LCE_ST_D_PE] = arr_p;
                                 let dr = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, LCE_TAC_DESTRUCT_FLAG), &ms_s, &ms_e, fuel - 1u32);
-                                if dr != 0u64 { return u32_pair(u32_low(dr), idx + 1u32); }
+                                if dr != 0u64 {
+                                    if !lce_tac_check_trailing(el, u32_high(dr), mn_s, &ms_s, &ms_e) { return 0u64; }
+                                    return u32_pair(u32_low(dr), idx + 1u32);
+                                }
                             }
                         }
                     }
@@ -5743,6 +5889,11 @@ local recursive fn lce_tac_solve_rec(
     }
     let tid = u32_low(head_cls);
     let te = u32_high(head_cls);
+
+    // 0d. `skip` is a no-op tactic that leaves the active goal unchanged and advances.
+    if feature_word(t0, "skip") && lean_tok_is_empty(lean_scan(te, se)) {
+        return lce_tac_solve_rec(arena, el, u32_pair(goal_ty, idx + 1u32), steps_s, steps_e, fuel - 1u32);
+    }
 
     // 1. `try <tac>` / `all_goals <tac>` / `repeat <tac>`
     if tid == LTAC_TRY || tid == LTAC_ALL_GOALS || tid == LTAC_REPEAT {
@@ -5881,13 +6032,15 @@ local recursive fn lce_tac_solve_rec(
                                         let as_m: Array<U32> = [];
                                         let ae_m: Array<U32> = [];
                                         var res_m = 0u32;
-                                        if lce_tac_split_steps(rhs_s_t[0u32], rhs_e_t[0u32], &as_m, &ae_m) > 0u32 {
+                                        let an_m = lce_tac_split_steps(rhs_s_t[0u32], rhs_e_t[0u32], &as_m, &ae_m);
+                                        if an_m > 0u32 {
                                             let ar_m = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &as_m, &ae_m, fuel - 1u32);
-                                            if ar_m != 0u64 {
+                                            if ar_m != 0u64 && lce_tac_check_trailing(el, u32_high(ar_m), an_m, &as_m, &ae_m) {
                                                 res_m = lce_mk_pair_elim(arena, el.lctx, scrut_t, sc_ty_t, &pinfo_m, u32_low(ar_m));
                                             }
                                         }
                                         lce_pop_locals(el, 2u32);
+                                        if lce_has_err(el) { return 0u64; }
                                         if res_m != 0u32 { return u32_pair(res_m, idx + 1u32); }
                                     }
                                 } else if lean_op_id(pt_m0) == LOP_LPAREN && m_ind_t == LCE_IND_PROD {
@@ -5907,13 +6060,15 @@ local recursive fn lce_tac_solve_rec(
                                             let as_tp: Array<U32> = [];
                                             let ae_tp: Array<U32> = [];
                                             var res_tp = 0u32;
-                                            if lce_tac_split_steps(rhs_s_t[0u32], rhs_e_t[0u32], &as_tp, &ae_tp) > 0u32 {
+                                            let an_tp = lce_tac_split_steps(rhs_s_t[0u32], rhs_e_t[0u32], &as_tp, &ae_tp);
+                                            if an_tp > 0u32 {
                                                 let ar_tp = lce_tac_solve_rec(arena, el, u32_pair(sub_g_tp, 0u32), &as_tp, &ae_tp, fuel - 1u32);
-                                                if ar_tp != 0u64 {
+                                                if ar_tp != 0u64 && lce_tac_check_trailing(el, u32_high(ar_tp), an_tp, &as_tp, &ae_tp) {
                                                     res_tp = lce_tac_wrap_tuple_layers(arena, el.lctx, &layers_tp, n_lay_tp, u32_low(ar_tp));
                                                 }
                                             }
                                             lce_pop_locals(el, n_lay_tp * 2u32);
+                                            if lce_has_err(el) { return 0u64; }
                                             if res_tp != 0u32 { return u32_pair(res_tp, idx + 1u32); }
                                         }
                                     }
@@ -5941,9 +6096,10 @@ local recursive fn lce_tac_solve_rec(
                                         reset_words(&as_ot, 0u32);
                                         reset_words(&ae_ot, 0u32);
                                         var pf_ot = 0u32;
-                                        if lce_tac_split_steps(rhs_s_t[oit], rhs_e_t[oit], &as_ot, &ae_ot) > 0u32 {
+                                        let an_ot = lce_tac_split_steps(rhs_s_t[oit], rhs_e_t[oit], &as_ot, &ae_ot);
+                                        if an_ot > 0u32 {
                                             let ar_ot = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &as_ot, &ae_ot, fuel - 1u32);
-                                            if ar_ot != 0u64 { pf_ot = u32_low(ar_ot); }
+                                            if ar_ot != 0u64 && lce_tac_check_trailing(el, u32_high(ar_ot), an_ot, &as_ot, &ae_ot) { pf_ot = u32_low(ar_ot); }
                                         }
                                         lce_pop_locals(el, 1u32);
                                         if pf_ot == 0u32 {
@@ -6020,9 +6176,10 @@ local recursive fn lce_tac_solve_rec(
                                         var arm_pf_t = 0u32;
                                         let as_t: Array<U32> = [];
                                         let ae_t: Array<U32> = [];
-                                        if lce_tac_split_steps(rhs_s_t[a_idx_t], rhs_e_t[a_idx_t], &as_t, &ae_t) > 0u32 {
+                                        let an_t = lce_tac_split_steps(rhs_s_t[a_idx_t], rhs_e_t[a_idx_t], &as_t, &ae_t);
+                                        if an_t > 0u32 {
                                             let ar_t = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &as_t, &ae_t, fuel - 1u32);
-                                            if ar_t != 0u64 { arm_pf_t = u32_low(ar_t); }
+                                            if ar_t != 0u64 && lce_tac_check_trailing(el, u32_high(ar_t), an_t, &as_t, &ae_t) { arm_pf_t = u32_low(ar_t); }
                                         }
                                         let mlam_t = lce_match_finish_arm(arena, el, arm_pf_t, cc_t, &mbind_t);
                                         if mlam_t == 0u32 { mt_ok = false; break; }
@@ -6721,7 +6878,7 @@ local recursive fn lce_tac_solve_rec(
                         let hn = lce_tac_split_steps(u32_high(rt0), se, &h_s, &h_e);
                         if hn > 0u32 {
                             let hr = lce_tac_solve_rec(arena, el, u32_pair(pty, 0u32), &h_s, &h_e, fuel - 1u32);
-                            if hr != 0u64 { hp = u32_low(hr); }
+                            if hr != 0u64 && lce_tac_check_trailing(el, u32_high(hr), hn, &h_s, &h_e) { hp = u32_low(hr); }
                         }
                     } else {
                         hp = lce_elab_expr(arena, el, rhs_s, se, pty);
@@ -6806,10 +6963,12 @@ local recursive fn lce_tac_solve_rec(
                                 let ah_q = u32_low(prep_q);
                                 let arm_g_q = u32_high(prep_q);
                                 reset_words(&sub_sq, 0u32); reset_words(&sub_eq, 0u32);
-                                if ah_q * 5u32 + 4u32 < q_arms.length &&
-                                    lce_tac_split_steps(q_arms[ah_q * 5u32 + 3u32], q_arms[ah_q * 5u32 + 4u32], &sub_sq, &sub_eq) > 0u32 {
-                                    let sr_q = lce_tac_solve_rec(arena, el, u32_pair(arm_g_q, 0u32), &sub_sq, &sub_eq, fuel - 1u32);
-                                    if sr_q != 0u64 { arm_pf_q = u32_low(sr_q); }
+                                if ah_q * 5u32 + 4u32 < q_arms.length {
+                                    let sn_q = lce_tac_split_steps(q_arms[ah_q * 5u32 + 3u32], q_arms[ah_q * 5u32 + 4u32], &sub_sq, &sub_eq);
+                                    if sn_q > 0u32 {
+                                        let sr_q = lce_tac_solve_rec(arena, el, u32_pair(arm_g_q, 0u32), &sub_sq, &sub_eq, fuel - 1u32);
+                                        if sr_q != 0u64 && lce_tac_check_trailing(el, u32_high(sr_q), sn_q, &sub_sq, &sub_eq) { arm_pf_q = u32_low(sr_q); }
+                                    }
                                 }
                             } else {
                                 q_ok = false;
@@ -6954,9 +7113,10 @@ local recursive fn lce_tac_solve_rec(
                 if f1_o != 0u32 {
                     let s1_o: Array<U32> = [];
                     let e1_o: Array<U32> = [];
-                    if lce_tac_split_steps(or_arms[a0_o * 5u32 + 3u32], or_arms[a0_o * 5u32 + 4u32], &s1_o, &e1_o) > 0u32 {
+                    let sn1_o = lce_tac_split_steps(or_arms[a0_o * 5u32 + 3u32], or_arms[a0_o * 5u32 + 4u32], &s1_o, &e1_o);
+                    if sn1_o > 0u32 {
                         let r1_o = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &s1_o, &e1_o, fuel - 1u32);
-                        if r1_o != 0u64 { pf1_o = u32_low(r1_o); }
+                        if r1_o != 0u64 && lce_tac_check_trailing(el, u32_high(r1_o), sn1_o, &s1_o, &e1_o) { pf1_o = u32_low(r1_o); }
                     }
                     lce_pop_locals(el, 1u32);
                 }
@@ -6969,9 +7129,10 @@ local recursive fn lce_tac_solve_rec(
                 if f2_o != 0u32 {
                     let s2_o: Array<U32> = [];
                     let e2_o: Array<U32> = [];
-                    if lce_tac_split_steps(or_arms[a1_o * 5u32 + 3u32], or_arms[a1_o * 5u32 + 4u32], &s2_o, &e2_o) > 0u32 {
+                    let sn2_o = lce_tac_split_steps(or_arms[a1_o * 5u32 + 3u32], or_arms[a1_o * 5u32 + 4u32], &s2_o, &e2_o);
+                    if sn2_o > 0u32 {
                         let r2_o = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &s2_o, &e2_o, fuel - 1u32);
-                        if r2_o != 0u64 { pf2_o = u32_low(r2_o); }
+                        if r2_o != 0u64 && lce_tac_check_trailing(el, u32_high(r2_o), sn2_o, &s2_o, &e2_o) { pf2_o = u32_low(r2_o); }
                     }
                     lce_pop_locals(el, 1u32);
                 }
@@ -7189,7 +7350,12 @@ local recursive fn lce_tac_solve_rec(
                                     min_goal_g
                                 };
                                 let sr_g = lce_tac_solve_rec(arena, el, u32_pair(cur_arm_g, 0u32), &sub_s_g, &sub_e_g, fuel - 1u32);
-                                min_pf_g = lce_tac_close_reintro(arena, el, if sr_g != 0u64 { u32_low(sr_g) } else { 0u32 }, &ri_pack);
+                                let raw_pf_g = if sr_g != 0u64 && lce_tac_check_trailing(el, u32_high(sr_g), sn_g, &sub_s_g, &sub_e_g) {
+                                    u32_low(sr_g)
+                                } else {
+                                    0u32
+                                };
+                                min_pf_g = lce_tac_close_reintro(arena, el, raw_pf_g, &ri_pack);
                             }
                             let min_lam_g = lce_ind_close_arm(arena, el, min_pf_g, &arm_buf);
                             if min_lam_g == 0u32 { g_ok = false; break; }
@@ -7968,9 +8134,10 @@ local recursive fn lce_tac_solve_rec(
                 let p0 = lean_scan(row[4u32], row[5u32]);
                 if lean_keyword_id(p0) == LKW_BY {
                     let cs_s: Array<U32> = []; let cs_e: Array<U32> = [];
-                    if lce_tac_split_steps(u32_high(p0), row[5u32], &cs_s, &cs_e) > 0u32 {
+                    let cn = lce_tac_split_steps(u32_high(p0), row[5u32], &cs_s, &cs_e);
+                    if cn > 0u32 {
                         let cr = lce_tac_solve_rec(arena, el, u32_pair(step_eq, 0u32), &cs_s, &cs_e, fuel - 1u32);
-                        if cr != 0u64 { spf = u32_low(cr); }
+                        if cr != 0u64 && lce_tac_check_trailing(el, u32_high(cr), cn, &cs_s, &cs_e) { spf = u32_low(cr); }
                     }
                 } else {
                     spf = lce_elab_expr(arena, el, row[4u32], row[5u32], step_eq);
@@ -8087,6 +8254,9 @@ local recursive fn lce_tac_solve_rec(
     var m_scan_off = LMETA_HDR_WORDS;
     let m_hit: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     var m_tries = 0u32;
+    var ng_seen = false;
+    var ng_s = 0u32;
+    var ng_e = 0u32;
     if fuel == 0u32 { return 0u64; }
     while m_tries < 16u32 {
         invariant m_tries <= 16u32
@@ -8106,6 +8276,9 @@ local recursive fn lce_tac_solve_rec(
             lce_meta_set_arg(el, 1u32, u32_pair(m_hit[5u32], m_hit[6u32]), u32_pair(m_hit[9u32], m_hit[10u32]));
         }
         let saved_st = el.state[LCE_ST_STATUS];
+        let saved_er = el.state[LCE_ST_ERR];
+        let saved_es = el.state[LCE_ST_ERR_S];
+        let saved_ee = el.state[LCE_ST_ERR_E];
         var pf = 0u32;
         if mkind == LMETA_K_TAC_MACRO {
             let m_s: Array<U32> = [];
@@ -8113,9 +8286,16 @@ local recursive fn lce_tac_solve_rec(
             let mn = lce_tac_split_steps(m_hit[1u32], m_hit[2u32], &m_s, &m_e);
             if mn > 0u32 {
                 let mr = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &m_s, &m_e, fuel - 1u32);
-                if mr != 0u64 { pf = u32_low(mr); }
+                if mr != 0u64 && lce_tac_check_trailing(el, u32_high(mr), mn, &m_s, &m_e) { pf = u32_low(mr); }
             }
-            if pf == 0u32 { el.state[LCE_ST_STATUS] = saved_st; }
+            if pf == 0u32 {
+                if lce_has_err(el) && el.state[LCE_ST_ERR] == LCE_ERR_NO_GOALS && !ng_seen {
+                    ng_seen = true;
+                    ng_s = el.state[LCE_ST_ERR_S];
+                    ng_e = el.state[LCE_ST_ERR_E];
+                }
+                lce_reset_status(el, saved_st, saved_er, saved_es, saved_ee);
+            }
         } else {
             let sub_tac: Array<U32> = [0u32, 0u32];
             pf = lce_eval_tactic_elab(arena, el, goal_ty, m_hit[1u32], m_hit[2u32], &sub_tac);
@@ -8126,7 +8306,7 @@ local recursive fn lce_tac_solve_rec(
                 let en = lce_tac_split_steps(sub_tac[0u32], sub_tac[1u32], &es_s, &es_e);
                 if en > 0u32 {
                     let er = lce_tac_solve_rec(arena, el, u32_pair(goal_ty, 0u32), &es_s, &es_e, fuel - 1u32);
-                    if er != 0u64 { pf = u32_low(er); }
+                    if er != 0u64 && lce_tac_check_trailing(el, u32_high(er), en, &es_s, &es_e) { pf = u32_low(er); }
                 }
                 if pf == 0u32 && !lce_has_err(el) {
                     lce_set_err(el, CIC_ERR_TYPE_MISMATCH, sub_tac[0u32], sub_tac[1u32]);
@@ -8138,6 +8318,10 @@ local recursive fn lce_tac_solve_rec(
         if lce_has_err(el) { return 0u64; }
     }
 
+    if ng_seen {
+        lce_set_err(el, LCE_ERR_NO_GOALS, ng_s, ng_e);
+        return 0u64;
+    }
     lce_set_defer(el);
     0u64
 }
@@ -9396,6 +9580,7 @@ fn lce_elab_by_tactics(arena: CicArena, el: CicElab, body_s: U32, body_e: U32, g
     let eff_g = if norm_g != 0u32 { norm_g } else { goal_ty };
     let r = lce_tac_solve_rec(arena, el, u32_pair(eff_g, 0u32), &steps_s, &steps_e, 32u32);
     if r == 0u64 { return 0u32; }
+    if !lce_tac_check_trailing(el, u32_high(r), nsteps, &steps_s, &steps_e) { return 0u32; }
     u32_low(r)
 }
 

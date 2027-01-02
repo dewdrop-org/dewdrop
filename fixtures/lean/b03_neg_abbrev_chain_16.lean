@@ -1,0 +1,17 @@
+abbrev A1 := Bool
+abbrev A2 := A1
+abbrev A3 := A2
+abbrev A4 := A3
+abbrev A5 := A4
+abbrev A6 := A5
+abbrev A7 := A6
+abbrev A8 := A7
+abbrev A9 := A8
+abbrev A10 := A9
+abbrev A11 := A10
+abbrev A12 := A11
+abbrev A13 := A12
+abbrev A14 := A13
+abbrev A15 := A14
+abbrev A16 := A15
+def bad : A16 := 1

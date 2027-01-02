@@ -1,0 +1,2 @@
+theorem b02_neg_trailing_after_64_done : 1 = 1 := by
+  rfl; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; done; rfl
