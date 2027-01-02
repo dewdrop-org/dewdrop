@@ -715,16 +715,12 @@ install_archive() {
     LC_ALL=C sort -u -- "$transaction/new-manifest.unsorted" > "$new_manifest"
     [ -s "$new_manifest" ] || fail "Archive contains no installable files."
 
-    archive_has_dew=0
-    if grep -Fx -- "dew" "$new_manifest" >/dev/null 2>&1; then
-        archive_has_dew=1
-    fi
     archive_has_skill=0
     if grep -Fx -- "skills/dewdrop-language/SKILL.md" "$new_manifest" >/dev/null 2>&1; then
         archive_has_skill=1
     fi
 
-    verify_installation "$stage_dir" "$archive_has_dew"
+    validate_required_inventory "$stage_dir" "$new_manifest"
 
     if [ -d "$DEW_INSTALL_DIR" ]; then
         check_manifest_entry_valid "$DEW_INSTALL_DIR"
@@ -800,6 +796,8 @@ install_archive() {
         done < "$obsolete_list"
     fi
 
+    verify_installation "$stage_dir" 1
+
     if [ ! -d "$DEW_INSTALL_DIR" ]; then
         mkdir -- "$DEW_INSTALL_DIR"
         created_install_dir=1
@@ -843,7 +841,7 @@ install_archive() {
     printf '%s\n' "$DEW_MANIFEST_NAME" >> "$installed_list"
     mv -- "$manifest_staged" "$DEW_INSTALL_DIR/$DEW_MANIFEST_NAME"
 
-    verify_installation "$DEW_INSTALL_DIR" "$archive_has_dew"
+    verify_installation "$DEW_INSTALL_DIR"
     committed=1
 
     while IFS= read -r rel; do
@@ -949,27 +947,633 @@ cleanup() {
     fi
 }
 
+read_magic_hex() {
+    rmh_path="$1"
+    rmh_bytes="$2"
+    dd if="$rmh_path" bs=1 count="$rmh_bytes" 2>/dev/null \
+        | od -A n -t x1 2>/dev/null \
+        | LC_ALL=C tr -d ' \t\n\r' \
+        | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+scrub_path_dir() {
+    spd_path="${1:-}"
+    spd_target="$2"
+    while [ "$spd_target" != "/" ] && [ "${spd_target%/}" != "$spd_target" ]; do
+        spd_target="${spd_target%/}"
+    done
+    spd_target_real=""
+    if [ -n "$spd_target" ] && [ "$spd_target" != "-" ] && [ -d "$spd_target" ]; then
+        spd_target_real="$(CDPATH= cd -P -- "$spd_target" 2>/dev/null && pwd -P || true)"
+    fi
+    spd_out=""
+    spd_rem="$spd_path"
+    while :; do
+        case "$spd_rem" in
+            *:*)
+                spd_entry="${spd_rem%%:*}"
+                spd_rem="${spd_rem#*:}"
+                spd_more=1
+                ;;
+            *)
+                spd_entry="$spd_rem"
+                spd_rem=""
+                spd_more=0
+                ;;
+        esac
+        spd_norm="$spd_entry"
+        while [ "$spd_norm" != "/" ] && [ "${spd_norm%/}" != "$spd_norm" ]; do
+            spd_norm="${spd_norm%/}"
+        done
+        spd_skip=0
+        if [ -n "$spd_norm" ]; then
+            if [ "$spd_norm" = "$spd_target" ]; then
+                spd_skip=1
+            elif [ -n "$spd_target_real" ] && [ "$spd_entry" != "-" ] && [ -d "$spd_entry" ]; then
+                spd_entry_real="$(CDPATH= cd -P -- "$spd_entry" 2>/dev/null && pwd -P || true)"
+                if [ -n "$spd_entry_real" ] && [ "$spd_entry_real" = "$spd_target_real" ]; then
+                    spd_skip=1
+                fi
+            fi
+        fi
+        if [ "$spd_skip" = 0 ] && [ -n "$spd_entry" ]; then
+            if [ -n "$spd_out" ]; then
+                spd_out="${spd_out}:${spd_entry}"
+            else
+                spd_out="$spd_entry"
+            fi
+        fi
+        [ "$spd_more" = 1 ] || break
+    done
+    printf '%s' "$spd_out"
+}
+
+validate_native_binary() {
+    vnb_dir="$1"
+    vnb_name="$2"
+    vnb_path="$vnb_dir/$vnb_name"
+    if [ -L "$vnb_path" ] || [ ! -f "$vnb_path" ]; then
+        fail "Archive is missing required native binary '${vnb_name}'."
+    fi
+    if [ ! -s "$vnb_path" ]; then
+        fail "Required binary '${vnb_name}' is empty."
+    fi
+    if [ ! -x "$vnb_path" ]; then
+        fail "Required binary '${vnb_name}' is not executable."
+    fi
+    vnb_magic="$(read_magic_hex "$vnb_path" 4)"
+    case "$vnb_magic" in
+        2321*)
+            fail "Required binary '${vnb_name}' is a script instead of a compiled ${vnb_name} binary."
+            ;;
+    esac
+    case "${PLATFORM_OS:-}" in
+        linux)
+            case "$vnb_magic" in
+                7f454c46) ;;
+                *)
+                    fail "Required binary '${vnb_name}' is not a valid Linux ELF executable."
+                    ;;
+            esac
+            ;;
+        macos)
+            case "$vnb_magic" in
+                cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|bebafeca) ;;
+                *)
+                    fail "Required binary '${vnb_name}' is not a valid macOS Mach-O executable."
+                    ;;
+            esac
+            ;;
+        *)
+            fail "Unsupported platform OS for binary validation: ${PLATFORM_OS:-<unset>}."
+            ;;
+    esac
+}
+
+emit_required_files() {
+    cat <<'EOF'
+LICENSE
+runtime/manifest.json
+runtime/bridge.S
+runtime/foundation/unit.dew
+runtime/foundation/native_memory.dew
+runtime/checked/lifecycle.dew
+runtime/checked/numeric.dew
+runtime/checked/aggregates.dew
+runtime/checked/references.dew
+runtime/checked/packed_words.dew
+runtime/checked/roots.dew
+runtime/checked/bytes.dew
+runtime/checked/codecs.dew
+runtime/checked/url.dew
+runtime/checked/json.dew
+runtime/checked/time.dew
+runtime/checked/net.dew
+runtime/checked/http.dew
+runtime/checked/streams.dew
+runtime/checked/fs.dew
+runtime/checked/tls.dew
+runtime/checked/collections_hash.dew
+runtime/checked/collections_ordered.dew
+runtime/checked/collections_bits_sort.dew
+runtime/checked/numbers.dew
+runtime/checked/native.dew
+runtime/checked/files.dew
+runtime/checked/net_unsupported.dew
+runtime/checked/tls_unsupported.dew
+runtime/checked/messages.txt
+runtime/checked/tasks.dew
+runtime/checked/task_options.S
+runtime/checked/debug_inspect.dew
+runtime/checked/debug_tasks.dew
+runtime/checked/tasks_inspect.dew
+runtime/checked/wasm.dew
+runtime/checked/wasm_js.dew
+runtime/checked/debug_wasm.dew
+runtime/checked/wasi2_cabi.dew
+runtime/checked/stdlib_io_wasi.dew
+runtime/checked/stdlib_io_wasip2.dew
+runtime/checked/stdlib_io_unsupported.dew
+runtime/checked/stdlib_io_wasi.wat
+runtime/checked/stdlib_proc_wasi.dew
+runtime/checked/stdlib_proc_unsupported.dew
+runtime/checked/net_wasi.dew
+runtime/checked/net_wasip2.dew
+runtime/foundation/socket_abi.wat
+runtime/wasm/wasi.wat
+runtime/wasm/wasi2_os.wat
+runtime/wasm/command.wat
+runtime/wasm/facet.wat
+runtime/wasm/wasi2-wit/world.wit
+runtime/wasm/wasi2-wit/deps/cli/cli.wit
+runtime/wasm/wasi2-wit/deps/clocks/clocks.wit
+runtime/wasm/wasi2-wit/deps/filesystem/filesystem.wit
+runtime/wasm/wasi2-wit/deps/io/io.wit
+runtime/wasm/wasi2-wit/deps/sockets/sockets.wit
+runtime/bench/native_harness.dew
+stdlib/manifest.json
+stdlib/addr.dew
+stdlib/alloc_foundation.dew
+stdlib/arena.dew
+stdlib/args.dew
+stdlib/arrays.dew
+stdlib/atomic.dew
+stdlib/base64.dew
+stdlib/binbuf.dew
+stdlib/bitset.dew
+stdlib/bloom.dew
+stdlib/btree.dew
+stdlib/buffers.dew
+stdlib/bytes.dew
+stdlib/checked_math.dew
+stdlib/compress.dew
+stdlib/crypto.dew
+stdlib/csv.dew
+stdlib/deque.dew
+stdlib/diff.dew
+stdlib/disjoint_set.dew
+stdlib/env.dew
+stdlib/facet.dew
+stdlib/fast_sort.dew
+stdlib/fenwick.dew
+stdlib/files.dew
+stdlib/flags.dew
+stdlib/fmt.dew
+stdlib/fs.dew
+stdlib/glob.dew
+stdlib/hash.dew
+stdlib/heap.dew
+stdlib/hex.dew
+stdlib/http.dew
+stdlib/io.dew
+stdlib/json.dew
+stdlib/k1_posix.dew
+stdlib/k1_rt.dew
+stdlib/lean_bigint.dew
+stdlib/lean_bitvec.dew
+stdlib/lean_core.dew
+stdlib/lean_int.dew
+stdlib/lean_list.dew
+stdlib/lean_nat.dew
+stdlib/lean_rc.dew
+stdlib/libc_ctype.dew
+stdlib/libc_errno.dew
+stdlib/libc_malloc.dew
+stdlib/libc_math.dew
+stdlib/libc_posix.dew
+stdlib/libc_printf.dew
+stdlib/libc_scanf.dew
+stdlib/libc_stdio.dew
+stdlib/libc_stdlib.dew
+stdlib/libc_string.dew
+stdlib/libc_time.dew
+stdlib/log.dew
+stdlib/lru.dew
+stdlib/math.dew
+stdlib/net.dew
+stdlib/numbers.dew
+stdlib/option.dew
+stdlib/path.dew
+stdlib/platform.dew
+stdlib/process.dew
+stdlib/proof_arith.dew
+stdlib/proof_bitvec.dew
+stdlib/proof_seq.dew
+stdlib/proof_sort.dew
+stdlib/ptr.dew
+stdlib/random.dew
+stdlib/regex.dew
+stdlib/rust_rt.dew
+stdlib/semver.dew
+stdlib/slice.dew
+stdlib/sockets.dew
+stdlib/sort.dew
+stdlib/stats.dew
+stdlib/strlist.dew
+stdlib/swar.dew
+stdlib/time.dew
+stdlib/tls.dew
+stdlib/toml.dew
+stdlib/trie.dew
+stdlib/types.dew
+stdlib/url.dew
+stdlib/utf8.dew
+stdlib/uuid.dew
+stdlib/wasi.dew
+stdlib/yaml.dew
+stdlib/zig_rt.dew
+stdlib/libc/include/assert.h
+stdlib/libc/include/avx2intrin.h
+stdlib/libc/include/cprover.h
+stdlib/libc/include/ctype.h
+stdlib/libc/include/emmintrin.h
+stdlib/libc/include/errno.h
+stdlib/libc/include/fcntl.h
+stdlib/libc/include/float.h
+stdlib/libc/include/immintrin.h
+stdlib/libc/include/inttypes.h
+stdlib/libc/include/limits.h
+stdlib/libc/include/math.h
+stdlib/libc/include/stdalign.h
+stdlib/libc/include/stdarg.h
+stdlib/libc/include/stdbool.h
+stdlib/libc/include/stddef.h
+stdlib/libc/include/stdint.h
+stdlib/libc/include/stdio.h
+stdlib/libc/include/stdlib.h
+stdlib/libc/include/stdnoreturn.h
+stdlib/libc/include/string.h
+stdlib/libc/include/strings.h
+stdlib/libc/include/sys/stat.h
+stdlib/libc/include/sys/types.h
+stdlib/libc/include/time.h
+stdlib/libc/include/unistd.h
+stdlib/libc/include/x86intrin.h
+stdlib/libc/include/xmmintrin.h
+EOF
+    case "${PLATFORM_OS:-}" in
+        linux)
+            erf_arch="${PLATFORM_ARCH:-}"
+            erf_dbg="runtime/linux/debug_inspect_${erf_arch}.S"
+            if [ "$erf_arch" = "x86_64" ]; then
+                erf_dbg="runtime/linux/debug_inspect.S"
+            fi
+            cat <<EOF
+runtime/checked/linux.dew
+runtime/checked/native_entry.S
+runtime/checked/stdlib_io_linux.dew
+runtime/checked/stdlib_io_linux.S
+runtime/checked/stdlib_proc_linux.dew
+runtime/checked/stdlib_proc_linux.S
+runtime/checked/net_linux.dew
+runtime/checked/net_linux.S
+runtime/checked/tls_linux.dew
+runtime/checked/tasks_linux.dew
+runtime/foundation/linux_syscalls.S
+runtime/foundation/linux_thread.S
+runtime/linux/entries.S
+runtime/linux/${erf_arch}.S
+${erf_dbg}
+EOF
+            ;;
+        macos)
+            cat <<'EOF'
+runtime/checked/macos.dew
+runtime/checked/desktop_memory.dew
+runtime/checked/desktop_entry.S
+runtime/checked/desktop_tasks.S
+runtime/checked/desktop_debug.S
+runtime/checked/macos_abi.S
+runtime/checked/stdlib_io_macos.dew
+runtime/checked/stdlib_proc_macos.dew
+runtime/checked/net_macos.dew
+runtime/checked/tasks_macos.dew
+runtime/foundation/macos_platform.dew
+runtime/foundation/macos_open.inc
+EOF
+            ;;
+        *)
+            fail "Unsupported platform OS for inventory validation: ${PLATFORM_OS:-<unset>}."
+            ;;
+    esac
+}
+
+validate_required_inventory() {
+    vri_dir="$1"
+    vri_manifest="${2:-}"
+    case "${PLATFORM_OS:-}" in
+        linux)
+            [ -n "${PLATFORM_ARCH:-}" ] || fail "Unsupported platform arch for inventory validation: <unset>."
+            ;;
+        macos)
+            ;;
+        *)
+            fail "Unsupported platform OS for inventory validation: ${PLATFORM_OS:-<unset>}."
+            ;;
+    esac
+
+    if [ -n "$vri_manifest" ]; then
+        [ -s "$vri_manifest" ] || fail "Archive contains no installable files."
+        vri_missing_bin="$(awk '
+            NR == FNR { have[$0] = 1; next }
+            NF > 0 && !($0 in have) { print; exit }
+        ' "$vri_manifest" - <<'EOF'
+dewdrop
+dew
+dewlink
+dewfmt
+dewtest
+EOF
+        )"
+        if [ -n "$vri_missing_bin" ]; then
+            fail "Archive is missing required native binary '${vri_missing_bin}'."
+        fi
+    fi
+    for vri_bin in dewdrop dew dewlink dewfmt dewtest; do
+        validate_native_binary "$vri_dir" "$vri_bin"
+    done
+
+    vri_req_list="$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dewdrop-req.XXXXXX")"
+    emit_required_files > "$vri_req_list"
+    if [ -n "$vri_manifest" ]; then
+        vri_missing_file="$(awk '
+            NR == FNR { have[$0] = 1; next }
+            NF > 0 && !($0 in have) { print; exit }
+        ' "$vri_manifest" "$vri_req_list")"
+        if [ -n "$vri_missing_file" ]; then
+            rm -f -- "$vri_req_list"
+            fail "Archive is missing required file '${vri_missing_file}'."
+        fi
+    fi
+    while IFS= read -r vri_rel; do
+        [ -n "$vri_rel" ] || continue
+        vrf_path="$vri_dir/$vri_rel"
+        if [ -L "$vrf_path" ] || [ ! -f "$vrf_path" ]; then
+            rm -f -- "$vri_req_list"
+            fail "Archive is missing required file '${vri_rel}'."
+        fi
+        if [ ! -s "$vrf_path" ]; then
+            rm -f -- "$vri_req_list"
+            fail "Required file '${vri_rel}' is empty."
+        fi
+    done < "$vri_req_list"
+    rm -f -- "$vri_req_list"
+}
+
+find_exec_on_path() {
+    feop_name="$1"
+    feop_path="$2"
+    [ -n "$feop_name" ] || return 1
+    case "$feop_name" in
+        /*)
+            [ -f "$feop_name" ] && [ -x "$feop_name" ] || return 1
+            printf '%s' "$feop_name"
+            return 0
+            ;;
+        */*)
+            [ -f "$feop_name" ] && [ -x "$feop_name" ] || return 1
+            feop_parent="$(dirname -- "$feop_name")"
+            case "$feop_parent" in
+                /*) ;;
+                *) feop_parent="./$feop_parent" ;;
+            esac
+            feop_dir="$(CDPATH= cd -- "$feop_parent" 2>/dev/null && pwd)" || return 1
+            printf '%s/%s' "${feop_dir%/}" "$(basename -- "$feop_name")"
+            return 0
+            ;;
+    esac
+    [ -n "$feop_path" ] || return 1
+    feop_rem="$feop_path"
+    while :; do
+        case "$feop_rem" in
+            *:*)
+                feop_entry="${feop_rem%%:*}"
+                feop_rem="${feop_rem#*:}"
+                feop_more=1
+                ;;
+            *)
+                feop_entry="$feop_rem"
+                feop_rem=""
+                feop_more=0
+                ;;
+        esac
+        [ -n "$feop_entry" ] || feop_entry="."
+        feop_cand="${feop_entry%/}/$feop_name"
+        if [ -f "$feop_cand" ] && [ -x "$feop_cand" ]; then
+            case "$feop_cand" in
+                /*) printf '%s' "$feop_cand" ;;
+                *)
+                    feop_parent="$(dirname -- "$feop_cand")"
+                    case "$feop_parent" in
+                        /*) ;;
+                        *) feop_parent="./$feop_parent" ;;
+                    esac
+                    feop_dir="$(CDPATH= cd -- "$feop_parent" 2>/dev/null && pwd)" || return 1
+                    printf '%s/%s' "${feop_dir%/}" "$(basename -- "$feop_cand")"
+                    ;;
+            esac
+            return 0
+        fi
+        [ "$feop_more" = 1 ] || break
+    done
+    return 1
+}
+
+resolve_native_link_cc() {
+    rnlc_path="$1"
+    rnlc_cc=""
+    case "${PLATFORM_OS:-}" in
+        linux)
+            if [ -n "${CLANG:-}" ]; then
+                rnlc_cc="$(find_exec_on_path "$CLANG" "$rnlc_path" || true)"
+            fi
+            if [ -z "$rnlc_cc" ]; then
+                rnlc_cc="$(find_exec_on_path clang "$rnlc_path" || true)"
+            fi
+            if [ -z "$rnlc_cc" ]; then
+                rnlc_cc="$(find_exec_on_path gcc "$rnlc_path" || true)"
+            fi
+            [ -n "$rnlc_cc" ] || return 1
+            printf '%s' "$rnlc_cc"
+            return 0
+            ;;
+        macos)
+            rnlc_xcrun="$(find_exec_on_path xcrun "$rnlc_path" || true)"
+            [ -n "$rnlc_xcrun" ] || return 1
+            PATH="$rnlc_path" "$rnlc_xcrun" --sdk macosx --show-sdk-path >/dev/null 2>&1 || return 1
+            if [ -n "${CLANG:-}" ]; then
+                rnlc_cc="$(find_exec_on_path "$CLANG" "$rnlc_path" || true)"
+            fi
+            if [ -z "$rnlc_cc" ]; then
+                rnlc_cc="$(find_exec_on_path clang "$rnlc_path" || true)"
+            fi
+            [ -n "$rnlc_cc" ] || return 1
+            PATH="$rnlc_path" "$rnlc_cc" --version >/dev/null 2>&1 || return 1
+            printf '%s' "$rnlc_cc"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+run_isolated_cmd() {
+    ric_cwd="$1"
+    ric_out="$2"
+    ric_err="$3"
+    ric_cc="$4"
+    shift 4
+    (
+        unset DEWLINK DEW_ROOT DEW_STDLIB_DIR DEW_INSTALL_DIR LEAN_PATH DEW_LEAN_CACHE_DIR DEW_SEED_COMPILER DEW_USE_EXTERNAL_LLD || exit 1
+        PATH="$vi_path"
+        HOME="$vi_home"
+        XDG_CACHE_HOME="$vi_cache"
+        TMPDIR="$vi_tmp"
+        export PATH HOME XDG_CACHE_HOME TMPDIR
+        if [ -n "$ric_cc" ]; then
+            CLANG="$ric_cc"
+            export CLANG
+        fi
+        CDPATH= cd -- "$ric_cwd" || exit 1
+        exec "$@"
+    ) </dev/null >"$ric_out" 2>"$ric_err"
+}
+
 verify_installation() {
-    vi_dir="$1"
-    vi_check_dew="${2:-0}"
-    step "Verifying compiler installation"
-    smoke_src="$TMP_DIR/smoke.dew"
-    smoke_out="$TMP_DIR/smoke.wasm"
+    vi_dir="$(CDPATH= cd -- "$1" && pwd)"
+    vi_skip_inv="${2:-0}"
+    step "Verifying compiler and CLI installation"
+    if [ "$vi_skip_inv" != "1" ]; then
+        validate_required_inventory "$vi_dir"
+    fi
+
+    vi_work="$(mktemp -d "$TMP_DIR/verify.XXXXXX")"
+    vi_work="$(CDPATH= cd -- "$vi_work" && pwd)"
+    vi_home="$vi_work/home"
+    vi_cache="$vi_work/cache"
+    vi_tmp="$vi_work/tmp"
+    vi_proj="$vi_work/proj"
+    mkdir -p -- "$vi_home" "$vi_cache" "$vi_tmp" "$vi_proj"
+    printf '{}\n' > "$vi_proj/dew.json"
+
+    vi_path="$(scrub_path_dir "${PATH:-}" "$DEW_INSTALL_DIR")"
+    if [ -n "${HOME:-}" ]; then
+        vi_path="$(scrub_path_dir "$vi_path" "${HOME%/}/.dewdrop")"
+    fi
+
+    smoke_src="$vi_work/smoke.dew"
+    smoke_out="$vi_work/smoke.wasm"
+    smoke_err="$vi_work/smoke.err"
     printf 'pub fn main() -> U32 { 42 }\n' > "$smoke_src"
 
-    "$vi_dir/dewdrop" --target=wasm32-wasi "$smoke_src" > "$smoke_out" \
-        || fail "Smoke compilation with dewdrop failed."
+    if ! run_isolated_cmd "$vi_work" "$smoke_out" "$smoke_err" "" "$vi_dir/dewdrop" --target=wasm32-wasi "$smoke_src"; then
+        vi_detail="$(head -n 5 "$smoke_err" 2>/dev/null | tr '\n' ' ' || true)"
+        fail "Smoke compilation with dewdrop failed.${vi_detail:+ ${vi_detail}}"
+    fi
     [ -s "$smoke_out" ] || fail "Smoke compilation produced an empty output."
+    vi_wasm_magic="$(read_magic_hex "$smoke_out" 4)"
+    if [ "$vi_wasm_magic" != "0061736d" ]; then
+        fail "Smoke compilation did not emit valid WebAssembly (expected \\0asm header)."
+    fi
     ok "dewdrop compiled smoke test cleanly"
 
-    if [ "$vi_check_dew" = 1 ]; then
-        [ -x "$vi_dir/dew" ] || fail "Installed 'dew' CLI binary is missing or not executable."
-        shebang="$(head -c 2 "$vi_dir/dew" 2>/dev/null || true)"
-        if [ "$shebang" = "#!" ]; then
-            fail "Installed 'dew' is a script instead of a compiled Dew binary."
+    help_out="$vi_work/help.out"
+    help_err="$vi_work/help.err"
+    if ! run_isolated_cmd "$vi_work" "$help_out" "$help_err" "" "$vi_dir/dew" --help; then
+        vi_detail="$(head -n 5 "$help_err" 2>/dev/null | tr '\n' ' ' || true)"
+        [ -n "$vi_detail" ] || vi_detail="$(head -n 5 "$help_out" 2>/dev/null | tr '\n' ' ' || true)"
+        fail "dew --help check failed.${vi_detail:+ ${vi_detail}}"
+    fi
+    if ! grep -F -- "usage: dew [" "$help_out" >/dev/null 2>&1 \
+        || ! grep -F -- "dew build" "$help_out" >/dev/null 2>&1; then
+        fail "dew --help did not emit expected usage text."
+    fi
+    ok "dew CLI help check passed"
+
+    fmt_out="$vi_work/fmt.out"
+    fmt_err="$vi_work/fmt.err"
+    if ! run_isolated_cmd "$vi_work" "$fmt_out" "$fmt_err" "" "$vi_dir/dewfmt" --help; then
+        vi_detail="$(head -n 5 "$fmt_err" 2>/dev/null | tr '\n' ' ' || true)"
+        [ -n "$vi_detail" ] || vi_detail="$(head -n 5 "$fmt_out" 2>/dev/null | tr '\n' ' ' || true)"
+        fail "dewfmt --help check failed.${vi_detail:+ ${vi_detail}}"
+    fi
+    if { ! grep -F -- "usage: dew fmt" "$fmt_out" >/dev/null 2>&1 \
+            && ! grep -F -- "usage: dewfmt" "$fmt_out" >/dev/null 2>&1; } \
+        || ! grep -F -- "--indent" "$fmt_out" >/dev/null 2>&1; then
+        fail "dewfmt --help did not emit expected usage text."
+    fi
+
+    link_out="$vi_work/link.out"
+    link_err="$vi_work/link.err"
+    if ! run_isolated_cmd "$vi_work" "$link_out" "$link_err" "" "$vi_dir/dewlink" --help; then
+        vi_detail="$(head -n 5 "$link_err" 2>/dev/null | tr '\n' ' ' || true)"
+        [ -n "$vi_detail" ] || vi_detail="$(head -n 5 "$link_out" 2>/dev/null | tr '\n' ' ' || true)"
+        fail "dewlink --help check failed.${vi_detail:+ ${vi_detail}}"
+    fi
+    if ! grep -F -- "usage: dewlink" "$link_out" >/dev/null 2>&1; then
+        fail "dewlink --help did not emit expected usage text."
+    fi
+
+    smoke_test_src="$vi_proj/smoke_test.dew"
+    smoke_test_out="$vi_work/test.out"
+    smoke_test_err="$vi_work/test.err"
+    cat > "$smoke_test_src" <<'EOF'
+pub fn main() -> U32 {
+    let xs: Array<U32> = [40u32, 2u32];
+    xs[0u32] + xs[1u32]
+}
+
+test "installer smoke" {
+    assert(main() == 42u32)
+}
+EOF
+    vi_cc=""
+    if vi_cc="$(resolve_native_link_cc "$vi_path")" && [ -n "$vi_cc" ]; then
+        if ! run_isolated_cmd "$vi_proj" "$smoke_test_out" "$smoke_test_err" "$vi_cc" "$vi_dir/dew" test smoke_test.dew; then
+            vi_detail="$(head -n 10 "$smoke_test_err" 2>/dev/null | tr '\n' ' ' || true)"
+            [ -n "$vi_detail" ] || vi_detail="$(head -n 10 "$smoke_test_out" 2>/dev/null | tr '\n' ' ' || true)"
+            fail "dew test smoke check failed.${vi_detail:+ ${vi_detail}}"
         fi
-        "$vi_dir/dew" --help >/dev/null 2>&1 || fail "dew CLI check failed."
-        ok "dew CLI is ready"
+        if ! grep -Fx -- "1 passed, 0 failed" "$smoke_test_out" >/dev/null 2>&1; then
+            vi_detail="$(head -n 10 "$smoke_test_out" 2>/dev/null | tr '\n' ' ' || true)"
+            fail "dew test smoke check did not execute the smoke test (expected '1 passed, 0 failed').${vi_detail:+ ${vi_detail}}"
+        fi
+        rm -rf -- "$vi_work"
+        ok "dew test smoke check passed (1 passed, 0 failed)"
+    else
+        warn "No usable host C compiler/SDK on PATH; verifying dew test discovery (--list) instead of native link execution"
+        if ! run_isolated_cmd "$vi_proj" "$smoke_test_out" "$smoke_test_err" "" "$vi_dir/dew" test --list smoke_test.dew; then
+            vi_detail="$(head -n 10 "$smoke_test_err" 2>/dev/null | tr '\n' ' ' || true)"
+            [ -n "$vi_detail" ] || vi_detail="$(head -n 10 "$smoke_test_out" 2>/dev/null | tr '\n' ' ' || true)"
+            fail "dew test --list smoke check failed.${vi_detail:+ ${vi_detail}}"
+        fi
+        if ! grep -Fx -- "installer smoke" "$smoke_test_out" >/dev/null 2>&1; then
+            vi_detail="$(head -n 10 "$smoke_test_out" 2>/dev/null | tr '\n' ' ' || true)"
+            fail "dew test --list smoke check did not discover the smoke test (expected 'installer smoke').${vi_detail:+ ${vi_detail}}"
+        fi
+        rm -rf -- "$vi_work"
+        ok "dew test --list smoke check passed (discovered 'installer smoke')"
     fi
 }
 
@@ -1091,6 +1695,7 @@ main() {
     detect_platform
 
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dewdrop-install.XXXXXX")"
+    TMP_DIR="$(CDPATH= cd -- "$TMP_DIR" && pwd)"
     transaction=""
     swapping=0
     committed=0
