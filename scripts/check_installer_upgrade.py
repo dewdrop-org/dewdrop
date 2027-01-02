@@ -6,9 +6,12 @@ import io
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -969,6 +972,104 @@ def check_ps1_syntax_and_guards() -> None:
             raise AssertionError(f"install.ps1 is missing expected preservation/rollback construct: {needle!r}")
 
 
+def _decode_partial(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _peek_proc_status(proc: subprocess.Popen[str]) -> str:
+    if proc.returncode is not None:
+        return f"exited({proc.returncode})"
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        try:
+            si = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except OSError as e:
+            return f"waitid-error({e})"
+        if si is None:
+            return "running"
+        return f"zombie(code={si.si_code}, status={si.si_status})"
+    return f"poll({proc.poll()!r})"
+
+
+def _list_pgrp_processes(pgid: int) -> str:
+    try:
+        res = subprocess.run(
+            ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "comm="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env={**os.environ, "COLUMNS": "512"},
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"<ps-unavailable: {e}>"
+    if res.returncode != 0:
+        return f"<ps-rc={res.returncode}>"
+    pgid_s = str(pgid)
+    matches = [ln.strip() for ln in res.stdout.splitlines() if len(ln.split()) >= 3 and ln.split()[2] == pgid_s]
+    return repr(matches)
+
+
+def _describe_path(
+    path: Path,
+    *,
+    list_dir: bool = False,
+    text_limit: int = 0,
+    compiler_bytes: bytes | None = None,
+    sig_dew: bytes | None = None,
+) -> str:
+    try:
+        st = path.lstat()
+        mode = st.st_mode
+        if stat.S_ISLNK(mode):
+            return f"symlink({os.readlink(path)!r})"
+        if stat.S_ISDIR(mode):
+            if list_dir:
+                return f"dir(entries={sorted(p.name for p in path.iterdir())!r})"
+            return "dir"
+        if stat.S_ISREG(mode):
+            if text_limit > 0:
+                with path.open("rb") as f:
+                    raw = f.read(text_limit)
+                return repr(raw.decode("utf-8", errors="replace"))
+            if compiler_bytes is not None and sig_dew is not None:
+                read_len = max(len(sig_dew), 64)
+                with path.open("rb") as f:
+                    head = f.read(read_len)
+                if st.st_size == len(sig_dew) and head == sig_dew:
+                    kind = "v2-stub"
+                elif st.st_size == len(compiler_bytes) and head[:64] == compiler_bytes[:64]:
+                    kind = "v1-compiler"
+                else:
+                    kind = "other"
+                return f"file(size={st.st_size}, kind={kind})"
+            return f"file(size={st.st_size})"
+        return f"mode={oct(mode)}"
+    except FileNotFoundError:
+        return "absent"
+    except OSError as e:
+        return f"<error: {e}>"
+
+
+def _snapshot_signal_timeout_state(
+    dest: Path,
+    compiler_bytes: bytes,
+    sig_dew: bytes,
+    proc: subprocess.Popen[str],
+) -> str:
+    pgrp = _list_pgrp_processes(proc.pid)
+    status = _peek_proc_status(proc)
+    lock = _describe_path(dest.with_name(dest.name + ".install-lock"), list_dir=True)
+    manifest = _describe_path(dest / MANIFEST_NAME, text_limit=4096)
+    dewdrop = _describe_path(dest / "dewdrop", compiler_bytes=compiler_bytes, sig_dew=sig_dew)
+    return (
+        f"proc={status}, pgrp={pgrp}, lock={lock}, manifest={manifest}, dewdrop={dewdrop}"
+    )
+
+
 def check_signal_rollback(
     compiler_bytes: bytes,
     source: Path,
@@ -992,18 +1093,33 @@ def check_signal_rollback(
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         ready = work / f"ready_{sig.name}"
-        if ready.exists():
-            ready.unlink()
+        ready_tmp = work / f"ready_{sig.name}.tmp"
+        for marker in (ready, ready_tmp):
+            marker.unlink(missing_ok=True)
         sig_arc = work / f"sig_{sig.name}.tar.gz"
-        sig_dew = (
-            b'#!/bin/sh\n'
-            b'case "$0" in\n'
-            b'  */stage/dewdrop) echo smoke; exit 0;;\n'
-            b'esac\n'
-            + f'printf ready > "{ready}"\n'.encode("utf-8")
-            + b'sleep 30\n'
-            b'exit 1\n'
+        stub_code = (
+            "import os, signal, sys\n"
+            "if sys.argv[1].endswith('/stage/dewdrop'):\n"
+            "    sys.stdout.write('smoke\\n')\n"
+            "    sys.exit(0)\n"
+            "sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)\n"
+            "for s in sigs:\n"
+            "    signal.signal(s, signal.SIG_DFL)\n"
+            "if hasattr(signal, 'pthread_sigmask'):\n"
+            "    signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)\n"
+            "signal.alarm(30)\n"
+            "ready, tmp = sys.argv[2], sys.argv[3]\n"
+            "with open(tmp, 'wb') as f:\n"
+            "    f.write(b'ready\\n')\n"
+            "os.replace(tmp, ready)\n"
+            "signal.pause()\n"
+            "sys.exit(1)\n"
         )
+        sig_dew = (
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -I -c {shlex.quote(stub_code)} \"$0\" "
+            f"{shlex.quote(str(ready))} {shlex.quote(str(ready_tmp))}\n"
+        ).encode("utf-8")
         write_archive(sig_arc, {
             "dewdrop": (sig_dew, 0o755),
             "LICENSE": (b"MIT sig BAD\n", 0o644),
@@ -1020,6 +1136,7 @@ def check_signal_rollback(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             start_new_session=True,
         )
         try:
@@ -1037,17 +1154,53 @@ def check_signal_rollback(
             os.killpg(proc.pid, sig)
             try:
                 out, err = proc.communicate(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=5.0)
-                raise AssertionError(f"{label_prefix}:{sig.name}: installer hung during signal-triggered rollback")
-        finally:
-            if proc.poll() is None:
+            except subprocess.TimeoutExpired as exc:
+                diag = _snapshot_signal_timeout_state(dest, compiler_bytes, sig_dew, proc)
+                post_out: str | bytes | None = None
+                post_err: str | bytes | None = None
+                cleanup_note = ""
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                proc.wait(timeout=5.0)
+                except OSError as kill_exc:
+                    cleanup_note += f", killpg_error={kill_exc!r}"
+                try:
+                    post_out, post_err = proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired as cleanup_exc:
+                    cleanup_note += f", post_kill_cleanup_error={cleanup_exc!r}"
+                    if cleanup_exc.stdout is not None:
+                        post_out = cleanup_exc.stdout
+                    if cleanup_exc.stderr is not None:
+                        post_err = cleanup_exc.stderr
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                except Exception as cleanup_exc:
+                    cleanup_note += f", post_kill_cleanup_error={cleanup_exc!r}"
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                out_text = _decode_partial(post_out) or _decode_partial(exc.stdout)
+                err_text = _decode_partial(post_err) or _decode_partial(exc.stderr)
+                raise AssertionError(
+                    f"{label_prefix}:{sig.name}: installer hung during signal-triggered rollback: "
+                    f"{diag}{cleanup_note}\n"
+                    f"--- stdout ---\n{out_text}\n"
+                    f"--- stderr ---\n{err_text}"
+                ) from exc
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
         if proc.returncode == 0:
             raise AssertionError(f"{label_prefix}:{sig.name}: interrupted upgrade unexpectedly exited 0")
