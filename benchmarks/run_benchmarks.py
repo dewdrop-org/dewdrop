@@ -62,6 +62,7 @@ def _find_tool(env_var: str, tool: str, fallback: str | None = None) -> str:
 
 RUSTC = _find_tool("RUSTC", "rustc")
 CLANG = _find_tool("CC", "clang", fallback="gcc")
+GCC = _find_tool("GCC", "gcc")
 ZIG = _find_tool("ZIG", "zig")
 GOOSE = _find_tool("GOOSE", "goose")
 FAUN = os.environ.get("FAUN") or shutil.which("faun") or (str(Path.home() / ".local" / "bin" / "faun") if (Path.home() / ".local" / "bin" / "faun").is_file() else "faun")
@@ -90,9 +91,10 @@ PACE = (
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 DEWLINK = ROOT / "build" / "dewlink"
 DEW_CLI = ROOT / "build" / "dew"
-ALL_LANGS = ["c", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "pace", "dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"]
+ALL_LANGS = ["c", "gcc", "rust", "zig", "goose", "faun", "blood", "ultra", "kujo", "k1", "clever", "kova", "pace", "dew", "dew_cc", "dew_rs", "dew_zig", "dew_k1"]
 LANG_LABELS = {
     "c": "C",
+    "gcc": "C (GCC)",
     "rust": "Rust",
     "zig": "Zig",
     "goose": "Goose",
@@ -329,6 +331,19 @@ def build_c(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     rc, _, err, ms = run_cmd(cmd)
     if rc != 0:
         raise RuntimeError(f"C build failed for {suite_id} ({target}):\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_gcc(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
+    if target != "x86_64":
+        raise RuntimeError(f"GCC benchmark build is only supported on x86_64 (got {target})")
+    src = BENCH_DIR / "c" / f"{suite_id}.c"
+    out = BUILD_DIR / "gcc" / suite_id
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [GCC, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    rc, _, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"GCC C build failed for {suite_id} ({target}):\n{err}")
     return out, ms, out.stat().st_size
 
 
@@ -1369,6 +1384,7 @@ def generate_markdown(data: dict) -> str:
     else:
         configs = {
             "c": f"**C**: `{data['meta']['c_version']}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
+            "gcc": f"**C (GCC)**: `{data['meta'].get('gcc_version', 'unknown')}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
             "rust": f"**Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
             "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
             "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
@@ -1416,7 +1432,7 @@ def generate_markdown(data: dict) -> str:
                       "A ratio below 1 means Dew was faster. Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("pace", "Pace"), ("dew_cc", "Dewdrop C (`dew cc`)"), ("dew_rs", "Dewdrop Rust"), ("dew_zig", "Dewdrop Zig"), ("dew_k1", "Dewdrop K1")):
+        for lang, name in (("c", "Clang C"), ("gcc", "GCC C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose"), ("faun", "Faun"), ("blood", "Blood"), ("ultra", "UltraLang"), ("kujo", "Kujo"), ("k1", "k1"), ("clever", "CleverLang"), ("kova", "Kova"), ("pace", "Pace"), ("dew_cc", "Dewdrop C (`dew cc`)"), ("dew_rs", "Dewdrop Rust"), ("dew_zig", "Dewdrop Zig"), ("dew_k1", "Dewdrop K1")):
             if lang in langs and order:
                 ratios = []
                 for key in order:
@@ -2132,6 +2148,7 @@ def main():
         optional_bins = {
             "faun": FAUN,
             "blood": BLOOD,
+            "gcc": GCC,
             "ultra": ULTRAC,
             "kujo": KUJO,
             "k1": K1,
@@ -2141,7 +2158,8 @@ def main():
         }
         selected_langs = [
             l for l in ALL_LANGS
-            if (l != "faun" or args.target in FAUN_SUPPORTED_TARGETS)
+            if (l != "gcc" or args.target == "x86_64")
+            and (l != "faun" or args.target in FAUN_SUPPORTED_TARGETS)
             and (l != "blood" or args.target in BLOOD_SUPPORTED_TARGETS)
             and (l != "ultra" or args.target in ULTRA_SUPPORTED_TARGETS)
             and (l != "kujo" or args.target in KUJO_SUPPORTED_TARGETS)
@@ -2178,6 +2196,7 @@ def main():
             "cpu": get_cpu_model(),
             "timing_cpu": args.cpu,
             "c_version": get_tool_version([ZIG, "cc", "--version"]) if args.target in ("riscv64", "aarch64", "macos-aarch64") else get_tool_version([CLANG, "--version"]),
+            "gcc_version": get_tool_version([GCC, "--version"]) if "gcc" in selected_langs else "unknown",
             "rust_version": get_tool_version([RUSTC, "--version"]),
             "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
@@ -2205,6 +2224,8 @@ def main():
         sid = suite["id"]
         if lang == "c":
             exe, ms, sz = build_c(sid, args.target)
+        elif lang == "gcc":
+            exe, ms, sz = build_gcc(sid, args.target)
         elif lang == "rust":
             exe, ms, sz = build_rust(sid, args.target)
         elif lang == "zig":

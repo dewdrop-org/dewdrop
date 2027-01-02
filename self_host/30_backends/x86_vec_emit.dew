@@ -53,6 +53,7 @@ const X86_SHIFT_SHL: U32 = 4
 const X86_SHIFT_SHR: U32 = 5
 const X86_SIB_RSP: U32 = 0x24
 
+const JCC_JGE: U32 = 141
 const JCC_JLE: U32 = 142
 const JCC_JG: U32 = 143
 const JCC_JP: U32 = 138
@@ -593,11 +594,13 @@ fn x86_ve_patch_list(code: Words, jumps: Words, target_pc: U32) -> Unit {
     }
 }
 
-fn x86_ve_vgather(code: Words, dst: U32, base_reg: U32, idx_vreg: U32, mask_vreg: U32, flags: U32) -> Unit {
+fn x86_ve_vgather_disp(code: Words, dst: U32, base_disp: U64, idx_vreg: U32, mask_vreg: U32, flags: U32) -> Unit {
     if dst == idx_vreg || dst == mask_vreg || idx_vreg == mask_vreg {
         code[1] = code[1] | CODE_FLAG_EMIT_ERR;
         return;
     }
+    let base_reg = u32_low(base_disp);
+    let disp_b = u32_high(base_disp);
     let scale = flags & 3u32; let is_fp = (flags & 8u32) != 0u32;
     let lbit = if (flags & 16u32) != 0u32 { 0u32 } else { 4u32 };
     let rxb = ((dst >> 3) << 2) | ((idx_vreg >> 3) << 1) | (base_reg >> 3);
@@ -605,11 +608,95 @@ fn x86_ve_vgather(code: Words, dst: U32, base_reg: U32, idx_vreg: U32, mask_vreg
     let _ = x86_vex3(code, rxb, 2u32, wbit, mask_vreg, lbit | 1u32);
     let bl = base_reg & 7u32; let dl = dst & 7u32; let il = idx_vreg & 7u32;
     prove scale <= 3u32 && bl <= 7u32 && dl <= 7u32 && il <= 7u32;
-    let modb = if bl == 5u32 { 64u32 } else { 0u32 };
+    let modb = if disp_b == 0u32 && bl != 5u32 { 0u32 }
+        else if disp_b < 128u32 { 64u32 }
+        else { 128u32 };
     let modrm = modb | (dl << 3) | 4u32;
     let sib = (scale << 6) | (il << 3) | bl;
     ve_cb(code, opc | (modrm << 8) | (sib << 16), 3);
-    if modb != 0u32 { ve_cb(code, 0u32, 1); }
+    if modb == 64u32 { ve_cb(code, disp_b, 1); }
+    else if modb == 128u32 { ve_cb(code, disp_b, 4); }
+}
+
+fn x86_ve_vgather(code: Words, dst: U32, base_reg: U32, idx_vreg: U32, mask_vreg: U32, flags: U32) -> Unit {
+    prove base_reg <= U32_MAX;
+    x86_ve_vgather_disp(code, dst, u32_pair(base_reg, 0u32), idx_vreg, mask_vreg, flags);
+}
+
+local fn x86_ve_vex_sib_disp(code: Words, spec: U32, dst: U32, src1: U32, sib_pack: U32, disp_imm: U64) -> Unit {
+    let clen = code.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let base = sib_pack & 15u32;
+    let idx = (sib_pack >> 8) & 15u32;
+    let scale = (sib_pack >> 16) & 3u32;
+    let disp_b = u32_low(disp_imm);
+    let imm_tag = u32_high(disp_imm);
+    let rxb = ((dst >> 3) << 2) | ((idx >> 3) << 1) | (base >> 3);
+    let map = spec & 31u32;
+    let wbit = (spec >> X86_VEX_W1_SPEC_SHIFT) & 1u32;
+    let lpp = (spec >> 8) & 7u32;
+    let op = (spec >> 16) & 255u32;
+    let _ = x86_vex3(code, rxb, map, wbit, src1, lpp);
+    let bl = base & 7u32; let il = idx & 7u32; let dl = dst & 7u32;
+    prove bl <= 7u32 && il <= 7u32 && dl <= 7u32 && scale <= 3u32;
+    let modb = if disp_b == 0u32 && bl != 5u32 { 0u32 }
+        else if disp_b < 128u32 { 64u32 }
+        else { 128u32 };
+    let modrm = modb | (dl << 3) | 4u32;
+    let sib = (scale << 6) | (il << 3) | bl;
+    ve_cb(code, op | (modrm << 8) | (sib << 16), 3);
+    if modb == 64u32 { ve_cb(code, disp_b, 1); }
+    else if modb == 128u32 { ve_cb(code, disp_b, 4); }
+    if imm_tag != U32_MAX { ve_cb(code, imm_tag & 255u32, 1); }
+}
+
+local fn x86_ve_emit_gather4_scalar(ctx: &X86VecCtx, dst: U32, ptr_r: U32, iv: U32, gsc: U32, g_disp_b: U32) -> Unit {
+    let code = ctx.code;
+    let clen = code.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let s_cnt = ctx.vplans[ctx.state[0] + VPLAN_F_STREAM_CNT];
+    let use_cached = s_cnt <= 3u32 && ctx.state[12] == 255u32 && ctx.state.length > 23u32;
+    let sp_movd = x86_vex_spec(1u32, 1u32, 0x6Eu32);
+    let sp_pinsrd = X86_VEX_MAP_0F3A_ENC | (X86_VEX_PP_66 << 8) | (X86_OP_VPINSRD << 16);
+    let sp_movq = x86_vex_spec(1u32, 2u32, 0x7Eu32);
+    let sp_pinsrq = X86_VEX_MAP_0F3A_ENC | (X86_VEX_PP_66 << 8) | X86_VEX_W1_SPEC_BIT | (X86_OP_VPINSRD << 16);
+    if use_cached {
+        if ctx.state[23] != iv {
+            let _ = x86_vex_vpextrd_rr(code, R11, iv, 1u32);
+            let _ = x86_vex_vpextrd_rr(code, R12, iv, 2u32);
+            let _ = x86_vex_vpextrd_rr(code, R13, iv, 3u32);
+            ctx.state[23] = iv;
+        }
+        ve_fp(code, iv, RAX, false, false);
+        if gsc == 2u32 {
+            x86_ve_vex_sib_disp(code, sp_movd, dst, 0u32, ptr_r | (RAX << 8) | (2u32 << 16), u32_pair(g_disp_b, U32_MAX));
+            x86_ve_vex_sib_disp(code, sp_pinsrd, dst, dst, ptr_r | (R11 << 8) | (2u32 << 16), u32_pair(g_disp_b, 1u32));
+            x86_ve_vex_sib_disp(code, sp_pinsrd, dst, dst, ptr_r | (R12 << 8) | (2u32 << 16), u32_pair(g_disp_b, 2u32));
+            x86_ve_vex_sib_disp(code, sp_pinsrd, dst, dst, ptr_r | (R13 << 8) | (2u32 << 16), u32_pair(g_disp_b, 3u32));
+        } else {
+            x86_ve_vex_sib_disp(code, sp_movq, dst, 0u32, ptr_r | (RAX << 8) | (3u32 << 16), u32_pair(g_disp_b, U32_MAX));
+            x86_ve_vex_sib_disp(code, sp_pinsrq, dst, dst, ptr_r | (R11 << 8) | (3u32 << 16), u32_pair(g_disp_b, 1u32));
+            x86_ve_vex_sib_disp(code, sp_movq, YT0, 0u32, ptr_r | (R12 << 8) | (3u32 << 16), u32_pair(g_disp_b, U32_MAX));
+            x86_ve_vex_sib_disp(code, sp_pinsrq, YT0, YT0, ptr_r | (R13 << 8) | (3u32 << 16), u32_pair(g_disp_b, 1u32));
+            let _ = x86_vex_insert128(code, dst, dst, YT0, 1u32);
+        }
+        return;
+    }
+    ve_fp(code, iv, RAX, false, false);
+    let _ = x86_vex_vpextrd_rr(code, RCX, iv, 1u32);
+    let _ = x86_vex_vpextrd_rr(code, RDX, iv, 2u32);
+    if gsc == 2u32 {
+        x86_ve_vex_sib_disp(code, sp_movd, dst, 0u32, ptr_r | (RAX << 8) | (2u32 << 16), u32_pair(g_disp_b, U32_MAX));
+        let _ = x86_vex_vpextrd_rr(code, RAX, iv, 3u32);
+        x86_ve_vex_sib_disp(code, sp_pinsrd, dst, dst, ptr_r | (RCX << 8) | (2u32 << 16), u32_pair(g_disp_b, 1u32));
+        x86_ve_vex_sib_disp(code, sp_pinsrd, dst, dst, ptr_r | (RDX << 8) | (2u32 << 16), u32_pair(g_disp_b, 2u32));
+        x86_ve_vex_sib_disp(code, sp_pinsrd, dst, dst, ptr_r | (RAX << 8) | (2u32 << 16), u32_pair(g_disp_b, 3u32));
+    } else {
+        x86_ve_vex_sib_disp(code, sp_movq, dst, 0u32, ptr_r | (RAX << 8) | (3u32 << 16), u32_pair(g_disp_b, U32_MAX));
+        let _ = x86_vex_vpextrd_rr(code, RAX, iv, 3u32);
+        x86_ve_vex_sib_disp(code, sp_pinsrq, dst, dst, ptr_r | (RCX << 8) | (3u32 << 16), u32_pair(g_disp_b, 1u32));
+        x86_ve_vex_sib_disp(code, sp_movq, YT0, 0u32, ptr_r | (RDX << 8) | (3u32 << 16), u32_pair(g_disp_b, U32_MAX));
+        x86_ve_vex_sib_disp(code, sp_pinsrq, YT0, YT0, ptr_r | (RAX << 8) | (3u32 << 16), u32_pair(g_disp_b, 1u32));
+        let _ = x86_vex_insert128(code, dst, dst, YT0, 1u32);
+    }
 }
 
 fn x86_ve_vcvtdq2pd(code: Words, dst: U32, src: U32, is_v3: Bool) -> Unit {
@@ -787,6 +874,17 @@ const X86_RAW_IDIOM_MASK: U32 = 66186850u32 // 1,5,6,9,10,11,12,14,15,20,21,22,2
 // Bitmask of VEC_IDIOM_* kinds permitted with wide (64-bit) loop index on x86-64.
 const X86_WIDE_IDIOM_MASK: U32 = 58720864u32 // 5,6,9,23,24,25
 
+local fn x86_ve_clamp_op_live(tape: &InstructionTape, node_in: U32, hdr: U32) -> Bool {
+    returns(r => r || !r)
+    if !native_ve_gp_readable(tape, node_in) { return false; }
+    let v = vp_unalias_it(tape, node_in);
+    let tlen = tape.len();
+    if v < TAPE_FIRST_NODE || v >= tlen { return false; }
+    prove v >= TAPE_FIRST_NODE && v < tlen;
+    let op = (&tape.items[v]).kind.raw();
+    op == OP_CONST || (&tape.items[v]).prop_4 >= hdr || (op == OP_PHI && (&tape.items[v]).prop_2 == hdr)
+}
+
 fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
     let tape = ctx.tape; let vplans = ctx.vplans;
     let plan_off = ctx.state[0]; let probes = ctx.probes;
@@ -821,6 +919,47 @@ fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
             if u32_high(lim_c64) == 0u32 && u32_low(lim_c64) <= lanes_c {
                 return false;
             }
+        }
+    }
+    if (pflags_s & VPLAN_FLAG_CLAMPED_INTERIOR) != 0u32 {
+        if !is_v3 || idx_is_wide || (pflags_s & (VPLAN_FLAG_LIM_SUB | VPLAN_FLAG_FP_PARALLEL_DAG)) != 0u32 ||
+            family == VPK_SKIP_SCAN || family == VPK_PREFIX_SCAN || family == VPK_OUTER_GEMM || family == VPK_IDIOM {
+            return false;
+        }
+        if !x86_ve_gp_inv_ok(tape, vplans[plan_off + VPLAN_F_LIM_ROW]) { return false; }
+        let hdr_cl = vplans[plan_off + VPLAN_F_HDR];
+        let s_cnt_cl = vplans[plan_off + VPLAN_F_STREAM_CNT];
+        let s_off_cl = vplans[plan_off + VPLAN_F_STREAMS_OFF];
+        let inv_cnt_cl = vplans[plan_off + VPLAN_F_INV_CNT];
+        let inv_off_cl = vplans[plan_off + VPLAN_F_INVS_OFF];
+        var si_cl = 0u32;
+        while si_cl < s_cnt_cl {
+            invariant si_cl <= s_cnt_cl
+            decreases s_cnt_cl - si_cl
+            let so_cl = s_off_cl + si_cl * VPLAN_STREAM_STRIDE;
+            let sf_cl = vplans[so_cl + VSTREAM_F_FLAGS];
+            if (sf_cl & VSTREAM_FLAG_CLAMPED) != 0u32 {
+                let sb_cl = vplans[so_cl + VSTREAM_F_BASE];
+                if (sf_cl & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+                    if !vp_raw_addr_is_wide64_it(tape, vplans[so_cl + 6u32], vplans[so_cl + VSTREAM_F_OWNER], vplans[so_cl + VSTREAM_F_SCALE]) ||
+                        vplans[so_cl + VSTREAM_F_DISP_MIN] != VPLAN_DISP_BIAS ||
+                        vplans[so_cl + VSTREAM_F_DISP_MAX] != VPLAN_DISP_BIAS ||
+                        (sb_cl != 0u32 && !is_wide((&tape.items[sb_cl]).item_type.raw())) {
+                        return false;
+                    }
+                }
+                if sb_cl != 0u32 && !x86_ve_clamp_op_live(tape, sb_cl, hdr_cl) { return false; }
+                let ci_cl = (sf_cl >> VSTREAM_CLAMP_INV_SHIFT) & VSTREAM_CLAMP_INV_MASK;
+                if ci_cl + 3u32 > inv_cnt_cl { return false; }
+                let lo_r = vplans[inv_off_cl + ci_cl * VPLAN_INV_STRIDE];
+                let hi_r = vplans[inv_off_cl + (ci_cl + 1u32) * VPLAN_INV_STRIDE];
+                let cfl = vplans[inv_off_cl + (ci_cl + 1u32) * VPLAN_INV_STRIDE + VINV_F_FLAGS];
+                let off_r = vplans[inv_off_cl + (ci_cl + 2u32) * VPLAN_INV_STRIDE];
+                if (cfl & VCLAMP_F_HAS_LO) != 0u32 && !x86_ve_clamp_op_live(tape, lo_r, hdr_cl) { return false; }
+                if (cfl & VCLAMP_F_HAS_HI) != 0u32 && !x86_ve_clamp_op_live(tape, hi_r, hdr_cl) { return false; }
+                if (cfl & VCLAMP_F_HAS_INV_OFF) != 0u32 && !x86_ve_clamp_op_live(tape, off_r, hdr_cl) { return false; }
+            }
+            si_cl = si_cl + 1u32;
         }
     }
     if family == VPK_SKIP_SCAN {
@@ -882,6 +1021,229 @@ fn x86_ve_plan_supported(ctx: &X86VecCtx) -> Bool {
         ni = ni + 1;
     }
     true
+}
+
+// Fast path for a clamped stream with compile-time constant `(lo_c, hi_c, c_off_b)`.
+local fn x86_ve_emit_clamped_const_stream(code: Words, idx_home: U32, lo_hi: U64, c_off_b: U32, exits: Words) -> Unit {
+    let clen = code.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let lo_c = u32_low(lo_hi);
+    let hi_c = u32_high(lo_hi);
+    if lo_c > VCLAMP_MAX_BOUND || hi_c > VCLAMP_MAX_BOUND || lo_c > hi_c ||
+        c_off_b < 1u32 || c_off_b > VPLAN_DISP_BIAS + VPLAN_MAX_DISP {
+        exits.push(ve_j(code, 0u32));
+        return;
+    }
+    if c_off_b >= VPLAN_DISP_BIAS {
+        let c_pos = c_off_b - VPLAN_DISP_BIAS;
+        prove c_pos <= VPLAN_MAX_DISP;
+        if lo_c > c_pos {
+            let req_lo = lo_c - c_pos;
+            prove req_lo >= 1u32 && req_lo <= VCLAMP_MAX_BOUND;
+            ve_nslot(code, RAX, idx_home, true, false);
+            ve_cmp(code, RAX, u32_pair(req_lo, 0u32), true);
+            exits.push(ve_j(code, X86_JCC_JB));
+        }
+        let hi_p1 = hi_c + 1u32;
+        if hi_p1 > c_pos {
+            let lim_hi = hi_p1 - c_pos;
+            prove lim_hi >= 1u32 && lim_hi <= VCLAMP_MAX_BOUND + 1u32;
+            ve_imm(code, RAX, u32_pair(lim_hi, 0u32), true);
+            ve_alu(code, OP_I32_EQ, true, RDX, RAX);
+            let _ = x86_cmov_rr(code, JCC_JG, true, RDX, RAX);
+        } else {
+            exits.push(ve_j(code, 0u32));
+        }
+    } else {
+        let c_neg = VPLAN_DISP_BIAS - c_off_b;
+        prove c_neg >= 1u32 && c_neg <= VPLAN_MAX_DISP;
+        let req_lo = lo_c + c_neg;
+        prove req_lo >= 1u32 && req_lo <= VCLAMP_MAX_BOUND + VPLAN_MAX_DISP;
+        ve_nslot(code, RAX, idx_home, true, false);
+        ve_cmp(code, RAX, u32_pair(req_lo, 0u32), true);
+        exits.push(ve_j(code, X86_JCC_JB));
+        let lim_hi = hi_c + 1u32 + c_neg;
+        prove lim_hi >= 2u32 && lim_hi <= VCLAMP_MAX_BOUND + 1u32 + VPLAN_MAX_DISP;
+        ve_imm(code, RAX, u32_pair(lim_hi, 0u32), true);
+        ve_alu(code, OP_I32_EQ, true, RDX, RAX);
+        let _ = x86_cmov_rr(code, JCC_JG, true, RDX, RAX);
+    }
+}
+
+// Widened 64-bit signed entry check for `VPLAN_FLAG_CLAMPED_INTERIOR` plans (Astra #7).
+// Uses ONLY RAX, RCX, RDX before frame allocation so scalar prefix/suffix iterations bail
+// immediately with zero frame setup, zero register saves, and zero `vzeroupper`.
+// Post-condition on fallthrough: RAX = vec_start (= i >= 0), RDX = int_hi <= end <= 2^31,
+// RCX = int_hi - vec_start >= min_rem, and for every clamped stream k:
+//   0 <= lo_k <= hi_k <= VCLAMP_MAX_BOUND and lo_k <= x + off_k <= hi_k for all x in [vec_start, int_hi).
+local fn x86_ve_emit_clamped_entry(ctx: &X86VecCtx, min_rem: U32) -> Unit {
+    let code = ctx.code; let tape = ctx.tape;
+    let clen = code.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let vplans = ctx.vplans; let poff = ctx.state[0];
+    let pflags = vplans[poff + VPLAN_F_FLAGS];
+    let signed_cmp = (pflags & VPLAN_FLAG_SIGNED_CMP) != 0u32;
+    let inclusive_le = (pflags & VPLAN_FLAG_INCLUSIVE_LE) != 0u32;
+    let idx_phi = vplans[poff + VPLAN_F_IDX_PHI];
+    let idx_home = (&tape.items[idx_phi]).prop_5;
+    let lim_row = vplans[poff + VPLAN_F_LIM_ROW];
+
+    // Step 1: Load i -> RAX, end -> RDX (both 0 <= RAX < RDX <= 0x7FFF_FFFF).
+    let lim_u = vp_unalias_it(tape, lim_row);
+    let lim_is_small_c = lim_u >= TAPE_FIRST_NODE && lim_u < tape.len() &&
+        (&tape.items[lim_u]).kind.raw() == OP_CONST &&
+        u32_high(constant_bits_at_it(tape, lim_u)) == 0u32 &&
+        u32_low(constant_bits_at_it(tape, lim_u)) < 2147483647u32;
+    ve_nslot(code, RAX, idx_home, true, false);
+    x86_ve_read_gp_ctx(ctx, lim_row, RDX, false);
+    if signed_cmp {
+        ve_alu(code, OP_I32_AND, false, RAX, RAX); ctx.exits.push(ve_j(code, X86_JCC_JL));
+        ve_alu(code, OP_I32_AND, false, RDX, RDX); ctx.exits.push(ve_j(code, X86_JCC_JL));
+    }
+    if inclusive_le {
+        if !lim_is_small_c {
+            ve_cmp(code, RDX, 2147483647u64, true); ctx.exits.push(ve_j(code, X86_JCC_JAE));
+        }
+        ve_add(code, RDX, 1u32, true);
+    } else if !signed_cmp && !lim_is_small_c {
+        ve_cmp(code, RDX, 2147483647u64, true); ctx.exits.push(ve_j(code, X86_JCC_JA));
+    }
+    ve_alu(code, OP_I32_EQ, true, RAX, RDX); ctx.exits.push(ve_j(code, X86_JCC_JAE));
+
+    // Step 2: Intersect running int_hi (RDX) and verify i >= lo_k - off_k for each clamped stream.
+    let s_cnt = vplans[poff + VPLAN_F_STREAM_CNT];
+    let s_off = vplans[poff + VPLAN_F_STREAMS_OFF];
+    let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+    var si = 0u32;
+    while si < s_cnt {
+        invariant si <= s_cnt
+        decreases s_cnt - si
+        let sf = vplans[s_off + si * VPLAN_STREAM_STRIDE + VSTREAM_F_FLAGS];
+        if (sf & VSTREAM_FLAG_CLAMPED) != 0u32 {
+            let ci = (sf >> VSTREAM_CLAMP_INV_SHIFT) & VSTREAM_CLAMP_INV_MASK;
+            let lo_row = vp_unalias_it(tape, vplans[inv_off + ci * VPLAN_INV_STRIDE]);
+            let c_off_b = vplans[inv_off + ci * VPLAN_INV_STRIDE + VINV_F_FLAGS];
+            let hi_row = vp_unalias_it(tape, vplans[inv_off + (ci + 1u32) * VPLAN_INV_STRIDE]);
+            let cfl = vplans[inv_off + (ci + 1u32) * VPLAN_INV_STRIDE + VINV_F_FLAGS];
+            let off_row = vp_unalias_it(tape, vplans[inv_off + (ci + 2u32) * VPLAN_INV_STRIDE]);
+            let has_inv = (cfl & VCLAMP_F_HAS_INV_OFF) != 0u32;
+            let inv_neg = (cfl & VCLAMP_F_INV_NEG) != 0u32;
+            let has_lo = (cfl & VCLAMP_F_HAS_LO) != 0u32;
+            let has_hi = (cfl & VCLAMP_F_HAS_HI) != 0u32;
+            let lo_is_c = !has_lo || (&tape.items[lo_row]).kind.raw() == OP_CONST;
+            let hi_is_c = !has_hi || (&tape.items[hi_row]).kind.raw() == OP_CONST;
+            let lo_c = if !has_lo { 0u32 } else if lo_is_c { u32_low(constant_bits_at_it(tape, lo_row)) } else { 0u32 };
+            let hi_c = if !has_hi { VCLAMP_MAX_BOUND } else if hi_is_c { u32_low(constant_bits_at_it(tape, hi_row)) } else { VCLAMP_MAX_BOUND };
+
+            if !has_inv && lo_is_c && hi_is_c {
+                x86_ve_emit_clamped_const_stream(code, idx_home, u32_pair(lo_c, hi_c), c_off_b, ctx.exits);
+            } else {
+                // Runtime bounds validity check: 0 <= lo_eff <= hi_eff <= VCLAMP_MAX_BOUND.
+                if !(lo_is_c && hi_is_c) {
+                    if lo_is_c {
+                        ve_imm(code, RAX, u32_pair(lo_c, 0u32), true);
+                    } else {
+                        x86_ve_read_gp_ctx(ctx, lo_row, RAX, false);
+                        let _ = x86_movsxd_rr(code, RAX, RAX);
+                        ve_alu(code, OP_I32_AND, true, RAX, RAX);
+                        ctx.exits.push(ve_j(code, X86_JCC_JL));
+                    }
+                    if hi_is_c {
+                        ve_imm(code, RCX, u32_pair(hi_c, 0u32), true);
+                    } else {
+                        x86_ve_read_gp_ctx(ctx, hi_row, RCX, false);
+                        let _ = x86_movsxd_rr(code, RCX, RCX);
+                        ve_cmp(code, RCX, u32_pair(VCLAMP_MAX_BOUND, 0u32), true);
+                        ctx.exits.push(ve_j(code, X86_JCC_JA));
+                    }
+                    ve_alu(code, OP_I32_EQ, true, RAX, RCX);
+                    ctx.exits.push(ve_j(code, JCC_JG));
+                } else if lo_c > VCLAMP_MAX_BOUND || hi_c > VCLAMP_MAX_BOUND || lo_c > hi_c {
+                    ctx.exits.push(ve_j(code, 0u32));
+                }
+
+                // Compute exact 64-bit signed off_k into RCX.
+                if has_inv {
+                    x86_ve_read_gp_ctx(ctx, off_row, RCX, false);
+                    let _ = x86_movsxd_rr(code, RCX, RCX);
+                    if inv_neg { let _ = x86_neg_r(code, true, RCX); }
+                    if c_off_b > VPLAN_DISP_BIAS {
+                        ve_add(code, RCX, c_off_b - VPLAN_DISP_BIAS, true);
+                    } else if c_off_b < VPLAN_DISP_BIAS {
+                        ve_sub(code, RCX, VPLAN_DISP_BIAS - c_off_b, true);
+                    }
+                } else if c_off_b >= VPLAN_DISP_BIAS {
+                    ve_imm(code, RCX, u32_pair(c_off_b - VPLAN_DISP_BIAS, 0u32), true);
+                } else {
+                    let neg_c = VPLAN_DISP_BIAS - c_off_b;
+                    ve_imm(code, RCX, u32_pair(0u32 - neg_c, U32_MAX), true);
+                }
+
+                // RDX = min_s64(RDX, (hi_eff + 1) - off_k).
+                if hi_is_c {
+                    ve_imm(code, RAX, u32_pair(hi_c + 1u32, 0u32), true);
+                } else {
+                    x86_ve_read_gp_ctx(ctx, hi_row, RAX, false);
+                    ve_add(code, RAX, 1u32, true);
+                }
+                ve_alu(code, OP_I32_SUB, true, RAX, RCX);
+                ve_alu(code, OP_I32_EQ, true, RDX, RAX);
+                let _ = x86_cmov_rr(code, JCC_JG, true, RDX, RAX);
+
+                // Check i + off_k >= lo_eff (signed 64-bit).
+                ve_nslot(code, RAX, idx_home, true, false);
+                ve_alu(code, OP_I32_ADD, true, RAX, RCX);
+                if lo_is_c {
+                    if lo_c == 0u32 {
+                        ve_alu(code, OP_I32_AND, true, RAX, RAX);
+                    } else {
+                        ve_cmp(code, RAX, u32_pair(lo_c, 0u32), true);
+                    }
+                    ctx.exits.push(ve_j(code, X86_JCC_JL));
+                } else {
+                    x86_ve_read_gp_ctx(ctx, lo_row, RCX, false);
+                    ve_alu(code, OP_I32_EQ, true, RAX, RCX);
+                    ctx.exits.push(ve_j(code, X86_JCC_JL));
+                }
+            }
+        }
+        si = si + 1u32;
+    }
+
+    // Step 3: Check i < int_hi (SIGNED, since int_hi may be negative!) and int_hi - i >= min_rem.
+    ve_nslot(code, RAX, idx_home, true, false);
+    ve_alu(code, OP_I32_EQ, true, RAX, RDX);
+    ctx.exits.push(ve_j(code, JCC_JGE));
+    ve_mov(code, RCX, RDX, true);
+    ve_alu(code, OP_I32_SUB, true, RCX, RAX);
+    ve_cmp(code, RCX, u32_pair(min_rem, 0u32), true);
+    ctx.exits.push(ve_j(code, X86_JCC_JB));
+}
+
+// Add exact signed 64-bit clamp offset `off_k` to RCX (and optionally RDX) during stream setup.
+local fn x86_ve_apply_clamp_off(ctx: &X86VecCtx, sf: U32, add_rdx: Bool) -> Unit {
+    let code = ctx.code; let tape = ctx.tape;
+    let clen = code.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let vplans = ctx.vplans; let poff = ctx.state[0];
+    let inv_off = vplans[poff + VPLAN_F_INVS_OFF];
+    let ci = (sf >> VSTREAM_CLAMP_INV_SHIFT) & VSTREAM_CLAMP_INV_MASK;
+    let c_off_b = vplans[inv_off + ci * VPLAN_INV_STRIDE + VINV_F_FLAGS];
+    let cfl = vplans[inv_off + (ci + 1u32) * VPLAN_INV_STRIDE + VINV_F_FLAGS];
+    if (cfl & VCLAMP_F_HAS_INV_OFF) != 0u32 {
+        let off_row = vplans[inv_off + (ci + 2u32) * VPLAN_INV_STRIDE];
+        x86_ve_read_gp(code, tape, off_row, RAX, false);
+        let _ = x86_movsxd_rr(code, RAX, RAX);
+        if (cfl & VCLAMP_F_INV_NEG) != 0u32 { let _ = x86_neg_r(code, true, RAX); }
+        ve_alu(code, OP_I32_ADD, true, RCX, RAX);
+        if add_rdx { ve_alu(code, OP_I32_ADD, true, RDX, RAX); }
+    }
+    if c_off_b > VPLAN_DISP_BIAS {
+        let pos_c = c_off_b - VPLAN_DISP_BIAS;
+        ve_add(code, RCX, pos_c, true);
+        if add_rdx { ve_add(code, RDX, pos_c, true); }
+    } else if c_off_b < VPLAN_DISP_BIAS {
+        let neg_c = VPLAN_DISP_BIAS - c_off_b;
+        ve_sub(code, RCX, neg_c, true);
+        if add_rdx { ve_sub(code, RDX, neg_c, true); }
+    }
 }
 
 fn x86_ve_emit_entry(ctx: &X86VecCtx, min_rem: U32) -> Unit {
@@ -1072,6 +1434,7 @@ fn x86_ve_emit_streams_setup(ctx: &X86VecCtx) -> Unit {
                 ve_slot(code, RAX, sptr_off + (si << 3), false);
             } else {
                 ve_slot(code, RCX, 64u32, true);
+                if (sf & VSTREAM_FLAG_CLAMPED) != 0u32 { x86_ve_apply_clamp_off(ctx, sf, false); }
                 if base_row != 0u32 {
                     let bty_r = (&tape.items[base_row]).item_type.raw();
                     let bw_r = is_wide(bty_r);
@@ -1095,12 +1458,24 @@ fn x86_ve_emit_streams_setup(ctx: &X86VecCtx) -> Unit {
             let aux_home = probes[pi + 4];
 
             if (sf & VSTREAM_FLAG_GATHER) != 0u32 {
-                ve_nslot(code, RAX, aux_home, true, false); ve_cmp(code, RAX, 0u64, true);
-                ctx.exits.push(ve_j(code, X86_JCC_JE)); ve_cmp(code, RAX, 1073741824u64, true);
-                ctx.exits.push(ve_j(code, X86_JCC_JAE)); ve_slot(code, RAX, glen_off + (si << 3), false);
+                let max_goff = if dmax > VPLAN_DISP_BIAS { dmax - VPLAN_DISP_BIAS } else { 0u32 };
+                ve_nslot(code, RAX, aux_home, true, false);
+                if max_goff == 0u32 {
+                    ve_cmp(code, RAX, 0u64, true); ctx.exits.push(ve_j(code, X86_JCC_JE));
+                } else {
+                    ve_cmp(code, RAX, u32_pair(max_goff, 0u32), true); ctx.exits.push(ve_j(code, X86_JCC_JBE));
+                }
+                ve_cmp(code, RAX, 1073741824u64, true); ctx.exits.push(ve_j(code, X86_JCC_JAE));
+                ve_slot(code, RAX, glen_off + (si << 3), false);
                 ve_nslot(code, RAX, slot_home, true, true); ve_slot(code, RAX, sptr_off + (si << 3), false);
             } else {
+                let skind_s = vplans[so + VSTREAM_F_STRIDE_KIND];
                 ve_slot(code, RCX, 64u32, true); ve_slot(code, RDX, 72u32, true);
+                if (sf & VSTREAM_FLAG_CLAMPED) != 0u32 { x86_ve_apply_clamp_off(ctx, sf, true); }
+                if skind_s == 2u32 {
+                    ve_sh(code, X86_SHIFT_SHL, 1u32, true, RCX);
+                    ve_sh(code, X86_SHIFT_SHL, 1u32, true, RDX);
+                }
                 if base_row != 0u32 {
                     let bw_c = is_wide((&tape.items[base_row]).item_type.raw());
                     x86_ve_read_gp(code, tape, base_row, RAX, bw_c); ve_alu(code, OP_I32_ADD, true, RCX, RAX);
@@ -1133,10 +1508,13 @@ local fn x86_ve_emit_gather_len_m1(ctx: &X86VecCtx) -> Unit {
     while gsi < g_scnt {
         invariant gsi <= g_scnt
         decreases g_scnt - gsi
-        let gsf = vplans[g_soff + gsi * VPLAN_STREAM_STRIDE + 5];
+        let gso = g_soff + gsi * VPLAN_STREAM_STRIDE;
+        let gsf = vplans[gso + 5];
         if (gsf & VSTREAM_FLAG_GATHER) != 0u32 && (gsf & VSTREAM_FLAG_RAW_PTR) == 0u32 {
+            let gdmax = vplans[gso + 3];
+            let sub_amt = 1u32 + (if gdmax > VPLAN_DISP_BIAS { gdmax - VPLAN_DISP_BIAS } else { 0u32 });
             ve_slot(code, RAX, g_loff + (gsi << 3), true);
-            ve_sub(code, RAX, 1u32, false);
+            ve_sub(code, RAX, sub_amt, false);
             ve_slot(code, RAX, g_loff + (gsi << 3), false);
         }
         gsi = gsi + 1u32;
@@ -1182,7 +1560,11 @@ fn x86_ve_emit_alias_checks(ctx: &X86VecCtx) -> Unit {
                         }
                         ve_alu(code, OP_I32_EQ, true, RAX, RDX); let j_ok = ve_j(code, X86_JCC_JBE);
                         if (of & VSTREAM_FLAG_GATHER) != 0u32 { ve_slot(code, RAX, glen_off + (oi << 3), true); } else {
-                            ve_slot(code, RAX, 88u32, true); let span = odmax - odmin;
+                            ve_slot(code, RAX, 88u32, true);
+                            if vplans[oo + VSTREAM_F_STRIDE_KIND] == 2u32 {
+                                ve_sh(code, X86_SHIFT_SHL, 1u32, true, RAX);
+                            }
+                            let span = odmax - odmin;
                             if span != 0u32 { ve_add(code, RAX, span, true); }
                         }
                         if osc != 0u32 { ve_sh(code, X86_SHIFT_SHL, osc, true, RAX); }
@@ -1374,14 +1756,32 @@ fn x86_ve_emit_bin_node(ctx: &X86VecCtx, dst: U32, a1: U32, a2: U32) -> Unit {
     }
     if bop == OP_VEC_MUL {
         if nscale == 2u32 { ve_vbin(code, x86_vex_spec(2u32, lpp, VOP_VPMULLD), dst, lv, rv); } else {
-            ve_vsh(code, 15u32, YT0, lv, 32u32);
-            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), YT0, YT0, rv);
-            ve_vsh(code, 15u32, YT1, rv, 32u32);
-            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), YT1, YT1, lv);
-            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPADDQ), YT0, YT0, YT1);
-            ve_vsh(code, 11u32, YT0, YT0, 32u32);
-            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), dst, lv, rv);
-            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPADDQ), dst, dst, YT0);
+            let l_lo32 = ((a1 >> 21) & 1u32) != 0u32;
+            let r_lo32 = ((a1 >> 22) & 1u32) != 0u32;
+            if l_lo32 && r_lo32 {
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), dst, lv, rv);
+            } else if r_lo32 {
+                ve_vsh(code, 15u32, YT0, lv, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), YT0, YT0, rv);
+                ve_vsh(code, 11u32, YT0, YT0, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), dst, lv, rv);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPADDQ), dst, dst, YT0);
+            } else if l_lo32 {
+                ve_vsh(code, 15u32, YT0, rv, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), YT0, YT0, lv);
+                ve_vsh(code, 11u32, YT0, YT0, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), dst, lv, rv);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPADDQ), dst, dst, YT0);
+            } else {
+                ve_vsh(code, 15u32, YT0, lv, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), YT0, YT0, rv);
+                ve_vsh(code, 15u32, YT1, rv, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), YT1, YT1, lv);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPADDQ), YT0, YT0, YT1);
+                ve_vsh(code, 11u32, YT0, YT0, 32u32);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPMULUDQ), dst, lv, rv);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPADDQ), dst, dst, YT0);
+            }
         }
         return;
     }
@@ -1872,6 +2272,9 @@ local fn x86_ve_try_fuse_load(ctx: &X86VecCtx, ni: U32, n_cnt: U32, is_skip: Boo
     if lsc != max_sc { return false; }
     let ldst = vplans[no + 1u32];
     let sid = la1 & 255u32;
+    if vplans[vplans[poff + VPLAN_F_STREAMS_OFF] + sid * VPLAN_STREAM_STRIDE + VSTREAM_F_STRIDE_KIND] != 1u32 {
+        return false;
+    }
     let disp_b = x86_vec_disp_bytes(vplans[no + 3u32], lsc);
     let n1 = no + VPLAN_NODE_STRIDE;
     let k1 = vplans[n1];
@@ -1997,6 +2400,26 @@ fn x86_ve_emit_dag_node(ctx: &X86VecCtx, ni: U32) -> Unit {
             x86_ve_sse_mem_base(code, dst, ptr_r, disp_b, false);
             return;
         }
+        let skind_l = vplans[vplans[poff + VPLAN_F_STREAMS_OFF] + sid * VPLAN_STREAM_STRIDE + VSTREAM_F_STRIDE_KIND];
+        if skind_l == 2u32 {
+            let diff2 = if max_scale > lsc { max_scale - lsc } else { 0u32 };
+            if diff2 == 0u32 {
+                ve_v256(code, YT0, ptr_r, disp_b, false);
+                if lsc == 2u32 {
+                    let _ = x86_vex_vec_bin_base(code, x86_vex_spec(1u32, 4u32, 0xC6u32), dst, YT0, ptr_r, disp_b + 32u32);
+                    ve_cb(code, 0x88u32, 1);
+                } else {
+                    let _ = x86_vex_vec_bin_base(code, x86_vex_spec(1u32, 5u32, 0xC6u32), dst, YT0, ptr_r, disp_b + 32u32);
+                    ve_cb(code, 0x00u32, 1);
+                }
+                let _ = x86_vex_vpermq(code, dst, dst, 0xD8u32);
+            } else {
+                ve_v256(code, YT0, ptr_r, disp_b, false);
+                let _ = x86_vex_vec_bin_imm(code, x86_vex_spec(1u32, 4u32, 0xC6u32), YT0, YT0, YT0, 0x88u32);
+                let _ = x86_vex_vpermq(code, dst, YT0, 0x08u32);
+            }
+            return;
+        }
         let diff = if max_scale > lsc { max_scale - lsc } else { 0u32 };
         if diff == 0u32 { ve_v256(code, dst, ptr_r, disp_b, false); }
         else if diff == 1u32 { ve_v128(code, dst, ptr_r, disp_b, false); }
@@ -2018,34 +2441,46 @@ fn x86_ve_emit_dag_node(ctx: &X86VecCtx, ni: U32) -> Unit {
     }
     if k == VEC_PLAN_GATHER {
         let sid = a1 & 255u32; let gsc = (a1 >> 8) & 3u32;
+        let g_off = (a1 >> 16) & 65535u32;
+        let g_disp_b = g_off << gsc;
         let iv = a2 & 255u32; let lanes = vplans[poff + VPLAN_F_LANES];
         let g_so = vplans[poff + VPLAN_F_STREAMS_OFF] + sid * VPLAN_STREAM_STRIDE;
-        if (vplans[g_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 {
-            let _ = x86_vex_vec_movemask_dst(code, 1u32, lanes == 8u32, RAX, iv);
-            let _ = x86_test_rr(code, false, RAX, RAX);
-            ctx.gather_exits.push(ve_j(code, X86_JCC_JNZ));
-        } else {
-            let lpp = if lanes == 4u32 { 1u32 } else { 5u32 };
-            let _ = x86_vex_vec_bin_base(code, x86_vex_spec(2u32, lpp, 88u32), YT0, 0u32, RSP, ctx.state[6] + (sid << 3));
-            ve_vbin(code, x86_vex_spec(2u32, lpp, VOP_VPMINUD), YT0, iv, YT0);
-            ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPCMPEQD), YT0, YT0, iv);
-            if lanes == 4u32 {
-                let _ = x86_vex_vec_movemask_dst(code, 0u32, false, RAX, YT0);
-                ve_cmp(code, RAX, 65535u64, false);
+        let skip_chk = sid < 8u32 && ctx.state.length > 15u32 + sid && ctx.state[15u32 + sid] == iv;
+        if !skip_chk {
+            if (vplans[g_so + 5] & VSTREAM_FLAG_RAW_PTR) != 0u32 {
+                let _ = x86_vex_vec_movemask_dst(code, 1u32, lanes == 8u32, RAX, iv);
+                let _ = x86_test_rr(code, false, RAX, RAX);
+                ctx.gather_exits.push(ve_j(code, X86_JCC_JNZ));
             } else {
-                let _ = x86_vex_vpmovmskb_rr(code, RAX, YT0); ve_cmp(code, RAX, U64_LOW32_MASK, false);
+                let lpp = if lanes == 4u32 { 1u32 } else { 5u32 };
+                let _ = x86_vex_vec_bin_base(code, x86_vex_spec(2u32, lpp, 88u32), YT0, 0u32, RSP, ctx.state[6] + (sid << 3));
+                ve_vbin(code, x86_vex_spec(2u32, lpp, VOP_VPMINUD), YT0, iv, YT0);
+                ve_vbin(code, x86_vex_spec(1u32, lpp, VOP_VPCMPEQD), YT0, YT0, iv);
+                if lanes == 4u32 {
+                    let _ = x86_vex_vec_movemask_dst(code, 0u32, false, RAX, YT0);
+                    ve_cmp(code, RAX, 65535u64, false);
+                } else {
+                    let _ = x86_vex_vpmovmskb_rr(code, RAX, YT0); ve_cmp(code, RAX, U64_LOW32_MASK, false);
+                }
+                ctx.gather_exits.push(ve_j(code, X86_JCC_JNZ));
             }
-            ctx.gather_exits.push(ve_j(code, X86_JCC_JNZ));
+            if sid < 8u32 && ctx.state.length > 15u32 + sid {
+                ctx.state[15u32 + sid] = iv;
+            }
         }
         let ptr_r = x86_ve_stream_ptr_reg(ctx, sid, RAX);
+        if lanes == 4u32 && sid < X86_VE_MAX_REG_STREAMS && dst != iv {
+            x86_ve_emit_gather4_scalar(ctx, dst, ptr_r, iv, gsc, g_disp_b);
+            return;
+        }
         let g128 = gsc == 2u32 && lanes == 4u32;
         ve_vbin(code, if g128 { vsp128(VOP_VPCMPEQD) } else { vsp(VOP_VPCMPEQD) }, YT1, YT1, YT1);
         let gflags = gsc | (if gsc == 3u32 { 8u32 } else { 0u32 }) | (if g128 { 16u32 } else { 0u32 });
         if dst != iv && dst != YT1 && iv != YT1 {
-            x86_ve_vgather(code, dst, ptr_r, iv, YT1, gflags);
+            x86_ve_vgather_disp(code, dst, u32_pair(ptr_r, g_disp_b), iv, YT1, gflags);
         } else if dst == iv && iv != YT0 && iv != YT1 {
             ve_vbin(code, if g128 { vsp128(VOP_VPAND) } else { vsp(VOP_VPAND) }, YT0, iv, iv);
-            x86_ve_vgather(code, dst, ptr_r, YT0, YT1, gflags);
+            x86_ve_vgather_disp(code, dst, u32_pair(ptr_r, g_disp_b), YT0, YT1, gflags);
         } else {
             code[1] = code[1] | CODE_FLAG_EMIT_ERR;
         }
@@ -2175,6 +2610,7 @@ fn x86_ve_vmovq_store_base(code: Words, src: U32, base: U32, disp: U32) -> Unit 
 fn x86_ve_fold_accs_to_buf(ctx: &X86VecCtx) -> Unit {
     let code = ctx.code; let vplans = ctx.vplans;
     let poff = ctx.state[0]; let is_v3 = ctx.state[1] != 0u32;
+    let lanes_f = vplans[poff + VPLAN_F_LANES];
     let acc_cnt = vplans[poff + VPLAN_F_ACC_CNT]; let acc_off = vplans[poff + VPLAN_F_ACCS_OFF];
     let out_off = ctx.state[9];
 
@@ -2231,8 +2667,10 @@ fn x86_ve_fold_accs_to_buf(ctx: &X86VecCtx) -> Unit {
                     else if rk == VEC_RED_MAX_S { OP_VEC_SMAX }
                     else { OP_VEC_UMAX };
                 if is_v3 {
-                    let _ = x86_vex_extract128(code, YT0, av, 1u32, false);
-                    x86_ve_emit_bin_node(ctx, av, bop | (asc << 16), av | (YT0 << 8));
+                    if (lanes_f << asc) >= 32u32 {
+                        let _ = x86_vex_extract128(code, YT0, av, 1u32, false);
+                        x86_ve_emit_bin_node(ctx, av, bop | (asc << 16), av | (YT0 << 8));
+                    }
                     let _ = x86_vex_vpshufd(code, YT0, av, 0xEEu32, false);
                     x86_ve_emit_bin_node(ctx, av, bop | (asc << 16), av | (YT0 << 8));
                     if asc == 2u32 {
@@ -2802,11 +3240,26 @@ fn x86_ve_emit_dag_loop(ctx: &X86VecCtx) -> U32 {
     let clob_xmm = (if used_top >= 14u32 { 16383u32 } else { (1u32 << used_top) - 1u32 }) | (1u32 << 14) | (1u32 << 15);
     ctx.state[3] = ctx.state[3] & clob_xmm;
     let n_reg_s0 = if s_cnt < X86_VE_MAX_REG_STREAMS { s_cnt } else { X86_VE_MAX_REG_STREAMS };
-    ctx.state[12] = ((1u32 << n_reg_s0) - 1u32) | 192u32;
+    var has_gather4 = false;
+    if is_v3 && lanes == 4u32 && s_cnt <= 3u32 {
+        var gi_s = 0u32;
+        while gi_s < n_cnt {
+            invariant gi_s <= n_cnt
+            decreases n_cnt - gi_s
+            if vplans[n_off + gi_s * VPLAN_NODE_STRIDE] == VEC_PLAN_GATHER {
+                has_gather4 = true;
+                break;
+            }
+            gi_s = gi_s + 1u32;
+        }
+    }
+    ctx.state[12] = if has_gather4 { 255u32 } else { ((1u32 << n_reg_s0) - 1u32) | 192u32 };
 
-    if is_skip { (&tape.items[hdr]).prop_1 = code[0]; }
+    let is_clamped = (vplans[poff + VPLAN_F_FLAGS] & VPLAN_FLAG_CLAMPED_INTERIOR) != 0u32;
+    if is_skip || is_clamped { (&tape.items[hdr]).prop_1 = code[0]; }
 
-    x86_ve_emit_entry(ctx, lanes); let entry_exit_cnt = ctx.exits.length;
+    if is_clamped { x86_ve_emit_clamped_entry(ctx, lanes); } else { x86_ve_emit_entry(ctx, lanes); }
+    let entry_exit_cnt = ctx.exits.length;
 
     x86_ve_frame_enter(ctx);
 
@@ -2889,30 +3342,63 @@ fn x86_ve_emit_dag_loop(ctx: &X86VecCtx) -> U32 {
 
     let _ = x86_align_nops(code, X86_ALIGN_VLOOP); let loop_pc = code[0];
 
+    while ctx.state.length < 24u32 { ctx.state.push(U32_MAX); }
+    var gi_init = 0u32;
+    while gi_init < 9u32 {
+        invariant gi_init <= 9u32
+        decreases 9u32 - gi_init
+        ctx.state[15u32 + gi_init] = U32_MAX;
+        gi_init = gi_init + 1u32;
+    }
+
     var hit_jump = 0u32;
     var ni = 0u32;
     while ni < n_cnt {
         invariant ni <= n_cnt
         decreases n_cnt - ni
         let no = n_off + ni * VPLAN_NODE_STRIDE;
+        let nk_cur = vplans[no];
         var handled_narrow = false;
-        if is_v3 && vplans[no] == VEC_PLAN_LOAD {
+        if is_v3 && nk_cur == VEC_PLAN_LOAD {
             let lsc = (vplans[no + 2] >> 8) & 3u32; let max_sc = vplans[poff + VPLAN_F_SCALE];
-            if max_sc >= lsc + 2u32 {
-                let sid = vplans[no + 2] & 255u32; let ptr_r = x86_ve_stream_ptr_reg(ctx, sid, RAX);
+            let sid_n = vplans[no + 2] & 255u32;
+            if max_sc >= lsc + 2u32 && vplans[s_off + sid_n * VPLAN_STREAM_STRIDE + VSTREAM_F_STRIDE_KIND] == 1u32 {
+                let ptr_r = x86_ve_stream_ptr_reg(ctx, sid_n, RAX);
                 let db = x86_vec_disp_bytes(vplans[no + 3], lsc);
                 if max_sc - lsc >= 3u32 { x86_ve_vmovd_load_base(code, vplans[no + 1], ptr_r, db); }
                 else { x86_ve_vmovq_load_base(code, vplans[no + 1], ptr_r, db); }
                 handled_narrow = true;
             }
         }
-        if !handled_narrow && is_v3 && n_cnt - ni >= 2u32 && vplans[no] == VEC_PLAN_LOAD {
+        if !handled_narrow && is_v3 && n_cnt - ni >= 2u32 && nk_cur == VEC_PLAN_LOAD {
             if x86_ve_try_fuse_load(ctx, ni, n_cnt, is_skip) {
+                let f_no = no + VPLAN_NODE_STRIDE;
+                let f_k = vplans[f_no];
+                if f_k != VEC_PLAN_REDUCE {
+                    let f_dst = vplans[f_no + 1u32];
+                    var gi_f = 0u32;
+                    while gi_f < 9u32 {
+                        invariant gi_f <= 9u32
+                        decreases 9u32 - gi_f
+                        if ctx.state[15u32 + gi_f] == f_dst { ctx.state[15u32 + gi_f] = U32_MAX; }
+                        gi_f = gi_f + 1u32;
+                    }
+                }
                 ni = ni + 2u32;
                 continue;
             }
         }
         if !handled_narrow { x86_ve_emit_dag_node(ctx, ni); }
+        if nk_cur != VEC_PLAN_STORE && nk_cur != VEC_PLAN_REDUCE && nk_cur != VEC_PLAN_PRED_COUNT {
+            let cur_dst = vplans[no + 1u32];
+            var gi_c = 0u32;
+            while gi_c < 9u32 {
+                invariant gi_c <= 9u32
+                decreases 9u32 - gi_c
+                if ctx.state[15u32 + gi_c] == cur_dst { ctx.state[15u32 + gi_c] = U32_MAX; }
+                gi_c = gi_c + 1u32;
+            }
+        }
         ni = ni + 1;
     }
     if is_skip {
@@ -2928,7 +3414,8 @@ fn x86_ve_emit_dag_loop(ctx: &X86VecCtx) -> U32 {
         decreases s_cnt - si
         let so = s_off + si * VPLAN_STREAM_STRIDE;
         if (vplans[so + 5] & VSTREAM_FLAG_GATHER) == 0u32 {
-            let bump = lanes << vplans[so + 4];
+            let skind_b = vplans[so + VSTREAM_F_STRIDE_KIND];
+            let bump = (lanes << vplans[so + 4]) << (if skind_b == 2u32 { 1u32 } else { 0u32 });
             if si < X86_VE_MAX_REG_STREAMS { ve_add(code, R8 + si, bump, true); } else {
                 ve_slot(code, RAX, ctx.state[5] + (si << 3), true); ve_add(code, RAX, bump, true);
                 ve_slot(code, RAX, ctx.state[5] + (si << 3), false);
@@ -2998,7 +3485,7 @@ fn x86_ve_emit_dag_loop(ctx: &X86VecCtx) -> U32 {
     let done_pc = code[0];
     x86_ve_patch_range(code, ctx.exits, 0u32, entry_exit_cnt, done_pc);
     x86_ve_patch_list(code, &end_jumps, done_pc);
-    if is_skip { 2u32 } else { 1u32 }
+    if is_skip || is_clamped { 2u32 } else { 1u32 }
 }
 
 fn x86_ve_emit_prefix_scan(ctx: &X86VecCtx) -> U32 {
@@ -7311,7 +7798,20 @@ fn x86_emit_vec_plan_at_ex(code: Words, tape: &InstructionTape, hdr_win: U64, pa
     let is_v3 = x86_v3(code);
 
     let s_pis: Array<U32> = [];
-    let xmm_mask = x86_ve_xmm_live_mask(tape) | (if win_abi { 0xFFC0u32 } else { 0u32 });
+    // Cache function-wide XMM live mask in the dedicated VPLAN_TBL_CACHE_WORD slot
+    // (preserving vplans[3] = target_profile_lo) so multiple plans scan the tape once.
+    let idx_off_c = if vlen >= VPLAN_TBL_HDR_WORDS { vplans[2] } else { 0u32 };
+    let has_cache_slot = vlen > VPLAN_TBL_CACHE_WORD &&
+        idx_off_c + 1u32 < vlen &&
+        vplans[idx_off_c + 1u32] > VPLAN_TBL_CACHE_WORD;
+    let live_xmm = if has_cache_slot && (vplans[VPLAN_TBL_CACHE_WORD] & U32_SIGN_BIT) != 0u32 {
+        vplans[VPLAN_TBL_CACHE_WORD] & 65535u32
+    } else {
+        let m = x86_ve_xmm_live_mask(tape);
+        if has_cache_slot { vplans[VPLAN_TBL_CACHE_WORD] = U32_SIGN_BIT | (m & 65535u32); }
+        m
+    };
+    let xmm_mask = live_xmm | (if win_abi { 0xFFC0u32 } else { 0u32 });
     let exits: Array<U32> = []; let gather_exits: Array<U32> = [];
     let save_ymm = if is_v3 && tape.header_has_flag(TAPE_FLAG_VECTOR) { 1u32 } else { 0u32 };
     let state: Array<U32> = [
