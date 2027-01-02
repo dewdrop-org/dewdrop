@@ -6,12 +6,14 @@
 //   ../build/language-service/     dewdrop.wasm, gzipped (from `just language-service`)
 //   ../stdlib/                     the runtime files the playground adds to a build
 //   ../scripts/install.{sh,ps1}    the installers the home page points at
+//   ../benchmarks/**/RESULTS*.md   turned into js/bench-data.js by bench-data.mjs
 
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { build } from 'esbuild';
+import { writeBenchData } from './bench-data.mjs';
 
 const here = import.meta.dirname, repo = path.join(here, '..'), dist = path.join(here, 'dist');
 const from = (...p) => path.join(repo, ...p), to = (...p) => path.join(dist, ...p);
@@ -21,6 +23,9 @@ if (!fs.existsSync(compiler)) {
   console.error('build/language-service/dewdrop.wasm is missing. Run `just language-service` in the repo first.');
   process.exit(1);
 }
+
+// The benchmarks page reads its numbers from the results files in this commit.
+writeBenchData();
 
 fs.rmSync(dist, { recursive: true, force: true });
 fs.cpSync(path.join(here, 'public'), dist, { recursive: true });
