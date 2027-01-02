@@ -113,6 +113,7 @@ REQUIRED_POSITIVE_FIXTURES = [
     ("fixtures/lean/wave10_ite_subst_list_mem_derive_deceq.lean", None),
     ("fixtures/lean/wave11_nat_cmp_kstep_refine_destruct.lean", None),
     ("fixtures/lean/wave12_nat_fin_dec_change_caseson_rw.lean", None),
+    ("fixtures/lean/b02_trailing_tactics_pos.lean", None),
 ]
 
 OPTIONAL_POSITIVE_FIXTURES = [
@@ -211,6 +212,24 @@ REQUIRED_NEGATIVE_FIXTURES = [
     ("fixtures/lean/wave12_neg_ho_prop_theorem.lean", 4),
     ("fixtures/lean/wave12_neg_change_wildcard.lean", 4),
     ("fixtures/lean/wave12_neg_seq_branch_no_trap.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_rfl.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_sorry.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_bogus.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_multiline.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_parens.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_brace.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_omega.lean", 4),
+    ("fixtures/lean/b02_neg_simp_trailing_rfl.lean", 4),
+    ("fixtures/lean/b02_neg_simp_trailing_simp.lean", 4),
+    ("fixtures/lean/b02_neg_simp_trailing_omega.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_any_goals.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_first.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_after_64_done.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_bullet_done.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_bullet_skip.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_bullet_try.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_bare_bullet.lean", 4),
+    ("fixtures/lean/b02_neg_trailing_1024_cap_try_rfl.lean", 4),
 ]
 
 OPTIONAL_NEGATIVE_FIXTURES = [
