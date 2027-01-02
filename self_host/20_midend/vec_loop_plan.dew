@@ -11,6 +11,7 @@
 
 const VPLAN_MAGIC: U32 = 0x5650_4C4E // "VPLN"
 const VPLAN_TBL_HDR_WORDS: U32 = 4
+const VPLAN_TBL_CACHE_WORD: U32 = 4  // Dedicated 5th header word (backend XMM-mask cache; preserves vplans[3])
 const VPLAN_REC_HDR_WORDS: U32 = 24
 const VPLAN_STREAM_STRIDE: U32 = 8
 const VPLAN_INV_STRIDE: U32 = 2
@@ -1304,6 +1305,7 @@ local fn vp_emit_plan_fields(vplans: Words, plan_idx_buf: Words, b: VpEmitBufs, 
         vplans.push(0u32);
         vplans.push(0u32);
         vplans.push(meta_pack[7]);
+        vplans.push(0u32); // VPLAN_TBL_CACHE_WORD: dedicated backend scratch slot (vplans[3] preserved)
     }
     let hinfo = b.hinfo;
     let plan_off = vplans.length;
@@ -3420,6 +3422,33 @@ fn vp_classify_raw_mem_op_it(tape: &InstructionTape, id: U32) -> U32 {
     U32_MAX
 }
 
+// Verify that a raw-pointer OP_MEM_LOAD uses native 64-bit address construction (`OP_I64_ADD`)
+// and native 64-bit element scaling (`OP_I64_SHL` / `OP_I64_MUL` when `scale > 0`), rejecting
+// 32-bit wrapping shifts/muls/adds before 64-bit pointer arithmetic.
+fn vp_raw_addr_is_wide64_it(tape: &InstructionTape, load_id: U32, owner: U32, scale: U32) -> Bool {
+    returns(r => r || !r)
+    let n_nodes = tape.len();
+    if load_id < TAPE_FIRST_NODE || load_id >= n_nodes { return false; }
+    if (&tape.items[load_id]).kind.raw() != OP_MEM_LOAD { return false; }
+    let addr = vp_unalias_it(tape, (&tape.items[load_id]).prop_1);
+    if addr < TAPE_FIRST_NODE || addr >= n_nodes { return false; }
+    if (&tape.items[addr]).kind.raw() != OP_I64_ADD { return false; }
+    let al = vp_unalias_it(tape, (&tape.items[addr]).prop_1);
+    let ar = vp_unalias_it(tape, (&tape.items[addr]).prop_2);
+    var off = 0u32;
+    if al == owner { off = ar; }
+    else if ar == owner { off = al; }
+    else { return false; }
+    if off < TAPE_FIRST_NODE || off >= n_nodes { return false; }
+    if (&tape.items[off]).kind.raw() == OP_REBRAND {
+        off = vp_unalias_it(tape, (&tape.items[off]).prop_1);
+        if off < TAPE_FIRST_NODE || off >= n_nodes { return false; }
+    }
+    if scale == 0u32 { return true; }
+    let eop = (&tape.items[off]).kind.raw();
+    eop == OP_I64_SHL || eop == OP_I64_MUL
+}
+
 fn vp_peel_scaled_idx_it(tape: &InstructionTape, off_in: U32, scale: U32) -> U32 {
     returns(r => r == 0u32 || r >= TAPE_FIRST_NODE)
     let n_nodes = tape.len();
@@ -5362,11 +5391,12 @@ recursive fn vp_lower_expr_it(tape: &InstructionTape, ctx: VecPlanCtxIt, prof: T
                     if target_profile_has_avx2(prof) && !vp_is_wide_idx_ty((&tape.items[idx_phi]).item_type.raw()) &&
                         (ctx.hinfo[9] & VPLAN_FLAG_LIM_SUB) == 0u32 &&
                         (ctx.hinfo.length <= 11u32 || ctx.hinfo[11] == 0u32) {
-                        // Raw-pointer clamped streams disallow 32-bit outer `row_base` or `extra_disp`
-                        // because 32-bit wrapping outer additions can diverge from 64-bit pointer arithmetic.
-                        let g_base_ok = g_base == 0u32 ||
-                            (vp_is_wide_idx_ty((&tape.items[g_base]).item_type.raw()) &&
-                             vp_is_live_inv_base_it(tape, g_base, hdr, ctx.inv_phis));
+                        // Raw-pointer clamped streams require native 64-bit address add & scaling and
+                        // disallow 32-bit outer `row_base` or `extra_disp` to prevent 32-bit wraparound.
+                        let g_base_ok = vp_raw_addr_is_wide64_it(tape, id, owner, lscale) &&
+                            (g_base == 0u32 ||
+                             (vp_is_wide_idx_ty((&tape.items[g_base]).item_type.raw()) &&
+                              vp_is_live_inv_base_it(tape, g_base, hdr, ctx.inv_phis)));
                         let cl_raw: Array<U32> = [];
                         if g_base_ok && vp_parse_clamped_addr_it(tape, g_idx, ctx, &cl_raw) &&
                             cl_raw[0] == 0u32 && cl_raw[1] == VPLAN_DISP_BIAS {
@@ -6049,7 +6079,9 @@ local fn vp_all_loads_lowered_it(tape: &InstructionTape, ctx: VecPlanCtxIt, body
                 let is_raw_c = (mcls & VSTREAM_FLAG_RAW_PTR) != 0u32;
                 let cl_idx_n = if is_raw_c { vp_unwrap_i64_ext_it(tape, mo[2]) } else { mo[2] };
                 if !vp_parse_clamped_addr_it(tape, cl_idx_n, ctx, &cl_chk) { return false; }
-                if is_raw_c && (cl_chk[0] != 0u32 || cl_chk[1] != VPLAN_DISP_BIAS || mo[4] != VPLAN_DISP_BIAS) {
+                if is_raw_c &&
+                    (!vp_raw_addr_is_wide64_it(tape, lid, owner, lscale) ||
+                     cl_chk[0] != 0u32 || cl_chk[1] != VPLAN_DISP_BIAS || mo[4] != VPLAN_DISP_BIAS) {
                     return false;
                 }
                 let d_cl = vp_combine_disp(cl_chk[1], mo[4]);
@@ -9080,7 +9112,8 @@ fn vec_plan_validate_it(tape: &InstructionTape, vplans: Words, plan_off: U32, pr
                 return VPLAN_ERR_OOB_STREAM;
             }
             if (sf & VSTREAM_FLAG_RAW_PTR) != 0u32 {
-                if vplans[so + VSTREAM_F_DISP_MIN] != VPLAN_DISP_BIAS ||
+                if !vp_raw_addr_is_wide64_it(tape, vplans[so + 6u32], s_own, vplans[so + VSTREAM_F_SCALE]) ||
+                    vplans[so + VSTREAM_F_DISP_MIN] != VPLAN_DISP_BIAS ||
                     vplans[so + VSTREAM_F_DISP_MAX] != VPLAN_DISP_BIAS ||
                     (s_base != 0u32 && !vp_is_wide_idx_ty((&tape.items[s_base]).item_type.raw())) {
                     return VPLAN_ERR_OOB_STREAM;
