@@ -1688,38 +1688,553 @@ def _extract_innermost_backedge_loop(asm: str, backedge_re: str) -> str:
     return "\n".join(line for _, line in addr_lines[start_idx : backedge_idx + 1])
 
 
-def _extract_wasm_code_bodies(wasm: bytes) -> list[bytes]:
+def _read_wasm_uleb(buf: bytes, p: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while True:
+        if p >= n:
+            raise AssertionError("truncated ULEB128 in Wasm module")
+        b = buf[p]
+        p += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, p
+        shift += 7
+        if shift > 63:
+            raise AssertionError("overlong ULEB128 in Wasm module")
+
+
+def _read_wasm_sleb(buf: bytes, p: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while True:
+        if p >= n:
+            raise AssertionError("truncated SLEB128 in Wasm module")
+        b = buf[p]
+        p += 1
+        val |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            if b & 0x40:
+                val -= 1 << shift
+            return val, p
+        if shift > 63:
+            raise AssertionError("overlong SLEB128 in Wasm module")
+
+
+def _parse_wasm_module(
+    wasm: bytes,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]], list[bytes]]:
+    """Parse Type, Import, Function, and Code sections of a Wasm v1 binary."""
     if not wasm.startswith(b"\x00asm\x01\x00\x00\x00"):
         raise AssertionError("output is not a valid Wasm v1 module")
     pos = 8
-
-    def read_uleb(buf: bytes, p: int) -> tuple[int, int]:
-        val = 0
-        shift = 0
-        while True:
-            b = buf[p]
-            p += 1
-            val |= (b & 0x7F) << shift
-            if not (b & 0x80):
-                return val, p
-            shift += 7
-
+    types: list[tuple[int, int]] = []
+    imp_func_types: list[tuple[int, int]] = []
+    def_func_types: list[tuple[int, int]] = []
+    bodies: list[bytes] = []
     while pos < len(wasm):
         sid = wasm[pos]
         pos += 1
-        slen, pos = read_uleb(wasm, pos)
+        slen, pos = _read_wasm_uleb(wasm, pos)
+        if pos + slen > len(wasm):
+            raise AssertionError(f"truncated Wasm section {sid}")
         sec = wasm[pos : pos + slen]
         pos += slen
-        if sid == 10:
-            p = 0
-            count, p = read_uleb(sec, p)
-            bodies: list[bytes] = []
-            for _ in range(count):
-                sz, p = read_uleb(sec, p)
+        p = 0
+        if sid == 1:  # Type section
+            cnt, p = _read_wasm_uleb(sec, p)
+            for _ in range(cnt):
+                if p >= len(sec) or sec[p] != 0x60:
+                    raise AssertionError("invalid Wasm functype tag")
+                p += 1
+                np, p = _read_wasm_uleb(sec, p)
+                p += np
+                nr, p = _read_wasm_uleb(sec, p)
+                p += nr
+                types.append((np, nr))
+        elif sid == 2:  # Import section
+            cnt, p = _read_wasm_uleb(sec, p)
+            for _ in range(cnt):
+                ml, p = _read_wasm_uleb(sec, p)
+                p += ml
+                nl, p = _read_wasm_uleb(sec, p)
+                p += nl
+                kind = sec[p]
+                p += 1
+                if kind == 0x00:  # func
+                    ti, p = _read_wasm_uleb(sec, p)
+                    imp_func_types.append(types[ti])
+                elif kind == 0x01:  # table
+                    p += 1  # elemtype
+                    fl = sec[p]
+                    p += 1
+                    _, p = _read_wasm_uleb(sec, p)
+                    if fl & 1:
+                        _, p = _read_wasm_uleb(sec, p)
+                elif kind == 0x02:  # memory
+                    fl = sec[p]
+                    p += 1
+                    _, p = _read_wasm_uleb(sec, p)
+                    if fl & 1:
+                        _, p = _read_wasm_uleb(sec, p)
+                elif kind == 0x03:  # global
+                    p += 2
+                else:
+                    raise AssertionError(f"unknown Wasm import kind {kind:#x}")
+        elif sid == 3:  # Function section
+            cnt, p = _read_wasm_uleb(sec, p)
+            for _ in range(cnt):
+                ti, p = _read_wasm_uleb(sec, p)
+                def_func_types.append(types[ti])
+        elif sid == 10:  # Code section
+            cnt, p = _read_wasm_uleb(sec, p)
+            for _ in range(cnt):
+                sz, p = _read_wasm_uleb(sec, p)
+                if p + sz > len(sec):
+                    raise AssertionError("truncated Wasm function body")
                 bodies.append(sec[p : p + sz])
                 p += sz
-            return bodies
-    raise AssertionError("Wasm module missing code section")
+    if not bodies:
+        raise AssertionError("Wasm module missing code section")
+    if len(def_func_types) != len(bodies):
+        raise AssertionError(
+            f"Wasm function/code count mismatch: {len(def_func_types)} != {len(bodies)}"
+        )
+    return types, imp_func_types, def_func_types, bodies
+
+
+def _scan_wasm_body_ops(body: bytes) -> list[tuple[int, int, int]]:
+    """Decode a Wasm function body into (offset, opcode, imm) tuples (fail-closed)."""
+    p = 0
+    local_groups, p = _read_wasm_uleb(body, p)
+    for _ in range(local_groups):
+        _, p = _read_wasm_uleb(body, p)
+        p += 1  # valtype
+
+    ops: list[tuple[int, int, int]] = []
+    n = len(body)
+    while p < n:
+        off = p
+        op = body[p]
+        p += 1
+        imm = 0
+        if op in (0x02, 0x03, 0x04):  # block, loop, if (s33 blocktype)
+            imm, p = _read_wasm_sleb(body, p)
+        elif op in (
+            0x0C, 0x0D, 0x10, 0x12,
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+            0x3F, 0x40, 0xD0, 0xD2,
+        ):
+            imm, p = _read_wasm_uleb(body, p)
+        elif op == 0x0E:  # br_table
+            cnt, p = _read_wasm_uleb(body, p)
+            for _ in range(cnt + 1):
+                _, p = _read_wasm_uleb(body, p)
+        elif op in (0x11, 0x13):  # call_indirect, return_call_indirect
+            imm, p = _read_wasm_uleb(body, p)
+            _, p = _read_wasm_uleb(body, p)
+        elif op == 0x1C:  # select t*
+            cnt, p = _read_wasm_uleb(body, p)
+            p += cnt
+        elif 0x28 <= op <= 0x3E:  # memory load/store (flags/align + optional memidx + offset)
+            flags, p = _read_wasm_uleb(body, p)
+            if flags & 0x40:
+                _, p = _read_wasm_uleb(body, p)
+            imm, p = _read_wasm_uleb(body, p)
+        elif op in (0x41, 0x42):  # i32.const, i64.const
+            imm, p = _read_wasm_sleb(body, p)
+        elif op == 0x43:  # f32.const
+            p += 4
+        elif op == 0x44:  # f64.const
+            p += 8
+        elif op in (0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B, 0xD1) or (0x45 <= op <= 0xC4):
+            pass
+        elif op == 0xFC:  # misc prefix
+            sub, p = _read_wasm_uleb(body, p)
+            imm = sub
+            if sub in (8, 10, 12, 14):  # memory.init, memory.copy, table.init, table.copy
+                _, p = _read_wasm_uleb(body, p)
+                _, p = _read_wasm_uleb(body, p)
+            elif sub in (9, 11, 13, 15, 16, 17):  # data.drop, memory.fill, elem.drop, table.grow/size/fill
+                _, p = _read_wasm_uleb(body, p)
+            elif not (0 <= sub <= 7):
+                raise AssertionError(f"unknown Wasm 0xFC subop {sub} at body+{off}")
+        elif op == 0xFD:  # simd prefix
+            sub, p = _read_wasm_uleb(body, p)
+            imm = sub
+            if sub <= 11 or sub in (92, 93):  # v128 load/store
+                flags, p = _read_wasm_uleb(body, p)
+                if flags & 0x40:
+                    _, p = _read_wasm_uleb(body, p)
+                _, p = _read_wasm_uleb(body, p)
+            elif sub in (12, 13):  # v128.const, i8x16.shuffle
+                p += 16
+            elif 21 <= sub <= 34:  # extract/replace lane
+                p += 1
+            elif 84 <= sub <= 91:  # v128.load/store lane
+                flags, p = _read_wasm_uleb(body, p)
+                if flags & 0x40:
+                    _, p = _read_wasm_uleb(body, p)
+                _, p = _read_wasm_uleb(body, p)
+                p += 1
+            elif sub > 255:
+                raise AssertionError(f"unknown Wasm 0xFD subop {sub} at body+{off}")
+        elif op == 0xFE:  # atomic prefix
+            sub, p = _read_wasm_uleb(body, p)
+            imm = sub
+            if sub == 0x03:  # atomic.fence
+                p += 1
+            else:
+                flags, p = _read_wasm_uleb(body, p)
+                if flags & 0x40:
+                    _, p = _read_wasm_uleb(body, p)
+                _, p = _read_wasm_uleb(body, p)
+        else:
+            raise AssertionError(f"unknown Wasm opcode {op:#x} at body+{off}")
+        if p > n:
+            raise AssertionError(f"truncated immediate for Wasm opcode {op:#x} at body+{off}")
+        ops.append((off, op, imm))
+    if not ops or ops[-1][1] != 0x0B:
+        raise AssertionError("Wasm function body missing trailing `end` (0x0B)")
+    return ops
+
+
+_WASM_UNARY_OPS = frozenset(
+    [0x45, 0x50]
+    + list(range(0x67, 0x6A))
+    + list(range(0x79, 0x7C))
+    + list(range(0x8B, 0x92))
+    + list(range(0x99, 0xA0))
+    + list(range(0xA7, 0xC5))
+)
+_WASM_BINARY_OPS = frozenset(
+    list(range(0x46, 0x50))
+    + list(range(0x51, 0x67))
+    + list(range(0x6A, 0x79))
+    + list(range(0x7C, 0x8B))
+    + list(range(0x92, 0x99))
+    + list(range(0xA0, 0xA7))
+)
+
+
+_WASM_SIMD_UNARY = frozenset(
+    list(range(0, 11))
+    + list(range(15, 21))
+    + [21, 22, 24, 25, 27, 29, 31, 33]
+    + [77, 83, 92, 93, 94, 95]
+    + list(range(96, 101))
+    + list(range(103, 107))
+    + [116, 117, 122, 124, 125, 126, 127, 128, 129, 131, 132]
+    + list(range(135, 139))
+    + [148, 160, 161, 163, 164]
+    + list(range(167, 171))
+    + [192, 193, 195, 196]
+    + list(range(199, 203))
+    + [224, 225, 227, 236, 237, 239]
+    + list(range(248, 256))
+)
+
+
+def _verify_wasm_stack_balance(wasm: bytes, label: str) -> None:
+    """Validate operand stack height and block/if/else/end balance for every defined Wasm function."""
+    types, imp_ft, def_ft, bodies = _parse_wasm_module(wasm)
+    all_ft = imp_ft + def_ft
+    for fn_i, body in enumerate(bodies):
+        ops = _scan_wasm_body_ops(body)
+        _, fn_nr = def_ft[fn_i]
+        frames: list[list[object]] = [["func", 0, fn_nr, 0, False]]
+        h = 0
+        poly = False
+        for off, op, imm in ops:
+            if not frames:
+                raise AssertionError(f"{label} fn#{fn_i}@{off}: instructions after function end")
+            base = int(frames[-1][3])
+
+            def pop(k: int) -> None:
+                nonlocal h
+                if not poly:
+                    if h - k < base:
+                        raise AssertionError(
+                            f"{label} fn#{fn_i}@{off} op={op:#x}: stack underflow (h={h}, pop={k}, base={base})"
+                        )
+                    h -= k
+
+            def push(k: int) -> None:
+                nonlocal h
+                if not poly:
+                    h += k
+
+            if op in (0x02, 0x03, 0x04):
+                if op == 0x04:
+                    pop(1)
+                if imm == -64:
+                    pa, ra = 0, 0
+                elif imm < 0:
+                    pa, ra = 0, 1
+                else:
+                    pa, ra = types[imm]
+                pop(pa)
+                kind = "block" if op == 0x02 else "loop" if op == 0x03 else "if"
+                frames.append([kind, pa, ra, h, poly])
+                if not poly:
+                    h += pa
+            elif op == 0x05:  # else
+                if frames[-1][0] != "if":
+                    raise AssertionError(f"{label} fn#{fn_i}@{off}: `else` without matching `if`")
+                pa, ra, b = int(frames[-1][1]), int(frames[-1][2]), int(frames[-1][3])
+                if not poly and h != b + ra:
+                    raise AssertionError(
+                        f"{label} fn#{fn_i}@{off}: if-then height {h - b} != expected {ra}"
+                    )
+                frames[-1][0] = "else"
+                h = b + pa
+                poly = bool(frames[-1][4])
+            elif op == 0x0B:  # end
+                kind, pa_o, ra_o, b_o, opoly_o = frames.pop()
+                pa, ra, b = int(pa_o), int(ra_o), int(b_o)
+                if not poly and h != b + ra:
+                    raise AssertionError(
+                        f"{label} fn#{fn_i}@{off}: {kind}-end height {h - b} != expected {ra}"
+                    )
+                if kind == "if" and pa != ra:
+                    raise AssertionError(
+                        f"{label} fn#{fn_i}@{off}: `if` without `else` has arity {pa} -> {ra}"
+                    )
+                h = b + ra
+                poly = bool(opoly_o)
+            elif op == 0x00:  # unreachable
+                poly = True
+            elif op == 0x0C:  # br
+                tgt = frames[-1 - imm]
+                pop(int(tgt[1]) if tgt[0] == "loop" else int(tgt[2]))
+                poly = True
+            elif op == 0x0D:  # br_if
+                pop(1)
+                tgt = frames[-1 - imm]
+                ar = int(tgt[1]) if tgt[0] == "loop" else int(tgt[2])
+                pop(ar)
+                push(ar)
+            elif op == 0x0E:  # br_table
+                pop(1)
+                poly = True
+            elif op == 0x0F:  # return
+                pop(fn_nr)
+                poly = True
+            elif op == 0x10:  # call
+                pa, ra = all_ft[imm]
+                pop(pa)
+                push(ra)
+            elif op == 0x11:  # call_indirect
+                pop(1)
+                pa, ra = types[imm]
+                pop(pa)
+                push(ra)
+            elif op == 0x12:  # return_call
+                pa, _ = all_ft[imm]
+                pop(pa)
+                poly = True
+            elif op == 0x13:  # return_call_indirect
+                pop(1)
+                pa, _ = types[imm]
+                pop(pa)
+                poly = True
+            elif op == 0x01:
+                pass
+            elif op == 0x1A:
+                pop(1)
+            elif op in (0x1B, 0x1C):
+                pop(3)
+                push(1)
+            elif op in (0x20, 0x23, 0x3F, 0x41, 0x42, 0x43, 0x44, 0xD0, 0xD2):
+                push(1)
+            elif op in (0x21, 0x24):
+                pop(1)
+            elif op in (0x22, 0x40, 0x25, 0xD1):
+                pop(1)
+                push(1)
+            elif op == 0x26:
+                pop(2)
+            elif 0x28 <= op <= 0x35:
+                pop(1)
+                push(1)
+            elif 0x36 <= op <= 0x3E:
+                pop(2)
+            elif op in _WASM_UNARY_OPS:
+                pop(1)
+                push(1)
+            elif op in _WASM_BINARY_OPS:
+                pop(2)
+                push(1)
+            elif op == 0xFC:
+                if 0 <= imm <= 7:
+                    pop(1)
+                    push(1)
+                elif imm in (8, 10, 11, 12, 14, 17):
+                    pop(3)
+                elif imm in (9, 13):
+                    pass
+                elif imm == 15:
+                    pop(2)
+                    push(1)
+                elif imm == 16:
+                    push(1)
+            elif op == 0xFD:
+                if imm == 12:
+                    push(1)
+                elif imm == 11 or (88 <= imm <= 91):
+                    pop(2)
+                elif imm == 82:
+                    pop(3)
+                    push(1)
+                elif imm in _WASM_SIMD_UNARY:
+                    pop(1)
+                    push(1)
+                else:
+                    pop(2)
+                    push(1)
+            else:
+                raise AssertionError(
+                    f"{label} fn#{fn_i}@{off}: unsupported opcode {op:#x} in operand stack-height check"
+                )
+        if frames:
+            raise AssertionError(f"{label} fn#{fn_i}: unclosed control frames {frames}")
+
+
+def _extract_innermost_loop_ops(
+    ops: list[tuple[int, int, int]],
+) -> tuple[int, int, list[tuple[int, int, int]]]:
+    """Return (max_loop_depth, loop_op_index, inner_body_ops) for the deepest `loop` in `ops`."""
+    stack: list[int] = []
+    loop_depth = 0
+    loops: list[tuple[int, int]] = []
+    for idx, (_, op, imm) in enumerate(ops):
+        if op in (0x02, 0x03, 0x04):
+            stack.append(op)
+            if op == 0x03:
+                loop_depth += 1
+                if imm == -64:
+                    loops.append((loop_depth, idx))
+        elif op == 0x0B and stack:
+            if stack.pop() == 0x03:
+                loop_depth -= 1
+    if not loops:
+        return 0, -1, []
+    max_ld = max(ld for ld, _ in loops)
+    lp_idx = [idx for ld, idx in loops if ld == max_ld][-1]
+    depth = 1
+    inner: list[tuple[int, int, int]] = []
+    for i in range(lp_idx + 1, len(ops)):
+        op_i = ops[i][1]
+        if op_i in (0x02, 0x03, 0x04):
+            depth += 1
+        elif op_i == 0x0B:
+            depth -= 1
+            if depth == 0:
+                break
+        inner.append(ops[i])
+    return max_ld, lp_idx, inner
+
+
+def _find_first_if_prev_op(
+    inner_ops: list[tuple[int, int, int]],
+    blocktype: int,
+) -> tuple[int, int]:
+    """Return (idx, prev_opcode) for the first `if <blocktype>` inside `inner_ops`, or (-1, -1)."""
+    for i, (_, op_i, imm_i) in enumerate(inner_ops):
+        if op_i == 0x04 and imm_i == blocktype:
+            return i, (inner_ops[i - 1][1] if i > 0 else -1)
+    return -1, -1
+
+
+def _check_wasm_loop_bounds_counts(
+    wasm: bytes,
+    label: str,
+    expect_indirect: int,
+    expect_elided: int,
+    expect_pos_def_call: bool = False,
+    expect_nested_refresh: bool = False,
+) -> None:
+    """Assert stack balance, indirect-call loop i32.lt_u preservation, and positive elision."""
+    _verify_wasm_stack_balance(wasm, label)
+    _, imp_ft, _, bodies = _parse_wasm_module(wasm)
+    n_imp = len(imp_ft)
+    indirect_checked = 0
+    positive_elided = 0
+    nested_refreshed = 0
+    for fn_i, body in enumerate(bodies):
+        ops = _scan_wasm_body_ops(body)
+        max_ld, lp_idx, inner_ops = _extract_innermost_loop_ops(ops)
+        if lp_idx < 0:
+            continue
+        has_call_indirect = any(op in (0x11, 0x13) for _, op, _ in ops)
+        if_idx, prev_op = _find_first_if_prev_op(inner_ops, -1)
+        if if_idx < 1:
+            raise AssertionError(f"{label} defined fn #{fn_i}: missing `if i32` inside innermost loop")
+        if has_call_indirect:
+            indirect_checked += 1
+            if prev_op != 0x49:
+                raise AssertionError(
+                    f"{label} defined fn #{fn_i}: indirect-call loop elided i32.lt_u (0x49) before `if i32` "
+                    f"(prev_op={prev_op:#x})"
+                )
+            if expect_nested_refresh and max_ld >= 2:
+                # Verify every nested indirect-call loop with call_indirect before the inner loop
+                # reloads the exact len_home local via `i32.load offset=0; local.set/tee <len_loc>`.
+                ci_indices = [i for i, (_, op, _) in enumerate(ops[:lp_idx]) if op == 0x11]
+                if ci_indices:
+                    if if_idx < 2 or inner_ops[if_idx - 2][1] != 0x20:
+                        raise AssertionError(
+                            f"{label} defined fn #{fn_i}: expected `local.get <len_loc>` before `i32.lt_u` "
+                            f"in nested loop"
+                        )
+                    len_loc = inner_ops[if_idx - 2][2]
+                    between = ops[ci_indices[-1] + 1 : lp_idx]
+                    reloaded = any(
+                        between[k][1] == 0x28
+                        and between[k][2] == 0
+                        and between[k + 1][1] in (0x21, 0x22)
+                        and between[k + 1][2] == len_loc
+                        for k in range(len(between) - 1)
+                    )
+                    if not reloaded:
+                        raise AssertionError(
+                            f"{label} defined fn #{fn_i}: len_home local {len_loc} not reloaded via "
+                            f"`i32.load 0; local.set/tee {len_loc}` after `call_indirect`"
+                        )
+                    nested_refreshed += 1
+        else:
+            positive_elided += 1
+            if prev_op == 0x49:
+                raise AssertionError(
+                    f"{label} defined fn #{fn_i}: positive elision control kept unexpected i32.lt_u (0x49) "
+                    f"before `if i32`"
+                )
+            if prev_op != 0x20:
+                raise AssertionError(
+                    f"{label} defined fn #{fn_i}: positive elision control expected `local.get` (0x20) "
+                    f"slot guard before `if i32`, got {prev_op:#x}"
+                )
+            if expect_pos_def_call:
+                def_calls = [imm for _, op, imm in ops if op == 0x10 and imm >= n_imp]
+                if not def_calls:
+                    raise AssertionError(
+                        f"{label} defined fn #{fn_i}: expected non-inlined defined-function call (0x10) in positive control"
+                    )
+    if indirect_checked != expect_indirect:
+        raise AssertionError(
+            f"{label}: expected {expect_indirect} indirect-call loop functions, found {indirect_checked}"
+        )
+    if positive_elided != expect_elided:
+        raise AssertionError(
+            f"{label}: expected {expect_elided} positive elision loop functions, found {positive_elided}"
+        )
+    if expect_nested_refresh and nested_refreshed < 1:
+        raise AssertionError(
+            f"{label}: expected nested indirect-call loop with post-call len_home reload before inner loop"
+        )
 
 
 def check_indirect_call_bounds_and_tape_index(compiler: Path, work: Path) -> None:
@@ -1841,52 +2356,517 @@ def check_indirect_call_bounds_and_tape_index(compiler: Path, work: Path) -> Non
         if re.search(r"\bbgeu\s+", loop_body):
             raise AssertionError(f"riscv64 {pos_sym} kept unexpected bounds check inside loop:\n{loop_body}")
 
-    # 4. wasm32-wasi: verify codegen + in-loop unsigned bounds compare (i32.lt_u = 0x49 before if i32 = 0x04 0x7f)
-    #    on the 3 post-indirect-call functions plus the widened nested-loop function, and optional wasm-validate.
-    r_wasm = run_cmd([str(compiler), "--target=wasm32-wasi", "--verify-ir", str(bounds_fixture)], timeout=30)
-    if r_wasm.returncode != 0 or not r_wasm.stdout.startswith(b"\x00asm"):
-        raise AssertionError(
-            f"wasm32-wasi indirect-call-bounds compile failed: rc={r_wasm.returncode}\n"
-            f"{r_wasm.stderr.decode('utf-8', 'replace')}"
-        )
-    wasm_path = work / "indirect_call_bounds.wasm"
-    wasm_path.write_bytes(r_wasm.stdout)
-    bodies = _extract_wasm_code_bodies(r_wasm.stdout)
-    # Defined functions where `native_stamp_proven_bounds_it` controls Wasm bounds elision:
-    # (1) the 3 single-loop post-indirect-call functions (`call_indirect` before first `loop`), and
-    # (2) the widened nested-loop function (`loop` -> `loop` -> `if i32` before `call_indirect`).
-    # (Excludes `indirect_in_loop_len_guard`, whose `loop -> call_indirect -> loop` shape currently
-    # hits a pre-existing `wasm_encode.dew` Proof A&B elision independent of `RUNTIME_SVC_PROVEN_BOUNDS_BIT`.)
-    checked_wasm_fns = 0
-    for body in bodies:
-        ci = body.find(b"\x11")
-        if ci < 0:
-            continue
-        first_lp = body.find(b"\x03\x40")
-        if first_lp < 0:
-            continue
-        if first_lp > ci:
-            if_pos = body.find(b"\x04\x7f", first_lp)
-        else:
-            lp_inner = body.find(b"\x03\x40", first_lp + 2)
-            if_pos = body.find(b"\x04\x7f", lp_inner) if (lp_inner >= 0 and lp_inner < ci) else -1
-        if if_pos < 0:
-            continue
-        checked_wasm_fns += 1
-        if body[if_pos - 1] != 0x49:
-            raise AssertionError(
-                f"wasm32-wasi indirect-call loop elided i32.lt_u (0x49) bounds check before `if i32`: "
-                f"bytes={body[max(0, if_pos - 8):if_pos + 4].hex(' ')}"
-            )
-    if checked_wasm_fns < 4:
-        raise AssertionError(f"expected >= 4 wasm32-wasi indirect-call loop functions, found {checked_wasm_fns}")
+    # 4. wasm32-wasi & wasm32-unknown: verify stack balance + in-loop unsigned bounds compare
+    #    (i32.lt_u = 0x49 before `if i32`) on ALL 5 indirect-call functions in
+    #    fixtures/indirect-call-bounds.dew (including `indirect_in_loop_len_guard` with
+    #    post-call len_home reload), both positive elision controls, Proof A/B/C & loop-widening
+    #    siblings, `#noinline` total-leaf Proof B control, indirect-call wrappers, by-value
+    #    struct-Holder alias, packed_get_u8/packed_set_u8/u32 stack-balance + vloc preservation
+    #    + benign push elision, and optional wasm-validate.
     wasm_validated = False
     wasm_validate = shutil.which("wasm-validate")
-    if wasm_validate:
-        vr = run_cmd([wasm_validate, str(wasm_path)], timeout=15)
-        if vr.returncode != 0:
-            raise AssertionError(f"wasm-validate failed:\n{vr.stderr.decode('utf-8', 'replace')}")
-        wasm_validated = True
+
+    def _run_opt_wasm_validate(wpath: Path) -> None:
+        nonlocal wasm_validated
+        if wasm_validate:
+            vr = run_cmd([wasm_validate, str(wpath)], timeout=15)
+            if vr.returncode != 0:
+                raise AssertionError(
+                    f"wasm-validate failed on {wpath}:\n{vr.stderr.decode('utf-8', 'replace')}"
+                )
+            wasm_validated = True
+
+    for wtarget in ("wasm32-wasi", "wasm32-unknown"):
+        r_wasm = run_cmd([str(compiler), f"--target={wtarget}", "--verify-ir", str(bounds_fixture)], timeout=30)
+        if r_wasm.returncode != 0 or not r_wasm.stdout.startswith(b"\x00asm"):
+            raise AssertionError(
+                f"{wtarget} indirect-call-bounds compile failed: rc={r_wasm.returncode}\n"
+                f"{r_wasm.stderr.decode('utf-8', 'replace')}"
+            )
+        wasm_path = work / f"indirect_call_bounds.{wtarget}.wasm"
+        wasm_path.write_bytes(r_wasm.stdout)
+        _check_wasm_loop_bounds_counts(
+            r_wasm.stdout,
+            f"{wtarget} indirect-call-bounds",
+            expect_indirect=5,
+            expect_elided=2,
+            expect_nested_refresh=True,
+        )
+        _run_opt_wasm_validate(wasm_path)
+
+    # Sibling Wasm Proof A/B/C, loop-widening, and `#noinline` total-leaf Proof B positive control.
+    wasm_siblings = work / "wasm_indirect_proof_siblings.dew"
+    wasm_siblings.write_text(
+        "fn cb_inc(x: U32) -> U32 { x + 1u32 }\n"
+        "#noinline\n"
+        "fn leaf_mix(x: U32) -> U32 { (x ^ 3u32) + 1u32 }\n"
+        "// Proof A: top-level assert(idx < a.length) invalidated by OP_CALL_INDIRECT before loop.\n"
+        "pub fn neg_proof_a(a: &Array<U32>, f: fn(U32) -> U32, idx: U32, n: U32) -> U32 {\n"
+        "    assert(idx < a.length);\n"
+        "    let _ = f(idx);\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = acc + a[idx];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "// Proof B: transitive idx < lim <= a.length guard invalidated by OP_CALL_INDIRECT before loop.\n"
+        "pub fn neg_proof_b(a: &Array<U32>, f: fn(U32) -> U32, idx: U32, lim: U32, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    if lim <= a.length {\n"
+        "        if idx < lim {\n"
+        "            let _ = f(lim);\n"
+        "            var i = 0u32;\n"
+        "            while i < n {\n"
+        "                acc = acc + a[idx];\n"
+        "                i = i + 1u32;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "// Proof C: constant min-len guard invalidated by OP_CALL_INDIRECT before loop.\n"
+        "pub fn neg_proof_c(a: &Array<U32>, f: fn(U32) -> U32, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    if 4u32 <= a.length {\n"
+        "        let _ = f(n);\n"
+        "        var i = 0u32;\n"
+        "        while i < n {\n"
+        "            acc = acc + a[2u32];\n"
+        "            i = i + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "// Loop widening: len read before outer loop, OP_CALL_INDIRECT after inner loop.\n"
+        "pub fn neg_loop_widen(a: &Array<U32>, f: fn(U32) -> U32, m: U32) -> U32 {\n"
+        "    let k = a.length;\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < k {\n"
+        "        var j = 0u32;\n"
+        "        while j < m {\n"
+        "            acc = acc + a[i];\n"
+        "            j = j + 1u32;\n"
+        "        }\n"
+        "        let _ = f(i);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "// Positive control: non-inlined total-leaf call in Proof B shape must still elide inner bounds check.\n"
+        "pub fn pos_total_leaf_proof_b(a: &Array<U32>, idx: U32, lim: U32, m: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    if lim <= a.length {\n"
+        "        if idx < lim {\n"
+        "            let t = leaf_mix(lim);\n"
+        "            var j = 0u32;\n"
+        "            while j < m {\n"
+        "                acc = acc + a[idx] + t;\n"
+        "                j = j + 1u32;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let cb: fn(U32) -> U32 = cb_inc;\n"
+        "    let r = neg_proof_a(&a, cb, 1u32, 2u32)\n"
+        "        + neg_proof_b(&a, cb, 1u32, 3u32, 2u32)\n"
+        "        + neg_proof_c(&a, cb, 2u32)\n"
+        "        + neg_loop_widen(&a, cb, 2u32)\n"
+        "        + pos_total_leaf_proof_b(&a, 1u32, 3u32, 2u32);\n"
+        "    if r == 0u32 { 1u32 } else { 0u32 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for wtarget in ("wasm32-wasi", "wasm32-unknown"):
+        r_sib = run_cmd([str(compiler), f"--target={wtarget}", "--verify-ir", str(wasm_siblings)], timeout=30)
+        if r_sib.returncode != 0 or not r_sib.stdout.startswith(b"\x00asm"):
+            raise AssertionError(
+                f"{wtarget} wasm_indirect_proof_siblings compile failed: rc={r_sib.returncode}\n"
+                f"{r_sib.stderr.decode('utf-8', 'replace')}"
+            )
+        _check_wasm_loop_bounds_counts(
+            r_sib.stdout,
+            f"{wtarget} wasm_indirect_proof_siblings",
+            expect_indirect=4,
+            expect_elided=1,
+            expect_pos_def_call=True,
+        )
+        sib_path = work / f"wasm_indirect_proof_siblings.{wtarget}.wasm"
+        sib_path.write_bytes(r_sib.stdout)
+        _run_opt_wasm_validate(sib_path)
+
+    # Non-vacuous `#noinline` wrappers around OP_CALL_INDIRECT (exercises DECL_NATIVE_EFFECT_BIT
+    # in both scalar-only nested-loop and pre-loop Proof A shapes, with defined 0x10 call and no 0x11).
+    wasm_wrap = work / "wasm_indirect_wrapper.dew"
+    wasm_wrap.write_text(
+        "fn cb1(x: U32) -> U32 { x + 1u32 }\n"
+        "fn cb2(x: U32) -> U32 { x + 2u32 }\n"
+        "#noinline\n"
+        "fn invoke_hidden(x: U32) -> U32 {\n"
+        "    let cb: fn(U32) -> U32 = if x == 0u32 { cb1 } else { cb2 };\n"
+        "    cb(x)\n"
+        "}\n"
+        "#noinline\n"
+        "fn invoke_cb(f: fn(U32) -> U32, x: U32) -> U32 { f(x) }\n"
+        "pub fn neg_scalar_wrapper(a: &Array<U32>, m: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < a.length {\n"
+        "        let _ = invoke_hidden(i);\n"
+        "        var j = 0u32;\n"
+        "        while j < m {\n"
+        "            acc = acc + a[i];\n"
+        "            j = j + 1u32;\n"
+        "        }\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn neg_preloop_wrapper(a: &Array<U32>, f: fn(U32) -> U32, idx: U32, m: U32) -> U32 {\n"
+        "    assert(idx < a.length);\n"
+        "    let _ = invoke_cb(f, idx);\n"
+        "    var acc = 0u32;\n"
+        "    var j = 0u32;\n"
+        "    while j < m {\n"
+        "        acc = acc + a[idx];\n"
+        "        j = j + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let cb: fn(U32) -> U32 = cb1;\n"
+        "    let r = neg_scalar_wrapper(&a, 2u32) + neg_preloop_wrapper(&a, cb, 1u32, 2u32);\n"
+        "    if r == 0u32 { 1u32 } else { 0u32 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for wtarget in ("wasm32-wasi", "wasm32-unknown"):
+        r_wrap = run_cmd([str(compiler), f"--target={wtarget}", "--verify-ir", str(wasm_wrap)], timeout=30)
+        if r_wrap.returncode != 0 or not r_wrap.stdout.startswith(b"\x00asm"):
+            raise AssertionError(
+                f"{wtarget} wasm_indirect_wrapper compile failed: rc={r_wrap.returncode}\n"
+                f"{r_wrap.stderr.decode('utf-8', 'replace')}"
+            )
+        _verify_wasm_stack_balance(r_wrap.stdout, f"{wtarget} wasm_indirect_wrapper")
+        _, imp_ft, _, bodies = _parse_wasm_module(r_wrap.stdout)
+        n_imp = len(imp_ft)
+        wrap_checked = 0
+        for fn_i, body in enumerate(bodies):
+            ops = _scan_wasm_body_ops(body)
+            _, lp_idx, inner_ops = _extract_innermost_loop_ops(ops)
+            if lp_idx < 0:
+                continue
+            if any(op in (0x11, 0x13) for _, op, _ in ops):
+                raise AssertionError(
+                    f"{wtarget} wasm_indirect_wrapper fn#{fn_i}: wrapper was unexpectedly inlined (found 0x11/0x13)"
+                )
+            if not any(op == 0x10 and imm >= n_imp for _, op, imm in ops):
+                raise AssertionError(
+                    f"{wtarget} wasm_indirect_wrapper fn#{fn_i}: missing defined-function call (0x10) to wrapper"
+                )
+            if_idx, prev_op = _find_first_if_prev_op(inner_ops, -1)
+            if if_idx < 1 or prev_op != 0x49:
+                raise AssertionError(
+                    f"{wtarget} wasm_indirect_wrapper fn#{fn_i}: elided i32.lt_u (0x49) before `if i32` "
+                    f"(prev_op={prev_op:#x})"
+                )
+            wrap_checked += 1
+        if wrap_checked != 2:
+            raise AssertionError(f"expected 2 loop functions in {wtarget} wasm_indirect_wrapper, found {wrap_checked}")
+        wrap_path = work / f"wasm_indirect_wrapper.{wtarget}.wasm"
+        wrap_path.write_bytes(r_wrap.stdout)
+        _run_opt_wasm_validate(wrap_path)
+
+    # Struct-parameter alias regressions (wasm_handles_disjoint p1_arr/p2_arr guards):
+    # (1) two-param by-value Holder under distinct_refs, (2) fresh local array stored into
+    # mut field of by-value MutHolder param (f1 && p2_arr), (3) fresh local array stored into
+    # mut field of &MutHolder param in a nested loop (f1 && p2_arr with nominal_ref).
+    wasm_holder = work / "wasm_holder_alias.dew"
+    wasm_holder.write_text(
+        "struct Holder { xs: &Array<U32>; }\n"
+        "struct MutHolder { mut xs: &Array<U32>; }\n"
+        "#noinline\n"
+        "fn shrink_h(h: Holder) -> Unit {\n"
+        "    h.xs.truncate(0u32);\n"
+        "}\n"
+        "#noinline\n"
+        "fn shrink_mh(h: MutHolder) -> Unit {\n"
+        "    h.xs.truncate(0u32);\n"
+        "}\n"
+        "#noinline\n"
+        "fn shrink_mh_ref(h: &MutHolder) -> Unit {\n"
+        "    h.xs.truncate(0u32);\n"
+        "}\n"
+        "#noinline\n"
+        "fn target_holder(a: &Array<U32>, h: Holder, idx: U32, m: U32) -> U32 {\n"
+        "    assert(idx < a.length);\n"
+        "    shrink_h(h);\n"
+        "    var acc = 0u32;\n"
+        "    var j = 0u32;\n"
+        "    while j < m {\n"
+        "        acc = acc + a[idx];\n"
+        "        j = j + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn target_local_holder(h: MutHolder, idx: U32, m: U32) -> U32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    h.xs = &a;\n"
+        "    var acc = 0u32;\n"
+        "    if idx < a.length {\n"
+        "        shrink_mh(h);\n"
+        "        var j = 0u32;\n"
+        "        while j < m {\n"
+        "            acc = acc + a[idx];\n"
+        "            j = j + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn target_local_holder_ref(h: &MutHolder, m: U32) -> U32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    h.xs = &a;\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < a.length {\n"
+        "        shrink_mh_ref(h);\n"
+        "        var j = 0u32;\n"
+        "        while j < m {\n"
+        "            acc = acc + a[i];\n"
+        "            j = j + 1u32;\n"
+        "        }\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn run_holder(m: U32) -> U32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let h = Holder::{ xs: &a; };\n"
+        "    let mh = MutHolder::{ xs: &a; };\n"
+        "    target_holder(&a, h, 1u32, m)\n"
+        "        + target_local_holder(mh, 1u32, m)\n"
+        "        + target_local_holder_ref(&mh, m)\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    if run_holder(0u32) == 0u32 { 0u32 } else { 1u32 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for wtarget in ("wasm32-wasi", "wasm32-unknown"):
+        r_hold = run_cmd([str(compiler), f"--target={wtarget}", "--verify-ir", str(wasm_holder)], timeout=30)
+        if r_hold.returncode != 0 or not r_hold.stdout.startswith(b"\x00asm"):
+            raise AssertionError(
+                f"{wtarget} wasm_holder_alias compile failed: rc={r_hold.returncode}\n"
+                f"{r_hold.stderr.decode('utf-8', 'replace')}"
+            )
+        _verify_wasm_stack_balance(r_hold.stdout, f"{wtarget} wasm_holder_alias")
+        _, imp_ft, _, bodies = _parse_wasm_module(r_hold.stdout)
+        n_imp = len(imp_ft)
+        holder_checked = 0
+        for fn_i, body in enumerate(bodies):
+            ops = _scan_wasm_body_ops(body)
+            _, lp_idx, inner_ops = _extract_innermost_loop_ops(ops)
+            if lp_idx < 0:
+                continue
+            if not any(op == 0x10 and imm >= n_imp for _, op, imm in ops):
+                raise AssertionError(
+                    f"{wtarget} wasm_holder_alias fn#{fn_i}: missing defined-function call (0x10) to shrink helper"
+                )
+            if_idx, prev_op = _find_first_if_prev_op(inner_ops, -1)
+            if if_idx < 1 or prev_op != 0x49:
+                raise AssertionError(
+                    f"{wtarget} wasm_holder_alias fn#{fn_i}: elided i32.lt_u (0x49) across struct Holder "
+                    f"shrink call (prev_op={prev_op:#x})"
+                )
+            holder_checked += 1
+        if holder_checked != 3:
+            raise AssertionError(f"expected 3 loop functions in {wtarget} wasm_holder_alias, found {holder_checked}")
+        hold_path = work / f"wasm_holder_alias.{wtarget}.wasm"
+        hold_path.write_bytes(r_hold.stdout)
+        _run_opt_wasm_validate(hold_path)
+
+    # Packed scalar (packed_get_u8 / packed_set_u8 / packed_set_u32): stack-balance,
+    # vloc preservation against tmp32 clobber, bounds preservation after OP_CALL_INDIRECT,
+    # and elision preservation across benign non-shrinking a.push().
+    wasm_packed = work / "wasm_packed_scalar_bounds.dew"
+    wasm_packed.write_text(
+        "fn cb_inc(x: U32) -> U32 { x + 1u32 }\n"
+        "// Ensure rt.view_get and rt.numeric_trap are imported for packed-scalar slow-path fallback.\n"
+        "#noinline\n"
+        "fn import_rt(a: &Array<U64>, b: &Array<U32>, n: U32) -> U32 {\n"
+        "    assert(n < a.length && n < b.length);\n"
+        "    u32_low(a[n]) + b[n]\n"
+        "}\n"
+        "pub fn neg_packed_get_u8(a: &Array<U64>, f: fn(U32) -> U32, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    if 4u32 <= a.length {\n"
+        "        let _ = f(n);\n"
+        "        var i = 0u32;\n"
+        "        while i < n {\n"
+        "            acc = acc + u32_from_u8(packed_get_u8(a, 0u32));\n"
+        "            i = i + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn neg_packed_set_u8(a: &Array<U64>, f: fn(U32) -> U32, n: U32, v: U8) -> Unit {\n"
+        "    if 4u32 <= a.length {\n"
+        "        let _ = f(n);\n"
+        "        var i = 0u32;\n"
+        "        while i < n {\n"
+        "            packed_set_u8(a, 0u32, v);\n"
+        "            i = i + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "pub fn neg_packed_set_u32(a: &Array<U64>, f: fn(U32) -> U32, n: U32, v: U32) -> Unit {\n"
+        "    if 4u32 <= a.length {\n"
+        "        let _ = f(n);\n"
+        "        var i = 0u32;\n"
+        "        while i < n {\n"
+        "            packed_set_u32(a, 0u32, v ^ i);\n"
+        "            i = i + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "pub fn pos_packed_get_u8_after_push(a: &Array<U64>, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    if 4u32 <= a.length {\n"
+        "        a.push(99u64);\n"
+        "        var i = 0u32;\n"
+        "        while i < n {\n"
+        "            acc = acc + u32_from_u8(packed_get_u8(a, 0u32));\n"
+        "            i = i + 1u32;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let a: Array<U64> = [1u64, 2u64, 3u64, 4u64];\n"
+        "    let b: Array<U32> = [1u32, 2u32];\n"
+        "    let cb: fn(U32) -> U32 = cb_inc;\n"
+        "    let _ = import_rt(&a, &b, 0u32);\n"
+        "    neg_packed_set_u8(&a, cb, 2u32, 7u8);\n"
+        "    neg_packed_set_u32(&a, cb, 2u32, 9u32);\n"
+        "    let r = neg_packed_get_u8(&a, cb, 2u32) + pos_packed_get_u8_after_push(&a, 2u32);\n"
+        "    if r == 0u32 { 1u32 } else { 0u32 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for wtarget in ("wasm32-wasi", "wasm32-unknown"):
+        r_pk = run_cmd([str(compiler), f"--target={wtarget}", "--verify-ir", str(wasm_packed)], timeout=30)
+        if r_pk.returncode != 0 or not r_pk.stdout.startswith(b"\x00asm"):
+            raise AssertionError(
+                f"{wtarget} wasm_packed_scalar_bounds compile failed: rc={r_pk.returncode}\n"
+                f"{r_pk.stderr.decode('utf-8', 'replace')}"
+            )
+        _verify_wasm_stack_balance(r_pk.stdout, f"{wtarget} wasm_packed_scalar_bounds")
+        _, _, _, bodies = _parse_wasm_module(r_pk.stdout)
+        pk_get_u8_checked = 0
+        pk_set_u8_checked = 0
+        pk_set_u32_checked = 0
+        pk_push_elided = 0
+        for fn_i, body in enumerate(bodies):
+            ops = _scan_wasm_body_ops(body)
+            _, lp_idx, inner_ops = _extract_innermost_loop_ops(ops)
+            if lp_idx < 0:
+                continue
+            has_ind = any(op in (0x11, 0x13) for _, op, _ in ops)
+            has_load8 = any(op == 0x2D for _, op, _ in inner_ops)
+            has_store8 = any(op == 0x3A for _, op, _ in inner_ops)
+            has_store32 = any(op == 0x36 for _, op, _ in inner_ops)
+            if has_ind and has_load8:
+                if_idx, _ = _find_first_if_prev_op(inner_ops, -1)
+                if if_idx < 0:
+                    raise AssertionError(f"{wtarget} neg_packed_get_u8 fn#{fn_i}: missing `if i32`")
+                then_ops = inner_ops[if_idx + 1 :]
+                else_pos = next((k for k, (_, op, _) in enumerate(then_ops) if op == 0x05), len(then_ops))
+                then_ops = then_ops[:else_pos]
+                if not any(
+                    then_ops[k][1] == 0x04 and then_ops[k][2] == -64 and k > 0 and then_ops[k - 1][1] == 0x4F
+                    for k in range(len(then_ops))
+                ):
+                    raise AssertionError(
+                        f"{wtarget} neg_packed_get_u8 fn#{fn_i}: missing i32.ge_u (0x4F) bounds guard inside `if i32`"
+                    )
+                pk_get_u8_checked += 1
+            elif has_ind and has_store8:
+                if_idx, _ = _find_first_if_prev_op(inner_ops, -64)
+                if if_idx < 0:
+                    raise AssertionError(f"{wtarget} neg_packed_set_u8 fn#{fn_i}: missing `if void`")
+                pre_sets = [imm for _, op, imm in inner_ops[:if_idx] if op == 0x21]
+                if not pre_sets:
+                    raise AssertionError(
+                        f"{wtarget} neg_packed_set_u8 fn#{fn_i}: expected vloc `local.set` before `if void`"
+                    )
+                vloc = pre_sets[-1]
+                then_ops = inner_ops[if_idx + 1 :]
+                else_pos = next((k for k, (_, op, _) in enumerate(then_ops) if op == 0x05), len(then_ops))
+                then_ops = then_ops[:else_pos]
+                if not any(
+                    then_ops[k][1] == 0x04 and then_ops[k][2] == -64 and k > 0 and then_ops[k - 1][1] == 0x4F
+                    for k in range(len(then_ops))
+                ):
+                    raise AssertionError(
+                        f"{wtarget} neg_packed_set_u8 fn#{fn_i}: missing i32.ge_u (0x4F) bounds guard inside `if void`"
+                    )
+                st_idx = next((k for k, (_, op, _) in enumerate(then_ops) if op == 0x3A), -1)
+                if st_idx < 1 or then_ops[st_idx - 1][1] != 0x20 or then_ops[st_idx - 1][2] != vloc:
+                    raise AssertionError(
+                        f"{wtarget} neg_packed_set_u8 fn#{fn_i}: i32.store8 does not read saved vloc {vloc}"
+                    )
+                if any(op in (0x21, 0x22) and imm == vloc for _, op, imm in then_ops[:st_idx]):
+                    raise AssertionError(
+                        f"{wtarget} neg_packed_set_u8 fn#{fn_i}: bounds check clobbered vloc {vloc} before i32.store8"
+                    )
+                pk_set_u8_checked += 1
+            elif has_ind and has_store32:
+                if_idx, _ = _find_first_if_prev_op(inner_ops, -64)
+                if if_idx < 0:
+                    raise AssertionError(f"{wtarget} neg_packed_set_u32 fn#{fn_i}: missing `if void`")
+                then_ops = inner_ops[if_idx + 1 :]
+                else_pos = next((k for k, (_, op, _) in enumerate(then_ops) if op == 0x05), len(then_ops))
+                then_ops = then_ops[:else_pos]
+                trap_preds = [
+                    then_ops[k - 1][1]
+                    for k in range(1, len(then_ops))
+                    if then_ops[k][1] == 0x04 and then_ops[k][2] == -64
+                ]
+                if 0x49 not in trap_preds or 0x4B not in trap_preds:
+                    raise AssertionError(
+                        f"{wtarget} neg_packed_set_u32 fn#{fn_i}: missing i32.lt_u/i32.gt_u bounds guards "
+                        f"(got {[hex(x) for x in trap_preds]})"
+                    )
+                pk_set_u32_checked += 1
+            elif (not has_ind) and has_load8:
+                if_idx, _ = _find_first_if_prev_op(inner_ops, -1)
+                if if_idx < 0:
+                    raise AssertionError(f"{wtarget} pos_packed_get_u8_after_push fn#{fn_i}: missing `if i32`")
+                then_ops = inner_ops[if_idx + 1 :]
+                else_pos = next((k for k, (_, op, _) in enumerate(then_ops) if op == 0x05), len(then_ops))
+                then_ops = then_ops[:else_pos]
+                if any(op == 0x04 for _, op, _ in then_ops):
+                    raise AssertionError(
+                        f"{wtarget} pos_packed_get_u8_after_push fn#{fn_i}: benign non-shrinking push "
+                        f"unexpectedly kept bounds trap inside `if i32`"
+                    )
+                pk_push_elided += 1
+        if (pk_get_u8_checked, pk_set_u8_checked, pk_set_u32_checked, pk_push_elided) != (1, 1, 1, 1):
+            raise AssertionError(
+                f"{wtarget} wasm_packed_scalar_bounds unexpected counts: "
+                f"get_u8={pk_get_u8_checked} set_u8={pk_set_u8_checked} "
+                f"set_u32={pk_set_u32_checked} push_elided={pk_push_elided}"
+            )
+        pk_path = work / f"wasm_packed_scalar_bounds.{wtarget}.wasm"
+        pk_path.write_bytes(r_pk.stdout)
+        _run_opt_wasm_validate(pk_path)
 
     # 5. Straight-line tape_index_build_it (TIDX_STRAIGHT_SCAN_LOW) unit test via minimal schema+tape_index slice.
     tidx_ran = False
