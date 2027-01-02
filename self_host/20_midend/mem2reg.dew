@@ -3635,6 +3635,11 @@ local const DEW_INL_WORDS_MASK: U32 = 0xFFFFF
 local const DEW_INL_BORROW_SHIFT: U32 = 20
 local const DEW_INL_DEPTH_SHIFT: U32 = 24
 local const DEW_INL_NIBBLE_MASK: U32 = 15
+local const DEW_INL_MICRO_MAX_NODES: U32 = 72
+local const DEW_INL_MICRO_MAX_WORDS: U32 = 480
+local const DEW_INL_LARGE_CALLER_MAX_WORDS: U32 = 24000
+local const DEW_INL_LARGE_CALLER_MAX_NODES: U32 = 3428
+local const DEW_INL_LARGE_CALLER_MAX_ADDED: U32 = 8000
 
 local fn dew_inline_is_view_wrapper(module: Words, callee: U32, dew_view_mask: U32) -> Bool {
     returns(ok => !ok || callee >= 2u32)
@@ -3708,6 +3713,45 @@ local fn dew_inline_is_tiny_pure_leaf(module: Words, callee: U32) -> Bool {
     if module[callee + MOD_FN_CALLS_HEAD] == 0u32 { return true; }
     if freestanding_module(module) && cpw <= 1360u32 { return true; }
     (eff & DECL_NATIVE_EFFECT_BIT) == 0u32 && cpw <= 760u32
+}
+
+local fn dew_inline_is_micro_leaf(module: Words, callee: U32) -> Bool {
+    returns(ok => !ok || callee >= 2u32)
+    if callee < 2u32 || callee >= module.length || module.length - callee < MOD_FN_STRIDE { return false; }
+    if module[callee + MOD_FN_KIND] >= MOD_KIND_EXTERN { return false; }
+    if is_flat_mem_fn(module, callee) || is_variadic_fn(module, callee) || recursive_function(module, callee) { return false; }
+    if decl_has_extra_flag(module, callee, DECL_EXTRA_NOINLINE | DECL_EXTRA_COLD | DECL_EXTRA_ZEROED) { return false; }
+    if omitted_parameters(module, callee) != 0u32 || callee_has_owned_array(module, callee) { return false; }
+    if (module[callee + MOD_FN_BODY_FLAGS] & (U32_MAX ^ MOD_BODY_SAVED_TAPE)) != 0u32 { return false; }
+    if (module[callee + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 { return false; }
+    let eff = module[callee + MOD_FN_EFFECTS];
+    if (eff & (3948u32 | MOD_EFFECT_ARR_MUT | MOD_EFFECT_NORETURN)) != 0u32 { return false; }
+    let cp = module[callee + MOD_FN_BODY_STORE];
+    if cp == 0u32 || cp + PACKED_BODY_WORDS_OFF >= module.length { return false; }
+    let cnodes = module[cp + PACKED_BODY_WORDS_OFF];
+    if cnodes == 0u32 || cnodes > DEW_INL_MICRO_MAX_NODES { return false; }
+    let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
+    let rep_ret = repr_type(module, ret_ty);
+    if rep_ret == TY_STR_VIEW || wasm_freestanding_sret_type(module, ret_ty) { return false; }
+    if fn_uses_multi_ret(module, callee) || is_aggregate_repr(module, ret_ty) { return false; }
+    if module[callee + MOD_FN_STATE] == MOD_FN_STATE_CONST && rep_ret != TY_UNIT { return false; }
+    // Allow true zero-call leaves, plus tiny helpers whose recorded frontend call edges were
+    // pure inline-candidate leaves (already parse-time inlined; `dew_inline_callee_ok` verifies
+    // the loaded tape has strictly zero calls, zero loops, and zero managed allocations).
+    var edge = module[callee + MOD_FN_CALLS_HEAD];
+    if edge == 0u32 { return true; }
+    if cnodes > 40u32 { return false; }
+    var steps = 0u32;
+    while edge != 0u32 && steps < 2u32 && edge + 1u32 < module.length {
+        invariant steps <= 2u32
+        decreases 2u32 - steps
+        let sub = module[edge];
+        if sub == callee || sub < 2u32 || sub >= module.length || module.length - sub < MOD_FN_STRIDE { return false; }
+        if module[sub + MOD_FN_KIND] >= MOD_KIND_EXTERN || recursive_function(module, sub) { return false; }
+        edge = module[edge + 1u32];
+        steps = steps + 1u32;
+    }
+    edge == 0u32
 }
 
 local fn dew_inline_is_explicit_inline(module: Words, callee: U32) -> Bool {
@@ -4031,8 +4075,10 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
     let end_words = (n_nodes - 1u32) * TAPE_STRIDE;
     let has_loop = (tape.flags.raw() & (TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP)) != 0u32;
     let caller_is_rec = mode == 1u32 && recursive_function(module, fn_row);
+    let normal_caller_lim = if caller_is_rec { 11200u32 } else { 8000u32 };
+    let large_caller = mode == 1u32 && end_words > normal_caller_lim;
     if mode == 1u32 {
-        if end_words > (if caller_is_rec { 11200u32 } else { 8000u32 }) { return u32_pair(res_raw, 0u32); }
+        if end_words > DEW_INL_LARGE_CALLER_MAX_WORDS { return u32_pair(res_raw, 0u32); }
     } else if end_words > 28000u32 {
         return u32_pair(res_raw, 0u32);
     }
@@ -4085,9 +4131,14 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
         } else if op == OP_CALL && (&tape.items[nid]).prop_5 < U32_SIGN_BIT {
             let callee = (&tape.items[nid]).prop_1;
             let callee_frame_ok = is_proof_post || !caller_no_frame || (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0u32;
-            let is_agg_c = mode == 1u32 && dew_inline_is_agg_helper(module, callee) &&
+            let is_micro_c = mode == 1u32 && (large_caller || has_loop || caller_is_rec) && dew_inline_is_micro_leaf(module, callee);
+            let is_agg_c = mode == 1u32 && !large_caller && dew_inline_is_agg_helper(module, callee) &&
                 (has_loop || caller_is_rec || end_words <= 2400u32);
-            let is_inl_c = mode == 1u32 && (dew_inline_is_explicit_inline(module, callee) || dew_inline_is_small_local_leaf(module, callee));
+            let is_inl_c = mode == 1u32 && (if large_caller {
+                is_micro_c
+            } else {
+                dew_inline_is_explicit_inline(module, callee) || dew_inline_is_small_local_leaf(module, callee)
+            });
             let is_nonloop_c = is_agg_c || is_inl_c;
             let ct_compat = decl_has_extra_flag(module, fn_row, DECL_EXTRA_CONSTANT_TIME) ==
                 decl_has_extra_flag(module, callee, DECL_EXTRA_CONSTANT_TIME);
@@ -4097,13 +4148,17 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             } else if is_proof_post {
                 proof_post_callee_eligible(module, callee, touched)
             } else if mode == 1u32 {
-                module[callee + MOD_FN_KIND] < MOD_KIND_EXTERN && !is_flat_mem_fn(module, callee) &&
-                    (!recursive_function(module, callee) || (caller_is_rec && callee != fn_row)) &&
-                    !decl_has_extra_flag(module, callee, DECL_EXTRA_NOINLINE | DECL_EXTRA_ZEROED) &&
-                    (is_nonloop_c ||
-                     ((has_loop || caller_is_rec) && ((module[callee + MOD_FN_BODY_FLAGS] & dew_view_mask) != 0u32 ||
-                                   dew_inline_is_tiny_pure_leaf(module, callee) ||
-                                   dew_inline_is_view_wrapper(module, callee, dew_view_mask))))
+                if large_caller {
+                    is_micro_c
+                } else {
+                    module[callee + MOD_FN_KIND] < MOD_KIND_EXTERN && !is_flat_mem_fn(module, callee) &&
+                        (!recursive_function(module, callee) || (caller_is_rec && callee != fn_row)) &&
+                        !decl_has_extra_flag(module, callee, DECL_EXTRA_NOINLINE | DECL_EXTRA_ZEROED) &&
+                        (is_nonloop_c || is_micro_c ||
+                         ((has_loop || caller_is_rec) && ((module[callee + MOD_FN_BODY_FLAGS] & dew_view_mask) != 0u32 ||
+                                       dew_inline_is_tiny_pure_leaf(module, callee) ||
+                                       dew_inline_is_view_wrapper(module, callee, dew_view_mask))))
+                }
             } else {
                 module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && is_flat_mem_fn(module, callee) && !is_variadic_fn(module, callee)
             };
@@ -4113,7 +4168,7 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                 module[callee + MOD_FN_BODY_STORE] != 0u32 {
                 let packed_off = module[callee + MOD_FN_BODY_STORE];
                 let pwords = module[packed_off + PACKED_BODY_WORDS_OFF];
-                let max_pw = if is_proof_post { 3640u32 } else if mode == 1u32 { 6000u32 } else if recursive_function(module, callee) { 900u32 } else { 4200u32 };
+                let max_pw = if is_proof_post { 3640u32 } else if mode == 1u32 { if large_caller { DEW_INL_MICRO_MAX_NODES } else { 6000u32 } } else if recursive_function(module, callee) { 900u32 } else { 4200u32 };
                 if pwords != 0u32 && pwords <= max_pw {
                     call_ids.push(nid);
                     has_calls = true;
@@ -4121,7 +4176,7 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                         any_agg_call = true;
                         any_borrow_call = true;
                     } else if !any_borrow_call {
-                        if dew_inline_is_tiny_pure_leaf(module, callee) {
+                        if is_micro_c || dew_inline_is_tiny_pure_leaf(module, callee) {
                             any_borrow_call = true;
                         } else {
                             var bal = (&tape.items[nid]).prop_2;
@@ -4201,8 +4256,16 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
 
     var est_words = end_words;
     var dew_added_words = 0u32;
-    let dew_max_added_words = 4600u32;
-    let max_est_words = if mode == 1u32 { if caller_is_rec { 14000u32 } else { 11200u32 } } else if is_proof_post { 28000u32 } else if tape.flags.has(TAPE_FLAG_VECTOR) { 120000u32 } else { 28000u32 };
+    let dew_max_added_words = if large_caller { DEW_INL_LARGE_CALLER_MAX_ADDED } else { 4600u32 };
+    let max_est_words = if mode == 1u32 {
+        if large_caller {
+            end_words + DEW_INL_LARGE_CALLER_MAX_ADDED + 1024u32
+        } else if caller_is_rec {
+            14000u32
+        } else {
+            11200u32
+        }
+    } else if is_proof_post { 28000u32 } else if tape.flags.has(TAPE_FLAG_VECTOR) { 120000u32 } else { 28000u32 };
 
     // Precompute suffix minimum backward-edge target in O(N) so `call_in_loop` is O(1).
     let suf_min_tgt_buf: Array<U32> = [];
@@ -4248,7 +4311,7 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
         call_pwords_arr.push(opw);
         oki = oki + 1u32;
     }
-    if mode == 1u32 && n_calls > 1u32 && n_calls <= 128u32 {
+    if mode == 1u32 && n_calls > 1u32 && n_calls <= 256u32 {
         var si_sort = 1u32;
         while si_sort < n_calls {
             invariant si_sort <= n_calls
@@ -4281,9 +4344,14 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
         let callee = (&tape.items[cr_call]).prop_1;
         let arity = module[callee + MOD_FN_ARITY];
         let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
-        let is_agg_c = mode == 1u32 && dew_inline_is_agg_helper(module, callee) &&
+        let is_micro_c = mode == 1u32 && (large_caller || has_loop || caller_is_rec) && dew_inline_is_micro_leaf(module, callee);
+        let is_agg_c = mode == 1u32 && !large_caller && dew_inline_is_agg_helper(module, callee) &&
             (has_loop || caller_is_rec || end_words <= 2400u32);
-        let is_inl_c = mode == 1u32 && (dew_inline_is_explicit_inline(module, callee) || dew_inline_is_small_local_leaf(module, callee));
+        let is_inl_c = mode == 1u32 && (if large_caller {
+            is_micro_c
+        } else {
+            dew_inline_is_explicit_inline(module, callee) || dew_inline_is_small_local_leaf(module, callee)
+        });
         let is_nonloop_c = is_agg_c || is_inl_c;
         let is_mret = mode == 1u32 && is_agg_c && fn_uses_multi_ret(module, callee);
         let agg_ret = (is_proof_post || (mode == 1u32 && is_agg_c && !is_mret)) && is_aggregate_repr(module, ret_ty);
@@ -4306,7 +4374,7 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             var borrow_ok = mode != 1u32 || is_nonloop_c;
             var local_borrows = 0u32;
             if mode == 1u32 {
-                if !borrow_ok && dew_inline_is_tiny_pure_leaf(module, callee) {
+                if !borrow_ok && (is_micro_c || dew_inline_is_tiny_pure_leaf(module, callee)) {
                     borrow_ok = true;
                 }
                 let cpw_b = module[module[callee + MOD_FN_BODY_STORE] + PACKED_BODY_WORDS_OFF];
@@ -4400,10 +4468,10 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             if imode != 0u32 && is_mret {
                 mret_tys_ok = dew_mret_check_callee_types(ctape, &tmp_mtys, n_mret);
             }
-            let deep_heavy_site = mode == 1u32 && call_depth >= 2u32 && local_borrows >= 4u32 && end_words <= 6000u32;
+            let deep_heavy_site = mode == 1u32 && !large_caller && call_depth >= 2u32 && local_borrows >= 4u32 && end_words <= 6000u32;
             let site_max_added = if deep_heavy_site { 9200u32 } else { dew_max_added_words };
             let site_max_est = if deep_heavy_site && max_est_words < 14400u32 { 14400u32 } else { max_est_words };
-            let dew_exp_ok = mode != 1u32 || single_flag != 0u32 || dew_added_words + cwords <= site_max_added;
+            let dew_exp_ok = mode != 1u32 || (!large_caller && single_flag != 0u32) || dew_added_words + cwords <= site_max_added;
             if imode != 0u32 && mret_tys_ok && dew_exp_ok && est_words + cwords + 56u32 <= site_max_est {
                 let is64_in = target_is_64bit(module);
                 var pt_ok = true;
@@ -4517,7 +4585,7 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                             }
                         }
                     }
-                    if mode == 1u32 && single_flag == 0u32 {
+                    if mode == 1u32 && (large_caller || single_flag == 0u32) {
                         dew_added_words = dew_added_words + cwords;
                     }
                     est_words = est_words + cwords + (if imode >= 3u32 { 56u32 } else { 0u32 });
@@ -6341,15 +6409,20 @@ fn dew_inline_callee_ok(ctape: &InstructionTape, module: Words, caller: U32, cal
     let deep_single_borrow = single_site && call_depth >= 2u32 && local_borrows >= 2u32 && caller_words <= 6000u32;
     let c_nodes = ctape.len();
     let cend = if c_nodes >= TAPE_FIRST_NODE { (c_nodes - 1u32) * TAPE_STRIDE } else { 0u32 };
-    let is_agg = dew_inline_is_agg_helper(module, callee);
-    let is_explicit_inl = dew_inline_is_explicit_inline(module, callee);
-    let is_local_leaf = dew_inline_is_small_local_leaf(module, callee);
+    let rec_caller = recursive_function(module, caller);
+    let large_caller = caller_words > (if rec_caller { 11200u32 } else { 8000u32 });
+    let is_micro_leaf = dew_inline_is_micro_leaf(module, callee);
+    if large_caller && !is_micro_leaf { return 0u64; }
+    let is_agg = !large_caller && dew_inline_is_agg_helper(module, callee);
+    let is_explicit_inl = !large_caller && dew_inline_is_explicit_inline(module, callee);
+    let is_local_leaf = !large_caller && dew_inline_is_small_local_leaf(module, callee);
     let is_mret = is_agg && fn_uses_multi_ret(module, callee);
     let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
     let agg_ret = is_agg && !is_mret && is_aggregate_repr(module, ret_ty);
-    if is_agg && !is_explicit_inl && !is_local_leaf && !call_in_loop && !is_mret && !agg_ret && cend > 180u32 { return 0u64; }
-    let rec_caller = recursive_function(module, caller);
-    let max_cend = if is_explicit_inl {
+    if is_agg && !is_explicit_inl && !is_local_leaf && !is_micro_leaf && !call_in_loop && !is_mret && !agg_ret && cend > 180u32 { return 0u64; }
+    let max_cend = if large_caller {
+        DEW_INL_MICRO_MAX_WORDS
+    } else if is_explicit_inl {
         2000u32
     } else if is_agg {
         if call_in_loop { 1200u32 } else if single_site { 900u32 } else { 420u32 }
@@ -6363,6 +6436,8 @@ fn dew_inline_callee_ok(ctape: &InstructionTape, module: Words, caller: U32, cal
         1360u32
     } else if is_local_leaf {
         if freestanding_module(module) { 560u32 } else { 280u32 }
+    } else if is_micro_leaf {
+        DEW_INL_MICRO_MAX_WORDS
     } else {
         350u32
     };
@@ -6509,7 +6584,13 @@ fn dew_inline_callee_ok(ctape: &InstructionTape, module: Words, caller: U32, cal
         (1u32 << SVC_REF_GET64) | (1u32 << SVC_REF_SET64);
     let is_view_wrap = !has_obj_alloc && call_in_loop && loop_cnt == 0u32 && cend <= 280u32 &&
         dew_inline_is_view_wrapper(module, callee, dew_view_mask_ok);
-    let tiny_pure_leaf = (!has_cfg && !has_any_call && cend <= 640u32) ||
+    let micro_leaf_ok = is_micro_leaf && (large_caller || call_in_loop || rec_caller) &&
+        !has_any_call && loop_cnt == 0u32 && !has_obj_alloc &&
+        !ctape.flags.has(TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP | TAPE_FLAG_HAS_ALLOCA | TAPE_FLAG_TASK) &&
+        cend <= DEW_INL_MICRO_MAX_WORDS;
+    if large_caller && !micro_leaf_ok { return 0u64; }
+    let tiny_pure_leaf = micro_leaf_ok ||
+        (!has_cfg && !has_any_call && cend <= 640u32) ||
         (!has_obj_alloc && !has_any_call && (call_in_loop || single_site) && cend <= 1360u32) ||
         (!has_obj_alloc && !has_unsafe_scratch_call && call_in_loop && loop_cnt == 0u32 && cend <= 420u32) ||
         is_view_wrap ||
@@ -10276,11 +10357,13 @@ fn dew_midend_simplify_spec_clone_it(tape: &InstructionTape, module: Words, resu
 }
 
 local fn dew_inline_has_cand_callee(module: Words, f: U32, dew_view_mask: U32) -> U32 {
-    returns(r => r <= 3u32)
-    // Returns: 0 = no candidate, 1 = loop-only candidate (view/tiny leaf), 2 = enum/agg helper (non-loop <= 2400w), 3 = #inline or small local leaf (non-loop <= 8000w).
+    returns(r => r <= 7u32)
+    // Low 2 bits: 0 = no candidate, 1 = loop-only candidate (view/tiny leaf), 2 = enum/agg helper (non-loop <= 2400w), 3 = #inline or small local leaf (non-loop <= 8000w).
+    // Bit 2 (4): has a micro-leaf callee (eligible in large callers up to 24000w and in loop/recursive callers).
     let caller_no_frame = (module[f + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0u32;
     var edge = module[f + MOD_FN_CALLS_HEAD];
     var best = 0u32;
+    var has_micro = false;
     var steps = 0u32;
     while edge != 0u32 && steps < 4096u32 && edge + 1u32 < module.length {
         invariant steps <= 4096u32 && best <= 3u32
@@ -10293,11 +10376,15 @@ local fn dew_inline_has_cand_callee(module: Words, f: U32, dew_view_mask: U32) -
             (!caller_no_frame || (module[callee + MOD_FN_EFFECTS] & MOD_EFFECT_NO_FRAME) != 0u32) &&
             (module[callee + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) != 0u32 &&
             module[callee + MOD_FN_BODY_STORE] != 0u32 {
-            if dew_inline_is_explicit_inline(module, callee) || dew_inline_is_small_local_leaf(module, callee) {
-                return 3u32;
+            if !has_micro && dew_inline_is_micro_leaf(module, callee) {
+                has_micro = true;
+                if best == 0u32 { best = 1u32; }
             }
-            if dew_inline_is_agg_helper(module, callee) {
-                if best < 2u32 { best = 2u32; }
+            if best < 3u32 && (dew_inline_is_explicit_inline(module, callee) || dew_inline_is_small_local_leaf(module, callee)) {
+                best = 3u32;
+            }
+            if best < 2u32 && dew_inline_is_agg_helper(module, callee) {
+                best = 2u32;
             }
             if best == 0u32 && !fn_uses_multi_ret(module, callee) {
                 if (module[callee + MOD_FN_BODY_FLAGS] & dew_view_mask) != 0u32 {
@@ -10310,12 +10397,14 @@ local fn dew_inline_has_cand_callee(module: Words, f: U32, dew_view_mask: U32) -
                     best = 1u32;
                 }
             }
+            if best == 3u32 && has_micro { return 7u32; }
         }
         edge = module[edge + 1u32];
         steps = steps + 1u32;
     }
-    if edge != 0u32 && best == 0u32 { return 1u32; }
-    best
+    let micro_bit = if has_micro { 4u32 } else { 0u32 };
+    if edge != 0u32 && best == 0u32 { return 1u32 + micro_bit; }
+    best + micro_bit
 }
 
 // Single-pass SSA loop-local array hoist & reuse (`dew_hoist_loop_local_arrays_it`).
@@ -12086,10 +12175,21 @@ fn dew_midend_inline_module_fl(module: Words, routines: Words, free_list: Words)
             module[f + MOD_FN_BODY_STORE] != 0u32 {
             let packed_off = module[f + MOD_FN_BODY_STORE];
             let pwords = module[packed_off + PACKED_BODY_WORDS_OFF];
-            let cand_k = if module[f + MOD_FN_CALLS_HEAD] != 0u32 && pwords >= 21u32 && pwords <= 8000u32 {
+            let caller_is_rec_pre = recursive_function(module, f);
+            let normal_caller_lim_pre = if caller_is_rec_pre { 11200u32 } else { 8000u32 };
+            let cand_raw = if module[f + MOD_FN_CALLS_HEAD] != 0u32 && pwords >= 21u32 && pwords <= DEW_INL_LARGE_CALLER_MAX_NODES {
                 dew_inline_has_cand_callee(module, f, dew_view_mask)
             } else { 0u32 };
-            let may_hoist_arr = !is_fs && !recursive_function(module, f) &&
+            let pwords_est = if pwords > 1u32 && pwords <= DEW_INL_LARGE_CALLER_MAX_NODES { (pwords - 1u32) * TAPE_STRIDE } else { U32_MAX };
+            let has_micro_cand = (cand_raw & 4u32) != 0u32;
+            let base_cand = cand_raw & 3u32;
+            let is_large_micro = pwords_est > normal_caller_lim_pre && has_micro_cand;
+            let cand_k = if pwords_est > normal_caller_lim_pre {
+                if has_micro_cand { 4u32 } else { 0u32 }
+            } else {
+                base_cand
+            };
+            let may_hoist_arr = !is_fs && !caller_is_rec_pre &&
                 (((module[f + MOD_FN_BODY_FLAGS] & (1u32 << SVC_ARRAY_NEW)) != 0u32) ||
                  ((module[f + MOD_FN_EFFECTS] & 256u32) != 0u32));
             let minfo_fx = module_info(module);
@@ -12101,20 +12201,26 @@ fn dew_midend_inline_module_fl(module: Words, routines: Words, free_list: Words)
                 let _ = reset_words(dbg, 0u32);
                 let tail = load_body_it(module, packed_off, &itape);
                 let has_loop = (itape.flags.raw() & (TAPE_FLAG_HAS_LOOP | TAPE_FLAG_IN_LOOP)) != 0u32;
-                let caller_is_rec = recursive_function(module, f);
-                if !itape.is_debug_preserved() && (has_loop || caller_is_rec || may_fixed_arr || cand_k == 3u32 || (cand_k == 2u32 && pwords <= 2400u32)) {
+                let caller_is_rec = caller_is_rec_pre;
+                if !itape.is_debug_preserved() && (has_loop || caller_is_rec || may_fixed_arr || is_large_micro || cand_k == 3u32 || (cand_k == 2u32 && pwords <= 2400u32)) {
                     if itape.is_debug_enabled() { let _ = debug_side_load_it(module, f, dbg, itape.len()); }
                     var res = tail;
                     var any = false;
                     if cand_k != 0u32 {
+                        let max_round_nodes = if has_micro_cand { DEW_INL_LARGE_CALLER_MAX_NODES } else { 2048u32 };
+                        var did_large_round = false;
                         var round = 0u32;
-                        while round < 3u32 && itape.len() <= 2048u32 {
+                        while round < 3u32 && itape.len() <= max_round_nodes {
                             invariant round <= 3u32
                             decreases 3u32 - round
+                            let pre_nodes = itape.len();
+                            let pre_large = pre_nodes > 1u32 && (pre_nodes - 1u32) * TAPE_STRIDE > normal_caller_lim_pre;
+                            if pre_large && did_large_round { break; }
                             let r1 = midend_inline_calls_once(&itape, &ictx, u32_pair(f, 1u32), res, &sc);
                             res = NodeId::NodeId(u32_low(r1));
                             if u32_high(r1) == 0u32 { break; }
                             any = true;
+                            if pre_large { did_large_round = true; }
                             let phi_fix = dew_place_phis_at_owner_it(&itape, res, &sc);
                             res = NodeId::NodeId(u32_low(phi_fix));
                             res = dew_midend_simplify_inlined_it(&itape, module, res, &sc, true);
