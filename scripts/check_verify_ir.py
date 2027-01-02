@@ -2083,6 +2083,109 @@ def check_phi_zext_dirty_upper32(compiler: Path, work: Path):
     print("  [ok] x86-64 OP_PHI dirty upper-32 zero-extension check passed", flush=True)
 
 
+def check_x86_shared_phi_cmov_remat(compiler: Path, work: Path):
+    """Wave 5: fused CMOV diamond must not clobber shared OP_PHI register before rematerializing an arm."""
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        return
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not cc:
+        return
+    src = work / "shared_phi_cmov_remat.dew"
+    src.write_text(
+        "freestanding;\n"
+        "export fn cmov_remat_shared(n: U64, seed: U64, k0: U64, k1: U64, k2: U64, k3: U64) -> U64 {\n"
+        "    var acc = seed;\n"
+        "    var p = k0;\n"
+        "    var a = k1;\n"
+        "    var b = k2;\n"
+        "    var c = k3;\n"
+        "    var d = seed ^ 0x55aa55aau64;\n"
+        "    var e = k0 + k1;\n"
+        "    var f = k2 + k3;\n"
+        "    var i = 0u64;\n"
+        "    while i < n {\n"
+        "        let t1 = p + 13u64;\n"
+        "        let t2 = p + 29u64;\n"
+        "        let alt = (a ^ b) + c;\n"
+        "        let alt2 = (d ^ e) + f;\n"
+        "        let cond1 = ((i + a) & 1u64) != 0u64;\n"
+        "        let v1 = if cond1 { t1 } else { alt };\n"
+        "        let cond2 = ((i + b) & 1u64) != 0u64;\n"
+        "        let v2 = if cond2 { alt2 } else { t2 };\n"
+        "        acc = acc + v1 * 3u64 + v2 * 5u64 + a + b + c + d + e + f;\n"
+        "        p = v1 ^ (v2 >> 1u64);\n"
+        "        a = a + 7u64;\n"
+        "        b = b + 11u64;\n"
+        "        c = c ^ v1;\n"
+        "        d = d + 17u64;\n"
+        "        e = e ^ v2;\n"
+        "        f = f + 19u64;\n"
+        "        i = i + 1u64;\n"
+        "    }\n"
+        "    var j = 0u64;\n"
+        "    while j < n {\n"
+        "        let t3 = p + 31u64;\n"
+        "        let alt3 = (acc ^ d) + e;\n"
+        "        let cond3 = ((j + c) & 1u64) != 0u64;\n"
+        "        let v3 = if cond3 { t3 } else { alt3 };\n"
+        "        acc = acc + v3 * 7u64 + j;\n"
+        "        p = v3 + 1u64;\n"
+        "        j = j + 1u64;\n"
+        "    }\n"
+        "    acc ^ p\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "shared_phi_cmov_remat.o"
+    res = run_cmd([str(compiler), "--target", "x86_64", "--opt=release", str(src)], timeout=30)
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(f"shared_phi_cmov_remat compile failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    obj.write_bytes(res.stdout)
+    c_src = work / "shared_phi_cmov_caller.c"
+    c_src.write_text(
+        "#include <stdint.h>\n"
+        "extern uint64_t cmov_remat_shared(uint64_t n, uint64_t seed, uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3);\n"
+        "static uint64_t ref(uint64_t n, uint64_t seed, uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3) {\n"
+        "    uint64_t acc = seed, p = k0, a = k1, b = k2, c = k3;\n"
+        "    uint64_t d = seed ^ 0x55aa55aaULL, e = k0 + k1, f = k2 + k3;\n"
+        "    for (uint64_t i = 0; i < n; i++) {\n"
+        "        uint64_t t1 = p + 13ULL, t2 = p + 29ULL;\n"
+        "        uint64_t alt = (a ^ b) + c, alt2 = (d ^ e) + f;\n"
+        "        uint64_t v1 = (((i + a) & 1ULL) != 0ULL) ? t1 : alt;\n"
+        "        uint64_t v2 = (((i + b) & 1ULL) != 0ULL) ? alt2 : t2;\n"
+        "        acc = acc + v1 * 3ULL + v2 * 5ULL + a + b + c + d + e + f;\n"
+        "        p = v1 ^ (v2 >> 1ULL);\n"
+        "        a += 7ULL; b += 11ULL; c ^= v1; d += 17ULL; e ^= v2; f += 19ULL;\n"
+        "    }\n"
+        "    for (uint64_t j = 0; j < n; j++) {\n"
+        "        uint64_t t3 = p + 31ULL;\n"
+        "        uint64_t alt3 = (acc ^ d) + e;\n"
+        "        uint64_t v3 = (((j + c) & 1ULL) != 0ULL) ? t3 : alt3;\n"
+        "        acc = acc + v3 * 7ULL + j;\n"
+        "        p = v3 + 1ULL;\n"
+        "    }\n"
+        "    return acc ^ p;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    for (uint64_t n = 0; n <= 16; n++) {\n"
+        "        uint64_t got = cmov_remat_shared(n, 100 + n, 7 + n * 3, 11 + n, 19 + n * 5, 23 + n * 7);\n"
+        "        uint64_t exp = ref(n, 100 + n, 7 + n * 3, 11 + n, 19 + n * 5, 23 + n * 7);\n"
+        "        if (got != exp) return (int)(n + 1);\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = work / "shared_phi_cmov_run"
+    link = run_cmd([cc, "-O2", str(c_src), str(obj), "-o", str(exe)], timeout=30)
+    if link.returncode != 0:
+        raise AssertionError(f"shared_phi_cmov_remat C link failed: rc={link.returncode}\n{link.stderr.decode('utf-8', 'replace')}")
+    run = run_cmd([str(exe)], timeout=15)
+    if run.returncode != 0:
+        raise AssertionError(f"shared_phi_cmov_remat runtime check failed: rc={run.returncode}")
+    print("  [ok] x86-64 shared OP_PHI CMOV rematerialization check passed", flush=True)
+
+
 def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None:
     """Audit #32: outer-const loop versioning must tombstone loop_mark (OP_SCRATCH_MARK)."""
     src = work / "outer_const_mark.dew"
@@ -2880,6 +2983,7 @@ def main() -> int:
             ("indirect_bounds_tidx", lambda d: check_indirect_call_bounds_and_tape_index(compiler, d)),
             ("loop_version", lambda d: check_loop_version_soundness(compiler, d)),
             ("phi_zext", lambda d: check_phi_zext_dirty_upper32(compiler, d)),
+            ("shared_phi_cmov_remat", lambda d: check_x86_shared_phi_cmov_remat(compiler, d)),
             ("outer_const", lambda d: check_outer_const_no_orphan_scratch_mark(compiler, d)),
             ("debug_text_id", lambda d: check_release_debug_text_identity(compiler, d, cached_self_host=cached_self_host)),
             ("wide_string", lambda d: check_wide_string_struct_verify_ir(compiler, d)),
