@@ -303,36 +303,633 @@ function Remove-EmptyAncestors {
     }
 }
 
-function Test-CompilerInstallation([string]$Directory) {
-    $smokeSrc = Join-Path $tempRoot "smoke.dew"
-    $smokeOut = Join-Path $tempRoot "smoke.wasm"
-    Set-Content -LiteralPath $smokeSrc -Value "pub fn main() -> U32 { 42 }" -Encoding Ascii
+function Read-FileMagicBytes {
+    param([string]$LiteralPath, [int]$Count)
+    $fs = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $buf = New-Object byte[] $Count
+        $read = 0
+        while ($read -lt $Count) {
+            $n = $fs.Read($buf, $read, $Count - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        if ($read -eq 0) {
+            return ,(New-Object byte[] 0)
+        }
+        if ($read -lt $Count) {
+            $trimmed = New-Object byte[] $read
+            [Array]::Copy($buf, $trimmed, $read)
+            return ,$trimmed
+        }
+        return ,$buf
+    } finally {
+        $fs.Dispose()
+    }
+}
 
+function Assert-NativeExecutable {
+    param([string]$BaseDir, [string]$RelPath)
+    $fullPath = Join-Path $BaseDir ($RelPath -replace "/", "\")
+    $item = Get-ItemIfExists $fullPath
+    if ($null -eq $item -or $item.PSIsContainer -or (Test-IsReparsePoint $item)) {
+        throw "Archive is missing required native binary '$RelPath'."
+    }
+    if ($item.Length -le 0) {
+        throw "Required binary '$RelPath' is empty."
+    }
+    $magic = Read-FileMagicBytes -LiteralPath $fullPath -Count 4
+    if ($magic.Length -ge 2 -and $magic[0] -eq 0x23 -and $magic[1] -eq 0x21) {
+        throw "Required binary '$RelPath' is a script instead of a compiled Windows executable."
+    }
+    if ($magic.Length -lt 2 -or $magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
+        throw "Required binary '$RelPath' is not a valid Windows PE executable (missing MZ header)."
+    }
+}
+
+function Assert-RequiredInventory {
+    param(
+        [string]$BaseDir,
+        [System.Collections.Generic.HashSet[string]]$ManifestSet = $null
+    )
+    $requiredBins = @(
+        "dewdrop.exe",
+        "dew.exe",
+        "dewlink.exe",
+        "dewfmt.exe",
+        "dewtest.exe"
+    )
+    foreach ($rel in $requiredBins) {
+        if ($null -ne $ManifestSet -and -not $ManifestSet.Contains($rel)) {
+            throw "Archive is missing required native binary '$rel'."
+        }
+        Assert-NativeExecutable -BaseDir $BaseDir -RelPath $rel
+    }
+
+    $requiredFiles = @(
+        "LICENSE",
+        "runtime/manifest.json",
+        "runtime/bridge.S",
+        "runtime/foundation/unit.dew",
+        "runtime/foundation/native_memory.dew",
+        "runtime/checked/lifecycle.dew",
+        "runtime/checked/numeric.dew",
+        "runtime/checked/aggregates.dew",
+        "runtime/checked/references.dew",
+        "runtime/checked/packed_words.dew",
+        "runtime/checked/roots.dew",
+        "runtime/checked/bytes.dew",
+        "runtime/checked/codecs.dew",
+        "runtime/checked/url.dew",
+        "runtime/checked/json.dew",
+        "runtime/checked/time.dew",
+        "runtime/checked/net.dew",
+        "runtime/checked/http.dew",
+        "runtime/checked/streams.dew",
+        "runtime/checked/fs.dew",
+        "runtime/checked/tls.dew",
+        "runtime/checked/collections_hash.dew",
+        "runtime/checked/collections_ordered.dew",
+        "runtime/checked/collections_bits_sort.dew",
+        "runtime/checked/numbers.dew",
+        "runtime/checked/native.dew",
+        "runtime/checked/files.dew",
+        "runtime/checked/net_unsupported.dew",
+        "runtime/checked/tls_unsupported.dew",
+        "runtime/checked/messages.txt",
+        "runtime/checked/tasks.dew",
+        "runtime/checked/task_options.S",
+        "runtime/checked/debug_inspect.dew",
+        "runtime/checked/debug_tasks.dew",
+        "runtime/checked/tasks_inspect.dew",
+        "runtime/checked/wasm.dew",
+        "runtime/checked/wasm_js.dew",
+        "runtime/checked/debug_wasm.dew",
+        "runtime/checked/wasi2_cabi.dew",
+        "runtime/checked/stdlib_io_wasi.dew",
+        "runtime/checked/stdlib_io_wasip2.dew",
+        "runtime/checked/stdlib_io_unsupported.dew",
+        "runtime/checked/stdlib_io_wasi.wat",
+        "runtime/checked/stdlib_proc_wasi.dew",
+        "runtime/checked/stdlib_proc_unsupported.dew",
+        "runtime/checked/net_wasi.dew",
+        "runtime/checked/net_wasip2.dew",
+        "runtime/foundation/socket_abi.wat",
+        "runtime/wasm/wasi.wat",
+        "runtime/wasm/wasi2_os.wat",
+        "runtime/wasm/command.wat",
+        "runtime/wasm/facet.wat",
+        "runtime/wasm/wasi2-wit/world.wit",
+        "runtime/wasm/wasi2-wit/deps/cli/cli.wit",
+        "runtime/wasm/wasi2-wit/deps/clocks/clocks.wit",
+        "runtime/wasm/wasi2-wit/deps/filesystem/filesystem.wit",
+        "runtime/wasm/wasi2-wit/deps/io/io.wit",
+        "runtime/wasm/wasi2-wit/deps/sockets/sockets.wit",
+        "runtime/bench/native_harness.dew",
+        "stdlib/manifest.json",
+        "stdlib/addr.dew",
+        "stdlib/alloc_foundation.dew",
+        "stdlib/arena.dew",
+        "stdlib/args.dew",
+        "stdlib/arrays.dew",
+        "stdlib/atomic.dew",
+        "stdlib/base64.dew",
+        "stdlib/binbuf.dew",
+        "stdlib/bitset.dew",
+        "stdlib/bloom.dew",
+        "stdlib/btree.dew",
+        "stdlib/buffers.dew",
+        "stdlib/bytes.dew",
+        "stdlib/checked_math.dew",
+        "stdlib/compress.dew",
+        "stdlib/crypto.dew",
+        "stdlib/csv.dew",
+        "stdlib/deque.dew",
+        "stdlib/diff.dew",
+        "stdlib/disjoint_set.dew",
+        "stdlib/env.dew",
+        "stdlib/facet.dew",
+        "stdlib/fast_sort.dew",
+        "stdlib/fenwick.dew",
+        "stdlib/files.dew",
+        "stdlib/flags.dew",
+        "stdlib/fmt.dew",
+        "stdlib/fs.dew",
+        "stdlib/glob.dew",
+        "stdlib/hash.dew",
+        "stdlib/heap.dew",
+        "stdlib/hex.dew",
+        "stdlib/http.dew",
+        "stdlib/io.dew",
+        "stdlib/json.dew",
+        "stdlib/k1_posix.dew",
+        "stdlib/k1_rt.dew",
+        "stdlib/lean_bigint.dew",
+        "stdlib/lean_bitvec.dew",
+        "stdlib/lean_core.dew",
+        "stdlib/lean_int.dew",
+        "stdlib/lean_list.dew",
+        "stdlib/lean_nat.dew",
+        "stdlib/lean_rc.dew",
+        "stdlib/libc_ctype.dew",
+        "stdlib/libc_errno.dew",
+        "stdlib/libc_malloc.dew",
+        "stdlib/libc_math.dew",
+        "stdlib/libc_posix.dew",
+        "stdlib/libc_printf.dew",
+        "stdlib/libc_scanf.dew",
+        "stdlib/libc_stdio.dew",
+        "stdlib/libc_stdlib.dew",
+        "stdlib/libc_string.dew",
+        "stdlib/libc_time.dew",
+        "stdlib/log.dew",
+        "stdlib/lru.dew",
+        "stdlib/math.dew",
+        "stdlib/net.dew",
+        "stdlib/numbers.dew",
+        "stdlib/option.dew",
+        "stdlib/path.dew",
+        "stdlib/platform.dew",
+        "stdlib/process.dew",
+        "stdlib/proof_arith.dew",
+        "stdlib/proof_bitvec.dew",
+        "stdlib/proof_seq.dew",
+        "stdlib/proof_sort.dew",
+        "stdlib/ptr.dew",
+        "stdlib/random.dew",
+        "stdlib/regex.dew",
+        "stdlib/rust_rt.dew",
+        "stdlib/semver.dew",
+        "stdlib/slice.dew",
+        "stdlib/sockets.dew",
+        "stdlib/sort.dew",
+        "stdlib/stats.dew",
+        "stdlib/strlist.dew",
+        "stdlib/swar.dew",
+        "stdlib/time.dew",
+        "stdlib/tls.dew",
+        "stdlib/toml.dew",
+        "stdlib/trie.dew",
+        "stdlib/types.dew",
+        "stdlib/url.dew",
+        "stdlib/utf8.dew",
+        "stdlib/uuid.dew",
+        "stdlib/wasi.dew",
+        "stdlib/yaml.dew",
+        "stdlib/zig_rt.dew",
+        "stdlib/libc/include/assert.h",
+        "stdlib/libc/include/avx2intrin.h",
+        "stdlib/libc/include/cprover.h",
+        "stdlib/libc/include/ctype.h",
+        "stdlib/libc/include/emmintrin.h",
+        "stdlib/libc/include/errno.h",
+        "stdlib/libc/include/fcntl.h",
+        "stdlib/libc/include/float.h",
+        "stdlib/libc/include/immintrin.h",
+        "stdlib/libc/include/inttypes.h",
+        "stdlib/libc/include/limits.h",
+        "stdlib/libc/include/math.h",
+        "stdlib/libc/include/stdalign.h",
+        "stdlib/libc/include/stdarg.h",
+        "stdlib/libc/include/stdbool.h",
+        "stdlib/libc/include/stddef.h",
+        "stdlib/libc/include/stdint.h",
+        "stdlib/libc/include/stdio.h",
+        "stdlib/libc/include/stdlib.h",
+        "stdlib/libc/include/stdnoreturn.h",
+        "stdlib/libc/include/string.h",
+        "stdlib/libc/include/strings.h",
+        "stdlib/libc/include/sys/stat.h",
+        "stdlib/libc/include/sys/types.h",
+        "stdlib/libc/include/time.h",
+        "stdlib/libc/include/unistd.h",
+        "stdlib/libc/include/x86intrin.h",
+        "stdlib/libc/include/xmmintrin.h",
+        "runtime/checked/windows.dew",
+        "runtime/checked/desktop_memory.dew",
+        "runtime/checked/desktop_entry.S",
+        "runtime/checked/desktop_tasks.S",
+        "runtime/checked/desktop_debug.S",
+        "runtime/checked/stdlib_io_windows.dew",
+        "runtime/checked/stdlib_proc_windows.dew",
+        "runtime/checked/net_windows.dew",
+        "runtime/checked/windows_net_abi.S",
+        "runtime/checked/tasks_windows.dew",
+        "runtime/foundation/windows_platform.dew",
+        "runtime/foundation/windows_arguments.dew",
+        "runtime/foundation/windows_abi.S",
+        "runtime/foundation/kernel32.def",
+        "runtime/foundation/ws2_32.def"
+    )
+    foreach ($rel in $requiredFiles) {
+        if ($null -ne $ManifestSet -and -not $ManifestSet.Contains($rel)) {
+            throw "Archive is missing required file '$rel'."
+        }
+        $fullPath = Join-Path $BaseDir ($rel -replace "/", "\")
+        $item = Get-ItemIfExists $fullPath
+        if ($null -eq $item -or $item.PSIsContainer -or (Test-IsReparsePoint $item)) {
+            throw "Archive is missing required file '$rel'."
+        }
+        if ($item.Length -le 0) {
+            throw "Required file '$rel' is empty."
+        }
+    }
+}
+
+function Get-FileSystemCurrentDir {
+    if ($null -ne $PWD -and $null -ne $PWD.Provider -and $PWD.Provider.Name -eq "FileSystem" -and -not [string]::IsNullOrWhiteSpace($PWD.ProviderPath)) {
+        return $PWD.ProviderPath
+    }
+    return [System.IO.Directory]::GetCurrentDirectory()
+}
+
+function Get-ScrubbedWindowsPath {
+    param([string]$RawPath, [string[]]$ExcludeDirs)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        return ""
+    }
+    $fsCwd = Get-FileSystemCurrentDir
+    $excludeSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ex in $ExcludeDirs) {
+        if ([string]::IsNullOrWhiteSpace($ex)) { continue }
+        try {
+            $exFull = if ([System.IO.Path]::IsPathRooted($ex)) {
+                [System.IO.Path]::GetFullPath($ex)
+            } else {
+                [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($fsCwd, $ex))
+            }
+            $norm = $exFull.TrimEnd('\', '/')
+            if (-not [string]::IsNullOrEmpty($norm)) {
+                $null = $excludeSet.Add($norm)
+            }
+        } catch {
+        }
+    }
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in ($RawPath -split ";")) {
+        $trimmedEntry = $entry.Trim()
+        if ([string]::IsNullOrEmpty($trimmedEntry)) { continue }
+        $entryClean = $trimmedEntry.Trim('"')
+        $entryNorm = $entryClean
+        try {
+            if ([System.IO.Path]::IsPathRooted($entryClean)) {
+                $entryNorm = [System.IO.Path]::GetFullPath($entryClean)
+            } else {
+                $entryNorm = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($fsCwd, $entryClean))
+            }
+        } catch {
+        }
+        $entryNorm = $entryNorm.TrimEnd('\', '/')
+        if (-not [string]::IsNullOrEmpty($entryNorm) -and $excludeSet.Contains($entryNorm)) {
+            continue
+        }
+        $kept.Add($trimmedEntry)
+    }
+    return ($kept -join ";")
+}
+
+function Find-ToolOnPath {
+    param([string]$Name, [string]$SearchPath)
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $null
+    }
+    $clean = $Name.Trim().Trim('"')
+    if ([string]::IsNullOrWhiteSpace($clean)) {
+        return $null
+    }
+    $fsCwd = Get-FileSystemCurrentDir
+    $isPathLike = $false
+    try {
+        $isPathLike = ($clean.IndexOf('\') -ge 0) -or ($clean.IndexOf('/') -ge 0) -or [System.IO.Path]::IsPathRooted($clean)
+    } catch {
+        return $null
+    }
+    $candidates = if ($clean.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
+        @($clean)
+    } else {
+        @("${clean}.exe", $clean)
+    }
+    if ($isPathLike) {
+        foreach ($cand in $candidates) {
+            try {
+                $fullCand = if ([System.IO.Path]::IsPathRooted($cand)) {
+                    [System.IO.Path]::GetFullPath($cand)
+                } else {
+                    [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($fsCwd, $cand))
+                }
+                $item = Get-ItemIfExists $fullCand
+                if ($null -ne $item -and -not $item.PSIsContainer) {
+                    return $item.FullName
+                }
+            } catch {
+            }
+        }
+        return $null
+    }
+    if ([string]::IsNullOrWhiteSpace($SearchPath)) {
+        return $null
+    }
+    foreach ($dir in ($SearchPath -split ";")) {
+        $trimmedDir = $dir.Trim().Trim('"')
+        if ([string]::IsNullOrEmpty($trimmedDir)) { continue }
+        foreach ($candName in $candidates) {
+            try {
+                $baseDir = if ([System.IO.Path]::IsPathRooted($trimmedDir)) {
+                    [System.IO.Path]::GetFullPath($trimmedDir)
+                } else {
+                    [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($fsCwd, $trimmedDir))
+                }
+                $candPath = Join-Path $baseDir $candName
+                $item = Get-ItemIfExists $candPath
+                if ($null -ne $item -and -not $item.PSIsContainer) {
+                    return $item.FullName
+                }
+            } catch {
+            }
+        }
+    }
+    return $null
+}
+
+function Test-NativeLinkToolchain {
+    param([string]$SearchPath)
+    $cc = $null
+    foreach ($cand in @($env:CLANG, "clang")) {
+        $cc = Find-ToolOnPath -Name $cand -SearchPath $SearchPath
+        if ($cc) { break }
+    }
+    if (-not $cc) { return $null }
+
+    $dlltool = $null
+    foreach ($cand in @($env:LLVM_DLLTOOL, "llvm-dlltool")) {
+        $dlltool = Find-ToolOnPath -Name $cand -SearchPath $SearchPath
+        if ($dlltool) { break }
+    }
+    if (-not $dlltool) { return $null }
+
+    $lld = $null
+    foreach ($cand in @($env:LLD, "lld", "lld-link")) {
+        $lld = Find-ToolOnPath -Name $cand -SearchPath $SearchPath
+        if ($lld) { break }
+    }
+    if (-not $lld) { return $null }
+
+    return [PSCustomObject]@{
+        Clang   = $cc
+        Dlltool = $dlltool
+        Lld     = $lld
+    }
+}
+
+function Test-StdoutHasExactLine {
+    param([string]$Text, [string]$ExpectedLine)
+    if ([string]::IsNullOrEmpty($Text)) {
+        return $false
+    }
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line -ceq $ExpectedLine) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function New-IsolatedProcessStartInfo {
+    param(
+        [string]$FileName,
+        [string]$Arguments,
+        [string]$WorkingDirectory,
+        [string]$ScrubbedPath,
+        [string]$SmokeHome,
+        [string]$SmokeCache,
+        [string]$SmokeTmp,
+        $ToolOverrides = $null
+    )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = Join-Path $Directory "dewdrop.exe"
-    $psi.Arguments = "--target=wasm32-wasi `"$smokeSrc`""
+    $psi.FileName = $FileName
+    $psi.Arguments = $Arguments
+    $psi.WorkingDirectory = $WorkingDirectory
     $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
 
+    foreach ($varName in @("DEWLINK", "DEW_ROOT", "DEW_STDLIB_DIR", "DEW_INSTALL_DIR", "LEAN_PATH", "DEW_LEAN_CACHE_DIR", "DEW_SEED_COMPILER", "DEW_USE_EXTERNAL_LLD")) {
+        if ($psi.EnvironmentVariables.ContainsKey($varName)) {
+            $psi.EnvironmentVariables.Remove($varName)
+        }
+    }
+    $psi.EnvironmentVariables["HOME"] = $SmokeHome
+    $psi.EnvironmentVariables["USERPROFILE"] = $SmokeHome
+    $psi.EnvironmentVariables["LOCALAPPDATA"] = $SmokeCache
+    $psi.EnvironmentVariables["XDG_CACHE_HOME"] = $SmokeCache
+    $psi.EnvironmentVariables["TEMP"] = $SmokeTmp
+    $psi.EnvironmentVariables["TMP"] = $SmokeTmp
+    $psi.EnvironmentVariables["TMPDIR"] = $SmokeTmp
+    $psi.EnvironmentVariables["PATH"] = $ScrubbedPath
+    if ($null -ne $ToolOverrides) {
+        if ($ToolOverrides.Clang) { $psi.EnvironmentVariables["CLANG"] = $ToolOverrides.Clang }
+        if ($ToolOverrides.Dlltool) { $psi.EnvironmentVariables["LLVM_DLLTOOL"] = $ToolOverrides.Dlltool }
+        if ($ToolOverrides.Lld) { $psi.EnvironmentVariables["LLD"] = $ToolOverrides.Lld }
+    }
+    return $psi
+}
+
+function Invoke-IsolatedTextCommand {
+    param(
+        [string]$FileName,
+        [string]$Arguments,
+        [string]$WorkingDirectory,
+        [string]$ScrubbedPath,
+        [string]$SmokeHome,
+        [string]$SmokeCache,
+        [string]$SmokeTmp,
+        $ToolOverrides = $null
+    )
+    $psi = New-IsolatedProcessStartInfo -FileName $FileName -Arguments $Arguments -WorkingDirectory $WorkingDirectory -ScrubbedPath $ScrubbedPath -SmokeHome $SmokeHome -SmokeCache $SmokeCache -SmokeTmp $SmokeTmp -ToolOverrides $ToolOverrides
     $proc = [System.Diagnostics.Process]::Start($psi)
     try {
+        $proc.StandardInput.Close()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
-        $fs = [System.IO.File]::Create($smokeOut)
-        try {
-            $proc.StandardOutput.BaseStream.CopyTo($fs)
-        } finally {
-            $fs.Dispose()
-        }
         $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
-        if ($proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $smokeOut).Length -eq 0) {
-            $detail = if ($stderr) { ": $($stderr.Trim())" } else { "" }
-            throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))$detail"
+        return [PSCustomObject]@{
+            ExitCode = $proc.ExitCode
+            Stdout   = $stdout
+            Stderr   = $stderr
         }
     } finally {
         $proc.Dispose()
+    }
+}
+
+function Test-CompilerInstallation([string]$Directory, [bool]$SkipInventory = $false) {
+    if (-not $SkipInventory) {
+        Assert-RequiredInventory -BaseDir $Directory
+    }
+
+    $verifyWork = Join-Path $tempRoot ("v-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    $smokeHome = Join-Path $verifyWork "home"
+    $smokeCache = Join-Path $verifyWork "cache"
+    $smokeTmp = Join-Path $verifyWork "tmp"
+    $smokeProj = Join-Path $verifyWork "proj"
+    [System.IO.Directory]::CreateDirectory($smokeHome) | Out-Null
+    [System.IO.Directory]::CreateDirectory($smokeCache) | Out-Null
+    [System.IO.Directory]::CreateDirectory($smokeTmp) | Out-Null
+    [System.IO.Directory]::CreateDirectory($smokeProj) | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $smokeProj "dew.json"), "{}`n", [System.Text.Encoding]::ASCII)
+
+    $excludeDirs = @($InstallDir)
+    if ($env:LOCALAPPDATA) {
+        $excludeDirs += (Join-Path $env:LOCALAPPDATA "Dewdrop")
+    }
+    $scrubbedPath = Get-ScrubbedWindowsPath -RawPath $env:PATH -ExcludeDirs $excludeDirs
+
+    try {
+        $smokeSrc = Join-Path $verifyWork "smoke.dew"
+        $smokeOut = Join-Path $verifyWork "smoke.wasm"
+        [System.IO.File]::WriteAllText($smokeSrc, "pub fn main() -> U32 { 42 }`n", [System.Text.Encoding]::ASCII)
+
+        $psi = New-IsolatedProcessStartInfo -FileName (Join-Path $Directory "dewdrop.exe") -Arguments "--target=wasm32-wasi `"$smokeSrc`"" -WorkingDirectory $verifyWork -ScrubbedPath $scrubbedPath -SmokeHome $smokeHome -SmokeCache $smokeCache -SmokeTmp $smokeTmp
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $proc.StandardInput.Close()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            $fs = [System.IO.File]::Create($smokeOut)
+            try {
+                $proc.StandardOutput.BaseStream.CopyTo($fs)
+            } finally {
+                $fs.Dispose()
+            }
+            $proc.WaitForExit()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+            $outItem = Get-ItemIfExists $smokeOut
+            if ($proc.ExitCode -ne 0 -or $null -eq $outItem -or $outItem.Length -eq 0) {
+                $detail = if ($stderr) { ": $($stderr.Trim())" } else { "" }
+                throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))$detail"
+            }
+        } finally {
+            $proc.Dispose()
+        }
+
+        $wasmMagic = Read-FileMagicBytes -LiteralPath $smokeOut -Count 4
+        if ($wasmMagic.Length -lt 4 -or $wasmMagic[0] -ne 0x00 -or $wasmMagic[1] -ne 0x61 -or $wasmMagic[2] -ne 0x73 -or $wasmMagic[3] -ne 0x6D) {
+            throw "Smoke compilation with dewdrop.exe did not emit valid WebAssembly (expected \0asm header)."
+        }
+
+        $dewExe = Join-Path $Directory "dew.exe"
+        $helpRes = Invoke-IsolatedTextCommand -FileName $dewExe -Arguments "--help" -WorkingDirectory $verifyWork -ScrubbedPath $scrubbedPath -SmokeHome $smokeHome -SmokeCache $smokeCache -SmokeTmp $smokeTmp
+        if ($helpRes.ExitCode -ne 0) {
+            $detail = ($helpRes.Stderr + " " + $helpRes.Stdout).Trim()
+            if ($detail) { $detail = ": $detail" }
+            throw "dew.exe --help check failed (exit $($helpRes.ExitCode))$detail"
+        }
+        if ($helpRes.Stdout.IndexOf("usage: dew [", [System.StringComparison]::Ordinal) -lt 0 -or
+            $helpRes.Stdout.IndexOf("dew build", [System.StringComparison]::Ordinal) -lt 0) {
+            throw "dew.exe --help did not emit expected usage text."
+        }
+
+        $fmtExe = Join-Path $Directory "dewfmt.exe"
+        $fmtRes = Invoke-IsolatedTextCommand -FileName $fmtExe -Arguments "--help" -WorkingDirectory $verifyWork -ScrubbedPath $scrubbedPath -SmokeHome $smokeHome -SmokeCache $smokeCache -SmokeTmp $smokeTmp
+        if ($fmtRes.ExitCode -ne 0) {
+            $detail = ($fmtRes.Stderr + " " + $fmtRes.Stdout).Trim()
+            if ($detail) { $detail = ": $detail" }
+            throw "dewfmt.exe --help check failed (exit $($fmtRes.ExitCode))$detail"
+        }
+        $hasFmtUsage = ($fmtRes.Stdout.IndexOf("usage: dewfmt", [System.StringComparison]::Ordinal) -ge 0) -or ($fmtRes.Stdout.IndexOf("usage: dew fmt", [System.StringComparison]::Ordinal) -ge 0)
+        if (-not $hasFmtUsage -or $fmtRes.Stdout.IndexOf("--indent", [System.StringComparison]::Ordinal) -lt 0) {
+            throw "dewfmt.exe --help did not emit expected usage text."
+        }
+
+        $linkExe = Join-Path $Directory "dewlink.exe"
+        $linkRes = Invoke-IsolatedTextCommand -FileName $linkExe -Arguments "--help" -WorkingDirectory $verifyWork -ScrubbedPath $scrubbedPath -SmokeHome $smokeHome -SmokeCache $smokeCache -SmokeTmp $smokeTmp
+        if ($linkRes.ExitCode -ne 0) {
+            $detail = ($linkRes.Stderr + " " + $linkRes.Stdout).Trim()
+            if ($detail) { $detail = ": $detail" }
+            throw "dewlink.exe --help check failed (exit $($linkRes.ExitCode))$detail"
+        }
+        if ($linkRes.Stdout.IndexOf("usage: dewlink", [System.StringComparison]::Ordinal) -lt 0) {
+            throw "dewlink.exe --help did not emit expected usage text."
+        }
+
+        $smokeTestSrc = Join-Path $smokeProj "smoke_test.dew"
+        $smokeTestCode = "pub fn main() -> U32 {`n    let xs: Array<U32> = [40u32, 2u32];`n    xs[0u32] + xs[1u32]`n}`n`ntest `"installer smoke`" {`n    assert(main() == 42u32)`n}`n"
+        [System.IO.File]::WriteAllText($smokeTestSrc, $smokeTestCode, [System.Text.Encoding]::ASCII)
+
+        $toolchain = Test-NativeLinkToolchain -SearchPath $scrubbedPath
+        if ($null -ne $toolchain) {
+            $testRes = Invoke-IsolatedTextCommand -FileName $dewExe -Arguments "test smoke_test.dew" -WorkingDirectory $smokeProj -ScrubbedPath $scrubbedPath -SmokeHome $smokeHome -SmokeCache $smokeCache -SmokeTmp $smokeTmp -ToolOverrides $toolchain
+            if ($testRes.ExitCode -ne 0) {
+                $detail = ($testRes.Stderr + " " + $testRes.Stdout).Trim()
+                if ($detail) { $detail = ": $detail" }
+                throw "dew.exe test smoke check failed (exit $($testRes.ExitCode))$detail"
+            }
+            if (-not (Test-StdoutHasExactLine -Text $testRes.Stdout -ExpectedLine "1 passed, 0 failed")) {
+                $detail = ($testRes.Stdout + " " + $testRes.Stderr).Trim()
+                if ($detail) { $detail = ": $detail" }
+                throw "dew.exe test smoke check did not execute the smoke test (expected '1 passed, 0 failed')$detail"
+            }
+        } else {
+            Write-Warn "Host C/LLVM link tools not found on PATH; verifying dew.exe test discovery (--list) instead of native link execution"
+            $testRes = Invoke-IsolatedTextCommand -FileName $dewExe -Arguments "test --list smoke_test.dew" -WorkingDirectory $smokeProj -ScrubbedPath $scrubbedPath -SmokeHome $smokeHome -SmokeCache $smokeCache -SmokeTmp $smokeTmp
+            if ($testRes.ExitCode -ne 0) {
+                $detail = ($testRes.Stderr + " " + $testRes.Stdout).Trim()
+                if ($detail) { $detail = ": $detail" }
+                throw "dew.exe test --list smoke check failed (exit $($testRes.ExitCode))$detail"
+            }
+            if (-not (Test-StdoutHasExactLine -Text $testRes.Stdout -ExpectedLine "installer smoke")) {
+                $detail = ($testRes.Stdout + " " + $testRes.Stderr).Trim()
+                if ($detail) { $detail = ": $detail" }
+                throw "dew.exe test --list smoke check did not discover the smoke test (expected 'installer smoke')$detail"
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $verifyWork) {
+            Remove-Item -LiteralPath $verifyWork -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -570,7 +1167,7 @@ try {
         }
 
         $archiveHasSkill = $newFileSet.Contains("skills/dewdrop-language/SKILL.md")
-        Test-CompilerInstallation $stageDir
+        Assert-RequiredInventory -BaseDir $stageDir -ManifestSet $newFileSet
 
         $installPrefix = ([System.IO.Path]::GetFullPath($InstallDir)).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
         $hasOldManifest = $false
@@ -646,6 +1243,8 @@ try {
                 $null = Assert-AncestorsSafe -BaseDir $InstallDir -RelPath $rel -ObsoleteSet $obsoleteSet -AllowObsolete $false
             }
         }
+
+        Test-CompilerInstallation $stageDir -SkipInventory $true
 
         if (-not (Test-Path -LiteralPath $InstallDir)) {
             [System.IO.Directory]::CreateDirectory($InstallDir) | Out-Null
