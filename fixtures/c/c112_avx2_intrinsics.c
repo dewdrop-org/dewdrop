@@ -74,6 +74,19 @@ int main(void) {
                                       _mm256_loadu_si256((const __m256i *)bb));
     _mm256_storeu_si256((__m256i *)bc, van);
     if (bc[0] != 0x00FFULL || bc[1] != 0xFF00ULL || bc[2] != 0x0F0FULL || bc[3] != 0xF0F0ULL) return 7;
+
+    /* Regression: folding _mm256_loadu_si256 (TY_I64X4) through OP_VEC_REINTERPRET into _mm256_cmpeq_epi8 (TY_U8X32)
+       must emit vpcmpeqb, not vpcmpeqq. */
+    uint8_t bytes32[32];
+    for (int i = 0; i < 32; i++) bytes32[i] = 1u;
+    bytes32[0] = 0u;
+    bytes32[2] = 0u;
+    bytes32[16] = 0u;
+    bytes32[31] = 0u;
+    __m256i vzero = _mm256_setzero_si256();
+    uint32_t mask_eq = (uint32_t)_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)bytes32), vzero));
+    if (mask_eq != ((1u << 0) | (1u << 2) | (1u << 16) | (1u << 31))) return 8;
 #endif
 
     puts("ok");
