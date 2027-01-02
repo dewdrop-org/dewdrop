@@ -208,6 +208,10 @@ Supported `#impl` classes:
 | `#impl(default)` | `fn T::name() -> T` | `Default::default::<T>()` | Ints, floats, `Bool` (`String`/`StrView` in `stdlib/bytes.dew`) |
 | `#impl(and)` | `fn T::name(a, b) -> T` | `&`, `And::and(a, b)` | Ints |
 | `#impl(or)` | `fn T::name(a, b) -> T` | `\|`, `Or::or(a, b)` | Ints |
+| `#impl(xor)` | `fn T::name(a, b) -> T` | `^`, `Xor::xor(a, b)` | Ints |
+| `#impl(shl)` | `fn T::name(a, b: T \| U32) -> T` | `<<`, `Shl::shl(a, b)` | Ints |
+| `#impl(shr)` | `fn T::name(a, b: T \| U32) -> T` | `>>`, `Shr::shr(a, b)` | Ints |
+| `#impl(bitnot)` | `fn T::name(a) -> T` | unary `~`, `BitNot::bitnot(a)` | Ints |
 | `#impl(logical_and)` | `fn T::name(a, b) -> Bool \| T` | `&&`, `LogicalAnd::logical_and(a, b)` | `Bool` |
 | `#impl(logical_or)` | `fn T::name(a, b) -> Bool \| T` | `\|\|`, `LogicalOr::logical_or(a, b)` | `Bool` |
 | `#impl(add)` | `fn T::name(a, b) -> T` | `+`, `Add::add(a, b)` | Ints, floats |
@@ -338,7 +342,7 @@ Dew keeps its type system small, fast to compile, and transparent at the machine
 
 | Absent Feature | Idiomatic Dew Alternative |
 | --- | --- |
-| **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or `#impl(eq\|ord\|hash\|default\|and\|or\|logical_and\|logical_or\|add\|sub\|mul\|div\|rem\|neg)` type methods with monomorphized `<T: ord>` generic constraints (zero vtables). |
+| **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or `#impl(eq\|ord\|hash\|default\|and\|or\|xor\|shl\|shr\|bitnot\|logical_and\|logical_or\|add\|sub\|mul\|div\|rem\|neg)` type methods with monomorphized `<T: ord>` generic constraints (zero vtables). |
 | **Closures / Lambdas** | Write named free functions and pass explicit state (or a `&Array<T>` buffer) as arguments. |
 | **Derives (`#[derive(...)]`)** | Write small explicit helper functions (e.g., `point_equal(a, b)`). |
 | **Inherent `impl Type { ... }` blocks** | Declare **type-namespaced functions** directly with `fn Point::sum(p: Point) -> I32` and call them positionally (`Point::sum(p)`) or with dot-call syntax (`p.sum()`), with automatic `T` ↔ `&T` value/ref aliasing. |

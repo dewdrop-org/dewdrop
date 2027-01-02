@@ -15,6 +15,7 @@ STDLIB_FILES = [
     ROOT / "stdlib/sort.dew",
 ]
 FIXTURE = ROOT / "fixtures/checked/impl_decorators_test.dew"
+BITWISE_FIXTURE = ROOT / "fixtures/checked/impl_bitwise_shift_test.dew"
 
 
 def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
@@ -67,14 +68,18 @@ def main() -> int:
     compiler = args.compiler.resolve()
     dewtest = args.dewtest.resolve()
 
-    # 1. Verify SSA IR on the full fixture for both native x86-64 and Wasm32
+    # 1. Verify SSA IR on the full fixtures for both native x86-64 and Wasm32
     base_files = [str(FIXTURE), *(str(f) for f in STDLIB_FILES)]
     run([str(compiler), "--test", "--target=x86_64", "--os=linux", "--verify-ir", "--verify-after-each-pass", *base_files])
     run([str(compiler), "--test", "--target=wasm32-wasi", "--verify-ir", *base_files])
+    run([str(compiler), "--test", "--target=x86_64", "--os=linux", "--verify-ir", "--verify-after-each-pass", str(BITWISE_FIXTURE)])
+    run([str(compiler), "--test", "--target=wasm32-wasi", "--verify-ir", str(BITWISE_FIXTURE)])
 
-    # 2. Execute the full Dew test suite natively and under Wasmtime
+    # 2. Execute the full Dew test suites natively and under Wasmtime
     run([str(dewtest), *base_files])
     run([str(dewtest), "--target=wasm32-wasi", *base_files])
+    run([str(dewtest), str(BITWISE_FIXTURE)])
+    run([str(dewtest), "--target=wasm32-wasi", str(BITWISE_FIXTURE)])
 
     with tempfile.TemporaryDirectory(prefix="dew-impl-check-") as td:
         tmp = pathlib.Path(td)
@@ -553,6 +558,143 @@ fn I32::bad_add(a: I32, b: I32) -> I32 { a + b }
 pub fn main() -> I32 { 0 }
 """,
             "duplicate #impl(...) implementation",
+        )
+
+        # 14. User-defined qualified methods win over capability calls (Xor/Shl/Shr/BitNot)
+        user_ns_src = tmp / "user_ns_precedence_test.dew"
+        user_ns_src.write_text(
+            """
+struct Xor { x: U32 }
+struct Shl { x: U32 }
+struct Shr { x: U32 }
+struct BitNot { x: U32 }
+
+fn Xor::xor(a: U32, b: U32) -> U32 { a + b }
+fn Shl::shl(a: U32, b: U32) -> U32 { a + b + 10u32 }
+fn Shr::shr(a: U32, b: U32) -> U32 { a + b + 20u32 }
+fn BitNot::bitnot(a: U32) -> U32 { a + 100u32 }
+
+test "user-declared Xor::xor/Shl::shl/Shr::shr/BitNot::bitnot win over capability dispatch" {
+    assert(Xor::xor(3u32, 1u32) == 4u32);
+    assert(Shl::shl(3u32, 1u32) == 14u32);
+    assert(Shr::shr(3u32, 1u32) == 24u32);
+    assert(BitNot::bitnot(7u32) == 107u32);
+    // Built-in operators still dispatch normally even when user methods share capability names
+    assert((3u32 ^ 1u32) == 2u32);
+    assert((3u32 << 1u32) == 6u32);
+    assert((6u32 >> 1u32) == 3u32);
+    assert(~0u32 == 0xFFFF_FFFFu32);
+}
+""",
+            encoding="utf-8",
+        )
+        run([str(compiler), "--test", "--target=x86_64", "--os=linux", "--verify-ir", str(user_ns_src)])
+        run([str(dewtest), str(user_ns_src)])
+        run([str(dewtest), "--target=wasm32-wasi", str(user_ns_src)])
+
+        # 15. Bitwise & shift #impl(xor|shl|shr|bitnot) negative checks
+        check_negative(
+            compiler,
+            tmp,
+            "invalid_sig_shl_u64",
+            """
+enum V { V(U64) }
+#impl(shl)
+pub fn V::shl(a: V, s: U64) -> V { a }
+pub fn main() -> I32 { 0 }
+""",
+            "signature does not match",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "shl_u32_rhs_mismatch",
+            """
+enum V { V(U64) }
+#impl(shl)
+pub fn V::shl(a: V, s: U32) -> V { a }
+pub fn main() -> I32 {
+    let v = V::V(1u64);
+    let _ = v << 3u64;
+    0
+}
+""",
+            "type mismatch",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "shl_same_type_rhs_mismatch",
+            """
+enum V { V(U64) }
+#impl(shl)
+pub fn V::shl(a: V, b: V) -> V { a }
+pub fn main() -> I32 {
+    let v = V::V(1u64);
+    let _ = v << 3u32;
+    0
+}
+""",
+            "type mismatch",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "duplicate_impl_xor",
+            """
+enum V { V(U64) }
+#impl(xor)
+pub fn V::xor1(a: V, b: V) -> V { a }
+#impl(xor)
+pub fn V::xor2(a: V, b: V) -> V { b }
+pub fn main() -> I32 { 0 }
+""",
+            "duplicate #impl(...) implementation",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "override_builtin_xor",
+            """
+#impl(xor)
+pub fn U32::bad_xor(a: U32, b: U32) -> U32 { a ^ b }
+pub fn main() -> I32 { 0 }
+""",
+            "duplicate #impl(...) implementation",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "missing_bitnot_op",
+            """
+enum V { V(U64) }
+pub fn main() -> I32 {
+    let v = V::V(1u64);
+    let _ = ~v;
+    0
+}
+""",
+            "",
+        )
+
+        check_negative(
+            compiler,
+            tmp,
+            "unsatisfied_xor_bound",
+            """
+enum V { V(U64) }
+fn f<T: xor>(a: T, b: T) -> T { a ^ b }
+pub fn main() -> I32 {
+    let _ = f(V::V(1u64), V::V(2u64));
+    0
+}
+""",
+            "does not satisfy required #impl(...) constraint",
         )
 
     print("check_impl_decorators: all positive, --verify-ir, and negative checks passed")
