@@ -250,7 +250,7 @@ static uint64_t bench_richards_optimized(void) {
     uint32_t runnable_mask = (1u << R_IDLER) | (1u << R_WORKER) | (1u << R_HANDLER_A) | (1u << R_HANDLER_B);
 
     int idler_control = 1;
-    int idler_count = RICHARDS_COUNT;
+    int idler_count = (int)bench_black_box_u64((uint64_t)RICHARDS_COUNT);
     int worker_dest = R_HANDLER_A;
     int worker_count = 0;
 
