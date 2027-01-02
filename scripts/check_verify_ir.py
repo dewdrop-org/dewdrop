@@ -23,10 +23,12 @@ Exercises:
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import shutil
 import os
 from pathlib import Path
 import platform
+import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1957,6 +1959,246 @@ def check_wasm_dead_tee_consumer(compiler: Path, work: Path) -> None:
     print("  [ok] Wasm32 immediate_tee_consumer dead-row regression check passed (debug, release)", flush=True)
 
 
+def _resolve_optional_objdump() -> str | None:
+    """Resolve LLVM_OBJDUMP/OBJDUMP or llvm-objdump; fail loudly on bad explicit env or missing tool in CI."""
+    env_bin = os.environ.get("LLVM_OBJDUMP") or os.environ.get("OBJDUMP")
+    if env_bin:
+        resolved = shutil.which(env_bin) or (env_bin if Path(env_bin).is_file() else None)
+        if resolved:
+            return resolved
+        raise AssertionError(f"LLVM_OBJDUMP/OBJDUMP={env_bin!r} not found")
+    found = shutil.which("llvm-objdump")
+    if found:
+        return found
+    if os.environ.get("CI"):
+        raise AssertionError("llvm-objdump not found on PATH in CI (set LLVM_OBJDUMP or OBJDUMP)")
+    return None
+
+
+def _elf64_aarch64_func_words(data: bytes) -> dict[str, list[int]]:
+    """Extract per-STT_FUNC .text 32-bit LE instruction words from an ELF64 AArch64 object."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise AssertionError("expected 64-bit little-endian ELF object")
+    e_machine = int.from_bytes(data[18:20], "little")
+    if e_machine != 183:  # EM_AARCH64
+        raise AssertionError(f"expected EM_AARCH64 (183), got e_machine={e_machine}")
+    text_bytes = extract_elf64_section(data, b".text")
+    if not text_bytes or len(text_bytes) % 4 != 0:
+        raise AssertionError(f"missing or misaligned .text section ({len(text_bytes)} bytes)")
+    symtab = extract_elf64_section(data, b".symtab")
+    strtab = extract_elf64_section(data, b".strtab")
+
+    e_shoff = int.from_bytes(data[40:48], "little")
+    e_shentsize = int.from_bytes(data[58:60], "little")
+    e_shnum = int.from_bytes(data[60:62], "little")
+    e_shstrndx = int.from_bytes(data[62:64], "little")
+    shstr_hdr = e_shoff + e_shstrndx * e_shentsize
+    shstr_off = int.from_bytes(data[shstr_hdr + 24 : shstr_hdr + 32], "little")
+    shstr_size = int.from_bytes(data[shstr_hdr + 32 : shstr_hdr + 40], "little")
+    shstr = data[shstr_off : shstr_off + shstr_size]
+    text_idx = -1
+    sym_entsize = 0
+    for i in range(e_shnum):
+        hdr = e_shoff + i * e_shentsize
+        sh_name = int.from_bytes(data[hdr : hdr + 4], "little")
+        if sh_name >= len(shstr):
+            continue
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name:end] if end >= 0 else shstr[sh_name:]
+        if name == b".text":
+            text_idx = i
+        elif name == b".symtab":
+            sym_entsize = int.from_bytes(data[hdr + 56 : hdr + 64], "little")
+    if text_idx < 0:
+        raise AssertionError("ELF64 .text section index not found")
+    if sym_entsize < 24 or len(symtab) < sym_entsize or len(symtab) % sym_entsize != 0:
+        raise AssertionError(f"invalid ELF64 .symtab (size={len(symtab)}, entsize={sym_entsize})")
+
+    all_words = list(struct.unpack(f"<{len(text_bytes) // 4}I", text_bytes))
+    funcs: list[tuple[int, int, str]] = []
+    for pos in range(0, len(symtab), sym_entsize):
+        st_name, st_info, _other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", symtab, pos)
+        if st_shndx == text_idx and (st_info & 0xF) == 2 and st_name < len(strtab):  # STT_FUNC
+            end = strtab.find(b"\x00", st_name)
+            sym_name = (strtab[st_name:end] if end >= 0 else strtab[st_name:]).decode("utf-8", "replace")
+            if sym_name:
+                funcs.append((st_value, st_size, sym_name))
+    funcs.sort(key=lambda item: item[0])
+    by_sym: dict[str, list[int]] = {}
+    for idx, (start, size, sym_name) in enumerate(funcs):
+        end = start + size if size > 0 else (funcs[idx + 1][0] if idx + 1 < len(funcs) else len(text_bytes))
+        if start % 4 != 0 or end % 4 != 0 or end > len(text_bytes) or end <= start:
+            raise AssertionError(f"bad .text bounds for STT_FUNC {sym_name}: [{start}, {end})")
+        by_sym[sym_name] = all_words[start // 4 : end // 4]
+    return by_sym
+
+
+def check_aarch64_win_va_arg(compiler: Path, work: Path) -> None:
+    """Regression: Windows ARM64 OP_VA_ARG must emit add x17, x16, #8 (0x91002211), not add x17, x8, #8."""
+    ldr_x16_x0 = 0xF9400010        # ldr x16, [x0]
+    add_x17_x16_8 = 0x91002211     # add x17, x16, #8
+    bad_add_x17_x8_8 = 0x91002111  # add x17, x8, #8 (buggy Rn=8)
+    str_x17_x0 = 0xF9000011        # str x17, [x0]
+    mov_x0_x16 = 0xAA1003E0        # mov x0, x16
+    add_w17_w16_8 = 0x11002211     # add w17, w16, #8 (Linux AAPCS64 GP va_arg)
+    add_w17_w16_16 = 0x11004211    # add w17, w16, #16 (Linux AAPCS64 FP va_arg)
+    add_x17_x0_8 = 0x91002011      # add x17, x0, #8 (Linux AAPCS64 stack va_arg)
+
+    dew_src = work / "aarch64_win_va_arg.dew"
+    dew_src.write_text(
+        "#repr(C)\n"
+        "struct VaListBuf { w0: U64; w1: U64; w2: U64; w3: U64; }\n"
+        "export fn sum2(tag: I32, ...) -> I32 {\n"
+        "    var ap: VaListBuf = zeroed;\n"
+        "    unsafe { va_start(addr_of_mut(ap)); }\n"
+        "    let a = unsafe { va_arg::<I32>(addr_of_mut(ap)) };\n"
+        "    let b = unsafe { va_arg::<I32>(addr_of_mut(ap)) };\n"
+        "    unsafe { va_end(addr_of_mut(ap)); }\n"
+        "    a + b\n"
+        "}\n"
+        "export fn sum_mixed(tag: I32, ...) -> I32 {\n"
+        "    var ap: VaListBuf = zeroed;\n"
+        "    var ap2: VaListBuf = zeroed;\n"
+        "    unsafe { va_start(addr_of_mut(ap)); }\n"
+        "    unsafe { va_copy(addr_of_mut(ap2), addr_of_mut(ap)); }\n"
+        "    let a = unsafe { va_arg::<I32>(addr_of_mut(ap)) };\n"
+        "    let d = unsafe { va_arg::<F64>(addr_of_mut(ap)) };\n"
+        "    let a2 = unsafe { va_arg::<I32>(addr_of_mut(ap2)) };\n"
+        "    unsafe { va_end(addr_of_mut(ap2)); }\n"
+        "    unsafe { va_end(addr_of_mut(ap)); }\n"
+        "    if d > 0.0f64 { a + a2 } else { a - a2 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    c_src = work / "aarch64_win_va_arg.c"
+    c_src.write_text(
+        "typedef char *my_va_list;\n"
+        "int sum2(int tag, ...) {\n"
+        "    my_va_list ap;\n"
+        "    __builtin_va_start(ap, tag);\n"
+        "    int a = __builtin_va_arg(ap, int);\n"
+        "    int b = __builtin_va_arg(ap, int);\n"
+        "    __builtin_va_end(ap);\n"
+        "    return a + b;\n"
+        "}\n"
+        "double sum_mixed(int tag, ...) {\n"
+        "    my_va_list ap, ap2;\n"
+        "    __builtin_va_start(ap, tag);\n"
+        "    __builtin_va_copy(ap2, ap);\n"
+        "    int a = __builtin_va_arg(ap, int);\n"
+        "    double d = __builtin_va_arg(ap, double);\n"
+        "    int a2 = __builtin_va_arg(ap2, int);\n"
+        "    __builtin_va_end(ap2);\n"
+        "    __builtin_va_end(ap);\n"
+        "    return d + (double)(a + a2);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    objdump = _resolve_optional_objdump()
+    dewdis = ROOT / "build" / "dewdis"
+    dewdis_bin = str(dewdis) if dewdis.is_file() else None
+    expected_counts = {"dw_sum2": 2, "dw_sum_mixed": 3}
+
+    # Note: `-g` is passed because PLATFORM_FLAG_WIN_ABI (which enables arm_win)
+    # is currently gated on `-g` in runtime/driver/options.dew:1277 (tracked separately in #299).
+    for lang, src in (("dew", dew_src), ("c", c_src)):
+        for opt in ("release", "debug"):
+            opt_label = f"--opt={opt} -g"
+            res = run_cmd(
+                [
+                    str(compiler), "--target=aarch64", "--os=windows",
+                    f"--opt={opt}", "-g", "--verify-after-each-pass", "--verify-clobber",
+                    str(src),
+                ],
+                timeout=30,
+            )
+            if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+                raise AssertionError(
+                    f"aarch64_win_va_arg ({lang} {opt_label}) compile failed: rc={res.returncode}\n"
+                    f"{res.stderr.decode('utf-8', 'replace')}"
+                )
+            by_sym = _elf64_aarch64_func_words(res.stdout)
+            for sym, count in expected_counts.items():
+                if sym not in by_sym:
+                    raise AssertionError(f"aarch64_win_va_arg ({lang} {opt_label}): missing {sym} in {sorted(by_sym)}")
+                words = by_sym[sym]
+                if bad_add_x17_x8_8 in words:
+                    raise AssertionError(
+                        f"aarch64_win_va_arg ({lang} {opt_label}) {sym}: emitted buggy add x17, x8, #8 (0x91002111)"
+                    )
+                got = words.count(add_x17_x16_8)
+                if got != count:
+                    raise AssertionError(
+                        f"aarch64_win_va_arg ({lang} {opt_label}) {sym}: expected {count}x 0x91002211, got {got}"
+                    )
+                seq = [w for w in words if w in (ldr_x16_x0, add_x17_x16_8, str_x17_x0, mov_x0_x16)]
+                want_seq = [ldr_x16_x0, add_x17_x16_8, str_x17_x0, mov_x0_x16] * count
+                if seq != want_seq:
+                    raise AssertionError(
+                        f"aarch64_win_va_arg ({lang} {opt_label}) {sym}: unexpected va_arg sequence:\n"
+                        f"  got:  {[f'0x{w:08x}' for w in seq]}\n"
+                        f"  want: {[f'0x{w:08x}' for w in want_seq]}"
+                    )
+
+            obj = work / f"aarch64_win_va_arg_{lang}_{opt}.o"
+            obj.write_bytes(res.stdout)
+            total_expected = sum(expected_counts.values())
+            if objdump:
+                dis = subprocess.check_output((objdump, "-d", str(obj)), text=True, timeout=30)
+                good_hits = re.findall(r"\b91002211\b.*\badd\s+x17,\s*x16,\s*#(?:0x8|8)\b", dis, re.IGNORECASE)
+                bad_hits = re.findall(r"\b91002111\b|\badd\s+x17,\s*x8,\s*#(?:0x8|8)\b", dis, re.IGNORECASE)
+                if bad_hits or len(good_hits) != total_expected:
+                    raise AssertionError(
+                        f"aarch64_win_va_arg ({lang} {opt_label}) objdump mismatch: "
+                        f"good={len(good_hits)} bad={len(bad_hits)}\n{dis}"
+                    )
+            if dewdis_bin:
+                dis = subprocess.check_output((dewdis_bin, str(obj)), text=True, timeout=30)
+                good_hits = re.findall(r"\badd\s+x17,\s*x16,\s*#(?:0x8|8)\b", dis, re.IGNORECASE)
+                bad_hits = re.findall(r"\badd\s+x17,\s*x8,\s*#(?:0x8|8)\b", dis, re.IGNORECASE)
+                if bad_hits or len(good_hits) != total_expected:
+                    raise AssertionError(
+                        f"aarch64_win_va_arg ({lang} {opt_label}) dewdis mismatch: "
+                        f"good={len(good_hits)} bad={len(bad_hits)}\n{dis}"
+                    )
+
+    # Confirm Linux AArch64 AAPCS64 va_arg codegen remains unaffected.
+    lin_res = run_cmd(
+        [
+            str(compiler), "--target=aarch64", "--os=linux",
+            "--opt=release", "-g", "--verify-after-each-pass", "--verify-clobber",
+            str(dew_src),
+        ],
+        timeout=30,
+    )
+    if lin_res.returncode != 0 or not lin_res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(
+            f"aarch64_win_va_arg (linux --opt=release -g) compile failed: rc={lin_res.returncode}\n"
+            f"{lin_res.stderr.decode('utf-8', 'replace')}"
+        )
+    lin_syms = _elf64_aarch64_func_words(lin_res.stdout)
+    for sym in ("dw_sum2", "dw_sum_mixed"):
+        if sym not in lin_syms:
+            raise AssertionError(f"aarch64_win_va_arg (linux --opt=release -g): missing {sym} in {sorted(lin_syms)}")
+        words = lin_syms[sym]
+        if bad_add_x17_x8_8 in words or add_x17_x16_8 in words:
+            raise AssertionError(f"aarch64_win_va_arg (linux --opt=release -g) {sym}: unexpected Windows va_arg add")
+    if lin_syms["dw_sum2"].count(add_w17_w16_8) != 2 or lin_syms["dw_sum2"].count(add_x17_x0_8) != 2:
+        raise AssertionError("aarch64_win_va_arg (linux --opt=release -g) dw_sum2: unexpected AAPCS64 va_arg counts")
+    if (
+        lin_syms["dw_sum_mixed"].count(add_w17_w16_8) != 2
+        or lin_syms["dw_sum_mixed"].count(add_w17_w16_16) != 1
+        or lin_syms["dw_sum_mixed"].count(add_x17_x0_8) != 3
+    ):
+        raise AssertionError("aarch64_win_va_arg (linux --opt=release -g) dw_sum_mixed: unexpected AAPCS64 va_arg counts")
+    print(
+        "  [ok] Windows ARM64 OP_VA_ARG encoding & schedule regression check passed "
+        "(--opt=release -g / --opt=debug -g for Dew & C + Linux ARM64 AAPCS64 intact)",
+        flush=True,
+    )
+
+
 def check_aarch64_bitnot_shifted_fusion(compiler: Path, work: Path) -> None:
     """Regression (seed 621): AArch64 shifted-ALU fusion must not override rv_bitnot_info (eon/bic/orn)."""
     src = work / "aarch64_bitnot_shift.dew"
@@ -2320,6 +2562,7 @@ def main() -> int:
             ("wide_string", lambda d: check_wide_string_struct_verify_ir(compiler, d)),
             ("thread_bool", lambda d: check_thread_bool_no_orphan_block(compiler, d)),
             ("wasm_tee", lambda d: check_wasm_dead_tee_consumer(compiler, d)),
+            ("aarch64_win_va_arg", lambda d: check_aarch64_win_va_arg(compiler, d)),
             ("aarch64_bitnot", lambda d: check_aarch64_bitnot_shifted_fusion(compiler, d)),
             ("aarch64_cmov", lambda d: check_aarch64_2phi_cmov_forwarded_pred(compiler, d)),
             ("rv64_select", lambda d: check_rv64_select_same_arm(compiler, d)),
