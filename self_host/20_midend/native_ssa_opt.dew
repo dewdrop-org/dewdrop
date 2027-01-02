@@ -22298,17 +22298,12 @@ local fn native_fwd_select_loads_it(
                                                 nso_unalias_it(tape, (&tape.items[ld_idx]).prop_2)
                                             };
                                             let val_fall = nsl_find_dom_load(&ctx, e_const, u32_pair(ld_own, fall_idx), u32_pair(ld_tag, ld_ty));
-                                            var can_emit_fall = val_fall != 0u32;
-                                            if !can_emit_fall {
-                                                if !is_mem_ld {
-                                                    can_emit_fall = ld_own < e_const && fall_idx >= TAPE_FIRST_NODE && fall_idx < e_const &&
-                                                        nso_region_dominates_it(parents, regions[ld_own], regions[e_const]) &&
-                                                        nso_region_dominates_it(parents, regions[fall_idx], regions[e_const]);
-                                                } else {
-                                                    can_emit_fall = fall_idx >= TAPE_FIRST_NODE && fall_idx < e_const &&
-                                                        nso_region_dominates_it(parents, regions[fall_idx], regions[e_const]);
-                                                }
-                                            }
+                                            // Only fire Case B when the constant-bool arm ALREADY loaded `fall_idx`
+                                            // (`val_fall != 0`): synthesizing a new fallback load + pushing `OP_SELECT`
+                                            // into an extra `OP_PHI` inside short-circuit `&&` loops (e.g. Dijkstra
+                                            // sift-down) breaks downstream `OP_SELECT` bounds-check elimination and
+                                            // overflows GP registers into a stack store-to-load forwarding stall.
+                                            let can_emit_fall = val_fall != 0u32;
                                             if can_emit_fall && c_inner < e_loads &&
                                                 nso_region_dominates_it(parents, regions[c_inner], regions[e_loads]) {
                                                 if skip_node.length == 0u32 {
@@ -25342,7 +25337,8 @@ local fn nso_slp_try_group4(gctx: &NsoSlpGroupCtx, qi: U32) -> Bool {
     false
 }
 
-local fn nso_slp_mark_need_scalar_row(tape: &InstructionTape, dead_row: Words, need_scalar: Words, id: U32, n_nodes: U32) -> Unit {
+local fn nso_slp_mark_need_scalar_row(tape: &InstructionTape, dead_row: Words, need_scalar: Words, promoted_mv: Words, id: U32) -> Unit {
+    let n_nodes = tape.len();
     let op = (&tape.items[id]).kind.raw();
     if op == OP_ARG_LINK {
         let av = nso_unalias_it(tape, (&tape.items[id]).prop_1);
@@ -25362,7 +25358,8 @@ local fn nso_slp_mark_need_scalar_row(tape: &InstructionTape, dead_row: Words, n
         while mv >= TAPE_FIRST_NODE && mv < n_nodes && mf < 256u32 {
             invariant mf <= 256u32
             decreases 256u32 - mf
-            if (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE && (&tape.items[mv]).prop_1 != 0u32 {
+            if (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE && (&tape.items[mv]).prop_1 != 0u32 &&
+                (promoted_mv.length == 0u32 || promoted_mv[mv] == 0u32) {
                 let sv = nso_unalias_it(tape, (&tape.items[mv]).prop_1);
                 if sv < n_nodes && dead_row[sv] != 0u32 { need_scalar[sv] = 1u32; }
             }
@@ -25772,6 +25769,752 @@ local fn nso_slp_emit_tail_fast(pctx: &NsoSlpPackCtx, tail_q: Words, out_new: U3
     }
 }
 
+struct NsoSlpVPhiCtx {
+    tape: &InstructionTape
+    blk_of: Words
+    qrs: Words
+    groups: Words
+    dead_row: Words
+    vphis: Words
+    hdr_has_vphi: Words
+    exit_has_vphi: Words
+    edge_is_vphi_hdr: Words
+    promoted_mv: Words
+    phi_need_exit: Words
+    edge_vsrc: Words
+    edge_vsrc_head: Words
+    edge_vsrc_next: Words
+    vphi_edges: Words
+    lazy_ext: Words
+    lazy_ext_head: Words
+    lazy_ext_next: Words
+}
+
+struct NsoSlpVPhiUseCtx {
+    tape: &InstructionTape
+    blk_of: Words
+    cand_phi: Words
+    cand_hdr: Words
+    loop_end: Words
+    hdr_state: Words
+    cand_in_loop: Words
+    cand_out: Words
+    phi_need_exit: Words
+    phi_first_exit_use: Words
+}
+
+local fn nso_slp_edge_find4(tape: &InstructionTape, edge_id: U32, p01: U64, p23: U64, out_s: Words) -> Bool {
+    returns(ok => ok || !ok)
+    let n_nodes = tape.len();
+    if edge_id < TAPE_FIRST_NODE || edge_id >= n_nodes { return false; }
+    let p0 = u32_low(p01); let p1 = u32_high(p01);
+    let p2 = u32_low(p23); let p3 = u32_high(p23);
+    var k = 0u32;
+    while k < 8u32 {
+        invariant k <= 8u32
+        decreases 8u32 - k
+        out_s[k] = 0u32;
+        k = k + 1u32;
+    }
+    var mv = (&tape.items[edge_id]).prop_3;
+    var mf = 0u32;
+    while mv >= TAPE_FIRST_NODE && mv < n_nodes && mf < 256u32 {
+        invariant mf <= 256u32
+        decreases 256u32 - mf
+        if (&tape.items[mv]).kind.raw() != OP_EDGE_MOVE { return false; }
+        let dst = (&tape.items[mv]).prop_6;
+        let src = nso_unalias_it(tape, (&tape.items[mv]).prop_1);
+        var lane = 4u32;
+        if dst == p0 { lane = 0u32; }
+        else if dst == p1 { lane = 1u32; }
+        else if dst == p2 { lane = 2u32; }
+        else if dst == p3 { lane = 3u32; }
+        if lane < 4u32 {
+            if out_s[lane] != 0u32 { return false; }
+            if src < TAPE_FIRST_NODE || src >= edge_id || src >= n_nodes { return false; }
+            let sty = (&tape.items[src]).item_type.raw();
+            if sty != TY_U32 && sty != TY_I32 { return false; }
+            out_s[lane] = src;
+            out_s[lane + 4u32] = mv;
+        }
+        mv = (&tape.items[mv]).prop_2;
+        mf = mf + 1u32;
+    }
+    if mv != 0u32 { return false; }
+    out_s[0] != 0u32 && out_s[1] != 0u32 && out_s[2] != 0u32 && out_s[3] != 0u32
+}
+
+local fn nso_slp_validate_vphi_hdr(
+    tape: &InstructionTape,
+    hdr_lend: U64,
+    preds: Words,
+    in_edge_cnt: Words,
+    min_pr: Words,
+    max_pr: Words
+) -> U32 {
+    returns(st => st <= U32_MAX)
+    let n_nodes = tape.len();
+    let hdr = u32_low(hdr_lend);
+    let lend = u32_high(hdr_lend);
+    if hdr < TAPE_FIRST_NODE || lend <= hdr || lend >= n_nodes || lend == U32_MAX { return 1u32; }
+    if (&tape.items[lend]).kind.raw() != OP_EDGE || (&tape.items[lend]).prop_2 != hdr { return 1u32; }
+    let r_end = lend + 1u32;
+    if hdr > r_end { return 1u32; }
+    var exit_blk = 0u32;
+    var live = true;
+    var r = hdr;
+    while r < r_end {
+        invariant r <= r_end
+        decreases r_end - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK {
+            live = true;
+            if r > hdr {
+                if min_pr[r] < hdr || max_pr[r] > lend { return 1u32; }
+            }
+        } else if op == OP_MATCH_TABLE {
+            return 1u32;
+        } else if op == OP_UNREACHABLE || op == OP_TRAP {
+            live = false;
+        } else if live {
+            if op == OP_BRANCH {
+                let yt = (&tape.items[r]).prop_2;
+                let nt = (&tape.items[r]).prop_6;
+                if yt < hdr || yt > lend {
+                    if exit_blk == 0u32 { exit_blk = yt; }
+                    else if exit_blk != yt { exit_blk = U32_MAX; }
+                }
+                if nt < hdr || nt > lend {
+                    if exit_blk == 0u32 { exit_blk = nt; }
+                    else if exit_blk != nt { exit_blk = U32_MAX; }
+                }
+                live = false;
+            } else if op == OP_EDGE {
+                let et = (&tape.items[r]).prop_2;
+                if et < hdr || et > lend {
+                    if exit_blk == 0u32 { exit_blk = et; }
+                    else if exit_blk != et { exit_blk = U32_MAX; }
+                }
+                live = false;
+            } else if op == OP_RETURN {
+                live = false;
+            }
+        }
+        r = r + 1u32;
+    }
+    if exit_blk >= TAPE_FIRST_NODE + 2u32 && exit_blk > lend && exit_blk < n_nodes &&
+        (&tape.items[exit_blk]).kind.raw() == OP_BLOCK &&
+        preds[exit_blk] == 1u32 && in_edge_cnt[exit_blk] == 0u32 {
+        return exit_blk;
+    }
+    2u32
+}
+
+local fn nso_slp_note_vphi_use(uctx: &NsoSlpVPhiUseCtx, id: U32, raw_u: U32) -> Unit {
+    let n_nodes = uctx.tape.len();
+    let u = nso_unalias_it(uctx.tape, raw_u);
+    if u < TAPE_FIRST_NODE || u >= n_nodes { return; }
+    prove u >= TAPE_FIRST_NODE && u < n_nodes;
+    let cid = uctx.cand_phi[u];
+    if cid == 0u32 { return; }
+    prove cid >= 1u32;
+    let hdr = uctx.cand_hdr[cid - 1u32];
+    let lend = uctx.loop_end[hdr];
+    if id > lend {
+        uctx.cand_out[cid - 1u32] = 1u32;
+        uctx.phi_need_exit[u] = 1u32;
+        let eb = uctx.hdr_state[hdr];
+        if id < n_nodes && eb >= TAPE_FIRST_NODE + 2u32 && uctx.blk_of[id] == eb &&
+            (uctx.phi_first_exit_use[u] == 0u32 || id < uctx.phi_first_exit_use[u]) {
+            uctx.phi_first_exit_use[u] = id;
+        }
+    } else {
+        uctx.cand_in_loop[cid - 1u32] = 1u32;
+    }
+}
+
+local fn nso_slp_scan_vphi_uses_row(uctx: &NsoSlpVPhiUseCtx, id: U32) -> Unit {
+    let tape = uctx.tape;
+    let n_nodes = tape.len();
+    let op = (&tape.items[id]).kind.raw();
+    if op == OP_ARG_LINK {
+        nso_slp_note_vphi_use(uctx, id, (&tape.items[id]).prop_1);
+        return;
+    }
+    if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_CALL_INDIRECT {
+        return;
+    }
+    if op == OP_EDGE {
+        if (&tape.items[id]).prop_6 != 0u32 && (&tape.items[id]).prop_1 != 0u32 {
+            nso_slp_note_vphi_use(uctx, id, (&tape.items[id]).prop_1);
+        }
+        var mv = (&tape.items[id]).prop_3;
+        var mf = 0u32;
+        while mv >= TAPE_FIRST_NODE && mv < n_nodes && mf < 256u32 {
+            invariant mf <= 256u32
+            decreases 256u32 - mf
+            if (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE && (&tape.items[mv]).prop_1 != 0u32 {
+                nso_slp_note_vphi_use(uctx, id, (&tape.items[mv]).prop_1);
+            }
+            mv = (&tape.items[mv]).prop_2;
+            mf = mf + 1u32;
+        }
+        return;
+    }
+    if op != OP_CONST && op != OP_PARAM && op != OP_ALIAS && op != OP_BLOCK && op != OP_TOMBSTONE && op != OP_EDGE_MOVE && op != OP_DEBUG {
+        let lm = nso_cached_link_mask_it(op);
+        if (lm & 2u32) != 0u32 { nso_slp_note_vphi_use(uctx, id, (&tape.items[id]).prop_1); }
+        if (lm & 4u32) != 0u32 { nso_slp_note_vphi_use(uctx, id, (&tape.items[id]).prop_2); }
+        if (lm & 8u32) != 0u32 { nso_slp_note_vphi_use(uctx, id, (&tape.items[id]).prop_3); }
+        if (lm & 64u32) != 0u32 { nso_slp_note_vphi_use(uctx, id, (&tape.items[id]).prop_6); }
+    }
+}
+
+struct NsoSlpVPhiCandCtx {
+    tape: &InstructionTape
+    dead_row: Words
+    out_anchor: Words
+    preds: Words
+    in_edge_cnt: Words
+    in_edge_head: Words
+    edge_id_pool: Words
+    edge_next_pool: Words
+    loop_end: Words
+    has_fwd_edge: Words
+    edge_bad: Words
+    min_pr: Words
+    max_pr: Words
+    hdr_state: Words
+    cand_phi: Words
+    cand_hdr: Words
+    cand_p: Words
+    out_s: Words
+}
+
+local fn nso_slp_try_vphi_cand(cctx: &NsoSlpVPhiCandCtx, ga: U32, p01: U64, p23: U64) -> Unit {
+    let tape = cctx.tape;
+    let n_nodes = tape.len();
+    let p0 = u32_low(p01); let p1 = u32_high(p01);
+    let p2 = u32_low(p23); let p3 = u32_high(p23);
+    if p0 < TAPE_FIRST_NODE || p0 >= n_nodes ||
+        p1 < TAPE_FIRST_NODE || p1 >= n_nodes ||
+        p2 < TAPE_FIRST_NODE || p2 >= n_nodes ||
+        p3 < TAPE_FIRST_NODE || p3 >= n_nodes ||
+        p0 == p1 || p0 == p2 || p0 == p3 || p1 == p2 || p1 == p3 || p2 == p3 {
+        return;
+    }
+    if cctx.cand_phi[p0] != 0u32 || cctx.cand_phi[p1] != 0u32 ||
+        cctx.cand_phi[p2] != 0u32 || cctx.cand_phi[p3] != 0u32 ||
+        cctx.dead_row[p0] != 0u32 || cctx.dead_row[p1] != 0u32 ||
+        cctx.dead_row[p2] != 0u32 || cctx.dead_row[p3] != 0u32 ||
+        (&tape.items[p0]).kind.raw() != OP_PHI || (&tape.items[p1]).kind.raw() != OP_PHI ||
+        (&tape.items[p2]).kind.raw() != OP_PHI || (&tape.items[p3]).kind.raw() != OP_PHI {
+        return;
+    }
+    let t0 = (&tape.items[p0]).item_type.raw();
+    let t1 = (&tape.items[p1]).item_type.raw();
+    let t2 = (&tape.items[p2]).item_type.raw();
+    let t3 = (&tape.items[p3]).item_type.raw();
+    let hdr = (&tape.items[p0]).prop_2;
+    if (t0 != TY_U32 && t0 != TY_I32) || (t1 != TY_U32 && t1 != TY_I32) ||
+        (t2 != TY_U32 && t2 != TY_I32) || (t3 != TY_U32 && t3 != TY_I32) ||
+        hdr < TAPE_FIRST_NODE || hdr >= ga || hdr >= n_nodes ||
+        (&tape.items[p1]).prop_2 != hdr || (&tape.items[p2]).prop_2 != hdr || (&tape.items[p3]).prop_2 != hdr ||
+        ga >= cctx.loop_end[hdr] || cctx.has_fwd_edge[hdr] == 0u32 ||
+        cctx.edge_bad[hdr] != 0u32 || cctx.preds[hdr] != cctx.in_edge_cnt[hdr] ||
+        cctx.in_edge_cnt[hdr] < 2u32 || cctx.in_edge_cnt[hdr] > 8u32 {
+        return;
+    }
+    if cctx.hdr_state[hdr] == 0u32 {
+        cctx.hdr_state[hdr] = nso_slp_validate_vphi_hdr(
+            tape, u32_pair(hdr, cctx.loop_end[hdr]), cctx.preds, cctx.in_edge_cnt, cctx.min_pr, cctx.max_pr
+        );
+    }
+    if cctx.hdr_state[hdr] < 2u32 { return; }
+    var ok = true;
+    var ecur = cctx.in_edge_head[hdr];
+    var ec_n = 0u32;
+    while ecur != 0u32 && ec_n < 16u32 && ok {
+        invariant ec_n <= 16u32
+        decreases 16u32 - ec_n
+        let eid = cctx.edge_id_pool[ecur - 1u32];
+        if !nso_slp_edge_find4(tape, eid, p01, p23, cctx.out_s) {
+            ok = false;
+            break;
+        }
+        var ln = 0u32;
+        while ln < 4u32 {
+            invariant ln <= 4u32
+            decreases 4u32 - ln
+            let sk = cctx.out_s[ln];
+            if eid > hdr {
+                if cctx.out_anchor[sk] == 0u32 || cctx.out_anchor[sk] >= eid { ok = false; break; }
+            } else {
+                if cctx.dead_row[sk] != 0u32 && (cctx.out_anchor[sk] == 0u32 || cctx.out_anchor[sk] >= eid) {
+                    ok = false; break;
+                }
+            }
+            ln = ln + 1u32;
+        }
+        ecur = cctx.edge_next_pool[ecur - 1u32];
+        ec_n = ec_n + 1u32;
+    }
+    if !ok || ecur != 0u32 { return; }
+    let cid = cctx.cand_hdr.length + 1u32;
+    cctx.cand_hdr.push(hdr);
+    cctx.cand_p.push(p0); cctx.cand_p.push(p1); cctx.cand_p.push(p2); cctx.cand_p.push(p3);
+    cctx.cand_phi[p0] = cid; cctx.cand_phi[p1] = cid; cctx.cand_phi[p2] = cid; cctx.cand_phi[p3] = cid;
+}
+
+// Discover loop-carried 4-lane scalar OP_PHI groups consumed by ARX SLP groups and
+// updated on every backedge by ARX SLP group outputs, so we can promote them into
+// TY_U32X4 loop-carried OP_PHIs (extracting lanes only at a dedicated loop exit).
+local fn nso_slp_find_vec_phis(vpctx: &NsoSlpVPhiCtx, res_u: U32) -> Unit {
+    let tape = vpctx.tape;
+    let qrs = vpctx.qrs;
+    let groups = vpctx.groups;
+    let dead_row = vpctx.dead_row;
+    let n_nodes = tape.len();
+    let n_grps = groups.length / 5u32;
+    if n_nodes <= TAPE_FIRST_NODE || n_grps == 0u32 { return; }
+
+    // Fast zero-allocation pre-check: bail unless at least one SLP group reads an OP_PHI.
+    var has_phi_in = false;
+    var gi_c = 0u32;
+    while gi_c < n_grps && !has_phi_in {
+        invariant gi_c <= n_grps
+        decreases n_grps - gi_c
+        let go = gi_c * 5u32;
+        var qk = 0u32;
+        while qk < 4u32 && !has_phi_in {
+            invariant qk <= 4u32
+            decreases 4u32 - qk
+            let qo = groups[go + qk];
+            var ip = 3u32;
+            while ip <= 8u32 {
+                invariant ip >= 3u32 && ip <= 9u32
+                decreases 9u32 - ip
+                let iv = qrs[qo + ip];
+                if iv >= TAPE_FIRST_NODE && iv < n_nodes && (&tape.items[iv]).kind.raw() == OP_PHI {
+                    has_phi_in = true;
+                    break;
+                }
+                ip = ip + 1u32;
+            }
+            qk = qk + 1u32;
+        }
+        gi_c = gi_c + 1u32;
+    }
+    if !has_phi_in { return; }
+
+    // Map each accepted SLP group output (a2, b2, c2, d2) -> its group's emission anchor row.
+    let out_anchor: Array<U32> = [];
+    append_zero_words(&out_anchor, n_nodes);
+    var gi_o = 0u32;
+    while gi_o < n_grps {
+        invariant gi_o <= n_grps
+        decreases n_grps - gi_o
+        let go = gi_o * 5u32;
+        let ga = groups[go + 4u32];
+        var qk = 0u32;
+        while qk < 4u32 {
+            invariant qk <= 4u32
+            decreases 4u32 - qk
+            let qo = groups[go + qk];
+            var ov = 0u32;
+            while ov < 4u32 {
+                invariant ov <= 4u32
+                decreases 4u32 - ov
+                let orow = qrs[qo + 9u32 + ov];
+                if orow >= TAPE_FIRST_NODE && orow < n_nodes {
+                    out_anchor[orow] = ga;
+                }
+                ov = ov + 1u32;
+            }
+            qk = qk + 1u32;
+        }
+        gi_o = gi_o + 1u32;
+    }
+
+    // Single O(N) CFG pass: block predecessors, incoming OP_EDGE lists, and loop ranges.
+    let preds: Array<U32> = [];
+    let in_edge_cnt: Array<U32> = [];
+    let in_edge_head: Array<U32> = [];
+    let edge_id_pool: Array<U32> = [];
+    let edge_next_pool: Array<U32> = [];
+    let loop_end: Array<U32> = [];
+    let has_fwd_edge: Array<U32> = [];
+    let edge_bad: Array<U32> = [];
+    let min_pr: Array<U32> = [];
+    let max_pr: Array<U32> = [];
+    let blk_first_call: Array<U32> = [];
+    append_zero_words(&preds, n_nodes);
+    append_zero_words(&in_edge_cnt, n_nodes);
+    append_zero_words(&in_edge_head, n_nodes);
+    append_zero_words(&loop_end, n_nodes);
+    append_zero_words(&has_fwd_edge, n_nodes);
+    append_zero_words(&edge_bad, n_nodes);
+    append_zero_words(&max_pr, n_nodes);
+    var mi = 0u32;
+    while mi < n_nodes {
+        invariant mi <= n_nodes
+        decreases n_nodes - mi
+        min_pr.push(n_nodes);
+        blk_first_call.push(n_nodes);
+        mi = mi + 1u32;
+    }
+
+    var cur_blk = 0u32;
+    var live = true;
+    var r = TAPE_FIRST_NODE;
+    while r < n_nodes {
+        invariant r >= TAPE_FIRST_NODE && r <= n_nodes
+        decreases n_nodes - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_BLOCK {
+            cur_blk = r;
+            live = true;
+            if r > TAPE_FIRST_NODE {
+                let prev = native_prev_real_op_it(tape, r);
+                if prev != OP_BRANCH && prev != OP_EDGE && prev != OP_RETURN &&
+                    prev != OP_UNREACHABLE && prev != OP_TRAP && prev != OP_MATCH_TABLE {
+                    preds[r] = preds[r] + 1u32;
+                    if r - 1u32 < min_pr[r] { min_pr[r] = r - 1u32; }
+                    if r - 1u32 > max_pr[r] { max_pr[r] = r - 1u32; }
+                }
+            }
+        } else if op == OP_UNREACHABLE || op == OP_TRAP {
+            live = false;
+        } else if live {
+            if op == OP_CALL || op == OP_RUNTIME_CALL || op == OP_CALL_INDIRECT {
+                if cur_blk >= TAPE_FIRST_NODE && cur_blk < n_nodes && blk_first_call[cur_blk] == n_nodes {
+                    blk_first_call[cur_blk] = r;
+                }
+            } else if op == OP_BRANCH {
+                let yt = (&tape.items[r]).prop_2;
+                let nt = (&tape.items[r]).prop_6;
+                if yt >= TAPE_FIRST_NODE && yt < n_nodes {
+                    preds[yt] = preds[yt] + 1u32;
+                    if r < min_pr[yt] { min_pr[yt] = r; }
+                    if r > max_pr[yt] { max_pr[yt] = r; }
+                }
+                if nt >= TAPE_FIRST_NODE && nt < n_nodes {
+                    preds[nt] = preds[nt] + 1u32;
+                    if r < min_pr[nt] { min_pr[nt] = r; }
+                    if r > max_pr[nt] { max_pr[nt] = r; }
+                }
+                live = false;
+            } else if op == OP_EDGE {
+                let et = (&tape.items[r]).prop_2;
+                if et >= TAPE_FIRST_NODE && et < n_nodes {
+                    preds[et] = preds[et] + 1u32;
+                    in_edge_cnt[et] = in_edge_cnt[et] + 1u32;
+                    if r < min_pr[et] { min_pr[et] = r; }
+                    if r > max_pr[et] { max_pr[et] = r; }
+                    let eid_slot = edge_id_pool.length;
+                    edge_id_pool.push(r);
+                    edge_next_pool.push(in_edge_head[et]);
+                    in_edge_head[et] = eid_slot + 1u32;
+                    if r < et { has_fwd_edge[et] = 1u32; }
+                    else if r > et && r > loop_end[et] { loop_end[et] = r; }
+                    if (&tape.items[r]).prop_6 != 0u32 || ((&tape.items[r]).prop_5 & U32_BIT30) != 0u32 {
+                        edge_bad[et] = 1u32;
+                    }
+                }
+                live = false;
+            } else if op == OP_RETURN || op == OP_MATCH_TABLE {
+                live = false;
+            }
+        }
+        r = r + 1u32;
+    }
+
+    // Discover candidate 4-lane OP_PHI groups consumed by SLP groups inside valid loops.
+    let hdr_state: Array<U32> = [];
+    let cand_phi: Array<U32> = [];
+    append_zero_words(&hdr_state, n_nodes);
+    append_zero_words(&cand_phi, n_nodes);
+    let cand_hdr: Array<U32> = [];
+    let cand_p: Array<U32> = []; // stride 4: [p0, p1, p2, p3]
+    let out_s: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+
+    let cctx = NsoSlpVPhiCandCtx::{
+        tape: tape; dead_row: dead_row; out_anchor: &out_anchor; preds: &preds;
+        in_edge_cnt: &in_edge_cnt; in_edge_head: &in_edge_head;
+        edge_id_pool: &edge_id_pool; edge_next_pool: &edge_next_pool;
+        loop_end: &loop_end; has_fwd_edge: &has_fwd_edge; edge_bad: &edge_bad;
+        min_pr: &min_pr; max_pr: &max_pr; hdr_state: &hdr_state;
+        cand_phi: &cand_phi; cand_hdr: &cand_hdr; cand_p: &cand_p; out_s: &out_s
+    };
+
+    var gi = 0u32;
+    while gi < n_grps && cand_hdr.length < 32u32 {
+        invariant gi <= n_grps
+        decreases n_grps - gi
+        let go = gi * 5u32;
+        let o0 = groups[go]; let o1 = groups[go + 1u32];
+        let o2 = groups[go + 2u32]; let o3 = groups[go + 3u32];
+        let ga = groups[go + 4u32];
+        let n_in = if ((qrs[o0 + 2u32] >> 20) & 1u32) != 0u32 { 6u32 } else { 4u32 };
+        var ip = 0u32;
+        while ip < n_in && cand_hdr.length < 32u32 {
+            invariant ip <= n_in
+            decreases n_in - ip
+            let slot = 3u32 + ip;
+            nso_slp_try_vphi_cand(
+                &cctx, ga,
+                u32_pair(qrs[o0 + slot], qrs[o1 + slot]),
+                u32_pair(qrs[o2 + slot], qrs[o3 + slot])
+            );
+            ip = ip + 1u32;
+        }
+        gi = gi + 1u32;
+    }
+    let n_cand = cand_hdr.length;
+    if n_cand == 0u32 { return; }
+
+    // Single O(N) scan: reject any candidate with scalar uses inside its loop; mark exit extracts.
+    let cand_in_loop: Array<U32> = [];
+    let cand_out: Array<U32> = [];
+    let phi_first_exit_use: Array<U32> = [];
+    append_zero_words(&cand_in_loop, n_cand);
+    append_zero_words(&cand_out, n_cand);
+    append_zero_words(vpctx.phi_need_exit, n_nodes);
+    append_zero_words(&phi_first_exit_use, n_nodes);
+    let uctx = NsoSlpVPhiUseCtx::{
+        tape: tape; blk_of: vpctx.blk_of; cand_phi: &cand_phi; cand_hdr: &cand_hdr;
+        loop_end: &loop_end; hdr_state: &hdr_state; cand_in_loop: &cand_in_loop;
+        cand_out: &cand_out; phi_need_exit: vpctx.phi_need_exit;
+        phi_first_exit_use: &phi_first_exit_use
+    };
+    if res_u >= TAPE_FIRST_NODE && res_u < n_nodes {
+        nso_slp_note_vphi_use(&uctx, n_nodes, res_u);
+    }
+    r = TAPE_FIRST_NODE;
+    while r < n_nodes {
+        invariant r >= TAPE_FIRST_NODE && r <= n_nodes
+        decreases n_nodes - r
+        if dead_row[r] == 0u32 {
+            nso_slp_scan_vphi_uses_row(&uctx, r);
+        }
+        r = r + 1u32;
+    }
+
+    // Commit accepted candidates.
+    var any_acc = false;
+    var ci = 0u32;
+    while ci < n_cand {
+        invariant ci <= n_cand
+        decreases n_cand - ci
+        let hdr = cand_hdr[ci];
+        let hst = hdr_state[hdr];
+        let has_ded_exit = hst >= TAPE_FIRST_NODE + 2u32;
+        if cand_in_loop[ci] == 0u32 && (cand_out[ci] == 0u32 || has_ded_exit) {
+            if !any_acc {
+                append_zero_words(vpctx.hdr_has_vphi, n_nodes);
+                append_zero_words(vpctx.exit_has_vphi, n_nodes);
+                append_zero_words(vpctx.edge_is_vphi_hdr, n_nodes);
+                append_zero_words(vpctx.promoted_mv, n_nodes);
+                append_zero_words(vpctx.edge_vsrc_head, n_nodes);
+                append_zero_words(vpctx.lazy_ext_head, n_nodes);
+                any_acc = true;
+            }
+            let vg_idx = vpctx.vphis.length / 6u32;
+            let p0 = cand_p[ci * 4u32]; let p1 = cand_p[ci * 4u32 + 1u32];
+            let p2 = cand_p[ci * 4u32 + 2u32]; let p3 = cand_p[ci * 4u32 + 3u32];
+            let eb = if cand_out[ci] != 0u32 { hst } else { 0u32 };
+            vpctx.vphis.push(hdr);
+            vpctx.vphis.push(p0); vpctx.vphis.push(p1); vpctx.vphis.push(p2); vpctx.vphis.push(p3);
+            vpctx.vphis.push(eb);
+            dead_row[p0] = 1u32; dead_row[p1] = 1u32; dead_row[p2] = 1u32; dead_row[p3] = 1u32;
+            vpctx.hdr_has_vphi[hdr] = 1u32;
+            if eb != 0u32 {
+                vpctx.exit_has_vphi[eb] = 1u32;
+                let ps_e: Array<U32> = [p0, p1, p2, p3];
+                var ln_e = 0u32;
+                while ln_e < 4u32 {
+                    invariant ln_e <= 4u32
+                    decreases 4u32 - ln_e
+                    let pk = ps_e[ln_e];
+                    if vpctx.phi_need_exit[pk] == 1u32 {
+                        let fu = phi_first_exit_use[pk];
+                        if fu > eb && fu < n_nodes && fu < blk_first_call[eb] {
+                            vpctx.phi_need_exit[pk] = 2u32;
+                            let lslot = vpctx.lazy_ext_next.length;
+                            vpctx.lazy_ext.push(vg_idx);
+                            vpctx.lazy_ext.push(ln_e);
+                            vpctx.lazy_ext.push(pk);
+                            vpctx.lazy_ext_next.push(vpctx.lazy_ext_head[fu]);
+                            vpctx.lazy_ext_head[fu] = lslot + 1u32;
+                        }
+                    }
+                    ln_e = ln_e + 1u32;
+                }
+            }
+            var ecur = in_edge_head[hdr];
+            var ec_n = 0u32;
+            while ecur != 0u32 && ec_n < 16u32 {
+                invariant ec_n <= 16u32
+                decreases 16u32 - ec_n
+                let eid = edge_id_pool[ecur - 1u32];
+                if vpctx.edge_is_vphi_hdr[eid] == 0u32 {
+                    vpctx.edge_is_vphi_hdr[eid] = 1u32;
+                    vpctx.vphi_edges.push(eid);
+                }
+                let _ = nso_slp_edge_find4(tape, eid, u32_pair(p0, p1), u32_pair(p2, p3), &out_s);
+                vpctx.promoted_mv[out_s[4]] = 1u32;
+                vpctx.promoted_mv[out_s[5]] = 1u32;
+                vpctx.promoted_mv[out_s[6]] = 1u32;
+                vpctx.promoted_mv[out_s[7]] = 1u32;
+                let eslot = vpctx.edge_vsrc_next.length;
+                vpctx.edge_vsrc.push(eid);
+                vpctx.edge_vsrc.push(vg_idx);
+                vpctx.edge_vsrc.push(out_s[0]); vpctx.edge_vsrc.push(out_s[1]);
+                vpctx.edge_vsrc.push(out_s[2]); vpctx.edge_vsrc.push(out_s[3]);
+                vpctx.edge_vsrc_next.push(vpctx.edge_vsrc_head[eid]);
+                vpctx.edge_vsrc_head[eid] = eslot + 1u32;
+                ecur = edge_next_pool[ecur - 1u32];
+                ec_n = ec_n + 1u32;
+            }
+        }
+        ci = ci + 1u32;
+    }
+}
+
+local fn nso_slp_emit_lazy_extracts(pctx: &NsoSlpPackCtx, vpctx: &NsoSlpVPhiCtx, vphi_new: Words, id: U32) -> Unit {
+    let tape = pctx.tape; let out = pctx.out; let is_orig = pctx.is_orig; let remap = pctx.remap;
+    var le = vpctx.lazy_ext_head[id];
+    var lef = 0u32;
+    while le != 0u32 && lef < 64u32 {
+        invariant lef <= 64u32
+        decreases 64u32 - lef
+        let li = le - 1u32;
+        let lo = li * 3u32;
+        let vg_l = vpctx.lazy_ext[lo];
+        let ln_l = vpctx.lazy_ext[lo + 1u32];
+        let pk_l = vpctx.lazy_ext[lo + 2u32];
+        remap[pk_l] = nso_slp_push_vec_op(out, is_orig, u32_pair(OP_VEC_EXTRACT, vphi_new[vg_l]), u32_pair(ln_l, 0u32), (&tape.items[pk_l]).item_type.raw());
+        le = vpctx.lazy_ext_next[li];
+        lef = lef + 1u32;
+    }
+}
+
+local fn nso_slp_emit_vphi_edge(pctx: &NsoSlpPackCtx, vpctx: &NsoSlpVPhiCtx, edge_vval: Words, id: U32) -> Unit {
+    let tape = pctx.tape; let out = pctx.out; let is_orig = pctx.is_orig; let remap = pctx.remap;
+    var ev = vpctx.edge_vsrc_head[id];
+    var evf = 0u32;
+    while ev != 0u32 && evf < 64u32 {
+        invariant evf <= 64u32
+        decreases 64u32 - evf
+        let ei = ev - 1u32;
+        let eo = ei * 6u32;
+        edge_vval[ei] = nso_slp_pack4(
+            pctx,
+            u32_pair(vpctx.edge_vsrc[eo + 2u32], vpctx.edge_vsrc[eo + 3u32]),
+            u32_pair(vpctx.edge_vsrc[eo + 4u32], vpctx.edge_vsrc[eo + 5u32])
+        );
+        ev = vpctx.edge_vsrc_next[ei];
+        evf = evf + 1u32;
+    }
+    let copied_e = nso_push_item_copy_it(out, tape, id);
+    is_orig.push(1u32);
+    (&out.items[copied_e]).prop_3 = 0u32;
+    (&out.items[copied_e]).prop_5 = 0u32;
+    remap[id] = copied_e;
+}
+
+local fn nso_slp_emit_vphi_block(pctx: &NsoSlpPackCtx, vpctx: &NsoSlpVPhiCtx, vphi_new: Words, id: U32, copied_id: U32) -> Unit {
+    let tape = pctx.tape; let out = pctx.out; let is_orig = pctx.is_orig;
+    let remap = pctx.remap; let vec_of = pctx.vec_of; let lane_of = pctx.lane_of;
+    let n_vphis = vpctx.vphis.length / 6u32;
+    if vpctx.hdr_has_vphi[id] != 0u32 {
+        var vg = 0u32;
+        while vg < n_vphis {
+            invariant vg <= n_vphis
+            decreases n_vphis - vg
+            let vo = vg * 6u32;
+            if vpctx.vphis[vo] == id {
+                let vp_row = nso_slp_push_vec_op(out, is_orig, u32_pair(OP_PHI, 0u32), u32_pair(copied_id, 0u32), TY_U32X4);
+                vphi_new[vg] = vp_row;
+                vec_of[vpctx.vphis[vo + 1u32]] = vp_row; lane_of[vpctx.vphis[vo + 1u32]] = 0u32;
+                vec_of[vpctx.vphis[vo + 2u32]] = vp_row; lane_of[vpctx.vphis[vo + 2u32]] = 1u32;
+                vec_of[vpctx.vphis[vo + 3u32]] = vp_row; lane_of[vpctx.vphis[vo + 3u32]] = 2u32;
+                vec_of[vpctx.vphis[vo + 4u32]] = vp_row; lane_of[vpctx.vphis[vo + 4u32]] = 3u32;
+            }
+            vg = vg + 1u32;
+        }
+    } else if vpctx.exit_has_vphi[id] != 0u32 {
+        var vg = 0u32;
+        while vg < n_vphis {
+            invariant vg <= n_vphis
+            decreases n_vphis - vg
+            let vo = vg * 6u32;
+            if vpctx.vphis[vo + 5u32] == id {
+                let vid = vphi_new[vg];
+                var ln = 0u32;
+                while ln < 4u32 {
+                    invariant ln <= 4u32
+                    decreases 4u32 - ln
+                    let pk = vpctx.vphis[vo + 1u32 + ln];
+                    if vpctx.phi_need_exit[pk] == 1u32 {
+                        remap[pk] = nso_slp_push_vec_op(out, is_orig, u32_pair(OP_VEC_EXTRACT, vid), u32_pair(ln, 0u32), (&tape.items[pk]).item_type.raw());
+                    }
+                    ln = ln + 1u32;
+                }
+            }
+            vg = vg + 1u32;
+        }
+    }
+}
+
+local fn nso_slp_finish_vphi_edges(
+    vpctx: &NsoSlpVPhiCtx,
+    out: &InstructionTape,
+    remap: Words,
+    vphi_new: Words,
+    edge_vval: Words
+) -> Unit {
+    let tape = vpctx.tape;
+    let n_nodes = tape.len();
+    let n_ve = vpctx.vphi_edges.length;
+    var vei = 0u32;
+    while vei < n_ve {
+        invariant vei <= n_ve
+        decreases n_ve - vei
+        let eid = vpctx.vphi_edges[vei];
+        let e_new = remap[eid];
+        if e_new >= TAPE_FIRST_NODE {
+            var mv = (&tape.items[eid]).prop_3;
+            var mf = 0u32;
+            while mv >= TAPE_FIRST_NODE && mv < n_nodes && mf < 256u32 {
+                invariant mf <= 256u32
+                decreases 256u32 - mf
+                if (&tape.items[mv]).kind.raw() == OP_EDGE_MOVE && vpctx.promoted_mv[mv] == 0u32 {
+                    let src_old = nso_unalias_it(tape, (&tape.items[mv]).prop_1);
+                    let phi_old = (&tape.items[mv]).prop_6;
+                    let src_new = if src_old >= TAPE_FIRST_NODE && src_old < n_nodes { remap[src_old] } else { src_old };
+                    let phi_new = if phi_old >= TAPE_FIRST_NODE && phi_old < n_nodes { remap[phi_old] } else { phi_old };
+                    nlc_append_edge_move(out, e_new, src_new, phi_new);
+                }
+                mv = (&tape.items[mv]).prop_2;
+                mf = mf + 1u32;
+            }
+            var ev = vpctx.edge_vsrc_head[eid];
+            var evf = 0u32;
+            while ev != 0u32 && evf < 64u32 {
+                invariant evf <= 64u32
+                decreases 64u32 - evf
+                let ei = ev - 1u32;
+                let vg_idx = vpctx.edge_vsrc[ei * 6u32 + 1u32];
+                nlc_append_edge_move(out, e_new, edge_vval[ei], vphi_new[vg_idx]);
+                ev = vpctx.edge_vsrc_next[ei];
+                evf = evf + 1u32;
+            }
+        }
+        vei = vei + 1u32;
+    }
+}
+
 fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetProfile, sc: &MidendScratch) -> U32 {
     returns(r => r <= U32_MAX)
     // OP_VEC_ROTL lowering is currently x86-64 AVX2 (`x86_v3`) only (`native_simd.dew`).
@@ -25897,6 +26640,33 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
         nso_slp_find_vec_loads(&vctx);
     }
 
+    // Promote loop-carried 4-lane scalar OP_PHI groups consumed by SLP groups and updated
+    // on backedges by SLP group outputs into TY_U32X4 OP_PHIs (extracting only at loop exit).
+    let vphis_buf: Array<U32> = [];
+    let hdr_has_vphi_buf: Array<U32> = [];
+    let exit_has_vphi_buf: Array<U32> = [];
+    let edge_is_vphi_hdr_buf: Array<U32> = [];
+    let promoted_mv_buf: Array<U32> = [];
+    let phi_need_exit_buf: Array<U32> = [];
+    let edge_vsrc_buf: Array<U32> = [];
+    let edge_vsrc_head_buf: Array<U32> = [];
+    let edge_vsrc_next_buf: Array<U32> = [];
+    let vphi_edges_buf: Array<U32> = [];
+    let lazy_ext_buf: Array<U32> = [];
+    let lazy_ext_head_buf: Array<U32> = [];
+    let lazy_ext_next_buf: Array<U32> = [];
+    let vpctx = NsoSlpVPhiCtx::{
+        tape: tape; blk_of: blk_of; qrs: &qrs; groups: &groups; dead_row: &dead_row;
+        vphis: &vphis_buf; hdr_has_vphi: &hdr_has_vphi_buf; exit_has_vphi: &exit_has_vphi_buf;
+        edge_is_vphi_hdr: &edge_is_vphi_hdr_buf; promoted_mv: &promoted_mv_buf;
+        phi_need_exit: &phi_need_exit_buf; edge_vsrc: &edge_vsrc_buf;
+        edge_vsrc_head: &edge_vsrc_head_buf; edge_vsrc_next: &edge_vsrc_next_buf;
+        vphi_edges: &vphi_edges_buf; lazy_ext: &lazy_ext_buf;
+        lazy_ext_head: &lazy_ext_head_buf; lazy_ext_next: &lazy_ext_next_buf
+    };
+    nso_slp_find_vec_phis(&vpctx, res_u);
+    let has_vphis = vphis_buf.length != 0u32;
+
     // Check if the straight-line tail after the last ARX group is a vectorizable XOR-store finalization.
     let n_grps_t = groups.length / 5u32;
     var last_anchor = 0u32;
@@ -25912,7 +26682,7 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
     let tail_meta: Array<U32> = [0u32, 0u32, 0u32, 0u32];
     var has_tail_vec = false;
     let is_unit_res = res_u == TAPE_UNIT_NODE || (res_u >= TAPE_FIRST_NODE && res_u < n_nodes && (&tape.items[res_u]).item_type.raw() == TY_UNIT);
-    if target_profile_arch(prof) == TARGET_ARCH_X86_64 && is_unit_res &&
+    if !has_vphis && target_profile_arch(prof) == TARGET_ARCH_X86_64 && is_unit_res &&
         last_anchor >= TAPE_FIRST_NODE && last_anchor < n_nodes {
         let tctx = NsoSlpTailCtx::{
             tape: tape; dead_row: &row_grp; tail_q: &tail_q; tail_meta: &tail_meta;
@@ -25935,7 +26705,7 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
         invariant id <= ns_lim
         decreases ns_lim - id
         if dead_row[id] == 0u32 {
-            nso_slp_mark_need_scalar_row(tape, &dead_row, &need_scalar, id, n_nodes);
+            nso_slp_mark_need_scalar_row(tape, &dead_row, &need_scalar, &promoted_mv_buf, id);
         }
         id = id + 1u32;
     }
@@ -25947,7 +26717,7 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
             invariant tid_s <= n_nodes
             decreases n_nodes - tid_s
             if dead_row[tid_s] == 0u32 {
-                nso_slp_mark_need_scalar_row(tape, &dead_row, &tail_need, tid_s, n_nodes);
+                nso_slp_mark_need_scalar_row(tape, &dead_row, &tail_need, &promoted_mv_buf, tid_s);
             }
             tid_s = tid_s + 1u32;
         }
@@ -25988,6 +26758,14 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
     append_zero_words(lane_of, n_nodes);
     let pctx = NsoSlpPackCtx::{ tape: tape; out: out; is_orig: is_orig; remap: remap; vec_of: vec_of; lane_of: lane_of };
 
+    let n_vphis = vphis_buf.length / 6u32;
+    let vphi_new_buf: Array<U32> = [];
+    let edge_vval_buf: Array<U32> = [];
+    if has_vphis {
+        append_zero_words(&vphi_new_buf, n_vphis);
+        append_zero_words(&edge_vval_buf, edge_vsrc_next_buf.length);
+    }
+
     let main_lim = ns_lim;
     id = TAPE_FIRST_NODE;
     while id < main_lim {
@@ -25995,6 +26773,9 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
         decreases main_lim - id
         let nr = out.len();
         anchor_remap[id] = nr;
+        if has_vphis && lazy_ext_head_buf[id] != 0u32 {
+            nso_slp_emit_lazy_extracts(&pctx, &vpctx, &vphi_new_buf, id);
+        }
         let vl_id = vload_at[id];
         if vl_id != 0u32 {
             let vo = (vl_id - 1u32) * 6u32;
@@ -26018,9 +26799,23 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
             id = id + 1u32;
             continue;
         }
-        if (&tape.items[id]).kind.raw() == OP_ALIAS {
+        let op_cur = (&tape.items[id]).kind.raw();
+        if op_cur == OP_ALIAS {
             let au_d = nso_unalias_it(tape, id);
             if au_d < n_nodes && dead_row[au_d] != 0u32 {
+                id = id + 1u32;
+                continue;
+            }
+        }
+        if has_vphis {
+            if op_cur == OP_EDGE_MOVE {
+                let own_e = (&tape.items[id]).prop_4;
+                if own_e >= TAPE_FIRST_NODE && own_e < n_nodes && edge_is_vphi_hdr_buf[own_e] != 0u32 {
+                    id = id + 1u32;
+                    continue;
+                }
+            } else if op_cur == OP_EDGE && edge_is_vphi_hdr_buf[id] != 0u32 {
+                nso_slp_emit_vphi_edge(&pctx, &vpctx, &edge_vval_buf, id);
                 id = id + 1u32;
                 continue;
             }
@@ -26028,6 +26823,16 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
         let copied_id = nso_push_item_copy_it(out, tape, id);
         is_orig.push(1u32);
         remap[id] = copied_id;
+        if has_vphis {
+            if op_cur == OP_PHI {
+                let p_own = (&tape.items[id]).prop_2;
+                if p_own >= TAPE_FIRST_NODE && p_own < n_nodes && hdr_has_vphi_buf[p_own] != 0u32 {
+                    (&out.items[copied_id]).prop_1 = 0u32;
+                }
+            } else if op_cur == OP_BLOCK {
+                nso_slp_emit_vphi_block(&pctx, &vpctx, &vphi_new_buf, id, copied_id);
+            }
+        }
         id = id + 1u32;
     }
 
@@ -26110,6 +26915,12 @@ fn native_slp_u32x4_arx_it(tape: &InstructionTape, result_in: U32, prof: TargetP
     remap[n_nodes] = out_end;
     anchor_remap[n_nodes] = out_end;
     midend_reloc_rebuilt_rows_it(tape, out, is_orig, remap, u32_pair(out_end, MIDEND_RELOC_UNALIAS | MIDEND_RELOC_CALL_HINT));
+    if has_vphis {
+        nso_slp_finish_vphi_edges(&vpctx, out, remap, &vphi_new_buf, &edge_vval_buf);
+        let out_end2 = out.len();
+        remap[n_nodes] = out_end2;
+        anchor_remap[n_nodes] = out_end2;
+    }
     midend_remap_header_it(out, anchor_remap, n_nodes);
     let fin_res_in = if has_tail_vec { TAPE_UNIT_NODE } else { result_in };
     let new_r = midend_finish_tape_rebuild_sc(tape, sc, u32_pair(fin_res_in, MIDEND_FIN_UNALIAS_RES | MIDEND_FIN_SET_END_SENTINELS | MIDEND_FIN_RELABEL_CTRL));
