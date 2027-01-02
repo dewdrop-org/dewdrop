@@ -655,13 +655,44 @@ local fn proof_build_mini(tape: &InstructionTape, mark: U32, cond_row: U32, out_
         let r = mark + ri;
         let op = (&tape.items[r]).kind.raw();
         let mask = proof_mini_operand_mask(op);
+        var old_start_enc = 0u32;
+        if op == OP_PROOF_BEGIN {
+            let old_mark = (&tape.items[r]).prop_4;
+            if old_mark >= mark && old_mark - mark <= ri {
+                let rel_start = old_mark - mark;
+                var start_off = body_buf.length;
+                if rel_start < ri {
+                    if !has_drop {
+                        start_off = rel_start * TAPE_STRIDE;
+                    } else {
+                        var ok = rel_start;
+                        while ok < ri {
+                            invariant ok <= ri;
+                            decreases ri - ok;
+                            if row_off[ok] != U32_MAX {
+                                start_off = row_off[ok];
+                                break;
+                            }
+                            ok = ok + 1u32;
+                        }
+                    }
+                }
+                if start_off <= body_buf.length {
+                    old_start_enc = PSIDE_LOCAL_TAG | start_off;
+                }
+            }
+        }
         body_buf.push(op);
         var f = 1u32;
         while f < TAPE_STRIDE {
             invariant f <= TAPE_STRIDE;
             decreases TAPE_STRIDE - f;
             let p1 = (&tape.items[r]).prop_1;
-            let raw_orig = if op == OP_GUARD_DIV_OVERFLOW && f == 6u32 && (&tape.items[r]).item_type.raw() == 0u32 &&
+            let raw_orig = if op == OP_PROOF_BEGIN && f == 3u32 {
+                old_start_enc
+            } else if op == OP_PROOF_BEGIN && f == 4u32 {
+                0u32
+            } else if op == OP_GUARD_DIV_OVERFLOW && f == 6u32 && (&tape.items[r]).item_type.raw() == 0u32 &&
                 p1 >= TAPE_FIRST_NODE && p1 < end {
                 (&tape.items[p1]).item_type.raw()
             } else {
@@ -702,7 +733,8 @@ local fn proof_build_mini(tape: &InstructionTape, mark: U32, cond_row: U32, out_
             invariant f <= TAPE_STRIDE;
             decreases TAPE_STRIDE - f;
             let v = body_buf[off + f];
-            out_mini.push(if (mask & (1u32 << f)) != 0 { proof_shift_local_tag(v, cprefix) } else { v });
+            let shift_old_start = op == OP_PROOF_BEGIN && f == 3u32 && (v & PSIDE_LOCAL_TAG) != 0u32;
+            out_mini.push(if (mask & (1u32 << f)) != 0 || shift_old_start { proof_shift_local_tag(v, cprefix) } else { v });
             f = f + 1;
         }
         off = off + TAPE_STRIDE;
@@ -1011,7 +1043,10 @@ fn proof_old_call(bounds: U64, nesting: U32, module: Words, caller: U32, tape: &
     }
     let limit = u32_high(bounds);
     let mark = tape.len();
+    let prev_old_mark = proof_old_active_mark(module);
+    if prev_old_mark == 0u32 { proof_old_set_active_mark(module, mark); }
     let inner = expression(bounds, 1, nesting + 1, module, caller, tape);
+    proof_old_set_active_mark(module, prev_old_mark);
     if u32_high(inner) == U32_MAX { return inner; }
     let close = scan_range(u32_high(inner), limit);
     if token_tag(close) != ')' { return expression_error(u32_low(close)); }
@@ -1029,6 +1064,7 @@ fn proof_old_call(bounds: U64, nesting: U32, module: Words, caller: U32, tape: &
     }
     let cap_flag = if proof_old_captures_local(tape, mark, n_nodes, val) { 1u32 } else { 0u32 };
     let node = value_node(tape, OP_PROOF_BEGIN, val, cap_flag, (&tape.items[val]).item_type.raw());
+    (&tape.items[node]).prop_4 = mark;
     u32_pair(node, u32_high(close))
 }
 
@@ -1333,6 +1369,25 @@ local fn lower_proof_obtain_stmt(
     u32_pair(1, if token_tag(semi) == ';' { u32_high(semi) } else { end_pos })
 }
 
+// Conservatively report whether `[start_row, tape.len())` contains a call or function-address
+// reference whose preconditions/kind must be checked in `proof_driver.dew`.
+local fn proof_range_has_req_call(module: Words, tape: &InstructionTape, start_row: U32) -> Bool {
+    let tlen = tape.len();
+    if start_row >= tlen { return false; }
+    var row = start_row;
+    while row < tlen {
+        invariant row <= tlen;
+        decreases tlen - row;
+        let op = (&tape.items[row]).kind.raw();
+        if (op == OP_CALL || op == OP_ADDR_FUNC) &&
+            proof_target_req_kind(module, (&tape.items[row]).prop_1, op == OP_ADDR_FUNC) != 0u32 {
+            return true;
+        }
+        row = row + 1u32;
+    }
+    false
+}
+
 // Lower a `proof { ... }` block (or a `have ... { ... }` sub-proof block): allows local
 // `let`, `prove`, `assume`, `have`, `witness`, `obtain`, `by`, and lemma calls inside a single rollback scope.
 // `snap_mark` is the outer rollback mark so nested `have` blocks capture outer `let` nodes
@@ -1356,6 +1411,9 @@ local recursive fn lower_proof_block_with_mark(
     let expr_snap: Array<U32> = [];
     let block_mark = proof_save_state(module, caller, tape, &snap, 3u32);
     let saved_proof_active = snap[6];
+    var has_let_req = false;
+    var let_req_start = 0u32;
+    var let_req_end = 0u32;
     var cursor = u32_high(open);
     while true {
         let item = scan_range(cursor, limit);
@@ -1366,6 +1424,16 @@ local recursive fn lower_proof_block_with_mark(
             return expression_error(limit);
         }
         if range_tag(first, stop) == '}' {
+            if has_let_req {
+                let _ = proof_snapshot_mini(
+                    module,
+                    tape,
+                    snap_mark,
+                    0u32,
+                    u32_pair(snap_mark, POB_WITNESS),
+                    u32_pair(let_req_start, let_req_end & 16777215u32)
+                );
+            }
             if warn_unused_enabled(module) {
                 scan_unused_tape_bindings(tape, module, block_mark, decl_body_warn_active(module, caller),
                     u32_pair(module[caller + MOD_FN_BODY_START], module[caller + MOD_FN_BODY_END]));
@@ -1392,6 +1460,11 @@ local recursive fn lower_proof_block_with_mark(
                 let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 if u32_high(b) == U32_MAX { return b; }
                 return expression_diagnostic(module, first, u32_high(b), DIAG_PROOF_IMPURE);
+            }
+            if !has_let_req && proof_range_has_req_call(module, tape, let_mark) {
+                has_let_req = true;
+                let_req_start = first;
+                let_req_end = u32_high(b);
             }
             cursor = u32_high(b);
             continue;
@@ -1441,6 +1514,7 @@ local recursive fn lower_proof_block_with_mark(
                         0u32,
                         &have_mini
                     );
+                    has_let_req = false;
                     cursor = u32_high(blk_res);
                     continue;
                 }
@@ -1449,6 +1523,7 @@ local recursive fn lower_proof_block_with_mark(
             let pflags = if pk == PSTMT_ASSUME { PSIDE_FLAG_VERIFIED } else { 0u32 };
             let _ = proof_snapshot_mini(module, tape, snap_mark, cond, u32_pair(snap_mark, ob_k),
                 u32_pair(first, (end_pos & 16777215u32) | (pflags << 24)));
+            has_let_req = false;
             // Roll back this statement's expression nodes to `expr_mark` (keeping local `let`s in `[snap_mark..expr_mark)`)
             // so prior `prove`/`assume`/`have` CFG/disjunction nodes never poison subsequent mini-tapes!
             let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
@@ -1480,6 +1555,7 @@ local recursive fn lower_proof_block_with_mark(
             }
             let _ = proof_snapshot_mini(module, tape, snap_mark, wval, u32_pair(snap_mark, POB_WITNESS),
                 u32_pair(first, end_pos & 16777215u32));
+            has_let_req = false;
             let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
             let semi = scan_range(end_pos, limit);
             cursor = if token_tag(semi) == ';' { u32_high(semi) } else { end_pos };
@@ -1498,6 +1574,7 @@ local recursive fn lower_proof_block_with_mark(
                 let _ = proof_rollback_state(module, caller, tape, &snap, 3u32);
                 return ob_res;
             }
+            has_let_req = false;
             cursor = u32_high(ob_res);
             continue;
         }
@@ -1557,6 +1634,7 @@ local recursive fn lower_proof_block_with_mark(
                 u32_pair(snap_mark, POB_LEMMA_CALL),
                 u32_pair(first, end_pos & 16777215u32)
             );
+            has_let_req = false;
             let _ = proof_rollback_state(module, caller, tape, &expr_snap, 0u32);
             let semi = scan_range(end_pos, limit);
             cursor = if token_tag(semi) == ';' { u32_high(semi) } else { end_pos };

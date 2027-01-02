@@ -17817,6 +17817,3890 @@ unsigned wide33_mem_call({wide33_params}) {{
     )
 
 
+def check_b07_prove_call_requires_regressions(compiler: Path, dew_cli: Path, tmp: Path) -> None:
+    reg_dir = tmp / "b07_prove_call_requires"
+    reg_dir.mkdir(exist_ok=True)
+
+    pos_def = (
+        "fn positive(x: U32) -> U32 {\n"
+        "    requires x > 0u32\n"
+        "    returns(v => v > 0u32)\n"
+        "    x\n"
+        "}\n"
+    )
+    bounded_def = (
+        "fn bounded(x: U32) -> U32 {\n"
+        "    requires x >= 2u32 && x <= 10u32\n"
+        "    returns(v => v >= 1u32 && v <= 9u32)\n"
+        "    x - 1u32\n"
+        "}\n"
+    )
+    spec_def = (
+        "spec fn pos_spec(x: U32) -> U32 {\n"
+        "    requires x > 0u32\n"
+        "    x + 1u32\n"
+        "}\n"
+    )
+    ghost_def = (
+        "fn ghost_req(idx: U32, target: U32) -> U32 {\n"
+        "    requires idx > target\n"
+        "    returns(r => r == idx - 1u32)\n"
+        "    idx - 1u32\n"
+        "}\n"
+    )
+    req_zero_def = (
+        "fn req_zero(x: U32) -> U32 {\n"
+        "    requires x == 0u32\n"
+        "    returns(v => v == 0u32)\n"
+        "    x\n"
+        "}\n"
+        "fn id_u32(x: U32) -> U32 {\n"
+        "    returns(v => v == x)\n"
+        "    x\n"
+        "}\n"
+        "lemma sink(v: U32) {\n"
+        "    prove v == v\n"
+        "}\n"
+    )
+    req_zero_u8_def = (
+        "fn req_zero_u8(x: U8) -> U8 {\n"
+        "    requires x == 0u8\n"
+        "    returns(v => v == 0u8)\n"
+        "    x\n"
+        "}\n"
+    )
+    req_zero_u16_def = (
+        "fn req_zero_u16(x: U16) -> U16 {\n"
+        "    requires x == 0u16\n"
+        "    returns(v => v == 0u16)\n"
+        "    x\n"
+        "}\n"
+    )
+    arr_defs = (
+        "fn get_elem(a: &Array<U32>, i: U32) -> U32 {\n"
+        "    requires i < a.length\n"
+        "    prove i < a.length\n"
+        "    a[i]\n"
+        "}\n"
+        "fn need_nonempty(a: &Array<U32>) -> U32 {\n"
+        "    requires a.length >= 1u32\n"
+        "    prove a.length >= 1u32\n"
+        "    a.length\n"
+        "}\n"
+        "fn need_at_most_two(a: &Array<U32>) -> U32 {\n"
+        "    requires a.length <= 2u32\n"
+        "    prove a.length <= 2u32\n"
+        "    a.length\n"
+        "}\n"
+    )
+    math_def = (
+        "spec fn pos_math(n: MathInt) -> MathInt {\n"
+        "    requires n > MathInt::from(0i32)\n"
+        "    n\n"
+        "}\n"
+    )
+    generic_def = (
+        "fn gpos<T>(x: U32, t: T) -> U32 {\n"
+        "    requires x > 0u32\n"
+        "    returns(v => v > 0u32)\n"
+        "    let _ = t;\n"
+        "    x\n"
+        "}\n"
+        "spec fn gpos_spec<T>(x: U32, t: T) -> U32 {\n"
+        "    requires x > 0u32\n"
+        "    let _ = t;\n"
+        "    x\n"
+        "}\n"
+    )
+    method_def = (
+        "struct BoxU { v: U32; }\n"
+        "fn BoxU::add_pos(self: BoxU, d: U32) -> U32 {\n"
+        "    requires d > 0u32\n"
+        "    prove d > 0u32\n"
+        "    self.v + d\n"
+        "}\n"
+    )
+    deep_chain = "".join(
+        f"pub fn c{i}() -> U32 {{ prove true; c{i + 1}() }}\n" for i in range(31)
+    ) + (
+        "pub fn c31() -> U32 {\n"
+        "    proof { let _ = positive(0u32); }\n"
+        "    prove true\n"
+        "    1u32\n"
+        "}\n"
+    ) + pos_def
+    fwd_inner_outer = (
+        "fn outer(y: U32) -> U32 {\n"
+        "    requires y >= 1u32\n"
+        "    returns(v => v >= 1u32)\n"
+        "    y\n"
+        "}\n"
+        "fn inner(x: U32) -> U32 {\n"
+        "    returns(v => v >= 1u32)\n"
+        "    if x == 0u32 { 1u32 } else { x }\n"
+        "}\n"
+    )
+    fwd_fillers = "".join(
+        f"pub fn filler_{i}(z: U32) -> U32 {{ returns(v => v == z); z }}\n" for i in range(10)
+    )
+
+    neg_cases: list[tuple[str, str, bool]] = [
+        (
+            "fn_prove_zero",
+            pos_def + "pub fn caller() -> U32 {\n    prove positive(0u32) == 0u32\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "fn_prove_zero_nonstrict",
+            pos_def + "pub fn caller() -> U32 {\n    prove positive(0u32) == 0u32\n    1u32\n}\n",
+            False,
+        ),
+        (
+            "proof_unit_zero",
+            pos_def + 'proof "bad_unit" {\n    prove positive(0u32) == 0u32\n}\n',
+            True,
+        ),
+        (
+            "proof_block_let_used_zero",
+            pos_def + "pub fn caller() -> U32 {\n    proof {\n        let z = positive(0u32);\n        prove z == 0u32\n    }\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "proof_block_let_bare_zero",
+            pos_def + "pub fn caller() -> U32 {\n    proof {\n        let _ = positive(0u32);\n    }\n    prove true\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "tautology_or_true_zero",
+            pos_def + "pub fn caller() -> U32 {\n    prove positive(0u32) == 0u32 || true\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "contradiction_smuggle_zero",
+            pos_def + "pub fn smuggle() -> U32 {\n    prove positive(0u32) > 0u32\n    prove 1u32 == 2u32\n    0u32\n}\n",
+            True,
+        ),
+        (
+            "bmc_missing_lower_bound",
+            pos_def + "lemma bmc_bad(x: U32) {\n    requires x <= 5u32\n    prove positive(x) == x\n    by bmc(10)\n}\n",
+            True,
+        ),
+        (
+            "implication_unguarded_zero",
+            pos_def + "lemma imp_bad(x: U32) {\n    requires x <= 5u32\n    prove (x >= 0u32) ==> (positive(x) == x)\n    by bmc(10)\n}\n",
+            True,
+        ),
+        (
+            "symbolic_spec_missing_req",
+            spec_def + "lemma sym_bad(x: U32) {\n    requires x < 100u32\n    prove pos_spec(x) == x + 1u32\n}\n",
+            True,
+        ),
+        (
+            "spec_body_call_missing_req",
+            pos_def + "spec fn bad_wrap(x: U32) -> U32 {\n    positive(x)\n}\n",
+            True,
+        ),
+        (
+            "requires_bad_order",
+            pos_def + "pub fn bad_req(x: U32) -> U32 {\n    requires positive(x) == x && x > 0u32\n    prove true\n    x\n}\n",
+            True,
+        ),
+        (
+            "returns_call_zero",
+            pos_def + "pub fn bad_ret() -> U32 {\n    returns(v => v == positive(0u32) || true)\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "returns_unit_call_zero",
+            pos_def + "pub fn bad_unit_ret() -> Unit {\n    returns(_v => positive(0u32) == 0u32 || true)\n}\n",
+            True,
+        ),
+        (
+            "invariant_call_zero",
+            pos_def + (
+                "pub fn bad_inv() -> U32 {\n"
+                "    var i = 0u32;\n"
+                "    while i < 5u32 {\n"
+                "        invariant positive(0u32) == 0u32 || i <= 5u32\n"
+                "        decreases 5u32 - i\n"
+                "        i = i + 1u32;\n"
+                "    }\n"
+                "    i\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "decreases_call_zero",
+            pos_def + (
+                "pub fn bad_dec() -> U32 {\n"
+                "    var i = 0u32;\n"
+                "    while i < 5u32 {\n"
+                "        invariant i <= 5u32\n"
+                "        decreases (5u32 - i) + (positive(0u32) * 0u32)\n"
+                "        i = i + 1u32;\n"
+                "    }\n"
+                "    i\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "assume_call_zero",
+            pos_def + "pub fn bad_assume() -> U32 {\n    assume positive(0u32) == 0u32\n    1u32\n}\n",
+            False,
+        ),
+        (
+            "by_cases_call_zero",
+            pos_def + "pub fn bad_cases() -> U32 {\n    prove true\n    by cases(positive(0u32) == 0u32)\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "calc_call_zero",
+            pos_def + 'proof "bad_calc" {\n    calc {\n        positive(0u32)\n        == 0u32\n    }\n}\n',
+            True,
+        ),
+        (
+            "witness_call_zero",
+            pos_def + 'proof "bad_wit" {\n    witness 0u32\n    witness positive(0u32)\n    prove exists(k: U32, k == 0u32)\n}\n',
+            True,
+        ),
+        (
+            "lemma_arg_call_zero",
+            pos_def + (
+                "lemma use_val(v: U32) {\n"
+                "    prove v == v\n"
+                "}\n"
+                "pub fn bad_lcall() -> U32 {\n"
+                "    proof { use_val(positive(0u32)) }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "forall_call_zero",
+            pos_def + 'proof "bad_fa" {\n    prove forall(i: U32 in 0u32..5u32, positive(i) >= 0u32)\n}\n',
+            True,
+        ),
+        (
+            "nested_concrete_violates_outer_req",
+            bounded_def + 'proof "bad_nested" {\n    prove bounded(bounded(2u32)) == 0u32\n}\n',
+            True,
+        ),
+        (
+            "ghost_param_req_violated",
+            ghost_def + 'proof "bad_ghost" {\n    prove ghost_req(1u32, 1u32) == 0u32\n}\n',
+            True,
+        ),
+        # Trailing `proof { let ... }` phase-ordering (recursive, mutual, forward, deep-31, generic).
+        (
+            "let_self_rec_fn",
+            "pub recursive fn f(x: U32) -> U32 {\n"
+            "    requires x > 0u32\n"
+            "    returns(v => v > 0u32)\n"
+            "    proof { let _ = f(0u32); }\n"
+            "    x\n"
+            "}\n",
+            True,
+        ),
+        (
+            "let_have_self_rec_fn",
+            "pub recursive fn f(x: U32) -> U32 {\n"
+            "    requires x > 0u32\n"
+            "    returns(v => v > 0u32)\n"
+            "    proof { have h: true { let _ = f(0u32); } }\n"
+            "    x\n"
+            "}\n",
+            True,
+        ),
+        (
+            "let_rec_spec_fn",
+            "recursive spec fn s(x: U32) -> U32 {\n"
+            "    requires x > 0u32\n"
+            "    decreases x\n"
+            "    proof { let _ = s(0u32); }\n"
+            "    x\n"
+            "}\n",
+            True,
+        ),
+        (
+            "let_fwd_rec_fn",
+            "pub fn caller() -> U32 {\n"
+            "    proof { let _ = rec_pos(0u32); }\n"
+            "    prove true\n"
+            "    1u32\n"
+            "}\n"
+            "pub recursive fn rec_pos(x: U32) -> U32 {\n"
+            "    requires x > 0u32\n"
+            "    returns(v => v > 0u32)\n"
+            "    decreases x\n"
+            "    x\n"
+            "}\n",
+            True,
+        ),
+        (
+            "let_mutual_rec_fn",
+            "pub recursive fn ma(x: U32) -> U32 {\n"
+            "    requires x > 0u32\n"
+            "    returns(v => v >= 0u32)\n"
+            "    if x == 1u32 { 1u32 } else { mb(x - 1u32) }\n"
+            "}\n"
+            "pub recursive fn mb(x: U32) -> U32 {\n"
+            "    proof { let _ = ma(0u32); }\n"
+            "    prove true\n"
+            "    x\n"
+            "}\n",
+            True,
+        ),
+        (
+            "let_deep_31_fwd_chain",
+            deep_chain,
+            True,
+        ),
+        (
+            "let_generic_trailing_zero",
+            generic_def + "pub fn caller() -> U32 {\n    proof { let _ = gpos(0u32, 1u32); }\n    prove true\n    1u32\n}\n",
+            True,
+        ),
+        # `signed_less` (`OP_I32_LT_S`) on `TY_U32` values with bit 31 set.
+        (
+            "signed_less_u32_high_range",
+            pos_def + (
+                "lemma bad_sless(a: U32) {\n"
+                "    requires a >= 0x8000_0000u32 && a <= 0x8000_0005u32\n"
+                "    prove signed_less(a, 0u32) ==> (positive(0u32) == 0u32)\n"
+                "    by bmc(10)\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "signed_less_u32_max",
+            pos_def + (
+                "lemma bad_sless_eq(a: U32) {\n"
+                "    requires a == 0xFFFF_FFFFu32\n"
+                "    prove !signed_less(a, 0u32) || positive(0u32) == 0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "signed_less_u32_host_let",
+            pos_def + (
+                "pub fn bad_sless_let(a: U32) -> U32 {\n"
+                "    requires a == 0xFFFF_FFFFu32\n"
+                "    let c = signed_less(a, 0u32);\n"
+                "    prove c ==> (positive(0u32) == 0u32)\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "signed_less_u32_host_if",
+            pos_def + (
+                "pub fn bad_sless_if(a: U32) -> U32 {\n"
+                "    requires a == 0xFFFF_FFFFu32\n"
+                "    if signed_less(a, 0u32) {\n"
+                "        prove positive(0u32) == 0u32\n"
+                "    }\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "signed_less_u32_requires_seed",
+            "fn need_small(x: U32) -> U32 {\n"
+            "    requires x < 5u32\n"
+            "    returns(v => v < 5u32)\n"
+            "    x\n"
+            "}\n"
+            "pub fn bad_sless_seed(a: U32) -> U32 {\n"
+            "    requires signed_less(a, 5u32)\n"
+            "    prove need_small(a) >= 0u32\n"
+            "    1u32\n"
+            "}\n",
+            True,
+        ),
+        (
+            "signed_less_u32_phi_join",
+            "fn need_small(x: U32) -> U32 {\n"
+            "    requires x < 5u32\n"
+            "    returns(v => v < 5u32)\n"
+            "    x\n"
+            "}\n"
+            "pub fn bad_sless_phi(a: U32) -> U32 {\n"
+            "    let y = if signed_less(a, 5u32) { a } else { 0u32 };\n"
+            "    prove need_small(y) >= 0u32\n"
+            "    y\n"
+            "}\n",
+            True,
+        ),
+        # Narrow unsigned integer shifts (shift counts masked by `bits - 1`).
+        (
+            "u8_shr_8_zero_req",
+            req_zero_u8_def + "pub fn caller(x: U8) -> U32 {\n    prove req_zero_u8(x >> 8u8) == x\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "u8_shr_9_zero_req",
+            req_zero_u8_def + "pub fn caller(x: U8) -> U32 {\n    requires x == 255u8\n    prove req_zero_u8(x >> 9u8) == 127u8\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "u8_shl_8_zero_req",
+            req_zero_u8_def + "pub fn caller(x: U8) -> U32 {\n    requires x == 1u8\n    prove req_zero_u8(x << 8u8) == 1u8\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "u8_shr_8_branch_prune",
+            pos_def + (
+                "pub fn caller(x: U8) -> U32 {\n"
+                "    requires x == 255u8\n"
+                "    prove (if (x >> 8u8) != 0u8 { positive(0u32) } else { 1u32 }) == 0u32\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "u16_shr_16_zero_req",
+            req_zero_u16_def + "pub fn caller(x: U16) -> U32 {\n    requires x == 65535u16\n    prove req_zero_u16(x >> 16u16) == 65535u16\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "u8_shr_8_lemma_arg",
+            "lemma req_zero_lem(v: U8) {\n    requires v == 0u8\n    prove v == 0u8\n}\n"
+            "pub fn caller(x: U8) -> U32 {\n    proof { req_zero_lem(x >> 8u8) }\n    prove true\n    1u32\n}\n",
+            True,
+        ),
+        # `obtain` body and Skolem uses in `POB_LEMMA_CALL`, `POB_WITNESS`, and trailing `proof { let }`.
+        (
+            "obtain_body_call_zero",
+            pos_def + (
+                "pub fn bad_obt() -> U32 {\n"
+                "    proof {\n"
+                "        witness 0u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 0u32..2u32, positive(k) >= 0u32);\n"
+                "        let _ = w;\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "skolem_lemma_call_singleton",
+            req_zero_def + (
+                "pub fn bad_sk_lc() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 5u32..6u32, k == 5u32);\n"
+                "        sink(req_zero(w));\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "skolem_lemma_call_range",
+            req_zero_def + (
+                "pub fn bad_sk_lcr() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 0u32..10u32, k >= 0u32);\n"
+                "        sink(req_zero(w));\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "skolem_witness_id",
+            req_zero_def + (
+                "pub fn bad_sk_wit() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 5u32..6u32, k == 5u32);\n"
+                "        witness req_zero(id_u32(w));\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "skolem_witness_range",
+            req_zero_def + (
+                "pub fn bad_sk_witr() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 0u32..10u32, k >= 0u32);\n"
+                "        witness req_zero(w);\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "skolem_trailing_let_id",
+            req_zero_def + (
+                "pub fn bad_sk_let() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 5u32..6u32, k == 5u32);\n"
+                "        let _ = req_zero(id_u32(w));\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        # Loop-body array-length mutations and inductive backedge phi checks.
+        (
+            "inv_arr_truncate_idx",
+            arr_defs + (
+                "pub fn bad_inv_trunc(a: &Array<U32>, idx: U32) -> U32 {\n"
+                "    if idx < a.length {\n"
+                "        var k = 0u32;\n"
+                "        while k < 2u32 {\n"
+                "            invariant get_elem(a, idx) >= 0u32\n"
+                "            decreases 2u32 - k\n"
+                "            let _ = a.truncate(0u32);\n"
+                "            k = k + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "dec_arr_truncate_idx",
+            arr_defs + (
+                "pub fn bad_dec_trunc(a: &Array<U32>, idx: U32) -> U32 {\n"
+                "    if idx < a.length {\n"
+                "        var k = 0u32;\n"
+                "        while k < 2u32 {\n"
+                "            invariant k <= 2u32\n"
+                "            decreases (2u32 - k) + (get_elem(a, idx) * 0u32)\n"
+                "            let _ = a.truncate(0u32);\n"
+                "            k = k + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "inv_arr_truncate_min_len",
+            arr_defs + (
+                "pub fn bad_inv_min(a: &Array<U32>) -> U32 {\n"
+                "    if a.length >= 1u32 {\n"
+                "        var k = 0u32;\n"
+                "        while k < 2u32 {\n"
+                "            invariant need_nonempty(a) >= 0u32\n"
+                "            decreases 2u32 - k\n"
+                "            let _ = a.truncate(0u32);\n"
+                "            k = k + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "inv_arr_push_max_len",
+            arr_defs + (
+                "pub fn bad_inv_max(a: &Array<U32>) -> U32 {\n"
+                "    if a.length <= 2u32 {\n"
+                "        var k = 0u32;\n"
+                "        while k < 2u32 {\n"
+                "            invariant need_at_most_two(a) >= 0u32\n"
+                "            decreases 2u32 - k\n"
+                "            a.push(1u32);\n"
+                "            k = k + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "inv_outer_loop_truncate",
+            arr_defs + (
+                "pub fn bad_outer_trunc(a: &Array<U32>, idx: U32) -> U32 {\n"
+                "    if idx < a.length {\n"
+                "        var o = 0u32;\n"
+                "        while o < 2u32 {\n"
+                "            invariant o <= 2u32\n"
+                "            decreases 2u32 - o\n"
+                "            var k = 0u32;\n"
+                "            while k < 2u32 {\n"
+                "                invariant get_elem(a, idx) >= 0u32\n"
+                "                decreases 2u32 - k\n"
+                "                k = k + 1u32;\n"
+                "            }\n"
+                "            let _ = a.truncate(0u32);\n"
+                "            o = o + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "inv_loop_phi_dec_zero",
+            pos_def + (
+                "pub fn bad_phi_dec() -> U32 {\n"
+                "    var k = 1u32;\n"
+                "    while k > 0u32 {\n"
+                "        invariant positive(k) >= 0u32\n"
+                "        decreases k\n"
+                "        k = k - 1u32;\n"
+                "    }\n"
+                "    k\n"
+                "}\n"
+            ),
+            True,
+        ),
+        # Short-circuit, `match`, `have`, generics, struct methods, and `MathInt`.
+        (
+            "short_circuit_lhs_and_false",
+            pos_def + "pub fn caller() -> U32 {\n    prove !(positive(0u32) == 0u32 && false)\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "short_circuit_true_and_rhs",
+            pos_def + "pub fn caller() -> U32 {\n    prove true && positive(0u32) == 0u32\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "short_circuit_false_or_rhs",
+            pos_def + "pub fn caller() -> U32 {\n    prove false || positive(0u32) == 0u32\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "match_arm_call_zero",
+            pos_def + (
+                "enum Choice { A; B; }\n"
+                "pub fn caller(c: Choice) -> U32 {\n"
+                "    prove (match c { Choice::A => positive(0u32); Choice::B => 1u32; }) >= 0u32\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "have_cond_call_zero",
+            pos_def + "pub fn caller() -> U32 {\n    proof {\n        have h: positive(0u32) == 0u32;\n        prove true\n    }\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "generic_fn_call_zero",
+            generic_def + "pub fn caller() -> U32 {\n    prove gpos(0u32, 7u32) >= 0u32\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "generic_spec_call_zero",
+            generic_def + "pub fn caller() -> U32 {\n    prove gpos_spec(0u32, 7u32) >= 0u32\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "struct_method_call_zero",
+            method_def + "pub fn caller() -> U32 {\n    prove (BoxU::{ v: 1u32; }).add_pos(0u32) == 1u32\n    1u32\n}\n",
+            True,
+        ),
+        (
+            "math_int_call_zero",
+            math_def + 'proof "bad_math" {\n    prove pos_math(MathInt::from(0i32)) == MathInt::from(0i32)\n}\n',
+            True,
+        ),
+        (
+            "math_int_lit_zero",
+            "spec fn pos_math(n: MathInt) -> MathInt { requires n > 0; n }\n"
+            'proof "bad_math_lit" {\n    prove pos_math(0) == 0\n}\n',
+            True,
+        ),
+        (
+            "math_int_from_param_neg",
+            math_def + (
+                "lemma bad_math_p(x: U32) {\n"
+                "    requires x < 100u32\n"
+                "    proof { let _ = pos_math(MathInt::from(x)); }\n"
+                "    prove true\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "spec_fn_let_unused_total_leaf",
+            pos_def + (
+                "spec fn bypass_spec_let(x: U32) -> U32 {\n"
+                "    let _ = positive(0u32);\n"
+                "    x\n"
+                "}\n"
+                "pub fn caller(x: U32) -> U32 {\n"
+                "    prove x == x\n"
+                "    x\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "spec_fn_mul_zero_total_leaf",
+            pos_def + (
+                "spec fn bypass_spec_mul_zero(x: U32) -> U32 {\n"
+                "    (positive(0u32) * 0u32) + x\n"
+                "}\n"
+                "pub fn caller(x: U32) -> U32 {\n"
+                "    prove x == x\n"
+                "    x\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "exec_fn_let_unused_total_leaf",
+            pos_def + (
+                "pub fn bypass_exec_let() -> U32 {\n"
+                "    let _ = positive(0u32);\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "exec_fn_mul_zero_total_leaf",
+            pos_def + (
+                "pub fn bypass_exec_mul_zero(x: U32) -> U32 {\n"
+                "    prove x == x\n"
+                "    (positive(0u32) * 0u32) + x\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "dec_store_leak_arr_lex",
+            pos_def + (
+                "pub recursive fn bad_dec_store_leak(n: U32, a: &Array<U32>) -> U32 {\n"
+                "    requires a.length > 0u32\n"
+                "    decreases (n, positive(a[0u32]))\n"
+                "    if n > 0u32 && a.length > 0u32 {\n"
+                "        return bad_dec_store_leak(n - 1u32, a);\n"
+                "    }\n"
+                "    a[0u32] = 5u32;\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "dec_store_leak_arr_zero_self",
+            pos_def + (
+                "pub recursive fn bad_dec_zero_self(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length > 0u32\n"
+                "    decreases positive(a[0u32])\n"
+                "    a[0u32] = 5u32;\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "dec_store_leak_struct_field",
+            pos_def + (
+                "struct BoxV { mut v: U32; }\n"
+                "pub recursive fn bad_dec_struct(b: &BoxV) -> U32 {\n"
+                "    decreases positive(b.v)\n"
+                "    b.v = 5u32;\n"
+                "    1u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "hash_i8_prove_req_bypass",
+            pos_def + (
+                "pub fn bad_hash_i8_guard(z: I8) -> U32 {\n"
+                "    requires z == 1i8\n"
+                "    prove (if Hash::hash(z * -1i8) == 11043459352990295854u64 { 1u32 } else { positive(0u32) }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_returns_arr_elem_mut",
+            pos_def + (
+                "pub fn bad_old_ret(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length >= 1u32 && a[0u32] == 0u32\n"
+                "    returns(v => v == 0u32 && old(positive(a[0u32])) >= 0u32)\n"
+                "    a[0u32] = 5u32;\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_prove_arr_push",
+            pos_def + (
+                "pub fn bad_old_push(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length == 0u32\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= 1u32 {\n"
+                "        prove old(positive(a.length)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_prove_branch_prune",
+            pos_def + (
+                "pub fn bad_old_branch(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length == 0u32\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= 1u32 {\n"
+                "        prove old(if a.length == 0u32 { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_prove_proof_unit_branch",
+            (
+                "lemma helper_u() { prove true }\n"
+                "pub fn bad_old_unit_branch(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length == 0u32\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= 1u32 {\n"
+                "        prove old(if a.length == 0u32 { helper_u(); 1u32 } else { 1u32 }) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_prove_mutated_local",
+            pos_def + (
+                "pub fn bad_old_local() -> U32 {\n"
+                "    var x = 0u32;\n"
+                "    x = 5u32;\n"
+                "    prove old(positive(x)) >= 0u32\n"
+                "    x\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "proof_unit_call_in_prove",
+            (
+                "lemma helper_u() { prove true }\n"
+                "pub fn bad_unit_in_prove() -> U32 {\n"
+                "    prove (if true { helper_u(); 1u32 } else { 0u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "sret_pub_str_neg",
+            (
+                "pub fn prefix_nonempty(s: String, n: U32) -> String {\n"
+                "    requires n > 0u32\n"
+                "    prove n > 0u32\n"
+                "    s\n"
+                "}\n"
+                "pub fn bad_prefix(s: String) -> U32 {\n"
+                "    prove prefix_nonempty(s, 0u32).len >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "sret_big_struct_returns_neg",
+            (
+                "struct Big { a: U32; b: U32; c: U32; d: U32; e: U32; }\n"
+                "fn mk_big(x: U32) -> Big {\n"
+                "    requires x > 0u32\n"
+                "    prove x > 0u32\n"
+                "    Big::{ a: x; b: x; c: x; d: x; e: x; }\n"
+                "}\n"
+                "pub fn bad_big_ret(x: U32, y: U32, z: U32) -> U32 {\n"
+                "    returns(v => mk_big(v).a >= 0u32)\n"
+                "    let _ = x + y + z;\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "sret_big_struct_inv_neg",
+            (
+                "struct Big { a: U32; b: U32; c: U32; d: U32; e: U32; }\n"
+                "fn mk_big(x: U32) -> Big {\n"
+                "    requires x > 0u32\n"
+                "    prove x > 0u32\n"
+                "    Big::{ a: x; b: x; c: x; d: x; e: x; }\n"
+                "}\n"
+                "pub fn bad_big_inv(x: U32, y: U32, z: U32) -> U32 {\n"
+                "    let _ = x + y + z;\n"
+                "    var i = 0u32;\n"
+                "    while i < 2u32 {\n"
+                "        invariant i <= 2u32 && mk_big(i).a >= 0u32\n"
+                "        decreases 2u32 - i\n"
+                "        i = i + 1u32;\n"
+                "    }\n"
+                "    i\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "sret_large_enum_neg",
+            (
+                "enum BigE { A(U64, U64, U64, U64); B; }\n"
+                "fn mk_bige(n: U32) -> BigE {\n"
+                "    requires n > 0u32\n"
+                "    prove n > 0u32\n"
+                "    BigE::B\n"
+                "}\n"
+                "pub fn bad_bige(n: U32, y: U32, z: U32) -> U32 {\n"
+                "    let _ = n + y + z;\n"
+                "    prove (match mk_bige(0u32) { BigE::A(_, _, _, _) => 1u32; BigE::B => 2u32; }) >= 1u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "loop_backedge_push_unreach_bypass",
+            pos_def + (
+                "pub fn bad_loop_push(a: &Array<U32>) -> U32 {\n"
+                "    if a.length >= 1u32 { return 0u32; }\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= 1u32 {\n"
+                "        var k = 1u32;\n"
+                "        while k > 0u32 {\n"
+                "            invariant positive(k) >= 0u32\n"
+                "            decreases k\n"
+                "            k = k - 1u32;\n"
+                "        }\n"
+                "        return 42u32;\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "loop_backedge_truncate_unreach_bypass",
+            pos_def + (
+                "pub fn bad_loop_trunc(a: &Array<U32>) -> U32 {\n"
+                "    if a.length == 0u32 { return 0u32; }\n"
+                "    let _ = a.truncate(0u32);\n"
+                "    if a.length == 0u32 {\n"
+                "        var k = 1u32;\n"
+                "        while k > 0u32 {\n"
+                "            invariant positive(k) >= 0u32\n"
+                "            decreases k\n"
+                "            k = k - 1u32;\n"
+                "        }\n"
+                "        return 42u32;\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "loop_backedge_symbolic_n_push_bypass",
+            pos_def + (
+                "pub fn bad_loop_sym_push(a: &Array<U32>, n: U32) -> U32 {\n"
+                "    if a.length >= n { return 0u32; }\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= n {\n"
+                "        var k = 1u32;\n"
+                "        while k > 0u32 {\n"
+                "            invariant positive(k) >= 0u32\n"
+                "            decreases k\n"
+                "            k = k - 1u32;\n"
+                "        }\n"
+                "        return 42u32;\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "loop_backedge_header_cond_push_bypass",
+            pos_def + (
+                "pub fn bad_loop_hdr_push(a: &Array<U32>) -> U32 {\n"
+                "    if a.length >= 1u32 { return 0u32; }\n"
+                "    a.push(1u32);\n"
+                "    var k = 1u32;\n"
+                "    while a.length >= 1u32 && k > 0u32 {\n"
+                "        invariant positive(k) >= 0u32\n"
+                "        decreases k\n"
+                "        k = k - 1u32;\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "loop_backedge_decreases_push_bypass",
+            pos_def + (
+                "pub fn bad_loop_dec_push(a: &Array<U32>) -> U32 {\n"
+                "    if a.length >= 1u32 { return 0u32; }\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= 1u32 {\n"
+                "        var k = 1u32;\n"
+                "        while k > 0u32 {\n"
+                "            invariant k <= 1u32\n"
+                "            decreases k + (positive(k) * 0u32)\n"
+                "            k = k - 1u32;\n"
+                "        }\n"
+                "        return 42u32;\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "loop_backedge_proof_unit_push_bypass",
+            (
+                "lemma u() { prove true }\n"
+                "pub fn bad_loop_unit_push(a: &Array<U32>) -> U32 {\n"
+                "    if a.length >= 1u32 { return 0u32; }\n"
+                "    a.push(1u32);\n"
+                "    if a.length >= 1u32 {\n"
+                "        var k = 1u32;\n"
+                "        while k > 0u32 {\n"
+                "            invariant if k == 0u32 { u(); true } else { true }\n"
+                "            decreases k\n"
+                "            k = k - 1u32;\n"
+                "        }\n"
+                "        return 42u32;\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_nonempty_0_2_neg",
+            pos_def + (
+                "pub fn bad_quant_0_2() -> U32 {\n"
+                "    prove forall(i: U32 in 0u32..2u32, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_exists_nonempty_0_2_neg",
+            pos_def + (
+                "pub fn bad_exists_0_2() -> U32 {\n"
+                "    prove exists(i: U32 in 0u32..2u32, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_sym_undecided_0_n_neg",
+            pos_def + (
+                "pub fn bad_quant_0_n(n: U32) -> U32 {\n"
+                "    prove forall(i: U32 in 0u32..n, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_sym_undecided_a_b_neg",
+            pos_def + (
+                "pub fn bad_quant_a_b(a: U32, b: U32) -> U32 {\n"
+                "    requires a <= 1u32\n"
+                "    requires b <= 2u32\n"
+                "    prove forall(i: U32 in a..b, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_empty_bad_lo_bound_neg",
+            pos_def + (
+                "pub fn bad_quant_lo() -> U32 {\n"
+                "    prove forall(i: U32 in positive(0u32)..0u32, true)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_empty_bad_hi_bound_neg",
+            pos_def + (
+                "pub fn bad_quant_hi() -> U32 {\n"
+                "    prove forall(i: U32 in 1u32..positive(0u32), true)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_exists_bad_lo_bound_neg",
+            pos_def + (
+                "pub fn bad_exists_lo() -> U32 {\n"
+                "    prove !exists(i: U32 in positive(0u32)..0u32, true)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_seq_empty_then_bad_neg",
+            pos_def + (
+                "pub fn bad_quant_seq() -> U32 {\n"
+                "    prove forall(i: U32 in 1u32..1u32, positive(i) >= 0u32) &&\n"
+                "          forall(j: U32 in 0u32..2u32, positive(j) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_const_zero_neg",
+            pos_def + (
+                "pub fn bad_old_zero() -> U32 {\n"
+                "    prove old(positive(0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_nested_const_zero_neg",
+            pos_def + (
+                "pub fn bad_old_nested_zero() -> U32 {\n"
+                "    prove old(positive(positive(0u32))) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_add_pos_const_and_param_neg",
+            (
+                "fn add_pos(a: U32, b: U32) -> U32 {\n"
+                "    requires a > 0u32 && b > 0u32\n"
+                "    returns(v => v >= 2u32)\n"
+                "    if a <= 4294967295u32 - b { a + b } else { 2u32 }\n"
+                "}\n"
+                "pub fn bad_old_add_pos(x: U32) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    prove old(add_pos(1u32, x)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_local_var_neg",
+            pos_def + (
+                "pub fn bad_old_mut_var() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old(positive(x)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_local_guard_neg",
+            pos_def + (
+                "pub fn bad_old_mut_guard() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    if x > 0u32 {\n"
+                "        prove old(positive(x)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_local_fold_add0_neg",
+            pos_def + (
+                "pub fn bad_old_mut_fold() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old(positive(x + 0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_post_state_param_guard_neg",
+            pos_def + (
+                "pub fn bad_old_param_guard(x: U32) -> U32 {\n"
+                "    if x > 0u32 {\n"
+                "        prove old(positive(x)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_range_fact_guard_neg",
+            pos_def + (
+                "pub fn bad_old_range_fact_guard(y: U32) -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    if y > 0u32 {\n"
+                "        prove old(positive(x + 0u32)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_range_scope_guard_neg",
+            pos_def + (
+                "pub fn bad_old_range_scope_guard(s: String) -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    if s != null {\n"
+                "        prove old(positive(x + 0u32)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_tag_fact_guard_neg",
+            pos_def + (
+                "enum E { A; B; }\n"
+                "pub fn bad_old_tag_fact_guard(e: E) -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    if e is E::A {\n"
+                "        prove old(positive(x + 0u32)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_string_len_neg",
+            pos_def + (
+                "pub fn bad_old_mut_str_len() -> U32 {\n"
+                "    var s: String = \"\";\n"
+                "    s = \"abc\";\n"
+                "    prove old(positive(s.len)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_string_index_neg",
+            pos_def + (
+                "pub fn bad_old_mut_str_idx() -> U32 {\n"
+                "    var s: String = \"a\";\n"
+                "    s = \"b\";\n"
+                "    prove old(positive(u32_from_u8(s[0u32]) - 97u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_fixed_arr_index_neg",
+            pos_def + (
+                "const A0: [U32; 1] = [0u32]\n"
+                "const A1: [U32; 1] = [1u32]\n"
+                "pub fn bad_old_mut_arr_idx() -> U32 {\n"
+                "    var a = A0;\n"
+                "    a = A1;\n"
+                "    prove old(positive(a[0u32])) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_string_ne_null_neg",
+            (
+                "fn req_true(b: Bool) -> U32 {\n"
+                "    requires b\n"
+                "    returns(v => v >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+                "pub fn bad_old_mut_str_ne_null() -> U32 {\n"
+                "    var s: String = null;\n"
+                "    s = \"abc\";\n"
+                "    prove old(req_true(s != null)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_strview_len_add0_neg",
+            pos_def + (
+                "pub fn bad_old_mut_sv_len(p: String) -> U32 {\n"
+                "    requires p != null && p.len >= 3u32\n"
+                "    var s: StrView = p.slice(0u32, 0u32);\n"
+                "    s = p.slice(0u32, 3u32);\n"
+                "    prove old(positive(s.len + 0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_same_ssa_eq_neg",
+            (
+                "fn req_true(b: Bool) -> U32 {\n"
+                "    requires b\n"
+                "    returns(v => v >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+                "pub fn bad_old_same_ssa_eq(y: U32) -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = y;\n"
+                "    prove old(req_true(x == y)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_same_ssa_sub_neg",
+            (
+                "fn req_zero(x: U32) -> U32 {\n"
+                "    requires x == 0u32\n"
+                "    returns(v => v == 0u32)\n"
+                "    0u32\n"
+                "}\n"
+                "pub fn bad_old_same_ssa_sub(y: U32) -> U32 {\n"
+                "    var x: U32 = 1u32;\n"
+                "    x = y;\n"
+                "    prove old(req_zero(x - y)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_bit_facts_and1_neg",
+            pos_def + (
+                "pub fn bad_old_bit_facts(y: U32) -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = y | 1u32;\n"
+                "    prove old(positive(x & 1u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_struct_field_add0_neg",
+            pos_def + (
+                "struct BoxV { mut v: U32; }\n"
+                "pub fn bad_old_boxv_field() -> U32 {\n"
+                "    let b = BoxV::{ v: 0u32; };\n"
+                "    b.v = 1u32;\n"
+                "    prove old(positive(b.v + 0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_enum_tag_fact_neg",
+            (
+                "enum E { A; B; }\n"
+                "fn req_true(b: Bool) -> U32 {\n"
+                "    requires b\n"
+                "    returns(v => v >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+                "pub fn bad_old_mut_enum_tag(p: E) -> U32 {\n"
+                "    var e: E = E::A;\n"
+                "    e = p;\n"
+                "    if e is E::B {\n"
+                "        prove old(req_true(e is E::B)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_param_enum_tag_fact_neg",
+            (
+                "enum E { A; B; }\n"
+                "fn req_true(b: Bool) -> U32 {\n"
+                "    requires b\n"
+                "    returns(v => v >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+                "pub fn bad_old_param_enum_tag(p: E) -> U32 {\n"
+                "    if p is E::B {\n"
+                "        prove old(req_true(p is E::B)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_in_old_let_alias_neg",
+            pos_def + (
+                "pub fn bad_old_in_old_let() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old(if true { let z = x + 0u32; positive(z + 0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_in_old_match_arm_neg",
+            pos_def + (
+                "enum W { W(U32); }\n"
+                "pub fn bad_old_in_old_match() -> U32 {\n"
+                "    var w: W = W::W(0u32);\n"
+                "    w = W::W(1u32);\n"
+                "    prove old(match w { W(v) => positive(v + 0u32) }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "quant_nested_empty_bounds_viol_neg",
+            pos_def + (
+                "pub fn bad_quant_nested_empty_bounds() -> U32 {\n"
+                "    prove forall(i: U32 in 1u32..2u32, forall(j: U32 in positive(0u32)..0u32, true))\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_var_recv_method_neg",
+            (
+                "fn U32::pos(self: U32) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    self\n"
+                "}\n"
+                "pub fn bad_old_var_recv(x: U32) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    prove old(x.pos()) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_mut_recv_add0_method_neg",
+            (
+                "fn U32::pos(self: U32) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    self\n"
+                "}\n"
+                "pub fn bad_old_mut_recv() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old((x + 0u32).pos()) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_generic_var_arg_neg",
+            (
+                "fn gpos<T>(x: U32, t: T) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    x\n"
+                "}\n"
+                "pub fn bad_old_gpos_var(x: U32) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    prove old(gpos(x, 7u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_generic_mut_add0_neg",
+            (
+                "fn gpos<T>(x: U32, t: T) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    x\n"
+                "}\n"
+                "pub fn bad_old_gpos_mut() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old(gpos(x + 0u32, 7u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_generic_method_var_recv_neg",
+            (
+                "fn U32::gpos_m<T>(self: U32, t: T) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    self\n"
+                "}\n"
+                "pub fn bad_old_gpos_m_var(x: U32) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    prove old(x.gpos_m(1u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_branch_mut_x_eq_0_neg",
+            pos_def + (
+                "pub fn bad_old_br_mut() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old(if x == 0u32 { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_branch_post_guard_x_ne_0_neg",
+            pos_def + (
+                "pub fn bad_old_br_guard(x: U32) -> U32 {\n"
+                "    if x != 0u32 {\n"
+                "        prove old(if x == 0u32 { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_branch_x_sub_x_ne_0_neg",
+            pos_def + (
+                "pub fn bad_old_br_sub_self(x: U32) -> U32 {\n"
+                "    prove old(if x - x != 0u32 { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_branch_mut_short_circuit_or_neg",
+            pos_def + (
+                "pub fn bad_old_br_or_mut() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old((x == 1u32) || (positive(0u32) > 0u32)) || true\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_branch_post_guard_match_enum_neg",
+            pos_def + (
+                "enum E { A; B; }\n"
+                "pub fn bad_old_br_match_enum(e: E) -> U32 {\n"
+                "    if e is E::A {\n"
+                "        prove old(match e { E::B => positive(0u32); E::A => 1u32; }) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_strview_mut_string_neg",
+            (
+                "fn ns(s: StrView) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn bad_old_sv_mut(z: U32) -> U32 {\n"
+                "    var s: String = \"abc\";\n"
+                "    s = \"\";\n"
+                "    prove old(ns(s)) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_strview_mut_method_neg",
+            (
+                "fn ns(s: StrView) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn bad_old_sv_method_mut(z: U32) -> U32 {\n"
+                "    var s: String = \"abc\";\n"
+                "    s = \"\";\n"
+                "    prove old(s.ns()) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_strview_mut_generic_neg",
+            (
+                "fn gns<T>(s: StrView, t: T) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn bad_old_sv_gen_mut(z: U32) -> U32 {\n"
+                "    var s: String = \"abc\";\n"
+                "    s = \"\";\n"
+                "    prove old(gns(s, 1u32)) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_impl_bitnot_shl_var_neg",
+            (
+                "enum SV { SV(StrView); }\n"
+                "#impl(shl)\n"
+                "fn SV::shl(a: SV, n: U32) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32 && n > 0u32 && n < 16u32\n"
+                "    prove true\n"
+                "    let _ = n;\n"
+                "    a\n"
+                "}\n"
+                "pub fn bad_old_impl_shl_var(x: U32) -> U32 {\n"
+                "    requires x > 0u32 && x < 8u32\n"
+                "    prove old(match (SV::SV(\"abc\") << x) { SV(s) => s }.len) >= 0u32\n"
+                "    x\n"
+                "}\n"
+            ),
+            True,
+        ),
+        (
+            "old_scalar_match_u32_var_neg",
+            pos_def + (
+                "pub fn bad_old_scalar_match_var(x: U32) -> U32 {\n"
+                "    requires x == 2u32\n"
+                "    prove old(positive(match x {\n"
+                "        0u32 => 0u32; 1u32 => 0u32; 2u32 => 1u32; 3u32 => 0u32;\n"
+                "        4u32 => 0u32; 5u32 => 0u32; _ => 0u32;\n"
+                "    })) >= 0u32\n"
+                "    x\n"
+                "}\n"
+            ),
+            True,
+        ),
+    ]
+
+    for name, src, strict in neg_cases:
+        p = reg_dir / f"neg_{name}.dew"
+        p.write_text(src, encoding="utf-8")
+        flags = ["--prove-only", "--prove-strict"] if strict else ["--prove-only"]
+        r = run([str(compiler), *flags, str(p)], check=False)
+        if r.returncode != 4 or "call requires" not in r.stderr:
+            raise RuntimeError(
+                f"B07 negative `{name}` must fail with rc=4 and 'call requires', got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    # Also verify via the `dew prove --prove-strict` CLI frontend on the exact Issue #295 B07 reproducer.
+    r_cli = run([str(dew_cli), "prove", "--prove-strict", str(reg_dir / "neg_fn_prove_zero.dew")], check=False)
+    if r_cli.returncode != 4 or "call requires" not in r_cli.stderr:
+        raise RuntimeError(
+            f"B07 `dew prove --prove-strict` must fail with rc=4 and 'call requires', got rc={r_cli.returncode}:\n{r_cli.stderr}"
+        )
+
+    # Native x86_64 dead-value pruning regression for unused total_leaf call.
+    p_x86_dead = reg_dir / "neg_exec_fn_let_total_leaf_x86.dew"
+    p_x86_dead.write_text(
+        pos_def + (
+            "pub fn bypass_exec_let_x86() -> U32 {\n"
+            "    let _ = positive(0u32);\n"
+            "    prove true\n"
+            "    1u32\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    r_x86_dead = run([str(compiler), "--target", "x86_64", "--os", "linux", "--prove-only", "--prove-strict", str(p_x86_dead)], check=False)
+    if r_x86_dead.returncode != 4 or "[REFUTED]: call requires" not in r_x86_dead.stderr:
+        raise RuntimeError(
+            f"B07 x86_64 dead total_leaf case must fail with rc=4 and '[REFUTED]: call requires', got rc={r_x86_dead.returncode}:\n{r_x86_dead.stderr}"
+        )
+
+    # Exact verdict regressions:
+    # 1) Trailing-sret Big(0u32) in a 3-param caller must blame callee requires with [REFUTED].
+    # 2) Valid old(positive(a.length)) after truncate(0) must fail closed as [UNDECIDED], never [REFUTED].
+    # 3) Unconfirmed Tier-1 failure on a non-dominating host branch must downgrade to [UNDECIDED], never [REFUTED].
+    verdict_cases: list[tuple[str, str, str]] = [
+        (
+            "sret_big_struct_refuted",
+            (
+                "struct Big { a: U32; b: U32; c: U32; d: U32; e: U32; }\n"
+                "fn mk_big(x: U32) -> Big {\n"
+                "    requires x > 0u32\n"
+                "    prove x > 0u32\n"
+                "    Big::{ a: x; b: x; c: x; d: x; e: x; }\n"
+                "}\n"
+                "pub fn bad_big_refuted(x: U32, y: U32, z: U32) -> U32 {\n"
+                "    let _ = x + y + z;\n"
+                "    prove mk_big(0u32).a >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_truncate_undecided_not_refuted",
+            pos_def + (
+                "pub fn old_trunc(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length >= 1u32\n"
+                "    let _ = a.truncate(0u32);\n"
+                "    if a.length == 0u32 {\n"
+                "        prove old(positive(a.length)) >= 0u32\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+        (
+            "nondom_branch_downgraded_to_undecided",
+            pos_def + (
+                "pub fn nondom_unconfirmed(x: U32, y: U32, z: U32) -> U32 {\n"
+                "    let _ = y + z;\n"
+                "    if x * x == 2u32 {\n"
+                "        prove positive(0u32) == 0u32\n"
+                "    }\n"
+                "    x\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+        (
+            "old_const_zero_refuted",
+            pos_def + (
+                "pub fn bad_old_const_zero_v() -> U32 {\n"
+                "    prove old(positive(0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_nested_const_zero_refuted",
+            pos_def + (
+                "pub fn bad_old_nested_zero_v() -> U32 {\n"
+                "    prove old(positive(positive(0u32))) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_mut_string_len_undecided_not_refuted",
+            pos_def + (
+                "pub fn bad_old_str_len_undec() -> U32 {\n"
+                "    var s: String = \"abc\";\n"
+                "    s = \"\";\n"
+                "    prove old(positive(s.len)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+        (
+            "old_mut_fixed_arr_undecided_not_refuted",
+            pos_def + (
+                "const A0: [U32; 1] = [0u32]\n"
+                "const A1: [U32; 1] = [1u32]\n"
+                "pub fn bad_old_arr_undec() -> U32 {\n"
+                "    var a = A1;\n"
+                "    a = A0;\n"
+                "    prove old(positive(a[0u32])) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+        (
+            "old_mut_same_ssa_sub_undecided_not_refuted",
+            pos_def + (
+                "pub fn bad_old_sub_undec(y: U32) -> U32 {\n"
+                "    var x: U32 = 1u32;\n"
+                "    x = y;\n"
+                "    prove old(positive(x - y)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+        (
+            "refuted_span_after_undecided_normal",
+            (
+                "fn f1(x: U32) -> U32 { requires x > 10u32; returns(v => v >= 0u32); x }\n"
+                "fn f2(y: U32) -> U32 { requires y > 0u32; returns(v => v >= 0u32); y }\n"
+                "pub fn bad_span_normal(x: U32) -> U32 {\n"
+                "    prove (f1(x) + f2(0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "in `requires y > 0u32` [REFUTED]: call requires",
+        ),
+        (
+            "refuted_span_after_undecided_old",
+            (
+                "fn f1(x: U32) -> U32 { requires x > 10u32; returns(v => v >= 0u32); x }\n"
+                "fn f2(y: U32) -> U32 { requires y > 0u32; returns(v => v >= 0u32); y }\n"
+                "pub fn bad_span_old(x: U32) -> U32 {\n"
+                "    prove old(f1(x) + f2(0u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "in `requires y > 0u32` [REFUTED]: call requires",
+        ),
+        (
+            "quant_inverted_arr_len_exists_refuted",
+            (
+                "pub fn bad_inv_exists(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length >= 5u32 && a.length <= 2u32\n"
+                "    prove exists(i: U32 in a.length..3u32, i < 3u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: prove",
+        ),
+        (
+            "old_lit_recv_zero_refuted",
+            (
+                "fn U32::pos(self: U32) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    self\n"
+                "}\n"
+                "pub fn bad_old_lit_recv_zero() -> U32 {\n"
+                "    prove old((0u32).pos()) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_generic_zero_refuted",
+            (
+                "fn gpos<T>(x: U32, t: T) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    x\n"
+                "}\n"
+                "pub fn bad_old_generic_zero() -> U32 {\n"
+                "    prove old(gpos(0u32, 7u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_generic_method_zero_refuted",
+            (
+                "fn U32::gpos_m<T>(self: U32, t: T) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    self\n"
+                "}\n"
+                "pub fn bad_old_generic_m_zero() -> U32 {\n"
+                "    prove old((0u32).gpos_m(7u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_branch_if_true_bad_refuted",
+            pos_def + (
+                "pub fn bad_old_if_true_v() -> U32 {\n"
+                "    prove old(if true { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_branch_if_false_else_bad_refuted",
+            pos_def + (
+                "pub fn bad_old_if_false_else_v() -> U32 {\n"
+                "    prove old(if false { 1u32 } else { positive(0u32) }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_branch_outer_var_inner_true_undecided",
+            pos_def + (
+                "pub fn bad_old_outer_var_inner_true(x: U32) -> U32 {\n"
+                "    prove old(if x > 0u32 { if true { positive(0u32) } else { 1u32 } } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+        (
+            "old_strview_empty_refuted",
+            (
+                "fn ns(s: StrView) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn bad_old_sv_empty(z: U32) -> U32 {\n"
+                "    prove old(ns(\"\")) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_strview_generic_empty_refuted",
+            (
+                "fn gns<T>(s: StrView, t: T) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn bad_old_sv_gen_empty(z: U32) -> U32 {\n"
+                "    prove old(gns(\"\", 1u32)) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_impl_bitnot_empty_refuted",
+            (
+                "enum SV { SV(StrView); }\n"
+                "#impl(bitnot)\n"
+                "fn SV::bitnot(a: SV) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32\n"
+                "    prove true\n"
+                "    a\n"
+                "}\n"
+                "pub fn bad_old_impl_bitnot_empty(z: U32) -> U32 {\n"
+                "    prove old(match ~SV::SV(\"\") { SV(s) => s }.len) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_scalar_match_u32_zero_refuted",
+            pos_def + (
+                "pub fn bad_old_scalar_match_zero(z: U32) -> U32 {\n"
+                "    prove old(positive(match 0u32 {\n"
+                "        0u32 => 0u32; 1u32 => 0u32; 2u32 => 1u32; 3u32 => 0u32;\n"
+                "        4u32 => 0u32; 5u32 => 0u32; _ => 0u32;\n"
+                "    })) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+            "[REFUTED]: call requires",
+        ),
+        (
+            "old_outer_nonold_branch_undecided",
+            pos_def + (
+                "pub fn bad_old_outer_nonold_br(x: U32) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    prove ((x > 0u32) && old(positive(0u32)) >= 0u32) || true\n"
+                "    x\n"
+                "}\n"
+            ),
+            "[UNDECIDED]: call requires",
+        ),
+    ]
+    for name, src, expected_verdict in verdict_cases:
+        p = reg_dir / f"neg_verdict_{name}.dew"
+        p.write_text(src, encoding="utf-8")
+        r = run([str(compiler), "--prove-only", "--prove-strict", str(p)], check=False)
+        if r.returncode != 4 or expected_verdict not in r.stderr:
+            raise RuntimeError(
+                f"B07 verdict case `{name}` must fail with rc=4 and {expected_verdict!r}, got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    # C99 and C+Dew interop regressions: OP_ADDR_FUNC in __CPROVER_assert, function/loop
+    # POB_ASSIGNS, __CPROVER_assert under --prove-c-ub alongside synthesized POB_PTR_BOUNDS /
+    # POB_NO_OVERFLOW, __CPROVER_old fail-closed checks + valid empty-range control,
+    # __CPROVER_is_fresh alias/rebrand/wasm32-widening/unresolved-expr negatives + valid
+    # distinct/constant positives, and zero-requires void __CPROVER_ensures cycle control.
+    p_dew_pos_c = reg_dir / "b07_dew_pos_helper.dew"
+    p_dew_pos_c.write_text(
+        "pub fn dew_pos(x: U32) -> U32 {\n"
+        "    requires x > 0u32\n"
+        "    returns(v => v > 0u32)\n"
+        "    x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    c_neg_cases: list[tuple[str, list[str], bool, str, str]] = [
+        (
+            "c_addr_func_in_assert",
+            ["--prove-only"],
+            False,
+            "call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t c_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "{ return x; }\n"
+                "static uint32_t caller(uint32_t y)\n"
+                "__CPROVER_requires(y <= 10u)\n"
+                "{\n"
+                "    __CPROVER_assert(((void *)c_pos == (void *)c_pos) || 1, \"fn ptr\");\n"
+                "    return y;\n"
+                "}\n"
+                "int main(void) { return (int)(c_pos(1u) + caller(1u)); }\n"
+            ),
+        ),
+        (
+            "c_fn_assigns_req_neg",
+            ["--prove-only"],
+            True,
+            "call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static uint32_t bad_assigns(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_w_ok(p, 16UL))\n"
+                "__CPROVER_assigns(__CPROVER_object_whole(p + (dew_pos(0u) & 0u)))\n"
+                "{\n"
+                "    p[0] = 1u;\n"
+                "    return 0u;\n"
+                "}\n"
+                "int main(void) { uint32_t a[4] = {0}; return (int)bad_assigns(a); }\n"
+            ),
+        ),
+        (
+            "c_loop_assigns_req_neg",
+            ["--prove-only"],
+            True,
+            "call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static uint32_t bad_loop_assigns(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_w_ok(p, 16UL))\n"
+                "{\n"
+                "    uint32_t i = 0u;\n"
+                "    while (i < 2u)\n"
+                "    __CPROVER_assigns(__CPROVER_object_whole(p + (dew_pos(0u) & 0u)))\n"
+                "    __CPROVER_loop_invariant(i <= 2u)\n"
+                "    __CPROVER_decreases(2u - i)\n"
+                "    {\n"
+                "        p[0] = i;\n"
+                "        i = i + 1u;\n"
+                "    }\n"
+                "    return 0u;\n"
+                "}\n"
+                "int main(void) { uint32_t a[4] = {0}; return (int)bad_loop_assigns(a); }\n"
+            ),
+        ),
+        (
+            # Exercises __CPROVER_assert (POB_PROVE) under --prove-c-ub alongside
+            # compiler-synthesized POB_PTR_BOUNDS (p[0]) and POB_NO_OVERFLOW (a + 1).
+            "c_ub_ptr_bounds_no_overflow_assert_neg",
+            ["--prove-only", "--prove-c-ub"],
+            True,
+            "call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef int int32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static int32_t bad_ub(const uint32_t *p, int32_t a)\n"
+                "__CPROVER_requires(p != (const uint32_t *)0 && __CPROVER_r_ok(p, 16UL))\n"
+                "__CPROVER_requires(a >= 0 && a <= 100)\n"
+                "{\n"
+                "    uint32_t v = p[0];\n"
+                "    int32_t s = a + 1;\n"
+                "    __CPROVER_assert(dew_pos(0u) >= 0u && v >= 0u && s >= 1, \"bad call\");\n"
+                "    return s;\n"
+                "}\n"
+                "int main(void) { uint32_t a[4] = {0}; return (int)bad_ub(a, 1); }\n"
+            ),
+        ),
+        (
+            "c_old_call_return_val_bypass",
+            ["--prove-only", "--prove-strict"],
+            True,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static uint32_t bad_c_old_call(void)\n"
+                "__CPROVER_ensures(__CPROVER_old(dew_pos(__CPROVER_return_value)) >= 0u)\n"
+                "{ return 5u; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = bad_c_old_call(); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_branch_return_val_bypass",
+            ["--prove-only", "--prove-strict"],
+            True,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static uint32_t bad_c_old_br(void)\n"
+                "__CPROVER_ensures(__CPROVER_old(__CPROVER_return_value == 0u ? dew_pos(0u) : 1u) >= 0u)\n"
+                "{ return 5u; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = bad_c_old_br(); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_addr_branch_return_val_bypass",
+            ["--prove-only", "--prove-strict"],
+            True,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static uint32_t bad_c_old_addr(void)\n"
+                "__CPROVER_ensures((__CPROVER_old(__CPROVER_return_value == 0u ? ((void *)dew_pos != (void *)0) : 1) >= 0) || 1)\n"
+                "{ return 5u; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = bad_c_old_addr(); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_alias_ptr_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_fresh2(uint32_t *p, uint32_t *q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh2(p, p) >= 0u, \"alias\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh2(uint32_t *p, uint32_t *q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_requires(q != (uint32_t *)0 && __CPROVER_is_fresh(q, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ return *p + *q; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_rebrand_uintptr_assert_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_u(p, (uintptr_t)p) >= 0u, \"rebrand\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_rebrand_uintptr_ensures_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(f_fresh_u(p, (uintptr_t)p) >= 0u)\n"
+                "{ return *p; }\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_wasm32_widen_ull_neg",
+            ["--target", "wasm32-wasi", "--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_fresh_ull(uint32_t *p, unsigned long long q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_ull(p, (unsigned long long)p) >= 0u, \"w32\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh_ull(uint32_t *p, unsigned long long q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_rebrand_10cast_chain_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_u(p, (uintptr_t)(void *)(long)(uintptr_t)(void *)(long)(uintptr_t)(void *)(long)(uintptr_t)p) >= 0u, \"10cast\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_ternary_id_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_u(p, 1 ? (uintptr_t)p : 0UL) >= 0u, \"tern\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_sub_zero_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_u(p, (uintptr_t)(p - 0)) >= 0u, \"sub0\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_old_uintptr_ensures_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(f_fresh_u(p, (uintptr_t)__CPROVER_old(p)) >= 0u)\n"
+                "{ return *p; }\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_const_zero_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[REFUTED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(void)\n"
+                "__CPROVER_ensures(__CPROVER_old(f_pos(0u)) >= 0u)\n"
+                "{ return 0u; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_param_sub_self_neg",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_zero(uint32_t x);\n"
+                "static uint32_t caller(uint32_t n)\n"
+                "__CPROVER_ensures(__CPROVER_old(f_zero(n - n)) == 0u)\n"
+                "{ return n; }\n"
+                "static uint32_t f_zero(uint32_t x)\n"
+                "__CPROVER_requires(x == 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(1u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_ternary_one_bad_refuted",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[REFUTED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(uint32_t n)\n"
+                "__CPROVER_ensures(__CPROVER_old(1 ? f_pos(0u) : 1u) >= 0u)\n"
+                "{ return n; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(1u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_ternary_var_undecided",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(uint32_t x)\n"
+                "__CPROVER_requires(x == 0u)\n"
+                "__CPROVER_ensures(__CPROVER_old(x ? f_pos(0u) : 1u) >= 0u)\n"
+                "{ return x; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(0u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_ternary_sub_self_undecided",
+            ["--prove-only", "--prove-strict"],
+            False,
+            "[UNDECIDED]: call requires",
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(uint32_t x)\n"
+                "__CPROVER_ensures(__CPROVER_old((x - x) ? f_pos(0u) : 1u) >= 0u)\n"
+                "{ return x; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(1u); (void)r; return 0; }\n"
+            ),
+        ),
+    ]
+    for name, cflags, with_dew, expected_msg, src in c_neg_cases:
+        p = reg_dir / f"neg_{name}.c"
+        p.write_text(src, encoding="utf-8")
+        inputs = [str(p_dew_pos_c), str(p)] if with_dew else [str(p)]
+        tflags = [] if "--target" in cflags else ["--target", "x86_64", "--os", "linux"]
+        r = run([str(compiler), *tflags, *cflags, *inputs], check=False)
+        if r.returncode != 4 or expected_msg not in r.stderr:
+            raise RuntimeError(
+                f"B07 C99 negative `{name}` must fail with rc=4 and {expected_msg!r}, got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    c_pos_cases: list[tuple[str, list[str], bool, str]] = [
+        (
+            "c_old_empty_param_pos",
+            ["--prove-only", "--prove-strict"],
+            True,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "uint32_t dew_pos(uint32_t x);\n"
+                "static uint32_t good_c_old(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(dew_pos(__CPROVER_old(x)) >= 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = good_c_old(1u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_distinct_ptrs_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_fresh2(uint32_t *p, uint32_t *q);\n"
+                "static uint32_t caller(uint32_t *p, uint32_t *q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_requires(q != (uint32_t *)0 && __CPROVER_is_fresh(q, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh2(p, q) >= 0u, \"distinct\");\n"
+                "    return *p + *q;\n"
+                "}\n"
+                "static uint32_t f_fresh2(uint32_t *p, uint32_t *q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_requires(q != (uint32_t *)0 && __CPROVER_is_fresh(q, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ return *p + *q; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t b[2] = {3u, 4u}; uint32_t r = caller(a, b); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_const_uintptr_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "typedef unsigned long uintptr_t;\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q);\n"
+                "static uint32_t caller(uint32_t *p)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_u(p, 4UL) >= 0u, \"const\");\n"
+                "    return *p;\n"
+                "}\n"
+                "static uint32_t f_fresh_u(uint32_t *p, uintptr_t q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t r = caller(a); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_fresh_wasm32_widen_distinct_pos",
+            ["--target", "wasm32-wasi", "--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_fresh_ull(uint32_t *p, unsigned long long q);\n"
+                "static uint32_t caller(uint32_t *p, uint32_t *q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 8UL))\n"
+                "__CPROVER_requires(q != (uint32_t *)0 && __CPROVER_is_fresh(q, 8UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{\n"
+                "    __CPROVER_assert(f_fresh_ull(p, (unsigned long long)q) >= 0u, \"w32ok\");\n"
+                "    return *p + *q;\n"
+                "}\n"
+                "static uint32_t f_fresh_ull(uint32_t *p, unsigned long long q)\n"
+                "__CPROVER_requires(p != (uint32_t *)0 && __CPROVER_is_fresh(p, 4UL))\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ (void)q; return *p; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t a[2] = {1u, 2u}; uint32_t b[2] = {3u, 4u}; uint32_t r = caller(a, b); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_sched_zero_req_void_ensures_cycle_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t fc(uint32_t x);\n"
+                "static void fb(uint32_t x);\n"
+                "static uint32_t fa(uint32_t x)\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 1u)\n"
+                "{\n"
+                "    if (x == 0u) { return 1u; }\n"
+                "    return fc(x - 1u);\n"
+                "}\n"
+                "static uint32_t fc(uint32_t x)\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 1u)\n"
+                "{\n"
+                "    fb(x);\n"
+                "    return 1u;\n"
+                "}\n"
+                "static void fb(uint32_t x)\n"
+                "__CPROVER_ensures(1)\n"
+                "{\n"
+                "    if (x > 0u) { uint32_t r = fa(x - 1u); (void)r; }\n"
+                "}\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = fa(1u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_const_one_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(void)\n"
+                "__CPROVER_ensures(__CPROVER_old(f_pos(1u)) >= 0u)\n"
+                "{ return 0u; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_variadic_zero_req_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t f_var(uint32_t x, ...);\n"
+                "static uint32_t caller(uint32_t n)\n"
+                "__CPROVER_ensures(f_pos(1u) >= 0u && __CPROVER_old(f_var(1u, 2u)) >= 0u)\n"
+                "{ return n; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "static uint32_t f_var(uint32_t x, ...)\n"
+                "__CPROVER_ensures(__CPROVER_return_value >= 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(1u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_ternary_zero_dead_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(uint32_t n)\n"
+                "__CPROVER_ensures(__CPROVER_old(0 ? f_pos(0u) : 1u) >= 0u)\n"
+                "{ return n; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(1u); (void)r; return 0; }\n"
+            ),
+        ),
+        (
+            "c_old_short_circuit_dead_pos",
+            ["--prove-only", "--prove-strict"],
+            False,
+            (
+                "typedef unsigned int uint32_t;\n"
+                "static uint32_t f_pos(uint32_t x);\n"
+                "static uint32_t caller(uint32_t n)\n"
+                "__CPROVER_ensures((__CPROVER_old(0 && (f_pos(0u) > 0u)) == 0 || 1) && (__CPROVER_old(1 || (f_pos(0u) > 0u)) != 0 || 1))\n"
+                "{ return n; }\n"
+                "static uint32_t f_pos(uint32_t x)\n"
+                "__CPROVER_requires(x > 0u)\n"
+                "__CPROVER_ensures(__CPROVER_return_value > 0u)\n"
+                "{ return x; }\n"
+                "int main(void)\n"
+                "__CPROVER_ensures(__CPROVER_return_value == 0)\n"
+                "{ uint32_t r = caller(1u); (void)r; return 0; }\n"
+            ),
+        ),
+    ]
+    for name, cflags, with_dew, src in c_pos_cases:
+        p = reg_dir / f"pos_{name}.c"
+        p.write_text(src, encoding="utf-8")
+        inputs = [str(p_dew_pos_c), str(p)] if with_dew else [str(p)]
+        tflags = [] if "--target" in cflags else ["--target", "x86_64", "--os", "linux"]
+        r = run([str(compiler), *tflags, *cflags, *inputs], check=False)
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"B07 C99 positive `{name}` must pass, got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    pos_cases: list[tuple[str, str]] = [
+        (
+            "fn_prove_one",
+            pos_def + "pub fn caller() -> U32 {\n    prove positive(1u32) == 1u32\n    1u32\n}\n",
+        ),
+        (
+            "proof_unit_one",
+            pos_def + 'proof "good_unit" {\n    prove positive(1u32) == 1u32\n}\n',
+        ),
+        (
+            "proof_block_let_bare_one",
+            pos_def + "pub fn caller() -> U32 {\n    proof {\n        let _ = positive(1u32);\n    }\n    prove true\n    1u32\n}\n",
+        ),
+        (
+            "bmc_sufficient_requires",
+            pos_def + "lemma bmc_ok(x: U32) {\n    requires x >= 1u32 && x <= 5u32\n    prove positive(x) == x\n    by bmc(10)\n}\n",
+        ),
+        (
+            "implication_guarded_ok",
+            pos_def + "lemma imp_ok(x: U32) {\n    requires x <= 5u32\n    prove (x > 0u32) ==> (positive(x) == x)\n    by bmc(10)\n}\n",
+        ),
+        (
+            "symbolic_spec_with_req",
+            spec_def + "lemma sym_ok(x: U32) {\n    requires x > 0u32 && x < 100u32\n    prove pos_spec(x) == x + 1u32\n}\n",
+        ),
+        (
+            "spec_body_call_with_req",
+            pos_def + "spec fn good_wrap(x: U32) -> U32 {\n    requires x > 0u32\n    positive(x)\n}\n",
+        ),
+        (
+            "requires_good_order",
+            pos_def + "pub fn good_req(x: U32) -> U32 {\n    requires x > 0u32 && positive(x) == x\n    prove true\n    x\n}\n",
+        ),
+        (
+            "calc_call_one",
+            pos_def + 'proof "good_calc" {\n    calc {\n        positive(1u32)\n        == 1u32\n    }\n}\n',
+        ),
+        (
+            "lemma_arg_call_one",
+            pos_def + (
+                "lemma use_val(v: U32) {\n"
+                "    prove v == v\n"
+                "}\n"
+                "pub fn good_lcall() -> U32 {\n"
+                "    proof { use_val(positive(1u32)) }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "nested_concrete_satisfies_outer_req",
+            bounded_def + 'proof "good_nested" {\n    prove bounded(bounded(5u32)) == 3u32\n}\n',
+        ),
+        (
+            "ghost_param_req_satisfied",
+            ghost_def + 'proof "good_ghost" {\n    prove ghost_req(5u32, 2u32) == 4u32\n}\n',
+        ),
+        (
+            "let_fwd_rec_fn_pos",
+            "pub fn caller() -> U32 {\n"
+            "    proof { let _ = rec_pos(1u32); }\n"
+            "    prove true\n"
+            "    1u32\n"
+            "}\n"
+            "pub recursive fn rec_pos(x: U32) -> U32 {\n"
+            "    requires x > 0u32\n"
+            "    returns(v => v > 0u32)\n"
+            "    decreases x\n"
+            "    x\n"
+            "}\n",
+        ),
+        (
+            "signed_less_u32_nonneg_pruned",
+            pos_def + (
+                "pub fn good_sless(a: U32) -> U32 {\n"
+                "    requires a <= 10u32\n"
+                "    prove signed_less(a, 0u32) ==> (positive(0u32) == 0u32)\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "u8_shr_1_valid",
+            req_zero_u8_def + "pub fn caller(x: U8) -> U32 {\n    requires x <= 1u8\n    prove req_zero_u8(x >> 1u8) == 0u8\n    1u32\n}\n",
+        ),
+        (
+            "skolem_lemma_call_pos",
+            pos_def + (
+                "lemma sink(v: U32) { prove v == v }\n"
+                "pub fn good_sk_lc() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 5u32..6u32, k == 5u32);\n"
+                "        sink(positive(w));\n"
+                "    }\n"
+                "    prove true\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "by_cases_skolem_pos",
+            pos_def + (
+                "pub fn good_sk_cases() -> U32 {\n"
+                "    proof {\n"
+                "        witness 5u32;\n"
+                "        obtain(w: U32, hw) = exists(k: U32 in 5u32..6u32, k == 5u32);\n"
+                "        prove true;\n"
+                "        by cases(positive(w) == 5u32);\n"
+                "    }\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "inv_arr_unmutated_pos",
+            arr_defs + (
+                "pub fn good_inv_arr(a: &Array<U32>, idx: U32) -> U32 {\n"
+                "    if idx < a.length {\n"
+                "        var k = 0u32;\n"
+                "        while k < 2u32 {\n"
+                "            invariant get_elem(a, idx) >= 0u32\n"
+                "            decreases 2u32 - k\n"
+                "            k = k + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "inv_loop_phi_inc_pos",
+            pos_def + (
+                "pub fn good_phi_inc() -> U32 {\n"
+                "    var k = 1u32;\n"
+                "    while k < 5u32 {\n"
+                "        invariant k >= 1u32 && k <= 5u32\n"
+                "        invariant positive(k) >= 0u32\n"
+                "        decreases 5u32 - k\n"
+                "        k = k + 1u32;\n"
+                "    }\n"
+                "    k\n"
+                "}\n"
+            ),
+        ),
+        (
+            "host_branch_guarded_nested",
+            bounded_def + (
+                "pub fn caller(x: U32) -> U32 {\n"
+                "    requires x >= 2u32 && x <= 5u32\n"
+                "    if x >= 3u32 {\n"
+                "        prove bounded(bounded(x)) == x - 2u32\n"
+                "    }\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "host_early_return_nested",
+            bounded_def + (
+                "pub fn caller(x: U32) -> U32 {\n"
+                "    requires x >= 2u32 && x <= 5u32\n"
+                "    if x < 3u32 { return 0u32; }\n"
+                "    prove bounded(bounded(x)) == x - 2u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "host_noninterval_guard_nested",
+            bounded_def + (
+                "pub fn caller(x: U32) -> U32 {\n"
+                "    requires x <= 5u32\n"
+                "    if x == 3u32 || x == 5u32 {\n"
+                "        prove bounded(bounded(x)) == x - 2u32\n"
+                "    }\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "fwd_returns_summary_small",
+            "pub fn caller(x: U32) -> U32 {\n"
+            "    requires x < 100000u32\n"
+            "    prove outer(inner(x)) >= 0u32\n"
+            "    x\n"
+            "}\n" + fwd_inner_outer,
+        ),
+        (
+            "fwd_returns_summary_parallel",
+            "pub fn caller(x: U32) -> U32 {\n"
+            "    requires x < 100000u32\n"
+            "    prove outer(inner(x)) >= 0u32\n"
+            "    x\n"
+            "}\n" + fwd_fillers + fwd_inner_outer,
+        ),
+        (
+            "fwd_returns_summary_lemma",
+            "lemma caller_lem(x: U32) {\n"
+            "    requires x < 100000u32\n"
+            "    prove outer(inner(x)) >= 0u32\n"
+            "}\n" + fwd_fillers + fwd_inner_outer,
+        ),
+        (
+            "short_circuit_false_and_rhs",
+            pos_def + "pub fn caller() -> U32 {\n    prove !(false && positive(0u32) == 0u32)\n    1u32\n}\n",
+        ),
+        (
+            "short_circuit_true_or_rhs",
+            pos_def + "pub fn caller() -> U32 {\n    prove true || positive(0u32) == 0u32\n    1u32\n}\n",
+        ),
+        (
+            "short_circuit_guard_or",
+            pos_def + "pub fn caller(x: U32) -> U32 {\n    prove x == 0u32 || positive(x) == x || true\n    x\n}\n",
+        ),
+        (
+            "match_arm_call_pos",
+            pos_def + (
+                "enum Choice { A; B; }\n"
+                "pub fn caller(c: Choice) -> U32 {\n"
+                "    prove (match c { Choice::A => positive(1u32); Choice::B => positive(2u32); }) >= 0u32\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "have_cond_call_one",
+            pos_def + "pub fn caller() -> U32 {\n    proof {\n        have h: positive(1u32) == 1u32;\n        prove true\n    }\n    1u32\n}\n",
+        ),
+        (
+            "generic_fn_call_one",
+            generic_def + "pub fn caller() -> U32 {\n    prove gpos(1u32, 7u32) >= 0u32\n    1u32\n}\n",
+        ),
+        (
+            "generic_spec_call_one",
+            generic_def + "pub fn caller() -> U32 {\n    prove gpos_spec(1u32, 7u32) >= 0u32\n    1u32\n}\n",
+        ),
+        (
+            "struct_method_call_one",
+            method_def + "pub fn caller() -> U32 {\n    prove (BoxU::{ v: 1u32; }).add_pos(2u32) == 3u32\n    1u32\n}\n",
+        ),
+        (
+            "forall_bounded_pos",
+            pos_def + 'proof "good_fa" {\n    prove forall(i: U32 in 1u32..5u32, positive(i) >= 0u32)\n}\n',
+        ),
+        (
+            "forall_guarded_pos",
+            pos_def + 'proof "good_fa_g" {\n    prove forall(i: U32 in 0u32..5u32, (i > 0u32) ==> (positive(i) >= 0u32))\n}\n',
+        ),
+        (
+            "math_int_call_pos",
+            math_def + 'proof "good_math" {\n    prove pos_math(MathInt::from(5i32)) == MathInt::from(5i32)\n}\n',
+        ),
+        (
+            "math_int_lit_pos",
+            "spec fn pos_math(n: MathInt) -> MathInt { requires n > 0; n }\n"
+            'proof "good_math_lit" {\n    prove pos_math(5) == 5\n}\n',
+        ),
+        (
+            "math_int_from_param_pos",
+            math_def + (
+                "lemma good_math_p(x: U32) {\n"
+                "    requires x > 0u32 && x < 100u32\n"
+                "    proof { let _ = pos_math(MathInt::from(x)); }\n"
+                "    prove true\n"
+                "}\n"
+            ),
+        ),
+        (
+            "returns_unreachable_site_pos",
+            pos_def + (
+                "pub fn good_unreach_ret(x: U32) -> U32 {\n"
+                "    requires x >= 1u32\n"
+                "    returns(v => positive(v) >= 0u32)\n"
+                "    if x == 0u32 { return 0u32; }\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "store_then_returns_and_prove_pos",
+            pos_def + (
+                "pub fn good_store_fwd(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length > 0u32\n"
+                "    returns(v => a[0u32] == 5u32)\n"
+                "    a[0u32] = 5u32;\n"
+                "    prove a[0u32] == 5u32\n"
+                "    prove positive(a[0u32]) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "pos_outside_old_len_pos",
+            pos_def + (
+                "pub fn good_old_len(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length >= 1u32\n"
+                "    a[0u32] = 5u32;\n"
+                "    prove positive(old(a.length)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "sret_pub_str_all_obs_pos",
+            (
+                "pub fn prefix_nonempty(s: String, n: U32) -> String {\n"
+                "    requires n > 0u32\n"
+                "    prove n > 0u32\n"
+                "    s\n"
+                "}\n"
+                "pub fn good_prefix_all(s: String, n: U32) -> U32 {\n"
+                "    requires n > 0u32 && prefix_nonempty(s, n).len >= 0u32\n"
+                "    returns(v => prefix_nonempty(s, v).len >= 0u32)\n"
+                "    var i = 0u32;\n"
+                "    while i < 2u32 {\n"
+                "        invariant i <= 2u32 && prefix_nonempty(s, n).len >= 0u32\n"
+                "        decreases 2u32 - i\n"
+                "        i = i + 1u32;\n"
+                "    }\n"
+                "    prove prefix_nonempty(s, n).len >= 0u32\n"
+                "    n\n"
+                "}\n"
+            ),
+        ),
+        (
+            "sret_big_struct_all_obs_pos",
+            (
+                "struct Big { a: U32; b: U32; c: U32; d: U32; e: U32; }\n"
+                "fn mk_big(x: U32) -> Big {\n"
+                "    requires x > 0u32\n"
+                "    prove x > 0u32\n"
+                "    Big::{ a: x; b: x; c: x; d: x; e: x; }\n"
+                "}\n"
+                "pub fn good_big_all(x: U32, y: U32, z: U32) -> U32 {\n"
+                "    requires x > 0u32 && mk_big(x).a >= 0u32\n"
+                "    returns(v => mk_big(v).a >= 0u32)\n"
+                "    let _ = y + z;\n"
+                "    var i = 0u32;\n"
+                "    while i < 2u32 {\n"
+                "        invariant i <= 2u32 && mk_big(x).a >= 0u32\n"
+                "        decreases 2u32 - i\n"
+                "        i = i + 1u32;\n"
+                "    }\n"
+                "    prove mk_big(x).a >= 0u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "sret_large_enum_pos",
+            (
+                "enum BigE { A(U64, U64, U64, U64); B; }\n"
+                "fn mk_bige(n: U32) -> BigE {\n"
+                "    requires n > 0u32\n"
+                "    prove n > 0u32\n"
+                "    BigE::B\n"
+                "}\n"
+                "pub fn good_bige(n: U32, y: U32, z: U32) -> U32 {\n"
+                "    requires n > 0u32\n"
+                "    let _ = y + z;\n"
+                "    prove (match mk_bige(n) { BigE::A(_, _, _, _) => 1u32; BigE::B => 2u32; }) >= 1u32\n"
+                "    n\n"
+                "}\n"
+            ),
+        ),
+        (
+            # Host-call check only: Array<U32>-returning calls inside proof expressions are rejected as impure.
+            "sret_arr_host_pos",
+            (
+                "fn mk_arr(n: U32) -> Array<U32> {\n"
+                "    requires n > 0u32\n"
+                "    prove n > 0u32\n"
+                "    let a: Array<U32> = [];\n"
+                "    a\n"
+                "}\n"
+                "pub fn good_arr_host(n: U32) -> U32 {\n"
+                "    requires n > 0u32\n"
+                "    let a = mk_arr(n);\n"
+                "    prove a.length >= 0u32\n"
+                "    n\n"
+                "}\n"
+            ),
+        ),
+        (
+            "unreach_bmc_prove_pos",
+            pos_def + (
+                "pub fn good_unreach_bmc(x: U32) -> U32 {\n"
+                "    requires x <= 5u32\n"
+                "    if x * x == 2u32 {\n"
+                "        prove positive(0u32) == 0u32\n"
+                "    }\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "unreach_witness_pos",
+            pos_def + (
+                "pub fn good_unreach_witness(x: U32) -> U32 {\n"
+                "    requires x >= 1u32\n"
+                "    if x == 0u32 {\n"
+                "        witness positive(0u32)\n"
+                "    }\n"
+                "    prove x >= 1u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "unreach_lemma_call_pos",
+            pos_def + (
+                "lemma sink_u(v: U32) { prove v == v }\n"
+                "pub fn good_unreach_lcall(x: U32) -> U32 {\n"
+                "    requires x >= 1u32\n"
+                "    if x == 0u32 {\n"
+                "        proof { sink_u(positive(0u32)); }\n"
+                "    }\n"
+                "    prove x >= 1u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "unreach_by_cases_pos",
+            pos_def + (
+                "pub fn good_unreach_cases(x: U32) -> U32 {\n"
+                "    requires x >= 1u32\n"
+                "    if x == 0u32 {\n"
+                "        proof {\n"
+                "            prove true;\n"
+                "            by cases(positive(0u32) == 0u32);\n"
+                "        }\n"
+                "    }\n"
+                "    prove x >= 1u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "unreach_loop_inv_pos",
+            pos_def + (
+                "pub fn good_unreach_inv(x: U32) -> U32 {\n"
+                "    requires x >= 1u32\n"
+                "    if x == 0u32 {\n"
+                "        var i = 0u32;\n"
+                "        while i < 3u32 {\n"
+                "            invariant i <= 3u32\n"
+                "            invariant positive(0u32) >= 0u32\n"
+                "            decreases 3u32 - i\n"
+                "            i = i + 1u32;\n"
+                "        }\n"
+                "    }\n"
+                "    prove x >= 1u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "ground_math_witness_and_lemma_pos",
+            (
+                "spec fn id_m(n: MathInt) -> MathInt { n }\n"
+                "spec fn pos_m(n: MathInt) -> MathInt { requires n > 0; n }\n"
+                "lemma sink_m(n: MathInt) { prove n == n }\n"
+                'proof "ground_math_witness_lemma" {\n'
+                "    proof { let _ = pos_m(id_m(5)); }\n"
+                "    proof { sink_m(pos_m(id_m(5))); }\n"
+                "    prove pos_m(id_m(5)) == 5\n"
+                "}\n"
+            ),
+        ),
+        (
+            "spec_fn_enum_agg_match_single_pos",
+            (
+                "struct Pair { a: U32; b: U32; }\n"
+                "enum E { X(Pair); Y; }\n"
+                "spec fn get_a(e: E) -> U32 {\n"
+                "    match e {\n"
+                "        E::X(p) => p.a;\n"
+                "        E::Y => 0u32;\n"
+                "    }\n"
+                "}\n"
+                "spec fn mk() -> U32 {\n"
+                "    get_a(E::X(Pair::{ a: 7u32; b: 9u32; }))\n"
+                "}\n"
+                "pub fn f() -> U32 {\n"
+                "    prove mk() == 7u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "spec_fn_enum_agg_match_or_pattern_pos",
+            (
+                "struct Pair { a: U32; b: U32; }\n"
+                "enum E2 { X(Pair); Y(Pair); Z; }\n"
+                "spec fn get_a2(e: E2) -> U32 {\n"
+                "    match e {\n"
+                "        E2::X(p), E2::Y(p) => p.a;\n"
+                "        E2::Z => 0u32;\n"
+                "    }\n"
+                "}\n"
+                "spec fn mk2() -> U32 {\n"
+                "    get_a2(E2::Y(Pair::{ a: 7u32; b: 9u32; }))\n"
+                "}\n"
+                "pub fn f2() -> U32 {\n"
+                "    prove mk2() == 7u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "sched_zero_req_scc_inversion_pos",
+            (
+                "recursive fn fa(x: U32) -> U32 {\n"
+                "    returns(v => v >= 1u32)\n"
+                "    decreases x\n"
+                "    if x == 0u32 { 1u32 } else { fb(x - 1u32) }\n"
+                "}\n"
+                "fn fb(x: U32) -> U32 {\n"
+                "    returns(v => v >= 1u32)\n"
+                "    prove fa(1u32) >= 0u32\n"
+                "    1u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "sched_zero_req_unit_cycle_pos",
+            (
+                "recursive fn f(x: U32) -> U32 {\n"
+                "    returns(v => v >= 1u32)\n"
+                "    decreases x\n"
+                "    proof { lem(); }\n"
+                "    1u32\n"
+                "}\n"
+                "lemma lem() {\n"
+                "    prove f(0u32) >= 0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "sched_zero_req_unit_returns_cycle_pos",
+            (
+                "recursive fn fa(x: U32) -> U32 {\n"
+                "    returns(v => v >= 1u32)\n"
+                "    if x == 0u32 { 1u32 } else { fc(x - 1u32) }\n"
+                "}\n"
+                "fn fc(x: U32) -> U32 {\n"
+                "    returns(v => v >= 1u32)\n"
+                "    fb(x);\n"
+                "    1u32\n"
+                "}\n"
+                "fn fb(x: U32) -> Unit {\n"
+                "    returns(_ => true)\n"
+                "    if x > 0u32 { let _ = fa(x - 1u32); }\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_empty_1_1_pos",
+            pos_def + (
+                "pub fn ok_quant_1_1() -> U32 {\n"
+                "    prove forall(i: U32 in 1u32..1u32, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_empty_2_1_pos",
+            pos_def + (
+                "pub fn ok_quant_2_1() -> U32 {\n"
+                "    prove forall(i: U32 in 2u32..1u32, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_exists_empty_1_1_pos",
+            pos_def + (
+                "pub fn ok_exists_1_1() -> U32 {\n"
+                "    prove !exists(i: U32 in 1u32..1u32, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_signed_empty_pos",
+            (
+                "fn pos_i32(x: I32) -> I32 {\n"
+                "    requires x > 0i32\n"
+                "    returns(v => v > 0i32)\n"
+                "    x\n"
+                "}\n"
+                "pub fn ok_quant_signed_empty() -> U32 {\n"
+                "    prove forall(i: I32 in -1i32..-2i32, pos_i32(i) >= 0i32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_sym_n_n_empty_pos",
+            pos_def + (
+                "pub fn ok_quant_n_n(n: U32) -> U32 {\n"
+                "    prove forall(i: U32 in n..n, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_sym_a_ge_b_empty_pos",
+            pos_def + (
+                "pub fn ok_quant_a_ge_b(a: U32, b: U32) -> U32 {\n"
+                "    requires a >= b\n"
+                "    prove forall(i: U32 in a..b, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_sym_iv_empty_pos",
+            pos_def + (
+                "pub fn ok_quant_iv_empty(a: U32, b: U32) -> U32 {\n"
+                "    requires a >= 5u32\n"
+                "    requires b <= 5u32\n"
+                "    prove forall(i: U32 in a..b, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_nonempty_1_2_pos",
+            pos_def + (
+                "pub fn ok_quant_1_2() -> U32 {\n"
+                "    prove forall(i: U32 in 1u32..2u32, positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_nested_inner_empty_pos",
+            pos_def + (
+                "pub fn ok_quant_nested_empty() -> U32 {\n"
+                "    prove forall(i: U32 in 1u32..2u32,\n"
+                "        forall(j: U32 in 3u32..3u32, positive(j) >= 0u32) && positive(i) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_const_one_pos",
+            pos_def + (
+                "pub fn ok_old_const_one() -> U32 {\n"
+                "    prove old(positive(1u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_const_arith_pos",
+            pos_def + (
+                "pub fn ok_old_const_arith() -> U32 {\n"
+                "    prove old(positive(1u32 + 2u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_nested_const_one_pos",
+            pos_def + (
+                "pub fn ok_old_nested_const_one() -> U32 {\n"
+                "    prove old(positive(positive(1u32))) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_const_with_unrelated_mut_pos",
+            pos_def + (
+                "pub fn ok_old_const_unrelated_mut() -> U32 {\n"
+                "    var x: U32 = 0u32;\n"
+                "    x = 1u32;\n"
+                "    prove old(positive(1u32)) >= 0u32\n"
+                "    x\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_empty_unused_binder_pos",
+            pos_def + (
+                "pub fn ok_quant_unused_binder() -> U32 {\n"
+                "    prove forall(_i: U32 in 1u32..1u32, positive(0u32) >= 0u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "quant_inverted_arr_len_not_exists_pos",
+            (
+                "pub fn ok_inv_not_exists(a: &Array<U32>) -> U32 {\n"
+                "    requires a.length >= 5u32 && a.length <= 2u32\n"
+                "    prove !exists(i: U32 in a.length..3u32, i < 3u32)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_forward_nested_const_pos",
+            pos_def + (
+                "pub fn ok_old_fwd_nested() -> U32 {\n"
+                "    prove old(positive(fwd_inner(1u32))) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+                "fn fwd_inner(k: U32) -> U32 {\n"
+                "    requires k > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    k\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_mixed_args_first_pos",
+            (
+                "fn first_pos(a: U32, b: U32) -> U32 {\n"
+                "    requires a > 0u32\n"
+                "    returns(v => v >= 0u32)\n"
+                "    a + (b - b)\n"
+                "}\n"
+                "pub fn ok_old_mixed_first(x: U32) -> U32 {\n"
+                "    prove old(first_pos(1u32, x)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_lit_recv_method_pos",
+            (
+                "fn U32::pos(self: U32) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    self\n"
+                "}\n"
+                "pub fn ok_old_lit_recv() -> U32 {\n"
+                "    prove old((1u32).pos()) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_chained_lit_recv_pos",
+            (
+                "fn U32::pos(self: U32) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    self\n"
+                "}\n"
+                "pub fn ok_old_chained_lit_recv() -> U32 {\n"
+                "    prove old((1u32).pos().pos()) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_generic_call_args_pos",
+            (
+                "fn gpos<T>(x: U32, t: T) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    x\n"
+                "}\n"
+                "pub fn ok_old_gpos() -> U32 {\n"
+                "    prove old(gpos(1u32, 7u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_generic_mixed_const_var_pos",
+            (
+                "fn gpos<T>(x: U32, t: T) -> U32 {\n"
+                "    requires x > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    x\n"
+                "}\n"
+                "pub fn ok_old_gpos_mixed(x: U32) -> U32 {\n"
+                "    prove old(gpos(1u32, x)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_generic_method_lit_recv_pos",
+            (
+                "fn U32::gpos_m<T>(self: U32, t: T) -> U32 {\n"
+                "    requires self > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    self\n"
+                "}\n"
+                "pub fn ok_old_gpos_m() -> U32 {\n"
+                "    prove old((1u32).gpos_m(7u32)) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_if_false_dead_pos",
+            pos_def + (
+                "pub fn ok_old_if_false() -> U32 {\n"
+                "    prove old(if false { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_if_1_eq_2_dead_pos",
+            pos_def + (
+                "pub fn ok_old_if_1_eq_2() -> U32 {\n"
+                "    prove old(if 1u32 == 2u32 { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_if_true_else_dead_pos",
+            pos_def + (
+                "pub fn ok_old_if_true_else_dead() -> U32 {\n"
+                "    prove old(if true { 1u32 } else { positive(0u32) }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_nested_const_if_pos",
+            pos_def + (
+                "pub fn ok_old_nested_const_if() -> U32 {\n"
+                "    prove old(if true { if false { positive(0u32) } else { 1u32 } } else { positive(0u32) }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_short_circuit_dead_pos",
+            pos_def + (
+                "pub fn ok_old_short_circuit() -> U32 {\n"
+                "    prove (old(false && positive(0u32) > 0u32) || true) && (old(true || positive(0u32) > 0u32) || true)\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_const_match_dead_pos",
+            pos_def + (
+                "enum E { A; B; }\n"
+                "pub fn ok_old_const_match() -> U32 {\n"
+                "    prove old(match E::A { E::B => positive(0u32); E::A => 1u32; }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_strview_direct_pos",
+            (
+                "fn ns(s: StrView) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn ok_old_sv_direct(z: U32) -> U32 {\n"
+                "    prove old(ns(\"abc\")) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_strview_method_pos",
+            (
+                "fn ns(s: StrView) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn ok_old_sv_method(z: U32) -> U32 {\n"
+                "    prove old(\"abc\".ns()) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_strview_generic_pos",
+            (
+                "fn gns<T>(s: StrView, t: T) -> U32 {\n"
+                "    requires s.len > 0u32\n"
+                "    returns(v => v > 0u32)\n"
+                "    let _ = t;\n"
+                "    s.len\n"
+                "}\n"
+                "pub fn ok_old_sv_generic(z: U32) -> U32 {\n"
+                "    prove old(gns(\"abc\", 1u32)) >= 0u32 && old(\"abc\".gns(1u32)) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_impl_ops_326_pos",
+            (
+                "enum SV { SV(StrView); }\n"
+                "#impl(bitnot)\n"
+                "fn SV::bitnot(a: SV) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32\n"
+                "    prove true\n"
+                "    a\n"
+                "}\n"
+                "#impl(neg)\n"
+                "fn SV::neg(a: SV) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32\n"
+                "    prove true\n"
+                "    a\n"
+                "}\n"
+                "#impl(add)\n"
+                "fn SV::add(a: SV, b: SV) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32 && match b { SV(s) => s }.len > 0u32\n"
+                "    prove true\n"
+                "    let _ = b;\n"
+                "    a\n"
+                "}\n"
+                "#impl(xor)\n"
+                "fn SV::xor(a: SV, b: SV) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32 && match b { SV(s) => s }.len > 0u32\n"
+                "    prove true\n"
+                "    let _ = b;\n"
+                "    a\n"
+                "}\n"
+                "#impl(shl)\n"
+                "fn SV::shl(a: SV, n: U32) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32 && n > 0u32 && n < 16u32\n"
+                "    prove true\n"
+                "    let _ = n;\n"
+                "    a\n"
+                "}\n"
+                "#impl(shr)\n"
+                "fn SV::shr(a: SV, n: U32) -> SV {\n"
+                "    requires match a { SV(s) => s }.len > 0u32 && n > 0u32 && n < 16u32\n"
+                "    prove true\n"
+                "    let _ = n;\n"
+                "    a\n"
+                "}\n"
+                "#impl(eq)\n"
+                "fn SV::eq(a: SV, b: SV) -> Bool {\n"
+                "    requires match a { SV(s) => s }.len > 0u32 && match b { SV(s) => s }.len > 0u32\n"
+                "    prove true\n"
+                "    match a { SV(s) => s }.len == match b { SV(s) => s }.len\n"
+                "}\n"
+                "struct Box1 { v: U32; }\n"
+                "#impl(shl)\n"
+                "fn Box1::shl(a: Box1, n: U32) -> Box1 {\n"
+                "    requires n > 0u32 && n < 16u32\n"
+                "    prove true\n"
+                "    let _ = n;\n"
+                "    a\n"
+                "}\n"
+                "pub fn ok_old_impl_ops(z: U32) -> U32 {\n"
+                "    prove old(match ~SV::SV(\"abc\") { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match -SV::SV(\"abc\") { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match (SV::SV(\"abc\") + SV::SV(\"d\")) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match (SV::SV(\"abc\") ^ SV::SV(\"d\")) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match (SV::SV(\"abc\") << 1u32) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match (SV::SV(\"abc\") >> 1u32) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(SV::SV(\"abc\") == SV::SV(\"d\")) || true\n"
+                "    prove old(match BitNot::bitnot(SV::SV(\"abc\")) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match Xor::xor(SV::SV(\"abc\"), SV::SV(\"d\")) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old(match Shl::shl(SV::SV(\"abc\"), 1u32) { SV(s) => s }.len) >= 0u32\n"
+                "    prove old((Box1::{ v: 1u32 } << 2u32).v) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_scalar_match_u32_pos",
+            pos_def + (
+                "pub fn ok_old_scalar_match_u32(z: U32) -> U32 {\n"
+                "    prove old(positive(match 2u32 {\n"
+                "        0u32 => 0u32; 1u32 => 0u32; 2u32 => 1u32; 3u32 => 0u32;\n"
+                "        4u32 => 0u32; 5u32 => 0u32; _ => 0u32;\n"
+                "    })) >= 0u32\n"
+                "    prove old(if 0u32 == match 2u32 {\n"
+                "        0u32 => 0u32; 1u32 => 0u32; 2u32 => 1u32; 3u32 => 0u32;\n"
+                "        4u32 => 0u32; 5u32 => 0u32; _ => 0u32;\n"
+                "    } { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_implies_dead_pos",
+            pos_def + (
+                "pub fn ok_old_implies_dead(z: U32) -> U32 {\n"
+                "    prove old(false ==> (positive(0u32) > 0u32)) || true\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_if_is_guard_dead_pos",
+            pos_def + (
+                "enum E { A; B; }\n"
+                "pub fn ok_old_if_is_guard_dead(e: E) -> U32 {\n"
+                "    prove old(if e is E::A && false { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_branch_match_guard_dead_pos",
+            pos_def + (
+                "enum E { A; B; }\n"
+                "pub fn ok_old_match_guard_dead(e: E) -> U32 {\n"
+                "    prove old(match e { E::A if false => positive(0u32); _ => 1u32; }) >= 0u32\n"
+                "    0u32\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_phi_consumed_in_old_pos",
+            pos_def + (
+                "pub fn ok_old_phi_consumed(z: U32) -> U32 {\n"
+                "    prove old(positive(if true { 1u32 } else { 2u32 })) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_math_cmp_dead_pos",
+            pos_def + (
+                "pub fn ok_old_math_cmp_dead(z: U32) -> U32 {\n"
+                "    prove old(if MathInt::from(1i32) < MathInt::from(0i32) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+        (
+            "old_select_dag15_linear_pos",
+            pos_def + (
+                "fn mkb(b: Bool) -> Bool { returns(r => r == b); b }\n"
+                "fn sel_b(c: Bool, a: Bool, b: Bool) -> Bool {\n"
+                "    guard false return false;\n"
+                "    prove true\n"
+                "    if c { a } else { b }\n"
+                "}\n"
+                "fn dag_b(c: Bool, t0: Bool, u0: Bool) -> Bool {\n"
+                "    guard false return false;\n"
+                "    prove true\n"
+                "    let t1 = sel_b(c, t0, u0); let u1 = sel_b(c, u0, t0);\n"
+                "    let t2 = sel_b(t1, t1, u1); let u2 = sel_b(u1, t1, u1);\n"
+                "    let t3 = sel_b(t2, t2, u2); let u3 = sel_b(u2, t2, u2);\n"
+                "    let t4 = sel_b(t3, t3, u3); let u4 = sel_b(u3, t3, u3);\n"
+                "    let t5 = sel_b(t4, t4, u4); let u5 = sel_b(u4, t4, u4);\n"
+                "    let t6 = sel_b(t5, t5, u5); let u6 = sel_b(u5, t5, u5);\n"
+                "    let t7 = sel_b(t6, t6, u6); let u7 = sel_b(u6, t6, u6);\n"
+                "    let t8 = sel_b(t7, t7, u7); let u8 = sel_b(u7, t7, u7);\n"
+                "    let t9 = sel_b(t8, t8, u8); let u9 = sel_b(u8, t8, u8);\n"
+                "    let t10 = sel_b(t9, t9, u9); let u10 = sel_b(u9, t9, u9);\n"
+                "    let t11 = sel_b(t10, t10, u10); let u11 = sel_b(u10, t10, u10);\n"
+                "    let t12 = sel_b(t11, t11, u11); let u12 = sel_b(u11, t11, u11);\n"
+                "    let t13 = sel_b(t12, t12, u12); let u13 = sel_b(u12, t12, u12);\n"
+                "    let t14 = sel_b(t13, t13, u13); let u14 = sel_b(u13, t13, u13);\n"
+                "    sel_b(t14, t14, u14)\n"
+                "}\n"
+                "pub fn ok_old_select_dag15(z: U32) -> U32 {\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    prove old(if dag_b(mkb(true), false, false) { positive(0u32) } else { 1u32 }) >= 0u32\n"
+                "    z\n"
+                "}\n"
+            ),
+        ),
+    ]
+
+    for name, src in pos_cases:
+        p = reg_dir / f"pos_{name}.dew"
+        p.write_text(src, encoding="utf-8")
+        t_pos0 = time.monotonic()
+        r = run([str(compiler), "--prove-only", "--prove-strict", str(p)], check=False)
+        t_pos_s = time.monotonic() - t_pos0
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"B07 positive `{name}` must pass --prove-strict, got rc={r.returncode}:\n{r.stderr}"
+            )
+        if name == "old_select_dag15_linear_pos" and t_pos_s > 0.5:
+            raise RuntimeError(
+                f"B07 positive `{name}` exceeded linear time budget: {t_pos_s:.3f}s > 0.500s"
+            )
+
+    non_strict_pos_cases: list[tuple[str, str]] = [
+        (
+            "sched_zero_req_assume_taint_pos",
+            (
+                "fn dirty() -> U32 {\n"
+                "    returns(v => v >= 1u32)\n"
+                "    assume true\n"
+                "    1u32\n"
+                "}\n"
+                "lemma clean_lem() {\n"
+                "    prove dirty() >= 0u32\n"
+                "}\n"
+                "recursive lemma rec_lem(n: U32) {\n"
+                "    decreases n\n"
+                "    if n > 0u32 {\n"
+                "        proof { clean_lem(); }\n"
+                "        proof { rec_lem(n - 1u32); }\n"
+                "    }\n"
+                "    prove true\n"
+                "}\n"
+            ),
+        ),
+    ]
+    for name, src in non_strict_pos_cases:
+        p = reg_dir / f"pos_nonstrict_{name}.dew"
+        p.write_text(src, encoding="utf-8")
+        r = run([str(compiler), "--prove-only", str(p)], check=False)
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"B07 non-strict positive `{name}` must pass --prove-only, got rc={r.returncode}:\n{r.stderr}"
+            )
+
+    print(
+        f"  [ok] B07 proof-expression call precondition regressions passed "
+        f"({len(neg_cases)} fail-closed negatives + 1 x86_64 dead-prune + {len(verdict_cases)} exact-verdict + "
+        f"{len(c_neg_cases)} C99 neg / {len(c_pos_cases)} C99 pos + dew prove CLI + "
+        f"{len(pos_cases)} strict / {len(non_strict_pos_cases)} non-strict valid positives)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/dewdrop-dew"))
@@ -17874,6 +21758,7 @@ def main() -> int:
                 ("window_sub_bound", lambda d: check_window_sub_bound_regressions(compiler, d)),
                 ("dewos2_inliner_const_prover", lambda d: check_dewos2_inliner_const_prover_regressions(compiler, d)),
                 ("dewos3_crypto_spectre_cpu", lambda d: check_dewos3_crypto_spectre_cpu_regressions(compiler, dew_cli, d)),
+                ("b07_prove_call_requires", lambda d: check_b07_prove_call_requires_regressions(compiler, dew_cli, d)),
                 ("cli_tools_prove", lambda _d: check_cli_tools_prove(compiler)),
                 ("runtime_prove", lambda d: check_runtime_prove(compiler, d)),
                 ("stdlib_prove", lambda d: check_stdlib_prove(compiler, d)),
