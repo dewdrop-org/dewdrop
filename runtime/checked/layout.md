@@ -45,13 +45,20 @@ or `-Dprofile=compact|large`, `arena_slots` begins at `512 + 32*S`, the
 `align64(512 + 32*S + 8192)`, the small inline tier (`max(0, S - 64) × 128 B`)
 follows immediately, and the 256 arena buffers (`262144 B`) finish the context.
 Reference identities pack `(generation << 8) | handle` (24+8 bits) for `S <= 256`
-and `(generation << 12) | handle` (20+12 bits) for `257 <= S <= 4096`. Linux
-places per-class reusable scratch slab caches directly after that context. Standard Linux executables use a 16 KiB minimum slab and an 8-class packed warm slab cache (16 KiB through 2 MiB, packed slot bases `(0, 16, 21, 28, 32, 34, 36, 37)` with per-class retention caps `(16, 5, 7, 4, 2, 2, 1, 1)` and U8 counts at offset `+304`, fitting in 320 bytes). Linux
-compiler hosts (`compiler_host == "on"`) use a 16 KiB minimum slab, 1.25×
+and `(generation << 12) | handle` (20+12 bits) for `257 <= S <= 4096`. Linux and
+macOS place per-class reusable scratch slab caches directly after that context.
+Standard Linux and macOS executables (`compiler_host != "on"`) use a 16 KiB
+minimum slab and an 8-class packed warm slab cache (16 KiB through 2 MiB, packed
+slot bases `(0, 16, 21, 28, 32, 34, 36, 37)` with per-class retention caps
+`(16, 5, 7, 4, 2, 2, 1, 1)` and U8 counts at offset `+304`, fitting in 320 bytes).
+Linux compiler hosts (`compiler_host == "on"`) use a 16 KiB minimum slab, 1.25×
 growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (16 KiB
 through 256 KiB, packed slot bases `(0, 24, 32, 38, 42)`, counts at offset `+352`,
 and proof-JIT page metadata at `+372`/`+376`) with per-class retention caps of
-`(24, 8, 6, 4, 2)` on both the owner and worker threads. Wasm
+`(24, 8, 6, 4, 2)` on both the owner and worker threads. macOS compiler hosts
+(`compiler_host == "on"`) use a compact 4-class warm slab cache (16 KiB through
+128 KiB, packed slot bases `(0, 16, 20, 22)` with caps `(16, 4, 2, 1)` and U32
+counts at offset `+256`, fitting in 320 bytes). Wasm
 addresses stored in this layout refer to the runtime memory. Application roots
 use the linked root dispatch.
 
