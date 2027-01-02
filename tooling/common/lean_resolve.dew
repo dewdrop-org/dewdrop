@@ -1,8 +1,8 @@
 // Pure-Dew `.lean` multi-file `import Foo.Bar` resolver with iterative DFS
 // topological sort and 3-color cycle detection.
 //
-// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/fs.dew,
-//           stdlib/files.dew, stdlib/path.dew.
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/crypto.dew,
+//           stdlib/fs.dew, stdlib/files.dew, stdlib/path.dew.
 
 const LEAN_RESOLVE_OK: I32 = 0i32
 const LEAN_RESOLVE_ERR_MISSING: I32 = 1i32
@@ -49,6 +49,13 @@ local fn lr_is_ident_cont(b: U8) -> Bool {
     returns(r => !r || b >= b'\'')
     (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
         (b >= b'0' && b <= b'9') || b == b'_' || b == b'\'' || b >= 128u8
+}
+
+// Lean identifier continuation bytes for keyword/declaration scanning (includes `?` and `!`,
+// kept distinct from `lr_is_ident_cont` so `lean_scan_file_imports` stays in parity with `li_is_ident_cont`).
+local fn lr_is_lean_ident_cont(b: U8) -> Bool {
+    returns(r => !r || b >= b'!')
+    lr_is_ident_cont(b) || b == b'?' || b == b'!'
 }
 
 local fn lr_append_str(dst: &Array<U8>, s: String) -> Unit {
@@ -672,6 +679,17 @@ local fn lr_graph_intern(g: &LeanResolveGraph, raw_path: &Array<U8>) -> U32 {
     count
 }
 
+local fn lr_is_path_sep(b: U8) -> Bool {
+    returns(ok => !ok || b == b'/' || b == b'\\')
+    b == b'/' || b == b'\\'
+}
+
+#feature(os != "windows")
+local fn lr_is_ascii_alpha(b: U8) -> Bool {
+    returns(ok => !ok || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z'))
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
+}
+
 local fn lr_path_is_under_stdlib_lean(path: &Array<U8>) -> Bool {
     let n = path.length;
     if n < 12u32 { return false; }
@@ -680,8 +698,11 @@ local fn lr_path_is_under_stdlib_lean(path: &Array<U8>) -> Bool {
     while i < lim {
         invariant i <= lim
         decreases lim - i
-        if lr_slice_eq_str(path, i, 12u32, "stdlib/lean/") ||
-            lr_slice_eq_str(path, i, 12u32, "stdlib\\lean\\") {
+        if (i == 0u32 || lr_is_path_sep(path[i - 1u32])) &&
+            lr_slice_eq_str(path, i, 6u32, "stdlib") &&
+            lr_is_path_sep(path[i + 6u32]) &&
+            lr_slice_eq_str(path, i + 7u32, 4u32, "lean") &&
+            lr_is_path_sep(path[i + 11u32]) {
             return true;
         }
         i = i + 1u32;
@@ -1322,18 +1343,42 @@ local fn lr_parse_lake_manifest_paths(lake_root: &Array<U8>, manifest: &Array<U8
     }
 }
 
-// Parse `LEAN_PATH` environment variable (colon-separated paths) into NUL-separated `out_paths`.
+#feature(os == "windows")
+local fn lr_is_lean_path_sep(lp: &Array<U8>, p: U32, e: U32) -> Bool {
+    let _ = p;
+    let n = lp.length;
+    if e >= n { return true; }
+    prove e < n
+    lp[e] == b';'
+}
+
+#feature(os != "windows")
+local fn lr_is_lean_path_sep(lp: &Array<U8>, p: U32, e: U32) -> Bool {
+    let n = lp.length;
+    if e >= n { return true; }
+    prove e < n
+    let b = lp[e];
+    if b == b';' { return true; }
+    if b != b':' { return false; }
+    // Preserve Windows drive prefixes (`C:\...`) while splitting POSIX `a:/abs`.
+    let is_win_drive = e == p + 1u32 && p < n && lr_is_ascii_alpha(lp[p]) &&
+        e + 1u32 < n && lp[e + 1u32] == b'\\';
+    !is_win_drive
+}
+
+// Parse `LEAN_PATH` environment variable (platform path-list separated) into NUL-separated `out_paths`.
 local fn lr_append_lean_path_env(out_paths: &Array<U8>) -> Unit {
     let lp: Array<U8> = [];
     if !env_get("LEAN_PATH", &lp) || lp.length == 0u32 { return; }
     let n = lp.length;
     let seg: Array<U8> = [];
+    let norm: Array<U8> = [];
     var p = 0u32;
     while p < n {
         invariant p <= n
         decreases n - p
         var e = p;
-        while e < n && lp[e] != b':' && lp[e] != b';' {
+        while e < n && !lr_is_lean_path_sep(&lp, p, e) {
             invariant e <= n
             decreases n - e
             e = e + 1u32;
@@ -1341,7 +1386,7 @@ local fn lr_append_lean_path_env(out_paths: &Array<U8>) -> Unit {
         if e > p {
             bytes_buf_clear(&seg);
             lr_append_slice(&seg, &lp, p, e - p);
-            let norm: Array<U8> = [];
+            bytes_buf_clear(&norm);
             let _ = Path::normalize(&seg, &norm);
             lr_append_nul_unique(out_paths, &norm);
         }
@@ -1409,28 +1454,51 @@ pub fn lean_discover_lake_paths(entry_file: &Array<U8>, out_paths: &Array<U8>) -
 }
 
 // ============================================================================
-// Compact Binary `.dewolean` v3 Proof-Stripped Verified-Module Cache
+// Compact Binary `.dewolean` v4 Proof-Stripped Module Cache (Unkeyed SHA-256)
 // ============================================================================
-// 64-byte little-endian binary header + optional `payload_len`-byte proof-stripped interface:
-//   [0..4]   magic "DWLN"
-//   [4..8]   version = 3
-//   [8..12]  verified status/flags (bit 0 = verified, bit 1 = prove-strict, bit 2 = multi-file, bit 3 = has iface payload)
-//   [12..16] module file count
-//   [16..24] 64-bit FNV-1a graph/module content hash (`key_hash`)
-//   [24..32] 64-bit secondary export-table digest
-//   [32..36] top-level declaration count across graph/module
-//   [36..40] total source byte count across graph/module
-//   [40..44] integrity checksum (`lo ^ hi ^ decl_cnt ^ file_cnt ^ payload_len ^ payload_crc ^ 0xA55A_5AA5`)
-//   [44..48] record byte length (`64 + payload_len`)
-//   [48..52] `payload_len` (bytes of proof-stripped Lean interface following header)
-//   [52..56] `payload_crc` (FNV-1a 32-bit digest over payload bytes, `0` if empty)
-//   [56..60] `stripped_thm_cnt` (number of theorem/lemma proof bodies stripped)
-//   [60..64] `ax_mask` (5-bit verified axiom mask, `0` under `--prove-strict`)
+// Integrity-checked with unkeyed SHA-256 (NOT authentication against an
+// adversary who can write to `.lake/` or `DEW_LEAN_CACHE_DIR`); `--prove-strict`
+// always verifies directly from source without reading `.dewolean` caches.
+//
+// 192-byte little-endian binary header + optional `payload_len`-byte proof-stripped interface:
+//   [0..4]     magic "DWLN"
+//   [4..8]     version = 4 (legacy v1/v2/v3 rejected cleanly and rebuilt from source)
+//   [8..12]    verified status/flags:
+//                bit 0 = verified
+//                bit 1 = prove-strict (set only when verified with `--prove-strict` from source)
+//                bit 2 = multi-file (iff `file_cnt > 1`)
+//                bit 3 = has_iface payload
+//                bit 4 = has_kcore_thms (iff `kcore_thm_cnt > 0`; kept unstripped)
+//   [12..16]   module file count (`file_cnt`)
+//   [16..24]   64-bit truncated key digest (`key_hash64`, non-zero, matches `<16hex>.dewolean`)
+//   [24..28]   top-level declaration count across graph/module
+//   [28..32]   total source byte count across graph/module
+//   [32..36]   record byte length (`192 + payload_len`)
+//   [36..40]   `payload_len` (bytes of proof-stripped Lean interface following header)
+//   [40..44]   `stripped_cic_cnt` (number of CIC-verified theorem/lemma proof bodies stripped)
+//   [44..48]   `kcore_thm_cnt` (number of K_CORE-only theorems kept unstripped)
+//   [48..52]   `ax_mask` (5-bit kernel-computed union of theorem axiom footprints)
+//   [52..64]   reserved (12 zero bytes)
+//   [64..96]   `key_sha256` (32-byte length-prefixed SHA-256 cache key)
+//   [96..128]  `src_sha256` (32-byte SHA-256 of raw module source or `DWV4-GSRC` graph digest)
+//   [128..160] `payload_sha256` (32-byte SHA-256 over payload bytes `[192..192+payload_len)`)
+//   [160..192] `header_sha256` (32-byte SHA-256 over header bytes `[0..160)`)
 
-local const DEWOLEAN_VERSION: U32 = 3u32
-local const DEWOLEAN_HEADER_BYTES: U32 = 64u32
+local const DEWOLEAN_VERSION: U32 = 4u32
+local const DEWOLEAN_HEADER_BYTES: U32 = 192u32
 local const DEWOLEAN_FLAG_HAS_IFACE: U32 = 8u32
-local const DEWOLEAN_MAX_FILE_BYTES: U32 = 16777280u32
+local const DEWOLEAN_FLAG_HAS_KCORE: U32 = 16u32
+local const DEWOLEAN_MAX_FILE_BYTES: U32 = 16777408u32
+local const DEWOLEAN_PROV_STRIDE: U32 = 6u32
+
+const DEWOLEAN_WRITE_ERR: U32 = 0u32
+const DEWOLEAN_WRITE_OK_UNSTRIPPED: U32 = 1u32
+const DEWOLEAN_WRITE_SKIPPED: U32 = 2u32
+const DEWOLEAN_WRITE_OK_STRIPPED: U32 = 3u32
+
+const DEWOLEAN_PROV_ERR: U32 = 0u32
+const DEWOLEAN_PROV_OK: U32 = 1u32
+const DEWOLEAN_PROV_TRUNCATED: U32 = 2u32
 
 local fn lr_is_kw_at(src: &Array<U8>, pos: U32, kw: String) -> Bool {
     if kw == null { return false; }
@@ -1439,7 +1507,7 @@ local fn lr_is_kw_at(src: &Array<U8>, pos: U32, kw: String) -> Bool {
     if klen == 0u32 || pos > n || n - pos < klen { return false; }
     prove pos + klen <= n
     if !lr_slice_eq_str(src, pos, klen, kw) { return false; }
-    pos + klen >= n || !lr_is_ident_cont(src[pos + klen])
+    pos + klen >= n || !lr_is_lean_ident_cont(src[pos + klen])
 }
 
 local fn lr_skip_string_lit(src: &Array<U8>, start: U32) -> U32 {
@@ -1464,7 +1532,7 @@ local fn lr_skip_char_lit(src: &Array<U8>, start: U32) -> U32 {
     let n = src.length;
     if start >= n || src[start] != b'\'' { return start; }
     // Identifier prime like `x'` is NOT a char literal
-    if start > 0u32 && lr_is_ident_cont(src[start - 1u32]) { return start + 1u32; }
+    if start > 0u32 && lr_is_lean_ident_cont(src[start - 1u32]) { return start + 1u32; }
     var p = start + 1u32;
     var lim = 0u32;
     while p < n && lim < 16u32 {
@@ -1483,489 +1551,521 @@ local fn lr_skip_char_lit(src: &Array<U8>, start: U32) -> U32 {
     start + 1u32
 }
 
-// Advance past any leading `/- ... -/` block comments and horizontal whitespace on a line.
-local fn lr_skip_leading_block_comments(src: &Array<U8>, pos: U32) -> U32 {
+// Skip a UTF-8 guillemet-quoted Lean identifier (`U+00AB` `0xC2 0xAB` .. `U+00BB` `0xC2 0xBB`).
+// Returns the byte offset just past `»`, or `LEAN_INVALID_NODE` if unterminated.
+local fn lr_skip_guillemet(src: &Array<U8>, start: U32) -> U32 {
     let n = src.length;
-    var c = if pos <= n { pos } else { n };
-    var steps = 0u32;
-    while c < n && steps < 16u32 {
-        invariant steps <= 16u32
-        decreases 16u32 - steps
-        steps = steps + 1u32;
-        if src[c] == b'/' && n - c >= 2u32 && src[c + 1u32] == b'-' {
-            let nxt = lr_skip_block_comment(src, c + 2u32);
-            if nxt <= c || nxt > n { return n; }
-            c = nxt;
-            while c < n && lr_is_hspace(src[c]) {
-                invariant c <= n
-                decreases n - c
-                c = c + 1u32;
-            }
-            continue;
-        }
-        break;
-    }
-    c
-}
-
-// Skip a `@[...]` attribute bracket starting at `at_pos` (where `src[at_pos] == '@'` and `src[at_pos+1] == '['`).
-// Returns the byte offset just past the matching `]`, or `LEAN_INVALID_NODE` on malformed input.
-local fn lr_skip_attr_bracket(src: &Array<U8>, at_pos: U32) -> U32 {
-    let n = src.length;
-    if at_pos >= n || n - at_pos < 2u32 { return LEAN_INVALID_NODE; }
-    var c = at_pos + 2u32;
-    if c > n { return LEAN_INVALID_NODE; }
-    var d = 1u32;
-    while c < n && d > 0u32 {
-        invariant c <= n
-        decreases n - c
-        if src[c] == b'-' && n - c >= 2u32 && src[c + 1u32] == b'-' {
-            let nc = lr_skip_line_comment(src, c + 2u32);
-            if nc > c && nc <= n { c = nc; continue; }
-            c = c + 1u32;
-            continue;
-        }
-        if src[c] == b'/' && n - c >= 2u32 && src[c + 1u32] == b'-' {
-            let nc = lr_skip_block_comment(src, c + 2u32);
-            if nc <= c || nc > n { return LEAN_INVALID_NODE; }
-            c = nc;
-            continue;
-        }
-        if src[c] == b'"' {
-            let nc = lr_skip_string_lit(src, c);
-            if nc <= c || nc > n { return LEAN_INVALID_NODE; }
-            c = nc;
-            continue;
-        }
-        if src[c] == b'\'' {
-            let nc = lr_skip_char_lit(src, c);
-            if nc <= c || nc > n { return LEAN_INVALID_NODE; }
-            c = nc;
-            continue;
-        }
-        if src[c] == b'[' {
-            d = d + 1u32;
-            c = c + 1u32;
-            continue;
-        }
-        if src[c] == b']' {
-            d = d - 1u32;
-            c = c + 1u32;
-            continue;
-        }
-        c = c + 1u32;
-    }
-    if d != 0u32 { return LEAN_INVALID_NODE; }
-    c
-}
-
-// Check if `pos` (first non-hspace byte of a line) starts a `theorem`/`lemma` declaration
-// (optionally preceded by `@[...]` attributes and `private`/`protected`/`noncomputable`/`nonrec`/`local`/`scoped`).
-// Returns offset of the `theorem`/`lemma` keyword, or `LEAN_INVALID_NODE` if not a theorem/lemma line.
-local fn lr_find_thm_kw_on_line(src: &Array<U8>, line_first: U32) -> U32 {
-    let n = src.length;
-    if line_first >= n { return LEAN_INVALID_NODE; }
-    var p = line_first;
-    var steps = 0u32;
-    while p < n && steps < 16u32 {
-        invariant steps <= 16u32
-        decreases 16u32 - steps
-        steps = steps + 1u32;
-        while p < n && lr_is_hspace(src[p]) {
-            invariant p <= n
-            decreases n - p
-            p = p + 1u32;
-        }
-        if p >= n || src[p] == b'\n' || src[p] == b'\r' { return LEAN_INVALID_NODE; }
-        if src[p] == b'@' && n - p >= 2u32 && src[p + 1u32] == b'[' {
-            let c = lr_skip_attr_bracket(src, p);
-            if c == LEAN_INVALID_NODE || c <= p || c > n { return LEAN_INVALID_NODE; }
-            p = c;
-            continue;
-        }
-        if lr_is_kw_at(src, p, "theorem") || lr_is_kw_at(src, p, "lemma") {
-            return p;
-        }
-        if lr_is_kw_at(src, p, "private") { p = p + 7u32; continue; }
-        if lr_is_kw_at(src, p, "protected") { p = p + 9u32; continue; }
-        if lr_is_kw_at(src, p, "noncomputable") { p = p + 13u32; continue; }
-        if lr_is_kw_at(src, p, "nonrec") { p = p + 6u32; continue; }
-        if lr_is_kw_at(src, p, "local") { p = p + 5u32; continue; }
-        if lr_is_kw_at(src, p, "scoped") { p = p + 6u32; continue; }
+    if start >= n || n - start < 2u32 || src[start] != 194u8 || src[start + 1u32] != 171u8 {
         return LEAN_INVALID_NODE;
     }
-    LEAN_INVALID_NODE
-}
-
-// Find the top-level `:=` of a `theorem`/`lemma` starting at `kw_pos` (line column `decl_col`).
-// Requires an explicit top-level `:` type annotation before `:=`, and fails safe (`LEAN_INVALID_NODE`)
-// on `let`/`letI`/`have`/`haveI`/`suffices`/`|`/`where` or a new declaration at `<= decl_col`.
-local fn lr_find_thm_assign(src: &Array<U8>, kw_pos: U32, decl_col: U32) -> U32 {
-    let n = src.length;
-    if kw_pos >= n { return LEAN_INVALID_NODE; }
-    var p = kw_pos;
-    var depth = 0u32;
-    var saw_colon = false;
+    var p = start + 2u32;
+    if p > n { return LEAN_INVALID_NODE; }
     while p < n {
         invariant p <= n
         decreases n - p
-        let b = src[p];
-        if b == b'\n' {
-            p = p + 1u32;
-            if depth == 0u32 {
-                var c = p;
-                var col = 0u32;
-                while c < n && lr_is_hspace(src[c]) {
-                    invariant c <= n
-                    decreases n - c
-                    col = col + 1u32;
-                    c = c + 1u32;
-                }
-                let code_c = lr_skip_leading_block_comments(src, c);
-                if code_c < n && src[code_c] != b'\n' && src[code_c] != b'\r' &&
-                    !(src[code_c] == b'-' && n - code_c >= 2u32 && src[code_c + 1u32] == b'-') {
-                    if src[code_c] == b'|' { return LEAN_INVALID_NODE; }
-                    if col <= decl_col &&
-                        !(src[code_c] == b':' && n - code_c >= 2u32 && src[code_c + 1u32] == b'=') &&
-                        src[code_c] != b':' {
-                        return LEAN_INVALID_NODE;
-                    }
-                }
-            }
-            continue;
-        }
-        if b == b'-' && n - p >= 2u32 && src[p + 1u32] == b'-' {
-            let np = lr_skip_line_comment(src, p + 2u32);
-            if np > p && np <= n { p = np; continue; }
-            p = p + 1u32;
-            continue;
-        }
-        if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'-' {
-            let np = lr_skip_block_comment(src, p + 2u32);
-            if np <= p || np > n { break; }
-            p = np;
-            continue;
-        }
-        if b == b'"' {
-            let np = lr_skip_string_lit(src, p);
-            if np <= p || np > n { break; }
-            p = np;
-            continue;
-        }
-        if b == b'\'' {
-            let np = lr_skip_char_lit(src, p);
-            if np <= p || np > n { break; }
-            p = np;
-            continue;
-        }
-        if b == b'(' || b == b'{' || b == b'[' {
-            depth = depth + 1u32;
-            p = p + 1u32;
-            continue;
-        }
-        if b == b')' || b == b'}' || b == b']' {
-            if depth > 0u32 { depth = depth - 1u32; }
-            p = p + 1u32;
-            continue;
-        }
-        if depth == 0u32 {
-            if b == b':' {
-                let prev_colon = p > 0u32 && src[p - 1u32] == b':';
-                if !prev_colon && n - p >= 2u32 && src[p + 1u32] == b'=' {
-                    return if saw_colon { p } else { LEAN_INVALID_NODE };
-                }
-                if !prev_colon && !(n - p >= 2u32 && src[p + 1u32] == b':') {
-                    saw_colon = true;
-                }
-            } else if b == b'|' &&
-                !(p > 0u32 && src[p - 1u32] == b'|') &&
-                !(n - p >= 2u32 && src[p + 1u32] == b'|') {
-                return LEAN_INVALID_NODE;
-            } else if p == 0u32 || !lr_is_ident_cont(src[p - 1u32]) {
-                if lr_is_kw_at(src, p, "where") ||
-                    (saw_colon && (
-                        lr_is_kw_at(src, p, "let") || lr_is_kw_at(src, p, "letI") ||
-                        lr_is_kw_at(src, p, "have") || lr_is_kw_at(src, p, "haveI") ||
-                        lr_is_kw_at(src, p, "suffices")
-                    )) {
-                    return LEAN_INVALID_NODE;
-                }
-            }
+        if src[p] == 194u8 && n - p >= 2u32 && src[p + 1u32] == 187u8 {
+            return p + 2u32;
         }
         p = p + 1u32;
     }
     LEAN_INVALID_NODE
 }
 
-// Advance past a theorem proof body starting at `after_assign` until the start of the next
-// declaration/command line at column `<= decl_col` (skipping indented lines, `| ...` arms,
-// `where`/`termination_by`/`decreasing_by`, comments, strings, and char literals).
-local fn lr_skip_thm_body(src: &Array<U8>, after_assign: U32, decl_col: U32) -> U32 {
+// Skip a double-quoted Lean string literal strictly, returning `LEAN_INVALID_NODE` if unterminated.
+local fn lr_skip_string_lit_strict(src: &Array<U8>, start: U32) -> U32 {
     let n = src.length;
-    if after_assign >= n { return n; }
-    var p = after_assign;
-    var depth = 0u32;
+    if start >= n || src[start] != b'"' { return LEAN_INVALID_NODE; }
+    var p = start + 1u32;
     while p < n {
         invariant p <= n
         decreases n - p
-        let b = src[p];
-        if b == b'-' && n - p >= 2u32 && src[p + 1u32] == b'-' {
-            let np = lr_skip_line_comment(src, p + 2u32);
-            if np > p && np <= n { p = np; continue; }
-            p = p + 1u32;
-            continue;
-        }
-        if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'-' {
-            let np = lr_skip_block_comment(src, p + 2u32);
-            if np <= p || np > n { break; }
-            p = np;
-            continue;
-        }
-        if b == b'"' {
-            let np = lr_skip_string_lit(src, p);
-            if np <= p || np > n { break; }
-            p = np;
-            continue;
-        }
-        if b == b'\'' {
-            let np = lr_skip_char_lit(src, p);
-            if np <= p || np > n { break; }
-            p = np;
-            continue;
-        }
-        if b == b'(' || b == b'{' || b == b'[' {
-            depth = depth + 1u32;
-            p = p + 1u32;
-            continue;
-        }
-        if b == b')' || b == b'}' || b == b']' {
-            if depth > 0u32 { depth = depth - 1u32; }
-            p = p + 1u32;
-            continue;
-        }
-        if b == b'\n' {
-            let line_start = p + 1u32;
-            if depth == 0u32 && line_start < n {
-                var c = line_start;
-                var col = 0u32;
-                while c < n && lr_is_hspace(src[c]) {
-                    invariant c <= n
-                    decreases n - c
-                    col = col + 1u32;
-                    c = c + 1u32;
-                }
-                let code_c = lr_skip_leading_block_comments(src, c);
-                if code_c < n && src[code_c] != b'\n' && src[code_c] != b'\r' &&
-                    !(src[code_c] == b'-' && n - code_c >= 2u32 && src[code_c + 1u32] == b'-') {
-                    let is_cont = src[code_c] == b'|' ||
-                        lr_is_kw_at(src, code_c, "where") ||
-                        lr_is_kw_at(src, code_c, "termination_by") ||
-                        lr_is_kw_at(src, code_c, "decreasing_by");
-                    if col <= decl_col && !is_cont {
-                        return line_start;
-                    }
-                }
-            }
-            p = line_start;
-            continue;
-        }
-        p = p + 1u32;
-    }
-    n
-}
-
-// Track persistent multiline string (`lex_state[0]`) and block comment depth (`lex_state[1]`)
-// across `[start, end_pos)` so `lean_strip_proof_bodies` never mis-parses lines inside strings/comments.
-local fn lr_advance_line_lex_state(src: &Array<U8>, start: U32, end_pos: U32, lex_state: &Array<U32>) -> Unit {
-    if lex_state.length < 2u32 { return; }
-    let lim = if end_pos < src.length { end_pos } else { src.length };
-    if start >= lim { return; }
-    var p = start;
-    var in_str = lex_state[0u32] != 0u32;
-    var cdepth = lex_state[1u32];
-    var skip_next = false;
-    while p < lim {
-        invariant p <= lim
-        decreases lim - p
-        var next_p = p + 1u32;
-        if skip_next {
-            skip_next = false;
+        if src[p] == b'\\' {
+            if n - p < 2u32 { return LEAN_INVALID_NODE; }
+            p = p + 2u32;
+        } else if src[p] == b'"' {
+            return p + 1u32;
         } else {
-            let b = src[p];
-            if in_str {
-                if b == b'\\' && lim - p >= 2u32 {
-                    skip_next = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-            } else if cdepth > 0u32 {
-                if b == b'/' && lim - p >= 2u32 && src[p + 1u32] == b'-' {
-                    cdepth = cdepth + 1u32;
-                    skip_next = true;
-                } else if b == b'-' && lim - p >= 2u32 && src[p + 1u32] == b'/' {
-                    cdepth = cdepth - 1u32;
-                    skip_next = true;
-                }
-            } else if b == b'-' && lim - p >= 2u32 && src[p + 1u32] == b'-' {
-                break;
-            } else if b == b'/' && lim - p >= 2u32 && src[p + 1u32] == b'-' {
-                cdepth = 1u32;
-                skip_next = true;
-            } else if b == b'"' {
-                in_str = true;
-            } else if b == b'\'' {
-                let np = lr_skip_char_lit(src, p);
-                if np > p && np <= lim { next_p = np; }
-            }
+            p = p + 1u32;
         }
-        if next_p > p && next_p <= lim {
-            p = next_p;
-            continue;
-        }
-        p = p + 1u32;
     }
-    lex_state[0u32] = if in_str { 1u32 } else { 0u32 };
-    lex_state[1u32] = cdepth;
+    LEAN_INVALID_NODE
 }
 
-// Compute conservative 4-bit axiom footprint (`propext`=1, `Quot.sound`=2, `Classical.choice`=4, `user_axiom`=8)
-// from a stripped theorem proof body span `[body_s, body_e)` so downstream `.dewolean` v3 consumers
-// preserve proof-body axiom dependencies via `cic_check_verified_iface_thm`.
-local fn lr_scan_thm_body_axioms(src: &Array<U8>, body_s: U32, body_e: U32, file_has_axiom: Bool) -> U32 {
-    let lim = if body_e < src.length { body_e } else { src.length };
-    var mask = if file_has_axiom { 8u32 } else { 0u32 };
-    if body_s >= lim { return mask; }
-    var p = body_s;
-    while p < lim {
-        invariant p <= lim
-        decreases lim - p
-        let b = src[p];
-        if b == b'-' && lim - p >= 2u32 && src[p + 1u32] == b'-' {
-            let eol = lr_skip_line_comment(src, p + 2u32);
-            if eol > p && eol <= lim { p = eol; continue; }
-            p = lim;
-            continue;
-        }
-        if b == b'/' && lim - p >= 2u32 && src[p + 1u32] == b'-' {
-            let np = lr_skip_block_comment(src, p + 2u32);
-            if np > p && np <= lim { p = np; continue; }
-            p = lim;
-            continue;
-        }
-        if b == b'"' {
-            let np = lr_skip_string_lit(src, p);
-            if np > p && np <= lim { p = np; continue; }
-            p = lim;
-            continue;
-        }
-        if b == b'\'' {
-            let np = lr_skip_char_lit(src, p);
-            if np > p && np <= lim { p = np; continue; }
-            p = lim;
-            continue;
-        }
-        if p == 0u32 || !lr_is_ident_cont(src[p - 1u32]) {
-            if lr_is_kw_at(src, p, "propext") || lr_is_kw_at(src, p, "funext") {
-                mask = mask | 1u32;
-            } else if lr_is_kw_at(src, p, "Quot") {
-                mask = mask | 2u32;
-            } else if lr_is_kw_at(src, p, "Classical") || lr_is_kw_at(src, p, "by_cases") ||
-                lr_is_kw_at(src, p, "by_contra") || lr_is_kw_at(src, p, "classical") {
-                mask = mask | 4u32;
-            }
-        }
-        p = p + 1u32;
-    }
-    mask
-}
-
-// Strip `theorem`/`lemma` proof bodies (replacing `:= <proof>` with `:= sorry\n`) and
-// `#print`/`#check`/`#eval`/`#reduce` commands from a verified `.lean` source into `out_iface`.
-// Preserves all `def`/`abbrev`/`inductive`/`structure`/`class`/`instance`/`notation`/`variable`/`namespace`/`section`/`end`/`open` verbatim.
-pub fn lean_strip_proof_bodies(
-    src: &Array<U8>,
-    out_iface: &Array<U8>,
-    out_stripped: &Array<U32>
-) -> Unit {
-    bytes_buf_clear(out_iface);
-    var stripped_cnt = 0u32;
+// Skip a nested `/- ... -/` block comment strictly, returning `LEAN_INVALID_NODE` if unterminated.
+local fn lr_skip_block_comment_strict(src: &Array<U8>, start: U32) -> U32 {
     let n = src.length;
-    // Detect whether the module declares any user `axiom` (conservatively tracked for stripped proofs)
-    var file_has_axiom = false;
-    var ap = 0u32;
-    while ap < n {
-        invariant ap <= n
-        decreases n - ap
-        if (ap == 0u32 || src[ap - 1u32] == b'\n') && lr_is_kw_at(src, ap, "axiom") {
-            file_has_axiom = true;
+    if start >= n || n - start < 2u32 || src[start] != b'/' || src[start + 1u32] != b'-' {
+        return LEAN_INVALID_NODE;
+    }
+    var p = start + 2u32;
+    if p > n { return LEAN_INVALID_NODE; }
+    var depth = 1u32;
+    while p < n && depth > 0u32 {
+        invariant p <= n
+        decreases n - p
+        let rem = n - p;
+        var next_p = p + 1u32;
+        if src[p] == b'/' && rem >= 2u32 && src[p + 1u32] == b'-' {
+            depth = depth + 1u32;
+            next_p = p + 2u32;
+        } else if src[p] == b'-' && rem >= 2u32 && src[p + 1u32] == b'/' {
+            depth = depth - 1u32;
+            next_p = p + 2u32;
+        }
+        if next_p <= p || next_p > n { return LEAN_INVALID_NODE; }
+        p = next_p;
+    }
+    if depth == 0u32 { p } else { LEAN_INVALID_NODE }
+}
+
+local fn lr_skip_ws_and_comments_strict(src: &Array<U8>, start: U32) -> U32 {
+    let n = src.length;
+    if start >= n { return n; }
+    var p = start;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let b = src[p];
+        var next_p = p;
+        if lr_is_space(b) {
+            next_p = p + 1u32;
+        } else if b == b'-' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            let np = lr_skip_line_comment(src, p + 2u32);
+            if np <= p || np > n { return n; }
+            next_p = np;
+        } else if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            let np = lr_skip_block_comment_strict(src, p);
+            if np == LEAN_INVALID_NODE || np <= p || np > n { return LEAN_INVALID_NODE; }
+            next_p = np;
+        } else {
             break;
         }
-        ap = ap + 1u32;
+        if next_p <= p || next_p > n { break; }
+        p = next_p;
     }
-    let lex_state: Array<U32> = [0u32, 0u32];
+    p
+}
+
+local fn lr_contains_v4_tag(src: &Array<U8>) -> Bool {
+    let n = src.length;
+    if n < 13u32 { return false; }
+    let lim = n - 12u32;
+    var p = 0u32;
+    while p < lim {
+        invariant p <= lim
+        decreases lim - p
+        if src[p] == b'@' && lr_slice_eq_str(src, p, 13u32, "@dewolean_v4:") {
+            return true;
+        }
+        p = p + 1u32;
+    }
+    false
+}
+
+local fn lr_has_prov_rec_ns(prov_recs: &Array<U32>, ns_rel: U32) -> Bool {
+    let nrecs = prov_recs.length / DEWOLEAN_PROV_STRIDE;
+    var i = 0u32;
+    while i < nrecs {
+        invariant i <= nrecs
+        decreases nrecs - i
+        if prov_recs[i * DEWOLEAN_PROV_STRIDE + 2u32] == ns_rel {
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn lr_has_prov_rec_ns_hint(prov_recs: &Array<U32>, ns_rel: U32, cursor: &Array<U32>) -> Bool {
+    let nrecs = prov_recs.length / DEWOLEAN_PROV_STRIDE;
+    if cursor.length >= 1u32 {
+        let c0 = cursor[0u32];
+        if c0 < nrecs {
+            var ci = c0;
+            while ci < nrecs && prov_recs[ci * DEWOLEAN_PROV_STRIDE + 2u32] < ns_rel {
+                invariant ci <= nrecs
+                decreases nrecs - ci
+                ci = ci + 1u32;
+            }
+            if ci < nrecs && prov_recs[ci * DEWOLEAN_PROV_STRIDE + 2u32] == ns_rel {
+                cursor[0u32] = ci + 1u32;
+                return true;
+            }
+        }
+    }
+    lr_has_prov_rec_ns(prov_recs, ns_rel)
+}
+
+// Guillemet-, string-, char-, and nested-comment-aware defense-in-depth scan:
+// returns `true` if `src` contains an unterminated literal/comment or any `theorem`/`lemma`
+// keyword whose following declaration name offset is not present in `prov_recs`.
+local fn lr_has_unaccounted_thm_decl(src: &Array<U8>, prov_recs: &Array<U32>) -> Bool {
+    let n = src.length;
+    let cursor: Array<U32> = [0u32];
     var p = 0u32;
     while p < n {
         invariant p <= n
         decreases n - p
-        let line_start = p;
-        let eol = lr_skip_line_comment(src, line_start);
-        let end_l = if eol < n { eol + 1u32 } else { n };
-        if lex_state[0u32] != 0u32 || lex_state[1u32] != 0u32 {
-            lr_advance_line_lex_state(src, line_start, end_l, &lex_state);
-            lr_append_slice(out_iface, src, line_start, end_l - line_start);
-            if end_l <= p || end_l > n { break; }
-            p = end_l;
+        let b = src[p];
+        if b == b'-' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            let np = lr_skip_line_comment(src, p + 2u32);
+            if np <= p || np > n { return true; }
+            p = np;
             continue;
         }
-        var c = p;
-        var col = 0u32;
-        while c < n && lr_is_hspace(src[c]) {
-            invariant c <= n
-            decreases n - c
-            col = col + 1u32;
-            c = c + 1u32;
-        }
-        // Strip `#print` / `#check` / `#eval` / `#reduce` commands (including multiline continuations)
-        if c < n && src[c] == b'#' && (
-            lr_is_kw_at(src, c + 1u32, "print") ||
-            lr_is_kw_at(src, c + 1u32, "check") ||
-            lr_is_kw_at(src, c + 1u32, "eval") ||
-            lr_is_kw_at(src, c + 1u32, "reduce")
-        ) {
-            let nxt_h = lr_skip_thm_body(src, c + 1u32, col);
-            if nxt_h <= p || nxt_h > n { break; }
-            p = nxt_h;
+        if b == b'/' && n - p >= 2u32 && src[p + 1u32] == b'-' {
+            let np = lr_skip_block_comment_strict(src, p);
+            if np == LEAN_INVALID_NODE || np <= p || np > n { return true; }
+            p = np;
             continue;
         }
-        // Strip `theorem` / `lemma` proof body after top-level `:=`
-        let kw_pos = lr_find_thm_kw_on_line(src, c);
-        if kw_pos != LEAN_INVALID_NODE {
-            let assign_pos = lr_find_thm_assign(src, kw_pos, col);
-            if assign_pos != LEAN_INVALID_NODE && assign_pos + 2u32 <= n {
-                let nxt_p = lr_skip_thm_body(src, assign_pos + 2u32, col);
-                let ax_m = lr_scan_thm_body_axioms(src, assign_pos + 2u32, nxt_p, file_has_axiom);
-                lr_append_slice(out_iface, src, line_start, (assign_pos + 2u32) - line_start);
-                if ax_m != 0u32 {
-                    lr_append_str(out_iface, " sorry -- @dewolean_ax:");
-                    let dig = u8_from_u32_trunc(ax_m & 15u32);
-                    out_iface.push(if dig < 10u8 { b'0' + dig } else { b'a' + (dig - 10u8) });
-                    out_iface.push(b'\n');
-                } else {
-                    lr_append_str(out_iface, " sorry\n");
-                }
-                if stripped_cnt < LEAN_INVALID_NODE { stripped_cnt = stripped_cnt + 1u32; }
-                if nxt_p <= p || nxt_p > n { break; }
-                p = nxt_p;
+        if b == 194u8 && n - p >= 2u32 && src[p + 1u32] == 171u8 {
+            let np = lr_skip_guillemet(src, p);
+            if np == LEAN_INVALID_NODE || np <= p || np > n { return true; }
+            p = np;
+            continue;
+        }
+        if b == b'"' {
+            let np = lr_skip_string_lit_strict(src, p);
+            if np == LEAN_INVALID_NODE || np <= p || np > n { return true; }
+            p = np;
+            continue;
+        }
+        if b == b'\'' {
+            let np = lr_skip_char_lit(src, p);
+            if np <= p || np > n { return true; }
+            p = np;
+            continue;
+        }
+        let at_tok_start = p == 0u32 || (!lr_is_lean_ident_cont(src[p - 1u32]) && src[p - 1u32] != b'.');
+        if at_tok_start {
+            var kw_len = 0u32;
+            if lr_is_kw_at(src, p, "theorem") {
+                kw_len = 7u32;
+            } else if lr_is_kw_at(src, p, "lemma") {
+                kw_len = 5u32;
+            }
+            if kw_len > 0u32 && n - p >= kw_len {
+                let np = p + kw_len;
+                if np <= p || np > n { return true; }
+                let name_s = lr_skip_ws_and_comments_strict(src, np);
+                if name_s == LEAN_INVALID_NODE || name_s >= n { return true; }
+                if !lr_has_prov_rec_ns_hint(prov_recs, name_s, &cursor) { return true; }
+                p = np;
                 continue;
             }
         }
-        // Copy line verbatim and update persistent string / block-comment state
-        lr_advance_line_lex_state(src, line_start, end_l, &lex_state);
-        lr_append_slice(out_iface, src, line_start, end_l - line_start);
-        if end_l <= p || end_l > n { break; }
-        p = end_l;
+        p = p + 1u32;
     }
-    if out_stripped.length >= 1u32 { out_stripped[0u32] = stripped_cnt; }
+    false
+}
+
+// Parse canonical lowercase hex `U32` in `[start, end_pos)` (no leading zeros except `"0"`),
+// returning `u32_pair(val, next_pos)` or `u32_pair(0, LEAN_INVALID_NODE)` on error.
+local fn lr_parse_canon_hex_u32(buf: &Array<U8>, start: U32, end_pos: U32, max_val: U32) -> U64 {
+    if start >= end_pos || end_pos > buf.length { return u32_pair(0u32, LEAN_INVALID_NODE); }
+    var p = start;
+    var acc = 0u64;
+    var digits = 0u32;
+    while p < end_pos && buf[p] != b' ' {
+        invariant p <= end_pos
+        decreases end_pos - p
+        if digits >= 8u32 { return u32_pair(0u32, LEAN_INVALID_NODE); }
+        let ch = buf[p];
+        var nib = 16u32;
+        if ch >= b'0' && ch <= b'9' { nib = u32_from_u8(ch - b'0'); }
+        else if ch >= b'a' && ch <= b'f' { nib = u32_from_u8(ch - b'a') + 10u32; }
+        if nib >= 16u32 { return u32_pair(0u32, LEAN_INVALID_NODE); }
+        acc = (acc << 4u64) | u32_pair(nib, 0u32);
+        if acc > u32_pair(max_val, 0u32) { return u32_pair(0u32, LEAN_INVALID_NODE); }
+        digits = digits + 1u32;
+        p = p + 1u32;
+    }
+    if digits == 0u32 || (digits > 1u32 && buf[start] == b'0') {
+        return u32_pair(0u32, LEAN_INVALID_NODE);
+    }
+    u32_pair(u32_low(acc), p)
+}
+
+// Parse canonical decimal `U32` in `[start, end_pos)` (no leading zeros except `"0"`),
+// returning `u32_pair(val, next_pos)` or `u32_pair(0, LEAN_INVALID_NODE)` on error.
+local fn lr_parse_canon_dec_u32(buf: &Array<U8>, start: U32, end_pos: U32) -> U64 {
+    if start >= end_pos || end_pos > buf.length { return u32_pair(0u32, LEAN_INVALID_NODE); }
+    var p = start;
+    var acc = 0u64;
+    var digits = 0u32;
+    while p < end_pos && buf[p] != b' ' {
+        invariant p <= end_pos
+        decreases end_pos - p
+        if digits >= 10u32 { return u32_pair(0u32, LEAN_INVALID_NODE); }
+        let ch = buf[p];
+        if ch < b'0' || ch > b'9' { return u32_pair(0u32, LEAN_INVALID_NODE); }
+        acc = acc * 10u64 + u32_pair(u32_from_u8(ch - b'0'), 0u32);
+        if acc > 4294967294u64 { return u32_pair(0u32, LEAN_INVALID_NODE); }
+        digits = digits + 1u32;
+        p = p + 1u32;
+    }
+    if digits == 0u32 || (digits > 1u32 && buf[start] == b'0') {
+        return u32_pair(0u32, LEAN_INVALID_NODE);
+    }
+    u32_pair(u32_low(acc), p)
+}
+
+local fn lr_parse_dwv4_thm_line(buf: &Array<U8>, ls: U32, le: U32, out_recs: &Array<U32>, max_ns_state: &Array<U32>) -> Bool {
+    if max_ns_state.length < 2u32 || le <= ls || le > buf.length { return false; }
+    let llen = le - ls;
+    if llen < 16u32 { return false; }
+    prove llen >= 16u32
+    if !lr_slice_eq_str(buf, ls, 5u32, "DWV4 ") || buf[ls + 6u32] != b' ' { return false; }
+    let kc = buf[ls + 5u32];
+    let kind = if kc == b'C' { 1u32 } else if kc == b'K' { 2u32 } else if kc == b'S' { 3u32 } else { 0u32 };
+    if kind == 0u32 { return false; }
+    let r_ax = lr_parse_canon_hex_u32(buf, ls + 7u32, le, 31u32);
+    let p1 = u32_high(r_ax);
+    if p1 == LEAN_INVALID_NODE || p1 >= le || buf[p1] != b' ' { return false; }
+    let ax_m = u32_low(r_ax);
+    if kind == 1u32 && (ax_m & 16u32) != 0u32 { return false; }
+    if kind == 2u32 && ax_m != 0u32 { return false; }
+    if kind == 3u32 && (ax_m & 16u32) == 0u32 { return false; }
+    let r_ns = lr_parse_canon_dec_u32(buf, p1 + 1u32, le);
+    let p2 = u32_high(r_ns);
+    if p2 == LEAN_INVALID_NODE || p2 >= le || buf[p2] != b' ' { return false; }
+    let r_ne = lr_parse_canon_dec_u32(buf, p2 + 1u32, le);
+    let p3 = u32_high(r_ne);
+    if p3 == LEAN_INVALID_NODE || p3 >= le || buf[p3] != b' ' { return false; }
+    let r_as = lr_parse_canon_dec_u32(buf, p3 + 1u32, le);
+    let p4 = u32_high(r_as);
+    if p4 == LEAN_INVALID_NODE || p4 >= le || buf[p4] != b' ' { return false; }
+    let r_be = lr_parse_canon_dec_u32(buf, p4 + 1u32, le);
+    if u32_high(r_be) != le { return false; }
+    let ns_rel = u32_low(r_ns);
+    let ne_rel = u32_low(r_ne);
+    let assign_rel = u32_low(r_as);
+    let body_end_rel = u32_low(r_be);
+    if ns_rel >= ne_rel { return false; }
+    if assign_rel != 0u32 || body_end_rel != 0u32 {
+        if kind != 1u32 || (ax_m & 24u32) != 0u32 { return false; }
+        if assign_rel < ne_rel || body_end_rel <= assign_rel || body_end_rel - assign_rel < 3u32 {
+            return false;
+        }
+    }
+    if max_ns_state[0u32] != 0u32 && ns_rel <= max_ns_state[1u32] {
+        if lr_has_prov_rec_ns(out_recs, ns_rel) { return false; }
+    } else {
+        max_ns_state[0u32] = 1u32;
+        max_ns_state[1u32] = ns_rel;
+    }
+    out_recs.push(kind);
+    out_recs.push(ax_m);
+    out_recs.push(ns_rel);
+    out_recs.push(ne_rel);
+    out_recs.push(assign_rel);
+    out_recs.push(body_end_rel);
+    true
+}
+
+// Strictly parse a dedicated `DWV4` provenance report emitted by `dewdrop-dew --prove-only --lean-iface-report`.
+// Returns `DEWOLEAN_PROV_OK` (1) on a normal report, `DEWOLEAN_PROV_TRUNCATED` (2) on the exact
+// standalone `DWV4_BEGIN\nDWV4_TRUNCATED\nDWV4_END\n` marker (when cumulative decls > `LCE_MAX_METAS`),
+// or `DEWOLEAN_PROV_ERR` (0) on ANY byte/line outside a single ordered block, missing trailing newline,
+// duplicate sentinels, duplicate `DWV4 U`, duplicate `ns_rel`, or malformed lines.
+// `out_recs` receives stride-6 `[kind, ax_mask, ns_rel, ne_rel, assign_rel, body_end_rel]`
+// (`kind`: 1=CIC, 2=K_CORE, 3=sorry-tainted); `out_upstream` (if len >= 2) receives `[up_ax, up_kcore]`.
+pub fn lean_dewolean_parse_prov_report(
+    report_raw: &Array<U8>,
+    out_recs: &Array<U32>,
+    out_upstream: &Array<U32>
+) -> U32 {
+    returns(r => r <= 2u32)
+    let _ = out_recs.truncate(0u32);
+    if out_upstream.length >= 2u32 {
+        out_upstream[0u32] = 0u32;
+        out_upstream[1u32] = 0u32;
+    }
+    let n = report_raw.length;
+    if n == 0u32 || report_raw[n - 1u32] != b'\n' { return DEWOLEAN_PROV_ERR; }
+    let max_ns_state: Array<U32> = [0u32, 0u32];
+    var state = 0u32; // 0=before BEGIN, 1=inside, 2=after END
+    var saw_up = false;
+    var saw_trunc = false;
+    var up_ax = 0u32;
+    var up_kcore = 0u32;
+    var ok = true;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        var le = p;
+        while le < n && report_raw[le] != b'\n' {
+            invariant le <= n
+            decreases n - le
+            le = le + 1u32;
+        }
+        if le >= n { ok = false; break; }
+        let llen = le - p;
+        if state == 0u32 {
+            if llen == 10u32 && lr_slice_eq_str(report_raw, p, 10u32, "DWV4_BEGIN") {
+                state = 1u32;
+            } else {
+                ok = false;
+                break;
+            }
+        } else if state == 1u32 {
+            if llen == 8u32 && lr_slice_eq_str(report_raw, p, 8u32, "DWV4_END") {
+                state = 2u32;
+            } else if llen == 14u32 && lr_slice_eq_str(report_raw, p, 14u32, "DWV4_TRUNCATED") {
+                if saw_trunc || saw_up || out_recs.length != 0u32 { ok = false; break; }
+                saw_trunc = true;
+            } else if saw_trunc {
+                ok = false;
+                break;
+            } else if llen >= 10u32 && lr_slice_eq_str(report_raw, p, 7u32, "DWV4 U ") {
+                if saw_up { ok = false; break; }
+                let r_ua = lr_parse_canon_hex_u32(report_raw, p + 7u32, le, 31u32);
+                let pu = u32_high(r_ua);
+                if pu == LEAN_INVALID_NODE || pu >= le || report_raw[pu] != b' ' { ok = false; break; }
+                let r_uk = lr_parse_canon_dec_u32(report_raw, pu + 1u32, le);
+                if u32_high(r_uk) != le { ok = false; break; }
+                up_ax = u32_low(r_ua);
+                up_kcore = u32_low(r_uk);
+                saw_up = true;
+            } else if !lr_parse_dwv4_thm_line(report_raw, p, le, out_recs, &max_ns_state) {
+                ok = false;
+                break;
+            }
+        } else {
+            ok = false;
+            break;
+        }
+        if le < p || le >= n { ok = false; break; }
+        p = le + 1u32;
+    }
+    if !ok || state != 2u32 {
+        let _ = out_recs.truncate(0u32);
+        return DEWOLEAN_PROV_ERR;
+    }
+    if saw_trunc {
+        let _ = out_recs.truncate(0u32);
+        return DEWOLEAN_PROV_TRUNCATED;
+    }
+    if out_upstream.length >= 2u32 {
+        out_upstream[0u32] = up_ax;
+        out_upstream[1u32] = up_kcore;
+    }
+    DEWOLEAN_PROV_OK
+}
+
+// Fold ALL parsed `prov_recs` (including unstripped, equation-arm, `where`, `user_axiom`, and `sorry`
+// theorems) into `out_stats = [kcore_cnt, union_ax]`.
+pub fn lean_dewolean_fold_prov_stats(prov_recs: &Array<U32>, out_stats: &Array<U32>) -> Unit {
+    var kcore_cnt = 0u32;
+    var union_ax = 0u32;
+    let nrecs = prov_recs.length / DEWOLEAN_PROV_STRIDE;
+    var i = 0u32;
+    while i < nrecs {
+        invariant i <= nrecs
+        decreases nrecs - i
+        let base = i * DEWOLEAN_PROV_STRIDE;
+        let kind = prov_recs[base];
+        let ax_m = prov_recs[base + 1u32] & 31u32;
+        union_ax = union_ax | ax_m;
+        if kind == 2u32 && kcore_cnt < LEAN_INVALID_NODE {
+            kcore_cnt = kcore_cnt + 1u32;
+        }
+        i = i + 1u32;
+    }
+    if out_stats.length >= 2u32 {
+        out_stats[0u32] = kcore_cnt;
+        out_stats[1u32] = union_ax;
+    }
+}
+
+// Strip CIC-verified `theorem`/`lemma` proof bodies using exact compiler-emitted byte spans
+// `(assign_rel, body_end_rel)` from `prov_recs`, writing `:= sorry -- @dewolean_v4:cic:<0..7>\n`.
+// Always populates `out_stats = [stripped_cnt, kcore_cnt, union_ax]` across ALL `prov_recs`.
+// Refuses to emit a stripped interface (clears `out_iface` and returns `false`) if `src` contains
+// any literal `@dewolean_v4:` tag, any invalid/unsorted/overlapping span, or any `theorem`/`lemma`
+// declaration not accounted for in `prov_recs`. Leaves `K_CORE`, `user_axiom`, `sorry`-tainted,
+// and `#check`/`#print`/`#eval`/`#reduce` commands verbatim.
+pub fn lean_strip_proof_bodies_v4(
+    src: &Array<U8>,
+    prov_recs: &Array<U32>,
+    out_iface: &Array<U8>,
+    out_stats: &Array<U32>
+) -> Bool {
+    bytes_buf_clear(out_iface);
+    let folded: Array<U32> = [0u32, 0u32];
+    lean_dewolean_fold_prov_stats(prov_recs, &folded);
+    if out_stats.length >= 3u32 {
+        out_stats[0u32] = 0u32;
+        out_stats[1u32] = folded[0u32];
+        out_stats[2u32] = folded[1u32];
+    }
+    if (prov_recs.length % DEWOLEAN_PROV_STRIDE) != 0u32 { return false; }
+    if lr_contains_v4_tag(src) { return false; }
+    let n = src.length;
+    let nrecs = prov_recs.length / DEWOLEAN_PROV_STRIDE;
+    var prev_end = 0u32;
+    var i = 0u32;
+    while i < nrecs {
+        invariant i <= nrecs
+        decreases nrecs - i
+        let base = i * DEWOLEAN_PROV_STRIDE;
+        let kind = prov_recs[base];
+        let ax_m = prov_recs[base + 1u32];
+        let ns_rel = prov_recs[base + 2u32];
+        let ne_rel = prov_recs[base + 3u32];
+        let assign_rel = prov_recs[base + 4u32];
+        let body_end_rel = prov_recs[base + 5u32];
+        if ns_rel >= ne_rel || ne_rel > n || ax_m > 31u32 { return false; }
+        if assign_rel != 0u32 || body_end_rel != 0u32 {
+            if kind != 1u32 || (ax_m & 24u32) != 0u32 { return false; }
+            if assign_rel < prev_end || assign_rel < ne_rel || body_end_rel > n { return false; }
+            if body_end_rel <= assign_rel || body_end_rel - assign_rel < 3u32 { return false; }
+            if src[assign_rel] != b':' || src[assign_rel + 1u32] != b'=' { return false; }
+            prev_end = body_end_rel;
+        }
+        i = i + 1u32;
+    }
+    if lr_has_unaccounted_thm_decl(src, prov_recs) { return false; }
+    var cursor = 0u32;
+    var stripped_cnt = 0u32;
+    i = 0u32;
+    while i < nrecs {
+        invariant i <= nrecs
+        decreases nrecs - i
+        let base = i * DEWOLEAN_PROV_STRIDE;
+        let kind = prov_recs[base];
+        let ax_m = prov_recs[base + 1u32];
+        let assign_rel = prov_recs[base + 4u32];
+        let body_end_rel = prov_recs[base + 5u32];
+        if kind == 1u32 && (ax_m & 24u32) == 0u32 && body_end_rel > assign_rel {
+            if assign_rel < cursor || body_end_rel > n {
+                bytes_buf_clear(out_iface);
+                return false;
+            }
+            lr_append_slice(out_iface, src, cursor, assign_rel - cursor);
+            lr_append_str(out_iface, ":= sorry -- @dewolean_v4:cic:");
+            out_iface.push(b'0' + u8_from_u32_trunc(ax_m & 7u32));
+            out_iface.push(b'\n');
+            if body_end_rel < n && src[body_end_rel] == b'\n' {
+                cursor = body_end_rel + 1u32;
+            } else if n - body_end_rel >= 2u32 && src[body_end_rel] == b'\r' && src[body_end_rel + 1u32] == b'\n' {
+                cursor = body_end_rel + 2u32;
+            } else {
+                cursor = body_end_rel;
+            }
+            if stripped_cnt < LEAN_INVALID_NODE { stripped_cnt = stripped_cnt + 1u32; }
+        }
+        i = i + 1u32;
+    }
+    if cursor < n {
+        lr_append_slice(out_iface, src, cursor, n - cursor);
+    }
+    if out_stats.length >= 3u32 {
+        out_stats[0u32] = stripped_cnt;
+    }
+    true
 }
 
 local fn lr_count_top_decls(src: &Array<U8>) -> U32 {
@@ -1999,19 +2099,6 @@ local fn lr_read_u32_le(buf: &Array<U8>, off: U32) -> U32 {
         (u32_from_u8(buf[off + 2u32]) << 16u32) | (u32_from_u8(buf[off + 3u32]) << 24u32)
 }
 
-local fn lr_fnv1a_update(h_in: U64, data: &Array<U8>) -> U64 {
-    let n = data.length;
-    var h = h_in;
-    var i = 0u32;
-    while i < n {
-        invariant i <= n
-        decreases n - i
-        h = (h ^ u32_pair(u32_from_u8(data[i]), 0u32)) * 1099511628211u64;
-        i = i + 1u32;
-    }
-    h
-}
-
 local fn lr_push_u32_le(dst: &Array<U8>, v: U32) -> Unit {
     let b0 = v & 255u32;
     prove b0 <= 255u32
@@ -2035,59 +2122,287 @@ local fn lr_push_hex64(dst: &Array<U8>, v: U64) -> Unit {
     }
 }
 
-pub fn lean_fnv1a_update(h_in: U64, data: &Array<U8>) -> U64 {
-    prove DEWOLEAN_VERSION == 3u32
-    lr_fnv1a_update(h_in, data)
+local fn lr_sha256_update_u64_le(st: &Sha256State, v: U64) -> Unit {
+    prove DEWOLEAN_VERSION == 4u32
+    let tmp: Array<U8> = [];
+    lr_push_u32_le(&tmp, u32_low(v));
+    lr_push_u32_le(&tmp, u32_high(v));
+    st.update(&tmp);
 }
 
-local fn lr_push_u64_decimal(dst: &Array<U8>, v_in: U64) -> Unit {
-    var v = v_in;
-    if v == 0u64 {
-        dst.push(b'0');
+// Length-prefixed SHA-256 framing: `u64_le(len) || bytes`.
+local fn lr_sha256_update_lp(st: &Sha256State, data: &Array<U8>) -> Unit {
+    let n = data.length;
+    prove DEWOLEAN_VERSION == 4u32
+    lr_sha256_update_u64_le(st, u32_pair(n, 0u32));
+    if n > 0u32 { st.update(data); }
+}
+
+local fn lr_sha256_update_lp_str(st: &Sha256State, s: String) -> Unit {
+    prove DEWOLEAN_VERSION == 4u32
+    let tmp: Array<U8> = [];
+    lr_append_str(&tmp, s);
+    lr_sha256_update_lp(st, &tmp);
+}
+
+// Count non-empty NUL-delimited entries in `list_nul`.
+pub fn lean_dewolean_count_files(list_nul: &Array<U8>) -> U32 {
+    let n = list_nul.length;
+    var count = 0u32;
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let seg_end = lr_find_nul(list_nul, p);
+        if seg_end > p && count < LEAN_INVALID_NODE {
+            count = count + 1u32;
+        }
+        if seg_end >= n || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+    count
+}
+
+local fn lr_sha256_update_nul_list(st: &Sha256State, list_nul: &Array<U8>) -> Unit {
+    let cnt = lean_dewolean_count_files(list_nul);
+    lr_sha256_update_u64_le(st, u32_pair(cnt, 0u32));
+    let n = list_nul.length;
+    let item: Array<U8> = [];
+    var p = 0u32;
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let seg_end = lr_find_nul(list_nul, p);
+        if seg_end > p {
+            bytes_buf_clear(&item);
+            lr_append_slice(&item, list_nul, p, seg_end - p);
+            lr_sha256_update_lp(st, &item);
+        }
+        if seg_end >= n || seg_end < p { break; }
+        p = seg_end + 1u32;
+    }
+}
+
+local fn lr_sha256_key64(digest_32: &Array<U8>) -> U64 {
+    if digest_32.length < 8u32 { return 0u64; }
+    let lo = lr_read_u32_le(digest_32, 0u32);
+    let hi = lr_read_u32_le(digest_32, 4u32);
+    let v = u32_pair(lo, hi);
+    let out = if v == 0u64 { 1u64 } else { v };
+    prove out != 0u64
+    out
+}
+
+local fn lr_ct_eq_slice32(buf: &Array<U8>, off: U32, expect_32: &Array<U8>) -> Bool {
+    if expect_32.length != 32u32 || off > buf.length || buf.length - off < 32u32 { return false; }
+    var diff = 0u32;
+    var i = 0u32;
+    while i < 32u32 {
+        invariant i <= 32u32
+        decreases 32u32 - i
+        diff = diff | (u32_from_u8(buf[off + i]) ^ u32_from_u8(expect_32[i]));
+        i = i + 1u32;
+    }
+    diff == 0u32
+}
+
+// Compute a 32-byte length-prefixed SHA-256 identity of the compiler binary
+// (`lp("DWV4-COMP") || lp(path) || u64_le(size) || u64_le(mtime_ns) || u64_le(size) || bytes`).
+// Fails closed on stat/open/read error, missing EOF (`nread == 0`), or byte-count mismatch.
+pub fn lean_dewolean_compiler_id_sha256(compiler_path: &Array<U8>, out_32: &Array<U8>) -> Bool {
+    bytes_buf_clear(out_32);
+    if compiler_path.length == 0u32 { return false; }
+    var expect_size = 0u64;
+    var mtime_ns = 0u64;
+    match dir_stat_bytes(fs_cwd(), compiler_path) {
+        Ok(fst) => {
+            expect_size = fst.size;
+            mtime_ns = fst.mtime_ns;
+        }
+        Err(_) => { return false; }
+    }
+    let st = Sha256State::new();
+    lr_sha256_update_lp_str(&st, "DWV4-COMP");
+    lr_sha256_update_lp(&st, compiler_path);
+    lr_sha256_update_u64_le(&st, expect_size);
+    lr_sha256_update_u64_le(&st, mtime_ns);
+    lr_sha256_update_u64_le(&st, expect_size);
+    match File::open_read_bytes(compiler_path) {
+        Ok(f) => {
+            let chunk: Array<U8> = [];
+            var steps = 0u32;
+            var total_read = 0u64;
+            var ok_read = true;
+            var saw_eof = false;
+            while steps < 65536u32 {
+                invariant steps <= 65536u32
+                decreases 65536u32 - steps
+                bytes_buf_clear(&chunk);
+                match File::read(f, &chunk, 65536u32) {
+                    Ok(nread) => {
+                        if nread == 0u32 {
+                            saw_eof = true;
+                            break;
+                        }
+                        if chunk.length != nread || u32_pair(nread, 0u32) > expect_size - total_read {
+                            ok_read = false;
+                            break;
+                        }
+                        st.update(&chunk);
+                        total_read = total_read + u32_pair(nread, 0u32);
+                    }
+                    Err(_) => {
+                        ok_read = false;
+                        break;
+                    }
+                }
+                steps = steps + 1u32;
+            }
+            let _ = File::close(f);
+            if !ok_read || !saw_eof || total_read != expect_size { return false; }
+        }
+        Err(_) => { return false; }
+    }
+    let _ = st.finalize(out_32);
+    out_32.length == 32u32
+}
+
+// Advance a 32-byte SHA-256 dependency chain digest with a `.olean` module (and its co-located
+// `.olean.server` / `.olean.private` sidecars), keying on `logical_path` and reading immutable
+// bytes from `read_olean_path`.
+pub fn lean_sha256_chain_update_olean(
+    chain_32: &Array<U8>,
+    logical_path: &Array<U8>,
+    read_olean_path: &Array<U8>
+) -> Bool {
+    prove DEWOLEAN_VERSION == 4u32
+    let fbody: Array<U8> = [];
+    if !Files::read_path(read_olean_path, &fbody, LEAN_MAX_FILE_BYTES) { return false; }
+    let st = Sha256State::new();
+    lr_sha256_update_lp_str(&st, "DWV4-CHAIN");
+    lr_sha256_update_lp(&st, chain_32);
+    lr_sha256_update_lp(&st, logical_path);
+    lr_sha256_update_lp(&st, &fbody);
+    if !lr_sha256_update_olean_sidecar(&st, read_olean_path, ".server") { return false; }
+    if !lr_sha256_update_olean_sidecar(&st, read_olean_path, ".private") { return false; }
+    bytes_buf_clear(chain_32);
+    let _ = st.finalize(chain_32);
+    chain_32.length == 32u32
+}
+
+// Fold presence byte (`0`/`1`) plus length-prefixed bytes of `<olean_path><ext>` into `st`.
+// Fails closed with `false` if `dir_stat_bytes` reports a non-NotFound error or finds a sidecar
+// that cannot be read within `LEAN_MAX_FILE_BYTES`.
+local fn lr_sha256_update_olean_sidecar(
+    st: &Sha256State,
+    olean_path: &Array<U8>,
+    ext: String
+) -> Bool {
+    prove LEAN_MAX_FILE_BYTES == 16777216u32
+    let spath: Array<U8> = [];
+    lr_append_slice(&spath, olean_path, 0u32, olean_path.length);
+    lr_append_str(&spath, ext);
+    var exists = false;
+    match dir_stat_bytes(fs_cwd(), &spath) {
+        Ok(_) => { exists = true; }
+        Err(e) => {
+            if !(e is IoError::IoNotFound) { return false; }
+        }
+    }
+    let pres: Array<U8> = [if exists { 1u8 } else { 0u8 }];
+    let _ = st.update(&pres);
+    let sbody: Array<U8> = [];
+    if exists {
+        if !Files::read_path(&spath, &sbody, LEAN_MAX_FILE_BYTES) {
+            return false;
+        }
+    }
+    lr_sha256_update_lp(st, &sbody);
+    true
+}
+
+local fn lr_copy_file_bounded(src_path: &Array<U8>, dst_path: &Array<U8>) -> Bool {
+    prove LEAN_MAX_FILE_BYTES == 16777216u32
+    let buf: Array<U8> = [];
+    if !Files::read_path(src_path, &buf, LEAN_MAX_FILE_BYTES) { return false; }
+    Files::write_path(dst_path, &buf)
+}
+
+local fn lr_copy_olean_sidecar(src_olean: &Array<U8>, dst_olean: &Array<U8>, ext: String) -> Bool {
+    prove LEAN_MAX_FILE_BYTES == 16777216u32
+    let spath: Array<U8> = [];
+    lr_append_slice(&spath, src_olean, 0u32, src_olean.length);
+    lr_append_str(&spath, ext);
+    var exists = false;
+    match dir_stat_bytes(fs_cwd(), &spath) {
+        Ok(_) => { exists = true; }
+        Err(e) => {
+            if !(e is IoError::IoNotFound) { return false; }
+        }
+    }
+    if !exists { return true; }
+    let dpath: Array<U8> = [];
+    lr_append_slice(&dpath, dst_olean, 0u32, dst_olean.length);
+    lr_append_str(&dpath, ext);
+    lr_copy_file_bounded(&spath, &dpath)
+}
+
+local fn lr_append_file_ext(src_path: &Array<U8>, dst_name: &Array<U8>) -> Unit {
+    if Path::has_suffix(src_path, ".lean") {
+        lr_append_str(dst_name, ".lean");
         return;
     }
-    let tmp: Array<U8> = [];
-    var digits = 0u32;
-    while v > 0u64 && digits < 24u32 {
-        invariant digits <= 24u32
-        decreases 24u32 - digits
-        digits = digits + 1u32;
-        let d = u8_from_u32_trunc(u32_low(v % 10u64));
-        tmp.push(b'0' + d);
-        v = v / 10u64;
+    if Path::has_suffix(src_path, ".olean") {
+        lr_append_str(dst_name, ".olean");
+        return;
     }
-    var i = tmp.length;
+    if Path::has_suffix(src_path, ".dew") {
+        lr_append_str(dst_name, ".dew");
+        return;
+    }
+    let n = src_path.length;
+    var i = n;
     while i > 0u32 {
-        invariant i <= tmp.length
+        invariant i <= n
         decreases i
         i = i - 1u32;
-        dst.push(tmp[i]);
+        let b = src_path[i];
+        if b == b'/' || b == b'\\' { return; }
+        if b == b'.' {
+            let elen = n - i;
+            if elen >= 2u32 && elen <= 16u32 {
+                lr_append_slice(dst_name, src_path, i, elen);
+            }
+            return;
+        }
     }
 }
 
-// Compute a deterministic 64-bit content hash covering the compiler binary size + mtime,
-// compiler flags, and full contents of every resolved source file (with explicit field separators).
-pub fn lean_dewolean_graph_hash(
-    compiler_path: &Array<U8>,
-    cflags_nul: &Array<U8>,
-    files_nul: &Array<U8>
-) -> U64 {
-    var h = 14695981039346656037u64;
-    h = lr_fnv1a_update(h, compiler_path);
-    h = (h ^ 255u64) * 1099511628211u64;
-    match dir_stat_bytes(fs_cwd(), compiler_path) {
-        Ok(st) => {
-            h = (h ^ st.size) * 1099511628211u64;
-            h = (h ^ st.mtime_ns) * 1099511628211u64;
-        }
-        Err(_) => { return 0u64; }
+// Snapshot every NUL-separated input file in `files_nul` (plus co-located `.olean.server` and
+// `.olean.private` sidecars for `.olean` inputs) into private directory `snap_dir`, writing
+// matching NUL-separated snapshot paths into `out_snap_nul`. Fails closed on any I/O error,
+// `> LEAN_MAX_FILE_BYTES` input, or non-NotFound sidecar stat error.
+pub fn lean_dewolean_snapshot_graph(
+    files_nul: &Array<U8>,
+    snap_dir: &Array<U8>,
+    out_snap_nul: &Array<U8>
+) -> Bool {
+    bytes_buf_clear(out_snap_nul);
+    let sd_len = snap_dir.length;
+    if sd_len == 0u32 { return false; }
+    var si = 0u32;
+    while si < sd_len {
+        invariant si <= sd_len
+        decreases sd_len - si
+        let sb = snap_dir[si];
+        if sb == 10u8 || sb == 13u8 { return false; }
+        si = si + 1u32;
     }
-    h = (h ^ 255u64) * 1099511628211u64;
-    h = lr_fnv1a_update(h, cflags_nul);
-    h = (h ^ 255u64) * 1099511628211u64;
     let flen = files_nul.length;
     let fpath: Array<U8> = [];
-    let fbody: Array<U8> = [];
+    let sname: Array<U8> = [];
+    let spath: Array<U8> = [];
+    var idx = 0u32;
     var p = 0u32;
     while p < flen {
         invariant p <= flen
@@ -2096,24 +2411,161 @@ pub fn lean_dewolean_graph_hash(
         if seg_end > p {
             bytes_buf_clear(&fpath);
             lr_append_slice(&fpath, files_nul, p, seg_end - p);
-            h = lr_fnv1a_update(h, &fpath);
-            h = (h ^ 255u64) * 1099511628211u64;
-            bytes_buf_clear(&fbody);
-            if Files::read_path(&fpath, &fbody, LEAN_MAX_FILE_BYTES) {
-                h = lr_fnv1a_update(h, &fbody);
-                h = (h ^ 254u64) * 1099511628211u64;
-            } else {
-                return 0u64;
+            bytes_buf_clear(&sname);
+            lr_append_str(&sname, "snap_");
+            let _ = append_u64_decimal(&sname, u32_pair(idx, 0u32));
+            lr_append_file_ext(&fpath, &sname);
+            bytes_buf_clear(&spath);
+            let _ = Path::join(snap_dir, &sname, &spath);
+            if !lr_copy_file_bounded(&fpath, &spath) {
+                bytes_buf_clear(out_snap_nul);
+                return false;
             }
+            if Path::has_suffix(&fpath, ".olean") {
+                if !lr_copy_olean_sidecar(&fpath, &spath, ".server") ||
+                    !lr_copy_olean_sidecar(&fpath, &spath, ".private") {
+                    bytes_buf_clear(out_snap_nul);
+                    return false;
+                }
+            }
+            lr_append_slice(out_snap_nul, &spath, 0u32, spath.length);
+            out_snap_nul.push(0u8);
+            if idx < LEAN_INVALID_NODE { idx = idx + 1u32; }
         }
         if seg_end >= flen || seg_end < p { break; }
         p = seg_end + 1u32;
     }
-    if h == 0u64 { 1u64 } else { h }
+    idx > 0u32
+}
+
+// Extract the next non-empty NUL-separated item from `buf` starting at `start` into `out_item`,
+// returning the next cursor position (`<= buf.length`). Leaves `out_item` empty at EOF.
+pub fn lean_nul_next_item(buf: &Array<U8>, start: U32, out_item: &Array<U8>) -> U32 {
+    bytes_buf_clear(out_item);
+    let n = buf.length;
+    var p = if start <= n { start } else { n };
+    while p < n {
+        invariant p <= n
+        decreases n - p
+        let e = lr_find_nul(buf, p);
+        if e > p && e <= n {
+            lr_append_slice(out_item, buf, p, e - p);
+            return if e < n { e + 1u32 } else { n };
+        }
+        if e >= n || e < p { return n; }
+        p = e + 1u32;
+    }
+    n
+}
+
+// Compute length-prefixed `DWV4-GSRC` digest and optional `[file_cnt, decl_cnt, total_bytes]`,
+// keying each entry by its logical path in `logical_nul` while reading immutable bytes (and
+// `.olean.{server,private}` sidecars) from the paired entry in `read_nul`.
+local fn lr_dewolean_graph_src_sha256_pairs(
+    logical_nul: &Array<U8>,
+    read_nul: &Array<U8>,
+    out_src_32: &Array<U8>,
+    out_counts: &Array<U32>
+) -> Bool {
+    bytes_buf_clear(out_src_32);
+    let expect_cnt = lean_dewolean_count_files(logical_nul);
+    if expect_cnt == 0u32 || expect_cnt != lean_dewolean_count_files(read_nul) { return false; }
+    let src_st = Sha256State::new();
+    lr_sha256_update_lp_str(&src_st, "DWV4-GSRC");
+    lr_sha256_update_u64_le(&src_st, u32_pair(expect_cnt, 0u32));
+    let llen = logical_nul.length;
+    let lpath: Array<U8> = [];
+    let rpath: Array<U8> = [];
+    let fbody: Array<U8> = [];
+    var file_cnt = 0u32;
+    var decl_cnt = 0u32;
+    var total_bytes = 0u32;
+    var pl = 0u32;
+    var pr = 0u32;
+    while pl < llen {
+        invariant pl <= llen
+        decreases llen - pl
+        let le = lr_find_nul(logical_nul, pl);
+        if le > pl {
+            pr = lean_nul_next_item(read_nul, pr, &rpath);
+            if rpath.length == 0u32 { return false; }
+            bytes_buf_clear(&lpath);
+            lr_append_slice(&lpath, logical_nul, pl, le - pl);
+            bytes_buf_clear(&fbody);
+            if !Files::read_path(&rpath, &fbody, LEAN_MAX_FILE_BYTES) {
+                return false;
+            }
+            lr_sha256_update_lp(&src_st, &lpath);
+            lr_sha256_update_lp(&src_st, &fbody);
+            if Path::has_suffix(&lpath, ".olean") {
+                if !lr_sha256_update_olean_sidecar(&src_st, &rpath, ".server") { return false; }
+                if !lr_sha256_update_olean_sidecar(&src_st, &rpath, ".private") { return false; }
+            }
+            if file_cnt < LEAN_INVALID_NODE { file_cnt = file_cnt + 1u32; }
+            if out_counts.length >= 3u32 {
+                let dc = lr_count_top_decls(&fbody);
+                if dc <= LEAN_INVALID_NODE - decl_cnt { decl_cnt = decl_cnt + dc; }
+                if fbody.length <= LEAN_INVALID_NODE - total_bytes { total_bytes = total_bytes + fbody.length; }
+            }
+        }
+        if le >= llen || le < pl { break; }
+        pl = le + 1u32;
+    }
+    if file_cnt != expect_cnt { return false; }
+    let _ = src_st.finalize(out_src_32);
+    if out_src_32.length != 32u32 { return false; }
+    if out_counts.length >= 3u32 {
+        out_counts[0u32] = file_cnt;
+        out_counts[1u32] = decl_cnt;
+        out_counts[2u32] = total_bytes;
+    }
+    true
+}
+
+// Compute 32-byte length-prefixed SHA-256 graph key (`out_key_32`) and graph source digest
+// (`out_src_32`) keyed by `logical_nul` paths while reading bytes from paired `read_nul` paths.
+pub fn lean_dewolean_graph_sha256_snapped(
+    comp_id_32: &Array<U8>,
+    cflags_nul: &Array<U8>,
+    logical_nul: &Array<U8>,
+    read_nul: &Array<U8>,
+    out_key_32: &Array<U8>,
+    out_src_32: &Array<U8>
+) -> U64 {
+    prove DEWOLEAN_VERSION == 4u32
+    bytes_buf_clear(out_key_32);
+    bytes_buf_clear(out_src_32);
+    if comp_id_32.length != 32u32 { return 0u64; }
+    let file_cnt = lean_dewolean_count_files(logical_nul);
+    if file_cnt == 0u32 { return 0u64; }
+    let no_counts: Array<U32> = [];
+    if !lr_dewolean_graph_src_sha256_pairs(logical_nul, read_nul, out_src_32, &no_counts) { return 0u64; }
+    let key_st = Sha256State::new();
+    lr_sha256_update_lp_str(&key_st, "DWV4-GRAPH");
+    lr_sha256_update_lp(&key_st, comp_id_32);
+    lr_sha256_update_nul_list(&key_st, cflags_nul);
+    lr_sha256_update_u64_le(&key_st, u32_pair(file_cnt, 0u32));
+    lr_sha256_update_lp(&key_st, out_src_32);
+    let _ = key_st.finalize(out_key_32);
+    if out_key_32.length != 32u32 { return 0u64; }
+    lr_sha256_key64(out_key_32)
+}
+
+// Compute 32-byte length-prefixed SHA-256 graph key (`out_key_32`) and graph source digest
+// (`out_src_32`) from a precomputed `comp_id_32`, `cflags_nul`, and `files_nul`.
+pub fn lean_dewolean_graph_sha256(
+    comp_id_32: &Array<U8>,
+    cflags_nul: &Array<U8>,
+    files_nul: &Array<U8>,
+    out_key_32: &Array<U8>,
+    out_src_32: &Array<U8>
+) -> U64 {
+    prove DEWOLEAN_VERSION == 4u32
+    lean_dewolean_graph_sha256_snapped(comp_id_32, cflags_nul, files_nul, files_nul, out_key_32, out_src_32)
 }
 
 local fn lr_dewolean_path(cache_dir: &Array<U8>, key_hash: U64, out_path: &Array<U8>) -> Unit {
-    prove DEWOLEAN_HEADER_BYTES == 64u32
+    prove DEWOLEAN_HEADER_BYTES == 192u32
     bytes_buf_clear(out_path);
     let fname: Array<U8> = [];
     lr_push_hex64(&fname, key_hash);
@@ -2121,87 +2573,59 @@ local fn lr_dewolean_path(cache_dir: &Array<U8>, key_hash: U64, out_path: &Array
     let _ = Path::join(cache_dir, &fname, out_path);
 }
 
-// Compute a deterministic chained hash for a single module `mod_path` given `prev_chain_hash`.
-pub fn lean_dewolean_mod_hash(
-    compiler_path: &Array<U8>,
+// Compute a deterministic 32-byte length-prefixed chained SHA-256 module key and raw source SHA-256
+// (`out_key_src_64 = key_32 || src_32`), keying on `logical_path` while reading bytes from `read_path`.
+pub fn lean_dewolean_mod_sha256_snapped(
+    comp_id_32: &Array<U8>,
     cflags_nul: &Array<U8>,
-    prev_chain_hash: U64,
-    mod_path: &Array<U8>
+    prev_chain_32: &Array<U8>,
+    logical_path: &Array<U8>,
+    read_path: &Array<U8>,
+    out_key_src_64: &Array<U8>
 ) -> U64 {
-    prove DEWOLEAN_VERSION == 3u32
-    var h = 14695981039346656037u64;
-    h = (h ^ prev_chain_hash) * 1099511628211u64;
-    h = lr_fnv1a_update(h, compiler_path);
-    h = (h ^ 255u64) * 1099511628211u64;
-    match dir_stat_bytes(fs_cwd(), compiler_path) {
-        Ok(st) => {
-            h = (h ^ st.size) * 1099511628211u64;
-            h = (h ^ st.mtime_ns) * 1099511628211u64;
-        }
-        Err(_) => { return 0u64; }
-    }
-    h = (h ^ 255u64) * 1099511628211u64;
-    h = lr_fnv1a_update(h, cflags_nul);
-    h = (h ^ 255u64) * 1099511628211u64;
-    h = lr_fnv1a_update(h, mod_path);
-    h = (h ^ 255u64) * 1099511628211u64;
+    prove DEWOLEAN_VERSION == 4u32
+    bytes_buf_clear(out_key_src_64);
+    if comp_id_32.length != 32u32 { return 0u64; }
     let fbody: Array<U8> = [];
-    if !Files::read_path(mod_path, &fbody, LEAN_MAX_FILE_BYTES) { return 0u64; }
-    h = lr_fnv1a_update(h, &fbody);
-    if h == 0u64 { 1u64 } else { h }
+    if !Files::read_path(read_path, &fbody, LEAN_MAX_FILE_BYTES) { return 0u64; }
+    let src_32: Array<U8> = [];
+    let _ = sha256(&fbody, &src_32);
+    if src_32.length != 32u32 { return 0u64; }
+    let st = Sha256State::new();
+    lr_sha256_update_lp_str(&st, "DWV4-MOD");
+    lr_sha256_update_lp(&st, comp_id_32);
+    lr_sha256_update_nul_list(&st, cflags_nul);
+    lr_sha256_update_lp(&st, prev_chain_32);
+    lr_sha256_update_lp(&st, logical_path);
+    lr_sha256_update_lp(&st, &src_32);
+    let key_32: Array<U8> = [];
+    let _ = st.finalize(&key_32);
+    if key_32.length != 32u32 { return 0u64; }
+    lr_append_slice(out_key_src_64, &key_32, 0u32, 32u32);
+    lr_append_slice(out_key_src_64, &src_32, 0u32, 32u32);
+    lr_sha256_key64(&key_32)
 }
 
-// Compute the 63-bit FNV-1a content hash of a proof-stripped interface payload.
-pub fn lean_dewolean_body_hash63(iface_body: &Array<U8>) -> U64 {
-    let h = lr_fnv1a_update(14695981039346656037u64, iface_body) & 9223372036854775807u64;
-    let out = if h == 0u64 { 1u64 } else { h };
-    prove out != 0u64
-    out
-}
-
-// Format the content-bound `.dewolean` v3 interface header line (`-- dewolean_v3_iface_<16hex>\n`)
-// and matching `-F` flag (`dewolean_v3_iface_<16hex>=<body_hash63>`).
-pub fn lean_dewolean_format_iface_tag(
-    key_hash: U64,
+// Format the `.dewolean` v4 interface header line (`-- dewolean_v4_iface <64-hex-sha256>\n`)
+// and return the 64-byte lowercase hex digest in `out_hex64` for `--lean-v4-iface-manifest`.
+pub fn lean_dewolean_format_iface_tag_v4(
     iface_body: &Array<U8>,
     out_hdr: &Array<U8>,
-    out_feat: &Array<U8>
-) -> Unit {
-    prove DEWOLEAN_VERSION == 3u32
+    out_hex64: &Array<U8>
+) -> Bool {
+    prove DEWOLEAN_VERSION == 4u32
     bytes_buf_clear(out_hdr);
-    bytes_buf_clear(out_feat);
-    lr_append_str(out_hdr, "-- dewolean_v3_iface_");
-    lr_push_hex64(out_hdr, key_hash);
+    bytes_buf_clear(out_hex64);
+    let _ = sha256_hex(iface_body, out_hex64);
+    if out_hex64.length != 64u32 { return false; }
+    lr_append_str(out_hdr, "-- dewolean_v4_iface ");
+    lr_append_slice(out_hdr, out_hex64, 0u32, 64u32);
     out_hdr.push(b'\n');
-    lr_append_str(out_feat, "dewolean_v3_iface_");
-    lr_push_hex64(out_feat, key_hash);
-    out_feat.push(b'=');
-    lr_push_u64_decimal(out_feat, lean_dewolean_body_hash63(iface_body));
-}
-
-// Full-header FNV-1a 32-bit checksum covering all 60 non-checksum bytes `[0..40)` and `[44..64)`.
-local fn lr_dewolean_header_chk(raw: &Array<U8>) -> U32 {
-    if raw.length < DEWOLEAN_HEADER_BYTES { return 0u32; }
-    var h = 2166136261u32;
-    var i = 0u32;
-    while i < 40u32 {
-        invariant i <= 40u32
-        decreases 40u32 - i
-        h = (h ^ u32_from_u8(raw[i])) * 16777619u32;
-        i = i + 1u32;
-    }
-    i = 44u32;
-    while i < 64u32 {
-        invariant i <= 64u32
-        decreases 64u32 - i
-        h = (h ^ u32_from_u8(raw[i])) * 16777619u32;
-        i = i + 1u32;
-    }
-    h
+    true
 }
 
 local fn lr_write_file_atomic(path: &Array<U8>, data: &Array<U8>) -> Bool {
-    prove DEWOLEAN_HEADER_BYTES == 64u32
+    prove DEWOLEAN_HEADER_BYTES == 192u32
     let tmp: Array<U8> = [];
     lr_append_slice(&tmp, path, 0u32, path.length);
     lr_append_str(&tmp, ".tmp");
@@ -2212,10 +2636,19 @@ local fn lr_write_file_atomic(path: &Array<U8>, data: &Array<U8>) -> Bool {
     }
 }
 
-local fn lr_dewolean_validate_raw(raw: &Array<U8>, key_hash: U64) -> Bool {
+local fn lr_dewolean_validate_raw_v4(
+    raw: &Array<U8>,
+    key_hash: U64,
+    expect_key_32: &Array<U8>,
+    expect_src_32: &Array<U8>,
+    expect_file_cnt: U32
+) -> Bool {
+    if key_hash == 0u64 || expect_file_cnt == 0u32 { return false; }
+    if expect_key_32.length != 32u32 || expect_src_32.length != 32u32 { return false; }
+    if lr_sha256_key64(expect_key_32) != key_hash { return false; }
     let rlen = raw.length;
     if rlen < DEWOLEAN_HEADER_BYTES { return false; }
-    prove rlen >= 64u32
+    prove rlen >= 192u32
     if raw[0u32] != b'D' || raw[1u32] != b'W' || raw[2u32] != b'L' || raw[3u32] != b'N' {
         return false;
     }
@@ -2224,179 +2657,135 @@ local fn lr_dewolean_validate_raw(raw: &Array<U8>, key_hash: U64) -> Bool {
     let file_cnt = lr_read_u32_le(raw, 12u32);
     let lo = lr_read_u32_le(raw, 16u32);
     let hi = lr_read_u32_le(raw, 20u32);
-    let chk = lr_read_u32_le(raw, 40u32);
-    let rec_sz = lr_read_u32_le(raw, 44u32);
-    let payload_len = lr_read_u32_le(raw, 48u32);
-    let payload_crc = lr_read_u32_le(raw, 52u32);
-    let ax_mask = lr_read_u32_le(raw, 60u32);
-    if ver != DEWOLEAN_VERSION || (flags & 1u32) == 0u32 || (flags & 4294967280u32) != 0u32 {
+    let rec_sz = lr_read_u32_le(raw, 32u32);
+    let payload_len = lr_read_u32_le(raw, 36u32);
+    let stripped_cnt = lr_read_u32_le(raw, 40u32);
+    let kcore_cnt = lr_read_u32_le(raw, 44u32);
+    let ax_mask = lr_read_u32_le(raw, 48u32);
+    if ver != DEWOLEAN_VERSION || (flags & 1u32) == 0u32 || (flags & 4294967264u32) != 0u32 {
         return false;
     }
-    if file_cnt == 0u32 || ((flags & 4u32) != 0u32) != (file_cnt > 1u32) {
+    if file_cnt != expect_file_cnt || ((flags & 4u32) != 0u32) != (file_cnt > 1u32) {
         return false;
     }
-    if (flags & 2u32) != 0u32 && (ax_mask & 16u32) != 0u32 {
+    if ((flags & DEWOLEAN_FLAG_HAS_KCORE) != 0u32) != (kcore_cnt > 0u32) {
+        return false;
+    }
+    if (flags & DEWOLEAN_FLAG_HAS_IFACE) == 0u32 && (payload_len != 0u32 || stripped_cnt != 0u32) {
+        return false;
+    }
+    if (flags & DEWOLEAN_FLAG_HAS_IFACE) != 0u32 && payload_len == 0u32 && stripped_cnt > 0u32 {
+        return false;
+    }
+    if ax_mask > 31u32 || ((flags & 2u32) != 0u32 && (ax_mask & 24u32) != 0u32) {
+        return false;
+    }
+    if lr_read_u32_le(raw, 52u32) != 0u32 || lr_read_u32_le(raw, 56u32) != 0u32 ||
+        lr_read_u32_le(raw, 60u32) != 0u32 {
         return false;
     }
     if payload_len > LEAN_MAX_FILE_BYTES || rec_sz != DEWOLEAN_HEADER_BYTES + payload_len || rlen != rec_sz {
         return false;
     }
-    if u32_pair(lo, hi) != key_hash || chk != lr_dewolean_header_chk(raw) { return false; }
+    if u32_pair(lo, hi) != key_hash { return false; }
+    if !lr_ct_eq_slice32(raw, 64u32, expect_key_32) { return false; }
+    if !lr_ct_eq_slice32(raw, 96u32, expect_src_32) { return false; }
+    let hdr_pfx: Array<U8> = [];
+    lr_append_slice(&hdr_pfx, raw, 0u32, 160u32);
+    let hdr_dig: Array<U8> = [];
+    let _ = sha256(&hdr_pfx, &hdr_dig);
+    if !lr_ct_eq_slice32(raw, 160u32, &hdr_dig) { return false; }
+    let pay_buf: Array<U8> = [];
     if payload_len > 0u32 {
-        let actual_crc = lr_hash_slice_u32(raw, DEWOLEAN_HEADER_BYTES, payload_len);
-        if actual_crc != payload_crc { return false; }
-    } else if payload_crc != 0u32 {
-        return false;
+        lr_append_slice(&pay_buf, raw, DEWOLEAN_HEADER_BYTES, payload_len);
     }
-    true
+    let pay_dig: Array<U8> = [];
+    let _ = sha256(&pay_buf, &pay_dig);
+    lr_ct_eq_slice32(raw, 128u32, &pay_dig)
 }
 
-// Check whether a valid verified `.dewolean` v3 binary environment exists for `key_hash`.
-pub fn lean_dewolean_check(cache_dir: &Array<U8>, key_hash: U64) -> Bool {
-    prove DEWOLEAN_VERSION == 3u32
-    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
+// Check whether a valid `.dewolean` v4 record exists matching full 32-byte key/source digests and `expect_file_cnt`.
+pub fn lean_dewolean_check_v4(
+    cache_dir: &Array<U8>,
+    key_hash: U64,
+    expect_key_32: &Array<U8>,
+    expect_src_32: &Array<U8>,
+    expect_file_cnt: U32
+) -> Bool {
+    prove DEWOLEAN_VERSION == 4u32
+    if cache_dir.length == 0u32 || key_hash == 0u64 || expect_file_cnt == 0u32 { return false; }
+    if expect_key_32.length != 32u32 || expect_src_32.length != 32u32 { return false; }
     let cpath: Array<U8> = [];
     lr_dewolean_path(cache_dir, key_hash, &cpath);
     let raw: Array<U8> = [];
     if !Files::read_path(&cpath, &raw, DEWOLEAN_MAX_FILE_BYTES) { return false; }
-    lr_dewolean_validate_raw(&raw, key_hash)
+    lr_dewolean_validate_raw_v4(&raw, key_hash, expect_key_32, expect_src_32, expect_file_cnt)
 }
 
-// Read and validate the proof-stripped Lean interface payload from a `.dewolean` v3 cache entry.
-pub fn lean_dewolean_read_iface(cache_dir: &Array<U8>, key_hash: U64, out_iface: &Array<U8>) -> Bool {
-    prove DEWOLEAN_HEADER_BYTES == 64u32
+// Read and validate the proof-stripped Lean interface payload from a single-module `.dewolean` v4 entry.
+// Populates `out_meta` (if len >= 3) with `[kcore_thm_cnt, ax_mask, stripped_cic_cnt]`.
+pub fn lean_dewolean_read_iface_v4(
+    cache_dir: &Array<U8>,
+    key_hash: U64,
+    expect_key_32: &Array<U8>,
+    expect_src_32: &Array<U8>,
+    out_iface: &Array<U8>,
+    out_meta: &Array<U32>
+) -> Bool {
+    prove DEWOLEAN_HEADER_BYTES == 192u32
     bytes_buf_clear(out_iface);
+    if out_meta.length >= 3u32 {
+        out_meta[0u32] = 0u32;
+        out_meta[1u32] = 0u32;
+        out_meta[2u32] = 0u32;
+    }
     if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
+    if expect_key_32.length != 32u32 || expect_src_32.length != 32u32 { return false; }
     let cpath: Array<U8> = [];
     lr_dewolean_path(cache_dir, key_hash, &cpath);
     let raw: Array<U8> = [];
     if !Files::read_path(&cpath, &raw, DEWOLEAN_MAX_FILE_BYTES) { return false; }
-    if !lr_dewolean_validate_raw(&raw, key_hash) { return false; }
+    if !lr_dewolean_validate_raw_v4(&raw, key_hash, expect_key_32, expect_src_32, 1u32) { return false; }
     let flags = lr_read_u32_le(&raw, 8u32);
     if (flags & DEWOLEAN_FLAG_HAS_IFACE) == 0u32 { return false; }
-    let payload_len = lr_read_u32_le(&raw, 48u32);
+    let payload_len = lr_read_u32_le(&raw, 36u32);
     if payload_len > 0u32 {
         lr_append_slice(out_iface, &raw, DEWOLEAN_HEADER_BYTES, payload_len);
     }
+    if out_meta.length >= 3u32 {
+        out_meta[0u32] = lr_read_u32_le(&raw, 44u32);
+        out_meta[1u32] = lr_read_u32_le(&raw, 48u32);
+        out_meta[2u32] = lr_read_u32_le(&raw, 40u32);
+    }
     true
 }
 
-// Strip theorem/lemma proof bodies from `mod_path`, write a `.dewolean` v3 proof-stripped
-// cache artifact at `key_hash`, and return the stripped interface in `out_iface`.
-pub fn lean_dewolean_write_mod_v3(
+// Serialize a 192-byte `.dewolean` v4 header + `payload` and write atomically alongside `.olean`.
+// `meta7` = `[flags, file_cnt, decl_cnt, total_bytes, stripped_cnt, kcore_cnt, ax_mask]`.
+local fn lr_dewolean_emit_record_v4(
     cache_dir: &Array<U8>,
-    key_hash: U64,
-    mod_path: &Array<U8>,
-    extra_flags: U32,
-    out_iface: &Array<U8>
+    key_src_64: &Array<U8>,
+    meta7: &Array<U32>,
+    payload: &Array<U8>
 ) -> Bool {
-    prove DEWOLEAN_VERSION == 3u32 && DEWOLEAN_HEADER_BYTES == 64u32
-    bytes_buf_clear(out_iface);
-    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
-    let fbody: Array<U8> = [];
-    if !Files::read_path(mod_path, &fbody, LEAN_MAX_FILE_BYTES) { return false; }
-    let _ = dir_mkdir_all_bytes(fs_cwd(), cache_dir);
-    let stripped_cnt_buf: Array<U32> = [0u32];
-    lean_strip_proof_bodies(&fbody, out_iface, &stripped_cnt_buf);
-    let decl_cnt = lr_count_top_decls(&fbody);
-    let total_bytes = fbody.length;
-    let payload_len = out_iface.length;
+    prove DEWOLEAN_VERSION == 4u32 && DEWOLEAN_HEADER_BYTES == 192u32
+    if cache_dir.length == 0u32 || key_src_64.length != 64u32 || meta7.length < 7u32 { return false; }
+    let payload_len = payload.length;
     if payload_len > LEAN_MAX_FILE_BYTES { return false; }
-    let payload_crc = if payload_len > 0u32 { lr_hash_slice_u32(out_iface, 0u32, payload_len) } else { 0u32 };
-    var export_hash = lr_fnv1a_update(14695981039346656037u64, mod_path);
-    export_hash = lr_fnv1a_update(export_hash, out_iface);
-    let flags = 1u32 | (extra_flags & 2u32) | DEWOLEAN_FLAG_HAS_IFACE;
-    let cpath: Array<U8> = [];
-    lr_dewolean_path(cache_dir, key_hash, &cpath);
-    let raw: Array<U8> = [];
-    raw.push(b'D'); raw.push(b'W'); raw.push(b'L'); raw.push(b'N');
-    lr_push_u32_le(&raw, DEWOLEAN_VERSION);
-    lr_push_u32_le(&raw, flags);
-    lr_push_u32_le(&raw, 1u32);
-    lr_push_u32_le(&raw, u32_low(key_hash));
-    lr_push_u32_le(&raw, u32_high(key_hash));
-    lr_push_u32_le(&raw, u32_low(export_hash));
-    lr_push_u32_le(&raw, u32_high(export_hash));
-    lr_push_u32_le(&raw, decl_cnt);
-    lr_push_u32_le(&raw, total_bytes);
-    lr_push_u32_le(&raw, 0u32);
-    lr_push_u32_le(&raw, DEWOLEAN_HEADER_BYTES + payload_len);
-    lr_push_u32_le(&raw, payload_len);
-    lr_push_u32_le(&raw, payload_crc);
-    lr_push_u32_le(&raw, stripped_cnt_buf[0u32]);
-    lr_push_u32_le(&raw, 0u32);
-    let chk = lr_dewolean_header_chk(&raw);
-    raw[40u32] = u8_from_u32_trunc(chk & 255u32);
-    raw[41u32] = u8_from_u32_trunc((chk >> 8u32) & 255u32);
-    raw[42u32] = u8_from_u32_trunc((chk >> 16u32) & 255u32);
-    raw[43u32] = u8_from_u32_trunc((chk >> 24u32) & 255u32);
-    if payload_len > 0u32 {
-        lr_append_slice(&raw, out_iface, 0u32, payload_len);
-    }
-    if !lr_write_file_atomic(&cpath, &raw) { return false; }
-    let _ = lean_olean_write(cache_dir, key_hash, decl_cnt, 1u32, export_hash, total_bytes);
-    true
-}
-
-// Write a `.dewolean` v3 verified-module binary environment for `key_hash`
-// (embedding the proof-stripped interface payload for single-file `.lean` modules).
-pub fn lean_dewolean_write_env(
-    cache_dir: &Array<U8>,
-    key_hash: U64,
-    files_nul: &Array<U8>,
-    extra_flags: U32
-) -> Bool {
-    prove DEWOLEAN_VERSION == 3u32 && DEWOLEAN_HEADER_BYTES == 64u32
-    if cache_dir.length == 0u32 || key_hash == 0u64 { return false; }
-    let _ = dir_mkdir_all_bytes(fs_cwd(), cache_dir);
-    var file_cnt = 0u32;
-    var decl_cnt = 0u32;
-    var total_bytes = 0u32;
-    var export_hash = 14695981039346656037u64;
-    var has_lean_iface = false;
-    let flen = files_nul.length;
-    let fpath: Array<U8> = [];
-    let fbody: Array<U8> = [];
-    let iface_buf: Array<U8> = [];
-    let stripped_cnt_buf: Array<U32> = [0u32];
-    var p = 0u32;
-    while p < flen {
-        invariant p <= flen
-        decreases flen - p
-        let seg_end = lr_find_nul(files_nul, p);
-        if seg_end > p {
-            bytes_buf_clear(&fpath);
-            lr_append_slice(&fpath, files_nul, p, seg_end - p);
-            export_hash = lr_fnv1a_update(export_hash, &fpath);
-            bytes_buf_clear(&fbody);
-            if !Files::read_path(&fpath, &fbody, LEAN_MAX_FILE_BYTES) {
-                return false;
-            }
-            if file_cnt < LEAN_INVALID_NODE { file_cnt = file_cnt + 1u32; }
-            let dc = lr_count_top_decls(&fbody);
-            if dc <= LEAN_INVALID_NODE - decl_cnt { decl_cnt = decl_cnt + dc; }
-            if fbody.length <= LEAN_INVALID_NODE - total_bytes { total_bytes = total_bytes + fbody.length; }
-            export_hash = (export_hash ^ u32_pair(dc, fbody.length)) * 1099511628211u64;
-            if file_cnt == 1u32 && !lean_olean_is_path(&fpath) {
-                lean_strip_proof_bodies(&fbody, &iface_buf, &stripped_cnt_buf);
-                has_lean_iface = iface_buf.length <= LEAN_MAX_FILE_BYTES;
-            } else {
-                has_lean_iface = false;
-                bytes_buf_clear(&iface_buf);
-                stripped_cnt_buf[0u32] = 0u32;
-            }
-        }
-        if seg_end >= flen || seg_end < p { break; }
-        p = seg_end + 1u32;
-    }
-    if file_cnt == 0u32 { return false; }
-    let payload_len = if has_lean_iface { iface_buf.length } else { 0u32 };
-    let payload_crc = if payload_len > 0u32 { lr_hash_slice_u32(&iface_buf, 0u32, payload_len) } else { 0u32 };
-    let flags = 1u32 | (extra_flags & 2u32) |
-        (if file_cnt > 1u32 { 4u32 } else { 0u32 }) |
-        (if has_lean_iface { DEWOLEAN_FLAG_HAS_IFACE } else { 0u32 });
-    let cpath: Array<U8> = [];
-    lr_dewolean_path(cache_dir, key_hash, &cpath);
+    let flags = meta7[0u32];
+    let file_cnt = meta7[1u32];
+    let decl_cnt = meta7[2u32];
+    let total_bytes = meta7[3u32];
+    let stripped_cnt = meta7[4u32];
+    let kcore_cnt = meta7[5u32];
+    let ax_mask = meta7[6u32];
+    if file_cnt == 0u32 || ax_mask > 31u32 { return false; }
+    if (flags & 2u32) != 0u32 && (ax_mask & 24u32) != 0u32 { return false; }
+    let key_hash = lr_sha256_key64(key_src_64);
+    if key_hash == 0u64 { return false; }
+    let pay_dig: Array<U8> = [];
+    let _ = sha256(payload, &pay_dig);
+    if pay_dig.length != 32u32 { return false; }
     let raw: Array<U8> = [];
     raw.push(b'D'); raw.push(b'W'); raw.push(b'L'); raw.push(b'N');
     lr_push_u32_le(&raw, DEWOLEAN_VERSION);
@@ -2404,27 +2793,104 @@ pub fn lean_dewolean_write_env(
     lr_push_u32_le(&raw, file_cnt);
     lr_push_u32_le(&raw, u32_low(key_hash));
     lr_push_u32_le(&raw, u32_high(key_hash));
-    lr_push_u32_le(&raw, u32_low(export_hash));
-    lr_push_u32_le(&raw, u32_high(export_hash));
     lr_push_u32_le(&raw, decl_cnt);
     lr_push_u32_le(&raw, total_bytes);
-    lr_push_u32_le(&raw, 0u32);
     lr_push_u32_le(&raw, DEWOLEAN_HEADER_BYTES + payload_len);
     lr_push_u32_le(&raw, payload_len);
-    lr_push_u32_le(&raw, payload_crc);
-    lr_push_u32_le(&raw, stripped_cnt_buf[0u32]);
+    lr_push_u32_le(&raw, stripped_cnt);
+    lr_push_u32_le(&raw, kcore_cnt);
+    lr_push_u32_le(&raw, ax_mask);
     lr_push_u32_le(&raw, 0u32);
-    let chk = lr_dewolean_header_chk(&raw);
-    raw[40u32] = u8_from_u32_trunc(chk & 255u32);
-    raw[41u32] = u8_from_u32_trunc((chk >> 8u32) & 255u32);
-    raw[42u32] = u8_from_u32_trunc((chk >> 16u32) & 255u32);
-    raw[43u32] = u8_from_u32_trunc((chk >> 24u32) & 255u32);
+    lr_push_u32_le(&raw, 0u32);
+    lr_push_u32_le(&raw, 0u32);
+    lr_append_slice(&raw, key_src_64, 0u32, 64u32);
+    lr_append_slice(&raw, &pay_dig, 0u32, 32u32);
+    if raw.length != 160u32 { return false; }
+    let hdr_dig: Array<U8> = [];
+    let _ = sha256(&raw, &hdr_dig);
+    if hdr_dig.length != 32u32 { return false; }
+    lr_append_slice(&raw, &hdr_dig, 0u32, 32u32);
     if payload_len > 0u32 {
-        lr_append_slice(&raw, &iface_buf, 0u32, payload_len);
+        lr_append_slice(&raw, payload, 0u32, payload_len);
     }
+    let _ = dir_mkdir_all_bytes(fs_cwd(), cache_dir);
+    let cpath: Array<U8> = [];
+    lr_dewolean_path(cache_dir, key_hash, &cpath);
     if !lr_write_file_atomic(&cpath, &raw) { return false; }
+    let export_hash = lr_sha256_key64(&pay_dig);
     let _ = lean_olean_write(cache_dir, key_hash, decl_cnt, file_cnt, export_hash, total_bytes);
     true
+}
+
+// Strip CIC-verified theorem bodies from `mod_path` (the immutable snapshot path) using
+// compiler-emitted `prov_recs`, re-verifying `sha256(source) == key_src_64[32..64)`, and write a
+// `.dewolean` v4 module cache record. Returns `DEWOLEAN_WRITE_*`.
+pub fn lean_dewolean_write_mod_v4(
+    cache_dir: &Array<U8>,
+    key_src_64: &Array<U8>,
+    mod_path: &Array<U8>,
+    prov_recs: &Array<U32>,
+    extra_flags: U32,
+    out_iface: &Array<U8>
+) -> U32 {
+    returns(r => r <= 3u32)
+    bytes_buf_clear(out_iface);
+    if cache_dir.length == 0u32 || key_src_64.length != 64u32 { return DEWOLEAN_WRITE_ERR; }
+    let fbody: Array<U8> = [];
+    if !Files::read_path(mod_path, &fbody, LEAN_MAX_FILE_BYTES) { return DEWOLEAN_WRITE_ERR; }
+    let actual_src_32: Array<U8> = [];
+    let _ = sha256(&fbody, &actual_src_32);
+    if !lr_ct_eq_slice32(key_src_64, 32u32, &actual_src_32) { return DEWOLEAN_WRITE_ERR; }
+    let stats: Array<U32> = [0u32, 0u32, 0u32];
+    if !lean_strip_proof_bodies_v4(&fbody, prov_recs, out_iface, &stats) {
+        bytes_buf_clear(out_iface);
+        return DEWOLEAN_WRITE_SKIPPED;
+    }
+    let stripped_cnt = stats[0u32];
+    let kcore_cnt = stats[1u32];
+    let ax_mask = stats[2u32];
+    if out_iface.length > LEAN_MAX_FILE_BYTES || ((extra_flags & 2u32) != 0u32 && (ax_mask & 24u32) != 0u32) {
+        bytes_buf_clear(out_iface);
+        return DEWOLEAN_WRITE_SKIPPED;
+    }
+    let flags = 1u32 | (extra_flags & 2u32) | DEWOLEAN_FLAG_HAS_IFACE |
+        (if kcore_cnt > 0u32 { DEWOLEAN_FLAG_HAS_KCORE } else { 0u32 });
+    let decl_cnt = lr_count_top_decls(&fbody);
+    let meta7: Array<U32> = [flags, 1u32, decl_cnt, fbody.length, stripped_cnt, kcore_cnt, ax_mask];
+    if !lr_dewolean_emit_record_v4(cache_dir, key_src_64, &meta7, out_iface) {
+        bytes_buf_clear(out_iface);
+        return DEWOLEAN_WRITE_ERR;
+    }
+    if stripped_cnt > 0u32 { DEWOLEAN_WRITE_OK_STRIPPED } else { DEWOLEAN_WRITE_OK_UNSTRIPPED }
+}
+
+// Write a payload-free whole-graph `.dewolean` v4 record (192 bytes), re-verifying the
+// `DWV4-GSRC` digest from paired `(logical_nul, read_nul)` paths against `key_src_64[32..64)`.
+// `stats3` = `[extra_flags, kcore_cnt, ax_mask]`.
+pub fn lean_dewolean_write_graph_v4_snapped(
+    cache_dir: &Array<U8>,
+    key_src_64: &Array<U8>,
+    logical_nul: &Array<U8>,
+    read_nul: &Array<U8>,
+    stats3: &Array<U32>
+) -> Bool {
+    prove DEWOLEAN_VERSION == 4u32 && DEWOLEAN_HEADER_BYTES == 192u32
+    if cache_dir.length == 0u32 || key_src_64.length != 64u32 || stats3.length < 3u32 { return false; }
+    let extra_flags = stats3[0u32];
+    let kcore_cnt = stats3[1u32];
+    let ax_mask = stats3[2u32];
+    if ax_mask > 31u32 || ((extra_flags & 2u32) != 0u32 && (ax_mask & 24u32) != 0u32) { return false; }
+    let actual_src_32: Array<U8> = [];
+    let counts: Array<U32> = [0u32, 0u32, 0u32];
+    if !lr_dewolean_graph_src_sha256_pairs(logical_nul, read_nul, &actual_src_32, &counts) { return false; }
+    if !lr_ct_eq_slice32(key_src_64, 32u32, &actual_src_32) { return false; }
+    let file_cnt = counts[0u32];
+    let flags = 1u32 | (extra_flags & 2u32) |
+        (if file_cnt > 1u32 { 4u32 } else { 0u32 }) |
+        (if kcore_cnt > 0u32 { DEWOLEAN_FLAG_HAS_KCORE } else { 0u32 });
+    let meta7: Array<U32> = [flags, file_cnt, counts[1u32], counts[2u32], 0u32, kcore_cnt, ax_mask];
+    let empty_pay: Array<U8> = [];
+    lr_dewolean_emit_record_v4(cache_dir, key_src_64, &meta7, &empty_pay)
 }
 
 // ============================================================================
