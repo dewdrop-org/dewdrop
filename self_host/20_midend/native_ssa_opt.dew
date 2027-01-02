@@ -18074,7 +18074,103 @@ const NLC_DELTA_ZERO: U32 = 1
 const NLC_DELTA_PLUS1: U32 = 2
 const NLC_DELTA_NONE: U32 = 3
 
-fn nlc_strip_ext(tape: &InstructionTape, r_in: U32) -> U32 {
+local fn nsl_idom_merge(parents: Words, target: U32, incoming_in: U32) -> Unit {
+    if target >= parents.length { return; }
+    prove target < parents.length
+    var earlier = parents[target];
+    var incoming = incoming_in;
+    if earlier == U32_MAX {
+        parents[target] = incoming;
+        return;
+    }
+    var guard_n = 0u32;
+    while earlier != incoming && guard_n < 1024u32 {
+        invariant guard_n <= 1024u32
+        decreases 1024u32 - guard_n
+        if earlier > incoming {
+            if earlier >= parents.length { earlier = 0u32; break; }
+            let next_e = parents[earlier];
+            if next_e >= earlier { earlier = 0u32; break; }
+            earlier = next_e;
+        } else {
+            if incoming >= parents.length { incoming = 0u32; break; }
+            let next_i = parents[incoming];
+            if next_i >= incoming { incoming = 0u32; break; }
+            incoming = next_i;
+        }
+        guard_n = guard_n + 1u32;
+    }
+    parents[target] = if earlier == incoming { earlier } else { 0u32 };
+}
+
+// Fallthrough-aware O(N) block dominator tree construction: merges ALL explicit
+// OP_BRANCH/OP_EDGE edges AND implicit fallthrough edges from non-terminating blocks,
+// and rejects irreducible backward edges (returns false if CFG is irreducible).
+local fn nsl_build_dom_regions(tape: &InstructionTape, regions: Words, parents: Words) -> Bool {
+    let _ = reset_words(regions, 0u32);
+    let _ = reset_words(parents, 0u32);
+    let n_nodes = tape.len();
+    var i = 0u32;
+    while i < n_nodes {
+        invariant i <= n_nodes
+        decreases n_nodes - i
+        parents.push(U32_MAX);
+        i = i + 1u32;
+    }
+    if n_nodes != 0u32 { parents[0] = 0u32; }
+    var region = 0u32;
+    var can_fallthrough = true;
+    var live = true;
+    var id = 0u32;
+    while id < n_nodes {
+        invariant id <= n_nodes
+        decreases n_nodes - id
+        if id >= TAPE_FIRST_NODE {
+            let op = (&tape.items[id]).kind.raw();
+            if op == OP_BLOCK {
+                if can_fallthrough {
+                    nsl_idom_merge(parents, id, region);
+                }
+                region = id;
+                if parents[id] == U32_MAX { parents[id] = 0u32; }
+                can_fallthrough = true;
+                live = true;
+            } else if op == OP_RETURN || op == OP_UNREACHABLE || op == OP_TRAP || op == OP_MATCH_TABLE {
+                can_fallthrough = false;
+                live = false;
+            } else if live && (op == OP_BRANCH || op == OP_EDGE) {
+                let target = (&tape.items[id]).prop_2;
+                if target >= TAPE_FIRST_NODE && target < n_nodes {
+                    if target > id {
+                        nsl_idom_merge(parents, target, region);
+                    } else if !nso_region_dominates_it(parents, target, region) {
+                        return false;
+                    }
+                }
+                if op == OP_BRANCH {
+                    let nt = (&tape.items[id]).prop_6;
+                    if nt >= TAPE_FIRST_NODE && nt < n_nodes {
+                        if nt > id {
+                            nsl_idom_merge(parents, nt, region);
+                        } else if !nso_region_dominates_it(parents, nt, region) {
+                            return false;
+                        }
+                    }
+                }
+                can_fallthrough = false;
+                live = false;
+            }
+        }
+        regions.push(region);
+        id = id + 1u32;
+    }
+    true
+}
+
+// Strip 32->64 extension only when sound: always allows zero-extension (OP_I64_EXTEND_I32_U
+// and OP_U32_PAIR(_, 0)), and allows sign-extension (OP_I64_EXTEND_I32_S) ONLY when
+// `allow_sext` is true (i.e. IV is proven in [0, I32_MAX]).
+local fn nlc_strip_ext_mode(tape: &InstructionTape, r_in: U32, allow_sext: Bool) -> U32 {
     var cur = nso_unalias_it(tape, r_in);
     let n_nodes = tape.len();
     var guard_n = 0u32;
@@ -18082,7 +18178,7 @@ fn nlc_strip_ext(tape: &InstructionTape, r_in: U32) -> U32 {
         invariant guard_n <= 4u32
         decreases 4u32 - guard_n
         let op = (&tape.items[cur]).kind.raw();
-        if op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S {
+        if op == OP_I64_EXTEND_I32_U || (allow_sext && op == OP_I64_EXTEND_I32_S) {
             cur = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
         } else if op == OP_U32_PAIR {
             let hi = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
@@ -18117,17 +18213,22 @@ local fn nlc_const_disp_dir(tape: &InstructionTape, node: U32, aop: U32, w64: U6
 
 // Returns NLC_DELTA_MINUS1 (0) if `r` == iv - 1, NLC_DELTA_ZERO (1) if `r` == iv,
 // NLC_DELTA_PLUS1 (2) if `r` == iv + 1, else NLC_DELTA_NONE (3).
-fn nlc_iv_delta(tape: &InstructionTape, r_in: U32, iv_phi: U32) -> U32 {
+// Preserves extension kind (`allow_sext`) and arithmetic width (never matches 32-bit
+// wrapping add/sub against a 64-bit IV).
+local fn nlc_iv_delta_mode(tape: &InstructionTape, r_in: U32, iv_phi: U32, allow_sext: Bool) -> U32 {
     returns(d => d <= NLC_DELTA_NONE)
-    let r = nlc_strip_ext(tape, r_in);
-    if r == iv_phi { return NLC_DELTA_ZERO; }
     let n_nodes = tape.len();
+    if iv_phi < TAPE_FIRST_NODE || iv_phi >= n_nodes { return NLC_DELTA_NONE; }
+    let iv_wide = is_wide((&tape.items[iv_phi]).item_type.raw());
+    let r = if iv_wide { nso_unalias_it(tape, r_in) } else { nlc_strip_ext_mode(tape, r_in, allow_sext) };
+    if r == iv_phi { return NLC_DELTA_ZERO; }
     if r < TAPE_FIRST_NODE || r >= n_nodes { return NLC_DELTA_NONE; }
     prove r >= TAPE_FIRST_NODE && r < n_nodes
     let op = (&tape.items[r]).kind.raw();
+    if iv_wide && (op == OP_I32_ADD || op == OP_I32_SUB) { return NLC_DELTA_NONE; }
     if op == OP_I32_ADD || op == OP_I64_ADD {
-        let al = nlc_strip_ext(tape, (&tape.items[r]).prop_1);
-        let ar = nlc_strip_ext(tape, (&tape.items[r]).prop_2);
+        let al = if iv_wide || op == OP_I32_ADD { nso_unalias_it(tape, (&tape.items[r]).prop_1) } else { nlc_strip_ext_mode(tape, (&tape.items[r]).prop_1, allow_sext) };
+        let ar = if iv_wide || op == OP_I32_ADD { nso_unalias_it(tape, (&tape.items[r]).prop_2) } else { nlc_strip_ext_mode(tape, (&tape.items[r]).prop_2, allow_sext) };
         if al == iv_phi {
             let cd = nlc_const_disp_dir(tape, ar, op, 1u64);
             if cd == 1u32 { return NLC_DELTA_PLUS1; }
@@ -18139,8 +18240,8 @@ fn nlc_iv_delta(tape: &InstructionTape, r_in: U32, iv_phi: U32) -> U32 {
             if cd == 2u32 { return NLC_DELTA_MINUS1; }
         }
     } else if op == OP_I32_SUB || op == OP_I64_SUB {
-        let al = nlc_strip_ext(tape, (&tape.items[r]).prop_1);
-        let ar = nlc_strip_ext(tape, (&tape.items[r]).prop_2);
+        let al = if iv_wide || op == OP_I32_SUB { nso_unalias_it(tape, (&tape.items[r]).prop_1) } else { nlc_strip_ext_mode(tape, (&tape.items[r]).prop_1, allow_sext) };
+        let ar = nso_unalias_it(tape, (&tape.items[r]).prop_2);
         if al == iv_phi {
             let cd = nlc_const_disp_dir(tape, ar, op, 1u64);
             if cd == 1u32 { return NLC_DELTA_MINUS1; }
@@ -18150,31 +18251,37 @@ fn nlc_iv_delta(tape: &InstructionTape, r_in: U32, iv_phi: U32) -> U32 {
     NLC_DELTA_NONE
 }
 
-// Returns NLC_DELTA_MINUS1..NLC_DELTA_PLUS1 if `off_r` == (iv + d) * w, else NLC_DELTA_NONE.
-fn nlc_scaled_iv_delta(tape: &InstructionTape, off_in: U32, iv_phi: U32, w: U32) -> U32 {
+// Returns NLC_DELTA_MINUS1..NLC_DELTA_PLUS1 if `off_in` == (iv + d) * w, else NLC_DELTA_NONE.
+// `mode_flags`: bit0 = allow_sext, bit1 = addr_is_64 (for 64-bit addresses, require 64-bit
+// scaling so 32-bit wrapping mul/shift before extension is never conflated with 64-bit).
+local fn nlc_scaled_iv_delta_mode(tape: &InstructionTape, off_in: U32, iv_phi: U32, w: U32, mode_flags: U32) -> U32 {
     returns(d => d <= NLC_DELTA_NONE)
-    let r = nlc_strip_ext(tape, off_in);
-    if w == 1u32 { return nlc_iv_delta(tape, r, iv_phi); }
+    let allow_sext = (mode_flags & 1u32) != 0u32;
+    let addr_is_64 = (mode_flags & 2u32) != 0u32;
+    if w == 1u32 {
+        return nlc_iv_delta_mode(tape, off_in, iv_phi, allow_sext);
+    }
+    let r = nso_unalias_it(tape, off_in);
     let n_nodes = tape.len();
     if r < TAPE_FIRST_NODE || r >= n_nodes { return NLC_DELTA_NONE; }
     prove r >= TAPE_FIRST_NODE && r < n_nodes
     let op = (&tape.items[r]).kind.raw();
     let want_sh = if w == 2u32 { 1u64 } else if w == 4u32 { 2u64 } else if w == 8u32 { 3u64 } else { 99u64 };
-    if op == OP_I64_SHL || op == OP_I32_SHL {
+    if (addr_is_64 && op == OP_I64_SHL) || (!addr_is_64 && op == OP_I32_SHL) {
         let sl = nso_unalias_it(tape, (&tape.items[r]).prop_1);
         let sr = nso_unalias_it(tape, (&tape.items[r]).prop_2);
         if sr >= TAPE_FIRST_NODE && sr < n_nodes && (&tape.items[sr]).kind.raw() == OP_CONST && nso_const_bits_it(tape, sr) == want_sh {
-            return nlc_iv_delta(tape, sl, iv_phi);
+            return nlc_iv_delta_mode(tape, sl, iv_phi, allow_sext);
         }
-    } else if op == OP_I64_MUL || op == OP_I32_MUL {
+    } else if (addr_is_64 && op == OP_I64_MUL) || (!addr_is_64 && op == OP_I32_MUL) {
         let ml = nso_unalias_it(tape, (&tape.items[r]).prop_1);
         let mr = nso_unalias_it(tape, (&tape.items[r]).prop_2);
         let w64 = u32_pair(w, 0u32);
         if mr >= TAPE_FIRST_NODE && mr < n_nodes && (&tape.items[mr]).kind.raw() == OP_CONST && nso_const_bits_it(tape, mr) == w64 {
-            return nlc_iv_delta(tape, ml, iv_phi);
+            return nlc_iv_delta_mode(tape, ml, iv_phi, allow_sext);
         }
         if ml >= TAPE_FIRST_NODE && ml < n_nodes && (&tape.items[ml]).kind.raw() == OP_CONST && nso_const_bits_it(tape, ml) == w64 {
-            return nlc_iv_delta(tape, mr, iv_phi);
+            return nlc_iv_delta_mode(tape, mr, iv_phi, allow_sext);
         }
     }
     NLC_DELTA_NONE
@@ -18183,65 +18290,72 @@ fn nlc_scaled_iv_delta(tape: &InstructionTape, off_in: U32, iv_phi: U32, w: U32)
 // Parse a raw OP_MEM_LOAD / OP_MEM_STORE address into u32_pair(base_alloca, delta)
 // where delta in {NLC_DELTA_MINUS1, NLC_DELTA_ZERO, NLC_DELTA_PLUS1}.
 // Returns 0u64 if not matching a non-escaping OP_STACK_ALLOCA + (iv + d) * w.
-fn nlc_parse_base_iv(tape: &InstructionTape, addr_in: U32, iv_phi: U32, w: U32, base_ok: Words) -> U64 {
+local fn nlc_parse_base_iv(tape: &InstructionTape, addr_in: U32, iv_phi: U32, w_sext: U64, base_ok: Words) -> U64 {
     let n_nodes = tape.len();
     let addr = nso_unalias_it(tape, addr_in);
     if addr < TAPE_FIRST_NODE || addr >= n_nodes { return 0u64; }
     let aop = (&tape.items[addr]).kind.raw();
     if aop != OP_I64_ADD && aop != OP_I32_ADD { return 0u64; }
     prove addr >= TAPE_FIRST_NODE && addr < n_nodes
+    let w = u32_low(w_sext);
+    let mflags = (u32_high(w_sext) & 1u32) | (if aop == OP_I64_ADD { 2u32 } else { 0u32 });
     let l = nso_unalias_it(tape, (&tape.items[addr]).prop_1);
     let r = nso_unalias_it(tape, (&tape.items[addr]).prop_2);
     if l >= TAPE_FIRST_NODE && l < n_nodes && base_ok[l] == 1u32 {
-        let d = nlc_scaled_iv_delta(tape, r, iv_phi, w);
+        let d = nlc_scaled_iv_delta_mode(tape, r, iv_phi, w, mflags);
         if d <= NLC_DELTA_PLUS1 { return u32_pair(l, d); }
     }
     if r >= TAPE_FIRST_NODE && r < n_nodes && base_ok[r] == 1u32 {
-        let d = nlc_scaled_iv_delta(tape, l, iv_phi, w);
+        let d = nlc_scaled_iv_delta_mode(tape, l, iv_phi, w, mflags);
         if d <= NLC_DELTA_PLUS1 { return u32_pair(r, d); }
     }
     0u64
 }
 
-fn nlc_parse_mem_addr(tape: &InstructionTape, addr_in: U32, iv_phi: U32, w: U32, base_ok: Words) -> U64 {
-    let direct = nlc_parse_base_iv(tape, addr_in, iv_phi, w, base_ok);
+local fn nlc_parse_mem_addr(tape: &InstructionTape, addr_in: U32, iv_phi: U32, w_sext: U64, base_ok: Words) -> U64 {
+    let direct = nlc_parse_base_iv(tape, addr_in, iv_phi, w_sext, base_ok);
     if direct != 0u64 { return direct; }
     let n_nodes = tape.len();
     let addr = nso_unalias_it(tape, addr_in);
     if addr < TAPE_FIRST_NODE || addr >= n_nodes { return 0u64; }
     prove addr >= TAPE_FIRST_NODE && addr < n_nodes
     let aop = (&tape.items[addr]).kind.raw();
+    let w = u32_low(w_sext);
     let w64 = u32_pair(w, 0u32);
     if aop == OP_I64_SUB || aop == OP_I32_SUB {
         let l = nso_unalias_it(tape, (&tape.items[addr]).prop_1);
         let r = nso_unalias_it(tape, (&tape.items[addr]).prop_2);
         let cd = nlc_const_disp_dir(tape, r, aop, w64);
         if cd != 0u32 {
-            let inner = nlc_parse_base_iv(tape, l, iv_phi, w, base_ok);
+            let inner = nlc_parse_base_iv(tape, l, iv_phi, w_sext, base_ok);
             if inner != 0u64 && u32_high(inner) == NLC_DELTA_ZERO {
-                return u32_pair(u32_low(inner), if cd == 1u32 { NLC_DELTA_MINUS1 } else { NLC_DELTA_PLUS1 });
+                let expected_inner_add = if aop == OP_I64_SUB { OP_I64_ADD } else { OP_I32_ADD };
+                if (&tape.items[l]).kind.raw() == expected_inner_add {
+                    return u32_pair(u32_low(inner), if cd == 1u32 { NLC_DELTA_MINUS1 } else { NLC_DELTA_PLUS1 });
+                }
             }
         }
         return 0u64;
     }
     if aop != OP_I64_ADD && aop != OP_I32_ADD { return 0u64; }
+    let mflags = (u32_high(w_sext) & 1u32) | (if aop == OP_I64_ADD { 2u32 } else { 0u32 });
     let l = nso_unalias_it(tape, (&tape.items[addr]).prop_1);
     let r = nso_unalias_it(tape, (&tape.items[addr]).prop_2);
     let cd_r = nlc_const_disp_dir(tape, r, aop, w64);
     if cd_r != 0u32 {
-        let inner = nlc_parse_base_iv(tape, l, iv_phi, w, base_ok);
-        if inner != 0u64 && u32_high(inner) == NLC_DELTA_ZERO {
+        let inner = nlc_parse_base_iv(tape, l, iv_phi, w_sext, base_ok);
+        if inner != 0u64 && u32_high(inner) == NLC_DELTA_ZERO && (&tape.items[l]).kind.raw() == aop {
             return u32_pair(u32_low(inner), if cd_r == 1u32 { NLC_DELTA_PLUS1 } else { NLC_DELTA_MINUS1 });
         }
     }
     let cd_l = nlc_const_disp_dir(tape, l, aop, w64);
     if cd_l != 0u32 {
-        let inner = nlc_parse_base_iv(tape, r, iv_phi, w, base_ok);
-        if inner != 0u64 && u32_high(inner) == NLC_DELTA_ZERO {
+        let inner = nlc_parse_base_iv(tape, r, iv_phi, w_sext, base_ok);
+        if inner != 0u64 && u32_high(inner) == NLC_DELTA_ZERO && (&tape.items[r]).kind.raw() == aop {
             return u32_pair(u32_low(inner), if cd_l == 1u32 { NLC_DELTA_PLUS1 } else { NLC_DELTA_MINUS1 });
         }
     }
-    if l >= TAPE_FIRST_NODE && l < n_nodes && nlc_scaled_iv_delta(tape, r, iv_phi, w) == NLC_DELTA_ZERO {
+    if l >= TAPE_FIRST_NODE && l < n_nodes && nlc_scaled_iv_delta_mode(tape, r, iv_phi, w, mflags) == NLC_DELTA_ZERO {
         let lop = (&tape.items[l]).kind.raw();
         if lop == aop {
             let ll = nso_unalias_it(tape, (&tape.items[l]).prop_1);
@@ -18263,7 +18377,7 @@ fn nlc_parse_mem_addr(tape: &InstructionTape, addr_in: U32, iv_phi: U32, w: U32,
             }
         }
     }
-    if r >= TAPE_FIRST_NODE && r < n_nodes && nlc_scaled_iv_delta(tape, l, iv_phi, w) == NLC_DELTA_ZERO {
+    if r >= TAPE_FIRST_NODE && r < n_nodes && nlc_scaled_iv_delta_mode(tape, l, iv_phi, w, mflags) == NLC_DELTA_ZERO {
         let rop = (&tape.items[r]).kind.raw();
         if rop == aop {
             let rl = nso_unalias_it(tape, (&tape.items[r]).prop_1);
@@ -18286,6 +18400,82 @@ fn nlc_parse_mem_addr(tape: &InstructionTape, addr_in: U32, iv_phi: U32, w: U32,
         }
     }
     0u64
+}
+
+// Verify the prefix (body_blk .. l_prev) cannot trap with any different reason or
+// perform side effects before `l_prev`, so hoisting the preheader seed preserves exact
+// trap semantics and trap reasons. For Direction B (`iv - 1` with init >= 1), a checked
+// load from the exact same array/view at `iv` (`delta == 0`) with identical `svc` is safe
+// because on iter 0 (`init >= 1`), `len < init` traps with the same OOB reason on both
+// `init` and `init - 1`, and `len == init` succeeds on `init - 1` then still traps on `init`.
+local fn nlc_body_prefix_trap_safe(
+    tape: &InstructionTape,
+    derived: Words,
+    base_ok: Words,
+    blk_lprev: U64,
+    base_iv: U64,
+    mode_svc: U64
+) -> Bool {
+    let n_nodes = tape.len();
+    let body_blk = u32_low(blk_lprev);
+    let l_prev = u32_high(blk_lprev);
+    if body_blk < TAPE_FIRST_NODE || l_prev <= body_blk || l_prev >= n_nodes { return false; }
+    prove body_blk < l_prev
+    let base_id = u32_low(base_iv);
+    let iv_phi = u32_high(base_iv);
+    let mode_w = u32_low(mode_svc);
+    let is_arr = (mode_w & 1u32) != 0u32;
+    let dir_m1 = (mode_w & 2u32) != 0u32;
+    let want_svc = u32_high(mode_svc);
+    var k = body_blk + 1u32;
+    while k < l_prev {
+        invariant k <= l_prev
+        decreases l_prev - k
+        let op = (&tape.items[k]).kind.raw();
+        if op == OP_BLOCK || op == OP_EDGE || op == OP_EDGE_MOVE || op == OP_DEBUG ||
+            op == OP_TOMBSTONE || op == OP_ALIAS || op == OP_CONST || op == OP_ARG_LINK ||
+            op == OP_REBRAND || op == OP_U32_PAIR || op == OP_BINDING ||
+            op == OP_MUTABLE_SNAPSHOT || op == OP_RANGE_FACT || op == OP_RANGE_SCOPE ||
+            op == OP_BOOL_PROOF || op == OP_TAG_FACT || op == OP_LOOP_CONTEXT ||
+            op == OP_PATTERN_STATE || op == OP_PATTERN_BINDING || op == OP_PLANNER_BARRIER ||
+            native_ifconv_pure_op(tape, k) {
+            k = k + 1u32;
+            continue;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = (&tape.items[k]).prop_1 & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_LEN32 || svc == SVC_ARRAY_LEN64 ||
+                svc == SVC_VIEW_LEN32 || svc == SVC_VIEW_LEN64 {
+                k = k + 1u32;
+                continue;
+            }
+            if is_arr && dir_m1 && svc == want_svc {
+                let a0 = (&tape.items[k]).prop_2;
+                let a1 = if a0 >= TAPE_FIRST_NODE && a0 < k { (&tape.items[a0]).prop_2 } else { 0u32 };
+                if a1 >= TAPE_FIRST_NODE && a1 < k &&
+                    nso_unalias_it(tape, (&tape.items[a0]).prop_1) == base_id &&
+                    nso_unalias_it(tape, (&tape.items[a1]).prop_1) == iv_phi {
+                    k = k + 1u32;
+                    continue;
+                }
+            }
+            return false;
+        }
+        if op == OP_MEM_LOAD && !is_arr {
+            let mf = mem_op_flags_it(tape, k);
+            if (mf & (416u32 | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT)) == 0u32 {
+                let addr = nso_unalias_it(tape, (&tape.items[k]).prop_1);
+                let da = if addr >= TAPE_FIRST_NODE && addr < n_nodes { derived[addr] } else { 0u32 };
+                if da != 0u32 && base_ok[da] == 1u32 {
+                    k = k + 1u32;
+                    continue;
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+    true
 }
 
 fn nlc_trip_ge_2(cop: U32, init_bits: U64, lim_bits: U64) -> Bool {
@@ -18656,12 +18846,12 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
         if !any_surv_base { return result_in; }
     }
 
-    // 2. Collect CFG preds / pre_edge / back_edge / blk_of / br_pred / has_phi + value regions.
+    // 2. Collect CFG preds / pre_edge / back_edge / blk_of / br_pred / has_phi + fallthrough-aware dom tree.
     let reg_buf: Array<U32> = [];
     let par_buf: Array<U32> = [];
     let regions = &reg_buf;
     let parents = &par_buf;
-    let _ = nso_value_regions_it(tape, regions, parents);
+    if !nsl_build_dom_regions(tape, regions, parents) { return result_in; }
 
     let preds_buf: Array<U32> = [];
     let preds = &preds_buf;
@@ -18792,7 +18982,7 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
             hdr = hdr + 1u32; continue;
         }
 
-        // Find header cmp + br + iv_phi
+        // Find header cmp + br + iv_phi (strict allow-list: zero calls, guards, mem/effect ops, or traps in [hdr..br])
         var br = 0u32;
         var cmp = 0u32;
         var hdr_ok = true;
@@ -18806,7 +18996,16 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
                 sop == OP_I64_GT_U || sop == OP_I64_GT_S || sop == OP_I64_GE_U || sop == OP_I64_GE_S {
                 if cmp != 0u32 { hdr_ok = false; break; }
                 cmp = scan;
-            } else if sop == OP_BLOCK || sop == OP_EDGE || sop == OP_CALL || sop == OP_MEM_STORE || sop == OP_RUNTIME_CALL {
+            } else if sop == OP_PHI {
+                if (&tape.items[scan]).prop_2 != hdr { hdr_ok = false; break; }
+            } else if sop == OP_DEBUG || sop == OP_TOMBSTONE || sop == OP_ALIAS || sop == OP_CONST ||
+                sop == OP_REBRAND || sop == OP_U32_PAIR || sop == OP_EDGE_MOVE ||
+                sop == OP_BINDING || sop == OP_MUTABLE_SNAPSHOT || sop == OP_RANGE_FACT ||
+                sop == OP_RANGE_SCOPE || sop == OP_BOOL_PROOF || sop == OP_TAG_FACT ||
+                sop == OP_LOOP_CONTEXT || sop == OP_PATTERN_STATE || sop == OP_PATTERN_BINDING ||
+                sop == OP_PLANNER_BARRIER || native_ifconv_pure_op(tape, scan) {
+                // Pure non-trapping header instruction.
+            } else {
                 hdr_ok = false; break;
             }
             scan = scan + 1u32;
@@ -18864,7 +19063,10 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
             next_iv <= body_blk || next_iv >= be {
             hdr = hdr + 1u32; continue;
         }
-        if nlc_iv_delta(tape, next_iv, iv_phi) != NLC_DELTA_PLUS1 {
+        let allow_sext = (cop == OP_I32_LT_S || cop == OP_I32_LE_S) ||
+            (lim_is_const && (cop == OP_I32_LT_U || cop == OP_I32_LE_U) && u32_low(nso_const_bits_it(tape, lim_r)) <= 0x7FFF_FFFFu32);
+        let allow_sext_u = if allow_sext { 1u32 } else { 0u32 };
+        if nlc_iv_delta_mode(tape, next_iv, iv_phi, allow_sext) != NLC_DELTA_PLUS1 {
             hdr = hdr + 1u32; continue;
         }
         let init_bits = nso_const_bits_it(tape, init_iv);
@@ -18886,7 +19088,8 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
             }
         }
 
-        // Require straight-line body (allowing trivial 1-pred non-phi C `for` continue blocks)
+        // Require straight-line body (allowing trivial 1-pred non-phi C `for` continue blocks).
+        // Classify OP_MEM_LOAD (600) and OP_MEM_STORE (601) BEFORE `native_effect_op`!
         var body_ok = true;
         var body_has_mem_store = false;
         var nonfresh_store_cnt = 0u32;
@@ -18894,14 +19097,18 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
         var br_r = body_blk + 1u32;
         while br_r < be {
             let bop = (&tape.items[br_r]).kind.raw();
-            if bop == OP_BRANCH || bop == OP_CALL || bop == OP_CALL_INDIRECT || bop == OP_PHI ||
+            if bop == OP_MEM_LOAD {
+                if (mem_op_flags_it(tape, br_r) & 416u32) != 0u32 { body_ok = false; break; }
+            } else if bop == OP_MEM_STORE {
+                if (mem_op_flags_it(tape, br_r) & 416u32) != 0u32 { body_ok = false; break; }
+                body_has_mem_store = true;
+            } else if bop == OP_BRANCH || bop == OP_CALL || bop == OP_CALL_INDIRECT || bop == OP_PHI ||
                 bop == OP_TRAP || bop == OP_UNREACHABLE || bop == OP_RETURN ||
                 bop == OP_OBJECT_STORE || bop == OP_OBJECT_REPLACE || bop == OP_OBJECT_REGION ||
                 bop == OP_SCRATCH_MARK || bop == OP_SCRATCH_RESTORE || bop == OP_BLACK_BOX ||
                 (bop >= OP_PACKED_MEM_FIRST && (packed_mem_op(bop) || native_effect_op(bop))) {
                 body_ok = false; break;
-            }
-            if bop == OP_BLOCK {
+            } else if bop == OP_BLOCK {
                 if preds[br_r] != 1u32 || (&tape.items[br_r]).prop_2 != 0u32 {
                     body_ok = false; break;
                 }
@@ -18911,8 +19118,6 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
                     etgt <= br_r || etgt >= be || (&tape.items[etgt]).kind.raw() != OP_BLOCK || preds[etgt] != 1u32 {
                     body_ok = false; break;
                 }
-            } else if bop == OP_MEM_STORE {
-                body_has_mem_store = true;
             } else if bop == OP_RUNTIME_CALL {
                 let svc = (&tape.items[br_r]).prop_1 & RUNTIME_SVC_MASK;
                 if svc != SVC_ARRAY_GET32 && svc != SVC_ARRAY_SET32 &&
@@ -18978,9 +19183,9 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
                         cb_flags0.push(0u32); cb_ty0.push(0u32);
                     }
                     if bi < cb_base.length {
-                        let non_plain = (mf & (32u32 | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT)) != 0u32 ||
+                        let non_plain = (mf & (416u32 | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT)) != 0u32 ||
                             (w != 1u32 && w != 2u32 && w != 4u32 && w != 8u32);
-                        let parsed = if non_plain { 0u64 } else { nlc_parse_mem_addr(tape, addr, iv_phi, w, base_ok) };
+                        let parsed = if non_plain { 0u64 } else { nlc_parse_mem_addr(tape, addr, iv_phi, u32_pair(w, allow_sext_u), base_ok) };
                         if non_plain || parsed == 0u64 || u32_low(parsed) != da {
                             if bop == OP_MEM_STORE { cb_bad[bi] = 1u32; }
                         } else {
@@ -19044,7 +19249,7 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
                             }
                             if bi < cb_base.length {
                                 let idx_r = nso_unalias_it(tape, (&tape.items[a1]).prop_1);
-                                let delta = nlc_iv_delta(tape, idx_r, iv_phi);
+                                let delta = nlc_iv_delta_mode(tape, idx_r, iv_phi, allow_sext);
                                 if delta == NLC_DELTA_NONE {
                                     if is_s { cb_bad[bi] = 1u32; }
                                 } else if is_g {
@@ -19194,28 +19399,30 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
                         }
                     }
                     if arg_ok {
-                        let idx_it = items.length / 14u32;
                         let mode_w = (if is_arr != 0u32 { 1u32 } else { 0u32 }) | (if dir_m1 { 2u32 } else { 0u32 });
-                        items.push(hdr);
-                        items.push(pe);
-                        items.push(be);
-                        items.push(mode_w);
-                        items.push(base_id);
-                        items.push(init_iv);
-                        items.push(l_prev);
-                        items.push(carry_val);
-                        items.push(lf);
-                        items.push(ty);
-                        items.push(need_guard);
-                        items.push(cop);
-                        items.push(lim_r);
-                        items.push(exit_blk);
-                        if need_guard != 0u32 { any_need_guard = true; }
-                        skip_node[l_prev] = 1u32;
-                        load_item[l_prev] = idx_it + 1u32;
-                        if is_arr != 0u32 {
-                            skip_node[la0] = 1u32;
-                            skip_node[la1] = 1u32;
+                        if nlc_body_prefix_trap_safe(tape, derived, base_ok, u32_pair(body_blk, l_prev), u32_pair(base_id, iv_phi), u32_pair(mode_w, lf)) {
+                            let idx_it = items.length / 14u32;
+                            items.push(hdr);
+                            items.push(pe);
+                            items.push(be);
+                            items.push(mode_w);
+                            items.push(base_id);
+                            items.push(init_iv);
+                            items.push(l_prev);
+                            items.push(carry_val);
+                            items.push(lf);
+                            items.push(ty);
+                            items.push(need_guard);
+                            items.push(cop);
+                            items.push(lim_r);
+                            items.push(exit_blk);
+                            if need_guard != 0u32 { any_need_guard = true; }
+                            skip_node[l_prev] = 1u32;
+                            load_item[l_prev] = idx_it + 1u32;
+                            if is_arr != 0u32 {
+                                skip_node[la0] = 1u32;
+                                skip_node[la1] = 1u32;
+                            }
                         }
                     }
                 }
@@ -19265,7 +19472,21 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
             invariant ur >= TAPE_FIRST_NODE && ur <= n_nodes
             decreases n_nodes - ur
             let uop = (&tape.items[ur]).kind.raw();
-            if uop != OP_TOMBSTONE && uop != OP_DEBUG && uop != OP_CONST && uop != OP_PARAM &&
+            if uop == OP_EDGE_MOVE {
+                // Only `prop_1` is the incoming SSA value; evaluate its use location at the owning edge (`prop_4`).
+                let oe = (&tape.items[ur]).prop_4;
+                let eff_u_tag = if oe >= TAPE_FIRST_NODE && oe < n_nodes { node_gloop[oe] } else { 0u32 };
+                let raw_ms = (&tape.items[ur]).prop_1;
+                if raw_ms >= TAPE_FIRST_NODE && raw_ms < n_nodes {
+                    let mv_src = nso_unalias_it(tape, raw_ms);
+                    if mv_src >= TAPE_FIRST_NODE && mv_src < n_nodes {
+                        let v_tag = node_gloop[mv_src];
+                        if v_tag != 0u32 && eff_u_tag != v_tag {
+                            gloop_esc[v_tag - 1u32] = 1u32;
+                        }
+                    }
+                }
+            } else if uop != OP_TOMBSTONE && uop != OP_DEBUG && uop != OP_CONST && uop != OP_PARAM &&
                 uop != OP_PARAM_U8 && uop != OP_BLOCK && uop != OP_BRANCH && uop != OP_EDGE &&
                 uop != OP_BINDING && uop != OP_MUTABLE_SNAPSHOT && uop != OP_RANGE_FACT &&
                 uop != OP_RANGE_SCOPE && uop != OP_BOOL_PROOF && uop != OP_LOOP_CONTEXT {
@@ -19282,14 +19503,7 @@ fn native_loop_carry_load_fwd(tape: &InstructionTape, result_in: U32, sc: &Miden
                             if v >= TAPE_FIRST_NODE && v < n_nodes {
                                 let v_tag = node_gloop[v];
                                 if v_tag != 0u32 && u_tag != v_tag {
-                                    // For OP_EDGE_MOVE, check the owning edge's loop tag rather than the move row's tag.
-                                    let eff_u_tag = if uop == OP_EDGE_MOVE {
-                                        let oe = (&tape.items[ur]).prop_4;
-                                        if oe >= TAPE_FIRST_NODE && oe < n_nodes { node_gloop[oe] } else { 0u32 }
-                                    } else { u_tag };
-                                    if eff_u_tag != v_tag {
-                                        gloop_esc[v_tag - 1u32] = 1u32;
-                                    }
+                                    gloop_esc[v_tag - 1u32] = 1u32;
                                 }
                             }
                         }
@@ -19518,41 +19732,85 @@ struct NslCtx {
     dom_next: Words
 }
 
-local fn nsl_decomp_scaled_idx(tape: &InstructionTape, off_in: U32) -> U64 {
-    // Returns u32_pair(idx, scale_code) where scale_code in 1..4 (shift 0..3), or 0u64.
+// Unwrap at most one 32->64 extension and return u32_pair(inner_node, ext_kind) where
+// ext_kind is 0 (none), 1 (zext32: OP_I64_EXTEND_I32_U or OP_U32_PAIR(_, 0)), or 2 (sext32).
+local fn nsl_unwrap_one_ext(tape: &InstructionTape, node_in: U32) -> U64 {
+    returns(p => u32_high(p) <= 2u32)
     let n_nodes = tape.len();
-    let r = nlc_strip_ext(tape, off_in);
+    let cur = nso_unalias_it(tape, node_in);
+    if cur < TAPE_FIRST_NODE || cur >= n_nodes { return u32_pair(cur, 0u32); }
+    prove cur >= TAPE_FIRST_NODE && cur < n_nodes
+    let op = (&tape.items[cur]).kind.raw();
+    if op == OP_I64_EXTEND_I32_U {
+        return u32_pair(nso_unalias_it(tape, (&tape.items[cur]).prop_1), 1u32);
+    }
+    if op == OP_I64_EXTEND_I32_S {
+        return u32_pair(nso_unalias_it(tape, (&tape.items[cur]).prop_1), 2u32);
+    }
+    if op == OP_U32_PAIR {
+        let hi = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+        if hi >= TAPE_FIRST_NODE && hi < n_nodes && (&tape.items[hi]).kind.raw() == OP_CONST && nso_const_bits_it(tape, hi) == 0u64 {
+            return u32_pair(nso_unalias_it(tape, (&tape.items[cur]).prop_1), 1u32);
+        }
+    }
+    u32_pair(cur, 0u32)
+}
+
+// Decompose a scaled offset preserving exact outer extension kind, scale width (32 vs 64),
+// shift amount (0..3), and inner extension kind in an 8-bit lossless shape tag:
+//   bits 0..1: inner_ext (0=none, 1=zext32, 2=sext32)
+//   bits 2..3: scale_sh  (0..3)
+//   bits 4..5: scale_w   (0=none, 1=32-bit, 2=64-bit)
+//   bits 6..7: outer_ext (0=none, 1=zext32, 2=sext32)
+local fn nsl_decomp_scaled_idx(tape: &InstructionTape, off_in: U32) -> U64 {
+    let n_nodes = tape.len();
+    let oe_p = nsl_unwrap_one_ext(tape, off_in);
+    let r = u32_low(oe_p);
+    let outer_ext = u32_high(oe_p);
     if r < TAPE_FIRST_NODE || r >= n_nodes { return 0u64; }
-    prove r >= TAPE_FIRST_NODE && r < n_nodes
+    prove r >= TAPE_FIRST_NODE && r < n_nodes && outer_ext <= 2u32
     let op = (&tape.items[r]).kind.raw();
     if op == OP_I64_SHL || op == OP_I32_SHL {
-        let sl = nlc_strip_ext(tape, (&tape.items[r]).prop_1);
+        let ie_p = nsl_unwrap_one_ext(tape, (&tape.items[r]).prop_1);
+        let sl = u32_low(ie_p);
+        let inner_ext = u32_high(ie_p);
         let sr = nso_unalias_it(tape, (&tape.items[r]).prop_2);
         if sl >= TAPE_FIRST_NODE && sl < n_nodes && sr >= TAPE_FIRST_NODE && sr < n_nodes && (&tape.items[sr]).kind.raw() == OP_CONST {
             let sh = nso_const_bits_it(tape, sr);
-            if sh <= 3u64 { return u32_pair(sl, u32_low(sh) + 1u32); }
+            if sh <= 3u64 {
+                let sw = if op == OP_I64_SHL { 2u32 } else { 1u32 };
+                let shape = inner_ext | (u32_low(sh) << 2u32) | (sw << 4u32) | (outer_ext << 6u32);
+                return u32_pair(sl, shape);
+            }
         }
     } else if op == OP_I64_MUL || op == OP_I32_MUL {
-        let ml = nlc_strip_ext(tape, (&tape.items[r]).prop_1);
-        let mr = nlc_strip_ext(tape, (&tape.items[r]).prop_2);
-        if mr >= TAPE_FIRST_NODE && mr < n_nodes && (&tape.items[mr]).kind.raw() == OP_CONST {
-            let w = nso_const_bits_it(tape, mr);
-            if w == 2u64 { return u32_pair(ml, 2u32); }
-            if w == 4u64 { return u32_pair(ml, 3u32); }
-            if w == 8u64 { return u32_pair(ml, 4u32); }
+        let sw = if op == OP_I64_MUL { 2u32 } else { 1u32 };
+        let ml_raw = nso_unalias_it(tape, (&tape.items[r]).prop_1);
+        let mr_raw = nso_unalias_it(tape, (&tape.items[r]).prop_2);
+        if mr_raw >= TAPE_FIRST_NODE && mr_raw < n_nodes && (&tape.items[mr_raw]).kind.raw() == OP_CONST {
+            let w = nso_const_bits_it(tape, mr_raw);
+            let sh = if w == 2u64 { 1u32 } else if w == 4u64 { 2u32 } else if w == 8u64 { 3u32 } else { 99u32 };
+            if sh <= 3u32 {
+                let ie_p = nsl_unwrap_one_ext(tape, ml_raw);
+                let shape = u32_high(ie_p) | (sh << 2u32) | (sw << 4u32) | (outer_ext << 6u32);
+                return u32_pair(u32_low(ie_p), shape);
+            }
         }
-        if ml >= TAPE_FIRST_NODE && ml < n_nodes && (&tape.items[ml]).kind.raw() == OP_CONST {
-            let w = nso_const_bits_it(tape, ml);
-            if w == 2u64 { return u32_pair(mr, 2u32); }
-            if w == 4u64 { return u32_pair(mr, 3u32); }
-            if w == 8u64 { return u32_pair(mr, 4u32); }
+        if ml_raw >= TAPE_FIRST_NODE && ml_raw < n_nodes && (&tape.items[ml_raw]).kind.raw() == OP_CONST {
+            let w = nso_const_bits_it(tape, ml_raw);
+            let sh = if w == 2u64 { 1u32 } else if w == 4u64 { 2u32 } else if w == 8u64 { 3u32 } else { 99u32 };
+            if sh <= 3u32 {
+                let ie_p = nsl_unwrap_one_ext(tape, mr_raw);
+                let shape = u32_high(ie_p) | (sh << 2u32) | (sw << 4u32) | (outer_ext << 6u32);
+                return u32_pair(u32_low(ie_p), shape);
+            }
         }
     }
-    u32_pair(r, 1u32)
+    u32_pair(r, outer_ext)
 }
 
-// Decompose `OP_MEM_LOAD` address `base + scaled(idx)` into (base, idx, scale_code) packed in
-// `out_base_idx` (`u32_pair(base, idx)`) when `idx` is OP_SELECT/OP_PHI, or generic add decomposition.
+// Decompose `OP_MEM_LOAD` address `base + scaled(idx)` into (base, idx) plus a 9-bit
+// lossless shape word in `out_extra[0]` (bits 0..7 = scale/ext shape, bit 8 = addr_add_is_64).
 local fn nsl_decomp_mem_addr(tape: &InstructionTape, addr_in: U32, out_extra: Words) -> U64 {
     let n_nodes = tape.len();
     let addr = nso_unalias_it(tape, addr_in);
@@ -19560,31 +19818,34 @@ local fn nsl_decomp_mem_addr(tape: &InstructionTape, addr_in: U32, out_extra: Wo
     prove addr >= TAPE_FIRST_NODE && addr < n_nodes
     let op = (&tape.items[addr]).kind.raw();
     if op == OP_I64_ADD || op == OP_I32_ADD {
+        let add64 = if op == OP_I64_ADD { 256u32 } else { 0u32 };
         let l = nso_unalias_it(tape, (&tape.items[addr]).prop_1);
         let r = nso_unalias_it(tape, (&tape.items[addr]).prop_2);
         let dr = nsl_decomp_scaled_idx(tape, r);
-        if dr != 0u64 && u32_high(dr) >= 2u32 {
-            out_extra[0] = u32_high(dr);
+        if dr != 0u64 && ((u32_high(dr) >> 4u32) & 3u32) != 0u32 {
+            out_extra[0] = u32_high(dr) | add64;
             return u32_pair(l, u32_low(dr));
         }
         let dl = nsl_decomp_scaled_idx(tape, l);
-        if dl != 0u64 && u32_high(dl) >= 2u32 {
-            out_extra[0] = u32_high(dl);
+        if dl != 0u64 && ((u32_high(dl) >> 4u32) & 3u32) != 0u32 {
+            out_extra[0] = u32_high(dl) | add64;
             return u32_pair(r, u32_low(dl));
         }
-        let rl_s = nlc_strip_ext(tape, r);
+        let re_p = nsl_unwrap_one_ext(tape, r);
+        let rl_s = u32_low(re_p);
         if rl_s >= TAPE_FIRST_NODE && rl_s < n_nodes &&
             ((&tape.items[rl_s]).kind.raw() == OP_SELECT || (&tape.items[rl_s]).kind.raw() == OP_PHI) {
-            out_extra[0] = 1u32;
+            out_extra[0] = u32_high(re_p) | add64;
             return u32_pair(l, rl_s);
         }
-        let ll_s = nlc_strip_ext(tape, l);
+        let le_p = nsl_unwrap_one_ext(tape, l);
+        let ll_s = u32_low(le_p);
         if ll_s >= TAPE_FIRST_NODE && ll_s < n_nodes &&
             ((&tape.items[ll_s]).kind.raw() == OP_SELECT || (&tape.items[ll_s]).kind.raw() == OP_PHI) {
-            out_extra[0] = 1u32;
+            out_extra[0] = u32_high(le_p) | add64;
             return u32_pair(r, ll_s);
         }
-        out_extra[0] = 1u32;
+        out_extra[0] = u32_high(re_p) | add64;
         return u32_pair(l, rl_s);
     }
     0u64
@@ -19613,18 +19874,34 @@ local fn nsl_record_load(ctx: &NslCtx, own_idx: U64, tag_ty: U64, val_reg: U64) 
     ctx.dom_head[bkt] = nid;
 }
 
+// O(1) (bounded by enclosing loop depth <= 32) mutation-range safety check for raw OP_MEM_LOAD,
+// reusing `mvn_idx`'s O(N)-built enclosing-loop parent index.
 local fn nsl_mem_range_safe(ctx: &NslCtx, def_id: U32, cur_id: U32) -> Bool {
     let n_nodes = ctx.tape.len();
+    if ctx.any_mut[n_nodes] == 0u32 { return true; }
     var chk_end = cur_id;
-    let loops = ctx.loops;
-    var li = 0u32;
-    while li + 1u32 < loops.length {
-        let lh = loops[li];
-        let lb = loops[li + 1u32];
-        if lh > def_id && cur_id >= lh && cur_id <= lb && lb > chk_end {
-            chk_end = lb;
+    let mvn_idx = ctx.mvn_idx;
+    if mvn_idx.length >= MVN_IDX_HDR_WORDS {
+        let encl_off = mvn_idx[MVN_IDX_LOOP_ENCL_OFF];
+        if encl_off != 0u32 {
+            let par_off = mvn_idx[MVN_IDX_LOOP_PAR_OFF];
+            let loops = ctx.loops;
+            let cri = if cur_id <= n_nodes { cur_id } else { n_nodes };
+            var lcur = mvn_idx[encl_off + cri];
+            var depth = 0u32;
+            while lcur != 0u32 && depth < 32u32 {
+                invariant depth <= 32u32
+                decreases 32u32 - depth
+                let lidx = lcur - 1u32;
+                let lh = loops[lidx << 1];
+                if lh <= def_id { break; }
+                let lb = loops[(lidx << 1) + 1];
+                if lb > chk_end { chk_end = lb; }
+                lcur = mvn_idx[par_off + lidx];
+                depth = depth + 1u32;
+            }
+            if lcur != 0u32 { return false; }
         }
-        li = li + 2u32;
     }
     if chk_end <= def_id + 1u32 { return true; }
     let hi = if chk_end - 1u32 <= n_nodes { chk_end - 1u32 } else { n_nodes };
@@ -19768,7 +20045,7 @@ local fn native_fwd_select_loads_it(
                     let a0 = (&tape.items[qr]).prop_2;
                     let a1 = if a0 >= TAPE_FIRST_NODE && a0 < qr { (&tape.items[a0]).prop_2 } else { 0u32 };
                     if a1 >= TAPE_FIRST_NODE && a1 < qr {
-                        let idx = nlc_strip_ext(tape, (&tape.items[a1]).prop_1);
+                        let idx = nso_unalias_it(tape, (&tape.items[a1]).prop_1);
                         if idx >= TAPE_FIRST_NODE && idx < qr {
                             let iop = (&tape.items[idx]).kind.raw();
                             if iop == OP_SELECT || iop == OP_PHI { has_cand = true; }
@@ -19803,13 +20080,13 @@ local fn native_fwd_select_loads_it(
 
     let allow_fp = target_profile_has_ifconv_fp(prof);
 
-    // 1. Collect CFG predecessors, incoming diamond edges, loops, and mutation events in O(N).
+    // 1. Collect fallthrough-aware dominator tree, CFG preds, diamond edges, loops, and mutations in O(N).
     let reg_buf: Array<U32> = [];
     let par_buf: Array<U32> = [];
     let regions = &reg_buf;
     let parents = &par_buf;
     if has_ctrl {
-        let _ = nso_value_regions_it(tape, regions, parents);
+        if !nsl_build_dom_regions(tape, regions, parents) { return result_in; }
     } else {
         append_zero_words(regions, n_nodes);
         parents.push(0u32);
@@ -19946,6 +20223,12 @@ local fn native_fwd_select_loads_it(
                     mut_ev.push(r); mut_ev.push(3u32); mut_ev.push(0u32); mut_ev.push(0u32);
                 }
             }
+        } else if op == OP_MEM_LOAD {
+            // Plain non-volatile/non-atomic OP_MEM_LOAD (600) is a pure read, NOT a mutation!
+            if (mem_op_flags_it(tape, r) & 416u32) != 0u32 {
+                mut_acc = mut_acc + 1u32;
+                mut_ev.push(r); mut_ev.push(5u32); mut_ev.push(0u32); mut_ev.push(0u32);
+            }
         } else if op == OP_MEM_STORE || op == OP_CALL_INDIRECT || op == OP_OBJECT_STORE ||
             op == OP_OBJECT_REPLACE || (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) ||
             op == OP_OBJECT_REGION || op == OP_BLACK_BOX ||
@@ -20033,7 +20316,7 @@ local fn native_fwd_select_loads_it(
                     (&tape.items[a1]).prop_2 == 0u32 {
                     ld_own = nso_unalias_it(tape, (&tape.items[a0]).prop_1);
                     ld_raw_idx = nso_unalias_it(tape, (&tape.items[a1]).prop_1);
-                    ld_idx = nlc_strip_ext(tape, ld_raw_idx);
+                    ld_idx = ld_raw_idx;
                     ld_tag = svc;
                     ld_svc_or_mf = svc;
                     is_cand_load = ld_own >= TAPE_FIRST_NODE && ld_idx >= TAPE_FIRST_NODE;
@@ -20046,12 +20329,13 @@ local fn native_fwd_select_loads_it(
                 if addr >= TAPE_FIRST_NODE && addr < r {
                     is_mem_ld = true;
                     ld_svc_or_mf = mf;
+                    let mf_key = mf & 16383u32;
                     let aop = (&tape.items[addr]).kind.raw();
                     if aop == OP_SELECT || aop == OP_PHI {
                         ld_own = 0u32;
                         ld_raw_idx = addr;
                         ld_idx = addr;
-                        ld_tag = mf | U32_SIGN_BIT;
+                        ld_tag = mf_key | U32_SIGN_BIT;
                         ld_mem_direct = true;
                         is_cand_load = true;
                     } else {
@@ -20060,13 +20344,13 @@ local fn native_fwd_select_loads_it(
                             ld_own = u32_low(dc);
                             ld_raw_idx = u32_high(dc);
                             ld_idx = ld_raw_idx;
-                            ld_tag = mf | (tmp_ex[0] << 16u32) | U32_SIGN_BIT;
+                            ld_tag = mf_key | ((tmp_ex[0] & 511u32) << 14u32) | U32_SIGN_BIT;
                             is_cand_load = true;
                         } else {
                             ld_own = 0u32;
                             ld_raw_idx = addr;
                             ld_idx = addr;
-                            ld_tag = mf | U32_SIGN_BIT;
+                            ld_tag = mf_key | U32_SIGN_BIT;
                             ld_mem_direct = true;
                             is_cand_load = true;
                         }
@@ -20081,8 +20365,8 @@ local fn native_fwd_select_loads_it(
             if ty_ok && ld_idx >= TAPE_FIRST_NODE && ld_idx < r {
                 let iop = (&tape.items[ld_idx]).kind.raw();
                 if iop == OP_SELECT {
-                    let idx_t = nlc_strip_ext(tape, (&tape.items[ld_idx]).prop_1);
-                    let idx_f = nlc_strip_ext(tape, (&tape.items[ld_idx]).prop_2);
+                    let idx_t = nso_unalias_it(tape, (&tape.items[ld_idx]).prop_1);
+                    let idx_f = nso_unalias_it(tape, (&tape.items[ld_idx]).prop_2);
                     let cond = nso_unalias_it(tape, (&tape.items[ld_idx]).prop_6);
                     if idx_t >= TAPE_FIRST_NODE && idx_t < ld_idx &&
                         idx_f >= TAPE_FIRST_NODE && idx_f < ld_idx &&
@@ -20165,8 +20449,7 @@ local fn native_fwd_select_loads_it(
                                             } else {
                                                 nso_unalias_it(tape, (&tape.items[ld_idx]).prop_2)
                                             };
-                                            let fall_key_idx = nlc_strip_ext(tape, fall_idx);
-                                            let val_fall = nsl_find_dom_load(&ctx, e_const, u32_pair(ld_own, fall_key_idx), u32_pair(ld_tag, ld_ty));
+                                            let val_fall = nsl_find_dom_load(&ctx, e_const, u32_pair(ld_own, fall_idx), u32_pair(ld_tag, ld_ty));
                                             var can_emit_fall = val_fall != 0u32;
                                             if !can_emit_fall {
                                                 if !is_mem_ld {
@@ -20245,8 +20528,8 @@ local fn native_fwd_select_loads_it(
                         if e0 >= TAPE_FIRST_NODE && e0 < mblk && e1 >= TAPE_FIRST_NODE && e1 < mblk && e0 != e1 &&
                             (&tape.items[e0]).prop_6 == 0u32 && (&tape.items[e1]).prop_6 == 0u32 &&
                             ((&tape.items[e0]).prop_5 & U32_BIT30) == 0u32 && ((&tape.items[e1]).prop_5 & U32_BIT30) == 0u32 {
-                            let idx0 = nlc_strip_ext(tape, nsl_edge_phi_src(tape, e0, ld_idx));
-                            let idx1 = nlc_strip_ext(tape, nsl_edge_phi_src(tape, e1, ld_idx));
+                            let idx0 = nsl_edge_phi_src(tape, e0, ld_idx);
+                            let idx1 = nsl_edge_phi_src(tape, e1, ld_idx);
                             if idx0 >= TAPE_FIRST_NODE && idx1 >= TAPE_FIRST_NODE {
                                 let v0 = nsl_find_dom_load(&ctx, e0, u32_pair(ld_own, idx0), u32_pair(ld_tag, ld_ty));
                                 let v1 = if v0 != 0u32 { nsl_find_dom_load(&ctx, e1, u32_pair(ld_own, idx1), u32_pair(ld_tag, ld_ty)) } else { 0u32 };
@@ -20292,7 +20575,7 @@ local fn native_fwd_select_loads_it(
                 nsl_record_load(&ctx, u32_pair(ld_own, ld_idx), u32_pair(ld_tag, ld_ty), u32_pair(r, regions[r]));
                 if is_mem_ld && !ld_mem_direct {
                     let raw_a = nso_unalias_it(tape, (&tape.items[r]).prop_1);
-                    nsl_record_load(&ctx, u32_pair(0u32, raw_a), u32_pair(ld_svc_or_mf | U32_SIGN_BIT, ld_ty), u32_pair(r, regions[r]));
+                    nsl_record_load(&ctx, u32_pair(0u32, raw_a), u32_pair((ld_svc_or_mf & 16383u32) | U32_SIGN_BIT, ld_ty), u32_pair(r, regions[r]));
                 }
             }
         }
