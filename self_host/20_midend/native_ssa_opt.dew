@@ -23534,55 +23534,313 @@ local fn nso_collect_ub_guard_branch_it(tape: &InstructionTape, cur: U32, ub_gua
     }
 }
 
-local fn nso_has_ub_guard_pair_it(ub_guards: Words, ublen: U32, bn: U32, aown: U32) -> Bool {
+local fn nso_dom_o1_it(dom_euler: Words, origin: U32, target: U32) -> Bool {
     returns(r => r || !r)
-    var ugi = 0u32;
-    while ublen - ugi >= 4u32 {
-        invariant ugi <= ublen
-        decreases ublen - ugi
-        if ub_guards[ugi + 1u32] == bn && ub_guards[ugi + 2u32] == aown {
-            return true;
-        }
-        ugi = ugi + 4u32;
-    }
-    false
+    if origin == target { return true; }
+    let half = dom_euler.length >> 1u32;
+    if origin >= half || target >= half { return false; }
+    let o_idx = origin << 1u32;
+    let t_idx = target << 1u32;
+    let t_o = dom_euler[o_idx];
+    let t_t = dom_euler[t_idx];
+    t_o != 0u32 && t_t != 0u32 && t_o <= t_t && dom_euler[t_idx + 1u32] <= dom_euler[o_idx + 1u32]
 }
 
-local fn nso_ub_guard_proves_it(
-    ub_guards: Words,
-    ublen_aid: U64,
-    bn_aown: U64,
-    br_aid_regs: U64,
+// Fallthrough-aware O(N) dominator tree + O(B) Euler tin/tout table (interleaved
+// [tin, tout] per node ID in `dom_euler`) for O(1) dominance queries.
+// Returns false (fail-closed) if the CFG is irreducible or exceeds bounds.
+local fn nso_build_dom_euler_it(
+    tape: &InstructionTape,
+    regions: Words,
     parents: Words,
-    sc: &MidendScratch
+    dom_euler: Words
 ) -> Bool {
     returns(r => r || !r)
-    let ublen = u32_low(ublen_aid);
-    let aid = u32_high(ublen_aid);
-    let bn = u32_low(bn_aown);
-    let aown = u32_high(bn_aown);
-    let br_reg = u32_low(br_aid_regs);
-    let aid_reg = u32_high(br_aid_regs);
-    var ugi = 0u32;
-    while ublen - ugi >= 4u32 {
-        invariant ugi <= ublen
-        decreases ublen - ugi
-        if ub_guards[ugi + 1u32] == bn && ub_guards[ugi + 2u32] == aown {
-            let utgt = ub_guards[ugi];
-            let ulen = ub_guards[ugi + 3u32];
-            if utgt <= br_reg && utgt < aid && ulen < aid &&
-                nso_region_dominates_it(parents, utgt, br_reg) &&
-                nso_region_dominates_it(parents, utgt, aid_reg) &&
-                nso_no_shrink_between(sc.remap, sc.anchor, ulen, aid) {
-                return true;
+    if !nsl_build_dom_regions(tape, regions, parents) { return false; }
+    let n_nodes = tape.len();
+    let _ = reset_words(dom_euler, 0u32);
+    if n_nodes == 0u32 || n_nodes >= 0x4000_0000u32 { return false; }
+    append_zero_words(dom_euler, n_nodes << 1u32);
+    if n_nodes <= TAPE_FIRST_NODE {
+        dom_euler[0] = 1u32;
+        dom_euler[1] = 1u32;
+        return true;
+    }
+    let blk_num_buf: Array<U32> = [];
+    let blk_num = &blk_num_buf;
+    append_zero_words(blk_num, n_nodes);
+    let blk_id_buf: Array<U32> = [];
+    let blk_id = &blk_id_buf;
+    blk_id.push(0u32);
+    var bscan = TAPE_FIRST_NODE;
+    while bscan < n_nodes {
+        invariant bscan >= TAPE_FIRST_NODE && bscan <= n_nodes
+        decreases n_nodes - bscan
+        if (&tape.items[bscan]).kind.raw() == OP_BLOCK {
+            blk_num[bscan] = blk_id.length;
+            blk_id.push(bscan);
+        }
+        bscan = bscan + 1u32;
+    }
+    let nb = blk_id.length;
+    if nb <= 1u32 {
+        dom_euler[0] = 1u32;
+        dom_euler[1] = 1u32;
+        return true;
+    }
+    if nb > 0x3FFF_FFFFu32 { return false; }
+    let first_ch_buf: Array<U32> = [];
+    let next_sib_buf: Array<U32> = [];
+    let btin_buf: Array<U32> = [];
+    let btout_buf: Array<U32> = [];
+    let stk_u_buf: Array<U32> = [];
+    let stk_c_buf: Array<U32> = [];
+    let first_ch = &first_ch_buf;
+    let next_sib = &next_sib_buf;
+    let btin = &btin_buf;
+    let btout = &btout_buf;
+    let stk_u = &stk_u_buf;
+    let stk_c = &stk_c_buf;
+    append_zero_words(first_ch, nb);
+    append_zero_words(next_sib, nb);
+    append_zero_words(btin, nb);
+    append_zero_words(btout, nb);
+    append_zero_words(stk_u, nb);
+    append_zero_words(stk_c, nb);
+
+    var u = 1u32;
+    while u < nb {
+        invariant u >= 1u32 && u <= nb
+        decreases nb - u
+        let bid = blk_id[u];
+        let pid = if bid < n_nodes { parents[bid] } else { 0u32 };
+        var pu = if pid < n_nodes { blk_num[pid] } else { 0u32 };
+        if pu >= u { pu = 0u32; }
+        next_sib[u] = first_ch[pu];
+        first_ch[pu] = u;
+        u = u + 1u32;
+    }
+
+    var timer = 1u32;
+    btin[0] = 1u32;
+    stk_u[0] = 0u32;
+    stk_c[0] = first_ch[0];
+    var sp = 1u32;
+    let dfs_lim = nb * 2u32 + 2u32;
+    var dfs_steps = 0u32;
+    while sp > 0u32 && dfs_steps < dfs_lim {
+        invariant dfs_steps <= dfs_lim
+        decreases dfs_lim - dfs_steps
+        dfs_steps = dfs_steps + 1u32;
+        let top = sp - 1u32;
+        if top >= nb { return false; }
+        let ch = stk_c[top];
+        if ch != 0u32 {
+            if ch >= nb || sp >= nb { return false; }
+            stk_c[top] = next_sib[ch];
+            timer = timer + 1u32;
+            btin[ch] = timer;
+            stk_u[sp] = ch;
+            stk_c[sp] = first_ch[ch];
+            sp = sp + 1u32;
+        } else {
+            let cur_u = stk_u[top];
+            if cur_u < nb { btout[cur_u] = timer; }
+            sp = top;
+        }
+    }
+    if sp != 0u32 { return false; }
+
+    var wu = 0u32;
+    while wu < nb {
+        invariant wu <= nb
+        decreases nb - wu
+        let wbid = blk_id[wu];
+        if wbid < n_nodes {
+            dom_euler[wbid << 1u32] = btin[wu];
+            dom_euler[(wbid << 1u32) + 1u32] = btout[wu];
+        }
+        wu = wu + 1u32;
+    }
+    true
+}
+
+local fn nso_build_shrink_pfx_it(shrinks: Words, n_nodes: U32, shrink_pfx: Words) -> Unit {
+    prove U32_MAX != 0u32;
+    let slen = shrinks.length;
+    if slen == 0u32 || n_nodes >= U32_MAX { return; }
+    let lim = n_nodes + 1u32;
+    var sp_k = 0u32;
+    var sp_i = 0u32;
+    while sp_i < lim {
+        invariant sp_i <= lim
+        decreases lim - sp_i
+        shrink_pfx.push(sp_k);
+        if sp_k < slen && shrinks[sp_k] == sp_i {
+            sp_k = sp_k + 1u32;
+        }
+        sp_i = sp_i + 1u32;
+    }
+}
+
+local fn nso_any_lg_ub_match_it(lguards: Words, lguard_tgts: Words, ub_guards: Words) -> Bool {
+    returns(r => r || !r)
+    let n_lg = lguards.length >> 2u32;
+    let ublen = ub_guards.length;
+    var k = 0u32;
+    while k < n_lg && k < 32u32 {
+        invariant k <= n_lg && k <= 32u32
+        decreases n_lg - k
+        if k < lguard_tgts.length && lguard_tgts[k] != 0u32 {
+            let bn = lguards[(k << 2u32) + 3u32];
+            var ugi = 0u32;
+            while ublen - ugi >= 4u32 && ub_guards[ugi] != 0u32 {
+                invariant ugi <= ublen
+                decreases ublen - ugi
+                if ub_guards[ugi + 1u32] == bn { return true; }
+                ugi = ugi + 4u32;
             }
         }
-        ugi = ugi + 4u32;
+        k = k + 1u32;
     }
     false
 }
 
-local fn nso_filter_single_pred_ub_guards_it(tape: &InstructionTape, ub_guards: Words) -> U32 {
+local fn nso_lg_ub_cache_has_it(lg_ub_cache: Words, k: U32, aown: U32) -> Bool {
+    returns(r => r || !r)
+    if k >= 32u32 || lg_ub_cache.length < 32u32 { return false; }
+    var cur = lg_ub_cache[k];
+    var steps = 0u32;
+    while cur >= 32u32 && cur + 1u32 < lg_ub_cache.length && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        if lg_ub_cache[cur] == aown { return true; }
+        cur = lg_ub_cache[cur + 1u32];
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Precompute once per function which `(loop_guard k, array_owner)` pairs are proven
+// in-bounds by a dominating single-predecessor `bn <= len(aown)` guard (`utgt`) with
+// no intervening shrink in `(ulen, max_encl_lb]` and a single-predecessor loop body `gtgt`.
+// Uses O(1) Euler `dom_euler` dominance and O(1) `shrink_pfx` range queries.
+local fn nso_build_lg_ub_cache_it(
+    sc: &MidendScratch,
+    ub_guards: Words,
+    lguard_tgts: Words,
+    regions: Words,
+    dom_euler: Words,
+    lg_ub_cache: Words
+) -> Unit {
+    prove OP_BRANCH == 22u32;
+    let lguards = sc.w1;
+    let shrinks = sc.remap;
+    let loops = sc.anchor;
+    let n_lg = lguards.length >> 2u32;
+    let n_nodes = regions.length;
+    if n_lg == 0u32 || ub_guards.length < 4u32 || ub_guards[0] == 0u32 || n_nodes <= TAPE_FIRST_NODE {
+        return;
+    }
+    append_zero_words(lg_ub_cache, 32u32);
+    let shrink_pfx_buf: Array<U32> = [];
+    let shrink_pfx = &shrink_pfx_buf;
+    nso_build_shrink_pfx_it(shrinks, n_nodes, shrink_pfx);
+    let has_sh = shrink_pfx.length != 0u32;
+    let encl_buf: Array<U32> = [];
+    let encl = &encl_buf;
+    let llen = loops.length;
+    let ublen = ub_guards.length;
+
+    var k = 0u32;
+    while k < n_lg && k < 32u32 {
+        invariant k <= n_lg && k <= 32u32
+        decreases n_lg - k
+        let gtgt = if k < lguard_tgts.length { lguard_tgts[k] } else { 0u32 };
+        if gtgt == 0u32 { k = k + 1u32; continue; }
+        let lgi = k << 2u32;
+        let br = lguards[lgi];
+        let lb = lguards[lgi + 1u32];
+        let bn = lguards[lgi + 3u32];
+        if bn < TAPE_FIRST_NODE || bn >= br || br >= n_nodes || lb >= n_nodes {
+            k = k + 1u32; continue;
+        }
+        // Quick filter: skip loop if no UB guard bounds `bn`.
+        var has_bn = false;
+        var uchk = 0u32;
+        while ublen - uchk >= 4u32 && ub_guards[uchk] != 0u32 {
+            invariant uchk <= ublen
+            decreases ublen - uchk
+            if ub_guards[uchk + 1u32] == bn { has_bn = true; break; }
+            uchk = uchk + 4u32;
+        }
+        if !has_bn { k = k + 1u32; continue; }
+        // O(1) check that the loop body `(br, lb)` itself has no shrinks.
+        if has_sh && br + 1u32 < lb && lb < shrink_pfx.length && shrink_pfx[lb] != shrink_pfx[br + 1u32] {
+            k = k + 1u32; continue;
+        }
+        let br_reg = regions[br];
+        // Collect enclosing outer loops of `lb` once for loop `k` (only if shrinks exist).
+        let _ = reset_words(encl, 0u32);
+        if has_sh {
+            var li = 0u32;
+            while llen - li >= 2u32 {
+                invariant li <= llen
+                decreases llen - li
+                let lh = loops[li];
+                let lb2 = loops[li + 1u32];
+                if lh < lb && lb <= lb2 && lb2 > lb {
+                    encl.push(lh);
+                    encl.push(lb2);
+                }
+                li = li + 2u32;
+            }
+        }
+        let elen = encl.length;
+        var ugi = 0u32;
+        while ublen - ugi >= 4u32 && ub_guards[ugi] != 0u32 {
+            invariant ugi <= ublen
+            decreases ublen - ugi
+            if ub_guards[ugi + 1u32] == bn {
+                let utgt = ub_guards[ugi];
+                let uown = ub_guards[ugi + 2u32];
+                let ulen = ub_guards[ugi + 3u32];
+                if utgt <= br_reg && ulen < br &&
+                    nso_dom_o1_it(dom_euler, utgt, br_reg) &&
+                    nso_dom_o1_it(dom_euler, utgt, gtgt) {
+                    var sh_ok = true;
+                    if has_sh {
+                        var chk_end = lb;
+                        var ei = 0u32;
+                        while elen - ei >= 2u32 {
+                            invariant ei <= elen
+                            decreases elen - ei
+                            if encl[ei] > ulen && encl[ei + 1u32] > chk_end {
+                                chk_end = encl[ei + 1u32];
+                            }
+                            ei = ei + 2u32;
+                        }
+                        sh_ok = ulen + 1u32 >= chk_end ||
+                            (chk_end < shrink_pfx.length && shrink_pfx[chk_end] == shrink_pfx[ulen + 1u32]);
+                    }
+                    if sh_ok && lg_ub_cache.length < 160u32 && !nso_lg_ub_cache_has_it(lg_ub_cache, k, uown) {
+                        let slot = lg_ub_cache.length;
+                        lg_ub_cache.push(uown);
+                        lg_ub_cache.push(lg_ub_cache[k]);
+                        lg_ub_cache[k] = slot;
+                    }
+                }
+            }
+            ugi = ugi + 4u32;
+        }
+        k = k + 1u32;
+    }
+}
+
+// Single O(N) predecessor scan (counting all explicit branch/edge targets AND implicit
+// fallthrough edges): filters `ub_guards` to strictly 1-predecessor target blocks and
+// zeroes any `lguard_tgts[k]` whose taken loop-body target does not have strictly 1 predecessor.
+local fn nso_filter_single_pred_ub_guards_it(tape: &InstructionTape, ub_guards: Words, lguard_tgts: Words) -> U32 {
     returns(r => r <= U32_MAX)
     let n_nodes = tape.len();
     let ublen = ub_guards.length;
@@ -23631,6 +23889,18 @@ local fn nso_filter_single_pred_ub_guards_it(tape: &InstructionTape, ub_guards: 
         }
         uri = uri + 4u32;
     }
+    if uwi < ublen { ub_guards[uwi] = 0u32; }
+    let lgt_len = lguard_tgts.length;
+    var li = 0u32;
+    while li < lgt_len {
+        invariant li <= lgt_len
+        decreases lgt_len - li
+        let lt = lguard_tgts[li];
+        if lt < TAPE_FIRST_NODE || lt >= n_nodes || ub_preds[lt] != 1u32 {
+            lguard_tgts[li] = 0u32;
+        }
+        li = li + 1u32;
+    }
     uwi
 }
 
@@ -23654,6 +23924,8 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
     let minlens = &minlens_buf;
     let ub_guards_buf: Array<U32> = []; // stride 4: [tgt_blk, var_id, root_own, len_node]
     let ub_guards = &ub_guards_buf;
+    let lguard_tgts_buf: Array<U32> = []; // 1 word per lguards entry: taken continuation block B (`i < bn`)
+    let lguard_tgts = &lguard_tgts_buf;
     var has_ctrl = false;
     var has_match = false;
     var entry_end = n_nodes;
@@ -23690,7 +23962,9 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                                 let no_exits = native_branch_exits_loop_it(tape, no, lb);
                                 var gidx = 0u32;
                                 var gbnd = 0u32;
+                                var gtgt = 0u32;
                                 if yes > br && yes <= lb && no_exits && !yes_exits {
+                                    gtgt = yes;
                                     if cop == OP_I32_LT_U {
                                         gidx = nso_unalias_it(tape, (&tape.items[cond]).prop_1);
                                         gbnd = nso_unalias_it(tape, (&tape.items[cond]).prop_2);
@@ -23699,6 +23973,7 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                                         gbnd = nso_unalias_it(tape, (&tape.items[cond]).prop_1);
                                     }
                                 } else if no > br && no <= lb && yes_exits && !no_exits {
+                                    gtgt = no;
                                     if cop == OP_I32_GE_U {
                                         gidx = nso_unalias_it(tape, (&tape.items[cond]).prop_1);
                                         gbnd = nso_unalias_it(tape, (&tape.items[cond]).prop_2);
@@ -23709,6 +23984,8 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                                 }
                                 if gidx >= TAPE_FIRST_NODE && gbnd >= TAPE_FIRST_NODE && lguards.length < 128u32 {
                                     lguards.push(br); lguards.push(lb); lguards.push(gidx); lguards.push(gbnd);
+                                    let valid_gtgt = if gtgt < n_nodes && (&tape.items[gtgt]).kind.raw() == OP_BLOCK { gtgt } else { 0u32 };
+                                    lguard_tgts.push(valid_gtgt);
                                 }
                             }
                             break;
@@ -23892,17 +24169,30 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
     let use_reg = has_ctrl && !has_match;
     let reg_buf: Array<U32> = [];
     let par_buf: Array<U32> = [];
+    let dom_euler_buf: Array<U32> = [];
     let regions = &reg_buf;
     let parents = &par_buf;
+    let dom_euler = &dom_euler_buf;
     var reg_built = false;
     var reg_ok = false;
 
-    // Filter `ub_guards` to strictly 1-predecessor target blocks so domination guarantees `var <= len(own)`.
+    // Filter `ub_guards` & `lguard_tgts` to strictly 1-predecessor blocks and precompute
+    // proven `(loop_guard k, array_owner)` pairs in O(N) using O(1) Euler dominance + shrink prefix.
+    let lg_ub_cache_buf: Array<U32> = [];
+    let lg_ub_cache = &lg_ub_cache_buf;
     let ublen = if ub_guards.length != 0u32 && use_reg && lglen != 0u32 {
-        nso_filter_single_pred_ub_guards_it(tape, ub_guards)
+        nso_filter_single_pred_ub_guards_it(tape, ub_guards, lguard_tgts)
     } else {
         0u32
     };
+    if ublen != 0u32 && nso_any_lg_ub_match_it(lguards, lguard_tgts, ub_guards) {
+        reg_ok = nso_build_dom_euler_it(tape, regions, parents, dom_euler);
+        reg_built = true;
+        if reg_ok {
+            nso_build_lg_ub_cache_it(sc, ub_guards, lguard_tgts, regions, dom_euler, lg_ub_cache);
+        }
+    }
+    let ub_cache_ok = lg_ub_cache.length >= 32u32;
 
     // Dominating covered-access hash chain (64 buckets) for `dom_bounds_covered`.
     let cov_head_buf: Array<U32> = [];
@@ -23930,11 +24220,11 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                 let pid = accs[coff];
                 if accs[coff + 1u32] == aown && accs[coff + 2u32] == aidx {
                     if use_reg && !reg_built {
-                        reg_ok = nsl_build_dom_regions(tape, regions, parents);
+                        reg_ok = nso_build_dom_euler_it(tape, regions, parents, dom_euler);
                         reg_built = true;
                     }
                     let dom_ok = if !has_ctrl { true }
-                        else if use_reg { reg_ok && nso_region_dominates_it(parents, regions[pid], regions[aid]) }
+                        else if use_reg { reg_ok && nso_dom_o1_it(dom_euler, regions[pid], regions[aid]) }
                         else { pid < entry_end };
                     if dom_ok && nso_no_shrink_between(shrinks, loops, pid, aid) {
                         proven = true;
@@ -23952,11 +24242,11 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                     let gid = gbounds[gi];
                     if gid < aid && gbounds[gi + 1u32] == aown && gbounds[gi + 2u32] == aidx {
                         if use_reg && !reg_built {
-                            reg_ok = nsl_build_dom_regions(tape, regions, parents);
+                            reg_ok = nso_build_dom_euler_it(tape, regions, parents, dom_euler);
                             reg_built = true;
                         }
                         let dom_ok = if !has_ctrl { true }
-                            else if use_reg { reg_ok && nso_region_dominates_it(parents, regions[gid], regions[aid]) }
+                            else if use_reg { reg_ok && nso_dom_o1_it(dom_euler, regions[gid], regions[aid]) }
                             else { gid < entry_end };
                         if dom_ok && nso_no_shrink_between(shrinks, loops, gid, aid) {
                             proven = true;
@@ -23988,15 +24278,11 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                                     break;
                                 }
                             }
-                        } else if ublen != 0u32 && bn >= TAPE_FIRST_NODE && bn < br &&
-                            nso_has_ub_guard_pair_it(ub_guards, ublen, bn, aown) {
-                            if !reg_built {
-                                reg_ok = nsl_build_dom_regions(tape, regions, parents);
-                                reg_built = true;
-                            }
-                            if reg_ok &&
-                                nso_ub_guard_proves_it(ub_guards, u32_pair(ublen, aid), u32_pair(bn, aown), u32_pair(regions[br], regions[aid]), parents, sc) &&
-                                nso_no_shrink_between(shrinks, loops, br, lb) {
+                        } else if ub_cache_ok {
+                            let lgk = lgi >> 2u32;
+                            let gtgt = if lgk < lguard_tgts.length { lguard_tgts[lgk] } else { 0u32 };
+                            if gtgt != 0u32 && nso_dom_o1_it(dom_euler, gtgt, regions[aid]) &&
+                                nso_lg_ub_cache_has_it(lg_ub_cache, lgk, aown) {
                                 proven = true;
                                 break;
                             }
@@ -24019,8 +24305,8 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                         if ml_v > best_ml && aid > ml_at && nso_no_shrink_between(shrinks, loops, ml_at, aid) {
                             let ml_dom = if ml_at < entry_end || !has_ctrl { true }
                                 else if use_reg {
-                                    if !reg_built { reg_ok = nsl_build_dom_regions(tape, regions, parents); reg_built = true; }
-                                    reg_ok && nso_region_dominates_it(parents, regions[ml_at], regions[aid])
+                                    if !reg_built { reg_ok = nso_build_dom_euler_it(tape, regions, parents, dom_euler); reg_built = true; }
+                                    reg_ok && nso_dom_o1_it(dom_euler, regions[ml_at], regions[aid])
                                 } else { false };
                             if ml_dom { best_ml = ml_v; }
                         }
@@ -24039,8 +24325,8 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                         if ln != 0u32 && nso_no_shrink_between(shrinks, loops, ln, aid) {
                             let ln_dom = if ln < entry_end || !has_ctrl { true }
                                 else if use_reg {
-                                    if !reg_built { reg_ok = nsl_build_dom_regions(tape, regions, parents); reg_built = true; }
-                                    reg_ok && nso_region_dominates_it(parents, regions[ln], regions[aid])
+                                    if !reg_built { reg_ok = nso_build_dom_euler_it(tape, regions, parents, dom_euler); reg_built = true; }
+                                    reg_ok && nso_dom_o1_it(dom_euler, regions[ln], regions[aid])
                                 } else { false };
                             if ln_dom {
                                 var mj = 0u32;
@@ -24052,8 +24338,8 @@ local fn native_stamp_proven_bounds_it(tape: &InstructionTape, module: Words, fn
                                         if mat < ln && nso_no_shrink_between(shrinks, loops, mat, ln) {
                                             let m_dom = if mat < entry_end || !has_ctrl { true }
                                                 else if use_reg {
-                                                    if !reg_built { reg_ok = nsl_build_dom_regions(tape, regions, parents); reg_built = true; }
-                                                    reg_ok && nso_region_dominates_it(parents, regions[mat], regions[ln])
+                                                    if !reg_built { reg_ok = nso_build_dom_euler_it(tape, regions, parents, dom_euler); reg_built = true; }
+                                                    reg_ok && nso_dom_o1_it(dom_euler, regions[mat], regions[ln])
                                                 } else { false };
                                             if m_dom { proven = true; break; }
                                         }
