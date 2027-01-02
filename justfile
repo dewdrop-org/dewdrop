@@ -726,6 +726,7 @@ check-fmt: dewfmt language-service
     node editors/vscode/test/fmt.test.mjs
 
 check-language-service: language-service dewfmt check-stdlib-manifest
+    node editors/vscode/test/extension.test.js
     node editors/vscode/test/grammar.test.js --all
     node editors/vscode/test/lsp.test.mjs
     node editors/vscode/test/fmt.test.mjs

@@ -1783,6 +1783,99 @@ export function createLanguageService(dew, notify = () => {}) {
     }
   }
 
+  function isPathInsideDir(childPath, parentDir) {
+    if (!childPath || !parentDir) return false;
+    const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  }
+
+  function extractTopLevelDewText(text) {
+    let out = '';
+    let depth = 0;
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+      const ch = text[i];
+      const next = i + 1 < n ? text[i + 1] : '';
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < n && text[i] !== '\n') i += 1;
+        if (depth === 0) out += ' ';
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
+          i += 1;
+        }
+        if (i < n) i += 2;
+        if (depth === 0) out += ' ';
+        continue;
+      }
+      if (ch === '"' || (ch === 'b' && next === '"')) {
+        i += ch === 'b' ? 2 : 1;
+        while (i < n) {
+          if (text[i] === '\\') { i += 2; continue; }
+          if (text[i] === '"') { i += 1; break; }
+          i += 1;
+        }
+        if (depth === 0) out += ' ';
+        continue;
+      }
+      if (ch === '\'' || (ch === 'b' && next === '\'')) {
+        i += ch === 'b' ? 2 : 1;
+        while (i < n) {
+          if (text[i] === '\\') { i += 2; continue; }
+          if (text[i] === '\'') { i += 1; break; }
+          i += 1;
+        }
+        if (depth === 0) out += ' ';
+        continue;
+      }
+      if (ch === '{') {
+        if (depth === 0) out += ' {';
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        if (depth > 0) {
+          depth -= 1;
+          if (depth === 0) out += '} ';
+        }
+        i += 1;
+        continue;
+      }
+      if (depth === 0) out += ch;
+      i += 1;
+    }
+    return out;
+  }
+
+  function dewTextDefinesMain(text) {
+    if (typeof text !== 'string' || !text) return false;
+    const topLevel = extractTopLevelDewText(text)
+      .replace(/\bextern\s+(?:(?:pub|local|recursive|spec)\s+)*fn\b/g, ' extern_decl ');
+    return /(?:^|[;}\r\n])[ \t]*(?:(?:pub|local|recursive|spec)\s+)*fn\s+main\s*\(/.test(topLevel);
+  }
+
+  function dewUriDefinesMain(fileUri) {
+    const norm = normalizeUri(fileUri);
+    let content = null;
+    if (openDocs.has(norm)) {
+      content = openDocs.get(norm).text;
+    } else {
+      const fp = uriToFsPath(norm);
+      if (!fp) return false;
+      try {
+        content = fs.readFileSync(fp, 'utf8');
+      } catch {
+        return false;
+      }
+    }
+    return dewTextDefinesMain(content);
+  }
+
   function scanDewDir(rootDir, recursive, addPath, warnOnTruncate = false) {
     const collected = [];
     const walk = (cur) => {
@@ -1866,6 +1959,8 @@ export function createLanguageService(dew, notify = () => {}) {
     let curDir = dir;
     let packageRoot = null;
     let sawSourcesTxt = false;
+    const wsRootFs = workspaceRootUri ? uriToFsPath(workspaceRootUri) : null;
+    const walkStop = (wsRootFs && isPathInsideDir(dir, wsRootFs)) ? path.resolve(wsRootFs) : null;
     while (true) {
       if (fs.existsSync(path.join(curDir, 'sources.txt'))) sawSourcesTxt = true;
       const listed = readSourcesManifest(curDir, resolvedTarget);
@@ -1878,38 +1973,71 @@ export function createLanguageService(dew, notify = () => {}) {
       if (!packageRoot && fs.existsSync(path.join(curDir, 'dew.json'))) {
         packageRoot = curDir;
       }
+      if (walkStop && curDir === walkStop) break;
       const parent = path.dirname(curDir);
       if (parent === curDir) break;
       curDir = parent;
     }
 
+    let belongsToPackage = false;
+    let pkgSrcDir = null;
+    let pkgHasSrc = false;
     if (packageRoot) {
-      const srcDir = path.join(packageRoot, 'src');
-      if (fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory()) {
-        scanDewDir(srcDir, true, addPath, true);
+      pkgSrcDir = path.join(packageRoot, 'src');
+      pkgHasSrc = fs.existsSync(pkgSrcDir) && fs.statSync(pkgSrcDir).isDirectory();
+      belongsToPackage = pkgHasSrc ? isPathInsideDir(resolvedTarget, pkgSrcDir) : (dir === packageRoot);
+    }
+
+    if (belongsToPackage) {
+      if (pkgHasSrc) {
+        scanDewDir(pkgSrcDir, true, addPath, true);
       } else {
         scanDewDir(packageRoot, false, addPath, true);
       }
-      if (dir !== packageRoot && !dir.startsWith(srcDir + path.sep) && dir !== srcDir) {
-        scanDewDir(dir, false, addPath, true);
+      for (const openUri of openDocs.keys()) {
+        const op = uriToFsPath(openUri);
+        if (!op) continue;
+        const resolvedOpen = path.resolve(op);
+        if (pkgHasSrc ? isPathInsideDir(resolvedOpen, pkgSrcDir) : path.dirname(resolvedOpen) === packageRoot) {
+          addPath(resolvedOpen);
+        }
       }
-    } else {
-      scanDewDir(dir, false, addPath, true);
+      addPath(resolvedTarget);
+      if (!sawSourcesTxt) {
+        dirCache.set(dir, { uris, uriSet: seen, scannedAt: now, fromManifest: false });
+      } else {
+        negativeManifestCache.set(normTarget, { dir, uris, scannedAt: now });
+      }
+      return uris;
     }
-    const openScopeDir = packageRoot || dir;
+
+    // Standalone or loose directory outside any packageRoot source layout.
+    scanDewDir(dir, false, addPath, true);
     for (const openUri of openDocs.keys()) {
       const op = uriToFsPath(openUri);
       if (!op) continue;
       const resolvedOpen = path.resolve(op);
-      if (packageRoot) {
-        const srcDir = path.join(packageRoot, 'src');
-        const inSrc = fs.existsSync(srcDir) && resolvedOpen.startsWith(srcDir + path.sep);
-        if (inSrc || path.dirname(resolvedOpen) === openScopeDir) addPath(resolvedOpen);
-      } else if (path.dirname(resolvedOpen) === dir) {
+      if (path.dirname(resolvedOpen) === dir) {
         addPath(resolvedOpen);
       }
     }
     addPath(resolvedTarget);
+
+    if (uris.length > 1) {
+      let mainCount = 0;
+      for (const u of uris) {
+        if (dewUriDefinesMain(u)) {
+          mainCount += 1;
+          if (mainCount > 1) break;
+        }
+      }
+      if (mainCount > 1) {
+        const single = [normTarget];
+        negativeManifestCache.set(normTarget, { dir, uris: single, scannedAt: now });
+        return single;
+      }
+    }
+
     if (!sawSourcesTxt) {
       dirCache.set(dir, { uris, uriSet: seen, scannedAt: now, fromManifest: false });
     } else {
@@ -1932,7 +2060,7 @@ export function createLanguageService(dew, notify = () => {}) {
   }
 
   function collectWorkspaceProjectUris(startDir) {
-    const root = findProjectRootForDir(startDir);
+    const root = path.resolve(startDir);
     const uris = [];
     const seen = new Set();
     const addPath = (p) => {
@@ -3083,12 +3211,18 @@ export function createLanguageService(dew, notify = () => {}) {
         const existing = openDocs.get(uri) || { gen: 0, version: 0, languageId: null, text: '', sigHash: null };
         const isLean = isLeanDocumentUri(uri, existing.languageId);
         const oldSigHash = isLean ? null : (existing.sigHash !== null ? existing.sigHash : computeSigHash(existing.text));
+        const oldHasMain = !isLean && dewTextDefinesMain(existing.text);
         const updated = applyContentChanges(existing.text, params.contentChanges || []);
         const newSigHash = isLean ? null : computeSigHash(updated);
-        const sigUnchanged = !isLean && oldSigHash !== null && newSigHash !== null && oldSigHash === newSigHash;
+        const newHasMain = !isLean && dewTextDefinesMain(updated);
+        const mainChanged = !isLean && oldHasMain !== newHasMain;
+        const sigUnchanged = !isLean && !mainChanged && oldSigHash !== null && newSigHash !== null && oldSigHash === newSigHash;
         cachedProofNotes.delete(uri);
         workspaceSymbolsCache = null;
         evictProjectCacheForUri(uri);
+        if (mainChanged) {
+          invalidateCacheForUri(uri);
+        }
         const buf = Buffer.from(updated, 'utf8');
         openDocs.set(uri, {
           gen: nextDocGen++,
@@ -3320,7 +3454,7 @@ export function createLanguageService(dew, notify = () => {}) {
     }
   }
 
-  return { handleMessage, openDocs };
+  return { handleMessage, openDocs, discoverProjectUris, collectWorkspaceProjectUris };
 }
 
 export async function startStdioServer(explicitModulePath) {

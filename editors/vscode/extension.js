@@ -7,6 +7,168 @@ const vscode = require('vscode');
 const { activateLanguageClient } = require('./language-client');
 
 const SKIP_PROJECT_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
+const DEW_FILE_RE = /\.(dew|dw)$/i;
+const LEAN_FILE_RE = /\.lean$/i;
+const MANIFEST_BASENAMES = new Set(['dew.json', 'sources.txt']);
+const LAKEFILE_NAMES = ['lakefile.lean', 'lakefile.toml'];
+
+function isDewPath(filePath) {
+  return typeof filePath === 'string' && DEW_FILE_RE.test(filePath);
+}
+
+function isLeanPath(filePath) {
+  return typeof filePath === 'string' && LEAN_FILE_RE.test(filePath);
+}
+
+function isDewDocument(doc) {
+  return Boolean(doc && (doc.languageId === 'dew' || (doc.uri?.scheme === 'file' && isDewPath(doc.uri.fsPath))));
+}
+
+function isLeanDocument(doc) {
+  return Boolean(
+    doc && (
+      doc.languageId === 'lean4'
+      || doc.languageId === 'lean'
+      || (doc.uri?.scheme === 'file' && isLeanPath(doc.uri.fsPath))
+    ),
+  );
+}
+
+function isPathInside(childPath, parentDir) {
+  if (!childPath || !parentDir) return false;
+  const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isDirectoryPath(targetPath) {
+  try {
+    return fsSync.existsSync(targetPath) && fsSync.statSync(targetPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function extractTopLevelDewText(text) {
+  let out = '';
+  let depth = 0;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    const next = i + 1 < n ? text[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n') i += 1;
+      if (depth === 0) out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
+        i += 1;
+      }
+      if (i < n) i += 2;
+      if (depth === 0) out += ' ';
+      continue;
+    }
+    if (ch === '"' || (ch === 'b' && next === '"')) {
+      i += ch === 'b' ? 2 : 1;
+      while (i < n) {
+        if (text[i] === '\\') { i += 2; continue; }
+        if (text[i] === '"') { i += 1; break; }
+        i += 1;
+      }
+      if (depth === 0) out += ' ';
+      continue;
+    }
+    if (ch === '\'' || (ch === 'b' && next === '\'')) {
+      i += ch === 'b' ? 2 : 1;
+      while (i < n) {
+        if (text[i] === '\\') { i += 2; continue; }
+        if (text[i] === '\'') { i += 1; break; }
+        i += 1;
+      }
+      if (depth === 0) out += ' ';
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) out += ' {';
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) out += '} ';
+      }
+      i += 1;
+      continue;
+    }
+    if (depth === 0) out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function dewTextDefinesMain(text) {
+  if (typeof text !== 'string' || !text) return false;
+  const topLevel = extractTopLevelDewText(text)
+    .replace(/\bextern\s+(?:(?:pub|local|recursive|spec)\s+)*fn\b/g, ' extern_decl ');
+  return /(?:^|[;}\r\n])[ \t]*(?:(?:pub|local|recursive|spec)\s+)*fn\s+main\s*\(/.test(topLevel);
+}
+
+function dewFileDefinesMain(filePath) {
+  const resolved = path.resolve(filePath);
+  const openDoc = (vscode.workspace.textDocuments || []).find(
+    (doc) => doc.uri?.scheme === 'file' && doc.uri.fsPath && path.resolve(doc.uri.fsPath) === resolved,
+  );
+  let content;
+  if (openDoc && typeof openDoc.getText === 'function') {
+    content = openDoc.getText();
+  } else {
+    try {
+      content = fsSync.readFileSync(resolved, 'utf8');
+    } catch {
+      return false;
+    }
+  }
+  return dewTextDefinesMain(content);
+}
+
+function readSourcesTxt(dir, resolvedActive) {
+  const sourcesTxt = path.join(dir, 'sources.txt');
+  if (!fsSync.existsSync(sourcesTxt)) return null;
+  try {
+    const listed = [];
+    let includesActive = !resolvedActive;
+    for (const rawLine of fsSync.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
+      const entry = rawLine.trim();
+      if (!entry || entry.startsWith('#')) continue;
+      const full = path.resolve(dir, entry);
+      if (full === resolvedActive) includesActive = true;
+      if (fsSync.existsSync(full)) listed.push(full);
+    }
+    if (includesActive && listed.length > 0) {
+      if (resolvedActive && !listed.includes(resolvedActive)) listed.push(resolvedActive);
+      return { root: dir, name: path.basename(dir), sources: listed };
+    }
+  } catch {
+    // ignore unreadable sources.txt
+  }
+  return null;
+}
+
+function stopDirForWalk(startDir, workspaceDir) {
+  const resolvedStart = path.resolve(startDir);
+  if (workspaceDir) {
+    const resolvedWs = path.resolve(workspaceDir);
+    if (isPathInside(resolvedStart, resolvedWs)) {
+      return resolvedWs;
+    }
+  }
+  return null;
+}
 
 function collectDewFiles(rootDir, recursive) {
   const results = [];
@@ -19,7 +181,7 @@ function collectDewFiles(rootDir, recursive) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
+      if (ent.isFile() && isDewPath(ent.name)) {
         results.push(path.join(dir, ent.name));
       } else if (recursive && ent.isDirectory() && !SKIP_PROJECT_DIRS.has(ent.name)) {
         walk(path.join(dir, ent.name));
@@ -31,36 +193,43 @@ function collectDewFiles(rootDir, recursive) {
 }
 
 function discoverProject(activeFile, workspaceDir) {
-  const anchorDir = activeFile ? path.dirname(path.resolve(activeFile)) : (workspaceDir ? path.resolve(workspaceDir) : null);
-  if (!anchorDir) return null;
   const resolvedActive = activeFile ? path.resolve(activeFile) : null;
+  const anchorDir = resolvedActive ? path.dirname(resolvedActive) : (workspaceDir ? path.resolve(workspaceDir) : null);
+  if (!anchorDir) return null;
+  const walkStop = stopDirForWalk(anchorDir, workspaceDir);
+
+  if (resolvedActive && isLeanPath(resolvedActive)) {
+    let cur = anchorDir;
+    let lakeRoot = null;
+    while (true) {
+      const fromSources = readSourcesTxt(cur, resolvedActive);
+      if (fromSources) return fromSources;
+      if (!lakeRoot && LAKEFILE_NAMES.some((name) => fsSync.existsSync(path.join(cur, name)))) {
+        lakeRoot = cur;
+      }
+      if (walkStop && cur === walkStop) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    const root = lakeRoot
+      || (workspaceDir && isPathInside(resolvedActive, workspaceDir) ? path.resolve(workspaceDir) : anchorDir);
+    return {
+      root,
+      name: path.basename(resolvedActive, path.extname(resolvedActive)),
+      sources: [resolvedActive],
+    };
+  }
 
   let cur = anchorDir;
   let packageRoot = null;
   while (true) {
-    const sourcesTxt = path.join(cur, 'sources.txt');
-    if (fsSync.existsSync(sourcesTxt)) {
-      try {
-        const listed = [];
-        let includesActive = !resolvedActive;
-        for (const rawLine of fsSync.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
-          const entry = rawLine.trim();
-          if (!entry || entry.startsWith('#')) continue;
-          const full = path.resolve(cur, entry);
-          if (full === resolvedActive) includesActive = true;
-          if (fsSync.existsSync(full)) listed.push(full);
-        }
-        if (includesActive && listed.length > 0) {
-          if (resolvedActive && !listed.includes(resolvedActive)) listed.push(resolvedActive);
-          return { root: cur, name: path.basename(cur), sources: listed };
-        }
-      } catch {
-        // ignore unreadable sources.txt
-      }
-    }
+    const fromSources = readSourcesTxt(cur, resolvedActive);
+    if (fromSources) return fromSources;
     if (!packageRoot && fsSync.existsSync(path.join(cur, 'dew.json'))) {
       packageRoot = cur;
     }
+    if (walkStop && cur === walkStop) break;
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -68,30 +237,50 @@ function discoverProject(activeFile, workspaceDir) {
 
   if (packageRoot) {
     const srcDir = path.join(packageRoot, 'src');
-    const sources = fsSync.existsSync(srcDir) && fsSync.statSync(srcDir).isDirectory()
-      ? collectDewFiles(srcDir, true)
-      : collectDewFiles(packageRoot, false);
-    if (resolvedActive && !sources.includes(resolvedActive)) {
-      sources.push(resolvedActive);
-    }
-    let projName = path.basename(packageRoot);
-    try {
-      const pkg = JSON.parse(fsSync.readFileSync(path.join(packageRoot, 'dew.json'), 'utf8'));
-      if (typeof pkg.name === 'string' && pkg.name.trim()) {
-        projName = pkg.name.trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const hasSrcDir = isDirectoryPath(srcDir);
+    const belongsToPackage = !resolvedActive
+      || (hasSrcDir ? isPathInside(resolvedActive, srcDir) : anchorDir === packageRoot);
+    if (belongsToPackage) {
+      const sources = hasSrcDir
+        ? collectDewFiles(srcDir, true)
+        : collectDewFiles(packageRoot, false);
+      if (resolvedActive && !sources.includes(resolvedActive)) {
+        sources.push(resolvedActive);
       }
-    } catch {
-      // keep folder basename
+      let projName = path.basename(packageRoot);
+      try {
+        const pkg = JSON.parse(fsSync.readFileSync(path.join(packageRoot, 'dew.json'), 'utf8'));
+        if (typeof pkg.name === 'string' && pkg.name.trim()) {
+          projName = pkg.name.trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
+        }
+      } catch {
+        // keep folder basename
+      }
+      return { root: packageRoot, name: projName, sources };
     }
-    return { root: packageRoot, name: projName, sources };
   }
 
   if (resolvedActive) {
     const siblings = collectDewFiles(anchorDir, false);
-    const sources = siblings.length > 0 ? siblings : [resolvedActive];
+    let sources;
+    if (siblings.length > 1) {
+      let mainCount = 0;
+      for (const file of siblings) {
+        if (dewFileDefinesMain(file)) {
+          mainCount += 1;
+          if (mainCount > 1) break;
+        }
+      }
+      sources = mainCount > 1 ? [resolvedActive] : siblings;
+    } else {
+      sources = siblings.length > 0 ? siblings : [resolvedActive];
+    }
     if (!sources.includes(resolvedActive)) sources.push(resolvedActive);
+    const root = (workspaceDir && isPathInside(resolvedActive, workspaceDir))
+      ? path.resolve(workspaceDir)
+      : anchorDir;
     return {
-      root: workspaceDir ? path.resolve(workspaceDir) : anchorDir,
+      root,
       name: path.basename(resolvedActive, path.extname(resolvedActive)),
       sources,
     };
@@ -99,9 +288,20 @@ function discoverProject(activeFile, workspaceDir) {
 
   const root = path.resolve(workspaceDir);
   const srcDir = path.join(root, 'src');
-  const sources = fsSync.existsSync(srcDir) && fsSync.statSync(srcDir).isDirectory()
+  const sources = isDirectoryPath(srcDir)
     ? collectDewFiles(srcDir, true)
     : collectDewFiles(root, false);
+  if (!isDirectoryPath(srcDir) && sources.length > 1) {
+    let mainCount = 0;
+    for (const file of sources) {
+      if (dewFileDefinesMain(file)) {
+        mainCount += 1;
+        if (mainCount > 1) {
+          return { root, name: path.basename(root), sources: [], ambiguous: true };
+        }
+      }
+    }
+  }
   return { root, name: path.basename(root), sources };
 }
 
@@ -109,28 +309,118 @@ function resolveResourceUri(resourceUriOrString) {
   if (!resourceUriOrString) return null;
   if (typeof resourceUriOrString === 'string') {
     try {
-      return resourceUriOrString.includes('://')
+      return resourceUriOrString.includes('://') || resourceUriOrString.startsWith('untitled:')
         ? vscode.Uri.parse(resourceUriOrString)
         : vscode.Uri.file(resourceUriOrString);
     } catch {
       return null;
     }
   }
-  return resourceUriOrString.fsPath ? resourceUriOrString : null;
+  return (resourceUriOrString.scheme || resourceUriOrString.fsPath) ? resourceUriOrString : null;
 }
 
-function resolveProjectContext(resourceUriOrString) {
-  const uri = resolveResourceUri(resourceUriOrString);
+function findOpenDocumentForUri(uri) {
+  if (!uri) return null;
+  const targetStr = typeof uri.toString === 'function' ? uri.toString() : String(uri);
+  return (vscode.workspace.textDocuments || []).find(
+    (doc) => doc.uri && typeof doc.uri.toString === 'function' && doc.uri.toString() === targetStr,
+  ) || null;
+}
+
+function resolveProjectContext(resourceUriOrString, options = {}) {
+  const { allowLean = true } = options;
+  const hasExplicitResource = resourceUriOrString !== undefined && resourceUriOrString !== null;
+
+  if (hasExplicitResource) {
+    const uri = resolveResourceUri(resourceUriOrString);
+    if (!uri) return { folder: undefined, proj: null };
+    if (uri.scheme === 'untitled') {
+      const openDoc = findOpenDocumentForUri(uri);
+      if (openDoc && (isDewDocument(openDoc) || (allowLean && isLeanDocument(openDoc)))) {
+        return { folder: undefined, proj: null, targetDocument: openDoc };
+      }
+      return { folder: undefined, proj: null };
+    }
+    if (uri.scheme !== 'file' || !uri.fsPath) {
+      return { folder: undefined, proj: null };
+    }
+    const fsPath = path.resolve(uri.fsPath);
+    const folder = vscode.workspace.getWorkspaceFolder(uri) || undefined;
+    if (isDirectoryPath(fsPath)) {
+      return { folder, proj: discoverProject(null, fsPath) };
+    }
+    if (isDewPath(fsPath)) {
+      return { folder, proj: discoverProject(fsPath, folder?.uri.fsPath || null) };
+    }
+    if (isLeanPath(fsPath)) {
+      if (!allowLean) return { folder, proj: null };
+      return { folder, proj: discoverProject(fsPath, folder?.uri.fsPath || null) };
+    }
+    if (MANIFEST_BASENAMES.has(path.basename(fsPath).toLowerCase())) {
+      return { folder, proj: discoverProject(null, path.dirname(fsPath)) };
+    }
+    return { folder, proj: null };
+  }
+
   const editor = vscode.window.activeTextEditor;
-  const activeFile = (uri && uri.fsPath && /\.(dew|dw)$/i.test(uri.fsPath))
-    ? uri.fsPath
-    : (editor && editor.document.languageId === 'dew' ? editor.document.uri.fsPath : null);
-  const folder = (uri && vscode.workspace.getWorkspaceFolder(uri))
-    || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
-    || vscode.workspace.workspaceFolders?.[0];
-  const workspaceDir = folder?.uri.fsPath || (activeFile ? path.dirname(activeFile) : null);
-  const proj = discoverProject(activeFile, workspaceDir);
-  return { folder, proj };
+  if (editor && editor.document) {
+    const doc = editor.document;
+    const isDew = isDewDocument(doc);
+    const isLean = isLeanDocument(doc);
+    if (isDew || (allowLean && isLean)) {
+      if (doc.isUntitled || doc.uri?.scheme === 'untitled') {
+        return { folder: undefined, proj: null, targetDocument: doc };
+      }
+      if (doc.uri?.scheme !== 'file' || !doc.uri.fsPath) {
+        return { folder: undefined, proj: null };
+      }
+      const fsPath = path.resolve(doc.uri.fsPath);
+      const folder = vscode.workspace.getWorkspaceFolder(doc.uri) || undefined;
+      return { folder, proj: discoverProject(fsPath, folder?.uri.fsPath || null) };
+    }
+    if (!allowLean && isLean) {
+      const folder = doc.uri ? (vscode.workspace.getWorkspaceFolder(doc.uri) || undefined) : undefined;
+      return { folder, proj: null };
+    }
+    if (doc.uri?.scheme === 'file' && doc.uri.fsPath) {
+      const fsPath = path.resolve(doc.uri.fsPath);
+      const folder = vscode.workspace.getWorkspaceFolder(doc.uri) || undefined;
+      if (MANIFEST_BASENAMES.has(path.basename(fsPath).toLowerCase())) {
+        return { folder, proj: discoverProject(null, path.dirname(fsPath)) };
+      }
+      if (folder) {
+        return { folder, proj: discoverProject(null, folder.uri.fsPath) };
+      }
+      return { folder: undefined, proj: null };
+    }
+    return { folder: undefined, proj: null };
+  }
+
+  const folders = vscode.workspace.workspaceFolders || [];
+  if (folders.length === 0) {
+    return { folder: undefined, proj: null };
+  }
+  if (folders.length === 1) {
+    const folder = folders[0];
+    return { folder, proj: discoverProject(null, folder.uri.fsPath) };
+  }
+  const matches = [];
+  let hasAmbiguous = false;
+  for (const folder of folders) {
+    const proj = discoverProject(null, folder.uri.fsPath);
+    if (proj?.ambiguous) {
+      hasAmbiguous = true;
+    } else if (proj && proj.sources.length > 0) {
+      matches.push({ folder, proj });
+    }
+  }
+  if (hasAmbiguous || matches.length > 1) {
+    return { folder: undefined, proj: null, ambiguous: true };
+  }
+  if (matches.length === 1) {
+    return matches[0];
+  }
+  return { folder: undefined, proj: null };
 }
 
 async function saveProjectFiles(sources) {
@@ -170,9 +460,24 @@ function buildLaunchConfig(proj) {
   };
 }
 
+function warnMissingTarget(resolved, message) {
+  if (resolved?.ambiguous || resolved?.proj?.ambiguous) {
+    vscode.window.showWarningMessage(
+      'Multiple Dew projects or entrypoints found. Open or select a specific .dew or .lean file first.',
+    );
+    return;
+  }
+  vscode.window.showWarningMessage(message);
+}
+
 function launchTemplate(folder) {
   const editor = vscode.window.activeTextEditor;
-  const activeFile = editor?.document.languageId === 'dew' ? editor.document.uri.fsPath : null;
+  const activeFile = (
+    editor
+    && isDewDocument(editor.document)
+    && editor.document.uri?.scheme === 'file'
+    && editor.document.uri.fsPath
+  ) ? editor.document.uri.fsPath : null;
   const workspaceDir = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null;
   const proj = discoverProject(activeFile, workspaceDir);
   return buildLaunchConfig(proj);
@@ -622,26 +927,29 @@ function activate(extension) {
     },
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.debugProject', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: false });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to debug.');
+      warnMissingTarget(resolved, 'Open a Dew project folder or .dew file to debug.');
       return;
     }
     await saveProjectFiles(proj.sources);
     await vscode.debug.startDebugging(folder, buildLaunchConfig(proj));
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runProject', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to run.');
       return;
     }
     await runDewCliTask(extension, folder, proj, `Run ${proj.name}`, ['run', ...proj.sources], vscode.TaskGroup.Build);
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runProjectRelease', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run in release mode.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to run in release mode.');
       return;
     }
     await runDewCliTask(
@@ -654,9 +962,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.proveProject', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to verify proofs.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to verify proofs.');
       return;
     }
     await runDewCliTask(
@@ -669,9 +978,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.proveProjectStrict', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to strictly verify proofs.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to strictly verify proofs.');
       return;
     }
     await runDewCliTask(
@@ -684,9 +994,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProject', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build.');
       return;
     }
     const ext = process.platform === 'win32' ? '.exe' : '';
@@ -702,9 +1013,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectWithProofs', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build with proofs.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build with proofs.');
       return;
     }
     const ext = process.platform === 'win32' ? '.exe' : '';
@@ -720,9 +1032,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectOptimizeWithProofs', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build and optimize with proofs.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build and optimize with proofs.');
       return;
     }
     const ext = process.platform === 'win32' ? '.exe' : '';
@@ -738,9 +1051,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectRelease', async (resourceUri) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build in release mode.');
+      warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build in release mode.');
       return;
     }
     const ext = process.platform === 'win32' ? '.exe' : '';
@@ -756,9 +1070,10 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runTest', async (resourceUri, testName) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: false });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run tests.');
+      warnMissingTarget(resolved, 'Open a Dew project folder or .dew file to run tests.');
       return;
     }
     const args = ['test'];
@@ -770,9 +1085,10 @@ function activate(extension) {
     await runDewCliTask(extension, folder, proj, label, args, vscode.TaskGroup.Test);
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runBench', async (resourceUri, benchName) => {
-    const { folder, proj } = resolveProjectContext(resourceUri);
+    const resolved = resolveProjectContext(resourceUri, { allowLean: false });
+    const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run benchmarks.');
+      warnMissingTarget(resolved, 'Open a Dew project folder or .dew file to run benchmarks.');
       return;
     }
     const args = ['bench'];
@@ -802,4 +1118,9 @@ function activate(extension) {
   }));
 }
 
-module.exports = { activate };
+module.exports = {
+  activate,
+  discoverProject,
+  resolveProjectContext,
+  saveProjectFiles,
+};

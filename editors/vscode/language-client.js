@@ -717,16 +717,48 @@ function activateLanguageClient(extension) {
       await client.restart();
     }),
     vscode.commands.registerCommand('dewdrop.compileWasm', async (resourceUri) => {
+      const hasExplicitResource = resourceUri !== undefined && resourceUri !== null;
+      let uri = null;
+      if (hasExplicitResource) {
+        if (typeof resourceUri === 'string') {
+          try {
+            uri = resourceUri.includes('://') ? vscode.Uri.parse(resourceUri) : vscode.Uri.file(resourceUri);
+          } catch {
+            uri = null;
+          }
+        } else if (resourceUri.scheme || resourceUri.fsPath) {
+          uri = resourceUri;
+        }
+      }
       const editor = vscode.window.activeTextEditor;
-      const activeDewUri = (resourceUri && resourceUri.fsPath && /\.(dew|dw)$/i.test(resourceUri.fsPath))
-        ? resourceUri.toString()
-        : (editor && editor.document.languageId === 'dew' ? editor.document.uri.toString() : null);
-      const folder = (resourceUri && vscode.workspace.getWorkspaceFolder(resourceUri))
-        || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
-        || vscode.workspace.workspaceFolders?.[0];
-      const workspaceDir = folder?.uri.fsPath
-        || (resourceUri?.fsPath ? path.dirname(resourceUri.fsPath) : null)
-        || (editor ? path.dirname(editor.document.uri.fsPath) : null);
+      let activeDewUri = null;
+      let workspaceDir = null;
+      if (hasExplicitResource) {
+        if (uri && uri.scheme === 'file' && uri.fsPath) {
+          const fsPath = path.resolve(uri.fsPath);
+          const folder = vscode.workspace.getWorkspaceFolder(uri) || undefined;
+          let isDir = false;
+          try { isDir = fs.existsSync(fsPath) && fs.statSync(fsPath).isDirectory(); } catch { isDir = false; }
+          if (isDir) {
+            workspaceDir = fsPath;
+          } else if (/\.(dew|dw)$/i.test(fsPath)) {
+            activeDewUri = uri.toString();
+            workspaceDir = folder?.uri.fsPath || path.dirname(fsPath);
+          }
+        }
+      } else if (editor && editor.document) {
+        const doc = editor.document;
+        if (doc.languageId === 'dew' && doc.uri?.scheme === 'file' && doc.uri.fsPath) {
+          activeDewUri = doc.uri.toString();
+          const folder = vscode.workspace.getWorkspaceFolder(doc.uri) || undefined;
+          workspaceDir = folder?.uri.fsPath || path.dirname(doc.uri.fsPath);
+        } else if (doc.languageId !== 'lean4' && doc.languageId !== 'lean' && doc.uri?.scheme === 'file' && doc.uri.fsPath) {
+          const folder = vscode.workspace.getWorkspaceFolder(doc.uri) || undefined;
+          workspaceDir = folder?.uri.fsPath || null;
+        }
+      } else if ((vscode.workspace.workspaceFolders || []).length === 1) {
+        workspaceDir = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      }
       if (!activeDewUri && !workspaceDir) {
         vscode.window.showWarningMessage('Open a Dew project folder or .dew file to compile with dewdrop.wasm.');
         return;
