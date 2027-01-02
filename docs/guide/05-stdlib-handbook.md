@@ -318,7 +318,7 @@ test "option combinators" {
 ### Core Algebraic Types & SWAR (`stdlib/types.dew`, `stdlib/swar.dew`)
 
 - **`stdlib/types.dew`**: `Ordering` (`Less`, `Equal`, `Greater`), `Either<l, r>`, `ControlFlow<b, c>`, `Bound<t>` (`Unbounded`, `Included`, `Excluded`), `EntryState<v>`, `SearchResult` (`Found`, `Missing`), `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`, numeric `cmp_*`/`min_*`/`max_*`/`clamp_*`, and generic `result_*`/`either_*`/`control_*` combinators.
-- **`stdlib/swar.dew`**: Pure register-parallel `Swar32` (4×`U8` / 2×`U16`) and `Swar64` (8×`U8` / 4×`U16` / 2×`U32`) operations (`splat`, `extract`, `replace`, `add`, `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`).
+- **`stdlib/swar.dew`**: Strongly typed zero-cost thin-newtype SWAR vectors (`U8x4`, `I8x4`, `U16x2`, `I16x2`, `U8x8`, `I8x8`, `U16x4`, `I16x4`, `U32x2`, `I32x2`) with lane-isolated `#impl` operators (`+`, `-`, `*`, `&`, `|`, `^`, `~`, `<<`, `>>`, unary `-`, `==`, `Default`, `Hash`), zero-cost `.as_*()` reinterpretations, `from_halves`/`.lo()`/`.hi()`, and byte helpers (`has_zero`, `has_byte`, `find_zero`, `find_byte`, `eq_mask`, `avg_u`), alongside legacy `Swar32`/`Swar64` operations.
 
 ### Extended High-Performance Collections
 
