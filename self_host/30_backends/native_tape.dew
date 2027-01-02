@@ -8701,10 +8701,12 @@ fn native_bound_matches_probe(tape: &InstructionTape, module: Words, bound: U32,
 }
 
 
-// Position-aware variant of `native_bound_matches_probe`: when a shrink (e.g.
-// `items.truncate(last)` at the end of `BinaryHeap::pop`) occurs strictly after `r`
-// and outside every loop enclosing `min(bound, probes[pi])..r`, `bound` still matches
-// `probes[pi]` at `r`.
+// Strictly O(1)/O(log M) position-aware bound-to-probe matcher:
+//   - Fast path 1 (`lo > last_shrink`): checks only `(lo, max(bound, p_at))` via O(1) `first_resize`
+//     or bounded binary-searched `hscan.mut_rows` (no unbounded scans).
+//   - Fast path 2 (`bound < r && p_at <= r`): widens `r` and `lo` in O(1) via precomputed
+//     `ec.outer_end`, then checks `(lo, chk_end + 1)` via O(1) `first_resize` or bounded
+//     binary-searched `hscan.mut_rows` + `hscan.set_rows` in `(p_at, bound)`.
 local fn native_bound_matches_probe_at(ec: &NativeElideCtx, bound: U32, pi_shrink: U64, r: U32) -> Bool {
     let ctx = ec.hctx;
     let tape = ctx.tape;
@@ -8713,12 +8715,9 @@ local fn native_bound_matches_probe_at(ec: &NativeElideCtx, bound: U32, pi_shrin
     let tidx = ctx.tidx;
     let pi = u32_low(pi_shrink);
     let last_shrink = u32_high(pi_shrink);
-    if native_bound_matches_probe(tape, module, bound, probes, pi, last_shrink) { return true; }
     let end = tape.len();
-    if bound < TAPE_FIRST_NODE || bound >= end || r >= end || bound >= r { return false; }
+    if bound < TAPE_FIRST_NODE || bound >= end || r >= end { return false; }
     prove bound < end && r < end;
-    let p_at = probes[pi];
-    if p_at > r { return false; }
     if (&tape.items[bound]).kind.raw() != OP_RUNTIME_CALL { return false; }
     let pflags = probes[pi + 2];
     if (pflags & PROBE_REF_BIT) != 0u32 { return false; }
@@ -8729,25 +8728,39 @@ local fn native_bound_matches_probe_at(ec: &NativeElideCtx, bound: U32, pi_shrin
     let phandle = native_tape_unalias(tape, probes[pi + 1]);
     let arg0 = (&tape.items[bound]).prop_2;
     if arg0 < TAPE_FIRST_NODE || arg0 >= bound || native_tape_unalias(tape, (&tape.items[arg0]).prop_1) != phandle { return false; }
+    let p_at = probes[pi];
     let lo = if bound < p_at { bound } else { p_at };
-    var chk_end = r;
-    if tidx.length >= TIDX_HDR_WORDS {
-        let loff = tidx[TIDX_LOOPS_OFF];
-        let llen = tidx[TIDX_LOOPS_LEN];
-        var li = 0u32;
-        while llen - li >= 2u32 {
-            invariant li <= llen
-            decreases llen - li
-            let lh = tidx[loff + li];
-            if lh > r { break; }
-            let lb = tidx[loff + li + 1u32];
-            if ((lh <= r && lb >= r) || (lh <= lo && lb >= lo)) && lb > chk_end {
-                chk_end = lb;
+    var hi = if bound > p_at { bound } else { p_at };
+    var check_sets = false;
+    if (pflags & U32_SIGN_BIT) == 0u32 && lo <= last_shrink {
+        if bound >= r || p_at > r { return false; }
+        var chk_end = r;
+        let outer_end = ec.outer_end;
+        if outer_end.length != 0u32 && tidx.length >= TIDX_HDR_WORDS {
+            let lm_off = tidx[TIDX_LOOP_META_OFF];
+            let n_loops = tidx[TIDX_LOOPS_LEN] >> 1;
+            let n_tidx_rows = tidx[TIDX_N_ROWS];
+            if lm_off != 0u32 {
+                if r <= n_tidx_rows {
+                    let cur_r = tidx[lm_off + n_loops + r];
+                    if cur_r != 0u32 && cur_r - 1u32 < outer_end.length {
+                        let olb_r = outer_end[cur_r - 1u32];
+                        if olb_r > chk_end { chk_end = olb_r; }
+                    }
+                }
+                if lo <= n_tidx_rows {
+                    let cur_l = tidx[lm_off + n_loops + lo];
+                    if cur_l != 0u32 && cur_l - 1u32 < outer_end.length {
+                        let olb_l = outer_end[cur_l - 1u32];
+                        if olb_l > chk_end { chk_end = olb_l; }
+                    }
+                }
             }
-            li = li + 2u32;
         }
+        hi = if chk_end < end { chk_end + 1u32 } else { end };
+        check_sets = p_at < bound;
     }
-    let hi = if chk_end < end { chk_end + 1u32 } else { end };
+    if lo >= hi { return true; }
     // Fast O(1) path via precomputed `first_resize`, else bounded binary-searched scan on `hscan.mut_rows`.
     if !native_handle_unresized_before(ec, phandle, hi) {
         let mut_rows = ec.hscan.mut_rows;
@@ -8776,9 +8789,9 @@ local fn native_bound_matches_probe_at(ec: &NativeElideCtx, bound: U32, pi_shrin
             msteps = msteps + 1u32;
         }
         if mi < mut_rows.length && mut_rows[mi] < hi { return false; }
-        // If `p_at < bound`, ensure no intervening SET in `(p_at, bound)` could append & grow `phandle`
-        // making `bound > cached_len(p_at)`.
-        if p_at < bound {
+        // If `p_at < bound` in the shrink-after-`r` path, ensure no intervening SET in `(p_at, bound)`
+        // could append & grow `phandle` making `bound > cached_len(p_at)`.
+        if check_sets {
             let set_rows = ec.hscan.set_rows;
             var si = native_lower_bound_u32(set_rows, p_at + 1u32);
             var ssteps = 0u32;
@@ -12011,6 +12024,7 @@ struct NativeElideCtx {
     dacc_head: Words;
     dacc_next: Words;
     first_resize: Words;
+    outer_end: Words;
     resize_bounds: U64;
     prev_p: Words;
     b_head: Words;
@@ -13635,7 +13649,7 @@ local fn native_elide_check_rt_proof23(ec: &NativeElideCtx, r_idx: U64, pi_svc: 
                                         x86_known_idx_wrapfree_it(tape, g_cand_b) < U32_MAX - g_cand_k;
                                     if !g_wf && g_cand_k != 0 && g_cand_b < end {
                                         // Lower-bound guard (`k_lo == 0` required): if another active strict guard
-                                        // proves `g_cand_b < lim_lo` with `lim_lo <= arr.len <= 2^28`, then
+                                        // proves `g_cand_b < lim_lo` with `lim_lo <= arr.len < 2^31`, then
                                         // `g_cand_b + g_cand_k` (g_cand_k <= 1024) cannot wrap U32.
                                         var wcur = lg_idx_head[g_cand_b];
                                         while wcur != 0 {
@@ -13653,32 +13667,59 @@ local fn native_elide_check_rt_proof23(ec: &NativeElideCtx, r_idx: U64, pi_svc: 
                                     }
                                     if !g_wf && g_cand_k != 0 && g_cand_b < end &&
                                         (&tape.items[g_cand_b]).kind.raw() == OP_I32_SHL {
-                                        // For 32/64-bit checked arrays (`len <= 2^28`), `sh_base <= arr.len`
-                                        // (or `sh_base <= (arr.len >> sh_s)`) with `1 <= sh_s <= 3` guarantees
-                                        // `(sh_base << sh_s) + g_cand_k <= 2^31 + 1024 < U32_MAX` (wrap-free).
+                                        // Sound wrap-free check for `(sh_base << sh_s) + g_cand_k` with zero
+                                        // `len <= 2^28` assumption:
+                                        //   (a) independently proven numeric max `sb_max <= (U32_MAX - g_cand_k) >> sh_s`,
+                                        //   (b) strict guard `sh_base < (x >> sh_s)` with `g_cand_k < (1 << sh_s)`, or
+                                        //   (c) 64-bit probe (`len64 = raw_len >> 1 <= 2^31 - 1`) with guard
+                                        //       `sh_base <= (x >> sh_s)` where `x <= len64` and `g_cand_k <= 1024`.
                                         let sh_c_w = native_tape_unalias(tape, (&tape.items[g_cand_b]).prop_2);
                                         if sh_c_w >= TAPE_FIRST_NODE && (&tape.items[sh_c_w]).kind.raw() == OP_CONST {
                                             let sh_s_w = u32_low(constant_bits_at_it(tape, sh_c_w)) & 31u32;
                                             let sh_b_w = native_tape_unalias(tape, (&tape.items[g_cand_b]).prop_1);
                                             if sh_s_w >= 1u32 && sh_s_w <= 3u32 && sh_b_w >= TAPE_FIRST_NODE && sh_b_w < end {
+                                                let sb_max = native_known_idx_max_v3_it(tape, sh_b_w, lg_q, klens, r | U32_SIGN_BIT, tidx);
+                                                if sb_max <= ((U32_MAX - g_cand_k) >> sh_s_w) {
+                                                    g_wf = true;
+                                                }
+                                                let probe_wide_w = (probes[pi + 2] & PROBE_RO_U64) != 0u32;
                                                 var swcur = lg_idx_head[sh_b_w];
                                                 while swcur != 0 && !g_wf {
                                                     let sgw = (swcur - 1) << 2;
                                                     swcur = lg_idx_next[swcur - 1];
                                                     if !((lguards[sgw] & 1048575u32) < r && r < lguards[sgw + 1]) { continue; }
                                                     if lguards[sgw + 2] == sh_b_w {
-                                                        var sbnd_w = lguards[sgw + 3];
+                                                        let sbnd_w = lguards[sgw + 3];
                                                         if sbnd_w >= TAPE_FIRST_NODE && (&tape.items[sbnd_w]).kind.raw() == OP_I32_SHR_U {
                                                             let ssr = native_tape_unalias(tape, (&tape.items[sbnd_w]).prop_2);
                                                             if ssr >= TAPE_FIRST_NODE && (&tape.items[ssr]).kind.raw() == OP_CONST &&
                                                                 (u32_low(constant_bits_at_it(tape, ssr)) & 31u32) >= sh_s_w {
-                                                                sbnd_w = native_tape_unalias(tape, (&tape.items[sbnd_w]).prop_1);
+                                                                let s_incl = (lguards[sgw] & U32_SIGN_BIT) != 0u32;
+                                                                if !s_incl && g_cand_k < (1u32 << sh_s_w) {
+                                                                    g_wf = true;
+                                                                    break;
+                                                                }
+                                                                if probe_wide_w && g_cand_k <= 1024u32 {
+                                                                    var x_w = native_tape_unalias(tape, (&tape.items[sbnd_w]).prop_1);
+                                                                    if x_w >= TAPE_FIRST_NODE && (&tape.items[x_w]).kind.raw() == OP_I32_SUB {
+                                                                        let xl = native_tape_unalias(tape, (&tape.items[x_w]).prop_1);
+                                                                        let xr = native_tape_unalias(tape, (&tape.items[x_w]).prop_2);
+                                                                        if xl >= TAPE_FIRST_NODE && xr >= TAPE_FIRST_NODE &&
+                                                                            (&tape.items[xr]).kind.raw() == OP_CONST {
+                                                                            let xc64 = constant_bits_at_it(tape, xr);
+                                                                            if xc64 >= 1u64 && xc64 <= 16u64 &&
+                                                                                native_dom_proves_ge_small_const(ec, r, xl, u32_low(xc64)) {
+                                                                                x_w = xl;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if u32_low(native_bound_probe_margin(ec, x_w, u32_pair(pi, last_shrink), r)) != 0 ||
+                                                                        (has_dom && native_dom_access_proves_lt_len(ec, x_w, u32_pair(r, pi), last_shrink)) {
+                                                                        g_wf = true;
+                                                                        break;
+                                                                    }
+                                                                }
                                                             }
-                                                        }
-                                                        if u32_low(native_bound_probe_margin(ec, sbnd_w, u32_pair(pi, last_shrink), r)) != 0 ||
-                                                            (has_dom && native_dom_access_proves_lt_len(ec, sbnd_w, u32_pair(r, pi), last_shrink)) {
-                                                            g_wf = true;
-                                                            break;
                                                         }
                                                     }
                                                 }
@@ -14702,7 +14743,30 @@ local fn native_elide_proven_bounds_scan(hctx: &NativeHoistCtx, hscan: &NativeHo
     let dacc_next = &dacc_n_buf;
     let first_resize_buf: Array<U32> = [];
     let first_resize = &first_resize_buf;
+    let outer_end_buf: Array<U32> = [];
+    let outer_end = &outer_end_buf;
     var resize_bounds = 0u64;
+    if tidx.length >= TIDX_HDR_WORDS {
+        let lm_off_oe = tidx[TIDX_LOOP_META_OFF];
+        let llen_oe = tidx[TIDX_LOOPS_LEN];
+        if lm_off_oe != 0u32 && llen_oe >= 2u32 {
+            let loff_oe = tidx[TIDX_LOOPS_OFF];
+            let n_loops_oe = llen_oe >> 1;
+            var li_oe = 0u32;
+            while li_oe < n_loops_oe {
+                invariant li_oe <= n_loops_oe
+                decreases n_loops_oe - li_oe
+                var olb = tidx[loff_oe + (li_oe << 1) + 1u32];
+                let par_oe = tidx[lm_off_oe + li_oe] >> 1;
+                if par_oe != 0u32 && par_oe - 1u32 < outer_end.length {
+                    let polb = outer_end[par_oe - 1u32];
+                    if polb > olb { olb = polb; }
+                }
+                outer_end.push(olb);
+                li_oe = li_oe + 1u32;
+            }
+        }
+    }
     if v3 && has_dom && end > TAPE_FIRST_NODE {
         var dbatch = TAPE_FIRST_NODE;
         while dbatch < end {
@@ -14796,7 +14860,7 @@ local fn native_elide_proven_bounds_scan(hctx: &NativeHoistCtx, hscan: &NativeHo
         lg_bnd_head: lg_bnd_head; lg_bnd_next: lg_bnd_next;
         lg_const_list: lg_const_list; klen_head: klen_head; klen_next: klen_next;
         dom_accs: dom_accs; dacc_head: dacc_head; dacc_next: dacc_next;
-        first_resize: first_resize; resize_bounds: resize_bounds;
+        first_resize: first_resize; outer_end: outer_end; resize_bounds: resize_bounds;
         prev_p: prev_p; b_head: b_head; prev_k: prev_k;
         s_head: s_head; prev_s: prev_s; a_info: a_info; cand_ro: cand_ro;
     };
