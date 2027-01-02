@@ -14,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 MULTI_SRC = """\
+#noinline
 fn sink_str(s: String) -> U32 {
     if s.len == 0 { return 0 }
     u32_from_u8(s[0])
