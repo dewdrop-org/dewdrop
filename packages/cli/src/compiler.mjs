@@ -210,25 +210,7 @@ export function parseCompilerDiagnostics(stderrText) {
   return results;
 }
 
-/**
- * Invoke the self-hosted `dewdrop.wasm` compiler in-process.
- *
- * @param {{
- *   args?: string[];
- *   files?: Record<string, string | Uint8Array>;
- *   stdin?: string | Uint8Array;
- *   preopenDir?: string;
- *   wasmSource?: string | Uint8Array | Buffer | WebAssembly.Module;
- * }} [options]
- * @returns {Promise<{
- *   exitCode: number;
- *   artifact: Uint8Array;
- *   stderr: string;
- *   diagnostics: Array<{ severity: 'error' | 'warning'; message: string; file: string; line: number; col: number }>;
- *   elapsedMs: number;
- * }>}
- */
-export async function compile(options = {}) {
+async function compileInternal(options = {}, onPreopenRead = null) {
   const startMs = performance.now();
   const { module: wasmModule } = await loadCompilerWasm(options.wasmSource);
 
@@ -314,7 +296,9 @@ export async function compile(options = {}) {
             !path.isAbsolute(realRel) &&
             fs.statSync(realCandidate).isFile()
           ) {
-            return new Uint8Array(fs.readFileSync(realCandidate));
+            const bytes = new Uint8Array(fs.readFileSync(realCandidate));
+            if (onPreopenRead) onPreopenRead(realCandidate);
+            return bytes;
           }
         } catch {
           return null;
@@ -476,20 +460,200 @@ export async function compile(options = {}) {
   return { exitCode, artifact, stderr, diagnostics, elapsedMs };
 }
 
+/**
+ * Invoke the self-hosted `dewdrop.wasm` compiler in-process.
+ *
+ * @param {{
+ *   args?: string[];
+ *   files?: Record<string, string | Uint8Array>;
+ *   stdin?: string | Uint8Array;
+ *   preopenDir?: string;
+ *   wasmSource?: string | Uint8Array | Buffer | WebAssembly.Module;
+ * }} [options]
+ * @returns {Promise<{
+ *   exitCode: number;
+ *   artifact: Uint8Array;
+ *   stderr: string;
+ *   diagnostics: Array<{ severity: 'error' | 'warning'; message: string; file: string; line: number; col: number }>;
+ *   elapsedMs: number;
+ * }>}
+ */
+export async function compile(options = {}) {
+  return compileInternal(options, null);
+}
+
 export const compileWithWasm = compile;
 
 const VALUE_TAKING_OPTIONS = new Set([
   '--opt',
+  '--cpu',
   '--debug-info',
   '--debug-runtime',
   '--debug-prefix-map',
   '--module',
   '--profile',
   '--per-hart',
+  '--proof-fuel',
+  '--prove-report',
   '--max-specializations',
   '--max-scratch-slots',
   '--max-recursion-depth',
 ]);
+
+function rawJoinPreservingTraversal(base, target) {
+  if (path.isAbsolute(target)) {
+    if (process.platform === 'win32' && /^[\\/]/.test(target) && !/^[\\/]{2}/.test(target)) {
+      const drive = /^[A-Za-z]:/.exec(base || '');
+      if (drive) return `${drive[0]}${target}`;
+    }
+    return target;
+  }
+  if (process.platform === 'win32' && /^[A-Za-z]:/.test(target)) {
+    const tDrive = target.slice(0, 2);
+    const rest = target.slice(2);
+    if (base && base.slice(0, 2).toLowerCase() === tDrive.toLowerCase()) {
+      const endsSep = base.endsWith('/') || base.endsWith('\\') || base.length === 2;
+      return endsSep ? `${base}${rest}` : `${base}${path.sep}${rest}`;
+    }
+    return path.resolve(target);
+  }
+  if (!base) return target;
+  const endsSep = process.platform === 'win32'
+    ? base.endsWith('/') || base.endsWith('\\') || /^[A-Za-z]:$/.test(base)
+    : base.endsWith('/');
+  return endsSep ? `${base}${target}` : `${base}${path.sep}${target}`;
+}
+
+function pathLexEq(a, b) {
+  if (process.platform === 'win32') {
+    return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase();
+  }
+  return a === b;
+}
+
+function collapseMissingDotDot(rawPath, cwd) {
+  const full = rawJoinPreservingTraversal(cwd, rawPath);
+  const isAbs = path.isAbsolute(full);
+  const parsed = path.parse(full);
+  const root = isAbs
+    ? parsed.root
+    : process.platform === 'win32' && /^[A-Za-z]:/.test(full)
+      ? full.slice(0, 2)
+      : '';
+  const rest = full.slice(root.length);
+  const sepRe = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+  const parts = rest.split(sepRe).filter((s) => s.length > 0 && s !== '.');
+  const stack = [];
+  const existsStack = [];
+  for (const seg of parts) {
+    if (seg === '..') {
+      if (stack.length > 0 && !existsStack[stack.length - 1]) {
+        stack.pop();
+        existsStack.pop();
+      } else if (stack.length > 0 || !isAbs) {
+        stack.push('..');
+        existsStack.push(true);
+      }
+      continue;
+    }
+    stack.push(seg);
+    const probe = root ? `${root}${stack.join(path.sep)}` : stack.join(path.sep);
+    let exists = false;
+    try {
+      fs.statSync(probe);
+      exists = true;
+    } catch {
+      try {
+        fs.lstatSync(probe);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+    }
+    existsStack.push(exists);
+  }
+  if (stack.length === 0) return root || '.';
+  return root ? `${root}${stack.join(path.sep)}` : stack.join(path.sep);
+}
+
+function splitExistingAncestor(physPath) {
+  try {
+    fs.statSync(physPath);
+    return null;
+  } catch {
+    // Walk up to find the longest existing ancestor directory.
+  }
+  let cur = physPath;
+  const tail = [];
+  for (;;) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    tail.push(path.basename(cur));
+    cur = parent;
+    try {
+      fs.statSync(cur);
+      tail.reverse();
+      return { ancestor: cur, suffix: tail.join('/') };
+    } catch {
+      // Continue walking up.
+    }
+  }
+}
+
+function sameInodeOrRealpath(pathA, pathB) {
+  try {
+    const stA = fs.statSync(pathA, { bigint: true });
+    const stB = fs.statSync(pathB, { bigint: true });
+    if (stA.dev === stB.dev && stA.ino === stB.ino && stA.ino !== 0n) {
+      return true;
+    }
+  } catch {
+    // Fall through to realpath check when stat fails or one path is missing.
+  }
+  try {
+    const realFn = fs.realpathSync.native || fs.realpathSync;
+    const realA = realFn(pathA);
+    const realB = realFn(pathB);
+    return pathLexEq(realA, realB);
+  } catch {
+    return false;
+  }
+}
+
+function pathMatchesStat(candidatePath, targetStat) {
+  if (!targetStat || !targetStat.isFile() || targetStat.ino === 0n) return false;
+  try {
+    const st = fs.statSync(candidatePath, { bigint: true });
+    return st.dev === targetStat.dev && st.ino === targetStat.ino && st.ino !== 0n;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Return true if `rawA` and `rawB` (resolved relative to `cwd`) refer to the same file,
+ * collapsing `.` and `..` across nonexistent segments while preserving symlink traversal,
+ * and checking filesystem identity (symlinks, hardlinks, case-insensitive FS) as well as
+ * matching suffixes under the same existing ancestor directory.
+ *
+ * @param {string} rawA
+ * @param {string} rawB
+ * @param {string} [cwd]
+ * @returns {boolean}
+ */
+export function pathsReferToSameFile(rawA, rawB, cwd = process.cwd()) {
+  if (!rawA || !rawB) return false;
+  const physA = collapseMissingDotDot(rawA, cwd);
+  const physB = collapseMissingDotDot(rawB, cwd);
+  if (pathLexEq(physA, physB)) return true;
+  if (sameInodeOrRealpath(physA, physB)) return true;
+  const ancA = splitExistingAncestor(physA);
+  const ancB = splitExistingAncestor(physB);
+  if (ancA && ancB && pathLexEq(ancA.suffix, ancB.suffix)) {
+    return sameInodeOrRealpath(ancA.ancestor, ancB.ancestor);
+  }
+  return false;
+}
 
 /**
  * Parse CLI arguments intended for `dewdrop.wasm`, distinguishing compiler options
@@ -503,6 +667,7 @@ const VALUE_TAKING_OPTIONS = new Set([
  *   compilerArgs: string[];
  *   files: Record<string, Uint8Array>;
  *   hasSourceFiles: boolean;
+ *   sourcePaths: string[];
  * }}
  */
 export function parseCompilerCliArgs(rawArgs, options = {}) {
@@ -512,6 +677,8 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
   const compilerArgs = [];
   /** @type {Record<string, Uint8Array>} */
   const files = {};
+  /** @type {string[]} */
+  const sourcePaths = [];
   let hasSourceFiles = false;
   let extIndex = 0;
   let afterDoubleDash = false;
@@ -568,6 +735,7 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
     }
 
     hasSourceFiles = true;
+    sourcePaths.push(arg);
     const abs = path.resolve(cwd, arg);
     if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
       const rel = path.relative(cwd, abs).replace(/\\/g, '/');
@@ -581,7 +749,7 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
     }
   }
 
-  return { outPath, compilerArgs, files, hasSourceFiles };
+  return { outPath, compilerArgs, files, hasSourceFiles, sourcePaths };
 }
 
 /**
@@ -597,7 +765,7 @@ export async function runCompilerCli(rawArgs, options = {}) {
   const checkOnly = options.checkOnly ?? false;
   const dumpIr = options.dumpIr ?? false;
   const cwd = options.cwd ?? process.cwd();
-  const { outPath, compilerArgs, files, hasSourceFiles } = parseCompilerCliArgs(rawArgs, {
+  const { outPath, compilerArgs, files, hasSourceFiles, sourcePaths } = parseCompilerCliArgs(rawArgs, {
     allowOutput: !checkOnly,
     cwd,
   });
@@ -605,29 +773,77 @@ export async function runCompilerCli(rawArgs, options = {}) {
     compilerArgs.unshift('--dump-ir');
   }
 
+  if (!checkOnly && outPath !== null && outPath.length === 0) {
+    process.stderr.write('dewdrop: output path must not be empty\n');
+    return 2;
+  }
+  const writeToFile = !checkOnly && outPath !== null && outPath !== '-';
+  const resolvedOut = writeToFile ? path.resolve(cwd, outPath) : null;
+  const outputAliasesInput = (inputPath) =>
+    pathsReferToSameFile(resolvedOut, inputPath, cwd);
+
+  if (writeToFile) {
+    const compilerWasmPath = resolveCompilerWasmPath();
+    if (compilerWasmPath && outputAliasesInput(compilerWasmPath)) {
+      process.stderr.write(
+        `dewdrop: output path would overwrite input file: ${outPath}\n`,
+      );
+      return 2;
+    }
+    for (const srcPath of sourcePaths) {
+      if (outputAliasesInput(path.resolve(cwd, srcPath))) {
+        process.stderr.write(
+          `dewdrop: output path would overwrite input file: ${outPath}\n`,
+        );
+        return 2;
+      }
+    }
+  }
+
   /** @type {Buffer | undefined} */
   let stdinData;
+  /** @type {fs.BigIntStats | null} */
+  let stdinStat = null;
   if (!hasSourceFiles && !process.stdin.isTTY) {
+    try {
+      stdinStat = fs.fstatSync(0, { bigint: true });
+    } catch {
+      stdinStat = null;
+    }
+    if (writeToFile && stdinStat && pathMatchesStat(resolvedOut, stdinStat)) {
+      process.stderr.write(
+        `dewdrop: output path would overwrite input file: ${outPath}\n`,
+      );
+      return 2;
+    }
     stdinData = fs.readFileSync(0);
   }
 
-  const res = await compile({
-    args: compilerArgs,
-    files,
-    stdin: stdinData,
-    preopenDir: cwd,
-  });
+  /** @type {Set<string>} */
+  const preopenReadPaths = new Set();
+  const res = await compileInternal(
+    {
+      args: compilerArgs,
+      files,
+      stdin: stdinData,
+      preopenDir: cwd,
+    },
+    (readPath) => preopenReadPaths.add(readPath),
+  );
 
   if (res.stderr) process.stderr.write(res.stderr);
   if (res.exitCode !== 0) return res.exitCode;
 
   if (!checkOnly) {
-    if (outPath !== null) {
-      if (outPath.length === 0) {
-        process.stderr.write('dewdrop: output path must not be empty\n');
-        return 2;
+    if (writeToFile) {
+      for (const readPath of preopenReadPaths) {
+        if (outputAliasesInput(readPath)) {
+          process.stderr.write(
+            `dewdrop: output path would overwrite input file: ${outPath}\n`,
+          );
+          return 2;
+        }
       }
-      const resolvedOut = path.resolve(cwd, outPath);
       fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
       fs.writeFileSync(resolvedOut, res.artifact);
     } else if (res.artifact.length > 0) {

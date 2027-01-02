@@ -247,11 +247,16 @@ fn cd_package_zip(
     dc_zip_write_stored(&paths, &names, &modes, out_zip)
 }
 
-fn cd_check_not_alias(output: &Array<U8>, candidate: &Array<U8>) -> Bool {
+fn cd_check_not_alias(
+    cwd: &Array<U8>,
+    out_st: U32,
+    out_prep: &Array<U8>,
+    candidate: &Array<U8>
+) -> Bool {
     let clen = candidate.length;
     if clen == 0u32 { return true; }
     prove clen > 0u32
-    if cli_buf_eq(output, candidate) || process_same_file(output, candidate) {
+    if cli_prepared_matches_path(cwd, out_st, out_prep, candidate) {
         ca_err("dew debug", "output path aliases an input file");
         return false;
     }
@@ -289,8 +294,30 @@ fn cd_make_exclusive_sibling_dir(parent: &Array<U8>, prefix: String, out: &Array
     false
 }
 
+fn cd_strip_cwd_prefix(cwd: &Array<U8>, full: &Array<U8>, out: &Array<U8>) -> Bool {
+    let clen = cwd.length;
+    let flen = full.length;
+    if clen == 0u32 || flen <= clen { return false; }
+    let next_i = clen + 1u32;
+    if next_i >= flen { return false; }
+    prove clen > 0u32 && clen < flen && next_i < flen
+    if cli_path_is_sep(cwd[clen - 1u32]) { return false; }
+    if !cli_path_is_sep(full[clen]) { return false; }
+    if cli_path_is_sep(full[next_i]) { return false; }
+    var i = 0u32;
+    while i < clen {
+        invariant i <= clen && clen < flen
+        decreases clen - i
+        if full[i] != cwd[i] { return false; }
+        i = i + 1u32;
+    }
+    cli_buf_clear(out);
+    let _ = cli_buf_append_slice(out, full, next_i, flen);
+    out.length > 0u32 && !Path::is_abs(out)
+}
+
 // Stage 1: validate inputs, create sibling temp dir, compile sources to <work>/program.o.
-// Packs `paths` = [0]=work, [1]=artifact, [2]=payload, [3]=program, [4]=prog_name.
+// Packs `paths` = [0]=work, [1]=artifact, [2]=payload, [3]=program, [4]=prog_name, [5]=pub_out.
 fn cd_stage_compile(
     scalars: &Array<U8>,
     sources: &Array<U8>,
@@ -323,15 +350,51 @@ fn cd_stage_compile(
         cli_write_stderr_str("dew debug: unsupported Linux architecture\n");
         return 1;
     }
-    if is_bundle && !Path::has_suffix(&output, ".zip") {
+    if !is_dir && cli_path_is_dir_spelling(&output) {
+        cli_write_stderr_str("dew debug: output path must name a file, not a directory\n");
+        return 1;
+    }
+    let dbg_cwd: Array<U8> = [];
+    let _ = env_cwd(&dbg_cwd);
+    let out_prep: Array<U8> = [];
+    let prep_st = cli_path_prepare(&dbg_cwd, &output, &out_prep);
+    let out_eff: Array<U8> = [];
+    let has_eff = prep_st == 0u32 || prep_st == 3u32;
+    if has_eff {
+        let _ = cli_pack_get(&out_prep, 0u32, &out_eff);
+    }
+    // Preserve relative `--output` when `prep_st == 0u32` so deep-`cwd` staging paths
+    // (`work`, `payload`, `program`, linker pending files) do not overflow PATH_MAX.
+    if prep_st == 0u32 && !Path::is_abs(&output) {
+        let rel_eff: Array<U8> = [];
+        if cd_strip_cwd_prefix(&dbg_cwd, &out_eff, &rel_eff) {
+            cli_buf_clear(&out_eff);
+            let _ = cli_buf_append(&out_eff, &rel_eff);
+        } else if out_eff.length >= cli_stat_path_limit() - 512u32 &&
+            cli_collapse_missing_dotdot(&output, &rel_eff) == 0u32 &&
+            rel_eff.length < out_eff.length {
+            cli_buf_clear(&out_eff);
+            let _ = cli_buf_append(&out_eff, &rel_eff);
+        }
+    }
+    let eff_has_zip = if has_eff { Path::has_suffix(&out_eff, ".zip") } else { Path::has_suffix(&output, ".zip") };
+    if is_bundle && !eff_has_zip {
         cli_write_stderr_str("dew debug: a debug bundle output must end in .zip\n");
         return 1;
     }
-    if is_dir && cli_stat_kind(&output) != 0u32 {
+    if is_dir && (!has_eff || cli_stat_kind(&output) != 0u32 || cli_stat_kind(&out_eff) != 0u32) {
         cli_write_stderr_str("dew debug: a debug output directory must be new\n");
         return 1;
     }
-    if !cd_check_not_alias(&output, &compiler) || !cd_check_not_alias(&output, &lockfile) { return 1; }
+    if !cd_check_not_alias(&dbg_cwd, prep_st, &out_prep, &compiler) ||
+        !cd_check_not_alias(&dbg_cwd, prep_st, &out_prep, &lockfile) {
+        return 1;
+    }
+    let auto_lock: Array<U8> = [];
+    if pkg_find_lockfile(&lockfile, &dbg_cwd, &auto_lock) &&
+        !cd_check_not_alias(&dbg_cwd, prep_st, &out_prep, &auto_lock) {
+        return 1;
+    }
     let ns = cli_pack_count(sources);
     let item: Array<U8> = [];
     var i = 0u32;
@@ -339,7 +402,7 @@ fn cd_stage_compile(
         invariant i <= ns
         decreases ns - i
         cli_buf_clear(&item);
-        if cli_pack_get(sources, i, &item) && !cd_check_not_alias(&output, &item) { return 1; }
+        if cli_pack_get(sources, i, &item) && !cd_check_not_alias(&dbg_cwd, prep_st, &out_prep, &item) { return 1; }
         i = i + 1u32;
     }
     let no = cli_pack_count(link_objs);
@@ -348,12 +411,16 @@ fn cd_stage_compile(
         invariant i <= no
         decreases no - i
         cli_buf_clear(&item);
-        if cli_pack_get(link_objs, i, &item) && !cd_check_not_alias(&output, &item) { return 1; }
+        if cli_pack_get(link_objs, i, &item) && !cd_check_not_alias(&dbg_cwd, prep_st, &out_prep, &item) { return 1; }
         i = i + 1u32;
     }
 
     let out_parent: Array<U8> = [];
-    let _ = Path::dirname(&output, &out_parent);
+    if has_eff {
+        let _ = Path::dirname(&out_eff, &out_parent);
+    } else {
+        let _ = Path::dirname(&output, &out_parent);
+    }
     if !args_buf_eq_str(&out_parent, ".") { let _ = process_mkdir_p(&out_parent); }
 
     let work: Array<U8> = [];
@@ -418,7 +485,11 @@ fn cd_stage_compile(
     }
 
     let out_base: Array<U8> = [];
-    let _ = Path::basename(&output, &out_base);
+    if has_eff {
+        let _ = Path::basename(&out_eff, &out_base);
+    } else {
+        let _ = Path::basename(&output, &out_base);
+    }
     let payload: Array<U8> = [];
     if is_dir {
         let _ = Path::join(&work, &out_base, &payload);
@@ -444,6 +515,11 @@ fn cd_stage_compile(
     let _ = cli_pack_push_bytes(out_paths, &payload);
     let _ = cli_pack_push_bytes(out_paths, &program);
     let _ = cli_pack_push_bytes(out_paths, &prog_name);
+    if has_eff {
+        let _ = cli_pack_push_bytes(out_paths, &out_eff);
+    } else {
+        let _ = cli_pack_push_bytes(out_paths, &output);
+    }
     0
 }
 
@@ -560,8 +636,13 @@ fn cd_stage_publish(
         return 1;
     }
 
+    let pub_out: Array<U8> = [];
+    if !cli_pack_get(paths, 5u32, &pub_out) || pub_out.length == 0u32 {
+        let _ = cli_buf_append(&pub_out, &output);
+    }
+
     if !is_bundle && !is_dir {
-        if !cli_rename_path(&program, &output) {
+        if !cli_rename_path(&program, &pub_out) {
             cli_write_stderr_str("dew debug: failed to move linked executable to output\n");
             return 1;
         }
@@ -573,7 +654,7 @@ fn cd_stage_publish(
         return 1;
     }
     if is_dir {
-        if !cli_rename_path(&payload, &output) {
+        if !cli_rename_path(&payload, &pub_out) {
             cli_write_stderr_str("dew debug: failed to publish output directory\n");
             return 1;
         }
@@ -582,7 +663,7 @@ fn cd_stage_publish(
 
     let archive: Array<U8> = [];
     let _ = Path::join_str(&work, "package.zip", &archive);
-    if !cd_package_zip(&archive, &program, &symbols, &prog_name) || !cli_rename_path(&archive, &output) {
+    if !cd_package_zip(&archive, &program, &symbols, &prog_name) || !cli_rename_path(&archive, &pub_out) {
         cli_write_stderr_str("dew debug: failed to write debug ZIP bundle\n");
         return 1;
     }

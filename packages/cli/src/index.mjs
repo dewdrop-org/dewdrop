@@ -10,6 +10,7 @@ export {
   loadCompilerWasm,
   normalizeTarget,
   parseCompilerDiagnostics,
+  pathsReferToSameFile,
   resolveCompilerWasmPath,
 } from './compiler.mjs';
 
