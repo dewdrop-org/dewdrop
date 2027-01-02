@@ -3576,6 +3576,64 @@ local const DEW_INL_FLAG_SCRATCH_WRAP: U32 = 8
 local const DEW_INL_FLAG_AGG_RET: U32 = 16
 local const DEW_INL_MRET_SHIFT: U32 = 5
 local const DEW_INL_MRET_MASK: U32 = 7
+local const DEW_INL_WORDS_MASK: U32 = 0xFFFFF
+local const DEW_INL_BORROW_SHIFT: U32 = 20
+local const DEW_INL_DEPTH_SHIFT: U32 = 24
+local const DEW_INL_NIBBLE_MASK: U32 = 15
+
+local fn dew_inline_is_view_wrapper(module: Words, callee: U32, dew_view_mask: U32) -> Bool {
+    returns(ok => !ok || callee >= 2u32)
+    if callee < 2u32 || callee >= module.length || module.length - callee < MOD_FN_STRIDE { return false; }
+    if module[callee + MOD_FN_KIND] >= MOD_KIND_EXTERN { return false; }
+    if is_flat_mem_fn(module, callee) || is_variadic_fn(module, callee) || recursive_function(module, callee) { return false; }
+    if decl_has_extra_flag(module, callee, DECL_EXTRA_NOINLINE | DECL_EXTRA_COLD | DECL_EXTRA_ZEROED) { return false; }
+    let eff = module[callee + MOD_FN_EFFECTS];
+    if (eff & MOD_EFFECT_NORETURN) != 0u32 { return false; }
+    if omitted_parameters(module, callee) != 0u32 || callee_has_owned_array(module, callee) { return false; }
+    if (module[callee + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 { return false; }
+    let cp = module[callee + MOD_FN_BODY_STORE];
+    if cp == 0u32 || cp + PACKED_BODY_WORDS_OFF >= module.length { return false; }
+    let cpw = module[cp + PACKED_BODY_WORDS_OFF];
+    if cpw == 0u32 || cpw > 280u32 { return false; }
+    let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
+    let rep_ret = repr_type(module, ret_ty);
+    if rep_ret == TY_STR_VIEW || wasm_freestanding_sret_type(module, ret_ty) { return false; }
+    if fn_uses_multi_ret(module, callee) || is_aggregate_repr(module, ret_ty) { return false; }
+    var edge = module[callee + MOD_FN_CALLS_HEAD];
+    var steps = 0u32;
+    while edge != 0u32 && steps < 8u32 && edge + 1u32 < module.length {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        let sub = module[edge];
+        if sub != callee && sub >= 2u32 && sub < module.length && module.length - sub >= MOD_FN_STRIDE &&
+            module[sub + MOD_FN_KIND] < MOD_KIND_EXTERN && !recursive_function(module, sub) &&
+            (module[sub + MOD_FN_BODY_FLAGS] & dew_view_mask) != 0u32 {
+            return true;
+        }
+        edge = module[edge + 1u32];
+        steps = steps + 1u32;
+    }
+    false
+}
+
+local fn midend_call_loop_depth(be_start: Words, be_end: Words, pos: U32, in_loop: Bool) -> U32 {
+    returns(d => d <= 64u32)
+    let n_be = if be_start.length < be_end.length { be_start.length } else { be_end.length };
+    let lim = if n_be > 64u32 { 64u32 } else { n_be };
+    var d = 0u32;
+    var bi = 0u32;
+    while bi < lim {
+        invariant bi <= lim && d <= bi
+        decreases lim - bi
+        if be_start[bi] <= pos && pos < be_end[bi] {
+            d = d + 1u32;
+        }
+        bi = bi + 1u32;
+    }
+    if d == 0u32 && in_loop { return 1u32; }
+    prove d <= 64u32
+    d
+}
 
 local fn dew_inline_is_tiny_pure_leaf(module: Words, callee: U32) -> Bool {
     returns(ok => !ok || callee >= 2u32)
@@ -3927,6 +3985,8 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
 
     // Quick scan: collect eligible OP_CALL sites (allow OP_MATCH_TABLE in mode 1 Dew callers).
     let call_ids: Array<U32> = [];
+    let be_start: Array<U32> = [];
+    let be_end: Array<U32> = [];
     var has_calls = false;
     var any_borrow_call = mode != 1u32;
     var any_agg_call = false;
@@ -3949,6 +4009,10 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             if etgt >= TAPE_FIRST_NODE && etgt < nid {
                 if etgt < min_be_tgt { min_be_tgt = etgt; }
                 if nid > max_be { max_be = nid; }
+                if be_start.length < 64u32 {
+                    be_start.push(etgt);
+                    be_end.push(nid);
+                }
             }
         } else if op == OP_CALL && (&tape.items[nid]).prop_5 < U32_SIGN_BIT {
             let callee = (&tape.items[nid]).prop_1;
@@ -3970,7 +4034,8 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                     !decl_has_extra_flag(module, callee, DECL_EXTRA_NOINLINE | DECL_EXTRA_ZEROED) &&
                     (is_nonloop_c ||
                      ((has_loop || caller_is_rec) && ((module[callee + MOD_FN_BODY_FLAGS] & dew_view_mask) != 0u32 ||
-                                   dew_inline_is_tiny_pure_leaf(module, callee))))
+                                   dew_inline_is_tiny_pure_leaf(module, callee) ||
+                                   dew_inline_is_view_wrapper(module, callee, dew_view_mask))))
             } else {
                 module[callee + MOD_FN_KIND] != MOD_KIND_EXTERN && is_flat_mem_fn(module, callee) && !is_variadic_fn(module, callee)
             };
@@ -4096,9 +4161,54 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
     let csite_cnts_buf: Array<U32> = [];
     let csite_mask = midend_csite_ht_build(tape, &call_ids, &csite_keys_buf, &csite_cnts_buf);
 
+    // Prioritize Dew call sites by descending loop depth, then smaller callee size, so
+    // inner-loop leaves cannot be starved of inline budget by outer-loop helpers.
+    let call_ord: Array<U32> = [];
+    let call_depth_arr: Array<U32> = [];
+    let call_pwords_arr: Array<U32> = [];
+    var oki = 0u32;
+    while oki < n_calls {
+        invariant oki <= n_calls
+        decreases n_calls - oki
+        let ocr = call_ids[oki];
+        let oin = ocr < n_nodes && suf_min_tgt[ocr] < ocr;
+        let od = if mode == 1u32 { midend_call_loop_depth(&be_start, &be_end, ocr, oin) } else if oin { 1u32 } else { 0u32 };
+        let ocal = (&tape.items[ocr]).prop_1;
+        let opw = module[module[ocal + MOD_FN_BODY_STORE] + PACKED_BODY_WORDS_OFF];
+        call_ord.push(oki);
+        call_depth_arr.push(od);
+        call_pwords_arr.push(opw);
+        oki = oki + 1u32;
+    }
+    if mode == 1u32 && n_calls > 1u32 && n_calls <= 128u32 {
+        var si_sort = 1u32;
+        while si_sort < n_calls {
+            invariant si_sort <= n_calls
+            decreases n_calls - si_sort
+            let key = call_ord[si_sort];
+            let kd = call_depth_arr[key];
+            let kpw = call_pwords_arr[key];
+            var j = si_sort;
+            while j > 0u32 {
+                invariant j <= si_sort
+                decreases j
+                let prev = call_ord[j - 1u32];
+                let pd = call_depth_arr[prev];
+                let ppw = call_pwords_arr[prev];
+                let better = kd > pd || (kd == pd && (kpw < ppw || (kpw == ppw && key < prev)));
+                if !better { break; }
+                call_ord[j] = prev;
+                j = j - 1u32;
+            }
+            call_ord[j] = key;
+            si_sort = si_sort + 1u32;
+        }
+    }
+
     var ci = 0u32;
-    while ci < call_ids.length && est_words < max_est_words {
-        let cr_call = call_ids[ci];
+    while ci < n_calls && est_words < max_est_words {
+        let ord_idx = call_ord[ci];
+        let cr_call = call_ids[ord_idx];
         let callee = (&tape.items[cr_call]).prop_1;
         let arity = module[callee + MOD_FN_ARITY];
         let ret_ty = module[callee + MOD_FN_RETURN_TYPE];
@@ -4125,34 +4235,37 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
         }
         if args_ok && acnt == expect_args {
             var borrow_ok = mode != 1u32 || is_nonloop_c;
-            if mode == 1u32 && !borrow_ok {
-                if dew_inline_is_tiny_pure_leaf(module, callee) {
+            var local_borrows = 0u32;
+            if mode == 1u32 {
+                if !borrow_ok && dew_inline_is_tiny_pure_leaf(module, callee) {
                     borrow_ok = true;
-                } else {
-                    var bai = 0u32;
-                    while bai < acnt {
-                        invariant bai <= acnt
-                        decreases acnt - bai
-                        let ba = all_args[arg_s + bai];
-                        if ba >= TAPE_FIRST_NODE && ba < n_nodes {
-                            let ba_op = (&tape.items[ba]).kind.raw();
-                            if ba_op == OP_RUNTIME_CALL {
-                                let bsvc = (&tape.items[ba]).prop_1 & RUNTIME_SVC_MASK;
-                                if bsvc == SVC_ARRAY_BORROW || bsvc == SVC_ARRAY_REF {
-                                    borrow_ok = true;
-                                    break;
+                }
+                let cpw_b = module[module[callee + MOD_FN_BODY_STORE] + PACKED_BODY_WORDS_OFF];
+                var bai = 0u32;
+                while bai < acnt {
+                    invariant bai <= acnt
+                    decreases acnt - bai
+                    let ba = all_args[arg_s + bai];
+                    if ba >= TAPE_FIRST_NODE && ba < n_nodes {
+                        let ba_op = (&tape.items[ba]).kind.raw();
+                        if ba_op == OP_RUNTIME_CALL {
+                            let bsvc = (&tape.items[ba]).prop_1 & RUNTIME_SVC_MASK;
+                            if bsvc == SVC_ARRAY_BORROW {
+                                borrow_ok = true;
+                                if local_borrows < DEW_INL_NIBBLE_MASK {
+                                    local_borrows = local_borrows + 1u32;
                                 }
-                            } else if ba_op == OP_PARAM {
-                                let baty = repr_type(module, (&tape.items[ba]).item_type.raw());
-                                let cpw_b = module[module[callee + MOD_FN_BODY_STORE] + PACKED_BODY_WORDS_OFF];
-                                if array_reference(baty) || (nominal_ref(baty) && ((caller_is_rec && cpw_b <= 2800u32) || (end_words <= 1800u32 && cpw_b <= 420u32))) {
-                                    borrow_ok = true;
-                                    break;
-                                }
+                            } else if bsvc == SVC_ARRAY_REF {
+                                borrow_ok = true;
+                            }
+                        } else if !borrow_ok && ba_op == OP_PARAM {
+                            let baty = repr_type(module, (&tape.items[ba]).item_type.raw());
+                            if array_reference(baty) || (nominal_ref(baty) && ((caller_is_rec && cpw_b <= 2800u32) || (end_words <= 1800u32 && cpw_b <= 420u32))) {
+                                borrow_ok = true;
                             }
                         }
-                        bai = bai + 1u32;
                     }
+                    bai = bai + 1u32;
                 }
             }
             if !borrow_ok {
@@ -4160,7 +4273,8 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                 ci = ci + 1u32;
                 continue;
             }
-            let call_in_loop = cr_call < n_nodes && suf_min_tgt[cr_call] < cr_call;
+            let call_depth = call_depth_arr[ord_idx];
+            let call_in_loop = call_depth != 0u32;
             if mode == 1u32 && !is_nonloop_c && !call_in_loop && !caller_is_rec {
                 all_args.truncate(arg_s);
                 ci = ci + 1u32;
@@ -4188,6 +4302,11 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             }
             let single_flag = if callee_sites == 1u32 && (call_in_loop || caller_is_rec || is_nonloop_c) && (!recursive_function(module, callee) || caller_is_rec) { U32_SIGN_BIT } else { 0u32 };
             let loop_flag = if call_in_loop || caller_is_rec { U32_BIT30 } else { 0u32 };
+            let depth_nib = if call_depth > DEW_INL_NIBBLE_MASK { DEW_INL_NIBBLE_MASK } else { call_depth };
+            let dew_caller_pack = (end_words & DEW_INL_WORDS_MASK) |
+                ((local_borrows & DEW_INL_NIBBLE_MASK) << DEW_INL_BORROW_SHIFT) |
+                ((depth_nib & DEW_INL_NIBBLE_MASK) << DEW_INL_DEPTH_SHIFT) |
+                single_flag | loop_flag;
             let cres = load_body_it(module, module[callee + MOD_FN_BODY_STORE], ctape);
             if omitted != 0u32 { let _ = remap_parameters_it(ctape, omitted); }
             if !is_dew {
@@ -4198,7 +4317,7 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             let ok_pair = if is_proof_post {
                 proof_inline_callee_ok(ctape, module, fn_row, callee, call_ret_ty, u32_pair(cres.raw(), est_words | single_flag | loop_flag))
             } else if mode == 1u32 {
-                dew_inline_callee_ok(ctape, module, fn_row, callee, call_ret_ty, u32_pair(cres.raw(), end_words | single_flag | loop_flag))
+                dew_inline_callee_ok(ctape, module, fn_row, callee, call_ret_ty, u32_pair(cres.raw(), dew_caller_pack))
             } else {
                 c_inline_callee_ok(ctape, module, fn_row, callee, call_ret_ty, end_words | single_flag)
             };
@@ -4212,8 +4331,11 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             if imode != 0u32 && is_mret {
                 mret_tys_ok = dew_mret_check_callee_types(ctape, &tmp_mtys, n_mret);
             }
-            let dew_exp_ok = mode != 1u32 || single_flag != 0u32 || dew_added_words + cwords <= dew_max_added_words;
-            if imode != 0u32 && mret_tys_ok && dew_exp_ok && est_words + cwords + 56u32 <= max_est_words {
+            let deep_heavy_site = mode == 1u32 && call_depth >= 2u32 && local_borrows >= 4u32 && end_words <= 6000u32;
+            let site_max_added = if deep_heavy_site { 9200u32 } else { dew_max_added_words };
+            let site_max_est = if deep_heavy_site && max_est_words < 14400u32 { 14400u32 } else { max_est_words };
+            let dew_exp_ok = mode != 1u32 || single_flag != 0u32 || dew_added_words + cwords <= site_max_added;
+            if imode != 0u32 && mret_tys_ok && dew_exp_ok && est_words + cwords + 56u32 <= site_max_est {
                 let is64_in = target_is_64bit(module);
                 var pt_ok = true;
                 var scan_c = TAPE_FIRST_NODE;
@@ -4231,8 +4353,19 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                         let arg_match = if !arg_dom_ok {
                             false
                         } else if is_dew {
-                            aid >= TAPE_FIRST_NODE && aid < n_nodes && (&tape.items[aid]).kind.raw() != OP_OBJECT_ELIDED &&
-                                (&tape.items[aid]).item_type.raw() == pty
+                            if aid >= TAPE_FIRST_NODE && aid < n_nodes && (&tape.items[aid]).kind.raw() != OP_OBJECT_ELIDED {
+                                let aty = (&tape.items[aid]).item_type.raw();
+                                if aty == pty {
+                                    true
+                                } else if nominal_ref(aty) && array_view(pty) {
+                                    repr_type(module, nominal_ref_target(aty)) == open_view_type(pty)
+                                } else if array_view(aty) && nominal_ref(pty) {
+                                    open_view_type(aty) == repr_type(module, nominal_ref_target(pty))
+                                } else {
+                                    let ar_pty = repr_type(module, pty);
+                                    repr_type(module, aty) == ar_pty && (array_reference(ar_pty) || array_view(ar_pty))
+                                }
+                            } else { false }
                         } else {
                             c_inline_arg_compatible(tape, aid, pty, is64_in)
                         };
@@ -4330,7 +4463,38 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
         }
         ci = ci + 1u32;
     }
-    if site_id.length == 0u32 { return u32_pair(res_raw, 0u32); }
+    let n_sites = site_id.length;
+    if n_sites == 0u32 { return u32_pair(res_raw, 0u32); }
+
+    // Order selected call sites by ascending caller node ID for linear tape splicing.
+    let site_ord: Array<U32> = [];
+    var soi = 0u32;
+    while soi < n_sites {
+        invariant soi <= n_sites
+        decreases n_sites - soi
+        site_ord.push(soi);
+        soi = soi + 1u32;
+    }
+    if mode == 1u32 && n_sites > 1u32 {
+        var ss_i = 1u32;
+        while ss_i < n_sites {
+            invariant ss_i <= n_sites
+            decreases n_sites - ss_i
+            let skey = site_ord[ss_i];
+            let snid = site_id[skey];
+            var sj = ss_i;
+            while sj > 0u32 {
+                invariant sj <= ss_i
+                decreases sj
+                let sprev = site_ord[sj - 1u32];
+                if site_id[sprev] <= snid { break; }
+                site_ord[sj] = sprev;
+                sj = sj - 1u32;
+            }
+            site_ord[sj] = skey;
+            ss_i = ss_i + 1u32;
+        }
+    }
 
     // Rebuild caller tape splicing each selected callee body in place!
     midend_scratch_begin_rebuild_it(sc, tape, true);
@@ -4365,20 +4529,21 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
             nid = nid + 1u32;
             continue;
         }
-        if sptr < site_id.length && site_id[sptr] == nid {
+        if sptr < n_sites && site_id[site_ord[sptr]] == nid {
+            let si = site_ord[sptr];
             anchor_remap[nid] = out.len();
-            let ps = site_pstart[sptr];
-            let plen = site_plen[sptr];
-            let ret_id = site_ret[sptr];
-            let smode = site_mode[sptr];
+            let ps = site_pstart[si];
+            let plen = site_plen[si];
+            let ret_id = site_ret[si];
+            let smode = site_mode[si];
             let imode = smode & DEW_INL_MODE_MASK;
             let need_wrap = (smode & DEW_INL_FLAG_SCRATCH_WRAP) != 0u32;
             let agg_ret = (smode & DEW_INL_FLAG_AGG_RET) != 0u32;
             let n_mret = (smode >> DEW_INL_MRET_SHIFT) & DEW_INL_MRET_MASK;
             let is_mret = n_mret >= 2u32;
-            let arg_s = site_arg_start[sptr];
-            let mres_s = site_mres_start[sptr];
-            let mres_cnt = site_mres_cnt[sptr];
+            let arg_s = site_arg_start[si];
+            let mres_s = site_mres_start[si];
+            let mres_cnt = site_mres_cnt[si];
             let call_ty = (&tape.items[nid]).item_type.raw();
             let is_void = agg_ret || is_mret || call_ty == TY_UNIT || call_ty == 0u32;
             cremap.truncate(0u32);
@@ -4393,13 +4558,13 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                 dew_mret_mark_ret_arg_links(&pool_tape, ps, plen, c_skip);
             }
             // Propagate memory/float/vector/control/loop/guard/trap/mutable flags from callee into caller.
-            out.header_add_flag(site_flags[sptr] & (TAPE_FLAG_MEMORY_EFFECT | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_HAS_FLOAT | TAPE_FLAG_VECTOR | TAPE_FLAG_CONTROL | TAPE_FLAG_IN_LOOP | TAPE_FLAG_HAS_LOOP | TAPE_FLAG_GUARD | TAPE_FLAG_TRAP | TAPE_FLAG_MUTABLE));
+            out.header_add_flag(site_flags[si] & (TAPE_FLAG_MEMORY_EFFECT | TAPE_FLAG_NATIVE_FLOAT | TAPE_FLAG_HAS_FLOAT | TAPE_FLAG_VECTOR | TAPE_FLAG_CONTROL | TAPE_FLAG_IN_LOOP | TAPE_FLAG_HAS_LOOP | TAPE_FLAG_GUARD | TAPE_FLAG_TRAP | TAPE_FLAG_MUTABLE));
             if imode >= 2u32 { out.header_add_flag(TAPE_FLAG_CONTROL); }
             if imode >= 3u32 && (!is_void || is_mret) { out.header_add_flag(TAPE_FLAG_MUTABLE); }
 
             // Materialize any forward OP_CONST caller args before splice_start so they dominate the callee CFG.
             pre_arg_map.truncate(0u32);
-            let acnt_s = site_arg_cnt[sptr];
+            let acnt_s = site_arg_cnt[si];
             var ai_c = 0u32;
             while ai_c < acnt_s {
                 invariant ai_c <= acnt_s
@@ -4646,8 +4811,8 @@ local fn midend_inline_calls_once(tape: &InstructionTape, ictx: &MidendInlineCtx
                     }
                 }
             }
-            if agg_ret && site_arg_cnt[sptr] != 0u32 {
-                let sret_arg = all_args[arg_s + site_arg_cnt[sptr] - 1u32];
+            if agg_ret && acnt_s != 0u32 {
+                let sret_arg = all_args[arg_s + acnt_s - 1u32];
                 remap[nid] = remap[sret_arg];
             }
             sptr = sptr + 1u32;
@@ -6100,7 +6265,11 @@ fn dew_inline_callee_ok(ctape: &InstructionTape, module: Words, caller: U32, cal
     let caller_pack = u32_high(cres_pack);
     let single_site = (caller_pack & U32_SIGN_BIT) != 0u32;
     let call_in_loop = (caller_pack & U32_BIT30) != 0u32;
-    let caller_words = caller_pack & U32_LOW30_MASK;
+    let caller_words = caller_pack & DEW_INL_WORDS_MASK;
+    let local_borrows = (caller_pack >> DEW_INL_BORROW_SHIFT) & DEW_INL_NIBBLE_MASK;
+    let call_depth = (caller_pack >> DEW_INL_DEPTH_SHIFT) & DEW_INL_NIBBLE_MASK;
+    let deep_borrow_heavy = call_depth >= 2u32 && local_borrows >= 4u32 && caller_words <= 6000u32;
+    let deep_single_borrow = single_site && call_depth >= 2u32 && local_borrows >= 2u32 && caller_words <= 6000u32;
     let c_nodes = ctape.len();
     let cend = if c_nodes >= TAPE_FIRST_NODE { (c_nodes - 1u32) * TAPE_STRIDE } else { 0u32 };
     let is_agg = dew_inline_is_agg_helper(module, callee);
@@ -6117,6 +6286,8 @@ fn dew_inline_callee_ok(ctape: &InstructionTape, module: Words, caller: U32, cal
         if call_in_loop { 1200u32 } else if single_site { 900u32 } else { 420u32 }
     } else if single_site {
         6000u32
+    } else if deep_borrow_heavy {
+        4800u32
     } else if call_in_loop {
         if caller_words <= 3600u32 { 2100u32 } else { 1360u32 }
     } else if rec_caller && caller_words <= 11200u32 {
@@ -6262,23 +6433,39 @@ fn dew_inline_callee_ok(ctape: &InstructionTape, module: Words, caller: U32, cal
         }
         cr = cr + 1u32;
     }
+    let dew_view_mask_ok = (1u32 << SVC_VIEW_LEN32) | (1u32 << SVC_VIEW_LEN64) |
+        (1u32 << SVC_VIEW_GET32) | (1u32 << SVC_VIEW_GET64) |
+        (1u32 << SVC_VIEW_SET32) | (1u32 << SVC_VIEW_SET64) |
+        (1u32 << SVC_REF_GET32) | (1u32 << SVC_REF_SET32) |
+        (1u32 << SVC_REF_GET64) | (1u32 << SVC_REF_SET64);
+    let is_view_wrap = !has_obj_alloc && call_in_loop && loop_cnt == 0u32 && cend <= 280u32 &&
+        dew_inline_is_view_wrapper(module, callee, dew_view_mask_ok);
     let tiny_pure_leaf = (!has_cfg && !has_any_call && cend <= 640u32) ||
         (!has_obj_alloc && !has_any_call && (call_in_loop || single_site) && cend <= 1360u32) ||
         (!has_obj_alloc && !has_unsafe_scratch_call && call_in_loop && loop_cnt == 0u32 && cend <= 420u32) ||
+        is_view_wrap ||
         (is_explicit_inl && !has_obj_alloc && (loop_cnt == 0u32 || call_in_loop || single_site) && cend <= 2000u32) ||
         (is_local_leaf && !has_obj_alloc && loop_cnt == 0u32 &&
          (!has_any_call || freestanding_module(module)) &&
          cend <= (if freestanding_module(module) { 560u32 } else if call_in_loop || single_site { 420u32 } else { 280u32 }));
     if !has_view && !tiny_pure_leaf && !is_agg { return 0u64; }
     if is_mret && (ret_cnt == 0u32 || mret_slots < 2u32 || mret_slots > 4u32) { return 0u64; }
-    if has_nested_loop && (loop_cnt > 2u32 || cend > 1200u32) { return 0u64; }
+    let nested_borrow_ok = has_view && (deep_borrow_heavy || deep_single_borrow) && loop_cnt <= 8u32 && cend <= 4800u32;
+    if has_nested_loop && !nested_borrow_ok && (loop_cnt > 2u32 || cend > 1200u32) { return 0u64; }
     if loop_cnt != 0u32 {
         let agg_loop_lim = if single_site { 1200u32 } else { 750u32 };
         if is_agg && (!call_in_loop || cend > agg_loop_lim) { return 0u64; }
-        let multi_loop_lim = if call_in_loop && caller_words <= 3600u32 { 2100u32 } else if rec_caller && caller_words <= 11200u32 { 1360u32 } else { 680u32 };
+        let multi_loop_lim = if has_view && deep_borrow_heavy { 4800u32 }
+            else if call_in_loop && caller_words <= 3600u32 { 2100u32 }
+            else if rec_caller && caller_words <= 11200u32 { 1360u32 }
+            else { 680u32 };
+        let multi_caller_lim = if rec_caller && cend <= 1360u32 { 11200u32 }
+            else if call_in_loop && cend <= 680u32 { 8000u32 }
+            else if has_view && deep_borrow_heavy { 6000u32 }
+            else { 4800u32 };
         if single_site {
             if cend > 6000u32 || caller_words > (if rec_caller { 11200u32 } else { 8000u32 }) { return 0u64; }
-        } else if cend > multi_loop_lim || caller_words > (if rec_caller && cend <= 1360u32 { 11200u32 } else if call_in_loop && cend <= 680u32 { 8000u32 } else { 4800u32 }) {
+        } else if cend > multi_loop_lim || caller_words > multi_caller_lim {
             return 0u64;
         }
     }
@@ -10050,7 +10237,7 @@ local fn dew_inline_has_cand_callee(module: Words, f: U32, dew_view_mask: U32) -
                         let cpw = module[cp + PACKED_BODY_WORDS_OFF];
                         if cpw != 0u32 && cpw <= 6000u32 { best = 1u32; }
                     }
-                } else if dew_inline_is_tiny_pure_leaf(module, callee) {
+                } else if dew_inline_is_tiny_pure_leaf(module, callee) || dew_inline_is_view_wrapper(module, callee, dew_view_mask) {
                     best = 1u32;
                 }
             }
