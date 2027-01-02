@@ -16236,6 +16236,79 @@ local fn nso_emit_edge_move_it(out: &InstructionTape, is_orig: Words, edge_id: U
     (&out.items[phi_id]).prop_1 = new_mv;
 }
 
+// Peel up to 4 constant +/- displacements and integer rebrands/extends from an index node.
+local fn nso_punroll_peel_const_it(tape: &InstructionTape, id_in: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let n_nodes = tape.len();
+    var cur = nso_unalias_it(tape, id_in);
+    var steps = 0u32;
+    while steps < 4u32 && cur >= TAPE_FIRST_NODE && cur < n_nodes {
+        invariant steps <= 4u32
+        decreases 4u32 - steps
+        let op = (&tape.items[cur]).kind.raw();
+        if op == OP_REBRAND || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S {
+            cur = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            steps = steps + 1u32;
+            continue;
+        }
+        if op == OP_I32_ADD || op == OP_I64_ADD {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+                cur = l;
+                steps = steps + 1u32;
+                continue;
+            }
+            if l >= TAPE_FIRST_NODE && l < n_nodes && (&tape.items[l]).kind.raw() == OP_CONST {
+                cur = r;
+                steps = steps + 1u32;
+                continue;
+            }
+        } else if op == OP_I32_SUB || op == OP_I64_SUB {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+                cur = l;
+                steps = steps + 1u32;
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+// Parse a unit-stride affine index `base + iv_phi +/- const` (or `iv_phi +/- const`).
+// Returns `0` for bare `iv_phi +/- const`, the canonical invariant base node (`< hdr`)
+// with constant offsets peeled for `base + iv_phi +/- const`, or `U32_MAX` if not affine.
+local fn nso_punroll_affine_base_it(tape: &InstructionTape, idx_in: U32, iv_phi: U32, hdr: U32) -> U32 {
+    returns(r => r == 0u32 || r == U32_MAX || r < hdr)
+    let n_nodes = tape.len();
+    if iv_phi < TAPE_FIRST_NODE || iv_phi >= n_nodes || hdr < TAPE_FIRST_NODE || hdr >= n_nodes {
+        return U32_MAX;
+    }
+    let core = nso_punroll_peel_const_it(tape, idx_in);
+    if core == iv_phi { return 0u32; }
+    if core < TAPE_FIRST_NODE || core >= n_nodes { return U32_MAX; }
+    let op = (&tape.items[core]).kind.raw();
+    if op == OP_I32_ADD || op == OP_I64_ADD {
+        let l = nso_punroll_peel_const_it(tape, (&tape.items[core]).prop_1);
+        let r = nso_punroll_peel_const_it(tape, (&tape.items[core]).prop_2);
+        if l == iv_phi {
+            if r >= TAPE_FIRST_NODE && r < hdr {
+                if (&tape.items[r]).kind.raw() == OP_CONST { return 0u32; }
+                return r;
+            }
+        } else if r == iv_phi {
+            if l >= TAPE_FIRST_NODE && l < hdr {
+                if (&tape.items[l]).kind.raw() == OP_CONST { return 0u32; }
+                return l;
+            }
+        }
+    }
+    U32_MAX
+}
+
 // Check single-block body eligibility & non-VEC_PLAN profitability for partial unrolling.
 // `info_out` inputs: `[is_down, pcnt, next_iv, init_iv, lim]`; writes `info_out[5] = uf` (2 or 4).
 local fn nso_punroll_body_eligible_it(
@@ -16249,6 +16322,7 @@ local fn nso_punroll_body_eligible_it(
     let hdr = u32_low(hdr_be);
     let be = u32_high(hdr_be);
     let body_blk = u32_low(body_iv);
+    let iv_phi = u32_high(body_iv);
     let n_nodes = tape.len();
     if hdr < TAPE_FIRST_NODE || body_blk <= hdr || be <= body_blk || be >= n_nodes || info_out.length < 6u32 {
         return false;
@@ -16262,8 +16336,10 @@ local fn nso_punroll_body_eligible_it(
     append_zero_words(is_loaded, span);
     let load_owners: Array<U32> = [];
     let load_idxs: Array<U32> = [];
+    let load_rows: Array<U32> = [];
     let store_owners: Array<U32> = [];
     let store_idxs: Array<U32> = [];
+    let store_rows: Array<U32> = [];
     var real_rows = 0u32;
     var has_store = false;
     var has_indirect_load = false;
@@ -16273,6 +16349,7 @@ local fn nso_punroll_body_eligible_it(
     var has_fp_mul = false;
     var has_bytes_load8 = false;
     var has_mem_store1 = false;
+    var has_non_vec_op = false;
     var r = body_blk + 1u32;
     while r < be {
         invariant r <= be
@@ -16339,6 +16416,10 @@ local fn nso_punroll_body_eligible_it(
         real_rows = real_rows + 1u32;
         if real_rows > 32u32 { return false; }
         if op == OP_BYTES_LOAD8 && rty == TY_U8 { has_bytes_load8 = true; }
+        if (op >= OP_I32_DIV_S && op <= OP_I32_REM_U) || (op >= OP_I64_DIV_S && op <= OP_I64_REM_U) ||
+            op == OP_U32_HIGH || packed_mem_op(op) || op == OP_BYTES_LOAD8 || op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            has_non_vec_op = true;
+        }
         if op == OP_F64_MUL || op == OP_F32_MUL || op == OP_F64_FMADD || op == OP_F32_FMADD {
             has_fp_mul = true;
         }
@@ -16359,6 +16440,7 @@ local fn nso_punroll_body_eligible_it(
                         if load_owners.length < 32u32 {
                             load_owners.push(owner);
                             load_idxs.push(idx);
+                            load_rows.push(r);
                         }
                         if idx > body_blk && idx < be && is_loaded[idx - hdr] != 0u32 {
                             has_indirect_load = true;
@@ -16372,6 +16454,7 @@ local fn nso_punroll_body_eligible_it(
                         if store_owners.length < 32u32 {
                             store_owners.push(owner);
                             store_idxs.push(idx);
+                            store_rows.push(r);
                         }
                         if idx > body_blk && idx < be && is_loaded[idx - hdr] != 0u32 {
                             has_indirect_store = true;
@@ -16412,19 +16495,37 @@ local fn nso_punroll_body_eligible_it(
         return false;
     }
     // Detect same-owner store-to-load dependence at different indices (e.g. `count[c] += count[c-1]`).
+    // On vector-capable targets, defer ascending unit-stride distinct-base affine maps
+    // (e.g. `a[row + j] -= factor * a[pivot_row + j]`) so they stay unit-stride for `VPK_MAP_DAG`
+    // (which emits a runtime non-overlap alias check and packed SIMD/FMA).
+    let defer_vec_map_ok = is_down == 0u32 && pcnt == 1u32 && target_profile_vec_enabled(prof) &&
+        store_owners.length == 1u32 && !has_indirect_load && !has_indirect_store && !has_non_vec_op;
     var si = 0u32;
     while si < store_owners.length && !has_same_owner_dep {
         invariant si <= store_owners.length
         decreases store_owners.length - si
         let so = store_owners[si];
         let sidx = store_idxs[si];
+        let srow = store_rows[si];
         var li = 0u32;
         while li < load_owners.length {
             invariant li <= load_owners.length
             decreases load_owners.length - li
             if load_owners[li] == so && !native_same_val_it(tape, load_idxs[li], sidx) {
-                has_same_owner_dep = true;
-                break;
+                var distinct_vec_base = false;
+                if defer_vec_map_ok && so < hdr && load_rows[li] < srow {
+                    let sbase = nso_punroll_affine_base_it(tape, sidx, iv_phi, hdr);
+                    if sbase != U32_MAX {
+                        let lbase = nso_punroll_affine_base_it(tape, load_idxs[li], iv_phi, hdr);
+                        if lbase != U32_MAX && !native_same_val_it(tape, sbase, lbase) {
+                            distinct_vec_base = true;
+                        }
+                    }
+                }
+                if !distinct_vec_base {
+                    has_same_owner_dep = true;
+                    break;
+                }
             }
             li = li + 1u32;
         }
