@@ -19346,6 +19346,334 @@ fn native_fold_const_branches(tape: &InstructionTape, result_in: U32, sc: &Miden
     result
 }
 
+// True iff `cond` is guaranteed to evaluate to strictly 0 or 1 (safe to replace
+// with `OP_CONST 1` on the taken/true arm of `OP_BRANCH`).
+local fn nso_cond_is_bool01_it(tape: &InstructionTape, cond: U32) -> Bool {
+    returns(r => !r || cond >= TAPE_FIRST_NODE)
+    if cond < TAPE_FIRST_NODE || cond >= tape.len() { return false; }
+    let ty = (&tape.items[cond]).item_type.raw();
+    if ty == TY_BOOL {
+        prove cond >= TAPE_FIRST_NODE
+        return true;
+    }
+    let op = (&tape.items[cond]).kind.raw();
+    if (op >= OP_I32_EQZ && op <= OP_F64_GE) || op == OP_BYTES_IS_NULL ||
+        op == OP_U32_ADD_CARRY || op == OP_U64_ADD_CARRY || op == OP_U64_SUB_BORROW {
+        prove cond >= TAPE_FIRST_NODE
+        return true;
+    }
+    false
+}
+
+// Find an existing dominating entry-region `OP_CONST` strictly before `limit`
+// matching `(ty, cval)` with zero high word and no non-CSE pin.
+local fn nso_find_entry_const_it(tape: &InstructionTape, limit: U32, ty: U32, cval: U32) -> U32 {
+    returns(r => r == 0u32 || (r >= TAPE_FIRST_NODE && r < limit))
+    let n_nodes = tape.len();
+    let stop = if limit < n_nodes { limit } else { n_nodes };
+    if stop <= TAPE_FIRST_NODE { return 0u32; }
+    var id = TAPE_FIRST_NODE;
+    while id < stop {
+        invariant id >= TAPE_FIRST_NODE && id <= stop
+        decreases stop - id
+        if (&tape.items[id]).kind.raw() == OP_CONST &&
+            (&tape.items[id]).item_type.raw() == ty &&
+            (&tape.items[id]).prop_1 == cval &&
+            (&tape.items[id]).prop_2 == 0u32 &&
+            (&tape.items[id]).prop_4 == 0u32 {
+            prove id >= TAPE_FIRST_NODE && id < limit
+            return id;
+        }
+        id = id + 1u32;
+    }
+    0u32
+}
+
+// Deduplicate a needed `(ty, cval)` constant into flat `[ty, val]` pairs in `need_consts`.
+local fn nso_intern_need_const(need_consts: Words, ty: U32, cval: U32) -> U32 {
+    returns(idx => idx <= U32_MAX)
+    var i = 0u32;
+    let n = need_consts.length;
+    while n - i >= 2u32 {
+        invariant i <= n
+        decreases n - i
+        if need_consts[i] == ty && need_consts[i + 1u32] == cval {
+            let idx = i >> 1u32;
+            prove idx <= i && i <= n
+            return idx;
+        }
+        i = i + 2u32;
+    }
+    let idx = n >> 1u32;
+    prove idx <= n
+    need_consts.push(ty);
+    need_consts.push(cval);
+    idx
+}
+
+// Scan single-predecessor branch target `arm_blk` up to its terminating `OP_EDGE`.
+// Any `OP_EDGE_MOVE` forwarding `cond` into a valid `OP_PHI` is appended to `plan`
+// as `[mv_id, existing_const_or_tagged_new_idx]`.
+local fn nso_collect_branch_arm_moves_it(
+    tape: &InstructionTape,
+    arm_limit: U64,
+    cond_info: U64,
+    plan: Words,
+    need_consts: Words
+) -> Unit {
+    let n_nodes = tape.len();
+    let arm_blk = u32_low(arm_limit);
+    let const_limit = u32_high(arm_limit);
+    let cond = u32_low(cond_info);
+    let cval = u32_high(cond_info);
+    if arm_blk < TAPE_FIRST_NODE || arm_blk >= n_nodes || n_nodes - arm_blk <= 1u32 { return; }
+    if cond < TAPE_FIRST_NODE || cond >= n_nodes { return; }
+    prove arm_blk >= TAPE_FIRST_NODE && cond >= TAPE_FIRST_NODE
+    var scan = arm_blk + 1u32;
+    var edge_id = 0u32;
+    while scan < n_nodes {
+        invariant scan <= n_nodes
+        decreases n_nodes - scan
+        let sop = (&tape.items[scan]).kind.raw();
+        if sop == OP_EDGE {
+            edge_id = scan;
+            break;
+        }
+        if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_RETURN ||
+            sop == OP_TRAP || sop == OP_UNREACHABLE {
+            break;
+        }
+        scan = scan + 1u32;
+    }
+    if edge_id == 0u32 { return; }
+    let cond_ty = (&tape.items[cond]).item_type.raw();
+    var mv = (&tape.items[edge_id]).prop_3;
+    var steps = 0u32;
+    while mv >= TAPE_FIRST_NODE && mv < n_nodes && steps < n_nodes {
+        invariant steps <= n_nodes
+        decreases n_nodes - steps
+        if (&tape.items[mv]).kind.raw() != OP_EDGE_MOVE { break; }
+        let dst_phi = (&tape.items[mv]).prop_6;
+        if dst_phi >= TAPE_FIRST_NODE && dst_phi < n_nodes &&
+            (&tape.items[dst_phi]).kind.raw() == OP_PHI &&
+            nso_unalias_it(tape, (&tape.items[mv]).prop_1) == cond {
+            let ex_lim = if const_limit < mv { const_limit } else { mv };
+            let existing = nso_find_entry_const_it(tape, ex_lim, cond_ty, cval);
+            if existing != 0u32 {
+                plan.push(mv);
+                plan.push(existing);
+            } else {
+                let idx = nso_intern_need_const(need_consts, cond_ty, cval);
+                plan.push(mv);
+                plan.push(idx | U32_SIGN_BIT);
+            }
+        }
+        mv = (&tape.items[mv]).prop_2;
+        steps = steps + 1u32;
+    }
+}
+
+// Propagate branch-known constants (0 on false arm for any integer/bool cond,
+// 1 on true arm strictly for {0,1}-valued boolean/comparison conds) into
+// single-predecessor `OP_EDGE_MOVE`s forwarding `cond` into an `OP_PHI`
+// (e.g. short-circuit `&&` / `||`). Reduces `cond`'s use count to 1 so all
+// backends can fuse compare+branch instead of materializing setcc/test.
+local fn native_prop_branch_cond_edge_moves_it(tape: &InstructionTape, result_in: U32, sc: &MidendScratch) -> U32 {
+    returns(r => r <= U32_MAX)
+    if !tape.header_has_flag(TAPE_FLAG_CONTROL) { return result_in; }
+    let n_nodes = tape.len();
+    if n_nodes < TAPE_FIRST_NODE + 5u32 { return result_in; }
+    var has_br = false;
+    var has_edge_mv = false;
+    var qbatch = TAPE_FIRST_NODE;
+    while qbatch < n_nodes {
+        var qmask = tape.item_mask(NodeId::NodeId(qbatch), MASK_OP_BRANCH_EDGE, 0u64, U32_MAX);
+        var qid = qbatch;
+        while qmask != 0u32 {
+            decreases qmask
+            if (qmask & 1u32) != 0u32 && qid < n_nodes {
+                let qop = (&tape.items[qid]).kind.raw();
+                if qop == OP_BRANCH { has_br = true; }
+                else if qop == OP_EDGE && (&tape.items[qid]).prop_3 != 0u32 { has_edge_mv = true; }
+            }
+            qmask = qmask >> 1u32;
+            qid = qid + 1u32;
+        }
+        if has_br && has_edge_mv { break; }
+        qbatch = qbatch + 32u32;
+    }
+    if !has_br || !has_edge_mv { return result_in; }
+
+    let preds = sc.is_orig;
+    let brs = sc.remap;
+    let _ = reset_words(preds, 0u32);
+    let _ = reset_words(brs, 0u32);
+    append_zero_words(preds, n_nodes);
+    var first_blk = n_nodes;
+    var first_non_param = n_nodes;
+    var after_term = false;
+    var sid = TAPE_FIRST_NODE;
+    while sid < n_nodes {
+        invariant sid >= TAPE_FIRST_NODE && sid <= n_nodes
+        decreases n_nodes - sid
+        let op = (&tape.items[sid]).kind.raw();
+        if first_non_param == n_nodes && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_DEBUG {
+            first_non_param = sid;
+        }
+        if op == OP_BLOCK {
+            if first_blk == n_nodes { first_blk = sid; }
+            if !after_term { preds[sid] = preds[sid] + 1u32; }
+            after_term = false;
+        } else if op == OP_BRANCH {
+            let yt = (&tape.items[sid]).prop_2;
+            let nt = (&tape.items[sid]).prop_6;
+            if yt >= TAPE_FIRST_NODE && yt < n_nodes && (&tape.items[yt]).kind.raw() == OP_BLOCK {
+                preds[yt] = preds[yt] + 1u32;
+            }
+            if nt >= TAPE_FIRST_NODE && nt < n_nodes && (&tape.items[nt]).kind.raw() == OP_BLOCK {
+                preds[nt] = preds[nt] + 1u32;
+            }
+            if !after_term { brs.push(sid); }
+            after_term = true;
+        } else if op == OP_EDGE {
+            let et = (&tape.items[sid]).prop_2;
+            if et >= TAPE_FIRST_NODE && et < n_nodes && (&tape.items[et]).kind.raw() == OP_BLOCK {
+                preds[et] = preds[et] + 1u32;
+            }
+            after_term = true;
+        } else if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE {
+            after_term = true;
+        }
+        sid = sid + 1u32;
+    }
+    let n_brs = brs.length;
+    if n_brs == 0u32 { return result_in; }
+
+    let plan = sc.w0;
+    let need_consts = sc.w1;
+    let _ = reset_words(plan, 0u32);
+    let _ = reset_words(need_consts, 0u32);
+    var first_br = n_nodes;
+    var bi = 0u32;
+    while bi < n_brs {
+        invariant bi <= n_brs
+        decreases n_brs - bi
+        let br = brs[bi];
+        bi = bi + 1u32;
+        if br < TAPE_FIRST_NODE || br >= n_nodes || (&tape.items[br]).kind.raw() != OP_BRANCH { continue; }
+        let cond = nso_unalias_it(tape, (&tape.items[br]).prop_1);
+        if cond < TAPE_FIRST_NODE || cond >= br { continue; }
+        let cop = (&tape.items[cond]).kind.raw();
+        if cop == OP_CONST || cop == OP_TOMBSTONE { continue; }
+        let cty = (&tape.items[cond]).item_type.raw();
+        if !integer_type(cty) && cty != TY_BOOL { continue; }
+        let yes_blk = (&tape.items[br]).prop_2;
+        let no_blk = (&tape.items[br]).prop_6;
+        if yes_blk == no_blk { continue; }
+        if br < first_br { first_br = br; }
+        if no_blk > br && no_blk < n_nodes &&
+            (&tape.items[no_blk]).kind.raw() == OP_BLOCK &&
+            (&tape.items[no_blk]).prop_2 == 0u32 && preds[no_blk] == 1u32 {
+            nso_collect_branch_arm_moves_it(tape, u32_pair(no_blk, first_blk), u32_pair(cond, 0u32), plan, need_consts);
+        }
+        if nso_cond_is_bool01_it(tape, cond) &&
+            yes_blk > br && yes_blk < n_nodes &&
+            (&tape.items[yes_blk]).kind.raw() == OP_BLOCK &&
+            (&tape.items[yes_blk]).prop_2 == 0u32 && preds[yes_blk] == 1u32 {
+            nso_collect_branch_arm_moves_it(tape, u32_pair(yes_blk, first_blk), u32_pair(cond, 1u32), plan, need_consts);
+        }
+    }
+    let plen = plan.length;
+    if plen == 0u32 { return result_in; }
+    prove plen > 0u32
+
+    // Fast path: all needed constants already dominate from entry block -> update in-place.
+    if need_consts.length == 0u32 {
+        var pi = 0u32;
+        while plen - pi >= 2u32 {
+            invariant pi <= plen
+            decreases plen - pi
+            let mv = plan[pi];
+            let cid = plan[pi + 1u32];
+            if mv >= TAPE_FIRST_NODE && mv < n_nodes && cid >= TAPE_FIRST_NODE && cid < n_nodes {
+                (&tape.items[mv]).prop_1 = cid;
+            }
+            pi = pi + 2u32;
+        }
+        return result_in;
+    }
+
+    // Emit deduplicated entry-block constants and relocate the tape once, preserving dbg.
+    let params_end = tape.params_end.raw();
+    let use_params_end = params_end >= first_non_param && params_end <= first_blk && params_end <= first_br;
+    let insert_at = if use_params_end { params_end } else { first_non_param };
+    let track_dbg = sc.dbg.length >= DBG_HDR_WORDS;
+    midend_scratch_begin_rebuild_it(sc, tape, track_dbg);
+    let out = sc.out;
+    let is_orig = sc.is_orig;
+    let remap = sc.remap;
+    let anchor_remap = sc.anchor;
+    let new_const_ids_buf: Array<U32> = [];
+    let new_const_ids = &new_const_ids_buf;
+    var first_new_const = 0u32;
+    var consts_emitted = false;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        if !consts_emitted && id >= insert_at {
+            var ci = 0u32;
+            let n_nc = need_consts.length;
+            while n_nc - ci >= 2u32 {
+                invariant ci <= n_nc
+                decreases n_nc - ci
+                let c_id = native_licm_push_row_it(out, is_orig, OP_CONST, need_consts[ci + 1u32], 0u32, need_consts[ci]);
+                if first_new_const == 0u32 { first_new_const = c_id; }
+                new_const_ids.push(c_id);
+                ci = ci + 2u32;
+            }
+            consts_emitted = true;
+        }
+        if track_dbg { anchor_remap[id] = out.len(); }
+        let nr = nso_push_item_copy_it(out, tape, id);
+        remap[id] = nr;
+        is_orig.push(1u32);
+        id = id + 1u32;
+    }
+    let out_len = out.len();
+    remap[n_nodes] = out_len;
+    midend_remap_header_it(out, remap, n_nodes);
+    if use_params_end && first_new_const != 0u32 {
+        out.params_end = NodeId::NodeId(first_new_const);
+    }
+    midend_reloc_rebuilt_rows_it(tape, out, is_orig, remap, u32_pair(out_len, MIDEND_RELOC_CALL_HINT));
+    var pi2 = 0u32;
+    while plen - pi2 >= 2u32 {
+        invariant pi2 <= plen
+        decreases plen - pi2
+        let mv_old = plan[pi2];
+        let tgt = plan[pi2 + 1u32];
+        if mv_old >= TAPE_FIRST_NODE && mv_old < n_nodes {
+            let mv_new = remap[mv_old];
+            if mv_new >= TAPE_FIRST_NODE && mv_new < out_len && (&out.items[mv_new]).kind.raw() == OP_EDGE_MOVE {
+                if (tgt & U32_SIGN_BIT) != 0u32 {
+                    let idx = tgt & U32_LOW31_MASK;
+                    if idx < new_const_ids.length {
+                        (&out.items[mv_new]).prop_1 = new_const_ids[idx];
+                    }
+                } else if tgt >= TAPE_FIRST_NODE && tgt < n_nodes {
+                    let c_new = remap[tgt];
+                    if c_new >= TAPE_FIRST_NODE && c_new < out_len {
+                        (&out.items[mv_new]).prop_1 = c_new;
+                    }
+                }
+            }
+        }
+        pi2 = pi2 + 2u32;
+    }
+    midend_finish_tape_rebuild_sc(tape, sc, u32_pair(result_in, MIDEND_FIN_SET_END_SENTINELS))
+}
+
 const ME_FEAT_RAW_MEM: U32 = 1
 const ME_FEAT_CONTROL: U32 = 2
 const ME_FEAT_LOOP: U32 = 4
@@ -23442,6 +23770,10 @@ fn native_run_ssa_mid_end_it(tape: &InstructionTape, result_in: NodeId, prof: Ta
         }
         if each_pass && !nso_verify_ir_pass_it(tape, module, fn_row, NodeId::NodeId(result), VERIFY_PASS_IFCONV) { return NodeId::none(); }
     }
+    if has_branch || (dirty & ME_DIRTY_CFG) != 0u32 {
+        result = native_prop_branch_cond_edge_moves_it(tape, result, &sc);
+        if each_pass && !nso_verify_ir_pass_it(tape, module, fn_row, NodeId::NodeId(result), VERIFY_PASS_MID_END) { return NodeId::none(); }
+    }
     let cse_tab_ht_buf: Array<U32> = [];
     let cse_sh_ht_buf: Array<U32> = [];
     let cse_ml_ht_buf: Array<U32> = [];
@@ -23541,6 +23873,9 @@ fn native_run_ssa_mid_end_it(tape: &InstructionTape, result_in: NodeId, prof: Ta
                         result = native_fold_first_byte_ctz_it(tape, result, &sc);
                         if tape.len() != ctz_len0 { dirty = dirty | ME_DIRTY_ARITH; }
                     }
+                }
+                if has_branch || (dirty & ME_DIRTY_CFG) != 0u32 {
+                    result = native_prop_branch_cond_edge_moves_it(tape, result, &sc);
                 }
                 if has_raw_mem {
                     result = native_fold_word_shift_byte_extract_it(tape, result, &sc);
