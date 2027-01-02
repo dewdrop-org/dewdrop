@@ -123,6 +123,7 @@ fn probe_local_symbol(module: Words, file_id: U32, hash: U64, name: Token) -> U3
 }
 
 const FE_CAP_FOREIGN_FNS: U32 = 128
+const FE_CAP_FNPTR_REBRAND: U32 = 256
 const MOD_FLAG_TOTAL_LEAF_BINOP: U32 = MOD_FLAG_DEFERRED_PARAMS
 const FE_AUX_EXTRA_WORDS: U32 = 10
 const FE_AUX_INLINE_CACHE: U32 = 12
@@ -4648,6 +4649,31 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
         module[row + MOD_FN_STATE] = MOD_FN_STATE_VARYING;
         return 0;
     }
+    if !freestanding_module(module) &&
+        info + MOD_INFO_FRONTEND_CAPS < module.length &&
+        module[info + 57u32] != 0u32 &&
+        (module[info + MOD_INFO_FRONTEND_CAPS] & (FE_CAP_FNPTR_REBRAND | FE_CAP_FLAT_MEM)) == 0u32 {
+        let rn_end = tape.len();
+        if rn_end > TAPE_FIRST_NODE {
+            var rid = TAPE_FIRST_NODE;
+            while rid < rn_end {
+                invariant rid <= rn_end
+                decreases rn_end - rid
+                if (&tape.items[rid]).kind.raw() == OP_REBRAND {
+                    let dst_ty = (&tape.items[rid]).item_type.raw();
+                    if ind_type_may_contain_fnptr(module, dst_ty, 8u32) {
+                        let src = (&tape.items[rid]).prop_1;
+                        if src < TAPE_FIRST_NODE || src >= rn_end ||
+                            !ind_type_may_contain_fnptr(module, (&tape.items[src]).item_type.raw(), 8u32) {
+                            module[info + MOD_INFO_FRONTEND_CAPS] = module[info + MOD_INFO_FRONTEND_CAPS] | FE_CAP_FNPTR_REBRAND;
+                            break;
+                        }
+                    }
+                }
+                rid = rid + 1u32;
+            }
+        }
+    }
     if !(is_c_fn && proof_c_ub_enabled(module)) {
         erase_newtypes(module, tape);
     }
@@ -7538,6 +7564,295 @@ fn index_symbols(module: Words, localities: Words, file_mod_buf: Words) -> U32 {
     0
 }
 
+// Conservatively checks whether `ty` is or may contain a function pointer.
+// Fails closed (returns `true`) at depth 0 or on unresolved nominal shapes.
+local recursive fn ind_type_may_contain_fnptr(module: Words, ty: U32, depth: U32) -> Bool {
+    returns(r => depth != 0u32 || r)
+    decreases depth
+    if fnptr_type(ty) { return true; }
+    if depth == 0u32 { return true; }
+    prove depth >= 1u32;
+    let next = depth - 1u32;
+    if tuple_type(ty) {
+        let count = tuple_count(module, ty);
+        var i = 0u32;
+        while i < count {
+            invariant i <= count
+            decreases count - i
+            if ind_type_may_contain_fnptr(module, tuple_element(module, ty, i), next) { return true; }
+            i = i + 1u32;
+        }
+        return false;
+    }
+    if inline_array_type(ty) {
+        return ind_type_may_contain_fnptr(module, inline_array_elem(module, ty), next);
+    }
+    if fixed_array(ty) {
+        return ind_type_may_contain_fnptr(module, fixed_array_element(ty), next);
+    }
+    if owned_array(ty) || array_view(ty) {
+        return ind_type_may_contain_fnptr(module, array_element_in(module, ty), next);
+    }
+    if nominal_ref(ty) {
+        return ind_type_may_contain_fnptr(module, nominal_ref_target(ty), next);
+    }
+    if nominal_type(ty) {
+        let shape = ty - TY_NOMINAL_BASE;
+        if shape >= module.length || module.length - shape < MOD_FN_STRIDE { return true; }
+        if module[shape + MOD_FN_STATE] != MOD_FN_STATE_CONST { return true; }
+        let repr = module[shape + 10u32];
+        if repr != 0u32 && repr != ty && ind_type_may_contain_fnptr(module, repr, next) { return true; }
+        let skind = module[shape + MOD_FN_KIND];
+        if skind == MOD_KIND_STRUCT {
+            let fields = module[shape + 8u32];
+            let count = module[shape + 2u32];
+            var i = 0u32;
+            while i < count {
+                invariant i <= count
+                decreases count - i
+                let field = fields + i * 4u32;
+                if (module[field + 3u32] & 512u32) == 0u32 &&
+                    ind_type_may_contain_fnptr(module, module[field + 2u32], next) {
+                    return true;
+                }
+                i = i + 1u32;
+            }
+            return false;
+        }
+        if skind == MOD_KIND_ENUM {
+            var variant = module[shape + 8u32];
+            var remaining = module[shape + 2u32];
+            while remaining != 0u32 && variant != 0u32 {
+                decreases remaining
+                let fbase = variant + 6u32;
+                let fcount = module[variant + 3u32];
+                var i = 0u32;
+                while i < fcount {
+                    invariant i <= fcount
+                    decreases fcount - i
+                    let field = fbase + i * 4u32;
+                    if (module[field + 3u32] & 512u32) == 0u32 &&
+                        ind_type_may_contain_fnptr(module, module[field + 2u32], next) {
+                        return true;
+                    }
+                    i = i + 1u32;
+                }
+                variant = module[variant + 4u32];
+                remaining = remaining - 1u32;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+local fn ind_addr_from_immut_static(tape: &InstructionTape, module: Words, addr_in: U32) -> Bool {
+    let n_nodes = tape.len();
+    var cur = tape.unalias(NodeId::NodeId(addr_in)).raw();
+    var steps = 0u32;
+    while steps < 8u32 {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        if cur < TAPE_FIRST_NODE || cur >= n_nodes { return false; }
+        let op = (&tape.items[cur]).kind.raw();
+        if op == OP_ADDR_STATIC {
+            let decl = (&tape.items[cur]).prop_1;
+            if decl < 2u32 || decl >= module.length || module.length - decl < MOD_FN_STRIDE { return false; }
+            if module[decl + MOD_FN_KIND] != MOD_KIND_STATIC { return false; }
+            if (module[decl + 15u32] & 1u32) != 0u32 { return false; }
+            if (module[decl + MOD_FN_SIG_FLAGS] & (MOD_FLAG_EXPOSED | 2u32)) != 0u32 { return false; }
+            return true;
+        }
+        if op == OP_REBRAND || op == OP_I64_ADD || op == OP_I32_ADD {
+            cur = tape.unalias(NodeId::NodeId((&tape.items[cur]).prop_1)).raw();
+        } else {
+            return false;
+        }
+        steps = steps + 1u32;
+    }
+    false
+}
+
+// Scans a reachable routine's saved tape for indirect-call soundness:
+// returns U32_MAX if the routine may forge/load an untracked function pointer,
+// otherwise bit 0 = has OP_CALL_INDIRECT, bit 1 = has SVC_ARRAY_NEW_U8.
+local fn ind_scan_routine_tape(tape: &InstructionTape, module: Words, routines: Words, fn_row: U32) -> U32 {
+    let body = module[fn_row + MOD_FN_BODY_STORE];
+    if body == 0u32 || (module[fn_row + MOD_FN_BODY_FLAGS] & MOD_BODY_SAVED_TAPE) == 0u32 {
+        if ind_type_may_contain_fnptr(module, module[fn_row + MOD_FN_RETURN_TYPE], 8u32) {
+            return U32_MAX;
+        }
+        return if (module[fn_row + MOD_FN_EFFECTS] & 256u32) != 0u32 { 2u32 } else { 0u32 };
+    }
+    let _ = load_body_it(module, body, tape);
+    let n_nodes = tape.len();
+    if n_nodes <= TAPE_FIRST_NODE { return 0u32; }
+    let n_r = routines.length;
+    var flags = 0u32;
+    var id = TAPE_FIRST_NODE;
+    while id < n_nodes {
+        invariant id >= TAPE_FIRST_NODE && id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_CALL_INDIRECT {
+            let a0_link = (&tape.items[id]).prop_2;
+            if a0_link < TAPE_FIRST_NODE || a0_link >= id || (&tape.items[a0_link]).kind.raw() != OP_ARG_LINK {
+                return U32_MAX;
+            }
+            let fp_node = tape.unalias(NodeId::NodeId((&tape.items[a0_link]).prop_1)).raw();
+            if fp_node < TAPE_FIRST_NODE || fp_node >= id ||
+                !fnptr_type(repr_type(module, (&tape.items[fp_node]).item_type.raw())) {
+                return U32_MAX;
+            }
+            flags = flags | 1u32;
+        } else if op == OP_RUNTIME_CALL {
+            if ((&tape.items[id]).prop_1 & RUNTIME_SVC_MASK) == SVC_ARRAY_NEW_U8 {
+                flags = flags | 2u32;
+            }
+        } else if op == OP_ADDR_FUNC {
+            let target = (&tape.items[id]).prop_1;
+            if target < 2u32 || target >= module.length || module.length - target < MOD_FN_STRIDE {
+                return U32_MAX;
+            }
+            if !is_address_taken(module, target) { return U32_MAX; }
+            let ord = module[target + MOD_FN_INDEX];
+            if ord == 0u32 || ord > n_r || routines[ord - 1u32] != target { return U32_MAX; }
+        } else if op == OP_REBRAND {
+            let dst_ty = (&tape.items[id]).item_type.raw();
+            if ind_type_may_contain_fnptr(module, dst_ty, 8u32) {
+                let src = (&tape.items[id]).prop_1;
+                if src < TAPE_FIRST_NODE || src >= n_nodes ||
+                    !ind_type_may_contain_fnptr(module, (&tape.items[src]).item_type.raw(), 8u32) {
+                    return U32_MAX;
+                }
+            }
+        } else if op == OP_MEM_LOAD {
+            let lty = (&tape.items[id]).item_type.raw();
+            if ind_type_may_contain_fnptr(module, lty, 8u32) {
+                if !ind_addr_from_immut_static(tape, module, (&tape.items[id]).prop_1) {
+                    return U32_MAX;
+                }
+            }
+        } else if op == OP_ATOMIC_LOAD || op == OP_ATOMIC_RMW || op == OP_ATOMIC_CAS || op == OP_VA_ARG {
+            if ind_type_may_contain_fnptr(module, (&tape.items[id]).item_type.raw(), 8u32) {
+                return U32_MAX;
+            }
+        }
+        id = id + 1u32;
+    }
+    flags
+}
+
+// Verifies that every indirect call in a native pure-Dew module can only target
+// reachable `is_address_taken` routines in `routines`, and populates `indirect_only[i] = 1`
+// for routines whose bit 256 comes strictly from `OP_CALL_INDIRECT` (never `SVC_ARRAY_NEW_U8`).
+local fn ind_module_fnptr_closed(module: Words, routines: Words, indirect_only: Words) -> Bool {
+    let info = module_info(module);
+    let arch = module[info + MOD_INFO_TARGET] & TARGET_ARCH_MASK;
+    if arch == TARGET_ARCH_WASM32 { return false; }
+    if module_has_flat_mem(module) { return false; }
+    if info + MOD_INFO_FRONTEND_CAPS < module.length &&
+        (module[info + MOD_INFO_FRONTEND_CAPS] & (FE_CAP_FLAT_MEM | FE_CAP_C_STATE | FE_CAP_K1_STATE | FE_CAP_ZIG_STATE | FE_CAP_RUST_STATE | FE_CAP_FNPTR_REBRAND)) != 0u32 {
+        return false;
+    }
+    if info + MOD_INFO_LEAN_STATE < module.length && module[info + MOD_INFO_LEAN_STATE] != 0u32 {
+        return false;
+    }
+    let n = routines.length;
+    if n == 0u32 || indirect_only.length < n { return false; }
+    prove n > 0u32 && indirect_only.length >= n;
+
+    // Fast skip: only inspect tapes if at least one non-extern routine has bit 256 +
+    // DECL_NATIVE_EFFECT_BIT and no other direct frame requirement.
+    var has_cand = false;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let r = routines[i];
+        if module[r + MOD_FN_KIND] != MOD_KIND_EXTERN &&
+            (module[r + MOD_FN_EFFECTS] & (256u32 | DECL_NATIVE_EFFECT_BIT | 4u32)) == (256u32 | DECL_NATIVE_EFFECT_BIT) &&
+            !native_runtime_uses_frame(module[r + MOD_FN_BODY_FLAGS] & 4294967294u32) {
+            has_cand = true;
+            break;
+        }
+        i = i + 1u32;
+    }
+    if !has_cand { return false; }
+
+    // Reject exported statics that could receive foreign function pointers.
+    let end = module[0];
+    if end >= 2u32 {
+        var srow = 2u32;
+        while end - srow >= MOD_FN_STRIDE {
+            invariant srow <= end
+            decreases end - srow
+            if module[srow + MOD_FN_KIND] == MOD_KIND_STATIC &&
+                (module[srow + MOD_FN_SIG_FLAGS] & (MOD_FLAG_EXPOSED | 2u32)) != 0u32 &&
+                ind_type_may_contain_fnptr(module, module[srow + MOD_FN_RETURN_TYPE], 8u32) {
+                return false;
+            }
+            srow = srow + MOD_FN_STRIDE;
+        }
+    }
+
+    // Reject untrusted externs and any extern/exposed routine whose boundary carries fnptrs.
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let r = routines[i];
+        let arity = module[r + MOD_FN_ARITY];
+        if module[r + MOD_FN_KIND] == MOD_KIND_EXTERN {
+            if !trusted_stdlib_extern(module, r) { return false; }
+            if ind_type_may_contain_fnptr(module, module[r + MOD_FN_RETURN_TYPE], 8u32) { return false; }
+            var p = 0u32;
+            while p < arity {
+                invariant p <= arity
+                decreases arity - p
+                if ind_type_may_contain_fnptr(module, parameter_type(module, r, p), 8u32) { return false; }
+                p = p + 1u32;
+            }
+        } else if (module[r + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) != 0u32 || exposed_function(module, r) {
+            var p = 0u32;
+            while p < arity {
+                invariant p <= arity
+                decreases arity - p
+                if ind_type_may_contain_fnptr(module, parameter_type(module, r, p), 8u32) { return false; }
+                p = p + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+
+    var at_node = module[info + MOD_INFO_ADDRESS_TAKEN];
+    while at_node != 0u32 && at_node + 1u32 < module.length {
+        let at_row = module[at_node];
+        if at_row >= 2u32 && at_row < module.length && module.length - at_row >= MOD_FN_STRIDE &&
+            module[at_row + MOD_FN_KIND] == MOD_KIND_EXTERN && !trusted_stdlib_extern(module, at_row) {
+            return false;
+        }
+        at_node = module[at_node + 1u32];
+    }
+
+    let tape = InstructionTape::new();
+    i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let r = routines[i];
+        if module[r + MOD_FN_KIND] != MOD_KIND_EXTERN {
+            let fl = ind_scan_routine_tape(&tape, module, routines, r);
+            if fl == U32_MAX { return false; }
+            if (fl & 1u32) != 0u32 && (fl & 2u32) == 0u32 {
+                indirect_only[i] = 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
 fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
     if freestanding_module(module) { return; }
     let n = routines.length;
@@ -7547,20 +7862,35 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
     let grow_buf: Array<U32> = [];
     let xmm_buf: Array<U32> = [];
     let nat_buf: Array<U32> = [];
+    let ind_only_buf: Array<U32> = [];
     let needs = &need_buf;
     let grows = &grow_buf;
     let xmms = &xmm_buf;
     let nateff = &nat_buf;
+    let indirect_only = &ind_only_buf;
+    append_zero_words(indirect_only, n);
     // Indexed writes at the current length can resize the backing store, just like push.
     let grow_mask = (1u32 << 4) | (1u32 << 6) | (1u32 << 7) | (1u32 << 8) |
         (1u32 << 10) | (1u32 << 11) | (1u32 << 14) | (1u32 << 15) |
         (1u32 << 23) | (1u32 << 24) | (1u32 << 25) | (1u32 << 26);
     var i = 0u32;
     while i < n {
+        invariant i <= n
+        decreases n - i
+        module[routines[i] + MOD_FN_INDEX] = i + 1;
+        i = i + 1;
+    }
+    let ind_closed = ind_module_fnptr_closed(module, routines, indirect_only);
+    i = 0u32;
+    while i < n {
         let r = routines[i];
-        module[r + MOD_FN_INDEX] = i + 1;
         let is_ext = module[r + MOD_FN_KIND] == MOD_KIND_EXTERN;
-        let base_need = fn_direct_needs_frame(module, r);
+        let base_need = if ind_closed && indirect_only[i] != 0u32 {
+            (module[r + MOD_FN_EFFECTS] & 4u32) != 0u32 ||
+                native_runtime_uses_frame(module[r + MOD_FN_BODY_FLAGS] & 4294967294u32)
+        } else {
+            fn_direct_needs_frame(module, r)
+        };
         let base_grow = if is_ext {
             !ro_stdlib_extern(module, r)
         } else {
@@ -7708,6 +8038,57 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
             pos = pos + 1;
         }
     }
+    if ind_closed {
+        var any_at_needs = false;
+        i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            if is_address_taken(module, routines[i]) && needs[i] != 0u32 {
+                any_at_needs = true;
+                break;
+            }
+            i = i + 1u32;
+        }
+        if any_at_needs {
+            i = 0u32;
+            while i < n {
+                invariant i <= n
+                decreases n - i
+                if indirect_only[i] != 0u32 {
+                    indirect_only[i] = 0u32;
+                    if needs[i] == 0u32 {
+                        needs[i] = 1u32;
+                        if in_q[i] == 0u32 {
+                            in_q[i] = 1u32;
+                            fq.push(i);
+                        }
+                    }
+                }
+                i = i + 1u32;
+            }
+            while fhead < fq.length {
+                let j = fq[fhead];
+                fhead = fhead + 1u32;
+                in_q[j] = 0u32;
+                if needs[j] != 0u32 && prop_need[j] != 0u32 {
+                    var pos = rev_off[j];
+                    let stop_pos = rev_off[j + 1u32];
+                    while pos < stop_pos {
+                        let ci = rev_callers[pos];
+                        if needs[ci] == 0u32 {
+                            needs[ci] = 1u32;
+                            if in_q[ci] == 0u32 {
+                                in_q[ci] = 1u32;
+                                fq.push(ci);
+                            }
+                        }
+                        pos = pos + 1u32;
+                    }
+                }
+            }
+        }
+    }
     let dq_buf: Array<U32> = [];
     let dq = &dq_buf;
     i = 0;
@@ -7743,6 +8124,9 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
             }
             if needs[i] == 0 {
                 module[r + MOD_FN_EFFECTS] = module[r + MOD_FN_EFFECTS] | MOD_EFFECT_NO_FRAME;
+                if ind_closed && indirect_only[i] != 0u32 {
+                    module[r + MOD_FN_EFFECTS] = module[r + MOD_FN_EFFECTS] & (U32_MAX ^ 256u32);
+                }
             }
             if (module[r + MOD_FN_SIG_FLAGS] & MOD_FLAG_EXPOSED) == 0 {
                 if grows[i] == 0 { module[r + MOD_FN_EFFECTS] = module[r + MOD_FN_EFFECTS] | MOD_EFFECT_NO_GROW; }
