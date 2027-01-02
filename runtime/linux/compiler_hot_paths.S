@@ -4116,6 +4116,44 @@ slow_tail dh_source_name_hash64
 .p2align 4
 fast_entry dh_source_brace_special
     scanner_span .Lslow_dh_source_brace_special
+    mov %r9d, %r10d
+    sub %edi, %r10d
+    jbe .Lslow_dh_source_brace_special
+    cmp $16, %r10d
+    jb .Lbrace_loop
+    /* Baseline SSE2 scan over complete 16-byte chunks inside [edi, r9d).
+     * Never reads past the clipped window end r9d; scalar tail handles < 16 B. */
+    lea -16(%r9), %r10d
+    lea .Lbrace_needles(%rip), %rcx
+    movdqu (%rcx), %xmm3
+    movdqu 16(%rcx), %xmm4
+    movdqu 32(%rcx), %xmm5
+    movdqu 48(%rcx), %xmm6
+    movdqu 64(%rcx), %xmm7
+.p2align 4
+.Lbrace_vec:
+    movdqu (%r8,%rdi), %xmm0
+    movdqa %xmm0, %xmm1
+    movdqa %xmm0, %xmm2
+    pcmpeqb %xmm3, %xmm1
+    pcmpeqb %xmm4, %xmm2
+    por %xmm2, %xmm1
+    movdqa %xmm0, %xmm2
+    pcmpeqb %xmm5, %xmm2
+    por %xmm2, %xmm1
+    movdqa %xmm0, %xmm2
+    pcmpeqb %xmm6, %xmm2
+    pcmpeqb %xmm7, %xmm0
+    por %xmm0, %xmm2
+    por %xmm2, %xmm1
+    pmovmskb %xmm1, %eax
+    test %eax, %eax
+    jnz .Lbrace_vec_hit
+    add $16, %edi
+    cmp %r10d, %edi
+    jbe .Lbrace_vec
+    cmp %r9d, %edi
+    jae .Lbrace_end
 .Lbrace_loop:
     movzbl (%r8,%rdi), %eax
     cmp $123, %eax
@@ -4131,10 +4169,15 @@ fast_entry dh_source_brace_special
     inc %edi
     cmp %r9d, %edi
     jb .Lbrace_loop
+.Lbrace_end:
     cmp %esi, %edi
     jb .Lslow_dh_source_brace_special
 .Lbrace_found:
     mov %edi, %eax
+    ret
+.Lbrace_vec_hit:
+    bsf %eax, %eax
+    add %edi, %eax
     ret
 slow_tail dh_source_brace_special
 
@@ -6808,6 +6851,13 @@ fast_entry ds_compiler_save_tape
 slow_tail ds_compiler_save_tape
 
 .section .rodata
+.p2align 4
+.Lbrace_needles:
+    .fill 16, 1, 123
+    .fill 16, 1, 125
+    .fill 16, 1, 34
+    .fill 16, 1, 47
+    .fill 16, 1, 39
 .p2align 4
 .Lload_meta_ops:
     .byte 2, 37, 39, 45
