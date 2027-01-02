@@ -216,6 +216,21 @@ pub fn main() -> U32 {
 }
 """
 
+RECORD_TAGGED_KEY_CASE = """struct TaggedFields {
+    mut probeKey: U32; probeKeyA: U32; mut probeKeyB: U32;
+}
+fn tagged_field_score(value: TaggedFields) -> U32 {
+    value.probeKey = value.probeKey + 2u32;
+    value.probeKeyB = value.probeKeyA + 4u32;
+    value.probeKey + 3u32 * value.probeKeyA + 5u32 * value.probeKeyB
+}
+pub fn main() -> U32 {
+    tagged_field_score(TaggedFields::{
+        probeKeyB: 1u32; probeKey: 7u32; probeKeyA: 11u32;
+    })
+}
+"""
+
 ENUM_CASE = """enum Choice {
     Probe_equal_alpha(U32); Probe_equal_bravo(U32);
     Probe_bucket_alpha(U32); Probe_bucket_bravo(U32);
@@ -299,7 +314,7 @@ pub fn main() -> U32 { probe_equal_alpha() }
 fn sample(probe_equal_alpha: U32, probe_equal_bravo: U32, probe_equal_alpha: U32) -> U32 { 1u32 }
 pub fn main() -> U32 { sample(1u32, 2u32, 3u32) }
 """,
-        b"unsupported or invalid source",
+        b"duplicate parameter",
     ),
     "missing-record-field-equal-hash": (
         """struct Fields { mut probe_equal_alpha: U32; probe_equal_bravo: U32 }
@@ -309,6 +324,15 @@ pub fn main() -> U32 {
 }
 """,
         b"unknown field `probe_equal_delta`",
+    ),
+    "missing-record-field-tagged-hash": (
+        """struct TaggedFields { mut probeKey: U32; probeKeyA: U32; mut probeKeyB: U32 }
+pub fn main() -> U32 {
+    let value = TaggedFields::{ probeKey: 1u32; probeKeyA: 2u32; probeKeyB: 3u32 };
+    value.probeKeyC
+}
+""",
+        b"unknown field `probeKeyC`",
     ),
     "immutable-record-field-equal-hash": (
         """struct Fields { mut probe_equal_alpha: U32; probe_equal_bravo: U32 }
@@ -324,7 +348,7 @@ pub fn main() -> U32 {
         """struct Fields { probe_equal_alpha: U32; mut probe_equal_bravo: U32; probe_equal_bravo: U32 }
 pub fn main() -> U32 { 1u32 }
 """,
-        b"unsupported or invalid source",
+        b"duplicate field or binding",
     ),
     "missing-enum-variant-equal-hash": (
         """enum Choice { Probe_equal_alpha; Probe_equal_bravo }
@@ -337,7 +361,7 @@ pub fn main() -> U32 { if choice() is Probe_equal_bravo { 2u32 } else { 1u32 } }
         """enum Choice { Probe_equal_alpha; Probe_equal_bravo; Probe_equal_bravo(U32) }
 pub fn main() -> U32 { 1u32 }
 """,
-        b"unsupported or invalid source",
+        b"duplicate field or binding",
     ),
 }
 
@@ -641,6 +665,7 @@ def check_suite(work, compiler, arch, platform, runtime_compiler):
         ("keyword-prefix-keys", KEYWORD_PREFIX_CASE, 16),
         ("tagged-long-keys", TAGGED_KEY_CASE, 105),
         ("record-field-hashes", RECORD_CASE, 73),
+        ("record-field-tagged-keys", RECORD_TAGGED_KEY_CASE, 117),
         ("enum-variant-hashes", ENUM_CASE, 51),
         ("generic-instance-growth", generic_case(), 42),
         ("local-growth", growth_case(), 123),
