@@ -2509,54 +2509,69 @@ local fn x86_cold_build_preds(tape: &InstructionTape, sc: X86ColdScan, min_p: Wo
     }
 }
 
-// Verify `node` in `def_b` is referenced ONLY by `sole_user` inside `def_b` (caller already
-// checked `sc.out_blk[node] == 0 && (sc.flags[node] & COLD_F_BAD) == 0`).
-local fn x86_cold_sole_use_in_blk(tape: &InstructionTape, def_b: U32, node: U32, sole_user: U32) -> Bool {
+// Single O(N) pass counting ALL incoming node references (values AND OP_ARG_LINK chains)
+// across the entire tape so moving any OP_ARG_LINK or single-use index op can never break a
+// shared link chain or cross-block consumer.
+local fn x86_cold_build_ref_counts(tape: &InstructionTape, result: U32, ref_cnt: Words) -> Unit {
     let end = tape.len();
-    if node < TAPE_FIRST_NODE || node >= sole_user || sole_user >= end { return false; }
-    prove node >= TAPE_FIRST_NODE && sole_user < end;
-    var found = false;
-    var row = node + 1u32;
+    if end <= TAPE_FIRST_NODE { return; }
+    prove end > TAPE_FIRST_NODE;
+    append_zero_words(ref_cnt, end);
+    if result >= TAPE_FIRST_NODE && result < end {
+        ref_cnt[result] = ref_cnt[result] + 1u32;
+    }
+    var row = TAPE_FIRST_NODE;
     while row < end {
-        invariant row <= end
+        invariant row >= TAPE_FIRST_NODE && row <= end
         decreases end - row
+        let nid = NodeId::NodeId(row);
         let op = (&tape.items[row]).kind.raw();
-        if op == OP_BLOCK { break; }
-        if op != OP_CONST && op != OP_TOMBSTONE && op != OP_PHI && op != OP_PLANNER_BARRIER &&
-            op != OP_MATCH_ENTRY && op != OP_TRAP && op != OP_UNREACHABLE {
-            let links = if op == OP_BOOL_PROOF { 2u32 } else { norm_link_mask_it(tape, NodeId::NodeId(row), op, false) };
+        if op != OP_CONST && op != OP_PARAM && op != OP_PARAM_U8 && op != OP_TOMBSTONE &&
+            op != OP_TRAP && op != OP_UNREACHABLE && op != OP_PLANNER_BARRIER {
+            let links = if op == OP_BOOL_PROOF { 2u32 } else { norm_link_mask_it(tape, nid, op, false) };
             if links != 0u32 {
                 var field = 1u32;
                 while field <= 6u32 && (links >> field) != 0u32 {
                     invariant field <= 7u32
                     decreases 7u32 - field
                     if (links & (1u32 << field)) != 0u32 {
-                        let v = tape.node_get_prop(NodeId::NodeId(row), field);
-                        if v == node {
-                            if row != sole_user { return false; }
-                            if found { return false; }
-                            found = true;
+                        var v = tape.node_get_prop(nid, field);
+                        if op == OP_EDGE && field == 5u32 && (v & U32_BIT30) != 0u32 {
+                            v = v & (U32_BIT30 ^ U32_MAX);
+                        }
+                        if v >= TAPE_FIRST_NODE && v < end {
+                            ref_cnt[v] = ref_cnt[v] + 1u32;
                         }
                     }
                     field = field + 1u32;
                 }
             }
+            if op == OP_CALL && (&tape.items[row]).prop_5 >= U32_SIGN_BIT {
+                let ity = (&tape.items[row]).item_type.raw();
+                if ity < TY_VEC_FIRST || ity > TY_VEC_LAST {
+                    let rf = (&tape.items[row]).prop_5 & U32_LOW31_MASK;
+                    if rf >= TAPE_FIRST_NODE && rf < end {
+                        ref_cnt[rf] = ref_cnt[rf] + 1u32;
+                    }
+                }
+            }
         }
         row = row + 1u32;
     }
-    let _ = def_b;
-    found
 }
 
 // Check that every path leaving `r`'s block strictly forward-reaches `u_blk` (post-dominance
 // over an acyclic forward-only subgraph) and every op in `(r .. ins)` is pure, metadata, or a
 // read-only indexed array/view load/len (zero writes, zero calls, zero non-bounds traps).
-local fn x86_cold_postdom_ro_span_ok(tape: &InstructionTape, r: U32, u_blk: U32, ins: U32) -> Bool {
+// Returns 0 = reject, 1 = pure-only span (zero intervening trapping ops), 2 = span has read-only GET/LEN.
+local fn x86_cold_postdom_ro_span_kind(tape: &InstructionTape, r: U32, u_blk: U32, ins: U32) -> U32 {
+    returns(k => k <= 2u32)
     let end = tape.len();
     if r < TAPE_FIRST_NODE || u_blk <= r || ins <= u_blk || ins >= end || ins - r > 256u32 {
-        return false;
+        return 0u32;
     }
     prove r >= TAPE_FIRST_NODE && ins < end;
+    var has_ro_call = false;
     var s = r + 1u32;
     while s < ins {
         invariant s <= ins
@@ -2564,14 +2579,15 @@ local fn x86_cold_postdom_ro_span_ok(tape: &InstructionTape, r: U32, u_blk: U32,
         let sop = (&tape.items[s]).kind.raw();
         if sop == OP_EDGE {
             let tgt = (&tape.items[s]).prop_2;
-            if tgt <= s || tgt > u_blk { return false; }
+            if tgt <= s || tgt > u_blk { return 0u32; }
         } else if sop == OP_BRANCH {
             let yt = (&tape.items[s]).prop_2;
             let nt = (&tape.items[s]).prop_6;
-            if yt <= s || yt > u_blk || nt <= s || nt > u_blk { return false; }
+            if yt <= s || yt > u_blk || nt <= s || nt > u_blk { return 0u32; }
         } else if sop == OP_RUNTIME_CALL {
             let ssvc = (&tape.items[s]).prop_1 & RUNTIME_SVC_MASK;
-            if !x86_cold_ro_span_svc(ssvc) { return false; }
+            if !x86_cold_ro_span_svc(ssvc) { return 0u32; }
+            has_ro_call = true;
         } else if sop == OP_BLOCK || sop == OP_PHI || sop == OP_CONST || sop == OP_ARG_LINK ||
             sop == OP_TOMBSTONE || sop == OP_BINDING || sop == OP_ALIAS || sop == OP_EDGE_MOVE ||
             sop == OP_RANGE_FACT || sop == OP_RANGE_SCOPE || sop == OP_PLANNER_BARRIER ||
@@ -2580,16 +2596,200 @@ local fn x86_cold_postdom_ro_span_ok(tape: &InstructionTape, r: U32, u_blk: U32,
             x86_cold_sink_pure_op(sop) {
             // Pure scalar / metadata / control structure within the acyclic diamond.
         } else {
-            return false;
+            return 0u32;
         }
         s = s + 1u32;
     }
-    true
+    if has_ro_call { 2u32 } else { 1u32 }
+}
+
+// Inspect `def_b`'s enclosing loop header once and cache a verified power-of-2 counted-loop
+// bounds guard (`phi + K <= len(hv)` or `<`, `phi` starting at 0, stepping by `K`, and zero
+// mutating/resizing ops in `(len_v .. backedge]`) into `gcache[0..3]`.
+local fn x86_cold_check_loop_guard(
+    tape: &InstructionTape,
+    sc: X86ColdScan,
+    min_p: Words,
+    max_p: Words,
+    def_b: U32,
+    gcache: Words
+) -> Unit {
+    if gcache.length < 4u32 { return; }
+    if gcache[0] == def_b { return; }
+    gcache[0] = def_b;
+    gcache[1] = 0u32;
+    gcache[2] = 0u32;
+    gcache[3] = 0u32;
+    let end = tape.len();
+    if def_b < TAPE_FIRST_NODE || def_b >= end || def_b >= sc.inner_lh.length ||
+        def_b >= min_p.length || def_b >= max_p.length {
+        return;
+    }
+    let hdr_b = sc.inner_lh[def_b];
+    if hdr_b < TAPE_FIRST_NODE || hdr_b >= def_b || (hdr_b & U32_SIGN_BIT) != 0u32 { return; }
+    if min_p[def_b] != hdr_b || max_p[def_b] != hdr_b { return; }
+    let lb = (&tape.items[hdr_b]).prop_2;
+    if lb <= def_b || lb >= end || (&tape.items[lb]).kind.raw() != OP_EDGE ||
+        (&tape.items[lb]).prop_2 != hdr_b {
+        return;
+    }
+    // Locate the terminating OP_BRANCH of `hdr_b` targeting `def_b` on its true arm.
+    var br_r = 0u32;
+    var hs = hdr_b + 1u32;
+    var hlim = if hdr_b + 33u32 < def_b { hdr_b + 33u32 } else { def_b };
+    while hs < hlim {
+        invariant hs <= hlim
+        decreases hlim - hs
+        let hop = (&tape.items[hs]).kind.raw();
+        if hop == OP_BLOCK { break; }
+        if hop == OP_BRANCH {
+            if (&tape.items[hs]).prop_2 == def_b { br_r = hs; }
+            break;
+        }
+        hs = hs + 1u32;
+    }
+    if br_r < TAPE_FIRST_NODE || br_r >= def_b { return; }
+    let cmp = (&tape.items[br_r]).prop_1;
+    if cmp < TAPE_FIRST_NODE || cmp >= br_r { return; }
+    let cop = (&tape.items[cmp]).kind.raw();
+    if cop != OP_I32_LE_U && cop != OP_I32_LT_U { return; }
+    let sum_k = (&tape.items[cmp]).prop_1;
+    let len_v = (&tape.items[cmp]).prop_2;
+    if sum_k < TAPE_FIRST_NODE || sum_k >= cmp || len_v < TAPE_FIRST_NODE || len_v >= hdr_b { return; }
+    if (&tape.items[len_v]).kind.raw() != OP_RUNTIME_CALL { return; }
+    let lsvc = (&tape.items[len_v]).prop_1 & RUNTIME_SVC_MASK;
+    let len_is_32 = lsvc == SVC_VIEW_LEN32 || lsvc == SVC_ARRAY_LEN32;
+    let len_is_64 = lsvc == SVC_VIEW_LEN64 || lsvc == SVC_ARRAY_LEN64;
+    if !len_is_32 && !len_is_64 { return; }
+    let la0 = (&tape.items[len_v]).prop_2;
+    if la0 < TAPE_FIRST_NODE || la0 >= len_v || (&tape.items[la0]).kind.raw() != OP_ARG_LINK ||
+        (&tape.items[la0]).prop_2 != 0u32 {
+        return;
+    }
+    let len_hv = (&tape.items[la0]).prop_1;
+    if len_hv < TAPE_FIRST_NODE || len_hv >= len_v { return; }
+
+    // Match `sum_k = OP_I32_ADD(phi_v, K)` where K is a power of 2 in [2, 64].
+    if (&tape.items[sum_k]).kind.raw() != OP_I32_ADD { return; }
+    let sp1 = (&tape.items[sum_k]).prop_1;
+    let sp2 = (&tape.items[sum_k]).prop_2;
+    var phi_v = 0u32;
+    var k_node = 0u32;
+    if sp1 >= TAPE_FIRST_NODE && sp1 < sum_k && (&tape.items[sp1]).kind.raw() == OP_PHI &&
+        (&tape.items[sp1]).prop_2 == hdr_b && sp2 >= TAPE_FIRST_NODE && sp2 < sum_k &&
+        (&tape.items[sp2]).kind.raw() == OP_CONST {
+        phi_v = sp1; k_node = sp2;
+    } else if sp2 >= TAPE_FIRST_NODE && sp2 < sum_k && (&tape.items[sp2]).kind.raw() == OP_PHI &&
+        (&tape.items[sp2]).prop_2 == hdr_b && sp1 >= TAPE_FIRST_NODE && sp1 < sum_k &&
+        (&tape.items[sp1]).kind.raw() == OP_CONST {
+        phi_v = sp2; k_node = sp1;
+    } else {
+        return;
+    }
+    let kb = constant_bits_at_it(tape, k_node);
+    if u32_high(kb) != 0u32 { return; }
+    let kv = u32_low(kb);
+    if kv < 2u32 || kv > 64u32 || (kv & (kv - 1u32)) != 0u32 { return; }
+
+    // Verify `phi_v` has exactly 2 incoming moves: 0 on entry edge (< hdr_b) and `sum_k` on backedge `lb`.
+    var mv = (&tape.items[phi_v]).prop_1;
+    var init_zero = false;
+    var step_ok = false;
+    var mcnt = 0u32;
+    var msteps = 0u32;
+    while mv >= TAPE_FIRST_NODE && mv < end && msteps < 8u32 {
+        invariant msteps <= 8u32
+        decreases 8u32 - msteps
+        if (&tape.items[mv]).kind.raw() != OP_EDGE_MOVE { return; }
+        let me = (&tape.items[mv]).prop_4;
+        if me != 0u32 {
+            mcnt = mcnt + 1u32;
+            let src = (&tape.items[mv]).prop_1;
+            if me < hdr_b {
+                if init_zero || src < TAPE_FIRST_NODE || src >= end ||
+                    (&tape.items[src]).kind.raw() != OP_CONST || constant_bits_at_it(tape, src) != 0u64 {
+                    return;
+                }
+                init_zero = true;
+            } else if me == lb {
+                if step_ok || src != sum_k { return; }
+                step_ok = true;
+            } else {
+                return;
+            }
+        }
+        mv = (&tape.items[mv]).prop_5;
+        msteps = msteps + 1u32;
+    }
+    if mv != 0u32 || mcnt != 2u32 || !init_zero || !step_ok { return; }
+
+    // Verify no mutating, resizing, or calling op exists in `(len_v .. lb)` so `len(len_hv)` is immutable.
+    if lb <= len_v || lb - len_v > 512u32 { return; }
+    var sc_r = len_v + 1u32;
+    prove sc_r <= lb;
+    while sc_r < lb {
+        invariant sc_r <= lb
+        decreases lb - sc_r
+        let rop = (&tape.items[sc_r]).kind.raw();
+        if rop == OP_CALL || rop == OP_CALL_INDIRECT || rop == OP_MEM_STORE ||
+            rop == OP_OBJECT_STORE || rop == OP_OBJECT_REPLACE || rop == OP_OBJECT_COPY ||
+            rop == OP_SCRATCH_RESTORE || rop == OP_MEM_BULK || packed_store_op(rop) {
+            return;
+        }
+        if rop == OP_RUNTIME_CALL && !x86_cold_ro_span_svc((&tape.items[sc_r]).prop_1 & RUNTIME_SVC_MASK) {
+            return;
+        }
+        sc_r = sc_r + 1u32;
+    }
+    gcache[1] = len_hv;
+    gcache[2] = phi_v;
+    gcache[3] = kv | (if len_is_64 { 256u32 } else { 0u32 }) | (if cop == OP_I32_LT_U { 512u32 } else { 0u32 });
+}
+
+// Return true iff `idx_v` (or `idx_op`) is strictly within `gcache`'s verified loop guard for `hv`.
+local fn x86_cold_idx_in_loop_guard(
+    tape: &InstructionTape,
+    hv: U32,
+    is_wide_get: Bool,
+    iv: U32,
+    idx_op: U32,
+    gcache: Words
+) -> Bool {
+    if gcache.length < 4u32 || gcache[1] == 0u32 || gcache[1] != hv { return false; }
+    let g_flags = gcache[3];
+    let g_wide = (g_flags & 256u32) != 0u32;
+    if g_wide != is_wide_get { return false; }
+    let g_phi = gcache[2];
+    let g_k = g_flags & 255u32;
+    let g_lt = (g_flags & 512u32) != 0u32;
+    if idx_op == 0u32 {
+        return iv == g_phi && g_k >= 1u32;
+    }
+    let end = tape.len();
+    if idx_op < TAPE_FIRST_NODE || idx_op >= end { return false; }
+    prove idx_op >= TAPE_FIRST_NODE && idx_op < end;
+    if (&tape.items[idx_op]).kind.raw() != OP_I32_ADD { return false; }
+    let p1 = (&tape.items[idx_op]).prop_1;
+    let p2 = (&tape.items[idx_op]).prop_2;
+    var c_node = 0u32;
+    if p1 == g_phi && p2 >= TAPE_FIRST_NODE && p2 < idx_op && (&tape.items[p2]).kind.raw() == OP_CONST {
+        c_node = p2;
+    } else if p2 == g_phi && p1 >= TAPE_FIRST_NODE && p1 < idx_op && (&tape.items[p1]).kind.raw() == OP_CONST {
+        c_node = p1;
+    } else {
+        return false;
+    }
+    let cb = constant_bits_at_it(tape, c_node);
+    if u32_high(cb) != 0u32 { return false; }
+    let cv = u32_low(cb);
+    if g_lt { cv <= g_k } else { cv < g_k }
 }
 
 // Sink post-dominated read-only indexed loads (`SVC_VIEW_GET32/64`, `SVC_ARRAY_GET32/64`)
 // and their single-use constant-offset index arithmetic across pure/read-only acyclic diamonds
 // directly before their dominating first use, cutting live-value pressure across unrolled lookups.
+// Strictly O(N) total time; preserves trap ordering by forbidding crossing other checked GET/LEN
+// ops unless the sunk load itself is proven non-trapping (same-block valid handle + proven bounds).
 local fn x86_sink_postdom_ro_loads(tape: &InstructionTape, result: U32, dbg: Words, sc: X86ColdScan) -> Bool {
     let old_end = tape.len();
     if old_end < TAPE_FIRST_NODE + 6u32 { return false; }
@@ -2597,19 +2797,49 @@ local fn x86_sink_postdom_ro_loads(tape: &InstructionTape, result: U32, dbg: Wor
     let entry = x86_schedule_entry(tape);
     let raw_entry = tape.header_get_params_end().raw();
 
+    // Fast pre-check: only allocate ref_cnt / hv_seen when at least one candidate exists.
+    var has_cand = false;
+    var pr = TAPE_FIRST_NODE;
+    while pr < old_end {
+        invariant pr >= TAPE_FIRST_NODE && pr <= old_end
+        decreases old_end - pr
+        let pfl = sc.flags[pr];
+        if pr > entry && pr > raw_entry &&
+            (pfl & (COLD_F_BAD | COLD_F_FOLDED_DEF | COLD_F_NONFOLDED_DEF)) == 0u32 &&
+            sc.out_blk[pr] != 0u32 &&
+            sc.out_first[pr] > pr && sc.out_first[pr] - pr <= 256u32 &&
+            (&tape.items[pr]).kind.raw() == OP_RUNTIME_CALL &&
+            x86_cold_ro_get_svc((&tape.items[pr]).prop_1 & RUNTIME_SVC_MASK) {
+            has_cand = true;
+            break;
+        }
+        pr = pr + 1u32;
+    }
+    if !has_cand { return false; }
+
+    let ref_cnt_buf: Array<U32> = [];
+    let hv_seen_buf: Array<U32> = [];
     let min_p_buf: Array<U32> = [];
     let max_p_buf: Array<U32> = [];
+    let gcache_buf: Array<U32> = [0u32, 0u32, 0u32, 0u32];
     let head_buf: Array<U32> = [];
     let tail_buf: Array<U32> = [];
     let next_mv_buf: Array<U32> = [];
     let is_moved_buf: Array<U32> = [];
+    let ref_cnt = &ref_cnt_buf;
+    let hv_seen = &hv_seen_buf;
     let min_p = &min_p_buf;
     let max_p = &max_p_buf;
+    let gcache = &gcache_buf;
     let head = &head_buf;
     let tail = &tail_buf;
     let next_mv = &next_mv_buf;
     let is_moved = &is_moved_buf;
 
+    x86_cold_build_ref_counts(tape, result, ref_cnt);
+    append_zero_words(hv_seen, old_end);
+
+    var hv_gen = 1u32;
     var moved_cnt = 0u32;
     var lo = old_end;
     var hi = 0u32;
@@ -2617,136 +2847,175 @@ local fn x86_sink_postdom_ro_loads(tape: &InstructionTape, result: U32, dbg: Wor
     while r < old_end {
         invariant r >= TAPE_FIRST_NODE && r <= old_end
         decreases old_end - r
-        let fl = sc.flags[r];
-        if r > entry && r > raw_entry &&
-            (fl & (COLD_F_BAD | COLD_F_FOLDED_DEF | COLD_F_NONFOLDED_DEF)) == 0u32 &&
-            sc.out_blk[r] != 0u32 &&
-            (&tape.items[r]).kind.raw() == OP_RUNTIME_CALL &&
-            x86_cold_ro_get_svc((&tape.items[r]).prop_1 & RUNTIME_SVC_MASK) {
-            let def_b = sc.blk_of[r];
-            let u_blk = sc.out_blk[r];
-            let ins = sc.out_first[r];
-            let same_loop = sc.inner_lh.length == 0u32 ||
-                (u_blk < sc.inner_lh.length && def_b < sc.inner_lh.length &&
-                 sc.inner_lh[u_blk] == sc.inner_lh[def_b] &&
-                 (sc.inner_lh[u_blk] & U32_SIGN_BIT) == 0u32);
-            if u_blk > def_b && ins > r && ins < old_end &&
-                sc.blk_of[ins] == u_blk &&
-                ins >= sc.after_phi[u_blk] &&
-                (&tape.items[ins]).kind.raw() != OP_PHI &&
-                (&tape.items[ins]).kind.raw() != OP_MATCH_ENTRY &&
-                !(r <= result && result < ins) &&
-                same_loop &&
-                x86_cold_no_intervening_loop(sc, def_b, u_blk) {
-                var dom_ok = true;
-                if (fl & COLD_F_MULTI_OUT) != 0u32 {
-                    if sc.multi_slot.length <= r || sc.multi_slot[r] == 0u32 {
-                        dom_ok = false;
-                    } else {
-                        if min_p.length == 0u32 {
-                            x86_cold_build_preds(tape, sc, min_p, max_p);
-                        }
-                        let base = sc.multi_slot[r] - 1u32;
-                        if base + 3u32 >= sc.m_blk.length {
+        let rop = (&tape.items[r]).kind.raw();
+        if rop == OP_BLOCK || rop == OP_CALL || rop == OP_CALL_INDIRECT || rop == OP_MEM_STORE ||
+            rop == OP_OBJECT_STORE || rop == OP_OBJECT_REPLACE || rop == OP_OBJECT_COPY ||
+            rop == OP_SCRATCH_RESTORE || rop == OP_MEM_BULK || packed_store_op(rop) {
+            hv_gen = hv_gen + 1u32;
+            r = r + 1u32;
+            continue;
+        }
+        var did_move = false;
+        var ro_hv = 0u32;
+        if rop == OP_RUNTIME_CALL {
+            let raw_svc = (&tape.items[r]).prop_1;
+            let svc = raw_svc & RUNTIME_SVC_MASK;
+            if !x86_cold_ro_span_svc(svc) {
+                hv_gen = hv_gen + 1u32;
+                r = r + 1u32;
+                continue;
+            }
+            let ra0 = (&tape.items[r]).prop_2;
+            if ra0 >= TAPE_FIRST_NODE && ra0 < r && (&tape.items[ra0]).kind.raw() == OP_ARG_LINK {
+                let rhv = (&tape.items[ra0]).prop_1;
+                if rhv >= TAPE_FIRST_NODE && rhv < old_end { ro_hv = rhv; }
+            }
+            let fl = sc.flags[r];
+            if r > entry && r > raw_entry &&
+                (fl & (COLD_F_BAD | COLD_F_FOLDED_DEF | COLD_F_NONFOLDED_DEF)) == 0u32 &&
+                sc.out_blk[r] != 0u32 &&
+                x86_cold_ro_get_svc(svc) {
+                let def_b = sc.blk_of[r];
+                let u_blk = sc.out_blk[r];
+                let ins = sc.out_first[r];
+                let same_loop = sc.inner_lh.length == 0u32 ||
+                    (u_blk < sc.inner_lh.length && def_b < sc.inner_lh.length &&
+                     sc.inner_lh[u_blk] == sc.inner_lh[def_b] &&
+                     (sc.inner_lh[u_blk] & U32_SIGN_BIT) == 0u32);
+                if u_blk > def_b && ins > r && ins < old_end && ins - r <= 256u32 &&
+                    sc.blk_of[ins] == u_blk &&
+                    ins >= sc.after_phi[u_blk] &&
+                    (&tape.items[ins]).kind.raw() != OP_PHI &&
+                    (&tape.items[ins]).kind.raw() != OP_MATCH_ENTRY &&
+                    !(r <= result && result < ins) &&
+                    same_loop &&
+                    x86_cold_no_intervening_loop(sc, def_b, u_blk) {
+                    var dom_ok = true;
+                    if (fl & COLD_F_MULTI_OUT) != 0u32 {
+                        if sc.multi_slot.length <= r || sc.multi_slot[r] == 0u32 {
                             dom_ok = false;
                         } else {
-                            var mk = 0u32;
-                            while mk < 3u32 {
-                                invariant mk <= 3u32
-                                decreases 3u32 - mk
-                                let eb = sc.m_blk[base + mk];
-                                if eb == 0u32 { break; }
-                                if eb <= u_blk || eb >= min_p.length || eb >= max_p.length ||
-                                    min_p[eb] != u_blk || max_p[eb] != u_blk {
-                                    dom_ok = false;
-                                    break;
+                            if min_p.length == 0u32 {
+                                x86_cold_build_preds(tape, sc, min_p, max_p);
+                            }
+                            let base = sc.multi_slot[r] - 1u32;
+                            if base + 3u32 >= sc.m_blk.length {
+                                dom_ok = false;
+                            } else {
+                                var mk = 0u32;
+                                while mk < 3u32 {
+                                    invariant mk <= 3u32
+                                    decreases 3u32 - mk
+                                    let eb = sc.m_blk[base + mk];
+                                    if eb == 0u32 { break; }
+                                    if eb <= u_blk || eb >= min_p.length || eb >= max_p.length ||
+                                        min_p[eb] != u_blk || max_p[eb] != u_blk {
+                                        dom_ok = false;
+                                        break;
+                                    }
+                                    mk = mk + 1u32;
                                 }
-                                mk = mk + 1u32;
                             }
                         }
                     }
-                }
-                if dom_ok {
-                    let a0 = (&tape.items[r]).prop_2;
-                    let a1 = if a0 >= TAPE_FIRST_NODE && a0 < r && (&tape.items[a0]).kind.raw() == OP_ARG_LINK {
-                        (&tape.items[a0]).prop_2
-                    } else { 0u32 };
-                    if a0 >= TAPE_FIRST_NODE && a0 < r && a1 >= TAPE_FIRST_NODE && a1 < r && a1 != a0 &&
-                        (&tape.items[a1]).kind.raw() == OP_ARG_LINK && (&tape.items[a1]).prop_2 == 0u32 &&
-                        sc.blk_of[a0] == def_b && sc.blk_of[a1] == def_b &&
-                        sc.out_blk[a0] == 0u32 && (sc.flags[a0] & COLD_F_BAD) == 0u32 &&
-                        sc.out_blk[a1] == 0u32 && (sc.flags[a1] & COLD_F_BAD) == 0u32 &&
-                        !(a0 <= result && result < ins) && !(a1 <= result && result < ins) &&
-                        (is_moved.length == 0u32 || (is_moved[a0] == 0u32 && is_moved[a1] == 0u32 && is_moved[r] == 0u32)) {
-                        let hv = (&tape.items[a0]).prop_1;
-                        let iv = (&tape.items[a1]).prop_1;
-                        if hv >= TAPE_FIRST_NODE && hv < r && sc.blk_of[hv] < def_b &&
-                            iv >= TAPE_FIRST_NODE && iv < r {
-                            var idx_op = 0u32;
-                            var args_ok = false;
-                            if (&tape.items[iv]).kind.raw() == OP_CONST || sc.blk_of[iv] < def_b {
-                                args_ok = true;
-                            } else if iv > entry && iv > raw_entry && sc.blk_of[iv] == def_b &&
-                                iv != hv && iv != result && !(iv <= result && result < ins) &&
-                                sc.out_blk[iv] == 0u32 && (sc.flags[iv] & COLD_F_BAD) == 0u32 &&
-                                (is_moved.length == 0u32 || is_moved[iv] == 0u32) {
-                                let iop = (&tape.items[iv]).kind.raw();
-                                if iop == OP_I32_ADD || iop == OP_I32_SUB || iop == OP_I32_SHL ||
-                                    iop == OP_I64_ADD || iop == OP_I64_SUB || iop == OP_I64_SHL {
-                                    let p1 = (&tape.items[iv]).prop_1;
-                                    let p2 = (&tape.items[iv]).prop_2;
-                                    let c1 = p1 >= TAPE_FIRST_NODE && p1 < iv && (&tape.items[p1]).kind.raw() == OP_CONST;
-                                    let c2 = p2 >= TAPE_FIRST_NODE && p2 < iv && (&tape.items[p2]).kind.raw() == OP_CONST;
-                                    let b1 = p1 >= TAPE_FIRST_NODE && p1 < iv && sc.blk_of[p1] < def_b;
-                                    let b2 = p2 >= TAPE_FIRST_NODE && p2 < iv && sc.blk_of[p2] < def_b;
-                                    if (c2 && b1) || (c1 && b2 && (iop == OP_I32_ADD || iop == OP_I64_ADD)) {
-                                        if x86_cold_sole_use_in_blk(tape, def_b, iv, a1) {
+                    if dom_ok {
+                        let a0 = (&tape.items[r]).prop_2;
+                        let a1 = if a0 >= TAPE_FIRST_NODE && a0 < r && (&tape.items[a0]).kind.raw() == OP_ARG_LINK {
+                            (&tape.items[a0]).prop_2
+                        } else { 0u32 };
+                        if a0 >= TAPE_FIRST_NODE && a0 < r && a1 >= TAPE_FIRST_NODE && a1 < r && a1 != a0 &&
+                            (&tape.items[a1]).kind.raw() == OP_ARG_LINK && (&tape.items[a1]).prop_2 == 0u32 &&
+                            sc.blk_of[a0] == def_b && sc.blk_of[a1] == def_b &&
+                            ref_cnt[a0] == 1u32 && ref_cnt[a1] == 1u32 &&
+                            !(a0 <= result && result < ins) && !(a1 <= result && result < ins) &&
+                            (is_moved.length == 0u32 || (is_moved[a0] == 0u32 && is_moved[a1] == 0u32 && is_moved[r] == 0u32)) {
+                            let hv = (&tape.items[a0]).prop_1;
+                            let iv = (&tape.items[a1]).prop_1;
+                            if hv >= TAPE_FIRST_NODE && hv < r && sc.blk_of[hv] < def_b &&
+                                iv >= TAPE_FIRST_NODE && iv < r {
+                                var idx_op = 0u32;
+                                var args_ok = false;
+                                if (&tape.items[iv]).kind.raw() == OP_CONST || sc.blk_of[iv] < def_b {
+                                    args_ok = true;
+                                } else if iv > entry && iv > raw_entry && sc.blk_of[iv] == def_b &&
+                                    iv != hv && iv != result && !(iv <= result && result < ins) &&
+                                    ref_cnt[iv] == 1u32 &&
+                                    (is_moved.length == 0u32 || is_moved[iv] == 0u32) {
+                                    let iop = (&tape.items[iv]).kind.raw();
+                                    if iop == OP_I32_ADD || iop == OP_I32_SUB || iop == OP_I32_SHL ||
+                                        iop == OP_I64_ADD || iop == OP_I64_SUB || iop == OP_I64_SHL {
+                                        let p1 = (&tape.items[iv]).prop_1;
+                                        let p2 = (&tape.items[iv]).prop_2;
+                                        let c1 = p1 >= TAPE_FIRST_NODE && p1 < iv && (&tape.items[p1]).kind.raw() == OP_CONST;
+                                        let c2 = p2 >= TAPE_FIRST_NODE && p2 < iv && (&tape.items[p2]).kind.raw() == OP_CONST;
+                                        let b1 = p1 >= TAPE_FIRST_NODE && p1 < iv && sc.blk_of[p1] < def_b;
+                                        let b2 = p2 >= TAPE_FIRST_NODE && p2 < iv && sc.blk_of[p2] < def_b;
+                                        if (c2 && b1) || (c1 && b2 && (iop == OP_I32_ADD || iop == OP_I64_ADD)) {
                                             idx_op = iv;
                                             args_ok = true;
                                         }
                                     }
                                 }
-                            }
-                            if args_ok &&
-                                x86_cold_sole_use_in_blk(tape, def_b, a0, r) &&
-                                x86_cold_sole_use_in_blk(tape, def_b, a1, a0) &&
-                                x86_cold_postdom_ro_span_ok(tape, r, u_blk, ins) {
-                                if head.length == 0u32 {
-                                    append_zero_words(head, old_end + 1u32);
-                                    append_zero_words(tail, old_end + 1u32);
-                                    append_zero_words(next_mv, old_end);
-                                    append_zero_words(is_moved, old_end);
-                                }
-                                // Queue [idx_op?, min(a0, a1), max(a0, a1), r] in ascending row order.
-                                let lo_a = if a0 < a1 { a0 } else { a1 };
-                                let hi_a = if a0 < a1 { a1 } else { a0 };
-                                var qi = 0u32;
-                                while qi < 4u32 {
-                                    invariant qi <= 4u32
-                                    decreases 4u32 - qi
-                                    let mv_r = if qi == 0u32 { idx_op }
-                                        else if qi == 1u32 { lo_a }
-                                        else if qi == 2u32 { hi_a }
-                                        else { r };
-                                    if mv_r != 0u32 && mv_r < old_end {
-                                        if head[ins] == 0u32 {
-                                            head[ins] = mv_r;
-                                            tail[ins] = mv_r;
+                                if args_ok {
+                                    let span_k = x86_cold_postdom_ro_span_kind(tape, r, u_blk, ins);
+                                    var trap_ok = span_k == 1u32;
+                                    if span_k == 2u32 && hv < hv_seen.length && hv_seen[hv] == hv_gen {
+                                        if (raw_svc & RUNTIME_SVC_PROVEN_BOUNDS_BIT) != 0u32 {
+                                            trap_ok = true;
                                         } else {
-                                            next_mv[tail[ins]] = mv_r;
-                                            tail[ins] = mv_r;
+                                            if min_p.length == 0u32 {
+                                                x86_cold_build_preds(tape, sc, min_p, max_p);
+                                            }
+                                            x86_cold_check_loop_guard(tape, sc, min_p, max_p, def_b, gcache);
+                                            let is_wide_get = svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64;
+                                            if x86_cold_idx_in_loop_guard(tape, hv, is_wide_get, iv, idx_op, gcache) {
+                                                trap_ok = true;
+                                            }
                                         }
-                                        is_moved[mv_r] = 1u32;
-                                        if mv_r < lo { lo = mv_r; }
-                                        if ins > hi { hi = ins; }
-                                        moved_cnt = moved_cnt + 1u32;
                                     }
-                                    qi = qi + 1u32;
+                                    if trap_ok {
+                                        if head.length == 0u32 {
+                                            append_zero_words(head, old_end + 1u32);
+                                            append_zero_words(tail, old_end + 1u32);
+                                            append_zero_words(next_mv, old_end);
+                                            append_zero_words(is_moved, old_end);
+                                        }
+                                        // Queue [idx_op?, min(a0, a1), max(a0, a1), r] in ascending row order.
+                                        let lo_a = if a0 < a1 { a0 } else { a1 };
+                                        let hi_a = if a0 < a1 { a1 } else { a0 };
+                                        var qi = 0u32;
+                                        while qi < 4u32 {
+                                            invariant qi <= 4u32
+                                            decreases 4u32 - qi
+                                            let mv_r = if qi == 0u32 { idx_op }
+                                                else if qi == 1u32 { lo_a }
+                                                else if qi == 2u32 { hi_a }
+                                                else { r };
+                                            if mv_r != 0u32 && mv_r < old_end {
+                                                if head[ins] == 0u32 {
+                                                    head[ins] = mv_r;
+                                                    tail[ins] = mv_r;
+                                                } else {
+                                                    next_mv[tail[ins]] = mv_r;
+                                                    tail[ins] = mv_r;
+                                                }
+                                                is_moved[mv_r] = 1u32;
+                                                if mv_r < lo { lo = mv_r; }
+                                                if ins > hi { hi = ins; }
+                                                moved_cnt = moved_cnt + 1u32;
+                                            }
+                                            qi = qi + 1u32;
+                                        }
+                                        did_move = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !did_move && ro_hv != 0u32 && ro_hv < hv_seen.length {
+                hv_seen[ro_hv] = hv_gen;
             }
         }
         r = r + 1u32;
