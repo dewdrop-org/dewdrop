@@ -60,6 +60,27 @@ fn checkWideVecShifts(src: *[8]u32, dst: *[8]u32) void {
     dst.* = shr4 ^ rot16;
 }
 
+noinline fn wideVecDynPtr(p: *@Vector(8, usize), idx: usize, val: usize) usize {
+    const old = p[idx];
+    p[idx] = val;
+    return old;
+}
+
+noinline fn checkWideVecDynIndex() void {
+    var w: @Vector(8, usize) = .{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        if (w[i] != (i + 1) * 10) @trap();
+        w[i] = (i + 1) * 100;
+    }
+    var j: usize = 4;
+    while (j < 8) : (j += 1) {
+        const prev = wideVecDynPtr(&w, j, j + 1000);
+        if (prev != (j + 1) * 100) @trap();
+        if (w[j] != j + 1000) @trap();
+    }
+}
+
 pub fn main() void {
     // 1. Struct default function-pointer field
     const q = g_opts.querySize();
@@ -91,4 +112,7 @@ pub fn main() void {
         const exp = ((v << 1) >> 4) ^ ((v >> 16) | (v << 16));
         if (dst[i] != exp) @trap();
     }
+
+    // 4. Dynamic indexing on wide memory-backed `@Vector(8, usize)` (indices 4..7)
+    checkWideVecDynIndex();
 }

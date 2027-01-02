@@ -10889,7 +10889,7 @@ fn bw_p1_plan_scalar_or_mem(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanSta
     }
     // Retroactive non-adjacent same-block vector load fusion (`vaddpd`, `vsubpd`, `vmulpd`, `vpmaxsd`, `vpxor`, `vfmadd231pd`, etc.).
     if is_v3 && used != 0 &&
-        ((op >= 515 && op <= 523) || (op >= 595 && op <= 598) ||
+        ((op >= OP_VEC_ADD && op <= OP_VEC_LT) || (op >= OP_VEC_SMIN && op <= OP_VEC_UMAX) ||
          op == OP_VEC_FMADD || op == OP_VEC_FNMADD || op == OP_VEC_FMSUB) {
         var vld_cand0 = 0u32;
         var vld_cand1 = 0u32;
@@ -10905,23 +10905,50 @@ fn bw_p1_plan_scalar_or_mem(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanSta
         var vfused = false;
         while vci < 2 && !vfused {
             let ld_r = if vci == 0 { vld_cand0 } else { vld_cand1 };
-            if ld_r >= TAPE_FIRST_NODE && ld_r < fwd_row && (&tape.items[ld_r]).kind.raw() >= OP_PACKED_LOAD_F64X4 && (&tape.items[ld_r]).kind.raw() <= OP_PACKED_LOAD_BYTES32 &&
+            let ld_op = if ld_r >= TAPE_FIRST_NODE && ld_r < fwd_row { (&tape.items[ld_r]).kind.raw() } else { 0u32 };
+            let ld_is_pvec = (ld_op >= OP_PACKED_LOAD_F64X4 && ld_op <= OP_PACKED_LOAD_BYTES32) ||
+                (ld_op >= OP_PACKED_LOAD_F64X2 && ld_op <= OP_PACKED_LOAD_U8X16);
+            if ld_is_pvec &&
                 ((&tape.items[ld_r]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 &&
                 (&tape.items[ld_r]).prop_4 == fwd_row && !(ld_r < tape.params_end.raw() && tape.params_end.raw() <= fwd_row) {
                 let ld_rb = ld_r * BW_ROW_STRIDE;
                 if bw_rows[ld_rb + BW_F_PLAN] == BW_PLAN_PACKED_HOIST {
-                    // Verify no control flow, calls, or memory stores between ld_r and fwd_row.
-                    var safe_span = true;
+                    let ld_ac = bw_rows[ld_rb + BW_F_AUX];
+                    let ld_pi = actions[ld_ac + 1];
+                    let ld_flg = actions[ld_ac + 2];
+                    let ld_elided = (ld_flg & U32_SIGN_BIT) != 0u32;
+                    let ld_ro = ld_pi + 5u32 < probes.length && (probes[ld_pi + 2] & PROBE_RO_MASK) != 0u32;
+                    let ld_probe_live = ld_ro && probes[ld_pi] <= fwd_row && fwd_row < probes[ld_pi + 5];
+                    let ld_slot_spilled = ld_ro && x86_home_reg(pstate.pre_code, probes[ld_pi + 3]) >= X86_REG_NONE;
+                    let ld_rcx_safe = (ld_elided && !ld_slot_spilled) ||
+                        ((plan[NPLAN_BITS] & PLAN_BIT_HAS_RCX_HOME) == 0u32 && pstate.base_licms.length == 0u32);
+                    // Verify no control flow, calls, memory stores, or (when checked) traps/guards/probes between ld_r and fwd_row.
+                    var safe_span = ld_probe_live && ld_rcx_safe;
                     var sc = ld_r + 1u32;
-                    while sc < fwd_row {
+                    while safe_span && sc < fwd_row {
                         let sop = (&tape.items[sc]).kind.raw();
                         if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_EDGE || sop == OP_RETURN ||
                             sop == OP_CALL || sop == OP_TRAP || native_effect_op(sop) ||
-                            sop == 12 || sop == 14 || sop == 19 || sop == 20 || sop == 47 || sop == 191 ||
+                            sop == OP_OBJECT_STORE || sop == OP_OBJECT_REPLACE || sop == OP_OBJECT_COPY ||
+                            sop == OP_SCRATCH_RESTORE || sop == OP_OBJECT_REGION || sop == OP_I64_REINTERPRET ||
                             packed_store_op(sop) {
                             safe_span = false; break;
                         }
-                        if sop == OP_RUNTIME_CALL {
+                        if !ld_elided {
+                            if sop == OP_UNREACHABLE || sop == OP_MATCH_TABLE || sop == OP_MATCH_ENTRY ||
+                                sop == OP_BLACK_BOX || sop == OP_TASK_JOIN_CHECK || sop == OP_CALL_INDIRECT ||
+                                sop == OP_RUNTIME_CALL || sop == OP_GUARD_NULL || sop == OP_GUARD_BOUNDS ||
+                                sop == OP_GUARD_ZERO || sop == OP_GUARD_DIV_OVERFLOW || sop == OP_GUARD_TRUE ||
+                                sop == OP_OBJECT_ELIDED || sop == OP_OBJECT_FIELD_SLOT || sop == OP_OBJECT_ALLOC ||
+                                sop == OP_OBJECT_LOAD || sop == OP_SCRATCH_MARK || sop == OP_OBJECT_SLICE ||
+                                sop == OP_DEFERRED_LOAD || sop == OP_DEFERRED_SLICE || sop == OP_I32_REINTERPRET ||
+                                (sop >= OP_I32_DIV_S && sop <= OP_I32_REM_U) ||
+                                (sop >= OP_I64_DIV_S && sop <= OP_I64_REM_U) ||
+                                packed_mem_op(sop) || native_call_like_op(sop) || byte_reduce_opcode(sop) ||
+                                bw_ridx_has_probe(pstate.row_idx, sc) {
+                                safe_span = false; break;
+                            }
+                        } else if sop == OP_RUNTIME_CALL {
                             let rsvc_sc = (&tape.items[sc]).prop_1 & RUNTIME_SVC_MASK;
                             if !(rsvc_sc == SVC_ARRAY_GET32 || rsvc_sc == SVC_ARRAY_GET64 ||
                                  rsvc_sc == SVC_VIEW_GET32 || rsvc_sc == SVC_VIEW_GET64) {
@@ -10931,31 +10958,102 @@ fn bw_p1_plan_scalar_or_mem(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanSta
                         sc = sc + 1u32;
                     }
                     if safe_span {
-                        let ld_ac = bw_rows[ld_rb + BW_F_AUX];
-                        let ld_scale = if (&tape.items[ld_r]).kind.raw() == OP_PACKED_LOAD_BYTES32 { 0u32 } else if (&tape.items[ld_r]).kind.raw() == OP_PACKED_LOAD_U32X8 { 2u32 } else { 3u32 };
+                        let ld_scale = if ld_op == OP_PACKED_LOAD_BYTES32 || ld_op == OP_PACKED_LOAD_U8X16 { 0u32 }
+                            else if ld_op == OP_PACKED_LOAD_U32X8 || ld_op == OP_PACKED_LOAD_U32X4 { 2u32 }
+                            else { 3u32 };
                         let ld_a1 = bw_unalias(tape, (&tape.items[(&tape.items[(&tape.items[ld_r]).prop_2]).prop_2]).prop_1);
                         var idx_ok = (&tape.items[ld_a1]).kind.raw() == OP_CONST;
                         var ld_isrc = 0u32;
-                        let ld_prior = if ld_a1 >= TAPE_FIRST_NODE && ld_a1 < ld_r && bw_rows[ld_a1 * BW_ROW_STRIDE + BW_F_PLAN] == BW_PLAN_SKIP { U32_MAX - 1 } else { 0u32 };
+                        let ld_prior = if ld_elided && ld_a1 >= TAPE_FIRST_NODE && ld_a1 < ld_r &&
+                            bw_rows[ld_a1 * BW_ROW_STRIDE + BW_F_PLAN] == BW_PLAN_SKIP { U32_MAX - 1 } else { 0u32 };
                         if !idx_ok {
-                            let ld_sp = native_idx_disp_split_it(tape, ld_a1, ld_scale, u32_pair(ld_r, ld_prior));
-                            ld_isrc = u32_low(ld_sp);
+                            if ld_elided {
+                                let ld_sp = native_idx_disp_split_it(tape, ld_a1, ld_scale, u32_pair(ld_r, ld_prior));
+                                ld_isrc = u32_low(ld_sp);
+                            } else {
+                                ld_isrc = ld_a1;
+                            }
                             if !native_forwarded_it(tape, ld_isrc) && native_base_unclobbered_it(tape, ld_isrc, ld_r, fwd_row) {
-                                idx_ok = true;
+                                let idx_h = native_home_of_it(tape, ld_isrc);
+                                let idx_phys = if idx_h != 0u32 && idx_h - 1u32 < HOME_XMM_TAG {
+                                    x86_home_reg(pstate.pre_code, idx_h - 1u32)
+                                } else { X86_REG_NONE };
+                                var phys_ok = true;
+                                if idx_phys < X86_REG_NONE {
+                                    let idx_is_scratch = idx_phys == X86_REG_RAX || idx_phys == X86_REG_RCX || idx_phys == X86_REG_RDX;
+                                    let idx_is_vol = idx_phys != X86_REG_RBX && idx_phys < X86_REG_R12;
+                                    var psc = ld_r + 1u32;
+                                    while psc < fwd_row {
+                                        let psop = (&tape.items[psc]).kind.raw();
+                                        if psop != OP_DEBUG && psop != OP_TOMBSTONE && psop != OP_ALIAS &&
+                                            psop != OP_BINDING && psop != OP_CONST && psop != OP_ARG_LINK &&
+                                            psop != OP_RANGE_FACT && psop != OP_RANGE_SCOPE &&
+                                            psop != OP_PLANNER_BARRIER && psop != OP_PATTERN_STATE &&
+                                            psop != OP_LOOP_CONTEXT && psop != OP_MUTABLE_SNAPSHOT {
+                                            if idx_is_scratch { phys_ok = false; break; }
+                                            let psh = native_home_of_it(tape, psc);
+                                            if psh != 0u32 && psh - 1u32 < HOME_XMM_TAG &&
+                                                x86_home_reg(pstate.pre_code, psh - 1u32) == idx_phys {
+                                                phys_ok = false; break;
+                                            }
+                                            if idx_is_vol {
+                                                let pplan = bw_rows[psc * BW_ROW_STRIDE + BW_F_PLAN];
+                                                let pplan_vol_safe = pplan == BW_PLAN_NORMAL || pplan == BW_PLAN_SKIP ||
+                                                    pplan == BW_PLAN_LEA_DAG || pplan == BW_PLAN_ABS_DIFF ||
+                                                    pplan == BW_PLAN_BRANCHLESS_BOOL || pplan == BW_PLAN_CMP_SELECT ||
+                                                    pplan == BW_PLAN_CMP_GUARD || pplan == BW_PLAN_DIV_REM_PAIR ||
+                                                    pplan == BW_PLAN_MUL_WIDE_PAIR || pplan == BW_PLAN_ADD_ADC_PAIR ||
+                                                    pplan == BW_PLAN_MEM_OP || pplan == BW_PLAN_ZERO32;
+                                                if !pplan_vol_safe || psop == OP_RUNTIME_CALL || packed_mem_op(psop) ||
+                                                    native_call_like_op(psop) || byte_reduce_opcode(psop) ||
+                                                    psop == OP_OBJECT_ELIDED || psop == OP_OBJECT_ALLOC ||
+                                                    psop == OP_OBJECT_LOAD || psop == OP_SCRATCH_MARK ||
+                                                    psop == OP_BLACK_BOX || psop == OP_CALL_INDIRECT ||
+                                                    bw_ridx_has_probe(pstate.row_idx, psc) {
+                                                    phys_ok = false; break;
+                                                }
+                                            }
+                                        }
+                                        psc = psc + 1u32;
+                                    }
+                                }
+                                if phys_ok { idx_ok = true; }
                             }
                         }
                         if idx_ok {
                             let b0_vf = pstate.pre_code[0];
-                            let ld_flg = actions[ld_ac + 2];
-                            if x86_try_vec_load_fuse_pair(pstate.pre_code, tape, probes, PackedMemHoistArgs::{
+                            let s0_vf = pstate.pre_stubs.length;
+                            if x86_try_vec_load_fuse_pair(pstate.pre_code, tape, probes, pstate.pre_stubs, PackedMemHoistArgs::{
                                 row: ld_r;
                                 prior: ld_prior;
-                                pi: actions[ld_ac + 1];
-                                bounds_elided: (ld_flg & U32_SIGN_BIT) != 0
+                                pi: ld_pi;
+                                bounds_elided: ld_elided
                             }, fwd_row) != 0 {
+                                if ld_isrc >= TAPE_FIRST_NODE && (&tape.items[ld_isrc]).prop_4 < fwd_row {
+                                    let idx_h_r = native_home_of_it(tape, ld_isrc);
+                                    if idx_h_r != 0u32 && idx_h_r - 1u32 >= HOME_GP_TAG && idx_h_r - 1u32 < HOME_XMM_TAG {
+                                        let idx_r_r = x86_home_reg(pstate.pre_code, idx_h_r - 1u32);
+                                        if idx_r_r < X86_REG_NONE {
+                                            ref_set(pstate.global_mask, ref_get(pstate.global_mask) | (1u32 << idx_r_r));
+                                        }
+                                    }
+                                }
+                                if (plan[NPLAN_BITS] & PLAN_BIT_CHECK_CLOBBERS) != 0u32 {
+                                    var vclob = 0u32;
+                                    if !ld_elided {
+                                        vclob = (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX) | (1u32 << X86_REG_RDX);
+                                    } else {
+                                        if ld_slot_spilled { vclob = vclob | (1u32 << X86_REG_RCX); }
+                                        if ld_isrc >= TAPE_FIRST_NODE { vclob = vclob | (1u32 << X86_REG_RAX); }
+                                    }
+                                    if vclob != 0u32 { x86_clobber_record_mask(pstate.clobber_events, fwd_row, fwd_row, vclob); }
+                                    if ld_isrc >= TAPE_FIRST_NODE {
+                                        x86_clobber_record_deferred_read(pstate.clobber_events, ld_isrc, fwd_row);
+                                    }
+                                }
                                 bw_rows[ld_rb + BW_F_PLAN] = BW_PLAN_SKIP;
                                 let cid = native_bw_push_pre_meta(pstate.pre_meta, u32_pair(b0_vf, pstate.pre_code[0]),
-                                    u32_pair(pstate.pre_fix.length, pstate.pre_fix.length), u32_pair(pstate.pre_stubs.length, pstate.pre_stubs.length),
+                                    u32_pair(pstate.pre_fix.length, pstate.pre_fix.length), u32_pair(s0_vf, pstate.pre_stubs.length),
                                     u32_pair(pstate.pre_guards.length, pstate.pre_guards.length));
                                 bw_rows[rb + BW_F_PLAN] = BW_PLAN_PRE_CHUNK;
                                 bw_rows[rb + BW_F_AUX] = cid;
@@ -11485,9 +11583,10 @@ fn bw_phase1_plan_rows(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState) -
         if packed_mem_op(op) {
             if fwd_ac < actions.length && actions[fwd_ac] == fwd_row {
                 let b0_pm = pre_code[0];
+                let s0_pm = pre_stubs.length;
                 let pm_folded = is_v3 && packed_vec_op(op) &&
                     (actions[fwd_ac + 2] & U32_SIGN_BIT) != 0 &&
-                    (probes[actions[fwd_ac + 1] + 2] & 6) != 0;
+                    (probes[actions[fwd_ac + 1] + 2] & PROBE_RO_MASK) != 0;
                 var pm_prior = 0u32;
                 if pm_folded {
                     let pm_a1 = bw_unalias(tape, (&tape.items[(&tape.items[(&tape.items[fwd_row]).prop_2]).prop_2]).prop_1);
@@ -11508,15 +11607,29 @@ fn bw_phase1_plan_rows(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState) -
                     }
                 }
                 let pm_flg = actions[fwd_ac + 2];
-                let fs = x86_try_vec_load_fuse(pre_code, tape, probes, PackedMemHoistArgs::{
+                let pm_pi = actions[fwd_ac + 1];
+                let pm_elided = (pm_flg & U32_SIGN_BIT) != 0u32;
+                let fs = x86_try_vec_load_fuse(pre_code, tape, probes, pre_stubs, PackedMemHoistArgs::{
                     row: fwd_row;
                     prior: pm_prior;
-                    pi: actions[fwd_ac + 1];
-                    bounds_elided: (pm_flg & U32_SIGN_BIT) != 0
+                    pi: pm_pi;
+                    bounds_elided: pm_elided
                 });
                 if fs != 0 {
+                    if check_clobbers {
+                        let pm_ro = (probes[pm_pi + 2] & PROBE_RO_MASK) != 0u32;
+                        let pm_spilled = x86_home_reg(pre_code, probes[pm_pi + 3]) >= X86_REG_NONE;
+                        var pm_clob = 0u32;
+                        if !pm_elided || !pm_ro {
+                            pm_clob = (1u32 << X86_REG_RAX) | (1u32 << X86_REG_RCX) | (1u32 << X86_REG_RDX);
+                            if !pm_ro && pm_spilled { pm_clob = pm_clob | (1u32 << X86_REG_RDI); }
+                        } else if pm_spilled {
+                            pm_clob = 1u32 << X86_REG_RCX;
+                        }
+                        if pm_clob != 0u32 { x86_clobber_record_mask(pstate.clobber_events, fwd_row, fs, pm_clob); }
+                    }
                     let cid = native_bw_push_pre_meta(pre_meta, u32_pair(b0_pm, pre_code[0]),
-                        u32_pair(pre_fix.length, pre_fix.length), u32_pair(pre_stubs.length, pre_stubs.length),
+                        u32_pair(pre_fix.length, pre_fix.length), u32_pair(s0_pm, pre_stubs.length),
                         u32_pair(pre_guards.length, pre_guards.length));
                     bw_rows[rb + BW_F_PLAN] = BW_PLAN_PRE_CHUNK;
                     bw_rows[rb + BW_F_AUX] = cid;

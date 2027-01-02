@@ -517,6 +517,8 @@ TRAP_ZIG_CASES = [
     ("r3g2_vec_mul_ovf_trap", "pub fn main() void { const a = @Vector(4, u8){ 1, 20, 3, 4 }; const b = @Vector(4, u8){ 1, 20, 1, 1 }; const c = a * b; _ = c; }"),
     ("r3g2_vec_u128_intcast_oob_trap", "pub fn main() void { var a = @Vector(4, u128){ 1, 2, 3, 4 }; a[2] = @as(u128, 1) << 40; const b: @Vector(4, u32) = @intCast(a); _ = b; }"),
     ("r3g2_vec_f64_u128_neg_trap", "pub fn main() void { var a = @Vector(4, f64){ 1.0, 2.0, -1.0, 4.0 }; const b: @Vector(4, u128) = @intFromFloat(a); _ = b; }"),
+    ("wide_vec8_dyn_oob_trap", "noinline fn readAt(i: usize) usize { var w: @Vector(8, usize) = .{ 1, 2, 3, 4, 5, 6, 7, 8 }; return w[i]; } pub fn main() void { _ = readAt(8); }"),
+    ("wide_vec8_ptr_dyn_oob_trap", "noinline fn readPtr(p: *@Vector(8, usize), i: usize) usize { return p[i]; } pub fn main() void { var w: @Vector(8, usize) = .{ 1, 2, 3, 4, 5, 6, 7, 8 }; _ = readPtr(&w, 8); }"),
 ]
 
 
