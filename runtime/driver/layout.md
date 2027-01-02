@@ -36,7 +36,8 @@ and mutation of this record belong to the compiler host.
 | 400, 404 | U32 current machine function start and end-address patch position |
 | 408, 416, 424 | Temporary open-addressed module-name hash table address, extent, and count (16-byte slots `{name_ptr, name_len, module_id}`, released after option parsing) |
 | 428 | U32 resolved `max_recursion_depth` cap (`1..65536`, default `256`) |
-| 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and diagnostic detail slots 8..9 (`STATE_DIAG_DETAIL_2`) |
+| 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and diagnostic detail slots 8..9 (`STATE_DIAG_DETAIL_2`, `448..455`) |
+| 456 | U64 pointer to lazily allocated 512 KiB extra source-window LRU cache (`STATE_WINDOW_CACHE`; 16 KiB header holding 14 16-byte descriptors in page 0 followed by 14 32 KiB buffers, `0` when unused, `U64::MAX` after allocation failure) |
 | 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 576 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
 | 496..511 | U32[4] diagnostic detail slots 4..7 (`dh_compile_error_detail`; slots 8..9 reuse `448..455` on fatal error exit) |
 | 512, 516, 520 | U32 first-class compiler flag bits (`--verify-clobber`, `--warn-spills`, `--no-lifetime-window`, `--align-loops`, `--no-simd`, `--rvv`, `--no-zba`, `--no-zbb`), `--profile` enum (`0..4`), and `--per-hart` enum (`0..8`) |
@@ -58,7 +59,17 @@ Each window descriptor stores its start and byte count as U32 at offsets 0
 and 4, and the U64 backing address at offset 8. The workspace begins with
 two 32 KiB source windows and then a 64 KiB artifact staging area. A window
 used by a small non-first source reads at most 4 KiB. Current and previous
-window positions are retained across files.
+window positions are retained across files. On the first non-sequential miss
+when the non-recent primary window is populated (`old.len != 0`) and
+`STATE_WORKSPACE` is set, `source_window_miss` lazily allocates
+`STATE_WINDOW_CACHE` (512 KiB, 64 KiB-multiple size) for 14 extra 32 KiB windows (16
+total; 452 KiB max faulted on 4 KiB-page hosts, 464 KiB aligned on 16 KiB-page
+hosts, 512 KiB on 64 KiB-page, Windows, and Wasm hosts). Hits and evictions swap
+16-byte descriptors with the non-recent primary slot only, keeping
+`STATE_WINDOW_0`, `STATE_WINDOW_1`, and `STATE_RECENT_WINDOW` (`0` or `1`) at
+their fixed offsets. Allocation failure records `U64::MAX` so it is not retried,
+and `release_extra_windows` restores primary backing pointers to `workspace`
+before freeing the cache.
 
 A feature node occupies 128 bytes. It stores its U32 key count at 0 and four
 U32 child indexes at offsets 4 through 16. Its three keys begin at 32 and

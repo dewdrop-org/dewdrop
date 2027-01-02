@@ -1,7 +1,22 @@
 const DRIVER_WINDOW_BYTES: U32 = 32768
+const DRIVER_EXTRA_WINDOWS: U32 = 14
+const DRIVER_WINDOW_CACHE_HDR: U64 = 16384
+const DRIVER_WINDOW_CACHE_BYTES: U64 = 524288
+const DRIVER_WINDOW_CACHE_FAILED: U64 = 18446744073709551615
 const DRIVER_FNV64_OFFSET_BASIS: U64 = 14695981039346656037
 const DRIVER_FNV64_PRIME: U64 = 1099511628211
 const DRIVER_SCAN_TOKEN_SLOW: U64 = 0xFFFF_FFFF
+
+proof "extra source window LRU cache fits 64 KiB-multiple scratch and state slot" {
+    prove DRIVER_EXTRA_WINDOWS == 14u32
+    prove u32_pair(DRIVER_EXTRA_WINDOWS, 0u32) * 16u64 <= DRIVER_WINDOW_CACHE_HDR
+    prove (DRIVER_WINDOW_CACHE_HDR & 16383u64) == 0u64
+    prove (1u64 << 15) == u32_pair(DRIVER_WINDOW_BYTES, 0u32)
+    prove DRIVER_WINDOW_CACHE_HDR + u32_pair(DRIVER_EXTRA_WINDOWS, 0u32) * u32_pair(DRIVER_WINDOW_BYTES, 0u32) <= DRIVER_WINDOW_CACHE_BYTES
+    prove (DRIVER_WINDOW_CACHE_BYTES & 65535u64) == 0u64
+    prove STATE_DIAG_DETAIL_2 + 8u64 == STATE_WINDOW_CACHE
+    prove STATE_WINDOW_CACHE + 8u64 == STATE_TP_BUF
+}
 
 fn source_failure(message: U32) -> Unit {
     let wide = u32_pair(message, 0);
@@ -73,6 +88,131 @@ fn refill_window(window: Address, position: U32, state: Address) -> Unit {
     raw_store32(window + 4, limit);
 }
 
+local fn init_extra_windows(state: Address) -> Address {
+    let cache = checked_take_scratch(DRIVER_WINDOW_CACHE_BYTES);
+    if cache == 0u64 || cache == DRIVER_WINDOW_CACHE_FAILED {
+        raw_store64(state + STATE_WINDOW_CACHE, DRIVER_WINDOW_CACHE_FAILED);
+        return 0u64;
+    }
+    prove cache >= 1u64;
+    var i = 0u32;
+    while i < DRIVER_EXTRA_WINDOWS {
+        invariant i <= DRIVER_EXTRA_WINDOWS
+        decreases DRIVER_EXTRA_WINDOWS - i
+        let slot = cache + (u32_pair(i, 0) << 4);
+        raw_store32(slot, 0u32);
+        raw_store32(slot + 4, 0u32);
+        raw_store64(slot + 8, cache + DRIVER_WINDOW_CACHE_HDR + (u32_pair(i, 0) << 15));
+        i = i + 1u32;
+    }
+    raw_store64(state + STATE_WINDOW_CACHE, cache);
+    cache
+}
+
+fn invalidate_extra_windows(state: Address) -> Unit {
+    let cache = raw_load64(state + STATE_WINDOW_CACHE);
+    if cache == 0u64 || cache == DRIVER_WINDOW_CACHE_FAILED { return; }
+    prove cache >= 1u64;
+    var i = 0u32;
+    while i < DRIVER_EXTRA_WINDOWS {
+        invariant i <= DRIVER_EXTRA_WINDOWS
+        decreases DRIVER_EXTRA_WINDOWS - i
+        raw_store32(cache + (u32_pair(i, 0) << 4) + 4, 0u32);
+        i = i + 1u32;
+    }
+}
+
+fn release_extra_windows(state: Address) -> Unit {
+    let cache = raw_load64(state + STATE_WINDOW_CACHE);
+    if cache == 0u64 { return; }
+    raw_store64(state + STATE_WINDOW_CACHE, 0u64);
+    if cache == DRIVER_WINDOW_CACHE_FAILED { return; }
+    prove cache >= 1u64;
+    let workspace = raw_load64(state + STATE_WORKSPACE);
+    raw_store32(state + STATE_WINDOW_0 + 4, 0u32);
+    raw_store32(state + STATE_WINDOW_1 + 4, 0u32);
+    raw_store64(state + STATE_WINDOW_0 + 8, workspace);
+    raw_store64(state + STATE_WINDOW_1 + 8, if workspace != 0u64 { workspace + u32_pair(DRIVER_WINDOW_BYTES, 0) } else { 0u64 });
+    checked_release_scratch(cache, DRIVER_WINDOW_CACHE_BYTES, 0);
+}
+
+local fn shift_extra_windows(cache: Address, count: U32) -> Unit {
+    var j = count;
+    while j > 0u32 {
+        invariant j <= count
+        decreases j
+        let src = cache + (u32_pair(j - 1u32, 0) << 4);
+        let dst = cache + (u32_pair(j, 0) << 4);
+        raw_store64(dst, raw_load64(src));
+        raw_store64(dst + 8, raw_load64(src + 8));
+        j = j - 1u32;
+    }
+}
+
+// Zero-copy descriptor-swap LRU behind STATE_WINDOW_0/1 (16 x 32 KiB total).
+// Only `old` (never `current`) is swapped, keeping the 16 backing pointers a
+// permutation and keeping STATE_RECENT_WINDOW in {0, 1} for asm fast paths and
+// source_spans_equal.
+local fn source_window_miss(old: Address, position: U32, state: Address, sequential: Bool) -> Unit {
+    let old_len = raw_load32(old + 4);
+    let existing = raw_load64(state + STATE_WINDOW_CACHE);
+    let cache = if existing == DRIVER_WINDOW_CACHE_FAILED {
+        0u64
+    } else if existing != 0u64 {
+        existing
+    } else if !sequential && old_len != 0u32 && raw_load64(state + STATE_WORKSPACE) != 0u64 {
+        init_extra_windows(state)
+    } else {
+        0u64
+    };
+    if cache == 0u64 {
+        refill_window(old, position, state);
+        return;
+    }
+    prove cache >= 1u64;
+    var i = 0u32;
+    var empty = DRIVER_EXTRA_WINDOWS;
+    while i < DRIVER_EXTRA_WINDOWS {
+        invariant i <= DRIVER_EXTRA_WINDOWS && empty <= DRIVER_EXTRA_WINDOWS
+        decreases DRIVER_EXTRA_WINDOWS - i
+        let slot = cache + (u32_pair(i, 0) << 4);
+        let slen = raw_load32(slot + 4);
+        if slen == 0u32 {
+            if empty == DRIVER_EXTRA_WINDOWS { empty = i; }
+        } else if position - raw_load32(slot) < slen {
+            let hit_meta = raw_load64(slot);
+            let hit_ptr = raw_load64(slot + 8);
+            let old_meta = raw_load64(old);
+            let old_ptr = raw_load64(old + 8);
+            if old_len != 0u32 {
+                shift_extra_windows(cache, i);
+                raw_store64(cache, old_meta);
+                raw_store64(cache + 8, old_ptr);
+            } else {
+                raw_store64(slot, old_meta);
+                raw_store64(slot + 8, old_ptr);
+            }
+            raw_store64(old, hit_meta);
+            raw_store64(old + 8, hit_ptr);
+            return;
+        }
+        i = i + 1u32;
+    }
+    if old_len != 0u32 {
+        let victim_idx = if empty < DRIVER_EXTRA_WINDOWS { empty } else { DRIVER_EXTRA_WINDOWS - 1u32 };
+        let victim = cache + (u32_pair(victim_idx, 0) << 4);
+        let victim_ptr = raw_load64(victim + 8);
+        let old_meta = raw_load64(old);
+        let old_ptr = raw_load64(old + 8);
+        shift_extra_windows(cache, victim_idx);
+        raw_store64(cache, old_meta);
+        raw_store64(cache + 8, old_ptr);
+        raw_store32(old + 4, 0u32);
+        raw_store64(old + 8, victim_ptr);
+    }
+    refill_window(old, position, state);
+}
+
 fn source_window(position: U32) -> Address {
     let state = compiler_state();
     let recent = raw_load32(state + STATE_RECENT_WINDOW);
@@ -82,7 +222,10 @@ fn source_window(position: U32) -> Address {
     if cur_off < cur_len { prove cur_off < cur_len; return current; }
     let previous = recent ^ 1;
     let old = state + STATE_WINDOW_0 + (u32_pair(previous, 0) << 4);
-    if position - raw_load32(old) >= raw_load32(old + 4) { refill_window(old, position, state); }
+    if position - raw_load32(old) >= raw_load32(old + 4) {
+        let sequential = cur_len != 0u32 && cur_off == cur_len;
+        source_window_miss(old, position, state, sequential);
+    }
     raw_store32(state + STATE_RECENT_WINDOW, previous);
     old
 }
