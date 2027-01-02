@@ -1308,6 +1308,10 @@ local fn pchk_tighten_u64_cmp(op: U32, is_s: Bool, c: U64, lh: Words) -> Bool {
 // Kernel-verified `K_CORE` `PF_BRANCH_REFINE` against `(&tape.items[br_row]).kind.raw()` (`OP_BRANCH`).
 // `a2` encodes `br_row | (br_truth << 31)`; `a1` is `U32_MAX` or a defined premise fact ID.
 // Output fact MUST be strictly scoped (`flags == PFACT_SCOPE_ROW`) to `tgt_blk` (`pred_cnt == 1`, `br_row < tgt_blk`).
+// Invariant (relied on by `br_pseudo_cache` in `pchk_replay_core`): every accepted `dt` and `daux`
+// across Cases 1-5 lies in the `pchk_ssa_link_mask` transitive closure of `(&tape.items[br_row]).prop_1`
+// (including `pchk_arr_len_owner` via `OP_RUNTIME_CALL` mask 4 -> `OP_ARG_LINK` mask 6); any future
+// case sourcing `dt`/`daux` outside `br_row.prop_1` must update or invalidate `br_pseudo_cache`.
 local fn pchk_valid_branch_refine(
     fact_table: Words,
     tape: &InstructionTape,
@@ -6869,10 +6873,67 @@ local fn pchk_op_reads_mem(op: U32) -> Bool {
 }
 
 #locality("cold")
-local fn pchk_wl_push_row(tape: &InstructionTape, wl: Words, child: U32, allow_zero: Bool) -> Bool {
+local fn pchk_wl_ensure_vis(tape: &InstructionTape, wl: Words, vis: Words) -> Bool {
+    if vis.length != 0u32 { return true; }
+    let tlen = tape.len();
+    let words = (tlen >> 5u32) + 1u32;
+    pchk_push_zeros(vis, words);
+    let n = wl.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let r = wl[i];
+        let w = r >> 5u32;
+        if w >= vis.length { return false; }
+        vis[w] = vis[w] | (1u32 << (r & 31u32));
+        i = i + 1u32;
+    }
+    true
+}
+
+#locality("cold")
+local fn pchk_wl_vis_has(wl: Words, vis: Words, row: U32) -> Bool {
+    if vis.length != 0u32 {
+        let w = row >> 5u32;
+        if w >= vis.length { return false; }
+        return (vis[w] & (1u32 << (row & 31u32))) != 0u32;
+    }
+    let n = wl.length;
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        if wl[i] == row { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+#locality("cold")
+local fn pchk_wl_push_row(
+    tape: &InstructionTape,
+    wl: Words,
+    vis: Words,
+    child: U32,
+    allow_zero: Bool
+) -> Bool {
     if child == 0u32 { return allow_zero; }
     if !pchk_row_valid(tape, child) { return false; }
     let n = wl.length;
+    if vis.length == 0u32 && n >= 16u32 {
+        if !pchk_wl_ensure_vis(tape, wl, vis) { return false; }
+    }
+    if vis.length != 0u32 {
+        let w = child >> 5u32;
+        let bit = 1u32 << (child & 31u32);
+        if w >= vis.length { return false; }
+        if (vis[w] & bit) != 0u32 { return true; }
+        if n >= PCHK_OCCURS_CAP { return false; }
+        vis[w] = vis[w] | bit;
+        wl.push(child);
+        return true;
+    }
     var i = 0u32;
     while i < n {
         invariant i <= n
@@ -6886,20 +6947,20 @@ local fn pchk_wl_push_row(tape: &InstructionTape, wl: Words, child: U32, allow_z
 }
 
 #locality("cold")
-local fn pchk_wl_push_call(tape: &InstructionTape, wl: Words, row: U32) -> Bool {
+local fn pchk_wl_push_call(tape: &InstructionTape, wl: Words, vis: Words, row: U32) -> Bool {
     if !pchk_row_valid(tape, row) { return false; }
     prove row >= TAPE_FIRST_NODE
-    if !pchk_wl_push_row(tape, wl, (&tape.items[row]).prop_2, true) { return false; }
+    if !pchk_wl_push_row(tape, wl, vis, (&tape.items[row]).prop_2, true) { return false; }
     let p5 = (&tape.items[row]).prop_5;
     let cty = (&tape.items[row]).item_type.raw();
     if p5 >= U32_SIGN_BIT && p5 < HOME_CALL_XMM_TAG && (cty < TY_VEC_FIRST || cty > TY_VEC_LAST) {
-        return pchk_wl_push_row(tape, wl, p5 & U32_LOW31_MASK, false);
+        return pchk_wl_push_row(tape, wl, vis, p5 & U32_LOW31_MASK, false);
     }
     true
 }
 
 #locality("cold")
-local fn pchk_wl_seed_ctrl(tape: &InstructionTape, wl: Words) -> Bool {
+local fn pchk_wl_seed_ctrl(tape: &InstructionTape, wl: Words, vis: Words) -> Bool {
     let tlen = tape.len();
     if tlen <= TAPE_FIRST_NODE { return true; }
     var r = TAPE_FIRST_NODE;
@@ -6908,7 +6969,7 @@ local fn pchk_wl_seed_ctrl(tape: &InstructionTape, wl: Words) -> Bool {
         decreases tlen - r
         let cop = (&tape.items[r]).kind.raw();
         if cop == OP_BRANCH || cop == OP_MATCH_TABLE {
-            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_1, false) { return false; }
+            if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_1, false) { return false; }
         }
         r = r + 1u32;
     }
@@ -6916,7 +6977,7 @@ local fn pchk_wl_seed_ctrl(tape: &InstructionTape, wl: Words) -> Bool {
 }
 
 #locality("cold")
-local fn pchk_wl_seed_ret(tape: &InstructionTape, wl: Words) -> Bool {
+local fn pchk_wl_seed_ret(tape: &InstructionTape, wl: Words, vis: Words) -> Bool {
     let tlen = tape.len();
     if tlen <= TAPE_FIRST_NODE { return true; }
     var r = TAPE_FIRST_NODE;
@@ -6926,9 +6987,9 @@ local fn pchk_wl_seed_ret(tape: &InstructionTape, wl: Words) -> Bool {
         if (&tape.items[r]).kind.raw() == OP_RETURN {
             let rv = (&tape.items[r]).prop_1;
             if rv != 0u32 && rv != TAPE_UNIT_NODE {
-                if !pchk_wl_push_row(tape, wl, rv, false) { return false; }
+                if !pchk_wl_push_row(tape, wl, vis, rv, false) { return false; }
             }
-            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, true) { return false; }
+            if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_2, true) { return false; }
         }
         r = r + 1u32;
     }
@@ -6936,7 +6997,7 @@ local fn pchk_wl_seed_ret(tape: &InstructionTape, wl: Words) -> Bool {
 }
 
 #locality("cold")
-local fn pchk_wl_seed_mem(tape: &InstructionTape, wl: Words) -> Bool {
+local fn pchk_wl_seed_mem(tape: &InstructionTape, wl: Words, vis: Words, seed_ctrl: Bool) -> Bool {
     let tlen = tape.len();
     if tlen <= TAPE_FIRST_NODE { return true; }
     var r = TAPE_FIRST_NODE;
@@ -6944,27 +7005,33 @@ local fn pchk_wl_seed_mem(tape: &InstructionTape, wl: Words) -> Bool {
         invariant r <= tlen
         decreases tlen - r
         let mop = (&tape.items[r]).kind.raw();
-        if mop == OP_MEM_STORE || mop == OP_OBJECT_STORE ||
+        if mop == OP_CONST || mop == OP_BLOCK || mop == OP_MEM_LOAD || mop == OP_ADDR_STATIC {
+            r = r + 1u32;
+            continue;
+        }
+        if seed_ctrl && (mop == OP_BRANCH || mop == OP_MATCH_TABLE) {
+            if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_1, false) { return false; }
+        } else if mop == OP_MEM_STORE || mop == OP_OBJECT_STORE ||
             mop == OP_OBJECT_REPLACE || mop == OP_OBJECT_REGION || mop == OP_FAT_PTR_MAKE {
-            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_1, false) ||
-                !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, false) {
+            if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_1, false) ||
+                !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_2, false) {
                 return false;
             }
         } else if mop == OP_CALL {
-            if !pchk_wl_push_call(tape, wl, r) { return false; }
+            if !pchk_wl_push_call(tape, wl, vis, r) { return false; }
         } else if (mop >= OP_PACKED_STORE_F64X4 && mop <= OP_PACKED_STORE_U64X4) ||
             (mop >= OP_PACKED_STORE_U8 && mop <= OP_PACKED_STORE_U64) ||
             (mop >= OP_PACKED_128_STORE_FIRST && mop <= OP_PACKED_128_LAST) {
-            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, false) { return false; }
+            if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_2, false) { return false; }
         } else if mop == OP_MEM_FENCE {
             if (&tape.items[r]).prop_2 != 0u32 { return false; }
         } else if native_mut_effect_op(mop) {
             let opt = mop == OP_CPU_PRIV || mop == OP_HOST_STACK_OP;
-            if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, opt) { return false; }
+            if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_2, opt) { return false; }
         } else if mop == OP_RUNTIME_CALL {
             let mact = array_action((&tape.items[r]).prop_1);
             if mact != 1u32 && mact != 2u32 {
-                if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_2, true) { return false; }
+                if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_2, true) { return false; }
             }
         }
         r = r + 1u32;
@@ -6973,7 +7040,7 @@ local fn pchk_wl_seed_mem(tape: &InstructionTape, wl: Words) -> Bool {
 }
 
 #locality("cold")
-local fn pchk_wl_push_phi(tape: &InstructionTape, wl: Words, cur: U32) -> Bool {
+local fn pchk_wl_push_phi(tape: &InstructionTape, wl: Words, vis: Words, cur: U32) -> Bool {
     let owner = (&tape.items[cur]).prop_2;
     if !pchk_row_valid(tape, owner) || (&tape.items[owner]).kind.raw() != OP_BLOCK {
         return false;
@@ -6986,7 +7053,7 @@ local fn pchk_wl_push_phi(tape: &InstructionTape, wl: Words, cur: U32) -> Bool {
             invariant r <= tlen
             decreases tlen - r
             if (&tape.items[r]).kind.raw() == OP_EDGE_MOVE && (&tape.items[r]).prop_6 == cur {
-                if !pchk_wl_push_row(tape, wl, (&tape.items[r]).prop_1, false) { return false; }
+                if !pchk_wl_push_row(tape, wl, vis, (&tape.items[r]).prop_1, false) { return false; }
                 in_cnt = in_cnt + 1u32;
             }
             r = r + 1u32;
@@ -7001,17 +7068,153 @@ local fn pchk_wl_push_phi(tape: &InstructionTape, wl: Words, cur: U32) -> Bool {
             (&tape.items[mv]).prop_6 != cur {
             return false;
         }
-        if !pchk_wl_push_row(tape, wl, (&tape.items[mv]).prop_1, false) { return false; }
+        if !pchk_wl_push_row(tape, wl, vis, (&tape.items[mv]).prop_1, false) { return false; }
         mv = (&tape.items[mv]).prop_5;
         ms = ms + 1u32;
     }
     mv == 0u32 && in_cnt != 0u32
 }
 
-// Conservative, bounded, non-recursive occurs-check over `tape`.
-// Returns true if `root_row` (plus any `PCHK_OCCURS_*` seeded roots) may transitively depend on
-// an `OP_PARAM`/`OP_PARAM_U8` ordinal in inclusive `ord_range` or equal to `extra_ord` (unless
+// Fast leaf check for `flags == 0u32` roots:
+// returns 0u32 (clean leaf), 1u32 (valid non-leaf requiring a walk), or 2u32 (invalid / matches ord).
+#locality("cold")
+local fn pchk_row_leaf_check(
+    tape: &InstructionTape,
+    root_row: U32,
+    ord_range: U64,
+    extra_ord: U32
+) -> U32 {
+    returns(r => r <= 2u32)
+    if !pchk_row_valid(tape, root_row) { return 2u32; }
+    let op0 = (&tape.items[root_row]).kind.raw();
+    if op0 == OP_PARAM || op0 == OP_PARAM_U8 {
+        return if pchk_ord_matches((&tape.items[root_row]).prop_1, ord_range, extra_ord) { 2u32 } else { 0u32 };
+    }
+    if !pchk_op_reads_mem(op0) && pchk_ssa_link_mask(op0) == 0u32 {
+        return if native_effect_arg_link_op(op0) && (&tape.items[root_row]).prop_2 != 0u32 { 2u32 } else { 0u32 };
+    }
+    1u32
+}
+
+// Conservative, bounded, non-recursive occurs-check worklist over `tape`.
+// Precondition: `wl` and `vis` must be empty on entry (fails closed with 2u32 otherwise).
+// Returns 0u32 if clean without memory seeding, 1u32 if clean with memory seeding, or 2u32 if
+// `root_row` (plus any `PCHK_OCCURS_*` seeded roots) may transitively depend on an
+// `OP_PARAM`/`OP_PARAM_U8` ordinal in inclusive `ord_range` or equal to `extra_ord` (unless
 // `U32_MAX`), or if any visited row is invalid, malformed, unknown, or exhausts the worklist cap.
+#locality("cold")
+local fn pchk_row_mentions_ord_walk(
+    tape: &InstructionTape,
+    root_flags: U64,
+    ord_range: U64,
+    extra_ord: U32,
+    wl: Words,
+    vis: Words
+) -> U32 {
+    returns(r => r <= 2u32)
+    if wl.length != 0u32 || vis.length != 0u32 { return 2u32; }
+    let root_row = u32_low(root_flags);
+    let flags = u32_high(root_flags);
+    if flags == 0u32 {
+        if !pchk_row_valid(tape, root_row) { return 2u32; }
+    } else if root_row != 0u32 && !pchk_row_valid(tape, root_row) {
+        return 2u32;
+    }
+    if root_row != 0u32 { wl.push(root_row); }
+    var checked_mem = false;
+    var checked_ctrl = false;
+    var phi_scans = 0u32;
+    if (flags & PCHK_OCCURS_MEM) != 0u32 {
+        checked_mem = true;
+        checked_ctrl = true;
+        if !pchk_wl_seed_mem(tape, wl, vis, true) { return 2u32; }
+    } else if (flags & PCHK_OCCURS_CTRL) != 0u32 {
+        checked_ctrl = true;
+        if !pchk_wl_seed_ctrl(tape, wl, vis) { return 2u32; }
+    }
+    if (flags & PCHK_OCCURS_RET) != 0u32 {
+        if !pchk_wl_seed_ret(tape, wl, vis) { return 2u32; }
+    }
+    var wi = 0u32;
+    while wi < wl.length && wi < PCHK_OCCURS_CAP {
+        invariant wi <= PCHK_OCCURS_CAP
+        decreases PCHK_OCCURS_CAP - wi
+        let cur = wl[wi];
+        wi = wi + 1u32;
+        if !pchk_row_valid(tape, cur) { return 2u32; }
+        let op = (&tape.items[cur]).kind.raw();
+        if op == OP_CONST {
+            continue;
+        }
+        if op == OP_ADDR_STATIC {
+            if (&tape.items[cur]).prop_2 != 0u32 { return 2u32; }
+            continue;
+        }
+        if op == OP_PARAM || op == OP_PARAM_U8 {
+            if pchk_ord_matches((&tape.items[cur]).prop_1, ord_range, extra_ord) { return 2u32; }
+            continue;
+        }
+        if op == OP_PHI {
+            if phi_scans >= PCHK_OCCURS_PHI_CAP || !pchk_wl_push_phi(tape, wl, vis, cur) {
+                return 2u32;
+            }
+            phi_scans = phi_scans + 1u32;
+            if !checked_ctrl {
+                checked_ctrl = true;
+                if !pchk_wl_seed_ctrl(tape, wl, vis) { return 2u32; }
+            }
+            continue;
+        }
+        let mask = pchk_ssa_link_mask(op);
+        if mask == 128u32 { return 2u32; }
+        if mask == 0u32 && native_effect_arg_link_op(op) && (&tape.items[cur]).prop_2 != 0u32 {
+            return 2u32;
+        }
+        if (op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS) &&
+            pchk_ord_matches((&tape.items[cur]).prop_4, ord_range, extra_ord) {
+            return 2u32;
+        }
+        if op == OP_CALL {
+            if !pchk_wl_push_call(tape, wl, vis, cur) { return 2u32; }
+        } else {
+            if (mask & 2u32) != 0u32 {
+                let p1 = (&tape.items[cur]).prop_1;
+                let p1_unit = (op == OP_RETURN || op == OP_ARG_LINK) && p1 == TAPE_UNIT_NODE;
+                let p1_opt = op == OP_RETURN || op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS;
+                if !p1_unit && !pchk_wl_push_row(tape, wl, vis, p1, p1_opt) { return 2u32; }
+            }
+            if (mask & 4u32) != 0u32 {
+                let p2_opt = op == OP_ARG_LINK || op == OP_RUNTIME_CALL || op == OP_RETURN ||
+                    op == OP_BOOL_PROOF || op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS ||
+                    op == OP_CPU_PRIV || op == OP_HOST_STACK_OP;
+                if !pchk_wl_push_row(tape, wl, vis, (&tape.items[cur]).prop_2, p2_opt) { return 2u32; }
+            }
+            if (mask & 8u32) != 0u32 {
+                if !pchk_wl_push_row(tape, wl, vis, (&tape.items[cur]).prop_3, op_is_fma(op)) {
+                    return 2u32;
+                }
+            }
+            if (mask & 64u32) != 0u32 {
+                let p6 = (&tape.items[cur]).prop_6;
+                let sc = if p6 != 0u32 { p6 } else { (&tape.items[cur]).prop_3 };
+                if !pchk_wl_push_row(tape, wl, vis, sc, false) { return 2u32; }
+            }
+            if op == OP_BOOL_PROOF && (&tape.items[cur]).prop_4 != 0u32 {
+                if !pchk_wl_push_row(tape, wl, vis, (&tape.items[cur]).prop_3, true) { return 2u32; }
+            }
+        }
+        if !checked_mem && pchk_op_reads_mem(op) {
+            let need_ctrl = !checked_ctrl;
+            checked_mem = true;
+            checked_ctrl = true;
+            if !pchk_wl_seed_mem(tape, wl, vis, need_ctrl) { return 2u32; }
+        }
+    }
+    if wi < wl.length { return 2u32; }
+    if checked_mem { 1u32 } else { 0u32 }
+}
+
+// Conservative, bounded, non-recursive occurs-check over `tape`.
 #locality("cold")
 local fn pchk_row_mentions_ord(
     tape: &InstructionTape,
@@ -7021,105 +7224,20 @@ local fn pchk_row_mentions_ord(
     flags: U32
 ) -> Bool {
     if flags == 0u32 {
-        if !pchk_row_valid(tape, root_row) { return true; }
-        let op0 = (&tape.items[root_row]).kind.raw();
-        if op0 == OP_PARAM || op0 == OP_PARAM_U8 {
-            return pchk_ord_matches((&tape.items[root_row]).prop_1, ord_range, extra_ord);
-        }
-        if !pchk_op_reads_mem(op0) && pchk_ssa_link_mask(op0) == 0u32 {
-            return native_effect_arg_link_op(op0) && (&tape.items[root_row]).prop_2 != 0u32;
-        }
+        let ls = pchk_row_leaf_check(tape, root_row, ord_range, extra_ord);
+        if ls == 0u32 { return false; }
+        if ls >= 2u32 { return true; }
     } else if root_row != 0u32 && !pchk_row_valid(tape, root_row) {
         return true;
     }
+    let rf = u32_pair(root_row, flags);
+    prove u32_low(rf) == root_row
     scratch {
         let wl: Array<U32> = [];
-        if root_row != 0u32 { wl.push(root_row); }
-        var checked_mem = false;
-        var checked_ctrl = false;
-        var phi_scans = 0u32;
-        if (flags & PCHK_OCCURS_MEM) != 0u32 {
-            checked_mem = true;
-            if !pchk_wl_seed_mem(tape, &wl) { return true; }
+        let vis: Array<U32> = [];
+        if pchk_row_mentions_ord_walk(tape, rf, ord_range, extra_ord, &wl, &vis) >= 2u32 {
+            return true;
         }
-        if (flags & (PCHK_OCCURS_MEM | PCHK_OCCURS_CTRL)) != 0u32 {
-            checked_ctrl = true;
-            if !pchk_wl_seed_ctrl(tape, &wl) { return true; }
-        }
-        if (flags & PCHK_OCCURS_RET) != 0u32 {
-            if !pchk_wl_seed_ret(tape, &wl) { return true; }
-        }
-        var wi = 0u32;
-        while wi < wl.length && wi < PCHK_OCCURS_CAP {
-            invariant wi <= PCHK_OCCURS_CAP
-            decreases PCHK_OCCURS_CAP - wi
-            let cur = wl[wi];
-            wi = wi + 1u32;
-            if !pchk_row_valid(tape, cur) { return true; }
-            let op = (&tape.items[cur]).kind.raw();
-            if op == OP_PARAM || op == OP_PARAM_U8 {
-                if pchk_ord_matches((&tape.items[cur]).prop_1, ord_range, extra_ord) { return true; }
-                continue;
-            }
-            if op == OP_PHI {
-                if phi_scans >= PCHK_OCCURS_PHI_CAP || !pchk_wl_push_phi(tape, &wl, cur) {
-                    return true;
-                }
-                phi_scans = phi_scans + 1u32;
-                if !checked_ctrl {
-                    checked_ctrl = true;
-                    if !pchk_wl_seed_ctrl(tape, &wl) { return true; }
-                }
-                continue;
-            }
-            let mask = pchk_ssa_link_mask(op);
-            if mask == 128u32 { return true; }
-            if mask == 0u32 && native_effect_arg_link_op(op) && (&tape.items[cur]).prop_2 != 0u32 {
-                return true;
-            }
-            if (op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS) &&
-                pchk_ord_matches((&tape.items[cur]).prop_4, ord_range, extra_ord) {
-                return true;
-            }
-            if op == OP_CALL {
-                if !pchk_wl_push_call(tape, &wl, cur) { return true; }
-            } else {
-                if (mask & 2u32) != 0u32 {
-                    let p1 = (&tape.items[cur]).prop_1;
-                    let p1_unit = (op == OP_RETURN || op == OP_ARG_LINK) && p1 == TAPE_UNIT_NODE;
-                    let p1_opt = op == OP_RETURN || op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS;
-                    if !p1_unit && !pchk_wl_push_row(tape, &wl, p1, p1_opt) { return true; }
-                }
-                if (mask & 4u32) != 0u32 {
-                    let p2_opt = op == OP_ARG_LINK || op == OP_RUNTIME_CALL || op == OP_RETURN ||
-                        op == OP_BOOL_PROOF || op == OP_PROOF_FORALL || op == OP_PROOF_EXISTS ||
-                        op == OP_CPU_PRIV || op == OP_HOST_STACK_OP;
-                    if !pchk_wl_push_row(tape, &wl, (&tape.items[cur]).prop_2, p2_opt) { return true; }
-                }
-                if (mask & 8u32) != 0u32 {
-                    if !pchk_wl_push_row(tape, &wl, (&tape.items[cur]).prop_3, op_is_fma(op)) {
-                        return true;
-                    }
-                }
-                if (mask & 64u32) != 0u32 {
-                    let p6 = (&tape.items[cur]).prop_6;
-                    let sc = if p6 != 0u32 { p6 } else { (&tape.items[cur]).prop_3 };
-                    if !pchk_wl_push_row(tape, &wl, sc, false) { return true; }
-                }
-                if op == OP_BOOL_PROOF && (&tape.items[cur]).prop_4 != 0u32 {
-                    if !pchk_wl_push_row(tape, &wl, (&tape.items[cur]).prop_3, true) { return true; }
-                }
-            }
-            if !checked_mem && pchk_op_reads_mem(op) {
-                checked_mem = true;
-                if !pchk_wl_seed_mem(tape, &wl) { return true; }
-                if !checked_ctrl {
-                    checked_ctrl = true;
-                    if !pchk_wl_seed_ctrl(tape, &wl) { return true; }
-                }
-            }
-        }
-        if wi < wl.length { return true; }
     }
     false
 }
@@ -7135,13 +7253,34 @@ fn pchk_branch_mentions_pseudo(
     let pr = u32_pair(32u32, U32_MAX);
     prove u32_low(pr) == 32u32
     let tf = if dk == PFACT_ARR_MIN_LEN { PCHK_OCCURS_MEM } else { 0u32 };
-    if pchk_row_mentions_ord(tape, dt, pr, U32_MAX, tf) { return true; }
-    if dk == PFACT_REL_LT || dk == PFACT_REL_LE || dk == PFACT_REL_EQ || dk == PFACT_REL_NE {
-        if pchk_row_mentions_ord(tape, daux, pr, U32_MAX, 0u32) { return true; }
-    } else if dk == PFACT_IDX_LT_LEN {
-        if pchk_row_mentions_ord(tape, daux, pr, U32_MAX, PCHK_OCCURS_MEM) { return true; }
+    let need_daux = dk == PFACT_REL_LT || dk == PFACT_REL_LE ||
+        dk == PFACT_REL_EQ || dk == PFACT_REL_NE || dk == PFACT_IDX_LT_LEN;
+    let af = if dk == PFACT_IDX_LT_LEN { PCHK_OCCURS_MEM } else { 0u32 };
+    let cls = pchk_row_leaf_check(tape, cond, pr, U32_MAX);
+    if cls >= 2u32 { return true; }
+    if cls == 0u32 {
+        let dt_cov0 = tf == 0u32 && dt == cond;
+        if !dt_cov0 && pchk_row_mentions_ord(tape, dt, pr, U32_MAX, tf) { return true; }
+        if need_daux {
+            let da_cov0 = af == 0u32 && daux == cond;
+            if !da_cov0 && pchk_row_mentions_ord(tape, daux, pr, U32_MAX, af) { return true; }
+        }
+        return false;
     }
-    pchk_row_mentions_ord(tape, cond, pr, U32_MAX, 0u32)
+    scratch {
+        let wl: Array<U32> = [];
+        let vis: Array<U32> = [];
+        let cr = pchk_row_mentions_ord_walk(tape, u32_pair(cond, 0u32), pr, U32_MAX, &wl, &vis);
+        if cr >= 2u32 { return true; }
+        let c_mem = cr == 1u32;
+        let dt_cov = (tf == 0u32 || c_mem) && pchk_wl_vis_has(&wl, &vis, dt);
+        if !dt_cov && pchk_row_mentions_ord(tape, dt, pr, U32_MAX, tf) { return true; }
+        if need_daux {
+            let da_cov = (af == 0u32 || c_mem) && pchk_wl_vis_has(&wl, &vis, daux);
+            if !da_cov && pchk_row_mentions_ord(tape, daux, pr, U32_MAX, af) { return true; }
+        }
+    }
+    false
 }
 
 #locality("cold")
@@ -11220,6 +11359,10 @@ local fn pchk_replay_core(
     var sk_r_1 = 0u32;
     var sk_r_2 = 0u32;
     var sk_r_3 = 0u32;
+    // Per-tape cache for `PF_BRANCH_REFINE` pseudo-param checks (0=uninit, 1=all branches+mem clean, 2=fallback).
+    // Sound because `tape` is immutable across `pchk_replay_core` and every accepted `dt`/`daux` in
+    // `pchk_valid_branch_refine` (Cases 1-5) lies in the `pchk_ssa_link_mask` closure of `tape[br_row].prop_1`.
+    var br_pseudo_cache = 0u32;
 
     var s = 0u32;
     while s < n_steps {
@@ -11530,7 +11673,23 @@ local fn pchk_replay_core(
             if blk_cfg.length == 0u32 {
                 pchk_build_cfg_info(tape, &blk_cfg);
             }
-            if !pchk_valid_branch_refine(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst, has_pseudo_param) {
+            var need_br_pseudo = has_pseudo_param;
+            if need_br_pseudo {
+                if br_pseudo_cache == 0u32 {
+                    let br_clean = !pchk_row_mentions_ord(
+                        tape,
+                        0u32,
+                        u32_pair(32u32, U32_MAX),
+                        U32_MAX,
+                        PCHK_OCCURS_MEM
+                    );
+                    br_pseudo_cache = if br_clean { 1u32 } else { 2u32 };
+                }
+                if br_pseudo_cache == 1u32 {
+                    need_br_pseudo = false;
+                }
+            }
+            if !pchk_valid_branch_refine(fact_table, tape, &blk_cfg, u32_pair(a1, a2), dst, need_br_pseudo) {
                 out_err[0] = PCHK_ERR_BAD_BRANCH;
                 out_err[1] = s;
                 return false;
@@ -14021,6 +14180,42 @@ spec fn pchk_test_kcore_bool_or_phi_bridge_ok() -> Bool {
     let err2: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
     if proof_check_tape_bound(&pt, &ft, 1u32, &tape, &pside_and, &err2) { return false; }
     err2[0] == PCHK_ERR_BAD_OB
+}
+
+// Regression: `OP_ADDR_STATIC` with non-zero `prop_2` must fail closed in occurs-checks and `br_pseudo_cache`.
+spec fn pchk_test_occurs_addr_static_prop2_ok() -> Bool {
+    let t_bad = InstructionTape::new();
+    let _ = t_bad.push_item(u32_pair(OP_PARAM, 32u32), 0u64, 0u64, u32_pair(0u32, TY_U32));           // 2: p32
+    let _ = t_bad.push_item(u32_pair(OP_CONST, 1u32), 0u64, 0u64, u32_pair(0u32, TY_U32));            // 3: c1
+    let _ = t_bad.push_item(u32_pair(OP_ADDR_STATIC, 0u32), u32_pair(999999u32, 0u32), 0u64, u32_pair(0u32, TY_USIZE64)); // 4: bad prop_2
+    let _ = t_bad.push_item(u32_pair(OP_MEM_LOAD, 4u32), u32_pair(4u32, 0u32), 0u64, u32_pair(0u32, TY_U32)); // 5: ld
+    let _ = t_bad.push_item(u32_pair(OP_I32_LT_U, 5u32), u32_pair(3u32, 0u32), 0u64, u32_pair(0u32, TY_BOOL)); // 6: cmp
+    let _ = t_bad.push_item(u32_pair(OP_BRANCH, 6u32), u32_pair(8u32, 0u32), 0u64, u32_pair(9u32, 0u32)); // 7: br
+    let _ = t_bad.push_item(u32_pair(OP_BLOCK, 0u32), 0u64, 0u64, 0u64);                              // 8: yes
+    let _ = t_bad.push_item(u32_pair(OP_BLOCK, 0u32), 0u64, 0u64, 0u64);                              // 9: no
+    if !pchk_branch_mentions_pseudo(&t_bad, PFACT_REL_LT, 5u32, 3u32, 6u32) { return false; }
+    let ft: Array<U32> = [PFACT_REL_LT, 5u32, 3u32, 8u32, 0u32, PFACT_SCOPE_ROW];
+    let pt: Array<U32> = [PF_BRANCH_REFINE, 0u32, U32_MAX, 7u32 | U32_SIGN_BIT];
+    let err_bad: Array<U32> = [0u32, 0u32];
+    if proof_check_tape(&pt, &ft, 0u32, &t_bad, &err_bad) { return false; }
+    if err_bad[0] != PCHK_ERR_BAD_BRANCH { return false; }
+
+    let t_ok = InstructionTape::new();
+    let _ = t_ok.push_item(u32_pair(OP_PARAM, 32u32), 0u64, 0u64, u32_pair(0u32, TY_U32));
+    let _ = t_ok.push_item(u32_pair(OP_CONST, 1u32), 0u64, 0u64, u32_pair(0u32, TY_U32));
+    let _ = t_ok.push_item(u32_pair(OP_ADDR_STATIC, 0u32), 0u64, 0u64, u32_pair(0u32, TY_USIZE64));
+    let _ = t_ok.push_item(u32_pair(OP_MEM_LOAD, 4u32), u32_pair(4u32, 0u32), 0u64, u32_pair(0u32, TY_U32));
+    let _ = t_ok.push_item(u32_pair(OP_I32_LT_U, 5u32), u32_pair(3u32, 0u32), 0u64, u32_pair(0u32, TY_BOOL));
+    let _ = t_ok.push_item(u32_pair(OP_BRANCH, 6u32), u32_pair(8u32, 0u32), 0u64, u32_pair(9u32, 0u32));
+    let _ = t_ok.push_item(u32_pair(OP_BLOCK, 0u32), 0u64, 0u64, 0u64);
+    let _ = t_ok.push_item(u32_pair(OP_BLOCK, 0u32), 0u64, 0u64, 0u64);
+    if pchk_branch_mentions_pseudo(&t_ok, PFACT_REL_LT, 5u32, 3u32, 6u32) { return false; }
+    let err_ok: Array<U32> = [0u32, 0u32];
+    proof_check_tape(&pt, &ft, 0u32, &t_ok, &err_ok)
+}
+
+proof "t2_occurs_addr_static_prop2_sound" {
+    prove pchk_test_occurs_addr_static_prop2_ok()
 }
 
 proof "proof_check TCB kernel error codes and stride invariants" {
