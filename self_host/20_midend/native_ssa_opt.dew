@@ -16236,8 +16236,539 @@ local fn nso_emit_edge_move_it(out: &InstructionTape, is_orig: Words, edge_id: U
     (&out.items[phi_id]).prop_1 = new_mv;
 }
 
+// Peel up to 4 constant +/- displacements and integer rebrands/extends from an index node.
+local fn nso_punroll_peel_const_it(tape: &InstructionTape, id_in: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let n_nodes = tape.len();
+    var cur = nso_unalias_it(tape, id_in);
+    var steps = 0u32;
+    while steps < 4u32 && cur >= TAPE_FIRST_NODE && cur < n_nodes {
+        invariant steps <= 4u32
+        decreases 4u32 - steps
+        let op = (&tape.items[cur]).kind.raw();
+        if op == OP_REBRAND || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S {
+            cur = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            steps = steps + 1u32;
+            continue;
+        }
+        if op == OP_I32_ADD || op == OP_I64_ADD {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+                cur = l;
+                steps = steps + 1u32;
+                continue;
+            }
+            if l >= TAPE_FIRST_NODE && l < n_nodes && (&tape.items[l]).kind.raw() == OP_CONST {
+                cur = r;
+                steps = steps + 1u32;
+                continue;
+            }
+        } else if op == OP_I32_SUB || op == OP_I64_SUB {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+                cur = l;
+                steps = steps + 1u32;
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+// Parse a unit-stride affine index `base + iv_phi +/- const` (or `iv_phi +/- const`).
+// Returns `0` for bare `iv_phi +/- const`, the canonical invariant base node (`< hdr`)
+// with constant offsets peeled for `base + iv_phi +/- const`, or `U32_MAX` if not affine.
+local fn nso_punroll_affine_base_it(tape: &InstructionTape, idx_in: U32, iv_phi: U32, hdr: U32) -> U32 {
+    returns(r => r == 0u32 || r == U32_MAX || r < hdr)
+    let n_nodes = tape.len();
+    if iv_phi < TAPE_FIRST_NODE || iv_phi >= n_nodes || hdr < TAPE_FIRST_NODE || hdr >= n_nodes {
+        return U32_MAX;
+    }
+    let core = nso_punroll_peel_const_it(tape, idx_in);
+    if core == iv_phi { return 0u32; }
+    if core < TAPE_FIRST_NODE || core >= n_nodes { return U32_MAX; }
+    let op = (&tape.items[core]).kind.raw();
+    if op == OP_I32_ADD || op == OP_I64_ADD {
+        let l = nso_punroll_peel_const_it(tape, (&tape.items[core]).prop_1);
+        let r = nso_punroll_peel_const_it(tape, (&tape.items[core]).prop_2);
+        if l == iv_phi {
+            if r >= TAPE_FIRST_NODE && r < hdr {
+                if (&tape.items[r]).kind.raw() == OP_CONST { return 0u32; }
+                return r;
+            }
+        } else if r == iv_phi {
+            if l >= TAPE_FIRST_NODE && l < hdr {
+                if (&tape.items[l]).kind.raw() == OP_CONST { return 0u32; }
+                return l;
+            }
+        }
+    }
+    U32_MAX
+}
+
+// Peel up to 4 consistent-width constant +/- displacements matching `vp_peel_disp_it`
+// (`VPLAN_DISP_BIAS = 65536`, `VPLAN_MAX_DISP = 65535`, signed displacement in `[-65535, +65535]`).
+// Returns `u32_pair(core, biased_disp)` or `U64_MAX` on displacement overflow/underflow.
+local fn nso_punroll_peel_disp_it(tape: &InstructionTape, id_in: U32, cur_biased: U32) -> U64 {
+    returns(r => r == U64_MAX || u32_high(r) >= 1u32)
+    let n_nodes = tape.len();
+    var cur = nso_unalias_it(tape, id_in);
+    var biased = cur_biased;
+    if biased < 1u32 || biased > 131071u32 { return U64_MAX; }
+    var depth = 0u32;
+    var width_tag = 0u32;
+    while depth < 4u32 && cur >= TAPE_FIRST_NODE && cur < n_nodes {
+        invariant depth <= 4u32 && biased >= 1u32 && biased <= 131071u32
+        decreases 4u32 - depth
+        let op = (&tape.items[cur]).kind.raw();
+        let op_w = if op == OP_I32_ADD || op == OP_I32_SUB { 1u32 }
+            else if op == OP_I64_ADD || op == OP_I64_SUB { 2u32 }
+            else { 0u32 };
+        if op_w == 0u32 || (width_tag != 0u32 && op_w != width_tag) { break; }
+        if op == OP_I32_ADD || op == OP_I64_ADD {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+                let c = nso_const_bits_it(tape, r);
+                if c <= 65535u64 {
+                    let next = biased + u32_low(c);
+                    if next > 131071u32 { return U64_MAX; }
+                    width_tag = op_w;
+                    biased = next;
+                    cur = l;
+                    depth = depth + 1u32;
+                    continue;
+                }
+            } else if l >= TAPE_FIRST_NODE && l < n_nodes && (&tape.items[l]).kind.raw() == OP_CONST {
+                let c = nso_const_bits_it(tape, l);
+                if c <= 65535u64 {
+                    let next = biased + u32_low(c);
+                    if next > 131071u32 { return U64_MAX; }
+                    width_tag = op_w;
+                    biased = next;
+                    cur = r;
+                    depth = depth + 1u32;
+                    continue;
+                }
+            }
+        } else if op == OP_I32_SUB || op == OP_I64_SUB {
+            let l = nso_unalias_it(tape, (&tape.items[cur]).prop_1);
+            let r = nso_unalias_it(tape, (&tape.items[cur]).prop_2);
+            if r >= TAPE_FIRST_NODE && r < n_nodes && (&tape.items[r]).kind.raw() == OP_CONST {
+                let c = nso_const_bits_it(tape, r);
+                if c <= 65535u64 {
+                    let d = u32_low(c);
+                    if biased < d || biased - d < 1u32 { return U64_MAX; }
+                    width_tag = op_w;
+                    biased = biased - d;
+                    cur = l;
+                    depth = depth + 1u32;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    u32_pair(cur, biased)
+}
+
+local fn nso_punroll_unwrap_rebrand_it(tape: &InstructionTape, id_in: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let n_nodes = tape.len();
+    let r = nso_unalias_it(tape, id_in);
+    if r < TAPE_FIRST_NODE || r >= n_nodes { return r; }
+    if (&tape.items[r]).kind.raw() == OP_REBRAND {
+        let src = nso_unalias_it(tape, (&tape.items[r]).prop_1);
+        if src >= TAPE_FIRST_NODE && src < n_nodes {
+            let st = (&tape.items[src]).item_type.raw();
+            let rt = (&tape.items[r]).item_type.raw();
+            if (is_wide(st) || st == TY_F64) == (is_wide(rt) || rt == TY_F64) {
+                return src;
+            }
+        }
+    }
+    r
+}
+
+local fn nso_punroll_unwrap_i64_ext_it(tape: &InstructionTape, id_in: U32) -> U32 {
+    returns(r => r <= U32_MAX)
+    let n_nodes = tape.len();
+    let r = nso_unalias_it(tape, id_in);
+    if r >= TAPE_FIRST_NODE && r < n_nodes {
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S {
+            return nso_unalias_it(tape, (&tape.items[r]).prop_1);
+        }
+    }
+    r
+}
+
+// Validate an affine index for `VPK_PREFIX_SCAN` enforcing `vp_parse_affine_addr_it`'s
+// exact `[-65535, +65535]` displacement limit (so `out[i - 65536]` is not falsely deferred).
+local fn nso_punroll_prefix_affine_ok_it(tape: &InstructionTape, idx_in: U32, iv_phi: U32, hdr: U32) -> Bool {
+    returns(r => r || !r)
+    let n_nodes = tape.len();
+    if iv_phi < TAPE_FIRST_NODE || iv_phi >= n_nodes || hdr < TAPE_FIRST_NODE || hdr >= n_nodes {
+        return false;
+    }
+    let p0 = nso_punroll_peel_disp_it(tape, idx_in, 65536u32);
+    if p0 == U64_MAX { return false; }
+    let core = nso_punroll_unwrap_rebrand_it(tape, u32_low(p0));
+    let disp = u32_high(p0);
+    if core == iv_phi || nso_punroll_unwrap_i64_ext_it(tape, core) == iv_phi { return true; }
+    if core < TAPE_FIRST_NODE || core >= n_nodes { return false; }
+    let cop = (&tape.items[core]).kind.raw();
+    if cop == OP_I32_ADD || cop == OP_I64_ADD {
+        let l_raw = nso_punroll_unwrap_rebrand_it(tape, (&tape.items[core]).prop_1);
+        let r_raw = nso_punroll_unwrap_rebrand_it(tape, (&tape.items[core]).prop_2);
+        let l = if cop == OP_I64_ADD && l_raw != iv_phi { nso_punroll_unwrap_i64_ext_it(tape, l_raw) } else { l_raw };
+        let r = if cop == OP_I64_ADD && r_raw != iv_phi { nso_punroll_unwrap_i64_ext_it(tape, r_raw) } else { r_raw };
+        let r_inv = (r >= TAPE_FIRST_NODE && r < n_nodes && (r < hdr || (&tape.items[r]).kind.raw() == OP_CONST)) ||
+            (r_raw >= TAPE_FIRST_NODE && r_raw < n_nodes && (r_raw < hdr || (&tape.items[r_raw]).kind.raw() == OP_CONST));
+        let l_inv = (l >= TAPE_FIRST_NODE && l < n_nodes && (l < hdr || (&tape.items[l]).kind.raw() == OP_CONST)) ||
+            (l_raw >= TAPE_FIRST_NODE && l_raw < n_nodes && (l_raw < hdr || (&tape.items[l_raw]).kind.raw() == OP_CONST));
+        if l == iv_phi && r_inv { return true; }
+        if r == iv_phi && l_inv { return true; }
+        let pl = nso_punroll_peel_disp_it(tape, l, disp);
+        if pl != U64_MAX && u32_low(pl) == iv_phi && r_inv { return true; }
+        let pr = nso_punroll_peel_disp_it(tape, r, disp);
+        if pr != U64_MAX && u32_low(pr) == iv_phi && l_inv { return true; }
+    }
+    false
+}
+
+local fn nso_punroll_raw_ptr_inv_it(tape: &InstructionTape, id: U32, hdr: U32) -> Bool {
+    returns(r => r || !r)
+    let n_nodes = tape.len();
+    if id < TAPE_FIRST_NODE || id >= n_nodes { return false; }
+    if id < hdr { return true; }
+    let op = (&tape.items[id]).kind.raw();
+    op == OP_ADDR_STATIC || op == OP_CONST
+}
+
+local fn nso_punroll_is_2i_raw_it(tape: &InstructionTape, off_in: U32, iv_phi: U32) -> Bool {
+    returns(r => r || !r)
+    let n_nodes = tape.len();
+    let off = nso_unalias_it(tape, off_in);
+    if off < TAPE_FIRST_NODE || off >= n_nodes { return false; }
+    let op = (&tape.items[off]).kind.raw();
+    let l = nso_unalias_it(tape, (&tape.items[off]).prop_1);
+    let r = nso_unalias_it(tape, (&tape.items[off]).prop_2);
+    if op == OP_I64_SHL {
+        return l == iv_phi && r >= TAPE_FIRST_NODE && r < n_nodes &&
+            (&tape.items[r]).kind.raw() == OP_CONST && nso_const_bits_it(tape, r) == 1u64;
+    }
+    if op == OP_I64_MUL {
+        if l == iv_phi && r >= TAPE_FIRST_NODE && r < n_nodes &&
+            (&tape.items[r]).kind.raw() == OP_CONST && nso_const_bits_it(tape, r) == 2u64 {
+            return true;
+        }
+        return r == iv_phi && l >= TAPE_FIRST_NODE && l < n_nodes &&
+            (&tape.items[l]).kind.raw() == OP_CONST && nso_const_bits_it(tape, l) == 2u64;
+    }
+    false
+}
+
+// Check whether a single-block ascending 1-PHI raw-byte loop matches `vi_try_hex_u8_alpha_raw`
+// (`for (size_t i = 0; i < n; i++) { b = in[i]; enc[2*i] = alpha[b >> 4]; enc[2*i+1] = alpha[b & 15]; }`),
+// so non-vectorizable raw byte LUT loops (e.g. `dst[i] = tab[src[i]] ^ 7`) retain 4-way unrolling.
+local fn nso_punroll_is_hex_u8_alpha_it(tape: &InstructionTape, hdr_be: U64, body_iv: U64) -> Bool {
+    returns(r => r || !r)
+    let hdr = u32_low(hdr_be);
+    let be = u32_high(hdr_be);
+    let body_blk = u32_low(body_iv);
+    let iv_phi = u32_high(body_iv);
+    let n_nodes = tape.len();
+    if hdr < TAPE_FIRST_NODE || body_blk <= hdr || be <= body_blk || be >= n_nodes ||
+        iv_phi < TAPE_FIRST_NODE || iv_phi >= n_nodes {
+        return false;
+    }
+    if !is_wide((&tape.items[iv_phi]).item_type.raw()) { return false; }
+
+    let load_bad_flags = MEM_FLAG_SIGNED | MEM_FLAG_VOLATILE | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT;
+    let store_bad_flags = MEM_FLAG_VOLATILE | MEM_LOAD_SPAN_BIT | MEM_LOAD_RT_MEM_BIT;
+    var in_ptr = 0u32;
+    var in_ld = 0u32;
+    var alpha_ptr = 0u32;
+    var hi_ld = 0u32;
+    var lo_ld = 0u32;
+    var enc_ptr = 0u32;
+    var st0 = 0u32;
+    var st1 = 0u32;
+    var r = body_blk + 1u32;
+    while r < be {
+        invariant r <= be
+        decreases be - r
+        let op = (&tape.items[r]).kind.raw();
+        if op == OP_TOMBSTONE || op == OP_DEBUG || op == OP_BINDING || op == OP_MUTABLE_SNAPSHOT ||
+            op == OP_CONST || op == OP_ALIAS || op == OP_EDGE_MOVE || op == OP_RANGE_FACT ||
+            op == OP_RANGE_SCOPE || op == OP_BOOL_PROOF || op == OP_LOOP_CONTEXT {
+            r = r + 1u32;
+            continue;
+        }
+        if op == OP_MEM_LOAD {
+            let lmf = mem_op_flags_it(tape, r);
+            if (lmf & 15u32) != 1u32 || (lmf & load_bad_flags) != 0u32 { return false; }
+            let a = nso_unalias_it(tape, (&tape.items[r]).prop_1);
+            if a < TAPE_FIRST_NODE || a >= n_nodes || (&tape.items[a]).kind.raw() != OP_I64_ADD { return false; }
+            let al = nso_unalias_it(tape, (&tape.items[a]).prop_1);
+            let ar = nso_unalias_it(tape, (&tape.items[a]).prop_2);
+            if in_ld == 0u32 &&
+                ((ar == iv_phi && nso_punroll_raw_ptr_inv_it(tape, al, hdr)) ||
+                 (al == iv_phi && nso_punroll_raw_ptr_inv_it(tape, ar, hdr))) {
+                in_ptr = if ar == iv_phi { al } else { ar };
+                in_ld = r;
+            } else if in_ld != 0u32 {
+                var bp = 0u32;
+                var idx = 0u32;
+                if ar >= TAPE_FIRST_NODE && ar < n_nodes &&
+                    ((&tape.items[ar]).kind.raw() == OP_I64_EXTEND_I32_U || (&tape.items[ar]).kind.raw() == OP_I64_EXTEND_I32_S) {
+                    bp = al;
+                    idx = nso_unalias_it(tape, (&tape.items[ar]).prop_1);
+                } else if al >= TAPE_FIRST_NODE && al < n_nodes &&
+                    ((&tape.items[al]).kind.raw() == OP_I64_EXTEND_I32_U || (&tape.items[al]).kind.raw() == OP_I64_EXTEND_I32_S) {
+                    bp = ar;
+                    idx = nso_unalias_it(tape, (&tape.items[al]).prop_1);
+                } else {
+                    return false;
+                }
+                if !nso_punroll_raw_ptr_inv_it(tape, bp, hdr) || idx < TAPE_FIRST_NODE || idx >= n_nodes { return false; }
+                if alpha_ptr == 0u32 { alpha_ptr = bp; }
+                else if !native_same_val_it(tape, alpha_ptr, bp) { return false; }
+                let iop = (&tape.items[idx]).kind.raw();
+                let il = nso_unalias_it(tape, (&tape.items[idx]).prop_1);
+                let ir = nso_unalias_it(tape, (&tape.items[idx]).prop_2);
+                if (iop == OP_I32_SHR_S || iop == OP_I32_SHR_U) && il == in_ld &&
+                    ir >= TAPE_FIRST_NODE && ir < n_nodes && (&tape.items[ir]).kind.raw() == OP_CONST &&
+                    nso_const_bits_it(tape, ir) == 4u64 && hi_ld == 0u32 {
+                    hi_ld = r;
+                } else if iop == OP_I32_AND && lo_ld == 0u32 &&
+                    ((il == in_ld && ir >= TAPE_FIRST_NODE && ir < n_nodes && (&tape.items[ir]).kind.raw() == OP_CONST && nso_const_bits_it(tape, ir) == 15u64) ||
+                     (ir == in_ld && il >= TAPE_FIRST_NODE && il < n_nodes && (&tape.items[il]).kind.raw() == OP_CONST && nso_const_bits_it(tape, il) == 15u64)) {
+                    lo_ld = r;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if op == OP_MEM_STORE {
+            let smf = mem_op_flags_it(tape, r);
+            if (smf & 15u32) != 1u32 || (smf & store_bad_flags) != 0u32 { return false; }
+            let a = nso_unalias_it(tape, (&tape.items[r]).prop_1);
+            if a < TAPE_FIRST_NODE || a >= n_nodes || (&tape.items[a]).kind.raw() != OP_I64_ADD { return false; }
+            let al = nso_unalias_it(tape, (&tape.items[a]).prop_1);
+            let ar = nso_unalias_it(tape, (&tape.items[a]).prop_2);
+            let sv = nso_unalias_it(tape, (&tape.items[r]).prop_2);
+            var bp = 0u32;
+            var off = 0u32;
+            var is_p1_reassoc = false;
+            let p1_inner = if ar >= TAPE_FIRST_NODE && ar < n_nodes && (&tape.items[ar]).kind.raw() == OP_CONST && nso_const_bits_it(tape, ar) == 1u64 { al }
+                else if al >= TAPE_FIRST_NODE && al < n_nodes && (&tape.items[al]).kind.raw() == OP_CONST && nso_const_bits_it(tape, al) == 1u64 { ar }
+                else { 0u32 };
+            if p1_inner >= TAPE_FIRST_NODE && p1_inner < n_nodes && (&tape.items[p1_inner]).kind.raw() == OP_I64_ADD {
+                let il = nso_unalias_it(tape, (&tape.items[p1_inner]).prop_1);
+                let ir = nso_unalias_it(tape, (&tape.items[p1_inner]).prop_2);
+                if nso_punroll_raw_ptr_inv_it(tape, il, hdr) { bp = il; off = ir; is_p1_reassoc = true; }
+                else if nso_punroll_raw_ptr_inv_it(tape, ir, hdr) { bp = ir; off = il; is_p1_reassoc = true; }
+            }
+            if bp == 0u32 {
+                if nso_punroll_raw_ptr_inv_it(tape, al, hdr) { bp = al; off = ar; }
+                else if nso_punroll_raw_ptr_inv_it(tape, ar, hdr) { bp = ar; off = al; }
+                else { return false; }
+            }
+            if enc_ptr == 0u32 { enc_ptr = bp; }
+            else if !native_same_val_it(tape, enc_ptr, bp) { return false; }
+            let is_2i = nso_punroll_is_2i_raw_it(tape, off, iv_phi);
+            if !is_p1_reassoc && is_2i && sv == hi_ld && st0 == 0u32 {
+                st0 = r;
+            } else if is_p1_reassoc && is_2i && sv == lo_ld && st1 == 0u32 {
+                st1 = r;
+            } else if !is_p1_reassoc && off >= TAPE_FIRST_NODE && off < n_nodes &&
+                (&tape.items[off]).kind.raw() == OP_I64_ADD && sv == lo_ld && st1 == 0u32 {
+                let ol = nso_unalias_it(tape, (&tape.items[off]).prop_1);
+                let orr = nso_unalias_it(tape, (&tape.items[off]).prop_2);
+                let base2 = if orr >= TAPE_FIRST_NODE && orr < n_nodes && (&tape.items[orr]).kind.raw() == OP_CONST && nso_const_bits_it(tape, orr) == 1u64 { ol }
+                    else if ol >= TAPE_FIRST_NODE && ol < n_nodes && (&tape.items[ol]).kind.raw() == OP_CONST && nso_const_bits_it(tape, ol) == 1u64 { orr }
+                    else { 0u32 };
+                if base2 == 0u32 || !nso_punroll_is_2i_raw_it(tape, base2, iv_phi) { return false; }
+                st1 = r;
+            } else {
+                return false;
+            }
+        } else if op != OP_I64_ADD && op != OP_I64_SHL && op != OP_I64_MUL &&
+            op != OP_I64_SHR_U && op != OP_I64_AND && op != OP_I64_OR &&
+            op != OP_I64_EXTEND_I32_U && op != OP_I64_EXTEND_I32_S &&
+            op != OP_I32_AND && op != OP_I32_OR && op != OP_I32_SHL && op != OP_I32_SHR_U &&
+            op != OP_I32_SHR_S && op != OP_I32_ADD && op != OP_I32_WRAP_I64 && op != OP_U32_LOW &&
+            op != OP_U32_FROM_U8 && op != OP_REBRAND && op != OP_ADDR_STATIC {
+            return false;
+        }
+        r = r + 1u32;
+    }
+    in_ld != 0u32 && hi_ld != 0u32 && lo_ld != 0u32 && st0 != 0u32 && st1 != 0u32 &&
+        !native_same_val_it(tape, enc_ptr, in_ptr) && !native_same_val_it(tape, enc_ptr, alpha_ptr)
+}
+
+// Check whether a single-block ascending 2-PHI loop matches `VPK_PREFIX_SCAN`
+// (`vp_try_prefix_scan_into_it` in `vec_loop_plan.dew`: widening U32 -> U64 running prefix sum
+// with optional masked U32 histogram update `hist[v & mask] += 1`).
+local fn nso_punroll_is_vec_prefix_scan_it(
+    tape: &InstructionTape,
+    hdr_be: U64,
+    body_iv: U64,
+    acc_pair: U64,
+    load_rows: Words,
+    store_rows: Words
+) -> Bool {
+    returns(r => r || !r)
+    let hdr = u32_low(hdr_be);
+    let be = u32_high(hdr_be);
+    let body_blk = u32_low(body_iv);
+    let iv_phi = u32_high(body_iv);
+    let acc_phi = u32_low(acc_pair);
+    let acc_upd = u32_high(acc_pair);
+    let n_nodes = tape.len();
+    if hdr < TAPE_FIRST_NODE || body_blk <= hdr || be <= body_blk || be >= n_nodes ||
+        acc_phi < TAPE_FIRST_NODE || acc_phi >= n_nodes ||
+        acc_upd <= body_blk || acc_upd >= be {
+        return false;
+    }
+    let aty = (&tape.items[acc_phi]).item_type.raw();
+    if aty != TY_U64 && aty != TY_I64 { return false; }
+    if (&tape.items[acc_upd]).kind.raw() != OP_I64_ADD { return false; }
+    let al = nso_unalias_it(tape, (&tape.items[acc_upd]).prop_1);
+    let ar = nso_unalias_it(tape, (&tape.items[acc_upd]).prop_2);
+    let ext_r = if al == acc_phi { ar } else if ar == acc_phi { al } else { return false };
+    if ext_r < TAPE_FIRST_NODE || ext_r >= n_nodes { return false; }
+    var val_ld = 0u32;
+    let eop = (&tape.items[ext_r]).kind.raw();
+    if eop == OP_I64_EXTEND_I32_U {
+        val_ld = nso_unalias_it(tape, (&tape.items[ext_r]).prop_1);
+    } else if eop == OP_U32_PAIR {
+        let hi = nso_unalias_it(tape, (&tape.items[ext_r]).prop_2);
+        if hi < TAPE_FIRST_NODE || hi >= n_nodes || (&tape.items[hi]).kind.raw() != OP_CONST ||
+            nso_const_bits_it(tape, hi) != 0u64 {
+            return false;
+        }
+        val_ld = nso_unalias_it(tape, (&tape.items[ext_r]).prop_1);
+    } else {
+        return false;
+    }
+    if val_ld <= body_blk || val_ld >= be || (&tape.items[val_ld]).kind.raw() != OP_RUNTIME_CALL {
+        return false;
+    }
+    let in_svc = (&tape.items[val_ld]).prop_1 & RUNTIME_SVC_MASK;
+    let vty = (&tape.items[val_ld]).item_type.raw();
+    if (in_svc != SVC_ARRAY_GET32 && in_svc != SVC_VIEW_GET32) || (vty != TY_U32 && vty != TY_I32) {
+        return false;
+    }
+
+    let nl = load_rows.length;
+    let ns = store_rows.length;
+    if !((nl == 1u32 && ns == 1u32) || (nl == 2u32 && ns == 2u32)) { return false; }
+    var hist_ld = 0u32;
+    if nl == 1u32 {
+        if load_rows[0] != val_ld { return false; }
+    } else {
+        if load_rows[0] == val_ld { hist_ld = load_rows[1]; }
+        else if load_rows[1] == val_ld { hist_ld = load_rows[0]; }
+        else { return false; }
+    }
+
+    var out_st = 0u32;
+    var hist_st = 0u32;
+    var si = 0u32;
+    while si < ns {
+        invariant si <= ns
+        decreases ns - si
+        let sr = store_rows[si];
+        if sr <= body_blk || sr >= be || (&tape.items[sr]).kind.raw() != OP_RUNTIME_CALL { return false; }
+        let ssvc = (&tape.items[sr]).prop_1 & RUNTIME_SVC_MASK;
+        if (ssvc == SVC_ARRAY_SET64 || ssvc == SVC_VIEW_SET64) && out_st == 0u32 {
+            out_st = sr;
+        } else if (ssvc == SVC_ARRAY_SET32 || ssvc == SVC_VIEW_SET32) && hist_st == 0u32 {
+            hist_st = sr;
+        } else {
+            return false;
+        }
+        si = si + 1u32;
+    }
+    if out_st == 0u32 || (hist_ld == 0u32) != (hist_st == 0u32) { return false; }
+
+    let in_a0 = (&tape.items[val_ld]).prop_2;
+    if in_a0 < TAPE_FIRST_NODE || in_a0 >= n_nodes { return false; }
+    let in_a1 = (&tape.items[in_a0]).prop_2;
+    if in_a1 < TAPE_FIRST_NODE || in_a1 >= n_nodes { return false; }
+    let in_owner = nso_unalias_it(tape, (&tape.items[in_a0]).prop_1);
+    if in_owner < TAPE_FIRST_NODE || in_owner >= hdr { return false; }
+    if !nso_punroll_prefix_affine_ok_it(tape, (&tape.items[in_a1]).prop_1, iv_phi, hdr) { return false; }
+
+    let out_a0 = (&tape.items[out_st]).prop_2;
+    if out_a0 < TAPE_FIRST_NODE || out_a0 >= n_nodes { return false; }
+    let out_a1 = (&tape.items[out_a0]).prop_2;
+    if out_a1 < TAPE_FIRST_NODE || out_a1 >= n_nodes { return false; }
+    let out_a2 = (&tape.items[out_a1]).prop_2;
+    if out_a2 < TAPE_FIRST_NODE || out_a2 >= n_nodes { return false; }
+    if nso_unalias_it(tape, (&tape.items[out_a2]).prop_1) != acc_upd { return false; }
+    let out_owner = nso_unalias_it(tape, (&tape.items[out_a0]).prop_1);
+    if out_owner < TAPE_FIRST_NODE || out_owner >= hdr || out_owner == in_owner { return false; }
+    if !nso_punroll_prefix_affine_ok_it(tape, (&tape.items[out_a1]).prop_1, iv_phi, hdr) { return false; }
+
+    if hist_ld != 0u32 {
+        if hist_ld <= body_blk || hist_ld >= be || (&tape.items[hist_ld]).kind.raw() != OP_RUNTIME_CALL {
+            return false;
+        }
+        let hsvc = (&tape.items[hist_ld]).prop_1 & RUNTIME_SVC_MASK;
+        let hty = (&tape.items[hist_ld]).item_type.raw();
+        if (hsvc != SVC_ARRAY_GET32 && hsvc != SVC_VIEW_GET32) || (hty != TY_U32 && hty != TY_I32) {
+            return false;
+        }
+        let hla = (&tape.items[hist_ld]).prop_2;
+        let hsa = (&tape.items[hist_st]).prop_2;
+        if hla < TAPE_FIRST_NODE || hla >= n_nodes || hsa < TAPE_FIRST_NODE || hsa >= n_nodes { return false; }
+        let hlia = (&tape.items[hla]).prop_2;
+        let hsia = (&tape.items[hsa]).prop_2;
+        if hlia < TAPE_FIRST_NODE || hlia >= n_nodes || hsia < TAPE_FIRST_NODE || hsia >= n_nodes { return false; }
+        let hsva = (&tape.items[hsia]).prop_2;
+        if hsva < TAPE_FIRST_NODE || hsva >= n_nodes { return false; }
+        let hist_owner = nso_unalias_it(tape, (&tape.items[hla]).prop_1);
+        if hist_owner < TAPE_FIRST_NODE || hist_owner >= hdr ||
+            hist_owner != nso_unalias_it(tape, (&tape.items[hsa]).prop_1) ||
+            hist_owner == in_owner || hist_owner == out_owner {
+            return false;
+        }
+        let bin_r = nso_unalias_it(tape, (&tape.items[hlia]).prop_1);
+        if bin_r != nso_unalias_it(tape, (&tape.items[hsia]).prop_1) ||
+            bin_r <= body_blk || bin_r >= be || (&tape.items[bin_r]).kind.raw() != OP_I32_AND {
+            return false;
+        }
+        let bl = nso_unalias_it(tape, (&tape.items[bin_r]).prop_1);
+        let br2 = nso_unalias_it(tape, (&tape.items[bin_r]).prop_2);
+        let mask_id = if bl == val_ld { br2 } else if br2 == val_ld { bl } else { return false };
+        if mask_id < TAPE_FIRST_NODE || mask_id >= n_nodes || (&tape.items[mask_id]).kind.raw() != OP_CONST {
+            return false;
+        }
+        let hmask = nso_const_bits_it(tape, mask_id);
+        if hmask == 0u64 || hmask > 65535u64 { return false; }
+        let sval = nso_unalias_it(tape, (&tape.items[hsva]).prop_1);
+        if sval <= body_blk || sval >= be || (&tape.items[sval]).kind.raw() != OP_I32_ADD { return false; }
+        let sl = nso_unalias_it(tape, (&tape.items[sval]).prop_1);
+        let sr2 = nso_unalias_it(tape, (&tape.items[sval]).prop_2);
+        let inc_id = if sl == hist_ld { sr2 } else if sr2 == hist_ld { sl } else { return false };
+        if inc_id < TAPE_FIRST_NODE || inc_id >= n_nodes || (&tape.items[inc_id]).kind.raw() != OP_CONST ||
+            nso_const_bits_it(tape, inc_id) != 1u64 {
+            return false;
+        }
+    }
+    true
+}
+
 // Check single-block body eligibility & non-VEC_PLAN profitability for partial unrolling.
-// `info_out` inputs: `[is_down, pcnt, next_iv, init_iv, lim]`; writes `info_out[5] = uf` (2 or 4).
+// `info_out` inputs: `[is_down, pcnt, next_iv, init_iv, lim, _, acc_phi, acc_upd]`; writes `info_out[5] = uf` (2 or 4).
 local fn nso_punroll_body_eligible_it(
     tape: &InstructionTape,
     hdr_be: U64,
@@ -16249,21 +16780,25 @@ local fn nso_punroll_body_eligible_it(
     let hdr = u32_low(hdr_be);
     let be = u32_high(hdr_be);
     let body_blk = u32_low(body_iv);
+    let iv_phi = u32_high(body_iv);
     let n_nodes = tape.len();
-    if hdr < TAPE_FIRST_NODE || body_blk <= hdr || be <= body_blk || be >= n_nodes || info_out.length < 6u32 {
+    if hdr < TAPE_FIRST_NODE || body_blk <= hdr || be <= body_blk || be >= n_nodes || info_out.length < 8u32 {
         return false;
     }
     let is_down = info_out[0];
     let pcnt = info_out[1];
     let init_iv = info_out[3];
+    let cop = info_out[5];
     let span = be - hdr;
     let is_loaded_buf: Array<U32> = [];
     let is_loaded = &is_loaded_buf;
     append_zero_words(is_loaded, span);
     let load_owners: Array<U32> = [];
     let load_idxs: Array<U32> = [];
+    let load_rows: Array<U32> = [];
     let store_owners: Array<U32> = [];
     let store_idxs: Array<U32> = [];
+    let store_rows: Array<U32> = [];
     var real_rows = 0u32;
     var has_store = false;
     var has_indirect_load = false;
@@ -16272,7 +16807,9 @@ local fn nso_punroll_body_eligible_it(
     var has_same_owner_dep = false;
     var has_fp_mul = false;
     var has_bytes_load8 = false;
+    var has_mem_load1 = false;
     var has_mem_store1 = false;
+    var has_non_vec_op = false;
     var r = body_blk + 1u32;
     while r < be {
         invariant r <= be
@@ -16339,6 +16876,10 @@ local fn nso_punroll_body_eligible_it(
         real_rows = real_rows + 1u32;
         if real_rows > 32u32 { return false; }
         if op == OP_BYTES_LOAD8 && rty == TY_U8 { has_bytes_load8 = true; }
+        if (op >= OP_I32_DIV_S && op <= OP_I32_REM_U) || (op >= OP_I64_DIV_S && op <= OP_I64_REM_U) ||
+            op == OP_U32_HIGH || packed_mem_op(op) || op == OP_BYTES_LOAD8 || op == OP_MEM_LOAD || op == OP_MEM_STORE {
+            has_non_vec_op = true;
+        }
         if op == OP_F64_MUL || op == OP_F32_MUL || op == OP_F64_FMADD || op == OP_F32_FMADD {
             has_fp_mul = true;
         }
@@ -16359,6 +16900,7 @@ local fn nso_punroll_body_eligible_it(
                         if load_owners.length < 32u32 {
                             load_owners.push(owner);
                             load_idxs.push(idx);
+                            load_rows.push(r);
                         }
                         if idx > body_blk && idx < be && is_loaded[idx - hdr] != 0u32 {
                             has_indirect_load = true;
@@ -16372,6 +16914,7 @@ local fn nso_punroll_body_eligible_it(
                         if store_owners.length < 32u32 {
                             store_owners.push(owner);
                             store_idxs.push(idx);
+                            store_rows.push(r);
                         }
                         if idx > body_blk && idx < be && is_loaded[idx - hdr] != 0u32 {
                             has_indirect_store = true;
@@ -16381,6 +16924,7 @@ local fn nso_punroll_body_eligible_it(
             }
         } else if op == OP_MEM_LOAD {
             is_loaded[r - hdr] = 1u32;
+            if (mem_op_flags_it(tape, r) & 15u32) == 1u32 { has_mem_load1 = true; }
             let addr = nso_unalias_it(tape, (&tape.items[r]).prop_1);
             if addr > body_blk && addr < be && is_loaded[addr - hdr] != 0u32 {
                 has_indirect_load = true;
@@ -16408,29 +16952,60 @@ local fn nso_punroll_body_eligible_it(
         }
         r = r + 1u32;
     }
+    let pflags = target_profile_flags(prof);
     if real_rows == 0u32 || (has_bytes_load8 && has_mem_store1 && target_profile_vec_enabled(prof)) {
         return false;
     }
+    if is_down == 0u32 && cop == OP_I64_LT_U && pcnt == 1u32 && has_mem_load1 && has_mem_store1 && !has_indirect_store &&
+        load_rows.length == 0u32 && store_rows.length == 0u32 &&
+        (pflags & (TPROF_VEC_AVX2 | TPROF_VEC_NEON)) != 0u32 &&
+        nso_punroll_is_hex_u8_alpha_it(tape, hdr_be, body_iv) {
+        return false;
+    }
+    if is_down == 0u32 && pcnt == 2u32 && !has_non_vec_op &&
+        (pflags & (TPROF_VEC_AVX2 | TPROF_VEC_NEON)) != 0u32 &&
+        nso_punroll_is_vec_prefix_scan_it(
+            tape, hdr_be, body_iv, u32_pair(info_out[6], info_out[7]), &load_rows, &store_rows
+        ) {
+        return false;
+    }
     // Detect same-owner store-to-load dependence at different indices (e.g. `count[c] += count[c-1]`).
+    // On vector-capable targets, defer ascending unit-stride distinct-base affine maps
+    // (e.g. `a[row + j] -= factor * a[pivot_row + j]`) so they stay unit-stride for `VPK_MAP_DAG`
+    // (which emits a runtime non-overlap alias check and packed SIMD/FMA).
+    let defer_vec_map_ok = is_down == 0u32 && pcnt == 1u32 && target_profile_vec_enabled(prof) &&
+        store_owners.length == 1u32 && !has_indirect_load && !has_indirect_store && !has_non_vec_op;
     var si = 0u32;
     while si < store_owners.length && !has_same_owner_dep {
         invariant si <= store_owners.length
         decreases store_owners.length - si
         let so = store_owners[si];
         let sidx = store_idxs[si];
+        let srow = store_rows[si];
         var li = 0u32;
         while li < load_owners.length {
             invariant li <= load_owners.length
             decreases load_owners.length - li
             if load_owners[li] == so && !native_same_val_it(tape, load_idxs[li], sidx) {
-                has_same_owner_dep = true;
-                break;
+                var distinct_vec_base = false;
+                if defer_vec_map_ok && so < hdr && load_rows[li] < srow {
+                    let sbase = nso_punroll_affine_base_it(tape, sidx, iv_phi, hdr);
+                    if sbase != U32_MAX {
+                        let lbase = nso_punroll_affine_base_it(tape, load_idxs[li], iv_phi, hdr);
+                        if lbase != U32_MAX && !native_same_val_it(tape, sbase, lbase) {
+                            distinct_vec_base = true;
+                        }
+                    }
+                }
+                if !distinct_vec_base {
+                    has_same_owner_dep = true;
+                    break;
+                }
             }
             li = li + 1u32;
         }
         si = si + 1u32;
     }
-    let pflags = target_profile_flags(prof);
     let has_vla_rvv = (pflags & TPROF_VEC_RVV) != 0u32;
     let has_gather_hw = (pflags & TPROF_VEC_GATHER) != 0u32;
     let non_const_init = init_iv >= TAPE_FIRST_NODE && init_iv < n_nodes && (&tape.items[init_iv]).kind.raw() != OP_CONST;
@@ -17206,7 +17781,7 @@ fn native_partial_unroll_runtime_loops_it(tape: &InstructionTape, result_in: U32
     let p0: Array<U32> = [0u32, 0u32, 0u32, 0u32];
     let init0: Array<U32> = [0u32, 0u32, 0u32, 0u32];
     let next0: Array<U32> = [0u32, 0u32, 0u32, 0u32];
-    let body_info: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let body_info: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
 
     var attempts = 0u32;
     var hdr = TAPE_FIRST_NODE;
@@ -17373,7 +17948,9 @@ fn native_partial_unroll_runtime_loops_it(tape: &InstructionTape, result_in: U32
         body_info[2] = next_iv;
         body_info[3] = init_iv;
         body_info[4] = lim;
-        body_info[5] = 0u32;
+        body_info[5] = cop;
+        body_info[6] = if pcnt == 2u32 { p0[1u32 - iv_idx] } else { 0u32 };
+        body_info[7] = if pcnt == 2u32 { next0[1u32 - iv_idx] } else { 0u32 };
         if !nso_punroll_body_eligible_it(tape, u32_pair(hdr, be), u32_pair(body_blk, lhs), prof, &body_info) {
             hdr = hdr + 1u32; continue;
         }

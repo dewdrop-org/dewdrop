@@ -652,17 +652,56 @@ fn x86_vex_emit_const_splat_rip(code: Words, fixups: Words, reg: U32, shape: U32
     x86_record_const64_rip(fixups, dpos, qword)
 }
 
+// Single-instruction AArch64 NEON `movi` encoding (Rd == 0) for cheap constant splats, or 0 if unsupported.
+local fn arm_const_splat_movi(shape: U32, bits: U64) -> U32 {
+    if shape == TY_F16X8 { return 0u32; }
+    if bits == 0u64 { return 0x4F00_0400u32; } // movi vD.4s, #0 (zeros all 128 bits)
+    let ll = lane_size(shape);
+    prove ll <= 3u32;
+    if ll == 0u32 {
+        let b = u32_low(bits) & 255u32;
+        return 0x4F00_E400u32 | (((b >> 5) & 7u32) << 16) | ((b & 31u32) << 5); // movi vD.16b, #b
+    }
+    if ll == 1u32 {
+        let h = u32_low(bits) & 65535u32;
+        if h <= 255u32 {
+            return 0x4F00_8400u32 | (((h >> 5) & 7u32) << 16) | ((h & 31u32) << 5); // movi vD.8h, #h
+        }
+        if h == 65535u32 { return 0x4F07_E7E0u32; } // movi vD.16b, #255
+        return 0u32;
+    }
+    if ll == 2u32 {
+        if shape == TY_F32X4 { return 0u32; }
+        let w = u32_low(bits);
+        if w <= 255u32 {
+            return 0x4F00_0400u32 | (((w >> 5) & 7u32) << 16) | ((w & 31u32) << 5); // movi vD.4s, #w
+        }
+        if w == U32_MAX { return 0x4F07_E7E0u32; } // movi vD.16b, #255
+        return 0u32;
+    }
+    if shape != TY_F64X2 && bits == U64_MAX { return 0x4F07_E7E0u32; } // movi vD.16b, #255
+    0u32
+}
+
 #locality("cold")
 fn native_vector_read(code: Words, tape: &InstructionTape, value: U32, reg: U32) -> U32 {
     let clen = code.length;
     if clen < 2u32 { return 0u32; }
     prove clen >= 2u32;
     let uv = simd_unalias(tape, value);
-    if !arm_target(code) && !rv_target(code) && x86_v3(code) &&
-        (&tape.items[uv]).prop_5 < U32_SIGN_BIT && (&tape.items[uv]).kind.raw() == OP_VEC_SPLAT {
+    if (&tape.items[uv]).prop_5 < U32_SIGN_BIT && (&tape.items[uv]).kind.raw() == OP_VEC_SPLAT {
         let ssrc = simd_unalias(tape, (&tape.items[uv]).prop_1);
-        if (&tape.items[ssrc]).kind.raw() == OP_CONST && constant_bits_at_it(tape, ssrc) == 0u64 {
-            return x86_vex_vec_bin(code, x86_vex_spec(1, 0, 87), reg, reg, reg);
+        if (&tape.items[ssrc]).kind.raw() == OP_CONST {
+            let cbits = constant_bits_at_it(tape, ssrc);
+            if !arm_target(code) && !rv_target(code) && x86_v3(code) && cbits == 0u64 {
+                return x86_vex_vec_bin(code, x86_vex_spec(1, 0, 87), reg, reg, reg);
+            }
+            if arm_target(code) && !tape.is_debug_preserved() {
+                let movi = arm_const_splat_movi((&tape.items[uv]).item_type.raw(), cbits);
+                if movi != 0u32 {
+                    return arm_word(code, movi | (reg & 31u32));
+                }
+            }
         }
     }
     native_vector_slot_w(code, reg, (&tape.items[uv]).prop_5, true, wide_vector_type((&tape.items[uv]).item_type.raw()))
@@ -1362,6 +1401,242 @@ fn x86_vec_shuffle_min_base(tape: &InstructionTape, row: U32) -> U32 {
     3u32
 }
 
+// True if `row` is a single-use vector load that x86-64 AVX2 peepholes will fold directly
+// into its binary/FMA consumer's memory operand (so allocating a YMM register for it wastes a reg).
+local fn x86_vec_load_will_fold(tape: &InstructionTape, row: U32) -> Bool {
+    let tlen = tape.len();
+    if row < TAPE_FIRST_NODE || row >= tlen { return false; }
+    prove row >= TAPE_FIRST_NODE && row < tlen;
+    let op = (&tape.items[row]).kind.raw();
+    let is_mem = op == OP_MEM_LOAD &&
+        ((&tape.items[row]).prop_2 & (15u32 | MEM_FLAG_VOLATILE | MEM_FLAG_RAW_MEM0)) == 0u32;
+    let is_pl = ((op >= OP_PACKED_LOAD_F64X4 && op <= OP_PACKED_LOAD_BYTES32) ||
+        (op >= OP_PACKED_LOAD_F64X2 && op <= OP_PACKED_LOAD_U8X16)) &&
+        ((&tape.items[row]).prop_1 & RUNTIME_SVC_HOISTED_BIT) != 0u32;
+    if !is_mem && !is_pl { return false; }
+    if ((&tape.items[row]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 { return false; }
+    let rty = (&tape.items[row]).item_type.raw();
+    if !vector_type(rty) || rty == TY_F16X8 { return false; }
+    var val_node = row;
+    var cons = (&tape.items[row]).prop_4;
+    if cons <= row || cons >= tlen { return false; }
+    if (&tape.items[cons]).kind.raw() == OP_VEC_REINTERPRET &&
+        ((&tape.items[cons]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1u32 &&
+        wide_vector_type((&tape.items[cons]).item_type.raw()) == wide_vector_type(rty) {
+        if is_pl && native_next_real_it(tape, row) != cons { return false; }
+        val_node = cons;
+        cons = (&tape.items[val_node]).prop_4;
+        if cons <= val_node || cons >= tlen { return false; }
+    }
+    if is_pl && native_next_real_it(tape, val_node) != cons { return false; }
+    let cop = (&tape.items[cons]).kind.raw();
+    let cty = (&tape.items[cons]).item_type.raw();
+    if (&tape.items[cons]).prop_3 == 0u32 || cty != (&tape.items[val_node]).item_type.raw() || cty == TY_F16X8 {
+        return false;
+    }
+    if is_pl && val_node == row && op == OP_PACKED_LOAD_F64X4 &&
+        (cop == OP_VEC_FMADD || cop == OP_VEC_FNMADD || cop == OP_VEC_FMSUB) {
+        let acc = simd_unalias(tape, (&tape.items[cons]).prop_1);
+        let mul = (&tape.items[cons]).prop_2;
+        if mul < TAPE_FIRST_NODE || mul >= tlen { return false; }
+        let mx = simd_unalias(tape, (&tape.items[mul]).prop_1);
+        let my = simd_unalias(tape, (&tape.items[mul]).prop_2);
+        return acc != row && (mx == row || my == row) && mx != my;
+    }
+    let is_bin = (cop >= OP_VEC_ADD && cop <= OP_VEC_CMPEQ) || (cop >= OP_VEC_SMIN && cop <= OP_VEC_UMAX);
+    let is_signed_lt = cop == OP_VEC_LT &&
+        (cty == TY_I8X16 || cty == TY_I16X8 || cty == TY_I32X4 || cty == TY_I64X2 || cty == TY_I32X8);
+    if !is_bin && !is_signed_lt { return false; }
+    if !is_signed_lt && x86_vex_vec_bin_spec(cop, cty) == 0u32 { return false; }
+    if cop == OP_VEC_MUL && (cty == TY_I64X2 || cty == TY_U64X2 || cty == TY_U64X4) { return false; }
+    let lhs = simd_unalias(tape, (&tape.items[cons]).prop_1);
+    let rhs = simd_unalias(tape, (&tape.items[cons]).prop_2);
+    if lhs == rhs || (lhs != val_node && rhs != val_node) { return false; }
+    let other = if lhs == val_node { rhs } else { lhs };
+    // `x86_try_vec_load_fuse_with_val` requires the other operand to reside in a YMM register;
+    // two memory operands (e.g., load + RIP const splat) cannot both fold into one VEX op.
+    if x86_is_const_splat(tape, other) { return false; }
+    if is_signed_lt { return lhs == val_node; }
+    let is_fp = cty == TY_F32X4 || cty == TY_F64X2 || cty == TY_F64X4;
+    let non_comm = cop == OP_VEC_SUB || cop == OP_VEC_DIV || cop == OP_VEC_ANDNOT ||
+        (is_fp && (cop == OP_VEC_ADD || cop == OP_VEC_MUL || cop >= OP_VEC_SMIN));
+    !non_comm || rhs == val_node
+}
+
+// True if a constant vector splat at `srow` is consumed by a non-foldable x86-64 AVX2 op
+// (e.g. FP `vcmplepd` / `vcmpltpd`, or LHS of non-commutative `vdivpd`/`vsubpd`), meaning
+// spilling it inside a loop forces a `vbroadcast` on every iteration rather than RIP folding.
+local fn x86_const_splat_needs_reg_in_loop(tape: &InstructionTape, srow: U32) -> Bool {
+    let tlen = tape.len();
+    if srow < TAPE_FIRST_NODE || srow >= tlen { return false; }
+    prove srow >= TAPE_FIRST_NODE && srow < tlen;
+    let cons = (&tape.items[srow]).prop_4;
+    if cons <= srow || cons >= tlen { return false; }
+    let cop = (&tape.items[cons]).kind.raw();
+    let cty = (&tape.items[cons]).item_type.raw();
+    if !vector_type(cty) { return false; }
+    let ssrc = simd_unalias(tape, (&tape.items[srow]).prop_1);
+    if ssrc >= TAPE_FIRST_NODE && ssrc < tlen && (&tape.items[ssrc]).kind.raw() == OP_CONST &&
+        constant_bits_at_it(tape, ssrc) == 0u64 {
+        return false;
+    }
+    if cop == OP_VEC_LT || cop == OP_VEC_LE || cop == OP_VEC_SHUFFLE || cop == OP_VEC_SELECT {
+        return true;
+    }
+    if cop == OP_VEC_SUB || cop == OP_VEC_DIV || cop == OP_VEC_ANDNOT {
+        return simd_unalias(tape, (&tape.items[cons]).prop_1) == srow;
+    }
+    false
+}
+
+// True if `qop` is a clean x86-64 AVX2 vector op that can safely emit directly into `ymm0`
+// for single-use adjacent forwarding.
+local fn x86_vec_ymm0_producer_ok(tape: &InstructionTape, qrow: U32) -> Bool {
+    let tlen = tape.len();
+    if qrow < TAPE_FIRST_NODE || qrow >= tlen { return false; }
+    prove qrow >= TAPE_FIRST_NODE && qrow < tlen;
+    let qop = (&tape.items[qrow]).kind.raw();
+    let qty = (&tape.items[qrow]).item_type.raw();
+    if !vector_type(qty) || qty == TY_F16X8 { return false; }
+    if qop == OP_VEC_SQRT || qop == OP_VEC_PERM4 || qop == OP_VEC_SHL || qop == OP_VEC_SHR {
+        return true;
+    }
+    if qop == OP_VEC_SPLAT {
+        return !x86_is_const_splat(tape, qrow);
+    }
+    if (qop >= OP_VEC_ADD && qop <= OP_VEC_CMPEQ) || (qop >= OP_VEC_SMIN && qop <= OP_VEC_UMAX) {
+        return x86_vex_vec_bin_spec(qop, qty) != 0u32 &&
+            !(qop == OP_VEC_MUL && (qty == TY_I64X2 || qty == TY_U64X2 || qty == TY_U64X4));
+    }
+    false
+}
+
+struct VecSfDemand {
+    lo: Words;
+    hi: Words;
+    w: Words;
+    ord: Words;
+}
+
+// Collect call-free scalar-FP home live intervals and loop-depth weights so `place_native_vectors`
+// can balance shared XMM/YMM (x86-64) or V16..V31 (AArch64) residency against scalar FP demand.
+local fn vec_collect_scalar_fp_demand(
+    vctx: &VecPlaceCtx,
+    calls: Words,
+    homes: U32,
+    out: &VecSfDemand
+) -> U32 {
+    let tape = vctx.tape;
+    let tidx = vctx.tidx;
+    let sf_lo = out.lo;
+    let sf_hi = out.hi;
+    let sf_w = out.w;
+    let sf_ord = out.ord;
+    let end_t = tape.len();
+    if homes == 0u32 || end_t <= TAPE_FIRST_NODE || !tape.header_has_flag(TAPE_FLAG_HAS_FLOAT) {
+        return 0u32;
+    }
+    prove homes > 0u32 && end_t > TAPE_FIRST_NODE;
+    let sf_kind_buf: Array<U32> = [];
+    let sf_kind = &sf_kind_buf;
+    var h = 0u32;
+    while h < homes {
+        invariant h <= homes;
+        decreases homes - h;
+        sf_kind.push(0u32);
+        sf_lo.push(end_t);
+        sf_hi.push(0u32);
+        sf_w.push(0u32);
+        h = h + 1u32;
+    }
+    var r = TAPE_FIRST_NODE;
+    while r < end_t {
+        invariant r <= end_t;
+        decreases end_t - r;
+        let op = (&tape.items[r]).kind.raw();
+        let ty = (&tape.items[r]).item_type.raw();
+        let p3 = (&tape.items[r]).prop_3;
+        if op == OP_EDGE {
+            let ew = vec_tidx_nest_pow8(tidx, r);
+            var mv = p3;
+            var mv_lim = 0u32;
+            while mv != 0u32 && mv < end_t && mv_lim < 256u32 {
+                invariant mv_lim <= 256u32;
+                decreases 256u32 - mv_lim;
+                if live_move_it(tape, mv) {
+                    let dst = (&tape.items[mv]).prop_6;
+                    if dst >= TAPE_FIRST_NODE && dst < end_t && float_type((&tape.items[dst]).item_type.raw()) {
+                        let dh = (&tape.items[dst]).prop_5;
+                        if dh < homes {
+                            if r < sf_lo[dh] { sf_lo[dh] = r; }
+                            if r > sf_hi[dh] { sf_hi[dh] = r; }
+                            if sf_w[dh] < 0x3FFF_FFFFu32 { sf_w[dh] = sf_w[dh] + ew; }
+                        }
+                    }
+                    let src = simd_unalias(tape, (&tape.items[mv]).prop_1);
+                    if src >= TAPE_FIRST_NODE && src < end_t && float_type((&tape.items[src]).item_type.raw()) {
+                        let sop_m = (&tape.items[src]).kind.raw();
+                        let sh = if sop_m == OP_PARAM { (&tape.items[src]).prop_1 }
+                            else if sop_m != OP_CONST { (&tape.items[src]).prop_5 } else { homes };
+                        if sh < homes {
+                            if r < sf_lo[sh] { sf_lo[sh] = r; }
+                            if r > sf_hi[sh] { sf_hi[sh] = r; }
+                        }
+                    }
+                }
+                mv = (&tape.items[mv]).prop_2;
+                mv_lim = mv_lim + 1u32;
+            }
+        } else if is_instruction(op) || op == OP_PHI || op == OP_MEM_LOAD || op == OP_PARAM {
+            let sh = if op == OP_PARAM { (&tape.items[r]).prop_1 } else { (&tape.items[r]).prop_5 };
+            if sh < homes {
+                if !float_type(ty) {
+                    if op != OP_PARAM && sh != 0u32 { sf_kind[sh] = sf_kind[sh] | 2u32; }
+                } else if p3 != 0u32 && (op != OP_CALL || (&tape.items[r]).prop_5 < U32_SIGN_BIT) {
+                    sf_kind[sh] = sf_kind[sh] | 1u32;
+                    var last = (&tape.items[r]).prop_4;
+                    if last < r { last = r; }
+                    if op == OP_PHI {
+                        let hdr = (&tape.items[r]).prop_2;
+                        if hdr >= TAPE_FIRST_NODE && hdr < end_t && (&tape.items[hdr]).kind.raw() == OP_BLOCK {
+                            if hdr < sf_lo[sh] { sf_lo[sh] = hdr; }
+                            if (&tape.items[hdr]).prop_2 > last { last = (&tape.items[hdr]).prop_2; }
+                        }
+                        let phi_w = tidx_widen_interval_end_it(tidx, 0u32, r);
+                        if phi_w > last { last = phi_w; }
+                    }
+                    let start_r = if op == OP_PARAM { 0u32 } else { r };
+                    let def_m = vec_tidx_nest_pow8(tidx, r);
+                    let use_m = vec_tidx_nest_pow8(tidx, last);
+                    let mult = if use_m > def_m { use_m } else { def_m };
+                    last = tidx_widen_interval_end_it(tidx, start_r, last);
+                    if start_r < sf_lo[sh] { sf_lo[sh] = start_r; }
+                    if last > sf_hi[sh] { sf_hi[sh] = last; }
+                    let base_w = mult * (1u32 + (p3 & 63u32));
+                    if sf_w[sh] < 0x3FFF_FFFFu32 { sf_w[sh] = sf_w[sh] + base_w; }
+                }
+            }
+        }
+        r = r + 1u32;
+    }
+    h = 0u32;
+    while h < homes {
+        invariant h <= homes;
+        decreases homes - h;
+        if (sf_kind[h] & 3u32) == 1u32 && sf_w[h] > 0u32 && sf_lo[h] <= sf_hi[h] {
+            if sf_lo[h] < sf_hi[h] {
+                sf_hi[h] = tidx_widen_interval_end_it(tidx, sf_lo[h], sf_hi[h]);
+            }
+            if !x86_span_crosses_call(calls, sf_lo[h], sf_hi[h]) {
+                sf_ord.push(h);
+            }
+        }
+        h = h + 1u32;
+    }
+    vec_sort_by_weight_desc(sf_ord, sf_w);
+    sf_ord.length
+}
+
 fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
     let tape = vctx.tape;
     let slots = vctx.slots;
@@ -1384,23 +1659,46 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
     }
     if x86 && v3_opts && !tape.is_debug_preserved() {
         x86_coalesce_vec_reinterprets(tape, homes);
-        // Forward single-use adjacent vsqrtpd / vpermpd directly in ymm0 so they never steal a YMM home.
-        var qrow = TAPE_FIRST_NODE;
+        // Forward single-use adjacent vector ops directly in ymm0 so they never steal a YMM home:
+        //  - vsqrtpd / vpermpd into any direct VEX binary op
+        //  - clean vector op into OP_VEC_SUM / OP_VEC_MOVEMASK / OP_VEC_EXTRACT
+        //  - non-const OP_VEC_SPLAT into direct VEX binary op (LHS or commutative RHS)
+        var qrow = if tlen >= TAPE_FIRST_NODE { TAPE_FIRST_NODE } else { tlen };
         var has_ymm0_fwd = false;
         while qrow < tlen {
+            invariant qrow <= tlen;
+            decreases tlen - qrow;
             let qop = (&tape.items[qrow]).kind.raw();
-            if (qop == 527 || qop == OP_VEC_PERM4) && vector_type((&tape.items[qrow]).item_type.raw()) &&
-                ((&tape.items[qrow]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 {
+            let qty = (&tape.items[qrow]).item_type.raw();
+            if vector_type(qty) && qty != TY_F16X8 &&
+                ((&tape.items[qrow]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1u32 {
                 let qnxt = native_next_real_it(tape, qrow);
-                if qnxt != 0 && (&tape.items[qrow]).prop_4 == qnxt {
+                if qnxt != 0u32 && (&tape.items[qrow]).prop_4 == qnxt {
                     let nop = (&tape.items[qnxt]).kind.raw();
                     let nty = (&tape.items[qnxt]).item_type.raw();
-                    if nop >= 515 && nop <= 525 && nty != 41 && x86_vex_vec_bin_spec(nop, nty) != 0 {
+                    if (qop == 527u32 || qop == OP_VEC_PERM4) &&
+                        nop >= 515u32 && nop <= 525u32 && nty != TY_F16X8 && x86_vex_vec_bin_spec(nop, nty) != 0u32 {
                         let nl = simd_unalias(tape, (&tape.items[qnxt]).prop_1);
                         let nr = simd_unalias(tape, (&tape.items[qnxt]).prop_2);
                         if (nl == qrow && nr != qrow) || (nr == qrow && nl != qrow) {
                             (&tape.items[qrow]).prop_5 = U32_SIGN_BIT; // HOME_XMM_TAG | 0 (ymm0)
                             has_ymm0_fwd = true;
+                        }
+                    } else if (nop == OP_VEC_SUM || nop == OP_VEC_MOVEMASK || nop == OP_VEC_EXTRACT) &&
+                        x86_vec_ymm0_producer_ok(tape, qrow) &&
+                        simd_unalias(tape, (&tape.items[qnxt]).prop_1) == qrow {
+                        (&tape.items[qrow]).prop_5 = U32_SIGN_BIT;
+                    } else if qop == OP_VEC_SPLAT && !x86_is_const_splat(tape, qrow) &&
+                        ((nop >= 515u32 && nop <= 523u32) || (nop >= OP_VEC_SMIN && nop <= OP_VEC_UMAX)) &&
+                        nty != TY_F16X8 && x86_vex_vec_bin_spec(nop, nty) != 0u32 &&
+                        !(nop == OP_VEC_MUL && (nty == TY_I64X2 || nty == TY_U64X2 || nty == TY_U64X4)) {
+                        let nl = simd_unalias(tape, (&tape.items[qnxt]).prop_1);
+                        let nr = simd_unalias(tape, (&tape.items[qnxt]).prop_2);
+                        let is_fp_n = nty == TY_F32X4 || nty == TY_F64X2 || nty == TY_F64X4;
+                        let comm_n = nop == OP_VEC_ADD || nop == OP_VEC_MUL || (nop >= OP_VEC_AND && nop <= OP_VEC_XOR) ||
+                            nop == OP_VEC_CMPEQ || (nop >= OP_VEC_SMIN && !is_fp_n);
+                        if (nl == qrow && nr != qrow) || (comm_n && nr == qrow && nl != qrow) {
+                            (&tape.items[qrow]).prop_5 = U32_SIGN_BIT;
                         }
                     }
                 }
@@ -1530,8 +1828,10 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
     var ordinal = 0u32;
     let vec_iv_buf: Array<U64> = [];
     let vec_iv = &vec_iv_buf;
+    var vec_cap = reg_limit;
     if ((x86 && v3_opts) || arm_vec) && !tape.is_debug_preserved() {
-        // Loop-weighted disjoint-interval vector allocator (O(H log H) sort + tidx_ivset).
+        // Loop-weighted disjoint-interval vector allocator (O(H log H) sort + tidx_ivset),
+        // co-balanced against call-free scalar-FP demand on shared XMM/YMM (x86-64) and V16..V31 (AArch64).
         let v_lo_buf: Array<U32> = [];
         let v_hi_buf: Array<U32> = [];
         let v_w_buf: Array<U32> = [];
@@ -1544,8 +1844,11 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
         if reg_limit != 0u32 {
             tidx_ivset_init(vec_iv, reg_limit, end_t + 1u32);
         }
+        var vec_param_seen = false;
         home = 0;
         while home < homes {
+            invariant home <= homes;
+            decreases homes - home;
             if home < arity {
                 while omitted != 0 && ordinal < given && ordinal < 6 && (omitted & (1u32 << ordinal)) != 0 {
                     ordinal = ordinal + 1;
@@ -1553,6 +1856,7 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
             }
             let is_v = if home < arity { ordinal < given && vector_type(repr_type(module, parameter_type(module, function, ordinal))) }
             else { slots[home - arity] == 123 };
+            if home < arity && is_v { vec_param_seen = true; }
             if home < arity && ordinal < given { ordinal = ordinal + 1; }
             v_is.push(if is_v { 1u32 } else { 0u32 });
             v_lo.push(if is_v && home < arity { 0u32 } else { end_t });
@@ -1560,8 +1864,12 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
             v_w.push(0);
             home = home + 1;
         }
-        var srow = TAPE_FIRST_NODE;
+        var vec_min_lo = end_t;
+        var vec_max_hi = 0u32;
+        var srow = if end_t >= TAPE_FIRST_NODE { TAPE_FIRST_NODE } else { end_t };
         while srow < end_t {
+            invariant srow <= end_t;
+            decreases end_t - srow;
             let sop = (&tape.items[srow]).kind.raw();
             let sty = (&tape.items[srow]).item_type.raw();
             let sp3 = (&tape.items[srow]).prop_3;
@@ -1586,13 +1894,28 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
                     if srow < v_lo[sh] { v_lo[sh] = srow; }
                     if last > v_hi[sh] { v_hi[sh] = last; }
                     let s1_u = simd_unalias(tape, (&tape.items[srow]).prop_1);
-                    let const_splat = sop == OP_VEC_SPLAT && (&tape.items[s1_u]).kind.raw() == OP_CONST &&
-                        (constant_bits_at_it(tape, s1_u) == 0u64 ||
-                            (x86 && v3_opts && sty != TY_F16X8));
-                    if const_splat { v_w[sh] = v_w[sh] + 1; }
-                    else {
+                    let is_c_splat = sop == OP_VEC_SPLAT && s1_u >= TAPE_FIRST_NODE && s1_u < end_t &&
+                        (&tape.items[s1_u]).kind.raw() == OP_CONST;
+                    let cbits_s = if is_c_splat { constant_bits_at_it(tape, s1_u) } else { 1u64 };
+                    let const_splat = is_c_splat && (cbits_s == 0u64 ||
+                        (x86 && v3_opts && sty != TY_F16X8) ||
+                        (arm_vec && arm_const_splat_movi(sty, cbits_s) != 0u32));
+                    let fold_load = x86 && v3_opts && x86_vec_load_will_fold(tape, srow);
+                    if const_splat {
+                        if x86 && v3_opts && mult > 1u32 && x86_const_splat_needs_reg_in_loop(tape, srow) {
+                            let cs_w = mult * (1u32 + (sp3 & 63u32));
+                            if v_w[sh] < 0x3FFF_FFFFu32 { v_w[sh] = v_w[sh] + cs_w; }
+                        } else if v_w[sh] < 0x3FFF_FFFFu32 {
+                            v_w[sh] = v_w[sh] + 1u32;
+                        }
+                    } else if fold_load {
+                        if v_w[sh] < 0x3FFF_FFFFu32 { v_w[sh] = v_w[sh] + 1u32; }
+                    } else {
+                        if srow < vec_min_lo { vec_min_lo = srow; }
+                        if last > vec_max_hi { vec_max_hi = last; }
                         let base_w = mult * (1u32 + (sp3 & 63));
-                        v_w[sh] = v_w[sh] + (if sop == OP_PHI && mult > 1u32 { base_w * 4u32 } else { base_w });
+                        let add_w = if sop == OP_PHI && mult > 1u32 { base_w * 4u32 } else { base_w };
+                        if v_w[sh] < 0x3FFF_FFFFu32 { v_w[sh] = v_w[sh] + add_w; }
                     }
                 }
             } else if sop == 23 {
@@ -1606,7 +1929,7 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
                             if dh < homes && v_is[dh] != 0 {
                                 if srow < v_lo[dh] { v_lo[dh] = srow; }
                                 if srow > v_hi[dh] { v_hi[dh] = srow; }
-                                v_w[dh] = v_w[dh] + ew;
+                                if v_w[dh] < 0x3FFF_FFFFu32 { v_w[dh] = v_w[dh] + ew; }
                             }
                         }
                     }
@@ -1617,17 +1940,34 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
         }
         home = 0;
         while home < homes {
+            invariant home <= homes;
+            decreases homes - home;
             if v_is[home] != 0 && v_lo[home] < v_hi[home] {
                 v_hi[home] = tidx_widen_interval_end_it(tidx, v_lo[home], v_hi[home]);
             }
             home = home + 1;
         }
+        let sf_lo_buf: Array<U32> = [];
+        let sf_hi_buf: Array<U32> = [];
+        let sf_w_buf: Array<U32> = [];
+        let sf_ord_buf: Array<U32> = [];
+        let sf_lo = &sf_lo_buf;
+        let sf_hi = &sf_hi_buf;
+        let sf_w = &sf_w_buf;
+        let sf_ord = &sf_ord_buf;
+        let sf_dem = VecSfDemand::{ lo: sf_lo; hi: sf_hi; w: sf_w; ord: sf_ord };
+        let sf_cnt = if reg_limit > 1u32 && tape.header_has_flag(TAPE_FLAG_HAS_FLOAT) {
+            vec_collect_scalar_fp_demand(vctx, calls, homes, &sf_dem)
+        } else { 0u32 };
+        let shared_start = if x86 && base < 4u32 { 4u32 - base } else { 0u32 };
         let placed_buf: Array<U32> = [];
         let placed = &placed_buf;
         let vord_buf: Array<U32> = [];
         let vord = &vord_buf;
         home = 0;
         while home < homes {
+            invariant home <= homes;
+            decreases homes - home;
             placed.push(0);
             if v_is[home] != 0 && assigned[home] == 0 && v_lo[home] <= v_hi[home] {
                 vord.push(home);
@@ -1635,31 +1975,67 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
             home = home + 1;
         }
         vec_sort_by_weight_desc(vord, v_w);
+        let vord_n = vord.length;
+        let sf_n = if sf_cnt != 0u32 { sf_ord.length } else { 0u32 };
+        // Partition top shared registers (`vec_cap..reg_limit-1`) contiguously for scalar FP
+        // only when a call-free scalar-FP home beats the marginal vector home (`vord[vec_cap - 1]`).
+        // Keeping vector registers contiguous bottom-up (`0..vec_cap-1`) prevents top-of-bank XMM
+        // fragmentation (so `x86_assign_float_xmm_homes` retains contiguous `xmm14..xmm15` for locals)
+        // and avoids stealing inner-loop YMM registers for lower-depth scalar floats.
+        var sfi = 0u32;
+        while sfi < sf_n && vec_cap > shared_start + 1u32 {
+            invariant sfi <= sf_n && vec_cap <= reg_limit;
+            decreases sf_n - sfi;
+            let sf_h = sf_ord[sfi];
+            let sf_overlaps_vec = arm_vec || vec_param_seen || vec_min_lo > vec_max_hi ||
+                !(sf_hi[sf_h] < vec_min_lo || sf_lo[sf_h] > vec_max_hi);
+            if sf_overlaps_vec {
+                if vord_n < vec_cap { break; }
+                let mv = vord[vec_cap - 1u32];
+                // On x86-64 Linux, keeping `ymm15` free unlocks `x86_assign_float_xmm_homes` across
+                // the whole function (`(used_xmm_mask & 65520) != 65520`), so use 1:1 threshold for
+                // the first top register and >2x scalar-FP advantage for any additional top register.
+                let beats = if x86 && !x86_win_abi && vec_cap == reg_limit {
+                    sf_w[sf_h] >= v_w[mv]
+                } else {
+                    (sf_w[sf_h] >> 1) > v_w[mv]
+                };
+                if !beats { break; }
+                vec_cap = vec_cap - 1u32;
+            }
+            sfi = sfi + 1u32;
+        }
         var voi = 0u32;
-        while voi < vord.length {
+        while voi < vord_n {
+            invariant voi <= vord_n;
+            decreases vord_n - voi;
             let best = vord[voi];
             let vlo_i = v_lo[best];
             let vhi_i = v_hi[best];
-            var chosen = reg_limit;
+            var chosen = vec_cap;
             var yr = 0u32;
-            while yr < reg_limit {
+            while yr < vec_cap {
+                invariant yr <= vec_cap;
+                decreases vec_cap - yr;
                 if !tidx_ivset_overlaps(vec_iv, yr, vlo_i, vhi_i) {
                     chosen = yr;
                     break;
                 }
-                yr = yr + 1;
+                yr = yr + 1u32;
             }
-            if chosen < reg_limit {
+            if chosen < vec_cap {
                 placed[best] = U32_SIGN_BIT | (base + chosen);
                 tidx_ivset_insert(vec_iv, chosen, vlo_i, vhi_i);
-                if chosen + 1 > vector_regs { vector_regs = chosen + 1; }
+                if chosen + 1u32 > vector_regs { vector_regs = chosen + 1u32; }
             } else {
-                placed[best] = 1; // mark stack-spilled
+                placed[best] = 1u32; // mark stack-spilled
             }
             voi = voi + 1u32;
         }
         home = 0;
         while home < homes {
+            invariant home <= homes;
+            decreases homes - home;
             var place = 0u32;
             if v_is[home] != 0 {
                 if placed[home] >= U32_SIGN_BIT {
@@ -1736,53 +2112,132 @@ fn place_native_vectors(vctx: &VecPlaceCtx, arity: U32, context: U64) -> U32 {
                 }
             }
         }
-        row = TAPE_FIRST_NODE;
+        // Phase 2: Weight-sorted live-range hole packing for spilled single-def vector instructions
+        // (skipping cheap const splats and foldable x86-64 memory loads, respecting scalar-FP reservations).
+        let p2_rows_buf: Array<U32> = [];
+        let p2_stops_buf: Array<U32> = [];
+        let p2_w_buf: Array<U32> = [];
+        let p2_ord_buf: Array<U32> = [];
+        let p2_rows = &p2_rows_buf;
+        let p2_stops = &p2_stops_buf;
+        let p2_w = &p2_w_buf;
+        let p2_ord = &p2_ord_buf;
+        row = if tlen >= TAPE_FIRST_NODE { TAPE_FIRST_NODE } else { tlen };
         while row < tlen {
+            invariant row <= tlen;
+            decreases tlen - row;
             let op = (&tape.items[row]).kind.raw();
             let rh = (&tape.items[row]).prop_5;
-            if is_instruction(op) && op != 513 && vector_type((&tape.items[row]).item_type.raw()) && (&tape.items[row]).prop_3 != 0 &&
-                rh != 0 && rh < U32_SIGN_BIT {
+            let rty = (&tape.items[row]).item_type.raw();
+            let rp3 = (&tape.items[row]).prop_3;
+            if is_instruction(op) && op != 513u32 && vector_type(rty) && rp3 != 0u32 &&
+                rh != 0u32 && rh < U32_SIGN_BIT {
+                let s1_p = simd_unalias(tape, (&tape.items[row]).prop_1);
+                let is_cs_p = op == OP_VEC_SPLAT && s1_p >= TAPE_FIRST_NODE && s1_p < tlen &&
+                    (&tape.items[s1_p]).kind.raw() == OP_CONST;
+                let cb_p = if is_cs_p { constant_bits_at_it(tape, s1_p) } else { 1u64 };
+                let skip_p = (is_cs_p && (cb_p == 0u64 ||
+                    (x86 && v3_opts && rty != TY_F16X8) ||
+                    (arm_vec && arm_const_splat_movi(rty, cb_p) != 0u32))) ||
+                    (x86 && v3_opts && x86_vec_load_will_fold(tape, row));
                 var stop = (&tape.items[row]).prop_4;
-                if stop >= row {
-                    if reint_head.length != 0 {
+                if !skip_p && stop >= row {
+                    if reint_head.length != 0u32 {
                         var rn = reint_head[row];
-                        while rn != 0 {
-                            let cr = reint_row[rn - 1];
+                        while rn != 0u32 {
+                            let cr = reint_row[rn - 1u32];
                             if cr > stop { break; }
                             if (&tape.items[cr]).prop_4 > stop { stop = (&tape.items[cr]).prop_4; }
-                            rn = reint_next[rn - 1];
+                            rn = reint_next[rn - 1u32];
                         }
                     }
                     stop = tidx_widen_interval_end_it(tidx, row, stop);
                     if !x86_span_crosses_call(calls, row, stop) {
-                        var chosen_p = reg_limit;
-                        var yr_p = 0u32;
-                        while yr_p < reg_limit {
-                            if !tidx_ivset_overlaps(vec_iv, yr_p, row, stop) {
-                                chosen_p = yr_p;
-                                break;
-                            }
-                            yr_p = yr_p + 1;
-                        }
-                        if chosen_p < reg_limit {
-                            let new_h = U32_SIGN_BIT | (base + chosen_p);
-                            (&tape.items[row]).prop_5 = new_h;
-                            if reint_head.length != 0 {
-                                var rn = reint_head[row];
-                                while rn != 0 {
-                                    let cr = reint_row[rn - 1];
-                                    if cr > stop { break; }
-                                    (&tape.items[cr]).prop_5 = new_h;
-                                    rn = reint_next[rn - 1];
-                                }
-                            }
-                            tidx_ivset_insert(vec_iv, chosen_p, row, stop);
-                            assigned.push(new_h);
-                        }
+                        let dm_p = vec_tidx_nest_pow8(tidx, row);
+                        let um_p = vec_tidx_nest_pow8(tidx, stop);
+                        let m_p = if um_p > dm_p { um_p } else { dm_p };
+                        let idx_p = p2_rows.length;
+                        p2_rows.push(row);
+                        p2_stops.push(stop);
+                        p2_w.push(m_p * (1u32 + (rp3 & 63u32)));
+                        p2_ord.push(idx_p);
                     }
                 }
             }
             row = row + 1u32;
+        }
+        vec_sort_by_weight_desc(p2_ord, p2_w);
+        let p2_n = p2_ord.length;
+        var pi2 = 0u32;
+        while pi2 < p2_n {
+            invariant pi2 <= p2_n;
+            decreases p2_n - pi2;
+            let k2 = p2_ord[pi2];
+            let prow = p2_rows[k2];
+            let pstop = p2_stops[k2];
+            var chosen_p = vec_cap;
+            var yr_p = 0u32;
+            while yr_p < vec_cap {
+                invariant yr_p <= vec_cap;
+                decreases vec_cap - yr_p;
+                if !tidx_ivset_overlaps(vec_iv, yr_p, prow, pstop) {
+                    chosen_p = yr_p;
+                    break;
+                }
+                yr_p = yr_p + 1u32;
+            }
+            if chosen_p < vec_cap {
+                let new_h = U32_SIGN_BIT | (base + chosen_p);
+                (&tape.items[prow]).prop_5 = new_h;
+                if reint_head.length != 0u32 {
+                    var rn = reint_head[prow];
+                    while rn != 0u32 {
+                        let cr = reint_row[rn - 1u32];
+                        if cr > pstop { break; }
+                        (&tape.items[cr]).prop_5 = new_h;
+                        rn = reint_next[rn - 1u32];
+                    }
+                }
+                tidx_ivset_insert(vec_iv, chosen_p, prow, pstop);
+                assigned.push(new_h);
+            }
+            pi2 = pi2 + 1u32;
+        }
+        // Post-allocation ymm0 forwarding for spilled single-use adjacent vector ops on x86-64 AVX2:
+        // eliminates store-to-stack + immediate reload without changing `min_base` or `used_xmm_mask`.
+        if x86 && v3_opts {
+            row = if tlen >= TAPE_FIRST_NODE { TAPE_FIRST_NODE } else { tlen };
+            while row < tlen {
+                invariant row <= tlen;
+                decreases tlen - row;
+                let rh_f = (&tape.items[row]).prop_5;
+                if rh_f != 0u32 && rh_f < U32_SIGN_BIT &&
+                    ((&tape.items[row]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1u32 &&
+                    x86_vec_ymm0_producer_ok(tape, row) {
+                    let qnxt = native_next_real_it(tape, row);
+                    if qnxt != 0u32 && (&tape.items[row]).prop_4 == qnxt && (&tape.items[qnxt]).prop_3 != 0u32 {
+                        let nop = (&tape.items[qnxt]).kind.raw();
+                        let nty = (&tape.items[qnxt]).item_type.raw();
+                        if ((nop >= 515u32 && nop <= 523u32) || (nop >= OP_VEC_SMIN && nop <= OP_VEC_UMAX)) &&
+                            nty != TY_F16X8 && x86_vex_vec_bin_spec(nop, nty) != 0u32 &&
+                            !(nop == OP_VEC_MUL && (nty == TY_I64X2 || nty == TY_U64X2 || nty == TY_U64X4)) {
+                            let nl = simd_unalias(tape, (&tape.items[qnxt]).prop_1);
+                            let nr = simd_unalias(tape, (&tape.items[qnxt]).prop_2);
+                            if nl != nr && (nl == row || nr == row) {
+                                let other = if nl == row { nr } else { nl };
+                                let oh = (&tape.items[other]).prop_5;
+                                let is_fp_n = nty == TY_F32X4 || nty == TY_F64X2 || nty == TY_F64X4;
+                                let comm_n = nop == OP_VEC_ADD || nop == OP_VEC_MUL || (nop >= OP_VEC_AND && nop <= OP_VEC_XOR) ||
+                                    nop == OP_VEC_CMPEQ || (nop >= OP_VEC_SMIN && !is_fp_n);
+                                if oh != U32_SIGN_BIT && (oh >= U32_SIGN_BIT || nl == row || comm_n || base >= 2u32) {
+                                    (&tape.items[row]).prop_5 = U32_SIGN_BIT;
+                                }
+                            }
+                        }
+                    }
+                }
+                row = row + 1u32;
+            }
         }
     }
     extent
@@ -1834,10 +2289,11 @@ fn x86_collect_vec_call_saves(tape: &InstructionTape, module: Words, out_rows: W
         if op == OP_CALL {
             let callee = (&tape.items[row]).prop_1;
             let noreturn = (module[callee + 22] & U32_BIT29) != 0;
+            let no_xmm = (module[callee + MOD_FN_SIG_FLAGS] & MOD_FLAG_NO_XMM) != 0;
             let inline_raw = module[callee + MOD_FN_KIND] == MOD_KIND_EXTERN && module[callee + MOD_FN_BODY_STORE] != 0 &&
                 module[callee + MOD_FN_BODY_STORE] != RAW_CALL_U32 &&
                 module[callee + MOD_FN_BODY_STORE] != raw_symbol_opcode();
-            if !noreturn && !inline_raw {
+            if !noreturn && !no_xmm && !inline_raw {
                 c_rows.push(row);
                 c_masks.push(0);
             }
@@ -2837,6 +3293,13 @@ fn arm_vector_instruction_direct(code: Words, tape: &InstructionTape, row: U32, 
         return ret_ok;
     }
     if op == 512 && shape != 41 {
+        if !tape.is_debug_preserved() && (&tape.items[source]).kind.raw() == OP_CONST {
+            let movi = arm_const_splat_movi(shape, constant_bits_at_it(tape, source));
+            if movi != 0u32 {
+                arm_word(code, movi | dreg);
+                return ret_ok;
+            }
+        }
         if (shape == 42 || shape == 43) && float_type((&tape.items[source]).item_type.raw()) {
             let sf = arm_fp_operand(code, tape, source, 0);
             let dup_b = if shape == 43 { 1309148160u32 } else { 1308886016u32 }; // dup vD.2d/4s, vS.d/s[0]

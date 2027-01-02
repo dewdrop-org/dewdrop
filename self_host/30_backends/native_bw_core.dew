@@ -523,51 +523,404 @@ fn native_bw_init_rows_and_cfg(tape: &InstructionTape, bw_rows: Words, mode: U32
     }
 }
 
-// Check if `row` (`OP_EDGE`) can safely use direct backward move emission:
-// acyclic, non-vector, <= 8 moves, and destination homes pairwise disjoint from source & each other.
+// Parallel-copy edge scheduling constants & micro-ops (shared across x86-64, AArch64, RV64).
+const NATIVE_BW_EDGE_MAX_MOVES: U32 = 32
+const NATIVE_BW_EDGE_LOC_NONE: U32 = U32_MAX
+
+// Per-move flags for `native_bw_schedule_edge`:
+const NATIVE_BW_EMF_FP: U32 = 1             // FP/SIMD register class for cycle scratch
+const NATIVE_BW_EMF_CLOB_GP_XFER: U32 = 2   // Emitting this move clobbers `xfer_gp`
+const NATIVE_BW_EMF_CLOB_FP_XFER: U32 = 4   // Emitting this move clobbers `xfer_fp`
+
+// Output micro-op tags (`out_ops`, stride 2 words: [tag, payload]):
+const NATIVE_BW_EOP_MOVE: U32 = 0       // payload = idx | (override_reg << 8)  (32 = original src)
+const NATIVE_BW_EOP_SAVE_GP: U32 = 1    // payload = idx | (tmp_gp << 8)
+const NATIVE_BW_EOP_CLOSE_GP: U32 = 2   // payload = idx | (tmp_gp << 8)
+const NATIVE_BW_EOP_SAVE_FP: U32 = 3    // payload = idx | (tmp_fp << 8)
+const NATIVE_BW_EOP_CLOSE_FP: U32 = 4   // payload = idx | (tmp_fp << 8)
+const NATIVE_BW_EOP_RELOC_GP: U32 = 5   // payload = from_gp | (to_gp << 8)
+const NATIVE_BW_EOP_RELOC_FP: U32 = 6   // payload = from_fp | (to_fp << 8)
+
+struct NativeBwEdgeSched {
+    src_loc: Words;
+    dst_loc: Words;
+    move_flags: Words;
+    out_ops: Words;
+}
+
+// Pick the lowest free register bit in `mask`, excluding `avoid_reg` (< 32).
+fn native_bw_pick_free_reg(mask: U32, avoid_reg: U32) -> U32 {
+    returns(r => r <= 32u32)
+    let m0 = if avoid_reg < 32u32 { mask & (U32_MAX ^ (1u32 << avoid_reg)) } else { mask };
+    var m = m0;
+    var r = 0u32;
+    while r < 32u32 && m != 0u32 {
+        invariant r <= 32u32
+        decreases 32u32 - r
+        if (m & 1u32) != 0u32 { return r; }
+        m = m >> 1u32;
+        r = r + 1u32;
+    }
+    32u32
+}
+
+// Check if `row` (`OP_EDGE`) can safely use scheduled backward move emission:
+// non-vector, <= 32 needed moves, pairwise distinct destination homes, supporting both
+// acyclic dependency chains and cyclic phi permutations via scratch-register cycle breaking.
 fn native_bw_can_simple_edge(tape: &InstructionTape, row: U32) -> Bool {
+    let n_nodes = tape.len();
+    if row < TAPE_FIRST_NODE || row >= n_nodes { return false; }
     let op = (&tape.items[row]).kind.raw();
     if op != OP_EDGE { return false; }
     if ((&tape.items[row]).prop_5 & U32_BIT30) != 0u32 { return false; }
     let first = (&tape.items[row]).prop_3;
     if first == 0u32 { return true; }
     prove op == OP_EDGE && first >= 1u32;
+    let dst_homes: Array<U32> = [];
     var cnt = 0u32;
     var mv = first;
-    while mv != 0u32 {
+    var steps = 0u32;
+    while mv != 0u32 && steps < n_nodes {
+        invariant steps <= n_nodes && cnt <= NATIVE_BW_EDGE_MAX_MOVES
+        decreases n_nodes - steps
+        if mv >= n_nodes { return false; }
         if native_move_needed_it(tape, mv) {
             let dst = (&tape.items[mv]).prop_6;
-            if dst == 0u32 || vector_type((&tape.items[dst]).item_type.raw()) { return false; }
+            if dst == 0u32 || dst >= n_nodes || vector_type((&tape.items[dst]).item_type.raw()) { return false; }
             let dh = (&tape.items[dst]).prop_5;
             if dh == 0u32 { return false; }
             let inp = tape.unalias(NodeId::NodeId((&tape.items[mv]).prop_1)).raw();
-            if vector_type((&tape.items[inp]).item_type.raw()) { return false; }
+            if inp >= n_nodes || vector_type((&tape.items[inp]).item_type.raw()) { return false; }
             let iop = (&tape.items[inp]).kind.raw();
             if iop != OP_CONST && iop != OP_PARAM && (&tape.items[inp]).prop_5 == 0u32 { return false; }
+            if cnt >= NATIVE_BW_EDGE_MAX_MOVES { return false; }
+            var di = 0u32;
+            while di < cnt {
+                invariant di <= cnt
+                decreases cnt - di
+                if dst_homes[di] == dh { return false; }
+                di = di + 1u32;
+            }
+            dst_homes.push(dh);
             cnt = cnt + 1u32;
-            if cnt > 8u32 { return false; }
         }
         mv = (&tape.items[mv]).prop_2;
+        steps = steps + 1u32;
     }
-    if cnt <= 1u32 { return true; }
-    var m1 = first;
-    while m1 != 0u32 {
-        if native_move_needed_it(tape, m1) {
-            let dh1 = (&tape.items[(&tape.items[m1]).prop_6]).prop_5;
-            var m2 = first;
-            while m2 != 0u32 {
-                if m2 != m1 && native_move_needed_it(tape, m2) {
-                    let sh2 = scalar_move_home_it(tape, (&tape.items[m2]).prop_1);
-                    if sh2 != U32_MAX && sh2 == dh1 { return false; }
-                    let dh2 = (&tape.items[(&tape.items[m2]).prop_6]).prop_5;
-                    if dh2 == dh1 { return false; }
-                }
-                m2 = (&tape.items[m2]).prop_2;
+    mv == 0u32
+}
+
+// Schedule a parallel-copy edge of `n` (`<= 32`) moves into an exact simultaneous-assignment
+// micro-op sequence in `sched.out_ops`:
+//   - Self-moves (`src_loc == dst_loc`) are skipped.
+//   - Acyclic dependency chains are emitted in topological order with zero temporaries.
+//   - Disjoint cycles are broken using one verified free scratch register of the required
+//     register class (GP vs FP), ensuring no scratch reg collides with live-in/live-out,
+//     any move's source/destination, or a transfer register clobbered inside the cycle.
+//   - Returns `false` fail-closed if duplicate destinations exist or no safe scratch register
+//     is available (caller falls back to stack-buffered copy).
+fn native_bw_schedule_edge(
+    sched: &NativeBwEdgeSched,
+    n: U32,
+    gp_free_in: U32,
+    fp_free_in: U32,
+    xfer_regs: U32
+) -> Bool {
+    let _ = reset_words(sched.out_ops, 0u32);
+    if n == 0u32 { return true; }
+    if n > NATIVE_BW_EDGE_MAX_MOVES { return false; }
+    let src_loc = sched.src_loc;
+    let dst_loc = sched.dst_loc;
+    let move_flags = sched.move_flags;
+    let out_ops = sched.out_ops;
+    if src_loc.length < n || dst_loc.length < n || move_flags.length < n { return false; }
+    prove n >= 1u32 && n <= NATIVE_BW_EDGE_MAX_MOVES;
+
+    let xfer_gp = xfer_regs & 63u32;
+    let xfer_fp = (xfer_regs >> 8u32) & 63u32;
+    let xfer_gp_loc = if xfer_gp < 32u32 { HOME_GP_TAG | xfer_gp } else { U32_MAX };
+    let xfer_fp_loc = if xfer_fp < 32u32 { HOME_XMM_TAG | xfer_fp } else { U32_MAX };
+
+    var gp_free = gp_free_in;
+    var fp_free = fp_free_in;
+    var pending = 0u32;
+    var xfer_gp_dst = n;
+    var xfer_fp_dst = n;
+    var clob_gp_cnt = 0u32;
+    var clob_gp_idx = n;
+    var clob_fp_cnt = 0u32;
+    var clob_fp_idx = n;
+    let override_reg: Array<U32> = [];
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let sl = src_loc[i];
+        let dl = dst_loc[i];
+        if dl == NATIVE_BW_EDGE_LOC_NONE { return false; }
+        if dl == xfer_gp_loc { xfer_gp_dst = i; }
+        if dl == xfer_fp_loc { xfer_fp_dst = i; }
+        // Defense in depth: never pick any physical reg referenced by any move (including self-moves).
+        if sl >= HOME_GP_TAG && sl < HOME_XMM_TAG {
+            gp_free = gp_free & (U32_MAX ^ (1u32 << (sl & 31u32)));
+        } else if sl >= HOME_XMM_TAG && sl != U32_MAX {
+            fp_free = fp_free & (U32_MAX ^ (1u32 << (sl & 31u32)));
+        }
+        if dl >= HOME_GP_TAG && dl < HOME_XMM_TAG {
+            gp_free = gp_free & (U32_MAX ^ (1u32 << (dl & 31u32)));
+        } else if dl >= HOME_XMM_TAG && dl != U32_MAX {
+            fp_free = fp_free & (U32_MAX ^ (1u32 << (dl & 31u32)));
+        }
+        // Reject duplicate destinations (undefined parallel-copy aliasing).
+        var j = 0u32;
+        while j < i {
+            invariant j <= i
+            decreases i - j
+            if dst_loc[j] == dl { return false; }
+            j = j + 1u32;
+        }
+        if sl != dl {
+            pending = pending | (1u32 << i);
+            let mf = move_flags[i];
+            if (mf & NATIVE_BW_EMF_CLOB_GP_XFER) != 0u32 {
+                clob_gp_cnt = clob_gp_cnt + 1u32;
+                clob_gp_idx = i;
+            }
+            if (mf & NATIVE_BW_EMF_CLOB_FP_XFER) != 0u32 {
+                clob_fp_cnt = clob_fp_cnt + 1u32;
+                clob_fp_idx = i;
             }
         }
-        m1 = (&tape.items[m1]).prop_2;
+        override_reg.push(32u32);
+        i = i + 1u32;
     }
-    true
+    if xfer_gp_dst < n && (clob_gp_cnt > 1u32 || (clob_gp_cnt == 1u32 && clob_gp_idx != xfer_gp_dst)) {
+        return false;
+    }
+    if xfer_fp_dst < n && (clob_fp_cnt > 1u32 || (clob_fp_cnt == 1u32 && clob_fp_idx != xfer_fp_dst)) {
+        return false;
+    }
+
+    var budget = n + 4u32;
+    while pending != 0u32 && budget > 0u32 {
+        decreases budget
+        budget = budget - 1u32;
+
+        // Track whether any pending move still reads `xfer_gp` or `xfer_fp`.
+        var gp_xfer_cnt = 0u32;
+        var fp_xfer_cnt = 0u32;
+        i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            if ((pending >> i) & 1u32) != 0u32 {
+                let sl = src_loc[i];
+                if sl != U32_MAX && sl == xfer_gp_loc { gp_xfer_cnt = gp_xfer_cnt + 1u32; }
+                if sl != U32_MAX && sl == xfer_fp_loc { fp_xfer_cnt = fp_xfer_cnt + 1u32; }
+            }
+            i = i + 1u32;
+        }
+
+        // 1. Look for a ready move (unread destination, and does not clobber a live xfer reg).
+        // Prefer ready moves that consume `xfer_gp` or `xfer_fp` so transfer regs free up early.
+        var chosen = n;
+        var unread_blocked_gp = false;
+        var unread_blocked_fp = false;
+        i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            if ((pending >> i) & 1u32) != 0u32 {
+                let dl = dst_loc[i];
+                var blocked = false;
+                var j = 0u32;
+                while j < n {
+                    invariant j <= n
+                    decreases n - j
+                    if j != i && ((pending >> j) & 1u32) != 0u32 && src_loc[j] == dl {
+                        blocked = true;
+                        break;
+                    }
+                    j = j + 1u32;
+                }
+                if !blocked {
+                    let mf = move_flags[i];
+                    let sl = src_loc[i];
+                    let clob_gp = (mf & NATIVE_BW_EMF_CLOB_GP_XFER) != 0u32 &&
+                        (gp_xfer_cnt > 1u32 || (gp_xfer_cnt == 1u32 && sl != xfer_gp_loc));
+                    let clob_fp = (mf & NATIVE_BW_EMF_CLOB_FP_XFER) != 0u32 &&
+                        (fp_xfer_cnt > 1u32 || (fp_xfer_cnt == 1u32 && sl != xfer_fp_loc));
+                    if clob_gp {
+                        unread_blocked_gp = true;
+                    } else if clob_fp {
+                        unread_blocked_fp = true;
+                    } else {
+                        let reads_xfer = (sl != U32_MAX && (sl == xfer_gp_loc || sl == xfer_fp_loc));
+                        if chosen == n || reads_xfer {
+                            chosen = i;
+                            if reads_xfer { break; }
+                        }
+                    }
+                }
+            }
+            i = i + 1u32;
+        }
+
+        if chosen < n {
+            out_ops.push(NATIVE_BW_EOP_MOVE);
+            out_ops.push(chosen | (override_reg[chosen] << 8u32));
+            pending = pending & (U32_MAX ^ (1u32 << chosen));
+            continue;
+        }
+
+        // 2. If an unread move is only blocked by a live transfer register, relocate that transfer register.
+        if unread_blocked_gp && xfer_gp < 32u32 {
+            let rel_g = native_bw_pick_free_reg(gp_free, xfer_gp);
+            if rel_g >= 32u32 { return false; }
+            out_ops.push(NATIVE_BW_EOP_RELOC_GP);
+            out_ops.push(xfer_gp | (rel_g << 8u32));
+            gp_free = gp_free & (U32_MAX ^ (1u32 << rel_g));
+            i = 0u32;
+            while i < n {
+                invariant i <= n
+                decreases n - i
+                if ((pending >> i) & 1u32) != 0u32 && src_loc[i] == xfer_gp_loc {
+                    src_loc[i] = HOME_GP_TAG | rel_g;
+                    override_reg[i] = rel_g;
+                }
+                i = i + 1u32;
+            }
+            continue;
+        }
+        if unread_blocked_fp && xfer_fp < 32u32 {
+            let rel_f = native_bw_pick_free_reg(fp_free, xfer_fp);
+            if rel_f >= 32u32 { return false; }
+            out_ops.push(NATIVE_BW_EOP_RELOC_FP);
+            out_ops.push(xfer_fp | (rel_f << 8u32));
+            fp_free = fp_free & (U32_MAX ^ (1u32 << rel_f));
+            i = 0u32;
+            while i < n {
+                invariant i <= n
+                decreases n - i
+                if ((pending >> i) & 1u32) != 0u32 && src_loc[i] == xfer_fp_loc {
+                    src_loc[i] = HOME_XMM_TAG | rel_f;
+                    override_reg[i] = rel_f;
+                }
+                i = i + 1u32;
+            }
+            continue;
+        }
+
+        // 3. No unread destinations remain -> remaining pending moves are pure disjoint cycles.
+        // Pick cycle head `c0` (prefer a move whose source is already in a register).
+        var c0 = n;
+        i = 0u32;
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            if ((pending >> i) & 1u32) != 0u32 {
+                let is_reg_src = src_loc[i] >= HOME_GP_TAG && src_loc[i] != U32_MAX;
+                if c0 == n || is_reg_src {
+                    c0 = i;
+                    if is_reg_src { break; }
+                }
+            }
+            i = i + 1u32;
+        }
+        if c0 >= n { return false; }
+
+        // Pre-scan the cycle to detect whether any other move in it clobbers `xfer_gp` / `xfer_fp`.
+        var cyc_clob_gp = false;
+        var cyc_clob_fp = false;
+        var scan_loc = src_loc[c0];
+        var scan_steps = 0u32;
+        var scan_ok = false;
+        while scan_steps < n {
+            invariant scan_steps <= n
+            decreases n - scan_steps
+            if scan_loc == dst_loc[c0] {
+                scan_ok = true;
+                break;
+            }
+            var nxt = n;
+            var sj = 0u32;
+            while sj < n {
+                invariant sj <= n
+                decreases n - sj
+                if sj != c0 && ((pending >> sj) & 1u32) != 0u32 && dst_loc[sj] == scan_loc {
+                    nxt = sj;
+                    break;
+                }
+                sj = sj + 1u32;
+            }
+            if nxt >= n { return false; }
+            let nmf = move_flags[nxt];
+            if (nmf & NATIVE_BW_EMF_CLOB_GP_XFER) != 0u32 { cyc_clob_gp = true; }
+            if (nmf & NATIVE_BW_EMF_CLOB_FP_XFER) != 0u32 { cyc_clob_fp = true; }
+            scan_loc = src_loc[nxt];
+            scan_steps = scan_steps + 1u32;
+        }
+        if !scan_ok { return false; }
+        if (cyc_clob_gp && gp_xfer_cnt != 0u32) || (cyc_clob_fp && fp_xfer_cnt != 0u32) {
+            return false;
+        }
+
+        let c0_is_fp = (move_flags[c0] & NATIVE_BW_EMF_FP) != 0u32;
+        var tmp = 32u32;
+        if c0_is_fp {
+            tmp = native_bw_pick_free_reg(fp_free, xfer_fp);
+            if tmp >= 32u32 && !cyc_clob_fp && xfer_fp < 32u32 && ((fp_free >> xfer_fp) & 1u32) != 0u32 {
+                tmp = xfer_fp;
+            }
+            if tmp >= 32u32 { return false; }
+            out_ops.push(NATIVE_BW_EOP_SAVE_FP);
+            out_ops.push(c0 | (tmp << 8u32));
+        } else {
+            tmp = native_bw_pick_free_reg(gp_free, xfer_gp);
+            if tmp >= 32u32 && !cyc_clob_gp && xfer_gp < 32u32 && ((gp_free >> xfer_gp) & 1u32) != 0u32 {
+                tmp = xfer_gp;
+            }
+            if tmp >= 32u32 { return false; }
+            out_ops.push(NATIVE_BW_EOP_SAVE_GP);
+            out_ops.push(c0 | (tmp << 8u32));
+        }
+
+        var freed = src_loc[c0];
+        var csteps = 0u32;
+        while freed != dst_loc[c0] && csteps < n {
+            invariant csteps <= n
+            decreases n - csteps
+            var cur = n;
+            var cj = 0u32;
+            while cj < n {
+                invariant cj <= n
+                decreases n - cj
+                if cj != c0 && ((pending >> cj) & 1u32) != 0u32 && dst_loc[cj] == freed {
+                    cur = cj;
+                    break;
+                }
+                cj = cj + 1u32;
+            }
+            if cur >= n { return false; }
+            out_ops.push(NATIVE_BW_EOP_MOVE);
+            out_ops.push(cur | (override_reg[cur] << 8u32));
+            pending = pending & (U32_MAX ^ (1u32 << cur));
+            freed = src_loc[cur];
+            csteps = csteps + 1u32;
+        }
+        if freed != dst_loc[c0] { return false; }
+
+        if c0_is_fp {
+            out_ops.push(NATIVE_BW_EOP_CLOSE_FP);
+            out_ops.push(c0 | (tmp << 8u32));
+        } else {
+            out_ops.push(NATIVE_BW_EOP_CLOSE_GP);
+            out_ops.push(c0 | (tmp << 8u32));
+        }
+        pending = pending & (U32_MAX ^ (1u32 << c0));
+    }
+
+    pending == 0u32
 }
 
 fn native_bw_touch_row_use(tape: &InstructionTape, val_raw: U32, cur_seg: U32, bw_rows: Words) -> Unit {

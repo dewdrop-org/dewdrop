@@ -805,6 +805,115 @@ fn sl_heap_pop_u32(h: Words, n_in: U32) -> U32 {
     top
 }
 
+struct SlHoleCtx {
+    hst: Words;
+    hnest: Words;
+    hseg_off: Words;
+    hseg_len: Words;
+    seg_pool: Words;
+    call_pfx: Words;
+    sl_ctx: SlItCtx;
+}
+
+local fn sl_track_hole_home(hole_list: Words, hst: Words, hi: U32, slen: U32, istart: U32) -> Unit {
+    if slen < 2u32 || slen > 16u32 { return; }
+    let hb2 = (hi << 2) + 2u32;
+    let hst_len = hst.length;
+    if hb2 >= hst_len { return; }
+    if (hst[hb2] & 2u32) != 0u32 { return; }
+    var len = hole_list.length;
+    if len >= 32u32 {
+        var ci = 0u32;
+        while ci < len {
+            invariant ci <= len
+            decreases len - ci
+            if ci >= hole_list.length { break; }
+            let eh = hole_list[ci];
+            let ehb = eh << 2;
+            if ehb + 2u32 >= hst_len || hst[ehb] < istart {
+                let last_i = len - 1u32;
+                if ci != last_i && last_i < hole_list.length { hole_list[ci] = hole_list[last_i]; }
+                len = last_i;
+                hole_list.truncate(len);
+                if ehb + 2u32 < hst_len {
+                    hst[ehb + 2u32] = hst[ehb + 2u32] & (U32_MAX ^ 2u32);
+                }
+            } else {
+                ci = ci + 1u32;
+            }
+        }
+    }
+    if len >= 32u32 { return; }
+    prove slen >= 2u32 && slen <= 16u32 && len < 32u32 && hb2 < hst_len
+    hst[hb2] = hst[hb2] | 2u32;
+    hole_list.push(hi);
+}
+
+// Find an active same-class GP home whose exact segment list has an internal dead hole
+// strictly containing `cand_seg` (`istop <= hst[hb]`) at the EXACT same loop nesting depth
+// (`hnest[hi] == r_nest`). Restricting to same loop depth and strictly internal holes avoids
+// widening enclosing intervals or coupling hot inner-loop values with colder outer homes.
+local fn sl_find_hole_home(
+    hc: &SlHoleCtx, hole_list: Words, cand_seg: U64, ikind_nest: U64
+) -> U32 {
+    returns(r => r <= U32_MAX)
+    let soff = u32_low(cand_seg);
+    let slen = u32_high(cand_seg);
+    if hole_list.length == 0u32 || slen == 0u32 || slen > 16u32 { return U32_MAX; }
+    let seg_pool = hc.seg_pool;
+    let stop_idx = soff + ((slen - 1u32) << 1) + 1u32;
+    if stop_idx >= seg_pool.length { return U32_MAX; }
+    let hst = hc.hst;
+    let hnest = hc.hnest;
+    let hseg_off = hc.hseg_off;
+    let hseg_len = hc.hseg_len;
+    let istart = seg_pool[soff];
+    let istop = seg_pool[stop_idx];
+    let ikind = u32_low(ikind_nest) & 3u32;
+    let r_phi_bit = u32_low(ikind_nest) & 4u32;
+    let r_nest = u32_high(ikind_nest);
+    var checked = 0u32;
+    var i = 0u32;
+    var len = hole_list.length;
+    while i < len {
+        invariant i <= len && checked <= 32u32
+        decreases len - i
+        if i >= hole_list.length { break; }
+        let hi = hole_list[i];
+        let hb = hi << 2;
+        if hi >= hseg_len.length || hi >= hseg_off.length || hi >= hnest.length || hb + 2u32 >= hst.length {
+            i = i + 1u32;
+            continue;
+        }
+        let hlen = hseg_len[hi];
+        if hst[hb] < istart || hlen < 2u32 || hlen > 16u32 {
+            let last_i = len - 1u32;
+            if i != last_i && last_i < hole_list.length { hole_list[i] = hole_list[last_i]; }
+            len = last_i;
+            hole_list.truncate(len);
+            hst[hb + 2u32] = hst[hb + 2u32] & (U32_MAX ^ 2u32);
+            continue;
+        }
+        if checked >= 32u32 { break; }
+        checked = checked + 1u32;
+        if istop <= hst[hb] && hnest[hi] == r_nest && (hst[hb + 2u32] & 4u32) == r_phi_bit {
+            var bridge_ok = true;
+            if ikind == 0u32 && r_nest != 0u32 && hc.sl_ctx.calls_len != 0u32 {
+                if hc.call_pfx.length == 0u32 { sl_build_call_prefix_it(hc.sl_ctx, hc.call_pfx); }
+                let hoff = hseg_off[hi];
+                if hoff < seg_pool.length && sl_calls_in_span_pfx(hc.call_pfx, seg_pool[hoff], hst[hb]) {
+                    bridge_ok = false;
+                }
+            }
+            if bridge_ok && seg_disjoint(seg_pool, u32_pair(hseg_off[hi], hlen), cand_seg) {
+                return hi;
+            }
+        }
+        i = i + 1u32;
+    }
+    U32_MAX
+}
+
 fn sl_drain_expired(
     act: &Array<U64>, free: Words, lens: Words, kind: U32, istart: U32
 ) -> Unit {
@@ -2355,12 +2464,26 @@ fn sl_assign_fixed_homes_it(
     }
     sl_sort_roots_by_start(order, items, seg_pool, order.length);
 
-    // Packed home state (stride 4: +0=end, +1=kind, +2=hot, +3=next_in_kind).
+    // Packed home state (stride 4: +0=end, +1=kind, +2=flags(bit0=hot, bit1=in_hole_list), +3=next_in_kind).
     // Fast flat list for small functions (<= 48 roots); per-kind active/free min-heaps for large functions (O(R log H)).
     let hst_buf: Array<U32> = [];
     let hst = &hst_buf;
     let hcost_buf: Array<U32> = [];
     let hcosts = &hcost_buf;
+    let hnest_buf: Array<U32> = [];
+    let hseg_off_buf: Array<U32> = [];
+    let hseg_len_buf: Array<U32> = [];
+    let hole0_buf: Array<U32> = [];
+    let hole3_buf: Array<U32> = [];
+    let hnest = &hnest_buf;
+    let hseg_off = &hseg_off_buf;
+    let hseg_len = &hseg_len_buf;
+    let hole0 = &hole0_buf;
+    let hole3 = &hole3_buf;
+    let hc = SlHoleCtx::{
+        hst: hst; hnest: hnest; hseg_off: hseg_off; hseg_len: hseg_len;
+        seg_pool: seg_pool; call_pfx: call_pfx; sl_ctx: sl_ctx;
+    };
     var h_cnt = 0u32;
     let base_locals = locals.length;
     var max_hot_gp = 0u32;
@@ -2382,7 +2505,9 @@ fn sl_assign_fixed_homes_it(
             let raw_kind = items[base + SL_ITEM_KIND];
             let is_xc = (items[base + SL_ITEM_FLAGS] & SL_FLAG_CROSS_CALL) != 0;
             let ikind = if raw_kind == 0 && is_xc { 3u32 } else { raw_kind };
-            let r_hot = items[base + SL_ITEM_NEST] != 0;
+            let r_nest = items[base + SL_ITEM_NEST];
+            let r_hot = r_nest != 0;
+            let r_phi_bit = if (&tape.items[iid]).kind.raw() == OP_PHI { 4u32 } else { 0u32 };
             let r_cost = items[base + SL_ITEM_COST];
 
             if collect_warns && r_hot {
@@ -2408,7 +2533,7 @@ fn sl_assign_fixed_homes_it(
                 let hb = hi << 2;
                 if hst[hb] < istart {
                     var avoid_bridge = false;
-                    if (ikind == 0 || ikind == 1) && (r_hot || hst[hb + 2] != 0) && sl_ctx.calls_len != 0 {
+                    if (ikind == 0 || ikind == 1) && (r_hot || (hst[hb + 2] & 1u32) != 0) && sl_ctx.calls_len != 0 {
                         if call_pfx.length == 0 { sl_build_call_prefix_it(sl_ctx, call_pfx); }
                         if sl_calls_in_span_pfx(call_pfx, hst[hb], istart) {
                             avoid_bridge = true;
@@ -2421,11 +2546,30 @@ fn sl_assign_fixed_homes_it(
                 }
                 hi = hst[hb + 3];
             }
+            var hole_reuse = false;
+            if chosen == U32_MAX && (ikind == 0 || ikind == 3) {
+                chosen = sl_find_hole_home(&hc, if ikind == 0 { hole0 } else { hole3 },
+                    u32_pair(soff, slen), u32_pair(ikind | r_phi_bit, r_nest));
+                if chosen != U32_MAX { hole_reuse = true; }
+            }
             if chosen != U32_MAX {
                 let cb = chosen << 2;
                 (&tape.items[iid]).prop_5 = arity + base_locals + chosen;
-                hst[cb] = istop;
-                if r_hot { hst[cb + 2] = 1; }
+                if hole_reuse {
+                    let merged_h = seg_merge(seg_pool, u32_pair(hseg_off[chosen], hseg_len[chosen]), u32_pair(soff, slen));
+                    hseg_off[chosen] = u32_low(merged_h);
+                    hseg_len[chosen] = u32_high(merged_h);
+                } else {
+                    hst[cb] = istop;
+                    hnest[chosen] = r_nest;
+                    hst[cb + 2] = (hst[cb + 2] & (U32_MAX ^ 4u32)) | r_phi_bit;
+                    if ikind == 0 || ikind == 3 {
+                        hseg_off[chosen] = soff;
+                        hseg_len[chosen] = slen;
+                        sl_track_hole_home(if ikind == 0 { hole0 } else { hole3 }, hst, chosen, slen, istart);
+                    }
+                }
+                if r_hot { hst[cb + 2] = hst[cb + 2] | 1u32; }
                 hcosts[chosen] = sl_sat_add_cost(hcosts[chosen], r_cost);
             } else {
                 let slot = locals.length;
@@ -2434,9 +2578,18 @@ fn sl_assign_fixed_homes_it(
                 free_next.push(0);
                 hst.push(istop);
                 hst.push(ikind);
-                hst.push(if r_hot { 1u32 } else { 0u32 });
+                hst.push((if r_hot { 1u32 } else { 0u32 }) | r_phi_bit);
                 hst.push(U32_MAX);
                 hcosts.push(r_cost);
+                hnest.push(r_nest);
+                if ikind == 0 || ikind == 3 {
+                    hseg_off.push(soff);
+                    hseg_len.push(slen);
+                    sl_track_hole_home(if ikind == 0 { hole0 } else { hole3 }, hst, h_cnt, slen, istart);
+                } else {
+                    hseg_off.push(0u32);
+                    hseg_len.push(0u32);
+                }
                 if kh[ikind] == U32_MAX {
                     kh[ikind] = h_cnt;
                 } else {
@@ -2476,7 +2629,9 @@ fn sl_assign_fixed_homes_it(
             let raw_kind = items[base + SL_ITEM_KIND];
             let is_xc = (items[base + SL_ITEM_FLAGS] & SL_FLAG_CROSS_CALL) != 0;
             let ikind = if raw_kind == 0 && is_xc { 3u32 } else { raw_kind };
-            let r_hot = items[base + SL_ITEM_NEST] != 0;
+            let r_nest = items[base + SL_ITEM_NEST];
+            let r_hot = r_nest != 0;
+            let r_phi_bit = if (&tape.items[iid]).kind.raw() == OP_PHI { 4u32 } else { 0u32 };
             let r_cost = items[base + SL_ITEM_COST];
 
             if ikind == 0 || ikind == 1 || (collect_warns && r_hot) {
@@ -2489,14 +2644,14 @@ fn sl_assign_fixed_homes_it(
                         while hlens[4] != 0 {
                             let fh = sl_heap_pop_u32(&free0, hlens[4]);
                             hlens[4] = hlens[4] - 1;
-                            if hst[(fh << 2) + 2] == 0 {
+                            if (hst[(fh << 2) + 2] & 1u32) == 0 {
                                 hlens[8] = sl_heap_push_u32(&free0_cold, hlens[8], fh);
                             }
                         }
                         while hlens[5] != 0 {
                             let fh1 = sl_heap_pop_u32(&free1, hlens[5]);
                             hlens[5] = hlens[5] - 1;
-                            if hst[(fh1 << 2) + 2] == 0 {
+                            if (hst[(fh1 << 2) + 2] & 1u32) == 0 {
                                 hlens[9] = sl_heap_push_u32(&free1_cold, hlens[9], fh1);
                             }
                         }
@@ -2510,7 +2665,7 @@ fn sl_assign_fixed_homes_it(
                     let fh = u32_low(top0);
                     let fend = u32_high(top0);
                     if has_prev_call && ((fend + 1) >> 1) <= prev_call_c {
-                        if hst[(fh << 2) + 2] == 0 {
+                        if (hst[(fh << 2) + 2] & 1u32) == 0 {
                             hlens[8] = sl_heap_push_u32(&free0_cold, hlens[8], fh);
                         }
                     } else {
@@ -2523,7 +2678,7 @@ fn sl_assign_fixed_homes_it(
                     let fh1 = u32_low(top1);
                     let fend1 = u32_high(top1);
                     if has_prev_call && ((fend1 + 1) >> 1) <= prev_call_c {
-                        if hst[(fh1 << 2) + 2] == 0 {
+                        if (hst[(fh1 << 2) + 2] & 1u32) == 0 {
                             hlens[9] = sl_heap_push_u32(&free1_cold, hlens[9], fh1);
                         }
                     } else {
@@ -2598,12 +2753,32 @@ fn sl_assign_fixed_homes_it(
                 }
             }
 
+            var hole_reuse = false;
+            if chosen == U32_MAX && (ikind == 0 || ikind == 3) {
+                chosen = sl_find_hole_home(&hc, if ikind == 0 { hole0 } else { hole3 },
+                    u32_pair(soff, slen), u32_pair(ikind | r_phi_bit, r_nest));
+                if chosen != U32_MAX { hole_reuse = true; }
+            }
+
             var home_id = chosen;
             if chosen != U32_MAX {
                 let cb = chosen << 2;
                 (&tape.items[iid]).prop_5 = arity + base_locals + chosen;
-                hst[cb] = istop;
-                if r_hot { hst[cb + 2] = 1; }
+                if hole_reuse {
+                    let merged_hb = seg_merge(seg_pool, u32_pair(hseg_off[chosen], hseg_len[chosen]), u32_pair(soff, slen));
+                    hseg_off[chosen] = u32_low(merged_hb);
+                    hseg_len[chosen] = u32_high(merged_hb);
+                } else {
+                    hst[cb] = istop;
+                    hnest[chosen] = r_nest;
+                    hst[cb + 2] = (hst[cb + 2] & (U32_MAX ^ 4u32)) | r_phi_bit;
+                    if ikind == 0 || ikind == 3 {
+                        hseg_off[chosen] = soff;
+                        hseg_len[chosen] = slen;
+                        sl_track_hole_home(if ikind == 0 { hole0 } else { hole3 }, hst, chosen, slen, istart);
+                    }
+                }
+                if r_hot { hst[cb + 2] = hst[cb + 2] | 1u32; }
                 hcosts[chosen] = sl_sat_add_cost(hcosts[chosen], r_cost);
             } else {
                 let slot = locals.length;
@@ -2613,16 +2788,27 @@ fn sl_assign_fixed_homes_it(
                 free_next.push(0);
                 hst.push(istop);
                 hst.push(ikind);
-                hst.push(if r_hot { 1u32 } else { 0u32 });
+                hst.push((if r_hot { 1u32 } else { 0u32 }) | r_phi_bit);
                 hst.push(U32_MAX);
                 hcosts.push(r_cost);
+                hnest.push(r_nest);
+                if ikind == 0 || ikind == 3 {
+                    hseg_off.push(soff);
+                    hseg_len.push(slen);
+                    sl_track_hole_home(if ikind == 0 { hole0 } else { hole3 }, hst, home_id, slen, istart);
+                } else {
+                    hseg_off.push(0u32);
+                    hseg_len.push(0u32);
+                }
                 h_cnt = h_cnt + 1;
             }
-            let act_key = u32_pair(home_id, istop);
-            if ikind == 0 { hlens[0] = sl_heap_push_u64(&act0, hlens[0], act_key); }
-            else if ikind == 1 { hlens[1] = sl_heap_push_u64(&act1, hlens[1], act_key); }
-            else if ikind == 2 { hlens[2] = sl_heap_push_u64(&act2, hlens[2], act_key); }
-            else { hlens[3] = sl_heap_push_u64(&act3, hlens[3], act_key); }
+            if !hole_reuse {
+                let act_key = u32_pair(home_id, istop);
+                if ikind == 0 { hlens[0] = sl_heap_push_u64(&act0, hlens[0], act_key); }
+                else if ikind == 1 { hlens[1] = sl_heap_push_u64(&act1, hlens[1], act_key); }
+                else if ikind == 2 { hlens[2] = sl_heap_push_u64(&act2, hlens[2], act_key); }
+                else { hlens[3] = sl_heap_push_u64(&act3, hlens[3], act_key); }
+            }
             k = k + 1;
         }
     }

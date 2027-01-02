@@ -1,8 +1,9 @@
 // Generic fixed-capacity O(1) LRU Cache LruCache<K: hash + eq, V> over any
 // `#impl(hash + eq)` key K and any fixed-layout struct, enum, or scalar V
-// (no #impl(default) needed). Uses packed 32-bit open-addressed slots with
-// O(1) tombstone eviction (`node_slot` reverse index + rare rebuild) and
-// separate 32-bit prev/next intrusive DLL arrays with zero allocations after warmup.
+// (no #impl(default) needed). Packs open-addressed 32-bit slots, interleaved
+// pre-shifted prev/next intrusive DLL links, reverse slot index, and free list
+// into a single `Array<U32>` buffer with O(1) tombstone eviction + rare rebuild
+// and zero allocations after warmup.
 
 extern "rt" {
     fn rt_lru_append_zeros(arr: &Array<U32>, count: U32) -> U32 = "ds_bytes_append_zeros"
@@ -14,34 +15,39 @@ local const LRU_IDX_MASK: U32 = 33554431u32      // low 25 bits
 local const LRU_TAG_MASK: U32 = 4261412864u32    // top 7 bits
 local const LRU_FIB_MUL: U64 = 11400714819323198485u64
 
+// `buf` layout (total length = bcap + cap * 4):
+//   [0 .. bcap)                 : open-addressed 32-bit slots (tag | node_idx, O(1) tombstone + rare rebuild)
+//   [bcap .. bcap + 2*cap)      : interleaved DLL links storing pre-shifted buf offsets
+//                                 (prev_off at bcap + (ni<<1), next_off at +1; LRU_NONE = sentinel)
+//   [bcap + 2*cap .. + 3*cap)   : node_slot reverse index
+//   [bcap + 3*cap .. + 4*cap)   : fixed-size free_list
 pub opaque struct LruCache<K: hash + eq, V> {
-    slots: Array<U32>
-    prev: Array<U32>
-    next: Array<U32>
+    seed: U64
+    buf: Array<U32>
     keys: Array<K>
     vals: Array<V>
-    node_slot: Array<U32>
-    free_list: Array<U32>
     mut head: U32
     mut tail: U32
     mut len: U32
     mut tombs: U32
+    mut free_len: U32
     cap: U32
+    bcap: U32
+    mask: U32
     mut hits: U32
     mut misses: U32
-    seed: U64
 }
 
 local fn lru_mix64(raw: U64, seed: U64) -> U64 {
     let x = raw ^ seed;
-    let hi = x >> 32u64;
-    prove hi <= 4294967295u64;
+    let hi = x >> 33u64;
+    prove hi <= 2147483647u64;
     (x ^ hi) * LRU_FIB_MUL
 }
 
-local fn lru_tag_bits(h: U64) -> U32 {
+local fn lru_tag_bits(hi: U32) -> U32 {
     returns(r => r >= 2147483648u32)
-    (u32_low(h) & LRU_TAG_MASK) | 2147483648u32
+    (hi & LRU_TAG_MASK) | 2147483648u32
 }
 
 local fn lru_bucket_cap(cap: U32) -> U32 {
@@ -60,72 +66,86 @@ local fn lru_bucket_cap(cap: U32) -> U32 {
     b
 }
 
+#cold
 local fn lru_rebuild_slots<K: hash + eq, V>(self: &LruCache<K, V>) -> Unit {
-    let bcap = self.slots.length;
+    let bcap = self.bcap;
     if bcap == 0u32 { return; }
-    self.slots.clear();
-    let _ = rt_lru_append_zeros(&self.slots, bcap);
-    let mask = bcap - 1u32;
+    var z = 0u32;
+    while z < bcap {
+        invariant z <= bcap
+        decreases bcap - z
+        self.buf[z] = 0u32;
+        z = z + 1u32;
+    }
+    let mask = self.mask;
+    let ns_off = bcap + (self.cap << 1u32);
     let seed = self.seed;
-    var cur = self.head;
-    while cur != LRU_NONE {
-        let h = lru_mix64(Hash::hash(self.keys[cur]), seed);
-        let tag = lru_tag_bits(h);
-        var s = u32_high(h) & mask;
-        while self.slots[s] != 0u32 {
+    var cur_off = self.head;
+    while cur_off != LRU_NONE {
+        let cur = (cur_off - bcap) >> 1u32;
+        let hi = u32_high(lru_mix64(Hash::hash(self.keys[cur]), seed));
+        let tag = lru_tag_bits(hi);
+        var s = hi & mask;
+        while self.buf[s] != 0u32 {
             invariant s <= mask
             s = (s + 1u32) & mask;
         }
-        self.slots[s] = tag | cur;
-        self.node_slot[cur] = s;
-        cur = self.next[cur];
+        self.buf[s] = tag | cur;
+        self.buf[ns_off + cur] = s;
+        cur_off = self.buf[cur_off + 1u32];
     }
     self.tombs = 0u32;
 }
 
 local fn lru_promote<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32) -> Unit {
+    let ni_off = self.bcap + (ni << 1u32);
     let old_head = self.head;
-    if old_head == ni { return; }
-    prove old_head != ni;
-    let p = self.prev[ni];
-    let nx = self.next[ni];
-    if p != LRU_NONE {
-        self.next[p] = nx;
-    }
+    if old_head == ni_off { return; }
+    prove old_head != ni_off;
+    let p = self.buf[ni_off];
+    let nx = self.buf[ni_off + 1u32];
+    self.buf[p + 1u32] = nx;
     if nx != LRU_NONE {
-        self.prev[nx] = p;
+        self.buf[nx] = p;
     } else {
         self.tail = p;
     }
-    self.prev[ni] = LRU_NONE;
-    self.next[ni] = old_head;
-    self.prev[old_head] = ni;
-    self.head = ni;
+    self.buf[ni_off] = LRU_NONE;
+    self.buf[ni_off + 1u32] = old_head;
+    self.buf[old_head] = ni_off;
+    self.head = ni_off;
 }
 
 local fn lru_link_front<K: hash + eq, V>(self: &LruCache<K, V>, ni: U32) -> Unit {
     let old_head = self.head;
-    self.prev[ni] = LRU_NONE;
-    self.next[ni] = old_head;
+    let ni_off = self.bcap + (ni << 1u32);
+    self.buf[ni_off] = LRU_NONE;
+    self.buf[ni_off + 1u32] = old_head;
     if old_head != LRU_NONE {
         prove old_head < LRU_NONE;
-        self.prev[old_head] = ni;
+        self.buf[old_head] = ni_off;
     } else {
-        self.tail = ni;
+        self.tail = ni_off;
     }
-    self.head = ni;
+    self.head = ni_off;
 }
 
 local fn lru_find_node<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> U32 {
-    let cap = self.slots.length;
-    if cap == 0u32 { return LRU_NONE; }
-    let mask = cap - 1u32;
-    let h = lru_mix64(Hash::hash(key), self.seed);
-    let tag = lru_tag_bits(h);
-    var slot = u32_high(h) & mask;
+    let mask = self.mask;
+    let hi = u32_high(lru_mix64(Hash::hash(key), self.seed));
+    let tag = lru_tag_bits(hi);
+    var slot = hi & mask;
+    let e0 = self.buf[slot];
+    if (e0 & LRU_TAG_MASK) == tag {
+        let ni = e0 & LRU_IDX_MASK;
+        if self.keys[ni] == key { return ni; }
+    } else if e0 == 0u32 {
+        return LRU_NONE;
+    }
+    slot = (slot + 1u32) & mask;
     while true {
         invariant slot <= mask
-        let e = self.slots[slot];
+        let e = self.buf[slot];
         if e == 0u32 { return LRU_NONE; }
         if (e & LRU_TAG_MASK) == tag {
             let ni = e & LRU_IDX_MASK;
@@ -149,37 +169,29 @@ pub fn LruCache::new_seeded<K: hash + eq, V>(capacity: U32, seed: U64) -> LruCac
     assert(capacity <= LRU_IDX_MASK + 1u32);
     let bcap = lru_bucket_cap(capacity);
     prove bcap >= 8u32;
-    let slots: Array<U32> = [];
-    let _ = rt_lru_append_zeros(&slots, bcap);
-    let prev: Array<U32> = [];
-    let next: Array<U32> = [];
+    let buf: Array<U32> = [];
+    let _ = rt_lru_append_zeros(&buf, bcap + (capacity << 2u32));
     let keys: Array<K> = [];
     let vals: Array<V> = [];
-    let node_slot: Array<U32> = [];
-    let free_list: Array<U32> = [];
     if capacity > 0u32 {
-        let _ = rt_lru_append_zeros(&prev, capacity);
-        let _ = rt_lru_append_zeros(&next, capacity);
-        let _ = rt_lru_append_zeros(&node_slot, capacity);
         let _ = keys.reserve(capacity);
         let _ = vals.reserve(capacity);
     }
     LruCache::<K, V>::{
-        slots: slots
-        prev: prev
-        next: next
+        seed: seed
+        buf: buf
         keys: keys
         vals: vals
-        node_slot: node_slot
-        free_list: free_list
         head: LRU_NONE
         tail: LRU_NONE
         len: 0u32
         tombs: 0u32
+        free_len: 0u32
         cap: capacity
+        bcap: bcap
+        mask: bcap - 1u32
         hits: 0u32
         misses: 0u32
-        seed: seed
     }
 }
 
@@ -207,59 +219,52 @@ pub fn LruCache::get_opt<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Opti
     Option::Some(self.vals[ni])
 }
 
+#cold
 local fn lru_miss_slow<K: hash + eq, V>(
     self: &LruCache<K, V>,
     key: K,
     value: V,
     slot: U32,
-    first_tomb: U32,
     tag: U32,
 ) -> Unit {
     self.misses = self.misses + 1u32;
     let cap = self.cap;
     if cap == 0u32 { return; }
     prove cap > 0u32;
+    let bcap = self.bcap;
     let cur_len = self.len;
     if cur_len < cap {
-        var ins = slot;
-        if first_tomb != LRU_NONE {
-            ins = first_tomb;
-            self.tombs = self.tombs - 1u32;
-        }
         var ni = 0u32;
-        if self.free_list.length > 0u32 {
-            let last = self.free_list.length - 1u32;
-            ni = self.free_list[last];
-            let _ = self.free_list.truncate(last);
+        let fl = self.free_len;
+        if fl > 0u32 {
+            let nfl = fl - 1u32;
+            self.free_len = nfl;
+            ni = self.buf[bcap + cap * 3u32 + nfl];
             self.keys[ni] = key;
             self.vals[ni] = value;
-            self.prev[ni] = LRU_NONE;
-            self.next[ni] = LRU_NONE;
-            self.node_slot[ni] = ins;
         } else {
             ni = self.keys.length;
             assert(ni <= LRU_IDX_MASK);
-            self.prev[ni] = LRU_NONE;
-            self.next[ni] = LRU_NONE;
             self.keys.push(key);
             self.vals.push(value);
-            self.node_slot[ni] = ins;
         }
+        self.buf[bcap + (cap << 1u32) + ni] = slot;
         self.len = cur_len + 1u32;
         lru_link_front(self, ni);
-        self.slots[ins] = tag | ni;
+        self.buf[slot] = tag | ni;
         return;
     }
-    let ni = self.tail;
+    let ni_off = self.tail;
+    let ni = (ni_off - bcap) >> 1u32;
     let old_head = self.head;
-    if old_head != ni {
-        let p = self.prev[ni];
-        self.next[p] = LRU_NONE;
+    if old_head != ni_off {
+        let p = self.buf[ni_off];
+        self.buf[p + 1u32] = LRU_NONE;
         self.tail = p;
-        self.prev[ni] = LRU_NONE;
-        self.next[ni] = old_head;
-        self.prev[old_head] = ni;
-        self.head = ni;
+        self.buf[ni_off] = LRU_NONE;
+        self.buf[ni_off + 1u32] = old_head;
+        self.buf[old_head] = ni_off;
+        self.head = ni_off;
     }
     self.keys[ni] = key;
     self.vals[ni] = value;
@@ -267,70 +272,67 @@ local fn lru_miss_slow<K: hash + eq, V>(
 }
 
 pub fn LruCache::get_or_put<K: hash + eq, V>(self: &LruCache<K, V>, key: K, value: V, fallback: V) -> V {
-    let bcap = self.slots.length;
-    let mask = bcap - 1u32;
-    let h = lru_mix64(Hash::hash(key), self.seed);
-    let tag = lru_tag_bits(h);
-    var slot = u32_high(h) & mask;
-    var first_tomb = LRU_NONE;
-    var hit_ni = LRU_NONE;
+    let bcap = self.bcap;
+    let mask = self.mask;
+    let hi = u32_high(lru_mix64(Hash::hash(key), self.seed));
+    let tag = lru_tag_bits(hi);
+    var slot = hi & mask;
     while true {
         invariant slot <= mask
-        let e = self.slots[slot];
+        let e = self.buf[slot];
         if e == 0u32 { break; }
         if (e & LRU_TAG_MASK) == tag {
             let ni = e & LRU_IDX_MASK;
             if self.keys[ni] == key {
-                hit_ni = ni;
-                break;
+                self.hits = self.hits + 1u32;
+                let out = self.vals[ni];
+                let ni_off = bcap + (ni << 1u32);
+                let old_head = self.head;
+                if old_head != ni_off {
+                    let p = self.buf[ni_off];
+                    let nx = self.buf[ni_off + 1u32];
+                    self.buf[p + 1u32] = nx;
+                    if nx != LRU_NONE {
+                        self.buf[nx] = p;
+                    } else {
+                        self.tail = p;
+                    }
+                    self.buf[ni_off] = LRU_NONE;
+                    self.buf[ni_off + 1u32] = old_head;
+                    self.buf[old_head] = ni_off;
+                    self.head = ni_off;
+                }
+                return out;
             }
-        } else if e == LRU_TOMB && first_tomb == LRU_NONE {
-            first_tomb = slot;
         }
         slot = (slot + 1u32) & mask;
     }
-    var promo = hit_ni;
-    var out = fallback;
-    if hit_ni != LRU_NONE {
-        self.hits = self.hits + 1u32;
-        out = self.vals[hit_ni];
-    } else if self.len == self.cap && self.cap != 0u32 && self.tombs < (bcap >> 2u32) {
+    let cap = self.cap;
+    if self.len == cap && cap != 0u32 && self.tombs < (bcap >> 2u32) {
         self.misses = self.misses + 1u32;
-        let ni = self.tail;
-        self.slots[self.node_slot[ni]] = LRU_TOMB;
-        var ins = slot;
-        if first_tomb != LRU_NONE {
-            ins = first_tomb;
-        } else {
-            self.tombs = self.tombs + 1u32;
-        }
+        let ni_off = self.tail;
+        let ni = (ni_off - bcap) >> 1u32;
+        let ns_off = bcap + (cap << 1u32);
+        self.buf[self.buf[ns_off + ni]] = LRU_TOMB;
+        self.tombs = self.tombs + 1u32;
         self.keys[ni] = key;
         self.vals[ni] = value;
-        self.slots[ins] = tag | ni;
-        self.node_slot[ni] = ins;
-        promo = ni;
-    } else {
-        lru_miss_slow(self, key, value, slot, first_tomb, tag);
+        self.buf[slot] = tag | ni;
+        self.buf[ns_off + ni] = slot;
+        let old_head = self.head;
+        if old_head != ni_off {
+            let p = self.buf[ni_off];
+            self.buf[p + 1u32] = LRU_NONE;
+            self.tail = p;
+            self.buf[ni_off] = LRU_NONE;
+            self.buf[ni_off + 1u32] = old_head;
+            self.buf[old_head] = ni_off;
+            self.head = ni_off;
+        }
         return fallback;
     }
-    let old_head = self.head;
-    if old_head != promo {
-        let p = self.prev[promo];
-        let nx = self.next[promo];
-        if p != LRU_NONE {
-            self.next[p] = nx;
-        }
-        if nx != LRU_NONE {
-            self.prev[nx] = p;
-        } else {
-            self.tail = p;
-        }
-        self.prev[promo] = LRU_NONE;
-        self.next[promo] = old_head;
-        self.prev[old_head] = promo;
-        self.head = promo;
-    }
-    out
+    lru_miss_slow(self, key, value, slot, tag);
+    fallback
 }
 
 pub fn LruCache::peek<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Option<V> {
@@ -345,15 +347,15 @@ pub fn LruCache::put<K: hash + eq, V>(self: &LruCache<K, V>, key: K, value: V) -
     returns(r => r <= 2u32)
     let cap = self.cap;
     if cap == 0u32 { return 2u32; }
-    let bcap = self.slots.length;
-    let mask = bcap - 1u32;
-    let h = lru_mix64(Hash::hash(key), self.seed);
-    let tag = lru_tag_bits(h);
-    var slot = u32_high(h) & mask;
-    var first_tomb = LRU_NONE;
+    let bcap = self.bcap;
+    let mask = self.mask;
+    let hi = u32_high(lru_mix64(Hash::hash(key), self.seed));
+    let tag = lru_tag_bits(hi);
+    let home = hi & mask;
+    var slot = home;
     while true {
         invariant slot <= mask
-        let e = self.slots[slot];
+        let e = self.buf[slot];
         if e == 0u32 { break; }
         if (e & LRU_TAG_MASK) == tag {
             let ni = e & LRU_IDX_MASK;
@@ -362,65 +364,62 @@ pub fn LruCache::put<K: hash + eq, V>(self: &LruCache<K, V>, key: K, value: V) -
                 lru_promote(self, ni);
                 return 0u32;
             }
-        } else if e == LRU_TOMB && first_tomb == LRU_NONE {
-            first_tomb = slot;
         }
         slot = (slot + 1u32) & mask;
     }
+    let ns_off = bcap + (cap << 1u32);
     let cur_len = self.len;
     if cur_len < cap {
         var ins = slot;
-        if first_tomb != LRU_NONE {
-            ins = first_tomb;
+        if self.buf[home] == LRU_TOMB {
+            ins = home;
             self.tombs = self.tombs - 1u32;
         }
         var ni = 0u32;
-        if self.free_list.length > 0u32 {
-            let last = self.free_list.length - 1u32;
-            ni = self.free_list[last];
-            let _ = self.free_list.truncate(last);
+        let fl = self.free_len;
+        if fl > 0u32 {
+            let nfl = fl - 1u32;
+            self.free_len = nfl;
+            ni = self.buf[bcap + cap * 3u32 + nfl];
             self.keys[ni] = key;
             self.vals[ni] = value;
-            self.prev[ni] = LRU_NONE;
-            self.next[ni] = LRU_NONE;
-            self.node_slot[ni] = ins;
+            self.buf[ns_off + ni] = ins;
         } else {
             ni = self.keys.length;
             assert(ni <= LRU_IDX_MASK);
-            self.prev[ni] = LRU_NONE;
-            self.next[ni] = LRU_NONE;
             self.keys.push(key);
             self.vals.push(value);
-            self.node_slot[ni] = ins;
+            self.buf[ns_off + ni] = ins;
         }
         self.len = cur_len + 1u32;
         lru_link_front(self, ni);
-        self.slots[ins] = tag | ni;
+        self.buf[ins] = tag | ni;
         return 1u32;
     }
-    let ni = self.tail;
+    let ni_off = self.tail;
+    let ni = (ni_off - bcap) >> 1u32;
     let old_head = self.head;
-    if old_head != ni {
-        let p = self.prev[ni];
-        self.next[p] = LRU_NONE;
+    if old_head != ni_off {
+        let p = self.buf[ni_off];
+        self.buf[p + 1u32] = LRU_NONE;
         self.tail = p;
-        self.prev[ni] = LRU_NONE;
-        self.next[ni] = old_head;
-        self.prev[old_head] = ni;
-        self.head = ni;
+        self.buf[ni_off] = LRU_NONE;
+        self.buf[ni_off + 1u32] = old_head;
+        self.buf[old_head] = ni_off;
+        self.head = ni_off;
     }
     self.keys[ni] = key;
     self.vals[ni] = value;
     if self.tombs < (bcap >> 2u32) {
-        self.slots[self.node_slot[ni]] = LRU_TOMB;
+        self.buf[self.buf[ns_off + ni]] = LRU_TOMB;
         var ins = slot;
-        if first_tomb != LRU_NONE {
-            ins = first_tomb;
+        if self.buf[home] == LRU_TOMB {
+            ins = home;
         } else {
             self.tombs = self.tombs + 1u32;
         }
-        self.slots[ins] = tag | ni;
-        self.node_slot[ni] = ins;
+        self.buf[ins] = tag | ni;
+        self.buf[ns_off + ni] = ins;
     } else {
         lru_rebuild_slots(self);
     }
@@ -435,16 +434,16 @@ pub fn LruCache::contains<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Boo
 }
 
 pub fn LruCache::remove<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Bool {
-    let bcap = self.slots.length;
+    let bcap = self.bcap;
     if bcap == 0u32 { return false; }
-    let mask = bcap - 1u32;
-    let h = lru_mix64(Hash::hash(key), self.seed);
-    let tag = lru_tag_bits(h);
-    var slot = u32_high(h) & mask;
+    let mask = self.mask;
+    let hi = u32_high(lru_mix64(Hash::hash(key), self.seed));
+    let tag = lru_tag_bits(hi);
+    var slot = hi & mask;
     var ni = LRU_NONE;
     while true {
         invariant slot <= mask
-        let e = self.slots[slot];
+        let e = self.buf[slot];
         if e == 0u32 { return false; }
         if (e & LRU_TAG_MASK) == tag {
             let cand = e & LRU_IDX_MASK;
@@ -455,22 +454,25 @@ pub fn LruCache::remove<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Bool 
         }
         slot = (slot + 1u32) & mask;
     }
-    self.slots[slot] = LRU_TOMB;
+    self.buf[slot] = LRU_TOMB;
     self.tombs = self.tombs + 1u32;
 
-    let p = self.prev[ni];
-    let nx = self.next[ni];
+    let ni_off = bcap + (ni << 1u32);
+    let p = self.buf[ni_off];
+    let nx = self.buf[ni_off + 1u32];
     if p != LRU_NONE {
-        self.next[p] = nx;
+        self.buf[p + 1u32] = nx;
     } else {
         self.head = nx;
     }
     if nx != LRU_NONE {
-        self.prev[nx] = p;
+        self.buf[nx] = p;
     } else {
         self.tail = p;
     }
-    self.free_list.push(ni);
+    let fl = self.free_len;
+    self.buf[bcap + self.cap * 3u32 + fl] = ni;
+    self.free_len = fl + 1u32;
     self.len = self.len - 1u32;
     if self.tombs >= (bcap >> 2u32) {
         lru_rebuild_slots(self);
@@ -480,25 +482,16 @@ pub fn LruCache::remove<K: hash + eq, V>(self: &LruCache<K, V>, key: K) -> Bool 
 
 pub fn LruCache::clear<K: hash + eq, V>(self: &LruCache<K, V>) -> U32 {
     returns(r => r == 0u32)
-    let bcap = self.slots.length;
-    self.slots.clear();
-    let _ = rt_lru_append_zeros(&self.slots, bcap);
-    let cap = self.cap;
-    self.prev.clear();
-    self.next.clear();
+    let total = self.buf.length;
+    self.buf.clear();
+    let _ = rt_lru_append_zeros(&self.buf, total);
     self.keys.clear();
     self.vals.clear();
-    self.node_slot.clear();
-    self.free_list.clear();
-    if cap > 0u32 {
-        let _ = rt_lru_append_zeros(&self.prev, cap);
-        let _ = rt_lru_append_zeros(&self.next, cap);
-        let _ = rt_lru_append_zeros(&self.node_slot, cap);
-    }
     self.head = LRU_NONE;
     self.tail = LRU_NONE;
     self.len = 0u32;
     self.tombs = 0u32;
+    self.free_len = 0u32;
     self.hits = 0u32;
     self.misses = 0u32;
     0u32

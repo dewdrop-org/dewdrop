@@ -144,10 +144,12 @@ local fn recur_finish_rebuild_it(
     tape.flags = out.flags;
     if dbg.length >= DBG_HDR_WORDS {
         prove dbg.length >= DBG_HDR_WORDS
-        if anchor_remap.length > old_n_nodes {
-            anchor_remap[old_n_nodes] = out_len;
+        if anchor_remap.length != 0u32 || dbg_remap.length != 0u32 {
+            if anchor_remap.length > old_n_nodes {
+                anchor_remap[old_n_nodes] = out_len;
+            }
+            debug_side_remap_it(dbg, anchor_remap, dbg_remap, old_n_nodes, false);
         }
-        debug_side_remap_it(dbg, anchor_remap, dbg_remap, old_n_nodes, false);
     }
 }
 
@@ -1148,6 +1150,805 @@ fn recur_match_shrink_wrap_it(tape: &InstructionTape, result_in: NodeId, module:
 }
 
 
+// Pure-op check for speculatively cloning a straight-line pre-loop header
+// when hoisting a loop-invariant leaf-specialization predicate.
+local fn recur_preloop_op_pure(op: U32) -> Bool {
+    returns(r => !r || (op != OP_BLOCK && op != OP_BRANCH && op != OP_EDGE && op != OP_RETURN && op != OP_CALL))
+    if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN || op == OP_CALL {
+        return false;
+    }
+    if op == OP_CONST || op == OP_ALIAS || op == OP_TOMBSTONE || op == OP_DEBUG ||
+        op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_PLANNER_BARRIER ||
+        op == OP_SELECT || op == OP_REBRAND ||
+        op == OP_U32_LOW || op == OP_U32_HIGH || op == OP_U32_PAIR || op == OP_U32_FROM_U8 {
+        return true;
+    }
+    if op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL ||
+        op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR ||
+        op == OP_I32_SHL || op == OP_I32_SHR_S || op == OP_I32_SHR_U ||
+        op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL ||
+        op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR ||
+        op == OP_I64_SHL || op == OP_I64_SHR_S || op == OP_I64_SHR_U ||
+        op == OP_I32_EQZ || op == OP_I64_EQZ ||
+        (op >= OP_I32_EQ && op <= OP_I64_GE_U) {
+        return true;
+    }
+    false
+}
+
+struct RecurUnswitchInfo {
+    entry_edge: U32;
+    hdr_blk: U32;
+    back_edge: U32;
+    split_br: U32;
+    cond: U32;
+    leaf_on_yes: Bool;
+    leaf_start: U32;
+    leaf_end: U32;
+    rec_start: U32;
+    rec_end: U32;
+    merge_blk: U32;
+    self_call_id: U32;
+    only_ret: U32;
+    result: U32;
+}
+
+struct RecurCloneEnv {
+    out: &InstructionTape;
+    is_orig: Words;
+    tape: &InstructionTape;
+    c_anchor: Words;
+    cremap: Words;
+}
+
+struct RecurDbgSlice {
+    a_lo: U32;
+    a_hi: U32;
+    skip_lo: U32;
+    skip_hi: U32;
+    only_lo: U32;
+    only_hi: U32;
+    old_n_nodes: U32;
+    out_len: U32;
+    rec_base: U32;
+    is_second_clone: Bool;
+}
+
+local fn recur_append_dbg_region_it(
+    src_dbg: Words,
+    dst_dbg: Words,
+    sl: &RecurDbgSlice,
+    anchor_map: Words,
+    val_map: Words
+) -> Unit {
+    let src_len = src_dbg.length;
+    let rec_base = sl.rec_base;
+    if rec_base > src_len { return; }
+    var prev_kind = 0u32;
+    var prev_anchor = 0u32;
+    var rec = rec_base;
+    while src_len - rec >= DBG_REC_STRIDE {
+        invariant rec <= src_len
+        decreases src_len - rec
+        let a = src_dbg[rec];
+        if a >= sl.a_lo && a <= sl.a_hi &&
+            !(sl.skip_lo < sl.skip_hi && a >= sl.skip_lo && a < sl.skip_hi) &&
+            a < anchor_map.length {
+            let new_a = anchor_map[a];
+            if new_a >= TAPE_FIRST_NODE && new_a <= sl.out_len {
+                var kind = src_dbg[rec + 1u32];
+                let start = src_dbg[rec + 2u32];
+                var stop = src_dbg[rec + 3u32];
+                var bdg = src_dbg[rec + 4u32];
+                var val = src_dbg[rec + 5u32];
+                let sc = src_dbg[rec + 6u32];
+                var emit = true;
+                let exclusive_here = sl.only_lo < sl.only_hi && a >= sl.only_lo && a < sl.only_hi;
+                if sl.is_second_clone && !exclusive_here {
+                    if kind == 8u32 {
+                        emit = false;
+                    } else if kind == 3u32 || kind == 4u32 {
+                        kind = 5u32;
+                    }
+                }
+                if emit && kind == DBG_KIND_OPT_VAL {
+                    if prev_kind < 3u32 || prev_kind > 6u32 || new_a != prev_anchor {
+                        emit = false;
+                    } else if (start & 255u32) == 2u32 {
+                        if (start & 256u32) == 0u32 {
+                            if stop >= TAPE_FIRST_NODE && stop < sl.old_n_nodes && stop < val_map.length {
+                                let d0 = val_map[stop];
+                                if d0 >= TAPE_FIRST_NODE && d0 < sl.out_len {
+                                    stop = d0;
+                                } else {
+                                    emit = false;
+                                }
+                            } else {
+                                emit = false;
+                            }
+                        }
+                        if emit && (start & 512u32) == 0u32 {
+                            if bdg >= TAPE_FIRST_NODE && bdg < sl.old_n_nodes && bdg < val_map.length {
+                                let d1 = val_map[bdg];
+                                if d1 >= TAPE_FIRST_NODE && d1 < sl.out_len {
+                                    bdg = d1;
+                                } else {
+                                    emit = false;
+                                }
+                            } else {
+                                emit = false;
+                            }
+                        }
+                    }
+                } else if emit {
+                    let links = debug_tape_link_mask(kind);
+                    if (links & 32u32) != 0u32 && (kind != 10u32 || val > 1u32) {
+                        if val >= TAPE_FIRST_NODE && val < sl.old_n_nodes && val < val_map.length {
+                            let dest = val_map[val];
+                            if dest >= TAPE_FIRST_NODE && dest < sl.out_len {
+                                val = dest;
+                            } else if kind == 10u32 {
+                                val = 1u32;
+                            } else if kind >= 3u32 && kind <= 6u32 {
+                                val = 0u32;
+                            } else {
+                                emit = false;
+                            }
+                        } else if val != 0u32 {
+                            if kind == 10u32 { val = 1u32; }
+                            else if kind >= 3u32 && kind <= 6u32 { val = 0u32; }
+                            else { emit = false; }
+                        }
+                    }
+                }
+                if emit {
+                    dst_dbg.push(new_a);
+                    dst_dbg.push(kind);
+                    dst_dbg.push(start);
+                    dst_dbg.push(stop);
+                    dst_dbg.push(bdg);
+                    dst_dbg.push(val);
+                    dst_dbg.push(sc);
+                    prev_kind = kind;
+                    prev_anchor = new_a;
+                }
+            }
+        }
+        rec = rec + DBG_REC_STRIDE;
+    }
+}
+
+local fn recur_clone_loop_arm_simple_it(
+    env: &RecurCloneEnv,
+    info: &RecurUnswitchInfo,
+    base_remap: Words,
+    is_leaf_mode: Bool
+) -> Bool {
+    let out = env.out;
+    let is_orig = env.is_orig;
+    let tape = env.tape;
+    let c_anchor = env.c_anchor;
+    let cremap = env.cremap;
+    let n_nodes = tape.len();
+    let entry_edge = info.entry_edge;
+    let split_br = info.split_br;
+    let merge_blk = info.merge_blk;
+    let only_ret = info.only_ret;
+    let live_blk = if is_leaf_mode { info.leaf_start } else { info.rec_start };
+    let dead_start = if is_leaf_mode { info.rec_start } else { info.leaf_start };
+    let dead_end = if is_leaf_mode { info.rec_end } else { info.leaf_end };
+
+    if cremap.length <= n_nodes { return false; }
+    let blim = if n_nodes < base_remap.length { n_nodes } else { base_remap.length };
+    if blim > TAPE_FIRST_NODE {
+        var bi = TAPE_FIRST_NODE;
+        while bi < blim {
+            invariant bi <= blim
+            decreases blim - bi
+            cremap[bi] = base_remap[bi];
+            bi = bi + 1u32;
+        }
+    }
+
+    let clone_start = out.len();
+    let c_orig_buf: Array<U32> = [];
+    let c_orig = &c_orig_buf;
+    let track_a = c_anchor.length > n_nodes;
+    if entry_edge > n_nodes { return false; }
+
+    var cid = entry_edge;
+    while cid < n_nodes {
+        invariant cid <= n_nodes
+        decreases n_nodes - cid
+        if track_a { c_anchor[cid] = out.len(); }
+        if cid >= dead_start && cid < dead_end {
+            cid = cid + 1u32;
+            continue;
+        }
+        let cop = (&tape.items[cid]).kind.raw();
+        if cop == OP_CONST || cop == OP_DEBUG {
+            cid = cid + 1u32;
+            continue;
+        }
+        if cop == OP_EDGE_MOVE {
+            let em_edge = (&tape.items[cid]).prop_4;
+            if em_edge >= dead_start && em_edge < dead_end {
+                cid = cid + 1u32;
+                continue;
+            }
+        }
+        if cid == split_br {
+            let nr_e = tco_emit_node_it(out, is_orig, OP_EDGE, 0u32, live_blk, 0u32);
+            c_orig.push(cid + 1u32);
+            cremap[cid] = nr_e;
+            cid = cid + 1u32;
+            continue;
+        }
+        let nr = recur_copy_item_to_out(out, tape, cid);
+        is_orig.push(0u32);
+        c_orig.push(cid + 1u32);
+        if cop == OP_BLOCK {
+            (&out.items[nr]).prop_1 = 0u32; (&out.items[nr]).prop_2 = 0u32; (&out.items[nr]).prop_3 = 0u32;
+            (&out.items[nr]).prop_4 = 0u32; (&out.items[nr]).prop_5 = 0u32; (&out.items[nr]).prop_6 = 0u32;
+        } else if cop == OP_BRANCH || cop == OP_EDGE {
+            (&out.items[nr]).prop_4 = 0u32;
+        } else if cop == OP_PHI && (&tape.items[cid]).prop_2 == merge_blk {
+            (&out.items[nr]).prop_1 = 0u32;
+        }
+        cremap[cid] = nr;
+        cid = cid + 1u32;
+    }
+
+    if !recur_reloc_unswitch_slice_it(out, tape, clone_start, c_orig, cremap, merge_blk) {
+        return false;
+    }
+    if only_ret == 0u32 && info.result != 0u32 {
+        if info.result >= cremap.length || cremap[info.result] == 0u32 { return false; }
+        let _ = tco_emit_node_it(out, is_orig, OP_RETURN, cremap[info.result], 0u32, 0u32);
+    }
+    if track_a { c_anchor[n_nodes] = out.len(); }
+    true
+}
+
+local fn recur_reloc_unswitch_slice_it(
+    out: &InstructionTape,
+    tape: &InstructionTape,
+    clone_start: U32,
+    c_orig: Words,
+    cremap: Words,
+    merge_blk: U32
+) -> Bool {
+    let n_nodes = tape.len();
+    let clone_end = out.len();
+    if clone_start >= clone_end { return true; }
+    var cnode = clone_start;
+    var ci_r = 0u32;
+    while cnode < clone_end && ci_r < c_orig.length {
+        invariant cnode <= clone_end
+        decreases clone_end - cnode
+        let orig_p1 = c_orig[ci_r];
+        if orig_p1 != 0u32 {
+            let orig_cid = orig_p1 - 1u32;
+            let cop2 = (&out.items[cnode]).kind.raw();
+            if cop2 == OP_PHI && orig_cid < n_nodes && (&tape.items[orig_cid]).prop_2 == merge_blk {
+                if merge_blk >= cremap.length || cremap[merge_blk] == 0u32 { return false; }
+                (&out.items[cnode]).prop_2 = cremap[merge_blk];
+            } else if cop2 == OP_EDGE_MOVE && orig_cid < n_nodes {
+                let orig_phi = (&tape.items[orig_cid]).prop_6;
+                let is_mphi = orig_phi >= TAPE_FIRST_NODE && orig_phi < n_nodes &&
+                    (&tape.items[orig_phi]).kind.raw() == OP_PHI &&
+                    (&tape.items[orig_phi]).prop_2 == merge_blk;
+                let cnid = NodeId::NodeId(cnode);
+                var lf = 1u32;
+                while lf <= 6u32 {
+                    invariant lf >= 1u32 && lf <= 7u32
+                    decreases 7u32 - lf
+                    if !is_mphi || lf != 5u32 {
+                        let ca = out.node_get_prop(cnid, lf);
+                        let req = lf == 1u32 || lf == 4u32 || lf == 6u32;
+                        if ca == 0u32 {
+                            if req { return false; }
+                        } else if ca >= TAPE_FIRST_NODE && ca < n_nodes && ca < cremap.length && cremap[ca] != 0u32 {
+                            out.node_set_prop(cnid, lf, cremap[ca]);
+                        } else {
+                            return false;
+                        }
+                    }
+                    lf = lf + 1u32;
+                }
+                if is_mphi {
+                    let new_phi = (&out.items[cnode]).prop_6;
+                    if new_phi < TAPE_FIRST_NODE || new_phi >= clone_end { return false; }
+                    (&out.items[cnode]).prop_5 = (&out.items[new_phi]).prop_1;
+                    (&out.items[new_phi]).prop_1 = cnode;
+                }
+            } else if cop2 != OP_CONST && cop2 != OP_PARAM && cop2 != OP_PARAM_U8 &&
+                cop2 != OP_BLOCK && cop2 != OP_TOMBSTONE && cop2 != OP_DEBUG {
+                let cnid = NodeId::NodeId(cnode);
+                let clmask = recur_reloc_mask_it(out, cnode);
+                var lf = 1u32;
+                while lf <= 6u32 && (clmask >> lf) != 0u32 {
+                    invariant lf >= 1u32 && lf <= 7u32
+                    decreases 7u32 - lf
+                    if (clmask & (1u32 << lf)) != 0u32 {
+                        let ca = out.node_get_prop(cnid, lf);
+                        if cop2 == OP_EDGE && lf == 5u32 && (ca & U32_BIT30) != 0u32 {
+                            let raw_t = ca & (U32_BIT30 ^ U32_MAX);
+                            if raw_t >= TAPE_FIRST_NODE && raw_t < n_nodes && raw_t < cremap.length && cremap[raw_t] != 0u32 {
+                                out.node_set_prop(cnid, lf, cremap[raw_t] | U32_BIT30);
+                            } else {
+                                return false;
+                            }
+                        } else if ca != 0u32 {
+                            if ca >= TAPE_FIRST_NODE && ca < n_nodes && ca < cremap.length && cremap[ca] != 0u32 {
+                                out.node_set_prop(cnid, lf, cremap[ca]);
+                            } else {
+                                return false;
+                            }
+                        } else if (cop2 == OP_EDGE && lf == 2u32) ||
+                            (cop2 == OP_BRANCH && (lf == 1u32 || lf == 2u32 || lf == 6u32)) {
+                            return false;
+                        }
+                    }
+                    lf = lf + 1u32;
+                }
+                if cop2 == OP_SELECT {
+                    (&out.items[cnode]).prop_3 = (&out.items[cnode]).prop_6;
+                }
+            }
+        }
+        cnode = cnode + 1u32;
+        ci_r = ci_r + 1u32;
+    }
+    true
+}
+
+// General loop-invariant recursive-branch unswitching.
+// Matches a single-loop, single-self-call recursive function whose pre-loop
+// header computes a pure loop-invariant predicate separating a call-free leaf
+// arm from the recursive arm, and splits into:
+//   - recursive loop first (preserves single entry `PROBE_RO`, zero bounds checks,
+//     and `self_fast_ok` without `TAPE_FLAG_EXPLICIT_RECUR_ENTER` TLS overhead)
+//   - pure call-free leaf loop second
+local fn recur_try_unswitch_leaf_loop_it(
+    tape: &InstructionTape,
+    ids_pack: U64,
+    dbg: Words
+) -> Bool {
+    let n_nodes = tape.len();
+    let body_start = tape.params_end.raw();
+    let self_call_id = u32_low(ids_pack);
+    let ret_tag = u32_high(ids_pack);
+    let only_ret = if (ret_tag & U32_SIGN_BIT) == 0u32 { ret_tag } else { 0u32 };
+    let result = if (ret_tag & U32_SIGN_BIT) != 0u32 { ret_tag & U32_LOW31_MASK } else { 0u32 };
+    if body_start < TAPE_FIRST_NODE || body_start >= n_nodes { return false; }
+    if self_call_id < body_start || self_call_id >= n_nodes { return false; }
+
+    // Pass A: locate the unique backward edge `back_edge -> hdr_blk`.
+    var back_edge = 0u32;
+    var hdr_blk = 0u32;
+    var id = body_start;
+    while id < n_nodes {
+        invariant id <= n_nodes
+        decreases n_nodes - id
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_EDGE {
+            let tgt = (&tape.items[id]).prop_2;
+            if tgt != 0u32 && tgt < id {
+                if back_edge != 0u32 { return false; }
+                back_edge = id;
+                hdr_blk = tgt;
+            }
+        } else if op == OP_BRANCH {
+            let y = (&tape.items[id]).prop_2;
+            let n = (&tape.items[id]).prop_6;
+            if (y != 0u32 && y < id) || (n != 0u32 && n < id) { return false; }
+        }
+        id = id + 1u32;
+    }
+    if back_edge == 0u32 || hdr_blk <= body_start || hdr_blk >= back_edge { return false; }
+    if (&tape.items[hdr_blk]).kind.raw() != OP_BLOCK { return false; }
+    if only_ret != 0u32 && only_ret <= back_edge { return false; }
+    if self_call_id <= hdr_blk || self_call_id >= back_edge { return false; }
+
+    // Validate straight-line pure pre-loop header `body_start .. entry_edge` -> `hdr_blk`.
+    var entry_edge = 0u32;
+    id = body_start;
+    while id < hdr_blk {
+        let op = (&tape.items[id]).kind.raw();
+        if op == OP_EDGE {
+            if entry_edge != 0u32 || (&tape.items[id]).prop_2 != hdr_blk { return false; }
+            entry_edge = id;
+        } else if entry_edge != 0u32 {
+            if op != OP_EDGE_MOVE && op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_ALIAS &&
+                op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
+                return false;
+            }
+        } else {
+            if !recur_preloop_op_pure(op) { return false; }
+        }
+        id = id + 1u32;
+    }
+    if entry_edge == 0u32 { return false; }
+
+    // Pass B: find loop-invariant `split_br` separating a pure leaf arm from `self_call_id`.
+    var split_br = 0u32;
+    var cond = 0u32;
+    var leaf_on_yes = false;
+    var leaf_start = 0u32;
+    var leaf_end = 0u32;
+    var rec_start = 0u32;
+    var rec_end = 0u32;
+    var merge_blk = 0u32;
+    id = hdr_blk + 1u32;
+    while id < back_edge {
+        if (&tape.items[id]).kind.raw() == OP_BRANCH {
+            let c_raw = (&tape.items[id]).prop_1;
+            let c_val = if c_raw < n_nodes { tape.unalias(NodeId::NodeId(c_raw)).raw() } else { 0u32 };
+            let y_blk = (&tape.items[id]).prop_2;
+            let n_blk = (&tape.items[id]).prop_6;
+            if c_val >= TAPE_FIRST_NODE && c_val < entry_edge &&
+                y_blk > id && y_blk < n_blk && n_blk < back_edge &&
+                (&tape.items[y_blk]).kind.raw() == OP_BLOCK &&
+                (&tape.items[n_blk]).kind.raw() == OP_BLOCK &&
+                tco_next_real_it(tape, id + 1u32, y_blk) == y_blk {
+                // Find the common merge block targeted by arm 1 (`[y_blk .. n_blk)`).
+                var cand_merge = 0u32;
+                var arm_ok = true;
+                var s = y_blk;
+                while s < n_blk {
+                    let sop = (&tape.items[s]).kind.raw();
+                    if sop == OP_EDGE {
+                        let t = (&tape.items[s]).prop_2;
+                        if t >= n_blk {
+                            if cand_merge == 0u32 { cand_merge = t; }
+                            else if cand_merge != t { arm_ok = false; break; }
+                        } else if t < y_blk {
+                            arm_ok = false; break;
+                        }
+                    } else if sop == OP_BRANCH {
+                        let ty = (&tape.items[s]).prop_2;
+                        let tn = (&tape.items[s]).prop_6;
+                        if ty < y_blk || ty >= n_blk || tn < y_blk || tn >= n_blk {
+                            arm_ok = false; break;
+                        }
+                    } else if sop == OP_RETURN {
+                        arm_ok = false; break;
+                    }
+                    s = s + 1u32;
+                }
+                if arm_ok && cand_merge > n_blk && cand_merge < back_edge &&
+                    (&tape.items[cand_merge]).kind.raw() == OP_BLOCK {
+                    // Validate arm 2 (`[n_blk .. cand_merge)`).
+                    s = n_blk;
+                    while s < cand_merge {
+                        let sop = (&tape.items[s]).kind.raw();
+                        if sop == OP_EDGE {
+                            let t = (&tape.items[s]).prop_2;
+                            if t != cand_merge && (t < n_blk || t >= cand_merge) {
+                                arm_ok = false; break;
+                            }
+                        } else if sop == OP_BRANCH {
+                            let ty = (&tape.items[s]).prop_2;
+                            let tn = (&tape.items[s]).prop_6;
+                            if ty < n_blk || ty >= cand_merge || tn < n_blk || tn >= cand_merge {
+                                arm_ok = false; break;
+                            }
+                        } else if sop == OP_RETURN {
+                            arm_ok = false; break;
+                        }
+                        s = s + 1u32;
+                    }
+                    if arm_ok {
+                        // Determine which arm owns `self_call_id` and ensure the other arm has zero calls.
+                        var c_leaf_on_yes = false;
+                        var c_ls = 0u32; var c_le = 0u32; var c_rs = 0u32; var c_re = 0u32;
+                        if self_call_id >= n_blk && self_call_id < cand_merge {
+                            c_leaf_on_yes = true;
+                            c_ls = y_blk; c_le = n_blk;
+                            c_rs = n_blk; c_re = cand_merge;
+                        } else if self_call_id >= y_blk && self_call_id < n_blk {
+                            c_leaf_on_yes = false;
+                            c_rs = y_blk; c_re = n_blk;
+                            c_ls = n_blk; c_le = cand_merge;
+                        } else {
+                            arm_ok = false;
+                        }
+                        if arm_ok {
+                            // Verify zero OP_CALLs in leaf arm and all self-call ARG_LINKs in rec arm.
+                            s = c_ls;
+                            while s < c_le {
+                                if (&tape.items[s]).kind.raw() == OP_CALL { arm_ok = false; break; }
+                                s = s + 1u32;
+                            }
+                            var al2 = (&tape.items[self_call_id]).prop_2;
+                            while arm_ok && al2 != 0u32 {
+                                if al2 < c_rs || al2 >= c_re { arm_ok = false; break; }
+                                al2 = (&tape.items[al2]).prop_2;
+                            }
+                        }
+                        // Verify no external edges target inside `[y_blk .. cand_merge)` and no external
+                        // instructions use values defined inside `[y_blk .. cand_merge)`.
+                        if arm_ok {
+                            s = body_start;
+                            while s < n_nodes {
+                                if s >= y_blk && s < cand_merge {
+                                    s = cand_merge;
+                                    continue;
+                                }
+                                if s != id {
+                                    let sop = (&tape.items[s]).kind.raw();
+                                    if sop == OP_EDGE {
+                                        let t = (&tape.items[s]).prop_2;
+                                        if t >= y_blk && t < cand_merge { arm_ok = false; break; }
+                                    } else if sop == OP_BRANCH {
+                                        let ty = (&tape.items[s]).prop_2;
+                                        let tn = (&tape.items[s]).prop_6;
+                                        if (ty >= y_blk && ty < cand_merge) || (tn >= y_blk && tn < cand_merge) {
+                                            arm_ok = false; break;
+                                        }
+                                    } else if sop != OP_CONST && sop != OP_PARAM && sop != OP_PARAM_U8 &&
+                                        sop != OP_BLOCK && sop != OP_TOMBSTONE && sop != OP_DEBUG &&
+                                        sop != OP_PHI && sop != OP_EDGE_MOVE {
+                                        let snid = NodeId::NodeId(s);
+                                        let smask = recur_reloc_mask_it(tape, s);
+                                        var lf = 1u32;
+                                        while (smask >> lf) != 0u32 {
+                                            if (smask & (1u32 << lf)) != 0u32 {
+                                                let opv = tape.node_get_prop(snid, lf);
+                                                if opv >= y_blk && opv < cand_merge &&
+                                                    (&tape.items[opv]).kind.raw() != OP_CONST {
+                                                    arm_ok = false; break;
+                                                }
+                                            }
+                                            lf = lf + 1u32;
+                                        }
+                                        if !arm_ok { break; }
+                                    }
+                                }
+                                s = s + 1u32;
+                            }
+                        }
+                        if arm_ok {
+                            split_br = id;
+                            cond = c_val;
+                            leaf_on_yes = c_leaf_on_yes;
+                            leaf_start = c_ls;
+                            leaf_end = c_le;
+                            rec_start = c_rs;
+                            rec_end = c_re;
+                            merge_blk = cand_merge;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        id = id + 1u32;
+    }
+    if split_br == 0u32 { return false; }
+
+    // Pass C: build the unswitched SSA tape in `out` with hoisted shared `OP_CONST`s
+    // and monotonic clone-specific debug side-table records.
+    let out_tape = InstructionTape::new();
+    let out = &out_tape;
+    let is_orig_buf: Array<U32> = [];
+    let is_orig = &is_orig_buf;
+    is_orig.push(0u32);
+    is_orig.push(0u32);
+
+    let remap_buf: Array<U32> = [];
+    let remap = &remap_buf;
+    append_zero_words(remap, n_nodes + 1u32);
+    let track_dbg = dbg.length >= DBG_HDR_WORDS;
+    let pre_anchor_buf: Array<U32> = [];
+    let pre_anchor = &pre_anchor_buf;
+    let rec_anchor_buf: Array<U32> = [];
+    let rec_anchor = &rec_anchor_buf;
+    let leaf_anchor_buf: Array<U32> = [];
+    let leaf_anchor = &leaf_anchor_buf;
+    if track_dbg {
+        append_zero_words(pre_anchor, entry_edge + 1u32);
+        append_zero_words(rec_anchor, n_nodes + 1u32);
+        append_zero_words(leaf_anchor, n_nodes + 1u32);
+    }
+
+    // Copy pre-body constants & parameters (`TAPE_FIRST_NODE .. body_start`).
+    id = TAPE_FIRST_NODE;
+    while id < body_start {
+        if track_dbg && id < pre_anchor.length { pre_anchor[id] = out.len(); }
+        let nr = recur_copy_item_to_out(out, tape, id);
+        remap[id] = nr;
+        is_orig.push(1u32);
+        id = id + 1u32;
+    }
+
+    let new_body_start = out.len();
+
+    // Copy and relocate original pre-loop header (`body_start .. entry_edge`).
+    let pre1_start = out.len();
+    id = body_start;
+    while id < entry_edge {
+        if track_dbg && id < pre_anchor.length { pre_anchor[id] = out.len(); }
+        let nr = recur_copy_item_to_out(out, tape, id);
+        remap[id] = nr;
+        is_orig.push(1u32);
+        id = id + 1u32;
+    }
+    let pre1_end = out.len();
+    var pn = pre1_start;
+    while pn < pre1_end {
+        let pop = (&out.items[pn]).kind.raw();
+        if pop != OP_CONST && pop != OP_PARAM && pop != OP_PARAM_U8 && pop != OP_TOMBSTONE && pop != OP_DEBUG {
+            let pnid = NodeId::NodeId(pn);
+            let plm = recur_reloc_mask_it(out, pn);
+            var lf = 1u32;
+            while lf <= 6u32 && (plm >> lf) != 0u32 {
+                if (plm & (1u32 << lf)) != 0u32 {
+                    let ov = out.node_get_prop(pnid, lf);
+                    if ov != 0u32 {
+                        if ov >= TAPE_FIRST_NODE && ov < n_nodes && remap[ov] != 0u32 {
+                            out.node_set_prop(pnid, lf, remap[ov]);
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+                lf = lf + 1u32;
+            }
+            if pop == OP_SELECT { (&out.items[pn]).prop_3 = (&out.items[pn]).prop_6; }
+        }
+        pn = pn + 1u32;
+    }
+    if cond >= remap.length || remap[cond] == 0u32 { return false; }
+
+    // Hoist all `OP_CONST` nodes from `[entry_edge .. n_nodes)` to a dominating
+    // pre-branch position so constants deduplicated inside one arm remain valid
+    // in both clones (and in `OP_EDGE_MOVE`s) without duplication.
+    if entry_edge > n_nodes { return false; }
+    id = entry_edge;
+    while id < n_nodes {
+        invariant id <= n_nodes
+        decreases n_nodes - id
+        if (&tape.items[id]).kind.raw() == OP_CONST {
+            let nr_c = recur_copy_item_to_out(out, tape, id);
+            remap[id] = nr_c;
+            is_orig.push(1u32);
+        }
+        id = id + 1u32;
+    }
+
+    let info = RecurUnswitchInfo::{
+        entry_edge: entry_edge;
+        hdr_blk: hdr_blk;
+        back_edge: back_edge;
+        split_br: split_br;
+        cond: cond;
+        leaf_on_yes: leaf_on_yes;
+        leaf_start: leaf_start;
+        leaf_end: leaf_end;
+        rec_start: rec_start;
+        rec_end: rec_end;
+        merge_blk: merge_blk;
+        self_call_id: self_call_id;
+        only_ret: only_ret;
+        result: result;
+    };
+
+    let rec_val_buf: Array<U32> = [];
+    let rec_val = &rec_val_buf;
+    append_zero_words(rec_val, n_nodes + 1u32);
+    let leaf_val_buf: Array<U32> = [];
+    let leaf_val = &leaf_val_buf;
+    append_zero_words(leaf_val, n_nodes + 1u32);
+
+    let env_rec = RecurCloneEnv::{
+        out: out;
+        is_orig: is_orig;
+        tape: tape;
+        c_anchor: rec_anchor;
+        cremap: rec_val;
+    };
+    let env_leaf = RecurCloneEnv::{
+        out: out;
+        is_orig: is_orig;
+        tape: tape;
+        c_anchor: leaf_anchor;
+        cremap: leaf_val;
+    };
+
+    // Top-level branch: `cond` -> recursive loop first (`PROBE_RO` + `self_fast_ok`), then pure leaf loop.
+    let br_top = tco_emit_node_it(out, is_orig, OP_BRANCH, remap[cond], 0u32, 0u32);
+    let nonleaf_entry_blk = tco_emit_node_it(out, is_orig, OP_BLOCK, 0u32, 0u32, 0u32);
+    if leaf_on_yes { (&out.items[br_top]).prop_6 = nonleaf_entry_blk; }
+    else { (&out.items[br_top]).prop_2 = nonleaf_entry_blk; }
+    if !recur_clone_loop_arm_simple_it(&env_rec, &info, remap, false) { return false; }
+
+    let leaf_entry_blk = tco_emit_node_it(out, is_orig, OP_BLOCK, 0u32, 0u32, 0u32);
+    if leaf_on_yes { (&out.items[br_top]).prop_2 = leaf_entry_blk; }
+    else { (&out.items[br_top]).prop_6 = leaf_entry_blk; }
+    if !recur_clone_loop_arm_simple_it(&env_leaf, &info, remap, true) { return false; }
+
+    let out_len = out.len();
+    remap[n_nodes] = out_len;
+    out.loop_ctx = LoopCtxId::LoopCtxId(norm_remap_node(remap, tape.loop_ctx.raw(), n_nodes));
+    out.scope = BindingId::BindingId(norm_remap_node(remap, tape.scope.raw(), n_nodes));
+    out.last_effect = NodeId::NodeId(norm_remap_node(remap, tape.last_effect.raw(), n_nodes));
+    out.block = BlockId::none();
+    out.extra = 0u32;
+    out.params_end = NodeId::NodeId(new_body_start);
+    out.flags = TapeFlags::TapeFlags(
+        tape.flags.raw() | TAPE_FLAG_CONTROL | TAPE_FLAG_MUTABLE | TAPE_FLAG_IN_LOOP | TAPE_FLAG_HAS_LOOP
+    );
+
+    if track_dbg {
+        let rec_base = dbg_records_start(dbg);
+        if rec_base <= dbg.length {
+            let new_dbg_buf: Array<U32> = [];
+            let new_dbg = &new_dbg_buf;
+            var hi = 0u32;
+            while hi < rec_base {
+                invariant hi <= rec_base
+                decreases rec_base - hi
+                new_dbg.push(dbg[hi]);
+                hi = hi + 1u32;
+            }
+            let sl_pre = RecurDbgSlice::{
+                a_lo: TAPE_FIRST_NODE;
+                a_hi: entry_edge - 1u32;
+                skip_lo: 0u32;
+                skip_hi: 0u32;
+                only_lo: 0u32;
+                only_hi: 0u32;
+                old_n_nodes: n_nodes;
+                out_len: out_len;
+                rec_base: rec_base;
+                is_second_clone: false;
+            };
+            let sl_rec = RecurDbgSlice::{
+                a_lo: entry_edge;
+                a_hi: n_nodes;
+                skip_lo: leaf_start;
+                skip_hi: leaf_end;
+                only_lo: 0u32;
+                only_hi: 0u32;
+                old_n_nodes: n_nodes;
+                out_len: out_len;
+                rec_base: rec_base;
+                is_second_clone: false;
+            };
+            let sl_leaf = RecurDbgSlice::{
+                a_lo: entry_edge;
+                a_hi: n_nodes;
+                skip_lo: rec_start;
+                skip_hi: rec_end;
+                only_lo: leaf_start;
+                only_hi: leaf_end;
+                old_n_nodes: n_nodes;
+                out_len: out_len;
+                rec_base: rec_base;
+                is_second_clone: true;
+            };
+            recur_append_dbg_region_it(dbg, new_dbg, &sl_pre, pre_anchor, remap);
+            recur_append_dbg_region_it(dbg, new_dbg, &sl_rec, rec_anchor, rec_val);
+            recur_append_dbg_region_it(dbg, new_dbg, &sl_leaf, leaf_anchor, leaf_val);
+            let _ = reset_words(dbg, 0u32);
+            let new_len = new_dbg.length;
+            var wi = 0u32;
+            while wi < new_len {
+                invariant wi <= new_len
+                decreases new_len - wi
+                dbg.push(new_dbg[wi]);
+                wi = wi + 1u32;
+            }
+        }
+    }
+    let empty_a_buf: Array<U32> = [];
+    let empty_v_buf: Array<U32> = [];
+    recur_finish_rebuild_it(tape, out, &empty_v_buf, &empty_a_buf, dbg);
+    true
+}
+
 // Bounded-fanout 1-level self-inlining with coarsened recursion guard
 // (`entry_depth + 2 <= max_recursion_depth`, i.e., `d0 < max_depth`).
 // Leaf level-1 executions (e.g. final row of N-Queens, Fibonacci base cases)
@@ -1174,7 +1975,7 @@ fn recur_self_inline_one_level_it(tape: &InstructionTape, result_in: NodeId, mod
     let body_start = tape.params_end.raw();
     if body_start < TAPE_FIRST_NODE || body_start >= n_nodes { return result_in; }
     let real_rows = n_nodes - TAPE_FIRST_NODE;
-    if real_rows < 2u32 || real_rows > 139u32 { return result_in; }
+    if real_rows < 2u32 || real_rows > 384u32 { return result_in; }
     let res_raw = result_in.raw();
     let result = if res_raw != 0u32 && res_raw < n_nodes { tape.unalias(result_in).raw() } else { 0u32 };
 
@@ -1207,10 +2008,21 @@ fn recur_self_inline_one_level_it(tape: &InstructionTape, result_in: NodeId, mod
     append_zero_words(is_self_call, n_nodes);
 
     var self_calls = 0u32;
+    var first_self_call = 0u32;
     var has_loop = false;
+    var live_rows = 0u32;
     var ret_count = 0u32;
     var only_ret = 0u32;
     var last_real = 0u32;
+    id = TAPE_FIRST_NODE;
+    while id < body_start {
+        let pop0 = (&tape.items[id]).kind.raw();
+        if pop0 != OP_TOMBSTONE && pop0 != OP_DEBUG && pop0 != OP_ALIAS &&
+            pop0 != OP_RANGE_FACT && pop0 != OP_RANGE_SCOPE && pop0 != OP_PLANNER_BARRIER {
+            live_rows = live_rows + 1u32;
+        }
+        id = id + 1u32;
+    }
     id = body_start;
     while id < n_nodes {
         let op = (&tape.items[id]).kind.raw();
@@ -1252,6 +2064,7 @@ fn recur_self_inline_one_level_it(tape: &InstructionTape, result_in: NodeId, mod
                 if ac != arity { return result_in; }
                 if !tco_mark_arg_links_it(tape, (&tape.items[id]).prop_2, skip_arg) { return result_in; }
                 is_self_call[id] = 1u32;
+                if first_self_call == 0u32 { first_self_call = id; }
                 self_calls = self_calls + 1u32;
             } else if !total_leaf(module, callee) {
                 return result_in;
@@ -1267,13 +2080,26 @@ fn recur_self_inline_one_level_it(tape: &InstructionTape, result_in: NodeId, mod
         if op != OP_TOMBSTONE && op != OP_DEBUG && op != OP_ALIAS &&
             op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_PLANNER_BARRIER {
             last_real = id;
+            live_rows = live_rows + 1u32;
         }
         id = id + 1u32;
     }
-    if has_loop || self_calls == 0u32 || self_calls > 2u32 { return result_in; }
-    if self_calls == 2u32 && real_rows > 47u32 { return result_in; }
+    if self_calls == 0u32 || self_calls > 2u32 { return result_in; }
+    if has_loop {
+        if self_calls != 1u32 || live_rows > 320u32 { return result_in; }
+    } else {
+        if live_rows > 139u32 { return result_in; }
+        if self_calls == 2u32 && live_rows > 47u32 { return result_in; }
+    }
 
     let single_tail_exit = (ret_count == 0u32 && result != 0u32) || (ret_count == 1u32 && only_ret == last_real);
+
+    if has_loop && self_calls == 1u32 && live_rows <= 160u32 && single_tail_exit {
+        let ret_tag = if only_ret != 0u32 { only_ret } else { result | U32_SIGN_BIT };
+        if recur_try_unswitch_leaf_loop_it(tape, u32_pair(first_self_call, ret_tag), dbg) {
+            return NodeId::none();
+        }
+    }
 
     // Build rewritten tape in `out`.
     let out_tape = InstructionTape::new();
@@ -1367,6 +2193,10 @@ fn recur_self_inline_one_level_it(tape: &InstructionTape, result_in: NodeId, mod
             var cid = body_start;
             while cid < n_nodes {
                 let cop = (&tape.items[cid]).kind.raw();
+                if cop == OP_DEBUG {
+                    cid = cid + 1u32;
+                    continue;
+                }
                 if cop == OP_RETURN {
                     let raw_rv = (&tape.items[cid]).prop_1;
                     let rv = if raw_rv < n_nodes { tape.unalias(NodeId::NodeId(raw_rv)).raw() } else { 0u32 };

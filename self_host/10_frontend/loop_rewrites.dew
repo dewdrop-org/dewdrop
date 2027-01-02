@@ -705,6 +705,9 @@ fn unroll_counted_loop(tape: &InstructionTape, shape: CountedLoop, target: U32, 
     let updates: Array<U32> = [];
     var live_updates = 0u32;
     var rot_copies = 0u32;
+    var has_prefix_acc = false;
+    var prefix_acc_upd = 0u32;
+    let tlen = tape.len();
     item = shape.snapshot;
     while item != 0 {
         let snap_phi = (&tape.items[item]).prop_5;
@@ -715,7 +718,35 @@ fn unroll_counted_loop(tape: &InstructionTape, shape: CountedLoop, target: U32, 
         let update = loop_update(tape, item);
         if unroll_operand(tape, mapped, shape.first, update) == 0 { return 0; }
         updates.push(update);
-        if update != (&tape.items[item]).prop_5 { live_updates = live_updates + 1; }
+        if update != snap_phi {
+            live_updates = live_updates + 1;
+            if snap_phi != shape.index && update >= shape.body && update < shape.end && update < tlen &&
+                (&tape.items[update]).kind.raw() == OP_I64_ADD {
+                let pty = (&tape.items[snap_phi]).item_type.raw();
+                if pty == TY_U64 || pty == TY_I64 {
+                    let al = unalias_it(tape, (&tape.items[update]).prop_1);
+                    let ar = unalias_it(tape, (&tape.items[update]).prop_2);
+                    let ext_r = if al == snap_phi { ar } else if ar == snap_phi { al } else { 0u32 };
+                    if ext_r >= shape.body && ext_r < shape.end && ext_r < tlen {
+                        let eop = (&tape.items[ext_r]).kind.raw();
+                        var val_ld = 0u32;
+                        if eop == OP_I64_EXTEND_I32_U {
+                            val_ld = unalias_it(tape, (&tape.items[ext_r]).prop_1);
+                        } else if eop == OP_U32_PAIR {
+                            let hi = unalias_it(tape, (&tape.items[ext_r]).prop_2);
+                            if hi < tlen && (&tape.items[hi]).kind.raw() == OP_CONST && constant_bits_at(tape, hi) == 0u64 {
+                                val_ld = unalias_it(tape, (&tape.items[ext_r]).prop_1);
+                            }
+                        }
+                        if val_ld >= shape.body && val_ld < shape.end && val_ld < tlen &&
+                            (&tape.items[val_ld]).kind.raw() == OP_RUNTIME_CALL {
+                            has_prefix_acc = true;
+                            prefix_acc_upd = update;
+                        }
+                    }
+                }
+            }
+        }
         if mem_unroll && (&tape.items[update]).kind.raw() == OP_PHI && update != (&tape.items[item]).prop_5 {
             var chk_s = shape.snapshot;
             while chk_s != 0 {
@@ -739,6 +770,57 @@ fn unroll_counted_loop(tape: &InstructionTape, shape: CountedLoop, target: U32, 
         ((!has_indirect_mem && ((!has_rv_store && live_updates <= 4) || (has_rv_store && live_updates == 1))) ||
             (has_rv_store && has_i64_op && live_updates == 2)) {
         return 0;
+    }
+    // On x86-64 AVX2 (v3 with SIMD enabled), leave widening U32->U64 running prefix-sum
+    // (+ optional histogram) loops at step == 1 so mid-end `VPK_PREFIX_SCAN` can match them,
+    // requiring an affine (iv / base +/- iv) 64-bit output store of the running accumulator.
+    let x86_avx2_unroll_skip = (target & 256) == 0 &&
+        (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 && (target & TARGET_V3_BIT) != 0;
+    if x86_avx2_unroll_skip && partial && has_rv_mem && has_rv_store && has_i64_op &&
+        !has_nonvec_i64 && has_prefix_acc && live_updates == 2 && prefix_acc_upd != 0u32 {
+        var has_aff_acc_store = false;
+        let sr_lim = if shape.end < tlen { shape.end } else { tlen };
+        var sr = shape.body;
+        if sr <= sr_lim {
+        while sr < sr_lim {
+            invariant sr <= sr_lim
+            decreases sr_lim - sr
+            if (&tape.items[sr]).kind.raw() == OP_RUNTIME_CALL {
+                let ssvc = (&tape.items[sr]).prop_1 & RUNTIME_SVC_MASK;
+                if ssvc == SVC_ARRAY_SET64 || ssvc == SVC_VIEW_SET64 {
+                    let a0 = (&tape.items[sr]).prop_2;
+                    if a0 != 0u32 && a0 < tlen {
+                        let a1 = (&tape.items[a0]).prop_2;
+                        if a1 != 0u32 && a1 < tlen {
+                            let a2 = (&tape.items[a1]).prop_2;
+                            if a2 != 0u32 && a2 < tlen &&
+                                unalias_it(tape, (&tape.items[a2]).prop_1) == prefix_acc_upd {
+                                let sidx = unalias_it(tape, (&tape.items[a1]).prop_1);
+                                if sidx == shape.index {
+                                    has_aff_acc_store = true;
+                                    break;
+                                }
+                                if sidx >= shape.body && sidx < shape.end && sidx < tlen {
+                                    let sop = (&tape.items[sidx]).kind.raw();
+                                    if sop == OP_I32_ADD || sop == OP_I32_SUB {
+                                        let sl = unalias_it(tape, (&tape.items[sidx]).prop_1);
+                                        let sr2 = unalias_it(tape, (&tape.items[sidx]).prop_2);
+                                        if (sl == shape.index && sr2 < shape.first) ||
+                                            (sop == OP_I32_ADD && sr2 == shape.index && sl < shape.first) {
+                                            has_aff_acc_store = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sr = sr + 1u32;
+        }
+        }
+        if has_aff_acc_store { return 0; }
     }
     let prefix_peel = step == 1 && peel && !runtime_bound && simple_prefix && operations <= 4 &&
         non_debug_span(tape, shape.body, shape.end) <= 8u32 &&
