@@ -1783,6 +1783,16 @@ export function createLanguageService(dew, notify = () => {}) {
     }
   }
 
+  function isDewFilePath(filePath) {
+    return typeof filePath === 'string' && /\.(dew|dw)$/i.test(filePath);
+  }
+
+  function isDewOpenDoc(openUri, fsPath) {
+    if (!fsPath || !isDewFilePath(fsPath)) return false;
+    const doc = openDocs.get(openUri);
+    return !isLeanDocumentUri(openUri, doc?.languageId || null);
+  }
+
   function isPathInsideDir(childPath, parentDir) {
     if (!childPath || !parentDir) return false;
     const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
@@ -1979,6 +1989,12 @@ export function createLanguageService(dew, notify = () => {}) {
       curDir = parent;
     }
 
+    if (isLeanUri(normTarget)) {
+      const single = [normTarget];
+      negativeManifestCache.set(normTarget, { dir, uris: single, scannedAt: now });
+      return single;
+    }
+
     let belongsToPackage = false;
     let pkgSrcDir = null;
     let pkgHasSrc = false;
@@ -1996,7 +2012,7 @@ export function createLanguageService(dew, notify = () => {}) {
       }
       for (const openUri of openDocs.keys()) {
         const op = uriToFsPath(openUri);
-        if (!op) continue;
+        if (!isDewOpenDoc(openUri, op)) continue;
         const resolvedOpen = path.resolve(op);
         if (pkgHasSrc ? isPathInsideDir(resolvedOpen, pkgSrcDir) : path.dirname(resolvedOpen) === packageRoot) {
           addPath(resolvedOpen);
@@ -2015,7 +2031,7 @@ export function createLanguageService(dew, notify = () => {}) {
     scanDewDir(dir, false, addPath, true);
     for (const openUri of openDocs.keys()) {
       const op = uriToFsPath(openUri);
-      if (!op) continue;
+      if (!isDewOpenDoc(openUri, op)) continue;
       const resolvedOpen = path.resolve(op);
       if (path.dirname(resolvedOpen) === dir) {
         addPath(resolvedOpen);
@@ -2080,9 +2096,9 @@ export function createLanguageService(dew, notify = () => {}) {
       scanDewDir(scanRoot, recursive, addPath, false);
       for (const openUri of openDocs.keys()) {
         const op = uriToFsPath(openUri);
-        if (!op) continue;
+        if (!isDewOpenDoc(openUri, op)) continue;
         const resolvedOpen = path.resolve(op);
-        if (recursive ? resolvedOpen.startsWith(scanRoot + path.sep) : path.dirname(resolvedOpen) === scanRoot) {
+        if (recursive ? isPathInsideDir(resolvedOpen, scanRoot) : path.dirname(resolvedOpen) === scanRoot) {
           addPath(resolvedOpen);
         }
       }
@@ -2709,7 +2725,10 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     };
     for (const u of openDocs.keys()) {
-      for (const pu of discoverProjectUris(u, now)) addUri(pu);
+      if (isLeanDocumentUri(u, openDocs.get(u)?.languageId || null)) continue;
+      for (const pu of discoverProjectUris(u, now)) {
+        if (!isLeanUri(pu)) addUri(pu);
+      }
     }
     const rootFs = uriToFsPath(workspaceRootUri);
     if (rootFs && fs.existsSync(rootFs)) {

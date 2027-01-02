@@ -1294,6 +1294,417 @@ async function runH10Tests(harness, tmpRoot, fakeInstallDir) {
   }
 }
 
+function selectorMatchesLanguage(selector, languageId) {
+  if (!selector) return false;
+  if (typeof selector === 'string') return selector === languageId;
+  if (Array.isArray(selector)) return selector.some((s) => selectorMatchesLanguage(s, languageId));
+  return selector.language === languageId;
+}
+
+async function runH09Tests(harness, tmpRoot, fakeInstallDir) {
+  const {
+    vscodeMock,
+    state,
+    makeDocument,
+    registeredProviders,
+    executedTasks,
+    openListeners,
+    changeListeners,
+    saveListeners,
+    closeListeners,
+  } = harness;
+  const { Uri, Position, Range } = vscodeMock;
+
+  const prevInstallDir = process.env.DEW_INSTALL_DIR;
+  process.env.DEW_INSTALL_DIR = fakeInstallDir;
+  try {
+    harness.reset();
+    registeredProviders.length = 0;
+    openListeners.length = 0;
+    changeListeners.length = 0;
+    saveListeners.length = 0;
+    closeListeners.length = 0;
+
+    const { ext, lc } = loadExtensionWithMock(vscodeMock);
+    const fakeExtRoot = path.join(tmpRoot, 'fake-ext-h09', 'editors', 'vscode');
+    fs.mkdirSync(fakeExtRoot, { recursive: true });
+    const subscriptions = [];
+
+    // Activate language client directly so we have the live client instance for dispatch assertions.
+    const client = lc.activateLanguageClient({ extensionPath: fakeExtRoot, subscriptions });
+
+    // 1. Verify Lean-capable providers register for dew, lean4, AND lean (and NOT unrelated languages)
+    const leanEnabledKinds = ['hover', 'definition', 'documentSymbol', 'codeLens'];
+    for (const kind of leanEnabledKinds) {
+      const entry = registeredProviders.find((p) => p.kind === kind);
+      assert.ok(entry, `Provider "${kind}" must be registered`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'dew'), true, `${kind} must match dew`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'lean4'), true, `${kind} must match lean4`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'lean'), true, `${kind} must match lean`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'javascript'), false, `${kind} must not match javascript`);
+    }
+
+    // 2. Verify Dew-only providers stay scoped to dew and do NOT hijack Lean formatting/rename/semanticTokens
+    const dewOnlyKinds = [
+      'typeDefinition',
+      'reference',
+      'documentHighlight',
+      'completion',
+      'signatureHelp',
+      'foldingRange',
+      'inlayHints',
+      'codeActions',
+      'callHierarchy',
+      'selectionRange',
+      'formatting',
+      'semanticTokens',
+      'rename',
+    ];
+    for (const kind of dewOnlyKinds) {
+      const entry = registeredProviders.find((p) => p.kind === kind);
+      assert.ok(entry, `Dew-only provider "${kind}" must be registered`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'dew'), true, `${kind} must match dew`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'lean4'), false, `${kind} must NOT register for lean4`);
+      assert.equal(selectorMatchesLanguage(entry.selector, 'lean'), false, `${kind} must NOT register for lean`);
+    }
+
+    // 3. Verify document lifecycle listeners forward dew, lean4, and lean (and ignore unrelated docs)
+    const notifications = [];
+    client.child = { stdin: { writable: true }, exitCode: null, kill() {} };
+    client.ready = true;
+    client.start = async () => true;
+    client.notify = (method, params) => {
+      notifications.push({ method, params });
+    };
+
+    const ws = path.join(tmpRoot, 'ws-h09');
+    const dewPath = path.join(ws, 'main.dew');
+    const lean4Path = path.join(ws, 'proofs.lean');
+    const leanLegacyPath = path.join(ws, 'legacy.lean');
+    const mdPath = path.join(ws, 'README.md');
+    writeFile(dewPath, 'pub fn main() -> U32 { 0u32 }\n');
+    writeFile(lean4Path, 'def addOne (n : Nat) : Nat := n + 1\ntheorem add_ok : addOne 1 = 2 := by rfl\n');
+    writeFile(leanLegacyPath, 'theorem legacy_ok : 1 = 1 := by rfl\n');
+    writeFile(mdPath, '# readme\n');
+
+    const dewDoc = makeDocument({ fsPath: dewPath, languageId: 'dew', text: 'pub fn main() -> U32 { 0u32 }\n' });
+    const lean4Doc = makeDocument({ fsPath: lean4Path, languageId: 'lean4', text: 'theorem add_ok : 1 = 1 := by rfl\n' });
+    const leanLegacyDoc = makeDocument({ fsPath: leanLegacyPath, languageId: 'lean', text: 'theorem legacy_ok : 1 = 1 := by rfl\n' });
+    const mdDoc = makeDocument({ fsPath: mdPath, languageId: 'markdown', text: '# readme\n' });
+
+    for (const doc of [dewDoc, lean4Doc, leanLegacyDoc, mdDoc]) {
+      for (const fn of openListeners) fn(doc);
+    }
+    await new Promise((r) => setImmediate(r));
+    const openedUris = notifications.filter((n) => n.method === 'textDocument/didOpen').map((n) => n.params.textDocument.uri);
+    assert.deepEqual(openedUris, [dewDoc.uri.toString(), lean4Doc.uri.toString(), leanLegacyDoc.uri.toString()]);
+
+    notifications.length = 0;
+    const changeRange = new Range(new Position(0, 0), new Position(0, 0));
+    for (const doc of [dewDoc, lean4Doc, leanLegacyDoc, mdDoc]) {
+      for (const fn of changeListeners) fn({ document: doc, contentChanges: [{ range: changeRange, text: ' ' }] });
+      for (const fn of saveListeners) fn(doc);
+      for (const fn of closeListeners) fn(doc);
+    }
+    assert.deepEqual(
+      notifications.filter((n) => n.method === 'textDocument/didChange').map((n) => n.params.textDocument.uri),
+      [dewDoc.uri.toString(), lean4Doc.uri.toString(), leanLegacyDoc.uri.toString()],
+    );
+    assert.deepEqual(
+      notifications.filter((n) => n.method === 'textDocument/didSave').map((n) => n.params.textDocument.uri),
+      [dewDoc.uri.toString(), lean4Doc.uri.toString(), leanLegacyDoc.uri.toString()],
+    );
+    assert.deepEqual(
+      notifications.filter((n) => n.method === 'textDocument/didClose').map((n) => n.params.textDocument.uri),
+      [dewDoc.uri.toString(), lean4Doc.uri.toString(), leanLegacyDoc.uri.toString()],
+    );
+
+    // 4. Verify Lean provider dispatch (both populated LSP responses and empty/null responses without crashing)
+    const leanUriStr = lean4Doc.uri.toString();
+    const lspCalls = [];
+    const mockResponses = new Map([
+      ['textDocument/hover', {
+        contents: { kind: 'markdown', value: '```lean\ndef addOne (n : Nat) : Nat\n```' },
+        range: { start: { line: 1, character: 17 }, end: { line: 1, character: 23 } },
+      }],
+      ['textDocument/definition', {
+        uri: leanUriStr,
+        range: { start: { line: 0, character: 4 }, end: { line: 0, character: 10 } },
+      }],
+      ['textDocument/documentSymbol', [{
+        name: 'Demo',
+        detail: 'namespace',
+        kind: 3,
+        range: { start: { line: 0, character: 0 }, end: { line: 1, character: 39 } },
+        selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+        children: [{
+          name: 'add_ok',
+          detail: 'theorem',
+          kind: 12,
+          range: { start: { line: 1, character: 0 }, end: { line: 1, character: 39 } },
+          selectionRange: { start: { line: 1, character: 8 }, end: { line: 1, character: 14 } },
+          children: [],
+        }],
+      }]],
+      ['textDocument/codeLens', [{
+        range: { start: { line: 1, character: 8 }, end: { line: 1, character: 14 } },
+        command: {
+          title: 'Run Proof',
+          command: 'dewdrop.proveProject',
+          arguments: [leanUriStr, 'add_ok'],
+        },
+      }]],
+    ]);
+    client.ensureRequest = async (method, params) => {
+      lspCalls.push({ method, params });
+      return mockResponses.has(method) ? mockResponses.get(method) : null;
+    };
+
+    const hoverProvider = registeredProviders.find((p) => p.kind === 'hover').provider;
+    const defProvider = registeredProviders.find((p) => p.kind === 'definition').provider;
+    const symProvider = registeredProviders.find((p) => p.kind === 'documentSymbol').provider;
+    const lensProvider = registeredProviders.find((p) => p.kind === 'codeLens').provider;
+
+    const hover = await hoverProvider.provideHover(lean4Doc, new Position(1, 18));
+    assert.ok(hover && hover.contents.value.includes('def addOne (n : Nat) : Nat'));
+
+    const defLoc = await defProvider.provideDefinition(lean4Doc, new Position(1, 18));
+    assert.ok(defLoc && defLoc.uri.fsPath === lean4Path);
+
+    const syms = await symProvider.provideDocumentSymbols(lean4Doc);
+    assert.equal(syms.length, 1);
+    assert.equal(syms[0].name, 'Demo');
+    assert.equal(syms[0].children.length, 1);
+    assert.equal(syms[0].children[0].name, 'add_ok');
+
+    const lenses = await lensProvider.provideCodeLenses(lean4Doc);
+    assert.equal(lenses.length, 1);
+    assert.equal(lenses[0].command.title, 'Run Proof');
+    assert.equal(lenses[0].command.command, 'dewdrop.proveProject');
+    assert.deepEqual(lenses[0].command.arguments, [leanUriStr, 'add_ok']);
+
+    // Empty / null LSP responses for Lean must not throw
+    mockResponses.set('textDocument/hover', null);
+    mockResponses.set('textDocument/definition', null);
+    mockResponses.set('textDocument/documentSymbol', []);
+    mockResponses.set('textDocument/codeLens', []);
+    assert.equal(await hoverProvider.provideHover(leanLegacyDoc, new Position(0, 0)), undefined);
+    assert.equal(await defProvider.provideDefinition(leanLegacyDoc, new Position(0, 0)), undefined);
+    assert.deepEqual(await symProvider.provideDocumentSymbols(leanLegacyDoc), []);
+    assert.deepEqual(await lensProvider.provideCodeLenses(leanLegacyDoc), []);
+
+    // 5. End-to-end integration: Lean CodeLens ("Run Proof") -> dewdrop.proveProject -> proves proofs.lean (not main.dew!)
+    const extSubs = [];
+    ext.activate({ extensionPath: fakeExtRoot, subscriptions: extSubs });
+    state.workspaceFolders = [{ name: 'ws-h09', uri: Uri.file(ws) }];
+    state.activeTextEditor = { document: dewDoc };
+    executedTasks.length = 0;
+    await vscodeMock.commands.executeCommand(lenses[0].command.command, ...lenses[0].command.arguments);
+    assert.equal(executedTasks.length, 1);
+    assert.deepEqual(executedTasks[0].execution.args, ['prove', lean4Path]);
+
+    // 6. End-to-end _spawnAndInit() syncs pre-existing open dew, lean4, and lean docs (ignoring markdown)
+    const initExtRoot = path.join(tmpRoot, 'fake-ext-h09-init', 'editors', 'vscode');
+    const initLogPath = path.join(tmpRoot, 'fake-lsp-opened.jsonl');
+    writeFile(path.join(initExtRoot, 'server', 'dew-language.mjs'), 'export {};\n');
+    writeFile(path.join(initExtRoot, 'server', 'lsp.mjs'), [
+      'import fs from "node:fs";',
+      `const logPath = ${JSON.stringify(initLogPath)};`,
+      'let buf = Buffer.alloc(0);',
+      'function send(obj) {',
+      '  const body = Buffer.from(JSON.stringify(obj), "utf8");',
+      '  process.stdout.write(`Content-Length: ${body.length}\\r\\n\\r\\n`);',
+      '  process.stdout.write(body);',
+      '}',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf = Buffer.concat([buf, chunk]);',
+      '  for (;;) {',
+      '    const idx = buf.indexOf("\\r\\n\\r\\n");',
+      '    if (idx < 0) break;',
+      '    const hdr = buf.subarray(0, idx).toString("ascii");',
+      '    const m = /Content-Length:\\s*(\\d+)/i.exec(hdr);',
+      '    if (!m) break;',
+      '    const len = Number(m[1]);',
+      '    if (buf.length < idx + 4 + len) break;',
+      '    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString("utf8"));',
+      '    buf = buf.subarray(idx + 4 + len);',
+      '    if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });',
+      '    else if (msg.method === "shutdown") send({ jsonrpc: "2.0", id: msg.id, result: null });',
+      '    else if (msg.method === "exit") process.exit(0);',
+      '    else if (msg.method === "textDocument/didOpen") {',
+      '      fs.appendFileSync(logPath, JSON.stringify(msg.params.textDocument) + "\\n");',
+      '    }',
+      '  }',
+      '});',
+      '',
+    ].join('\n'));
+    state.textDocuments = [dewDoc, lean4Doc, leanLegacyDoc, mdDoc];
+    const initClient = new lc.DewLspClient(
+      { extensionPath: initExtRoot, subscriptions: [] },
+      vscodeMock.window.createOutputChannel('test'),
+    );
+    const started = await initClient.start();
+    assert.equal(started, true, 'DewLspClient.start() must initialize with stub server');
+    await initClient.stop();
+    const syncedDocs = fs.readFileSync(initLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      syncedDocs.map((d) => [d.languageId, d.uri]),
+      [
+        ['dew', dewDoc.uri.toString()],
+        ['lean4', lean4Doc.uri.toString()],
+        ['lean', leanLegacyDoc.uri.toString()],
+      ],
+    );
+
+    // 7. isSupportedLanguageDocument helper matches dew, lean4, lean only
+    assert.equal(lc.isSupportedLanguageDocument(dewDoc), true);
+    assert.equal(lc.isSupportedLanguageDocument(lean4Doc), true);
+    assert.equal(lc.isSupportedLanguageDocument(leanLegacyDoc), true);
+    assert.equal(lc.isSupportedLanguageDocument(mdDoc), false);
+    assert.equal(lc.isSupportedLanguageDocument(null), false);
+
+    // 8. P1 #2: Opening a Lean file (even with `def main : Nat := 42`) MUST NOT contaminate Dew project assembly,
+    //    while explicit interop sources.txt listing .lean + .dew IS preserved!
+    const { createLanguageService } = await import('../server/lsp.mjs');
+    const stubDew = {
+      file_signature_hash: () => 0,
+      metadata_semantic_token_types: () => '',
+      metadata_semantic_token_modifiers: () => '',
+      analyze_diagnostics_file: () => [],
+    };
+    const contamPkg = path.join(tmpRoot, 'ws-h09-contam');
+    const contamMainDew = path.join(contamPkg, 'src', 'main.dew');
+    const contamSrcLean = path.join(contamPkg, 'src', 'Proof.lean');
+    const contamLooseDir = path.join(tmpRoot, 'ws-h09-loose');
+    const contamLooseDew = path.join(contamLooseDir, 'app.dew');
+    const contamLooseLean = path.join(contamLooseDir, 'Proof.lean');
+    writeFile(path.join(contamPkg, 'dew.json'), JSON.stringify({ name: 'clean-dew' }));
+    writeFile(contamMainDew, 'pub fn main() -> U32 { 0u32 }\n');
+    writeFile(contamSrcLean, 'def main : Nat := 42\n');
+    writeFile(contamLooseDew, 'pub fn main() -> U32 { 0u32 }\n');
+    writeFile(contamLooseLean, 'def main : Nat := 42\n');
+
+    const contamSvc = createLanguageService(stubDew, () => {});
+    contamSvc.handleMessage({ method: 'initialize', params: { rootUri: pathToFileURL(contamPkg).href } });
+    // Open Lean file inside src/ (which has `def main : Nat := 42`)
+    contamSvc.handleMessage({
+      method: 'textDocument/didOpen',
+      params: {
+        textDocument: {
+          uri: pathToFileURL(contamSrcLean).href,
+          languageId: 'lean4',
+          version: 1,
+          text: 'def main : Nat := 42\n',
+        },
+      },
+    });
+    contamSvc.handleMessage({
+      method: 'textDocument/didOpen',
+      params: {
+        textDocument: {
+          uri: pathToFileURL(contamLooseLean).href,
+          languageId: 'lean4',
+          version: 1,
+          text: 'def main : Nat := 42\n',
+        },
+      },
+    });
+    assert.deepEqual(
+      contamSvc.discoverProjectUris(pathToFileURL(contamMainDew).href),
+      [pathToFileURL(contamMainDew).href],
+      'Open Lean doc inside src/ must not contaminate Dew package project URIs',
+    );
+    assert.deepEqual(
+      contamSvc.collectWorkspaceProjectUris(contamPkg).uris,
+      [pathToFileURL(contamMainDew).href],
+      'Open Lean doc inside src/ must not contaminate collectWorkspaceProjectUris',
+    );
+    assert.deepEqual(
+      contamSvc.discoverProjectUris(pathToFileURL(contamLooseDew).href),
+      [pathToFileURL(contamLooseDew).href],
+      'Open Lean doc in loose folder must not contaminate Dew file project URIs',
+    );
+    // Explicit interop sources.txt listing .dew + .lean MUST still include both
+    const interopH09 = path.join(tmpRoot, 'ws-h09-interop');
+    const interopH09Dew = path.join(interopH09, 'defs.dew');
+    const interopH09Lean = path.join(interopH09, 'proof.lean');
+    writeFile(interopH09Dew, 'pub fn double(x: U32) -> U32 { x + x }\n');
+    writeFile(interopH09Lean, 'theorem ok : 1 = 1 := by rfl\n');
+    writeFile(path.join(interopH09, 'sources.txt'), 'defs.dew\nproof.lean\n');
+    assert.deepEqual(
+      contamSvc.discoverProjectUris(pathToFileURL(interopH09Dew).href),
+      [pathToFileURL(interopH09Dew).href, pathToFileURL(interopH09Lean).href],
+      'Explicit sources.txt interop manifest must preserve .lean + .dew pairing',
+    );
+
+    // 9. P2 #7: Startup race — opening and closing a Lean/Dew document BEFORE initialize finishes
+    //    must NEVER send a deferred didOpen (no resurrected closed doc), and keeping a doc open
+    //    during startup must send didOpen at most once (no duplicate).
+    openListeners.length = 0;
+    closeListeners.length = 0;
+    const raceSubs = [];
+    const raceClient = lc.activateLanguageClient({ extensionPath: fakeExtRoot, subscriptions: raceSubs });
+    let resolveStart;
+    const startGate = new Promise((r) => { resolveStart = r; });
+    const raceNotifications = [];
+    raceClient.child = { stdin: { writable: true }, exitCode: null, kill() {} };
+    raceClient.ready = false;
+    raceClient.notify = (method, params) => {
+      raceNotifications.push({ method, params });
+    };
+    raceClient.start = () => startGate;
+
+    const closedEarlyLean = makeDocument({
+      fsPath: path.join(ws, 'closed_early.lean'),
+      languageId: 'lean4',
+      text: 'theorem ephemeral : 1 = 1 := by rfl\n',
+    });
+    const stayedOpenLean = makeDocument({
+      fsPath: path.join(ws, 'stayed_open.lean'),
+      languageId: 'lean4',
+      text: 'theorem stays : 1 = 1 := by rfl\n',
+    });
+    state.textDocuments = [closedEarlyLean, stayedOpenLean];
+    for (const fn of openListeners) {
+      fn(closedEarlyLean);
+      fn(stayedOpenLean);
+    }
+    // User closes closedEarlyLean BEFORE startup finishes
+    closedEarlyLean.isClosed = true;
+    state.textDocuments = [stayedOpenLean];
+    for (const fn of closeListeners) {
+      fn(closedEarlyLean);
+    }
+    // Now startup finishes: simulate _spawnAndInit syncing open docs then resolving start()
+    raceClient.ready = true;
+    for (const d of state.textDocuments) {
+      if (lc.isSupportedLanguageDocument(d) && !d.isClosed) raceClient.didOpen(d);
+    }
+    resolveStart(true);
+    await new Promise((r) => setImmediate(r));
+
+    const raceOpenedUris = raceNotifications
+      .filter((n) => n.method === 'textDocument/didOpen')
+      .map((n) => n.params.textDocument.uri);
+    assert.deepEqual(
+      raceOpenedUris,
+      [stayedOpenLean.uri.toString()],
+      'Closed-during-startup document must never be resurrected, and open document must not double-open',
+    );
+
+    for (const s of [...subscriptions, ...extSubs, ...raceSubs]) {
+      if (s && typeof s.dispose === 'function') s.dispose();
+    }
+  } finally {
+    if (prevInstallDir === undefined) delete process.env.DEW_INSTALL_DIR;
+    else process.env.DEW_INSTALL_DIR = prevInstallDir;
+  }
+}
+
 async function main() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-vscode-ext-test-'));
   const fakeInstallDir = path.join(tmpRoot, 'fake-bin');
@@ -1303,7 +1714,8 @@ async function main() {
     const harness = createVscodeMock();
     await runH08Tests(harness, tmpRoot, fakeInstallDir);
     await runH10Tests(harness, tmpRoot, fakeInstallDir);
-    console.log('DEW VSCODE EXTENSION TESTS PASSED (H08: 24, H10: 16 scenarios verified)');
+    await runH09Tests(harness, tmpRoot, fakeInstallDir);
+    console.log('DEW VSCODE EXTENSION TESTS PASSED (H08: 24, H10: 16, H09: 9 suites verified)');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

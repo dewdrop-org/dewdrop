@@ -8,8 +8,19 @@ const SEMANTIC_TOKEN_TYPES = [
   'parameter', 'variable', 'property', 'number', 'string', 'operator', 'macro', 'typeParameter',
 ];
 const SEMANTIC_TOKEN_MODIFIERS = ['declaration', 'readonly', 'defaultLibrary', 'modification'];
+const DEW_LANGUAGE_SELECTOR = { language: 'dew' };
+const DEW_AND_LEAN_SELECTOR = [
+  { language: 'dew' },
+  { language: 'lean4' },
+  { language: 'lean' },
+];
+const SUPPORTED_LANGUAGE_IDS = new Set(['dew', 'lean4', 'lean']);
 const MAX_HEADER_BYTES = 16 * 1024;
 const MAX_CONTENT_LENGTH = 64 * 1024 * 1024;
+
+function isSupportedLanguageDocument(doc) {
+  return Boolean(doc && SUPPORTED_LANGUAGE_IDS.has(doc.languageId));
+}
 
 function toVscodeRange(r) {
   return new vscode.Range(
@@ -78,6 +89,22 @@ class DewLspClient {
     this._pendingLength = -1;
     this.ready = false;
     this.readyPromise = null;
+    this._syncedOpenUris = new Set();
+    this._liveOpenGen = new Map();
+    this._closedDocs = new WeakSet();
+    this._openSeq = 0;
+  }
+
+  trackOpen(doc) {
+    if (!doc || !doc.uri) return 0;
+    const gen = ++this._openSeq;
+    this._liveOpenGen.set(doc.uri.toString(), gen);
+    return gen;
+  }
+
+  isOpenGenCurrent(doc, gen) {
+    if (!doc || !doc.uri || doc.isClosed || this._closedDocs.has(doc)) return false;
+    return this._liveOpenGen.get(doc.uri.toString()) === gen;
   }
 
   async start() {
@@ -97,6 +124,7 @@ class DewLspClient {
     this._chunks = [];
     this._bufferedBytes = 0;
     this._pendingLength = -1;
+    this._syncedOpenUris.clear();
   }
 
   _failFraming(reason) {
@@ -161,7 +189,9 @@ class DewLspClient {
       this.ready = true;
 
       for (const doc of vscode.workspace.textDocuments) {
-        if (doc.languageId === 'dew') this.didOpen(doc);
+        if (isSupportedLanguageDocument(doc) && !doc.isClosed && !this._closedDocs.has(doc)) {
+          this.didOpen(doc);
+        }
       }
       return true;
     } catch (err) {
@@ -321,10 +351,13 @@ class DewLspClient {
   }
 
   didOpen(doc) {
-    if (!this.child || !this.ready) return;
+    if (!this.child || !this.ready || !doc || !doc.uri || doc.isClosed || this._closedDocs.has(doc)) return;
+    const uri = doc.uri.toString();
+    if (this._syncedOpenUris.has(uri)) return;
+    this._syncedOpenUris.add(uri);
     this.notify('textDocument/didOpen', {
       textDocument: {
-        uri: doc.uri.toString(),
+        uri,
         languageId: doc.languageId,
         version: doc.version,
         text: doc.getText(),
@@ -349,33 +382,44 @@ class DewLspClient {
   }
 
   didClose(doc) {
-    if (!this.child || !this.ready) return;
-    this.notify('textDocument/didClose', { textDocument: { uri: doc.uri.toString() } });
+    if (doc) this._closedDocs.add(doc);
+    const uri = doc?.uri?.toString();
+    if (uri) {
+      this._liveOpenGen.delete(uri);
+      this._syncedOpenUris.delete(uri);
+    }
+    if (!this.child || !this.ready || !uri) return;
+    this.notify('textDocument/didClose', { textDocument: { uri } });
   }
 }
 
 function activateLanguageClient(extension) {
   const output = vscode.window.createOutputChannel('Dewdrop Language Service');
   const client = new DewLspClient(extension, output);
-  const selector = { language: 'dew' };
+  const dewSelector = DEW_LANGUAGE_SELECTOR;
+  const dewAndLeanSelector = DEW_AND_LEAN_SELECTOR;
   const legend = new vscode.SemanticTokensLegend(SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS);
 
   extension.subscriptions.push(
     output,
     client.diagnostics,
     vscode.workspace.onDidOpenTextDocument((doc) => {
-      if (doc.languageId === 'dew') void client.start().then((ok) => { if (ok) client.didOpen(doc); });
+      if (!isSupportedLanguageDocument(doc)) return;
+      const gen = client.trackOpen(doc);
+      void client.start().then((ok) => {
+        if (ok && client.isOpenGenCurrent(doc, gen)) client.didOpen(doc);
+      });
     }),
     vscode.workspace.onDidChangeTextDocument((event) => {
-      if (event.document.languageId === 'dew') client.didChange(event);
+      if (isSupportedLanguageDocument(event.document)) client.didChange(event);
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.languageId === 'dew') client.didSave(doc);
+      if (isSupportedLanguageDocument(doc)) client.didSave(doc);
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
-      if (doc.languageId === 'dew') client.didClose(doc);
+      if (isSupportedLanguageDocument(doc)) client.didClose(doc);
     }),
-    vscode.languages.registerHoverProvider(selector, {
+    vscode.languages.registerHoverProvider(dewAndLeanSelector, {
       async provideHover(doc, pos) {
         const res = await client.ensureRequest('textDocument/hover', {
           textDocument: { uri: doc.uri.toString() },
@@ -386,7 +430,7 @@ function activateLanguageClient(extension) {
         return new vscode.Hover(md, res.range ? toVscodeRange(res.range) : undefined);
       },
     }),
-    vscode.languages.registerDefinitionProvider(selector, {
+    vscode.languages.registerDefinitionProvider(dewAndLeanSelector, {
       async provideDefinition(doc, pos) {
         const res = await client.ensureRequest('textDocument/definition', {
           textDocument: { uri: doc.uri.toString() },
@@ -396,7 +440,7 @@ function activateLanguageClient(extension) {
         return new vscode.Location(vscode.Uri.parse(res.uri), toVscodeRange(res.range));
       },
     }),
-    vscode.languages.registerTypeDefinitionProvider(selector, {
+    vscode.languages.registerTypeDefinitionProvider(dewSelector, {
       async provideTypeDefinition(doc, pos) {
         const res = await client.ensureRequest('textDocument/typeDefinition', {
           textDocument: { uri: doc.uri.toString() },
@@ -406,7 +450,7 @@ function activateLanguageClient(extension) {
         return new vscode.Location(vscode.Uri.parse(res.uri), toVscodeRange(res.range));
       },
     }),
-    vscode.languages.registerReferenceProvider(selector, {
+    vscode.languages.registerReferenceProvider(dewSelector, {
       async provideReferences(doc, pos, context) {
         const res = await client.ensureRequest('textDocument/references', {
           textDocument: { uri: doc.uri.toString() },
@@ -417,7 +461,7 @@ function activateLanguageClient(extension) {
         return res.map((loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range)));
       },
     }),
-    vscode.languages.registerDocumentHighlightProvider(selector, {
+    vscode.languages.registerDocumentHighlightProvider(dewSelector, {
       async provideDocumentHighlights(doc, pos) {
         const res = await client.ensureRequest('textDocument/documentHighlight', {
           textDocument: { uri: doc.uri.toString() },
@@ -430,7 +474,7 @@ function activateLanguageClient(extension) {
         ));
       },
     }),
-    vscode.languages.registerCompletionItemProvider(selector, {
+    vscode.languages.registerCompletionItemProvider(dewSelector, {
       async provideCompletionItems(doc, pos) {
         const res = await client.ensureRequest('textDocument/completion', {
           textDocument: { uri: doc.uri.toString() },
@@ -449,7 +493,7 @@ function activateLanguageClient(extension) {
         });
       },
     }, '.', ':', '#'),
-    vscode.languages.registerDocumentSymbolProvider(selector, {
+    vscode.languages.registerDocumentSymbolProvider(dewAndLeanSelector, {
       async provideDocumentSymbols(doc) {
         const res = await client.ensureRequest('textDocument/documentSymbol', {
           textDocument: { uri: doc.uri.toString() },
@@ -470,7 +514,7 @@ function activateLanguageClient(extension) {
         ));
       },
     }),
-    vscode.languages.registerSignatureHelpProvider(selector, {
+    vscode.languages.registerSignatureHelpProvider(dewSelector, {
       async provideSignatureHelp(doc, pos) {
         const res = await client.ensureRequest('textDocument/signatureHelp', {
           textDocument: { uri: doc.uri.toString() },
@@ -492,7 +536,7 @@ function activateLanguageClient(extension) {
         return help;
       },
     }, '(', ','),
-    vscode.languages.registerFoldingRangeProvider(selector, {
+    vscode.languages.registerFoldingRangeProvider(dewSelector, {
       async provideFoldingRanges(doc) {
         const res = await client.ensureRequest('textDocument/foldingRange', {
           textDocument: { uri: doc.uri.toString() },
@@ -505,7 +549,7 @@ function activateLanguageClient(extension) {
         ));
       },
     }),
-    vscode.languages.registerInlayHintsProvider(selector, {
+    vscode.languages.registerInlayHintsProvider(dewSelector, {
       async provideInlayHints(doc, range) {
         const res = await client.ensureRequest('textDocument/inlayHint', {
           textDocument: { uri: doc.uri.toString() },
@@ -524,7 +568,7 @@ function activateLanguageClient(extension) {
         });
       },
     }),
-    vscode.languages.registerCodeActionsProvider(selector, {
+    vscode.languages.registerCodeActionsProvider(dewSelector, {
       async provideCodeActions(doc, range, context) {
         const res = await client.ensureRequest('textDocument/codeAction', {
           textDocument: { uri: doc.uri.toString() },
@@ -556,7 +600,7 @@ function activateLanguageClient(extension) {
         });
       },
     }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
-    vscode.languages.registerCallHierarchyProvider(selector, {
+    vscode.languages.registerCallHierarchyProvider(dewSelector, {
       async prepareCallHierarchy(doc, pos) {
         const res = await client.ensureRequest('textDocument/prepareCallHierarchy', {
           textDocument: { uri: doc.uri.toString() },
@@ -619,7 +663,7 @@ function activateLanguageClient(extension) {
         ));
       },
     }),
-    vscode.languages.registerSelectionRangeProvider(selector, {
+    vscode.languages.registerSelectionRangeProvider(dewSelector, {
       async provideSelectionRanges(doc, positions) {
         const res = await client.ensureRequest('textDocument/selectionRange', {
           textDocument: { uri: doc.uri.toString() },
@@ -632,7 +676,7 @@ function activateLanguageClient(extension) {
         return res.map(convert).filter(Boolean);
       },
     }),
-    vscode.languages.registerCodeLensProvider(selector, {
+    vscode.languages.registerCodeLensProvider(dewAndLeanSelector, {
       async provideCodeLenses(doc) {
         const res = await client.ensureRequest('textDocument/codeLens', {
           textDocument: { uri: doc.uri.toString() },
@@ -659,7 +703,7 @@ function activateLanguageClient(extension) {
         });
       },
     }),
-    vscode.languages.registerDocumentFormattingEditProvider(selector, {
+    vscode.languages.registerDocumentFormattingEditProvider(dewSelector, {
       async provideDocumentFormattingEdits(doc, options) {
         const res = await client.ensureRequest('textDocument/formatting', {
           textDocument: { uri: doc.uri.toString() },
@@ -672,7 +716,7 @@ function activateLanguageClient(extension) {
         return res.map((edit) => vscode.TextEdit.replace(toVscodeRange(edit.range), edit.newText));
       },
     }),
-    vscode.languages.registerDocumentSemanticTokensProvider(selector, {
+    vscode.languages.registerDocumentSemanticTokensProvider(dewSelector, {
       async provideDocumentSemanticTokens(doc) {
         const res = await client.ensureRequest('textDocument/semanticTokens/full', {
           textDocument: { uri: doc.uri.toString() },
@@ -680,7 +724,7 @@ function activateLanguageClient(extension) {
         return new vscode.SemanticTokens(new Uint32Array(res?.data || []));
       },
     }, legend),
-    vscode.languages.registerRenameProvider(selector, {
+    vscode.languages.registerRenameProvider(dewSelector, {
       async prepareRename(doc, pos) {
         const res = await client.ensureRequest('textDocument/prepareRename', {
           textDocument: { uri: doc.uri.toString() },
@@ -798,4 +842,10 @@ function activateLanguageClient(extension) {
   return client;
 }
 
-module.exports = { activateLanguageClient };
+module.exports = {
+  activateLanguageClient,
+  DewLspClient,
+  DEW_LANGUAGE_SELECTOR,
+  DEW_AND_LEAN_SELECTOR,
+  isSupportedLanguageDocument,
+};
