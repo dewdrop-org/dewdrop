@@ -105,16 +105,21 @@ when fixing a failed proof. Runtime checks still need guards or assertions.
 - Start functions with pure `requires`, `returns(name => predicate)` and
   integer `decreases` clauses as needed. Start loop bodies with `invariant`
   and `decreases`. Use `old(expr)` for prior state where supported.
+  In 0.9.0, mixing function proof headers and `guard` can fail in either
+  order under `--prove`. Use an ordinary `if` after the proof header for
+  the early return, or separate the guarded wrapper and verified helper.
 - Inline forms include `prove predicate`, `assume predicate` and
   `proof { ... }`. Top-level forms include `spec fn`, `lemma name(...) { ... }`
-  and named proof blocks. For quantification and tactics like
+  and named proof blocks. Use `prove p by linear` for linear inequalities,
+  `by ring` for algebraic identities and `by bitvec` for bit operations.
+  For quantification and bounded checking like
   `forall(i: T in lo..hi, predicate)` and `by bmc(N)`, start from the
   checkout's `fixtures/formal/` and `docs/formal-verification.md`.
 
 ## FFI, layout and systems code
 
 - An explicit declaration can be `extern fn clock_ticks() -> U64;` or
-  `extern "C" { fn add(a: U32, b: U32) -> U32; }`. Match the exact target
+  `extern "C" { fn add(a: U32, b: U32) -> U32 = "add"; }`. Match the exact target
   ABI and linked symbol. Host bindings can name a module and field, e.g.
   `extern fn tick() -> U32 = "env"."tick";`. Use `dew.lock` for resolved
   package bindings. Use `export fn` for an explicit ABI entry. A public

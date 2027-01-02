@@ -8,6 +8,7 @@ can go forward. Package names must be unique. Use `local` before a function
 static or constant for file-private helpers. Different files can reuse local
 names. A local declaration may shadow another file's package name. Keep local
 types out of public signatures. `pub` and `local` are mutually exclusive.
+Use plain `type` or `local type` for aliases.
 Use `extern` for host/package bindings. There is no source-level `import`.
 
 Identifiers are case-sensitive ASCII letters, digits and underscores with a
@@ -46,14 +47,14 @@ no Unicode escape in a byte character). Literal values must fit.
 Binary precedence, low to high, is `||`, `&&`, `|`, `^`, `&`, equality
 (`== !=`), comparison (`< <= > >= is`), shifts (`<< >>`), `+ -`, `* / %`.
 Group mixed expressions explicitly. Comparisons do not chain. Built-in Bool
-logic short-circuits. Unary forms include `-x`, `!flag` and `&items`.
+logic short-circuits. Unary forms include `+x`, `-x`, `!flag` and `&items`.
 Use multiplication for squares. The historical `**` syntax fails on the
 self-hosted compiler. Bitwise operations and remainder require integers.
 
 - Match signedness and width on both sides. Give literals a suffix when the
   expected type is unclear. There is no general `as` cast or `U32(x)`.
 - Choose the intended conversion. `u32_from_u8(b)` widens, `u8_from_u32(n)`
-  checks range, `u8_from_u32_trunc(n)` keeps low bits, and
+  is **not** a built-in. `u8_from_u32_trunc(n)` keeps low bits and
   `i32_from_u32_bits(n)` preserves the bit pattern. `u32_pair(lo, hi)` builds
   a `U64`. Split it with `u32_low` and `u32_high`. Verify each intrinsic
   spelling in the compiler's `self_host/10_frontend/parser.dew` or a fixture
@@ -66,6 +67,23 @@ self-hosted compiler. Bitwise operations and remainder require integers.
   literals, fixed tables, layout queries, integer arithmetic, shifts, bitwise
   expressions and acyclic references. Constant evaluation rejects overflow,
   invalid shift counts and division errors.
+
+For checked narrowing, validate first. An out-of-range value must never
+silently turn into another byte.
+
+```dew
+fn to_byte(n: U32) -> Option<U8> {
+    guard n > 255 return None
+    Some(u8_from_u32_trunc(n))
+}
+
+test "narrowing preserves the boundary" {
+    assert(to_byte(255) is Some(255))
+    assert(to_byte(256) is None)
+    let shift = 8u32
+    assert(1u64 << u64_from_u32(shift) == 256u64)
+}
+```
 
 ## Functions, data and dispatch
 
@@ -92,7 +110,8 @@ test "borrowed receiver updates the original" {
 
 - Every `fn name(a: T, b: U) -> R { ... }` declares its result. Use `Unit`
   for effects and bare `return`. Return a value on every reachable non-Unit
-  path. Calls are positional. No closures, lambdas or default arguments.
+  path. Parameters are immutable. Use a local `var` for a counter or pass a
+  borrow to mutate caller storage. Calls are positional. No closures, lambdas or default arguments.
 - Supply all struct fields exactly once. Context can permit `{ x: 1; y: 2 }`.
   A chained field assignment updates its path. Extracting an aggregate field
   can create a detached value. Borrow the field to modify it in place.
@@ -108,13 +127,17 @@ test "borrowed receiver updates the original" {
   `pub opaque` on structs/enums restricts construction to the defining module.
   Other modules can call factories, inspect fields and match values. Files in
   one project share module identity unless separated by the build.
-- Destructure fixed-layout products using `let (x, (a, b)) = pair`.
+- Destructure fixed-layout products using `let (x, y) = pair`.
   Use a pattern instead of `pair.0`. Parentheses around one value group it.
-  Avoid growable arrays and their owners inside products.
+  Use flat products. Nested destructuring and owned arrays inside products
+  can be rejected.
 - Functions, structs, enums and aliases accept up to six type parameters.
   Infer from arguments and the expected result or give **all** call arguments
-  with `f::<U32>(x)`. Nested type applications like `Option<Array<U8>>`
+  with `f::<U32>(x)`. Nested type applications like `Option<Option<U32>>`
   use ordinary angle brackets. Generic functions specialize statically.
+  Payloads must have a supported layout. In particular, `Option<Array<U8>>`
+  is rejected. Consider `Option<StrView>` over caller-owned data or return
+  a status and fill a caller-supplied buffer.
 - Write `fn Type::method<t>(receiver: &Type<t>, arg: t) -> Unit`. Dot calls
   try the type namespace then a free function with the receiver first.
   Exact matches win. Eligible receivers can auto-borrow, open a borrow
@@ -178,7 +201,7 @@ test "match and recursion" {
   In scalar patterns uppercase names select constants, lowercase names bind,
   and **any** underscore-prefixed name discards its value.
 - `if item is Some(n) && n > 0 { ... }` binds in the extra condition and
-  then-block. A standalone `is` yields only Bool. Pattern guards cannot
+  then-block. Use this form in place of Rust-style `if let`. A standalone `is` yields only Bool. Pattern guards cannot
   assign outer locals.
 - Write contiguous guards first in a function. `guard bad panic` and
   `guard bad return fallback` act when **true**. Only pure conditions over
