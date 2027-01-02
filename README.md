@@ -35,23 +35,21 @@ npm install -g @dewlang/cli
 mise use -g github:jtenner/dewdrop
 ```
 
-Full installations include the [Dew language skill](skills/dewdrop-language/SKILL.md)
-in `skills/dewdrop-language` under the install directory. This includes
-`just install`, native and WASI bundles, and the staged npm package.
-To enable automatic discovery in Codex on macOS or Linux, link the bundled
-directory once. The link follows upgrades and leaves an existing skill alone.
+The shell and PowerShell installers automatically link the bundled
+[Dew language skill](skills/dewdrop-language/SKILL.md) into the personal
+skill directories of detected clients. Links follow Dewdrop upgrades.
+Existing skill files and links are left alone.
 
-```sh
-skills="${CODEX_HOME:-$HOME/.codex}/skills"
-mkdir -p "$skills"
-if [ ! -e "$skills/dewdrop-language" ]; then
-    ln -s "${DEW_INSTALL_DIR:-$HOME/.dewdrop}/skills/dewdrop-language" "$skills/dewdrop-language"
-fi
-```
+| Client | Personal skill directory |
+| --- | --- |
+| Codex | `~/.agents/skills` and an existing Codex home’s `skills` directory (`CODEX_HOME` or `~/.codex`) |
+| Antigravity app and CLI | `~/.gemini/config/skills`, plus `~/.gemini/antigravity/skills` for legacy profiles |
+| Claude Code | `~/.claude/skills` or `$CLAUDE_CONFIG_DIR/skills` |
 
-On Windows, the default source is `%LOCALAPPDATA%\Dewdrop\skills\dewdrop-language`.
-For npm, look under `@dewlang/cli/skills/dewdrop-language` in the installed
-package. Copy or link the whole folder into your agent's skills directory.
+To skip registration, set `DEW_NO_SKILLS=1` or pass `--no-skills` to the
+shell installer or `-NoSkills` to PowerShell. The skill remains available
+under `skills/dewdrop-language` in the installation. Direct archive extraction,
+`just install` and npm include the files without modifying agent profiles.
 
 Write `hello.dew`:
 

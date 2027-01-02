@@ -62,7 +62,33 @@ def check(archive: Path, work: Path) -> None:
                      "-InstallDir", install, "-NoModifyPath", "-Archive"]
     else:
         installer = ["sh", ROOT / "scripts/install.sh", "--dir", install, "--no-modify-path", "--archive"]
-    subprocess.run([*installer, archive], cwd=work, check=True)
+    # Never register test packages in the developer's real agent profiles.
+    home = work / "User Profile"
+    codex = home / "custom codex"
+    claude = home / "custom claude"
+    legacy = home / ".gemini/antigravity"
+    for profile in (codex, claude, legacy, home / ".gemini/antigravity-cli"):
+        profile.mkdir(parents=True)
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex),
+               CLAUDE_CONFIG_DIR=str(claude), DEW_NO_SKILLS="0")
+    folders = [home / ".agents", codex, home / ".gemini/config", claude]
+    skill = Path("skills/dewdrop-language")
+    custom = legacy / skill / "SKILL.md"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("personal skill", encoding="utf-8")
+
+    skip = "-NoSkills" if windows else "--no-skills"
+    subprocess.run([*installer, archive, skip], cwd=work, env=env, check=True)
+    if any(os.path.lexists(folder / skill) for folder in folders):
+        raise AssertionError("opt-out unexpectedly registered the skill")
+
+    for _ in range(2):
+        subprocess.run([*installer, archive], cwd=work, env=env, check=True)
+        for folder in folders:
+            if not (folder / skill).samefile(install / skill):
+                raise AssertionError(f"wrong language skill target under {folder}")
+        if custom.read_text(encoding="utf-8") != "personal skill":
+            raise AssertionError("overwrote an existing personal skill")
     check_language_skill(install, work)
     compiler = "dewdrop.exe" if windows else "dewdrop"
     original = (install / compiler).read_bytes()
@@ -75,7 +101,7 @@ def check(archive: Path, work: Path) -> None:
             b'#!/bin/sh\ncase "$0" in */stage/dewdrop) echo smoke;; *) exit 1;; esac\n'
         )
         write_candidate(candidate, compiler, replacement, tar_gz=tar_gz)
-        result = subprocess.run([*installer, candidate], cwd=work, capture_output=True)
+        result = subprocess.run([*installer, candidate], cwd=work, env=env, capture_output=True)
         if result.returncode == 0 or (install / compiler).read_bytes() != original:
             raise AssertionError(f"{name}: failed to retain the previous compiler")
         if not subprocess.check_output([install / compiler, "--target=wasm32-wasi", source]).startswith(b"\0asm"):

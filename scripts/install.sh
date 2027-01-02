@@ -10,6 +10,7 @@
 #       --archive PATH      Install from a local dewdrop-*.tar.gz or .zip    [DEW_ARCHIVE]
 #       --from-source       Clone and build from source with mise + just     [DEW_FROM_SOURCE=1]
 #       --no-modify-path    Do not edit shell profile files                  [DEW_NO_MODIFY_PATH=1]
+#       --no-skills         Skip personal agent skill registration          [DEW_NO_SKILLS=1]
 #       --skip-verify       Skip SHA-256 checksum verification               [DEW_SKIP_VERIFY=1]
 #   -h, --help              Show this help text
 
@@ -21,6 +22,7 @@ DEW_INSTALL_DIR="${DEW_INSTALL_DIR:-$HOME/.dewdrop}"
 DEW_ARCHIVE="${DEW_ARCHIVE:-}"
 DEW_FROM_SOURCE="${DEW_FROM_SOURCE:-0}"
 DEW_NO_MODIFY_PATH="${DEW_NO_MODIFY_PATH:-0}"
+DEW_NO_SKILLS="${DEW_NO_SKILLS:-0}"
 DEW_SKIP_VERIFY="${DEW_SKIP_VERIFY:-0}"
 
 # --- Styling (auto-disabled when not a TTY or NO_COLOR is set) ---
@@ -68,6 +70,7 @@ Options:
       --archive PATH      Install from a local dewdrop-*.tar.gz or .zip archive
       --from-source       Clone and build Dewdrop from source (requires git, just, python3, clang/lld)
       --no-modify-path    Skip updating shell profile PATH configuration
+      --no-skills         Skip installing the skill for Codex, Antigravity and Claude Code
       --skip-verify       Skip SHA-256 checksum verification of downloaded archives
   -h, --help              Show this help message
 
@@ -77,6 +80,7 @@ Environment variables:
   DEW_ARCHIVE             Path to a local release archive (.tar.gz or .zip)
   DEW_FROM_SOURCE=1       Build from source instead of downloading a release archive
   DEW_NO_MODIFY_PATH=1    Skip shell PATH modification
+  DEW_NO_SKILLS=1         Skip personal agent skill registration
   DEW_SKIP_VERIFY=1       Skip SHA-256 checksum verification of downloaded archives
   DEW_REPO                Override GitHub repository (default: dewdrop-org/dewdrop)
   NO_COLOR=1              Disable ANSI color output
@@ -107,6 +111,10 @@ parse_args() {
                 ;;
             --no-modify-path)
                 DEW_NO_MODIFY_PATH=1
+                shift
+                ;;
+            --no-skills)
+                DEW_NO_SKILLS=1
                 shift
                 ;;
             --skip-verify)
@@ -547,6 +555,44 @@ configure_path() {
     SHELL_RC_HINT="$rc_file"
 }
 
+link_language_skill() {
+    destination="$1/dewdrop-language"
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        info "Keeping existing skill at $destination"
+    elif mkdir -p "$1" && ln -s "$skill_source" "$destination"; then
+        ok "Linked Dew language skill at $destination"
+    else
+        warn "Could not link $skill_source at $destination"
+    fi
+}
+
+install_agent_skills() {
+    [ "$DEW_NO_SKILLS" != 1 ] || return 0
+    # Older archives have no skill. Use an absolute target even for a relative --dir.
+    [ -f "$DEW_INSTALL_DIR/skills/dewdrop-language/SKILL.md" ] || return 0
+    skill_source="$(CDPATH= cd "$DEW_INSTALL_DIR/skills/dewdrop-language" && pwd -P)"
+    codex_home="${CODEX_HOME:-$HOME/.codex}"
+    claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    if [ -d "$codex_home" ] || command -v codex >/dev/null 2>&1; then
+        link_language_skill "$HOME/.agents/skills"
+        # Older clients and custom Codex homes use their own skill catalog.
+        if [ -d "$codex_home" ]; then
+            link_language_skill "$codex_home/skills"
+        fi
+    fi
+    if [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ] ||
+       [ -d "$HOME/.gemini/antigravity-cli" ] || command -v agy >/dev/null 2>&1 ||
+       command -v antigravity >/dev/null 2>&1; then
+        link_language_skill "$HOME/.gemini/config/skills"
+        if [ -d "$HOME/.gemini/antigravity" ]; then
+            link_language_skill "$HOME/.gemini/antigravity/skills"
+        fi
+    fi
+    if [ -d "$claude_home" ] || command -v claude >/dev/null 2>&1; then
+        link_language_skill "$claude_home/skills"
+    fi
+}
+
 check_optional_tools() {
     missing=""
     command -v clang >/dev/null 2>&1 || missing="${missing} clang"
@@ -619,6 +665,7 @@ main() {
 
     SHELL_RC_HINT=""
     install_archive "$DEW_ARCHIVE"
+    install_agent_skills
     configure_path
     check_optional_tools
 
