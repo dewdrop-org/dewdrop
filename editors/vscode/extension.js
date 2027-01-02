@@ -423,13 +423,145 @@ function resolveProjectContext(resourceUriOrString, options = {}) {
   return { folder: undefined, proj: null };
 }
 
-async function saveProjectFiles(sources) {
-  const sourceSet = new Set(sources.map((p) => path.resolve(p)));
-  for (const doc of vscode.workspace.textDocuments) {
-    if (doc.isDirty && doc.uri.scheme === 'file' && sourceSet.has(path.resolve(doc.uri.fsPath))) {
-      await doc.save();
+function canonicalFileKey(filePath, platform = process.platform) {
+  if (typeof filePath !== 'string' || !filePath) return '';
+  const isWinPath = platform === 'win32' || /^[A-Za-z]:[\\/]/.test(filePath);
+  const pathImpl = isWinPath ? path.win32 : path;
+  const resolved = pathImpl.resolve(filePath);
+  let canonical = resolved;
+  if (!isWinPath || platform === 'win32') {
+    try {
+      canonical = typeof fsSync.realpathSync.native === 'function'
+        ? fsSync.realpathSync.native(resolved)
+        : fsSync.realpathSync(resolved);
+    } catch {
+      canonical = resolved;
     }
   }
+  if (isWinPath) {
+    return canonical.replace(/\//g, '\\').toLowerCase();
+  }
+  return canonical;
+}
+
+async function saveDocumentStrict(doc) {
+  if (!doc) return false;
+  if (!doc.isDirty && !doc.isUntitled) return true;
+  let saved;
+  try {
+    saved = await doc.save();
+  } catch {
+    return false;
+  }
+  if (!saved) return false;
+  if (doc.isDirty || doc.isUntitled) return false;
+  return true;
+}
+
+async function saveProjectFiles(sources) {
+  const sourceKeys = new Set(sources.map((p) => canonicalFileKey(p)));
+  for (const doc of vscode.workspace.textDocuments || []) {
+    if (doc.uri?.scheme === 'file' && doc.uri.fsPath && sourceKeys.has(canonicalFileKey(doc.uri.fsPath))) {
+      if (doc.isDirty || doc.isUntitled) {
+        const ok = await saveDocumentStrict(doc);
+        if (!ok) return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function saveUntitledDocumentStrict(untitledDoc) {
+  if (!untitledDoc) return null;
+
+  // Prefer VS Code's `workspace.save(uri)` API (VS Code >= 1.87), which directly returns
+  // the resulting saved `vscode.Uri` (or `undefined` when Save As is cancelled/fails).
+  if (typeof vscode.workspace.save === 'function' && untitledDoc.uri) {
+    let savedUri;
+    try {
+      savedUri = await vscode.workspace.save(untitledDoc.uri);
+    } catch {
+      return null;
+    }
+    if (!savedUri || savedUri.scheme !== 'file' || !savedUri.fsPath) {
+      return null;
+    }
+    const savedKey = canonicalFileKey(savedUri.fsPath);
+    const openSavedDoc = (vscode.workspace.textDocuments || []).find(
+      (d) => d.uri?.scheme === 'file' && d.uri.fsPath && canonicalFileKey(d.uri.fsPath) === savedKey,
+    );
+    if (openSavedDoc && (openSavedDoc.isDirty || openSavedDoc.isUntitled)) {
+      return null;
+    }
+    return savedUri;
+  }
+
+  // Fallback for hosts/mocks exposing only `TextDocument.save()`.
+  // Never blindly pick an unrelated `activeTextEditor` when another document was active.
+  const wasActive = vscode.window.activeTextEditor?.document === untitledDoc;
+  const beforeOpenFileUris = new Set(
+    (vscode.workspace.textDocuments || [])
+      .filter((d) => d.uri?.scheme === 'file')
+      .map((d) => d.uri.toString()),
+  );
+  let saved;
+  try {
+    saved = await untitledDoc.save();
+  } catch {
+    return null;
+  }
+  if (!saved) {
+    return null;
+  }
+  if (untitledDoc.uri?.scheme === 'file' && untitledDoc.uri.fsPath && !untitledDoc.isUntitled && !untitledDoc.isDirty) {
+    return untitledDoc.uri;
+  }
+  if (wasActive) {
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    if (
+      activeDoc
+      && activeDoc !== untitledDoc
+      && activeDoc.uri?.scheme === 'file'
+      && activeDoc.uri.fsPath
+      && !activeDoc.isUntitled
+      && !activeDoc.isDirty
+    ) {
+      return activeDoc.uri;
+    }
+  }
+  const newlyOpenedCleanFiles = (vscode.workspace.textDocuments || []).filter(
+    (d) => (
+      d !== untitledDoc
+      && d.uri?.scheme === 'file'
+      && d.uri.fsPath
+      && !d.isUntitled
+      && !d.isDirty
+      && !beforeOpenFileUris.has(d.uri.toString())
+    ),
+  );
+  if (newlyOpenedCleanFiles.length === 1) {
+    return newlyOpenedCleanFiles[0].uri;
+  }
+  return null;
+}
+
+async function resolveAndSaveTarget(resourceUri, options = {}) {
+  let resolved = resolveProjectContext(resourceUri, options);
+  if (resolved.targetDocument) {
+    const savedUri = await saveUntitledDocumentStrict(resolved.targetDocument);
+    if (!savedUri) {
+      return { cancelled: true, folder: undefined, proj: null };
+    }
+    resolved = resolveProjectContext(savedUri, options);
+  }
+  if (!resolved.proj || resolved.proj.sources.length === 0) {
+    return { cancelled: false, ...resolved };
+  }
+  const savedAll = await saveProjectFiles(resolved.proj.sources);
+  if (!savedAll) {
+    return { cancelled: true, folder: resolved.folder, proj: null };
+  }
+  return { cancelled: false, ...resolved };
 }
 
 function buildLaunchConfig(proj) {
@@ -472,13 +604,18 @@ function warnMissingTarget(resolved, message) {
 
 function launchTemplate(folder) {
   const editor = vscode.window.activeTextEditor;
+  if (editor && isDewDocument(editor.document) && (editor.document.isUntitled || editor.document.uri?.scheme !== 'file')) {
+    return undefined;
+  }
   const activeFile = (
     editor
     && isDewDocument(editor.document)
     && editor.document.uri?.scheme === 'file'
     && editor.document.uri.fsPath
   ) ? editor.document.uri.fsPath : null;
-  const workspaceDir = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null;
+  const workspaceDir = activeFile
+    ? (vscode.workspace.getWorkspaceFolder(editor.document.uri)?.uri.fsPath || null)
+    : (folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null);
   const proj = discoverProject(activeFile, workspaceDir);
   return buildLaunchConfig(proj);
 }
@@ -733,9 +870,12 @@ async function runDewCliTask(extension, folder, proj, name, args, group) {
     vscode.window.showErrorMessage(
       'Native Dew CLI (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host && just tools`.',
     );
-    return;
+    return false;
   }
-  await saveProjectFiles(proj.sources);
+  const saved = await saveProjectFiles(proj.sources);
+  if (!saved) {
+    return false;
+  }
   const definition = { type: 'dewdrop', task: name };
   const wrapped = wrapCommandForPlatform(dewBin, args);
   const execution = new vscode.ProcessExecution(wrapped.command, wrapped.args, {
@@ -752,6 +892,7 @@ async function runDewCliTask(extension, folder, proj, name, args, group) {
     clear: true,
   };
   await vscode.tasks.executeTask(task);
+  return true;
 }
 
 class TasksView {
@@ -845,9 +986,24 @@ function activate(extension) {
     },
   }));
   extension.subscriptions.push(vscode.debug.registerDebugConfigurationProvider('dewdrop', {
-    resolveDebugConfiguration(folder, config) {
-      if (!config.type && vscode.window.activeTextEditor?.document.languageId === 'dew') {
-        return launchTemplate(folder);
+    async resolveDebugConfiguration(folder, config) {
+      if (!config.type && isDewDocument(vscode.window.activeTextEditor?.document)) {
+        const activeDoc = vscode.window.activeTextEditor.document;
+        if (activeDoc.isUntitled || activeDoc.uri?.scheme === 'untitled') {
+          const resolved = await resolveAndSaveTarget(activeDoc.uri, { allowLean: false });
+          if (resolved.cancelled || !resolved.proj || resolved.proj.sources.length === 0) {
+            return undefined;
+          }
+          return buildLaunchConfig(resolved.proj);
+        }
+        if (activeDoc.uri?.scheme !== 'file' || !activeDoc.uri.fsPath) {
+          return undefined;
+        }
+        const resolved = await resolveAndSaveTarget(activeDoc.uri, { allowLean: false });
+        if (resolved.cancelled || !resolved.proj || resolved.proj.sources.length === 0) {
+          return undefined;
+        }
+        return buildLaunchConfig(resolved.proj);
       }
       return config;
     },
@@ -879,6 +1035,10 @@ function activate(extension) {
         } else if (config.build && !config.preLaunchTask) {
           if (!Array.isArray(config.sources) || config.sources.length === 0) {
             throw new Error('List the Dew input files in the sources setting.');
+          }
+          const resolvedSources = config.sources.map((src) => workspacePath(folder, src));
+          if (!(await saveProjectFiles(resolvedSources))) {
+            return undefined;
           }
           const name = path.basename(config.program);
           const title = `Build ${name}`;
@@ -927,17 +1087,18 @@ function activate(extension) {
     },
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.debugProject', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: false });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: false });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder or .dew file to debug.');
       return;
     }
-    await saveProjectFiles(proj.sources);
     await vscode.debug.startDebugging(folder, buildLaunchConfig(proj));
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runProject', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to run.');
@@ -946,7 +1107,8 @@ function activate(extension) {
     await runDewCliTask(extension, folder, proj, `Run ${proj.name}`, ['run', ...proj.sources], vscode.TaskGroup.Build);
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runProjectRelease', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to run in release mode.');
@@ -962,7 +1124,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.proveProject', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to verify proofs.');
@@ -978,7 +1141,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.proveProjectStrict', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to strictly verify proofs.');
@@ -994,7 +1158,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProject', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build.');
@@ -1013,7 +1178,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectWithProofs', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build with proofs.');
@@ -1032,7 +1198,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectOptimizeWithProofs', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build and optimize with proofs.');
@@ -1051,7 +1218,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectRelease', async (resourceUri) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: true });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: true });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder, .dew file, or .lean file to build in release mode.');
@@ -1070,7 +1238,8 @@ function activate(extension) {
     );
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runTest', async (resourceUri, testName) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: false });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: false });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder or .dew file to run tests.');
@@ -1085,7 +1254,8 @@ function activate(extension) {
     await runDewCliTask(extension, folder, proj, label, args, vscode.TaskGroup.Test);
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runBench', async (resourceUri, benchName) => {
-    const resolved = resolveProjectContext(resourceUri, { allowLean: false });
+    const resolved = await resolveAndSaveTarget(resourceUri, { allowLean: false });
+    if (resolved.cancelled) return;
     const { folder, proj } = resolved;
     if (!proj || proj.sources.length === 0) {
       warnMissingTarget(resolved, 'Open a Dew project folder or .dew file to run benchmarks.');
@@ -1120,6 +1290,7 @@ function activate(extension) {
 
 module.exports = {
   activate,
+  canonicalFileKey,
   discoverProject,
   resolveProjectContext,
   saveProjectFiles,

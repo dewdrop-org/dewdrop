@@ -13,6 +13,7 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 function createVscodeMock() {
   const registeredCommands = new Map();
   const registeredProviders = [];
+  const debugConfigProviders = [];
   const executedTasks = [];
   const debugSessionsStarted = [];
   const warnings = [];
@@ -372,7 +373,10 @@ function createVscodeMock() {
     },
     debug: {
       activeDebugSession: undefined,
-      registerDebugConfigurationProvider: () => ({ dispose() {} }),
+      registerDebugConfigurationProvider: (type, provider) => {
+        debugConfigProviders.push({ type, provider });
+        return { dispose() {} };
+      },
       registerDebugAdapterDescriptorFactory: () => ({ dispose() {} }),
       registerDebugAdapterTrackerFactory: () => ({ dispose() {} }),
       startDebugging: async (folder, config) => {
@@ -400,6 +404,7 @@ function createVscodeMock() {
     makeDocument,
     registeredCommands,
     registeredProviders,
+    debugConfigProviders,
     executedTasks,
     debugSessionsStarted,
     warnings,
@@ -890,6 +895,405 @@ async function runH08Tests(harness, tmpRoot, fakeInstallDir) {
   }
 }
 
+async function runH10Tests(harness, tmpRoot, fakeInstallDir) {
+  const { vscodeMock, state, makeDocument, executedTasks, debugSessionsStarted, warnings } = harness;
+  const { Uri } = vscodeMock;
+
+  const prevInstallDir = process.env.DEW_INSTALL_DIR;
+  process.env.DEW_INSTALL_DIR = fakeInstallDir;
+  try {
+    const { ext } = loadExtensionWithMock(vscodeMock);
+    const fakeExtRoot = path.join(tmpRoot, 'fake-ext-h10', 'editors', 'vscode');
+    fs.mkdirSync(fakeExtRoot, { recursive: true });
+    const subscriptions = [];
+    ext.activate({ extensionPath: fakeExtRoot, subscriptions });
+
+    const ws = path.join(tmpRoot, 'ws-h10');
+    const mainDew = path.join(ws, 'src', 'main.dew');
+    const mathDew = path.join(ws, 'src', 'math.dew');
+    const proofLean = path.join(ws, 'proofs.lean');
+    const unrelatedDew = path.join(tmpRoot, 'unrelated.dew');
+    writeFile(path.join(ws, 'dew.json'), JSON.stringify({ name: 'save-test' }));
+    writeFile(mainDew, 'pub fn main() -> U32 { helper() }\n');
+    writeFile(mathDew, 'pub fn helper() -> U32 { 0u32 }\n');
+    writeFile(proofLean, 'theorem ok : 1 = 1 := by rfl\n');
+    writeFile(unrelatedDew, 'pub fn main() -> U32 { 9u32 }\n');
+    const folder = { name: 'ws-h10', uri: Uri.file(ws) };
+
+    // 1. Cancelled save (doc.save() => false) aborts every proof/build/run/debug/test/bench command
+    for (const cmd of [
+      'dewdrop.proveProject',
+      'dewdrop.proveProjectStrict',
+      'dewdrop.buildProject',
+      'dewdrop.buildProjectWithProofs',
+      'dewdrop.buildProjectOptimizeWithProofs',
+      'dewdrop.buildProjectRelease',
+      'dewdrop.runProject',
+      'dewdrop.runProjectRelease',
+      'dewdrop.debugProject',
+      'dewdrop.runTest',
+      'dewdrop.runBench',
+    ]) {
+      harness.reset();
+      let saveCalls = 0;
+      const dirtyDoc = makeDocument({
+        fsPath: mainDew,
+        languageId: 'dew',
+        isDirty: true,
+        onSave: async () => {
+          saveCalls += 1;
+          return false;
+        },
+      });
+      state.workspaceFolders = [folder];
+      state.textDocuments = [dirtyDoc];
+      state.activeTextEditor = { document: dirtyDoc };
+      await vscodeMock.commands.executeCommand(cmd);
+      assert.equal(saveCalls, 1, `${cmd} must attempt to save dirty project file`);
+      assert.equal(executedTasks.length, 0, `${cmd} must NOT launch a task when save is cancelled`);
+      assert.equal(debugSessionsStarted.length, 0, `${cmd} must NOT start debugging when save is cancelled`);
+      assert.equal(warnings.length, 0, `${cmd} must abort silently without a missing-target warning`);
+    }
+    assert.equal(
+      fs.existsSync(path.join(ws, 'build')),
+      false,
+      'Cancelled save must abort before creating build/ output directories',
+    );
+
+    // 2. Cancelled save on a dirty .lean file aborts proveProject and proveProjectStrict
+    for (const cmd of ['dewdrop.proveProject', 'dewdrop.proveProjectStrict']) {
+      harness.reset();
+      let saveCalls = 0;
+      const dirtyLean = makeDocument({
+        fsPath: proofLean,
+        languageId: 'lean4',
+        isDirty: true,
+        onSave: async () => {
+          saveCalls += 1;
+          return false;
+        },
+      });
+      state.workspaceFolders = [folder];
+      state.textDocuments = [dirtyLean];
+      state.activeTextEditor = { document: dirtyLean };
+      await vscodeMock.commands.executeCommand(cmd, Uri.file(proofLean));
+      assert.equal(saveCalls, 1);
+      assert.equal(executedTasks.length, 0, `${cmd} must NOT run on cancelled Lean save`);
+    }
+
+    // 3. doc.save() resolves true, but document remains dirty => MUST abort
+    harness.reset();
+    const stubbornDoc = makeDocument({
+      fsPath: mainDew,
+      languageId: 'dew',
+      isDirty: true,
+      onSave: async () => true, // does not clear isDirty
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [stubbornDoc];
+    state.activeTextEditor = { document: stubbornDoc };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(executedTasks.length, 0, 'Task must not start if document remains dirty after save()');
+
+    // 4. doc.save() throws/rejects => MUST abort cleanly without starting a task
+    harness.reset();
+    const failingDoc = makeDocument({
+      fsPath: mainDew,
+      languageId: 'dew',
+      isDirty: true,
+      onSave: async () => { throw new Error('EACCES'); },
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [failingDoc];
+    state.activeTextEditor = { document: failingDoc };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(executedTasks.length, 0, 'Task must not start when save() rejects');
+
+    // 5. Multi-file project: 1st dirty file saves, 2nd dirty file cancels => MUST abort
+    harness.reset();
+    const doc1 = makeDocument({ fsPath: mainDew, languageId: 'dew', isDirty: true });
+    const doc2 = makeDocument({
+      fsPath: mathDew,
+      languageId: 'dew',
+      isDirty: true,
+      onSave: async () => false,
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [doc1, doc2];
+    state.activeTextEditor = { document: doc1 };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(doc1.isDirty, false);
+    assert.equal(doc2.isDirty, true);
+    assert.equal(executedTasks.length, 0, 'Partial save cancellation must abort task');
+
+    // 6. Untitled Dew document where Save As is cancelled => MUST abort with zero tasks
+    harness.reset();
+    let untitledSaveCalls = 0;
+    const untitledDew = makeDocument({
+      fsPath: 'Untitled-1',
+      languageId: 'dew',
+      isDirty: true,
+      isUntitled: true,
+      onSave: async () => {
+        untitledSaveCalls += 1;
+        return false;
+      },
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [untitledDew];
+    state.activeTextEditor = { document: untitledDew };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(untitledSaveCalls, 1);
+    assert.equal(executedTasks.length, 0, 'Cancelled untitled Dew Save As must NOT prove workspace files');
+    assert.equal(warnings.length, 0);
+
+    // 7. Untitled Lean document where Save As is cancelled (even when invoked with untitled: URI) => MUST abort
+    harness.reset();
+    let untitledLeanCalls = 0;
+    const untitledLean = makeDocument({
+      fsPath: 'Untitled-2',
+      languageId: 'lean4',
+      isDirty: true,
+      isUntitled: true,
+      onSave: async () => {
+        untitledLeanCalls += 1;
+        return false;
+      },
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [untitledLean];
+    state.activeTextEditor = { document: untitledLean };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject', untitledLean.uri);
+    assert.equal(untitledLeanCalls, 1);
+    assert.equal(executedTasks.length, 0, 'Cancelled untitled Lean Save As must NOT start a task');
+
+    // 8. Untitled Dew document where Save As SUCCEEDS (VS Code switches activeTextEditor to saved file:)
+    const savedNewDew = path.join(tmpRoot, 'newly-saved', 'fresh.dew');
+    writeFile(savedNewDew, 'pub fn main() -> U32 { 0u32 }\n');
+    harness.reset();
+    const untitledDewOk = makeDocument({
+      fsPath: 'Untitled-3',
+      languageId: 'dew',
+      isDirty: true,
+      isUntitled: true,
+      onSave: async () => {
+        const savedDoc = makeDocument({ fsPath: savedNewDew, languageId: 'dew', isDirty: false });
+        state.textDocuments = [savedDoc];
+        state.activeTextEditor = { document: savedDoc };
+        return true;
+      },
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [untitledDewOk];
+    state.activeTextEditor = { document: untitledDewOk };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(executedTasks.length, 1);
+    assert.deepEqual(executedTasks[0].execution.args, ['prove', savedNewDew]);
+
+    // 9. Untitled Lean document where Save As SUCCEEDS (updates doc URI in place)
+    const savedNewLean = path.join(tmpRoot, 'newly-saved', 'fresh.lean');
+    writeFile(savedNewLean, 'theorem fresh : 1 = 1 := by rfl\n');
+    harness.reset();
+    const untitledLeanOk = makeDocument({
+      fsPath: 'Untitled-4',
+      languageId: 'lean4',
+      isDirty: true,
+      isUntitled: true,
+      onSave: async (d) => {
+        d.uri = Uri.file(savedNewLean);
+        d.isUntitled = false;
+        d.isDirty = false;
+        return true;
+      },
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [untitledLeanOk];
+    state.activeTextEditor = { document: untitledLeanOk };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProjectStrict');
+    assert.equal(executedTasks.length, 1);
+    assert.deepEqual(executedTasks[0].execution.args, ['prove', '--prove-strict', savedNewLean]);
+
+    // 10. Dirty .dew file where save succeeds => task runs cleanly
+    harness.reset();
+    const cleanableDoc = makeDocument({ fsPath: mainDew, languageId: 'dew', isDirty: true });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [cleanableDoc];
+    state.activeTextEditor = { document: cleanableDoc };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(cleanableDoc.isDirty, false);
+    assert.equal(executedTasks.length, 1);
+    assert.deepEqual(executedTasks[0].execution.args, ['prove', mainDew, mathDew]);
+
+    // 11. Unrelated dirty file NOT in proj.sources does NOT block proving the target project
+    harness.reset();
+    let unrelatedSaveCalls = 0;
+    const unrelatedDirty = makeDocument({
+      fsPath: unrelatedDew,
+      languageId: 'dew',
+      isDirty: true,
+      onSave: async () => {
+        unrelatedSaveCalls += 1;
+        return false;
+      },
+    });
+    const cleanLean = makeDocument({ fsPath: proofLean, languageId: 'lean4', isDirty: false });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [unrelatedDirty, cleanLean];
+    state.activeTextEditor = { document: cleanLean };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject');
+    assert.equal(unrelatedSaveCalls, 0);
+    assert.equal(executedTasks.length, 1);
+    assert.deepEqual(executedTasks[0].execution.args, ['prove', proofLean]);
+
+    // 12. P1 #1: Explicit untitled Lean URI while a Dew editor is active uses workspace.save(uri)
+    //     and proves the EXACT saved Lean URI (never the unrelated active Dew project!)
+    const activeMainDoc = makeDocument({ fsPath: mainDew, languageId: 'dew', isDirty: false });
+    const bgUntitledLean = makeDocument({
+      fsPath: 'Untitled-bg-lean',
+      languageId: 'lean4',
+      isDirty: true,
+      isUntitled: true,
+    });
+    const savedBgLean = path.join(tmpRoot, 'newly-saved', 'bg_saved.lean');
+    writeFile(savedBgLean, 'theorem bg_ok : 1 = 1 := by rfl\n');
+    try {
+      harness.reset();
+      const workspaceSaveUris = [];
+      vscodeMock.workspace.save = async (uri) => {
+        workspaceSaveUris.push(uri.toString());
+        return Uri.file(savedBgLean);
+      };
+      state.workspaceFolders = [folder];
+      state.textDocuments = [activeMainDoc, bgUntitledLean];
+      state.activeTextEditor = { document: activeMainDoc };
+      await vscodeMock.commands.executeCommand('dewdrop.proveProject', bgUntitledLean.uri);
+      assert.deepEqual(workspaceSaveUris, [bgUntitledLean.uri.toString()]);
+      assert.equal(executedTasks.length, 1);
+      assert.deepEqual(
+        executedTasks[0].execution.args,
+        ['prove', savedBgLean],
+        'Successful Save As via workspace.save must prove the saved Lean file, NOT active src/main.dew',
+      );
+
+      // And when workspace.save returns undefined (cancelled), abort cleanly with zero tasks
+      harness.reset();
+      vscodeMock.workspace.save = async () => undefined;
+      state.workspaceFolders = [folder];
+      state.textDocuments = [activeMainDoc, bgUntitledLean];
+      state.activeTextEditor = { document: activeMainDoc };
+      await vscodeMock.commands.executeCommand('dewdrop.proveProject', bgUntitledLean.uri);
+      assert.equal(executedTasks.length, 0, 'Cancelled workspace.save must abort cleanly');
+    } finally {
+      delete vscodeMock.workspace.save;
+    }
+
+    // 13. P1 #1 fallback (no workspace.save): explicit untitled Lean URI while Dew editor is active
+    //     MUST NOT fall back to active src/main.dew if untitledDoc.save() returns true without revealing saved URI
+    harness.reset();
+    const bgUntitledFallback = makeDocument({
+      fsPath: 'Untitled-bg-fallback',
+      languageId: 'lean4',
+      isDirty: true,
+      isUntitled: true,
+      onSave: async () => true, // does not mutate URI and activeTextEditor remains activeMainDoc
+    });
+    state.workspaceFolders = [folder];
+    state.textDocuments = [activeMainDoc, bgUntitledFallback];
+    state.activeTextEditor = { document: activeMainDoc };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject', bgUntitledFallback.uri);
+    assert.equal(
+      executedTasks.length,
+      0,
+      'Fallback doc.save() on non-active untitled doc must never prove unrelated activeTextEditor',
+    );
+
+    // 14. P1 #3: Symlinked dirty file still triggers save & aborts when cancelled
+    const realDir = path.join(tmpRoot, 'symlink-real');
+    const linkDir = path.join(tmpRoot, 'symlink-alias');
+    const realFile = path.join(realDir, 'target.dew');
+    const linkFile = path.join(linkDir, 'target.dew');
+    writeFile(realFile, 'pub fn main() -> U32 { 0u32 }\n');
+    fs.symlinkSync(realDir, linkDir, 'dir');
+    harness.reset();
+    let symSaveCalls = 0;
+    const symDirtyDoc = makeDocument({
+      fsPath: linkFile,
+      languageId: 'dew',
+      isDirty: true,
+      onSave: async () => {
+        symSaveCalls += 1;
+        return false;
+      },
+    });
+    state.workspaceFolders = [{ name: 'real', uri: Uri.file(realDir) }];
+    state.textDocuments = [symDirtyDoc];
+    state.activeTextEditor = { document: symDirtyDoc };
+    await vscodeMock.commands.executeCommand('dewdrop.proveProject', Uri.file(realFile));
+    assert.equal(symSaveCalls, 1, 'Dirty doc opened via symlink must be matched against real target path');
+    assert.equal(executedTasks.length, 0, 'Cancelled save on symlinked dirty doc must abort task');
+
+    // 15. P1 #3: Windows drive-letter & path casing mismatch still matches dirty documents
+    assert.equal(
+      ext.canonicalFileKey('C:\\Proj\\Src\\Main.dew', 'win32'),
+      ext.canonicalFileKey('c:\\proj\\src\\main.dew', 'win32'),
+    );
+    harness.reset();
+    let winSaveCalls = 0;
+    const winDirtyDoc = {
+      uri: { scheme: 'file', fsPath: 'c:\\proj\\src\\main.dew', toString: () => 'file:///c:/proj/src/main.dew' },
+      languageId: 'dew',
+      isDirty: true,
+      isUntitled: false,
+      save: async () => {
+        winSaveCalls += 1;
+        return false;
+      },
+    };
+    state.textDocuments = [winDirtyDoc];
+    const winSaved = await ext.saveProjectFiles(['C:\\Proj\\Src\\Main.dew']);
+    assert.equal(winSaveCalls, 1, 'saveProjectFiles must match Windows drive-letter casing');
+    assert.equal(winSaved, false, 'Cancelled save on Windows casing-mismatched dirty doc must return false');
+
+    // 16. P2 #5: F5 debug (resolveDebugConfiguration) on untitled dirty Dew editor
+    //     MUST NOT fall back to workspace src/main.dew; aborts on cancel and uses saved file on Save As
+    const dbgProvider = harness.debugConfigProviders.find((d) => d.type === 'dewdrop')?.provider;
+    assert.ok(dbgProvider, 'dewdrop DebugConfigurationProvider must be registered');
+    try {
+      harness.reset();
+      vscodeMock.workspace.save = async () => undefined;
+      const f5Untitled = makeDocument({
+        fsPath: 'Untitled-f5',
+        languageId: 'dew',
+        isDirty: true,
+        isUntitled: true,
+      });
+      state.workspaceFolders = [folder];
+      state.textDocuments = [f5Untitled];
+      state.activeTextEditor = { document: f5Untitled };
+      const cancelledCfg = await dbgProvider.resolveDebugConfiguration(folder, {});
+      assert.equal(cancelledCfg, undefined, 'F5 on untitled dirty Dew with cancelled Save As must abort');
+
+      harness.reset();
+      vscodeMock.workspace.save = async () => Uri.file(savedNewDew);
+      state.workspaceFolders = [folder];
+      state.textDocuments = [f5Untitled];
+      state.activeTextEditor = { document: f5Untitled };
+      const savedCfg = await dbgProvider.resolveDebugConfiguration(folder, {});
+      assert.ok(savedCfg && savedCfg.type === 'dewdrop');
+      assert.deepEqual(savedCfg.sources, [savedNewDew]);
+    } finally {
+      delete vscodeMock.workspace.save;
+    }
+
+    for (const s of subscriptions) {
+      if (s && typeof s.dispose === 'function') s.dispose();
+    }
+  } finally {
+    if (prevInstallDir === undefined) delete process.env.DEW_INSTALL_DIR;
+    else process.env.DEW_INSTALL_DIR = prevInstallDir;
+  }
+}
+
 async function main() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-vscode-ext-test-'));
   const fakeInstallDir = path.join(tmpRoot, 'fake-bin');
@@ -898,7 +1302,8 @@ async function main() {
   try {
     const harness = createVscodeMock();
     await runH08Tests(harness, tmpRoot, fakeInstallDir);
-    console.log('DEW VSCODE EXTENSION TESTS PASSED (H08: 24 scenarios verified)');
+    await runH10Tests(harness, tmpRoot, fakeInstallDir);
+    console.log('DEW VSCODE EXTENSION TESTS PASSED (H08: 24, H10: 16 scenarios verified)');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
