@@ -97,6 +97,9 @@ const BW_SEL_KEEP_CL: U32 = 2
 const BW_SEL_KEEP_CR: U32 = 4
 const BW_SEL_REUSE_FLAGS: U32 = 8
 const BW_SEL_FUSED_TEST: U32 = 16
+const BW_SEL_FUSED_SLOT_CMP: U32 = 32
+const BW_SEL_FUSED_LEA_ARM: U32 = 64
+const BW_SEL_SAT_SUB: U32 = 128
 
 // `BW_F_AUX` encoding for BW_PLAN_ZERO32:
 const BW_ZERO32_BASE_MASK: U32 = 15
@@ -3969,7 +3972,7 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
     let kl = if (keep_bits & BW_KEEP_L) != 0 { BW_KEEP_L } else { 0u32 };
     let kr = if (keep_bits & BW_KEEP_R) != 0 { BW_KEEP_L } else { 0u32 };
     if (aux_sel & BW_SEL_FUSED_TEST) != 0 {
-        // Fused `select((x & const_mask) == 0 / != 0, l, r)` -> `test x, const_mask; cmovcc`.
+        // Fused `select((x & mask_or_y) == 0 / != 0, l, r)` -> `test x, imm/reg/mem; cmovcc`.
         let cop_t = (&tape.items[cond_v]).kind.raw();
         let cwide_t = cop_t >= OP_I64_EQ;
         let cscalar_t = if cwide_t { cop_t - 11 } else { cop_t };
@@ -3979,11 +3982,17 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
         let and_t = if (&tape.items[cp2_t]).kind.raw() == OP_CONST && constant_bits_at_it(tape, cp2_t) == 0u64 { cp1_t } else { cp2_t };
         let al_t = bw_unalias(tape, (&tape.items[and_t]).prop_1);
         let ar_t = bw_unalias(tape, (&tape.items[and_t]).prop_2);
-        let tx = if (&tape.items[ar_t]).kind.raw() == OP_CONST { al_t } else { ar_t };
-        let tm = if (&tape.items[ar_t]).kind.raw() == OP_CONST { ar_t } else { al_t };
+        let tm_is_const = (&tape.items[ar_t]).kind.raw() == OP_CONST || (&tape.items[al_t]).kind.raw() == OP_CONST;
+        let tx = if (&tape.items[ar_t]).kind.raw() == OP_CONST { al_t } else if (&tape.items[al_t]).kind.raw() == OP_CONST { ar_t } else { al_t };
+        let tm = if (&tape.items[ar_t]).kind.raw() == OP_CONST { ar_t } else if (&tape.items[al_t]).kind.raw() == OP_CONST { al_t } else { ar_t };
         let ktx = if (aux_sel & BW_SEL_KEEP_CL) != 0 { BW_KEEP_L } else { 0u32 };
+        let ktm = if (aux_sel & BW_SEL_KEEP_CR) != 0 { BW_KEEP_L } else { 0u32 };
         let txreg = bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(tx, ktx | (X86_REG_NONE << 1) | (1u32 << 6)));
-        let txavoid = 1u32 | (if txreg < X86_REG_NONE { 1u32 << txreg } else { 0u32 });
+        var txavoid = 1u32 | (if txreg < X86_REG_NONE { 1u32 << txreg } else { 0u32 });
+        let tmreg = if tm_is_const { X86_REG_NONE } else {
+            bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(tm, ktm | (X86_REG_NONE << 1) | (txavoid << 6)))
+        };
+        if tmreg < X86_REG_NONE { txavoid = txavoid | (1u32 << tmreg); }
         let lreg_t = if l_fwd { X86_REG_RAX } else {
             bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(left, kl | (dreg << 1) | (txavoid << 6)))
         };
@@ -3992,7 +4001,7 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
             bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(right, kr | (X86_REG_NONE << 1) | ((lavoid_t | (1u32 << dreg)) << 6)))
         };
         if dreg == rreg_t && dreg != X86_REG_RAX && dreg != X86_REG_RDX &&
-            (dreg != X86_REG_RCX || txreg < X86_REG_NONE) {
+            (dreg != X86_REG_RCX || (txreg < X86_REG_NONE && (tm_is_const || tmreg < X86_REG_NONE))) {
             var left_is_mem_t = false;
             var left_home_t = 0u32;
             var left_reg_t = lreg_t;
@@ -4007,18 +4016,38 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
                     left_reg_t = X86_REG_RAX;
                 }
             }
-            var treg_r = txreg;
-            if treg_r >= X86_REG_NONE {
+            if tm_is_const {
+                var treg_r = txreg;
+                if treg_r >= X86_REG_NONE {
+                    bw_read_fallback(bcode, ins, st, spilled, tape, u32_pair(tx, X86_REG_RDX));
+                    treg_r = X86_REG_RDX;
+                }
+                let bits_str = constant_bits_at_it(tape, tm);
+                let use_wide_str = cwide_t && bits_str > X86_MASK_U32_MAX_U64;
+                let rex_str = (if use_wide_str { X86_REX_W } else { X86_REX_BASE }) | (treg_r >> 3);
+                let modrm_str = X86_MOD_REG | (treg_r & 7);
+                if rex_str != X86_REX_BASE { code_bytes(ins, rex_str, 1); }
+                code_bytes(ins, X86_OP_GRP3_IMM | (modrm_str << 8), 2);
+                code_bytes(ins, u32_low(bits_str), 4);
+            } else if txreg < X86_REG_NONE && tmreg < X86_REG_NONE {
+                let _ = x86_test_rr(ins, cwide_t, txreg, tmreg);
+            } else if txreg < X86_REG_NONE {
+                let htm_r = native_home_of_it(tape, tm) - 1u32;
+                native_bw_mark_val_spilled(bcode, tape, spilled, tm);
+                native_count_stack_access(ins, true);
+                let _ = x86_mem_base(ins, 0x85u32, txreg, X86_REG_RBP, 0u32 - ((htm_r + 1u32) << 3), cwide_t);
+            } else if tmreg < X86_REG_NONE {
+                let htx_r = native_home_of_it(tape, tx) - 1u32;
+                native_bw_mark_val_spilled(bcode, tape, spilled, tx);
+                native_count_stack_access(ins, true);
+                let _ = x86_mem_base(ins, 0x85u32, tmreg, X86_REG_RBP, 0u32 - ((htx_r + 1u32) << 3), cwide_t);
+            } else {
                 bw_read_fallback(bcode, ins, st, spilled, tape, u32_pair(tx, X86_REG_RDX));
-                treg_r = X86_REG_RDX;
+                let htm_r2 = native_home_of_it(tape, tm) - 1u32;
+                native_bw_mark_val_spilled(bcode, tape, spilled, tm);
+                native_count_stack_access(ins, true);
+                let _ = x86_mem_base(ins, 0x85u32, X86_REG_RDX, X86_REG_RBP, 0u32 - ((htm_r2 + 1u32) << 3), cwide_t);
             }
-            let bits_str = constant_bits_at_it(tape, tm);
-            let use_wide_str = cwide_t && bits_str > X86_MASK_U32_MAX_U64;
-            let rex_str = (if use_wide_str { X86_REX_W } else { X86_REX_BASE }) | (treg_r >> 3);
-            let modrm_str = X86_MOD_REG | (treg_r & 7);
-            if rex_str != X86_REX_BASE { code_bytes(ins, rex_str, 1); }
-            code_bytes(ins, X86_OP_GRP3_IMM | (modrm_str << 8), 2);
-            code_bytes(ins, u32_low(bits_str), 4);
             if left_is_mem_t {
                 let _ = x86_cmov_rm_home(ins, cmov_cc_t ^ 1u32, wide, dreg, left_home_t);
             } else {
@@ -4026,7 +4055,7 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
             }
             return true;
         }
-        let target_t = if dreg != rreg_t && (dreg == lreg_t || dreg != txreg) && dreg != X86_REG_RCX && dreg != X86_REG_RDX { dreg } else { X86_REG_RAX };
+        let target_t = if dreg != rreg_t && (dreg == lreg_t || (dreg != txreg && (tm_is_const || dreg != tmreg))) && dreg != X86_REG_RCX && dreg != X86_REG_RDX { dreg } else { X86_REG_RAX };
         if r_fwd && target_t == X86_REG_RAX {
             let _ = x86_move(ins, X86_REG_RDX, X86_REG_RAX, wide);
             rreg_t = X86_REG_RDX;
@@ -4040,7 +4069,7 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
         var right_home_t = 0u32;
         var right_reg_t = rreg_t;
         if rreg_t >= X86_REG_NONE {
-            if txreg < X86_REG_NONE && target_t != X86_REG_RDX && bw_try_remat_val(bcode, ins, st, tape, u32_pair(right, X86_REG_RDX | (BW_RM_FLAG_ALLOW_ST << 8))) {
+            if txreg < X86_REG_NONE && (tm_is_const || tmreg < X86_REG_NONE) && target_t != X86_REG_RDX && bw_try_remat_val(bcode, ins, st, tape, u32_pair(right, X86_REG_RDX | (BW_RM_FLAG_ALLOW_ST << 8))) {
                 right_reg_t = X86_REG_RDX;
             } else {
                 let rhome_t = native_home_of_it(tape, right);
@@ -4057,22 +4086,46 @@ fn bw_emit_select(ec: &BwEmitCtx, st: &BwRegState, row_dreg: U64, keep_aux: U64)
         } else if right_reg_t == X86_REG_RCX && txreg >= X86_REG_NONE {
             // Will load tx into RDX below unless right_reg_t uses RDX.
         }
-        var treg = txreg;
-        if treg >= X86_REG_NONE {
-            let t_tmp = if right_is_mem_t || right_reg_t != X86_REG_RDX { X86_REG_RDX } else { X86_REG_RCX };
-            if t_tmp == X86_REG_RCX && (ref_get(st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0 {
+        if tm_is_const {
+            var treg = txreg;
+            if treg >= X86_REG_NONE {
+                let t_tmp = if right_is_mem_t || right_reg_t != X86_REG_RDX { X86_REG_RDX } else { X86_REG_RCX };
+                if t_tmp == X86_REG_RCX && (ref_get(st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0 {
+                    ref_set(st.clobber_mask, ref_get(st.clobber_mask) | (1u32 << X86_REG_RCX));
+                }
+                bw_read_fallback(bcode, ins, st, spilled, tape, u32_pair(tx, t_tmp));
+                treg = t_tmp;
+            }
+            let bits_st = constant_bits_at_it(tape, tm);
+            let use_wide_st = cwide_t && bits_st > X86_MASK_U32_MAX_U64;
+            let rex_st = (if use_wide_st { X86_REX_W } else { X86_REX_BASE }) | (treg >> 3);
+            let modrm_st = X86_MOD_REG | (treg & 7);
+            if rex_st != X86_REX_BASE { code_bytes(ins, rex_st, 1); }
+            code_bytes(ins, X86_OP_GRP3_IMM | (modrm_st << 8), 2);
+            code_bytes(ins, u32_low(bits_st), 4);
+        } else if txreg < X86_REG_NONE && tmreg < X86_REG_NONE {
+            let _ = x86_test_rr(ins, cwide_t, txreg, tmreg);
+        } else if txreg < X86_REG_NONE {
+            let htm_s = native_home_of_it(tape, tm) - 1u32;
+            native_bw_mark_val_spilled(bcode, tape, spilled, tm);
+            native_count_stack_access(ins, true);
+            let _ = x86_mem_base(ins, 0x85u32, txreg, X86_REG_RBP, 0u32 - ((htm_s + 1u32) << 3), cwide_t);
+        } else if tmreg < X86_REG_NONE {
+            let htx_s = native_home_of_it(tape, tx) - 1u32;
+            native_bw_mark_val_spilled(bcode, tape, spilled, tx);
+            native_count_stack_access(ins, true);
+            let _ = x86_mem_base(ins, 0x85u32, tmreg, X86_REG_RBP, 0u32 - ((htx_s + 1u32) << 3), cwide_t);
+        } else {
+            let t_tmp2 = if right_is_mem_t || right_reg_t != X86_REG_RDX { X86_REG_RDX } else { X86_REG_RCX };
+            if t_tmp2 == X86_REG_RCX && (ref_get(st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0 {
                 ref_set(st.clobber_mask, ref_get(st.clobber_mask) | (1u32 << X86_REG_RCX));
             }
-            bw_read_fallback(bcode, ins, st, spilled, tape, u32_pair(tx, t_tmp));
-            treg = t_tmp;
+            bw_read_fallback(bcode, ins, st, spilled, tape, u32_pair(tx, t_tmp2));
+            let htm_s2 = native_home_of_it(tape, tm) - 1u32;
+            native_bw_mark_val_spilled(bcode, tape, spilled, tm);
+            native_count_stack_access(ins, true);
+            let _ = x86_mem_base(ins, 0x85u32, t_tmp2, X86_REG_RBP, 0u32 - ((htm_s2 + 1u32) << 3), cwide_t);
         }
-        let bits_st = constant_bits_at_it(tape, tm);
-        let use_wide_st = cwide_t && bits_st > X86_MASK_U32_MAX_U64;
-        let rex_st = (if use_wide_st { X86_REX_W } else { X86_REX_BASE }) | (treg >> 3);
-        let modrm_st = X86_MOD_REG | (treg & 7);
-        if rex_st != X86_REX_BASE { code_bytes(ins, rex_st, 1); }
-        code_bytes(ins, X86_OP_GRP3_IMM | (modrm_st << 8), 2);
-        code_bytes(ins, u32_low(bits_st), 4);
         if right_is_mem_t {
             let _ = x86_cmov_rm_home(ins, cmov_cc_t, wide, target_t, right_home_t);
         } else {
@@ -7695,6 +7748,442 @@ fn bw_p1_plan_branch(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, rcx
     return;
 }
 
+// Check if an unsigned integer compare `cop` (after optional negation and operand swap)
+// tests `<u` or `<=u`.
+local fn bw_sel_ucmp_is_le_or_lt(cop: U32, wide: Bool, flipped: Bool, swapped: Bool) -> Bool {
+    var sc = cop;
+    if wide {
+        if cop < OP_I64_LT_U || cop > OP_I64_GE_U { return false; }
+        sc = cop - 11u32;
+    }
+    if sc < OP_I32_LT_U || sc > OP_I32_GE_U { return false; }
+    if sc != OP_I32_LT_U && sc != OP_I32_GT_U && sc != OP_I32_LE_U && sc != OP_I32_GE_U { return false; }
+    prove sc >= OP_I32_LT_U && sc <= OP_I32_GE_U;
+    if flipped {
+        sc = match sc {
+            OP_I32_LT_U => OP_I32_GE_U;
+            OP_I32_GE_U => OP_I32_LT_U;
+            OP_I32_LE_U => OP_I32_GT_U;
+            _ => OP_I32_LE_U
+        };
+    }
+    if swapped {
+        sc = match sc {
+            OP_I32_LT_U => OP_I32_GT_U;
+            OP_I32_GT_U => OP_I32_LT_U;
+            OP_I32_LE_U => OP_I32_GE_U;
+            _ => OP_I32_LE_U
+        };
+    }
+    sc == OP_I32_LT_U || sc == OP_I32_LE_U
+}
+
+// Phase 1a helper: try fusing bounds-elided RO `BW_PLAN_SLOT_FAST` GET32/64 + compare
+// + intervening pure scalar ops + `OP_SELECT` (`BW_SEL_FUSED_SLOT_CMP`).
+// Returns `u32_pair(saux, skm)` on match or `0u64`.
+local fn bw_p1_try_sel_slot_cmp(ctx: &NativeEmitCtx, pstate: &BwPlanState, fwd_row: U32, sel_c: U32, cur_seg: U32, result: U32) -> U64 {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let probes = ctx.probes;
+    let actions = ctx.actions;
+    let bw_rows = pstate.bw_rows;
+    let h_stamp = pstate.h_stamp;
+    let row_idx = pstate.row_idx;
+    let tlen = tape.len();
+    if fwd_row < TAPE_FIRST_NODE || fwd_row >= tlen || sel_c < TAPE_FIRST_NODE || sel_c >= fwd_row { return 0u64; }
+    prove fwd_row >= TAPE_FIRST_NODE && fwd_row < tlen && sel_c >= TAPE_FIRST_NODE && sel_c < fwd_row;
+    let sel_l = bw_unalias(tape, (&tape.items[fwd_row]).prop_1);
+    let sel_r = bw_unalias(tape, (&tape.items[fwd_row]).prop_2);
+    if sel_l == sel_c || sel_r == sel_c { return 0u64; }
+    let hl_sel = native_home_of_it(tape, sel_l);
+    let hr_sel = native_home_of_it(tape, sel_r);
+    if (hl_sel != 0 && x86_home_reg(code, hl_sel - 1u32) == X86_REG_RCX) ||
+        (hr_sel != 0 && x86_home_reg(code, hr_sel - 1u32) == X86_REG_RCX) { return 0u64; }
+    let scop = (&tape.items[sel_c]).kind.raw();
+    let scwide = scop >= OP_I64_EQ;
+    let scl = bw_unalias(tape, (&tape.items[sel_c]).prop_1);
+    let scr = bw_unalias(tape, (&tape.items[sel_c]).prop_2);
+    var slot_row = 0u32;
+    var other = 0u32;
+    if scl >= TAPE_FIRST_NODE && scl < sel_c && (&tape.items[scl]).kind.raw() == OP_RUNTIME_CALL &&
+        bw_rows[scl * BW_ROW_STRIDE + BW_F_PLAN] == BW_PLAN_SLOT_FAST {
+        slot_row = scl; other = scr;
+    } else if scr >= TAPE_FIRST_NODE && scr < sel_c && (&tape.items[scr]).kind.raw() == OP_RUNTIME_CALL &&
+        bw_rows[scr * BW_ROW_STRIDE + BW_F_PLAN] == BW_PLAN_SLOT_FAST {
+        slot_row = scr; other = scl;
+    }
+    if slot_row == 0u32 || slot_row == other || slot_row == result || slot_row == sel_l || slot_row == sel_r { return 0u64; }
+    if slot_row < tape.params_end.raw() && tape.params_end.raw() <= fwd_row { return 0u64; }
+    if ((&tape.items[slot_row]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[slot_row]).prop_4 != sel_c { return 0u64; }
+    let slot_rb = slot_row * BW_ROW_STRIDE;
+    if bw_rows[slot_rb + BW_F_SEG] != cur_seg { return 0u64; }
+    if slot_row != tape.params_end.raw() && bw_ridx_has_probe(row_idx, slot_row) { return 0u64; }
+    let ac_sf = bw_rows[slot_rb + BW_F_AUX];
+    if ac_sf + 2u32 >= actions.length || actions[ac_sf] != slot_row { return 0u64; }
+    let act_flags = actions[ac_sf + 2u32];
+    if (act_flags & U32_SIGN_BIT) == 0u32 || (act_flags & U32_LOW31_MASK) != 0u32 { return 0u64; }
+    let ty_s = (&tape.items[slot_row]).item_type.raw();
+    let svc = (&tape.items[slot_row]).prop_1 & RUNTIME_SVC_MASK;
+    let pi = actions[ac_sf + 1u32];
+    if pi + 3u32 >= probes.length { return 0u64; }
+    if scwide {
+        if (ty_s != TY_U64 && ty_s != TY_I64) || (svc != SVC_ARRAY_GET64 && svc != SVC_VIEW_GET64) ||
+            (probes[pi + 2u32] & PROBE_RO_MASK) != PROBE_RO_U64 { return 0u64; }
+    } else {
+        if (ty_s != TY_U32 && ty_s != TY_I32) || (svc != SVC_ARRAY_GET32 && svc != SVC_VIEW_GET32) ||
+            (probes[pi + 2u32] & PROBE_RO_MASK) != PROBE_RO_U32 { return 0u64; }
+    }
+    let base_home = probes[pi + 3u32];
+    let breg = x86_home_reg(code, base_home);
+    if breg >= X86_REG_NONE || breg == X86_REG_RAX || breg == X86_REG_RCX || breg == X86_REG_RDX { return 0u64; }
+    // Ensure no memory write, call, effect, probe, or base-home write sits in (slot_row, fwd_row).
+    if slot_row >= fwd_row { return 0u64; }
+    var sc_i = slot_row + 1u32;
+    while sc_i < fwd_row {
+        invariant sc_i <= fwd_row
+        decreases fwd_row - sc_i
+        if sc_i != sel_c && bw_rows[sc_i * BW_ROW_STRIDE + BW_F_PLAN] != BW_PLAN_SKIP {
+            if sc_i != tape.params_end.raw() && bw_ridx_has_probe(row_idx, sc_i) { return 0u64; }
+            let sop = (&tape.items[sc_i]).kind.raw();
+            if sop == OP_BLOCK || sop == OP_BRANCH || sop == OP_EDGE || sop == OP_RETURN ||
+                sop == OP_CALL || sop == OP_RUNTIME_CALL || sop == OP_MEM_STORE ||
+                packed_mem_op(sop) || native_call_like_op(sop) || native_effect_op(sop) ||
+                active_memory_op_it(tape, sc_i, sop) || sop == OP_TRAP ||
+                sop == OP_GUARD_NULL || sop == OP_GUARD_BOUNDS ||
+                (sop >= OP_GUARD_ZERO && sop <= OP_GUARD_TRUE) {
+                return 0u64;
+            }
+            let sdh = (&tape.items[sc_i]).prop_5;
+            if sdh != 0u32 && sdh < HOME_XMM_TAG && (sdh == base_home || x86_home_reg(code, sdh) == breg) {
+                return 0u64;
+            }
+        }
+        sc_i = sc_i + 1u32;
+    }
+    let a0 = (&tape.items[slot_row]).prop_2;
+    let a1 = if a0 != 0u32 { (&tape.items[a0]).prop_2 } else { 0u32 };
+    if a1 == 0u32 { return 0u64; }
+    let dscale = if scwide { 3u32 } else { 2u32 };
+    let idx = bw_unalias(tape, (&tape.items[a1]).prop_1);
+    let sf_prior = bw_slot_disp_prior(tape, bw_rows, slot_row, dscale);
+    let split = native_idx_disp_split_it(tape, idx, dscale, u32_pair(slot_row, sf_prior));
+    let idx_src = u32_low(split);
+    let idx_disp = u32_high(split);
+    let const_direct = (&tape.items[idx_src]).kind.raw() == OP_CONST && idx_disp == 0u32 &&
+        (constant_bits_at_it(tape, idx_src) << u32_pair(dscale, 0u32)) <= 2147483647u64;
+    if !const_direct {
+        if native_forwarded_it(tape, idx_src) { return 0u64; }
+        let ih = native_home_of_it(tape, idx_src);
+        let ir = if ih != 0u32 { x86_home_reg(code, ih - 1u32) } else { X86_REG_NONE };
+        if ih == 0u32 || ir == X86_REG_RCX || ir == X86_REG_RDX ||
+            !native_base_unclobbered_it(tape, idx_src, slot_row + 1u32, fwd_row) { return 0u64; }
+    }
+    let use_imm = (&tape.items[other]).kind.raw() == OP_CONST;
+    if use_imm {
+        if scwide && constant_bits_at_it(tape, other) + 2147483648u64 > U64_LOW32_MASK { return 0u64; }
+    } else {
+        if native_forwarded_it(tape, other) { return 0u64; }
+        let oh = native_home_of_it(tape, other);
+        let or_r = if oh != 0u32 { x86_home_reg(code, oh - 1u32) } else { X86_REG_NONE };
+        if oh == 0u32 || or_r == X86_REG_RCX || or_r == X86_REG_RDX ||
+            !native_base_unclobbered_it(tape, other, sel_c + 1u32, fwd_row) { return 0u64; }
+    }
+    let scrb = sel_c * BW_ROW_STRIDE;
+    let rb = fwd_row * BW_ROW_STRIDE;
+    bw_rows[slot_rb + BW_F_PLAN] = BW_PLAN_SKIP;
+    bw_rows[scrb + BW_F_PLAN] = BW_PLAN_SKIP;
+    bw_rows[scrb + BW_F_AUX] = fwd_row;
+    bw_rows[scrb + BW_F_AUX2] = 0u32;
+    bw_rows[rb + BW_F_AUX2] = ac_sf;
+    native_bw_touch_row_use(tape, sel_l, cur_seg, bw_rows);
+    native_bw_touch_row_use(tape, sel_r, cur_seg, bw_rows);
+    if !const_direct { native_bw_touch_row_use(tape, idx_src, cur_seg, bw_rows); }
+    if !use_imm { native_bw_touch_row_use(tape, other, cur_seg, bw_rows); }
+    var skm = 0u32;
+    if native_bw_record_home_read(code, tape, sel_l, cur_seg, h_stamp) { skm = skm | BW_KEEP_L; }
+    if native_bw_record_home_read(code, tape, sel_r, cur_seg, h_stamp) { skm = skm | BW_KEEP_R; }
+    var ckm = 0u32;
+    if !const_direct && (bw_rows[slot_rb + BW_F_KEEP] & BW_KEEP_L) != 0u32 { ckm = ckm | BW_SEL_KEEP_CL; }
+    let oth_keep_bit = if slot_row == scl { BW_KEEP_R } else { BW_KEEP_L };
+    if !use_imm && (bw_rows[scrb + BW_F_KEEP] & oth_keep_bit) != 0u32 { ckm = ckm | BW_SEL_KEEP_CR; }
+    u32_pair(BW_SEL_FUSED_SLOT_CMP | ckm, skm)
+}
+
+// Phase 1a helper: try fusing `cmp(x, y)` + intervening single-use `add/sub(base, const_k)` arm
+// + `OP_SELECT` into flag-preserving `cmp; lea; cmov` (`BW_SEL_FUSED_LEA_ARM`).
+local fn bw_p1_try_sel_lea_arm(ctx: &NativeEmitCtx, pstate: &BwPlanState, fwd_row: U32, sel_c: U32, cur_seg: U32, result: U32) -> U64 {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let bw_rows = pstate.bw_rows;
+    let h_stamp = pstate.h_stamp;
+    let row_idx = pstate.row_idx;
+    let tlen = tape.len();
+    if fwd_row < TAPE_FIRST_NODE || fwd_row >= tlen || sel_c < TAPE_FIRST_NODE || sel_c >= fwd_row { return 0u64; }
+    prove fwd_row >= TAPE_FIRST_NODE && fwd_row < tlen && sel_c >= TAPE_FIRST_NODE && sel_c < fwd_row;
+    let sel_l = bw_unalias(tape, (&tape.items[fwd_row]).prop_1);
+    let sel_r = bw_unalias(tape, (&tape.items[fwd_row]).prop_2);
+    if sel_l == sel_c || sel_r == sel_c { return 0u64; }
+    let sty = (&tape.items[fwd_row]).item_type.raw();
+    if narrow_int_type(sty) { return 0u64; }
+    let sel_wide = native_wide_type(sty);
+    let want_add = if sel_wide { OP_I64_ADD } else { OP_I32_ADD };
+    let want_sub = if sel_wide { OP_I64_SUB } else { OP_I32_SUB };
+    var arm = 0u32;
+    var other_arm = 0u32;
+    var arm_is_left = false;
+    let lop = if sel_l >= TAPE_FIRST_NODE && sel_l < tlen { (&tape.items[sel_l]).kind.raw() } else { 0u32 };
+    let rop = if sel_r >= TAPE_FIRST_NODE && sel_r < tlen { (&tape.items[sel_r]).kind.raw() } else { 0u32 };
+    if sel_l > sel_c && sel_l < fwd_row && (lop == want_add || lop == want_sub) {
+        arm = sel_l; other_arm = sel_r; arm_is_left = true;
+    } else if sel_r > sel_c && sel_r < fwd_row && (rop == want_add || rop == want_sub) {
+        arm = sel_r; other_arm = sel_l; arm_is_left = false;
+    }
+    if arm == 0u32 || arm == result || other_arm == arm || other_arm == sel_c { return 0u64; }
+    if ((&tape.items[arm]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[arm]).prop_4 != fwd_row { return 0u64; }
+    let arm_rb = arm * BW_ROW_STRIDE;
+    if bw_rows[arm_rb + BW_F_PLAN] != BW_PLAN_NORMAL || bw_rows[arm_rb + BW_F_SEG] != cur_seg || bw_rows[arm_rb + BW_F_AUX] != 0u32 { return 0u64; }
+    if arm != tape.params_end.raw() && bw_ridx_has_probe(row_idx, arm) { return 0u64; }
+    let arm_op = (&tape.items[arm]).kind.raw();
+    let a1 = bw_unalias(tape, (&tape.items[arm]).prop_1);
+    let a2 = bw_unalias(tape, (&tape.items[arm]).prop_2);
+    var base = 0u32;
+    var disp64 = 0u64;
+    if (&tape.items[a2]).kind.raw() == OP_CONST && (&tape.items[a1]).kind.raw() != OP_CONST {
+        base = a1;
+        let kv = constant_bits_at_it(tape, a2);
+        disp64 = if arm_op == want_sub { 0u64 - kv } else { kv };
+    } else if arm_op == want_add && (&tape.items[a1]).kind.raw() == OP_CONST && (&tape.items[a2]).kind.raw() != OP_CONST {
+        base = a2;
+        disp64 = constant_bits_at_it(tape, a1);
+    } else {
+        return 0u64;
+    }
+    if sel_wide && disp64 + 2147483648u64 > U64_LOW32_MASK { return 0u64; }
+    if native_forwarded_it(tape, base) || native_forwarded_it(tape, other_arm) { return 0u64; }
+    let hb = native_home_of_it(tape, base);
+    let rb_reg = if hb != 0u32 { x86_home_reg(code, hb - 1u32) } else { X86_REG_NONE };
+    if hb == 0u32 || rb_reg == X86_REG_RCX || rb_reg == X86_REG_RDX { return 0u64; }
+    if (&tape.items[other_arm]).kind.raw() != OP_CONST {
+        let ho = native_home_of_it(tape, other_arm);
+        let ro_reg = if ho != 0u32 { x86_home_reg(code, ho - 1u32) } else { X86_REG_NONE };
+        if ho == 0u32 || ro_reg == X86_REG_RCX || ro_reg == X86_REG_RDX { return 0u64; }
+    }
+    let scop = (&tape.items[sel_c]).kind.raw();
+    let scwide = scop >= OP_I64_EQ;
+    let scl = bw_unalias(tape, (&tape.items[sel_c]).prop_1);
+    let scr = bw_unalias(tape, (&tape.items[sel_c]).prop_2);
+    let scl_c = (&tape.items[scl]).kind.raw() == OP_CONST;
+    let scr_c = (&tape.items[scr]).kind.raw() == OP_CONST;
+    if scl_c && scr_c { return 0u64; }
+    if native_forwarded_it(tape, scl) || native_forwarded_it(tape, scr) { return 0u64; }
+    if scl_c && scwide && constant_bits_at_it(tape, scl) + 2147483648u64 > U64_LOW32_MASK { return 0u64; }
+    if scr_c && scwide && constant_bits_at_it(tape, scr) + 2147483648u64 > U64_LOW32_MASK { return 0u64; }
+    if !scl_c {
+        let hl = native_home_of_it(tape, scl);
+        let rl = if hl != 0u32 { x86_home_reg(code, hl - 1u32) } else { X86_REG_NONE };
+        if hl == 0u32 || rl == X86_REG_RCX || rl == X86_REG_RDX { return 0u64; }
+        if !x86_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(sel_c, fwd_row), u32_pair(scl, 0u32), u32_pair(arm, 0u32)) { return 0u64; }
+    }
+    if !scr_c {
+        let hr = native_home_of_it(tape, scr);
+        let rr = if hr != 0u32 { x86_home_reg(code, hr - 1u32) } else { X86_REG_NONE };
+        if hr == 0u32 || rr == X86_REG_RCX || rr == X86_REG_RDX { return 0u64; }
+        if !x86_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(sel_c, fwd_row), u32_pair(scr, 0u32), u32_pair(arm, 0u32)) { return 0u64; }
+    }
+    if !x86_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(arm, fwd_row), u32_pair(base, 0u32), u32_pair(arm, 0u32)) { return 0u64; }
+    let scrb = sel_c * BW_ROW_STRIDE;
+    let rb = fwd_row * BW_ROW_STRIDE;
+    bw_rows[arm_rb + BW_F_PLAN] = BW_PLAN_SKIP;
+    bw_rows[arm_rb + BW_F_AUX] = fwd_row;
+    bw_rows[scrb + BW_F_PLAN] = BW_PLAN_SKIP;
+    bw_rows[scrb + BW_F_AUX] = fwd_row;
+    bw_rows[scrb + BW_F_AUX2] = 0u32;
+    bw_rows[rb + BW_F_AUX2] = arm | (if arm_is_left { 0u32 } else { U32_SIGN_BIT });
+    native_bw_touch_row_use(tape, base, cur_seg, bw_rows);
+    native_bw_touch_row_use(tape, other_arm, cur_seg, bw_rows);
+    native_bw_touch_row_use(tape, scl, cur_seg, bw_rows);
+    native_bw_touch_row_use(tape, scr, cur_seg, bw_rows);
+    var skm = 0u32;
+    let kb = native_bw_record_home_read(code, tape, base, cur_seg, h_stamp);
+    let ko = native_bw_record_home_read(code, tape, other_arm, cur_seg, h_stamp);
+    if arm_is_left {
+        if kb { skm = skm | BW_KEEP_L; }
+        if ko { skm = skm | BW_KEEP_R; }
+    } else {
+        if ko { skm = skm | BW_KEEP_L; }
+        if kb { skm = skm | BW_KEEP_R; }
+    }
+    var ckm = 0u32;
+    if native_bw_record_home_read(code, tape, scl, cur_seg, h_stamp) { ckm = ckm | BW_SEL_KEEP_CL; }
+    if native_bw_record_home_read(code, tape, scr, cur_seg, h_stamp) { ckm = ckm | BW_SEL_KEEP_CR; }
+    u32_pair(BW_SEL_FUSED_LEA_ARM | ckm, skm)
+}
+
+// Phase 1a helper: try fusing saturating unsigned sub `if r <=u u { 0 } else { r - u }`
+// and clamped `if r <=u u { 0 } else { min_u(r - u, K) }` (`BW_SEL_SAT_SUB`).
+local fn bw_p1_try_sel_sat_sub(ctx: &NativeEmitCtx, pstate: &BwPlanState, fwd_row: U32, sel_c: U32, cur_seg: U32, result: U32) -> U64 {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let bw_rows = pstate.bw_rows;
+    let h_stamp = pstate.h_stamp;
+    let row_idx = pstate.row_idx;
+    let tlen = tape.len();
+    if fwd_row < TAPE_FIRST_NODE || fwd_row >= tlen || sel_c < TAPE_FIRST_NODE || sel_c >= fwd_row { return 0u64; }
+    prove fwd_row >= TAPE_FIRST_NODE && fwd_row < tlen && sel_c >= TAPE_FIRST_NODE && sel_c < fwd_row;
+    let sty = (&tape.items[fwd_row]).item_type.raw();
+    if narrow_int_type(sty) { return 0u64; }
+    let sel_wide = native_wide_type(sty);
+    let sel_l = bw_unalias(tape, (&tape.items[fwd_row]).prop_1);
+    let sel_r = bw_unalias(tape, (&tape.items[fwd_row]).prop_2);
+    if sel_l == sel_c || sel_r == sel_c { return 0u64; }
+    var zero_on_true = false;
+    var arm = 0u32;
+    if (&tape.items[sel_l]).kind.raw() == OP_CONST && constant_bits_at_it(tape, sel_l) == 0u64 {
+        zero_on_true = true; arm = sel_r;
+    } else if (&tape.items[sel_r]).kind.raw() == OP_CONST && constant_bits_at_it(tape, sel_r) == 0u64 {
+        zero_on_true = false; arm = sel_l;
+    } else {
+        return 0u64;
+    }
+    if arm <= sel_c || arm >= fwd_row || arm == result { return 0u64; }
+    let want_sub = if sel_wide { OP_I64_SUB } else { OP_I32_SUB };
+    let want_min_u = if sel_wide { OP_I64_MIN_U } else { OP_I32_MIN_U };
+    let arm_op = (&tape.items[arm]).kind.raw();
+    var sub_row = 0u32;
+    var clamp_cmp = 0u32;
+    var clamp_sel = 0u32;
+    var cap_val = 0u32;
+    if arm_op == want_sub {
+        if ((&tape.items[arm]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[arm]).prop_4 != fwd_row { return 0u64; }
+        let srb = arm * BW_ROW_STRIDE;
+        if bw_rows[srb + BW_F_PLAN] != BW_PLAN_NORMAL || bw_rows[srb + BW_F_SEG] != cur_seg || bw_rows[srb + BW_F_AUX] != 0u32 { return 0u64; }
+        if arm != tape.params_end.raw() && bw_ridx_has_probe(row_idx, arm) { return 0u64; }
+        sub_row = arm;
+    } else if arm_op == want_min_u {
+        if ((&tape.items[arm]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[arm]).prop_4 != fwd_row { return 0u64; }
+        let mrb = arm * BW_ROW_STRIDE;
+        if bw_rows[mrb + BW_F_PLAN] != BW_PLAN_NORMAL || bw_rows[mrb + BW_F_SEG] != cur_seg || bw_rows[mrb + BW_F_AUX] != 0u32 { return 0u64; }
+        if arm != tape.params_end.raw() && bw_ridx_has_probe(row_idx, arm) { return 0u64; }
+        let ml1 = bw_unalias(tape, (&tape.items[arm]).prop_1);
+        let ml2 = bw_unalias(tape, (&tape.items[arm]).prop_2);
+        if ml1 == ml2 { return 0u64; }
+        var cand_sub_m = 0u32;
+        if ml1 > sel_c && ml1 < arm && (&tape.items[ml1]).kind.raw() == want_sub {
+            cand_sub_m = ml1; cap_val = ml2;
+        } else if ml2 > sel_c && ml2 < arm && (&tape.items[ml2]).kind.raw() == want_sub {
+            cand_sub_m = ml2; cap_val = ml1;
+        } else {
+            return 0u64;
+        }
+        if cand_sub_m == result { return 0u64; }
+        if ((&tape.items[cand_sub_m]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[cand_sub_m]).prop_4 != arm { return 0u64; }
+        let srb_m = cand_sub_m * BW_ROW_STRIDE;
+        if bw_rows[srb_m + BW_F_PLAN] != BW_PLAN_NORMAL || bw_rows[srb_m + BW_F_SEG] != cur_seg || bw_rows[srb_m + BW_F_AUX] != 0u32 { return 0u64; }
+        if cand_sub_m != tape.params_end.raw() && bw_ridx_has_probe(row_idx, cand_sub_m) { return 0u64; }
+        sub_row = cand_sub_m;
+        clamp_sel = arm;
+    } else if arm_op == OP_SELECT {
+        if native_wide(tape, arm) != sel_wide { return 0u64; }
+        if ((&tape.items[arm]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[arm]).prop_4 != fwd_row { return 0u64; }
+        let cc = bw_unalias(tape, (&tape.items[arm]).prop_6);
+        if cc <= sel_c || cc >= arm || cc == result { return 0u64; }
+        if ((&tape.items[cc]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1u32 || (&tape.items[cc]).prop_4 != arm { return 0u64; }
+        let ccrb = cc * BW_ROW_STRIDE;
+        let csrb = arm * BW_ROW_STRIDE;
+        let clamp_plan_ok = (bw_rows[ccrb + BW_F_PLAN] == BW_PLAN_CMP_SELECT && bw_rows[ccrb + BW_F_AUX] == arm &&
+            bw_rows[ccrb + BW_F_AUX2] == 3u32 && bw_rows[ccrb + BW_F_SEG] == cur_seg) ||
+            (bw_rows[csrb + BW_F_PLAN] == BW_PLAN_NORMAL && bw_rows[csrb + BW_F_SEG] == cur_seg &&
+            (bw_rows[ccrb + BW_F_PLAN] == BW_PLAN_NORMAL || bw_rows[ccrb + BW_F_PLAN] == BW_PLAN_SKIP) &&
+            bw_rows[ccrb + BW_F_SEG] == cur_seg);
+        if !clamp_plan_ok { return 0u64; }
+        if (cc != tape.params_end.raw() && bw_ridx_has_probe(row_idx, cc)) ||
+            (arm != tape.params_end.raw() && bw_ridx_has_probe(row_idx, arm)) { return 0u64; }
+        let cl1 = bw_unalias(tape, (&tape.items[arm]).prop_1);
+        let cl2 = bw_unalias(tape, (&tape.items[arm]).prop_2);
+        if cl1 == cl2 || cl1 == cc || cl2 == cc { return 0u64; }
+        let c_cl = bw_unalias(tape, (&tape.items[cc]).prop_1);
+        let c_cr = bw_unalias(tape, (&tape.items[cc]).prop_2);
+        if c_cl == c_cr { return 0u64; }
+        var cand_sub = 0u32;
+        var cap_on_true = false;
+        if cl1 > sel_c && cl1 < cc && (&tape.items[cl1]).kind.raw() == want_sub &&
+            ((c_cl == cl1 && c_cr == cl2) || (c_cl == cl2 && c_cr == cl1)) {
+            cand_sub = cl1; cap_val = cl2; cap_on_true = false;
+        } else if cl2 > sel_c && cl2 < cc && (&tape.items[cl2]).kind.raw() == want_sub &&
+            ((c_cl == cl2 && c_cr == cl1) || (c_cl == cl1 && c_cr == cl2)) {
+            cand_sub = cl2; cap_val = cl1; cap_on_true = true;
+        } else {
+            return 0u64;
+        }
+        if cand_sub == result { return 0u64; }
+        if !bw_sel_ucmp_is_le_or_lt((&tape.items[cc]).kind.raw(), sel_wide, !cap_on_true, c_cl == cand_sub) { return 0u64; }
+        if ((&tape.items[cand_sub]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) != 2u32 || (&tape.items[cand_sub]).prop_4 != arm { return 0u64; }
+        let srb2 = cand_sub * BW_ROW_STRIDE;
+        if bw_rows[srb2 + BW_F_PLAN] != BW_PLAN_NORMAL || bw_rows[srb2 + BW_F_SEG] != cur_seg || bw_rows[srb2 + BW_F_AUX] != 0u32 { return 0u64; }
+        if cand_sub != tape.params_end.raw() && bw_ridx_has_probe(row_idx, cand_sub) { return 0u64; }
+        sub_row = cand_sub;
+        clamp_cmp = cc;
+        clamp_sel = arm;
+    } else {
+        return 0u64;
+    }
+    let r_val = bw_unalias(tape, (&tape.items[sub_row]).prop_1);
+    let u_val = bw_unalias(tape, (&tape.items[sub_row]).prop_2);
+    let scl = bw_unalias(tape, (&tape.items[sel_c]).prop_1);
+    let scr = bw_unalias(tape, (&tape.items[sel_c]).prop_2);
+    if !((scl == r_val && scr == u_val) || (scl == u_val && scr == r_val)) { return 0u64; }
+    if !bw_sel_ucmp_is_le_or_lt((&tape.items[sel_c]).kind.raw(), sel_wide, !zero_on_true, scl == u_val) { return 0u64; }
+    if native_forwarded_it(tape, r_val) || native_forwarded_it(tape, u_val) { return 0u64; }
+    if (&tape.items[r_val]).kind.raw() != OP_CONST {
+        let hr = native_home_of_it(tape, r_val);
+        let rr = if hr != 0u32 { x86_home_reg(code, hr - 1u32) } else { X86_REG_NONE };
+        if hr == 0u32 || hr - 1u32 >= HOME_XMM_TAG || rr == X86_REG_RCX || rr == X86_REG_RDX { return 0u64; }
+        if !x86_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(sel_c, fwd_row), u32_pair(r_val, clamp_sel), u32_pair(sub_row, clamp_cmp)) { return 0u64; }
+    }
+    if (&tape.items[u_val]).kind.raw() == OP_CONST {
+        if sel_wide && constant_bits_at_it(tape, u_val) + 2147483648u64 > U64_LOW32_MASK { return 0u64; }
+    } else {
+        let hu = native_home_of_it(tape, u_val);
+        let ru = if hu != 0u32 { x86_home_reg(code, hu - 1u32) } else { X86_REG_NONE };
+        if hu == 0u32 || hu - 1u32 >= HOME_XMM_TAG || ru == X86_REG_RCX || ru == X86_REG_RDX { return 0u64; }
+        if !x86_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(sel_c, fwd_row), u32_pair(u_val, clamp_sel), u32_pair(sub_row, clamp_cmp)) { return 0u64; }
+    }
+    if cap_val != 0u32 && (&tape.items[cap_val]).kind.raw() != OP_CONST {
+        if native_forwarded_it(tape, cap_val) { return 0u64; }
+        let hc = native_home_of_it(tape, cap_val);
+        let rc = if hc != 0u32 { x86_home_reg(code, hc - 1u32) } else { X86_REG_NONE };
+        if hc == 0u32 || hc - 1u32 >= HOME_XMM_TAG || rc == X86_REG_RCX || rc == X86_REG_RDX { return 0u64; }
+        let cap_from = if clamp_cmp != 0u32 { clamp_cmp } else { clamp_sel };
+        if !x86_bw_val_unclobbered_skip(code, tape, bw_rows, u32_pair(cap_from, fwd_row), u32_pair(cap_val, clamp_sel), u32_pair(sub_row, clamp_cmp)) { return 0u64; }
+    }
+    let scrb = sel_c * BW_ROW_STRIDE;
+    let sub_rb = sub_row * BW_ROW_STRIDE;
+    let rb = fwd_row * BW_ROW_STRIDE;
+    bw_rows[scrb + BW_F_PLAN] = BW_PLAN_SKIP;
+    bw_rows[scrb + BW_F_AUX] = fwd_row;
+    bw_rows[scrb + BW_F_AUX2] = 0u32;
+    bw_rows[sub_rb + BW_F_PLAN] = BW_PLAN_SKIP;
+    bw_rows[sub_rb + BW_F_AUX] = fwd_row;
+    if clamp_cmp != 0u32 {
+        bw_rows[clamp_cmp * BW_ROW_STRIDE + BW_F_PLAN] = BW_PLAN_SKIP;
+    }
+    if clamp_sel != 0u32 {
+        bw_rows[clamp_sel * BW_ROW_STRIDE + BW_F_PLAN] = BW_PLAN_SKIP;
+    }
+    bw_rows[rb + BW_F_AUX2] = sub_row;
+    native_bw_touch_row_use(tape, r_val, cur_seg, bw_rows);
+    native_bw_touch_row_use(tape, u_val, cur_seg, bw_rows);
+    var skm = 0u32;
+    if cap_val != 0u32 {
+        native_bw_touch_row_use(tape, cap_val, cur_seg, bw_rows);
+        if native_bw_record_home_read(code, tape, cap_val, cur_seg, h_stamp) { skm = skm | BW_KEEP_L; }
+    }
+    var ckm = 0u32;
+    if native_bw_record_home_read(code, tape, r_val, cur_seg, h_stamp) { ckm = ckm | BW_SEL_KEEP_CL; }
+    if native_bw_record_home_read(code, tape, u_val, cur_seg, h_stamp) { ckm = ckm | BW_SEL_KEEP_CR; }
+    u32_pair(BW_SEL_SAT_SUB | ckm, skm)
+}
+
 // Phase 1a helper: plan an OP_SELECT row (abs-diff, flag reuse, dual select, fused cmp/test).
 fn bw_p1_plan_select(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, cur: &BwEmitCursor) -> Unit {
     let code = ctx.code;
@@ -7866,14 +8355,15 @@ fn bw_p1_plan_select(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, cur
                         let scr = bw_unalias(tape, (&tape.items[sel_c]).prop_2);
                         let scl_c = (&tape.items[scl]).kind.raw() == OP_CONST;
                         let scr_c = (&tape.items[scr]).kind.raw() == OP_CONST;
-                        // Try folding `(x & const_mask) == 0 / != 0` into `test x, const_mask; cmovcc`.
+                        // Try folding `(x & const_mask) == 0 / != 0` or `(a & b) == 0 / != 0` into `test; cmovcc`.
                         var fused_sel_test = false;
-                        if scop == 70 || scop == 71 || scop == 81 || scop == 82 {
+                        if sel_l != sel_c && sel_r != sel_c && (scop == OP_I32_EQ || scop == OP_I32_NE || scop == OP_I64_EQ || scop == OP_I64_NE) {
                             var and_s = 0u32;
                             if scr_c && constant_bits_at_it(tape, scr) == 0u64 { and_s = scl; }
                             else if scl_c && constant_bits_at_it(tape, scl) == 0u64 { and_s = scr; }
                             let want_and_s = if scwide { OP_I64_AND } else { OP_I32_AND };
-                            if and_s >= TAPE_FIRST_NODE && and_s != result && (&tape.items[and_s]).kind.raw() == want_and_s &&
+                            if and_s >= TAPE_FIRST_NODE && and_s != result && and_s != sel_l && and_s != sel_r &&
+                                (&tape.items[and_s]).kind.raw() == want_and_s &&
                                 ((&tape.items[and_s]).prop_3 & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 &&
                                 (&tape.items[and_s]).prop_4 == sel_c && !(and_s < tape.params_end.raw() && tape.params_end.raw() <= fwd_row) {
                                 let arb_s = and_s * BW_ROW_STRIDE;
@@ -7883,15 +8373,32 @@ fn bw_p1_plan_select(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, cur
                                     let a2_s = bw_unalias(tape, (&tape.items[and_s]).prop_2);
                                     var tx_s = 0u32;
                                     var tm_s = 0u32;
-                                    if (&tape.items[a2_s]).kind.raw() == OP_CONST && (&tape.items[a1_s]).kind.raw() != OP_CONST { tx_s = a1_s; tm_s = a2_s; }
-                                    else if (&tape.items[a1_s]).kind.raw() == OP_CONST && (&tape.items[a2_s]).kind.raw() != OP_CONST { tx_s = a2_s; tm_s = a1_s; }
+                                    var tm_const_s = false;
+                                    if (&tape.items[a2_s]).kind.raw() == OP_CONST && (&tape.items[a1_s]).kind.raw() != OP_CONST {
+                                        tx_s = a1_s; tm_s = a2_s; tm_const_s = true;
+                                    } else if (&tape.items[a1_s]).kind.raw() == OP_CONST && (&tape.items[a2_s]).kind.raw() != OP_CONST {
+                                        tx_s = a2_s; tm_s = a1_s; tm_const_s = true;
+                                    } else if (&tape.items[a1_s]).kind.raw() != OP_CONST && (&tape.items[a2_s]).kind.raw() != OP_CONST {
+                                        tx_s = a1_s; tm_s = a2_s; tm_const_s = false;
+                                    }
                                     if tx_s >= TAPE_FIRST_NODE && !native_forwarded_it(tape, tx_s) {
-                                        let mb_s = constant_bits_at_it(tape, tm_s);
                                         let htx_s = native_home_of_it(tape, tx_s);
                                         let rtx_s = if htx_s != 0 { x86_home_reg(code, htx_s - 1) } else { X86_REG_NONE };
-                                        if (!scwide || mb_s <= X86_MASK_U32_MAX_U64 || mb_s >= X86_SIGN_EXT32_MIN_U64) &&
-                                            htx_s != 0 && rtx_s != X86_REG_RCX && rtx_s != X86_REG_RDX &&
-                                            native_base_unclobbered_it(tape, tx_s, and_s + 1u32, fwd_row) {
+                                        var test_ok = htx_s != 0 && rtx_s != X86_REG_RCX && rtx_s != X86_REG_RDX &&
+                                            native_base_unclobbered_it(tape, tx_s, and_s + 1u32, fwd_row);
+                                        if test_ok && tm_const_s {
+                                            let mb_s = constant_bits_at_it(tape, tm_s);
+                                            if scwide && mb_s > X86_MASK_U32_MAX_U64 && mb_s < X86_SIGN_EXT32_MIN_U64 { test_ok = false; }
+                                        } else if test_ok {
+                                            if native_forwarded_it(tape, tm_s) { test_ok = false; }
+                                            else {
+                                                let htm_s = native_home_of_it(tape, tm_s);
+                                                let rtm_s = if htm_s != 0 { x86_home_reg(code, htm_s - 1) } else { X86_REG_NONE };
+                                                if htm_s == 0 || rtm_s == X86_REG_RCX || rtm_s == X86_REG_RDX ||
+                                                    !native_base_unclobbered_it(tape, tm_s, and_s + 1u32, fwd_row) { test_ok = false; }
+                                            }
+                                        }
+                                        if test_ok {
                                             bw_rows[arb_s + BW_F_PLAN] = BW_PLAN_SKIP;
                                             bw_rows[arb_s + BW_F_AUX] = fwd_row;
                                             bw_rows[scrb + BW_F_PLAN] = BW_PLAN_SKIP;
@@ -7900,14 +8407,32 @@ fn bw_p1_plan_select(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, cur
                                             native_bw_touch_row_use(tape, sel_l, cur_seg, bw_rows);
                                             native_bw_touch_row_use(tape, sel_r, cur_seg, bw_rows);
                                             native_bw_touch_row_use(tape, tx_s, cur_seg, bw_rows);
+                                            if !tm_const_s { native_bw_touch_row_use(tape, tm_s, cur_seg, bw_rows); }
                                             if native_bw_record_home_read(code, tape, sel_l, cur_seg, h_stamp) { skm = skm | BW_KEEP_L; }
                                             if native_bw_record_home_read(code, tape, sel_r, cur_seg, h_stamp) { skm = skm | BW_KEEP_R; }
-                                            let ktx_s = if native_bw_record_home_read(code, tape, tx_s, cur_seg, h_stamp) { BW_SEL_KEEP_CL } else { 0u32 };
+                                            var ktx_s = if native_bw_record_home_read(code, tape, tx_s, cur_seg, h_stamp) { BW_SEL_KEEP_CL } else { 0u32 };
+                                            if !tm_const_s && native_bw_record_home_read(code, tape, tm_s, cur_seg, h_stamp) { ktx_s = ktx_s | BW_SEL_KEEP_CR; }
                                             saux = BW_SEL_FUSED_TEST | ktx_s;
                                             fused_sel_test = true;
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if !fused_sel_test && dual_sel2 == 0u32 {
+                            let sat_res = bw_p1_try_sel_sat_sub(ctx, pstate, fwd_row, sel_c, cur_seg, result);
+                            if sat_res != 0u64 {
+                                saux = u32_low(sat_res);
+                                skm = u32_high(sat_res);
+                                fused_sel_test = true;
+                            }
+                        }
+                        if !fused_sel_test && dual_sel2 == 0u32 {
+                            let slot_res = bw_p1_try_sel_slot_cmp(ctx, pstate, fwd_row, sel_c, cur_seg, result);
+                            if slot_res != 0u64 {
+                                saux = u32_low(slot_res);
+                                skm = u32_high(slot_res);
+                                fused_sel_test = true;
                             }
                         }
                         let scl_fwd = native_forwarded_it(tape, scl);
@@ -7920,7 +8445,7 @@ fn bw_p1_plan_select(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, cur
                         let fwd_cmp_ok = arms_in_gpr && native_next_real_it(tape, sel_c) == fwd_row &&
                             (scl_fwd != scr_fwd) &&
                             native_next_real_it(tape, if scl_fwd { scl } else { scr }) == sel_c;
-                        var sc_ok = !fused_sel_test && !(scl_c && scr_c) &&
+                        var sc_ok = !fused_sel_test && sel_l != sel_c && sel_r != sel_c && !(scl_c && scr_c) &&
                             ((!scl_fwd && !scr_fwd) || fwd_cmp_ok);
                         if sc_ok && scl_c {
                             let sb = constant_bits_at_it(tape, scl);
@@ -7956,6 +8481,12 @@ fn bw_p1_plan_select(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, cur
                             if native_bw_record_home_read(code, tape, scl, cur_seg, h_stamp) { ckm_s = ckm_s | BW_SEL_KEEP_CL; }
                             if native_bw_record_home_read(code, tape, scr, cur_seg, h_stamp) { ckm_s = ckm_s | BW_SEL_KEEP_CR; }
                             saux = BW_SEL_FUSED_CMP | ckm_s;
+                        } else if !fused_sel_test && dual_sel2 == 0u32 {
+                            let lea_res = bw_p1_try_sel_lea_arm(ctx, pstate, fwd_row, sel_c, cur_seg, result);
+                            if lea_res != 0u64 {
+                                saux = u32_low(lea_res);
+                                skm = u32_high(lea_res);
+                            }
                         }
                     }
                 }
@@ -12801,6 +13332,274 @@ fn bw_p2_emit_slot_cmp_br(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &Bw
     let _ = bw_prepend_ins(bcode, aux_ins);
 }
 
+// Phase 2 helper: emit deferred RO slot GET + compare + OP_SELECT (`BW_SEL_FUSED_SLOT_CMP`).
+local fn bw_p2_emit_select_slot_cmp(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &BwEmitState, bw_st: &BwRegState, row_dreg: U64) -> Unit {
+    let tape = ctx.tape;
+    let probes = ctx.probes;
+    let actions = ctx.actions;
+    let bw_rows = pstate.bw_rows;
+    let bw_spilled = pstate.h_stamp;
+    let bcode = estate.bcode;
+    let ins = estate.ins;
+    let clen = ins.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let aux_ins = estate.aux_ins;
+    let brow = u32_low(row_dreg);
+    let dreg = u32_high(row_dreg);
+    let rb = brow * BW_ROW_STRIDE;
+    let aux_sel = bw_rows[rb + BW_F_AUX];
+    let ac = bw_rows[rb + BW_F_AUX2];
+    let km = bw_rows[rb + BW_F_KEEP];
+    let slot_row = actions[ac];
+    let cmp = bw_unalias(tape, (&tape.items[brow]).prop_6);
+    let yes = bw_unalias(tape, (&tape.items[brow]).prop_1);
+    let no = bw_unalias(tape, (&tape.items[brow]).prop_2);
+    let sel_wide = native_wide(tape, brow);
+    let ty = (&tape.items[slot_row]).item_type.raw();
+    let wide = ty == TY_U64 || ty == TY_I64;
+    let cop = (&tape.items[cmp]).kind.raw();
+    let scalar = if cop >= OP_I64_EQ { cop - 11u32 } else { cop };
+    let cl = bw_unalias(tape, (&tape.items[cmp]).prop_1);
+    let cr = bw_unalias(tape, (&tape.items[cmp]).prop_2);
+    let mem_on_left = cl == slot_row;
+    let other = if mem_on_left { cr } else { cl };
+    let use_imm = (&tape.items[other]).kind.raw() == OP_CONST;
+    var cond_op = scalar;
+    if use_imm && !mem_on_left { cond_op = reverse_tape_compare(scalar); }
+    let pi = actions[ac + 1u32];
+    let base = x86_home_reg(bcode, probes[pi + 3u32]);
+    let dscale = if wide { 3u32 } else { 2u32 };
+    let idx = bw_unalias(tape, (&tape.items[(&tape.items[(&tape.items[slot_row]).prop_2]).prop_2]).prop_1);
+    let sf_prior = bw_slot_disp_prior(tape, bw_rows, slot_row, dscale);
+    let split = native_idx_disp_split_it(tape, idx, dscale, u32_pair(slot_row, sf_prior));
+    let idx_src = u32_low(split);
+    let idx_disp = u32_high(split);
+    let const_direct = (&tape.items[idx_src]).kind.raw() == OP_CONST && idx_disp == 0u32 &&
+        (constant_bits_at_it(tape, idx_src) << u32_pair(dscale, 0u32)) <= 2147483647u64;
+    let l_fwd = native_forwarded_it(tape, yes);
+    let r_fwd = native_forwarded_it(tape, no);
+    let any_fwd = l_fwd || r_fwd;
+    var avoid = 1u32 | (if base < X86_REG_NONE { 1u32 << base } else { 0u32 });
+    let ki = if (aux_sel & BW_SEL_KEEP_CL) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let ko = if (aux_sel & BW_SEL_KEEP_CR) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let ky = if (km & BW_KEEP_L) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let kn = if (km & BW_KEEP_R) != 0u32 { BW_KEEP_L } else { 0u32 };
+    var ireg = X86_REG_NONE;
+    if !const_direct {
+        ireg = bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(idx_src, ki | (X86_REG_NONE << 1) | (avoid << 6)));
+        if ireg < X86_REG_NONE { avoid = avoid | (1u32 << ireg); }
+    }
+    var oreg = X86_REG_NONE;
+    if !use_imm {
+        oreg = bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(other, ko | (X86_REG_NONE << 1) | (avoid << 6)));
+        if oreg < X86_REG_NONE { avoid = avoid | (1u32 << oreg); }
+    }
+    let yreg = if l_fwd { X86_REG_RAX } else if (&tape.items[yes]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(yes, ky | (dreg << 1) | (avoid << 6)))
+    };
+    if yreg < X86_REG_NONE && !l_fwd { avoid = avoid | (1u32 << yreg); }
+    let nreg = if r_fwd { X86_REG_RAX } else if (&tape.items[no]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(no, kn | (dreg << 1) | (avoid << 6)))
+    };
+    bw_reset_ins(aux_ins, bcode[1]);
+    if !const_direct {
+        if ireg >= X86_REG_NONE {
+            let itmp = if any_fwd { X86_REG_RDX } else { X86_REG_RAX };
+            bw_read_fallback(bcode, aux_ins, bw_st, bw_spilled, tape, u32_pair(idx_src, itmp));
+            ireg = itmp;
+        }
+        if (ireg == X86_REG_RAX && (&tape.items[idx_src]).kind.raw() == OP_CALL) || (&tape.items[idx_src]).kind.raw() == OP_PARAM {
+            let _ = x86_move(aux_ins, ireg, ireg, false);
+        }
+    }
+    if !use_imm && oreg >= X86_REG_NONE {
+        let otmp = if ireg != X86_REG_RDX { X86_REG_RDX } else { X86_REG_RCX };
+        if otmp == X86_REG_RCX && (ref_get(bw_st.flags) & BW_ST_FLAG_CHECK_CLOBBERS) != 0u32 {
+            ref_set(bw_st.clobber_mask, ref_get(bw_st.clobber_mask) | (1u32 << X86_REG_RCX));
+        }
+        bw_read_fallback(bcode, aux_ins, bw_st, bw_spilled, tape, u32_pair(other, otmp));
+        oreg = otmp;
+    }
+    let cdisp = if const_direct { u32_low(constant_bits_at_it(tape, idx_src)) << dscale } else { 0u32 };
+    if use_imm {
+        let imm_val = u32_low(constant_bits_at_it(tape, other));
+        if imm_val + 128u32 <= 255u32 {
+            if const_direct { let _ = x86_mem_base(aux_ins, X86_OP_GRP1_IMM8, X86_GRP_CMP, base, cdisp, wide); }
+            else { let _ = x86_indexed_operand(aux_ins, base, dscale, idx_disp, wide, X86_OP_GRP1_IMM8 | (X86_GRP_CMP << 8) | (ireg << 16)); }
+            let _ = code_bytes(aux_ins, imm_val & 255u32, 1);
+        } else {
+            if const_direct { let _ = x86_mem_base(aux_ins, X86_OP_GRP1_IMM32, X86_GRP_CMP, base, cdisp, wide); }
+            else { let _ = x86_indexed_operand(aux_ins, base, dscale, idx_disp, wide, X86_OP_GRP1_IMM32 | (X86_GRP_CMP << 8) | (ireg << 16)); }
+            let _ = code_bytes(aux_ins, imm_val, 4);
+        }
+    } else if mem_on_left {
+        if const_direct { let _ = x86_mem_base(aux_ins, X86_OP_CMP_MR, oreg, base, cdisp, wide); }
+        else { let _ = x86_indexed_operand(aux_ins, base, dscale, idx_disp, wide, X86_OP_CMP_MR | (oreg << 8) | (ireg << 16)); }
+    } else {
+        if const_direct { let _ = x86_mem_base(aux_ins, X86_OP_CMP_RM, oreg, base, cdisp, wide); }
+        else { let _ = x86_indexed_operand(aux_ins, base, dscale, idx_disp, wide, X86_OP_CMP_RM | (oreg << 8) | (ireg << 16)); }
+    }
+    let cc = native_condition(cond_op) & 15u32;
+    let ec_ss = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
+    bw_emit_cmov_resolved(&ec_ss, bw_st, BwCmovMeta::{
+        dreg: dreg; yreg: yreg; nreg: nreg; yes_row: yes; no_row: no; cc: cc; wide: sel_wide
+    });
+    let _ = bw_prepend_ins(bcode, aux_ins);
+}
+
+// Phase 2 helper: emit fused `cmp` + flag-preserving `lea` arm + `cmov` (`BW_SEL_FUSED_LEA_ARM`).
+local fn bw_p2_emit_select_lea_arm(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &BwEmitState, bw_st: &BwRegState, row_dreg: U64) -> Unit {
+    let tape = ctx.tape;
+    let bw_rows = pstate.bw_rows;
+    let bw_spilled = pstate.h_stamp;
+    let bcode = estate.bcode;
+    let ins = estate.ins;
+    let clen = ins.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let aux_ins = estate.aux_ins;
+    let brow = u32_low(row_dreg);
+    let dreg = u32_high(row_dreg);
+    let rb = brow * BW_ROW_STRIDE;
+    let aux_sel = bw_rows[rb + BW_F_AUX];
+    let arm_enc = bw_rows[rb + BW_F_AUX2];
+    let km = bw_rows[rb + BW_F_KEEP];
+    let arm_is_left = (arm_enc & U32_SIGN_BIT) == 0u32;
+    let arm = arm_enc & U32_LOW31_MASK;
+    let sel_c = bw_unalias(tape, (&tape.items[brow]).prop_6);
+    let other_arm = bw_unalias(tape, if arm_is_left { (&tape.items[brow]).prop_2 } else { (&tape.items[brow]).prop_1 });
+    let sel_wide = native_wide(tape, brow);
+    let want_sub = if sel_wide { OP_I64_SUB } else { OP_I32_SUB };
+    let arm_op = (&tape.items[arm]).kind.raw();
+    let a1 = bw_unalias(tape, (&tape.items[arm]).prop_1);
+    let a2 = bw_unalias(tape, (&tape.items[arm]).prop_2);
+    let base = if (&tape.items[a2]).kind.raw() == OP_CONST { a1 } else { a2 };
+    let kv = constant_bits_at_it(tape, if (&tape.items[a2]).kind.raw() == OP_CONST { a2 } else { a1 });
+    let disp32 = u32_low(if arm_op == want_sub { 0u64 - kv } else { kv });
+    let scl = bw_unalias(tape, (&tape.items[sel_c]).prop_1);
+    let scr = bw_unalias(tape, (&tape.items[sel_c]).prop_2);
+    let kcl = if (aux_sel & BW_SEL_KEEP_CL) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let kcr = if (aux_sel & BW_SEL_KEEP_CR) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let kb = if (km & (if arm_is_left { BW_KEEP_L } else { BW_KEEP_R })) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let ko = if (km & (if arm_is_left { BW_KEEP_R } else { BW_KEEP_L })) != 0u32 { BW_KEEP_L } else { 0u32 };
+    var avoid = 1u32;
+    let lreg = if (&tape.items[scl]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(scl, kcl | (X86_REG_NONE << 1) | (avoid << 6)))
+    };
+    if lreg < X86_REG_NONE { avoid = avoid | (1u32 << lreg); }
+    let rreg = if (&tape.items[scr]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(scr, kcr | (X86_REG_NONE << 1) | (avoid << 6)))
+    };
+    if rreg < X86_REG_NONE { avoid = avoid | (1u32 << rreg); }
+    var breg = bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(base, kb | (dreg << 1) | (avoid << 6)));
+    if breg < X86_REG_NONE { avoid = avoid | (1u32 << breg); }
+    let oreg = if (&tape.items[other_arm]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(other_arm, ko | (dreg << 1) | (avoid << 6)))
+    };
+    bw_reset_ins(aux_ins, bcode[1]);
+    let ec_la = BwEmitCtx::{ bcode: bcode; ins: aux_ins; spilled: bw_spilled; tape: tape };
+    let cc = bw_emit_cmp_flags_resolved(&ec_la, bw_st, sel_c, lreg, rreg, true);
+    let arm_cc = if arm_is_left { cc } else { cc ^ 1u32 };
+    if dreg == oreg && oreg < X86_REG_NONE {
+        let tmp = if dreg != X86_REG_RDX { X86_REG_RDX } else { X86_REG_RAX };
+        if breg >= X86_REG_NONE {
+            bw_read_noflags(&ec_la, bw_st, base, tmp, sel_wide);
+            breg = tmp;
+        }
+        let _ = x86_lea_base_disp_w(aux_ins, sel_wide, tmp, breg, disp32);
+        let _ = x86_cmov_rr(aux_ins, arm_cc, sel_wide, dreg, tmp);
+    } else {
+        if breg >= X86_REG_NONE {
+            bw_read_noflags(&ec_la, bw_st, base, dreg, sel_wide);
+            breg = dreg;
+        }
+        let _ = x86_lea_base_disp_w(aux_ins, sel_wide, dreg, breg, disp32);
+        bw_emit_cmov_resolved(&ec_la, bw_st, BwCmovMeta::{
+            dreg: dreg;
+            yreg: if arm_is_left { dreg } else { oreg };
+            nreg: if arm_is_left { oreg } else { dreg };
+            yes_row: if arm_is_left { arm } else { other_arm };
+            no_row: if arm_is_left { other_arm } else { arm };
+            cc: cc;
+            wide: sel_wide
+        });
+    }
+    let _ = bw_prepend_ins(bcode, aux_ins);
+}
+
+// Phase 2 helper: emit saturating unsigned sub + optional unsigned min-clamp (`BW_SEL_SAT_SUB`).
+local fn bw_p2_emit_select_sat_sub(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &BwEmitState, bw_st: &BwRegState, row_dreg: U64) -> Unit {
+    let tape = ctx.tape;
+    let bw_rows = pstate.bw_rows;
+    let bw_spilled = pstate.h_stamp;
+    let bcode = estate.bcode;
+    let ins = estate.ins;
+    let clen = ins.length; if clen < 2u32 { return; } prove clen >= 2u32;
+    let aux_ins = estate.aux_ins;
+    let brow = u32_low(row_dreg);
+    let dreg = u32_high(row_dreg);
+    let rb = brow * BW_ROW_STRIDE;
+    let aux_sel = bw_rows[rb + BW_F_AUX];
+    let sub_row = bw_rows[rb + BW_F_AUX2];
+    let km = bw_rows[rb + BW_F_KEEP];
+    let sel_wide = native_wide(tape, brow);
+    let sel_l = bw_unalias(tape, (&tape.items[brow]).prop_1);
+    let sel_r = bw_unalias(tape, (&tape.items[brow]).prop_2);
+    let arm = if (&tape.items[sel_l]).kind.raw() == OP_CONST && constant_bits_at_it(tape, sel_l) == 0u64 { sel_r } else { sel_l };
+    let cap_val = if arm == sub_row { 0u32 } else {
+        let cl1 = bw_unalias(tape, (&tape.items[arm]).prop_1);
+        let cl2 = bw_unalias(tape, (&tape.items[arm]).prop_2);
+        if cl1 == sub_row { cl2 } else { cl1 }
+    };
+    let r_val = bw_unalias(tape, (&tape.items[sub_row]).prop_1);
+    let u_val = bw_unalias(tape, (&tape.items[sub_row]).prop_2);
+    let kr = if (aux_sel & BW_SEL_KEEP_CL) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let ku = if (aux_sel & BW_SEL_KEEP_CR) != 0u32 { BW_KEEP_L } else { 0u32 };
+    let kc = if (km & BW_KEEP_L) != 0u32 { BW_KEEP_L } else { 0u32 };
+    var avoid = 1u32;
+    let creg = if cap_val == 0u32 || (&tape.items[cap_val]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(cap_val, kc | (X86_REG_NONE << 1) | (avoid << 6)))
+    };
+    if creg < X86_REG_NONE { avoid = avoid | (1u32 << creg); }
+    let ureg = if (&tape.items[u_val]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(u_val, ku | (X86_REG_NONE << 1) | (avoid << 6)))
+    };
+    if ureg < X86_REG_NONE { avoid = avoid | (1u32 << ureg); }
+    let rreg = if (&tape.items[r_val]).kind.raw() == OP_CONST { X86_REG_NONE } else {
+        bw_resolve_operand(bcode, ins, bw_st, bw_spilled, tape, u32_pair(r_val, kr | (dreg << 1) | (avoid << 6)))
+    };
+    let target = if dreg != X86_REG_RDX && dreg != ureg && dreg != creg { dreg } else { X86_REG_RAX };
+    bw_reset_ins(aux_ins, bcode[1]);
+    if rreg < X86_REG_NONE {
+        if target != rreg { let _ = x86_move(aux_ins, target, rreg, sel_wide); }
+    } else {
+        bw_read_fallback(bcode, aux_ins, bw_st, bw_spilled, tape, u32_pair(r_val, target));
+    }
+    let _ = x86_alu_rr(aux_ins, OP_I32_XOR, false, X86_REG_RDX, X86_REG_RDX);
+    if (&tape.items[u_val]).kind.raw() == OP_CONST {
+        let _ = x86_inplace_imm(aux_ins, OP_I32_SUB, constant_bits_at_it(tape, u_val), sel_wide, HOME_GP_TAG | target);
+    } else if ureg < X86_REG_NONE {
+        let _ = x86_alu_rr(aux_ins, OP_I32_SUB, sel_wide, target, ureg);
+    } else {
+        native_bw_mark_val_spilled(bcode, tape, bw_spilled, u_val);
+        let _ = x86_alu_reg_home(aux_ins, OP_I32_SUB, sel_wide, target, native_home_of_it(tape, u_val) - 1u32);
+    }
+    let _ = x86_cmov_rr(aux_ins, X86_CC_B, sel_wide, target, X86_REG_RDX);
+    if cap_val != 0u32 {
+        if creg < X86_REG_NONE {
+            let _ = x86_alu_rr(aux_ins, OP_I32_EQ, sel_wide, target, creg);
+            let _ = x86_cmov_rr(aux_ins, X86_CC_A, sel_wide, target, creg);
+        } else {
+            if (&tape.items[cap_val]).kind.raw() == OP_CONST {
+                let _ = x86_immediate(aux_ins, X86_REG_RDX, constant_bits_at_it(tape, cap_val), sel_wide);
+            } else {
+                bw_read_fallback(bcode, aux_ins, bw_st, bw_spilled, tape, u32_pair(cap_val, X86_REG_RDX));
+            }
+            let _ = x86_alu_rr(aux_ins, OP_I32_EQ, sel_wide, target, X86_REG_RDX);
+            let _ = x86_cmov_rr(aux_ins, X86_CC_A, sel_wide, target, X86_REG_RDX);
+        }
+    }
+    if target != dreg { let _ = x86_move(aux_ins, dreg, target, sel_wide); }
+    let _ = bw_prepend_ins(bcode, aux_ins);
+}
+
 // Phase 2 helper: emit fused RO slot GET + compare + OP_SELECT (`BW_PLAN_SLOT_CMP_SEL`).
 fn bw_p2_emit_slot_cmp_sel(ctx: &NativeEmitCtx, pstate: &BwPlanState, estate: &BwEmitState, bw_st: &BwRegState, brow: U32) -> Unit {
     let tape = ctx.tape;
@@ -15457,9 +16256,20 @@ fn bw_phase2_emit_row(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, es
                         dreg_s = x86_home_reg(bcode, dhome_s);
                     }
                     if dreg_s < X86_REG_NONE {
+                        let aux_s = bw_rows[rb + BW_F_AUX];
+                        if (aux_s & BW_SEL_FUSED_SLOT_CMP) != 0u32 {
+                            bw_p2_emit_select_slot_cmp(ctx, pstate, estate, bw_st, u32_pair(brow, dreg_s));
+                            sel_done = true;
+                        } else if (aux_s & BW_SEL_FUSED_LEA_ARM) != 0u32 {
+                            bw_p2_emit_select_lea_arm(ctx, pstate, estate, bw_st, u32_pair(brow, dreg_s));
+                            sel_done = true;
+                        } else if (aux_s & BW_SEL_SAT_SUB) != 0u32 {
+                            bw_p2_emit_select_sat_sub(ctx, pstate, estate, bw_st, u32_pair(brow, dreg_s));
+                            sel_done = true;
+                        } else {
                         bw_reset_ins(estate.aux_ins, bcode[1]);
                         let ec_l14385 = BwEmitCtx::{ bcode: bcode; ins: estate.aux_ins; spilled: bw_spilled; tape: tape };
-                        if bw_emit_select(&ec_l14385, bw_st, u32_pair(brow, dreg_s), u32_pair(bw_rows[rb + BW_F_KEEP], bw_rows[rb + BW_F_AUX])) {
+                        if bw_emit_select(&ec_l14385, bw_st, u32_pair(brow, dreg_s), u32_pair(bw_rows[rb + BW_F_KEEP], aux_s)) {
                             let _ = bw_prepend_ins(bcode, estate.aux_ins);
                             sel_done = true;
                         } else if bw_is_stack_home(bcode, dhome_s) {
@@ -15477,6 +16287,7 @@ fn bw_phase2_emit_row(ctx: &NativeEmitCtx, plan: Words, pstate: &BwPlanState, es
                             let _ = native_choose(ins, native_wide_type(sty_s));
                             let _ = bw_prepend_ins(bcode, ins);
                             sel_done = true;
+                        }
                         }
                     } else if bw_is_stack_home(bcode, dhome_s) {
                         sel_done = true;
