@@ -35,6 +35,24 @@ npm install -g @dewlang/cli
 mise use -g github:jtenner/dewdrop
 ```
 
+Full installations include the [Dew language skill](skills/dewdrop-language/SKILL.md)
+in `skills/dewdrop-language` under the install directory. This includes
+`just install`, native and WASI bundles, and the staged npm package.
+To enable automatic discovery in Codex on macOS or Linux, link the bundled
+directory once. The link follows upgrades and leaves an existing skill alone.
+
+```sh
+skills="${CODEX_HOME:-$HOME/.codex}/skills"
+mkdir -p "$skills"
+if [ ! -e "$skills/dewdrop-language" ]; then
+    ln -s "${DEW_INSTALL_DIR:-$HOME/.dewdrop}/skills/dewdrop-language" "$skills/dewdrop-language"
+fi
+```
+
+On Windows, the default source is `%LOCALAPPDATA%\Dewdrop\skills\dewdrop-language`.
+For npm, look under `@dewlang/cli/skills/dewdrop-language` in the installed
+package. Copy or link the whole folder into your agent's skills directory.
+
 Write `hello.dew`:
 
 ```dew

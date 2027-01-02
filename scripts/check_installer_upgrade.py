@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,6 +28,31 @@ def write_candidate(path: Path, compiler: str, replacement: bytes, *, tar_gz: bo
             z.writestr(compiler, replacement)
 
 
+def check_language_skill(install: Path, work: Path) -> None:
+    skill = Path("skills/dewdrop-language")
+    cli = install / ("dew.exe" if os.name == "nt" else "dew")
+    env = {k: v for k, v in os.environ.items() if k.upper() not in (
+        "DEW_ROOT", "DEW_INSTALL_DIR", "DEW_STDLIB_DIR", "DEWLINK",
+    )}
+    examples = 0
+    for src in sorted((ROOT / skill).rglob("*")):
+        if src.suffix not in {".md", ".yaml"} or not src.is_file():
+            continue
+        installed = install / src.relative_to(ROOT)
+        if installed.read_bytes() != src.read_bytes():
+            raise AssertionError(f"installed skill differs from {src}")
+        if src.suffix != ".md":
+            continue
+        for body in re.findall(r"^```dew\n(.*?)^```$", installed.read_text(encoding="utf-8"), re.M | re.S):
+            example = work / f"example-{examples}.dew"
+            example.write_text(body, encoding="utf-8")
+            args = ["prove", "--prove-strict"] if 'proof "' in body else ["test"]
+            subprocess.run([cli, *args, example], cwd=work, env=env, check=True, timeout=60)
+            examples += 1
+    if not examples:
+        raise AssertionError("no Dew examples in installed language skill")
+
+
 def check(archive: Path, work: Path) -> None:
     install = work / "Installed Dew"
     windows = os.name == "nt"
@@ -37,6 +63,7 @@ def check(archive: Path, work: Path) -> None:
     else:
         installer = ["sh", ROOT / "scripts/install.sh", "--dir", install, "--no-modify-path", "--archive"]
     subprocess.run([*installer, archive], cwd=work, check=True)
+    check_language_skill(install, work)
     compiler = "dewdrop.exe" if windows else "dewdrop"
     original = (install / compiler).read_bytes()
     source = work / "smoke.dew"

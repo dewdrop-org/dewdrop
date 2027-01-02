@@ -1,7 +1,7 @@
 """Archive a Dewdrop compiler (.zip or .tar.gz) and smoke-test the unpacked native package.
 
 Every distributed native archive contains ONLY compiled Dewdrop binaries (never Python
-or Node/JS CLI wrappers), runtime sources, stdlib sources, and LICENSE.
+or Node/JS CLI wrappers), runtime sources, stdlib sources, agent skills, and LICENSE.
 """
 
 import argparse
@@ -202,6 +202,8 @@ def verify_archive_stdlib_lean(archive_path: Path, *, root_dir: str) -> None:
 
 
 def add_runtime_and_stdlib(archive: ArchiveWriter) -> None:
+    for rel in (ROOT / "skills/manifest.txt").read_text(encoding="utf-8").splitlines():
+        archive.add_bytes(rel, (ROOT / rel).read_bytes(), 0o644)
     for path in sorted((ROOT / "runtime").rglob("*")):
         if path.is_file() and (path.name == "NOTICE.md" or path.suffix in RUNTIME_SUFFIXES):
             archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)

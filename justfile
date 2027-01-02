@@ -1448,6 +1448,10 @@ install: self-host tools
         rm -rf "$install_dir/$dir"
         cp -a "$dir" "$install_dir/$dir"
     done
+    while IFS= read -r file; do
+        mkdir -p "$install_dir/${file%/*}"
+        cp -f "$file" "$install_dir/$file"
+    done < skills/manifest.txt
     if [[ -f LICENSE ]]; then cp -f LICENSE "$install_dir/LICENSE"; fi
     git rev-parse HEAD > "$install_dir/REVISION" 2>/dev/null || true
     for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
