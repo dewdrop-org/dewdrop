@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 from pathlib import Path
 import re
@@ -141,9 +142,236 @@ def run_cli_flag_checks(dew: str, tmp_root: Path, readelf: str | None) -> None:
         raise AssertionError(f"dew check mixed .c+.dew failed ({ck.returncode}):\n{ck.stdout}\n{ck.stderr}")
 
 
+def resolve_compiler_for_dew(dew: str, compiler_arg: str | None) -> Path:
+    if compiler_arg:
+        comp = Path(compiler_arg).resolve()
+        if not comp.is_file():
+            raise AssertionError(f"compiler binary not found: {comp}")
+        return comp
+    dew_path = Path(dew).resolve()
+    suffix = dew_path.suffix
+    for cand in (
+        dew_path.with_name("dewdrop-dew" + suffix),
+        dew_path.with_name("dewdrop" + suffix),
+    ):
+        if cand.is_file():
+            return cand
+    raise AssertionError(
+        f"compiler binary not found next to {dew_path} (pass --compiler explicitly if located elsewhere)"
+    )
+
+
+def run_wide_param_branch_refine_checks(compiler: Path, tmp_root: Path) -> None:
+    """Regression checks for 33-param 160-branch K_CORE branch-refinement walks."""
+    analyze_re = re.compile(r"analyze:\s+([0-9]+(?:\.[0-9]+)?)\s*ms")
+    params33 = ", ".join(f"unsigned p{i}" for i in range(33))
+
+    def gen_branch_repro(
+        nparams: int,
+        nbranches: int,
+        extra_decl: str = "",
+        body_prefix: str = "",
+        assert_line: str = '__CPROVER_assert(p0 == p0, "ok");',
+    ) -> str:
+        params = ", ".join(f"unsigned p{i}" for i in range(nparams))
+        lines = ["unsigned g;"]
+        if extra_decl:
+            lines.append(extra_decl)
+        lines.append(f"unsigned check({params}) {{")
+        if body_prefix:
+            lines.append(body_prefix)
+        lines.append(f"    {assert_line}")
+        for n in range(1, nbranches + 1):
+            lines.append(f"    if (g < {n}u) return p1;")
+        lines.append(f"    return p{nparams - 1};")
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    def run_prove(src_path: Path, expect_rc: int, extra_flags: tuple[str, ...] = ("--time-passes",)) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(
+            [
+                str(compiler),
+                "--target=x86_64",
+                "--os=linux",
+                "--prove-only",
+                "--prove-strict",
+                *extra_flags,
+                str(src_path),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res.returncode != expect_rc:
+            raise AssertionError(
+                f"{src_path.name}: expected rc={expect_rc}, got rc={res.returncode}\n"
+                f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+            )
+        if expect_rc == 4 and "proof verification failed" not in res.stderr:
+            raise AssertionError(
+                f"{src_path.name}: expected proof verification failure diagnostic, got:\n{res.stderr}"
+            )
+        return res
+
+    def run_analyze_ms(src_path: Path) -> float:
+        res = run_prove(src_path, 0, ("--time-passes",))
+        m = analyze_re.search(res.stderr)
+        if not m:
+            raise AssertionError(f"{src_path.name}: missing analyze timing in stderr:\n{res.stderr}")
+        return float(m.group(1))
+
+    def run_kcore_facts(src_path: Path) -> int:
+        res = run_prove(src_path, 0, ("--prove-report=json",))
+        try:
+            report = json.loads(res.stderr)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"{src_path.name}: invalid prove-report JSON: {exc}\n{res.stderr}") from exc
+        for fn_rec in report.get("functions", []):
+            if fn_rec.get("name") == "check":
+                return int(fn_rec["k_core_facts"])
+        raise AssertionError(f"{src_path.name}: missing `check` entry in prove-report JSON:\n{res.stderr}")
+
+    pos32 = tmp_root / "wide32_160br.c"
+    pos33 = tmp_root / "wide33_160br.c"
+    pos33_store = tmp_root / "wide33_160br_store.c"
+    pos32.write_text(gen_branch_repro(32, 160), encoding="utf-8")
+    pos33.write_text(gen_branch_repro(33, 160), encoding="utf-8")
+    pos33_store.write_text(
+        gen_branch_repro(33, 160, extra_decl="unsigned g2;", body_prefix="    g2 = p0;"),
+        encoding="utf-8",
+    )
+
+    # One warm-up pass followed by 3 interleaved timed runs (median reduces transient load noise).
+    for path in (pos32, pos33, pos33_store):
+        run_analyze_ms(path)
+    t32_samples: list[float] = []
+    t33_samples: list[float] = []
+    t33s_samples: list[float] = []
+    for _ in range(3):
+        t32_samples.append(run_analyze_ms(pos32))
+        t33_samples.append(run_analyze_ms(pos33))
+        t33s_samples.append(run_analyze_ms(pos33_store))
+    t32 = sorted(t32_samples)[1]
+    t33 = sorted(t33_samples)[1]
+    t33s = sorted(t33s_samples)[1]
+
+    # Guard against O(|wl|^2) blowup in K_CORE branch-refinement dependency walks using a
+    # fixed floor (60/80 ms) plus relative bound (12x/15x the 32-parameter control); before
+    # indexing visited rows, 33-param 160-branch took ~68-120x the 32-param control (>170 ms).
+    limit33 = max(60.0, t32 * 12.0)
+    limit33s = max(80.0, t32 * 15.0)
+    if t33 > limit33:
+        raise AssertionError(
+            f"33-param 160-branch analyze regressed: {t33:.3f} ms > {limit33:.3f} ms "
+            f"(32-param control={t32:.3f} ms)"
+        )
+    if t33s > limit33s:
+        raise AssertionError(
+            f"33-param 160-branch (with store) analyze regressed: {t33s:.3f} ms > {limit33s:.3f} ms "
+            f"(32-param control={t32:.3f} ms)"
+        )
+
+    # Non-vacuous K_CORE certification vs conservative suppression checks via --prove-report=json.
+    p0_br = tmp_root / "wide33_160br_p0_br.c"
+    p32_br = tmp_root / "wide33_160br_p32_br.c"
+    sink_p0 = tmp_root / "wide33_160br_sink_p0.c"
+    sink_p32 = tmp_root / "wide33_160br_sink_p32.c"
+    cap200 = tmp_root / "wide33_200br_cap.c"
+    p0_br.write_text(gen_branch_repro(33, 160, body_prefix="    if (p0 == 0u) { g = 1u; }"), encoding="utf-8")
+    p32_br.write_text(gen_branch_repro(33, 160, body_prefix="    if (p32 == 0u) { g = 1u; }"), encoding="utf-8")
+    sink_decl = 'static void sink_u32(unsigned v) { __CPROVER_assert(v == v, "ok"); g = v; }'
+    sink_p0.write_text(gen_branch_repro(33, 160, extra_decl=sink_decl, body_prefix="    sink_u32(p0);"), encoding="utf-8")
+    sink_p32.write_text(gen_branch_repro(33, 160, extra_decl=sink_decl, body_prefix="    sink_u32(p32);"), encoding="utf-8")
+    cap200.write_text(gen_branch_repro(33, 200), encoding="utf-8")
+
+    kf_pos33 = run_kcore_facts(pos33)
+    kf_pos33_store = run_kcore_facts(pos33_store)
+    kf_p0_br = run_kcore_facts(p0_br)
+    kf_p32_br = run_kcore_facts(p32_br)
+    kf_sink_p0 = run_kcore_facts(sink_p0)
+    kf_sink_p32 = run_kcore_facts(sink_p32)
+    kf_cap200 = run_kcore_facts(cap200)
+
+    if kf_pos33 < 500 or kf_pos33_store < 500:
+        raise AssertionError(
+            f"expected K_CORE branch refinements on clean 33-param 160-branch inputs "
+            f"(got pos33={kf_pos33}, pos33_store={kf_pos33_store})"
+        )
+    if kf_p0_br < 500 or kf_p32_br >= 250 or (kf_p0_br - kf_p32_br) < 400:
+        raise AssertionError(
+            f"p32-controlled branched store did not suppress K_CORE branch refinement "
+            f"(p0_br={kf_p0_br}, p32_br={kf_p32_br})"
+        )
+    if kf_sink_p0 < 500 or kf_sink_p32 >= 250 or (kf_sink_p0 - kf_sink_p32) < 400:
+        raise AssertionError(
+            f"mutating call capturing p32 did not suppress K_CORE branch refinement "
+            f"(sink_p0={kf_sink_p0}, sink_p32={kf_sink_p32})"
+        )
+    if kf_cap200 >= 300:
+        raise AssertionError(
+            f"200-branch (> PCHK_OCCURS_CAP=512) case did not conservatively suppress K_CORE "
+            f"branch refinement (got k_core_facts={kf_cap200})"
+        )
+
+    # Paired positive (rc=0) / negative (rc=4) C99 assertion controls where the unmutated
+    # baseline genuinely passes and only the off-by-one or p32-clobber mutation fails.
+    def write_pair_case(name: str, head_block: str) -> Path:
+        p = tmp_root / name
+        p.write_text(
+            "\n".join(
+                [
+                    "unsigned g;",
+                    f"unsigned check({params33}) {{",
+                    head_block,
+                    *[f"    if (g < {n}u) return p1;" for n in range(2, 161)],
+                    "    return p32;",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return p
+
+    run_prove(
+        write_pair_case(
+            "wide33_160br_pair_iv_ok.c",
+            '    unsigned v = g;\n    if (v < 1u) {\n        __CPROVER_assert(v == 0u, "ok");\n        return p1;\n    }',
+        ),
+        0,
+        (),
+    )
+    run_prove(
+        write_pair_case(
+            "wide33_160br_pair_iv_offbyone.c",
+            '    unsigned v = g;\n    if (v < 2u) {\n        __CPROVER_assert(v == 0u, "off-by-one");\n        return p1;\n    }',
+        ),
+        4,
+        (),
+    )
+    run_prove(
+        write_pair_case(
+            "wide33_160br_pair_clobber_ok.c",
+            '    unsigned x = p0;\n    if (x < 1u) {\n        __CPROVER_assert(x == 0u, "ok");\n        return p1;\n    }',
+        ),
+        0,
+        (),
+    )
+    run_prove(
+        write_pair_case(
+            "wide33_160br_pair_clobber_bad.c",
+            '    unsigned x = p0;\n    if (x < 1u) {\n        x = p32;\n        __CPROVER_assert(x == 0u, "clobbered");\n        return p1;\n    }',
+        ),
+        4,
+        (),
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Dewdrop C99 conformance suite.")
     ap.add_argument("--dew", default=str(ROOT / "build" / "dew"))
+    ap.add_argument("--compiler", default=None, help="Optional dewdrop compiler binary (defaults to sibling of --dew)")
     ap.add_argument("--targets", default="auto", help="Comma-separated targets or 'auto'")
     ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
     args = ap.parse_args()
@@ -152,6 +380,7 @@ def main() -> int:
     if not Path(dew).is_file():
         print(f"error: dew binary not found: {dew}", file=sys.stderr)
         return 2
+    compiler = resolve_compiler_for_dew(dew, args.compiler)
 
     readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
     if not readelf and os.environ.get("CI"):
@@ -183,6 +412,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="dew-check-c-") as td:
         tmp_root = Path(td)
         run_cli_flag_checks(dew, tmp_root, readelf)
+        run_wide_param_branch_refine_checks(compiler, tmp_root)
 
         work = []
         for target in targets:
