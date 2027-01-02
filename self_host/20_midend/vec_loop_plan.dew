@@ -845,6 +845,94 @@ fn vp_cost_nodes(prof: TargetProfile, nodes: Words, elem_scale: U32, overhead: U
     u32_pair(sc, vc)
 }
 
+// Compute exact constant trip count for a single-preheader counted loop in `hinfo`,
+// or `U64_MAX` when bounds are non-constant, potentially wrapping, or not unit/positive step.
+local fn vp_const_trip_count_it(tape: &InstructionTape, tidx: Words, hinfo: Words) -> U64 {
+    if hinfo.length < 10u32 { return U64_MAX; }
+    prove hinfo.length >= 10u32;
+    let hdr = hinfo[0];
+    let idx_phi = hinfo[5];
+    let step = hinfo[8];
+    let hflags = hinfo[9];
+    if step == 0u32 || (hflags & VPLAN_FLAG_LIM_SUB) != 0u32 { return U64_MAX; }
+    prove step >= 1u32;
+    if tidx_pred_count_it(tidx, hdr) != 2u32 { return U64_MAX; }
+    let n_nodes = tape.len();
+    if idx_phi < TAPE_FIRST_NODE || idx_phi >= n_nodes { return U64_MAX; }
+    let init_id = vp_find_preheader_init_it(tape, hdr, idx_phi);
+    let lim_id = vp_unalias_it(tape, hinfo[7]);
+    if init_id < TAPE_FIRST_NODE || init_id >= n_nodes || (&tape.items[init_id]).kind.raw() != OP_CONST { return U64_MAX; }
+    if lim_id < TAPE_FIRST_NODE || lim_id >= n_nodes || (&tape.items[lim_id]).kind.raw() != OP_CONST { return U64_MAX; }
+    let is_wide_idx = vp_is_wide_idx_ty((&tape.items[idx_phi]).item_type.raw());
+    let is_signed = (hflags & VPLAN_FLAG_SIGNED_CMP) != 0u32;
+    let incl = (hflags & VPLAN_FLAG_INCLUSIVE_LE) != 0u32;
+    let iv_raw = vp_const_bits_it(tape, init_id);
+    let lv_raw = vp_const_bits_it(tape, lim_id);
+    let step64 = u32_pair(step, 0u32);
+    var span = 0u64;
+    if !is_wide_idx {
+        let iv32 = if is_signed { u32_low(iv_raw) ^ U32_SIGN_BIT } else { u32_low(iv_raw) };
+        let lv32 = if is_signed { u32_low(lv_raw) ^ U32_SIGN_BIT } else { u32_low(lv_raw) };
+        if iv32 > lv32 || (!incl && iv32 == lv32) { return 0u64; }
+        if incl && lv32 == U32_MAX { return U64_MAX; }
+        if step > 1u32 && u32_pair(lv32, 0u32) + step64 > U64_LOW32_MASK { return U64_MAX; }
+        span = u32_pair(lv32 - iv32, 0u32);
+    } else {
+        let iv64 = if is_signed { iv_raw ^ 0x8000_0000_0000_0000u64 } else { iv_raw };
+        let lv64 = if is_signed { lv_raw ^ 0x8000_0000_0000_0000u64 } else { lv_raw };
+        if iv64 > lv64 || (!incl && iv64 == lv64) { return 0u64; }
+        if incl && lv64 == U64_MAX { return U64_MAX; }
+        if step > 1u32 && lv64 > U64_MAX - step64 { return U64_MAX; }
+        span = lv64 - iv64;
+        if span >= 0x7FFF_FFFF_FFFF_FFFFu64 { return U64_MAX; }
+    }
+    let total_span = if incl { span + 1u64 } else { span };
+    if total_span == 0u64 { return 0u64; }
+    prove total_span >= 1u64;
+    if step == 1u32 { return total_span; }
+    ((total_span - 1u64) / step64) + 1u64
+}
+
+// Finite-trip profitability check for constant-trip-count loops.
+// Rejects dead vector plans (`trips < lanes`) and tiny constant loops whose
+// setup/teardown + scalar tail exceeds full scalar execution.
+local fn vp_const_trips_profitable(prof: TargetProfile, costs: U64, overhead: U32, elem_scale: U32, trips: U64) -> Bool {
+    if trips == U64_MAX { return true; }
+    if trips == 0u64 { return false; }
+    if target_profile_is_vla(prof) { return true; }
+    let lanes = target_profile_lanes(prof, elem_scale);
+    if lanes < 2u32 { return false; }
+    prove lanes >= 2u32;
+    let lanes64 = u32_pair(lanes, 0u32);
+    if trips < lanes64 { return false; }
+    if trips >= 256u64 { return true; }
+    prove trips >= lanes64 && trips < 256u64;
+    let vec_iters = trips / lanes64;
+    let tail_trips = trips - vec_iters * lanes64;
+    let sc = u32_pair(u32_low(costs), 0u32);
+    let vc = u32_pair(u32_high(costs), 0u32);
+    let oh64 = u32_pair(overhead, 0u32);
+    let setup_cost = if target_profile_has_avx2(prof) {
+        250u64 + oh64 * 5u64
+    } else {
+        oh64
+    };
+    let scalar_total = trips * sc;
+    let vec_total = setup_cost + vec_iters * vc + tail_trips * sc;
+    scalar_total > vec_total
+}
+
+local fn vp_cost_nodes_ctx_it(tape: &InstructionTape, prof: TargetProfile, ctx: VecPlanCtxIt, elem_scale: U32, overhead: U32) -> U64 {
+    let costs = vp_cost_nodes(prof, ctx.nodes, elem_scale, overhead);
+    if costs == U64_MAX { return U64_MAX; }
+    prove costs < U64_MAX;
+    let trips = vp_const_trip_count_it(tape, ctx.tidx, ctx.hinfo);
+    if !vp_const_trips_profitable(prof, costs, overhead, elem_scale, trips) {
+        return U64_MAX;
+    }
+    costs
+}
+
 // Compact SSA virtual vector registers in `nodes` via linear-scan liveness recycling when
 // `vreg_cnt > budget`. Preserves hoisted SPLAT/IOTA lifetimes, avoids dst==src aliasing on
 // every node, and only reuses slots with matching `(scale, is_cmp)` signatures.
@@ -5193,7 +5281,7 @@ fn vp_try_map_dag_into_it(
 
     let overhead = 20u32 + (ctx.streams.length / VPLAN_STREAM_STRIDE) * 10u32 +
         (if alias_res == 2u32 { 15u32 } else { 0u32 });
-    let costs = vp_cost_nodes(prof, ctx.nodes, max_scale, overhead);
+    let costs = vp_cost_nodes_ctx_it(tape, prof, ctx, max_scale, overhead);
     if costs == U64_MAX { return false; }
 
     let compact_flags = (if !target_profile_is_vla(prof) { 1u32 } else { 0u32 }) |
@@ -5473,7 +5561,7 @@ fn vp_try_reduce_dag_into_it(
     if lanes < 2u32 { return false; }
 
     let overhead = 25u32 + (ctx.streams.length / VPLAN_STREAM_STRIDE) * 10u32 + (ctx.accs.length / VPLAN_ACC_STRIDE) * 15u32;
-    let costs = vp_cost_nodes(prof, ctx.nodes, max_scale, overhead);
+    let costs = vp_cost_nodes_ctx_it(tape, prof, ctx, max_scale, overhead);
     if costs == U64_MAX { return false; }
 
     var has_iota_node = false;
@@ -5888,7 +5976,7 @@ fn vp_try_pred_reduce_into_it(
     ctx.nodes.push(VEC_PLAN_PRED_COUNT); ctx.nodes.push(0u32); ctx.nodes.push(eff_pred | (lscale << 8) | pc_a1_extra); ctx.nodes.push(v_cmp | pc_a2_extra);
 
     if next_vr > target_profile_vec_reg_budget(prof) { return false; }
-    let costs = vp_cost_nodes(prof, ctx.nodes, lscale, 30u32);
+    let costs = vp_cost_nodes_ctx_it(tape, prof, ctx, lscale, 30u32);
     if costs == U64_MAX { return false; }
 
     let pflags = hinfo[9] | VPLAN_FLAG_PRED_DIAMOND |
@@ -6104,7 +6192,7 @@ fn vp_try_pred_map_into_it(
     if lanes < 2u32 { return false; }
     let alias_res = vp_analyze_aliasing_it(tape, hdr, ctx.alloc_fns, ctx.streams);
     if alias_res == 0u32 { return false; }
-    let costs = vp_cost_nodes(prof, ctx.nodes, max_scale, 30u32);
+    let costs = vp_cost_nodes_ctx_it(tape, prof, ctx, max_scale, 30u32);
     if costs == U64_MAX { return false; }
 
     let compact_flags = (if !target_profile_is_vla(prof) { 1u32 } else { 0u32 }) |
