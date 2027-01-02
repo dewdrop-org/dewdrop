@@ -46,8 +46,7 @@ or `-Dprofile=compact|large`, `arena_slots` begins at `512 + 32*S`, the
 follows immediately, and the 256 arena buffers (`262144 B`) finish the context.
 Reference identities pack `(generation << 8) | handle` (24+8 bits) for `S <= 256`
 and `(generation << 12) | handle` (20+12 bits) for `257 <= S <= 4096`. Linux
-places per-class reusable scratch slab caches directly after that context. Standard Linux executables cache up to
-four slabs per class from 64 KiB through 8 MiB (counts at offset `+256`). Linux
+places per-class reusable scratch slab caches directly after that context. Standard Linux executables use a 16 KiB minimum slab and an 8-class packed warm slab cache (16 KiB through 2 MiB, packed slot bases `(0, 16, 21, 28, 32, 34, 36, 37)` with per-class retention caps `(16, 5, 7, 4, 2, 2, 1, 1)` and U8 counts at offset `+304`, fitting in 320 bytes). Linux
 compiler hosts (`compiler_host == "on"`) use a 16 KiB minimum slab, 1.25×
 growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (16 KiB
 through 256 KiB, packed slot bases `(0, 24, 32, 38, 42)`, counts at offset `+352`,
