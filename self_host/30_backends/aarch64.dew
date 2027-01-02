@@ -149,6 +149,26 @@ fn arm_slot(code: Words, reg: U32, home: U32, reading: Bool, wide: Bool) -> U32 
         prove disp <= 511u32;
         return arm_word(code, 3087008672u32 | width | access | (disp << 12) | reg);
     }
+    if distance <= 4095 {
+        // SUB x16, x29, #distance; LDR/STR wR/xR, [x16] (2 instructions instead of 3).
+        prove distance <= 4095u32;
+        arm_word(code, 3506439088u32 | (distance << 10)); // sub x16, x29, #distance
+        let word = 3103785472u32 | width | access | reg;
+        prove word >= 3103785472u32;
+        return arm_word(code, word); // ldr/str [x16]
+    }
+    if distance <= 16773120u32 && (distance & 7u32) == 0u32 {
+        // SUB x16, x29, #hi, lsl #12; LDR/STR wR/xR, [x16, #off] (2 instructions up to 16 MiB).
+        let hi = (distance + 4095u32) >> 12;
+        let rem = distance & 4095u32;
+        let off = if rem == 0u32 { 0u32 } else { 4096u32 - rem };
+        let imm12 = if wide { off >> 3 } else { off >> 2 };
+        prove hi <= 4095u32 && imm12 <= 4095u32;
+        arm_word(code, 3510633392u32 | (hi << 10)); // sub x16, x29, #hi, lsl #12
+        let word = 3103785472u32 | width | access | (imm12 << 10) | reg;
+        prove word >= 3103785472u32;
+        return arm_word(code, word); // ldr/str [x16, #off]
+    }
     arm_immediate(code, 16, u32_pair(distance, 0), false);
     arm_word(code, 3406824368u32); // sub x16, x29, x16
     let word = 3103785472u32 | width | access | reg;
@@ -165,6 +185,26 @@ fn arm_fp_slot_raw(code: Words, fp: U32, home: U32, reading: Bool, wide: Bool) -
         let disp = (0u32 - distance) & 511u32;
         prove disp <= 511u32;
         return arm_word(code, 3154117536u32 | width | access | (disp << 12) | fp);
+    }
+    if distance <= 4095 {
+        // SUB x16, x29, #distance; LDR/STR sN/dN, [x16] (2 instructions instead of 3).
+        prove distance <= 4095u32;
+        arm_word(code, 3506439088u32 | (distance << 10)); // sub x16, x29, #distance
+        let word = 3170894336u32 | width | access | fp;
+        prove word >= 3170894336u32;
+        return arm_word(code, word); // ldr/str sN/dN, [x16]
+    }
+    if distance <= 16773120u32 && (distance & 7u32) == 0u32 {
+        // SUB x16, x29, #hi, lsl #12; LDR/STR sN/dN, [x16, #off] (2 instructions up to 16 MiB).
+        let hi = (distance + 4095u32) >> 12;
+        let rem = distance & 4095u32;
+        let off = if rem == 0u32 { 0u32 } else { 4096u32 - rem };
+        let imm12 = if wide { off >> 3 } else { off >> 2 };
+        prove hi <= 4095u32 && imm12 <= 4095u32;
+        arm_word(code, 3510633392u32 | (hi << 10)); // sub x16, x29, #hi, lsl #12
+        let word = 3170894336u32 | width | access | (imm12 << 10) | fp;
+        prove word >= 3170894336u32;
+        return arm_word(code, word); // ldr/str sN/dN, [x16, #off]
     }
     arm_immediate(code, 16, u32_pair(distance, 0), false);
     arm_word(code, 3406824368u32); // sub x16, x29, x16
@@ -250,6 +290,23 @@ fn arm_fs_bit_count(mask: U32) -> U32 {
 }
 
 #locality("cold")
+fn arm_fp_stp_fp(code: Words, dt1: U32, dt2: U32, neg_slots: U32, reading: Bool) -> U32 {
+    // STP/LDP Dt1, Dt2, [x29, #-(neg_slots*8)] (0x6D400000 / 0x6D000000; signed 7-bit scaled-by-8: -64..63)
+    let base = if reading { 1832910848u32 } else { 1828716544u32 };
+    if neg_slots <= 64u32 {
+        let imm7 = (0u32 - neg_slots) & 127u32;
+        prove neg_slots <= 64u32 && imm7 <= 127u32;
+        return arm_word(code, base | (imm7 << 15) | (dt2 << 10) | (29u32 << 5) | dt1);
+    }
+    let dist = neg_slots << 3;
+    if !arm_alu_imm_reg(code, OP_I32_SUB, 16u32, 29u32, u32_pair(dist, 0u32), TY_U64) {
+        let _ = arm_immediate(code, 16u32, u32_pair(dist, 0u32), false);
+        arm_word(code, 3406824368u32); // sub x16, x29, x16
+    }
+    arm_word(code, base | (dt2 << 10) | (16u32 << 5) | dt1)
+}
+
+#locality("cold")
 fn arm_save_restore_fs_regs(code: Words, fs_mask: U32, fs_base: U32, restore: Bool) -> U32 {
     returns(r => r == 0u32)
     // Save/restore callee-saved FP registers d8..d15 (bits 0..7 -> d8..d15).
@@ -259,15 +316,29 @@ fn arm_save_restore_fs_regs(code: Words, fs_mask: U32, fs_base: U32, restore: Bo
         arm_stack_immediate(code, bytes, false);
     }
     var slot = fs_base;
+    var has_prev = false;
+    var prev_reg = 0u32;
+    var prev_slot = 0u32;
     var k = 0u32;
     while k < 8 {
         invariant k <= 8u32
         decreases 8u32 - k
         if (fs_mask & (1u32 << k)) != 0 {
-            arm_fp_slot_raw(code, 8u32 + k, slot, restore, true);
-            slot = slot + 1;
+            let cur_reg = 8u32 + k;
+            if has_prev {
+                arm_fp_stp_fp(code, cur_reg, prev_reg, slot + 1u32, restore);
+                has_prev = false;
+            } else {
+                prev_reg = cur_reg;
+                prev_slot = slot;
+                has_prev = true;
+            }
+            slot = slot + 1u32;
         }
-        k = k + 1;
+        k = k + 1u32;
+    }
+    if has_prev {
+        arm_fp_slot_raw(code, prev_reg, prev_slot, restore, true);
     }
     0
 }
@@ -1274,6 +1345,17 @@ fn arm_q_uimm(code: Words, base: U32, byte_off: U32, qt: U32, is_store: Bool) ->
         return arm_word(code, op | (imm12 << 10) | (breg << 5) | (qt & 31u32));
     }
     let tmp = if breg == 16u32 { 17u32 } else { 16u32 };
+    if arm_alu_imm_reg(code, OP_I32_ADD, tmp, breg, u32_pair(byte_off, 0u32), TY_U64) {
+        return arm_word(code, op | (tmp << 5) | (qt & 31u32));
+    }
+    if (byte_off & 15u32) == 0u32 && byte_off <= 16777215u32 {
+        let hi = byte_off & 16773120u32;
+        let lo = byte_off & 4095u32;
+        let imm12 = lo >> 4;
+        prove imm12 <= 4095u32;
+        let _ = arm_alu_imm_reg(code, OP_I32_ADD, tmp, breg, u32_pair(hi, 0u32), TY_U64);
+        return arm_word(code, op | (imm12 << 10) | (tmp << 5) | (qt & 31u32));
+    }
     let _ = arm_immediate(code, tmp, u32_pair(byte_off, 0u32), false);
     if breg == 31u32 {
         let _ = arm_word(code, 2334154752u32 | (tmp << 16) | (31u32 << 5) | tmp); // add xtmp, sp, xtmp, uxtx
